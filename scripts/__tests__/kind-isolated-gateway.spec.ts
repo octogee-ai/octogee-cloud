@@ -47,6 +47,7 @@ interface Scenario {
   migrationBack?: Migration;
   projectStoreNeverRecorded?: boolean;
   archivedAgentNeverDetached?: boolean;
+  staleReturn?: string;
   sharedRefusesRestoredAgent?: boolean;
   migrationOutAgain?: Migration;
 }
@@ -194,6 +195,7 @@ function cluster(scenario: Scenario = {}) {
     },
     sql: (query: string, variables: Record<string, string>) => {
       sql.push({ sql: query, variables });
+      if (query.includes("platform.gateway_assignments")) return scenario.staleReturn === variables.agent ? "0" : "1";
       if (query.includes("platform.agent_stores")) {
         const slug = variables.agent.replace("octogee-lin-proj-", "").replace("-coach", "");
         return projectsCreated.has(slug) && !scenario.projectStoreNeverRecorded ? "shared-a\n" : "";
@@ -322,6 +324,11 @@ describe("kind isolated gateway smoke", () => {
     expect(events.lastIndexOf("config read")).toBeLessThan(back);
     expect(sql.find(entry => entry.sql.includes("commercial_lifecycle_status"))?.variables).toEqual({ uid: "uid-1", project: "harbor0" });
     expect(sql.find(entry => entry.sql.includes("platform.agent_stores"))?.variables).toEqual({ uid: "uid-1", agent: PROJECT_AGENT });
+  });
+
+  it.each(["octogee-lin-coach", ACTIVE_AGENT])("rejects a returned agent still recorded at the Builder epoch (%s)", async staleReturn => {
+    const { deps } = cluster({ staleReturn });
+    await expect(run(deps, options)).rejects.toThrow(`Returned agent ${staleReturn} has no unique store`);
   });
 
   it("restores the archived project on the shared gateway after the return, waits for both project agents there, then moves the user out again", async () => {

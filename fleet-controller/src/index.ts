@@ -15,7 +15,7 @@ import { hasUserActivationTargetRollback, readUserActivationRollRecoveryCustody 
 import { createMigrationAgentStorePreparer, readUserAgentStoreInventory, type PrepareMigrationAgentStores } from "./migration-agent-stores.js";
 import { prepareIsolatedRecoveryTarget } from "./isolated-recovery-target.js";
 import { createGatewayCredentialEnsurers, resolveStoredGatewayAgentStoreShardId } from "./gateway-credential-ensurers.js";
-import { createAgentStoreCredentialProvisioner, createAgentStoreCredentialRevoker, createAgentStoreCredentialRetirementVerifier, createAgentStoreOwnershipTransferer, assertNoUserAgentStores, eraseUserAgentStores, cleanupUncommittedSharedRebuildStores } from "@octogee/core/agent-store-credentials";
+import { verifySharedStoreCustody, createAgentStoreCredentialProvisioner, createAgentStoreCredentialRevoker, createAgentStoreCredentialRetirementVerifier, createAgentStoreOwnershipTransferer, assertNoUserAgentStores, eraseUserAgentStores, cleanupUncommittedSharedRebuildStores } from "@octogee/core/agent-store-credentials";
 import { createAgentStoreCellRegistryFromEnv, resolveAgentStoreCellAllocationFromEnv, type AgentStoreCellRegistry } from "@octogee/core/agent-store-cells";
 import { createUserAgentStoreErasure, preserveUserGatewayRetirement, type SharedAgentErasureSource } from "./lib/user-ops/agent-store-erasure.js";
 import { eraseUserComputerStorage } from "./lib/user-home-erasure.js";
@@ -173,6 +173,7 @@ import {
   isSeriallyExclusiveKind,
   isUnstartedUserReturn,
   isUnstartedSharedPlacementMove,
+  waitingForSharedStores,
   type OperationRef,
   type PendingOperationRef,
   usesOnlySharedDestinationWhileBackingOff,
@@ -2145,6 +2146,7 @@ async function attemptClaimOrQueueOperation(
           }] : []);
         pendingOpsSameKind = await Promise.all(pending.filter(operation => isSeriallyExclusiveKind(operation.kind))
           .map(async (pendingOperation) => ({
+            sharedStoreBlocked: isUnstartedSharedPlacementMove(freshOperation) && waitingForSharedStores(pendingOperation, Date.now()),
             heldForSharedDeparture: heldForDeparture.has(pendingOperation.id) || yieldingToRecoveredRollout.has(pendingOperation.id),
             verifiedIncomingActivationYield: await verifiedIncomingSharedMoveCanYield(tx, stored, pendingOperation),
             sharedDestinationReleased: !isOperationStallParked(pendingOperation) &&
@@ -2606,6 +2608,7 @@ function controllerTaskComposition(): ControllerTaskComposition<ControllerDeps> 
     requestImmediateReconcileTick: (gatewayId) => requestReconcileTickRef.fireImmediate?.(gatewayId),
     startOperationWorker,
     startOperationQueueDrain,
+    verifySharedStores: (proof, commit) => verifySharedStoreCustody(agentStoreAdminCells(), proof, commit),
     buildGatewayHeartbeatPollerDeps,
     createMigrationClientUser,
     buildStrandedSourceGateway,
@@ -3637,6 +3640,7 @@ async function buildHandlers(
   };
   const migrateUser = createMigrateUserHandler({
     automaticSharedRuntime: {
+      verifySharedStores: (proof, commit) => verifySharedStoreCustody(agentStoreAdminCells(), proof, commit),
       store, withRuntimeLock: runGatewayRuntimeExclusive,
       ...(gatewayGitKeys?.initializeSharedSystemConfig ? { initializeSharedSystemConfig: (uid, input) =>
         gatewayGitKeys.initializeSharedSystemConfig!(uid, input) } : {}),

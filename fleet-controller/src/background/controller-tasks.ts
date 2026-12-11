@@ -80,6 +80,7 @@ export interface ControllerTaskComposition<D extends ControllerTaskDeps> {
   startReconciler: (deps: D & { informer: FleetInformer; signal?: AbortSignal }) => ControllerStopper;
   requestImmediateReconcileTick?: (gatewayId: string) => void;
   startOperationWorker: (deps: D, informer?: FleetInformer, signal?: AbortSignal) => ControllerStopper;
+  verifySharedStores?: import("@octogee/core/durable-user-rebuild").VerifySharedStores;
   startOperationQueueDrain: (deps: D, intervalMs?: number, signal?: AbortSignal) => ControllerStopper;
   buildGatewayHeartbeatPollerDeps: (store: PlatformStateStore, log: (message: string) => void, privateKey: string, informer: FleetInformer) => GatewayHeartbeatPollerDeps;
   createMigrationClientUser: (store: PlatformStateStore, privateKey: string, log: (message: string) => void) => MigrationClientUser;
@@ -165,7 +166,7 @@ function adminNativeReturnOptions(deps: ControllerTaskDeps) {
 }
 
 function stalledOperationObserverDeps<D extends ControllerTaskDeps>(controller: ControllerTaskComposition<D>, store: PlatformStateStore) {
-  return { store, namespace: controller.namespace, log: controller.log, intervalMs: STALLED_OPERATION_OBSERVE_MS, now: () => Date.now() };
+  return { store, verifySharedStores: controller.verifySharedStores, namespace: controller.namespace, log: controller.log, intervalMs: STALLED_OPERATION_OBSERVE_MS, now: () => Date.now() };
 }
 
 function connectorGrantRevoker(store: PlatformStateStore, log: (message: string) => void) {

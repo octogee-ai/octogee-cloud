@@ -1,5 +1,6 @@
 import type { RuntimeConfigRestoreOmission } from "@octogee/shared/types/fleet-controller";
 import { GATEWAY_UNREACHABLE_AFTER_MS, type ScheduleTransferDoc } from "@octogee/shared/types/fleet-controller";
+import { agentIdBelongsToSlug } from "@octogee/shared/types/agent-models";
 import { workspaceDefaultAgentId } from "@octogee/shared/types/identity";
 import { assertSameAgentStoreCell, isCrossCellMigrationError } from "@octogee/shared/types/agent-store-cells";
 import { ephemeralSourceMatches, excludedDisklessActivation, excludedDisklessWriter } from "./isolated-gateway-lifecycle/ephemeral-recovery-state.js";
@@ -1207,7 +1208,22 @@ async function readSharedAgentStoreCustodyUpdates(
   if (!params.assignment || prior.assignment === null || fromGatewayId === toGatewayId ||
       targetRoot?.gatewayClass !== "shared") return [];
   const source = await tx.gateways.roots.get(fromGatewayId);
-  if (source?.gatewayClass !== "shared") return [];
+  if (!source) return [];
+  if (source.gatewayClass === "isolated") {
+    const operationId = prior.assignment.updatedByOperationId;
+    if (!operationId || ![source.ownerUid === uid, source.builderSlug === params.slug,
+      prior.assignment.state === "quiescing", prior.assignment.slug === params.slug, params.flipMirror].every(Boolean)) return [];
+    const op = await tx.journal.operations.get(operationId);
+    if (!op || !op.startedAt || ![op.kind === MIGRATE_USER_OPERATION_KIND, op.status === "running",
+      op.input.uid === uid, op.input.userSlug === params.slug, op.input.fromGatewayId === fromGatewayId,
+      op.input.toGatewayId === toGatewayId].every(Boolean)) return [];
+    const start = op.firstStartedAt ?? op.startedAt;
+    const imported = await tx.users.agentStores.list(uid);
+    return imported.filter(row => row.kind === "agent" && agentIdBelongsToSlug(row.agentId, params.slug) &&
+      row.gatewayId === fromGatewayId && row.assignmentEpoch === prior.epoch && row.recordedAt >= start)
+      .map(({ revision: _revision, ...store }) => ({ ...store, gatewayId: toGatewayId, assignmentEpoch: prior.epoch + 1 }));
+  }
+  if (source.gatewayClass !== "shared") return [];
   const stores = await tx.users.agentStores.list(uid);
   return stores
     .filter((store) => store.gatewayId === fromGatewayId && store.assignmentEpoch === prior.epoch)

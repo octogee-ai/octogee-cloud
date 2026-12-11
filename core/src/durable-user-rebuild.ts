@@ -5,7 +5,7 @@ import { accountAllowsInteractiveAccess } from "@octogee/shared/types/account-li
 import { effectiveAgentStoreShardId } from "@octogee/shared/types/agent-store-cells";
 import { GATEWAY_UNREACHABLE_AFTER_MS, type NativeScheduleCheckpoint, type RuntimeConfigRestoreOmission, type ScheduleTransferDoc } from "@octogee/shared/types/fleet-controller";
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
-import { isValidGatewayId, type OperationStallPark, type RetainedUserHome } from "@octogee/shared/types/glm";
+import { isOperationStallParked, isValidGatewayId, type OperationStallPark, type RetainedUserHome } from "@octogee/shared/types/glm";
 import { parseAgentId, projectAgentId, workspaceDefaultAgentId } from "@octogee/shared/types/identity";
 import { assertResumableParkedOperation, ParkedOperationResumeRefused, resumeParkedOperationInTransaction } from "./operation-stall-park.js";
 import { requireClientPlacementOwner } from "./placement-automation-owner.js";
@@ -18,6 +18,9 @@ import { parseScheduleCheckpoint, parseWorkspaceCheckpoint, unsettledUserFences 
 import type {
   AgentStoreRecord, FleetRegistryRecord, GatewayAssignment, GatewayRoot, OperationRecord, PlatformStateStore, PlatformStateTransaction, Stored, UserFenceName,
 } from "./platform-state/index.js";
+
+import { readSharedTranscriptStores, SharedStoreConflict, sharedReturnRepair, type VerifySharedStores } from "./shared-return-stores.js";
+export { sharedTranscriptRoster, SharedStoreConflict, type VerifySharedStores } from "./shared-return-stores.js";
 
 const CONFIG_COMMIT = /^[a-f0-9]{40}$/;
 const SOURCE_SHA = /^[a-f0-9]{40}$/;
@@ -1049,6 +1052,9 @@ export async function beginAutomaticSharedExclusion(
       throw new Error("automatic Shared rebuild source exclusion scope changed");
     }
     if (op.cancellationRequestedAt !== undefined) throw new Error("automatic Shared rebuild was cancelled before source exclusion");
+    if (!source || (await readSharedTranscriptStores(tx, source)).stale.length) {
+      throw new SharedStoreConflict("Shared transcript source changed before exclusion");
+    }
     await tx.journal.operations.patch(claim.operationId, {
       sourceRuntimeRecovery: { ...saved, sharedSourceExclusionStarted: exclusion }, lastProgressAt: now,
     }, { revision: op.revision, status: ["running"], startedAt: claim.claimStartedAt });
@@ -1282,6 +1288,84 @@ async function assertCompensatedSharedRetryClaim(tx: PlatformStateTransaction, o
   await requireCompensatedSharedAuthority(tx, previous, now, op);
 }
 
+function repairClaimCurrent(op: Stored<OperationRecord>, observed: OperationRecord) {
+  const claimed = op.status === "running" && !!op.startedAt;
+  const parked = op.status === "pending" && op.startedAt === null && isOperationStallParked(op) &&
+    op.stallPark?.parkedAt === observed.stallPark?.parkedAt;
+  return [claimed || parked, op.kind === MIGRATE_USER, op.input.source === CONTINUOUS_PLACEMENT_SOURCE,
+    op.origin === "automatic", op.status === observed.status, op.startedAt === observed.startedAt,
+    op.cancellationRequestedAt === undefined, op.cutoverCommittedAt === undefined,
+    op.restoreAttempt?.freshRuntimeStoreReceipt === undefined].every(Boolean);
+}
+
+async function assertDispatchedReturnRepair(
+  tx: PlatformStateTransaction, op: Stored<OperationRecord>, user: RebuildUser, assignments: readonly GatewayAssignment[], now: number,
+) {
+  const scope = readAutomaticSharedSelection(op);
+  const { uid, slug, fromGatewayId, toGatewayId, sourcePod, targetPod } = scope;
+  const source = assignments.find(a => a.gatewayId === fromGatewayId);
+  const target = assignments.find(a => a.gatewayId === toGatewayId);
+  if (op.input.durableRebuild !== true || !holdsAutomaticSharedSource(source, scope) ||
+      typeof sourcePod.uid !== "string" || typeof targetPod.uid !== "string" ||
+      assignments.length !== 2 || !target || target.slug !== slug) throw new SharedStoreConflict("Shared repair assignment changed");
+  const { intent, exclusion } = readRetargetDispatchedState(op, scope, sourcePod.uid, targetPod.uid);
+  await assertAutomaticSharedDispatchSourceFences(tx, user, op.id);
+  assertExistingAutomaticSharedDispatch(scope, { target, intent, user, committed: false, exclusion });
+  if (!isDeepStrictEqual(exclusion.excludedAgentIds, await readSharedRebuildAgentIds(tx, uid, slug)) ||
+      !await automaticSharedWriterMatches(tx, fromGatewayId, { ...sourcePod, release: scope.sourceRelease }, "source", now) ||
+      !await automaticSharedWriterMatches(tx, toGatewayId, { ...targetPod, release: scope.targetRelease }, "target", now)) {
+    throw new SharedStoreConflict("Shared repair lost the excluded writer pair");
+  }
+}
+
+async function readReturnRepair(
+  tx: PlatformStateTransaction, observed: OperationRecord, now: number, servingEpoch?: number,
+) {
+  const op = await tx.journal.operations.get(observed.id);
+  if (!op || !repairClaimCurrent(op, observed)) throw new SharedStoreConflict("Shared repair claim changed");
+  const { uid, slug, fromGatewayId, toGatewayId } = automaticSharedIdentity(op.input);
+  const [user, assignments] = await Promise.all([tx.users.records.get(uid), tx.gateways.assignments.listForUid(uid)]);
+  const source = assignments.find(a => a.gatewayId === fromGatewayId);
+  if (!user || !source || source.slug !== slug || !automaticSharedUserMatches(user, slug, fromGatewayId)) {
+    throw new SharedStoreConflict("Shared repair source changed");
+  }
+  const repair = await sharedReturnRepair(tx, source);
+  if (!repair) return null;
+  if (servingEpoch !== undefined) {
+    if (![op.status === "running", !op.restoreAttempt, !op.sourceRuntimeRecovery, assignments.length === 1,
+      source.epoch === servingEpoch, source.state === "serving", !source.sharedSurgeForwardRecovery,
+      hasOnlyAutomaticSharedSourceFences(user), await readNativeSchedulerRetirementCustody(tx, user) === "confirmed",
+      continuousPlacementMigrationOperationId({ uid, builderSlug: slug, fromGatewayId, toGatewayId, sourceAssignmentEpoch: servingEpoch }) === op.id,
+    ].every(Boolean)) throw new SharedStoreConflict("Shared repair requires the sole serving source");
+  } else {
+    await assertDispatchedReturnRepair(tx, op, user, assignments, now);
+  }
+  return { ...repair, dispatch: op.restoreAttempt };
+}
+
+export async function reconcileSharedReturnStores(
+  store: PlatformStateStore, observed: OperationRecord, verify: VerifySharedStores, now: number,
+  options: { servingEpoch?: number; resume?: (tx: PlatformStateTransaction) => Promise<void> } = {},
+): Promise<boolean> {
+  const { servingEpoch, resume } = options;
+  const snapshot = await store.transaction({ label: "shared-return.inspect", readOnly: true },
+    tx => readReturnRepair(tx, observed, now, servingEpoch));
+  if (!snapshot) return false;
+  return verify(snapshot.proof, () => store.transaction({ label: "shared-return.reconcile" }, async tx => {
+    const current = await readReturnRepair(tx, observed, now, servingEpoch);
+    if (!current || !isDeepStrictEqual(snapshot, current)) throw new SharedStoreConflict("Shared return inventory changed");
+    if (observed.status === "pending") {
+      if (!resume) throw new SharedStoreConflict("Parked repair requires an audited resume");
+      await resume(tx);
+    }
+    const { uid, gatewayId, epoch } = current.source;
+    for (const { revision: _revision, ...row } of current.stale) {
+      await tx.users.agentStores.put(uid, { ...row, gatewayId, assignmentEpoch: epoch });
+    }
+    return true;
+  }));
+}
+
 export async function armAutomaticSharedRebuild(
   store: PlatformStateStore,
   claim: AutomaticSharedClaim,
@@ -1328,6 +1412,9 @@ export async function armAutomaticSharedRebuild(
       throw new SharedRetirementJournalMissingError("automatic Shared rebuild requires the prior native retirement journal");
     }
     if (retirement !== "confirmed") throw new Error("automatic Shared rebuild cannot take source custody");
+    if ((await readSharedTranscriptStores(tx, assignment)).stale.length) {
+      throw new SharedStoreConflict("Shared transcript source changed before quiescing");
+    }
     await markAssignmentStateInTransaction(tx, { gatewayId: fromGatewayId, uid, slug, epoch: sourceAssignmentEpoch,
       state: "quiescing", updatedByOperationId: claim.operationId,
       expected: { state: "serving", updatedByOperationId: assignment.updatedByOperationId, updatedAt: assignment.updatedAt } }, now);

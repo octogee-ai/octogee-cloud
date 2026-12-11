@@ -735,6 +735,20 @@ describe("decideOperationClaim — FIFO per scope (an older pending op blocks a 
       .toBe("queue");
   });
 
+  it("allows another user on the same drain past an idle store conflict while keeping running operations exclusive", () => {
+    const lane = { source: "continuous-placement-policy", fromGatewayId: "shared-blue", toGatewayId: "shared-green" };
+    const blocked = { id: "blocked", kind: "migrate-user", origin: "automatic", createdAt: 1, sharedStoreBlocked: true,
+      input: { ...lane, uid: "first" } };
+    const op = { id: "next", kind: "migrate-user", origin: "automatic", status: "pending", createdAt: 2,
+      input: { ...lane, uid: "second" } };
+    const input = { op, now, runningOpsSameKind: [], pendingOpsSameKind: [blocked] };
+    expect(decideOperationClaim(input).outcome).toBe("claim");
+    expect(decideOperationClaim({ ...input, op: { ...op, input: blocked.input } }).outcome).toBe("queue");
+    expect(decideOperationClaim({ ...input, op: { ...op, input: { ...op.input, toGatewayId: "shared-other" } } }).outcome).toBe("queue");
+    expect(decideOperationClaim({ ...input, runningOpsSameKind: [blocked] }).outcome).toBe("queue");
+    expect(decideOperationClaim({ ...input, pendingOpsSameKind: [{ ...blocked, sharedStoreBlocked: false }] }).outcome).toBe("queue");
+  });
+
   it("never blocks itself when its own doc appears in the pending list", () => {
     const decision = decideOperationClaim({
       op: { id: "op-1", kind: "rollout", status: "pending", createdAt: 2 },

@@ -258,7 +258,7 @@ export interface AgentStoreHandoffIdentity {
   schema: string;
 }
 
-async function assertAgentStoreIdentity(client: PoolClient, store: AgentStoreHandoffIdentity): Promise<void> {
+async function assertAgentStoreIdentity(client: Queryable, store: AgentStoreHandoffIdentity): Promise<void> {
   const { schema } = store;
   const tables = await client.query("SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname IN ('schema_meta', 'openclaw_schema_meta') AND c.relkind = 'r'", [schema]);
   if (tables.rowCount !== 2) throw new Error(`Agent-store identity is missing in ${schema}`);
@@ -290,6 +290,60 @@ async function validateStoreSourceOwner(
   }
   await assertAgentStoreIdentity(client, store);
   return source;
+}
+
+export interface SharedStoreProof {
+  uid: string;
+  slug: string;
+  gatewayId: string;
+  agentStoreShardId?: string;
+  stores: readonly AgentStoreHandoffIdentity[];
+}
+
+export async function verifySharedStoreCustody(
+  registry: AgentStoreAdminSource, proof: SharedStoreProof, commit: () => Promise<boolean>,
+): Promise<boolean> {
+  const { uid, slug, gatewayId, stores } = proof;
+  const connectionString = resolveCellAdminDsn(registry, proof.agentStoreShardId);
+  const scope = decodeURIComponent(new URL(connectionString).pathname.slice(1));
+  if (!scope || !uid || !gatewayId || !stores.length || stores.some(row => !agentIdBelongsToSlug(row.agentId, slug))) {
+    throw new Error("Shared agent-store proof is incomplete");
+  }
+  const client = new pg.Client({ connectionString, connectionTimeoutMillis: 10_000 });
+  await client.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(AGENT_STORE_SEARCH_PATH);
+    await client.query(AGENT_STORE_RELATION_LOCK_WAIT);
+    await client.query(AGENT_STORE_HANDOFF_STATEMENT_TIMEOUT);
+    await lockCredentialSubjects(client, { gatewayIds: [gatewayId], uids: [uid] });
+    const owner = sharedSlotRoleFor(scope, gatewayId);
+    const login = roleFor("gateway", `${scope}:${gatewayId}`);
+    const membership = await client.query(`
+      SELECT 1 FROM pg_auth_members m JOIN pg_roles parent ON parent.oid = m.roleid
+      JOIN pg_roles child ON child.oid = m.member
+      WHERE parent.rolname = $1 AND NOT parent.rolcanlogin AND child.rolname = $2 AND child.rolcanlogin
+        AND NOT EXISTS (SELECT FROM pg_auth_members other WHERE other.roleid = parent.oid
+          AND other.member NOT IN (child.oid, (SELECT oid FROM pg_roles WHERE rolname = current_user)))`, [owner, login]);
+    if (!membership.rowCount) throw new Error("Shared agent-store slot ownership is ambiguous");
+    for (const row of [...stores].sort((a, b) => a.schema.localeCompare(b.schema))) {
+      await assertAgentStoreIdentity(client, row);
+      const result = await client.query(`
+        SELECT 1 FROM pg_namespace n JOIN pg_roles r ON r.oid = n.nspowner
+        WHERE n.nspname = $1 AND r.rolname = $2
+          AND NOT EXISTS (SELECT FROM aclexplode(n.nspacl) a WHERE a.grantee <> r.oid AND a.privilege_type = 'CREATE')
+          AND NOT EXISTS (SELECT FROM pg_class c WHERE c.relnamespace = n.oid AND
+            (c.relowner <> r.oid OR EXISTS (SELECT FROM aclexplode(c.relacl) a
+              WHERE a.grantee <> r.oid AND a.privilege_type <> 'SELECT')))
+          AND NOT EXISTS (SELECT FROM pg_class c JOIN pg_attribute col ON col.attrelid = c.oid
+            CROSS JOIN LATERAL aclexplode(col.attacl) a WHERE c.relnamespace = n.oid
+              AND a.grantee <> r.oid AND a.privilege_type <> 'SELECT')`, [row.schema, owner]);
+      if (!result.rowCount) throw new Error("Shared agent-store writer changed");
+    }
+    return await commit();
+  } finally {
+    await client.end();
+  }
 }
 
 async function transferStores(client: PoolClient, admin: string, userOwner: string, owner: string, stores: readonly AgentStoreHandoffIdentity[]): Promise<void> {

@@ -1,7 +1,7 @@
 import { probeRestoreStartupReadiness } from "../lib/restore-startup-readiness.js";
 import { readInitialSharedConfigSource } from "../lib/initial-shared-config.js";
 import { isDeepStrictEqual } from "node:util";
-import { armAutomaticSharedRebuild, beginAutomaticSharedExclusion, canRestoreAutomaticSharedSourceAgentStores, recordAutomaticSharedPreflight, recordAutomaticSharedSourceExclusion,
+import { reconcileSharedReturnStores, SharedStoreConflict, type VerifySharedStores, armAutomaticSharedRebuild, beginAutomaticSharedExclusion, canRestoreAutomaticSharedSourceAgentStores, recordAutomaticSharedPreflight, recordAutomaticSharedSourceExclusion,
   reserveAutomaticSharedRebuild, saveAutomaticSharedRebuild, setAutomaticSharedSourceRollback, DurableRebuildApprovalChangedError, SharedRetirementJournalMissingError, SharedRebuildRetryRefused, normalizeDurableConfigOmissions, readDurableRebuildRequest, type DurableRebuildDisks, type DurableRebuildRequest, type DurableRebuildRestore, type DurableRebuildWriters } from "@octogee/core/durable-user-rebuild";
 import type { PlatformStateStore } from "@octogee/core/platform-state";
 import { compareVerifiedOpenClawBuilds, type CompareInstalledOpenClaw, type RebuildProof, type VerifiedOpenClawBuild } from "../lib/verified-openclaw-build.js";
@@ -136,6 +136,7 @@ type AutomaticSharedSelection = {
 };
 
 type AutomaticSharedRuntime = {
+  verifySharedStores: VerifySharedStores;
   store: PlatformStateStore;
   withRuntimeLock<T>(work: () => Promise<T>): Promise<T>;
   initializeSharedSystemConfig?: (uid: string, input: { slug: string; startedAt: number; gitCreatedAt: number }) => Promise<string | null>;
@@ -3266,6 +3267,15 @@ async function initializeSharedSourceConfig(owner: AutomaticSharedRuntime, input
   return commit;
 }
 
+async function repairDispatchedReturn(
+  deps: MigrateUserDeps, owner: AutomaticSharedRuntime, op: import("@octogee/core/platform-state").OperationRecord,
+) {
+  if (op.restoreAttempt?.phase === "dispatched" && op.restoreAttempt.freshRuntimeStoreReceipt === undefined &&
+      await reconcileSharedReturnStores(owner.store, op, owner.verifySharedStores, deps.now())) {
+    deps.log(`Reconciled the verified Shared agent stores for dispatched restore ${op.id}`);
+  }
+}
+
 async function runAutomaticSharedRebuild(
   deps: MigrateUserDeps, owner: AutomaticSharedRuntime, operation: Operation, ctx: OperationContext,
 ): Promise<OperationResult> {
@@ -3278,6 +3288,7 @@ async function runAutomaticSharedRebuild(
     armed = input;
     if (op.sourceRuntimeRecovery?.sharedSourceRollback === "complete") return { success: false, rolledBack: true, steps: [], error: "automatic Shared rebuild restored its original source" };
     if (op.sourceRuntimeRecovery?.sharedSourceRollback === "started") throw new Error("automatic Shared source rollback is being resumed");
+    await repairDispatchedReturn(deps, owner, op);
     return await continueAutomaticSharedRebuild(deps, owner, op, input, ctx);
   } catch (error) {
     const failureReason = errorMessage(error);
@@ -3432,8 +3443,15 @@ function automaticSharedOwners(deps: MigrateUserDeps, owner: AutomaticSharedRunt
         const gatewayUrl = await owner.podUrl(gatewayId, targetBuild.observedSharedPod);
         await owner.assertTargetEligibility({ gatewayUrl, gatewayId, uid, slug, migrationId,
           targetPodUid: selection.target.podUid, targetOpenClawSourceSha: targetBuild.openclawSourceSha });
+        if (operation.input.sharedRebuildRetryOf === undefined &&
+            await reconcileSharedReturnStores(owner.store, operation, owner.verifySharedStores, deps.now(), { servingEpoch: sourceAssignmentEpoch })) {
+          deps.log(`Reconciled the verified Shared agent stores before draining ${operation.id}`);
+        }
         await owner.withRuntimeLock(() => armAutomaticSharedRebuild(owner.store, claim, selection, deps.now()));
       } catch (error) {
+        if (error instanceof SharedStoreConflict) {
+          return { ...failure(error.message, false), output: { sharedStorePreflightBlocked: true } };
+        }
         if (error instanceof SharedRuntimeReentryUnavailableError || error instanceof SharedRetirementJournalMissingError || error instanceof SharedRebuildRetryRefused) {
           return failure(error.message, false);
         }

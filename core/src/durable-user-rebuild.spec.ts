@@ -1,9 +1,9 @@
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
 import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-controller";
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
-  requestDurableRebuildRollback, DurableRebuildRollbackRefused, advanceDurableRebuildRollback, assertDurableRebuildRollbackClaimable, reserveDurableRebuild, durableRebuildAllowsSourceHome, durableRebuildCandidateRuntime, durableScheduleApprovalHash, durableWorkspaceApprovalHash, readDurableRebuildProgress,
+  reconcileSharedReturnStores, requestDurableRebuildRollback, DurableRebuildRollbackRefused, advanceDurableRebuildRollback, assertDurableRebuildRollbackClaimable, reserveDurableRebuild, durableRebuildAllowsSourceHome, durableRebuildCandidateRuntime, durableScheduleApprovalHash, durableWorkspaceApprovalHash, readDurableRebuildProgress,
   readDurableRebuildRequest, readSharedRebuildAgentIds, recordDurableRebuildTargetProgress, saveDurableRebuild, saveAutomaticSharedRebuild, reserveAutomaticSharedRebuild, recordAutomaticSharedPreflight, recordAutomaticSharedSourceExclusion, beginAutomaticSharedExclusion, armAutomaticSharedRebuild, retryRolledBackSharedRebuild, isCompensatedSharedRebuildRetryParent, canRestoreAutomaticSharedSourceAgentStores, setAutomaticSharedSourceRollback, setDurableRebuildSourceAdmission,
   retargetParkedSharedRebuild, SharedRebuildRetargetRefused, isRetargetedSharedRebuildAfterExclusion,
 } from "./durable-user-rebuild.js";
@@ -442,6 +442,7 @@ describe("automatic Shared durable source checkpoint", () => {
   async function sharedCheckpoint(quiesce = true) {
     const h = await fixture(true);
     if (quiesce) await h.quiesce();
+    await h.store.users.agentStores.put(uid, { ...stale, gatewayId: fromGatewayId, assignmentEpoch: sourceEpoch });
     const previous = (await h.store.journal.operations.get(operationId))!;
     const sourcePod = { name: "from-pod", uid: "shared-pod-uid" };
     const targetPod = { name: "to-pod", uid: "target-pod-uid" };
@@ -475,6 +476,88 @@ describe("automatic Shared durable source checkpoint", () => {
       target: { podUid: targetPod.uid, podName: targetPod.name, release: targetRelease },
     } };
   }
+
+  const oldBuilder = "builder-alice";
+  const stale = { kind: "agent" as const, agentId: schedule.agentIds[0]!, gatewayId: oldBuilder, assignmentEpoch: sourceEpoch - 1,
+    schema: "alice_agent", storeId: "19ebf360-8076-4b06-b03b-ad6ea4ff37e0", generation: null, recordedAt: 1_800 };
+
+  async function previousReturn(h: Awaited<ReturnType<typeof sharedCheckpoint>>) {
+    const source = (await h.store.gateways.assignments.get(fromGatewayId, uid))!;
+    await h.store.gateways.assignments.put({ ...source, createdAt: 1_990 });
+    await h.store.users.agentStores.put(uid, stale);
+    await h.store.journal.operations.create({ id: "return", inputUid: uid, kind: "migrate-user", status: "succeeded", origin: "automatic",
+      createdAt: 1_000, startedAt: 1_500, completedAt: 2_010, createdBy: "test", cutoverCommittedAt: 2_000,
+      steps: [{ name: "transfer-agent-store", status: "done", startedAt: 1_700, completedAt: 1_900 }],
+      input: { uid, userSlug: slug, source: "builder-activation-lease", fromGatewayId: oldBuilder, toGatewayId: fromGatewayId },
+      schedulerHandoff: { uid, slug, migrationId: "mig-return:scheduler:1:claim:1500", fromGatewayId: oldBuilder, toGatewayId: fromGatewayId,
+        forwardRecovery: { schemaVersion: 1, phase: "source-flushed", sourceEpoch: sourceEpoch - 1 } } });
+  }
+
+  it("detects a stale return while still serving and only arms after verifying PostgreSQL", async () => {
+    const h = await sharedCheckpoint(false);
+    await previousReturn(h);
+    await expect(armFromServing(h)).rejects.toThrow("before quiescing");
+    expect((await h.store.gateways.assignments.get(fromGatewayId, uid))?.state).toBe("serving");
+    const id = continuousPlacementMigrationOperationId({ uid, builderSlug: slug, fromGatewayId, toGatewayId, sourceAssignmentEpoch: sourceEpoch });
+    const op = (await h.store.journal.operations.get(id))!;
+    await expect(reconcileSharedReturnStores(h.store, op, async () => { throw new Error("wrong owner"); }, now, { servingEpoch: sourceEpoch }))
+      .rejects.toThrow("wrong owner");
+    expect(await h.store.users.agentStores.list(uid)).toMatchObject([{ gatewayId: oldBuilder }]);
+    expect(await reconcileSharedReturnStores(h.store, op, (_proof, commit) => commit(), now, { servingEpoch: sourceEpoch })).toBe(true);
+    await armAutomaticSharedRebuild(h.store, { operationId: id, claimStartedAt: op.startedAt! }, h.selection, now);
+    expect((await h.store.gateways.assignments.get(fromGatewayId, uid))?.state).toBe("quiescing");
+  });
+
+  it("revalidates transcript inventory immediately before excluding the source", async () => {
+    const h = await sharedCheckpoint();
+    await h.save();
+    await h.authorizeTarget();
+    await h.store.users.agentStores.put(uid, stale);
+    await expect(h.beginExclusion()).rejects.toThrow("changed before exclusion");
+    expect((await h.store.journal.operations.get(operationId))?.sourceRuntimeRecovery?.sharedSourceExclusionStarted).toBeUndefined();
+  });
+
+  it("recovers a dispatched Shared restore once, keeping the exclusion and attempt intact", async () => {
+    const h = await sharedCheckpoint();
+    await h.save();
+    await h.authorizeTarget();
+    await h.beginExclusion();
+    await h.confirmExclusion();
+    await h.reserve();
+    await previousReturn(h);
+    const op = (await h.store.journal.operations.get(operationId))!;
+    const verify = vi.fn(async (_scope, commit) => commit());
+    const repair = () => reconcileSharedReturnStores(h.store, op, verify, now);
+    expect(await repair()).toBe(true);
+    expect(await repair()).toBe(false);
+    expect(verify).toHaveBeenCalledTimes(1);
+    expect(await h.store.users.agentStores.list(uid)).toMatchObject([{ ...stale, gatewayId: fromGatewayId, assignmentEpoch: sourceEpoch }]);
+    expect((await h.store.journal.operations.get(operationId))?.restoreAttempt).toEqual(op.restoreAttempt);
+    await expect(h.reserve()).resolves.toMatchObject({ restorePending: true });
+  });
+
+  it.each(["lost-claim", "identity-changed", "no-transfer", "wrong-epoch", "already-reserved"])("refuses unsafe recovery for %s", async scenario => {
+    const h = await sharedCheckpoint();
+    await h.save();
+    await h.authorizeTarget();
+    await h.beginExclusion();
+    await h.confirmExclusion();
+    await h.reserve();
+    await previousReturn(h);
+    if (scenario === "no-transfer") await h.store.journal.operations.patch("return", { steps: [] });
+    if (scenario === "wrong-epoch") await h.store.users.agentStores.put(uid, { ...stale, assignmentEpoch: 1 });
+    const op = (await h.store.journal.operations.get(operationId))!;
+    if (scenario === "already-reserved") await h.store.journal.operations.patch(operationId, {
+      restoreAttempt: { ...op.restoreAttempt, freshRuntimeStoreReceipt: { reservedAt: now } },
+    });
+    const verify = vi.fn(async (_scope, commit) => {
+      if (scenario === "lost-claim") await h.store.journal.operations.patch(operationId, { startedAt: now + 1 });
+      if (scenario === "identity-changed") await h.store.users.agentStores.put(uid, { ...stale, schema: "changed" });
+      return commit();
+    });
+    await expect(reconcileSharedReturnStores(h.store, op, verify, now)).rejects.toThrow();
+    expect(await h.store.users.agentStores.list(uid)).toMatchObject([{ gatewayId: oldBuilder }]);
+  });
 
   async function retainNativeReturn(h: Awaited<ReturnType<typeof sharedCheckpoint>>, options: {
     completedAt?: number; priorJournal?: "missing" | "mismatch"; homeDiskId?: string;
@@ -1068,7 +1151,7 @@ describe("automatic Shared durable source checkpoint", () => {
     await expect(h.reserve(exclusion.excludedAgentIds)).resolves.toMatchObject({ restorePending: true });
     expect(await h.store.workspaces.projects.get(slug, "shelved")).toMatchObject({ archived: true, commercialLifecycleStatus: "archived" });
     expect((await h.store.users.records.get(uid))?.agents.agentIds).toContain(agentId);
-    if (hasStore) expect(await h.store.users.agentStores.list(uid)).toEqual([expect.objectContaining({ agentId, storeId: "archived-store" })]);
+    if (hasStore) expect(await h.store.users.agentStores.list(uid)).toContainEqual(expect.objectContaining({ agentId, storeId: "archived-store" }));
   });
 
   it.each([
@@ -1285,6 +1368,8 @@ describe("parked automatic Shared rebuild retarget", () => {
       startedAt: claimStartedAt, completedAt: null, steps: [],
       input: { uid, userSlug: slug, fromGatewayId: sourceGw, toGatewayId: oldTargetGw, source: "continuous-placement-policy" },
     });
+    await store.users.agentStores.put(uid, { kind: "agent", agentId: schedule.agentIds[0]!, storeId: "11111111-2222-4333-8444-555555555555",
+      schema: "octogee_agent_source1111111111", gatewayId: sourceGw, generation: null, assignmentEpoch: sourceEpoch, recordedAt: now - 500 });
     await armAutomaticSharedRebuild(store, { operationId: retargetOpId, claimStartedAt }, {
       sourceAssignmentEpoch: sourceEpoch,
       source: { podUid: "src-pod", podName: "src-pod-name", release: releaseWitness(1, sourceBuild) },

@@ -5650,7 +5650,10 @@ describe("automatic unequal-runtime Shared rebuild", () => {
     await store.journal.operations.create(operation);
     await store.users.records.setFence(uid, "migration", { state: "moving", operationId, startedAt: 4_200 }, "absent");
     const order: string[] = [];
+    await store.users.agentStores.put(uid, { kind: "agent", agentId: "octogee-alice-coach", storeId: "old",
+      schema: "old_schema", gatewayId: fromGatewayId, assignmentEpoch: 4, generation: null, recordedAt: 1 });
     const owner: NonNullable<MigrateUserDeps["automaticSharedRuntime"]> = {
+      verifySharedStores: vi.fn(async (_proof, commit) => commit()),
       store, withRuntimeLock: work => work(), assertSourceCapability: vi.fn(async () => undefined), assertTargetEligibility: vi.fn(async () => undefined), podUrl: vi.fn(async gatewayId => gatewayId), sourceRecoveryUrl: vi.fn(async gatewayId => gatewayId),
       preflight: vi.fn(async () => { order.push("preflight"); return { configRevision: SOURCE_SYSTEM_CONFIG_COMMIT, skippedSettings: [] }; }),
       exclude: vi.fn(async () => {
@@ -5691,6 +5694,52 @@ describe("automatic unequal-runtime Shared rebuild", () => {
     };
     return { h, owner, operation, store, uid, fromGatewayId, toGatewayId, order };
   }
+
+  it.each([false, true])("repairs a legacy Builder return and finishes the original Shared restore (parked=%s)", async parked => {
+    const { h, owner, operation, store, uid, fromGatewayId, toGatewayId } = await fixture();
+    const { runStalledOperationObserverTick } = await import("../operation-stall.js");
+    const { waitingForSharedStores } = await import("../operation-queue.js");
+    const handler = createMigrateUserHandler(h.deps);
+    const error = "409 fresh_runtime_store_conflict";
+    vi.mocked(h.client.restoreTarget).mockRejectedValueOnce(new Error(error));
+    expect(await handler(operation, h.ctx)).toMatchObject({ success: false });
+    const dispatch = (await store.journal.operations.get(operation.id))!.restoreAttempt!;
+    const builder = "builder-alice";
+    const slug = "alice";
+    await store.journal.operations.create(mkOp({ id: "return", inputUid: uid, origin: "automatic", status: "succeeded",
+      createdAt: 100, startedAt: 200, completedAt: 600, cutoverCommittedAt: 510,
+      input: { uid, userSlug: slug, source: "builder-activation-lease", fromGatewayId: builder, toGatewayId: fromGatewayId },
+      schedulerHandoff: { uid, slug, migrationId: "mig-return:scheduler:1:claim:200", fromGatewayId: builder, toGatewayId: fromGatewayId,
+        forwardRecovery: { phase: "source-flushed", schemaVersion: 1, sourceEpoch: 3 } },
+      steps: [{ name: "transfer-agent-store", status: "done", startedAt: 300, completedAt: 450 }] }));
+    const source = (await store.gateways.assignments.get(fromGatewayId, uid))!;
+    await store.gateways.assignments.put({ ...source, createdAt: 500 });
+    await store.users.agentStores.put(uid, { kind: "agent", agentId: "octogee-alice-coach", storeId: "old",
+      schema: "old_schema", gatewayId: builder, assignmentEpoch: 3, generation: null, recordedAt: 400 });
+    if (parked) {
+      await store.journal.operations.patch(operation.id, { status: "pending", startedAt: null, firstStartedAt: 4_000, attempts: 4,
+        attemptHistory: [{ attempt: 4, startedAt: 4_000, completedAt: 4_500, error, classification: "transient", steps: [] }],
+        stallPark: { parkedAt: 4_900, reason: "repeated-failure", repeatedError: error, lastError: error, attempts: 4,
+          consecutiveFailures: 4, stuckSince: 4_000, stalledSince: 4_500, queuedBehind: [], auditId: "park" } });
+      const messages: string[] = [];
+      const observe = () => runStalledOperationObserverTick({ store, namespace: "test", now: () => 5_000,
+        log: message => messages.push(message), verifySharedStores: owner.verifySharedStores });
+      const blocked = (await store.journal.operations.get(operation.id))!;
+      expect(waitingForSharedStores(blocked, 5_000)).toBe(true);
+      expect(waitingForSharedStores({ ...blocked, restoreAttempt: { ...dispatch, freshRuntimeStoreReceipt: {} } }, 5_000)).toBe(false);
+      expect(await observe(), messages.join(" ")).toEqual([]);
+      const resumed = (await store.journal.operations.get(operation.id))!;
+      expect(resumed.stallPark).toMatchObject({ resumedBy: "fleet-controller", resumedAt: 5_000 });
+      expect(await store.journal.audits.get(resumed.stallPark!.resumeAuditId!)).toMatchObject({ status: "completed" });
+      await observe();
+      await store.journal.operations.patch(operation.id, { status: "running", startedAt: 4_000 });
+    }
+    expect(await handler(operation, h.ctx)).toMatchObject({ success: true });
+    expect(owner.verifySharedStores).toHaveBeenCalledTimes(1);
+    expect(owner.exclude).toHaveBeenCalledTimes(1);
+    expect((await store.journal.operations.get(operation.id))?.restoreAttempt?.attemptId).toBe(dispatch.attemptId);
+    expect(await store.gateways.assignments.get(toGatewayId, uid)).toMatchObject({ state: "serving", epoch: 5 });
+  });
 
   it("stages disabled declarations inside the scheduler snapshot without calling cron.add while held and restores full delivery after ingress and activate", async () => {
     const { h, operation, store, uid, order } = await fixture();
@@ -6183,7 +6232,10 @@ describe("automatic unequal-runtime Shared rebuild", () => {
     let clock = now;
     let activeClaimStartedAt = attempt1StartedAt;
     const events: string[] = [];
+    await store.users.agentStores.put(uid, { kind: "agent", agentId: "octogee-alice-coach", storeId: "old",
+      schema: "old_schema", gatewayId: fromGatewayId, assignmentEpoch: sourceEpoch, generation: null, recordedAt: 1 });
     const owner: NonNullable<MigrateUserDeps["automaticSharedRuntime"]> = {
+      verifySharedStores: vi.fn(async (_proof, commit) => commit()),
       store,
       withRuntimeLock: work => work(),
       assertSourceCapability: vi.fn(async () => undefined),
@@ -6421,6 +6473,7 @@ describe("automatic unequal-runtime Shared rebuild", () => {
     let activeClaimStartedAt = attempt1StartedAt;
     const events: string[] = [];
     h.deps.automaticSharedRuntime = {
+      verifySharedStores: vi.fn(async (_proof, commit) => commit()),
       store,
       withRuntimeLock: work => work(),
       assertSourceCapability: vi.fn(async () => undefined),
