@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { verifyAgentControlRouterRequest } from "@octogee/core/http/agent-control-signatures";
+import { verifyAgentControlRouterRequest } from "@octogee/shared/server/agent-control-signatures";
 import { createMattermostCallbackRouterServer } from "./server.js";
 import { signingKey, verificationKey } from "./test-setup/signature-keys.js";
 

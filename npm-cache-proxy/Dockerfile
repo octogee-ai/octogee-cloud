@@ -11,19 +11,15 @@ WORKDIR /workspace
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
 COPY vendor/picomatch/ ./vendor/picomatch/
 COPY shared/package.json ./shared/
-COPY core/package.json ./core/
 COPY npm-cache-proxy/package.json ./npm-cache-proxy/
 RUN pnpm install --frozen-lockfile --ignore-scripts --filter @octogee/npm-cache-proxy...
 
 COPY shared/tsconfig.json ./shared/
 COPY shared/types/ ./shared/types/
 COPY shared/server/ ./shared/server/
-COPY core/tsconfig.json ./core/
-COPY core/src/ ./core/src/
 COPY npm-cache-proxy/tsconfig.json ./npm-cache-proxy/
 COPY npm-cache-proxy/src/ ./npm-cache-proxy/src/
 RUN pnpm --filter @octogee/shared build \
-    && pnpm --filter @octogee/core build \
     && pnpm --filter @octogee/npm-cache-proxy build
 
 FROM node:26.13.0-slim@sha256:5adad64f9a1fca2d51972caa65983634c8a774eb300d72b20f7f2a0f60368072
@@ -38,12 +34,10 @@ WORKDIR /workspace
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
 COPY vendor/picomatch/ ./vendor/picomatch/
 COPY shared/package.json ./shared/
-COPY core/package.json ./core/
 COPY npm-cache-proxy/package.json ./npm-cache-proxy/
 RUN pnpm install --frozen-lockfile --prod --ignore-scripts --filter @octogee/npm-cache-proxy... && pnpm store prune
 
 COPY --from=builder /workspace/shared/dist ./shared/dist
-COPY --from=builder /workspace/core/dist ./core/dist
 COPY --from=builder /workspace/npm-cache-proxy/dist ./npm-cache-proxy/dist
 WORKDIR /workspace/npm-cache-proxy
 

@@ -1,7 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { logger } from "@octogee/core/http/logging";
-
 describe("npm cache proxy entry point", () => {
   afterEach(() => {
     vi.unstubAllEnvs();
@@ -10,7 +8,7 @@ describe("npm cache proxy entry point", () => {
 
   it("names its log lines npm-cache-proxy", async () => {
     vi.stubEnv("NPM_CACHE_UPSTREAM_REGISTRY_URL", "https://us-npm.pkg.dev/example-project/npm/");
-    await import("./main.js");
+    const { logger } = await import("./main.js");
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => undefined);
 
     logger.info("proxy line");

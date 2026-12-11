@@ -1,7 +1,8 @@
+import { CONTROL_UI_COMMAND_PATH } from "@octogee/shared/server/agent-control-signatures";
 import type { ChannelCommandSpec, ManagedChannelHost } from "../channel-host/types.js";
 
+export { CONTROL_UI_COMMAND_PATH };
 export const CONTROL_UI_COMMAND_TRIGGER = "ui";
-export const CONTROL_UI_COMMAND_PATH = "/internal/mattermost/commands/control-ui";
 
 const CALLBACK_ROUTER_PORT = 3001;
 const KUBERNETES_NAMESPACE = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/;

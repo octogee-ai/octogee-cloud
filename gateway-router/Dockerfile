@@ -11,19 +11,15 @@ WORKDIR /workspace
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
 COPY vendor/picomatch/ ./vendor/picomatch/
 COPY shared/package.json ./shared/
-COPY core/package.json ./core/
 COPY gateway-router/package.json ./gateway-router/
 RUN pnpm install --frozen-lockfile --ignore-scripts --filter @octogee/gateway-router...
 
 COPY shared/tsconfig.json ./shared/
 COPY shared/types/ ./shared/types/
 COPY shared/server/ ./shared/server/
-COPY core/tsconfig.json ./core/
-COPY core/src/ ./core/src/
 COPY gateway-router/tsconfig.json ./gateway-router/
 COPY gateway-router/src/ ./gateway-router/src/
 RUN pnpm --filter @octogee/shared build \
-    && pnpm --filter @octogee/core build \
     && pnpm --filter @octogee/gateway-router build
 
 FROM node:26.13.0-slim@sha256:5adad64f9a1fca2d51972caa65983634c8a774eb300d72b20f7f2a0f60368072
@@ -38,12 +34,10 @@ WORKDIR /workspace
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
 COPY vendor/picomatch/ ./vendor/picomatch/
 COPY shared/package.json ./shared/
-COPY core/package.json ./core/
 COPY gateway-router/package.json ./gateway-router/
 RUN pnpm install --frozen-lockfile --prod --ignore-scripts --filter @octogee/gateway-router... && pnpm store prune
 
 COPY --from=builder /workspace/shared/dist ./shared/dist
-COPY --from=builder /workspace/core/dist ./core/dist
 COPY --from=builder /workspace/gateway-router/dist ./gateway-router/dist
 WORKDIR /workspace/gateway-router
 

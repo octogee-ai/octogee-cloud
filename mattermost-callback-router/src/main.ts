@@ -1,7 +1,7 @@
-import { logger, setLogService } from "@octogee/core/http/logging";
+import { createServiceLogger } from "@octogee/shared/server/service-logger";
 import { createMattermostCallbackRouterServer } from "./server.js";
 
-setLogService("mattermost-callback-router");
+export const logger = createServiceLogger("mattermost-callback-router");
 
 const PORT = Number(process.env.PORT ?? "3001");
 

@@ -3,8 +3,6 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { logger } from "@octogee/core/http/logging";
-
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 describe("gateway router entry point", () => {
@@ -13,7 +11,7 @@ describe("gateway router entry point", () => {
   });
 
   it("names its log lines gateway-router", async () => {
-    await import("./main.js");
+    const { logger } = await import("./main.js");
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => undefined);
 
     logger.info("router line");

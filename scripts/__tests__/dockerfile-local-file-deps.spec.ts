@@ -12,16 +12,26 @@ const dockerfiles = [...new Set(PLATFORMS.flatMap((platform: string) =>
   Object.values(cloudBakePlan({ registry: "registry.example/octogee/images", sha: "a".repeat(40), platform, root }).target)
     .map((target) => (target as { dockerfile: string }).dockerfile)))].sort();
 
-const SERVICE_DOCKERFILES = [
+const CORE_SERVICE_DOCKERFILES = [
   "fleet-controller/Dockerfile",
   "gateway-edge/Dockerfile",
-  "gateway-router/Dockerfile",
   "llm-broker/Dockerfile",
-  "mattermost-callback-router/Dockerfile",
-  "npm-cache-proxy/Dockerfile",
   "platform-api/Dockerfile",
   "provisioning-service/Dockerfile",
 ] as const;
+
+const SHARED_ONLY_SERVICE_DOCKERFILES = [
+  "gateway-router/Dockerfile",
+  "mattermost-callback-router/Dockerfile",
+  "npm-cache-proxy/Dockerfile",
+] as const;
+
+const SERVICE_DOCKERFILES = [
+  ...CORE_SERVICE_DOCKERFILES,
+  ...SHARED_ONLY_SERVICE_DOCKERFILES,
+] as const;
+
+const SHARED_ONLY_SET = new Set<string>(SHARED_ONLY_SERVICE_DOCKERFILES);
 
 describe("platform image Dockerfiles (pnpm workspaces)", () => {
   it("covers every Dockerfile the platform image build uses", () => {
@@ -39,21 +49,33 @@ describe("platform image Dockerfiles (pnpm workspaces)", () => {
   });
 
   it.each(SERVICE_DOCKERFILES)(
-    "%s installs from pnpm-workspace.yaml + pnpm-lock.yaml and builds shared/core from source",
+    "%s installs from pnpm-workspace.yaml + pnpm-lock.yaml and builds workspace deps from source",
     (file) => {
       const source = fs.readFileSync(path.join(root, file), "utf8");
       const serviceDir = path.dirname(file);
+      const sharedOnly = SHARED_ONLY_SET.has(file);
 
       expect(source).toContain("COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./");
       expect(source).toContain("COPY vendor/picomatch/ ./vendor/picomatch/");
       expect(source).toContain("COPY shared/package.json ./shared/");
-      expect(source).toContain("COPY core/package.json ./core/");
       expect(source).toContain(`COPY ${serviceDir}/package.json ./${serviceDir}/`);
       expect(source).toContain(`RUN pnpm install --frozen-lockfile --ignore-scripts --filter @octogee/${serviceDir}...`);
       expect(source).toContain(`RUN pnpm install --frozen-lockfile --prod --ignore-scripts --filter @octogee/${serviceDir}...`);
       expect(source).toContain("pnpm --filter @octogee/shared build");
-      expect(source).toContain("pnpm --filter @octogee/core build");
       expect(source).toContain(`pnpm --filter @octogee/${serviceDir} build`);
+
+      if (sharedOnly) {
+        const pkg = JSON.parse(fs.readFileSync(path.join(root, serviceDir, "package.json"), "utf8")) as {
+          dependencies?: Record<string, string>;
+        };
+        expect(pkg.dependencies?.["@octogee/core"]).toBeUndefined();
+        expect(source).not.toContain("core/package.json");
+        expect(source).not.toContain("@octogee/core");
+        expect(source).not.toContain("core/dist");
+      } else {
+        expect(source).toContain("COPY core/package.json ./core/");
+        expect(source).toContain("pnpm --filter @octogee/core build");
+      }
 
       expect(source).not.toContain("COPY core/dist");
       expect(source).not.toContain("COPY shared/dist");

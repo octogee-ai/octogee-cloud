@@ -4,10 +4,10 @@ import { isValidGatewayId } from "@octogee/shared/types/glm";
 import {
   assertAgentControlRouterSigningKey,
   CONTROL_UI_COMMAND,
+  CONTROL_UI_COMMAND_PATH,
   signAgentControlRouterRequest,
   signMattermostCommandRequest,
-} from "@octogee/core/http/agent-control-signatures";
-import { CONTROL_UI_COMMAND_PATH } from "@octogee/core/mattermost/control-ui-command";
+} from "@octogee/shared/server/agent-control-signatures";
 
 const MAX_BODY_BYTES = 64 * 1024;
 const BODY_TIMEOUT_MS = 10_000;

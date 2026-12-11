@@ -278,6 +278,14 @@
       "types": "./dist/server/surge-openclaw-process.d.ts",
       "default": "./dist/server/surge-openclaw-process.js"
     },
+    "./server/internal-fetch": {
+      "types": "./dist/server/internal-fetch.d.ts",
+      "default": "./dist/server/internal-fetch.js"
+    },
+    "./server/agent-control-signatures": {
+      "types": "./dist/server/agent-control-signatures.d.ts",
+      "default": "./dist/server/agent-control-signatures.js"
+    },
     "./types/native-mobile": {
       "types": "./dist/types/native-mobile.d.ts",
       "default": "./dist/types/native-mobile.js"
@@ -489,6 +497,12 @@
       ],
       "server/surge-openclaw-process": [
         "dist/server/surge-openclaw-process.d.ts"
+      ],
+      "server/internal-fetch": [
+        "dist/server/internal-fetch.d.ts"
+      ],
+      "server/agent-control-signatures": [
+        "dist/server/agent-control-signatures.d.ts"
       ],
       "types/agent-store-cells": [
         "dist/types/agent-store-cells.d.ts"
