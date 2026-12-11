@@ -451,6 +451,12 @@ describe("applyPreBootPatches — Shared allowlist", () => {
     expect(applyPreBootPatches(config, { GATEWAY_CLASS: "shared" })).toBe(false);
   });
 
+  it("retains the bootstrap profile until an explicit Shared allowlist exists", () => {
+    const config = { tools: { profile: "coding" as const } };
+    applyPreBootPatches(config, { GATEWAY_CLASS: "shared" });
+    expect(config.tools.profile).toBe("coding");
+  });
+
   it("preserves a Builder's selected profile", () => {
     const config = { tools: { profile: "coding" as const } };
     applyPreBootPatches(config, { GATEWAY_CLASS: "isolated" });

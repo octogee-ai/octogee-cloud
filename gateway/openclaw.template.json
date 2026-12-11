@@ -102,6 +102,7 @@
     "entries": {}
   },
   "tools": {
+    "profile": "coding",
     "elevated": {
       "enabled": false
     },

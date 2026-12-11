@@ -103,7 +103,8 @@ function ensureNullishObjectProperty(
 
 function removeSharedToolProfile(config: OpenClawConfig): boolean {
   const tools = objectProperty(config, "tools");
-  return tools !== null && Object.hasOwn(tools, "profile") && Reflect.deleteProperty(tools, "profile");
+  if (!tools || !Array.isArray(tools.allow) || tools.allow.length === 0) return false;
+  return Object.hasOwn(tools, "profile") && Reflect.deleteProperty(tools, "profile");
 }
 
 function removeRetiredCompactionMode(config: OpenClawConfig): boolean {
