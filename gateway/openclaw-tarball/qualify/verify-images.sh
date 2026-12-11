@@ -26,6 +26,12 @@ qualify_image() {
     -v "$(pwd)/gateway/openclaw-tarball/qualify/verify-runtime.sh:/tmp/verify-runtime.sh:ro" \
     --entrypoint bash "$image" /tmp/verify-runtime.sh
 
+  if [[ "$class" == isolated ]]; then
+    docker run --rm --network cloudbuild -e DSN="$DSN" \
+      -v "$(pwd)/gateway/openclaw-tarball/qualify/verify-retained-builder-prelaunch.mjs:/octogee/scripts/verify-retained-builder-prelaunch.mjs:ro" \
+      --entrypoint /octogee/scripts/node_modules/.bin/tsx "$image" /octogee/scripts/verify-retained-builder-prelaunch.mjs
+  fi
+
   local container
   container=$(docker run -d --entrypoint openclaw "$image" gateway run --allow-unconfigured --bind loopback --port 18789)
   local healthy=0

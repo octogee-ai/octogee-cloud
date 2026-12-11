@@ -647,6 +647,27 @@ async function cleanupFailedRsyncTransfer(params: {
   });
 }
 
+async function finishTargetImport(
+  send: (body: Record<string, unknown>) => Promise<TransferImportResponse>,
+  body: Record<string, unknown>,
+  targetPodUid: string | undefined,
+  attemptId: string,
+): Promise<TransferImportResponse> {
+  let result: TransferImportResponse;
+  try {
+    result = await send(body);
+  } catch (error) {
+    if (!body.acknowledgeBuilderHandoff) throw error;
+    result = await send({ ...body, readBuilderHandoffOnly: true }).catch(() => { throw error; });
+  }
+  if (body.acknowledgeBuilderHandoff &&
+      (!targetPodUid || result.builderHandoff?.targetPodUid !== targetPodUid ||
+       result.builderHandoff.transferAttemptId !== attemptId)) {
+    throw new Error("Builder handoff acknowledgment does not match the target transfer attempt");
+  }
+  return result;
+}
+
 export function createRsyncMigrationTransfer(
   deps: RSyncMigrationTransferDeps,
 ): MigrationClient["transferState"] {
@@ -781,17 +802,20 @@ export function createRsyncMigrationTransfer(
         slug: input.slug,
         rpcPhase: "finish-rsync-import",
         mode,
+        acknowledgeBuilderHandoff: input.acknowledgeBuilderHandoff,
         ...(input.preserveSource ? { preserveSource: true as const, loadStrategy: "expedited" as const } : {}),
         ...buildAnchorPayload(finishAnchorOnly, input.workspaceAnchorCommit, input.workspaceAnchorProjectCommits),
       };
-      const finished = await measure(finishLabel, input.toGatewayId, () => control<TransferImportResponse>({
+      const sendFinish = (body: Record<string, unknown>) => control<TransferImportResponse>({
         transportId: toTransportId,
         gatewayId: input.toGatewayId,
         pathSuffix: "/finish-rsync-import",
         migrationId: input.migrationId,
-        body: finishBody,
+        body,
         baseUrl: targetBaseUrl,
-      }));
+      });
+      const finished = await measure(finishLabel, input.toGatewayId, () =>
+        finishTargetImport(sendFinish, finishBody, resolvedTargetPod.uid, claimed.attemptId));
       if (mode === "final") {
         await measure("target-readiness", input.toGatewayId, () => waitForTargetReady({
           fetchImpl,

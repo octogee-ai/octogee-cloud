@@ -2,6 +2,9 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { execFileSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
+import { publishAnchor } from "../lib/postgres-anchor-file.js";
+import * as heldFiles from "../lib/held-files.js";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -2651,16 +2654,29 @@ describe("Isolated prelaunch config", () => {
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
 
-  it("writes the gateway class policy's voice tools into the prelaunch config", async () => {
+  it("projects current Builder config while preserving the accepted config commit", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "isolated-prelaunch-policy-"));
     const repo = path.join(root, "system_config");
     fs.mkdirSync(repo);
     const env = withUserClaim({ OPENCLAW_DIR: root, GATEWAY_CLASS: "builder", GATEWAY_RUNTIME_KIND: "gce-vm",
       GATEWAY_COMPUTER_DESKTOP: "omarchy", API_PUBLIC_URL: "https://api.example.test" }, "alice");
     const accepted = {
-      agents: { entries: { "octogee-alice-coach": { workspace: path.join(root, "customers/alice") } } },
+      agents: {
+        defaults: { compaction: { mode: "safeguard", keepRecentTokens: 4096 } },
+        entries: { "octogee-alice-coach": { workspace: path.join(root, "customers/alice") } },
+      },
       plugins: { allow: ["mattermost", "anthropic"], entries: { "octogee-voice-tools": { config: {} } } },
     };
+    const anchor = { storeId: "d5599efc-319e-455b-8e54-27e941fd29dc", schema: "octogee_retained" };
+    const agentIds = ["octogee-alice-coach", "octogee-alice-proj-car-coach", "octogee-bob-coach"];
+    const stores = agentIds.map(id => path.join(root, "agents", id, "agent", "openclaw-agent.sqlite"));
+    for (const file of stores) await publishAnchor(file, anchor);
+    const legacy = path.join(root, "agents", "octogee-alice-proj-legacy-coach", "agent", "openclaw-agent.sqlite");
+    fs.mkdirSync(path.dirname(legacy), { recursive: true });
+    const legacyDatabase = new DatabaseSync(legacy);
+    legacyDatabase.exec("CREATE TABLE conversations (id INTEGER)");
+    legacyDatabase.close();
+    const retainedBytes = stores.slice(0, 2).map(file => fs.readFileSync(file));
     writeJson(path.join(repo, "openclaw.json"), accepted);
     execFileSync("git", ["init", "-b", "main"], { cwd: repo });
     execFileSync("git", ["add", "openclaw.json"], { cwd: repo });
@@ -2674,19 +2690,43 @@ describe("Isolated prelaunch config", () => {
       config.plugins.entries["octogee-voice-tools"].enabled = true;
       fs.writeFileSync(configPath, JSON.stringify(config));
     });
-    let patch = {} as { plugins: { allow: string[]; entries: Record<string, { enabled?: boolean }> } };
+    let patch = {} as { agents: { defaults: { compaction: object } }; plugins: { allow: string[]; entries: Record<string, { enabled?: boolean }> } };
     const nativeWrite = vi.fn(async (args: string[]) => {
       patch = JSON.parse(fs.readFileSync(args[args.indexOf("--file") + 1], "utf8")) as typeof patch;
       return { code: 0, stdout: "" };
     });
+    const checkedDescriptor = path.join(root, "proc", "123", "fd", "7");
+    fs.mkdirSync(path.dirname(checkedDescriptor), { recursive: true });
+    fs.symlinkSync(fs.realpathSync(stores[0]), checkedDescriptor);
+    const assertNotHeld = heldFiles.assertNotHeld;
+    const checkHeld = vi.spyOn(heldFiles, "assertNotHeld")
+      .mockImplementation((match, _procRoot, options) => assertNotHeld(match, path.join(root, "proc"), options));
     try {
+      await expect(prepareIsolatedPrelaunchConfig(root, "alice", env, nativeWrite, policy)).rejects.toThrow("still held open");
+      expect(stores.every(file => fs.existsSync(file))).toBe(true);
+      fs.unlinkSync(checkedDescriptor);
       await prepareIsolatedPrelaunchConfig(root, "alice", env, nativeWrite, policy);
-      expect(policy).toHaveBeenCalledTimes(1);
+      expect(policy).toHaveBeenCalledTimes(2);
+      const backupRoot = path.join(root, ".octogee-prelaunch-anchors");
+      const [backup] = fs.readdirSync(backupRoot);
+      for (const [index, file] of stores.slice(0, 2).entries()) {
+        expect(fs.existsSync(file)).toBe(false);
+        expect(fs.readFileSync(path.join(backupRoot, backup, `${agentIds[index]}.sqlite`))).toEqual(retainedBytes[index]);
+      }
+      expect(fs.existsSync(stores[2])).toBe(true);
+      expect(fs.existsSync(legacy)).toBe(true);
+      expect(patch.agents.defaults.compaction).toEqual({ keepRecentTokens: 4096 });
       expect(patch.plugins.allow).toEqual(expect.arrayContaining(["octogee-voice-tools", "talk-voice", "browser"]));
       expect(patch.plugins.entries["octogee-voice-tools"].enabled).toBe(true);
-      expect(JSON.parse(fs.readFileSync(path.join(repo, "openclaw.json"), "utf8"))).toEqual(accepted);
+      expect(JSON.parse(fs.readFileSync(path.join(repo, "openclaw.json"), "utf8"))).toEqual({
+        ...accepted, agents: { ...accepted.agents, defaults: { compaction: { keepRecentTokens: 4096 } } },
+      });
+      expect(JSON.parse(execFileSync("git", ["show", "HEAD:openclaw.json"], { cwd: repo, encoding: "utf8" }))).toEqual(accepted);
       expect(fs.readdirSync(root).filter(name => name.startsWith(".prelaunch-"))).toEqual([]);
-    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    } finally {
+      checkHeld.mockRestore();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
   describe("when the gateway class policy fails", () => {

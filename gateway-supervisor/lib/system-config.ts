@@ -1,9 +1,10 @@
-import { applyPreBootPatches } from "../entrypoints/pre-boot-config.js";
+import { applyPreBootPatches, removeRetiredCompactionMode } from "../entrypoints/pre-boot-config.js";
 import { localStateStoreKind, localStateStorePath } from "./openclaw-state-store.js";
 import { agentIdsFromConfig } from "@octogee/core/byosub-restore";
 import { runOpenClaw, type OpenClawCommand } from "./openclaw-cli.js";
 import { redactSecrets } from "@octogee/shared/types/secret-redaction";
 import { clearMountedMarker } from "./local-default-agent-wired.js";
+import { preservePrelaunchAgentAnchors } from "./agent-anchor-record.js";
 import { disableSystemConfigWatch, isSystemConfigRuntimeProjection } from "./system-config-watch-state.js";
 import { assertHeldRestoreConfigContents } from "./fresh-runtime-stores.js";
 import { execFile } from "node:child_process";
@@ -1316,6 +1317,15 @@ export function readDurableSystemConfigHeadForSlug(
   return head;
 }
 
+export function readBuilderHandoffSystemConfigCommit(slug: string, openclawDir = OPENCLAW_DIR): string {
+  const acceptedCommit = readDurableSystemConfigHeadForSlug(slug, { openclawDir });
+  const localCommit = systemConfigGitRunner(slug)(systemConfigDir(openclawDir), GIT_REV_PARSE_HEAD);
+  if (localCommit !== acceptedCommit) {
+    throw new Error(`Builder handoff local system config for ${slug} is not the accepted revision`);
+  }
+  return acceptedCommit;
+}
+
 const HELD_RUNTIME_CONFIG_FILE = /^openclaw\.json(?:\.bak(?:\.\d+)?|\.last-good)?$/u;
 const SYSTEM_CONFIG_CHECKOUT_METADATA = [SYSTEM_CONFIG_METADATA_FILENAME, SYSTEM_CONFIG_GITIGNORE_FILENAME] as const;
 
@@ -2616,6 +2626,14 @@ export async function prepareIsolatedPrelaunchConfig(
   config.cron = { ...asRecord(config.cron), enabled: false };
   if (asRecord(config.talk)) config.talk = { ...asRecord(config.talk), agentId: SAFE_DEFAULT_AGENT_ID };
   await writeIsolatedPrelaunchConfig(openclawDir, config, acceptedAgentIds, env, run);
+  await preservePrelaunchAgentAnchors(openclawDir, slug, defaultLog);
+}
+
+function normalizePrelaunchWorkingConfig(configPath: string): UnknownRecord {
+  const current = readTrackedConfigObject(fs.readFileSync(configPath, "utf8"));
+  if (!current) throw new Error("Isolated prelaunch requires a readable current config");
+  if (removeRetiredCompactionMode(current)) atomicWrite(configPath, `${JSON.stringify(current, null, 2)}\n`);
+  return current;
 }
 
 async function writeIsolatedPrelaunchConfig(
@@ -2623,8 +2641,8 @@ async function writeIsolatedPrelaunchConfig(
 ): Promise<void> {
   const agents = asRecord(config.agents)!;
   delete config.meta;
-  const current = readTrackedConfigObject(fs.readFileSync(systemConfigPath(openclawDir), "utf8"));
-  if (!current) throw new Error("Isolated prelaunch requires a readable current config");
+  const configPath = systemConfigPath(openclawDir);
+  const current = normalizePrelaunchWorkingConfig(configPath);
   const entries = asRecord(agents.entries)!;
   for (const id of new Set([...acceptedAgentIds, ...agentIdsFromConfig(current)])) if (id !== SAFE_DEFAULT_AGENT_ID) entries[id] = null;
   for (const key of Object.keys(current)) if (key !== "meta" && !(key in config)) config[key] = null;
@@ -2642,7 +2660,7 @@ async function writeIsolatedPrelaunchConfig(
     fs.writeFileSync(patchFile, JSON.stringify(config), { mode: 0o600 });
     const result = await run(["config", "patch", "--file", patchFile, "--allow-size-drop",
       ...replacePaths.flatMap(key => ["--replace-path", key])], {
-      env: { ...env, OPENCLAW_STATE_DIR: openclawDir, OPENCLAW_CONFIG_PATH: systemConfigPath(openclawDir) },
+      env: { ...env, OPENCLAW_STATE_DIR: openclawDir, OPENCLAW_CONFIG_PATH: configPath },
     });
     if (result.code !== 0) {
       const diagnostic = redactSecrets(result.stderr?.trim() ?? "").slice(0, 2000);

@@ -20,6 +20,7 @@ import type {
   PrepareImportRequestBody,
 } from "@octogee/shared/types/fleet-controller";
 import {
+  ACTIVATION_MANIFEST_TRANSFER,
   USER_SYSTEM_CONFIG_TRANSFER,
   type MigrationHandlerDeps,
   removeUserWithSystemConfigWatchPaused,
@@ -67,6 +68,7 @@ import {
   assertLiveUserUnassigned,
 } from "./target-activation.js";
 import { deliverStagedImport } from "./staged-import.js";
+import { readBuilderHandoff, recordBuilderHandoff } from "./builder-handoff.js";
 import {
   SYSTEM_CONFIG_COMMIT,
   validProjectCommits,
@@ -373,13 +375,10 @@ type FinishAnchorRequestBody = FinishRsyncImportRequestBody & {
 };
 
 function acquireFinishImportContext(
-  req: Request,
+  parsed: NonNullable<ReturnType<typeof parseRsyncPhaseRequest<FinishAnchorRequestBody>>>,
   res: Response,
   deps: MigrationHandlerDeps,
-  log: typeof provisionerLog,
 ) {
-  const parsed = parseRsyncPhaseRequest<FinishAnchorRequestBody>(req, res, deps, "finish-rsync-import", log);
-  if (!parsed) return null;
   const { body, mode, configTransferMode } = parsed;
   const loadStrategy = validateMigrationLoadStrategy(body.loadStrategy, res);
   if (!loadStrategy) return null;
@@ -399,10 +398,57 @@ function acquireFinishImportContext(
   return { body, mode, configTransferMode, loadStrategy, key, session };
 }
 
+async function handleBuilderHandoffControlRequest(
+  deps: MigrationHandlerDeps,
+  { body, mode, configTransferMode }: NonNullable<ReturnType<typeof parseRsyncPhaseRequest<FinishAnchorRequestBody>>>,
+  res: Response,
+  log: typeof provisionerLog,
+): Promise<boolean> {
+  if (body.acknowledgeBuilderHandoff === undefined && body.readBuilderHandoffOnly === undefined) return false;
+  if (![
+    body.acknowledgeBuilderHandoff === true,
+    body.readBuilderHandoffOnly === undefined || body.readBuilderHandoffOnly === true,
+    mode === "final", configTransferMode === ACTIVATION_MANIFEST_TRANSFER,
+    deps.adapter.isIsolatedGateway?.() === true, deps.adapter.isConfiguredUser?.(body.slug) === true,
+    typeof body.transferAttemptId === "string" && body.transferAttemptId.length > 0,
+  ].every(Boolean)) {
+    res.status(400).json({ error: "invalid Builder handoff request" });
+    return true;
+  }
+  if (!body.readBuilderHandoffOnly) return false;
+  try {
+    const builderHandoff = await readBuilderHandoff(deps, body);
+    if (builderHandoff) res.status(200).json({ ...completedImportResponse(body, undefined), builderHandoff });
+    else res.status(404).json({ error: "Builder handoff acknowledgment unavailable" });
+  } catch (error) {
+    log(`[migration-rsync] Builder handoff replay failed migrationId=${body.migrationId}: ${error instanceof Error ? error.message : String(error)}`);
+    res.status(409).json({ error: "Builder handoff acknowledgment unavailable" });
+  }
+  return true;
+}
+
+async function finishImportResponse(
+  deps: MigrationHandlerDeps,
+  body: FinishAnchorRequestBody,
+  importedAuthority: Awaited<ReturnType<typeof deliverStagedImport>>,
+  verificationPending: string | undefined,
+  signal: AbortSignal,
+): Promise<ImportResponse> {
+  const response = completedImportResponse(body, verificationPending);
+  if (body.acknowledgeBuilderHandoff) {
+    if (verificationPending) throw new Error("Builder config application is still pending");
+    response.builderHandoff = await recordBuilderHandoff(deps, body, importedAuthority, signal);
+  }
+  return response;
+}
+
 export function createFinishRsyncImportHandler(deps: MigrationHandlerDeps): RequestHandler {
   const log = deps.log ?? provisionerLog;
   return (req, res) => withLogContext({}, async () => {
-    const acquired = acquireFinishImportContext(req, res, deps, log);
+    const parsed = parseRsyncPhaseRequest<FinishAnchorRequestBody>(req, res, deps, "finish-rsync-import", log);
+    if (!parsed) return;
+    if (await handleBuilderHandoffControlRequest(deps, parsed, res, log)) return;
+    const acquired = acquireFinishImportContext(parsed, res, deps);
     if (!acquired) return;
     const { body, mode, configTransferMode, loadStrategy, key, session } = acquired;
     finishingRsyncImports.add(key);
@@ -434,7 +480,7 @@ export function createFinishRsyncImportHandler(deps: MigrationHandlerDeps): Requ
       }
       const activation = await configuredUserActivationRequest(deps, body, mode, configTransferMode);
       const beforeRuntimePublish = mode === "final" ? await sharedTargetWorkspaceRestore(deps, body, session.importDir, controller.signal, session.stageDir) : undefined;
-      await deliverStagedImport({
+      const importedAuthority = await deliverStagedImport({
         preserveSource: body.preserveSource,
         ...(anchorOnly ? { preserveWorkspaceEntries: true } : {}),
         deps,
@@ -463,7 +509,7 @@ export function createFinishRsyncImportHandler(deps: MigrationHandlerDeps): Requ
         })
         : undefined;
       const activatedAt = Date.now();
-      const response = completedImportResponse(body, verificationPending);
+      const response = await finishImportResponse(deps, body, importedAuthority, verificationPending, controller.signal);
       await stopRsyncSession(session, preserveStage);
       sessionReleased = true;
       finishingRsyncImports.delete(key);

@@ -184,7 +184,7 @@ async function installAndUpgradeCarriedAgents(
   }
 }
 
-export async function deliverStagedImport(input: StagedImportInput): Promise<void> {
+export async function deliverStagedImport(input: StagedImportInput) {
   const { deps, session, log } = input;
   if (input.preserveSource && input.activation && !input.activation.live) {
     throw new Error("Isolated target did not finish normal startup before import; source retained");
@@ -222,6 +222,7 @@ export async function deliverStagedImport(input: StagedImportInput): Promise<voi
     const offlineTarget = await heldUserImport(input);
     await installAndUpgradeCarriedAgents(input, prepared, authorized, offlineTarget, copyFinalFiles);
     await installCodexStoreSnapshots({ prepared: codex, importDir: session.importDir, procRoot: deps.procRoot ?? PROC_ROOT, log, signal: input.signal });
+    return authorized?.authority;
   } finally {
     await discardCodexStoreSnapshots(codex, log);
   }

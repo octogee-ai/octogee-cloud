@@ -140,7 +140,6 @@ describe("fleet-controller agent-store cell routing and isolation", () => {
       readOperation: async () => null,
       readUserAgentIds: async () => [],
       readUserSnapshot: async () => null,
-      readGatewaySystemConfigCommit: async () => null,
       readOpenClawBuild: async () => null,
       commitCutover: vi.fn(),
       readScheduleTransfer: async () => null,

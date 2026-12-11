@@ -718,15 +718,6 @@ async function readGatewayHeartbeat(
   return runtime === null ? null : readHeartbeatLiveness(runtime as unknown as Record<string, unknown>);
 }
 
-async function readGatewaySystemConfigCommit(
-  state: GatewayRuntimeReader,
-  gatewayId: string,
-): Promise<string | null> {
-  const configStatus = (await state.fleetRegistry.get(gatewayId))?.heartbeat?.configStatus as { acceptedCommit?: unknown } | undefined;
-  const acceptedCommit = configStatus?.acceptedCommit;
-  return typeof acceptedCommit === "string" ? acceptedCommit : null;
-}
-
 async function syncGatewayModelKeySecrets(
   deps: ControllerDeps,
   gateways: readonly DurableGateway[],
@@ -3833,7 +3824,6 @@ async function buildHandlers(
     readScheduleTransfer: (uid, migrationId) => store.users.scheduleTransfers.get(uid, migrationId),
     saveScheduleTransfer: (uid, doc) => store.users.scheduleTransfers.put(uid, doc),
     recordScheduleRestore: (uid, migrationId, restore) => store.users.scheduleTransfers.patch(uid, migrationId, restore),
-    readGatewaySystemConfigCommit: (gatewayId) => readGatewaySystemConfigCommit(store, gatewayId),
     ...(centralOpenClawRuntimeComparison ? {
       compareInstalledOpenClaw: centralOpenClawRuntimeComparison,
       comparePairedSharedRuntime: createPairedSharedRuntimeComparison({ store, runKubectl: spawnKubectl, namespace: NAMESPACE, log: logFn }),
@@ -3861,6 +3851,7 @@ async function buildHandlers(
           toGatewayId: commit.toGatewayId,
           fromGatewayId: commit.fromGatewayId,
           flipMirror: commit.flipMirror,
+          ...(commit.builderHandoff ? { builderHandoff: commit.builderHandoff } : {}),
           assignment: {
             source: MIGRATE_USER_KIND,
             updatedByOperationId: null,

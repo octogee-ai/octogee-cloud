@@ -28,6 +28,7 @@ import { accountAllowsInteractiveAccess } from "@octogee/shared/types/account-li
 import type { FleetBrokerUserRestoreAuthority } from "@octogee/shared/types/fleet-broker";
 import { readWorkspaceMigrationMarker, type WorkspaceMigrationMarker, type WorkspaceMigrationPhase } from "@octogee/shared/types/workspace-migration";
 import {
+  type CutoverCommit,
   userMigrationV2GatewayRootFenceEqual,
   userMigrationV2GatewayRootFenceMatches,
 } from "./user-migration-v2.js";
@@ -1007,6 +1008,7 @@ export interface CutoverCommitParams {
     source: AssignmentSource;
     updatedByOperationId: string | null;
   } | null;
+  builderHandoff?: CutoverCommit["builderHandoff"];
   userMigrationV2Fence?: {
     claimStartedAt?: number;
     operationId: string;
@@ -1153,6 +1155,9 @@ async function commitCutoverInStore(
       });
       if (alreadyCommitted) return;
     }
+    if (params.builderHandoff) {
+      await recordBuilderHandoffAtCutover(tx, params, prior, params.builderHandoff);
+    }
     const activationSourceMove = await userActivationSourceCutoverMove({ tx, params, user, prior, targetRoot });
     const custodyUpdates = await readSharedAgentStoreCustodyUpdates(tx, params, prior, targetRoot);
     await seedDisklessActivationCheckpoints(tx, params, user, prior, targetRoot);
@@ -1167,6 +1172,29 @@ async function commitCutoverInStore(
 interface PriorAssignment {
   assignment: Assignment | null;
   epoch: number;
+}
+
+async function recordBuilderHandoffAtCutover(
+  tx: PlatformStateTransaction,
+  params: CutoverCommitParams,
+  prior: PriorAssignment,
+  { operationId, acknowledgment }: NonNullable<CutoverCommitParams["builderHandoff"]>,
+): Promise<void> {
+  const operation = await tx.journal.operations.get(operationId);
+  const handoff = operation?.schedulerHandoff;
+  if (!operation || !handoff || ![
+    operation.status === "running", operation.kind === MIGRATE_USER_OPERATION_KIND,
+    operation.cancellationRequestedAt === undefined || handoff.forwardRecovery !== undefined,
+    operation.startedAt === acknowledgment.claimStartedAt, acknowledgment.migrationId === `mig-${operationId}`,
+    handoff.uid === params.uid, handoff.slug === params.slug,
+    handoff.fromGatewayId === params.fromGatewayId, handoff.toGatewayId === params.toGatewayId,
+    prior.assignment?.state === "quiescing", prior.epoch === acknowledgment.sourceEpoch,
+    acknowledgment.uid === params.uid, acknowledgment.slug === params.slug,
+    acknowledgment.sourceGatewayId === params.fromGatewayId, acknowledgment.gatewayId === params.toGatewayId,
+  ].every(Boolean)) {
+    throw new FleetStatePreconditionError("Builder handoff no longer matches the active cutover");
+  }
+  await tx.journal.operations.patch(operationId, { schedulerHandoff: { ...handoff, builderAcknowledgment: acknowledgment } });
 }
 
 async function readSharedAgentStoreCustodyUpdates(

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { withLogContext } from "@octogee/shared/server/service-logger";
 import type { FleetBrokerProjectCheckoutScope } from "@octogee/shared/types/fleet-broker";
 import type {
+  BuilderHandoffAcknowledgment,
   ScheduleRecord,
   ScheduleRestoreFailureRecord,
   ScheduleRestoreResult,
@@ -28,6 +29,7 @@ import {
   MigrationTransportError,
   type CleanWorkspaceAnchor,
   type MigrationClient,
+  type TransferImportResponse,
 } from "./fleet-migration-client.js";
 import { isPermanentSchedulerRefusal } from "./scheduler-custody.js";
 
@@ -389,13 +391,12 @@ async function transferFinalWithAnchorFallback(
   client: MigrationClient,
   request: Parameters<MigrationClient["transferState"]>[0],
   log: (message: string) => void,
-): Promise<void> {
+): Promise<TransferImportResponse> {
   if (!request.anchorOnly || !request.workspaceAnchorCommit) {
-    await client.transferState(request);
-    return;
+    return client.transferState(request);
   }
   try {
-    await client.transferState(request);
+    return await client.transferState(request);
   } catch (error) {
     if (!isAnchorMismatchFallbackError(error)) throw error;
     log(`[user-migration-v2] anchor-only final transfer fell back to full delta migrationId=${request.migrationId} slug=${request.slug}: ${errorText(error)}`);
@@ -405,7 +406,7 @@ async function transferFinalWithAnchorFallback(
       workspaceAnchorProjectCommits: _projectCommits,
       ...fullDelta
     } = request;
-    await client.transferState(fullDelta);
+    return client.transferState(fullDelta);
   }
 }
 
@@ -821,9 +822,8 @@ export interface CutoverCommit {
   toGatewayId: string;
   fromGatewayId: string;
   flipMirror: boolean;
+  builderHandoff?: { operationId: string; acknowledgment: BuilderHandoffAcknowledgment };
 }
-
-export type TargetSystemConfigConvergence = "source-commit" | "target-commit";
 
 export interface UserMigrationV2RunDeps {
   client: MigrationClient;
@@ -843,7 +843,6 @@ export interface UserMigrationV2RunDeps {
   log: (msg: string) => void;
   reportStep?: (step: ReportedStep) => Promise<void> | void;
   setMigrationPhase?: (phase: WorkspaceMigrationPhase) => Promise<void>;
-  readTargetSystemConfigCommit?: (gatewayId: string) => Promise<string | null>;
   persistForwardRecovery?: (state: { sourceSystemConfigCommit?: string }) => Promise<void>;
   now?: () => number;
   wait?: (delayMs: number) => Promise<void>;
@@ -863,7 +862,8 @@ export interface UserMigrationV2RunInput {
   includeActivationManifest?: boolean;
   preserveSource?: true;
   verifyPreparedTarget?: true;
-  convergeTargetSystemConfig?: TargetSystemConfigConvergence;
+  convergeTargetSystemConfig?: "source-commit";
+  builderHandoff?: { sourceEpoch: number; claimStartedAt: number };
   userAgentStoreShardId?: string | null;
   sourceAgentStoreShardId?: string | null;
   targetAgentStoreShardId?: string | null;
@@ -880,7 +880,7 @@ export interface UserMigrationV2RunResult {
 type StepTimings = Readonly<Record<string, number>>;
 
 interface SystemConfigConvergence {
-  convergeTarget?: TargetSystemConfigConvergence;
+  convergeTarget?: "source-commit";
   sourceCommit?: string;
 }
 
@@ -893,6 +893,7 @@ interface UnifiedExecution {
   preDrainStarted: boolean;
   schedules: ScheduleTransferState;
   systemConfig: SystemConfigConvergence;
+  builderHandoff?: NonNullable<CutoverCommit["builderHandoff"]>;
   cleanWorkspaceAnchorCommit?: string;
   cleanWorkspaceAnchorProjectCommits?: Record<string, string>;
   phase: UserMigrationV2Phase;
@@ -986,12 +987,9 @@ async function convergeTargetSystemConfig(input: {
   systemConfig: SystemConfigConvergence;
 }): Promise<void> {
   const { deps } = input;
-  const expectedSystemConfigCommit = input.systemConfig.convergeTarget === "source-commit"
-    ? input.systemConfig.sourceCommit
-    : await deps.readTargetSystemConfigCommit?.(input.targetGatewayId);
+  const expectedSystemConfigCommit = input.systemConfig.sourceCommit;
   if (!expectedSystemConfigCommit) {
-    const holder = input.systemConfig.convergeTarget === "source-commit" ? "source" : `target ${input.targetGatewayId}`;
-    throw new Error(`${holder} has no accepted system config commit to converge ${input.slug} on`);
+    throw new Error(`source has no accepted system config commit to converge ${input.slug} on`);
   }
   const converge = await deps.client.flushGateway({
     migrationId: input.migrationId,
@@ -1134,6 +1132,26 @@ async function runUnifiedPreSyncedPhase(execution: UnifiedExecution): Promise<Us
   });
 }
 
+function acceptedBuilderHandoff(
+  input: UserMigrationV2RunInput,
+  imported: TransferImportResponse,
+): CutoverCommit["builderHandoff"] {
+  if (!input.builderHandoff) return undefined;
+  const { builderHandoff: acknowledgment } = imported;
+  if (!input.operationId || !acknowledgment || ![
+    imported.imported === true, !imported.verificationPending,
+    acknowledgment.migrationId === input.migrationId, acknowledgment.uid === input.uid,
+    acknowledgment.slug === input.slug, acknowledgment.gatewayId === input.toGatewayId,
+    acknowledgment.sourceGatewayId === input.fromGatewayId,
+    acknowledgment.sourceEpoch === input.builderHandoff.sourceEpoch,
+    acknowledgment.claimStartedAt === input.builderHandoff.claimStartedAt,
+    typeof acknowledgment.systemConfigCommit === "string" && SYSTEM_CONFIG_COMMIT.test(acknowledgment.systemConfigCommit),
+  ].every(Boolean)) {
+    throw new Error(`Builder ${input.toGatewayId} did not acknowledge the current handoff`);
+  }
+  return { operationId: input.operationId, acknowledgment };
+}
+
 async function runUnifiedSourceQuiescedPhase(
   execution: UnifiedExecution,
   clock: () => number,
@@ -1147,13 +1165,14 @@ async function runUnifiedSourceQuiescedPhase(
       });
     }
     const startedAt = clock();
-    await transferFinalWithAnchorFallback(deps.client, {
+    const imported = await transferFinalWithAnchorFallback(deps.client, {
       migrationId: input.migrationId,
       fromGatewayId: input.fromGatewayId,
       toGatewayId: input.toGatewayId,
       slug: input.slug,
       mode: "final",
       includeActivationManifest: input.includeActivationManifest,
+      ...(input.builderHandoff ? { acknowledgeBuilderHandoff: true as const } : {}),
       projectCheckoutScope: input.projectCheckoutScope,
       ...(input.preserveSource ? { preserveSource: true as const } : {}),
       ...(execution.cleanWorkspaceAnchorCommit
@@ -1167,6 +1186,7 @@ async function runUnifiedSourceQuiescedPhase(
         : {}),
     }, deps.log);
     const transferAndImportMs = clock() - startedAt;
+    execution.builderHandoff = acceptedBuilderHandoff(input, imported);
     if (!input.preserveSource && execution.systemConfig.convergeTarget) {
       await deps.setMigrationPhase?.("activating");
       await convergeTargetSystemConfig({
@@ -1193,8 +1213,9 @@ async function runUnifiedTargetVerifiedPhase(
       toGatewayId: input.toGatewayId,
       fromGatewayId: input.fromGatewayId,
       flipMirror: execution.crossGateway,
+      ...(execution.builderHandoff ? { builderHandoff: execution.builderHandoff } : {}),
     });
-    if (!input.preserveSource) return;
+    if (!input.preserveSource && !execution.builderHandoff) return;
     const startedAt = clock();
     await deps.client.resume({ migrationId: input.migrationId, gatewayId: input.toGatewayId, slug: input.slug, role: "target" });
     if (execution.systemConfig.convergeTarget) {
@@ -1279,7 +1300,7 @@ async function runNextUnifiedPhase(execution: UnifiedExecution): Promise<UserMig
     case "sourceQuiesced":
       return runUnifiedSourceQuiescedPhase(execution, clock);
     case "finalSynced":
-      if (input.preserveSource && !input.verifyPreparedTarget) {
+      if (execution.builderHandoff || (input.preserveSource && !input.verifyPreparedTarget)) {
         await reportUnifiedStep(deps, { name: "verify-target", status: "skipped" });
         execution.phase = "targetVerified";
         return null;

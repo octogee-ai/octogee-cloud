@@ -75,9 +75,9 @@ import {
   type ReportedStep,
   type ScheduleRestoreFailure,
   type ScheduleRestoreRecord,
-  type TargetSystemConfigConvergence,
   type UserMigrationV2CutoverFence,
   type UserMigrationV2RunDeps,
+  type UserMigrationV2RunInput,
   type UserMigrationV2RunResult,
 } from "@octogee/core/user-migration-v2";
 import { assertSameAgentStoreCell, isCrossCellMigrationError } from "@octogee/shared/types/agent-store-cells";
@@ -89,8 +89,6 @@ const TARGET_VERIFY_STEP = "verify-target";
 const RELEASED_ISOLATED_TARGET_ERROR = "User activation target released before cutover; source recovery required";
 const DEFAULT_AGENT_ATTACH_POLL_MS = 5_000;
 const BUILDER_BUILD_OBSERVATION_TIMEOUT_MS = 90_000;
-export const FRESH_TARGET_CONFIG_COMMIT_WAIT_MS = 120_000;
-const TARGET_CONFIG_COMMIT_POLL_MS = 5_000;
 
 // At most one migration per target gateway at a time. Enforced durably, before
 // this handler ever runs, by the operation queue in index.ts (operation-queue.ts
@@ -183,7 +181,6 @@ export interface MigrateUserDeps {
 
   readPrivateProjectAgentWorkspace?: (gatewayId: string, slug: string) => Promise<boolean | undefined>;
 
-  readGatewaySystemConfigCommit: (gatewayId: string) => Promise<string | null>;
   compareInstalledOpenClaw?: CompareInstalledOpenClaw;
   comparePairedSharedRuntime?: ComparePairedSharedRuntime;
   readSharedOpenClawLaunch?: (pod: NonNullable<VerifiedOpenClawBuild["observedSharedPod"]>) => Promise<string | null>;
@@ -778,10 +775,6 @@ async function recordCutoverCommitted(
   }
 }
 
-function targetConvergence(sourceClass: GatewayClass | undefined): TargetSystemConfigConvergence {
-  return sourceClass === "shared" ? "target-commit" : "source-commit";
-}
-
 function scheduleTransferDeps(
   deps: MigrateUserDeps,
   uid: string,
@@ -791,33 +784,6 @@ function scheduleTransferDeps(
     saveScheduleTransfer: (doc) => deps.saveScheduleTransfer(uid, doc),
     recordScheduleRestore: (migrationId, restore) => deps.recordScheduleRestore(uid, migrationId, restore),
   };
-}
-
-async function readClaimedTargetSystemConfigCommit(
-  deps: MigrateUserDeps,
-  gatewayId: string,
-  assertCurrent?: () => Promise<void>,
-): Promise<string | null> {
-  const commit = await deps.readGatewaySystemConfigCommit(gatewayId);
-  await assertCurrent?.();
-  return commit;
-}
-
-async function awaitTargetSystemConfigCommit(
-  deps: MigrateUserDeps,
-  gatewayId: string,
-  assertCurrent?: () => Promise<void>,
-): Promise<string | null> {
-  const deadline = deps.now() + FRESH_TARGET_CONFIG_COMMIT_WAIT_MS;
-  let commit = await readClaimedTargetSystemConfigCommit(deps, gatewayId, assertCurrent);
-  if (commit) return commit;
-  deps.log(`[migrate-customer] target ${gatewayId} has not accepted a system config commit yet; waiting up to ${FRESH_TARGET_CONFIG_COMMIT_WAIT_MS / 1000}s for its heartbeat`);
-  while (deps.now() < deadline) {
-    await deps.sleep(Math.min(TARGET_CONFIG_COMMIT_POLL_MS, deadline - deps.now()));
-    commit = await readClaimedTargetSystemConfigCommit(deps, gatewayId, assertCurrent);
-    if (commit) return commit;
-  }
-  return null;
 }
 
 function buildV2RunDeps(
@@ -847,8 +813,8 @@ function buildV2RunDeps(
     },
     ...scheduleTransferDeps(deps, input.uid),
     setMigrationPhase: (phase) => deps.setMigrationPhase?.({ uid: input.uid, sourceGatewayId: input.sourceGatewayId, operationId: input.operationId, phase }) ?? Promise.resolve(),
-    readTargetSystemConfigCommit: (gatewayId) => awaitTargetSystemConfigCommit(deps, gatewayId, ctx.assertActiveClaim),
     commitCutover: async (commit) => {
+      if (commit.builderHandoff) await ctx.assertActiveClaim?.();
       await deps.commitCutover({ ...commit, automatic: input.automatic });
       await recordCutoverCommitted(deps, ctx);
     },
@@ -1710,10 +1676,9 @@ async function completeSchedulerHandoff(
         claim: { operationId: op.id, startedAt: op.startedAt },
       })) return { ...failure(DISKLESS_ACTIVATION_WRITER_EXCLUDED, false), failedAfterCutover: true };
       const client = await gatewayClient(deps, [handoff.toGatewayId]);
+      await ctx.assertActiveClaim?.(true);
       await client.resume({ migrationId, gatewayId: handoff.toGatewayId, slug: handoff.slug, role: "target" });
-      const expectedSystemConfigCommit = await awaitTargetSystemConfigCommit(deps, handoff.toGatewayId, ctx.assertActiveClaim);
-      if (!expectedSystemConfigCommit) throw new Error(`target ${handoff.toGatewayId} has no accepted system config commit to converge ${handoff.slug} on`);
-      await client.flushGateway({ migrationId, gatewayId: handoff.toGatewayId, slug: handoff.slug, reason: "migration-converge", expectedSystemConfigCommit });
+      await ctx.assertActiveClaim?.(true);
     } catch (error) {
       return failure(`migration cutover committed; destination recovery pending: status 503: ${errorMessage(error)}`, false);
     }
@@ -2598,6 +2563,15 @@ async function executeMigration(
   return result;
 }
 
+function migrationTargetCutoverOptions(targets: MigrationTargets, op: Operation): Pick<
+  UserMigrationV2RunInput, "builderHandoff" | "convergeTargetSystemConfig"
+> {
+  if (sourceOwnedUserActivation(targets)) {
+    return { builderHandoff: { sourceEpoch: targets.fromEpoch, claimStartedAt: requiredClaimStartedAt(op) } };
+  }
+  return targets.toGatewayClass === "isolated" ? { convergeTargetSystemConfig: "source-commit" } : {};
+}
+
 async function executeMigrationAttempt(
   deps: MigrateUserDeps,
   ctx: OperationContext,
@@ -2671,7 +2645,7 @@ async function executeMigrationAttempt(
       toGatewayId: prepared.toGatewayId,
       ...migrationV2ShardFields(prepared),
       crossGateway: prepared.user.currentGatewayId !== prepared.toGatewayId,
-      ...(heldTarget ? { convergeTargetSystemConfig: targetConvergence(prepared.targets.fromGatewayClass) } : {}),
+      ...migrationTargetCutoverOptions(prepared.targets, op),
       gateAssignment: true,
       projectCheckoutScope: prepared.projectCheckoutScope,
       includeActivationManifest: true,
