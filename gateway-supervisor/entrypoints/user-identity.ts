@@ -5,14 +5,16 @@ import {
   userClaimFromIdentity,
   writeUserClaim,
 } from "@octogee/shared/server/user-claim";
-import type { UserIdentity } from "@octogee/shared/types/user-identity";
+import type { ClaimedUserIdentity, UserIdentity } from "@octogee/shared/types/user-identity";
 import { readMountedCheckpointClaim } from "@octogee/shared/server/hobby-checkpoint-gate";
 import type { FleetBrokerAssignmentRosterEntry } from "@octogee/shared/types/fleet-broker";
 import { GATEWAY_BINDING_MISMATCH_REASON } from "@octogee/shared/types/fleet-broker";
 import { createFleetBrokerClient, FleetBrokerHttpError } from "../lib/fleet-broker-client.js";
+import { disableSystemConfigWatch } from "../lib/system-config-watch-state.js";
 
 export const USER_IDENTITY_FATAL_EXIT = 2;
 export const USER_IDENTITY_REBOUND_EXIT = 72;
+const CONFIG_WATCH_FENCED_BOOT_MODES = new Set<ClaimedUserIdentity["bootMode"]>(["prelaunch", "activating"]);
 
 export type UserIdentityBootResult =
   | { exitCode: 0; builderSlug: string; durableRebuildHeld?: true }
@@ -59,6 +61,10 @@ export async function resolveUserIdentityBoot(input: {
   }
   try {
     const claim = writeUserClaim(openclawDir, userClaimFromIdentity(identity, input.now()));
+    if (CONFIG_WATCH_FENCED_BOOT_MODES.has(identity.bootMode)) {
+      // The supervisor and the watcher start concurrently later in boot.
+      await disableSystemConfigWatch(openclawDir, claim.builderSlug, { runtimeProjection: true });
+    }
     return { exitCode: 0, builderSlug: claim.builderSlug,
       ...(identity.bootMode === "durable-rebuild-held" ? { durableRebuildHeld: true } : {}) };
   } catch (error) {
@@ -94,7 +100,11 @@ export async function main(): Promise<void> {
   const exitCode = await runUserIdentityEntrypoint({
     env: process.env,
     fetchIdentity: async () => {
-      const identity = await client.builderIdentity(process.env.GATEWAY_RUNTIME_KIND === "gce-vm" ? { durableRebuildHeld: true } : undefined);
+      const runtimeKind = process.env.GATEWAY_RUNTIME_KIND;
+      const vmBoot = runtimeKind === "gce-vm";
+      const nativeBoot = vmBoot || runtimeKind === "cluster";
+      const vmOptions = vmBoot ? { durableRebuildHeld: true as const } : {};
+      const identity = await client.builderIdentity(nativeBoot ? { nativeBoot: true, ...vmOptions } : undefined);
       if (checkpointClaim && !checkCheckpointIdentity(checkpointClaim, identity, await client.assignmentRoster())) {
         throw new FleetBrokerHttpError("checkpoint claim differs from the gateway assignment", 403, GATEWAY_BINDING_MISMATCH_REASON);
       }

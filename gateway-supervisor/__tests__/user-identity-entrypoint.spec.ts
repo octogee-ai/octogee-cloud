@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { readUserClaim, writeUserClaim, userClaimFromIdentity } from "@octogee/shared/server/user-claim";
 import type { UserIdentity } from "@octogee/shared/types/user-identity";
 import { FleetBrokerHttpError } from "../lib/fleet-broker-client.js";
+import { isSystemConfigRuntimeProjection } from "../lib/system-config-watch-state.js";
 import {
   USER_IDENTITY_FATAL_EXIT,
   checkCheckpointIdentity,
@@ -157,13 +158,18 @@ describe("User identity entrypoint output", () => {
     expect(written).toEqual(["alice\n"]);
   });
 
-  it("delivers the slug through a piped stdout from the real entrypoint process", async () => {
+  it.each(["normal", "prelaunch", "activating"] as const)("delivers the claim and applies the watcher fence for %s boot", async (bootMode) => {
     const dir = openclawDir();
     const tokenPath = path.join(dir, "credential-token");
     writeFileSync(tokenPath, "projected-credential");
-    const broker = http.createServer((req, res) => {
+    const requests: unknown[] = [];
+    const broker = http.createServer(async (req, res) => {
+      let body = "";
+      for await (const chunk of req) body += String(chunk);
+      requests.push(JSON.parse(body));
       res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify({ identity: CLAIMED }));
+      const activation = bootMode === "activating" ? { activationMigrationId: "mig-test" } : {};
+      res.end(JSON.stringify({ identity: { ...CLAIMED, bootMode, ...activation } }));
     });
     await new Promise<void>((resolve) => broker.listen(0, "127.0.0.1", resolve));
     try {
@@ -175,6 +181,7 @@ describe("User identity entrypoint output", () => {
           OPENCLAW_DIR: dir,
           GATEWAY_ID: "gw-alice",
           GATEWAY_CLASS: "isolated",
+          GATEWAY_RUNTIME_KIND: "cluster",
           FLEET_BROKER_URL: `http://127.0.0.1:${(broker.address() as AddressInfo).port}`,
           OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH: tokenPath,
           INTERNAL_SERVICE_KEY: "",
@@ -189,6 +196,8 @@ describe("User identity entrypoint output", () => {
       expect(code, stderr).toBe(0);
       expect(stdout).toBe("alice\n");
       expect(readUserClaim(dir, "gw-alice")?.builderSlug).toBe("alice");
+      expect(requests).toEqual([expect.objectContaining({ nativeBoot: true })]);
+      expect(isSystemConfigRuntimeProjection(dir, "alice")).toBe(bootMode !== "normal");
     } finally {
       await new Promise<void>((resolve) => broker.close(() => resolve()));
     }
