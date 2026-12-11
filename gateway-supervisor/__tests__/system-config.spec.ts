@@ -23,6 +23,7 @@ import {
   recordDurableConfigProjection,
   extractLegacyMattermostAccountSecrets,
   pushDirtySystemConfigForSlug,
+  ensureBuilderHandoffSystemConfigCommit,
   readDurableSystemConfigHeadForSlug,
   readDurableConfigForProjection,
   reconcileSystemConfigSchema,
@@ -116,6 +117,24 @@ describe("system_config restore", () => {
 
     expect(() => readDurableSystemConfigHeadForSlug("alice", { openclawDir }))
       .toThrow("durable system config head unavailable for alice");
+  });
+
+  it("does not publish a Builder seed when the remote read fails", () => {
+    vi.mocked(gitExec).mockReturnValue(null);
+
+    expect(() => ensureBuilderHandoffSystemConfigCommit("alice", openclawDir))
+      .toThrow("durable system config head unavailable for alice");
+    expect(vi.mocked(gitExec).mock.calls.some(([, args]) => args[0] === "push")).toBe(false);
+  });
+
+  it("keeps rejecting a Builder checkout that differs from the accepted remote head", () => {
+    vi.mocked(gitExec).mockImplementation((_cwd, args) =>
+      args[0] === "ls-remote" ? `${"a".repeat(40)}\trefs/heads/main` : "b".repeat(40),
+    );
+
+    expect(() => ensureBuilderHandoffSystemConfigCommit("alice", openclawDir))
+      .toThrow("Builder handoff local system config for alice is not the accepted revision");
+    expect(vi.mocked(gitExec).mock.calls.some(([, args]) => args[0] === "push")).toBe(false);
   });
 
   it("reruns schema migration after Doctor repairs invalid legacy JSON", async () => {
@@ -618,10 +637,10 @@ describe("system_config restore", () => {
       if (args === "ls-remote origin refs/heads/main") return "";
       if (args === "rev-parse HEAD") return "a".repeat(40);
       if (args === "symbolic-ref --short HEAD") return "main";
-      if (args === "rev-list --count HEAD") return "1";
-      if (args === "log -1 --pretty=%s") return "initial system_config openclaw template";
+      if (args === `rev-list --count ${"a".repeat(40)}`) return "1";
+      if (args === `log -1 --pretty=%s ${"a".repeat(40)}`) return "initial system_config openclaw template";
       if (args === "status --porcelain -- openclaw.json .octogee.json .gitignore") return "";
-      if (args === "diff-tree --root --no-commit-id --name-only -r HEAD") {
+      if (args === `diff-tree --root --no-commit-id --name-only -r ${"a".repeat(40)}`) {
         return ".gitignore\n.octogee.json\nopenclaw.json";
       }
       return "ok";
@@ -653,7 +672,7 @@ describe("system_config restore", () => {
       if (args === "ls-remote origin refs/heads/main") return "";
       if (args === "rev-parse HEAD") return "a".repeat(40);
       if (args === "symbolic-ref --short HEAD") return "main";
-      if (args === "rev-list --count HEAD") return "2";
+      if (args === `rev-list --count ${"a".repeat(40)}`) return "2";
       return "ok";
     });
 
@@ -668,7 +687,10 @@ describe("system_config restore", () => {
     );
   });
 
-  it("defers initial seed push during read-only standby bootstrap and pushes once serving write scope is granted", async () => {
+  it.each([
+    { outcome: "publishes the deferred standby seed", competingWriter: false },
+    { outcome: "preserves a concurrently created remote main", competingWriter: true },
+  ])("Builder handoff $outcome and leaves the runtime projection intact", async ({ competingWriter }) => {
     const remote = path.join(dir, "standby-remote.git");
     execFileSync("git", ["init", "--bare", "--initial-branch=main", remote], { stdio: "pipe" });
     fs.rmSync(repoDir, { recursive: true });
@@ -693,9 +715,17 @@ describe("system_config restore", () => {
     brokerMutable.ensureHttpToken = vi.fn(async () => currentToken);
     brokerMutable.ensureHttpTokenSync = vi.fn(() => currentToken);
 
+    let competingCommit: string | undefined;
+    const remoteUrl = "http://gitea-http.octogee.svc.cluster.local:3000/acme/system_config.git";
     vi.mocked(gitExec).mockImplementation((cwd, args) => {
-      try { return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim(); }
-      catch { return null; }
+      if (args[0] === "push" && competingCommit) {
+        // Another writer creates main after ls-remote but before this push.
+        execFileSync("git", ["push", remote, `${competingCommit}:refs/heads/main`], { cwd, stdio: "pipe" });
+      }
+      try {
+        return execFileSync("git", args.map((arg) => arg === remoteUrl ? remote : arg),
+          { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+      } catch { return null; }
     });
 
     try {
@@ -730,17 +760,42 @@ describe("system_config restore", () => {
       expect(logs.join("\n")).toContain("deferring push until serving write access");
       expect(execFileSync("git", ["--git-dir", remote, "ls-remote", remote, "refs/heads/main"], { encoding: "utf8" }).trim()).toBe("");
 
-      // Transition to serving write scope: syncSystemConfigForSlug refreshes the token and pushes main to the empty remote.
+      // The target has applied its dormant runtime projection while config publication is paused.
+      await disableSystemConfigWatch(openclawDir, "acme", { runtimeProjection: true });
+      writeJson(path.join(repoDir, "openclaw.json"), { bindings: [], cron: { enabled: false } });
+      const seed = execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+      const seedConfig = execFileSync("git", ["-C", repoDir, "show", "HEAD:openclaw.json"], { encoding: "utf8" });
+
       currentToken = {
         ...currentToken,
         token: "serving-rw-tok",
         authorizationHeader: "Basic d3MtYWNtZTpzZXJ2aW5nLXJ3LXRvaw==",
         scopes: ["write:repository"],
       };
-      const synced = syncSystemConfigForSlug("acme", { openclawDir, env: {}, log: () => {} });
-      expect(synced.pushed).toBe(true);
+      const readHandoffCommit = () =>
+        ensureBuilderHandoffSystemConfigCommit("acme", openclawDir, { env: {}, templatePath });
+      if (competingWriter) {
+        competingCommit = execFileSync("git", ["commit-tree", "HEAD^{tree}", "-p", seed, "-m", "concurrent initial publication"],
+          { cwd: repoDir, encoding: "utf8" }).trim();
+        expect(readHandoffCommit).toThrow("Builder handoff local system config for acme is not the accepted revision");
+      } else {
+        expect(readHandoffCommit()).toBe(seed);
+      }
       expect(brokerMutable.ensureHttpTokenSync).toHaveBeenCalledWith("acme", { requireWrite: true });
-      expect(execFileSync("git", ["--git-dir", remote, "show", "refs/heads/main:openclaw.json"], { encoding: "utf8" })).toContain('"agents"');
+      expect(execFileSync("git", ["--git-dir", remote, "rev-parse", "refs/heads/main"], { encoding: "utf8" }).trim())
+        .toBe(competingCommit ?? seed);
+      expect(execFileSync("git", ["--git-dir", remote, "show", "refs/heads/main:openclaw.json"], { encoding: "utf8" })).toBe(seedConfig);
+      expect(JSON.parse(fs.readFileSync(path.join(repoDir, "openclaw.json"), "utf8"))).toEqual({
+        bindings: [], cron: { enabled: false },
+      });
+
+      vi.mocked(gitExec).mockClear();
+      if (competingWriter) {
+        expect(readHandoffCommit).toThrow("Builder handoff local system config for acme is not the accepted revision");
+      } else {
+        expect(readHandoffCommit()).toBe(seed);
+      }
+      expect(vi.mocked(gitExec).mock.calls.some(([, args]) => args[0] === "push")).toBe(false);
     } finally {
       brokerMutable.cachedHttpToken = prevCached;
       brokerMutable.ensureHttpToken = prevEnsure;

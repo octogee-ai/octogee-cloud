@@ -5,10 +5,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FinishRsyncImportRequestBody } from "@octogee/shared/types/fleet-controller";
 import { readBuilderHandoff, recordBuilderHandoff } from "../lib/fleet-http-migration/builder-handoff.js";
 import type { MigrationHandlerDeps } from "../lib/fleet-http-migration/shared.js";
-import { readBuilderHandoffSystemConfigCommit } from "../lib/system-config.js";
+import { ensureBuilderHandoffSystemConfigCommit } from "../lib/system-config.js";
 import type { UserLifecycleAdapter } from "../lib/user-lifecycle.js";
 
-vi.mock("../lib/system-config.js", () => ({ readBuilderHandoffSystemConfigCommit: vi.fn(() => "c".repeat(40)) }));
+vi.mock("../lib/system-config.js", () => ({ ensureBuilderHandoffSystemConfigCommit: vi.fn(() => "c".repeat(40)) }));
 
 const request: FinishRsyncImportRequestBody = {
   migrationId: "mig-op", slug: "alice", rpcPhase: "finish-rsync-import", mode: "final",
@@ -49,7 +49,7 @@ describe("Builder handoff acknowledgment", () => {
     const receipt = await recordBuilderHandoff(deps, request, authority, new AbortController().signal);
     expect(receipt).toMatchObject({ ...authority.migration, systemConfigCommit: "c".repeat(40), anchors: authority.anchors });
     expect(await readBuilderHandoff(deps, request)).toEqual(receipt);
-    expect(readBuilderHandoffSystemConfigCommit).toHaveBeenCalledOnce();
+    expect(ensureBuilderHandoffSystemConfigCommit).toHaveBeenCalledOnce();
     expect(await readBuilderHandoff(deps, { ...request, transferAttemptId: "transfer-2" })).toBeUndefined();
     readAuthority.mockResolvedValue({ ...authority, migration: { ...authority.migration, claimStartedAt: 124 } });
     expect(await readBuilderHandoff(deps, request)).toBeUndefined();
