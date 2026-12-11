@@ -89,6 +89,9 @@ function cluster(scenario: { homeLostOnResume?: boolean; staleReturn?: boolean }
         throw new Error(`unexpected GET ${path}`);
       },
       post: async () => {
+        if (platform === CANDIDATE && username === "lin") {
+          expect(mutations.at(-1)).toBe(`gateway resume ${ISOLATED}`);
+        }
         now += 1_000;
         replies[username].push(now);
         return { id: "sent", create_at: now };

@@ -15,7 +15,7 @@ import {
   waitFor,
   waitForUserMount,
 } from "./kind-agent-round-trip.mjs";
-import { revokeProjectCollaboration, startProjectCollaboration, verifyProjectCollaboration } from "./kind-project-collaboration.mjs";
+import { revokeProjectCollaboration, startProjectCollaboration, userSessions, verifyProjectCollaboration } from "./kind-project-collaboration.mjs";
 
 export const POD_SIZING_PROFILE = "pod-s";
 export const POD_PROFILE = {
@@ -141,6 +141,8 @@ function gatewayErrorTrace(deps, gatewayId) {
 }
 
 export async function waitForWorkspaceIdentities(deps, gatewayId, bootBeforePark = null) {
+  const started = deps.clock.now();
+  let runningAt;
   let readFailure = null;
   let readFailuresInARow = 0;
   const traceGatewayError = gatewayErrorTrace(deps, gatewayId);
@@ -151,6 +153,7 @@ export async function waitForWorkspaceIdentities(deps, gatewayId, bootBeforePark
         readFailuresInARow = 0;
         return false;
       }
+      runningAt ??= deps.clock.now();
       try {
         const markers = {
           boot: deps.readGatewayFile(gatewayId, IDENTITY_BOOT),
@@ -175,7 +178,7 @@ export async function waitForWorkspaceIdentities(deps, gatewayId, bootBeforePark
     ];
     throw new Error(notes.filter(Boolean).join(". "));
   }
-  deps.log(`${gatewayId} marked its workspace identities ready for this boot`);
+  deps.log(`${gatewayId} marked its workspace identities ready for this boot (${runningAt - started}ms to observe a running container, ${deps.clock.now() - runningAt}ms more to observe identities)`);
 }
 
 function fieldText(value) {
@@ -351,20 +354,19 @@ export function requireBoundHome(deps, gatewayId) {
   if (phase !== "Bound") throw new Error(`${gatewayId}'s home claim is ${phase ?? "missing"}, not Bound`);
 }
 
-async function giveProject(deps, options, uid, name) {
-  const issued = deps.fleet(["user", "issue-passwords", options.user, "--apply"]).response;
-  const chat = await deps.signIn(issued.chat.username, issued.chat.password);
-  const api = await deps.platformApi(chat.token);
+async function createProject(api, deps, options, uid, name) {
   const slug = projectSlug(deps.clock.now(), name.toLowerCase());
   await api.post("/api/projects", { name, slug });
-  const agentId = projectAgentId(options.user, slug);
+  return { uid, slug, agentId: projectAgentId(options.user, slug) };
+}
+
+async function waitForProjectStore(deps, options, { uid, slug, agentId }) {
   const traceGatewayError = gatewayErrorTrace(deps, options.gateway);
   await waitFor(() => {
     traceGatewayError();
     return deps.sql(PROJECT_AGENT_STORE_SQL, { uid, agent: agentId }).trim() === options.gateway;
   }, { timeoutMs: PROJECT_TIMEOUT_MS, intervalMs: 10_000, label: `${agentId}'s store to be recorded on ${options.gateway}` }, deps.clock);
   deps.log(`Gave ${options.user} project ${slug}; ${agentId} has a store on ${options.gateway}`);
-  return { slug, agentId };
 }
 
 async function waitForRosteredAgents(deps, gatewayId, agentIds) {
@@ -387,9 +389,14 @@ export async function run(deps, options) {
   const { log } = deps;
   pinModel(deps, options);
   const user = await placeOnSharedGateway(deps, options);
-  const project = { uid: user.id, ...await giveProject(deps, options, user.id, "Harbor") };
-  const active = await giveProject(deps, options, user.id, "Tide");
-  const collaboration = options.teammate ? await startProjectCollaboration(deps, options, active.slug) : null;
+  const owner = await userSessions(deps, options.user, Boolean(options.teammate));
+  // Serialize writes to one workspace, but let both agents converge while
+  // the teammate joins. Neither store may be missing at migration time.
+  const project = await createProject(owner.api, deps, options, user.id, "Harbor");
+  const active = await createProject(owner.api, deps, options, user.id, "Tide");
+  const collaboration = options.teammate ? await startProjectCollaboration(deps, options, active.slug, owner) : null;
+  await waitForProjectStore(deps, options, project);
+  await waitForProjectStore(deps, options, active);
 
   deps.setSizingProfile(POD_SIZING_PROFILE, POD_PROFILE);
   log(`Set sizing profile ${POD_SIZING_PROFILE} to a pod with a ${POD_PROFILE.computer.homeSizeGiB} GiB home`);
@@ -401,7 +408,7 @@ export async function run(deps, options) {
   log(`Gave ${options.user} isolated gateway ${gatewayId} in migration ${operationId}`);
   let roundTrip;
   try {
-    roundTrip = await serveParkResumeAndRetire(deps, options, { gatewayId, operationId }, { project, active, collaboration });
+    roundTrip = await serveParkResumeAndRetire(deps, options, { gatewayId, operationId }, { project, active, collaboration, chat: owner.chat });
   } catch (error) {
     throw new Error(redactSecrets(`${error.message}\n${gatewayDiagnostics(deps, gatewayId)}`));
   }
@@ -429,7 +436,7 @@ async function restoreOnSharedAndMoveOut(deps, options, project, active) {
   return { secondGatewayId: gatewayId };
 }
 
-async function serveParkResumeAndRetire(deps, options, { gatewayId, operationId }, { project, active, collaboration }) {
+async function serveParkResumeAndRetire(deps, options, { gatewayId, operationId }, { project, active, collaboration, chat }) {
   const { log, clock } = deps;
   await waitForWorkspaceIdentities(deps, gatewayId);
   await waitForMigration(deps, operationId, gatewayId, options.gateway);
@@ -438,7 +445,7 @@ async function serveParkResumeAndRetire(deps, options, { gatewayId, operationId 
   if (collaboration) await verifyProjectCollaboration(deps, collaboration, "after the owner moved to an isolated gateway");
   const roundTrip = await coachRoundTrip(deps, options,
     { sql: GATEWAY_LEDGER_SQL, variables: { gateway: gatewayId }, caller: `isolated gateway ${gatewayId}` },
-    collaboration?.owner.chat);
+    chat);
   deps.sql(ARCHIVE_PROJECT_SQL, { uid: project.uid, project: project.slug });
   log(`Archived ${options.user}'s project ${project.slug} while they are on ${gatewayId}`);
 

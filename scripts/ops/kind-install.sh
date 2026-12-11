@@ -96,9 +96,7 @@ ensure_registry() {
 }
 
 ensure_cluster() {
-  mkdir -p "$STATE"
-  chmod 700 "$STATE"
-  if ! kind get clusters | grep -qx "$NAME"; then
+  if ! grep -qx "$NAME" <<< "$1"; then
     kind create cluster --name "$NAME" --kubeconfig "$KUBECONFIG_FILE" --config - <<EOF
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
@@ -302,7 +300,7 @@ require_provider_key() {
     variable="${pair#*:}"
     [[ -z "${!variable:-}" ]] || return 0
   done
-  if kind get clusters 2>/dev/null | grep -qx "$NAME"; then
+  if kind get clusters 2>/dev/null | grep -x "$NAME" >/dev/null; then
     for pair in "${PROVIDER_KEYS[@]}"; do
       k get secret "octogee-${pair%%:*}" >/dev/null 2>&1 && return 0
     done
@@ -398,7 +396,7 @@ mattermost_bootstrap() {
   if ! mmctl user search "$user" >/dev/null 2>&1; then
     mmctl user create --username "$user" --password "$password" --email admin@users.invalid --system-admin --email-verified >/dev/null
   fi
-  mmctl team search octogee 2>/dev/null | grep -q '"name": "octogee"' \
+  mmctl team search octogee 2>/dev/null | grep '"name": "octogee"' >/dev/null \
     || mmctl team create --name octogee --display-name Octogee --private >/dev/null
   mmctl team users add octogee "$user" >/dev/null
   local current
@@ -461,16 +459,59 @@ restart_platform() {
   fi
 }
 
+prepare_infrastructure() {
+  log "Secrets"
+  write_secrets
+  log "PostgreSQL and SeaweedFS"
+  install_infrastructure
+}
+
+warm_gateway_images() {
+  local node image digest
+  local images=(octogee-gateway)
+  if [[ "$OCTOGEE_KIND_FRESH_SMOKE" != shared ]]; then images+=(octogee-gateway-builder); fi
+  node="$(kind get nodes --name "$NAME")"
+  for image in "${images[@]}"; do
+    digest="$(node -p 'require(process.argv[1]).images[process.argv[2]] || ""' "$STATE/digests.json" "$image")"
+    [[ -n "$digest" ]] || continue
+    # Use the node's own registry mirror and immutable image. Kubelet can
+    # still pull on demand if the speculative request fails.
+    timeout 45 docker exec "$node" crictl pull "$IMAGE_PREFIX$image@$digest" >/dev/null \
+      || printf 'Leaving %s to kubelet for an on-demand pull\n' "$image" >&2
+  done
+}
+
 up() {
   require_tools
   require_provider_key
   log "Cluster $KUBE_CONTEXT (kubeconfig $KUBECONFIG_FILE)"
   ensure_registry
-  ensure_cluster
+  local clusters fresh=false copy_pid warm_pid
+  clusters="$(kind get clusters)"
+  if $PULL && [[ -n "$MANIFEST" && -n "${OCTOGEE_KIND_FRESH_SMOKE:-}" && ! -e "$STATE" ]] &&
+      ! grep -qx "$NAME" <<< "$clusters"; then
+    fresh=true
+  fi
+  mkdir -p "$STATE"
+  chmod 700 "$STATE"
+  # Host-side registry copies need no node. Reap the worker even when
+  # cluster creation fails, and require its success before running Helm.
+  if $fresh; then
+    log "Copying the $PLATFORM images published at $SHORT during cluster setup"
+    pull_images &
+    copy_pid=$!
+    trap 'wait || true' EXIT
+  fi
+  ensure_cluster "$clusters"
   if ($PULL || $BUILD) && $ISOLATED_SKIPPED; then
     printf 'Skipping octogee-gateway-builder: the isolated gateway image is published only for linux/amd64, so isolated gateways will not run on this %s host\n' "$PLATFORM"
   fi
-  if $PULL; then
+  if $fresh; then
+    prepare_infrastructure
+    wait "$copy_pid"
+    trap - EXIT
+    log "Images and infrastructure ready"
+  elif $PULL; then
     log "Copying the $PLATFORM images published at $SHORT"
     pull_images
   elif $BUILD; then
@@ -479,10 +520,13 @@ up() {
   fi
   [[ -s "$STATE/digests.json" ]] || die "No images yet; run up without --skip-build, or with --pull"
   image_values
-  log "Secrets"
-  write_secrets
-  log "PostgreSQL and SeaweedFS"
-  install_infrastructure
+  if $fresh; then
+    warm_gateway_images &
+    warm_pid=$!
+    trap 'wait || true' EXIT
+  else
+    prepare_infrastructure
+  fi
   log "Helm release"
   install_chart
   log "Agent models"
@@ -493,6 +537,10 @@ up() {
   gitea_bootstrap
   log "Platform"
   restart_platform
+  if $fresh; then
+    wait "$warm_pid" || printf 'Image warmup unavailable, kubelet will pull on demand\n' >&2
+    trap - EXIT
+  fi
   fleet_config
   status
 }

@@ -149,6 +149,10 @@ export async function verify(deps, options) {
     if (build !== options.candidate) throw new Error(`the fleet controller runs ${build || "no recorded build"}`);
   });
 
+  // Resume is asynchronous. Exercise the other user while the pod starts.
+  await step(deps, options, `request resume of parked isolated gateway ${gatewayId}`, () => withDiagnostics(deps, gatewayId, () =>
+    deps.fleet(["gateway", "resume", gatewayId, "--apply"])));
+
   await step(deps, options, `${SHARED_USER} gets a new reply on ${options.gateway} after the platform rolled`, async () => {
     const user = await waitForUserMount(deps, shared, options.gateway);
     logGatewayBuild(deps, options.gateway);
@@ -156,7 +160,6 @@ export async function verify(deps, options) {
   });
 
   await step(deps, options, `parked isolated gateway ${gatewayId} resumes with its home and replies`, () => withDiagnostics(deps, gatewayId, async () => {
-    deps.fleet(["gateway", "resume", gatewayId, "--apply"]);
     await waitForWorkspaceIdentities(deps, gatewayId, bootBeforePark);
     await waitForUserMount(deps, isolated, gatewayId);
     if (deps.readGatewayFile(gatewayId, HOME_MARKER) !== marker) {

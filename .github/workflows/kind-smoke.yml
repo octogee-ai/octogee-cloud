@@ -97,6 +97,7 @@ jobs:
         run: GOBIN="$RUNNER_TEMP/bin" go install "github.com/octogee-ai/octogee-fleet@${OCTOGEE_FLEET_COMMIT}"
       - name: Install the published images
         env:
+          OCTOGEE_KIND_FRESH_SMOKE: shared
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: |
           if [[ -z "$OPENROUTER_API_KEY" ]]; then
@@ -142,8 +143,14 @@ jobs:
       actions: read
       contents: read
     steps:
-      - name: Free runner disk for the isolated gateway image
-        run: |
+      - name: Check runner space for gateway images
+        run: &kind-disk |
+          set -euo pipefail
+          df -h /
+          # Leave room for the local registry, unpacked layers and two builds.
+          if (( $(df -Pk / | awk 'NR == 2 {print $4}') >= 64 * 1024 * 1024 )); then
+            exit 0
+          fi
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           docker image prune --all --force > /dev/null
           df -h /
@@ -176,6 +183,7 @@ jobs:
         run: GOBIN="$RUNNER_TEMP/bin" go install "github.com/octogee-ai/octogee-fleet@${OCTOGEE_FLEET_COMMIT}"
       - name: Install the published images
         env:
+          OCTOGEE_KIND_FRESH_SMOKE: isolated
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: |
           if [[ -z "$OPENROUTER_API_KEY" ]]; then
@@ -217,11 +225,8 @@ jobs:
     env:
       CANDIDATE_SHA: ${{ needs.build.outputs.sha }}
     steps:
-      - name: Free runner disk for two builds' isolated gateway images
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          docker image prune --all --force > /dev/null
-          df -h /
+      - name: Check runner space for gateway images
+        run: *kind-disk
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.build.outputs.sha }}
@@ -271,6 +276,7 @@ jobs:
         run: GOBIN="$RUNNER_TEMP/bin" go install "github.com/octogee-ai/octogee-fleet@${OCTOGEE_FLEET_COMMIT}"
       - name: Install the previous build
         env:
+          OCTOGEE_KIND_FRESH_SMOKE: upgrade
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           PREVIOUS_SHA: ${{ steps.previous.outputs.sha }}
         run: |
