@@ -45,7 +45,7 @@ interface Scenario {
   kubernetes?: { pods?: unknown[]; events?: Array<{ involvedObject: { name: string } }>; networkPolicies?: unknown[] };
   migrationToIsolated?: Migration;
   migrationBack?: Migration;
-  projectStoreNeverRecorded?: boolean;
+  missingProjectStore?: string;
   archivedAgentNeverDetached?: boolean;
   staleReturn?: string;
   sharedRefusesRestoredAgent?: boolean;
@@ -197,8 +197,9 @@ function cluster(scenario: Scenario = {}) {
       sql.push({ sql: query, variables });
       if (query.includes("platform.gateway_assignments")) return scenario.staleReturn === variables.agent ? "0" : "1";
       if (query.includes("platform.agent_stores")) {
+        events.push(`store check ${variables.agent}`);
         const slug = variables.agent.replace("octogee-lin-proj-", "").replace("-coach", "");
-        return projectsCreated.has(slug) && !scenario.projectStoreNeverRecorded ? "shared-a\n" : "";
+        return projectsCreated.has(slug) && scenario.missingProjectStore !== variables.agent ? "shared-a\n" : "";
       }
       if (query.includes("commercial_lifecycle_status = 'archived'")) {
         events.push("archive project");
@@ -315,7 +316,11 @@ describe("kind isolated gateway smoke", () => {
     await run(deps, options);
 
     const toIsolated = eventIndex(events, "user migrate lin");
-    expect(eventIndex(events, "api post /api/projects harbor0")).toBeLessThan(toIsolated);
+    expect(events.filter(event => event === "user issue-passwords lin")).toHaveLength(1);
+    const firstStoreCheck = eventIndex(events, "store check ");
+    expect(eventIndex(events, "api post /api/projects harbor0")).toBeLessThan(firstStoreCheck);
+    expect(eventIndex(events, "api post /api/projects tide0")).toBeLessThan(firstStoreCheck);
+    expect(eventIndex(events, `store check ${ACTIVE_AGENT}`)).toBeLessThan(toIsolated);
     const archivedAt = eventIndex(events, "archive project");
     expect(archivedAt).toBeGreaterThan(eventIndex(events, "chat post"));
     expect(archivedAt).toBeLessThan(eventIndex(events, `gateway park ${ISOLATED}`));
@@ -370,10 +375,10 @@ describe("kind isolated gateway smoke", () => {
     expect([first, second, projectSlug(Date.UTC(2099, 0, 1))].every(isValidProjectId)).toBe(true);
   });
 
-  it("does not give the user an isolated gateway before their project agent has a store on the shared gateway", async () => {
-    const { deps, events } = cluster({ projectStoreNeverRecorded: true });
+  it.each([PROJECT_AGENT, ACTIVE_AGENT])("blocks the move when %s has no store on the shared gateway", async missingProjectStore => {
+    const { deps, events } = cluster({ missingProjectStore });
 
-    await expect(run(deps, options)).rejects.toThrow(`waiting for ${PROJECT_AGENT}'s store to be recorded on shared-a`);
+    await expect(run(deps, options)).rejects.toThrow(`waiting for ${missingProjectStore}'s store to be recorded on shared-a`);
     expect(events.some(event => event.startsWith("user migrate lin"))).toBe(false);
   });
 
@@ -491,7 +496,7 @@ describe("kind isolated gateway smoke", () => {
   });
 
   it("keeps waiting for a project agent's store when the gateway's last error cannot be read, and says so once", async () => {
-    const { deps, events } = cluster({ projectStoreNeverRecorded: true });
+    const { deps, events } = cluster({ missingProjectStore: PROJECT_AGENT });
     const lines: string[] = [];
     const fleet = (args: string[]) => {
       if (args[0] === "gateway" && args[1] === "ls" && events.some(event => event.startsWith("api post /api/projects"))) {

@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { parse } from "yaml";
 import { parsePlatformModelConfig, resolveHouseModel } from "@octogee/shared/types/platform-config";
 import { createStubHost, REPO_ROOT, type StubHost } from "./deploy/stub-host";
 
@@ -85,6 +86,22 @@ describe("kind-install.sh", () => {
     expect(result.stderr).toContain("--pull");
   });
 
+  it("only frees runner space below the disk budget, with the same guard for both Builder jobs", () => {
+    const workflow = parse(readFileSync(join(REPO_ROOT, ".github/workflows/kind-smoke.yml"), "utf8"));
+    const script = workflow.jobs["kind-isolated-smoke"].steps[0].run;
+    expect(workflow.jobs["kind-upgrade-smoke"].steps[0].run).toEqual(script);
+    host.stub("sudo", "exit 0");
+    host.stub("df", 'printf "header\\nroot 0 0 %s 0 /\\n" "$FREE"');
+    symlinkSync("/usr/bin/awk", join(host.bin, "awk"));
+    const check = (free: number) => host.run("-", [], { input: script, env: { FREE: String(free) } });
+    const budget = 64 * 1024 * 1024;
+    expect(check(budget).status).toBe(0);
+    expect(host.calls().some(call => call.startsWith("sudo ") || call.includes("image prune"))).toBe(false);
+    expect(check(budget - 1).status).toBe(0);
+    expect(host.calls().some(call => call.startsWith("sudo "))).toBe(true);
+    expect(host.calls().some(call => call.includes("image prune"))).toBe(true);
+  });
+
   it("installs the images published for a commit, copying their amd64 manifests instead of building", () => {
     const result = run(["up", "--pull", `--sha=${PUBLISHED}`]);
     expect(result.stderr).not.toContain("kind-install:");
@@ -113,6 +130,56 @@ describe("kind-install.sh", () => {
     }));
     return file;
   };
+
+  const smoke = (scenario: string) => {
+    host.stub("uname", "echo x86_64");
+    host.stub("timeout", 'shift; exec "$@"');
+    return host.run(SCRIPT, ["up", "--pull", `--manifest=${manifest(CHECKOUT, AMD64_IMAGES)}`], {
+      env: { OCTOGEE_KIND_STATE: state, OPENROUTER_API_KEY: "test", OCTOGEE_KIND_FRESH_SMOKE: scenario },
+    });
+  };
+
+  it("overlaps registry copies with infrastructure, then uses the copied digests for node pulls only on a fresh install", () => {
+    // Make a serial installer fail deterministically rather than timing the run.
+    host.stub("docker", `if [[ "$*" == *"imagetools create"* ]]; then
+      for ((i=0; i<100; i++)); do
+        [[ -f "$HOME/database" ]] && break
+        /bin/sleep 0.05
+      done
+      [[ -f "$HOME/database" ]] || exit 1
+    fi
+    ${DOCKER}`);
+    host.stub("kubectl", `if [[ "$*" == *"rollout status statefulset/postgres"* ]]; then : > "$HOME/database"; fi
+    ${KUBECTL}`);
+    const result = smoke("upgrade");
+    expect(result.status, result.stderr).toBe(0);
+    const calls = host.calls();
+    expect(calls.findIndex(call => call.startsWith("helm "))).toBeGreaterThan(calls.findLastIndex(call => call.includes("imagetools create")));
+    const pulls = () => host.calls().filter(call => call.startsWith("docker ") && call.includes(" crictl pull "));
+    expect(pulls()).toEqual([
+      `docker KUBECONFIG=unset exec octogee-control-plane crictl pull localhost:5001/octogee/octogee-gateway@sha256:${"9".repeat(64)}`,
+      `docker KUBECONFIG=unset exec octogee-control-plane crictl pull localhost:5001/octogee/octogee-gateway-builder@sha256:${"b".repeat(64)}`,
+    ]);
+    expect(smoke("upgrade").status).toBe(0);
+    expect(pulls()).toHaveLength(2);
+  });
+
+  it("stops before Helm when a background copy fails", () => {
+    host.stub("docker", `if [[ "$*" == *"imagetools create"* ]]; then exit 1; fi
+    ${DOCKER}`);
+    expect(smoke("isolated").status).not.toBe(0);
+    expect(copies().length).toBeGreaterThan(0);
+    expect(host.calls().some(call => call.startsWith("helm "))).toBe(false);
+  });
+
+  it("leaves a failed node prefetch to kubelet and only warms the shared image for the Shared job", () => {
+    host.stub("docker", `if [[ "$*" == *"crictl pull"* ]]; then exit 1; fi
+    ${DOCKER}`);
+    const result = smoke("shared");
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stderr).toContain("Leaving octogee-gateway to kubelet");
+    expect(host.calls().filter(call => call.startsWith("docker ") && call.includes(" crictl pull "))).toHaveLength(1);
+  });
 
   it("installs the exact host digests from Build main without resolving image tags", () => {
     const result = run(["up", "--pull", `--manifest=${manifest(CHECKOUT, AMD64_IMAGES)}`], "x86_64");

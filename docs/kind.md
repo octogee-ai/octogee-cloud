@@ -619,10 +619,23 @@ A third job, the upgrade smoke, crosses two builds on one cluster:
    home and parks it.
 3. This commit's installer runs on the same cluster. It upgrades the Helm
    release to this commit's chart and images and restarts the platform.
-4. `kind-upgrade.mjs verify` requires the fleet controller to run this
-   commit, a new reply from Lin's agent on `shared-a`, the parked gateway to
-   resume with the file intact and reply, and Ada to return to `shared-a` and
-   get a reply there.
+4. `kind-upgrade.mjs verify` checks the fleet controller runs this commit,
+   requests Ada's resume, then gets a new reply from Lin on `shared-a` while
+   Ada's pod starts. It checks Ada's new boot and home file, gets a reply
+   there, then returns Ada to `shared-a` and gets another reply.
+
+The two jobs that run Builders skip disk cleanup when the runner has at least
+64 GiB free. On a fresh smoke cluster, the installer copies the pinned images
+to the local registry while kind, PostgreSQL and SeaweedFS start. Both must
+succeed before Helm runs. The node also pulls the gateway digests during
+platform startup. Kubelet can retry a failed prefetch. The candidate roll
+uses the regular installer path on the seeded cluster.
+
+Each job covers a different transition. Shared verifies a clean install and
+owner billing. Isolated verifies project access, gateway billing, archive,
+restore and a second move. Upgrade verifies existing users across a platform
+change. Both return paths check the Coach store against the serving assignment
+epoch. Isolated also checks the active project store.
 
 A failure names the step and both commits. The gateways stay on the previous
 build. A shared gateway is never rolled in place, and kind has no build

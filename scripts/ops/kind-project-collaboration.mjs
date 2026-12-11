@@ -3,15 +3,17 @@ import { placeOnSharedGateway, waitFor } from "./kind-agent-round-trip.mjs";
 const PROJECT_HOME = "/api/project-home";
 const REVIEW_FILE = "kind-collaboration-check.txt";
 
-async function userSessions(deps, name) {
+export async function userSessions(deps, name, withGit = true) {
   const { chat: chatCredentials, git: gitCredentials } = deps.fleet(["user", "issue-passwords", name, "--apply"]).response;
   const [chat, git] = await Promise.all([
     deps.signIn(chatCredentials.username, chatCredentials.password),
-    deps.gitApi(gitCredentials),
+    withGit ? deps.gitApi(gitCredentials) : null,
   ]);
   const api = await deps.platformApi(chat.token);
-  const identity = await git.get("/api/v1/user");
-  if (identity?.login !== gitCredentials.username) throw new Error(`Gitea did not authenticate ${name}`);
+  if (withGit) {
+    const identity = await git.get("/api/v1/user");
+    if (identity?.login !== gitCredentials.username) throw new Error(`Gitea did not authenticate ${name}`);
+  }
   return { api, chat, git };
 }
 
@@ -40,11 +42,11 @@ function resourcePaths(project, workspace, slug) {
   return { channelName, repoApi: `/api/v1/repos${repoPath}` };
 }
 
-export async function startProjectCollaboration(deps, options, slug) {
+export async function startProjectCollaboration(deps, options, slug, existingOwner) {
   const workspace = options.user;
   const teammateUser = await placeOnSharedGateway(deps, { ...options, user: options.teammate });
   const [owner, teammate] = await Promise.all([
-    userSessions(deps, workspace),
+    existingOwner ?? userSessions(deps, workspace),
     userSessions(deps, options.teammate),
   ]);
   const project = await waitFor(async () => {
