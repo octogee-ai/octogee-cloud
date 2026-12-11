@@ -317,7 +317,7 @@ describe("createGooglePlanManager — PKCE + ES256 DPoP OAuth flow", () => {
     fs.mkdirSync(path.dirname(entry), { recursive: true });
     fs.writeFileSync(
       entry,
-      'import{t as googlePlanAuthMethod}from"../../plan-oauth-abc.mjs";export{googlePlanAuthMethod};',
+      ["import{t as googlePlanAuthMethod}from", '"../../plan-oauth-abc.mjs";export{googlePlanAuthMethod};'].join(""),
     );
     fs.writeFileSync(
       chunk,
