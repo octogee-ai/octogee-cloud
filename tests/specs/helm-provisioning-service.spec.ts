@@ -156,4 +156,14 @@ describe("the provisioning service in the platform chart", () => {
     expect(internet.ports).toEqual([{ protocol: "TCP", port: 443 }]);
     expect(findDoc(out, "NetworkPolicy", "provisioning-service-callers-egress")).not.toBeNull();
   });
+
+  it("renders a PodDisruptionBudget only when replicas exceed one", () => {
+    const multiReplica = findDoc(chart.helmTemplate({ sets: ENABLED }), "PodDisruptionBudget", "provisioning-service");
+    expect(multiReplica).not.toBeNull();
+    expect((parse(multiReplica!) as Resource).spec.minAvailable).toBe(1);
+
+    const singleReplicaOut = chart.helmTemplate({ sets: { ...ENABLED, "provisioningService.replicas": "1" } });
+    expect((parse(findDoc(singleReplicaOut, "Deployment", "provisioning-service")!) as Resource).spec.replicas).toBe(1);
+    expect(findDoc(singleReplicaOut, "PodDisruptionBudget", "provisioning-service")).toBeNull();
+  });
 });

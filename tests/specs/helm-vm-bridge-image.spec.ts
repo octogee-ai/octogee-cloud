@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { parse } from "yaml";
 
 import { findDoc, useUmbrellaChart } from "./helpers/umbrella-chart";
 
@@ -24,5 +25,17 @@ describe("VM bridge image", () => {
   it.each(["tag", "digest"])("stops at render when global.computer.bridge.image.%s is empty", (field) => {
     expect(() => chart.helmTemplate({ sets: { ...vms, [`global.computer.bridge.image.${field}`]: "" } }))
       .toThrow(`global.computer.bridge.image.${field} is required`);
+  });
+
+  it("defaults to two replicas and honors vmBridge.replicas", () => {
+    const replicasFor = (extra: Record<string, string> = {}) => {
+      const bridge = findDoc(chart.helmTemplate({ sets: { ...vms, ...extra } }), "Deployment", "octogee-vm-bridge");
+      expect(bridge).not.toBeNull();
+      return (parse(bridge!) as { spec: { replicas: number } }).spec.replicas;
+    };
+
+    expect(replicasFor()).toBe(2);
+    expect(replicasFor({ "vmBridge.replicas": "1" })).toBe(1);
+    expect(replicasFor({ "vmBridge.replicas": "0" })).toBe(0);
   });
 });

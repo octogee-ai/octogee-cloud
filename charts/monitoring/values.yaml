@@ -1,5 +1,8 @@
 gmp:
   projectId: octogee
+  scrapeInterval: 60s
+  kubeStateMetrics:
+    enabled: true
   frontend:
     image: gke.gcr.io/prometheus-engine/frontend:v0.18.0-gke.2
     replicas: 2
@@ -15,6 +18,8 @@ iap:
   domain: ""
   staticIpName: grafana-ip
   oauthSecretName: grafana-iap-oauth
+  ingress:
+    enabled: true
 
 grafana:
   image:

@@ -63,4 +63,16 @@ describe("the Mattermost callback router", () => {
     expect(() => chart.helmTemplate({ sets: { ...IMAGE, [`mattermostCallbackRouter.image.${field}`]: "" } }))
       .toThrow(`mattermostCallbackRouter.image.${field} is required`);
   });
+
+  it("defaults to two replicas and honors mattermostCallbackRouter.replicas", () => {
+    const replicasFor = (sets: Record<string, string> = IMAGE) => {
+      const deployment = findDoc(chart.helmTemplate({ sets }), "Deployment", "mattermost-callback-router");
+      expect(deployment).not.toBeNull();
+      return (parse(deployment!) as { spec: { replicas: number } }).spec.replicas;
+    };
+
+    expect(replicasFor()).toBe(2);
+    expect(replicasFor({ ...IMAGE, "mattermostCallbackRouter.replicas": "1" })).toBe(1);
+    expect(replicasFor({ ...IMAGE, "mattermostCallbackRouter.replicas": "0" })).toBe(0);
+  });
 });

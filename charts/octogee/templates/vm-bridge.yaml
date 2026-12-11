@@ -1,5 +1,10 @@
 {{- $computer := (.Values.global).computer | default dict -}}
 {{- if $computer.enabled }}
+{{- $vmBridge := .Values.vmBridge | default dict -}}
+{{- $replicas := 2 -}}
+{{- if and (hasKey $vmBridge "replicas") (ne $vmBridge.replicas nil) (ne ($vmBridge.replicas | toString) "") -}}
+{{- $replicas = int $vmBridge.replicas -}}
+{{- end -}}
 {{- $cidr := required "global.computer.cidr is required" $computer.cidr -}}
 {{- $ns := .Release.Namespace -}}
 {{- $llmPort := .Values.llmBroker.port | default 3010 -}}
@@ -42,7 +47,7 @@ metadata:
     {{- include "octogee.labels" . | nindent 4 }}
     app: octogee-vm-bridge
 spec:
-  replicas: 2
+  replicas: {{ $replicas }}
   selector:
     matchLabels:
       app: octogee-vm-bridge

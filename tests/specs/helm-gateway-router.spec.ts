@@ -44,4 +44,20 @@ describe("the gateway router", () => {
   it("renders no router Deployment when the router is disabled", () => {
     expect(findDoc(chart.helmTemplate({ sets: { ...IMAGE, "gateway-edge.router.enabled": "false" } }), "Deployment", "gateway-router")).toBeNull();
   });
+
+  it("renders the router PodDisruptionBudget only when replicas exceed one", () => {
+    const multiOut = chart.helmTemplate({ sets: IMAGE });
+    expect((parse(findDoc(multiOut, "Deployment", "gateway-router")!) as { spec: { replicas: number } }).spec.replicas).toBe(2);
+    const multiPdb = findDoc(multiOut, "PodDisruptionBudget", "gateway-router");
+    expect(multiPdb).not.toBeNull();
+    expect((parse(multiPdb!) as { spec: { minAvailable: number } }).spec.minAvailable).toBe(1);
+
+    const singleOut = chart.helmTemplate({ sets: { ...IMAGE, "gateway-edge.router.replicas": "1" } });
+    expect((parse(findDoc(singleOut, "Deployment", "gateway-router")!) as { spec: { replicas: number } }).spec.replicas).toBe(1);
+    expect(findDoc(singleOut, "PodDisruptionBudget", "gateway-router")).toBeNull();
+
+    const pausedOut = chart.helmTemplate({ sets: { ...IMAGE, "gateway-edge.router.replicas": "0" } });
+    expect((parse(findDoc(pausedOut, "Deployment", "gateway-router")!) as { spec: { replicas: number } }).spec.replicas).toBe(0);
+    expect(findDoc(pausedOut, "PodDisruptionBudget", "gateway-router")).toBeNull();
+  });
 });
