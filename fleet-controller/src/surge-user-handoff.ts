@@ -215,6 +215,7 @@ export interface ReconcileSurgeUserHandoffInput {
   desiredCheckpointRelease?: number;
   requiresUserMigration: boolean;
   isolatedGateway?: boolean;
+  resumingIsolatedPod?: boolean;
   ownerlessOperatorPrewarm?: boolean;
   recoverSharedPodAfter?: number;
   /** Image tag a queued rollout will put on this gateway, when it replaces the current one. */
@@ -1833,6 +1834,13 @@ async function observeSurgePass(
   const target = selectTarget(pods, healthByUid, input);
   if (!target) {
     const assignments = await deps.readAssignments(input.gatewayId);
+    // The resumed process is held until we release it. Its health endpoint
+    // becoming reachable need not change the fleet watch fingerprint.
+    if (input.resumingIsolatedPod && assignments.some(row => row.state === "serving") &&
+        !pods.some(pod => !pod.terminating && healthByUid.has(pod.uid))) {
+      deps.log(`[surge-handoff] awaiting resumed Builder health; rechecking gateway=${input.gatewayId}`);
+      deps.recheckGatewayLater(input.gatewayId);
+    }
     if (!configuredUserProcessGateRequired(input)) {
       const source = pods[0];
       const health = source ? healthByUid.get(source.uid) : undefined;
@@ -1905,6 +1913,7 @@ export async function reconcileSurgeUserHandoff(
 
     if (isolatedPodObservationIncomplete(input, { pods, observedPodUids })) {
       scoped.log(`[surge-handoff] waiting for observed pod identities to settle gateway=${input.gatewayId}`);
+      if (input.resumingIsolatedPod) scoped.recheckGatewayLater(input.gatewayId);
       return { ready: false };
     }
 

@@ -6,6 +6,7 @@ import {
   parseArgs,
   run,
   timedLog,
+  waitFor,
 } from "../ops/kind-agent-round-trip.mjs";
 
 const MODEL = "platform-openrouter/meta/muse-ember";
@@ -134,6 +135,17 @@ describe("kind agent round trip", () => {
         + " lin-coach replied: \"⚠️ The AI service is having trouble. Please try again in a moment.\"",
     );
   });
+});
+
+it("detects short transitions early, caps polling and takes a final sample at the deadline", async () => {
+  let now = 0;
+  const samples: number[] = [];
+  const clock = { now: () => now, sleep: async (delay: number) => { now += delay; } };
+  await waitFor(() => {
+    samples.push(now);
+    return now === 9_500;
+  }, { timeoutMs: 9_500, intervalMs: 3_000, label: "ready" }, clock);
+  expect(samples).toEqual([0, 1_000, 3_000, 6_000, 9_000, 9_500]);
 });
 
 describe("timedLog", () => {
