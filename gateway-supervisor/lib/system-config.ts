@@ -4,6 +4,7 @@ import { agentIdsFromConfig } from "@octogee/core/byosub-restore";
 import { runOpenClaw, type OpenClawCommand } from "./openclaw-cli.js";
 import { redactSecrets } from "@octogee/shared/types/secret-redaction";
 import { clearMountedMarker } from "./local-default-agent-wired.js";
+import { preservePrelaunchAgentAnchors } from "./agent-anchor-record.js";
 import { disableSystemConfigWatch, isSystemConfigRuntimeProjection } from "./system-config-watch-state.js";
 import { assertHeldRestoreConfigContents } from "./fresh-runtime-stores.js";
 import { execFile } from "node:child_process";
@@ -2616,6 +2617,7 @@ export async function prepareIsolatedPrelaunchConfig(
   config.cron = { ...asRecord(config.cron), enabled: false };
   if (asRecord(config.talk)) config.talk = { ...asRecord(config.talk), agentId: SAFE_DEFAULT_AGENT_ID };
   await writeIsolatedPrelaunchConfig(openclawDir, config, acceptedAgentIds, env, run);
+  await preservePrelaunchAgentAnchors(openclawDir, slug, defaultLog);
 }
 
 function normalizePrelaunchWorkingConfig(configPath: string): UnknownRecord {

@@ -2,6 +2,8 @@ import { publishAnchor } from "./postgres-anchor-file.js";
 import { readLocalAuxiliaryAnchors } from "./user-auxiliary-anchors.js";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { assertNotHeld, matchFiles, PROC_ROOT, sqliteFamily } from "./held-files.js";
 import { assertTargetIdentityCustody, type MigrationSourceIdentityCustody, type MigrationTargetIdentityCustody } from "@octogee/core/migration-activation-manifest";
 import { queryAgentStore, readPostgresAgentAnchor } from "@octogee/core/agent-postgres";
 import type { FleetBrokerAgentAnchor, FleetBrokerAgentAnchorMigration, FleetBrokerGatewayStateAnchor, FleetBrokerAuxiliaryAnchor } from "@octogee/shared/types/fleet-broker";
@@ -34,6 +36,75 @@ export async function readLocalAgentAnchors(stateDir: string, agentIds: readonly
     if (anchor) anchors.push({ agentId, storeId: anchor.storeId, schema: anchor.schema });
   }
   return anchors;
+}
+
+async function statIfPresent(file: string) {
+  try {
+    return await fs.lstat(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+function isStandalonePostgresAnchor(file: string): boolean {
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all();
+    return tables.length === 1 && tables[0].name === "openclaw_engine_anchor" &&
+      readPostgresAgentAnchor(file) !== null;
+  } finally {
+    db.close();
+  }
+}
+
+async function prelaunchAnchorCandidate(root: string, agentId: string) {
+  const file = agentStorePath(root, agentId);
+  const stat = await statIfPresent(file);
+  if (!stat) return null;
+  if (!stat.isFile() || stat.nlink !== 1 || await fs.realpath(file) !== file) {
+    throw new Error(`Builder prelaunch agent store is not canonical: ${agentId}`);
+  }
+  if (!isStandalonePostgresAnchor(file)) return null;
+  const family = sqliteFamily(file);
+  if ((await Promise.all(family.slice(1).map(statIfPresent))).some(Boolean)) {
+    throw new Error(`Builder prelaunch agent anchor has a SQLite sidecar: ${agentId}`);
+  }
+  return { agentId, file, stat, family };
+}
+
+async function archivePrelaunchAnchor(candidate: NonNullable<Awaited<ReturnType<typeof prelaunchAnchorCandidate>>>, archive: string) {
+  const { agentId, file, stat, family } = candidate;
+  const current = await fs.lstat(file);
+  if (current.dev !== stat.dev || current.ino !== stat.ino || current.nlink !== 1 ||
+      await fs.realpath(file) !== file || (await Promise.all(family.slice(1).map(statIfPresent))).some(Boolean)) {
+    throw new Error(`Builder prelaunch agent anchor changed before backup: ${agentId}`);
+  }
+  await fs.rename(file, path.join(archive, `${agentId}.sqlite`));
+}
+
+export async function preservePrelaunchAgentAnchors(stateDir: string, slug: string, log: (message: string) => void): Promise<void> {
+  const root = await fs.realpath(stateDir);
+  const agentsDir = path.join(root, "agents");
+  const agentRoot = await statIfPresent(agentsDir);
+  if (!agentRoot) return;
+  if (!agentRoot.isDirectory()) throw new Error("Builder prelaunch requires a canonical agent directory");
+
+  const candidates = [];
+  for (const agentId of await fs.readdir(agentsDir)) {
+    if (!AGENT_ID_SHAPE.test(agentId) || !agentIdBelongsToSlug(agentId, slug)) continue;
+    const candidate = await prelaunchAnchorCandidate(root, agentId);
+    if (candidate) candidates.push(candidate);
+  }
+  if (candidates.length === 0) return;
+
+  await assertNotHeld(matchFiles(candidates.flatMap(({ family }) => family)), PROC_ROOT);
+  const archiveRoot = path.join(root, ".octogee-prelaunch-anchors");
+  await fs.mkdir(archiveRoot, { recursive: true, mode: 0o700 });
+  if (await fs.realpath(archiveRoot) !== archiveRoot) throw new Error("Builder prelaunch anchor backup directory is not canonical");
+  const archive = await fs.mkdtemp(path.join(archiveRoot, "held-"));
+  for (const candidate of candidates) await archivePrelaunchAnchor(candidate, archive);
+  log(`[system_config] ${slug}: preserved ${candidates.length} prelaunch agent anchor(s)`);
 }
 
 export function readLocalGatewayStateAnchor(stateDir: string): FleetBrokerGatewayStateAnchor | null {
