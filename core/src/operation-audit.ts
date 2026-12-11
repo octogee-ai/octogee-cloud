@@ -52,6 +52,7 @@ export interface OperationAuditActionClaim {
 export interface ClaimOperationAuditActionInput {
   claimId: string;
   now?: () => number;
+  leaveInProgressOnError?: (error: unknown) => boolean;
 }
 
 export interface RecoverOperationAuditActionInput {
@@ -61,6 +62,7 @@ export interface RecoverOperationAuditActionInput {
   externalIdempotencyKey: string;
   staleAfterMs: number;
   now: () => number;
+  leaveInProgressOnError?: (error: unknown) => boolean;
 }
 
 export class OperationAuditMissingError extends Error {
@@ -338,11 +340,13 @@ async function runClaimedOperationAuditAction<T>(
   store: PlatformStateStore,
   claim: OperationAuditActionClaim,
   action: (claim: OperationAuditActionClaim) => Promise<T>,
+  leaveInProgressOnError?: (error: unknown) => boolean,
 ): Promise<T> {
   let result: T;
   try {
     result = await action(claim);
   } catch (error) {
+    if (leaveInProgressOnError?.(error)) throw error;
     try {
       await finishOperationAudit(store, claim.auditId, {
         expectedClaimId: claim.claimId,
@@ -372,7 +376,7 @@ export async function runWithOperationAuditIntent<T>(
 ): Promise<T> {
   const audit = await recordOperationAuditIntent(store, opts);
   const claim = await claimOperationAuditAction(store, audit.auditId, claimOpts);
-  return runClaimedOperationAuditAction(store, claim, action);
+  return runClaimedOperationAuditAction(store, claim, action, claimOpts.leaveInProgressOnError);
 }
 
 export async function resumeOperationAuditAction<T>(
@@ -431,5 +435,5 @@ export async function resumeOperationAuditAction<T>(
       recovery: true,
     } satisfies OperationAuditActionClaim;
   });
-  return runClaimedOperationAuditAction(store, claim, action);
+  return runClaimedOperationAuditAction(store, claim, action, opts.leaveInProgressOnError);
 }
