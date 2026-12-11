@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { gzipSync } from "node:zlib";
+import { createGzip, gzipSync } from "node:zlib";
 import { pack, type Header } from "tar-stream";
 import { describe, expect, it, vi } from "vitest";
 import { createCentralOpenClawRuntimeComparison } from "./central-openclaw-runtime.js";
@@ -28,23 +28,57 @@ async function layer(entries: Entry[]) {
   return { tar, gzip: gzipSync(tar) };
 }
 
-async function registryFixture(options?: { changed?: Entry[]; environment?: string[]; tamper?: boolean; ancestorMode?: number; fixtureId?: string; platformIndex?: boolean; declaredTargetLayerSize?: number }) {
+async function oversizedExpandedLayer(byteCount: number) {
+  const archive = pack();
+  const gzip = createGzip();
+  const tarHash = createHash("sha256");
+  const gzipChunks: Buffer[] = [];
+  const done = new Promise<Buffer>((resolve, reject) => {
+    gzip.on("data", chunk => { gzipChunks.push(chunk as Buffer); });
+    gzip.on("end", () => resolve(Buffer.concat(gzipChunks)));
+    gzip.on("error", reject);
+  });
+  archive.on("data", chunk => {
+    tarHash.update(chunk as Buffer);
+    gzip.write(chunk);
+  });
+  archive.on("end", () => { gzip.end(); });
+  const entry = archive.entry({ name: plugin, size: byteCount });
+  const block = Buffer.alloc(1024 * 1024);
+  for (let remaining = byteCount; remaining > 0;) {
+    const slice = remaining >= block.length ? block : block.subarray(0, remaining);
+    if (!entry.write(slice)) await new Promise<void>(resolve => entry.once("drain", resolve));
+    remaining -= slice.length;
+  }
+  entry.end(Buffer.alloc(0));
+  archive.finalize();
+  const gzipped = await done;
+  return { diffId: `sha256:${tarHash.digest("hex")}`, gzip: gzipped };
+}
+
+async function registryFixture(options?: {
+  changed?: Entry[]; environment?: string[]; tamper?: boolean; ancestorMode?: number;
+  fixtureId?: string; platformIndex?: boolean; declaredTargetLayerSize?: number;
+  targetSuffix?: { diffId: string; gzip: Buffer };
+}) {
   const base = await layer([{ path: plugin, contents: "bundled plugin" }]);
   const fetchable = new Map<string, Buffer>();
   const references: string[] = [];
   for (const side of ["source", "target"] as const) {
-    const suffix = await layer([
-      { path: "octogee/scripts/worker.js", contents: (options?.fixtureId ?? "") + side },
-      { path: "usr/local/lib", type: "directory", mode: side === "target" ? (options?.ancestorMode ?? 0o755) : 0o755 },
-      ...(side === "target" && options?.changed ? options.changed : [{ path: plugin, contents: "installed plugin" }]),
-    ]);
+    const suffix = side === "target" && options?.targetSuffix
+      ? options.targetSuffix
+      : await layer([
+        { path: "octogee/scripts/worker.js", contents: (options?.fixtureId ?? "") + side },
+        { path: "usr/local/lib", type: "directory", mode: side === "target" ? (options?.ancestorMode ?? 0o755) : 0o755 },
+        ...(side === "target" && options?.changed ? options.changed : [{ path: plugin, contents: "installed plugin" }]),
+      ]).then(built => ({ diffId: sha(built.tar), gzip: built.gzip }));
     const config = Buffer.from(JSON.stringify({
       os: "linux", architecture: "amd64",
       config: {
         Env: [`BUILD_SHA=${side}`, ...(side === "target" ? options?.environment ?? [] : [])],
         Entrypoint: ["/usr/local/bin/entrypoint.sh"],
       },
-      rootfs: { type: "layers", diff_ids: [sha(base.tar), sha(suffix.tar)] },
+      rootfs: { type: "layers", diff_ids: [sha(base.tar), suffix.diffId] },
     }));
     const singlePlatform = {
       schemaVersion: 2,
@@ -161,6 +195,26 @@ describe("CENTRAL OpenClaw runtime comparison", () => {
     const { compare, request, references } = await registryFixture({ declaredTargetLayerSize: 49 * 1024 * 1024 });
     expect(await compare(...references)).toBe("budget-exceeded");
     expect(request).toHaveBeenCalledTimes(4);
+  });
+
+  it("reports budget-exceeded and caches the result when an expanded layer exceeds its uncompressed byte budget", async () => {
+    const targetSuffix = await oversizedExpandedLayer(192 * 1024 * 1024 + 512);
+    const { compare, log, request, references } = await registryFixture({ targetSuffix });
+    expect(await compare(...references)).toBe("budget-exceeded");
+    expect(await compare(...references)).toBe("budget-exceeded");
+    expect(request).toHaveBeenCalledTimes(6);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("OCI layer exceeded its byte budget"));
+  });
+
+  it("reports budget-exceeded and caches the result when a layer exceeds the tracked runtime entry budget", async () => {
+    const changed = Array.from({ length: 30_001 }, (_, index) => ({
+      path: `usr/local/lib/node_modules/openclaw/dist/f-${index}.js`,
+    }));
+    const { compare, log, request, references } = await registryFixture({ changed });
+    expect(await compare(...references)).toBe("budget-exceeded");
+    expect(await compare(...references)).toBe("budget-exceeded");
+    expect(request).toHaveBeenCalledTimes(6);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("OCI runtime has too many changed files"));
   });
 
   it("rejects a compressed layer that exceeds the declared transfer size", async () => {

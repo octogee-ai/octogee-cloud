@@ -170,7 +170,7 @@ function meter(limit: number) {
     stream: new Transform({
       transform(data: Buffer, _encoding, done) {
         count += data.length;
-        if (count > limit) return done(new Error("OCI layer exceeded its byte budget"));
+        if (count > limit) return done(new RegistryComparisonBudgetError("OCI layer exceeded its byte budget"));
         hash.update(data);
         done(null, data);
       },
@@ -210,7 +210,7 @@ async function scanLayer(
     });
     stream.once("end", () => {
       if (path) files.set(path, JSON.stringify([header.type, header.mode, header.uid, header.gid, hash.digest("hex")]));
-      if (files.size > MAX_TRACKED_ENTRIES) return next(new Error("OCI runtime has too many changed files"));
+      if (files.size > MAX_TRACKED_ENTRIES) return next(new RegistryComparisonBudgetError("OCI runtime has too many changed files"));
       next();
     });
     stream.resume();
