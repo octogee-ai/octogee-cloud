@@ -148,6 +148,7 @@ export interface MigrationClient {
     mode?: MigrationSyncMode;
     includeActivationManifest?: boolean;
     preserveSource?: true;
+    acknowledgeBuilderHandoff?: true;
     projectCheckoutScope?: FleetBrokerProjectCheckoutScope;
     anchorOnly?: boolean;
     workspaceAnchorCommit?: string;

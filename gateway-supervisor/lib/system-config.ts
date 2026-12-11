@@ -1317,6 +1317,15 @@ export function readDurableSystemConfigHeadForSlug(
   return head;
 }
 
+export function readBuilderHandoffSystemConfigCommit(slug: string, openclawDir = OPENCLAW_DIR): string {
+  const acceptedCommit = readDurableSystemConfigHeadForSlug(slug, { openclawDir });
+  const localCommit = systemConfigGitRunner(slug)(systemConfigDir(openclawDir), GIT_REV_PARSE_HEAD);
+  if (localCommit !== acceptedCommit) {
+    throw new Error(`Builder handoff local system config for ${slug} is not the accepted revision`);
+  }
+  return acceptedCommit;
+}
+
 const HELD_RUNTIME_CONFIG_FILE = /^openclaw\.json(?:\.bak(?:\.\d+)?|\.last-good)?$/u;
 const SYSTEM_CONFIG_CHECKOUT_METADATA = [SYSTEM_CONFIG_METADATA_FILENAME, SYSTEM_CONFIG_GITIGNORE_FILENAME] as const;
 

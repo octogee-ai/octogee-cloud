@@ -392,7 +392,7 @@ export async function activateFinishedRsyncImport(input: {
     const activation = await configuredUserActivationRequest(deps, body, "final", configTransferMode);
     let verificationPending: string | undefined;
     if (activation) {
-      verificationPending = await activateConfiguredUserImport(deps, activation, signal, loadStrategy, body.preserveSource);
+      verificationPending = await activateConfiguredUserImport(deps, activation, signal, loadStrategy, body.acknowledgeBuilderHandoff ?? body.preserveSource);
     } else {
       verificationPending = await activateImportedUserForMigration({
         deps,

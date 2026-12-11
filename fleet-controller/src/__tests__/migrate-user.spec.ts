@@ -23,7 +23,7 @@ import { generateKeyPairSync } from "node:crypto";
 import { describe, it, expect, vi } from "vitest";
 import type { Operation, OperationStep } from "@octogee/shared/types/glm";
 import type { OperationRecord } from "@octogee/core/platform-state";
-import { createMigrateUserHandler, FRESH_TARGET_CONFIG_COMMIT_WAIT_MS } from "../handlers/migrate-user";
+import { createMigrateUserHandler } from "../handlers/migrate-user";
 import type { MigrateUserDeps } from "../handlers/migrate-user";
 import type { OperationContext } from "../operation-router";
 import { createMigrationClient, MigrationDrainPendingError, MigrationRpcError, MigrationTransportError, SharedRuntimeReentryUnavailableError, type MigrationClient } from "@octogee/core/fleet-migration-client";
@@ -138,9 +138,9 @@ function happyClient(): MigrationClient & { calls: string[] } {
       ...(reason === "builder-durable-rebuild" ? { workspaceCheckpoint: true as const } : {}),
       steps: [],
     })) as MigrationClient["flushGateway"],
-    transferState: vi.fn(async ({ fromGatewayId, toGatewayId, slug, mode }) => {
+    transferState: vi.fn(async ({ fromGatewayId, toGatewayId, slug, mode, migrationId }) => {
       calls.push(`transfer:${mode ?? "default"}:${fromGatewayId}->${toGatewayId}`);
-      return { migrationId: "mig-op-1", slug, imported: true };
+      return { migrationId, slug, imported: true };
     }) as MigrationClient["transferState"],
     verifyTarget: vi.fn(async ({ gatewayId, slug }) => {
       calls.push(`verify:${gatewayId}`);
@@ -194,7 +194,6 @@ function mkDeps(options: HarnessOptions = {}) {
     retireNativeSchedulerBeforeStage: vi.fn(async () => undefined),
     readOperation: vi.fn(async () => null),
     readUserAgentIds: vi.fn(async () => []),
-    readGatewaySystemConfigCommit: vi.fn(async () => TARGET_SYSTEM_CONFIG_COMMIT),
     readOpenClawBuild: vi.fn(async (_, release) => verifiedBuild(release)),
     commitCutover: vi.fn(async (commit) => {
       events.push(`cutover:${commit.fromGatewayId}->${commit.toGatewayId}:mirror=${commit.flipMirror}`);
@@ -246,38 +245,24 @@ function mkDeps(options: HarnessOptions = {}) {
       persisted.push(state);
     }),
   } as unknown as OperationContext;
+  const transfer = vi.mocked(client.transferState).getMockImplementation()!;
+  vi.mocked(client.transferState).mockImplementation(async (request) => {
+    const response = await transfer(request);
+    if (!request.acknowledgeBuilderHandoff) return response;
+    const handoff = vi.mocked(ctx.persistSchedulerHandoff!).mock.lastCall![0];
+    const placement = await vi.mocked(deps.resolveSourcePlacement).mock.results.at(-1)?.value;
+    return {
+      ...response,
+      builderHandoff: {
+        migrationId: request.migrationId, uid: handoff.uid, slug: request.slug,
+        gatewayId: request.toGatewayId, sourceGatewayId: request.fromGatewayId,
+        sourceEpoch: placement?.epoch ?? 0, claimStartedAt: Number(handoff.migrationId.split(":").at(-1)),
+        transferAttemptId: "transfer-1", targetPodUid: "pod-green", systemConfigCommit: TARGET_SYSTEM_CONFIG_COMMIT,
+        anchors: [{ agentId: "octogee-alice-coach", storeId: "store-coach", schema: "coach" }],
+      },
+    };
+  });
   return { deps, ctx, client, events, steps, persisted, transfers, setMigrationPhase };
-}
-
-function tickingClock(h: ReturnType<typeof mkDeps>): void {
-  let clock = 5_000;
-  vi.mocked(h.deps.now).mockImplementation(() => clock);
-  vi.mocked(h.deps.sleep).mockImplementation(async (ms: number) => { clock += ms; });
-}
-
-function freshUserFromSharedGateway(h: ReturnType<typeof mkDeps>, commits: Array<string | null>): void {
-  tickingClock(h);
-  vi.mocked(h.deps.resolveSourcePlacement).mockResolvedValue({ release: 1, gatewayClass: "shared" });
-  vi.mocked(h.deps.resolveTargetPlacement).mockResolvedValue({ ok: true, release: 2, gatewayClass: "isolated" });
-  vi.mocked(h.client.flushGateway).mockImplementation(async ({ migrationId, slug }) => ({ migrationId, slug, ok: true, durationMs: 1, steps: [] }));
-  const commitCutover = vi.mocked(h.deps.commitCutover).getMockImplementation()!;
-  vi.mocked(h.deps.commitCutover).mockImplementation(async (commit) => {
-    await commitCutover(commit);
-    vi.mocked(h.deps.readUser).mockResolvedValue({ slug: "alice", currentGatewayId: commit.toGatewayId });
-  });
-  const reads = vi.mocked(h.deps.readGatewaySystemConfigCommit).mockResolvedValue(commits.at(-1)!);
-  for (const commit of commits.slice(0, -1)) reads.mockResolvedValueOnce(commit);
-}
-
-function loseClaimDuringCommitRead(h: ReturnType<typeof mkDeps>): void {
-  vi.mocked(h.deps.readGatewaySystemConfigCommit).mockImplementation(async () => {
-    vi.mocked(h.ctx.assertActiveClaim!).mockRejectedValue(new Error("operation op-1 claim lost"));
-    return TARGET_SYSTEM_CONFIG_COMMIT;
-  });
-}
-
-function targetConvergeRequests(h: ReturnType<typeof mkDeps>) {
-  return vi.mocked(h.client.flushGateway).mock.calls.map(([request]) => request).filter((request) => request.gatewayId === "gw-green");
 }
 
 function mockNativeReturn(checkpointRequested = false) {
@@ -2133,62 +2118,42 @@ describe("migrate-customer — gateway VM activation", () => {
     })]);
   });
 
-  it("converges a user returning from a shared gateway on the user's own accepted commit", async () => {
+  it("uses the Builder's final import acknowledgment to cut over on the first attempt", async () => {
     const h = mkDeps();
     vi.mocked(h.deps.resolveSourcePlacement).mockResolvedValue({ release: 1, gatewayClass: "shared" });
     vi.mocked(h.deps.resolveTargetPlacement).mockResolvedValue({ ok: true, release: 2, gatewayClass: "isolated" });
-    vi.mocked(h.client.flushGateway).mockImplementation(async ({ migrationId, slug }) => ({
-      migrationId, slug, ok: true, durationMs: 1, steps: [],
+
+    expect(await createMigrateUserHandler(h.deps)(mkOp({}), h.ctx)).toMatchObject({ success: true });
+
+    expect(h.client.transferState).toHaveBeenLastCalledWith(expect.objectContaining({ mode: "final", acknowledgeBuilderHandoff: true }));
+    expect(h.deps.commitCutover).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      builderHandoff: { operationId: "op-1", acknowledgment: expect.objectContaining({ systemConfigCommit: TARGET_SYSTEM_CONFIG_COMMIT }) },
     }));
-
-    expect(await createMigrateUserHandler(h.deps)(mkOp({}), h.ctx)).toMatchObject({ success: true });
-
-    expect(h.deps.readGatewaySystemConfigCommit).toHaveBeenCalledWith("gw-green");
-    expect(vi.mocked(h.client.flushGateway).mock.calls.map(([request]) => request)
-      .filter((request) => request.gatewayId === "gw-green")).toEqual([expect.objectContaining({
-      reason: "migration-converge",
-      expectedSystemConfigCommit: TARGET_SYSTEM_CONFIG_COMMIT,
-    })]);
+    expect(h.client.resume).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ gatewayId: "gw-green", role: "target" }));
+    expect(vi.mocked(h.client.transferState).mock.invocationCallOrder.at(-1)).toBeLessThan(vi.mocked(h.deps.commitCutover).mock.invocationCallOrder[0]);
+    expect(vi.mocked(h.deps.commitCutover).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(h.client.resume).mock.invocationCallOrder[0]);
+    expect(h.client.flushGateway).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ gatewayId: "gw-blue", reason: "migration-final" }));
   });
 
-  it("waits for a fresh user's first accepted commit before converging on it", async () => {
+  it.each(["missing", "wrong epoch", "stale claim"] as const)("keeps the Shared assignment when the Builder acknowledgment is %s", async (reason) => {
     const h = mkDeps();
-    freshUserFromSharedGateway(h, [null, null, TARGET_SYSTEM_CONFIG_COMMIT]);
-
-    expect(await createMigrateUserHandler(h.deps)(mkOp({}), h.ctx)).toMatchObject({ success: true });
-
-    expect(h.deps.readGatewaySystemConfigCommit).toHaveBeenCalledTimes(3);
-    expect(targetConvergeRequests(h)).toEqual([expect.objectContaining({
-      reason: "migration-converge",
-      expectedSystemConfigCommit: TARGET_SYSTEM_CONFIG_COMMIT,
-    })]);
-  });
-
-  it("fails the attempt once a fresh user has accepted no commit within the wait", async () => {
-    const h = mkDeps();
-    freshUserFromSharedGateway(h, [null]);
+    vi.mocked(h.deps.resolveSourcePlacement).mockResolvedValue({ release: 1, gatewayClass: "shared" });
+    vi.mocked(h.deps.resolveTargetPlacement).mockResolvedValue({ ok: true, release: 2, gatewayClass: "isolated" });
+    const transfer = vi.mocked(h.client.transferState).getMockImplementation()!;
+    vi.mocked(h.client.transferState).mockImplementation(async (request) => {
+      const response = await transfer(request);
+      if (!response.builderHandoff) return response;
+      if (reason === "missing") delete response.builderHandoff;
+      else if (reason === "stale claim") response.builderHandoff.claimStartedAt -= 1;
+      else response.builderHandoff.sourceEpoch += 1;
+      return response;
+    });
 
     expect(await createMigrateUserHandler(h.deps)(mkOp({}), h.ctx)).toMatchObject({
       success: false,
-      rolledBack: false,
-      error: expect.stringContaining("destination recovery pending: status 503: target gw-green has no accepted system config commit"),
+      error: expect.stringContaining("did not acknowledge the current handoff"),
     });
-
-    expect(vi.mocked(h.deps.sleep).mock.calls.reduce((slept, [ms]) => slept + ms, 0)).toBe(FRESH_TARGET_CONFIG_COMMIT_WAIT_MS);
-    expect(targetConvergeRequests(h)).toEqual([]);
-  });
-
-  it("never converges a fresh user on an attempt that lost its claim during the commit read", async () => {
-    const h = mkDeps();
-    freshUserFromSharedGateway(h, [TARGET_SYSTEM_CONFIG_COMMIT]);
-    loseClaimDuringCommitRead(h);
-
-    expect(await createMigrateUserHandler(h.deps)(mkOp({}), h.ctx)).toMatchObject({
-      success: false,
-      rolledBack: false,
-      error: expect.stringContaining("destination recovery pending: status 503: operation op-1 claim lost"),
-    });
-    expect(targetConvergeRequests(h)).toEqual([]);
+    expect(h.deps.commitCutover).not.toHaveBeenCalled();
   });
 
   it("fails a User-to-User activation whose source flush proves no commit", async () => {
@@ -2200,7 +2165,6 @@ describe("migrate-customer — gateway VM activation", () => {
     }));
 
     expect(await createMigrateUserHandler(h.deps)(mkOp({}), h.ctx)).toMatchObject({ success: false });
-    expect(h.deps.readGatewaySystemConfigCommit).not.toHaveBeenCalled();
     expect(h.deps.commitCutover).not.toHaveBeenCalled();
   });
 
@@ -4508,31 +4472,27 @@ describe("scheduler handoff recovery", () => {
     expect(h.client.unmount).toHaveBeenCalledWith(expect.objectContaining({ gatewayId: "gw-blue" }));
   });
 
-  it("waits for a fresh user's first accepted commit before converging a Shared-sourced handoff", async () => {
+  it("resumes a previously committed Shared-to-Builder move without a heartbeat or config flush", async () => {
     const h = mkDeps({ sourceGatewayId: "gw-green" });
-    tickingClock(h);
     const fromShared = { ...schedulerHandoff, scheduleTransfer: undefined, stageAfterCutover: true as const, fromGatewayId: "shared-blue" };
-    vi.mocked(h.deps.readGatewaySystemConfigCommit).mockResolvedValueOnce(null).mockResolvedValueOnce(null).mockResolvedValue(TARGET_SYSTEM_CONFIG_COMMIT);
 
     expect(await createMigrateUserHandler(h.deps)(mkOp({ schedulerHandoff: fromShared, attempts: 1 }), h.ctx))
       .toMatchObject({ success: true, rolledBack: false });
 
     expect(h.client.resume).toHaveBeenCalledWith(expect.objectContaining({ gatewayId: "gw-green", role: "target" }));
-    expect(h.deps.readGatewaySystemConfigCommit).toHaveBeenCalledTimes(3);
-    expect(h.client.flushGateway).toHaveBeenCalledWith(expect.objectContaining({
-      gatewayId: "gw-green", reason: "migration-converge", expectedSystemConfigCommit: TARGET_SYSTEM_CONFIG_COMMIT,
-    }));
+    expect(h.client.flushGateway).not.toHaveBeenCalled();
     expect(h.client.unmount).toHaveBeenCalledWith(expect.objectContaining({ gatewayId: "shared-blue" }));
   });
 
-  it("never converges a Shared-sourced handoff on an attempt that lost its claim during the commit read", async () => {
+  it("leaves postcutover recovery pending if the attempt loses its claim during Builder resume", async () => {
     const h = mkDeps({ sourceGatewayId: "gw-green" });
     const fromShared = { ...schedulerHandoff, scheduleTransfer: undefined, stageAfterCutover: true as const, fromGatewayId: "shared-blue" };
-    loseClaimDuringCommitRead(h);
+    vi.mocked(h.client.resume).mockImplementation(async () => {
+      vi.mocked(h.ctx.assertActiveClaim!).mockRejectedValue(new Error("operation op-1 claim lost"));
+    });
 
     expect(await createMigrateUserHandler(h.deps)(mkOp({ schedulerHandoff: fromShared, attempts: 1 }), h.ctx)).toMatchObject({
-      success: false,
-      rolledBack: false,
+      success: false, rolledBack: false,
       error: expect.stringContaining("destination recovery pending: status 503: operation op-1 claim lost"),
     });
     expect(h.client.flushGateway).not.toHaveBeenCalled();

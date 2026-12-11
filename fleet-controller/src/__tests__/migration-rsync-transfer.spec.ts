@@ -424,6 +424,36 @@ describe("createRsyncMigrationTransfer", () => {
     expect(prepareAgentStores).toHaveBeenCalledTimes(mode === "final" ? 1 : 0);
   });
 
+  it("reads the same Builder acknowledgment after a lost final import response", async () => {
+    const store: Store = {};
+    const baseFetch = makeFetch([]);
+    const finishBodies: Array<Record<string, unknown>> = [];
+    const fetch: typeof globalThis.fetch = async (url, init) => {
+      if (!String(url).includes("/finish-rsync-import/")) return baseFetch(url, init);
+      const body = JSON.parse(String(init?.body));
+      finishBodies.push(body);
+      if (!body.readBuilderHandoffOnly) throw new TypeError("response lost");
+      return jsonResponse({
+        migrationId: body.migrationId, slug: body.slug, imported: true,
+        builderHandoff: { targetPodUid: "target-uid", transferAttemptId: body.transferAttemptId },
+      });
+    };
+    const transfer = createRsyncMigrationTransfer({
+      store: makeStore(store), namespace: "octogee-test", privateKey: FLEET_KEY_PAIR.privateKey,
+      fleetControllerPort: FLEET_CONTROLLER_PORT, resolveGatewayUrl: id => `http://${id}`,
+      fetch, runCommand: makeCommandRunner([]),
+    });
+    await expect(transfer({
+      migrationId: "ack", fromGatewayId: "gw-from", toGatewayId: "gw-to", slug: "alice",
+      mode: "final", acknowledgeBuilderHandoff: true,
+    })).resolves.toMatchObject({ builderHandoff: { targetPodUid: "target-uid" } });
+    expect(finishBodies).toEqual([
+      expect.objectContaining({ acknowledgeBuilderHandoff: true, transferAttemptId: store.ack__final.attemptId }),
+      { ...finishBodies[0], readBuilderHandoffOnly: true },
+    ]);
+    expect(store.ack__final).toMatchObject({ attempt: 1, status: "succeeded" });
+  });
+
   it("aborts the target without adopting when ownership transfer fails", async () => {
     const calls: string[] = [];
     const transfer = createRsyncMigrationTransfer({ store: makeStore({}), namespace: "octogee-test", privateKey: FLEET_KEY_PAIR.privateKey, fleetControllerPort: FLEET_CONTROLLER_PORT,

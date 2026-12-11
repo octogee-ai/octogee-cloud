@@ -1,6 +1,8 @@
 
 
 import type {
+  FleetBrokerAgentAnchor,
+  FleetBrokerAgentAnchorMigration,
   FleetBrokerProjectCheckoutScope,
   FleetBrokerUserSnapshot,
 } from "./fleet-broker.js";
@@ -301,6 +303,8 @@ export interface PushRsyncStateRequestBody extends MigrationRequestBody {
 }
 
 export interface FinishRsyncImportRequestBody extends MigrationRequestBody {
+  acknowledgeBuilderHandoff?: true;
+  readBuilderHandoffOnly?: true;
   preserveSource?: true;
   transferAttemptId?: string;
   rpcPhase: "finish-rsync-import";
@@ -354,7 +358,18 @@ export interface FlushGatewayResponse {
   }>;
 }
 
+export interface BuilderHandoffAcknowledgment extends FleetBrokerAgentAnchorMigration {
+  uid: string;
+  slug: string;
+  gatewayId: string;
+  targetPodUid: string;
+  transferAttemptId: string;
+  systemConfigCommit: string;
+  anchors: FleetBrokerAgentAnchor[];
+}
+
 export interface ImportResponse {
+  builderHandoff?: BuilderHandoffAcknowledgment;
   migrationId: string;
   slug: string;
 

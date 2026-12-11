@@ -1,3 +1,4 @@
+import type { BuilderHandoffAcknowledgment } from "./fleet-controller.js";
 import type { SizingTier } from "./sizing.js";
 
 export type GatewayDesiredStatus = "running" | "paused" | "draining" | "retired";
@@ -1071,6 +1072,7 @@ export interface MigrationForwardRecovery {
 }
 
 export interface SchedulerHandoffState {
+  builderAcknowledgment?: BuilderHandoffAcknowledgment;
   /** New user moves use best-effort schedule snapshots, not native handoff. */
   scheduleTransfer?: true;
   forwardRecovery?: MigrationForwardRecovery;
