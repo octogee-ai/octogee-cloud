@@ -195,6 +195,17 @@ it("allows a same-build chart rollout on a paused suspended Builder VM without a
     gatewayId, release: 3, payload: sameBuildTarget, payloadHash: "c".repeat(64),
     sourceRelease: 1, createdAt: 3, createdBy: "test", note: null,
   });
+
+  // Missing VM record (e.g. cleared during boot replacement) fails closed instead of vouching for vmInstance alone.
+  const originalVm = docs[`glmGateways/${gatewayId}`].vm;
+  docs[`glmGateways/${gatewayId}`].vm = null;
+  const missingVm = await activateGatewayDesiredRelease(
+    store, { gatewayId, targetRelease: 3, operationId: "op-no-vm" }, () => 105, { readBuild: async () => null },
+  );
+  expect(missingVm).toMatchObject({ success: false, error: expect.stringContaining("durable rebuild") });
+  expect(await store.gateways.roots.get(gatewayId)).toMatchObject({ desiredRelease: 1 });
+  docs[`glmGateways/${gatewayId}`].vm = originalVm;
+
   const allowed = await activateGatewayDesiredRelease(
     store, { gatewayId, targetRelease: 3, operationId: "op-same" }, () => 110, { readBuild: async () => null },
   );

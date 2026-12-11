@@ -222,7 +222,7 @@ function pausedIsolatedRuntimeMatchesImage(
   image: { imageRepository: string; imageTag: string },
 ): boolean {
   if (runtime.runtime === "gce-vm") {
-    const parked = runtime.vm == null || (typeof runtime.vm.status === "string" && PAUSED_VM_STATUSES.has(runtime.vm.status));
+    const parked = typeof runtime.vm?.status === "string" && PAUSED_VM_STATUSES.has(runtime.vm.status);
     const observed = runtime.vmInstance?.image as { repository?: unknown; tag?: unknown } | undefined;
     return parked && observed?.repository === image.imageRepository && observed?.tag === image.imageTag;
   }

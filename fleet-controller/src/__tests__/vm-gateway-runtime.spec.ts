@@ -1315,7 +1315,7 @@ describe("suspend parking", () => {
     }, {
       describe: vi.fn(async () => current),
       resume: vi.fn(async () => { current = running; return { fellBackToStandard: false }; }),
-    });
+    }, "10.0.0.2");
 
     await h.runtime.resumeVm({
       gatewayId: "b-x",
@@ -1338,8 +1338,23 @@ describe("suspend parking", () => {
     expect(h.deploymentPublished).toHaveBeenCalledWith("b-x");
   });
 
-  it("refuses to resume a suspended VM without a matching installed runtime bundle", async () => {
-    const h = harness({
+  it("refuses to resume a suspended VM when its installed runtime bundle is missing or has stale bridge aliases, and retries cleanly after a partial wake failure", async () => {
+    const installedImage = `${upsertOpts.imageRepository}:${upsertOpts.imageTag}`;
+    const staleBundle = {
+      version: "pinned-bundle-v1",
+      gatewayId: "b-x",
+      imageRepository: upsertOpts.imageRepository,
+      imageTag: upsertOpts.imageTag,
+      renderedAt: 500,
+      containers: [{ name: "gateway", image: installedImage, env: {}, command: null, args: null, mounts: [] }],
+      init: null,
+      volumes: [],
+      hostAliases: { "platform-api": "10.99.99.99" },
+      kubernetes: { apiHost: "10.0.0.1", apiPort: "443", caCert: "ca" },
+      computer: { serviceAccountEmail: "sa@test", projectId: "proj" },
+      desktop: "omarchy",
+    };
+    const missingHarness = harness({
       "glmGateways/b-x": {
         ...initialRuntimeDoc("b-x"),
         runtime: "gce-vm",
@@ -1349,14 +1364,85 @@ describe("suspend parking", () => {
       describe: vi.fn(async () => suspended),
     });
 
-    await expect(h.runtime.resumeVm({
+    await expect(missingHarness.runtime.resumeVm({
       gatewayId: "b-x",
       imageRepository: upsertOpts.imageRepository,
       imageTag: upsertOpts.imageTag,
       ownerUid: "UidA",
     })).rejects.toThrow("matching installed runtime bundle");
-    expect(h.vm.resume).not.toHaveBeenCalled();
-    expect(h.helmCalls).toEqual([]);
+    expect(missingHarness.vm.resume).not.toHaveBeenCalled();
+
+    const staleHarness = harness({
+      "glmGateways/b-x": {
+        ...initialRuntimeDoc("b-x"),
+        runtime: "gce-vm",
+        vm: { ...recorded, status: "SUSPENDED", internalIp: null, stopReason: "idle" },
+      },
+      "glmGateways/b-x/vm/runtime": staleBundle,
+    }, {
+      describe: vi.fn(async () => suspended),
+    }, "10.0.0.2");
+
+    await expect(staleHarness.runtime.resumeVm({
+      gatewayId: "b-x",
+      imageRepository: upsertOpts.imageRepository,
+      imageTag: upsertOpts.imageTag,
+      ownerUid: "UidA",
+    })).rejects.toThrow("matching installed runtime bundle");
+    expect(staleHarness.vm.resume).not.toHaveBeenCalled();
+
+    // Partial wake failure: resume succeeds on GCE, route publish fails, vmInstance stays replicas=0 so retry publishes routes and converges.
+    let current = suspended;
+    let routeFailOnce = true;
+    const retryHarness = harness({
+      "glmGateways/b-x": {
+        ...initialRuntimeDoc("b-x"),
+        runtime: "gce-vm",
+        vm: { ...recorded, status: "SUSPENDED", internalIp: null, stopReason: "idle" },
+        vmInstance: {
+          enabled: true,
+          gatewayId: "b-x",
+          image: { repository: upsertOpts.imageRepository, tag: upsertOpts.imageTag },
+          chartFingerprint: "pre-wave1-chart",
+          deploymentIntentFingerprint: "paused-fp",
+          replicas: 0,
+        },
+      },
+      "glmGateways/b-x/vm/runtime": { ...staleBundle, hostAliases: { "platform-api": "10.0.0.2" } },
+    }, {
+      describe: vi.fn(async () => current),
+      resume: vi.fn(async () => { current = running; return { fellBackToStandard: false }; }),
+    }, "10.0.0.2", {}, {
+      onApply: async () => {
+        if (routeFailOnce) {
+          routeFailOnce = false;
+          throw new Error("transient routes apply failure");
+        }
+      },
+    });
+
+    await expect(retryHarness.runtime.resumeVm({
+      gatewayId: "b-x",
+      imageRepository: upsertOpts.imageRepository,
+      imageTag: upsertOpts.imageTag,
+      ownerUid: "UidA",
+      deploymentIntentFingerprint: "resumed-fp",
+    })).rejects.toThrow("transient routes apply failure");
+    expect(retryHarness.docs["glmGateways/b-x"].vmInstance).toMatchObject({ replicas: 0, deploymentIntentFingerprint: "paused-fp" });
+
+    await retryHarness.runtime.resumeVm({
+      gatewayId: "b-x",
+      imageRepository: upsertOpts.imageRepository,
+      imageTag: upsertOpts.imageTag,
+      ownerUid: "UidA",
+      deploymentIntentFingerprint: "resumed-fp",
+    });
+    expect(retryHarness.docs["glmGateways/b-x"].vmInstance).toMatchObject({
+      chartFingerprint: "pre-wave1-chart",
+      deploymentIntentFingerprint: "resumed-fp",
+      replicas: 1,
+    });
+    expect(retryHarness.routesPublished().at(-1)).toEqual({ "b-x": "172.20.0.9" });
   });
 
   it("defers a converging VM pause while other gateways progress, then publishes the verified result", async () => {

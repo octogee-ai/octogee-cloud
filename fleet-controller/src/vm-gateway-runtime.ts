@@ -344,8 +344,10 @@ async function resumePinnedVmInstance(
   ]);
   const expectedImage = `${imageRepository}:${imageTag}`;
   const bundleGateway = existingBundle?.containers.find((container) => container.name === "gateway");
+  const aliasesMatchBridge = existingBundle !== null &&
+    Object.values(existingBundle.hostAliases).every((ip) => ip === bridge);
   if (!existingBundle || existingBundle.gatewayId !== gatewayId || !bundleGateway ||
-      !sameGuestImageRef(bundleGateway.image, expectedImage)) {
+      !sameGuestImageRef(bundleGateway.image, expectedImage) || !aliasesMatchBridge) {
     throw new Error(`gateway ${gatewayId}: cannot resume VM without a matching installed runtime bundle`);
   }
   const activeVm = await vmLifecycle.ensureVm(gatewayId, expectedImage, ownerUid, bridge);

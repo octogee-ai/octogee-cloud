@@ -834,4 +834,21 @@ describe("prepared Builder candidate lifetime", () => {
     }).expect(202);
     expect(confirmed.body.operationId).toBe(preview.body.previewId);
   });
+
+  it("still rejects owner-requested and environment rebuild admission when the activation lease is parked", async () => {
+    const { app, store, sourcePayloadHash } = fixture(evidence, false, false, true);
+    await store.users.records.setActivationLease(uid, {
+      leaseId: "one", generation: 1, status: "parked", targetGatewayId: from,
+    }, { leaseId: "one", generation: 1, status: ["active"] });
+    const scopedBody = {
+      sourceSha: manifest.sourceSha,
+      manifestDigest: selection.manifestDigest,
+      sourceGatewayId: from,
+      sourceAssignmentEpoch: 4,
+      sourcePayloadHash,
+    };
+
+    await request(app).post("/owner/prepare").set("x-test-operator", uid).send(scopedBody).expect(403);
+    await request(app).post(`/users/${uid}/durable-rebuild/environment`).send(scopedBody).expect(403);
+  });
 });

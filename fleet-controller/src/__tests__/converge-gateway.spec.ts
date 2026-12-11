@@ -617,6 +617,12 @@ describe("gatewayUpsertOptsFromRelease", () => {
       observedDeploymentIntentFingerprint: paused.deploymentIntentFingerprint,
       replicas: 0,
     })).toBe(false);
+    expect(deploymentIntentMatchesWithReplicas({
+      desired: waking,
+      observedChartFingerprint: "chart-pre-wave1",
+      observedDeploymentIntentFingerprint: undefined,
+      replicas: 0,
+    })).toBe(false);
   });
 
   it("resolves user access from the owner", () => {

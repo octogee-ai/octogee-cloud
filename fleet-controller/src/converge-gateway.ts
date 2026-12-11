@@ -296,8 +296,7 @@ export function deploymentIntentMatchesWithReplicas(input: {
   observedDeploymentIntentFingerprint: string | undefined;
   replicas: number;
 }): boolean {
-  if (!input.observedDeploymentIntentFingerprint) return true;
-  if (!input.observedChartFingerprint) return false;
+  if (!input.observedDeploymentIntentFingerprint || !input.observedChartFingerprint) return false;
   return input.observedDeploymentIntentFingerprint === gatewayDeploymentIntentFingerprint({
     ...input.desired,
     replicas: input.replicas,

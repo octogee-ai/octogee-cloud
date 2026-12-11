@@ -1296,6 +1296,35 @@ describe("gateway convergence pass outcomes", () => {
       heartbeat: { status: "unknown", lastHeartbeatAt: null },
     });
 
+    // Next convergence pass after resumeVm writes replicas=1 + comparison fingerprint is steady (no re-resume loop) and promotes serving once fresh heartbeat arrives.
+    h.helm.readDeployedInstances.mockResolvedValue({
+      waking: {
+        image: { repository: BUILDER_RELEASE.profileImages.builder.imageRepository, tag: BUILDER_RELEASE.profileImages.builder.imageTag },
+        chartFingerprint: "previous-chart",
+        deploymentIntentFingerprint: expectedResumedFingerprint,
+        replicas: 1,
+      },
+    });
+    resumeVm.mockClear();
+    await runGatewayConvergencePass({ ...h.deps, resumeVm });
+    expect(resumeVm).not.toHaveBeenCalled();
+    expect(h.helm.upsertInstance).not.toHaveBeenCalled();
+    expect(await h.deps.store.fleetRegistry.get("waking")).toMatchObject({ lifecycle: "provisioning" });
+
+    const wakingRuntime = (await h.deps.store.fleetRegistry.get("waking"))!;
+    await h.deps.store.fleetRegistry.patch("waking", {
+      heartbeat: {
+        ...wakingRuntime.heartbeat,
+        status: "ready",
+        version: BUILDER_RELEASE.profileImages.builder.imageTag,
+        lastHeartbeatAt: Date.now(),
+      },
+    });
+    await runGatewayConvergencePass({ ...h.deps, resumeVm });
+    expect(resumeVm).not.toHaveBeenCalled();
+    expect(h.helm.upsertInstance).not.toHaveBeenCalled();
+    expect(await h.deps.store.fleetRegistry.get("waking")).toMatchObject({ lifecycle: "serving" });
+
     // Already-paused VM whose vmInstance still records replicas=1 stays steady instead of failing with hold-unreleased-chart.
     await h.deps.store.gateways.roots.patch("waking", { desiredStatus: "paused" });
     h.helm.readDeployedInstances.mockResolvedValue({
@@ -1318,6 +1347,19 @@ describe("gateway convergence pass outcomes", () => {
         image: { repository: BUILDER_RELEASE.profileImages.builder.imageRepository, tag: BUILDER_RELEASE.profileImages.builder.imageTag },
         chartFingerprint: "previous-chart",
         deploymentIntentFingerprint: pausedFingerprint,
+        replicas: 0,
+      },
+    });
+    await expect(runGatewayConvergencePass({ ...h.deps, resumeVm })).rejects.toThrow("waits for a journaled release");
+    expect(resumeVm).not.toHaveBeenCalled();
+    expect(h.helm.upsertInstance).not.toHaveBeenCalled();
+
+    // Absent deploymentIntentFingerprint MUST fail closed instead of stamping desired intent over an unverified bundle.
+    await h.deps.store.gateways.roots.patch("waking", { desiredStatus: "running", sizingTier: "m" });
+    h.helm.readDeployedInstances.mockResolvedValue({
+      waking: {
+        image: { repository: BUILDER_RELEASE.profileImages.builder.imageRepository, tag: BUILDER_RELEASE.profileImages.builder.imageTag },
+        chartFingerprint: "previous-chart",
         replicas: 0,
       },
     });
