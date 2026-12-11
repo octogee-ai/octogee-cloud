@@ -1,5 +1,7 @@
 
 
+import type { ModelCredentialSubscriptionProviderId } from "@octogee/shared/types/model-credentials";
+
 export type CodexAuthHealth = "ok" | "needs_reauth";
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -49,7 +51,7 @@ function rejectedAt(
 
 export interface SubscriptionAuthTarget {
   agentId: string;
-  provider: "openai" | "anthropic";
+  provider: ModelCredentialSubscriptionProviderId;
   profileId: string;
   readAuthState: () => Promise<string | null>;
 }

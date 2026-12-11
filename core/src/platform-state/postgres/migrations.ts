@@ -1691,6 +1691,28 @@ CREATE TRIGGER gateways_agent_store_shard_sticky
   FOR EACH ROW EXECUTE FUNCTION assert_agent_store_shard_sticky();
 `;
 
+const GOOGLE_SUBSCRIPTION_PROVIDER = String.raw`
+DO $$
+DECLARE
+  constraint_name text;
+BEGIN
+  FOR constraint_name IN
+    SELECT c.conname
+    FROM pg_catalog.pg_constraint c
+    JOIN pg_catalog.pg_attribute a
+      ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
+    WHERE c.conrelid = 'user_subscription_links'::regclass
+      AND c.contype = 'c'
+      AND a.attname = 'provider'
+      AND array_length(c.conkey, 1) = 1
+  LOOP
+    EXECUTE format('ALTER TABLE user_subscription_links DROP CONSTRAINT %I', constraint_name);
+  END LOOP;
+END $$;
+ALTER TABLE user_subscription_links ADD CONSTRAINT user_subscription_links_provider_check
+  CHECK (provider IN ('openai', 'anthropic', 'google'));
+`;
+
 export const PLATFORM_STATE_MIGRATIONS: readonly PlatformStateMigration[] = [
   { version: 1, name: "core-schema", sql: CORE_SCHEMA },
   { version: 2, name: "change-feed", sql: CHANGE_FEED },
@@ -1728,4 +1750,5 @@ export const PLATFORM_STATE_MIGRATIONS: readonly PlatformStateMigration[] = [
   { version: 34, name: "project-git-repository-id", sql: PROJECT_GIT_REPOSITORY_ID },
   { version: 35, name: "encrypted-personal-token", sql: ENCRYPTED_PERSONAL_TOKEN },
   { version: 36, name: "agent-store-shard-id", sql: AGENT_STORE_SHARD_ID },
+  { version: 37, name: "google-subscription-provider", sql: GOOGLE_SUBSCRIPTION_PROVIDER },
 ];

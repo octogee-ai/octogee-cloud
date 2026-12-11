@@ -237,6 +237,7 @@ function writeSharedState(home: string, state: unknown): void {
 }
 
 async function loadAuthHealthRunner() {
+  vi.resetModules();
   const signal = vi.fn(async () => {});
   vi.doMock("../lib/byot-sync-runtime.js", () => ({ brokerPushByosubCred: vi.fn(), brokerSignalSubscriptionNeedsReauth: signal }));
   const { authHealthSweepOnce } = await import("../entrypoints/byosub-syncback-runner.js");
@@ -279,5 +280,48 @@ describe("byosub-syncback-runner authHealthSweepOnce", () => {
     await authHealthSweepOnce(NOW);
 
     expect(signal).not.toHaveBeenCalled();
+  });
+
+  it("syncs rotated Google plan tokens and DPoP nonces and signals google needs_reauth on auth_permanent", async () => {
+    const home = userHome();
+    const googleStore = (access: string, nonce: string) => ({
+      version: 1,
+      profiles: {
+        "google:octogee-gemini": {
+          type: "oauth",
+          provider: "google",
+          access,
+          refresh: "1//ref-g",
+          expires: NOW + 3_600_000,
+          accountId: "sub-g",
+          subscriptionType: "google-ai-ultra",
+          dpop: { jwk: { kty: "EC", crv: "P-256", x: "x", y: "y", d: "d" }, nonce },
+        },
+      },
+    });
+    writeSharedStore(home, googleStore("ya29.g1", "n1"));
+    const { push, sweepOnce } = await loadRunner();
+    const first = await sweepOnce(new Map());
+    expect(push.mock.calls).toEqual([[
+      DEFAULT_AGENT,
+      "google",
+      expect.stringContaining('"nonce":"n1"'),
+    ]]);
+
+    push.mockClear();
+    writeSharedStore(home, googleStore("ya29.g2", "n2"));
+    await sweepOnce(first.prev);
+    expect(push.mock.calls).toEqual([[
+      DEFAULT_AGENT,
+      "google",
+      expect.stringContaining('"nonce":"n2"'),
+    ]]);
+
+    writeSharedState(home, rejectedState("google:octogee-gemini"));
+    const { signal, authHealthSweepOnce } = await loadAuthHealthRunner();
+    await authHealthSweepOnce(NOW);
+    expect(signal.mock.calls).toEqual([[
+      { gatewayId: "tester19-m-abc", agentId: DEFAULT_AGENT, provider: "google", observedAt: NOW - 60_000 },
+    ]]);
   });
 });

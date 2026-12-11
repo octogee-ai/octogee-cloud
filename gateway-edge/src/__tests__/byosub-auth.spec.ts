@@ -30,6 +30,9 @@ vi.mock("@octogee/core/gateway-live-release", () => ({
 const ssoStart = vi.fn();
 const ssoStatus = vi.fn();
 const ssoSubmit = vi.fn();
+const googleStart = vi.fn();
+const googleStatus = vi.fn();
+const googleSubmit = vi.fn();
 const deviceStart = vi.fn();
 const brokerByosubFlow = vi.fn();
 vi.mock("@octogee/core/model-credentials/byosub", async (orig) => {
@@ -38,6 +41,7 @@ vi.mock("@octogee/core/model-credentials/byosub", async (orig) => {
     ...actual,
     brokerByosubFlow: (...a: unknown[]) => brokerByosubFlow(...a),
     gatewayClaudeSsoClient: () => ({ start: ssoStart, status: ssoStatus, submit: ssoSubmit }),
+    gatewayGooglePlanClient: () => ({ start: googleStart, status: googleStatus, submit: googleSubmit }),
     gatewayDeviceAuthClient: () => ({ start: deviceStart, status: vi.fn() }),
   };
 });
@@ -66,6 +70,9 @@ describe("byosub-auth sidecar router", () => {
     ssoStart.mockReset();
     ssoStatus.mockReset();
     ssoSubmit.mockReset();
+    googleStart.mockReset();
+    googleStatus.mockReset();
+    googleSubmit.mockReset();
     deviceStart.mockReset();
     brokerByosubFlow.mockReset().mockResolvedValue(undefined);
   });
@@ -214,5 +221,54 @@ describe("byosub-auth sidecar router", () => {
     expect(res.status).toBe(409);
     expect(res.body).toEqual({ error: "not_on_this_pod" });
     expect(ssoSubmit).not.toHaveBeenCalled();
+  });
+
+  it("google: dispatches /connect, /status/:flowId, and /sso/submit through gatewayGooglePlanClient", async () => {
+    googleStart.mockResolvedValue({
+      flowId: "g1",
+      verificationUrl: "https://accounts.google.com/o/oauth2/v2/auth",
+      expiresInMinutes: 10,
+      state: "pending",
+    });
+    const connect = await request(app()).post("/byosub/connect").send({ provider: "google" });
+    expect(connect.status).toBe(200);
+    expect(connect.body.flowId).toBe("g1");
+    expect(googleStart).toHaveBeenCalledWith({ gatewayId: "walter", agentId: AGENT });
+    expect(brokerByosubFlow).toHaveBeenCalledWith({
+      flowId: "g1",
+      agentId: AGENT,
+      provider: "google",
+    });
+
+    readByosubFlow.mockResolvedValue({
+      uid: TEST_UID,
+      gatewayId: "walter",
+      agentId: AGENT,
+      provider: "google",
+      modelCredentialProvider: "google-plan",
+    });
+    googleStatus.mockResolvedValue({ state: "pending", expiresInMinutes: 10 });
+    const status = await request(app()).get("/byosub/status/g1");
+    expect(status.status).toBe(200);
+    expect(googleStatus).toHaveBeenCalledWith({ gatewayId: "walter", flowId: "g1" });
+
+    googleSubmit.mockResolvedValue({ state: "connected" });
+    const submit = await request(app()).post("/byosub/sso/submit").send({
+      flowId: "g1",
+      code: "http://127.0.0.1:8787/oauth2callback?code=4/abc&state=s1",
+    });
+    expect(submit.status).toBe(200);
+    expect(submit.body).toEqual({ state: "connected" });
+    expect(googleSubmit).toHaveBeenCalledWith({
+      gatewayId: "walter",
+      flowId: "g1",
+      code: "http://127.0.0.1:8787/oauth2callback?code=4/abc&state=s1",
+    });
+  });
+
+  it("sso/submit: 400 when dispatching a device-auth openai flow", async () => {
+    readByosubFlow.mockResolvedValue({ uid: TEST_UID, gatewayId: "walter", agentId: AGENT, provider: "openai" });
+    const res = await request(app()).post("/byosub/sso/submit").send({ flowId: "f1", code: "abc" });
+    expect(res.status).toBe(400);
   });
 });

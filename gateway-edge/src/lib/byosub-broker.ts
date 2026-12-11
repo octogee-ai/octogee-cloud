@@ -5,7 +5,7 @@ import { internalFetch } from "@octogee/core/internal-fetch";
 export interface ByosubGatewayAssignment {
   slug: string;
   gatewayId: string;
-  refProvider: "openai" | "anthropic" | null;
+  refProvider: "openai" | "anthropic" | "google" | null;
 }
 
 export interface ByosubFlowRecord {
@@ -62,7 +62,8 @@ export async function resolveByosubUserGateway(uid: string): Promise<ByosubGatew
     !isValidGatewayId(record.gatewayId) ||
     (record.refProvider !== null &&
       record.refProvider !== "openai" &&
-      record.refProvider !== "anthropic")
+      record.refProvider !== "anthropic" &&
+      record.refProvider !== "google")
   ) {
     return null;
   }

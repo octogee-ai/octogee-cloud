@@ -3,7 +3,10 @@ import {
   buildCodexAuthJsonFromStore,
   buildCodexAuthProfilesStore,
   buildClaudeCliAuthProfilesStore,
+  buildGooglePlanAuthProfilesStore,
+  buildGooglePlanCredentialJsonFromStore,
   codexRuntimeConfig,
+  googlePlanRuntimeConfig,
 } from "./model-credential-materializer.js";
 
 const jwt = (claims: Record<string, unknown>) =>
@@ -67,5 +70,71 @@ describe("ChatGPT subscription auth.json rebuilt from the auth store", () => {
   it("omits last_refresh when the access token carries no issue time", () => {
     const rebuilt = buildCodexAuthJsonFromStore(storeWith(jwt({ exp: 1_790_600_218 })));
     expect(JSON.parse(rebuilt!)).not.toHaveProperty("last_refresh");
+  });
+});
+
+describe("Gemini subscription model routing and DPoP credential serialization", () => {
+  const validGoogleBlob = JSON.stringify({
+    type: "oauth",
+    provider: "google",
+    access: "ya29.access",
+    refresh: "1//0refresh",
+    expires: 1_800_000_000_000,
+    accountId: "sub-123",
+    email: "user@example.com",
+    subscriptionType: "google-ai-ultra",
+    dpop: {
+      jwk: { kty: "EC", crv: "P-256", x: "x-val", y: "y-val", d: "d-val" },
+      nonce: "nonce-1",
+    },
+    refreshExpiresAt: 1_850_000_000_000,
+  });
+
+  it("exposes the 5 Google AI Plan release models and keeps google/gemini-4-hydrogen default", () => {
+    const config = googlePlanRuntimeConfig();
+    expect(config.model).toBe("google/gemini-4-hydrogen");
+    expect(Object.keys(config.modelsDef)).toEqual([
+      "google/gemini-4-hydrogen",
+      "google/gemini-4-neon",
+      "google/gemini-4-carbon",
+      "google/gemini-3.5-flash-lite",
+      "google/gemini-flash-lite-latest",
+    ]);
+  });
+
+  it("materializes google:octogee-gemini preserving DPoP key material and subscription fields", () => {
+    const store = buildGooglePlanAuthProfilesStore(validGoogleBlob);
+    expect(Object.keys(store.profiles)).toEqual(["google:octogee-gemini"]);
+    expect(store.profiles["google:octogee-gemini"]).toEqual({
+      ...JSON.parse(validGoogleBlob),
+      copyToAgents: true,
+    });
+  });
+
+  it("round-trips rotated DPoP nonces and tokens back out of auth store while stripping copyToAgents", () => {
+    const store = buildGooglePlanAuthProfilesStore(validGoogleBlob);
+    store.profiles["google:octogee-gemini"].access = "ya29.rotated";
+    store.profiles["google:octogee-gemini"].dpop!.nonce = "nonce-2";
+    const serialized = buildGooglePlanCredentialJsonFromStore(JSON.stringify(store));
+    expect(JSON.parse(serialized!)).toEqual({
+      ...JSON.parse(validGoogleBlob),
+      access: "ya29.rotated",
+      dpop: {
+        jwk: { kty: "EC", crv: "P-256", x: "x-val", y: "y-val", d: "d-val" },
+        nonce: "nonce-2",
+      },
+    });
+  });
+
+  it("rejects Google plan payloads without an EC P-256 DPoP JWK", () => {
+    expect(() =>
+      buildGooglePlanAuthProfilesStore(JSON.stringify({
+        type: "oauth",
+        provider: "google",
+        access: "ya29.access",
+        refresh: "1//0refresh",
+        expires: 1_800_000_000_000,
+      })),
+    ).toThrow(/dpop/);
   });
 });

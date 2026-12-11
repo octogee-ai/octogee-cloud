@@ -71,4 +71,24 @@ describe("byosub sidecar broker", () => {
       {},
     );
   });
+
+  it("accepts google as refProvider when resolving user gateway", async () => {
+    process.env.FLEET_BROKER_URL = "http://octogee-api.octogee.svc.cluster.local:3001";
+    internalFetch.mockResolvedValue(
+      jsonResponse({
+        user: {
+          uid: "uid-tester5",
+          slug: "tester5",
+          gatewayId: "walter",
+          refProvider: "google",
+        },
+      }),
+    );
+
+    await expect(resolveByosubUserGateway("uid-tester5")).resolves.toEqual({
+      slug: "tester5",
+      gatewayId: "walter",
+      refProvider: "google",
+    });
+  });
 });

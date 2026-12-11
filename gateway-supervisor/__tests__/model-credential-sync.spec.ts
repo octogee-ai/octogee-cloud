@@ -40,7 +40,7 @@ describe("deriveDesiredModelCredentialState", () => {
     });
   });
 
-  it.each(["openai-codex", "claude-cli"] as const)(
+  it.each(["openai-codex", "claude-cli", "google-plan"] as const)(
     "derives OAuth provider %s from canonical modelCredential state",
     (provider) => {
       const desired = deriveDesiredModelCredentialState({

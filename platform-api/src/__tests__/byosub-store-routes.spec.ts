@@ -42,12 +42,23 @@ vi.mock("../lib/byot-sync-trigger.js", () => ({ triggerGatewayModelCredentialSyn
 
 const { createDocumentFixtureStore } = await import("@octogee/core-testing/journal-store");
 const { default: routes } = await import("../routes/byosub.js");
-const { codexRuntimeConfig } = await import("@octogee/core/model-credential-materializer");
+const { codexRuntimeConfig, googlePlanRuntimeConfig } = await import("@octogee/core/model-credential-materializer");
 const { SubscriptionModelPinError } = await import("../lib/subscription-model-pins.js");
 
 const COACH = "octogee-ada-coach";
 const PROJECT_AGENT = "octogee-ada-site";
 const CODEX = JSON.stringify({ auth_mode: "chatgpt", tokens: { access_token: "a", refresh_token: "r" } });
+const GOOGLE_PLAN = JSON.stringify({
+  type: "oauth",
+  provider: "google",
+  access: "ya29.plan",
+  refresh: "1//plan",
+  expires: 1_900_000_000_000,
+  email: "ada@example.com",
+  accountId: "sub-ada",
+  subscriptionType: "google-ai-ultra",
+  dpop: { jwk: { kty: "EC", crv: "P-256", x: "x", y: "y", d: "d" }, nonce: "n1" },
+});
 
 function app(boundGatewayId = "gw-ada") {
   const a = express();
@@ -347,5 +358,82 @@ describe("builder stored subscription controls", () => {
     await request(app()).post("/verify").send({ provider: "unsupported" }).expect(400);
     expect(h.errors).toHaveLength(2);
     expect(h.triggerSync).not.toHaveBeenCalled();
+  });
+
+  it("captures, syncs back, marks needs_reauth, verifies, and disconnects a google subscription", async () => {
+    await h.store.users.subscriptionFlows.create({
+      flowId: "flow-google-1",
+      uid: "uid-ada",
+      gatewayId: "gw-ada",
+      agentId: COACH,
+      provider: "google",
+      modelCredentialProvider: "google-plan",
+      createdAt: Date.now(),
+      expireAt: Date.now() + 600_000,
+    });
+
+    const captureRes = await request(app())
+      .post("/capture")
+      .send({ flowId: "flow-google-1", credential: GOOGLE_PLAN })
+      .expect(200);
+    expect(captureRes.body).toEqual({ ok: true, secretName: "byosub-uid-ada-google" });
+    expect(h.writeSecret).toHaveBeenCalledWith(
+      expect.objectContaining({ name: "byosub-uid-ada-google", value: GOOGLE_PLAN }),
+    );
+    expect(await h.store.users.modelCredentials.get("uid-ada")).toMatchObject({
+      active: true,
+      provider: "google-plan",
+      mode: "oauth",
+      status: "active",
+      secretName: "byosub-uid-ada-google",
+    });
+    expect(await h.store.users.agentModels.list("uid-ada")).toMatchObject([
+      { agentId: COACH, primary: googlePlanRuntimeConfig().model },
+    ]);
+
+    const connectionRes = await request(app()).get("/connection").expect(200);
+    expect(connectionRes.body).toMatchObject({
+      connected: true,
+      providers: {
+        google: {
+          connected: true,
+          provider: "google",
+          status: "connected",
+          modelCredentialProvider: "google-plan",
+        },
+      },
+    });
+
+    h.addSecretVersionIfExists.mockResolvedValue({ ok: true });
+    await request(app())
+      .post("/sync-back")
+      .send({ gatewayId: "gw-ada", agentId: COACH, provider: "google", credential: GOOGLE_PLAN })
+      .expect(200);
+    expect(h.addSecretVersionIfExists).toHaveBeenCalledWith("byosub-uid-ada-google", GOOGLE_PLAN);
+
+    await request(app())
+      .post("/auth-state")
+      .send({
+        gatewayId: "gw-ada",
+        agentId: COACH,
+        provider: "google",
+        state: "needs_reauth",
+        observedAt: Date.now() + 1_000,
+      })
+      .expect(200);
+    expect(await h.store.users.subscriptionLinks.list("uid-ada")).toMatchObject([
+      { provider: "google", status: "needs_reauth" },
+    ]);
+
+    h.secretExists.mockResolvedValue(true);
+    expect((await request(app()).post("/verify").send({ provider: "google" }).expect(200)).body).toMatchObject({
+      provider: "google",
+      linked: true,
+      stored: true,
+    });
+
+    await request(app()).post("/disconnect").send({ provider: "google" }).expect(200);
+    expect(await h.store.users.modelCredentials.get("uid-ada")).toBeNull();
+    expect(await h.store.users.agentModels.list("uid-ada")).toEqual([]);
   });
 });

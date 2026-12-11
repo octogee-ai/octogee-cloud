@@ -24,6 +24,7 @@ describe("MODEL_CREDENTIAL_CATALOG", () => {
       "openai-codex",
       "anthropic",
       "claude-cli",
+      "google-plan",
       "openrouter",
       "grok",
       "minimax",
@@ -43,7 +44,7 @@ describe("MODEL_CREDENTIAL_CATALOG", () => {
       "openai-compatible",
     ]);
     expect(MODEL_CREDENTIAL_CONNECTOR_ONLY_PROVIDER_IDS).toEqual(["gemini"]);
-    expect(MODEL_CREDENTIAL_OAUTH_PROVIDER_IDS).toEqual(["openai-codex", "claude-cli"]);
+    expect(MODEL_CREDENTIAL_OAUTH_PROVIDER_IDS).toEqual(["openai-codex", "claude-cli", "google-plan"]);
   });
 
   it("derives exported provider lists from catalog routing eligibility", () => {
@@ -90,10 +91,24 @@ describe("MODEL_CREDENTIAL_CATALOG", () => {
         secretRefAllowed: false,
       },
     });
+
+    expect(modelCredentialEntryById("google-plan")).toMatchObject({
+      id: "google-plan",
+      modes: ["oauth"],
+      storage: { kind: "oauth-secret-manager", secretNamePrefix: "byosub" },
+      materialization: { kind: "oauth-profile-store", writesAuthJson: false },
+      openclaw: {
+        authProvider: "google",
+        configProfileId: "google:octogee-gemini",
+        storeProfileId: "google:octogee-gemini",
+        secretRefAllowed: false,
+      },
+      defaults: { model: "google/gemini-4-hydrogen" },
+    });
   });
 
   it("maps subscription providers to the OAuth model credential rows", () => {
-    expect(MODEL_CREDENTIAL_SUBSCRIPTION_PROVIDER_IDS).toEqual(["openai", "anthropic"]);
+    expect(MODEL_CREDENTIAL_SUBSCRIPTION_PROVIDER_IDS).toEqual(["openai", "anthropic", "google"]);
     expect(MODEL_CREDENTIAL_SUBSCRIPTION_PROVIDER_IDS).toEqual(
       MODEL_CREDENTIAL_OAUTH_PROVIDER_IDS.map(
         (id) => modelCredentialOAuthEntryByProviderId(id).oauth.subscriptionProvider,
@@ -115,6 +130,14 @@ describe("MODEL_CREDENTIAL_CATALOG", () => {
         gatewayFlow: "claude-sso",
       },
     });
+    expect(modelCredentialOAuthEntryBySubscriptionProvider("google")).toMatchObject({
+      id: "google-plan",
+      oauth: {
+        subscriptionProvider: "google",
+        secretProvider: "google",
+        gatewayFlow: "google-plan",
+      },
+    });
     expect(modelCredentialOAuthEntryBySubscriptionProvider("gemini")).toBeNull();
   });
 
@@ -128,6 +151,11 @@ describe("MODEL_CREDENTIAL_CATALOG", () => {
       subscriptionProvider: "anthropic",
       secretProvider: "anthropic",
       gatewayFlow: "claude-sso",
+    });
+    expect(modelCredentialOAuthEntryByProviderId("google-plan").oauth).toEqual({
+      subscriptionProvider: "google",
+      secretProvider: "google",
+      gatewayFlow: "google-plan",
     });
   });
 
@@ -241,12 +269,18 @@ describe("user-scoped BYOSUB credential authority", () => {
             connected: true,
             status: "connected",
           },
+          google: {
+            provider: "google",
+            connected: true,
+            status: "connected",
+          },
         },
       }),
     ).toEqual({
       refs: [
         { provider: "openai", secretName: "byosub-uid_ABC-openai" },
         { provider: "anthropic", secretName: "byosub-uid_ABC-anthropic" },
+        { provider: "google", secretName: "byosub-uid_ABC-google" },
       ],
       skipped: [],
     });

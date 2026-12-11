@@ -4,9 +4,13 @@ import {
   buildCodexAuthProfilesStore,
   buildCodexAuthJsonFromStore,
   buildClaudeCliAuthProfilesStore,
+  buildGooglePlanAuthProfilesStore,
+  buildGooglePlanCredentialJsonFromStore,
   claudeCliRuntimeConfig,
   codexRuntimeConfig,
+  googlePlanRuntimeConfig,
   CLAUDE_CLI_DEFAULT_PROFILE_ID,
+  GOOGLE_PLAN_DEFAULT_PROFILE_ID,
   type ModelCredentialConfigInput,
 } from "../lib/model-credential-materializer.js";
 
@@ -417,5 +421,54 @@ describe("buildModelCredentialConfigForProvider — claude-cli (Claude subscript
     expect(buildModelCredentialConfigForProvider(base).agentModelOverride).toBe(
       claudeCliRuntimeConfig().model,
     );
+  });
+});
+
+describe("buildGooglePlanAuthProfilesStore & buildModelCredentialConfigForProvider — google-plan parity", () => {
+  it("allowlists the 5 Google AI Plan models under the google provider", () => {
+    const { model, modelsDef } = googlePlanRuntimeConfig();
+    expect(Object.keys(modelsDef)).toEqual([
+      "google/gemini-4-hydrogen",
+      "google/gemini-4-neon",
+      "google/gemini-4-carbon",
+      "google/gemini-3.5-flash-lite",
+      "google/gemini-flash-lite-latest",
+    ]);
+    expect(model).toBe("google/gemini-4-hydrogen");
+  });
+
+  it("round-trips DPoP JWK, nonce, and metadata through store conversion", () => {
+    const dpop = { jwk: { kty: "EC", crv: "P-256", x: "x", y: "y", d: "d" }, nonce: "n1" };
+    const store = buildGooglePlanAuthProfilesStore(
+      JSON.stringify({
+        type: "oauth",
+        provider: "google",
+        access: "ya29.g",
+        refresh: "1//g",
+        expires: 1_900_000_000_000,
+        email: "u@example.com",
+        accountId: "sub-1",
+        subscriptionType: "google-ai-ultra",
+        dpop,
+      }),
+    );
+    expect(store.profiles[GOOGLE_PLAN_DEFAULT_PROFILE_ID]).toMatchObject({
+      provider: "google",
+      dpop,
+      subscriptionType: "google-ai-ultra",
+      copyToAgents: true,
+    });
+    const back = buildGooglePlanCredentialJsonFromStore(JSON.stringify(store));
+    expect(back).not.toBeNull();
+    expect(buildGooglePlanAuthProfilesStore(back as string)).toEqual(store);
+  });
+
+  it("overrides the agent model to the Google AI Plan default", () => {
+    const out = buildModelCredentialConfigForProvider({ slug: "acme", provider: "google-plan" });
+    expect(out.authProfiles).toEqual({
+      profiles: { "google:octogee-gemini": { type: "oauth", provider: "google" } },
+    });
+    expect(out.models).toBeNull();
+    expect(out.agentModelOverride).toBe(googlePlanRuntimeConfig().model);
   });
 });

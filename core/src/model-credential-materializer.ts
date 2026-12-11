@@ -231,6 +231,46 @@ export function claudeCliRuntimeConfig(): {
   };
 }
 
+export const GOOGLE_PLAN_DEFAULT_ALLOWLIST_REFS = [
+  "google/gemini-4-hydrogen",
+  "google/gemini-4-neon",
+  "google/gemini-4-carbon",
+  "google/gemini-3.5-flash-lite",
+  "google/gemini-flash-lite-latest",
+] as const;
+
+export const GOOGLE_PLAN_MODEL_LABELS: Readonly<Record<string, string>> = {
+  "google/gemini-4-hydrogen": "Gemini 4 Hydrogen",
+  "google/gemini-4-neon": "Gemini 4 Neon",
+  "google/gemini-4-carbon": "Gemini 4 Carbon",
+  "google/gemini-3.5-flash-lite": "Gemini 3.5 Flash-Lite",
+  "google/gemini-flash-lite-latest": "Gemini Flash-Lite Latest",
+};
+
+export function googlePlanRuntimeConfig(): {
+  model: string;
+  modelsDef: Record<string, Record<string, never>>;
+} {
+  const model = MODEL_CREDENTIAL_MATERIALIZER_PROVIDERS["google-plan"].defaultModel!;
+  return {
+    model,
+    modelsDef: Object.fromEntries(GOOGLE_PLAN_DEFAULT_ALLOWLIST_REFS.map((ref) => [ref, {}])),
+  };
+}
+
+export interface DpopJwk {
+  kty: "EC";
+  crv: "P-256";
+  x: string;
+  y: string;
+  d: string;
+}
+
+export interface OAuthDpopBinding {
+  jwk: DpopJwk;
+  nonce?: string;
+}
+
 export interface OAuthCredential {
   type: "oauth";
   provider: string;
@@ -240,7 +280,10 @@ export interface OAuthCredential {
   accountId?: string;
   idToken?: string;
   chatgptPlanType?: string;
+  subscriptionType?: string;
   email?: string;
+  dpop?: OAuthDpopBinding;
+  refreshExpiresAt?: number;
   copyToAgents?: boolean;
 }
 
@@ -251,7 +294,139 @@ export interface AuthProfilesStoreV1 {
 
 export const OPENAI_CODEX_DEFAULT_PROFILE_ID = "openai:octogee-chatgpt";
 export const CLAUDE_CLI_DEFAULT_PROFILE_ID = "anthropic:claude-cli";
+export const GOOGLE_PLAN_DEFAULT_PROFILE_ID = "google:octogee-gemini";
 const CLAUDE_CLI_TOKEN_TTL_MS = 365 * 24 * 60 * 60 * 1000;
+
+function readPositiveInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? Math.floor(value)
+    : undefined;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function parseDpopConfig(dpopRaw: unknown): OAuthDpopBinding {
+  if (!isPlainObject(dpopRaw)) {
+    throw new Error("google-plan credential: missing dpop object");
+  }
+  const jwkRaw = dpopRaw.jwk;
+  if (!isPlainObject(jwkRaw)) {
+    throw new Error("google-plan credential: missing dpop.jwk object");
+  }
+  if (jwkRaw.kty !== "EC" || jwkRaw.crv !== "P-256") {
+    throw new Error("google-plan credential: dpop.jwk must be EC P-256");
+  }
+  const x = codexStr(jwkRaw.x);
+  const y = codexStr(jwkRaw.y);
+  const d = codexStr(jwkRaw.d);
+  if (!x || !y || !d) {
+    throw new Error("google-plan credential: missing dpop.jwk EC coordinates");
+  }
+  if (dpopRaw.nonce !== undefined && !codexStr(dpopRaw.nonce)) {
+    throw new Error("google-plan credential: invalid dpop.nonce");
+  }
+  const nonce = codexStr(dpopRaw.nonce);
+  return {
+    jwk: { kty: "EC", crv: "P-256", x, y, d },
+    ...(nonce ? { nonce } : {}),
+  };
+}
+
+function readOptionalExpires(value: unknown, label: string): number | undefined {
+  if (value === undefined) return undefined;
+  const parsed = readPositiveInt(value);
+  if (parsed === undefined) {
+    throw new Error(`google-plan credential: invalid ${label}`);
+  }
+  return parsed;
+}
+
+function missingGooglePlanField(
+  access: string | undefined,
+  refresh: string | undefined,
+): string {
+  if (!access) return "missing access token";
+  if (!refresh) return "missing refresh token";
+  return "invalid expires";
+}
+
+export function parseGooglePlanCredentialObject(parsed: unknown): OAuthCredential {
+  if (!isPlainObject(parsed)) {
+    throw new Error("google-plan credential: expected JSON object");
+  }
+  if (parsed.type !== undefined && parsed.type !== "oauth") {
+    throw new Error("google-plan credential: expected type oauth");
+  }
+  if (parsed.provider !== undefined && parsed.provider !== "google") {
+    throw new Error("google-plan credential: expected provider google");
+  }
+  const access = codexStr(parsed.access);
+  const refresh = codexStr(parsed.refresh);
+  const expires = readPositiveInt(parsed.expires);
+  if (!access || !refresh || expires === undefined) {
+    throw new Error(`google-plan credential: ${missingGooglePlanField(access, refresh)}`);
+  }
+  const dpop = parseDpopConfig(parsed.dpop);
+  const refreshExpiresAt = readOptionalExpires(parsed.refreshExpiresAt, "refreshExpiresAt");
+  const accountId = codexStr(parsed.accountId);
+  const email = codexStr(parsed.email);
+  const subscriptionType = codexStr(parsed.subscriptionType);
+
+  return {
+    type: "oauth",
+    provider: "google",
+    access,
+    refresh,
+    expires,
+    ...(accountId ? { accountId } : {}),
+    ...(email ? { email } : {}),
+    ...(subscriptionType ? { subscriptionType } : {}),
+    dpop,
+    ...(refreshExpiresAt !== undefined ? { refreshExpiresAt } : {}),
+  };
+}
+
+export function buildGooglePlanAuthProfilesStore(rawJson: string): AuthProfilesStoreV1 {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    throw new Error("google-plan credential: not valid JSON");
+  }
+  const credential = parseGooglePlanCredentialObject(parsed);
+  return {
+    version: 1,
+    profiles: {
+      [GOOGLE_PLAN_DEFAULT_PROFILE_ID]: {
+        ...credential,
+        copyToAgents: true,
+      },
+    },
+  };
+}
+
+export function buildGooglePlanCredentialJsonFromStore(
+  authProfilesStoreText: string,
+): string | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(authProfilesStoreText);
+  } catch {
+    return null;
+  }
+  const profiles = (parsed as { profiles?: Record<string, unknown> } | null)?.profiles;
+  if (!isPlainObject(profiles)) return null;
+  const rawProfile = profiles[GOOGLE_PLAN_DEFAULT_PROFILE_ID];
+  if (!isPlainObject(rawProfile) || rawProfile.type !== "oauth") return null;
+  try {
+    const credential = parseGooglePlanCredentialObject(rawProfile);
+    return JSON.stringify(credential);
+  } catch {
+    return null;
+  }
+}
 
 function parseClaudeCliSsoCredentialObject(parsed: unknown): OAuthCredential {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {

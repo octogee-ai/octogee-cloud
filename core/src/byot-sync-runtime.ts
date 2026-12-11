@@ -22,8 +22,11 @@ import {
 import { createGatewayRpc, OpenclawWireError, type GatewayRpcClient } from "./gateway-rpc.js";
 import { internalFetch } from "./internal-fetch.js";
 import {
+  CLAUDE_CLI_DEFAULT_PROFILE_ID,
   claudeCliRuntimeConfig,
   codexRuntimeConfig,
+  GOOGLE_PLAN_DEFAULT_PROFILE_ID,
+  googlePlanRuntimeConfig,
   isModelCredentialOauthProvider,
   OPENAI_CODEX_DEFAULT_PROFILE_ID,
 } from "./model-credential-materializer.js";
@@ -377,6 +380,13 @@ async function applyProjectAgentModelDefault(
   return true;
 }
 
+function pluginsAllowWithGoogle(current: unknown, enableGoogle: boolean): string[] | undefined {
+  if (!enableGoogle || !isRecord(current) || !isRecord(current.plugins)) return undefined;
+  const allow = current.plugins.allow;
+  if (!Array.isArray(allow) || allow.includes("google")) return undefined;
+  return [...allow.filter((entry): entry is string => typeof entry === "string"), "google"];
+}
+
 export async function applyOauthRuntimeModelAllowlist(
   providers: readonly ByosubProvider[],
   codexAppServer: CodexAppServerPatch,
@@ -389,6 +399,7 @@ export async function applyOauthRuntimeModelAllowlist(
   const models: Record<string, unknown> = {};
   let enableCodex = false;
   let enableClaudeCli = false;
+  let enableGoogle = false;
   if (uniqueProviders.includes("openai")) {
     Object.assign(models, codexRuntimeConfig().modelsDef);
     enableCodex = true;
@@ -397,25 +408,39 @@ export async function applyOauthRuntimeModelAllowlist(
     Object.assign(models, claudeCliRuntimeConfig().modelsDef);
     enableClaudeCli = true;
   }
+  if (uniqueProviders.includes("google")) {
+    Object.assign(models, googlePlanRuntimeConfig().modelsDef);
+    enableGoogle = true;
+  }
   if (Object.keys(models).length === 0) {
     return { patched: false, changed: false, restartRequired: false };
   }
 
-  const buildPatch = () => ({
-    agents: { defaults: { models } },
+  const pluginEntries: Record<string, unknown> = {
     ...(enableCodex
       ? {
-          plugins: {
-            entries: {
-              codex: {
-                enabled: true,
-                config: { appServer: codexAppServer },
-              },
-            },
+          codex: {
+            enabled: true,
+            config: { appServer: codexAppServer },
           },
         }
       : {}),
-  });
+    ...(enableGoogle ? { google: { enabled: true } } : {}),
+  };
+  const buildPatch = (current: unknown) => {
+    const allow = pluginsAllowWithGoogle(current, enableGoogle);
+    return {
+      agents: { defaults: { models } },
+      ...(allow || Object.keys(pluginEntries).length > 0
+        ? {
+            plugins: {
+              ...(allow ? { allow } : {}),
+              ...(Object.keys(pluginEntries).length > 0 ? { entries: pluginEntries } : {}),
+            },
+          }
+        : {}),
+    };
+  };
   const logFn = deps?.logFn ?? log;
   const applyConfigPatchFn = deps?.applyConfigPatch ?? applyConfigPatch;
   try {
@@ -593,7 +618,8 @@ export async function brokerFetchByosubCreds(agentId: string): Promise<ByosubCre
         !cred ||
         typeof cred !== "object" ||
         ((cred as { provider?: unknown }).provider !== "openai" &&
-          (cred as { provider?: unknown }).provider !== "anthropic") ||
+          (cred as { provider?: unknown }).provider !== "anthropic" &&
+          (cred as { provider?: unknown }).provider !== "google") ||
         typeof (cred as { secretName?: unknown }).secretName !== "string" ||
         typeof (cred as { credential?: unknown }).credential !== "string",
     )
@@ -637,7 +663,7 @@ function credentialFromBrokerResponse(
   };
 }
 
-const SUBSCRIPTION_PROVIDERS: readonly ByosubProvider[] = ["openai", "anthropic"];
+const SUBSCRIPTION_PROVIDERS: readonly ByosubProvider[] = ["openai", "anthropic", "google"];
 
 function claudeCliHomeOption(explicit: string | undefined): { claudeCliNativeHomeDir?: string } {
   const claudeCliNativeHomeDir = explicit ?? claudeCliNativeHomeDirForGateway();
@@ -775,7 +801,8 @@ export function agentIdsForSlug(slug: string, config: unknown): string[] {
 const USER_OAUTH_PROFILE_IDS = new Set([
   OPENAI_CODEX_DEFAULT_PROFILE_ID,
   "openai-codex:default",
-  "anthropic:claude-cli",
+  CLAUDE_CLI_DEFAULT_PROFILE_ID,
+  GOOGLE_PLAN_DEFAULT_PROFILE_ID,
 ]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -849,7 +876,9 @@ function authProfileRemovalPatch(value: unknown): Record<string, null> | undefin
         if (USER_OAUTH_PROFILE_IDS.has(profileId)) return true;
         if (!isRecord(profile)) return false;
         return profile.provider === "claude-cli" ||
-          (profile.provider === "openai" && (profile.type === "oauth" || profile.mode === "oauth"));
+          profile.provider === "google-plan" ||
+          ((profile.provider === "openai" || profile.provider === "google") &&
+            (profile.type === "oauth" || profile.mode === "oauth"));
       })
       .map(([profileId]) => [profileId, null]),
   );
@@ -1489,7 +1518,7 @@ function oauthModelProviderRemovalPatch(config: Record<string, unknown>): Record
   const providers = recordChild(recordChild(config, "models"), "providers");
   return Object.fromEntries(
     Object.keys(providers)
-      .filter((provider) => provider === "claude-cli" || provider === "openai-codex")
+      .filter((provider) => provider === "claude-cli" || provider === "openai-codex" || provider === "google-plan")
       .map((provider) => [provider, null]),
   );
 }
@@ -1920,7 +1949,7 @@ async function applyRestoredOauthRuntimeAllowlist(
 ): Promise<OauthRuntimeModelAllowlistResult> {
   if (!restore.present) return { patched: false, changed: false, restartRequired: false };
   const result = await actions.applyOauthRuntimeModelAllowlist(restore.providers ?? [], codexAppServer);
-  if (restore.providers?.includes("openai")) {
+  if (restore.providers?.includes("openai") || restore.providers?.includes("google")) {
     const rpc = createGatewayRpc({ allowLegacyGatewayTokenFallback: true, connectTimeoutMs: 10_000, callTimeoutMs: 10_000 });
     try {
       await rpc.modelsAuthRefresh({ agentId: `octogee-${slug}-coach` });

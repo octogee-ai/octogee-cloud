@@ -317,6 +317,7 @@ const OPS_TOOLS_PLUGIN = "octogee-ops-tools";
 const ACCESS_TOOLS_PLUGIN = "octogee-access-tools";
 const CODEX_PROFILE = "openai-codex:default";
 const CLAUDE_CLI_PROFILE = "anthropic:claude-cli";
+const GOOGLE_PLAN_PROFILE = "google:octogee-gemini";
 const CANONICAL_AGENT_AUTH_PROFILE_IDS = new Set([
   "anthropic:default",
   "platform-openrouter:default",
@@ -1064,11 +1065,15 @@ function removeUnapprovedUserAuthProfiles(config) {
   const profiles = objectValue(config.auth?.profiles);
   if (!profiles) return;
   for (const [profileId, profile] of Object.entries(profiles)) {
-    const provider = objectValue(profile)?.provider;
+    const entry = objectValue(profile);
+    const provider = entry?.provider;
     const unapproved = profileId === CODEX_PROFILE ||
       profileId === CLAUDE_CLI_PROFILE ||
+      profileId === GOOGLE_PLAN_PROFILE ||
       provider === "openai-codex" ||
-      provider === "claude-cli";
+      provider === "claude-cli" ||
+      provider === "google-plan" ||
+      (provider === "google" && entry?.mode === "oauth");
     if (unapproved) delete profiles[profileId];
   }
 }

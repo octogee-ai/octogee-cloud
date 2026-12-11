@@ -6,6 +6,7 @@ import {
   userDefaultAgentId,
   gatewayClaudeSsoClient,
   gatewayDeviceAuthClient,
+  gatewayGooglePlanClient,
   brokerByosubFlow,
 } from "@octogee/core/model-credentials/byosub";
 import {
@@ -18,10 +19,23 @@ import {
   modelCredentialOAuthEntryByProviderId,
   modelCredentialOAuthEntryBySubscriptionProvider,
   type ModelCredentialOAuthCatalogEntry,
+  type ModelCredentialOAuthGatewayFlow,
   type ModelCredentialOAuthProviderId,
   type ModelCredentialSubscriptionProviderId,
 } from "@octogee/shared/types/model-credentials";
 import { isIsolatedGatewayClassValue } from "@octogee/shared/types/glm";
+
+function gatewayClientForFlow(gatewayFlow: ModelCredentialOAuthGatewayFlow) {
+  if (gatewayFlow === "claude-sso") return gatewayClaudeSsoClient();
+  if (gatewayFlow === "google-plan") return gatewayGooglePlanClient();
+  return gatewayDeviceAuthClient();
+}
+
+function ssoClientForFlow(gatewayFlow: ModelCredentialOAuthGatewayFlow | undefined) {
+  if (gatewayFlow === "claude-sso") return gatewayClaudeSsoClient();
+  if (gatewayFlow === "google-plan") return gatewayGooglePlanClient();
+  return null;
+}
 
 function subscriptionProviderIds(): ModelCredentialSubscriptionProviderId[] {
   return [...MODEL_CREDENTIAL_SUBSCRIPTION_PROVIDER_IDS];
@@ -104,10 +118,10 @@ export function createByosubAuthRouter(): Router {
         }
         const agentId = userDefaultAgentId(resolved.slug);
         try {
-          const out =
-            entry.oauth.gatewayFlow === "claude-sso"
-              ? await gatewayClaudeSsoClient().start({ gatewayId: resolved.gatewayId, agentId })
-              : await gatewayDeviceAuthClient().start({ gatewayId: resolved.gatewayId, agentId });
+          const out = await gatewayClientForFlow(entry.oauth.gatewayFlow).start({
+            gatewayId: resolved.gatewayId,
+            agentId,
+          });
           await brokerByosubFlow({
             flowId: out.flowId,
             agentId,
@@ -148,10 +162,10 @@ export function createByosubAuthRouter(): Router {
           return;
         }
         try {
-          const out =
-            entry.oauth.gatewayFlow === "claude-sso"
-              ? await gatewayClaudeSsoClient().status({ gatewayId: flow.gatewayId, flowId })
-              : await gatewayDeviceAuthClient().status({ gatewayId: flow.gatewayId, flowId });
+          const out = await gatewayClientForFlow(entry.oauth.gatewayFlow).status({
+            gatewayId: flow.gatewayId,
+            flowId,
+          });
           res.json(out);
         } catch (e) {
           res.status(503).json({ error: `Gateway status unavailable: ${(e as Error).message}` });
@@ -181,20 +195,21 @@ export function createByosubAuthRouter(): Router {
           return;
         }
         const entry = oauthEntryFromFlow(flow);
-        if (entry?.oauth.gatewayFlow !== "claude-sso") {
-          res.status(400).json({ error: "flow is not an Anthropic SSO flow" });
+        const ssoClient = ssoClientForFlow(entry?.oauth.gatewayFlow);
+        if (!ssoClient) {
+          res.status(400).json({ error: "flow does not accept a pasted authorization code" });
           return;
         }
         try {
           res.json(
-            await gatewayClaudeSsoClient().submit({
+            await ssoClient.submit({
               gatewayId: flow.gatewayId,
               flowId,
               code,
             }),
           );
         } catch (e) {
-          res.status(503).json({ error: `Gateway Claude SSO unavailable: ${(e as Error).message}` });
+          res.status(503).json({ error: `Gateway SSO unavailable: ${(e as Error).message}` });
         }
       } catch (e) {
         next(e);

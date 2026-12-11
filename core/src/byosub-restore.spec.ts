@@ -25,7 +25,10 @@ const {
 } = authProfileSqlite;
 import { DatabaseSync } from "node:sqlite";
 import { spawn } from "node:child_process";
-import { OPENAI_CODEX_DEFAULT_PROFILE_ID } from "./model-credential-materializer.js";
+import {
+  GOOGLE_PLAN_DEFAULT_PROFILE_ID,
+  OPENAI_CODEX_DEFAULT_PROFILE_ID,
+} from "./model-credential-materializer.js";
 import {
   agentModelTokenProfileEntry,
   openAiBrokerProfileEntry,
@@ -515,6 +518,72 @@ describe("purgeUserOauthRuntimeArtifacts", () => {
     const fd = fs.openSync(projection, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
     try { expect(JSON.parse(fs.readFileSync(fd, "utf8"))).toEqual({ providers: {} }); }
     finally { fs.closeSync(fd); }
+  });
+
+  it("drops google OAuth profiles and sessions while keeping platform-openrouter google models", async () => {
+    const oc = mkTmp();
+    const home = mkTmp();
+    const agentId = "octogee-a-coach";
+    seedAgent(oc, agentId);
+    const agentDir = codexAgentDir(oc, agentId);
+    writeAuthProfileStore(agentDir, {
+      version: 1,
+      profiles: {
+        [GOOGLE_PLAN_DEFAULT_PROFILE_ID]: { type: "oauth", provider: "google", access: "ya29.x", refresh: "1//r", expires: 123 },
+      },
+    });
+    const dbPath = resolveAuthDbPath(agentDir);
+    const db = new DatabaseSync(dbPath);
+    db.exec("CREATE TABLE session_nodes (session_key TEXT PRIMARY KEY, entry_json TEXT NOT NULL)");
+    const insert = db.prepare("INSERT INTO session_nodes (session_key, entry_json) VALUES (?, ?)");
+    insert.run(
+      "gplan",
+      JSON.stringify({
+        sessionId: "s-gplan",
+        providerOverride: "google",
+        modelOverride: "gemini-4-hydrogen",
+        label: "kept",
+      }),
+    );
+    insert.run(
+      "openrouter-google",
+      JSON.stringify({
+        sessionId: "s-or",
+        providerOverride: "platform-openrouter",
+        modelOverride: "google/gemini-3.5-flash-lite",
+      }),
+    );
+    db.close();
+
+    const purged = await purgeUserOauthRuntimeArtifacts({
+      openclawDir: oc,
+      homeDir: home,
+      agentIds: [agentId],
+      allowedProviderIds: ["anthropic", "platform-openrouter"],
+      allowedModelRefs: ["platform-openrouter/google/gemini-3.5-flash-lite"],
+    });
+    expect(purged.scrubbedProfileStores).toBe(1);
+    expect(purged.resetSessions).toBe(1);
+    expect(readAuthProfileStore(agentDir)).toEqual({
+      version: 1,
+      profiles: canonicalAuthProfiles(agentId),
+    });
+    const verifyDb = new DatabaseSync(dbPath, { readOnly: true });
+    const rows = verifyDb
+      .prepare("SELECT session_key, entry_json FROM session_nodes ORDER BY session_key")
+      .all() as Array<{ session_key: string; entry_json: string }>;
+    verifyDb.close();
+    expect(rows.map((r) => [r.session_key, JSON.parse(r.entry_json)])).toEqual([
+      ["gplan", { sessionId: "s-gplan", label: "kept" }],
+      [
+        "openrouter-google",
+        {
+          sessionId: "s-or",
+          providerOverride: "platform-openrouter",
+          modelOverride: "google/gemini-3.5-flash-lite",
+        },
+      ],
+    ]);
   });
 });
 
@@ -1147,7 +1216,79 @@ describe("restoreByosubCredentials", () => {
     const store = readAuthProfileStore(agentDir) as {
       profiles: Record<string, { access?: string }>;
     };
-    expect(store.profiles["openai:octogee-chatgpt"].access).toBe("acc-1");
+      expect(store.profiles["openai:octogee-chatgpt"].access).toBe("acc-1");
+  });
+
+  it("google → materializes google:octogee-gemini preserving DPoP JWK, skips healthy, and replaces expired even with the same refresh token", async () => {
+    const oc = mkTmp();
+    const agentId = "octogee-a-coach";
+    seedAgent(oc, agentId);
+    const makePayload = (access: string, expires: number, nonce = "n-1", refresh = "1//same-refresh") =>
+      JSON.stringify({
+        type: "oauth",
+        provider: "google",
+        access,
+        refresh,
+        expires,
+        accountId: "sub-1",
+        email: "g@example.com",
+        subscriptionType: "google-ai-ultra",
+        dpop: { jwk: { kty: "EC", crv: "P-256", x: "x", y: "y", d: "d" }, nonce },
+      });
+    const item = { agentId, provider: "google" as const, secretName: "byosub-a-google", openclawDir: oc };
+
+    expect(await restoreByosubCredentials({
+      plan: [item],
+      fetchSecret: async () => makePayload("ya29.acc-1", Date.now() + 3_600_000, "n-1"),
+    })).toEqual({ restored: 1, failed: 0, skipped: 0 });
+    expect((apReadFor(oc, agentId) as { profiles: Record<string, unknown> }).profiles[GOOGLE_PLAN_DEFAULT_PROFILE_ID])
+      .toMatchObject({
+        type: "oauth",
+        provider: "google",
+        access: "ya29.acc-1",
+        dpop: { jwk: { kty: "EC", crv: "P-256", x: "x", y: "y", d: "d" }, nonce: "n-1" },
+      });
+
+    expect(await restoreByosubCredentials({
+      plan: [item],
+      fetchSecret: async () => makePayload("ya29.acc-other", Date.now() + 7_200_000, "n-2"),
+    })).toEqual({ restored: 0, failed: 0, skipped: 1 });
+
+    const dir = codexAgentDir(oc, agentId);
+    writeAuthProfileStore(dir, {
+      version: 1,
+      profiles: {
+        [GOOGLE_PLAN_DEFAULT_PROFILE_ID]: JSON.parse(makePayload("ya29.expired", Date.now() - 60_000, "n-old")),
+      },
+    });
+    expect(await restoreByosubCredentials({
+      plan: [item],
+      fetchSecret: async () => makePayload("ya29.fresh", Date.now() + 3_600_000, "n-new"),
+    })).toEqual({ restored: 1, failed: 0, skipped: 0 });
+    expect((apReadFor(oc, agentId) as { profiles: Record<string, { access: string; dpop: { nonce: string } }> })
+      .profiles[GOOGLE_PLAN_DEFAULT_PROFILE_ID]).toMatchObject({
+      access: "ya29.fresh",
+      dpop: { nonce: "n-new" },
+    });
+
+    const fenceGen = createHash("sha256").update(JSON.stringify([
+      "openclaw.oauth-refresh-generation", 1, GOOGLE_PLAN_DEFAULT_PROFILE_ID, "google", "refresh", "1//dead-refresh",
+    ])).digest("hex");
+    writeAuthProfileStore(dir, {
+      version: 1,
+      profiles: {
+        [GOOGLE_PLAN_DEFAULT_PROFILE_ID]: JSON.parse(makePayload(
+          "ya29.old",
+          1,
+          "n-old",
+          `openclaw-oauth-refresh-fence:v1:${"a".repeat(32)}:failed:refresh:${fenceGen}`,
+        )),
+      },
+    });
+    expect(await restoreByosubCredentials({
+      plan: [item],
+      fetchSecret: async () => makePayload("ya29.fresh-stale-refresh", Date.now() + 3_600_000, "n-new", "1//dead-refresh"),
+    })).toEqual({ restored: 0, failed: 0, skipped: 1 });
   });
 
   it("recovery: on-disk cred present but openclaw flagged auth_permanent → restore REPLACES the dead cred", async () => {

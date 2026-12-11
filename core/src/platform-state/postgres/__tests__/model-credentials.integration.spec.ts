@@ -91,6 +91,10 @@ describe.skipIf(!dsn)("PostgreSQL subscription links", () => {
       gatewayId: "gw-ada", flowId: null, reason: null, updatedAt: NOW,
     });
     await users.subscriptionLinks.put({
+      uid: "ada", provider: "google", modelCredentialProvider: "google-plan", status: "connected",
+      gatewayId: "gw-ada", flowId: "flow-g1", reason: null, updatedAt: NOW,
+    });
+    await users.subscriptionLinks.put({
       uid: "ada", provider: "openai", modelCredentialProvider: "openai-codex", status: "needs_reauth",
       gatewayId: null, flowId: null, reason: "refresh rejected", updatedAt: { serverNow: true },
     });
@@ -98,9 +102,10 @@ describe.skipIf(!dsn)("PostgreSQL subscription links", () => {
     const links = await users.subscriptionLinks.list("ada");
     expect(links.map(({ provider, status, gatewayId, flowId, reason }) => ({ provider, status, gatewayId, flowId, reason }))).toEqual([
       { provider: "anthropic", status: "connected", gatewayId: "gw-ada", flowId: null, reason: null },
+      { provider: "google", status: "connected", gatewayId: "gw-ada", flowId: "flow-g1", reason: null },
       { provider: "openai", status: "needs_reauth", gatewayId: null, flowId: null, reason: "refresh rejected" },
     ]);
-    expect(links[1]!.updatedAt).toBeGreaterThan(NOW);
+    expect(links[2]!.updatedAt).toBeGreaterThan(NOW);
     expect(await users.subscriptionLinks.list("nobody")).toEqual([]);
   });
 });
