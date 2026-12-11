@@ -1,7 +1,7 @@
-import { logger, setLogService } from "@octogee/core/http/logging";
+import { createServiceLogger } from "@octogee/shared/server/service-logger";
 import { createGatewayRouterServer } from "./server.js";
 
-setLogService("gateway-router");
+export const logger = createServiceLogger("gateway-router");
 
 const PORT = Number(process.env.PORT ?? "3001");
 

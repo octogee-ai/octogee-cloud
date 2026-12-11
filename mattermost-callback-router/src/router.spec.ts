@@ -6,7 +6,7 @@ import {
   signMattermostCommandRequest,
   verifyAgentControlRouterRequest,
   verifyMattermostCommandRequest,
-} from "@octogee/core/http/agent-control-signatures";
+} from "@octogee/shared/server/agent-control-signatures";
 import { createAgentControlCallbackRouter } from "./router.js";
 import { createVmRoutesResolver } from "@octogee/shared/server/vm-routes";
 

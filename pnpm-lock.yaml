@@ -510,9 +510,6 @@ importers:
 
   gateway-router:
     dependencies:
-      '@octogee/core':
-        specifier: workspace:*
-        version: link:../core
       '@octogee/shared':
         specifier: workspace:*
         version: link:../shared
@@ -716,9 +713,6 @@ importers:
 
   mattermost-callback-router:
     dependencies:
-      '@octogee/core':
-        specifier: workspace:*
-        version: link:../core
       '@octogee/shared':
         specifier: workspace:*
         version: link:../shared
@@ -738,9 +732,6 @@ importers:
 
   npm-cache-proxy:
     dependencies:
-      '@octogee/core':
-        specifier: workspace:*
-        version: link:../core
       '@octogee/shared':
         specifier: workspace:*
         version: link:../shared
