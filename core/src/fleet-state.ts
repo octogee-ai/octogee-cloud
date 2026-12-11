@@ -1910,6 +1910,7 @@ export interface DisklessSharedRestore {
   restorePending: boolean;
   workspaceCommits: Readonly<Record<string, string>>;
   scheduler: NonNullable<ScheduleTransferDoc["nativeExport"]>;
+  schedulerMigrationId?: string;
   freshPreflight?: NonNullable<DisklessSharedRecoveryInput["freshPreflight"]>;
 }
 
@@ -1945,13 +1946,31 @@ function disklessCheckpointFor(user: User, sourceEpoch: number, input: DisklessS
   return { workspace, schedule };
 }
 
-function disklessResume(
+async function resolveDisklessSchedulerMigrationId(
+  tx: PlatformStateTransaction,
   input: DisklessSharedRecoveryInput,
-  user: User,
-  target: Assignment | null,
   operation: Stored<OperationRecord>,
-  transfer: ScheduleTransferDoc | null,
-): DisklessSharedRestore {
+  restorePending: boolean,
+): Promise<string | undefined> {
+  const targetSchedulerMigrationId = `${input.migrationId}-declarations`;
+  const recorded = operation.sourceRuntimeRecovery?.targetSchedulerMigrationId;
+  if (recorded !== undefined && recorded !== targetSchedulerMigrationId) {
+    throw new FleetStatePreconditionError("diskless return target scheduler identity changed");
+  }
+  if (typeof recorded === "string") return recorded;
+  if (!restorePending) return undefined;
+  await tx.journal.operations.patch(input.operationId, {
+    sourceRuntimeRecovery: { ...operation.sourceRuntimeRecovery, targetSchedulerMigrationId },
+  }, { revision: operation.revision, status: ["running"], startedAt: input.claimStartedAt });
+  return targetSchedulerMigrationId;
+}
+
+async function disklessResume(
+  tx: PlatformStateTransaction,
+  input: DisklessSharedRecoveryInput,
+  state: { user: User; target: Assignment | null; operation: Stored<OperationRecord>; transfer: ScheduleTransferDoc | null },
+): Promise<DisklessSharedRestore> {
+  const { user, target, operation, transfer } = state;
   const intent = recordOrEmpty(operation.restoreAttempt);
   if (!isDeepStrictEqual(intent.targetRelease, input.targetRelease)) {
     throw new FleetStatePreconditionError("diskless return target release changed after dispatch");
@@ -1964,9 +1983,13 @@ function disklessResume(
   ].every(Boolean)) {
     throw new FleetStatePreconditionError("diskless return no longer owns its restore intent");
   }
+  const restorePending = intent.phase === "dispatched";
+  const schedulerMigrationId = await resolveDisklessSchedulerMigrationId(tx, input, operation, restorePending);
   const fresh = intent.freshPreflight as DisklessSharedRestore["freshPreflight"];
-  return { targetRelease: input.targetRelease, targetEpoch: target.epoch, restorePending: intent.phase === "dispatched",
-    workspaceCommits: commits, scheduler: transfer.nativeExport, ...(fresh ? { freshPreflight: fresh } : {}) };
+  return { targetRelease: input.targetRelease, targetEpoch: target.epoch, restorePending,
+    workspaceCommits: commits, scheduler: transfer.nativeExport,
+    ...(schedulerMigrationId !== undefined ? { schedulerMigrationId } : {}),
+    ...(fresh ? { freshPreflight: fresh } : {}) };
 }
 
 function assertDisklessOwner(user: User | null, input: DisklessSharedRecoveryInput): asserts user is User {
@@ -2141,7 +2164,7 @@ export async function commitDisklessSharedRecovery(deps: FleetStateDeps, input: 
     if (!disklessDestinationArtifactMatches(destination, pinned)) {
       throw new FleetStatePreconditionError("diskless return target release identity changed");
     }
-    if (operation.cutoverCommittedAt !== undefined) return disklessResume(input, user, targetAssignment, operation, transfer);
+    if (operation.cutoverCommittedAt !== undefined) return disklessResume(tx, input, { user, target: targetAssignment, operation, transfer });
     assertDisklessSource(input, user, source, sourceAssignment, targetAssignment !== null || transfer !== null);
     const { workspace, schedule, interruptedActivation, sourceConfigCheckpoint, freshPreflight } = await requireDisklessDispatch(
       tx, input, { user, source, sourceAssignment, target, runtime, sharedGatewayIds: pool?.sharedGatewayIds ?? [], now },
@@ -2174,12 +2197,14 @@ export async function commitDisklessSharedRecovery(deps: FleetStateDeps, input: 
         status: "returning", returnOperationId: operationId, returningAt: now, returnReason: "source-unavailable",
       }, { leaseId: interruptedActivation.leaseId, generation: interruptedActivation.generation, status: ["activating"] });
     }
+    const schedulerMigrationId = `${migrationId}-declarations`;
     await tx.journal.operations.patch(operationId, {
       cutoverCommittedAt: now, restoreAttempt: intent, lastProgressAt: now,
       schedulerHandoff: { uid, slug, migrationId, fromGatewayId, toGatewayId, stageAfterCutover: true },
+      sourceRuntimeRecovery: { ...operation.sourceRuntimeRecovery, targetSchedulerMigrationId: schedulerMigrationId },
     }, { status: ["running"], startedAt: claimStartedAt });
     return { targetRelease: pinned, targetEpoch, restorePending: true, workspaceCommits: workspace.commits, scheduler,
-      ...(freshPreflight ? { freshPreflight } : {}) };
+      schedulerMigrationId, ...(freshPreflight ? { freshPreflight } : {}) };
   });
 }
 

@@ -3663,6 +3663,82 @@ describe("planned durable rebuild", () => {
   });
 });
 
+function createOpenClawMigrationHoldMock(initial?: {
+  migrations?: Array<{ operationId: string; status: "staged" | "activated" | "aborted"; agentIds: string[]; snapshotDigest?: string }>;
+}) {
+  const migrations = new Map<string, { status: "staged" | "activated" | "aborted"; agentIds: string[]; snapshotDigest?: string }>();
+  const fences = new Map<string, string>();
+  for (const row of initial?.migrations ?? []) {
+    migrations.set(row.operationId, { status: row.status, agentIds: [...row.agentIds], snapshotDigest: row.snapshotDigest });
+    if (row.status === "staged") {
+      for (const agentId of row.agentIds) fences.set(agentId, row.operationId);
+    }
+  }
+  return {
+    fences,
+    migrations,
+    handleScheduler(request: Parameters<MigrationClient["scheduler"]>[0]) {
+      const { migrationId: opId, phase } = request;
+      if (phase === "stage-requester") {
+        return { operationId: opId, phase, agentIds: [], drained: true, stageRequesterProfileId: "shared-service" };
+      }
+      const existing = migrations.get(opId);
+      if (phase === "abort") {
+        if (existing) {
+          if (existing.status === "activated") throw new Error("Cannot abort activated cron migration");
+          existing.status = "aborted";
+          for (const agentId of existing.agentIds) {
+            if (fences.get(agentId) === opId) fences.delete(agentId);
+          }
+          return { operationId: opId, phase, agentIds: existing.agentIds, drained: true };
+        }
+        const agentIds = request.agentIds ?? [];
+        migrations.set(opId, { status: "aborted", agentIds: [...agentIds] });
+        return { operationId: opId, phase, agentIds, drained: true };
+      }
+      if (phase === "stage") {
+        const agentIds = request.agentIds ?? [];
+        const snapshotDigest = JSON.stringify(request.snapshot);
+        if (existing) {
+          if (existing.status === "aborted") throw new Error("Cron migration already aborted");
+          if (existing.status === "staged" || existing.status === "activated") {
+            if (existing.snapshotDigest !== snapshotDigest) throw new Error("Cron migration snapshot changed");
+            return { operationId: opId, phase, agentIds: existing.agentIds, drained: true };
+          }
+        }
+        for (const agentId of agentIds) {
+          const heldBy = fences.get(agentId);
+          if (heldBy && heldBy !== opId) {
+            throw new Error(`CronAgentMigrationHeldError: Cron agent ${agentId} is held for migration ${heldBy}`);
+          }
+        }
+        migrations.set(opId, { status: "staged", agentIds: [...agentIds], snapshotDigest });
+        for (const agentId of agentIds) fences.set(agentId, opId);
+        return { operationId: opId, phase, agentIds, drained: true };
+      }
+      if (phase === "activate") {
+        if (!existing) throw new Error("Cron migration must acquire hold before this phase");
+        if (existing.status === "aborted") throw new Error("Cron migration already aborted");
+        if (existing.status === "activated") return { operationId: opId, phase, agentIds: existing.agentIds, drained: true };
+        existing.status = "activated";
+        for (const agentId of existing.agentIds) {
+          if (fences.get(agentId) === opId) fences.delete(agentId);
+        }
+        return { operationId: opId, phase, agentIds: existing.agentIds, drained: true };
+      }
+      return { operationId: opId, phase, agentIds: request.agentIds ?? [], drained: true };
+    },
+    assertNoHeldAgents(records: ReadonlyArray<{ agentId: string }>) {
+      for (const rec of records) {
+        const heldBy = fences.get(rec.agentId);
+        if (heldBy) {
+          throw new Error(`CronAgentMigrationHeldError: Cron agent ${rec.agentId} is held for migration ${heldBy}`);
+        }
+      }
+    },
+  };
+}
+
 describe("direct diskless Hobby return", () => {
   it("preserves Spot recovery fences when the Shared target cannot prove its runtime build", async () => {
     const { deps, client, ctx } = mkDeps();
@@ -3678,16 +3754,31 @@ describe("direct diskless Hobby return", () => {
     expect(client.restoreTarget).not.toHaveBeenCalled();
   });
 
-  it("restores and stages on Shared without resolving a replacement or the old writer", async () => {
+  it("restores and stages native jobs plus disabled declarations on Shared without triggering migration hold", async () => {
     const { deps, client, ctx } = mkDeps();
     const order: string[] = [];
     const workspaceCommits = { workspace: "a".repeat(40) };
     const agentId = "octogee-alice-coach";
     const coachChannelId = "a".repeat(26);
-    const job = { id: "monitor", agentId, enabled: true, declarationKey: `octogee:coach-monitor:${agentId}`,
+    const nativeJob = { id: "native-1", agentId, enabled: true, name: "Native job",
+      operatorSource: { source: { kind: "gateway", snapshot: { profileId: "shared-service" } } } };
+    const declarationJob = { id: "monitor", agentId, enabled: true, declarationKey: `octogee:coach-monitor:${agentId}`,
       operatorSource: { source: { kind: "gateway", snapshot: { profileId: "old-provisioner" } } } };
-    const scheduler = { agentIds: [agentId], snapshot: { version: 1, operationId: "mig-op-1", agentIds: [agentId], jobs: [job], scratch: [] } };
-    deps.commitDisklessSharedRecovery = vi.fn(async ({ targetRelease }) => ({ targetRelease, targetEpoch: 5, restorePending: true, workspaceCommits, scheduler }));
+    const scheduler = {
+      agentIds: [agentId],
+      snapshot: {
+        version: 1, operationId: "mig-op-1", agentIds: [agentId], jobs: [nativeJob, declarationJob],
+        scratch: [
+          { jobId: "native-1", content: "native-notes", revision: 1, updatedAtMs: 1_000, sourceSha256: null },
+          { jobId: "monitor", content: "monitor-notes", revision: 1, updatedAtMs: 1_000, sourceSha256: null },
+        ],
+      },
+    };
+    const schedulerMigrationId = "mig-op-1-declarations";
+    const openclaw = createOpenClawMigrationHoldMock();
+    deps.commitDisklessSharedRecovery = vi.fn(async ({ targetRelease }) => ({
+      targetRelease, targetEpoch: 5, restorePending: true, workspaceCommits, scheduler, schedulerMigrationId,
+    }));
     deps.readDisklessRestoreAuthority = vi.fn(async () => ({
       uid: "uid-alice", slug: "alice", fromGatewayId: "gw-blue", gatewayId: "shared-green",
       operationId: "op-1", assignmentEpoch: 5, migrationId: "mig-op-1", attemptId: "attempt", claimStartedAt: 4_000,
@@ -3700,14 +3791,14 @@ describe("direct diskless Hobby return", () => {
       if (gatewayId !== "shared-green") throw new Error("the Spot writer is gone");
       return "http://shared-green";
     });
-    const original = vi.mocked(client.scheduler).getMockImplementation()!;
     vi.mocked(client.scheduler).mockImplementation(async request => {
       order.push(request.phase);
-      return original(request);
+      return openclaw.handleScheduler(request);
     });
     const schedules = vi.mocked(client.schedules).getMockImplementation()!;
     vi.mocked(client.schedules).mockImplementation(async request => {
       order.push("restore-declarations");
+      if (request.op === "restore") openclaw.assertNoHeldAgents(request.records);
       return schedules(request);
     });
     ctx.withUserRestoreFence = vi.fn(async (_, work) => {
@@ -3720,14 +3811,32 @@ describe("direct diskless Hobby return", () => {
     } }), ctx);
     expect(result).toMatchObject({ success: true, rolledBack: false });
     expect(client.restoreTarget).toHaveBeenCalledWith(expect.objectContaining({ workspaceCommits, resume: true, gatewayId: "shared-green" }));
-    expect(client.calls).toEqual(["restore:shared-green", "schedules:shared-green:restore", "verify:shared-green", "schedules:shared-green:restore"]);
-    expect(order).toEqual(["stage-requester", "held", "stage", "restore-declarations", "activate", "restore-declarations", "released"]);
-    expect(client.schedules).toHaveBeenNthCalledWith(1, expect.objectContaining({ records: [expect.objectContaining({
-      job: expect.objectContaining({ enabled: false, delivery: { mode: "none" } }),
-    })] }));
-    expect(client.scheduler).toHaveBeenCalledWith(expect.objectContaining({ phase: "stage", snapshot: expect.objectContaining({ jobs: [] }) }));
-    expect(client.schedules).toHaveBeenNthCalledWith(2, expect.objectContaining({ records: [expect.objectContaining({
-      sourceJobId: "monitor", agentId,
+    expect(client.calls).toEqual(["restore:shared-green", "verify:shared-green", "schedules:shared-green:restore"]);
+    expect(order).toEqual(["stage-requester", "held", "abort", "stage", "activate", "restore-declarations", "released"]);
+    expect(client.scheduler).toHaveBeenCalledWith(expect.objectContaining({
+      migrationId: "mig-op-1", phase: "abort", agentIds: [agentId],
+    }));
+    expect(client.scheduler).toHaveBeenCalledWith(expect.objectContaining({
+      migrationId: schedulerMigrationId,
+      phase: "stage",
+      snapshot: expect.objectContaining({
+        operationId: schedulerMigrationId,
+        jobs: [
+          nativeJob,
+          expect.objectContaining({ id: "monitor", agentId, enabled: false, declarationKey: `octogee:coach-monitor:${agentId}` }),
+        ],
+        scratch: [
+          { jobId: "native-1", content: "native-notes", revision: 1, updatedAtMs: 1_000, sourceSha256: null },
+          { jobId: "monitor", content: "monitor-notes", revision: 1, updatedAtMs: 1_000, sourceSha256: null },
+        ],
+      }),
+    }));
+    expect(client.scheduler).toHaveBeenCalledWith(expect.objectContaining({
+      migrationId: schedulerMigrationId, phase: "activate",
+    }));
+    expect(client.schedules).toHaveBeenCalledTimes(1);
+    expect(client.schedules).toHaveBeenCalledWith(expect.objectContaining({ records: [expect.objectContaining({
+      sourceJobId: "monitor", agentId, scratch: "monitor-notes",
       job: expect.objectContaining({
         declarationKey: `octogee:coach-monitor:${agentId}`,
         enabled: true,
@@ -3737,12 +3846,13 @@ describe("direct diskless Hobby return", () => {
     expect(client.transferState).not.toHaveBeenCalled();
   });
 
-  it("stages disabled declarations with dormant-safe delivery pre-cutover and restores full delivery after release-target-ingress", async () => {
+  it("stages disabled declarations inside the scheduler snapshot (never calling cron.add while held) and reauthorizes after release-target-ingress and activate", async () => {
     const { deps, client, ctx } = mkDeps();
     const order: string[] = [];
     const workspaceCommits = { workspace: "a".repeat(40) };
     const agentId = "octogee-alice-coach";
     const coachChannelId = "b".repeat(26);
+    const schedulerMigrationId = "mig-op-1-declarations";
     const job = {
       id: "monitor", agentId, enabled: true, declarationKey: `octogee:coach-monitor:${agentId}`,
       operatorSource: { source: { kind: "gateway", snapshot: { profileId: "old-provisioner" } } },
@@ -3754,11 +3864,20 @@ describe("direct diskless Hobby return", () => {
         scratch: [{ jobId: "monitor", content: "checklist", revision: 1, updatedAtMs: 1_000, sourceSha256: null }],
       },
     };
+    // Simulate a prior attempt on older code that already staged mig-op-1 with jobs: [] and left the agent held.
+    const openclaw = createOpenClawMigrationHoldMock({
+      migrations: [{
+        operationId: "mig-op-1",
+        status: "staged",
+        agentIds: [agentId],
+        snapshotDigest: JSON.stringify({ version: 1, operationId: "mig-op-1", agentIds: [agentId], jobs: [], scratch: [] }),
+      }],
+    });
     deps.preflightDisklessSharedRecovery = vi.fn(async () => ({
       configRevision: SOURCE_SYSTEM_CONFIG_COMMIT, configOmissions: [], targetPodUid: "pod-target-1",
     }));
     deps.commitDisklessSharedRecovery = vi.fn(async ({ targetRelease, freshPreflight }) => ({
-      targetRelease, targetEpoch: 5, restorePending: true, workspaceCommits, scheduler, freshPreflight,
+      targetRelease, targetEpoch: 5, restorePending: true, workspaceCommits, scheduler, schedulerMigrationId, freshPreflight,
     }));
     deps.readDisklessRestoreAuthority = vi.fn(async () => ({
       uid: "uid-alice", slug: "alice", fromGatewayId: "gw-blue", gatewayId: "shared-green",
@@ -3773,10 +3892,15 @@ describe("direct diskless Hobby return", () => {
       accountEnabled = true;
       order.push("release-target-ingress");
     });
+    vi.mocked(client.scheduler).mockImplementation(async request => {
+      if (request.phase !== "stage-requester") order.push(`scheduler:${request.phase}:${request.migrationId}`);
+      return openclaw.handleScheduler(request);
+    });
     const scheduleCalls: Array<{ accountEnabled: boolean; records: unknown }> = [];
     vi.mocked(client.schedules).mockImplementation(async request => {
       order.push(`schedules:${accountEnabled ? "active" : "dormant"}`);
       if (request.op === "restore") {
+        openclaw.assertNoHeldAgents(request.records);
         scheduleCalls.push({ accountEnabled, records: structuredClone(request.records) });
         for (const rec of request.records) {
           const delivery = rec.job.delivery as { mode?: string; channel?: string; accountId?: string } | undefined;
@@ -3802,17 +3926,26 @@ describe("direct diskless Hobby return", () => {
     } }), ctx);
 
     expect(result).toMatchObject({ success: true, rolledBack: false });
-    expect(order).toEqual(["held", "schedules:dormant", "released", "release-target-ingress", "schedules:active"]);
-    expect(scheduleCalls).toHaveLength(2);
+    expect(order).toEqual([
+      "held",
+      "scheduler:abort:mig-op-1",
+      `scheduler:stage:${schedulerMigrationId}`,
+      "released",
+      "release-target-ingress",
+      `scheduler:activate:${schedulerMigrationId}`,
+      "schedules:active",
+    ]);
+    expect(client.scheduler).toHaveBeenCalledWith(expect.objectContaining({
+      migrationId: schedulerMigrationId,
+      phase: "stage",
+      snapshot: expect.objectContaining({
+        operationId: schedulerMigrationId,
+        jobs: [expect.objectContaining({ id: "monitor", agentId, enabled: false })],
+        scratch: [{ jobId: "monitor", content: "checklist", revision: 1, updatedAtMs: 1_000, sourceSha256: null }],
+      }),
+    }));
+    expect(scheduleCalls).toHaveLength(1);
     expect(scheduleCalls[0]).toMatchObject({
-      accountEnabled: false,
-      records: [{
-        sourceJobId: "monitor",
-        scratch: "checklist",
-        job: { enabled: false, delivery: { mode: "none" } },
-      }],
-    });
-    expect(scheduleCalls[1]).toMatchObject({
       accountEnabled: true,
       records: [{
         sourceJobId: "monitor",
@@ -5337,28 +5470,33 @@ describe("automatic unequal-runtime Shared rebuild", () => {
     return { h, owner, operation, store, uid, fromGatewayId, toGatewayId, order };
   }
 
-  it("stages disabled declarations with delivery.mode=none before release-target-ingress and restores full delivery after in automatic Shared rebuild", async () => {
+  it("stages disabled declarations inside the scheduler snapshot without calling cron.add while held and restores full delivery after ingress and activate", async () => {
     const { h, operation, store, uid, order } = await fixture();
     const agentId = "octogee-alice-coach";
     const coachChannelId = "c".repeat(26);
     const monitorKey = `octogee:coach-monitor:${agentId}`;
+    const schedulerMigrationId = "mig-op-1-declarations";
     const savedJobs = [
       { id: "monitor-enabled", agentId, enabled: true, declarationKey: monitorKey },
     ];
+    const openclaw = createOpenClawMigrationHoldMock();
     vi.mocked(h.deps.readUserSnapshot).mockImplementation(async () => ({
       ...SNAPSHOT,
       gatewayId: (await store.users.records.get(uid))!.gateway!.gatewayId,
       channels: [{ scope: "workspace", kind: "coach-dm", channelId: coachChannelId }],
     }));
-    vi.mocked(h.client.scheduler).mockImplementation(async ({ migrationId, phase }) => {
-      order.push(phase);
-      return {
-        operationId: migrationId, phase, agentIds: [agentId], drained: true,
-        snapshot: {
-          version: 1, operationId: migrationId, agentIds: [agentId], jobs: savedJobs,
-          scratch: [{ jobId: "monitor-enabled", content: "state-1", revision: 1, updatedAtMs: 1_000, sourceSha256: null }],
-        },
-      };
+    vi.mocked(h.client.scheduler).mockImplementation(async request => {
+      order.push(request.phase);
+      if (request.phase === "export") {
+        return {
+          operationId: request.migrationId, phase: request.phase, agentIds: [agentId], drained: true,
+          snapshot: {
+            version: 1, operationId: request.migrationId, agentIds: [agentId], jobs: savedJobs,
+            scratch: [{ jobId: "monitor-enabled", content: "state-1", revision: 1, updatedAtMs: 1_000, sourceSha256: null }],
+          },
+        };
+      }
+      return openclaw.handleScheduler(request);
     });
     let accountEnabled = false;
     vi.mocked(h.client.resume).mockImplementation(async ({ role }) => {
@@ -5371,6 +5509,7 @@ describe("automatic unequal-runtime Shared rebuild", () => {
     vi.mocked(h.client.schedules).mockImplementation(async request => {
       order.push(`schedules:${accountEnabled ? "active" : "dormant"}`);
       if (request.op === "restore") {
+        openclaw.assertNoHeldAgents(request.records);
         scheduleRequests.push({ accountEnabled, records: structuredClone(request.records) });
         for (const rec of request.records) {
           const delivery = rec.job.delivery as { mode?: string } | undefined;
@@ -5388,19 +5527,24 @@ describe("automatic unequal-runtime Shared rebuild", () => {
 
     await expect(createMigrateUserHandler(h.deps)(operation, h.ctx)).resolves.toMatchObject({ success: true, rolledBack: false });
 
-    expect(order.indexOf("schedules:dormant")).toBeGreaterThan(-1);
-    expect(order.indexOf("schedules:dormant")).toBeLessThan(order.indexOf("ingress"));
-    expect(order.indexOf("schedules:active")).toBeGreaterThan(order.indexOf("ingress"));
-    expect(scheduleRequests).toHaveLength(2);
+    expect(order).toEqual(["export", "preflight", "exclude", "restore", "abort", "stage", "ack", "ingress", "activate", "schedules:active"]);
+    expect(h.client.scheduler).toHaveBeenCalledWith(expect.objectContaining({
+      migrationId: "mig-op-1", phase: "abort", agentIds: [agentId],
+    }));
+    expect(h.client.scheduler).toHaveBeenCalledWith(expect.objectContaining({
+      migrationId: schedulerMigrationId,
+      phase: "stage",
+      snapshot: expect.objectContaining({
+        operationId: schedulerMigrationId,
+        jobs: [expect.objectContaining({ id: "monitor-enabled", agentId, enabled: false, declarationKey: monitorKey })],
+        scratch: [{ jobId: "monitor-enabled", content: "state-1", revision: 1, updatedAtMs: 1_000, sourceSha256: null }],
+      }),
+    }));
+    expect(h.client.scheduler).toHaveBeenCalledWith(expect.objectContaining({
+      migrationId: schedulerMigrationId, phase: "activate",
+    }));
+    expect(scheduleRequests).toHaveLength(1);
     expect(scheduleRequests[0]).toMatchObject({
-      accountEnabled: false,
-      records: [{
-        sourceJobId: "monitor-enabled",
-        scratch: "state-1",
-        job: { enabled: false, delivery: { mode: "none" } },
-      }],
-    });
-    expect(scheduleRequests[1]).toMatchObject({
       accountEnabled: true,
       records: [{
         sourceJobId: "monitor-enabled",
@@ -5411,6 +5555,79 @@ describe("automatic unequal-runtime Shared rebuild", () => {
         },
       }],
     });
+  });
+
+  it("recovers cleanly when retrying an automatic Shared rebuild whose prior attempt already staged a legacy mig-op-1 hold", async () => {
+    const { h, operation, store, uid, order } = await fixture();
+    const agentId = "octogee-alice-coach";
+    const coachChannelId = "d".repeat(26);
+    const monitorKey = `octogee:coach-monitor:${agentId}`;
+    const schedulerMigrationId = "mig-op-1-declarations";
+    const savedJobs = [{ id: "monitor-enabled", agentId, enabled: true, declarationKey: monitorKey }];
+    // Pre-seed target OpenClaw with the exact stale state left by a pre-fix attempt:
+    // mig-op-1 was staged with jobs: [] and still holds octogee-alice-coach.
+    const openclaw = createOpenClawMigrationHoldMock({
+      migrations: [{
+        operationId: "mig-op-1",
+        status: "staged",
+        agentIds: [agentId],
+        snapshotDigest: JSON.stringify({ version: 1, operationId: "mig-op-1", agentIds: [agentId], jobs: [], scratch: [] }),
+      }],
+    });
+    vi.mocked(h.deps.readUserSnapshot).mockImplementation(async () => ({
+      ...SNAPSHOT,
+      gatewayId: (await store.users.records.get(uid))!.gateway!.gatewayId,
+      channels: [{ scope: "workspace", kind: "coach-dm", channelId: coachChannelId }],
+    }));
+    vi.mocked(h.client.scheduler).mockImplementation(async request => {
+      order.push(`${request.phase}:${request.migrationId}`);
+      if (request.phase === "export") {
+        return {
+          operationId: request.migrationId, phase: request.phase, agentIds: [agentId], drained: true,
+          snapshot: {
+            version: 1, operationId: request.migrationId, agentIds: [agentId], jobs: savedJobs,
+            scratch: [{ jobId: "monitor-enabled", content: "state-1", revision: 1, updatedAtMs: 1_000, sourceSha256: null }],
+          },
+        };
+      }
+      return openclaw.handleScheduler(request);
+    });
+    vi.mocked(h.client.schedules).mockImplementation(async request => {
+      order.push("schedules");
+      if (request.op === "restore") openclaw.assertNoHeldAgents(request.records);
+      return { migrationId: request.migrationId, slug: request.slug, op: "restore", created: 1, existing: 0, failed: [] };
+    });
+    // Fail verifyTarget once right after stage-durable-scheduler to also prove same-id stage retry idempotency.
+    const checks = { customerDir: true, coachWired: true, mountMarked: true };
+    vi.mocked(h.client.verifyTarget)
+      .mockResolvedValueOnce({ migrationId: "mig-op-1", slug: "alice", ready: false, checks })
+      .mockResolvedValue({ migrationId: "mig-op-1", slug: "alice", ready: true, checks });
+
+    const handler = createMigrateUserHandler(h.deps);
+    const first = await handler(operation, h.ctx);
+    expect(first).toMatchObject({ success: false, rolledBack: false, error: expect.stringContaining("target is not ready") });
+    expect(openclaw.fences.get(agentId)).toBe(schedulerMigrationId);
+    expect(openclaw.migrations.get("mig-op-1")?.status).toBe("aborted");
+
+    // Simulate legacy retry where targetSchedulerMigrationId wasn't saved yet before the retry, then retry again.
+    const pendingOp = (await store.journal.operations.get(operation.id))!;
+    const { targetSchedulerMigrationId: _omitted, ...legacyRecovery } = pendingOp.sourceRuntimeRecovery!;
+    await store.journal.operations.patch(operation.id, { sourceRuntimeRecovery: legacyRecovery });
+    order.length = 0;
+
+    const second = await handler((await store.journal.operations.get(operation.id))!, h.ctx);
+    expect(second).toMatchObject({ success: true, rolledBack: false });
+    expect(order).toEqual([
+      "restore",
+      "abort:mig-op-1",
+      `stage:${schedulerMigrationId}`,
+      "ack",
+      "ingress",
+      `activate:${schedulerMigrationId}`,
+      "schedules",
+    ]);
+    expect(openclaw.fences.size).toBe(0);
+    expect(openclaw.migrations.get(schedulerMigrationId)?.status).toBe("activated");
   });
 
   it.each(["old source", "ineligible target"] as const)("refuses an %s before writing or quiescing the source", async (refusal) => {
@@ -5525,7 +5742,7 @@ describe("automatic unequal-runtime Shared rebuild", () => {
     const result = await createMigrateUserHandler(h.deps)(operation, h.ctx);
     expect(result.error).toBeUndefined();
     expect(result).toMatchObject({ success: true });
-    expect(order).toEqual(["export", "preflight", "exclude", "restore", "stage", "ack", "ingress", "activate"]);
+    expect(order).toEqual(["export", "preflight", "exclude", "restore", "abort", "stage", "ack", "ingress", "activate"]);
     expect(await store.gateways.assignments.get(fromGatewayId, uid)).toBeNull();
     expect(await store.gateways.assignments.get(toGatewayId, uid)).toMatchObject({ state: "serving", epoch: 5 });
     expect(await store.gateways.assignments.get(fromGatewayId, "uid-bob")).toMatchObject({ state: "serving", epoch: 4 });
@@ -5577,7 +5794,7 @@ describe("automatic unequal-runtime Shared rebuild", () => {
     expect(await store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "quiescing" });
     expect(await store.gateways.assignments.get(toGatewayId, uid)).toMatchObject({ state: "migrating" });
     await expect(run((await store.journal.operations.get(operation.id))!, h.ctx)).resolves.toMatchObject({ success: true });
-    expect(order).toEqual(["export", "preflight", "exclude", "restore", "stage", "ack", "ingress", "activate"]);
+    expect(order).toEqual(["export", "preflight", "exclude", "restore", "abort", "stage", "ack", "ingress", "activate"]);
   });
 
   it("restores source agent-store ownership during pre-exclusion recovery when the source pod is not-ready", async () => {
@@ -5884,6 +6101,7 @@ describe("automatic unequal-runtime Shared rebuild", () => {
     expect(events).toEqual([
       `preflight:${healthyTargetId}`,
       `restore:${healthyTargetId}`,
+      `scheduler:abort:${healthyTargetId}`,
       `scheduler:stage:${healthyTargetId}`,
       `verify:${healthyTargetId}`,
       `ack:${healthyTargetId}`,
@@ -6131,6 +6349,7 @@ describe("automatic unequal-runtime Shared rebuild", () => {
     expect(events).toEqual([
       `preflight:${healthyTargetId}`,
       `restore:${healthyTargetId}`,
+      `scheduler:abort:${healthyTargetId}`,
       `scheduler:stage:${healthyTargetId}`,
       `verify:${healthyTargetId}`,
       `ack:${healthyTargetId}`,

@@ -98,9 +98,12 @@ export function planDisklessScheduleRecovery(input: {
 export function stageDisklessScheduleRecovery(
   plan: ReturnType<typeof planDisklessScheduleRecovery>,
   operationId: string,
+  options?: { allowNativeJobs?: boolean },
 ): NativeScheduleCheckpoint {
-  if (plan.native.jobs.length) throw new Error("Planned Builder schedule staging requires reauthorized declarations");
-  const jobs = plan.declarations.map(({ sourceJobId, agentId, job }) => ({
+  if (!options?.allowNativeJobs && plan.native.jobs.length) {
+    throw new Error("Planned Builder schedule staging requires reauthorized declarations");
+  }
+  const declarations = plan.declarations.map(({ sourceJobId, agentId, job }) => ({
     ...job,
     id: sourceJobId,
     agentId,
@@ -113,7 +116,7 @@ export function stageDisklessScheduleRecovery(
     version: 1,
     operationId,
     agentIds: plan.native.agentIds,
-    jobs,
-    scratch: plan.declarationScratch,
+    jobs: [...plan.native.jobs, ...declarations],
+    scratch: [...plan.native.scratch, ...plan.declarationScratch],
   };
 }
