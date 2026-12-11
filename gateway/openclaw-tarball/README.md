@@ -339,6 +339,70 @@ once the workflow qualifies it.
 
 ## Current Gateway overlay
 
+### December 11 refresh
+
+OpenClaw `2026.12.8` was frozen at `b9ce75874b441e23dba378f919b3aadfbb130a3b`.
+The push CI ran `security-fast` successfully and skipped 41 jobs. The last green
+scheduled full CI passed 151 jobs at `442b2db488921f0a9fc4130ab9c07ddf9633fede`.
+[Exact-tip CI](https://github.com/openclaw/openclaw/actions/runs/48785668498) ·
+[Full CI](https://github.com/openclaw/openclaw/actions/runs/47672942747)
+
+The ten signed-off topics rebase to `7313cd59aa74a00b23792a991ddabb8ab8ede8a6`.
+The range-diff pairs six unchanged and four adapted topics. Native now owns the
+lazy startup and state-migration imports, including loading the MCP OAuth writer
+before claiming the legacy source. The rebase removes the overlapping hunks and
+keeps the remaining config, Doctor and cron custody behavior. The reload tests
+retain native accepted-surface timestamp handling, and the Mattermost topic
+regenerates the config baselines and worker inventory.
+[Overlay branch](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261211) ·
+[Native startup changes](https://github.com/openclaw/openclaw/pull/216005)
+
+Five contributions closed without merging. The frozen source still lacks their
+SQLite path diagnostics, Doctor backup flag, terminal reply marker, intentional
+config reductions and retained-agent handoff, so those behaviors stay in the
+existing overlay topics.
+[#214048](https://github.com/openclaw/openclaw/pull/214048) ·
+[#217702](https://github.com/openclaw/openclaw/pull/217702) ·
+[#217700](https://github.com/openclaw/openclaw/pull/217700) ·
+[#193636](https://github.com/openclaw/openclaw/pull/193636) ·
+[#178755](https://github.com/openclaw/openclaw/pull/178755)
+
+The full package build used Node 24.22.2 and pnpm 12.15.0 with a frozen lockfile.
+Both archives use the clean overlay HEAD. Native production typechecks, config
+and docs checks, preflight, lint and policy passed. The native baseline passed
+96 focused checks. The overlay passed 251 tests and skipped two. The root
+archive inventory, three native plugin source contracts, installed broker
+runtime contract and 25 staged npm controls passed. The SDK declaration bytes
+match the previous package. Its manifest and provenance and gateway-edge’s
+Browser resources use today’s source.
+
+Both write-once objects and the GitHub mirror passed full SHA-256 readback.
+[Prerelease](https://github.com/ceckert/openclaw/releases/tag/gateway-7313cd59aa74-20261211)
+
+| Object | Generation | SHA-256 |
+| --- | --- | --- |
+| `openclaw-fork-977ecffc.tgz` | `1796995795744682` | `977ecffc69f219fbccce90bd41f3b3b0d7b2a01752e02f09391f89841ec62481` |
+| `openclaw-mattermost-18c8c147.tgz` | `1796995724682533` | `18c8c147329f601b4c9b05faeef7694ce274b60b28c06f8e5a1b511f051c02ca` |
+
+Installer qualification verified the source-matched OpenClaw, Codex, Parallel
+and Mattermost packages, the installed npm distribution controls and the Linux
+AMD64 full plugin installer.
+[Installer qualification](https://console.cloud.google.com/cloud-build/builds;region=us-central1/74b0c849-9047-4569-9171-f0e8c7406410)
+
+PostgreSQL 16 qualified 15 routines, 19 triggers and 326 expressions. The
+restricted-role pin roll from `e9c9cd30` and the Builder memory restore and
+retry test passed. The definitions match the previous catalog. Cloud libraries
+rebuilt with the source-stamped catalog from generation `1796996339984303`.
+[PostgreSQL qualification](https://console.cloud.google.com/cloud-build/builds;region=us-central1/17e4f2ea-35c8-4205-be15-ebe22a66a028)
+
+Cloud lint, gateway-edge typecheck and 63 focused release, packaging, SDK and
+Browser provenance checks passed.
+
+The workspace UI snapshot updates the Browser screencast and Computer video
+and audio transport. The product app built and passed 146 focused product
+checks. The frozen native UI passed 89 stream tests.
+[Workspace UI PR](https://github.com/octogee-ai/octogee/pull/6286)
+
 ### December 10 refresh
 
 OpenClaw `2026.12.7` was frozen at `23778b49040a2d9d0f74208421219903d0bd7ae0`.
@@ -936,10 +1000,10 @@ verify preserved agent identity, history, and source write refusal.
 
 ### Upstream contributions
 
-#189036, #191463, #193596, #193875 and #197425 are merged into the frozen
-upstream tip. Open contributions include #186891 and #186893 for Mattermost parity, #193636
-for the first accepted config baseline, #167431 for reload custody, and #178755
-for retained agent reattachment. #189418 and #197010 closed without merge.
+#189036, #191463, #193596, #193875, #197425 and #216005 are in the frozen
+upstream tip. Open contributions include #186891 and #186893 for Mattermost
+parity and #167431 for reload custody. #189418 and #197010 closed without merge.
+The December 11 assessment records the other closed contributions.
 
 ## Native CUA desktop discovery
 
