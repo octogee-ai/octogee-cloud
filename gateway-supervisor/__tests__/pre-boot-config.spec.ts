@@ -390,11 +390,19 @@ describe("applyPreBootPatches — platform model catalog", () => {
     expect(config.agents.defaults.models).toMatchObject({
       "platform-vertex/claude-sonnet-5": {},
       "platform-vertex/claude-haiku-4-5": {},
+      "platform-vertex/gemini-3.1-flash-lite": {},
     });
     expect(config.agents.defaults.models).not.toHaveProperty("platform-openai/gpt-5.4-mini");
     expect(platformBrokerCatalogOpts({ PLATFORM_VERTEX_BASE_URL: "http://llm-broker" }).vertex).toMatchObject({
       baseUrl: "http://llm-broker",
-      models: expect.arrayContaining([expect.objectContaining({ model: "claude-haiku-4-5" })]),
+      models: expect.arrayContaining([
+        expect.objectContaining({ model: "claude-haiku-4-5" }),
+        expect.objectContaining({
+          model: "gemini-3.1-flash-lite",
+          api: "openai-completions",
+          modelBaseUrl: "http://llm-broker/v1",
+        }),
+      ]),
     });
     expect(platformBrokerCatalogOpts({})).not.toHaveProperty("vertex");
   });

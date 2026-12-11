@@ -41,7 +41,7 @@ Relayed endpoints by provider:
 - Anthropic: `GET /v1/models`, `POST /v1/messages`, `POST /v1/messages/count_tokens`
 - OpenRouter: `GET /v1/models`, `POST /v1/chat/completions`
 - OpenAI: `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/embeddings`
-- Vertex: `POST /v1/messages`
+- Vertex: `GET /v1/models`, `POST /v1/messages`, `POST /v1/chat/completions`
 
 Tokens arrive in `x-api-key` or `Authorization: Bearer`. Unknown, expired or
 revoked tokens get 401. An upstream that sends no headers in time gets 504, and
@@ -54,7 +54,7 @@ other upstream failures get 502.
 | `PORT` | Listen port, default `3010`. |
 | `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `META_MODEL_API_KEY` | Platform provider keys. A user's own provider credential replaces the platform key where one is stored. |
 | `ANTHROPIC_UPSTREAM_BASE_URL`, `OPENROUTER_UPSTREAM_BASE_URL`, `OPENAI_UPSTREAM_BASE_URL` | Upstream overrides. |
-| `LLM_BROKER_HOUSE_MODEL`, `LLM_BROKER_OPENROUTER_HOUSE_MODEL`, `LLM_BROKER_OPENAI_HOUSE_MODEL`, `LLM_BROKER_VERTEX_HOUSE_MODEL` | The model a degraded request falls back to, per provider. The platform config's model dial overrides these. |
+| `LLM_BROKER_HOUSE_MODEL`, `LLM_BROKER_OPENROUTER_HOUSE_MODEL`, `LLM_BROKER_OPENAI_HOUSE_MODEL`, `LLM_BROKER_VERTEX_HOUSE_MODEL`, `LLM_BROKER_VERTEX_GEMINI_HOUSE_MODEL` | The model a degraded request falls back to, per provider. The platform config's model dial overrides these. |
 | `MODEL_BROKER_REQUESTS_PER_MINUTE`, `MODEL_BROKER_SPEND_WINDOW_USD`, `MODEL_BROKER_SPEND_WEEK_USD` | Default limits for owners with no explicit grant. |
 | `LLM_BROKER_GRANT_CACHE_TTL_MS` | How long a resolved owner grant is cached. |
 | `PLATFORM_VERTEX_ENABLED`, `PLATFORM_VERTEX_PROJECT_ID`, `PLATFORM_VERTEX_LOCATION`, `PLATFORM_VERTEX_MODEL_PRICES`, `VERTEX_UPSTREAM_BASE_URL` | Vertex routing, authenticated with the pod's workload identity. |

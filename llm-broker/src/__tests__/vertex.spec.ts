@@ -5,7 +5,10 @@ import {
   computeVertexCost,
   parseVertexModelPrices,
   resolveVertexModel,
+  translateVertexChatCompletionsRequest,
   translateVertexMessagesRequest,
+  vertexModelsList,
+  vertexOpenAiUpstreamUrl,
   vertexProviderConfigFromEnv,
   vertexUpstreamUrl,
 } from "../vertex.js";
@@ -99,9 +102,16 @@ describe("resolveVertexModel", () => {
     expect(resolveVertexModel("claude-haiku-4-5")).toBe("claude-haiku-4-5@20251001");
     expect(resolveVertexModel("claude-haiku-4-5@20251001")).toBe("claude-haiku-4-5@20251001");
     expect(resolveVertexModel("claude-sonnet-5")).toBe("claude-sonnet-5");
+    expect(resolveVertexModel("vertex/gemini-3.1-flash-lite")).toBe("google/gemini-3.1-flash-lite");
+    expect(resolveVertexModel("gemini-3.1-flash-lite", "openai-completions")).toBe("google/gemini-3.1-flash-lite");
+    expect(resolveVertexModel("google/gemini-3.1-pro-preview", "openai-completions")).toBe(
+      "google/gemini-3.1-pro-preview",
+    );
   });
 
-  it("returns null for models the Vertex catalog does not carry", () => {
+  it("filters cross-protocol models and returns null for non-Vertex models", () => {
+    expect(resolveVertexModel("gemini-3.1-flash-lite", "anthropic-messages")).toBeNull();
+    expect(resolveVertexModel("claude-sonnet-5", "openai-completions")).toBeNull();
     expect(resolveVertexModel("gpt-5.4-mini")).toBeNull();
     expect(resolveVertexModel("anthropic/claude-haiku-4-5")).toBeNull();
   });
@@ -129,6 +139,76 @@ describe("vertexUpstreamUrl", () => {
     expect(vertexUpstreamUrl({ ...config, baseUrl: "https://vertex.example/" }, "claude-sonnet-5", false)).toBe(
       "https://vertex.example/v1/projects/octogee/locations/global/publishers/anthropic/models/claude-sonnet-5:rawPredict",
     );
+  });
+});
+
+describe("vertexOpenAiUpstreamUrl", () => {
+  const config = { projectId: "octogee", location: "global", prices: {} };
+
+  it("targets the Vertex OpenAI chat completions endpoint on global or regional hosts", () => {
+    expect(vertexOpenAiUpstreamUrl(config)).toBe(
+      "https://aiplatform.googleapis.com/v1/projects/octogee/locations/global/endpoints/openapi/chat/completions",
+    );
+    expect(vertexOpenAiUpstreamUrl({ ...config, location: "us-central1" })).toBe(
+      "https://us-central1-aiplatform.googleapis.com/v1/projects/octogee/locations/us-central1/endpoints/openapi/chat/completions",
+    );
+    expect(vertexOpenAiUpstreamUrl({ ...config, baseUrl: "https://vertex.example/" })).toBe(
+      "https://vertex.example/v1/projects/octogee/locations/global/endpoints/openapi/chat/completions",
+    );
+  });
+});
+
+describe("vertexModelsList", () => {
+  it("lists priced Claude and Gemini models in OpenAI list shape", () => {
+    const prices = parseVertexModelPrices({
+      ...JSON.parse(PRICES_JSON),
+      "google/gemini-3.1-flash-lite": {
+        inputPerMTok: 0.25, outputPerMTok: 1.5, cacheReadPerMTok: 0.025, cacheWrite5mPerMTok: 0, cacheWrite1hPerMTok: 0,
+      },
+    });
+    expect(vertexModelsList(prices)).toEqual({
+      object: "list",
+      data: [
+        { id: "claude-sonnet-5", object: "model", created: 0, owned_by: "anthropic" },
+        { id: "claude-haiku-4-5", object: "model", created: 0, owned_by: "anthropic" },
+        { id: "gemini-3.1-flash-lite", object: "model", created: 0, owned_by: "google" },
+      ],
+    });
+  });
+});
+
+describe("translateVertexChatCompletionsRequest", () => {
+  it("maps Gemini refs to the Vertex publisher id and enables streaming usage", () => {
+    const translated = translateVertexChatCompletionsRequest({
+      body: Buffer.from(JSON.stringify({
+        model: "gemini-3.1-flash-lite",
+        stream: true,
+        reasoning_effort: "high",
+        messages: [{ role: "user", content: "hi" }],
+      })),
+    });
+    expect(translated.model).toBe("google/gemini-3.1-flash-lite");
+    expect(translated.stream).toBe(true);
+    expect(JSON.parse(translated.body.toString("utf8"))).toEqual({
+      model: "google/gemini-3.1-flash-lite",
+      stream: true,
+      stream_options: { include_usage: true },
+      reasoning_effort: "high",
+      messages: [{ role: "user", content: "hi" }],
+    });
+  });
+
+  it("rejects Claude models and non-Vertex models on chat completions", () => {
+    expect(() =>
+      translateVertexChatCompletionsRequest({
+        body: Buffer.from(JSON.stringify({ model: "claude-sonnet-5", messages: [] })),
+      }),
+    ).toThrow(/claude-sonnet-5/);
+    expect(() =>
+      translateVertexChatCompletionsRequest({
+        body: Buffer.from(JSON.stringify({ model: "gpt-5.4-mini", messages: [] })),
+      }),
+    ).toThrow(/gpt-5.4-mini/);
   });
 });
 

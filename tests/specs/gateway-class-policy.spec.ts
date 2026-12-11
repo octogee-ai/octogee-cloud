@@ -270,7 +270,17 @@ it("keeps the scoped Meta Responses route through shared gateway startup", () =>
 it("projects the Vertex rail onto disk only when the pod carries it", () => {
   const agentId = "octogee-vertex-coach";
   const withRail = runPolicyWithDir("shared", {
-    agents: { entries: { [agentId]: { model: "platform-vertex/claude-sonnet-5" } } },
+    agents: {
+      defaults: { models: { "platform-vertex/gemini-3.1-flash-lite": {} } },
+      entries: {
+        [agentId]: {
+          model: {
+            primary: "platform-vertex/claude-sonnet-5",
+            fallbacks: ["platform-vertex/gemini-3.1-flash-lite"],
+          },
+        },
+      },
+    },
   }, (dir) => seedCanonicalAgentRuntimeDisk(dir, agentId), {
     PLATFORM_VERTEX_BASE_URL: "http://broker",
   });
@@ -278,7 +288,14 @@ it("projects the Vertex rail onto disk only when the pod carries it", () => {
   const disk = JSON.parse(readFileSync(path.join(agentDir, "models.json"), "utf8"));
   expect(disk.providers["platform-vertex"]).toMatchObject({ api: "anthropic-messages", baseUrl: "http://broker", apiKey: "platform-vertex:default" });
   expect(disk.providers["platform-vertex"].models).toContainEqual(expect.objectContaining({ id: "claude-sonnet-5" }));
+  expect(disk.providers["platform-vertex"].models.find((m: { id: string }) => m.id === "claude-sonnet-5")).not.toHaveProperty("baseUrl");
+  expect(disk.providers["platform-vertex"].models).toContainEqual(expect.objectContaining({
+    id: "gemini-3.1-flash-lite",
+    api: "openai-completions",
+    baseUrl: "http://broker/v1",
+  }));
   expect(disk.providers["platform-vertex"].models.map((m: { id: string }) => m.id)).not.toContain("vertex/claude-sonnet-5");
+  expect(withRail.config.agents.defaults.models["platform-vertex/gemini-3.1-flash-lite"]).toEqual({});
   const db = new DatabaseSync(path.join(agentDir, "openclaw-agent.sqlite"), { readOnly: true });
   const row = db.prepare("SELECT store_json AS value FROM auth_profile_store WHERE store_key = ?").get("primary") as { value: string };
   db.close();
@@ -286,7 +303,10 @@ it("projects the Vertex rail onto disk only when the pod carries it", () => {
     type: "api_key", provider: "platform-vertex",
     keyRef: { source: "exec", provider: "gcp-secret-manager", id: `agent-model-token-vertex-${agentId}` },
   });
-  expect(withRail.config.agents.entries[agentId].model).toEqual({ primary: "platform-vertex/claude-sonnet-5", fallbacks: [] });
+  expect(withRail.config.agents.entries[agentId].model).toEqual({
+    primary: "platform-vertex/claude-sonnet-5",
+    fallbacks: ["platform-vertex/gemini-3.1-flash-lite"],
+  });
   expect(withRail.config.agents.defaults.modelPolicy.allow).toContain("platform-vertex/*");
 
   const withoutRail = runPolicyWithDir("shared", {

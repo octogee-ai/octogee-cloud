@@ -20,14 +20,21 @@ function providerModelId(model: CatalogModel, provider: Provider): string {
 
 type Provider = typeof PROVIDERS[number];
 type Api = Provider["api"];
+const ROUTE_BY_API: Record<Api, string> = {
+  "anthropic-messages": "/v1/messages",
+  "openai-completions": "/v1/chat/completions",
+  "openai-responses": "/v1/responses",
+};
 function transport(provider: Provider, api: string | undefined): { api: Api; route: string } | null {
   const selected = api ?? provider.api;
-  if (provider.id === "platform-openai" && selected === "openai-completions") return { api: selected, route: "/v1/chat/completions" };
+  if (provider.id === "platform-openai" && selected === "openai-completions") {
+    return { api: selected, route: ROUTE_BY_API[selected] };
+  }
   return selected === provider.api ? { api: provider.api, route: provider.route } : null;
 }
 type RuntimeModel = NonNullable<Extract<NonNullable<ProviderCatalogResult>, { provider: unknown }>["provider"]>["models"][number];
 interface CatalogModel {
-  id: string; label: string; contextTokens?: number; maxOutputTokens?: number; reasoning?: boolean;
+  id: string; label: string; api?: Api; contextTokens?: number; maxOutputTokens?: number; reasoning?: boolean;
   input?: ("text" | "image")[];
   pricing?: { inputPerMTok: number; outputPerMTok: number; cacheReadPerMTok: number; cacheWritePerMTok: number };
 }
@@ -49,6 +56,7 @@ function parseModel(value: unknown, provider: string): CatalogModel {
   for (const field of ["contextTokens", "maxOutputTokens"]) {
     if (!positiveIntegerOrAbsent(row[field])) throw new BrokerMetadataUnavailable();
   }
+  if (row.api !== undefined && (typeof row.api !== "string" || !Object.hasOwn(ROUTE_BY_API, row.api))) throw new BrokerMetadataUnavailable();
   if (row.reasoning !== undefined && typeof row.reasoning !== "boolean") throw new BrokerMetadataUnavailable();
   if (!validModelInput(row.input)) throw new BrokerMetadataUnavailable();
   validatePricing(row.pricing);
@@ -67,11 +75,17 @@ function configuredBroker(ctx: ProviderCatalogContext, provider: Provider) {
   const selected = transport(provider, configured.api);
   return selected ? { configured, expected, selected } : null;
 }
+function hasPostRoute(routes: unknown[], path: string): boolean {
+  return routes.some(value => { const route = record(value); return route.method === "POST" && route.path === path; });
+}
 function scopedCatalogModels(data: Record<string, unknown>, agentId: string, provider: Provider, path: string): CatalogModel[] {
   if (data.schemaVersion !== 1 || data.agentId !== agentId || data.provider !== provider.provider || data.purpose !== "model" || data.providerCredentialConfigured !== true || data.admission !== "request-time" ||
       !Array.isArray(data.models) || data.models.length > 5000 || !Array.isArray(data.routes) ||
-      !data.routes.some(value => { const route = record(value); return route.method === "POST" && route.path === path; })) throw new BrokerMetadataUnavailable();
-  return data.models.map(row => parseModel(row, provider.provider));
+      !hasPostRoute(data.routes, path)) throw new BrokerMetadataUnavailable();
+  const routes = data.routes;
+  return data.models
+    .map(row => parseModel(row, provider.provider))
+    .filter(model => !model.api || hasPostRoute(routes, ROUTE_BY_API[model.api]));
 }
 
 async function discover(ctx: ProviderCatalogContext, provider: Provider, fetchImpl: typeof fetch): Promise<{ models: CatalogModel[]; baseUrl: string; api: Api } | null> {
@@ -94,10 +108,29 @@ async function discover(ctx: ProviderCatalogContext, provider: Provider, fetchIm
   return { models, baseUrl: configured.baseUrl, api: selected.api };
 }
 
-function runtimeModel(model: CatalogModel, provider: Provider, api: Api): RuntimeModel | null {
+function trimTrailingSlashes(value: string): string {
+  let out = value;
+  while (out.endsWith("/")) out = out.slice(0, -1);
+  return out;
+}
+
+function modelBaseUrl(provider: Provider, providerBaseUrl: string, modelApi: Api): string | undefined {
+  if (provider.id !== "platform-vertex" || modelApi !== "openai-completions") return undefined;
+  const url = brokerOrigin(providerBaseUrl);
+  url.pathname = `${trimTrailingSlashes(url.pathname)}/v1`;
+  return url.toString();
+}
+
+function runtimeModel(
+  model: CatalogModel,
+  provider: Provider,
+  declared: { api: Api; baseUrl: string },
+): RuntimeModel | null {
   if (!model.pricing || !model.contextTokens || !model.maxOutputTokens || !model.input || model.reasoning === undefined) return null;
+  const api = model.api ?? declared.api;
+  const baseUrl = modelBaseUrl(provider, declared.baseUrl, api);
   return { id: providerModelId(model, provider),
-    name: model.label, api, reasoning: model.reasoning, input: model.input,
+    name: model.label, api, ...(baseUrl ? { baseUrl } : {}), reasoning: model.reasoning, input: model.input,
     contextWindow: model.contextTokens, maxTokens: model.maxOutputTokens,
     cost: { input: model.pricing.inputPerMTok, output: model.pricing.outputPerMTok, cacheRead: model.pricing.cacheReadPerMTok, cacheWrite: model.pricing.cacheWritePerMTok } };
 }
@@ -110,7 +143,7 @@ export function createBrokerCatalog(fetchImpl: typeof fetch = fetch) {
       for (const provider of eligible(ctx)) {
         const found = await discover(ctx, provider, fetchImpl);
         if (!found) continue;
-        const models = found.models.flatMap(model => { const row = runtimeModel(model, provider, found.api); return row ? [row] : []; });
+        const models = found.models.flatMap(model => { const row = runtimeModel(model, provider, found); return row ? [row] : []; });
         providers[provider.id] = { ...ctx.config.models!.providers![provider.id], baseUrl: found.baseUrl, api: found.api, models };
       }
       return { providers };
@@ -123,7 +156,7 @@ export function createBrokerCatalog(fetchImpl: typeof fetch = fetch) {
         for (const model of found.models) rows.push({ kind: "text", provider: provider.id,
           model: providerModelId(model, provider),
           label: model.label, source: "live", configured: true,
-          warnings: ["Admission is checked for each inference request", ...(!runtimeModel(model, provider, found.api) ? ["Complete runtime metadata/pricing unavailable"] : [])] });
+          warnings: ["Admission is checked for each inference request", ...(!runtimeModel(model, provider, found) ? ["Complete runtime metadata/pricing unavailable"] : [])] });
       }
       return rows;
     },

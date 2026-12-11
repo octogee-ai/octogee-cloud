@@ -422,10 +422,24 @@ describe("model-readiness: vertex catalog upsert", () => {
     fs.rmSync(agentDir, { recursive: true, force: true });
   });
 
-  it("writes the Vertex rail as an anthropic-messages provider with bare Claude ids and no credential", () => {
+  it("writes the Vertex rail with anthropic-messages Claude models and per-model openai-completions Gemini routes", () => {
     const input = vertexCatalogInputForBaseUrl("http://llm-broker.octogee.svc.cluster.local:3010");
     expect(input.models.map((m) => m.model)).toEqual([
-      "claude-fable-5-1", "claude-opus-5", "claude-sonnet-5", "claude-opus-4-8", "claude-sonnet-4-6", "claude-haiku-4-5",
+      "claude-fable-5-1",
+      "claude-opus-5",
+      "claude-sonnet-5",
+      "claude-opus-4-8",
+      "claude-sonnet-4-6",
+      "claude-haiku-4-5",
+      "gemini-3.1-flash-lite",
+      "gemini-3.5-flash-lite",
+      "gemini-3-flash-preview",
+      "gemini-3.8-flash",
+      "gemini-3.5-flash",
+      "gemini-3.1-pro-preview",
+      "gemini-4-hydrogen",
+      "gemini-4-neon",
+      "gemini-4-carbon",
     ]);
     expect(upsertVertexBrokerCatalog(agentDir, input)).toBe(true);
     expect(upsertVertexBrokerCatalog(agentDir, input)).toBe(false);
@@ -435,6 +449,16 @@ describe("model-readiness: vertex catalog upsert", () => {
     expect(provider.baseUrl).toBe("http://llm-broker.octogee.svc.cluster.local:3010");
     expect(provider).not.toHaveProperty("apiKey");
     expect(provider.models[0]).toMatchObject({ id: "claude-fable-5-1", contextWindow: 1_000_000, input: ["text", "image"] });
+    expect(provider.models[0]).not.toHaveProperty("api");
+    expect(provider.models.find((m: { id: string }) => m.id === "gemini-3.1-flash-lite")).toMatchObject({
+      id: "gemini-3.1-flash-lite",
+      api: "openai-completions",
+      baseUrl: "http://llm-broker.octogee.svc.cluster.local:3010/v1",
+      contextWindow: 1_048_576,
+      maxTokens: 65_536,
+      input: ["text", "image"],
+      reasoning: true,
+    });
     expect(fs.existsSync(path.join(agentDir, ".platform-vertex-managed"))).toBe(true);
   });
 

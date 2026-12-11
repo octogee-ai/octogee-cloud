@@ -1,5 +1,9 @@
 import { GoogleAuth } from "google-auth-library";
-import { modelCatalogEntryFor } from "@octogee/shared/types/model-catalog";
+import {
+  modelCatalogEntryFor,
+  modelCatalogForProvider,
+  type ModelCatalogApi,
+} from "@octogee/shared/types/model-catalog";
 
 import type { AnthropicCacheWriteTtl, AnthropicTokenUsage } from "@octogee/core/model-broker/usage";
 
@@ -131,8 +135,22 @@ export function vertexProviderConfigFromEnv(
   };
 }
 
-export function resolveVertexModel(model: string): string | null {
-  return modelCatalogEntryFor("vertex", model)?.upstreamId ?? null;
+export function resolveVertexModel(model: string, api?: ModelCatalogApi): string | null {
+  const entry = modelCatalogEntryFor("vertex", model);
+  if (!entry?.upstreamId) return null;
+  if (api !== undefined && (entry.api ?? "anthropic-messages") !== api) return null;
+  return entry.upstreamId;
+}
+
+function vertexBaseUrl(
+  config: Pick<VertexProviderConfig, "location" | "baseUrl">,
+): string {
+  const host = config.location === "global"
+    ? "https://aiplatform.googleapis.com"
+    : `https://${config.location}-aiplatform.googleapis.com`;
+  let base = config.baseUrl ?? host;
+  while (base.endsWith("/")) base = base.slice(0, -1);
+  return base;
 }
 
 export function vertexUpstreamUrl(
@@ -140,13 +158,28 @@ export function vertexUpstreamUrl(
   model: string,
   stream: boolean,
 ): string {
-  const host = config.location === "global"
-    ? "https://aiplatform.googleapis.com"
-    : `https://${config.location}-aiplatform.googleapis.com`;
-  let base = config.baseUrl ?? host;
-  while (base.endsWith("/")) base = base.slice(0, -1);
   const verb = stream ? "streamRawPredict" : "rawPredict";
-  return `${base}/v1/projects/${config.projectId}/locations/${config.location}/publishers/anthropic/models/${model}:${verb}`;
+  return `${vertexBaseUrl(config)}/v1/projects/${config.projectId}/locations/${config.location}/publishers/anthropic/models/${model}:${verb}`;
+}
+
+export function vertexOpenAiUpstreamUrl(
+  config: Pick<VertexProviderConfig, "projectId" | "location" | "baseUrl">,
+): string {
+  return `${vertexBaseUrl(config)}/v1/projects/${config.projectId}/locations/${config.location}/endpoints/openapi/chat/completions`;
+}
+
+export function vertexModelsList(prices: VertexModelPriceTable) {
+  return {
+    object: "list" as const,
+    data: modelCatalogForProvider("vertex")
+      .filter((entry) => Boolean(entry.upstreamId && prices[entry.upstreamId]))
+      .map((entry) => ({
+        id: entry.id.replace(/^vertex\//, ""),
+        object: "model" as const,
+        created: 0,
+        owned_by: entry.api === "openai-completions" ? "google" : "anthropic",
+      })),
+  };
 }
 
 export interface TranslatedVertexRequest {
@@ -155,14 +188,14 @@ export interface TranslatedVertexRequest {
   body: Buffer;
 }
 
-export function translateVertexMessagesRequest(input: {
-  body: unknown;
-  betaHeader: string | undefined;
-}): TranslatedVertexRequest {
-  if (!Buffer.isBuffer(input.body)) throw new VertexRequestError("vertex request body must be JSON");
+function parseVertexRequestObject(body: unknown): {
+  record: Record<string, unknown>;
+  requestedModel: string;
+} {
+  if (!Buffer.isBuffer(body)) throw new VertexRequestError("vertex request body must be JSON");
   let parsed: unknown;
   try {
-    parsed = JSON.parse(input.body.toString("utf8"));
+    parsed = JSON.parse(body.toString("utf8"));
   } catch {
     throw new VertexRequestError("vertex request body must be JSON");
   }
@@ -172,8 +205,16 @@ export function translateVertexMessagesRequest(input: {
   if (typeof requested !== "string" || !requested) {
     throw new VertexRequestError("vertex request needs a model");
   }
-  const model = resolveVertexModel(requested);
-  if (!model) throw new VertexRequestError(`vertex does not serve model ${requested}`);
+  return { record, requestedModel: requested };
+}
+
+export function translateVertexMessagesRequest(input: {
+  body: unknown;
+  betaHeader: string | undefined;
+}): TranslatedVertexRequest {
+  const { record, requestedModel } = parseVertexRequestObject(input.body);
+  const model = resolveVertexModel(requestedModel, "anthropic-messages");
+  if (!model) throw new VertexRequestError(`vertex does not serve model ${requestedModel}`);
   const { model: _model, ...rest } = record;
   const betas = (input.betaHeader ?? "")
     .split(",")
@@ -187,6 +228,28 @@ export function translateVertexMessagesRequest(input: {
   return {
     model,
     stream: record.stream === true,
+    body: Buffer.from(JSON.stringify(body), "utf8"),
+  };
+}
+
+export function translateVertexChatCompletionsRequest(input: {
+  body: unknown;
+}): TranslatedVertexRequest {
+  const { record, requestedModel } = parseVertexRequestObject(input.body);
+  const model = resolveVertexModel(requestedModel, "openai-completions");
+  if (!model) throw new VertexRequestError(`vertex does not serve model ${requestedModel}`);
+  const stream = record.stream === true;
+  const streamOptions = objectRecord(record.stream_options);
+  const body = {
+    ...record,
+    model,
+    ...(stream
+      ? { stream_options: { ...(streamOptions ?? {}), include_usage: true } }
+      : {}),
+  };
+  return {
+    model,
+    stream,
     body: Buffer.from(JSON.stringify(body), "utf8"),
   };
 }

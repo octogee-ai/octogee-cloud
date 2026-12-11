@@ -7,6 +7,7 @@ export const MODEL_REASONING_EFFORTS = ["high", "xhigh"] as const;
 export type ModelReasoningEffort = (typeof MODEL_REASONING_EFFORTS)[number];
 
 export type ModelCatalogSource = "openclaw-release" | "openrouter" | "openai" | "vertex" | "meta";
+export type ModelCatalogApi = "anthropic-messages" | "openai-completions" | "openai-responses";
 export const MODEL_INPUT_MODALITIES = ["text", "image"] as const;
 export type ModelInputModality = (typeof MODEL_INPUT_MODALITIES)[number];
 
@@ -22,6 +23,7 @@ export interface ModelCatalogEntry {
   id: string;
   label: string;
   source: ModelCatalogSource;
+  api?: ModelCatalogApi;
   aliases?: readonly string[];
   upstreamId?: string;
   contextTokens?: number;
@@ -174,11 +176,91 @@ export const MODEL_CATALOG: readonly ModelCatalogEntry[] = [
     : entry),
 ];
 
-export const VERTEX_MODEL_CATALOG: readonly ModelCatalogEntry[] = CLAUDE_MODELS.map(
-  ({ vertexId, id, ...rest }): ModelCatalogEntry => ({
-    ...rest, provider: "vertex", id: `vertex/${id}`, source: "vertex", aliases: [id], upstreamId: vertexId,
-  }),
-);
+const VERTEX_GEMINI_MODELS: readonly {
+  id: string;
+  label: string;
+  pricing: ModelTokenPricing;
+  pricingOverrides?: ModelCatalogEntry["pricingOverrides"];
+}[] = [
+  {
+    id: "gemini-3.1-flash-lite",
+    label: "Gemini 3.1 Flash Lite",
+    pricing: { inputPerMTok: 0.25, outputPerMTok: 1.5, cacheReadPerMTok: 0.025, cacheWritePerMTok: 0 },
+  },
+  {
+    id: "gemini-3.5-flash-lite",
+    label: "Gemini 3.5 Flash Lite",
+    pricing: { inputPerMTok: 0.3, outputPerMTok: 2.5, cacheReadPerMTok: 0.03, cacheWritePerMTok: 0 },
+  },
+  {
+    id: "gemini-3-flash-preview",
+    label: "Gemini 3 Flash Preview",
+    pricing: { inputPerMTok: 0.5, outputPerMTok: 3, cacheReadPerMTok: 0.05, cacheWritePerMTok: 0 },
+  },
+  {
+    id: "gemini-3.8-flash",
+    label: "Gemini 3.8 Flash",
+    pricing: { inputPerMTok: 1.5, outputPerMTok: 7.5, cacheReadPerMTok: 0.15, cacheWritePerMTok: 0 },
+  },
+  {
+    id: "gemini-3.5-flash",
+    label: "Gemini 3.5 Flash",
+    pricing: { inputPerMTok: 1.5, outputPerMTok: 9, cacheReadPerMTok: 0.15, cacheWritePerMTok: 0 },
+  },
+  {
+    id: "gemini-3.1-pro-preview",
+    label: "Gemini 3.1 Pro Preview",
+    pricing: { inputPerMTok: 2, outputPerMTok: 12, cacheReadPerMTok: 0.2, cacheWritePerMTok: 0 },
+    pricingOverrides: [{ aboveInputTokens: 200_000, inputPerMTok: 4, outputPerMTok: 18, cacheReadPerMTok: 0.4, cacheWritePerMTok: 0 }],
+  },
+  {
+    id: "gemini-4-hydrogen",
+    label: "Gemini 4 Hydrogen",
+    pricing: { inputPerMTok: 1.5, outputPerMTok: 7.5, cacheReadPerMTok: 0.075, cacheWritePerMTok: 0 },
+  },
+  {
+    id: "gemini-4-neon",
+    label: "Gemini 4 Neon",
+    pricing: { inputPerMTok: 3, outputPerMTok: 15, cacheReadPerMTok: 0.15, cacheWritePerMTok: 0 },
+  },
+  {
+    id: "gemini-4-carbon",
+    label: "Gemini 4 Carbon",
+    pricing: { inputPerMTok: 4, outputPerMTok: 20, cacheReadPerMTok: 0.2, cacheWritePerMTok: 0 },
+  },
+];
+
+export const VERTEX_MODEL_CATALOG: readonly ModelCatalogEntry[] = [
+  ...CLAUDE_MODELS.map(
+    ({ vertexId, id, ...rest }): ModelCatalogEntry => ({
+      ...rest,
+      provider: "vertex",
+      id: `vertex/${id}`,
+      source: "vertex",
+      api: "anthropic-messages",
+      aliases: [id],
+      upstreamId: vertexId,
+    }),
+  ),
+  ...VERTEX_GEMINI_MODELS.map(
+    ({ id, label, pricing, pricingOverrides }): ModelCatalogEntry => ({
+      provider: "vertex",
+      id: `vertex/${id}`,
+      label,
+      source: "vertex",
+      api: "openai-completions",
+      aliases: [id],
+      upstreamId: `google/${id}`,
+      contextTokens: 1_048_576,
+      maxOutputTokens: 65_536,
+      input: ["text", "image"],
+      reasoning: true,
+      reasoningEfforts: ["high"],
+      pricing,
+      ...(pricingOverrides ? { pricingOverrides } : {}),
+    }),
+  ),
+];
 
 const BROKER_MODEL_CATALOG: readonly ModelCatalogEntry[] = [...MODEL_CATALOG, ...VERTEX_MODEL_CATALOG];
 

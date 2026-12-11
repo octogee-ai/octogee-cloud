@@ -338,6 +338,10 @@ export function estimateModelBrokerCost(
   cacheWriteTtl: AnthropicCacheWriteTtl = "5m",
 ): ModelBrokerUsageCost {
   if (provider === "anthropic" || provider === "vertex") {
+    if (provider === "vertex") {
+      const catalogCost = estimateCatalogCost("vertex", model, usage, cacheWriteTtl);
+      if (catalogCost) return catalogCost;
+    }
     return estimateAnthropicCost(model, usage, cacheWriteTtl);
   }
   if (provider === "brave" || provider === "tavily") {
@@ -375,13 +379,13 @@ export function estimateModelBrokerCost(
   };
 }
 
-function canonicalCatalogModel(provider: "openai" | "openrouter" | "meta", model: string): string {
+function canonicalCatalogModel(provider: "openai" | "openrouter" | "meta" | "vertex", model: string): string {
   if (provider === "openai") return model.replace(OPENAI_SNAPSHOT_SUFFIX, "");
   return model.startsWith("z-ai/glm-5.2-") ? "z-ai/glm-5.2" : model;
 }
 
 function estimateCatalogCost(
-  provider: "openai" | "openrouter" | "meta",
+  provider: "openai" | "openrouter" | "meta" | "vertex",
   model: string,
   usage: AnthropicTokenUsage,
   cacheWriteTtl: AnthropicCacheWriteTtl,
@@ -399,7 +403,9 @@ function estimateCatalogCost(
   const cacheWrite = usd(usage.cacheCreationInputTokens, prices.cacheWritePerMTok);
   return {
     input, output, cacheRead, cacheWrite, total: input + output + cacheRead + cacheWrite,
-    pricingModel: `${provider}:${canonicalModel}`, cacheWriteTtl, source: "estimated",
+    pricingModel: `${provider}:${provider === "vertex" ? (entry.upstreamId ?? canonicalModel) : canonicalModel}`,
+    cacheWriteTtl,
+    source: "estimated",
   };
 }
 

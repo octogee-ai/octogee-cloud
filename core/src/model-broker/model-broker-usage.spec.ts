@@ -332,6 +332,39 @@ describe("reported upstream cost", () => {
     expect(breakdown.output / breakdown.input).toBeCloseTo(5, 8);
   });
 
+  it("estimates Vertex first-party Gemini cost and long-context pricing from the shared catalog", () => {
+    const flash = estimateModelBrokerCost("vertex", "gemini-3.1-flash-lite", {
+      inputTokens: 1_000_000,
+      outputTokens: 1_000_000,
+      cacheCreationInputTokens: 0,
+      cacheReadInputTokens: 1_000_000,
+    });
+    expect(flash).toMatchObject({
+      input: 0.25,
+      output: 1.5,
+      cacheRead: 0.025,
+      cacheWrite: 0,
+      total: 1.775,
+      pricingModel: "vertex:google/gemini-3.1-flash-lite",
+      source: "estimated",
+    });
+
+    const proLong = estimateModelBrokerCost("vertex", "google/gemini-3.1-pro-preview", {
+      inputTokens: 250_000,
+      outputTokens: 100_000,
+      cacheCreationInputTokens: 0,
+      cacheReadInputTokens: 50_000,
+    });
+    expect(proLong).toMatchObject({
+      input: 1,
+      output: 1.8,
+      cacheWrite: 0,
+      pricingModel: "vertex:google/gemini-3.1-pro-preview",
+    });
+    expect(proLong.cacheRead).toBeCloseTo(0.02, 8);
+    expect(proLong.total).toBeCloseTo(2.82, 8);
+  });
+
   it("scales the cost breakdown so it still sums to the reported total", async () => {
     const store = new InMemoryModelBrokerUsageStore();
     await store.recordUsage({

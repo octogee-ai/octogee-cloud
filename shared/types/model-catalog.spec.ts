@@ -133,8 +133,10 @@ describe("MODEL_CATALOG", () => {
   });
 
   describe("Vertex rail", () => {
-    it("maps every Claude catalog model to the id Vertex serves, with the direct-rail alias", () => {
-      expect(VERTEX_MODEL_CATALOG.map((e) => [e.id, e.upstreamId])).toEqual([
+    it("maps Claude and first-party Gemini models to the ids Vertex serves with protocol metadata", () => {
+      const anthropicEntries = VERTEX_MODEL_CATALOG.filter((e) => e.api === "anthropic-messages");
+      const geminiEntries = VERTEX_MODEL_CATALOG.filter((e) => e.api === "openai-completions");
+      expect(anthropicEntries.map((e) => [e.id, e.upstreamId])).toEqual([
         ["vertex/claude-fable-5-1", "claude-fable-5-1"],
         ["vertex/claude-opus-5", "claude-opus-5"],
         ["vertex/claude-sonnet-5", "claude-sonnet-5"],
@@ -142,13 +144,38 @@ describe("MODEL_CATALOG", () => {
         ["vertex/claude-sonnet-4-6", "claude-sonnet-4-6"],
         ["vertex/claude-haiku-4-5", "claude-haiku-4-5@20251001"],
       ]);
-      for (const entry of VERTEX_MODEL_CATALOG) {
+      for (const entry of anthropicEntries) {
         expect(entry.provider).toBe("vertex");
         expect(entry.source).toBe("vertex");
         const direct = modelCatalogEntryFor("anthropic", entry.id.replace(/^vertex\//, "anthropic/"));
         expect(direct?.label).toBe(entry.label);
         expect(entry.aliases).toContain(entry.id.replace(/^vertex\//, ""));
       }
+      expect(geminiEntries.map((e) => [e.id, e.upstreamId])).toEqual([
+        ["vertex/gemini-3.1-flash-lite", "google/gemini-3.1-flash-lite"],
+        ["vertex/gemini-3.5-flash-lite", "google/gemini-3.5-flash-lite"],
+        ["vertex/gemini-3-flash-preview", "google/gemini-3-flash-preview"],
+        ["vertex/gemini-3.8-flash", "google/gemini-3.8-flash"],
+        ["vertex/gemini-3.5-flash", "google/gemini-3.5-flash"],
+        ["vertex/gemini-3.1-pro-preview", "google/gemini-3.1-pro-preview"],
+        ["vertex/gemini-4-hydrogen", "google/gemini-4-hydrogen"],
+        ["vertex/gemini-4-neon", "google/gemini-4-neon"],
+        ["vertex/gemini-4-carbon", "google/gemini-4-carbon"],
+      ]);
+      for (const entry of geminiEntries) {
+        expect(entry.provider).toBe("vertex");
+        expect(entry.source).toBe("vertex");
+        expect(entry.contextTokens).toBe(1_048_576);
+        expect(entry.maxOutputTokens).toBe(65_536);
+        expect(entry.input).toEqual(["text", "image"]);
+        expect(entry.reasoning).toBe(true);
+        expect(entry.pricing?.inputPerMTok).toBeGreaterThan(0);
+        expect(entry.pricing?.outputPerMTok).toBeGreaterThan(0);
+        expect(entry.aliases).toContain(entry.id.replace(/^vertex\//, ""));
+      }
+      expect(modelCatalogEntryFor("vertex", "vertex/gemini-3.1-pro-preview")?.pricingOverrides).toEqual([
+        { aboveInputTokens: 200_000, inputPerMTok: 4, outputPerMTok: 18, cacheReadPerMTok: 0.4, cacheWritePerMTok: 0 },
+      ]);
     });
 
     it("resolves Vertex entries by catalog id, bare alias, or upstream id", () => {
@@ -158,6 +185,13 @@ describe("MODEL_CATALOG", () => {
       expect(modelCatalogEntryFor("vertex", "claude-haiku-4-5")?.id).toBe("vertex/claude-haiku-4-5");
       expect(modelCatalogEntryFor("vertex", "claude-haiku-4-5@20251001")?.id).toBe(
         "vertex/claude-haiku-4-5",
+      );
+      expect(modelCatalogEntryFor("vertex", "vertex/gemini-3.1-flash-lite")?.upstreamId).toBe(
+        "google/gemini-3.1-flash-lite",
+      );
+      expect(modelCatalogEntryFor("vertex", "gemini-3.1-flash-lite")?.id).toBe("vertex/gemini-3.1-flash-lite");
+      expect(modelCatalogEntryFor("vertex", "google/gemini-3.1-flash-lite")?.id).toBe(
+        "vertex/gemini-3.1-flash-lite",
       );
       expect(modelCatalogEntryFor("anthropic", "claude-haiku-4-5@20251001")).toBeNull();
       expect(modelCatalogForProvider("vertex")).toEqual(VERTEX_MODEL_CATALOG);

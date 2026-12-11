@@ -112,4 +112,26 @@ describe("the LLM broker on a platform-only install", () => {
     expect(env(stringSas, "LLM_BROKER_CONTROL_ALLOWED_SAS"))
       .toEqual({ name: "LLM_BROKER_CONTROL_ALLOWED_SAS", value: "octogee-api,custom-control-sa" });
   });
+
+  it("renders Vertex Gemini house model and Google Gemini price entries", () => {
+    const container = brokerContainer();
+    expect(env(container, "LLM_BROKER_VERTEX_GEMINI_HOUSE_MODEL"))
+      .toEqual({ name: "LLM_BROKER_VERTEX_GEMINI_HOUSE_MODEL", value: "gemini-3.1-flash-lite" });
+    const prices = JSON.parse(env(container, "PLATFORM_VERTEX_MODEL_PRICES")?.value ?? "{}");
+    expect(prices["google/gemini-3.1-flash-lite"]).toEqual({
+      inputPerMTok: 0.25,
+      outputPerMTok: 1.5,
+      cacheReadPerMTok: 0.025,
+      cacheWrite5mPerMTok: 0,
+      cacheWrite1hPerMTok: 0,
+    });
+    expect(prices["google/gemini-3.1-pro-preview"].longContext).toEqual({
+      aboveInputTokens: 200000,
+      inputPerMTok: 4,
+      outputPerMTok: 18,
+      cacheReadPerMTok: 0.4,
+      cacheWrite5mPerMTok: 0,
+      cacheWrite1hPerMTok: 0,
+    });
+  });
 });
