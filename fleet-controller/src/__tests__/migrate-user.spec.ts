@@ -5157,7 +5157,7 @@ describe("live handoff runtime identity", () => {
     expect(h.deps.commitCutover).not.toHaveBeenCalled();
   });
 
-  it.each(["unknown", "unavailable", "budget-exceeded"] as const)("does not take custody when the installed Shared runtime proof is %s", async comparison => {
+  it.each(["unavailable", "unknown"] as const)("keeps automatic Shared placement pending on comparator %s without taking custody or triggering durable rebuild", async comparison => {
     const h = mkDeps({ sourceGatewayId: "shared-blue" });
     const automaticSharedRebuild = vi.fn(async () => ({ success: true, steps: [] }));
     h.deps.compareInstalledOpenClaw = vi.fn(async () => comparison);
@@ -5171,10 +5171,148 @@ describe("live handoff runtime identity", () => {
     const op = mkOp({ origin: "automatic", input: { uid: "uid-alice", userSlug: "alice",
       fromGatewayId: "shared-blue", toGatewayId: "shared-green", source: "continuous-placement-policy" } });
     await expect(createMigrateUserHandler({ ...h.deps, automaticSharedRebuild })(op, h.ctx)).resolves.toMatchObject({
-      success: false, output: { gatewayCompatibilityPending: true },
+      success: false,
+      error: "gateway compatibility pending: status 503: Shared runtime comparison is unavailable",
+      output: { gatewayCompatibilityPending: true },
     });
     expect(automaticSharedRebuild).not.toHaveBeenCalled();
     expect(h.client.quiesce).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { label: "missing comparator", configureComparator: false, observedImageReference: true, sourceSha: "c".repeat(40) },
+    { label: "missing observedImageReference", configureComparator: true, observedImageReference: false, sourceSha: "c".repeat(40) },
+    { label: "invalid openclawSourceSha", configureComparator: true, observedImageReference: true, sourceSha: "not-a-sha" },
+  ])("keeps automatic Shared placement pending on $label instead of selecting durable rebuild", async scenario => {
+    const h = mkDeps({ sourceGatewayId: "shared-blue" });
+    const automaticSharedRebuild = vi.fn(async () => ({ success: true, steps: [] }));
+    if (scenario.configureComparator) h.deps.compareInstalledOpenClaw = vi.fn(async () => "unknown" as const);
+    vi.mocked(h.deps.resolveSourcePlacement).mockResolvedValue({ release: 1, epoch: 4, assignmentMode: "assigned", gatewayClass: "shared" });
+    vi.mocked(h.deps.resolveTargetPlacement).mockResolvedValue({ ok: true, release: 2, gatewayClass: "shared" });
+    vi.mocked(h.deps.readOpenClawBuild).mockImplementation(async (id, release) => {
+      const digest = `sha256:${(id === "shared-blue" ? "a" : "b").repeat(64)}`;
+      return {
+        ...verifiedBuild(release, id === "shared-blue" ? scenario.sourceSha : "c".repeat(40), digest),
+        observedSharedPod: { uid: id, name: id },
+        ...(scenario.observedImageReference ? { observedImageReference: `central/gateway@${digest}` } : {}),
+      };
+    });
+    const op = mkOp({ origin: "automatic", input: { uid: "uid-alice", userSlug: "alice",
+      fromGatewayId: "shared-blue", toGatewayId: "shared-green", source: "continuous-placement-policy" } });
+    await expect(createMigrateUserHandler({ ...h.deps, automaticSharedRebuild })(op, h.ctx)).resolves.toMatchObject({
+      success: false,
+      error: "gateway compatibility pending: status 503: Shared runtime comparison is unavailable",
+      output: { gatewayCompatibilityPending: true },
+    });
+    expect(automaticSharedRebuild).not.toHaveBeenCalled();
+    expect(h.client.quiesce).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { label: "budget-exceeded without paired comparator", comparison: "budget-exceeded" as const, paired: undefined },
+    { label: "budget-exceeded with unapproved paired comparator", comparison: "budget-exceeded" as const, paired: "unknown" as const },
+    { label: "different installed runtime or launch identity", comparison: "different" as const, paired: undefined },
+  ])("routes automatic Shared placement to durable rebuild on $label", async scenario => {
+    const h = mkDeps({ sourceGatewayId: "shared-blue" });
+    const automaticSharedRebuild = vi.fn(async () => ({ success: true, rolledBack: false, steps: [] }));
+    h.deps.compareInstalledOpenClaw = vi.fn(async () => scenario.comparison);
+    if (scenario.paired !== undefined) h.deps.comparePairedSharedRuntime = vi.fn(async () => scenario.paired);
+    vi.mocked(h.deps.resolveSourcePlacement).mockResolvedValue({ release: 1, epoch: 4, assignmentMode: "assigned", gatewayClass: "shared" });
+    vi.mocked(h.deps.resolveTargetPlacement).mockResolvedValue({ ok: true, release: 2, gatewayClass: "shared" });
+    const builds = new Map<string, ReturnType<typeof verifiedBuild> & { observedSharedPod: { uid: string; name: string }; observedImageReference: string }>();
+    for (const [id, release, hex] of [["shared-blue", 1, "a"], ["shared-green", 2, "b"]] as const) {
+      const digest = `sha256:${hex.repeat(64)}`;
+      builds.set(id, {
+        ...verifiedBuild(release, "c".repeat(40), digest),
+        observedSharedPod: { uid: id, name: id },
+        observedImageReference: `central/gateway@${digest}`,
+      });
+    }
+    vi.mocked(h.deps.readOpenClawBuild).mockImplementation(async id => builds.get(id) ?? null);
+    const op = mkOp({ origin: "automatic", input: { uid: "uid-alice", userSlug: "alice",
+      fromGatewayId: "shared-blue", toGatewayId: "shared-green", source: "continuous-placement-policy" } });
+    await expect(createMigrateUserHandler({ ...h.deps, automaticSharedRebuild })(op, h.ctx)).resolves.toMatchObject({ success: true });
+    expect(automaticSharedRebuild).toHaveBeenCalledWith(expect.objectContaining({
+      operation: op, sourceAssignmentEpoch: 4,
+      sourceBuild: builds.get("shared-blue"), targetBuild: builds.get("shared-green"),
+    }), h.ctx);
+    if (scenario.paired !== undefined) {
+      expect(h.deps.comparePairedSharedRuntime).toHaveBeenCalledWith(expect.objectContaining({
+        fromGatewayId: "shared-blue", toGatewayId: "shared-green",
+      }));
+    }
+    expect(h.client.quiesce).not.toHaveBeenCalled();
+    expect(h.client.transferState).not.toHaveBeenCalled();
+    expect(h.deps.commitCutover).not.toHaveBeenCalled();
+  });
+
+  it("keeps automatic Shared live handoff when paired recovery proves same after budget-exceeded", async () => {
+    const h = mkDeps({ sourceGatewayId: "shared-blue" });
+    const automaticSharedRebuild = vi.fn(async () => ({ success: true, steps: [] }));
+    h.deps.compareInstalledOpenClaw = vi.fn(async () => "budget-exceeded" as const);
+    h.deps.comparePairedSharedRuntime = vi.fn(async () => "same" as const);
+    h.deps.readSharedOpenClawLaunch = vi.fn(async () => "equal-launch");
+    vi.mocked(h.deps.resolveSourcePlacement).mockResolvedValue({ release: 1, epoch: 4, assignmentMode: "assigned", gatewayClass: "shared" });
+    vi.mocked(h.deps.resolveTargetPlacement).mockResolvedValue({ ok: true, release: 2, gatewayClass: "shared" });
+    vi.mocked(h.deps.readOpenClawBuild).mockImplementation(async (id, release) => {
+      const digest = `sha256:${(id === "shared-blue" ? "a" : "b").repeat(64)}`;
+      return { ...verifiedBuild(release, "c".repeat(40), digest),
+        observedSharedPod: { uid: id, name: id }, observedImageReference: `central/gateway@${digest}`,
+        observedSharedContainerId: `runtime-${id}` };
+    });
+    const op = mkOp({ origin: "automatic", input: { uid: "uid-alice", userSlug: "alice",
+      fromGatewayId: "shared-blue", toGatewayId: "shared-green", source: "continuous-placement-policy" } });
+    await expect(createMigrateUserHandler({ ...h.deps, automaticSharedRebuild })(op, h.ctx)).resolves.toMatchObject({ success: true });
+    expect(h.deps.comparePairedSharedRuntime).toHaveBeenCalledWith(expect.objectContaining({
+      fromGatewayId: "shared-blue", toGatewayId: "shared-green",
+    }));
+    expect(automaticSharedRebuild).not.toHaveBeenCalled();
+    expect(h.client.quiesce).toHaveBeenCalled();
+    expect(h.deps.commitCutover).toHaveBeenCalledOnce();
+  });
+
+  it("retries automatic Shared placement when paired recovery measurement is unavailable after budget-exceeded", async () => {
+    const h = mkDeps({ sourceGatewayId: "shared-blue" });
+    const automaticSharedRebuild = vi.fn(async () => ({ success: true, steps: [] }));
+    h.deps.compareInstalledOpenClaw = vi.fn(async () => "budget-exceeded" as const);
+    h.deps.comparePairedSharedRuntime = vi.fn(async () => "unavailable" as const);
+    vi.mocked(h.deps.resolveSourcePlacement).mockResolvedValue({ release: 1, epoch: 4, assignmentMode: "assigned", gatewayClass: "shared" });
+    vi.mocked(h.deps.resolveTargetPlacement).mockResolvedValue({ ok: true, release: 2, gatewayClass: "shared" });
+    vi.mocked(h.deps.readOpenClawBuild).mockImplementation(async (id, release) => {
+      const digest = `sha256:${(id === "shared-blue" ? "a" : "b").repeat(64)}`;
+      return { ...verifiedBuild(release, "c".repeat(40), digest),
+        observedSharedPod: { uid: id, name: id }, observedImageReference: `central/gateway@${digest}` };
+    });
+    const op = mkOp({ origin: "automatic", input: { uid: "uid-alice", userSlug: "alice",
+      fromGatewayId: "shared-blue", toGatewayId: "shared-green", source: "continuous-placement-policy" } });
+    await expect(createMigrateUserHandler({ ...h.deps, automaticSharedRebuild })(op, h.ctx)).resolves.toMatchObject({
+      success: false,
+      error: "gateway compatibility pending: status 503: Shared runtime comparison is unavailable",
+      output: { gatewayCompatibilityPending: true },
+    });
+    expect(automaticSharedRebuild).not.toHaveBeenCalled();
+    expect(h.client.quiesce).not.toHaveBeenCalled();
+  });
+
+  it.each(["budget-exceeded", "different", "unknown"] as const)("strictly refuses manual live handoff when installed runtime comparison returns %s", async comparison => {
+    const h = mkDeps({ sourceGatewayId: "shared-blue" });
+    h.deps.compareInstalledOpenClaw = vi.fn(async () => comparison);
+    h.deps.readSharedOpenClawLaunch = vi.fn(async () => "equal-launch");
+    vi.mocked(h.deps.resolveSourcePlacement).mockResolvedValue({ release: 1, epoch: 4, assignmentMode: "assigned", gatewayClass: "shared" });
+    vi.mocked(h.deps.resolveTargetPlacement).mockResolvedValue({ ok: true, release: 2, gatewayClass: "shared" });
+    vi.mocked(h.deps.readOpenClawBuild).mockImplementation(async (id, release) => {
+      const digest = `sha256:${(id === "shared-blue" ? "a" : "b").repeat(64)}`;
+      return { ...verifiedBuild(release, "c".repeat(40), digest),
+        observedSharedPod: { uid: id, name: id }, observedImageReference: `central/gateway@${digest}` };
+    });
+    const op = mkOp({ origin: "operator", input: { uid: "uid-alice", userSlug: "alice",
+      fromGatewayId: "shared-blue", toGatewayId: "shared-green" } });
+    await expect(createMigrateUserHandler(h.deps)(op, h.ctx)).resolves.toMatchObject({
+      success: false,
+      error: expect.stringContaining("same verified OpenClaw build"),
+    });
+    expect(h.client.quiesce).not.toHaveBeenCalled();
+    expect(h.deps.commitCutover).not.toHaveBeenCalled();
   });
 
   it("resumes an armed Shared move without looking up a new source", async () => {

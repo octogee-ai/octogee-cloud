@@ -2231,7 +2231,8 @@ async function compareSharedPlacementBuilds(
   const comparison = await compareVerifiedOpenClawBuilds(source, target, deps.compareInstalledOpenClaw);
   if (comparison !== "budget-exceeded") return comparison;
   if (targets.fromGatewayClass !== "shared" || targets.toGatewayClass !== "shared" || !source || !target) return "unknown";
-  return await deps.comparePairedSharedRuntime?.({ fromGatewayId: targets.fromGatewayId, toGatewayId: targets.toGatewayId, source, target }) ?? "unknown";
+  const paired = await deps.comparePairedSharedRuntime?.({ fromGatewayId: targets.fromGatewayId, toGatewayId: targets.toGatewayId, source, target });
+  return paired === "same" || paired === "unavailable" ? paired : "budget-exceeded";
 }
 
 async function confirmMeasuredOpenClawPair(
@@ -2308,7 +2309,7 @@ async function selectAutomaticSharedRebuild(deps: MigrateUserDeps, operation: Op
   }
   const relation = await compareSharedPlacementBuilds(deps, targets, sourceBuild, targetBuild);
   if (relation === "same") return null;
-  if (relation !== "different") {
+  if (relation !== "different" && relation !== "budget-exceeded") {
     throw new GatewayCompatibilityPendingError("gateway compatibility pending: status 503: Shared runtime comparison is unavailable");
   }
   const [sourceAgain, targetAgain] = await readPair();

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { gzipSync } from "node:zlib";
+import { createGzip, gzipSync } from "node:zlib";
 import { pack, type Header } from "tar-stream";
 import { describe, expect, it, vi } from "vitest";
 import { createCentralOpenClawRuntimeComparison } from "./central-openclaw-runtime.js";
@@ -28,23 +28,61 @@ async function layer(entries: Entry[]) {
   return { tar, gzip: gzipSync(tar) };
 }
 
-async function registryFixture(options?: { changed?: Entry[]; environment?: string[]; tamper?: boolean; ancestorMode?: number; fixtureId?: string; platformIndex?: boolean; declaredTargetLayerSize?: number }) {
-  const base = await layer([{ path: plugin, contents: "bundled plugin" }]);
+async function oversizedExpandedLayer(byteCount: number) {
+  const archive = pack();
+  const gzip = createGzip();
+  const tarHash = createHash("sha256");
+  const gzipChunks: Buffer[] = [];
+  const done = new Promise<Buffer>((resolve, reject) => {
+    gzip.on("data", chunk => { gzipChunks.push(chunk as Buffer); });
+    gzip.on("end", () => resolve(Buffer.concat(gzipChunks)));
+    gzip.on("error", reject);
+  });
+  archive.on("data", chunk => {
+    tarHash.update(chunk as Buffer);
+    gzip.write(chunk);
+  });
+  archive.on("end", () => { gzip.end(); });
+  const entry = archive.entry({ name: plugin, size: byteCount });
+  const block = Buffer.alloc(1024 * 1024);
+  for (let remaining = byteCount; remaining > 0;) {
+    const slice = remaining >= block.length ? block : block.subarray(0, remaining);
+    if (!entry.write(slice)) await new Promise<void>(resolve => entry.once("drain", resolve));
+    remaining -= slice.length;
+  }
+  entry.end(Buffer.alloc(0));
+  archive.finalize();
+  const gzipped = await done;
+  return { diffId: `sha256:${tarHash.digest("hex")}`, gzip: gzipped };
+}
+
+async function registryFixture(options?: {
+  changed?: Entry[]; environment?: string[]; tamper?: boolean; ancestorMode?: number;
+  fixtureId?: string; platformIndex?: boolean; declaredTargetLayerSize?: number;
+  distinctBaseLayers?: boolean;
+  targetSuffix?: { diffId: string; gzip: Buffer };
+}) {
+  const sharedBase = await layer([{ path: plugin, contents: "bundled plugin" }]);
   const fetchable = new Map<string, Buffer>();
   const references: string[] = [];
   for (const side of ["source", "target"] as const) {
-    const suffix = await layer([
-      { path: "octogee/scripts/worker.js", contents: (options?.fixtureId ?? "") + side },
-      { path: "usr/local/lib", type: "directory", mode: side === "target" ? (options?.ancestorMode ?? 0o755) : 0o755 },
-      ...(side === "target" && options?.changed ? options.changed : [{ path: plugin, contents: "installed plugin" }]),
-    ]);
+    const base = options?.distinctBaseLayers && side === "target"
+      ? await layer([{ path: plugin, contents: "different base layer" }])
+      : sharedBase;
+    const suffix = side === "target" && options?.targetSuffix
+      ? options.targetSuffix
+      : await layer([
+        { path: "octogee/scripts/worker.js", contents: (options?.fixtureId ?? "") + side },
+        { path: "usr/local/lib", type: "directory", mode: side === "target" ? (options?.ancestorMode ?? 0o755) : 0o755 },
+        ...(side === "target" && options?.changed ? options.changed : [{ path: plugin, contents: "installed plugin" }]),
+      ]).then(built => ({ diffId: sha(built.tar), gzip: built.gzip }));
     const config = Buffer.from(JSON.stringify({
       os: "linux", architecture: "amd64",
       config: {
         Env: [`BUILD_SHA=${side}`, ...(side === "target" ? options?.environment ?? [] : [])],
         Entrypoint: ["/usr/local/bin/entrypoint.sh"],
       },
-      rootfs: { type: "layers", diff_ids: [sha(base.tar), sha(suffix.tar)] },
+      rootfs: { type: "layers", diff_ids: [sha(base.tar), suffix.diffId] },
     }));
     const singlePlatform = {
       schemaVersion: 2,
@@ -95,10 +133,18 @@ describe("CENTRAL OpenClaw runtime comparison", () => {
     { path: "usr/local/lib/node_modules/openclaw/.wh..wh..opq" },
     { path: "usr/local/lib", type: "symlink" as const, linkname: "/mutable" },
     { path: plugin, type: "link" as const, linkname: "/mutable/mattermost" },
-  ])("rejects unsupported runtime overlay %j before it can prove compatibility", async entry => {
+  ])("classifies unsupported runtime overlay %j as budget-exceeded so compatibility cannot be proven", async entry => {
     const { compare, log, references } = await registryFixture({ changed: [entry] });
-    expect(await compare(...references)).toBe("unknown");
+    expect(await compare(...references)).toBe("budget-exceeded");
     expect(log).toHaveBeenCalledOnce();
+  });
+
+  it("classifies image pairs with no shared layer prefix as budget-exceeded and caches the result", async () => {
+    const { compare, log, request, references } = await registryFixture({ distinctBaseLayers: true });
+    expect(await compare(...references)).toBe("budget-exceeded");
+    expect(await compare(...references)).toBe("budget-exceeded");
+    expect(request).toHaveBeenCalledTimes(4);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("lack a shared layer prefix"));
   });
 
   it("does not accept a changed traversal policy on a protected ancestor directory", async () => {
@@ -163,24 +209,44 @@ describe("CENTRAL OpenClaw runtime comparison", () => {
     expect(request).toHaveBeenCalledTimes(4);
   });
 
+  it("reports budget-exceeded and caches the result when an expanded layer exceeds its uncompressed byte budget", async () => {
+    const targetSuffix = await oversizedExpandedLayer(192 * 1024 * 1024 + 512);
+    const { compare, log, request, references } = await registryFixture({ targetSuffix });
+    expect(await compare(...references)).toBe("budget-exceeded");
+    expect(await compare(...references)).toBe("budget-exceeded");
+    expect(request).toHaveBeenCalledTimes(6);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("OCI layer exceeded its byte budget"));
+  });
+
+  it("reports budget-exceeded and caches the result when a layer exceeds the tracked runtime entry budget", async () => {
+    const changed = Array.from({ length: 30_001 }, (_, index) => ({
+      path: `usr/local/lib/node_modules/openclaw/dist/f-${index}.js`,
+    }));
+    const { compare, log, request, references } = await registryFixture({ changed });
+    expect(await compare(...references)).toBe("budget-exceeded");
+    expect(await compare(...references)).toBe("budget-exceeded");
+    expect(request).toHaveBeenCalledTimes(6);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("OCI runtime has too many changed files"));
+  });
+
   it("rejects a compressed layer that exceeds the declared transfer size", async () => {
     const { compare, log, references } = await registryFixture({ declaredTargetLayerSize: 1 });
     expect(await compare(...references)).toBe("unknown");
     expect(log).toHaveBeenCalledWith(expect.stringContaining("exceeds the compressed descriptor size"));
   });
 
-  it("rejects runtime search path changes and registry content mismatches", async () => {
+  it("classifies runtime search path changes as different and keeps registry content mismatches unknown", async () => {
     const env = await registryFixture({ environment: ["NODE_PATH=/mutable/node_modules"] });
-    expect(await env.compare(...env.references)).toBe("unknown");
+    expect(await env.compare(...env.references)).toBe("different");
     expect(env.request).toHaveBeenCalledTimes(4);
     const corrupted = await registryFixture({ tamper: true });
     expect(await corrupted.compare(...corrupted.references)).toBe("unknown");
     expect(corrupted.log).toHaveBeenCalledOnce();
   });
 
-  it("requires an observed platform manifest and does not guess at an OCI index platform", async () => {
+  it("requires an observed platform manifest and classifies an OCI index as budget-exceeded", async () => {
     const { compare, log, references } = await registryFixture({ platformIndex: true });
-    expect(await compare(...references)).toBe("unknown");
+    expect(await compare(...references)).toBe("budget-exceeded");
     expect(log).toHaveBeenCalledWith(expect.stringContaining("observed platform image manifest"));
   });
 

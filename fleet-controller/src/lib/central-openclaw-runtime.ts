@@ -108,7 +108,7 @@ async function image(registry: Registry, reference: string): Promise<Image> {
   const [name, digest] = reference.split("@");
   const meta = await readJson(await registry(`${name}/manifests/${digest}`,
     "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"), digest);
-  if (Array.isArray(meta.manifests)) throw new Error("OCI index does not identify the observed platform image manifest");
+  if (Array.isArray(meta.manifests)) throw new RegistryComparisonBudgetError("OCI index does not identify the observed platform image manifest");
   const config = descriptor(meta.config);
   if (meta.schemaVersion !== 2 || !Array.isArray(meta.layers) || config.size > MAX_JSON) throw new Error("unsupported OCI image manifest");
   const configData = await readJson(await registry(`${name}/blobs/${config.digest}`, "application/octet-stream"), config.digest);
@@ -125,7 +125,7 @@ function layerSuffixes(source: Image, target: Image): [Layer[], Layer[]] {
   const prefix = firstChange < 0 ? source.layers.length : firstChange;
   const tail: [Layer[], Layer[]] = [source.layers.slice(prefix), target.layers.slice(prefix)];
   const work = tail.flat();
-  if (prefix === 0) throw new Error("OCI runtime images lack a shared layer prefix");
+  if (prefix === 0) throw new RegistryComparisonBudgetError("OCI runtime images lack a shared layer prefix");
   if (work.length > MAX_PAIR_LAYERS || work.some(layer => layer.size > MAX_COMPRESSED_LAYER) ||
       work.reduce((total, entry) => total + entry.size, 0) > MAX_COMPRESSED_PAIR) throw new RegistryComparisonBudgetError("OCI runtime comparison exceeds its budget");
   return tail;
@@ -151,14 +151,14 @@ function runtimeEntry(header: Header): string | null {
   if (marker >= 0) {
     const parent = pieces.slice(0, marker).join("/") || ".";
     const subject = pieces[marker] === ".wh..wh..opq" ? parent : posix.join(parent, pieces[marker].slice(4));
-    if (withinRuntime(subject) || isRuntimeAncestor(subject)) throw new Error("OCI layer masks installed runtime files");
+    if (withinRuntime(subject) || isRuntimeAncestor(subject)) throw new RegistryComparisonBudgetError("OCI layer masks installed runtime files");
     return null;
   }
-  if (isRuntimeAncestor(path) && header.type !== "directory") throw new Error("OCI layer replaces a runtime ancestor");
+  if (isRuntimeAncestor(path) && header.type !== "directory") throw new RegistryComparisonBudgetError("OCI layer replaces a runtime ancestor");
   if (!withinRuntime(path) && !isRuntimeAncestor(path)) return null;
-  if (header.type !== "directory" && header.type !== "file") throw new Error("OCI layer uses a link or special file in the runtime");
+  if (header.type !== "directory" && header.type !== "file") throw new RegistryComparisonBudgetError("OCI layer uses a link or special file in the runtime");
   if (Object.keys(header.pax ?? {}).some(key => !["path", "size", "mtime", "atime", "ctime"].includes(key))) {
-    throw new Error("OCI layer uses unsupported runtime metadata");
+    throw new RegistryComparisonBudgetError("OCI layer uses unsupported runtime metadata");
   }
   return path;
 }
@@ -170,7 +170,7 @@ function meter(limit: number) {
     stream: new Transform({
       transform(data: Buffer, _encoding, done) {
         count += data.length;
-        if (count > limit) return done(new Error("OCI layer exceeded its byte budget"));
+        if (count > limit) return done(new RegistryComparisonBudgetError("OCI layer exceeded its byte budget"));
         hash.update(data);
         done(null, data);
       },
@@ -210,7 +210,7 @@ async function scanLayer(
     });
     stream.once("end", () => {
       if (path) files.set(path, JSON.stringify([header.type, header.mode, header.uid, header.gid, hash.digest("hex")]));
-      if (files.size > MAX_TRACKED_ENTRIES) return next(new Error("OCI runtime has too many changed files"));
+      if (files.size > MAX_TRACKED_ENTRIES) return next(new RegistryComparisonBudgetError("OCI runtime has too many changed files"));
       next();
     });
     stream.resume();
@@ -224,7 +224,7 @@ async function scanLayer(
 
 async function compareImages(registry: Registry, source: string, target: string, signal: AbortSignal): Promise<OpenClawBuildComparison> {
   const [left, right] = await Promise.all([image(registry, source), image(registry, target)]);
-  if (!isDeepStrictEqual(left.launch, right.launch)) return "unknown";
+  if (!isDeepStrictEqual(left.launch, right.launch)) return "different";
   const [leftLayers, rightLayers] = layerSuffixes(left, right);
   let expanded = 0;
   async function scan(reference: string, layers: Layer[]): Promise<RuntimeFiles> {
