@@ -19,17 +19,20 @@ function root(gatewayId: string, isolated: boolean) {
   };
 }
 
-async function harness(fromGatewayId: string, isolatedSource: boolean) {
+async function harness(fromGatewayId: string, isolatedSource: boolean, claimed = false) {
   const store = createDocumentFixtureStore(new Map<string, Record<string, unknown>>([
     [`gateways/${fromGatewayId}`, root(fromGatewayId, isolatedSource)],
     [`gateways/${toGatewayId}`, root(toGatewayId, false)],
     [`gateways/${fromGatewayId}/assignments/${uid}`, {
-      uid, slug, gatewayId: fromGatewayId, state: "quiescing", source: "migrate-user", epoch: 23, createdAt: 1, updatedAt: 1,
+      uid, slug, gatewayId: fromGatewayId, state: "quiescing", source: "migrate-user", epoch: 23, createdAt: 1, updatedAt: 1, updatedByOperationId: claimed ? "return" : null,
     }],
     [`users/${uid}`, {
       username: slug, provisioning: { status: "complete", openclaw: { slug, status: "complete", gatewayId: fromGatewayId } },
     }],
   ]));
+  if (claimed) await store.journal.operations.create({ id: "return", kind: "migrate-user", status: "running",
+    createdBy: "test", createdAt: 5_000, startedAt: 7_000, completedAt: null, steps: [],
+    input: { uid, userSlug: slug, fromGatewayId, toGatewayId } });
   await store.users.agentStores.put(uid, {
     kind: "agent", agentId: defaultAgent, storeId: "default-store", schema: "alice_default", gatewayId: fromGatewayId,
     generation: null, assignmentEpoch: 23, recordedAt: 8_900,
@@ -54,6 +57,12 @@ describe("agent store custody at cutover", () => {
     expect(stores[defaultAgent]).toMatchObject({
       storeId: "default-store", schema: "alice_default", gatewayId: toGatewayId, assignmentEpoch: 24, generation: null, recordedAt: 8_900,
     });
+    expect(stores[earlierAgent]).toMatchObject({ gatewayId: "shared-retired", assignmentEpoch: 21 });
+  });
+
+  it("moves only imported active agent stores at a claimed Builder return", async () => {
+    const stores = await harness("builder-alice", true, true);
+    expect(stores[defaultAgent]).toMatchObject({ gatewayId: toGatewayId, assignmentEpoch: 24, storeId: "default-store" });
     expect(stores[earlierAgent]).toMatchObject({ gatewayId: "shared-retired", assignmentEpoch: 21 });
   });
 

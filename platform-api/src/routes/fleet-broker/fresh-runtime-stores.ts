@@ -4,15 +4,14 @@ import { createHash } from "node:crypto";
 import type {
   AgentStoreRecord, FleetRegistryRecord, GatewayRoot, PlatformStateStore, PlatformStateTransaction, Stored,
 } from "@octogee/core/platform-state";
-import { readDurableRebuildCandidateHome, readSharedRebuildAgentIds, SHARED_REBUILD_ROUTING_FALLBACK_AGENT_ID } from "@octogee/core/durable-user-rebuild";
+import { sharedTranscriptRoster, readDurableRebuildCandidateHome, readSharedRebuildAgentIds, SHARED_REBUILD_ROUTING_FALLBACK_AGENT_ID } from "@octogee/core/durable-user-rebuild";
 import { readGatewayArtifactInStore } from "@octogee/core/gateway-live-release";
 import { guestReleaseInstalled } from "@octogee/core/isolated-gateway-lifecycle";
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
-import { collectStoredProjectAgentStates } from "@octogee/core/user-snapshot-mapping";
 import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-controller";
-import { activeAgentProjectIds, type FleetBrokerAgentAnchor, type FleetBrokerAuxiliaryAnchor, type FleetBrokerGatewayStateAnchor, type FleetBrokerUserRestoreAuthority } from "@octogee/shared/types/fleet-broker";
+import { type FleetBrokerAgentAnchor, type FleetBrokerAuxiliaryAnchor, type FleetBrokerGatewayStateAnchor, type FleetBrokerUserRestoreAuthority } from "@octogee/shared/types/fleet-broker";
 import { gatewayVmPodName, isGatewayVmImageObservation } from "@octogee/shared/types/glm";
-import { isValidUsername, projectAgentId, workspaceDefaultAgentId } from "@octogee/shared/types/identity";
+import { isValidUsername } from "@octogee/shared/types/identity";
 import { boundGateway, FORBIDDEN, type GatewayBinding } from "./auth.js";
 import { runBrokered } from "./shared.js";
 
@@ -349,10 +348,10 @@ async function transactFreshRuntimeStores(params: FreshStoreTransaction): Promis
   const { tx, scope, bound, now } = params;
   const { uid, slug } = scope;
   const operationId = scope.migrationId.slice(4);
-  const [operation, user, assignment, root, runtime, stores, projects] = await Promise.all([
+  const [operation, user, assignment, root, runtime, stores, roster] = await Promise.all([
     tx.journal.operations.get(operationId), tx.users.records.get(uid),
     tx.gateways.assignments.get(bound.gatewayId, uid), tx.gateways.roots.get(bound.gatewayId),
-    tx.fleetRegistry.get(bound.gatewayId), tx.users.agentStores.list(uid), collectStoredProjectAgentStates(tx, uid, slug),
+    tx.fleetRegistry.get(bound.gatewayId), tx.users.agentStores.list(uid), sharedTranscriptRoster(tx, uid, slug),
   ]);
   if (!operation || !root || !runtime || !validFreshStorePlacement({ operation, user, assignment }, scope, bound) ||
       !admittedFreshStoreMode(operation, user?.gateway?.gatewayId, assignment?.state, bound, root) ||
@@ -363,7 +362,6 @@ async function transactFreshRuntimeStores(params: FreshStoreTransaction): Promis
     : pinnedRuntimeIsCurrent(root, runtime, record(intent.targetRelease));
   if (!pinnedRuntime) return { status: 403 };
   if (!await freshStoreSourceExcluded(tx, scope, bound, operation)) return { status: 403 };
-  const roster = [workspaceDefaultAgentId(slug), ...[...activeAgentProjectIds(projects)].map(projectId => projectAgentId(slug, projectId))].sort();
   const patchReceipt = (updated: Data) => tx.journal.operations.patch(operationId,
     { restoreAttempt: { ...intent, freshRuntimeStoreReceipt: updated } },
     { revision: operation.revision, status: ["running"], startedAt: operation.startedAt as number });

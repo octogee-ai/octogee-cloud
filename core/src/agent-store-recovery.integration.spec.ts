@@ -3,7 +3,7 @@ import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
 import pg from "pg";
 import { describe, expect, it, vi } from "vitest";
 import { createMigrationClient } from "./fleet-migration-client.js";
-import { createAgentStoreCredentialProvisioner, createAgentStoreOwnershipTransferer } from "./agent-store-credentials.js";
+import { verifySharedStoreCustody, createAgentStoreCredentialProvisioner, createAgentStoreOwnershipTransferer } from "./agent-store-credentials.js";
 
 const dsn = process.env.OCTOGEE_TEST_POSTGRES_DSN;
 const roleFor = (kind: string, id: string) => `octogee_${kind}_${createHash("sha256").update(id).digest("hex").slice(0, 24)}`;
@@ -72,6 +72,16 @@ describe.skipIf(!dsn)("claimed PostgreSQL source recovery", () => {
       }
       if (scenario === "success") {
         await moving;
+        const reader = roleFor("shared", `${scope}:reader-${nonce}`);
+        fixtureRoles.push(reader);
+        await transfer(user, { gatewayClass: "shared", gatewayId: `reader-${nonce}`, grantReadOnly: true });
+        const proof = { uid: user.uid, slug: user.slug, gatewayId: sharedId, stores: [{ schema, agentId: `octogee-${user.slug}-coach`, storeId }] };
+        const commit = vi.fn(async () => true);
+        await expect(verifySharedStoreCustody(dsn!, { ...proof, gatewayId: isolatedId }, commit)).rejects.toThrow();
+        await expect(verifySharedStoreCustody(dsn!, { ...proof, stores: [{ ...proof.stores[0], storeId: randomUUID() }] }, commit)).rejects.toThrow();
+        expect(commit).not.toHaveBeenCalled();
+        await expect(verifySharedStoreCustody(dsn!, proof, commit)).resolves.toBe(true);
+        expect(commit).toHaveBeenCalledTimes(1);
         expect(assertCurrent).toHaveBeenCalledTimes(2);
         expect((await shared.query(`SELECT store_id FROM ${table("schema_meta")}`)).rows).toEqual([{ store_id: storeId }]);
         expect((await shared.query(`SELECT entry_json FROM ${table("session_nodes")}`)).rows).toEqual([{ entry_json: history }]);
@@ -94,8 +104,10 @@ describe.skipIf(!dsn)("claimed PostgreSQL source recovery", () => {
       try {
         if (fixtureVerifiedFresh) {
           await admin.query(`DROP SCHEMA IF EXISTS ${pg.escapeIdentifier(schema)} CASCADE`);
-          const owner = await admin.query("SELECT 1 FROM pg_roles WHERE rolname = $1", [fixtureRoles[2]]);
-          if (owner.rowCount) await admin.query(`REVOKE CONNECT, CREATE ON DATABASE ${pg.escapeIdentifier(scope)} FROM ${pg.escapeIdentifier(fixtureRoles[2]!)}`);
+          for (const role of fixtureRoles.slice(2)) {
+            const owner = await admin.query("SELECT 1 FROM pg_roles WHERE rolname = $1", [role]);
+            if (owner.rowCount) await admin.query(`REVOKE CONNECT, CREATE ON DATABASE ${pg.escapeIdentifier(scope)} FROM ${pg.escapeIdentifier(role)}`);
+          }
           for (const role of fixtureRoles) await admin.query(`DROP ROLE IF EXISTS ${pg.escapeIdentifier(role)}`);
         }
       } finally { await admin.end(); }

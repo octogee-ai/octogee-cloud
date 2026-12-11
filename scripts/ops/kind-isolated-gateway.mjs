@@ -48,6 +48,19 @@ const SECRET_PATTERNS = [
 const OPENCLAW_CONFIG = "/home/node/.openclaw/system_config/openclaw.json";
 const SHARED_OPENCLAW_CONFIG = "/home/node/.openclaw/openclaw.json";
 const PROJECT_TIMEOUT_MS = 600_000;
+const RETURN_CUSTODY_SQL = `SELECT count(*) FROM platform.gateway_assignments a
+JOIN platform.agent_stores s ON s.uid = a.uid AND s.gateway_id = a.gateway_id AND s.assignment_epoch = a.epoch
+WHERE a.uid = :'uid' AND a.gateway_id = :'gateway' AND a.state = 'serving' AND s.agent_id = :'agent';
+`;
+
+export function requireReturnedAgentStores(deps, uid, gateway, agents) {
+  for (const agent of agents) {
+    if (deps.sql(RETURN_CUSTODY_SQL, { uid, gateway, agent }).trim() !== "1") {
+      throw new Error(`Returned agent ${agent} has no unique store at the serving assignment epoch on ${gateway}`);
+    }
+  }
+}
+
 const PROJECT_AGENT_STORE_SQL = `SELECT gateway_id FROM platform.agent_stores WHERE uid = :'uid' AND agent_id = :'agent';
 `;
 const ARCHIVE_PROJECT_SQL = `UPDATE platform.workspace_projects SET commercial_lifecycle_status = 'archived'
@@ -452,6 +465,7 @@ async function serveParkResumeAndRetire(deps, options, { gatewayId, operationId 
   const returning = deps.fleet(["user", "migrate", options.user, `--to=${options.gateway}`, "--apply"]).response;
   await waitForMigration(deps, migrationOperationId(returning, `user migrate --to=${options.gateway}`), options.gateway, gatewayId);
   await waitForUserMount(deps, options, options.gateway, BOOT_TIMEOUT_MS);
+  requireReturnedAgentStores(deps, project.uid, options.gateway, [`octogee-${options.user}-coach`, active.agentId]);
   if (collaboration) {
     await verifyProjectCollaboration(deps, collaboration, "after the owner returned to the shared gateway");
     await revokeProjectCollaboration(deps, collaboration);

@@ -12,7 +12,7 @@ const options = {
   model: null, replyTimeoutMs: 300_000, previous: PREVIOUS, candidate: CANDIDATE,
 };
 
-function cluster(scenario: { homeLostOnResume?: boolean } = {}) {
+function cluster(scenario: { homeLostOnResume?: boolean; staleReturn?: boolean } = {}) {
   let now = 1_000;
   let platform = PREVIOUS;
   let saved: unknown = null;
@@ -73,7 +73,7 @@ function cluster(scenario: { homeLostOnResume?: boolean } = {}) {
       }
       throw new Error(`unexpected fleet call ${args.join(" ")}`);
     },
-    sql: (sql: string) => sql.includes("model_broker_usage_events")
+    sql: (sql: string) => sql.includes("platform.gateway_assignments") ? (scenario.staleReturn ? "0" : "1") : sql.includes("model_broker_usage_events")
       ? JSON.stringify({ provider: "openrouter", model: "meta/muse-ember", upstreamStatus: 200, totalTokens: 10, costUsd: 0 })
       : "",
     waitForGatewayPod: () => "",
@@ -125,6 +125,13 @@ describe("the kind upgrade smoke", () => {
     await verify(deps, { ...options, phase: "verify" });
     expect(mutations.slice(8)).toEqual([`gateway resume ${ISOLATED}`, "user migrate ada --to=shared-a"]);
     expect(replies).toEqual({ lin: [expect.any(Number), expect.any(Number)], ada: [expect.any(Number), expect.any(Number), expect.any(Number)] });
+  });
+
+  it("fails the upgrade if the returned coach still references the prior Builder", async () => {
+    const { deps, roll } = cluster({ staleReturn: true });
+    await seed(deps, options);
+    roll();
+    await expect(verify(deps, { ...options, phase: "verify" })).rejects.toThrow("Returned agent octogee-ada-coach");
   });
 
   it("fails naming the step and both builds when the platform did not roll to the candidate", async () => {

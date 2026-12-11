@@ -27,6 +27,7 @@ import {
   migrationOperationId,
   redactSecrets,
   requireBoundHome,
+  requireReturnedAgentStores,
   waitForMigration,
   waitForWorkspaceIdentities,
 } from "./kind-isolated-gateway.mjs";
@@ -170,6 +171,7 @@ export async function verify(deps, options) {
     const response = deps.fleet(["user", "migrate", ISOLATED_USER, `--to=${options.gateway}`, "--apply"]).response;
     await withDiagnostics(deps, gatewayId, () => waitForMigration(deps, migrationOperationId(response, returning), options.gateway, gatewayId));
     const user = await waitForUserMount(deps, isolated, options.gateway, RETURN_TIMEOUT_MS);
+    requireReturnedAgentStores(deps, user.id, options.gateway, [`octogee-${ISOLATED_USER}-coach`]);
     await coachRoundTrip(deps, isolated, ownerLedger(user));
   });
 

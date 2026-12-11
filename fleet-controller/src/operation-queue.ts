@@ -1,3 +1,5 @@
+import { CONTINUOUS_PLACEMENT_SOURCE } from "@octogee/core/placement-migrations";
+import type { OperationRecord } from "@octogee/core/platform-state";
 import { hasUserActivationTargetRollback } from './user-activation-roll-recovery.js';
 import { isUserActivateOperationIdFor, isUserReturnOperationIdFor } from "@octogee/shared/types/isolated-operation-ids";
 import { isOperationStallParked, readSchedulerMigrationIdentity, type Operation, type OperationStallPark } from "@octogee/shared/types/glm";
@@ -105,6 +107,7 @@ function describeWaitingOn(op: OperationRef): string {
 
 export interface PendingOperationRef extends OperationRef {
   heldForSharedDeparture?: boolean;
+  sharedStoreBlocked?: boolean;
   sharedDestinationReleased?: boolean;
   verifiedIncomingActivationYield?: boolean;
   unstartedPlacementMove?: boolean;
@@ -252,7 +255,7 @@ export function isUnstartedSharedPlacementMove(operation: Operation): boolean {
   const source = inputString(operation.input, "fromGatewayId");
   const target = inputString(operation.input, "toGatewayId");
   return operation.kind === MIGRATE_USER_KIND && operation.status === "pending" &&
-    operation.origin === "automatic" && operation.input?.source === "continuous-placement-policy" &&
+    operation.origin === "automatic" && operation.input?.source === CONTINUOUS_PLACEMENT_SOURCE &&
     source?.startsWith("shared-") === true && target?.startsWith("shared-") === true && source !== target &&
     hasNoInvocationHistory(operation) && hasNoRuntimeEffects(operation);
 }
@@ -297,7 +300,7 @@ function placementMoveYieldsToUserActivation(move: OperationRef, activation: Ope
   const source = inputString(activation.input, "fromGatewayId");
   return isPendingUserActivation(activation) &&
     move.kind === MIGRATE_USER_KIND &&
-    move.input?.source === "continuous-placement-policy" &&
+    move.input?.source === CONTINUOUS_PLACEMENT_SOURCE &&
     move.userMigrationV2 === undefined &&
     typeof move.cutoverCommittedAt !== "number" &&
     source !== undefined &&
@@ -308,7 +311,7 @@ type MigrationQueueScope = Pick<OperationRef, "id" | "kind" | "input" | "userMig
 
 function usesOnlySharedDestination(candidate: MigrationQueueScope, backingOff: MigrationQueueScope): boolean {
   if (candidate.kind !== MIGRATE_USER_KIND || backingOff.kind !== MIGRATE_USER_KIND ||
-      backingOff.input?.source !== "continuous-placement-policy") return false;
+      backingOff.input?.source !== CONTINUOUS_PLACEMENT_SOURCE) return false;
   const target = inputString(backingOff.input, "toGatewayId");
   const candidateUid = inputString(candidate.input, "uid");
   const backingOffUid = inputString(backingOff.input, "uid");
@@ -362,11 +365,34 @@ export function incomingSharedPlacementTouchesOnlyActivationSource(move: Migrati
   const otherSource = inputString(move.input, "fromGatewayId");
   const uid = inputString(activation.input, "uid");
   const otherUid = inputString(move.input, "uid");
-  if (!shared || move.kind !== MIGRATE_USER_KIND || move.input?.source !== "continuous-placement-policy" ||
+  if (!shared || move.kind !== MIGRATE_USER_KIND || move.input?.source !== CONTINUOUS_PLACEMENT_SOURCE ||
       !otherSource?.startsWith("shared-") || otherSource === shared || move.input.toGatewayId !== shared ||
       !uid || !otherUid || uid === otherUid) return false;
   const resources = fleetOperationLockResources(activation);
   return [...fleetOperationLockResources(move)].every(resource => resource === shared || !resources.has(resource));
+}
+
+export function waitingForSharedStores(op: OperationRecord, now: number) {
+  const attempt = op.restoreAttempt;
+  const idle = isOperationStallParked(op) || (op.nextAttemptAt ?? 0) > now;
+  return [idle, op.kind === MIGRATE_USER_KIND, op.status === "pending", op.startedAt === null, op.origin === "automatic",
+    op.input.source === CONTINUOUS_PLACEMENT_SOURCE, op.input.durableRebuild === true,
+    op.cutoverCommittedAt === undefined, op.cancellationRequestedAt === undefined, attempt?.phase === "dispatched",
+    attempt?.operationId === op.id, attempt?.uid === op.input.uid, attempt?.freshRuntimeStores === true,
+    attempt?.freshRuntimeStoreReceipt === undefined, !!op.sourceRuntimeRecovery?.sharedSourceExclusionConfirmed,
+    op.attemptHistory?.at(-1)?.error?.includes("fresh_runtime_store_conflict"),
+  ].every(Boolean);
+}
+
+function independentSharedDrain(candidate: PendingOperationRef, pending: PendingOperationRef) {
+  const source = inputString(candidate.input, "fromGatewayId");
+  const target = inputString(candidate.input, "toGatewayId");
+  const uid = inputString(candidate.input, "uid");
+  return [pending.sharedStoreBlocked, candidate.kind === MIGRATE_USER_KIND, candidate.origin === "automatic",
+    candidate.input?.source === CONTINUOUS_PLACEMENT_SOURCE, !!uid, !!inputString(pending.input, "uid"), uid !== pending.input?.uid,
+    source?.startsWith("shared-"), target?.startsWith("shared-"), source !== target,
+    source === pending.input?.fromGatewayId, target === pending.input?.toGatewayId,
+  ].every(Boolean);
 }
 
 function findOlderPendingSameScope(
@@ -381,6 +407,7 @@ function findOlderPendingSameScope(
       (pending) =>
         pending.id !== candidate.id &&
         !pending.heldForSharedDeparture &&
+        !independentSharedDrain(candidate, pending) &&
         !rolloutWaitsForUserActivation(pending, candidate) &&
         !postCutoverReturnBlocksRollout(pending, candidate) &&
         !recoveryYieldsToTargetRoll(pending, candidate) &&

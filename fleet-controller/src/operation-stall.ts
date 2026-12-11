@@ -7,12 +7,14 @@ import {
 } from "@octogee/shared/types/glm";
 import { buildOperationAuditIntent, OPERATION_AUDIT_RETENTION_MS } from "@octogee/core/operation-audit";
 import {
+  resumeParkedOperationInTransaction,
   operationsQueuedBehind,
   PARKED_OPERATION_WAITING_ON,
   stallObservationStart,
   type QueuedBehindOperation,
 } from "@octogee/core/operation-stall-park";
-import type { PlatformStateStore, PlatformStateTransaction } from "@octogee/core/platform-state";
+import { reconcileSharedReturnStores, type VerifySharedStores } from "@octogee/core/durable-user-rebuild";
+import type { OperationRecord, PlatformStateStore, PlatformStateTransaction } from "@octogee/core/platform-state";
 import { MAX_OPERATION_ATTEMPTS, MAX_OPERATION_ATTEMPT_HISTORY } from "./operation-retry.js";
 import { MIGRATE_USER_KIND } from "./operation-kinds.js";
 import { recordStalledOperations } from "./metrics.js";
@@ -179,6 +181,7 @@ export function operationParkAuditKey(stall: Pick<OperationStall, "operationId" 
 }
 
 export interface StalledOperationObserverDeps {
+  verifySharedStores?: VerifySharedStores | undefined;
   store: PlatformStateStore;
   namespace: string;
   now: () => number;
@@ -309,11 +312,43 @@ async function advanceStall(deps: StalledOperationObserverDeps, stall: Operation
   return parkAndReport(deps, stall, now);
 }
 
+async function recoverParkedSharedReturn(
+  deps: StalledOperationObserverDeps, stall: OperationStall, op: OperationRecord, now: number,
+): Promise<boolean> {
+  const parkedAt = stall.parkedAt;
+  if (!parkedAt || !deps.verifySharedStores || op.input.source !== "continuous-placement-policy" ||
+      op.restoreAttempt?.phase !== "dispatched" || op.restoreAttempt.freshRuntimeStoreReceipt !== undefined ||
+      !op.stallPark?.lastError?.includes("fresh_runtime_store_conflict")) return false;
+  const why = "Verified the completed Builder return and the Shared PostgreSQL stores before resuming the same restore";
+  const audit = buildOperationAuditIntent({
+    actor: ACTOR, forced: false, what: "reconcile Shared store ownership and resume migration", why,
+    ...stallAuditFields(stall), mutation: { kind: "resume-operation", operationId: op.id, parkedAt },
+    idempotencyKey: `shared-return-repair:${op.id}:${parkedAt}`, now: () => now,
+  });
+  try {
+    return await reconcileSharedReturnStores(deps.store, op, deps.verifySharedStores, now, { resume: async tx => {
+      await resumeParkedOperationInTransaction(tx, { operationId: op.id, parkedAt, actor: ACTOR, reason: why, auditId: audit.id, now });
+      await createCompletedAudit(tx, audit, now);
+    } });
+  } catch (error) {
+    deps.log(`[operation-stall] Shared return repair withheld for ${op.id}: ${errorMessage(error)}`);
+    return false;
+  }
+}
+
 export async function runStalledOperationObserverTick(deps: StalledOperationObserverDeps): Promise<OperationStall[]> {
   const active = await deps.store.journal.operations.listByStatus(["pending", "running"]);
   const now = deps.now();
   const stalls: OperationStall[] = [];
-  for (const stall of findStalledOperations(active, now)) stalls.push(await advanceStall(deps, stall, now));
+  const byId = new Map(active.map(operation => [operation.id, operation]));
+  for (const stall of findStalledOperations(active, now)) {
+    const op = byId.get(stall.operationId);
+    if (op && await recoverParkedSharedReturn(deps, stall, op, now)) {
+      deps.log(`[operation-stall] Reconciled Shared agent stores and resumed ${op.id}`);
+      continue;
+    }
+    stalls.push(await advanceStall(deps, stall, now));
+  }
   recordStalledOperations(stalls.map((stall) => ({
     operationId: stall.operationId, kind: stall.kind, reason: stall.reason,
     state: stall.parkedAt === null ? "retrying" : "parked", queuedOperations: stall.queuedBehind.length,
