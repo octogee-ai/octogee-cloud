@@ -1,4 +1,9 @@
 {{- if .Values.iap.enabled }}
+{{- $iapIngress := (.Values.iap).ingress | default dict -}}
+{{- $iapIngressEnabled := true -}}
+{{- if hasKey $iapIngress "enabled" -}}
+{{- $iapIngressEnabled = $iapIngress.enabled -}}
+{{- end -}}
 # ─────────────────────────────────────────────────────────────────────────────
 # Grafana IAP Ingress — exposes Grafana at https://<iap.domain> behind Google
 # IAP (only IAP-allowlisted Google accounts can reach it).
@@ -47,6 +52,7 @@ spec:
       port: 80
       targetPort: 3000
       protocol: TCP
+{{- if $iapIngressEnabled }}
 
 ---
 # ── ManagedCertificate — auto-provisioned SSL cert ──────────────────────────
@@ -97,4 +103,5 @@ spec:
                 name: grafana-nodeport
                 port:
                   number: 80
+{{- end }}
 {{- end }}

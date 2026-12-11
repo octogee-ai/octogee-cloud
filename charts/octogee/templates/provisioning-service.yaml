@@ -164,6 +164,7 @@ spec:
                   items:
                     - key: ca.crt
                       path: ca.crt
+{{- if gt (int $service.replicas) 1 }}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
@@ -178,6 +179,7 @@ spec:
   selector:
     matchLabels:
       app: provisioning-service
+{{- end }}
 ---
 apiVersion: v1
 kind: Service

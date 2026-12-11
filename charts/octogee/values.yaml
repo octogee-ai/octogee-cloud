@@ -441,10 +441,14 @@ provisioningService:
       memory: 384Mi
 
 mattermostCallbackRouter:
+  replicas: 2
   image:
     repository: ghcr.io/octogee-ai/octogee-cloud/mattermost-callback-router
     tag: ""
     digest: ""
+
+vmBridge:
+  replicas: 2
 
 npmCacheProxy:
   enabled: true

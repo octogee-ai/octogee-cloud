@@ -1,3 +1,9 @@
+{{- $ksm := (.Values.gmp).kubeStateMetrics | default dict -}}
+{{- $ksmEnabled := true -}}
+{{- if hasKey $ksm "enabled" -}}
+{{- $ksmEnabled = $ksm.enabled -}}
+{{- end -}}
+{{- if $ksmEnabled }}
 # Standalone kube-state-metrics scraped INTO GMP. The kube-prometheus-stack
 # bundled a KSM, but that stack is retired (it can't scrape kubelets on
 # Autopilot); GMP is the single source of truth now. Distinct `app:
@@ -184,10 +190,11 @@ spec:
   endpoints:
     - port: 8080
       path: /metrics
-      interval: 30s
+      interval: {{ (.Values.gmp).scrapeInterval | default "60s" }}
       metricRelabeling:
         - action: keep
           sourceLabels: [__name__]
           regex: kube_(cronjob_status_last_successful_time|daemonset_labels|deployment_(labels|spec_replicas|status_replicas|status_replicas_available|status_replicas_ready|status_replicas_unavailable|status_replicas_updated)|namespace_(created|labels)|node_(info|labels|spec_taint|status_condition)|persistentvolumeclaim_info|pod_(container_(info|resource_limits|resource_requests|status_(last_terminated_(exitcode|reason)|ready|restarts_total|running|terminated|waiting|waiting_reason))|info|labels|status_(phase|qos_class|ready|reason|scheduled))|statefulset_labels)
   targetLabels:
     metadata: []
+{{- end }}

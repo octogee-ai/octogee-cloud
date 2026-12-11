@@ -1,5 +1,10 @@
-{{- $image := (.Values.mattermostCallbackRouter).image | default dict -}}
+{{- $router := .Values.mattermostCallbackRouter | default dict -}}
+{{- $image := $router.image | default dict -}}
 {{- $computer := (.Values.global).computer | default dict -}}
+{{- $replicas := 2 -}}
+{{- if and (hasKey $router "replicas") (ne $router.replicas nil) (ne ($router.replicas | toString) "") -}}
+{{- $replicas = int $router.replicas -}}
+{{- end -}}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -17,7 +22,7 @@ metadata:
     app: mattermost-callback-router
     {{- include "octogee.labels" . | nindent 4 }}
 spec:
-  replicas: 2
+  replicas: {{ $replicas }}
   selector:
     matchLabels:
       app: mattermost-callback-router

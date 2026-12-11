@@ -4,6 +4,10 @@
 {{- if hasKey $router "enabled" -}}
 {{- $routerEnabled = $router.enabled -}}
 {{- end -}}
+{{- $routerReplicas := 2 -}}
+{{- if and (hasKey $router "replicas") (ne $router.replicas nil) (ne ($router.replicas | toString) "") -}}
+{{- $routerReplicas = int $router.replicas -}}
+{{- end -}}
 {{- if $routerEnabled }}
 apiVersion: apps/v1
 kind: Deployment
@@ -13,7 +17,7 @@ metadata:
     {{- include "gateway-edge.labels" . | nindent 4 }}
     app: {{ $router.serviceName | default "gateway-router" }}
 spec:
-  replicas: {{ $router.replicas | default 2 }}
+  replicas: {{ $routerReplicas }}
   minReadySeconds: 5
   strategy:
     type: RollingUpdate
@@ -119,6 +123,7 @@ spec:
             name: octogee-vm-routes
             optional: true
         {{- end }}
+{{- if gt $routerReplicas 1 }}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
@@ -132,4 +137,5 @@ spec:
   selector:
     matchLabels:
       app: {{ $router.serviceName | default "gateway-router" }}
+{{- end }}
 {{- end }}

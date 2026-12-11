@@ -405,4 +405,100 @@ describe("monitoring setup", () => {
       expect(spec.template.spec.nodeSelector).toEqual(expectedSelector);
     }
   });
+
+  it("defaults custom PodMonitoring intervals to 60s and honors gmp.scrapeInterval overrides", () => {
+    const renderMonitors = (sets: string[] = []) => {
+      const rendered = execFileSync(
+        "helm",
+        ["template", "grafana", resolve(root, "charts/monitoring"), "--namespace", "monitoring", ...sets],
+        { encoding: "utf8" },
+      );
+      return Object.fromEntries(
+        parseAllDocuments(rendered)
+          .map((document) => document.toJSON() as {
+            kind?: string;
+            metadata?: { name: string };
+            spec?: { endpoints: Array<{ interval?: string; timeout?: string }> };
+          } | null)
+          .filter((document) => document?.kind === "ClusterPodMonitoring")
+          .map((document) => [document!.metadata!.name, document!.spec!.endpoints[0]]),
+      );
+    };
+
+    const defaults = renderMonitors();
+    for (const name of ["gmp-kube-state-metrics", "octogee-api", "octogee-gateway", "gateway-edge", "glm-controller", "provisioning-service", "gitea"]) {
+      expect(defaults[name]?.interval, name).toBe("60s");
+    }
+    expect(defaults.gitea?.timeout).toBe("45s");
+
+    const tuned = renderMonitors(["--set", "gmp.scrapeInterval=30s"]);
+    for (const name of ["gmp-kube-state-metrics", "octogee-api", "octogee-gateway", "gateway-edge", "glm-controller", "provisioning-service"]) {
+      expect(tuned[name]?.interval, name).toBe("30s");
+    }
+    expect(tuned.gitea?.interval).toBe("60s");
+  });
+
+  it("omits gmp-kube-state-metrics workloads, RBAC, and ClusterPodMonitoring when gmp.kubeStateMetrics.enabled=false", () => {
+    const rendered = execFileSync(
+      "helm",
+      [
+        "template",
+        "grafana",
+        resolve(root, "charts/monitoring"),
+        "--namespace",
+        "monitoring",
+        "--set",
+        "gmp.kubeStateMetrics.enabled=false",
+      ],
+      { encoding: "utf8" },
+    );
+    const ksmResources = parseAllDocuments(rendered)
+      .map((document) => document.toJSON() as { kind?: string; metadata?: { name?: string } } | null)
+      .filter((document) => document?.metadata?.name === "gmp-kube-state-metrics");
+
+    expect(ksmResources).toEqual([]);
+  });
+
+  it("gates the standalone Grafana Ingress, ManagedCertificate, and FrontendConfig behind iap.ingress.enabled", () => {
+    const renderKinds = (sets: string[]) => {
+      const rendered = execFileSync(
+        "helm",
+        ["template", "grafana", resolve(root, "charts/monitoring"), "--namespace", "monitoring", ...sets],
+        { encoding: "utf8" },
+      );
+      return parseAllDocuments(rendered)
+        .map((document) => document.toJSON() as { kind?: string; metadata?: { name?: string } } | null)
+        .filter((document): document is { kind: string; metadata: { name: string } } => Boolean(document?.kind && document.metadata?.name))
+        .map((document) => `${document.kind}/${document.metadata.name}`);
+    };
+
+    const disabled = renderKinds([]);
+    for (const resource of [
+      "BackendConfig/grafana-iap",
+      "Service/grafana-nodeport",
+      "ManagedCertificate/grafana-cert",
+      "FrontendConfig/grafana-https-redirect",
+      "Ingress/grafana",
+    ]) {
+      expect(disabled).not.toContain(resource);
+    }
+
+    const standalone = renderKinds(["--set", "iap.enabled=true", "--set", "iap.domain=grafana.example.com"]);
+    for (const resource of [
+      "BackendConfig/grafana-iap",
+      "Service/grafana-nodeport",
+      "ManagedCertificate/grafana-cert",
+      "FrontendConfig/grafana-https-redirect",
+      "Ingress/grafana",
+    ]) {
+      expect(standalone).toContain(resource);
+    }
+
+    const sharedEdge = renderKinds(["--set", "iap.enabled=true", "--set", "iap.ingress.enabled=false"]);
+    expect(sharedEdge).toContain("BackendConfig/grafana-iap");
+    expect(sharedEdge).toContain("Service/grafana-nodeport");
+    expect(sharedEdge).not.toContain("ManagedCertificate/grafana-cert");
+    expect(sharedEdge).not.toContain("FrontendConfig/grafana-https-redirect");
+    expect(sharedEdge).not.toContain("Ingress/grafana");
+  });
 });
