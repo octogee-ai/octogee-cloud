@@ -25,10 +25,6 @@ import {
   writeConfigAtomically,
 } from "../entrypoints/pre-boot-config.js";
 
-function emptyConfig(): any {
-  return {};
-}
-
 describe("workspace identity bootstrap policy", () => {
   it.each(["shared", "isolated"])("preserves optional-file choices while leaving restored identity to its owner on %s", gatewayClass => {
     const config = { agents: { defaults: { skipOptionalBootstrapFiles: ["USER.md"] } } };
