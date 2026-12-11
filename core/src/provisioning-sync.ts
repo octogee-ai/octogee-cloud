@@ -321,6 +321,92 @@ async function readDesiredProvisioningSpec(
   return desiredUserProvisioningSpec(uid, data, alreadyProvisioned ? undefined : recordedBotUserId);
 }
 
+function subscribeUserWatches(
+  deps: Pick<ProvisioningSyncDeps, "store" | "log">,
+  cache: ReadonlyMap<string, UserProvisioning>,
+  queues: { readonly specs: KeyedRetryQueue; readonly deletes: KeyedRetryQueue },
+  isCurrent: () => boolean,
+): WatchSubscription[] {
+  const needsSpec = (uid: string, slug: string | null) => {
+    const seen = cache.get(uid);
+    return seen === undefined || seen.spec.slug !== slug;
+  };
+  const onError = (error: unknown) => {
+    if (isCurrent()) deps.log(`[provisioning] ⚠ user watch error: ${errorMessage(error)}`);
+  };
+  return [
+    deps.store.watch({ aggregate: "builders", filter: {} }, {
+      onEvent: (event) => {
+        if (!isCurrent() || event.kind !== "changes") return;
+        for (const { type, key, record } of event.changes) {
+          if (type === "removed") queues.deletes.enqueue(key);
+          else if (record !== null && record.admitted && needsSpec(record.uid, record.slug)) queues.specs.enqueue(record.uid);
+        }
+      },
+      onError,
+    }),
+    deps.store.watch({ aggregate: "assignments", filter: {} }, {
+      onEvent: (event) => {
+        if (!isCurrent() || event.kind !== "changes") return;
+        for (const { type, record } of event.changes) {
+          if (type === "added" && record !== null && cache.get(record.uid) === undefined) queues.specs.enqueue(record.uid);
+        }
+      },
+      onError,
+    }),
+  ];
+}
+
+function startProvisioningSyncWatch(
+  deps: Pick<ProvisioningSyncDeps, "client" | "log" | "watchTimeoutSeconds">,
+  state: {
+    readonly cache: Map<string, UserProvisioning>;
+    readonly counters: ProvisioningSyncCounters;
+    readonly specs: KeyedRetryQueue;
+    readonly mirrors: KeyedRetryQueue;
+    readonly deletes: KeyedRetryQueue;
+    readonly remember: (resource: UserProvisioning) => void;
+    readonly forget: (uid: string, resourceVersion: string) => void;
+    readonly onSnapshotReady: () => void;
+    readonly deleteOrphans: () => Promise<void>;
+    readonly random: () => number;
+    readonly isCurrent: () => boolean;
+  },
+) {
+  return startProvisioningWatch(deps.client, {
+    onSnapshot: async (items) => {
+      if (!state.isCurrent()) return;
+      state.cache.clear();
+      for (const item of items) state.remember(item);
+      state.counters.watchConnected = true;
+      state.onSnapshotReady();
+      state.specs.open();
+      state.mirrors.open();
+      state.deletes.open();
+      for (const item of items) state.mirrors.enqueue(item.uid);
+      await state.deleteOrphans();
+    },
+    onChanges: async (changes) => {
+      if (!state.isCurrent()) return;
+      state.counters.watchConnected = true;
+      for (const change of changes) {
+        if (change.kind === "deleted") {
+          state.forget(change.uid, change.resourceVersion);
+          continue;
+        }
+        state.remember(change.resource);
+        state.mirrors.enqueue(change.resource.uid);
+      }
+    },
+    onError: (error, consecutive) => {
+      if (!state.isCurrent()) return;
+      state.counters.watchFailures += 1;
+      state.counters.watchConnected = false;
+      deps.log(`[provisioning] ⚠ provisioning service watch failed (${consecutive} in a row): ${errorMessage(error)}; retrying with backoff`);
+    },
+  }, { ...(deps.watchTimeoutSeconds === undefined ? {} : { timeoutSeconds: deps.watchTimeoutSeconds }), random: state.random });
+}
+
 export function createProvisioningSync(deps: ProvisioningSyncDeps): ProvisioningSync {
   const now = deps.now ?? Date.now;
   const random = deps.random ?? Math.random;
@@ -328,8 +414,11 @@ export function createProvisioningSync(deps: ProvisioningSyncDeps): Provisioning
   const retryDelayMs = (attempts: number) => backoffDelayMs(attempts, retry, random);
   const cache = new Map<string, UserProvisioning>();
   const counters = emptyCounters();
+  let activeGeneration = 0;
+  let stopCurrent: (() => void) | null = null;
+  let snapshotResolved = false;
   let resolveSnapshot: () => void = () => undefined;
-  const snapshot = new Promise<void>((resolve) => {
+  let snapshot = new Promise<void>((resolve) => {
     resolveSnapshot = resolve;
   });
 
@@ -410,15 +499,18 @@ export function createProvisioningSync(deps: ProvisioningSyncDeps): Provisioning
 
   const { deletes, deleteOrphans } = createProvisioningDeleter({ deps, cache, counters, specs, now, retryDelayMs });
 
-  async function backfill(): Promise<BackfillSummary> {
+  async function runBackfill(isCurrent?: () => boolean): Promise<BackfillSummary> {
     await snapshot;
+    if (isCurrent && !isCurrent()) throw new Error("provisioning sync stopped before backfill completed");
     const admitted = await deps.store.users.records.listAdmitted();
+    if (isCurrent && !isCurrent()) throw new Error("provisioning sync stopped before backfill completed");
     const uids = admitted.map((user) => user.uid);
     for (const uid of uids) {
       lastWrite.delete(uid);
       specs.enqueue(uid);
     }
     await specs.attempted(uids);
+    if (isCurrent && !isCurrent()) throw new Error("provisioning sync stopped during backfill");
     const outcomes = uids.map((uid) => lastWrite.get(uid));
     return {
       users: uids.length,
@@ -428,41 +520,15 @@ export function createProvisioningSync(deps: ProvisioningSyncDeps): Provisioning
     };
   }
 
+  function backfill(): Promise<BackfillSummary> {
+    return runBackfill();
+  }
+
   async function resync(): Promise<void> {
     await snapshot;
     for (const user of await deps.store.users.records.listAdmitted()) specs.enqueue(user.uid);
     for (const uid of refusals.keys()) mirrors.enqueue(uid);
     await deleteOrphans();
-  }
-
-  function needsSpec(uid: string, slug: string | null): boolean {
-    const seen = cache.get(uid);
-    return seen === undefined || seen.spec.slug !== slug;
-  }
-
-  function watchUsers(): WatchSubscription[] {
-    const onError = (error: unknown) => deps.log(`[provisioning] ⚠ user watch error: ${errorMessage(error)}`);
-    return [
-      deps.store.watch({ aggregate: "builders", filter: {} }, {
-        onEvent: (event) => {
-          if (event.kind !== "changes") return;
-          for (const { type, key, record } of event.changes) {
-            if (type === "removed") deletes.enqueue(key);
-            else if (record !== null && record.admitted && needsSpec(record.uid, record.slug)) specs.enqueue(record.uid);
-          }
-        },
-        onError,
-      }),
-      deps.store.watch({ aggregate: "assignments", filter: {} }, {
-        onEvent: (event) => {
-          if (event.kind !== "changes") return;
-          for (const { type, record } of event.changes) {
-            if (type === "added" && record !== null && cache.get(record.uid) === undefined) specs.enqueue(record.uid);
-          }
-        },
-        onError,
-      }),
-    ];
   }
 
   return {
@@ -481,54 +547,70 @@ export function createProvisioningSync(deps: ProvisioningSyncDeps): Provisioning
     backfill,
     snapshotLoaded: () => snapshot,
     start() {
-      const watch = startProvisioningWatch(deps.client, {
-        onSnapshot: async (items) => {
-          cache.clear();
-          for (const item of items) remember(item);
-          counters.watchConnected = true;
+      stopCurrent?.();
+      const generation = ++activeGeneration;
+      specs.reset();
+      mirrors.reset();
+      deletes.reset();
+      if (snapshotResolved) {
+        snapshotResolved = false;
+        snapshot = new Promise<void>((resolve) => {
+          resolveSnapshot = resolve;
+        });
+      }
+      const isCurrent = () => generation === activeGeneration;
+      const watch = startProvisioningSyncWatch(deps, {
+        cache,
+        counters,
+        specs,
+        mirrors,
+        deletes,
+        remember,
+        forget,
+        onSnapshotReady: () => {
+          snapshotResolved = true;
           resolveSnapshot();
-          specs.open();
-          mirrors.open();
-          deletes.open();
-          for (const item of items) mirrors.enqueue(item.uid);
-          await deleteOrphans();
         },
-        onChanges: async (changes) => {
-          counters.watchConnected = true;
-          for (const change of changes) {
-            if (change.kind === "deleted") {
-              forget(change.uid, change.resourceVersion);
-              continue;
-            }
-            remember(change.resource);
-            mirrors.enqueue(change.resource.uid);
-          }
+        deleteOrphans,
+        random,
+        isCurrent,
+      });
+      const subscriptions = subscribeUserWatches(deps, cache, { specs, deletes }, isCurrent);
+      void runJournaledBackfill(deps.store, () => runBackfill(isCurrent), now).then(
+        ({ journaled, result }) => {
+          if (!isCurrent()) return;
+          deps.log(
+            `[provisioning] spec backfill finished${journaled ? " and journaled" : ""}: ${result.users} admitted users, ${result.written} written, ${result.unchanged} unchanged, ${result.failed} failed and retrying`,
+          );
         },
-        onError: (error, consecutive) => {
-          counters.watchFailures += 1;
-          counters.watchConnected = false;
-          deps.log(`[provisioning] ⚠ provisioning service watch failed (${consecutive} in a row): ${errorMessage(error)}; retrying with backoff`);
+        (error: unknown) => {
+          if (!isCurrent()) return;
+          deps.log(`[provisioning] ❌ spec backfill failed: ${errorMessage(error)}; the next start resumes it`);
         },
-      }, { ...(deps.watchTimeoutSeconds === undefined ? {} : { timeoutSeconds: deps.watchTimeoutSeconds }), random });
-      const subscriptions = watchUsers();
-      void runJournaledBackfill(deps.store, backfill, now).then(
-        ({ journaled, result }) => deps.log(
-          `[provisioning] spec backfill finished${journaled ? " and journaled" : ""}: ${result.users} admitted users, ${result.written} written, ${result.unchanged} unchanged, ${result.failed} failed and retrying`,
-        ),
-        (error: unknown) => deps.log(`[provisioning] ❌ spec backfill failed: ${errorMessage(error)}; the next start resumes it`),
       );
       const resyncTimer = setInterval(() => {
-        resync().catch((error: unknown) => deps.log(`[provisioning] ⚠ periodic resync failed: ${errorMessage(error)}; the next one retries`));
+        if (!isCurrent()) return;
+        resync().catch((error: unknown) => {
+          if (isCurrent()) deps.log(`[provisioning] ⚠ periodic resync failed: ${errorMessage(error)}; the next one retries`);
+        });
       }, deps.resyncMs ?? PROVISIONING_SYNC_RESYNC_MS);
       resyncTimer.unref?.();
-      return () => {
+      let stopped = false;
+      const stop = () => {
+        if (stopped) return;
+        stopped = true;
+        if (stopCurrent === stop) stopCurrent = null;
+        if (activeGeneration === generation) activeGeneration += 1;
         clearInterval(resyncTimer);
         watch.stop();
         specs.stop();
         mirrors.stop();
         deletes.stop();
+        counters.watchConnected = false;
         for (const subscription of subscriptions) void subscription.close();
       };
+      stopCurrent = stop;
+      return stop;
     },
   };
 }

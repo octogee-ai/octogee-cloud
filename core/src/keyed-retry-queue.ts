@@ -10,6 +10,7 @@ export interface KeyedRetryQueue {
   enqueue(key: string): void;
   exclusive<T>(key: string, body: () => Promise<T>): Promise<T>;
   open(): void;
+  reset(): void;
   stop(): void;
   settled(keys: readonly string[]): Promise<void>;
   attempted(keys: readonly string[]): Promise<void>;
@@ -29,6 +30,7 @@ export function createKeyedRetryQueue(options: KeyedRetryQueueOptions): KeyedRet
   const listeners = new Set<() => void>();
   let opened = false;
   let stopped = false;
+  let epoch = 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
 
   function notify(): void {
@@ -66,20 +68,26 @@ export function createKeyedRetryQueue(options: KeyedRetryQueueOptions): KeyedRet
       if (entry.dueAt > now()) break;
       pending.delete(key);
       running.add(key);
-      void run(key, entry.attempts);
+      void run(key, entry.attempts, epoch);
     }
     schedule();
   }
 
-  async function run(key: string, attempts: number): Promise<void> {
+  async function run(key: string, attempts: number, runEpoch: number): Promise<void> {
     try {
       await options.process(key);
     } catch (error) {
-      options.onError(key, error, attempts + 1);
-      pending.set(key, { attempts: attempts + 1, dueAt: now() + options.retryDelayMs(attempts) });
+      if (runEpoch === epoch) {
+        options.onError(key, error, attempts + 1);
+        if (!stopped) {
+          pending.set(key, { attempts: attempts + 1, dueAt: now() + options.retryDelayMs(attempts) });
+        }
+      }
     } finally {
       running.delete(key);
-      runs.set(key, (runs.get(key) ?? 0) + 1);
+      if (runEpoch === epoch) {
+        runs.set(key, (runs.get(key) ?? 0) + 1);
+      }
       notify();
       schedule();
     }
@@ -127,11 +135,23 @@ export function createKeyedRetryQueue(options: KeyedRetryQueueOptions): KeyedRet
       }
     },
     open() {
+      if (stopped) return;
       opened = true;
       schedule();
     },
+    reset() {
+      epoch += 1;
+      stopped = false;
+      opened = false;
+      pending.clear();
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+    },
     stop() {
+      epoch += 1;
       stopped = true;
+      opened = false;
+      pending.clear();
       if (timer !== null) clearTimeout(timer);
       timer = null;
       notify();

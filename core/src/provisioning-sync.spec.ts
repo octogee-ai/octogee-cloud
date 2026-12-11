@@ -1173,5 +1173,29 @@ describe("resync and backfill completion", () => {
     expect(logs.some((line) => line.includes("2 admitted users, 1 written, 0 unchanged, 1 failed and retrying"))).toBe(true);
     expect(instance.specFailures()).toEqual([expect.objectContaining({ uid: "u9", reason: expect.stringContaining("no account document") })]);
   });
+
+  it("resumes backfill and provisions new signups after stop and restart on leader re-acquisition", async () => {
+    seedUser("u1", "lin");
+    const instance = sync();
+
+    const stopFirst = instance.start();
+    await instance.snapshotLoaded();
+    await until(() => fake.resources.has("u1"));
+    await until(() => logs.some((line) => line.includes("1 admitted users, 1 written, 0 unchanged, 0 failed and retrying")));
+    stopFirst();
+
+    logs.length = 0;
+    const stopSecond = instance.start();
+    stoppers.push(stopSecond);
+    await instance.snapshotLoaded();
+    await until(() => logs.some((line) => line.includes("1 admitted users, 0 written, 1 unchanged, 0 failed and retrying")));
+
+    seedUser("u2", "ada");
+    await emitBuilders([{ type: "added", key: "u2" }]);
+    await until(() => fake.resources.has("u2"));
+
+    expect(fake.resources.get("u2")?.spec.slug).toBe("ada");
+    expect(instance.counters.specWrites.created).toBe(2);
+  });
 });
 
