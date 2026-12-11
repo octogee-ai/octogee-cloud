@@ -2688,7 +2688,10 @@ describe("Isolated prelaunch config", () => {
       expect(patch.agents.defaults.compaction).toEqual({ keepRecentTokens: 4096 });
       expect(patch.plugins.allow).toEqual(expect.arrayContaining(["octogee-voice-tools", "talk-voice", "browser"]));
       expect(patch.plugins.entries["octogee-voice-tools"].enabled).toBe(true);
-      expect(JSON.parse(fs.readFileSync(path.join(repo, "openclaw.json"), "utf8"))).toEqual(accepted);
+      expect(JSON.parse(fs.readFileSync(path.join(repo, "openclaw.json"), "utf8"))).toEqual({
+        ...accepted, agents: { ...accepted.agents, defaults: { compaction: { keepRecentTokens: 4096 } } },
+      });
+      expect(JSON.parse(execFileSync("git", ["show", "HEAD:openclaw.json"], { cwd: repo, encoding: "utf8" }))).toEqual(accepted);
       expect(fs.readdirSync(root).filter(name => name.startsWith(".prelaunch-"))).toEqual([]);
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });

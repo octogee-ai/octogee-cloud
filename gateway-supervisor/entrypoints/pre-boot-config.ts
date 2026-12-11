@@ -107,7 +107,7 @@ function removeSharedToolProfile(config: OpenClawConfig): boolean {
   return Object.hasOwn(tools, "profile") && Reflect.deleteProperty(tools, "profile");
 }
 
-function removeRetiredCompactionMode(config: OpenClawConfig): boolean {
+export function removeRetiredCompactionMode(config: OpenClawConfig): boolean {
   const agents = objectProperty(config, "agents");
   const compaction = objectProperty(objectProperty(agents, "defaults"), "compaction");
   return compaction !== null && Object.hasOwn(compaction, "mode") && Reflect.deleteProperty(compaction, "mode");
