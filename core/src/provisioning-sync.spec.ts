@@ -1197,5 +1197,70 @@ describe("resync and backfill completion", () => {
     expect(fake.resources.get("u2")?.spec.slug).toBe("ada");
     expect(instance.counters.specWrites.created).toBe(2);
   });
+
+  it("leaves the backfill audit in-progress when stopped before onSnapshot and completes it on restart", async () => {
+    seedUser("u1", "lin");
+    let clock = 10_000;
+    const baseClient = client();
+    let releaseFirstList: (() => void) | undefined;
+    let listCalls = 0;
+    const delayedClient = {
+      ...baseClient,
+      listAllProvisionings: async () => {
+        listCalls += 1;
+        if (listCalls === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirstList = resolve;
+          });
+        }
+        return baseClient.listAllProvisionings();
+      },
+    };
+    const instance = createProvisioningSync({
+      store: store(),
+      client: delayedClient,
+      documents: { account: async (uid) => ACCOUNTS[uid] },
+      projection: recordingProjection(),
+      proxyUrl: null,
+      log: logInto(),
+      now: () => clock,
+      watchTimeoutSeconds: 1,
+      retry: { baseDelayMs: 1, maxDelayMs: 2 },
+    });
+
+    const stopFirst = instance.start();
+    await until(() => audit()?.status === "in-progress" && listCalls === 1);
+    stopFirst();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(audit()?.status).toBe("in-progress");
+
+    clock += 10;
+    const stopSecond = instance.start();
+    stoppers.push(stopSecond);
+    releaseFirstList?.();
+    await instance.snapshotLoaded();
+    await until(() => audit()?.status === "completed");
+
+    expect(fake.resources.has("u1")).toBe(true);
+    expect(logs.some((line) => line.includes("1 admitted users, 1 written, 0 unchanged, 0 failed and retrying"))).toBe(true);
+  });
+
+  it("clears leader-local cache, failures, and readiness when stepping down", async () => {
+    seedUser("u1", "lin");
+    seedUser("u9", "nouser");
+    const instance = sync();
+
+    const stopFirst = instance.start();
+    await instance.snapshotLoaded();
+    await until(() => instance.observed("u1") !== undefined && instance.specFailures().length === 1);
+
+    stopFirst();
+
+    expect(instance.observed("u1")).toBeUndefined();
+    expect(instance.readiness("u1")).toBeNull();
+    expect(instance.specFailures()).toEqual([]);
+    expect(instance.mirrorRefusals()).toEqual([]);
+    expect(instance.counters.watchConnected).toBe(false);
+  });
 });
 

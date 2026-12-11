@@ -146,6 +146,7 @@ export function createKeyedRetryQueue(options: KeyedRetryQueueOptions): KeyedRet
       pending.clear();
       if (timer !== null) clearTimeout(timer);
       timer = null;
+      notify();
     },
     stop() {
       epoch += 1;
