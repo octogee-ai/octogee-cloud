@@ -59,6 +59,8 @@ export type AgentModelBrokerProvider = "anthropic" | "openrouter" | "openai" | "
 export interface OpenRouterBrokerModelInput {
   baseUrl: string;
   model: string;
+  api?: PlatformBrokerApi;
+  modelBaseUrl?: string;
   contextTokens?: number;
   input?: readonly ModelInputModality[];
   maxOutputTokens?: number;
@@ -70,6 +72,7 @@ export interface OpenRouterBrokerProviderConfigInput extends OpenRouterBrokerMod
 }
 
 export type PlatformBrokerApi = "openai-completions" | "openai-responses" | "anthropic-messages";
+const OPENAI_COMPLETIONS_API = "openai-completions" as const;
 
 export interface OpenRouterBrokerProviderConfig {
   api: "openai-completions";
@@ -81,6 +84,8 @@ export interface OpenRouterBrokerProviderConfig {
 export interface OpenRouterBrokerModelConfig {
   id: string;
   name: string;
+  api?: PlatformBrokerApi;
+  baseUrl?: string;
   contextTokens?: number;
   contextWindow?: number;
   input?: ModelInputModality[];
@@ -108,7 +113,7 @@ export function openRouterBrokerProviderConfig(
   input: OpenRouterBrokerProviderConfigInput,
 ): OpenRouterBrokerProviderConfig {
   return {
-    api: "openai-completions",
+    api: OPENAI_COMPLETIONS_API,
     baseUrl: input.baseUrl,
     apiKey: input.apiKey,
     models: [
@@ -118,11 +123,16 @@ export function openRouterBrokerProviderConfig(
 }
 
 export function openRouterBrokerModelConfig(
-  input: Pick<OpenRouterBrokerModelInput, "model" | "contextTokens" | "input" | "maxOutputTokens" | "reasoning">,
+  input: Pick<
+    OpenRouterBrokerModelInput,
+    "model" | "api" | "modelBaseUrl" | "contextTokens" | "input" | "maxOutputTokens" | "reasoning"
+  >,
 ): OpenRouterBrokerModelConfig {
   return {
     id: input.model,
     name: input.model,
+    ...(input.api !== undefined ? { api: input.api } : {}),
+    ...(input.modelBaseUrl !== undefined ? { baseUrl: input.modelBaseUrl } : {}),
     ...(typeof input.contextTokens === "number"
       ? { contextTokens: input.contextTokens, contextWindow: input.contextTokens }
       : {}),
@@ -222,7 +232,12 @@ export function openRouterBrokerModelsJson(
 
 export interface OpenRouterBrokerCatalogInput {
   baseUrl: string;
-  models: Array<Pick<OpenRouterBrokerModelInput, "model" | "contextTokens" | "input" | "maxOutputTokens" | "reasoning">>;
+  models: Array<
+    Pick<
+      OpenRouterBrokerModelInput,
+      "model" | "api" | "modelBaseUrl" | "contextTokens" | "input" | "maxOutputTokens" | "reasoning"
+    >
+  >;
 }
 
 export function openRouterCatalogInputForBaseUrl(baseUrl: string): OpenRouterBrokerCatalogInput {
@@ -264,11 +279,21 @@ export function metaCatalogInputForBaseUrl(baseUrl: string): OpenRouterBrokerCat
   };
 }
 
+function trimTrailingSlashes(value: string): string {
+  let out = value;
+  while (out.endsWith("/")) out = out.slice(0, -1);
+  return out;
+}
+
 export function vertexCatalogInputForBaseUrl(baseUrl: string): OpenRouterBrokerCatalogInput {
+  const openAiBaseUrl = `${trimTrailingSlashes(baseUrl)}/v1`;
   return {
     baseUrl,
     models: modelCatalogForProvider("vertex").map((entry) => ({
       model: entry.id.replace(/^vertex\//, ""),
+      ...(entry.api === OPENAI_COMPLETIONS_API
+        ? { api: OPENAI_COMPLETIONS_API, modelBaseUrl: openAiBaseUrl }
+        : {}),
       ...(typeof entry.contextTokens === "number" ? { contextTokens: entry.contextTokens } : {}),
       ...(entry.input ? { input: entry.input } : {}),
       ...(entry.maxOutputTokens !== undefined ? { maxOutputTokens: entry.maxOutputTokens } : {}),
@@ -287,7 +312,7 @@ export function openRouterBrokerCatalogJson(
   return {
     providers: {
       [OPENROUTER_BROKER_PROVIDER_ID]: {
-        api: "openai-completions",
+        api: OPENAI_COMPLETIONS_API,
         baseUrl: input.baseUrl,
         models: input.models.map(openRouterBrokerModelConfig),
       },
@@ -437,7 +462,7 @@ export function upsertOpenRouterBrokerCatalog(
   return upsertPlatformBrokerCatalog(agentDir, input, {
     providerId: OPENROUTER_BROKER_PROVIDER_ID,
     marker: OPENROUTER_PLATFORM_MARKER,
-    api: "openai-completions",
+    api: OPENAI_COMPLETIONS_API,
   });
 }
 

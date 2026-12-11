@@ -353,6 +353,7 @@ llmBroker:
     projectId: ""
     location: global
     houseModel: "claude-haiku-4-5@20251001"
+    geminiHouseModel: "gemini-3.1-flash-lite"
     # Claude list prices, verified 2026-10-29:
     # https://platform.claude.com/docs/en/about-claude/pricing
     modelPrices:
@@ -392,6 +393,67 @@ llmBroker:
         cacheReadPerMTok: 0.1
         cacheWrite5mPerMTok: 1.25
         cacheWrite1hPerMTok: 2
+      google/gemini-3.1-flash-lite:
+        inputPerMTok: 0.25
+        outputPerMTok: 1.5
+        cacheReadPerMTok: 0.025
+        cacheWrite5mPerMTok: 0
+        cacheWrite1hPerMTok: 0
+      google/gemini-3.5-flash-lite:
+        inputPerMTok: 0.3
+        outputPerMTok: 2.5
+        cacheReadPerMTok: 0.03
+        cacheWrite5mPerMTok: 0
+        cacheWrite1hPerMTok: 0
+      google/gemini-3-flash-preview:
+        inputPerMTok: 0.5
+        outputPerMTok: 3
+        cacheReadPerMTok: 0.05
+        cacheWrite5mPerMTok: 0
+        cacheWrite1hPerMTok: 0
+      google/gemini-3.8-flash:
+        inputPerMTok: 1.5
+        outputPerMTok: 7.5
+        cacheReadPerMTok: 0.15
+        cacheWrite5mPerMTok: 0
+        cacheWrite1hPerMTok: 0
+      google/gemini-3.5-flash:
+        inputPerMTok: 1.5
+        outputPerMTok: 9
+        cacheReadPerMTok: 0.15
+        cacheWrite5mPerMTok: 0
+        cacheWrite1hPerMTok: 0
+      google/gemini-3.1-pro-preview:
+        inputPerMTok: 2
+        outputPerMTok: 12
+        cacheReadPerMTok: 0.2
+        cacheWrite5mPerMTok: 0
+        cacheWrite1hPerMTok: 0
+        longContext:
+          aboveInputTokens: 200000
+          inputPerMTok: 4
+          outputPerMTok: 18
+          cacheReadPerMTok: 0.4
+          cacheWrite5mPerMTok: 0
+          cacheWrite1hPerMTok: 0
+      google/gemini-4-hydrogen:
+        inputPerMTok: 1.5
+        outputPerMTok: 7.5
+        cacheReadPerMTok: 0.075
+        cacheWrite5mPerMTok: 0
+        cacheWrite1hPerMTok: 0
+      google/gemini-4-neon:
+        inputPerMTok: 3
+        outputPerMTok: 15
+        cacheReadPerMTok: 0.15
+        cacheWrite5mPerMTok: 0
+        cacheWrite1hPerMTok: 0
+      google/gemini-4-carbon:
+        inputPerMTok: 4
+        outputPerMTok: 20
+        cacheReadPerMTok: 0.2
+        cacheWrite5mPerMTok: 0
+        cacheWrite1hPerMTok: 0
   providerSecret:
     name: octogee-anthropic
     key: api_key

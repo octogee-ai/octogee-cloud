@@ -378,11 +378,18 @@ const USER_DISK_MODEL_PROVIDERS = [
   { id: "platform-vertex", env: "PLATFORM_VERTEX_BASE_URL", catalog: "vertex", api: "anthropic-messages" },
 ];
 
+function trimTrailingSlashes(value) {
+  let out = value;
+  while (out.endsWith("/")) out = out.slice(0, -1);
+  return out;
+}
+
 function userDiskModelProviders(env) {
   const providers = {};
   for (const provider of USER_DISK_MODEL_PROVIDERS) {
     const baseUrl = env[provider.env]?.trim();
     if (!baseUrl) continue;
+    const openAiBaseUrl = `${trimTrailingSlashes(baseUrl)}/v1`;
     providers[provider.id] = {
       api: provider.api,
       baseUrl,
@@ -390,6 +397,9 @@ function userDiskModelProviders(env) {
       models: modelCatalogForProvider(provider.catalog).map((entry) => ({
         id: entry.id.replace(/^vertex\//u, ""),
         name: entry.id.replace(/^vertex\//u, ""),
+        ...(provider.id === "platform-vertex" && entry.api === "openai-completions"
+          ? { api: entry.api, baseUrl: openAiBaseUrl }
+          : {}),
         ...(entry.contextTokens !== undefined
           ? { contextTokens: entry.contextTokens, contextWindow: entry.contextTokens } : {}),
         ...(entry.input ? { input: [...entry.input] } : {}),

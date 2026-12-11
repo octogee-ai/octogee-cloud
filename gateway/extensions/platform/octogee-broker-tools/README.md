@@ -35,7 +35,8 @@ whose configured base URL matches its environment variable, it:
 1. resolves the agent's own credential for that provider;
 2. reads `<broker>/v1/catalog` with that credential;
 3. keeps the response only when it names the same agent, provider and model
-   purpose, and offers a route for the provider's configured API;
+   purpose, and offers a route for the provider's configured API (and each
+   model's API, when declared);
 4. resolves the credential and the agent again before returning any rows.
 
 Each read stops after 2 MiB or eight seconds, and nothing is cached. Costs are

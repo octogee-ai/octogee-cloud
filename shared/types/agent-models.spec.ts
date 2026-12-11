@@ -50,6 +50,18 @@ describe("model refs", () => {
     expect(platformModelRefs()).not.toContain("vertex/claude-sonnet-5");
     expect(MODEL_CATALOG).not.toContain(entry);
     expect(resolveHouseModel(ref)).toEqual({ ref, provider: "vertex", upstreamModelId: "claude-sonnet-5" });
+
+    const geminiEntry = modelCatalogEntryFor("vertex", "vertex/gemini-3.1-flash-lite")!;
+    const geminiRef = "platform-vertex/gemini-3.1-flash-lite";
+    expect(modelRefForCatalogEntry(geminiEntry)).toBe(geminiRef);
+    expect(catalogEntryForModelRef(geminiRef)).toBe(geminiEntry);
+    expect(platformModelRefs()).toContain(geminiRef);
+    expect(MODEL_CATALOG).not.toContain(geminiEntry);
+    expect(resolveHouseModel(geminiRef)).toEqual({
+      ref: geminiRef,
+      provider: "vertex",
+      upstreamModelId: "gemini-3.1-flash-lite",
+    });
   });
 
   it("round-trips every catalog entry through platformModelRefs", () => {

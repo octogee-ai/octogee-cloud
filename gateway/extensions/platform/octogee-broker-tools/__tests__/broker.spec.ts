@@ -28,16 +28,34 @@ describe("credential-scoped catalog", () => {
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
-  it("lists the Vertex rail's Claude models under platform-vertex with bare ids", async () => {
+  it("lists the Vertex rail's Claude and Gemini models under platform-vertex with bare ids and per-model baseUrl", async () => {
     const ctx = context(); const configured = ctx.config.models.providers["platform-openai"];
     ctx.config.models.providers = { "platform-vertex": { ...configured, api: "anthropic-messages" } }; ctx.env = { PLATFORM_VERTEX_BASE_URL: configured.baseUrl };
-    const payload = catalog(); payload.provider = "vertex"; payload.routes = [{ method: "POST", path: "/v1/messages" }];
-    payload.models[0] = { ...payload.models[0], provider: "vertex", id: "vertex/claude-sonnet-5", label: "Claude Sonnet 5" };
+    const payload = catalog(); payload.provider = "vertex";
+    payload.routes = [{ method: "POST", path: "/v1/messages" }, { method: "POST", path: "/v1/chat/completions" }];
+    payload.models = [
+      { ...payload.models[0], provider: "vertex", id: "vertex/claude-sonnet-5", api: "anthropic-messages", label: "Claude Sonnet 5" },
+      { ...payload.models[0], provider: "vertex", id: "vertex/gemini-3.1-flash-lite", api: "openai-completions", label: "Gemini 3.1 Flash Lite" },
+    ];
     const adapter = createBrokerCatalog(async () => Response.json(payload));
     const result = await adapter.runtime(ctx) as any;
     expect(result.providers["platform-vertex"].api).toBe("anthropic-messages");
+    expect(result.providers["platform-vertex"].baseUrl).toBe("https://broker.example");
     expect(result.providers["platform-vertex"].models[0]).toMatchObject({ id: "claude-sonnet-5", api: "anthropic-messages" });
-    expect((await adapter.picker(ctx))[0]).toMatchObject({ provider: "platform-vertex", model: "claude-sonnet-5" });
+    expect(result.providers["platform-vertex"].models[0]).not.toHaveProperty("baseUrl");
+    expect(result.providers["platform-vertex"].models[1]).toMatchObject({
+      id: "gemini-3.1-flash-lite",
+      api: "openai-completions",
+      baseUrl: "https://broker.example/v1",
+    });
+    expect(await adapter.picker(ctx)).toMatchObject([
+      { provider: "platform-vertex", model: "claude-sonnet-5" },
+      { provider: "platform-vertex", model: "gemini-3.1-flash-lite" },
+    ]);
+
+    const anthropicOnly = { ...payload, routes: [{ method: "POST", path: "/v1/messages" }] };
+    const filtered = await createBrokerCatalog(async () => Response.json(anthropicOnly)).runtime(ctx) as any;
+    expect(filtered.providers["platform-vertex"].models.map((m: { id: string }) => m.id)).toEqual(["claude-sonnet-5"]);
   });
   it("keeps the vendor prefix on OpenRouter model ids", async () => {
     const ctx = context(); const configured = ctx.config.models.providers["platform-openai"];

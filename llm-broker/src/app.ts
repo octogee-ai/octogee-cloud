@@ -56,11 +56,14 @@ import {
   type RailMeter,
 } from "@octogee/core/model-broker/rails";
 import type { ModelBrokerOwnerAccessResolver, ModelBrokerOwnerResolver } from "./owner-access.js";
-import { modelCatalogForProvider } from "@octogee/shared/types/model-catalog";
+import { modelCatalogEntryFor, modelCatalogForProvider } from "@octogee/shared/types/model-catalog";
 import {
   VertexRequestError,
   computeVertexCost,
+  translateVertexChatCompletionsRequest,
   translateVertexMessagesRequest,
+  vertexModelsList,
+  vertexOpenAiUpstreamUrl,
   vertexUpstreamUrl,
   type VertexModelPriceTable,
   type VertexProviderConfig,
@@ -95,6 +98,7 @@ export interface LlmBrokerAppDeps {
   providerUpstreamBaseUrls?: Partial<Record<ModelBrokerProvider, string | undefined>>;
   houseModel?: string;
   providerHouseModels?: Partial<Record<ModelBrokerProvider, string | undefined>>;
+  vertexGeminiHouseModel?: string;
   resolveHouseModel?: () => Promise<ResolvedHouseModel | null>;
   requireHouseModelProvider?: boolean;
   fetchImpl?: typeof fetch;
@@ -122,6 +126,7 @@ const DEFAULT_HOUSE_MODEL = "claude-haiku-4-5";
 const DEFAULT_OPENROUTER_HOUSE_MODEL = "z-ai/glm-5.2";
 const DEFAULT_OPENAI_HOUSE_MODEL = "gpt-6-luna";
 const DEFAULT_VERTEX_HOUSE_MODEL = "claude-haiku-4-5@20251001";
+const DEFAULT_VERTEX_GEMINI_HOUSE_MODEL = "gemini-3.1-flash-lite";
 const PLATFORM_OPENAI_EMBEDDING_MODEL = "text-embedding-3-small";
 const DEFAULT_BODY_LIMIT = "32mb";
 const DEFAULT_UPSTREAM_HEADER_TIMEOUT_MS = 120_000;
@@ -213,16 +218,22 @@ const ALLOWED_ANTHROPIC_ENDPOINTS = new Set([
   "POST /v1/messages/count_tokens",
 ]);
 
+const CHAT_COMPLETIONS_PATH = "/v1/chat/completions";
+
 const ALLOWED_OPENROUTER_ENDPOINTS = new Set([
   "GET /v1/models",
-  "POST /v1/chat/completions",
+  `POST ${CHAT_COMPLETIONS_PATH}`,
 ]);
 
-const ALLOWED_VERTEX_ENDPOINTS = new Set(["POST /v1/messages"]);
+const ALLOWED_VERTEX_ENDPOINTS = new Set([
+  "GET /v1/models",
+  "POST /v1/messages",
+  `POST ${CHAT_COMPLETIONS_PATH}`,
+]);
 
 const ALLOWED_OPENAI_MODEL_ENDPOINTS = new Set([
   "GET /v1/models",
-  "POST /v1/chat/completions",
+  `POST ${CHAT_COMPLETIONS_PATH}`,
   "POST /v1/responses",
 ]);
 
@@ -405,11 +416,15 @@ function shouldMeter(
   upstream: globalThis.Response,
 ): boolean {
   if (req.method.toUpperCase() !== "POST" || !upstream.ok) return false;
-  return provider === "anthropic" || provider === "vertex"
-    ? url.pathname === "/v1/messages"
-    : url.pathname === "/v1/chat/completions" ||
-        (provider === "openai" && ["/v1/embeddings", "/v1/responses"].includes(url.pathname)) ||
-        (provider === "meta" && url.pathname === "/v1/responses");
+  if (provider === "anthropic") return url.pathname === "/v1/messages";
+  if (provider === "vertex") {
+    return url.pathname === "/v1/messages" || url.pathname === CHAT_COMPLETIONS_PATH;
+  }
+  return (
+    url.pathname === CHAT_COMPLETIONS_PATH ||
+    (provider === "openai" && ["/v1/embeddings", "/v1/responses"].includes(url.pathname)) ||
+    (provider === "meta" && url.pathname === "/v1/responses")
+  );
 }
 
 function positiveFiniteNumber(value: unknown): number | null {
@@ -596,9 +611,22 @@ function numberOrZero(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
 }
 
-// OpenAI-format prompt_tokens INCLUDES cached tokens; split them out so cache
-// reads are priced at the discounted rate instead of full input price.
-function normalizeOpenAiUsage(value: unknown): AnthropicTokenUsage | null {
+function openAiOutputTokens(data: Record<string, unknown>, includeReasoningTokens: boolean): number {
+  const completionTokens = numberOrZero(data.completion_tokens);
+  if (!includeReasoningTokens) return completionTokens;
+  const completionDetails = objectRecord(data.completion_tokens_details);
+  const reasoningTokens = numberOrZero(completionDetails?.reasoning_tokens);
+  const promptTokens = numberOrZero(data.prompt_tokens);
+  const totalTokenCount = numberOrZero(data.total_tokens);
+  const completionIncludesReasoning =
+    totalTokenCount > 0 && reasoningTokens > 0 && promptTokens + completionTokens >= totalTokenCount;
+  return completionIncludesReasoning ? completionTokens : completionTokens + reasoningTokens;
+}
+
+function normalizeOpenAiUsage(
+  value: unknown,
+  options?: { includeReasoningTokens?: boolean },
+): AnthropicTokenUsage | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const data = value as Record<string, unknown>;
   const details = objectRecord(data.prompt_tokens_details);
@@ -606,7 +634,7 @@ function normalizeOpenAiUsage(value: unknown): AnthropicTokenUsage | null {
   const cachedTokens = Math.min(promptTokens, numberOrZero(details?.cached_tokens));
   const usage = {
     inputTokens: promptTokens - cachedTokens,
-    outputTokens: numberOrZero(data.completion_tokens),
+    outputTokens: openAiOutputTokens(data, options?.includeReasoningTokens === true),
     cacheCreationInputTokens: 0,
     cacheReadInputTokens: cachedTokens,
   };
@@ -657,11 +685,40 @@ function extractOpenAiResponsesUsage(payload: unknown): AnthropicPayloadExtracti
   };
 }
 
+function extractVertexChatCompletionsUsage(payload: unknown): AnthropicPayloadExtraction {
+  const data = objectRecord(payload);
+  if (!data) {
+    return { usage: null, model: null, messageId: null, invalidUsageFields: [], reportedCostUsd: null };
+  }
+  const rawUsage = objectRecord(data.usage);
+  const promptDetails = objectRecord(rawUsage?.prompt_tokens_details);
+  const completionDetails = objectRecord(rawUsage?.completion_tokens_details);
+  const invalidUsageFields = [
+    ...invalidOpenAiUsageFields(rawUsage),
+    ...invalidOpenAiUsageFields(promptDetails, ["cached_tokens"]).map(
+      (field) => `prompt_tokens_details.${field}`,
+    ),
+    ...invalidOpenAiUsageFields(completionDetails, ["reasoning_tokens"]).map(
+      (field) => `completion_tokens_details.${field}`,
+    ),
+  ];
+  return {
+    usage: normalizeOpenAiUsage(rawUsage, { includeReasoningTokens: true }),
+    model: nonEmptyString(data.model),
+    messageId: nonEmptyString(data.id),
+    invalidUsageFields,
+    reportedCostUsd: null,
+  };
+}
+
 function usageExtractor(provider: ModelBrokerProvider, pathname: string): PayloadUsageExtractor {
   if ((provider === "openai" || provider === "meta") && pathname === "/v1/responses") return extractOpenAiResponsesUsage;
-  return provider === "anthropic" || provider === "vertex"
-    ? extractAnthropicPayloadUsage
-    : extractOpenRouterPayloadUsage;
+  if (provider === "vertex") {
+    return pathname === CHAT_COMPLETIONS_PATH
+      ? extractVertexChatCompletionsUsage
+      : extractAnthropicPayloadUsage;
+  }
+  return provider === "anthropic" ? extractAnthropicPayloadUsage : extractOpenRouterPayloadUsage;
 }
 
 const PROVIDER_LABELS: Record<ModelBrokerProvider, string> = {
@@ -1368,15 +1425,37 @@ async function writeUpstreamResponse(
   }
 }
 
+function defaultHouseModelForRequest(args: {
+  provider: ModelBrokerProvider;
+  pathname: string;
+  houseModels: Record<ModelBrokerProvider, string>;
+  vertexGeminiHouseModel: string;
+}): string {
+  if (args.provider === "vertex" && args.pathname === CHAT_COMPLETIONS_PATH) {
+    return args.vertexGeminiHouseModel;
+  }
+  return args.houseModels[args.provider];
+}
+
+function vertexDialMatchesEndpoint(dial: ResolvedHouseModel, pathname: string): boolean {
+  const entry = modelCatalogEntryFor("vertex", dial.upstreamModelId);
+  const api = entry?.api ?? "anthropic-messages";
+  return pathname === CHAT_COMPLETIONS_PATH
+    ? api === "openai-completions"
+    : api === "anthropic-messages";
+}
+
 async function effectiveHouseModel(args: {
   gate: GateDecisionAllowed;
   provider: ModelBrokerProvider;
+  pathname: string;
   houseModels: Record<ModelBrokerProvider, string>;
+  vertexGeminiHouseModel: string;
   resolveHouseModel: LlmBrokerAppDeps["resolveHouseModel"];
   requireHouseModelProvider?: boolean | undefined;
   onError: (err: unknown) => void;
 }): Promise<string | GateDecisionDenied> {
-  const houseModel = args.houseModels[args.provider];
+  const houseModel = defaultHouseModelForRequest(args);
   if (!args.gate.degrade || !args.gate.houseModelDial) return houseModel;
   let dial: ResolvedHouseModel | null | undefined;
   try {
@@ -1384,7 +1463,12 @@ async function effectiveHouseModel(args: {
   } catch (err) {
     args.onError(err);
   }
-  if (dial?.provider === args.provider) return dial.upstreamModelId;
+  if (
+    dial?.provider === args.provider &&
+    (args.provider !== "vertex" || vertexDialMatchesEndpoint(dial, args.pathname))
+  ) {
+    return dial.upstreamModelId;
+  }
   if (!args.requireHouseModelProvider) return houseModel;
   if (!dial) return { allowed: false, status: 503, error: "Allowance model temporarily unavailable" };
   return { allowed: false, status: 402, error: "Use the configured allowance model for this request" };
@@ -1401,6 +1485,7 @@ async function logAndForwardAllowed(args: {
   upstreamBaseUrl: string;
   vertex?: VertexBrokerConfig;
   houseModels: Record<ModelBrokerProvider, string>;
+  vertexGeminiHouseModel: string;
   resolveHouseModel: LlmBrokerAppDeps["resolveHouseModel"];
   requireHouseModelProvider?: boolean | undefined;
   requestModel: string | null;
@@ -1418,7 +1503,9 @@ async function logAndForwardAllowed(args: {
   const houseModel = await effectiveHouseModel({
     gate,
     provider: record.provider,
+    pathname: args.url.pathname,
     houseModels: args.houseModels,
+    vertexGeminiHouseModel: args.vertexGeminiHouseModel,
     resolveHouseModel: args.resolveHouseModel,
     requireHouseModelProvider: args.requireHouseModelProvider,
     onError: args.onMeteringError,
@@ -1455,7 +1542,7 @@ function includeOpenRouterUsageForRequest(
   return (
     record.provider === "openrouter" &&
     req.method.toUpperCase() === "POST" &&
-    url.pathname === "/v1/chat/completions"
+    url.pathname === CHAT_COMPLETIONS_PATH
   );
 }
 
@@ -1524,17 +1611,23 @@ class VertexUnpricedModelError extends Error {
 
 function vertexUpstreamCall(args: {
   req: Request;
+  url: URL;
   vertex: VertexBrokerConfig;
   accessToken: string;
   body: unknown;
 }): UpstreamCall {
-  const translated = translateVertexMessagesRequest({
-    body: args.body,
-    betaHeader: args.req.get("anthropic-beta"),
-  });
+  const isChatCompletions = args.url.pathname === CHAT_COMPLETIONS_PATH;
+  const translated = isChatCompletions
+    ? translateVertexChatCompletionsRequest({ body: args.body })
+    : translateVertexMessagesRequest({
+        body: args.body,
+        betaHeader: args.req.get("anthropic-beta"),
+      });
   if (!args.vertex.prices[translated.model]) throw new VertexUnpricedModelError(translated.model);
   return {
-    url: vertexUpstreamUrl(args.vertex, translated.model, translated.stream),
+    url: isChatCompletions
+      ? vertexOpenAiUpstreamUrl(args.vertex)
+      : vertexUpstreamUrl(args.vertex, translated.model, translated.stream),
     headers: vertexUpstreamHeaders(args.req, args.accessToken),
     body: translated.body,
     requestModel: translated.model,
@@ -1565,6 +1658,7 @@ function upstreamCallFor(args: {
     if (!args.vertex) throw new Error("vertex upstream is not configured");
     return vertexUpstreamCall({
       req: args.req,
+      url: args.url,
       vertex: args.vertex,
       accessToken: args.providerKey.apiKey,
       body: args.body,
@@ -1616,6 +1710,18 @@ async function forwardAllowed(args: {
   log?: (msg: string, fields?: Record<string, unknown>) => void;
 }): Promise<void> {
   const { req, res, url, record, providerKey, gate } = args;
+  if (
+    record.provider === "vertex" &&
+    req.method.toUpperCase() === "GET" &&
+    url.pathname === "/v1/models"
+  ) {
+    if (!args.vertex) {
+      res.status(503).json({ error: "vertex upstream is not configured" });
+      return;
+    }
+    res.json(vertexModelsList(args.vertex.prices));
+    return;
+  }
   const meter = args.rail.meter({ grant: args.grant, gate, ownerUid: record.ownerUid ?? null });
   const rewrittenBody = rewriteRequestBody({
     body: req.body,
@@ -1912,6 +2018,7 @@ interface BrokerRequestHandlerOptions {
   fetchImpl: typeof fetch;
   upstreamBaseUrls: Record<ModelBrokerProvider, string>;
   houseModels: Record<ModelBrokerProvider, string>;
+  vertexGeminiHouseModel: string;
   now: () => number;
   upstreamHeaderTimeoutMs: number;
   reservations: InFlightSpendReservationTracker;
@@ -2180,7 +2287,7 @@ function createBrokerRequestHandler(options: BrokerRequestHandlerOptions) {
     try {
       const context = await resolveBrokerRequest(options, req, res);
       if (!context) return;
-      const { deps, fetchImpl, upstreamBaseUrls, houseModels, now, upstreamHeaderTimeoutMs } = options;
+      const { deps, fetchImpl, upstreamBaseUrls, houseModels, vertexGeminiHouseModel, now, upstreamHeaderTimeoutMs } = options;
       const { url, record, requestModel, requestMetadata, providerKey, grant } = context;
       const logGate = brokerGateLogger(deps, context);
       const ownerKey = windowOwnerKey({ gatewayId: record.gatewayId, ownerUid: record.ownerUid });
@@ -2239,6 +2346,7 @@ function createBrokerRequestHandler(options: BrokerRequestHandlerOptions) {
         upstreamBaseUrl: upstreamBaseUrls[record.provider],
         vertex: deps.vertex,
         houseModels,
+        vertexGeminiHouseModel,
         resolveHouseModel: deps.resolveHouseModel,
         requireHouseModelProvider: deps.requireHouseModelProvider,
         requestModel,
@@ -2389,6 +2497,10 @@ export function createLlmBrokerApp(deps: LlmBrokerAppDeps): express.Express {
     ),
     meta: "muse-ember-1.0",
   };
+  const vertexGeminiHouseModel = configuredString(
+    deps.vertexGeminiHouseModel,
+    DEFAULT_VERTEX_GEMINI_HOUSE_MODEL,
+  );
   const now = deps.now ?? Date.now;
   const upstreamHeaderTimeoutMs =
     deps.upstreamHeaderTimeoutMs ?? DEFAULT_UPSTREAM_HEADER_TIMEOUT_MS;
@@ -2444,6 +2556,7 @@ export function createLlmBrokerApp(deps: LlmBrokerAppDeps): express.Express {
       fetchImpl,
       upstreamBaseUrls,
       houseModels,
+      vertexGeminiHouseModel,
       now,
       upstreamHeaderTimeoutMs,
       reservations,
