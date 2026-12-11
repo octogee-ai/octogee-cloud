@@ -1,4 +1,4 @@
-import type { RetainedGuestDisks } from "@octogee/core/isolated-gateway-lifecycle";
+import { sameGuestImageRef, type RetainedGuestDisks } from "@octogee/core/isolated-gateway-lifecycle";
 import { isDeepStrictEqual } from "node:util";
 import {
   type PlatformUserRecord,
@@ -32,9 +32,18 @@ import { buildUpgradeArgs, type HelmRunner, type HelmSubprocess } from "./helm-r
 
 const VM_ROUTES_CONFIGMAP_KEY = "routes.json";
 
+export interface ResumeGatewayVmOpts {
+  gatewayId: string;
+  imageRepository: string;
+  imageTag: string;
+  ownerUid?: string;
+  deploymentIntentFingerprint?: string;
+}
+
 export interface VmGatewayRuntime extends HelmRunner {
   assertVmPauseNotPending(gatewayId: string, ownerUid?: string): void;
   pauseVm(gatewayId: string, ownerUid?: string): Promise<void>;
+  resumeVm(opts: ResumeGatewayVmOpts): Promise<void>;
   prewarmBootImageId(gatewayId: string): Promise<string>;
   prewarmVmObservation(gatewayId: string, uid: string, requireGuestDisks?: boolean): Promise<ParkedPrewarmVmObservation | null>;
   updateGuestAgentImage(gatewayId: string, uid: string, instanceId: string, image: string): Promise<void>;
@@ -320,6 +329,41 @@ function observedVmDeployment(record: FleetRegistryRecord | null): HelmInstances
   return instance;
 }
 
+async function resumePinnedVmInstance(
+  deps: Pick<VmGatewayRuntimeDeps, "store" | "onVmDeploymentPublished">,
+  vmLifecycle: ReturnType<typeof createVmLifecycle>,
+  helpers: { bridgeIp: () => Promise<string>; reconcileRoutes: () => Promise<void> },
+  opts: ResumeGatewayVmOpts,
+): Promise<void> {
+  const { gatewayId, imageRepository, imageTag, ownerUid, deploymentIntentFingerprint } = opts;
+  vmLifecycle.assertVmPauseNotPending(gatewayId, ownerUid);
+  const [previousRuntime, bridge, existingBundle] = await Promise.all([
+    deps.store.fleetRegistry.get(gatewayId),
+    helpers.bridgeIp(),
+    deps.store.gateways.vmRuntime.get(gatewayId),
+  ]);
+  const expectedImage = `${imageRepository}:${imageTag}`;
+  const bundleGateway = existingBundle?.containers.find((container) => container.name === "gateway");
+  if (!existingBundle || existingBundle.gatewayId !== gatewayId || !bundleGateway ||
+      !sameGuestImageRef(bundleGateway.image, expectedImage)) {
+    throw new Error(`gateway ${gatewayId}: cannot resume VM without a matching installed runtime bundle`);
+  }
+  const activeVm = await vmLifecycle.ensureVm(gatewayId, expectedImage, ownerUid, bridge);
+  await helpers.reconcileRoutes();
+  await deps.store.transaction({ label: "vm-gateway-runtime.resume-instance" }, async (tx) => {
+    const current = await tx.fleetRegistry.get(gatewayId);
+    if (!current?.vmInstance) return;
+    await tx.fleetRegistry.patch(gatewayId, {
+      vmInstance: withoutUndefined({
+        ...current.vmInstance,
+        replicas: 1,
+        ...(deploymentIntentFingerprint ? { deploymentIntentFingerprint } : {}),
+      }),
+    }, { revision: current.revision });
+  });
+  if (vmDeploymentBecameRoutable(previousRuntime, activeVm)) deps.onVmDeploymentPublished(gatewayId);
+}
+
 export function createVmGatewayRuntime(deps: VmGatewayRuntimeDeps): VmGatewayRuntime {
   const upgradeTimeout = deps.upgradeTimeout ?? "10m";
   let routesTail: Promise<void> = Promise.resolve();
@@ -411,6 +455,10 @@ export function createVmGatewayRuntime(deps: VmGatewayRuntimeDeps): VmGatewayRun
 
     async pauseVm(gatewayId, ownerUid) {
       await vmLifecycle.pauseVm(gatewayId, true, ownerUid);
+    },
+
+    async resumeVm(opts) {
+      await resumePinnedVmInstance(deps, vmLifecycle, { bridgeIp, reconcileRoutes }, opts);
     },
 
     async upsertInstance(opts) {

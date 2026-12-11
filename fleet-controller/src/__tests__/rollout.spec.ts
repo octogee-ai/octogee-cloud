@@ -124,6 +124,84 @@ it("holds the durable desired pointer until the product activation guard allows 
   expect(guard).toHaveBeenCalledTimes(3);
 });
 
+it("allows a same-build chart rollout on a paused suspended Builder VM without a live heartbeat, while rejecting build changes", async () => {
+  const gatewayId = "residentbuilder-m-97932bd7";
+  const openclawSourceSha = "b".repeat(40);
+  const sharedDigest = `sha256:${"1".repeat(64)}`;
+  const builderDigest = `sha256:${"2".repeat(64)}`;
+  const otherBuilderDigest = `sha256:${"3".repeat(64)}`;
+  const builderRepo = "us-central1-docker.pkg.dev/octogee/octogee/octogee-gateway-builder";
+  const builderTag = `b546d01-oc2026.12.6@${builderDigest}`;
+  const livePayload = mkPayload({
+    imageTag: `b546d01-oc2026.12.6@${sharedDigest}`,
+    openclawSourceSha,
+    profileImages: {
+      builder: { imageRepository: builderRepo, imageTag: builderTag },
+    },
+  });
+  const sameBuildTarget = mkPayload({
+    imageTag: `b546d01-oc2026.12.6@${sharedDigest}`,
+    openclawSourceSha,
+    profileImages: {
+      builder: { imageRepository: builderRepo, imageTag: builderTag },
+    },
+  });
+  const differentBuildTarget = mkPayload({
+    imageTag: `b546d01-oc2026.12.6@${sharedDigest}`,
+    openclawSourceSha,
+    profileImages: {
+      builder: { imageRepository: builderRepo, imageTag: `b546d01-oc2026.12.6@${otherBuilderDigest}` },
+    },
+  });
+  const docs: Record<string, Record<string, unknown>> = {
+    [`gateways/${gatewayId}`]: {
+      ...mkGateway({ gatewayId, desiredStatus: "paused", latestRelease: 2, desiredRelease: 1, liveRelease: 1 }),
+      configSchemaVersion: 1, gatewayClass: "isolated", profile: null, imageProfile: "isolated", sizingTier: "m",
+      gcpProject: null, gatewayContainerSecurityContext: null, serviceAccountName: null, serviceAccount: null,
+      builderAccess: null, ownerUid: "owner-1", builderSlug: "residentbuilder", modelBrokerLimits: null,
+    },
+    [`glmGateways/${gatewayId}`]: {
+      docKind: "runtime", gatewayId, release: 1, lifecycle: "serving", runtime: "gce-vm",
+      vm: { status: "SUSPENDED", instanceName: "octogee-computer-test-owner-1", zone: "us-central1-a", instanceId: "555" },
+      vmInstance: { enabled: true, gatewayId, image: { repository: builderRepo, tag: builderTag }, chartFingerprint: "old-chart", replicas: 0 },
+      helm: { releaseName: `octogee-gw-${gatewayId}`, deploymentName: `octogee-gateway-${gatewayId}`,
+        gatewayServiceName: `octogee-gateway-${gatewayId}`, gatewayEdgeServiceName: `gateway-edge-${gatewayId}`,
+        serviceAccountName: `gw-${gatewayId}`, imageRepository: builderRepo, imageTag: builderTag,
+        replicas: 0, availableReplicas: 0, lastAppliedAt: 10 },
+      heartbeat: { status: "unknown", lastHeartbeatAt: null, version: null, openclawVersion: null, internalUrl: null, startedAt: null, mountedCustomers: [], migratingIn: [] },
+      createdAt: 1, createdByOperationId: null, lastError: { message: null, at: null },
+    },
+  };
+  const store = createDocumentFixtureStore(docs, { serializeTransactions: true });
+  await store.gateways.releases.createInitial({
+    gatewayId, release: 1, payload: livePayload, payloadHash: "a".repeat(64),
+    sourceRelease: null, createdAt: 1, createdBy: "test", note: null,
+  });
+  await store.gateways.releases.createInitial({
+    gatewayId, release: 2, payload: differentBuildTarget, payloadHash: "b".repeat(64),
+    sourceRelease: 1, createdAt: 2, createdBy: "test", note: null,
+  });
+
+  // Different isolated image digest on a paused Builder still requires a durable rebuild.
+  const rejected = await activateGatewayDesiredRelease(
+    store, { gatewayId, targetRelease: 2, operationId: "op-diff" }, () => 100, { readBuild: async () => null },
+  );
+  expect(rejected).toMatchObject({ success: false, error: expect.stringContaining("durable rebuild") });
+  expect(await store.gateways.roots.get(gatewayId)).toMatchObject({ desiredRelease: 1 });
+
+  // Exact same OpenClaw build (chart-only rollout) on a suspended Builder succeeds even though readBuild returns null.
+  docs[`gateways/${gatewayId}`].latestRelease = 3;
+  await store.gateways.releases.createInitial({
+    gatewayId, release: 3, payload: sameBuildTarget, payloadHash: "c".repeat(64),
+    sourceRelease: 1, createdAt: 3, createdBy: "test", note: null,
+  });
+  const allowed = await activateGatewayDesiredRelease(
+    store, { gatewayId, targetRelease: 3, operationId: "op-same" }, () => 110, { readBuild: async () => null },
+  );
+  expect(allowed).toEqual({ success: true });
+  expect(await store.gateways.roots.get(gatewayId)).toMatchObject({ desiredRelease: 3, updatedAt: 110 });
+});
+
 describe("rollout op — durable root validation", () => {
   it("lets a protected first release become live before activating the queued successor", async () => {
     let gateway = mkGateway({ desiredRelease: 1, liveRelease: null, desiredStatus: "paused" });

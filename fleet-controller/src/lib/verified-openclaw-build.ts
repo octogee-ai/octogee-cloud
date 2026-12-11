@@ -205,6 +205,47 @@ function servingHeartbeatMatches(runtime: FleetRegistryRecord, build: string, he
     (held || runtime.heartbeat.status === "ready" && runtime.openclawHealthyBuild === build);
 }
 
+const PAUSED_VM_STATUSES: ReadonlySet<string> = new Set(["SUSPENDED", "STOPPED", "TERMINATED"]);
+
+function pausedIsolatedRootMatches(root: GatewayRoot, runtime: FleetRegistryRecord, release: number): boolean {
+  return [
+    root.gatewayClass === "isolated", root.desiredStatus === "paused",
+    root.liveRelease === release, root.desiredRelease === release,
+    !root.runtimeRestartFence, !root.retirementClaim,
+    readDurableRebuildCandidateHome(runtime)?.phase !== "preparing",
+    runtime.release === release,
+  ].every(Boolean);
+}
+
+function pausedIsolatedRuntimeMatchesImage(
+  runtime: FleetRegistryRecord,
+  image: { imageRepository: string; imageTag: string },
+): boolean {
+  if (runtime.runtime === "gce-vm") {
+    const parked = runtime.vm == null || (typeof runtime.vm.status === "string" && PAUSED_VM_STATUSES.has(runtime.vm.status));
+    const observed = runtime.vmInstance?.image as { repository?: unknown; tag?: unknown } | undefined;
+    return parked && observed?.repository === image.imageRepository && observed?.tag === image.imageTag;
+  }
+  return runtime.helm.replicas === 0 &&
+    runtime.helm.imageRepository === image.imageRepository &&
+    runtime.helm.imageTag === image.imageTag;
+}
+
+export async function readVerifiedPausedIsolatedOpenClawBuild(
+  store: GatewayStateReader, gatewayId: string, release: number,
+): Promise<VerifiedOpenClawBuild | null> {
+  const [root, runtime, artifact] = await Promise.all([
+    store.gateways.roots.get(gatewayId),
+    store.fleetRegistry.get(gatewayId),
+    readGatewayArtifactInStore(store, gatewayId, release),
+  ]);
+  if (!root || !runtime || !artifact || !pausedIsolatedRootMatches(root, runtime, release)) return null;
+  const image = gatewayImageIn(root, artifact);
+  const build = artifactIdentity(artifact, release);
+  if (!image || !build || !/^[a-f0-9]{40}$/.test(build.openclawSourceSha)) return null;
+  return pausedIsolatedRuntimeMatchesImage(runtime, image) ? build : null;
+}
+
 export async function readVerifiedGatewayOpenClawBuild(
   store: GatewayStateReader, gatewayId: string, release: number, proof: BuildProof,
 ): Promise<VerifiedOpenClawBuild | null> {

@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import type { Request, Router } from "express";
 import { resolveImmutableGatewayRelease, type CentralReleaseAuthority } from "@octogee/core/artifact-registry";
 import { createAdminFleetMutationRunner, respondToAdminFleetMutationError } from "@octogee/core/admin-fleet-router";
-import { builderHasActiveEnvironmentRollout, builderHasDurableReleaseSelection, builderHasPreparedRebuildDestination, durableRebuildAllowsSourceHome, durableRebuildCandidateRuntime, durableRebuildPreparationExpired, readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
+import { builderHasActiveEnvironmentRollout, builderHasDurableReleaseSelection, builderHasPreparedRebuildDestination, durableRebuildAllowsSourceHome, durableRebuildCandidateRuntime, durableRebuildPreparationExpired, durableRebuildSourceLeaseMatches, readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
 import { initialGatewayReleaseDocuments, readGatewayArtifactInStore, writeInitialGatewayReleaseInTransaction } from "@octogee/core/gateway-live-release";
 import { hasComputerShape, operatorIsolatedGatewayConfig } from "@octogee/core/operator-isolated-gateway";
 import { admitAdminDryRunMarker } from "@octogee/core/admin-dry-run";
@@ -245,6 +245,9 @@ async function readSourceIdentity(tx: PlatformStateTransaction, user: PlatformUs
   if (source.gatewayClass === "isolated") {
     const sourceInstanceId = nativeSourceInstance(source, runtime, user.uid);
     if (!sourceInstanceId) throw new RebuildRequestError(409, "A running persistent Builder VM is required for a planned rebuild");
+    if (!durableRebuildSourceLeaseMatches({ lease: user.activationLease, fromGatewayId: assignment.gatewayId, isSharedSource: false })) {
+      throw new RebuildRequestError(409, "The Builder source has an active or conflicting activation lease");
+    }
     if (!durableRebuildAllowsSourceHome(user, assignment.gatewayId)) {
       throw new RebuildRequestError(409, "The native source has unsettled or changed home preparation custody");
     }

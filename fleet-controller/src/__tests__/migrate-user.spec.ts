@@ -7,7 +7,16 @@ import { noUserAccounts } from "@octogee/core/user-account";
 import * as initialConfigAdmission from "../lib/initial-shared-config.js";
 import { acknowledgeUserRestore, beginUserRestore, readUserRestoreAuthoritySnapshot } from "@octogee/core/fleet-state";
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
-import { DurableRebuildApprovalChangedError } from "@octogee/core/durable-user-rebuild";
+import {
+  DurableRebuildApprovalChangedError,
+  durableScheduleApprovalHash,
+  durableWorkspaceApprovalHash,
+  readDurableRebuildProgress,
+  recordDurableRebuildTargetProgress,
+  reserveDurableRebuild,
+  saveDurableRebuild,
+  setDurableRebuildSourceAdmission,
+} from "@octogee/core/durable-user-rebuild";
 import { continuousPlacementMigrationOperationId } from "@octogee/core/placement-migrations";
 import { migrationSourceReady } from "../migration-root-stability.js";
 import { generateKeyPairSync } from "node:crypto";
@@ -3368,6 +3377,121 @@ describe("planned durable rebuild", () => {
     expect(h.client.transferState).not.toHaveBeenCalled();
     expect(h.deps.resolveGatewayUrl).toHaveBeenCalledWith("gw-green", { allowUnready: true });
     expect(h.deps.readOpenClawBuild).toHaveBeenCalledWith("gw-green", 2, false, { phase: "restoring", migrationId: "mig-op-1" });
+  });
+
+  it("executes an operator Builder rebuild via real core durable-rebuild transactions when the user has a parked activation lease", async () => {
+    const h = fixture();
+    const openclawSourceSha = "d".repeat(40);
+    const targetPayload = {
+      imageRepository: "us-central1-docker.pkg.dev/octogee/octogee/octogee-gateway",
+      imageTag: `ddddddd-oc2026.12.7@sha256:${"a".repeat(64)}`,
+      openclawSourceSha,
+      profileImages: {
+        builder: {
+          imageRepository: "us-central1-docker.pkg.dev/octogee/octogee/octogee-gateway-builder",
+          imageTag: `ddddddd-oc2026.12.7@sha256:${"b".repeat(64)}`,
+        },
+      },
+      gatewayEdgeImage: {
+        imageRepository: "us-central1-docker.pkg.dev/octogee/octogee/gateway-edge",
+        imageTag: `ddddddd-oc2026.12.7@sha256:${"c".repeat(64)}`,
+      },
+    };
+    const targetPayloadHash = releasePayloadHash(targetPayload);
+    const sourceHome = {
+      projectId: "test", zone: "zone", name: "source-home", id: "1",
+      source: "projects/test/zones/zone/disks/source-home", sizeGb: 20, diskType: "pd-ssd" as const,
+    };
+    const candidateHome = {
+      projectId: "test", zone: "zone", name: "target-home", id: "3",
+      source: "projects/test/zones/zone/disks/target-home", sizeGb: 20, diskType: "pd-ssd" as const,
+    };
+    const targetRelease = { release: 2, openclawSourceSha, payloadHash: targetPayloadHash };
+    const op = mkOp({
+      startedAt: 4_000,
+      origin: "operator",
+      input: {
+        uid: "uid-alice", userSlug: "alice", fromGatewayId: "gw-blue", toGatewayId: "gw-green", expectedSourceEpoch: 4,
+        source: "operator-durable-rebuild", durableRebuild: true, targetRelease,
+        sourceInstanceId: "1", targetInstanceId: "2",
+        approvedDurableInputs: {
+          configRevision: SOURCE_SYSTEM_CONFIG_COMMIT,
+          workspaceCheckpoint: durableWorkspaceApprovalHash(h.workspaceCommits),
+          scheduleCheckpoint: durableScheduleApprovalHash(h.schedule),
+          configOmissions: [],
+          heldScheduleIds: [],
+        },
+      },
+    });
+    const store = createDocumentFixtureStore({
+      "users/uid-alice": {
+        username: "alice",
+        provisioning: {
+          status: "complete",
+          openclaw: {
+            slug: "alice", status: "complete", gatewayId: "gw-blue",
+            activationLease: { leaseId: "lease-parked", generation: 3, status: "parked", targetGatewayId: "older-gw" },
+          },
+          homeDisk: sourceHome,
+        },
+        workspaceCheckpoint: { gatewayId: "gw-blue", assignmentEpoch: 4, commits: h.workspaceCommits, observedAt: 5_000 },
+      },
+      "gateways/gw-blue": {
+        gatewayId: "gw-blue", gatewayClass: "isolated", ownerUid: "uid-alice", builderSlug: "alice",
+        desiredStatus: "running", liveRelease: 1, desiredRelease: 1, latestRelease: 1,
+        allocation: { kind: "disposable-builder", schemaVersion: 1, leaseId: "operator-11111111-1111-4111-8111-111111111111", generation: 1, claimedByUid: "uid-alice" },
+      },
+      "gateways/gw-green": {
+        gatewayId: "gw-green", gatewayClass: "isolated", ownerUid: "uid-alice", builderSlug: "alice",
+        desiredStatus: "running", liveRelease: 2, desiredRelease: 2, latestRelease: 2,
+        allocation: { kind: "disposable-builder", schemaVersion: 1, leaseId: "lease-parked", generation: 3, claimedByUid: "uid-alice" },
+      },
+      "gateways/gw-green/releases/2": { gatewayId: "gw-green", release: 2, payload: targetPayload, payloadHash: targetPayloadHash, createdBy: "test", createdAt: 1, sourceRelease: null, note: null },
+      "gateways/gw-blue/assignments/uid-alice": { uid: "uid-alice", slug: "alice", gatewayId: "gw-blue", state: "serving", source: "migrate-user", epoch: 4, createdAt: 1, updatedAt: 1, updatedByOperationId: null },
+      "glmGateways/gw-blue": { docKind: "runtime", gatewayId: "gw-blue", release: 1, lifecycle: "serving", runtime: "gce-vm",
+        vm: { instanceName: "source", zone: "zone", instanceId: "1", status: "RUNNING" }, heartbeat: { status: "ready", mountedCustomers: ["alice"] } },
+      "glmGateways/gw-green": { docKind: "runtime", gatewayId: "gw-green", release: 2, lifecycle: "provisioning", runtime: "gce-vm",
+        vm: { instanceName: "target", zone: "zone", instanceId: "2", status: "RUNNING" },
+        heartbeat: { status: "booting", mountedCustomers: [], openclawProcess: { state: "held", migrationId: null } },
+        vmHome: { durableRebuildCandidate: { uid: "uid-alice", sourceGatewayId: "gw-blue", sourceAssignmentEpoch: 4, phase: "preparing", targetRelease, home: candidateHome, instanceId: "2" } } },
+    }, { serializeTransactions: true });
+    await store.journal.operations.create({ ...op, inputUid: "uid-alice", gatewayId: "gw-green" });
+    vi.mocked(h.deps.readOpenClawBuild!).mockResolvedValue({ ...verifiedBuild(2), openclawSourceSha, payloadHash: targetPayloadHash });
+    h.deps.plannedRebuild = {
+      ...h.rebuild,
+      readProgress: (input, allowCancelled) => readDurableRebuildProgress(store, input, allowCancelled),
+      setSourceAdmission: (input, source, state) => setDurableRebuildSourceAdmission(store, input, source, state, 4_500),
+      save: (input, checkpoint) => saveDurableRebuild(store, input, { ...checkpoint, flushStartedAt: 4_900 }, 5_000),
+      excludeAndReserve: (input, source) => {
+        if (!("instanceId" in source)) throw new Error("expected VM source");
+        return reserveDurableRebuild(store, input, source, 5_100);
+      },
+      recordTargetProgress: (input, phase) => recordDurableRebuildTargetProgress(store, input, phase, 5_300),
+    };
+    h.deps.readScheduleTransfer = (uid, migrationId) => store.users.scheduleTransfers.get(uid, migrationId);
+    h.deps.saveScheduleTransfer = (uid, doc) => store.users.scheduleTransfers.put(uid, doc);
+    h.deps.recordScheduleRestore = (uid, migrationId, restore) => store.users.scheduleTransfers.patch(uid, migrationId, restore);
+    h.ctx.withUserRestoreFence = vi.fn(async (_fence, work) => {
+      await work();
+      const current = (await store.journal.operations.get("op-1"))!;
+      const intent = current.restoreAttempt!;
+      await store.journal.operations.patch("op-1", {
+        restoreAttempt: { ...intent, freshRuntimeStoreReceipt: { boundAt: 5_200, anchors: [{ storeId: "fresh" }] } },
+      });
+      await acknowledgeUserRestore({ store, now: () => new Date(5_250) }, {
+        uid: "uid-alice", slug: "alice", gatewayId: "gw-green", fromGatewayId: "gw-blue",
+        assignmentEpoch: 5, operationId: "op-1", claimStartedAt: 4_000, attemptId: String(intent.attemptId),
+      });
+    });
+
+    const result = await createMigrateUserHandler(h.deps)(op, h.ctx);
+
+    expect(result.error).toBeUndefined();
+    expect(result).toMatchObject({ success: true });
+    const user = await store.users.records.get("uid-alice");
+    expect(user?.gateway?.gatewayId).toBe("gw-green");
+    expect(user?.activationLease).toMatchObject({ leaseId: "lease-parked", generation: 3, status: "parked", targetGatewayId: "gw-green" });
+    expect(await store.gateways.roots.get("gw-blue")).toMatchObject({ desiredStatus: "paused" });
   });
 
   it("proves the privately restored process before acknowledgement and waits for the serving roster after publication", async () => {

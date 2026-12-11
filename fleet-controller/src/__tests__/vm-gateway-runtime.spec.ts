@@ -1280,6 +1280,85 @@ describe("suspend parking", () => {
     expect(h.docs["glmGateways/b-x"].vmInstance).toBeUndefined();
   });
 
+  it("resumes a suspended VM and restores its route without rendering or replacing the installed bundle or chart fingerprint", async () => {
+    let current = suspended;
+    const installedImage = `${upsertOpts.imageRepository}:${upsertOpts.imageTag}`;
+    const existingBundle = {
+      version: "pinned-bundle-v1",
+      gatewayId: "b-x",
+      imageRepository: upsertOpts.imageRepository,
+      imageTag: upsertOpts.imageTag,
+      renderedAt: 500,
+      containers: [{ name: "gateway", image: installedImage, env: {}, command: null, args: null, mounts: [] }],
+      init: null,
+      volumes: [],
+      hostAliases: { "platform-api": "10.0.0.2" },
+      kubernetes: { apiHost: "10.0.0.1", apiPort: "443", caCert: "ca" },
+      computer: { serviceAccountEmail: "sa@test", projectId: "proj" },
+      desktop: "omarchy",
+    };
+    const h = harness({
+      "glmGateways/b-x": {
+        ...initialRuntimeDoc("b-x"),
+        runtime: "gce-vm",
+        vm: { ...recorded, status: "SUSPENDED", internalIp: null, stopReason: "idle" },
+        vmInstance: {
+          enabled: true,
+          gatewayId: "b-x",
+          image: { repository: upsertOpts.imageRepository, tag: upsertOpts.imageTag },
+          chartFingerprint: "pre-wave1-chart",
+          deploymentIntentFingerprint: "paused-fp",
+          replicas: 0,
+        },
+      },
+      "glmGateways/b-x/vm/runtime": existingBundle,
+    }, {
+      describe: vi.fn(async () => current),
+      resume: vi.fn(async () => { current = running; return { fellBackToStandard: false }; }),
+    });
+
+    await h.runtime.resumeVm({
+      gatewayId: "b-x",
+      imageRepository: upsertOpts.imageRepository,
+      imageTag: upsertOpts.imageTag,
+      ownerUid: "UidA",
+      deploymentIntentFingerprint: "resumed-fp",
+    });
+
+    expect(h.vm.resume).toHaveBeenCalledWith(VM, "us-west1-b");
+    expect(h.helmCalls).toEqual([]);
+    expect(h.docs["glmGateways/b-x/vm/runtime"]).toEqual(existingBundle);
+    expect(h.docs["glmGateways/b-x"].vm).toMatchObject({ status: "RUNNING", internalIp: "172.20.0.9" });
+    expect(h.docs["glmGateways/b-x"].vmInstance).toMatchObject({
+      chartFingerprint: "pre-wave1-chart",
+      deploymentIntentFingerprint: "resumed-fp",
+      replicas: 1,
+    });
+    expect(h.routesPublished().at(-1)).toEqual({ "b-x": "172.20.0.9" });
+    expect(h.deploymentPublished).toHaveBeenCalledWith("b-x");
+  });
+
+  it("refuses to resume a suspended VM without a matching installed runtime bundle", async () => {
+    const h = harness({
+      "glmGateways/b-x": {
+        ...initialRuntimeDoc("b-x"),
+        runtime: "gce-vm",
+        vm: { ...recorded, status: "SUSPENDED", internalIp: null, stopReason: "idle" },
+      },
+    }, {
+      describe: vi.fn(async () => suspended),
+    });
+
+    await expect(h.runtime.resumeVm({
+      gatewayId: "b-x",
+      imageRepository: upsertOpts.imageRepository,
+      imageTag: upsertOpts.imageTag,
+      ownerUid: "UidA",
+    })).rejects.toThrow("matching installed runtime bundle");
+    expect(h.vm.resume).not.toHaveBeenCalled();
+    expect(h.helmCalls).toEqual([]);
+  });
+
   it("defers a converging VM pause while other gateways progress, then publishes the verified result", async () => {
     let current = running;
     let finish: () => void = () => {};

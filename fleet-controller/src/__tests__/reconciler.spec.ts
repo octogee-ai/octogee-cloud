@@ -22,6 +22,7 @@ import {
   type WatchChange,
 } from "@octogee/core/platform-state";
 import { createJournalFixtureStore, journalRowsIn, type FixtureDocuments } from "@octogee/core-testing/journal-store";
+import { gatewayUpsertOptsFromRelease, type DurableGateway } from "../converge-gateway";
 import { VmCreationPendingError, VmPausePendingError, FinalHomeCheckpointPendingError } from "../vm-lifecycle";
 import { runGatewayRuntimeExclusive } from "../lib/gateway-runtime-mutation";
 import { reconcileSurgeUserHandoff } from "../surge-user-handoff";
@@ -1245,6 +1246,83 @@ describe("gateway convergence pass outcomes", () => {
     await runGatewayConvergencePass({ ...h.deps, pauseVm });
 
     expect(pauseVm).toHaveBeenCalledExactlyOnceWith("parking", "u");
+    expect(h.helm.upsertInstance).not.toHaveBeenCalled();
+  });
+
+  it("resumes a parked isolated VM without applying unreleased chart drift, while holding non-replica config drift", async () => {
+    const wakingRoot = durableRoot({ gatewayId: "waking", desiredStatus: "paused", gatewayClass: "isolated",
+      profile: null, imageProfile: "isolated", sizingTier: "m", ownerUid: "u", builderSlug: "alice" });
+    const h = isolatedPodPass({ waking: wakingRoot }, {
+      waking: servingRuntime({ gatewayId: "waking", runtime: "gce-vm" }),
+    }, { vm: VM_PROFILE });
+    // First pause under the old chart to capture the exact deploymentIntentFingerprint produced by converge-gateway.
+    await runGatewayConvergencePass({ ...h.deps, chartFingerprint: "previous-chart" });
+    const pausedUpsert = h.upserted("waking")!;
+    const pausedFingerprint = pausedUpsert.deploymentIntentFingerprint as string;
+    const expectedResumedFingerprint = gatewayUpsertOptsFromRelease({
+      ...(pausedUpsert as unknown as Parameters<typeof gatewayUpsertOptsFromRelease>[0]),
+      gateway: { ...(wakingRoot as unknown as DurableGateway), desiredStatus: "running" },
+      artifact: (await h.deps.store.gateways.releases.get("waking", 2))!.payload,
+      replicas: 1,
+      chartFingerprint: "previous-chart",
+    }).deploymentIntentFingerprint;
+    h.helm.upsertInstance.mockClear();
+
+    // Now Wave 1 rolls a new chart ("chart") and the suspended VM wakes (desiredStatus: "running", liveRelease === desiredRelease).
+    await h.deps.store.gateways.roots.patch("waking", { desiredStatus: "running" });
+    h.helm.readDeployedInstances.mockResolvedValue({
+      waking: {
+        image: { repository: BUILDER_RELEASE.profileImages.builder.imageRepository, tag: BUILDER_RELEASE.profileImages.builder.imageTag },
+        chartFingerprint: "previous-chart",
+        deploymentIntentFingerprint: pausedFingerprint,
+        replicas: 0,
+      },
+    });
+    const resumeVm = vi.fn(async () => {});
+
+    await runGatewayConvergencePass({ ...h.deps, resumeVm });
+
+    expect(resumeVm).toHaveBeenCalledExactlyOnceWith({
+      gatewayId: "waking",
+      imageRepository: BUILDER_RELEASE.profileImages.builder.imageRepository,
+      imageTag: BUILDER_RELEASE.profileImages.builder.imageTag,
+      ownerUid: "u",
+      deploymentIntentFingerprint: expectedResumedFingerprint,
+    });
+    expect(h.helm.upsertInstance).not.toHaveBeenCalled();
+    expect(await h.deps.store.fleetRegistry.get("waking")).toMatchObject({
+      lifecycle: "provisioning",
+      helm: { replicas: 1, availableReplicas: null },
+      heartbeat: { status: "unknown", lastHeartbeatAt: null },
+    });
+
+    // Already-paused VM whose vmInstance still records replicas=1 stays steady instead of failing with hold-unreleased-chart.
+    await h.deps.store.gateways.roots.patch("waking", { desiredStatus: "paused" });
+    h.helm.readDeployedInstances.mockResolvedValue({
+      waking: {
+        image: { repository: BUILDER_RELEASE.profileImages.builder.imageRepository, tag: BUILDER_RELEASE.profileImages.builder.imageTag },
+        chartFingerprint: "previous-chart",
+        deploymentIntentFingerprint: expectedResumedFingerprint,
+        replicas: 0,
+      },
+    });
+    resumeVm.mockClear();
+    await runGatewayConvergencePass({ ...h.deps, resumeVm });
+    expect(resumeVm).not.toHaveBeenCalled();
+    expect(h.helm.upsertInstance).not.toHaveBeenCalled();
+
+    // Non-replica config drift (e.g. sizingTier change) while waking MUST still hold on unreleased chart drift.
+    await h.deps.store.gateways.roots.patch("waking", { desiredStatus: "running", sizingTier: "l" });
+    h.helm.readDeployedInstances.mockResolvedValue({
+      waking: {
+        image: { repository: BUILDER_RELEASE.profileImages.builder.imageRepository, tag: BUILDER_RELEASE.profileImages.builder.imageTag },
+        chartFingerprint: "previous-chart",
+        deploymentIntentFingerprint: pausedFingerprint,
+        replicas: 0,
+      },
+    });
+    await expect(runGatewayConvergencePass({ ...h.deps, resumeVm })).rejects.toThrow("waits for a journaled release");
+    expect(resumeVm).not.toHaveBeenCalled();
     expect(h.helm.upsertInstance).not.toHaveBeenCalled();
   });
 
