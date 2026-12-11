@@ -2651,14 +2651,17 @@ describe("Isolated prelaunch config", () => {
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
 
-  it("writes the gateway class policy's voice tools into the prelaunch config", async () => {
+  it("projects current Builder config while preserving the accepted config commit", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "isolated-prelaunch-policy-"));
     const repo = path.join(root, "system_config");
     fs.mkdirSync(repo);
     const env = withUserClaim({ OPENCLAW_DIR: root, GATEWAY_CLASS: "builder", GATEWAY_RUNTIME_KIND: "gce-vm",
       GATEWAY_COMPUTER_DESKTOP: "omarchy", API_PUBLIC_URL: "https://api.example.test" }, "alice");
     const accepted = {
-      agents: { entries: { "octogee-alice-coach": { workspace: path.join(root, "customers/alice") } } },
+      agents: {
+        defaults: { compaction: { mode: "safeguard", keepRecentTokens: 4096 } },
+        entries: { "octogee-alice-coach": { workspace: path.join(root, "customers/alice") } },
+      },
       plugins: { allow: ["mattermost", "anthropic"], entries: { "octogee-voice-tools": { config: {} } } },
     };
     writeJson(path.join(repo, "openclaw.json"), accepted);
@@ -2674,7 +2677,7 @@ describe("Isolated prelaunch config", () => {
       config.plugins.entries["octogee-voice-tools"].enabled = true;
       fs.writeFileSync(configPath, JSON.stringify(config));
     });
-    let patch = {} as { plugins: { allow: string[]; entries: Record<string, { enabled?: boolean }> } };
+    let patch = {} as { agents: { defaults: { compaction: object } }; plugins: { allow: string[]; entries: Record<string, { enabled?: boolean }> } };
     const nativeWrite = vi.fn(async (args: string[]) => {
       patch = JSON.parse(fs.readFileSync(args[args.indexOf("--file") + 1], "utf8")) as typeof patch;
       return { code: 0, stdout: "" };
@@ -2682,6 +2685,7 @@ describe("Isolated prelaunch config", () => {
     try {
       await prepareIsolatedPrelaunchConfig(root, "alice", env, nativeWrite, policy);
       expect(policy).toHaveBeenCalledTimes(1);
+      expect(patch.agents.defaults.compaction).toEqual({ keepRecentTokens: 4096 });
       expect(patch.plugins.allow).toEqual(expect.arrayContaining(["octogee-voice-tools", "talk-voice", "browser"]));
       expect(patch.plugins.entries["octogee-voice-tools"].enabled).toBe(true);
       expect(JSON.parse(fs.readFileSync(path.join(repo, "openclaw.json"), "utf8"))).toEqual(accepted);

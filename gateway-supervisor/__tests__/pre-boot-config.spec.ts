@@ -443,33 +443,17 @@ describe("applyOpenClawBeta5CompatibilityPatch", () => {
   });
 });
 
-describe("applyPreBootPatches — tools.profile (new)", () => {
-  it("sets tools.profile=coding on a config with no tools field", () => {
-    const config = emptyConfig();
-    const changed = applyPreBootPatches(config, {});
-    expect(config.tools).toEqual({ profile: "coding" });
-    expect(changed).toBe(true);
+describe("applyPreBootPatches — Shared allowlist", () => {
+  it("keeps the explicit allowlist and denies without applying a coding profile", () => {
+    const config = { tools: { profile: "coding" as const, allow: ["octogee_ask_ops", "read"], deny: ["exec", "process"] } };
+    expect(applyPreBootPatches(config, { GATEWAY_CLASS: "shared" })).toBe(true);
+    expect(config.tools).toEqual({ allow: ["octogee_ask_ops", "read"], deny: ["exec", "process"] });
+    expect(applyPreBootPatches(config, { GATEWAY_CLASS: "shared" })).toBe(false);
   });
 
-  it("sets tools.profile=coding when tools exists but profile is missing", () => {
-    const config: any = { tools: { something: "else" } };
-    applyPreBootPatches(config, {});
-    expect(config.tools.profile).toBe("coding");
-    expect(config.tools.something).toBe("else");
-  });
-
-  it("reconciles a drifted profile back to coding (gateway policy wins)", () => {
-    const config: any = { tools: { profile: "research" } };
-    const changed = applyPreBootPatches(config, {});
-    expect(config.tools.profile).toBe("coding");
-    expect(changed).toBe(true);
-  });
-
-  it("is idempotent: a config already at coding reports no change", () => {
-    const config: any = { tools: { profile: "coding" } };
-    applyPreBootPatches(config, {});
-    const changed = applyPreBootPatches(config, {});
-    expect(changed).toBe(false);
+  it("preserves a Builder's selected profile", () => {
+    const config = { tools: { profile: "coding" as const } };
+    applyPreBootPatches(config, { GATEWAY_CLASS: "isolated" });
     expect(config.tools.profile).toBe("coding");
   });
 });

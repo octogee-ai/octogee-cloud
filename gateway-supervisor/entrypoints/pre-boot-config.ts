@@ -101,16 +101,15 @@ function ensureNullishObjectProperty(
   return created;
 }
 
-function applyToolsProfilePatch(
-  config: OpenClawConfig,
-  logFn: (msg: string) => void,
-): boolean {
-  const tools = ensureNullishObjectProperty(config, "tools");
-  if (!tools) return false;
-  if (tools.profile === "coding") return false;
-  tools.profile = "coding";
-  logFn(`set tools.profile=coding (gateway policy: openclaw "coding" defaults)`);
-  return true;
+function removeSharedToolProfile(config: OpenClawConfig): boolean {
+  const tools = objectProperty(config, "tools");
+  return tools !== null && Object.hasOwn(tools, "profile") && Reflect.deleteProperty(tools, "profile");
+}
+
+function removeRetiredCompactionMode(config: OpenClawConfig): boolean {
+  const agents = objectProperty(config, "agents");
+  const compaction = objectProperty(objectProperty(agents, "defaults"), "compaction");
+  return compaction !== null && Object.hasOwn(compaction, "mode") && Reflect.deleteProperty(compaction, "mode");
 }
 
 function isManagedAgentEntry(value: unknown): value is Record<string, unknown> & { id: string } {
@@ -814,7 +813,8 @@ export function applyPreBootPatches(
     applyAgentStoreDatabasePatch(config, env, options.stateStore),
     applyWorkspaceIdentityBootstrapPolicy(config, env, logFn),
     applyOpenClawBeta5CompatibilityPatch(config, logFn),
-    isolatedGateway ? false : applyToolsProfilePatch(config, logFn),
+    removeRetiredCompactionMode(config),
+    !isolatedGateway && removeSharedToolProfile(config),
     applyMattermostPreBootPatches(config, env, logFn),
     applySharedMattermostRoutingSafetyPatch(config, env, logFn),
     applyOpenClawComputerBrowserConfig(config, env),
