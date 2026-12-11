@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { BuilderHandoffAcknowledgment, FinishRsyncImportRequestBody } from "@octogee/shared/types/fleet-controller";
-import { readBuilderHandoffSystemConfigCommit } from "../system-config.js";
+import { ensureBuilderHandoffSystemConfigCommit } from "../system-config.js";
 import type { UserLifecycleAdapter } from "../user-lifecycle.js";
 import { resolveOpenClawStateDir, type MigrationHandlerDeps } from "./shared.js";
 
@@ -32,7 +32,8 @@ export async function recordBuilderHandoff(
   if (!body.transferAttemptId || !imported || !isDeepStrictEqual(authority, imported)) {
     throw new Error("Builder handoff authority changed after installing agent anchors");
   }
-  const systemConfigCommit = readBuilderHandoffSystemConfigCommit(body.slug, resolveOpenClawStateDir());
+  signal.throwIfAborted();
+  const systemConfigCommit = ensureBuilderHandoffSystemConfigCommit(body.slug, resolveOpenClawStateDir());
   signal.throwIfAborted();
   const acknowledgment: BuilderHandoffAcknowledgment = {
     ...authority.migration,

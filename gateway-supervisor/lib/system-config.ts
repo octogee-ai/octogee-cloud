@@ -723,29 +723,25 @@ async function ensureIdentityAndRepo(slug: string, log: (msg: string) => void): 
   log(`[system_config] broker ensured Gitea org/${systemConfigRepoName()} and HTTP auth for ${slug}`);
 }
 
-function retainedSeedGitStateMatches(repoDir: string, keyPath: string, execGit: typeof gitExec = gitExec): boolean {
-  if (execGit(repoDir, ["ls-remote", "origin", MAIN_REF], keyPath) !== "") return false;
-  const head = execGit(repoDir, GIT_REV_PARSE_HEAD, keyPath);
-  if (!head || !GIT_SHA_RE.test(head)) return false;
-  if (execGit(repoDir, ["symbolic-ref", "--short", "HEAD"], keyPath) !== "main") return false;
-  if (execGit(repoDir, ["rev-list", "--count", "HEAD"], keyPath) !== "1") return false;
-  if (execGit(repoDir, ["log", "-1", "--pretty=%s"], keyPath) !== "initial system_config openclaw template") {
-    return false;
-  }
-  if (execGit(repoDir, ["status", "--porcelain", "--", ...SYSTEM_CONFIG_PATHSPEC_ARGS], keyPath) !== "") {
-    return false;
+function readInitialSystemConfigSeed(repoDir: string, execGit: typeof gitExec): string | null {
+  const head = execGit(repoDir, GIT_REV_PARSE_HEAD, "");
+  if (!head || !GIT_SHA_RE.test(head)) return null;
+  if (execGit(repoDir, ["symbolic-ref", "--short", "HEAD"], "") !== "main") return null;
+  if (execGit(repoDir, ["rev-list", "--count", head], "") !== "1") return null;
+  if (execGit(repoDir, ["log", "-1", "--pretty=%s", head], "") !== "initial system_config openclaw template") {
+    return null;
   }
   const tracked = execGit(
     repoDir,
-    ["diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "HEAD"],
-    keyPath,
+    ["diff-tree", "--root", "--no-commit-id", "--name-only", "-r", head],
+    "",
   );
   const expected = [
     SYSTEM_CONFIG_GITIGNORE_FILENAME,
     SYSTEM_CONFIG_METADATA_FILENAME,
     OPENCLAW_CONFIG_FILENAME,
   ].sort().join("\n");
-  return tracked !== null && tracked.split("\n").sort().join("\n") === expected;
+  return tracked !== null && tracked.split("\n").sort().join("\n") === expected ? head : null;
 }
 
 function seedConfigContents(templatePath: string, env: NodeJS.ProcessEnv): string {
@@ -762,17 +758,17 @@ function retainedSeedFilesMatch(
   repoDir: string,
   templatePath: string,
   env: NodeJS.ProcessEnv,
+  readFile: (file: SystemConfigDurableFilename) => string | undefined =
+    (file) => fs.readFileSync(path.join(repoDir, file), "utf8"),
 ): boolean {
   try {
-    const configContents = fs.readFileSync(path.join(repoDir, OPENCLAW_CONFIG_FILENAME), "utf8");
-    const config = JSON.parse(configContents);
-    if (!asRecord(config)) return false;
-    if (configContents !== seedConfigContents(templatePath, env)) return false;
-    const metadata = readSystemConfigMetadata(path.join(repoDir, SYSTEM_CONFIG_METADATA_FILENAME));
+    const configContents = readFile(OPENCLAW_CONFIG_FILENAME);
+    const config = configContents && readTrackedConfigObject(configContents);
+    if (!config || configContents !== seedConfigContents(templatePath, env)) return false;
+    const metadata = asRecord(JSON.parse(readFile(SYSTEM_CONFIG_METADATA_FILENAME) ?? "null"));
     return metadata?.schemaVersion === CURRENT_SYSTEM_CONFIG_SCHEMA_VERSION &&
       metadata.lastMigration === "initial" &&
-      fs.readFileSync(path.join(repoDir, SYSTEM_CONFIG_GITIGNORE_FILENAME), "utf8") ===
-        SYSTEM_CONFIG_GITIGNORE;
+      readFile(SYSTEM_CONFIG_GITIGNORE_FILENAME) === SYSTEM_CONFIG_GITIGNORE;
   } catch {
     return false;
   }
@@ -786,7 +782,11 @@ function retryRetainedInitialSeedPush(
   log: (msg: string) => void,
 ): boolean {
   const execGit = systemConfigGitRunner(slug);
-  if (!retainedSeedGitStateMatches(repoDir, "", execGit)) return false;
+  if (execGit(repoDir, ["ls-remote", "origin", MAIN_REF], "") !== "" ||
+      !readInitialSystemConfigSeed(repoDir, execGit) ||
+      execGit(repoDir, ["status", "--porcelain", "--", ...SYSTEM_CONFIG_PATHSPEC_ARGS], "") !== "") {
+    return false;
+  }
   if (!retainedSeedFilesMatch(repoDir, templatePath, env)) return false;
   if (hasReadOnlyGiteaHttpToken(slug)) {
     log(`[system_config] retained initial commit for ${slug}/${systemConfigRepoName()}; deferring push until serving write access`);
@@ -1317,9 +1317,33 @@ export function readDurableSystemConfigHeadForSlug(
   return head;
 }
 
-export function readBuilderHandoffSystemConfigCommit(slug: string, openclawDir = OPENCLAW_DIR): string {
-  const acceptedCommit = readDurableSystemConfigHeadForSlug(slug, { openclawDir });
-  const localCommit = systemConfigGitRunner(slug)(systemConfigDir(openclawDir), GIT_REV_PARSE_HEAD);
+export function ensureBuilderHandoffSystemConfigCommit(
+  slug: string,
+  openclawDir = OPENCLAW_DIR,
+  { env = process.env, templatePath = defaultSystemConfigTemplatePath(env) }: Pick<
+    SystemConfigRestoreOptions, "env" | "templatePath"
+  > = {},
+): string {
+  if (!isValidUsername(slug)) throw new Error(`invalid user slug: ${slug}`);
+  const repoDir = systemConfigDir(openclawDir);
+  const execGit = systemConfigGitRunner(slug);
+  const remote = remoteUrl(slug);
+  const readRemote = () => execGit(openclawDir, ["ls-remote", remote, MAIN_REF], "");
+  let remoteOutput = readRemote();
+  if (remoteOutput === "" && isSystemConfigRuntimeProjection(openclawDir, slug)) {
+    const seed = readInitialSystemConfigSeed(repoDir, execGit);
+    if (seed && retainedSeedFilesMatch(repoDir, templatePath, env, (file) =>
+      readSystemConfigCommitBlob(repoDir, seed, file)?.toString("utf8"),
+    )) {
+      // Standby boot can seed locally with read-only access. Publish only that
+      // committed template, and require main to still be absent on the remote.
+      execGit(repoDir, ["push", `--force-with-lease=${MAIN_REF}:`, remote, `${seed}:${MAIN_REF}`]);
+      remoteOutput = readRemote();
+    }
+  }
+  const acceptedCommit = remoteHeadFromLsRemote(remoteOutput);
+  if (!acceptedCommit) throw new Error(`durable system config head unavailable for ${slug}`);
+  const localCommit = execGit(repoDir, GIT_REV_PARSE_HEAD);
   if (localCommit !== acceptedCommit) {
     throw new Error(`Builder handoff local system config for ${slug} is not the accepted revision`);
   }
