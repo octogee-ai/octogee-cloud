@@ -1,6 +1,6 @@
 {
   "name": "@octogee/openclaw-plugin-types",
-  "version": "2026.12.7",
+  "version": "2026.12.8",
   "private": true,
   "type": "module",
   "types": "./plugin-sdk/index.d.ts",
@@ -60,7 +60,7 @@
     "provenance.json"
   ],
   "openclaw": {
-    "version": "2026.12.7",
-    "sourceSha": "60f3528381c742338e76c736e2a1e9f239b0db01"
+    "version": "2026.12.8",
+    "sourceSha": "7313cd59aa74a00b23792a991ddabb8ab8ede8a6"
   }
 }
