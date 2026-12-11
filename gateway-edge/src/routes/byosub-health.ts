@@ -19,6 +19,7 @@ import {
 import { readAuthProfileStore } from "@octogee/core/auth-profile-store";
 import {
   CLAUDE_CLI_DEFAULT_PROFILE_ID,
+  GOOGLE_PLAN_DEFAULT_PROFILE_ID,
   OPENAI_CODEX_DEFAULT_PROFILE_ID,
 } from "@octogee/core/model-credential-materializer";
 
@@ -50,6 +51,12 @@ function requestedGatewayId(req: Request): string | null {
 
 function notOnThisPod(res: Response): void {
   res.json({ connected: false, status: "not_on_this_pod" });
+}
+
+function subscriptionProfileIdFor(refProvider: ByosubGatewayAssignment["refProvider"]): string {
+  if (refProvider === "anthropic") return CLAUDE_CLI_DEFAULT_PROFILE_ID;
+  if (refProvider === "google") return GOOGLE_PLAN_DEFAULT_PROFILE_ID;
+  return OPENAI_CODEX_DEFAULT_PROFILE_ID;
 }
 
 export function createByosubHealthRouter(deps: ByosubHealthDeps): Router {
@@ -89,10 +96,7 @@ export function createByosubHealthRouter(deps: ByosubHealthDeps): Router {
         }
         const mountedHere = deps.isMounted(resolved.slug);
         const refProvider = resolved.refProvider;
-        const profileId =
-          refProvider === "anthropic"
-            ? CLAUDE_CLI_DEFAULT_PROFILE_ID
-            : OPENAI_CODEX_DEFAULT_PROFILE_ID;
+        const profileId = subscriptionProfileIdFor(refProvider);
         if (!refProvider) {
           res.json(
             deriveByosubHealth({

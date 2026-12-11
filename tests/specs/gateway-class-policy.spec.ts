@@ -1484,6 +1484,7 @@ describe("gateway/apply-gateway-class-policy.mjs", () => {
           profiles: {
             "openai-codex:default": { provider: "openai-codex", mode: "oauth" },
             "anthropic:claude-cli": { provider: "claude-cli", mode: "oauth" },
+            "google:octogee-gemini": { provider: "google", mode: "oauth" },
             "platform:default": { provider: "anthropic", mode: "token" },
           },
         },
@@ -1501,6 +1502,7 @@ describe("gateway/apply-gateway-class-policy.mjs", () => {
               "openai/gpt-5.5": { agentRuntime: { id: "codex" } },
               "anthropic/claude-opus-4-8": { agentRuntime: { id: "claude-cli" } },
               "claude-cli/claude-opus-4-8": {},
+              "google/gemini-4-hydrogen": {},
               "anthropic/claude-sonnet-4-6": { alias: "sonnet" },
             },
           },
@@ -1562,6 +1564,7 @@ describe("gateway/apply-gateway-class-policy.mjs", () => {
               version: 1,
               profiles: {
                 "openai-codex:default": { provider: "openai-codex", access: "secret" },
+                "google:octogee-gemini": { type: "oauth", provider: "google", access: "secret" },
                 "platform:default": { provider: "anthropic", token: "kept" },
               },
             }),
@@ -1585,6 +1588,7 @@ describe("gateway/apply-gateway-class-policy.mjs", () => {
       },
       "platform-openrouter/deepseek/deepseek-v4-pro": { alias: "deepseek" },
     });
+    expect(out.agents.defaults.models["google/gemini-4-hydrogen"]).toBeUndefined();
     expect(out.agents.defaults.agentRuntime).toBeUndefined();
     for (const agent of out.agents.list) {
       expect(agent.model).toEqual({
@@ -1828,6 +1832,82 @@ describe("gateway/apply-gateway-class-policy.mjs", () => {
     expect(db.prepare("SELECT body FROM transcript_events WHERE event_id = ?").get("event-1"))
       .toEqual({ body: "conversation remains" });
     db.close();
+  });
+
+  it("resets shared sessions pinned to Google Plan OAuth while keeping OpenRouter google/* sessions", () => {
+    const agentId = "octogee-acme-coach";
+    const brokerUrl = "http://llm-broker.octogee-test.svc.cluster.local:3010";
+    const result = runPolicyWithDir(
+      "shared",
+      {
+        models: { providers: { anthropic: { baseUrl: brokerUrl } } },
+        agents: {
+          defaults: {
+            model: { primary: "anthropic/claude-sonnet-4-6", fallbacks: [] },
+            models: {
+              "anthropic/claude-sonnet-4-6": {
+                alias: "sonnet",
+                params: { cacheRetention: "short" },
+              },
+              "platform-openrouter/deepseek/deepseek-v4-pro": { alias: "deepseek" },
+            },
+          },
+          list: [{ id: agentId, model: "anthropic/claude-sonnet-4-6" }],
+        },
+      },
+      (dir) => {
+        seedCanonicalAgentRuntimeDisk(dir, agentId);
+        const dbPath = path.join(dir, "agents", agentId, "agent", "openclaw-agent.sqlite");
+        const db = new DatabaseSync(dbPath);
+        db.exec(`
+          CREATE TABLE session_nodes (
+            session_key TEXT PRIMARY KEY,
+            entry_json TEXT NOT NULL
+          );
+        `);
+        const insert = db.prepare("INSERT INTO session_nodes (session_key, entry_json) VALUES (?, ?)");
+        insert.run(
+          "openrouter-google",
+          JSON.stringify({
+            sessionId: "or-session",
+            providerOverride: "platform-openrouter",
+            modelOverride: "google/gemini-2.5-flash-lite",
+          }),
+        );
+        insert.run(
+          "google-plan",
+          JSON.stringify({
+            sessionId: "gp-session",
+            providerOverride: "google",
+            modelOverride: "google/gemini-4-hydrogen",
+            authProfileOverride: "google:octogee-gemini",
+            label: "kept-history",
+          }),
+        );
+        db.close();
+      },
+      { ANTHROPIC_BASE_URL: brokerUrl },
+    );
+
+    const db = new DatabaseSync(
+      path.join(result.dir, "agents", agentId, "agent", "openclaw-agent.sqlite"),
+      { readOnly: true },
+    );
+    const rows = db
+      .prepare("SELECT session_key, entry_json FROM session_nodes ORDER BY session_key")
+      .all() as Array<{ session_key: string; entry_json: string }>;
+    db.close();
+    expect(rows.map((r) => [r.session_key, JSON.parse(r.entry_json)])).toEqual([
+      ["google-plan", { sessionId: "gp-session", label: "kept-history" }],
+      [
+        "openrouter-google",
+        {
+          sessionId: "or-session",
+          providerOverride: "platform-openrouter",
+          modelOverride: "google/gemini-2.5-flash-lite",
+        },
+      ],
+    ]);
   });
 
   it("exact-projects restored user plugins, secrets, models, and spawn namespaces", () => {

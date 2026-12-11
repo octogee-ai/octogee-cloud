@@ -1,4 +1,5 @@
 import { createHash } from "crypto";
+import type { ByosubProvider } from "./byosub-restore.js";
 
 export interface AuthFingerprint {
   sha256: string;
@@ -28,6 +29,7 @@ export function decideSyncBack(
 
 export interface SyncBackTarget {
   agentId: string;
+  provider?: ByosubProvider;
   readCredential: () => string | null | Promise<string | null>;
 }
 
@@ -38,11 +40,15 @@ export interface SyncBackResult {
   prev: Map<string, AuthFingerprint | null>;
 }
 
+function targetKey(target: SyncBackTarget): string {
+  return target.provider ? `${target.agentId}:${target.provider}` : target.agentId;
+}
+
 export async function syncBackSweep(opts: {
   targets: SyncBackTarget[];
   prev: Map<string, AuthFingerprint | null>;
   mode: "observe" | "active";
-  pushCredential?: (agentId: string, payload: string) => Promise<void>;
+  pushCredential?: (agentId: string, payload: string, provider?: ByosubProvider) => Promise<void>;
   logFn?: (m: string) => void;
 }): Promise<SyncBackResult> {
   const log = opts.logFn ?? (() => {});
@@ -51,27 +57,29 @@ export async function syncBackSweep(opts: {
   let observed = 0;
   let failed = 0;
   for (const t of opts.targets) {
+    const key = targetKey(t);
+    const label = t.provider ? `${t.agentId} (${t.provider})` : t.agentId;
     const credential = await t.readCredential();
     const cur = fingerprintCredential(credential);
-    const d = decideSyncBack(prev.get(t.agentId) ?? null, cur);
+    const d = decideSyncBack(prev.get(key) ?? null, cur);
     if (!d.changed || !cur || credential === null) continue;
     if (opts.mode === "observe") {
       observed++;
-      prev.set(t.agentId, cur);
+      prev.set(key, cur);
       log(
-        `byosub-syncback[observe]: ${t.agentId} ${d.reason} sha=${cur.sha256.slice(0, 12)} size=${cur.size}`,
+        `byosub-syncback[observe]: ${label} ${d.reason} sha=${cur.sha256.slice(0, 12)} size=${cur.size}`,
       );
       continue;
     }
     try {
-      if (opts.pushCredential) await opts.pushCredential(t.agentId, credential);
+      if (opts.pushCredential) await opts.pushCredential(t.agentId, credential, t.provider);
       pushed++;
-      prev.set(t.agentId, cur); 
-      log(`byosub-syncback[active]: pushed ${t.agentId} (${d.reason})`);
+      prev.set(key, cur);
+      log(`byosub-syncback[active]: pushed ${label} (${d.reason})`);
     } catch (e) {
       failed++;
       log(
-        `byosub-syncback[active]: WARN push failed for ${t.agentId} — ${(e as Error).message}`,
+        `byosub-syncback[active]: WARN push failed for ${label} — ${(e as Error).message}`,
       );
     }
   }

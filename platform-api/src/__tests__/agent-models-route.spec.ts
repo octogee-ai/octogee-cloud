@@ -130,3 +130,37 @@ it("uses hosted policy for agent model reads and refuses locked or unavailable w
   expect(await selections()).toContainEqual({ agentId: coach, ...projectModel });
   expect(modelAccess.mock.calls).toEqual([["alice-uid"], ["alice-uid"], ["alice-uid"], ["alice-uid"]]);
 });
+
+it("exposes Google AI Plan subscription models when connected and lets house-only users pick them", async () => {
+  h.modelAccess = "house_only";
+  h.gatewayClass = "isolated";
+  await h.store.users.subscriptionLinks.put({
+    uid: "alice-uid",
+    provider: "google",
+    modelCredentialProvider: "google-plan",
+    status: "connected",
+    gatewayId: "alice",
+    flowId: null,
+    reason: null,
+    updatedAt: 1,
+  });
+
+  const res = await request(app).get("/").expect(200);
+  expect(res.body.byosub).toBe(true);
+  expect(res.body.modelAccess).toBe("catalog");
+  expect(res.body.subscriptionProviders).toEqual(["google"]);
+  const googleSubModels = (res.body.catalog as Array<{ ref: string; provider: string; billing: string; label: string }>).filter(
+    (entry) => entry.billing === "subscription" && entry.provider === "google",
+  );
+  expect(googleSubModels.map((entry) => entry.ref)).toEqual([
+    "google/gemini-4-hydrogen",
+    "google/gemini-4-neon",
+    "google/gemini-4-carbon",
+    "google/gemini-3.5-flash-lite",
+    "google/gemini-flash-lite-latest",
+  ]);
+  expect(googleSubModels[0].label).toBe("Gemini 4 Hydrogen");
+
+  await request(app).put(`/${coach}`).send({ primary: "google/gemini-4-neon", fallbacks: [] }).expect(200);
+  expect(await selections()).toContainEqual({ agentId: coach, primary: "google/gemini-4-neon", fallbacks: [] });
+});

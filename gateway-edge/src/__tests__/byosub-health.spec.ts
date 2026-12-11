@@ -8,11 +8,13 @@ import {
 } from "../routes/byosub-health.js";
 import {
   CLAUDE_CLI_DEFAULT_PROFILE_ID,
+  GOOGLE_PLAN_DEFAULT_PROFILE_ID,
   OPENAI_CODEX_DEFAULT_PROFILE_ID,
 } from "@octogee/core/model-credential-materializer";
 
 const PROFILE = OPENAI_CODEX_DEFAULT_PROFILE_ID;
 const CLAUDE_PROFILE = CLAUDE_CLI_DEFAULT_PROFILE_ID;
+const GOOGLE_PROFILE = GOOGLE_PLAN_DEFAULT_PROFILE_ID;
 const NOW = 1_700_000_000_000;
 
 // A codex auth-state that deriveCodexAuthHealth reads as permanently dead.
@@ -273,6 +275,52 @@ describe("GET /byosub/health route glue", () => {
     expect(res.status).toBe(200);
     expect(res.body).toEqual({ connected: true, status: "healthy", provider: "anthropic" });
     expect(seen).toEqual([{ agentId: "octogee-smile-wring-011b-coach", profileId: CLAUDE_PROFILE }]);
+  });
+
+  it("checks for the Google Plan profile without expiry-based reauth when the byosub ref is Google", async () => {
+    const seen: Array<{ agentId: string; profileId?: string }> = [];
+    const expiryRead = vi.fn(() => NOW - 1);
+    const res = await request(
+      appWith(
+        fakeDeps({
+          resolveUserGateway: async () => ({
+            slug: "smile-wring-011b",
+            gatewayId: "default",
+            refProvider: "google",
+          }),
+          readStorePresent: (agentId, profileId) => {
+            seen.push({ agentId, profileId });
+            return profileId === GOOGLE_PROFILE;
+          },
+          readProfileExpiresAt: expiryRead,
+        }),
+      ),
+    ).get(healthPath());
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ connected: true, status: "healthy", provider: "google" });
+    expect(seen).toEqual([{ agentId: "octogee-smile-wring-011b-coach", profileId: GOOGLE_PROFILE }]);
+    expect(expiryRead).not.toHaveBeenCalled();
+  });
+
+  it("200 needs_reauth — Google Plan profile marked auth_permanent in authStateText", async () => {
+    const res = await request(
+      appWith(
+        fakeDeps({
+          resolveUserGateway: async () => ({
+            slug: "smile-wring-011b",
+            gatewayId: "default",
+            refProvider: "google",
+          }),
+          authStateText: undefined,
+          readAuthStateText: () =>
+            JSON.stringify({
+              usageStats: { [GOOGLE_PROFILE]: { disabledReason: "auth_permanent" } },
+            }),
+        }),
+      ),
+    ).get(healthPath());
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ connected: false, status: "needs_reauth", provider: "google" });
   });
 
   it("200 needs_reauth — Anthropic profile exists but its stored expiry is in the past", async () => {

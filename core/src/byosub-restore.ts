@@ -7,8 +7,11 @@ import {
   buildCodexAuthProfilesStore,
   buildClaudeCliAuthProfilesStore,
   buildClaudeCliNativeCredentialsJson,
+  buildGooglePlanAuthProfilesStore,
   CLAUDE_CLI_DEFAULT_PROFILE_ID,
+  GOOGLE_PLAN_DEFAULT_PROFILE_ID,
   OPENAI_CODEX_DEFAULT_PROFILE_ID,
+  parseGooglePlanCredentialObject,
 } from "./model-credential-materializer.js";
 import {
   deleteAuthProfileStore,
@@ -29,7 +32,7 @@ import {
 } from "./agent-model-token-materializer.js";
 import { configuredPlatformVertexBaseUrl } from "./platform-vertex-env.js";
 
-export type ByosubProvider = "openai" | "anthropic";
+export type ByosubProvider = "openai" | "anthropic" | "google";
 
 export interface ByosubRestorePlanItem {
   agentId: string;
@@ -116,6 +119,7 @@ export function sharedAuthAgentDir(openclawDir: string): string {
 const SUBSCRIPTION_PROFILE_IDS: Record<ByosubProvider, string> = {
   openai: OPENAI_CODEX_DEFAULT_PROFILE_ID,
   anthropic: CLAUDE_CLI_DEFAULT_PROFILE_ID,
+  google: GOOGLE_PLAN_DEFAULT_PROFILE_ID,
 };
 
 export async function removeSubscriptionProfiles(
@@ -329,6 +333,8 @@ function unsafeSessionModelSelection(
   if (providers.some((provider) =>
     provider === "claude-cli" ||
     provider === "openai-codex" ||
+    provider === "google-plan" ||
+    provider === "google" ||
     unsupportedProvider(provider, allowedProviderIds)
   )) return true;
   const selections = [
@@ -381,7 +387,12 @@ function unsafeSessionFallback(
   allowedModelRefs: ReadonlySet<string>,
 ): boolean {
   const fallback = recordValue(entry.modelFallback);
-  if (fallback.prevProvider === "claude-cli" || fallback.prevProvider === "openai-codex") return true;
+  if (
+    fallback.prevProvider === "claude-cli" ||
+    fallback.prevProvider === "openai-codex" ||
+    fallback.prevProvider === "google-plan" ||
+    fallback.prevProvider === "google"
+  ) return true;
   const profile = fallback.prevAuthProfileOverride;
   if (typeof profile === "string" && !CANONICAL_AGENT_AUTH_PROFILE_IDS.has(profile)) return true;
   const model = fallback.prevModel;
@@ -845,6 +856,21 @@ function hasUsableCodexDefaultProfile(store: unknown): boolean {
   );
 }
 
+function hasUsableGooglePlanDefaultProfile(store: unknown): boolean {
+  const profile = profileStoreProfiles(store)?.[
+    GOOGLE_PLAN_DEFAULT_PROFILE_ID
+  ];
+  if (!profile || typeof profile !== "object" || Array.isArray(profile)) {
+    return false;
+  }
+  try {
+    parseGooglePlanCredentialObject(profile);
+    return (profile as { provider?: unknown }).provider === "google";
+  } catch {
+    return false;
+  }
+}
+
 async function alignCodexProfileProvider(agentDir: string, store: unknown, onAligned: () => void): Promise<void> {
   if (!hasUsableCodexDefaultProfile(store)) return;
   const profile = profileStoreProfiles(store)![OPENAI_CODEX_DEFAULT_PROFILE_ID] as { provider: string };
@@ -910,34 +936,48 @@ async function restoreClaudeCliCredential(opts: {
   }
 }
 
-function codexProfile(store: unknown): Record<string, unknown> {
-  const profile = profileStoreProfiles(store)?.[OPENAI_CODEX_DEFAULT_PROFILE_ID];
+function profileEntry(store: unknown, profileId: string): Record<string, unknown> {
+  const profile = profileStoreProfiles(store)?.[profileId];
   return profile && typeof profile === "object" ? profile as Record<string, unknown> : {};
 }
 
-function codexProfileExpired(store: unknown): boolean {
-  const { expires } = codexProfile(store);
+function profileExpired(store: unknown, profileId: string): boolean {
+  const { expires } = profileEntry(store, profileId);
   return typeof expires === "number" && Number.isFinite(expires) && expires > 0 && expires <= Date.now();
 }
 
-function canReplaceExpiredCodexCredential(current: unknown, next: unknown): boolean {
-  const before = codexProfile(current);
-  const after = codexProfile(next);
+function canReplaceExpiredCredential(
+  current: unknown,
+  next: unknown,
+  profileId: string,
+  requireNewRefresh: boolean,
+): boolean {
+  const before = profileEntry(current, profileId);
+  const after = profileEntry(next, profileId);
   if (typeof after.expires !== "number" || after.expires <= Date.now() || before.access === after.access) return false;
   if (typeof before.refresh !== "string") return false;
-  if (!before.refresh.startsWith("openclaw-oauth-refresh-fence:v1:")) return before.refresh !== after.refresh;
+  if (!before.refresh.startsWith("openclaw-oauth-refresh-fence:v1:")) {
+    return requireNewRefresh ? before.refresh !== after.refresh : true;
+  }
   const failed = /^openclaw-oauth-refresh-fence:v1:[a-f0-9]{32}:failed:refresh:([a-f0-9]{64})$/u.exec(before.refresh);
   if (!failed) return false;
   const generation = createHash("sha256").update(JSON.stringify([
-    "openclaw.oauth-refresh-generation", 1, OPENAI_CODEX_DEFAULT_PROFILE_ID, before.provider, "refresh", after.refresh,
+    "openclaw.oauth-refresh-generation", 1, profileId, before.provider, "refresh", after.refresh,
   ])).digest("hex");
   return failed[1] !== generation;
 }
 
-async function restoreCodexCredential(payload: string, agentDir: string, compare: boolean): Promise<boolean> {
-  const next = buildCodexAuthProfilesStore(payload);
+async function restoreOAuthProfileCredential(
+  next: unknown,
+  agentDir: string,
+  profileId: string,
+  requireNewRefresh: boolean,
+  compare: boolean,
+): Promise<boolean> {
   return writeMergedAuthProfileStore(agentDir, next, compare
-    ? current => codexProfileExpired(current) && canReplaceExpiredCodexCredential(current, next)
+    ? (current) =>
+        profileExpired(current, profileId) &&
+        canReplaceExpiredCredential(current, next, profileId, requireNewRefresh)
     : undefined,
   );
 }
@@ -970,7 +1010,89 @@ async function planCodexRestore(
     profileId: OPENAI_CODEX_DEFAULT_PROFILE_ID,
     now: Date.now(),
   });
-  return usableCodexProfilePresent && codexProfileExpired(store) ? "compare" : action;
+  return usableCodexProfilePresent && profileExpired(store, OPENAI_CODEX_DEFAULT_PROFILE_ID) ? "compare" : action;
+}
+
+async function planGooglePlanRestore(
+  item: ByosubRestorePlanItem,
+  agentDir: string,
+): Promise<"write" | "skip" | "compare"> {
+  const store = await readAuthProfileStore(agentDir);
+  const usableProfilePresent = hasUsableGooglePlanDefaultProfile(store);
+  const action = shouldRestoreCodexCredential({
+    usableCodexProfilePresent: usableProfilePresent,
+    authStateText: await readCodexAuthStateText(item.openclawDir, item.agentId),
+    profileId: GOOGLE_PLAN_DEFAULT_PROFILE_ID,
+    now: Date.now(),
+  });
+  return usableProfilePresent && profileExpired(store, GOOGLE_PLAN_DEFAULT_PROFILE_ID)
+    ? "compare"
+    : action;
+}
+
+async function restoreRotatingOAuthItem(opts: {
+  item: ByosubRestorePlanItem;
+  agentDir: string;
+  fetchSecret: (secretName: string) => Promise<string>;
+  log: (m: string) => void;
+}): Promise<"restored" | "skipped"> {
+  const { item, agentDir, fetchSecret, log } = opts;
+  const action = item.provider === "openai"
+    ? await planCodexRestore(item, agentDir, log)
+    : await planGooglePlanRestore(item, agentDir);
+  if (action === "skip") {
+    log(
+      `byosub: ${item.agentId} healthy on-disk credential — conservative skip (openclaw owns it; not clobbering)`,
+    );
+    return "skipped";
+  }
+  const payload = await fetchSecret(item.secretName);
+  const restoredProfile = item.provider === "google"
+    ? await restoreOAuthProfileCredential(
+        buildGooglePlanAuthProfilesStore(payload),
+        agentDir,
+        GOOGLE_PLAN_DEFAULT_PROFILE_ID,
+        false,
+        action === "compare",
+      )
+    : await restoreOAuthProfileCredential(
+        buildCodexAuthProfilesStore(payload),
+        agentDir,
+        OPENAI_CODEX_DEFAULT_PROFILE_ID,
+        true,
+        action === "compare",
+      );
+  if (!restoredProfile) {
+    log(`byosub: ${item.agentId} expired credential preserved — no fresh replacement generation`);
+    return "skipped";
+  }
+  log(`byosub: restored ${item.provider} credential for ${item.agentId}`);
+  return "restored";
+}
+
+async function restoreSingleByosubItem(opts: {
+  item: ByosubRestorePlanItem;
+  fetchSecret: (secretName: string) => Promise<string>;
+  log: (m: string) => void;
+  claudeCliNativeHomeDir?: string;
+}): Promise<"restored" | "skipped"> {
+  const { item, fetchSecret, log, claudeCliNativeHomeDir } = opts;
+  const agentDir = codexAgentDir(item.openclawDir, item.agentId);
+  if (item.provider !== "anthropic") {
+    return restoreRotatingOAuthItem({ item, agentDir, fetchSecret, log });
+  }
+  const payload = await fetchSecret(item.secretName);
+  const { nativeRestored } = await restoreClaudeCliCredential({
+    agentDir,
+    payload,
+    ...(claudeCliNativeHomeDir ? { nativeHomeDir: claudeCliNativeHomeDir } : {}),
+  });
+  log(
+    `byosub: restored claude-cli credential for ${item.agentId}${
+      nativeRestored ? " (native Claude CLI credential restored)" : ""
+    }`,
+  );
+  return "restored";
 }
 
 export async function restoreByosubCredentials(opts: {
@@ -984,46 +1106,15 @@ export async function restoreByosubCredentials(opts: {
   let failed = 0;
   let skipped = 0;
   for (const item of opts.plan) {
-    const agentDir = codexAgentDir(item.openclawDir, item.agentId);
-    let codexAction: Awaited<ReturnType<typeof planCodexRestore>> | undefined;
     try {
-      if (item.provider === "openai") {
-        codexAction = await planCodexRestore(item, agentDir, log);
-        if (codexAction === "skip") {
-          skipped++;
-          log(
-            `byosub: ${item.agentId} healthy on-disk credential — conservative skip (openclaw owns it; not clobbering)`,
-          );
-          continue;
-        }
-      }
-      const payload = await opts.fetchSecret(item.secretName);
-
-      if (item.provider === "anthropic") {
-        const { nativeRestored } = await restoreClaudeCliCredential({
-          agentDir,
-          payload,
-          ...(opts.claudeCliNativeHomeDir
-            ? { nativeHomeDir: opts.claudeCliNativeHomeDir }
-            : {}),
-        });
-        restored++;
-        log(
-          `byosub: restored claude-cli credential for ${item.agentId}${
-            nativeRestored ? " (native Claude CLI credential restored)" : ""
-          }`,
-        );
-        continue;
-      }
-
-      const restoredProfile = await restoreCodexCredential(payload, agentDir, codexAction === "compare");
-      if (!restoredProfile) {
-        skipped++;
-        log(`byosub: ${item.agentId} expired credential preserved — no fresh replacement generation`);
-        continue;
-      }
-      restored++;
-      log(`byosub: restored ${item.provider} credential for ${item.agentId}`);
+      const outcome = await restoreSingleByosubItem({
+        item,
+        fetchSecret: opts.fetchSecret,
+        log,
+        claudeCliNativeHomeDir: opts.claudeCliNativeHomeDir,
+      });
+      if (outcome === "skipped") skipped++;
+      else restored++;
     } catch (e) {
       failed++;
       log(

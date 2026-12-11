@@ -247,6 +247,7 @@ const deps = contextDeps({
       "byok-alice-openai-compatible",
       "byok-alice-openrouter",
       "byosub-uid-alice-anthropic",
+      "byosub-uid-alice-google",
       "byosub-uid-alice-openai",
     ]);
   });
@@ -294,6 +295,7 @@ const deps = contextDeps({
       "byok-alice-openai-compatible",
       "byok-alice-openrouter",
       "byosub-uid-alice-anthropic",
+      "byosub-uid-alice-google",
       "byosub-uid-alice-openai",
       "product-uid-alice",
     ]);

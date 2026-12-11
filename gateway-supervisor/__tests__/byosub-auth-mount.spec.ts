@@ -20,6 +20,8 @@ const KEY = "internal-key-123";
 const BYOSUB_ROUTES = [
   "/internal/byosub/claude-sso/start",
   "/internal/byosub/claude-sso/submit",
+  "/internal/byosub/google-plan/start",
+  "/internal/byosub/google-plan/submit",
   "/internal/byosub/device-auth/start",
 ];
 

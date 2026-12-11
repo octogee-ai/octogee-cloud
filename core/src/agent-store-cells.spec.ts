@@ -58,7 +58,7 @@ describe("agent-store-cells migration and sticky platform-state persistence", ()
   it("registers migration 36 adding sticky agent_store_shard_id columns, checks, indexes, and triggers", () => {
     const migration = PLATFORM_STATE_MIGRATIONS.find((entry) => entry.name === "agent-store-shard-id");
     expect(migration).toBeDefined();
-    expect(migration?.version).toBe(PLATFORM_STATE_MIGRATIONS.length);
+    expect(migration?.version).toBe(36);
     expect(migration?.sql).toContain("ALTER TABLE users");
     expect(migration?.sql).toContain("ALTER TABLE gateways");
     expect(migration?.sql).toContain("agent_store_shard_id ~ '^agent_store_[0-9]{2,4}$'");

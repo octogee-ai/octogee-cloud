@@ -445,7 +445,7 @@ export interface ModelCredentialsRepository {
   delete(uid: string): Promise<void>;
 }
 
-export type SubscriptionProvider = "openai" | "anthropic";
+export type SubscriptionProvider = "openai" | "anthropic" | "google";
 
 export type SubscriptionLinkStatus = "connected" | "needs_reauth" | "disconnected";
 

@@ -12,7 +12,7 @@ export type ModelCredentialStaticProviderId =
   | ModelCredentialActiveStaticProviderId
   | ModelCredentialConnectorOnlyProviderId;
 
-export type ModelCredentialOAuthProviderId = 'openai-codex' | 'claude-cli';
+export type ModelCredentialOAuthProviderId = 'openai-codex' | 'claude-cli' | 'google-plan';
 
 export type ModelCredentialProviderId =
   | ModelCredentialStaticProviderId
@@ -26,9 +26,9 @@ export const MODEL_CREDENTIAL_MODES = [
 
 export type ModelCredentialMode = typeof MODEL_CREDENTIAL_MODES[number];
 
-export type ModelCredentialSubscriptionProviderId = 'openai' | 'anthropic';
+export type ModelCredentialSubscriptionProviderId = 'openai' | 'anthropic' | 'google';
 
-export type ModelCredentialOAuthGatewayFlow = 'device-auth' | 'claude-sso';
+export type ModelCredentialOAuthGatewayFlow = 'device-auth' | 'claude-sso' | 'google-plan';
 
 export type ModelCredentialStateStatus =
   | 'active'
@@ -317,6 +317,30 @@ export const MODEL_CREDENTIAL_CATALOG = [
     defaults: { model: 'claude-cli/claude-opus-5' },
   },
   {
+    id: 'google-plan',
+    displayName: 'Gemini subscription',
+    modes: ['oauth'],
+    captureMethods: ['sso-oauth'],
+    implemented: true,
+    activeSlotEligible: true,
+    storage: OAUTH_SECRET_STORAGE,
+    materialization: { kind: 'oauth-profile-store', writesAuthJson: false },
+    oauth: {
+      subscriptionProvider: 'google',
+      secretProvider: 'google',
+      gatewayFlow: 'google-plan',
+    },
+    baseUrl: { kind: 'none' },
+    model: { required: false },
+    openclaw: {
+      authProvider: 'google',
+      configProfileId: 'google:octogee-gemini',
+      storeProfileId: 'google:octogee-gemini',
+      secretRefAllowed: false,
+    },
+    defaults: { model: 'google/gemini-4-hydrogen' },
+  },
+  {
     id: 'openrouter',
     displayName: 'OpenRouter',
     modes: ['api_key'],
@@ -430,11 +454,13 @@ export const MODEL_CREDENTIAL_CONNECTOR_ONLY_PROVIDER_IDS = [
 export const MODEL_CREDENTIAL_OAUTH_PROVIDER_IDS = [
   'openai-codex',
   'claude-cli',
+  'google-plan',
 ] as const satisfies readonly ModelCredentialOAuthProviderId[];
 
 export const MODEL_CREDENTIAL_SUBSCRIPTION_PROVIDER_IDS = [
   'openai',
   'anthropic',
+  'google',
 ] as const satisfies readonly ModelCredentialSubscriptionProviderId[];
 
 const SAFE_BYOSUB_UID = /^[A-Za-z0-9_-]+$/;

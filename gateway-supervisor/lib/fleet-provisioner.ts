@@ -86,6 +86,9 @@ import { mountByosubDeviceAuth } from "./byosub-device-auth-http.js";
 import { createClaudeSsoManager } from "./claude-sso-auth.js";
 import { realClaudeSsoDeps } from "./claude-sso-auth-io.js";
 import { mountClaudeSsoAuth } from "./claude-sso-auth-http.js";
+import { createGooglePlanManager } from "./google-plan-auth.js";
+import { realGooglePlanDeps } from "./google-plan-auth-io.js";
+import { mountGooglePlanAuth } from "./google-plan-auth-http.js";
 import {
   createAgentImportDoctorHandler,
   runAgentImportDoctor,
@@ -384,9 +387,17 @@ export function registerByosubDeviceAuth(
   const claudeSsoManager = createClaudeSsoManager(
     realClaudeSsoDeps({ openclawDir, internalServiceKey, log: opts.log }),
   );
+  const googlePlanManager = createGooglePlanManager(
+    realGooglePlanDeps({ openclawDir, internalServiceKey, log: opts.log }),
+  );
   mountByosubDeviceAuth(app, { manager, internalServiceKey, log: opts.log });
   mountClaudeSsoAuth(app, {
     manager: claudeSsoManager,
+    internalServiceKey,
+    log: opts.log,
+  });
+  mountGooglePlanAuth(app, {
+    manager: googlePlanManager,
     internalServiceKey,
     log: opts.log,
   });

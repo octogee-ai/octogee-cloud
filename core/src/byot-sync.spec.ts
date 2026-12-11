@@ -2,6 +2,9 @@ import {
   CLAUDE_CLI_DEFAULT_ALLOWLIST_REFS,
   claudeCliRuntimeConfig,
   codexRuntimeConfig,
+  GOOGLE_PLAN_DEFAULT_ALLOWLIST_REFS,
+  GOOGLE_PLAN_DEFAULT_PROFILE_ID,
+  googlePlanRuntimeConfig,
 } from "./model-credential-materializer.js";
 
 const CODEX_DEFAULT_MODEL = codexRuntimeConfig().model;
@@ -1802,6 +1805,32 @@ describe("applyOauthRuntimeModelAllowlist — provider-set runtime defaults", ()
     });
     expect(r).toEqual({ patched: true, changed: false, restartRequired: false });
   });
+
+  it("enables plugins.entries.google and appends google to an existing plugins.allow without restart", async () => {
+    const calls: object[] = [];
+    const r = await applyOauthRuntimeModelAllowlist(["google"], ISOLATED_CODEX_APP_SERVER, {
+      applyConfigPatch: async (args) => {
+        calls.push(args.buildPatch({ plugins: { allow: ["mattermost", "openai", "codex"] } }));
+        return { mode: "rpc", attempts: 1 };
+      },
+    });
+    expect(r).toEqual({ patched: true, changed: true, restartRequired: false });
+    expect(calls).toEqual([
+      {
+        agents: {
+          defaults: {
+            models: googlePlanRuntimeConfig().modelsDef,
+          },
+        },
+        plugins: {
+          allow: ["mattermost", "openai", "codex", "google"],
+          entries: {
+            google: { enabled: true },
+          },
+        },
+      },
+    ]);
+  });
 });
 
 describe("user OAuth runtime purge", () => {
@@ -2834,7 +2863,7 @@ describe("shared gateway — per-user broker-token materialization", () => {
     expect(applyDefaultAgentModelPatchFn).not.toHaveBeenCalled();
     expect(reloadFn).toHaveBeenCalledTimes(1);
   });
-  it.each(["anthropic", "openai", "grok", "openrouter", "minimax", "openai-compatible", "claude-cli", "openai-codex"])("keeps %s credentials off a shared gateway and uses platform selections for agent and projects", async provider => {
+  it.each(["anthropic", "openai", "grok", "openrouter", "minimax", "openai-compatible", "claude-cli", "openai-codex", "google-plan"])("keeps %s credentials off a shared gateway and uses platform selections for agent and projects", async provider => {
     const applyByotStateFn = vi.fn(async () => true);
     const materializeFn = vi.fn(() => false);
     const restoreOauthFn = vi.fn<typeof restoreOauthStoreForSlug>(async () => ({ restored: true, present: true }));
@@ -2967,6 +2996,69 @@ describe("operator gateway — runtime sync stays narrow", () => {
     await syncByotForUser(user, deps);
     expect(modelsAuthRefreshSpy).toHaveBeenCalledTimes(2);
     expect(requestGatewayRestart).not.toHaveBeenCalled();
+  });
+
+  it("refreshes native Google auth after restoring a google subscription without requesting restart", async () => {
+    modelsAuthRefreshSpy.mockClear();
+    const requestGatewayRestart = vi.fn(async () => true);
+    const deps = {
+      isIsolatedGateway: () => true,
+      restoreOauthStoreForSlug: vi.fn(async () => ({ restored: true, present: true, providers: ["google" as const] })),
+      materializePlatformBrokerSurfaces: vi.fn(async () => false),
+      applyOauthRuntimeModelAllowlist: vi.fn(async () => ({ patched: true, changed: true, restartRequired: false })),
+      applyDefaultAgentModelPatch: vi.fn(async () => true),
+      applyAgentModelOverrides: vi.fn(async () => false),
+      requestGatewayRestart,
+      triggerSecretsReload: vi.fn(async () => {}),
+      hasPendingPlatformCatalogRestart: () => false,
+    };
+
+    await syncByotForUser({ ...ON, systemConfig: { byot: { provider: "google-plan" } } }, deps);
+
+    expect(modelsAuthRefreshSpy).toHaveBeenCalledWith({ agentId: "octogee-tester-70-coach" });
+    expect(requestGatewayRestart).not.toHaveBeenCalled();
+  });
+
+  it("restoreOauthStoreForSlug restores google:octogee-gemini and validates all Google Plan models on default agent config", async () => {
+    const openclawDir = fs.mkdtempSync(path.join(os.tmpdir(), "operator-google-byos-"));
+    seedAgent(openclawDir, "octogee-tester-70-coach");
+    const googleCred = JSON.stringify({
+      type: "oauth",
+      provider: "google",
+      access: "ya29.operator-acc",
+      refresh: "1//operator-ref",
+      expires: Date.now() + 3_600_000,
+      accountId: "sub-op",
+      subscriptionType: "google-ai-ultra",
+      dpop: { jwk: { kty: "EC", crv: "P-256", x: "x", y: "y", d: "d" }, nonce: "n-op" },
+    });
+    try {
+      const r = await restoreOauthStoreForSlug("tester-70", {
+        fetchByosubCreds: async () => [{ provider: "google", secretName: "byosub-uid-google", credential: googleCred }],
+        openclawDir,
+        logFn: () => {},
+      });
+      expect(r).toEqual({ restored: true, present: true, providers: ["google"] });
+      const store = readAuthProfileStore(codexAgentDir(openclawDir, "octogee-tester-70-coach")) as {
+        profiles: Record<string, unknown>;
+      };
+      expect(store.profiles[GOOGLE_PLAN_DEFAULT_PROFILE_ID]).toMatchObject({
+        type: "oauth",
+        provider: "google",
+        access: "ya29.operator-acc",
+        dpop: { nonce: "n-op" },
+      });
+      const patch = byosDefaultAgentConfigPatch({ slug: "tester-70", provider: "google-plan" });
+      expect(patch?.agents.list[0].model).toEqual({
+        primary: "google/gemini-4-hydrogen",
+        fallbacks: ["platform-openai/gpt-6-luna"],
+      });
+      expect(Object.keys(patch?.agents.defaults?.models ?? {})).toEqual(
+        expect.arrayContaining([...GOOGLE_PLAN_DEFAULT_ALLOWLIST_REFS]),
+      );
+    } finally {
+      fs.rmSync(openclawDir, { recursive: true, force: true });
+    }
   });
 
   it("restoreOauthStoreForSlug: materializes owner BYOS credentials on operator gateways", async () => {

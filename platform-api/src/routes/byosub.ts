@@ -25,6 +25,7 @@ import {
   validateCodexCredential,
   validateClaudeCliCredential,
   validateClaudeCliToken,
+  validateGooglePlanCredential,
   userDefaultAgentId,
   byosubConnectionView,
   isSafeGatewayId,
@@ -44,6 +45,7 @@ import {
 } from "@octogee/core/auth-profile-store";
 import {
   CLAUDE_CLI_DEFAULT_PROFILE_ID,
+  GOOGLE_PLAN_DEFAULT_PROFILE_ID,
   OPENAI_CODEX_DEFAULT_PROFILE_ID,
 } from "@octogee/core/model-credential-materializer";
 import { triggerGatewayModelCredentialSync } from "../lib/byot-sync-trigger.js";
@@ -51,6 +53,7 @@ import { pinSubscriptionModel, pinUnpickedSubscriptionModel, retargetSubscriptio
 import {
   claudeCliRuntimeConfig,
   codexRuntimeConfig,
+  googlePlanRuntimeConfig,
 } from "@octogee/core/model-credential-materializer";
 import { logger } from "@octogee/core/http/logging";
 import {
@@ -64,7 +67,7 @@ import { userEntitlements } from "@octogee/shared/types/user-entitlements";
 import { readGatewayAuthorizationInStore } from "@octogee/core/gateway-live-release";
 
 const router: Router = Router();
-const BYOSUB_PROVIDER_ORDER: ByosubProvider[] = ["openai", "anthropic"];
+const BYOSUB_PROVIDER_ORDER: ByosubProvider[] = ["openai", "anthropic", "google"];
 
 type SubscriptionRuntimeState = "ready" | "paused" | "activating" | "shared" | "unavailable";
 
@@ -198,9 +201,9 @@ function validateCredentialForEntry(
   entry: ModelCredentialOAuthCatalogEntry,
   credential: string,
 ): { ok: true } | { ok: false; reason: string } {
-  return entry.id === "claude-cli"
-    ? validateClaudeCliCredential(credential)
-    : validateCodexCredential(credential);
+  if (entry.id === "claude-cli") return validateClaudeCliCredential(credential);
+  if (entry.id === "google-plan") return validateGooglePlanCredential(credential);
+  return validateCodexCredential(credential);
 }
 
 router.get(
@@ -359,6 +362,7 @@ async function writeByosubIntegration(args: SubscriptionLinkWrite): Promise<void
 function subscriptionDefaultModel(modelCredentialProvider: string): string | null {
   if (modelCredentialProvider === "openai-codex") return codexRuntimeConfig().model;
   if (modelCredentialProvider === "claude-cli") return claudeCliRuntimeConfig().model;
+  if (modelCredentialProvider === "google-plan") return googlePlanRuntimeConfig().model;
   return null;
 }
 
@@ -551,6 +555,10 @@ async function cleanupGeneratedByosubCredentials(provider: ByosubProvider, agent
   if (provider === "openai") {
     fs.rmSync(codexAuthJsonPath(ocDir, agentId), { force: true });
     await removeAuthProfile(agentDir, OPENAI_CODEX_DEFAULT_PROFILE_ID);
+    return;
+  }
+  if (provider === "google") {
+    await removeAuthProfile(agentDir, GOOGLE_PLAN_DEFAULT_PROFILE_ID);
     return;
   }
   await removeAuthProfile(agentDir, CLAUDE_CLI_DEFAULT_PROFILE_ID);
@@ -946,16 +954,20 @@ router.post(
         !isSafeGatewayId(b.gatewayId) ||
         !b.agentId ||
         !isSafeAgentId(b.agentId) ||
-        b.provider !== "openai" ||
+        (b.provider !== "openai" && b.provider !== "google") ||
         typeof b.credential !== "string"
       ) {
         res.status(400).json({
           error:
-            "path-safe gatewayId, path-safe agentId, provider:'openai', credential string required",
+            "path-safe gatewayId, path-safe agentId, provider 'openai' or 'google', credential string required",
         });
         return;
       }
-      const v = validateCodexCredential(b.credential);
+      const provider = b.provider;
+      const v =
+        provider === "google"
+          ? validateGooglePlanCredential(b.credential)
+          : validateCodexCredential(b.credential);
       if (!v.ok) {
         res.status(400).json({ error: `invalid credential: ${v.reason}` });
         return;
@@ -973,7 +985,7 @@ router.post(
       await withSubscriptionOwner(assignedUid, async () => {
         const integration = await readSubscriptionIntegration(platformStateStore.users, assignedUid);
         const ref = resolveUserByosubCredentialRefs(assignedUid, integration).refs.find(
-          (candidate) => candidate.provider === "openai",
+          (candidate) => candidate.provider === provider,
         );
         if (!ref) {
           res.json({ ok: true, noop: true });

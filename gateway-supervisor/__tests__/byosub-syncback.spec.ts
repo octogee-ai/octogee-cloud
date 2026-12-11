@@ -148,4 +148,33 @@ describe("syncBackSweep", () => {
     const r3 = await syncBackSweep({ targets: [gone], prev: new Map(), mode: "active" });
     expect(r3).toMatchObject({ pushed: 0, observed: 0, failed: 0 });
   });
+
+  it("tracks multiple providers on the same agent without fingerprint collision", async () => {
+    const oaTarget = { agentId: "octogee-a-coach", provider: "openai" as const, readCredential: () => "oa-v1" };
+    const ggTarget = { agentId: "octogee-a-coach", provider: "google" as const, readCredential: () => "gg-v1" };
+    const pushed: Array<{ agentId: string; payload: string; provider?: string }> = [];
+    const r = await syncBackSweep({
+      targets: [oaTarget, ggTarget],
+      prev: new Map(),
+      mode: "active",
+      pushCredential: async (agentId, payload, provider) => {
+        pushed.push({ agentId, payload, provider });
+      },
+    });
+    expect(r.pushed).toBe(2);
+    expect(pushed).toEqual([
+      { agentId: "octogee-a-coach", payload: "oa-v1", provider: "openai" },
+      { agentId: "octogee-a-coach", payload: "gg-v1", provider: "google" },
+    ]);
+
+    const r2 = await syncBackSweep({
+      targets: [oaTarget, ggTarget],
+      prev: r.prev,
+      mode: "active",
+      pushCredential: async (agentId, payload, provider) => {
+        pushed.push({ agentId, payload, provider });
+      },
+    });
+    expect(r2.pushed).toBe(0);
+  });
 });

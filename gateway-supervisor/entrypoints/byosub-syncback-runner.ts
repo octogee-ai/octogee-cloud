@@ -23,7 +23,9 @@ import { brokerPushByosubCred, brokerSignalSubscriptionNeedsReauth } from "../li
 import { checkSubscriptionAuthHealth, type SubscriptionAuthTarget } from "@octogee/core/codex-auth-health";
 import {
   buildCodexAuthJsonFromStore,
+  buildGooglePlanCredentialJsonFromStore,
   CLAUDE_CLI_DEFAULT_PROFILE_ID,
+  GOOGLE_PLAN_DEFAULT_PROFILE_ID,
   OPENAI_CODEX_DEFAULT_PROFILE_ID,
 } from "../lib/model-credential-materializer.js";
 import { openClawConfigPath, openClawDir } from "../lib/openclaw-config-path.js";
@@ -54,15 +56,24 @@ async function agentAuthDirs(): Promise<Array<{ agentId: string; dir: string }>>
 }
 
 async function loadTargets(): Promise<SyncBackTarget[]> {
-  return (await agentAuthDirs()).map(({ agentId, dir }) => ({
-    agentId,
-    readCredential: async () => await codexCredentialIn(dir),
-  }));
+  return (await agentAuthDirs()).flatMap(({ agentId, dir }) => [
+    {
+      agentId,
+      provider: "openai" as const,
+      readCredential: async () => await codexCredentialIn(dir),
+    },
+    {
+      agentId,
+      provider: "google" as const,
+      readCredential: async () => await googlePlanCredentialIn(dir),
+    },
+  ]);
 }
 
 const SUBSCRIPTION_PROFILES = [
   { provider: "openai", profileId: OPENAI_CODEX_DEFAULT_PROFILE_ID },
   { provider: "anthropic", profileId: CLAUDE_CLI_DEFAULT_PROFILE_ID },
+  { provider: "google", profileId: GOOGLE_PLAN_DEFAULT_PROFILE_ID },
 ] as const;
 
 async function loadAuthHealthTargets(): Promise<SubscriptionAuthTarget[]> {
@@ -93,6 +104,11 @@ async function codexCredentialIn(agentDir: string): Promise<string | null> {
   return store === null ? null : buildCodexAuthJsonFromStore(JSON.stringify(store));
 }
 
+async function googlePlanCredentialIn(agentDir: string): Promise<string | null> {
+  const store = await readAuthProfileStore(agentDir);
+  return store === null ? null : buildGooglePlanCredentialJsonFromStore(JSON.stringify(store));
+}
+
 export async function sweepOnce(
   prev: Map<string, AuthFingerprint | null>,
 ): Promise<SyncBackResult> {
@@ -102,9 +118,9 @@ export async function sweepOnce(
     targets,
     prev,
     mode: "active",
-    pushCredential: async (agentId, payload) => {
-      const r = await brokerPushByosubCred(agentId, "openai", payload);
-      if (r.changed) log(`pushed ${agentId}: destroyed ${r.destroyed} superseded version(s)`);
+    pushCredential: async (agentId, payload, provider = "openai") => {
+      const r = await brokerPushByosubCred(agentId, provider, payload);
+      if (r.changed) log(`pushed ${agentId} (${provider}): destroyed ${r.destroyed} superseded version(s)`);
     },
     logFn: log,
   });

@@ -1,4 +1,9 @@
-import { claudeCliRuntimeConfig, codexRuntimeConfig } from "@octogee/core/model-credential-materializer";
+import {
+  claudeCliRuntimeConfig,
+  codexRuntimeConfig,
+  GOOGLE_PLAN_MODEL_LABELS,
+  googlePlanRuntimeConfig,
+} from "@octogee/core/model-credential-materializer";
 import { houseModelRefFrom } from "@octogee/core/byot-sync";
 import { catalogEntryForModelRef, modelRefForCatalogEntry } from "@octogee/shared/types/agent-models";
 import { MODEL_CATALOG } from "@octogee/shared/types/model-catalog";
@@ -9,15 +14,23 @@ export function houseModelOption(value: unknown) {
   return { ref, label: catalogEntryForModelRef(ref)!.label };
 }
 
+function subscriptionRuntimeFor(provider: ModelCredentialSubscriptionProviderId) {
+  if (provider === "anthropic") return claudeCliRuntimeConfig();
+  if (provider === "google") return googlePlanRuntimeConfig();
+  return codexRuntimeConfig();
+}
+
 export function agentModelCatalog(providers: readonly ModelCredentialSubscriptionProviderId[]) {
   const subscriptions = providers.flatMap((provider) => {
-    const runtime = provider === "anthropic" ? claudeCliRuntimeConfig() : codexRuntimeConfig();
+    const runtime = subscriptionRuntimeFor(provider);
     return Object.keys(runtime.modelsDef).map((ref) => {
       const id = ref.slice(ref.indexOf("/") + 1);
       const entry = MODEL_CATALOG.find((model) =>
         model.id === `${provider}/${id}` || (model.provider === provider && model.id === id),
       );
-      return { ref, provider, id, label: entry?.label ?? id, billing: "subscription" as const };
+      const label =
+        (provider === "google" ? GOOGLE_PLAN_MODEL_LABELS[ref] : undefined) ?? entry?.label ?? id;
+      return { ref, provider, id, label, billing: "subscription" as const };
     });
   });
   return [

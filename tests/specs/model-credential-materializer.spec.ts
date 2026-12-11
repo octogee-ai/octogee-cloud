@@ -76,6 +76,7 @@ describe("buildModelCredentialConfigForProvider", () => {
   test.each<ModelCredentialConfigInput>([
     { slug: "smile-wring-011b", provider: "openai-codex" },
     { slug: "smile-wring-011b", provider: "claude-cli" },
+    { slug: "smile-wring-011b", provider: "google-plan" },
   ])("materializes OAuth provider $provider without SecretRefs", (input) => {
     const out = buildModelCredentialConfigForProvider(input);
     const json = JSON.stringify(out);

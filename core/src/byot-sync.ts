@@ -17,6 +17,7 @@ import {
   buildModelCredentialConfigForProvider,
   claudeCliRuntimeConfig,
   codexRuntimeConfig,
+  googlePlanRuntimeConfig,
   isModelCredentialOauthProvider,
   MODEL_CREDENTIAL_MATERIALIZER_PROVIDERS,
   type ModelCredentialConfigInput,
@@ -212,6 +213,7 @@ function platformModelsDef(refs: string[]): { models: RuntimeModelsDef } | null 
 function runtimeModelsForProvider(provider: string): RuntimeModelsDef | null {
   if (provider === "openai-codex") return codexRuntimeConfig().modelsDef;
   if (provider === "claude-cli") return claudeCliRuntimeConfig().modelsDef;
+  if (provider === "google-plan") return googlePlanRuntimeConfig().modelsDef;
   return null;
 }
 

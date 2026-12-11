@@ -2,6 +2,7 @@ import { userDefaultAgentId } from "../byosub-onboarding.js";
 import { isValidGatewayId } from "@octogee/shared/types/glm";
 import { deriveCodexAuthHealth } from "../codex-auth-health.js";
 import { internalFetch } from "../internal-fetch.js";
+import { parseGooglePlanCredentialObject } from "../model-credential-materializer.js";
 
 export { userDefaultAgentId };
 
@@ -121,15 +122,39 @@ function validateClaudeSsoCredentialObject(parsed: unknown): CredentialValidatio
   return { ok: true };
 }
 
-export type ByosubProvider = "openai" | "anthropic";
+export function validateGooglePlanCredential(
+  raw: string,
+): CredentialValidation {
+  const credential = (raw ?? "").trim();
+  if (!credential) return { ok: false, reason: "empty credential" };
+  if (credential.length > MAX_CREDENTIAL_BYTES) {
+    return { ok: false, reason: "credential too large" };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(credential);
+  } catch {
+    return { ok: false, reason: "Google plan credential is not valid JSON" };
+  }
+  try {
+    parseGooglePlanCredentialObject(parsed);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export type ByosubProvider = "openai" | "anthropic" | "google";
 export type ByosubStatus = "connected" | "needs_reauth";
-export type ByosubModelCredentialProvider = "openai-codex" | "claude-cli";
-const BYOSUB_PROVIDERS: ByosubProvider[] = ["openai", "anthropic"];
+export type ByosubModelCredentialProvider = "openai-codex" | "claude-cli" | "google-plan";
+const BYOSUB_PROVIDERS: ByosubProvider[] = ["openai", "anthropic", "google"];
 
 export function modelCredentialProviderForByosubProvider(
   provider: ByosubProvider,
 ): ByosubModelCredentialProvider {
-  return provider === "anthropic" ? "claude-cli" : "openai-codex";
+  if (provider === "anthropic") return "claude-cli";
+  if (provider === "google") return "google-plan";
+  return "openai-codex";
 }
 
 export interface ByosubProviderConnectionView {
@@ -261,6 +286,23 @@ export interface GatewayClaudeSsoClient {
   submit(args: { gatewayId: string; flowId: string; code: string }): Promise<ClaudeSsoStatus>;
 }
 
+export interface GooglePlanStart {
+  flowId: string;
+  verificationUrl: string;
+  expiresInMinutes: number | null;
+  state: string;
+}
+export interface GooglePlanStatus {
+  state: string;
+  expiresInMinutes?: number;
+  reason?: string;
+}
+export interface GatewayGooglePlanClient {
+  start(args: { gatewayId: string; agentId: string }): Promise<GooglePlanStart>;
+  status(args: { gatewayId: string; flowId: string }): Promise<GooglePlanStatus>;
+  submit(args: { gatewayId: string; flowId: string; code: string }): Promise<GooglePlanStatus>;
+}
+
 function octogeeApiBrokerBase(env: NodeJS.ProcessEnv = process.env): string {
   const base = env.FLEET_BROKER_URL || env.OCTOGEE_API_URL;
   if (!base) {
@@ -354,6 +396,27 @@ export function gatewayClaudeSsoClient(): GatewayClaudeSsoClient {
       ),
     submit: ({ gatewayId, flowId, code }) =>
       gatewayInternalCall(gatewayId, "/internal/byosub/claude-sso/submit", {
+        method: "POST",
+        body: JSON.stringify({ flowId, code }),
+      }),
+  };
+}
+
+export function gatewayGooglePlanClient(): GatewayGooglePlanClient {
+  return {
+    start: ({ gatewayId, agentId }) =>
+      gatewayInternalCall(gatewayId, "/internal/byosub/google-plan/start", {
+        method: "POST",
+        body: JSON.stringify({ agentId }),
+      }),
+    status: ({ gatewayId, flowId }) =>
+      gatewayInternalCall(
+        gatewayId,
+        `/internal/byosub/google-plan/status/${encodeURIComponent(flowId)}`,
+        { method: "GET" },
+      ),
+    submit: ({ gatewayId, flowId, code }) =>
+      gatewayInternalCall(gatewayId, "/internal/byosub/google-plan/submit", {
         method: "POST",
         body: JSON.stringify({ flowId, code }),
       }),

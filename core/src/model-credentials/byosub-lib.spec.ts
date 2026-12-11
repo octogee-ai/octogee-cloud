@@ -4,9 +4,12 @@ import {
   validateCodexCredential,
   validateClaudeCliCredential,
   validateClaudeCliToken,
+  validateGooglePlanCredential,
   gatewayClaudeSsoClient,
   gatewayDeviceAuthClient,
+  gatewayGooglePlanClient,
   byosubConnectionView,
+  modelCredentialProviderForByosubProvider,
   isSafeGatewayId,
   brokerByosubFlow,
 } from "./byosub.js";
@@ -299,11 +302,13 @@ describe("byosubConnectionView — provider-set connection status", () => {
   });
 
   it("reports every provider independently and aggregates connected=true when any provider is connected", () => {
+    expect(modelCredentialProviderForByosubProvider("google")).toBe("google-plan");
     expect(
       byosubConnectionView({
         providers: {
           openai: { provider: "openai", secretName: "s-openai", status: "connected" },
           anthropic: { provider: "anthropic", secretName: "s-anthropic", status: "needs_reauth" },
+          google: { provider: "google", secretName: "s-google", status: "connected" },
         },
       }),
     ).toEqual({
@@ -321,8 +326,71 @@ describe("byosubConnectionView — provider-set connection status", () => {
           status: "needs_reauth",
           modelCredentialProvider: "claude-cli",
         },
+        google: {
+          connected: true,
+          provider: "google",
+          status: "connected",
+          modelCredentialProvider: "google-plan",
+        },
       },
     });
+  });
+});
+
+describe("validateGooglePlanCredential", () => {
+  const valid = JSON.stringify({
+    type: "oauth",
+    provider: "google",
+    access: "ya29.acc",
+    refresh: "1//ref",
+    expires: 1_800_000_000_000,
+    accountId: "sub-1",
+    subscriptionType: "google-ai-ultra",
+    dpop: { jwk: { kty: "EC", crv: "P-256", x: "x", y: "y", d: "d" }, nonce: "n1" },
+  });
+
+  it("accepts a complete DPoP-bound Google plan credential", () => {
+    expect(validateGooglePlanCredential(valid)).toEqual({ ok: true });
+  });
+
+  it("rejects missing dpop key, wrong curve, or invalid expires", () => {
+    expect(validateGooglePlanCredential("").ok).toBe(false);
+    expect(validateGooglePlanCredential(JSON.stringify({ type: "oauth", provider: "google", access: "a", refresh: "r", expires: 1 })).ok).toBe(false);
+    expect(validateGooglePlanCredential(JSON.stringify({
+      type: "oauth", provider: "google", access: "a", refresh: "r", expires: 1,
+      dpop: { jwk: { kty: "EC", crv: "P-384", x: "x", y: "y", d: "d" } },
+    })).ok).toBe(false);
+    expect(validateGooglePlanCredential(JSON.stringify({ ...JSON.parse(valid), expires: 0 })).ok).toBe(false);
+  });
+});
+
+describe("gatewayGooglePlanClient — uses the local fleet controller", () => {
+  const realFetch = globalThis.fetch;
+  beforeEach(() => {
+    process.env.OPENCLAW_GATEWAY_TOKEN = "gw-tok";
+    vi.stubEnv("GATEWAY_ID", "walter");
+    vi.stubEnv("FLEET_CONTROLLER_PORT", "");
+  });
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+    vi.unstubAllEnvs();
+    delete process.env.OPENCLAW_GATEWAY_TOKEN;
+  });
+
+  it("routes start, status, and submit to /internal/byosub/google-plan/*", async () => {
+    const calls: Array<{ url: string; body: string | null }> = [];
+    globalThis.fetch = vi.fn(async (url: any, init: any) => {
+      calls.push({ url: String(url), body: init.body ?? null });
+      return { ok: true, json: async () => ({ flowId: "g1", state: "awaiting_user" }) } as any;
+    }) as any;
+    await gatewayGooglePlanClient().start({ gatewayId: "walter", agentId: "octogee-x-coach" });
+    await gatewayGooglePlanClient().submit({ gatewayId: "walter", flowId: "g1", code: "http://127.0.0.1:8787/oauth2callback?code=c&state=s" });
+    await gatewayGooglePlanClient().status({ gatewayId: "walter", flowId: "g1" });
+    expect(calls).toEqual([
+      { url: "http://127.0.0.1:3003/internal/byosub/google-plan/start", body: JSON.stringify({ agentId: "octogee-x-coach" }) },
+      { url: "http://127.0.0.1:3003/internal/byosub/google-plan/submit", body: JSON.stringify({ flowId: "g1", code: "http://127.0.0.1:8787/oauth2callback?code=c&state=s" }) },
+      { url: "http://127.0.0.1:3003/internal/byosub/google-plan/status/g1", body: null },
+    ]);
   });
 });
 

@@ -9,6 +9,8 @@ import { parseAgentId } from "@octogee/shared/types/identity";
 
 import { readSecret, addSecretVersionKeepingLatest, type SubscriptionSecretVersionResult } from "@octogee/core/secret-store";
 import { isSafeAgentId } from "@octogee/core/byosub-restore";
+import { parseGooglePlanCredentialObject } from "@octogee/core/model-credential-materializer";
+import { validateGooglePlanCredential } from "@octogee/core/model-credentials/byosub";
 import { readGatewayAuthorizationInStore } from "@octogee/core/gateway-live-release";
 import type { UserAccount, UserAccountReader } from "@octogee/core/user-account";
 import type {
@@ -402,10 +404,71 @@ function isCodexAuthJson(credential: unknown): credential is string {
     typeof tokens.refresh_token === "string" && tokens.refresh_token.length > 0;
 }
 
-// A isolated gateway pushes its rotated codex auth.json back so the durable copy
-// stays restorable after the VM is replaced. Roster-scoped like /byosub-cred:
-// the owner is derived from the assignment, the provider must already be
-// connected, and only the codex shape rotates (claude-cli tokens are static).
+function isGooglePlanCredentialJson(credential: unknown): credential is string {
+  if (typeof credential !== "string" || credential.length === 0 || credential.length > CODEX_CREDENTIAL_MAX_BYTES) {
+    return false;
+  }
+  return validateGooglePlanCredential(credential).ok;
+}
+
+async function storedGoogleCredentialIsCurrentOrNewer(
+  readCredentialSecret: (name: string, version?: string) => Promise<string>,
+  secretName: string,
+  incomingJson: string,
+): Promise<boolean> {
+  let incoming: ReturnType<typeof parseGooglePlanCredentialObject>;
+  try {
+    incoming = parseGooglePlanCredentialObject(JSON.parse(incomingJson));
+  } catch {
+    return false;
+  }
+  let storedRaw: string;
+  try {
+    storedRaw = await readCredentialSecret(secretName);
+  } catch {
+    return false;
+  }
+  try {
+    const stored = parseGooglePlanCredentialObject(JSON.parse(storedRaw));
+    if (stored.expires > incoming.expires) return true;
+    return (
+      stored.expires === incoming.expires &&
+      stored.access === incoming.access &&
+      stored.refresh === incoming.refresh &&
+      (stored.dpop?.nonce ?? null) === (incoming.dpop?.nonce ?? null)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function parseSyncbackInput(body: {
+  agentId?: unknown;
+  provider?: unknown;
+  credential?: unknown;
+}):
+  | { ok: true; agentId: string; provider: "openai" | "google"; credential: string }
+  | { ok: false; body: Record<string, unknown> } {
+  if (typeof body.agentId !== "string" || !isSafeAgentId(body.agentId)) {
+    return { ok: false, body: VALID_AGENT_ID_REQUIRED };
+  }
+  if (body.provider !== "openai" && body.provider !== "google") {
+    return { ok: false, body: { error: "only openai and google subscription credentials rotate" } };
+  }
+  if (body.provider === "openai" && !isCodexAuthJson(body.credential)) {
+    return { ok: false, body: { error: "credential must be a codex auth.json with access and refresh tokens" } };
+  }
+  if (body.provider === "google" && !isGooglePlanCredentialJson(body.credential)) {
+    return { ok: false, body: { error: "credential must be a Google AI Plan OAuth credential JSON" } };
+  }
+  return {
+    ok: true,
+    agentId: body.agentId,
+    provider: body.provider,
+    credential: body.credential as string,
+  };
+}
+
 async function handleByosubCredSyncback(input: {
   store: PlatformStateRepositories;
   readCredentialSecret: (name: string, version?: string) => Promise<string>;
@@ -416,16 +479,9 @@ async function handleByosubCredSyncback(input: {
   res: Response;
 }): Promise<void> {
   const { store, readCredentialSecret, writeByosubCredential, gatewayId, podName, body, res } = input;
-  if (typeof body.agentId !== "string" || !isSafeAgentId(body.agentId)) {
-    res.status(400).json(VALID_AGENT_ID_REQUIRED);
-    return;
-  }
-  if (body.provider !== "openai") {
-    res.status(400).json({ error: "only the openai subscription credential rotates" });
-    return;
-  }
-  if (!isCodexAuthJson(body.credential)) {
-    res.status(400).json({ error: "credential must be a codex auth.json with access and refresh tokens" });
+  const parsed = parseSyncbackInput(body);
+  if (!parsed.ok) {
+    res.status(400).json(parsed.body);
     return;
   }
   const authorization = await readGatewayAuthorizationInStore(store, gatewayId);
@@ -437,23 +493,27 @@ async function handleByosubCredSyncback(input: {
     store,
     gatewayId,
     podName,
-    body.agentId,
+    parsed.agentId,
   );
   if (!assigned) {
     res.status(403).json(FORBIDDEN);
     return;
   }
   const ref = resolveUserByosubCredentialRefs(assigned.uid, await readSubscriptionIntegration(store.users, assigned.uid)).refs
-    .find((candidate) => candidate.provider === "openai");
+    .find((candidate) => candidate.provider === parsed.provider);
   if (!ref) {
     res.status(404).json({ error: "not_found" });
     return;
   }
-  if (await storedCodexCredentialIsNewer(readCredentialSecret, ref.secretName, body.credential)) {
+  const skipStaleWrite =
+    parsed.provider === "google"
+      ? await storedGoogleCredentialIsCurrentOrNewer(readCredentialSecret, ref.secretName, parsed.credential)
+      : await storedCodexCredentialIsNewer(readCredentialSecret, ref.secretName, parsed.credential);
+  if (skipStaleWrite) {
     res.json({ changed: false, destroyed: 0 });
     return;
   }
-  const result = await writeByosubCredential(ref.secretName, body.credential);
+  const result = await writeByosubCredential(ref.secretName, parsed.credential);
   if (!result.ok) {
     res.status(404).json({ error: "not_found" });
     return;
@@ -673,9 +733,10 @@ function registerByosubUserRoute(router: Router, store: PlatformStateRepositorie
       return;
     }
     const refs = resolveUserByosubCredentialRefs(uid, await readSubscriptionIntegration(store.users, uid)).refs;
-    let refProvider: "openai" | "anthropic" | null = null;
+    let refProvider: "openai" | "anthropic" | "google" | null = null;
     if (refs.some((ref) => ref.provider === "openai")) refProvider = "openai";
     else if (refs.some((ref) => ref.provider === "anthropic")) refProvider = "anthropic";
+    else if (refs.some((ref) => ref.provider === "google")) refProvider = "google";
     res.json({ user: { uid, slug, gatewayId: bound.gatewayId, refProvider } });
   });
 }
