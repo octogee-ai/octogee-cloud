@@ -1818,6 +1818,16 @@ interface SurgePassObservation {
   targetHealth: SurgePodHealth;
 }
 
+function waitingForBuilderHealth(
+  input: ReconcileSurgeUserHandoffInput,
+  assignments: readonly SurgeAssignment[],
+  pods: readonly SurgePod[],
+  healthByUid: ReadonlyMap<string, SurgePodHealth>,
+): boolean {
+  return input.resumingIsolatedPod === true && assignments.some(row => row.state === "serving") &&
+    !pods.some(pod => !pod.terminating && healthByUid.has(pod.uid));
+}
+
 async function observeSurgePass(
   deps: SurgeUserHandoffDeps,
   input: ReconcileSurgeUserHandoffInput,
@@ -1836,8 +1846,7 @@ async function observeSurgePass(
     const assignments = await deps.readAssignments(input.gatewayId);
     // The resumed process is held until we release it. Its health endpoint
     // becoming reachable need not change the fleet watch fingerprint.
-    if (input.resumingIsolatedPod && assignments.some(row => row.state === "serving") &&
-        !pods.some(pod => !pod.terminating && healthByUid.has(pod.uid))) {
+    if (waitingForBuilderHealth(input, assignments, pods, healthByUid)) {
       deps.log(`[surge-handoff] awaiting resumed Builder health; rechecking gateway=${input.gatewayId}`);
       deps.recheckGatewayLater(input.gatewayId);
     }
