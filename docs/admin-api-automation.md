@@ -10,6 +10,11 @@ requests/minute per authenticated operator).
 The [`octogee-fleet` Admin API contract](https://github.com/octogee-ai/octogee-fleet/blob/main/docs/admin-api.md)
 covers identity, errors, `Idempotency-Key` and `dryRun`, which apply here too.
 
+Products using the platform API with an application user's bearer token can
+[verify the signed-in administrator and deployment](admin-identity.md)
+before sending a command. That endpoint belongs to the platform API. The
+fleet controller has its own operator authentication as described above.
+
 Every route below that changes state writes an operations-journal audit under
 the caller's identity. A route that finds its precondition no longer holds
 writes nothing else and answers `409` with `"code": "precondition-failed"`.

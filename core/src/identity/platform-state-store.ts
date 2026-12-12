@@ -1,7 +1,8 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type pg from "pg";
 import { lazyInstance } from "../lazy-instance.js";
-import { createPlatformStatePool, platformDatabaseSettingsFromEnvironment, platformStateStoreFromEnvironment } from "../platform-state/index.js";
+import { assertPlatformDatabaseTarget } from "../platform-state/postgres/deployment-target.js";
+import { createPlatformStatePool, DEFAULT_PLATFORM_STATE_SCHEMA, platformDatabaseSettingsFromEnvironment, platformStateStoreFromEnvironment } from "../platform-state/index.js";
 import { ApiError } from "../http/errors.js";
 import { logger } from "../http/logging.js";
 
@@ -13,10 +14,17 @@ export const platformStateStore = lazyInstance(() => platformStateStoreFromEnvir
   },
 }));
 
-const subscriptionLocks = lazyInstance(() => createPlatformStatePool(platformDatabaseSettingsFromEnvironment(), {
+const identityPool = lazyInstance(() => createPlatformStatePool(platformDatabaseSettingsFromEnvironment(), {
   applicationName: "subscription-controls",
   logger,
 }));
+
+export async function verifiedIdentityDeploymentTarget(): Promise<string> {
+  const targetId = process.env.DEPLOYMENT_TARGET_ID;
+  if (!targetId) throw new Error("DEPLOYMENT_TARGET_ID is required to verify the operator deployment");
+  await assertPlatformDatabaseTarget(identityPool, targetId, DEFAULT_PLATFORM_STATE_SCHEMA);
+  return targetId;
+}
 
 async function acquireOwner(pool: pg.Pool, key: string[]) {
   const client = await pool.connect().catch((error: unknown) => {
@@ -58,4 +66,4 @@ export function subscriptionOwnerLock(pool: pg.Pool) {
   };
 }
 
-export const withSubscriptionOwner = subscriptionOwnerLock(subscriptionLocks);
+export const withSubscriptionOwner = subscriptionOwnerLock(identityPool);
