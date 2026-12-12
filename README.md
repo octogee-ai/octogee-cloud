@@ -8,7 +8,8 @@ Run AI agents for multiple users, with chat, Git repositories, and access to
 AI models. Octogee Cloud combines OpenClaw, Mattermost, and Gitea into a
 platform you can host and manage.
 
-**[Run a Medium gateway on GKE or EKS](docs/getting-started.md#run-a-medium-gateway-on-gke-or-eks) ·
+**[Try the npm package without a cluster](docs/product-integrations.md#use-a-library-from-a-clean-directory) ·
+[Run a Medium gateway on GKE or EKS](docs/getting-started.md#run-a-medium-gateway-on-gke-or-eks) ·
 [Build with a teammate locally](docs/team-project.md) ·
 [Try one agent](docs/getting-started.md#choose-your-installation) ·
 [Contribute](CONTRIBUTING.md)**
@@ -154,4 +155,4 @@ security workflows run recurring scans.
 
 ## License
 
-[MIT](LICENSE).
+[MIT](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md) for adapted and bundled work.
