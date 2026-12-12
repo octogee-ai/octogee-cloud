@@ -16,9 +16,10 @@ import {
 } from "../index";
 import type { OperationHandler, OperationHandlers } from "../operation-router";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
-import { MissingRecordError, type PlatformStateStore, type WatchEvent, type WatchListener } from "@octogee/core/platform-state";
+import { MissingRecordError, type OperationRecord, type PlatformStateStore, type WatchEvent, type WatchListener } from "@octogee/core/platform-state";
 import { resumeOrphanedRunningOps } from "../resume-orphaned-ops.js";
 import { operationNeedsDurableRestartResume } from "../operation-retry.js";
+import { recoverControllerOrphanedOperations } from "../stuck-op-reaper.js";
 
 type Rows = Record<string, Record<string, unknown>>;
 
@@ -918,6 +919,83 @@ describe("completion bookkeeping reads the fresh doc, not the caller's snapshot"
     })).toEqual({ scanned: 1, resumed: 1 });
     expect(handler).toHaveBeenCalledOnce();
     expect(store.get("committed-migration")).toMatchObject({ status: "succeeded", schedulerHandoff, cutoverCommittedAt: 200 });
+  });
+
+  it("preserves and re-adopts an armed automatic Shared durable rebuild before cutover across controller restart", async () => {
+    const input = {
+      uid: "uid-oscar",
+      userSlug: "oscar",
+      fromGatewayId: "shared-a",
+      toGatewayId: "shared-b",
+      source: "continuous-placement-policy",
+      durableRebuild: true,
+      plannedSharedRestore: { targetPodUid: "pod-b", targetPodName: "gw-b-0" },
+    };
+    const sourceRuntimeRecovery = {
+      kind: "durable-rebuild",
+      sharedSourceExclusionStarted: { podUid: "pod-a", excludedAgentIds: ["octogee-oscar-coach"] },
+    };
+    const original = {
+      ...baseOp({
+        id: "placement-shared-rebuild",
+        kind: "migrate-user",
+        origin: "automatic",
+        status: "running",
+        startedAt: 100,
+        firstStartedAt: 100,
+        input,
+      }),
+      sourceRuntimeRecovery,
+    };
+    const { db, store } = createOperationsFixture({ "placement-shared-rebuild": original }, {
+      users: { "uid-oscar": { provisioning: { openclaw: { gatewayId: "shared-a" } } } },
+      documents: {
+        "gateways/shared-a/assignments/uid-oscar": {
+          uid: "uid-oscar",
+          slug: "oscar",
+          gatewayId: "shared-a",
+          source: "migrate-user",
+          state: "quiescing",
+          epoch: 4,
+          createdAt: 1,
+          updatedAt: 100,
+          updatedByOperationId: "placement-shared-rebuild",
+        },
+      },
+    });
+    const handler: OperationHandler = vi.fn(async op => {
+      expect(op.cutoverCommittedAt).toBeUndefined();
+      expect(op.resumeCount).toBe(1);
+      expect(op.firstStartedAt).toBe(100);
+      expect(op.startedAt).toBeGreaterThan(500);
+      expect(op.input).toEqual(input);
+      expect((op as OperationRecord).sourceRuntimeRecovery).toEqual(sourceRuntimeRecovery);
+      return { steps: [], success: true };
+    });
+    const deps = buildDeps(db, { "migrate-user": handler });
+
+    expect(await recoverControllerOrphanedOperations({
+      store: db,
+      log: vi.fn(),
+      now: () => 500,
+      controllerStartedAt: 500,
+    })).toEqual({ scanned: 1, recovered: 0 });
+    expect(store.get("placement-shared-rebuild")?.status).toBe("running");
+
+    expect(await resumeOrphanedRunningOps({
+      store: db,
+      log: vi.fn(),
+      resumableKinds: new Set(["migrate-user"]),
+      resumableOperation: operationNeedsDurableRestartResume,
+      redrive: (op) => reAdoptAndRunOperation(op, deps),
+    })).toEqual({ scanned: 1, resumed: 1 });
+    expect(handler).toHaveBeenCalledOnce();
+    expect(store.get("placement-shared-rebuild")).toMatchObject({
+      status: "succeeded",
+      resumeCount: 1,
+      firstStartedAt: 100,
+      sourceRuntimeRecovery,
+    });
   });
 
   it("preserves an explicit first start when claiming a pre-started pending operation", async () => {
