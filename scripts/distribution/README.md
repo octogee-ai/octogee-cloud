@@ -3,7 +3,7 @@
 These are supported entry points for products building or testing a Cloud
 installation from source. Pin the checkout and use the same revision for the
 whole build. Applications that only need runtime libraries or Helm charts
-can use the [standalone release examples](../docs/product-integrations.md).
+can use the [standalone release examples](../../docs/product-integrations.md).
 
 ## Before installation
 
@@ -18,9 +18,9 @@ to the absolute path of your installation registry. From this checkout, try
 the following with an environment or target defined in the registry.
 
 ```bash
-node distribution/deployment-target.mjs --check
-node distribution/deployment-target.mjs --environment=test --reject-candidate-target --format=json
-node distribution/deployment-target.mjs --helm --target=test-central
+node scripts/distribution/deployment-target.mjs --check
+node scripts/distribution/deployment-target.mjs --environment=test --reject-candidate-target --format=json
+node scripts/distribution/deployment-target.mjs --helm --target=test-central
 ```
 
 The default resolver output is one `key=value` per line. Use the candidate
@@ -28,7 +28,7 @@ guard in build or release automation. The Helm renderer requires a hosted
 target. For programmatic use, import `@octogee/core/resolve-deployment-target`
 or `@octogee/core/render-deployment-target-helm-values`.
 
-In Bash, source `distribution/deployment.sh`. Use `octogee_load_deployment_target`
+In Bash, source `scripts/distribution/deployment.sh`. Use `octogee_load_deployment_target`
 to populate the target variables, or `octogee_deployment_target_field` to
 read one field. The file also provides `read_env_file_value`,
 `github_oauth_env_file_for_target` and `github_oauth_verify_redirect`.
@@ -36,11 +36,11 @@ read one field. The file also provides `read_env_file_value`,
 Supported names are `package-umbrella-chart`, `verify-secrets`, `verify-env`,
 `teardown-env`, `setup-cloud-sql`, `setup-secrets`, `setup-mattermost`, `setup-gitea` and
 `reconcile-pvc-snapshot-schedules`. Teardown, setup, reconciliation and repair flags
-can change live resources. Use the [installation guide](../docs/gke.md)
+can change live resources. Use the [installation guide](../../docs/gke.md)
 and the selected command's help before running them.
 
 For an existing installation that predates separate product release manifests,
-run `tsx distribution/render-release-helm-values.ts <40-character-source-sha>`
+run `tsx scripts/distribution/render-release-helm-values.ts <40-character-source-sha>`
 with registry read access. This produces the legacy Helm values on stdout.
 
 ## Integration tests

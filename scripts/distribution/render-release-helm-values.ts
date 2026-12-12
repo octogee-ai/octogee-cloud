@@ -1,4 +1,4 @@
-import { renderReleaseHelmValues } from "../scripts/ops/render-release-helm-values.js";
+import { renderReleaseHelmValues } from "../ops/render-release-helm-values.js";
 
 try {
   if (process.argv.length !== 3) throw new Error("Expected one full release SHA");

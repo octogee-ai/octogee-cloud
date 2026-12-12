@@ -5,7 +5,7 @@ import { hostedDeploymentTargetSettings } from "@octogee/core/deployment-environ
 import { renderDeploymentTargetHelmValues } from "@octogee/core/render-deployment-target-helm-values";
 import { runDeploymentTargetResolver } from "@octogee/core/resolve-deployment-target";
 
-const distribution = resolve(import.meta.dirname, "../../distribution");
+const distribution = resolve(import.meta.dirname, "../distribution");
 const cli = resolve(distribution, "deployment-target.mjs");
 const run = (...args: string[]) => execFileSync(process.execPath, [cli, ...args], { encoding: "utf8" });
 

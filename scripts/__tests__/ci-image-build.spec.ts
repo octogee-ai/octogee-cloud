@@ -1,4 +1,4 @@
-import * as distribution from "../../distribution/images.mjs";
+import * as distribution from "../distribution/images.mjs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -275,7 +275,7 @@ it("runs the signed migration probe only against an isolated, digest-pinned gate
   const args = distribution.gatewayLayerProbeArgs(image, sha);
   expect(args.slice(0, 5)).toEqual(["run", "--rm", "--network", "none", "--read-only"]);
   const mount = args[args.indexOf("--volume") + 1]!;
-  expect(mount).toBe(resolve(repoRoot, "distribution/testing/gateway-layer-bridge.mjs") + ":/octogee/scripts/layer-bridge-probe.mjs:ro");
+  expect(mount).toBe(resolve(repoRoot, "scripts/distribution/testing/gateway-layer-bridge.mjs") + ":/octogee/scripts/layer-bridge-probe.mjs:ro");
   expect(existsSync(mount.split(":")[0]!)).toBe(true);
   expect(args.slice(-3)).toEqual([image, "/octogee/scripts/layer-bridge-probe.mjs", sha]);
   expect(() => distribution.gatewayLayerProbeArgs(repository + "/octogee-gateway:latest", sha)).toThrow("immutable");

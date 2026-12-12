@@ -70,7 +70,7 @@ explains how Mattermost and operator identities work alongside it.
 
 ## Build from a source pin
 
-Use the [distribution tools](../distribution/README.md) for image metadata,
+Use the [distribution tools](../scripts/distribution/README.md) for image metadata,
 deployment targets and integration checks when building your own distribution.
 Their README lists the supported entry points for a pinned checkout.
 

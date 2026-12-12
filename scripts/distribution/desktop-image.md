@@ -1,6 +1,6 @@
 # Desktop image artifacts
 
-Import `distribution/desktop-image.mjs` from the pinned Cloud checkout.
+Import `scripts/distribution/desktop-image.mjs` from the pinned Cloud checkout.
 This public ES module works before dependency installation. Its TypeScript
 declarations live beside it. Build, release and publication jobs must use
 the same Cloud revision.

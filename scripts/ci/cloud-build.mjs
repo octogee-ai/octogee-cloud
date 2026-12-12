@@ -5,10 +5,10 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { IMAGE_BUILDS, NODE_BASE_DOCKERFILE, NODE_BASE_IMAGE, PLATFORM_CONTEXT, dockerfileUsesNodeBase, imagePlan } from "./image-build.mjs";
-import { PLATFORM_IMAGES, PLATFORMS, PUBLISHED_PLATFORMS, SOURCE_REPOSITORY } from "../../distribution/images.mjs";
+import { PLATFORM_IMAGES, PLATFORMS, PUBLISHED_PLATFORMS, SOURCE_REPOSITORY } from "../distribution/images.mjs";
 import { gatewayBakePlan } from "./gateway-bake.mjs";
 
-export { PLATFORM_IMAGES, PLATFORMS, PUBLISHED_PLATFORMS, SOURCE_REPOSITORY } from "../../distribution/images.mjs";
+export { PLATFORM_IMAGES, PLATFORMS, PUBLISHED_PLATFORMS, SOURCE_REPOSITORY } from "../distribution/images.mjs";
 export const CACHE_PREFIX = "octogee-cloud";
 
 const VM_BRIDGE = { dockerfile: "vm-bridge/Dockerfile", args: {} };

@@ -1,12 +1,12 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { imagePlan as planSourceImage, PLATFORM_CONTEXT } from "../../distribution/images.mjs";
+import { imagePlan as planSourceImage, PLATFORM_CONTEXT } from "../distribution/images.mjs";
 
 export {
   IMAGE_BUILDS, NODE_BASE_DOCKERFILE, NODE_BASE_IMAGE, PLATFORM_CONTEXT,
   ensureNodeBase, gatewayBaseRecipe, isolatedBaseRecipe, nodeBaseBuildArgs,
   nodeBaseContext, nodeBaseRecipe, nodeBaseRef, nodeBaseTag,
-} from "../../distribution/images.mjs";
+} from "../distribution/images.mjs";
 
 export const PRODUCT_ROOT = "product";
 export const productContext = (cwd = process.cwd()) => (existsSync(join(cwd, PRODUCT_ROOT)) ? { product: PRODUCT_ROOT } : {});

@@ -2,7 +2,7 @@
 // before any dependencies have been installed at the product root.
 import { createRequire } from 'node:module';
 
-const core = createRequire(new URL('../core/package.json', import.meta.url));
+const core = createRequire(new URL('../../core/package.json', import.meta.url));
 const args = process.argv.slice(2);
 try {
   const resolver = core('@octogee/core/resolve-deployment-target');
