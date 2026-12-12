@@ -36,3 +36,14 @@ image reference, serialize its creation and run the Docker build through
 caller-supplied functions. `nodeBaseContext(repository, tag)` returns the
 named context for builds that use this base. The caller owns credentials,
 locking, final publication, and any product-specific release policy.
+
+## Verify a gateway supervisor layer
+
+`gatewayLayerProbeArgs(image, nativeSourceSha)` returns an argument array for
+Docker. Supply an immutable image reference ending in `@sha256:<digest>`
+and the full OpenClaw source SHA. The probe runs the candidate's supervisor
+migration routes with synthetic state, a temporary signing key, a read-only
+filesystem and no external network. A successful exit proves that the
+signed preflight recognizes the installed runtime and pod identity, refuses
+unsigned and stale requests, and distinguishes mounted and unmounted tenants.
+Run this in addition to image provenance and runtime equivalence checks.

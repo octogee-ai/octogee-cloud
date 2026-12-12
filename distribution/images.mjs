@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 export const PLATFORM_CONTEXT = "platform";
 export const NODE_BASE_IMAGE = "octogee-node-base";
@@ -90,4 +91,18 @@ export async function ensureNodeBase(
     await run("docker", nodeBaseBuildArgs(ref, context));
     return { image: NODE_BASE_IMAGE, tag, result: "built", seconds: Math.round((now() - started) / 1000) };
   });
+}
+
+export function gatewayLayerProbeArgs(image, nativeSourceSha) {
+  if (!/^[a-z0-9.-]+(?::\d+)?(?:\/[a-z0-9._-]+)+@sha256:[a-f0-9]{64}$/.test(image)
+      || !/^[a-f0-9]{40}$/.test(nativeSourceSha)) throw new Error("Expected an immutable Gateway image and OpenClaw SHA");
+  const script = fileURLToPath(new URL("./testing/gateway-layer-bridge.mjs", import.meta.url));
+  const mounted = "/octogee/scripts/layer-bridge-probe.mjs";
+  const state = "/run/octogee-layer-proof";
+  return [
+    "run", "--rm", "--network", "none", "--read-only", "--tmpfs", state + ":mode=0700,uid=1000,gid=1000",
+    "-e", "TMPDIR=" + state, "-e", "OPENCLAW_DIR=" + state, "-e", "OPENCLAW_STATE_DIR=" + state, "-e", "POD_UID=bridge-probe-pod",
+    "--volume", script + ":" + mounted + ":ro", "--entrypoint", "/octogee/scripts/node_modules/.bin/tsx",
+    image, mounted, nativeSourceSha,
+  ];
 }

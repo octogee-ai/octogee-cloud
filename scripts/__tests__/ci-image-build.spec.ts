@@ -269,3 +269,15 @@ describe("public image distribution", () => {
     }
   });
 });
+
+it("runs the signed migration probe only against an isolated, digest-pinned gateway", () => {
+  const image = repository + "/octogee-gateway@sha256:" + "a".repeat(64);
+  const args = distribution.gatewayLayerProbeArgs(image, sha);
+  expect(args.slice(0, 5)).toEqual(["run", "--rm", "--network", "none", "--read-only"]);
+  const mount = args[args.indexOf("--volume") + 1]!;
+  expect(mount).toBe(resolve(repoRoot, "distribution/testing/gateway-layer-bridge.mjs") + ":/octogee/scripts/layer-bridge-probe.mjs:ro");
+  expect(existsSync(mount.split(":")[0]!)).toBe(true);
+  expect(args.slice(-3)).toEqual([image, "/octogee/scripts/layer-bridge-probe.mjs", sha]);
+  expect(() => distribution.gatewayLayerProbeArgs(repository + "/octogee-gateway:latest", sha)).toThrow("immutable");
+  expect(() => distribution.gatewayLayerProbeArgs(image, "unknown")).toThrow("immutable");
+});
