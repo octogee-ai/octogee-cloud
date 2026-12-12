@@ -1,3 +1,4 @@
+import type { FleetSnapshot, FleetStateUser } from "@octogee/shared/types/fleet-api-v1";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { Request, Response, Router } from "express";
@@ -380,19 +381,7 @@ function parseStatuses(raw: unknown): OperationStatus[] | null {
     : null;
 }
 
-export interface FleetStateUser {
-  readonly uid: string;
-  readonly slug: string | null;
-  readonly admitted: boolean;
-  readonly agentStoreShardId?: string;
-  readonly accountLifecycle: PlatformUserRecord["accountLifecycle"];
-  readonly provisioning: { readonly status?: string };
-  readonly gateway: { readonly gatewayId: string } | null;
-  readonly openclaw: { readonly managedBy?: "cowboy" | "operator" };
-  readonly fences: Pick<PlatformUserRecord["fences"], "restoreFence" | "sourceTransferFence">;
-  readonly homeArchiveUnderSnapshotCustody?: true;
-  readonly provisioningReady?: ProvisioningReadiness | null;
-}
+export type { FleetStateUser } from "@octogee/shared/types/fleet-api-v1";
 
 function fleetStateUser(
   user: PlatformUserRecord,
@@ -457,7 +446,7 @@ export async function readFleetState(store: PlatformStateStore, input: {
       ...(input.observeNativeReturnSharedDrains ? { heldNativeSharedDrains: await readNativeReturnSharedDrains(transaction, operations, input.now) } : {}),
     };
   });
-  return { ...state, ...await selectSharedReleases(releaseRows, input.platformArtifact, input.readInstalledSharedRelease) };
+  return { ...state, ...await selectSharedReleases(releaseRows, input.platformArtifact, input.readInstalledSharedRelease) } satisfies FleetSnapshot;
 }
 
 type AutomationAddOperation = Stored<OperationRecord> & { gatewayId: string; input: Record<string, unknown> & { imageTag: string } };

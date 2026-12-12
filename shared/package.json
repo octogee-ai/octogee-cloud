@@ -317,6 +317,10 @@
     "./types/agent-store-cells": {
       "types": "./dist/types/agent-store-cells.d.ts",
       "default": "./dist/types/agent-store-cells.js"
+    },
+    "./types/fleet-api-v1": {
+      "types": "./dist/types/fleet-api-v1.d.ts",
+      "default": "./dist/types/fleet-api-v1.js"
     }
   },
   "typesVersions": {
@@ -506,6 +510,9 @@
       ],
       "types/agent-store-cells": [
         "dist/types/agent-store-cells.d.ts"
+      ],
+      "types/fleet-api-v1": [
+        "dist/types/fleet-api-v1.d.ts"
       ]
     }
   },
