@@ -1079,7 +1079,8 @@ describe("parked isolated gateway reuse", () => {
       phase: "preparing", operationId: "archive-1", gatewayId: h.parkedGatewayId, instanceId: "123",
     } } });
 
-    await expect(startParkedGatewayPrewarm(h.state, h.operation, 2100)).resolves.toEqual({ state: "ineligible" });
+    await expect(startParkedGatewayPrewarm(h.state, h.operation, 2100))
+      .resolves.toEqual({ state: "ineligible", reason: "user home archive is under snapshot custody" });
     expect(h.root.desiredStatus).toBe("paused");
   });
 
@@ -1117,12 +1118,27 @@ describe("parked isolated gateway reuse", () => {
     await expect(bootMode()).rejects.toThrow("User activation authority is inconsistent");
   });
 
-  it("refuses a guest image change on a retained home even for an already queued prewarm", async () => {
+  it.each([
+    ["another OpenClaw build", (payload: ReleasePayload) => ({ ...payload, openclawSourceSha: "c".repeat(40) })],
+    ["another isolated gateway image", (payload: ReleasePayload) => ({ ...payload, profileImages: { builder: {
+      imageRepository: "registry/images/octogee-gateway-builder", imageTag: `abc1234@sha256:${"d".repeat(64)}` } } })],
+  ])("upgrades a parked computer on its retained home to a release with %s", async (_change, release) => {
     const h = await prewarmHarness();
     h.setParked();
-    const candidate = { ...h.operation.input.payload, openclawSourceSha: "c".repeat(40) };
+    const candidate = release(h.operation.input.payload);
     await expect(startParkedGatewayPrewarm(h.state, { ...h.operation, input: { ...h.operation.input, payload: candidate } }, 2100))
-      .resolves.toMatchObject({ state: "ineligible" });
+      .resolves.toMatchObject({ state: "booting", claim: { previousRelease: 1, release: 2, previousInstanceId: "old-instance" } });
+    expect(await h.state.gateways.roots.get(h.parkedGatewayId)).toMatchObject({ desiredStatus: "running", desiredRelease: 2 });
+    expect((await h.state.gateways.releases.get(h.parkedGatewayId, 2))?.payload).toEqual(candidate);
+  });
+
+  it("refuses to move a parked computer to a changed release without a verifiable OpenClaw build", async () => {
+    const h = await prewarmHarness();
+    h.setParked();
+    const { openclawSourceSha: _build, ...unverifiable } = h.operation.input.payload;
+    const candidate = { ...unverifiable, imageTag: `abc1234@sha256:${"e".repeat(64)}` };
+    await expect(startParkedGatewayPrewarm(h.state, { ...h.operation, input: { ...h.operation.input, payload: candidate } }, 2100))
+      .resolves.toEqual({ state: "ineligible", reason: "target release has no verifiable gateway, edge and OpenClaw identity" });
     expect(await h.state.gateways.roots.get(h.parkedGatewayId)).toMatchObject({ desiredStatus: "paused", desiredRelease: 1 });
   });
 
@@ -1210,7 +1226,7 @@ describe("parked isolated gateway reuse", () => {
     const older = (await h.state.journal.operations.get(first.operationId))!;
     await expect(startParkedGatewayPrewarm(h.state, older, now, {
       instanceId: "123", bootImageId: "124", needsRepair: false, guestDisks: { bootImageId: "124", bootDiskId: "125", homeDiskId: "456" },
-    })).resolves.toEqual({ state: "ineligible" });
+    })).resolves.toEqual({ state: "ineligible", reason: "a newer in-guest release request replaced this one" });
     expect(await h.state.gateways.roots.get(h.parkedGatewayId)).toMatchObject({ desiredStatus: "paused", latestRelease: 1 });
     if (status === "pending") {
       await h.state.journal.operations.patch(first.operationId, { status: "succeeded", completedAt: now });
@@ -1222,11 +1238,17 @@ describe("parked isolated gateway reuse", () => {
     }
   });
 
-  it("queues an in-guest update once on the original parked root for same-tier demand", async () => {
+  it.each([
+    ["edge image", (original: ReleasePayload) => ({ ...original,
+      gatewayEdgeImage: { ...original.gatewayEdgeImage!, imageTag: `abc1234@sha256:${"f".repeat(64)}` } })],
+    ["OpenClaw build", (original: ReleasePayload) => ({ ...original, openclawSourceSha: "c".repeat(40) })],
+    ["isolated gateway image", (original: ReleasePayload) => ({ ...original, profileImages: { builder: {
+      imageRepository: "registry/images/octogee-gateway-builder", imageTag: `abc1234@sha256:${"d".repeat(64)}` } } })],
+  ])("updates the original parked computer once for same-tier demand on another %s, then resumes it", async (_change, release) => {
     const h = await parkedHarness();
     const shared = h.docs.get("gateways/shared-blue/releases/3")!;
     const original = shared.payload as ReleasePayload;
-    const payload = { ...original, gatewayEdgeImage: { ...original.gatewayEdgeImage!, imageTag: `abc1234@sha256:${"f".repeat(64)}` } };
+    const payload = release(original);
     Object.assign(shared, { payload, payloadHash: releasePayloadHash(payload) });
     const homeDisk = { id: "456" };
     await h.state.users.records.patch(request.uid, { home: { homeDisk } });
@@ -1270,6 +1292,23 @@ describe("parked isolated gateway reuse", () => {
     runtime.vmImages = digestObservation;
     await expect(h.run()).resolves.toBe(h.parkedGatewayId);
     expect(await h.state.gateways.roots.get(h.parkedGatewayId)).toMatchObject({ allocation: { generation: 2 }, desiredStatus: "running" });
+  });
+
+  it("names why the last in-guest update did not start when same-tier demand has to queue it again", async () => {
+    const h = await parkedHarness();
+    const shared = h.docs.get("gateways/shared-blue/releases/3")!;
+    const payload = { ...shared.payload as ReleasePayload, openclawSourceSha: "c".repeat(40) };
+    Object.assign(shared, { payload, payloadHash: releasePayloadHash(payload) });
+    h.docs.get(`glmGateways/${h.parkedGatewayId}`)!.vm = { instanceId: "123", status: "SUSPENDED" };
+
+    await expect(h.allocate()).rejects.toThrow(/^The retained computer is waiting for its in-guest release$/);
+    const [first] = await h.state.journal.operations.listForUid(request.uid, { kind: "prewarm-gateway", statuses: ["pending"] });
+    await h.state.journal.operations.patch(first.id, { status: "succeeded", completedAt: 2_100,
+      output: { prewarmState: "ineligible", ineligibleReason: "parked gateway still has assignments" } });
+
+    await expect(h.allocate()).rejects.toThrow(
+      "The retained computer is waiting for its in-guest release; the last attempt did not start: parked gateway still has assignments");
+    expect(await h.state.journal.operations.listForUid(request.uid, { kind: "prewarm-gateway", statuses: ["pending"] })).toHaveLength(1);
   });
 
   it("refuses to retire and replace a parked gateway while its activation still recovers its source", async () => {

@@ -9,7 +9,7 @@ import type { GatewayRoot } from "../platform-state/gateways.js";
 import type { PlatformUserRecord } from "../platform-state/users.js";
 import type { OperationRecord } from "../platform-state/operations.js";
 import type { PlatformStateStore, PlatformStateTransaction, Stored } from "../platform-state/store.js";
-import { GUEST_RELEASE_MODE, sameIsolatedOpenClawBuild, guestReleaseImagesMatch, guestReleaseInstalled, hasCompleteGuestRelease } from "./guest-release.js";
+import { GUEST_RELEASE_MODE, guestReleaseImagesMatch, guestReleaseInstalled, hasCompleteGuestRelease } from "./guest-release.js";
 import { userAllowsInteractiveAccess } from "./lease.js";
 
 export const PARKED_PREWARM_KIND = "prewarm-gateway";
@@ -122,7 +122,11 @@ export function activeParkedPrewarmGatewayIds(operations: readonly OperationReco
 }
 
 type PrewarmStart = { state: PrewarmClaimState | "parked"; claim: PrewarmClaim } |
-  { state: "demand-won" | "ineligible" };
+  { state: "demand-won" } | { state: "ineligible"; reason: string };
+
+function ineligible(reason: string): PrewarmStart {
+  return { state: "ineligible", reason };
+}
 
 function prewarmClaim(operation: Operation): PrewarmClaim {
   const { release, previousRelease, previousInstanceId, sourceGatewayId, sourceAssignmentEpoch } = operation.output ?? {};
@@ -263,9 +267,49 @@ async function readGuestDisksForPrewarm(tx: PlatformStateTransaction, input: {
   if (await demandSourceHasGuestRelease(tx, sharedId, request)) return disks;
 }
 
-function eligiblePrewarmRelease(current: { payloadHash: string; payload: ReleasePayload }, payload: ReleasePayload, root: { liveRelease: number; latestRelease: number }): number | null {
-  if (current.payloadHash === releasePayloadHash(payload)) return root.liveRelease;
-  return sameIsolatedOpenClawBuild(current.payload, payload) ? root.latestRelease + 1 : null;
+
+type ParkedRoot = GatewayRoot & { liveRelease: number };
+
+function parkedUpgradeSubject(
+  state: { owner: Stored<PlatformUserRecord> | null; root: GatewayRoot | null; sharedGatewayIds: readonly string[];
+    empty: boolean; conflicts: readonly OperationRecord[] },
+  request: ParkedPrewarmInput, operationId: string,
+): { sharedId: string; root: ParkedRoot } | string {
+  const { owner, root, sharedGatewayIds, empty, conflicts } = state;
+  const sharedId = eligibleSharedSource(owner, sharedGatewayIds);
+  if (!sharedId) return "owner is not on a shared pool gateway with interactive access and no runtime fence";
+  if (!parkedRootEligible(root, request.uid, request.generation)) return "gateway is not parked on its live release for this owner and allocation";
+  if (!empty) return "parked gateway still has assignments";
+  if (conflictingPrewarmOwnerOperation(conflicts, operationId)) return "another operation for the owner is in flight";
+  return { sharedId, root };
+}
+
+async function parkedUpgradeClaim(tx: PlatformStateTransaction, input: {
+  request: ParkedPrewarmInput; root: ParkedRoot; owner: PlatformUserRecord | null;
+  sharedId: string; instanceId: string; sourceVm?: OriginalVm;
+}) {
+  const { request, root, owner, sharedId, instanceId, sourceVm } = input;
+  const { uid, gatewayId, payload } = request;
+  const [assignment, release] = await Promise.all([
+    tx.gateways.assignments.get(sharedId, uid), tx.gateways.releases.get(gatewayId, root.liveRelease),
+    assertGatewayRuntimeMutationUnfencedInStore(tx, gatewayId),
+  ]);
+  if (!assignment || assignment.state !== "serving" || assignment.slug !== root.builderSlug) {
+    return "owner's shared assignment is not serving under the gateway's slug";
+  }
+  if (!release) return "gateway's live release is unreadable";
+  const guestDisks = await readGuestDisksForPrewarm(tx, { request, root, owner, sharedId, epoch: assignment.epoch, sourceVm });
+  if (request.mode === GUEST_RELEASE_MODE && !guestDisks) {
+    return "retained boot and home disks, the activation lease or the demand source no longer match this request";
+  }
+  const sameRelease = release.payloadHash === releasePayloadHash(payload);
+  if (!sameRelease && !hasCompleteGuestRelease(payload)) return "target release has no verifiable gateway, edge and OpenClaw identity";
+  return {
+    release: sameRelease ? root.liveRelease : root.latestRelease + 1,
+    previousRelease: root.liveRelease, previousInstanceId: instanceId,
+    sourceGatewayId: sharedId, sourceAssignmentEpoch: assignment.epoch,
+    ...(guestDisks ? { guestDisks } : {}),
+  };
 }
 
 export async function startParkedGatewayPrewarm(
@@ -275,7 +319,7 @@ export async function startParkedGatewayPrewarm(
   sourceVm?: OriginalVm,
 ): Promise<PrewarmStart> {
   const request = parkedPrewarmInput(operation);
-  const { uid, gatewayId, generation, payload } = request;
+  const { uid, gatewayId } = request;
   return store.transaction({ label: "isolated-gateway.prewarm-start" }, async (tx) => {
     const [current, root, runtime, owner, pool, empty, conflicts] = await Promise.all([
       tx.journal.operations.get(operation.id), tx.gateways.roots.get(gatewayId),
@@ -283,31 +327,17 @@ export async function startParkedGatewayPrewarm(
       tx.gateways.assignments.isEmpty(gatewayId), tx.journal.operations.listForUid(uid, { statuses: ["pending", "running"] }),
     ]);
     assertPrewarmWorker(operation, current);
-    if (parkedHomeUnderSnapshotCustody(owner)) return { state: "ineligible" };
+    if (parkedHomeUnderSnapshotCustody(owner)) return ineligible("user home archive is under snapshot custody");
     const result = existingOrDemandOperation(current, owner);
     if (result) return result;
-    const sharedId = eligibleSharedSource(owner, pool?.sharedGatewayIds ?? []);
-    if (!sharedId || !parkedRootEligible(root, uid, generation)) return { state: "ineligible" };
-    if (![empty, !conflictingPrewarmOwnerOperation(conflicts, operation.id),
-      !(await supersededGuestRelease(tx, current, request))].every(Boolean)) return { state: "ineligible" };
+    const subject = parkedUpgradeSubject({ owner, root, sharedGatewayIds: pool?.sharedGatewayIds ?? [], empty, conflicts }, request, operation.id);
+    if (typeof subject === "string") return ineligible(subject);
+    if (await supersededGuestRelease(tx, current, request)) return ineligible("a newer in-guest release request replaced this one");
     const instanceId = parkedInstanceId(runtime, sourceVm);
-    if (!instanceId) return { state: "ineligible" };
-    const [assignment, release] = await Promise.all([
-      tx.gateways.assignments.get(sharedId, uid), tx.gateways.releases.get(gatewayId, root.liveRelease),
-      assertGatewayRuntimeMutationUnfencedInStore(tx, gatewayId),
-    ]);
-    if (!assignment || ![assignment.state === "serving", assignment.slug === root.builderSlug, release].every(Boolean)) return { state: "ineligible" };
-    const guestDisks = await readGuestDisksForPrewarm(tx, { request, root, owner, sharedId, epoch: assignment.epoch, sourceVm });
-    if (request.mode === GUEST_RELEASE_MODE && !guestDisks) return { state: "ineligible" };
-    const nextRelease = eligiblePrewarmRelease(release!, payload, { liveRelease: root.liveRelease, latestRelease: root.latestRelease });
-    if (nextRelease === null) return { state: "ineligible" };
-    const claim = {
-      release: nextRelease,
-      previousRelease: root.liveRelease, previousInstanceId: instanceId,
-      sourceGatewayId: sharedId, sourceAssignmentEpoch: assignment.epoch,
-      ...(guestDisks ? { guestDisks } : {}),
-    };
-    return writePrewarmStart(tx, { operation, request, root, claim, now, sourceVm });
+    if (!instanceId) return ineligible("VM is not recorded as suspended on its original instance");
+    const claim = await parkedUpgradeClaim(tx, { request, root: subject.root, owner, sharedId: subject.sharedId, instanceId, sourceVm });
+    if (typeof claim === "string") return ineligible(claim);
+    return writePrewarmStart(tx, { operation, request, root: subject.root, claim, now, sourceVm });
   });
 }
 

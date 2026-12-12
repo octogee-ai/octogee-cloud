@@ -17,7 +17,7 @@ export interface ParkedGatewayPrewarmRequest {
   createdBy: string;
 }
 
-type Admission = { status: "queued"; operationId: string } | { status: "ineligible"; reason: string };
+type Admission = { status: "queued"; operationId: string; previousRefusal?: string } | { status: "ineligible"; reason: string };
 
 function inProgress(operation: OperationRecord): boolean {
   return operation.status === "running" || operation.status === "pending";
@@ -108,8 +108,10 @@ async function replacingParkedOwnerSource(
 function pendingGuestRelease(relevant: readonly OperationRecord[], input: { gatewayId: string; generation: number; payload: ReleasePayload }) {
   const latest = latestGuestReleaseRequest(relevant, input);
   const active = latest?.status === "pending" || latest?.status === "running";
-  const duplicate = active && guestReleaseImagesMatch(parkedPrewarmInput(latest).payload, input.payload) ? latest.id : undefined;
-  return { latest, active, duplicate };
+  const samePayload = latest !== undefined && guestReleaseImagesMatch(parkedPrewarmInput(latest).payload, input.payload);
+  const duplicate = active && samePayload ? latest.id : undefined;
+  const refusal = latest?.status === "succeeded" && samePayload ? latest.output?.ineligibleReason : undefined;
+  return { latest, active, duplicate, previousRefusal: typeof refusal === "string" ? refusal : undefined };
 }
 
 function enqueueGuestRelease(store: PlatformStateStore, request: ParkedGuestReleaseRequest | DemandGuestReleaseRequest): Promise<ParkedGuestReleaseAdmission> {
@@ -131,7 +133,7 @@ function enqueueGuestRelease(store: PlatformStateStore, request: ParkedGuestRele
     parkedPrewarmInput({ input });
     const history = await tx.journal.operations.listForUid(uid, { kind: PARKED_PREWARM_KIND });
     const relevant = history.filter(op => op.gatewayId === gatewayId && op.input.generation === input.generation);
-    const { latest, active, duplicate } = pendingGuestRelease(relevant, input);
+    const { latest, active, duplicate, previousRefusal } = pendingGuestRelease(relevant, input);
     if (duplicate) return { status: "queued", operationId: duplicate };
     const prewarming = activeParkedPrewarmGatewayIds(relevant).has(gatewayId);
     if (root.desiredStatus !== "paused" && (root.desiredStatus !== "running" || !prewarming)) {
@@ -145,7 +147,7 @@ function enqueueGuestRelease(store: PlatformStateStore, request: ParkedGuestRele
       kind: PARKED_PREWARM_KIND, status: "pending", createdBy, createdAt: Math.max(Date.now(), (latest?.createdAt ?? 0) + 1), startedAt: null, completedAt: null,
       input, inputUid: uid, gatewayId, steps: [],
     });
-    return { status: "queued", operationId };
+    return { status: "queued", operationId, ...(previousRefusal ? { previousRefusal } : {}) };
   });
 }
 import { parkedHomeUnderSnapshotCustody } from "./parked-home-archive.js";

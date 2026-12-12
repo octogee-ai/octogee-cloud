@@ -893,7 +893,11 @@ Profiles that run as pods need no preparation.
 
 Then it allocates. A parked gateway of the same sizing key that runs
 the shared gateway's current artifact is resumed and the answer is
-`outcome: "resumed"`. A parked gateway that is obsolete is retired, with
+`outcome: "resumed"`. One that runs another release, including another
+OpenClaw build or gateway image, is first updated on its own VM and home;
+until that update is installed the answer is `precondition-failed`, and a
+repeat resumes it. When the last update did not start, the answer names why,
+and the update's operation records it as `ineligibleReason`. A parked gateway that is obsolete is retired, with
 reason `parked-computer-replaced`, and a new gateway is allocated. That
 retirement is refused with `reasonCode` `source-recovery-pending` while the
 parked gateway's own activation still recovers its source (see

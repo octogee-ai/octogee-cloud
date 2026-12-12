@@ -1,4 +1,5 @@
 import { assertFailedHomeRestoreReleased } from "./home-archive-recovery.js";
+import { readActiveParkedPrewarm } from "./prewarm.js";
 import { createHash } from "node:crypto";
 import { accountAllowsInteractiveAccess } from "@octogee/shared/types/account-lifecycle";
 import type { RetainedUserHomeSnapshot } from "@octogee/shared/types/glm";
@@ -381,6 +382,10 @@ class HomePreparationRun {
     return { state: "in-progress", step: !state || state.phase === "complete" || state.phase === "blocked" ? "start" : state.phase };
   }
 
+  async preparedUnderParkedUpgrade(owner: UserHomeOwner): Promise<boolean> {
+    return this.plan(owner).state === "ready" && await readActiveParkedPrewarm(this.deps.store, this.request.uid) !== null;
+  }
+
   private blocked(state: UserHomeMigration): HomePreparation {
     return {
       state: "blocked",
@@ -445,6 +450,7 @@ export async function prepareIsolatedHome(
   const archive = owner.home.homeArchive;
   if (archive && archive.phase !== "restored") return run.prepareArchive(archive.operationId, mode);
   if (mode === "plan") return run.plan(userHomeOwner(owner));
+  if (await run.preparedUnderParkedUpgrade(userHomeOwner(owner))) return { state: "ready" };
   try {
     return await run.reconcile(userHomeOwner(owner));
   } catch (error) {
