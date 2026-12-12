@@ -278,6 +278,14 @@
       "types": "./dist/server/surge-openclaw-process.d.ts",
       "default": "./dist/server/surge-openclaw-process.js"
     },
+    "./types/fleet-api-v1": {
+      "types": "./dist/types/fleet-api-v1.d.ts",
+      "default": "./dist/types/fleet-api-v1.js"
+    },
+    "./server/platform-api-v1": {
+      "types": "./dist/server/platform-api-v1.d.ts",
+      "default": "./dist/server/platform-api-v1.js"
+    },
     "./server/internal-fetch": {
       "types": "./dist/server/internal-fetch.d.ts",
       "default": "./dist/server/internal-fetch.js"
@@ -317,10 +325,6 @@
     "./types/agent-store-cells": {
       "types": "./dist/types/agent-store-cells.d.ts",
       "default": "./dist/types/agent-store-cells.js"
-    },
-    "./types/fleet-api-v1": {
-      "types": "./dist/types/fleet-api-v1.d.ts",
-      "default": "./dist/types/fleet-api-v1.js"
     }
   },
   "typesVersions": {
@@ -502,6 +506,12 @@
       "server/surge-openclaw-process": [
         "dist/server/surge-openclaw-process.d.ts"
       ],
+      "types/fleet-api-v1": [
+        "dist/types/fleet-api-v1.d.ts"
+      ],
+      "server/platform-api-v1": [
+        "dist/server/platform-api-v1.d.ts"
+      ],
       "server/internal-fetch": [
         "dist/server/internal-fetch.d.ts"
       ],
@@ -510,9 +520,6 @@
       ],
       "types/agent-store-cells": [
         "dist/types/agent-store-cells.d.ts"
-      ],
-      "types/fleet-api-v1": [
-        "dist/types/fleet-api-v1.d.ts"
       ]
     }
   },

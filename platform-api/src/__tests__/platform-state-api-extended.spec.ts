@@ -17,7 +17,7 @@ import { platformStateUserProfileAppearance } from "../lib/openclaw-profile-appe
 import { DeliveryIntentReplacedError } from "../lib/project-agent-delivery-intents.js";
 import { platformStatePublicCanvasFile } from "../routes/connector-token-broker.js";
 import { platformStateSessionChannelPurpose } from "../routes/openclaw-runtime-broker.js";
-import { dispatch } from "./in-process-http.js";
+import { dispatch } from "./platform-api-contract.js";
 import type { BoundTenant } from "../lib/sa-to-tenant.js";
 import {
   createPlatformStateApiRoutes,
@@ -53,7 +53,10 @@ describe("/internal/platform extended API", () => {
       "users/u-alice": { username: "alice", provisioning: { openclaw: { slug: "alice" } } },
       "users/u-bob": { username: "bob", provisioning: { openclaw: { slug: "bob" } } },
     });
-    const result = { repos: [{ owner: "alice", repo: "private" }], truncated: false };
+    const result = { repos: [{
+      owner: "alice", repo: "private", fullName: "alice/private", private: true, description: null,
+      updatedAt: "2026-01-01T00:00:00Z", defaultBranch: "main", sizeKiB: 0,
+    }], truncated: false };
     const listGithubReposForOwner = vi.fn().mockResolvedValueOnce(result).mockResolvedValueOnce(null);
     const deps = { store, listGithubReposForOwner };
     const req = { method: "GET", path: "/internal/platform/users/u-alice/github-repos" } as const;
@@ -664,6 +667,7 @@ describe("/internal/platform extended API", () => {
     const issueStub = {
       number: 1,
       title: "First task",
+      assignees: [], closedAt: null, url: "https://git.example.test/alice/demo/issues/1",
       body: "Details",
       state: "open" as const,
       labels: ["status:todo"],

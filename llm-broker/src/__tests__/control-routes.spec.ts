@@ -1,3 +1,4 @@
+import { isPlatformResponse } from "@octogee/shared/server/platform-api-v1";
 import * as crypto from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -222,6 +223,7 @@ describe("llm-broker HTTP control API", () => {
         policy: { houseOnly: true, houseFallback: true },
       })
       .expect(200);
+    expect(isPlatformResponse("putOwnerGrant", putRes.body)).toBe(true);
     expect(putRes.body.grant).toMatchObject({
       rail: "spend_window",
       policy: { freeTier: true, houseFallback: true },
@@ -231,6 +233,7 @@ describe("llm-broker HTTP control API", () => {
       .get("/v1/owners/uid-lin/grant")
       .set(K8S_SA_TOKEN_HEADER, VALID_SA_JWT)
       .expect(200);
+    expect(isPlatformResponse("getOwnerGrant", getRes.body)).toBe(true);
     expect(getRes.body.ownerUid).toBe("uid-lin");
 
     await sendModelCall().expect(402);
@@ -311,6 +314,7 @@ describe("llm-broker HTTP control API", () => {
       .set(K8S_SA_TOKEN_HEADER, VALID_SA_JWT)
       .send({ idempotencyKey: "topup-1", deltaUsd: 10 })
       .expect(200);
+    expect(isPlatformResponse("adjustOwnerBalance", first.body)).toBe(true);
     expect(first.body).toEqual({ ownerUid: "uid-lin", balanceUsd: 10, applied: true });
 
     const replay = await request(app)
@@ -326,6 +330,7 @@ describe("llm-broker HTTP control API", () => {
       .get("/v1/owners/uid-lin/balance")
       .set(K8S_SA_TOKEN_HEADER, VALID_SA_JWT)
       .expect(200);
+    expect(isPlatformResponse("getOwnerBalance", bal.body)).toBe(true);
     expect(bal.body.ownerUid).toBe("uid-lin");
     expect(bal.body.balanceUsd).toBeCloseTo(5.5, 8);
   });
@@ -347,6 +352,7 @@ describe("llm-broker HTTP control API", () => {
       .set(K8S_SA_TOKEN_HEADER, VALID_SA_JWT)
       .send({ binding, expiresAtMs })
       .expect(200);
+    expect(isPlatformResponse("putFundedBudget", fbPut.body)).toBe(true);
     expect(fbPut.body).toMatchObject({ ledgerKey: "fb-lin-1", ownerUid: "uid-lin", chargeUsd: 0 });
 
     await request(app)
@@ -354,6 +360,12 @@ describe("llm-broker HTTP control API", () => {
       .set(K8S_SA_TOKEN_HEADER, VALID_SA_JWT)
       .send({ binding, expiresAtMs })
       .expect(409);
+
+    const budget = await request(app)
+      .get("/v1/owners/uid-lin/funded-budgets/fb-lin-1")
+      .set(K8S_SA_TOKEN_HEADER, VALID_SA_JWT)
+      .expect(200);
+    expect(isPlatformResponse("getFundedBudget", budget.body)).toBe(true);
 
     await request(app)
       .get("/v1/owners/uid-other/funded-budgets/fb-lin-1")
@@ -411,6 +423,7 @@ describe("llm-broker HTTP control API", () => {
       .get("/v1/owners/uid-lin/usage/summary")
       .set(K8S_SA_TOKEN_HEADER, VALID_SA_JWT)
       .expect(200);
+    expect(isPlatformResponse("getOwnerUsageSummary", summary.body)).toBe(true);
     expect(summary.body.lifetime).toMatchObject({ requestCount: 3 });
     expect(summary.body.balanceUsd).toBeCloseTo(6.4, 8);
     expect(summary.body.activeFundedBudgets).toHaveLength(1);
@@ -420,6 +433,7 @@ describe("llm-broker HTTP control API", () => {
       .get("/v1/usage/events?afterSeq=0&limit=2")
       .set(K8S_SA_TOKEN_HEADER, VALID_SA_JWT)
       .expect(200);
+    expect(isPlatformResponse("listUsageEvents", page1.body)).toBe(true);
     expect(page1.body.events).toHaveLength(2);
     expect(page1.body.events.map((e: { seq: number }) => e.seq)).toEqual([1, 2]);
     expect(page1.body.nextSeq).toBe(2);
