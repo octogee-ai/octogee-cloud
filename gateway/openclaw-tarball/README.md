@@ -339,6 +339,65 @@ once the workflow qualifies it.
 
 ## Current Gateway overlay
 
+### December 12 refresh
+
+OpenClaw `2026.12.10` was frozen at `306570797641bc6fcd8a16cc69826e9f821b7559`.
+[Exact-tip CI](https://github.com/openclaw/openclaw/actions/runs/48978570072)
+was cancelled before any jobs ran. The last green
+[scheduled full CI](https://github.com/openclaw/openclaw/actions/runs/47672942747)
+at `442b2db488921f0a9fc4130ab9c07ddf9633fede` passed 151 jobs and skipped 11.
+
+The [overlay](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261212)
+ends at `60447d2c5018df0e9949fe59f0544570e6f0bbb3`. Range-diff pairs all
+ten previous topics. Six are unchanged and four were adapted. An eleventh signed-off
+commit fixes a lint error in the shared error constructor. The retained
+boundaries and removal conditions below still apply. Native cron request
+authority and session inbox schema changes stay in place. The retained cron
+catalogs were regenerated. Scoped reload preserves native inventory on
+alias-only changes, including superseded reloads. A shared pending-deletion
+error constructor restores interrupted detach cleanup across module copies.
+Mattermost and session sync follow the new request frames, channel config
+baselines and worker inventory.
+
+Node 24.22.2 and pnpm 12.15.0 built the clean overlay with a frozen lockfile.
+Preflight, types, config, docs, formatting and policy passed. Lint passed
+across the original extension and script runs and the corrected core rerun.
+All 725 focused overlay cases passed across the runs, including 17 reload
+cases rerun at their normal timeout after two timeouts under load. The final
+constructor change passed all 22 detach and deletion cases.
+The native Node baseline passed 436 checks. The pinned Bun runtime failed
+27 native SQLite catalog cases. [OpenClaw #219359](https://github.com/openclaw/openclaw/pull/219359)
+addresses that difference separately and is outside this pin.
+The root archive inventory and import graph, three plugin source contracts,
+installed broker checks and 25 staged npm controls passed. The SDK declaration
+bytes are unchanged. The SDK manifest, provenance and Browser resources were
+regenerated from the overlay.
+
+Both write-once objects and the [prerelease mirror](https://github.com/ceckert/openclaw/releases/tag/gateway-60447d2c5018-20261212)
+passed SHA-256 verification.
+
+| Object | Generation | SHA-256 |
+| --- | --- | --- |
+| `openclaw-fork-e731a4d6.tgz` | `1797087732098142` | `e731a4d6d613055a5cfc2aa7d78930d4de247757b890ec1f6c594795f80047cb` |
+| `openclaw-mattermost-cd9e985e.tgz` | `1797087668492758` | `cd9e985e9c63751693ab0eba6decbdd2a3b6ffea3d82c06e23fc9a795075b6e7` |
+
+[Installer qualification](https://console.cloud.google.com/cloud-build/builds;region=us-central1/fd2c81fe-887d-498e-b5de-34f35c952631)
+verified the installed core, Codex, Parallel and Mattermost versions, 25
+nested npm controls, the Linux full installer and three native Codex hooks.
+[PostgreSQL 16 qualification](https://console.cloud.google.com/cloud-build/builds;region=us-central1/f805022a-8fc6-48b2-b4d8-312274540489)
+passed the restricted-role roll from `e9c9cd30` and Builder memory restores
+and retry. The 15 routines and 19 triggers are unchanged. Thirteen new
+trajectory archive expressions bring the total to 339. Cloud libraries
+rebuilt with catalog generation `1797088176604544`. Both builds passed on
+their first attempt.
+
+Cloud lint, the scripts gate, typechecks and 63 focused release, package,
+SDK and Browser checks passed.
+
+[Workspace UI #6311](https://github.com/octogee-ai/octogee/pull/6311) updates
+the Customize icons and English catalog separately. The product app built,
+396 focused product checks passed and the native UI passed 40 checks.
+
 ### December 11 refresh
 
 OpenClaw `2026.12.8` was frozen at `b9ce75874b441e23dba378f919b3aadfbb130a3b`.
