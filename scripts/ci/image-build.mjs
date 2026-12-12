@@ -9,11 +9,8 @@ export const NODE_BASE_DOCKERFILE = "docker/octogee-node-base/Dockerfile";
 
 export const IMAGE_BUILDS = {
   "glm-controller": { dockerfile: "platform/fleet-controller/Dockerfile", context: PLATFORM_CONTEXT },
-  "artifact-worker": { dockerfile: "artifact-worker/Dockerfile", context: "." },
   "octogee-api": { dockerfile: "platform/platform-api/Dockerfile", context: PLATFORM_CONTEXT },
   "llm-broker": { dockerfile: "platform/llm-broker/Dockerfile", context: PLATFORM_CONTEXT },
-  "octogee-ops-agent-runtime": { dockerfile: "ops-agent/Dockerfile", context: "." },
-  "product-controller": { dockerfile: "product/controller/Dockerfile", context: "." },
   "provisioning-service": { dockerfile: "platform/provisioning-service/Dockerfile", context: PLATFORM_CONTEXT },
   "npm-cache-proxy": { dockerfile: "platform/npm-cache-proxy/Dockerfile", context: PLATFORM_CONTEXT },
   "gateway-router": { dockerfile: "platform/gateway-router/Dockerfile", context: PLATFORM_CONTEXT },

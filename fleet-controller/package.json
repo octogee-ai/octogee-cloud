@@ -6,6 +6,10 @@
   "license": "MIT",
   "type": "module",
   "main": "dist/fleet-controller/src/main.js",
+  "exports": {
+    ".": "./dist/fleet-controller/src/main.js",
+    "./runtime-comparison": "./dist/fleet-controller/src/lib/central-openclaw-runtime.js"
+  },
   "scripts": {
     "build": "tsc",
     "dev": "OCTOGEE_ALLOW_LOCAL_ORIGINS=true tsx src/main.ts",

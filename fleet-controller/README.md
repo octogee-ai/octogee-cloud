@@ -24,6 +24,22 @@ It is not responsible for:
 
 [Architecture](../docs/architecture.md) shows where it sits.
 
+## Compare gateway images
+
+Release tooling in a pinned Cloud checkout can use the same OpenClaw runtime
+comparison as the controller. Run `pnpm run build:libs` and
+`pnpm --filter @octogee/fleet-controller build` from the installed Cloud
+workspace. From the controller package, import
+`createCentralOpenClawRuntimeComparison` from
+`@octogee/fleet-controller/runtime-comparison`. This entry point belongs to
+the local build of the private controller package.
+
+Pass a trusted registry repository, an asynchronous `accessToken` provider
+and a `log` function. Call the returned function with two immutable
+`<repository>/octogee-gateway@sha256:<digest>` references. Only `same`
+establishes equivalent runtimes. Treat `different`, `unknown`, `unavailable`
+and `budget-exceeded` as insufficient for a release that requires equivalence.
+
 ## How it runs
 
 | What | Where |

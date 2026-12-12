@@ -236,84 +236,100 @@ function parseAgentIdentityUpdate(body: unknown): ParsedAgentIdentityUpdate | nu
   };
 }
 
-function resolveExpectedFenceString(body: Record<string, unknown>, fallback: string | null): string | null {
-  if (!("expectedLeaseId" in body)) return fallback;
-  return isNullableString(body.expectedLeaseId) ? body.expectedLeaseId : null;
+function isLeaseStatus(value: unknown): value is UserActivationLeaseStatus {
+  return typeof value === "string" && VALID_LEASE_STATUSES.has(value);
 }
 
-function resolveExpectedFenceNumber(body: Record<string, unknown>, fallback: number | null): number | null {
-  if (!("expectedGeneration" in body)) return fallback;
-  return isNullableNumber(body.expectedGeneration) ? body.expectedGeneration : null;
+// The store indexes this field as a positive PostgreSQL integer.
+function isLeaseGeneration(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= 2_147_483_647;
 }
 
-function buildLeaseFence(body: Record<string, unknown>, existing: UserActivationLease | null): ActivationLeaseFence {
-  const expectedStatuses = Array.isArray(body.expectedStatuses)
-    && body.expectedStatuses.every((item): item is UserActivationLeaseStatus =>
-      typeof item === "string" && VALID_LEASE_STATUSES.has(item))
-    ? body.expectedStatuses
-    : undefined;
+function parseLeaseExpectations(body: Record<string, unknown>) {
+  const { expectedLeaseId, expectedGeneration, expectedStatuses } = body;
+  if (expectedLeaseId !== undefined && expectedLeaseId !== null && !isNonEmptyString(expectedLeaseId)) return null;
+  if (expectedGeneration !== undefined && expectedGeneration !== null && !isLeaseGeneration(expectedGeneration)) return null;
+  if (expectedStatuses !== undefined && (
+    !Array.isArray(expectedStatuses) || !expectedStatuses.length || !expectedStatuses.every(isLeaseStatus)
+  )) return null;
+  return { expectedLeaseId, expectedGeneration, expectedStatuses };
+}
+
+function parseLeaseSizing(body: Record<string, unknown>) {
+  const { sizingKey, sizingTier } = body;
+  if (sizingKey !== undefined && !isNonEmptyString(sizingKey)) return null;
+  if (sizingTier === undefined) return sizingKey ? { sizingKey: sizingKey.trim() } : {};
+  if (!isSizingTier(sizingTier) || !sizingKey) return null;
+  return { entitlementTier: sizingKey.trim(), sizingTier };
+}
+
+function parseLeaseExtras(body: Record<string, unknown>): Record<string, unknown> | null {
+  const { reason, targetGatewayId, sourceGatewayId, sourceAssignmentEpoch, metadata } = body;
+  const extras: Record<string, unknown> | null = parseLeaseSizing(body);
+  if (!extras) return null;
+  if (reason !== undefined) {
+    if (!isNonEmptyString(reason)) return null;
+    extras.reason = reason.trim();
+  }
+  if (targetGatewayId !== undefined) {
+    if (!isNullableString(targetGatewayId)) return null;
+    extras.targetGatewayId = targetGatewayId;
+  }
+  if (sourceGatewayId !== undefined) {
+    if (!isNonEmptyString(sourceGatewayId)) return null;
+    extras.sourceGatewayId = sourceGatewayId.trim();
+  }
+  if (sourceAssignmentEpoch !== undefined) {
+    if (!Number.isSafeInteger(sourceAssignmentEpoch)) return null;
+    extras.sourceAssignmentEpoch = sourceAssignmentEpoch;
+  }
+  if (metadata !== undefined) {
+    if (!isPlainObject(metadata)) return null;
+    extras.metadata = metadata;
+  }
+  return extras;
+}
+
+function parseActivationLeaseRequest(body: unknown) {
+  if (!isPlainObject(body)) return null;
+  const { leaseId, generation, status, lastActiveAt } = body;
+  if (leaseId !== undefined && !isNonEmptyString(leaseId)) return null;
+  if (generation !== undefined && !isLeaseGeneration(generation)) return null;
+  if (status !== undefined && !isLeaseStatus(status)) return null;
+  if (lastActiveAt !== undefined && !isNullableNumber(lastActiveAt)) return null;
+  const expectations = parseLeaseExpectations(body);
+  const extras = parseLeaseExtras(body);
+  if (!expectations || !extras) return null;
+  return { leaseId, generation, status, lastActiveAt, ...expectations, extras };
+}
+
+type ActivationLeaseRequest = NonNullable<ReturnType<typeof parseActivationLeaseRequest>>;
+
+function buildLeaseFence(body: ActivationLeaseRequest, existing: UserActivationLease | null): ActivationLeaseFence {
+  // Only omission defaults to the observed lease. Explicit null requires an absent lease.
   return {
-    leaseId: resolveExpectedFenceString(body, existing?.leaseId ?? null),
-    generation: resolveExpectedFenceNumber(body, existing?.generation ?? null),
-    ...(expectedStatuses ? { status: expectedStatuses } : {}),
+    leaseId: body.expectedLeaseId === undefined ? existing?.leaseId ?? null : body.expectedLeaseId,
+    generation: body.expectedGeneration === undefined ? existing?.generation ?? null : body.expectedGeneration,
+    ...(body.expectedStatuses ? { status: body.expectedStatuses } : {}),
   };
 }
 
-function collectLeaseExtras(body: Record<string, unknown>): Record<string, unknown> {
-  const extra: Record<string, unknown> = {};
-  if (isNonEmptyString(body.reason)) extra.reason = body.reason.trim();
-  if (isNonEmptyString(body.sizingKey)) {
-    if (isSizingTier(body.sizingTier)) {
-      extra.entitlementTier = body.sizingKey.trim();
-      extra.sizingTier = body.sizingTier;
-    } else {
-      extra.sizingKey = body.sizingKey.trim();
-    }
-  }
-  if (isNullableString(body.targetGatewayId)) extra.targetGatewayId = body.targetGatewayId;
-  if (isNonEmptyString(body.sourceGatewayId)) extra.sourceGatewayId = body.sourceGatewayId.trim();
-  if (typeof body.sourceAssignmentEpoch === "number" && Number.isInteger(body.sourceAssignmentEpoch)) {
-    extra.sourceAssignmentEpoch = body.sourceAssignmentEpoch;
-  }
-  if (isPlainObject(body.metadata)) extra.metadata = body.metadata;
-  return extra;
-}
-
-function validLeaseSizingSnapshot(body: Record<string, unknown>): boolean {
-  return body.sizingTier === undefined || (isSizingTier(body.sizingTier) && isNonEmptyString(body.sizingKey));
-}
-
-function requestedLeaseIdentity(
-  body: Record<string, unknown>,
-  existing: UserActivationLease | null,
-): { leaseId: string; generation: number } {
-  const leaseId = isNonEmptyString(body.leaseId)
-    ? body.leaseId.trim()
-    : (existing?.leaseId ?? randomUUID());
-  const generation = typeof body.generation === "number" && Number.isInteger(body.generation) && body.generation > 0
-    ? body.generation
-    : (existing?.generation ?? 0) + 1;
-  return { leaseId, generation };
-}
-
 function buildNextActivationLease(
-  body: Record<string, unknown>,
+  body: ActivationLeaseRequest,
   existing: UserActivationLease | null,
   nowMs: number,
 ): UserActivationLease | null {
-  const statusRaw = body.status ?? "requested";
-  if (typeof statusRaw !== "string" || !VALID_LEASE_STATUSES.has(statusRaw)) return null;
-  if (!validLeaseSizingSnapshot(body)) return null;
-  const { leaseId, generation } = requestedLeaseIdentity(body, existing);
-  const lastActiveAt = isNullableNumber(body.lastActiveAt) ? body.lastActiveAt : nowMs;
+  const leaseId = body.leaseId?.trim() ?? existing?.leaseId ?? randomUUID();
+  const generation = body.generation ?? (existing?.generation ?? 0) + 1;
+  if (!isLeaseGeneration(generation)) return null;
   const sameGeneration = existing?.leaseId === leaseId && existing.generation === generation;
   return {
     ...(sameGeneration ? existing : {}),
-    ...collectLeaseExtras(body),
+    ...body.extras,
     leaseId,
     generation,
-    status: statusRaw as UserActivationLeaseStatus,
-    lastActiveAt,
+    status: body.status ?? "requested",
+    lastActiveAt: body.lastActiveAt === undefined ? nowMs : body.lastActiveAt,
   };
 }
 
@@ -819,21 +835,26 @@ function mountUserLifecycleAndModelRoutes(router: Router, deps: PlatformStateApi
 
   router.post("/users/:uid/activation-lease", asyncRoute(async (req, res) => {
     const uid = param(req, "uid");
-    const body = isPlainObject(req.body) ? req.body : {};
+    const body = parseActivationLeaseRequest(req.body);
+    if (!body) {
+      res.status(400).json({ error: "invalid_activation_lease" });
+      return;
+    }
     const user = await store.users.records.get(uid);
     if (!user) {
       res.status(404).json({ error: ERR_NOT_FOUND });
       return;
     }
     const existing = user.activationLease;
+    const fence = buildLeaseFence(body, existing);
     const nowMs = now();
     const wantsExplicitTransition = body.status !== undefined || body.leaseId !== undefined || body.generation !== undefined;
     if (!wantsExplicitTransition && existing && ACTIVE_LEASE_STATUSES.has(existing.status)) {
-      const nextLastActiveAt = isNullableNumber(body.lastActiveAt) ? body.lastActiveAt : nowMs;
+      const nextLastActiveAt = body.lastActiveAt === undefined ? nowMs : body.lastActiveAt;
       await store.users.records.patchActivationLease(
         uid,
         { lastActiveAt: nextLastActiveAt },
-        { leaseId: existing.leaseId, generation: existing.generation },
+        fence,
       );
       const refreshed = await store.users.records.get(uid);
       res.json({ uid, lease: refreshed?.activationLease ?? existing });
@@ -845,7 +866,6 @@ function mountUserLifecycleAndModelRoutes(router: Router, deps: PlatformStateApi
       res.status(400).json({ error: "invalid_activation_lease" });
       return;
     }
-    const fence = buildLeaseFence(body, existing);
     const snapshot = withActivationRequestSnapshot(nextLease, user.slug, nextLease.status === "requested" ? nowMs : undefined);
     await store.users.records.setActivationLease(uid, snapshot, fence);
     const updated = await store.users.records.get(uid);

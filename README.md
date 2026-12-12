@@ -103,6 +103,7 @@ foundation uses a stock OpenClaw image. The full fleet uses a
 | Install the foundation on Google Cloud or AWS | [Cloud installation](docs/running-in-the-cloud.md) | One gateway, chat, and Git on GKE or EKS with managed storage |
 | Run the full platform in a cloud account | [GKE](docs/gke.md) or [EKS](docs/eks.md) | Fleet management, user accounts, model access, chat, and Git with managed storage |
 | Deploy and operate the full platform in production | [Production deployment](docs/production.md) | Ingress, regional capacity, upgrades, and recovery |
+| Build an application on Cloud | [Product integrations](docs/product-integrations.md) | Run a library example, render an OIDC configuration and choose an extension interface |
 | Improve the code or documentation | [Contributing](CONTRIBUTING.md) | Local package checks and a guide to your first pull request |
 
 For the local team walkthrough, budget at least 8 CPUs and 12 GB of Docker

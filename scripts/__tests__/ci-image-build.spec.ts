@@ -65,17 +65,14 @@ describe("runner image builds", () => {
     mkdirSync(resolve(root, "product/core"), { recursive: true });
     expect(imagePlan("glm-controller", { repository, sha }, root).contexts).toEqual({ product: "product" });
     expect(imagePlan("octogee-api", { repository, sha }, root).contexts).toEqual({ product: "product" });
-    expect(imagePlan("artifact-worker", { repository, sha }, root).contexts).toEqual({});
-    expect(imagePlan("octogee-ops-agent-runtime", { repository, sha }, root).contexts).toEqual({});
   });
 
-  it.each([
-    ["artifact-worker", "artifact-worker/Dockerfile"],
-    ["product-controller", "product/controller/Dockerfile"],
-  ])("builds the product image %s from the repository root", (image, dockerfile) => {
-    const plan = imagePlan(image, { repository, sha });
-    expect(plan.dockerfile).toBe(dockerfile);
-    expect(plan.context).toBe(".");
+  it("only defines images built from the Cloud context", () => {
+    for (const image of Object.keys(IMAGE_BUILDS)) {
+      const plan = imagePlan(image, { repository, sha });
+      expect(plan.context).toBe(PLATFORM_CONTEXT);
+      expect(existsSync(resolve(repoRoot, relative(PLATFORM_CONTEXT, plan.dockerfile)))).toBe(true);
+    }
   });
 
   it("leaves the gateway family to the gateway bake", () => {

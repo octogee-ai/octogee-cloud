@@ -1,0 +1,148 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GET /api/admin/fleet/state",
+  "description": "Successful full or section-filtered snapshot. Consumers may ignore extra fields. See #/$defs/error for an invalid selector.",
+  "type": "object",
+  "required": ["generatedAt", "fleetControllerStartedAt"],
+  "properties": {
+    "generatedAt": { "type": "integer" },
+    "fleetControllerStartedAt": { "type": ["integer", "null"] },
+    "sections": {
+      "type": "array", "minItems": 1, "uniqueItems": true,
+      "items": { "enum": ["config", "sharedPoolAutomation", "users", "gateways", "releases", "assignments", "runtimes", "operations", "migrations", "placementAutomation"] }
+    },
+    "config": {
+      "type": "object",
+      "required": ["sharedGatewayAutoscaling", "sizingProfiles", "disposableGatewayIdleMs"],
+      "properties": {
+        "sharedGatewayAutoscaling": { "type": ["object", "null"] },
+        "sizingProfiles": { "type": "object" },
+        "disposableGatewayIdleMs": { "type": ["integer", "null"] }
+      }
+    },
+    "sharedPoolAutomation": { "type": ["object", "null"] },
+    "users": {
+      "type": "array",
+      "items": {
+        "type": "object", "required": ["uid", "slug", "admitted", "gateway", "provisioning", "openclaw", "fences"],
+        "properties": {
+          "uid": { "type": "string" }, "slug": { "type": ["string", "null"] }, "admitted": { "type": "boolean" },
+          "gateway": { "type": ["object", "null"] }, "provisioning": { "type": "object" },
+          "openclaw": { "type": "object" }, "fences": { "type": "object" }
+        }
+      }
+    },
+    "gateways": {
+      "type": "array",
+      "items": {
+        "type": "object", "required": ["gatewayId", "desiredStatus", "latestRelease", "liveRelease"],
+        "properties": {
+          "gatewayId": { "type": "string" }, "desiredStatus": { "type": "string" },
+          "latestRelease": { "type": "integer" }, "liveRelease": { "type": ["integer", "null"] }
+        }
+      }
+    },
+    "assignments": {
+      "type": "array",
+      "items": {
+        "type": "object", "required": ["uid", "gatewayId", "epoch"],
+        "properties": { "uid": { "type": "string" }, "gatewayId": { "type": "string" }, "epoch": { "type": "integer" } }
+      }
+    },
+    "runtimes": { "type": "array", "items": { "type": "object", "required": ["gatewayId"], "properties": { "gatewayId": { "type": "string" } } } },
+    "operations": { "$ref": "#/$defs/operations" },
+    "migrations": { "$ref": "#/$defs/operations" },
+    "placementAutomation": {
+      "type": "object", "required": ["owner", "phase", "yieldedAt"],
+      "properties": {
+        "owner": { "enum": ["fleet-controller", "client"] },
+        "phase": { "enum": ["fleet-controller", "handoff-pending", "client"] },
+        "yieldedAt": { "type": ["integer", "null"] }
+      }
+    },
+    "platformArtifactHash": { "$ref": "#/$defs/hash" },
+    "latestReleasePayloadHashes": { "type": "object", "additionalProperties": { "$ref": "#/$defs/hash" } },
+    "platformCurrentSharedGatewayIds": { "type": "array", "items": { "type": "string" } },
+    "gatewayReleases": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object", "required": ["latestRelease", "liveRelease", "latestPayloadHash", "livePayloadHash"],
+        "properties": {
+          "latestRelease": { "type": "integer" }, "liveRelease": { "type": ["integer", "null"] },
+          "latestPayloadHash": { "$ref": "#/$defs/hash" }, "livePayloadHash": { "$ref": "#/$defs/hash" },
+          "installedPayloadHash": { "$ref": "#/$defs/hash" }
+        }
+      }
+    },
+    "gatewayReleaseAssessment": {
+      "type": "object", "required": ["sourceSha", "payloadHash", "gateways"],
+      "properties": {
+        "sourceSha": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+        "payloadHash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "gateways": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object", "required": ["state", "action", "reason"],
+            "properties": {
+              "state": { "enum": ["current", "pending", "queued", "upgrading", "deferred", "blocked", "failed", "superseded"] },
+              "action": { "enum": ["none", "prewarm", "reconcile-live"] },
+              "reason": { "type": "string", "minLength": 1 }, "since": { "type": "integer" }
+            }
+          }
+        }
+      }
+    }
+  },
+  "if": { "required": ["sections"] },
+  "then": {
+    "allOf": [
+      { "if": { "properties": { "sections": { "contains": { "const": "config" } } } }, "then": { "required": ["config"] } },
+      { "if": { "properties": { "sections": { "contains": { "const": "sharedPoolAutomation" } } } }, "then": { "required": ["sharedPoolAutomation"] } },
+      { "if": { "properties": { "sections": { "contains": { "const": "users" } } } }, "then": { "required": ["users"] } },
+      { "if": { "properties": { "sections": { "contains": { "const": "gateways" } } } }, "then": { "required": ["gateways"] } },
+      { "if": { "properties": { "sections": { "contains": { "const": "releases" } } } }, "then": { "$ref": "#/$defs/releases" } },
+      { "if": { "properties": { "sections": { "contains": { "const": "assignments" } } } }, "then": { "required": ["assignments"] } },
+      { "if": { "properties": { "sections": { "contains": { "const": "runtimes" } } } }, "then": { "required": ["runtimes"] } },
+      { "if": { "properties": { "sections": { "contains": { "const": "operations" } } } }, "then": { "required": ["operations"] } },
+      { "if": { "properties": { "sections": { "contains": { "const": "migrations" } } } }, "then": { "required": ["migrations"] } },
+      { "if": { "properties": { "sections": { "contains": { "const": "placementAutomation" } } } }, "then": { "required": ["placementAutomation"] } }
+    ]
+  },
+  "else": {
+    "required": ["config", "sharedPoolAutomation", "users", "gateways", "assignments", "runtimes", "operations"],
+    "allOf": [{ "$ref": "#/$defs/releases" }]
+  },
+  "examples": [
+    {
+      "generatedAt": 1794268800000, "fleetControllerStartedAt": 1794268000000,
+      "config": { "sharedGatewayAutoscaling": null, "sizingProfiles": {}, "disposableGatewayIdleMs": null },
+      "sharedPoolAutomation": null, "users": [], "gateways": [], "assignments": [], "runtimes": [], "operations": [],
+      "platformArtifactHash": null, "latestReleasePayloadHashes": {}, "platformCurrentSharedGatewayIds": [], "gatewayReleases": {}
+    },
+    {
+      "generatedAt": 1794268800000, "fleetControllerStartedAt": null,
+      "sections": ["operations"], "operations": [
+        { "id": "op-1", "kind": "restart-gateway", "status": "failed", "input": { "gatewayId": "shared-a" }, "steps": [] }
+      ]
+    }
+  ],
+  "$defs": {
+    "releases": { "required": ["platformArtifactHash", "latestReleasePayloadHashes", "platformCurrentSharedGatewayIds", "gatewayReleases"] },
+    "hash": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+    "operations": {
+      "type": "array",
+      "items": {
+        "type": "object", "required": ["id", "kind", "status", "input", "steps"],
+        "properties": {
+          "id": { "type": "string" }, "kind": { "type": "string" },
+          "input": { "type": "object" }, "steps": { "type": "array", "items": { "type": "object" } },
+          "status": { "enum": ["pending", "running", "succeeded", "failed", "rolled-back"] }
+        }
+      }
+    },
+    "error": {
+      "type": "object", "required": ["error"],
+      "properties": { "error": { "type": "string", "minLength": 1 }, "code": { "type": "string" } }
+    }
+  }
+}
