@@ -594,8 +594,8 @@ importers:
   gateway/extensions/platform/octogee-access-tools:
     dependencies:
       typebox:
-        specifier: ^1.4.6
-        version: 1.4.7
+        specifier: ^1.4.8
+        version: 1.4.8
     devDependencies:
       vitest:
         specifier: ^5.1.2
@@ -628,8 +628,8 @@ importers:
   gateway/extensions/platform/octogee-chat-tools:
     dependencies:
       typebox:
-        specifier: ^1.4.6
-        version: 1.4.7
+        specifier: ^1.4.8
+        version: 1.4.8
     devDependencies:
       vitest:
         specifier: ^5.1.2
@@ -638,8 +638,8 @@ importers:
   gateway/extensions/platform/octogee-status-tools:
     dependencies:
       typebox:
-        specifier: ^1.4.6
-        version: 1.4.7
+        specifier: ^1.4.8
+        version: 1.4.8
     devDependencies:
       vitest:
         specifier: ^5.1.2
@@ -654,8 +654,8 @@ importers:
   gateway/extensions/platform/octogee-web-tools:
     dependencies:
       typebox:
-        specifier: ^1.4.6
-        version: 1.4.7
+        specifier: ^1.4.8
+        version: 1.4.8
     devDependencies:
       vitest:
         specifier: ^5.1.2
@@ -664,8 +664,8 @@ importers:
   gateway/extensions/platform/octogee-workspace-tools:
     dependencies:
       typebox:
-        specifier: ^1.4.6
-        version: 1.4.7
+        specifier: ^1.4.8
+        version: 1.4.8
     devDependencies:
       vitest:
         specifier: ^5.1.2
@@ -1005,8 +1005,8 @@ importers:
         specifier: 8.23.1
         version: 8.23.1
       typebox:
-        specifier: ^1.4.6
-        version: 1.4.7
+        specifier: ^1.4.8
+        version: 1.4.8
       typescript:
         specifier: ^7.0.2
         version: 7.0.2
@@ -4108,8 +4108,8 @@ packages:
     resolution: {integrity: sha512-faYHw0anBbc/kWF3zFTEnxSFOAGUX9GFbOBthvDdLsIlEoWOFOtS0zgCiQYwIskL9iGXZL3kAXD8OoZ4GmMATA==}
     engines: {node: '>= 18'}
 
-  typebox@1.4.7:
-    resolution: {integrity: sha512-KonYdBj3gOgG/rH96TlUs/f+eaEDqiKRW7KU4/LE/tEjEnRCcfpYLofBfHfNMBAiBosmY55e4YeCPuE+NXmJtg==}
+  typebox@1.4.8:
+    resolution: {integrity: sha512-f+JRzrqPeTFAPWt7V8GA5T42MZHOIpjLVAqZYo/wQ4Wze/hjd3xz4Vul2ps53Bky1Ko+fees1Pe7CWH121Rhaw==}
 
   typescript-eslint@8.74.0:
     resolution: {integrity: sha512-OsWQlsedt1ZpZXfZZMNK3m4SoQONFFcy4h/uRznsCeRfVuEic3gh4KGUs2pJJ5o0Jj0Jr7keUHQGN1Ns9aDw7Q==}
@@ -7684,7 +7684,7 @@ snapshots:
       media-typer: 1.1.1
       mime-types: 3.0.2
 
-  typebox@1.4.7: {}
+  typebox@1.4.8: {}
 
   typescript-eslint@8.74.0(eslint@10.16.0)(typescript@6.0.3):
     dependencies:
