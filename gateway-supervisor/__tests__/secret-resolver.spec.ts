@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 // resolveOne is exported for in-process unit coverage of the broker call; the
 // resolver's main() is import-guarded, so this import is inert.
@@ -647,7 +647,55 @@ describe("resolveOne — brokered byok materialization (unit, injected deps)", (
 
       const worstCaseBrokerBudget =
         Math.ceil(84 / BROKER_CONCURRENCY) * BROKER_TOTAL_BUDGET_MS;
+      expect(worstCaseBrokerBudget).toBeLessThanOrEqual(BROKER_BATCH_DEADLINE_MS);
       expect(worstCaseBrokerBudget).toBeLessThan(providerTimeoutMs);
+    });
+
+    it("resolves a 3000ms cold Secret Manager broker mint on the first attempt", async () => {
+      vi.useFakeTimers();
+      const timeoutSpy = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+        const controller = new AbortController();
+        setTimeout(
+          () =>
+            controller.abort(
+              new DOMException("The operation was aborted due to timeout", "TimeoutError"),
+            ),
+          ms,
+        );
+        return controller.signal;
+      });
+      try {
+        let attempts = 0;
+        const pending = resolveOne("agent-model-token-octogee-tester5-coach", {
+          token: "ksa-tok",
+          fetchImpl: async (_url, init) => {
+            attempts++;
+            return await new Promise((resolve, reject) => {
+              const onAbort = () => {
+                clearTimeout(mintTimer);
+                reject(init.signal.reason);
+              };
+              const mintTimer = setTimeout(() => {
+                init.signal.removeEventListener("abort", onAbort);
+                resolve({
+                  ok: true,
+                  status: 200,
+                  json: async () => ({ value: "ogk_shared-1_cold" }),
+                });
+              }, 3000);
+              init.signal.addEventListener("abort", onAbort, { once: true });
+            });
+          },
+        });
+        await Promise.all([
+          expect(pending).resolves.toBe("ogk_shared-1_cold"),
+          vi.runAllTimersAsync(),
+        ]);
+        expect(attempts).toBe(1);
+      } finally {
+        timeoutSpy.mockRestore();
+        vi.useRealTimers();
+      }
     });
 
     it("retries a 5xx once and returns the second attempt's value", async () => {

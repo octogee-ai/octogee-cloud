@@ -80,11 +80,11 @@ export const KSA_TOKEN_PATH =
 // this provider. A single transient broker blip therefore costs every agent its
 // credentials, so each id gets one retry and broker fan-out stays bounded.
 export const BROKER_ATTEMPTS = 2;
-export const BROKER_ATTEMPT_TIMEOUT_MS = 2200;
+export const BROKER_ATTEMPT_TIMEOUT_MS = 4000;
 export const BROKER_RETRY_BACKOFF_MS = 250;
-export const BROKER_TOTAL_BUDGET_MS = 4800;
+export const BROKER_TOTAL_BUDGET_MS = 8500;
 export const BROKER_BATCH_DEADLINE_MS = 35000;
-export const BROKER_CONCURRENCY = 12;
+export const BROKER_CONCURRENCY = 21;
 
 const AGENTS_DIR =
   process.env.OPENCLAW_AGENTS_DIR ||
