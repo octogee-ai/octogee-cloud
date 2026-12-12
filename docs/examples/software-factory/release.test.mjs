@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -21,6 +21,10 @@ const record = { op, run, sha, image, share };
 appendFileSync("calls", JSON.stringify(record) + "\\n");
 if (op === "acquire") writeFileSync("lock", run, { flag: "wx" });
 if (readFileSync("lock", "utf8") !== run) process.exit(3);
+if (op === "acquire" && scenario === "malformed") {
+  console.log("invalid");
+  process.exit(0);
+}
 if (op === "unlock") unlinkSync("lock");
 if (op === "tip") {
   const stale = scenario === "stale" || (scenario === "overtaken" && existsSync("live"));
@@ -34,8 +38,10 @@ if (op === "rollback") {
 }
 if ((scenario === "lost-reply" && op === "canary") || (scenario === "partial" && op === "promote")) process.exit(1);
 console.log(JSON.stringify({
-  previous, restored: scenario === "wrong-rollback" ? image : previous,
-  run, image: scenario === "wrong-build" && op === "stage" ? "other" : image,
+  previous: scenario === "unpinned" ? "example/orders:latest" : previous,
+  restored: scenario === "wrong-rollback" ? image : previous,
+  run: scenario === "wrong-owner" ? "other" : run,
+  image: scenario === "wrong-build" && op === "stage" ? "other" : image,
   correctedBeforeLock: true, rejectedAfterLock: true, unchangedAfterLock: scenario !== "bad-lock",
   percent: Number(share), cohort: scenario === "global" ? "all" : "canary",
   seconds: scenario === "early" ? 299 : 300, eligible: scenario === "tiny" ? 99 : 100,
@@ -59,7 +65,7 @@ function simulate(t, scenario) {
   const calls = readFileSync(join(cwd, "calls"), "utf8").trim().split("\n").map(line => JSON.parse(line));
   assert.ok(calls.every(c => c.run === calls[0].run && c.sha === sha && c.image === image));
   assert.equal(result.status, scenario === "ok" ? 0 : 1, result.stderr);
-  return { ops: calls.map(c => c.op), calls, read: name => readFileSync(join(cwd, name), "utf8") };
+  return { locked: existsSync(join(cwd, "lock")), ops: calls.map(c => c.op), calls, read: name => readFileSync(join(cwd, name), "utf8") };
 }
 
 test("one immutable image advances through staging and a five percent canary", t => {
@@ -74,6 +80,14 @@ test("overlapping release leaves the original owner's lock intact", t => {
   assert.deepEqual(ops, ["acquire"]);
   assert.equal(read("lock"), "other");
 });
+
+for (const scenario of ["malformed", "unpinned", "wrong-owner"]) {
+  test("release only this reservation on invalid acquisition reply " + scenario, t => {
+    const { ops, locked } = simulate(t, scenario);
+    assert.deepEqual(ops, ["acquire", "unlock"]);
+    assert.equal(locked, false);
+  });
+}
 
 for (const scenario of ["bad-lock", "wrong-build", "stale"]) {
   test("reject before production " + scenario, t => {

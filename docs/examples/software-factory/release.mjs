@@ -14,10 +14,14 @@ function call(action, ...args) {
   }).trim();
 }
 
-function receipt(action, ...args) {
-  const result = JSON.parse(call(action, ...args));
+function verifyReceipt(action, raw) {
+  const result = JSON.parse(raw);
   if (result.run !== run || result.image !== image) throw new Error("Wrong release for " + action);
   return result;
+}
+
+function receipt(action, ...args) {
+  return verifyReceipt(action, call(action, ...args));
 }
 
 function requireCurrent() {
@@ -50,9 +54,11 @@ function release() {
   }
 
   // A rejected acquisition must never roll back or unlock someone else's run.
-  const { previous } = receipt("acquire");
-  if (!pinned(previous)) throw new Error("Cannot verify the previous production image");
+  const reservation = call("acquire");
+  let previous;
   try {
+    previous = verifyReceipt("acquire", reservation).previous;
+    if (!pinned(previous)) throw new Error("Cannot verify the previous production image");
     requireCurrent();
     verifyStaging();
     requireCurrent();

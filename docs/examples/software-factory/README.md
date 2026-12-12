@@ -56,6 +56,11 @@ advanced. The script limits `observe` to ten minutes and other commands to
 three minutes each. It attempts rollback even when a traffic change loses
 its reply. An unconfirmed restore leaves the reservation held for intervention.
 
+A successful `acquire` exit means this run holds the reservation. An invalid
+receipt then triggers an owner-checked unlock before staging. On a nonzero
+exit the runner cannot assume ownership. Have the adapter release any
+partial reservation or expire it through an independent recovery process.
+
 Configure the deployment system to recover abandoned runs and page an
 operator if recovery fails. A killed runner cannot execute cleanup. Ensure
 the previous application can read any migrated data. Rolling back traffic
