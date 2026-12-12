@@ -1039,7 +1039,6 @@ var Gn = {
     remove: "Remove",
     dismiss: "Dismiss",
     dismissAndDontShowAgain: "Dismiss and don't show again",
-    unselect: "Unselect",
     enabled: "Enabled",
     disabled: "Disabled",
     failed: "Failed",
@@ -1308,14 +1307,9 @@ var Gn = {
     all: "All",
     snoozed: "Snoozed",
     statusLive: "Live",
-    statusIdle: "Idle",
-    statusUnknown: "Unknown",
     statusQueued: "Queued",
     statusRunning: "Running",
-    statusDone: "Done",
     statusFailed: "Failed",
-    statusInterrupted: "Interrupted",
-    statusKilled: "Killed",
     statusTimeout: "Timed out",
     waitingForAnswer: "Waiting for your answer",
     waitingForApproval: "Waiting for approval",
@@ -1327,7 +1321,6 @@ var Gn = {
     runErrorUnknown: "Unknown error",
     attentionRequired: "Session needs attention",
     openSession: "Open session",
-    provider: "Provider",
     lastActive: "Last active {time}",
     activeRun: "Active run",
     waitingForBackgroundProcess: "Waiting for a background command",
@@ -1591,7 +1584,7 @@ var Gn = {
     cron: "Automations",
     skills: "Skills",
     plugins: "Plugins",
-    clawhub: "ClawHub",
+    customize: "Customize",
     skillWorkshop: "Skill workshop",
     devices: "Devices",
     templates: "Templates",
@@ -2083,8 +2076,7 @@ var Gn = {
 
 {summary}
 
-Do the update it asks for on this machine, confirm the installed version, and tell me if I still need to restart the OpenClaw Gateway.`,
-      continuePrompt: "Continue from where you stopped. Check which actions already completed before retrying anything."
+Do the update it asks for on this machine, confirm the installed version, and tell me if I still need to restart the OpenClaw Gateway.`
     },
     errorStartSummary: "Session setup needs attention.",
     checkStatus: "Check status",

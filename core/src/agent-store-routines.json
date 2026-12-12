@@ -1,5 +1,5 @@
 {
-  "sourceSha": "7313cd59aa74a00b23792a991ddabb8ab8ede8a6",
+  "sourceSha": "60447d2c5018df0e9949fe59f0544570e6f0bbb3",
   "routines": {
     "memory_index_chunks_fold_sync": [
       "acb5058d81c33c6db68b55ea8da55cbde0c7756bff5366b97bcdec39073ae3f7"
@@ -584,6 +584,21 @@
     "constraint:standing_intents:standing_intents_status_check": [
       "43fb61383329068f6f49d83c743675e51290eec1d4a058ac89697fbaff76d594"
     ],
+    "constraint:trajectory_archive_runs:trajectory_archive_runs_pkey": [
+      "246b5066b152e700e73306e204dd7f4ec261b705c61a42d30c018cb4cd5c15a4"
+    ],
+    "constraint:trajectory_archive_runs:trajectory_archive_runs_session_id_tail_seq_fkey": [
+      "27b1f8338e44849a654744374cfb5970c2c987998f5e130a0e9e719f30f91b2c"
+    ],
+    "constraint:trajectory_archive_state:trajectory_archive_state_backfill_complete_check": [
+      "00570f1ac0b0ff92e4aca26396d9bec055e47d2f42c3b45e8f568471f43d5ea4"
+    ],
+    "constraint:trajectory_archive_state:trajectory_archive_state_pkey": [
+      "26d87d32313e3841de4b6cdaebf1df59af741e1c90d88842b774caa92e4e7a08"
+    ],
+    "constraint:trajectory_archive_state:trajectory_archive_state_singleton_check": [
+      "6c4456e8634ce5a4023e61f74f83df2a9465b19aaeb6f3c7158f0da5bbc0ab4d"
+    ],
     "constraint:trajectory_runtime_events:trajectory_runtime_events_pkey": [
       "d2e4f360fe27ee3c0ca7a9a27d1e5fccaa33ccedd9900caf865830fa65759dba"
     ],
@@ -689,6 +704,15 @@
     ],
     "default:standing_intents:openclaw_search": [
       "5e7874b410436e9fa8989d115221657480ec946a82cfa4db4f7ed0ea8f32b45a"
+    ],
+    "default:trajectory_archive_state:acknowledged_through": [
+      "92401ea552378e6da212c12f7a13f7df0b24d9bf8b97948c31b169ffc8fedba1"
+    ],
+    "default:trajectory_archive_state:backfill_complete": [
+      "6193f875205f1708e7c4d53b62022026e55228fa04427570ea900af55fc19218"
+    ],
+    "default:trajectory_archive_state:registered_through": [
+      "8e13fe2372d886b7b64cdd62b333f8c372fc5617dbd3ba8179274fc40c24da61"
     ],
     "default:transcript_events:navigation_display": [
       "88c7941040d6b5be7f88b4cb45279c905487e6729fc24e061af66a6bb8935043"
@@ -1109,6 +1133,21 @@
     ],
     "index:standing_intents:standing_intents_search_gin": [
       "744d60ae6fe476f7a83719cbe2715a0c4a8b3e8d2e2aa6e7b3b622e16bbb33be"
+    ],
+    "index:trajectory_archive_runs:idx_agent_trajectory_archive_cursor": [
+      "6ade1e80dd88d4170b37f6cf988ad5817834093309712e28f520bfbec1de1997"
+    ],
+    "index:trajectory_archive_runs:idx_agent_trajectory_archive_ready": [
+      "f48fdd8f6fe3542d4e00e31ba920659a45613189b7b2216940bef021b9006471"
+    ],
+    "index:trajectory_archive_runs:idx_agent_trajectory_archive_tail": [
+      "5779e04afd6e0bbee7caa82ed8ffa0c0d8ee8ef81a693a85c302c500fdac609b"
+    ],
+    "index:trajectory_archive_runs:trajectory_archive_runs_pkey": [
+      "c57addf05afc0b9c0618faa606e5e929053190183f93fd5be2bf2cdddd8bdbfa"
+    ],
+    "index:trajectory_archive_state:trajectory_archive_state_pkey": [
+      "d7a32d2961dbaecb6381a92c8bc2c3c3bd822b3f99e50a34d484275f98c47c0e"
     ],
     "index:trajectory_runtime_events:idx_agent_trajectory_runtime_run": [
       "8ade815dd6204d1eb15448936de8c1dd65a924bc770647030b58179360c58389",
