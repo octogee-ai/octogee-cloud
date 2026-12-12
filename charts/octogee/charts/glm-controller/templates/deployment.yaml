@@ -220,6 +220,10 @@ spec:
               value: {{ required "global.computer.projectId is required" $computer.projectId | quote }}
             - name: GATEWAY_VM_SPEC_JSON
               value: {{ required "global.computer.vmSpec is required" $computer.vmSpec | toJson | quote }}
+            {{- with .Values.freshBuilderImage }}
+            - name: OCTOGEE_FRESH_BUILDER_IMAGE
+              value: {{ . | toJson | quote }}
+            {{- end }}
             - name: GATEWAY_VM_KUBERNETES_API_HOST
               value: {{ required "global.computer.kubernetesApiHost is required" $computer.kubernetesApiHost | quote }}
             - name: GATEWAY_VM_BRIDGE_SERVICE

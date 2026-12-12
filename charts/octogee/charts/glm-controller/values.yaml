@@ -1,5 +1,9 @@
 replicaCount: 2
 
+# Optional accepted Compute image for new, empty Builder VMs only.
+# See desktop/image/README.md. Keep the GCE image ID a quoted decimal string.
+freshBuilderImage: {}
+
 leaderElection:
   enabled: true
   leaseName: glm-controller-leader

@@ -1,3 +1,4 @@
+import { freshBuilderInput, freshBuilderRoot } from "./lib/fresh-builder-image.js";
 import { expiredRebuildPreparationRetirementId } from "./lib/rebuild-source-retirement.js";
 import { createHash } from "node:crypto";
 import { PARKED_DURABLE_REBUILD_ROLLBACK_FENCE, durableRebuildAllowsSourceHome, readDurableRebuildCandidateHome, readDurableRebuildHomeDisk, readDurableRebuildRetiredHome } from "@octogee/core/durable-user-rebuild";
@@ -56,6 +57,7 @@ const FLEET_CONTROLLER_STOP_REASONS = new Set<GatewayVmStopReason>(["idle", "ope
 const VM_CREATION_RETRY_MS = 30_000;
 
 export interface VmLifecycleDeps {
+  computeProjectId?: string;
   store: PlatformStateStore;
   vm: GatewayVmClient;
   environment: string;
@@ -1632,11 +1634,13 @@ async function ensureBoundVm(deps: VmLifecycleDeps, request: {
     prewarm: expectedPrewarmImageId ? prewarm ?? undefined : undefined });
   const prepared = await prepareEnsuredHome(deps, {
     gatewayId, ownerUid, spec, description, input, recovery, expectedPrewarmImageId,
+    freshRoot: freshBuilderRoot(root, owner, data, prewarm !== null),
   }, operations.acquireVm);
   return finishEnsuredVm(deps, { gatewayId, ownerUid, spec, recovery, ...prepared }, operations);
 }
 
 async function prepareEnsuredHome(deps: VmLifecycleDeps, request: {
+  freshRoot: GatewayRoot | null;
   gatewayId: string; ownerUid: string; spec: GatewayVmSpec; description: GatewayVmDescription | null;
   input: CreateGatewayVmInput; recovery: GatewayVmHomeCheckpoint | null; expectedPrewarmImageId?: string;
 }, acquireVm: EnsureVmOperations["acquireVm"]) {
@@ -1644,6 +1648,11 @@ async function prepareEnsuredHome(deps: VmLifecycleDeps, request: {
   let { description, input } = request;
   const retainedHome = await readRetainedUserHome(deps.store, ownerUid);
   if (!description && retainedHome) input = await retainedHomeVmInput(deps, input, { ownerUid, spec, home: retainedHome, expectedPrewarmImageId });
+  const root = request.freshRoot;
+  if (!description && !retainedHome && !recovery && root?.gatewayClass === "isolated" &&
+      root.gatewayId === gatewayId && root.ownerUid === ownerUid && root.desiredStatus === "running") {
+    input = await freshBuilderInput(deps, root, input);
+  }
   description ??= await acquireVm(gatewayId, ownerUid, recovery && !input.retainedHome
     ? { ...input, metadata: { ...input.metadata, [COMPUTER_HOME_RESTORE_METADATA_KEY]: "checkpoint" } }
     : input);
