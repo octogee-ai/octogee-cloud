@@ -332,6 +332,11 @@ async function retryIfStillSuspending(store: PlatformStateStore, request: Prewar
   }
 }
 
+function ineligibleResult(run: Pick<PrewarmRun, "deps" | "request">, reason: string): OperationResult {
+  run.deps.log?.(`[parked-prewarm] ${run.request.gatewayId}: not started: ${reason}`);
+  return { success: true, steps: [], output: { prewarmState: "ineligible", ineligibleReason: reason } };
+}
+
 async function startingVm(run: Pick<PrewarmRun, "deps" | "ctx" | "op" | "runtime" | "request">) {
   if ((run.op.attempts ?? 0) > 0) return waitForParkedRetry(run);
   const { deps, request } = run;
@@ -352,7 +357,7 @@ async function readStartingPrewarm(run: Pick<PrewarmRun, "deps" | "ctx" | "op" |
     }
   }
   const source = await startingVm(run);
-  return source ? { source } : { success: true, steps: [], output: { prewarmState: "ineligible" } };
+  return source ? { source } : ineligibleResult(run, "VM was not observed suspended under this owner's parked allocation");
 }
 
 function originalPrewarmVm(source: ParkedPrewarmVmObservation, request: PrewarmRun["request"]) {
@@ -377,6 +382,7 @@ export function createParkedPrewarmHandler(deps: ParkedPrewarmDeps): OperationHa
     }
     await ctx.assertActiveClaim?.();
     const started = await startParkedGatewayPrewarm(deps.store, op, deps.now(), source && originalPrewarmVm(source, request));
+    if (started.state === "ineligible") return ineligibleResult({ deps, request }, started.reason);
     if (!("claim" in started)) return { success: true, steps: [], output: {
       ...(started.state === DEMAND_WON && typeof existing?.output?.prewarmBootRejection === "string" ? existing.output : {}),
       prewarmState: started.state,

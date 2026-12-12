@@ -456,6 +456,8 @@ async function resumeParkedIsolatedGateway(
   });
 }
 
+const WAITING_FOR_GUEST_RELEASE = "The retained computer is waiting for its in-guest release";
+
 async function resumeMatchingGuestRelease(options: {
   input: IsolatedLifecycleDeps & Pick<IsolatedGatewayAllocationDeps, "requireHomeReady">;
   request: AllocateIsolatedGatewayInput; parked: ParkedGateway; root: NonNullable<DesiredRoot>;
@@ -484,8 +486,11 @@ async function resumeMatchingGuestRelease(options: {
       payload: source.artifact, createdBy: ISOLATED_GATEWAY_LIFECYCLE_ACTOR,
     });
     if (queued.status === "ineligible") throw new IsolatedGatewayFenceError(queued.reason);
+    if (queued.status === "queued" && queued.previousRefusal) {
+      throw new IsolatedGatewayFenceError(`${WAITING_FOR_GUEST_RELEASE}; the last attempt did not start: ${queued.previousRefusal}`);
+    }
   }
-  throw new IsolatedGatewayFenceError("The retained computer is waiting for its in-guest release");
+  throw new IsolatedGatewayFenceError(WAITING_FOR_GUEST_RELEASE);
 }
 
 async function parkedVmWasArchived(

@@ -178,6 +178,16 @@ describe("parked prewarm operation", () => {
     expect(startParkedGatewayPrewarm).not.toHaveBeenCalled();
   });
 
+  it("records why a parked upgrade did not start", async () => {
+    const h = fixture();
+    vi.mocked(startParkedGatewayPrewarm).mockResolvedValueOnce({ state: "ineligible", reason: "parked gateway still has assignments" });
+    await expect(h.run()).resolves.toEqual({ success: true, steps: [],
+      output: { prewarmState: "ineligible", ineligibleReason: "parked gateway still has assignments" } });
+    h.clearVm();
+    await expect(h.run()).resolves.toMatchObject({ success: true,
+      output: { prewarmState: "ineligible", ineligibleReason: expect.stringContaining("not observed suspended") } });
+  });
+
   it("records a superseded image without waking the computer", async () => {
     const h = fixture();
     h.bootImage.mockResolvedValueOnce("124");
