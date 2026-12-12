@@ -37,12 +37,12 @@ describe("User tool groups", () => {
       manifest.groups.flatMap((group) => Object.entries(group.npmPackages ?? {})),
     );
     expect(npmPackages).toEqual({
-      "@anthropic-ai/claude-code": "2.1.322",
-      "@openai/codex": "0.167.1",
-      "@sparticuz/chromium": "153.0.0",
+      "@anthropic-ai/claude-code": "2.1.337",
+      "@openai/codex": "0.174.0",
+      "@sparticuz/chromium": "158.0.0",
       "firebase-tools": "15.35.0",
       "npm-check-updates": "23.1.1",
-      "pnpm": "12.18.0",
+      "pnpm": "12.27.0",
       "tsx": "4.23.15",
       "typescript": "7.0.2",
     });

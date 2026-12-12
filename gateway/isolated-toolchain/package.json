@@ -5,19 +5,19 @@
   "description": "Pinned post-readiness developer tool payload for isolated gateways",
   "license": "MIT",
   "dependencies": {
-    "@anthropic-ai/claude-code": "2.1.322",
-    "@openai/codex": "0.167.1",
-    "@sparticuz/chromium": "153.0.0",
+    "@anthropic-ai/claude-code": "2.1.337",
+    "@openai/codex": "0.174.0",
+    "@sparticuz/chromium": "158.0.0",
     "firebase-tools": "15.35.0",
     "npm-check-updates": "23.1.1",
-    "pnpm": "12.18.0",
+    "pnpm": "12.27.0",
     "tsx": "4.23.15",
     "typescript": "7.0.2"
   },
   "allowScripts": {
-    "@anthropic-ai/claude-code@2.1.322": true,
+    "@anthropic-ai/claude-code@2.1.337": true,
     "esbuild@0.28.2": true,
-    "pnpm@12.18.0": true,
+    "pnpm@12.27.0": true,
     "protobufjs@7.6.6": true,
     "re2@1.27.0": true
   },
