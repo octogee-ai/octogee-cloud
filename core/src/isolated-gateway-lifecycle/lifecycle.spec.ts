@@ -1117,13 +1117,18 @@ describe("parked isolated gateway reuse", () => {
     await expect(bootMode()).rejects.toThrow("User activation authority is inconsistent");
   });
 
-  it("refuses a guest image change on a retained home even for an already queued prewarm", async () => {
+  it.each([
+    ["another OpenClaw build", (payload: ReleasePayload) => ({ ...payload, openclawSourceSha: "c".repeat(40) })],
+    ["another isolated gateway image", (payload: ReleasePayload) => ({ ...payload, profileImages: { builder: {
+      imageRepository: "registry/images/octogee-gateway-builder", imageTag: `abc1234@sha256:${"d".repeat(64)}` } } })],
+  ])("upgrades a parked computer on its retained home to a release with %s", async (_change, release) => {
     const h = await prewarmHarness();
     h.setParked();
-    const candidate = { ...h.operation.input.payload, openclawSourceSha: "c".repeat(40) };
+    const candidate = release(h.operation.input.payload);
     await expect(startParkedGatewayPrewarm(h.state, { ...h.operation, input: { ...h.operation.input, payload: candidate } }, 2100))
-      .resolves.toMatchObject({ state: "ineligible" });
-    expect(await h.state.gateways.roots.get(h.parkedGatewayId)).toMatchObject({ desiredStatus: "paused", desiredRelease: 1 });
+      .resolves.toMatchObject({ state: "booting", claim: { previousRelease: 1, release: 2, previousInstanceId: "old-instance" } });
+    expect(await h.state.gateways.roots.get(h.parkedGatewayId)).toMatchObject({ desiredStatus: "running", desiredRelease: 2 });
+    expect((await h.state.gateways.releases.get(h.parkedGatewayId, 2))?.payload).toEqual(candidate);
   });
 
   it("requires a fresh original instance report before switching the parked computer to the candidate release", async () => {
