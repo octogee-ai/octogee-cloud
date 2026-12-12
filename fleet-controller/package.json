@@ -23,7 +23,7 @@
     "google-auth-library": "^11.0.2",
     "tar-stream": "3.3.0",
     "tsx": "^4.23.15",
-    "undici": "8.12.4",
+    "undici": "8.14.1",
     "yaml": "^2.9.1"
   },
   "devDependencies": {
