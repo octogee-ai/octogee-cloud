@@ -289,8 +289,16 @@ describe("operationNeedsDurableRestartResume", () => {
       },
     })).toBe(true);
     expect(operationNeedsDurableRestartResume({
+      ...armed,
+      origin: "operator",
+    })).toBe(false);
+    expect(operationNeedsDurableRestartResume({
+      ...armed,
+      input: { ...armed.input, source: "operator-durable-rebuild" },
+    })).toBe(false);
+    expect(operationNeedsDurableRestartResume({
       ...unarmed,
-      input: { ...unarmed.input, durableRebuild: true, plannedSharedRestore: null },
+      input: { ...unarmed.input, durableRebuild: true, plannedSharedRestore: undefined },
     })).toBe(false);
   });
 

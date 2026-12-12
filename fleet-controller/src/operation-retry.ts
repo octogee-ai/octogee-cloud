@@ -581,13 +581,13 @@ export function buildOperationCompletionUpdate(
 }
 
 function isArmedAutomaticSharedRebuild(
-  op: Pick<Parameters<typeof operationNeedsDurableRestartResume>[0], "kind" | "input">,
+  op: Pick<Parameters<typeof operationNeedsDurableRestartResume>[0], "kind" | "origin" | "input">,
 ): boolean {
-  const planned = op.input?.plannedSharedRestore;
   return op.kind === MIGRATE_USER_KIND &&
+    op.origin === "automatic" &&
+    op.input?.source === "continuous-placement-policy" &&
     op.input?.durableRebuild === true &&
-    planned !== null &&
-    typeof planned === "object";
+    op.input?.plannedSharedRestore !== undefined;
 }
 
 function migrationNeedsRuntimeRestartResume(op: Parameters<typeof operationNeedsDurableRestartResume>[0]): boolean {
