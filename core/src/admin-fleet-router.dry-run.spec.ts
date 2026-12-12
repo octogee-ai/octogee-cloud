@@ -21,6 +21,7 @@ import {
   type Seed,
 } from "@octogee/core-testing/admin-dry-run-app";
 import { createDocumentFixtureStore, FIXTURE_SIZING_PROFILES } from "@octogee/core-testing/journal-store";
+import { GLM_OPERATIONS_COLLECTION } from "@octogee/shared/types/glm";
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { addAdminFleetRoutes } from "./admin-fleet-router.js";
 import { continuousPlacementMigrationOperationId } from "./placement-migrations.js";
@@ -478,6 +479,85 @@ describe("a dry run of a changing request", () => {
   });
 });
 
+const retryId = "builder-return-iso-ada-g1";
+const retryPath = "/users/uid-ada/activation-lease/return/retry";
+
+function returnRetryFleet(overrides: Record<string, unknown> = {}): Seed {
+  return {
+    ...FLEET,
+    "gateways/iso-ada": {
+      ...FLEET["gateways/iso-ada"], gatewayClass: "isolated", ownerUid: "uid-ada", builderSlug: "ada",
+      allocation: { kind: "disposable-builder", claimedByUid: "uid-ada", schemaVersion: 1, leaseId: "lease", generation: 1 },
+    },
+    "users/uid-ada": { username: "ada", provisioning: { status: "complete", openclaw: {
+      slug: "ada", gatewayId: "iso-ada", status: "complete",
+      activationLease: { status: "returning", targetGatewayId: "iso-ada", leaseId: "lease", generation: 1, returnOperationId: retryId },
+    } } },
+    "gateways/iso-ada/assignments/uid-ada": {
+      uid: "uid-ada", slug: "ada", gatewayId: "iso-ada", source: "onboarding", state: "serving", epoch: 7,
+      createdAt: 1, updatedAt: 1, updatedByOperationId: null,
+    },
+    ...operation(retryId, {
+      kind: "migrate-user", status: "failed", origin: "automatic", createdBy: "glm-controller-placement-policy",
+      inputUid: "uid-ada", gatewayId: "shared-b", rolledBack: true, steps: [], error: "checkpoint failed",
+      createdAt: 2, completedAt: 3, input: {
+        uid: "uid-ada", userSlug: "ada", fromGatewayId: "iso-ada", toGatewayId: "shared-b", source: "builder-activation-lease",
+      },
+      ...overrides,
+    }),
+  };
+}
+
+describe("activation lease return retry", () => {
+  it("records only the authenticated retry request, preserving the original failure across idempotent replay", async () => {
+    const h = harness(returnRetryFleet());
+    const apply = () => request(h.app).post(retryPath).set("Idempotency-Key", "return-retry-test").send({ operationId: retryId });
+    await apply().expect(202, { status: "return-retried", operationId: retryId });
+    const stored = h.records.get(GLM_OPERATIONS_COLLECTION + "/" + retryId);
+    expect(stored).toMatchObject({
+      status: "failed", rolledBack: true, error: "checkpoint failed", completedAt: 3,
+      retryRequestedAt: expect.any(Number), retryRequestedBy: "operator",
+    });
+    const after = h.snapshot();
+    const duplicate = await apply().expect(409);
+    expect(duplicate.body.auditId).toEqual(expect.any(String));
+    expect(h.snapshot()).toBe(after);
+    expect(h.effects.requestNativeReturnSourceRecovery).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])("defers native recovery to its owner only on apply (accepted=%s)", async admitted => {
+    const h = harness(returnRetryFleet({ rolledBack: false, schedulerHandoff: { migrationId: "held-migration" } }));
+    h.effects.requestNativeReturnSourceRecovery.mockResolvedValue(admitted);
+    await request(h.app).post(retryPath + "?dryRun=true").send({ operationId: retryId }).expect(200);
+    expect(h.effects.requestNativeReturnSourceRecovery).not.toHaveBeenCalled();
+    await request(h.app).post(retryPath).send({ operationId: retryId }).expect(admitted ? 202 : 409);
+    expect(h.effects.requestNativeReturnSourceRecovery).toHaveBeenCalledWith({
+      uid: "uid-ada", operationId: retryId, requestedBy: "operator", requestedAt: expect.any(Number),
+    });
+    expect(h.records.get(GLM_OPERATIONS_COLLECTION + "/" + retryId)).not.toHaveProperty("retryRequestedAt");
+  });
+
+  it("rejects malformed or stale requests and concurrent migrations without changing the operation", async () => {
+    const h = harness(returnRetryFleet());
+    for (const body of [{}, { operationId: " " }, { operationId: retryId, requestedBy: "someone" }]) {
+      await request(h.app).post(retryPath).send(body).expect(400);
+    }
+    await request(h.app).post("/users/missing/activation-lease/return/retry").send({ operationId: retryId }).expect(404);
+    await request(h.app).post(retryPath + "?dryRun=true").send({ operationId: retryId + "0" }).expect(409);
+    await request(h.app).post(retryPath).send({ operationId: retryId + "0" }).expect(409);
+    expect(h.effects.requestNativeReturnSourceRecovery).not.toHaveBeenCalled();
+    const busy = harness({
+      ...returnRetryFleet(),
+      ...operation("other", { kind: "migrate-user", status: "running", inputUid: "uid-ada", input: { uid: "uid-ada" } }),
+    });
+    await request(busy.app).post(retryPath).send({ operationId: retryId }).expect(409);
+    expect(busy.effects.requestNativeReturnSourceRecovery).not.toHaveBeenCalled();
+    for (const server of [h, busy]) {
+      expect(server.records.get(GLM_OPERATIONS_COLLECTION + "/" + retryId)).not.toHaveProperty("retryRequestedAt");
+    }
+  });
+});
+
 describe("every changing route", () => {
   const routes: Record<string, ChangingRequest & { seed?: () => Seed }> = {
     "POST /rollouts": { method: "post", path: "/rollouts", body: { gatewayId: "shared-b", targetRelease: 2, imageTag: "abc1234" } },
@@ -502,6 +582,9 @@ describe("every changing route", () => {
     },
     "POST /gateways/:id/vm/replace": { method: "post", path: "/gateways/iso-ada/vm/replace", body: {} },
     "POST /users": { method: "post", path: "/users", body: { name: "lin", email: "lin@example.com" } },
+    "POST /users/:uid/activation-lease/return/retry": {
+      method: "post", path: retryPath, body: { operationId: retryId }, seed: returnRetryFleet,
+    },
     "POST /users/:uid/activation-lease/return": {
       method: "post", path: "/users/uid-ada/activation-lease/return", body: { leaseId: "lease", generation: 1 },
       seed: () => ({
@@ -616,7 +699,7 @@ describe("every changing route", () => {
     expect(changingRoutes(harness().router).sort()).toEqual(Object.keys(routes).sort());
   });
 
-  it("has no lease routes and no idle setting: those are the product's to mount", async () => {
+  it("has no lease creation route and no idle setting: those are the product's to mount", async () => {
     const h = harness();
 
     expect((await request(h.app).get("/platform-runtime-config")).status).toBe(404);

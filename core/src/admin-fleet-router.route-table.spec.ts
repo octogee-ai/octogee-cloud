@@ -49,6 +49,7 @@ describe("the fleet Admin route table", () => {
         "USE admitAdminDryRunMarker",
         "GET /users/:uid/retained-release <anonymous>",
         "POST /users/:uid/activation-lease/return <anonymous>",
+        "POST /users/:uid/activation-lease/return/retry <anonymous>",
         "POST /users/:uid/vm/archive <anonymous>",
         "POST /gateways/:id/vm/replace <anonymous>",
         "POST /users/:uid/vm/replace <anonymous>",

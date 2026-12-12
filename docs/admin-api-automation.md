@@ -1396,3 +1396,12 @@ The journal records the operator. A matching active, serving Builder owned by
 the customer receives a normal return request (202, or 200 if already requested).
 A stale lease or mismatched allocation returns 409. Wait for placement to move
 to Shared and the Builder to park before counting a successful return.
+
+`POST /users/:uid/activation-lease/return/retry` takes only
+`{"operationId":"builder-return-iso-ada-g1"}`. Use the current returning lease's
+`returnOperationId`. A stale lease, competing migration or ineligible failure
+returns 409. Cloud records the authenticated operator and returns 202 with
+`{"status":"return-retried","operationId":"builder-return-iso-ada-g1"}`
+when it accepts the request. A dry run checks the lease and operation without
+writing. If native source recovery is needed, the controller checks scheduler
+custody and target retirement on apply and can still refuse the request.
