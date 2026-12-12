@@ -42,12 +42,12 @@ function sha256(value: string): string {
 }
 
 const NPM_PACKAGES = {
-  "@anthropic-ai/claude-code": "2.1.322",
+  "@anthropic-ai/claude-code": "2.1.337",
   "@openai/codex": "0.160.0",
   "@sparticuz/chromium": "149.0.0",
   "firebase-tools": "15.28.2",
   "npm-check-updates": "23.1.0",
-  "pnpm": "12.18.0",
+  "pnpm": "12.27.0",
   "tsx": "4.23.15",
   "typescript": "5.9.3",
 };
@@ -61,7 +61,7 @@ function groupsFixture(): IsolatedToolGroups {
         enabled: true,
         delivery: "npm",
         npmPackages: {
-          "@anthropic-ai/claude-code": "2.1.322",
+          "@anthropic-ai/claude-code": "2.1.337",
           "@openai/codex": "0.160.0",
         },
         commands: ["claude", "codex"],
@@ -80,7 +80,7 @@ function groupsFixture(): IsolatedToolGroups {
         npmPackages: {
           "firebase-tools": "15.28.2",
           "npm-check-updates": "23.1.0",
-          "pnpm": "12.18.0",
+          "pnpm": "12.27.0",
           "tsx": "4.23.15",
           "typescript": "5.9.3",
         },
@@ -105,8 +105,8 @@ function lockFixture(): Record<string, unknown> {
         dependencies: NPM_PACKAGES,
       },
       "node_modules/@anthropic-ai/claude-code": {
-        version: "2.1.322",
-        resolved: "https://registry.npmjs.org/@anthropic-ai/claude-code/-/claude-code-2.1.322.tgz",
+        version: "2.1.337",
+        resolved: "https://registry.npmjs.org/@anthropic-ai/claude-code/-/claude-code-2.1.337.tgz",
         integrity: "sha512-Y2xhdWRl",
         hasInstallScript: true,
         bin: { claude: "bin/claude.exe" },
@@ -166,9 +166,9 @@ async function writePinnedInputs(home: string): Promise<{
     private: true,
     dependencies: NPM_PACKAGES,
     allowScripts: {
-      "@anthropic-ai/claude-code@2.1.322": true,
+      "@anthropic-ai/claude-code@2.1.337": true,
       "esbuild@0.28.2": true,
-      "pnpm@12.18.0": true,
+      "pnpm@12.27.0": true,
       "protobufjs@7.6.6": true,
       "re2@1.27.0": true,
     },
@@ -202,7 +202,7 @@ function sparticuzChromiumModule(executable: string): string {
 async function fakeInstall(destination: string): Promise<void> {
   const bin = path.join(destination, "node_modules", ".bin");
   await fs.mkdir(bin, { recursive: true });
-  await fs.writeFile(path.join(bin, "claude"), "#!/bin/sh\necho '2.1.322 (Claude Code)'\n", { mode: 0o755 });
+  await fs.writeFile(path.join(bin, "claude"), "#!/bin/sh\necho '2.1.337 (Claude Code)'\n", { mode: 0o755 });
   await fs.writeFile(path.join(bin, "codex"), "#!/bin/sh\necho 'codex-cli 0.160.0'\n", { mode: 0o755 });
   for (const command of ["firebase", "ncu", "pnpm", "tsc", "tsx"]) {
     await fs.writeFile(path.join(bin, command), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
@@ -253,7 +253,7 @@ describe("User npm toolchain lock", () => {
         codex: "node_modules/.bin/codex",
         chromium: "node_modules/@sparticuz/chromium/build/index.js",
       },
-      versions: { claude: "2.1.322", codex: "0.160.0", chromium: "149.0.0" },
+      versions: { claude: "2.1.337", codex: "0.160.0", chromium: "149.0.0" },
       packages: NPM_PACKAGES,
     });
 
@@ -442,8 +442,8 @@ describe("User npm toolchain lock", () => {
   });
 
   it.each([
-    ["@anthropic-ai/claude-code", "2.1.322"],
-    ["pnpm", "12.18.0"],
+    ["@anthropic-ai/claude-code", "2.1.337"],
+    ["pnpm", "12.27.0"],
   ])("requires the exact pinned %s install approval before invoking npm", async (name, version) => {
     const home = await tempRoot();
     const root = path.join(home, ".octogee", "toolchains");
@@ -491,7 +491,7 @@ describe("User npm toolchain lock", () => {
     const home = await tempRoot();
     const root = path.join(home, ".octogee", "toolchains");
     const pin = await writePinnedInputs(home);
-    const diagnostic = 'claude --version expected 2.1.322: exited 1 stdout="" ' +
+    const diagnostic = 'claude --version expected 2.1.337: exited 1 stdout="" ' +
       'stderr="Error: claude native binary not installed."';
 
     const failure = await hydrateIsolatedToolchain({

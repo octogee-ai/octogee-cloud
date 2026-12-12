@@ -70,8 +70,8 @@ ENV DBUS_SESSION_BUS_ADDRESS=disabled:
 
 FROM gateway-workstation-system AS gateway-runtime-system
 
-ARG CLAUDE_CODE_VERSION=2.1.322
-ARG CODEX_VERSION=0.167.1
+ARG CLAUDE_CODE_VERSION=2.1.337
+ARG CODEX_VERSION=0.174.0
 
 RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
       | dd of=/usr/share/keyrings/githubcli-archive-keyring.gpg 2>/dev/null \
