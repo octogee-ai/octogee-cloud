@@ -260,6 +260,40 @@ describe("operationNeedsDurableRestartResume", () => {
       sourceRuntimeRecovery: { kind: "durable-rebuild" } })).toBe(false);
   });
 
+  it("resumes an armed automatic Shared durable rebuild before cutover while leaving unarmed moves reapable", () => {
+    const unarmed = {
+      kind: "migrate-user",
+      origin: "automatic",
+      input: {
+        source: "continuous-placement-policy",
+        uid: "uid-oscar",
+        fromGatewayId: "shared-a",
+        toGatewayId: "shared-b",
+      },
+    };
+    const armed = {
+      ...unarmed,
+      input: {
+        ...unarmed.input,
+        durableRebuild: true,
+        plannedSharedRestore: { targetPodUid: "pod-b", targetPodName: "gw-b-0" },
+      },
+    };
+    expect(operationNeedsDurableRestartResume(unarmed)).toBe(false);
+    expect(operationNeedsDurableRestartResume(armed)).toBe(true);
+    expect(operationNeedsDurableRestartResume({
+      ...armed,
+      sourceRuntimeRecovery: {
+        kind: "durable-rebuild",
+        sharedSourceExclusionStarted: { podUid: "pod-a", excludedAgentIds: ["octogee-oscar-coach"] },
+      },
+    })).toBe(true);
+    expect(operationNeedsDurableRestartResume({
+      ...unarmed,
+      input: { ...unarmed.input, durableRebuild: true, plannedSharedRestore: null },
+    })).toBe(false);
+  });
+
   it('re-drives only the journaled Shared restore restart variant after controller loss', () => {
     expect(operationNeedsDurableRestartResume({ kind: 'restart-gateway', input: { restoreRecovery: {} } })).toBe(true);
     expect(operationNeedsDurableRestartResume({ kind: 'restart-gateway', input: { gatewayId: 'shared-1' } })).toBe(false);

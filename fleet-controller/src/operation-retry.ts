@@ -580,8 +580,20 @@ export function buildOperationCompletionUpdate(
     : failedCompletion(input, persistedSteps, attempts, failure);
 }
 
+function isArmedAutomaticSharedRebuild(
+  op: Pick<Parameters<typeof operationNeedsDurableRestartResume>[0], "kind" | "input">,
+): boolean {
+  const planned = op.input?.plannedSharedRestore;
+  return op.kind === MIGRATE_USER_KIND &&
+    op.input?.durableRebuild === true &&
+    planned !== null &&
+    typeof planned === "object";
+}
+
 function migrationNeedsRuntimeRestartResume(op: Parameters<typeof operationNeedsDurableRestartResume>[0]): boolean {
-  return migrationCutoverNeedsRecovery(op) || (op.kind === MIGRATE_USER_KIND && hasDurableRebuildRollback(op));
+  return migrationCutoverNeedsRecovery(op) ||
+    isArmedAutomaticSharedRebuild(op) ||
+    (op.kind === MIGRATE_USER_KIND && hasDurableRebuildRollback(op));
 }
 
 function migrationCutoverNeedsRecovery(

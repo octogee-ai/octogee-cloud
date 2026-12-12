@@ -31,6 +31,7 @@ interface FakeOpDoc {
     attemptHistory?: Partial<OperationAttemptRecord>[];
     cancellationRequestedAt?: number;
     nextAttemptAt?: Operation["nextAttemptAt"];
+    sourceRuntimeRecovery?: Record<string, unknown>;
   };
   updated?: FakeOpDoc["data"];
 }
@@ -905,6 +906,49 @@ describe("recoverControllerOrphanedOperations", () => {
       cutoverCommittedAt: BOOTED_AT - 90_000,
       schedulerHandoffReleased: false,
     });
+    expect(orphan.updated).toBeUndefined();
+    expect(assignment.state).toBe("quiescing");
+  });
+
+  it("leaves an armed automatic Shared durable rebuild before cutover to restart resume instead of reaping its quiescing source", async () => {
+    const orphan = orphanedPlacement({
+      startedAt: BOOTED_AT - 20 * 60_000,
+      lastProgressAt: BOOTED_AT - 20 * 60_000,
+      input: {
+        uid: "uid-oscar",
+        userSlug: "oscar",
+        fromGatewayId: "shared-a",
+        toGatewayId: "shared-b",
+        source: "continuous-placement-policy",
+        durableRebuild: true,
+        plannedSharedRestore: { targetPodUid: "pod-b", targetPodName: "gw-b-0" },
+      },
+      sourceRuntimeRecovery: {
+        kind: "durable-rebuild",
+        sharedSourceExclusionStarted: { podUid: "pod-a", excludedAgentIds: ["octogee-oscar-coach"] },
+      },
+      steps: [{ name: "exclude-source", status: "running" }],
+    });
+    const assignment = {
+      uid: "uid-oscar",
+      gatewayId: "shared-a",
+      state: "quiescing",
+      updatedByOperationId: "placement-orphan",
+    };
+    const db = makeStore([orphan], {
+      users: { "uid-oscar": { provisioning: { openclaw: { gatewayId: "shared-a" } } } },
+      assignments: { "shared-a/uid-oscar": assignment },
+    });
+
+    expect(await recover(db)).toEqual({ scanned: 1, recovered: 0 });
+    expect(await runStuckOpReaperTick({
+      store: db,
+      log: vi.fn(),
+      now: () => NOW,
+      stalenessMs: 15 * 60_000,
+      controllerStartedAt: BOOTED_AT,
+    })).toEqual({ scanned: 1, reaped: 0 });
+    expect(orphan.data.status).toBe("running");
     expect(orphan.updated).toBeUndefined();
     expect(assignment.state).toBe("quiescing");
   });
