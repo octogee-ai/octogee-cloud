@@ -424,6 +424,7 @@ export function createVmGatewayRuntime(deps: VmGatewayRuntimeDeps): VmGatewayRun
   }
 
   const vmLifecycle = createVmLifecycle({
+    computeProjectId: deps.computeProjectId,
     store: deps.store,
     vm: deps.vm,
     environment: deps.environment,

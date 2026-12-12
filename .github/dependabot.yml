@@ -23,3 +23,7 @@ updates:
     groups:
       actions:
         patterns: ['*']
+  - package-ecosystem: docker
+    directory: /deploy/connectors
+    schedule:
+      interval: weekly

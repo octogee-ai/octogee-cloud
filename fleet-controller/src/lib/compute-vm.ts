@@ -1,3 +1,6 @@
+import {
+  COMPUTER_HOME_RESTORE_METADATA_KEY, imageForCreate, readFamilyImage, readImageRef, type NamedComputeImage,
+} from "./compute-boot-image.js";
 import type { EphemeralGatewayWriterNode } from "@octogee/core/platform-state";
 import { sameGuestImageRef, type RetainedGuestDisks } from "@octogee/core/isolated-gateway-lifecycle";
 import { createVmHomeClient } from "./compute-home.js";
@@ -47,6 +50,7 @@ export interface CreateGatewayVmInput {
   homeDiskSizeGb: number;
   retainedHome?: RetainedUserHome;
   image?: ComputeImageRef;
+  freshBuilder?: true;
   provisioningModel: GatewayVmProvisioningModel;
   desktop: GatewayVmDesktop;
   serviceAccountEmail: string;
@@ -90,7 +94,7 @@ export interface ComputeImageRef {
   restoreGate?: true;
 }
 
-export const COMPUTER_HOME_RESTORE_METADATA_KEY = "octogee-home-restore";
+export { COMPUTER_HOME_RESTORE_METADATA_KEY };
 export const WARM_POOL_LABEL_KEY = "octogee-warm-pool";
 export const WARM_POOL_STANDBY_VALUE = "standby";
 export const WARM_POOL_CLAIMED_VALUE = "claimed";
@@ -208,7 +212,7 @@ export interface GatewayVmClient {
   verifyBootReplacement(window: BootReplacementWindow): Promise<boolean>;
   readBootImage(instanceName: string, zone: string): Promise<ComputeImageRef>;
   readFamilyImage(family: string, project?: string): Promise<ComputeImageRef>;
-  readImage(name: string, project?: string): Promise<ComputeImageRef>;
+  readImage(name: string, project?: string): Promise<NamedComputeImage>;
   listWarmStandby?(input: ListWarmStandbyVmsInput): Promise<GatewayVmDescription[]>;
   createWarmStandby?(input: CreateWarmStandbyVmInput): Promise<CreateGatewayVmResult>;
   claimWarmStandby?(input: ClaimWarmStandbyInput): Promise<GatewayVmDescription | null>;
@@ -270,12 +274,6 @@ interface ComputeInstance {
 interface ComputeDisk {
   sourceImage?: string;
   sourceImageId?: string;
-}
-
-interface ComputeImage {
-  name?: string;
-  id?: string;
-  labels?: Record<string, string>;
 }
 
 interface ComputeOperationList {
@@ -575,23 +573,6 @@ async function readBootImage(request: ComputeRequest, base: string, instanceName
   const id = nonEmpty(disk.sourceImageId);
   if (!name || !id) throw new Error(`boot image of ${instanceName}: boot disk ${diskName} records no source image`);
   return { name, id };
-}
-
-async function readImageRef(request: ComputeRequest, path: string, project: string): Promise<ComputeImageRef> {
-  const res = await request({ url: `https://compute.googleapis.com/compute/v1/projects/${project}/global/images/${path}`, method: "GET" });
-  const image = (res.data ?? {}) as ComputeImage;
-  const name = nonEmpty(image.name);
-  const id = nonEmpty(image.id);
-  if (!name || !/^[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?$/u.test(name) || !id || !/^[1-9]\d{0,19}$/u.test(id)) throw new Error(`image ${project}/${path}: compute returned no valid current image`);
-  return {
-    name, id,
-    ...(image.labels?.["home-admission"] === "retained-v1" ? { homeAdmission: true as const } : {}),
-    ...(image.labels?.["home-restore"] === "gated-v1" ? { restoreGate: true as const } : {}),
-  };
-}
-
-async function readFamilyImage(request: ComputeRequest, family: string, project: string): Promise<ComputeImageRef> {
-  return readImageRef(request, `family/${family}`, project);
 }
 
 function operationWaiter(deps: GatewayVmClientDeps, base: string) {
@@ -1068,12 +1049,11 @@ export function createGatewayVmClient(deps: GatewayVmClientDeps): GatewayVmClien
     return "created";
   }
 
+  const readImage = (name: string, project = deps.projectId) => readImageRef(deps.request, name, project);
+
   async function create(input: CreateGatewayVmInput): Promise<CreateGatewayVmResult> {
     if (input.zones.length === 0) throw new Error(`${input.instanceName}: no zones to place it in`);
-    const image = input.image
-      ? await readImageRef(deps.request, input.image.name, input.imageProject ?? deps.projectId)
-      : await readFamilyImage(deps.request, input.imageFamily, input.imageProject ?? deps.projectId);
-    if (input.image && (image.name !== input.image.name || image.id !== input.image.id)) throw new Error("pinned VM image identity changed before creation");
+    const image = await imageForCreate(deps, input);
     if (input.retainedHome && !image.homeAdmission) throw new Error("retained home requires the platform image's native migration and current-SSH admission contract");
     if (input.metadata[COMPUTER_HOME_RESTORE_METADATA_KEY] === "checkpoint" && !image.restoreGate) {
       throw new Error(`image ${image.name} does not gate the home's writers until a checkpoint restore admits them; refusing to create ${input.instanceName} for a checkpoint restore`);
@@ -1189,7 +1169,7 @@ export function createGatewayVmClient(deps: GatewayVmClientDeps): GatewayVmClien
     resume,
     delete: remove, lastPreemptedAt: (instanceName, zone) => readLastPreemptedAt(deps.request, base, instanceName, zone),
     verifyBootReplacement: (window) => verifyBootReplacement(deps.request, base, window),
-    readImage: (name, project = deps.projectId) => readImageRef(deps.request, name, project),
+    readImage,
     readBootImage: (name, zone) => readBootImage(deps.request, base, name, zone), readFamilyImage: (family, project = deps.projectId) => readFamilyImage(deps.request, family, project),
   };
 }

@@ -377,6 +377,24 @@ geometry at 800×600 and 1024×768, restores 1440×900, and repeats after stop/s
 Missing resize support fails acceptance. The Python acceptance fixtures and
 candidate-family behavior run in the scripts CI suite.
 
+### Boot new Builders from a qualified candidate
+
+An operator can use the smoke-tested image for new, empty Builders before publishing a new family head. Set `glm-controller.freshBuilderImage` in a trusted release values file. Pin the immutable numeric Compute image ID, including the quotes. Supply the two digests actually preloaded during the bake.
+
+```yaml
+glm-controller:
+  freshBuilderImage:
+    project: my-image-project
+    name: octogee-computer-0123456789abcdef01234567
+    id: "1234567890123456789"
+    gatewayDigest: "sha256:<64 lowercase hex digits for the Builder>"
+    edgeDigest: "sha256:<64 lowercase hex digits for gateway-edge>"
+```
+
+The controller checks the configured image project and both runtime digests. A missing or mismatched candidate leaves the ordinary family path available. Retained disks, checkpoint restores and VM replacements keep their own recovery rules. Clear the override with `freshBuilderImage: {}` to return new allocations to family selection. Keep the accepted image until the override is removed. Verify a fresh boot by comparing the boot disk's `sourceImage` and `sourceImageId` with the accepted artifact and checking the guest's image cache and first reply.
+
+### Publish the family
+
 After acceptance, publish the image by assigning that exact image to the
 `octogee-computer` family of the project the VMs boot from, the
 `imageFamily` in the platform chart's `global.computer.vmSpec`. Existing boot
