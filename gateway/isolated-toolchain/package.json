@@ -6,7 +6,7 @@
   "license": "MIT",
   "dependencies": {
     "@anthropic-ai/claude-code": "2.1.322",
-    "@openai/codex": "0.167.1",
+    "@openai/codex": "0.174.0",
     "@sparticuz/chromium": "153.0.0",
     "firebase-tools": "15.35.0",
     "npm-check-updates": "23.1.1",
