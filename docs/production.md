@@ -1,5 +1,9 @@
 # Production deployment
 
+> This guide covers the MIT-licensed Enterprise stack with bundled Mattermost
+> and Gitea. For Slack or Microsoft Teams with GitHub, use the
+> [connector installation](connectors.md) and [feature walkthrough](software-factory.md).
+
 Run the full Octogee Cloud platform on Kubernetes with separate staging and
 production environments. This guide uses GKE and Cloud SQL for the production
 reference. Use the full-platform walkthroughs to learn the installation and

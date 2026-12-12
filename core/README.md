@@ -1,20 +1,41 @@
 # @octogee/core
 
+Use this server-side library to work with [Octogee Cloud](https://github.com/octogee-ai/octogee-cloud)
+platform state, chat and Git hosts, or gateway operations. Import the modules
+your service needs. Install [`@octogee/shared`](https://www.npmjs.com/package/@octogee/shared)
+at the same version.
+
+## Find a project's Gitea repository
+
+Which repository holds Lin's Garden Planner project if her username differs
+from her workspace slug? Run this in an empty directory with Node.js 24 and
+npm. It uses a sample user record and makes no Git requests.
+
 ```bash
-npm install @octogee/core@X.Y.Z @octogee/shared@X.Y.Z
+npm init -y
+npm install --save-exact @octogee/core@0.4.3 @octogee/shared@0.4.3
+node --input-type=module <<'JS'
+import { primaryWorkspaceSlug } from '@octogee/core/workspace-slugs';
+import { workspaceGiteaOrg, projectRepoName, giteaUsername } from '@octogee/core/gitea-naming';
+
+const user = { username: 'lin-new', provisioning: { openclaw: { slug: 'lin' } } };
+const slug = primaryWorkspaceSlug(user);
+if (!slug) throw new Error('No workspace slug');
+console.log(`${workspaceGiteaOrg(slug)}/${projectRepoName('garden')}`);
+console.log(giteaUsername(slug));
+JS
 ```
 
-Each octogee-cloud release `vX.Y.Z` publishes this package at `X.Y.Z`; install
-`@octogee/shared` at the same version. Its test helpers are
-published separately as `@octogee/core-testing`.
+The repository path is `lin/garden` and the Gitea username is `ws-lin`.
+`primaryWorkspaceSlug` prefers the provisioned slug and falls back to the
+username when that slug is absent. Use the repository link returned by the
+platform API when presenting a project to an authenticated teammate.
 
-The runtime library the platform's services share. The fleet controller, the
-platform API, the edge, and the gateway's boot steps and provisioner in
-`scripts/` import it as `@octogee/core/<module>`, never by relative path. It
-runs no process of its own and has no image: it is code that runs inside those
-services.
+## Choose an import
 
-It holds:
+The following table describes the source tree. Check the `exports` map in
+your installed package for available imports. For in-memory test fixtures,
+see [`@octogee/core-testing`](https://www.npmjs.com/package/@octogee/core-testing).
 
 | Area | Modules | What it is |
 | --- | --- | --- |
@@ -26,13 +47,6 @@ It holds:
 | Agent stores | `agent-store-cells`, `agent-store-credentials`, `agent-store-*`, `agent-postgres` | Horizontal PostgreSQL agent-store cells (`agent_store_01..N`, ~1,750-user least-loaded allocator), per-slot `octogee_shared_<hash>` roles (preserving `legacyPoolRole` only for draining pre-Wave-1 logins), `CONNECTION LIMIT 40`, sharded credential locks, `CREATE ON DATABASE` revocation on retirement/erasure, inventory, recovery and reset |
 | Fleet operations | `user-migration-v2`, `fleet-migration*`, `fleet-state`, `fleet-signature`, `gateway-rpc`, `gateway-*`, `scheduler-custody` | Single migration engine (`user-migration-v2`, including `<2s` anchor-only Shared-to-Shared fast quiesce), v1 method/path/timestamp-bound HMAC calls (`signFleetHttpRequest` / `verifyFleetHttpRequest` with controller-side 401 legacy retry), gateway releases and restarts |
 | Deployment targets | `deployment-targets.json`, `resolve-deployment-target`, `render-deployment-target-helm-values` | The registry of installs the platform can target, and the Helm values each renders |
-
-It decides nothing about the fleet; it holds the records and the mechanisms
-the services act through. Types and constants with no runtime dependencies
-belong in `@octogee/shared`.
-
-The `exports` map in `package.json` lists every public module.
-`src/<module>.ts` is the source of `@octogee/core/<module>`.
 
 ## What it talks to
 
@@ -62,15 +76,19 @@ them. The platform chart sets them for each service from the
 `platform-state-postgres` Secret and the root key Secret; see
 `charts/octogee/charts/glm-controller/templates/_platform-state.tpl`.
 
-## Consumer contract
+## Develop in the Cloud checkout
 
 Inside the `octogee-cloud` `pnpm@12.23.0` workspace, consumers depend on
 `@octogee/core` with `"workspace:*"` and reference `../core` through TypeScript
 Project References:
 
-```jsonc
-// <consumer>/package.json
-"dependencies": { "@octogee/core": "workspace:*" }
+```json
+{
+  "dependencies": {
+    "@octogee/core": "workspace:*",
+    "@octogee/shared": "workspace:*"
+  }
+}
 ```
 
 ```ts

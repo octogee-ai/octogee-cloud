@@ -8,8 +8,10 @@ of code that share one `package.json` and one test suite:
 - **CI**: image build plans, release packaging, the deny-list gate and the
   PostgreSQL integration run for `core`.
 
-The code that runs inside every gateway (the boot steps, the provisioner and
-the VM gateway agent) lives in [`gateway-supervisor/`](../gateway-supervisor/README.md).
+Gateway boot steps and the provisioner live in
+[`gateway-supervisor/`](../gateway-supervisor/README.md). The agent that
+starts containers and manages the home disk on an isolated gateway VM lives
+in [`vm-gateway-agent/`](../vm-gateway-agent/).
 
 `__tests__/` holds the specs for both, and for shell scripts and Python
 tests elsewhere in the repository, such as `gateway/entrypoint.sh` and the
@@ -19,6 +21,7 @@ tests under `desktop/image/`.
 
 | Path | Kind | What it holds |
 | --- | --- | --- |
+| [`distribution/`](distribution/README.md) | Product integration | Supported tools for image metadata, deployment targets and integration tests in a pinned Cloud checkout |
 | `lib/` | Operator and CI | The code behind the tools, for example the image build plans, the component import boundary and the workspace dependency check |
 | `ops/` | Operator | The installers `kind-install.sh`, `gke-install.sh` and `eks-install.sh` with their values; `operator-token.mjs`; `with-platform-state.mjs`; `audit-coverage.ts` |
 | `*.sh` at the top level | Operator | Setting up, verifying and tearing down an install's namespace, secrets, Mattermost, Gitea, Cloud SQL and monitoring, and shells into a gateway |
@@ -26,6 +29,8 @@ tests under `desktop/image/`.
 | `__tests__/` | Specs | Vitest specs; shell scripts are tested against stubbed commands, see `__tests__/deploy/stub-host.ts` |
 
 ## Build and test
+
+Run these commands from the repository root.
 
 ```bash
 pnpm install --frozen-lockfile
@@ -42,4 +47,4 @@ commercial terms. `pnpm --filter @octogee/scripts run audit-coverage` lists sour
 following the import graph.
 
 Shared code under `lib/` needs behavioral coverage; throwaway operator tools
-do not. See the testing notes in [AGENTS.md](../AGENTS.md#testing).
+do not. See [how to run the relevant checks](../CONTRIBUTING.md#run-the-relevant-checks).

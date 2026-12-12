@@ -1,5 +1,9 @@
 # Build and review a change with a teammate
 
+> This guide covers the MIT-licensed Enterprise stack with bundled Mattermost
+> and Gitea. For Slack or Microsoft Teams with GitHub, use the
+> [connector installation](connectors.md) and [feature walkthrough](software-factory.md).
+
 Create a private project, open its chat and Git repository with a teammate,
 and review a commit together. In this walkthrough Lin owns **Garden Planner**
 and Ada reviews the work. Each uses their own account.
@@ -11,8 +15,7 @@ Already have a provisioned account and a Project home URL?
 
 The operator runs this setup on the full platform. For local evaluation,
 install [the full platform on kind](kind.md#install) and
-[bring up a shared gateway](kind.md#operate-the-fleet). Cloud v0.3.0 predates
-Project home. To install on [GKE](gke.md) or [EKS](eks.md), use a checkout with
+[bring up a shared gateway](kind.md#operate-the-fleet). To install on [GKE](gke.md) or [EKS](eks.md), use a checkout with
 published images that include Project home and follow its matching guide.
 
 In the terminal with `OCTOGEE_FLEET_CONFIG` set, use the Fleet environment

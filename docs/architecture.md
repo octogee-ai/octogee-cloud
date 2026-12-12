@@ -1,5 +1,9 @@
 # Architecture
 
+> This guide covers the MIT-licensed Enterprise stack with bundled Mattermost
+> and Gitea. For Slack or Microsoft Teams with GitHub, use the
+> [connector installation](connectors.md) and [feature walkthrough](software-factory.md).
+
 What runs, who talks to whom, where state lives, and how a product builds on
 top. [Why octogee-cloud](why-octogee-cloud.md) covers the trust model.
 

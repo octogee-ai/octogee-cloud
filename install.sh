@@ -27,11 +27,14 @@ fail() {
 usage() {
   say "Install Octogee Cloud."
   say ""
-  say "Usage: install.sh [--target=local|gcp|aws] [--check-only] [--yes] [--no-prompt]"
+  say "Usage: install.sh [--target=slack|teams|enterprise-local|enterprise-gcp|enterprise-aws] [--check-only] [--yes] [--no-prompt]"
   say ""
-  say "  --target=local   the foundation in Docker on this machine, for trying it out"
-  say "  --target=gcp     the foundation on GKE, Cloud SQL and Cloud Storage"
-  say "  --target=aws     the foundation on EKS, RDS and S3"
+  say "  --target=slack   Slack Socket Mode + GitHub (default menu choice)"
+  say "  --target=teams   Microsoft Teams + GitHub"
+  say "  Enterprise includes Mattermost and Gitea (also MIT)."
+  say "  --target=enterprise-local   the foundation in Docker on this machine, for trying it out"
+  say "  --target=enterprise-gcp     the foundation on GKE, Cloud SQL and Cloud Storage"
+  say "  --target=enterprise-aws     the foundation on EKS, RDS and S3"
   say "  --check-only     verify this machine and stop"
   say "  --yes            install without asking for confirmation"
   say "  --no-prompt      never ask; fail when something is missing"
@@ -269,24 +272,33 @@ verify_aws() {
 
 choose_target() {
   if [ -z "${TARGET}" ]; then
-    can_prompt || fail "choose a target with --target=local, --target=gcp or --target=aws"
-    printf '%s\n' "Where should Octogee Cloud run?" \
-      "  1) This machine, in Docker (for trying it out)" \
-      "  2) Google Cloud: GKE, Cloud SQL, Cloud Storage" \
-      "  3) AWS: EKS, RDS, S3" >/dev/tty
-    printf 'Choose 1, 2 or 3: ' >/dev/tty
-    local choice=""
-    IFS= read -r choice </dev/tty || choice=""
-    case "${choice}" in
-      1) TARGET="local" ;;
-      2) TARGET="gcp" ;;
-      3) TARGET="aws" ;;
-      *) fail "no target chosen; nothing was installed" ;;
-    esac
+    if [ "${SLACK_CHANNEL_ID:-}" ] && [ -z "${MSTEAMS_CHANNEL_ID:-}" ]; then
+      TARGET=slack
+    elif [ "${MSTEAMS_CHANNEL_ID:-}" ] && [ -z "${SLACK_CHANNEL_ID:-}" ]; then
+      TARGET=teams
+    else
+      can_prompt || fail "choose --target=slack or --target=teams (Enterprise also accepts --target=local, --target=gcp or --target=aws)"
+      printf '%s\n' "Where does your team work?" \
+        "  1) Slack + GitHub" "  2) Microsoft Teams + GitHub" \
+        "  3) Enterprise, bundled chat and Git on this machine" \
+        "  4) Enterprise on GKE" "  5) Enterprise on EKS" >/dev/tty
+      printf 'Choose [1], 2, 3, 4 or 5: ' >/dev/tty
+      local choice=""
+      IFS= read -r choice </dev/tty || fail "no target chosen"
+      case "${choice:-1}" in
+        1) TARGET=slack ;;
+        2) TARGET=teams ;;
+        3) TARGET=local ;;
+        4) TARGET=gcp ;;
+        5) TARGET=aws ;;
+        *) fail "no target chosen; nothing was installed" ;;
+      esac
+    fi
   fi
   case "${TARGET}" in
-    local | gcp | aws) ;;
-    *) fail "unknown target '${TARGET}'; use local, gcp or aws" ;;
+    enterprise-local | enterprise-gcp | enterprise-aws) TARGET="${TARGET#enterprise-}" ;;
+    slack | teams | local | gcp | aws) ;;
+    *) fail "unknown target '${TARGET}'" ;;
   esac
 }
 
@@ -409,6 +421,20 @@ main() {
   parse_arguments "$@"
   detect_platform
   choose_target
+  if [ "$TARGET" = slack ] || [ "$TARGET" = teams ]; then
+    command -v node >/dev/null && node -e 'process.exit(parseInt(process.versions.node) >= 24 ? 0 : 1)' || fail "install Node.js 24"
+    if [ "$CHECK_ONLY" = "1" ]; then
+      [ -f "${BASH_SOURCE[0]:-}" ] || fail "run --check-only from a checkout"
+      CHECKOUT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+      node "$CHECKOUT/deploy/connectors/start.mjs" "$TARGET" --check-only
+    else
+      say "Build a Docker gateway for $TARGET with one GitHub workspace. See docs/connectors.md."
+      confirm
+      locate_checkout
+      node "$CHECKOUT/deploy/connectors/start.mjs" "$TARGET"
+    fi
+    exit 0
+  fi
   verify_target
   [ "${CHECK_ONLY}" != "1" ] || exit 0
   describe_plan

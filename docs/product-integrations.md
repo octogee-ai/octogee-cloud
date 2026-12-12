@@ -1,11 +1,17 @@
 # Building a product on Cloud
 
-Start with the smallest interface that handles your use case. The examples
-below use the [v0.4.3 release](https://github.com/octogee-ai/octogee-cloud/releases/tag/v0.4.3).
-Both run locally without a cluster or credentials.
+For one agent in your existing chat service and GitHub repository, start with
+[Slack or Microsoft Teams](connectors.md). The connector installer lives in
+the source checkout. The Enterprise platform in the same repository adds
+Mattermost and Gitea. Its full installation includes Project home, the
+platform API and the fleet controller.
+
+## Choose an interface
 
 | Goal | Interface | What you need |
 | --- | --- | --- |
+| Change a chat connector or the GitHub review flow | [Developer guide](development.md#follow-an-edit-from-chat-to-github) | Checkout, Node.js 24 and Git for the local tests |
+| Build a project page that lists a teammate’s chat and Git links | [Project home API](team-project.md#use-the-same-api-from-your-own-client) | Full Enterprise installation and a user bearer token |
 | Validate names, read shared types or compute channel IDs | [`@octogee/shared`](../shared/README.md) | npm package |
 | Use server-side adapters or test helpers | [`@octogee/core`](../core/README.md) and [`@octogee/core-testing`](../core-testing/README.md) | Matching npm versions and each adapter's dependencies |
 | Automate gateway placement from another process | [Admin API](admin-api-automation.md) | A running controller and operator identity |
@@ -13,10 +19,32 @@ Both run locally without a cluster or credentials.
 | Implement a Git or chat host or add service routes | [Service entry points](architecture.md#how-a-product-builds-on-top) | Custom build from a pinned checkout |
 | Register operator commands | [Scripts extension](../scripts/src/main.ts) | Cloud checkout and a module supplied through `OCTOGEE_SCRIPTS_EXTENSION_MODULE` |
 
+## Match the versions
+
+The npm and Helm examples below use
+[Cloud v0.4.3](https://github.com/octogee-ai/octogee-cloud/releases/tag/v0.4.3).
+You can run them without a cluster, model key or cloud account. This release
+was tested with [Fleet v0.6.0](https://github.com/octogee-ai/octogee-fleet/releases/tag/v0.6.0).
+The CLI is only needed for fleet operations.
+
+For a newer [published release](https://github.com/octogee-ai/octogee-cloud/releases/latest),
+use its release notes and matching checkout. Keep npm packages, chart versions,
+values and images together. For a build from `main`, follow the
+[tested image selection](kind.md#use-published-images) and
+[Fleet installation](kind.md#operate-the-fleet) for that checkout.
+
+Two [source contracts](../shared/README.md#versioned-contracts-in-the-source-checkout)
+are absent from the published 0.4.3 package. Imports of
+`@octogee/shared/types/fleet-api-v1` and
+`@octogee/shared/server/platform-api-v1` require a checkout that exports
+them and a local library build. The latter describes private service calls.
+Use documented user and Admin API routes for external clients.
+
 ## Use a library from a clean directory
 
-An application showing a project's chat channel can use the same naming rules
-as the platform. Run the following with Node 24 in an empty directory.
+An application showing a project's Mattermost channel can use the same naming
+rules as the Enterprise platform. Run this with Node.js 24 and npm in an empty
+directory.
 
 ```sh
 npm init -y
@@ -26,8 +54,8 @@ import {
   isValidUsername, isValidProjectId, projectGeneralChannelName, parseChannelName
 } from '@octogee/shared/types/identity';
 
-const owner = 'riley';
-const project = 'atlas';
+const owner = 'lin';
+const project = 'garden';
 if (!isValidUsername(owner) || !isValidProjectId(project)) {
   throw new Error('Invalid workspace or project');
 }
@@ -36,9 +64,10 @@ console.log(channel, parseChannelName(channel, owner));
 JS
 ```
 
-The channel name is `riley-proj-atlas-general`. The parsed object identifies
-a project channel belonging to `riley`. This computes a name locally.
-Access to the channel still requires a membership check by the service.
+The channel name is `lin-proj-garden-general`. The parsed object identifies
+a project channel belonging to `lin`. The service still checks membership.
+For the same project, [derive the Git repository path](../core/README.md)
+or [simulate a scheduled job moving between gateways](../core-testing/README.md).
 
 ## Render a sign-in configuration
 

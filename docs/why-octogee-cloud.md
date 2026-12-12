@@ -1,5 +1,9 @@
 # Why Octogee Cloud
 
+> This guide covers the MIT-licensed Enterprise stack with bundled Mattermost
+> and Gitea. For Slack or Microsoft Teams with GitHub, use the
+> [connector installation](connectors.md) and [feature walkthrough](software-factory.md).
+
 Octogee Cloud brings user accounts, chat, Git repositories, model access, and
 agent hosting into one platform. It gives operators two ways to run OpenClaw
 agents: shared gateways for platform-controlled tools, and isolated gateways
@@ -24,8 +28,8 @@ access before making a request on an agent's behalf.
 
 | | Shared gateway | Isolated gateway |
 | --- | --- | --- |
-| Serves | Multiple independent users | One user and the people they invite |
-| Runs on | A Kubernetes pod | A Kubernetes pod with its own home claim, or a Google Cloud virtual machine |
+| Serves | Multiple independent users | One owner. Inviting a project member does not grant shell access. |
+| Runs on | A Kubernetes pod | A Kubernetes pod with a persistent or ephemeral home, or a Google Cloud virtual machine |
 | User interface | Mattermost and Gitea | Mattermost, Gitea, and the OpenClaw Control UI |
 | Tools | Platform-controlled tools, with host code execution denied | Host tools, including shell access |
 | Resource model | Users share gateway resources | Resources are dedicated to one user |
