@@ -289,8 +289,8 @@ importers:
         specifier: ^6.4.0
         version: 6.4.0
       '@google-cloud/storage':
-        specifier: ^8.4.0
-        version: 8.4.0
+        specifier: ^9.0.0
+        version: 9.0.0
       '@octogee/core-testing':
         specifier: workspace:*
         version: link:../core-testing
@@ -4981,7 +4981,8 @@ snapshots:
     dependencies:
       extend: 3.0.2
 
-  '@google-cloud/projectify@6.2.1': {}
+  '@google-cloud/projectify@6.2.1':
+    optional: true
 
   '@google-cloud/promisify@6.2.1': {}
 
@@ -5009,6 +5010,7 @@ snapshots:
       teeny-request: 11.1.1
     transitivePeerDependencies:
       - supports-color
+    optional: true
 
   '@google-cloud/storage@9.0.0':
     dependencies:
@@ -5763,6 +5765,7 @@ snapshots:
   abort-controller@3.0.0:
     dependencies:
       event-target-shim: 5.0.1
+    optional: true
 
   accepts@2.0.0:
     dependencies:
@@ -6203,7 +6206,8 @@ snapshots:
 
   etag@1.8.1: {}
 
-  event-target-shim@5.0.1: {}
+  event-target-shim@5.0.1:
+    optional: true
 
   events-universal@1.0.1:
     dependencies:
@@ -6441,6 +6445,7 @@ snapshots:
       node-fetch: 3.3.2
     transitivePeerDependencies:
       - supports-color
+    optional: true
 
   gaxios@8.3.3:
     dependencies:
@@ -6556,7 +6561,8 @@ snapshots:
 
   hookified@2.2.0: {}
 
-  html-entities@2.6.0: {}
+  html-entities@2.6.0:
+    optional: true
 
   http-errors@2.0.1:
     dependencies:
@@ -6574,6 +6580,7 @@ snapshots:
       debug: 4.4.3
     transitivePeerDependencies:
       - supports-color
+    optional: true
 
   https-proxy-agent@7.0.6:
     dependencies:
@@ -7354,6 +7361,7 @@ snapshots:
   stream-events@1.0.5:
     dependencies:
       stubs: 3.0.0
+    optional: true
 
   stream-shift@1.0.3: {}
 
@@ -7392,7 +7400,8 @@ snapshots:
     dependencies:
       anynum: 1.0.1
 
-  stubs@3.0.0: {}
+  stubs@3.0.0:
+    optional: true
 
   superagent@10.4.2:
     dependencies:
@@ -7454,6 +7463,7 @@ snapshots:
       stream-events: 1.0.5
     transitivePeerDependencies:
       - supports-color
+    optional: true
 
   teex@1.0.1:
     dependencies:
