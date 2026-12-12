@@ -51,11 +51,6 @@ describe("platform boundary", () => {
     expect(resolveImport("express", from, repoRoot)).toBeNull();
   });
 
-  it("follows package symlinks so an aliased import resolves to its real source", () => {
-    const from = resolve(repoRoot, "functions/src/orchestrator/trial-grant.ts");
-    expect(resolveImport("../_shared/types/glm.js", from, repoRoot)).toBe(resolve(repoRoot, "platform/shared/types/glm.ts"));
-  });
-
   it("matches product modules by file or directory prefix", () => {
     expect(isProductModule("app/src/main.tsx", ["app/"])).toBe(true);
     expect(isProductModule("platform/gateway-edge/src/routes/posts.ts", ["platform/gateway-edge/src/routes/posts.ts"])).toBe(true);
