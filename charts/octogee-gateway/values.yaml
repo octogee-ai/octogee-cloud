@@ -163,9 +163,12 @@ env:
   migrationRsyncPort: "30873"
   builderNpmFallbackRegistry: "https://registry.npmjs.org/"
 
-# Gateway storage is emptyDir for every class. Shared gateways use stable
-# identities and on-demand capacity; disposable isolated gateways are Spot-first with
-# on-demand fallback. Durable product state rehydrates from the substrate.
+# Shared gateway pods use emptyDir for their data volume.
+# Ordinary isolated pods mount a persistent home claim by default.
+# For a disposable home on an isolated gVisor pod with an edge, set
+# ephemeralHomeGiB (1–6). Removing the pod discards that home.
+# Checkpoint slots and VM gateway pods use bounded emptyDir volumes.
+# A VM's own home disk is separate from the gateway pod's data volume.
 
 # Per-pod sizing tier. Operator-facing enum that maps to the matching
 # .Values.tiers entry below — drives resources + node-runtime tuning
