@@ -476,7 +476,7 @@ export function createModelBrokerTokenStore(state: PlatformStateStore): ModelBro
     async revokeOwnerGatewayTokens(input) {
       const revokedAt = input.now ?? Date.now();
       const [tokens, pointers] = await Promise.all([
-        state.access.modelBrokerTokens.listForOwner(input.ownerUid),
+        state.access.modelBrokerTokens.listForOwner(input.ownerUid, { omitRevoked: true }),
         state.access.modelBrokerGatewayTokens.listForOwner(input.ownerUid),
       ]);
       const tokensToRevoke = tokens.filter(

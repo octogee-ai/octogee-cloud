@@ -611,6 +611,19 @@ describe.skipIf(!dsn)("PostgreSQL secrets and access repositories", { timeout: 3
       });
     });
 
+    it("omits revoked history only from the revocation lookup", async () => {
+      const tokens = harness.store.access.modelBrokerTokens;
+      await tokens.create(token({ tokenHash: hashOf("old"), ownerUid: "u1" }));
+      await tokens.create(token({ tokenHash: hashOf("other"), ownerUid: "u2" }));
+      await tokens.create(token({ tokenHash: hashOf("expired"), ownerUid: "u1", expiresAt: NOW + 1 }));
+      await tokens.revoke(hashOf("old"), NOW + 2);
+
+      const candidates = await tokens.listForOwner("u1", { omitRevoked: true });
+      expect(candidates.map(row => row.tokenHash)).toEqual([hashOf("expired")]);
+      expect(await tokens.listForOwner("u1")).toHaveLength(2);
+      expect(await tokens.get(hashOf("old"))).toMatchObject({ revoked: true, revokedAt: NOW + 2 });
+    });
+
     it("lists an owner's tokens and deletes one with the pointers that name it", async () => {
       await harness.store.access.modelBrokerTokens.create(token({ tokenHash: hashOf("a"), ownerUid: "u1" }));
       await harness.store.access.modelBrokerTokens.create(token({ tokenHash: hashOf("b"), ownerUid: "u1" }));

@@ -122,7 +122,8 @@ export interface ModelBrokerToken {
 
 export interface ModelBrokerTokensRepository {
   get(tokenHash: string): Promise<Stored<ModelBrokerToken> | null>;
-  listForOwner(ownerUid: string): Promise<readonly Stored<ModelBrokerToken>[]>;
+  /** Callers that do not need history can let the store omit revoked records. */
+  listForOwner(ownerUid: string, options?: { omitRevoked?: boolean }): Promise<readonly Stored<ModelBrokerToken>[]>;
   create(token: ModelBrokerToken): Promise<void>;
   revoke(tokenHash: string, revokedAt: number): Promise<void>;
   delete(tokenHash: string): Promise<void>;
