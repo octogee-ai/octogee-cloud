@@ -68,6 +68,12 @@ three example values, supply your own browser sign-in flow and provision the
 Cloud account with the token subject as its UID. The [authentication guide](architecture.md#user-authentication-without-firebase)
 explains how Mattermost and operator identities work alongside it.
 
+## Build from a source pin
+
+Use the [distribution tools](../distribution/README.md) for image metadata,
+deployment targets and integration checks when building your own distribution.
+Their README lists the supported entry points for a pinned checkout.
+
 ## Choose an upgrade boundary
 
 Use the package export maps and documented API routes. Paths inside

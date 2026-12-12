@@ -1,3 +1,4 @@
+import * as distribution from "../../distribution/images.mjs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -252,4 +253,19 @@ it("stages the exact vendored npm bytes independently of the rest of the OpenCla
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
+});
+
+describe("public image distribution", () => {
+  it("exposes every Cloud service without adding an implicit product overlay", () => {
+    expect(distribution.IMAGE_REGISTRY).toBe("ghcr.io/octogee-ai/octogee-cloud");
+    expect(distribution.SOURCE_REPOSITORY).toBe("https://github.com/octogee-ai/octogee-cloud");
+    expect(distribution.PUBLISHED_PLATFORMS).toContain("linux/amd64");
+    for (const image of Object.keys(distribution.IMAGE_BUILDS)) {
+      expect(distribution.PLATFORM_IMAGES).toContain(image);
+      const plan = distribution.imagePlan(image, { repository, sha, nodeBase: base });
+      expect(plan.contexts).toEqual(distribution.nodeBaseContext(repository, base));
+      expect(plan.labels["org.opencontainers.image.revision"]).toBe(sha);
+      expect(plan.tag).toBe(repository + "/" + image + ":" + sha.slice(0, 7));
+    }
+  });
 });

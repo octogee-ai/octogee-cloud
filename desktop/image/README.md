@@ -393,7 +393,7 @@ preloaded images, without the UI or the stop and start.
 ## Automation
 
 No workflow in this repository builds, tests or publishes the VM image; an
-operator runs `build.sh` and `test.sh`. `scripts/lib/desktop-image.mjs` validates the
+operator runs `build.sh` and `test.sh`. [`distribution/desktop-image.mjs`](../../distribution/desktop-image.md) validates the
 record of an accepted image (project, image name, numeric image ID, source
 SHA, input fingerprint and acceptance level) and checks that the live image
 still matches it.
