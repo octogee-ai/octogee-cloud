@@ -114,10 +114,11 @@ import {
   refuseUnansweredAdminDryRun,
   respondToAdminDryRun,
 } from "./admin-dry-run.js";
+import { addRetainedReleaseRoutes } from "./admin-fleet-router/retained-release.js";
 import { addAdminComputerRoutes } from "./admin-vm-router.js";
 import { addAdminUserRoutes, type UserAccounts, type UserSignInHosts } from "./admin-user-router.js";
 import { addAdminSharedPoolRoutes, type AdminSharedPoolRouterDeps } from "./admin-shared-pool-router.js";
-import { type InstalledSharedReleaseReader, type GatewayKubernetesReader } from "./fleet-state-sections.js";
+import { readFleetStateSections, type InstalledSharedReleaseReader, type GatewayKubernetesReader } from "./fleet-state-sections.js";
 import { addAdminPlacementOwnerRoutes } from "./admin-placement-owner-router.js";
 import { addAdminPlacementRoutes, type AdminPlacementCapabilities } from "./admin-placement-router.js";
 import { addAdminPlacementSharedRoutes, type AdminPlacementSharedCapabilities } from "./admin-placement-shared-router.js";
@@ -4525,6 +4526,7 @@ export function addAdminFleetRoutes(
 
   router.use(admitAdminDryRunMarker);
 
+  addRetainedReleaseRoutes(router, deps, runAdminFleetMutation);
   addAdminComputerRoutes(router, { store, replacementEnabled: deps.computerReplacementEnabled, releaseEnvironment: deps.releaseEnvironment, journal: runAdminFleetMutation });
   addAdminUserRoutes(router, { store, accounts: deps.userAccounts, signIn: deps.userSignIn, journal: runAdminFleetMutation });
   addAdminSharedPoolRoutes(router, {
@@ -5761,8 +5763,22 @@ router.get(
 
 router.get(
     "/release-status",
-    async (_req: Request, res: Response, next: NextFunction) => {
+    async (req: Request, res: Response, next: NextFunction) => {
       try {
+        if (req.query.targetSourceSha !== undefined) {
+          const resolved = await resolveImmutableGatewayRelease(deps, req.query.targetSourceSha);
+          if ("error" in resolved) {
+            res.status(resolved.error.status).json(resolved.error.body);
+            return;
+          }
+          const { gatewayReleaseAssessment } = await readFleetStateSections(store, {
+            sections: ["releases"], operationStatuses: [], target: resolved.ok,
+            readInstalledSharedRelease: deps.readInstalledSharedRelease, now: Date.now(),
+            projectUser: () => ({ provisioning: {}, openclaw: {} }),
+          });
+          res.set("Cache-Control", "no-store").json({ gatewayReleaseAssessment });
+          return;
+        }
         const snapshot = await readReleaseStatus(store);
         res.json({ summary: summarizeReleaseStatus(snapshot), ...snapshot });
       } catch (e) {

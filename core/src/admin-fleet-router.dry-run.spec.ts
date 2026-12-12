@@ -502,6 +502,24 @@ describe("every changing route", () => {
     },
     "POST /gateways/:id/vm/replace": { method: "post", path: "/gateways/iso-ada/vm/replace", body: {} },
     "POST /users": { method: "post", path: "/users", body: { name: "lin", email: "lin@example.com" } },
+    "POST /users/:uid/activation-lease/return": {
+      method: "post", path: "/users/uid-ada/activation-lease/return", body: { leaseId: "lease", generation: 1 },
+      seed: () => ({
+        ...FLEET,
+        "gateways/iso-ada": {
+          ...FLEET["gateways/iso-ada"], gatewayClass: "isolated", ownerUid: "uid-ada", builderSlug: "ada",
+          allocation: { kind: "disposable-builder", claimedByUid: "uid-ada", schemaVersion: 1, leaseId: "lease", generation: 1 },
+        },
+        "users/uid-ada": { username: "ada", provisioning: { status: "complete", openclaw: {
+          slug: "ada", gatewayId: "iso-ada", status: "complete",
+          activationLease: { status: "active", targetGatewayId: "iso-ada", leaseId: "lease", generation: 1 },
+        } } },
+        "gateways/iso-ada/assignments/uid-ada": {
+          uid: "uid-ada", slug: "ada", gatewayId: "iso-ada", source: "onboarding", state: "serving", epoch: 7,
+          createdAt: 1, updatedAt: 1, updatedByOperationId: null,
+        },
+      }),
+    },
     "POST /users/:uid/one-time-passwords": { method: "post", path: "/users/uid-ada/one-time-passwords" },
     "POST /users/:uid/delete": { method: "post", path: "/users/uid-ada/delete", body: { eraseNow: false } },
     "POST /users/:uid/first-placement": {

@@ -1046,18 +1046,36 @@ function sharedDeploymentImagesMatch(
   });
 }
 
-async function verifyInstalledSharedSoftware(
-  deps: HelmSubprocessRunnerDeps, namespace: string, instance: HelmInstancesMap[string], manifest: string,
-): Promise<boolean | undefined> {
-  const name = `octogee-gateway-${instance.gatewayId}`;
+// The informer reuses a decoded release's config until its Secret changes.
+// Cache only the rendered documents. Always read the live Deployment again.
+const renderedDeployments = new WeakMap<PerReleaseValues, { manifest: string; deployments: SharedDeploymentEvidence[] }>();
+
+function manifestDeployments(config: PerReleaseValues, manifest: string) {
+  const previous = renderedDeployments.get(config);
+  if (previous?.manifest === manifest) return previous.deployments;
   const deploymentDocuments = parseAllDocuments(manifest).filter(({ contents }) =>
     isMap(contents) && contents.items.some(({ key, value }) =>
       isScalar(key) && key.value === "kind" && isScalar(value) && value.value === "Deployment"));
-  if (deploymentDocuments.some((doc) => doc.errors.length > 0)) return false;
+  if (deploymentDocuments.some((doc) => doc.errors.length > 0)) return [];
   const deployments = deploymentDocuments
     .map((doc) => doc.toJSON() as SharedDeploymentEvidence | null)
-    .filter((doc): doc is SharedDeploymentEvidence => doc != null && sharedDeploymentIdentity(doc, name, namespace));
+    .filter((doc): doc is SharedDeploymentEvidence => doc != null);
+  renderedDeployments.set(config, { manifest, deployments });
+  return deployments;
+}
+
+async function verifyInstalledSharedSoftware(
+  deps: HelmSubprocessRunnerDeps, namespace: string, instance: HelmInstancesMap[string],
+  rendered: readonly SharedDeploymentEvidence[], cache: FleetK8sInformerCache | null,
+): Promise<boolean | undefined> {
+  const name = `octogee-gateway-${instance.gatewayId}`;
+  const deployments = rendered.filter(doc => sharedDeploymentIdentity(doc, name, namespace));
   if (deployments.length !== 1 || !sharedDeploymentImagesMatch(deployments[0]!, instance)) return false;
+  if (cache) {
+    const live = cache.listGatewayDeployments(releaseNameForGateway(instance.gatewayId))
+      .filter(item => item.metadata.name === name && item.metadata.namespace === namespace && !item.metadata.deletionTimestamp);
+    return live.length === 1 && sharedDeploymentImagesMatch(live[0]!, instance);
+  }
   if (!deps.runKubectl) return undefined;
   const result = await deps.runKubectl(["-n", namespace, "get", `deployment/${name}`, "--ignore-not-found", "-o", "json"], { timeoutMs: 10_000 });
   if (result.code !== 0) throw new Error(`Unable to observe deployed Shared workload ${name}: kubectl exited ${result.code}`);
@@ -1065,27 +1083,32 @@ async function verifyInstalledSharedSoftware(
   return observed !== null && sharedDeploymentIdentity(observed, name, namespace) && sharedDeploymentImagesMatch(observed, instance);
 }
 
+function cachedReleaseObservation(cache: FleetK8sInformerCache, release: string) {
+  const cached = cache.getHelmRelease(release);
+  if (!cached) return null;
+  return {
+    config: cached.config as PerReleaseValues,
+    deployedRevision: deployedHelmRevision(cached.status, cached.version),
+    manifest: cached.manifest,
+  };
+}
+
 function sharedInspectionCommands(deps: HelmSubprocessRunnerDeps, upgradeTimeout: string): Pick<HelmRunner, "readSharedInstallation" | "matchesDeployedManifest"> {
   return {
     async readSharedInstallation({ namespace, gatewayId, verifySoftware }) {
       const release = releaseNameForGateway(gatewayId);
       const cache = syncedK8sCache(deps, namespace);
-      if (cache) {
-        const cached = cache.getHelmRelease(release);
-        const deployedRevision = cached ? deployedHelmRevision(cached.status, cached.version) : null;
-        if (!cached || !deployedRevision || !cached.manifest) return null;
-        const instance = instanceFromValues(cached.config as PerReleaseValues, release, deployedRevision, deps.log);
-        if (!instance?.sharedRuntimeIntent) return null;
-        return { instance, manifestDigest: createHash("sha256").update(cached.manifest).digest("hex") };
-      }
-      const observed = await getReleaseObservation(deps, namespace, release, 10_000);
+      const observed = cache ? cachedReleaseObservation(cache, release) : await getReleaseObservation(deps, namespace, release, 10_000);
       if (!observed?.deployedRevision || !observed.config || !observed.manifest) return null;
       const instance = instanceFromValues(observed.config, release, observed.deployedRevision, deps.log);
       if (!instance?.sharedRuntimeIntent) return null;
       return {
         instance,
         manifestDigest: createHash("sha256").update(observed.manifest).digest("hex"),
-        ...(verifySoftware ? { softwareMatches: await verifyInstalledSharedSoftware(deps, namespace, instance, observed.manifest) } : {}),
+        ...(verifySoftware ? {
+          softwareMatches: await verifyInstalledSharedSoftware(deps, namespace, instance,
+            manifestDeployments(observed.config, observed.manifest), cache),
+        } : {}),
       };
     },
 
