@@ -50,3 +50,13 @@ import repository dependency checks from `testing/repository.ts` and fake
 secret provisioning fixtures from `testing/secrets.ts`. Use `testing/loopback.ts`
 only as a test setup file. It binds wildcard test listeners to loopback.
 These helpers are source-only. They never belong in deployed services.
+
+## Shared checkout inputs
+
+The repository root exports its ESLint configuration from
+[`eslint.config.mjs`](../../eslint.config.mjs). A downstream checkout may
+extend it using the same lint toolchain. Test suites may read the
+[conversation fixtures](../../tests/fixtures/agent-conversation) and
+[coding tools list](../../tests/fixtures/openclaw-coding-tools.json) as JSON.
+Keep these development inputs pinned alongside the tools. They are excluded
+from the published runtime libraries.
