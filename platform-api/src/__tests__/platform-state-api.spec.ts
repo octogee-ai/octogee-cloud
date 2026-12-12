@@ -1,3 +1,4 @@
+import { platformApiV1 } from "@octogee/shared/server/platform-api-v1";
 import express from "express";
 import { describe, expect, it } from "vitest";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
@@ -9,7 +10,7 @@ import {
   type Stored,
   type UserAccountRecord,
 } from "@octogee/core/platform-state";
-import { dispatch } from "./in-process-http.js";
+import { dispatch } from "./platform-api-contract.js";
 import type { BoundTenant, PlatformActor } from "../lib/sa-to-tenant.js";
 import { createPlatformStateApiRoutes } from "../routes/internal/platform-state-api.js";
 
@@ -60,6 +61,28 @@ function appWith(store: PlatformStateRepositories, boundTenant?: BoundTenant) {
 const PRODUCT_API: BoundTenant = { kind: "platform", actor: "product-api" };
 
 describe("/internal/platform state API", () => {
+  it("binds the versioned client operations to the mounted Express routes", () => {
+    const router = createPlatformStateApiRoutes({ store: buildFixtureStore({}) });
+    const canonical = (method: string, path: string) =>
+      method.toUpperCase() + " " + path.replace("\\:", ":").replace(/\/:[^/]+/g, "/:param");
+    const mounted = router.stack.flatMap(({ route }) => route
+      ? Object.keys(route.methods).map(method => canonical(method, "/internal/platform" + route.path))
+      : []);
+    const operations = Object.values(platformApiV1)
+      .filter(route => route.path.startsWith("/internal/platform/"))
+      .map(({ method, path }) => canonical(method, path));
+    // Legacy spellings, binary downloads and VM approvals outside the product client.
+    const other = [
+      "GET /config/platform/:key", "PUT /config/platform/:key", "GET /config/sizing-profiles/:key",
+      "POST /users/batch-get", "GET /workspaces/:slug/projects/:pid/archive",
+      "POST /approvals/verify-vm-reviewer", "POST /approvals/vm", "DELETE /mattermost/channels/:channelId/members",
+    ].map(entry => {
+      const [method, path] = entry.split(" ");
+      return canonical(method, "/internal/platform" + path);
+    });
+    expect(mounted.sort()).toEqual([...operations, ...other].sort());
+  });
+
   it("returns 403 for unbound callers, cattle gateways, and non-product-api platform actors", async () => {
     const store = buildFixtureStore({
       "users/u-alice": {
@@ -445,7 +468,7 @@ describe("/internal/platform state API", () => {
     });
     const getSizingProfile = async (key: string) => {
       if (key === "standard") {
-        return { sizingKey: "standard", cpu: "2", memory: "4Gi" } as never;
+        return { isolation: "shared" };
       }
       throw new MissingRecordError("sizing-profile", key);
     };
@@ -527,7 +550,7 @@ describe("/internal/platform state API", () => {
       path: "/internal/platform/config/sizing-profiles/standard",
     });
     expect(sizing.status).toBe(200);
-    expect(sizing.body).toEqual({ sizingKey: "standard", cpu: "2", memory: "4Gi" });
+    expect(sizing.body).toEqual({ isolation: "shared" });
 
     const sizingMissing = await dispatch(app, {
       method: "GET",

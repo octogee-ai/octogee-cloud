@@ -53,15 +53,16 @@ installs the tested Fleet CLI with Go.
 ```bash
 git clone https://github.com/octogee-ai/octogee-cloud.git
 cd octogee-cloud
-go install github.com/octogee-ai/octogee-fleet@v0.2.0
-export PATH="$(go env GOPATH)/bin:$PATH"
 
 git fetch origin main
 sha=$(gh run list -R octogee-ai/octogee-cloud --workflow=kind-smoke.yml \
   --event=workflow_run --status=success --limit=1 --json displayTitle \
   --jq '.[0].displayTitle | ltrimstr("Kind smoke at ")')
 if [ -n "$sha" ] && git cat-file -e "$sha:docs/examples/pod-m.json" 2>/dev/null; then
-  git checkout "$sha"
+  git checkout "$sha" && (
+    fleet_commit=$(sed -n 's/^  OCTOGEE_FLEET_COMMIT: //p' .github/workflows/kind-smoke.yml)
+    go install "github.com/octogee-ai/octogee-fleet@${fleet_commit:?Missing Fleet pin}"
+  ) && export PATH="$(go env GOPATH)/bin:$PATH"
 else
   printf '%s\n' 'Wait for the Medium walkthrough build to pass Kind smoke before installing.'
 fi

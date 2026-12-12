@@ -5,12 +5,10 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { IMAGE_BUILDS, NODE_BASE_DOCKERFILE, NODE_BASE_IMAGE, PLATFORM_CONTEXT, dockerfileUsesNodeBase, imagePlan } from "./image-build.mjs";
+import { PLATFORM_IMAGES, PLATFORMS, PUBLISHED_PLATFORMS, SOURCE_REPOSITORY } from "../distribution/images.mjs";
 import { gatewayBakePlan } from "./gateway-bake.mjs";
 
-export const PLATFORM_IMAGES = ["glm-controller", "octogee-api", "llm-broker", "gateway-edge", "octogee-gateway", "octogee-gateway-builder", "vm-bridge", "provisioning-service", "npm-cache-proxy", "gateway-router", "mattermost-callback-router"];
-export const PLATFORMS = ["linux/amd64", "linux/arm64"];
-export const PUBLISHED_PLATFORMS = ["linux/amd64"];
-export const SOURCE_REPOSITORY = "https://github.com/octogee-ai/octogee-cloud";
+export { PLATFORM_IMAGES, PLATFORMS, PUBLISHED_PLATFORMS, SOURCE_REPOSITORY } from "../distribution/images.mjs";
 export const CACHE_PREFIX = "octogee-cloud";
 
 const VM_BRIDGE = { dockerfile: "vm-bridge/Dockerfile", args: {} };

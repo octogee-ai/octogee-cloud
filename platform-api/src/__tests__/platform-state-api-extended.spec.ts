@@ -17,7 +17,7 @@ import { platformStateUserProfileAppearance } from "../lib/openclaw-profile-appe
 import { DeliveryIntentReplacedError } from "../lib/project-agent-delivery-intents.js";
 import { platformStatePublicCanvasFile } from "../routes/connector-token-broker.js";
 import { platformStateSessionChannelPurpose } from "../routes/openclaw-runtime-broker.js";
-import { dispatch } from "./in-process-http.js";
+import { dispatch } from "./platform-api-contract.js";
 import type { BoundTenant } from "../lib/sa-to-tenant.js";
 import {
   createPlatformStateApiRoutes,
@@ -53,7 +53,10 @@ describe("/internal/platform extended API", () => {
       "users/u-alice": { username: "alice", provisioning: { openclaw: { slug: "alice" } } },
       "users/u-bob": { username: "bob", provisioning: { openclaw: { slug: "bob" } } },
     });
-    const result = { repos: [{ owner: "alice", repo: "private" }], truncated: false };
+    const result = { repos: [{
+      owner: "alice", repo: "private", fullName: "alice/private", private: true, description: null,
+      updatedAt: "2026-01-01T00:00:00Z", defaultBranch: "main", sizeKiB: 0,
+    }], truncated: false };
     const listGithubReposForOwner = vi.fn().mockResolvedValueOnce(result).mockResolvedValueOnce(null);
     const deps = { store, listGithubReposForOwner };
     const req = { method: "GET", path: "/internal/platform/users/u-alice/github-repos" } as const;
@@ -205,6 +208,36 @@ describe("/internal/platform extended API", () => {
     expect(mmForbiddenRes.status).toBe(403);
   });
 
+  it("rejects invalid activation requests before refreshing or replacing a lease", async () => {
+    const store = createDocumentFixtureStore({ "users/u-alice": { username: "alice" } });
+    const active = { leaseId: "lease-1", generation: 7, status: "active" as const, lastActiveAt: 100 };
+    await store.users.records.setActivationLease("u-alice", active, { leaseId: null, generation: null });
+    const app = appWith({ store, now: () => 9000 });
+    const req = { method: "POST", path: "/internal/platform/users/u-alice/activation-lease" };
+    const forbidden = appWith({ store }, { kind: "platform", actor: "fleet-controller" });
+    expect(await dispatch(forbidden, { ...req, body: {} })).toMatchObject({
+      status: 403, body: { code: "product-api-only" },
+    });
+    for (const body of [
+      [], { status: null }, { leaseId: " " }, { generation: 0 }, { generation: 2 ** 31 },
+      { expectedGeneration: 1.5 }, { expectedLeaseId: false }, { expectedStatuses: "active" }, { expectedStatuses: [] },
+      { status: "returning", expectedStatuses: ["active", "unknown"] },
+      { sizingTier: "m" }, { lastActiveAt: "now" }, { sourceAssignmentEpoch: 1.5 }, { metadata: [] },
+    ]) {
+      expect(await dispatch(app, { ...req, body }), JSON.stringify(body)).toMatchObject({
+        status: 400, body: { error: "invalid_activation_lease" },
+      });
+    }
+    for (const body of [{ expectedGeneration: 6 }, { expectedLeaseId: null }, { expectedStatuses: ["requested"] }]) {
+      expect(await dispatch(app, { ...req, body })).toMatchObject({
+        status: 409, body: { error: "fence_mismatch" },
+      });
+    }
+    expect((await store.users.records.get("u-alice"))?.activationLease).toEqual(active);
+    expect(await dispatch(app, { ...req, body: { expectedGeneration: 7, expectedStatuses: ["active"] } }))
+      .toMatchObject({ status: 200, body: { uid: "u-alice", lease: { ...active, lastActiveAt: 9000 } } });
+  });
+
   it("keeps the stored lease when a transition names its current generation, and starts a later generation fresh", async () => {
     const store = createDocumentFixtureStore({
       "users/u-alice": { username: "alice", provisioning: { openclaw: { slug: "alice" } } },
@@ -226,7 +259,10 @@ describe("/internal/platform extended API", () => {
       },
     });
 
-    expect(returning.status).toBe(200);
+    expect(returning).toMatchObject({
+      status: 200,
+      body: { uid: "u-alice", lease: { leaseId: "lease-1", generation: 7, status: "returning" } },
+    });
     expect((await store.users.records.get("u-alice"))?.activationLease).toMatchObject({
       ...active, status: "returning", reason: "admin-return", metadata: { returnRequestedBy: "admin-1" }, lastActiveAt: 9000,
     });
@@ -631,6 +667,7 @@ describe("/internal/platform extended API", () => {
     const issueStub = {
       number: 1,
       title: "First task",
+      assignees: [], closedAt: null, url: "https://git.example.test/alice/demo/issues/1",
       body: "Details",
       state: "open" as const,
       labels: ["status:todo"],

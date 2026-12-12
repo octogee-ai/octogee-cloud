@@ -147,12 +147,12 @@ secrets and the image digests. Set `OCTOGEE_GKE_STATE` to keep it elsewhere.
 Install the command line:
 
 ```bash
-go install "github.com/octogee-ai/octogee-fleet@$(sed -n 's/^  OCTOGEE_FLEET_VERSION: //p' .github/workflows/kind-smoke.yml)"
+fleet_commit=$(sed -n 's/^  OCTOGEE_FLEET_COMMIT: //p' .github/workflows/kind-smoke.yml)
+go install "github.com/octogee-ai/octogee-fleet@${fleet_commit:?Missing Fleet pin}"
 ```
 
-Run it from your checkout. It installs the octogee-fleet release that the kind
-smokes tested that commit with, `OCTOGEE_FLEET_VERSION` in
-`.github/workflows/kind-smoke.yml`, which a release's notes also name.
+Run this from the selected Cloud checkout. It installs the exact Fleet
+commit used by that checkout’s kind smoke tests.
 
 `up` ends by printing the variables to set in every terminal you use for the
 cluster, and the port-forward the command line needs. With the default

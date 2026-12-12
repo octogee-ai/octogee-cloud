@@ -19,7 +19,7 @@ or a cloud API belongs in `@octogee/core`.
 | Directory | What it holds |
 | --- | --- |
 | `types/` | One module per subject, for example `types/fleet-controller.ts`, `types/gateway-releases.ts`, `types/sizing.ts`, `types/model-catalog.ts` and `types/feature-flags.ts`. `types/index.ts` is the package root. |
-| `server/` | Three helpers for services: `service-logger` (structured logs with `pino`), `repeat-squelch` and `user-claim` |
+| `server/` | Service helpers including `service-logger`, `repeat-squelch`, `user-claim` and the private product API protocol |
 
 The `exports` map in `package.json` lists every public module, imported as
 `@octogee/shared/types/<module>` or `@octogee/shared/server/<module>`.
@@ -44,6 +44,18 @@ TypeScript Project References (`pnpm run build:libs` compiles `dist/`). Code
 imports it by package name. The `scripts/` and `tests/` packages also map an
 `@shared/*` alias to this directory's source in their TypeScript and Vitest
 configuration.
+
+## Versioned wire contracts
+
+Import fleet snapshot types from `@octogee/shared/types/fleet-api-v1`.
+For private product service calls, use `platformRequest("getUser", { uid })`
+from `@octogee/shared/server/platform-api-v1` to choose the target, method
+and encoded path. Send the request with the service’s own credentials and
+check successful JSON with `isPlatformResponse("getUser", value)` before
+reading it. Access still requires the authorized service identity. The
+`v1` suffix versions the contract independently of the package release.
+Allow extra response fields within v1. Introduce a new module version for
+incompatible changes and keep v1 available during consumer migration.
 
 ## Build and test
 

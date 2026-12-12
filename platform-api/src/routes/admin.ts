@@ -19,7 +19,7 @@ import {
 import type { UserAccountReader } from "@octogee/core/user-account";
 import { platformStateUserAccountReader } from "@octogee/core/platform-state-user-accounts";
 import { userDeletionDeps, type AuthUserSuspension } from "../lib/user-deletion-deps.js";
-import { platformStateStore } from "@octogee/core/identity/platform-state-store";
+import { platformStateStore, verifiedIdentityDeploymentTarget } from "@octogee/core/identity/platform-state-store";
 import { MODEL_CATALOG } from "@octogee/shared/types/model-catalog";
 import { modelRefForCatalogEntry } from "@octogee/shared/types/agent-models";
 import {
@@ -143,6 +143,21 @@ export function createAdminRoutes(product: AdminProductHooks = {}): Router {
     next();
   });
   router.use(authenticationFailureLimit, requireAdmin, authenticatedRequestLimit(300));
+
+  router.get("/identity", async (req, res) => {
+    res.set("Cache-Control", "private, no-store");
+    if (req.isAdmin !== true || !req.uid) {
+      res.status(403).json({ error: "Admin access required" });
+      return;
+    }
+    try {
+      const deploymentTargetId = await verifiedIdentityDeploymentTarget();
+      res.json({ uid: req.uid, role: "admin", deploymentTargetId });
+    } catch (error) {
+      logger.error("Admin identity deployment verification failed", { message: String(error) });
+      res.status(503).json({ error: "Admin deployment verification unavailable" });
+    }
+  });
 
   const accounts = product.accounts ?? platformStateUserAccountReader(platformStateStore);
   addAdminUserDirectoryRoutes(router, {

@@ -1,0 +1,62 @@
+# Tools for a pinned Cloud checkout
+
+These are supported entry points for products building or testing a Cloud
+installation from source. Pin the checkout and use the same revision for the
+whole build. Applications that only need runtime libraries or Helm charts
+can use the [standalone release examples](../../docs/product-integrations.md).
+
+## Before installation
+
+[Container image metadata](images.md) and [desktop image validation](desktop-image.md)
+use Node built-ins. `control-plane.mjs` reads a Terraform variable with
+`controlPlaneDefault(name, root)` from the caller's control-plane configuration.
+
+## Deployment
+
+Build `@octogee/core` and its dependencies first. Set `OCTOGEE_DEPLOYMENT_TARGETS`
+to the absolute path of your installation registry. From this checkout, try
+the following with an environment or target defined in the registry.
+
+```bash
+node scripts/distribution/deployment-target.mjs --check
+node scripts/distribution/deployment-target.mjs --environment=test --reject-candidate-target --format=json
+node scripts/distribution/deployment-target.mjs --helm --target=test-central
+```
+
+The default resolver output is one `key=value` per line. Use the candidate
+guard in build or release automation. The Helm renderer requires a hosted
+target. For programmatic use, import `@octogee/core/resolve-deployment-target`
+or `@octogee/core/render-deployment-target-helm-values`.
+
+In Bash, source `scripts/distribution/deployment.sh`. Use `octogee_load_deployment_target`
+to populate the target variables, or `octogee_deployment_target_field` to
+read one field. The file also provides `read_env_file_value`,
+`github_oauth_env_file_for_target` and `github_oauth_verify_redirect`.
+`octogee_deployment_command` forwards arguments to a named installer command.
+Supported names are `package-umbrella-chart`, `verify-secrets`, `verify-env`,
+`teardown-env`, `setup-cloud-sql`, `setup-secrets`, `setup-mattermost`, `setup-gitea` and
+`reconcile-pvc-snapshot-schedules`. Teardown, setup, reconciliation and repair flags
+can change live resources. Use the [installation guide](../../docs/gke.md)
+and the selected command's help before running them.
+
+For an existing installation that predates separate product release manifests,
+run `tsx scripts/distribution/render-release-helm-values.ts <40-character-source-sha>`
+with registry read access. This produces the legacy Helm values on stdout.
+
+## Integration tests
+
+With the scripts workspace dependencies installed, Vitest consumers can
+import repository dependency checks from `testing/repository.ts` and fake
+secret provisioning fixtures from `testing/secrets.ts`. Use `testing/loopback.ts`
+only as a test setup file. It binds wildcard test listeners to loopback.
+These helpers are source-only. They never belong in deployed services.
+
+## Shared checkout inputs
+
+The repository root exports its ESLint configuration from
+[`eslint.config.mjs`](../../eslint.config.mjs). A downstream checkout may
+extend it using the same lint toolchain. Test suites may read the
+[conversation fixtures](../../tests/fixtures/agent-conversation) and
+[coding tools list](../../tests/fixtures/openclaw-coding-tools.json) as JSON.
+Keep these development inputs pinned alongside the tools. They are excluded
+from the published runtime libraries.

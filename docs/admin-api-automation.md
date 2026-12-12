@@ -10,6 +10,11 @@ requests/minute per authenticated operator).
 The [`octogee-fleet` Admin API contract](https://github.com/octogee-ai/octogee-fleet/blob/main/docs/admin-api.md)
 covers identity, errors, `Idempotency-Key` and `dryRun`, which apply here too.
 
+Products using the platform API with an application user's bearer token can
+[verify the signed-in administrator and deployment](admin-identity.md)
+before sending a command. That endpoint belongs to the platform API. The
+fleet controller has its own operator authentication as described above.
+
 Every route below that changes state writes an operations-journal audit under
 the caller's identity. A route that finds its precondition no longer holds
 writes nothing else and answers `409` with `"code": "precondition-failed"`.
@@ -31,24 +36,22 @@ the routes below act only on those.
 
 ## `GET /fleet/state`
 
-One consistent read of the fleet:
+The [fleet state JSON Schema](contracts/fleet-state.schema.json) defines the
+response envelope and the fields needed to identify each record. Its `examples`
+array contains a full snapshot and a filtered operation read. Use the schema
+from the same Cloud revision as your deployment. The handler tests exercise
+the schema with each selector and a target-bound release assessment.
 
-```json
-{
-  "generatedAt": 1794268800000,
-  "fleetControllerStartedAt": 1794268000000,
-  "platformArtifactHash": "<hash of the platform gateway build>",
-  "config": { "sharedGatewayAutoscaling": {}, "sizingProfiles": {}, "disposableGatewayIdleMs": null },
-  "sharedPoolAutomation": { "actionSequence": 4, "lastActionAt": 1794268800000, "replacements": [] },
-  "users": [],
-  "gateways": [],
-  "latestReleasePayloadHashes": { "shared-a": "<hash>" },
-  "platformCurrentSharedGatewayIds": ["shared-a"],
-  "assignments": [],
-  "runtimes": [],
-  "operations": []
-}
-```
+A full read returns one consistent snapshot. Additional fields may appear.
+For a filtered read, compare the returned `sections` with the set you asked
+for. Check operation statuses and any requested target SHA before acting on a
+snapshot. The response schema alone cannot verify what you requested.
+
+An invalid selector or malformed SHA returns HTTP 400 with the error shape in
+`#/$defs/error`. A target lookup can also return 404 for a missing manifest,
+409 for a mismatched manifest or 503 if the release authority is unavailable.
+Treat these as failed reads. An empty fleet is a successful read with empty
+collections.
 
 `config.sharedGatewayAutoscaling` is `null` when the stored dial is malformed.
 `operations` holds the operations in the statuses named by
@@ -60,7 +63,7 @@ For a build-tag change, verification requires matching immutable gateway and edg
 images, OpenClaw source, installed intent, override bytes and the complete rendered
 manifest at the deployed Helm revision. Without that proof, rollout follows the normal
 replacement path. The durable release hashes retain their original values.
-Each user carries only `uid`, `slug`, `admitted`,
+Each user includes `uid`, `slug`, `admitted`,
 `accountLifecycle`, `provisioning.status`, `gateway.gatewayId`,
 `openclaw.managedBy` and its restore and source-transfer fences.
 
@@ -69,7 +72,7 @@ Each user carries only `uid`, `slug`, `admitted`,
 `?sections=` names the sections to answer, comma-separated, from `config`,
 `sharedPoolAutomation`, `users`, `gateways`, `releases`, `assignments`,
 `runtimes`, `operations`, `migrations` and `placementAutomation`. Without it the answer is the one
-above, unchanged. With it the answer always carries `generatedAt`,
+described above. With it the answer always carries `generatedAt`,
 `fleetControllerStartedAt` and `sections` (the selection in the order listed
 here), then each selected section, all from one read-only transaction that
 reads only the records those sections need. An unknown or empty name, or a
@@ -82,9 +85,10 @@ repeated `sections` parameter, answers `400`.
   "sections": ["users", "gateways", "releases", "migrations"],
   "users": [],
   "gateways": [],
-  "platformArtifactHash": "<hash>",
-  "latestReleasePayloadHashes": { "shared-a": "<hash>" },
-  "platformCurrentSharedGatewayIds": ["shared-a"],
+  "platformArtifactHash": null,
+  "latestReleasePayloadHashes": {},
+  "platformCurrentSharedGatewayIds": [],
+  "gatewayReleases": {},
   "migrations": []
 }
 ```
@@ -121,8 +125,12 @@ repeated `sections` parameter, answers `400`.
   runtime, no observation, a malformed one or one stamped in the future is
   `unknown` with `ageMs` and `kubernetesObservedAt` `null`. The reading is never
   inferred from anything else.
-- `releases` includes the three release fields described above. Without a platform
-  artifact, `platformCurrentSharedGatewayIds` is empty.
+- `releases` returns `platformArtifactHash`, `latestReleasePayloadHashes`,
+  `platformCurrentSharedGatewayIds` and `gatewayReleases`. The last is keyed by
+  nonretired gateway ID and contains the latest and live release numbers and
+  verified payload hashes. An absent `installedPayloadHash` means no installation
+  reading was supplied. An explicit `null` means installation was unverified.
+  Without a platform artifact, `platformCurrentSharedGatewayIds` is empty.
   Add `&targetSourceSha=<full source SHA>` to a request selecting `releases`
   to include `gatewayReleaseAssessment`. The authenticated
   `GET /release-status?targetSourceSha=<full source SHA>` returns just this
@@ -1388,3 +1396,12 @@ The journal records the operator. A matching active, serving Builder owned by
 the customer receives a normal return request (202, or 200 if already requested).
 A stale lease or mismatched allocation returns 409. Wait for placement to move
 to Shared and the Builder to park before counting a successful return.
+
+`POST /users/:uid/activation-lease/return/retry` takes only
+`{"operationId":"builder-return-iso-ada-g1"}`. Use the current returning lease's
+`returnOperationId`. A stale lease, competing migration or ineligible failure
+returns 409. Cloud records the authenticated operator and returns 202 with
+`{"status":"return-retried","operationId":"builder-return-iso-ada-g1"}`
+when it accepts the request. A dry run checks the lease and operation without
+writing. If native source recovery is needed, the controller checks scheduler
+custody and target retirement on apply and can still refuse the request.

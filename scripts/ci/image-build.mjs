@@ -1,40 +1,20 @@
-import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { imagePlan as planSourceImage, PLATFORM_CONTEXT } from "../distribution/images.mjs";
 
-export const PLATFORM_CONTEXT = "platform";
+export {
+  IMAGE_BUILDS, NODE_BASE_DOCKERFILE, NODE_BASE_IMAGE, PLATFORM_CONTEXT,
+  ensureNodeBase, gatewayBaseRecipe, isolatedBaseRecipe, nodeBaseBuildArgs,
+  nodeBaseContext, nodeBaseRecipe, nodeBaseRef, nodeBaseTag,
+} from "../distribution/images.mjs";
+
 export const PRODUCT_ROOT = "product";
-export const NODE_BASE_IMAGE = "octogee-node-base";
-export const NODE_BASE_DOCKERFILE = "docker/octogee-node-base/Dockerfile";
-
-export const IMAGE_BUILDS = {
-  "glm-controller": { dockerfile: "platform/fleet-controller/Dockerfile", context: PLATFORM_CONTEXT },
-  "artifact-worker": { dockerfile: "artifact-worker/Dockerfile", context: "." },
-  "octogee-api": { dockerfile: "platform/platform-api/Dockerfile", context: PLATFORM_CONTEXT },
-  "llm-broker": { dockerfile: "platform/llm-broker/Dockerfile", context: PLATFORM_CONTEXT },
-  "octogee-ops-agent-runtime": { dockerfile: "ops-agent/Dockerfile", context: "." },
-  "product-controller": { dockerfile: "product/controller/Dockerfile", context: "." },
-  "provisioning-service": { dockerfile: "platform/provisioning-service/Dockerfile", context: PLATFORM_CONTEXT },
-  "npm-cache-proxy": { dockerfile: "platform/npm-cache-proxy/Dockerfile", context: PLATFORM_CONTEXT },
-  "gateway-router": { dockerfile: "platform/gateway-router/Dockerfile", context: PLATFORM_CONTEXT },
-  "mattermost-callback-router": { dockerfile: "platform/mattermost-callback-router/Dockerfile", context: PLATFORM_CONTEXT },
-};
-
 export const productContext = (cwd = process.cwd()) => (existsSync(join(cwd, PRODUCT_ROOT)) ? { product: PRODUCT_ROOT } : {});
 
-export function imagePlan(name, { repository, sha, builds = IMAGE_BUILDS, nodeBase = "" }, cwd = process.cwd()) {
-  if (!builds[name]) throw new Error(`Unknown image: ${name}`);
-  if (!/^[a-f0-9]{40}$/.test(sha)) throw new Error("A full source SHA is required");
-  if (!/^[a-z0-9.-]+\/[a-z0-9-]+\/[a-z0-9-]+$/.test(repository)) throw new Error("Invalid registry repository");
-  const { contexts, ...build } = builds[name];
-  const nodeContext = nodeBase && build.context === PLATFORM_CONTEXT ? nodeBaseContext(repository, nodeBase) : {};
-  return {
-    ...build, contexts: { ...contexts, ...nodeContext, ...(build.context === PLATFORM_CONTEXT ? productContext(cwd) : {}) },
-    name, repository, buildArgs: { BUILD_SHA: sha.slice(0, 7) },
-    tag: `${repository}/${name}:${sha.slice(0, 7)}`,
-    labels: { "org.opencontainers.image.revision": sha },
-    cache: `${repository}/cache/${name}:buildcache`,
-  };
+export function imagePlan(name, options, cwd = process.cwd()) {
+  const plan = planSourceImage(name, options);
+  if (plan.context === PLATFORM_CONTEXT) Object.assign(plan.contexts, productContext(cwd));
+  return plan;
 }
 
 export async function buildImage(plan, { run, exists }) {
@@ -78,61 +58,6 @@ export async function ensureImage(name, options, { exists, script, build, now = 
 export function buildSummary(rows) {
   const lines = rows.map(({ image, tag, result, seconds }) => `| ${image} | \`${tag}\` | ${result} | ${Math.floor(seconds / 60)}m ${seconds % 60}s |`);
   return ["### Main image build", "", "| Image | Tag | Result | Wall time |", "| --- | --- | --- | --- |", ...lines, ""].join("\n");
-}
-
-const copiedFiles = (dockerfile, context) => readFileSync(join(context, dockerfile), "utf8").split("\n")
-  .filter(line => line.startsWith("COPY ") && !/\s--from=/.test(line))
-  .flatMap(line => line.split(/\s+/).slice(1).filter(token => !token.startsWith("--")).slice(0, -1));
-
-const recipe = (dockerfile, context) => [...new Set([dockerfile, ...copiedFiles(dockerfile, context)])]
-  .filter(file => !(file.startsWith("gateway/openclaw-tarball/") && file.endsWith(".tgz")));
-
-export const gatewayBaseRecipe = (context = PLATFORM_CONTEXT) => [
-  ".dockerignore", "gateway/openclaw-tarball/extract-npm.sh", ...recipe("gateway/Dockerfile.base", context),
-];
-export const isolatedBaseRecipe = (context = PLATFORM_CONTEXT) => recipe("gateway/Dockerfile.isolated-base", context);
-export const nodeBaseRecipe = (context = PLATFORM_CONTEXT) => [
-  ".dockerignore", ...recipe(NODE_BASE_DOCKERFILE, context),
-];
-
-const sha256 = value => createHash("sha256").update(value).digest("hex");
-
-export function nodeBaseTag(context = PLATFORM_CONTEXT) {
-  const digest = sha256(
-    nodeBaseRecipe(context).sort().map(file => `${sha256(readFileSync(join(context, file)))}  ${file}\n`).join(""),
-  );
-  return `inputs-${digest}`;
-}
-
-export function nodeBaseRef(repository, tag) {
-  if (!/^[a-z0-9.-]+\/[a-z0-9-]+\/[a-z0-9-]+$/.test(repository)) throw new Error("Invalid registry repository");
-  if (!/^inputs-[a-f0-9]{64}$/.test(tag ?? "")) throw new Error("An immutable node base tag is required");
-  return `${repository}/${NODE_BASE_IMAGE}:${tag}`;
-}
-
-export function nodeBaseContext(repository, tag) {
-  return { [NODE_BASE_IMAGE]: `docker-image://${nodeBaseRef(repository, tag)}` };
-}
-
-export function nodeBaseBuildArgs(ref, context = PLATFORM_CONTEXT) {
-  return [
-    "buildx", "build", "--platform=linux/amd64", `--file=${join(context, NODE_BASE_DOCKERFILE)}`,
-    `--tag=${ref}`, "--provenance=false", "--sbom=false", "--push", context,
-  ];
-}
-
-export async function ensureNodeBase(
-  { repository, tag = nodeBaseTag(), context = PLATFORM_CONTEXT },
-  { exists, lock = (_key, task) => task(), run, now = Date.now },
-) {
-  const ref = nodeBaseRef(repository, tag);
-  if (await exists(ref)) return { image: NODE_BASE_IMAGE, tag, result: "found", seconds: 0 };
-  return lock(`node-base-${tag}`, async () => {
-    const started = now();
-    if (await exists(ref)) return { image: NODE_BASE_IMAGE, tag, result: "found", seconds: 0 };
-    await run("docker", nodeBaseBuildArgs(ref, context));
-    return { image: NODE_BASE_IMAGE, tag, result: "built", seconds: Math.round((now() - started) / 1000) };
-  });
 }
 
 export const dockerfileUsesNodeBase = dockerfilePath =>

@@ -1,3 +1,4 @@
+import type { RetiredIsolatedGateway } from "@octogee/shared/types/fleet-api-v1";
 import type { Request, Response, Router } from "express";
 import { projectGatewayDesiredRootForGateway } from "@octogee/shared/types/gateway-releases";
 import type { AdminFleetMutationRunner } from "./admin-fleet-router.js";
@@ -204,21 +205,7 @@ async function deleteRetiredRoot(deps: AdminPlacementRouterDeps, target: Retired
   return { gatewayId: target.gatewayId, deleted: true, preparationCleared };
 }
 
-export interface RetiredIsolatedGateway {
-  gatewayId: string;
-  ownerUid: string;
-  allocationGeneration: number;
-  retirementOperation: {
-    id: string;
-    kind: string;
-    status: string;
-    placementRetirement: boolean;
-    failedRetryably: boolean;
-  } | null;
-  unreleasedHandoffOperationId: string | null;
-  ownerGatewayId: string | null;
-  activationLeases: Array<{ uid: string; status: string }>;
-}
+export type { RetiredIsolatedGateway } from "@octogee/shared/types/fleet-api-v1";
 
 export async function readRetiredIsolatedGateways(
   deps: Pick<AdminPlacementRouterDeps, "store" | "retirementFailedRetryably" | "schedulerHandoffAwaitingRelease">,

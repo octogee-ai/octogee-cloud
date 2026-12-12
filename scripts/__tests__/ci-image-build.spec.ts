@@ -1,3 +1,4 @@
+import * as distribution from "../distribution/images.mjs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -65,17 +66,14 @@ describe("runner image builds", () => {
     mkdirSync(resolve(root, "product/core"), { recursive: true });
     expect(imagePlan("glm-controller", { repository, sha }, root).contexts).toEqual({ product: "product" });
     expect(imagePlan("octogee-api", { repository, sha }, root).contexts).toEqual({ product: "product" });
-    expect(imagePlan("artifact-worker", { repository, sha }, root).contexts).toEqual({});
-    expect(imagePlan("octogee-ops-agent-runtime", { repository, sha }, root).contexts).toEqual({});
   });
 
-  it.each([
-    ["artifact-worker", "artifact-worker/Dockerfile"],
-    ["product-controller", "product/controller/Dockerfile"],
-  ])("builds the product image %s from the repository root", (image, dockerfile) => {
-    const plan = imagePlan(image, { repository, sha });
-    expect(plan.dockerfile).toBe(dockerfile);
-    expect(plan.context).toBe(".");
+  it("only defines images built from the Cloud context", () => {
+    for (const image of Object.keys(IMAGE_BUILDS)) {
+      const plan = imagePlan(image, { repository, sha });
+      expect(plan.context).toBe(PLATFORM_CONTEXT);
+      expect(existsSync(resolve(repoRoot, relative(PLATFORM_CONTEXT, plan.dockerfile)))).toBe(true);
+    }
   });
 
   it("leaves the gateway family to the gateway bake", () => {
@@ -255,4 +253,31 @@ it("stages the exact vendored npm bytes independently of the rest of the OpenCla
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
+});
+
+describe("public image distribution", () => {
+  it("exposes every Cloud service without adding an implicit product overlay", () => {
+    expect(distribution.IMAGE_REGISTRY).toBe("ghcr.io/octogee-ai/octogee-cloud");
+    expect(distribution.SOURCE_REPOSITORY).toBe("https://github.com/octogee-ai/octogee-cloud");
+    expect(distribution.PUBLISHED_PLATFORMS).toContain("linux/amd64");
+    for (const image of Object.keys(distribution.IMAGE_BUILDS)) {
+      expect(distribution.PLATFORM_IMAGES).toContain(image);
+      const plan = distribution.imagePlan(image, { repository, sha, nodeBase: base });
+      expect(plan.contexts).toEqual(distribution.nodeBaseContext(repository, base));
+      expect(plan.labels["org.opencontainers.image.revision"]).toBe(sha);
+      expect(plan.tag).toBe(repository + "/" + image + ":" + sha.slice(0, 7));
+    }
+  });
+});
+
+it("runs the signed migration probe only against an isolated, digest-pinned gateway", () => {
+  const image = repository + "/octogee-gateway@sha256:" + "a".repeat(64);
+  const args = distribution.gatewayLayerProbeArgs(image, sha);
+  expect(args.slice(0, 5)).toEqual(["run", "--rm", "--network", "none", "--read-only"]);
+  const mount = args[args.indexOf("--volume") + 1]!;
+  expect(mount).toBe(resolve(repoRoot, "scripts/distribution/testing/gateway-layer-bridge.mjs") + ":/octogee/scripts/layer-bridge-probe.mjs:ro");
+  expect(existsSync(mount.split(":")[0]!)).toBe(true);
+  expect(args.slice(-3)).toEqual([image, "/octogee/scripts/layer-bridge-probe.mjs", sha]);
+  expect(() => distribution.gatewayLayerProbeArgs(repository + "/octogee-gateway:latest", sha)).toThrow("immutable");
+  expect(() => distribution.gatewayLayerProbeArgs(image, "unknown")).toThrow("immutable");
 });

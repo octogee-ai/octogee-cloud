@@ -2,7 +2,9 @@ import { DEFAULT_OPS_AGENT_MODEL_REF } from "@octogee/shared/types/platform-conf
 import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { platformDocs } = vi.hoisted(() => ({
+const { platformDocs, identityTarget, admin } = vi.hoisted(() => ({
+  identityTarget: vi.fn(),
+  admin: { authorized: true },
   platformDocs: {} as Record<string, Record<string, unknown> | undefined>,
 }));
 const setCalls: Array<{ path: string; data: Record<string, unknown>; opts?: unknown }> = [];
@@ -11,12 +13,13 @@ const aggregateCalls: string[] = [];
 
 vi.mock("@octogee/core/identity/platform-state-store", async () => {
   const { createDocumentFixtureStore } = await import("@octogee/core-testing/journal-store");
-  return { platformStateStore: createDocumentFixtureStore(platformDocs) };
+  return { platformStateStore: createDocumentFixtureStore(platformDocs), verifiedIdentityDeploymentTarget: identityTarget };
 });
 
 vi.mock("@octogee/core/http/auth", () => ({
   requireAdmin: (req: any, _res: any, next: any) => {
     req.uid = "admin-user";
+    req.isAdmin = admin.authorized;
     req.user = { uid: "admin-user" };
     next();
   },
@@ -36,6 +39,34 @@ function buildApp() {
   app.use("/api/admin", adminRouter);
   return app;
 }
+
+describe("GET /api/admin/identity", () => {
+  beforeEach(() => {
+    identityTarget.mockReset().mockResolvedValue("test-central");
+    admin.authorized = true;
+  });
+
+  it("reports only the authenticated admin and verified deployment", async () => {
+    const response = await request(buildApp()).get("/api/admin/identity?uid=other");
+    expect(response.status).toBe(200);
+    expect(response.headers["cache-control"]).toBe("private, no-store");
+    expect(response.body).toEqual({ uid: "admin-user", role: "admin", deploymentTargetId: "test-central" });
+  });
+
+  it("rejects an authenticated user without a confirmed admin role", async () => {
+    admin.authorized = false;
+    const response = await request(buildApp()).get("/api/admin/identity");
+    expect(response.status).toBe(403);
+    expect(identityTarget).not.toHaveBeenCalled();
+  });
+
+  it("refuses to attest an unverified database target", async () => {
+    identityTarget.mockRejectedValue(new Error("database belongs to a different target"));
+    const response = await request(buildApp()).get("/api/admin/identity");
+    expect(response.status).toBe(503);
+    expect(response.body).toEqual({ error: "Admin deployment verification unavailable" });
+  });
+});
 
 describe("admin platform-config", () => {
   let app: express.Express;

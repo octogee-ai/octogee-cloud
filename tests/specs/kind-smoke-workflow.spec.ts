@@ -59,3 +59,10 @@ describe("Kind smoke", () => {
     for (const run of fleetInstalls) expect(run).toContain("octogee-fleet@${OCTOGEE_FLEET_COMMIT}");
   });
 });
+
+it.each(["getting-started", "gke", "eks", "kind"])("installs the smoke-tested Fleet commit in %s", guide => {
+  const text = readFileSync(new URL(`../../docs/${guide}.md`, import.meta.url), "utf8");
+  expect(text).toContain("OCTOGEE_FLEET_COMMIT");
+  expect(text).toContain('octogee-fleet@${fleet_commit:?Missing Fleet pin}');
+  if (guide === "getting-started") expect(text.indexOf('git checkout "$sha"')).toBeLessThan(text.indexOf("fleet_commit="));
+});

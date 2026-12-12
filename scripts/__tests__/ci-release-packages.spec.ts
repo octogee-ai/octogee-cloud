@@ -84,11 +84,11 @@ describe("published package manifest", () => {
 describe("packed files", () => {
   it("reports export targets the tarball lacks and files outside dist", () => {
     expect(unexpectedPackedFiles(source, ["package.json", "LICENSE", "dist/config.js", "src/config.ts", "dist/config.spec.js"]))
-      .toEqual(["missing dist/config.d.ts", "unexpected src/config.ts", "unexpected dist/config.spec.js"]);
+      .toEqual(["missing dist/config.d.ts", "missing THIRD_PARTY_NOTICES.md", "unexpected src/config.ts", "unexpected dist/config.spec.js"]);
   });
 
-  it("accepts a tarball of dist, the manifest, the readme and the license", () => {
-    expect(unexpectedPackedFiles(source, ["package.json", "README.md", "LICENSE", "dist/config.js", "dist/config.d.ts"])).toEqual([]);
+  it("accepts a tarball of dist, the manifest, the readme, the license and third-party notices", () => {
+    expect(unexpectedPackedFiles(source, ["package.json", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "dist/config.js", "dist/config.d.ts"])).toEqual([]);
   });
 });
 

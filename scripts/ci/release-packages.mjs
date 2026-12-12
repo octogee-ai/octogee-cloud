@@ -14,7 +14,8 @@ const LOCAL_SPEC = /^(?:file:|link:|workspace:|\.{0,2}\/)/;
 const DEPENDENCY_SECTIONS = ["dependencies", "peerDependencies", "optionalDependencies"];
 const UNPUBLISHED_FIELDS = ["private", "scripts", "devDependencies", "overrides", "publishConfig"];
 const MANIFEST = "package.json";
-const PACKED_EXTRAS = new Set([MANIFEST, "README.md", "LICENSE"]);
+const NOTICES = "THIRD_PARTY_NOTICES.md";
+const PACKED_EXTRAS = new Set([MANIFEST, "README.md", "LICENSE", NOTICES]);
 const NPM = "npm";
 
 export function releaseVersion(tag) {
@@ -64,7 +65,7 @@ export function publishedManifest(manifest, { version, directory, publishedNames
     throw new Error(`${manifest.name} must publish exactly its dist directory ("files": ["dist"])`);
   }
   exportEntries(manifest);
-  const published = { ...manifest, version };
+  const published = { ...manifest, version, files: [...manifest.files, NOTICES] };
   for (const field of UNPUBLISHED_FIELDS) delete published[field];
   for (const section of DEPENDENCY_SECTIONS) {
     const dependencies = pinnedDependencies(manifest, section, version, publishedNames);
@@ -77,7 +78,7 @@ export function publishedManifest(manifest, { version, directory, publishedNames
 
 export function unexpectedPackedFiles(manifest, packedPaths) {
   const packed = new Set(packedPaths);
-  const missing = exportFiles(manifest).filter(file => !packed.has(file));
+  const missing = [...exportFiles(manifest), "LICENSE", NOTICES].filter(file => !packed.has(file));
   const stray = packedPaths.filter(path => !PACKED_EXTRAS.has(path) && (!path.startsWith("dist/") || /\.(?:spec|test)\.[cm]?[jt]s$/.test(path)));
   return [...missing.map(file => `missing ${file}`), ...stray.map(file => `unexpected ${file}`)];
 }
@@ -120,6 +121,7 @@ function packOne({ root, directory, version, publishedNames, out }) {
   const undeclared = undeclaredImports(published, runtimeModules(stage));
   if (undeclared.length) throw new Error(`${manifest.name} imports packages it does not declare:\n  ${undeclared.join("\n  ")}`);
   writeFileSync(join(stage, MANIFEST), `${JSON.stringify(published, null, 2)}\n`);
+  cpSync(join(root, NOTICES), join(stage, NOTICES));
   cpSync(join(root, "LICENSE"), join(stage, "LICENSE"));
   if (existsSync(join(source, "README.md"))) cpSync(join(source, "README.md"), join(stage, "README.md"));
   const [packed] = JSON.parse(run(NPM, ["pack", stage, "--pack-destination", out, "--ignore-scripts", "--json"], { cwd: out }));

@@ -1,3 +1,5 @@
+import type { GatewayReleaseSummary } from "@octogee/shared/types/fleet-api-v1";
+import { FLEET_STATE_SECTIONS, type FleetStateSection } from "@octogee/shared/types/fleet-api-v1";
 import {
   isReleasePayload,
   releasePayloadHash,
@@ -18,20 +20,7 @@ import type { OperationRecord } from "./platform-state/operations.js";
 import type { PlatformUserRecord } from "./platform-state/users.js";
 import type { PlatformStateStore, PlatformStateTransaction, Stored } from "./platform-state/store.js";
 
-export const FLEET_STATE_SECTIONS = [
-  "config",
-  "sharedPoolAutomation",
-  "users",
-  "gateways",
-  "releases",
-  "assignments",
-  "runtimes",
-  "operations",
-  "migrations",
-  "placementAutomation",
-] as const;
-
-export type FleetStateSection = (typeof FLEET_STATE_SECTIONS)[number];
+export { FLEET_STATE_SECTIONS, type FleetStateSection } from "@octogee/shared/types/fleet-api-v1";
 
 export const FLEET_STATE_SECTIONS_ERROR = `sections must be a comma-separated list of ${FLEET_STATE_SECTIONS.join(", ")}`;
 
@@ -69,17 +58,7 @@ export type InstalledSharedReleaseReader = {
   installedPayloadHash?(gateway: GatewayRoot, latest: ReleasePayload): Promise<string | null | undefined>;
 };
 
-export interface GatewayReleaseSummary {
-  readonly latestRelease: number;
-  readonly liveRelease: number | null;
-  readonly latestPayloadHash: string | null;
-  readonly installedPayloadHash?: string | null;
-  readonly livePayloadHash: string | null;
-  readonly imageTag: string | null;
-  readonly builderImageTag: string | null;
-  readonly gatewayEdgeImageTag: string | null;
-  readonly openclawSourceSha: string | null;
-}
+export type { GatewayReleaseSummary } from "@octogee/shared/types/fleet-api-v1";
 
 async function readReleasePayload(
   gateways: PlatformStateTransaction["gateways"],

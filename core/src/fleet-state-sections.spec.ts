@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { Compile } from "typebox/schema";
 import express from "express";
 import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -7,7 +9,7 @@ import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store"
 import { addAdminFleetRoutes, createAdminFleetMutationRunner } from "./admin-fleet-router.js";
 import { centralGatewayReleasePayload, type ReleaseDigestManifest } from "./artifact-registry.js";
 import { addAdminSharedPoolRoutes, readFleetState } from "./admin-shared-pool-router.js";
-import { readFleetStateSections, type GatewayKubernetesReader, type SourceRecoveryPendingReader } from "./fleet-state-sections.js";
+import { FLEET_STATE_SECTIONS, readFleetStateSections, type GatewayKubernetesReader, type SourceRecoveryPendingReader } from "./fleet-state-sections.js";
 import type { PlatformStateStore } from "./platform-state/store.js";
 
 type Data = Record<string, unknown>;
@@ -128,6 +130,52 @@ function seedFleet(): void {
 beforeEach(() => {
   records.clear();
   records.set("config/orchestrator", { sharedGatewayAutoscaling: { enabled: true, buildersPerGateway: 4 } });
+});
+
+describe("GET /fleet/state wire contract", () => {
+  const schema = JSON.parse(readFileSync(new URL("../../docs/contracts/fleet-state.schema.json", import.meta.url), "utf8"));
+  const response = Compile(schema);
+  const error = Compile(schema.$defs.error);
+
+  it("accepts the documented client examples", () => {
+    for (const example of schema.examples) expect(response.Errors(example)[1]).toEqual([]);
+  });
+
+  it.each(["", ...FLEET_STATE_SECTIONS, FLEET_STATE_SECTIONS.join(",")])("validates the live response for %j", async selection => {
+    seedFleet();
+    const path = selection ? "/fleet/state?sections=" + selection : "/fleet/state";
+    const result = await request(app()).get(path).expect(200);
+    expect(response.Errors(result.body)[1]).toEqual([]);
+    if (selection) {
+      expect(result.body.sections).toEqual(selection.split(","));
+      const missing = selection === "releases" ? "gatewayReleases" : selection.split(",")[0]!;
+      const incomplete = { ...result.body };
+      delete incomplete[missing];
+      expect(response.Check(incomplete)).toBe(false);
+    }
+  });
+
+  it("rejects missing selections, incomplete release data and malformed items", async () => {
+    seedFleet();
+    const { body } = await request(app()).get("/fleet/state?sections=releases,users").expect(200);
+    expect(response.Check({ ...body, sections: [...body.sections, "operations"] })).toBe(false);
+    expect(response.Check({ ...body, users: [{}] })).toBe(false);
+    expect(response.Check({ ...body, gatewayReleases: { "shared-a": {} } })).toBe(false);
+    expect(response.Check({ generatedAt: NOW, fleetControllerStartedAt: null, users: [] })).toBe(false);
+  });
+
+  it("validates the target-bound assessment and requires a payload hash", async () => {
+    seedFleet();
+    const { body } = await request(app()).get(`/fleet/state?sections=releases&targetSourceSha=${manifest.sourceSha}`).expect(200);
+    expect(response.Errors(body)[1]).toEqual([]);
+    expect(response.Check({ ...body, gatewayReleaseAssessment: { ...body.gatewayReleaseAssessment, payloadHash: null } })).toBe(false);
+  });
+
+  it.each(["sections=unknown", "operationStatus=bogus", "sections=users&targetSourceSha=bad"])("validates the 400 body for %s", async query => {
+    const { body } = await request(app()).get("/fleet/state?" + query).expect(400);
+    expect(error.Check(body)).toBe(true);
+    expect(response.Check(body)).toBe(false);
+  });
 });
 
 describe("GET /fleet/state sections", () => {

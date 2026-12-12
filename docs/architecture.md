@@ -291,8 +291,10 @@ replace. In code they are these interfaces:
 
 ## How a product builds on top
 
-Products can build on this repository through its service interfaces and
-composition roots.
+Start with [product integrations](product-integrations.md) to use released packages,
+the Admin API and configurable images. The service entry points below are for
+teams building their own images from a checkout. Cloud does not distribute
+these service constructors as npm packages.
 
 Each service has a composition root, `src/main.ts`. The platform's own roots
 start the service with no product. A product supplies its own roots, which call the same start function

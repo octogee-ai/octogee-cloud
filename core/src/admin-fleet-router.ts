@@ -125,7 +125,7 @@ import { addAdminPlacementSharedRoutes, type AdminPlacementSharedCapabilities } 
 import { addAdminPlacementIsolatedRoutes, type AdminIsolatedCapabilities } from "./admin-placement-isolated-router.js";
 import { addAdminStrandedSourceRoutes, type AdminStrandedSourceCapabilities } from "./admin-stranded-source-router.js";
 import { addAdminOperationReadRoutes, addAdminParkedOperationRoutes } from "./admin-fleet-router/operation-journal.js";
-import { addAdminUserAssignmentRoutes, addAdminUserMoveRoutes } from "./admin-fleet-router/user-placement.js";
+import { addAdminUserAssignmentRoutes, addAdminUserMoveRoutes, isInFlightUserMigration } from "./admin-fleet-router/user-placement.js";
 import {
   ADMIN_FLEET_REQUEST_REASON,
   asStringOrNull,
@@ -4413,17 +4413,16 @@ function matchesUserReturnRetryState(input: {
   ].every(Boolean);
 }
 
-export async function retryActivationLeaseReturn(
+type ReturnRetryRefusal = { kind: "not-found" } | { kind: "conflict"; reason: string; nativeCandidate?: boolean };
+
+async function checkReturnRetry(
   transaction: PlatformStateTransaction,
-  input: {
-    uid: string;
-    operationId: string;
-    requestedAt: number;
-    requestedBy: string;
-  },
-): Promise<ReasonedActivationLeaseMutationOutcome> {
+  input: { uid: string; operationId: string },
+): Promise<ReturnRetryRefusal | null> {
   const userRecord = await transaction.users.records.get(input.uid);
   if (!userRecord) return { kind: "not-found" };
+  const inFlight = (await inFlightOperationsForUid(transaction, input.uid)).find(isInFlightUserMigration);
+  if (inFlight) return { kind: "conflict", reason: "A migration for this user is already pending or running" };
   const retryLease = retryableUserReturnLease(userDocData(userRecord, null), input.operationId);
   if (!retryLease) {
     return { kind: "conflict", reason: "User return is no longer retryable" };
@@ -4439,13 +4438,66 @@ export async function retryActivationLeaseReturn(
     targetGatewayId: retryLease.targetGatewayId,
     lease: retryLease.lease,
   })) {
-    return { kind: "conflict", reason: "User return no longer matches its original lease" };
+    const operation = state.operation;
+    const nativeCandidate = operation?.kind === OP_KIND_MIGRATE_USER && operation.inputUid === input.uid &&
+      operation.status === "failed" && operation.rolledBack === false && operation.schedulerHandoff != null;
+    return { kind: "conflict", reason: "User return no longer matches its original lease", nativeCandidate };
   }
-  await transaction.journal.operations.patch(retryLease.returnOperationId, {
+  return null;
+}
+
+export async function retryActivationLeaseReturn(
+  transaction: PlatformStateTransaction,
+  input: { uid: string; operationId: string; requestedAt: number; requestedBy: string },
+): Promise<ReturnRetryRefusal | { kind: "retried" }> {
+  const refusal = await checkReturnRetry(transaction, input);
+  if (refusal) return refusal;
+  await transaction.journal.operations.patch(input.operationId, {
     retryRequestedAt: input.requestedAt,
     retryRequestedBy: input.requestedBy,
   });
   return { kind: "retried" };
+}
+
+function addReturnRetryRoute(router: Router, deps: FleetRouterDeps, journal: AdminFleetMutationRunner): void {
+  router.post("/users/:uid/activation-lease/return/retry", async (req, res, next) => {
+    try {
+      const actor = (req as ActorRequest).uid;
+      if (!actor) { res.status(403).json({ error: "Authenticated operator required" }); return; }
+      const { uid } = req.params;
+      const body = isPlainRecord(req.body) ? req.body : {};
+      const { operationId } = body;
+      if (Object.keys(body).length !== 1 || typeof operationId !== "string" || !operationId.trim()) {
+        res.status(400).json({ error: "operationId is required" });
+        return;
+      }
+      const target = { uid, operationId };
+      const outcome = await journal<Awaited<ReturnType<typeof retryActivationLeaseReturn>>>({
+        req, what: "retry user activation lease return", why: ADMIN_FLEET_REQUEST_REASON, target,
+        preActionStatus: {}, mutation: { kind: "retry-return-activation-lease", ...target },
+        classifyResult: classifyReasonedActivationLeaseMutation,
+        dryRunRefusal: () => deps.store.transaction({ label: "admin.check-return-retry", readOnly: true }, async tx => {
+          const refusal = await checkReturnRetry(tx, target);
+          return refusal?.kind === "conflict" && refusal.nativeCandidate && deps.requestNativeReturnSourceRecovery ? null : refusal;
+        }),
+        action: async () => {
+          const input = { ...target, requestedBy: actor, requestedAt: Date.now() };
+          const result = await deps.store.transaction({ label: "admin.fleet.retryActivationLeaseReturn" }, tx =>
+            retryActivationLeaseReturn(tx, input));
+          // Only the native recovery owner can prove scheduler custody and authorize this repair.
+          if (result.kind === "conflict" && result.nativeCandidate && await deps.requestNativeReturnSourceRecovery?.(input)) {
+            return { kind: "retried" };
+          }
+          return result;
+        },
+      });
+      if (outcome.kind === "not-found") { res.status(404).json({ error: ERR_USER_NOT_FOUND, uid }); return; }
+      if (outcome.kind === "conflict") { res.status(409).json({ error: outcome.reason }); return; }
+      res.status(202).json({ status: "return-retried", operationId });
+    } catch (error) {
+      next(error);
+    }
+  });
 }
 
 export async function readPlatformRuntimeConfig(store: PlatformStateStore): Promise<PlatformRuntimeConfig> {
@@ -4527,6 +4579,7 @@ export function addAdminFleetRoutes(
   router.use(admitAdminDryRunMarker);
 
   addRetainedReleaseRoutes(router, deps, runAdminFleetMutation);
+  addReturnRetryRoute(router, deps, runAdminFleetMutation);
   addAdminComputerRoutes(router, { store, replacementEnabled: deps.computerReplacementEnabled, releaseEnvironment: deps.releaseEnvironment, journal: runAdminFleetMutation });
   addAdminUserRoutes(router, { store, accounts: deps.userAccounts, signIn: deps.userSignIn, journal: runAdminFleetMutation });
   addAdminSharedPoolRoutes(router, {

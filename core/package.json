@@ -257,6 +257,14 @@
       "types": "./dist/deployment-environment.d.ts",
       "default": "./dist/deployment-environment.js"
     },
+    "./render-deployment-target-helm-values": {
+      "types": "./dist/render-deployment-target-helm-values.d.ts",
+      "default": "./dist/render-deployment-target-helm-values.js"
+    },
+    "./resolve-deployment-target": {
+      "types": "./dist/resolve-deployment-target.d.ts",
+      "default": "./dist/resolve-deployment-target.js"
+    },
     "./public-app-origins": {
       "types": "./dist/public-app-origins.d.ts",
       "default": "./dist/public-app-origins.js"
@@ -1143,6 +1151,12 @@
       "deployment-environment": [
         "dist/deployment-environment.d.ts"
       ],
+      "render-deployment-target-helm-values": [
+        "dist/render-deployment-target-helm-values.d.ts"
+      ],
+      "resolve-deployment-target": [
+        "dist/resolve-deployment-target.d.ts"
+      ],
       "user-migration-v2": [
         "dist/user-migration-v2.d.ts"
       ],
@@ -1728,6 +1742,7 @@
     "firebase-admin": "^14.5.1",
     "sharp": "^0.35.5",
     "supertest": "^7.3.2",
+    "typebox": "^1.4.8",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
   },

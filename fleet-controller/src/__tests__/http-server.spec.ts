@@ -1349,6 +1349,7 @@ describe("createHttpServer — admin gateway routes", () => {
     ["post", "/api/admin/users/user-uid/isolated-gateway", { sizingProfile: "hobby" }],
     ["post", "/api/admin/users/user-uid/migrate", { to: "shared-a" }],
     ["post", "/api/admin/users/user-uid/unassign", {}],
+    ["post", "/api/admin/users/user-uid/activation-lease/return/retry", { operationId: "builder-return-user-s-1-g1" }],
   ] as const)("refuses %s %s to a caller who is not an admin before it journals anything", async (method, path, body) => {
     const app = createHttpServer(buildDeps(store));
     const send = (token?: string) => {

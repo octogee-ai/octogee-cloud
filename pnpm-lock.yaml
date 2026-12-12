@@ -309,6 +309,9 @@ importers:
       supertest:
         specifier: ^7.3.2
         version: 7.3.2
+      typebox:
+        specifier: ^1.4.8
+        version: 1.4.8
       typescript:
         specifier: ^7.0.2
         version: 7.0.2
