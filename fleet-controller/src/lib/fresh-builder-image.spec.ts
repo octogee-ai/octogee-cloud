@@ -154,6 +154,13 @@ describe("fresh Builder image selection", () => {
     expect(h.log).toHaveBeenCalledWith(expect.stringContaining("using family computer"));
   });
 
+  it("accepts an ACTIVE image with deprecation metadata", async () => {
+    vi.stubEnv(env, JSON.stringify(pin));
+    const h = harness({ namedImage: () => ({ status: 200, data: { ...ready, deprecated: { state: "ACTIVE" } } }) });
+    await h.boot();
+    expect(h.inserted).toEqual(["projects/octogee-test/global/images/computer-baked-a"]);
+  });
+
   it("reports a Compute authorization failure without trying another image", async () => {
     vi.stubEnv(env, JSON.stringify(pin));
     const h = harness({ namedImage: () => ({ status: 403 }) });

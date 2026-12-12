@@ -29,6 +29,11 @@ export async function readyFreshBuilderImage(
   }
 }
 
+function namedImageStatus(path: string, image: ComputeImage) {
+  if (path.startsWith("family/") || !image.status) return {};
+  return { status: image.status, deprecated: (image.deprecated?.state ?? "ACTIVE") !== "ACTIVE" };
+}
+
 export async function readImageRef(request: ComputeRequest, path: string, project: string): Promise<NamedComputeImage> {
   const res = await request({ url: `https://compute.googleapis.com/compute/v1/projects/${project}/global/images/${path}`, method: "GET" });
   if (res.status === 404) throw new InvalidComputeImage("Compute image not found");
@@ -38,7 +43,7 @@ export async function readImageRef(request: ComputeRequest, path: string, projec
   if (typeof name !== "string" || !/^[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?$/u.test(name) || typeof id !== "string" || !/^[1-9]\d{0,19}$/u.test(id)) throw new InvalidComputeImage(`image ${project}/${path}: compute returned no valid current image`);
   return {
     name, id,
-    ...(!path.startsWith("family/") && image.status ? { status: image.status, deprecated: !!image.deprecated?.state } : {}),
+    ...namedImageStatus(path, image),
     ...(image.labels?.["home-admission"] === "retained-v1" ? { homeAdmission: true as const } : {}),
     ...(image.labels?.["home-restore"] === "gated-v1" ? { restoreGate: true as const } : {}),
   };
