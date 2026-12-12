@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { randomBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync, renameSync } from "node:fs";
+import { closeSync, constants, existsSync, openSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync, renameSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { checkout, validateRepository } from "./github.mjs";
@@ -38,6 +38,20 @@ export function containerOptions(file, state, workspace, secrets) {
   ];
 }
 
+export function bindProject(lock, boundary) {
+  try {
+    writeFileSync(lock, boundary, { flag: "wx", mode: 0o600 });
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+    const fd = openSync(lock, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      if (readFileSync(fd, "utf8") !== boundary) throw new Error("Different project or channel. Choose a fresh OCTOGEE_HOME.");
+    } finally {
+      closeSync(fd);
+    }
+  }
+}
+
 async function start(target, checkOnly) {
   const { config, secrets } = profile(target, env);
   validateRepository(env);
@@ -59,11 +73,7 @@ async function start(target, checkOnly) {
   const boundary = JSON.stringify([target, env.GITHUB_REPO, channel.tenantId,
     channel.appId, Object.keys(channel.teams || channel.channels), Object.values(channel.teams || {}).map(t => Object.keys(t.channels))]);
   const lock = join(home, "project.json");
-  if (lstatSync(lock, { throwIfNoEntry: false })) {
-    if (readFileSync(lock, "utf8") !== boundary) throw new Error("Different project or channel. Choose a fresh OCTOGEE_HOME.");
-  } else {
-    writeFileSync(lock, boundary, { flag: "wx", mode: 0o600 });
-  }
+  bindProject(lock, boundary);
   const dockerfile = readFileSync(new URL("Dockerfile", import.meta.url));
   docker(["build", "-t", image, "-"], { input: dockerfile, stdio: ["pipe", "inherit", "inherit"] });
   const repo = await checkout(env, workspace);

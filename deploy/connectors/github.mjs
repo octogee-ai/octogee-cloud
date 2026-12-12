@@ -88,15 +88,21 @@ async function upstream(p, env) {
   return { id: repo.id, defaultBranch: repo.default_branch, base };
 }
 
+async function reviewBranch(p) {
+  const ref = await git(p, ["symbolic-ref", "HEAD"]);
+  const match = /^refs\/heads\/octogee\/review-([a-f0-9]{24})\n$/.exec(ref);
+  if (!match) throw new Error("Expected a generated review branch.");
+  return "octogee/review-" + match[1];
+}
+
 async function current(p) {
   if (!(await stat(p.db))?.isDirectory() || !(await stat(p.root))?.isDirectory()) {
     throw new Error("Missing or unsafe checkout. Preserve existing files and restore the matching host metadata.");
   }
   if (await stat(join(p.root, ".git"))) throw new Error("Unexpected .git in workspace. Refusing to proceed.");
   const saved = JSON.parse(await readFile(join(p.db, manifest), "utf8"));
-  if (saved.repository !== p.repository || !/^octogee\/review-[a-f0-9]{24}$/.test(saved.branch)
-      || !/^[a-f0-9]{40}$/.test(saved.base)
-      || (await git(p, ["symbolic-ref", "HEAD"])).trim() !== "refs/heads/" + saved.branch) {
+  if (saved.repository !== p.repository || typeof saved.base !== "string" || !/^[a-f0-9]{40}$/.test(saved.base)
+      || saved.branch !== await reviewBranch(p)) {
     throw new Error("Repository or review branch changed. Use a fresh workspace.");
   }
   const head = (await git(p, ["rev-parse", "--verify", "HEAD^{commit}"])).trim();
@@ -177,11 +183,15 @@ export async function commit(env, workspace, message) {
 export async function publish(env, workspace) {
   const p = project(env, workspace);
   const saved = await current(p);
-  const { head, branch, defaultBranch, base } = saved;
+  const { head, base } = saved;
   if (await inspect(env, workspace)) throw new Error("Commit or remove pending changes before publishing.");
   if (head === base) throw new Error("No commits to publish.");
+  // The manifest only guards against drift. Derive outbound refs from Git and GitHub.
   const remote = await upstream(p, env);
-  if (remote.id !== saved.id || remote.defaultBranch !== defaultBranch || remote.base !== base || branch === defaultBranch) {
+  const { defaultBranch } = remote;
+  const branch = await reviewBranch(p);
+  if (remote.id !== saved.id || defaultBranch !== saved.defaultBranch || remote.base !== base
+      || branch !== saved.branch || branch === defaultBranch) {
     throw new Error("Upstream changed. Reconcile in a fresh workspace before publishing.");
   }
   const owner = p.repository.split("/")[0];

@@ -50,7 +50,10 @@ async function fixture(t) {
     assert.equal(parsed.origin, "https://api.github.com");
     if (parsed.pathname === "/repos/demo/private") return Response.json(api);
     assert.equal(parsed.pathname, "/repos/demo/private/pulls");
-    if (options.method === "GET") return Response.json(pulls);
+    if (options.method === "GET") {
+      assert.match(parsed.searchParams.get("head"), /^demo:octogee\/review-[a-f0-9]{24}$/);
+      return Response.json(pulls);
+    }
     const { head, base, draft } = JSON.parse(options.body);
     assert.equal(base, "trunk");
     assert.equal(draft, true);
@@ -139,4 +142,22 @@ test("a diverged review branch is never force-pushed", async t => {
   git("switch", "-q", "trunk");
   await assert.rejects(publish(env, workspace), /divergence/);
   assert.equal(git("rev-parse", first.branch), other);
+});
+
+test("local metadata cannot select GitHub pull request refs", async t => {
+  const { workspace, git, db, pulls } = await fixture(t);
+  const first = await checkout(env, workspace);
+  await writeFile(join(workspace, "README"), "change\n");
+  await commit(env, workspace, "test");
+  const path = join(db, "octogee.json");
+  const saved = JSON.parse(await readFile(path, "utf8"));
+  await writeFile(path, JSON.stringify({ ...saved, defaultBranch: "other-base" }));
+  await assert.rejects(publish(env, workspace), /Upstream changed/);
+  await writeFile(path, JSON.stringify({ ...saved, branch: "octogee/review-" + "f".repeat(24) }));
+  await assert.rejects(publish(env, workspace), /review branch changed/);
+  await writeFile(path, JSON.stringify({ ...saved, branch: "custom" }));
+  await writeFile(join(db, "HEAD"), "ref: refs/heads/custom\n");
+  await assert.rejects(publish(env, workspace), /generated review branch/);
+  assert.equal(git("branch", "--list", first.branch), "");
+  assert.equal(pulls.length, 0);
 });

@@ -1,10 +1,10 @@
 import { strict as assert } from "node:assert";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { containerOptions, docker } from "./start.mjs";
+import { bindProject, containerOptions, docker } from "./start.mjs";
 import { profile } from "./profile.mjs";
 
 const env = {
@@ -45,3 +45,14 @@ for (const target of ["slack", "teams"]) {
     docker(args, { stdio: "inherit", env: { ...process.env, ...env }, timeout: 90_000 });
   });
 }
+
+test("the first binding wins and reading an existing binding never follows a link", t => {
+  const dir = mkdtempSync(join(tmpdir(), "octogee-binding-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const lock = join(dir, "project.json"), link = join(dir, "other");
+  bindProject(lock, "one");
+  assert.throws(() => bindProject(lock, "two"), /Different project/);
+  bindProject(lock, "one");
+  symlinkSync(lock, link);
+  assert.throws(() => bindProject(link, "one"), { code: "ELOOP" });
+});
