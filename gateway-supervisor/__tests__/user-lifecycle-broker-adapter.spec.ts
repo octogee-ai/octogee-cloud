@@ -729,6 +729,11 @@ describe("Isolated target runtime enablement", () => {
     process.env.API_PUBLIC_URL = "https://api.example.invalid";
     withUserClaim({ OPENCLAW_DIR: testRuntime.dir, GATEWAY_ID: "alice-user" }, "alice");
     const repo = path.join(testRuntime.dir, "system_config");
+    const coachChannel = "d".repeat(26);
+    const managedCoach = {
+      botToken: { source: "file", provider: "octogee-mattermost", id: "__OPENCLAW_REDACTED__" },
+      dmPolicy: "disabled", groupPolicy: "open", groupAllowFrom: [ALICE_OWNER_MM_ID],
+    };
     const desired = { cron: { enabled: true, maxConcurrentRuns: 3 }, talk: { agentId: talkAgentId, realtime: { provider: "openai" } }, channels: {
       mattermost: { enabled: true, accounts: { "alice-coach": {} } },
       slack: { enabled: true, accounts: { primary: {}, paused: { enabled: false } } },
@@ -736,7 +741,7 @@ describe("Isolated target runtime enablement", () => {
     const dormant = { agents: { entries: keyedRoster([SAFE_DEFAULT_AGENT_ID, "octogee-alice-coach"]) },
       cron: { enabled: false, maxConcurrentRuns: 7 }, talk: { agentId: SAFE_DEFAULT_AGENT_ID, voiceId: "live-voice" },
       channels: {
-        mattermost: { enabled: false, accounts: { "alice-coach": { enabled: false, botToken: "live-token" } } },
+        mattermost: { enabled: false, accounts: { "alice-coach": { enabled: false, ...managedCoach } } },
         slack: { enabled: false, accounts: { primary: { enabled: false, appToken: "live-token" }, paused: { enabled: false } } },
       },
     };
@@ -756,7 +761,10 @@ describe("Isolated target runtime enablement", () => {
     });
     const adapter = buildBrokeredLifecycleAdapter({ client: mkClient({
       uidForSlug: vi.fn(async () => "uid-alice"),
-      userSnapshot: vi.fn(async () => aliceSnapshot({ gatewayId: assigned ? "alice-user" : "shared-blue" })),
+      userSnapshot: vi.fn(async () => aliceSnapshot({
+        gatewayId: assigned ? "alice-user" : "shared-blue",
+        channels: [{ scope: "workspace", kind: "coach-dm", channelId: coachChannel }],
+      })),
       assignmentRoster: vi.fn(async () => assigned ? [{ uid: "uid-alice", state: "serving", epoch: 4 }] : []),
     }), rpc, log: vi.fn(), isIsolatedGateway: () => true });
     try {
@@ -769,7 +777,9 @@ describe("Isolated target runtime enablement", () => {
         expect(current.cron).toEqual({ enabled: true, maxConcurrentRuns: 7 });
         expect(current.talk).toEqual({ ...(talkAgentId ? { agentId: talkAgentId } : {}), voiceId: "live-voice" });
         expect(current.channels).toEqual({
-          mattermost: { enabled: true, accounts: { "alice-coach": { enabled: true, botToken: "live-token" } } },
+          mattermost: { enabled: true, accounts: { "alice-coach": {
+            enabled: true, ...managedCoach, groups: { "*": {}, [coachChannel]: { requireMention: false } },
+          } } },
           slack: { enabled: true, accounts: { primary: { enabled: true, appToken: "live-token" }, paused: { enabled: false } } },
         });
         expect(rpc.configPatchAndWaitForChange).toHaveBeenCalled();

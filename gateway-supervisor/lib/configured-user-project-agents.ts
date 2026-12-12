@@ -2,6 +2,7 @@ import { PROJECT_AGENT_WORKSPACE_PARTS } from "@octogee/shared/types/project";
 import { isValidProjectId, projectAgentId } from "@octogee/shared/types/identity";
 import { userAgentRosterPatch, userConfigReplacePaths } from "./apply-config-patch.js";
 import { buildUserBindings, type BindingChannelInput } from "./openclaw-config-users.js";
+import { coachMentionPatch } from "./coach-mention-policy.js";
 import { mattermostAccountSecretRef } from "./mattermost-account-secrets.js";
 
 type ConfigEntry = Record<string, unknown>;
@@ -69,11 +70,15 @@ function withOwnerAuthority(account: ConfigEntry, slug: string, ownerMmUserId: s
   return { ...account, allowFrom: [validOwnerMmUserId(slug, ownerMmUserId)] };
 }
 
-function defaultAgentOwnerAuthority(current: unknown, slug: string, ownerMmUserId: string | null | undefined): Record<string, ConfigEntry> {
+function defaultAgentOwnerAuthority(
+  current: unknown, slug: string, ownerMmUserId: string | null | undefined, channels: readonly BindingChannelInput[],
+): Record<string, ConfigEntry> {
   const accountId = `${slug}-coach`;
   const defaultAgent = record(record(record(record(current).channels).mattermost).accounts)[accountId];
-  if (defaultAgent === undefined || record(defaultAgent).allowFrom !== undefined) return {};
-  return { [accountId]: { allowFrom: [validOwnerMmUserId(slug, ownerMmUserId)] } };
+  if (defaultAgent === undefined) return {};
+  const patch: ConfigEntry = coachMentionPatch(current, { slug, customerMmUserId: ownerMmUserId, channels });
+  if (record(defaultAgent).allowFrom === undefined) patch.allowFrom = [validOwnerMmUserId(slug, ownerMmUserId)];
+  return Object.keys(patch).length > 0 ? { [accountId]: patch } : {};
 }
 
 export function userOwnerCommandsPatch(
@@ -94,9 +99,10 @@ export function configuredUserOwnerAuthorityPatch(
   current: unknown,
   slug: string,
   ownerMmUserId: string | null | undefined,
+  channels: readonly BindingChannelInput[] = [],
 ): ConfiguredUserOwnerAuthorityPatch {
   const commands = userOwnerCommandsPatch(current, slug, ownerMmUserId);
-  const accounts = defaultAgentOwnerAuthority(current, slug, ownerMmUserId);
+  const accounts = defaultAgentOwnerAuthority(current, slug, ownerMmUserId, channels);
   return {
     ...(commands ? { commands } : {}),
     ...(Object.keys(accounts).length > 0 ? { channels: { mattermost: { accounts } } } : {}),
@@ -114,7 +120,7 @@ export function configuredUserWorkspacePatch(
     managedProjectIds: [], activationProjectIds: [], projectAgentEntries: [], projectAccounts: {},
   }, new Set(), new Set());
   return {
-    ...configuredUserOwnerAuthorityPatch(current, slug, ownerMmUserId),
+    ...configuredUserOwnerAuthorityPatch(current, slug, ownerMmUserId, channels),
     ...(bindings !== record(current).bindings && bindings.length > 0 ? { bindings } : {}),
   };
 }
@@ -226,7 +232,7 @@ export function configuredUserProjectAgentPatch(current: unknown, input: Configu
     accountPatch[accountId] = withOwnerAuthority(account, input.slug, input.ownerMmUserId);
     if (!existingAccounts[accountId] || !existingAgents.has(projectAgentId(input.slug, id))) replaced.add(id);
   }
-  const ownerAuthority = configuredUserOwnerAuthorityPatch(current, input.slug, input.ownerMmUserId);
+  const ownerAuthority = configuredUserOwnerAuthorityPatch(current, input.slug, input.ownerMmUserId, input.channels);
   Object.assign(accountPatch, ownerAuthority.channels?.mattermost.accounts);
   const isKeyed = record(record(current).agents).entries !== undefined;
   return {
