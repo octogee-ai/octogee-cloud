@@ -1,4 +1,4 @@
-import type { FleetRegistryRecord, PlatformStateStore, Stored } from "./platform-state/index.js";
+import type { FleetRegistryRecord, PlatformStateStore } from "./platform-state/index.js";
 import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-controller";
 import { projectGatewayDesiredRootForGateway } from "@octogee/shared/types/gateway-releases";
 import { deriveSharedGatewayPoolConfig } from "@octogee/shared/types/shared-gateway-pool";
@@ -127,7 +127,7 @@ function millis(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= 8.64e15 ? value : null;
 }
 
-function projectRuntime(record: Stored<FleetRegistryRecord>): ReleaseStatusRuntime | null {
+export function projectRuntime(record: FleetRegistryRecord): ReleaseStatusRuntime | null {
   const heartbeat = record.heartbeat as unknown;
   if (!heartbeat || typeof heartbeat !== "object") return null;
   const observation = heartbeat as Record<string, unknown>;

@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, expect, vi, type Mock } from "vitest";
+import type { FleetK8sInformerCache } from "../k8s-api-client.js";
 import {
   buildUpgradeArgs,
   createHelmSubprocessRunner,
@@ -60,6 +61,26 @@ describe("Shared Helm runtime intent receipts", () => {
   };
   const opts = { namespace, gatewayId, gatewayClass: "shared" as const, imageRepository: REPO,
     imageTag, chartPath: "/chart", valuesFile: "/chart/values-test.yaml", sharedRuntimeIntent };
+
+  it("verifies the live Deployment and Helm manifest together on a synced informer", async () => {
+    const deployment = { apiVersion: "apps/v1", kind: "Deployment", metadata: { namespace, name: `octogee-gateway-${gatewayId}` },
+      spec: { template: { metadata: { labels: { "gateway-id": gatewayId, "gateway-class": "shared" } }, spec: { containers: [
+        { name: "gateway", image: `${REPO}:${imageTag}` }, { name: "gateway-edge", image: `example/edge:${imageTag}` },
+      ] } } } };
+    const cached = { status: "deployed", version: 3, config: installedConfig, manifest: JSON.stringify(deployment) };
+    const k8sCache = { namespace, hasSynced: () => true, getHelmRelease: () => cached,
+      listGatewayDeployments: () => [deployment] } as unknown as FleetK8sInformerCache;
+    const runHelm = vi.fn();
+    const runner = createHelmSubprocessRunner({ runHelm, log: vi.fn(), k8sCache });
+    const read = () => runner.readSharedInstallation!({ namespace, gatewayId, verifySoftware: true });
+    expect((await read())?.softwareMatches).toBe(true);
+    deployment.spec.template.spec.containers[1].image = "old";
+    expect((await read())?.softwareMatches).toBe(false);
+    cached.manifest = JSON.stringify(deployment);
+    deployment.spec.template.spec.containers[1].image = `example/edge:${imageTag}`;
+    expect((await read())?.softwareMatches).toBe(false);
+    expect(runHelm).not.toHaveBeenCalled();
+  });
 
   it("reads images, intent and the installed manifest digest from the same status observation", async () => {
     const { runHelm } = mockSubprocess([{ stdout: JSON.stringify({

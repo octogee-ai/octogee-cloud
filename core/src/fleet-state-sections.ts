@@ -7,6 +7,7 @@ import {
 import type { OperationKind, OperationStatus } from "@octogee/shared/types/glm";
 import { isSharedPoolMemberRoot } from "@octogee/shared/types/shared-gateway-pool";
 import type { GatewayArtifact } from "./gateway-live-release.js";
+import { readReleaseAssessment, type AssessmentTarget } from "./gateway-release-assessment.js";
 import { ACTIVE_PARKED_PREWARM_STATUSES, activeParkedPrewarmGatewayIds, PARKED_PREWARM_KIND } from "./isolated-gateway-lifecycle/prewarm.js";
 import { readPlacementAutomationOwnership } from "./placement-automation-owner.js";
 import { placementAutomationState } from "./placement-automation-handoff.js";
@@ -119,7 +120,7 @@ export async function readGatewayReleaseRows(
       gatewayEdgeImageTag: latest.payload?.gatewayEdgeImage?.imageTag ?? null,
       openclawSourceSha: latest.payload?.openclawSourceSha ?? null,
     };
-    return { root, payload: latest.payload, hash: latest.hash, verified: latest.verified, summary };
+    return { root, payload: latest.payload, hash: latest.hash, verified: latest.verified, summary, live: live.verified ? live.payload : null };
   }));
 }
 
@@ -181,6 +182,7 @@ function placementUser<Base extends { readonly provisioning: object; readonly op
 
 export interface FleetStateSectionsInput<User extends { readonly provisioning: object; readonly openclaw: object }> {
   readonly sections: readonly FleetStateSection[];
+  readonly target?: AssessmentTarget;
   readonly operationStatuses: readonly OperationStatus[];
   readonly platformArtifact?: GatewayArtifact | undefined;
   readonly readInstalledSharedRelease?: InstalledSharedReleaseReader | undefined;
@@ -216,6 +218,10 @@ export async function readFleetStateSections<User extends { readonly provisionin
   const answers = await store.transaction({ label: "admin.fleet.state", readOnly: true }, async (transaction) => {
     const roots = once(() => transaction.gateways.roots.list());
     const runtimes = once(() => transaction.fleetRegistry.list());
+    const assignments = once(() => transaction.gateways.assignments.listAll());
+    const users = once(() => transaction.users.records.listAll());
+    const active = once(() => transaction.journal.operations.listByStatus(["pending", "running"]));
+    const allActive = input.operationStatuses.length === 2 && input.operationStatuses.includes("pending") && input.operationStatuses.includes("running");
     const readKubernetes = input.readGatewayKubernetes ?? (() => UNKNOWN_GATEWAY_KUBERNETES);
 
     const loaders: Record<FleetStateSection, () => Promise<Record<string, unknown> | (() => Promise<Record<string, unknown>>)>> = {
@@ -234,12 +240,11 @@ export async function readFleetStateSections<User extends { readonly provisionin
       },
       sharedPoolAutomation: async () => ({ sharedPoolAutomation: await transaction.controllerState.sharedPoolScaler.get() }),
       users: async () => {
-        const users = await transaction.users.records.listAll();
-        return { users: users.map((user) => placementUser(user, input.projectUser(user))) };
+        return { users: (await users()).map((user) => placementUser(user, input.projectUser(user))) };
       },
       gateways: async () => {
         const [gateways, observed, prewarms] = await Promise.all([
-          roots(), runtimes(), transaction.journal.operations.listByKind(PARKED_PREWARM_KIND, ACTIVE_PARKED_PREWARM_STATUSES),
+          roots(), runtimes(), input.target ? active() : transaction.journal.operations.listByKind(PARKED_PREWARM_KIND, ACTIVE_PARKED_PREWARM_STATUSES),
         ]);
         const runtimeById = new Map(observed.map((runtime) => [runtime.gatewayId, runtime]));
         const prewarming = activeParkedPrewarmGatewayIds(prewarms);
@@ -253,11 +258,18 @@ export async function readFleetStateSections<User extends { readonly provisionin
       },
       releases: async () => {
         const rows = await readGatewayReleaseRows(transaction.gateways, await roots());
-        return () => selectSharedReleases(rows, input.platformArtifact, input.readInstalledSharedRelease);
+        if (!input.target) return () => selectSharedReleases(rows, input.platformArtifact, input.readInstalledSharedRelease);
+        const assess = await readReleaseAssessment(transaction, rows, input.target, input.now, {
+          runtimes, assignments, active, users: input.sections.includes("users") ? users : undefined,
+        });
+        return async () => {
+          const releases = await selectSharedReleases(rows, input.platformArtifact, input.readInstalledSharedRelease);
+          return { ...releases, gatewayReleaseAssessment: assess(releases.gatewayReleases) };
+        };
       },
-      assignments: async () => ({ assignments: await transaction.gateways.assignments.listAll() }),
+      assignments: async () => ({ assignments: await assignments() }),
       runtimes: async () => ({ runtimes: await runtimes() }),
-      operations: async () => ({ operations: await transaction.journal.operations.listByStatus(input.operationStatuses) }),
+      operations: async () => ({ operations: await (allActive ? active() : transaction.journal.operations.listByStatus(input.operationStatuses)) }),
       migrations: async () => {
         const migrations = await transaction.journal.operations.listByKind(MIGRATE_USER, ACTIVE_MIGRATION_STATUSES);
         return { migrations: migrations.map((operation) => withSourceRecoveryPending(operation, input.sourceRecoveryPending)) };

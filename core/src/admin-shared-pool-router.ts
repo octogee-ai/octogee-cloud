@@ -626,14 +626,26 @@ export function addAdminSharedPoolRoutes(router: Router, deps: AdminSharedPoolRo
         res.status(400).json({ error: `operationStatus must be a comma-separated list of ${OPERATION_STATUSES.join(", ")}` });
         return;
       }
-      if (req.query.sections !== undefined) {
+      const targetSha = req.query.targetSourceSha;
+      if (req.query.sections !== undefined || targetSha !== undefined) {
         const sections = parseFleetStateSections(req.query.sections);
         if (sections === null) {
           res.status(400).json({ error: FLEET_STATE_SECTIONS_ERROR });
           return;
         }
+        if (targetSha !== undefined && !sections.includes("releases")) {
+          res.status(400).json({ error: "targetSourceSha requires the releases section" });
+          return;
+        }
+        const target = targetSha === undefined ? undefined : await resolveImmutableGatewayRelease(deps, targetSha);
+        if (target && "error" in target) {
+          res.status(target.error.status).json(target.error.body);
+          return;
+        }
+        if (target) res.set("Cache-Control", "no-store");
         res.json(await readFleetStateSections(store, {
           sections,
+          target: target?.ok,
           operationStatuses,
           platformArtifact: deps.platformArtifact,
           readInstalledSharedRelease: deps.readInstalledSharedRelease,

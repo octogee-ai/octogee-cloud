@@ -4,7 +4,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { releasePayloadHash, type ReleasePayload } from "@octogee/shared/types/gateway-releases";
 import { SHARED_POOL_SCALER_CREATOR } from "@octogee/shared/types/shared-gateway-pool";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
-import { createAdminFleetMutationRunner } from "./admin-fleet-router.js";
+import { addAdminFleetRoutes, createAdminFleetMutationRunner } from "./admin-fleet-router.js";
+import { centralGatewayReleasePayload, type ReleaseDigestManifest } from "./artifact-registry.js";
 import { addAdminSharedPoolRoutes, readFleetState } from "./admin-shared-pool-router.js";
 import { readFleetStateSections, type GatewayKubernetesReader, type SourceRecoveryPendingReader } from "./fleet-state-sections.js";
 import type { PlatformStateStore } from "./platform-state/store.js";
@@ -16,6 +17,14 @@ const NOW = 2_000_000;
 const CONTROLLER_STARTED_AT = 100;
 const PLATFORM: ReleasePayload = { imageRepository: "registry.example/gateway", imageTag: `abc1234@sha256:${"a".repeat(64)}` };
 const PREVIOUS: ReleasePayload = { imageRepository: "registry.example/gateway", imageTag: `def5678@sha256:${"d".repeat(64)}` };
+const manifest: ReleaseDigestManifest = {
+  sourceSha: "a".repeat(40), manifestDigest: `sha256:${"e".repeat(64)}`, openclawVersion: "2026.12.8",
+  openclawSourceSha: "b".repeat(40), repository: "registry.example/images",
+  surfaces: { gateway: {
+    "octogee-gateway": `sha256:${"a".repeat(64)}`, "octogee-gateway-builder": `sha256:${"b".repeat(64)}`,
+    "gateway-edge": `sha256:${"c".repeat(64)}`,
+  }, platform: {} },
+};
 
 const reader: GatewayKubernetesReader = (runtime) => runtime === null
   ? { kubernetes: { status: "unknown", totalPods: null, readyPods: null, ageMs: null }, kubernetesObservedAt: null }
@@ -32,6 +41,8 @@ function app(options: { readInstalledSharedRelease?: () => Promise<boolean>; pla
   addAdminSharedPoolRoutes(server, {
     store: platformStore,
     platformArtifact: PLATFORM,
+    releaseEnvironment: "test",
+    releaseAuthority: { resolveManifest: async () => manifest, aliasesFor: vi.fn(), keepTagsFor: vi.fn(), ensureAliases: vi.fn() },
     readInstalledSharedRelease: options.readInstalledSharedRelease,
     controllerStartedAt: CONTROLLER_STARTED_AT,
     journal: createAdminFleetMutationRunner(platformStore),
@@ -326,6 +337,197 @@ describe("GET /fleet/state sections", () => {
     await request(app({ platformStore: tracked })).get("/fleet/state?sections=config").expect(200);
 
     expect(reads.filter((read) => read !== "config.orchestrator.get")).toEqual([]);
+  });
+});
+
+describe("target release assessment", () => {
+  const shared = "shared-aaaaaaaaaaaa";
+  const isolated = "alice-isolated";
+  const target = centralGatewayReleasePayload(manifest);
+  const url = `/fleet/state?sections=releases&targetSourceSha=${manifest.sourceSha}`;
+  const source = { ...target, openclawSourceSha: "f".repeat(40) };
+  const lease = { status: "parked", leaseId: "lease", generation: 1, targetGatewayId: isolated };
+  const assignment = {
+    uid: "uid-a", slug: "alice", state: "serving", source: "repair", createdAt: 1, updatedAt: 1, updatedByOperationId: null,
+  };
+
+  function parked(payload: ReleasePayload = source) {
+    seedGateway(shared, {}, target);
+    Object.assign(records.get(`glmGateways/${shared}`)!.heartbeat as Data, { version: target.imageTag.split("@")[0] });
+    seedGateway(isolated, {
+      desiredStatus: "paused", gatewayClass: "isolated", ownerUid: "uid-a", builderSlug: "alice",
+      allocation: { kind: "disposable-builder", claimedByUid: "uid-a", leaseId: "lease", generation: 1 },
+    }, payload);
+    records.set("users/uid-a", { username: "alice", provisioning: {
+      status: "complete", homeDisk: { id: "234" }, openclaw: { gatewayId: shared, activationLease: lease },
+    } });
+    records.set(`gateways/${shared}/assignments/uid-a`, { ...assignment, gatewayId: shared, epoch: 3 });
+    const runtime = records.get(`glmGateways/${isolated}`)!;
+    const gateway = (payload.profileImages as { isolated: ReleasePayload }).isolated;
+    const image = (name: string, { imageRepository, imageTag }: ReleasePayload) => ({
+      name, running: true, imageReference: `${imageRepository}:${imageTag}`,
+      digests: [`${imageRepository}@${imageTag.split("@")[1]}`],
+    });
+    Object.assign(runtime, { runtime: "gce-vm", openclawHealthyBuild: payload.openclawSourceSha,
+      vm: { status: "SUSPENDED", instanceId: "123", startedAt: 1 },
+      vmImages: { observedAt: NOW - 1, instanceId: "123", containers: [image("gateway", gateway), image("gateway-edge", payload.gatewayEdgeImage!)] } });
+    return runtime;
+  }
+
+  function operation(status: string, output = {}, overrides = {}) {
+    records.set("glmOperations/last", {
+      kind: "prewarm-gateway", status, gatewayId: isolated, inputUid: "uid-a", steps: [], createdBy: "test", createdAt: NOW - 2,
+      completedAt: NOW - 1, input: { uid: "uid-a", gatewayId: isolated, mode: "guest-release", generation: 1,
+        payload: target, sourceSha: manifest.sourceSha, environmentRollout: true, ...overrides }, output,
+    });
+  }
+
+  async function assess() {
+    const res = await request(app()).get(url);
+    expect(res.status, res.body.error).toBe(200);
+    return res.body.gatewayReleaseAssessment.gateways[isolated];
+  }
+
+  it("requires a verified target and release selection", async () => {
+    await request(app()).get("/fleet/state?sections=releases&targetSourceSha=bad").expect(400);
+    await request(app()).get(`${url}&targetSourceSha=${manifest.sourceSha}`).expect(400);
+    await request(app()).get(`/fleet/state?targetSourceSha=${manifest.sourceSha}`).expect(400);
+    await request(app()).get(`/fleet/state?sections=users&targetSourceSha=${manifest.sourceSha}`).expect(400);
+    await request(app()).get(url.replace(manifest.sourceSha, "b".repeat(40))).expect(409);
+    expect((await request(app()).get("/fleet/state?sections=releases")).body.gatewayReleaseAssessment).toBeUndefined();
+  });
+
+  it("covers every nonretired root and requires Shared installation evidence", async () => {
+    parked();
+    seedGateway("retired", { desiredStatus: "retired" });
+    const hash = releasePayloadHash(target);
+    const read = Object.assign(vi.fn(async () => false), { installedPayloadHash: async () => hash });
+    const res = await request(app({ readInstalledSharedRelease: read })).get(url).expect(200);
+    expect(res.body.gatewayReleaseAssessment).toMatchObject({ sourceSha: manifest.sourceSha, payloadHash: hash,
+      gateways: { [shared]: { state: "current", action: "none" }, [isolated]: { state: "pending", action: "prewarm" } } });
+    expect(res.body.gatewayReleaseAssessment.gateways.retired).toBeUndefined();
+    expect(res.body.users).toBeUndefined();
+    const missing = await request(app()).get(url).expect(200);
+    expect(missing.body.gatewayReleaseAssessment.gateways[shared].state).toBe("blocked");
+    records.delete(`glmGateways/${shared}`);
+    const stale = await request(app({ readInstalledSharedRelease: read })).get(url).expect(200);
+    expect(stale.body.gatewayReleaseAssessment.gateways[shared]).toMatchObject({ state: "blocked", reason: expect.stringContaining("missing-runtime") });
+  });
+
+  it("exposes only the same target assessment to the release status CLI", async () => {
+    parked();
+    const server = express();
+    addAdminFleetRoutes(server, {
+      store: store(), accounts: { get: vi.fn(), getMany: vi.fn(), list: vi.fn() },
+      logger: { info: vi.fn(), warn: vi.fn() }, provisionGatewayAuthSecret: vi.fn(), listGatewayBuilds: vi.fn(),
+      suspendAuthUser: vi.fn(), revokeConnectorGrantsForUser: vi.fn(), releaseEnvironment: "test",
+      releaseAuthority: { resolveManifest: async () => manifest, aliasesFor: vi.fn(), keepTagsFor: vi.fn(), ensureAliases: vi.fn() },
+    });
+    const fleet = await request(app()).get(url).expect(200);
+    const status = await request(server).get(`/release-status?targetSourceSha=${manifest.sourceSha}`).expect(200);
+    expect(status.body).toEqual({ gatewayReleaseAssessment: fleet.body.gatewayReleaseAssessment });
+    await request(server).get("/release-status?targetSourceSha=bad").expect(400);
+  });
+
+  it("requires the live guest identity and original instance receipt, ignoring Shared-only changes", async () => {
+    const runtime = parked({ ...target, imageTag: target.imageTag.replace(/@.+$/, "@sha256:" + "d".repeat(64)) });
+    expect(await assess()).toMatchObject({ state: "current", action: "none" });
+    Object.assign(runtime.vm as Data, { startedAt: NOW });
+    expect(await assess()).toMatchObject({ state: "blocked", action: "none" });
+    Object.assign(runtime.vmImages as Data, { instanceId: "another" });
+    expect(await assess()).toMatchObject({ state: "pending", action: "prewarm" });
+    records.delete(`gateways/${isolated}/releases/1`);
+    expect(await assess()).toMatchObject({ state: "blocked", action: "none" });
+  });
+
+  it("never prewarms a paused assigned VM and sends its active owner to live reconciliation", async () => {
+    const runtime = parked();
+    const user = records.get("users/uid-a")!.provisioning as Data;
+    user.openclaw = { gatewayId: isolated, activationLease: { ...lease, status: "active" } };
+    records.delete(`gateways/${shared}/assignments/uid-a`);
+    records.set(`gateways/${isolated}/assignments/uid-a`, { ...assignment, gatewayId: isolated, epoch: 4 });
+    expect(await assess()).toMatchObject({ state: "blocked", action: "none" });
+    records.get(`gateways/${isolated}`)!.desiredStatus = "running";
+    Object.assign(runtime.vm as Data, { status: "RUNNING" });
+    expect(await assess()).toMatchObject({ state: "pending", action: "reconcile-live" });
+    runtime.openclawHealthyBuild = "e".repeat(40);
+    expect(await assess()).toMatchObject({ state: "blocked", action: "none" });
+    runtime.openclawHealthyBuild = source.openclawSourceSha;
+    Object.assign(runtime.vmImages as Data, { observedAt: 1 });
+    expect(await assess()).toMatchObject({ state: "blocked", action: "none" });
+  });
+
+  it("treats changes to the installed edge as drift despite a matching OpenClaw build", async () => {
+    const edge = target.gatewayEdgeImage!;
+    parked({ ...target, gatewayEdgeImage: { ...edge, imageTag: edge.imageTag.replace(/@.+$/, "@sha256:" + "d".repeat(64)) } });
+    expect(await assess()).toMatchObject({ state: "pending", action: "prewarm" });
+  });
+
+  it("refuses to schedule work that environment admission would decline for an operator selection", async () => {
+    parked();
+    records.set("glmOperations/selection", {
+      kind: "migrate-user", inputUid: "uid-a", origin: "operator", status: "succeeded", createdAt: NOW - 1,
+      input: { uid: "uid-a", source: "operator-durable-rebuild", durableRebuild: true }, steps: [],
+    });
+    expect(await assess()).toMatchObject({ state: "deferred", action: "none", reason: expect.stringContaining("selection") });
+  });
+
+  it("holds a preparing durable rebuild and fails closed for malformed custody", async () => {
+    const runtime = parked(target);
+    runtime.vmHome = { durableRebuildCandidate: {
+      phase: "preparing", uid: "uid-a", sourceGatewayId: shared, sourceAssignmentEpoch: 3,
+      targetRelease: { release: 1, payloadHash: releasePayloadHash(target), openclawSourceSha: manifest.openclawSourceSha },
+    } };
+    expect(await assess()).toMatchObject({ state: "deferred", action: "none", reason: expect.stringContaining("durable rebuild") });
+    runtime.vmHome = { durableRebuildCandidate: {} };
+    expect(await assess()).toMatchObject({ state: "blocked", action: "none" });
+  });
+
+  it("blocks an unsuspended VM, a runtime restart fence and an owner under recovery", async () => {
+    const runtime = parked();
+    Object.assign(runtime.vm as Data, { status: "STOPPED" });
+    expect(await assess()).toMatchObject({ state: "blocked", action: "none", reason: expect.stringContaining("suspended") });
+    Object.assign(runtime.vm as Data, { status: "SUSPENDED" });
+    const root = records.get(`gateways/${isolated}`)!;
+    root.runtimeRestartFence = { gatewayId: isolated, kind: "restart", phase: "started", startedAt: NOW };
+    expect(await assess()).toMatchObject({ state: "blocked", action: "none", reason: expect.stringContaining("restart") });
+    delete root.runtimeRestartFence;
+    Object.assign(records.get("users/uid-a")!.provisioning as Data, { computerRecovery: { gatewayId: isolated, operationId: "op-1" } });
+    expect(await assess()).toMatchObject({ state: "blocked", action: "none", reason: expect.stringContaining("recovery") });
+  });
+
+  it("distinguishes an older target in flight from a successful operation without installed evidence", async () => {
+    parked();
+    operation("running", {}, { sourceSha: "d".repeat(40) });
+    expect(await assess()).toMatchObject({ state: "superseded", action: "none" });
+    operation("succeeded", { prewarmState: "parked" });
+    expect(await assess()).toMatchObject({ state: "pending", action: "prewarm" });
+  });
+
+  it.each([["pending", "queued"], ["running", "upgrading"], ["failed", "failed"], ["rolled-back", "failed"]])(
+    "observes %s prewarm work despite the client's requested operation filters", async (status, expected) => {
+      parked();
+      operation(status);
+      expect(await assess()).toMatchObject({ state: expected, action: "none" });
+    });
+
+  it("does not report success or reschedule unchanged refusals for the same target and allocation", async () => {
+    parked();
+    operation("succeeded", { prewarmState: "ineligible", ineligibleReason: "disk changed" });
+    expect(await assess()).toMatchObject({ state: "blocked", action: "none", reason: "disk changed" });
+    const root = records.get(`gateways/${isolated}`)!;
+    root.updatedAt = NOW;
+    expect(await assess()).toMatchObject({ state: "pending", action: "prewarm" });
+    root.updatedAt = 10;
+    records.get("glmOperations/last")!.completedAt = NOW - 15 * 60_000;
+    expect(await assess()).toMatchObject({ state: "pending", action: "prewarm" });
+    operation("failed");
+    records.get("glmOperations/last")!.completedAt = NOW - 5 * 60_000;
+    expect(await assess()).toMatchObject({ state: "pending", action: "prewarm" });
+    operation("succeeded", { prewarmState: "ineligible" }, { generation: 0 });
+    expect(await assess()).toMatchObject({ state: "pending", action: "prewarm" });
+    operation("succeeded", { prewarmState: "ineligible" }, { payload: source });
+    expect(await assess()).toMatchObject({ state: "pending", action: "prewarm" });
   });
 });
 

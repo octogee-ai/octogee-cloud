@@ -212,3 +212,55 @@ describe("who did it, in the operations journal", () => {
     expect(res.body.operation).toMatchObject({ id: "op-admin-page", createdBy: "uid-admin", actorEmail: "admin@example.com" });
   });
 });
+
+describe("retained release diagnostics and return", () => {
+  const scope = { leaseId: "lease-a", generation: 7 };
+  const url = "/users/uid-owner/activation-lease/return";
+  const active = { ...scope, targetGatewayId: ISOLATED, status: "active" };
+
+  it("returns the selected owner's retained computer, empty roster and serving Shared assignment", async () => {
+    const { app } = harness(fleet({ ...active, status: "parked" }, SHARED, {
+      [`gateways/${ISOLATED}`]: isolatedRoot(scope, { desiredStatus: "paused" }),
+      "gateways/unrelated": gatewayRoot("unrelated"),
+    }));
+    const path = "/users/uid-owner/retained-release";
+    const { body } = await request(app).get(path).expect(200);
+    expect(body.gateways).toHaveLength(2);
+    expect(body.gateways).toContainEqual(expect.objectContaining({ gatewayId: ISOLATED, latestRelease: 1, assignmentCount: 0 }));
+    expect(body.assignments).toMatchObject([{ uid: "uid-owner", gatewayId: SHARED }]);
+    expect(Object.keys(body.gatewayReleases).sort()).toEqual([ISOLATED, SHARED].sort());
+    expect(body.user).toMatchObject({ homeArchived: false, durableSelection: false });
+    expect(body.runtimes).toContainEqual(expect.objectContaining({ gatewayId: ISOLATED, installed: false }));
+    expect(body.user.activationLease).toMatchObject({ ...scope, status: "parked" });
+    await request(app).get(path + "?targetSourceSha=bad").expect(400);
+    await request(app).get("/users/unknown/retained-release").expect(404);
+  });
+
+  it.each(["parked", "ineligible", "demand-won"])("only reports completed environment prewarms with a parked outcome (%s)", async prewarmState => {
+    const { app } = harness(fleet({ ...active, status: "parked" }, SHARED, {
+      [`gateways/${ISOLATED}`]: isolatedRoot(scope, { desiredStatus: "paused" }),
+      [`${GLM_OPERATIONS_COLLECTION}/op-upgrade`]: {
+        kind: "prewarm-gateway", status: "succeeded", gatewayId: ISOLATED, inputUid: "uid-owner",
+        createdAt: 1, completedAt: 5, createdBy: "controller", steps: [],
+        input: { uid: "uid-owner", gatewayId: ISOLATED, environmentRollout: true, mode: "guest-release", generation: 7, sourceSha: "a".repeat(40) },
+        output: { prewarmState, instanceId: "123", bootDiskId: "456", homeDiskId: "789", release: 2, guestVerifiedAt: 4 },
+      },
+    }));
+    const { body } = await request(app).get("/users/uid-owner/retained-release").expect(200);
+    if (prewarmState === "parked") expect(body.prewarm).toMatchObject({ operationId: "op-upgrade", generation: 7, release: 2 });
+    else expect(body.prewarm).toBeNull();
+  });
+
+  it("requests normal placement return once and refuses stale or unowned generations", async () => {
+    const { app } = harness(fleet(active, ISOLATED, { [`gateways/${ISOLATED}`]: isolatedRoot(scope) }));
+    await request(app).post(url + "?dryRun=true").send({ ...scope, generation: 6 }).expect(409);
+    await request(app).post(url).send({ ...scope, force: true }).expect(400);
+    await request(app).post(url).send({ ...scope, generation: 6 }).expect(409);
+    await request(app).post(url).send(scope).expect(202);
+    await request(app).post(url).send(scope).expect(200);
+    const { body } = await request(app).get("/users/uid-owner/retained-release").expect(200);
+    expect(body.user.activationLease).toMatchObject({ ...active, returnRequestedBy: "operator", returnRequestedAt: expect.any(Number) });
+    const lost = harness(fleet(active, ISOLATED, { [`gateways/${ISOLATED}`]: isolatedRoot(scope, { ownerUid: "other" }) }));
+    await request(lost.app).post(url).send(scope).expect(409);
+  });
+});

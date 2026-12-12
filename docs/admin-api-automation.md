@@ -123,6 +123,31 @@ repeated `sections` parameter, answers `400`.
   inferred from anything else.
 - `releases` includes the three release fields described above. Without a platform
   artifact, `platformCurrentSharedGatewayIds` is empty.
+  Add `&targetSourceSha=<full source SHA>` to a request selecting `releases`
+  to include `gatewayReleaseAssessment`. The authenticated
+  `GET /release-status?targetSourceSha=<full source SHA>` returns just this
+  field. Both routes resolve the immutable release and return its `sourceSha`,
+  `payloadHash` and a `gateways` map keyed by every nonretired gateway ID.
+  Each entry has a `state`, `action`, human-readable `reason` and optional
+  `since` in epoch milliseconds. The product applies its pins and operator
+  exclusions separately.
+
+  Only `current` proves installation. Shared requires the target live release,
+  verified deployed software and a converged runtime. A retained VM requires
+  a live release with matching isolated gateway and edge image digests and
+  OpenClaw source, plus an installed image receipt for that instance.
+  A suspended guest can retain its receipt while parked. A running guest needs
+  a fresh receipt. A successful operation alone never proves installation.
+
+  Act only on `pending` rows with action `prewarm` (empty suspended Builder)
+  or `reconcile-live` (serving Builder with an active lease). Shared replacement
+  remains with the pool controller. Other states carry action `none`.
+  `queued`, `upgrading` and `superseded` indicate work in flight.
+  `deferred`, `blocked` and `failed` explain why to wait or investigate.
+  A recorded refusal on the last environment prewarm holds the same guest
+  target and allocation for 15 minutes or until the owner or gateway changes.
+  Failed attempts and older refusals without reasons have a five-minute retry
+  delay.
 - `migrations`: the `migrate-user` operations that are `pending` or
   `running`, whatever `?operationStatus=` says. Each carries
   `sourceRecoveryPending` (see [Source recovery](#source-recovery)).
@@ -1345,3 +1370,21 @@ schedules it already restored.
 With `?dryRun=true`, `retry` and `release` run their checks and answer the
 plan or the same `409` without writing anything. An `Idempotency-Key`
 identifies one attempt, as for `restore-serving`.
+
+### Retained Builder diagnostics
+
+Authenticated operators can read `GET /users/:uid/retained-release` for one
+customer's placement, lease, snapshot custody, owned Builder assignments,
+VM identity and installed image observations. The `installed` field uses the
+same live guest checks as the fleet assessment. The optional `prewarm` receipt
+reports the most recent environment guest update only if it succeeded and
+parked the current lease's VM. Compare its generation, release, instance and
+disks with the observed machine before relying on that receipt. Add `?targetSourceSha=<full SHA>`
+to resolve the immutable target in the same response. The snapshot includes
+the customer's current Shared gateway without other customers' assignments.
+
+`POST /users/:uid/activation-lease/return` takes `{"leaseId":"…","generation":7}`.
+The journal records the operator. A matching active, serving Builder owned by
+the customer receives a normal return request (202, or 200 if already requested).
+A stale lease or mismatched allocation returns 409. Wait for placement to move
+to Shared and the Builder to park before counting a successful return.
