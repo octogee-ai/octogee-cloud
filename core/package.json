@@ -1719,7 +1719,7 @@
     "ws": "^8.23.1"
   },
   "devDependencies": {
-    "@aws-sdk/client-sts": "^3.1179.0",
+    "@aws-sdk/client-sts": "^3.1185.0",
     "@google-cloud/kms": "^6.4.0",
     "@google-cloud/storage": "^8.4.0",
     "@octogee/core-testing": "workspace:*",
