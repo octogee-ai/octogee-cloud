@@ -10,7 +10,7 @@ octogee_deployment_command() {
   local command="${1:-}" scripts
   scripts="$(cd "$(dirname "${BASH_SOURCE[0]}")/../scripts" && pwd)"
   case "$command" in
-    verify-secrets|package-umbrella-chart|setup-cloud-sql|setup-secrets|setup-mattermost|setup-gitea|verify-env) ;;
+    verify-secrets|package-umbrella-chart|setup-cloud-sql|setup-secrets|setup-mattermost|setup-gitea|verify-env|teardown-env) ;;
     reconcile-pvc-snapshot-schedules) scripts="$scripts/ops" ;;
     *) printf 'Unknown deployment command: %s\n' "$command" >&2; return 2 ;;
   esac

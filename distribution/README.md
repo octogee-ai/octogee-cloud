@@ -34,10 +34,14 @@ read one field. The file also provides `read_env_file_value`,
 `github_oauth_env_file_for_target` and `github_oauth_verify_redirect`.
 `octogee_deployment_command` forwards arguments to a named installer command.
 Supported names are `package-umbrella-chart`, `verify-secrets`, `verify-env`,
-`setup-cloud-sql`, `setup-secrets`, `setup-mattermost`, `setup-gitea` and
-`reconcile-pvc-snapshot-schedules`. Setup, reconciliation and repair flags
+`teardown-env`, `setup-cloud-sql`, `setup-secrets`, `setup-mattermost`, `setup-gitea` and
+`reconcile-pvc-snapshot-schedules`. Teardown, setup, reconciliation and repair flags
 can change live resources. Use the [installation guide](../docs/gke.md)
 and the selected command's help before running them.
+
+For an existing installation that predates separate product release manifests,
+run `tsx distribution/render-release-helm-values.ts <40-character-source-sha>`
+with registry read access. This produces the legacy Helm values on stdout.
 
 ## Integration tests
 
