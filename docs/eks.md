@@ -68,8 +68,7 @@ state directory and in a Secret in the cluster.
   own for the platform makes it easy to see and remove what it costs.
 - The AWS CLI v2, eksctl, kubectl, Helm (tested with Helm 4.3), Docker (only
   `docker buildx imagetools`, to read image digests), Node.js 24, openssl,
-  ssh-keygen, git, and the GitHub CLI (`gh`) to find the release or build to
-  check out.
+  ssh-keygen and git. The smoke-tested main path also uses GitHub CLI (`gh`).
 - Go, to install `octogee-fleet`.
 - A model provider key. OpenRouter is recommended;
   [Model provider keys](kind.md#model-provider-keys) says where to get each one
@@ -128,12 +127,18 @@ The script stores every provider key exported in its environment:
 do not mean to give the cluster before you run it.
 
 The installer pulls the images published for your checkout’s commit and uses
-that checkout’s Helm chart. For the Control UI walkthrough, start with a
-published build that includes Project home.
+that checkout’s Helm chart. Choose **one** of these paths.
 
-Cloud v0.3.0 predates Project home. For this walkthrough, select a published
-commit that includes `scripts/ops/project-home.mjs`. This checks the newest
-`main` commit whose kind smoke passed before switching and installing.
+**Tagged release.** [Cloud v0.4.3](https://github.com/octogee-ai/octogee-cloud/releases/tag/v0.4.3)
+includes Project home and the Medium profile. Its smoke tests use Fleet v0.6.0.
+
+```bash
+git checkout v0.4.3 && scripts/ops/eks-install.sh up
+```
+
+**Smoke-tested main build.** For newer changes, sign in to GitHub CLI
+(`gh auth login` if needed). This checks that the latest passing build
+includes the Medium profile before switching and installing.
 
 ```bash
 git fetch origin main
@@ -146,8 +151,8 @@ else
 fi
 ```
 
-If you are following a [tagged release](https://github.com/octogee-ai/octogee-cloud/releases/latest),
-use the guide and Fleet version in that checkout. v0.1.0 uses
+For another [tagged release](https://github.com/octogee-ai/octogee-cloud/releases/latest),
+use its guide and the Fleet version in its release notes. v0.1.0 uses
 [earlier directory names](legacy-names.md#source-directories-in-v010).
 
 If your commit has no images, the script stops before it creates anything and
@@ -274,7 +279,9 @@ go install "github.com/octogee-ai/octogee-fleet@${fleet_commit:?Missing Fleet pi
 ```
 
 Run this from the selected Cloud checkout. It installs the exact Fleet
-commit used by that checkout’s kind smoke tests.
+commit used by that checkout’s kind smoke tests. If the shell cannot find
+`octogee-fleet`, add Go’s binary directory (usually `~/go/bin`) to your
+`PATH`. Check the installed version with `octogee-fleet --version`.
 
 `up` ends by printing the variables to set in every terminal you use for the
 cluster, and the port-forward the command line needs. With the default

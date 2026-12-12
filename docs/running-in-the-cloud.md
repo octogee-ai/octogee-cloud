@@ -1,10 +1,14 @@
 # Running the foundation in the cloud
 
+> This guide covers the MIT-licensed Enterprise stack with bundled Mattermost
+> and Gitea. For Slack or Microsoft Teams with GitHub, use the
+> [connector installation](connectors.md) and [feature walkthrough](software-factory.md).
+
 Install one OpenClaw gateway, Mattermost, and Gitea on Google Kubernetes Engine
 (GKE) or Amazon Elastic Kubernetes Service (EKS). The installer connects them
 to managed PostgreSQL and object storage, then configures HTTPS for chat and Git.
 
-Use `install.sh --target=gcp` for Google Cloud or `--target=aws` for AWS. These
+Use `install.sh --target=enterprise-gcp` for Google Cloud or `--target=enterprise-aws` for AWS. These
 are the cloud foundation installations. For user placement, shared gateways,
 and the model broker, follow the full platform guides for
 [kind](kind.md), [GKE](gke.md), or [EKS](eks.md).
@@ -105,7 +109,7 @@ Download the installer, review it, and run it:
 ```bash
 curl -fsSLo install.sh https://raw.githubusercontent.com/octogee-ai/octogee-cloud/main/install.sh
 # Review install.sh before running it.
-bash install.sh --target=gcp
+bash install.sh --target=enterprise-gcp
 ```
 
 The installer connects to GKE through its DNS endpoint using your Google Cloud
@@ -137,7 +141,7 @@ Download the installer, review it, and run it:
 ```bash
 curl -fsSLo install.sh https://raw.githubusercontent.com/octogee-ai/octogee-cloud/main/install.sh
 # Review install.sh before running it.
-bash install.sh --target=aws
+bash install.sh --target=enterprise-aws
 ```
 
 ## Finish the install

@@ -49,6 +49,33 @@ beforeEach(() => {
 afterEach(() => host.remove());
 
 describe("choosing where it runs", () => {
+  it.each(["slack", "teams"])("uses only the %s connector when its channel is configured", (target) => {
+    stubUname(host, "Linux", "6.17.0");
+    host.stub("node", "exit 0");
+    const setting = target === "slack" ? "SLACK_CHANNEL_ID" : "MSTEAMS_CHANNEL_ID";
+    const run = install(["--yes"], { [setting]: "pilot" });
+    expect(run.status).toBe(0);
+    expect(host.calls().at(-1)).toContain("/deploy/connectors/start.mjs " + target);
+    expect(ranRecipes()).toEqual([]);
+  });
+
+  it("checks connector settings without installing from a remote checkout", () => {
+    stubUname(host, "Linux", "6.17.0");
+    host.stub("node", "exit 0");
+    const run = install(["--target=teams", "--check-only"]);
+    expect(run.status).toBe(0);
+    expect(host.calls().at(-1)).toContain("/deploy/connectors/start.mjs teams --check-only");
+    expect(ranRecipes()).toEqual([]);
+  });
+
+  it("keeps the bundled stack behind an explicit Enterprise target", () => {
+    stubUname(host, "Linux", "6.17.0");
+    stubTools(LOCAL_TOOLS);
+    const run = install(["--target=enterprise-local", "--yes"]);
+    expect(run.status).toBe(0);
+    expect(ranRecipes()).toEqual(["ran deploy/local/up.sh", "ran deploy/local/check.sh"]);
+  });
+
   it("stops in Git Bash and points to WSL2", () => {
     stubUname(host, "MINGW64_NT-10.0-26100", "3.5.4");
     const run = install(["--target=local"]);

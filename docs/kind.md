@@ -38,7 +38,7 @@ Gitea. The OpenClaw Control UI is available on isolated gateways.
 - kind, kubectl and Helm (tested with kind 0.33, kubectl 1.36 and Helm 4.3)
 - Node.js 24
 - openssl, ssh-keygen and git
-- the GitHub CLI, `gh`, if you want to select a published release or a smoke-tested commit
+- the GitHub CLI, `gh`, to select a smoke-tested main commit or look up the latest tag
 - Go, to install the `octogee-fleet` command line
 - a model provider key, so agents can reply. The script will not install
   without one. OpenRouter is recommended; [Model provider keys](#model-provider-keys)
@@ -99,11 +99,23 @@ stores. Unset any key you want to keep out of this cluster.
 
 ### Use published images
 
-Pulling images is the quickest path on an amd64 host. The published images are
-`linux/amd64` only, so on an arm64 host, such as an Apple Silicon Mac, use the
-source build below. Select the latest `main` commit whose
-kind smoke passed, and check that its checkout has Project home’s port-forward
-helper before switching to it.
+Published images run on `linux/amd64`. On an arm64 host, such as an Apple
+Silicon Mac, [build from source](#build-from-this-checkout) for shared gateways.
+The [isolated gateway](#an-isolated-gateway) requires amd64.
+
+On amd64, choose **one** of these paths from the repository root.
+
+**Tagged release.** [Cloud v0.4.3](https://github.com/octogee-ai/octogee-cloud/releases/tag/v0.4.3)
+includes Project home and was tested with Fleet v0.6.0. The
+[Fleet installation step](#operate-the-fleet) reads the pin from the checkout.
+
+```bash
+git checkout v0.4.3 && scripts/ops/kind-install.sh up --pull
+```
+
+**Smoke-tested main build.** For newer changes, sign in to GitHub CLI
+(`gh auth login` if needed). This checks that the latest passing build
+has the Project home helper before switching and installing.
 
 ```bash
 git fetch origin main
@@ -116,9 +128,9 @@ else
 fi
 ```
 
-For a tagged release, use the guide and Fleet version in that tag. Cloud
-v0.3.0 predates Project home. Check a newer tag for
-`scripts/ops/project-home.mjs` if you want this workflow.
+For another [published release](https://github.com/octogee-ai/octogee-cloud/releases/latest),
+use its guide, images and the Fleet version in its release notes. To select
+the latest tag before installing, use GitHub CLI from a clean checkout.
 
 ```bash
 git checkout "$(gh release view -R octogee-ai/octogee-cloud --json tagName --jq .tagName)"

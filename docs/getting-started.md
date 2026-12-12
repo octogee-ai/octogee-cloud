@@ -1,5 +1,9 @@
 # Getting started
 
+> This guide covers the MIT-licensed Enterprise stack with bundled Mattermost
+> and Gitea. For Slack or Microsoft Teams with GitHub, use the
+> [connector installation](connectors.md) and [feature walkthrough](software-factory.md).
+
 Lin has a planting calendar to build. Ada wants to review the exact change before
 using it. They start in a private project. Lin opens the **OpenClaw Control UI**
 on a Medium gateway, asks the project agent to write and test the calendar, and
@@ -46,9 +50,26 @@ cloud capacity that stays billable while provisioned.
 **1. Get the matching installer and images.** Start with a billing-enabled
 Google Cloud project or AWS account, a model provider key, and the tools in
 your provider guide. Both paths use Bash, Node.js 24, kubectl, Helm, Docker
-Buildx, git, `gh`, OpenSSL, and ssh-keygen. GKE also needs the Google Cloud CLI
-and its GKE auth plugin. EKS needs the AWS CLI and eksctl. The example below
-installs the tested Fleet CLI with Go.
+Buildx, git, OpenSSL, and ssh-keygen. GKE also needs the Google Cloud CLI
+and its GKE auth plugin. EKS needs the AWS CLI and eksctl. Install Go for the
+Fleet CLI. Choose one of the two paths below to match Cloud, images and Fleet.
+
+**Tagged release.** [Cloud v0.4.3](https://github.com/octogee-ai/octogee-cloud/releases/tag/v0.4.3)
+includes Project home and the Medium profile. Its release notes and smoke tests
+specify Fleet v0.6.0. Use that version here. The v0.4.3 copy of this page
+lists an older CLI. From a fresh directory, run the following in Bash.
+
+```bash
+git clone --branch v0.4.3 https://github.com/octogee-ai/octogee-cloud.git
+cd octogee-cloud
+go install github.com/octogee-ai/octogee-fleet@v0.6.0
+export PATH="${GOBIN:-$(go env GOPATH)/bin}:$PATH"
+octogee-fleet --version
+```
+
+**Smoke-tested main build.** To try newer changes, sign in to GitHub CLI
+(`gh auth login` if needed). Start in a fresh directory, or skip the first
+two lines if you are already at the root of a clean Cloud checkout.
 
 ```bash
 git clone https://github.com/octogee-ai/octogee-cloud.git
@@ -62,15 +83,15 @@ if [ -n "$sha" ] && git cat-file -e "$sha:docs/examples/pod-m.json" 2>/dev/null;
   git checkout "$sha" && (
     fleet_commit=$(sed -n 's/^  OCTOGEE_FLEET_COMMIT: //p' .github/workflows/kind-smoke.yml)
     go install "github.com/octogee-ai/octogee-fleet@${fleet_commit:?Missing Fleet pin}"
-  ) && export PATH="$(go env GOPATH)/bin:$PATH"
+  ) && export PATH="${GOBIN:-$(go env GOPATH)/bin}:$PATH" && octogee-fleet --version
 else
   printf '%s\n' 'Wait for the Medium walkthrough build to pass Kind smoke before installing.'
 fi
 ```
 
-Continue after checking out a passing build that contains the profile.
-Cloud v0.3.0 predates Project home. The provider installer fetches the images
-for your checkout. Export a supported model provider key in the same shell.
+Continue only after checkout and Fleet installation succeed. The provider
+installer fetches the images for your checkout. Export a supported model
+provider key in the same shell.
 For OpenRouter, run `read -rs OPENROUTER_API_KEY && export OPENROUTER_API_KEY`,
 paste the key, and press Enter. The installer uses all supported keys exported
 in that shell. [Model provider options](kind.md#model-provider-keys)
@@ -121,8 +142,9 @@ Look for ready replicas for `glm-controller`, `octogee-api`, `gateway-router`,
 output gives the state directory and connection details for this cluster.
 
 **3. Provision the two people.** In a second terminal at the repository root,
-export the same `FLEET_ENV`, `STATE`, and `OCTOGEE_FLEET_CONFIG`. Create a
-shared gateway and wait for `gateway ls` to show `shared-a` is ready.
+export the same `FLEET_ENV`, `STATE`, and `OCTOGEE_FLEET_CONFIG`. Repeat the
+`PATH` export from step 1 if needed. Create a shared gateway and wait for
+`gateway ls` to show `shared-a` is ready.
 
 ```bash
 octogee-fleet --env="$FLEET_ENV" gateway add --id=shared-a --apply
@@ -288,33 +310,40 @@ The single-agent foundation below can be run without installing Fleet.
 
 ## Install
 
-Download the installer, review it, and run it with Bash. These commands work
-from a terminal on macOS or Linux, or inside WSL2 on Windows:
+For the single-agent foundation, use a terminal on macOS or Linux, or WSL2
+on Windows. **If you already have a Cloud checkout**, run the installer
+from its root and skip the download. The installer uses that checkout.
+
+**For a fresh install**, download the installer into an empty directory
+outside any checkout. Review it before running it.
 
 ```bash
 curl -fsSLo install.sh https://raw.githubusercontent.com/octogee-ai/octogee-cloud/main/install.sh
-# Review install.sh before running it.
-bash install.sh --target=local
+cat install.sh
 ```
 
-The installer checks your machine and gives instructions for missing tools.
-It then shows what it will create and asks for confirmation. It checks out the
-repository at `~/octogee-cloud` by default. Run the `deploy/` commands below
-from that checkout:
+From either location, check prerequisites without installing anything.
 
 ```bash
-cd ~/octogee-cloud
+bash install.sh --target=enterprise-local --check-only
 ```
 
-To check your machine without installing, or to run without questions:
-
-```bash
-bash install.sh --target=local --check-only
-```
+Once the checks pass, start the installer. It shows what it will create
+and asks for confirmation.
 
 ```bash
-bash install.sh --target=local --yes --no-prompt
+bash install.sh --target=enterprise-local
 ```
+
+For an unattended install, use this command instead of the interactive one.
+
+```bash
+bash install.sh --target=enterprise-local --yes --no-prompt
+```
+
+Run the remaining `deploy/` commands from the checkout printed by the
+installer. If you downloaded the installer and used the default location,
+run `cd ~/octogee-cloud` first.
 
 | Your machine | Where to run the installer |
 | --- | --- |

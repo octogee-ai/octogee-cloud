@@ -28,6 +28,8 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 24.22.1
+      - name: Exercise chat, GitHub and promotion policy with local fixtures
+        run: node --test deploy/connectors/*.test.mjs docs/examples/software-factory/*.test.mjs
       - name: Select package checks
         id: packages
         env:

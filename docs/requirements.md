@@ -1,5 +1,9 @@
 # Requirements
 
+> This guide covers the MIT-licensed Enterprise stack with bundled Mattermost
+> and Gitea. For Slack or Microsoft Teams with GitHub, use the
+> [connector installation](connectors.md) and [feature walkthrough](software-factory.md).
+
 What you need on your workstation, and what the platform needs from wherever
 it runs. Your workstation only drives the install. Everything runs in Docker or
 on a cloud cluster.

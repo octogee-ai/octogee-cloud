@@ -1,7 +1,8 @@
 # Contributing
 
 Help improve Octogee Cloud through documentation, bug reports, tests, or code.
-You can start with one package; running the platform is a separate step.
+The [developer guide](docs/development.md) walks through a chat connector
+and a Project home request. You can test both without installing the platform.
 
 ## Find a first contribution
 
@@ -18,27 +19,32 @@ Follow the [code of conduct](CODE_OF_CONDUCT.md) in all project spaces.
 
 ## Set up a checkout
 
-Install Node.js 24, `pnpm` 12.23.0 (for example via `corepack enable`), and Git.
-Fork the repository on GitHub, clone your fork, and create a branch for your change:
+Install Node.js 24 and Git. Fork the repository on GitHub, replace
+`YOUR-USERNAME` below and create a branch for your change.
 
 ```bash
 git clone https://github.com/YOUR-USERNAME/octogee-cloud.git
 cd octogee-cloud
 git switch -c docs/clarify-getting-started
-pnpm install --frozen-lockfile
 ```
 
-Read [AGENTS.md](AGENTS.md) for the package map and engineering conventions.
-[AGENTS.md](AGENTS.md) summarizes repository boundaries and engineering principles.
+Read [AGENTS.md](AGENTS.md) for the entry points and engineering conventions.
 
 ## Run the relevant checks
 
-The repository uses a single `pnpm@12.23.0` workspace with root `pnpm-lock.yaml`
-and TypeScript Project References. Build the shared workspace libraries first,
-then run the workspace or package checks without cloud credentials or a model
-provider key:
+For Slack, Microsoft Teams or GitHub connector changes, run the local tests
+from the repository root. They need no service tokens or dependency install.
 
 ```bash
+node --test deploy/connectors/*.test.mjs
+```
+
+For the TypeScript workspace, install pnpm 12.23.0. The following example
+checks the shared package and runs the repository linter. Use the package
+you changed in the two filter commands.
+
+```bash
+pnpm install --frozen-lockfile
 pnpm run build:libs
 pnpm --filter @octogee/shared test
 pnpm --filter @octogee/shared run typecheck

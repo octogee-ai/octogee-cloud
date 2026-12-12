@@ -657,7 +657,7 @@ The separately tested workspace UI uses Solid 2.0.5.
 
 ### Retained failure diagnostics
 
-The [November 27 refresh](#november-27-main-refresh) carried two diagnostics in
+The November 27 refresh carried two diagnostics in
 `8a131c06e71e7832006c90e885a396aecd5c5774`. The SQLite worker path diagnostic
 remains in the overlay. The December 9 source includes the reload error and
 cause diagnostic in native OpenClaw `8da9c4adf3e`.

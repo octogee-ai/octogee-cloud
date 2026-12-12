@@ -1,16 +1,52 @@
 # @octogee/core-testing
 
+Test [Octogee Cloud](https://github.com/octogee-ai/octogee-cloud) integrations
+with in-memory stores, simulated gateways and Admin API fixtures. Install this
+package as a development dependency. Use matching versions of
+[`@octogee/core`](https://www.npmjs.com/package/@octogee/core) and
+[`@octogee/shared`](https://www.npmjs.com/package/@octogee/shared).
+
+## Test a scheduled job during a gateway move
+
+Lin's Garden Planner agent has a watering reminder. When the source gateway
+holds its jobs and the destination has staged them, neither should run the
+reminder. Run this example in an empty directory with Node.js 24 and npm.
+It needs no cluster, credentials or test framework.
+
 ```bash
-npm install --save-dev @octogee/core-testing@X.Y.Z
+npm init -y
+npm install --save-dev --save-exact @octogee/core-testing@0.4.3 @octogee/core@0.4.3 @octogee/shared@0.4.3
+node --input-type=module <<'JS'
+import assert from 'node:assert/strict';
+import { projectAgentId } from '@octogee/shared/types/identity';
+import { CronCustodyStore } from '@octogee/core-testing/cron-custody';
+
+const source = new CronCustodyStore();
+const target = new CronCustodyStore();
+const agentId = projectAgentId('lin', 'garden');
+const job = source.add({ agentId, name: 'Watering reminder', enabled: true });
+const move = { operationId: 'move-1', agentIds: [agentId] };
+const runnable = () => [source.runnable(job.id), target.runnable(job.id)];
+
+assert.deepEqual(runnable(), [true, false]);
+source.migrate({ ...move, phase: 'hold' });
+const { snapshot } = source.migrate({ ...move, phase: 'export' });
+target.migrate({ ...move, phase: 'stage', snapshot });
+assert.deepEqual(runnable(), [false, false]);
+
+target.migrate({ ...move, phase: 'activate' });
+source.migrate({ ...move, phase: 'retire' });
+assert.deepEqual(runnable(), [false, true]);
+console.log('Only the destination can run the reminder.');
+JS
 ```
 
-Each octogee-cloud release `vX.Y.Z` publishes this package at `X.Y.Z`. It
-takes `@octogee/core` and `@octogee/shared` at the same version as peers.
+The test prints `Only the destination can run the reminder.` The two booleans
+report whether the source and destination can run the job, in that order.
+This fixture checks eligibility at each step. It does not execute the job
+or verify delivery on a live gateway.
 
-Test helpers for code built on `@octogee/core`. Platform packages
-(`gateway-edge`, `platform-api`, `fleet-controller`, `scripts`) and core's own
-specs import them as `@octogee/core-testing/<module>`. None of it is runtime code: it is a development dependency only, and
-`@octogee/core` declares no test framework because of it.
+## Choose a fixture
 
 | Module | What it gives a spec | Optional peers it needs |
 | --- | --- | --- |
@@ -21,14 +57,18 @@ specs import them as `@octogee/core-testing/<module>`. None of it is runtime cod
 | `admin-fleet-releases-app` | an Admin API app for gateway release routes | `vitest`, `firebase-admin` |
 | `firestore-user-accounts` | a `UserAccountReader` over a Firestore-shaped client | `firebase-admin` (types) |
 
-## Consumer contract
+## Develop in the Cloud checkout
 
 Workspace packages depend on it via `pnpm` workspaces:
 
-```jsonc
-// <consumer>/package.json
-"dependencies": { "@octogee/core": "workspace:*" },
-"devDependencies": { "@octogee/core-testing": "workspace:*" }
+```json
+{
+  "dependencies": {
+    "@octogee/core": "workspace:*",
+    "@octogee/shared": "workspace:*"
+  },
+  "devDependencies": { "@octogee/core-testing": "workspace:*" }
+}
 ```
 
 `@octogee/core` is an optional peer only because core's own specs use

@@ -43,8 +43,8 @@ not set it up yet.
   it. The script creates everything inside that one project.
 - The Google Cloud CLI with `gke-gcloud-auth-plugin`, kubectl, Helm (tested
   with Helm 4.3), Docker (only `docker buildx imagetools`, to read image
-  digests), Node.js 24, openssl, ssh-keygen, git, and the GitHub CLI (`gh`)
-  to find the release or build to check out.
+  digests), Node.js 24, openssl, ssh-keygen and git. The smoke-tested main
+  path also uses GitHub CLI (`gh`).
 - Go, to install `octogee-fleet`.
 - A model provider key. OpenRouter is recommended;
   [Model provider keys](kind.md#model-provider-keys) says where to get each one
@@ -84,10 +84,17 @@ The script stores every provider key exported in its environment:
 `OPENROUTER_API_KEY`, `OPENAI_API_KEY` and `ANTHROPIC_API_KEY`. Unset any you
 do not mean to give the cluster before you run it.
 
-For the Medium gateway and OpenClaw UI, [select a smoke-tested build](getting-started.md#run-a-medium-gateway-on-gke-or-eks)
-that contains `docs/examples/pod-m.json`. Use the installer from that same
-checkout. For a tagged release, use its own guide and published images.
-Cloud v0.3.0 predates this walkthrough.
+Choose a checkout before starting the installer. For the Medium gateway
+and OpenClaw UI, [Cloud v0.4.3](https://github.com/octogee-ai/octogee-cloud/releases/tag/v0.4.3)
+includes Project home and the Medium profile. Its smoke tests use Fleet v0.6.0.
+
+```bash
+git checkout v0.4.3
+```
+
+For newer changes, select a [smoke-tested main build](getting-started.md#run-a-medium-gateway-on-gke-or-eks)
+instead. In either case, run the installer from the selected checkout so
+the chart and published images match.
 
 ```bash
 scripts/ops/gke-install.sh up
@@ -152,7 +159,9 @@ go install "github.com/octogee-ai/octogee-fleet@${fleet_commit:?Missing Fleet pi
 ```
 
 Run this from the selected Cloud checkout. It installs the exact Fleet
-commit used by that checkout’s kind smoke tests.
+commit used by that checkout’s kind smoke tests. If the shell cannot find
+`octogee-fleet`, add Go’s binary directory (usually `~/go/bin`) to your
+`PATH`. Check the installed version with `octogee-fleet --version`.
 
 `up` ends by printing the variables to set in every terminal you use for the
 cluster, and the port-forward the command line needs. With the default

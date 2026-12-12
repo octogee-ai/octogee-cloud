@@ -1,0 +1,17 @@
+{
+  "display_information": {
+    "name": "Octogee",
+    "description": "Reply to mentions in a private project channel."
+  },
+  "features": {
+    "bot_user": { "display_name": "Octogee", "always_online": false }
+  },
+  "oauth_config": {
+    "scopes": { "bot": ["app_mentions:read", "groups:read", "chat:write"] }
+  },
+  "settings": {
+    "org_deploy_enabled": false,
+    "socket_mode_enabled": true,
+    "event_subscriptions": { "bot_events": ["app_mention"] }
+  }
+}

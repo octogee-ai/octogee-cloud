@@ -1,20 +1,40 @@
 # @octogee/shared
 
+Use the same names, validators and record types as [Octogee Cloud](https://github.com/octogee-ai/octogee-cloud).
+This package runs locally without a database or gateway.
+
+## Find the channel and agent for a project
+
+Lin owns the Garden Planner project. To derive its Mattermost channel name and
+OpenClaw agent ID, run this in an empty directory with Node.js 24 and npm.
+
 ```bash
-npm install @octogee/shared@X.Y.Z
+npm init -y
+npm install --save-exact @octogee/shared@0.4.3
+node --input-type=module <<'JS'
+import {
+  isValidUsername, isValidProjectId, projectGeneralChannelName, projectAgentId
+} from '@octogee/shared/types/identity';
+
+const owner = 'lin';
+const project = 'garden';
+if (!isValidUsername(owner) || !isValidProjectId(project)) {
+  throw new Error('Invalid project owner or ID');
+}
+console.log(projectGeneralChannelName(owner, project));
+console.log(projectAgentId(owner, project));
+JS
 ```
 
-Each octogee-cloud release `vX.Y.Z` publishes this package at `X.Y.Z`.
+The two lines of output are `lin-proj-garden-general` and
+`octogee-lin-proj-garden-coach`. Computing a name creates no resources.
+Check project membership before showing a user the channel.
 
-The types, constants and small helpers the platform's packages share: the
-shapes of platform records (users, gateways, releases, sizing, placement),
-the wire shapes between the fleet controller, the gateways and the platform
-API, the model catalog, feature flag keys, and validators for them. The fleet
-controller, the platform API, the edge and `scripts/` install it, and
-`@octogee/core` takes it as a peer.
+## Choose an import
 
-It runs no process and keeps no state. Code that talks to a database, a host
-or a cloud API belongs in `@octogee/core`.
+The package includes platform records, API types, the model catalog and
+feature flags. For database and host adapters, use
+[`@octogee/core`](https://www.npmjs.com/package/@octogee/core) at the same version.
 
 | Directory | What it holds |
 | --- | --- |
@@ -29,14 +49,12 @@ The `exports` map in `package.json` lists every public module, imported as
 `types/openrouter-model-catalog.generated.ts` from OpenRouter's public model
 list.
 
-## Consumer contract
+## Develop in the Cloud checkout
 
-```jsonc
-// core/package.json
-"peerDependencies": { "@octogee/shared": "workspace:*" }
-
-// <consumer>/package.json
-"dependencies": { "@octogee/shared": "workspace:*" }
+```json
+{
+  "dependencies": { "@octogee/shared": "workspace:*" }
+}
 ```
 
 Workspace consumers link `@octogee/shared` via `pnpm@12.23.0` workspaces and
@@ -45,7 +63,11 @@ imports it by package name. The `scripts/` and `tests/` packages also map an
 `@shared/*` alias to this directory's source in their TypeScript and Vitest
 configuration.
 
-## Versioned wire contracts
+### Versioned contracts in the source checkout
+
+The two imports below require a [Cloud checkout](https://github.com/octogee-ai/octogee-cloud/tree/main/shared)
+that exports them. Run `pnpm run build:libs` there before importing them.
+The published `@octogee/shared@0.4.3` package does not export either path.
 
 Import fleet snapshot types from `@octogee/shared/types/fleet-api-v1`.
 For private product service calls, use `platformRequest("getUser", { uid })`
