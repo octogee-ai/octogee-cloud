@@ -206,9 +206,29 @@ their agents cannot run host code, and model provider keys stay in the broker. I
 users work through Mattermost and Gitea.
 
 An **isolated gateway** serves one user and runs full OpenClaw, host tools and
-the Control UI included. It runs as a Kubernetes pod with its own service
-account and home claim, or on a Google Cloud virtual machine, which adds a
-desktop. A sizing profile chooses which.
+the Control UI included. A sizing profile chooses a Kubernetes pod with its
+own service account or a Google Cloud virtual machine with a desktop.
+
+### What survives pod removal?
+
+The [gateway chart](../charts/octogee-gateway/templates/deployment.yaml)
+chooses the pod's `data` volume according to its role.
+
+| Gateway | Pod storage | What happens when the pod goes away |
+| --- | --- | --- |
+| Shared | `emptyDir` | Local files disappear. Keep work in the [durable stores](#where-state-lives). |
+| Ordinary isolated pod | Persistent volume claim by default | Parking can leave the claim bound for the next pod. Retirement can delete it. |
+| Isolated pod with `ephemeralHomeGiB` | Size-limited `emptyDir` | Save work elsewhere before removing the pod. |
+| Checkpoint slot or VM gateway pod | 4 GiB `emptyDir` | Pod files disappear. The VM's home disk has its own lifecycle. |
+
+An [`emptyDir`](https://kubernetes.io/docs/reference/storage/volume-types/#emptydir)
+survives a container restart within the same pod. Deleting the pod and
+starting a replacement creates a new volume. For an ordinary isolated pod
+with gVisor and the gateway edge enabled, the chart accepts an ephemeral
+home of 1–6 GiB. It reserves another 2 GiB for cache and 1 GiB for temporary
+files within the gateway container's 9 GiB budget.
+
+### What survives a VM return?
 
 A virtual machine keeps its boot and home disks while its user is back on the
 shared gateway. A VM sizing profile with `"idleStorage": "snapshot"` trades that
