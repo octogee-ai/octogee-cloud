@@ -25,6 +25,7 @@ import {
   configuredUserWorkspacePatch,
   validOwnerMmUserId,
 } from "./configured-user-project-agents.js";
+import { coachMentionPatch, mountedCoachAccount } from "./coach-mention-policy.js";
 import { projectAgentsRuntimeReady, reportProjectAgentReadiness } from "./project-agent-readiness.js";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
@@ -1656,7 +1657,8 @@ export function composeBrokerUserMountConfig(current: unknown, input: BrokerUser
   const projectedRoster = input.preserveEffectivePreferences
     ? roster.map(agent => preserveEffectiveAgentPreferences(current, agent, snapshot.slug)) : roster;
   const ownerCommands = isolatedGateway ? userOwnerCommandsPatch(current, snapshot.slug, ownerMmUserId) : undefined;
-  const accounts = mattermostAccountEndpointsForTarget(current, { [accountId]: accountEntry, ...projectAccounts }, normalizeAccountEndpoints);
+  const coach = mountedCoachAccount(current, brokerSnapshot, accountEntry);
+  const accounts = mattermostAccountEndpointsForTarget(current, { [accountId]: coach, ...projectAccounts }, normalizeAccountEndpoints);
   const mountPatch = {
     ...(ownerCommands ? { commands: ownerCommands } : {}),
     agents: {
@@ -3180,6 +3182,16 @@ function buildResumedIsolatedChannelsPatch(
   return channels;
 }
 
+function resumedChannelsForOwner(
+  current: unknown, snapshot: FleetBrokerUserSnapshot, desired: Record<string, unknown>, rebuild: boolean,
+) {
+  const channels = buildResumedIsolatedChannelsPatch(snapshot.slug, desired, asRecord(asRecord(current)?.channels), rebuild);
+  const accounts = asRecord(asRecord(channels.mattermost)?.accounts);
+  const coach = asRecord(accounts?.[`${snapshot.slug}-coach`]);
+  if (coach?.enabled === true) Object.assign(coach, coachMentionPatch(current, snapshot, { accepted: desired }));
+  return channels;
+}
+
 function resumedOwnerMattermostAccountEnabled(config: unknown, slug: string): boolean {
   const channels = asRecord(asRecord(config)?.channels);
   const accounts = asRecord(asRecord(channels?.mattermost)?.accounts);
@@ -3214,24 +3226,22 @@ async function resumeAssignedIsolatedRuntime(ctx: BrokerCtx, slug: string): Prom
   }
   const desired = readAcceptedUserConfig(OPENCLAW_DIR);
   const rebuild = hasDurableConfigProjection(OPENCLAW_DIR, slug);
-  let current = await freshRosterConfig(ctx);
+  const current = await freshRosterConfig(ctx);
   if (rebuild && !resumedOwnerMattermostAccountEnabled(current, slug)) {
     await ctx.client.reconcileProjectAgentMembership(uid);
     reassertAssignedRuntimeWorkspaceContext(snapshot);
-    current = await freshRosterConfig(ctx);
+    await freshRosterConfig(ctx);
   }
-  const currentChannels = asRecord(asRecord(current)?.channels);
   const secrets = ctx.pendingRuntimeSecrets.get(slug);
   if (secrets) {
     await reloadRuntimeSecretsIfChanged(ctx, `[resume:${slug}]`, secrets);
     ctx.pendingRuntimeSecrets.delete(slug);
   }
   const talk = rebuild ? undefined : asRecord(desired.talk);
-  const channels = buildResumedIsolatedChannelsPatch(slug, desired, currentChannels, rebuild);
-  await applyConfigPatch({ buildPatch: () => ({
+  await applyConfigPatch({ buildPatch: (latest) => ({
     cron: { enabled: asRecord(desired.cron)?.enabled ?? true },
     ...(talk ? { talk: { agentId: talk.agentId ?? null } } : {}),
-    channels,
+    channels: resumedChannelsForOwner(latest, snapshot, desired, rebuild),
   }) }, { rpc: convergedConfigRpc(ctx), cache: ctx.configCache, log: ctx.log });
   await setUserChannelsRunning(ctx.rpc, slug, true);
   await enableSystemConfigWatch(OPENCLAW_DIR, slug);
