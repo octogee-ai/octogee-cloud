@@ -286,8 +286,8 @@ importers:
         specifier: ^3.1179.0
         version: 3.1184.0
       '@google-cloud/kms':
-        specifier: ^6.3.0
-        version: 6.3.0
+        specifier: ^6.4.0
+        version: 6.4.0
       '@google-cloud/storage':
         specifier: ^8.4.0
         version: 8.4.0
@@ -353,8 +353,8 @@ importers:
         specifier: 3.1164.0
         version: 3.1164.0
       '@google-cloud/kms':
-        specifier: ^6.3.0
-        version: 6.3.0
+        specifier: ^6.4.0
+        version: 6.4.0
       '@octogee/core':
         specifier: workspace:*
         version: link:../core
@@ -420,8 +420,8 @@ importers:
         specifier: ^3.1179.0
         version: 3.1184.0
       '@google-cloud/kms':
-        specifier: ^6.3.0
-        version: 6.3.0
+        specifier: ^6.4.0
+        version: 6.4.0
       '@google-cloud/secret-manager':
         specifier: ^8.0.0
         version: 8.0.0
@@ -773,8 +773,8 @@ importers:
         specifier: 3.1164.0
         version: 3.1164.0
       '@google-cloud/kms':
-        specifier: ^6.3.0
-        version: 6.3.0
+        specifier: ^6.4.0
+        version: 6.4.0
       '@google-cloud/secret-manager':
         specifier: ^8.0.0
         version: 8.0.0
@@ -1605,8 +1605,8 @@ packages:
     resolution: {integrity: sha512-arD6dY7H8G1647OqxHmgxb3m1IYAAoVDm9ev/MW1meQRl1XuaNP8j/aGT5HPHTeaV/8AHZVGeXwOGTovWvIKIA==}
     engines: {node: '>=22'}
 
-  '@google-cloud/kms@6.3.0':
-    resolution: {integrity: sha512-hL0J9fZ5TqGLxGH3KE1GuAEEm9Z8+jPFoqR0R46lpS3A/NmoS0p0M4BMBaE7Zev+l5xMmZfveJkNKo4lV/KLEw==}
+  '@google-cloud/kms@6.4.0':
+    resolution: {integrity: sha512-vbTghmqtxPLTZN5tNMcWKO0qKe91+GFtOa6Yia/O/BQzyKii0Jx8xJQU9AYdJ5XHqyzudYbAO2bFzAJGhm9+bw==}
     engines: {node: '>=22'}
 
   '@google-cloud/paginator@7.2.0':
@@ -5075,7 +5075,7 @@ snapshots:
       - supports-color
     optional: true
 
-  '@google-cloud/kms@6.3.0':
+  '@google-cloud/kms@6.4.0':
     dependencies:
       google-gax: 6.17.0
     transitivePeerDependencies:
