@@ -278,12 +278,14 @@ describe("model broker token pointers, revocation, and SHA-256 LRU cache", () =>
       ttlSeconds: 3_600,
       now: 3_000,
     });
+    const listForOwner = vi.spyOn(platform.access.modelBrokerTokens, "listForOwner");
     const revoked = await store.revokeOwnerGatewayTokens!({
       ownerUid: "uid-alice",
       excludeGatewayId: "shared-2",
       now: 3_000,
     });
 
+    expect(listForOwner).toHaveBeenCalledWith("uid-alice", { omitRevoked: true });
     expect(revoked.revokedCount).toBe(2);
     await expect(store.lookupToken(old1.token, 3_500)).resolves.toMatchObject({ outcome: "revoked" });
     await expect(store.lookupToken(old2.token, 3_500)).resolves.toMatchObject({ outcome: "revoked" });

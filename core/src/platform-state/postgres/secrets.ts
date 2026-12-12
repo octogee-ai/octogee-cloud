@@ -511,11 +511,13 @@ function createModelBrokerTokensRepository(session: PostgresSession): ModelBroke
       return row === null ? null : decodeModelBrokerToken(row);
     },
 
-    async listForOwner(ownerUid) {
+    async listForOwner(ownerUid, options) {
       const rows = await selectRecords(
         session,
         "access.modelBrokerTokens.listForOwner",
-        "SELECT * FROM $schema.model_broker_tokens WHERE owner_uid = $1::text ORDER BY token_hash",
+        options?.omitRevoked
+          ? "SELECT * FROM $schema.model_broker_tokens WHERE owner_uid = $1::text AND NOT revoked ORDER BY token_hash"
+          : "SELECT * FROM $schema.model_broker_tokens WHERE owner_uid = $1::text ORDER BY token_hash",
         [ownerUid],
       );
       return rows.map(decodeModelBrokerToken);
