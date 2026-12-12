@@ -417,6 +417,26 @@ describe("isolated home preparation, as the Admin API runs it", () => {
     expect(h.owner().provisioning.homeMigration).toEqual({ phase: "complete", preparedFor: { leaseId: "lease", generation: 2, sizingKey: "pro" } });
   });
 
+  it.each(["booting", "handoff"])("answers a committed preparation ready while the computer runs its parked upgrade (%s), without Compute Engine", async (prewarmState) => {
+    const h = fixture();
+    h.home.inventory.mockResolvedValue(null);
+    await expect(h.prepare()).resolves.toEqual({ state: "ready" });
+    await h.deps.store.journal.operations.create({
+      id: "prewarm-one", kind: "prewarm-gateway", status: "running", createdBy: "isolated-gateway-lifecycle",
+      createdAt: 900, startedAt: 901, completedAt: null, steps: [], inputUid: "uid-alice", gatewayId: "alice-m-12345678",
+      input: { uid: "uid-alice", gatewayId: "alice-m-12345678", generation: 1 },
+    });
+    await h.deps.store.journal.operations.patch("prewarm-one", { output: { prewarmState } });
+    h.home.inventory.mockRejectedValue(new Error("home migration requires a verified stopped owner VM"));
+    const calls = computeCalls(h.home);
+
+    await expect(h.prepare()).resolves.toEqual({ state: "ready" });
+
+    expect(computeCalls(h.home)).toBe(calls);
+    await h.deps.store.journal.operations.patch("prewarm-one", { status: "succeeded", completedAt: 950, output: { prewarmState: "parked" } });
+    await expect(h.prepare()).rejects.toThrow("verified stopped owner VM");
+  });
+
   it("still refuses a moved lease the stored preparation does not name", async () => {
     const h = fixture();
     h.home.inventory.mockResolvedValue(null);
