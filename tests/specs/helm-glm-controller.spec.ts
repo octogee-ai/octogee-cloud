@@ -96,8 +96,8 @@ describe("glm-controller chart", () => {
 
   it("runs migration and expiry through the native controller", () => {
     const rendered = helmTemplate({ "global.platformState.expirySweepEnabled": "true" });
-    const migration = parse(findDoc(rendered, "Job", "platform-state-migrate"));
-    const expiry = parse(findDoc(rendered, "CronJob", "platform-state-expiry"));
+    const migration = parse(findDoc(rendered, "Job", "platform-state-migrate") ?? "");
+    const expiry = parse(findDoc(rendered, "CronJob", "platform-state-expiry") ?? "");
     const binary = "/usr/local/bin/octogee-fleet-controller";
     expect(migration.spec.template.spec.containers[0].command).toEqual([binary, "migrate-platform-state"]);
     expect(expiry.spec.jobTemplate.spec.template.spec.containers[0].command).toEqual([binary, "sweep-expired"]);
