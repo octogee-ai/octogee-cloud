@@ -182,6 +182,12 @@ func (m *MigrationHTTPState) HandleQuiesce(w http.ResponseWriter, r *http.Reques
 	if n, ok := jsonNumberFloat(env.Parsed["timeoutMs"]); ok && n > 0 {
 		timeoutMs = int64(n)
 	}
+	if stopMM && env.Parsed["schedulerHandoff"] == true {
+		if err := m.holdQuiescingScheduler(r.Context(), env); err != nil {
+			writeJSON(w, 409, scheduleRow{"error": "scheduler hold failed", "message": err.Error(), "retryable": schedulerRetry(err)})
+			return
+		}
+	}
 	qRes, err := prestopflush.QuiesceUserSessions(r.Context(), env.Slug, prestopflush.QuiesceOptions{
 		StateDir: m.OpenClawDir,
 		Timeout:  time.Duration(timeoutMs) * time.Millisecond,
@@ -775,45 +781,6 @@ func (m *MigrationHTTPState) HandleUnmount(w http.ResponseWriter, r *http.Reques
 	})
 }
 
-func (m *MigrationHTTPState) HandleScheduler(w http.ResponseWriter, r *http.Request, pathGW string) {
-	env, ok := m.verifyMigration(w, r, pathGW, nil, SchedulerMaxJSONBodyBytes)
-	if !ok {
-		return
-	}
-	phase, _ := env.Parsed["phase"].(string)
-	validPhases := map[string]bool{
-		"hold": true, "export": true, "stage": true, "activate": true,
-		"resume": true, "retire": true, "abort": true, "stage-requester": true,
-	}
-	if !validPhases[phase] {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid scheduler migration request"})
-		return
-	}
-	if m.RPC == nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "scheduler migration failed", "message": "rpc unavailable"})
-		return
-	}
-	params := map[string]any{
-		"operationId": env.MigrationID,
-		"phase":       phase,
-	}
-	for _, k := range []string{"agentIds", "snapshot", "retainNonportable", "resolveAgentScope", "targetRequesterProfileId"} {
-		if v, exists := env.Parsed[k]; exists {
-			params[k] = v
-		}
-	}
-	res, err := m.RPC.SchedulerMigration(r.Context(), params)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "scheduler migration failed", "message": err.Error()})
-		return
-	}
-	status := http.StatusConflict
-	if drained, _ := res["drained"].(bool); drained {
-		status = http.StatusOK
-	}
-	writeJSON(w, status, res)
-}
-
 func (m *MigrationHTTPState) HandleSchedulerReady(w http.ResponseWriter, r *http.Request, pathGW string) {
 	if _, ok := m.verifyMigration(w, r, pathGW, nil, 0); !ok {
 		return
@@ -827,84 +794,6 @@ func (m *MigrationHTTPState) HandleSchedulerReady(w http.ResponseWriter, r *http
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ready": true})
-}
-
-func (m *MigrationHTTPState) HandleSchedulesTransfer(w http.ResponseWriter, r *http.Request, pathGW string) {
-	env, ok := m.verifyMigration(w, r, pathGW, nil, SchedulerMaxJSONBodyBytes)
-	if !ok {
-		return
-	}
-	op, _ := env.Parsed["op"].(string)
-	if op != "snapshot" && op != "restore" && op != "check" && op != "remove" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid schedule transfer request"})
-		return
-	}
-	if m.RPC == nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "schedule transfer failed", "message": "schedule transfer is not configured"})
-		return
-	}
-	switch op {
-	case "snapshot":
-		cfgRes, err := m.RPC.ConfigGet(r.Context())
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "schedule transfer failed", "message": err.Error()})
-			return
-		}
-		agentIDs := schedulerHandoffAgentIDs(cfgRes.Config, env.Slug, nil)
-		var records []map[string]any
-		for _, aid := range agentIDs {
-			listed, err := m.RPC.CronRequest(r.Context(), "cron.list", map[string]any{"agentId": aid, "enabled": "all"})
-			if err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "schedule transfer failed", "message": err.Error()})
-				return
-			}
-			lm := asMap(listed)
-			jobs, _ := lm["jobs"].([]any)
-			for _, j := range jobs {
-				jm := asMap(j)
-				if jm == nil {
-					continue
-				}
-				id, _ := jm["id"].(string)
-				records = append(records, map[string]any{
-					"sourceJobId": id,
-					"agentId":     aid,
-					"job":         jm,
-				})
-			}
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"op": "snapshot", "records": records})
-	case "remove":
-		jobIDs, _ := env.Parsed["jobIds"].([]any)
-		for _, j := range jobIDs {
-			if id, ok := j.(string); ok && id != "" {
-				if _, err := m.RPC.CronRequest(r.Context(), "cron.remove", map[string]any{"id": id}); err != nil {
-					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "schedule transfer failed", "message": err.Error()})
-					return
-				}
-			}
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"op": "remove", "removed": len(jobIDs)})
-	default:
-		records, _ := env.Parsed["records"].([]any)
-		if op == "restore" {
-			for _, rec := range records {
-				rm := asMap(rec)
-				if rm == nil {
-					continue
-				}
-				job := asMap(rm["job"])
-				if job == nil {
-					continue
-				}
-				if _, err := m.RPC.CronAdd(r.Context(), job); err != nil {
-					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "schedule transfer failed", "message": err.Error()})
-					return
-				}
-			}
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"op": op, "count": len(records)})
-	}
 }
 
 func (m *MigrationHTTPState) HandleMigrationProgress(w http.ResponseWriter, r *http.Request, pathGW string) {
