@@ -107,6 +107,7 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store) {
 	if after.LiveRelease == nil || *after.LiveRelease != 2 || rt.Release != 2 {
 		t.Fatal("release did not advance")
 	}
+	t.Run("rebuild", func(t *testing.T) { testRebuild(t, &d, payload, checks) })
 	t.Run("park-and-resume", func(t *testing.T) {
 		guest := &warmVM{testVM: vm}
 		d.vm = guest

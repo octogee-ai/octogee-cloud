@@ -100,7 +100,7 @@ func NewServer(deps ServerDeps) *Server {
 	if deps.ReviewBuilderOwnerProduct != nil {
 		ownerMux := http.NewServeMux()
 		ownerMux.HandleFunc("GET /source", handleOwnerRebuildSource(&deps))
-		ownerMux.HandleFunc("POST /prepare", handleEnqueueUserAction(&deps, "prepare-durable-rebuild-target", http.StatusAccepted))
+		ownerMux.HandleFunc("POST /prepare", handlePrepareRebuild(&deps, true))
 		ownerMux.HandleFunc("POST /preview", handleEnqueueUserAction(&deps, "preview-durable-rebuild", http.StatusOK))
 		ownerMux.HandleFunc("GET /operations/{id}", handleDurableRebuildOperationGet(&deps, true))
 		ownerMux.HandleFunc("POST /confirm", handleEnqueueUserAction(&deps, "confirm-durable-rebuild", http.StatusAccepted))
@@ -225,7 +225,7 @@ func NewServer(deps ServerDeps) *Server {
 
 	adminMux.HandleFunc("POST /users/{uid}/durable-rebuild/environment", handleEnqueueUserAction(&deps, "environment-builder-rebuild", http.StatusAccepted))
 	adminMux.HandleFunc("POST /users/{uid}/durable-rebuild/wake", handleEnqueueUserAction(&deps, "pinned-durable-rebuild-wake", http.StatusAccepted))
-	adminMux.HandleFunc("POST /users/{uid}/durable-rebuild/prepare", handleEnqueueUserAction(&deps, "prepare-durable-rebuild-target", http.StatusAccepted))
+	adminMux.HandleFunc("POST /users/{uid}/durable-rebuild/prepare", handlePrepareRebuild(&deps, false))
 	adminMux.HandleFunc("POST /users/{uid}/durable-rebuild/preview", handleEnqueueUserAction(&deps, "preview-durable-rebuild", http.StatusOK))
 	adminMux.HandleFunc("GET /users/{uid}/durable-rebuild/operations/{id}", handleDurableRebuildOperationGet(&deps, false))
 	adminMux.HandleFunc("POST /users/{uid}/durable-rebuild/confirm", handleEnqueueUserAction(&deps, "confirm-durable-rebuild", http.StatusAccepted))
