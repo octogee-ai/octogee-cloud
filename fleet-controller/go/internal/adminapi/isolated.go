@@ -133,7 +133,7 @@ func planIsolated(ctx context.Context, tx *platformstate.Store, uid, profile str
 	}
 	plan.shard = root.AgentStoreShardID
 	if u.AgentStoreShardID != nil {
-		if effectiveShard(u.AgentStoreShardID) != effectiveShard(root.AgentStoreShardID) {
+		if root.AgentStoreShardID != nil && effectiveShard(u.AgentStoreShardID) != effectiveShard(root.AgentStoreShardID) {
 			return refuse("cross-cell-agent-store-mismatch", "user and source gateway are in different agent store cells", id)
 		}
 		plan.shard = u.AgentStoreShardID
@@ -173,10 +173,19 @@ func planIsolated(ctx context.Context, tx *platformstate.Store, uid, profile str
 	return plan, nil
 }
 
-func (p isolatedPlan) commit(ctx context.Context, tx *platformstate.Store, actor, lease string, now int64) (map[string]any, error) {
-	id, err := isolatedID(p.slug, p.tier, lease, 1)
+func (p isolatedPlan) create(ctx context.Context, tx *platformstate.Store, id, actor, lease string, generation int, now int64) error {
+	allocation := map[string]any{"leaseId": lease, "generation": generation, "claimedByUid": p.uid}
+	profile, err := tx.Config.GetSizingProfile(ctx, p.profile)
 	if err != nil {
-		return nil, err
+		return err
+	}
+	computer, _ := profile["computer"].(map[string]any)
+	if computer["runtime"] == "cluster" && computer["homeStorage"] == "emptyDir" {
+		size, ok := parseJSONNumberInt64(computer["homeSizeGiB"])
+		if !ok || size <= 0 {
+			return leaseConflict("invalid ephemeral home capacity")
+		}
+		allocation["ephemeralHomeGiB"] = size
 	}
 	root := map[string]any{
 		"gatewayId": id, "createdBy": actor, "updatedBy": actor, "createdAt": now, "updatedAt": now, "configSchemaVersion": 1,
@@ -184,15 +193,26 @@ func (p isolatedPlan) commit(ctx context.Context, tx *platformstate.Store, actor
 		"ownerUid": p.uid, "builderSlug": p.slug, "sizingTier": p.tier, "sizingProfile": p.profile,
 		"serviceAccountName": "octogee-gw-" + id, "serviceAccount": map[string]any{"create": true},
 		"builderAccess": map[string]any{"controlUiEnabled": true, "controlIdentity": "per-user", "kubeApiServerEgressCidrs": []string{}, "reason": "disposable-builder-runtime"},
-		"allocation":    map[string]any{"leaseId": lease, "generation": 1, "claimedByUid": p.uid},
+		"allocation":    allocation,
 	}
 	if p.shard != nil {
 		root["agentStoreShardId"] = *p.shard
 	}
 	if err := tx.Gateways.CreateRoot(ctx, root); err != nil {
-		return nil, err
+		return err
 	}
 	if err := tx.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: id, Release: 1, CreatedAt: now, CreatedBy: actor, Payload: p.payload, PayloadHash: helm.CanonicalFingerprint(p.payload)}); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (p isolatedPlan) commit(ctx context.Context, tx *platformstate.Store, actor, lease string, now int64) (map[string]any, error) {
+	id, err := isolatedID(p.slug, p.tier, lease, 1)
+	if err != nil {
+		return nil, err
+	}
+	if err := p.create(ctx, tx, id, actor, lease, 1, now); err != nil {
 		return nil, err
 	}
 	if err := tx.Users.Patch(ctx, p.uid, map[string]any{"openclaw": map[string]any{"managedBy": "operator"}}, &platformstate.UserFence{Revision: p.revision}); err != nil {

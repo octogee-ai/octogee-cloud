@@ -61,7 +61,13 @@ func freshTarget(ctx context.Context, tx *platformstate.Store, root platformstat
 		return nil, refuse
 	}
 	h, f := user.Home, user.Fences
-	if h.Computer != nil || h.HomeArchive != nil || h.HomeStorage != nil || h.HomeDisk != nil || h.HomeCheckpoint != nil || h.HomeMigration != nil || len(h.HomeErasure) > 0 || h.ProjectStorageNativeBoot != nil && *h.ProjectStorageNativeBoot || f.ComputerRecovery != nil || f.RestoreFence != nil || f.SourceTransferFence != nil || f.Migration != nil || f.RuntimeReset != nil {
+	if h.HomeMigration != nil {
+		prepared, _ := h.HomeMigration["preparedFor"].(map[string]any)
+		if h.HomeMigration["phase"] != "complete" || h.HomeMigration["target"] != nil || h.HomeMigration["source"] != nil || prepared["leaseId"] != a.LeaseID || number(prepared["generation"]) != int64(a.Generation) || prepared["sizingKey"] != value(root.SizingProfile) {
+			return nil, refuse
+		}
+	}
+	if h.Computer != nil || h.HomeArchive != nil || h.HomeStorage != nil || h.HomeDisk != nil || h.HomeCheckpoint != nil || len(h.HomeErasure) > 0 || h.ProjectStorageNativeBoot != nil && *h.ProjectStorageNativeBoot || f.ComputerRecovery != nil || f.RestoreFence != nil || f.SourceTransferFence != nil || f.Migration != nil || f.RuntimeReset != nil {
 		return nil, refuse
 	}
 	prior, revision, err := tx.Gateways.GetVMRuntime(ctx, id)

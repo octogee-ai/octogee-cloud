@@ -249,6 +249,7 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	if len(pending) > 0 {
 		t.Fatal("schedule marked for repeated restoration")
 	}
+	check(db.Journal.PatchOperation(ctx, moveID, map[string]any{"status": "succeeded", "completedAt": 105}, &platformstate.OperationFence{Revision: moveOp.Revision}))
 	t.Run("lease transitions", func(t *testing.T) { verifyPostgresLeases(t, &d, uid) })
 }
 
@@ -356,6 +357,25 @@ func verifyPostgresLeases(t *testing.T, d *deploymentReconciler, uid string) {
 	check(err)
 	if u.ActivationLease["status"] != "requested" || number(u.ActivationLease["generation"]) != 3 || number(u.ActivationLease["sourceAssignmentEpoch"]) != 1 || u.ActivationLease["eventKey"] != "wake" {
 		t.Fatal("pending wake did not cross return")
+	}
+	allocate := "users/" + uid + "/isolated-gateway/allocate"
+	request := fmt.Sprintf(`{"leaseId":%q,"generation":3,"sourceGatewayId":"shared-b","sourceAssignmentEpoch":1,"sizingKey":"small","sizingTier":"s"}`, u.ActivationLease["leaseId"])
+	api(allocate, strings.Replace(request, `Epoch":1`, `Epoch":0`, 1), 409)
+	if api(allocate, strings.TrimSuffix(request, "}")+`,"refreshOnly":true}`, 200)["outcome"] != "already-current" {
+		t.Fatal("unexpected allocation refresh")
+	}
+	api(allocate+"?dryRun=true", request, 200)
+	first := api(allocate, request, 200)
+	again := api(allocate, request, 200)
+	if first["outcome"] != "allocated" || first["gatewayId"] == nil || first["gatewayId"] != again["gatewayId"] {
+		t.Fatal("allocation replay did not converge")
+	}
+	target, err := db.Gateways.GetRoot(ctx, first["gatewayId"].(string))
+	check(err)
+	user, err := db.Users.Get(ctx, uid)
+	check(err)
+	if target == nil || target.Allocation == nil || target.Allocation.Generation != 3 || user.ActivationLease["status"] != "provisioning" || user.ActivationLease["targetGatewayId"] != target.GatewayID || user.Gateway.GatewayID != "shared-b" {
+		t.Fatal("lease allocation lost source or target")
 	}
 	history := api("users/"+uid+"/placements?limit=1", "", 200)
 	if history["hasMore"] != true || len(history["items"].([]any)) != 1 {

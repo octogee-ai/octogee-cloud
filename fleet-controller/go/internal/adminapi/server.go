@@ -192,7 +192,7 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("POST /users/{uid}/activation-lease/sizing-transition", handleLeaseCommand(&deps, "sizing-transition"))
 	adminMux.HandleFunc("POST /users/{uid}/activation-lease/return", handleLeaseReturn(&deps))
 	adminMux.HandleFunc("POST /users/{uid}/activation-lease/return/retry", handleReturnRetry(&deps))
-	adminMux.HandleFunc("POST /users/{uid}/isolated-gateway/allocate", handleEnqueueUserAction(&deps, "allocate-isolated-gateway", http.StatusAccepted))
+	adminMux.HandleFunc("POST /users/{uid}/isolated-gateway/allocate", handleAllocate(&deps))
 	adminMux.HandleFunc("POST /users/{uid}/isolated-gateway/repark", handleEnqueueUserAction(&deps, "repark-isolated-gateway", http.StatusAccepted))
 	adminMux.HandleFunc("POST /users/{uid}/home/prepare", handleEnqueueUserAction(&deps, "prepare-user-home", http.StatusAccepted))
 

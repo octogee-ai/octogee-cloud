@@ -183,15 +183,9 @@ func (q leaseCommand) apply(ctx context.Context, deps *ServerDeps, dry bool) (ma
 		}
 		var key *string
 		if q.sizing != "" || u.ActivationLease["pendingDemand"] != nil {
-			if deps.ReadSizingKey != nil {
-				k, err := deps.ReadSizingKey(ctx, q.uid)
-				if err != nil {
-					return nil, err
-				}
-				key = &k
-			} else if meta, ok := deps.AccountMeta.Get(q.uid); ok {
-				k := ptrStringValue(meta.SizingKey)
-				key = &k
+			key, err = deps.lookupSizing(ctx, q.uid)
+			if err != nil {
+				return nil, err
 			}
 		}
 		out, err := q.transition(ctx, deps, dry, u.Revision, key)

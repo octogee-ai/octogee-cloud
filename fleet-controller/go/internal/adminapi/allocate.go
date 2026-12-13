@@ -1,0 +1,224 @@
+package adminapi
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"slices"
+	"strings"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+)
+
+type allocationRequest struct {
+	uid, lease, source, key, tier string
+	generation, epoch             int
+	refresh, parked               bool
+	artifact                      map[string]any
+}
+
+func (deps *ServerDeps) lookupSizing(ctx context.Context, uid string) (*string, error) {
+	if deps.ReadSizingKey != nil {
+		key, err := deps.ReadSizingKey(ctx, uid)
+		if err != nil {
+			return nil, err
+		}
+		return &key, nil
+	}
+	if meta, ok := deps.AccountMeta.Get(uid); ok {
+		key := ptrStringValue(meta.SizingKey)
+		return &key, nil
+	}
+	return nil, nil
+}
+
+func (q allocationRequest) apply(ctx context.Context, deps *ServerDeps, dry bool) (map[string]any, error) {
+	for range 3 {
+		u, err := deps.Store.Users.Get(ctx, q.uid)
+		if err != nil {
+			return nil, err
+		}
+		if u == nil || u.ActivationLease == nil {
+			return nil, leaseConflict("activation lease is missing")
+		}
+		key, err := deps.lookupSizing(ctx, q.uid)
+		if err != nil {
+			return nil, err
+		}
+		if key == nil || *key == "" {
+			return nil, leaseConflict("current sizing no longer authorizes this allocation")
+		}
+		var result map[string]any
+		err = deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "disposable-gateway.allocate", ReadOnly: dry}, func(tx *platformstate.Store) error {
+			if err := checkClientPlacement(ctx, tx); err != nil {
+				return err
+			}
+			current, err := tx.Users.Get(ctx, q.uid)
+			if err != nil {
+				return err
+			}
+			if current == nil || current.Revision != u.Revision {
+				return errSizingChanged
+			}
+			result, err = q.allocate(ctx, tx, current, *key, deps.Now().UnixMilli(), dry)
+			return err
+		})
+		if !errors.Is(err, errSizingChanged) {
+			return result, err
+		}
+	}
+	return nil, leaseConflict(errSizingChanged.Error())
+}
+
+func (q allocationRequest) allocate(ctx context.Context, tx *platformstate.Store, u *platformstate.PlatformUserRecord, key string, now int64, dry bool) (map[string]any, error) {
+	conflict := func(msg string) (map[string]any, error) { return nil, leaseConflict(msg) }
+	result := func(outcome string, id any) map[string]any {
+		return map[string]any{"uid": q.uid, "gatewayId": id, "outcome": outcome}
+	}
+	l := u.ActivationLease
+	gen, ok := parseJSONNumberInt64(l["generation"])
+	slug := ptrStringValue(u.Slug)
+	if !ok || gen != int64(q.generation) || l["leaseId"] != q.lease || slug == "" || l["builderSlug"] != nil && l["builderSlug"] != slug || u.Gateway == nil || u.Fences.Migration != nil || u.AccountLifecycle != nil && u.AccountLifecycle.Status != "active" {
+		return conflict("isolated gateway demand changed")
+	}
+	profile, err := tx.Config.GetSizingProfile(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	tier := asString(profile["sizingTier"])
+	if profile["isolation"] != "isolated" || !slices.Contains([]string{"s", "m", "l"}, tier) {
+		return conflict("current user tier does not authorize an isolated allocation")
+	}
+	id, err := isolatedID(slug, q.tier, q.lease, q.generation)
+	if err != nil {
+		return nil, err
+	}
+	if l["status"] == "provisioning" && l["targetGatewayId"] == id && !q.refresh {
+		existing, err := tx.Gateways.GetRoot(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		release, err := tx.Gateways.GetRelease(ctx, id, 1)
+		if err != nil {
+			return nil, err
+		}
+		if existing != nil && existing.GatewayClass == "isolated" && existing.DesiredStatus == "running" && existing.RetirementClaim == nil && ptrStringValue(existing.OwnerUID) == q.uid && ptrStringValue(existing.BuilderSlug) == slug && existing.Allocation != nil && existing.Allocation.ClaimedByUID == q.uid && existing.Allocation.Generation == q.generation && existing.Allocation.LeaseID == q.lease && release != nil && release.PayloadHash == helm.CanonicalFingerprint(release.Payload) && u.Gateway.GatewayID == q.source && key == q.key && tier == q.tier {
+			return result("allocated", id), nil
+		}
+		return conflict("allocation changed before replay")
+	}
+	epoch, ok := parseJSONNumberInt64(l["sourceAssignmentEpoch"])
+	if !ok || epoch != int64(q.epoch) || l["sourceGatewayId"] != q.source || l["targetGatewayId"] != nil || l["status"] != "requested" {
+		return conflict("isolated gateway demand fence changed")
+	}
+	current := u.Gateway.GatewayID
+	root, err := tx.Gateways.GetRoot(ctx, current)
+	if err != nil {
+		return nil, err
+	}
+	assignment, err := tx.Gateways.GetAssignment(ctx, current, q.uid)
+	if err != nil {
+		return nil, err
+	}
+	if root == nil || root.GatewayClass != "shared" || root.DesiredStatus != "running" && root.DesiredStatus != "draining" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil || root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || assignment == nil || assignment.Slug != slug || assignment.State != "serving" || assignment.Epoch < 0 {
+		return conflict("shared source is not settled")
+	}
+	fence := platformstate.ActivationLeaseFence{HasLeaseID: true, LeaseID: &q.lease, HasGeneration: true, Generation: &q.generation, Statuses: []string{"requested"}}
+	next := leaseSnapshot(u)
+	legacy := l["sizingKey"] == key && l["entitlementTier"] == nil && l["sizingTier"] == nil
+	if legacy || current != q.source || assignment.Epoch != q.epoch || key != q.key || tier != q.tier {
+		next["entitlementTier"], next["sizingTier"], next["sourceGatewayId"], next["sourceAssignmentEpoch"] = key, tier, current, assignment.Epoch
+		if !dry {
+			err = tx.Users.SetActivationLease(ctx, q.uid, next, fence)
+		}
+		return result("refreshed", nil), err
+	}
+	if l["entitlementTier"] != key || l["sizingTier"] != tier {
+		return conflict("activation request sizing changed")
+	}
+	if q.refresh {
+		return result("already-current", nil), nil
+	}
+	if q.parked {
+		return conflict("a parked computer requires verified resumption")
+	}
+	computer, _ := profile["computer"].(map[string]any)
+	switch computer["runtime"] {
+	case "gce-vm":
+		migration := u.Home.HomeMigration
+		proof, _ := migration["preparedFor"].(map[string]any)
+		gen, ok := parseJSONNumberInt64(proof["generation"])
+		if !ok || gen != int64(q.generation) || proof["leaseId"] != q.lease || proof["sizingKey"] != key || migration["phase"] != "complete" {
+			return conflict("user home is not prepared for this lease")
+		}
+	case "cluster":
+	default:
+		return conflict("unknown isolated runtime")
+	}
+	ops, err := tx.Journal.ListOperationsForUID(ctx, q.uid, "gateway-vm", []string{"running", "pending"})
+	if err != nil {
+		return nil, err
+	}
+	if len(ops) > 0 {
+		return conflict("owner VM operation is still active")
+	}
+	plan, err := planIsolated(ctx, tx, q.uid, key, q.artifact)
+	if err != nil {
+		return nil, err
+	}
+	if !dry {
+		if err := plan.create(ctx, tx, id, "glm-controller-disposable-gateway", q.lease, q.generation, now); err != nil {
+			return nil, err
+		}
+		next["status"], next["targetGatewayId"], next["provisionedAt"] = "provisioning", id, now
+		if err := tx.Users.SetActivationLease(ctx, q.uid, next, fence); err != nil {
+			return nil, err
+		}
+	}
+	return result("allocated", id), nil
+}
+
+func handleAllocate(deps *ServerDeps) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		body, err := decodeJSONObjectBody(r)
+		generation, validGen := parseJSONNumberInt64(body["generation"])
+		epoch, validEpoch := parseJSONNumberInt64(body["sourceAssignmentEpoch"])
+		field := func(k string) string { return strings.TrimSpace(asString(body[k])) }
+		q := allocationRequest{uid: r.PathValue("uid"), lease: field("leaseId"), source: field("sourceGatewayId"), key: field("sizingKey"), tier: field("sizingTier"), generation: int(generation), epoch: int(epoch), refresh: body["refreshOnly"] == true, parked: body["parkedGateway"] != nil}
+		if err != nil || !validGen || generation < 1 || generation > 9007199254740991 || !validEpoch || epoch < 0 || epoch > 9007199254740991 || q.source == "" || q.lease == "" || q.key == "" || !slices.Contains([]string{"s", "m", "l"}, q.tier) || body["refreshOnly"] != nil && !q.refresh {
+			writeJSON(w, 400, map[string]any{"error": "Expected leaseId, generation, sourceGatewayId, sourceAssignmentEpoch, sizingKey and sizingTier"})
+			return
+		}
+		if err := checkClientPlacement(r.Context(), deps.Store); err != nil {
+			if !RespondAuditOrRefusalError(w, err) {
+				writeClientError(w, 500, errInternalError, err.Error())
+			}
+			return
+		}
+		mutation := map[string]any{"kind": "allocate-isolated-gateway", "sizingKey": q.key, "sizingTier": q.tier, "sourceGatewayId": q.source, "sourceAssignmentEpoch": q.epoch, "refreshOnly": q.refresh}
+		if raw, ok := body["sourceSha"]; ok {
+			sha := asString(raw)
+			if !sourceSHAPattern.MatchString(sha) {
+				writeJSON(w, 400, map[string]any{"error": "expected immutable source SHA"})
+				return
+			}
+			if deps.ReleaseAuthority == nil {
+				writeJSON(w, 503, map[string]any{"error": "immutable build manifests unavailable"})
+				return
+			}
+			release, err := deps.ReleaseAuthority.ResolveBySourceSHA(r.Context(), sha)
+			if err != nil || release == nil || release.SourceSHA != sha || release.Artifact == nil || release.PayloadHash != helm.CanonicalFingerprint(release.Artifact) {
+				writeJSON(w, 502, map[string]any{"error": "immutable build manifest unavailable"})
+				return
+			}
+			q.artifact = release.Artifact
+			mutation["sourceSha"] = sha
+		}
+		in := MutationInput{Req: r, What: "allocate isolated gateway", Why: "placement automation activates the user on an isolated gateway", Target: map[string]any{"uid": q.uid}, PreActionStatus: map[string]any{"leaseId": q.lease, "generation": q.generation, "status": "requested"}, Mutation: mutation}
+		respondMutationOutcome(w, r, deps.Auditor, in, 200, func() (bool, int, any, error) { _, err := q.apply(r.Context(), deps, true); return false, 0, nil, err }, func(_ AuditClaim) (map[string]any, MutationClassification, error) {
+			out, err := q.apply(r.Context(), deps, false)
+			return out, MutationClassification{}, err
+		})
+	}
+}
