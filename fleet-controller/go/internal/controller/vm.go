@@ -105,11 +105,17 @@ func (d *deploymentReconciler) recordVM(ctx context.Context, root platformstate.
 		case "start":
 			state["stopReason"] = nil
 		}
-		if reflect.DeepEqual(state, rt.VM) {
+		patch := map[string]any{"vm": state}
+		if action == "start" && rt.VMInstance != nil {
+			instance := maps.Clone(rt.VMInstance)
+			instance["replicas"] = 1
+			patch["vmInstance"] = instance
+		}
+		if len(patch) == 1 && reflect.DeepEqual(state, rt.VM) {
 			return nil
 		}
 		state["updatedAt"] = d.now().UnixMilli()
-		return tx.FleetRegistry.Patch(ctx, root.GatewayID, map[string]any{"vm": state}, &platformstate.FleetRegistryFence{Revision: rt.Revision, HasVMInstID: true, VMInstanceID: &vm.ID})
+		return tx.FleetRegistry.Patch(ctx, root.GatewayID, patch, &platformstate.FleetRegistryFence{Revision: rt.Revision, HasVMInstID: true, VMInstanceID: &vm.ID})
 	})
 }
 func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord) error {
@@ -120,7 +126,55 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 	if err != nil {
 		return err
 	}
-	if err := d.recordVM(ctx, root, vm, "observe"); err != nil {
+	action := "observe"
+	if root.DesiredStatus == "running" && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && rt.Release == root.DesiredRelease && rt.VM["stopReason"] == "idle" && number(rt.VMInstance["replicas"]) == 0 && (vm.Status == "SUSPENDED" || vm.Status == "TERMINATED") {
+		bridge, err := d.bridgeIP(ctx)
+		if err != nil {
+			return err
+		}
+		check := func(ctx context.Context) error {
+			return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "gateway-runtime.resume-lease", ReadOnly: true}, func(tx *platformstate.Store) error {
+				current, err := tx.Gateways.GetRoot(ctx, root.GatewayID)
+				if err != nil {
+					return err
+				}
+				if current == nil || current.Revision != root.Revision {
+					return errors.New("VM lease root changed")
+				}
+				live, err := tx.FleetRegistry.Get(ctx, root.GatewayID)
+				if err != nil {
+					return err
+				}
+				if live == nil || live.VM["instanceId"] != vm.ID || live.VM["stopReason"] != "idle" || live.VMInstance == nil || number(live.VMInstance["replicas"]) != 0 {
+					return errors.New("VM no longer parked")
+				}
+				user, err := tx.Users.Get(ctx, value(root.OwnerUID))
+				if err != nil {
+					return err
+				}
+				if !leaseCurrent(root, user) {
+					return errors.New("VM lease inactive or fenced")
+				}
+				assigned, err := tx.Gateways.GetAssignment(ctx, root.GatewayID, *root.OwnerUID)
+				if err != nil {
+					return err
+				}
+				if assigned == nil || assigned.State != "serving" || assigned.Slug != value(root.BuilderSlug) {
+					return errors.New("VM assignment changed")
+				}
+				return d.checkPinnedVM(ctx, tx, root, bridge)
+			})
+		}
+		vm, err = operateVM(ctx, d.vm, root, *rt, "start", check)
+		if err != nil {
+			return err
+		}
+		if err := check(ctx); err != nil {
+			return err
+		}
+		action = "start"
+	}
+	if err := d.recordVM(ctx, root, vm, action); err != nil {
 		return err
 	}
 	if root.LiveRelease == nil || root.DesiredRelease != *root.LiveRelease || rt.Release != root.DesiredRelease {
@@ -143,6 +197,13 @@ func (d *deploymentReconciler) handleVMOperation(ctx context.Context, op platfor
 	}
 	if root == nil || rt == nil || value(root.OwnerUID) == "" || root.Allocation == nil {
 		return failed("VM allocation missing")
+	}
+	var bridge string
+	if action == "start" {
+		bridge, err = d.bridgeIP(ctx)
+		if err != nil {
+			return failed(err.Error())
+		}
 	}
 	check := func(ctx context.Context) error {
 		return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "gateway-runtime.assert-vm-mutation", ReadOnly: true}, func(tx *platformstate.Store) error {
@@ -174,6 +235,12 @@ func (d *deploymentReconciler) handleVMOperation(ctx context.Context, op platfor
 			if user == nil || user.Gateway == nil || user.Gateway.GatewayID != id || user.Fences.RestoreFence != nil || user.Fences.SourceTransferFence != nil || user.Fences.Migration != nil || user.Fences.ComputerRecovery != nil || user.Fences.RuntimeReset != nil {
 				return errors.New("user ownership unavailable for VM transition")
 			}
+			if action == "start" {
+				if root.DesiredStatus != "running" || !leaseCurrent(*root, user) {
+					return errors.New("VM lease unavailable for start")
+				}
+				return d.checkPinnedVM(ctx, tx, *root, bridge)
+			}
 			return ctx.Err()
 		})
 	}
@@ -187,5 +254,21 @@ func (d *deploymentReconciler) handleVMOperation(ctx context.Context, op platfor
 	if err := d.recordVM(ctx, *root, vm, action); err != nil {
 		return failed(err.Error())
 	}
+	if err := d.publishVMRoutes(ctx); err != nil {
+		return failed(err.Error())
+	}
 	return operationResult{done: true, output: map[string]any{"instanceName": vm.Name, "status": vm.Status, "internalIp": vm.InternalIP, "fellBackToStandard": false}}
+}
+
+func leaseCurrent(root platformstate.GatewayRoot, u *platformstate.PlatformUserRecord) bool {
+	a := root.Allocation
+	if a == nil || a.LeaseID == "" || a.Generation < 1 || u == nil || u.UID == "" || value(root.OwnerUID) != u.UID || a.ClaimedByUID != u.UID || value(root.BuilderSlug) != value(u.Slug) || u.Gateway == nil || u.Gateway.GatewayID != root.GatewayID {
+		return false
+	}
+	f := u.Fences
+	if f.RestoreFence != nil || f.SourceTransferFence != nil || f.Migration != nil || f.ComputerRecovery != nil || f.RuntimeReset != nil {
+		return false
+	}
+	l := u.ActivationLease
+	return l["status"] == "active" && l["leaseId"] == a.LeaseID && number(l["generation"]) == int64(a.Generation) && l["targetGatewayId"] == root.GatewayID
 }

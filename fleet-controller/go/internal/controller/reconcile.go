@@ -8,6 +8,7 @@ import (
 	"net"
 	"reflect"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -54,6 +55,7 @@ func sameHeartbeat(stored, next map[string]any, now int64) bool {
 }
 
 type deploymentReconciler struct {
+	routesMu                  sync.Mutex
 	k8s                       *kube.Client
 	surge                     *surge.SurgeRuntimeClient
 	vm                        compute.VmClient
@@ -252,6 +254,9 @@ func (d *deploymentReconciler) tick(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("%s: %w", root.GatewayID, err))
 		}
 	}
+	if err := d.publishVMRoutes(ctx); err != nil {
+		errs = append(errs, err)
+	}
 	return errors.Join(errs...)
 }
 func (d *deploymentReconciler) reconcile(ctx context.Context, root platformstate.GatewayRoot, current map[string]helm.HelmInstance) error {
@@ -260,7 +265,7 @@ func (d *deploymentReconciler) reconcile(ctx context.Context, root platformstate
 	if err != nil {
 		return err
 	}
-	if (rt != nil && value(rt.Runtime) == "gce-vm") || root.GatewayClass == "isolated" && d.env["GATEWAY_VM_SPEC_JSON"] != "" {
+	if (rt != nil && value(rt.Runtime) == "gce-vm") || rt == nil && root.GatewayClass == "isolated" && d.env["GATEWAY_VM_SPEC_JSON"] != "" {
 		if _, exists := current[id]; exists || len(d.cache.ListGatewayPods(id)) > 0 {
 			return errors.New("conflicting Kubernetes and VM runtimes")
 		}

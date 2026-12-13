@@ -82,3 +82,39 @@ func TestVMIdentityFence(t *testing.T) {
 		}
 	}
 }
+
+func TestVMRouteAndPinnedBundle(t *testing.T) {
+	kind := "gce-vm"
+	rows := []platformstate.FleetRegistryRecord{
+		{GatewayID: "running", Runtime: &kind, VM: map[string]any{"instanceId": "id", "status": "RUNNING", "internalIp": "10.0.0.1"}},
+		{GatewayID: "parked", Runtime: &kind, VM: map[string]any{"instanceId": "other", "status": "SUSPENDED", "internalIp": "10.0.0.2"}},
+		{GatewayID: "cluster", VM: map[string]any{"status": "RUNNING", "internalIp": "10.0.0.3"}},
+	}
+	routes, err := vmRoutes(rows)
+	if err != nil || len(routes) != 1 || routes["running"] != "10.0.0.1" {
+		t.Fatalf("%v %v", err, routes)
+	}
+	rows[0].VM["internalIp"] = "bad"
+	if _, err := vmRoutes(rows); err == nil {
+		t.Fatal("invalid address published")
+	}
+	digest := "@sha256:" + strings.Repeat("e", 64)
+	part := func(name string) map[string]any {
+		return map[string]any{"imageRepository": "reg/" + name, "imageTag": "pin" + digest}
+	}
+	payload := map[string]any{"profileImages": map[string]any{"isolated": part("gateway")}, "gatewayEdgeImage": part("edge")}
+	uid, slug := "owner", "slug"
+	root := platformstate.GatewayRoot{GatewayID: "running", OwnerUID: &uid, BuilderSlug: &slug, DesiredRelease: 1}
+	bundle := map[string]any{"gatewayId": "running", "builderIdentity": map[string]any{"ownerUid": uid, "builderSlug": slug}, "hostAliases": map[string]any{"service": "10.0.0.4"}, "containers": []any{map[string]any{"name": "gateway", "image": "reg/gateway:pin" + digest}, map[string]any{"name": "gateway-edge", "image": "reg/edge:pin" + digest}}}
+	rel := platformstate.GatewayRelease{GatewayID: "running", Release: 1, Payload: payload, PayloadHash: helm.CanonicalFingerprint(payload)}
+	if err := verifyPinnedBundle(root, bundle, &rel, "10.0.0.4"); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyPinnedBundle(root, bundle, &rel, "10.0.0.5"); err == nil {
+		t.Fatal("stale bridge permitted")
+	}
+	bundle["containers"].([]any)[0].(map[string]any)["image"] = "reg/gateway:mutable"
+	if err := verifyPinnedBundle(root, bundle, &rel, "10.0.0.4"); err == nil {
+		t.Fatal("stale image permitted")
+	}
+}
