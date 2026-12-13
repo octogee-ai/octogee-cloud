@@ -86,6 +86,14 @@ function runStatePinRollCheck({ bin, connection, data, directory, socket, checko
   }
 }
 
+function recordStepFailure(failures, label, fn) {
+  try {
+    fn();
+  } catch (error) {
+    failures.push(`${label}: ${error.message}`);
+  }
+}
+
 export function runCorePostgresChecks() {
   const bin = "/usr/lib/postgresql/16/bin";
   const run = (command, args, options = {}) => execFileSync(command, args, { cwd: root, stdio: "inherit", ...options });
@@ -134,12 +142,10 @@ export function runCorePostgresChecks() {
     env.OCTOGEE_TEST_NATIVE_AGENT_DDL = nativeDdlPath;
     run(process.execPath, [qualifier, `--ddl=${nativeDdlPath}`, `--source-sha=${sourceSha}`, "--write"], { env });
     const failures = [];
-    try { run("git", ["diff", "--exit-code", "--", "core/src/agent-store-routines.json"]); }
-    catch (error) { failures.push(`Qualified Native catalog drift: ${error.message}`); }
-    try { run("npm", ["test", "--", ...specifications, "--maxWorkers=1", "--no-file-parallelism"], { cwd: join(root, "core"), env }); }
-    catch (error) { failures.push(`PostgreSQL integration failed: ${error.message}`); }
-    try { runStatePinRollCheck({ bin, connection, data, directory, socket, checkout, env, run, server }); }
-    catch (error) { failures.push(`PostgreSQL state pin-roll failed: ${error.message}`); }
+    recordStepFailure(failures, "Qualified Native catalog drift", () => run("git", ["diff", "--exit-code", "--", "core/src/agent-store-routines.json"]));
+    recordStepFailure(failures, "PostgreSQL integration failed", () => run("npm", ["test", "--", ...specifications, "--maxWorkers=1", "--no-file-parallelism"], { cwd: join(root, "core"), env }));
+    recordStepFailure(failures, "PostgreSQL state pin-roll failed", () => runStatePinRollCheck({ bin, connection, data, directory, socket, checkout, env, run, server }));
+    recordStepFailure(failures, "Go core PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "120s", "-count=1", "./..."], { cwd: join(root, "core/go"), env }));
     if (failures.length) throw new Error(failures.join("\n"));
   } finally {
     try {

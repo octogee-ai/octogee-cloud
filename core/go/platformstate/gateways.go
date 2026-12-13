@@ -1,0 +1,834 @@
+package platformstate
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"strings"
+)
+
+type GatewayLastError struct {
+	Slug    *string `json:"slug"`
+	Message string  `json:"message"`
+	At      int64   `json:"at"`
+}
+
+type GatewayConfigBackfill struct {
+	SourceRelease     int    `json:"sourceRelease"`
+	SourcePayloadHash string `json:"sourcePayloadHash"`
+	At                int64  `json:"at"`
+}
+
+type IsolatedGatewayAllocation struct {
+	Kind             string `json:"kind"`
+	SchemaVersion    int    `json:"schemaVersion"`
+	LeaseID          string `json:"leaseId"`
+	Generation       int    `json:"generation"`
+	ClaimedByUID     string `json:"claimedByUid"`
+	EphemeralHomeGiB *int   `json:"ephemeralHomeGiB,omitempty"`
+}
+
+type GatewayRoot struct {
+	GatewayID                       string                     `json:"gatewayId"`
+	CreatedAt                       int64                      `json:"createdAt"`
+	CreatedBy                       string                     `json:"createdBy"`
+	UpdatedAt                       int64                      `json:"updatedAt"`
+	UpdatedBy                       string                     `json:"updatedBy"`
+	LatestRelease                   int                        `json:"latestRelease"`
+	DesiredRelease                  int                        `json:"desiredRelease"`
+	LiveRelease                     *int                       `json:"liveRelease"`
+	DesiredStatus                   string                     `json:"desiredStatus"`
+	RetireAfter                     *int64                     `json:"retireAfter,omitempty"`
+	RetirementVersion               *int                       `json:"retirementVersion,omitempty"`
+	RetirementClaim                 map[string]any             `json:"retirementClaim,omitempty"`
+	RuntimeRestartFence             map[string]any             `json:"runtimeRestartFence,omitempty"`
+	ConfigSchemaVersion             int                        `json:"configSchemaVersion"`
+	Profile                         *string                    `json:"profile"`
+	GatewayClass                    string                     `json:"gatewayClass"`
+	ImageProfile                    string                     `json:"imageProfile"`
+	SizingTier                      *string                    `json:"sizingTier"`
+	SizingProfile                   *string                    `json:"sizingProfile,omitempty"`
+	GCPProject                      *string                    `json:"gcpProject"`
+	GatewayContainerSecurityContext map[string]any             `json:"gatewayContainerSecurityContext"`
+	ServiceAccountName              *string                    `json:"serviceAccountName"`
+	ServiceAccount                  map[string]any             `json:"serviceAccount"`
+	BuilderAccess                   map[string]any             `json:"builderAccess"`
+	OwnerUID                        *string                    `json:"ownerUid"`
+	BuilderSlug                     *string                    `json:"builderSlug"`
+	ModelBrokerLimits               map[string]any             `json:"modelBrokerLimits"`
+	AgentStoreShardID               *string                    `json:"agentStoreShardId,omitempty"`
+	Allocation                      *IsolatedGatewayAllocation `json:"allocation,omitempty"`
+	LastError                       *GatewayLastError          `json:"lastError,omitempty"`
+	LastPreStopFlush                map[string]any             `json:"lastPreStopFlush,omitempty"`
+	EphemeralWriter                 map[string]any             `json:"ephemeralWriter,omitempty"`
+	ConfigBackfill                  *GatewayConfigBackfill     `json:"configBackfill,omitempty"`
+	Revision                        string                     `json:"revision"`
+}
+
+type GatewayRootFence struct {
+	Revision             string
+	UpdatedAt            *int64
+	LatestRelease        *int
+	HasRetirementVersion bool
+	RetirementVersion    *int
+	DesiredStatuses      []string
+	HasAllocGeneration   bool
+	AllocationGeneration *int
+	LastErrorSlug        *string
+}
+
+type GatewayRootFilter struct {
+	GatewayClass      string
+	OwnerUID          string
+	AgentStoreShardID string
+}
+
+type GatewayRelease struct {
+	GatewayID     string         `json:"gatewayId"`
+	Release       int            `json:"release"`
+	CreatedAt     int64          `json:"createdAt"`
+	CreatedBy     string         `json:"createdBy"`
+	SourceRelease *int           `json:"sourceRelease"`
+	Note          *string        `json:"note"`
+	PayloadHash   string         `json:"payloadHash"`
+	Payload       map[string]any `json:"payload"`
+}
+
+type AppendGatewayReleaseInput struct {
+	GatewayID             string
+	ExpectedLatestRelease int
+	CreatedAt             int64
+	CreatedBy             string
+	SourceRelease         *int
+	Note                  *string
+	Payload               map[string]any
+	PayloadHash           string
+	Activate              bool
+	UpdatedBy             string
+}
+
+type GatewayAssignment struct {
+	GatewayID                  string           `json:"gatewayId"`
+	UID                        string           `json:"uid"`
+	Slug                       string           `json:"slug"`
+	Source                     string           `json:"source"`
+	State                      string           `json:"state"`
+	Epoch                      int              `json:"epoch"`
+	CreatedAt                  int64            `json:"createdAt"`
+	UpdatedAt                  int64            `json:"updatedAt"`
+	UpdatedByOperationID       *string          `json:"updatedByOperationId"`
+	HandoffProgress            []map[string]any `json:"handoffProgress,omitempty"`
+	SharedSurgeForwardRecovery map[string]any   `json:"sharedSurgeForwardRecovery,omitempty"`
+	Revision                   string           `json:"revision"`
+}
+
+type GatewayAssignmentFence struct {
+	Revision  string
+	Epoch     *int
+	UpdatedAt *int64
+	States    []string
+}
+
+var gatewaysTable = TableSpec{
+	Table:      "gateways",
+	Aggregate:  "gateway",
+	KeyColumns: []string{"gateway_id"},
+	Columns: []ColumnSpec{
+		col("gatewayId", ColText),
+		col("createdAt", ColBigint),
+		col("createdBy", ColText),
+		col("updatedAt", ColBigint),
+		col("updatedBy", ColText),
+		col("latestRelease", ColInteger),
+		col("desiredRelease", ColInteger),
+		col("liveRelease", ColInteger, withNullAsNull()),
+		col("desiredStatus", ColText),
+		col("retireAfter", ColBigint),
+		col("retirementVersion", ColInteger),
+		col("retirementClaim", ColJSONB),
+		col("runtimeRestartFence", ColJSONB),
+		col("configSchemaVersion", ColInteger),
+		col("profile", ColText, withNullAsNull()),
+		col("gatewayClass", ColText),
+		col("imageProfile", ColText),
+		col("sizingTier", ColText, withNullAsNull()),
+		col("sizingProfile", ColText),
+		col("gcpProject", ColText, withNullAsNull()),
+		col("gatewayContainerSecurityContext", ColJSONB, withNullAsNull()),
+		col("serviceAccountName", ColText, withNullAsNull()),
+		col("serviceAccount", ColJSONB, withNullAsNull()),
+		col("builderAccess", ColJSONB, withColumn("user_access"), withNullAsNull()),
+		col("ownerUid", ColText, withNullAsNull()),
+		col("builderSlug", ColText, withColumn("user_slug"), withNullAsNull()),
+		col("modelBrokerLimits", ColJSONB, withNullAsNull()),
+		col("agentStoreShardId", ColText),
+		col("allocationLeaseId", ColText),
+		col("allocationGeneration", ColInteger),
+		col("allocationClaimedByUid", ColText),
+		col("allocationEphemeralHomeGiB", ColInteger, withColumn("allocation_ephemeral_home_gib")),
+		col("lastError", ColJSONB),
+		col("lastPreStopFlush", ColJSONB),
+		col("ephemeralWriter", ColJSONB),
+		col("configBackfill", ColJSONB),
+	},
+	ImmutableFields: []string{"gatewayId", "createdAt", "createdBy", "latestRelease"},
+}
+
+var releaseAppendTable = TableSpec{
+	Table:           gatewaysTable.Table,
+	Aggregate:       gatewaysTable.Aggregate,
+	KeyColumns:      gatewaysTable.KeyColumns,
+	Columns:         gatewaysTable.Columns,
+	ImmutableFields: []string{"gatewayId", "createdAt", "createdBy"},
+}
+
+var gatewayReleasesTable = TableSpec{
+	Table:      "gateway_releases",
+	Aggregate:  "gateway-release",
+	KeyColumns: []string{"gateway_id", "release"},
+	Columns: []ColumnSpec{
+		col("gatewayId", ColText),
+		col("release", ColInteger),
+		col("createdAt", ColBigint),
+		col("createdBy", ColText),
+		col("sourceRelease", ColInteger, withNullAsNull()),
+		col("note", ColText, withNullAsNull()),
+		col("payloadHash", ColText),
+		col("payload", ColJSONB),
+	},
+}
+
+var gatewayAssignmentsTable = TableSpec{
+	Table:      "gateway_assignments",
+	Aggregate:  "gateway-assignment",
+	KeyColumns: []string{"gateway_id", "uid"},
+	Columns: []ColumnSpec{
+		col("gatewayId", ColText),
+		col("uid", ColText),
+		col("slug", ColText),
+		col("source", ColText),
+		col("state", ColText),
+		col("epoch", ColInteger),
+		col("createdAt", ColBigint),
+		col("updatedAt", ColBigint),
+		col("updatedByOperationId", ColText, withNullAsNull()),
+		col("handoffProgress", ColJSONB),
+		col("sharedSurgeForwardRecovery", ColJSONB),
+	},
+	ImmutableFields: []string{"gatewayId", "uid", "createdAt"},
+}
+
+var gatewayVMRuntimeTable = TableSpec{
+	Table:      "gateway_vm_runtime",
+	Aggregate:  "gateway-vm-runtime",
+	KeyColumns: []string{"gateway_id"},
+	Columns: []ColumnSpec{
+		col("gatewayId", ColText),
+		col("bundle", ColJSONB),
+	},
+}
+
+var (
+	gwColUpdatedAt         = col("updatedAt", ColBigint)
+	gwColLatestRelease     = col("latestRelease", ColInteger)
+	gwColRetirementVersion = col("retirementVersion", ColInteger)
+	gwColDesiredStatus     = col("desiredStatus", ColText)
+	gwColAllocGeneration   = col("allocationGeneration", ColInteger)
+	gwColRestartFence      = col("runtimeRestartFence", ColJSONB)
+	gwColShardID           = col("agentStoreShardId", ColText)
+	gwColLastErrorSlug     = col("lastErrorSlug", ColText, withColumn("last_error_slug"))
+	assignColEpoch         = col("epoch", ColInteger)
+	assignColUpdatedAt     = col("updatedAt", ColBigint)
+	assignColState         = col("state", ColText)
+)
+
+func decodeGatewayRootRow(row map[string]any) *GatewayRoot {
+	var r GatewayRoot
+	r.GatewayID, _ = rowString(row, "gateway_id")
+	r.CreatedAt, _ = rowInt64(row, "created_at")
+	r.CreatedBy, _ = rowString(row, "created_by")
+	r.UpdatedAt, _ = rowInt64(row, "updated_at")
+	r.UpdatedBy, _ = rowString(row, "updated_by")
+	r.LatestRelease, _ = rowInt(row, "latest_release")
+	r.DesiredRelease, _ = rowInt(row, "desired_release")
+	if v, ok := rowInt(row, "live_release"); ok {
+		r.LiveRelease = &v
+	}
+	r.DesiredStatus, _ = rowString(row, "desired_status")
+	if v, ok := rowInt64(row, "retire_after"); ok {
+		r.RetireAfter = &v
+	}
+	if v, ok := rowInt(row, "retirement_version"); ok {
+		r.RetirementVersion = &v
+	}
+	r.RetirementClaim, _ = row["retirement_claim"].(map[string]any)
+	r.RuntimeRestartFence, _ = row["runtime_restart_fence"].(map[string]any)
+	r.ConfigSchemaVersion, _ = rowInt(row, "config_schema_version")
+	if v, ok := rowString(row, "profile"); ok {
+		r.Profile = &v
+	}
+	r.GatewayClass, _ = rowString(row, "gateway_class")
+	r.ImageProfile, _ = rowString(row, "image_profile")
+	if v, ok := rowString(row, "sizing_tier"); ok {
+		r.SizingTier = &v
+	}
+	if v, ok := rowString(row, "sizing_profile"); ok {
+		r.SizingProfile = &v
+	}
+	if v, ok := rowString(row, "gcp_project"); ok {
+		r.GCPProject = &v
+	}
+	r.GatewayContainerSecurityContext, _ = row["gateway_container_security_context"].(map[string]any)
+	if v, ok := rowString(row, "service_account_name"); ok {
+		r.ServiceAccountName = &v
+	}
+	r.ServiceAccount, _ = row["service_account"].(map[string]any)
+	r.BuilderAccess, _ = row["user_access"].(map[string]any)
+	if v, ok := rowString(row, "owner_uid"); ok {
+		r.OwnerUID = &v
+	}
+	if v, ok := rowString(row, "user_slug"); ok {
+		r.BuilderSlug = &v
+	}
+	r.ModelBrokerLimits, _ = row["model_broker_limits"].(map[string]any)
+	if v, ok := rowString(row, "agent_store_shard_id"); ok {
+		r.AgentStoreShardID = &v
+	}
+	if leaseID, ok := rowString(row, "allocation_lease_id"); ok {
+		gen, _ := rowInt(row, "allocation_generation")
+		claimedBy, _ := rowString(row, "allocation_claimed_by_uid")
+		alloc := &IsolatedGatewayAllocation{
+			Kind:          "disposable-builder",
+			SchemaVersion: 1,
+			LeaseID:       leaseID,
+			Generation:    gen,
+			ClaimedByUID:  claimedBy,
+		}
+		if gib, ok := rowInt(row, "allocation_ephemeral_home_gib"); ok {
+			alloc.EphemeralHomeGiB = &gib
+		}
+		r.Allocation = alloc
+	}
+	if m, ok := row["last_error"].(map[string]any); ok {
+		le := &GatewayLastError{}
+		if s, ok := m["slug"].(string); ok {
+			le.Slug = &s
+		}
+		le.Message, _ = m["message"].(string)
+		if at, ok := m["at"].(float64); ok {
+			le.At = int64(at)
+		}
+		r.LastError = le
+	}
+	r.LastPreStopFlush, _ = row["last_pre_stop_flush"].(map[string]any)
+	r.EphemeralWriter, _ = row["ephemeral_writer"].(map[string]any)
+	if m, ok := row["config_backfill"].(map[string]any); ok {
+		cb := &GatewayConfigBackfill{}
+		if sr, ok := m["sourceRelease"].(float64); ok {
+			cb.SourceRelease = int(sr)
+		}
+		cb.SourcePayloadHash, _ = m["sourcePayloadHash"].(string)
+		if at, ok := m["at"].(float64); ok {
+			cb.At = int64(at)
+		}
+		r.ConfigBackfill = cb
+	}
+	r.Revision = revisionOfRow(row)
+	return &r
+}
+
+func decodeGatewayReleaseRow(row map[string]any) GatewayRelease {
+	gwID, _ := rowString(row, "gateway_id")
+	rel, _ := rowInt(row, "release")
+	createdAt, _ := rowInt64(row, "created_at")
+	createdBy, _ := rowString(row, "created_by")
+	hash, _ := rowString(row, "payload_hash")
+	payload, _ := row["payload"].(map[string]any)
+	var sr *int
+	if v, ok := rowInt(row, "source_release"); ok {
+		sr = &v
+	}
+	var note *string
+	if v, ok := rowString(row, "note"); ok {
+		note = &v
+	}
+	return GatewayRelease{
+		GatewayID:     gwID,
+		Release:       rel,
+		CreatedAt:     createdAt,
+		CreatedBy:     createdBy,
+		SourceRelease: sr,
+		Note:          note,
+		PayloadHash:   hash,
+		Payload:       payload,
+	}
+}
+
+func decodeGatewayAssignmentRow(row map[string]any) GatewayAssignment {
+	gwID, _ := rowString(row, "gateway_id")
+	uid, _ := rowString(row, "uid")
+	slug, _ := rowString(row, "slug")
+	source, _ := rowString(row, "source")
+	state, _ := rowString(row, "state")
+	epoch, _ := rowInt(row, "epoch")
+	createdAt, _ := rowInt64(row, "created_at")
+	updatedAt, _ := rowInt64(row, "updated_at")
+	var opID *string
+	if v, ok := rowString(row, "updated_by_operation_id"); ok {
+		opID = &v
+	}
+	var progress []map[string]any
+	if arr, ok := row["handoff_progress"].([]any); ok {
+		for _, item := range arr {
+			if m, ok := item.(map[string]any); ok {
+				progress = append(progress, m)
+			}
+		}
+	}
+	recovery, _ := row["shared_surge_forward_recovery"].(map[string]any)
+	return GatewayAssignment{
+		GatewayID:                  gwID,
+		UID:                        uid,
+		Slug:                       slug,
+		Source:                     source,
+		State:                      state,
+		Epoch:                      epoch,
+		CreatedAt:                  createdAt,
+		UpdatedAt:                  updatedAt,
+		UpdatedByOperationID:       opID,
+		HandoffProgress:            progress,
+		SharedSurgeForwardRecovery: recovery,
+		Revision:                   revisionOfRow(row),
+	}
+}
+
+func gatewayRootFences(fence *GatewayRootFence) []FenceCheck {
+	if fence == nil {
+		return nil
+	}
+	var checks []FenceCheck
+	checks = append(checks, RevisionFence(fence.Revision)...)
+	if fence.UpdatedAt != nil {
+		checks = append(checks, EqualsFence("updatedAt", gwColUpdatedAt, *fence.UpdatedAt)...)
+	}
+	if fence.LatestRelease != nil {
+		checks = append(checks, EqualsFence("latestRelease", gwColLatestRelease, *fence.LatestRelease)...)
+	}
+	if fence.HasRetirementVersion {
+		if fence.RetirementVersion == nil {
+			checks = append(checks, EqualsFence("retirementVersion", gwColRetirementVersion, nil)...)
+		} else {
+			checks = append(checks, EqualsFence("retirementVersion", gwColRetirementVersion, *fence.RetirementVersion)...)
+		}
+	}
+	if len(fence.DesiredStatuses) > 0 {
+		vals := make([]any, len(fence.DesiredStatuses))
+		for i, s := range fence.DesiredStatuses {
+			vals[i] = s
+		}
+		checks = append(checks, OneOfFence("status", gwColDesiredStatus, vals)...)
+	}
+	if fence.HasAllocGeneration {
+		if fence.AllocationGeneration == nil {
+			checks = append(checks, EqualsFence("generation", gwColAllocGeneration, nil)...)
+		} else {
+			checks = append(checks, EqualsFence("generation", gwColAllocGeneration, *fence.AllocationGeneration)...)
+		}
+	}
+	if fence.LastErrorSlug != nil {
+		checks = append(checks, EqualsFence("present", gwColLastErrorSlug, *fence.LastErrorSlug)...)
+	}
+	return checks
+}
+
+func gatewayAssignmentFences(fence *GatewayAssignmentFence) []FenceCheck {
+	if fence == nil {
+		return nil
+	}
+	var checks []FenceCheck
+	checks = append(checks, RevisionFence(fence.Revision)...)
+	if fence.Epoch != nil {
+		checks = append(checks, EqualsFence("epoch", assignColEpoch, *fence.Epoch)...)
+	}
+	if fence.UpdatedAt != nil {
+		checks = append(checks, EqualsFence("updatedAt", assignColUpdatedAt, *fence.UpdatedAt)...)
+	}
+	if len(fence.States) > 0 {
+		vals := make([]any, len(fence.States))
+		for i, s := range fence.States {
+			vals[i] = s
+		}
+		checks = append(checks, OneOfFence("status", assignColState, vals)...)
+	}
+	return checks
+}
+
+type GatewaysRepo struct {
+	session Session
+}
+
+func (r *GatewaysRepo) GetRoot(ctx context.Context, gatewayID string) (*GatewayRoot, error) {
+	row, err := SelectByKey(ctx, r.session, "gateways.roots.get", RecordTarget{Table: gatewaysTable, Key: []any{gatewayID}})
+	if err != nil || row == nil {
+		return nil, err
+	}
+	return decodeGatewayRootRow(row), nil
+}
+
+func (r *GatewaysRepo) GetRoots(ctx context.Context, gatewayIDs []string) (map[string]GatewayRoot, error) {
+	out := make(map[string]GatewayRoot)
+	if len(gatewayIDs) == 0 {
+		return out, nil
+	}
+	rows, err := SelectRecords(ctx, r.session, "gateways.roots.getMany", "SELECT * FROM $schema.gateways WHERE gateway_id = ANY($1::text[]) ORDER BY gateway_id", gatewayIDs)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		root := decodeGatewayRootRow(row)
+		out[root.GatewayID] = *root
+	}
+	return out, nil
+}
+
+func (r *GatewaysRepo) ListRoots(ctx context.Context, filter GatewayRootFilter) ([]GatewayRoot, error) {
+	params := &SQLParams{}
+	var conds []string
+	if filter.GatewayClass != "" {
+		conds = append(conds, "gateway_class = "+params.Add(filter.GatewayClass, "text"))
+	}
+	if filter.OwnerUID != "" {
+		conds = append(conds, "owner_uid = "+params.Add(filter.OwnerUID, "text"))
+	}
+	if filter.AgentStoreShardID != "" {
+		conds = append(conds, "COALESCE(agent_store_shard_id, 'agent_store_01') = "+params.Add(filter.AgentStoreShardID, "text"))
+	}
+	where := ""
+	if len(conds) > 0 {
+		where = "WHERE " + strings.Join(conds, " AND ")
+	}
+	rows, err := SelectRecords(ctx, r.session, "gateways.roots.list", "SELECT * FROM $schema.gateways "+where+" ORDER BY gateway_id", params.Values...)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]GatewayRoot, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, *decodeGatewayRootRow(row))
+	}
+	return out, nil
+}
+
+func (r *GatewaysRepo) FindRootByServiceAccountName(ctx context.Context, saName string) (*GatewayRoot, error) {
+	rows, err := SelectRecords(ctx, r.session, "gateways.roots.findByServiceAccountName", "SELECT * FROM $schema.gateways WHERE service_account_name = $1::text ORDER BY gateway_id LIMIT 2", saName)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) > 1 {
+		keys := make([]string, len(rows))
+		for i, row := range rows {
+			keys[i], _ = rowString(row, "gateway_id")
+		}
+		return nil, &DuplicateRecordError{Aggregate: "gateway", Lookup: "serviceAccountName", Value: saName, KeysFound: keys}
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	return decodeGatewayRootRow(rows[0]), nil
+}
+
+func prepareGatewayRootFields(gatewayID string, raw map[string]any) (map[string]any, error) {
+	fields := make(map[string]any, len(raw))
+	maps.Copy(fields, raw)
+	if alloc, hasAlloc := fields["allocation"]; hasAlloc {
+		delete(fields, "allocation")
+		if alloc == nil || isClearValue(alloc) {
+			fields["allocationLeaseId"] = nil
+			fields["allocationGeneration"] = nil
+			fields["allocationClaimedByUid"] = nil
+			fields["allocationEphemeralHomeGiB"] = nil
+		} else if am, ok := alloc.(map[string]any); ok {
+			fields["allocationLeaseId"] = am["leaseId"]
+			fields["allocationGeneration"] = am["generation"]
+			fields["allocationClaimedByUid"] = am["claimedByUid"]
+			fields["allocationEphemeralHomeGiB"] = am["ephemeralHomeGiB"]
+		} else if typed, ok := alloc.(*IsolatedGatewayAllocation); ok && typed != nil {
+			fields["allocationLeaseId"] = typed.LeaseID
+			fields["allocationGeneration"] = typed.Generation
+			fields["allocationClaimedByUid"] = typed.ClaimedByUID
+			fields["allocationEphemeralHomeGiB"] = typed.EphemeralHomeGiB
+		}
+	}
+	if shard, ok := fields["agentStoreShardId"].(string); ok && !IsValidAgentStoreShardID(shard) {
+		return nil, &MalformedRecordError{Record: RecordKey{Aggregate: "gateway", Key: gatewayID}, Detail: fmt.Sprintf("agentStoreShardId %q is invalid", shard)}
+	}
+	return fields, nil
+}
+
+func (r *GatewaysRepo) CreateRoot(ctx context.Context, root map[string]any) error {
+	gwID, _ := root["gatewayId"].(string)
+	fields, err := prepareGatewayRootFields(gwID, root)
+	if err != nil {
+		return err
+	}
+	return InsertRecord(ctx, r.session, "gateways.roots.create", gatewaysTable, fields, false)
+}
+
+func (r *GatewaysRepo) PatchRoot(ctx context.Context, gatewayID string, patch map[string]any, fence *GatewayRootFence) error {
+	fields, err := prepareGatewayRootFields(gatewayID, patch)
+	if err != nil {
+		return err
+	}
+	fences := gatewayRootFences(fence)
+	if shard, exists := fields["agentStoreShardId"]; exists {
+		if shard == nil || isClearValue(shard) {
+			fences = append(fences, EqualsFence("present", gwColShardID, nil)...)
+		} else {
+			fences = append(fences, NullOrEqualsFence("present", gwColShardID, shard)...)
+		}
+	}
+	return UpdateRecord(ctx, r.session, "gateways.roots.patch", RecordTarget{Table: gatewaysTable, Key: []any{gatewayID}}, fields, fences)
+}
+
+func (r *GatewaysRepo) CompareAndSetRuntimeRestartFence(ctx context.Context, gatewayID string, expected, next map[string]any) error {
+	var nextVal any = Clear
+	if next != nil {
+		nextVal = next
+	}
+	fences := []FenceCheck{{Fence: "runtimeRestartFence", Column: &gwColRestartFence, Match: FenceEquals, Expected: expected}}
+	return UpdateRecord(ctx, r.session, "gateways.roots.compareAndSetRuntimeRestartFence", RecordTarget{Table: gatewaysTable, Key: []any{gatewayID}}, map[string]any{
+		"runtimeRestartFence": nextVal,
+	}, fences)
+}
+
+func (r *GatewaysRepo) DeleteRootChildren(ctx context.Context, gatewayID string) error {
+	_, err := r.session.ExecRaw(ctx, "DELETE FROM $schema.gateway_releases WHERE gateway_id = $1::text", gatewayID)
+	return err
+}
+
+func (r *GatewaysRepo) DeleteRoot(ctx context.Context, gatewayID string, fence *GatewayRootFence) error {
+	return DeleteRecord(ctx, r.session, "gateways.roots.delete", RecordTarget{Table: gatewaysTable, Key: []any{gatewayID}}, gatewayRootFences(fence))
+}
+
+func (r *GatewaysRepo) GetRelease(ctx context.Context, gatewayID string, release int) (*GatewayRelease, error) {
+	row, err := SelectByKey(ctx, r.session, "gateways.releases.get", RecordTarget{Table: gatewayReleasesTable, Key: []any{gatewayID, release}})
+	if err != nil || row == nil {
+		return nil, err
+	}
+	rel := decodeGatewayReleaseRow(row)
+	return &rel, nil
+}
+
+func (r *GatewaysRepo) ListReleases(ctx context.Context, gatewayID string, asc bool, limit int) ([]GatewayRelease, error) {
+	params := &SQLParams{}
+	gwSQL := params.Add(gatewayID, "text")
+	dir := "DESC"
+	if asc {
+		dir = "ASC"
+	}
+	limitSQL := ""
+	if limit > 0 {
+		limitSQL = " LIMIT " + params.Add(limit, "integer")
+	}
+	rows, err := SelectRecords(ctx, r.session, "gateways.releases.list", fmt.Sprintf("SELECT * FROM $schema.gateway_releases WHERE gateway_id = %s ORDER BY release %s%s", gwSQL, dir, limitSQL), params.Values...)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]GatewayRelease, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, decodeGatewayReleaseRow(row))
+	}
+	return out, nil
+}
+
+func (r *GatewaysRepo) AppendRelease(ctx context.Context, input AppendGatewayReleaseInput) (int, error) {
+	nextRelease := input.ExpectedLatestRelease + 1
+	rootPatch := map[string]any{
+		"latestRelease": nextRelease,
+		"updatedAt":     input.CreatedAt,
+		"updatedBy":     input.UpdatedBy,
+	}
+	if input.Activate {
+		rootPatch["desiredRelease"] = nextRelease
+	}
+	doc := map[string]any{
+		"gatewayId":     input.GatewayID,
+		"release":       nextRelease,
+		"createdAt":     input.CreatedAt,
+		"createdBy":     input.CreatedBy,
+		"sourceRelease": input.SourceRelease,
+		"note":          input.Note,
+		"payloadHash":   input.PayloadHash,
+		"payload":       input.Payload,
+	}
+	err := r.session.Atomically(ctx, "gateways.releases.append", func(tx Session) error {
+		if err := UpdateRecord(ctx, tx, "gateways.releases.append", RecordTarget{Table: releaseAppendTable, Key: []any{input.GatewayID}}, rootPatch, EqualsFence("latestRelease", gwColLatestRelease, input.ExpectedLatestRelease)); err != nil {
+			return err
+		}
+		return InsertRecord(ctx, tx, "gateways.releases.append", gatewayReleasesTable, doc, false)
+	})
+	if err != nil {
+		return 0, err
+	}
+	return nextRelease, nil
+}
+
+func (r *GatewaysRepo) CreateInitialRelease(ctx context.Context, release GatewayRelease) error {
+	return InsertRecord(ctx, r.session, "gateways.releases.createInitial", gatewayReleasesTable, map[string]any{
+		"gatewayId":     release.GatewayID,
+		"release":       release.Release,
+		"createdAt":     release.CreatedAt,
+		"createdBy":     release.CreatedBy,
+		"sourceRelease": release.SourceRelease,
+		"note":          release.Note,
+		"payloadHash":   release.PayloadHash,
+		"payload":       release.Payload,
+	}, false)
+}
+
+func (r *GatewaysRepo) ReplaceRelease(ctx context.Context, release GatewayRelease) error {
+	return InsertRecord(ctx, r.session, "gateways.releases.replace", gatewayReleasesTable, map[string]any{
+		"gatewayId":     release.GatewayID,
+		"release":       release.Release,
+		"createdAt":     release.CreatedAt,
+		"createdBy":     release.CreatedBy,
+		"sourceRelease": release.SourceRelease,
+		"note":          release.Note,
+		"payloadHash":   release.PayloadHash,
+		"payload":       release.Payload,
+	}, true)
+}
+
+func (r *GatewaysRepo) GetAssignment(ctx context.Context, gatewayID, uid string) (*GatewayAssignment, error) {
+	row, err := SelectByKey(ctx, r.session, "gateways.assignments.get", RecordTarget{Table: gatewayAssignmentsTable, Key: []any{gatewayID, uid}})
+	if err != nil || row == nil {
+		return nil, err
+	}
+	a := decodeGatewayAssignmentRow(row)
+	return &a, nil
+}
+
+func (r *GatewaysRepo) ListAssignments(ctx context.Context, gatewayID string, limit int) ([]GatewayAssignment, error) {
+	params := &SQLParams{}
+	gwSQL := params.Add(gatewayID, "text")
+	limitSQL := ""
+	if limit > 0 {
+		limitSQL = " LIMIT " + params.Add(limit, "integer")
+	}
+	rows, err := SelectRecords(ctx, r.session, "gateways.assignments.list", fmt.Sprintf("SELECT * FROM $schema.gateway_assignments WHERE gateway_id = %s ORDER BY uid%s", gwSQL, limitSQL), params.Values...)
+	if err != nil {
+		return nil, err
+	}
+	return decodeAssignmentRows(rows), nil
+}
+
+func (r *GatewaysRepo) IsEmpty(ctx context.Context, gatewayID string) (bool, error) {
+	rows, err := SelectRecords(ctx, r.session, "gateways.assignments.isEmpty", "SELECT 1 AS present FROM $schema.gateway_assignments WHERE gateway_id = $1::text LIMIT 1", gatewayID)
+	if err != nil {
+		return false, err
+	}
+	return len(rows) == 0, nil
+}
+
+func (r *GatewaysRepo) FindAssignmentBySlug(ctx context.Context, gatewayID, slug string) (*GatewayAssignment, error) {
+	rows, err := SelectRecords(ctx, r.session, "gateways.assignments.findBySlug", "SELECT * FROM $schema.gateway_assignments WHERE gateway_id = $1::text AND slug = $2::text", gatewayID, slug)
+	if err != nil || len(rows) == 0 {
+		return nil, err
+	}
+	a := decodeGatewayAssignmentRow(rows[0])
+	return &a, nil
+}
+
+func (r *GatewaysRepo) ListAssignmentsForUID(ctx context.Context, uid string) ([]GatewayAssignment, error) {
+	rows, err := SelectRecords(ctx, r.session, "gateways.assignments.listForUid", "SELECT * FROM $schema.gateway_assignments WHERE uid = $1::text ORDER BY gateway_id", uid)
+	if err != nil {
+		return nil, err
+	}
+	return decodeAssignmentRows(rows), nil
+}
+
+func (r *GatewaysRepo) ListAssignmentsForSlug(ctx context.Context, slug string) ([]GatewayAssignment, error) {
+	rows, err := SelectRecords(ctx, r.session, "gateways.assignments.listForSlug", "SELECT * FROM $schema.gateway_assignments WHERE slug = $1::text ORDER BY gateway_id, uid", slug)
+	if err != nil {
+		return nil, err
+	}
+	return decodeAssignmentRows(rows), nil
+}
+
+func (r *GatewaysRepo) ListAllAssignments(ctx context.Context) ([]GatewayAssignment, error) {
+	rows, err := SelectRecords(ctx, r.session, "gateways.assignments.listAll", "SELECT * FROM $schema.gateway_assignments ORDER BY gateway_id, uid")
+	if err != nil {
+		return nil, err
+	}
+	return decodeAssignmentRows(rows), nil
+}
+
+func decodeAssignmentRows(rows []map[string]any) []GatewayAssignment {
+	out := make([]GatewayAssignment, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, decodeGatewayAssignmentRow(row))
+	}
+	return out
+}
+
+func assignmentMap(a GatewayAssignment) map[string]any {
+	m := map[string]any{
+		"gatewayId":            a.GatewayID,
+		"uid":                  a.UID,
+		"slug":                 a.Slug,
+		"source":               a.Source,
+		"state":                a.State,
+		"epoch":                a.Epoch,
+		"createdAt":            a.CreatedAt,
+		"updatedAt":            a.UpdatedAt,
+		"updatedByOperationId": a.UpdatedByOperationID,
+	}
+	if a.HandoffProgress != nil {
+		m["handoffProgress"] = a.HandoffProgress
+	}
+	if a.SharedSurgeForwardRecovery != nil {
+		m["sharedSurgeForwardRecovery"] = a.SharedSurgeForwardRecovery
+	}
+	return m
+}
+
+func (r *GatewaysRepo) CreateAssignment(ctx context.Context, a GatewayAssignment) error {
+	return InsertRecord(ctx, r.session, "gateways.assignments.create", gatewayAssignmentsTable, assignmentMap(a), false)
+}
+
+func (r *GatewaysRepo) PutAssignment(ctx context.Context, a GatewayAssignment) error {
+	return InsertRecord(ctx, r.session, "gateways.assignments.put", gatewayAssignmentsTable, assignmentMap(a), true)
+}
+
+func (r *GatewaysRepo) PatchAssignment(ctx context.Context, gatewayID, uid string, patch map[string]any, fence *GatewayAssignmentFence) error {
+	return UpdateRecord(ctx, r.session, "gateways.assignments.patch", RecordTarget{Table: gatewayAssignmentsTable, Key: []any{gatewayID, uid}}, patch, gatewayAssignmentFences(fence))
+}
+
+func (r *GatewaysRepo) DeleteAssignment(ctx context.Context, gatewayID, uid string, fence *GatewayAssignmentFence) error {
+	return DeleteRecord(ctx, r.session, "gateways.assignments.delete", RecordTarget{Table: gatewayAssignmentsTable, Key: []any{gatewayID, uid}}, gatewayAssignmentFences(fence))
+}
+
+func (r *GatewaysRepo) GetVMRuntime(ctx context.Context, gatewayID string) (map[string]any, string, error) {
+	row, err := SelectByKey(ctx, r.session, "gateways.vmRuntime.get", RecordTarget{Table: gatewayVMRuntimeTable, Key: []any{gatewayID}})
+	if err != nil || row == nil {
+		return nil, "", err
+	}
+	bundle, _ := row["bundle"].(map[string]any)
+	return bundle, revisionOfRow(row), nil
+}
+
+func (r *GatewaysRepo) PutVMRuntime(ctx context.Context, gatewayID string, bundle map[string]any) error {
+	if bid, _ := bundle["gatewayId"].(string); bid != gatewayID {
+		return &MalformedRecordError{Record: RecordKey{Aggregate: "gateway-vm-runtime", Key: gatewayID}, Detail: fmt.Sprintf("bundle names gateway %q", bid)}
+	}
+	cleaned := make(map[string]any, len(bundle))
+	maps.Copy(cleaned, bundle)
+	delete(cleaned, "revision")
+	return InsertRecord(ctx, r.session, "gateways.vmRuntime.put", gatewayVMRuntimeTable, map[string]any{
+		"gatewayId": gatewayID,
+		"bundle":    cleaned,
+	}, true)
+}
+
+func (r *GatewaysRepo) DeleteVMRuntime(ctx context.Context, gatewayID string) error {
+	return DeleteRecord(ctx, r.session, "gateways.vmRuntime.delete", RecordTarget{Table: gatewayVMRuntimeTable, Key: []any{gatewayID}}, nil)
+}
