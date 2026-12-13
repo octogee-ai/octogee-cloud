@@ -359,3 +359,15 @@ func TestOpenClawReleaseAndAgentImportReaper(t *testing.T) {
 		t.Fatalf("expected cleaned=1, got %+v", out)
 	}
 }
+func (m *mockPlatformStore) ListProjectMembers(_ context.Context, slug, project, uid string) ([]platformstate.WorkspaceProjectMember, error) {
+	if uid != "" && uid != "u1" {
+		return nil, nil
+	}
+	return []platformstate.WorkspaceProjectMember{{WorkspaceSlug: slug, ProjectSlug: project, UID: "u1", Role: "owner"}}, nil
+}
+func (m *mockPlatformStore) FindChannelByMattermostID(_ context.Context, id string) (*platformstate.WorkspaceChannel, error) {
+	return &platformstate.WorkspaceChannel{ChannelID: "general", MattermostChannelID: &id}, nil
+}
+func (m *mockPlatformStore) GetAgentIdentity(_ context.Context, uid string) (map[string]any, error) {
+	return map[string]any{"uid": uid, "mattermostUserId": "agent1"}, nil
+}

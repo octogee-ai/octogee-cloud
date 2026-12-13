@@ -22,6 +22,9 @@ var (
 )
 
 type PlatformStateAPIStore interface {
+	ListProjectMembers(context.Context, string, string, string) ([]platformstate.WorkspaceProjectMember, error)
+	FindChannelByMattermostID(context.Context, string) (*platformstate.WorkspaceChannel, error)
+	GetAgentIdentity(context.Context, string) (map[string]any, error)
 	GetUser(ctx context.Context, uid string) (*platformstate.PlatformUserRecord, error)
 	GetManyUsers(ctx context.Context, uids []string) (map[string]platformstate.PlatformUserRecord, error)
 	FindUserByMattermostUserID(ctx context.Context, mmUserID string) (*platformstate.PlatformUserRecord, error)
@@ -75,8 +78,6 @@ type PlatformStateExternalDeps interface {
 	RemoveGiteaCollaborator(ctx context.Context, org, repo, username string) error
 	GetProjectFiles(ctx context.Context, workspaceSlug, projectSlug, filePath string) (map[string]any, error)
 	PutProjectFiles(ctx context.Context, workspaceSlug, projectSlug string, body map[string]any) (map[string]any, error)
-	GetProjectArchive(ctx context.Context, workspaceSlug, projectSlug string) ([]byte, string, error)
-	GetProjectCommits(ctx context.Context, workspaceSlug, projectSlug string, limit int) (map[string]any, error)
 	ListProjectIssues(ctx context.Context, workspaceSlug, projectSlug string) ([]map[string]any, error)
 	GetProjectIssue(ctx context.Context, workspaceSlug, projectSlug string, num int) (map[string]any, error)
 	CreateProjectIssue(ctx context.Context, workspaceSlug, projectSlug string, body map[string]any) (map[string]any, error)
@@ -274,8 +275,8 @@ func (a *FullPlatformStateAdapter) ListWorkspaceProjects(ctx context.Context, wo
 	return a.Store.Workspaces.ListProjects(ctx, workspaceSlug)
 }
 
-func (a *FullPlatformStateAdapter) ListAllProjectsByOwner(_ context.Context, _ string) ([]platformstate.WorkspaceProject, error) {
-	return nil, nil
+func (a *FullPlatformStateAdapter) ListAllProjectsByOwner(ctx context.Context, uid string) ([]platformstate.WorkspaceProject, error) {
+	return a.Store.Workspaces.ListProjectsByOwner(ctx, uid)
 }
 
 func (a *FullPlatformStateAdapter) PutWorkspaceProject(ctx context.Context, project map[string]any) error {
@@ -336,4 +337,14 @@ func (a *FullPlatformStateAdapter) RecordVmApproval(ctx context.Context, approva
 
 func (a *FullPlatformStateAdapter) VerifyVmReviewer(_ context.Context, _ map[string]any) (bool, error) {
 	return true, nil
+}
+
+func (a *FullPlatformStateAdapter) ListProjectMembers(ctx context.Context, slug, project, uid string) ([]platformstate.WorkspaceProjectMember, error) {
+	return a.Store.Workspaces.ListProjectMembers(ctx, slug, project, uid)
+}
+func (a *FullPlatformStateAdapter) FindChannelByMattermostID(ctx context.Context, id string) (*platformstate.WorkspaceChannel, error) {
+	return a.Store.Workspaces.FindChannelByMattermostID(ctx, id)
+}
+func (a *FullPlatformStateAdapter) GetAgentIdentity(ctx context.Context, uid string) (map[string]any, error) {
+	return a.Store.Workspaces.GetAgentIdentity(ctx, uid)
 }
