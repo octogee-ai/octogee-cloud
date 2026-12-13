@@ -16,9 +16,8 @@ import (
 )
 
 var (
-	runtimeStateFileRe  = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
-	openClawDoctorVerRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
-	vmInstanceIDRe      = regexp.MustCompile(`^\d+$`)
+	runtimeStateFileRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+	vmInstanceIDRe     = regexp.MustCompile(`^\d+$`)
 )
 
 func registerRuntimeAndAnchorRoutes(mux *http.ServeMux, deps FleetDeps) {
@@ -52,18 +51,11 @@ func registerRuntimeAndAnchorRoutes(mux *http.ServeMux, deps FleetDeps) {
 	mux.HandleFunc("POST /computer-home/prune", func(w http.ResponseWriter, r *http.Request) {
 		handleComputerHomePrune(w, r, deps)
 	})
-	mux.HandleFunc("POST /openclaw-boot/claim", func(w http.ResponseWriter, r *http.Request) {
-		handleOpenClawBootClaim(w, r, deps)
-	})
-	mux.HandleFunc("POST /openclaw-boot/doctor-current", func(w http.ResponseWriter, r *http.Request) {
-		handleOpenClawBootDoctorCurrent(w, r, deps)
-	})
-	mux.HandleFunc("POST /openclaw-boot/doctor-complete", func(w http.ResponseWriter, r *http.Request) {
-		handleOpenClawBootDoctorComplete(w, r, deps)
-	})
-	mux.HandleFunc("POST /openclaw-boot/healthy", func(w http.ResponseWriter, r *http.Request) {
-		handleOpenClawBootHealthy(w, r, deps)
-	})
+	for _, action := range []string{"claim", "doctor-current", "doctor-complete", "healthy"} {
+		mux.HandleFunc("POST /openclaw-boot/"+action, func(w http.ResponseWriter, r *http.Request) {
+			handleOpenClawBoot(w, r, deps, action)
+		})
+	}
 	mux.HandleFunc("POST /ephemeral-writer/claim", func(w http.ResponseWriter, r *http.Request) {
 		handleEphemeralWriterClaim(w, r, deps)
 	})
@@ -526,157 +518,6 @@ func handleComputerHomePrune(w http.ResponseWriter, r *http.Request, deps FleetD
 		return
 	}
 	server.WriteJSON(w, http.StatusOK, map[string]any{"deleted": deleted})
-}
-
-func handleOpenClawBootClaim(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
-	body, err := server.ReadJSONMap(r)
-	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	bound, ok := boundGatewayFromReq(w, r, body)
-	if !ok {
-		return
-	}
-	root, err := deps.Store.GetGatewayRoot(r.Context(), bound.GatewayID)
-	if err != nil || root == nil {
-		server.WriteError(w, http.StatusNotFound, "gateway_not_found")
-		return
-	}
-	server.WriteJSON(w, http.StatusOK, map[string]any{
-		"admitted":       true,
-		"gatewayId":      bound.GatewayID,
-		"desiredRelease": root.DesiredRelease,
-		"liveRelease":    root.LiveRelease,
-	})
-}
-
-func handleOpenClawBootDoctorCurrent(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
-	body, err := server.ReadJSONMap(r)
-	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	bound, ok := boundGatewayFromReq(w, r, body)
-	if !ok {
-		return
-	}
-	runtime, err := deps.Store.GetFleetRegistry(r.Context(), bound.GatewayID)
-	if err != nil || runtime == nil {
-		server.WriteError(w, http.StatusNotFound, "not_found")
-		return
-	}
-	server.WriteJSON(w, http.StatusOK, map[string]any{
-		"gatewayId": bound.GatewayID,
-		"build":     runtime.OpenClawHealthyBuild,
-	})
-}
-
-func handleOpenClawBootDoctorComplete(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
-	body, err := server.ReadJSONMap(r)
-	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	bound, ok := boundGatewayFromReq(w, r, body)
-	if !ok {
-		return
-	}
-	version := stringField(body, "version")
-	if version != "" && !openClawDoctorVerRe.MatchString(version) {
-		server.WriteError(w, http.StatusBadRequest, "invalid_version")
-		return
-	}
-	runtime, err := deps.Store.GetFleetRegistry(r.Context(), bound.GatewayID)
-	if err != nil || runtime == nil {
-		server.WriteError(w, http.StatusNotFound, "not_found")
-		return
-	}
-	nowMs := time.Now().UnixMilli()
-	if deps.Now != nil {
-		nowMs = deps.Now().UnixMilli()
-	}
-	if err := deps.Store.PatchFleetRegistry(r.Context(), bound.GatewayID, map[string]any{
-		"openclawHealthyBuild": map[string]any{
-			"version":     version,
-			"completedAt": nowMs,
-			"podName":     bound.PodName,
-		},
-	}, runtime.Revision); err != nil {
-		server.WriteError(w, http.StatusConflict, "patch_conflict")
-		return
-	}
-	server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func handleOpenClawBootHealthy(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
-	body, err := server.ReadJSONMap(r)
-	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	bound, ok := boundGatewayFromReq(w, r, body)
-	if !ok {
-		return
-	}
-	runtime, err := deps.Store.GetFleetRegistry(r.Context(), bound.GatewayID)
-	if err != nil || runtime == nil {
-		server.WriteError(w, http.StatusNotFound, "not_found")
-		return
-	}
-	nowMs := time.Now().UnixMilli()
-	if deps.Now != nil {
-		nowMs = deps.Now().UnixMilli()
-	}
-	hb := make(map[string]any, len(runtime.Heartbeat)+1)
-	for k, v := range runtime.Heartbeat {
-		hb[k] = v
-	}
-	hb["openclawHealthyAt"] = nowMs
-	if err := deps.Store.PatchFleetRegistry(r.Context(), bound.GatewayID, map[string]any{"heartbeat": hb}, runtime.Revision); err != nil {
-		server.WriteError(w, http.StatusConflict, "patch_conflict")
-		return
-	}
-	server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func handleVmRuntime(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
-	body, err := server.ReadJSONMap(r)
-	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	bound, ok := boundGatewayFromReq(w, r, body)
-	if !ok {
-		return
-	}
-	runtime, err := deps.Store.GetFleetRegistry(r.Context(), bound.GatewayID)
-	if err != nil || runtime == nil {
-		server.WriteError(w, http.StatusNotFound, "not_found")
-		return
-	}
-	var reqAt any
-	var compAt any
-	if runtime.VMHome != nil {
-		if rAt, ok := runtime.VMHome["checkpointRequestedAt"].(float64); ok {
-			reqAt = rAt
-			if lastCP, _ := runtime.VMHome["lastCheckpoint"].(map[string]any); lastCP != nil {
-				if cAt, ok := lastCP["completedAt"].(float64); ok && cAt >= rAt {
-					compAt = cAt
-				}
-			}
-		}
-	}
-	server.WriteJSON(w, http.StatusOK, map[string]any{
-		"gatewayId": bound.GatewayID,
-		"lifecycle": runtime.Lifecycle,
-		"vm":        runtime.VM,
-		"homeCheckpoint": map[string]any{
-			"requestedAt": reqAt,
-			"completedAt": compAt,
-		},
-		"cursor": VmCheckpointCursor(runtime, bound.PodUID),
-	})
 }
 
 func handleComputerEgress(w http.ResponseWriter, r *http.Request, deps FleetDeps) {

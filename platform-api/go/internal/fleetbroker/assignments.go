@@ -47,9 +47,10 @@ func handleAssignmentRoster(w http.ResponseWriter, r *http.Request, deps FleetDe
 }
 
 type assignmentWatches struct {
-	mu      sync.Mutex
-	store   FleetBrokerStore
-	current *assignmentGroup
+	aggregates []string
+	mu         sync.Mutex
+	store      FleetBrokerStore
+	current    *assignmentGroup
 }
 
 type assignmentGroup struct {
@@ -63,7 +64,7 @@ func (ws *assignmentWatches) subscribe(gatewayID string) (<-chan struct{}, func(
 	if ws.current == nil {
 		ctx, stop := context.WithCancel(context.Background())
 		group := &assignmentGroup{listeners: map[chan struct{}]string{}, stop: stop}
-		for _, name := range []string{"assignments", "builders", "gateways"} {
+		for _, name := range ws.aggregates {
 			sub, err := ws.store.WatchAggregate(ctx, name)
 			if err != nil || sub == nil {
 				stop()

@@ -19,6 +19,8 @@ The Go platform API now registers the product routes in shared/server/platform-a
 
 - [x] Exercise connector refresh, refresh races, stale credentials and GitHub summaries with fixture providers. Reject a stale refresh update against PostgreSQL. Verify project ownership, clone identity and public-canvas paths.
 
+- [x] Validate standard OpenClaw boot claims, healthy build SHA, VM image, disk, preemption and boot recovery reports, revision guards, bundle reads and checkpoint cursor delivery. Includes a disposable PostgreSQL 16 test for build SHA, image observations, bundle and cursor.
+
 ## Remaining behavior checks
 
 - [ ] Exercise activation requests against a live fleet controller, including source assignment changes and duplicate demand during a return.
@@ -26,7 +28,7 @@ The Go platform API now registers the product routes in shared/server/platform-a
 - [ ] Exercise BYOT sync and provider refresh in TEST. A clone during a cancelled migration is refused pending deferred cancellation parity.
 - [ ] Verify project file reads and writes, issue actions, GitHub export, archive side effects, full deletion cleanup and repository access.
 - [ ] Verify conversation authorization and control session expiration, attachment revocation and idempotency.
-- [ ] Check isolated diskless migration preflight, durable restore authorization, prelaunch placement and VM runtime behavior.
+- [ ] Check isolated diskless migration preflight, durable restore authorization and prelaunch placement. Shared source recovery Doctor requests fail closed until recovery custody checks are ported.
 - [ ] Exercise callback delivery for a newly provisioned user and observe any missing integration events.
 
 ## TEST release gates

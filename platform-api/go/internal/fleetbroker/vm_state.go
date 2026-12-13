@@ -214,23 +214,11 @@ func VmCheckpointCursor(runtime *platformstate.FleetRegistryRecord, instanceID s
 	if vmID, _ := runtime.VM["instanceId"].(string); vmID != instanceID {
 		return ""
 	}
-	var reqAt any
-	var compAt any
-	var returnOpID any
-	if runtime.VMHome != nil {
-		returnOpID = runtime.VMHome["returnOperationId"]
-		if v, ok := runtime.VMHome["checkpointRequestedAt"].(float64); ok {
-			reqAt = v
-			if lastCP, _ := runtime.VMHome["lastCheckpoint"].(map[string]any); lastCP != nil {
-				if c, ok := lastCP["completedAt"].(float64); ok && c >= v {
-					compAt = c
-				}
-			}
-		}
-	}
+	reqAt, compAt := vmCheckpointSignal(runtime.VMHome)
 	if reqAt == nil {
 		compAt = nil
 	}
+	returnOpID := runtime.VMHome["returnOperationId"]
 	raw, _ := json.Marshal([]any{runtime.GatewayID, instanceID, []any{returnOpID, reqAt, compAt}})
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])

@@ -24,6 +24,7 @@ var (
 )
 
 type FleetBrokerStore interface {
+	GetVMRuntime(context.Context, string) (map[string]any, error)
 	GetAudit(ctx context.Context, id string) (map[string]any, error)
 	ListGatewayOperations(ctx context.Context, gw string) ([]platformstate.OperationRecord, error)
 
@@ -82,6 +83,7 @@ type RuntimePolicy struct {
 type FleetDeps struct {
 	OnProjectReady      func(context.Context, string, string, string) error
 	watches             *assignmentWatches
+	vmWatches           *assignmentWatches
 	ReadRuntimePolicies func(context.Context, []string) (map[string]RuntimePolicy, error)
 	ProvisioningService *ProvisioningService
 	Store               FleetBrokerStore
@@ -333,4 +335,9 @@ func ConnectorRuntimeMatches(b middleware.BoundTenant, root *platformstate.Gatew
 		}
 	}
 	return false
+}
+
+func (p *PlatformStateFleetStore) GetVMRuntime(ctx context.Context, gw string) (map[string]any, error) {
+	bundle, _, err := p.Store.Gateways.GetVMRuntime(ctx, gw)
+	return bundle, err
 }

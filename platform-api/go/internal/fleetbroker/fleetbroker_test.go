@@ -126,6 +126,7 @@ func (m *memBlobStore) SignedURL(_ context.Context, in BlobSignedURLInput, exp t
 }
 
 type mockFleetStore struct {
+	bundle      map[string]any
 	users       map[string]*platformstate.PlatformUserRecord
 	slugs       map[string]*platformstate.PlatformUserRecord
 	roots       map[string]*platformstate.GatewayRoot
@@ -240,6 +241,21 @@ func (s *mockFleetStore) GetFleetRegistry(_ context.Context, gwID string) (*plat
 
 func (s *mockFleetStore) PatchFleetRegistry(_ context.Context, gwID string, patch map[string]any, _ string) error {
 	if fr := s.fleet[gwID]; fr != nil {
+		if v, ok := patch["openclawHealthyBuild"]; ok {
+			fr.OpenClawHealthyBuild = v
+		}
+		if v, ok := patch["vmImages"].(map[string]any); ok {
+			fr.VMImages = v
+		}
+		if v, ok := patch["vmDisk"].(map[string]any); ok {
+			fr.VMDisk = v
+		}
+		if v, ok := patch["vmPreemption"].(map[string]any); ok {
+			fr.VMPreemption = v
+		}
+		if v, ok := patch["vmBootRecovery"].(map[string]any); ok {
+			fr.VMBootRecovery = v
+		}
 		if hb, ok := patch["heartbeat"].(map[string]any); ok {
 			fr.Heartbeat = hb
 		}
@@ -543,4 +559,8 @@ func (s *mockFleetStore) MirrorIdentity(context.Context, string, string) (bool, 
 func (s *mockFleetStore) GetAudit(context.Context, string) (map[string]any, error) { return nil, nil }
 func (s *mockFleetStore) ListGatewayOperations(context.Context, string) ([]platformstate.OperationRecord, error) {
 	return nil, nil
+}
+
+func (s *mockFleetStore) GetVMRuntime(context.Context, string) (map[string]any, error) {
+	return s.bundle, nil
 }

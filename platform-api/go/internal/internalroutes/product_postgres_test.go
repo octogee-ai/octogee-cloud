@@ -3,12 +3,17 @@ package internalroutes
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/fleetbroker"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 )
 
 func TestPostgresProductBroker(t *testing.T) {
@@ -39,6 +44,7 @@ func TestPostgresProductBroker(t *testing.T) {
 	enc, err := secretstore.NewRootKeyEncryptor("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
 	must(err)
 	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema, Encryptor: enc})
+	t.Run("vm-reports", func(t *testing.T) { exerciseVmReports(t, db) })
 	s := &FullPlatformStateAdapter{Store: db}
 	h := NewPlatformStateAPIHandler(PlatformStateAPIDeps{Store: s})
 	check := func(method, path, body string, code int, contains string) {
@@ -118,4 +124,49 @@ func TestPostgresProductBroker(t *testing.T) {
 	attachment := "attachment"
 	must(s.PutControlSession(ctx, platformstate.ControlSession{SessionHash: "session", GatewayID: "gw1", UID: "u1", Grant: map[string]any{}, ExpiresAt: 9999, AttachmentID: &attachment}))
 	check("DELETE", "/control-sessions/by-attachment/attachment", "", 200, `"deleted":1`)
+}
+
+func exerciseVmReports(t *testing.T, db *platformstate.Store) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": "gw1", "createdAt": 1000, "createdBy": "op", "updatedAt": 1000, "updatedBy": "op", "latestRelease": 1, "desiredRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "isolated", "imageProfile": "standard", "ownerUid": "u1", "builderSlug": "alice"}))
+	empty := map[string]any{}
+	must(db.FleetRegistry.Create(ctx, map[string]any{"gatewayId": "gw1", "release": 1, "lifecycle": "serving", "createdAt": 1000, "runtime": "gce-vm", "vm": map[string]any{"instanceId": "123"}, "helm": empty, "heartbeat": empty, "lastError": empty}))
+	must(db.Gateways.PutVMRuntime(ctx, "gw1", map[string]any{"gatewayId": "gw1", "version": "v1"}))
+	h := fleetbroker.NewHandler(fleetbroker.FleetDeps{Store: &fleetbroker.PlatformStateFleetStore{Store: db}})
+	b := middleware.BoundTenant{Kind: "gateway", GatewayID: "gw1", OwnerUID: "u1", PodName: "octogee-gateway-gw1-vm-123", PodUID: "123"}
+	call := func(path, body, cursor string, code int) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest("POST", path, strings.NewReader(body)).WithContext(middleware.WithBoundTenant(ctx, b))
+		r.Header.Set("Content-Type", "application/json")
+		if cursor != "" {
+			r.Header.Set("X-Octogee-Checkpoint-Cursor", cursor)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != code {
+			t.Fatalf("%s returned %d %s", path, w.Code, w.Body)
+		}
+		return w
+	}
+	sha := strings.Repeat("a", 40)
+	call("/openclaw-boot/healthy", `{"revisionId":"gw1","releaseKey":"r1","openclawBuild":"`+sha+`"}`, "", http.StatusNoContent)
+	r := call("/vm-runtime", `{"images":{"containers":[{"name":"gateway","running":true,"imageReference":"repo:latest","digests":[]},{"name":"gateway-edge","running":false,"imageReference":"","digests":[]}]}}`, "", 200)
+	cursor := r.Header().Get("X-Octogee-Checkpoint-Cursor")
+	rt, err := db.FleetRegistry.Get(ctx, "gw1")
+	must(err)
+	if rt.OpenClawHealthyBuild != sha || rt.VMImages["instanceId"] != "123" || cursor == "" {
+		t.Fatalf("build, images or cursor missing")
+	}
+	must(db.FleetRegistry.Patch(ctx, "gw1", map[string]any{"vmHome": map[string]any{"checkpointRequestedAt": 400}}, nil))
+	changed := call("/vm-runtime", "{}", cursor, 200)
+	if changed.Body.Len() != 0 || changed.Header().Get("X-Octogee-Checkpoint-Cursor") != cursor || ctx.Err() != nil {
+		t.Fatal("checkpoint watch did not receive the update")
+	}
 }
