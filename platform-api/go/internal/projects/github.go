@@ -282,3 +282,21 @@ func (c *GithubClient) FetchBlobBase64(ctx context.Context, owner, repo, sha, to
 	}
 	return strings.ReplaceAll(out.Content, "\n", ""), nil
 }
+
+// SearchMergedPulls uses the same caller-bound access as ProjectRequest.
+// GitHub's repository issues endpoint includes PRs without merge evidence.
+func (c *GithubClient) SearchMergedPulls(ctx context.Context, owner, repo, token string, since, until time.Time, page int) ([]any, error) {
+	if !ghOwnerRe.MatchString(owner) || !ghRepoRe.MatchString(repo) || repo == "." || repo == ".." || page < 1 || page > 10 || !since.Before(until) {
+		return nil, errors.New("invalid merged pull request search")
+	}
+	q := fmt.Sprintf("repo:%s/%s is:pr is:merged merged:%s..%s", owner, repo, since.UTC().Format(time.DateOnly), until.UTC().Format(time.DateOnly))
+	target := c.base() + "/search/issues?q=" + url.QueryEscape(q) + fmt.Sprintf("&per_page=100&page=%d", page)
+	status, _, raw, err := c.requestJSON(ctx, "GET", target, token, "", nil)
+	var response struct {
+		Items []any `json:"items"`
+	}
+	if err != nil || status/100 != 2 || json.Unmarshal(raw, &response) != nil || response.Items == nil {
+		return nil, errors.New("GitHub merged pull request search failed")
+	}
+	return response.Items, nil
+}

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
@@ -17,8 +18,9 @@ import (
 )
 
 type issueTarget struct {
-	github  bool
-	request func(context.Context, string, string, any) (any, int, error)
+	github       bool
+	searchMerged func(context.Context, time.Time, time.Time, int) ([]any, error)
+	request      func(context.Context, string, string, any) (any, int, error)
 }
 
 func resolveIssues(w http.ResponseWriter, r *http.Request, d PlatformStateAPIDeps, p *platformstate.WorkspaceProject, actor string) *issueTarget {
@@ -45,7 +47,9 @@ func resolveIssueProvider(w http.ResponseWriter, r *http.Request, d PlatformStat
 		if gh == nil {
 			gh = projects.NewGithubClient(nil)
 		}
-		return &issueTarget{github: true, request: func(ctx context.Context, method, path string, b any) (any, int, error) {
+		return &issueTarget{github: true, searchMerged: func(ctx context.Context, since, until time.Time, page int) ([]any, error) {
+			return gh.SearchMergedPulls(ctx, owner, repo, token, since, until, page)
+		}, request: func(ctx context.Context, method, path string, b any) (any, int, error) {
 			return gh.ProjectRequest(ctx, owner, repo, token, method, path, b)
 		}}
 	}

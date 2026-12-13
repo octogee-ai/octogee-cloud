@@ -28,11 +28,12 @@ import (
 )
 
 type workspaceUpload struct {
-	data []byte
-	mime string
+	data     []byte
+	mime     string
+	filename string
 }
 
-func multipartWorkspace(w http.ResponseWriter, r *http.Request) (fileObject, bool) {
+func multipartWorkspace(w http.ResponseWriter, r *http.Request, attachment bool) (fileObject, bool) {
 	reader, err := r.MultipartReader()
 	if err != nil {
 		server.WriteError(w, 400, "Multipart upload required")
@@ -53,6 +54,9 @@ func multipartWorkspace(w http.ResponseWriter, r *http.Request) (fileObject, boo
 		limit := int64(1024)
 		if file {
 			limit = 100 << 20
+			if attachment {
+				limit = maxAttachmentBytes
+			}
 			name = "upload"
 		} else if name != "path" && name != "slug" && name != "project" {
 			server.WriteError(w, 400, "Invalid field")
@@ -64,7 +68,11 @@ func multipartWorkspace(w http.ResponseWriter, r *http.Request) (fileObject, boo
 		}
 		data, err := io.ReadAll(io.LimitReader(part, limit+1))
 		if int64(len(data)) > limit {
-			server.WriteError(w, 413, "Upload too large")
+			if attachment && file {
+				server.WriteJSON(w, 413, fileObject{"error": "Attachment too large", "maxBytes": maxAttachmentBytes})
+			} else {
+				server.WriteError(w, 413, "Upload too large")
+			}
 			return nil, false
 		}
 		if err != nil {
@@ -72,17 +80,17 @@ func multipartWorkspace(w http.ResponseWriter, r *http.Request) (fileObject, boo
 			return nil, false
 		}
 		if file {
-			b[name] = workspaceUpload{data, part.Header.Get("Content-Type")}
+			b[name] = workspaceUpload{data: data, mime: part.Header.Get("Content-Type"), filename: part.FileName()}
 		} else {
 			b[name] = string(data)
 		}
 	}
-	if b["upload"] == nil || bodyString(b, "path") == "" || bodyString(b, "slug") == "" {
+	if b["upload"] == nil || !attachment && (bodyString(b, "path") == "" || bodyString(b, "slug") == "") {
 		server.WriteError(w, 400, "Missing upload fields")
 		return nil, false
 	}
 	for _, k := range []string{"slug", "project"} {
-		if v := r.URL.Query().Get(k); v != "" && v != bodyString(b, k) {
+		if v := r.URL.Query().Get(k); v != "" && (!attachment || b[k] != nil) && v != bodyString(b, k) {
 			server.WriteError(w, 400, "Conflicting upload target")
 			return nil, false
 		}

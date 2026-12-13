@@ -30,7 +30,7 @@ func NewPublicWorkspaceHandler(d PlatformStateAPIDeps, blobs fleetbroker.BlobSto
 			var b fileObject
 			if r.URL.Path == "/upload-blob" {
 				var ok bool
-				b, ok = multipartWorkspace(w, r)
+				b, ok = multipartWorkspace(w, r, false)
 				if !ok {
 					return
 				}
@@ -51,7 +51,8 @@ func NewPublicWorkspaceHandler(d PlatformStateAPIDeps, blobs fleetbroker.BlobSto
 	for _, route := range []string{"GET /branches", "GET /tree", "GET /files", "GET /file", "GET /files/commits", "POST /files/commits", "POST /save", "POST /upload"} {
 		bind(route, (*workspaceTarget).fileRequest)
 	}
-	for _, route := range []string{"GET /issues", "POST /issues", "GET /issues/{number}", "PATCH /issues/{number}", "POST /issues/{number}/comments", "PATCH /issues/{number}/move"} {
+	bind("GET /pulse", (*workspaceTarget).pulse)
+	for _, route := range []string{"GET /issues", "POST /issues", "GET /issues/{number}", "PATCH /issues/{number}", "POST /issues/{number}/comments", "PATCH /issues/{number}/move", "POST /issues/{number}/attachments", "DELETE /issues/{number}/attachments/{assetId}"} {
 		bind(route, (*workspaceTarget).issueRequest)
 	}
 	for _, route := range []string{"POST /upload-blob", "POST /delete-blob", "POST /extract-zip"} {
@@ -96,7 +97,11 @@ func resolveWorkspaceTarget(w http.ResponseWriter, r *http.Request, d PlatformSt
 	login := hosts.GiteaUsername(slug)
 	if pid == "" {
 		if issues {
-			server.WriteJSON(w, 403, fileObject{"error": "Project required", "code": "PROJECT_ONLY"})
+			message := "Project required"
+			if r.URL.Path == "/pulse" {
+				message = "Pulse is project-scoped"
+			}
+			server.WriteJSON(w, 403, fileObject{"error": message, "code": "PROJECT_ONLY"})
 			return nil
 		}
 		if *user.Slug != slug {

@@ -20,6 +20,10 @@ func (t *workspaceTarget) issueRequest(w http.ResponseWriter, r *http.Request, b
 		}
 		path += "/" + strconv.Itoa(num)
 	}
+	if strings.HasSuffix(r.URL.Path, "/attachments") || r.PathValue("assetId") != "" {
+		t.attachment(w, r, path)
+		return
+	}
 	var in issueInput
 	var comment string
 	if strings.HasSuffix(r.URL.Path, "/comments") {
@@ -51,7 +55,12 @@ func (t *workspaceTarget) issueRequest(w http.ResponseWriter, r *http.Request, b
 		return
 	}
 	if r.Method == "GET" && path != "/issues" {
-		result["attachments"] = []fileObject{}
+		assets, err := t.issueAssets(r.Context(), path)
+		if err != nil {
+			server.WriteError(w, 502, "attachment_listing_failed")
+			return
+		}
+		result["attachments"] = assets
 	}
 	code := 200
 	if r.Method == "POST" {
