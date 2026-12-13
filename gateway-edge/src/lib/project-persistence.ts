@@ -91,7 +91,7 @@ interface SharedPersistenceDeps {
   commit: typeof commitAndPushWorkspace;
   divert: (dir: string, target: WorkspaceBlobTarget, options?: { excludePaths: string[] }) => ReturnType<typeof divertWorktreeBinaries>;
   trustedGitea: typeof isTrustedGiteaUserCheckout;
-  recordCheckpoint: (input: { uid: string; gatewayId: string; assignmentEpoch: number; commits: Record<string, string> }) => Promise<void>;
+  recordCheckpoint: (input: { uid: string; gatewayId: string; assignmentEpoch: number; commits: Record<string, string> }) => Promise<void | boolean>;
 }
 
 async function readPersistenceUser(slug: string): Promise<PersistenceUser> {
@@ -146,12 +146,14 @@ async function recordWorkspaceCheckpoint(input: {
   if (!response.ok) throw new Error(`Workspace checkpoint was not acknowledged: HTTP ${response.status}`);
 }
 
-async function publishWorkspaceCheckpoint(input: Parameters<typeof recordWorkspaceCheckpoint>[0]): Promise<void> {
+async function publishWorkspaceCheckpoint(input: Parameters<typeof recordWorkspaceCheckpoint>[0]): Promise<boolean> {
   try {
     await recordWorkspaceCheckpoint(input);
+    return true;
   } catch (error) {
     if (process.env.GATEWAY_EPHEMERAL_HOME === "true") throw error;
     logger.warn("Git revisions were saved but the Fleet checkpoint was not acknowledged", { error: String(error) });
+    return false;
   }
 }
 
@@ -223,6 +225,46 @@ async function saveGithubProjectAgents(input: { root: string; slug: string }, us
 
 const SHARED_PERSISTENCE_CONCURRENCY = 5;
 
+interface SharedCheckpointRecord {
+  uid: string;
+  gatewayId: string;
+  assignmentEpoch: number;
+  commits: Record<string, string>;
+}
+
+interface CachedSharedCheckpoint {
+  checkpoint: SharedCheckpointRecord;
+  recordCheckpoint: SharedPersistenceDeps["recordCheckpoint"];
+  dirId: string;
+}
+
+const lastAcknowledgedSharedCheckpoints = new Map<string, CachedSharedCheckpoint>();
+
+function matchesCachedSharedCheckpoint(
+  cached: CachedSharedCheckpoint | undefined,
+  checkpoint: SharedCheckpointRecord,
+  recordCheckpoint: SharedPersistenceDeps["recordCheckpoint"],
+  dirId: string,
+): boolean {
+  return cached !== undefined &&
+    cached.recordCheckpoint === recordCheckpoint &&
+    cached.dirId === dirId &&
+    isDeepStrictEqual(cached.checkpoint, checkpoint);
+}
+
+function recordAcknowledgedSharedCheckpoint(
+  key: string,
+  acknowledged: void | boolean,
+  entry: CachedSharedCheckpoint,
+): void {
+  if (acknowledged === false) {
+    lastAcknowledgedSharedCheckpoints.delete(key);
+    return;
+  }
+  if (lastAcknowledgedSharedCheckpoints.size >= 4096) lastAcknowledgedSharedCheckpoints.clear();
+  lastAcknowledgedSharedCheckpoints.set(key, entry);
+}
+
 async function hasProjectAssetManifestEntries(dir: string): Promise<boolean> {
   const manifestPath = path.join(dir, ".files", "manifest.json");
   let handle;
@@ -266,72 +308,147 @@ async function mapWithConcurrency<T, R>(
   return results;
 }
 
+function invalidateStaleSharedCheckpoint(
+  key: string,
+  user: PersistenceUser,
+  recordCheckpoint: SharedPersistenceDeps["recordCheckpoint"],
+): void {
+  const cached = lastAcknowledgedSharedCheckpoints.get(key);
+  if (!cached) return;
+  if (
+    cached.recordCheckpoint !== recordCheckpoint ||
+    cached.checkpoint.uid !== user.uid ||
+    cached.checkpoint.gatewayId !== user.gatewayId ||
+    cached.checkpoint.assignmentEpoch !== user.checkpointEpoch
+  ) {
+    lastAcknowledgedSharedCheckpoints.delete(key);
+  }
+}
+
+function canShortCircuitSharedAutosave(params: {
+  autosave?: true;
+  key: string;
+  user: PersistenceUser;
+  allCleanNoOp: boolean;
+  entry: CachedSharedCheckpoint;
+}): boolean {
+  return params.autosave === true &&
+    githubAgentProjects(params.user).length === 0 &&
+    params.allCleanNoOp &&
+    matchesCachedSharedCheckpoint(
+      lastAcknowledgedSharedCheckpoints.get(params.key),
+      params.entry.checkpoint,
+      params.entry.recordCheckpoint,
+      params.entry.dirId,
+    );
+}
+
+async function assertSharedCheckpointAuthority(
+  slug: string,
+  user: PersistenceUser,
+  targets: ReadonlyArray<{ project: string | null; repository: ProjectRepository }>,
+  readUser: SharedPersistenceDeps["readUser"],
+): Promise<void> {
+  const current = await readUser(slug);
+  if (current.uid !== user.uid || current.gatewayId !== user.gatewayId || current.checkpointEpoch !== user.checkpointEpoch) {
+    throw new Error("Shared checkpoint authority changed");
+  }
+  const currentProjects = sharedGiteaProjects(current);
+  for (const { project, repository } of targets) {
+    if (project !== null && !sameProjectRepository(currentProjects.get(project), repository)) {
+      throw new Error("Shared checkpoint authority changed");
+    }
+  }
+}
+
 export async function persistSharedUserFiles(
   input: { root: string; slug: string; autosave?: true }, deps: SharedPersistenceDeps = sharedDefaults,
 ): Promise<{ projects: number; deferred?: true }> {
   return serializePersistence(input, async () => {
-    const user = await deps.readUser(input.slug);
-    // Check *inside* the queue. A tick selected while serving can run after the final migration flush.
-    // Explicit flushes must still save and acknowledge a quiescing assignment.
-    if (input.autosave && user.checkpointState !== "serving") return { projects: 0, deferred: true as const };
-    await saveGithubProjectAgents(input, user, deps.readUser);
-    const projects = sharedGiteaProjects(user);
-    const workspace: ProjectRepository = { repo: "workspace", checkout: { kind: "workspace" } };
-    const entries: Array<[string | null, ProjectRepository]> = [[null, workspace], ...projects];
-    const targets = await Promise.all(entries.map(async ([project, repository]) => {
-      await assertCheckpointDirectory(input, project);
-      const dir = project === null ? await deps.resolveUser(input.root, input.slug) : await deps.resolveProject(input.root, input.slug, project);
-      if (!dir || !deps.trustedGitea(dir, repository.repo)) throw new Error("Shared checkpoint canonical Gitea checkout is unavailable");
-      const skipRemoteSyncWhenClean = project === null || Boolean(githubCheckpointBranch(repository.repo)) || !await hasProjectAssetManifestEntries(dir);
-      return { project, repository, dir, skipRemoteSyncWhenClean };
-    }));
-    const savedCommits = await mapWithConcurrency(targets, SHARED_PERSISTENCE_CONCURRENCY, async ({ project, repository, dir, skipRemoteSyncWhenClean }) => {
-      const { repo } = repository;
-      const assertCurrent = async () => {
+    const key = path.resolve(input.root, input.slug);
+    try {
+      const user = await deps.readUser(input.slug);
+      invalidateStaleSharedCheckpoint(key, user, deps.recordCheckpoint);
+      // Check *inside* the queue. A tick selected while serving can run after the final migration flush.
+      // Explicit flushes must still save and acknowledge a quiescing assignment.
+      if (input.autosave && user.checkpointState !== "serving") return { projects: 0, deferred: true as const };
+      await saveGithubProjectAgents(input, user, deps.readUser);
+      const projects = sharedGiteaProjects(user);
+      const workspace: ProjectRepository = { repo: "workspace", checkout: { kind: "workspace" } };
+      const entries: Array<[string | null, ProjectRepository]> = [[null, workspace], ...projects];
+      const targets = await Promise.all(entries.map(async ([project, repository]) => {
         await assertCheckpointDirectory(input, project);
-        const current = await deps.readUser(input.slug);
-        if (current.uid !== user.uid || current.gatewayId !== user.gatewayId || current.checkpointEpoch !== user.checkpointEpoch ||
-            (project !== null && !sameProjectRepository(sharedGiteaProjects(current).get(project), repository))) {
-          throw new Error("Shared checkpoint authority changed");
+        const dir = project === null ? await deps.resolveUser(input.root, input.slug) : await deps.resolveProject(input.root, input.slug, project);
+        if (!dir || !deps.trustedGitea(dir, repository.repo)) throw new Error("Shared checkpoint canonical Gitea checkout is unavailable");
+        const skipRemoteSyncWhenClean = project === null || Boolean(githubCheckpointBranch(repository.repo)) || !await hasProjectAssetManifestEntries(dir);
+        return { project, repository, dir, skipRemoteSyncWhenClean };
+      }));
+      const savedTargets = await mapWithConcurrency(targets, SHARED_PERSISTENCE_CONCURRENCY, async ({ project, repository, dir, skipRemoteSyncWhenClean }) => {
+        const { repo } = repository;
+        const assertCurrent = async () => {
+          await assertCheckpointDirectory(input, project);
+          const current = await deps.readUser(input.slug);
+          if (current.uid !== user.uid || current.gatewayId !== user.gatewayId || current.checkpointEpoch !== user.checkpointEpoch ||
+              (project !== null && !sameProjectRepository(sharedGiteaProjects(current).get(project), repository))) {
+            throw new Error("Shared checkpoint authority changed");
+          }
+        };
+        const saved = await deps.commit(dir, {
+          message: "autosave: workspace changes", author: { name: "Octogee autosave", email: `${input.slug}@octogee.com` },
+          assertCurrent,
+          repository: repository.checkout,
+          skipRemoteSyncWhenClean,
+          beforeCommit: async () => {
+            if (githubCheckpointBranch(repo)) return { ok: true };
+            await assertCurrent();
+            const excludePaths = project === null ? ["projects", PROJECT_AGENT_WORKSPACE_PARTS.join("/")] : [];
+            const gcsPrefix = project ? `customers/${input.slug}/projects/${project}` : `customers/${input.slug}`;
+            const result = await deps.divert(dir, { slug: input.slug, projectSlug: project, gcsPrefix }, { excludePaths });
+            return result.failures.length ? { ok: false, error: { code: "BLOB_DIVERSION_FAILED", cwd: dir, paths: result.failedPaths } }
+              : { ok: true, excludePaths: [...excludePaths, ...result.diverted.map(blob => blob.path)] };
+          },
+        });
+        if (!saved.ok) {
+          if (project !== null) reportRepositoryMismatch(input.slug, project, saved.error);
+          throw new Error(`Shared checkpoint failed: ${saved.error.code}`);
         }
-      };
-      const saved = await deps.commit(dir, {
-        message: "autosave: workspace changes", author: { name: "Octogee autosave", email: `${input.slug}@octogee.com` },
-        assertCurrent,
-        repository: repository.checkout,
-        skipRemoteSyncWhenClean,
-        beforeCommit: async () => {
-          if (githubCheckpointBranch(repo)) return { ok: true };
-          await assertCurrent();
-          const excludePaths = project === null ? ["projects", PROJECT_AGENT_WORKSPACE_PARTS.join("/")] : [];
-          const gcsPrefix = project ? `customers/${input.slug}/projects/${project}` : `customers/${input.slug}`;
-          const result = await deps.divert(dir, { slug: input.slug, projectSlug: project, gcsPrefix }, { excludePaths });
-          return result.failures.length ? { ok: false, error: { code: "BLOB_DIVERSION_FAILED", cwd: dir, paths: result.failedPaths } }
-            : { ok: true, excludePaths: [...excludePaths, ...result.diverted.map(blob => blob.path)] };
-        },
+        if (!saved.result.pushed || !saved.result.commit) throw new Error(`Workspace checkpoint remote push unconfirmed: ${saved.result.pushError || repo}`);
+        return {
+          repo,
+          commit: saved.result.commit,
+          cleanNoOp: saved.result.committed === false && saved.result.nothingToCommit === true,
+        };
       });
-      if (!saved.ok) {
-        if (project !== null) reportRepositoryMismatch(input.slug, project, saved.error);
-        throw new Error(`Shared checkpoint failed: ${saved.error.code}`);
+      await Promise.all(targets.map(({ project }) => assertCheckpointDirectory(input, project)));
+      const checkpoint: SharedCheckpointRecord = {
+        uid: user.uid,
+        gatewayId: user.gatewayId,
+        assignmentEpoch: user.checkpointEpoch,
+        commits: Object.fromEntries(savedTargets.map(({ repo, commit }) => [repo, commit])),
+      };
+      const userStat = await lstat(key);
+      const entry: CachedSharedCheckpoint = {
+        checkpoint,
+        recordCheckpoint: deps.recordCheckpoint,
+        dirId: `${userStat.dev}:${userStat.ino}`,
+      };
+      if (canShortCircuitSharedAutosave({
+        autosave: input.autosave,
+        key,
+        user,
+        allCleanNoOp: savedTargets.every(target => target.cleanNoOp),
+        entry,
+      })) {
+        return { projects: projects.size };
       }
-      if (!saved.result.pushed || !saved.result.commit) throw new Error(`Workspace checkpoint remote push unconfirmed: ${saved.result.pushError || repo}`);
-      return [repo, saved.result.commit] as const;
-    });
-    await Promise.all(targets.map(({ project }) => assertCheckpointDirectory(input, project)));
-    const current = await deps.readUser(input.slug);
-    if (current.uid !== user.uid || current.gatewayId !== user.gatewayId || current.checkpointEpoch !== user.checkpointEpoch) {
-      throw new Error("Shared checkpoint authority changed");
+      await assertSharedCheckpointAuthority(input.slug, user, targets, deps.readUser);
+      const acknowledged = await deps.recordCheckpoint(checkpoint);
+      recordAcknowledgedSharedCheckpoint(key, acknowledged, entry);
+      return { projects: projects.size };
+    } catch (error) {
+      lastAcknowledgedSharedCheckpoints.delete(key);
+      throw error;
     }
-    const currentProjects = sharedGiteaProjects(current);
-    for (const { project, repository } of targets) {
-      if (project !== null && !sameProjectRepository(currentProjects.get(project), repository)) {
-        throw new Error("Shared checkpoint authority changed");
-      }
-    }
-    await deps.recordCheckpoint({
-      uid: user.uid, gatewayId: user.gatewayId, assignmentEpoch: user.checkpointEpoch, commits: Object.fromEntries(savedCommits),
-    });
-    return { projects: projects.size };
   });
 }
 

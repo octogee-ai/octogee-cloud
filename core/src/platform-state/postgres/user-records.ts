@@ -448,6 +448,10 @@ async function runUserStatement(session: PostgresSession, operation: string, sta
     if (rows.length === 0) throw new MissingRecordError(userKey(uid));
     return;
   }
+  if (!session.transactional) {
+    const rows = await writeUser(session, operation, uid, text, values);
+    if (rows.length > 0) return;
+  }
   await session.atomically(operation, async (fenced) => {
     const rows = await writeUser(fenced, operation, uid, text, values);
     if (rows.length > 0) return;

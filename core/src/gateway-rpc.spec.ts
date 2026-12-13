@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createServer, type AddressInfo, type Server } from "node:net";
+import { createServer, Socket, type AddressInfo, type Server } from "node:net";
 import { createServer as createHttpServer } from "node:http";
 import * as crypto from "node:crypto";
 import * as os from "node:os";
@@ -293,6 +293,7 @@ describe("gateway-rpc", () => {
         await expect(ordinary.configGet()).resolves.toMatchObject({ hash: "persisted-P" });
         expect(traces).toEqual([expect.objectContaining({ success: true, stage: "done" })]);
         expect(phased.methods).toEqual(["connect", "config.get"]);
+        await ordinary.close();
         await phased.closed;
       } finally {
         await ordinary.close();
@@ -1165,6 +1166,245 @@ describe("gateway-rpc", () => {
       expect(server.callCount("channels.status")).toBe(2);
       expect(server.callCount("connect")).toBe(2);
       expect(client.channelsStatusConnectionGeneration()).toBe(2);
+    });
+  });
+
+  describe("persistent multiplexed connection", () => {
+    it("reuses a single WebSocket connection across sequential and concurrent RPC calls", async () => {
+      server.setHandler("config.get", async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        return {
+          ok: true,
+          payload: { config: { ok: 1 }, hash: "h1", configRevisionHash: "r1", appliedConfigHash: "r1" },
+        };
+      });
+      server.setHandler("sessions.list", (params) => ({
+        ok: true,
+        payload: { sessions: [{ key: "agent:octogee-alice-coach:main" }], ...(params as object) },
+      }));
+      server.setHandler("channels.status", () => ({
+        ok: true,
+        payload: { channels: ["mattermost"] },
+      }));
+
+      await expect(client.configGet()).resolves.toMatchObject({ hash: "h1" });
+      await expect(client.sessionsList({ agentId: "octogee-alice-coach" })).resolves.toMatchObject({
+        sessions: [{ key: "agent:octogee-alice-coach:main" }],
+      });
+      await expect(client.channelsStatus()).resolves.toEqual({ channels: ["mattermost"] });
+
+      expect(server.callCount("connect")).toBe(1);
+      expect(client.channelsStatusConnectionGeneration()).toBe(1);
+
+      const [cfg, sessions, status] = await Promise.all([
+        client.configGet(),
+        client.sessionsList({ agentId: "octogee-alice-coach" }),
+        client.channelsStatus(),
+      ]);
+
+      expect(cfg.hash).toBe("h1");
+      expect(sessions.sessions[0]?.key).toBe("agent:octogee-alice-coach:main");
+      expect(status).toEqual({ channels: ["mattermost"] });
+      expect(server.callCount("connect")).toBe(1);
+      expect(client.channelsStatusConnectionGeneration()).toBe(1);
+    });
+
+    it("multiplexes concurrent calls from a cold start over one connection", async () => {
+      const fresh = createGatewayRpc({
+        url: server.url,
+        token: "test-token",
+        connectTimeoutMs: 500,
+        callTimeoutMs: 500,
+        identity: makeTestIdentity(),
+      });
+      try {
+        server.setHandler("config.get", async () => {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          return {
+            ok: true,
+            payload: { config: {}, hash: "cold-h", configRevisionHash: "cold-r", appliedConfigHash: "cold-r" },
+          };
+        });
+        server.setHandler("sessions.list", () => ({
+          ok: true,
+          payload: { sessions: [{ key: "agent:cold:main" }] },
+        }));
+        server.setHandler("channels.status", () => ({
+          ok: true,
+          payload: { channels: ["mm"] },
+        }));
+
+        const results = await Promise.all([
+          fresh.configGet(),
+          fresh.sessionsList({ agentId: "cold" }),
+          fresh.channelsStatus(),
+          ...Array.from({ length: 10 }, (_, idx) =>
+            fresh.sessionsList({ agentId: `cold-${idx}` }),
+          ),
+        ]);
+
+        expect(results[0]).toMatchObject({ hash: "cold-h" });
+        expect(results[1]).toMatchObject({ sessions: [{ key: "agent:cold:main" }] });
+        expect(results[2]).toEqual({ channels: ["mm"] });
+        expect(server.callCount("connect")).toBe(1);
+        expect(fresh.channelsStatusConnectionGeneration()).toBe(1);
+      } finally {
+        await fresh.close();
+      }
+    });
+
+    it("keeps the connection open across rpc-error responses", async () => {
+      server.setHandler("sessions.reset", () => ({
+        ok: false,
+        error: { code: "INVALID_REQUEST", message: "session locked" },
+      }));
+      server.setHandler("config.get", () => ({
+        ok: true,
+        payload: { config: {}, hash: "h2", configRevisionHash: "r2", appliedConfigHash: "r2" },
+      }));
+
+      await expect(
+        client.sessionsReset({ key: "k", agentId: "a", reason: "reset" }),
+      ).rejects.toMatchObject({ code: "rpc-error", message: "session locked" });
+      await expect(client.configGet()).resolves.toMatchObject({ hash: "h2" });
+
+      expect(server.callCount("connect")).toBe(1);
+      expect(client.channelsStatusConnectionGeneration()).toBe(1);
+    });
+
+    it("reconnects transparently after a timeout, server disconnect, or gateway.restart event", async () => {
+      server.setHandler("config.get", () => ({
+        ok: true,
+        payload: { config: {}, hash: "h-ok", configRevisionHash: "r-ok", appliedConfigHash: "r-ok" },
+      }));
+      server.setHandler("tools.catalog", async () => {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        return { ok: true, payload: { agentId: "octogee-alice-coach", groups: [] } };
+      });
+
+      await expect(
+        client.toolsCatalog({ agentId: "octogee-alice-coach", includePlugins: true }, 40),
+      ).rejects.toMatchObject({ code: "timeout" });
+      await expect(client.configGet()).resolves.toMatchObject({ hash: "h-ok" });
+      expect(server.callCount("connect")).toBe(2);
+      expect(client.channelsStatusConnectionGeneration()).toBe(2);
+
+      await server.disconnectClients();
+      await expect(client.configGet()).resolves.toMatchObject({ hash: "h-ok" });
+      expect(server.callCount("connect")).toBe(3);
+      expect(client.channelsStatusConnectionGeneration()).toBe(3);
+
+      let serverWs: WebSocket | null = null;
+      server.setHandler("config.get", (_params, ws) => {
+        serverWs = ws;
+        return {
+          ok: true,
+          payload: { config: {}, hash: "h-ok", configRevisionHash: "r-ok", appliedConfigHash: "r-ok" },
+        };
+      });
+      await client.configGet();
+      const closed = new Promise<void>((resolve) => {
+        if (serverWs!.readyState === serverWs!.CLOSED) resolve();
+        else serverWs!.once("close", () => resolve());
+      });
+      serverWs!.send(JSON.stringify({ type: "event", event: "gateway.restart", payload: {} }));
+      await closed;
+
+      await expect(client.configGet()).resolves.toMatchObject({ hash: "h-ok" });
+      expect(server.callCount("connect")).toBe(4);
+      expect(client.channelsStatusConnectionGeneration()).toBe(4);
+    });
+
+    it("tears down the persistent socket and any in-flight connect on client.close()", async () => {
+      let serverWs: WebSocket | null = null;
+      server.setHandler("config.get", (_params, ws) => {
+        serverWs = ws;
+        return {
+          ok: true,
+          payload: { config: {}, hash: "h-close", configRevisionHash: "r-close", appliedConfigHash: "r-close" },
+        };
+      });
+
+      await client.configGet();
+      expect(serverWs).not.toBeNull();
+      const closed = new Promise<void>((resolve) => {
+        if (serverWs!.readyState === serverWs!.CLOSED) resolve();
+        else serverWs!.once("close", () => resolve());
+      });
+      await client.close();
+      await closed;
+
+      const phased = await startPhasedGateway({ upgrade: 20, challenge: 20, connect: 250 });
+      const pendingClient = createGatewayRpc({
+        url: phased.url,
+        token: "test-token",
+        identity: makeTestIdentity(),
+        connectTimeoutMs: 2_000,
+        callTimeoutMs: 2_000,
+      });
+      try {
+        const pendingCall = pendingClient.configGet();
+        const settledPendingCall = expect(pendingCall).rejects.toMatchObject({ code: "connect-failed" });
+        await vi.waitFor(() => expect(phased.methods).toContain("connect"));
+        await pendingClient.close();
+        await settledPendingCall;
+        await phased.closed;
+      } finally {
+        await pendingClient.close();
+        await phased.close();
+      }
+    });
+
+    it("unrefs the underlying socket handle when idle and refs it while requests are in flight", async () => {
+      let clientRefCalls = 0;
+      let clientUnrefCalls = 0;
+      const origRef = Socket.prototype.ref;
+      const origUnref = Socket.prototype.unref;
+      const refSpy = vi.spyOn(Socket.prototype, "ref").mockImplementation(function (this: Socket) {
+        if (this.remotePort === server.port) clientRefCalls += 1;
+        return origRef.call(this);
+      });
+      const unrefSpy = vi.spyOn(Socket.prototype, "unref").mockImplementation(function (this: Socket) {
+        if (this.remotePort === server.port) clientUnrefCalls += 1;
+        return origUnref.call(this);
+      });
+
+      let releaseFirst = () => {};
+      let firstCall: Promise<unknown> | null = null;
+      try {
+        const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+        server.setHandler("config.get", async () => {
+          await firstGate;
+          return {
+            ok: true,
+            payload: { config: {}, hash: "h-ref", configRevisionHash: "r-ref", appliedConfigHash: "r-ref" },
+          };
+        });
+        server.setHandler("sessions.list", () => ({
+          ok: true,
+          payload: { sessions: [] },
+        }));
+
+        firstCall = client.configGet();
+        await vi.waitFor(() => expect(clientRefCalls).toBeGreaterThanOrEqual(1));
+        await client.sessionsList({ agentId: "octogee-alice-coach" });
+        expect(clientUnrefCalls).toBe(0);
+
+        releaseFirst();
+        await firstCall;
+        firstCall = null;
+        expect(clientUnrefCalls).toBe(1);
+
+        const refsBeforeSecond = clientRefCalls;
+        await client.sessionsList({ agentId: "octogee-alice-coach" });
+        expect(clientRefCalls).toBeGreaterThan(refsBeforeSecond);
+        expect(clientUnrefCalls).toBe(2);
+      } finally {
+        releaseFirst();
+        await firstCall?.catch(() => {});
+        refSpy.mockRestore();
+        unrefSpy.mockRestore();
+      }
     });
   });
 

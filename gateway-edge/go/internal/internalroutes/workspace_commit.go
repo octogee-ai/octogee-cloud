@@ -1,0 +1,283 @@
+package internalroutes
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/logging"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/workspace"
+)
+
+const (
+	defaultCommitMessage = "agent: workspace commit"
+	maxCommitMessageLen  = 5000
+	proofTimestampHeader = "x-octogee-agent-proof-timestamp"
+	proofSignatureHeader = "x-octogee-agent-proof-signature"
+)
+
+func writeJSON(w http.ResponseWriter, status int, body any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+type WorkspaceCommitDeps struct {
+	Getenv      func(string) string
+	Logger      *logging.Logger
+	Client      *http.Client
+	Runner      workspace.GitRunner
+	VerifyProof func(ctx context.Context, target CommitProofTarget, ts, sig, rawBody string) (workspace.CheckoutRepository, bool, error)
+	Divert      func(ctx context.Context, dir string, target workspace.BlobTarget, retainLocal bool, excludePaths []string) workspace.DivertResult
+}
+
+type CommitProofTarget struct {
+	AgentID string  `json:"agentId"`
+	Slug    string  `json:"slug"`
+	Project *string `json:"project"`
+}
+
+func DefaultVerifyCommitProof(client *http.Client, getenv func(string) string) func(context.Context, CommitProofTarget, string, string, string) (workspace.CheckoutRepository, bool, error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	return func(ctx context.Context, target CommitProofTarget, ts, sig, rawBody string) (workspace.CheckoutRepository, bool, error) {
+		baseURL := strings.TrimRight(strings.TrimSpace(getenv("WORKSPACE_COMMIT_PROOF_BROKER_URL")), "/")
+		gwID := strings.TrimSpace(getenv("GATEWAY_ID"))
+		if baseURL == "" || gwID == "" {
+			return workspace.CheckoutRepository{}, false, errors.New("WORKSPACE_COMMIT_PROOF_BROKER_URL and GATEWAY_ID are required")
+		}
+		sidecarHdrs, err := auth.SidecarBrokerHeaders("", getenv)
+		if err != nil {
+			return workspace.CheckoutRepository{}, false, err
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"gatewayId": gwID,
+			"target":    target,
+			"proof": map[string]string{
+				"timestamp": ts,
+				"signature": sig,
+				"body":      rawBody,
+			},
+		})
+		hdr := make(http.Header)
+		hdr.Set("Content-Type", "application/json")
+		for k, vals := range sidecarHdrs {
+			for _, v := range vals {
+				hdr.Add(k, v)
+			}
+		}
+		resp, err := auth.InternalFetch(ctx, http.MethodPost, baseURL+"/internal/workspace-commit/verify-proof", hdr, payload, auth.InternalFetchOptions{
+			Client:  client,
+			Timeout: 10 * time.Second,
+			Getenv:  getenv,
+		})
+		if err != nil {
+			return workspace.CheckoutRepository{}, false, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusForbidden {
+			return workspace.CheckoutRepository{}, false, nil
+		}
+		if resp.StatusCode != http.StatusOK {
+			return workspace.CheckoutRepository{}, false, fmt.Errorf("proof broker HTTP %d", resp.StatusCode)
+		}
+		var body struct {
+			Repository map[string]any `json:"repository"`
+		}
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body); err != nil {
+			return workspace.CheckoutRepository{}, false, errors.New("proof broker returned invalid JSON")
+		}
+		repo, ok := workspace.ParseCheckoutRepository(body.Repository)
+		if !ok {
+			return workspace.CheckoutRepository{}, false, errors.New("proof broker returned no checkout repository")
+		}
+		return repo, true, nil
+	}
+}
+
+func NewWorkspaceCommitHandler(deps WorkspaceCommitDeps) http.Handler {
+	getenv := deps.Getenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	runner := deps.Runner
+	if runner == nil {
+		runner = workspace.DefaultGitRunner
+	}
+	verifyProof := deps.VerifyProof
+	if verifyProof == nil {
+		verifyProof = DefaultVerifyCommitProof(deps.Client, getenv)
+	}
+	divert := deps.Divert
+	if divert == nil {
+		svc := NewPersistenceService(ProjectPersistenceDeps{Getenv: getenv, Client: deps.Client, Runner: runner, Logger: deps.Logger})
+		divert = svc.defaultDivert
+	}
+	usersRoot := func() string {
+		if d := strings.TrimSpace(getenv("CUSTOMERS_DIR")); d != "" {
+			return d
+		}
+		return "/home/node/.openclaw/customers"
+	}
+	limiter := auth.NewRateLimiter(1200, time.Minute)
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/commit" {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "Not found"})
+			return
+		}
+		if !limiter.Allow("internal-workspace-commit") {
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "Too many requests, please try again later."})
+			return
+		}
+		rawBytes, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid body"})
+			return
+		}
+		var body map[string]any
+		if len(strings.TrimSpace(string(rawBytes))) > 0 {
+			if err := json.Unmarshal(rawBytes, &body); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON"})
+				return
+			}
+		}
+		slug, _ := body["slug"].(string)
+		if !workspace.IsSafeSlug(slug) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid slug", "code": "BAD_SLUG"})
+			return
+		}
+		agentID, _ := body["agentId"].(string)
+		if agentID == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid agent identity", "code": "BAD_AGENT"})
+			return
+		}
+		var projPtr *string
+		if rawProj, ok := body["project"].(string); ok {
+			if !workspace.IsValidProjectID(rawProj) {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid project", "code": "BAD_PROJECT"})
+				return
+			}
+			projPtr = &rawProj
+		}
+		rawMsg, _ := body["message"].(string)
+		msg := strings.TrimSpace(rawMsg)
+		if len(msg) > maxCommitMessageLen {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Commit message too long", "code": "MESSAGE_TOO_LONG"})
+			return
+		}
+		if msg == "" {
+			msg = defaultCommitMessage
+		}
+
+		repo, allowed, err := verifyProof(
+			r.Context(),
+			CommitProofTarget{AgentID: agentID, Slug: slug, Project: projPtr},
+			r.Header.Get(proofTimestampHeader),
+			r.Header.Get(proofSignatureHeader),
+			string(rawBytes),
+		)
+		if err != nil {
+			if deps.Logger != nil {
+				deps.Logger.Warn("internal/workspace/commit: identity proof lookup failed", map[string]any{"slug": slug, "error": err.Error()})
+			}
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Agent identity verification temporarily unavailable.", "code": "PROOF_UNAVAILABLE"})
+			return
+		}
+		if !allowed {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "Agent identity proof rejected.", "code": "PROOF_REJECTED"})
+			return
+		}
+
+		customerDir, ok := workspace.ResolveUserDir(usersRoot(), slug)
+		if !ok {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Working tree temporarily unavailable; retry shortly.", "code": "CUSTOMER_DIR_MISSING"})
+			return
+		}
+		dir := customerDir
+		if projPtr != nil {
+			pDir, ok := workspace.ResolveProjectDir(usersRoot(), slug, *projPtr)
+			if !ok {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Project working tree temporarily unavailable; retry shortly.", "code": "PROJECT_DIR_MISSING"})
+				return
+			}
+			dir = pDir
+		}
+
+		ghProject := workspace.IsTrustedGithubUserCheckout(dir) || workspace.IsGithubProjectCheckpoint(dir)
+		divertedBlobs := 0
+		res, gerr := workspace.CommitAndPushWorkspace(r.Context(), runner, dir, workspace.CommitAndPushOptions{
+			Message:    msg,
+			Author:     workspace.CommitAuthor{Name: fmt.Sprintf("Octo (%s)", slug), Email: slug + "@octogee.com"},
+			Repository: repo,
+			BeforeCommit: func() workspace.CommitPreparation {
+				if ghProject {
+					return workspace.CommitPreparation{}
+				}
+				gcsPrefix := "customers/" + slug
+				var ex []string
+				retain := false
+				if projPtr != nil {
+					gcsPrefix = fmt.Sprintf("customers/%s/projects/%s", slug, *projPtr)
+					retain = true
+				} else {
+					ex = []string{".octogee/project-agent"}
+				}
+				div := divert(r.Context(), dir, workspace.BlobTarget{Slug: slug, ProjectSlug: projPtr, GCSPrefix: gcsPrefix}, retain, ex)
+				if len(div.Failures) > 0 {
+					return workspace.CommitPreparation{Err: &workspace.GitError{
+						Code:  workspace.ErrBlobDiversion,
+						Cwd:   dir,
+						Paths: div.FailedPaths,
+					}}
+				}
+				divertedBlobs = len(div.Diverted)
+				var excludeOut []string
+				if projPtr != nil {
+					for _, b := range div.Diverted {
+						excludeOut = append(excludeOut, b.Path)
+					}
+				}
+				return workspace.CommitPreparation{ExcludePaths: excludeOut}
+			},
+		})
+		if gerr != nil {
+			switch gerr.Code {
+			case workspace.ErrBlobDiversion:
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Binary files could not be stored; no commit was created.", "code": gerr.Code, "paths": gerr.Paths})
+			case workspace.ErrRepoMismatch:
+				writeJSON(w, http.StatusConflict, map[string]any{"error": "The project checkout belongs to another repository; nothing was saved.", "code": gerr.Code})
+			case workspace.ErrWorkspaceBusy:
+				writeJSON(w, http.StatusConflict, map[string]any{"error": "Workspace is busy; retry shortly.", "code": gerr.Code})
+			default:
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "git command failed", "code": gerr.Code})
+			}
+			return
+		}
+		if res.PushError != "" {
+			writeJSON(w, http.StatusBadGateway, map[string]any{
+				"error":           "Commit was created locally, but the remote rejected the push. Do not build or publish until a later commit succeeds.",
+				"code":            "PUSH_FAILED",
+				"committed":       res.Committed,
+				"pushed":          false,
+				"nothingToCommit": res.NothingToCommit,
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"committed":       res.Committed,
+			"pushed":          res.Pushed,
+			"nothingToCommit": res.NothingToCommit,
+			"commit":          res.Commit,
+			"divertedBlobs":   divertedBlobs,
+		})
+	})
+}

@@ -16,7 +16,6 @@ COPY --chown=node:node vendor/picomatch/ /octogee/vendor/picomatch/
 COPY --chown=node:node shared/package.json /octogee/shared/
 COPY --chown=node:node core/package.json /octogee/core/
 COPY --chown=node:node gateway-supervisor/package.json /octogee/gateway-supervisor/
-COPY --chown=node:node vm-gateway-agent/package.json /octogee/vm-gateway-agent/
 COPY --chown=node:node gateway/extensions/platform/octogee-access-tools/package.json /octogee/gateway/extensions/platform/octogee-access-tools/
 COPY --chown=node:node gateway/extensions/platform/octogee-activity-tools/package.json /octogee/gateway/extensions/platform/octogee-activity-tools/
 COPY --chown=node:node gateway/extensions/platform/octogee-broker-tools/package.json /octogee/gateway/extensions/platform/octogee-broker-tools/
@@ -30,7 +29,6 @@ RUN pnpm install --frozen-lockfile \
     --filter @octogee/shared... \
     --filter @octogee/core... \
     --filter @octogee/gateway-supervisor... \
-    --filter @octogee/vm-gateway-agent... \
     --filter "./gateway/extensions/platform/*"
 
 FROM ${GATEWAY_SYSTEM_IMAGE} AS gateway-production-dependencies
@@ -58,6 +56,16 @@ FROM scratch AS product
 COPY gateway/extensions/platform/ /gateway/extensions/
 COPY templates/tiers/ /templates/tiers/
 
+FROM golang:1.27.4-alpine@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf AS octogee-supervisor-builder
+
+ARG TARGETOS=linux
+ARG TARGETARCH
+WORKDIR /src
+COPY gateway-supervisor/go/go.mod gateway-supervisor/go/go.sum /src/
+RUN go mod download
+COPY gateway-supervisor/go/ /src/
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -trimpath -ldflags="-s -w" -o /out/octogee-supervisor .
+
 FROM ${GATEWAY_SYSTEM_IMAGE} AS gateway-build
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
@@ -84,8 +92,18 @@ COPY --chown=node:node gateway-supervisor/publish-gateway-token.mjs /octogee/scr
 COPY --chown=node:node gateway-supervisor/tsconfig.json /octogee/scripts/
 COPY --chown=node:node gateway-supervisor/lib/ /octogee/scripts/lib/
 COPY --chown=node:node gateway-supervisor/src/ /octogee/scripts/src/
-COPY --chown=node:node vm-gateway-agent/src/ /octogee/scripts/lib/vm-gateway-agent/
-RUN printf 'import "../lib/vm-gateway-agent/main.js";\n' > /octogee/scripts/entrypoints/vm-gateway-agent.ts \
+RUN printf '%s\n' \
+      'import { spawn } from "node:child_process";' \
+      'const child = spawn("/usr/local/bin/octogee-vm-gateway-agent", process.argv.slice(2), { stdio: "inherit" });' \
+      'for (const sig of ["SIGTERM", "SIGINT"] as const) {' \
+      '  process.on(sig, () => { child.kill(sig); });' \
+      '}' \
+      'child.on("error", (err: Error) => { console.error(err); process.exit(1); });' \
+      'child.on("exit", (code: number | null, signal: NodeJS.Signals | null) => {' \
+      '  if (signal) { process.kill(process.pid, signal); return; }' \
+      '  process.exit(code ?? 1);' \
+      '});' \
+      > /octogee/scripts/entrypoints/vm-gateway-agent.ts \
     && chown node:node /octogee/scripts/entrypoints/vm-gateway-agent.ts
 COPY --chown=node:node gateway-supervisor/ops/verify-native-modules.mjs /octogee/scripts/ops/
 COPY --chown=node:node gateway-supervisor/ops/migrate-user-stores.ts \
@@ -101,6 +119,7 @@ RUN /octogee/scripts/node_modules/.bin/esbuild /octogee/scripts/entrypoints/sour
       --outfile=/octogee/scripts/source-transfer-stage.mjs
 RUN /octogee/scripts/node_modules/.bin/esbuild \
       /octogee/scripts/entrypoints/supervise-runner.ts \
+      /octogee/scripts/entrypoints/openclaw-subscriptions.ts \
       /octogee/scripts/entrypoints/provisioner.ts \
       /octogee/scripts/entrypoints/byosub-syncback-runner.ts \
       /octogee/scripts/entrypoints/runner-metrics-exporter.ts \
@@ -168,8 +187,18 @@ RUN rm -rf /octogee/node_modules \
     /octogee/shared/tsconfig.json \
     /octogee/shared/.tsbuildinfo \
     /octogee/gateway-supervisor \
-    /octogee/vm-gateway-agent \
     /octogee/gateway/extensions
+
+FROM golang:1.27.4-alpine@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf AS vm-gateway-agent-builder
+
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+
+WORKDIR /src/vm-gateway-agent
+COPY vm-gateway-agent/go.mod ./
+COPY vm-gateway-agent/*.go ./
+RUN mkdir -p /out \
+    && CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -trimpath -ldflags="-s -w" -o /out/octogee-vm-gateway-agent .
 
 FROM ${RUNTIME_BASE_IMAGE} AS gateway-runtime
 
@@ -185,9 +214,14 @@ COPY --from=gateway-payload --chown=node:node /octogee/core /octogee/core
 COPY --from=gateway-payload --chown=node:node /octogee/scripts /octogee/scripts
 COPY --from=gateway-payload --chown=node:node /octogee/shared /octogee/shared
 COPY --from=gateway-payload --chown=node:node /octogee/extensions /octogee/extensions
+COPY --from=vm-gateway-agent-builder /out/octogee-vm-gateway-agent /usr/local/bin/octogee-vm-gateway-agent
 COPY --from=gateway-payload --chown=root:root /octogee/bundled-extensions/octogee-identity-tools /usr/local/lib/node_modules/openclaw/dist/extensions/octogee-identity-tools
+COPY --from=octogee-supervisor-builder /out/octogee-supervisor /usr/local/bin/octogee-supervisor
 COPY deploy/cloud-sql/octogee-pg-server-ca.pem /etc/ssl/certs/octogee-postgres-ca.pem
-RUN chown root:root /octogee/scripts \
+RUN chmod 755 /usr/local/bin/octogee-supervisor \
+    && printf '#!/bin/sh\nexec /usr/local/bin/octogee-supervisor secret-resolver "$@"\n' > /octogee/scripts/secret-resolver.mjs \
+    && chown node:node /octogee/scripts/secret-resolver.mjs \
+    && chown root:root /octogee/scripts \
     && chmod 755 /octogee/scripts \
     && chmod 500 /octogee/scripts/secret-resolver.mjs
 RUN node /octogee/scripts/ops/verify-native-modules.mjs

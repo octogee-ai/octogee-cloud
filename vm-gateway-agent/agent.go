@@ -1,0 +1,1817 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path"
+	"sync"
+	"time"
+)
+
+const (
+	TokenRefreshIntervalMs       = int64(20 * 60 * 1000)
+	TokenWatchInterval           = 5 * time.Second
+	TokenClockJumpMs             = int64(30 * 1000)
+	PreemptionWatchRetry         = 5 * time.Second
+	HomeRestoreRetryMs           = int64(60 * 1000)
+	HomeRestoreRetryMaxMs        = int64(30 * 60 * 1000)
+	ImagePruneDeferMs            = int64(5 * 60 * 1000)
+	ImagePruneImmediateFreeBytes = int64(20) * 1024 * 1024 * 1024
+	MinBootDiskFreeBytes         = int64(16) * 1024 * 1024 * 1024
+	ParallelPullExtraImageBytes  = int64(8) * 1024 * 1024 * 1024
+	AgentUID                     = 1000
+	AgentGID                     = 1000
+	AgentContainer               = "octo-gateway-agent"
+	vmRuntimeRoute               = "vm-runtime"
+	checkpointCursorHeader       = "x-octogee-checkpoint-cursor"
+	HostProbeContainer           = "octogee-host-probe"
+	HostOpenClawVNCReflector     = "/usr/local/bin/octo-desktop-openclaw-vnc"
+	hostProbeBin                 = "/octogee-host-bin"
+	defaultImageReportInterval   = 30 * time.Second
+)
+
+type AgentFs interface {
+	Mkdir(path string) error
+	WriteFile(path, content string, mode os.FileMode) error
+	ReadFile(path string) (*string, error)
+	Chown(path string, uid, gid int) error
+	Chmod(path string, mode os.FileMode) error
+	DiskUsage(path string) (GatewayVmDiskSample, error)
+}
+
+type WarmStandbyBinding struct {
+	GatewayID    string
+	APIUrl       string
+	GatewayImage string
+}
+
+type HomeBundle struct {
+	Shell   HomeShell
+	Fs      HomeFs
+	Desktop DesktopControl
+}
+
+type restoreBackoffState struct {
+	failures int
+	retryAt  int64
+}
+
+type VmAgentDeps struct {
+	GatewayID                  string
+	APIUrl                     string
+	StateRoot                  string
+	Engine                     DockerEngine
+	HoldOpenClaw               func(ctx context.Context, openclawDir string) error
+	Metadata                   MetadataClient
+	HTTPClient                 HTTPDoer
+	RegistryCredentials        RegistryCredentials
+	Fs                         AgentFs
+	Home                       HomeBundle
+	Now                        func() int64
+	Log                        LogFn
+	LogError                   LogFn
+	PrefetchImages             []string
+	WaitForBinding             func(ctx context.Context) (*WarmStandbyBinding, error)
+	ControlURL                 string
+	ControlSecretFile          string
+	SecretManagerBase          string
+	BrokerTimeout              time.Duration
+	TransferTimeout            time.Duration
+	SnapshotTimeout            time.Duration
+	CheckpointImageReportEvery time.Duration
+
+	bootRecoveryMu      sync.Mutex
+	lastBootRecoveryLog string
+
+	restoreBackoffMu sync.Mutex
+	restoreBackoff   *restoreBackoffState
+}
+
+func (d *VmAgentDeps) brokerDeps() BrokerClientDeps {
+	return BrokerClientDeps{
+		GatewayID:     d.GatewayID,
+		APIUrl:        d.APIUrl,
+		Metadata:      d.Metadata,
+		HTTPClient:    d.HTTPClient,
+		BrokerTimeout: d.BrokerTimeout,
+	}
+}
+
+func IsAgentUnbound(deps *VmAgentDeps) bool {
+	return trimEmpty(deps.GatewayID) || trimEmpty(deps.APIUrl)
+}
+
+func trimEmpty(s string) bool {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case ' ', '\t', '\r', '\n':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+type PendingImagePrune struct {
+	BundleVersion string
+	DueAt         int64
+}
+
+type VmAgentState struct {
+	TokensWrittenAt         *int64
+	AppliedVersion          *string
+	HomeCheckpointCheckedAt *int64
+	HostDesktopAuth         *bool
+	PendingImagePrune       *PendingImagePrune
+}
+
+func InitialAgentState() VmAgentState {
+	return VmAgentState{}
+}
+
+type BundleFetch struct {
+	Kind             string
+	Bundle           *GatewayVmRuntimeBundle
+	HomeCheckpoint   HomeCheckpointSignal
+	CheckpointCursor string
+}
+
+func diskReport(deps *VmAgentDeps) *GatewayVmDiskSample {
+	usage, err := deps.Fs.DiskUsage(deps.StateRoot)
+	if err != nil {
+		deps.Log(fmt.Sprintf("[vm-agent] disk usage unavailable for %s: %s", deps.StateRoot, err.Error()))
+		return nil
+	}
+	return &usage
+}
+
+func imageReport(ctx context.Context, deps *VmAgentDeps) *GatewayVmImageSample {
+	sample, err := ObserveVmImages(ctx, deps.Engine)
+	if err != nil {
+		deps.Log(fmt.Sprintf("[vm-agent] image observation unavailable: %s", err.Error()))
+		return nil
+	}
+	return &sample
+}
+
+func publishImageReport(ctx context.Context, deps *VmAgentDeps) error {
+	report := imageReport(ctx, deps)
+	if report == nil {
+		return nil
+	}
+	resp, err := BrokerPost(ctx, deps.brokerDeps(), vmRuntimeRoute, map[string]any{"images": report})
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return BrokerFailure("vm-runtime image report", resp)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return nil
+}
+
+func FetchRuntimeBundle(ctx context.Context, deps *VmAgentDeps, checkScheduledHomeCheckpoint bool) (BundleFetch, error) {
+	var (
+		disk     *GatewayVmDiskSample
+		images   *GatewayVmImageSample
+		recovery *GatewayVmBootRecoverySample
+		wg       sync.WaitGroup
+	)
+	wg.Add(3)
+	go func() { defer wg.Done(); disk = diskReport(deps) }()
+	go func() { defer wg.Done(); images = imageReport(ctx, deps) }()
+	go func() { defer wg.Done(); recovery = BootRecoveryReport(ctx, deps) }()
+	wg.Wait()
+
+	reqBody := map[string]any{}
+	if disk != nil {
+		reqBody["disk"] = disk
+	}
+	if images != nil {
+		reqBody["images"] = images
+	}
+	if recovery != nil {
+		reqBody["bootRecovery"] = recovery
+	}
+	if checkScheduledHomeCheckpoint {
+		reqBody["checkScheduledHomeCheckpoint"] = true
+	}
+
+	resp, err := BrokerPost(ctx, deps.brokerDeps(), vmRuntimeRoute, reqBody)
+	if err != nil {
+		return BundleFetch{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return BundleFetch{Kind: "not-rendered"}, nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return BundleFetch{}, BrokerFailure(vmRuntimeRoute, resp)
+	}
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return BundleFetch{}, err
+	}
+	var parsed struct {
+		Bundle         *GatewayVmRuntimeBundle `json:"bundle"`
+		HomeCheckpoint map[string]any          `json:"homeCheckpoint"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return BundleFetch{}, err
+	}
+	if !IsGatewayVmRuntimeBundle(parsed.Bundle) || parsed.Bundle.GatewayID != deps.GatewayID {
+		return BundleFetch{}, errors.New("vm-runtime: response is not this gateway's runtime bundle")
+	}
+	cursor := resp.Header.Get(checkpointCursorHeader)
+	if !sha256HexRe.MatchString(cursor) {
+		cursor = ""
+	}
+	return BundleFetch{
+		Kind:             "bundle",
+		Bundle:           parsed.Bundle,
+		CheckpointCursor: cursor,
+		HomeCheckpoint:   ParseHomeCheckpointSignal(parsed.HomeCheckpoint),
+	}, nil
+}
+
+func writePrivateToken(deps *VmAgentDeps, dir, file, content string) error {
+	if err := deps.Fs.Mkdir(dir); err != nil {
+		return err
+	}
+	if err := deps.Fs.Chown(dir, AgentUID, AgentGID); err != nil {
+		return err
+	}
+	if err := deps.Fs.Chmod(dir, 0o700); err != nil {
+		return err
+	}
+	p := dir + "/" + file
+	if err := deps.Fs.WriteFile(p, content, 0o600); err != nil {
+		return err
+	}
+	if err := deps.Fs.Chown(p, AgentUID, AgentGID); err != nil {
+		return err
+	}
+	return deps.Fs.Chmod(p, 0o600)
+}
+
+func WriteTokens(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle) error {
+	tokensRoot := deps.StateRoot + "/tokens"
+	if err := deps.Fs.Mkdir(tokensRoot); err != nil {
+		return err
+	}
+	if err := deps.Fs.Chown(tokensRoot, 0, 0); err != nil {
+		return err
+	}
+	if err := deps.Fs.Chmod(tokensRoot, 0o700); err != nil {
+		return err
+	}
+	var accessToken *string
+	for _, volume := range bundle.Volumes {
+		if volume.Kind != "identityToken" && volume.Kind != "kubernetesApi" {
+			continue
+		}
+		dir, err := VolumeHostPath(deps.StateRoot, volume)
+		if err != nil {
+			return err
+		}
+		if volume.Kind == "identityToken" {
+			tok, err := deps.Metadata.IdentityToken(ctx, volume.Audience)
+			if err != nil {
+				return err
+			}
+			if err := writePrivateToken(deps, dir, TokenFile, tok); err != nil {
+				return err
+			}
+		} else if volume.Kind == "kubernetesApi" {
+			if accessToken == nil {
+				tok, err := deps.Metadata.AccessToken(ctx)
+				if err != nil {
+					return err
+				}
+				accessToken = &tok
+			}
+			if err := writePrivateToken(deps, dir, TokenFile, *accessToken); err != nil {
+				return err
+			}
+			caCert := ""
+			if bundle.Kubernetes != nil {
+				caCert = bundle.Kubernetes.CACert
+			}
+			if err := writePrivateToken(deps, dir, CAFile, caCert); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func EnsureVolumes(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle, vmID string) error {
+	var ephemeralNames []string
+	for _, vol := range bundle.Volumes {
+		if vol.Kind == "ephemeral" {
+			ephemeralNames = append(ephemeralNames, vol.Name)
+		}
+	}
+	if len(ephemeralNames) > 0 {
+		agent, err := InspectContainer(ctx, deps.Engine, AgentContainer)
+		if err != nil {
+			return err
+		}
+		if agent == nil || agent.Image == "" {
+			return errors.New("scratch preparation requires the running platform agent image")
+		}
+		var groupOrder []string
+		groups := make(map[string][]string)
+		for _, name := range ephemeralNames {
+			owner, err := ScratchOwner(bundle, vmID, name)
+			if err != nil {
+				return err
+			}
+			if _, exists := groups[owner]; !exists {
+				groupOrder = append(groupOrder, owner)
+			}
+			groups[owner] = append(groups[owner], name)
+		}
+		for _, owner := range groupOrder {
+			selected := groups[owner]
+			err := PrepareScratchVolumes(ctx, PrepareScratchInput{
+				Engine:    deps.Engine,
+				Image:     agent.Image,
+				VMID:      owner,
+				StateRoot: deps.StateRoot,
+				Names:     selected,
+				BeforeCreate: func() error {
+					boot, err := deps.Fs.DiskUsage("/")
+					if err != nil {
+						return err
+					}
+					if boot.FreeBytes < 2*1024*1024*1024 {
+						return errors.New("scratch preparation requires at least 2 GiB boot headroom; retained home and existing scratch kept")
+					}
+					return nil
+				},
+			})
+			if err != nil {
+				return err
+			}
+		}
+	}
+	for _, volume := range bundle.Volumes {
+		if volume.Kind != "emptyDir" {
+			continue
+		}
+		dir, err := VolumeHostPath(deps.StateRoot, volume)
+		if err != nil {
+			return err
+		}
+		if err := deps.Fs.Mkdir(dir); err != nil {
+			return err
+		}
+		if err := deps.Fs.Chown(dir, AgentUID, AgentGID); err != nil {
+			return err
+		}
+	}
+	for _, c := range bundle.Containers {
+		if c.Name == "gateway" {
+			documents := deps.StateRoot + "/desktop-home/Documents"
+			if err := deps.Fs.Mkdir(documents); err != nil {
+				return err
+			}
+			if err := deps.Fs.Chown(documents, AgentUID, AgentGID); err != nil {
+				return err
+			}
+			break
+		}
+	}
+	return nil
+}
+
+func ProbeHostDesktopAuth(ctx context.Context, deps *VmAgentDeps) (bool, error) {
+	agent, err := InspectContainer(ctx, deps.Engine, AgentContainer)
+	if err != nil {
+		return false, err
+	}
+	if agent == nil || agent.Image == "" {
+		return false, fmt.Errorf("host desktop probe: %s container not found", AgentContainer)
+	}
+	if err := RemoveContainer(ctx, deps.Engine, HostProbeContainer); err != nil {
+		return false, err
+	}
+	config := map[string]any{
+		"Image":           agent.Image,
+		"NetworkDisabled": true,
+		"HostConfig": map[string]any{
+			"Binds": []string{path.Dir(HostOpenClawVNCReflector) + ":" + hostProbeBin + ":ro"},
+		},
+	}
+	if _, err := CreateContainer(ctx, deps.Engine, HostProbeContainer, config); err != nil {
+		return false, err
+	}
+	shipped, probeErr := ContainerPathExists(ctx, deps.Engine, HostProbeContainer, hostProbeBin+"/"+path.Base(HostOpenClawVNCReflector))
+	rmErr := RemoveContainer(ctx, deps.Engine, HostProbeContainer)
+	if probeErr != nil {
+		return false, errors.Join(probeErr, rmErr)
+	}
+	if rmErr != nil {
+		return false, rmErr
+	}
+	if !shipped {
+		deps.Log(fmt.Sprintf(
+			"[vm-agent] this computer's image has no %s, so its desktop publishes no OpenClaw VNC password; "+
+				"octogee-gateway runs without %s and the OpenClaw desktop panel is unavailable on this computer",
+			HostOpenClawVNCReflector, GatewayHostDesktopAuthDir,
+		))
+	}
+	return shipped, nil
+}
+
+func hostDesktopAuth(ctx context.Context, deps *VmAgentDeps, state VmAgentState) (bool, error) {
+	if state.HostDesktopAuth != nil {
+		return *state.HostDesktopAuth, nil
+	}
+	return ProbeHostDesktopAuth(ctx, deps)
+}
+
+func replaceContainer(ctx context.Context, engine DockerEngine, spec DockerContainerSpec) error {
+	if err := RemoveContainer(ctx, engine, spec.Name); err != nil {
+		return err
+	}
+	if _, err := CreateContainer(ctx, engine, spec.Name, spec.Config); err != nil {
+		return err
+	}
+	return StartContainer(ctx, engine, spec.Name)
+}
+
+func resumeWriters(ctx context.Context, deps *VmAgentDeps, names []string) error {
+	errs := make([]error, len(names)+1)
+	var wg sync.WaitGroup
+	for i, name := range names {
+		wg.Add(1)
+		go func(idx int, container string) {
+			defer wg.Done()
+			if err := SetContainerRestartPolicy(ctx, deps.Engine, container, ServiceRestartPolicy); err != nil {
+				errs[idx] = err
+				return
+			}
+			errs[idx] = SetContainerPaused(ctx, deps.Engine, container, false)
+		}(i, name)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		errs[len(names)] = deps.Home.Desktop.Run(ctx, "thaw")
+	}()
+	wg.Wait()
+	if err := errors.Join(errs...); err != nil {
+		return fmt.Errorf("home snapshot resume failed: %w", err)
+	}
+	return nil
+}
+
+func makeHomeDeps(deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle, holdAfterSnapshot bool) *HomeCheckpointDeps {
+	return &HomeCheckpointDeps{
+		BrokerClientDeps: deps.brokerDeps(),
+		StateRoot:        deps.StateRoot,
+		Shell:            deps.Home.Shell,
+		Fs:               deps.Home.Fs,
+		Now:              deps.Now,
+		Log:              deps.Log,
+		LogError:         deps.LogError,
+		Desktop:          deps.Home.Desktop,
+		TransferTimeout:  deps.TransferTimeout,
+		CaptureSnapshot: func(ctx context.Context) error {
+			return CaptureHomeSnapshot(ctx, SnapshotDeps{
+				Engine:          deps.Engine,
+				StateRoot:       deps.StateRoot,
+				Fs:              deps.Home.Fs,
+				Shell:           deps.Home.Shell,
+				SnapshotTimeout: deps.SnapshotTimeout,
+			})
+		},
+		DiscardSnapshot: func(ctx context.Context) error {
+			return DiscardHomeSnapshot(ctx, SnapshotDeps{
+				Engine:          deps.Engine,
+				StateRoot:       deps.StateRoot,
+				Fs:              deps.Home.Fs,
+				SnapshotTimeout: deps.SnapshotTimeout,
+			})
+		},
+		Snapshot: func(ctx context.Context, work func() error) error {
+			startedAt := deps.Now()
+			var paused []string
+			var errs []error
+			label := "scheduled checkpoint"
+			if holdAfterSnapshot {
+				label = "requested checkpoint, then holding them"
+			}
+			deps.Log(fmt.Sprintf("[vm-agent] home snapshot pausing %d writers for a %s", len(bundle.Containers), label))
+			err := func() error {
+				if err := deps.Home.Desktop.Run(ctx, "freeze"); err != nil {
+					return err
+				}
+				for _, container := range bundle.Containers {
+					name := ContainerName(container.Name)
+					paused = append(paused, name)
+					if holdAfterSnapshot {
+						if err := SetContainerRestartPolicy(ctx, deps.Engine, name, "no"); err != nil {
+							return err
+						}
+					}
+					inspected, err := InspectContainer(ctx, deps.Engine, name)
+					if err != nil {
+						return err
+					}
+					if inspected == nil || inspected.State == nil || !inspected.State.Paused {
+						if err := SetContainerPaused(ctx, deps.Engine, name, true); err != nil {
+							return err
+						}
+					}
+				}
+				return work()
+			}()
+			if err != nil {
+				errs = append(errs, err)
+			}
+			if !holdAfterSnapshot {
+				if resumeErr := resumeWriters(ctx, deps, paused); resumeErr != nil {
+					errs = append(errs, resumeErr)
+				}
+			}
+			statusWord := "resumed"
+			if holdAfterSnapshot {
+				statusWord = "held for retirement"
+			}
+			deps.Log(fmt.Sprintf("[vm-agent] home snapshot writers %s after %dms", statusWord, deps.Now()-startedAt))
+			if len(errs) > 0 {
+				return fmt.Errorf("home snapshot failed: %w", errors.Join(errs...))
+			}
+			return nil
+		},
+	}
+}
+
+func restoreHomeWithBackoff(ctx context.Context, deps *VmAgentDeps, home *HomeCheckpointDeps, scope HomeScope) (HomeRestoreResult, error) {
+	deps.restoreBackoffMu.Lock()
+	previous := deps.restoreBackoff
+	deps.restoreBackoffMu.Unlock()
+	if previous != nil && deps.Now() < previous.retryAt {
+		return HomeRestoreResult{}, fmt.Errorf("[vm-agent] home restore failed %d time(s); retrying after %s", previous.failures, FormatIsoUTC(previous.retryAt))
+	}
+	result, err := RestoreHome(ctx, home, scope)
+	deps.restoreBackoffMu.Lock()
+	defer deps.restoreBackoffMu.Unlock()
+	if err == nil {
+		deps.restoreBackoff = nil
+		return result, nil
+	}
+	failures := 1
+	if previous != nil {
+		failures = previous.failures + 1
+	}
+	shift := failures - 1
+	if shift > 10 {
+		shift = 10
+	}
+	delayMs := HomeRestoreRetryMs << shift
+	if delayMs > HomeRestoreRetryMaxMs {
+		delayMs = HomeRestoreRetryMaxMs
+	}
+	deps.restoreBackoff = &restoreBackoffState{
+		failures: failures,
+		retryAt:  deps.Now() + delayMs,
+	}
+	return HomeRestoreResult{}, err
+}
+
+func RestoreHomeIfEmpty(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle) error {
+	scope, err := GetHomeScope(deps.StateRoot, bundle)
+	if err != nil {
+		return err
+	}
+	if scope == nil {
+		gate := deps.StateRoot + "/" + HomeRestoreGate
+		gated, err := deps.Home.Fs.Exists(gate)
+		if err != nil {
+			return err
+		}
+		if gated {
+			return fmt.Errorf("[vm-agent] the checkpoint restore gate %s is closed but bundle %s carries no user home to restore; writers stay off", gate, bundle.Version)
+		}
+		return nil
+	}
+	home := makeHomeDeps(deps, bundle, false)
+	result, err := restoreHomeWithBackoff(ctx, deps, home, *scope)
+	if err != nil {
+		return err
+	}
+	if err := AdmitHome(ctx, home, *scope); err != nil {
+		return err
+	}
+	if result.Status == "restored" {
+		deps.Log(fmt.Sprintf("[vm-agent] home restore restored %s (%d bytes)", result.Name, result.Size))
+	}
+	return nil
+}
+
+func assertHomeClaimOwner(deps *VmAgentDeps, file string, claim UserClaimRecord) error {
+	raw, err := deps.Fs.ReadFile(file)
+	if err != nil {
+		return err
+	}
+	if raw == nil {
+		return nil
+	}
+	existing := ParseUserClaimRecord([]byte(*raw))
+	if existing == nil {
+		return fmt.Errorf("[vm-agent] User claim %s in this home is malformed; refusing to start %s", file, claim.GatewayID)
+	}
+	if existing.OwnerUID != claim.OwnerUID || existing.BuilderSlug != claim.BuilderSlug {
+		return fmt.Errorf(
+			"[vm-agent] this home is claimed by %s/%s on %s, not %s/%s; refusing to start %s",
+			existing.OwnerUID, existing.BuilderSlug, existing.GatewayID,
+			claim.OwnerUID, claim.BuilderSlug, claim.GatewayID,
+		)
+	}
+	if existing.GatewayID != claim.GatewayID {
+		deps.Log(fmt.Sprintf("[vm-agent] %s's home moves its claim from %s to %s", claim.BuilderSlug, existing.GatewayID, claim.GatewayID))
+	}
+	return nil
+}
+
+func WriteBundleUserClaim(deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle) error {
+	identity, err := BundleUserIdentity(bundle)
+	if err != nil {
+		return err
+	}
+	var dataVol *GatewayVmRuntimeVolume
+	for i := range bundle.Volumes {
+		if bundle.Volumes[i].Name == HomeVolumeName && bundle.Volumes[i].Kind == "emptyDir" {
+			dataVol = &bundle.Volumes[i]
+			break
+		}
+	}
+	if identity == nil || dataVol == nil {
+		deps.Log(fmt.Sprintf("[vm-agent] bundle %s carries no user identity; the gateway reads its claim from the broker", bundle.Version))
+		return nil
+	}
+	hostPath, err := VolumeHostPath(deps.StateRoot, *dataVol)
+	if err != nil {
+		return err
+	}
+	dir := hostPath + "/.openclaw"
+	file := dir + "/" + UserClaimFile
+	claim := UserClaimFromIdentity(bundle.GatewayID, *identity, deps.Now())
+	if err := assertHomeClaimOwner(deps, file, claim); err != nil {
+		return err
+	}
+	if err := deps.Fs.Mkdir(dir); err != nil {
+		return err
+	}
+	if err := deps.Fs.Chown(dir, AgentUID, AgentGID); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(claim)
+	if err != nil {
+		return err
+	}
+	if err := deps.Fs.WriteFile(file, string(raw)+"\n", 0o600); err != nil {
+		return err
+	}
+	return deps.Fs.Chown(file, AgentUID, AgentGID)
+}
+
+func assertBootDiskHeadroom(deps *VmAgentDeps) (int64, error) {
+	boot, err := deps.Fs.DiskUsage("/")
+	if err != nil {
+		return 0, err
+	}
+	if boot.FreeBytes < MinBootDiskFreeBytes {
+		return 0, errors.New("boot disk needs at least 16 GiB free before pulling an image")
+	}
+	return boot.FreeBytes, nil
+}
+
+func ensureImages(ctx context.Context, deps *VmAgentDeps, images []string) error {
+	var missing []string
+	for _, img := range images {
+		has, err := HasImmutableImage(ctx, deps.Engine, img)
+		if err != nil {
+			return err
+		}
+		if !has {
+			missing = append(missing, img)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	freeBytes, err := assertBootDiskHeadroom(deps)
+	if err != nil {
+		return err
+	}
+	registryAuth := CreateRegistryAuth(RegistryAuthDeps{
+		Metadata:            deps.Metadata,
+		HTTPClient:          deps.HTTPClient,
+		RegistryCredentials: deps.RegistryCredentials,
+		SecretManagerBase:   deps.SecretManagerBase,
+	})
+	pullOne := func(image string) error {
+		auth, err := registryAuth(ctx, image)
+		if err != nil {
+			return err
+		}
+		deps.Log("[vm-agent] pulling " + image)
+		return PullImage(ctx, deps.Engine, image, auth)
+	}
+	parallelThreshold := MinBootDiskFreeBytes + int64(len(missing)-1)*ParallelPullExtraImageBytes
+	if len(missing) == 1 || freeBytes >= parallelThreshold {
+		errs := make([]error, len(missing))
+		var wg sync.WaitGroup
+		for i, img := range missing {
+			wg.Add(1)
+			go func(idx int, image string) {
+				defer wg.Done()
+				errs[idx] = pullOne(image)
+			}(i, img)
+		}
+		wg.Wait()
+		for _, e := range errs {
+			if e != nil {
+				return e
+			}
+		}
+		return nil
+	}
+	for i, img := range missing {
+		if i > 0 {
+			if _, err := assertBootDiskHeadroom(deps); err != nil {
+				return err
+			}
+		}
+		if err := pullOne(img); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func holdGatewayForReplacement(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle, services []DockerContainerSpec) error {
+	hasGateway := false
+	for _, svc := range services {
+		if svc.Name == "octogee-gateway" {
+			hasGateway = true
+			break
+		}
+	}
+	if !hasGateway {
+		return nil
+	}
+	gateway, err := InspectContainer(ctx, deps.Engine, "octogee-gateway")
+	if err != nil {
+		return err
+	}
+	if gateway == nil || gateway.State == nil || !gateway.State.Running {
+		return nil
+	}
+	if gateway.State.Paused {
+		return errors.New("cannot replace a paused Native gateway")
+	}
+	var data *GatewayVmRuntimeVolume
+	for i := range bundle.Volumes {
+		if bundle.Volumes[i].Name == HomeVolumeName && bundle.Volumes[i].Kind == "emptyDir" {
+			data = &bundle.Volumes[i]
+			break
+		}
+	}
+	if data == nil {
+		return errors.New("cannot stop Native without its persistent home volume")
+	}
+	hostPath, err := VolumeHostPath(deps.StateRoot, *data)
+	if err != nil {
+		return err
+	}
+	startedAt := deps.Now()
+	if err := deps.HoldOpenClaw(ctx, hostPath+"/.openclaw"); err != nil {
+		return err
+	}
+	deps.Log(fmt.Sprintf("[vm-agent] Native supervisor stopped gateway for replacement in %dms", deps.Now()-startedAt))
+	return nil
+}
+
+func ApplyBundle(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle, plan BundlePlan) error {
+	if err := ensureImages(ctx, deps, ImagesToPull(bundle)); err != nil {
+		return err
+	}
+	if err := holdGatewayForReplacement(ctx, deps, bundle, plan.Services); err != nil {
+		return err
+	}
+	for _, svc := range plan.Services {
+		if err := RemoveContainer(ctx, deps.Engine, svc.Name); err != nil {
+			return err
+		}
+	}
+	if err := RestoreHomeIfEmpty(ctx, deps, bundle); err != nil {
+		return err
+	}
+	if err := WriteBundleUserClaim(deps, bundle); err != nil {
+		return err
+	}
+	if plan.Init != nil {
+		deps.Log("[vm-agent] running init " + plan.Init.Name)
+		if err := replaceContainer(ctx, deps.Engine, *plan.Init); err != nil {
+			return err
+		}
+		code, err := WaitContainer(ctx, deps.Engine, plan.Init.Name)
+		if err != nil {
+			return err
+		}
+		if code != 0 {
+			return fmt.Errorf("init container %s exited %d", plan.Init.Name, code)
+		}
+		if err := RemoveContainer(ctx, deps.Engine, plan.Init.Name); err != nil {
+			return err
+		}
+	}
+	for _, svc := range plan.Services {
+		deps.Log(fmt.Sprintf("[vm-agent] starting %s (%s)", svc.Name, bundle.Version))
+		if err := replaceContainer(ctx, deps.Engine, svc); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ApplyServices(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle, services []DockerContainerSpec) error {
+	seen := make(map[string]bool)
+	var imgs []string
+	for _, svc := range services {
+		if !seen[svc.Config.Image] {
+			seen[svc.Config.Image] = true
+			imgs = append(imgs, svc.Config.Image)
+		}
+	}
+	if err := ensureImages(ctx, deps, imgs); err != nil {
+		return err
+	}
+	if err := holdGatewayForReplacement(ctx, deps, bundle, services); err != nil {
+		return err
+	}
+	for _, svc := range services {
+		deps.Log(fmt.Sprintf("[vm-agent] replacing %s (%s)", svc.Name, bundle.Version))
+		if err := replaceContainer(ctx, deps.Engine, svc); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func SyncUserDesk(ctx context.Context, deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle) {
+	scope, err := GetHomeScope(deps.StateRoot, bundle)
+	if err != nil || scope == nil {
+		return
+	}
+	deskDeps := DeskDeps{
+		BrokerClientDeps:  deps.brokerDeps(),
+		Fs:                deps.Fs,
+		Log:               deps.Log,
+		ControlURL:        deps.ControlURL,
+		ControlSecretFile: deps.ControlSecretFile,
+	}
+	desk, err := FetchDesk(ctx, deskDeps, scope.Slug)
+	if err != nil {
+		deps.Log(fmt.Sprintf("[vm-agent] desk sync failed: %s", err.Error()))
+		return
+	}
+	if desk == nil {
+		deps.Log(fmt.Sprintf("[vm-agent] desk sync waiting: %s has no configured user bootstrap yet", scope.Slug))
+		return
+	}
+	written, err := SyncDesk(ctx, deskDeps, *scope, *desk)
+	if err != nil {
+		deps.Log(fmt.Sprintf("[vm-agent] desk sync failed: %s", err.Error()))
+		return
+	}
+	if written {
+		agentName := desk.AgentName
+		if agentName == "" {
+			agentName = "agent"
+		}
+		deps.Log(fmt.Sprintf("[vm-agent] desk written for %s: %s as %s %s", scope.Slug, agentName, desk.Look.Style, desk.Look.Color))
+	}
+}
+
+func outstandingCheckpointRequestedAt(signal HomeCheckpointSignal) *int64 {
+	if signal.RequestedAt == nil {
+		return nil
+	}
+	var completed int64
+	if signal.CompletedAt != nil {
+		completed = *signal.CompletedAt
+	}
+	if *signal.RequestedAt > completed {
+		return signal.RequestedAt
+	}
+	return nil
+}
+
+func scheduledHomeCheckpointDue(state VmAgentState, now int64) bool {
+	return state.HomeCheckpointCheckedAt == nil || now-*state.HomeCheckpointCheckedAt >= int64(HomeCheckpointInterval/time.Millisecond)
+}
+
+func checkpointHomeIfDue(
+	ctx context.Context,
+	deps *VmAgentDeps,
+	bundle *GatewayVmRuntimeBundle,
+	signal HomeCheckpointSignal,
+	state VmAgentState,
+	scheduledDue bool,
+) VmAgentState {
+	force := outstandingCheckpointRequestedAt(signal) != nil
+	if !force && !scheduledDue {
+		return state
+	}
+	now := deps.Now()
+	scope, err := GetHomeScope(deps.StateRoot, bundle)
+	if err != nil || scope == nil {
+		requested := ""
+		if force && signal.RequestedAt != nil {
+			requested = fmt.Sprintf(" (requested at %d)", *signal.RequestedAt)
+		}
+		deps.Log(fmt.Sprintf("[vm-agent] home checkpoint skipped%s: bundle %s carries no user home (data emptyDir + user identity)", requested, bundle.Version))
+		next := state
+		next.HomeCheckpointCheckedAt = &now
+		return next
+	}
+	if !force && signal.DeferScheduled {
+		deps.Log("[vm-agent] scheduled home checkpoint deferred until serving", LogContext{
+			"gatewayId":   deps.GatewayID,
+			"builderSlug": scope.Slug,
+			"category":    "home-checkpoint",
+			"phase":       "check-home",
+			"status":      "skipped",
+			"reason":      "home-not-serving",
+		})
+		next := state
+		next.HomeCheckpointCheckedAt = &now
+		return next
+	}
+
+	reportEvery := deps.CheckpointImageReportEvery
+	if reportEvery <= 0 {
+		reportEvery = defaultImageReportInterval
+	}
+	stopReports := make(chan struct{})
+	var reportWg sync.WaitGroup
+	reportWg.Add(1)
+	go func() {
+		defer reportWg.Done()
+		ticker := time.NewTicker(reportEvery)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopReports:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := publishImageReport(ctx, deps); err != nil {
+					deps.Log(fmt.Sprintf("[vm-agent] checkpoint image report failed: %s", err.Error()))
+				}
+			}
+		}
+	}()
+
+	result, cpErr := CheckpointHome(ctx, makeHomeDeps(deps, bundle, force), *scope, force, signal.RequestedAt)
+	close(stopReports)
+	reportWg.Wait()
+
+	if cpErr != nil {
+		deps.Log(fmt.Sprintf("[vm-agent] home checkpoint failed: %s", cpErr.Error()))
+	} else if result.Status == "uploaded" {
+		reqPart := ""
+		if force {
+			reqPart = ", requested"
+		}
+		prunedPart := "?"
+		if result.Pruned != nil {
+			prunedPart = fmt.Sprintf("%d", *result.Pruned)
+		}
+		deps.Log(fmt.Sprintf("[vm-agent] home checkpoint %s uploaded (%d bytes%s; pruned %s)", result.Name, result.Size, reqPart, prunedPart))
+	}
+	next := state
+	next.HomeCheckpointCheckedAt = &now
+	return next
+}
+
+func allHomeWritersHeld(running []*ContainerInspection) bool {
+	for _, inspection := range running {
+		if inspection == nil || inspection.State == nil || !inspection.State.Running || !inspection.State.Paused {
+			return false
+		}
+	}
+	return true
+}
+
+func keepAcknowledgedCheckpointHeld(
+	ctx context.Context,
+	deps *VmAgentDeps,
+	bundle *GatewayVmRuntimeBundle,
+	running []*ContainerInspection,
+	signal HomeCheckpointSignal,
+) (bool, error) {
+	if signal.RequestedAt == nil || signal.CompletedAt == nil || *signal.CompletedAt < *signal.RequestedAt {
+		return false, nil
+	}
+	if err := deps.Home.Desktop.Run(ctx, "freeze"); err != nil {
+		return false, err
+	}
+	repaused := 0
+	for index, inspection := range running {
+		if inspection == nil || inspection.State == nil || !inspection.State.Running {
+			continue
+		}
+		name := ContainerName(bundle.Containers[index].Name)
+		if err := SetContainerRestartPolicy(ctx, deps.Engine, name, "no"); err != nil {
+			return false, err
+		}
+		if inspection.State.Paused {
+			continue
+		}
+		if err := SetContainerPaused(ctx, deps.Engine, name, true); err != nil {
+			return false, err
+		}
+		repaused++
+	}
+	if repaused > 0 {
+		deps.Log(fmt.Sprintf("[vm-agent] paused %d home writers again to keep the checkpoint requested at %d consistent", repaused, *signal.RequestedAt))
+	}
+	return true, nil
+}
+
+func releaseHomeWriterHold(
+	ctx context.Context,
+	deps *VmAgentDeps,
+	bundle *GatewayVmRuntimeBundle,
+	running []*ContainerInspection,
+) error {
+	released := 0
+	for index, inspection := range running {
+		if inspection == nil || inspection.State == nil || !inspection.State.Paused {
+			continue
+		}
+		name := ContainerName(bundle.Containers[index].Name)
+		if err := SetContainerRestartPolicy(ctx, deps.Engine, name, ServiceRestartPolicy); err != nil {
+			return err
+		}
+		if err := SetContainerPaused(ctx, deps.Engine, name, false); err != nil {
+			return err
+		}
+		released++
+	}
+	if err := deps.Home.Desktop.Run(ctx, "thaw"); err != nil {
+		return err
+	}
+	if released > 0 {
+		deps.Log(fmt.Sprintf("[vm-agent] released %d held home writers; no checkpoint hold is in force", released))
+	}
+	return nil
+}
+
+type TokenRefresher struct {
+	deps          *VmAgentDeps
+	mu            sync.Mutex
+	latestBundle  *GatewayVmRuntimeBundle
+	bundleVersion int
+	lastWrittenAt *int64
+	inFlightDone  chan struct{}
+	inFlightVal   *int64
+	inFlightErr   error
+}
+
+func CreateTokenRefresher(deps *VmAgentDeps) *TokenRefresher {
+	return &TokenRefresher{deps: deps}
+}
+
+func (r *TokenRefresher) SetBundle(bundle *GatewayVmRuntimeBundle) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if bundle != r.latestBundle {
+		r.latestBundle = bundle
+		r.bundleVersion++
+	}
+}
+
+func (r *TokenRefresher) LastWrittenAt() *int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.lastWrittenAt == nil {
+		return nil
+	}
+	v := *r.lastWrittenAt
+	return &v
+}
+
+func (r *TokenRefresher) Refresh(ctx context.Context, bundle *GatewayVmRuntimeBundle) (*int64, error) {
+	r.mu.Lock()
+	if bundle != nil && bundle != r.latestBundle {
+		r.latestBundle = bundle
+		r.bundleVersion++
+	}
+	if r.latestBundle == nil {
+		r.mu.Unlock()
+		return nil, nil
+	}
+	if r.inFlightDone == nil {
+		done := make(chan struct{})
+		r.inFlightDone = done
+		r.inFlightVal = nil
+		r.inFlightErr = nil
+		go r.runLoop(ctx, done)
+	}
+	done := r.inFlightDone
+	r.mu.Unlock()
+
+	select {
+	case <-done:
+		r.mu.Lock()
+		val := r.inFlightVal
+		err := r.inFlightErr
+		r.mu.Unlock()
+		return val, err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (r *TokenRefresher) runLoop(ctx context.Context, done chan struct{}) {
+	defer func() {
+		r.mu.Lock()
+		r.inFlightDone = nil
+		r.mu.Unlock()
+		close(done)
+	}()
+
+	for {
+		r.mu.Lock()
+		currentBundle := r.latestBundle
+		currentVersion := r.bundleVersion
+		r.mu.Unlock()
+		if currentBundle == nil {
+			break
+		}
+		if err := WriteTokens(ctx, r.deps, currentBundle); err != nil {
+			r.mu.Lock()
+			r.inFlightErr = err
+			r.mu.Unlock()
+			return
+		}
+		now := r.deps.Now()
+		r.mu.Lock()
+		r.lastWrittenAt = &now
+		doneNow := r.bundleVersion == currentVersion
+		if doneNow {
+			v := now
+			r.inFlightVal = &v
+		}
+		r.mu.Unlock()
+		if doneNow {
+			break
+		}
+	}
+}
+
+func refreshTokensIfDue(
+	ctx context.Context,
+	deps *VmAgentDeps,
+	bundle *GatewayVmRuntimeBundle,
+	state VmAgentState,
+	now int64,
+	refresher *TokenRefresher,
+) (VmAgentState, error) {
+	var recorded *int64
+	if refresher != nil {
+		recorded = refresher.LastWrittenAt()
+	}
+	effective := state.TokensWrittenAt
+	if effective != nil && recorded != nil {
+		if *recorded > *effective {
+			v := *recorded
+			effective = &v
+		}
+	} else if recorded != nil {
+		v := *recorded
+		effective = &v
+	}
+	next := state
+	next.TokensWrittenAt = effective
+	if next.TokensWrittenAt != nil && now-*next.TokensWrittenAt < TokenRefreshIntervalMs {
+		return next, nil
+	}
+	if refresher != nil {
+		writtenAt, err := refresher.Refresh(ctx, bundle)
+		if err != nil {
+			return state, err
+		}
+		if writtenAt != nil {
+			next.TokensWrittenAt = writtenAt
+		} else {
+			v := now
+			next.TokensWrittenAt = &v
+		}
+		return next, nil
+	}
+	if err := WriteTokens(ctx, deps, bundle); err != nil {
+		return state, err
+	}
+	v := now
+	next.TokensWrittenAt = &v
+	return next, nil
+}
+
+func convergeUnboundStandby(ctx context.Context, deps *VmAgentDeps, state VmAgentState) (VmAgentState, error) {
+	if len(deps.PrefetchImages) > 0 {
+		if err := ensureImages(ctx, deps, deps.PrefetchImages); err != nil {
+			return state, err
+		}
+	}
+	deps.Log("[vm-agent] waiting in warm standby for gateway binding")
+	return state, nil
+}
+
+func logBundleDiagnostics(deps *VmAgentDeps, bundle *GatewayVmRuntimeBundle, signal HomeCheckpointSignal) {
+	if requestedAt := outstandingCheckpointRequestedAt(signal); requestedAt != nil {
+		var slug any
+		if id, err := BundleUserIdentity(bundle); err == nil && id != nil {
+			slug = id.BuilderSlug
+		}
+		deps.Log("[vm-agent] home checkpoint request observed", LogContext{
+			"gatewayId":    deps.GatewayID,
+			"builderSlug":  slug,
+			"category":     "home-checkpoint",
+			"phase":        "request-observed",
+			"status":       "done",
+			"requestedAt":  *requestedAt,
+			"requestAgeMs": deps.Now() - *requestedAt,
+		})
+	}
+	if bundle.Namespace == nil || *bundle.Namespace == "" {
+		deps.Log(fmt.Sprintf("[vm-agent] bundle %s carries no namespace; VM logs stay unlabelled until the platform is upgraded", bundle.Version))
+	}
+}
+
+type ConvergenceDecision struct {
+	Kind     string
+	Services []DockerContainerSpec
+}
+
+func DecideConvergence(plan BundlePlan, running []*ContainerInspection) ConvergenceDecision {
+	initSpec := PlanInitSpec(plan)
+	initChanged := false
+	allNil := true
+	for _, insp := range running {
+		if insp != nil {
+			allNil = false
+			if RunningInitSpec(insp) != initSpec {
+				initChanged = true
+			}
+		}
+	}
+	var stale []DockerContainerSpec
+	for i, svc := range plan.Services {
+		var insp *ContainerInspection
+		if i < len(running) {
+			insp = running[i]
+		}
+		if insp == nil || insp.State == nil || !insp.State.Running || RunningSpec(insp) != SpecVersion(svc) {
+			stale = append(stale, svc)
+		}
+	}
+	if len(stale) == 0 && !initChanged {
+		return ConvergenceDecision{Kind: "steady"}
+	}
+	if initChanged || allNil {
+		return ConvergenceDecision{Kind: "full"}
+	}
+	return ConvergenceDecision{Kind: "services", Services: stale}
+}
+
+func inspectUnusedScratch(ctx context.Context, deps *VmAgentDeps, vmID string) {
+	if _, err := InspectInactiveScratchVolumes(ctx, InspectScratchInput{
+		Engine:    deps.Engine,
+		VMID:      vmID,
+		StateRoot: deps.StateRoot,
+		Log:       deps.Log,
+	}); err != nil {
+		deps.Log(fmt.Sprintf("[vm-agent] scratch inspection failed; preserving storage for retry: %s", err.Error()))
+	}
+}
+
+func reclaimUnusedImages(ctx context.Context, deps *VmAgentDeps, bundleVersion string) {
+	res, err := PruneUnusedImages(ctx, deps.Engine)
+	if err != nil {
+		deps.Log(fmt.Sprintf("[vm-agent] image reclaim after applying bundle %s failed: %s", bundleVersion, err.Error()))
+		return
+	}
+	deps.Log(fmt.Sprintf("[vm-agent] reclaimed %d bytes from %d unused image(s) after applying bundle %s", res.SpaceReclaimed, res.ImagesDeleted, bundleVersion))
+}
+
+func scheduleOrReclaimUnusedImages(ctx context.Context, deps *VmAgentDeps, bundleVersion string) *PendingImagePrune {
+	usage, err := deps.Fs.DiskUsage("/")
+	if err != nil || usage.FreeBytes < ImagePruneImmediateFreeBytes {
+		reclaimUnusedImages(ctx, deps, bundleVersion)
+		return nil
+	}
+	return &PendingImagePrune{
+		BundleVersion: bundleVersion,
+		DueAt:         deps.Now() + ImagePruneDeferMs,
+	}
+}
+
+func applyDecision(
+	ctx context.Context,
+	deps *VmAgentDeps,
+	bundle *GatewayVmRuntimeBundle,
+	plan BundlePlan,
+	decision ConvergenceDecision,
+	running []*ContainerInspection,
+	vmID string,
+) error {
+	runningVersions := make([]string, len(running))
+	for i, insp := range running {
+		v := RunningVersion(insp)
+		if v == "" {
+			v = "none"
+		}
+		runningVersions[i] = v
+	}
+	action := "full apply"
+	if decision.Kind != "full" {
+		names := make([]string, len(decision.Services))
+		for i, svc := range decision.Services {
+			names[i] = svc.Name
+		}
+		action = "replacing " + joinComma(names)
+	}
+	deps.Log(fmt.Sprintf("[vm-agent] converging to bundle %s (running: %s; %s)", bundle.Version, joinComma(runningVersions), action))
+	if decision.Kind == "full" {
+		if err := ApplyBundle(ctx, deps, bundle, plan); err != nil {
+			return err
+		}
+	} else {
+		if err := ApplyServices(ctx, deps, bundle, decision.Services); err != nil {
+			return err
+		}
+	}
+	inspectUnusedScratch(ctx, deps, vmID)
+	return nil
+}
+
+func joinComma(items []string) string {
+	out := ""
+	for i, item := range items {
+		if i > 0 {
+			out += ","
+		}
+		out += item
+	}
+	return out
+}
+
+func ConvergeOnce(
+	ctx context.Context,
+	deps *VmAgentDeps,
+	state VmAgentState,
+	observeCheckpointCursor func(string),
+	tokenRefresher *TokenRefresher,
+) (VmAgentState, error) {
+	if IsAgentUnbound(deps) {
+		return convergeUnboundStandby(ctx, deps, state)
+	}
+	scheduledDue := scheduledHomeCheckpointDue(state, deps.Now())
+	fetched, err := FetchRuntimeBundle(ctx, deps, scheduledDue)
+	if err != nil {
+		return state, err
+	}
+	if fetched.Kind == "not-rendered" {
+		deps.Log("[vm-agent] runtime bundle not rendered yet; waiting")
+		return state, nil
+	}
+	bundle := fetched.Bundle
+	signal := fetched.HomeCheckpoint
+	if tokenRefresher != nil {
+		tokenRefresher.SetBundle(bundle)
+	}
+	if observeCheckpointCursor != nil {
+		observeCheckpointCursor(fetched.CheckpointCursor)
+	}
+	logBundleDiagnostics(deps, bundle, signal)
+	identity, err := deps.Metadata.InstanceIdentity(ctx)
+	if err != nil {
+		return state, err
+	}
+	next, err := refreshTokensIfDue(ctx, deps, bundle, state, deps.Now(), tokenRefresher)
+	if err != nil {
+		return state, err
+	}
+	if err := EnsureVolumes(ctx, deps, bundle, identity.InstanceID); err != nil {
+		return state, err
+	}
+	running := make([]*ContainerInspection, len(bundle.Containers))
+	for i, c := range bundle.Containers {
+		insp, err := InspectContainer(ctx, deps.Engine, ContainerName(c.Name))
+		if err != nil {
+			return state, err
+		}
+		running[i] = insp
+	}
+	held, err := keepAcknowledgedCheckpointHeld(ctx, deps, bundle, running, signal)
+	if err != nil {
+		return state, err
+	}
+	if held {
+		return next, nil
+	}
+	if signal.RequestedAt != nil && allHomeWritersHeld(running) {
+		return checkpointHomeIfDue(ctx, deps, bundle, signal, next, scheduledDue), nil
+	}
+	if err := releaseHomeWriterHold(ctx, deps, bundle, running); err != nil {
+		return state, err
+	}
+	desktopAuth, err := hostDesktopAuth(ctx, deps, next)
+	if err != nil {
+		return state, err
+	}
+	next.HostDesktopAuth = &desktopAuth
+	plan, err := PlanBundle(bundle, PlanContext{
+		StateRoot:   deps.StateRoot,
+		InstanceID:  identity.InstanceID,
+		DesktopAuth: desktopAuth,
+	})
+	if err != nil {
+		return state, err
+	}
+	decision := DecideConvergence(plan, running)
+	if decision.Kind == "steady" {
+		if next.AppliedVersion == nil || *next.AppliedVersion != bundle.Version {
+			v := bundle.Version
+			next.AppliedVersion = &v
+		}
+		SyncUserDesk(ctx, deps, bundle)
+		inspectUnusedScratch(ctx, deps, identity.InstanceID)
+		if next.PendingImagePrune != nil && deps.Now() >= next.PendingImagePrune.DueAt {
+			reclaimUnusedImages(ctx, deps, next.PendingImagePrune.BundleVersion)
+			next.PendingImagePrune = nil
+		}
+		return checkpointHomeIfDue(ctx, deps, bundle, signal, next, scheduledDue), nil
+	}
+	if err := applyDecision(ctx, deps, bundle, plan, decision, running, identity.InstanceID); err != nil {
+		return state, err
+	}
+	pendingPrune := scheduleOrReclaimUnusedImages(ctx, deps, bundle.Version)
+	SyncUserDesk(ctx, deps, bundle)
+	v := bundle.Version
+	next.AppliedVersion = &v
+	next.PendingImagePrune = pendingPrune
+	if signal.DeferScheduled {
+		now := deps.Now()
+		next.HomeCheckpointCheckedAt = &now
+	}
+	return next, nil
+}
+
+func reportPreemption(ctx context.Context, deps *VmAgentDeps) error {
+	resp, err := BrokerPost(ctx, deps.brokerDeps(), vmRuntimeRoute, map[string]any{"preempted": true})
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return BrokerFailure(vmRuntimeRoute, resp)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	deps.Log("[vm-agent] the fleet controller has this computer's preemption notice")
+	return nil
+}
+
+type WatchPreemptionOptions struct {
+	Sleep func(ctx context.Context, d time.Duration)
+	Stop  func() bool
+}
+
+func WatchPreemption(ctx context.Context, deps *VmAgentDeps, opts WatchPreemptionOptions) {
+	waitForChange := false
+	for ctx.Err() == nil && (opts.Stop == nil || !opts.Stop()) {
+		preempted, err := deps.Metadata.Preempted(ctx, waitForChange)
+		if err == nil {
+			if preempted {
+				deps.Log("[vm-agent] ⚠ GCE announced this Spot VM's preemption; it stops in about 30 s")
+				if repErr := reportPreemption(ctx, deps); repErr != nil {
+					err = repErr
+				} else {
+					return
+				}
+			} else {
+				waitForChange = true
+				continue
+			}
+		}
+		if ctx.Err() != nil || (opts.Stop != nil && opts.Stop()) {
+			return
+		}
+		deps.Log(fmt.Sprintf("[vm-agent] preemption watch failed: %s; retrying in %dms", err.Error(), PreemptionWatchRetry.Milliseconds()))
+		waitForChange = false
+		opts.Sleep(ctx, PreemptionWatchRetry)
+	}
+}
+
+func keepJournalForwarded(ctx context.Context, deps *VmAgentDeps) {
+	agent, err := InspectContainer(ctx, deps.Engine, AgentContainer)
+	if err != nil {
+		deps.Log(fmt.Sprintf("[vm-agent] journal forwarding unavailable: %s", err.Error()))
+		return
+	}
+	if agent == nil || agent.Image == "" {
+		deps.Log(fmt.Sprintf("[vm-agent] journal forwarding unavailable: %s container not found", AgentContainer))
+		return
+	}
+	if err := EnsureJournalForward(ctx, deps.Engine, PlanJournalForward(deps.GatewayID, agent.Image), deps.Log); err != nil {
+		deps.Log(fmt.Sprintf("[vm-agent] journal forwarding unavailable: %s", err.Error()))
+	}
+}
+
+func watchCheckpoint(ctx context.Context, deps *VmAgentDeps, cursor string) error {
+	for ctx.Err() == nil {
+		resp, err := BrokerPost(ctx, deps.brokerDeps(), vmRuntimeRoute, map[string]any{}, BrokerPostOptions{
+			Headers: map[string]string{checkpointCursorHeader: cursor},
+		})
+		if err != nil {
+			return err
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			err := BrokerFailure("vm-runtime checkpoint watch", resp)
+			resp.Body.Close()
+			return err
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.Header.Get(checkpointCursorHeader) != cursor {
+			return errors.New("vm-runtime checkpoint watch is unsupported")
+		}
+		if resp.StatusCode == http.StatusOK {
+			return nil
+		}
+		if resp.StatusCode != http.StatusNoContent {
+			return fmt.Errorf("unexpected checkpoint watch HTTP %d", resp.StatusCode)
+		}
+	}
+	return nil
+}
+
+func waitForAgentTick(ctx context.Context, deps *VmAgentDeps, sleepFn func(context.Context, time.Duration), interval time.Duration, cursor string) {
+	if cursor == "" {
+		sleepFn(ctx, interval)
+		return
+	}
+	raceCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	sleepDone := make(chan struct{})
+	go func() {
+		defer close(sleepDone)
+		sleepFn(raceCtx, interval)
+	}()
+
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		err := watchCheckpoint(raceCtx, deps, cursor)
+		if err != nil && raceCtx.Err() == nil {
+			deps.Log(fmt.Sprintf("[vm-agent] checkpoint watch unavailable: %s", err.Error()))
+			<-sleepDone
+		}
+	}()
+
+	select {
+	case <-sleepDone:
+	case <-watchDone:
+	}
+	cancel()
+	<-sleepDone
+	<-watchDone
+}
+
+func watchTokenFreshness(
+	ctx context.Context,
+	deps *VmAgentDeps,
+	refresher *TokenRefresher,
+	sleepFn func(context.Context, time.Duration),
+) {
+	previousWallMs := deps.Now()
+	for ctx.Err() == nil {
+		sleepFn(ctx, TokenWatchInterval)
+		if ctx.Err() != nil {
+			return
+		}
+		now := deps.Now()
+		jumpMs := now - previousWallMs
+		previousWallMs = now
+		writtenAt := refresher.LastWrittenAt()
+		jumped := jumpMs >= TokenClockJumpMs
+		expired := writtenAt != nil && now-*writtenAt >= TokenRefreshIntervalMs
+		if !jumped && !expired {
+			continue
+		}
+		refreshedAt, err := refresher.Refresh(ctx, nil)
+		if err != nil {
+			if ctx.Err() == nil {
+				deps.Log(fmt.Sprintf("[vm-agent] token watch refresh failed: %s", err.Error()))
+			}
+			continue
+		}
+		if refreshedAt != nil {
+			if jumped {
+				deps.Log(fmt.Sprintf("[vm-agent] refreshed projected tokens after %dms wall-clock jump", jumpMs))
+			} else {
+				deps.Log(fmt.Sprintf("[vm-agent] refreshed projected tokens on %dms schedule", TokenRefreshIntervalMs))
+			}
+		}
+	}
+}
+
+func prefetchStandbyImages(ctx context.Context, deps *VmAgentDeps, images []string) bool {
+	if len(images) == 0 {
+		return false
+	}
+	if err := ensureImages(ctx, deps, images); err != nil {
+		deps.Log(fmt.Sprintf("[vm-agent] warm standby image prefetch failed: %s", err.Error()))
+		return false
+	}
+	return true
+}
+
+func pollWarmStandbyBinding(ctx context.Context, deps *VmAgentDeps) *VmAgentDeps {
+	if deps.WaitForBinding == nil {
+		return nil
+	}
+	binding, err := deps.WaitForBinding(ctx)
+	if err != nil {
+		deps.Log(fmt.Sprintf("[vm-agent] warm standby binding poll failed: %s", err.Error()))
+		return nil
+	}
+	if binding == nil {
+		return nil
+	}
+	if binding.GatewayImage != "" {
+		prefetchStandbyImages(ctx, deps, []string{binding.GatewayImage})
+	}
+	if trimEmpty(binding.GatewayID) || trimEmpty(binding.APIUrl) {
+		return nil
+	}
+	bound := &VmAgentDeps{
+		GatewayID:                  trimSpaces(binding.GatewayID),
+		APIUrl:                     trimSpaces(binding.APIUrl),
+		StateRoot:                  deps.StateRoot,
+		Engine:                     deps.Engine,
+		HoldOpenClaw:               deps.HoldOpenClaw,
+		Metadata:                   deps.Metadata,
+		HTTPClient:                 deps.HTTPClient,
+		RegistryCredentials:        deps.RegistryCredentials,
+		Fs:                         deps.Fs,
+		Home:                       deps.Home,
+		Now:                        deps.Now,
+		Log:                        deps.Log,
+		LogError:                   deps.LogError,
+		PrefetchImages:             deps.PrefetchImages,
+		WaitForBinding:             deps.WaitForBinding,
+		ControlURL:                 deps.ControlURL,
+		ControlSecretFile:          deps.ControlSecretFile,
+		SecretManagerBase:          deps.SecretManagerBase,
+		BrokerTimeout:              deps.BrokerTimeout,
+		TransferTimeout:            deps.TransferTimeout,
+		SnapshotTimeout:            deps.SnapshotTimeout,
+		CheckpointImageReportEvery: deps.CheckpointImageReportEvery,
+	}
+	bound.Log(fmt.Sprintf("[vm-agent] warm standby bound to gateway %s", bound.GatewayID))
+	return bound
+}
+
+func trimSpaces(s string) string {
+	start := 0
+	for start < len(s) && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n') {
+		start++
+	}
+	end := len(s)
+	for end > start && (s[end-1] == ' ' || s[end-1] == '\t' || s[end-1] == '\r' || s[end-1] == '\n') {
+		end--
+	}
+	return s[start:end]
+}
+
+func waitForWarmStandbyBinding(ctx context.Context, deps *VmAgentDeps, opts RunAgentOptions) *VmAgentDeps {
+	prefetched := false
+	for ctx.Err() == nil && (opts.Stop == nil || !opts.Stop()) && IsAgentUnbound(deps) {
+		if !prefetched && len(deps.PrefetchImages) > 0 {
+			prefetched = prefetchStandbyImages(ctx, deps, deps.PrefetchImages)
+		}
+		if deps.WaitForBinding != nil {
+			if bound := pollWarmStandbyBinding(ctx, deps); bound != nil {
+				return bound
+			}
+			d := opts.Interval
+			if d > 250*time.Millisecond {
+				d = 250 * time.Millisecond
+			}
+			opts.Sleep(ctx, d)
+			continue
+		}
+		opts.Sleep(ctx, opts.Interval)
+	}
+	if IsAgentUnbound(deps) {
+		return nil
+	}
+	return deps
+}
+
+type RunAgentOptions struct {
+	Interval        time.Duration
+	Sleep           func(ctx context.Context, d time.Duration)
+	Stop            func() bool
+	TokenWatchSleep func(ctx context.Context, d time.Duration)
+}
+
+func defaultContextSleep(ctx context.Context, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+	case <-t.C:
+	}
+}
+
+func RunVmGatewayAgent(ctx context.Context, deps *VmAgentDeps, opts RunAgentOptions) {
+	if opts.Sleep == nil {
+		opts.Sleep = defaultContextSleep
+	}
+	tokenWatchSleep := opts.TokenWatchSleep
+	if tokenWatchSleep == nil {
+		tokenWatchSleep = defaultContextSleep
+	}
+
+	activeDeps := deps
+	if IsAgentUnbound(deps) {
+		activeDeps = waitForWarmStandbyBinding(ctx, deps, opts)
+	}
+	if activeDeps == nil {
+		return
+	}
+
+	preemptCtx, cancelPreempt := context.WithCancel(ctx)
+	var preemptWg sync.WaitGroup
+	preemptWg.Add(1)
+	go func() {
+		defer preemptWg.Done()
+		WatchPreemption(preemptCtx, activeDeps, WatchPreemptionOptions{
+			Sleep: opts.Sleep,
+			Stop:  opts.Stop,
+		})
+	}()
+
+	refresher := CreateTokenRefresher(activeDeps)
+	tokenWatchCtx, cancelTokenWatch := context.WithCancel(ctx)
+	var tokenWatchWg sync.WaitGroup
+	tokenWatchWg.Add(1)
+	go func() {
+		defer tokenWatchWg.Done()
+		watchTokenFreshness(tokenWatchCtx, activeDeps, refresher, tokenWatchSleep)
+	}()
+
+	state := InitialAgentState()
+	for ctx.Err() == nil && (opts.Stop == nil || !opts.Stop()) {
+		var checkpointCursor string
+		keepJournalForwarded(ctx, activeDeps)
+		nextState, err := ConvergeOnce(ctx, activeDeps, state, func(cursor string) {
+			checkpointCursor = cursor
+		}, refresher)
+		if err != nil {
+			activeDeps.Log("[vm-agent] converge failed: " + err.Error())
+		} else {
+			state = nextState
+		}
+		waitForAgentTick(ctx, activeDeps, opts.Sleep, opts.Interval, checkpointCursor)
+	}
+
+	cancelTokenWatch()
+	tokenWatchWg.Wait()
+	cancelPreempt()
+	preemptWg.Wait()
+}

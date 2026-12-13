@@ -1,12 +1,12 @@
 import { brokerRequestLimit } from "../middleware/broker-request-limit.js";
 import { Router, type Request, type Response } from "express";
-import type { PlatformStateRepositories } from "@octogee/core/platform-state";
+import type { FleetRegistryRecord, PlatformStateRepositories } from "@octogee/core/platform-state";
 import { isValidGatewayId } from "@octogee/shared/types/glm";
 import { authorizeChannel, type AuthorizedChannel } from "@octogee/core/channels/channel-session-authorization";
 import type { ChannelReadinessAuthorization } from "@octogee/core/http-candidates/channels/channel-agent-readiness-authorization-broker";
 
 export interface ChannelReadinessAuthorizationBrokerDeps {
-  store: Pick<PlatformStateRepositories, "users">;
+  store: Pick<PlatformStateRepositories, "users" | "fleetRegistry">;
   authorize?: typeof authorizeChannel;
 }
 
@@ -34,6 +34,13 @@ async function withDeadline<T>(work: () => Promise<T>, signal: AbortSignal): Pro
   });
 }
 
+function vmReadinessMetadata(runtime: FleetRegistryRecord | null): { vmStartedAt?: number } | null {
+  if (runtime?.runtime !== "gce-vm") return {};
+  const startedAt = runtime.vm?.startedAt;
+  if (runtime.vm?.status !== "RUNNING" || typeof startedAt !== "number" || !Number.isSafeInteger(startedAt) || startedAt <= 0) return null;
+  return { vmStartedAt: startedAt };
+}
+
 async function authorize(req: Request, res: Response, deps: ChannelReadinessAuthorizationBrokerDeps): Promise<void> {
   const body = parseBody(req.body);
   if (!body) { res.status(400).json({ error: "invalid channel readiness request" }); return; }
@@ -55,11 +62,18 @@ async function authorize(req: Request, res: Response, deps: ChannelReadinessAuth
   if (!peerKind) {
     res.status(404).json({ error: "not_found" }); return;
   }
+  const runtime = await withDeadline(() => deps.store.fleetRegistry.get(body.gatewayId), signal);
+  const vm = vmReadinessMetadata(runtime);
+  if (!vm) {
+    res.status(503).json({ error: "channel_readiness_unavailable", retryable: true });
+    return;
+  }
   const metadata: ChannelReadinessAuthorization = {
     gatewayId: body.gatewayId, channelId: body.channelId,
     workspaceId: access.target.workspaceSlug, project: access.target.projectId ?? null,
     agentId: access.target.agentId, agentMmUserId: access.target.agentMmUserId,
     peerKind,
+    ...vm,
   };
   res.set("cache-control", "no-store").json(metadata);
 }

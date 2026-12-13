@@ -14,7 +14,7 @@ const AUDIENCE = "provisioning-service";
 const REVIEWER_TOKEN = "conformance-reviewer";
 const FLEET_CONTROLLER_SERVICE_ACCOUNT = "glm-controller";
 const PLATFORM_API_SERVICE_ACCOUNT = "octogee-api";
-const DEFAULT_COMMAND = `${JSON.stringify(process.execPath)} --import tsx src/main.ts`;
+const DEFAULT_COMMAND = "./dist/provisioning-service";
 
 export const TOKENS = {
   writer: "conformance-fleet-controller",

@@ -13,7 +13,8 @@ interface EnvVar {
 
 interface BrokerContainer {
   image: string;
-  command: string[];
+  command?: string[];
+  lifecycle: { preStop: { sleep: { seconds: number } } };
   env: EnvVar[];
   volumeMounts: { name: string; mountPath: string; readOnly?: boolean }[];
 }
@@ -47,7 +48,8 @@ describe("the LLM broker on a platform-only install", () => {
     const container = brokerContainer();
 
     expect(container.image).toMatch(/^registry\.example\/llm-broker:aaaaaaa@sha256:/);
-    expect(container.command).toEqual(["node", "dist/main.js"]);
+    expect(container.command).toBeUndefined();
+    expect(container.lifecycle.preStop).toEqual({ sleep: { seconds: 15 } });
   });
 
   it.each([

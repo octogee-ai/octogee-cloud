@@ -55,35 +55,23 @@ describe("workspace dependency repository contract", () => {
     expect(workspace).toContain("re2: false");
   });
 
-  it("copies workspace manifests before pnpm install and builds libraries from source in service Dockerfiles", () => {
-    const sharedOnly = new Set(["npm-cache-proxy", "gateway-router", "mattermost-callback-router"]);
+  it("copies workspace manifests before pnpm install and builds libraries from source in Node service Dockerfiles", () => {
     for (const service of [
       "platform-api",
-      "llm-broker",
-      "npm-cache-proxy",
-      "gateway-router",
-      "mattermost-callback-router",
-      "gateway-edge",
       "fleet-controller",
-      "provisioning-service",
     ]) {
       const image = dockerfile(`${service}/Dockerfile`);
       const builder = dockerStage(image, "builder");
       const install = `RUN pnpm install --frozen-lockfile --ignore-scripts --filter @octogee/${service}...`;
       expectBefore(builder, "COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./", install);
       expectBefore(builder, "COPY shared/package.json ./shared/", install);
-      if (sharedOnly.has(service)) {
-        expect(builder).not.toContain("COPY core/package.json ./core/");
-        expect(builder).not.toContain("pnpm --filter @octogee/core build");
-      } else {
-        expectBefore(builder, "COPY core/package.json ./core/", install);
-      }
+      expectBefore(builder, "COPY core/package.json ./core/", install);
       expectBefore(builder, `COPY ${service}/package.json ./${service}/`, install);
       expectBefore(builder, install, "pnpm --filter @octogee/shared build");
     }
   });
 
-  it.each(["platform-api", "llm-broker", "npm-cache-proxy", "gateway-router", "mattermost-callback-router"])(
+  it.each(["platform-api", "gateway-edge", "llm-broker", "npm-cache-proxy", "gateway-router", "mattermost-callback-router"])(
     "builds the %s image without the product tree or an overlay",
     (service) => {
       expect(dockerfile(`${service}/Dockerfile`)).not.toMatch(/--from=(?:product|overlay)\b/);
@@ -97,8 +85,8 @@ describe("workspace dependency repository contract", () => {
       "npm-cache-proxy",
       "gateway-router",
       "mattermost-callback-router",
-      "gateway-edge",
       "fleet-controller",
+      "gateway-edge",
       "provisioning-service",
     ]) {
       const image = dockerfile(`${service}/Dockerfile`);

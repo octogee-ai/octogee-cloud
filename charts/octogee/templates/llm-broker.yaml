@@ -51,9 +51,6 @@ spec:
         - name: llm-broker
           image: "{{ required "llmBroker.image.repository is required" .Values.llmBroker.image.repository }}:{{ required "llmBroker.image.tag is required" .Values.llmBroker.image.tag }}@{{ required "llmBroker.image.digest is required" .Values.llmBroker.image.digest }}"
           imagePullPolicy: Always
-          command:
-            - node
-            - {{ required "llmBroker.entrypoint is required" .Values.llmBroker.entrypoint | quote }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -61,8 +58,8 @@ spec:
               drop: [ALL]
           lifecycle:
             preStop:
-              exec:
-                command: ["sh", "-c", "sleep 15"]
+              sleep:
+                seconds: 15
           ports:
             - name: http
               containerPort: {{ .Values.llmBroker.port }}

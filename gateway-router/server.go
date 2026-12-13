@@ -1,0 +1,73 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"net/http"
+	"time"
+)
+
+const GatewayEdgePort = 3001
+
+type ServerOptions struct {
+	Getenv                 func(string) string
+	Log                    LogFunc
+	Warn                   LogFunc
+	Info                   LogFunc
+	EdgePort               int
+	UpstreamConnectTimeout time.Duration
+	UpstreamIdleTimeout    time.Duration
+	DialContext            func(ctx context.Context, network, addr string) (net.Conn, error)
+}
+
+func GatewayTargetOrigin(namespace string, edgePort int, resolveVMOrigin func(string) string) func(surface, serviceID string) string {
+	return func(_ string, serviceID string) string {
+		if resolveVMOrigin != nil {
+			if vmOrigin := resolveVMOrigin(serviceID); vmOrigin != "" {
+				return vmOrigin
+			}
+		}
+		return fmt.Sprintf("http://%s.%s.svc.cluster.local:%d", GatewayEdgeServiceName(serviceID), namespace, edgePort)
+	}
+}
+
+func NewServer(opts ServerOptions) *Router {
+	getenv := opts.Getenv
+	if getenv == nil {
+		getenv = func(string) string { return "" }
+	}
+	namespace := getenv("K8S_NAMESPACE")
+	if namespace == "" {
+		namespace = "default"
+	}
+	edgePort := opts.EdgePort
+	if edgePort == 0 {
+		edgePort = GatewayEdgePort
+	}
+	var resolveVMOrigin func(string) string
+	if vmRoutesFile := getenv("GATEWAY_VM_ROUTES_FILE"); vmRoutesFile != "" {
+		resolveVMOrigin = NewVmRoutesResolver(VmRoutesOptions{
+			FilePath: vmRoutesFile,
+			EdgePort: edgePort,
+			Log:      opts.Warn,
+			LogInfo:  opts.Info,
+		})
+	}
+	return NewRouter(RouterOptions{
+		Namespace:              namespace,
+		Log:                    opts.Log,
+		TargetOriginForGateway: GatewayTargetOrigin(namespace, edgePort, resolveVMOrigin),
+		UpstreamConnectTimeout: opts.UpstreamConnectTimeout,
+		UpstreamIdleTimeout:    opts.UpstreamIdleTimeout,
+		DialContext:            opts.DialContext,
+	})
+}
+
+func NewHTTPServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+}

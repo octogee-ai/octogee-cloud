@@ -20,6 +20,31 @@ function ready(project: string | null = null) {
 }
 
 describe("channel Agent readiness", () => {
+  it("holds the matching pre-suspend bot until authentication on the resumed VM", () => {
+    const snapshot = ready();
+    const bot = snapshot.channels.channelAccounts.mattermost[0];
+    const vm = { ...scope, vmStartedAt: 100_000 };
+    Object.assign(bot, { lifecycle: "ready", lastConnectedAt: 10_000 });
+    snapshot.channels.channelAccounts.mattermost.push(Object.assign({ ...bot, accountId: "someone-else" }, { lastConnectedAt: 103_000 }));
+    expect(channelAgentReady(scope, snapshot, 110_000)).toBe(true);
+    expect(channelAgentReady(vm, snapshot, 110_000)).toBe(false);
+    Object.assign(bot, { lastConnectedAt: 109_000, lifecycle: "starting" });
+    expect(channelAgentReady(vm, snapshot, 110_000)).toBe(false);
+    Object.assign(bot, { lifecycle: "ready" });
+    expect(channelAgentReady(vm, snapshot, 110_000)).toBe(true);
+    Object.assign(bot, { ingressUnavailable: true });
+    expect(channelAgentReady(vm, snapshot, 175_000)).toBe(false);
+  });
+  it.each([undefined, null, 99_999, "101000", NaN])("bounds the wait for a surviving connection (%s)", lastConnectedAt => {
+    const snapshot = ready();
+    const vm = { ...scope, vmStartedAt: 100_000 };
+    const bot = snapshot.channels.channelAccounts.mattermost[0];
+    Object.assign(bot, { lastConnectedAt });
+    expect(channelAgentReady(vm, snapshot, 144_999)).toBe(false);
+    expect(channelAgentReady(vm, snapshot, 145_000)).toBe(true);
+    bot.connected = false;
+    expect(channelAgentReady(vm, snapshot, 145_001)).toBe(false);
+  });
   it("allows a healthy configured fallback before a channel has a live session", () => {
     const snapshot = ready();
     Reflect.set(snapshot.config.config.agents.entries[scope.agentId], "model", { primary: "anthropic/test", fallbacks: ["platform-openrouter/openai/test"] });

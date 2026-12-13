@@ -19,6 +19,7 @@ function setup(options: { bound?: "matching" | "different" | "none"; uid?: strin
   const docs: Record<string, Record<string, unknown>> = { "users/owner": { provisioning: { openclaw: { gatewayId } } } };
   const store = createDocumentFixtureStore(docs);
   const get = vi.spyOn(store.users.records, "get");
+  const registry = vi.spyOn(store.fleetRegistry, "get");
   const app = express();
   app.disable("x-powered-by");
   app.use(express.json());
@@ -29,7 +30,7 @@ function setup(options: { bound?: "matching" | "different" | "none"; uid?: strin
   });
   app.use("/internal/channel-agent-readiness", createChannelReadinessAuthorizationBrokerRoutes({ store, authorize: authorize as never }));
   app.use((_err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => res.status(503).json({ error: "unavailable" }));
-  return { app, authorize, target, client, docs, get };
+  return { app, authorize, target, client, docs, get, registry };
 }
 
 describe("channel readiness authorization authority", () => {
@@ -57,6 +58,7 @@ describe("channel readiness authorization authority", () => {
     if (["D", "G", "unknown"].includes(failure)) h.client.getJson.mockResolvedValue({ type: failure, delete_at: 0 });
     const r = await request(h.app).post(endpoint).send(body);
     expect(r.status).toBe(404); expect(r.body).toEqual({ error: "not_found" });
+    expect(h.registry).not.toHaveBeenCalled();
   });
   it.each(["O", "P"])("uses caller membership and canonical channel type %s; returns no credentials or caller overrides", async (type) => {
     const h = setup(); h.client.getJson.mockResolvedValue({ type, delete_at: 0 });
@@ -69,7 +71,7 @@ describe("channel readiness authorization authority", () => {
     expect(r.body).toEqual({ gatewayId, channelId, workspaceId: "alice", project: "orbit", agentId: h.target.agentId,
       agentMmUserId: h.target.agentMmUserId, peerKind: type === "P" ? "group" : "channel" });
   });
-  it.each(["authorize", "get"] as const)("propagates %s outages without returning a denial or scope", async (dependency) => {
+  it.each(["authorize", "get", "registry"] as const)("propagates %s outages without returning a denial or scope", async (dependency) => {
     const h = setup(); h[dependency].mockRejectedValue(new Error("unavailable"));
     const r = await request(h.app).post(endpoint).send(body);
     expect(r.status).toBe(503); expect(r.body).toEqual({ error: "channel_readiness_unavailable", retryable: true });
@@ -77,8 +79,43 @@ describe("channel readiness authorization authority", () => {
 });
 
 
+describe("channel readiness VM observation", () => {
+  const startedAt = 1_790_000_000_123;
+  const runtime = { docKind: "runtime", gatewayId, release: 7, lifecycle: "serving", runtime: "gce-vm" };
+  const vm = { status: "RUNNING", startedAt, instanceId: "private-instance", internalIp: "192.0.2.1" };
+
+  it("returns only the authorized VM's start time and ignores caller-provided timing", async () => {
+    const h = setup();
+    h.docs[`glmGateways/${gatewayId}`] = { ...runtime, vm };
+    const r = await request(h.app).post(endpoint).send({ ...body, vmStartedAt: 1 });
+    expect(r.status).toBe(200);
+    expect(h.registry).toHaveBeenCalledExactlyOnceWith(gatewayId);
+    expect(r.body).toEqual({ gatewayId, channelId, workspaceId: "alice", project: null, agentId: h.target.agentId,
+      agentMmUserId: h.target.agentMmUserId, peerKind: "group", vmStartedAt: startedAt });
+  });
+
+  it("omits VM timing on a cluster runtime", async () => {
+    const h = setup();
+    h.docs[`glmGateways/${gatewayId}`] = { ...runtime, runtime: "cluster" };
+    const r = await request(h.app).post(endpoint).send({ ...body, vmStartedAt: startedAt });
+    expect(r.status).toBe(200);
+    expect(r.body).not.toHaveProperty("vmStartedAt");
+  });
+
+  it.each([null, { ...vm, status: "SUSPENDED" }, { ...vm, status: null }, { status: "RUNNING" },
+    ...[null, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, String(startedAt)].map(value => ({ ...vm, startedAt: value })),
+  ])("withholds scope until a running VM has a usable start timestamp (case %#)", async observation => {
+    const h = setup();
+    h.docs[`glmGateways/${gatewayId}`] = { ...runtime, vm: observation };
+    const r = await request(h.app).post(endpoint).send({ ...body, vmStartedAt: startedAt });
+    expect(r.status).toBe(503);
+    expect(r.headers["cache-control"]).toBe("no-store");
+    expect(r.body).toEqual({ error: "channel_readiness_unavailable", retryable: true });
+  });
+});
+
 describe("channel readiness authorization deadline", () => {
-  it.each(["authorize", "get", "mattermost"] as const)("bounds a stalled %s dependency and returns a retryable 503", async (dependency) => {
+  it.each(["authorize", "get", "mattermost", "registry"] as const)("bounds a stalled %s dependency and returns a retryable 503", async (dependency) => {
     const h = setup();
     const controller = new AbortController();
     const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(controller.signal);
@@ -94,6 +131,8 @@ describe("channel readiness authorization deadline", () => {
     expect(r.headers["cache-control"]).toBe("no-store");
     expect(r.body).toEqual({ error: "channel_readiness_unavailable", retryable: true });
     if (dependency === "authorize") expect(h.get).not.toHaveBeenCalled();
-    if (dependency !== "mattermost") expect(h.client.getJson).not.toHaveBeenCalled();
+    if (dependency === "authorize" || dependency === "get") expect(h.client.getJson).not.toHaveBeenCalled();
+    if (dependency !== "registry") expect(h.registry).not.toHaveBeenCalled();
+    expect(timeout).toHaveBeenCalledTimes(1);
   });
 });
