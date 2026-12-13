@@ -284,13 +284,20 @@ func (m *MigrationHTTPState) HandleVerify(w http.ResponseWriter, r *http.Request
 		if !ready {
 			status = http.StatusConflict
 		}
-		writeJSON(w, status, map[string]any{
+		report := map[string]any{
 			"migrationId":        env.MigrationID,
 			"slug":               env.Slug,
 			"ready":              ready,
 			"configTransferMode": UserSystemConfigTransfer,
 			"checks":             checks,
-		})
+		}
+		if m.heldFresh(env.Slug) || m.freshProjection(surgeopenclaw.MigrationRequest{MigrationID: env.MigrationID, Slug: env.Slug}, 0) {
+			if e := m.verifyFresh(r.Context(), env, report); e != nil {
+				status = 409
+				report["ready"] = false
+			}
+		}
+		writeJSON(w, status, report)
 		return
 	}
 
@@ -922,6 +929,10 @@ func (m *MigrationHTTPState) HandleResume(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
+	if m.freshProjection(surgeopenclaw.MigrationRequest{MigrationID: env.MigrationID, Slug: env.Slug}, 0) {
+		writeJSON(w, 409, map[string]any{"error": "Fresh Builder requires explicit activation"})
+		return
+	}
 	role, _ := env.Parsed["role"].(string)
 	if m.Lifecycle != nil && m.Lifecycle.Gitea != nil {
 		if _, err := m.Lifecycle.Gitea.EnsureHTTPToken(r.Context(), env.Slug, giteabroker.EnsureTokenOptions{ForceRefresh: true}); err != nil {
@@ -1045,7 +1056,16 @@ func (m *MigrationHTTPState) HandleSurgeProcessControl(op string, w http.Respons
 	var state surgeopenclaw.GateState
 	switch op {
 	case "hold":
-		state, err = m.ProcessGate.Hold(ownPodUID, gateReq)
+		if targetPodUID == ownPodUID && m.heldFresh(slug) {
+			m.freshMu.Lock()
+			defer m.freshMu.Unlock()
+			state, err = m.freshCommand(r.Context(), gateReq, "hold")
+			if err == nil && (state.Role != "target" || state.Mode != "held" || state.Phase != "held") {
+				err = errFresh
+			}
+		} else {
+			state, err = m.ProcessGate.Hold(ownPodUID, gateReq)
+		}
 	case "resume":
 		state, err = m.ProcessGate.ResumeSource(ownPodUID, gateReq)
 	case "unreserve":
