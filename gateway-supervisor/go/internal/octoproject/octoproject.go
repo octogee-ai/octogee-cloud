@@ -938,6 +938,11 @@ func Hydrate(ctx context.Context, client HydrationClient, httpClient *http.Clien
 		return HydrateResult{}, err
 	}
 
+	if input.MarkRestoreReady {
+		if err := markRestored(input); err != nil {
+			return HydrateResult{}, err
+		}
+	}
 	return HydrateResult{
 		Bytes:      totalBytes,
 		Files:      downloadedCount,
@@ -985,14 +990,9 @@ func RunWithIO(ctx context.Context, args []string, opts Options) int {
 			customersDir = defaultCustomersDir
 		}
 		destination := filepath.Join(customersDir, slug, "projects", project)
-		var st syscall.Statfs_t
-		if err := syscall.Statfs(destination, &st); err != nil {
+		maxBytes, err := assetBudget(destination)
+		if err != nil {
 			return err
-		}
-		avail := int64(st.Bavail) * int64(st.Bsize)
-		maxBytes := avail - freeSpaceHeadroomBytes
-		if maxBytes < 0 {
-			maxBytes = 0
 		}
 		client := opts.Client
 		if client == nil {

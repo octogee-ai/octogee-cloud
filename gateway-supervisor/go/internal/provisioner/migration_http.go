@@ -269,8 +269,8 @@ func (m *MigrationHTTPState) HandleVerify(w http.ResponseWriter, r *http.Request
 			"customerDir":              dirExists(filepath.Join(m.OpenClawDir, "customers", env.Slug)),
 			"configuredBuilderOverlay": m.Lifecycle != nil && m.Lifecycle.ConfiguredUserOverlayPresent(env.Slug),
 			"mountMarked":              HasMountedMarker(filepath.Join(m.OpenClawDir, "customers"), env.Slug),
-			"workspaceGit":             hasWorkspaceGitDir(filepath.Join(m.OpenClawDir, "customers"), env.Slug),
-			"gitRemote":                hasWorkspaceGitDir(filepath.Join(m.OpenClawDir, "customers"), env.Slug),
+			"workspaceGit":             m.Lifecycle.hasWorkspaceGitDir(env.Slug),
+			"gitRemote":                m.Lifecycle.hasWorkspaceGitDir(env.Slug),
 		}
 		ready := true
 		for _, v := range checks {

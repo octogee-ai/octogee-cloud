@@ -948,14 +948,14 @@ func (l *LifecycleService) GetMountObservedSlugs() []string {
 	for _, slug := range dirs {
 		if l.Isolated {
 			if l.IsConfiguredUser(slug) && l.ConfiguredUserOverlayPresent(slug) &&
-				HasMountedMarker(l.CustomersDir, slug) && hasWorkspaceGitDir(l.CustomersDir, slug) {
+				HasMountedMarker(l.CustomersDir, slug) && l.hasWorkspaceGitDir(slug) {
 				out = append(out, slug)
 			}
 			continue
 		}
 		if UserDefaultAgentWiredInOpenClawConfig(l.OpenClawConfig, slug) &&
 			HasMountedMarker(l.CustomersDir, slug) &&
-			hasWorkspaceGitDir(l.CustomersDir, slug) {
+			l.hasWorkspaceGitDir(slug) {
 			out = append(out, slug)
 		}
 	}
@@ -977,11 +977,6 @@ func (l *LifecycleService) GetEvictObservedSlugs() []string {
 	}
 	sort.Strings(out)
 	return out
-}
-
-func hasWorkspaceGitDir(customersDir, slug string) bool {
-	info, err := os.Stat(filepath.Join(customersDir, slug, ".git"))
-	return err == nil && info.IsDir()
 }
 
 func (l *LifecycleService) ReadDesiredUsers(ctx context.Context) ([]string, error) {
@@ -1289,7 +1284,7 @@ func (l *LifecycleService) MountOrConvergeUser(ctx context.Context, uid, slug, d
 	}
 
 	if l.Gitea != nil {
-		if _, err := l.Gitea.EnsureHTTPToken(ctx, slug, giteabroker.EnsureTokenOptions{ForceRefresh: true}); err != nil {
+		if _, err := l.Gitea.EnsureHTTPToken(ctx, slug, giteabroker.EnsureTokenOptions{}); err != nil {
 			return fmt.Errorf("[add:%s] git HTTP auth failed: %w", slug, err)
 		}
 	}
@@ -1405,33 +1400,6 @@ func (l *LifecycleService) awaitServiceProvisioning(ctx context.Context, uid, sl
 			return err
 		}
 	}
-}
-
-func (l *LifecycleService) ensureWorkspaceRepo(ctx context.Context, snap *BrokerUserSnapshot) error {
-	customerDir := filepath.Join(l.CustomersDir, snap.Slug)
-	for _, sub := range []string{"projects", "ideas", ".system"} {
-		if err := os.MkdirAll(filepath.Join(customerDir, sub), 0o755); err != nil {
-			return err
-		}
-	}
-	if hasWorkspaceGitDir(l.CustomersDir, snap.Slug) {
-		return nil
-	}
-	if snap.RepoURL != "" {
-		cmd := exec.CommandContext(ctx, "git", "clone", snap.RepoURL, customerDir)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			if _, initErr := os.Stat(filepath.Join(customerDir, ".git")); initErr != nil {
-				return fmt.Errorf("git clone failed for %s: %w (%s)", snap.Slug, err, strings.TrimSpace(string(out)))
-			}
-		}
-	} else {
-		cmd := exec.CommandContext(ctx, "git", "init", customerDir)
-		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("git init failed for %s: %w", snap.Slug, err)
-		}
-	}
-	return nil
 }
 
 func (l *LifecycleService) applyUserMountConfigPatch(ctx context.Context, snap *BrokerUserSnapshot) error {

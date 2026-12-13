@@ -186,6 +186,10 @@ func sanitizedGitEnv(lookup func(string) string, extra map[string]string) []stri
 	return filtered
 }
 
+func GiteaGitEnvironment(lookup func(string) string, token *giteabroker.HTTPToken) []string {
+	return sanitizedGitEnv(lookup, giteaCredentialEnv(token))
+}
+
 func giteaCredentialEnv(token *giteabroker.HTTPToken) map[string]string {
 	if token == nil {
 		return nil
@@ -256,7 +260,7 @@ type GitExecFn func(cwd string, argv []string, keyPath string) (string, bool)
 func runGitExecProcess(cwd string, fullArgv []string, token *giteabroker.HTTPToken, lookup func(string) string) (string, error) {
 	cmd := exec.Command(resolveGitBinary(), fullArgv...)
 	cmd.Dir = cwd
-	cmd.Env = sanitizedGitEnv(lookup, giteaCredentialEnv(token))
+	cmd.Env = GiteaGitEnvironment(lookup, token)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
