@@ -49,6 +49,7 @@
     {
       "name": "mattermost-callback-router",
       "installs": "mattermost-callback-router",
+      "go": true,
       "run": "cd mattermost-callback-router\npnpm run typecheck\npnpm test\n"
     },
     {

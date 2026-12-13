@@ -17,7 +17,6 @@ const SERVICE_DOCKERFILES = [
   "fleet-controller/Dockerfile",
   "gateway-edge/Dockerfile",
   "llm-broker/Dockerfile",
-  "mattermost-callback-router/Dockerfile",
   "npm-cache-proxy/Dockerfile",
   "platform-api/Dockerfile",
   "provisioning-service/Dockerfile",
@@ -27,7 +26,6 @@ const SERVICE_IMAGES = [
   "glm-controller",
   "gateway-edge",
   "llm-broker",
-  "mattermost-callback-router",
   "npm-cache-proxy",
   "octogee-api",
   "provisioning-service",
@@ -35,10 +33,12 @@ const SERVICE_IMAGES = [
 
 const GO_SERVICE_DOCKERFILES = [
   "gateway-router/Dockerfile",
+  "mattermost-callback-router/Dockerfile",
 ] as const;
 
 const GO_SERVICE_IMAGES = [
   "gateway-router",
+  "mattermost-callback-router",
 ] as const;
 
 const SKIP_DIRS = new Set([".git", "node_modules", "dist", "coverage", "vendor"]);

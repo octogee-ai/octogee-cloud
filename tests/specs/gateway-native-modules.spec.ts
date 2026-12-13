@@ -15,7 +15,6 @@ const serviceImagesWithIgnoredScripts = [
   "fleet-controller/Dockerfile",
   "llm-broker/Dockerfile",
   "provisioning-service/Dockerfile",
-  "mattermost-callback-router/Dockerfile",
   "npm-cache-proxy/Dockerfile",
   "platform-api/Dockerfile",
 ];
