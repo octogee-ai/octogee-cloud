@@ -64,6 +64,15 @@ func ResolveOpenClawGatewayURL(getenv func(string) string) string {
 }
 
 func InvokeLocalOpenClaw(ctx context.Context, gatewayID string, getenv func(string) string, dialContext func(ctx context.Context, network, addr string) (net.Conn, error), timeout time.Duration, method string, params map[string]any) (json.RawMessage, error) {
+	rpc, err := OpenLocalRPC(ctx, gatewayID, getenv, dialContext, timeout)
+	if err != nil {
+		return nil, err
+	}
+	defer rpc.Close()
+	return rpc.Call(ctx, method, params)
+}
+
+func OpenLocalRPC(ctx context.Context, gatewayID string, getenv func(string) string, dialContext func(ctx context.Context, network, addr string) (net.Conn, error), timeout time.Duration) (*MultiplexClient, error) {
 	if !auth.IsValidGatewayID(gatewayID) {
 		return nil, errors.New("GATEWAY_ID is required")
 	}
@@ -89,12 +98,7 @@ func InvokeLocalOpenClaw(ctx context.Context, gatewayID string, getenv func(stri
 	if err != nil {
 		return nil, err
 	}
-	rpc := AttachUpstreamRPCClient(conn, timeout)
-	defer func() {
-		rpc.Close()
-		_ = conn.Close()
-	}()
-	return rpc.Call(ctx, method, params, timeout)
+	return AttachUpstreamRPCClient(conn, timeout), nil
 }
 
 type NativeUserSocket struct {

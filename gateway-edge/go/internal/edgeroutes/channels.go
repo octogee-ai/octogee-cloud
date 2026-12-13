@@ -21,6 +21,7 @@ var reasoningEffortRe = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
 var channelSessionRouteRe = regexp.MustCompile(`^agent:([^:]+):mattermost:(group|channel):([a-z0-9]{26})$`)
 
 type ChannelReadinessScope struct {
+	VMStartedAt   int64  `json:"vmStartedAt,omitempty"`
 	GatewayID     string `json:"gatewayId"`
 	ChannelID     string `json:"channelId"`
 	WorkspaceID   string `json:"workspaceId"`
@@ -52,7 +53,27 @@ type ChannelAgentReadinessConfig struct {
 	TokenPath      string
 }
 
+func unixMillis(value any) int64 {
+	var n float64
+	switch t := value.(type) {
+	case json.Number:
+		n, _ = t.Float64()
+	case float64:
+		n = t
+	case int64:
+		n = float64(t)
+	case int:
+		n = float64(t)
+	}
+	if n <= 0 || n > 9007199254740991 || n != float64(int64(n)) {
+		return 0
+	}
+	return int64(n)
+}
 func ChannelAgentReady(scope ChannelReadinessScope, snap ReadinessSnapshot) bool {
+	return channelAgentReadyAt(scope, snap, time.Now().UnixMilli())
+}
+func channelAgentReadyAt(scope ChannelReadinessScope, snap ReadinessSnapshot, now int64) bool {
 	state, ok := toMap(snap.Config)
 	if !ok {
 		return false
@@ -147,10 +168,16 @@ func ChannelAgentReady(scope ChannelReadinessScope, snap ReadinessSnapshot) bool
 		if !ok {
 			continue
 		}
+		if acc["ingressUnavailable"] == true {
+			continue
+		}
+		if scope.VMStartedAt > 0 && now-scope.VMStartedAt < 45000 && unixMillis(acc["lastConnectedAt"]) < scope.VMStartedAt {
+			continue
+		}
 		running, _ := acc["running"].(bool)
 		connected, _ := acc["connected"].(bool)
 		lifecycle, hasLC := acc["lifecycle"]
-		if acc["accountId"] == accountID && running && connected && (!hasLC || lifecycle == nil || lifecycle == "ready") {
+		if acc["accountId"] == accountID && running && connected && (!hasLC || lifecycle == "ready") {
 			return true
 		}
 	}
@@ -250,6 +277,11 @@ func NewChannelAgentReadinessHandler(cfg ChannelAgentReadinessConfig) http.Handl
 			if err := json.NewDecoder(io.LimitReader(resp.Body, 128*1024)).Decode(&raw); err != nil {
 				return ChannelReadinessAuthOutcome{}, errors.New("channel readiness authorization broker returned malformed metadata")
 			}
+			start, provided := raw["vmStartedAt"]
+			startedAt := unixMillis(start)
+			if provided && startedAt == 0 {
+				return ChannelReadinessAuthOutcome{}, errors.New("invalid VM start time")
+			}
 			wsID, _ := raw["workspaceId"].(string)
 			peerKind, _ := raw["peerKind"].(string)
 			agentID, _ := raw["agentId"].(string)
@@ -270,6 +302,7 @@ func NewChannelAgentReadinessHandler(cfg ChannelAgentReadinessConfig) http.Handl
 			return ChannelReadinessAuthOutcome{
 				Kind: "authorized",
 				Authorization: &ChannelReadinessScope{
+					VMStartedAt:   startedAt,
 					GatewayID:     gatewayID,
 					ChannelID:     channelID,
 					WorkspaceID:   wsID,
@@ -288,8 +321,13 @@ func NewChannelAgentReadinessHandler(cfg ChannelAgentReadinessConfig) http.Handl
 			gwID := strings.TrimSpace(getenv("GATEWAY_ID"))
 			ctxT, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
+			rpc, err := openclawrpc.OpenLocalRPC(ctxT, gwID, getenv, nil, 5*time.Second)
+			if err != nil {
+				return false, err
+			}
+			defer rpc.Close()
 			call := func(method string, params map[string]any) (any, error) {
-				raw, err := openclawrpc.InvokeLocalOpenClaw(ctxT, gwID, getenv, nil, 5*time.Second, method, params)
+				raw, err := rpc.Call(ctxT, method, params)
 				if err != nil {
 					return nil, err
 				}

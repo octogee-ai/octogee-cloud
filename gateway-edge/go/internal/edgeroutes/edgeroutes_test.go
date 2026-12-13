@@ -417,7 +417,7 @@ func (g *stubByosubGW) Submit(context.Context, string, string, string, string) (
 	return map[string]any{"state": "complete"}, nil
 }
 
-func TestChannelsReadinessRunControlAndModel(t *testing.T) {
+func TestChannelReadinessAfterResume(t *testing.T) {
 	chID := "abcdefghijklmnopqrstuvwxyz"
 	scope := ChannelReadinessScope{
 		GatewayID:     "gw-alice",
@@ -467,6 +467,28 @@ func TestChannelsReadinessRunControlAndModel(t *testing.T) {
 		t.Fatal("expected channel agent ready")
 	}
 
+	account := snap.Channels.(map[string]any)["channelAccounts"].(map[string]any)["mattermost"].([]any)[0].(map[string]any)
+	account["ingressUnavailable"] = true
+	if ChannelAgentReady(scope, snap) {
+		t.Fatal("unavailable connector reported ready")
+	}
+	delete(account, "ingressUnavailable")
+	scope.VMStartedAt = 120000
+	for _, tt := range []struct {
+		connected any
+		now       int64
+		want      bool
+	}{
+		{nil, 120001, false}, {json.Number("119999"), 164999, false}, {json.Number("120000"), 120001, true}, {120000.5, 120001, false}, {json.Number("119999"), 165000, true},
+	} {
+		account["lastConnectedAt"] = tt.connected
+		if got := channelAgentReadyAt(scope, snap, tt.now); got != tt.want {
+			t.Errorf("connected=%v now=%d ready=%t", tt.connected, tt.now, got)
+		}
+	}
+}
+func TestChannelsRunControlAndModel(t *testing.T) {
+	chID := "abcdefghijklmnopqrstuvwxyz"
 	cmHandler := NewChatModelHandler(ChatModelConfig{
 		LocalGatewayID: func() string { return "gw-alice" },
 		AuthMW:         func(next http.Handler) http.Handler { return withAuthUID("uid-1", next) },
