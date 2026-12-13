@@ -43,6 +43,7 @@
     {
       "name": "gateway-router",
       "installs": "gateway-router",
+      "go": true,
       "run": "cd gateway-router\npnpm run typecheck\npnpm test\n"
     },
     {
