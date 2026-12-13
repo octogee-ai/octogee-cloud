@@ -125,7 +125,7 @@ func writeServerWSFrame(w io.Writer, opcode byte, payload []byte) error {
 	return nil
 }
 
-func serveMockGatewayWS(conn net.Conn, onReq func(method string, params map[string]any) (bool, any, string)) {
+func serveMockGatewayWS(conn net.Conn, protocol int, onReq func(method string, params map[string]any) (bool, any, string)) {
 	defer func() { _ = conn.Close() }()
 	br := bufio.NewReader(conn)
 	httpReq, err := http.ReadRequest(br)
@@ -158,8 +158,10 @@ func serveMockGatewayWS(conn net.Conn, onReq func(method string, params map[stri
 		var resPayload any
 		var errMsg string
 		if frame.Method == "connect" {
-			ok = true
-			resPayload = map[string]any{"protocol": 3}
+			pm, _ := frame.Params.(map[string]any)
+			ok = pm["minProtocol"] == float64(4) && pm["maxProtocol"] == float64(4)
+			errMsg = "protocol mismatch"
+			resPayload = map[string]any{"type": "hello-ok", "protocol": protocol}
 		} else {
 			pm, _ := frame.Params.(map[string]any)
 			ok, resPayload, errMsg = onReq(frame.Method, pm)
@@ -174,6 +176,27 @@ func serveMockGatewayWS(conn net.Conn, onReq func(method string, params map[stri
 		writeMu.Lock()
 		_ = writeServerWSFrame(conn, 0x1, raw)
 		writeMu.Unlock()
+	}
+}
+
+func TestGatewayRPCRefusesWrongProtocol(t *testing.T) {
+	id, err := LoadOrCreateDeviceIdentity(filepath.Join(t.TempDir(), "device.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rpc := NewGatewayRPCClient(GatewayRPCOptions{
+		URL: "ws://pipe.local:18789", Identity: &id,
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			client, server := net.Pipe()
+			go serveMockGatewayWS(server, 3, func(string, map[string]any) (bool, any, string) {
+				return true, map[string]any{"config": map[string]any{}, "hash": "h1"}, ""
+			})
+			return client, nil
+		},
+	})
+	defer func() { _ = rpc.Close() }()
+	if _, err = rpc.ConfigGet(t.Context()); err == nil || !strings.Contains(err.Error(), "unexpected gateway protocol") {
+		t.Fatalf("expected incompatible server hello, got %v", err)
 	}
 }
 
@@ -196,7 +219,7 @@ func TestGatewayRPCWithNetPipeAndAutomation(t *testing.T) {
 		Identity: &id,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			c1, c2 := net.Pipe()
-			go serveMockGatewayWS(c2, func(method string, params map[string]any) (bool, any, string) {
+			go serveMockGatewayWS(c2, 4, func(method string, params map[string]any) (bool, any, string) {
 				mu.Lock()
 				calls = append(calls, method)
 				mu.Unlock()
