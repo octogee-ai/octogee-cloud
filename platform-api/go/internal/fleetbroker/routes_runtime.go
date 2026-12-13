@@ -1,8 +1,6 @@
 package fleetbroker
 
 import (
-	"crypto/md5"
-	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"regexp"
@@ -70,10 +68,10 @@ func registerRuntimeAndAnchorRoutes(mux *http.ServeMux, deps FleetDeps) {
 		handleComputerEgress(w, r, deps)
 	})
 	mux.HandleFunc("POST /agent-anchors/report", func(w http.ResponseWriter, r *http.Request) {
-		handleAgentAnchorsReport(w, r, deps)
+		handleAgentAnchors(w, r, deps, true)
 	})
 	mux.HandleFunc("POST /agent-anchors/read", func(w http.ResponseWriter, r *http.Request) {
-		handleAgentAnchorsRead(w, r, deps)
+		handleAgentAnchors(w, r, deps, false)
 	})
 	mux.HandleFunc("POST /agent/chat-search", func(w http.ResponseWriter, r *http.Request) {
 		handleAgentToolChatSearch(w, r, deps)
@@ -363,86 +361,6 @@ func handleComputerEgress(w http.ResponseWriter, r *http.Request, deps FleetDeps
 		return
 	}
 	server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func handleAgentAnchorsReport(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
-	body, err := server.ReadJSONMap(r)
-	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	bound, ok := boundGatewayFromReq(w, r, body)
-	if !ok {
-		return
-	}
-	slug := stringField(body, "slug")
-	anchors, _ := body["anchors"].(map[string]any)
-	if !isValidSlug(slug) || anchors == nil {
-		server.WriteError(w, http.StatusBadRequest, "valid slug and anchors required")
-		return
-	}
-	user, err := deps.Store.FindUserBySlug(r.Context(), slug)
-	if err != nil || user == nil || user.Gateway == nil || user.Gateway.GatewayID != bound.GatewayID {
-		server.WriteError(w, http.StatusForbidden, "forbidden")
-		return
-	}
-	if deps.Blobs == nil {
-		server.WriteError(w, http.StatusServiceUnavailable, "blob_store_unavailable")
-		return
-	}
-	raw, _ := json.Marshal(anchors)
-	key := "customers/" + slug + "/agent-anchors/" + bound.GatewayID + ".json"
-	if err := deps.Blobs.Save(r.Context(), key, raw, "application/json", ""); err != nil {
-		server.WriteError(w, http.StatusServiceUnavailable, "anchors_save_failed")
-		return
-	}
-	sum := md5.Sum(raw)
-	server.WriteJSON(w, http.StatusOK, map[string]any{
-		"ok":      true,
-		"md5Hash": base64.StdEncoding.EncodeToString(sum[:]),
-	})
-}
-
-func handleAgentAnchorsRead(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
-	body, err := server.ReadJSONMap(r)
-	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	bound, ok := boundGatewayFromReq(w, r, body)
-	if !ok {
-		return
-	}
-	slug := stringField(body, "slug")
-	if !isValidSlug(slug) {
-		server.WriteError(w, http.StatusBadRequest, "valid slug required")
-		return
-	}
-	user, err := deps.Store.FindUserBySlug(r.Context(), slug)
-	if err != nil || user == nil || user.Gateway == nil || user.Gateway.GatewayID != bound.GatewayID {
-		server.WriteError(w, http.StatusForbidden, "forbidden")
-		return
-	}
-	if deps.Blobs == nil {
-		server.WriteError(w, http.StatusServiceUnavailable, "blob_store_unavailable")
-		return
-	}
-	key := "customers/" + slug + "/agent-anchors/" + bound.GatewayID + ".json"
-	obj, err := deps.Blobs.Download(r.Context(), key)
-	if err != nil {
-		server.WriteError(w, http.StatusServiceUnavailable, "anchors_read_failed")
-		return
-	}
-	if obj == nil {
-		server.WriteError(w, http.StatusNotFound, "not_found")
-		return
-	}
-	var anchors map[string]any
-	if err := json.Unmarshal(obj.Bytes, &anchors); err != nil {
-		server.WriteError(w, http.StatusInternalServerError, "anchors_corrupt")
-		return
-	}
-	server.WriteJSON(w, http.StatusOK, map[string]any{"anchors": anchors})
 }
 
 func authorizeAgentToolCaller(w http.ResponseWriter, r *http.Request, deps FleetDeps, body map[string]any) (string, string, bool) {

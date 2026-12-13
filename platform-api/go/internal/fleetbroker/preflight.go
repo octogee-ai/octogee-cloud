@@ -182,23 +182,9 @@ func (s preflightScope) authorize(ctx context.Context, db FleetBrokerStore) ([]s
 		if err != nil || !granted {
 			return err
 		}
-		projects, err := tx.ListWorkspaceProjects(ctx, s.slug)
-		if err != nil {
-			return err
-		}
-		creds, err := tx.ProjectAgents(ctx, s.uid)
-		if err != nil {
-			return err
-		}
-		agents, _ := snapshotAgents(projects, creds, s.uid)
-		ids = []string{"octogee-" + s.slug + "-coach"}
-		for _, a := range agents {
-			pid := stringField(a, "projectId")
-			if a["enabled"] == true && a["status"] != "error" && stringField(a, "token") != "" && validProjectRe.MatchString(pid) {
-				ids = append(ids, "octogee-"+s.slug+"-proj-"+pid+"-coach")
-			}
-		}
-		return nil
+		ids, err = configuredRoster(ctx, tx, s.uid, s.slug)
+		return err
+
 	})
 	return ids, err
 }

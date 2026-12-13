@@ -147,6 +147,7 @@ func TestPostgresProductBroker(t *testing.T) {
 	t.Run("activity-ledger", func(t *testing.T) { exerciseActivityLedger(t, db) })
 	t.Run("activity-access", func(t *testing.T) { exerciseActivityAccess(t, db) })
 	t.Run("workspace-sessions", func(t *testing.T) { exerciseWorkspaceSessions(t, db) })
+	t.Run("agent-anchors", func(t *testing.T) { exerciseAgentAnchors(t, db) })
 	t.Run("self-deletion", func(t *testing.T) { exerciseSelfDeletion(t, db) })
 
 }
@@ -393,4 +394,43 @@ type guestCheckpointStore struct{ fleetbroker.VmHomeStore }
 func (guestCheckpointStore) Commit(_ context.Context, _, _ string, cp fleetbroker.VmHomeCheckpoint) (fleetbroker.VmHomeCheckpoint, error) {
 	cp.Generation = "1001"
 	return cp, nil
+}
+
+func exerciseAgentAnchors(t *testing.T, db *platformstate.Store) {
+	if err := db.FleetRegistry.Patch(t.Context(), "gw1", map[string]any{"vm": map[string]any{"status": "RUNNING", "instanceId": "123"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	h := fleetbroker.NewHandler(fleetbroker.FleetDeps{Store: &fleetbroker.PlatformStateFleetStore{Store: db}})
+	b := middleware.BoundTenant{Kind: "gateway", GatewayID: "gw1", OwnerUID: "u1", PodName: "octogee-gateway-gw1-vm-123", PodUID: "123"}
+	call := func(path, payload string, status int) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/agent-anchors/"+path, strings.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req.WithContext(middleware.WithBoundTenant(req.Context(), b)))
+		if w.Code != status {
+			t.Fatalf("anchor %s %d %s", path, w.Code, w.Body.String())
+		}
+		return w.Body.String()
+	}
+	const base = `{"revisionId":"gw1","slug":"alice"`
+	const report = base + `,"anchors":[{"agentId":"octogee-alice-coach","schema":"store_a","storeId":"11111111-aaaa-bbbb-cccc-dddddddddddd"}],"state":{"schema":"state_a","storeId":"22222222-aaaa-bbbb-cccc-dddddddddddd"},"auxiliary":[{"family":"logbook","schema":"log_a","storeId":"33333333-aaaa-bbbb-cccc-dddddddddddd"}],"configuredAgentIds":["octogee-alice-coach"]}`
+	call("report", report, 204)
+	call("report", report, 204)
+	call("report", strings.Replace(report, "store_a", "store_b", 1), 409)
+	raw := call("read", base+"}", 200)
+	for _, fragment := range []string{"store_a", "state_a", "log_a", "logbook"} {
+		if !strings.Contains(raw, fragment) {
+			t.Fatal(raw)
+		}
+	}
+	rows, err := db.AgentStores.List(t.Context(), "u1")
+	if err != nil || len(rows) != 3 {
+		t.Fatalf("missing records %d %v", len(rows), err)
+	}
+	for _, row := range rows {
+		if row.AssignmentEpoch == nil || *row.AssignmentEpoch != 1 || row.GatewayID == nil || *row.GatewayID != "gw1" || row.Generation != nil {
+			t.Fatal(row)
+		}
+	}
 }
