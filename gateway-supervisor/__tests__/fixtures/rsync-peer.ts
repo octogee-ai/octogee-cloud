@@ -11,6 +11,25 @@ import { startRsyncTransport, stopRsyncDaemon, writeRsyncDaemonConfig } from "..
 async function run() {
   const [, , operation, tmpDir, root, port] = process.argv;
   const host = "127.0.0.1";
+  if (operation === "export-anchor") {
+    const { exportAgentStoreSnapshots } = await import("../../lib/agent-store-snapshot.js");
+    const id = "octogee-alice-coach";
+    await exportAgentStoreSnapshots({
+      sources: [{ cwd: root, path: "agents/" + id }], exportRoot: tmpDir,
+      detachAgents: async (ids) => {
+        if (ids.length !== 1 || ids[0] !== id) throw new Error("unexpected fixture roster");
+      },
+    });
+    return;
+  }
+  if (operation === "prepare-anchor") {
+    const { prepareAgentStoreSnapshots } = await import("../../lib/agent-store-snapshot.js");
+    const result = await prepareAgentStoreSnapshots({ stageDir: tmpDir, importDir: root, migrationId: "mig-test" });
+    if (result.stores.length !== 1 || result.stores[0].agentId !== "octogee-alice-coach") {
+      throw new Error("unexpected received fixture roster");
+    }
+    return;
+  }
   if (operation === "send") {
     const passwordFile = path.join(tmpDir, "fixture.pass");
     await writeFile(passwordFile, "fixture\n", { mode: 0o600 });
