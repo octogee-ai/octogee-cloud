@@ -11,7 +11,9 @@ import (
 )
 
 func (d *deploymentReconciler) trackRebuildStall(ctx context.Context, op platformstate.OperationRecord, cause error) error {
-	if op.Status != "running" || op.Output["rebuildVersion"] != "1" || op.Output["phase"] != "holding" || op.Input["sourceInstanceId"] == nil || op.SourceRuntimeRecovery["parkedRollback"] != nil || op.RestoreAttempt["freshRuntimeStoreReceipt"] != nil || op.RestoreAttempt["phase"] != "dispatched" || op.CutoverCommittedAt != nil || op.CancellationRequestedAt != nil || value(op.Origin) != "operator" {
+	native := op.Output["rebuildVersion"] == "1" && op.Input["sourceInstanceId"] != nil && value(op.Origin) == "operator"
+	shared := op.Output["sharedRebuildVersion"] == "1" && op.Input["plannedSharedRestore"] != nil && value(op.Origin) == "automatic" && op.SourceRuntimeRecovery["sharedSourceExclusionConfirmed"] != nil
+	if !native && !shared || op.Status != "running" || op.Output["phase"] != "holding" || op.SourceRuntimeRecovery["parkedRollback"] != nil || op.RestoreAttempt["freshRuntimeStoreReceipt"] != nil || op.RestoreAttempt["phase"] != "dispatched" || op.CutoverCommittedAt != nil || op.CancellationRequestedAt != nil {
 		return nil
 	}
 	now := d.now().UnixMilli()
@@ -55,22 +57,33 @@ func (d *deploymentReconciler) resumeRebuild(ctx context.Context, op platformsta
 		if err != nil {
 			return err
 		}
-		if current == nil || current.Revision != op.Revision || op.StartedAt != nil || op.StallPark["resumedAt"] == nil || op.Output["phase"] != "holding" || op.Output["rebuildVersion"] != "1" || op.CutoverCommittedAt != nil || op.RestoreAttempt["phase"] != "dispatched" || op.RestoreAttempt["freshRuntimeStoreReceipt"] != nil || op.CancellationRequestedAt != nil {
+		shared := op.Output["sharedRebuildVersion"] == "1" && value(op.Origin) == "automatic"
+		retargeted := shared && op.Output["phase"] == "saved" && op.RestoreAttempt == nil && validRetarget(op)
+		if current == nil || current.Revision != op.Revision || op.Status != "pending" || op.StartedAt != nil || op.StallPark["resumedAt"] == nil || !shared && op.Output["rebuildVersion"] != "1" || op.CutoverCommittedAt != nil || !retargeted && (op.Output["phase"] != "holding" || op.RestoreAttempt["phase"] != "dispatched") || op.RestoreAttempt["freshRuntimeStoreReceipt"] != nil || op.CancellationRequestedAt != nil {
 			return errRebuildOwner
 		}
 		u, err := tx.Users.Get(ctx, textField(op.Input, "uid"))
 		if err != nil {
 			return err
 		}
-		if u == nil || u.Fences.Migration["operationId"] != op.ID || !sameDispatch(op.RestoreAttempt, u.Fences.RestoreFence) {
+		if u == nil || u.Fences.Migration["operationId"] != op.ID || retargeted && u.Fences.RestoreFence != nil || !retargeted && !sameDispatch(op.RestoreAttempt, u.Fences.RestoreFence) {
 			return errRebuildOwner
 		}
 		now := d.now().UnixMilli()
+		version := "rebuildVersion"
+		if shared {
+			version = "sharedRebuildVersion"
+		}
+		patch := map[string]any{"status": "running", "startedAt": now, "lastResumedAt": now, "lastProgressAt": now, "nextAttemptAt": platformstate.Clear, "output": map[string]any{"phase": op.Output["phase"], version: "1"}}
+		if retargeted {
+			return tx.Journal.PatchOperation(ctx, op.ID, patch, opFence(op))
+		}
 		attempt := maps.Clone(op.RestoreAttempt)
 		attempt["claimStartedAt"] = now
 		if err := tx.Users.SetFence(ctx, u.UID, "restoreFence", attempt, u.Fences.RestoreFence); err != nil {
 			return err
 		}
-		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "running", "startedAt": now, "lastResumedAt": now, "lastProgressAt": now, "nextAttemptAt": platformstate.Clear, "restoreAttempt": attempt, "output": map[string]any{"phase": "holding", "rebuildVersion": "1"}}, opFence(op))
+		patch["restoreAttempt"] = attempt
+		return tx.Journal.PatchOperation(ctx, op.ID, patch, opFence(op))
 	})
 }

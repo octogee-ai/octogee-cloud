@@ -167,7 +167,10 @@ func (r *rebuildRun) loadAutomatic(ctx context.Context, tx *platformstate.Store,
 		return errRebuildOwner
 	}
 	r.approval = map[string]any{"configRevision": saved["expectedSystemConfigCommit"], "configOmissions": preflight["skippedSettings"]}
-	if !slices.Contains([]string{"saved", "prepared"}, r.phase) {
+	if r.phase == "prepared" && saved["sharedSourceExclusionStarted"] != nil || r.phase == "saved" && saved["sharedSourceExclusionStarted"] != nil && !validRetarget(*op) {
+		return errRebuildOwner
+	}
+	if !slices.Contains([]string{"saved", "prepared"}, r.phase) || saved["sharedSourceExclusionConfirmed"] != nil {
 		exclusion := nestedMap(saved, "sharedSourceExclusionStarted")
 		if exclusion["podUid"] != r.sourcePodUID || r.phase != "excluding" && !reflect.DeepEqual(exclusion, saved["sharedSourceExclusionConfirmed"]) {
 			return errRebuildOwner
@@ -224,7 +227,11 @@ func (r *rebuildRun) automaticPreflight(ctx context.Context) error {
 		}
 		next := maps.Clone(saved)
 		next["targetPreflight"] = map[string]any{"configRevision": report["configRevision"], "targetPodUid": r.targetPod.UID, "skippedSettings": omissions}
-		return r.patch(ctx, tx, "prepared", map[string]any{"sourceRuntimeRecovery": next})
+		phase := "prepared"
+		if validRetarget(*r.op) {
+			phase = "excluded"
+		}
+		return r.patch(ctx, tx, phase, map[string]any{"sourceRuntimeRecovery": next})
 	})
 }
 func (r *rebuildRun) automaticExclusion(ctx context.Context) error {
@@ -252,4 +259,13 @@ func (r *rebuildRun) automaticExclusion(ctx context.Context) error {
 		saved[key] = map[string]any{"podUid": r.sourcePodUID, "excludedAgentIds": roster}
 		return r.patch(ctx, tx, phase, map[string]any{"sourceRuntimeRecovery": saved})
 	})
+}
+
+func validRetarget(op platformstate.OperationRecord) bool {
+	prior := nestedMap(op.Input, "retargetedFrom")
+	old := textField(prior, "toGatewayId")
+	saved := op.SourceRuntimeRecovery
+	started := nestedMap(saved, "sharedSourceExclusionStarted")
+	ids, _ := started["excludedAgentIds"].([]any)
+	return old != "" && old != op.Input["fromGatewayId"] && old != op.Input["toGatewayId"] && textField(prior, "auditId") != "" && prior["auditId"] == op.StallPark["resumeAuditId"] && number(prior["at"]) > 0 && prior["at"] == op.StallPark["resumedAt"] && op.RestoreAttempt == nil && op.CutoverCommittedAt == nil && saved["kind"] == "durable-rebuild" && saved["sharedSourceRollback"] == nil && len(ids) > 0 && started["podUid"] == op.Input["sourcePodUid"] && reflect.DeepEqual(started, saved["sharedSourceExclusionConfirmed"])
 }
