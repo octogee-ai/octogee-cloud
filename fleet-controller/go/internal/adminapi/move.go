@@ -96,8 +96,20 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 	if err := p.eligible(u); err != nil {
 		return "", err
 	}
-	if u.Gateway == nil || u.Gateway.GatewayID != m.From || u.OpenClaw.Status != "complete" || u.Fences.PendingNativeSchedulerRetirement != nil || source.LiveRelease == nil || *source.LiveRelease != source.DesiredRelease || target.LiveRelease == nil || *target.LiveRelease != target.DesiredRelease || target.DesiredStatus != "running" {
+	if u.Gateway == nil || u.Gateway.GatewayID != m.From || u.OpenClaw.Status != "complete" || source.LiveRelease == nil || *source.LiveRelease != source.DesiredRelease || target.LiveRelease == nil || *target.LiveRelease != target.DesiredRelease || target.DesiredStatus != "running" {
 		return refuse("migration endpoints not settled")
+	}
+	if u.Fences.PendingNativeSchedulerRetirement != nil {
+		if m.Source != placementSource || source.GatewayClass != "shared" || target.GatewayClass != "shared" {
+			return refuse("scheduler retirement pending")
+		}
+		confirmed, err := ConfirmedSchedulerRetirement(ctx, tx, *u)
+		if err != nil {
+			return "", err
+		}
+		if !confirmed {
+			return refuse("scheduler retirement unconfirmed")
+		}
 	}
 	rows, err := tx.Gateways.ListAssignmentsForUID(ctx, m.UID)
 	if err != nil {

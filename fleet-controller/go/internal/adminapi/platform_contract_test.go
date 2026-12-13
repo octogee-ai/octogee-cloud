@@ -36,6 +36,7 @@ func TestPostgresPlatformAdminContract(t *testing.T) {
 	check(db.Users.Admit(ctx, "u1", platformstate.AdmitUserInput{Slug: "alice", CreatedAt: int64(1000), ProvisioningStartedAt: int64(1000)}))
 	check(db.UserAccounts.Create(ctx, platformstate.UserAccountRecord{UID: "u1", Name: "alice", Email: "alice@example.test", CreatedAt: 1000}))
 	check(db.Users.Patch(ctx, "u1", map[string]any{"role": "admin"}, nil))
+	t.Run("scheduler-retirement", func(t *testing.T) { testSchedulerRetirement(t, db) })
 	prepares := 0
 	srv := NewServer(ServerDeps{
 		Store: db, GatewayServiceAccount: "test-sa", PlatformArtifact: map[string]any{"imageTag": "v1"},
