@@ -22,6 +22,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/connectors"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/publicroutes"
@@ -114,22 +115,8 @@ func (p *PlatformStateProjectsStore) ReadConnectorAccessToken(ctx context.Contex
 	if p.TokenReader != nil {
 		return p.TokenReader(ctx, uid, connectorID)
 	}
-	sec, err := p.Store.Secrets.Get(ctx, uid, "connector-"+connectorID)
-	if err != nil || sec == nil {
-		return "", err
-	}
-	if sec.EncryptedAccessToken != nil && *sec.EncryptedAccessToken != "" && p.Encryptor != nil {
-		aad, aerr := secretstore.SecretEncryptionContext("user_secrets", uid, connectorID)
-		if aerr != nil {
-			return "", aerr
-		}
-		plain, derr := p.Encryptor.Decrypt(ctx, *sec.EncryptedAccessToken, aad)
-		if derr != nil {
-			return "", derr
-		}
-		return plain, nil
-	}
-	return sec.PersonalToken, nil
+	reader := connectors.Reader{Store: p.Store.Secrets, Encryptor: p.Encryptor}
+	return reader.ReadAccessToken(ctx, uid, connectorID)
 }
 
 func (p *PlatformStateProjectsStore) CreatePrivateChannel(ctx context.Context, teamID, channelName, displayName string) (string, error) {

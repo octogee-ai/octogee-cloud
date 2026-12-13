@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/connectors"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/projects"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
 
@@ -152,6 +154,53 @@ func connectorInput(b map[string]any, uid, id string, now int64) map[string]any 
 	return map[string]any{"uid": uid, "connectorId": id, "status": status, "accountLabel": b["accountLabel"], "scopes": scopes, "detail": agentObject(b["detail"]), "captureMethod": b["captureMethod"], "error": b["error"], "connectedAt": connected, "verifiedAt": verified, "updatedAt": now}
 }
 func registerProductConnectors(mux *http.ServeMux, d PlatformStateAPIDeps) {
+	mux.HandleFunc("POST /users/{uid}/connectors/{connectorId}/fresh-token", func(w http.ResponseWriter, r *http.Request) {
+		uid, id := r.PathValue("uid"), r.PathValue("connectorId")
+		if !connectors.Implemented(id) {
+			server.WriteError(w, 404, "unknown_connector")
+			return
+		}
+		if d.ReadFreshToken == nil {
+			server.WriteError(w, 503, "connector_refresh_unavailable")
+			return
+		}
+		value, reason, err := d.ReadFreshToken(r.Context(), uid, id)
+		if err != nil {
+			server.WriteError(w, 502, "connector_refresh_failed")
+			return
+		}
+		if value == "" {
+			if reason == "reauth_required" {
+				server.WriteError(w, 409, reason)
+			} else {
+				server.WriteError(w, 404, "not_connected")
+			}
+			return
+		}
+		rows, err := d.Store.ListUserConnectors(r.Context(), uid, id)
+		if err != nil {
+			server.WriteError(w, 503, "store_unavailable")
+			return
+		}
+		secret, err := d.Store.GetUserSecret(r.Context(), uid, id)
+		if err != nil {
+			server.WriteError(w, 503, "store_unavailable")
+			return
+		}
+		var scopes any = []string{}
+		if len(rows) > 0 && rows[0]["scopes"] != nil {
+			scopes = rows[0]["scopes"]
+		}
+		var expiresAt any
+		if secret != nil && secret.Kind == "connector" {
+			switch v := secret.Detail["expiresAt"].(type) {
+			case int64, float64, int, json.Number:
+				expiresAt = v
+			}
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		server.WriteJSON(w, 200, map[string]any{"accessToken": value, "expiresAt": expiresAt, "scopes": scopes})
+	})
 	mux.HandleFunc("PUT /users/{uid}/secrets/{secretId}", func(w http.ResponseWriter, r *http.Request) {
 		b, err := server.ReadJSONMap(r)
 		s, ok := parseSecret(b, r.PathValue("secretId"), d.millis())
@@ -279,4 +328,50 @@ func registerProductConnectors(mux *http.ServeMux, d PlatformStateAPIDeps) {
 			server.WriteJSON(w, 200, flow)
 		})
 	}
+}
+
+func writeGithubRepos(w http.ResponseWriter, r *http.Request, d PlatformStateAPIDeps, uid string) {
+	user, err := d.Store.GetUser(r.Context(), uid)
+	if err != nil {
+		server.WriteError(w, 503, "store_unavailable")
+		return
+	}
+	if user == nil || user.Slug == nil || !platformstate.ValidUsername(*user.Slug) || user.AccountLifecycle != nil && user.AccountLifecycle.Status != "active" {
+		server.WriteError(w, 404, "not_found")
+		return
+	}
+	if d.ReadFreshToken == nil {
+		server.WriteError(w, 503, "github_unavailable")
+		return
+	}
+	value, reason, err := d.ReadFreshToken(r.Context(), uid, "github")
+	if err != nil {
+		server.WriteError(w, 502, "github_list_failed")
+		return
+	}
+	if value == "" {
+		if reason == "reauth_required" {
+			server.WriteError(w, 422, "github_reauth_required")
+		} else {
+			server.WriteError(w, 422, "github_not_connected")
+		}
+		return
+	}
+	gh := d.Github
+	if gh == nil {
+		gh = projects.NewGithubClient(nil)
+	}
+	repos, truncated, err := gh.ListRepos(r.Context(), value)
+	if err != nil {
+		server.WriteError(w, 502, "github_list_failed")
+		return
+	}
+	summaries := make([]map[string]any, 0, len(repos))
+	for _, row := range repos {
+		summaries = append(summaries, map[string]any{
+			"owner": agentObject(row["owner"])["login"], "repo": row["name"], "fullName": row["full_name"], "private": row["private"], "description": row["description"], "updatedAt": row["updated_at"], "defaultBranch": row["default_branch"], "sizeKiB": row["size"],
+		})
+	}
+	w.Header().Set("Cache-Control", "private, no-store")
+	server.WriteJSON(w, 200, map[string]any{"repos": summaries, "truncated": truncated})
 }

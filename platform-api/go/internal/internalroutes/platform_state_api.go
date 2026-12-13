@@ -138,21 +138,7 @@ func registerPlatformUserRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
 			}
 			writeConnectors(w, r, deps, uid, id)
 		case len(parts) == 2 && parts[1] == "github-repos":
-			if deps.External == nil {
-				server.WriteError(w, http.StatusServiceUnavailable, "github_unavailable")
-				return
-			}
-			tok, err := deps.External.RefreshConnectorToken(r.Context(), uid, "github")
-			if err != nil || tok == "" {
-				server.WriteError(w, http.StatusUnprocessableEntity, "github_not_connected")
-				return
-			}
-			repos, err := deps.External.ListUserGithubRepos(r.Context(), uid, tok)
-			if err != nil {
-				server.WriteError(w, http.StatusBadGateway, "github_list_failed")
-				return
-			}
-			server.WriteJSON(w, http.StatusOK, repos)
+			writeGithubRepos(w, r, deps, uid)
 		default:
 			server.WriteError(w, http.StatusNotFound, "not_found")
 		}
@@ -210,19 +196,6 @@ func registerPlatformUserRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
 			return
 		}
 		server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "uid": uid})
-	})
-
-	mux.HandleFunc("POST /users/{uid}/connectors/{connectorId}/fresh-token", func(w http.ResponseWriter, r *http.Request) {
-		if deps.External == nil {
-			server.WriteError(w, http.StatusServiceUnavailable, "connector_refresh_unavailable")
-			return
-		}
-		tok, err := deps.External.RefreshConnectorToken(r.Context(), r.PathValue("uid"), r.PathValue("connectorId"))
-		if err != nil {
-			server.WriteError(w, http.StatusBadGateway, "connector_refresh_failed")
-			return
-		}
-		server.WriteJSON(w, http.StatusOK, map[string]any{"accessToken": tok})
 	})
 
 }

@@ -65,6 +65,20 @@ func TestPostgresProductBroker(t *testing.T) {
 	check("GET", "/connect-flows/current", "", 200, `"uid":"u1"`)
 	check("PATCH", "/connect-flows/current", `{"consumedAt":333,"outcome":"connected"}`, 200, `"outcome":"connected"`)
 	check("GET", "/connect-flows/current", "", 200, `"consumedAt":333`)
+	access, err := enc.Encrypt(ctx, "before", "")
+	must(err)
+	refresh, err := enc.Encrypt(ctx, "refresh", "")
+	must(err)
+	must(db.Secrets.Put(ctx, "u1", platformstate.UserSecret{Kind: "connector", SecretID: "github", EncryptedAccessToken: &access, EncryptedRefreshToken: &refresh}))
+	original, err := db.Secrets.Get(ctx, "u1", "github")
+	must(err)
+	after, err := enc.Encrypt(ctx, "after", "")
+	must(err)
+	must(db.Secrets.UpdateConnectorTokens(ctx, "u1", *original, after, refresh, map[string]any{"updatedAt": 100}))
+	var conflict *platformstate.FenceMismatchError
+	if err := db.Secrets.UpdateConnectorTokens(ctx, "u1", *original, access, refresh, nil); !errors.As(err, &conflict) {
+		t.Fatalf("stale refresh update: %v", err)
+	}
 	must(db.Users.Admit(ctx, "u1", platformstate.AdmitUserInput{Slug: "alice", Persona: map[string]any{"name": "Alice"}, CreatedAt: int64(1000), ProvisioningStartedAt: int64(1000)}))
 	must(s.AddAgents(ctx, "u1", []string{"octogee-alice-coach"}))
 	check("GET", "/users/by-agent/octogee-alice-coach", "", 200, `"uid":"u1"`)

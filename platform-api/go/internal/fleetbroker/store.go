@@ -18,10 +18,9 @@ import (
 )
 
 var (
-	validUsernameRe = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
-	validGatewayRe  = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
-	validProjectRe  = regexp.MustCompile(`^[a-z0-9]{1,16}$`)
-	mattermostIDRe  = regexp.MustCompile(`^[a-z0-9]{26}$`)
+	validGatewayRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+	validProjectRe = regexp.MustCompile(`^[a-z0-9]{1,16}$`)
+	mattermostIDRe = regexp.MustCompile(`^[a-z0-9]{26}$`)
 )
 
 type FleetBrokerStore interface {
@@ -120,23 +119,7 @@ func stringField(m map[string]any, key string) string {
 	return strings.TrimSpace(v)
 }
 
-func isValidSlug(s string) bool {
-	if len(s) < 2 || len(s) > 24 || !validUsernameRe.MatchString(s) || s == "town-square" || s == "off-topic" {
-		return false
-	}
-	for _, p := range []string{"admin", "api", "channel", "claim", "error", "files", "help", "landing", "login", "mfa", "oauth", "plug", "plugins", "post", "signup", "boards", "playbooks"} {
-		if strings.HasPrefix(s, p) {
-			return false
-		}
-	}
-	for _, part := range strings.Split(s, "-") {
-		switch part {
-		case "general", "coach", "admin", "proj", "community":
-			return false
-		}
-	}
-	return true
-}
+func isValidSlug(s string) bool { return platformstate.ValidUsername(s) }
 
 func isSafeDocID(s string) bool {
 	return len(s) > 0 && len(s) <= 128 && !strings.Contains(s, "/")
@@ -320,4 +303,34 @@ func (p *PlatformStateFleetStore) GetAudit(ctx context.Context, id string) (map[
 }
 func (p *PlatformStateFleetStore) ListGatewayOperations(ctx context.Context, gw string) ([]platformstate.OperationRecord, error) {
 	return p.Store.Journal.ListOperationsByGateway(ctx, gw, 0)
+}
+
+func (p *PlatformStateFleetStore) ListProjectsByOwner(ctx context.Context, uid string) ([]platformstate.WorkspaceProject, error) {
+	return p.Store.Workspaces.ListProjectsByOwner(ctx, uid)
+}
+func (p *PlatformStateFleetStore) ListProjectMembers(ctx context.Context, slug, pid, uid string) ([]platformstate.WorkspaceProjectMember, error) {
+	return p.Store.Workspaces.ListProjectMembers(ctx, slug, pid, uid)
+}
+
+func ConnectorRuntimeMatches(b middleware.BoundTenant, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, preparing bool) bool {
+	if rt == nil || root == nil || b.OwnerUID == "" || b.PodUID == "" || root.BuilderSlug == nil || !configuredOwner(root, b, b.OwnerUID, *root.BuilderSlug) || !isValidSlug(*root.BuilderSlug) {
+		return false
+	}
+	if preparing && candidatePreparing(rt) || !preparing && rt.Lifecycle != "serving" {
+		return false
+	}
+	if str(rt.Runtime) == "gce-vm" {
+		return numericID.MatchString(b.PodUID) && rt.VM["instanceId"] == b.PodUID && b.PodName == "octogee-gateway-"+b.GatewayID+"-vm-"+b.PodUID && rt.VMInstance["ownerUid"] == b.OwnerUID && rt.VMInstance["builderSlug"] == *root.BuilderSlug
+	}
+	if !preparing {
+		return true
+	}
+	pods, _ := rt.Kubernetes["pods"].([]any)
+	for _, item := range pods {
+		pod := asObject(item)
+		if pod["uid"] == b.PodUID && pod["name"] == b.PodName {
+			return true
+		}
+	}
+	return false
 }

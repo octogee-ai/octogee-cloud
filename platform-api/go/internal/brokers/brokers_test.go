@@ -79,11 +79,26 @@ func (m *mockBrokerAllStore) ReadUserUsageSummary(_ context.Context, _ string, _
 func (m *mockBrokerAllStore) GetGatewayRoot(_ context.Context, gwID string) (*platformstate.GatewayRoot, error) {
 	return m.roots[gwID], nil
 }
-func (m *mockBrokerAllStore) GetFleetRegistry(_ context.Context, _ string) (*platformstate.FleetRegistryRecord, error) {
+func (m *mockBrokerAllStore) GetFleetRegistry(_ context.Context, id string) (*platformstate.FleetRegistryRecord, error) {
+	return &platformstate.FleetRegistryRecord{GatewayID: id, Lifecycle: "serving"}, nil
+}
+func (m *mockBrokerAllStore) GetAssignment(_ context.Context, id, uid string) (*platformstate.GatewayAssignment, error) {
+	return &platformstate.GatewayAssignment{UID: uid, GatewayID: id, Slug: "alice", State: "serving"}, nil
+}
+func (m *mockBrokerAllStore) ListOperationsForUID(context.Context, string, string, []string) ([]platformstate.OperationRecord, error) {
 	return nil, nil
 }
-func (m *mockBrokerAllStore) GetAssignment(_ context.Context, _ string, _ string) (*platformstate.GatewayAssignment, error) {
+func (m *mockBrokerAllStore) ListProjectMembers(context.Context, string, string, string) ([]platformstate.WorkspaceProjectMember, error) {
 	return nil, nil
+}
+func (m *mockBrokerAllStore) ListProjectsByOwner(_ context.Context, uid string) ([]platformstate.WorkspaceProject, error) {
+	var rows []platformstate.WorkspaceProject
+	for _, p := range m.projs {
+		if p.OwnerUID == uid {
+			rows = append(rows, *p)
+		}
+	}
+	return rows, nil
 }
 func (m *mockBrokerAllStore) GetGatewayTicket(_ context.Context, id string) (*platformstate.GatewayTicket, error) {
 	return m.gwTickets[id], nil
@@ -264,7 +279,7 @@ func TestModelKeyIssuerAndByokAndConnectorsAndAuthBrokers(t *testing.T) {
 	}
 
 	secStore := &mockSecretStore{values: map[string]string{"byok-openai-u1": "sk-test-openai", "byosub-anthropic-u1": "sub-tok"}}
-	gwCtx := middleware.WithBoundTenant(context.Background(), middleware.BoundTenant{Kind: "gateway", GatewayID: "gw1", OwnerUID: "u1"})
+	gwCtx := middleware.WithBoundTenant(context.Background(), middleware.BoundTenant{Kind: "gateway", GatewayID: "gw1", OwnerUID: "u1", PodName: "octogee-gateway-gw1-aa", PodUID: "p1"})
 	byokH := NewByokBrokerHandler(ByokBrokerDeps{Store: store, Secrets: secStore, TokenStore: tokStore})
 
 	recKey := httptest.NewRecorder()
@@ -366,7 +381,10 @@ func TestModelKeyIssuerAndByokAndConnectorsAndAuthBrokers(t *testing.T) {
 	}
 
 	store.secrets["u1:github"] = &platformstate.UserSecret{SecretID: "github", Kind: "connector", EncryptedAccessToken: strPtr("gh-plain-token")}
-	connH := NewConnectorTokenBrokerHandler(ConnectorTokenBrokerDeps{Store: store})
+	connH := NewConnectorTokenBrokerHandler(ConnectorTokenBrokerDeps{Store: store, ReadFreshToken: func(ctx context.Context, uid, id string) (string, string, error) {
+		s, err := store.GetUserSecret(ctx, uid, id)
+		return *s.EncryptedAccessToken, "", err
+	}})
 	recConn := httptest.NewRecorder()
 	connH.ServeHTTP(recConn, httptest.NewRequest(http.MethodPost, "/access-token", strings.NewReader(`{"connectorId":"github","uid":"u1"}`)).WithContext(gwCtx))
 	if recConn.Code != http.StatusOK || !strings.Contains(recConn.Body.String(), "gh-plain-token") {

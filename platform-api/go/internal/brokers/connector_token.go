@@ -6,8 +6,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -17,7 +15,6 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
-	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
 
@@ -29,15 +26,8 @@ var (
 	encryptionKeyRe    = regexp.MustCompile(`^[A-Za-z0-9+/]{43}=$`)
 	remoteVaultLineRe  = regexp.MustCompile(`^\s{2}([A-Za-z0-9_-]{1,128})\s+"(.+)"\s+\(([^()]*)\)$`)
 
-	tokenBrokerableConnectors = map[string]bool{
-		"github": true, "google": true, "vercel": true, "netlify": true,
-		"cloudflare": true, "aws": true, "azure": true, "gcp": true,
-		"gemini": true, "microsoft": true, "docker": true, "npm": true,
-	}
-	agentRuntimeMaterializableConnectors = map[string]bool{
-		"github": true, "google": true, "vercel": true, "netlify": true,
-		"cloudflare": true, "microsoft": true,
-	}
+	tokenBrokerableConnectors            = map[string]bool{"github": true}
+	agentRuntimeMaterializableConnectors = map[string]bool{"github": true, "vercel": true, "netlify": true, "cloudflare": true, "npm": true, "gemini": true}
 )
 
 type ObsidianRemoteVault struct {
@@ -187,53 +177,21 @@ func VerifyObsidianConnection(ctx context.Context, fields map[string]string, run
 
 type ConnectorTokenBrokerStore interface {
 	GetUser(ctx context.Context, uid string) (*platformstate.PlatformUserRecord, error)
-	GetUserSecret(ctx context.Context, uid, secretID string) (*platformstate.UserSecret, error)
+	ListOperationsForUID(context.Context, string, string, []string) ([]platformstate.OperationRecord, error)
+	ListProjectsByOwner(context.Context, string) ([]platformstate.WorkspaceProject, error)
+	ListProjectMembers(context.Context, string, string, string) ([]platformstate.WorkspaceProjectMember, error)
 	GetGatewayRoot(ctx context.Context, gatewayID string) (*platformstate.GatewayRoot, error)
 	GetFleetRegistry(ctx context.Context, gatewayID string) (*platformstate.FleetRegistryRecord, error)
 	GetAssignment(ctx context.Context, gatewayID, uid string) (*platformstate.GatewayAssignment, error)
 	GetWorkspace(ctx context.Context, slug string) (*platformstate.WorkspaceRecord, error)
 	GetWorkspaceProject(ctx context.Context, workspaceSlug, projectSlug string) (*platformstate.WorkspaceProject, error)
-	ListWorkspaceProjects(ctx context.Context, workspaceSlug string) ([]platformstate.WorkspaceProject, error)
 }
 
 type ConnectorTokenBrokerDeps struct {
-	Store                ConnectorTokenBrokerStore
-	Decrypt              func(ctx context.Context, ciphertext string) (string, error)
-	ReadFreshToken       func(ctx context.Context, uid, connectorID string) (string, string, error)
-	ReadPublicCanvasFile func(ctx context.Context, workspaceSlug, projectSlug string) (string, error)
-	ObsidianRunner       ObsidianCommandRunner
-	Encryptor            secretstore.Encryptor
-}
+	Store          ConnectorTokenBrokerStore
+	ReadFreshToken func(ctx context.Context, uid, connectorID string) (string, string, error)
 
-func DefaultGoogleRefreshToken(ctx context.Context, client *http.Client, tokenURL, clientID, clientSecret, refreshToken string) (string, error) {
-	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Second}
-	}
-	if tokenURL == "" {
-		tokenURL = "https://oauth2.googleapis.com/token"
-	}
-	body := fmt.Sprintf("client_id=%s&client_secret=%s&refresh_token=%s&grant_type=refresh_token", clientID, clientSecret, refreshToken)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(body))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("google refresh status %d", resp.StatusCode)
-	}
-	var parsed struct {
-		AccessToken string `json:"access_token"`
-	}
-	if err := json.Unmarshal(raw, &parsed); err != nil || parsed.AccessToken == "" {
-		return "", errors.New("missing access_token in google refresh response")
-	}
-	return parsed.AccessToken, nil
+	ObsidianRunner ObsidianCommandRunner
 }
 
 func NewConnectorTokenBrokerHandler(deps ConnectorTokenBrokerDeps) http.Handler {
@@ -326,122 +284,36 @@ func NewConnectorTokenBrokerHandler(deps ConnectorTokenBrokerDeps) http.Handler 
 			return
 		}
 
-		root, err := deps.Store.GetGatewayRoot(r.Context(), bound.GatewayID)
-		if err != nil || root == nil || root.OwnerUID == nil || *root.OwnerUID != bound.OwnerUID || root.DesiredStatus != "running" {
-			server.WriteError(w, http.StatusForbidden, "forbidden")
+		authorize := func() (cloneRepo, bool) {
+			return connectorAuthorized(r.Context(), deps.Store, bound, uid, connectorID, accessKind, accessObj)
+		}
+		repo, authorized := authorize()
+		if !authorized {
+			server.WriteError(w, 403, "forbidden")
 			return
 		}
-
+		tok, reason := readConnectorAccessToken(r.Context(), deps, uid, connectorID)
+		if tok == "" {
+			status := 404
+			if reason == "reauth_required" {
+				status = 409
+			}
+			if reason == "connector_refresh_failed" {
+				status = 503
+			}
+			server.WriteError(w, status, reason)
+			return
+		}
+		response := map[string]any{"accessToken": tok}
 		if accessKind == "project-clone" {
-			bs, _ := accessObj["builderSlug"].(string)
-			ps, _ := accessObj["projectSlug"].(string)
-			if uid != bound.OwnerUID || root.GatewayClass != "isolated" || root.BuilderSlug == nil || *root.BuilderSlug != bs {
-				server.WriteError(w, http.StatusForbidden, "forbidden")
+			if current, valid := authorize(); !valid || current != repo {
+				server.WriteError(w, 403, "forbidden")
 				return
 			}
-			proj, err := deps.Store.GetWorkspaceProject(r.Context(), bs, ps)
-			if err != nil || proj == nil || proj.OwnerUID != bound.OwnerUID || proj.RepoSource == nil || proj.CheckoutEnabled != nil && !*proj.CheckoutEnabled {
-				server.WriteError(w, http.StatusForbidden, "forbidden")
-				return
-			}
-			owner, _ := proj.RepoSource["owner"].(string)
-			repo, _ := proj.RepoSource["repo"].(string)
-			prov, _ := proj.RepoSource["provider"].(string)
-			if prov != "github" || owner == "" || repo == "" || proj.RepoSource["workingCopy"] != nil {
-				server.WriteError(w, http.StatusForbidden, "forbidden")
-				return
-			}
-			tok, reason := readConnectorAccessToken(r.Context(), deps, uid, connectorID)
-			if tok == "" {
-				status := http.StatusNotFound
-				if reason == "reauth_required" {
-					status = http.StatusConflict
-				}
-				server.WriteError(w, status, reason)
-				return
-			}
-			w.Header().Set("Cache-Control", "no-store")
-			server.WriteJSON(w, http.StatusOK, map[string]any{
-				"accessToken": tok,
-				"repository":  map[string]any{"owner": owner, "repo": repo},
-			})
-			return
-		}
-
-		if uid != bound.OwnerUID {
-			server.WriteError(w, http.StatusForbidden, "forbidden")
-			return
-		}
-		if accessKind == "owner-runtime" {
-			bs, _ := accessObj["builderSlug"].(string)
-			if root.GatewayClass != "isolated" || root.BuilderSlug == nil || *root.BuilderSlug != bs {
-				server.WriteError(w, http.StatusForbidden, "forbidden")
-				return
-			}
-			ws, err := deps.Store.GetWorkspace(r.Context(), bs)
-			if err != nil || ws == nil || ws.OwnerUID != bound.OwnerUID {
-				server.WriteError(w, http.StatusForbidden, "forbidden")
-				return
-			}
-		} else if accessKind == "public-canvas" && deps.ReadPublicCanvasFile != nil {
-			ws, _ := accessObj["workspaceSlug"].(string)
-			ps, _ := accessObj["projectSlug"].(string)
-			cp, _ := accessObj["canvasPath"].(string)
-			expectedPath, err := deps.ReadPublicCanvasFile(r.Context(), ws, ps)
-			if err != nil || expectedPath != cp {
-				server.WriteError(w, http.StatusForbidden, "forbidden")
-				return
-			}
-		}
-
-		if connectorID == "github" {
-			if user, err := deps.Store.GetUser(r.Context(), uid); err == nil && user != nil && user.Slug != nil {
-				projs, _ := deps.Store.ListWorkspaceProjects(r.Context(), *user.Slug)
-				for _, p := range projs {
-					if p.RepoSource != nil && p.RepoSource["workingCopy"] != nil {
-						server.WriteError(w, http.StatusForbidden, "forbidden")
-						return
-					}
-				}
-			}
-		}
-
-		if accessKind == "owner-runtime" {
-			tok, reason := readConnectorAccessToken(r.Context(), deps, uid, connectorID)
-			if tok == "" {
-				status := http.StatusNotFound
-				if reason == "reauth_required" {
-					status = http.StatusConflict
-				}
-				server.WriteError(w, status, reason)
-				return
-			}
-			server.WriteJSON(w, http.StatusOK, map[string]any{"accessToken": tok})
-			return
-		}
-
-		sec, err := deps.Store.GetUserSecret(r.Context(), uid, connectorID)
-		if err != nil || sec == nil || sec.Kind != "connector" || sec.EncryptedAccessToken == nil || *sec.EncryptedAccessToken == "" {
-			server.WriteError(w, http.StatusNotFound, "not_found")
-			return
-		}
-		tok := *sec.EncryptedAccessToken
-		if deps.Decrypt != nil {
-			tok, err = deps.Decrypt(r.Context(), tok)
-			if err != nil {
-				server.WriteError(w, http.StatusServiceUnavailable, "decrypt_failed")
-				return
-			}
-		} else if deps.Encryptor != nil {
-			aad, err := secretstore.SecretEncryptionContext("user_secrets", uid, connectorID)
-			if err == nil {
-				if plain, derr := deps.Encryptor.Decrypt(r.Context(), tok, aad); derr == nil {
-					tok = plain
-				}
-			}
+			response["repository"] = repo
 		}
 		w.Header().Set("Cache-Control", "no-store")
-		server.WriteJSON(w, http.StatusOK, map[string]any{"accessToken": tok})
+		server.WriteJSON(w, 200, response)
 	}
 
 	mux.HandleFunc("POST /access-token", handleRequest)
@@ -450,27 +322,15 @@ func NewConnectorTokenBrokerHandler(deps ConnectorTokenBrokerDeps) http.Handler 
 }
 
 func readConnectorAccessToken(ctx context.Context, deps ConnectorTokenBrokerDeps, uid, connectorID string) (string, string) {
-	if deps.ReadFreshToken != nil {
-		tok, reason, err := deps.ReadFreshToken(ctx, uid, connectorID)
-		if err != nil || tok == "" {
-			if reason == "" {
-				reason = "not_connected"
-			}
-			return "", reason
-		}
-		return tok, ""
+	if deps.ReadFreshToken == nil {
+		return "", "connector_refresh_failed"
 	}
-	sec, err := deps.Store.GetUserSecret(ctx, uid, connectorID)
-	if err != nil || sec == nil || sec.Kind != "connector" || sec.EncryptedAccessToken == nil || *sec.EncryptedAccessToken == "" {
-		return "", "not_connected"
+	value, reason, err := deps.ReadFreshToken(ctx, uid, connectorID)
+	if err != nil {
+		return "", "connector_refresh_failed"
 	}
-	tok := *sec.EncryptedAccessToken
-	if deps.Decrypt != nil {
-		plain, err := deps.Decrypt(ctx, tok)
-		if err != nil {
-			return "", "reauth_required"
-		}
-		return plain, ""
+	if value == "" && reason == "" {
+		reason = "not_connected"
 	}
-	return tok, ""
+	return value, reason
 }

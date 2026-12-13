@@ -1,6 +1,9 @@
 package platformstate
 
-import "context"
+import (
+	"context"
+	"errors"
+)
 
 var connectorIntegrations = TableSpec{Table: "user_connector_integrations", Aggregate: "connector-integration", KeyColumns: []string{"uid", "connector_id"}, Columns: []ColumnSpec{
 	col("uid", ColText), col("connectorId", ColText), col("status", ColText), col("accountLabel", ColText), col("scopes", ColJSONB), col("captureMethod", ColText), col("error", ColText), col("detail", ColJSONB), col("connectedAt", ColBigint), col("verifiedAt", ColBigint), col("updatedAt", ColBigint),
@@ -41,4 +44,12 @@ func (r *UsersRepo) GetConnectFlow(ctx context.Context, id string) (map[string]a
 }
 func (r *UsersRepo) PatchConnectFlow(ctx context.Context, id string, patch map[string]any) error {
 	return UpdateRecord(ctx, r.session, "users.connectFlows.update", RecordTarget{Table: connectorFlows, Key: []any{id}}, patch, nil)
+}
+
+func (r *SecretsRepo) UpdateConnectorTokens(ctx context.Context, uid string, original UserSecret, access, refresh string, detail map[string]any) error {
+	if original.Kind != "connector" || SecretKindOf(original.SecretID) != "connector" || original.Revision == "" || original.EncryptedAccessToken == nil {
+		return errors.New("connector update requires original secret revision")
+	}
+	fences := append(RevisionFence(original.Revision), EqualsFence("accessToken", col("encryptedAccessToken", ColText), *original.EncryptedAccessToken)...)
+	return UpdateRecord(ctx, r.session, "secrets.updateConnectorTokens", RecordTarget{Table: userSecretsTable, Key: []any{uid, original.SecretID}}, map[string]any{"encryptedAccessToken": access, "encryptedRefreshToken": refresh, "detail": detail}, fences)
 }

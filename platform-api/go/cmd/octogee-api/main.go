@@ -24,6 +24,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/usageledger"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/artifacts"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/brokers"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/connectors"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/internalroutes"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
@@ -405,13 +406,15 @@ func main() {
 		Logger:         logger,
 	})
 
+	connectorReader := &connectors.Reader{Store: store.Secrets, Encryptor: encryptor}
 	projectsAdapter := &projects.PlatformStateProjectsStore{
-		Store:      store,
-		Encryptor:  encryptor,
-		ChatHost:   chatHost,
-		GitHost:    gitHost,
-		GiteaURL:   giteaURL,
-		GiteaToken: giteaToken,
+		TokenReader: connectorReader.ReadAccessToken,
+		Store:       store,
+		Encryptor:   encryptor,
+		ChatHost:    chatHost,
+		GitHost:     gitHost,
+		GiteaURL:    giteaURL,
+		GiteaToken:  giteaToken,
 	}
 	projectsDeps := projects.ProjectsDeps{
 		Store:           projectsAdapter,
@@ -422,7 +425,7 @@ func main() {
 		CreateLimiter:   middleware.NewRateLimiter(30, time.Minute, nil, logger),
 		Logger:          logger,
 	}
-	platformDeps := internalroutes.PlatformStateAPIDeps{Store: fullPlatformAdapter, ChatHost: chatHost, GitHost: gitHost, Secrets: secrets, Intents: projectsDeps.DeliveryIntents}
+	platformDeps := internalroutes.PlatformStateAPIDeps{ReadFreshToken: connectorReader.ReadFreshToken, Github: projects.NewGithubClient(nil), Store: fullPlatformAdapter, ChatHost: chatHost, GitHost: gitHost, Secrets: secrets, Intents: projectsDeps.DeliveryIntents}
 	projectsDeps.ProvisionAgent = platformDeps.ProvisionProjectAgent
 	platformDeps.ProjectCreator = projects.NewProductProjectHandler(projectsDeps)
 	projectsHandler := projects.NewProjectsHandler(projectsDeps)
@@ -630,8 +633,7 @@ func main() {
 	routesMux.Handle("/internal/voice/", stripMount("/internal/voice", combinedVoiceInternalMux))
 
 	routesMux.Handle("/internal/connectors/", stripMount("/internal/connectors", brokers.NewConnectorTokenBrokerHandler(brokers.ConnectorTokenBrokerDeps{
-		Store:     fleetStore,
-		Encryptor: encryptor,
+		Store: fleetStore, ReadFreshToken: connectorReader.ReadFreshToken,
 	})))
 
 	authDeps := brokers.AuthBrokersDeps{

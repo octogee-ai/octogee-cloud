@@ -93,11 +93,11 @@ type PlatformStateExternalDeps interface {
 	PatchProjectIssue(ctx context.Context, workspaceSlug, projectSlug string, num int, body map[string]any) (map[string]any, error)
 	AddIssueComment(ctx context.Context, workspaceSlug, projectSlug string, num int, body string) (map[string]any, error)
 	PublishGithubExport(ctx context.Context, workspaceSlug, projectSlug string, body map[string]any) (map[string]any, error)
-	ListUserGithubRepos(ctx context.Context, uid, accessToken string) (any, error)
-	RefreshConnectorToken(ctx context.Context, uid, connectorID string) (string, error)
 }
 
 type PlatformStateAPIDeps struct {
+	ReadFreshToken func(context.Context, string, string) (string, string, error)
+	Github         *projects.GithubClient
 	ProjectCreator http.Handler
 	Intents        projects.DeliveryIntentsStore
 	Store          PlatformStateAPIStore

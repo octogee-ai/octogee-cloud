@@ -141,7 +141,7 @@ func (c *GithubClient) GetRepo(ctx context.Context, owner, repo, token string) (
 }
 
 func (c *GithubClient) ListRepos(ctx context.Context, token string) ([]map[string]any, bool, error) {
-	firstURL := c.base() + "/user/repos?per_page=100&sort=updated&affiliation=owner,collaborator,organization_member"
+	firstURL := c.base() + "/user/repos?per_page=100&page=1&sort=full_name&affiliation=owner,collaborator,organization_member"
 	c.mu.Lock()
 	cached, hasCached := c.cache[token]
 	c.mu.Unlock()
