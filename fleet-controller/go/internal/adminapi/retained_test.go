@@ -1,0 +1,98 @@
+package adminapi
+
+import (
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"strings"
+	"testing"
+)
+
+func TestRetainedLeaseReturnRequiresCurrentOwner(t *testing.T) {
+	id := "vm-a"
+	uid := "u"
+	user := &platformstate.PlatformUserRecord{UID: uid, Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: id}, ActivationLease: platformstate.UserActivationLease{"leaseId": "lease", "generation": float64(2), "status": "active", "targetGatewayId": id}}
+	root := &platformstate.GatewayRoot{GatewayID: id, GatewayClass: "isolated", OwnerUID: &uid, Allocation: &platformstate.IsolatedGatewayAllocation{Kind: "disposable-builder", ClaimedByUID: uid, LeaseID: "lease", Generation: 2}}
+	assignment := &platformstate.GatewayAssignment{GatewayID: id, UID: uid, State: "serving"}
+	valid := func() bool { return leaseOwned(user, root, assignment, "lease", 2) }
+	if !valid() {
+		t.Fatal("serving lease rejected")
+	}
+	if leaseOwned(user, root, assignment, "lease", 1) {
+		t.Fatal("stale generation admitted")
+	}
+	assignment.State = "quiescing"
+	if valid() {
+		t.Fatal("draining lease admitted")
+	}
+	assignment.State = "serving"
+	root.Allocation.ClaimedByUID = "other"
+	if valid() {
+		t.Fatal("other owner admitted")
+	}
+	root.Allocation.ClaimedByUID = uid
+	root.RetirementClaim = map[string]any{}
+	if valid() {
+		t.Fatal("retiring gateway admitted")
+	}
+}
+func TestRetainedGuestRequiresCurrentBootAndBothImageDigests(t *testing.T) {
+	kind := "gce-vm"
+	rel := 2
+	tag := "aaaaaaa-oc2026.12.13@sha256:" + strings.Repeat("1", 64)
+	sha := strings.Repeat("b", 40)
+	base := "registry/project/repo/"
+	image := func(name string) map[string]any {
+		return map[string]any{"imageRepository": base + name, "imageTag": tag}
+	}
+	payload := image("octogee-gateway")
+	payload["openclawSourceSha"] = sha
+	payload["profileImages"] = map[string]any{"isolated": image("octogee-gateway-builder")}
+	payload["gatewayEdgeImage"] = image("gateway-edge")
+	container := func(name, repo string) map[string]any {
+		return map[string]any{"name": name, "running": true, "imageReference": base + repo + ":" + tag, "digests": []any{base + repo + "@sha256:" + strings.Repeat("1", 64)}}
+	}
+	gateway, edge := container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")
+	root := platformstate.GatewayRoot{GatewayID: "g", GatewayClass: "isolated", DesiredStatus: "paused", LiveRelease: &rel, DesiredRelease: rel}
+	rt := &platformstate.FleetRegistryRecord{Release: rel, Runtime: &kind, VM: map[string]any{"status": "SUSPENDED", "instanceId": "v", "startedAt": 11}, VMImages: map[string]any{"instanceId": "v", "observedAt": 12, "containers": []any{gateway, edge}}}
+	valid := func() bool { return guestInstalled(root, rt, payload, 100) }
+	if !valid() {
+		t.Fatal("retained guest not installed")
+	}
+	rt.VMImages["observedAt"] = 10
+	if valid() {
+		t.Fatal("old boot was accepted")
+	}
+	rt.VMImages["observedAt"] = 12
+	edge["digests"] = []any{}
+	if valid() {
+		t.Fatal("missing digest was accepted")
+	}
+	rt.VMImages["containers"] = []any{gateway, gateway}
+	if valid() {
+		t.Fatal("missing edge was accepted")
+	}
+	rt.VMImages["containers"] = []any{gateway, container("gateway-edge", "gateway-edge")}
+	root.DesiredStatus = "running"
+	rt.VM["status"] = "RUNNING"
+	if valid() {
+		t.Fatal("no recent heartbeat")
+	}
+	rt.Lifecycle = "serving"
+	rt.OpenClawHealthyBuild = sha
+	rt.Heartbeat = map[string]any{"status": "ready", "lastHeartbeatAt": 99}
+	if !valid() {
+		t.Fatal("healthy active guest not recognized")
+	}
+}
+func TestRetainedPrewarmLatestAttemptWins(t *testing.T) {
+	gw := "g"
+	op := platformstate.OperationRecord{Kind: "prewarm-gateway", GatewayID: &gw, Status: "succeeded", CreatedAt: 10, Input: map[string]any{"mode": "guest-release", "environmentRollout": true}, Output: map[string]any{"prewarmState": "parked", "release": 3}}
+	if lastPrewarm([]platformstate.OperationRecord{op}, gw)["release"] != 3 {
+		t.Fatal("missing prewarm")
+	}
+	next := op
+	next.Status = "failed"
+	next.CreatedAt++
+	if lastPrewarm([]platformstate.OperationRecord{next, op}, gw) != nil {
+		t.Fatal("stale prewarm")
+	}
+}

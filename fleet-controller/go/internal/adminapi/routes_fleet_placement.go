@@ -964,7 +964,7 @@ func handleEnqueueUserAction(deps *ServerDeps, kind string, successStatus int) h
 	}
 }
 
-func handleUserReadPlaceholder(deps *ServerDeps, field string) http.HandlerFunc {
+func handleScheduleRestore(deps *ServerDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		uid := r.PathValue("uid")
@@ -980,24 +980,6 @@ func handleUserReadPlaceholder(deps *ServerDeps, field string) http.HandlerFunc 
 		}
 		if user == nil {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": errUserNotFound, "uid": uid})
-			return
-		}
-		if field == "retained-release" {
-			w.Header().Set("Cache-Control", "no-store")
-			writeJSON(w, http.StatusOK, map[string]any{
-				"user": map[string]any{
-					"uid":             user.UID,
-					"slug":            user.Slug,
-					"managedBy":       user.OpenClaw.ManagedBy,
-					"gateway":         user.Gateway,
-					"activationLease": user.ActivationLease,
-				},
-				"prewarm":         nil,
-				"gateways":        []any{},
-				"runtimes":        []any{},
-				"assignments":     []any{},
-				"gatewayReleases": map[string]any{},
-			})
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
