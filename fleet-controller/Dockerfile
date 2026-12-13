@@ -39,10 +39,7 @@ RUN cd fleet-controller/go && go mod download
 COPY core/go/ ./core/go/
 COPY fleet-controller/go/ ./fleet-controller/go/
 RUN cd fleet-controller/go \
-    && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/usr/local/bin/octogee-fleet-controller . \
-    && ln -s /usr/local/bin/octogee-fleet-controller /out/usr/bin/tini \
-    && ln -s /usr/local/bin/octogee-fleet-controller /out/usr/bin/node \
-    && ln -s /usr/local/bin/octogee-fleet-controller /out/usr/local/bin/node
+    && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/usr/local/bin/octogee-fleet-controller .
 
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 ARG BUILD_SHA=unknown

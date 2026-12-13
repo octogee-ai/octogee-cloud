@@ -31,47 +31,10 @@ func TestResolveCommand(t *testing.T) {
 			args: []string{"/usr/local/bin/octogee-fleet-controller", "migrate-platform-state"},
 			want: cmdMigrate,
 		},
-		{
-			name: "tini node platform-state-migrate job command",
-			args: []string{"/usr/bin/tini", "--", "node", "dist/fleet-controller/src/platform-state-migrate.js"},
-			want: cmdMigrate,
-		},
-		{
-			name: "tini node controller entrypoint",
-			args: []string{"/usr/bin/tini", "--", "node", "dist/fleet-controller/src/main.js"},
-			want: cmdController,
-		},
-		{
-			name: "tini node edge-default-backend chart command",
-			args: []string{
-				"/usr/bin/tini", "--", "node", "-e",
-				`const http = require("node:http"); if (req.url === "/healthz") ... res.end("404 not found\n"); server.listen(8080, "0.0.0.0");`,
-			},
-			want: cmdEdgeDefaultBackend,
-		},
-		{
-			name: "tini node platform-state-expiry cronjob command",
-			args: []string{
-				"/usr/bin/tini", "--", "node", "--input-type=module", "--eval",
-				`import { platformStateStoreForDeploymentTarget } from '@octogee/core/platform-state'; const expired = await store.sweepExpired(Date.now(), 500);`,
-			},
-			want: cmdSweepExpired,
-		},
-		{
-			name: "node direct edge-default-backend",
-			args: []string{"node", "-e", `if (req.url === "/healthz") return "ok\n"; return "404 not found\n";`},
-			want: cmdEdgeDefaultBackend,
-		},
-		{
-			name: "unknown node eval refused cleanly",
-			args: []string{"/usr/bin/tini", "--", "node", "-e", `console.log(1+1)`},
-			want: cmdUnknown,
-		},
-		{
-			name: "unknown non-node command under tini",
-			args: []string{"/usr/bin/tini", "--", "sh", "-c", "id"},
-			want: cmdUnknown,
-		},
+		{name: "qualification", args: []string{"controller", "qualify-legacy-shared-recovery"}, want: cmdQualifyLegacy},
+		{name: "reject extra arguments", args: []string{"controller", "sweep-expired", "extra"}, want: cmdUnknown},
+		{name: "reject script paths", args: []string{"controller", "dist/fleet-controller/src/main.js"}, want: cmdUnknown},
+		{name: "reject eval", args: []string{"node", "--eval", "sweepExpired()"}, want: cmdUnknown},
 		{
 			name: "unknown direct subcommand",
 			args: []string{"/usr/local/bin/octogee-fleet-controller", "unknown-cmd"},

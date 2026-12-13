@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
-	"path/filepath"
-	"strings"
 	"syscall"
 
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/controller"
@@ -25,97 +23,26 @@ const (
 )
 
 func resolveCommand(args []string) commandMode {
-	if len(args) == 0 {
+	if len(args) == 1 {
 		return cmdController
 	}
-	base := filepath.Base(args[0])
-	rest := args[1:]
-
-	if base != "tini" && base != "node" {
-		if len(rest) == 0 {
-			return cmdController
-		}
-		switch rest[0] {
-		case "qualify-legacy-shared-recovery":
-			return cmdQualifyLegacy
-		case "edge-default-backend":
-			return cmdEdgeDefaultBackend
-		case "sweep-expired":
-			return cmdSweepExpired
-		case "migrate-platform-state":
-			return cmdMigrate
-		case "controller":
-			return cmdController
-		default:
-			if strings.HasSuffix(rest[len(rest)-1], "dist/fleet-controller/src/main.js") {
-				return cmdController
-			}
-			if strings.HasSuffix(rest[len(rest)-1], "dist/fleet-controller/src/platform-state-migrate.js") {
-				return cmdMigrate
-			}
-			return cmdUnknown
-		}
-	}
-
-	if base == "tini" {
-		for len(rest) > 0 {
-			if rest[0] == "--" {
-				rest = rest[1:]
-				break
-			}
-			if strings.HasPrefix(rest[0], "-") {
-				rest = rest[1:]
-				continue
-			}
-			break
-		}
-		if len(rest) == 0 {
-			return cmdUnknown
-		}
-		if filepath.Base(rest[0]) != "node" {
-			return cmdUnknown
-		}
-		rest = rest[1:]
-	}
-
-	for i := 0; i < len(rest); i++ {
-		arg := rest[i]
-		if arg == "-e" || arg == "--eval" {
-			if i+1 >= len(rest) {
-				return cmdUnknown
-			}
-			script := rest[i+1]
-			if strings.Contains(script, "/healthz") && strings.Contains(script, "404 not found") {
-				return cmdEdgeDefaultBackend
-			}
-			if strings.Contains(script, "sweepExpired") {
-				return cmdSweepExpired
-			}
-			return cmdUnknown
-		}
-		if strings.HasPrefix(arg, "--eval=") {
-			script := strings.TrimPrefix(arg, "--eval=")
-			if strings.Contains(script, "sweepExpired") {
-				return cmdSweepExpired
-			}
-			return cmdUnknown
-		}
-	}
-
-	for i := len(rest) - 1; i >= 0; i-- {
-		arg := rest[i]
-		if strings.HasPrefix(arg, "-") {
-			continue
-		}
-		if strings.HasSuffix(arg, "dist/fleet-controller/src/main.js") {
-			return cmdController
-		}
-		if strings.HasSuffix(arg, "dist/fleet-controller/src/platform-state-migrate.js") {
-			return cmdMigrate
-		}
+	if len(args) != 2 {
 		return cmdUnknown
 	}
-	return cmdUnknown
+	switch args[1] {
+	case "qualify-legacy-shared-recovery":
+		return cmdQualifyLegacy
+	case "edge-default-backend":
+		return cmdEdgeDefaultBackend
+	case "sweep-expired":
+		return cmdSweepExpired
+	case "migrate-platform-state":
+		return cmdMigrate
+	case "controller":
+		return cmdController
+	default:
+		return cmdUnknown
+	}
 }
 
 func run(ctx context.Context, args []string) int {
@@ -161,7 +88,7 @@ func run(ctx context.Context, args []string) int {
 		rt.Wait()
 		return 0
 	default:
-		fmt.Fprintf(os.Stderr, "unsupported invocation: %v\n", args)
+		fmt.Fprintln(os.Stderr, "unsupported controller invocation")
 		return 2
 	}
 }
