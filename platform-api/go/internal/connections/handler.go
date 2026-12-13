@@ -1,6 +1,7 @@
 package connections
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -14,14 +15,15 @@ import (
 )
 
 type Deps struct {
-	Store       *platformstate.Store
-	VerifyToken middleware.TokenVerifier
-	Secrets     secretstore.SecretStore
-	Encryptor   secretstore.Encryptor
-	Reader      *connectors.Reader
-	Client      *http.Client
-	Now         func() time.Time
-	Getenv      func(string) string
+	TriggerCredentialSync func(context.Context, string) error
+	Store                 *platformstate.Store
+	VerifyToken           middleware.TokenVerifier
+	Secrets               secretstore.SecretStore
+	Encryptor             secretstore.Encryptor
+	Reader                *connectors.Reader
+	Client                *http.Client
+	Now                   func() time.Time
+	Getenv                func(string) string
 }
 
 func NewHandler(d Deps) http.Handler {
@@ -39,6 +41,9 @@ func NewHandler(d Deps) http.Handler {
 	}
 	mux := http.NewServeMux()
 	mux.Handle("GET /api/connect/status", d.user(120, d.status))
+	mux.Handle("GET /api/connect/availability", d.user(120, d.availability))
+	mux.Handle("GET /api/connect/google/picker-token", d.user(60, d.picker))
+	mux.Handle("POST /api/connect/google/picked-files", d.user(60, d.picked))
 	return mux
 }
 
@@ -65,7 +70,7 @@ func active(u *platformstate.PlatformUserRecord) bool {
 	return u != nil && (u.AccountLifecycle == nil || u.AccountLifecycle.Status == "active")
 }
 func (d Deps) user(limit int, fn func(http.ResponseWriter, *http.Request, *platformstate.PlatformUserRecord)) http.Handler {
-	ip := middleware.NewRateLimiter(300, time.Minute, nil, nil, d.Now)
+	ip := middleware.NewRateLimiter(1200, time.Minute, nil, nil, d.Now)
 	user := middleware.NewRateLimiter(limit, time.Minute, nil, nil, d.Now)
 	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		claims, ok := middleware.AuthUserFromContext(r.Context())
@@ -108,6 +113,8 @@ func (d Deps) status(w http.ResponseWriter, r *http.Request, u *platformstate.Pl
 				v[k] = row[k]
 			}
 		}
+		detail, _ := row["detail"].(map[string]any)
+		v["pickedFiles"] = files(detail["pickedFiles"])
 		out[id] = v
 	}
 	jsonReply(w, 200, map[string]any{"integrations": out})
