@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
 import { readFreshRebuildRestoreSubject } from "./fresh-runtime-stores.js";
 import type { RuntimeModelPolicy, RuntimeModelPoliciesReader } from "../../lib/product-model-access.js";
-import { collectChannelBindings, CorruptStoredFieldError, defaultAgentMattermostSecret, loadSnapshot, snapshotDefaultAgentFields, storedTimeZone } from "@octogee/core/broker-user-snapshot";
+import { collectChannelBindings, CorruptStoredFieldError, defaultAgentMattermostSecret, loadSnapshot, mapWithConcurrency, snapshotDefaultAgentFields, storedTimeZone } from "@octogee/core/broker-user-snapshot";
 import { heldNativeReturnBlocksOwnerDestination, readUserRestoreAuthoritySnapshot } from "@octogee/core/fleet-state";
 import { MalformedRecordError, type PlatformUserRecord, type GatewayRoot, type MattermostTokenSecret, type PlatformStateRepositories, type PlatformStateStore, type Stored } from "@octogee/core/platform-state";
 import { streamAssignmentChanges } from "../fleet-assignment-watch.js";
@@ -123,6 +123,8 @@ async function userSnapshotAdmission(
   }
   return { userRecord, gatewayData };
 }
+
+const ASSIGNED_USER_SNAPSHOT_CONCURRENCY = 8;
 
 function installAssignmentWatchRoute(router: Router, store: PlatformStateStore): void {
   router.post("/assignment-watch", async (req, res) => {
@@ -259,37 +261,46 @@ export function installSnapshotRoutes(
       respondInvalidRevision(res, bound.gatewayId, podRevisionId);
       return;
     }
-    const userRecords = await store.users.records.listByGateway(
-      bound.gatewayId,
-      completeOnly ? { openclawStatus: "complete" } : {},
-    );
+    const [userRecords, houseModel, userAgentDefault, gatewayRoot] = await Promise.all([
+      store.users.records.listByGateway(
+        bound.gatewayId,
+        completeOnly ? { openclawStatus: "complete" } : {},
+      ),
+      deps.resolveHouseModel(),
+      deps.resolveUserAgentDefault(),
+      store.gateways.roots.get(bound.gatewayId),
+    ]);
     const modelDials = {
-      freeTierModelRef: (await deps.resolveHouseModel()).ref,
-      userAgentDefault: await deps.resolveUserAgentDefault(),
+      freeTierModelRef: houseModel.ref,
+      userAgentDefault,
     };
-    const gatewayData = (await store.gateways.roots.get(bound.gatewayId)) ?? undefined;
-    const uids = userRecords.filter((userRecord) => userRecord.slug).map((userRecord) => userRecord.uid);
+    const gatewayData = gatewayRoot ?? undefined;
+    const namedUserRecords = userRecords.filter((userRecord) => Boolean(userRecord.slug));
+    const uids = namedUserRecords.map((userRecord) => userRecord.uid);
     const policies = await hostedRuntimePolicies(deps.readRuntimePolicies, uids, bound.gatewayId, res);
     if (policies === null) return;
     const accounts = await records.userDocuments.accounts(uids);
-    const users: FleetBrokerUserSnapshot[] = [];
-    for (const userRecord of userRecords) {
-      if (!userRecord.slug) continue;
-      let account = accounts.get(userRecord.uid);
-      if (account === undefined) {
-        logger.warn("[fleet-broker] assigned user account document missing; falling back to empty account metadata", {
-          uid: userRecord.uid,
+    const snapshots = await mapWithConcurrency(
+      namedUserRecords,
+      ASSIGNED_USER_SNAPSHOT_CONCURRENCY,
+      async (userRecord): Promise<FleetBrokerUserSnapshot | null> => {
+        let account = accounts.get(userRecord.uid);
+        if (account === undefined) {
+          logger.warn("[fleet-broker] assigned user account document missing; falling back to empty account metadata", {
+            uid: userRecord.uid,
+            gatewayId: bound.gatewayId,
+          });
+          account = {};
+        }
+        const snapshot = await loadSnapshot(deps, userRecord, account, {
           gatewayId: bound.gatewayId,
+          modelDials,
+          gatewayData,
         });
-        account = {};
-      }
-      const snapshot = await loadSnapshot(deps, userRecord, account, {
-        gatewayId: bound.gatewayId,
-        modelDials,
-        gatewayData,
-      });
-      if (snapshot) users.push({ ...snapshot, ...policies?.get(userRecord.uid) });
-    }
+        return snapshot ? { ...snapshot, ...policies?.get(userRecord.uid) } : null;
+      },
+    );
+    const users = snapshots.filter((snapshot): snapshot is FleetBrokerUserSnapshot => snapshot !== null);
     res.json({ users });
   });
 

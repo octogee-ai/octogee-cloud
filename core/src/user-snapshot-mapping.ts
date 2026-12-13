@@ -113,9 +113,10 @@ export async function collectStoredProjectAgentStates(
   state: Pick<PlatformStateRepositories, "workspaces" | "secrets">,
   uid: string,
   slug: string,
+  preloadedProjects?: readonly WorkspaceProject[] | Promise<readonly WorkspaceProject[]>,
 ): Promise<ProjectAgentStates> {
   const [projects, projectSecrets] = await Promise.all([
-    state.workspaces.projects.list(slug),
+    preloadedProjects ?? state.workspaces.projects.list(slug),
     state.secrets.list(uid, "project-agent-mattermost"),
   ]);
   return projectAgentStatesFrom(projects.map(storedProjectAgentSource), projectSecrets);
