@@ -51,6 +51,9 @@ export interface CustomerSnapshot {
   }>;
 }
 
+export const LIVE_HANDOFF_BUILD_MISMATCH =
+  "Live handoff requires the same verified OpenClaw build on source and target. Placement otherwise requires durable rebuild.";
+
 export const GATEWAY_HEARTBEAT_INTERVAL_MS = 15_000;
 
 export const GATEWAY_UNREACHABLE_AFTER_MS = 3 * 60_000;

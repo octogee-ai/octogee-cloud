@@ -1397,9 +1397,18 @@ the customer receives a normal return request (202, or 200 if already requested)
 A stale lease or mismatched allocation returns 409. Wait for placement to move
 to Shared and the Builder to park before counting a successful return.
 
+An assigned Builder can return to a replacement Shared gateway when both
+gateways verify the same full OpenClaw source revision. Each gateway must
+still match its own immutable release. Cloud checks the revision again
+before transferring the agent stores and before committing the move.
+A different OpenClaw revision still requires a durable rebuild.
+
 `POST /users/:uid/activation-lease/return/retry` takes only
 `{"operationId":"builder-return-iso-ada-g1"}`. Use the current returning lease's
-`returnOperationId`. A stale lease, competing migration or ineligible failure
+`returnOperationId`. A build mismatch that stopped the return before any
+migration step or scheduler handoff can be retried while the Builder still
+serves the user. Placement verifies the selected destination again.
+A stale lease, competing migration or ineligible failure
 returns 409. Cloud records the authenticated operator and returns 202 with
 `{"status":"return-retried","operationId":"builder-return-iso-ada-g1"}`
 when it accepts the request. A dry run checks the lease and operation without

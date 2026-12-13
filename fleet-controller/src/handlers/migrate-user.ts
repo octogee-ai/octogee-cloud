@@ -4,11 +4,11 @@ import { isDeepStrictEqual } from "node:util";
 import { reconcileSharedReturnStores, SharedStoreConflict, type VerifySharedStores, armAutomaticSharedRebuild, beginAutomaticSharedExclusion, canRestoreAutomaticSharedSourceAgentStores, recordAutomaticSharedPreflight, recordAutomaticSharedSourceExclusion,
   reserveAutomaticSharedRebuild, saveAutomaticSharedRebuild, setAutomaticSharedSourceRollback, DurableRebuildApprovalChangedError, SharedRetirementJournalMissingError, SharedRebuildRetryRefused, normalizeDurableConfigOmissions, readDurableRebuildRequest, type DurableRebuildDisks, type DurableRebuildRequest, type DurableRebuildRestore, type DurableRebuildWriters } from "@octogee/core/durable-user-rebuild";
 import type { PlatformStateStore } from "@octogee/core/platform-state";
-import { compareVerifiedOpenClawBuilds, type CompareInstalledOpenClaw, type RebuildProof, type VerifiedOpenClawBuild } from "../lib/verified-openclaw-build.js";
+import { compareOpenClawRevisions, compareVerifiedOpenClawBuilds, type CompareInstalledOpenClaw, type RebuildProof, type VerifiedOpenClawBuild } from "../lib/verified-openclaw-build.js";
 import type { ComparePairedSharedRuntime } from "../lib/paired-shared-runtime-comparison.js";
 import type { DisklessSharedRecoveryInput, DisklessSharedRestore, readDisklessActivationWriterExcluded } from "@octogee/core/fleet-state";
 import type { FleetBrokerUserRestoreAuthority } from "@octogee/shared/types/fleet-broker";
-import { DISKLESS_ACTIVATION_WRITER_EXCLUDED } from "@octogee/shared/types/isolated-operation-ids";
+import { DISKLESS_ACTIVATION_WRITER_EXCLUDED, isUserReturnOperationIdFor } from "@octogee/shared/types/isolated-operation-ids";
 import { sourceTransferBlocksRelease } from '../lib/source-transfer-execution.js';
 import type { RetainedSourceContext } from '../lib/retained-source-transfer.js';
 import { planDisklessScheduleRecovery, stageDisklessScheduleRecovery } from "../lib/diskless-schedule-recovery.js";
@@ -28,6 +28,7 @@ import {
 import { PendingUserRestoreError } from "../operation-context.js";
 import {
   ADD_USER_DEADLINE_MS,
+  LIVE_HANDOFF_BUILD_MISMATCH,
   MIGRATION_QUIESCE_TIMEOUT_MS,
   MIGRATION_VERIFY_DEFAULT_AGENT_ATTACH_IN_PROGRESS,
   type MigrationProgressRequestBody,
@@ -485,7 +486,7 @@ async function runOrdinaryV2Iteration(
       throw new Error("durable user migration V2 scope changed");
     }
     if (!isAbortPhase(execution.state.phase) && !isUserMigrationV2PostIntent(execution.state)) {
-      await assertLiveHandoffOpenClawBuild(execution.input.deps, durableMigrationTargets(execution.state));
+      await assertLiveHandoffOpenClawBuild(execution.input.deps, execution.input.op, durableMigrationTargets(execution.state));
     }
     if (execution.state.phase === "initialized") {
       await assertV2InitialBindings(execution.state, execution.input.deps);
@@ -927,7 +928,7 @@ async function runNativeReturn(input: NativeReturnProvision): Promise<OperationR
     }
     await closeSourceForNativeReturnProvision(input, client, step, handoff);
     await step("cutover-firestore", async () => {
-      await assertLiveHandoffOpenClawBuild(deps, targets);
+      await assertLiveHandoffOpenClawBuild(deps, input.op, targets);
       await deps.commitCutover({
         uid,
         slug,
@@ -1026,7 +1027,7 @@ async function closeSourceForNativeReturnProvision(
   handoff.forwardRecovery = nativeSourceFlushedCheckpoint(handoff, targets.fromEpoch);
   await input.ctx.persistSchedulerHandoff(handoff);
   await step("transfer-agent-store", async () => {
-    await assertLiveHandoffOpenClawBuild(input.deps, targets);
+    await assertLiveHandoffOpenClawBuild(input.deps, input.op, targets);
     const transferred = await client.transferState({
       migrationId, slug, fromGatewayId: targets.fromGatewayId, toGatewayId: targets.toGatewayId,
       mode: "final", includeActivationManifest: true,
@@ -2226,8 +2227,14 @@ function measuredPeerMatches(before: VerifiedOpenClawBuild, after: VerifiedOpenC
     before.observedImageReference === after.observedImageReference;
 }
 
+function isAssignedBuilderReturn(op: Operation, targets: MigrationTargets): boolean {
+  return op.origin === "automatic" && op.input.source === "builder-activation-lease" &&
+    op.input.fromGatewayId === targets.fromGatewayId && isUserReturnOperationIdFor(op.id, targets.fromGatewayId) &&
+    targets.sourceAssignmentMode === "assigned" && targets.fromGatewayClass === "isolated" && targets.toGatewayClass === "shared";
+}
+
 async function assertLiveHandoffOpenClawBuild(
-  deps: MigrateUserDeps, targets: MigrationTargets, unproven: "refuse" | "wait" = "refuse",
+  deps: MigrateUserDeps, op: Operation, targets: MigrationTargets, unproven: "refuse" | "wait" = "refuse",
 ): Promise<void> {
   const readPair = () => Promise.all([
     deps.readOpenClawBuild(targets.fromGatewayId, targets.fromRelease),
@@ -2240,7 +2247,8 @@ async function assertLiveHandoffOpenClawBuild(
       `gateway compatibility pending: status 503: live handoff waits for ${pending} to report a verified OpenClaw build`,
     );
   }
-  if (await compareVerifiedOpenClawBuilds(source, target) === "same") return;
+  const compare = isAssignedBuilderReturn(op, targets) ? compareOpenClawRevisions : compareVerifiedOpenClawBuilds;
+  if (await compare(source, target) === "same") return;
   const comparison = await confirmMeasuredOpenClawPair(readPair, source, target, deps, targets);
   if (comparison === "same") return;
   if (comparison === "unavailable" && unproven === "wait") {
@@ -2249,11 +2257,11 @@ async function assertLiveHandoffOpenClawBuild(
   if (comparison === "changed" && unproven === "wait") {
     throw new GatewayCompatibilityPendingError("gateway compatibility pending: status 503: observed OpenClaw runtime changed during verification");
   }
-  throw new Error("Live handoff requires the same verified OpenClaw build on source and target. Placement otherwise requires durable rebuild.");
+  throw new Error(LIVE_HANDOFF_BUILD_MISMATCH);
 }
 
 async function assertPreparationOpenClawBuild(deps: MigrateUserDeps, op: Operation, targets: MigrationTargets): Promise<void> {
-  await assertLiveHandoffOpenClawBuild(deps, targets, op.schedulerHandoff === undefined ? "wait" : "refuse");
+  await assertLiveHandoffOpenClawBuild(deps, op, targets, op.schedulerHandoff === undefined ? "wait" : "refuse");
 }
 
 async function selectAutomaticSharedRebuild(deps: MigrateUserDeps, operation: Operation, targets: MigrationTargets,
@@ -2626,12 +2634,12 @@ async function executeMigrationAttempt(
   const guardedClient: MigrationClient = {
     ...transferClient,
     transferState: async (request) => {
-      await assertLiveHandoffOpenClawBuild(deps, prepared.targets);
+      await assertLiveHandoffOpenClawBuild(deps, op, prepared.targets);
       return transferClient.transferState(request);
     },
     verifyTarget: async (request) => {
       const result = await transferClient.verifyTarget(request);
-      await assertLiveHandoffOpenClawBuild(deps, prepared.targets);
+      await assertLiveHandoffOpenClawBuild(deps, op, prepared.targets);
       return result;
     },
   };
