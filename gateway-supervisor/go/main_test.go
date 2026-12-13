@@ -39,7 +39,6 @@ func TestResolveDispatch(t *testing.T) {
 		"held-native-offline-maintenance",
 		"prepare-openclaw-sqlite-journals",
 		"pre-boot-config",
-		"provisioner",
 	}
 
 	for _, name := range supported {
@@ -59,7 +58,7 @@ func TestResolveDispatch(t *testing.T) {
 		}
 	}
 
-	for _, unsupported := range []string{"unported-entrypoint", ""} {
+	for _, unsupported := range []string{"unported-entrypoint", "provisioner", ""} {
 		_, _, code, hasFn := resolveDispatch([]string{"octogee-supervisor", "--supports", unsupported})
 		if hasFn || code != 1 {
 			t.Fatalf("--supports %q: got code=%d hasFn=%v, want code=1 hasFn=false", unsupported, code, hasFn)
