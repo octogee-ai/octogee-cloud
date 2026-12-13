@@ -78,7 +78,10 @@ describe("native VM bootstrap supervision", () => {
       expect((await stat(`${root}/state/tokens`)).mode & 0o777).toBe(0o700);
       expect(events.filter((args) => args[0] === "stop")).toEqual([["stop", "--time", "20", "octo-gateway-agent"]]);
       expect(events.filter((args) => args[0] === "rm")).toEqual([["rm", "-f", "octo-gateway-agent"]]);
-      expect(events.find((args) => args[0] === "run")).toContain(`OCTOGEE_REGISTRY_CREDENTIALS=${providers}`);
+      const runArgs = events.find((args) => args[0] === "run");
+      expect(runArgs).toContain(`OCTOGEE_REGISTRY_CREDENTIALS=${providers}`);
+      expect(runArgs?.at(-1)).toContain("/usr/local/bin/octogee-vm-gateway-agent");
+      expect(runArgs?.at(-1)).toContain("/octogee/scripts/entrypoints/vm-gateway-agent.ts");
       const dockerVerbs = events.filter((args) => args[0] !== "ufw").map((args) => args.slice(0, 2).join(" "));
       expect(dockerVerbs.slice(0, 2)).toEqual(["image inspect", "pull -q"]);
       expect(events.some((args) => args[0] === "login" || args[0] === "logout")).toBe(false);

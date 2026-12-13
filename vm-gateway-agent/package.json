@@ -9,10 +9,9 @@
     "dist"
   ],
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.json",
-    "start": "node dist/main.js",
-    "test": "vitest run",
-    "typecheck": "tsc --noEmit -p tsconfig.spec.json"
+    "build": "CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o dist/octogee-vm-gateway-agent .",
+    "test": "go test -race -timeout 60s ./...",
+    "typecheck": "test -z \"$(gofmt -l .)\" && go vet ./..."
   },
   "engines": {
     "node": ">=24"
