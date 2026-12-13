@@ -199,6 +199,45 @@ func RunSweepExpired(ctx context.Context, env map[string]string, storeOverride *
 	return res, nil
 }
 
+func RunMigratePlatformState(ctx context.Context, env map[string]string) (platformstate.MigrationResult, error) {
+	if env == nil {
+		env = envMapFromOS()
+	}
+	deploymentTargetID := strings.TrimSpace(env["DEPLOYMENT_TARGET_ID"])
+	if deploymentTargetID == "" {
+		return platformstate.MigrationResult{}, errors.New("DEPLOYMENT_TARGET_ID is required to migrate the platform database")
+	}
+	settings, err := platformstate.SettingsFromEnv(env)
+	if err != nil {
+		return platformstate.MigrationResult{}, err
+	}
+	pool, err := platformstate.NewPool(ctx, settings, "platform-state-migrate")
+	if err != nil {
+		return platformstate.MigrationResult{}, err
+	}
+	defer pool.Close()
+
+	schema := strings.TrimSpace(env["PLATFORM_STATE_SCHEMA"])
+	if schema == "" {
+		schema = platformstate.DefaultSchema
+	}
+	if cutoverSource := strings.TrimSpace(env["PLATFORM_DB_CUTOVER_IMPORT_SOURCE_PROJECT"]); cutoverSource != "" {
+		if err := platformstate.AssertDeploymentTarget(ctx, pool, deploymentTargetID, schema); err != nil {
+			return platformstate.MigrationResult{}, err
+		}
+		var ok int
+		query := fmt.Sprintf("SELECT 1 FROM \"%s_cutover\".import_ledger WHERE singleton AND target_id = $1 AND source_project = $2 AND row_count > 0 AND completed_at > 0", strings.ReplaceAll(schema, "\"", "\"\""))
+		if qErr := pool.QueryRow(ctx, query, deploymentTargetID, cutoverSource).Scan(&ok); qErr != nil || ok != 1 {
+			return platformstate.MigrationResult{}, fmt.Errorf("no completed platform state import for %s", deploymentTargetID)
+		}
+	}
+	return platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{
+		Schema:             schema,
+		DeploymentTargetID: deploymentTargetID,
+		RuntimeRole:        strings.TrimSpace(env["PLATFORM_DB_RUNTIME_USER"]),
+	})
+}
+
 type Runtime struct {
 	server     *adminapi.Server
 	elector    *leader.Elector

@@ -27,6 +27,16 @@ func TestResolveCommand(t *testing.T) {
 			want: cmdSweepExpired,
 		},
 		{
+			name: "explicit migrate-platform-state subcommand",
+			args: []string{"/usr/local/bin/octogee-fleet-controller", "migrate-platform-state"},
+			want: cmdMigrate,
+		},
+		{
+			name: "tini node platform-state-migrate job command",
+			args: []string{"/usr/bin/tini", "--", "node", "dist/fleet-controller/src/platform-state-migrate.js"},
+			want: cmdMigrate,
+		},
+		{
 			name: "tini node controller entrypoint",
 			args: []string{"/usr/bin/tini", "--", "node", "dist/fleet-controller/src/main.js"},
 			want: cmdController,

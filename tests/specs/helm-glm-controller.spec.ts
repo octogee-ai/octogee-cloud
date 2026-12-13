@@ -101,7 +101,8 @@ describe("glm-controller chart", () => {
 
     expect(start).toBe("node dist/fleet-controller/src/main.js");
     expect(dockerfile).toContain("WORKDIR /app/fleet-controller\n");
-    expect(dockerfile).toContain('"node", "dist/fleet-controller/src/main.js"]');
+    expect(dockerfile).toContain("ln -s /usr/local/bin/octogee-fleet-controller /out/usr/local/bin/node");
+    expect(dockerfile).toContain('ENTRYPOINT ["/usr/local/bin/octogee-fleet-controller"]');
     expect(migration).toContain("dist/fleet-controller/src/platform-state-migrate.js");
   });
 

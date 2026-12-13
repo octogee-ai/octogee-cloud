@@ -19,6 +19,7 @@ const (
 	cmdController
 	cmdEdgeDefaultBackend
 	cmdSweepExpired
+	cmdMigrate
 )
 
 func resolveCommand(args []string) commandMode {
@@ -37,11 +38,16 @@ func resolveCommand(args []string) commandMode {
 			return cmdEdgeDefaultBackend
 		case "sweep-expired":
 			return cmdSweepExpired
+		case "migrate-platform-state":
+			return cmdMigrate
 		case "controller":
 			return cmdController
 		default:
 			if strings.HasSuffix(rest[len(rest)-1], "dist/fleet-controller/src/main.js") {
 				return cmdController
+			}
+			if strings.HasSuffix(rest[len(rest)-1], "dist/fleet-controller/src/platform-state-migrate.js") {
+				return cmdMigrate
 			}
 			return cmdUnknown
 		}
@@ -100,6 +106,9 @@ func resolveCommand(args []string) commandMode {
 		if strings.HasSuffix(arg, "dist/fleet-controller/src/main.js") {
 			return cmdController
 		}
+		if strings.HasSuffix(arg, "dist/fleet-controller/src/platform-state-migrate.js") {
+			return cmdMigrate
+		}
 		return cmdUnknown
 	}
 	return cmdUnknown
@@ -123,6 +132,14 @@ func run(ctx context.Context, args []string) int {
 			fmt.Fprintf(os.Stderr, "[platform-state-expiry] fatal: %s\n", err.Error())
 			return 1
 		}
+		return 0
+	case cmdMigrate:
+		res, err := controller.RunMigratePlatformState(ctx, nil)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[platform-state-migrate] fatal: %s\n", err.Error())
+			return 1
+		}
+		fmt.Fprintf(os.Stdout, "{\"message\":\"platform state schema is current\",\"version\":%d,\"applied\":%d}\n", res.Version, len(res.Applied))
 		return 0
 	case cmdController:
 		rt, err := controller.Start(ctx, controller.Options{})

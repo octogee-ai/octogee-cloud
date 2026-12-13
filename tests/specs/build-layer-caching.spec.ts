@@ -13,8 +13,8 @@ const dockerfileOrderingTargets = [
   },
   {
     file: "fleet-controller/Dockerfile",
-    depsMarker: "RUN pnpm install --frozen-lockfile --ignore-scripts --filter @octogee/fleet-controller...",
-    sourceMarker: "COPY fleet-controller/src ./fleet-controller/src",
+    depsMarker: "RUN cd fleet-controller/go && go mod download",
+    sourceMarker: "COPY fleet-controller/go/ ./fleet-controller/go/",
   },
   {
     file: "gateway-edge/Dockerfile",
