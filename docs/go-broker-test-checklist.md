@@ -27,6 +27,7 @@ The Go platform API now registers the product routes in shared/server/platform-a
 
 ## TEST release gates
 
-- [ ] Run disposable PostgreSQL integration tests with migrations and transaction contention, including concurrent authorization and delivery attempts.
+- [x] Exercise accounts, activation leases, agent lookups, project membership, schedule tickets, concurrent one-use ticket redemption and attachment revocation against disposable PostgreSQL 16.
+- [ ] Exercise concurrent project delivery against TEST with a real chat service.
 - [ ] Verify provider writes, retries, cleanup, gateway rollout and rollback with disposable TEST tenants.
 - [ ] Compare TypeScript and Go externally visible behavior and measure latency, memory and cold test runtime under the same load.

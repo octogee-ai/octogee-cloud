@@ -1,0 +1,96 @@
+package internalroutes
+
+import (
+	"context"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
+)
+
+func TestPostgresProductBroker(t *testing.T) {
+	if os.Getenv("OCTOGEE_TEST_POSTGRES_DSN") == "" {
+		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
+	}
+	ctx := context.Background()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	settings, err := platformstate.SettingsFromOS()
+	must(err)
+	pool, err := platformstate.NewPool(ctx, settings, "go-product-broker-test")
+	must(err)
+	defer pool.Close()
+	schema := randomPlatformID("broker_test_")
+	defer func() {
+		_, err := pool.Exec(ctx, "DROP SCHEMA IF EXISTS "+schema+" CASCADE")
+		if err != nil {
+			t.Error(err)
+		}
+	}()
+	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "go-ci-target"})
+	must(err)
+	enc, err := secretstore.NewRootKeyEncryptor("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
+	must(err)
+	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema, Encryptor: enc})
+	s := &FullPlatformStateAdapter{Store: db}
+	h := NewPlatformStateAPIHandler(PlatformStateAPIDeps{Store: s})
+	check := func(method, path, body string, code int, contains string) {
+		t.Helper()
+		r := productCall(h, method, path, body)
+		if r.Code != code || !strings.Contains(r.Body.String(), contains) {
+			t.Fatalf("%s %s returned %d %s", method, path, r.Code, r.Body)
+		}
+	}
+	check("PUT", "/users/u1/account", `{"name":"Alice","email":"account@example.test"}`, 201, `"uid":"u1"`)
+	check("PATCH", "/users/u1/account", `{"displayName":"Builder"}`, 200, `"displayName":"Builder"`)
+	check("POST", "/users/u1/activation-lease", `{"leaseId":"abc","generation":1,"status":"active","lastActiveAt":100}`, 200, `"generation":1`)
+	check("POST", "/users/u1/runtime-activity", `{"source":"chat","activeAt":900}`, 200, `"activeAt":900`)
+	check("POST", "/users/u1/activation-lease", `{"expectedGeneration":9}`, 409, "fence_mismatch")
+	check("GET", "/users/u1", "", 200, `"lastActivitySource":"chat"`)
+	must(db.Users.Admit(ctx, "u1", platformstate.AdmitUserInput{Slug: "alice", Persona: map[string]any{"name": "Alice"}, CreatedAt: int64(1000), ProvisioningStartedAt: int64(1000)}))
+	must(s.AddAgents(ctx, "u1", []string{"octogee-alice-coach"}))
+	check("GET", "/users/by-agent/octogee-alice-coach", "", 200, `"uid":"u1"`)
+	check("PUT", "/users/u1/agent-identity", `{"mattermostUserId":"abcdefghijklmnopqrstuvwxyz","syncMattermost":false}`, 200, `"mattermostUserId":"abcdefghijklmnopqrstuvwxyz"`)
+	must(s.PutWorkspace(ctx, map[string]any{"slug": "alice", "id": "ws1", "ownerUid": "u1", "ownerActive": true}))
+	must(db.Workspaces.ReserveProject(ctx, map[string]any{"workspaceSlug": "alice", "projectSlug": "app", "ownerUid": "u1", "agent": map[string]any{"status": "ready"}}))
+	check("PUT", "/workspaces/alice/projects/app/members/u1", `{"role":"owner","joinedAt":500}`, 200, `"uid":"u1"`)
+	check("GET", "/projects?ownerUid=u1", "", 200, `"projectSlug":"app"`)
+	check("GET", "/workspaces/alice?include=members,projects,agentIdentity", "", 200, `"mattermostUserId":"abcdefghijklmnopqrstuvwxyz"`)
+	must(s.PutScheduleTicket(ctx, platformstate.GatewayTicket{TicketID: "schedule-1", UID: "u1", GatewayID: "gw1", Grant: map[string]any{"jobId": "daily"}, ExpiresAt: 9999}))
+	ticket, err := s.GetGatewayTicket(ctx, "schedule-1")
+	must(err)
+	if ticket == nil || ticket.Grant["jobId"] != "daily" {
+		t.Fatal("schedule ticket missing")
+	}
+	must(s.CreateControlTicket(ctx, platformstate.ControlTicket{TicketHash: "dummy", UID: "u1", GatewayID: "gw1", Grant: map[string]any{}, CreatedAt: 1, ExpiresAt: 9999}))
+	results := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() { results <- s.MarkControlTicketRedeemed(ctx, "dummy", 1000) }()
+	}
+	var redeemed, refused int
+	for i := 0; i < 2; i++ {
+		err := <-results
+		var conflict *platformstate.FenceMismatchError
+		switch {
+		case err == nil:
+			redeemed++
+		case errors.As(err, &conflict):
+			refused++
+		default:
+			t.Fatal(err)
+		}
+	}
+	if redeemed != 1 || refused != 1 {
+		t.Fatalf("redemptions %d refused %d", redeemed, refused)
+	}
+	attachment := "attachment"
+	must(s.PutControlSession(ctx, platformstate.ControlSession{SessionHash: "session", GatewayID: "gw1", UID: "u1", Grant: map[string]any{}, ExpiresAt: 9999, AttachmentID: &attachment}))
+	check("DELETE", "/control-sessions/by-attachment/attachment", "", 200, `"deleted":1`)
+}
