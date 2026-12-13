@@ -232,7 +232,10 @@ func RunMain(ctx context.Context, lookup func(string) string, logger *servicelog
 	)
 
 	internalKey := lookup("OPENCLAW_GATEWAY_TOKEN")
+	subscriptions := &subscriptionWorker{ctx: ctx, dir: openclawDir, runner: "/octogee/scripts/shared-runners/openclaw-subscriptions.mjs"}
+	defer subscriptions.close()
 	handler := NewHTTPHandler(ServerOptions{
+		SubscriptionCall:   subscriptions.call,
 		GatewayID:          cfg.GatewayID,
 		Version:            cfg.Version,
 		OpenClawVersion:    openclawVersion,

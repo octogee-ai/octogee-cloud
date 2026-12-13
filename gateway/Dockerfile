@@ -119,6 +119,7 @@ RUN /octogee/scripts/node_modules/.bin/esbuild /octogee/scripts/entrypoints/sour
       --outfile=/octogee/scripts/source-transfer-stage.mjs
 RUN /octogee/scripts/node_modules/.bin/esbuild \
       /octogee/scripts/entrypoints/supervise-runner.ts \
+      /octogee/scripts/entrypoints/openclaw-subscriptions.ts \
       /octogee/scripts/entrypoints/provisioner.ts \
       /octogee/scripts/entrypoints/byosub-syncback-runner.ts \
       /octogee/scripts/entrypoints/runner-metrics-exporter.ts \

@@ -21,6 +21,7 @@ const (
 )
 
 type ServerOptions struct {
+	SubscriptionCall   subscriptionCall
 	GatewayID          string
 	Version            string
 	OpenClawVersion    string
@@ -373,11 +374,11 @@ func NewHTTPHandler(opts ServerOptions) http.Handler {
 		})
 	}
 
-	mountInternalAuthStatusRoutes(mux, opts.InternalServiceKey)
+	mountInternalAuthStatusRoutes(mux, opts.InternalServiceKey, opts.SubscriptionCall)
 	return mux
 }
 
-func mountInternalAuthStatusRoutes(mux *http.ServeMux, internalKey string) {
+func mountInternalAuthStatusRoutes(mux *http.ServeMux, internalKey string, call subscriptionCall) {
 	requireKey := func(w http.ResponseWriter, r *http.Request, disabledMsg string) bool {
 		if strings.TrimSpace(internalKey) == "" {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": disabledMsg})
@@ -390,57 +391,55 @@ func mountInternalAuthStatusRoutes(mux *http.ServeMux, internalKey string) {
 		return true
 	}
 
-	for _, prefix := range []struct {
-		base        string
-		disabledMsg string
-	}{
-		{"/internal/byosub/device-auth", "BYOSub device-auth internal auth is not configured"},
-		{"/internal/byosub/claude-sso", "Claude SSO internal auth is not configured"},
-		{"/internal/byosub/google-plan", "Google plan OAuth internal auth is not configured"},
-	} {
-		p := prefix
-		mux.HandleFunc("POST "+p.base+"/start", func(w http.ResponseWriter, r *http.Request) {
-			if !requireKey(w, r, p.disabledMsg) {
-				return
-			}
-			var body struct {
-				AgentID string `json:"agentId"`
-			}
-			raw, _ := readLimitedRawBody(r, 64*1024)
-			if json.Unmarshal([]byte(raw), &body) != nil || body.AgentID == "" {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "agentId required"})
-				return
-			}
-			if !prebootconfig.IsSafeAgentID(body.AgentID) {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "agentId is not path-safe"})
-				return
-			}
-			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "flow runner unavailable"})
-		})
-		mux.HandleFunc("GET "+p.base+"/status/{flowId}", func(w http.ResponseWriter, r *http.Request) {
-			if !requireKey(w, r, p.disabledMsg) {
-				return
-			}
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": "flow not found"})
-		})
-	}
-	for _, base := range []string{"/internal/byosub/claude-sso", "/internal/byosub/google-plan"} {
-		b := base
-		mux.HandleFunc("POST "+b+"/submit", func(w http.ResponseWriter, r *http.Request) {
-			if !requireKey(w, r, "auth submit not configured") {
-				return
-			}
-			var body struct {
-				FlowID string `json:"flowId"`
-				Code   string `json:"code"`
-			}
-			raw, _ := readLimitedRawBody(r, 64*1024)
-			if json.Unmarshal([]byte(raw), &body) != nil || body.FlowID == "" || body.Code == "" {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "flowId and code required"})
-				return
-			}
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": "flow not found"})
-		})
+	for provider, label := range map[string]string{"device-auth": "BYOSub device-auth", "claude-sso": "Claude SSO", "google-plan": "Google plan OAuth"} {
+		base := "/internal/byosub/" + provider
+		route := func(pattern, action string) {
+			mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+				if !requireKey(w, r, label+" internal auth is not configured") {
+					return
+				}
+				input := subscriptionInput{}
+				if action == "status" {
+					input.FlowID = r.PathValue("flowId")
+				} else {
+					raw, err := readLimitedRawBody(r, 64*1024)
+					if err != nil || json.Unmarshal([]byte(raw), &input) != nil {
+						input = subscriptionInput{}
+					}
+					if action == "start" {
+						if input.AgentID == "" {
+							writeJSON(w, 400, map[string]string{"error": "agentId required"})
+							return
+						}
+						if !prebootconfig.IsSafeAgentID(input.AgentID) {
+							writeJSON(w, 400, map[string]string{"error": "agentId is not path-safe"})
+							return
+						}
+					} else if input.FlowID == "" || input.Code == "" {
+						writeJSON(w, 400, map[string]string{"error": "flowId and code required"})
+						return
+					}
+				}
+				input.Action = action
+				if call != nil {
+					value, err := call(r.Context(), provider, input)
+					if err == nil {
+						if len(value) == 0 || string(value) == "null" {
+							writeJSON(w, 404, map[string]string{"error": "flow not found"})
+							return
+						}
+						writeJSON(w, 200, value)
+						return
+					}
+				}
+				writeJSON(w, 503, map[string]string{"error": label + " unavailable"})
+			})
+		}
+		route("POST "+base+"/start", "start")
+		route("GET "+base+"/status/{flowId}", "status")
+		if provider != "device-auth" {
+			route("POST "+base+"/submit", "submit")
+		}
 	}
 }
 
