@@ -409,6 +409,9 @@ func handleUserSnapshot(w http.ResponseWriter, r *http.Request, deps FleetDeps) 
 	if !ok {
 		return
 	}
+	if handleConfigPreflight(w, r, deps, b, body) {
+		return
+	}
 	uid := stringField(body, "uid")
 	if uid == "" {
 		server.WriteError(w, 400, "uid_required")

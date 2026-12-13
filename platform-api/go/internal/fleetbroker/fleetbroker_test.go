@@ -244,6 +244,9 @@ func (s *mockFleetStore) GetFleetRegistry(_ context.Context, gwID string) (*plat
 
 func (s *mockFleetStore) PatchFleetRegistry(_ context.Context, gwID string, patch map[string]any, _ string) error {
 	if fr := s.fleet[gwID]; fr != nil {
+		if heartbeat := asObject(patch["heartbeat"]); heartbeat != nil {
+			fr.Heartbeat = heartbeat
+		}
 		if cp := asObject(patch["vmHome"]); cp != nil {
 			fr.VMHome = cp
 		}
@@ -528,8 +531,8 @@ func TestFleetBrokerRoutesEndToEnd(t *testing.T) {
 		t.Fatalf("ephemeral-writer/claim failed: %d %s", recClaim.Code, recClaim.Body.String())
 	}
 
-	recStatus := callRoute("/system-config-status", `{"status":{"state":"clean","acceptedCommit":"0123456789abcdef0123456789abcdef01234567"}}`, gwBound)
-	if recStatus.Code != http.StatusOK {
+	recStatus := callRoute("/system-config-status", `{"revisionId":"gw1","status":{"state":"clean","acceptedCommit":"0123456789abcdef0123456789abcdef01234567"}}`, gwBound)
+	if recStatus.Code != http.StatusNoContent {
 		t.Fatalf("system-config-status failed: %d %s", recStatus.Code, recStatus.Body.String())
 	}
 

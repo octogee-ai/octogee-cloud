@@ -103,13 +103,14 @@ func handleSystemConfigStatus(w http.ResponseWriter, r *http.Request, deps Fleet
 		return
 	}
 	statusMap, _ := body["status"].(map[string]any)
-	if statusMap == nil {
-		server.WriteError(w, http.StatusBadRequest, "status object required")
+	if observedConfig(statusMap) == nil {
+		server.WriteError(w, 400, "invalid_system_config_status")
 		return
 	}
 	revisionID := stringField(body, "revisionId")
-	if revisionID == "" {
-		revisionID = bound.GatewayID
+	if !gatewayPod(bound) || revisionID != bound.GatewayID {
+		server.WriteError(w, 403, "forbidden")
+		return
 	}
 	nowMs := time.Now().UnixMilli()
 	if deps.Now != nil {
@@ -121,10 +122,10 @@ func handleSystemConfigStatus(w http.ResponseWriter, r *http.Request, deps Fleet
 		return
 	}
 	if !updated {
-		server.WriteError(w, http.StatusNotFound, "not_found")
+		server.WriteError(w, 409, "revision_not_serving_gateway")
 		return
 	}
-	server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+	w.WriteHeader(204)
 }
 
 func handlePrestopFlush(w http.ResponseWriter, r *http.Request, deps FleetDeps) {

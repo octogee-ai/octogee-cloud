@@ -11,7 +11,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
@@ -224,66 +223,4 @@ func VmCheckpointCursor(runtime *platformstate.FleetRegistryRecord, instanceID s
 	raw, _ := json.Marshal([]any{runtime.GatewayID, instanceID, []any{returnOpID, reqAt, compAt}})
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
-}
-
-func RecordRevisionSystemConfigStatus(ctx context.Context, store FleetBrokerStore, gatewayID, revisionID string, status map[string]any, podUID, podName, writerUID string, nowMs int64) (bool, error) {
-	if revisionID != gatewayID {
-		return false, nil
-	}
-	runtime, err := store.GetFleetRegistry(ctx, gatewayID)
-	if err != nil || runtime == nil {
-		return false, err
-	}
-	var checkpoint any
-	if stateStr, _ := status["state"].(string); stateStr == "clean" && podUID != "" && podName != "" {
-		if commitStr, _ := status["acceptedCommit"].(string); gitCommitHexRe.MatchString(commitStr) {
-			root, _ := store.GetGatewayRoot(ctx, gatewayID)
-			if root != nil && root.EphemeralWriter != nil {
-				wPodUID, _ := root.EphemeralWriter["podUid"].(string)
-				wPodName, _ := root.EphemeralWriter["podName"].(string)
-				if root.EphemeralWriter["exclusion"] == nil && wPodUID == podUID && wPodName == podName {
-					if root.GatewayClass == "isolated" && root.OwnerUID != nil && *root.OwnerUID == writerUID {
-						checkpoint = map[string]any{
-							"uid":        writerUID,
-							"podUid":     podUID,
-							"commit":     commitStr,
-							"observedAt": nowMs,
-						}
-					} else if root.GatewayClass == "shared" && root.OwnerUID == nil && writerUID == "" {
-						assignments, _ := store.ListAssignments(ctx, gatewayID)
-						if len(assignments) == 1 && assignments[0].State == "serving" {
-							checkpoint = map[string]any{
-								"uid":             assignments[0].UID,
-								"assignmentEpoch": assignments[0].Epoch,
-								"podUid":          podUID,
-								"commit":          commitStr,
-								"observedAt":      nowMs,
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-	hb := make(map[string]any, len(runtime.Heartbeat)+1)
-	for k, v := range runtime.Heartbeat {
-		hb[k] = v
-	}
-	nextStatus := make(map[string]any, len(status)+2)
-	for k, v := range status {
-		nextStatus[k] = v
-	}
-	if checkpoint != nil {
-		nextStatus["acceptedCheckpoint"] = checkpoint
-	} else if existingCS, _ := runtime.Heartbeat["configStatus"].(map[string]any); existingCS != nil {
-		if existingCP, exists := existingCS["acceptedCheckpoint"]; exists {
-			nextStatus["acceptedCheckpoint"] = existingCP
-		}
-	}
-	nextStatus["observedAt"] = time.UnixMilli(nowMs).UnixMilli()
-	hb["configStatus"] = nextStatus
-	if err := store.PatchFleetRegistry(ctx, gatewayID, map[string]any{"heartbeat": hb}, runtime.Revision); err != nil {
-		return false, err
-	}
-	return true, nil
 }
