@@ -89,7 +89,7 @@ func handleListGateways(deps *ServerDeps) http.HandlerFunc {
 			diagByGw, _ = deps.ReadGatewayPodDiagnosticsBatch(ctx, ids)
 		}
 
-		var gateways []map[string]any
+		gateways := []map[string]any{}
 		var totalRunning, totalHealthy, totalAssigned int
 		for _, root := range roots {
 			if root.DesiredStatus == "retired" && !includeRetired {
@@ -100,24 +100,8 @@ func handleListGateways(deps *ServerDeps) http.HandlerFunc {
 			if root.GatewayClass != "" {
 				gwClass = root.GatewayClass
 			}
-			hbStatus := "unknown"
-			mountedCount := 0
-			var lastHbAt any
-			var version any
-			if hasRT {
-				if s := asString(rt.Heartbeat["status"]); s != "" {
-					hbStatus = s
-				}
-				if mc, ok := rt.Heartbeat["mountedCustomers"].([]any); ok {
-					mountedCount = len(mc)
-				}
-				if lh, ok := rt.Heartbeat["lastHeartbeatAt"]; ok {
-					lastHbAt = lh
-				}
-				if v, ok := rt.Heartbeat["version"]; ok {
-					version = v
-				}
-			}
+			hbStatus, version, lastHbAt, mounted := gatewayTelemetry(root, rt, deps.Now().UnixMilli())
+			mountedCount := len(mounted)
 			gwAssign := assignByGw[root.GatewayID]
 			totalAssigned += len(gwAssign)
 			if root.DesiredStatus == "running" {
@@ -135,6 +119,11 @@ func handleListGateways(deps *ServerDeps) http.HandlerFunc {
 				"liveRelease":       root.LiveRelease,
 				"latestRelease":     root.LatestRelease,
 				"ownerUid":          root.OwnerUID,
+				"ownerId":           root.OwnerUID,
+				"imageTag":          version,
+				"openclawVersion":   rt.Heartbeat["openclawVersion"],
+				"mountedUsers":      mounted,
+				"lastError":         rt.LastError,
 				"builderSlug":       root.BuilderSlug,
 				"sizingProfile":     root.SizingProfile,
 				"agentStoreShardId": root.AgentStoreShardID,

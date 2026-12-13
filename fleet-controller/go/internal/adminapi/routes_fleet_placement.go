@@ -164,16 +164,27 @@ func handleGetPlacement(deps *ServerDeps) http.HandlerFunc {
 			writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
 			return
 		}
-		runtimes, _ := deps.Store.FleetRegistry.List(ctx, "")
-		cfg, _ := deps.Store.Config.GetOrchestrator(ctx)
-		writeJSON(w, http.StatusOK, map[string]any{
-			"gateways":    roots,
-			"runtimes":    runtimes,
-			"users":       users,
-			"assignments": assignments,
-			"config":      cfg,
-			"generatedAt": deps.Now().UTC().Format(time.RFC3339Nano),
-		})
+		runtimes, err := deps.Store.FleetRegistry.List(ctx, "")
+		if err != nil {
+			writeClientError(w, 500, errInternalError, err.Error())
+			return
+		}
+		accounts, err := deps.Store.UserAccounts.ListAll(ctx)
+		if err != nil {
+			writeClientError(w, 500, errInternalError, err.Error())
+			return
+		}
+		ops, err := deps.Store.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
+		if err != nil {
+			writeClientError(w, 500, errInternalError, err.Error())
+			return
+		}
+		cfg, err := deps.Store.Config.GetOrchestrator(ctx)
+		if err != nil {
+			writeClientError(w, 500, errInternalError, err.Error())
+			return
+		}
+		writeJSON(w, 200, placementView(roots, runtimes, users, assignments, accounts, ops, cfg, deps.Now()))
 	}
 }
 
