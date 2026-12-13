@@ -616,29 +616,27 @@ func TestAgentRunLoopWatchersAndStandby(t *testing.T) {
 	})
 
 	t.Run("forwards host journal even without bundle and handles missing agent image", func(t *testing.T) {
-		var ticks atomic.Int32
-		h := newAgentHarness(func() (int, any) { return 500, map[string]any{"error": "unavailable"} }, newAtomicClock(1_000), nil, nil, nil, "")
-		h.meta.preemptedFn = func(context.Context, bool) (bool, error) { return true, nil }
-		RunVmGatewayAgent(context.Background(), h.d, RunAgentOptions{
-			Sleep: func(context.Context, time.Duration) {},
-			Stop: func() bool {
-				return ticks.Add(1) > 1
-			},
-		})
-		if !h.docker.containers["octo-journal-forward"].Running || h.docker.containers["octo-journal-forward"].Config["Image"] != "sha256:agent" {
-			t.Fatalf("expected running journal forwarder, got %+v", h.docker.containers["octo-journal-forward"])
+		runOnce := func(status int, problem string, missingImage bool) *agentTestHarness {
+			var requested atomic.Bool
+			h := newAgentHarness(func() (int, any) {
+				requested.Store(true)
+				return status, map[string]any{"error": problem}
+			}, newAtomicClock(1_000), nil, nil, nil, "")
+			if missingImage {
+				h.docker.agentImage = nil
+			}
+			h.meta.preemptedFn = func(context.Context, bool) (bool, error) { return true, nil }
+			RunVmGatewayAgent(context.Background(), h.d, RunAgentOptions{
+				Sleep: func(context.Context, time.Duration) {},
+				Stop:  requested.Load,
+			})
+			return h
 		}
-
-		var ticks2 atomic.Int32
-		h2 := newAgentHarness(func() (int, any) { return 404, map[string]any{"error": "not_rendered"} }, newAtomicClock(1_000), nil, nil, nil, "")
-		h2.docker.agentImage = nil
-		h2.meta.preemptedFn = func(context.Context, bool) (bool, error) { return true, nil }
-		RunVmGatewayAgent(context.Background(), h2.d, RunAgentOptions{
-			Sleep: func(context.Context, time.Duration) {},
-			Stop: func() bool {
-				return ticks2.Add(1) > 1
-			},
-		})
+		h := runOnce(500, "unavailable", false)
+		if journal := h.docker.containers["octo-journal-forward"]; journal == nil || !journal.Running || journal.Config["Image"] != "sha256:agent" {
+			t.Fatalf("expected running journal forwarder, got %+v", journal)
+		}
+		h2 := runOnce(404, "not_rendered", true)
 		if h2.docker.containers["octo-journal-forward"] != nil || !h2.logs.contains("journal forwarding unavailable") || !h2.logs.contains("runtime bundle not rendered yet") {
 			t.Fatalf("expected graceful degradation logs, got %+v", h2.logs.entries)
 		}
