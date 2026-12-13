@@ -64,7 +64,12 @@ func (m *mockPlatformStore) FindUserBySlug(_ context.Context, slug string) (*pla
 	}
 	return nil, nil
 }
-func (m *mockPlatformStore) PatchUser(_ context.Context, _ string, _ map[string]any, _ *platformstate.UserFence) error {
+func (m *mockPlatformStore) PatchUser(_ context.Context, uid string, patch map[string]any, _ *platformstate.UserFence) error {
+	if u := m.users[uid]; u != nil {
+		if name, ok := patch["displayName"].(string); ok {
+			u.DisplayName = &name
+		}
+	}
 	return nil
 }
 func (m *mockPlatformStore) GetUserAccount(_ context.Context, uid string) (*platformstate.UserAccountRecord, error) {
@@ -181,7 +186,29 @@ func (m *mockPlatformStore) DeleteProjectMember(_ context.Context, _, _, _ strin
 func (m *mockPlatformStore) GetModelCredential(_ context.Context, _ string) (*platformstate.ModelCredentialRecord, error) {
 	return nil, nil
 }
-func (m *mockPlatformStore) SetActivationLease(_ context.Context, _ string, _ any) error { return nil }
+func (m *mockPlatformStore) LeaseTransaction(_ context.Context, fn func(LeaseStore) error) error {
+	return fn(m)
+}
+func (m *mockPlatformStore) SetActivationLease(_ context.Context, uid string, lease map[string]any, fence platformstate.ActivationLeaseFence) error {
+	cur := m.users[uid].ActivationLease
+	if !fence.HasLeaseID || !fence.HasGeneration || ((cur == nil) != (fence.LeaseID == nil)) || ((cur == nil) != (fence.Generation == nil)) || cur != nil && (cur["leaseId"] != *fence.LeaseID || agentNumber(cur["generation"]) != int64(*fence.Generation)) {
+		return &platformstate.FenceMismatchError{}
+	}
+	if len(fence.Statuses) > 0 {
+		match := false
+		for _, v := range fence.Statuses {
+			match = match || cur["status"] == v
+		}
+		if !match {
+			return &platformstate.FenceMismatchError{}
+		}
+	}
+	m.users[uid].ActivationLease = lease
+	return nil
+}
+func (m *mockPlatformStore) GetAssignment(_ context.Context, gw, uid string) (*platformstate.GatewayAssignment, error) {
+	return &platformstate.GatewayAssignment{GatewayID: gw, UID: uid, Epoch: 7, State: "serving"}, nil
+}
 func (m *mockPlatformStore) CreateDeletionJob(_ context.Context, _ map[string]any) error {
 	return nil
 }
@@ -215,7 +242,7 @@ func TestPlatformStateAPIAndGiteaAdminRoutes(t *testing.T) {
 	reqPutAcc := httptest.NewRequest(http.MethodPut, "/users/u1/account", strings.NewReader(`{"name":"Alice","email":"alice@example.com"}`)).WithContext(platCtx)
 	recPutAcc := httptest.NewRecorder()
 	h.ServeHTTP(recPutAcc, reqPutAcc)
-	if recPutAcc.Code != http.StatusOK {
+	if recPutAcc.Code != http.StatusCreated {
 		t.Fatalf("put account failed: %d %s", recPutAcc.Code, recPutAcc.Body.String())
 	}
 
@@ -413,4 +440,10 @@ func (m *mockPlatformStore) MarkControlTicketRedeemed(_ context.Context, id stri
 	}
 	m.ticket.RedeemedAt = &now
 	return nil
+}
+func (m *mockPlatformStore) PutAgentIdentity(context.Context, string, string, int64) error {
+	return nil
+}
+func (m *mockPlatformStore) SubscriptionSummaries(context.Context, string) ([]map[string]any, error) {
+	return nil, nil
 }

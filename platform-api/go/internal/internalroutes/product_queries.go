@@ -22,12 +22,35 @@ func productChannelScope(r *http.Request) platformstate.WorkspaceChannelScope {
 	}
 	return scope
 }
-func publicCredential(uid string, c *platformstate.ModelCredentialRecord) map[string]any {
+func publicCredential(uid string, c *platformstate.ModelCredentialRecord, links []map[string]any) map[string]any {
 	out := map[string]any{"uid": uid, "provider": nil, "mode": nil, "connected": false, "status": nil, "reasonCode": nil, "fingerprint": nil, "baseUrl": nil, "model": nil, "subscriptionStatus": nil, "subscriptions": []any{}, "updatedAt": nil}
 	if c != nil {
-		out["provider"], out["mode"], out["connected"] = c.Provider, c.Mode, c.Active
+		out["provider"], out["mode"], out["connected"] = c.Provider, c.Mode, c.Active && c.Status == "active"
 		out["status"], out["reasonCode"], out["fingerprint"] = c.Status, c.ReasonCode, c.Fingerprint
 		out["baseUrl"], out["model"], out["updatedAt"] = c.BaseURL, c.Model, c.AddedAt
+	}
+
+	if c != nil && c.LastUsedAt != nil && *c.LastUsedAt > c.AddedAt {
+		out["updatedAt"] = *c.LastUsedAt
+	}
+	out["subscriptions"] = productArray(links)
+	var primary map[string]any
+	for _, link := range links {
+		if primary == nil || primary["status"] != "connected" && link["status"] == "connected" {
+			primary = link
+		}
+		if agentNumber(link["updatedAt"]) > agentNumber(out["updatedAt"]) {
+			out["updatedAt"] = link["updatedAt"]
+		}
+	}
+	if primary != nil {
+		if c == nil {
+			out["provider"], out["mode"] = primary["provider"], "oauth"
+		}
+		out["subscriptionStatus"] = primary["status"]
+		if primary["status"] == "connected" {
+			out["connected"] = true
+		}
 	}
 	return out
 }

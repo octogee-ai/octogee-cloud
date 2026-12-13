@@ -23,60 +23,25 @@ func NewPlatformStateAPIHandler(deps PlatformStateAPIDeps) http.Handler {
 }
 
 func registerPlatformUserRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
-	mux.HandleFunc("PUT /users/{uid}/account", func(w http.ResponseWriter, r *http.Request) {
-		uid := r.PathValue("uid")
-		if !isSafeUID(uid) {
-			server.WriteError(w, http.StatusBadRequest, "invalid_uid")
-			return
-		}
-		body, err := server.ReadJSONMap(r)
-		if err != nil {
-			server.WriteError(w, http.StatusBadRequest, "invalid_request")
-			return
-		}
-		name, _ := body["name"].(string)
-		email, _ := body["email"].(string)
-		nowMs := time.Now().UnixMilli()
-		if deps.Now != nil {
-			nowMs = deps.Now().UnixMilli()
-		}
-		if err := deps.Store.PutUserAccount(r.Context(), platformstate.UserAccountRecord{
-			UID:       uid,
-			Name:      name,
-			Email:     email,
-			CreatedAt: nowMs,
-		}, true); err != nil {
-			server.WriteError(w, http.StatusConflict, "account_put_failed")
-			return
-		}
-		server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
-	})
-
-	mux.HandleFunc("PATCH /users/{uid}/account", func(w http.ResponseWriter, r *http.Request) {
-		uid := r.PathValue("uid")
-		if !isSafeUID(uid) {
-			server.WriteError(w, http.StatusBadRequest, "invalid_uid")
-			return
-		}
-		acc, err := deps.Store.GetUserAccount(r.Context(), uid)
-		if err != nil || acc == nil {
-			server.WriteError(w, http.StatusNotFound, "not_found")
-			return
-		}
-		server.WriteJSON(w, http.StatusOK, acc)
-	})
-
+	registerProductAccount(mux, deps)
 	batchHandler := func(w http.ResponseWriter, r *http.Request) {
 		body, err := server.ReadJSONMap(r)
 		if err != nil {
 			server.WriteError(w, http.StatusBadRequest, "invalid_request")
 			return
 		}
-		rawUIDs, _ := body["uids"].([]any)
+		rawUIDs, ok := body["uids"].([]any)
+		if !ok || len(rawUIDs) > 500 {
+			server.WriteError(w, 400, "invalid_uids")
+			return
+		}
 		var uids []string
 		for _, v := range rawUIDs {
 			if s, ok := v.(string); ok && isSafeUID(s) {
 				uids = append(uids, s)
+			} else {
+				server.WriteError(w, 400, "invalid_uids")
+				return
 			}
 		}
 		res, err := deps.Store.GetManyUsers(r.Context(), uids)
@@ -159,7 +124,12 @@ func registerPlatformUserRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
 				server.WriteError(w, 503, "store_unavailable")
 				return
 			}
-			server.WriteJSON(w, 200, publicCredential(uid, cred))
+			links, err := deps.Store.SubscriptionSummaries(r.Context(), uid)
+			if err != nil {
+				server.WriteError(w, 503, "store_unavailable")
+				return
+			}
+			server.WriteJSON(w, 200, publicCredential(uid, cred, links))
 		case len(parts) == 2 && parts[1] == "connectors":
 			items, err := deps.Store.ListUserConnectors(r.Context(), uid)
 			if err != nil {
@@ -226,21 +196,6 @@ func registerPlatformUserRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 
-	mux.HandleFunc("PUT /users/{uid}/agent-identity", func(w http.ResponseWriter, r *http.Request) {
-		body, err := server.ReadJSONMap(r)
-		if err != nil {
-			server.WriteError(w, http.StatusBadRequest, "invalid_request")
-			return
-		}
-		if deps.External != nil {
-			if err := deps.External.WriteAgentIdentity(r.Context(), r.PathValue("uid"), body); err != nil {
-				server.WriteError(w, http.StatusServiceUnavailable, "agent_identity_write_failed")
-				return
-			}
-		}
-		server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
-	})
-
 	mux.HandleFunc("POST /users/{uid}/self-deletion", func(w http.ResponseWriter, r *http.Request) {
 		uid := r.PathValue("uid")
 		body, err := server.ReadJSONMap(r)
@@ -271,37 +226,7 @@ func registerPlatformUserRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
 		server.WriteJSON(w, http.StatusCreated, map[string]any{"deletion": job})
 	})
 
-	mux.HandleFunc("POST /users/{uid}/activation-lease", func(w http.ResponseWriter, r *http.Request) {
-		body, err := server.ReadJSONMap(r)
-		if err != nil {
-			server.WriteError(w, http.StatusBadRequest, "invalid_request")
-			return
-		}
-		if err := deps.Store.SetActivationLease(r.Context(), r.PathValue("uid"), body["lease"]); err != nil {
-			server.WriteError(w, http.StatusConflict, "activation_lease_failed")
-			return
-		}
-		server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
-	})
-
-	mux.HandleFunc("POST /users/{uid}/runtime-activity", func(w http.ResponseWriter, r *http.Request) {
-		uid := r.PathValue("uid")
-		u, err := deps.Store.GetUser(r.Context(), uid)
-		if err != nil || u == nil {
-			server.WriteError(w, http.StatusNotFound, "not_found")
-			return
-		}
-		nowMs := time.Now().UnixMilli()
-		if deps.Now != nil {
-			nowMs = deps.Now().UnixMilli()
-		}
-		if err := deps.Store.PatchUser(r.Context(), uid, map[string]any{"updatedAt": nowMs}, &platformstate.UserFence{Revision: u.Revision}); err != nil {
-			server.WriteError(w, http.StatusConflict, "patch_conflict")
-			return
-		}
-		server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
-	})
-
+	registerUserLeaseRoutes(mux, deps)
 	mux.HandleFunc("POST /users/{uid}/byot-sync", func(w http.ResponseWriter, r *http.Request) {
 		uid := r.PathValue("uid")
 		u, err := deps.Store.GetUser(r.Context(), uid)

@@ -23,6 +23,8 @@ var (
 )
 
 type PlatformStateAPIStore interface {
+	PutAgentIdentity(context.Context, string, string, int64) error
+	SubscriptionSummaries(context.Context, string) ([]map[string]any, error)
 	AddAgents(context.Context, string, []string) error
 	ListProjectMembers(context.Context, string, string, string) ([]platformstate.WorkspaceProjectMember, error)
 	FindChannelByMattermostID(context.Context, string) (*platformstate.WorkspaceChannel, error)
@@ -66,7 +68,8 @@ type PlatformStateAPIStore interface {
 	PutProjectMember(ctx context.Context, member map[string]any) error
 	DeleteProjectMember(ctx context.Context, workspaceSlug, projectSlug, uid string) error
 	GetModelCredential(ctx context.Context, uid string) (*platformstate.ModelCredentialRecord, error)
-	SetActivationLease(ctx context.Context, uid string, lease any) error
+	LeaseStore
+	LeaseTransaction(context.Context, func(LeaseStore) error) error
 	CreateDeletionJob(ctx context.Context, job map[string]any) error
 	FindByAgent(context.Context, string, string) (*platformstate.PlatformUserRecord, error)
 	GetFleetRegistry(context.Context, string) (*platformstate.FleetRegistryRecord, error)
@@ -91,8 +94,6 @@ type PlatformStateExternalDeps interface {
 	PublishGithubExport(ctx context.Context, workspaceSlug, projectSlug string, body map[string]any) (map[string]any, error)
 	ListUserGithubRepos(ctx context.Context, uid, accessToken string) (any, error)
 	RefreshConnectorToken(ctx context.Context, uid, connectorID string) (string, error)
-	ReadAgentIdentity(ctx context.Context, uid string) (map[string]any, error)
-	WriteAgentIdentity(ctx context.Context, uid string, identity map[string]any) error
 }
 
 type PlatformStateAPIDeps struct {
@@ -155,6 +156,15 @@ func (a *FullPlatformStateAdapter) GetUserAccount(ctx context.Context, uid strin
 
 func (a *FullPlatformStateAdapter) PutUserAccount(ctx context.Context, acc platformstate.UserAccountRecord, create bool) error {
 	if create {
+		if user, err := a.Store.Users.Get(ctx, acc.UID); err != nil {
+			return err
+		} else if user == nil {
+			err := a.Store.Users.Create(ctx, platformstate.NewUserRecord{UID: acc.UID, CreatedAt: acc.CreatedAt})
+			var exists *platformstate.AlreadyExistsError
+			if err != nil && !errors.As(err, &exists) {
+				return err
+			}
+		}
 		return a.Store.UserAccounts.Create(ctx, acc)
 	}
 	return errors.New("account updates require explicit fields")
@@ -310,10 +320,15 @@ func (a *FullPlatformStateAdapter) GetModelCredential(ctx context.Context, uid s
 	return a.Store.Secrets.GetModelCredential(ctx, uid)
 }
 
-func (a *FullPlatformStateAdapter) SetActivationLease(ctx context.Context, uid string, lease any) error {
-	return a.Store.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{})
+func (a *FullPlatformStateAdapter) LeaseTransaction(ctx context.Context, fn func(LeaseStore) error) error {
+	return a.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "users.activationLease"}, func(tx *platformstate.Store) error { return fn(&FullPlatformStateAdapter{Store: tx}) })
 }
-
+func (a *FullPlatformStateAdapter) SetActivationLease(ctx context.Context, uid string, lease map[string]any, fence platformstate.ActivationLeaseFence) error {
+	return a.Store.Users.SetActivationLease(ctx, uid, lease, fence)
+}
+func (a *FullPlatformStateAdapter) GetAssignment(ctx context.Context, gw, uid string) (*platformstate.GatewayAssignment, error) {
+	return a.Store.Gateways.GetAssignment(ctx, gw, uid)
+}
 func (a *FullPlatformStateAdapter) CreateDeletionJob(ctx context.Context, job map[string]any) error {
 	return a.Store.Jobs.CreateDeletion(ctx, job)
 }
@@ -360,4 +375,10 @@ func (a *FullPlatformStateAdapter) GetAgentIdentity(ctx context.Context, uid str
 
 func (a *FullPlatformStateAdapter) AddAgents(ctx context.Context, uid string, ids []string) error {
 	return a.Store.Users.AddAgents(ctx, uid, ids)
+}
+func (a *FullPlatformStateAdapter) PutAgentIdentity(ctx context.Context, uid, id string, now int64) error {
+	return a.Store.Workspaces.PutAgentIdentity(ctx, uid, id, now)
+}
+func (a *FullPlatformStateAdapter) SubscriptionSummaries(ctx context.Context, uid string) ([]map[string]any, error) {
+	return a.Store.Users.SubscriptionSummaries(ctx, uid)
 }

@@ -90,3 +90,19 @@ func (r *UsersRepo) FindByAgent(ctx context.Context, agentID, gatewayID string) 
 	}
 	return nil, nil
 }
+func (r *WorkspacesRepo) PutAgentIdentity(ctx context.Context, uid, id string, now int64) error {
+	const op = "workspaces.agentIdentities.put"
+	key := RecordKey{Aggregate: "builder-agent-identity", Key: uid}
+	return r.session.Atomically(ctx, op, func(tx Session) error {
+		if _, err := tx.Exec(ctx, op, key, `INSERT INTO $schema.user_agent_identities(uid,created_at,updated_at) VALUES ($1,$2,$2) ON CONFLICT (uid) DO UPDATE SET updated_at=EXCLUDED.updated_at`, uid, now); err != nil {
+			return err
+		}
+		if id == "" {
+			return nil
+		}
+		return LinkChannelIdentity(ctx, tx, op, key, ChannelIdentity{Provider: ManagedChannelProvider, Installation: ManagedChannelInstallation, ExternalUserID: id, OwnerKind: "agent", OwnerID: uid}, "builder-agent-identity", "mattermostUserId")
+	})
+}
+func (r *UsersRepo) SubscriptionSummaries(ctx context.Context, uid string) ([]map[string]any, error) {
+	return SelectRecords(ctx, r.session, "users.subscriptionLinks.list", `SELECT provider, model_credential_provider AS "modelCredentialProvider", status, gateway_id AS "gatewayId", reason, updated_at AS "updatedAt" FROM $schema.user_subscription_links WHERE uid=$1::text ORDER BY provider`, uid)
+}
