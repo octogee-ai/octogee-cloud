@@ -83,6 +83,7 @@
     {
       "name": "libraries",
       "installs": "shared scripts fleet-controller gateway/extensions/platform/octogee-access-tools gateway/extensions/platform/octogee-activity-tools gateway/extensions/platform/octogee-broker-tools gateway/extensions/platform/octogee-chat-tools gateway/extensions/platform/octogee-status-tools gateway/extensions/platform/octogee-voice-tools gateway/extensions/platform/octogee-web-tools gateway/extensions/platform/octogee-workspace-tools",
+      "go": true,
       "run": "(cd shared && pnpm run typecheck && pnpm run build && pnpm test)\n(cd fleet-controller && pnpm run typecheck && pnpm test)\n(cd gateway/extensions/platform/octogee-access-tools && pnpm test)\n(cd gateway/extensions/platform/octogee-activity-tools && pnpm run typecheck && pnpm test)\n(cd gateway/extensions/platform/octogee-broker-tools && pnpm test)\n(cd gateway/extensions/platform/octogee-chat-tools && pnpm test)\n(cd gateway/extensions/platform/octogee-status-tools && pnpm test)\n(cd gateway/extensions/platform/octogee-voice-tools && pnpm test)\n(cd gateway/extensions/platform/octogee-web-tools && pnpm test)\n(cd gateway/extensions/platform/octogee-workspace-tools && pnpm test)\n"
     }
   ]
