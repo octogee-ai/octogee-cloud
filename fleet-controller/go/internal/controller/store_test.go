@@ -97,6 +97,17 @@ func TestPostgresGatewayStore(t *testing.T) {
 	if limit != 0 {
 		t.Fatal("issued through a migration hold")
 	}
+	calls = 0
+	if err := s.revoke(ctx, tx, check); err != nil {
+		t.Fatal(err)
+	}
+	var login, create bool
+	if err := tx.QueryRow(ctx, "SELECT rolcanlogin,has_database_privilege($2,current_database(),'CREATE') FROM pg_roles WHERE rolname=$1", s.login(), owner).Scan(&login, &create); err != nil {
+		t.Fatal(err)
+	}
+	if login || create || calls != 2 {
+		t.Fatal("retirement did not fence store access")
+	}
 	s.owner, s.uid = "builder:alice", "alice"
 	if err := s.issue(ctx, tx, "fixture", check); err == nil {
 		t.Fatal("changed gateway owner without a handoff")

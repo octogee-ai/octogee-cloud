@@ -573,19 +573,13 @@ func handleSharedPoolRetire(deps *ServerDeps) http.HandlerFunc {
 					return &HTTPRefusalError{Status: http.StatusConflict, Body: map[string]any{"error": fmt.Sprintf("gateway %s changed since it was read", gwID)}}
 				}
 				fromStatus = root.DesiredStatus
-				if err := tx.Journal.CreateOperation(ctx, map[string]any{
-					"id": opID, "kind": "retire-gateway", "status": "pending", "origin": "automatic",
-					"createdBy": "shared-pool-scaler", "createdAt": atMs, "gatewayId": gwID,
-					"input": map[string]any{"gatewayId": gwID, "source": "shared-pool-automation"}, "steps": []any{},
-				}); err != nil {
-					return err
+				if root.GatewayClass != "shared" {
+					return &HTTPRefusalError{Status: 409, Body: map[string]any{"error": "not a shared gateway"}}
 				}
-				return tx.Gateways.PatchRoot(ctx, gwID, map[string]any{
-					"desiredStatus":   "retired",
-					"retirementClaim": map[string]any{"operationId": opID, "claimedAt": atMs, "claimedBy": "shared-pool-scaler"},
-					"updatedAt":       atMs,
-					"updatedBy":       "shared-pool-scaler",
-				}, nil)
+				if err := ClaimRetirement(ctx, tx, root, opID, "shared-pool-scaler", atMs, map[string]any{"source": "shared-pool-automation"}); err != nil {
+					return &HTTPRefusalError{Status: 409, Body: map[string]any{"error": err.Error()}}
+				}
+				return nil
 			})
 			if txErr != nil {
 				return nil, MutationClassification{Outcome: "failed", Error: txErr.Error()}, txErr

@@ -530,7 +530,7 @@ func handleDeleteGateway(deps *ServerDeps) http.HandlerFunc {
 			}
 			if claimOpID != "" {
 				op, _ := deps.Store.Journal.GetOperation(ctx, claimOpID)
-				if op != nil && op.Status == "failed" {
+				if op != nil && op.Kind == "retire-gateway" && op.Input["gatewayId"] == id && op.Status == "failed" {
 					if retainData || retainSA || force || deleteHome {
 						writeJSON(w, http.StatusConflict, map[string]any{
 							"code":        "retire-retry-takes-no-options",
@@ -553,7 +553,7 @@ func handleDeleteGateway(deps *ServerDeps) http.HandlerFunc {
 							"status":      "pending",
 							"completedAt": platformstate.Clear,
 							"error":       platformstate.Clear,
-						}, nil); pErr != nil {
+						}, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{"failed"}}); pErr != nil {
 							return nil, MutationClassification{Outcome: "failed", Error: pErr.Error()}, pErr
 						}
 						return map[string]any{"gatewayId": id, "operationId": claimOpID, "retried": true}, MutationClassification{Outcome: "completed"}, nil
@@ -561,6 +561,8 @@ func handleDeleteGateway(deps *ServerDeps) http.HandlerFunc {
 					return
 				}
 			}
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "gateway already retired", "operationId": claimOpID, "gatewayId": id})
+			return
 		}
 
 		empty, err := deps.Store.Gateways.IsEmpty(ctx, id)
@@ -610,24 +612,7 @@ func handleDeleteGateway(deps *ServerDeps) http.HandlerFunc {
 				if retainSA {
 					opInput["retainServiceAccount"] = true
 				}
-				if err := tx.Journal.CreateOperation(ctx, map[string]any{
-					"id":        opID,
-					"kind":      "retire-gateway",
-					"status":    "pending",
-					"createdBy": actorUID,
-					"createdAt": atMs,
-					"gatewayId": id,
-					"input":     opInput,
-					"steps":     []any{},
-				}); err != nil {
-					return err
-				}
-				return tx.Gateways.PatchRoot(ctx, id, map[string]any{
-					"desiredStatus":   "retired",
-					"retirementClaim": map[string]any{"operationId": opID, "claimedAt": atMs, "claimedBy": actorUID},
-					"updatedAt":       atMs,
-					"updatedBy":       actorUID,
-				}, nil)
+				return ClaimRetirement(ctx, tx, root, opID, actorUID, atMs, opInput)
 			})
 			if txErr != nil {
 				return nil, MutationClassification{Outcome: "failed", Error: txErr.Error()}, &HTTPRefusalError{

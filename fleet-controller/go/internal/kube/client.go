@@ -959,3 +959,32 @@ func readIntField(m map[string]any, key string, fallback int) int {
 		return fallback
 	}
 }
+
+func (c *Client) DeleteObservedResource(ctx context.Context, kind, ns, name string) error {
+	if ns == "" || name == "" {
+		return errors.New("resource namespace and name required")
+	}
+	obj, found, err := c.GetResource(ctx, "v1", kind, ns, name)
+	if err != nil || !found {
+		return err
+	}
+	meta, _ := obj["metadata"].(map[string]any)
+	uid, _ := meta["uid"].(string)
+	rev, _ := meta["resourceVersion"].(string)
+	if uid == "" || rev == "" {
+		return errors.New("resource identity missing")
+	}
+	path, err := ResourcePath("v1", kind, ns, name)
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal(map[string]any{"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": map[string]string{"uid": uid, "resourceVersion": rev}})
+	if err != nil {
+		return err
+	}
+	err = c.doJSON(ctx, HTTPRequest{Method: http.MethodDelete, Path: path, Body: raw, Headers: map[string]string{"Content-Type": "application/json", "Accept": "application/json"}}, nil)
+	if IsNotFoundError(err) {
+		return nil
+	}
+	return err
+}

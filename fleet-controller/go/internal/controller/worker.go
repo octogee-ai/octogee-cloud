@@ -136,7 +136,7 @@ func selectOperations(ops []platformstate.OperationRecord, now int64) []platform
 			continue
 		}
 		switch op.Kind {
-		case "add-gateway", "rollout":
+		case "add-gateway", "rollout", "retire-gateway":
 		case "prewarm-gateway":
 			if op.Input["mode"] != "guest-release" || op.Input["sourceSha"] == nil || op.Status == "running" && op.Output["retainedVersion"] != "1" {
 				continue
@@ -233,6 +233,9 @@ func (d *deploymentReconciler) advanceOperation(ctx context.Context, op platform
 	}
 	if op.StartedAt == nil {
 		return errors.New("running operation has no start time")
+	}
+	if op.Kind == "retire-gateway" {
+		return d.retireGateway(ctx, op)
 	}
 	step := "release-roll"
 	if op.Kind == "add-gateway" {

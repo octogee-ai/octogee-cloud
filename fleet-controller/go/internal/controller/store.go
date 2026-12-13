@@ -304,3 +304,100 @@ func (d *deploymentReconciler) prepareGateway(ctx context.Context, root platform
 	}
 	return check()
 }
+
+func (s gatewayStore) revoke(ctx context.Context, tx pgx.Tx, check func() error) error {
+	if s.id == "" || s.scope == "" || check == nil {
+		return errors.New("gateway store retirement scope missing")
+	}
+	exec := func(sql string, args ...any) error { _, err := tx.Exec(ctx, sql, args...); return err }
+	if err := exec("SET LOCAL search_path = pg_catalog"); err != nil {
+		return err
+	}
+	if err := exec("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "octogee-agent-store-credentials:gateway:"+s.id); err != nil {
+		return err
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	login := pgx.Identifier{s.login()}.Sanitize()
+	var oid uint32
+	err := tx.QueryRow(ctx, "SELECT oid FROM pg_roles WHERE rolname=$1", s.login()).Scan(&oid)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if err == nil {
+		const from = " FROM pg_stat_activity WHERE usesysid=$1 AND pid<>pg_backend_pid()"
+		sessions := func() (bool, error) {
+			if err := exec("SELECT pg_stat_clear_snapshot()"); err != nil {
+				return false, err
+			}
+			var active bool
+			err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1"+from+")", oid).Scan(&active)
+			return active, err
+		}
+		active, err := sessions()
+		if err != nil {
+			return err
+		}
+		if active {
+			if err := exec("GRANT " + login + " TO CURRENT_USER WITH SET TRUE"); err != nil {
+				return err
+			}
+			if err := exec("SET LOCAL ROLE " + login); err != nil {
+				return err
+			}
+			if err := exec("SELECT pg_terminate_backend(pid)"+from, oid); err != nil {
+				return err
+			}
+			if err := exec("RESET ROLE"); err != nil {
+				return err
+			}
+			if err := exec("REVOKE " + login + " FROM CURRENT_USER"); err != nil {
+				return err
+			}
+		}
+		if err := exec("ALTER ROLE " + login + " NOLOGIN"); err != nil {
+			return err
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			active, err := sessions()
+			if err != nil {
+				return err
+			}
+			if !active {
+				break
+			}
+			if time.Now().After(deadline) {
+				return errors.New("gateway sessions still active")
+			}
+			if err := exec("SELECT pg_sleep(0.1)"); err != nil {
+				return err
+			}
+		}
+	}
+	for _, kind := range []string{"shared", "unclaimed"} {
+		name := storeRole(kind, s.scope+":"+s.id)
+		var exists bool
+		if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname=$1)", name).Scan(&exists); err != nil {
+			return err
+		}
+		if exists {
+			if err := exec("REVOKE CREATE ON DATABASE " + pgx.Identifier{s.scope}.Sanitize() + " FROM " + pgx.Identifier{name}.Sanitize()); err != nil {
+				return err
+			}
+		}
+	}
+	return check()
+}
+
+func (s gatewayStore) retire(ctx context.Context, check func() error) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	conn, err := pgx.Connect(ctx, s.admin)
+	if err != nil {
+		return errors.New("store retirement connection failed")
+	}
+	defer conn.Close(ctx)
+	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error { return s.revoke(ctx, tx, check) })
+}

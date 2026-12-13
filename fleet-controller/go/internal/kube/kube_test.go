@@ -389,7 +389,7 @@ func TestEnsurersAndStorageHelpers(t *testing.T) {
 	}
 	keyEnsurer := &ModelKeySecretEnsurer{Client: client, Issuer: issuer}
 	keySecretName, err := keyEnsurer.EnsureModelKeySecret(context.Background(), "octogee", "gw-1", "", tok, "provision", false)
-	if err != nil || keySecretName != "octogee-gateway-gw-1-model-keys" {
+	if err != nil || keySecretName != "gateway-model-key-gw-1" {
 		t.Fatalf("unexpected model key ensure: %q err=%v", keySecretName, err)
 	}
 

@@ -253,7 +253,7 @@ type ModelKeySecretEnsurer struct {
 }
 
 func DefaultModelKeySecretName(gatewayID string) string {
-	return fmt.Sprintf("octogee-gateway-%s-model-keys", gatewayID)
+	return fmt.Sprintf("gateway-model-key-%s", gatewayID)
 }
 
 func (e *ModelKeySecretEnsurer) EnsureModelKeySecret(ctx context.Context, namespace, gatewayID, secretName, authToken, reason string, forceRefresh bool) (string, error) {
