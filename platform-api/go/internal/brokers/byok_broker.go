@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -20,7 +21,7 @@ import (
 var (
 	safeFlowIDRe            = regexp.MustCompile(`^[A-Za-z0-9_-]{8,128}$`)
 	byosubProviders         = map[string]string{"openai-codex": "openai", "claude-max": "anthropic", "claude-cli": "anthropic", "google-plan": "google", "gemini-cli": "google", "openai": "openai", "anthropic": "anthropic", "google": "google"}
-	supportedModelProviders = map[string]bool{"openai": true, "anthropic": true, "google": true}
+	supportedModelProviders = map[string]bool{"openai": true, "anthropic": true, "openrouter": true, "meta": true, "vertex": true}
 )
 
 type SubscriptionFlow struct {
@@ -35,6 +36,12 @@ type SubscriptionFlow struct {
 }
 
 type ByokBrokerStore interface {
+	GetGatewayRoot(context.Context, string) (*platformstate.GatewayRoot, error)
+	GetFleetRegistry(context.Context, string) (*platformstate.FleetRegistryRecord, error)
+	ListOperationsForUID(context.Context, string, string, []string) ([]platformstate.OperationRecord, error)
+	SubscriptionSummaries(context.Context, string) ([]map[string]any, error)
+	WithSubscriptionOwner(context.Context, string, bool, func() error) error
+	FindAgentOwner(context.Context, string) (*platformstate.PlatformUserRecord, error)
 	GetUser(ctx context.Context, uid string) (*platformstate.PlatformUserRecord, error)
 	FindUserBySlug(ctx context.Context, slug string) (*platformstate.PlatformUserRecord, error)
 	ListUsersByGateway(ctx context.Context, gatewayID string) ([]platformstate.PlatformUserRecord, error)
@@ -116,8 +123,7 @@ func boundGatewayForBroker(w http.ResponseWriter, r *http.Request, body map[stri
 }
 
 func findAssignedUserByAgentID(ctx context.Context, store ByokBrokerStore, gatewayID, agentID string) (*platformstate.PlatformUserRecord, error) {
-	slug, _, ok := slugFromAgentID(agentID)
-	if !ok {
+	if !byosubAgent.MatchString(agentID) {
 		return nil, nil
 	}
 	users, err := store.ListUsersByGateway(ctx, gatewayID)
@@ -125,7 +131,7 @@ func findAssignedUserByAgentID(ctx context.Context, store ByokBrokerStore, gatew
 		return nil, err
 	}
 	for i := range users {
-		if users[i].Slug != nil && *users[i].Slug == slug {
+		if users[i].OpenClaw.AgentID == agentID || slices.Contains(users[i].Agents.AgentIDs, agentID) {
 			return &users[i], nil
 		}
 	}
@@ -150,128 +156,9 @@ func NewByokBrokerHandler(deps ByokBrokerDeps) http.Handler {
 		nowFn = time.Now
 	}
 
-	mux.HandleFunc("POST /byosub-cred-syncback", func(w http.ResponseWriter, r *http.Request) {
-		body, err := server.ReadJSONMap(r)
-		if err != nil {
-			server.WriteError(w, http.StatusBadRequest, "invalid_request")
-			return
-		}
-		bound, ok := boundGatewayForBroker(w, r, body)
-		if !ok {
-			return
-		}
-		agentID := strings.TrimSpace(stringValue(body["agentId"]))
-		provider := strings.TrimSpace(stringValue(body["provider"]))
-		credential := strings.TrimSpace(stringValue(body["credential"]))
-		if !safeAgentIDRe.MatchString(agentID) {
-			server.WriteError(w, http.StatusBadRequest, "valid agentId required")
-			return
-		}
-		modelProvider, ok := byosubProviders[provider]
-		if !ok || credential == "" {
-			server.WriteError(w, http.StatusBadRequest, "invalid subscription syncback payload")
-			return
-		}
-		user, err := findAssignedUserByAgentID(r.Context(), deps.Store, bound.GatewayID, agentID)
-		if err != nil || !userAllowsInteractive(user) {
-			server.WriteError(w, http.StatusForbidden, "forbidden")
-			return
-		}
-		if deps.Secrets == nil {
-			server.WriteError(w, http.StatusServiceUnavailable, "secret_store_unavailable")
-			return
-		}
-		secretName := "byosub-" + modelProvider + "-" + user.UID
-		res, err := deps.Secrets.AddSecretVersionKeepingLatest(r.Context(), secretName, credential)
-		if err != nil {
-			server.WriteError(w, http.StatusServiceUnavailable, "secret_write_failed")
-			return
-		}
-		server.WriteJSON(w, http.StatusOK, map[string]any{
-			"changed":   res.Changed,
-			"destroyed": res.Destroyed,
-		})
-	})
-
-	mux.HandleFunc("POST /byosub-cred", func(w http.ResponseWriter, r *http.Request) {
-		body, err := server.ReadJSONMap(r)
-		if err != nil {
-			server.WriteError(w, http.StatusBadRequest, "invalid_request")
-			return
-		}
-		bound, ok := boundGatewayForBroker(w, r, body)
-		if !ok {
-			return
-		}
-		agentID := strings.TrimSpace(stringValue(body["agentId"]))
-		if !safeAgentIDRe.MatchString(agentID) {
-			server.WriteError(w, http.StatusBadRequest, "valid agentId required")
-			return
-		}
-		user, err := findAssignedUserByAgentID(r.Context(), deps.Store, bound.GatewayID, agentID)
-		if err != nil || !userAllowsInteractive(user) {
-			server.WriteError(w, http.StatusForbidden, "forbidden")
-			return
-		}
-		cred, err := deps.Store.GetModelCredential(r.Context(), user.UID)
-		if err != nil || cred == nil || !cred.Active || cred.Provider == "" {
-			server.WriteError(w, http.StatusNotFound, "not_found")
-			return
-		}
-		out := map[string]any{}
-		if deps.Secrets != nil {
-			secretName := cred.SecretName
-			if secretName == "" {
-				secretName = "byosub-" + cred.Provider + "-" + user.UID
-			}
-			val, err := deps.Secrets.ReadSecret(r.Context(), secretName, "latest")
-			if err == nil && val != "" {
-				out[cred.Provider] = val
-			}
-		}
-		w.Header().Set("Cache-Control", "no-store")
-		server.WriteJSON(w, http.StatusOK, map[string]any{
-			"uid":         user.UID,
-			"credentials": out,
-		})
-	})
-
-	mux.HandleFunc("POST /api-key", func(w http.ResponseWriter, r *http.Request) {
-		body, err := server.ReadJSONMap(r)
-		if err != nil {
-			server.WriteError(w, http.StatusBadRequest, "invalid_request")
-			return
-		}
-		bound, ok := boundGatewayForBroker(w, r, body)
-		if !ok {
-			return
-		}
-		agentID := strings.TrimSpace(stringValue(body["agentId"]))
-		provider := strings.TrimSpace(stringValue(body["provider"]))
-		if !safeAgentIDRe.MatchString(agentID) || !supportedModelProviders[provider] {
-			server.WriteError(w, http.StatusBadRequest, "valid agentId and provider required")
-			return
-		}
-		user, err := findAssignedUserByAgentID(r.Context(), deps.Store, bound.GatewayID, agentID)
-		if err != nil || !userAllowsInteractive(user) {
-			server.WriteError(w, http.StatusForbidden, "forbidden")
-			return
-		}
-		if deps.Secrets == nil {
-			server.WriteError(w, http.StatusServiceUnavailable, "secret_store_unavailable")
-			return
-		}
-		keyVal, err := deps.Secrets.ReadSecret(r.Context(), "byok-"+provider+"-"+user.UID, "latest")
-		if err != nil || keyVal == "" {
-			server.WriteError(w, http.StatusNotFound, "not_found")
-			return
-		}
-		w.Header().Set("Cache-Control", "no-store")
-		server.WriteJSON(w, http.StatusOK, map[string]any{
-			"provider": provider,
-			"apiKey":   keyVal,
-		})
-	})
+	for _, path := range []string{"/api-key", "/byosub-cred", "/byosub-cred-syncback"} {
+		mux.HandleFunc("POST "+path, deps.credentialRoute)
+	}
 
 	mux.HandleFunc("POST /agent-usage-status", func(w http.ResponseWriter, r *http.Request) {
 		body, err := server.ReadJSONMap(r)
@@ -388,11 +275,13 @@ func NewByokBrokerHandler(deps ByokBrokerDeps) http.Handler {
 			return
 		}
 		var refProvider any
-		if cred, err := deps.Store.GetModelCredential(r.Context(), uid); err == nil && cred != nil && cred.Active {
-			switch cred.Provider {
-			case "openai", "anthropic", "google":
-				refProvider = cred.Provider
-			}
+		providers, err := connectedSubscriptions(r.Context(), deps.Store, uid)
+		if err != nil {
+			server.WriteError(w, 503, "store_unavailable")
+			return
+		}
+		if len(providers) > 0 {
+			refProvider = providers[0]
 		}
 		server.WriteJSON(w, http.StatusOK, map[string]any{
 			"user": map[string]any{
@@ -417,8 +306,11 @@ func NewByokBrokerHandler(deps ByokBrokerDeps) http.Handler {
 		agentID := strings.TrimSpace(stringValue(body["agentId"]))
 		provider := strings.TrimSpace(stringValue(body["provider"]))
 		purpose := strings.TrimSpace(stringValue(body["purpose"]))
-		if purpose == "" {
-			purpose = "chat"
+		if provider == "" {
+			provider = "anthropic"
+		}
+		if purpose == "" || purpose == "chat" {
+			purpose = "model"
 		}
 		if !safeAgentIDRe.MatchString(agentID) {
 			server.WriteError(w, http.StatusBadRequest, "valid agentId required")
@@ -428,12 +320,12 @@ func NewByokBrokerHandler(deps ByokBrokerDeps) http.Handler {
 			server.WriteError(w, http.StatusBadRequest, "unsupported provider")
 			return
 		}
-		if (purpose != "chat" && purpose != "embeddings") || (purpose == "embeddings" && provider != "openai") {
+		if (purpose != "model" && purpose != "embeddings") || (purpose == "embeddings" && provider != "openai") {
 			server.WriteError(w, http.StatusBadRequest, "unsupported purpose")
 			return
 		}
-		user, err := findAssignedUserByAgentID(r.Context(), deps.Store, bound.GatewayID, agentID)
-		if err != nil || !userAllowsInteractive(user) {
+		user, outbound := credentialOwner(r.Context(), deps.Store, bound, agentID, true)
+		if !userAllowsInteractive(user) {
 			server.WriteError(w, http.StatusForbidden, "forbidden")
 			return
 		}
@@ -441,12 +333,15 @@ func NewByokBrokerHandler(deps ByokBrokerDeps) http.Handler {
 			server.WriteError(w, http.StatusServiceUnavailable, "token_store_unavailable")
 			return
 		}
-		issueKey := bound.GatewayID + ":" + bound.PodName + ":" + agentID + ":" + provider + ":" + purpose
+		issueKey := bound.GatewayID + ":" + bound.PodName + ":" + agentID + ":" + provider + ":" + purpose + ":" + user.UID
+		if outbound {
+			issueKey += ":outbound"
+		}
 		res, err := coord.run(issueKey, func() (map[string]any, error) {
 			nowMs := nowFn().UnixMilli()
 			grant := PendingHostedGrant()
 			if purpose == "embeddings" {
-				rpm := 120
+				rpm := 60
 				grant = OwnerModelBrokerGrant{
 					Rail:   "operator",
 					Limits: ModelBrokerTokenLimits{RequestsPerMinute: &rpm},
@@ -459,7 +354,10 @@ func NewByokBrokerHandler(deps ByokBrokerDeps) http.Handler {
 				}
 				grant = g
 			}
-			ttlSec := int64(3600)
+			ttlSec := int64(86400)
+			if outbound {
+				ttlSec = 300
+			}
 			slug := ""
 			if user.Slug != nil {
 				slug = *user.Slug
@@ -469,7 +367,7 @@ func NewByokBrokerHandler(deps ByokBrokerDeps) http.Handler {
 				OwnerUID:                  user.UID,
 				Provider:                  provider,
 				Purpose:                   purpose,
-				SecretName:                "agent-model-token-" + user.UID + "-" + provider + "-" + purpose,
+				SecretName:                agentCredentialSecretName(bound.GatewayID, user.UID, provider, purpose),
 				PointerKey:                "agent-model-token:" + bound.GatewayID + ":" + user.UID + ":" + provider + ":" + purpose,
 				PreservePreviousOnReissue: true,
 				TTLSeconds:                &ttlSec,
@@ -485,7 +383,11 @@ func NewByokBrokerHandler(deps ByokBrokerDeps) http.Handler {
 			if err != nil {
 				return nil, err
 			}
-			_ = deps.TokenStore.RevokeOwnerGatewayTokens(r.Context(), user.UID, bound.GatewayID, nowMs)
+			if user.Gateway != nil && user.Gateway.GatewayID == bound.GatewayID {
+				if err := deps.TokenStore.RevokeOwnerGatewayTokens(r.Context(), user.UID, bound.GatewayID, nowMs); err != nil {
+					return nil, err
+				}
+			}
 			return map[string]any{
 				"value":     issued.Token,
 				"expiresAt": issued.Record.ExpiresAt,

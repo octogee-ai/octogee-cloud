@@ -16,6 +16,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/brokers"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 )
 
@@ -89,6 +90,8 @@ func TestPostgresModelRoutes(t *testing.T) {
 		}
 		return tx.Users.SetGatewayMirror(ctx, uid, map[string]any{"gatewayId": gateway, "gatewayAssignedAt": int64(3)}, nil)
 	}))
+	check(s.Users.AddAgents(ctx, uid, []string{agent}))
+	broker := brokers.NewByokBrokerHandler(brokers.ByokBrokerDeps{Store: &brokers.PlatformStateByokStore{Store: s}, Secrets: secrets, TokenStore: &brokers.PlatformStateTokenStore{Store: s}, Now: func() time.Time { return time.UnixMilli(500) }})
 	status, syncs := 200, 0
 	handler := NewHandler(Deps{
 		Store: s, Secrets: secrets, Now: func() time.Time { return time.UnixMilli(1000) },
@@ -119,7 +122,11 @@ func TestPostgresModelRoutes(t *testing.T) {
 			req = req.WithContext(middleware.WithBoundTenant(req.Context(), middleware.BoundTenant{Kind: "gateway", GatewayID: g}))
 		}
 		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
+		if strings.HasPrefix(path, modelCredentials) {
+			handler.ServeHTTP(rec, req)
+		} else {
+			broker.ServeHTTP(rec, req)
+		}
 		if rec.Code != want {
 			t.Fatalf("%s %s: want %d, got %d %s", method, path, want, rec.Code, rec.Body.String())
 		}
@@ -145,6 +152,22 @@ func TestPostgresModelRoutes(t *testing.T) {
 	if cred == nil || cred.KeyHash == nil || len(*cred.KeyHash) != 12 || cred.SecretName != "byok-alice-openai" || syncs != 1 {
 		t.Fatalf("static credential: %+v", cred)
 	}
+	lookup := obj{"id": "byok-alice-openai"}
+	request("POST", "/api-key", "other", lookup, 403)
+	if out := request("POST", "/api-key", gateway, lookup, 200); out["value"] != key["apiKey"] {
+		t.Fatal("broker static key mismatch")
+	}
+	for _, provider := range []string{"anthropic", "openai", "openrouter", "meta", "vertex"} {
+		out := request("POST", "/agent-model-token", gateway, obj{"agentId": agent, "provider": provider}, 200)
+		if out["purpose"] != "model" || out["expiresAt"] != float64(86400500) {
+			t.Fatalf("incorrect token contract for %s", provider)
+		}
+		ptr, err := s.Access.GetModelBrokerGatewayToken(ctx, "agent-model-token:"+gateway+":"+uid+":"+provider+":model")
+		check(err)
+		if ptr == nil || ptr.TokenHash == "" {
+			t.Fatalf("missing token pointer for %s", provider)
+		}
+	}
 	request("DELETE", modelCredentials+"/", "", nil, 200)
 	token := obj{"token": "sk-ant-oat-fixture"}
 	check(s.WithSubscriptionOwner(ctx, uid, false, func() error { sub("token", token, 409); return nil }))
@@ -153,12 +176,25 @@ func TestPostgresModelRoutes(t *testing.T) {
 	if out := sub("verify", anthropic, 200); out["stored"] != true || out["linked"] != true {
 		t.Fatalf("verify: %+v", out)
 	}
-	_, err = pool.Exec(ctx, "INSERT INTO "+schema+".subscription_flows(flow_id,uid,gateway_id,agent_id,provider,created_at,expire_at) VALUES('fixture-flow',$1,$2,$3,'openai',1,5000)", uid, gateway, agent)
-	check(err)
+	request("POST", "/byosub-flow", gateway, obj{"flowId": "fixture-flow", "agentId": agent, "provider": "openai"}, 200)
 	capture := obj{"flowId": "fixture-flow", "credential": codexFixture}
 	request("POST", subscriptionPath+"capture", "other", capture, 403)
 	callback("capture", obj{"flowId": "fixture-flow", "credential": "{}"}, 400)
 	callback("capture", capture, 200)
+	lookup = obj{"agentId": agent}
+	request("POST", "/byosub-cred", gateway, obj{"agentId": "octogee-alice-proj-unlisted-coach"}, 403)
+	if creds := request("POST", "/byosub-cred", gateway, lookup, 200)["credentials"].([]any); len(creds) != 2 || creds[0].(obj)["credential"] != codexFixture || creds[1].(obj)["provider"] != "anthropic" {
+		t.Fatal("broker subscription lookup mismatch")
+	}
+	if ref := request("POST", "/byosub-user", gateway, obj{"uid": uid}, 200)["user"].(obj)["refProvider"]; ref != "openai" {
+		t.Fatal(ref)
+	}
+	rotation := obj{"agentId": agent, "provider": "openai", "credential": strings.Replace(codexFixture, "{", "{\"last_refresh\":\"2026-02-01T00:00:00Z\",", 1)}
+	for _, changed := range []bool{true, false} {
+		if out := request("POST", "/byosub-cred-syncback", gateway, rotation, 200); out["changed"] != changed {
+			t.Fatal("wrong rotation outcome")
+		}
+	}
 	flow, err := s.Users.GetSubscriptionFlow(ctx, "fixture-flow")
 	check(err)
 	if flow["captureClaimId"] != nil || flow["consumedAt"] == nil || flow["modelPinnedAt"] == nil {
@@ -202,6 +238,8 @@ func TestPostgresModelRoutes(t *testing.T) {
 		t.Fatalf("unexpected fallback: %+v", cred)
 	}
 	sub("disconnect", anthropic, 200)
+	request("POST", "/byosub-cred", gateway, lookup, 404)
+	request("POST", "/byosub-cred-syncback", gateway, rotation, 404)
 	if out := sub("verify", anthropic, 200); out["stored"] != true || out["linked"] != false {
 		t.Fatal(out)
 	}

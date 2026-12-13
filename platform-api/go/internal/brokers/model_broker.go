@@ -281,8 +281,8 @@ func (s *PlatformStateTokenStore) IssueToken(ctx context.Context, input IssueMod
 		rpmFloat = &v
 	}
 	purpose := input.Purpose
-	if purpose == "" {
-		purpose = "chat"
+	if purpose == "" || purpose == "chat" {
+		purpose = "model"
 	}
 	rec := platformstate.ModelBrokerToken{
 		TokenHash:  tokenHash,
@@ -304,19 +304,32 @@ func (s *PlatformStateTokenStore) IssueToken(ctx context.Context, input IssueMod
 		},
 		Trace: input.Trace,
 	}
-	if err := s.Store.Access.CreateModelBrokerToken(ctx, rec); err != nil {
-		return nil, err
-	}
-	if input.PointerKey != "" {
-		_ = s.Store.Access.PutModelBrokerGatewayToken(ctx, platformstate.ModelBrokerGatewayToken{
-			PointerKey: input.PointerKey,
-			GatewayID:  input.GatewayID,
-			OwnerUID:   ownerPtr,
-			Provider:   input.Provider,
-			SecretName: input.SecretName,
-			TokenHash:  tokenHash,
-			UpdatedAt:  input.NowMs,
+	err := s.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "modelBroker.issue"}, func(tx *platformstate.Store) error {
+		var previous *platformstate.ModelBrokerGatewayToken
+		if input.PointerKey != "" && !input.PreservePreviousOnReissue {
+			var err error
+			previous, err = tx.Access.GetModelBrokerGatewayToken(ctx, input.PointerKey)
+			if err != nil {
+				return err
+			}
+		}
+		if err := tx.Access.CreateModelBrokerToken(ctx, rec); err != nil {
+			return err
+		}
+		if input.PointerKey == "" {
+			return nil
+		}
+		if previous != nil {
+			if err := tx.Access.RevokeModelBrokerToken(ctx, previous.TokenHash, input.NowMs); err != nil {
+				return err
+			}
+		}
+		return tx.Access.PutModelBrokerGatewayToken(ctx, platformstate.ModelBrokerGatewayToken{
+			PointerKey: input.PointerKey, GatewayID: input.GatewayID, OwnerUID: ownerPtr, Provider: input.Provider, SecretName: input.SecretName, TokenHash: tokenHash, UpdatedAt: input.NowMs,
 		})
+	})
+	if err != nil {
+		return nil, err
 	}
 	return &IssuedModelToken{Token: plaintext, Record: rec}, nil
 }

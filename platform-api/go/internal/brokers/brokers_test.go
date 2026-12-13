@@ -243,16 +243,16 @@ func TestModelKeyIssuerAndByokAndConnectorsAndAuthBrokers(t *testing.T) {
 	chID := "bbbbbbbbbbbbbbbbbbbbbbbbbb"
 	store := &mockBrokerAllStore{
 		users: map[string]*platformstate.PlatformUserRecord{
-			"u1": {UID: "u1", Slug: &slug, MattermostUserID: &mmID, Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: "gw1"}, OpenClaw: platformstate.UserOpenClawState{Status: "complete"}},
+			"u1": {UID: "u1", Slug: &slug, MattermostUserID: &mmID, Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: "gw1"}, OpenClaw: platformstate.UserOpenClawState{Status: "complete", AgentID: "octogee-alice-coach"}},
 		},
 		slugs: map[string]*platformstate.PlatformUserRecord{
-			"alice": {UID: "u1", Slug: &slug, MattermostUserID: &mmID, Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: "gw1"}, OpenClaw: platformstate.UserOpenClawState{Status: "complete"}},
+			"alice": {UID: "u1", Slug: &slug, MattermostUserID: &mmID, Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: "gw1"}, OpenClaw: platformstate.UserOpenClawState{Status: "complete", AgentID: "octogee-alice-coach"}},
 		},
 		secrets: map[string]*platformstate.UserSecret{
 			"u1:coachMattermost": {SecretID: "coachMattermost", Kind: "coach-mattermost", PersonalToken: "coach-secret-token"},
 		},
 		modelCreds: map[string]*platformstate.ModelCredentialRecord{
-			"u1": {UID: "u1", Active: true, Provider: "anthropic", SecretName: "byosub-anthropic-u1"},
+			"u1": {UID: "u1", Active: true, Provider: "anthropic", SecretName: "byosub-u1-anthropic"},
 		},
 		flows: map[string]*SubscriptionFlow{},
 		roots: map[string]*platformstate.GatewayRoot{
@@ -278,12 +278,12 @@ func TestModelKeyIssuerAndByokAndConnectorsAndAuthBrokers(t *testing.T) {
 		t.Fatalf("model-keys/issue failed: %d %s", recMK.Code, recMK.Body.String())
 	}
 
-	secStore := &mockSecretStore{values: map[string]string{"byok-openai-u1": "sk-test-openai", "byosub-anthropic-u1": "sub-tok"}}
+	secStore := &mockSecretStore{values: map[string]string{"byok-alice-openai": "sk-test-openai", "byosub-u1-anthropic": "sub-tok"}}
 	gwCtx := middleware.WithBoundTenant(context.Background(), middleware.BoundTenant{Kind: "gateway", GatewayID: "gw1", OwnerUID: "u1", PodName: "octogee-gateway-gw1-aa", PodUID: "p1"})
 	byokH := NewByokBrokerHandler(ByokBrokerDeps{Store: store, Secrets: secStore, TokenStore: tokStore})
 
 	recKey := httptest.NewRecorder()
-	byokH.ServeHTTP(recKey, httptest.NewRequest(http.MethodPost, "/api-key", strings.NewReader(`{"agentId":"octogee-alice-coach","provider":"openai"}`)).WithContext(gwCtx))
+	byokH.ServeHTTP(recKey, httptest.NewRequest(http.MethodPost, "/api-key", strings.NewReader(`{"id":"byok-alice-openai"}`)).WithContext(gwCtx))
 	if recKey.Code != http.StatusOK || !strings.Contains(recKey.Body.String(), "sk-test-openai") {
 		t.Fatalf("byok /api-key failed: %d %s", recKey.Code, recKey.Body.String())
 	}
@@ -419,3 +419,13 @@ func TestModelKeyIssuerAndByokAndConnectorsAndAuthBrokers(t *testing.T) {
 }
 
 func strPtr(s string) *string { return &s }
+
+func (m *mockBrokerAllStore) SubscriptionSummaries(_ context.Context, uid string) ([]map[string]any, error) {
+	return nil, nil
+}
+func (m *mockBrokerAllStore) WithSubscriptionOwner(_ context.Context, _ string, _ bool, work func() error) error {
+	return work()
+}
+func (m *mockBrokerAllStore) FindAgentOwner(_ context.Context, agentID string) (*platformstate.PlatformUserRecord, error) {
+	return nil, nil
+}
