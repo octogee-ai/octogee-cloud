@@ -1351,6 +1351,40 @@ it("resumes a durable handoff after a lost cutover acknowledgment without a reco
   })).toMatchObject({ status: "pending", attempts: 21 });
 });
 
+describe("a Builder wake racing VM readiness", () => {
+  const gateway = "lin-s-0a1b2c3d";
+  const op = {
+    id: `builder-activate-${gateway}-g27`, kind: "migrate-user", origin: "automatic",
+    input: { source: "builder-activation-lease", fromGatewayId: "shared-a", toGatewayId: gateway },
+  };
+  const error = `placement rejected for ${gateway}: revision-not-ready`;
+  const result = { success: false, steps: [], rolledBack: false, error };
+  const attempt = { op, result, steps: [], now: 1000 };
+
+  it("waits for the exact activation target without spending a migration attempt", () => {
+    const patch = buildOperationCompletionUpdate(attempt);
+    expect(patch).toMatchObject({
+      status: "pending", waitingOn: "isolated-gateway-ready", output: { isolatedGatewayReadinessChecks: 1 },
+    });
+    expect(patch).not.toHaveProperty("attempts");
+    const output = { isolatedGatewayReadinessChecks: MAX_OPERATOR_ISOLATED_GATEWAY_WAIT_ATTEMPTS - 1 };
+    expect(buildOperationCompletionUpdate({ ...attempt, op: { ...op, output } }).status).toBe("failed");
+  });
+
+  it("keeps unrelated, blocked and already-started moves out of the readiness wait", () => {
+    for (const change of [
+      { op: { ...op, id: `builder-return-${gateway}-g27` } },
+      { op: { ...op, origin: "manual" } },
+      { result: { ...result, error: `${error} (image unavailable)` } },
+      { result: { ...result, error: "placement rejected for other: revision-not-ready" } },
+      { result: { ...result, rolledBack: true } },
+      { steps: [{ name: "keys-sync-state", status: "done" as const }] },
+    ]) {
+      expect(buildOperationCompletionUpdate({ ...attempt, ...change }).waitingOn).not.toBe("isolated-gateway-ready");
+    }
+  });
+});
+
 describe("the move an operator's give starts", () => {
   const GATEWAY = "lin-s-0a1b2c3d";
   const notReady = `target gateway ${GATEWAY} is not migration-ready ` +

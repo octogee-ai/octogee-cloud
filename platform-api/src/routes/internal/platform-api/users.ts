@@ -10,7 +10,7 @@ import {
   type UserPatch,
   type UserSecretInput,
 } from "@octogee/core/platform-state";
-import { withActivationRequestSnapshot } from "@octogee/core/isolated-gateway-lifecycle";
+import { pendingReturnDemand, withActivationRequestSnapshot } from "@octogee/core/isolated-gateway-lifecycle";
 import { scheduleUserSelfDeletion as defaultScheduleUserSelfDeletion } from "@octogee/core/admin-fleet-router";
 import { isSafeGatewayId } from "@octogee/core/model-credentials/byosub";
 import { projectAgentSecretDocId } from "@octogee/core/mattermost/project-agent";
@@ -331,6 +331,55 @@ function buildNextActivationLease(
     status: body.status ?? "requested",
     lastActiveAt: body.lastActiveAt === undefined ? nowMs : body.lastActiveAt,
   };
+}
+
+async function resolveWakeRequest(
+  store: PlatformStateRepositories,
+  user: PlatformUserRecord,
+  body: ActivationLeaseRequest,
+): Promise<ActivationLeaseRequest | null> {
+  if (user.activationLease?.status !== "parked" || !user.activationLease.targetGatewayId) return body;
+  // The reporting Builder may have finished returning since the event was sent.
+  const sourceGatewayId = user.gateway?.gatewayId;
+  if (!sourceGatewayId || sourceGatewayId === user.activationLease.targetGatewayId) return null;
+  const assignment = await store.gateways.assignments.get(sourceGatewayId, user.uid);
+  if (assignment?.state !== "serving" || !Number.isSafeInteger(assignment.epoch)) return null;
+  return {
+    ...body,
+    leaseId: randomUUID(),
+    extras: { ...body.extras, sourceGatewayId, sourceAssignmentEpoch: assignment.epoch },
+  };
+}
+
+async function requestActivationLease(
+  store: PlatformStateRepositories,
+  uid: string,
+  body: ActivationLeaseRequest,
+  nowMs: number,
+): Promise<{ lease: UserActivationLease } | { error: string; status: number }> {
+  const user = await store.users.records.get(uid);
+  if (!user) return { error: ERR_NOT_FOUND, status: 404 };
+  const existing = user.activationLease;
+  const fence = buildLeaseFence(body, existing);
+  const implicit = [body.status, body.leaseId, body.generation].every(value => value === undefined);
+  if (implicit && existing?.status === "returning") {
+    const pendingDemand = pendingReturnDemand(existing, body.extras, body.lastActiveAt ?? nowMs);
+    if (!pendingDemand) return { error: "invalid_activation_lease", status: 400 };
+    await store.users.records.patchActivationLease(uid, { pendingDemand }, fence);
+    return { lease: { ...existing, pendingDemand } };
+  }
+  if (implicit && existing && ACTIVE_LEASE_STATUSES.has(existing.status)) {
+    const lastActiveAt = body.lastActiveAt === undefined ? nowMs : body.lastActiveAt;
+    await store.users.records.patchActivationLease(uid, { lastActiveAt }, fence);
+    return { lease: { ...existing, lastActiveAt } };
+  }
+  const request = implicit ? await resolveWakeRequest(store, user, body) : body;
+  if (!request) return { error: "fence_mismatch", status: 409 };
+  const next = buildNextActivationLease(request, existing, nowMs);
+  if (!next) return { error: "invalid_activation_lease", status: 400 };
+  const snapshot = withActivationRequestSnapshot(next, user.slug, next.status === "requested" ? nowMs : undefined);
+  await store.users.records.setActivationLease(uid, snapshot, fence);
+  return { lease: snapshot };
 }
 
 function deriveSystemConfigFromStore(
@@ -840,36 +889,19 @@ function mountUserLifecycleAndModelRoutes(router: Router, deps: PlatformStateApi
       res.status(400).json({ error: "invalid_activation_lease" });
       return;
     }
-    const user = await store.users.records.get(uid);
-    if (!user) {
-      res.status(404).json({ error: ERR_NOT_FOUND });
+    if (!hasTransactionSupport(store)) {
+      res.status(501).json({ error: "transactions_unsupported" });
       return;
     }
-    const existing = user.activationLease;
-    const fence = buildLeaseFence(body, existing);
+    // Serialize demand with return completion so neither can overwrite the other's lease.
     const nowMs = now();
-    const wantsExplicitTransition = body.status !== undefined || body.leaseId !== undefined || body.generation !== undefined;
-    if (!wantsExplicitTransition && existing && ACTIVE_LEASE_STATUSES.has(existing.status)) {
-      const nextLastActiveAt = body.lastActiveAt === undefined ? nowMs : body.lastActiveAt;
-      await store.users.records.patchActivationLease(
-        uid,
-        { lastActiveAt: nextLastActiveAt },
-        fence,
-      );
-      const refreshed = await store.users.records.get(uid);
-      res.json({ uid, lease: refreshed?.activationLease ?? existing });
+    const result = await store.transaction({ label: "users.requestActivationLease" }, tx =>
+      requestActivationLease(tx, uid, body, nowMs));
+    if ("error" in result) {
+      res.status(result.status).json({ error: result.error });
       return;
     }
-
-    const nextLease = buildNextActivationLease(body, existing, nowMs);
-    if (!nextLease) {
-      res.status(400).json({ error: "invalid_activation_lease" });
-      return;
-    }
-    const snapshot = withActivationRequestSnapshot(nextLease, user.slug, nextLease.status === "requested" ? nowMs : undefined);
-    await store.users.records.setActivationLease(uid, snapshot, fence);
-    const updated = await store.users.records.get(uid);
-    res.json({ uid, lease: updated?.activationLease ?? snapshot });
+    res.json({ uid, lease: result.lease });
   }));
 
   router.post("/users/:uid/runtime-activity", asyncRoute(async (req, res) => {

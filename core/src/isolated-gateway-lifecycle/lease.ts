@@ -188,6 +188,28 @@ function pendingDemandIdentity(pending: Record<string, unknown>): {
   };
 }
 
+// Completion consumes one wake and resolves its source from the new serving assignment.
+export function pendingReturnDemand(
+  lease: UserActivationLease,
+  extras: Record<string, unknown>,
+  fallbackTime: number,
+): Record<string, unknown> | null {
+  const metadata = fieldMap(extras.metadata);
+  const { eventKey, cause, observedAt } = pendingDemandIdentity({
+    eventKey: activationSnapshotText(metadata?.eventKey),
+    cause: activationSnapshotText(metadata?.cause) ?? activationSnapshotText(extras.reason),
+    observedAt: metadata?.observedAt ?? fallbackTime,
+  });
+  if (!eventKey || !cause || observedAt === null) return null;
+  const prior = fieldMap(lease.pendingDemand);
+  if (prior && (readMillis(prior.observedAt) ?? -1) > observedAt) return prior;
+  return {
+    eventKey, cause, observedAt,
+    ...(extras.sourceGatewayId !== undefined ? { sourceGatewayId: extras.sourceGatewayId } : {}),
+    ...(extras.sourceAssignmentEpoch !== undefined ? { sourceAssignmentEpoch: extras.sourceAssignmentEpoch } : {}),
+  };
+}
+
 export function nextCompletedActivationLease(input: {
   lease: UserActivationLease;
   user: PlatformUserRecord;

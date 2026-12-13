@@ -424,10 +424,18 @@ function isTargetNotServingYet(error: string): boolean {
     /^target gateway \S+ is not migration-ready/.test(error);
 }
 
-function failedOnGatewayNotServingYet(op: OperationCompletionInput["op"], error: string): boolean {
-  return op.kind === MIGRATE_USER_KIND &&
-    op.input?.source === OPERATOR_ISOLATED_GATEWAY_SOURCE &&
-    isTargetNotServingYet(error);
+function failedOnGatewayNotServingYet(input: OperationCompletionInput, steps: OperationStep[], error: string): boolean {
+  const { op, result } = input;
+  if (op.kind !== MIGRATE_USER_KIND) return false;
+  if (op.input?.source === OPERATOR_ISOLATED_GATEWAY_SOURCE) return isTargetNotServingYet(error);
+
+  // A waking VM can publish its heartbeat just before the serving revision is visible.
+  const target = op.input?.toGatewayId;
+  return op.origin === "automatic" && op.input?.source === "builder-activation-lease" &&
+    isUserActivateOperationIdFor(op.id, target) &&
+    error === `placement rejected for ${target}: revision-not-ready` &&
+    steps.length === 0 && result.rolledBack !== true && op.schedulerHandoff === undefined &&
+    op.cutoverCommittedAt === undefined && op.sourceTransferExecution === undefined && op.userMigrationV2 === undefined;
 }
 
 function operatorIsolatedGatewayWaitExpired(
@@ -561,7 +569,7 @@ export function buildOperationCompletionUpdate(
 
   const failure = failureCompletionContext(input, persistedSteps, attempts);
   if (result.failedAfterCutover === true) return failedAfterCutoverCompletion(input, persistedSteps, attempts, failure);
-  if (failedOnGatewayNotServingYet(op, failure.error)) {
+  if (failedOnGatewayNotServingYet(input, persistedSteps, failure.error)) {
     const checks = readinessChecks(op) + 1;
     return checks < MAX_OPERATOR_ISOLATED_GATEWAY_WAIT_ATTEMPTS
       ? operatorIsolatedGatewayWait(input, checks, failure.error)
