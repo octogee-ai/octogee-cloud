@@ -24,6 +24,11 @@ describe("channel readiness authorization broker client", () => {
     expect(init!.redirect).toBe("error");
     expect(JSON.parse(String(init!.body))).toEqual({ gatewayId: args.gatewayId, channelId: args.channelId });
   });
+  it("retains the fleet observation in the authorized scope", async () => {
+    const scoped = { ...metadata, vmStartedAt: 1_800_000_000_000 };
+    await expect(authorizeChannelAgentReadiness({ ...args, fetchImpl: response(200, scoped) }))
+      .resolves.toEqual({ kind: "authorized", authorization: scoped });
+  });
   it("fails locally without caller authentication or with an invalid channel", async () => {
     const fetchImpl = response(200, metadata);
     await expect(authorizeChannelAgentReadiness({ ...args, authorization: undefined, fetchImpl })).resolves.toEqual({ kind: "unauthenticated" });
@@ -36,6 +41,7 @@ describe("channel readiness authorization broker client", () => {
   });
   it.each([
     { gatewayId: "gateway-other" }, { channelId: "c".repeat(26) }, { workspaceId: "../alice" },
+    { vmStartedAt: 0 }, { vmStartedAt: -1 }, { vmStartedAt: "100" }, { vmStartedAt: null }, { vmStartedAt: 1.5 },
     { project: 42 }, { agentMmUserId: "" }, { agentId: "" }, { peerKind: "direct" },
   ])("rejects substituted or malformed broker metadata: %j", async (changed) => {
     await expect(authorizeChannelAgentReadiness({ ...args, fetchImpl: response(200, { ...metadata, ...changed }) })).rejects.toThrow("malformed metadata");

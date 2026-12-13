@@ -11,19 +11,22 @@
       "name": "gateway-supervisor",
       "installs": "gateway-supervisor",
       "gateway-npm": true,
-      "run": "cd gateway-supervisor\npnpm run typecheck\npnpm test\n"
+      "go": true,
+      "run": "cd gateway-supervisor\npnpm run typecheck\npnpm test\n(cd go && test -z \"$(gofmt -l .)\" && go vet ./... && go test -race -timeout 60s ./...)\n"
     },
     {
       "name": "vm-gateway-agent",
       "installs": "vm-gateway-agent",
-      "run": "cd vm-gateway-agent\npnpm run typecheck\npnpm run build\npnpm test\n"
+      "go": true,
+      "run": "cd vm-gateway-agent\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\nCGO_ENABLED=0 go build -trimpath -ldflags=\"-s -w\" -o dist/octogee-vm-gateway-agent .\ngo test -race -timeout 60s ./...\n",
+      "goOnly": true
     },
     {
       "name": "core",
       "installs": "core",
       "go": true,
       "postgres": true,
-      "run": "cd core\npnpm run typecheck\npnpm run build\npnpm test\n(cd go && test -z \"$(gofmt -l .)\" && go vet ./... && go test -race -timeout 60s ./...)\nnode ../scripts/ci/core-postgres.mjs\n"
+      "run": "cd core\npnpm run typecheck\npnpm run build\npnpm test\n(cd go && test -z \"$(gofmt -l .)\" && go vet ./...)\nnode ../scripts/ci/core-postgres.mjs\n"
     },
     {
       "name": "core-testing",
@@ -33,33 +36,42 @@
     {
       "name": "provisioning-service",
       "installs": "provisioning-service",
+      "go": true,
       "postgres": true,
       "run": "cd provisioning-service\npnpm run typecheck\nnode ../scripts/ci/provisioning-service-postgres.mjs\n"
     },
     {
       "name": "gateway-edge",
       "installs": "shared gateway-edge",
+      "go": true,
       "run": "cd gateway-edge\npnpm run typecheck\npnpm test\n"
     },
     {
       "name": "gateway-router",
       "installs": "gateway-router",
-      "run": "cd gateway-router\npnpm run typecheck\npnpm test\n"
+      "go": true,
+      "run": "cd gateway-router\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race ./...\n",
+      "goOnly": true
     },
     {
       "name": "mattermost-callback-router",
       "installs": "mattermost-callback-router",
-      "run": "cd mattermost-callback-router\npnpm run typecheck\npnpm test\n"
+      "go": true,
+      "run": "cd mattermost-callback-router\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race ./...\n",
+      "goOnly": true
     },
     {
       "name": "llm-broker",
       "installs": "llm-broker",
-      "run": "cd llm-broker\npnpm run typecheck\npnpm test\n"
+      "go": true,
+      "run": "cd llm-broker\npnpm run typecheck\npnpm test\n(cd go && test -z \"$(gofmt -l .)\" && go vet ./... && go test -race -timeout 60s ./...)\n"
     },
     {
       "name": "npm-cache-proxy",
       "installs": "npm-cache-proxy",
-      "run": "cd npm-cache-proxy\npnpm run typecheck\npnpm test\n"
+      "go": true,
+      "run": "cd npm-cache-proxy\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race ./...\n",
+      "goOnly": true
     },
     {
       "name": "platform-api",

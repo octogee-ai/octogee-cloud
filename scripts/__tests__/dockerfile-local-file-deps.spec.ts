@@ -13,24 +13,8 @@ const dockerfiles = [...new Set(PLATFORMS.flatMap((platform: string) =>
     .map((target) => (target as { dockerfile: string }).dockerfile)))].sort();
 
 const CORE_SERVICE_DOCKERFILES = [
-  "gateway-edge/Dockerfile",
-  "llm-broker/Dockerfile",
   "platform-api/Dockerfile",
-  "provisioning-service/Dockerfile",
 ] as const;
-
-const SHARED_ONLY_SERVICE_DOCKERFILES = [
-  "gateway-router/Dockerfile",
-  "mattermost-callback-router/Dockerfile",
-  "npm-cache-proxy/Dockerfile",
-] as const;
-
-const SERVICE_DOCKERFILES = [
-  ...CORE_SERVICE_DOCKERFILES,
-  ...SHARED_ONLY_SERVICE_DOCKERFILES,
-] as const;
-
-const SHARED_ONLY_SET = new Set<string>(SHARED_ONLY_SERVICE_DOCKERFILES);
 
 describe("platform image Dockerfiles (pnpm workspaces)", () => {
   it("covers every Dockerfile the platform image build uses", () => {
@@ -47,12 +31,11 @@ describe("platform image Dockerfiles (pnpm workspaces)", () => {
     ]));
   });
 
-  it.each(SERVICE_DOCKERFILES)(
+  it.each(CORE_SERVICE_DOCKERFILES)(
     "%s installs from pnpm-workspace.yaml + pnpm-lock.yaml and builds workspace deps from source",
     (file) => {
       const source = fs.readFileSync(path.join(root, file), "utf8");
       const serviceDir = path.dirname(file);
-      const sharedOnly = SHARED_ONLY_SET.has(file);
 
       expect(source).toContain("COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./");
       expect(source).toContain("COPY vendor/picomatch/ ./vendor/picomatch/");
@@ -63,18 +46,8 @@ describe("platform image Dockerfiles (pnpm workspaces)", () => {
       expect(source).toContain("pnpm --filter @octogee/shared build");
       expect(source).toContain(`pnpm --filter @octogee/${serviceDir} build`);
 
-      if (sharedOnly) {
-        const pkg = JSON.parse(fs.readFileSync(path.join(root, serviceDir, "package.json"), "utf8")) as {
-          dependencies?: Record<string, string>;
-        };
-        expect(pkg.dependencies?.["@octogee/core"]).toBeUndefined();
-        expect(source).not.toContain("core/package.json");
-        expect(source).not.toContain("@octogee/core");
-        expect(source).not.toContain("core/dist");
-      } else {
-        expect(source).toContain("COPY core/package.json ./core/");
-        expect(source).toContain("pnpm --filter @octogee/core build");
-      }
+      expect(source).toContain("COPY core/package.json ./core/");
+      expect(source).toContain("pnpm --filter @octogee/core build");
 
       expect(source).not.toContain("COPY core/dist");
       expect(source).not.toContain("COPY shared/dist");
@@ -116,6 +89,7 @@ describe("platform image Dockerfiles (pnpm workspaces)", () => {
     expect(lines).not.toContain("!shared/dist/");
     expect(lines).not.toContain("!core-testing/dist/");
   });
+
 });
 
 const FROM_BUILDER = "FROM node:26 AS builder";

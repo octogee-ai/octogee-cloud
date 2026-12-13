@@ -398,11 +398,13 @@ function createRouteReconciler(
     if (!version || version === refreshedRoutesVersion) return;
 
     // A pod metadata update prompts kubelet to refresh its projected routes.
-    // The ConfigMap is authoritative and still propagates if the refresh fails.
+    // Keep the deadline on the subprocess. An explicit kubectl request timeout
+    // made API discovery return NotFound in the TEST controller. The mounted
+    // ConfigMap still propagates normally if this best-effort refresh fails.
     try {
       await kubectl([
         "annotate", "pods", "-n", deps.namespace, "-l", "octogee.ai/vm-route-consumer=true",
-        `octogee.ai/vm-routes-version=${version}`, "--overwrite", "--request-timeout=3s",
+        `octogee.ai/vm-routes-version=${version}`, "--overwrite",
       ], { timeoutMs: 5_000 });
       refreshedRoutesVersion = version;
     } catch (error) {

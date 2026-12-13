@@ -115,7 +115,7 @@ ensure_state_dirs
 docker rm -f octo-gateway-agent >/dev/null 2>&1 || true
 docker run --rm --name octo-gateway-agent \
   --network host --user 0:0 \
-  --entrypoint /octogee/scripts/node_modules/.bin/tsx \
+  --entrypoint /bin/sh \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v "$STATE_ROOT:$STATE_ROOT" \
   -v /run/octogee-desktop:/run/octogee-desktop \
@@ -125,7 +125,7 @@ docker run --rm --name octo-gateway-agent \
   -e VM_STATE_ROOT="$STATE_ROOT" \
   -e OCTOGEE_REGISTRY_CREDENTIALS="$registry_credentials" \
   -w /octogee/scripts \
-  "$GATEWAY_IMAGE" /octogee/scripts/entrypoints/vm-gateway-agent.ts &
+  "$GATEWAY_IMAGE" -c 'if [ -x /usr/local/bin/octogee-vm-gateway-agent ]; then exec /usr/local/bin/octogee-vm-gateway-agent; fi; exec /octogee/scripts/node_modules/.bin/tsx /octogee/scripts/entrypoints/vm-gateway-agent.ts' &
 agent_pid=$!
 stop_agent() {
   docker stop --time 20 octo-gateway-agent >/dev/null || true

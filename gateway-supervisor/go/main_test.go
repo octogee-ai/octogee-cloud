@@ -1,0 +1,83 @@
+package main
+
+import "testing"
+
+func TestResolveDispatch(t *testing.T) {
+	supported := []string{
+		"supervise-runner",
+		"runner-metrics-exporter",
+		"secret-resolver",
+		"clean-user-project-placeholders",
+		"claim-ephemeral-writer",
+		"recover-restarted-gateway-container-locks",
+		"prepare-project-storage",
+		"shared-maintenance-startup",
+		"user-claim",
+		"user-identity",
+		"github-cli-auth-hydrate",
+		"isolated-toolchain-hydrator",
+		"gitea-broker-probe",
+		"openclaw-boot-sentinel",
+		"source-transfer-stage",
+		"hobby-recovery-home",
+		"hobby-recovery-verify",
+		"ensure-configured-agent-runtime-dirs",
+		"isolated-toolchain-command",
+		"octo-desk",
+		"octo-desktop-style",
+		"octo-project",
+		"system-config-restore",
+		"system-config-watch",
+		"byosub-syncback-runner",
+		"configured-user-bootstrap",
+		"isolated-runtime-state-restore",
+		"agent-anchor-restore",
+		"octogee-config",
+		"prestop-flush",
+		"gateway-boot",
+		"surge-openclaw-supervisor",
+		"held-native-offline-maintenance",
+		"prepare-openclaw-sqlite-journals",
+		"pre-boot-config",
+		"provisioner",
+	}
+
+	for _, name := range supported {
+		_, _, code, hasFn := resolveDispatch([]string{"/usr/local/bin/octogee-supervisor", "--supports", name})
+		if hasFn || code != 0 {
+			t.Fatalf("--supports %s: got code=%d hasFn=%v, want code=0 hasFn=false", name, code, hasFn)
+		}
+
+		fn, args, code, hasFn := resolveDispatch([]string{"/usr/local/bin/octogee-supervisor", name, "--flag", "x"})
+		if !hasFn || fn == nil || code != 0 || len(args) != 2 || args[0] != "--flag" || args[1] != "x" {
+			t.Fatalf("subcommand %s: got code=%d hasFn=%v args=%v", name, code, hasFn, args)
+		}
+
+		fn2, args2, code2, hasFn2 := resolveDispatch([]string{"/octogee/scripts/" + name, "arg1"})
+		if !hasFn2 || fn2 == nil || code2 != 0 || len(args2) != 1 || args2[0] != "arg1" {
+			t.Fatalf("multicall %s: got code=%d hasFn=%v args=%v", name, code2, hasFn2, args2)
+		}
+	}
+
+	for _, unsupported := range []string{"unported-entrypoint", ""} {
+		_, _, code, hasFn := resolveDispatch([]string{"octogee-supervisor", "--supports", unsupported})
+		if hasFn || code != 1 {
+			t.Fatalf("--supports %q: got code=%d hasFn=%v, want code=1 hasFn=false", unsupported, code, hasFn)
+		}
+	}
+
+	_, _, code, hasFn := resolveDispatch([]string{"octogee-supervisor", "--supports"})
+	if hasFn || code != 1 {
+		t.Fatalf("bare --supports: got code=%d hasFn=%v, want code=1", code, hasFn)
+	}
+
+	_, _, code, hasFn = resolveDispatch([]string{"octogee-supervisor"})
+	if hasFn || code != 2 {
+		t.Fatalf("no args: got code=%d hasFn=%v, want code=2", code, hasFn)
+	}
+
+	_, _, code, hasFn = resolveDispatch([]string{"octogee-supervisor", "unknown-cmd"})
+	if hasFn || code != 2 {
+		t.Fatalf("unknown cmd: got code=%d hasFn=%v, want code=2", code, hasFn)
+	}
+}

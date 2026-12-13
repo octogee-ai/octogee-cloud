@@ -1,0 +1,160 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+)
+
+func TestGatewayTargetOriginRoutesVmAndClusterServices(t *testing.T) {
+	origin := GatewayTargetOrigin("octogee", 3001, func(gatewayID string) string {
+		if gatewayID == "b-vm" {
+			return "http://10.8.0.4:3001"
+		}
+		return ""
+	})
+
+	if got := origin("api", "b-vm"); got != "http://10.8.0.4:3001" {
+		t.Fatalf("b-vm origin = %q", got)
+	}
+	if got := origin("api", "walter"); got != "http://gateway-edge-walter.octogee.svc.cluster.local:3001" {
+		t.Fatalf("walter origin = %q", got)
+	}
+}
+
+func TestServerGatewayAffinityReachesOnlySelectedPod(t *testing.T) {
+	var seenMu sync.Mutex
+	var seen []string
+	makeEcho := func(name string) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seenMu.Lock()
+			seen = append(seen, name+" "+r.URL.RequestURI())
+			seenMu.Unlock()
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = io.WriteString(w, name+":"+r.URL.RequestURI())
+		})
+	}
+
+	netSim := newPipeNetwork(t)
+	walterAddr := netSim.serve("walter-pod:3001", makeEcho("walter"))
+	jesseAddr := netSim.serve("jesse-pod:3001", makeEcho("jesse"))
+
+	origins := map[string]string{
+		"walter": "http://" + walterAddr,
+		"jesse":  "http://" + jesseAddr,
+	}
+	router := NewRouter(RouterOptions{
+		Namespace:              "octogee",
+		TargetOriginForGateway: func(_ string, id string) string { return origins[id] },
+		DialContext:            netSim.dialContext,
+	})
+	routerAddr := netSim.serve("router:3001", router)
+	client := netSim.httpClient()
+
+	resW, err := client.Get("http://" + routerAddr + "/g/walter/openclaw/assets/app.js?build=1")
+	if err != nil {
+		t.Fatalf("walter request failed: %v", err)
+	}
+	bodyW, _ := io.ReadAll(resW.Body)
+	resW.Body.Close()
+
+	resJ, err := client.Get("http://" + routerAddr + "/g/jesse/mm/api/v4/users/me")
+	if err != nil {
+		t.Fatalf("jesse request failed: %v", err)
+	}
+	bodyJ, _ := io.ReadAll(resJ.Body)
+	resJ.Body.Close()
+
+	if string(bodyW) != "walter:/api/g/walter/openclaw/assets/app.js?build=1" {
+		t.Fatalf("walter body = %q", string(bodyW))
+	}
+	if string(bodyJ) != "jesse:/api/g/jesse/mm/api/v4/users/me" {
+		t.Fatalf("jesse body = %q", string(bodyJ))
+	}
+	if len(seen) != 2 || seen[0] != "walter /api/g/walter/openclaw/assets/app.js?build=1" || seen[1] != "jesse /api/g/jesse/mm/api/v4/users/me" {
+		t.Fatalf("seen = %v", seen)
+	}
+}
+
+func TestServerRoutesVmHostedGatewayFromVmRoutesFile(t *testing.T) {
+	netSim := newPipeNetwork(t)
+	netSim.serve("127.0.0.1:43001", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w, "vm:"+r.URL.RequestURI())
+	}))
+
+	dir := t.TempDir()
+	routesFile := filepath.Join(dir, "routes.json")
+	if err := os.WriteFile(routesFile, []byte(`{"b-vm":"127.0.0.1"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var infoMsg string
+	var infoMeta map[string]any
+	env := map[string]string{
+		"K8S_NAMESPACE":          "octogee",
+		"GATEWAY_VM_ROUTES_FILE": routesFile,
+	}
+	router := NewServer(ServerOptions{
+		Getenv:      func(k string) string { return env[k] },
+		EdgePort:    43001,
+		DialContext: netSim.dialContext,
+		Info: func(msg string, meta map[string]any) {
+			infoMsg = msg
+			infoMeta = meta
+		},
+	})
+	routerAddr := netSim.serve("router:3001", router)
+	client := netSim.httpClient()
+
+	res, err := client.Get("http://" + routerAddr + "/g/b-vm/chat?x=1")
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	body, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+
+	if res.StatusCode != 200 || string(body) != "vm:/api/g/b-vm/chat?x=1" {
+		t.Fatalf("status=%d body=%q", res.StatusCode, string(body))
+	}
+	if infoMsg != "[gateway-router] vm routes loaded" || infoMeta["count"] != 1 {
+		t.Fatalf("unexpected info log: %q %v", infoMsg, infoMeta)
+	}
+}
+
+func TestServerAnswersHealthCheckWithoutDialingGateway(t *testing.T) {
+	netSim := newPipeNetwork(t)
+	router := NewServer(ServerOptions{
+		Getenv: func(k string) string {
+			if k == "K8S_NAMESPACE" {
+				return "octogee"
+			}
+			return ""
+		},
+		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+			t.Fatal("health check must not dial upstream")
+			return nil, nil
+		},
+	})
+	routerAddr := netSim.serve("router:3001", router)
+	client := netSim.httpClient()
+
+	for _, path := range []string{"/health", "/health?probe=1"} {
+		res, err := client.Get("http://" + routerAddr + path)
+		if err != nil {
+			t.Fatalf("health request failed: %v", err)
+		}
+		var body map[string]string
+		_ = json.NewDecoder(res.Body).Decode(&body)
+		res.Body.Close()
+		if res.StatusCode != 200 || body["status"] != "ok" || body["service"] != "gateway-router" {
+			t.Fatalf("%s -> status=%d body=%v", path, res.StatusCode, body)
+		}
+	}
+}

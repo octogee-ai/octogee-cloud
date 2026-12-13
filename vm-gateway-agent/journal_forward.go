@@ -1,0 +1,97 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"strings"
+)
+
+const JournalForwardContainer = "octo-journal-forward"
+
+var JournalForwardedUnits = []string{
+	"octo-desktop-lifecycle.service",
+	"octo-desktop.service",
+	"octo-gateway-agent.service",
+	"octo-grow-root.service",
+	"octo-home-disk.service",
+	"octo-home-migrate.service",
+	"octo-limine-enroll.service",
+	"octo-metadata-ssh-keys.service",
+	"octo-seatd.service",
+}
+
+var unitsWithoutLifecycleLines = map[string]bool{
+	"octo-metadata-ssh-keys.service": true,
+}
+
+var kernelWarningsAndWorse = []string{"PRIORITY=0", "PRIORITY=1", "PRIORITY=2", "PRIORITY=3", "PRIORITY=4"}
+
+func journalMatches() []string {
+	var out []string
+	for _, unit := range JournalForwardedUnits {
+		out = append(out, "_SYSTEMD_UNIT="+unit)
+	}
+	out = append(out, "+")
+	for _, unit := range JournalForwardedUnits {
+		if !unitsWithoutLifecycleLines[unit] {
+			out = append(out, "UNIT="+unit)
+		}
+	}
+	out = append(out, "+")
+	out = append(out, "_TRANSPORT=kernel")
+	out = append(out, kernelWarningsAndWorse...)
+	return out
+}
+
+func PlanJournalForward(gatewayID, image string) DockerContainerSpec {
+	labels := map[string]string{
+		GatewayIDLabel:     gatewayID,
+		ContainerNameLabel: "journal-forward",
+		ContainerRoleLabel: "host-journal",
+	}
+	labelKeys := []string{GatewayIDLabel, ContainerNameLabel, ContainerRoleLabel}
+	entrypoint := append([]string{
+		"/usr/bin/nsenter", "--target", "1", "--mount", "--",
+		"/usr/bin/journalctl", "--follow", "--boot", "--lines=all", "--output=short-iso-precise", "--no-pager",
+	}, journalMatches()...)
+
+	config := DockerContainerConfig{
+		Image:           image,
+		User:            "0:0",
+		NetworkDisabled: true,
+		Entrypoint:      &entrypoint,
+		HostConfig: DockerHostConfig{
+			PidMode:       "host",
+			Privileged:    true,
+			RestartPolicy: DockerRestartPolicy{Name: "no"},
+			LogConfig: DockerLogConfig{
+				Type:   "gcplogs",
+				Config: map[string]string{"labels": strings.Join(labelKeys, ",")},
+			},
+		},
+		Labels: labels,
+	}
+	config.Labels[ContainerSpecLabel] = ContainerSpecVersion(config)
+	return DockerContainerSpec{Name: JournalForwardContainer, Config: config}
+}
+
+func EnsureJournalForward(ctx context.Context, engine DockerEngine, spec DockerContainerSpec, log LogFn) error {
+	current, err := InspectContainer(ctx, engine, spec.Name)
+	if err != nil {
+		return err
+	}
+	if current != nil && current.State != nil && current.State.Running && RunningSpec(current) == SpecVersion(spec) {
+		return nil
+	}
+	if err := RemoveContainer(ctx, engine, spec.Name); err != nil {
+		return err
+	}
+	if _, err := CreateContainer(ctx, engine, spec.Name, spec.Config); err != nil {
+		return err
+	}
+	if err := StartContainer(ctx, engine, spec.Name); err != nil {
+		return err
+	}
+	log(fmt.Sprintf("[vm-agent] forwarding the host journal to Cloud Logging through %s", spec.Name))
+	return nil
+}

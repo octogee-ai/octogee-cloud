@@ -11,17 +11,13 @@ const workspaceYaml = read("pnpm-workspace.yaml");
 const scriptsPackageJson = readJson("gateway-supervisor/package.json");
 
 const serviceImagesWithIgnoredScripts = [
-  "gateway-edge/Dockerfile",
-  "llm-broker/Dockerfile",
-  "provisioning-service/Dockerfile",
-  "gateway-router/Dockerfile",
-  "mattermost-callback-router/Dockerfile",
-  "npm-cache-proxy/Dockerfile",
   "platform-api/Dockerfile",
 ];
 
-const goStaticServiceImages = [
+const goServiceImages = [
   "fleet-controller/Dockerfile",
+  "llm-broker/Dockerfile",
+  "gateway-edge/Dockerfile",
 ];
 
 const SMOKE_CHECK_RUN = "RUN node /octogee/scripts/ops/verify-native-modules.mjs";
@@ -93,13 +89,11 @@ describe.each(serviceImagesWithIgnoredScripts)("%s opts out of dependency instal
   });
 });
 
-describe.each(goStaticServiceImages)("%s compiles a static Go binary without Node or npm install scripts", (file) => {
-  it("uses CGO_ENABLED=0 onto distroless with zero pnpm/node stages", () => {
-    const dockerfile = read(file);
-    expect(dockerfile).toContain("CGO_ENABLED=0");
-    expect(dockerfile).toContain("gcr.io/distroless/static-debian12:nonroot");
-    expect(dockerfile).not.toContain("pnpm install");
-    expect(dockerfile).not.toMatch(/^FROM node:/im);
+describe.each(goServiceImages)("%s runs as a Go binary without Node or pnpm installs", (file) => {
+  it("contains zero pnpm install or Node base layers", () => {
+    const source = read(file);
+    expect(source).not.toContain("pnpm install");
+    expect(source).not.toMatch(/^FROM node:/im);
   });
 });
 

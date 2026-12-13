@@ -1,50 +1,17 @@
-ARG NODE_BASE_IMAGE=octogee-node-base
-FROM ${NODE_BASE_IMAGE} AS platform-npm
+FROM golang:1.27.4-alpine@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf AS builder
+ARG TARGETOS=linux
+ARG TARGETARCH
+WORKDIR /src
+COPY npm-cache-proxy/go.mod npm-cache-proxy/*.go ./
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/npm-cache-proxy .
 
-FROM node:26.13.0-slim@sha256:5adad64f9a1fca2d51972caa65983634c8a774eb300d72b20f7f2a0f60368072 AS builder
-RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/pnpm /usr/local/bin/pnpm /usr/local/bin/pnpx
-COPY --from=platform-npm /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
-COPY --from=platform-npm /usr/local/lib/node_modules/pnpm /usr/local/lib/node_modules/pnpm
-RUN ln -sfn ../lib/node_modules/pnpm/pnpm /usr/local/bin/pnpm \
-    && ln -sfn ../lib/node_modules/pnpm/pnpx /usr/local/bin/pnpx
-WORKDIR /workspace
-COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
-COPY vendor/picomatch/ ./vendor/picomatch/
-COPY shared/package.json ./shared/
-COPY npm-cache-proxy/package.json ./npm-cache-proxy/
-RUN pnpm install --frozen-lockfile --ignore-scripts --filter @octogee/npm-cache-proxy...
-
-COPY shared/tsconfig.json ./shared/
-COPY shared/types/ ./shared/types/
-COPY shared/server/ ./shared/server/
-COPY npm-cache-proxy/tsconfig.json ./npm-cache-proxy/
-COPY npm-cache-proxy/src/ ./npm-cache-proxy/src/
-RUN pnpm --filter @octogee/shared build \
-    && pnpm --filter @octogee/npm-cache-proxy build
-
-FROM node:26.13.0-slim@sha256:5adad64f9a1fca2d51972caa65983634c8a774eb300d72b20f7f2a0f60368072
-ARG OS_PACKAGE_REFRESH=2026-12-07
-RUN test -n "$OS_PACKAGE_REFRESH" && apt-get update && apt-get upgrade -y \
-    && rm -rf /var/lib/apt/lists/* /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/pnpm /usr/local/bin/pnpm /usr/local/bin/pnpx
-COPY --from=platform-npm /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
-COPY --from=platform-npm /usr/local/lib/node_modules/pnpm /usr/local/lib/node_modules/pnpm
-RUN ln -sfn ../lib/node_modules/pnpm/pnpm /usr/local/bin/pnpm \
-    && ln -sfn ../lib/node_modules/pnpm/pnpx /usr/local/bin/pnpx
-WORKDIR /workspace
-COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
-COPY vendor/picomatch/ ./vendor/picomatch/
-COPY shared/package.json ./shared/
-COPY npm-cache-proxy/package.json ./npm-cache-proxy/
-RUN pnpm install --frozen-lockfile --prod --ignore-scripts --filter @octogee/npm-cache-proxy... && pnpm store prune
-
-COPY --from=builder /workspace/shared/dist ./shared/dist
-COPY --from=builder /workspace/npm-cache-proxy/dist ./npm-cache-proxy/dist
-WORKDIR /workspace/npm-cache-proxy
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
+COPY --from=builder /out/npm-cache-proxy /npm-cache-proxy
 
 ARG BUILD_SHA=unknown
 ENV BUILD_SHA=${BUILD_SHA}
 
-USER node
+USER 1000:1000
 EXPOSE 3005
 ENV PORT=3005
-CMD ["node", "dist/main.js"]
+ENTRYPOINT ["/npm-cache-proxy"]
