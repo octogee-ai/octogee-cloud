@@ -19,6 +19,8 @@ var errRebuildOwner = errors.New("durable rebuild owner or VM changed")
 var errRebuildApproval = errors.New("durable rebuild input changed since preview")
 
 type rebuildRun struct {
+	automatic                                 bool
+	targetPod                                 surge.SurgePod
 	sourcePodUID                              string
 	pod                                       surge.SurgePod
 	d                                         *deploymentReconciler
@@ -38,6 +40,9 @@ func (r *rebuildRun) load(ctx context.Context, tx *platformstate.Store) error {
 	op, err := tx.Journal.GetOperation(ctx, r.id)
 	if err != nil {
 		return err
+	}
+	if r.automatic {
+		return r.loadAutomatic(ctx, tx, op)
 	}
 	if op == nil || op.Kind != "migrate-user" || op.Input["durableRebuild"] != true || op.Input["source"] != "operator-durable-rebuild" || op.CancellationRequestedAt != nil || op.Input["uid"] != r.uid || value(op.InputUID) != r.uid || op.Input["fromGatewayId"] != r.from || op.Input["toGatewayId"] != r.to || op.Input["userSlug"] != r.slug || int(number(op.Input["expectedSourceEpoch"])) != r.epoch || r.epoch < 0 || r.epoch >= 9007199254740991 {
 		return fmt.Errorf("%w (journal input)", errRebuildOwner)
@@ -218,7 +223,7 @@ func (r *rebuildRun) load(ctx context.Context, tx *platformstate.Store) error {
 	}
 	if !committed && op.RestoreAttempt != nil {
 		dispatch := op.RestoreAttempt
-		if !reflect.DeepEqual(nestedMap(dispatch, "rebuildActivationScope"), activationScope(u)) || dispatch["uid"] != r.uid || dispatch["gatewayId"] != r.to || dispatch["fromGatewayId"] != r.from || dispatch["slug"] != r.slug || number(dispatch["claimStartedAt"]) != r.claim || number(dispatch["assignmentEpoch"]) != int64(r.epoch+1) || dispatch["freshRuntimeStores"] != true || !reflect.DeepEqual(dispatch["targetRelease"], target) || !reflect.DeepEqual(dispatch["workspaceCommits"], op.SourceRuntimeRecovery["workspaceCommits"]) {
+		if !reflect.DeepEqual(dispatch["rebuildActivationScope"], activationScope(u)) || dispatch["uid"] != r.uid || dispatch["gatewayId"] != r.to || dispatch["fromGatewayId"] != r.from || dispatch["slug"] != r.slug || number(dispatch["claimStartedAt"]) != r.claim || number(dispatch["assignmentEpoch"]) != int64(r.epoch+1) || dispatch["freshRuntimeStores"] != true || !reflect.DeepEqual(dispatch["targetRelease"], target) || !reflect.DeepEqual(dispatch["workspaceCommits"], op.SourceRuntimeRecovery["workspaceCommits"]) {
 			return errRebuildOwner
 		}
 	}
@@ -249,10 +254,18 @@ func (r *rebuildRun) patch(ctx context.Context, tx *platformstate.Store, phase s
 	}
 	fields["lastProgressAt"] = r.d.now().UnixMilli()
 	out := map[string]any{"rebuildVersion": "1", "phase": phase}
+	if r.automatic {
+		delete(out, "rebuildVersion")
+		out["sharedRebuildVersion"] = "1"
+	}
 	if phase == "complete" {
 		out["targetRelease"], out["configOmissions"] = r.op.Input["targetRelease"], r.approval["configOmissions"]
-		held, _ := r.approval["heldScheduleIds"].([]any)
-		out["heldSchedules"] = len(held)
+		switch held := r.approval["heldScheduleIds"].(type) {
+		case []any:
+			out["heldSchedules"] = len(held)
+		case []string:
+			out["heldSchedules"] = len(held)
+		}
 	}
 	fields["output"] = out
 	return tx.Journal.PatchOperation(ctx, r.id, fields, opFence(*r.op))
@@ -275,12 +288,18 @@ func (r *rebuildRun) plan(ctx context.Context, tx *platformstate.Store, snapshot
 	if err != nil {
 		return nil, err
 	}
-	if plan == nil || !plan.Approved(r.approval) {
+	if plan == nil || !r.automatic && !plan.Approved(r.approval) {
 		return nil, errRebuildApproval
+	}
+	if r.automatic {
+		r.approval["heldScheduleIds"] = plan.HeldIDs()
 	}
 	return plan, nil
 }
 func (r *rebuildRun) endpoint(src bool) surge.MoveEndpoint {
+	if r.automatic && !src {
+		return surge.MoveEndpoint{GatewayID: r.to, Slug: r.slug, MigrationID: r.mig, Pod: r.targetPod}
+	}
 	rt := r.dr
 	if src {
 		if r.sourcePodUID != "" {
@@ -291,6 +310,20 @@ func (r *rebuildRun) endpoint(src bool) surge.MoveEndpoint {
 	return surge.MoveEndpoint{GatewayID: rt.GatewayID, Slug: r.slug, MigrationID: r.mig, Pod: surge.SurgePod{PodIP: textField(rt.VM, "internalIp"), UID: textField(rt.VM, "instanceId")}}
 }
 func (r *rebuildRun) proof(ctx context.Context, stopping bool) (map[string]any, error) {
+	if r.automatic {
+		if err := r.automaticTarget(ctx); err != nil {
+			return nil, err
+		}
+		if r.op.SourceRuntimeRecovery["sharedSourceExclusionConfirmed"] == nil {
+			if err := r.observeSource(ctx); err != nil {
+				return nil, err
+			}
+			if r.pod.PodIP == r.targetPod.PodIP || r.pod.UID == r.targetPod.UID {
+				return nil, errRebuildOwner
+			}
+		}
+		return nil, nil
+	}
 	verify, ok := r.d.vm.(diskVerifier)
 	if !ok {
 		return nil, fmt.Errorf("%w (disk verifier)", errRebuildOwner)
@@ -346,11 +379,11 @@ func rebuildWriter(rt *platformstate.FleetRegistryRecord) map[string]any {
 }
 func (d *deploymentReconciler) durableRebuild(ctx context.Context, op platformstate.OperationRecord) error {
 	i := op.Input
-	r := &rebuildRun{sourcePodUID: textField(i, "sourcePodUid"), d: d, id: op.ID, uid: textField(i, "uid"), slug: textField(i, "userSlug"), from: textField(i, "fromGatewayId"), to: textField(i, "toGatewayId"), mig: "mig-" + op.ID, epoch: int(number(i["expectedSourceEpoch"])), phase: textField(op.Output, "phase")}
+	r := &rebuildRun{automatic: op.Output["sharedRebuildVersion"] == "1", sourcePodUID: textField(i, "sourcePodUid"), d: d, id: op.ID, uid: textField(i, "uid"), slug: textField(i, "userSlug"), from: textField(i, "fromGatewayId"), to: textField(i, "toGatewayId"), mig: "mig-" + op.ID, epoch: int(number(i["expectedSourceEpoch"])), phase: textField(op.Output, "phase")}
 	if op.StartedAt != nil {
 		r.claim = *op.StartedAt
 	}
-	if d.surge == nil || r.id == "" || r.uid == "" || !strings.HasPrefix(r.id, "rebuild-") || (i["sourceInstanceId"] == nil) == (r.sourcePodUID == "") {
+	if d.surge == nil || r.id == "" || r.uid == "" || !r.automatic && !strings.HasPrefix(r.id, "rebuild-") || (i["sourceInstanceId"] == nil) == (r.sourcePodUID == "") {
 		return fmt.Errorf("%w (unsupported operation)", errRebuildOwner)
 	}
 	if err := r.tx(ctx, nil); err != nil {
@@ -359,6 +392,19 @@ func (d *deploymentReconciler) durableRebuild(ctx context.Context, op platformst
 	disks, err := r.proof(ctx, r.phase == "saved")
 	if err != nil {
 		return err
+	}
+	if r.automatic {
+		switch r.phase {
+		case "saved":
+			return r.automaticPreflight(ctx)
+		case "prepared", "excluding":
+			return r.automaticExclusion(ctx)
+		case "excluded":
+			return r.exclude(ctx)
+		case "quiescing", "holding", "restored", "staged", "acknowledged", "activated", "serving":
+		default:
+			return errRebuildOwner
+		}
 	}
 	switch r.phase {
 	case "":

@@ -21,7 +21,11 @@ func (r *rebuildRun) freshStores(ctx context.Context, tx *platformstate.Store) e
 	anchors, anchored := receipt["anchors"].([]any)
 	aux, hasAux := receipt["auxiliary"].([]any)
 	archived, hasSource := receipt["sourceAnchors"].([]any)
-	if !ok || !anchored || !hasAux || !hasSource || receipt["podUid"] != r.dr.VM["instanceId"] || len(anchors) != len(roster) || !slices.Contains(roster, any("octogee-"+r.slug+"-coach")) || number(receipt["reservedAt"]) < number(r.op.RestoreAttempt["dispatchedAt"]) || number(receipt["boundAt"]) < number(receipt["reservedAt"]) {
+	pod := r.dr.VM["instanceId"]
+	if r.automatic {
+		pod = nestedMap(r.op.Input, "plannedSharedRestore")["targetPodUid"]
+	}
+	if !ok || !anchored || !hasAux || !hasSource || receipt["podUid"] != pod || len(anchors) != len(roster) || !slices.Contains(roster, any("octogee-"+r.slug+"-coach")) || number(receipt["reservedAt"]) < number(r.op.RestoreAttempt["dispatchedAt"]) || number(receipt["boundAt"]) < number(receipt["reservedAt"]) {
 		return errRebuildStores
 	}
 	rows, err := tx.AgentStores.List(ctx, r.uid)
@@ -36,7 +40,7 @@ func (r *rebuildRun) freshStores(ctx context.Context, tx *platformstate.Store) e
 		used[textField(a, "schema")] = true
 	}
 	for _, a := range rows {
-		if value(a.GatewayID) != r.to || a.Generation == nil || *a.Generation != r.dst.Allocation.Generation || a.AssignmentEpoch == nil || *a.AssignmentEpoch != r.epoch+1 || a.StoreID == "" || a.Schema == "" || used[a.StoreID] || used[a.Schema] {
+		if value(a.GatewayID) != r.to || r.automatic && a.Generation != nil || !r.automatic && (a.Generation == nil || *a.Generation != r.dst.Allocation.Generation) || a.AssignmentEpoch == nil || *a.AssignmentEpoch != r.epoch+1 || a.StoreID == "" || a.Schema == "" || used[a.StoreID] || used[a.Schema] {
 			return errRebuildStores
 		}
 		used[a.StoreID], used[a.Schema] = true, true
@@ -62,7 +66,7 @@ func (r *rebuildRun) freshStores(ctx context.Context, tx *platformstate.Store) e
 			return errRebuildStores
 		}
 	}
-	if !verify(receipt["state"], "gateway-state") || len(byID) != 0 {
+	if (!r.automatic || receipt["state"] != nil) && !verify(receipt["state"], "gateway-state") || len(byID) != 0 {
 		return errRebuildStores
 	}
 	return nil
@@ -71,6 +75,12 @@ func (r *rebuildRun) verify(ctx context.Context, active bool) error {
 	v, err := r.call(ctx, false, "verify", map[string]any{})
 	if err != nil {
 		return err
+	}
+	if r.automatic {
+		if v["ready"] != true {
+			return errRebuildAck
+		}
+		return nil
 	}
 	if v["ready"] == true && v["prelaunchState"] == nil && v["configTransferMode"] == "configured-builder-system-config" {
 		checks := nestedMap(v, "checks")
@@ -154,11 +164,12 @@ func (r *rebuildRun) restore(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		omissions, ok := ack["configOmissions"].([]any)
-		if !ok && ack["configOmissions"] == nil {
-			omissions = []any{}
+		if ack["configOmissions"] == nil {
+			ack["configOmissions"] = []any{}
 		}
-		if ack["restored"] != true || !reflect.DeepEqual(omissions, r.approval["configOmissions"]) {
+		omissions, ok := adminapi.RebuildOmissions(ack["configOmissions"])
+		expected, valid := adminapi.RebuildOmissions(r.approval["configOmissions"])
+		if ack["restored"] != true || !ok || !valid || !reflect.DeepEqual(omissions, expected) {
 			return errRebuildApproval
 		}
 		return r.tx(ctx, func(tx *platformstate.Store) error {
@@ -213,6 +224,16 @@ func (r *rebuildRun) restore(ctx context.Context) error {
 			return r.promote(ctx, tx)
 		})
 	case "acknowledged":
+		if r.automatic {
+			ack, err := r.call(ctx, false, "resume", map[string]any{"role": "target"})
+			if err != nil {
+				return err
+			}
+			if ack["resumed"] != true {
+				return errRebuildAck
+			}
+			return r.milestone(ctx, "activated", "targetServingAt")
+		}
 		if err := r.resume(ctx, "ensure-process"); err != nil {
 			return err
 		}
@@ -221,6 +242,12 @@ func (r *rebuildRun) restore(ctx context.Context) error {
 		}
 		return r.milestone(ctx, "activated", "targetSchedulerActivatedAt")
 	case "activated":
+		if r.automatic {
+			if err := schedule("activate", map[string]any{"target": true}); err != nil {
+				return err
+			}
+			return r.milestone(ctx, "serving", "targetSchedulerActivatedAt")
+		}
 		if err := r.resume(ctx, "activate"); err != nil {
 			return err
 		}
@@ -291,36 +318,43 @@ func (r *rebuildRun) milestone(ctx context.Context, phase, key string) error {
 func (r *rebuildRun) promote(ctx context.Context, tx *platformstate.Store) error {
 	at := r.d.now().UnixMilli()
 	attempt := maps.Clone(r.op.RestoreAttempt)
-	promotion := nestedMap(attempt, "durableRebuildHomePromotion")
-	if !reflect.DeepEqual(nestedMap(attempt, "rebuildActivationScope"), activationScope(r.u)) || !reflect.DeepEqual(promotion["targetHome"], r.targetHome) || promotion["targetInstanceId"] != r.dr.VM["instanceId"] || r.dr.OpenClawHealthyBuild == nil || r.dr.OpenClawHealthyBuild != r.payload["openclawSourceSha"] || !adminapi.RebuiltGuestInstalled(*r.dst, r.dr, r.payload, at) {
-		return errRebuildOwner
-	}
-	if r.sourcePodUID != "" {
-		if promotion["sourcePodUid"] != r.sourcePodUID || promotion["sourceHome"] != nil || promotion["sourceInstanceId"] != nil {
-			return errRebuildOwner
-		}
-	} else {
-		if !reflect.DeepEqual(promotion["sourceHome"], r.sourceHome) || promotion["sourceInstanceId"] != r.sr.VM["instanceId"] || r.sr.VM["status"] != "TERMINATED" || promotion["sourcePodUid"] != nil {
-			return errRebuildOwner
-		}
-		retired := map[string]any{}
-		maps.Copy(retired, r.sr.VMHome)
-		retired["durableRebuildRetiredHome"] = map[string]any{"uid": r.uid, "operationId": r.id, "home": r.sourceHome, "instanceId": r.sr.VM["instanceId"]}
-		if err := tx.FleetRegistry.Patch(ctx, r.from, map[string]any{"vmHome": retired}, &platformstate.FleetRegistryFence{Revision: r.sr.Revision}); err != nil {
+	if r.automatic {
+		mirror := map[string]any{"gatewayId": r.to, "gatewayAssignedAt": at, "gatewayProfile": "standard", "controlUiEnabled": false}
+		if err := tx.Users.Patch(ctx, r.uid, map[string]any{"gateway": mirror}, &platformstate.UserFence{Revision: r.u.Revision, HasGatewayID: true, GatewayID: &r.from}); err != nil {
 			return err
 		}
-	}
-	target := maps.Clone(r.dr.VMHome)
-	candidate := maps.Clone(nestedMap(target, "durableRebuildCandidate"))
-	candidate["phase"] = "promoted"
-	target["durableRebuildCandidate"] = candidate
-	if err := tx.FleetRegistry.Patch(ctx, r.to, map[string]any{"vmHome": target, "lifecycle": "serving"}, &platformstate.FleetRegistryFence{Revision: r.dr.Revision}); err != nil {
-		return err
-	}
-	mirror := map[string]any{"gatewayId": r.to, "gatewayAssignedAt": at, "gatewayProfile": "isolated", "controlUiEnabled": r.dst.BuilderAccess["controlUiEnabled"] == true}
-	home := map[string]any{"homeDisk": r.targetHome, "computer": platformstate.Clear, "homeCheckpoint": platformstate.Clear, "homeMigration": platformstate.Clear}
-	if err := tx.Users.Patch(ctx, r.uid, map[string]any{"gateway": mirror, "home": home}, &platformstate.UserFence{Revision: r.u.Revision, HasGatewayID: true, GatewayID: &r.from}); err != nil {
-		return err
+	} else {
+		promotion := nestedMap(attempt, "durableRebuildHomePromotion")
+		if !reflect.DeepEqual(attempt["rebuildActivationScope"], activationScope(r.u)) || !reflect.DeepEqual(promotion["targetHome"], r.targetHome) || promotion["targetInstanceId"] != r.dr.VM["instanceId"] || r.dr.OpenClawHealthyBuild == nil || r.dr.OpenClawHealthyBuild != r.payload["openclawSourceSha"] || !adminapi.RebuiltGuestInstalled(*r.dst, r.dr, r.payload, at) {
+			return errRebuildOwner
+		}
+		if r.sourcePodUID != "" {
+			if promotion["sourcePodUid"] != r.sourcePodUID || promotion["sourceHome"] != nil || promotion["sourceInstanceId"] != nil {
+				return errRebuildOwner
+			}
+		} else {
+			if !reflect.DeepEqual(promotion["sourceHome"], r.sourceHome) || promotion["sourceInstanceId"] != r.sr.VM["instanceId"] || r.sr.VM["status"] != "TERMINATED" || promotion["sourcePodUid"] != nil {
+				return errRebuildOwner
+			}
+			retired := map[string]any{}
+			maps.Copy(retired, r.sr.VMHome)
+			retired["durableRebuildRetiredHome"] = map[string]any{"uid": r.uid, "operationId": r.id, "home": r.sourceHome, "instanceId": r.sr.VM["instanceId"]}
+			if err := tx.FleetRegistry.Patch(ctx, r.from, map[string]any{"vmHome": retired}, &platformstate.FleetRegistryFence{Revision: r.sr.Revision}); err != nil {
+				return err
+			}
+		}
+		target := maps.Clone(r.dr.VMHome)
+		candidate := maps.Clone(nestedMap(target, "durableRebuildCandidate"))
+		candidate["phase"] = "promoted"
+		target["durableRebuildCandidate"] = candidate
+		if err := tx.FleetRegistry.Patch(ctx, r.to, map[string]any{"vmHome": target, "lifecycle": "serving"}, &platformstate.FleetRegistryFence{Revision: r.dr.Revision}); err != nil {
+			return err
+		}
+		mirror := map[string]any{"gatewayId": r.to, "gatewayAssignedAt": at, "gatewayProfile": "isolated", "controlUiEnabled": r.dst.BuilderAccess["controlUiEnabled"] == true}
+		home := map[string]any{"homeDisk": r.targetHome, "computer": platformstate.Clear, "homeCheckpoint": platformstate.Clear, "homeMigration": platformstate.Clear}
+		if err := tx.Users.Patch(ctx, r.uid, map[string]any{"gateway": mirror, "home": home}, &platformstate.UserFence{Revision: r.u.Revision, HasGatewayID: true, GatewayID: &r.from}); err != nil {
+			return err
+		}
 	}
 	if err := tx.Gateways.DeleteAssignment(ctx, r.from, r.uid, &platformstate.GatewayAssignmentFence{Revision: r.prior.Revision, Epoch: &r.epoch, States: []string{"quiescing"}}); err != nil {
 		return err
@@ -336,7 +370,7 @@ func (r *rebuildRun) promote(ctx context.Context, tx *platformstate.Store) error
 			return err
 		}
 	}
-	if lease := maps.Clone(r.u.ActivationLease); len(lease) != 0 {
+	if lease := maps.Clone(r.u.ActivationLease); !r.automatic && len(lease) != 0 {
 		a := r.dst.Allocation
 		status := textField(lease, "status")
 		lease["targetGatewayId"] = r.to

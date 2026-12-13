@@ -22,6 +22,11 @@ func (r *rebuildRun) call(ctx context.Context, src bool, action string, body map
 			return nil, err
 		}
 	}
+	if r.automatic && !src {
+		if err := r.automaticTarget(ctx); err != nil {
+			return nil, err
+		}
+	}
 	at := r.endpoint(src)
 	if action == "scheduler" && body["target"] == true {
 		at.MigrationID += "-declarations"
@@ -131,11 +136,18 @@ func (r *rebuildRun) checkpoint(ctx context.Context, disks map[string]any) error
 	if r.sourcePodUID != "" {
 		reason = "shared-durable-rebuild"
 	}
+	var initialized string
+	if r.automatic {
+		initialized, err = r.initializeShared(ctx)
+		if err != nil {
+			return err
+		}
+	}
 	ack, err := r.call(ctx, true, "flush", map[string]any{"reason": reason})
 	if err != nil {
 		return err
 	}
-	if ack["ok"] != true || r.sourcePodUID == "" && ack["workspaceCheckpoint"] != true {
+	if initialized != "" && initialized != ack["systemConfigCommit"] || ack["ok"] != true || r.sourcePodUID == "" && ack["workspaceCheckpoint"] != true {
 		return errRebuildAck
 	}
 	proof, err := r.proof(ctx, false)
@@ -147,7 +159,12 @@ func (r *rebuildRun) checkpoint(ctx context.Context, disks map[string]any) error
 	}
 	err = r.tx(ctx, func(tx *platformstate.Store) error {
 		at := r.d.now().UnixMilli()
-		if ack["systemConfigCommit"] != r.approval["configRevision"] {
+		if r.automatic {
+			if err := r.autoSourceReceipts(ctx, tx, snap, started, at); err != nil {
+				return err
+			}
+			r.approval["configRevision"] = ack["systemConfigCommit"]
+		} else if ack["systemConfigCommit"] != r.approval["configRevision"] {
 			return errRebuildApproval
 		}
 		observed := number(r.u.WorkspaceCheckpoint["observedAt"])
@@ -159,6 +176,9 @@ func (r *rebuildRun) checkpoint(ctx context.Context, disks map[string]any) error
 			return err
 		}
 		saved := map[string]any{"kind": "durable-rebuild", "expectedSystemConfigCommit": plan.Revision, "workspaceCommits": plan.Commits, "savedAt": at, "source": r.sourceWriter(), "target": rebuildWriter(r.dr), "disks": disks}
+		if r.automatic {
+			saved = map[string]any{"kind": "durable-rebuild", "sourceEpoch": r.epoch, "expectedSystemConfigCommit": plan.Revision, "workspaceCommits": plan.Commits, "flushStartedAt": started, "savedAt": at}
+		}
 		if err := tx.ScheduleTransfers.Create(ctx, platformstate.ScheduleTransfer{UID: r.uid, MigrationID: r.mig, Slug: r.slug, SourceGatewayID: r.from, TargetGatewayID: r.to, SnapshotAt: at, NativeExport: map[string]any{"agentIds": snap["agentIds"], "snapshot": snap}, Records: []any{}, Skipped: []any{}}); err != nil {
 			return err
 		}
@@ -172,7 +192,7 @@ func (r *rebuildRun) checkpoint(ctx context.Context, disks map[string]any) error
 		}
 		return r.patch(ctx, tx, "saved", map[string]any{"sourceRuntimeRecovery": saved})
 	})
-	if errors.Is(err, errRebuildApproval) {
+	if !r.automatic && errors.Is(err, errRebuildApproval) {
 		return r.tx(ctx, func(tx *platformstate.Store) error { return r.patch(ctx, tx, "declined", nil) })
 	}
 	return err
@@ -212,7 +232,7 @@ func (r *rebuildRun) decline(ctx context.Context) error {
 		return r.patch(ctx, tx, "failed", map[string]any{"status": "failed", "completedAt": now, "error": errRebuildApproval.Error()})
 	})
 }
-func activationScope(u *platformstate.PlatformUserRecord) map[string]any {
+func activationScope(u *platformstate.PlatformUserRecord) any {
 	l := u.ActivationLease
 	if len(l) == 0 {
 		return nil
@@ -221,7 +241,11 @@ func activationScope(u *platformstate.PlatformUserRecord) map[string]any {
 }
 func (r *rebuildRun) exclude(ctx context.Context) error {
 	var excluded []string
-	if r.sourcePodUID != "" {
+	if r.automatic {
+		if r.phase != "excluded" {
+			return errRebuildOwner
+		}
+	} else if r.sourcePodUID != "" {
 		var err error
 		excluded, err = r.excludeShared(ctx)
 		if err != nil {
@@ -250,9 +274,12 @@ func (r *rebuildRun) exclude(ctx context.Context) error {
 		}
 		saved["targetSchedulerMigrationId"] = r.mig + "-declarations"
 		at := r.d.now().UnixMilli()
-		dispatch := map[string]any{"uid": r.uid, "slug": r.slug, "gatewayId": r.to, "fromGatewayId": r.from, "assignmentEpoch": r.epoch + 1, "operationId": r.id, "claimStartedAt": r.claim, "attemptId": fmt.Sprintf("%s-%d", r.id, r.claim), "dispatchClaimStartedAt": r.claim, "phase": "dispatched", "dispatchedAt": at, "targetRelease": r.op.Input["targetRelease"], "expectedSystemConfigCommit": plan.Revision, "workspaceCommits": plan.Commits, "freshRuntimeStores": true, "rebuildActivationScope": activationScope(r.u), "durableRebuildHomePromotion": map[string]any{"sourceHome": r.sourceHome, "targetHome": r.targetHome, "sourceInstanceId": r.sr.VM["instanceId"], "targetInstanceId": r.dr.VM["instanceId"]}}
+		dispatch := map[string]any{"uid": r.uid, "slug": r.slug, "gatewayId": r.to, "fromGatewayId": r.from, "assignmentEpoch": r.epoch + 1, "operationId": r.id, "claimStartedAt": r.claim, "attemptId": fmt.Sprintf("%s-%d", r.id, r.claim), "dispatchClaimStartedAt": r.claim, "phase": "dispatched", "dispatchedAt": at, "targetRelease": r.op.Input["targetRelease"], "expectedSystemConfigCommit": plan.Revision, "workspaceCommits": plan.Commits, "freshRuntimeStores": true, "rebuildActivationScope": activationScope(r.u)}
 		handoff := map[string]any{"uid": r.uid, "slug": r.slug, "migrationId": r.mig, "fromGatewayId": r.from, "toGatewayId": r.to, "stageAfterCutover": true}
-		if r.sourcePodUID != "" {
+		if r.automatic {
+			dispatch["plannedSharedRestore"] = r.op.Input["plannedSharedRestore"]
+			dispatch["sharedSourceExclusion"] = saved["sharedSourceExclusionConfirmed"]
+		} else if r.sourcePodUID != "" {
 			agents, err := r.sharedAgents(ctx, tx)
 			if err != nil {
 				return err
@@ -263,6 +290,7 @@ func (r *rebuildRun) exclude(ctx context.Context) error {
 			dispatch["sharedSourceExclusion"] = map[string]any{"podUid": r.sourcePodUID, "excludedAgentIds": excluded}
 			dispatch["durableRebuildHomePromotion"] = map[string]any{"sourceHome": nil, "targetHome": r.targetHome, "sourcePodUid": r.sourcePodUID, "targetInstanceId": r.dr.VM["instanceId"]}
 		} else {
+			dispatch["durableRebuildHomePromotion"] = map[string]any{"sourceHome": r.sourceHome, "targetHome": r.targetHome, "sourceInstanceId": r.sr.VM["instanceId"], "targetInstanceId": r.dr.VM["instanceId"]}
 			state := maps.Clone(r.sr.VM)
 			instance := maps.Clone(r.sr.VMInstance)
 			state["status"], state["stopReason"], state["updatedAt"], instance["replicas"] = "TERMINATED", "operator", at, 0

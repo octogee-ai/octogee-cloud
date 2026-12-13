@@ -158,7 +158,7 @@ func selectOperations(ops []platformstate.OperationRecord, now int64) []platform
 			}
 		case "migrate-user":
 			if op.Input["durableRebuild"] == true {
-				if op.SourceRuntimeRecovery["parkedRollback"] != nil {
+				if op.SourceRuntimeRecovery["parkedRollback"] != nil || op.Status == "running" && op.Output["sharedRebuildVersion"] == "1" && op.Input["plannedSharedRestore"] != nil {
 					break
 				}
 				if (op.Input["sourceInstanceId"] == nil) == (textField(op.Input, "sourcePodUid") == "") || op.Status == "running" && op.Output["rebuildVersion"] != "1" {

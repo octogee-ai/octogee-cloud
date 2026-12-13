@@ -57,10 +57,14 @@ func (r *rebuildRun) observeSource(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if pod.UID != r.sourcePodUID || r.pod.PodIP != "" && pod.PodIP != r.pod.PodIP {
+	if r.automatic && pod.Name != r.op.Input["sourcePodName"] || pod.UID != r.sourcePodUID || r.pod.PodIP != "" && pod.PodIP != r.pod.PodIP {
 		return errRebuildOwner
 	}
-	if _, err = r.d.moveBuild(ctx, *r.src, pod); err != nil {
+	root := *r.src
+	if r.automatic {
+		root.DesiredRelease = *root.LiveRelease
+	}
+	if _, err = r.d.moveBuild(ctx, root, pod); err != nil {
 		return err
 	}
 	r.pod = pod
@@ -111,7 +115,11 @@ func (r *rebuildRun) excludeShared(ctx context.Context) ([]string, error) {
 	if err := r.observeSource(ctx); err != nil {
 		return nil, err
 	}
-	if err := r.d.surge.UnmountForErasure(ctx, r.pod, r.from, r.mig, r.slug, agents); err != nil {
+	unmount := r.d.surge.UnmountForErasure
+	if r.automatic {
+		unmount = r.d.surge.UnmountDurableSource
+	}
+	if err := unmount(ctx, r.pod, r.from, r.mig, r.slug, agents); err != nil {
 		return nil, err
 	}
 	if err := r.observeSource(ctx); err != nil {

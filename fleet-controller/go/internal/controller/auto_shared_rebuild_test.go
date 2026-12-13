@@ -1,0 +1,193 @@
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
+)
+
+type sharedRebuildPods struct {
+	mockKubeTransport
+	endpoints map[string]surge.SurgePod
+}
+
+func (p *sharedRebuildPods) Request(_ context.Context, req kube.HTTPRequest) (*kube.HTTPResponse, error) {
+	_, id, _ := strings.Cut(req.Query["labelSelector"], "gateway-id=")
+	ep := p.endpoints[id]
+	var containers []any
+	for name, image := range map[string]string{"gateway": ep.ObservedGatewayImage, "gateway-edge": ep.ObservedEdgeImage} {
+		containers = append(containers, map[string]any{"name": name, "image": image, "imageID": image, "containerID": ep.UID + "-" + name, "state": map[string]any{"running": map[string]any{}}})
+	}
+	pod := map[string]any{"metadata": map[string]any{"name": ep.Name, "uid": ep.UID, "labels": map[string]string{"gateway-id": id}}, "spec": map[string]any{"containers": containers}, "status": map[string]any{"phase": "Running", "podIP": ep.PodIP, "containerStatuses": containers, "conditions": []any{map[string]string{"type": "Ready", "status": "True"}}}}
+	raw, e := json.Marshal(map[string]any{"items": []any{pod}})
+	return &kube.HTTPResponse{Status: 200, Body: raw}, e
+}
+
+func testAutomaticSharedExecution(t *testing.T, d *deploymentReconciler, op platformstate.OperationRecord, pods [2]surge.SurgePod) {
+	ctx, db := t.Context(), d.store
+	check := func(e error) {
+		t.Helper()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	uid, slug := textField(op.Input, "uid"), textField(op.Input, "userSlug")
+	from, to := textField(op.Input, "fromGatewayId"), textField(op.Input, "toGatewayId")
+	epoch := int(number(op.Input["expectedSourceEpoch"]))
+	agent, mig := "octogee-"+slug+"-coach", "mig-"+op.ID
+	rev := strings.Repeat("c", 40)
+	endpoints := map[string]surge.SurgePod{from: pods[0], to: pods[1]}
+	d.k8s = kube.NewClient("fixture", &sharedRebuildPods{endpoints: endpoints})
+	d.initializeSharedConfig = func(context.Context, string, string, int64, int64) (string, error) {
+		t.Fatal("incomplete history initialized")
+		return "", nil
+	}
+	excluded, restored, resumed, activated := false, false, false, false
+	badReport, missingReceipt := true, true
+	d.surge.Transport = registryTransport(func(req *http.Request) (*http.Response, error) {
+		var b map[string]any
+		check(json.NewDecoder(req.Body).Decode(&b))
+		action := strings.Split(req.URL.Path, "/")[1]
+		if req.Header.Get("X-Fleet-Controller-Signature") == "" || action != "fleet-state" && (b["slug"] != slug || b["migrationId"] != mig && b["migrationId"] != mig+"-declarations") {
+			t.Fatal("wrong scope", action)
+		}
+		response := map[string]any{"migrationId": mig, "slug": slug}
+		switch action {
+		case "quiesce":
+			if b["schedulerHandoff"] != true || b["schedulerMigrationId"] != mig {
+				t.Fatal("missing scheduler hold")
+			}
+			response["drained"], response["runningCount"] = true, 0
+		case "scheduler":
+			response["operationId"], response["phase"], response["drained"], response["agentIds"] = b["migrationId"], b["phase"], true, []string{agent}
+			switch b["phase"] {
+			case "export":
+				response["snapshot"] = map[string]any{"version": 1, "agentIds": []string{agent}, "operationId": mig, "jobs": []any{}, "scratch": []any{}}
+			case "abort", "stage":
+				if !restored {
+					t.Fatal("staging before fresh stores")
+				}
+			case "activate":
+				if !resumed {
+					t.Fatal("activation before ingress")
+				}
+				activated = true
+			default:
+				t.Fatal(b["phase"])
+			}
+		case "flush":
+			if b["reason"] != "shared-durable-rebuild" {
+				t.Fatal(b)
+			}
+			check(db.Users.Patch(ctx, uid, map[string]any{"workspaceCheckpoint": map[string]any{"gatewayId": from, "assignmentEpoch": epoch, "commits": map[string]any{"workspace": rev}, "observedAt": d.now().UnixMilli()}}, nil))
+			response["ok"], response["systemConfigCommit"] = true, rev
+		case "durable-rebuild-preflight":
+			scope := nestedMap(b, "plannedShared")
+			if b["expectedSystemConfigCommit"] != rev || scope["targetPodUid"] != pods[1].UID || number(scope["claimStartedAt"]) != *op.StartedAt || scope["fromGatewayId"] != from || b["targetOpenClawSourceSha"] != nestedMap(op.Input, "targetRelease")["openclawSourceSha"] {
+				t.Fatal("preflight scope changed")
+			}
+			response["configRevision"], response["skippedSettings"] = rev, []any{}
+			if badReport {
+				badReport = false
+				response["configRevision"] = strings.Repeat("e", 40)
+			}
+		case "unmount":
+			scope := nestedMap(b, "agentStoreErasure")
+			ids, _ := scope["agentIds"].([]any)
+			if scope["durableSource"] != true || scope["podUid"] != pods[0].UID || len(ids) != 1 || ids[0] != agent {
+				t.Fatal("wrong source coverage")
+			}
+			response["agentStoreErasure"] = scope
+			excluded = true
+		case "fleet-state":
+			if !excluded {
+				t.Fatal("source unmount expected")
+			}
+			response = map[string]any{"gatewayId": from, "podUid": pods[0].UID, "startedAt": 1, "customers": []string{"neighbor"}, "migratingIn": []string{}, "status": "ready"}
+		case "resume-restore":
+			snapshot := nestedMap(b, "snapshot")
+			if !excluded || snapshot["gatewayId"] != to || nestedMap(snapshot, "restoreAuthority")["operationId"] != op.ID || nestedMap(b, "workspaceCommits")["workspace"] != rev {
+				t.Fatal("unscoped restore")
+			}
+			response["restored"] = true
+			if missingReceipt {
+				missingReceipt = false
+				break
+			}
+			current, e := db.Journal.GetOperation(ctx, op.ID)
+			check(e)
+			attempt := maps.Clone(current.RestoreAttempt)
+			if attempt["durableRebuildHomePromotion"] != nil || nestedMap(attempt, "sharedSourceExclusion")["podUid"] != pods[0].UID || nestedMap(attempt, "plannedSharedRestore")["targetPodUid"] != pods[1].UID {
+				t.Fatal("dispatch missing Shared proof")
+			}
+			fresh := map[string]any{"agentId": agent, "schema": "agent_auto_new", "storeId": "11111111-0000-0000-0000-000000000002"}
+			next := epoch + 1
+			check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: agent, GatewayID: &to, AssignmentEpoch: &next, Schema: textField(fresh, "schema"), StoreID: textField(fresh, "storeId"), RecordedAt: d.now().UnixMilli()}))
+			attempt["freshRuntimeStoreReceipt"] = map[string]any{"podUid": pods[1].UID, "anchors": []any{fresh}, "state": nil, "auxiliary": []any{}, "sourceAnchors": []any{map[string]any{"agentId": agent, "schema": "agent_auto", "storeId": "11111111-0000-0000-0000-000000000001"}}, "roster": []string{agent}, "reservedAt": d.now().UnixMilli(), "boundAt": d.now().UnixMilli()}
+			check(db.Journal.PatchOperation(ctx, op.ID, map[string]any{"restoreAttempt": attempt}, opFence(*current)))
+			restored = true
+		case "verify":
+			response["ready"] = true
+		case "resume":
+			u, e := db.Users.Get(ctx, uid)
+			check(e)
+			if b["role"] != "target" || u.Gateway.GatewayID != to || u.Fences.RestoreFence != nil {
+				t.Fatal("ingress resumed before commit")
+			}
+			response["resumed"], resumed = true, true
+		default:
+			t.Fatal(action)
+		}
+		w := httptest.NewRecorder()
+		check(json.NewEncoder(w).Encode(response))
+		return w.Result(), nil
+	})
+	for _, phase := range []string{"saved", "prepared", "excluding", "excluded", "holding", "restored", "staged", "acknowledged", "activated", "serving", "complete"} {
+		if len(selectOperations([]platformstate.OperationRecord{op}, d.now().UnixMilli())) != 1 {
+			t.Fatal("worker not selected", phase)
+		}
+		if phase == "prepared" && (d.advanceOperation(ctx, op) == nil || excluded) {
+			t.Fatal("unverified config accepted")
+		}
+		if phase == "holding" {
+			delete(endpoints, from)
+		}
+		if phase == "restored" {
+			other := pods[1]
+			other.UID = "replacement"
+			endpoints[to] = other
+			if d.advanceOperation(ctx, op) == nil || !missingReceipt {
+				t.Fatal("wrong pod restored")
+			}
+			endpoints[to] = pods[1]
+			if err := d.advanceOperation(ctx, op); err != errRebuildStores {
+				t.Fatal("missing receipt accepted", err)
+			}
+		}
+		if err := d.advanceOperation(ctx, op); err != nil {
+			t.Fatalf("before %s: %v", phase, err)
+		}
+		next, e := db.Journal.GetOperation(ctx, op.ID)
+		check(e)
+		op = *next
+		if op.Output["phase"] != phase {
+			t.Fatal(phase, op.Output)
+		}
+		u, e := db.Users.Get(ctx, uid)
+		check(e)
+		if op.CutoverCommittedAt == nil && u.Gateway.GatewayID != from {
+			t.Fatal("source custody lost early")
+		}
+	}
+	if !activated || op.Status != "succeeded" || op.CutoverCommittedAt == nil || op.RestoreAttempt["phase"] != "acknowledged" {
+		t.Fatal("incomplete", op.Output)
+	}
+}

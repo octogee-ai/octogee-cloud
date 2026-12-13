@@ -32,6 +32,12 @@ func (c *SurgeRuntimeClient) ErasureRoster(ctx context.Context, pod SurgePod, id
 	return roster, nil
 }
 func (c *SurgeRuntimeClient) UnmountForErasure(ctx context.Context, pod SurgePod, id, op, slug string, agents []string) error {
+	return c.unmountRoster(ctx, pod, id, op, slug, agents, false)
+}
+func (c *SurgeRuntimeClient) UnmountDurableSource(ctx context.Context, pod SurgePod, id, op, slug string, agents []string) error {
+	return c.unmountRoster(ctx, pod, id, op, slug, agents, true)
+}
+func (c *SurgeRuntimeClient) unmountRoster(ctx context.Context, pod SurgePod, id, op, slug string, agents []string, durable bool) error {
 	if pod.UID == "" || agents == nil || op == "" || slug == "" || id == "" {
 		return errors.New("missing unmount coverage")
 	}
@@ -46,13 +52,16 @@ func (c *SurgeRuntimeClient) UnmountForErasure(ctx context.Context, pod SurgePod
 		}
 	}
 	body := map[string]any{"migrationId": op, "slug": slug, "agentStoreErasure": map[string]any{"podUid": pod.UID, "agentIds": agents}}
+	if durable {
+		body["agentStoreErasure"].(map[string]any)["durableSource"] = true
+	}
 	_, err := client.signedPost(ctx, pod, id, "/unmount/"+id, op, body, &response)
 	if err != nil {
 		return err
 	}
 	proof := response.AgentStoreErasure
 	slices.Sort(proof.AgentIDs)
-	if response.MigrationID != op || response.Slug != slug || proof.PodUID != pod.UID || proof.DurableSource != nil || proof.AgentIDs == nil || !slices.Equal(proof.AgentIDs, agents) {
+	if response.MigrationID != op || response.Slug != slug || proof.PodUID != pod.UID || (!durable && proof.DurableSource != nil || durable && string(proof.DurableSource) != "true") || proof.AgentIDs == nil || !slices.Equal(proof.AgentIDs, agents) {
 		return errors.New("source did not confirm exact erasure coverage")
 	}
 	return nil

@@ -6,6 +6,8 @@ import (
 	"net"
 	"net/http"
 	"regexp"
+	"slices"
+	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
@@ -174,20 +176,27 @@ func (q rebuildSelection) preflight(ctx context.Context, deps *ServerDeps) (rebu
 	if err != nil || out["configRevision"] != p.plan.Revision {
 		return p, nil
 	}
-	rows, ok := out["skippedSettings"].([]any)
+	p.skipped, _ = RebuildOmissions(out["skippedSettings"])
+	return p, nil
+}
+func RebuildOmissions(v any) ([]map[string]any, bool) {
+	rows, ok := v.([]any)
 	if !ok || len(rows) > 1000 {
-		return p, nil
+		return nil, false
 	}
 	skipped := make([]map[string]any, 0, len(rows))
-	for _, row := range rows {
-		item := rebuildMap(row)
-		if item["reason"] != "target_rejected" || !validPreviewPath.MatchString(asString(item["path"])) {
-			return p, nil
+	paths := map[string]bool{}
+	for _, raw := range rows {
+		item := rebuildMap(raw)
+		path := asString(item["path"])
+		if item["reason"] != "target_rejected" || !validPreviewPath.MatchString(path) || paths[path] {
+			return nil, false
 		}
+		paths[path] = true
 		skipped = append(skipped, fields(item, "path", "reason"))
 	}
-	p.skipped = skipped
-	return p, nil
+	slices.SortFunc(skipped, func(a, b map[string]any) int { return strings.Compare(asString(a["path"]), asString(b["path"])) })
+	return skipped, true
 }
 
 func (q rebuildSelection) receipt(op *platformstate.OperationRecord) (map[string]any, error) {
