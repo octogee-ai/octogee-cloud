@@ -261,3 +261,30 @@ func TestResponseTypeDefaultAndJSONEscaping(t *testing.T) {
 		}
 	}
 }
+
+func TestHealthReflectsTenantBinding(t *testing.T) {
+	var state TenantBindingHealth
+	h := Wrap(http.NotFoundHandler(), Options{TenantBinding: func() TenantBindingHealth { return state }})
+	for _, tc := range []struct {
+		binding, status string
+		code            int
+	}{
+		{"pending", "ok", 200}, {"healthy", "ok", 200}, {"unhealthy", "degraded", 503}, {"skipped", "ok", 200},
+	} {
+		state = TenantBindingHealth{Status: tc.binding, CheckedAt: "2026-12-01T00:00:00Z"}
+		if tc.code == 503 {
+			state.Reason = "internal detail"
+		}
+		for _, path := range []string{"/health", "/api/health"} {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+			var info struct {
+				Status, Timestamp string
+				TenantBinding     TenantBindingHealth
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &info); err != nil || info.Status != tc.status || rec.Code != tc.code || info.TenantBinding.Status != tc.binding || info.TenantBinding.CheckedAt != state.CheckedAt || info.Timestamp == "" || strings.Contains(rec.Body.String(), "internal detail") {
+				t.Fatalf("%s %s: %d %s", path, tc.binding, rec.Code, rec.Body.String())
+			}
+		}
+	}
+}

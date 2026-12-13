@@ -772,8 +772,9 @@ func main() {
 	}, wsRouter)
 
 	appHandler := server.Wrap(bound, server.Options{
-		Logger:  logger,
-		Metrics: metrics,
+		TenantBinding: healthState.Get,
+		Logger:        logger,
+		Metrics:       metrics,
 		ReadyCheck: func(ctx context.Context) error {
 			return pool.Ping(ctx)
 		},

@@ -195,7 +195,14 @@ func (m *Metrics) RenderPrometheus() string {
 
 type ReadinessFunc func(ctx context.Context) error
 
+type TenantBindingHealth struct {
+	Status    string `json:"status"`
+	CheckedAt string `json:"checkedAt,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+}
+
 type Options struct {
+	TenantBinding  func() TenantBindingHealth
 	Logger         *servicelogger.Logger
 	Metrics        *Metrics
 	AllowedOrigins []string
@@ -420,10 +427,16 @@ func Wrap(handler http.Handler, opts Options) http.Handler {
 
 	mux := http.NewServeMux()
 	healthHandler := func(w http.ResponseWriter, _ *http.Request) {
-		WriteJSON(w, http.StatusOK, map[string]any{
-			"status":  "ok",
-			"service": "octogee-api",
-		})
+		binding := TenantBindingHealth{Status: "skipped", Reason: "not-in-kubernetes"}
+		if opts.TenantBinding != nil {
+			binding = opts.TenantBinding()
+		}
+		code, status := http.StatusOK, "ok"
+		if binding.Status == "unhealthy" {
+			code, status = http.StatusServiceUnavailable, "degraded"
+			binding.Reason = "tenant binding self-check failed"
+		}
+		WriteJSON(w, code, map[string]any{"status": status, "service": "octogee-api", "timestamp": now().UTC().Format("2006-01-02T15:04:05.000Z"), "tenantBinding": binding})
 	}
 	mux.HandleFunc("GET /health", healthHandler)
 	mux.HandleFunc("GET /api/health", healthHandler)

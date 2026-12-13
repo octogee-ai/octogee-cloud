@@ -150,11 +150,7 @@ func NormalizeTenantPolicyPath(path string) string {
 	return out
 }
 
-type TenantBindingHealth struct {
-	Status    string `json:"status"`
-	CheckedAt string `json:"checkedAt,omitempty"`
-	Reason    string `json:"reason,omitempty"`
-}
+type TenantBindingHealth = server.TenantBindingHealth
 
 type TenantBindingHealthState struct {
 	mu    sync.RWMutex
