@@ -61,3 +61,32 @@ func (r *WorkspacesRepo) GetAgentIdentity(ctx context.Context, uid string) (map[
 func (r *WorkspacesRepo) ReserveProject(ctx context.Context, project map[string]any) error {
 	return InsertRecord(ctx, r.session, "workspaces.projects.reserve", workspaceProjectsTable, project, false)
 }
+
+func (r *AccessRepo) DeleteSessionsByAttachment(ctx context.Context, id string) (int, error) {
+	tag, err := r.session.Exec(ctx, "access.controlSessions.deleteByAttachment", RecordKey{Aggregate: "control-session", Key: id}, "DELETE FROM $schema.control_sessions WHERE attachment_id=$1::text", id)
+	if err != nil {
+		return 0, err
+	}
+	return int(tag.RowsAffected()), nil
+}
+
+func (r *AccessRepo) PutScheduleTicket(ctx context.Context, t GatewayTicket) error {
+	return InsertRecord(ctx, r.session, "access.gatewayTickets.putSchedule", gatewayTicketsTable, map[string]any{"ticketId": t.TicketID, "uid": t.UID, "gatewayId": t.GatewayID, "expiresAt": t.ExpiresAt, "grant": t.Grant}, true)
+}
+
+func (r *UsersRepo) FindByAgent(ctx context.Context, agentID, gatewayID string) (*PlatformUserRecord, error) {
+	rows, err := SelectRecords(ctx, r.session, "builders.records.listByAgentId", selectUsersSQL+" WHERE EXISTS (SELECT 1 FROM $schema.user_agents AS a WHERE a.uid=b.uid AND a.agent_id=$1::text) ORDER BY b.uid LIMIT 20", agentID)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		user, err := decodeUserRow(row)
+		if err != nil {
+			return nil, err
+		}
+		if gatewayID == "" || user.Gateway != nil && user.Gateway.GatewayID == gatewayID {
+			return user, nil
+		}
+	}
+	return nil, nil
+}

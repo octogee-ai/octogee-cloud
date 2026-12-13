@@ -105,32 +105,21 @@ func registerPlatformUserRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
 			server.WriteJSON(w, http.StatusOK, u)
 			return
 		}
-		if parts[0] == "by-agent" && len(parts) == 3 {
-			m := coachAgentIDRe.FindStringSubmatch(parts[2])
-			if m == nil {
-				server.WriteError(w, http.StatusNotFound, "not_found")
+		if parts[0] == "by-agent" && (len(parts) == 2 || len(parts) == 3) {
+			gw := ""
+			if len(parts) == 3 {
+				gw = parts[1]
+			}
+			u, err := deps.Store.FindByAgent(r.Context(), parts[len(parts)-1], gw)
+			if err != nil {
+				server.WriteError(w, 503, "store_unavailable")
 				return
 			}
-			u, err := deps.Store.FindUserBySlug(r.Context(), m[1])
-			if err != nil || u == nil || u.Gateway == nil || u.Gateway.GatewayID != parts[1] {
-				server.WriteError(w, http.StatusNotFound, "not_found")
+			if u == nil {
+				server.WriteError(w, 404, "not_found")
 				return
 			}
-			server.WriteJSON(w, http.StatusOK, u)
-			return
-		}
-		if parts[0] == "by-agent" && len(parts) == 2 {
-			m := coachAgentIDRe.FindStringSubmatch(parts[1])
-			if m == nil {
-				server.WriteError(w, http.StatusNotFound, "not_found")
-				return
-			}
-			u, err := deps.Store.FindUserBySlug(r.Context(), m[1])
-			if err != nil || u == nil {
-				server.WriteError(w, http.StatusNotFound, "not_found")
-				return
-			}
-			server.WriteJSON(w, http.StatusOK, u)
+			server.WriteJSON(w, 200, u)
 			return
 		}
 		uid := parts[0]
@@ -207,18 +196,7 @@ func registerPlatformUserRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
 	})
 
 	mux.HandleFunc("GET /agents/{agentId}", func(w http.ResponseWriter, r *http.Request) {
-		ag := r.PathValue("agentId")
-		m := coachAgentIDRe.FindStringSubmatch(ag)
-		if m == nil {
-			server.WriteError(w, http.StatusNotFound, "not_found")
-			return
-		}
-		u, err := deps.Store.FindUserBySlug(r.Context(), m[1])
-		if err != nil || u == nil {
-			server.WriteError(w, http.StatusNotFound, "not_found")
-			return
-		}
-		server.WriteJSON(w, http.StatusOK, map[string]any{"agentId": ag, "uid": u.UID, "slug": u.Slug})
+		writeAgentIdentity(w, r, deps)
 	})
 
 	mux.HandleFunc("PUT /users/{uid}/secrets/{secretId}", func(w http.ResponseWriter, r *http.Request) {
@@ -966,67 +944,7 @@ func registerPlatformHostAndLedgerRoutes(mux *http.ServeMux, deps PlatformStateA
 		server.WriteJSON(w, http.StatusOK, map[string]any{"authorized": true, "workspaceSlug": slug})
 	})
 
-	mux.HandleFunc("POST /schedules/register", func(w http.ResponseWriter, r *http.Request) {
-		body, err := server.ReadJSONMap(r)
-		if err != nil {
-			server.WriteError(w, http.StatusBadRequest, "invalid_request")
-			return
-		}
-		if err := deps.Store.RegisterSchedule(r.Context(), body); err != nil {
-			server.WriteError(w, http.StatusServiceUnavailable, "schedule_register_failed")
-			return
-		}
-		server.WriteJSON(w, http.StatusCreated, map[string]any{"ok": true})
-	})
-
-	mux.HandleFunc("DELETE /schedules/{gatewayId}/{agentId}/{jobId}", func(w http.ResponseWriter, r *http.Request) {
-		if err := deps.Store.DeleteSchedule(r.Context(), r.PathValue("gatewayId"), r.PathValue("agentId"), r.PathValue("jobId")); err != nil {
-			server.WriteError(w, http.StatusServiceUnavailable, "schedule_delete_failed")
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	})
-
-	mux.HandleFunc("POST /schedules/verify", func(w http.ResponseWriter, r *http.Request) {
-		body, err := server.ReadJSONMap(r)
-		if err != nil {
-			server.WriteError(w, http.StatusBadRequest, "invalid_request")
-			return
-		}
-		ok, err := deps.Store.VerifySchedule(r.Context(), body)
-		if err != nil {
-			server.WriteError(w, http.StatusServiceUnavailable, "schedule_verify_failed")
-			return
-		}
-		server.WriteJSON(w, http.StatusOK, map[string]any{"valid": ok})
-	})
-
-	mux.HandleFunc("POST /approvals/vm", func(w http.ResponseWriter, r *http.Request) {
-		body, err := server.ReadJSONMap(r)
-		if err != nil {
-			server.WriteError(w, http.StatusBadRequest, "invalid_request")
-			return
-		}
-		if err := deps.Store.RecordVmApproval(r.Context(), body); err != nil {
-			server.WriteError(w, http.StatusServiceUnavailable, "approval_record_failed")
-			return
-		}
-		server.WriteJSON(w, http.StatusCreated, map[string]any{"ok": true})
-	})
-
-	mux.HandleFunc("POST /approvals/verify-vm-reviewer", func(w http.ResponseWriter, r *http.Request) {
-		body, err := server.ReadJSONMap(r)
-		if err != nil {
-			server.WriteError(w, http.StatusBadRequest, "invalid_request")
-			return
-		}
-		ok, err := deps.Store.VerifyVmReviewer(r.Context(), body)
-		if err != nil {
-			server.WriteError(w, http.StatusServiceUnavailable, "reviewer_verify_failed")
-			return
-		}
-		server.WriteJSON(w, http.StatusOK, map[string]any{"authorized": ok})
-	})
+	registerProductLedger(mux, deps)
 }
 
 func newPlatformRoutes(deps PlatformStateAPIDeps) *http.ServeMux {

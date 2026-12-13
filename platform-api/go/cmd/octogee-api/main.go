@@ -578,7 +578,7 @@ func main() {
 	routesMux.Handle("/internal/platform/", stripMount("/internal/platform", internalroutes.NewPlatformStateAPIHandler(platformDeps)))
 
 	routesMux.Handle("/internal/computer/", stripMount("/internal/computer", internalroutes.NewGatewayVmContextHandler(internalroutes.GatewayVmContextDeps{
-		Store: &vmContextStoreAdapter{store: store},
+		Store: fullPlatformAdapter,
 	})))
 
 	routesMux.Handle("/api/openclaw-release/", stripMount("/api/openclaw-release", internalroutes.NewOpenClawReleaseHandler(internalroutes.OpenClawReleaseDeps{
@@ -1004,35 +1004,6 @@ func (a *artifactWorkspaceResolverAdapter) FindWorkspaceByMattermostTeamID(ctx c
 
 func (a *artifactWorkspaceResolverAdapter) GetUser(ctx context.Context, uid string) (*platformstate.PlatformUserRecord, error) {
 	return a.store.Users.Get(ctx, uid)
-}
-
-type vmContextStoreAdapter struct {
-	store *platformstate.Store
-}
-
-func (a *vmContextStoreAdapter) ListUsersByGateway(ctx context.Context, gwID string) ([]platformstate.PlatformUserRecord, error) {
-	return a.store.Users.ListByGateway(ctx, gwID, platformstate.IsolatedGatewayFilter{})
-}
-
-func (a *vmContextStoreAdapter) GetGatewayRoot(ctx context.Context, gwID string) (*platformstate.GatewayRoot, error) {
-	return a.store.Gateways.GetRoot(ctx, gwID)
-}
-
-func (a *vmContextStoreAdapter) GetFleetRegistry(ctx context.Context, gwID string) (*platformstate.FleetRegistryRecord, error) {
-	return a.store.FleetRegistry.Get(ctx, gwID)
-}
-
-func (a *vmContextStoreAdapter) GetWorkspace(ctx context.Context, slug string) (*platformstate.WorkspaceRecord, error) {
-	return a.store.Workspaces.Get(ctx, slug)
-}
-
-func (a *vmContextStoreAdapter) ConsumeVmApproval(ctx context.Context, req internalroutes.VerifyVmApprovalInput) (map[string]any, error) {
-	entry, err := a.store.Config.GetPlatformConfig(ctx, "vm-approval:"+req.ApprovalID)
-	if err != nil || entry == nil {
-		return map[string]any{"approved": false, "reason": "approval_not_found"}, nil
-	}
-	_ = a.store.Config.DeletePlatformConfig(ctx, "vm-approval:"+req.ApprovalID)
-	return map[string]any{"approved": true, "approvalId": req.ApprovalID}, nil
 }
 
 type openClawReleaseStoreAdapter struct {

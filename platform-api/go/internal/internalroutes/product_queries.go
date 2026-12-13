@@ -131,3 +131,51 @@ func registerProductQueries(mux *http.ServeMux, d PlatformStateAPIDeps) {
 		server.WriteJSON(w, 200, channel)
 	})
 }
+
+func writeAgentIdentity(w http.ResponseWriter, r *http.Request, d PlatformStateAPIDeps) {
+	ctx := r.Context()
+	agent := r.PathValue("agentId")
+	owner, err := d.Store.FindByAgent(ctx, agent, "")
+	if err != nil {
+		server.WriteError(w, 503, "store_unavailable")
+		return
+	}
+	if owner == nil || owner.Slug == nil {
+		server.WriteError(w, 404, "not_found")
+		return
+	}
+	slug := *owner.Slug
+	out := map[string]any{"agentId": agent, "uid": owner.UID, "workspaceSlug": slug, "projectSlug": nil, "mattermostUserId": nil, "displayName": nil, "username": slug + "-coach"}
+	key := platformstate.DefaultAgentMattermostSecretID
+	if strings.HasPrefix(agent, "octogee-"+slug+"-proj-") && strings.HasSuffix(agent, "-coach") {
+		pid := strings.TrimSuffix(strings.TrimPrefix(agent, "octogee-"+slug+"-proj-"), "-coach")
+		project, err := d.Store.GetWorkspaceProject(ctx, slug, pid)
+		if err != nil {
+			server.WriteError(w, 503, "store_unavailable")
+			return
+		}
+		out["projectSlug"], out["username"], out["displayName"] = pid, projectAgentName(slug, pid), pid
+		if project != nil {
+			out["displayName"] = nonEmpty(agentObject(project.Agent["identity"])["name"], pid)
+		}
+		key = platformstate.ProjectAgentSecretPrefix + pid
+	} else {
+		id, err := d.Store.GetAgentIdentity(ctx, owner.UID)
+		if err != nil {
+			server.WriteError(w, 503, "store_unavailable")
+			return
+		}
+		out["mattermostUserId"], out["displayName"], out["createdAt"], out["updatedAt"] = id["mattermostUserId"], id["name"], id["createdAt"], id["updatedAt"]
+	}
+	if out["mattermostUserId"] == nil {
+		sec, err := d.Store.GetUserSecret(ctx, owner.UID, key)
+		if err != nil {
+			server.WriteError(w, 503, "store_unavailable")
+			return
+		}
+		if sec != nil && sec.Kind == platformstate.SecretKindOf(key) {
+			out["mattermostUserId"] = sec.MattermostUserID
+		}
+	}
+	server.WriteJSON(w, 200, out)
+}

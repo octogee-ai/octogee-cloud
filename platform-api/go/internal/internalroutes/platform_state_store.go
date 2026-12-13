@@ -68,11 +68,14 @@ type PlatformStateAPIStore interface {
 	GetModelCredential(ctx context.Context, uid string) (*platformstate.ModelCredentialRecord, error)
 	SetActivationLease(ctx context.Context, uid string, lease any) error
 	CreateDeletionJob(ctx context.Context, job map[string]any) error
-	RegisterSchedule(ctx context.Context, sched map[string]any) error
-	DeleteSchedule(ctx context.Context, gatewayID, agentID, jobID string) error
-	VerifySchedule(ctx context.Context, req map[string]any) (bool, error)
-	RecordVmApproval(ctx context.Context, approval map[string]any) error
-	VerifyVmReviewer(ctx context.Context, req map[string]any) (bool, error)
+	FindByAgent(context.Context, string, string) (*platformstate.PlatformUserRecord, error)
+	GetFleetRegistry(context.Context, string) (*platformstate.FleetRegistryRecord, error)
+	PutScheduleTicket(context.Context, platformstate.GatewayTicket) error
+	GetGatewayTicket(context.Context, string) (*platformstate.GatewayTicket, error)
+	DeleteGatewayTicket(context.Context, string) error
+	CreateControlTicket(context.Context, platformstate.ControlTicket) error
+	GetControlTicket(context.Context, string) (*platformstate.ControlTicket, error)
+	MarkControlTicketRedeemed(context.Context, string, int64) error
 }
 
 type PlatformStateExternalDeps interface {
@@ -219,8 +222,8 @@ func (a *FullPlatformStateAdapter) DeleteControlSession(ctx context.Context, ses
 	return a.Store.Access.DeleteControlSession(ctx, sessionHash)
 }
 
-func (a *FullPlatformStateAdapter) DeleteControlSessionsByAttachment(_ context.Context, _ string) (int, error) {
-	return 0, nil
+func (a *FullPlatformStateAdapter) DeleteControlSessionsByAttachment(ctx context.Context, id string) (int, error) {
+	return a.Store.Access.DeleteSessionsByAttachment(ctx, id)
 }
 
 func (a *FullPlatformStateAdapter) GetPlatformConfig(ctx context.Context, key string) (*platformstate.PlatformConfigEntry, error) {
@@ -315,34 +318,36 @@ func (a *FullPlatformStateAdapter) CreateDeletionJob(ctx context.Context, job ma
 	return a.Store.Jobs.CreateDeletion(ctx, job)
 }
 
-func (a *FullPlatformStateAdapter) RegisterSchedule(ctx context.Context, sched map[string]any) error {
-	gw, _ := sched["gatewayId"].(string)
-	ag, _ := sched["agentId"].(string)
-	jid, _ := sched["jobId"].(string)
-	return a.Store.Config.PutPlatformConfig(ctx, "sched:"+gw+":"+ag+":"+jid, sched, "product-api", time.Now().UnixMilli())
+func (a *FullPlatformStateAdapter) FindByAgent(ctx context.Context, id, gw string) (*platformstate.PlatformUserRecord, error) {
+	return a.Store.Users.FindByAgent(ctx, id, gw)
 }
-
-func (a *FullPlatformStateAdapter) DeleteSchedule(ctx context.Context, gatewayID, agentID, jobID string) error {
-	return a.Store.Config.DeletePlatformConfig(ctx, "sched:"+gatewayID+":"+agentID+":"+jobID)
+func (a *FullPlatformStateAdapter) GetFleetRegistry(ctx context.Context, id string) (*platformstate.FleetRegistryRecord, error) {
+	return a.Store.FleetRegistry.Get(ctx, id)
 }
-
-func (a *FullPlatformStateAdapter) VerifySchedule(ctx context.Context, req map[string]any) (bool, error) {
-	gw, _ := req["gatewayId"].(string)
-	ag, _ := req["agentId"].(string)
-	jid, _ := req["jobId"].(string)
-	entry, err := a.Store.Config.GetPlatformConfig(ctx, "sched:"+gw+":"+ag+":"+jid)
-	return err == nil && entry != nil, err
+func (a *FullPlatformStateAdapter) PutScheduleTicket(ctx context.Context, t platformstate.GatewayTicket) error {
+	return a.Store.Access.PutScheduleTicket(ctx, t)
 }
-
-func (a *FullPlatformStateAdapter) RecordVmApproval(ctx context.Context, approval map[string]any) error {
-	id, _ := approval["approvalId"].(string)
-	return a.Store.Config.PutPlatformConfig(ctx, "vm-approval:"+id, approval, "product-api", time.Now().UnixMilli())
+func (a *FullPlatformStateAdapter) GetGatewayTicket(ctx context.Context, id string) (*platformstate.GatewayTicket, error) {
+	return a.Store.Access.GetGatewayTicket(ctx, id)
 }
-
-func (a *FullPlatformStateAdapter) VerifyVmReviewer(_ context.Context, _ map[string]any) (bool, error) {
-	return true, nil
+func (a *FullPlatformStateAdapter) DeleteGatewayTicket(ctx context.Context, id string) error {
+	return a.Store.Access.DeleteGatewayTicket(ctx, id, "")
 }
-
+func (a *FullPlatformStateAdapter) CreateControlTicket(ctx context.Context, t platformstate.ControlTicket) error {
+	return a.Store.Access.CreateControlTicket(ctx, t)
+}
+func (a *FullPlatformStateAdapter) GetControlTicket(ctx context.Context, id string) (*platformstate.ControlTicket, error) {
+	return a.Store.Access.GetControlTicket(ctx, id)
+}
+func (a *FullPlatformStateAdapter) MarkControlTicketRedeemed(ctx context.Context, id string, now int64) error {
+	return a.Store.Access.MarkControlTicketRedeemed(ctx, id, now)
+}
+func (a *FullPlatformStateAdapter) ListUsersByGateway(ctx context.Context, id string) ([]platformstate.PlatformUserRecord, error) {
+	return a.Store.Users.ListByGateway(ctx, id, platformstate.IsolatedGatewayFilter{})
+}
+func (a *FullPlatformStateAdapter) ConsumeVmApproval(ctx context.Context, req VerifyVmApprovalInput) (map[string]any, error) {
+	return consumeApproval(ctx, a, req)
+}
 func (a *FullPlatformStateAdapter) ListProjectMembers(ctx context.Context, slug, project, uid string) ([]platformstate.WorkspaceProjectMember, error) {
 	return a.Store.Workspaces.ListProjectMembers(ctx, slug, project, uid)
 }

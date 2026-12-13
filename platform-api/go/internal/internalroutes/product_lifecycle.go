@@ -3,6 +3,7 @@ package internalroutes
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"maps"
 	"net/http"
@@ -32,6 +33,9 @@ func agentObject(value any) map[string]any {
 }
 func agentNumber(value any) int64 {
 	switch n := value.(type) {
+	case json.Number:
+		v, _ := n.Int64()
+		return v
 	case float64:
 		return int64(n)
 	case int64:

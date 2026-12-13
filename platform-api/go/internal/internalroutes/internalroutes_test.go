@@ -22,6 +22,9 @@ func (f rtFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 type mockPlatformStore struct {
+	schedule *platformstate.GatewayTicket
+	ticket   *platformstate.ControlTicket
+	fleet    *platformstate.FleetRegistryRecord
 	users    map[string]*platformstate.PlatformUserRecord
 	accounts map[string]*platformstate.UserAccountRecord
 	secrets  map[string]*platformstate.UserSecret
@@ -182,18 +185,6 @@ func (m *mockPlatformStore) SetActivationLease(_ context.Context, _ string, _ an
 func (m *mockPlatformStore) CreateDeletionJob(_ context.Context, _ map[string]any) error {
 	return nil
 }
-func (m *mockPlatformStore) RegisterSchedule(_ context.Context, _ map[string]any) error { return nil }
-func (m *mockPlatformStore) DeleteSchedule(_ context.Context, _, _, _ string) error     { return nil }
-func (m *mockPlatformStore) VerifySchedule(_ context.Context, _ map[string]any) (bool, error) {
-	return true, nil
-}
-func (m *mockPlatformStore) RecordVmApproval(_ context.Context, _ map[string]any) error {
-	return nil
-}
-func (m *mockPlatformStore) VerifyVmReviewer(_ context.Context, _ map[string]any) (bool, error) {
-	return true, nil
-}
-
 func TestPlatformStateAPIAndGiteaAdminRoutes(t *testing.T) {
 	slug := "alice"
 	store := &mockPlatformStore{
@@ -373,3 +364,53 @@ func (m *mockPlatformStore) GetAgentIdentity(_ context.Context, uid string) (map
 }
 
 func (m *mockPlatformStore) AddAgents(context.Context, string, []string) error { return nil }
+
+func (m *mockPlatformStore) FindByAgent(_ context.Context, id, gw string) (*platformstate.PlatformUserRecord, error) {
+	for _, u := range m.users {
+		for _, ag := range u.Agents.AgentIDs {
+			if ag == id && (gw == "" || u.Gateway != nil && u.Gateway.GatewayID == gw) {
+				return u, nil
+			}
+		}
+	}
+	return nil, nil
+}
+func (m *mockPlatformStore) GetFleetRegistry(context.Context, string) (*platformstate.FleetRegistryRecord, error) {
+	return m.fleet, nil
+}
+func (m *mockPlatformStore) PutScheduleTicket(_ context.Context, t platformstate.GatewayTicket) error {
+	m.schedule = &t
+	return nil
+}
+func (m *mockPlatformStore) GetGatewayTicket(_ context.Context, id string) (*platformstate.GatewayTicket, error) {
+	if m.schedule != nil && m.schedule.TicketID == id {
+		return m.schedule, nil
+	}
+	return nil, nil
+}
+func (m *mockPlatformStore) DeleteGatewayTicket(_ context.Context, id string) error {
+	if m.schedule != nil && m.schedule.TicketID == id {
+		m.schedule = nil
+	}
+	return nil
+}
+func (m *mockPlatformStore) CreateControlTicket(_ context.Context, t platformstate.ControlTicket) error {
+	if m.ticket != nil && m.ticket.TicketHash == t.TicketHash {
+		return &platformstate.AlreadyExistsError{}
+	}
+	m.ticket = &t
+	return nil
+}
+func (m *mockPlatformStore) GetControlTicket(_ context.Context, id string) (*platformstate.ControlTicket, error) {
+	if m.ticket != nil && m.ticket.TicketHash == id {
+		return m.ticket, nil
+	}
+	return nil, nil
+}
+func (m *mockPlatformStore) MarkControlTicketRedeemed(_ context.Context, id string, now int64) error {
+	if m.ticket == nil || m.ticket.TicketHash != id || m.ticket.RedeemedAt != nil {
+		return &platformstate.FenceMismatchError{}
+	}
+	m.ticket.RedeemedAt = &now
+	return nil
+}

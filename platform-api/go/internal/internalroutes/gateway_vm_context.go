@@ -15,13 +15,13 @@ import (
 var (
 	uuidRe                 = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	digitsRe               = regexp.MustCompile(`^\d+$`)
-	coachAgentIDRe         = regexp.MustCompile(`^coach-([a-z0-9-]+)$`)
+	coachAgentIDRe         = regexp.MustCompile(`^octogee-([a-z0-9]+(?:-[a-z0-9]+)*)-coach$`)
 	safeAgentIDRe          = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 	mmIDRe                 = regexp.MustCompile(`^[a-z0-9]{26}$`)
-	validApprovalIDRe      = regexp.MustCompile(`^[A-Za-z0-9_-]{8,128}$`)
+	validApprovalIDRe      = regexp.MustCompile(`^[A-Za-z0-9._-]{16,128}$`)
 	validComputerInstRe    = regexp.MustCompile(`^(cluster:[0-9a-f-]{36}|gce-vm:\d+)$`)
 	validParamsHashRe      = regexp.MustCompile(`^[a-f0-9]{64}$`)
-	validApprovalRequester = regexp.MustCompile(`^[a-z0-9]{26}$`)
+	validApprovalRequester = regexp.MustCompile(`^[A-Za-z0-9:._-]{1,128}$`)
 )
 
 type GatewayVmContextStore interface {
@@ -53,8 +53,8 @@ type GatewayVmContextDeps struct {
 }
 
 func mattermostAccountIDForAgent(agentID string) string {
-	if m := coachAgentIDRe.FindStringSubmatch(agentID); m != nil {
-		return "coach-" + m[1]
+	if slug := coachWorkspace(agentID); slug != "" {
+		return slug + "-coach"
 	}
 	return ""
 }
@@ -68,7 +68,7 @@ func resolveRunningRuntimeInstanceID(fleet *platformstate.FleetRegistryRecord, p
 			return ""
 		}
 		status, _ := fleet.Kubernetes["status"].(string)
-		if status != "ready" {
+		if status != "ready" || agentNumber(fleet.Kubernetes["totalPods"]) != 1 || agentNumber(fleet.Kubernetes["readyPods"]) != 1 {
 			return ""
 		}
 		pods, _ := fleet.Kubernetes["pods"].([]any)
@@ -92,11 +92,11 @@ func resolveRunningRuntimeInstanceID(fleet *platformstate.FleetRegistryRecord, p
 }
 
 func resolveAssignedAgentOwner(ctx context.Context, store GatewayVmContextStore, gatewayID, agentID string) (*platformstate.PlatformUserRecord, bool) {
-	m := coachAgentIDRe.FindStringSubmatch(agentID)
-	if m == nil {
+	slug := coachWorkspace(agentID)
+	if slug == "" {
 		return nil, false
 	}
-	slug := m[1]
+
 	users, err := store.ListUsersByGateway(ctx, gatewayID)
 	if err != nil {
 		return nil, false
@@ -108,7 +108,7 @@ func resolveAssignedAgentOwner(ctx context.Context, store GatewayVmContextStore,
 			break
 		}
 	}
-	if owner == nil || owner.Gateway == nil || owner.Gateway.GatewayID != gatewayID {
+	if !assignedOwner(owner, gatewayID, slug) {
 		return nil, false
 	}
 	root, err := store.GetGatewayRoot(ctx, gatewayID)
@@ -145,7 +145,7 @@ func NewGatewayVmContextHandler(deps GatewayVmContextDeps) http.Handler {
 			server.WriteError(w, http.StatusBadRequest, "valid agentId required")
 			return
 		}
-		if coachAgentIDRe.FindStringSubmatch(agentID) == nil {
+		if coachWorkspace(agentID) == "" {
 			server.WriteError(w, http.StatusForbidden, "forbidden")
 			return
 		}
@@ -195,7 +195,7 @@ func NewGatewayVmContextHandler(deps GatewayVmContextDeps) http.Handler {
 			server.WriteError(w, http.StatusBadRequest, "valid agentId required")
 			return
 		}
-		if coachAgentIDRe.FindStringSubmatch(agentID) == nil {
+		if coachWorkspace(agentID) == "" {
 			server.WriteError(w, http.StatusForbidden, "forbidden")
 			return
 		}

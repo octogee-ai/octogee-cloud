@@ -1,0 +1,29 @@
+# Go broker TEST checklist
+
+The Go platform API now registers the product routes in shared/server/platform-api-v1.ts. The route check verifies the HTTP method and path. The remaining checks concern behavior. Keep unverified operations on the existing service until they pass an integration test.
+
+## Exercised locally
+
+- [x] Boot the combined octogee-api binary and read /health.
+- [x] Decode real Go handler responses with the supervisor provisioner and gateway edge consumers.
+- [x] Exercise assignment roster, snapshot, watch cancellation, checkpoint fencing, VM migration holds, bootstrap identity and project-agent readiness.
+- [x] Test workspace includes, membership records, Mattermost lookups and Gitea collaborators using fake upstream services.
+- [x] Read Gitea and ready GitHub working-copy commits with tree SHA, stream archives for exact refs, reject unavailable copies.
+- [x] Test project provisioning with starter files, identity updates, agent activation, handoff and duplicate delivery recovery.
+- [x] Exercise schedule authorization, owner/instance checks and single-use VM review grants through the producer and consumer handlers.
+
+## Remaining behavior checks
+
+- [ ] Compare activation requests, parked wakeup, demand during return and monotonic activity updates with the fleet controller.
+- [ ] Exercise account appearance, default agent identity updates, self-deletion and model subscription summaries.
+- [ ] Use the existing connector integration and connect-flow records, including provider refresh, BYOT sync and GitHub repository access.
+- [ ] Verify project file reads and writes, issue actions, GitHub export, archive side effects, full deletion cleanup and repository access.
+- [ ] Verify conversation authorization and control session expiration, attachment revocation and idempotency.
+- [ ] Check isolated diskless migration preflight, durable restore authorization, prelaunch placement and VM runtime behavior.
+- [ ] Exercise callback delivery for a newly provisioned user and observe any missing integration events.
+
+## TEST release gates
+
+- [ ] Run disposable PostgreSQL integration tests with migrations and transaction contention, including concurrent authorization and delivery attempts.
+- [ ] Verify provider writes, retries, cleanup, gateway rollout and rollback with disposable TEST tenants.
+- [ ] Compare TypeScript and Go externally visible behavior and measure latency, memory and cold test runtime under the same load.
