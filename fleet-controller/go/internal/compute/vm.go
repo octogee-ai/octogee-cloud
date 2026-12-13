@@ -440,6 +440,20 @@ func (c *GCEVmClient) SetMetadata(ctx context.Context, zone, name string, update
 	if inst == nil {
 		return &ComputeError{StatusCode: 404, Reason: "notFound", Message: "instance not found"}
 	}
+	return c.updateMetadata(ctx, zone, name, inst, updates)
+}
+func (c *GCEVmClient) PublishGuestImage(ctx context.Context, expected VmDescription, gatewayID, owner, image string) error {
+	inst, err := c.Get(ctx, expected.Zone, expected.Name)
+	if err != nil {
+		return err
+	}
+	if inst == nil || expected.ID == "" || inst.ID != expected.ID || inst.Status != "RUNNING" || inst.Metadata["gateway-id"] != gatewayID || inst.Metadata["octogee-owner-uid"] != owner || expected.MetadataFingerprint == "" || inst.MetadataFingerprint != expected.MetadataFingerprint || image == "" {
+		return fmt.Errorf("guest image publication lost VM ownership")
+	}
+	return c.updateMetadata(ctx, expected.Zone, expected.Name, inst, map[string]string{"gateway-image": image})
+}
+func (c *GCEVmClient) updateMetadata(ctx context.Context, zone, name string, inst *VmDescription, updates map[string]string) error {
+	var err error
 	merged := make(map[string]string, len(inst.Metadata)+len(updates))
 	for k, v := range inst.Metadata {
 		merged[k] = v

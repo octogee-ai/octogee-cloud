@@ -137,6 +137,10 @@ func selectOperations(ops []platformstate.OperationRecord, now int64) []platform
 		}
 		switch op.Kind {
 		case "add-gateway", "rollout":
+		case "prewarm-gateway":
+			if op.Input["mode"] != "guest-release" || op.Input["sourceSha"] == nil || op.Status == "running" && op.Output["retainedVersion"] != "1" {
+				continue
+			}
 		case "migrate-user":
 			if !strings.HasPrefix(textField(op.Input, "fromGatewayId"), "shared-") || !strings.HasPrefix(textField(op.Input, "toGatewayId"), "shared-") || op.Status == "running" && op.Output["sharedMoveVersion"] != "1" {
 				continue
@@ -187,6 +191,9 @@ func (d *deploymentReconciler) operationTick(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 func (d *deploymentReconciler) advanceOperation(ctx context.Context, op platformstate.OperationRecord) error {
+	if op.Kind == "prewarm-gateway" {
+		return d.prewarmGuest(ctx, op)
+	}
 	if op.Kind == "migrate-user" {
 		return d.sharedMove(ctx, op)
 	}

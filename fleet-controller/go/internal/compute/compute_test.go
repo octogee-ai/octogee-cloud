@@ -273,7 +273,7 @@ func TestGuestEvidence(t *testing.T) {
 					}
 					return jsonResp(200, map[string]any{"id": id, "name": "home", "sizeGb": "40", "type": "pd-balanced", "labels": map[string]string{"octogee-owner-uid": owner}}), nil
 				case strings.HasSuffix(req.URL.Path, "/disks/boot"):
-					return jsonResp(200, map[string]any{"sourceImageId": "99"}), nil
+					return jsonResp(200, map[string]any{"id": "77", "sourceImageId": "99"}), nil
 				}
 				t.Fatalf("unexpected path %s", req.URL.Path)
 				return nil, nil
@@ -295,7 +295,7 @@ func TestGuestEvidence(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || evidence.BootImageID != "99" || evidence.Home["id"] != "11" || evidence.Home["source"] != base+"home" {
+			if err != nil || evidence.BootDiskID != "77" || evidence.BootImageID != "99" || evidence.Home["id"] != "11" || evidence.Home["source"] != base+"home" {
 				t.Fatal("invalid guest evidence", err)
 			}
 		})

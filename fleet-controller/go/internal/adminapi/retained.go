@@ -223,14 +223,11 @@ func retainedState(ctx context.Context, tx *platformstate.Store, uid string, now
 	for _, a := range rows {
 		assignments = append(assignments, map[string]any{"uid": a.UID, "gatewayId": a.GatewayID, "state": a.State})
 	}
-	ops, err := tx.Journal.ListOperationsForUID(ctx, uid, "migrate-user", nil)
+	durable, err := HasDurableSelection(ctx, tx, uid)
 	if err != nil {
 		return nil, err
 	}
-	durable := slices.ContainsFunc(ops, func(op platformstate.OperationRecord) bool {
-		return op.Input["source"] == "operator-durable-rebuild" && op.Input["durableRebuild"] == true && (ptrStringValue(op.Origin) == "operator" || op.Status == "pending" || op.Status == "running")
-	})
-	ops, err = tx.Journal.ListOperationsForUID(ctx, uid, "prewarm-gateway", nil)
+	ops, err := tx.Journal.ListOperationsForUID(ctx, uid, "prewarm-gateway", nil)
 	if err != nil {
 		return nil, err
 	}

@@ -38,6 +38,7 @@ func (c *GCEVmClient) VerifyDetachedOwnerHome(ctx context.Context, home map[stri
 type GuestDisks struct {
 	Home        map[string]any
 	BootImageID string
+	BootDiskID  string
 }
 
 func (c *GCEVmClient) VerifiedGuestDisks(ctx context.Context, expected VmDescription, uid, gateway string) (GuestDisks, error) {
@@ -76,13 +77,17 @@ func (c *GCEVmClient) VerifiedGuestDisks(ctx context.Context, expected VmDescrip
 	if err != nil {
 		return evidence, err
 	}
-	var system struct{ SourceImageID string }
+	var system struct{ SourceImageID, ID string }
 	if err := c.HTTP.doJSON(ctx, false, http.MethodGet, base+boot, nil, &system); err != nil {
 		return evidence, err
 	}
 	if id, err := strconv.ParseUint(system.SourceImageID, 10, 64); err != nil || id == 0 {
 		return evidence, errors.New("invalid boot image identity")
 	}
+	if n, e := strconv.ParseUint(system.ID, 10, 64); e != nil || n == 0 {
+		return evidence, errors.New("invalid boot disk identity")
+	}
+	evidence.BootDiskID = system.ID
 	evidence.BootImageID = system.SourceImageID
 	for i := range 2 {
 		var disk struct {
@@ -113,6 +118,13 @@ func (c *GCEVmClient) VerifiedGuestDisks(ctx context.Context, expected VmDescrip
 				return evidence, errors.New("guest attachments changed")
 			}
 		}
+	}
+	var current struct{ SourceImageID, ID string }
+	if err := c.HTTP.doJSON(ctx, false, http.MethodGet, base+boot, nil, &current); err != nil {
+		return evidence, err
+	}
+	if current.ID != evidence.BootDiskID || current.SourceImageID != evidence.BootImageID {
+		return evidence, errors.New("guest boot disk replaced during observation")
 	}
 	return evidence, nil
 }

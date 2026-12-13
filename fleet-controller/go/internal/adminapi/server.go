@@ -181,7 +181,7 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("GET /isolated-gateways/retired", handleListRetiredIsolatedGateways(&deps))
 	adminMux.HandleFunc("POST /isolated-gateways/{id}/retirement/rearm", handleIsolatedRetirementAction(&deps, "rearm-gateway-retirement"))
 	adminMux.HandleFunc("POST /isolated-gateways/{id}/delete-retired", handleIsolatedRetirementAction(&deps, "delete-retired-gateway"))
-	adminMux.HandleFunc("POST /isolated-gateways/{id}/prewarm-guest-release", handleEnqueueGatewayAction(&deps, "prewarm-guest-release"))
+	adminMux.HandleFunc("POST /isolated-gateways/{id}/prewarm-guest-release", handlePrewarm(&deps))
 	adminMux.HandleFunc("POST /isolated-gateways/{id}/retire-owned", handleEnqueueGatewayAction(&deps, "retire-owned-isolated-gateway"))
 	adminMux.HandleFunc("POST /isolated-gateways/{id}/recover-unreachable", handleEnqueueGatewayAction(&deps, "recover-unreachable-isolated-gateway"))
 

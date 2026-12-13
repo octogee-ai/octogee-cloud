@@ -181,6 +181,16 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 		return d.admitFirstVM(ctx, root, vm)
 	}
 	if root.LiveRelease == nil || root.DesiredRelease != *root.LiveRelease || rt.Release != root.DesiredRelease {
+		if root.UpdatedBy != "" && root.LiveRelease != nil {
+			op, err := d.store.Journal.GetOperation(ctx, root.UpdatedBy)
+			if err != nil {
+				return err
+			}
+			if op != nil && op.Kind == "prewarm-gateway" && op.Status == "running" && value(op.GatewayID) == root.GatewayID && op.Output["retainedVersion"] == "1" {
+				return nil
+			}
+		}
+
 		return d.convergeVMRelease(ctx, root, vm)
 	}
 	return nil
