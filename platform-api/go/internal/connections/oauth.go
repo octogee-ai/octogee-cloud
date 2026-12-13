@@ -71,17 +71,20 @@ func (d Deps) returnURL(raw string) *url.URL {
 	if err != nil || base.Host == "" {
 		base = &url.URL{Scheme: "https", Host: "octogee.com"}
 	}
-	raw = strings.TrimSpace(raw)
-	target, err := url.Parse(raw)
-	if err == nil && target.User == nil && !strings.Contains(target.Path, "\\") && !strings.HasPrefix(target.Path, "//") {
-		if target.Scheme == "" && target.Host == "" && strings.HasPrefix(raw, "/") {
-			return base.ResolveReference(target)
-		}
-		if target.Scheme == base.Scheme && strings.EqualFold(target.Host, base.Host) {
-			return target
+	destination := &url.URL{Scheme: base.Scheme, Host: base.Host, Path: "/dashboard"}
+	target, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || target.User != nil || target.Opaque != "" || !strings.HasPrefix(target.Path, "/") || strings.HasPrefix(target.Path, "//") || strings.Contains(target.Path, "\\") {
+		return destination
+	}
+	if target.IsAbs() || target.Host != "" {
+		if target.Scheme != base.Scheme || !strings.EqualFold(target.Host, base.Host) {
+			return destination
 		}
 	}
-	return base.ResolveReference(&url.URL{Path: "/dashboard"})
+	destination.Path = target.Path
+	destination.RawQuery = target.Query().Encode()
+	destination.Fragment = target.Fragment
+	return destination
 }
 
 func (d Deps) authURL(w http.ResponseWriter, r *http.Request, u *platformstate.PlatformUserRecord) {
