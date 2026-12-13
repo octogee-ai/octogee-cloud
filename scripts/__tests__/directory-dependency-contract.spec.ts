@@ -56,11 +56,9 @@ describe("workspace dependency repository contract", () => {
   });
 
   it("copies workspace manifests before pnpm install and builds libraries from source in Node service Dockerfiles", () => {
-    const sharedOnly = new Set(["npm-cache-proxy"]);
     for (const service of [
       "platform-api",
       "llm-broker",
-      "npm-cache-proxy",
       "gateway-edge",
       "fleet-controller",
       "provisioning-service",
@@ -70,12 +68,7 @@ describe("workspace dependency repository contract", () => {
       const install = `RUN pnpm install --frozen-lockfile --ignore-scripts --filter @octogee/${service}...`;
       expectBefore(builder, "COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./", install);
       expectBefore(builder, "COPY shared/package.json ./shared/", install);
-      if (sharedOnly.has(service)) {
-        expect(builder).not.toContain("COPY core/package.json ./core/");
-        expect(builder).not.toContain("pnpm --filter @octogee/core build");
-      } else {
-        expectBefore(builder, "COPY core/package.json ./core/", install);
-      }
+      expectBefore(builder, "COPY core/package.json ./core/", install);
       expectBefore(builder, `COPY ${service}/package.json ./${service}/`, install);
       expectBefore(builder, install, "pnpm --filter @octogee/shared build");
     }

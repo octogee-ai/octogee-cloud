@@ -20,17 +20,6 @@ const CORE_SERVICE_DOCKERFILES = [
   "provisioning-service/Dockerfile",
 ] as const;
 
-const SHARED_ONLY_SERVICE_DOCKERFILES = [
-  "npm-cache-proxy/Dockerfile",
-] as const;
-
-const SERVICE_DOCKERFILES = [
-  ...CORE_SERVICE_DOCKERFILES,
-  ...SHARED_ONLY_SERVICE_DOCKERFILES,
-] as const;
-
-const SHARED_ONLY_SET = new Set<string>(SHARED_ONLY_SERVICE_DOCKERFILES);
-
 describe("platform image Dockerfiles (pnpm workspaces)", () => {
   it("covers every Dockerfile the platform image build uses", () => {
     expect(dockerfiles).toEqual(expect.arrayContaining([
@@ -46,12 +35,11 @@ describe("platform image Dockerfiles (pnpm workspaces)", () => {
     ]));
   });
 
-  it.each(SERVICE_DOCKERFILES)(
+  it.each(CORE_SERVICE_DOCKERFILES)(
     "%s installs from pnpm-workspace.yaml + pnpm-lock.yaml and builds workspace deps from source",
     (file) => {
       const source = fs.readFileSync(path.join(root, file), "utf8");
       const serviceDir = path.dirname(file);
-      const sharedOnly = SHARED_ONLY_SET.has(file);
 
       expect(source).toContain("COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./");
       expect(source).toContain("COPY vendor/picomatch/ ./vendor/picomatch/");
@@ -62,18 +50,8 @@ describe("platform image Dockerfiles (pnpm workspaces)", () => {
       expect(source).toContain("pnpm --filter @octogee/shared build");
       expect(source).toContain(`pnpm --filter @octogee/${serviceDir} build`);
 
-      if (sharedOnly) {
-        const pkg = JSON.parse(fs.readFileSync(path.join(root, serviceDir, "package.json"), "utf8")) as {
-          dependencies?: Record<string, string>;
-        };
-        expect(pkg.dependencies?.["@octogee/core"]).toBeUndefined();
-        expect(source).not.toContain("core/package.json");
-        expect(source).not.toContain("@octogee/core");
-        expect(source).not.toContain("core/dist");
-      } else {
-        expect(source).toContain("COPY core/package.json ./core/");
-        expect(source).toContain("pnpm --filter @octogee/core build");
-      }
+      expect(source).toContain("COPY core/package.json ./core/");
+      expect(source).toContain("pnpm --filter @octogee/core build");
 
       expect(source).not.toContain("COPY core/dist");
       expect(source).not.toContain("COPY shared/dist");
@@ -106,6 +84,14 @@ describe("platform image Dockerfiles (pnpm workspaces)", () => {
     expect(gateway).not.toContain("COPY core/dist");
     expect(gateway).not.toContain("COPY shared/dist");
     expect(gateway).not.toContain("package-lock.json");
+  });
+
+  it("builds npm-cache-proxy as a static Go binary on distroless without Node or pnpm", () => {
+    const source = fs.readFileSync(path.join(root, "npm-cache-proxy/Dockerfile"), "utf8");
+    expect(source).toContain("CGO_ENABLED=0");
+    expect(source).toContain("gcr.io/distroless/static-debian12:nonroot");
+    expect(source).not.toContain("pnpm");
+    expect(source).not.toContain("node_modules");
   });
 
   it("excludes all dist directories from the Docker build context", () => {
