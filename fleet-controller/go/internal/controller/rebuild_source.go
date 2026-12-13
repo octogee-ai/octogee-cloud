@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 )
 
 var errRebuildAck = errors.New("durable rebuild acknowledgement incomplete")
@@ -236,11 +237,7 @@ func (r *rebuildRun) decline(ctx context.Context) error {
 	})
 }
 func activationScope(u *platformstate.PlatformUserRecord) any {
-	l := u.ActivationLease
-	if len(l) == 0 {
-		return nil
-	}
-	return map[string]any{"leaseId": l["leaseId"], "generation": l["generation"], "status": l["status"], "targetGatewayId": l["targetGatewayId"]}
+	return adminapi.RebuildActivationScope(u)
 }
 func (r *rebuildRun) exclude(ctx context.Context) error {
 	var excluded []string

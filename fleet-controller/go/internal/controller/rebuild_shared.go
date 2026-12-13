@@ -78,30 +78,11 @@ func (r *rebuildRun) sourceWriter() map[string]any {
 	return rebuildWriter(r.sr)
 }
 func (r *rebuildRun) sharedAgents(ctx context.Context, tx *platformstate.Store) ([]string, error) {
-	agents := append([]string{"octogee-" + r.slug + "-coach"}, r.u.Agents.AgentIDs...)
-	if id := r.u.OpenClaw.AgentID; id != "" {
-		agents = append(agents, id)
-	}
 	rows, err := tx.AgentStores.List(ctx, r.uid)
 	if err != nil {
 		return nil, err
 	}
-	for _, row := range rows {
-		if row.Kind == "agent" && row.AgentID != "octogee-unmatched-route" {
-			agents = append(agents, row.AgentID)
-		}
-	}
-	slices.Sort(agents)
-	agents = slices.Compact(agents)
-	if len(agents) > 512 {
-		return nil, errRebuildOwner
-	}
-	for _, id := range agents {
-		if !migration.AgentForSlug(id, r.slug) {
-			return nil, errRebuildOwner
-		}
-	}
-	return agents, nil
+	return adminapi.SharedRebuildRoster(r.u, rows)
 }
 func (r *rebuildRun) excludeShared(ctx context.Context) ([]string, error) {
 	var agents []string
