@@ -1,0 +1,1800 @@
+package broker
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/llm-broker/go/internal/model"
+	"github.com/octogee-ai/octogee-cloud/llm-broker/go/internal/pgstore"
+)
+
+const (
+	defaultAnthropicUpstreamBaseURL  = "https://api.anthropic.com"
+	defaultOpenRouterUpstreamBaseURL = "https://openrouter.ai/api"
+	defaultOpenAIUpstreamBaseURL     = "https://api.openai.com"
+	defaultHouseModel                = "claude-haiku-4-5"
+	defaultOpenRouterHouseModel      = "z-ai/glm-5.2"
+	defaultOpenAIHouseModel          = "gpt-6-luna"
+	defaultVertexHouseModel          = "claude-haiku-4-5@20251001"
+	defaultVertexGeminiHouseModel    = "gemini-3.1-flash-lite"
+	platformOpenAIEmbeddingModel     = "text-embedding-3-small"
+	defaultBodyLimitBytes            = int64(32 * 1024 * 1024)
+	defaultUpstreamHeaderTimeoutMs   = 120_000
+	defaultPreAuthCapacity           = 300.0
+	defaultPreAuthRefillPerSecond    = 100.0
+	defaultPreAuthInvalidCapacity    = 30.0
+	defaultPreAuthInvalidRefill      = 1.0
+	defaultPreAuthMaxBuckets         = 10_000
+	chatCompletionsPath              = "/v1/chat/completions"
+	defaultProjectedAPITokenPath     = "/var/run/secrets/octogee-api/token"
+	k8sSATokenHeader                 = "x-k8s-sa-token"
+)
+
+var (
+	tokenGatewayPrefixRe = regexp.MustCompile(`^ogk_([a-zA-Z0-9-]+)_`)
+
+	allowedAnthropicEndpoints = map[string]struct{}{
+		"GET /v1/models":                 {},
+		"POST /v1/messages":              {},
+		"POST /v1/messages/count_tokens": {},
+	}
+	allowedOpenRouterEndpoints = map[string]struct{}{
+		"GET /v1/models":              {},
+		"POST " + chatCompletionsPath: {},
+	}
+	allowedVertexEndpoints = map[string]struct{}{
+		"GET /v1/models":              {},
+		"POST /v1/messages":           {},
+		"POST " + chatCompletionsPath: {},
+	}
+	allowedOpenAIModelEndpoints = map[string]struct{}{
+		"GET /v1/models":              {},
+		"POST " + chatCompletionsPath: {},
+		"POST /v1/responses":          {},
+	}
+	allowedOpenAIEmbeddingEndpoints = map[string]struct{}{
+		"POST /v1/embeddings": {},
+	}
+	allowedMetaEndpoints = map[string]struct{}{
+		"POST /v1/responses": {},
+	}
+	allowedEndpointsByProvider = map[model.ModelBrokerProvider]map[string]struct{}{
+		model.ProviderAnthropic:  allowedAnthropicEndpoints,
+		model.ProviderOpenRouter: allowedOpenRouterEndpoints,
+		model.ProviderVertex:     allowedVertexEndpoints,
+		model.ProviderOpenAI:     allowedOpenAIModelEndpoints,
+		model.ProviderMeta:       allowedMetaEndpoints,
+	}
+
+	forbiddenResponseHeaders = map[string]struct{}{
+		"connection":          {},
+		"content-encoding":    {},
+		"content-length":      {},
+		"keep-alive":          {},
+		"proxy-authenticate":  {},
+		"proxy-authorization": {},
+		"te":                  {},
+		"trailer":             {},
+		"transfer-encoding":   {},
+		"upgrade":             {},
+	}
+
+	passthroughRequestHeaders = map[string]struct{}{
+		"accept":            {},
+		"anthropic-beta":    {},
+		"anthropic-version": {},
+		"content-type":      {},
+		"user-agent":        {},
+	}
+
+	providerLabels = map[model.ModelBrokerProvider]string{
+		model.ProviderAnthropic:  "Anthropic",
+		model.ProviderVertex:     "Vertex AI",
+		model.ProviderOpenAI:     "OpenAI",
+		model.ProviderMeta:       "Meta",
+		model.ProviderOpenRouter: "OpenRouter",
+	}
+)
+
+type PreAuthRateLimitConfig struct {
+	Capacity               float64
+	RefillPerSecond        float64
+	InvalidCapacity        float64
+	InvalidRefillPerSecond float64
+	MaxBuckets             int
+}
+
+type AppDeps struct {
+	Store                     pgstore.TokenStore
+	UsageStore                UsageStore
+	ProviderKeys              map[model.ModelBrokerProvider]string
+	ProviderKeyResolver       ProviderKeyResolver
+	Vertex                    *VertexBrokerConfig
+	UpstreamBaseURL           string
+	ProviderUpstreamBaseURLs  map[model.ModelBrokerProvider]string
+	HouseModel                string
+	ProviderHouseModels       map[model.ModelBrokerProvider]string
+	VertexGeminiHouseModel    string
+	ResolveHouseModel         func(ctx context.Context) (*ResolvedHouseModel, error)
+	RequireHouseModelProvider bool
+	HTTPClient                *http.Client
+	UpstreamHeaderTimeoutMs   int64
+	Now                       func() int64
+	BodyLimitBytes            int64
+	OnMeteringError           func(err error)
+	GrantResolver             *CachedOwnerGrantResolver
+	RequireOwnerGrants        bool
+	OwnerResolver             *OwnerResolver
+	Log                       func(msg string, fields map[string]any)
+	OnBudgetInterruption      FundedBudgetInterruptionHandler
+	Rails                     ModelBrokerRailRegistry
+	ControlHandler            http.Handler
+	ControlPathMatcher        func(pathname string) bool
+	InFlightReservations      *InFlightSpendReservationTracker
+	PreAuthRateLimit          *PreAuthRateLimitConfig
+}
+
+type upstreamHeaderTimeoutError struct{}
+
+func (e *upstreamHeaderTimeoutError) Error() string {
+	return "llm broker upstream timed out"
+}
+
+func DefaultOutboundTransport() *http.Transport {
+	return &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		MaxIdleConns:          256,
+		MaxIdleConnsPerHost:   128,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+}
+
+func BudgetInterruptionWebhookHandler(getenv func(string) string, httpClient *http.Client, tokenPathOverride string) FundedBudgetInterruptionHandler {
+	webhookURL := strings.TrimSpace(getenv("LLM_BROKER_BUDGET_INTERRUPTION_WEBHOOK_URL"))
+	if webhookURL == "" {
+		return nil
+	}
+	if httpClient == nil {
+		httpClient = &http.Client{Transport: DefaultOutboundTransport(), Timeout: 60 * time.Second}
+	}
+	tokPath := tokenPathOverride
+	if tokPath == "" {
+		tokPath = strings.TrimSpace(getenv("OCTOGEE_API_SA_TOKEN_PATH"))
+	}
+	if tokPath == "" {
+		tokPath = defaultProjectedAPITokenPath
+	}
+	return func(uid string, reason model.FundedBudgetInterruption) error {
+		tokBytes, err := os.ReadFile(tokPath)
+		if err != nil {
+			return errors.New("projected service-account token unavailable")
+		}
+		token := strings.TrimSpace(string(tokBytes))
+		if token == "" {
+			return errors.New("projected service-account token unavailable")
+		}
+		payload, _ := json.Marshal(map[string]any{"uid": uid, "reason": string(reason)})
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, webhookURL, bytes.NewReader(payload))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(k8sSATokenHeader, token)
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return fmt.Errorf("budget interruption webhook failed (%d)", resp.StatusCode)
+		}
+		return nil
+	}
+}
+
+type BrokerHandler struct {
+	deps                    AppDeps
+	httpClient              *http.Client
+	upstreamBaseURLs        map[model.ModelBrokerProvider]string
+	houseModels             map[model.ModelBrokerProvider]string
+	vertexGeminiHouseModel  string
+	now                     func() int64
+	upstreamHeaderTimeoutMs int64
+	bodyLimitBytes          int64
+	reservations            *InFlightSpendReservationTracker
+	v1RateLimiter           *FixedWindowRateLimiter
+	catalogUnauthLimiter    *FixedWindowRateLimiter
+	catalogAuthLimiter      *FixedWindowRateLimiter
+	ipRequestBucket         *BoundedTokenBucket
+	gatewayRequestBucket    *BoundedTokenBucket
+	invalidAuthBucket       *BoundedTokenBucket
+}
+
+func configuredStr(values ...string) string {
+	for _, v := range values {
+		trimmed := strings.TrimSpace(v)
+		if trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func NewBrokerHandler(deps AppDeps) (*BrokerHandler, error) {
+	if deps.RequireOwnerGrants && (deps.GrantResolver == nil || deps.OwnerResolver == nil) {
+		return nil, errors.New("model broker owner grant enforcement requires grant and owner resolution")
+	}
+	now := deps.Now
+	if now == nil {
+		now = func() int64 { return time.Now().UnixMilli() }
+	}
+	cli := deps.HTTPClient
+	if cli == nil {
+		cli = &http.Client{Transport: DefaultOutboundTransport()}
+	}
+	cloneCli := *cli
+	cloneCli.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
+	upstreamHeaderTimeoutMs := deps.UpstreamHeaderTimeoutMs
+	if upstreamHeaderTimeoutMs <= 0 {
+		upstreamHeaderTimeoutMs = defaultUpstreamHeaderTimeoutMs
+	}
+	bodyLimit := deps.BodyLimitBytes
+	if bodyLimit <= 0 {
+		bodyLimit = defaultBodyLimitBytes
+	}
+	reservations := deps.InFlightReservations
+	if reservations == nil {
+		reservations = NewInFlightSpendReservationTracker()
+	}
+
+	preCfg := deps.PreAuthRateLimit
+	capVal := defaultPreAuthCapacity
+	refillVal := defaultPreAuthRefillPerSecond
+	invCap := defaultPreAuthInvalidCapacity
+	invRefill := defaultPreAuthInvalidRefill
+	maxBuckets := defaultPreAuthMaxBuckets
+	if preCfg != nil {
+		if preCfg.Capacity > 0 {
+			capVal = preCfg.Capacity
+		}
+		if preCfg.RefillPerSecond > 0 {
+			refillVal = preCfg.RefillPerSecond
+		}
+		if preCfg.InvalidCapacity > 0 {
+			invCap = preCfg.InvalidCapacity
+		}
+		if preCfg.InvalidRefillPerSecond > 0 {
+			invRefill = preCfg.InvalidRefillPerSecond
+		}
+		if preCfg.MaxBuckets > 0 {
+			maxBuckets = preCfg.MaxBuckets
+		}
+	}
+
+	baseURLs := map[model.ModelBrokerProvider]string{
+		model.ProviderAnthropic:  strings.TrimRight(configuredStr(deps.ProviderUpstreamBaseURLs[model.ProviderAnthropic], deps.UpstreamBaseURL, defaultAnthropicUpstreamBaseURL), "/"),
+		model.ProviderOpenRouter: strings.TrimRight(configuredStr(deps.ProviderUpstreamBaseURLs[model.ProviderOpenRouter], defaultOpenRouterUpstreamBaseURL), "/"),
+		model.ProviderOpenAI:     strings.TrimRight(configuredStr(deps.ProviderUpstreamBaseURLs[model.ProviderOpenAI], defaultOpenAIUpstreamBaseURL), "/"),
+		model.ProviderVertex:     "",
+		model.ProviderMeta:       "https://api.meta.ai",
+	}
+	houseModels := map[model.ModelBrokerProvider]string{
+		model.ProviderAnthropic:  configuredStr(deps.ProviderHouseModels[model.ProviderAnthropic], deps.HouseModel, defaultHouseModel),
+		model.ProviderOpenRouter: configuredStr(deps.ProviderHouseModels[model.ProviderOpenRouter], defaultOpenRouterHouseModel),
+		model.ProviderOpenAI:     configuredStr(deps.ProviderHouseModels[model.ProviderOpenAI], defaultOpenAIHouseModel),
+		model.ProviderVertex:     configuredStr(deps.ProviderHouseModels[model.ProviderVertex], defaultVertexHouseModel),
+		model.ProviderMeta:       "muse-ember-1.0",
+	}
+
+	return &BrokerHandler{
+		deps:                    deps,
+		httpClient:              &cloneCli,
+		upstreamBaseURLs:        baseURLs,
+		houseModels:             houseModels,
+		vertexGeminiHouseModel:  configuredStr(deps.VertexGeminiHouseModel, defaultVertexGeminiHouseModel),
+		now:                     now,
+		upstreamHeaderTimeoutMs: upstreamHeaderTimeoutMs,
+		bodyLimitBytes:          bodyLimit,
+		reservations:            reservations,
+		v1RateLimiter:           NewFixedWindowRateLimiter(60_000, 60_000, now),
+		catalogUnauthLimiter:    NewFixedWindowRateLimiter(60_000, 2_400, now),
+		catalogAuthLimiter:      NewFixedWindowRateLimiter(60_000, 120, now),
+		ipRequestBucket:         NewBoundedTokenBucket(capVal, refillVal, maxBuckets),
+		gatewayRequestBucket:    NewBoundedTokenBucket(capVal, refillVal, maxBuckets),
+		invalidAuthBucket:       NewBoundedTokenBucket(invCap, invRefill, maxBuckets),
+	}, nil
+}
+
+func (h *BrokerHandler) writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func (h *BrokerHandler) writeJSONError(w http.ResponseWriter, status int, msg string) {
+	h.writeJSON(w, status, map[string]any{"error": msg})
+}
+
+func (h *BrokerHandler) reportError(err error) {
+	if err != nil && h.deps.OnMeteringError != nil {
+		h.deps.OnMeteringError(err)
+	}
+}
+
+func clientIPKey(r *http.Request) string {
+	if r.RemoteAddr == "" {
+		return "unknown"
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil && host != "" {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+func extractBrokerAuthToken(r *http.Request) string {
+	if xKey := strings.TrimSpace(r.Header.Get("x-api-key")); xKey != "" {
+		return xKey
+	}
+	auth := r.Header.Get("authorization")
+	if auth == "" {
+		return ""
+	}
+	parts := strings.SplitN(auth, " ", 2)
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "bearer") {
+		return ""
+	}
+	return strings.TrimSpace(parts[1])
+}
+
+func isAllowedEndpoint(method, pathname string) bool {
+	key := strings.ToUpper(method) + " " + pathname
+	for _, set := range allowedEndpointsByProvider {
+		if _, ok := set[key]; ok {
+			return true
+		}
+	}
+	_, ok := allowedOpenAIEmbeddingEndpoints[key]
+	return ok
+}
+
+func isProviderAllowedEndpoint(record model.ModelBrokerTokenRecord, method, pathname string) bool {
+	key := strings.ToUpper(method) + " " + pathname
+	if record.Purpose == model.PurposeEmbeddings {
+		_, ok := allowedOpenAIEmbeddingEndpoints[key]
+		return record.Provider == model.ProviderOpenAI && ok
+	}
+	set, ok := allowedEndpointsByProvider[record.Provider]
+	if !ok {
+		return false
+	}
+	_, allowed := set[key]
+	return allowed
+}
+
+func (h *BrokerHandler) providerConfigured(p model.ModelBrokerProvider) bool {
+	if p == model.ProviderVertex {
+		return h.deps.Vertex != nil
+	}
+	return strings.TrimSpace(h.deps.ProviderKeys[p]) != ""
+}
+
+func (h *BrokerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	pathname := r.URL.Path
+	if (pathname == "/healthz" || pathname == "/health") && r.Method == http.MethodGet {
+		h.handleHealthz(w)
+		return
+	}
+	if pathname == "/v1/catalog" && r.Method == http.MethodGet {
+		h.handleCatalog(w, r)
+		return
+	}
+	if h.deps.ControlHandler != nil && h.deps.ControlPathMatcher != nil && h.deps.ControlPathMatcher(pathname) {
+		h.deps.ControlHandler.ServeHTTP(w, r)
+		return
+	}
+	if pathname == "/v1" || strings.HasPrefix(pathname, "/v1/") {
+		h.handleV1Proxy(w, r)
+		return
+	}
+	h.writeJSONError(w, http.StatusNotFound, "unsupported LLM broker endpoint")
+}
+
+func (h *BrokerHandler) handleHealthz(w http.ResponseWriter) {
+	h.writeJSON(w, http.StatusOK, map[string]any{
+		"status":  "ok",
+		"service": "llm-broker",
+		"providers": map[string]bool{
+			"anthropic":  h.providerConfigured(model.ProviderAnthropic),
+			"openrouter": h.providerConfigured(model.ProviderOpenRouter),
+			"openai":     h.providerConfigured(model.ProviderOpenAI),
+			"vertex":     h.providerConfigured(model.ProviderVertex),
+			"meta":       h.providerConfigured(model.ProviderMeta),
+		},
+	})
+}
+
+func (h *BrokerHandler) rejectBrokerToken(w http.ResponseWriter, pathname string, lookup model.ModelBrokerTokenLookup) {
+	rejection := string(lookup.Outcome)
+	if lookup.Outcome == model.TokenLookupValid {
+		rejection = "uncapped"
+	}
+	if h.deps.Log != nil {
+		var fields map[string]any
+		if lookup.Outcome == model.TokenLookupUnknown || lookup.Record == nil {
+			fields = map[string]any{"path": pathname}
+		} else {
+			fields = map[string]any{
+				"path":      pathname,
+				"gatewayId": lookup.Record.GatewayID,
+				"ownerUid":  lookup.Record.OwnerUID,
+				"provider":  string(lookup.Record.Provider),
+				"expiresAt": lookup.Record.ExpiresAt,
+			}
+		}
+		h.deps.Log("broker token rejected: "+rejection, fields)
+	}
+	msg := "invalid broker token"
+	switch lookup.Outcome {
+	case model.TokenLookupExpired:
+		msg = "broker token expired"
+	case model.TokenLookupRevoked:
+		msg = "broker token revoked"
+	}
+	h.writeJSONError(w, http.StatusUnauthorized, msg)
+}
+
+func (h *BrokerHandler) authorizeBrokerOwner(ctx context.Context, record model.ModelBrokerTokenRecord, w http.ResponseWriter, bypassCache bool) (*model.ModelBrokerTokenRecord, bool) {
+	if h.deps.OwnerResolver == nil {
+		cp := record
+		return &cp, true
+	}
+	var traceSource *model.ModelBrokerTokenTraceSource
+	if record.Trace != nil {
+		src := record.Trace.Source
+		traceSource = &src
+	}
+	ownerUID, allowed, err := h.deps.OwnerResolver.Resolve(ctx, OwnerAccessInput{
+		GatewayID:   record.GatewayID,
+		OwnerUID:    record.OwnerUID,
+		TraceSource: traceSource,
+		SecretName:  record.SecretName,
+		BypassCache: bypassCache,
+	})
+	if err != nil {
+		h.reportError(err)
+		h.writeJSONError(w, http.StatusServiceUnavailable, "model broker owner resolution failed")
+		return nil, false
+	}
+	if allowed {
+		if !h.deps.RequireOwnerGrants || record.Purpose != model.PurposeModel {
+			cp := record
+			return &cp, true
+		}
+		if ownerUID != "" {
+			cp := record
+			cp.OwnerUID = &ownerUID
+			return &cp, true
+		}
+	}
+	h.deps.OwnerResolver.Invalidate(record.GatewayID, record.OwnerUID)
+	if h.deps.ProviderKeyResolver != nil {
+		h.deps.ProviderKeyResolver.Invalidate(record.GatewayID, record.OwnerUID)
+	}
+	h.writeJSONError(w, http.StatusForbidden, "model broker owner is not active")
+	return nil, false
+}
+
+func (h *BrokerHandler) authorizeBrokerCredential(r *http.Request, w http.ResponseWriter, bypassCache bool, onInvalid func()) (*model.ModelBrokerTokenRecord, bool) {
+	rawToken := extractBrokerAuthToken(r)
+	nowMs := h.now()
+	var lookup model.ModelBrokerTokenLookup
+	var err error
+	if bypassCache {
+		lookup, err = h.deps.Store.LookupTokenUncached(r.Context(), rawToken, nowMs)
+	} else {
+		lookup, err = h.deps.Store.LookupToken(r.Context(), rawToken, nowMs)
+	}
+	if err != nil {
+		h.reportError(err)
+		h.writeJSONError(w, http.StatusServiceUnavailable, "model catalog unavailable")
+		return nil, false
+	}
+	if lookup.Outcome != model.TokenLookupValid || lookup.Record == nil || !lookup.Record.Capped {
+		if rawToken != "" {
+			h.deps.Store.InvalidateToken(rawToken)
+		}
+		if lookup.Outcome != model.TokenLookupUnknown && lookup.Record != nil {
+			h.deps.Store.InvalidateTokenHash(lookup.Record.TokenHash)
+			if h.deps.OwnerResolver != nil {
+				h.deps.OwnerResolver.Invalidate(lookup.Record.GatewayID, lookup.Record.OwnerUID)
+			}
+			if h.deps.ProviderKeyResolver != nil {
+				h.deps.ProviderKeyResolver.Invalidate(lookup.Record.GatewayID, lookup.Record.OwnerUID)
+			}
+		}
+		if onInvalid != nil {
+			onInvalid()
+		}
+		h.rejectBrokerToken(w, r.URL.Path, lookup)
+		return nil, false
+	}
+	authorized, ok := h.authorizeBrokerOwner(r.Context(), *lookup.Record, w, bypassCache)
+	if !ok {
+		h.deps.Store.InvalidateTokenHash(lookup.Record.TokenHash)
+		return nil, false
+	}
+	return authorized, true
+}
+
+func (h *BrokerHandler) resolveProviderKey(ctx context.Context, record model.ModelBrokerTokenRecord, bypassCache bool) (*ProviderKey, string) {
+	if record.Provider == model.ProviderVertex {
+		if h.deps.Vertex == nil {
+			return nil, "no_key_configured"
+		}
+		tok, err := h.deps.Vertex.AccessToken(ctx)
+		if err != nil {
+			h.reportError(err)
+			return nil, "key_resolution_failed"
+		}
+		if tok == "" {
+			return nil, "no_key_configured"
+		}
+		return &ProviderKey{APIKey: tok, Source: KeySourcePlatform}, ""
+	}
+	if h.deps.ProviderKeyResolver != nil {
+		key, err := h.deps.ProviderKeyResolver.Resolve(ctx, ResolveProviderKeyInput{
+			Provider:    record.Provider,
+			Record:      record,
+			BypassCache: bypassCache,
+		})
+		if err != nil {
+			h.reportError(err)
+			return nil, "key_resolution_failed"
+		}
+		if key == nil {
+			return nil, "no_key_configured"
+		}
+		return key, ""
+	}
+	apiKey := strings.TrimSpace(h.deps.ProviderKeys[record.Provider])
+	if apiKey == "" {
+		return nil, "no_key_configured"
+	}
+	return &ProviderKey{APIKey: apiKey, Source: KeySourcePlatform}, ""
+}
+
+func (h *BrokerHandler) handleCatalog(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	ipKey := clientIPKey(r)
+	if limited, retry := h.catalogUnauthLimiter.IsLimited(ipKey); limited {
+		w.Header().Set("Retry-After", strconv.Itoa(retry))
+		h.writeJSONError(w, http.StatusTooManyRequests, "Too many requests, please try again later.")
+		return
+	}
+
+	record, ok := h.authorizeBrokerCredential(r, w, true, nil)
+	if !ok {
+		_, _, _ = h.catalogUnauthLimiter.CheckAndIncrement(ipKey)
+		return
+	}
+	if record.Purpose != model.PurposeModel {
+		_, _, _ = h.catalogUnauthLimiter.CheckAndIncrement(ipKey)
+		h.writeJSONError(w, http.StatusForbidden, "model catalog requires a model credential")
+		return
+	}
+
+	uidStr := ""
+	if record.OwnerUID != nil {
+		uidStr = *record.OwnerUID
+	}
+	ownerKeyJSON, _ := json.Marshal([]string{record.GatewayID, uidStr})
+	allowed, _, retryAfter := h.catalogAuthLimiter.CheckAndIncrement(string(ownerKeyJSON))
+	if !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		h.writeJSONError(w, http.StatusTooManyRequests, "model catalog rate limit exceeded")
+		return
+	}
+
+	var configured bool
+	if record.Provider == model.ProviderVertex {
+		configured = h.providerConfigured(model.ProviderVertex)
+	} else {
+		key, _ := h.resolveProviderKey(r.Context(), *record, true)
+		configured = key != nil
+	}
+
+	if _, ok := h.authorizeBrokerCredential(r, w, true, nil); !ok {
+		return
+	}
+	if !configured {
+		h.writeJSONError(w, http.StatusServiceUnavailable, fmt.Sprintf("%s upstream is not configured", record.Provider))
+		return
+	}
+
+	type catalogRoute struct {
+		Method string `json:"method"`
+		Path   string `json:"path"`
+	}
+	routeSet := allowedEndpointsByProvider[record.Provider]
+	routes := make([]catalogRoute, 0, len(routeSet))
+	for route := range routeSet {
+		parts := strings.SplitN(route, " ", 2)
+		if len(parts) == 2 {
+			routes = append(routes, catalogRoute{Method: parts[0], Path: parts[1]})
+		}
+	}
+	sort.Slice(routes, func(i, j int) bool {
+		if routes[i].Method != routes[j].Method {
+			return routes[i].Method < routes[j].Method
+		}
+		return routes[i].Path < routes[j].Path
+	})
+	var agentID any
+	if record.Trace != nil && record.Trace.AgentID != nil {
+		agentID = *record.Trace.AgentID
+	}
+	h.writeJSON(w, http.StatusOK, map[string]any{
+		"schemaVersion":                1,
+		"provider":                     string(record.Provider),
+		"purpose":                      string(record.Purpose),
+		"agentId":                      agentID,
+		"providerCredentialConfigured": true,
+		"admission":                    "request-time",
+		"routes":                       routes,
+		"models":                       ModelCatalogForProvider(string(record.Provider)),
+	})
+}
+
+func (h *BrokerHandler) handleV1Proxy(w http.ResponseWriter, r *http.Request) {
+	ipKey := clientIPKey(r)
+	if allowed, _, retry := h.v1RateLimiter.CheckAndIncrement(ipKey); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(retry))
+		h.writeJSONError(w, http.StatusTooManyRequests, "Too many requests, please try again later.")
+		return
+	}
+
+	pathname := r.URL.Path
+	if !isAllowedEndpoint(r.Method, pathname) {
+		h.writeJSONError(w, http.StatusNotFound, "unsupported LLM broker endpoint")
+		return
+	}
+
+	if r.Method == http.MethodPost {
+		nowMs := h.now()
+		tok := extractBrokerAuthToken(r)
+		knownValid := tok != "" && h.deps.Store.HasValidCachedToken(tok, nowMs)
+		if !knownValid {
+			if retry, limited := h.invalidAuthBucket.RetryAfterSeconds(ipKey, nowMs); limited {
+				w.Header().Set("Retry-After", strconv.Itoa(retry))
+				h.writeJSONError(w, http.StatusTooManyRequests, "too many invalid broker authentication attempts")
+				return
+			}
+		}
+		if ok, retry := h.ipRequestBucket.Take(ipKey, nowMs); !ok {
+			w.Header().Set("Retry-After", strconv.Itoa(retry))
+			h.writeJSONError(w, http.StatusTooManyRequests, "model broker pre-auth rate limit exceeded")
+			return
+		}
+		if tok == "" {
+			h.invalidAuthBucket.Take(ipKey, nowMs)
+			h.writeJSONError(w, http.StatusUnauthorized, "invalid broker token")
+			return
+		}
+		if m := tokenGatewayPrefixRe.FindStringSubmatch(tok); len(m) == 2 {
+			if ok, retry := h.gatewayRequestBucket.Take(ipKey+"\x00"+m[1], nowMs); !ok {
+				w.Header().Set("Retry-After", strconv.Itoa(retry))
+				h.writeJSONError(w, http.StatusTooManyRequests, "model broker pre-auth rate limit exceeded")
+				return
+			}
+		}
+	}
+
+	var rawBody []byte
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		r.Body = http.MaxBytesReader(w, r.Body, h.bodyLimitBytes)
+		var err error
+		rawBody, err = io.ReadAll(r.Body)
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				h.writeJSONError(w, http.StatusRequestEntityTooLarge, "request entity too large")
+				return
+			}
+			h.writeJSONError(w, http.StatusBadRequest, "failed to read request body")
+			return
+		}
+	}
+
+	recordPtr, ok := h.authorizeBrokerCredential(r, w, false, func() {
+		h.invalidAuthBucket.Take(ipKey, h.now())
+	})
+	if !ok {
+		return
+	}
+	record := *recordPtr
+
+	if !isProviderAllowedEndpoint(record, r.Method, pathname) {
+		h.writeJSONError(w, http.StatusNotFound, "unsupported LLM broker endpoint")
+		return
+	}
+
+	meta := readRequestMetadata(rawBody)
+	if record.Provider == model.ProviderMeta {
+		if meta.Model != "muse-ember-1.0" {
+			h.writeJSONError(w, http.StatusBadRequest, "unsupported Meta model")
+			return
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal(rawBody, &parsed); err != nil {
+			h.writeJSONError(w, http.StatusBadRequest, "invalid Meta request JSON")
+			return
+		}
+		if parsed["previous_response_id"] != nil || parsed["conversation"] != nil || parsed["background"] == true {
+			h.writeJSONError(w, http.StatusBadRequest, "Meta broker requires stateless Responses requests")
+			return
+		}
+	}
+	if record.Purpose == model.PurposeEmbeddings && meta.Model != platformOpenAIEmbeddingModel {
+		h.writeJSONError(w, http.StatusBadRequest, "unsupported embedding model")
+		return
+	}
+
+	providerKey, refusal := h.resolveProviderKey(r.Context(), record, false)
+	if providerKey == nil {
+		if h.deps.Log != nil {
+			h.deps.Log("llm-broker provider refused", map[string]any{
+				"gatewayId":    record.GatewayID,
+				"ownerUid":     record.OwnerUID,
+				"provider":     string(record.Provider),
+				"path":         pathname,
+				"requestModel": nullOrString(meta.Model),
+				"status":       503,
+				"reason":       refusal,
+			})
+		}
+		h.writeJSONError(w, http.StatusServiceUnavailable, fmt.Sprintf("%s upstream is not configured", record.Provider))
+		return
+	}
+
+	grant, ok := h.resolveGrantForRequest(r.Context(), record, h.now(), w, *providerKey)
+	if !ok {
+		return
+	}
+	rail, err := h.deps.Rails.Rail(grant.Rail)
+	if err != nil {
+		h.reportError(err)
+		h.writeJSONError(w, http.StatusServiceUnavailable, "model broker rail unavailable")
+		return
+	}
+
+	ownerKey := model.WindowOwnerKey(record.GatewayID, record.OwnerUID)
+	projectedChargeUsd := 0.0
+	if r.Method == http.MethodPost {
+		projectedChargeUsd = EstimateRequestReservationUsd(EstimateRequestReservationInput{
+			Provider:        record.Provider,
+			Model:           meta.Model,
+			BodyBytes:       meta.BodyBytes,
+			MaxOutputTokens: meta.MaxOutputTokens,
+			CacheWriteTTL:   meta.CacheWriteTTL,
+			Purpose:         record.Purpose,
+		})
+	}
+
+	var admissionGate GateDecision
+	var reservation *InFlightSpendReservation
+	defer func() {
+		reservation.Release()
+	}()
+
+	_ = h.reservations.RunSerialized(ownerKey, func() error {
+		wrappedUsage := h.reservations.WrapUsageStore(h.deps.UsageStore, projectedChargeUsd)
+		gate := h.preflightGate(r.Context(), r.Method, pathname, record, grant, rail, providerKey.Source, wrappedUsage)
+		admissionGate = gate
+		if !gate.Allowed {
+			return nil
+		}
+		reservation = reservationForAllowedRequest(h.reservations, ownerKey, record, *providerKey, grant, rail, gate, projectedChargeUsd)
+		return nil
+	})
+
+	if !admissionGate.Allowed {
+		if admissionGate.BudgetInterruption != nil && record.OwnerUID != nil && h.deps.OnBudgetInterruption != nil {
+			if err := h.deps.OnBudgetInterruption(*record.OwnerUID, *admissionGate.BudgetInterruption); err != nil {
+				h.reportError(err)
+			}
+		}
+		h.sendGateDenied(w, record, *providerKey, grant, rail, meta.Model, pathname, admissionGate)
+		return
+	}
+
+	h.logAndForwardAllowed(w, r, rawBody, meta, record, *providerKey, grant, rail, admissionGate)
+}
+
+func (h *BrokerHandler) resolveGrantForRequest(ctx context.Context, record model.ModelBrokerTokenRecord, nowMs int64, w http.ResponseWriter, providerKey ProviderKey) (model.OwnerModelBrokerGrant, bool) {
+	if record.Purpose == model.PurposeEmbeddings || h.deps.GrantResolver == nil {
+		return model.OwnerModelBrokerGrant{
+			Limits: record.Limits,
+			Policy: record.Policy,
+			Rail:   h.deps.Rails.DefaultRailID,
+		}, true
+	}
+	reqStored := h.deps.RequireOwnerGrants && record.Purpose == model.PurposeModel && record.OwnerUID != nil && providerKey.Source == KeySourcePlatform
+	grant, err := h.deps.GrantResolver.Resolve(ctx, GrantResolverInput{
+		GatewayID:          record.GatewayID,
+		OwnerUID:           record.OwnerUID,
+		RequireStoredGrant: reqStored,
+		NowMs:              nowMs,
+	})
+	if err != nil {
+		var missing *model.MissingOwnerModelBrokerGrantError
+		if errors.As(err, &missing) {
+			if h.deps.Log != nil {
+				h.deps.Log("llm-broker owner grant missing", map[string]any{
+					"ownerUid":  record.OwnerUID,
+					"gatewayId": record.GatewayID,
+					"provider":  string(record.Provider),
+				})
+			}
+			h.writeJSONError(w, http.StatusForbidden, err.Error())
+			return model.OwnerModelBrokerGrant{}, false
+		}
+		h.reportError(err)
+		h.writeJSONError(w, http.StatusServiceUnavailable, "model broker grant resolution failed")
+		return model.OwnerModelBrokerGrant{}, false
+	}
+	return grant, true
+}
+
+func requiresPreflightGate(method, pathname string, record model.ModelBrokerTokenRecord, grant model.OwnerModelBrokerGrant, rail ModelBrokerRail, source string) bool {
+	if source == KeySourceOwnerModelCredential {
+		return false
+	}
+	if strings.ToUpper(method) == http.MethodGet && pathname == "/v1/models" {
+		return false
+	}
+	return rail.RequiresGate(grant, record.OwnerUID) ||
+		grant.Limits.SpendWindowUsd != nil ||
+		grant.Limits.SpendWeekUsd != nil ||
+		grant.Limits.RequestsPerMinute != nil
+}
+
+func (h *BrokerHandler) preflightGate(ctx context.Context, method, pathname string, record model.ModelBrokerTokenRecord, grant model.OwnerModelBrokerGrant, rail ModelBrokerRail, source string, usageStore UsageStore) GateDecision {
+	if !requiresPreflightGate(method, pathname, record, grant, rail, source) {
+		return GateDecision{Allowed: true}
+	}
+	gateCtx := RailGateContext{
+		Ctx:        ctx,
+		Grant:      grant,
+		GatewayID:  record.GatewayID,
+		OwnerUID:   record.OwnerUID,
+		UsageStore: usageStore,
+		Now:        h.now,
+	}
+	budgets := SpendBudgets{
+		SpendWindowUsd: grant.Limits.SpendWindowUsd,
+		SpendWeekUsd:   grant.Limits.SpendWeekUsd,
+	}
+	outcome, err := rail.Gate(gateCtx, budgets)
+	if err != nil {
+		h.reportError(err)
+		return GateDecision{Allowed: false, Status: 503, Error: "model broker limit check failed"}
+	}
+	if outcome == nil {
+		if budgets.SpendWindowUsd != nil || budgets.SpendWeekUsd != nil {
+			degrade, winCost, wkCost, denied, err := SpendWindowGate(gateCtx, budgets.SpendWindowUsd, budgets.SpendWeekUsd, 0)
+			if err != nil {
+				h.reportError(err)
+				return GateDecision{Allowed: false, Status: 503, Error: "model broker limit check failed"}
+			}
+			if denied != nil {
+				return *denied
+			}
+			if degrade && !grant.Policy.HouseFallback {
+				exhaustedOutcome, err := rail.BudgetExhausted(gateCtx)
+				if err != nil {
+					h.reportError(err)
+					return GateDecision{Allowed: false, Status: 503, Error: "model broker limit check failed"}
+				}
+				outcome = &exhaustedOutcome
+			} else {
+				var reason *string
+				if degrade {
+					reason = strPtr("budget")
+				}
+				outcome = &DegradeOutcome{
+					Degrade:       degrade,
+					DegradeReason: reason,
+					WindowCostUsd: winCost,
+					WeekCostUsd:   wkCost,
+				}
+			}
+		} else {
+			outcome = &DegradeOutcome{}
+		}
+	}
+	if outcome.Denied {
+		return outcome.Decision
+	}
+	if grant.Limits.RequestsPerMinute != nil {
+		if usageStore == nil {
+			return GateDecision{Allowed: false, Status: 503, Error: "model broker rate gate unavailable"}
+		}
+		scope := ""
+		if record.Purpose == model.PurposeEmbeddings {
+			scope = "embedding"
+		}
+		rate, err := usageStore.ReserveRateWindow(ctx, record.GatewayID, record.OwnerUID, scope, h.now())
+		if err != nil {
+			h.reportError(err)
+			return GateDecision{Allowed: false, Status: 503, Error: "model broker limit check failed"}
+		}
+		if float64(rate.RequestCount) > *grant.Limits.RequestsPerMinute {
+			return GateDecision{
+				Allowed:           false,
+				Status:            429,
+				Error:             "model broker rate limit exceeded",
+				RetryAfterSeconds: 60,
+			}
+		}
+	}
+	return GateDecision{
+		Allowed:         true,
+		Degrade:         outcome.Degrade,
+		DegradeReason:   outcome.DegradeReason,
+		HouseModelDial:  outcome.HouseModelDial,
+		Decision:        outcome.DecisionName,
+		WindowCostUsd:   outcome.WindowCostUsd,
+		WeekCostUsd:     outcome.WeekCostUsd,
+		BalanceUsd:      outcome.BalanceUsd,
+		BudgetFunded:    outcome.BudgetFunded,
+		BudgetChargeUsd: outcome.BudgetChargeUsd,
+	}
+}
+
+func reservationForAllowedRequest(
+	reservations *InFlightSpendReservationTracker,
+	ownerKey string,
+	record model.ModelBrokerTokenRecord,
+	providerKey ProviderKey,
+	grant model.OwnerModelBrokerGrant,
+	rail ModelBrokerRail,
+	gate GateDecision,
+	projectedChargeUsd float64,
+) *InFlightSpendReservation {
+	if projectedChargeUsd <= 0 || record.Purpose == model.PurposeEmbeddings || providerKey.Source == KeySourceOwnerModelCredential {
+		return nil
+	}
+	meter, err := rail.Meter(RailMeterInput{Grant: grant, Gate: gate, OwnerUID: record.OwnerUID})
+	if err != nil {
+		return nil
+	}
+	if meter.Charge.BalanceDebit != nil {
+		return reservations.Reserve(ownerKey, projectedChargeUsd*meter.Charge.PriceMultiplier, "", meter.Charge.BalanceDebit)
+	}
+	if gate.BudgetFunded && grant.FundedBudget != nil {
+		return reservations.Reserve(ownerKey, projectedChargeUsd, grant.FundedBudget.LedgerKey, nil)
+	}
+	if !gate.BudgetFunded && meter.CountsTowardSpendWindow && (grant.Limits.SpendWindowUsd != nil || grant.Limits.SpendWeekUsd != nil) {
+		return reservations.Reserve(ownerKey, projectedChargeUsd, "", nil)
+	}
+	return nil
+}
+
+func (h *BrokerHandler) logGate(record model.ModelBrokerTokenRecord, providerKey ProviderKey, grant model.OwnerModelBrokerGrant, rail ModelBrokerRail, requestModel string, pathname string, decision string, served *GateDecision, extra map[string]any) {
+	if h.deps.Log == nil {
+		return
+	}
+	fields := map[string]any{
+		"decision":          decision,
+		"gatewayId":         record.GatewayID,
+		"ownerUid":          record.OwnerUID,
+		"provider":          string(record.Provider),
+		"purpose":           string(record.Purpose),
+		"path":              pathname,
+		"keySource":         providerKey.Source,
+		"spendWindowUsd":    grant.Limits.SpendWindowUsd,
+		"spendWeekUsd":      grant.Limits.SpendWeekUsd,
+		"requestsPerMinute": grant.Limits.RequestsPerMinute,
+		"rail":              grant.Rail,
+		"requestModel":      nullOrString(requestModel),
+	}
+	for k, v := range rail.LogFields(grant, served) {
+		fields[k] = v
+	}
+	for k, v := range extra {
+		fields[k] = v
+	}
+	h.deps.Log("llm-broker gate", fields)
+}
+
+func (h *BrokerHandler) sendGateDenied(w http.ResponseWriter, record model.ModelBrokerTokenRecord, providerKey ProviderKey, grant model.OwnerModelBrokerGrant, rail ModelBrokerRail, requestModel string, pathname string, gate GateDecision) {
+	if gate.RetryAfterSeconds > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(gate.RetryAfterSeconds))
+	}
+	decision := "gate_unavailable"
+	if gate.BudgetInterruption != nil {
+		if *gate.BudgetInterruption == model.InterruptionAwaitingIncrease {
+			decision = "denied_waiting"
+		} else {
+			decision = "denied_exhausted"
+		}
+	} else if gate.Status == 402 {
+		decision = "denied_no_token_path"
+	} else if gate.Status == 429 {
+		decision = "rate_limited"
+	}
+	var bi any
+	if gate.BudgetInterruption != nil {
+		bi = string(*gate.BudgetInterruption)
+	}
+	h.logGate(record, providerKey, grant, rail, requestModel, pathname, decision, nil, map[string]any{
+		"status":             gate.Status,
+		"error":              gate.Error,
+		"budgetInterruption": bi,
+		"budgetChargeUsd":    gate.BudgetChargeUsd,
+	})
+	h.writeJSONError(w, gate.Status, gate.Error)
+}
+
+type requestMetadata struct {
+	Model           string
+	CacheWriteTTL   model.AnthropicCacheWriteTTL
+	MaxOutputTokens *float64
+	BodyBytes       int
+}
+
+func readRequestMetadata(body []byte) requestMetadata {
+	meta := requestMetadata{
+		CacheWriteTTL: model.CacheWrite5m,
+		BodyBytes:     len(body),
+	}
+	if len(body) == 0 {
+		return meta
+	}
+	var parsed any
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return meta
+	}
+	rec, ok := parsed.(map[string]any)
+	if !ok || rec == nil {
+		return meta
+	}
+	if m, ok := rec["model"].(string); ok {
+		meta.Model = m
+	}
+	for _, field := range []string{"max_tokens", "max_output_tokens", "max_completion_tokens"} {
+		if v, exists := rec[field]; exists {
+			if f, ok := model.AsFiniteFloat64(v); ok && f > 0 {
+				meta.MaxOutputTokens = &f
+				break
+			}
+		}
+	}
+	if containsOneHourCacheControl(parsed) {
+		meta.CacheWriteTTL = model.CacheWrite1h
+	}
+	return meta
+}
+
+func containsOneHourCacheControl(v any) bool {
+	switch cur := v.(type) {
+	case map[string]any:
+		if cc, ok := cur["cache_control"].(map[string]any); ok {
+			if ttl, ok := cc["ttl"].(string); ok && ttl == "1h" {
+				return true
+			}
+		}
+		for _, child := range cur {
+			if containsOneHourCacheControl(child) {
+				return true
+			}
+		}
+	case []any:
+		for _, child := range cur {
+			if containsOneHourCacheControl(child) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (h *BrokerHandler) effectiveHouseModel(ctx context.Context, gate GateDecision, provider model.ModelBrokerProvider, pathname string) (string, *GateDecision) {
+	houseModel := h.houseModels[provider]
+	if provider == model.ProviderVertex && pathname == chatCompletionsPath {
+		houseModel = h.vertexGeminiHouseModel
+	}
+	if !gate.Degrade || !gate.HouseModelDial {
+		return houseModel, nil
+	}
+	var dial *ResolvedHouseModel
+	if h.deps.ResolveHouseModel != nil {
+		resolved, err := h.deps.ResolveHouseModel(ctx)
+		if err != nil {
+			h.reportError(err)
+		} else {
+			dial = resolved
+		}
+	}
+	if dial != nil && dial.Provider == string(provider) {
+		if provider != model.ProviderVertex || vertexDialMatchesEndpoint(*dial, pathname) {
+			return dial.UpstreamModelID, nil
+		}
+	}
+	if !h.deps.RequireHouseModelProvider {
+		return houseModel, nil
+	}
+	if dial == nil {
+		return "", &GateDecision{Allowed: false, Status: 503, Error: "Allowance model temporarily unavailable"}
+	}
+	return "", &GateDecision{Allowed: false, Status: 402, Error: "Use the configured allowance model for this request"}
+}
+
+func vertexDialMatchesEndpoint(dial ResolvedHouseModel, pathname string) bool {
+	entry := ModelCatalogEntryFor("vertex", dial.UpstreamModelID)
+	api := "anthropic-messages"
+	if entry != nil && entry.API != "" {
+		api = entry.API
+	}
+	if pathname == chatCompletionsPath {
+		return api == "openai-completions"
+	}
+	return api == "anthropic-messages"
+}
+
+func rewriteRequestBody(body []byte, degradeModel string, includeOpenRouterUsage bool) []byte {
+	if len(body) == 0 || (degradeModel == "" && !includeOpenRouterUsage) {
+		return nil
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(body, &parsed); err != nil || parsed == nil {
+		return nil
+	}
+	if degradeModel != "" {
+		parsed["model"] = degradeModel
+	}
+	if includeOpenRouterUsage {
+		parsed["usage"] = map[string]any{"include": true}
+	}
+	encoded, err := json.Marshal(parsed)
+	if err != nil {
+		return nil
+	}
+	return encoded
+}
+
+type upstreamCall struct {
+	URL           string
+	Headers       http.Header
+	Body          []byte
+	RequestModel  string
+	VertexPricing *VertexModelPriceTable
+	VertexModel   string
+}
+
+func (h *BrokerHandler) buildUpstreamCall(r *http.Request, record model.ModelBrokerTokenRecord, providerKey ProviderKey, effectiveBody []byte) (upstreamCall, error) {
+	if record.Provider == model.ProviderVertex {
+		if h.deps.Vertex == nil {
+			return upstreamCall{}, errors.New("vertex upstream is not configured")
+		}
+		isChat := r.URL.Path == chatCompletionsPath
+		var translated TranslatedVertexRequest
+		var err error
+		if isChat {
+			translated, err = TranslateVertexChatCompletionsRequest(effectiveBody)
+		} else {
+			translated, err = TranslateVertexMessagesRequest(effectiveBody, r.Header.Get("anthropic-beta"))
+		}
+		if err != nil {
+			return upstreamCall{}, err
+		}
+		if _, ok := h.deps.Vertex.Prices[translated.Model]; !ok {
+			return upstreamCall{}, &VertexUnpricedModelError{Model: translated.Model}
+		}
+		targetURL := VertexUpstreamURL(h.deps.Vertex.VertexProviderConfig, translated.Model, translated.Stream)
+		if isChat {
+			targetURL = VertexOpenAIUpstreamURL(h.deps.Vertex.VertexProviderConfig)
+		}
+		hdr := make(http.Header)
+		if acc := r.Header.Get("accept"); acc != "" {
+			hdr.Set("accept", acc)
+		}
+		hdr.Set("content-type", "application/json")
+		hdr.Set("authorization", "Bearer "+providerKey.APIKey)
+		prices := h.deps.Vertex.Prices
+		return upstreamCall{
+			URL:           targetURL,
+			Headers:       hdr,
+			Body:          translated.Body,
+			RequestModel:  translated.Model,
+			VertexPricing: &prices,
+			VertexModel:   translated.Model,
+		}, nil
+	}
+
+	hdr := make(http.Header)
+	for name, vals := range r.Header {
+		lower := strings.ToLower(name)
+		if _, ok := passthroughRequestHeaders[lower]; !ok {
+			continue
+		}
+		hdr.Set(name, strings.Join(vals, ", "))
+	}
+	if record.Provider == model.ProviderAnthropic {
+		hdr.Set("x-api-key", providerKey.APIKey)
+	} else {
+		hdr.Set("authorization", "Bearer "+providerKey.APIKey)
+	}
+	bodyToSend := effectiveBody
+	if record.Provider == model.ProviderMeta {
+		var input map[string]any
+		if err := json.Unmarshal(effectiveBody, &input); err != nil {
+			return upstreamCall{}, err
+		}
+		input["store"] = false
+		input["reasoning"] = map[string]any{"effort": "max"}
+		input["include"] = []string{"reasoning.encrypted_content"}
+		encoded, err := json.Marshal(input)
+		if err != nil {
+			return upstreamCall{}, err
+		}
+		bodyToSend = encoded
+	}
+	targetURL := h.upstreamBaseURLs[record.Provider] + r.URL.Path
+	if r.URL.RawQuery != "" {
+		targetURL += "?" + r.URL.RawQuery
+	}
+	return upstreamCall{
+		URL:          targetURL,
+		Headers:      hdr,
+		Body:         bodyToSend,
+		RequestModel: readRequestMetadata(effectiveBody).Model,
+	}, nil
+}
+
+type meteringContext struct {
+	Method                  string
+	Pathname                string
+	Record                  model.ModelBrokerTokenRecord
+	RequestID               string
+	RequestModel            string
+	RequestBodyBytes        int
+	CacheWriteTTL           model.AnthropicCacheWriteTTL
+	UsageStore              UsageStore
+	ProviderKey             ProviderKey
+	Degraded                bool
+	Now                     func() int64
+	OnMeteringError         func(error)
+	CountsTowardSpendWindow bool
+	Charge                  RailCharge
+	FundedBudget            *model.FundedBudget
+	VertexPricing           *VertexModelPriceTable
+	VertexModel             string
+	RailID                  string
+	RailLogFields           map[string]any
+	Log                     func(string, map[string]any)
+}
+
+func shouldMeter(provider model.ModelBrokerProvider, method, pathname string, statusCode int) bool {
+	if strings.ToUpper(method) != http.MethodPost || statusCode < 200 || statusCode >= 300 {
+		return false
+	}
+	switch provider {
+	case model.ProviderAnthropic:
+		return pathname == "/v1/messages"
+	case model.ProviderVertex:
+		return pathname == "/v1/messages" || pathname == chatCompletionsPath
+	case model.ProviderOpenAI:
+		return pathname == chatCompletionsPath || pathname == "/v1/embeddings" || pathname == "/v1/responses"
+	case model.ProviderMeta:
+		return pathname == "/v1/responses"
+	default:
+		return pathname == chatCompletionsPath
+	}
+}
+
+func (h *BrokerHandler) logAndForwardAllowed(
+	w http.ResponseWriter,
+	r *http.Request,
+	rawBody []byte,
+	meta requestMetadata,
+	record model.ModelBrokerTokenRecord,
+	providerKey ProviderKey,
+	grant model.OwnerModelBrokerGrant,
+	rail ModelBrokerRail,
+	gate GateDecision,
+) {
+	if record.Provider == model.ProviderVertex && r.Method == http.MethodGet && r.URL.Path == "/v1/models" {
+		if h.deps.Vertex == nil {
+			h.writeJSONError(w, http.StatusServiceUnavailable, "vertex upstream is not configured")
+			return
+		}
+		h.writeJSON(w, http.StatusOK, VertexModelsList(h.deps.Vertex.Prices))
+		return
+	}
+
+	houseModel, denied := h.effectiveHouseModel(r.Context(), gate, record.Provider, r.URL.Path)
+	if denied != nil {
+		h.sendGateDenied(w, record, providerKey, grant, rail, meta.Model, r.URL.Path, *denied)
+		return
+	}
+
+	if r.Method == http.MethodPost {
+		decisionName := "forward"
+		if gate.Decision != nil {
+			decisionName = *gate.Decision
+		} else if gate.Degrade {
+			reason := "budget"
+			if gate.DegradeReason != nil {
+				reason = *gate.DegradeReason
+			}
+			decisionName = "degrade_" + reason
+		}
+		effModel := meta.Model
+		if gate.Degrade {
+			effModel = houseModel
+		}
+		h.logGate(record, providerKey, grant, rail, meta.Model, r.URL.Path, decisionName, &gate, map[string]any{
+			"effectiveModel":  nullOrString(effModel),
+			"windowCostUsd":   gate.WindowCostUsd,
+			"weekCostUsd":     gate.WeekCostUsd,
+			"balanceUsd":      gate.BalanceUsd,
+			"budgetChargeUsd": gate.BudgetChargeUsd,
+		})
+	}
+
+	meter, err := rail.Meter(RailMeterInput{Grant: grant, Gate: gate, OwnerUID: record.OwnerUID})
+	if err != nil {
+		h.reportError(err)
+		h.writeJSONError(w, http.StatusServiceUnavailable, "model broker rail meter unavailable")
+		return
+	}
+
+	var degradeModel string
+	if gate.Degrade && r.URL.Path != "/v1/embeddings" {
+		degradeModel = houseModel
+	}
+	includeORUsage := record.Provider == model.ProviderOpenRouter && r.Method == http.MethodPost && r.URL.Path == chatCompletionsPath
+	effectiveBody := rawBody
+	if rewritten := rewriteRequestBody(rawBody, degradeModel, includeORUsage); rewritten != nil {
+		effectiveBody = rewritten
+	}
+
+	call, err := h.buildUpstreamCall(r, record, providerKey, effectiveBody)
+	if err != nil {
+		var vrErr *VertexRequestError
+		if errors.As(err, &vrErr) {
+			h.writeJSONError(w, http.StatusBadRequest, vrErr.Message)
+			return
+		}
+		var vuErr *VertexUnpricedModelError
+		if errors.As(err, &vuErr) {
+			h.reportError(err)
+			h.writeJSONError(w, http.StatusServiceUnavailable, vuErr.Error())
+			return
+		}
+		h.writeJSONError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+
+	effMeta := readRequestMetadata(effectiveBody)
+	requestID := randomUUID()
+	logFields := map[string]any{
+		"gatewayId":    record.GatewayID,
+		"ownerUid":     record.OwnerUID,
+		"provider":     string(record.Provider),
+		"path":         r.URL.Path,
+		"requestId":    requestID,
+		"requestModel": nullOrString(call.RequestModel),
+	}
+
+	upstreamResp, err := h.fetchAndLogUpstream(r.Context(), r.Method, call.URL, call.Headers, call.Body, logFields)
+	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		var timeoutErr *upstreamHeaderTimeoutError
+		if errors.As(err, &timeoutErr) {
+			h.writeJSONError(w, http.StatusGatewayTimeout, timeoutErr.Error())
+			return
+		}
+		h.writeJSON(w, http.StatusBadGateway, map[string]any{
+			"error":   "llm broker upstream failure",
+			"message": err.Error(),
+		})
+		return
+	}
+	defer upstreamResp.Body.Close()
+
+	var metering *meteringContext
+	if shouldMeter(record.Provider, r.Method, r.URL.Path, upstreamResp.StatusCode) {
+		railMetered := record.Purpose != model.PurposeEmbeddings && providerKey.Source != KeySourceOwnerModelCredential
+		charge := ChargeAtCost
+		if railMetered {
+			charge = meter.Charge
+		}
+		var fb *model.FundedBudget
+		if gate.BudgetFunded && grant.FundedBudget != nil {
+			fb = grant.FundedBudget
+		}
+		metering = &meteringContext{
+			Method:                  r.Method,
+			Pathname:                r.URL.Path,
+			Record:                  record,
+			RequestID:               requestID,
+			RequestModel:            call.RequestModel,
+			RequestBodyBytes:        effMeta.BodyBytes,
+			CacheWriteTTL:           effMeta.CacheWriteTTL,
+			UsageStore:              h.deps.UsageStore,
+			ProviderKey:             providerKey,
+			Degraded:                gate.Degrade,
+			Now:                     h.now,
+			OnMeteringError:         h.reportError,
+			CountsTowardSpendWindow: railMetered && !gate.BudgetFunded && meter.CountsTowardSpendWindow,
+			Charge:                  charge,
+			FundedBudget:            fb,
+			VertexPricing:           call.VertexPricing,
+			VertexModel:             call.VertexModel,
+			RailID:                  grant.Rail,
+			RailLogFields:           rail.LogFields(grant, &gate),
+			Log:                     h.deps.Log,
+		}
+	}
+
+	ct := strings.ToLower(upstreamResp.Header.Get("content-type"))
+	if strings.Contains(ct, "text/event-stream") {
+		h.writeStreamingUpstreamResponse(r.Context(), w, upstreamResp, metering)
+		return
+	}
+	h.writeBufferedUpstreamResponse(r.Context(), w, upstreamResp, metering)
+}
+
+func (h *BrokerHandler) fetchAndLogUpstream(
+	clientCtx context.Context,
+	method string,
+	targetURL string,
+	headers http.Header,
+	body []byte,
+	logFields map[string]any,
+) (*http.Response, error) {
+	startedAt := h.now()
+	if h.deps.Log != nil {
+		h.deps.Log("llm-broker upstream request", cloneFields(logFields))
+	}
+
+	reqCtx, cancelTimeout := context.WithCancelCause(clientCtx)
+	timer := time.AfterFunc(time.Duration(h.upstreamHeaderTimeoutMs)*time.Millisecond, func() {
+		cancelTimeout(&upstreamHeaderTimeoutError{})
+	})
+	var bodyReader io.Reader
+	if method != http.MethodGet && method != http.MethodHead && len(body) > 0 {
+		bodyReader = bytes.NewReader(body)
+	}
+	upReq, err := http.NewRequestWithContext(reqCtx, method, targetURL, bodyReader)
+	if err != nil {
+		timer.Stop()
+		return nil, err
+	}
+	upReq.Header = headers.Clone()
+
+	resp, err := h.httpClient.Do(upReq)
+	timer.Stop()
+	if err != nil {
+		if cause := context.Cause(reqCtx); errors.Is(cause, &upstreamHeaderTimeoutError{}) {
+			err = cause
+		}
+		if h.deps.Log != nil {
+			failFields := cloneFields(logFields)
+			failFields["durationMs"] = h.now() - startedAt
+			var timeoutErr *upstreamHeaderTimeoutError
+			if errors.As(err, &timeoutErr) {
+				failFields["errorName"] = "UpstreamHeaderTimeoutError"
+				failFields["timeoutMs"] = h.upstreamHeaderTimeoutMs
+			} else {
+				failFields["errorName"] = "UpstreamFetchError"
+				if code := extractNetErrorCode(err); code != "" {
+					failFields["errorCode"] = code
+				}
+			}
+			h.deps.Log("llm-broker upstream failed", failFields)
+		}
+		return nil, err
+	}
+	if h.deps.Log != nil {
+		msg := "llm-broker upstream headers"
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			msg = "llm-broker upstream failed"
+		}
+		hdrFields := cloneFields(logFields)
+		hdrFields["upstreamStatus"] = resp.StatusCode
+		hdrFields["durationMs"] = h.now() - startedAt
+		h.deps.Log(msg, hdrFields)
+	}
+	return resp, nil
+}
+
+func extractNetErrorCode(err error) string {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		err = urlErr.Err
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Err != nil {
+		return opErr.Err.Error()
+	}
+	return ""
+}
+
+func copyUpstreamHeaders(upstream *http.Response, w http.ResponseWriter) {
+	for name, vals := range upstream.Header {
+		if _, forbidden := forbiddenResponseHeaders[strings.ToLower(name)]; forbidden {
+			continue
+		}
+		for _, v := range vals {
+			w.Header().Add(name, v)
+		}
+	}
+}
+
+func (h *BrokerHandler) writeBufferedUpstreamResponse(ctx context.Context, w http.ResponseWriter, upstream *http.Response, metering *meteringContext) {
+	if ctx.Err() != nil {
+		return
+	}
+	copyUpstreamHeaders(upstream, w)
+	bodyBytes, err := io.ReadAll(upstream.Body)
+	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	w.WriteHeader(upstream.StatusCode)
+	_, _ = w.Write(bodyBytes)
+
+	if metering != nil && strings.Contains(strings.ToLower(upstream.Header.Get("content-type")), "application/json") {
+		var parsed any
+		if err := json.Unmarshal(bodyBytes, &parsed); err == nil {
+			extracted := UsageExtractorFor(metering.Record.Provider, metering.Pathname)(parsed)
+			if len(extracted.InvalidUsageFields) > 0 {
+				metering.OnMeteringError(fmt.Errorf("%s usage contained invalid fields: %s",
+					providerLabels[metering.Record.Provider],
+					strings.Join(extracted.InvalidUsageFields, ","),
+				))
+			}
+			recordUsage(metering, upstream.StatusCode, MeteredUsage{
+				Usage:           extracted.Usage,
+				Model:           extracted.Model,
+				MessageID:       extracted.MessageID,
+				ReportedCostUsd: extracted.ReportedCostUsd,
+			})
+		}
+	}
+}
+
+func (h *BrokerHandler) writeStreamingUpstreamResponse(ctx context.Context, w http.ResponseWriter, upstream *http.Response, metering *meteringContext) {
+	if ctx.Err() != nil {
+		return
+	}
+	copyUpstreamHeaders(upstream, w)
+	w.WriteHeader(upstream.StatusCode)
+	flusher, canFlush := w.(http.Flusher)
+	if canFlush {
+		flusher.Flush()
+	}
+
+	var collector *SSEUsageCollector
+	if metering != nil {
+		collector = NewSSEUsageCollector(UsageExtractorFor(metering.Record.Provider, metering.Pathname))
+	}
+
+	buf := make([]byte, 32*1024)
+	completedNormally := false
+	for {
+		if ctx.Err() != nil {
+			break
+		}
+		n, readErr := upstream.Body.Read(buf)
+		if n > 0 {
+			chunk := copyBytes(buf[:n])
+			if collector != nil {
+				if pushErr := collector.Push(chunk); pushErr != nil && metering != nil {
+					metering.OnMeteringError(pushErr)
+				}
+			}
+			if _, writeErr := w.Write(chunk); writeErr != nil {
+				break
+			}
+			if canFlush {
+				flusher.Flush()
+			}
+		}
+		if readErr == io.EOF {
+			completedNormally = true
+			break
+		}
+		if readErr != nil {
+			break
+		}
+	}
+
+	if collector != nil && metering != nil {
+		collector.Finish()
+		if len(collector.InvalidUsageFields) > 0 {
+			metering.OnMeteringError(fmt.Errorf("%s usage contained invalid fields: %s",
+				providerLabels[metering.Record.Provider],
+				strings.Join(collector.InvalidUsageFields, ","),
+			))
+		}
+		recordUsage(metering, upstream.StatusCode, collector.ToMeteredUsage(!completedNormally, metering.RequestBodyBytes))
+	}
+}
+
+func usageEventID(record model.ModelBrokerTokenRecord, upstreamID string, requestID string) string {
+	if upstreamID == "" {
+		return requestID
+	}
+	sum := sha256.Sum256([]byte(upstreamID))
+	return string(record.Provider) + "_" + record.GatewayID + "_" + hex.EncodeToString(sum[:])
+}
+
+func recordUsage(ctx *meteringContext, upstreamStatus int, metered MeteredUsage) {
+	if ctx.UsageStore == nil || metered.Usage == nil || TotalTokens(*metered.Usage) <= 0 {
+		return
+	}
+	modelName := metered.Model
+	if ctx.VertexModel != "" {
+		modelName = ctx.VertexModel
+	} else if modelName == "" {
+		modelName = ctx.RequestModel
+	}
+	if modelName == "" {
+		modelName = "unknown"
+	}
+
+	reportedCostUsd := metered.ReportedCostUsd
+	if ctx.VertexPricing != nil {
+		vc, err := ComputeVertexCost(*ctx.VertexPricing, modelName, *metered.Usage, ctx.CacheWriteTTL)
+		if err != nil {
+			ctx.OnMeteringError(err)
+			return
+		}
+		reportedCostUsd = &vc.Total
+	}
+
+	cost, err := EstimateModelBrokerCost(ctx.Record.Provider, modelName, *metered.Usage, ctx.CacheWriteTTL)
+	if err != nil {
+		ctx.OnMeteringError(err)
+		return
+	}
+	if IsUnknownPricingModel(ctx.Record.Provider, cost.PricingModel) && reportedCostUsd == nil {
+		ctx.OnMeteringError(fmt.Errorf("llm-broker used fallback pricing for unknown %s model: %s",
+			providerLabels[ctx.Record.Provider], modelName))
+	}
+
+	var upstreamIDPtr *string
+	if metered.MessageID != "" {
+		u := metered.MessageID
+		upstreamIDPtr = &u
+	}
+	var agentIDPtr *string
+	if ctx.Record.Trace != nil && ctx.Record.Trace.AgentID != nil {
+		agentIDPtr = ctx.Record.Trace.AgentID
+	}
+	usageKind := "model"
+	if ctx.Record.Purpose == model.PurposeEmbeddings {
+		usageKind = "embedding"
+	}
+	tokHash := ctx.Record.TokenHash
+	tokSecret := ctx.Record.SecretName
+	keySrc := ctx.ProviderKey.Source
+	var keySecret *string
+	if ctx.ProviderKey.SecretName != "" {
+		ks := ctx.ProviderKey.SecretName
+		keySecret = &ks
+	}
+
+	input := ModelBrokerUsageRecordInput{
+		EventID:                 usageEventID(ctx.Record, metered.MessageID, ctx.RequestID),
+		RequestID:               ctx.RequestID,
+		UpstreamID:              upstreamIDPtr,
+		Provider:                ctx.Record.Provider,
+		GatewayID:               ctx.Record.GatewayID,
+		OwnerUID:                ctx.Record.OwnerUID,
+		AgentID:                 agentIDPtr,
+		BrokerTokenHash:         &tokHash,
+		BrokerTokenSecretName:   &tokSecret,
+		ProviderKeySource:       &keySrc,
+		ProviderKeySecretName:   keySecret,
+		Degraded:                ctx.Degraded,
+		Model:                   modelName,
+		Usage:                   *metered.Usage,
+		CacheWriteTTL:           ctx.CacheWriteTTL,
+		Method:                  strings.ToUpper(ctx.Method),
+		Path:                    ctx.Pathname,
+		UpstreamStatus:          upstreamStatus,
+		Now:                     ctx.Now(),
+		CountsTowardSpendWindow: ctx.CountsTowardSpendWindow,
+		PriceMultiplier:         ctx.Charge.PriceMultiplier,
+		BalanceDebit:            ctx.Charge.BalanceDebit,
+		FundedBudget:            ctx.FundedBudget,
+		ReportedCostUsd:         reportedCostUsd,
+		UsageKind:               usageKind,
+	}
+
+	recCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := ctx.UsageStore.RecordUsage(recCtx, input); err != nil {
+		ctx.OnMeteringError(err)
+		return
+	}
+
+	recordedCost, err := ResolveRecordedCost(input, ctx.CacheWriteTTL)
+	if err != nil {
+		return
+	}
+	chargeUsd, err := ResolvedChargeUsd(input, recordedCost)
+	if err != nil {
+		return
+	}
+	if ctx.Log != nil {
+		fields := map[string]any{
+			"requestId":               ctx.RequestID,
+			"gatewayId":               ctx.Record.GatewayID,
+			"ownerUid":                ctx.Record.OwnerUID,
+			"provider":                string(ctx.Record.Provider),
+			"keySource":               ctx.ProviderKey.Source,
+			"rail":                    ctx.RailID,
+			"model":                   modelName,
+			"degraded":                ctx.Degraded,
+			"totalTokens":             TotalTokens(*metered.Usage),
+			"costUsd":                 recordedCost.Total,
+			"chargeUsd":               chargeUsd,
+			"balanceDebited":          ctx.Charge.BalanceDebit != nil,
+			"countsTowardSpendWindow": ctx.CountsTowardSpendWindow,
+		}
+		for k, v := range ctx.RailLogFields {
+			fields[k] = v
+		}
+		ctx.Log("llm-broker usage recorded", fields)
+	}
+}
+
+func cloneFields(in map[string]any) map[string]any {
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func nullOrString(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}

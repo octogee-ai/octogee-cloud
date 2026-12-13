@@ -1,0 +1,240 @@
+package auth
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"testing"
+	"time"
+)
+
+func TestIsValidGatewayIDAndTrustedBrokerURL(t *testing.T) {
+	if !IsValidGatewayID("gw-alpha-1") || IsValidGatewayID("-bad") || IsValidGatewayID("bad-") || IsValidGatewayID("") {
+		t.Fatalf("unexpected gateway ID validation")
+	}
+	getenv := func(k string) string {
+		if k == "K8S_NAMESPACE" {
+			return "octogee"
+		}
+		return ""
+	}
+	u, err := TrustedBrokerBaseURL("http://octogee-api.octogee.svc.cluster.local:3001/", getenv)
+	if err != nil || u != "http://octogee-api.octogee.svc.cluster.local:3001" {
+		t.Fatalf("expected trusted cluster URL, got u=%q err=%v", u, err)
+	}
+	if _, err := TrustedBrokerBaseURL("https://evil.example.com", getenv); err == nil {
+		t.Fatalf("expected untrusted URL to be rejected")
+	}
+}
+
+func TestBrokeredUserIdentityProviderAndMiddleware(t *testing.T) {
+	dir := t.TempDir()
+	sidecarTokPath := filepath.Join(dir, "sidecar")
+	saTokPath := filepath.Join(dir, "sa")
+	if err := os.WriteFile(sidecarTokPath, []byte("sidecar-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(saTokPath, []byte("sa-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	calls := 0
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if r.Header.Get(SidecarBrokerTokenHeader) != "sidecar-secret" {
+				t.Fatalf("missing sidecar token header")
+			}
+			if r.Header.Get(GatewayK8sSATokenHeader) != "sa-secret" {
+				t.Fatalf("missing sa token header")
+			}
+			rec := httptest.NewRecorder()
+			if r.Header.Get("Authorization") != "Bearer good-token" {
+				rec.WriteHeader(http.StatusUnauthorized)
+				return rec.Result(), nil
+			}
+			rec.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(rec).Encode(map[string]any{
+				"uid":      "user-123",
+				"authTime": 1700000000,
+				"user":     map[string]any{"username": "alice"},
+			})
+			return rec.Result(), nil
+		}),
+	}
+
+	provider, err := NewBrokeredUserIdentityProvider(BrokeredUserIdentityOptions{
+		BrokerURL: "http://localhost:3001",
+		GatewayID: "gw-1",
+		Client:    client,
+		TokenPath: saTokPath,
+		CredentialHeaders: func() (http.Header, error) {
+			return SidecarBrokerHeaders(sidecarTokPath, nil)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	handler := RequireAuthenticatedUID(provider, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		uid, ok := UIDFromContext(r.Context())
+		if !ok || uid != "user-123" {
+			t.Fatalf("expected user-123 in context, got %q", uid)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/test", nil)
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without header, got %d", rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest("GET", "/test", nil)
+	req.Header.Set("Authorization", "Bearer bad-token")
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for bad token, got %d", rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest("GET", "/test", nil)
+	req.Header.Set("Authorization", "Bearer good-token")
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || calls != 2 {
+		t.Fatalf("expected cached hit without extra broker call, calls=%d", calls)
+	}
+}
+
+func TestGatewayInternalAuthK8sAndGCE(t *testing.T) {
+	env := map[string]string{
+		"GATEWAY_CLASS":                          "isolated",
+		"GATEWAY_PROFILE":                        "isolated",
+		"GATEWAY_ID":                             "gw-1",
+		"K8S_NAMESPACE":                          "octogee",
+		"GATEWAY_COMPUTER_SERVICE_ACCOUNT_EMAIL": "vm-sa@example.iam.gserviceaccount.com",
+		"GATEWAY_COMPUTER_PROJECT_ID":            "example-proj",
+		"GATEWAY_COMPUTER_INSTANCE_ID":           "123456789",
+	}
+	dir := t.TempDir()
+	saTokPath := filepath.Join(dir, "token")
+	if err := os.WriteFile(saTokPath, []byte("projected"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env["OCTOGEE_API_SA_TOKEN_PATH"] = saTokPath
+	getenv := func(k string) string { return env[k] }
+
+	k8sReviewer := NewKubernetesTokenReviewer(K8sReviewerOptions{
+		Getenv:            getenv,
+		ReviewerTokenPath: saTokPath,
+		Transport: func(ctx context.Context, req TokenReviewHTTPRequest) (TokenReviewHTTPResponse, error) {
+			return TokenReviewHTTPResponse{
+				Status: 200,
+				Body: map[string]any{
+					"status": map[string]any{
+						"authenticated": true,
+						"audiences":     []any{TokenReviewAudience},
+						"user":          map[string]any{"username": "system:serviceaccount:octogee:octogee-api"},
+					},
+				},
+			}, nil
+		},
+	})
+
+	vmCfg, err := ParseGatewayVMIdentity(getenv)
+	if err != nil || vmCfg == nil {
+		t.Fatalf("parse vm identity: %v", err)
+	}
+	gceReviewer := NewGceIdentityReviewer(GceIdentityReviewerOptions{
+		Config:    *vmCfg,
+		Audience:  TokenReviewAudience,
+		Namespace: "octogee",
+		Verify: func(ctx context.Context, idToken, audience string) (map[string]any, error) {
+			return map[string]any{
+				"iss":            "https://accounts.google.com",
+				"email":          "vm-sa@example.iam.gserviceaccount.com",
+				"email_verified": true,
+				"google": map[string]any{
+					"compute_engine": map[string]any{
+						"project_id":    "example-proj",
+						"zone":          "us-central1-a",
+						"instance_id":   "123456789",
+						"instance_name": "vm-1",
+					},
+				},
+			}, nil
+		},
+	})
+	dispatch := NewIssuerDispatchingReviewer(k8sReviewer, gceReviewer)
+
+	ok, err := IsValidGatewayInternalAuth(context.Background(), "header.eyJpc3MiOiJrdWJlcm5ldGVzIn0.sig", InternalAuthOptions{
+		Getenv:   getenv,
+		Reviewer: dispatch,
+	})
+	if err != nil || !ok {
+		t.Fatalf("expected k8s token valid, ok=%v err=%v", ok, err)
+	}
+
+	ok, err = IsValidGatewayInternalAuth(context.Background(), "header.eyJpc3MiOiJodHRwczovL2FjY291bnRzLmdvb2dsZS5jb20ifQ.sig", InternalAuthOptions{
+		Getenv:   getenv,
+		Reviewer: dispatch,
+	})
+	if err != nil || !ok {
+		t.Fatalf("expected gce token valid, ok=%v err=%v", ok, err)
+	}
+}
+
+func TestEd25519AgentControlSignatures(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubDER, _ := x509.MarshalPKIXPublicKey(pub)
+	privDER, _ := x509.MarshalPKCS8PrivateKey(priv)
+	pubPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER}))
+	privPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privDER}))
+
+	nowMs := time.Now().UnixMilli()
+	ts := strconv.FormatInt(nowMs, 10)
+	body := []byte(`{"action":"approve"}`)
+	sig, err := SignAgentControlRouterRequest(body, "gw-alpha", ts, privPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !VerifyAgentControlRouterRequest(body, AgentControlRouterProof{
+		GatewayID: "gw-alpha",
+		Timestamp: ts,
+		Signature: sig,
+	}, pubPEM, nowMs) {
+		t.Fatalf("expected valid signature")
+	}
+	if VerifyAgentControlRouterRequest(body, AgentControlRouterProof{
+		GatewayID: "gw-beta",
+		Timestamp: ts,
+		Signature: sig,
+	}, pubPEM, nowMs) {
+		t.Fatalf("expected wrong gatewayId to fail verification")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}

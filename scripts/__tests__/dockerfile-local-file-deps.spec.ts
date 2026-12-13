@@ -14,8 +14,6 @@ const dockerfiles = [...new Set(PLATFORMS.flatMap((platform: string) =>
 
 const CORE_SERVICE_DOCKERFILES = [
   "fleet-controller/Dockerfile",
-  "gateway-edge/Dockerfile",
-  "llm-broker/Dockerfile",
   "platform-api/Dockerfile",
 ] as const;
 
@@ -92,6 +90,7 @@ describe("platform image Dockerfiles (pnpm workspaces)", () => {
     expect(lines).not.toContain("!shared/dist/");
     expect(lines).not.toContain("!core-testing/dist/");
   });
+
 });
 
 const FROM_BUILDER = "FROM node:26 AS builder";

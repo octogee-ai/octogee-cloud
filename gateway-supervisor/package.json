@@ -6,6 +6,7 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
+    "go:check": "cd go && test -z \"$(gofmt -l .)\" && go vet ./... && go test -race -timeout 60s ./...",
     "provision": "tsx entrypoints/provisioner.ts",
     "test": "npx vitest run __tests__",
     "typecheck": "tsc --noEmit"

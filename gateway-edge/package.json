@@ -20,10 +20,10 @@
     "build:watch": "tsc --watch",
     "start": "node dist/gateway-edge/src/main.js",
     "dev": "OCTOGEE_ALLOW_LOCAL_ORIGINS=true tsx watch src/main.ts",
-    "test": "vitest run --exclude 'src/**/__tests__/**/*.emulator.spec.ts'",
+    "test": "(cd go && go test -race -count=1 -timeout 60s ./...) && vitest run --exclude 'src/**/__tests__/**/*.emulator.spec.ts'",
     "test:watch": "vitest --exclude 'src/**/__tests__/**/*.emulator.spec.ts'",
     "test:coverage": "vitest run --coverage",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "(cd go && test -z \"$(gofmt -l .)\" && go vet ./...) && tsc --noEmit",
     "verify:no-alias-leakage": "! grep -rq --include='*.js' '@shared' dist/ || (echo '❌ Found un-rewritten @shared/* alias in compiled JS. Fix: ensure tsc-alias is installed and the build script runs `tsc && tsc-alias -p tsconfig.json` (path alias rewriting must run after emit, or Node will fail at runtime with MODULE_NOT_FOUND).' && exit 1)"
   },
   "engines": {

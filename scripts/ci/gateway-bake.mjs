@@ -1,4 +1,5 @@
-import { NODE_BASE_DOCKERFILE, NODE_BASE_IMAGE, PLATFORM_CONTEXT, findReusable, nodeBaseRef, productContext, publishImage } from "./image-build.mjs";
+import { join } from "node:path";
+import { NODE_BASE_DOCKERFILE, NODE_BASE_IMAGE, PLATFORM_CONTEXT, dockerfileUsesNodeBase, findReusable, nodeBaseRef, productContext, publishImage } from "./image-build.mjs";
 
 const BASE = "octogee-gateway-base";
 const ISOLATED_BASE = "octogee-gateway-builder-base";
@@ -30,8 +31,11 @@ function validateBakeInputs({ repository, sha, base, isolatedBase, nodeBase, bui
   if (unknown.length) throw new Error(`Unknown gateway image: ${unknown.join(", ")}`);
 }
 
-function edgeDefinition(edge, { repository, nodeBase, build }) {
+function edgeDefinition(edge, { repository, nodeBase, build }, cwd = process.cwd()) {
   if (edge.dockerfile !== PLATFORM_EDGE.dockerfile || (edge.context ?? PLATFORM_CONTEXT) !== PLATFORM_CONTEXT) {
+    return edge;
+  }
+  if (!dockerfileUsesNodeBase(join(cwd, edge.dockerfile))) {
     return edge;
   }
   const source = nodeBase && !build.nodeBase ? `docker-image://${nodeBaseRef(repository, nodeBase)}` : `target:${NODE_BASE_IMAGE}`;
@@ -69,7 +73,7 @@ export function gatewayBakePlan({ repository, sha, base, isolatedBase, nodeBase 
     [NODE_BASE_IMAGE]: Boolean(nodeBase && build.nodeBase) && {
       ...common, ...cached(NODE_BASE_IMAGE), dockerfile: NODE_BASE_DOCKERFILE, tags: [nodeBaseRef(repository, nodeBase)],
     },
-    "gateway-edge": build.images.includes("gateway-edge") && image("gateway-edge", edgeDefinition(edge, { repository, nodeBase, build })),
+    "gateway-edge": build.images.includes("gateway-edge") && image("gateway-edge", edgeDefinition(edge, { repository, nodeBase, build }, cwd)),
     "octogee-gateway": build.images.includes("octogee-gateway") && image("octogee-gateway", {
       dockerfile: "gateway/Dockerfile", contexts: { [BASE]: from(BASE), ...systemContext, ...product }, args: runtimeArgs,
     }),
@@ -101,6 +105,11 @@ function gatewaySummaryRows({ base, isolatedBase, short, build, found, seconds }
   ];
 }
 
+function edgeNeedsNodeBase(edge, nodeBase, images, root) {
+  const edgeCfg = edge ?? PLATFORM_EDGE;
+  return Boolean(nodeBase && images.includes("gateway-edge") && dockerfileUsesNodeBase(join(root, edgeCfg.dockerfile)));
+}
+
 export async function buildGatewayImages(
   { repository, sha, base, isolatedBase, nodeBase = "", toolchain, edge, force = false, root = process.cwd() },
   { exists, script, bake, prepareBase, now = Date.now },
@@ -118,7 +127,7 @@ export async function buildGatewayImages(
     found[image] = await findReusable(image, { repository, sha, base: salt, force }, { exists, script });
     if (!found[image].result) build.images.push(image);
   }
-  if (nodeBase && build.images.includes("gateway-edge")) {
+  if (edgeNeedsNodeBase(edge, nodeBase, build.images, root)) {
     build.nodeBase = !(await exists(nodeBaseRef(repository, nodeBase)));
   }
   const plan = gatewayBakePlan({ repository, sha, base, isolatedBase, nodeBase, toolchain, build, edge }, root);

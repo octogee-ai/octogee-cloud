@@ -15,23 +15,28 @@ const repoRoot = dirname(realpathSync(resolve(import.meta.dirname, "../../docker
 
 const SERVICE_DOCKERFILES = [
   "fleet-controller/Dockerfile",
-  "gateway-edge/Dockerfile",
-  "llm-broker/Dockerfile",
   "platform-api/Dockerfile",
 ] as const;
 
 const SERVICE_IMAGES = [
   "glm-controller",
-  "gateway-edge",
-  "llm-broker",
   "octogee-api",
 ] as const;
 
 const GO_SERVICE_IMAGES = [
+  "llm-broker",
   "gateway-router",
   "mattermost-callback-router",
   "npm-cache-proxy",
   "provisioning-service",
+] as const;
+
+const GO_DEBIAN_SERVICE_DOCKERFILES = [
+  "gateway-edge/Dockerfile",
+] as const;
+
+const GO_DEBIAN_SERVICE_IMAGES = [
+  "gateway-edge",
 ] as const;
 
 const SKIP_DIRS = new Set([".git", "node_modules", "dist", "coverage", "vendor"]);
@@ -149,7 +154,7 @@ describe("centralized octogee-node-base Dockerfile", () => {
         [NODE_BASE_IMAGE]: `target:${NODE_BASE_IMAGE}`,
       });
     }
-    for (const image of GO_SERVICE_IMAGES) {
+    for (const image of [...GO_SERVICE_IMAGES, ...GO_DEBIAN_SERVICE_IMAGES]) {
       expect(plan.target[image].contexts).toBeUndefined();
     }
 
@@ -167,11 +172,30 @@ describe("centralized octogee-node-base Dockerfile", () => {
     const source = read(`${image}/Dockerfile`);
     expect(source).toMatch(/^FROM golang:1\.27\.4-alpine@sha256:[a-f0-9]{64}\s+AS\s+builder$/m);
     expect(source).toContain("CGO_ENABLED=0");
+    expect(source).toContain("go build");
     expect(source).toMatch(/^FROM gcr\.io\/distroless\/static-debian12:nonroot@sha256:[a-f0-9]{64}$/m);
     expect(source).toMatch(/^USER 1000:1000$/m);
     expect(source).not.toContain("pnpm");
     expect(source).not.toContain("node_modules");
     expect(source).not.toContain("NODE_BASE_IMAGE");
+    expect(source).not.toMatch(/^FROM node:/im);
+  });
+
+  it.each(GO_DEBIAN_SERVICE_DOCKERFILES)("%s builds a static Go binary on a digest-pinned Debian slim runtime without Node", (file) => {
+    const source = read(file);
+    expect(source).toMatch(/^FROM golang:1\.27\.4-alpine@sha256:[a-f0-9]{64} AS go-builder$/m);
+    expect(source).toContain("CGO_ENABLED=0");
+    expect(source).toContain("go build");
+    expect(source).toMatch(/^FROM debian:bookworm-slim@sha256:[a-f0-9]{64}$/m);
+    expect(source).toContain("git");
+    expect(source).toContain("openssh-client");
+    expect(source).toContain("curl");
+    expect(source).toContain("ca-certificates");
+    expect(source).toContain("tini");
+    expect(source).toContain("USER 1000:1000");
+    expect(source).not.toContain("NODE_BASE_IMAGE");
+    expect(source).not.toContain("pnpm install");
+    expect(source).not.toContain("node_modules");
     expect(source).not.toMatch(/^FROM node:/im);
   });
 });

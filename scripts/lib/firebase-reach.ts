@@ -7,7 +7,6 @@ export const FIREBASE_REACH_ENTRYPOINTS = [
   "fleet-controller/src/main.ts",
   "llm-broker/src/main.ts",
   "platform-api/src/main.ts",
-  "vm-gateway-agent/src/main.ts",
 ];
 
 const STATEMENT_SPECIFIER_RE = /\bfrom\s*["']([^"']+)["']/gu;
