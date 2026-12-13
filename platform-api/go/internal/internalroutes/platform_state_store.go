@@ -85,10 +85,10 @@ type PlatformStateAPIStore interface {
 type PlatformStateExternalDeps interface {
 	AddGiteaCollaborator(ctx context.Context, org, repo, username, permission string) error
 	RemoveGiteaCollaborator(ctx context.Context, org, repo, username string) error
-	PublishGithubExport(ctx context.Context, workspaceSlug, projectSlug string, body map[string]any) (map[string]any, error)
 }
 
 type PlatformStateAPIDeps struct {
+	Publisher      hosts.GitCheckpointPublisher
 	ReadFreshToken func(context.Context, string, string) (string, string, error)
 	Github         *projects.GithubClient
 	ProjectCreator http.Handler

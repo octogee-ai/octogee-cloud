@@ -519,21 +519,7 @@ func registerPlatformWorkspaceAndProjectRoutes(mux *http.ServeMux, deps Platform
 	registerProjectReads(mux, deps)
 	registerProjectIssues(mux, deps)
 	mux.HandleFunc("POST /workspaces/{slug}/projects/{pid}/github-export", func(w http.ResponseWriter, r *http.Request) {
-		if deps.External == nil {
-			server.WriteError(w, http.StatusServiceUnavailable, "project_repo_unavailable")
-			return
-		}
-		body, err := server.ReadJSONMap(r)
-		if err != nil {
-			server.WriteError(w, http.StatusBadRequest, "invalid_request")
-			return
-		}
-		res, err := deps.External.PublishGithubExport(r.Context(), r.PathValue("slug"), r.PathValue("pid"), body)
-		if err != nil {
-			server.WriteError(w, http.StatusBadGateway, "github_export_failed")
-			return
-		}
-		server.WriteJSON(w, http.StatusOK, res)
+		publishGithubExport(w, r, deps)
 	})
 }
 

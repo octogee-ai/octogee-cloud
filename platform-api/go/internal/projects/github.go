@@ -102,7 +102,7 @@ func (c *GithubClient) doJSON(ctx context.Context, targetURL, token, etag string
 }
 
 func (c *GithubClient) ProjectRequest(ctx context.Context, owner, repo, token, method, suffix string, body any) (any, int, error) {
-	if !ghOwnerRe.MatchString(owner) || !ghRepoRe.MatchString(repo) || repo == "." || repo == ".." || !strings.HasPrefix(suffix, "/") {
+	if !ghOwnerRe.MatchString(owner) || !ghRepoRe.MatchString(repo) || repo == "." || repo == ".." || suffix != "" && !strings.HasPrefix(suffix, "/") {
 		return nil, 0, errors.New("invalid project request")
 	}
 	target := c.base() + "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(repo) + suffix
