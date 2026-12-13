@@ -806,6 +806,19 @@ func main() {
 		}
 	}()
 
+	// Older workspaces may have no /ui command or a stale callback. New
+	// workspace commands are created by the provisioning service.
+	if chatHost != nil && mmAdminToken != "" {
+		go func() {
+			summary, err := convergeControlUICommands(ctx, os.Getenv("K8S_NAMESPACE"), chatHost, store.Workspaces.FindByMattermostTeamID)
+			if err != nil {
+				logger.Warn("Mattermost /ui command reconciliation did not finish")
+				return
+			}
+			logger.Info("Mattermost /ui command reconciliation finished", summary)
+		}()
+	}
+
 	<-ctx.Done()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
