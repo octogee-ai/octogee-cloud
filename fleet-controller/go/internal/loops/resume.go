@@ -25,6 +25,9 @@ func ClassifyOrphanedOperation(op platformstate.OperationRecord, controllerStart
 	if op.Status != "running" {
 		return OrphanActionSkipStr
 	}
+	if op.Kind == "migrate-user" && op.Output["sharedMoveVersion"] == "1" && op.SchedulerHandoff != nil {
+		return OrphanActionSkipStr
+	}
 	if OperationNeedsDurableRestartResume(op) {
 		return OrphanActionResumeStr
 	}

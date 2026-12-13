@@ -38,8 +38,9 @@ func (c *SurgeRuntimeClient) ReadPodHealth(ctx context.Context, pod SurgePod, ga
 		return json.NewDecoder(io.LimitReader(resp.Body, 128<<10)).Decode(dst)
 	}
 	var health struct {
-		Status    string
-		Customers []string
+		RsyncAttemptFencing bool
+		Status              string
+		Customers           []string
 	}
 	if err := get("/health", &health); err != nil {
 		return nil, err
@@ -75,7 +76,7 @@ func (c *SurgeRuntimeClient) ReadPodHealth(ctx context.Context, pod SurgePod, ga
 	if status != 200 || state == nil || state.Version == "" || json.Unmarshal(body, &raw) != nil || raw.GatewayID != "" && raw.GatewayID != gatewayID || len(raw.Customers) != len(state.Users) || len(raw.MigratingIn) != len(state.MigratingIn) {
 		return nil, errors.New("pod roster unavailable")
 	}
-	result := &SurgePodHealth{Status: "booting", Version: state.Version, FleetSignatureCapability: "gateway-scoped", HandoffReleased: *ready.HandoffReleased, PrelaunchState: ready.PrelaunchState, MountedCustomers: state.Users, MigratingIn: state.MigratingIn}
+	result := &SurgePodHealth{AttemptFencing: health.RsyncAttemptFencing, Status: "booting", Version: state.Version, FleetSignatureCapability: "gateway-scoped", HandoffReleased: *ready.HandoffReleased, PrelaunchState: ready.PrelaunchState, MountedCustomers: state.Users, MigratingIn: state.MigratingIn}
 	if *ready.OpenclawUp {
 		result.Status = "ready"
 	}

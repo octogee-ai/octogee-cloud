@@ -19,6 +19,7 @@ type TransferWorker struct {
 	RestartCount  int
 	Now           func() time.Time
 	Check         func(context.Context, HandoffRequest) error
+	Recover       func(context.Context, platformstate.MigrationTransferTask, surge.SurgePod) error
 	PrepareStores func(context.Context, HandoffRequest, func(context.Context) error) ([]SourceAnchor, error)
 }
 
@@ -54,7 +55,24 @@ func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, targ
 		Mode: mode, SourceGatewayID: in.From, TargetGatewayID: in.To, Status: "running", Attempt: claim.Attempt, AttemptID: claim.AttemptID, LeaseOwner: &workerID, LeasePod: &w.Pod, LeaseRestartCount: &w.RestartCount, LeaseExpiresAt: &expires,
 		CreatedAt: start.UnixMilli(), UpdatedAt: start.UnixMilli(), StartedAt: start.UnixMilli(),
 	}
-	err := w.DB.Transaction(ctx, platformstate.TransactionOptions{Label: "migration-transfer.claim"}, func(tx *platformstate.Store) error {
+	prior, err := w.DB.MigrationTasks.Get(ctx, task.ID)
+	if err != nil {
+		return err
+	}
+	revision := ""
+	if prior != nil {
+		if w.Recover == nil || prior.Kind != task.Kind || prior.ID != task.ID || prior.Status != "running" && prior.Status != "failed" || prior.Attempt < 1 || prior.AttemptID == "" || prior.Slug != in.Slug || prior.MigrationID != in.MigrationID || prior.Mode != mode || prior.SourceGatewayID != in.From || prior.TargetGatewayID != in.To || prior.StartedAt < in.ClaimStartedAt || prior.Revision == "" {
+			return errors.New("prior transfer cannot be reclaimed")
+		}
+		if err := w.Recover(ctx, *prior, target); err != nil {
+			return err
+		}
+		revision = prior.Revision
+		task.CreatedAt = prior.CreatedAt
+		task.Attempt = prior.Attempt + 1
+		claim.Attempt = task.Attempt
+	}
+	err = w.DB.Transaction(ctx, platformstate.TransactionOptions{Label: "migration-transfer.claim"}, func(tx *platformstate.Store) error {
 		op, err := tx.Journal.GetOperation(ctx, in.OperationID)
 		if err != nil {
 			return err
@@ -66,7 +84,7 @@ func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, targ
 		if err != nil {
 			return err
 		}
-		if existing != nil {
+		if existing == nil && prior != nil || existing != nil && (prior == nil || existing.Revision != revision) {
 			return errors.New("prior transfer requires recovery")
 		}
 		if mode != "keys" {
@@ -82,7 +100,7 @@ func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, targ
 				return errors.New("previous transfer not synchronized")
 			}
 		}
-		return tx.MigrationTasks.Claim(ctx, task, "", true)
+		return tx.MigrationTasks.Claim(ctx, task, revision, prior == nil)
 	})
 	if err != nil {
 		return err
@@ -99,6 +117,15 @@ func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, targ
 			return errors.New("transfer lease lost")
 		}
 		return ctx.Err()
+	}
+	if prior != nil {
+		if err := check(ctx); err != nil {
+			return err
+		}
+		if err := w.Recover(ctx, *prior, target); err != nil {
+			failure := "target import scope changed"
+			return errors.Join(err, w.DB.MigrationTasks.Finish(ctx, task.ID, claim, w.Now().UnixMilli(), &failure))
+		}
 	}
 	request := surge.SurgeUserTransferReq{GatewayID: in.To, Slug: in.Slug, MigrationID: in.MigrationID, SourcePod: source, TargetPod: target}
 	attempt := surge.TransferAttempt{SourceGatewayID: in.From, Claim: claim, PrepareStores: func(ctx context.Context) error {

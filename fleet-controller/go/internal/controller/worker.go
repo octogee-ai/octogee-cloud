@@ -137,6 +137,10 @@ func selectOperations(ops []platformstate.OperationRecord, now int64) []platform
 		}
 		switch op.Kind {
 		case "add-gateway", "rollout":
+		case "migrate-user":
+			if !strings.HasPrefix(textField(op.Input, "fromGatewayId"), "shared-") || !strings.HasPrefix(textField(op.Input, "toGatewayId"), "shared-") || op.Status == "running" && op.Output["sharedMoveVersion"] != "1" {
+				continue
+			}
 		case "gateway-vm":
 			if op.Input["action"] != "start" && op.Input["action"] != "stop" {
 				continue
@@ -144,7 +148,7 @@ func selectOperations(ops []platformstate.OperationRecord, now int64) []platform
 		default:
 			continue
 		}
-		if textField(op.Input, "gatewayId") == "" {
+		if op.Kind != "migrate-user" && textField(op.Input, "gatewayId") == "" {
 			continue
 		}
 		for _, k := range keys {
@@ -183,6 +187,9 @@ func (d *deploymentReconciler) operationTick(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 func (d *deploymentReconciler) advanceOperation(ctx context.Context, op platformstate.OperationRecord) error {
+	if op.Kind == "migrate-user" {
+		return d.sharedMove(ctx, op)
+	}
 	id := textField(op.Input, "gatewayId")
 	if op.GatewayID != nil && *op.GatewayID != id {
 		return errors.New("conflicting operation gateway IDs")

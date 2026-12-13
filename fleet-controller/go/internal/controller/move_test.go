@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 	"net/http"
@@ -32,7 +34,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 	raw, err := x509.MarshalPKCS8PrivateKey(key)
 	check(err)
 	priv := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: raw}))
-	for i, which := range []string{"wrong-job", "preflight", "interrupted", "restore", "ok"} {
+	for i, which := range []string{"wrong-job", "preflight", "interrupted", "reclaim", "restore", "ok"} {
 		slug := "move-" + which
 		uid := "user-" + slug
 		from, to := "shared-a", "shared-b"
@@ -66,6 +68,13 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 				rsp["certificatePem"] = "fixture"
 				rsp["port"] = 4321
 				action += "-" + body["mode"].(string)
+				if which == "reclaim" && action == "prepare-rsync-import-final" {
+					if sends[action] == 0 {
+						rsp["migrationId"] = "expired"
+					} else if body["transferAttempt"] != float64(2) {
+						t.Fatal("reused prior attempt")
+					}
+				}
 			case "verify":
 				rsp["ready"] = true
 			case "unmount":
@@ -110,7 +119,12 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			return rec.Result(), nil
 		})}
 		sm := migration.SharedMove{
-			Worker: migration.TransferWorker{DB: db, Client: client, Now: time.Now, Pod: platformstate.MigrationTransferLeasePod{Name: "fleet", UID: "pod-fleet"}, PrepareStores: func(ctx context.Context, in migration.HandoffRequest, verify func(context.Context) error) ([]migration.SourceAnchor, error) {
+			Worker: migration.TransferWorker{DB: db, Recover: func(_ context.Context, task platformstate.MigrationTransferTask, _ surge.SurgePod) error {
+				if which != "reclaim" || task.Status != "failed" || task.Attempt != 1 {
+					return errors.New("unverified attempt")
+				}
+				return nil
+			}, Client: client, Now: time.Now, Pod: platformstate.MigrationTransferLeasePod{Name: "fleet", UID: "pod-fleet"}, PrepareStores: func(ctx context.Context, in migration.HandoffRequest, verify func(context.Context) error) ([]migration.SourceAnchor, error) {
 				return in.Anchors, verify(ctx)
 			}},
 			Source: surge.SurgePod{UID: "src", PodIP: "10.0.0.1"}, Target: surge.SurgePod{UID: "dst", PodIP: "10.0.0.2"},
@@ -139,6 +153,9 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			if err == nil || op.Status != "running" {
 				t.Fatalf("%s expected resumable interruption, got %v %+v", which, err, op)
 			}
+			if loops.ClassifyOrphanedOperation(op, time.Now().Add(time.Minute).UnixMilli()) != "skip" || !loops.OperationNeedsDurableRestartResume(op) {
+				t.Fatal("interruption breaks move custody")
+			}
 			if which == "interrupted" {
 				changed := sm
 				changed.Target.UID = "unexpected"
@@ -154,12 +171,16 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 		if err := sm.Run(ctx, first); err == nil {
 			t.Fatal("replayed stale claim")
 		}
+		attempts := 1
+		if which == "reclaim" {
+			attempts = 2
+		}
 		rollback := which == "wrong-job" || which == "preflight"
 		if rollback {
 			if op.Status != "failed" || op.RolledBack == nil || !*op.RolledBack || op.CutoverCommittedAt != nil || sends["resume"] != 1 || sends["unmount-"+to] != 1 || sends["prepare-rsync-import-final"] != 0 || which == "wrong-job" && sends["remove"] != 0 {
 				t.Fatalf("%s rollback failed: %v %+v", which, sends, op)
 			}
-		} else if op.Status != "succeeded" || op.CutoverCommittedAt == nil || sends["verify"] != 1 || sends["unmount-"+from] != 1 || sends["resume"] != 0 || sends["prepare-rsync-import-final"] != 1 {
+		} else if op.Status != "succeeded" || op.CutoverCommittedAt == nil || sends["verify"] != 1 || sends["unmount-"+from] != 1 || sends["resume"] != 0 || sends["prepare-rsync-import-final"] != attempts {
 			t.Fatalf("%s cutover failed: %v %+v", which, sends, op)
 		}
 		u, err := db.Users.Get(ctx, uid)
@@ -175,6 +196,43 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 		check(err)
 		if which != "wrong-job" && (tr == nil || tr.RestoredTo != owner) {
 			t.Fatal("missing recovery receipt")
+		}
+	}
+}
+
+type controllerPodObservation struct {
+	mockKubeTransport
+	status  int
+	uid     string
+	restart int
+}
+
+func (p *controllerPodObservation) Request(ctx context.Context, req kube.HTTPRequest) (*kube.HTTPResponse, error) {
+	if req.Path != "/api/v1/namespaces/ns/pods/fleet" || req.Method != "GET" {
+		return nil, errors.New("wrong pod observation")
+	}
+	body := fmt.Sprintf(`{"metadata":{"name":"fleet","uid":%q},"status":{"phase":"Running","containerStatuses":[{"name":"glm-controller","restartCount":%d,"state":{"running":{}}}]}}`, p.uid, p.restart)
+	return &kube.HTTPResponse{Status: p.status, Body: []byte(body)}, nil
+}
+func TestTransferReclaimProof(t *testing.T) {
+	ctx := t.Context()
+	pod := &controllerPodObservation{status: 200, uid: "live", restart: 1}
+	d := deploymentReconciler{namespace: "ns", env: map[string]string{"POD_NAME": "fleet", "POD_UID": "live"}, surge: &surge.SurgeRuntimeClient{PrivateKey: "fixture"}, k8s: kube.NewClient("ns", pod)}
+	w, err := d.migrationWorker(ctx)
+	if err != nil || w.RestartCount != 1 || w.Pod.Name != "fleet" {
+		t.Fatalf("observation: %+v %v", w, err)
+	}
+	task := platformstate.MigrationTransferTask{LeasePod: &w.Pod, LeaseRestartCount: &w.RestartCount}
+	for _, tc := range []struct {
+		status  int
+		uid     string
+		restart int
+		gone    bool
+	}{{200, "live", 1, false}, {200, "live", 0, false}, {200, "live", 2, true}, {200, "new", 0, true}, {404, "", 0, true}, {403, "", 0, false}} {
+		pod.status, pod.uid, pod.restart = tc.status, tc.uid, tc.restart
+		gone, err := d.priorControllerGone(ctx, task)
+		if gone != tc.gone || err != nil && tc.status != 403 {
+			t.Fatalf("%+v: %v %v", tc, gone, err)
 		}
 	}
 }

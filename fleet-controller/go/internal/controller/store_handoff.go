@@ -48,6 +48,9 @@ func (d *deploymentReconciler) resolveHandoff(ctx context.Context, in migration.
 }
 
 func (d *deploymentReconciler) prepareStores(ctx context.Context, in migration.HandoffRequest, checkClaim func(context.Context) error) ([]migration.SourceAnchor, error) {
+	return d.runStoreHandoff(ctx, in, checkClaim, false)
+}
+func (d *deploymentReconciler) runStoreHandoff(ctx context.Context, in migration.HandoffRequest, checkClaim func(context.Context) error, dry bool) ([]migration.SourceAnchor, error) {
 	if checkClaim == nil {
 		return nil, errors.New("transfer lease missing")
 	}
@@ -69,8 +72,9 @@ func (d *deploymentReconciler) prepareStores(ctx context.Context, in migration.H
 		return nil, errors.New("store administration unavailable")
 	}
 	defer conn.Close(ctx)
+	rollback := errors.New("handoff preflight rollback")
 	err = pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
-		return h.Transfer(ctx, tx, catalog, func() error {
+		err := h.Transfer(ctx, tx, catalog, func() error {
 			if err := checkClaim(ctx); err != nil {
 				return err
 			}
@@ -83,7 +87,14 @@ func (d *deploymentReconciler) prepareStores(ctx context.Context, in migration.H
 			}
 			return nil
 		})
+		if err == nil && dry {
+			return rollback
+		}
+		return err
 	})
+	if dry && errors.Is(err, rollback) {
+		return h.Anchors, nil
+	}
 	if err != nil {
 		return nil, err
 	}

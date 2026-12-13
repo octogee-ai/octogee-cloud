@@ -49,10 +49,12 @@ func observeSurgePods(id string, pods []kube.K8sObject) ([]surge.SurgePod, error
 			state, _ := c["state"].(map[string]any)
 			switch c["name"] {
 			case "gateway":
+				pod.GatewayContainerID = textField(c, "containerID")
 				pod.GatewayContainerRunning = state["running"] != nil
 				pod.ObservedGatewayImage = textField(c, "imageID")
 			case "gateway-edge":
 				if state["running"] != nil {
+					pod.EdgeContainerID = textField(c, "containerID")
 					pod.ObservedEdgeImage = textField(c, "imageID")
 				}
 			}

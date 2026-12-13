@@ -161,10 +161,7 @@ func (m *moveSession) transfer(ctx context.Context, mode string) error {
 	if err != nil {
 		return err
 	}
-	if task != nil {
-		if !completedTask(task, in, mode) {
-			return errors.New("prior transfer requires recovery")
-		}
+	if completedTask(task, in, mode) {
 		return nil
 	}
 	w.Check = func(ctx context.Context, _ HandoffRequest) error { return m.check(ctx) }
@@ -184,10 +181,14 @@ func (m *moveSession) do(ctx context.Context) error {
 	case "":
 		next = keysStep
 	case keysStep:
-		err = m.transfer(ctx, "keys")
+		if err = m.transfer(ctx, "keys"); err != nil {
+			return m.failedTransfer(ctx, "keys", err)
+		}
 		next = preStep
 	case preStep:
-		err = m.transfer(ctx, "pre")
+		if err = m.transfer(ctx, "pre"); err != nil {
+			return m.failedTransfer(ctx, "pre", err)
+		}
 		next = drainStep
 	case drainStep:
 		err = client.Drain(ctx, src, true)
@@ -327,4 +328,12 @@ func (sm SharedMove) Run(ctx context.Context, op platformstate.OperationRecord) 
 		op = *current
 	}
 	return errors.New("migration step limit reached")
+}
+
+func (m *moveSession) failedTransfer(ctx context.Context, mode string, cause error) error {
+	task, err := m.Worker.DB.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(m.Request.MigrationID, mode))
+	if err != nil || task == nil || task.Status != "failed" || task.StartedAt < m.Request.ClaimStartedAt || task.Slug != m.Request.Slug || task.SourceGatewayID != m.Request.From || task.TargetGatewayID != m.Request.To {
+		return errors.Join(err, cause)
+	}
+	return errors.Join(cause, m.advance(ctx, revertStep, nil))
 }

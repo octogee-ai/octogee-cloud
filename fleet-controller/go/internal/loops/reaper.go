@@ -24,7 +24,7 @@ func OperationNeedsDurableRestartResume(op platformstate.OperationRecord) bool {
 	if op.Status != "running" {
 		return false
 	}
-	if op.Kind == "migrate-user" && op.UserMigrationV2 != nil {
+	if op.Kind == "migrate-user" && (op.UserMigrationV2 != nil || op.Output["sharedMoveVersion"] == "1" && op.SchedulerHandoff != nil) {
 		return true
 	}
 	if op.SourceTransferExecution != nil {

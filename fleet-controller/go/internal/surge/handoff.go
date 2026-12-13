@@ -9,6 +9,8 @@ import (
 )
 
 type SurgePod struct {
+	GatewayContainerID      string `json:"gatewayContainerId,omitempty"`
+	EdgeContainerID         string `json:"edgeContainerId,omitempty"`
 	EdgeImage               string `json:"edgeImage"`
 	ObservedEdgeImage       string `json:"observedEdgeImage"`
 	GatewayContainerRunning bool   `json:"gatewayContainerRunning"`
@@ -28,6 +30,7 @@ type SurgePodSnapshot struct {
 }
 
 type SurgePodHealth struct {
+	AttemptFencing           bool     `json:"rsyncAttemptFencing,omitempty"`
 	Status                   string   `json:"status"`
 	Version                  string   `json:"version"`
 	FleetSignatureCapability string   `json:"fleetSignatureCapability"`
