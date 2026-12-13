@@ -119,6 +119,10 @@ func exerciseActivityAccess(t *testing.T, db *platformstate.Store) {
 				w.WriteHeader(400)
 				return
 			}
+			if b["message"] == "/model platform-openai/gpt-6-luna" {
+				v = obj{"id": thread, "channel_id": ch, "user_id": caller, "create_at": 100}
+				break
+			}
 			posts.Add(1)
 			if b["root_id"] == "" {
 				v = obj{"id": thread, "channel_id": ch, "root_id": "", "user_id": agent}
@@ -129,6 +133,8 @@ func exerciseActivityAccess(t *testing.T, db *platformstate.Store) {
 				return
 			}
 			w.WriteHeader(201)
+		case "posts/" + thread + "/thread":
+			v = obj{"posts": obj{post: obj{"id": post, "root_id": thread, "user_id": agent, "channel_id": ch, "create_at": 110, "message": "Model set to platform-openai/gpt-6-luna"}}}
 		case "posts/" + thread:
 			v = obj{"id": thread, "channel_id": ch, "delete_at": 0, "root_id": ""}
 		case "posts/" + post:
@@ -242,4 +248,50 @@ func exerciseActivityAccess(t *testing.T, db *platformstate.Store) {
 	if posts.Load() != 2 {
 		t.Fatal("duplicate post")
 	}
+	role := "house_only"
+	deps.ReadModelAccess = func(context.Context, string) (string, error) { return role, nil }
+	syncs := 0
+	h = brokers.ModelPicker{Runtime: deps, TriggerCredentialSync: func(_ context.Context, uid string) error {
+		if uid != "u1" {
+			t.Fatal("wrong owner")
+		}
+		syncs++
+		return nil
+	}, VerifyToken: func(context.Context, string) (middleware.AuthUser, error) { return middleware.AuthUser{UID: "u1"}, nil }}.Handler()
+	picker := func(method, path string, b obj, code int, needle string) {
+		t.Helper()
+		data, err := json.Marshal(b)
+		must(err)
+		req := httptest.NewRequest(method, path, bytes.NewReader(data))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer fixture")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != code || !strings.Contains(rec.Body.String(), needle) {
+			t.Fatalf("%s %s: %d %s", method, path, rec.Code, rec.Body.String()[:min(180, rec.Body.Len())])
+		}
+	}
+	base := "/api/agent-models"
+	selection := obj{"primary": "platform-openai/gpt-6-luna", "fallbacks": []string{"anthropic/claude-opus-5"}}
+	picker("GET", base, nil, 200, "lockedModel")
+	picker("PUT", base+"/"+agentID, selection, 402, "locked")
+	role = "catalog"
+	picker("PUT", base+"/octogee-bob-coach", selection, 403, "yours")
+	picker("PUT", base+"/"+agentID, obj{"primary": "unknown/model"}, 400, "catalog")
+	picker("PUT", base+"/"+agentID, selection, 200, "claude-opus-5")
+	picker("GET", "/api/channel-session-models/"+ch, nil, 200, "claude-opus-5")
+	picker("POST", "/api/channel-session-models/"+ch, obj{"operation": "setSessionModel", "agentId": agentID, "modelRef": "platform-openai/gpt-6-luna"}, 200, `"outcome":"applied"`)
+	picker("DELETE", base+"/"+agentID, nil, 200, agentID)
+	if syncs != 2 {
+		t.Fatalf("unexpected sync count %d", syncs)
+	}
+	byok := &brokers.PlatformStateByokStore{Store: db}
+	h = brokers.NewByokBrokerHandler(brokers.ByokBrokerDeps{Store: byok})
+	call("/byosub-flow", obj{"flowId": "flow-test", "agentId": agentID, "provider": "anthropic"}, 200, "ok")
+	flow, err := byok.GetSubscriptionFlow(ctx, "flow-test")
+	must(err)
+	if flow == nil || flow.GatewayID != "gw1" || flow.UID != "u1" || flow.ModelCredentialProvider == nil || *flow.ModelCredentialProvider != "claude-cli" || flow.ExpireAt-flow.CreatedAt != time.Hour.Milliseconds() {
+		t.Fatal("wrong flow binding")
+	}
+
 }

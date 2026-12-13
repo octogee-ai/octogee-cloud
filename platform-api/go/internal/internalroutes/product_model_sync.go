@@ -217,3 +217,21 @@ func (d PlatformStateAPIDeps) postModelSync(parent context.Context, uid, id stri
 	}
 	return nil
 }
+
+func (d PlatformStateAPIDeps) TriggerCredentialSync(ctx context.Context, uid string) error {
+	user, err := d.Store.GetUser(ctx, uid)
+	if err != nil || user == nil || user.Gateway == nil || !validGatewayID(user.Gateway.GatewayID) {
+		return err
+	}
+	id := user.Gateway.GatewayID
+	body, err := d.modelSyncPayload(ctx, user, nil)
+	if err != nil {
+		return err
+	}
+	go func() {
+		if err := d.postModelSync(context.WithoutCancel(ctx), uid, id, body); err != nil {
+			slog.Warn("model credential sync failed", "gatewayId", id)
+		}
+	}()
+	return nil
+}

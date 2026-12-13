@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
 	"github.com/octogee-ai/octogee-cloud/core/go/usageledger"
@@ -18,7 +19,7 @@ import (
 
 var (
 	safeFlowIDRe            = regexp.MustCompile(`^[A-Za-z0-9_-]{8,128}$`)
-	byosubProviders         = map[string]string{"openai-codex": "openai", "claude-max": "anthropic", "gemini-cli": "google", "openai": "openai", "anthropic": "anthropic", "google": "google"}
+	byosubProviders         = map[string]string{"openai-codex": "openai", "claude-max": "anthropic", "claude-cli": "anthropic", "google-plan": "google", "gemini-cli": "google", "openai": "openai", "anthropic": "anthropic", "google": "google"}
 	supportedModelProviders = map[string]bool{"openai": true, "anthropic": true, "google": true}
 )
 
@@ -520,7 +521,8 @@ func NewByokBrokerHandler(deps ByokBrokerDeps) http.Handler {
 			server.WriteError(w, http.StatusBadRequest, "valid flowId required")
 			return
 		}
-		modelCredProv, ok := byosubProviders[provider]
+		provider, ok = byosubProviders[provider]
+		modelCredProv := map[string]string{"openai": "openai-codex", "anthropic": "claude-cli", "google": "google-plan"}[provider]
 		if !ok {
 			server.WriteError(w, http.StatusBadRequest, "unsupported subscription provider")
 			return
@@ -539,7 +541,7 @@ func NewByokBrokerHandler(deps ByokBrokerDeps) http.Handler {
 			Provider:                provider,
 			ModelCredentialProvider: &modelCredProv,
 			CreatedAt:               nowMs,
-			ExpireAt:                nowMs + 15*60*1000,
+			ExpireAt:                nowMs + time.Hour.Milliseconds(),
 		}); err != nil {
 			server.WriteError(w, http.StatusServiceUnavailable, "flow_create_failed")
 			return
@@ -617,18 +619,17 @@ func (p *PlatformStateByokStore) GetUserSecret(ctx context.Context, uid, secretI
 }
 
 func (p *PlatformStateByokStore) CreateSubscriptionFlow(ctx context.Context, flow SubscriptionFlow) error {
-	raw, _ := json.Marshal(flow)
-	var m map[string]any
-	_ = json.Unmarshal(raw, &m)
-	return p.Store.Config.PutPlatformConfig(ctx, "byosub-flow:"+flow.FlowID, m, "byok-broker", flow.CreatedAt)
+	table := pgx.Identifier{p.Store.Schema(), "subscription_flows"}.Sanitize()
+	_, err := p.Store.Pool().Exec(ctx, `INSERT INTO `+table+`(flow_id,uid,gateway_id,agent_id,provider,model_credential_provider,created_at,expire_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`, flow.FlowID, flow.UID, flow.GatewayID, flow.AgentID, flow.Provider, flow.ModelCredentialProvider, flow.CreatedAt, flow.ExpireAt)
+	return err
 }
 
 func (p *PlatformStateByokStore) GetSubscriptionFlow(ctx context.Context, flowID string) (*SubscriptionFlow, error) {
-	entry, err := p.Store.Config.GetPlatformConfig(ctx, "byosub-flow:"+flowID)
+	entry, err := p.Store.Users.GetSubscriptionFlow(ctx, flowID)
 	if err != nil || entry == nil {
 		return nil, err
 	}
-	raw, _ := json.Marshal(entry.Value)
+	raw, _ := json.Marshal(entry)
 	var flow SubscriptionFlow
 	if err := json.Unmarshal(raw, &flow); err != nil {
 		return nil, err
