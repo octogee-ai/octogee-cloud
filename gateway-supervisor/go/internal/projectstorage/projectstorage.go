@@ -78,6 +78,7 @@ func removeEmptyGitPlaceholder(gitPath string) (bool, error) {
 	defer gitDir.Close()
 
 	entries, err := os.ReadDir(anchoredDirectory(int(gitDir.Fd()), gitPath))
+	runtime.KeepAlive(gitDir)
 	if err != nil {
 		return false, err
 	}
@@ -91,7 +92,7 @@ func removeEmptyGitPlaceholder(gitPath string) (bool, error) {
 }
 
 func removeEmptyProjectPlaceholder(root string, name string) error {
-	location := filepath.Join(root, name)
+	location := root + "/" + name
 	projectDir, err := openNoFollowDir(location)
 	if err != nil {
 		return err
@@ -108,16 +109,20 @@ func removeEmptyProjectPlaceholder(root string, name string) error {
 	projectRoot := anchoredDirectory(int(projectDir.Fd()), location)
 	contents, err := os.ReadDir(projectRoot)
 	if err != nil {
+		runtime.KeepAlive(projectDir)
 		return err
 	}
 	if len(contents) == 1 && contents[0].Name() == ".git" {
-		removed, err := removeEmptyGitPlaceholder(filepath.Join(projectRoot, ".git"))
+		removed, err := removeEmptyGitPlaceholder(projectRoot + "/.git")
+		runtime.KeepAlive(projectDir)
 		if err != nil || !removed {
 			return err
 		}
 	} else if len(contents) > 0 {
+		runtime.KeepAlive(projectDir)
 		return nil
 	}
+	runtime.KeepAlive(projectDir)
 	if err := syscall.Rmdir(location); err != nil {
 		return &os.PathError{Op: "rmdir", Path: location, Err: err}
 	}
@@ -134,15 +139,18 @@ func RemoveEmptyProjectPlaceholders(projects string) error {
 	root := anchoredDirectory(int(parent.Fd()), projects)
 	entries, err := os.ReadDir(root)
 	if err != nil {
+		runtime.KeepAlive(parent)
 		return err
 	}
 	for _, entry := range entries {
 		if identity.IsValidProjectID(entry.Name()) {
 			if err := removeEmptyProjectPlaceholder(root, entry.Name()); err != nil {
+				runtime.KeepAlive(parent)
 				return err
 			}
 		}
 	}
+	runtime.KeepAlive(parent)
 	return nil
 }
 
@@ -160,7 +168,7 @@ func CleanUserProjectPlaceholders(openclawDir string, slug string) error {
 	location := openclawDir
 	for _, segment := range []string{"", "customers", slug, "projects"} {
 		if segment != "" {
-			location = filepath.Join(location, segment)
+			location = location + "/" + segment
 		}
 		handle, err := openNoFollowDir(location)
 		if err != nil {
@@ -172,7 +180,9 @@ func CleanUserProjectPlaceholders(openclawDir string, slug string) error {
 		handles = append(handles, handle)
 		location = anchoredDirectory(int(handle.Fd()), location)
 	}
-	return RemoveEmptyProjectPlaceholders(filepath.Join(location, "."))
+	err := RemoveEmptyProjectPlaceholders(location + "/.")
+	runtime.KeepAlive(handles)
+	return err
 }
 
 func RunCleanPlaceholders(_ []string) int {
