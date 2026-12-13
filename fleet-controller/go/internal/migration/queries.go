@@ -1,0 +1,74 @@
+package migration
+
+const expressionsSQL = `WITH relations AS (
+  SELECT c.* FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1)
+  SELECT 'default' AS kind, r.relname, a.attname AS name, pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS definition
+    FROM relations r JOIN pg_catalog.pg_attrdef d ON d.adrelid = r.oid JOIN pg_catalog.pg_attribute a ON a.attrelid = r.oid AND a.attnum = d.adnum
+  UNION ALL SELECT 'constraint', r.relname, c.conname, pg_catalog.pg_get_constraintdef(c.oid)
+    FROM relations r JOIN pg_catalog.pg_constraint c ON c.conrelid = r.oid WHERE c.contype <> 'n'
+  UNION ALL SELECT 'index', r.relname, i.relname, pg_catalog.pg_get_indexdef(x.indexrelid)
+    FROM relations r JOIN pg_catalog.pg_index x ON x.indrelid = r.oid JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid
+  UNION ALL SELECT 'view', r.relname, r.relname, pg_catalog.pg_get_viewdef(r.oid)
+    FROM relations r WHERE r.relkind = 'v'
+  ORDER BY kind, relname, name`
+
+const routinesSQL = `SELECT p.proname, pg_catalog.pg_get_function_arguments(p.oid) AS arguments,
+  pg_catalog.pg_get_function_result(p.oid) AS result, l.lanname, p.provolatile, p.proisstrict,
+  p.prosecdef, p.proparallel, p.proleakproof, p.proconfig, p.prosrc
+  FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+  JOIN pg_catalog.pg_language l ON l.oid = p.prolang WHERE n.nspname = $1 ORDER BY p.proname`
+
+const triggersSQL = `SELECT t.tgname, c.relname, pg_catalog.pg_get_triggerdef(t.oid) AS definition
+  FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND NOT t.tgisinternal ORDER BY t.tgname`
+
+const unsafeTypesSQL = `SELECT a.attname FROM pg_catalog.pg_attribute a
+    JOIN pg_catalog.pg_class c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    JOIN pg_catalog.pg_type t ON t.oid = a.atttypid JOIN pg_catalog.pg_namespace tn ON tn.oid = t.typnamespace
+    WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'v') AND a.attnum > 0 AND NOT a.attisdropped
+      AND tn.nspname <> 'pg_catalog' AND NOT (tn.nspname = 'public' AND t.typname = 'vector' AND EXISTS (
+        SELECT 1 FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_extension e ON e.oid = d.refobjid
+        WHERE d.classid = 'pg_catalog.pg_type'::regclass AND d.objid = t.oid AND d.refclassid = 'pg_catalog.pg_extension'::regclass AND d.deptype = 'e' AND e.extname = 'vector'))
+    LIMIT 1`
+
+const viewsSQL = `SELECT 'view' AS kind, c.relname, c.relname AS name,
+    pg_catalog.pg_get_viewdef(c.oid) AS definition FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    JOIN pg_catalog.pg_rewrite w ON w.ev_class = c.oid
+    WHERE n.nspname = $1 AND c.oid = ANY($2::oid[]) AND c.relkind = 'v' AND c.reloptions IS NULL
+      AND w.rulename = '_RETURN' AND w.ev_type = '1' AND w.ev_enabled = 'O' AND w.is_instead
+      AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite other WHERE other.ev_class = c.oid AND other.oid <> w.oid)
+      AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t WHERE t.tgrelid = c.oid)
+      AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d
+        WHERE d.classid = 'pg_catalog.pg_rewrite'::regclass AND d.objid = w.oid
+          AND NOT (d.refclassid = 'pg_catalog.pg_class'::regclass AND d.refobjid = c.oid
+            AND d.refobjsubid = 0 AND d.deptype IN ('i', 'n')))`
+
+const unsafeObjectsSQL = `
+    WITH namespace AS (SELECT oid, nspowner, nspacl FROM pg_catalog.pg_namespace WHERE nspname = $1),
+    relations AS (SELECT c.* FROM pg_catalog.pg_class c JOIN namespace n ON n.oid = c.relnamespace)
+    SELECT 'schema grants' AS reason FROM namespace n, LATERAL pg_catalog.aclexplode(n.nspacl) a WHERE a.grantee <> n.nspowner
+    UNION ALL SELECT 'relation grants' FROM relations r, LATERAL pg_catalog.aclexplode(r.relacl) a WHERE a.grantee <> r.relowner
+    UNION ALL SELECT 'column grants' FROM relations r JOIN pg_catalog.pg_attribute c ON c.attrelid = r.oid, LATERAL pg_catalog.aclexplode(c.attacl) a WHERE a.grantee <> r.relowner
+    UNION ALL SELECT 'routine privileges' FROM pg_catalog.pg_proc p JOIN namespace n ON n.oid = p.pronamespace
+      WHERE p.prosecdef OR p.prokind <> 'f' OR p.proowner <> n.nspowner
+        OR EXISTS (SELECT 1 FROM pg_catalog.aclexplode(p.proacl) a WHERE a.grantee <> p.proowner AND (a.grantee <> 0 OR a.privilege_type <> 'EXECUTE' OR a.is_grantable))
+    UNION ALL SELECT 'relation ownership or execution' FROM relations r JOIN namespace n ON n.oid = r.relnamespace
+      WHERE r.relowner <> n.nspowner OR r.relrowsecurity OR r.relforcerowsecurity
+        OR (r.relkind NOT IN ('r', 'S', 'i') AND NOT (
+          r.relkind = 'v' AND r.oid = ANY($2::oid[])))
+        OR EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhrelid = r.oid OR i.inhparent = r.oid)
+    UNION ALL SELECT 'rewrite rules' FROM pg_catalog.pg_rewrite w JOIN relations r ON r.oid = w.ev_class
+      WHERE w.ev_class <> ALL($2::oid[])
+    UNION ALL SELECT 'external trigger function' FROM pg_catalog.pg_trigger t JOIN relations r ON r.oid = t.tgrelid JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
+      WHERE NOT t.tgisinternal AND p.pronamespace <> r.relnamespace
+    UNION ALL SELECT 'default grants' FROM pg_catalog.pg_default_acl d JOIN namespace n ON n.oid = d.defaclnamespace
+    LIMIT 1`
+
+const metadataTablesSQL = `SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname IN ('schema_meta', 'openclaw_schema_meta') AND c.relkind = 'r'`
+
+const metadataTypesSQL = `SELECT a.attname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND ((c.relname = 'schema_meta' AND a.attname IN ('meta_key', 'role', 'agent_id')) OR (c.relname = 'openclaw_schema_meta' AND a.attname IN ('store', 'store_id'))) AND a.atttypid <> 'pg_catalog.text'::regtype`
+
+const relationsSQL = `SELECT c.oid, c.relname, c.relkind::text, s.seqcache FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_sequence s ON s.seqrelid = c.oid WHERE n.nspname = $1 AND c.relkind IN ('r','p','S','v','m','f') ORDER BY c.relkind = 'S'`
+
+const routineCostsSQL = `SELECT p.oid::regprocedure::text AS signature, p.procost FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = $1 AND p.prokind = 'f' ORDER BY p.oid`

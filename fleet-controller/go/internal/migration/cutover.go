@@ -72,43 +72,52 @@ func PlanSharedCutover(in HandoffRequest, s CutoverState, now int64) (platformst
 	return platformstate.GatewayAssignment{UID: in.UID, Slug: in.Slug, GatewayID: in.To, Source: "migrate-user", Epoch: epoch, State: "serving", CreatedAt: now, UpdatedAt: now}, stores, nil
 }
 
+func ReadSharedCutover(ctx context.Context, tx *platformstate.Store, in HandoffRequest) (CutoverState, error) {
+	op, err := tx.Journal.GetOperation(ctx, in.OperationID)
+	if err != nil {
+		return CutoverState{}, err
+	}
+	user, err := tx.Users.Get(ctx, in.UID)
+	if err != nil {
+		return CutoverState{}, err
+	}
+	source, err := tx.Gateways.GetRoot(ctx, in.From)
+	if err != nil {
+		return CutoverState{}, err
+	}
+	target, err := tx.Gateways.GetRoot(ctx, in.To)
+	if err != nil {
+		return CutoverState{}, err
+	}
+	prior, err := tx.Gateways.GetAssignment(ctx, in.From, in.UID)
+	if err != nil {
+		return CutoverState{}, err
+	}
+	dst, err := tx.Gateways.GetAssignment(ctx, in.To, in.UID)
+	if err != nil {
+		return CutoverState{}, err
+	}
+	stores, err := tx.AgentStores.List(ctx, in.UID)
+	if err != nil {
+		return CutoverState{}, err
+	}
+	transfer, err := tx.ScheduleTransfers.Get(ctx, in.UID, in.MigrationID)
+	if err != nil {
+		return CutoverState{}, err
+	}
+	if op == nil || user == nil || source == nil || target == nil || prior == nil || transfer == nil {
+		return CutoverState{}, errors.New("incomplete cutover state")
+	}
+	return CutoverState{*source, *target, *user, *op, *prior, dst, stores, *transfer}, nil
+}
+
 func CommitSharedCutover(ctx context.Context, db *platformstate.Store, in HandoffRequest, now int64) error {
 	return db.Transaction(ctx, platformstate.TransactionOptions{Label: "fleet-state.commitCutoverAtomic"}, func(tx *platformstate.Store) error {
-		op, err := tx.Journal.GetOperation(ctx, in.OperationID)
+		state, err := ReadSharedCutover(ctx, tx, in)
 		if err != nil {
 			return err
 		}
-		user, err := tx.Users.Get(ctx, in.UID)
-		if err != nil {
-			return err
-		}
-		source, err := tx.Gateways.GetRoot(ctx, in.From)
-		if err != nil {
-			return err
-		}
-		target, err := tx.Gateways.GetRoot(ctx, in.To)
-		if err != nil {
-			return err
-		}
-		prior, err := tx.Gateways.GetAssignment(ctx, in.From, in.UID)
-		if err != nil {
-			return err
-		}
-		dst, err := tx.Gateways.GetAssignment(ctx, in.To, in.UID)
-		if err != nil {
-			return err
-		}
-		stores, err := tx.AgentStores.List(ctx, in.UID)
-		if err != nil {
-			return err
-		}
-		transfer, err := tx.ScheduleTransfers.Get(ctx, in.UID, in.MigrationID)
-		if err != nil {
-			return err
-		}
-		if op == nil || user == nil || source == nil || target == nil || prior == nil || transfer == nil {
-			return errors.New("incomplete cutover state")
-		}
+		user, prior, op := state.User, state.SourceAssignment, state.Op
 		for _, mode := range []string{"keys", "final"} {
 			task, err := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, mode))
 			if err != nil {
@@ -118,7 +127,7 @@ func CommitSharedCutover(ctx context.Context, db *platformstate.Store, in Handof
 				return errors.New("missing completed transfer proof")
 			}
 		}
-		next, rebound, err := PlanSharedCutover(in, CutoverState{*source, *target, *user, *op, *prior, dst, stores, *transfer}, now)
+		next, rebound, err := PlanSharedCutover(in, state, now)
 		if err != nil {
 			return err
 		}

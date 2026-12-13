@@ -19,7 +19,7 @@ type TransferWorker struct {
 	RestartCount  int
 	Now           func() time.Time
 	Check         func(context.Context, HandoffRequest) error
-	PrepareStores func(context.Context, HandoffRequest) ([]SourceAnchor, error)
+	PrepareStores func(context.Context, HandoffRequest, func(context.Context) error) ([]SourceAnchor, error)
 }
 
 const transferLease = 3810 * time.Second
@@ -98,7 +98,7 @@ func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, targ
 	}
 	request := surge.SurgeUserTransferReq{GatewayID: in.To, Slug: in.Slug, MigrationID: in.MigrationID, SourcePod: source, TargetPod: target}
 	attempt := surge.TransferAttempt{SourceGatewayID: in.From, Claim: claim, PrepareStores: func(ctx context.Context) error {
-		installed, err := w.PrepareStores(ctx, in)
+		installed, err := w.PrepareStores(ctx, in, check)
 		if err != nil {
 			return err
 		}
