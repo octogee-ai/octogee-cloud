@@ -1,8 +1,10 @@
 package identity
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -65,5 +67,102 @@ func TestReadUserClaimFromEnv(t *testing.T) {
 	env["GATEWAY_ID"] = "gw-alice"
 	if _, err := ReadUserClaimFromEnv(lookup); err == nil {
 		t.Fatal("expected malformed claim error for leaseId/generation mismatch")
+	}
+}
+
+func TestWriteAndMarkUserClaim(t *testing.T) {
+	dir := t.TempDir()
+	lease := "lease-1"
+	gen := int64(4)
+	rec := UserClaimFromIdentity(UserIdentity{
+		GatewayID:   "gw-alice",
+		State:       "claimed",
+		OwnerUID:    "uid-alice",
+		BuilderSlug: "alice",
+		LeaseID:     &lease,
+		Generation:  &gen,
+	}, 1000)
+
+	if _, err := MarkUserClaimOverlayApplied(dir, "gw-alice", 5); err == nil || !strings.Contains(err.Error(), "has no user claim") {
+		t.Fatalf("expected missing claim error, got %v", err)
+	}
+
+	written, err := WriteUserClaim(dir, rec)
+	if err != nil {
+		t.Fatalf("WriteUserClaim: %v", err)
+	}
+	if written.ClaimedAt != 1000 || written.OverlayAppliedAt != nil {
+		t.Fatalf("unexpected written record: %+v", written)
+	}
+	info, err := os.Stat(UserClaimPath(dir))
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("unexpected file mode: err=%v mode=%o", err, info.Mode().Perm())
+	}
+
+	recLater := rec
+	recLater.ClaimedAt = 2000
+	kept, err := WriteUserClaim(dir, recLater)
+	if err != nil || kept.ClaimedAt != 1000 {
+		t.Fatalf("expected existing claim preserved, got %+v err=%v", kept, err)
+	}
+
+	recOther := rec
+	recOther.OwnerUID = "uid-mallory"
+	recOther.BuilderSlug = "mallory"
+	_, err = WriteUserClaim(dir, recOther)
+	var claimErr *UserClaimError
+	if !errors.As(err, &claimErr) || !strings.Contains(err.Error(), "refusing to rebind") {
+		t.Fatalf("expected UserClaimError on rebind, got %v", err)
+	}
+
+	marked, err := MarkUserClaimOverlayApplied(dir, "gw-alice", 2000)
+	if err != nil || marked.OverlayAppliedAt == nil || *marked.OverlayAppliedAt != 2000 {
+		t.Fatalf("expected overlayAppliedAt=2000, got %+v err=%v", marked, err)
+	}
+	marked2, err := MarkUserClaimOverlayApplied(dir, "gw-alice", 3000)
+	if err != nil || marked2.OverlayAppliedAt == nil || *marked2.OverlayAppliedAt != 2000 {
+		t.Fatalf("expected overlayAppliedAt preserved at 2000, got %+v err=%v", marked2, err)
+	}
+}
+
+func TestParseUserIdentity(t *testing.T) {
+	if id, ok := ParseUserIdentity(map[string]any{
+		"gatewayId":   "gw-alice",
+		"state":       "claimed",
+		"ownerUid":    "uid-alice",
+		"builderSlug": "alice",
+		"leaseId":     "lease-1",
+		"generation":  float64(2),
+		"bootMode":    "prelaunch",
+	}, "gw-alice"); !ok || id.BootMode != "prelaunch" || id.BuilderSlug != "alice" {
+		t.Fatalf("unexpected parse: %+v ok=%v", id, ok)
+	}
+
+	if id, ok := ParseUserIdentity(map[string]any{
+		"gatewayId": "gw-alice",
+		"state":     "unavailable",
+		"reason":    "retired",
+	}, "gw-alice"); !ok || id.State != "unavailable" || id.Reason != "retired" {
+		t.Fatalf("unexpected unavailable parse: %+v ok=%v", id, ok)
+	}
+
+	if _, ok := ParseUserIdentity(map[string]any{
+		"gatewayId":   "gw-alice",
+		"state":       "claimed",
+		"ownerUid":    "uid-alice",
+		"builderSlug": "alice",
+		"leaseId":     nil,
+		"generation":  nil,
+		"bootMode":    "activating",
+	}, "gw-alice"); ok {
+		t.Fatal("expected activating without activationMigrationId rejected")
+	}
+
+	if _, ok := ParseUserIdentity(map[string]any{
+		"gatewayId": "gw-bob",
+		"state":     "unavailable",
+		"reason":    "retired",
+	}, "gw-alice"); ok {
+		t.Fatal("expected mismatched gatewayId rejected")
 	}
 }

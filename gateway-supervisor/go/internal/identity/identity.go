@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/atomicfile"
 )
 
 const (
@@ -167,14 +169,28 @@ func IsUserOwnerUID(value string) bool {
 }
 
 type UserClaimRecord struct {
-	SchemaVersion    int
-	GatewayID        string
-	OwnerUID         string
-	BuilderSlug      string
-	LeaseID          *string
-	Generation       *int64
-	ClaimedAt        int64
-	OverlayAppliedAt *int64
+	SchemaVersion    int     `json:"schemaVersion"`
+	GatewayID        string  `json:"gatewayId"`
+	OwnerUID         string  `json:"ownerUid"`
+	BuilderSlug      string  `json:"builderSlug"`
+	LeaseID          *string `json:"leaseId"`
+	Generation       *int64  `json:"generation"`
+	ClaimedAt        int64   `json:"claimedAt"`
+	OverlayAppliedAt *int64  `json:"overlayAppliedAt"`
+}
+
+const UserIdentityRoute = "/internal/fleet/builder-identity"
+
+type UserIdentity struct {
+	GatewayID             string
+	State                 string
+	Reason                string
+	OwnerUID              string
+	BuilderSlug           string
+	LeaseID               *string
+	Generation            *int64
+	BootMode              string
+	ActivationMigrationID string
 }
 
 type UserClaimError struct {
@@ -313,4 +329,191 @@ func UserClaimSlug(lookup func(string) string) (string, error) {
 		return "", err
 	}
 	return rec.BuilderSlug, nil
+}
+
+func SameUserOwner(left, right *UserClaimRecord) bool {
+	if left == nil || right == nil {
+		return false
+	}
+	return left.GatewayID == right.GatewayID &&
+		left.OwnerUID == right.OwnerUID &&
+		left.BuilderSlug == right.BuilderSlug
+}
+
+func UserClaimFromIdentity(id UserIdentity, claimedAt int64) UserClaimRecord {
+	return UserClaimRecord{
+		SchemaVersion:    1,
+		GatewayID:        id.GatewayID,
+		OwnerUID:         id.OwnerUID,
+		BuilderSlug:      id.BuilderSlug,
+		LeaseID:          id.LeaseID,
+		Generation:       id.Generation,
+		ClaimedAt:        claimedAt,
+		OverlayAppliedAt: nil,
+	}
+}
+
+func validateClaimRecord(rec UserClaimRecord) (*UserClaimRecord, error) {
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return nil, err
+	}
+	return ParseUserClaimRecord(raw)
+}
+
+func writeClaimAtomically(file string, rec UserClaimRecord) error {
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	return atomicfile.WriteFileStrictAtomically(file, raw, 0o600)
+}
+
+func WriteUserClaim(openclawDir string, record UserClaimRecord) (*UserClaimRecord, error) {
+	file := UserClaimPath(openclawDir)
+	raw, err := os.ReadFile(file)
+	if err == nil {
+		existing, parseErr := ParseUserClaimRecord(raw)
+		if parseErr != nil {
+			return nil, &UserClaimError{Message: fmt.Sprintf("User claim %s is malformed", file)}
+		}
+		if !SameUserOwner(existing, &record) {
+			return nil, &UserClaimError{
+				Message: fmt.Sprintf(
+					"User claim %s already binds %s to %s; refusing to rebind it to %s/%s",
+					file, existing.GatewayID, existing.BuilderSlug, record.GatewayID, record.BuilderSlug,
+				),
+			}
+		}
+		return existing, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+
+	validated, err := validateClaimRecord(record)
+	if err != nil {
+		return nil, &UserClaimError{Message: fmt.Sprintf("refusing to write a malformed user claim to %s", file)}
+	}
+	if err := writeClaimAtomically(file, *validated); err != nil {
+		return nil, err
+	}
+	return validated, nil
+}
+
+func MarkUserClaimOverlayApplied(openclawDir string, gatewayID string, appliedAt int64) (*UserClaimRecord, error) {
+	existing, err := ReadUserClaim(openclawDir, gatewayID)
+	if err != nil {
+		return nil, err
+	}
+	if existing == nil {
+		return nil, &UserClaimError{Message: fmt.Sprintf("gateway %s has no user claim to mark its overlay applied", gatewayID)}
+	}
+	if existing.OverlayAppliedAt != nil {
+		return existing, nil
+	}
+	next := *existing
+	next.OverlayAppliedAt = &appliedAt
+	validated, err := validateClaimRecord(next)
+	if err != nil {
+		return nil, &UserClaimError{Message: fmt.Sprintf("refusing to write a malformed user claim for %s", gatewayID)}
+	}
+	if err := writeClaimAtomically(UserClaimPath(openclawDir), *validated); err != nil {
+		return nil, err
+	}
+	return validated, nil
+}
+
+func ParseUserIdentity(raw any, expectedGatewayID string) (*UserIdentity, bool) {
+	m, ok := raw.(map[string]any)
+	if !ok || m == nil {
+		return nil, false
+	}
+	gwID, ok := m["gatewayId"].(string)
+	if !ok || gwID != expectedGatewayID || !IsValidGatewayID(gwID) {
+		return nil, false
+	}
+	state, _ := m["state"].(string)
+	if state == "unavailable" {
+		reason, _ := m["reason"].(string)
+		switch reason {
+		case "retired", "retiring", "not-builder":
+			return &UserIdentity{
+				GatewayID: gwID,
+				State:     "unavailable",
+				Reason:    reason,
+			}, true
+		default:
+			return nil, false
+		}
+	}
+	if state != "claimed" {
+		return nil, false
+	}
+	ownerUID, ok := m["ownerUid"].(string)
+	if !ok || !IsUserOwnerUID(ownerUID) {
+		return nil, false
+	}
+	slug, ok := m["builderSlug"].(string)
+	if !ok || !IsValidUsername(slug) {
+		return nil, false
+	}
+	var leaseID *string
+	if v, exists := m["leaseId"]; exists && v != nil {
+		s, ok := v.(string)
+		if !ok || len(s) == 0 {
+			return nil, false
+		}
+		leaseID = &s
+	} else if !exists {
+		return nil, false
+	}
+	var generation *int64
+	if v, exists := m["generation"]; exists && v != nil {
+		g, ok := parsePositiveSafeInt(v)
+		if !ok {
+			return nil, false
+		}
+		generation = &g
+	} else if !exists {
+		return nil, false
+	}
+	if (leaseID == nil) != (generation == nil) {
+		return nil, false
+	}
+
+	var bootMode string
+	if v, exists := m["bootMode"]; exists && v != nil {
+		bm, ok := v.(string)
+		if !ok {
+			return nil, false
+		}
+		switch bm {
+		case "prelaunch", "normal", "activating", "durable-rebuild-held":
+			bootMode = bm
+		default:
+			return nil, false
+		}
+	} else if exists && v == nil {
+		return nil, false
+	}
+	var activationMigrationID string
+	if bootMode == "activating" {
+		mig, ok := m["activationMigrationId"].(string)
+		if !ok || mig == "" {
+			return nil, false
+		}
+		activationMigrationID = mig
+	}
+
+	return &UserIdentity{
+		GatewayID:             gwID,
+		State:                 "claimed",
+		OwnerUID:              ownerUID,
+		BuilderSlug:           slug,
+		LeaseID:               leaseID,
+		Generation:            generation,
+		BootMode:              bootMode,
+		ActivationMigrationID: activationMigrationID,
+	}, true
 }

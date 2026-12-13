@@ -12,6 +12,10 @@ func TestResolveDispatch(t *testing.T) {
 		"recover-restarted-gateway-container-locks",
 		"prepare-project-storage",
 		"shared-maintenance-startup",
+		"user-claim",
+		"user-identity",
+		"github-cli-auth-hydrate",
+		"isolated-toolchain-hydrator",
 	}
 
 	for _, name := range supported {

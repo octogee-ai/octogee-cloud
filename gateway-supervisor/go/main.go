@@ -7,11 +7,15 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/ephemeralwriter"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/exporter"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/githubcliauth"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/lockrecovery"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/maintgate"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/projectstorage"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/secretresolver"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/supervise"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/toolchainhydrator"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/userclaim"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/useridentity"
 )
 
 type runnerFn func(args []string) int
@@ -25,6 +29,10 @@ var subcommands = map[string]runnerFn{
 	"recover-restarted-gateway-container-locks": lockrecovery.Run,
 	"prepare-project-storage":                   projectstorage.RunPrepareProjectStorage,
 	"shared-maintenance-startup":                maintgate.Run,
+	"user-claim":                                userclaim.Run,
+	"user-identity":                             useridentity.Run,
+	"github-cli-auth-hydrate":                   githubcliauth.Run,
+	"isolated-toolchain-hydrator":               toolchainhydrator.Run,
 }
 
 func resolveDispatch(argv []string) (runnerFn, []string, int, bool) {
