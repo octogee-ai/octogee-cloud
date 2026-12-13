@@ -58,6 +58,14 @@ FROM scratch AS product
 COPY gateway/extensions/platform/ /gateway/extensions/
 COPY templates/tiers/ /templates/tiers/
 
+FROM golang:1.27.4-alpine@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf AS octogee-supervisor-builder
+
+ARG TARGETOS=linux
+ARG TARGETARCH
+WORKDIR /src
+COPY gateway-supervisor/go/ /src/
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -trimpath -ldflags="-s -w" -o /out/octogee-supervisor .
+
 FROM ${GATEWAY_SYSTEM_IMAGE} AS gateway-build
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
@@ -186,8 +194,12 @@ COPY --from=gateway-payload --chown=node:node /octogee/scripts /octogee/scripts
 COPY --from=gateway-payload --chown=node:node /octogee/shared /octogee/shared
 COPY --from=gateway-payload --chown=node:node /octogee/extensions /octogee/extensions
 COPY --from=gateway-payload --chown=root:root /octogee/bundled-extensions/octogee-identity-tools /usr/local/lib/node_modules/openclaw/dist/extensions/octogee-identity-tools
+COPY --from=octogee-supervisor-builder /out/octogee-supervisor /usr/local/bin/octogee-supervisor
 COPY deploy/cloud-sql/octogee-pg-server-ca.pem /etc/ssl/certs/octogee-postgres-ca.pem
-RUN chown root:root /octogee/scripts \
+RUN chmod 755 /usr/local/bin/octogee-supervisor \
+    && printf '#!/bin/sh\nexec /usr/local/bin/octogee-supervisor secret-resolver "$@"\n' > /octogee/scripts/secret-resolver.mjs \
+    && chown node:node /octogee/scripts/secret-resolver.mjs \
+    && chown root:root /octogee/scripts \
     && chmod 755 /octogee/scripts \
     && chmod 500 /octogee/scripts/secret-resolver.mjs
 RUN node /octogee/scripts/ops/verify-native-modules.mjs

@@ -11,7 +11,8 @@
       "name": "gateway-supervisor",
       "installs": "gateway-supervisor",
       "gateway-npm": true,
-      "run": "cd gateway-supervisor\npnpm run typecheck\npnpm test\n"
+      "go": true,
+      "run": "cd gateway-supervisor\npnpm run typecheck\npnpm test\n(cd go && test -z \"$(gofmt -l .)\" && go vet ./... && go test -race -timeout 60s ./...)\n"
     },
     {
       "name": "vm-gateway-agent",

@@ -1,0 +1,316 @@
+package identity
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+const (
+	UsernameMinLength    = 2
+	UsernameMaxLength    = 24
+	ProjectIDMinLength   = 1
+	ProjectIDMaxLength   = 16
+	GatewayIDMaxLength   = 32
+	OwnerUIDMaxLength    = 128
+	AgentIDPrefix        = "octogee-"
+	AgentIDSuffix        = "-coach"
+	ProjectDiscriminator = "proj"
+	UserClaimFile        = "builder-claim.json"
+	DefaultOpenClawDir   = "/home/node/.openclaw"
+)
+
+var (
+	usernameRe  = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
+	projectIDRe = regexp.MustCompile(`^[a-z0-9]+$`)
+
+	reservedUsernames = map[string]struct{}{
+		"town-square": {},
+		"off-topic":   {},
+		"general":     {},
+		"coach":       {},
+		"admin":       {},
+		"proj":        {},
+		"community":   {},
+	}
+
+	reservedMattermostTeamPrefixes = []string{
+		"admin",
+		"api",
+		"channel",
+		"claim",
+		"error",
+		"files",
+		"help",
+		"landing",
+		"login",
+		"mfa",
+		"oauth",
+		"plug",
+		"plugins",
+		"post",
+		"signup",
+		"boards",
+		"playbooks",
+	}
+)
+
+func IsValidUsername(name string) bool {
+	if len(name) < UsernameMinLength || len(name) > UsernameMaxLength {
+		return false
+	}
+	if !usernameRe.MatchString(name) {
+		return false
+	}
+	if _, ok := reservedUsernames[name]; ok {
+		return false
+	}
+	for _, prefix := range reservedMattermostTeamPrefixes {
+		if strings.HasPrefix(name, prefix) {
+			return false
+		}
+	}
+	for _, segment := range strings.Split(name, "-") {
+		if _, ok := reservedUsernames[segment]; ok {
+			return false
+		}
+	}
+	return true
+}
+
+func IsValidProjectID(id string) bool {
+	if len(id) < ProjectIDMinLength || len(id) > ProjectIDMaxLength {
+		return false
+	}
+	return projectIDRe.MatchString(id)
+}
+
+type AgentKind string
+
+const (
+	AgentKindCoach   AgentKind = "coach"
+	AgentKindProject AgentKind = "project"
+	AgentKindUnknown AgentKind = "unknown"
+)
+
+type ParsedAgentID struct {
+	Kind     AgentKind
+	Username string
+	Project  string
+	ID       string
+}
+
+func ParseAgentID(id string) ParsedAgentID {
+	unknown := ParsedAgentID{Kind: AgentKindUnknown, ID: id}
+	if !strings.HasPrefix(id, AgentIDPrefix) || !strings.HasSuffix(id, AgentIDSuffix) {
+		return unknown
+	}
+	body := id[len(AgentIDPrefix) : len(id)-len(AgentIDSuffix)]
+	if body == "" {
+		return unknown
+	}
+	marker := "-" + ProjectDiscriminator + "-"
+	markerIdx := strings.Index(body, marker)
+	if markerIdx == -1 {
+		if IsValidUsername(body) {
+			return ParsedAgentID{Kind: AgentKindCoach, Username: body}
+		}
+		return unknown
+	}
+	username := body[:markerIdx]
+	project := body[markerIdx+len(marker):]
+	if !IsValidUsername(username) || !IsValidProjectID(project) {
+		return unknown
+	}
+	return ParsedAgentID{Kind: AgentKindProject, Username: username, Project: project}
+}
+
+func IsValidGatewayID(id string) bool {
+	if len(id) == 0 || len(id) > GatewayIDMaxLength {
+		return false
+	}
+	if !isGatewayIDEndpoint(id[0]) || !isGatewayIDEndpoint(id[len(id)-1]) {
+		return false
+	}
+	for i := 1; i < len(id)-1; i++ {
+		c := id[i]
+		if !isGatewayIDEndpoint(c) && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isGatewayIDEndpoint(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+}
+
+func DualReadGatewayClassValue(value string) string {
+	if value == "builder" {
+		return "isolated"
+	}
+	return value
+}
+
+func IsIsolatedGatewayClassValue(value string) bool {
+	return DualReadGatewayClassValue(value) == "isolated"
+}
+
+func IsUserOwnerUID(value string) bool {
+	return len(value) > 0 && len(value) <= OwnerUIDMaxLength &&
+		strings.TrimSpace(value) == value && !strings.Contains(value, "/")
+}
+
+type UserClaimRecord struct {
+	SchemaVersion    int
+	GatewayID        string
+	OwnerUID         string
+	BuilderSlug      string
+	LeaseID          *string
+	Generation       *int64
+	ClaimedAt        int64
+	OverlayAppliedAt *int64
+}
+
+type UserClaimError struct {
+	Message string
+}
+
+func (e *UserClaimError) Error() string {
+	return e.Message
+}
+
+func UserClaimPath(openclawDir string) string {
+	return filepath.Join(openclawDir, UserClaimFile)
+}
+
+func parsePositiveSafeInt(v any) (int64, bool) {
+	n, ok := v.(float64)
+	if !ok || math.IsNaN(n) || math.IsInf(n, 0) {
+		return 0, false
+	}
+	if n <= 0 || n != math.Trunc(n) || n > 9007199254740991 {
+		return 0, false
+	}
+	return int64(n), true
+}
+
+func ParseUserClaimRecord(raw []byte) (*UserClaimRecord, error) {
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil || m == nil {
+		return nil, errors.New("invalid json")
+	}
+	sv, ok := parsePositiveSafeInt(m["schemaVersion"])
+	if !ok || sv != 1 {
+		return nil, errors.New("invalid schemaVersion")
+	}
+	gwID, ok := m["gatewayId"].(string)
+	if !ok || !IsValidGatewayID(gwID) {
+		return nil, errors.New("invalid gatewayId")
+	}
+	ownerUID, ok := m["ownerUid"].(string)
+	if !ok || !IsUserOwnerUID(ownerUID) {
+		return nil, errors.New("invalid ownerUid")
+	}
+	slug, ok := m["builderSlug"].(string)
+	if !ok || !IsValidUsername(slug) {
+		return nil, errors.New("invalid builderSlug")
+	}
+
+	var leaseID *string
+	if v, exists := m["leaseId"]; exists && v != nil {
+		s, ok := v.(string)
+		if !ok || len(s) == 0 {
+			return nil, errors.New("invalid leaseId")
+		}
+		leaseID = &s
+	} else if !exists {
+		return nil, errors.New("missing leaseId")
+	}
+
+	var generation *int64
+	if v, exists := m["generation"]; exists && v != nil {
+		g, ok := parsePositiveSafeInt(v)
+		if !ok {
+			return nil, errors.New("invalid generation")
+		}
+		generation = &g
+	} else if !exists {
+		return nil, errors.New("missing generation")
+	}
+
+	if (leaseID == nil) != (generation == nil) {
+		return nil, errors.New("leaseId/generation mismatch")
+	}
+
+	claimedAt, ok := parsePositiveSafeInt(m["claimedAt"])
+	if !ok {
+		return nil, errors.New("invalid claimedAt")
+	}
+
+	var overlayAppliedAt *int64
+	if v, exists := m["overlayAppliedAt"]; exists && v != nil {
+		o, ok := parsePositiveSafeInt(v)
+		if !ok {
+			return nil, errors.New("invalid overlayAppliedAt")
+		}
+		overlayAppliedAt = &o
+	} else if !exists {
+		return nil, errors.New("missing overlayAppliedAt")
+	}
+
+	return &UserClaimRecord{
+		SchemaVersion:    1,
+		GatewayID:        gwID,
+		OwnerUID:         ownerUID,
+		BuilderSlug:      slug,
+		LeaseID:          leaseID,
+		Generation:       generation,
+		ClaimedAt:        claimedAt,
+		OverlayAppliedAt: overlayAppliedAt,
+	}, nil
+}
+
+func ReadUserClaim(openclawDir string, gatewayID string) (*UserClaimRecord, error) {
+	file := UserClaimPath(openclawDir)
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if gatewayID == "" {
+		return nil, &UserClaimError{Message: "GATEWAY_ID is required to read the user claim"}
+	}
+	rec, err := ParseUserClaimRecord(raw)
+	if err != nil {
+		return nil, &UserClaimError{Message: fmt.Sprintf("User claim %s is malformed", file)}
+	}
+	if rec.GatewayID != gatewayID {
+		return nil, &UserClaimError{Message: fmt.Sprintf("User claim %s belongs to gateway %s, not %s", file, rec.GatewayID, gatewayID)}
+	}
+	return rec, nil
+}
+
+func ReadUserClaimFromEnv(lookup func(string) string) (*UserClaimRecord, error) {
+	openclawDir := strings.TrimSpace(lookup("OPENCLAW_DIR"))
+	if openclawDir == "" {
+		openclawDir = DefaultOpenClawDir
+	}
+	gatewayID := strings.TrimSpace(lookup("GATEWAY_ID"))
+	return ReadUserClaim(openclawDir, gatewayID)
+}
+
+func UserClaimSlug(lookup func(string) string) (string, error) {
+	rec, err := ReadUserClaimFromEnv(lookup)
+	if err != nil || rec == nil {
+		return "", err
+	}
+	return rec.BuilderSlug, nil
+}

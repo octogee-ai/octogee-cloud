@@ -1,0 +1,64 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/ephemeralwriter"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/exporter"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/lockrecovery"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/maintgate"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/projectstorage"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/secretresolver"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/supervise"
+)
+
+type runnerFn func(args []string) int
+
+var subcommands = map[string]runnerFn{
+	"supervise-runner":                          func(args []string) int { return supervise.Run(args, os.Stderr) },
+	"runner-metrics-exporter":                   exporter.Run,
+	"secret-resolver":                           secretresolver.Run,
+	"clean-user-project-placeholders":           projectstorage.RunCleanPlaceholders,
+	"claim-ephemeral-writer":                    ephemeralwriter.Run,
+	"recover-restarted-gateway-container-locks": lockrecovery.Run,
+	"prepare-project-storage":                   projectstorage.RunPrepareProjectStorage,
+	"shared-maintenance-startup":                maintgate.Run,
+}
+
+func resolveDispatch(argv []string) (runnerFn, []string, int, bool) {
+	if len(argv) == 0 {
+		return nil, nil, 2, false
+	}
+	invoked := filepath.Base(argv[0])
+	if fn, ok := subcommands[invoked]; ok {
+		return fn, argv[1:], 0, true
+	}
+	if len(argv) >= 3 && argv[1] == "--supports" {
+		if _, ok := subcommands[argv[2]]; ok {
+			return nil, nil, 0, false
+		}
+		return nil, nil, 1, false
+	}
+	if len(argv) == 2 && argv[1] == "--supports" {
+		return nil, nil, 1, false
+	}
+	if len(argv) >= 2 {
+		if fn, ok := subcommands[argv[1]]; ok {
+			return fn, argv[2:], 0, true
+		}
+	}
+	return nil, nil, 2, false
+}
+
+func main() {
+	fn, args, code, hasFn := resolveDispatch(os.Args)
+	if !hasFn {
+		if code == 2 {
+			fmt.Fprintln(os.Stderr, "usage: octogee-supervisor [--supports <subcommand> | <subcommand> [args...]]")
+		}
+		os.Exit(code)
+	}
+	os.Exit(fn(args))
+}

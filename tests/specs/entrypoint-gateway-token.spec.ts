@@ -315,6 +315,25 @@ describe("gateway-boot — in-pod runner boundary", () => {
       const unbundled = run(`${scriptsRoot}/entrypoints/unbundled-script.ts`, "x");
       expect(unbundled.status, unbundled.stderr).toBe(0);
       expect(unbundled.stdout.trim()).toBe(`tsx:${scriptsRoot}/entrypoints/unbundled-script.ts x`);
+
+      const supervisorBin = path.join(binDir, "octogee-supervisor");
+      fs.writeFileSync(
+        supervisorBin,
+        '#!/bin/sh\nif [ "$1" = "--supports" ]; then\n  case "$2" in supervise-runner|runner-metrics-exporter) exit 0 ;; *) exit 1 ;; esac\nfi\nprintf "go:%s\\n" "$*"\n',
+        { mode: 0o700 },
+      );
+      const runWithGo = (target: string, ...extra: string[]) => spawnSync("/bin/sh", [wrapper, target, ...extra], {
+        encoding: "utf8",
+        env: { PATH: `${binDir}:/usr/bin:/bin`, OCTOGEE_SUPERVISOR_BIN: supervisorBin },
+      });
+
+      const goSupported = runWithGo(`${scriptsRoot}/entrypoints/supervise-runner.ts`, "provisioner", "cmd");
+      expect(goSupported.status, goSupported.stderr).toBe(0);
+      expect(goSupported.stdout.trim()).toBe("go:supervise-runner provisioner cmd");
+
+      const goFallback = runWithGo(`${scriptsRoot}/entrypoints/pre-boot-config.ts`, "--flag");
+      expect(goFallback.status, goFallback.stderr).toBe(0);
+      expect(goFallback.stdout.trim()).toBe(`node:${scriptsRoot}/bundled-entrypoints/pre-boot-config.mjs --flag`);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
