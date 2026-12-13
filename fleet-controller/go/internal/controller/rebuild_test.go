@@ -206,7 +206,7 @@ func testRebuild(t *testing.T, d *deploymentReconciler, payload map[string]any, 
 	defer func() { d.surge = prev }()
 	agent := "octogee-rebuild-coach"
 	stale := true
-	activated := false
+	activated, reserved, wrongTarget := false, false, true
 	d.surge = &surge.SurgeRuntimeClient{PrivateKey: string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: raw})), Transport: registryTransport(func(req *http.Request) (*http.Response, error) {
 		var b map[string]any
 		check(json.NewDecoder(req.Body).Decode(&b))
@@ -228,8 +228,14 @@ func testRebuild(t *testing.T, d *deploymentReconciler, payload map[string]any, 
 				activated = true
 			}
 		case "quiesce":
+			if !reserved || b["schedulerHandoff"] != true || b["schedulerMigrationId"] != mig {
+				t.Fatal("quiescing without a reservation or scheduler hold")
+			}
 			response["drained"], response["runningCount"] = true, 0
 		case "scheduler":
+			if b["phase"] == "hold" {
+				t.Fatal("duplicate scheduler hold")
+			}
 			response["operationId"], response["phase"], response["drained"], response["agentIds"] = b["migrationId"], b["phase"], true, []any{agent}
 			if b["phase"] == "export" {
 				response["snapshot"] = map[string]any{"version": 1, "operationId": mig, "agentIds": []any{agent}, "jobs": []any{map[string]any{"id": "held", "agentId": agent}}, "scratch": []any{}}
@@ -246,8 +252,25 @@ func testRebuild(t *testing.T, d *deploymentReconciler, payload map[string]any, 
 			if b["reserveTarget"] != true || b["targetPodUid"] != "octogee-gateway-"+candidate+"-vm-71211" {
 				t.Fatal(b)
 			}
-			response["targetPodUid"], response["operation"], response["role"], response["mode"], response["phase"], response["completionStarted"] = b["targetPodUid"], "hold", "target", "held", "held", false
+			source, e := db.Gateways.GetAssignment(ctx, id, uid)
+			check(e)
+			if source.State != "serving" || machine.source.Status != "RUNNING" {
+				t.Fatal("source closed before reservation")
+			}
+			if wrongTarget {
+				response["targetPodUid"], response["operation"], response["role"], response["mode"], response["phase"] = "different-instance", "hold", "target", "held", "held"
+				wrongTarget = false
+				break
+			}
+			reserved = true
+			report["openclawProcess"] = map[string]any{"state": "held", "migrationId": mig}
+			check(db.FleetRegistry.Patch(ctx, candidate, map[string]any{"heartbeat": report}, nil))
+			response["targetPodUid"], response["operation"], response["role"], response["mode"], response["phase"] = b["targetPodUid"], "hold", "target", "held", "held"
 		case "resume-restore":
+			snap := nestedMap(b, "snapshot")
+			if _, ok := snap["persona"]; !ok || snap["gatewayId"] != candidate || snap["runtimeMutationFenced"] != true || textField(snap, "contextTemplateKey") == "" || nestedMap(snap, "planInputs") == nil {
+				t.Fatal("missing complete target snapshot")
+			}
 			if machine.source.Status != "TERMINATED" || nestedMap(nestedMap(b, "snapshot"), "restoreAuthority")["operationId"] != opID || nestedMap(b, "workspaceCommits")["workspace"] != rev {
 				t.Fatal("restore before exclusion")
 			}
@@ -284,12 +307,16 @@ func testRebuild(t *testing.T, d *deploymentReconciler, payload map[string]any, 
 		check(e)
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(data)))}, nil
 	})}
-	for _, phase := range []string{"quiescing", "saved", "dispatched", "holding", "holding", "restored", "staged", "acknowledged", "activated", "serving", "complete"} {
+	for _, phase := range []string{"reserving", "reserving", "quiescing", "saved", "holding", "holding", "restored", "staged", "acknowledged", "activated", "serving", "complete"} {
 		if selected := selectOperations([]platformstate.OperationRecord{*journal}, at.UnixMilli()); len(selected) != 1 {
 			t.Fatal("rebuild worker not selected")
 		}
 		err := d.advanceOperation(ctx, *journal)
-		if phase == "holding" && !stale {
+		if phase == "reserving" && !wrongTarget {
+			if err != errRebuildAck {
+				t.Fatal("missing target identity proof accepted", err)
+			}
+		} else if phase == "holding" && !stale {
 			if err != errRebuildStores {
 				t.Fatal("missing store proof accepted", err)
 			}

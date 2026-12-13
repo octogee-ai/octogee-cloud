@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/usersnapshot"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 )
@@ -107,6 +108,7 @@ func (r *rebuildRun) verify(ctx context.Context, active bool) error {
 }
 func (r *rebuildRun) restore(ctx context.Context) error {
 	var plan *adminapi.RebuildPlan
+	var snapshot map[string]any
 	check := func(tx *platformstate.Store) error {
 		if r.transfer == nil || r.op.RestoreAttempt == nil || r.op.SourceRuntimeRecovery["targetSchedulerMigrationId"] != r.mig+"-declarations" {
 			return errRebuildOwner
@@ -119,6 +121,15 @@ func (r *rebuildRun) restore(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		if r.phase == "holding" {
+			snapshot, err = usersnapshot.Load(ctx, tx, r.uid, r.to)
+			if err != nil {
+				return err
+			}
+			if snapshot["uid"] != r.uid || snapshot["slug"] != r.slug || snapshot["gatewayId"] != r.from || snapshot["status"] != "complete" || snapshot["runtimeMutationFenced"] != true || snapshot["inactive"] == true || textField(snapshot, "contextTemplateKey") == "" || nestedMap(snapshot, "planInputs") == nil {
+				return errRebuildOwner
+			}
+		}
 		if r.phase != "dispatched" && r.phase != "holding" {
 			return r.freshStores(ctx, tx)
 		}
@@ -128,13 +139,8 @@ func (r *rebuildRun) restore(ctx context.Context) error {
 		return err
 	}
 	if r.phase == "dispatched" {
-		pod := "octogee-gateway-" + r.to + "-vm-" + textField(r.dr.VM, "instanceId")
-		ack, err := r.call(ctx, false, "hold-surge-openclaw", map[string]any{"targetPodUid": pod, "receivingPodUid": pod, "reserveTarget": true})
-		if err != nil {
+		if err := r.reservation(ctx, false); err != nil {
 			return err
-		}
-		if ack["targetPodUid"] != pod || ack["operation"] != "hold" || ack["role"] != "target" || ack["mode"] != "held" || ack["phase"] != "held" || ack["completionStarted"] != false {
-			return errRebuildAck
 		}
 		return r.tx(ctx, func(tx *platformstate.Store) error { return r.patch(ctx, tx, "holding", nil) })
 	}
@@ -143,7 +149,7 @@ func (r *rebuildRun) restore(ctx context.Context) error {
 		for _, k := range []string{"uid", "slug", "operationId", "attemptId", "gatewayId", "fromGatewayId", "phase", "freshRuntimeStores", "expectedSystemConfigCommit", "claimStartedAt", "assignmentEpoch", "dispatchedAt", "dispatchClaimStartedAt"} {
 			authority[k] = r.op.RestoreAttempt[k]
 		}
-		snapshot := map[string]any{"uid": r.uid, "slug": r.slug, "gatewayId": r.to, "status": "complete", "restoreAuthority": authority, "runtimeMutationFenced": true}
+		snapshot["gatewayId"], snapshot["restoreAuthority"] = r.to, authority
 		ack, err := r.call(ctx, false, "resume-restore", map[string]any{"uid": r.uid, "snapshot": snapshot, "workspaceCommits": plan.Commits, "expectedSystemConfigCommit": plan.Revision, "freshRuntimeStores": true})
 		if err != nil {
 			return err

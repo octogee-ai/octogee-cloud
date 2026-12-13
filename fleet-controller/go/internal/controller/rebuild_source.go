@@ -56,24 +56,56 @@ func (r *rebuildRun) begin(ctx context.Context) error {
 		return err
 	}
 	return r.tx(ctx, func(tx *platformstate.Store) error {
+		now := r.d.now().UnixMilli()
 		if _, err := r.plan(ctx, tx, nil); err != nil {
+			if !errors.Is(err, errRebuildApproval) {
+				return err
+			}
+			return r.patch(ctx, tx, "failed", map[string]any{"status": "failed", "completedAt": now, "error": err.Error()})
+		}
+		if err := tx.Users.SetFence(ctx, r.uid, "migration", map[string]any{"operationId": r.id, "state": "preparing", "startedAt": now}, "absent"); err != nil {
 			return err
+		}
+		return r.patch(ctx, tx, "reserving", map[string]any{"status": "running", "startedAt": now, "firstStartedAt": now})
+	})
+}
+func (r *rebuildRun) reservation(ctx context.Context, release bool) error {
+	pod := "octogee-gateway-" + r.to + "-vm-" + textField(r.dr.VM, "instanceId")
+	operation, role := "hold", "target"
+	body := map[string]any{"targetPodUid": pod, "receivingPodUid": pod}
+	if release {
+		operation, role = "unreserve", "normal"
+	} else {
+		body["reserveTarget"] = true
+	}
+	ack, err := r.call(ctx, false, operation+"-surge-openclaw", body)
+	if err != nil {
+		return err
+	}
+	if ack["targetPodUid"] != pod || ack["operation"] != operation || ack["role"] != role || ack["mode"] != "held" || ack["phase"] != "held" || ack["completionStarted"] != nil && ack["completionStarted"] != false {
+		return errRebuildAck
+	}
+	return nil
+}
+func (r *rebuildRun) reserve(ctx context.Context) error {
+	if err := r.reservation(ctx, false); err != nil {
+		return err
+	}
+	return r.tx(ctx, func(tx *platformstate.Store) error {
+		if _, err := r.plan(ctx, tx, nil); err != nil {
+			if !errors.Is(err, errRebuildApproval) {
+				return err
+			}
+			return r.patch(ctx, tx, "releasing", nil)
 		}
 		now := r.d.now().UnixMilli()
 		if err := tx.Gateways.PatchAssignment(ctx, r.from, r.uid, map[string]any{"state": "quiescing", "updatedAt": now, "updatedByOperationId": r.id}, &platformstate.GatewayAssignmentFence{Revision: r.prior.Revision, Epoch: &r.epoch, States: []string{"serving"}}); err != nil {
 			return err
 		}
-		if err := tx.Users.SetFence(ctx, r.uid, "migration", map[string]any{"operationId": r.id, "state": "preparing", "startedAt": now}, "absent"); err != nil {
-			return err
-		}
-		return r.patch(ctx, tx, "quiescing", map[string]any{"status": "running", "startedAt": now, "firstStartedAt": now})
+		return r.patch(ctx, tx, "quiescing", nil)
 	})
 }
 func (r *rebuildRun) checkpoint(ctx context.Context, disks map[string]any) error {
-	ids := nestedMap(r.u.ScheduleCheckpoint, "snapshot")["agentIds"]
-	if _, err := r.call(ctx, true, "scheduler", map[string]any{"phase": "hold", "agentIds": ids, "retainNonportable": true}); err != nil {
-		return err
-	}
 	out, err := r.call(ctx, true, "quiesce", map[string]any{"timeoutMs": 60000, "stopMattermost": true, "schedulerHandoff": true, "schedulerMigrationId": r.mig, "retainNonportable": true})
 	if err != nil {
 		return err
@@ -135,23 +167,33 @@ func (r *rebuildRun) checkpoint(ctx context.Context, disks map[string]any) error
 	return err
 }
 func (r *rebuildRun) decline(ctx context.Context) error {
-	if _, err := r.call(ctx, true, "scheduler", map[string]any{"phase": "resume"}); err != nil {
+	if r.op.SourceRuntimeRecovery != nil || r.op.RestoreAttempt != nil {
+		return errRebuildOwner
+	}
+	if err := r.reservation(ctx, true); err != nil {
 		return err
 	}
-	ack, err := r.call(ctx, true, "resume", map[string]any{})
-	if err != nil {
-		return err
-	}
-	if ack["resumed"] != true {
-		return errRebuildAck
+	if r.phase == "declined" {
+		if _, err := r.call(ctx, true, "scheduler", map[string]any{"phase": "resume"}); err != nil {
+			return err
+		}
+		ack, err := r.call(ctx, true, "resume", map[string]any{})
+		if err != nil {
+			return err
+		}
+		if ack["resumed"] != true {
+			return errRebuildAck
+		}
 	}
 	return r.tx(ctx, func(tx *platformstate.Store) error {
 		if r.op.SourceRuntimeRecovery != nil || r.op.RestoreAttempt != nil {
 			return errRebuildOwner
 		}
 		now := r.d.now().UnixMilli()
-		if err := tx.Gateways.PatchAssignment(ctx, r.from, r.uid, map[string]any{"state": "serving", "updatedAt": now, "updatedByOperationId": r.id}, &platformstate.GatewayAssignmentFence{Revision: r.prior.Revision, Epoch: &r.epoch, States: []string{"quiescing"}}); err != nil {
-			return err
+		if r.phase == "declined" {
+			if err := tx.Gateways.PatchAssignment(ctx, r.from, r.uid, map[string]any{"state": "serving", "updatedAt": now, "updatedByOperationId": r.id}, &platformstate.GatewayAssignmentFence{Revision: r.prior.Revision, Epoch: &r.epoch, States: []string{"quiescing"}}); err != nil {
+				return err
+			}
 		}
 		if err := tx.Users.SetFence(ctx, r.uid, "migration", platformstate.Clear, r.u.Fences.Migration); err != nil {
 			return err
@@ -202,6 +244,6 @@ func (r *rebuildRun) exclude(ctx context.Context) error {
 		if err := tx.Users.SetFence(ctx, r.uid, "restoreFence", dispatch, "absent"); err != nil {
 			return err
 		}
-		return r.patch(ctx, tx, "dispatched", map[string]any{"sourceRuntimeRecovery": saved, "schedulerHandoff": handoff, "restoreAttempt": dispatch})
+		return r.patch(ctx, tx, "holding", map[string]any{"sourceRuntimeRecovery": saved, "schedulerHandoff": handoff, "restoreAttempt": dispatch})
 	})
 }

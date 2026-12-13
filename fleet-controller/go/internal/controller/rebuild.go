@@ -116,7 +116,11 @@ func (r *rebuildRun) load(ctx context.Context, tx *platformstate.Store) error {
 		return fmt.Errorf("%w (candidate release)", errRebuildOwner)
 	}
 	r.payload = rel.Payload
-	if op.RestoreAttempt == nil && !adminapi.HeldRebuildGuest(*r.dst, r.dr, rel.Payload, now) {
+	reservation := ""
+	if r.phase != "" {
+		reservation = r.mig
+	}
+	if op.RestoreAttempt == nil && !adminapi.ReservedRebuildGuest(*r.dst, r.dr, rel.Payload, now, reservation) {
 		return fmt.Errorf("%w (held candidate)", errRebuildOwner)
 	}
 	r.sourceHome, r.targetHome = u.Home.HomeDisk, nestedMap(candidate, "home")
@@ -162,6 +166,10 @@ func (r *rebuildRun) load(ctx context.Context, tx *platformstate.Store) error {
 			}
 			if _, err := adminapi.RebuildCandidateOwner(ctx, tx, *r.dst, r.dr, now); err != nil {
 				return err
+			}
+		} else if r.phase == "reserving" || r.phase == "releasing" {
+			if u.Fences.Migration["operationId"] != op.ID || r.prior.State != "serving" || saved {
+				return errRebuildOwner
 			}
 		} else if u.Fences.Migration["operationId"] != op.ID || r.prior.State != "quiescing" || value(r.prior.UpdatedByOperationID) != op.ID {
 			return fmt.Errorf("%w (quiesced source)", errRebuildOwner)
@@ -326,11 +334,13 @@ func (d *deploymentReconciler) durableRebuild(ctx context.Context, op platformst
 	switch r.phase {
 	case "":
 		return r.begin(ctx)
+	case "reserving":
+		return r.reserve(ctx)
 	case "quiescing":
 		return r.checkpoint(ctx, disks)
 	case "saved":
 		return r.exclude(ctx)
-	case "declined":
+	case "declined", "releasing":
 		return r.decline(ctx)
 	case "dispatched", "holding", "restored", "staged", "acknowledged", "activated", "serving":
 		return r.restore(ctx)

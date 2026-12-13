@@ -538,6 +538,9 @@ func RebuildCandidateOwner(ctx context.Context, tx *platformstate.Store, root pl
 }
 
 func HeldRebuildGuest(root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, payload map[string]any, now int64) bool {
+	return ReservedRebuildGuest(root, rt, payload, now, "")
+}
+func ReservedRebuildGuest(root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, payload map[string]any, now int64, migration string) bool {
 	if rt == nil || root.Allocation == nil || rt.VM["status"] != "RUNNING" || ptrStringValue(rt.Runtime) != "gce-vm" || rt.Release != root.DesiredRelease {
 		return false
 	}
@@ -545,7 +548,7 @@ func HeldRebuildGuest(root platformstate.GatewayRoot, rt *platformstate.FleetReg
 	process, _ := rt.Heartbeat["openclawProcess"].(map[string]any)
 	mounted, ok := rt.Heartbeat["mountedCustomers"].([]any)
 	gen, _ := parseJSONNumberInt64(configured["generation"])
-	if !ok || len(mounted) > 0 || configured["state"] != "claimed" || gen != int64(root.Allocation.Generation) || process["state"] != "held" || process["migrationId"] != nil {
+	if !ok || len(mounted) > 0 || configured["state"] != "claimed" || gen != int64(root.Allocation.Generation) || process["state"] != "held" || process["migrationId"] != nil && (migration == "" || process["migrationId"] != migration) {
 		return false
 	}
 	started, _ := parseJSONNumberInt64(rt.VM["startedAt"])
