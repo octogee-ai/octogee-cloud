@@ -362,9 +362,6 @@ func RevisionFence(expected string) []FenceCheck {
 }
 
 func EqualsFence(fence string, spec ColumnSpec, expected any) []FenceCheck {
-	if expected == nil {
-		return nil
-	}
 	s := spec
 	return []FenceCheck{{Fence: fence, Column: &s, Match: FenceEquals, Expected: expected}}
 }
