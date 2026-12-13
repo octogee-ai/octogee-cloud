@@ -10,7 +10,6 @@
     "platform/fleet-controller/src/main.ts",
     "platform/llm-broker/src/app.ts",
     "platform/llm-broker/src/main.ts",
-    "platform/npm-cache-proxy/src/main.ts",
     "platform/vm-gateway-agent/src/main.ts"
   ],
   "platformRoots": [

@@ -8,7 +8,6 @@ export const FIREBASE_REACH_ENTRYPOINTS = [
   "mattermost-callback-router/src/main.ts",
   "fleet-controller/src/main.ts",
   "llm-broker/src/main.ts",
-  "npm-cache-proxy/src/main.ts",
   "platform-api/src/main.ts",
   "vm-gateway-agent/src/main.ts",
 ];

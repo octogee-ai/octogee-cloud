@@ -58,6 +58,7 @@
     {
       "name": "npm-cache-proxy",
       "installs": "npm-cache-proxy",
+      "go": true,
       "run": "cd npm-cache-proxy\npnpm run typecheck\npnpm test\n"
     },
     {

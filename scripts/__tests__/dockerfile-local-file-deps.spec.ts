@@ -23,7 +23,6 @@ const CORE_SERVICE_DOCKERFILES = [
 const SHARED_ONLY_SERVICE_DOCKERFILES = [
   "gateway-router/Dockerfile",
   "mattermost-callback-router/Dockerfile",
-  "npm-cache-proxy/Dockerfile",
 ] as const;
 
 const SERVICE_DOCKERFILES = [
@@ -108,6 +107,14 @@ describe("platform image Dockerfiles (pnpm workspaces)", () => {
     expect(gateway).not.toContain("COPY core/dist");
     expect(gateway).not.toContain("COPY shared/dist");
     expect(gateway).not.toContain("package-lock.json");
+  });
+
+  it("builds npm-cache-proxy as a static Go binary on distroless without Node or pnpm", () => {
+    const source = fs.readFileSync(path.join(root, "npm-cache-proxy/Dockerfile"), "utf8");
+    expect(source).toContain("CGO_ENABLED=0");
+    expect(source).toContain("gcr.io/distroless/static-debian12:nonroot");
+    expect(source).not.toContain("pnpm");
+    expect(source).not.toContain("node_modules");
   });
 
   it("excludes all dist directories from the Docker build context", () => {
