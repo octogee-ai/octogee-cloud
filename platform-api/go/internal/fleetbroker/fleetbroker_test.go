@@ -540,3 +540,7 @@ func (s *mockFleetStore) SetRuntimeReset(_ context.Context, uid string, marker, 
 func (s *mockFleetStore) MirrorIdentity(context.Context, string, string) (bool, string, error) {
 	return false, "", nil
 }
+func (s *mockFleetStore) GetAudit(context.Context, string) (map[string]any, error) { return nil, nil }
+func (s *mockFleetStore) ListGatewayOperations(context.Context, string) ([]platformstate.OperationRecord, error) {
+	return nil, nil
+}

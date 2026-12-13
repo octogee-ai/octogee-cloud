@@ -25,6 +25,9 @@ var (
 )
 
 type FleetBrokerStore interface {
+	GetAudit(ctx context.Context, id string) (map[string]any, error)
+	ListGatewayOperations(ctx context.Context, gw string) ([]platformstate.OperationRecord, error)
+
 	AddAgents(ctx context.Context, uid string, ids []string) error
 	SetRuntimeReset(ctx context.Context, uid string, marker, expected map[string]any) error
 	MirrorIdentity(ctx context.Context, uid, slug string) (bool, string, error)
@@ -309,4 +312,11 @@ func (p *PlatformStateFleetStore) SetRuntimeReset(ctx context.Context, uid strin
 }
 func (p *PlatformStateFleetStore) MirrorIdentity(ctx context.Context, uid, slug string) (bool, string, error) {
 	return p.Store.Workspaces.MirrorIdentity(ctx, uid, slug)
+}
+
+func (p *PlatformStateFleetStore) GetAudit(ctx context.Context, id string) (map[string]any, error) {
+	return p.Store.Journal.GetAudit(ctx, id)
+}
+func (p *PlatformStateFleetStore) ListGatewayOperations(ctx context.Context, gw string) ([]platformstate.OperationRecord, error) {
+	return p.Store.Journal.ListOperationsByGateway(ctx, gw, 0)
 }

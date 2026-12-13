@@ -437,6 +437,15 @@ func handleUserSnapshot(w http.ResponseWriter, r *http.Request, deps FleetDeps) 
 		server.WriteError(w, 404, "not_found")
 		return
 	}
+	held, err := importHeld(r.Context(), deps.Store, b.GatewayID, user)
+	if err != nil {
+		snapshotFailure(w, err)
+		return
+	}
+	if held {
+		server.WriteError(w, 403, "forbidden")
+		return
+	}
 	users, err := loadSnapshotBatch(r.Context(), deps, root, []platformstate.PlatformUserRecord{*user})
 	if err != nil {
 		snapshotFailure(w, err)
