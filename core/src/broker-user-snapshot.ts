@@ -8,7 +8,7 @@ import { readWorkspaceMigrationMarker } from "@octogee/shared/types/workspace-mi
 import { readUserRestoreAuthoritySnapshot } from "./fleet-state.js";
 import { isolatedRuntimeMutationFenced } from "./gateway-retirement-claim.js";
 import type { GatewayRoot, MattermostTokenSecret, PlatformStateRepositories, PlatformStateStore, PlatformUserRecord, Stored, WorkspaceProject } from "./platform-state/index.js";
-import { collectArchivedAgentProjectIds, collectStoredProjectAgentStates, readByotSnapshotProjection } from "./user-snapshot-mapping.js";
+import { archivedAgentProjectIds, collectStoredProjectAgentStates, readByotSnapshotProjection } from "./user-snapshot-mapping.js";
 
 export interface BrokerSnapshotDocuments {
   agent(uid: string): Promise<Record<string, unknown> | undefined>;
@@ -49,16 +49,38 @@ export function storedTimeZone(user: Record<string, unknown> | undefined): strin
   return zone;
 }
 
+const CHANNEL_LIST_CONCURRENCY = 8;
+
+export async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  map: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+  const worker = async (): Promise<void> => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await map(items[index]!, index);
+    }
+  };
+  await Promise.all(Array.from({ length: workerCount }, worker));
+  return results;
+}
+
 export async function collectChannelBindings(
   store: PlatformStateRepositories,
   slug: string,
+  preloadedProjects?: readonly WorkspaceProject[] | Promise<readonly WorkspaceProject[]>,
 ): Promise<{
   bindings: FleetBrokerChannelBinding[];
   projectMemberships: Array<{ projectId: string; channelIds: string[] }>;
 }> {
   const [workspaceChannels, projects] = await Promise.all([
     store.workspaces.channels.list({ workspaceSlug: slug, projectSlug: null }),
-    store.workspaces.projects.list(slug),
+    preloadedProjects ?? store.workspaces.projects.list(slug),
   ]);
 
   const bindings: FleetBrokerChannelBinding[] = [];
@@ -66,8 +88,14 @@ export async function collectChannelBindings(
   for (const channel of workspaceChannels) {
     if (channel.mattermostChannelId) bindings.push({ scope: "workspace", kind: channel.kind ?? "general", channelId: channel.mattermostChannelId });
   }
-  for (const project of projects) {
-    const channels = await store.workspaces.channels.list({ workspaceSlug: slug, projectSlug: project.projectSlug });
+  const projectChannelsList = await mapWithConcurrency(
+    projects,
+    CHANNEL_LIST_CONCURRENCY,
+    (project) => store.workspaces.channels.list({ workspaceSlug: slug, projectSlug: project.projectSlug }),
+  );
+  for (let i = 0; i < projects.length; i++) {
+    const project = projects[i]!;
+    const channels = projectChannelsList[i]!;
     const channelIds: string[] = [];
     for (const channel of channels) {
       if (!channel.mattermostChannelId) continue;
@@ -82,9 +110,10 @@ export async function collectChannelBindings(
 async function collectProjects(
   deps: BrokerSnapshotDeps,
   slug: string,
+  preloadedProjects?: readonly WorkspaceProject[] | Promise<readonly WorkspaceProject[]>,
 ): Promise<FleetBrokerProjectRestore[]> {
   const [projects, recipes] = await Promise.all([
-    deps.store.workspaces.projects.list(slug),
+    preloadedProjects ?? deps.store.workspaces.projects.list(slug),
     deps.records.userDocuments.projectRecipes(slug),
   ]);
   return projects.map((project) => projectRestoreFromRecord(project, recipes.get(project.projectSlug)));
@@ -293,19 +322,31 @@ export async function loadSnapshot(
   const { uid, slug } = userRecord;
   if (!slug || !isValidUsername(slug)) return null;
   const projectCheckoutScope = projectCheckoutScopeForGatewayRoot(options.gatewayData, options.gatewayId, uid, slug);
-  const [collectedChannels, projects, projectAgents, archivedProjectIds, defaultAgent, agentData, credentialProjection, runtimeReset, restoreAuthority] = await Promise.all([
-    collectChannelBindings(store, slug),
+  const projectsPromise = store.workspaces.projects.list(slug);
+  const [
+    workspaceProjects,
+    collectedChannels,
+    projects,
+    projectAgents,
+    defaultAgent,
+    agentData,
+    credentialProjection,
+    runtimeReset,
+    restoreAuthority,
+  ] = await Promise.all([
+    projectsPromise,
+    collectChannelBindings(store, slug, projectsPromise),
     projectCheckoutScope === "workspace-and-projects"
-      ? collectProjects(deps, slug)
+      ? collectProjects(deps, slug, projectsPromise)
       : Promise.resolve([]),
-    collectStoredProjectAgentStates(store, uid, slug),
-    collectArchivedAgentProjectIds(store, uid, slug),
+    collectStoredProjectAgentStates(store, uid, slug, projectsPromise),
     defaultAgentMattermostSecret(store, uid),
     records.userDocuments.agent(uid),
     readByotSnapshotProjection(store.users, uid),
     admittedRuntimeReset(store, userRecord),
     readUserRestoreAuthoritySnapshot({ store }, { uid, slug, gatewayId: options.gatewayId }),
   ]);
+  const archivedProjectIds = archivedAgentProjectIds(uid, workspaceProjects);
   const baseFields = snapshotBaseFields(userRecord, account, slug);
   const channels = collectedChannels.bindings;
   const migration = readWorkspaceMigrationMarker({ migration: userRecord.fences.migration });
