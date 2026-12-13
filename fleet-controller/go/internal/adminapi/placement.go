@@ -71,7 +71,7 @@ func effectiveShard(id *string) string {
 	return *id
 }
 
-func readyForPlacement(root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, now int64) bool {
+func ReadyForPlacement(root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, now int64) bool {
 	if root == nil || root.GatewayClass != "shared" || root.DesiredStatus != "running" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil || root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || rt == nil || rt.GatewayID != root.GatewayID || rt.Release != root.DesiredRelease || rt.Lifecycle != "serving" || rt.Heartbeat["status"] != "ready" || rt.Kubernetes["status"] != "ready" {
 		return false
 	}
@@ -134,7 +134,7 @@ func (p placementRequest) checkLoad(ctx context.Context, tx *platformstate.Store
 	if err != nil {
 		return err
 	}
-	if !readyForPlacement(root, rt, now) {
+	if !ReadyForPlacement(root, rt, now) {
 		return p.refuse("gateway-not-ready", "gateway "+p.id+" is not accepting first placements")
 	}
 	rows, err := tx.Gateways.ListAssignments(ctx, p.id, 0)

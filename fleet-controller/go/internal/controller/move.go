@@ -117,10 +117,13 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 	if err != nil {
 		return err
 	}
-	if src.UID == dst.UID || src.PodIP == dst.PodIP || src.GatewayContainerID == dst.GatewayContainerID || surge.ImmutableImage(src.ObservedGatewayImage) != surge.ImmutableImage(dst.ObservedGatewayImage) {
-		return errors.New("paired runtime measurement required before migrating differing shared builds")
+	if src.UID == dst.UID || src.PodIP == dst.PodIP || src.GatewayContainerID == dst.GatewayContainerID {
+		return errors.New("shared endpoints overlap")
 	}
+	measured := false
 	check := func(ctx context.Context, s migration.MoveState) error {
+		var family string
+		different := surge.ImmutableImage(src.ObservedGatewayImage) != surge.ImmutableImage(dst.ObservedGatewayImage)
 		var sha string
 		for _, pair := range []struct {
 			root platformstate.GatewayRoot
@@ -137,7 +140,40 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 				return errors.New("paired OpenClaw builds differ")
 			}
 			sha = build
+			if !measured {
+				rel, err := d.store.Gateways.GetRelease(ctx, pair.root.GatewayID, pair.root.DesiredRelease)
+				if err != nil {
+					return err
+				}
+				if rel == nil {
+					return errors.New("missing live gateway release")
+				}
+				profiles := nestedMap(rel.Payload, "profileImages")
+				isolated := nestedMap(profiles, "isolated")
+				if isolated == nil {
+					isolated = nestedMap(profiles, "builder")
+				}
+				liveFamily := "none"
+				if profiles != nil {
+					_, digest, _ := strings.Cut(textField(isolated, "imageTag"), "@")
+					if !digestPattern.MatchString(digest) {
+						return errors.New("unverified builder image family")
+					}
+					liveFamily = digest
+				}
+				if family != "" && family != liveFamily {
+					different = true
+				}
+				family = liveFamily
+			}
+
 		}
+		if different && !measured {
+			if err := d.measureSharedPair(ctx, s, src, dst); err != nil {
+				return err
+			}
+		}
+		measured = true
 		return nil
 	}
 	if op.Status == "pending" {

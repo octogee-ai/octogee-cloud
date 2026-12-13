@@ -81,6 +81,9 @@ func deploymentAuthority(env map[string]string, namespace string) (string, admin
 }
 func contentDigest(data []byte) string { return fmt.Sprintf("sha256:%x", sha256.Sum256(data)) }
 func (a *registryAuthority) read(ctx context.Context, url, token, digest string) ([]byte, error) {
+	return a.readLimited(ctx, url, token, digest, 4<<20)
+}
+func (a *registryAuthority) readLimited(ctx context.Context, url, token, digest string, limit int64) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
@@ -97,12 +100,11 @@ func (a *registryAuthority) read(ctx context.Context, url, token, digest string)
 	if resp.StatusCode != 200 {
 		return nil, fmt.Errorf("release manifest lookup returned HTTP %d", resp.StatusCode)
 	}
-	const limit = 4 << 20
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > limit {
+	if int64(len(data)) > limit {
 		return nil, errors.New("release manifest exceeds limit")
 	}
 	if digest != "" && contentDigest(data) != digest {

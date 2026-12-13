@@ -1,0 +1,125 @@
+package controller
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
+)
+
+func TestMixedSharedRuntimeComparison(t *testing.T) {
+	const host = "us-central1-docker.pkg.dev"
+	const repo = "test/repo/octogee-gateway"
+	blobs := map[string][]byte{}
+	put := func(v any) map[string]any {
+		data, ok := v.([]byte)
+		if !ok {
+			data, _ = json.Marshal(v)
+		}
+		hash := contentDigest(data)
+		blobs[hash] = data
+		return map[string]any{"digest": hash, "size": len(data)}
+	}
+	layer := func(name, content string) (map[string]any, string) {
+		var raw, compressed bytes.Buffer
+		tw := tar.NewWriter(&raw)
+		if err := tw.WriteHeader(&tar.Header{Name: name, Size: int64(len(content)), Mode: 0644}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		gz := gzip.NewWriter(&compressed)
+		if _, err := gz.Write(raw.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+		if err := gz.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return put(compressed.Bytes()), contentDigest(raw.Bytes())
+	}
+	common, base := layer("usr/local/bin/node", "same")
+	build := func(name, content, env string, corrupt bool) surge.SurgePod {
+		suffix, diff := layer(name, content)
+		if corrupt {
+			diff = base
+		}
+		cfg := put(map[string]any{"config": map[string]any{"Env": []any{"BUILD_SHA=" + content, "PATH=" + env}, "Entrypoint": []string{"/entrypoint"}}, "os": "linux", "architecture": "amd64", "rootfs": map[string]any{"type": "layers", "diff_ids": []string{base, diff}}})
+		manifest := put(map[string]any{"schemaVersion": 2, "layers": []any{common, suffix}, "config": cfg})
+		return surge.SurgePod{ObservedGatewayImage: host + "/" + repo + "@" + manifest["digest"].(string)}
+	}
+	requests := 0
+	transport := registryTransport(func(req *http.Request) (*http.Response, error) {
+		requests++
+		if req.URL.Host != host || !strings.HasPrefix(req.URL.Path, "/v2/"+repo+"/") || req.Header.Get("Authorization") != "Bearer fixture" {
+			t.Fatal("wrong registry request")
+		}
+		digest := req.URL.Path[strings.LastIndex(req.URL.Path, "/")+1:]
+		if digest == common["digest"] {
+			t.Fatal("downloaded common image layers")
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(blobs[digest]))}, nil
+	})
+	registry := registryAuthority{cfg: registryConfig{ProjectID: "test", Location: "us-central1", Repository: "repo"}, tokens: compute.StaticTokenProvider{Token: "fixture"}, client: &http.Client{Transport: transport}}
+	src := build("app/gateway", "old", "a", false)
+	for _, tc := range []struct {
+		name, path, env          string
+		corrupt, allowed, budget bool
+	}{
+		{"irrelevant change", "app/gateway", "a", false, true, false},
+		{"native executable", "usr/local/bin/node", "a", false, false, false},
+		{"native extension", "octogee/extensions/demo", "a", false, false, false},
+		{"whiteout", "usr/local/.wh.bin", "a", false, false, true},
+		{"invalid path", "../lib/foo", "a", false, false, false},
+		{"wrong diff id", "app/gateway", "a", true, false, false},
+		{"launch change", "app/gateway", "b", false, false, false},
+	} {
+		target := build(tc.path, "new", tc.env, tc.corrupt)
+		err := registry.compareGatewayImages(t.Context(), src, target)
+		if (err == nil) != tc.allowed || errors.Is(err, migration.ErrRuntimeBudget) != tc.budget {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+	}
+	requests = 0
+	wrong := src
+	wrong.ObservedGatewayImage = "other/" + src.ObservedGatewayImage
+	if err := registry.compareGatewayImages(t.Context(), src, wrong); err == nil || requests != 0 {
+		t.Fatal("queried a non-central digest")
+	}
+}
+
+type launchRunner struct{ mismatch bool }
+
+func (r launchRunner) Run(_ context.Context, cmd string, args ...string) (string, string, error) {
+	if cmd != "kubectl" || !slices.Contains(args, "gateway") || !slices.Contains(args, "/usr/local/bin/node") || !slices.Contains(args, "-e") || args[len(args)-1] == "" {
+		return "", "", errors.New("invalid probe")
+	}
+	if r.mismatch && args[len(args)-1] == "target" {
+		return strings.Repeat("b", 64), "", nil
+	}
+	return strings.Repeat("a", 64), "", nil
+}
+func TestLaunchProof(t *testing.T) {
+	for _, full := range []bool{true, false} {
+		for _, mismatch := range []bool{true, false} {
+			err := compareProbes(t.Context(), launchRunner{mismatch}, "ns", surge.SurgePod{Name: "one", UID: "source"}, surge.SurgePod{Name: "two", UID: "target"}, full)
+			if (err != nil) != mismatch {
+				t.Fatalf("%t %t %v", full, mismatch, err)
+			}
+		}
+	}
+}
