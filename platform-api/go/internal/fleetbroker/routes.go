@@ -11,6 +11,7 @@ func NewHandler(deps FleetDeps) http.Handler {
 	if deps.VmHome == nil && deps.Blobs != nil {
 		deps.VmHome = &BlobVmHomeStore{Blobs: deps.Blobs}
 	}
+	deps.watches = &assignmentWatches{store: deps.Store}
 	mux := http.NewServeMux()
 	registerSnapshotAndBlobRoutes(mux, deps)
 	registerProvisioningRoutes(mux, deps)

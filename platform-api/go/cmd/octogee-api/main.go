@@ -550,14 +550,20 @@ func main() {
 		},
 	})))
 
+	var readRuntimePolicies func(context.Context, []string) (map[string]fleetbroker.RuntimePolicy, error)
+	if productModelAccess != nil {
+		readRuntimePolicies = productModelAccess.ReadRuntimePolicies
+	}
 	routesMux.Handle("/internal/fleet/", stripMount("/internal/fleet", fleetbroker.NewHandler(fleetbroker.FleetDeps{
-		Store:     fleetStore,
-		Blobs:     blobs,
-		Secrets:   secrets,
-		GitHost:   gitHost,
-		ChatHost:  chatHost,
-		Logger:    logger,
-		Namespace: namespace,
+		ReadRuntimePolicies: readRuntimePolicies,
+		ProvisioningService: strings.TrimSpace(os.Getenv("PROVISIONING_SERVICE_URL")) != "",
+		Store:               fleetStore,
+		Blobs:               blobs,
+		Secrets:             secrets,
+		GitHost:             gitHost,
+		ChatHost:            chatHost,
+		Logger:              logger,
+		Namespace:           namespace,
 	})))
 
 	routesMux.Handle("/internal/gitea/", stripMount("/internal/gitea", internalroutes.NewGiteaAdminHandler(internalroutes.GiteaAdminDeps{

@@ -166,6 +166,12 @@ func (s *mockFleetStore) ListUsersByGateway(_ context.Context, gwID string) ([]p
 
 func (s *mockFleetStore) PatchUser(_ context.Context, uid string, patch map[string]any, _ *platformstate.UserFence) error {
 	if u := s.users[uid]; u != nil {
+		if cp, ok := patch["workspaceCheckpoint"].(map[string]any); ok {
+			u.WorkspaceCheckpoint = cp
+		}
+		if cp, ok := patch["scheduleCheckpoint"].(map[string]any); ok {
+			u.ScheduleCheckpoint = cp
+		}
 		if st, ok := patch["provisioning.status"].(string); ok {
 			u.Provisioning.Status = st
 		}
@@ -284,7 +290,7 @@ func (s *mockFleetStore) GetOperation(_ context.Context, _ string) (*platformsta
 	return nil, nil
 }
 
-func (s *mockFleetStore) WatchAssignments(_ context.Context, _ string) (*platformstate.WatchSubscription, error) {
+func (s *mockFleetStore) WatchAggregate(_ context.Context, _ string) (*platformstate.WatchSubscription, error) {
 	return nil, nil
 }
 
@@ -408,7 +414,7 @@ func TestFleetBrokerRoutesEndToEnd(t *testing.T) {
 			"alice": {UID: "u1", Slug: &slug, Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: "gw1"}},
 		},
 		roots: map[string]*platformstate.GatewayRoot{
-			"gw1": {GatewayID: "gw1", DesiredStatus: "running", GatewayClass: "isolated", OwnerUID: &owner, BuilderSlug: &slug},
+			"gw1": {GatewayID: "gw1", DesiredStatus: "running", GatewayClass: "isolated", OwnerUID: &owner, BuilderSlug: &slug, Allocation: &platformstate.IsolatedGatewayAllocation{Kind: "disposable-builder", ClaimedByUID: owner}},
 		},
 		assignments: map[string][]platformstate.GatewayAssignment{
 			"gw1": {{GatewayID: "gw1", UID: "u1", Slug: "alice", State: "serving", Epoch: 2}},
@@ -472,7 +478,7 @@ func TestFleetBrokerRoutesEndToEnd(t *testing.T) {
 		t.Fatalf("assigned-users failed: %d %s", rec.Code, rec.Body.String())
 	}
 
-	recRoster := callRoute("/assignment-roster", `{"gatewayId":"gw1"}`, gwBound)
+	recRoster := callRoute("/assignment-roster", `{"gatewayId":"gw1","revisionId":"gw1"}`, gwBound)
 	if recRoster.Code != http.StatusOK || !strings.Contains(recRoster.Body.String(), `"epoch":2`) {
 		t.Fatalf("assignment-roster failed: %d %s", recRoster.Code, recRoster.Body.String())
 	}
@@ -507,8 +513,10 @@ func TestFleetBrokerRoutesEndToEnd(t *testing.T) {
 		t.Fatalf("computer-home/commit failed: %d %s", recCommit.Code, recCommit.Body.String())
 	}
 
+	sizeGiB := 8
+	store.roots["gw1"].Allocation.EphemeralHomeGiB = &sizeGiB
 	recClaim := callRoute("/ephemeral-writer/claim", `{"gatewayId":"gw1"}`, gwBound)
-	if recClaim.Code != http.StatusOK {
+	if recClaim.Code != http.StatusNoContent {
 		t.Fatalf("ephemeral-writer/claim failed: %d %s", recClaim.Code, recClaim.Body.String())
 	}
 
@@ -527,3 +535,18 @@ func TestFleetBrokerRoutesEndToEnd(t *testing.T) {
 		t.Fatalf("provisioned failed: %d %s", recProv.Code, recProv.Body.String())
 	}
 }
+
+func (s *mockFleetStore) Transaction(_ context.Context, _ string, fn func(FleetBrokerStore) error) error {
+	return fn(s)
+}
+
+func (s *mockFleetStore) SnapshotChannels(context.Context, string) ([]platformstate.WorkspaceChannel, error) {
+	return nil, nil
+}
+func (s *mockFleetStore) ProjectAgents(context.Context, string) ([]platformstate.UserSecret, error) {
+	return nil, nil
+}
+func (s *mockFleetStore) SnapshotModels(context.Context, string) (map[string]any, error) {
+	return nil, nil
+}
+func (s *mockFleetStore) ModelDefaults(context.Context) (map[string]any, error) { return nil, nil }

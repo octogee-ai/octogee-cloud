@@ -25,6 +25,12 @@ var (
 )
 
 type FleetBrokerStore interface {
+	SnapshotChannels(ctx context.Context, slug string) ([]platformstate.WorkspaceChannel, error)
+	SnapshotModels(ctx context.Context, uid string) (map[string]any, error)
+	ModelDefaults(ctx context.Context) (map[string]any, error)
+	ProjectAgents(ctx context.Context, uid string) ([]platformstate.UserSecret, error)
+
+	Transaction(ctx context.Context, label string, fn func(FleetBrokerStore) error) error
 	GetUser(ctx context.Context, uid string) (*platformstate.PlatformUserRecord, error)
 	GetManyUsers(ctx context.Context, uids []string) (map[string]platformstate.PlatformUserRecord, error)
 	FindUserBySlug(ctx context.Context, slug string) (*platformstate.PlatformUserRecord, error)
@@ -50,7 +56,7 @@ type FleetBrokerStore interface {
 	PutWorkspaceChannel(ctx context.Context, scope platformstate.WorkspaceChannelScope, fields map[string]any) error
 	ListOperationsForUID(ctx context.Context, uid, kind string, statuses []string) ([]platformstate.OperationRecord, error)
 	GetOperation(ctx context.Context, opID string) (*platformstate.OperationRecord, error)
-	WatchAssignments(ctx context.Context, gatewayID string) (*platformstate.WatchSubscription, error)
+	WatchAggregate(ctx context.Context, aggregate string) (*platformstate.WatchSubscription, error)
 	ReadSizingProfile(ctx context.Context, sizingKey string) (map[string]any, error)
 }
 
@@ -61,22 +67,32 @@ type AgentToolsRunner interface {
 	WebExtract(ctx context.Context, urls []string) (map[string]any, error)
 }
 
+type RuntimePolicy struct {
+	ResolvedPolicy     map[string]any `json:"resolvedPolicy"`
+	ContextTemplateKey string         `json:"contextTemplateKey"`
+	ContextFilePolicy  map[string]any `json:"contextFilePolicy"`
+	Inactive           bool           `json:"inactive,omitempty"`
+}
+
 type FleetDeps struct {
-	Store             FleetBrokerStore
-	Blobs             BlobStore
-	VmHome            VmHomeStore
-	Secrets           secretstore.SecretStore
-	GitHost           *hosts.GiteaGitHost
-	ChatHost          *hosts.MattermostChatHost
-	NpmCapabilities   NpmCacheCapabilityStore
-	AgentTools        AgentToolsRunner
-	Logger            *servicelogger.Logger
-	BrokerLimiter     *middleware.RateLimiter
-	Now               func() time.Time
-	Namespace         string
-	ProvisioningFn    func(ctx context.Context, gatewayID, uid string, report map[string]any) error
-	UsageEventFn      func(ctx context.Context, ev map[string]any) error
-	OnUserProvisioned func(ctx context.Context, uid string) error
+	watches             *assignmentWatches
+	ReadRuntimePolicies func(context.Context, []string) (map[string]RuntimePolicy, error)
+	ProvisioningService bool
+	Store               FleetBrokerStore
+	Blobs               BlobStore
+	VmHome              VmHomeStore
+	Secrets             secretstore.SecretStore
+	GitHost             *hosts.GiteaGitHost
+	ChatHost            *hosts.MattermostChatHost
+	NpmCapabilities     NpmCacheCapabilityStore
+	AgentTools          AgentToolsRunner
+	Logger              *servicelogger.Logger
+	BrokerLimiter       *middleware.RateLimiter
+	Now                 func() time.Time
+	Namespace           string
+	ProvisioningFn      func(ctx context.Context, gatewayID, uid string, report map[string]any) error
+	UsageEventFn        func(ctx context.Context, ev map[string]any) error
+	OnUserProvisioned   func(ctx context.Context, uid string) error
 }
 
 func boundGatewayFromReq(w http.ResponseWriter, r *http.Request, body map[string]any) (middleware.BoundTenant, bool) {
@@ -215,13 +231,55 @@ func (p *PlatformStateFleetStore) GetOperation(ctx context.Context, opID string)
 	return p.Store.Journal.GetOperation(ctx, opID)
 }
 
-func (p *PlatformStateFleetStore) WatchAssignments(ctx context.Context, gatewayID string) (*platformstate.WatchSubscription, error) {
+func (p *PlatformStateFleetStore) WatchAggregate(ctx context.Context, aggregate string) (*platformstate.WatchSubscription, error) {
 	return p.Store.Watch(ctx, platformstate.WatchRequest{
-		Aggregate: "assignments",
-		Filter:    map[string]any{"gatewayId": gatewayID},
+		Aggregate: aggregate,
 	}, platformstate.WatchOptions{})
 }
 
 func (p *PlatformStateFleetStore) ReadSizingProfile(ctx context.Context, sizingKey string) (map[string]any, error) {
 	return p.Store.Config.GetSizingProfile(ctx, sizingKey)
+}
+
+func (p *PlatformStateFleetStore) Transaction(ctx context.Context, label string, fn func(FleetBrokerStore) error) error {
+	return p.Store.Transaction(ctx, platformstate.TransactionOptions{Label: label}, func(tx *platformstate.Store) error { return fn(&PlatformStateFleetStore{Store: tx}) })
+}
+
+func (p *PlatformStateFleetStore) SnapshotChannels(ctx context.Context, slug string) ([]platformstate.WorkspaceChannel, error) {
+	return p.Store.Workspaces.SnapshotChannels(ctx, slug)
+}
+func (p *PlatformStateFleetStore) ProjectAgents(ctx context.Context, uid string) ([]platformstate.UserSecret, error) {
+	return p.Store.Secrets.List(ctx, uid, "project-agent-mattermost")
+}
+func (p *PlatformStateFleetStore) SnapshotModels(ctx context.Context, uid string) (map[string]any, error) {
+	cfg := map[string]any{}
+	cred, err := p.Store.Secrets.GetModelCredential(ctx, uid)
+	if err != nil {
+		return nil, err
+	}
+	if cred != nil && cred.Active {
+		byot := map[string]any{"provider": cred.Provider}
+		if cred.BaseURL != nil {
+			byot["baseUrl"] = *cred.BaseURL
+		}
+		if cred.Model != nil {
+			byot["model"] = *cred.Model
+		}
+		cfg["byot"] = byot
+	}
+	models, err := p.Store.Users.SnapshotAgentModels(ctx, uid)
+	if err != nil {
+		return nil, err
+	}
+	if len(models) > 0 {
+		cfg["agentModels"] = models
+	}
+	return cfg, nil
+}
+func (p *PlatformStateFleetStore) ModelDefaults(ctx context.Context) (map[string]any, error) {
+	m, err := p.Store.Config.GetPlatformConfig(ctx, "models")
+	if err != nil || m == nil {
+		return nil, err
+	}
+	return m.Value, nil
 }

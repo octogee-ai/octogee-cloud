@@ -640,66 +640,6 @@ func handleOpenClawBootHealthy(w http.ResponseWriter, r *http.Request, deps Flee
 	server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func handleEphemeralWriterClaim(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
-	body, err := server.ReadJSONMap(r)
-	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	bound, ok := boundGatewayFromReq(w, r, body)
-	if !ok {
-		return
-	}
-	root, err := deps.Store.GetGatewayRoot(r.Context(), bound.GatewayID)
-	if err != nil || root == nil {
-		server.WriteError(w, http.StatusNotFound, "not_found")
-		return
-	}
-	nowMs := time.Now().UnixMilli()
-	if deps.Now != nil {
-		nowMs = deps.Now().UnixMilli()
-	}
-	claim := map[string]any{
-		"podName":   bound.PodName,
-		"podUid":    bound.PodUID,
-		"claimedAt": nowMs,
-		"leaseId":   randomHexID(12),
-	}
-	if err := deps.Store.PatchGatewayRoot(r.Context(), bound.GatewayID, map[string]any{"ephemeralWriter": claim}, &platformstate.GatewayRootFence{Revision: root.Revision}); err != nil {
-		server.WriteError(w, http.StatusConflict, "claim_conflict")
-		return
-	}
-	server.WriteJSON(w, http.StatusOK, map[string]any{"claim": claim})
-}
-
-func handleUserCheckpoint(w http.ResponseWriter, r *http.Request, deps FleetDeps, field string) {
-	body, err := server.ReadJSONMap(r)
-	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	bound, ok := boundGatewayFromReq(w, r, body)
-	if !ok {
-		return
-	}
-	uid := stringField(body, "uid")
-	user, code, errCode := requireOwnedGatewayUser(r.Context(), deps, bound, uid)
-	if code != http.StatusOK {
-		server.WriteError(w, code, errCode)
-		return
-	}
-	cp, _ := body["checkpoint"].(map[string]any)
-	if cp == nil {
-		server.WriteError(w, http.StatusBadRequest, "checkpoint object required")
-		return
-	}
-	if err := deps.Store.PatchUser(r.Context(), uid, map[string]any{field: cp}, &platformstate.UserFence{Revision: user.Revision}); err != nil {
-		server.WriteError(w, http.StatusConflict, "patch_conflict")
-		return
-	}
-	server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
 func handleVmRuntime(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
 	body, err := server.ReadJSONMap(r)
 	if err != nil {

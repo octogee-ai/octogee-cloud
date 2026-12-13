@@ -11,6 +11,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/usageledger"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
@@ -84,12 +86,7 @@ type ModelGrantResolver interface {
 	Mint(ctx context.Context, gatewayID, ownerUID string, nowMs int64) (OwnerModelBrokerGrant, error)
 }
 
-type RuntimeModelPolicy struct {
-	ResolvedPolicy     map[string]any `json:"resolvedPolicy"`
-	ContextTemplateKey string         `json:"contextTemplateKey"`
-	ContextFilePolicy  map[string]any `json:"contextFilePolicy"`
-	Inactive           bool           `json:"inactive,omitempty"`
-}
+type RuntimeModelPolicy = fleetbroker.RuntimePolicy
 
 type ProductModelAccessReader interface {
 	ReadModelAccess(ctx context.Context, uid string) (string, error)
@@ -152,9 +149,9 @@ func (h *HostedModelGrants) Mint(ctx context.Context, gatewayID, ownerUID string
 }
 
 type HTTPProductModelAccess struct {
-	Endpoint   string
-	ServiceKey string
-	Client     *http.Client
+	Endpoint  string
+	TokenPath string
+	Client    *http.Client
 }
 
 func ProductModelAccessFromEnv(client *http.Client) *HTTPProductModelAccess {
@@ -165,11 +162,13 @@ func ProductModelAccessFromEnv(client *http.Client) *HTTPProductModelAccess {
 	if client == nil {
 		client = &http.Client{Timeout: 3 * time.Second}
 	}
-	return &HTTPProductModelAccess{
-		Endpoint:   u,
-		ServiceKey: strings.TrimSpace(os.Getenv("INTERNAL_SERVICE_KEY")),
-		Client:     client,
+	path := os.Getenv("PRODUCT_MODEL_ACCESS_TOKEN_PATH")
+	if path == "" {
+		path = "/var/run/secrets/product-model-access/token"
 	}
+	local := *client
+	local.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &HTTPProductModelAccess{Endpoint: u, TokenPath: path, Client: &local}
 }
 
 func (p *HTTPProductModelAccess) call(ctx context.Context, payload any) (map[string]any, error) {
@@ -179,9 +178,15 @@ func (p *HTTPProductModelAccess) call(ctx context.Context, payload any) (map[str
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if p.ServiceKey != "" {
-		req.Header.Set("X-Internal-Service-Key", p.ServiceKey)
+	endpoint, err := url.Parse(p.Endpoint)
+	if err != nil || endpoint.Host == "" || (endpoint.Scheme != "http" && endpoint.Scheme != "https") || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" {
+		return nil, errors.New("invalid product model access URL")
 	}
+	token, err := os.ReadFile(p.TokenPath)
+	if err != nil || strings.TrimSpace(string(token)) == "" {
+		return nil, errors.New("product model access token unavailable")
+	}
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
 	resp, err := p.Client.Do(req)
 	if err != nil {
 		return nil, err
@@ -239,8 +244,8 @@ func (p *HTTPProductModelAccess) ReadRuntimePolicies(ctx context.Context, uids [
 			if err := json.Unmarshal(encoded, &pol); err != nil {
 				return nil, err
 			}
-			if !templateKeyRe.MatchString(pol.ContextTemplateKey) {
-				return nil, errors.New("invalid contextTemplateKey")
+			if !validRuntimePolicy(pol) {
+				return nil, errors.New("invalid runtime model policy")
 			}
 			res[uid] = pol
 		}
@@ -487,4 +492,30 @@ func NewModelKeyIssuerHandler(deps ModelKeyIssuerDeps) http.Handler {
 func stringValue(v any) string {
 	s, _ := v.(string)
 	return s
+}
+
+func validRuntimePolicy(pol RuntimeModelPolicy) bool {
+	p := pol.ResolvedPolicy
+	week, wok := p["spendWeekUsd"].(float64)
+	window, vok := p["spendWindowUsd"].(float64)
+	tool, tok := p["toolAccess"].(bool)
+	fallback, fok := p["houseFallback"].(bool)
+	if !wok || !vok || !tok || !fok || week < 0 || window < 0 || (p["modelAccess"] != "catalog" && p["modelAccess"] != "house_only") {
+		return false
+	}
+	if pol.Inactive && (tool || fallback || week != 0 || window != 0 || p["modelAccess"] != "house_only") {
+		return false
+	}
+	template, _ := pol.ContextFilePolicy["templateKey"].(string)
+	files, ok := pol.ContextFilePolicy["removedFiles"].([]any)
+	if !ok || !templateKeyRe.MatchString(template) || !templateKeyRe.MatchString(pol.ContextTemplateKey) {
+		return false
+	}
+	for _, v := range files {
+		file, _ := v.(string)
+		if !contextFileRe.MatchString(file) {
+			return false
+		}
+	}
+	return true
 }
