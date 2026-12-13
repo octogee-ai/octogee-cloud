@@ -137,6 +137,18 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 		if target == nil || target.Allocation == nil || target.Allocation.ClaimedByUID != user || !strings.HasPrefix(target.Allocation.LeaseID, "operator-") {
 			t.Fatal("missing isolated allocation")
 		}
+		d.env = map[string]string{"GATEWAY_VM_SPEC_JSON": "{}"}
+		record, err := d.stampRuntime(ctx, *target, false)
+		check(err)
+		if record == nil || value(record.Runtime) != "cluster" || record.VMSpec != nil {
+			t.Fatal("named cluster profile was treated as a VM")
+		}
+		stamped, err := d.stampRuntime(ctx, *target, false)
+		check(err)
+		if stamped.Revision != record.Revision {
+			t.Fatal("repeated runtime stamp")
+		}
+		d.env = nil
 
 	})
 	uid, slug, epoch := "u-test", "fixture", 0

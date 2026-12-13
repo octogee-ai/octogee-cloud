@@ -212,7 +212,8 @@ func (d *deploymentReconciler) recordDeployment(ctx context.Context, root platfo
 			lifecycle = "serving"
 		}
 		spec := map[string]any{"releaseName": helm.ReleaseNameForGateway(id), "deploymentName": "octogee-gateway-" + id, "gatewayServiceName": "octogee-gateway-" + id, "gatewayEdgeServiceName": "gateway-edge-" + id, "serviceAccountName": opts.ServiceAccountName, "imageRepository": opts.ImageRepository, "imageTag": opts.ImageTag, "replicas": *opts.Replicas, "availableReplicas": available, "lastAppliedAt": now}
-		base := map[string]any{"gatewayId": id, "release": root.DesiredRelease, "lifecycle": lifecycle, "createdAt": now, "createdByOperationId": nil, "helm": spec, "heartbeat": map[string]any{"status": "unknown", "lastHeartbeatAt": nil, "version": nil, "openclawVersion": nil, "internalUrl": nil, "startedAt": nil, "mountedCustomers": []string{}, "migratingIn": []string{}}, "lastError": map[string]any{"message": nil, "at": nil}}
+		base := initialRegistry(id, now)
+		base["release"], base["lifecycle"], base["helm"], base["runtime"] = root.DesiredRelease, lifecycle, spec, "cluster"
 		patch := map[string]any{"release": root.DesiredRelease, "helm": spec}
 		if live && root.DesiredStatus != "paused" {
 			patch["lifecycle"] = lifecycle
@@ -263,14 +264,16 @@ func (d *deploymentReconciler) tick(ctx context.Context) error {
 }
 func (d *deploymentReconciler) reconcile(ctx context.Context, root platformstate.GatewayRoot, current map[string]helm.HelmInstance) error {
 	id := root.GatewayID
-	rt, err := d.store.FleetRegistry.Get(ctx, id)
+	_, installed := current[id]
+	pods := d.cache.ListGatewayPods(id)
+	rt, err := d.stampRuntime(ctx, root, installed || len(pods) > 0)
 	if err != nil {
 		return err
 	}
-	if (rt != nil && value(rt.Runtime) == "gce-vm") || rt == nil && root.GatewayClass == "isolated" && d.env["GATEWAY_VM_SPEC_JSON"] != "" {
-		if _, exists := current[id]; exists || len(d.cache.ListGatewayPods(id)) > 0 {
-			return errors.New("conflicting Kubernetes and VM runtimes")
-		}
+	if rt == nil || rt.Runtime == nil {
+		return errors.New("gateway runtime stamp lost")
+	}
+	if *rt.Runtime == "gce-vm" {
 		return d.observeVM(ctx, root, rt)
 	}
 	rel, err := d.store.Gateways.GetRelease(ctx, id, root.DesiredRelease)
@@ -284,7 +287,6 @@ func (d *deploymentReconciler) reconcile(ctx context.Context, root platformstate
 	if item, ok := current[id]; ok {
 		observed = &item
 	}
-	pods := d.cache.ListGatewayPods(id)
 	if err := d.recordClusterObservation(ctx, rt, pods); err != nil {
 		return err
 	}
@@ -295,7 +297,11 @@ func (d *deploymentReconciler) reconcile(ctx context.Context, root platformstate
 	proof := rel.Payload
 	if convergence.ResolveGatewayImageProfile(root) == "isolated" {
 		if p, ok := proof["profileImages"].(map[string]any); ok {
-			if iso, ok := p["isolated"].(map[string]any); ok {
+			iso, ok := p["isolated"].(map[string]any)
+			if !ok {
+				iso, ok = p["builder"].(map[string]any)
+			}
+			if ok {
 				proof = map[string]any{"imageRepository": iso["imageRepository"], "imageTag": iso["imageTag"], "gatewayEdgeImage": rel.Payload["gatewayEdgeImage"]}
 			}
 		}
