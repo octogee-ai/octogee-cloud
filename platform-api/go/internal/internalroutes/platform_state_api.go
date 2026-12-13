@@ -156,36 +156,7 @@ func registerPlatformUserRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 
-	mux.HandleFunc("POST /users/{uid}/self-deletion", func(w http.ResponseWriter, r *http.Request) {
-		uid := r.PathValue("uid")
-		body, err := server.ReadJSONMap(r)
-		if err != nil {
-			server.WriteError(w, http.StatusBadRequest, "invalid_request")
-			return
-		}
-		nowMs := time.Now().UnixMilli()
-		if deps.Now != nil {
-			nowMs = deps.Now().UnixMilli()
-		}
-		job := map[string]any{
-			"deletionId":  randomPlatformID("del-"),
-			"version":     1,
-			"uid":         uid,
-			"status":      "pending",
-			"requestedAt": nowMs,
-			"eraseAfter":  nowMs + 30*24*3600*1000,
-			"requestedBy": uid,
-		}
-		for k, v := range body {
-			job[k] = v
-		}
-		if err := deps.Store.CreateDeletionJob(r.Context(), job); err != nil {
-			server.WriteError(w, http.StatusConflict, "deletion_create_failed")
-			return
-		}
-		server.WriteJSON(w, http.StatusCreated, map[string]any{"deletion": job})
-	})
-
+	mux.HandleFunc("POST /users/{uid}/self-deletion", deps.scheduleSelfDeletion)
 	registerUserLeaseRoutes(mux, deps)
 	mux.HandleFunc("POST /users/{uid}/byot-sync", deps.syncModelCredential)
 }

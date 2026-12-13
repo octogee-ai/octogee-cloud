@@ -73,7 +73,7 @@ type PlatformStateAPIStore interface {
 	GetModelCredential(ctx context.Context, uid string) (*platformstate.ModelCredentialRecord, error)
 	LeaseStore
 	LeaseTransaction(context.Context, func(LeaseStore) error) error
-	CreateDeletionJob(ctx context.Context, job map[string]any) error
+	ScheduleDeletion(context.Context, string, map[string]any, int64) (deletionResult, error)
 	FindByAgent(context.Context, string, string) (*platformstate.PlatformUserRecord, error)
 	GetFleetRegistry(context.Context, string) (*platformstate.FleetRegistryRecord, error)
 	PutScheduleTicket(context.Context, platformstate.GatewayTicket) error
@@ -90,18 +90,19 @@ type PlatformStateExternalDeps interface {
 }
 
 type PlatformStateAPIDeps struct {
-	ReadRuntimePolicies func(context.Context, []string) (map[string]fleetbroker.RuntimePolicy, error)
-	Publisher           hosts.GitCheckpointPublisher
-	ReadFreshToken      func(context.Context, string, string) (string, string, error)
-	Github              *projects.GithubClient
-	ProjectCreator      http.Handler
-	Intents             projects.DeliveryIntentsStore
-	Store               PlatformStateAPIStore
-	ChatHost            *hosts.MattermostChatHost
-	GitHost             *hosts.GiteaGitHost
-	Secrets             secretstore.SecretStore
-	External            PlatformStateExternalDeps
-	Now                 func() time.Time
+	RevokeConnectorGrants func(context.Context, string) error
+	ReadRuntimePolicies   func(context.Context, []string) (map[string]fleetbroker.RuntimePolicy, error)
+	Publisher             hosts.GitCheckpointPublisher
+	ReadFreshToken        func(context.Context, string, string) (string, string, error)
+	Github                *projects.GithubClient
+	ProjectCreator        http.Handler
+	Intents               projects.DeliveryIntentsStore
+	Store                 PlatformStateAPIStore
+	ChatHost              *hosts.MattermostChatHost
+	GitHost               *hosts.GiteaGitHost
+	Secrets               secretstore.SecretStore
+	External              PlatformStateExternalDeps
+	Now                   func() time.Time
 }
 
 func requireProductAPIActor(w http.ResponseWriter, r *http.Request) bool {
@@ -302,9 +303,6 @@ func (a *FullPlatformStateAdapter) SetActivationLease(ctx context.Context, uid s
 }
 func (a *FullPlatformStateAdapter) GetAssignment(ctx context.Context, gw, uid string) (*platformstate.GatewayAssignment, error) {
 	return a.Store.Gateways.GetAssignment(ctx, gw, uid)
-}
-func (a *FullPlatformStateAdapter) CreateDeletionJob(ctx context.Context, job map[string]any) error {
-	return a.Store.Jobs.CreateDeletion(ctx, job)
 }
 
 func (a *FullPlatformStateAdapter) FindByAgent(ctx context.Context, id, gw string) (*platformstate.PlatformUserRecord, error) {

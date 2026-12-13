@@ -76,3 +76,30 @@ func TestFreshToken(t *testing.T) {
 		})
 	}
 }
+
+func TestRevokeForDeletion(t *testing.T) {
+	enc, err := secretstore.NewRootKeyEncryptor("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
+	if err != nil {
+		t.Fatal(err)
+	}
+	refresh, err := enc.Encrypt(t.Context(), "fixture refresh", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &fakeStore{current: &platformstate.UserSecret{Kind: "connector", EncryptedRefreshToken: &refresh}}
+	calls := 0
+	reader := &Reader{Store: store, Encryptor: enc, Client: &http.Client{Transport: provider(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if r.URL.String() != "https://oauth2.googleapis.com/revoke" || r.Method != "POST" || r.FormValue("token") != "fixture refresh" {
+			t.Fatal("unexpected provider revoke")
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(""))}, nil
+	})}}
+	if err := reader.RevokeForDeletion(t.Context(), "u1"); err != nil {
+		t.Fatal(err)
+	}
+	store.current = nil
+	if err := reader.RevokeForDeletion(t.Context(), "u1"); err != nil || calls != 1 {
+		t.Fatal(calls, err)
+	}
+}

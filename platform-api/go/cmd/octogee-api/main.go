@@ -425,7 +425,7 @@ func main() {
 		CreateLimiter:   middleware.NewRateLimiter(30, time.Minute, nil, logger),
 		Logger:          logger,
 	}
-	platformDeps := internalroutes.PlatformStateAPIDeps{ReadFreshToken: connectorReader.ReadFreshToken, Github: projects.NewGithubClient(nil), Store: fullPlatformAdapter, ChatHost: chatHost, GitHost: gitHost, Secrets: secrets, Intents: projectsDeps.DeliveryIntents}
+	platformDeps := internalroutes.PlatformStateAPIDeps{RevokeConnectorGrants: connectorReader.RevokeForDeletion, ReadFreshToken: connectorReader.ReadFreshToken, Github: projects.NewGithubClient(nil), Store: fullPlatformAdapter, ChatHost: chatHost, GitHost: gitHost, Secrets: secrets, Intents: projectsDeps.DeliveryIntents}
 	projectsDeps.ProvisionAgent = platformDeps.ProvisionProjectAgent
 	platformDeps.ProjectCreator = projects.NewProductProjectHandler(projectsDeps)
 	projectsHandler := projects.NewProjectsHandler(projectsDeps)

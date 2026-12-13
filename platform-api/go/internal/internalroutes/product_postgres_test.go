@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -142,6 +143,7 @@ func TestPostgresProductBroker(t *testing.T) {
 	if current != nil {
 		t.Fatal("attachment session survived revocation")
 	}
+	t.Run("self-deletion", func(t *testing.T) { exerciseSelfDeletion(t, db) })
 
 }
 
@@ -275,5 +277,91 @@ func exerciseProjectLifecycle(t *testing.T, db *platformstate.Store) {
 	must(err)
 	if !revoked || !removed || !archived || !chatRevoked || !gitRevoked || len(channels) != 0 || len(members) != 0 {
 		t.Fatalf("cleanup incomplete: bot %t repo %t channel %t chat %t git %t", revoked, removed, archived, chatRevoked, gitRevoked)
+	}
+}
+
+type observedDeletions struct {
+	*FullPlatformStateAdapter
+	t *testing.T
+}
+
+func (s observedDeletions) ScheduleDeletion(ctx context.Context, uid string, product map[string]any, now int64) (deletionResult, error) {
+	out, err := s.FullPlatformStateAdapter.ScheduleDeletion(ctx, uid, product, now)
+	if err != nil {
+		s.t.Log(err)
+	}
+	return out, err
+}
+
+func exerciseSelfDeletion(t *testing.T, db *platformstate.Store) {
+	ctx := t.Context()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(db.Transaction(ctx, platformstate.TransactionOptions{Label: "self-deletion-fixture"}, func(tx *platformstate.Store) error {
+		if err := tx.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{UID: "u1", Slug: "alice", GatewayID: "gw1", State: "serving", Source: "onboarding", Epoch: 1, CreatedAt: 1000, UpdatedAt: 1000}); err != nil {
+			return err
+		}
+		return tx.Users.SetGatewayMirror(ctx, "u1", map[string]any{"gatewayId": "gw1", "gatewayAssignedAt": 1000}, nil)
+	}))
+	var revoked atomic.Int32
+	h := NewPlatformStateAPIHandler(PlatformStateAPIDeps{Store: observedDeletions{&FullPlatformStateAdapter{Store: db}, t}, Now: func() time.Time { return time.UnixMilli(2000) }, RevokeConnectorGrants: func(ctx context.Context, uid string) error {
+		if uid != "u1" {
+			t.Error(uid)
+		}
+		revoked.Add(1)
+		return nil
+	}})
+	results := make(chan *httptest.ResponseRecorder, 2)
+	for range 2 {
+		go func() {
+			results <- productCall(h, "POST", "/users/u1/self-deletion", `{"uid":"other","eraseAfter":1,"eraseNow":true,"productContext":{"test":true}}`)
+		}()
+	}
+	wins := 0
+	for range 2 {
+		r := <-results
+		switch r.Code {
+		case 409:
+			continue
+		case 200:
+			if !strings.Contains(r.Body.String(), `"status":"scheduled"`) {
+				t.Error(r.Body.String())
+			}
+			wins++
+		default:
+			t.Fatalf("%d %s", r.Code, r.Body.String())
+		}
+	}
+	if wins != 1 || revoked.Load() != 1 {
+		t.Fatal(wins, revoked.Load())
+	}
+	u, err := db.Users.Get(ctx, "u1")
+	must(err)
+	if u.AccountLifecycle == nil || u.AccountLifecycle.Status != "deletion_scheduled" || u.Gateway != nil {
+		t.Fatal("lifecycle not suspended or assignment retained")
+	}
+	assignment, err := db.Gateways.GetAssignment(ctx, "gw1", "u1")
+	must(err)
+	if assignment != nil {
+		t.Fatal("still assigned")
+	}
+	job, err := db.Jobs.GetDeletion(ctx, u.AccountLifecycle.DeletionID)
+	must(err)
+	if job == nil || job.ProductContext["test"] != true || job.EraseAfter != 2000+retentionMs || job.Status != "suspension_pending" || job.CurrentGatewayID == nil || *job.CurrentGatewayID != "gw1" {
+		t.Fatalf("bad job %+v", job)
+	}
+	ops, err := db.Journal.ListOperationsForUID(ctx, "u1", "", []string{"pending"})
+	must(err)
+	if len(ops) != 2 {
+		t.Fatal("missing operations", ops)
+	}
+	for _, op := range ops {
+		if op.Input["deletionId"] != job.DeletionID || op.Kind == "erase-user" && (op.NextAttemptAt == nil || *op.NextAttemptAt != job.EraseAfter) {
+			t.Fatal(op)
+		}
 	}
 }

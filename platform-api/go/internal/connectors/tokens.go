@@ -224,3 +224,42 @@ func (r *Reader) reread(ctx context.Context, uid, id, old string) (string, strin
 	value, err := r.Encryptor.Decrypt(ctx, *latest.EncryptedAccessToken, "")
 	return value, "", err
 }
+
+func (r *Reader) RevokeForDeletion(ctx context.Context, uid string) error {
+	grant, err := r.Store.Get(ctx, uid, "google")
+	if err != nil || grant == nil {
+		return err
+	}
+	if grant.Kind != "connector" || r.Encryptor == nil {
+		return errors.New("connector revocation unavailable")
+	}
+	ciphertext := grant.EncryptedRefreshToken
+	if ciphertext == nil || *ciphertext == "" {
+		ciphertext = grant.EncryptedAccessToken
+	}
+	if ciphertext == nil || *ciphertext == "" {
+		return nil
+	}
+	token, err := r.Encryptor.Decrypt(ctx, *ciphertext, "")
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://oauth2.googleapis.com/revoke", strings.NewReader(url.Values{"token": {token}}.Encode()))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	client := r.Client
+	if client == nil {
+		client = &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		return errors.New("connector provider revocation failed")
+	}
+	return nil
+}

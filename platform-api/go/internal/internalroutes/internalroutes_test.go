@@ -217,8 +217,8 @@ func (m *mockPlatformStore) SetActivationLease(_ context.Context, uid string, le
 func (m *mockPlatformStore) GetAssignment(_ context.Context, gw, uid string) (*platformstate.GatewayAssignment, error) {
 	return &platformstate.GatewayAssignment{GatewayID: gw, UID: uid, Epoch: 7, State: "serving"}, nil
 }
-func (m *mockPlatformStore) CreateDeletionJob(_ context.Context, _ map[string]any) error {
-	return nil
+func (m *mockPlatformStore) ScheduleDeletion(context.Context, string, map[string]any, int64) (deletionResult, error) {
+	return deletionResult{code: 404, reason: "not_found"}, nil
 }
 func TestPlatformStateAPIAndGiteaAdminRoutes(t *testing.T) {
 	slug := "alice"

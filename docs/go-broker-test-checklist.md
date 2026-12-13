@@ -23,11 +23,13 @@ The Go platform API now registers the product routes in shared/server/platform-a
 - [x] Verify the supervisor Git request payload, standby scopes, checkpoint repositories and provisioning service repository checks. A local Git HTTP test in the supervisor also checks authenticated clone, staged checkout, no overwrite, receipt and checkpoint branch.
 - [x] Verify agent binding and fresh project account activation reports in the supervisor. Apply model policy on mount and signed sync under the supervisor config lease.
 
+- [x] Exercise concurrent self-deletion requests, a single suspension, delayed erasure, lifecycle and assignment changes, audit and connector revocation with PostgreSQL and a fixture provider. Verify deferred migration cancellation.
+
 ## Remaining behavior checks
 
 - [ ] Exercise activation requests against a live fleet controller, including source assignment changes and duplicate demand during a return.
-- [ ] Verify self-deletion dispatch, provider suspension and display fields for the default agent. Current PostgreSQL identity rows persist the external ID and timestamps only.
-- [ ] Exercise BYOT sync and provider refresh in TEST. A clone during a cancelled migration is refused pending deferred cancellation parity. Test OAuth profile restoration and isolated runtime provider materialization. A changed checkout source needs reconciliation before the supervisor accepts it.
+- [ ] Verify the fleet workers for suspend-user and erase-user, provider suspension and display fields for the default agent. Current PostgreSQL identity rows persist the external ID and timestamps only.
+- [ ] Exercise BYOT sync and provider refresh in TEST. Test OAuth profile restoration and isolated runtime provider materialization. A changed checkout source needs reconciliation before the supervisor accepts it.
 - [ ] Validate project lifecycle and GitHub export against disposable TEST repositories.
 - [ ] Verify control session expiration and end-to-end conversation delivery in TEST.
 - [ ] Check isolated diskless migration preflight, durable restore authorization and prelaunch placement. Shared source recovery Doctor requests fail closed until recovery custody checks are ported.

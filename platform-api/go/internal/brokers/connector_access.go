@@ -36,7 +36,7 @@ func cloneRuntimeMatches(ctx context.Context, store ConnectorTokenBrokerStore, b
 	}
 	matches := 0
 	for _, op := range ops {
-		if op.Kind == "migrate-user" && op.Status == "running" && op.Input["uid"] == uid && op.Input["fromGatewayId"] == user.Gateway.GatewayID && op.Input["toGatewayId"] == b.GatewayID && op.CutoverCommittedAt == nil && op.CancellationRequestedAt == nil {
+		if op.Kind == "migrate-user" && op.Status == "running" && op.Input["uid"] == uid && op.Input["fromGatewayId"] == user.Gateway.GatewayID && op.Input["toGatewayId"] == b.GatewayID && op.CutoverCommittedAt == nil && (op.CancellationRequestedAt == nil || op.MigrationCancellationDeferred()) {
 			matches++
 		}
 	}
