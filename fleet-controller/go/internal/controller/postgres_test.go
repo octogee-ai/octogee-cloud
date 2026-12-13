@@ -267,6 +267,7 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	check(db.Journal.PatchOperation(ctx, moveID, map[string]any{"status": "succeeded", "completedAt": 105}, &platformstate.OperationFence{Revision: moveOp.Revision}))
 	t.Run("lease transitions", func(t *testing.T) { verifyPostgresLeases(t, &d, uid) })
 	t.Run("shared-moves", func(t *testing.T) { testSharedMoves(t, db) })
+	t.Run("shared-scaler", func(t *testing.T) { testSharedScaler(t, db) })
 }
 
 func verifyPostgresLeases(t *testing.T, d *deploymentReconciler, uid string) {
@@ -401,5 +402,86 @@ func verifyPostgresLeases(t *testing.T, d *deploymentReconciler, uid string) {
 	check(err)
 	if more || len(records) != 2 || records[0]["kind"] != "returned" || records[1]["kind"] != "activated" {
 		t.Fatalf("bad placement receipts %+v", records)
+	}
+}
+
+func testSharedScaler(t *testing.T, db *platformstate.Store) {
+	ctx := t.Context()
+	now := time.Now()
+	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, Now: func() time.Time { return now }, InternalServiceKey: "fixture", ControllerStartedAt: now.UnixMilli() + 1, PlatformArtifact: map[string]any{"imageRepository": "reg/demo", "imageTag": "abcd1234"}}).Handler()
+	const source = "shared-aaaaaabbbbbb"
+	const slot = "shared-aaaaaacccccc"
+	const departed = "shared-ddddddcccccc"
+	const pair = `[{"sourceGatewayId":"` + source + `","targetGatewayId":"` + slot + `","updatedAt":100}]`
+	post := func(path, body string, want int) map[string]any {
+		t.Helper()
+		req := httptest.NewRequest("POST", "/api/admin/shared-gateways"+path, strings.NewReader(body))
+		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		var out map[string]any
+		if rec.Code != want || json.Unmarshal(rec.Body.Bytes(), &out) != nil {
+			t.Fatalf("%s: wanted %d, received %d %s", path, want, rec.Code, rec.Body.String())
+		}
+		return out
+	}
+	for _, id := range []string{source, departed} {
+		if err := db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": id, "createdBy": "fixture", "updatedBy": "fixture", "createdAt": 100, "updatedAt": 100, "configSchemaVersion": 1, "gatewayClass": "shared", "desiredStatus": "running", "latestRelease": 1, "desiredRelease": 1, "imageProfile": "standard", "agentStoreShardId": "agent_store_03"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const request = `{"reason":"platform-replacement","gatewayId":"` + slot + `","replacesGatewayId":"` + source + `","automationState":{"expectedSequence":null,"replacements":` + pair + `}}`
+	post("", strings.Replace(request, pair, "[]", 1), 409)
+	post("", strings.Replace(request, "{", `{"agentStoreShardId":"agent_store_01",`, 1), 409)
+	added := post("", request, 202)
+	op, err := db.Journal.GetOperation(ctx, added["operationId"].(string))
+	if err != nil || op == nil || op.Input["replacesGatewayId"] != source || op.Input["source"] != "shared-pool-scaler" || value(op.CreatedBy) != "glm-controller-shared-pool-scaler" {
+		t.Fatalf("operation %+v %v", op, err)
+	}
+	root, err := db.Gateways.GetRoot(ctx, slot)
+	if err != nil || root == nil || value(root.AgentStoreShardID) != "agent_store_03" {
+		t.Fatalf("replacement %+v %v", root, err)
+	}
+	complete := "/" + slot + "/add-operations/" + op.ID + "/complete"
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(db.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "running", "startedAt": now.UnixMilli(), "steps": []any{map[string]any{"status": "running", "name": "mint"}}}, opFence(*op)))
+	d := deploymentReconciler{now: time.Now, store: db}
+	replicas := 1
+	check(d.recordDeployment(ctx, *root, helm.UpsertInstanceOpts{Replicas: &replicas, GatewayID: slot, ImageTag: "abcd1234", ImageRepository: "reg/demo"}, true))
+	for _, ver := range []string{"wrong", "abcd1234"} {
+		check(db.FleetRegistry.RecordHeartbeat(ctx, slot, map[string]any{"version": ver, "status": "ready"}))
+		if ver == "wrong" {
+			post(complete, "{}", 409)
+		} else {
+			post(complete, "{}", 200)
+		}
+	}
+	op, err = db.Journal.GetOperation(ctx, op.ID)
+	if err != nil || op.Status != "succeeded" || op.Output["mintRecovery"] != "healthy-slot-runtime" || op.Steps[0].(map[string]any)["status"] != "done" {
+		t.Fatalf("missing mint recovery %+v %v", op, err)
+	}
+	const drain = `{"decision":"begin-drain","expectedUpdatedAt":100,"expectedAssignmentCount":0,"automationState":{"expectedSequence":1,"replacements":` + pair + `}}`
+	post("/"+source+"/desired-status", strings.Replace(drain, "Count\":0", "Count\":1", 1), 409)
+	post("/"+source+"/desired-status", drain, 200)
+	post("/"+departed+"/retire", `{"expectedUpdatedAt":100}`, 400)
+	post("/"+departed+"/retire", `{"expectedUpdatedAt":100,"expectedAutomationSequence":1}`, 409)
+	post("/"+departed+"/retire", `{"expectedUpdatedAt":100,"expectedAutomationSequence":2,"expectedAssignmentCount":0}`, 202)
+	const finish = `{"departedGatewayId":"` + source + `","expectedAutomationSequence":2}`
+	path := "/replacements/" + source + "/finish"
+	post(path, finish, 409)
+	if err := db.Gateways.DeleteRoot(ctx, source, nil); err != nil {
+		t.Fatal(err)
+	}
+	post(path, finish, 200)
+	post(path, finish, 409)
+	state, err := db.ControllerState.GetSharedPoolScaler(ctx)
+	if err != nil || state == nil || state.ActionSequence != 3 || len(state.Replacements) != 0 || state.LastAction["gatewayId"] != source {
+		t.Fatalf("bad scaler state %+v %v", state, err)
 	}
 }
