@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -325,13 +326,44 @@ func handleGetUserPlacements(deps *ServerDeps) http.HandlerFunc {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "User not found"})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"items":          []any{},
-			"hasMore":        false,
-			"lease":          user.ActivationLease,
-			"retryAvailable": false,
-			"generatedAt":    deps.Now().UTC().Format(time.RFC3339Nano),
-		})
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		if limit == 0 {
+			limit = 50
+		}
+		receipts, more, err := deps.Store.Users.ListPlacementReceipts(ctx, uid, max(1, min(limit, 200)))
+		if err != nil {
+			writeClientError(w, 500, errInternalError, err.Error())
+			return
+		}
+		for _, row := range receipts {
+			row["id"], row["userSlug"] = row["receiptId"], row["builderSlug"]
+			for _, k := range []string{"receiptId", "builderSlug", "schemaVersion", "entitlementTier", "requestedAt"} {
+				delete(row, k)
+			}
+		}
+		var lease map[string]any
+		retry := false
+		if l := user.ActivationLease; l != nil {
+			lease = map[string]any{}
+			for _, k := range []string{"leaseId", "generation", "status", "cause", "sizingTier", "targetGatewayId"} {
+				lease[k] = l[k]
+			}
+			last, _ := l["lastError"].(map[string]any)
+			lease["error"] = last["message"]
+			if l["status"] == "failed" {
+				target := asString(l["targetGatewayId"])
+				retry = target == ""
+				if !retry {
+					root, err := deps.Store.Gateways.GetRoot(ctx, target)
+					if err != nil {
+						writeClientError(w, 500, errInternalError, err.Error())
+						return
+					}
+					retry = root == nil
+				}
+			}
+		}
+		writeJSON(w, 200, map[string]any{"items": receipts, "hasMore": more, "lease": lease, "retryAvailable": retry, "generatedAt": deps.Now().UTC().Format(time.RFC3339Nano)})
 	}
 }
 

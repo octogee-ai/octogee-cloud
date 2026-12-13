@@ -184,9 +184,9 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("POST /isolated-gateways/{id}/retire-owned", handleEnqueueGatewayAction(&deps, "retire-owned-isolated-gateway"))
 	adminMux.HandleFunc("POST /isolated-gateways/{id}/recover-unreachable", handleEnqueueGatewayAction(&deps, "recover-unreachable-isolated-gateway"))
 
-	adminMux.HandleFunc("POST /users/{uid}/activation-lease/advance", handleEnqueueUserAction(&deps, "advance-activation-lease", http.StatusAccepted))
-	adminMux.HandleFunc("POST /users/{uid}/activation-lease/complete", handleEnqueueUserAction(&deps, "complete-activation-lease", http.StatusAccepted))
-	adminMux.HandleFunc("POST /users/{uid}/activation-lease/fail", handleEnqueueUserAction(&deps, "fail-activation-lease", http.StatusAccepted))
+	adminMux.HandleFunc("POST /users/{uid}/activation-lease/advance", handleLeaseCommand(&deps, "advance"))
+	adminMux.HandleFunc("POST /users/{uid}/activation-lease/complete", handleLeaseCommand(&deps, "complete"))
+	adminMux.HandleFunc("POST /users/{uid}/activation-lease/fail", handleLeaseCommand(&deps, "fail"))
 	adminMux.HandleFunc("POST /users/{uid}/activation-lease/fail-and-park", handleEnqueueUserAction(&deps, "fail-and-park-activation-lease", http.StatusAccepted))
 	adminMux.HandleFunc("POST /users/{uid}/activation-lease/sizing-transition", handleEnqueueUserAction(&deps, "sizing-transition-activation-lease", http.StatusAccepted))
 	adminMux.HandleFunc("POST /users/{uid}/activation-lease/return", handleLeaseReturn(&deps))

@@ -158,6 +158,15 @@ func opFence(op platformstate.OperationRecord) *platformstate.OperationFence {
 	return &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{op.Status}, HasStartedAt: true, StartedAt: op.StartedAt}
 }
 func (d *deploymentReconciler) operationTick(ctx context.Context) error {
+	cfg, err := d.store.Config.GetOrchestrator(ctx)
+	if err != nil {
+		return err
+	}
+	if cfg != nil && cfg.PlacementAutomationOwner == "client" && cfg.PlacementAutomationYieldedAt == nil {
+		if err := d.store.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationYieldedAt": d.now().UnixMilli()}, cfg.Revision); err != nil {
+			return err
+		}
+	}
 	ops, err := d.store.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
 	if err != nil {
 		return err

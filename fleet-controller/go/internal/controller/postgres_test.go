@@ -236,4 +236,74 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	if len(pending) > 0 {
 		t.Fatal("schedule marked for repeated restoration")
 	}
+	t.Run("lease transitions", func(t *testing.T) { verifyPostgresLeases(t, &d, uid) })
+}
+
+func verifyPostgresLeases(t *testing.T, d *deploymentReconciler, uid string) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	db := d.store
+	meta := adminapi.NewResolvedUserAccountStore()
+	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: d.now, AccountMeta: meta}).Handler()
+	api := func(path, body string, want int) map[string]any {
+		t.Helper()
+		method := "POST"
+		if body == "" {
+			method = "GET"
+		}
+		req := httptest.NewRequest(method, "/api/admin/"+path, strings.NewReader(body))
+		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("%s got %d want %d: %s", path, rec.Code, want, rec.Body.String())
+		}
+		var out map[string]any
+		check(json.Unmarshal(rec.Body.Bytes(), &out))
+		return out
+	}
+	advance := "users/" + uid + "/activation-lease/advance"
+	active := `{"leaseId":"lease","generation":2,"fromStatus":"provisioning","toStatus":"active"}`
+	api(advance, active, 409)
+	if api("placement-automation/owner", `{"owner":"client"}`, 200)["phase"] != "handoff-pending" {
+		t.Fatal("owner changed before controller yielded")
+	}
+	api(advance, active, 409)
+	check(d.operationTick(ctx))
+	if api("placement-automation", "", 200)["phase"] != "client" {
+		t.Fatal("did not yield")
+	}
+	check(db.Users.SetActivationLease(ctx, uid, map[string]any{"leaseId": "lease", "generation": 2, "status": "provisioning", "targetGatewayId": "gw-test", "requestedAt": 1, "pendingDemand": map[string]any{"cause": "chat", "eventKey": "wake", "observedAt": 5}}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
+	api(advance, strings.Replace(active, ":2", ":1", 1), 409)
+	api(advance+"?dryRun=true", active, 200)
+	api(advance, active, 200)
+	api(advance, active, 200)
+	api(advance, `{"leaseId":"lease","generation":2,"fromStatus":"active","toStatus":"returning"}`, 200)
+	complete := "users/" + uid + "/activation-lease/complete"
+	body := `{"leaseId":"lease","generation":2,"targetGatewayId":"gw-test"}`
+	api(complete, body, 409)
+	key := "small"
+	meta.Set(uid, adminapi.ResolvedAccountMetadata{SizingKey: &key})
+	api(complete, body, 200)
+	api(complete, body, 409)
+	u, err := db.Users.Get(ctx, uid)
+	check(err)
+	if u.ActivationLease["status"] != "requested" || number(u.ActivationLease["generation"]) != 3 || number(u.ActivationLease["sourceAssignmentEpoch"]) != 1 || u.ActivationLease["eventKey"] != "wake" {
+		t.Fatal("pending wake did not cross return")
+	}
+	history := api("users/"+uid+"/placements?limit=1", "", 200)
+	if history["hasMore"] != true || len(history["items"].([]any)) != 1 {
+		t.Fatal("missing placement pagination")
+	}
+	records, more, err := db.Users.ListPlacementReceipts(ctx, uid, 10)
+	check(err)
+	if more || len(records) != 2 || records[0]["kind"] != "returned" || records[1]["kind"] != "activated" {
+		t.Fatalf("bad placement receipts %+v", records)
+	}
 }

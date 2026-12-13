@@ -276,63 +276,69 @@ func handleGetUserDistribution(deps *ServerDeps) http.HandlerFunc {
 	}
 }
 
+func placementOwnership(cfg *platformstate.OrchestratorConfig) map[string]any {
+	owner := "fleet-controller"
+	var yielded *int64
+	if cfg != nil {
+		if cfg.PlacementAutomationOwner != "" {
+			owner = cfg.PlacementAutomationOwner
+		}
+		yielded = cfg.PlacementAutomationYieldedAt
+	}
+	phase := owner
+	if owner == "client" && yielded == nil {
+		phase = "handoff-pending"
+	}
+	return map[string]any{"owner": owner, "phase": phase, "yieldedAt": yielded}
+}
 func handleGetPlacementAutomation(deps *ServerDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		cfg, err := deps.Store.Config.GetOrchestrator(r.Context())
 		if err != nil {
-			writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
+			writeClientError(w, 500, errInternalError, err.Error())
 			return
 		}
-		owner := "fleet-controller"
-		var yieldedAt any
-		if cfg != nil && cfg.PlacementAutomationOwner != "" {
-			owner = cfg.PlacementAutomationOwner
-		}
-		if cfg != nil && cfg.PlacementAutomationYieldedAt != nil {
-			yieldedAt = *cfg.PlacementAutomationYieldedAt
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"owner":     owner,
-			"yieldedAt": yieldedAt,
-		})
+		writeJSON(w, 200, placementOwnership(cfg))
 	}
 }
-
 func handleSetPlacementAutomationOwner(deps *ServerDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		body, err := decodeJSONObjectBody(r)
+		owner := asString(body["owner"])
+		if err != nil || owner != "client" && owner != "fleet-controller" {
+			writeJSON(w, 400, map[string]any{"error": "owner must be fleet-controller or client"})
+			return
+		}
+		prior, err := deps.Store.Config.GetOrchestrator(ctx)
 		if err != nil {
-			writeClientError(w, http.StatusBadRequest, errInvalidRequest, err.Error())
+			writeClientError(w, 500, errInternalError, err.Error())
 			return
 		}
-		owner, _ := body["owner"].(string)
-		if owner != "fleet-controller" && owner != "client" {
-			writeClientError(w, http.StatusBadRequest, errInvalidRequest, `owner must be "fleet-controller" or "client"`)
-			return
+		why := "hand placement automation to the client"
+		if owner == "fleet-controller" {
+			why = "hand placement automation back to the fleet controller"
 		}
-		atMs := deps.Now().UnixMilli()
-		input := MutationInput{
-			Req:             r,
-			What:            "set placement automation owner",
-			Why:             adminFleetRequestReason,
-			Target:          map[string]any{"owner": owner},
-			PreActionStatus: map[string]any{},
-			Mutation:        map[string]any{"kind": "set-placement-automation-owner", "owner": owner},
-		}
-		respondMutationOutcome(w, r, deps.Auditor, input, http.StatusOK, nil, func(_ AuditClaim) (map[string]any, MutationClassification, error) {
-			patch := map[string]any{"placementAutomationOwner": owner}
-			var yieldedAt any
-			if owner == "client" {
-				patch["placementAutomationYieldedAt"] = atMs
-				yieldedAt = atMs
-			} else {
-				patch["placementAutomationYieldedAt"] = platformstate.Clear
-			}
-			if err := deps.Store.Config.PatchOrchestrator(ctx, patch, ""); err != nil {
-				return nil, MutationClassification{Outcome: "failed", Error: err.Error()}, err
-			}
-			return map[string]any{"owner": owner, "yieldedAt": yieldedAt}, MutationClassification{Outcome: "completed"}, nil
+		input := MutationInput{Req: r, What: "set placement automation owner", Why: why, Target: map[string]any{"setting": "placementAutomationOwner"}, PreActionStatus: placementOwnership(prior), Mutation: map[string]any{"kind": "set-placement-automation-owner", "owner": owner}}
+		respondMutationOutcome(w, r, deps.Auditor, input, 200, nil, func(_ AuditClaim) (map[string]any, MutationClassification, error) {
+			var result map[string]any
+			err := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.placement-automation.set-owner"}, func(tx *platformstate.Store) error {
+				cfg, err := tx.Config.GetOrchestrator(ctx)
+				if err != nil {
+					return err
+				}
+				result = placementOwnership(cfg)
+				if result["owner"] == owner {
+					return nil
+				}
+				revision := ""
+				if cfg != nil {
+					revision = cfg.Revision
+				}
+				result = placementOwnership(&platformstate.OrchestratorConfig{PlacementAutomationOwner: owner})
+				return tx.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": owner, "placementAutomationYieldedAt": platformstate.Clear}, revision)
+			})
+			return result, MutationClassification{}, err
 		})
 	}
 }
