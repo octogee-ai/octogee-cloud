@@ -58,7 +58,7 @@ func (s *sharedSession) change(ctx context.Context, action, slug string) error {
 		changed := false
 		for i, a := range rows {
 			expected := s.rows[i]
-			if a.UID != expected.UID || a.Slug != expected.Slug || a.Epoch != expected.Epoch || a.Epoch < 1 || a.Revision != expected.Revision {
+			if a.UID != expected.UID || a.Slug != expected.Slug || a.Epoch != expected.Epoch || a.Epoch < 0 || a.Revision != expected.Revision {
 				return errors.New("assignment changed during surge")
 			}
 			u, found := users[a.UID]

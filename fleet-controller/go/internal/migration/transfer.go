@@ -33,7 +33,7 @@ func trustedClaim(task *platformstate.MigrationTransferTask, expected platformst
 
 func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, target surge.SurgePod, mode string) error {
 	if w.Client == nil || w.DB == nil || w.Now == nil || w.Pod.UID == "" || w.Pod.Name == "" || w.RestartCount < 0 || w.Check == nil || w.PrepareStores == nil ||
-		(mode != "keys" && mode != "final") || in.OperationID == "" || in.MigrationID != "mig-"+in.OperationID || in.From == in.To || in.UID == "" || in.Epoch < 1 || len(in.Anchors) == 0 || in.ClaimStartedAt < 1 {
+		(mode != "keys" && mode != "final") || in.OperationID == "" || in.MigrationID != "mig-"+in.OperationID || in.From == in.To || in.UID == "" || in.Epoch < 0 || len(in.Anchors) == 0 || in.ClaimStartedAt < 1 {
 		return errors.New("missing transfer authority")
 	}
 	if err := w.Check(ctx, in); err != nil {

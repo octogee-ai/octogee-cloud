@@ -285,6 +285,9 @@ func (d *deploymentReconciler) reconcile(ctx context.Context, root platformstate
 		observed = &item
 	}
 	pods := d.cache.ListGatewayPods(id)
+	if err := d.recordClusterObservation(ctx, rt, pods); err != nil {
+		return err
+	}
 	desired, available, ready, ok := d.cache.ReadDeploymentReplicas("octogee-gateway-" + id)
 	if root.DesiredStatus == "paused" && observed != nil && observed.Replicas != nil && *observed.Replicas == 0 && (!ok || desired != 0 || available != 0 || len(pods) != 0) {
 		return errors.New("waiting for paused deployment to drain")
@@ -299,4 +302,30 @@ func (d *deploymentReconciler) reconcile(ctx context.Context, root platformstate
 	}
 	ready = ready && ok && len(pods) == 1 && podReady(id, pods[0], proof)
 	return d.reconcilePod(ctx, root, rel, observed, rt, ready)
+}
+
+func (d *deploymentReconciler) recordClusterObservation(ctx context.Context, rt *platformstate.FleetRegistryRecord, pods []kube.K8sObject) error {
+	if rt == nil || value(rt.Runtime) == "gce-vm" {
+		return nil
+	}
+	status := "missing"
+	ready := 0
+	for _, pod := range pods {
+		if podConditionReady(pod) {
+			ready++
+		}
+	}
+	if len(pods) > 0 {
+		status = "not-ready"
+	}
+	if ready > 0 {
+		status = "ready"
+	}
+	prev := rt.Kubernetes
+	now := d.now().UnixMilli()
+	at := number(prev["observedAt"])
+	if prev["status"] == status && number(prev["readyPods"]) == int64(ready) && number(prev["totalPods"]) == int64(len(pods)) && at <= now && now-at < 120000 {
+		return nil
+	}
+	return d.store.FleetRegistry.Patch(ctx, rt.GatewayID, map[string]any{"kubernetes": map[string]any{"status": status, "readyPods": ready, "totalPods": len(pods), "observedAt": now}}, &platformstate.FleetRegistryFence{Revision: rt.Revision})
 }

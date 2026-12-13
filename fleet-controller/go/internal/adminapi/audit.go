@@ -1,6 +1,7 @@
 package adminapi
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -135,11 +136,8 @@ func newUUIDLike() string {
 }
 
 func auditDocumentID(idempotencyKey string) string {
-	if idempotencyKey == "" {
-		return newUUIDLike()
-	}
 	sum := sha256.Sum256([]byte(idempotencyKey))
-	return "audit-" + hex.EncodeToString(sum[:])[:40]
+	return "audit-" + hex.EncodeToString(sum[:])
 }
 
 type MutationAuditor struct {
@@ -174,7 +172,7 @@ func RunAuditedMutation[T any](
 	nowMs := nowFn().UnixMilli()
 
 	headerKey := strings.TrimSpace(input.Req.Header.Get("Idempotency-Key"))
-	scopedKey := ""
+	scopedKey := newUUIDLike()
 	if headerKey != "" {
 		scope := input.IdempotencyScope
 		if scope == "" {
@@ -200,8 +198,13 @@ func RunAuditedMutation[T any](
 		return false, res, err
 	}
 
-	mutBytes, _ := json.Marshal(input.Mutation)
-	mutSum := sha256.Sum256(mutBytes)
+	var mutation bytes.Buffer
+	encoder := json.NewEncoder(&mutation)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(nonNilMap(input.Mutation)); err != nil {
+		return false, out, err
+	}
+	mutSum := sha256.Sum256(bytes.TrimSuffix(mutation.Bytes(), []byte("\n")))
 	mutDigest := hex.EncodeToString(mutSum[:])
 
 	err = auditor.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.audit.claim"}, func(tx *platformstate.Store) error {
@@ -211,7 +214,7 @@ func RunAuditedMutation[T any](
 		}
 		if existing != nil {
 			existingStatus, _ := existing["status"].(string)
-			existingHash, _ := existing["mutationHash"].(string)
+			existingHash, _ := existing["mutation_fingerprint"].(string)
 			if existingHash != "" && existingHash != mutDigest {
 				return &IdempotencyError{
 					AuditID: auditID,
@@ -227,21 +230,22 @@ func RunAuditedMutation[T any](
 		}
 
 		doc := map[string]any{
-			"id":              auditID,
-			"recordType":      "operation-audit",
-			"schemaVersion":   1,
-			"actor":           actorUID,
-			"forced":          input.Forced,
-			"what":            input.What,
-			"why":             input.Why,
-			"target":          nonNilMap(input.Target),
-			"preActionStatus": nonNilMap(input.PreActionStatus),
-			"mutation":        nonNilMap(input.Mutation),
-			"mutationHash":    mutDigest,
-			"status":          "in_progress",
-			"actionClaimId":   claimID,
-			"actionStartedAt": nowMs,
-			"createdAt":       nowMs,
+			"id":             auditID,
+			"recordType":     "audit",
+			"lifecycleStage": "action-started", "aliasPlan": []any{},
+			"schemaVersion":       1,
+			"actor":               actorUID,
+			"forced":              input.Forced,
+			"what":                input.What,
+			"why":                 input.Why,
+			"target":              nonNilMap(input.Target),
+			"preActionStatus":     nonNilMap(input.PreActionStatus),
+			"mutation":            nonNilMap(input.Mutation),
+			"mutationFingerprint": mutDigest,
+			"status":              "in-progress",
+			"actionClaimId":       claimID,
+			"actionStartedAt":     nowMs,
+			"createdAt":           nowMs,
 		}
 		if scopedKey != "" {
 			doc["idempotencyKey"] = scopedKey
@@ -262,10 +266,15 @@ func RunAuditedMutation[T any](
 			status = "completed"
 		}
 	}
-	patch := map[string]any{
-		"status":            status,
-		"actionCompletedAt": finishedMs,
+	outcome := status
+	stage := "action-completed"
+	if status == "partial" {
+		stage = "action-partial"
+		status = "completed"
+	} else if status == "failed" {
+		stage = "action-failed"
 	}
+	patch := map[string]any{"status": status, "lifecycleStage": stage, "outcome": outcome, "completedAt": finishedMs, "expireAt": finishedMs + int64(30*24*time.Hour/time.Millisecond)}
 	if actionErr != nil && classification.Error == "" {
 		patch["error"] = actionErr.Error()
 	} else if classification.Error != "" {
@@ -274,12 +283,12 @@ func RunAuditedMutation[T any](
 	if classification.Partial != nil {
 		patch["partialOutcome"] = classification.Partial
 	}
-	_ = auditor.Store.Journal.PatchAudit(ctx, auditID, patch, &platformstate.OperationAuditFence{
-		HasActionClaimID: true,
-		ActionClaimID:    &claimID,
+	finishErr := auditor.Store.Journal.PatchAudit(ctx, auditID, patch, &platformstate.OperationAuditFence{
+		Statuses: []string{"in-progress"}, HasActionClaimID: true,
+		ActionClaimID: &claimID,
 	})
 
-	return false, res, actionErr
+	return false, res, errors.Join(actionErr, finishErr)
 }
 
 func asMapOrWrap(v any) map[string]any {

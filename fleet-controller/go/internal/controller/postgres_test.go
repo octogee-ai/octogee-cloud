@@ -8,10 +8,13 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -73,7 +76,53 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	if op.Status != "succeeded" || op.CompletedAt == nil || len(op.Steps) != 1 {
 		t.Fatalf("missing terminal result: %+v", op)
 	}
-	uid, slug, epoch := "u-test", "fixture", 7
+	t.Run("assignment", func(t *testing.T) {
+		user := "new-user"
+		check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: user, CreatedAt: int64(1)}))
+		check(db.Users.Admit(ctx, user, platformstate.AdmitUserInput{Slug: "new-user", Persona: map[string]any{"name": "New User"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
+		handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: d.now}).Handler()
+		api := func(path, body string, want int) {
+			t.Helper()
+			req := httptest.NewRequest("POST", "/api/admin/users/"+user+"/"+path, strings.NewReader(body))
+			req.Header.Set("X-Internal-Service-Key", "fixture")
+			req.Header.Set("Content-Type", "application/json")
+			if path == "assign" && body == `{"gatewayId":"shared-b"}` {
+				req.Header.Set("Idempotency-Key", "placement-fixture")
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != want {
+				t.Fatalf("%s got %d want %d: %s", path, rec.Code, want, rec.Body.String())
+			}
+		}
+		body := `{"gatewayId":"shared-b","slug":"new-user","expectedTargetUsersAtMost":0}`
+		api("first-placement", body, 409)
+		rt, err := db.FleetRegistry.Get(ctx, to)
+		check(err)
+		check(d.recordClusterObservation(ctx, rt, []kube.K8sObject{{Status: map[string]any{"phase": "Running", "conditions": []any{map[string]any{"type": "Ready", "status": "True"}}}}}))
+		api("first-placement", body, 202)
+		api("first-placement", body, 200)
+		a, err := db.Gateways.GetAssignment(ctx, to, user)
+		check(err)
+		if a == nil || a.Source != "onboarding" || a.Epoch != 0 {
+			t.Fatal("wrong initial placement")
+		}
+		api("assign", `{"gatewayId":"shared-b"}`, 200)
+		api("assign", `{"gatewayId":"shared-b"}`, 409)
+		api("assign", `{"gatewayId":"shared-a"}`, 409)
+		audit, err := db.Journal.GetAuditByIdempotencyKey(ctx, "placement-fixture:assign user to gateway")
+		check(err)
+		if audit["status"] != "completed" || audit["lifecycle_stage"] != "action-completed" || audit["completed_at"] == nil || audit["expire_at"] == nil {
+			t.Fatal("assignment audit incomplete")
+		}
+		api("activation-lease/return/retry", `{"operationId":"unrelated"}`, 409)
+		same, err := db.Gateways.GetAssignment(ctx, to, user)
+		check(err)
+		if same == nil || same.Revision != a.Revision {
+			t.Fatal("repair overwrote current assignment")
+		}
+	})
+	uid, slug, epoch := "u-test", "fixture", 0
 	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: int64(1)}))
 	check(db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: slug, Persona: map[string]any{"name": "Fixture"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
 	check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "fixture"}, func(tx *platformstate.Store) error {

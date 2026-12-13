@@ -45,7 +45,7 @@ func (a SourceAuthority) Anchors() ([]SourceAnchor, error) {
 	var out []SourceAnchor
 	for _, row := range a.Assignments {
 		u, ok := a.Users[row.UID]
-		if !ok || row.GatewayID != r.GatewayID || row.State != "serving" || !namePattern.MatchString(row.Slug) || row.Epoch <= 0 || row.UID == "" || u.UID != row.UID || u.Slug == nil || *u.Slug != row.Slug || u.Gateway == nil || u.Gateway.GatewayID != r.GatewayID || u.OpenClaw.Status != "complete" || u.Fences.Migration != nil || u.Fences.RestoreFence != nil || u.Fences.SourceTransferFence != nil {
+		if !ok || row.GatewayID != r.GatewayID || row.State != "serving" || !namePattern.MatchString(row.Slug) || row.Epoch < 0 || row.UID == "" || u.UID != row.UID || u.Slug == nil || *u.Slug != row.Slug || u.Gateway == nil || u.Gateway.GatewayID != r.GatewayID || u.OpenClaw.Status != "complete" || u.Fences.Migration != nil || u.Fences.RestoreFence != nil || u.Fences.SourceTransferFence != nil {
 			return nil, errors.New("source recovery assignment is unavailable")
 		}
 		base := "octogee-" + row.Slug
@@ -281,7 +281,7 @@ type HandoffActions interface {
 }
 
 func RunSharedHandoff(ctx context.Context, in HandoffRequest, ops HandoffActions) error {
-	if in.UID == "" || in.Slug == "" || in.OperationID == "" || in.MigrationID == "" || in.From == in.To || in.Epoch < 1 || len(in.Anchors) == 0 {
+	if in.UID == "" || in.Slug == "" || in.OperationID == "" || in.MigrationID == "" || in.From == in.To || in.Epoch < 0 || len(in.Anchors) == 0 {
 		return errors.New("invalid handoff identity")
 	}
 	owned := map[string]bool{}

@@ -273,6 +273,8 @@ func rowInt64(row map[string]any, colName string) (int64, bool) {
 	switch n := v.(type) {
 	case int64:
 		return n, true
+	case int16:
+		return int64(n), true
 	case int32:
 		return int64(n), true
 	case int:

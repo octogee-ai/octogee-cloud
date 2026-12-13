@@ -158,7 +158,7 @@ func OrchestrateSurgeHandoff(ctx context.Context, deps SurgeHandoffDeps, gateway
 		return nil, errors.New("cannot transfer assigned users without source, scheduler and transfer handler")
 	}
 	for _, a := range assignments {
-		if a.State != "quiescing" || a.UpdatedByOperationID == nil || *a.UpdatedByOperationID != migID || a.UpdatedAt <= 0 || a.Epoch < 1 {
+		if a.State != "quiescing" || a.UpdatedByOperationID == nil || *a.UpdatedByOperationID != migID || a.UpdatedAt <= 0 || a.Epoch < 0 {
 			return nil, errors.New("unverified assignment custody")
 		}
 	}
