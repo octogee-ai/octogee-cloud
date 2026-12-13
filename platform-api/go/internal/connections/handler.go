@@ -15,6 +15,7 @@ import (
 )
 
 type Deps struct {
+	identity              func(context.Context, identityRequest) (providerIdentity, error)
 	TriggerCredentialSync func(context.Context, string) error
 	Store                 *platformstate.Store
 	VerifyToken           middleware.TokenVerifier
@@ -39,12 +40,23 @@ func NewHandler(d Deps) http.Handler {
 	if d.Reader == nil && d.Store != nil {
 		d.Reader = &connectors.Reader{Store: d.Store.Secrets, Encryptor: d.Encryptor, Client: d.Client, Now: d.Now, Getenv: d.Getenv}
 	}
+	if d.identity == nil {
+		d.identity = sdkIdentity
+	}
 	mux := http.NewServeMux()
 	d.mountModels(mux)
 	mux.Handle("GET /api/connect/status", d.user(120, d.status))
 	mux.Handle("GET /api/connect/availability", d.user(120, d.availability))
 	mux.Handle("GET /api/connect/google/picker-token", d.user(60, d.picker))
 	mux.Handle("POST /api/connect/google/picked-files", d.user(60, d.picked))
+	mux.Handle("POST /api/connect/disconnect", d.user(30, d.disconnect))
+	mux.Handle("POST /api/connect/{connector}/verify", d.user(30, d.verify))
+	mux.Handle("POST /api/connect/{connector}/fields", d.user(30, d.register))
+	mux.Handle("POST /api/connect/{connector}/pat", d.user(30, d.register))
+	mux.Handle("GET /api/connect/{connector}/auth-url", d.user(60, d.authURL))
+	mux.Handle("GET /api/connect/{connector}/callback", d.callback())
+	mux.Handle("POST /api/connect/{connector}/device/start", d.user(30, d.deviceStart))
+	mux.Handle("POST /api/connect/{connector}/device/poll", d.user(120, d.devicePoll))
 	return mux
 }
 
