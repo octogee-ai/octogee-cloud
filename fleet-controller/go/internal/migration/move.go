@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 
@@ -14,11 +15,12 @@ import (
 )
 
 type SharedMove struct {
-	Park           func(context.Context, MoveState, func(context.Context) error) error
-	Worker         TransferWorker
-	Source, Target surge.SurgePod
-	CheckPair      func(context.Context, MoveState) error
-	Preflight      func(context.Context, HandoffRequest, func(context.Context) error) error
+	ProveReplacement func(context.Context, MoveState, surge.SurgePod) error
+	Park             func(context.Context, MoveState, func(context.Context) error) error
+	Worker           TransferWorker
+	Source, Target   surge.SurgePod
+	CheckPair        func(context.Context, MoveState) error
+	Preflight        func(context.Context, HandoffRequest, func(context.Context) error) error
 }
 type moveSession struct {
 	SharedMove
@@ -94,7 +96,7 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 			fields["startedAt"] = now
 			fields["firstStartedAt"] = now
 			fields["status"] = "running"
-			fields["output"] = map[string]any{"sharedMoveVersion": "1", "identity": m.identity()}
+			fields["output"] = map[string]any{"sharedMoveVersion": "1", "identity": m.identity(), "targetEndpoint": m.SharedMove.Target}
 			if in.ReturnLease != "" {
 				fields["output"].(map[string]any)["returnInstance"] = in.ReturnInstance
 				fields["output"].(map[string]any)["sourceEndpoint"] = m.SharedMove.Source
@@ -339,11 +341,15 @@ func (sm SharedMove) Run(ctx context.Context, op platformstate.OperationRecord) 
 			}
 			last, _ := op.Steps[len(op.Steps)-1].(map[string]any)
 			m.phase, _ = last["name"].(string)
-			if m.phase == "" || last["status"] != "running" || op.Output["identity"] != m.identity() || !reflect.DeepEqual(op.SchedulerHandoff, m.handoff()) {
+			if m.phase == "" || last["status"] != "running" || !reflect.DeepEqual(op.SchedulerHandoff, m.handoff()) {
 				return errors.New("migration checkpoint mismatch")
 			}
 		}
-		if err := m.do(ctx); err != nil {
+		if op.Status == "running" && op.Output["identity"] != m.identity() {
+			if err := m.rebindDestination(ctx); err != nil {
+				return err
+			}
+		} else if err := m.do(ctx); err != nil {
 			if errors.Is(err, errAwaitingCheckpoint) {
 				return nil
 			}
@@ -370,4 +376,66 @@ func (m *moveSession) failedTransfer(ctx context.Context, mode string, cause err
 		return errors.Join(err, cause)
 	}
 	return errors.Join(cause, m.advance(ctx, revertStep, nil))
+}
+
+func (m *moveSession) rebindDestination(ctx context.Context) error {
+	op, in := m.Operation, m.Request
+	blocked := errors.New("migration checkpoint mismatch")
+	if m.ProveReplacement == nil || m.phase != finalStep || in.BuilderLease != "" || in.ReturnLease != "" || op.CutoverCommittedAt != nil || m.Assignment.State != "quiescing" || m.Transfer == nil || m.Transfer.RestoredTo != "" || op.SchedulerHandoff["forwardRecovery"] == nil {
+		return blocked
+	}
+	var old surge.SurgePod
+	raw, err := json.Marshal(op.Output["targetEndpoint"])
+	if err != nil || json.Unmarshal(raw, &old) != nil {
+		return blocked
+	}
+	prior := *m
+	prior.SharedMove.Target = old
+	current := m.SharedMove.Target
+	if op.Output["identity"] != prior.identity() || old.Name == "" || old.UID == "" || current.Name == "" || current.UID == "" || current.UID == old.UID || current.GatewayContainerID == "" || current.GatewayContainerID == old.GatewayContainerID || current.EdgeContainerID == "" || current.EdgeContainerID == old.EdgeContainerID || !current.Ready || current.Terminating || current.CrashLooping || !current.GatewayContainerRunning {
+		return blocked
+	}
+	for _, images := range [][2]string{{old.ObservedGatewayImage, current.ObservedGatewayImage}, {old.ObservedEdgeImage, current.ObservedEdgeImage}} {
+		before := surge.ImmutableImage(images[0])
+		if before == "" || before != surge.ImmutableImage(images[1]) {
+			return blocked
+		}
+	}
+	if err := m.check(ctx); err != nil {
+		return err
+	}
+	if err := m.ProveReplacement(ctx, m.MoveState, old); err != nil {
+		return err
+	}
+	taskID := platformstate.MigrationTransferTaskID(in.MigrationID, "final")
+	task, err := m.Worker.DB.MigrationTasks.Get(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	if task != nil {
+		if task.Kind != "gateway-rsync-transfer" || task.Mode != "final" || task.MigrationID != in.MigrationID || task.Slug != in.Slug || task.SourceGatewayID != in.From || task.TargetGatewayID != in.To || task.StartedAt < in.ClaimStartedAt || task.AttemptID == "" || task.Attempt < 1 || task.Status != "failed" && task.Status != "running" || m.Worker.Recover == nil {
+			return blocked
+		}
+		if err := m.Worker.Recover(ctx, *task, current); err != nil {
+			return err
+		}
+	}
+	if err := m.CheckPair(ctx, m.MoveState); err != nil {
+		return err
+	}
+	return m.Worker.DB.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.replace-destination"}, func(tx *platformstate.Store) error {
+		if err := m.read(ctx, tx); err != nil {
+			return err
+		}
+		live, err := tx.MigrationTasks.Get(ctx, taskID)
+		if err != nil {
+			return err
+		}
+		if (task == nil) != (live == nil) || live != nil && task.Revision != live.Revision {
+			return blocked
+		}
+		output := maps.Clone(op.Output)
+		output["identity"], output["targetEndpoint"], output["replacedPodUid"] = m.identity(), current, old.UID
+		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"output": output, "lastProgressAt": m.Worker.Now().UnixMilli()}, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{"running"}, HasStartedAt: true, StartedAt: op.StartedAt})
+	})
 }

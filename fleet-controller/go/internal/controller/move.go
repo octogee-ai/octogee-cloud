@@ -246,7 +246,23 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 			return err
 		}
 	}
-	sm := migration.SharedMove{Worker: w, Park: d.parkReturnedVM, Source: src, Target: dst, CheckPair: check, Preflight: func(ctx context.Context, in migration.HandoffRequest, verify func(context.Context) error) error {
+	sm := migration.SharedMove{ProveReplacement: func(ctx context.Context, state migration.MoveState, prior surge.SurgePod) error {
+		if state.Request.To != to || state.Target.GatewayClass != "shared" || !controllerName.MatchString(prior.Name) {
+			return errors.New("invalid old destination")
+		}
+		obj, found, err := d.k8s.GetResource(ctx, "v1", "Pod", d.namespace, prior.Name)
+		if err != nil {
+			return err
+		}
+		if found {
+			meta, _ := obj["metadata"].(map[string]any)
+			uid := textField(meta, "uid")
+			if meta["name"] != prior.Name || uid == "" || uid == prior.UID {
+				return errors.New("waiting for old destination pod to disappear")
+			}
+		}
+		return d.checkMoveRoster(ctx, to, dst)
+	}, Worker: w, Park: d.parkReturnedVM, Source: src, Target: dst, CheckPair: check, Preflight: func(ctx context.Context, in migration.HandoffRequest, verify func(context.Context) error) error {
 		_, err := d.runStoreHandoff(ctx, in, verify, true)
 		return err
 	}}

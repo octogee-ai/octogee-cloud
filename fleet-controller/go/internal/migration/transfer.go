@@ -158,6 +158,10 @@ func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, targ
 		}
 	}
 	if lost := check(ctx); lost != nil {
+		if mode == "final" && in.BuilderLease == "" && in.ReturnLease == "" && ctx.Err() == nil {
+			reason := "final transfer lost runtime proof"
+			return errors.Join(err, lost, w.DB.MigrationTasks.Finish(ctx, task.ID, claim, w.Now().UnixMilli(), &reason))
+		}
 		return errors.Join(err, lost)
 	}
 	if err == nil && ack != nil {

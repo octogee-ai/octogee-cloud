@@ -36,7 +36,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 	raw, err := x509.MarshalPKCS8PrivateKey(key)
 	check(err)
 	priv := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: raw}))
-	for i, which := range []string{"wrong-job", "preflight", "interrupted", "reclaim", "restore", "ok", "builder", "stale-builder"} {
+	for i, which := range []string{"wrong-job", "preflight", "interrupted", "reclaim", "preempted", "restore", "ok", "builder", "stale-builder"} {
 		slug := "move-" + which
 		uid := "user-" + slug
 		from, to := "shared-a", "shared-b"
@@ -110,6 +110,11 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 						pod = "old"
 					}
 					rsp["builderHandoff"] = map[string]any{"uid": uid, "slug": slug, "migrationId": "mig-" + id, "sourceGatewayId": from, "gatewayId": to, "sourceEpoch": epoch, "claimStartedAt": *op.StartedAt, "targetPodUid": pod, "systemConfigCommit": strings.Repeat("a", 40), "transferAttemptId": body["transferAttemptId"]}
+				}
+				if which == "preempted" && action == "finish-rsync-import-final" && sends[action] == 0 {
+					stale = true
+					sends[action]++
+					return nil, errors.New("destination preempted")
 				}
 				if which == "reclaim" && action == "prepare-rsync-import-final" {
 					if sends[action] == 0 {
@@ -193,7 +198,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 		})}
 		sm := migration.SharedMove{
 			Worker: migration.TransferWorker{DB: db, Recover: func(_ context.Context, task platformstate.MigrationTransferTask, _ surge.SurgePod) error {
-				if which != "reclaim" || task.Status != "failed" || task.Attempt != 1 {
+				if which != "reclaim" && which != "preempted" || task.Status != "failed" || task.Attempt != 1 {
 					return errors.New("unverified attempt")
 				}
 				return nil
@@ -202,6 +207,9 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			}},
 			Source: surge.SurgePod{UID: "src", PodIP: "10.0.0.1"}, Target: surge.SurgePod{UID: "dst", PodIP: "10.0.0.2"},
 			CheckPair: func(_ context.Context, s migration.MoveState) error {
+				if which == "preempted" && stale {
+					return errors.New("waiting for verified destination")
+				}
 				if which == "interrupted" && !stale && sends["verify"] == 1 {
 					task, err := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID("mig-"+id, "final"))
 					check(err)
@@ -218,6 +226,22 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 				}
 				return verify(ctx)
 			},
+		}
+		if which == "preempted" {
+			target := &sm.Target
+			target.Name = "pod-old"
+			target.Ready = true
+			target.GatewayContainerRunning = true
+			target.GatewayContainerID = "old-gw"
+			target.EdgeContainerID = "old-edge"
+			target.ObservedGatewayImage = "reg/gw@sha256:" + strings.Repeat("1", 64)
+			target.ObservedEdgeImage = "reg/edge@sha256:" + strings.Repeat("2", 64)
+			sm.ProveReplacement = func(_ context.Context, state migration.MoveState, previous surge.SurgePod) error {
+				if previous.UID != "dst" || state.Assignment.State != "quiescing" || state.Operation.CutoverCommittedAt != nil || state.Transfer == nil || state.Transfer.RestoredTo != "" {
+					t.Fatal("replacement without retained source")
+				}
+				return nil
+			}
 		}
 		first := load()
 		err = sm.Run(ctx, first)
@@ -242,6 +266,30 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 					t.Fatal("replayed against another pod")
 				}
 			}
+			if which == "preempted" {
+				sm.Target.UID = "new"
+				sm.Target.Name = "pod-new"
+				sm.Target.PodIP = "10.0.0.3"
+				sm.Target.GatewayContainerID = "new-gw"
+				sm.Target.EdgeContainerID = "new-edge"
+				for _, reason := range []string{"warming", "changed-release", "changed-source", "unproven"} {
+					blocked := sm
+					switch reason {
+					case "changed-release":
+						blocked.Target.ObservedGatewayImage = "reg/gw@sha256:" + strings.Repeat("3", 64)
+					case "changed-source":
+						blocked.Source.UID = "new-source"
+					case "unproven":
+						blocked.ProveReplacement = func(context.Context, migration.MoveState, surge.SurgePod) error {
+							return errors.New("old pod still present")
+						}
+					}
+					if err := blocked.Run(ctx, op); err == nil || load().Revision != op.Revision || sends["resume"] != 0 || sends["restore"] != 0 || sends["unmount-"+from] != 0 || sends["prepare-rsync-import-final"] != 1 {
+						t.Fatalf("%s advanced without proof (%v)", reason, err)
+					}
+					stale = false
+				}
+			}
 			check(sm.Run(ctx, op))
 			op = load()
 		} else if err != nil {
@@ -251,7 +299,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			t.Fatal("replayed stale claim")
 		}
 		attempts := 1
-		if which == "reclaim" {
+		if which == "reclaim" || which == "preempted" {
 			attempts = 2
 		}
 		rollback := which == "wrong-job" || which == "preflight"
