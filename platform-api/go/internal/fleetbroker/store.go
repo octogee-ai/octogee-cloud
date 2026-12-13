@@ -14,6 +14,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/core/go/usageledger"
+	"github.com/octogee-ai/octogee-cloud/core/go/usersnapshot"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
@@ -67,12 +68,7 @@ type FleetBrokerStore interface {
 	ReadSizingProfile(ctx context.Context, sizingKey string) (map[string]any, error)
 }
 
-type RuntimePolicy struct {
-	ResolvedPolicy     map[string]any `json:"resolvedPolicy"`
-	ContextTemplateKey string         `json:"contextTemplateKey"`
-	ContextFilePolicy  map[string]any `json:"contextFilePolicy"`
-	Inactive           bool           `json:"inactive,omitempty"`
-}
+type RuntimePolicy = usersnapshot.RuntimePolicy
 
 type FleetDeps struct {
 	OnBudgetInterruption func(uid, reason string)
@@ -249,42 +245,16 @@ func (p *PlatformStateFleetStore) Transaction(ctx context.Context, label string,
 }
 
 func (p *PlatformStateFleetStore) SnapshotChannels(ctx context.Context, slug string) ([]platformstate.WorkspaceChannel, error) {
-	return p.Store.Workspaces.SnapshotChannels(ctx, slug)
+	return (&usersnapshot.Postgres{Store: p.Store}).SnapshotChannels(ctx, slug)
 }
 func (p *PlatformStateFleetStore) ProjectAgents(ctx context.Context, uid string) ([]platformstate.UserSecret, error) {
-	return p.Store.Secrets.List(ctx, uid, "project-agent-mattermost")
+	return (&usersnapshot.Postgres{Store: p.Store}).ProjectAgents(ctx, uid)
 }
 func (p *PlatformStateFleetStore) SnapshotModels(ctx context.Context, uid string) (map[string]any, error) {
-	cfg := map[string]any{}
-	cred, err := p.Store.Secrets.GetModelCredential(ctx, uid)
-	if err != nil {
-		return nil, err
-	}
-	if cred != nil && cred.Active {
-		byot := map[string]any{"provider": cred.Provider}
-		if cred.BaseURL != nil {
-			byot["baseUrl"] = *cred.BaseURL
-		}
-		if cred.Model != nil {
-			byot["model"] = *cred.Model
-		}
-		cfg["byot"] = byot
-	}
-	models, err := p.Store.Users.SnapshotAgentModels(ctx, uid)
-	if err != nil {
-		return nil, err
-	}
-	if len(models) > 0 {
-		cfg["agentModels"] = models
-	}
-	return cfg, nil
+	return (&usersnapshot.Postgres{Store: p.Store}).SnapshotModels(ctx, uid)
 }
 func (p *PlatformStateFleetStore) ModelDefaults(ctx context.Context) (map[string]any, error) {
-	m, err := p.Store.Config.GetPlatformConfig(ctx, "models")
-	if err != nil || m == nil {
-		return nil, err
-	}
-	return m.Value, nil
+	return (&usersnapshot.Postgres{Store: p.Store}).ModelDefaults(ctx)
 }
 
 func (p *PlatformStateFleetStore) AddAgents(ctx context.Context, uid string, ids []string) error {
