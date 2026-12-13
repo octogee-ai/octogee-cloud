@@ -1,7 +1,8 @@
 import type { PlatformAggregate } from "../errors.js";
 import type { ExpirySweepResult } from "../store.js";
+import { translateWriteError } from "./pg-errors.js";
 import type { PostgresContext } from "./session.js";
-import { runPostgresTransaction } from "./transaction.js";
+import { poolRunner, runQuery } from "./sql.js";
 
 export const CHANGE_LOG_RETENTION_MS = 24 * 60 * 60 * 1_000;
 
@@ -32,11 +33,10 @@ const ACCESS_GRANTS: readonly ExpiringTable[] = [
 
 async function deleteExpired(context: PostgresContext, target: ExpiringTable, now: number, limit: number): Promise<number> {
   if (limit <= 0) return 0;
-  const label = `sweepExpired ${target.table}`;
-  return runPostgresTransaction(context, { label }, async (session) => {
-    const rows = await session.write(
-      label,
-      { aggregate: target.aggregate, key: "expired" },
+  try {
+    const rows = await runQuery(
+      poolRunner(context.pool),
+      context.schema,
       `DELETE FROM $schema.${target.table}
         WHERE ${target.key} IN (
           SELECT ${target.key} FROM $schema.${target.table}
@@ -47,24 +47,25 @@ async function deleteExpired(context: PostgresContext, target: ExpiringTable, no
       [now, limit],
     );
     return rows.length;
-  });
+  } catch (error) {
+    throw translateWriteError(error, { aggregate: target.aggregate, key: "expired" });
+  }
 }
 
 async function purgeChangeLog(context: PostgresContext, now: number): Promise<void> {
-  const label = "sweepExpired change_log";
-  await runPostgresTransaction(context, { label }, async (session) => {
-    await session.execute(
-      `WITH purged AS (
-         DELETE FROM $schema.change_log
-          WHERE committed_at < $1::bigint AND txid < pg_snapshot_xmin(pg_current_snapshot())
-          RETURNING txid)
-       INSERT INTO $schema.change_log_retention (id, purged_through)
-       SELECT true, max(txid) FROM purged HAVING count(*) > 0
-       ON CONFLICT (id) DO UPDATE
-         SET purged_through = GREATEST($schema.change_log_retention.purged_through, EXCLUDED.purged_through)`,
-      [now - CHANGE_LOG_RETENTION_MS],
-    );
-  });
+  await runQuery(
+    poolRunner(context.pool),
+    context.schema,
+    `WITH purged AS (
+       DELETE FROM $schema.change_log
+        WHERE committed_at < $1::bigint AND txid < pg_snapshot_xmin(pg_current_snapshot())
+        RETURNING txid)
+     INSERT INTO $schema.change_log_retention (id, purged_through)
+     SELECT true, max(txid) FROM purged HAVING count(*) > 0
+     ON CONFLICT (id) DO UPDATE
+       SET purged_through = GREATEST($schema.change_log_retention.purged_through, EXCLUDED.purged_through)`,
+    [now - CHANGE_LOG_RETENTION_MS],
+  );
 }
 
 export async function sweepExpiredPostgresState(context: PostgresContext, now: number, limit: number): Promise<ExpirySweepResult> {

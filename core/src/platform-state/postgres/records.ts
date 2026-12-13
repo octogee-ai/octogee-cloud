@@ -226,6 +226,24 @@ export async function mergeJsonColumn(
   await applyAssignments(session, operation, target, [assignment], parameters, fences);
 }
 
+async function runFencedMutation(
+  session: PostgresSession,
+  operation: string,
+  target: RecordTarget,
+  statement: { readonly text: string; readonly values: readonly unknown[] },
+  fences: readonly FenceCheck[],
+): Promise<void> {
+  const record = recordKeyOf(target);
+  if (!session.transactional) {
+    const rows = await session.write(operation, record, statement.text, statement.values);
+    if (rows.length > 0) return;
+  }
+  await session.atomically(operation, async (fenced) => {
+    const rows = await fenced.write(operation, record, statement.text, statement.values);
+    if (rows.length === 0) await failFencedMutation(fenced, operation, target, fences);
+  });
+}
+
 // eslint-disable-next-line max-params -- session context, target, statement parts, and fence set are independent inputs
 async function applyAssignments(
   session: PostgresSession,
@@ -243,10 +261,7 @@ async function applyAssignments(
     if (rows.length === 0) throw new MissingRecordError(record);
     return;
   }
-  await session.atomically(operation, async (fenced) => {
-    const rows = await fenced.write(operation, record, text, parameters.values);
-    if (rows.length === 0) await failFencedMutation(fenced, operation, target, fences);
-  });
+  await runFencedMutation(session, operation, target, { text, values: parameters.values }, fences);
 }
 
 export async function deleteRecord(
@@ -263,8 +278,5 @@ export async function deleteRecord(
     await session.write(operation, record, text, parameters.values);
     return;
   }
-  await session.atomically(operation, async (fenced) => {
-    const rows = await fenced.write(operation, record, text, parameters.values);
-    if (rows.length === 0) await failFencedMutation(fenced, operation, target, fences);
-  });
+  await runFencedMutation(session, operation, target, { text, values: parameters.values }, fences);
 }
