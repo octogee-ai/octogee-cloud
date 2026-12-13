@@ -14,8 +14,11 @@ import (
 )
 
 func operateVM(ctx context.Context, client compute.VmClient, root platformstate.GatewayRoot, rt platformstate.FleetRegistryRecord, action string, check func(context.Context) error) (*compute.VmDescription, error) {
+	return operateFencedVM(ctx, client, root, rt, action, check, nil)
+}
+func operateFencedVM(ctx context.Context, client compute.VmClient, root platformstate.GatewayRoot, rt platformstate.FleetRegistryRecord, action string, check func(context.Context) error, expectedFence map[string]any) (*compute.VmDescription, error) {
 	id, zone, name := textField(rt.VM, "instanceId"), textField(rt.VM, "zone"), textField(rt.VM, "instanceName")
-	if client == nil || id == "" || zone == "" || name == "" || root.GatewayID == "" || root.GatewayID != rt.GatewayID || root.GatewayClass != "isolated" || value(root.OwnerUID) == "" || value(rt.Runtime) != "gce-vm" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil || root.DesiredStatus == "retired" {
+	if client == nil || id == "" || zone == "" || name == "" || root.GatewayID == "" || root.GatewayID != rt.GatewayID || root.GatewayClass != "isolated" || value(root.OwnerUID) == "" || value(rt.Runtime) != "gce-vm" || root.RetirementClaim != nil || !reflect.DeepEqual(root.RuntimeRestartFence, expectedFence) || root.DesiredStatus == "retired" {
 		return nil, errors.New("missing or fenced VM identity")
 	}
 	read := func() (*compute.VmDescription, error) {

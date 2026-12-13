@@ -2,6 +2,7 @@ package adminapi
 
 import (
 	"fmt"
+	"maps"
 	"net/http"
 	"sort"
 	"strings"
@@ -651,7 +652,7 @@ func handleListParkedOperations(deps *ServerDeps) http.HandlerFunc {
 		}
 		var parked []platformstate.OperationRecord
 		for _, op := range active {
-			if op.StallPark != nil {
+			if op.Status == "pending" && op.StallPark != nil && op.StallPark["resumedAt"] == nil {
 				parked = append(parked, op)
 			}
 		}
@@ -751,7 +752,7 @@ func handleResumeParkedOperation(deps *ServerDeps) http.HandlerFunc {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "operation does not exist"})
 			return
 		}
-		if op.StallPark == nil {
+		if op.Status != "pending" || op.StartedAt != nil || op.StallPark == nil || op.StallPark["resumedAt"] != nil {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "operation is not parked"})
 			return
 		}
@@ -771,15 +772,10 @@ func handleResumeParkedOperation(deps *ServerDeps) http.HandlerFunc {
 		}
 		respondMutationOutcome(w, r, deps.Auditor, input, http.StatusAccepted, nil, func(claim AuditClaim) (map[string]any, MutationClassification, error) {
 			atMs := deps.Now().UnixMilli()
-			nextPark := map[string]any{
-				"parkedAt":  parkedAt,
-				"resumedAt": atMs,
-				"resumedBy": actorUID,
-				"reason":    reason,
-				"auditId":   claim.AuditID,
-			}
+			nextPark := maps.Clone(op.StallPark)
+			nextPark["resumedAt"], nextPark["resumedBy"], nextPark["resumeReason"], nextPark["resumeAuditId"] = atMs, actorUID, reason, claim.AuditID
 			if pErr := deps.Store.Journal.PatchOperation(ctx, id, map[string]any{
-				"stallPark":      nextPark,
+				"stallPark": nextPark, "waitingOn": platformstate.Clear,
 				"nextAttemptAt":  atMs,
 				"lastProgressAt": atMs,
 			}, &platformstate.OperationFence{Revision: op.Revision}); pErr != nil {

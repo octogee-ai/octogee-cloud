@@ -24,15 +24,12 @@ import (
 )
 
 func testRebuild(t *testing.T, d *deploymentReconciler, payload map[string]any, checks []any) {
-	for _, shared := range []bool{false, true} {
-		name := "native"
-		if shared {
-			name = "wake"
-		}
-		t.Run(name, func(t *testing.T) { testRebuildSource(t, d, payload, checks, shared) })
+	for _, name := range []string{"native", "wake", "rollback"} {
+		t.Run(name, func(t *testing.T) { testRebuildSource(t, d, payload, checks, name) })
 	}
 }
-func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string]any, checks []any, shared bool) {
+func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string]any, checks []any, mode string) {
+	shared, rollback := mode == "wake", mode == "rollback"
 	ctx, db := t.Context(), d.store
 	check := func(err error) {
 		t.Helper()
@@ -41,13 +38,14 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		}
 	}
 	uid, slug, id := "u-rebuild", "rebuild", "gw-rebuild"
+	srcID := "767654"
 	var homeID any = "456"
 	vmID, home := "71211", "71212"
-	if shared {
-		vmID, home = "71311", "71312"
+	if rollback {
+		uid, slug, id, srcID, vmID, home = "u-undo", "undo", "gw-undo", "767655", "71411", "71412"
 	}
 	if shared {
-		uid, slug, id, homeID = "u-wake", "wake", "shared-wake", nil
+		uid, slug, id, homeID, vmID, home = "u-wake", "wake", "shared-wake", nil, "71311", "71312"
 	}
 	rev := strings.Repeat("d", 40)
 	agent := "octogee-" + slug + "-coach"
@@ -65,14 +63,14 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: id, UID: uid, Slug: slug, Source: "migrate-user", State: "serving", Epoch: 3, CreatedAt: 1, UpdatedAt: 1}))
 		check(db.Users.Patch(ctx, uid, map[string]any{"gateway": map[string]any{"gatewayId": id, "gatewayAssignedAt": 1}, "openclaw": map[string]any{"status": "complete"}, "home": map[string]any{"homeDisk": map[string]any{"id": "456"}}}, nil))
 		check(db.Users.SetActivationLease(ctx, uid, map[string]any{"leaseId": "active", "generation": 2, "targetGatewayId": id, "status": "active"}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
-		check(db.FleetRegistry.Create(ctx, map[string]any{"gatewayId": id, "runtime": "gce-vm", "lifecycle": "serving", "release": 1, "createdAt": 1, "helm": map[string]any{}, "lastError": map[string]any{}, "heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": at.UnixMilli()}, "vm": map[string]any{"status": "RUNNING", "instanceId": "767654", "startedAt": 100, "instanceName": "original"}, "vmImages": map[string]any{"instanceId": "767654", "containers": checks, "observedAt": at.UnixMilli()}, "openclawHealthyBuild": build}))
+		check(db.FleetRegistry.Create(ctx, map[string]any{"gatewayId": id, "runtime": "gce-vm", "lifecycle": "serving", "release": 1, "createdAt": 1, "helm": map[string]any{}, "lastError": map[string]any{}, "heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": at.UnixMilli()}, "vm": map[string]any{"status": "RUNNING", "instanceId": srcID, "startedAt": 100, "instanceName": "original"}, "vmImages": map[string]any{"instanceId": srcID, "containers": checks, "observedAt": at.UnixMilli()}, "openclawHealthyBuild": build}))
 	}
 	mutate, review := false, true
 	calls := 0
 	workspace := func(commit string) map[string]any {
 		return map[string]any{"gatewayId": id, "assignmentEpoch": 3, "commits": map[string]any{"workspace": commit}}
 	}
-	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, RebuildPreflight: func(_ context.Context, ip, targetID string, b map[string]any) (map[string]any, error) {
+	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, Auditor: &adminapi.MutationAuditor{Store: db, Now: func() time.Time { return at }}, RebuildPreflight: func(_ context.Context, ip, targetID string, b map[string]any) (map[string]any, error) {
 		calls++
 		scope := nestedMap(b, "isolatedCandidate")
 		if ip != "10.1.2.7" || targetID != b["gatewayId"] || b["uid"] != uid || b["slug"] != slug || b["expectedSystemConfigCommit"] != rev || scope["fromGatewayId"] != id || scope["targetInstanceId"] != vmID || nestedMap(scope, "targetRelease")["payloadHash"] != target.PayloadHash {
@@ -226,7 +224,7 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		if blocked := api("POST", "preview", selection, 200); blocked["status"] != "blocked" || calls != 0 {
 			t.Fatalf("missing checkpoints: %v", blocked)
 		}
-		check(db.Users.Patch(ctx, uid, map[string]any{"workspaceCheckpoint": workspace(rev), "scheduleCheckpoint": map[string]any{"gatewayId": id, "assignmentEpoch": 3, "snapshot": map[string]any{"version": 1, "agentIds": []string{"octogee-rebuild-coach"}, "jobs": []any{map[string]any{"id": "held", "agentId": "octogee-rebuild-coach"}}, "scratch": []any{}, "operationId": "checkpoint"}}}, nil))
+		check(db.Users.Patch(ctx, uid, map[string]any{"workspaceCheckpoint": workspace(rev), "scheduleCheckpoint": map[string]any{"gatewayId": id, "assignmentEpoch": 3, "snapshot": map[string]any{"version": 1, "agentIds": []string{agent}, "jobs": []any{map[string]any{"id": "held", "agentId": agent}}, "scratch": []any{}, "operationId": "checkpoint"}}}, nil))
 		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": at.UnixMilli(), "configStatus": map[string]any{"state": "clean", "acceptedCommit": rev}}}, nil))
 		preview = api("POST", "preview", selection, 200)
 		opID = textField(preview, "previewId")
@@ -264,10 +262,10 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		defer func() { d.k8s = old }()
 		d.k8s = kube.NewClient("fixture", pod)
 	} else {
-		machine.source = compute.VmDescription{ID: "767654", Name: "original", Zone: "zone", InternalIP: "10.1.2.6", Status: "RUNNING", Metadata: map[string]string{"gateway-id": id, "octogee-owner-uid": uid}}
+		machine.source = compute.VmDescription{ID: srcID, Name: "original", Zone: "zone", InternalIP: "10.1.2.6", Status: "RUNNING", Metadata: map[string]string{"gateway-id": id, "octogee-owner-uid": uid}}
 		machine.sourceHome = map[string]any{"projectId": "project", "zone": "zone", "name": "original-home", "id": "456", "source": "projects/project/zones/zone/disks/original-home", "diskType": "pd-balanced", "sizeGb": 30}
 		check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeDisk": machine.sourceHome}}, nil))
-		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vm": map[string]any{"status": "RUNNING", "instanceId": "767654", "startedAt": 100, "instanceName": "original", "zone": "zone", "internalIp": "10.1.2.6"}, "vmInstance": map[string]any{"ownerUid": uid, "builderSlug": slug, "replicas": 1}}, nil))
+		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vm": map[string]any{"status": "RUNNING", "instanceId": srcID, "startedAt": 100, "instanceName": "original", "zone": "zone", "internalIp": "10.1.2.6"}, "vmInstance": map[string]any{"ownerUid": uid, "builderSlug": slug, "replicas": 1}}, nil))
 	}
 	_, key, err := ed25519.GenerateKey(rand.Reader)
 	check(err)
@@ -396,6 +394,8 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 			check(db.Journal.PatchOperation(ctx, opID, map[string]any{"restoreAttempt": attempt}, opFence(*recorded)))
 			report["openclawProcess"], report["configStatus"] = map[string]any{"state": "serving", "migrationId": mig}, map[string]any{"runtimeReady": true}
 			check(db.FleetRegistry.Patch(ctx, candidate, map[string]any{"heartbeat": report, "openclawHealthyBuild": build}, nil))
+		case "resume":
+			response["resumed"] = true
 		case "verify":
 			response["ready"] = true
 			if !activated {
@@ -444,6 +444,10 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		}
 		journal, err = db.Journal.GetOperation(ctx, opID)
 		check(err)
+		if rollback && phase == "holding" {
+			testRebuildRollback(t, d, handler, machine, journal, checks, &at)
+			return
+		}
 		if shared && phase == "holding" {
 			pod.uid = "replaced-after-exclusion"
 		}
@@ -478,6 +482,7 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 
 type candidateMachine struct {
 	vmID, homeID string
+	boot         time.Time
 	firstVMFixture
 	source     compute.VmDescription
 	sourceHome map[string]any
@@ -491,10 +496,21 @@ func (m *candidateMachine) Get(ctx context.Context, zone, name string) (*compute
 	return m.firstVMFixture.Get(ctx, zone, name)
 }
 func (m *candidateMachine) Stop(_ context.Context, zone, name string) error {
+	if zone == "zone" && name == m.state.Name && m.source.Status == "TERMINATED" {
+		m.state.Status = "TERMINATED"
+		return nil
+	}
 	if zone != "zone" || name != "original" {
 		return context.Canceled
 	}
 	m.source.Status = "TERMINATED"
+	return nil
+}
+func (m *candidateMachine) Start(_ context.Context, zone, name string) error {
+	if name != "original" || zone != "zone" || m.state.Status != "TERMINATED" {
+		return context.Canceled
+	}
+	m.source.Status, m.source.LastStartTimestamp = "RUNNING", m.boot.UTC().Format(time.RFC3339Nano)
 	return nil
 }
 func (m *candidateMachine) VerifiedGuestDisks(_ context.Context, vm compute.VmDescription, uid, id string) (compute.GuestDisks, error) {

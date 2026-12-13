@@ -133,12 +133,13 @@ func selectOperations(ops []platformstate.OperationRecord, now int64) []platform
 		for _, k := range keys {
 			blocked = blocked || busy[k]
 		}
-		if op.Status == "running" {
+		parked := op.StallPark != nil && op.StallPark["resumedAt"] == nil
+		if op.Status == "running" || parked {
 			for _, k := range keys {
 				busy[k] = true
 			}
 		}
-		if blocked || op.CancellationRequestedAt != nil || op.NextAttemptAt != nil && *op.NextAttemptAt > now || op.Status != "running" && op.Status != "pending" {
+		if parked || blocked || op.CancellationRequestedAt != nil || op.NextAttemptAt != nil && *op.NextAttemptAt > now || op.Status != "running" && op.Status != "pending" {
 			continue
 		}
 		switch op.Kind {
@@ -157,6 +158,9 @@ func selectOperations(ops []platformstate.OperationRecord, now int64) []platform
 			}
 		case "migrate-user":
 			if op.Input["durableRebuild"] == true {
+				if op.SourceRuntimeRecovery["parkedRollback"] != nil {
+					break
+				}
 				if (op.Input["sourceInstanceId"] == nil) == (textField(op.Input, "sourcePodUid") == "") || op.Status == "running" && op.Output["rebuildVersion"] != "1" {
 					continue
 				}
@@ -208,6 +212,11 @@ func (d *deploymentReconciler) operationTick(ctx context.Context) error {
 			return err
 		}
 		if err := d.advanceOperation(ctx, op); err != nil {
+			if op.Input["durableRebuild"] == true {
+				if stallErr := d.trackRebuildStall(ctx, op, err); stallErr != nil {
+					err = errors.Join(err, stallErr)
+				}
+			}
 			errs = append(errs, fmt.Errorf("operation %s: %w", op.ID, err))
 		}
 	}
@@ -222,6 +231,12 @@ func (d *deploymentReconciler) advanceOperation(ctx context.Context, op platform
 	}
 	if op.Kind == "migrate-user" {
 		if op.Input["durableRebuild"] == true {
+			if op.SourceRuntimeRecovery["parkedRollback"] != nil {
+				return d.rollbackRebuild(ctx, op)
+			}
+			if op.Status == "pending" && op.StallPark != nil {
+				return d.resumeRebuild(ctx, op)
+			}
 			return d.durableRebuild(ctx, op)
 		}
 		if warmID := textField(op.Input, "awaitGuestRelease"); warmID != "" && op.Status == "pending" {
