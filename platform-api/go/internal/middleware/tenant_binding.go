@@ -949,3 +949,8 @@ func (a *PlatformStateTenantAdapter) RecordAccessDenial(ctx context.Context, at 
 	_, err := a.Store.Access.RecordAccessDenial(ctx, at, gatewayID, uid, reason, detail)
 	return err
 }
+
+func SubscriptionRoutes() []string {
+	const prefix = "/api/model-credentials/subscription/"
+	return []string{prefix + "auth-state", prefix + "capture", prefix + "sync-back"}
+}

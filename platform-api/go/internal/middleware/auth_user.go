@@ -75,6 +75,10 @@ func RequireAuthenticatedUser(verifier TokenVerifier, next http.Handler) http.Ha
 			return
 		}
 		user, err := verifier(r.Context(), token)
+		if errors.Is(err, ErrIdentityService) {
+			server.WriteError(w, 503, "auth_unavailable")
+			return
+		}
 		if err != nil || strings.TrimSpace(user.UID) == "" {
 			server.WriteError(w, http.StatusUnauthorized, "unauthorized", "Invalid authentication token")
 			return

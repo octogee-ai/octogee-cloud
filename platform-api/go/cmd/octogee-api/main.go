@@ -25,6 +25,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/usageledger"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/artifacts"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/brokers"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/connections"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/connectors"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/internalroutes"
@@ -271,9 +272,13 @@ func main() {
 		logger.Error("Invalid INTERNAL_UPSTREAM_ROUTES", servicelogger.Fields{"error": err.Error()})
 		os.Exit(1)
 	}
-	productRoutes := middleware.MergeInternalUpstreamTenantRoutes(middleware.ProductTenantRoutes{}, upstreamRoutes)
+	productRoutes := middleware.MergeInternalUpstreamTenantRoutes(middleware.ProductTenantRoutes{TenantBoundAPIRoutes: middleware.SubscriptionRoutes()}, upstreamRoutes)
 
-	userVerifier := middleware.DefaultTokenVerifierFromEnv(nil)
+	userVerifier, err := middleware.UserVerifierFromEnv(store)
+	if err != nil {
+		logger.Error("Invalid user identity configuration")
+		os.Exit(1)
+	}
 	fleetStore := &fleetbroker.PlatformStateFleetStore{Store: store}
 	byokStore := &brokers.PlatformStateByokStore{Store: store, Ledger: ledger}
 	fullPlatformAdapter := &internalroutes.FullPlatformStateAdapter{Store: store}
@@ -553,6 +558,11 @@ func main() {
 	})
 
 	routesMux := http.NewServeMux()
+	connectionRoutes := connections.NewHandler(connections.Deps{Store: store, VerifyToken: userVerifier, Secrets: secrets, Encryptor: encryptor, Reader: connectorReader})
+	for _, path := range []string{"/api/connect", "/api/model-credentials"} {
+		routesMux.Handle(path, connectionRoutes)
+		routesMux.Handle(path+"/", connectionRoutes)
+	}
 	publicroutes.MountClusterRoutes(routesMux, publicroutes.ClusterMountConfig{
 		MMRestProxyHandler:         publicroutes.NewMattermostRestProxyHandler(mmProxyDeps),
 		MattermostMintHandler:      publicroutes.NewMattermostMintHandler(mmProxyDeps),
@@ -576,13 +586,7 @@ func main() {
 		Logger:         logger,
 		GatewayLimiter: middleware.NewRateLimiter(6000, time.Minute, nil, logger),
 		UserLimiter:    middleware.NewRateLimiter(120, time.Minute, nil, logger),
-		LoadUser: func(ctx context.Context, uid string) (map[string]any, error) {
-			acc, err := store.UserAccounts.Get(ctx, uid)
-			if err != nil || acc == nil {
-				return nil, err
-			}
-			return map[string]any{"uid": acc.UID, "name": acc.Name, "email": acc.Email}, nil
-		},
+		LoadUser:       middleware.UserIdentityDocument(store),
 	})))
 
 	provisioning := fleetbroker.NewProvisioningService(os.Getenv("PROVISIONING_SERVICE_URL"), os.Getenv("PROVISIONING_SERVICE_TOKEN_PATH"), os.Getenv("API_PUBLIC_URL"))
