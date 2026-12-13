@@ -25,7 +25,7 @@ type sourceRepair struct {
 func (d *deploymentReconciler) recoverSharedSource(ctx context.Context, op platformstate.OperationRecord) error {
 	in := nestedMap(op.Input, "sourceRecovery")
 	r := sourceRepair{d: d, op: op, gw: textField(op.Input, "gatewayId"), input: in, images: nestedMap(in, "images"), payload: nestedMap(in, "payload"), pair: nestedMap(in, "pairedRelease"), run: &kube.ExecCommandRunner{Timeout: 30 * time.Second}}
-	if d.registry == nil || d.k8s == nil || r.gw == "" || op.StartedAt == nil || op.Input["restoreRecovery"] != nil || in["supersede"] != nil {
+	if d.registry == nil || d.k8s == nil || r.gw == "" || op.StartedAt == nil || op.Input["restoreRecovery"] != nil {
 		return sourcerecovery.ErrConflict
 	}
 	if err := r.verifyRegistry(ctx, d.registry); err != nil {
@@ -38,6 +38,11 @@ func (r *sourceRepair) verifyRegistry(ctx context.Context, registry adminapi.Rel
 	images, e := adminapi.RecoveryImages(r.payload)
 	if e != nil || !sourcerecovery.Same(images, r.images) {
 		return sourcerecovery.ErrConflict
+	}
+	if snap := nestedMap(r.input, "supersede"); snap != nil {
+		if e := adminapi.VerifyPriorRelease(ctx, registry, snap, textField(r.payload, "openclawSourceSha")); e != nil {
+			return e
+		}
 	}
 	for _, input := range []recoveryMap{r.input, r.pair} {
 		if input == nil {
@@ -83,7 +88,15 @@ func (r *sourceRepair) transaction(ctx context.Context, action repairAction) err
 				return sourcerecovery.ErrConflict
 			}
 		} else {
-			a, e := sourcerecovery.Capture(ctx, tx, root, r.op.ID)
+			owner := r.op.ID
+			predecessor := nestedMap(r.input, "supersede")
+			if predecessor != nil && root.RuntimeRestartFence["attemptId"] != r.op.ID {
+				owner = textField(predecessor, "operationId")
+				if owner == "" || root.RuntimeRestartFence == nil {
+					return sourcerecovery.ErrConflict
+				}
+			}
+			a, e := sourcerecovery.CaptureFor(ctx, tx, root, r.op.ID, owner)
 			if e != nil {
 				return e
 			}
@@ -91,7 +104,16 @@ func (r *sourceRepair) transaction(ctx context.Context, action repairAction) err
 				return sourcerecovery.ErrConflict
 			}
 			f := root.RuntimeRestartFence
-			if f != nil {
+			if owner != r.op.ID {
+				old, e := tx.Journal.GetOperation(ctx, owner)
+				if e != nil {
+					return e
+				}
+				captured, e := a.Predecessor(old, f, helm.CanonicalFingerprint)
+				if e != nil || !sourcerecovery.Same(captured, predecessor) {
+					return sourcerecovery.ErrConflict
+				}
+			} else if f != nil {
 				t := nestedMap(f, "target")
 				if f["phase"] != "dispatched" || nestedMap(f, "doctor")["requestId"] != cur.ID || t["podUid"] != r.pod.UID || t["podName"] != r.pod.Name || t["sourceSha"] != r.input["sourceSha"] || !a.MatchesTarget(t) || !sourcerecovery.Same(t["images"], r.images) {
 					return sourcerecovery.ErrConflict
@@ -101,7 +123,8 @@ func (r *sourceRepair) transaction(ctx context.Context, action repairAction) err
 				}
 			} else if r.fence != nil {
 				return sourcerecovery.ErrConflict
-			} else if r.pair != nil || r.input["sourceSha"] != r.d.env["BUILD_SHA"] {
+			}
+			if (f == nil || owner != r.op.ID) && (r.pair != nil || r.input["sourceSha"] != r.d.env["BUILD_SHA"]) {
 				payload := r.payload
 				if r.pair != nil {
 					payload = nestedMap(r.pair, "payload")
@@ -131,6 +154,9 @@ func (r *sourceRepair) advance(ctx context.Context) error {
 	r.pod = w.pod.Metadata
 	if e = r.check(ctx); e != nil {
 		return e
+	}
+	if r.fence != nil && r.fence["attemptId"] != r.op.ID {
+		return r.replaceFailed(ctx, w)
 	}
 	if r.fence == nil {
 		if w.dep.Spec["paused"] == true {
@@ -282,5 +308,45 @@ func (r *sourceRepair) resume(ctx context.Context, receipt recoveryMap) error {
 	}
 	return r.transaction(ctx, func(tx *platformstate.Store, _ *platformstate.GatewayRoot) error {
 		return tx.Journal.PatchOperation(ctx, r.op.ID, recoveryMap{"status": "succeeded", "completedAt": r.d.now().UnixMilli(), "output": recoveryMap{"gatewayId": r.gw, "release": receipt["release"]}}, opFence(r.op))
+	})
+}
+
+func (r *sourceRepair) replaceFailed(ctx context.Context, w recoveryWorkload) error {
+	prior := nestedMap(r.input, "supersede")
+	oldID := textField(prior, "operationId")
+	f := nestedMap(prior, "fence")
+	target := nestedMap(f, "target")
+	if oldID == "" || oldID == r.op.ID || target["podUid"] != w.pod.Metadata.UID || target["podName"] != w.pod.Metadata.Name || !sourcerecovery.Same(w.identity(), target["workload"]) {
+		return sourcerecovery.ErrConflict
+	}
+	if _, e := observeSurgePods(r.gw, []kube.K8sObject{w.pod}); e != nil {
+		return e
+	}
+	original := nestedMap(target, "images")
+	for i, obj := range []kube.K8sObject{w.pod, w.dep, w.rs} {
+		if _, e := recoveryPatch(obj, i != 0, original, original); e != nil {
+			return e
+		}
+	}
+	return r.transaction(ctx, func(tx *platformstate.Store, root *platformstate.GatewayRoot) error {
+		if !sourcerecovery.Same(root.RuntimeRestartFence, f) {
+			return sourcerecovery.ErrConflict
+		}
+		old, e := tx.Journal.GetOperation(ctx, oldID)
+		if e != nil {
+			return e
+		}
+		captured, e := r.authority.Predecessor(old, f, helm.CanonicalFingerprint)
+		if e != nil || !sourcerecovery.Same(captured, prior) {
+			return sourcerecovery.ErrConflict
+		}
+		now := r.d.now().UnixMilli()
+		if e = tx.Journal.PatchOperation(ctx, oldID, recoveryMap{"cancellationRequestedAt": now, "sourceRecoverySupersededBy": r.op.ID}, opFence(*old)); e != nil {
+			return e
+		}
+		nextTarget := maps.Clone(target)
+		nextTarget["sourceSha"], nextTarget["images"], nextTarget["originalImages"] = r.input["sourceSha"], r.images, original
+		next := recoveryMap{"gatewayId": r.gw, "kind": "source-recovery", "phase": "dispatched", "startedAt": now, "attemptId": r.op.ID, "auditId": r.op.ID, "doctor": recoveryMap{"requestId": r.op.ID}, "target": nextTarget}
+		return tx.Gateways.CompareAndSetRuntimeRestartFence(ctx, r.gw, f, next)
 	})
 }

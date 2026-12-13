@@ -2,6 +2,7 @@ package controller
 
 import (
 	"encoding/json"
+	"maps"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -78,8 +79,8 @@ func testSourceRecovery(t *testing.T, db *platformstate.Store) {
 	check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: gw, UID: uid, Slug: slug, Epoch: epoch, State: "serving", Source: "onboarding", CreatedAt: 1, UpdatedAt: 1}))
 	check(db.Users.Patch(ctx, uid, recoveryMap{"openclaw": recoveryMap{"status": "complete"}, "gateway": recoveryMap{"gatewayId": gw, "gatewayAssignedAt": 2}}, nil))
 	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", ReleaseAuthority: auth}).Handler()
-	request := func(want int) string {
-		req := httptest.NewRequest("POST", "/api/admin/gateways/"+gw+"/recover-source", strings.NewReader(`{"sourceSha":"`+sha+`"}`))
+	request := func(want int, extra ...string) string {
+		req := httptest.NewRequest("POST", "/api/admin/gateways/"+gw+"/recover-source", strings.NewReader(`{"sourceSha":"`+sha+`"`+strings.Join(extra, "")+`}`))
 		req.Header.Set("X-Internal-Service-Key", "fixture")
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
@@ -112,6 +113,45 @@ func testSourceRecovery(t *testing.T, db *platformstate.Store) {
 	target := recoveryMap{"podUid": "pod", "podName": "name", "sourceSha": sha, "agents": r.authority.Agents, "images": r.images, "postgresAgentStores": r.authority.Stores, "schedulerStateRecovery": true, "workload": w.identity()}
 	fence := recoveryMap{"kind": "source-recovery", "attemptId": id, "auditId": id, "phase": "dispatched", "startedAt": now, "gatewayId": gw, "target": target, "doctor": recoveryMap{"requestId": id}, "installedImage": recoveryMap{"podUid": "pod", "gatewayImageId": r.images["gateway"], "verifiedAt": now}}
 	check(db.Gateways.CompareAndSetRuntimeRestartFence(ctx, gw, nil, fence))
+	prior := id
+	retry := `,"supersedeRecoveryId":"` + prior + `"`
+	request(409, retry)
+	check(db.Journal.PatchOperation(ctx, id, recoveryMap{"status": "failed", "completedAt": now, "error": "another source operation is active"}, opFence(*op)))
+	request(409)
+	request(400, `,"supersedeRecoveryId":"bad/id"`)
+	id = request(202, retry)
+	op, e = db.Journal.GetOperation(ctx, id)
+	check(e)
+	check(db.Journal.PatchOperation(ctx, id, recoveryMap{"status": "running", "startedAt": now}, opFence(*op)))
+	op, e = db.Journal.GetOperation(ctx, id)
+	check(e)
+	in = nestedMap(op.Input, "sourceRecovery")
+	r.op, r.input, r.fence = *op, in, nil
+	check(r.verifyRegistry(ctx, auth))
+	w.pod.Metadata = r.pod
+	if e = r.replaceFailed(ctx, w); e == nil {
+		t.Fatal("replaced without installed images")
+	}
+	w.pod.Metadata.Labels = map[string]string{"gateway-id": gw}
+	w.pod.Spec = recoveryMap{"containers": []any{recoveryMap{"name": "gateway", "image": r.images["gateway"]}, recoveryMap{"name": "gateway-edge", "image": r.images["gateway-edge"]}}}
+	w.pod.Status = recoveryMap{"phase": "Running", "podIP": "127.0.0.1", "containerStatuses": []any{recoveryMap{"name": "gateway", "imageID": r.images["gateway"], "state": recoveryMap{"running": recoveryMap{}}}, recoveryMap{"name": "gateway-edge", "imageID": r.images["gateway-edge"], "state": recoveryMap{"running": recoveryMap{}}}}}
+	w.rs.Spec = recoveryMap{"template": recoveryMap{"spec": w.pod.Spec}}
+	w.dep.Spec = w.rs.Spec
+	check(r.replaceFailed(ctx, w))
+	r.fence = nil
+	if e = r.replaceFailed(ctx, w); e == nil {
+		t.Fatal("reused predecessor")
+	}
+	superseded, e := db.Journal.GetOperation(ctx, prior)
+	check(e)
+	if superseded.SourceRecoverySupersededBy == nil || *superseded.SourceRecoverySupersededBy != id || superseded.CancellationRequestedAt == nil {
+		t.Fatal("predecessor history missing")
+	}
+	check(r.check(ctx))
+	next := maps.Clone(r.fence)
+	next["installedImage"] = recoveryMap{"podUid": "pod", "gatewayImageId": r.images["gateway"], "verifiedAt": time.Now().UnixMilli()}
+	check(db.Gateways.CompareAndSetRuntimeRestartFence(ctx, gw, r.fence, next))
+	now = time.Now().UnixMilli()
 	for _, action := range []string{"claim", "doctor-complete", "healthy"} {
 		r.fence = nil
 		check(r.check(ctx))

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/sourcerecovery"
@@ -60,13 +61,16 @@ func handleRecoverGatewaySource(deps *ServerDeps) http.HandlerFunc {
 		sha, _ := body["sourceSha"].(string)
 		pair, paired := body["pairedSourceSha"]
 		pairedSHA, _ := pair.(string)
-		_, prior := body["supersedeRecoveryId"]
-		if prior {
-			writeJSON(w, 409, map[string]any{"error": "recovery predecessor requires review"})
-			return
+		pred, prior := body["supersedeRecoveryId"]
+		predecessor, _ := pred.(string)
+		for key := range body {
+			if key != "sourceSha" && key != "pairedSourceSha" && key != "supersedeRecoveryId" {
+				writeClientError(w, 400, errInvalidRequest, "unexpected source recovery field")
+				return
+			}
 		}
-		if err != nil || !sourceSHAPattern.MatchString(sha) || paired && (pairedSHA == sha || !sourceSHAPattern.MatchString(pairedSHA)) || len(body) > 1 && !paired || len(body) > 2 {
-			writeClientError(w, 400, errInvalidRequest, "expected sourceSha and optional distinct pairedSourceSha")
+		if err != nil || !sourceSHAPattern.MatchString(sha) || paired && (pairedSHA == sha || !sourceSHAPattern.MatchString(pairedSHA)) || prior && (predecessor == "" || strings.Contains(predecessor, "/")) {
+			writeClientError(w, 400, errInvalidRequest, "expected sourceSha and optional distinct pairedSourceSha and supersedeRecoveryId")
 			return
 		}
 		if deps.ReleaseAuthority == nil {
@@ -100,9 +104,20 @@ func handleRecoverGatewaySource(deps *ServerDeps) http.HandlerFunc {
 			if e != nil {
 				return e
 			}
-			authority, e = sourcerecovery.Capture(ctx, tx, root, "")
+			authority, e = sourcerecovery.CaptureFor(ctx, tx, root, "", predecessor)
 			if e != nil {
 				return e
+			}
+			if prior {
+				old, e := tx.Journal.GetOperation(ctx, predecessor)
+				if e != nil {
+					return e
+				}
+				snap, e := authority.Predecessor(old, root.RuntimeRestartFence, helm.CanonicalFingerprint)
+				if e != nil {
+					return e
+				}
+				input["supersede"] = snap
 			}
 			if paired {
 				return CheckSourcePair(ctx, tx, root, pairedPayload, deps.Now().UnixMilli())
@@ -116,6 +131,13 @@ func handleRecoverGatewaySource(deps *ServerDeps) http.HandlerFunc {
 			}
 			writeJSON(w, status, map[string]any{"error": "source recovery authority unavailable"})
 			return
+		}
+		if prior {
+			snap, _ := input["supersede"].(map[string]any)
+			if e := VerifyPriorRelease(ctx, deps.ReleaseAuthority, snap, resolved.OpenClawSourceSHA); e != nil {
+				writeJSON(w, 409, map[string]any{"error": "source recovery predecessor immutable build changed"})
+				return
+			}
 		}
 		input["root"] = authority.Root
 		input["assignments"] = authority.Assignments
@@ -136,4 +158,25 @@ func handleRecoverGatewaySource(deps *ServerDeps) http.HandlerFunc {
 			return map[string]any{"operationId": op, "gatewayId": id, "sourceSha": sha}, MutationClassification{Outcome: "completed"}, nil
 		})
 	}
+}
+
+func VerifyPriorRelease(ctx context.Context, registry ReleaseAuthority, snap map[string]any, oc string) error {
+	input, _ := snap["input"].(map[string]any)
+	src, _ := input["sourceRecovery"].(map[string]any)
+	sha, _ := src["sourceSha"].(string)
+	if !sourceSHAPattern.MatchString(sha) || !sourceSHAPattern.MatchString(oc) {
+		return sourcerecovery.ErrConflict
+	}
+	old, err := registry.ResolveBySourceSHA(ctx, sha)
+	if err != nil {
+		return err
+	}
+	if old == nil || old.SourceSHA != sha || old.OpenClawSourceSHA != oc {
+		return sourcerecovery.ErrConflict
+	}
+	images, err := RecoveryImages(old.Payload)
+	if err != nil || !sourcerecovery.Same(src["images"], images) {
+		return sourcerecovery.ErrConflict
+	}
+	return nil
 }
