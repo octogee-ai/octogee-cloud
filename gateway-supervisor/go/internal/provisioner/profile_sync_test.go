@@ -74,3 +74,10 @@ func TestIsolatedProfileReconciliation(t *testing.T) {
 		t.Fatal("runtime changed during profile fetch")
 	}
 }
+
+func TestProfileSyncCommandRefusals(t *testing.T) {
+	t.Setenv("GATEWAY_CLASS", "shared")
+	if RunProfileSync([]string{"alice", "google"}) != 3 || RunProfileSync([]string{"alice", "foreign"}) != 2 {
+		t.Fatal("accepted an invalid sync request")
+	}
+}

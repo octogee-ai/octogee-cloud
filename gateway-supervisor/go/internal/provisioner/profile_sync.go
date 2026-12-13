@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
 	"reflect"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
@@ -120,4 +122,43 @@ func mountProfileSync(mux *http.ServeMux, internalKey string, syncProfiles profi
 		}
 		writeJSON(w, 200, map[string]bool{"ready": true})
 	})
+}
+
+// RunProfileSync is the narrow bridge for the bundled provisioner while it owns
+// the fleet listener. It must never launch the provisioner or reset boot flags.
+func RunProfileSync(args []string) int {
+	if len(args) != 2 || !identity.IsValidUsername(args[0]) || !slices.Contains([]string{"", "openai", "anthropic", "google"}, args[1]) {
+		return 2
+	}
+	if !identity.IsIsolatedGatewayClassValue(os.Getenv("GATEWAY_CLASS")) {
+		return 3
+	}
+	cfg := ResolveFleetControllerEntrypointConfig(os.Getenv)
+	dir := sysconfig.OpenClawDir(os.Getenv)
+	ctx, cancel := context.WithTimeout(context.Background(), 23*time.Second)
+	defer cancel()
+	rpc := CreateFleetControllerMutationGatedRPC(dir, GatewayRPCOptions{LookupEnv: os.Getenv, Log: func(string) {}})
+	defer func() { _ = rpc.Close() }()
+	broker := NewProvisionerBroker(cfg.GatewayID, os.Getenv("GATEWAY_REVISION_ID"), os.Getenv, nil)
+	worker := &subscriptionWorker{ctx: ctx, dir: dir, runner: subscriptionRunner}
+	defer worker.close()
+	err := newIsolatedProfileSync(dir, cfg.GatewayID, rpc, broker, worker).reconcile(ctx, args[0], args[1])
+	if errors.Is(err, errProfileOwner) {
+		return 3
+	}
+	if err != nil {
+		return 1
+	}
+	return 0
+}
+
+const subscriptionRunner = "/octogee/scripts/shared-runners/openclaw-subscriptions.mjs"
+
+func newIsolatedProfileSync(dir, gatewayID string, rpc GatewayRPCClient, broker *ProvisionerBroker, worker *subscriptionWorker) *profileSync {
+	return &profileSync{
+		isolated:   true,
+		claim:      func() (*identity.UserClaimRecord, error) { return identity.ReadUserClaim(dir, gatewayID) },
+		readConfig: rpc.ConfigGet, fetch: broker.Base.FetchSubscriptionCredentials,
+		call: worker.call, restart: rpc.GatewayRestartRequest,
+	}
 }

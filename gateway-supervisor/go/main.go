@@ -23,6 +23,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/prebootconfig"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/prestopflush"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/projectstorage"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/provisioner"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/secretresolver"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
@@ -70,6 +71,7 @@ var subcommands = map[string]runnerFn{
 	"prestop-flush":                             prestopflush.RunCommand,
 	"gateway-boot":                              gatewayboot.Run,
 	"surge-openclaw-supervisor":                 surgeopenclaw.Run,
+	"sync-subscription-profiles":                provisioner.RunProfileSync,
 	"held-native-offline-maintenance":           heldnativeoffline.Run,
 	"prepare-openclaw-sqlite-journals":          sqlitejournals.Run,
 	"pre-boot-config":                           prebootconfig.Run,
