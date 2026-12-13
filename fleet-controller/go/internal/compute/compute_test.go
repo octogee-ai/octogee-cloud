@@ -325,3 +325,34 @@ func TestDetachedOwnerHome(t *testing.T) {
 		})
 	}
 }
+func TestEraseDetachedOwnerHome(t *testing.T) {
+	home := map[string]any{"projectId": "fleet", "zone": "z", "name": "home", "source": "projects/fleet/zones/z/disks/home", "id": "15"}
+	deleted := false
+	client := NewGCEVmClient(NewComputeHTTPClient("fleet", StaticTokenProvider{Token: "fixture"}, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(req.URL.Path, "/projects/fleet/zones/z/operations/erased") {
+			return jsonResp(200, map[string]any{"name": "erased", "status": "DONE"}), nil
+		}
+		if !strings.HasSuffix(req.URL.Path, "/projects/fleet/zones/z/disks/home") {
+			t.Fatal("wrong disk request")
+		}
+		if deleted {
+			if req.Method != "GET" {
+				t.Fatal("repeated deletion")
+			}
+			return jsonResp(404, map[string]any{}), nil
+		}
+		if req.Method == "DELETE" {
+			deleted = true
+			return jsonResp(200, map[string]string{"name": "erased"}), nil
+		}
+		return jsonResp(200, map[string]any{"name": "home", "id": "15", "labels": map[string]string{"octogee-owner-uid": "alice", "octogee-storage": "customer-home"}}), nil
+	})))
+	if err := client.EraseDetachedOwnerHome(t.Context(), home, "Alice", func() error { return context.Canceled }); err == nil || deleted {
+		t.Fatal("lost job authority")
+	}
+	for range 2 {
+		if err := client.EraseDetachedOwnerHome(t.Context(), home, "Alice", func() error { return nil }); err != nil || !deleted {
+			t.Fatal("idempotent home erasure failed", err)
+		}
+	}
+}

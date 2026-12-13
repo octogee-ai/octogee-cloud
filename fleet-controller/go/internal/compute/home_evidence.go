@@ -131,3 +131,34 @@ func (c *GCEVmClient) VerifiedGuestDisks(ctx context.Context, expected VmDescrip
 	}
 	return evidence, nil
 }
+func (c *GCEVmClient) EraseDetachedOwnerHome(ctx context.Context, home map[string]any, uid string, check func() error) error {
+	if check == nil || uid == "" {
+		return errors.New("missing home erasure authority")
+	}
+	if err := c.VerifyDetachedOwnerHome(ctx, home, uid); err != nil {
+		if IsNotFoundError(err) {
+			return check()
+		}
+		return err
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	var op ComputeOperation
+	err := c.HTTP.doJSON(ctx, false, http.MethodDelete, home["source"].(string), nil, &op)
+	if err != nil && !IsNotFoundError(err) {
+		return err
+	}
+	if err == nil {
+		if op.Name == "" {
+			return errors.New("home erasure returned no operation")
+		}
+		if err := c.HTTP.WaitZoneOperation(ctx, false, home["zone"].(string), op.Name); err != nil {
+			return err
+		}
+	}
+	if err := c.VerifyDetachedOwnerHome(ctx, home, uid); !IsNotFoundError(err) {
+		return errors.New("home disk absence unverified")
+	}
+	return check()
+}
