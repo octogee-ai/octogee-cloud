@@ -186,7 +186,7 @@ func TestAssignedUsersBoundedOrderedAndPolicy(t *testing.T) {
 	deps := FleetDeps{Store: store, ReadRuntimePolicies: func(_ context.Context, uids []string) (map[string]RuntimePolicy, error) {
 		policies := map[string]RuntimePolicy{}
 		for _, uid := range uids {
-			pol := defaultPolicy()
+			pol := DefaultRuntimePolicy()
 			pol.ContextTemplateKey = uid
 			policies[uid] = pol
 		}

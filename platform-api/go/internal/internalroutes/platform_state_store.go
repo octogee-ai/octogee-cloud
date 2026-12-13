@@ -13,6 +13,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/projects"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
@@ -23,6 +24,7 @@ var (
 )
 
 type PlatformStateAPIStore interface {
+	SnapshotAgentModels(context.Context, string) (map[string]any, error)
 	PutAgentIdentity(context.Context, string, string, int64) error
 	SubscriptionSummaries(context.Context, string) ([]map[string]any, error)
 	AddAgents(context.Context, string, []string) error
@@ -88,17 +90,18 @@ type PlatformStateExternalDeps interface {
 }
 
 type PlatformStateAPIDeps struct {
-	Publisher      hosts.GitCheckpointPublisher
-	ReadFreshToken func(context.Context, string, string) (string, string, error)
-	Github         *projects.GithubClient
-	ProjectCreator http.Handler
-	Intents        projects.DeliveryIntentsStore
-	Store          PlatformStateAPIStore
-	ChatHost       *hosts.MattermostChatHost
-	GitHost        *hosts.GiteaGitHost
-	Secrets        secretstore.SecretStore
-	External       PlatformStateExternalDeps
-	Now            func() time.Time
+	ReadRuntimePolicies func(context.Context, []string) (map[string]fleetbroker.RuntimePolicy, error)
+	Publisher           hosts.GitCheckpointPublisher
+	ReadFreshToken      func(context.Context, string, string) (string, string, error)
+	Github              *projects.GithubClient
+	ProjectCreator      http.Handler
+	Intents             projects.DeliveryIntentsStore
+	Store               PlatformStateAPIStore
+	ChatHost            *hosts.MattermostChatHost
+	GitHost             *hosts.GiteaGitHost
+	Secrets             secretstore.SecretStore
+	External            PlatformStateExternalDeps
+	Now                 func() time.Time
 }
 
 func requireProductAPIActor(w http.ResponseWriter, r *http.Request) bool {
@@ -352,4 +355,8 @@ func (a *FullPlatformStateAdapter) PutAgentIdentity(ctx context.Context, uid, id
 }
 func (a *FullPlatformStateAdapter) SubscriptionSummaries(ctx context.Context, uid string) ([]map[string]any, error) {
 	return a.Store.Users.SubscriptionSummaries(ctx, uid)
+}
+
+func (a *FullPlatformStateAdapter) SnapshotAgentModels(ctx context.Context, uid string) (map[string]any, error) {
+	return a.Store.Users.SnapshotAgentModels(ctx, uid)
 }

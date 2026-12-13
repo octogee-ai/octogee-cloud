@@ -19,6 +19,7 @@ The Go platform API now registers the product routes in shared/server/platform-a
 - [x] Verify queued GitHub export using local Git history and fixture providers, including changed base, stale checkout, reserved file changes and duplicate pull request recovery.
 - [x] Verify archive, restore, project deletion, grant cleanup, channel retirement and agent revocation with fixture providers and disposable PostgreSQL.
 - [x] Verify conversation authorization with a Mattermost fixture and exercise typed control session creation and idempotent attachment revocation.
+- [x] Test BYOT model sync dispatch, waits and asynchronous responses, model policy, isolated VM and Kubernetes routing and signature verification with a fixture gateway.
 
 ## Remaining behavior checks
 

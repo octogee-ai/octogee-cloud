@@ -30,7 +30,7 @@ func str(v *string) string {
 
 func asObject(v any) map[string]any { m, _ := v.(map[string]any); return m }
 
-func modelDials(m map[string]any) (string, map[string]any) {
+func ModelDials(m map[string]any) (string, map[string]any) {
 	house := stringField(m, "freeTierModelRef")
 	if house == "" {
 		house = "platform-openai/gpt-6-luna"
@@ -181,7 +181,7 @@ func snapshotChannels(channels []platformstate.WorkspaceChannel, projects []plat
 	return out
 }
 
-func defaultPolicy() RuntimePolicy {
+func DefaultRuntimePolicy() RuntimePolicy {
 	return RuntimePolicy{ContextTemplateKey: "default", ContextFilePolicy: map[string]any{"templateKey": "default", "removedFiles": []string{}}, ResolvedPolicy: map[string]any{"modelAccess": "catalog", "spendWeekUsd": 9007199254740991, "spendWindowUsd": 9007199254740991, "toolAccess": true, "houseFallback": false}}
 }
 
@@ -276,7 +276,7 @@ func (batch snapshotBatch) build(ctx context.Context, deps FleetDeps, u platform
 	}
 	pol, ok := batch.policies[uid]
 	if !ok {
-		pol = defaultPolicy()
+		pol = DefaultRuntimePolicy()
 	}
 	name := account.Name
 	if name == "" {
@@ -294,7 +294,7 @@ func (batch snapshotBatch) build(ctx context.Context, deps FleetDeps, u platform
 	if u.Gateway != nil {
 		gw = u.Gateway.GatewayID
 	}
-	house, builder := modelDials(batch.defaults)
+	house, builder := ModelDials(batch.defaults)
 	marker := u.Fences.Migration
 	preparing := marker["state"] == "preparing" && stringField(marker, "operationId") != "" && (marker["phase"] == "preparing" || marker["phase"] == "waiting")
 	fenced := u.Fences.RestoreFence != nil || u.Fences.SourceTransferFence != nil || marker != nil && !preparing

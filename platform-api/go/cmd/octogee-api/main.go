@@ -565,6 +565,7 @@ func main() {
 	var readRuntimePolicies func(context.Context, []string) (map[string]fleetbroker.RuntimePolicy, error)
 	if productModelAccess != nil {
 		readRuntimePolicies = productModelAccess.ReadRuntimePolicies
+		platformDeps.ReadRuntimePolicies = readRuntimePolicies
 	}
 	routesMux.Handle("/internal/fleet/", stripMount("/internal/fleet", fleetbroker.NewHandler(fleetbroker.FleetDeps{
 		OnProjectReady:      platformDeps.DeliverProjectAgent,

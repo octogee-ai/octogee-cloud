@@ -187,16 +187,7 @@ func registerPlatformUserRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
 	})
 
 	registerUserLeaseRoutes(mux, deps)
-	mux.HandleFunc("POST /users/{uid}/byot-sync", func(w http.ResponseWriter, r *http.Request) {
-		uid := r.PathValue("uid")
-		u, err := deps.Store.GetUser(r.Context(), uid)
-		if err != nil || u == nil {
-			server.WriteError(w, http.StatusNotFound, "not_found")
-			return
-		}
-		server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "uid": uid})
-	})
-
+	mux.HandleFunc("POST /users/{uid}/byot-sync", deps.syncModelCredential)
 }
 
 func registerPlatformGatewayAndConfigRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
