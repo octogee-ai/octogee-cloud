@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -125,6 +126,9 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 	vm, err := operateVM(ctx, d.vm, root, *rt, "observe", nil)
 	if err != nil {
 		return err
+	}
+	if root.Allocation != nil && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && rt.Release == root.DesiredRelease && rt.VMHome["returnOperationId"] == nil && number(rt.VMInstance["replicas"]) == 1 && (root.DesiredStatus == "paused" || root.DesiredStatus == "running" && rt.VMHome["parkRequestedAt"] != nil) {
+		return d.parkAssignedVM(ctx, root, rt, vm)
 	}
 	if root.DesiredStatus == "running" && root.Allocation != nil && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && rt.Release == root.DesiredRelease && rt.VM["status"] == "SUSPENDED" {
 		owner, err := d.store.Users.Get(ctx, value(root.OwnerUID))
@@ -292,5 +296,11 @@ func leaseCurrent(root platformstate.GatewayRoot, u *platformstate.PlatformUserR
 		return false
 	}
 	l := u.ActivationLease
+	if u.AccountLifecycle != nil && u.AccountLifecycle.Status != "active" {
+		return false
+	}
+	if strings.HasPrefix(a.LeaseID, "operator-") && u.OpenClaw.ManagedBy == "operator" {
+		return len(l) == 0 || l["status"] == "parked" && l["pendingDemand"] == nil
+	}
 	return l["status"] == "active" && l["leaseId"] == a.LeaseID && number(l["generation"]) == int64(a.Generation) && l["targetGatewayId"] == root.GatewayID
 }

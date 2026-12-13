@@ -502,22 +502,77 @@ func handleMigrateUser(deps *ServerDeps) http.HandlerFunc {
 			PreActionStatus: map[string]any{"gatewayId": fromGw},
 			Mutation:        mut,
 		}
-		respondMutationOutcome(w, r, deps.Auditor, input, http.StatusAccepted, nil, func(_ AuditClaim) (map[string]any, MutationClassification, error) {
-			opInput := map[string]any{"uid": uid, "toGatewayId": toGw}
-			if slug != "" {
-				opInput["userSlug"] = slug
-			}
-			if fromGw != "" {
-				opInput["fromGatewayId"] = fromGw
-			}
-			opID, err := deps.Store.Journal.EnqueueOperation(ctx, map[string]any{
-				"kind": "migrate-user", "status": "pending", "createdBy": actorUID, "createdAt": deps.Now().UnixMilli(),
-				"inputUid": uid, "gatewayId": toGw, "input": opInput, "steps": []any{},
+		enqueue := func(dry bool) (string, error) {
+			var opID string
+			err := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.migrate-user", ReadOnly: dry}, func(tx *platformstate.Store) error {
+				owner, err := tx.Users.Get(ctx, uid)
+				if err != nil {
+					return err
+				}
+				if owner == nil || user == nil || owner.Revision != user.Revision || owner.Gateway == nil || fromGw == "" || slug == "" || owner.OpenClaw.Status != "complete" {
+					return leaseConflict("migration owner changed")
+				}
+				if err := (placementRequest{uid: uid, slug: slug}).eligible(owner); err != nil {
+					return err
+				}
+				source, err := tx.Gateways.GetRoot(ctx, fromGw)
+				if err != nil {
+					return err
+				}
+				target, err := tx.Gateways.GetRoot(ctx, toGw)
+				if err != nil {
+					return err
+				}
+				if source == nil || target == nil || target.Revision != root.Revision || target.DesiredStatus != "running" || source.DesiredStatus != "running" && source.DesiredStatus != "draining" {
+					return leaseConflict("migration endpoints changed")
+				}
+				for _, r := range []*platformstate.GatewayRoot{source, target} {
+					if r.RuntimeRestartFence != nil || r.RetirementClaim != nil || r.LiveRelease == nil || *r.LiveRelease != r.DesiredRelease || effectiveShard(r.AgentStoreShardID) != effectiveShard(owner.AgentStoreShardID) {
+						return leaseConflict("migration release or store cell changed")
+					}
+					if r.GatewayClass == "isolated" {
+						if ptrStringValue(r.OwnerUID) != uid || r.Allocation == nil || r.Allocation.ClaimedByUID != uid || ptrStringValue(r.BuilderSlug) != slug {
+							return &HTTPRefusalError{Status: 400, Body: map[string]any{"code": "migration-target-not-own-isolated-gateway", "gatewayId": r.GatewayID, "error": "manual migration target must be a shared gateway or the user's own isolated gateway"}}
+						}
+						if owner.OpenClaw.ManagedBy != "operator" || !strings.HasPrefix(r.Allocation.LeaseID, "operator-") || len(owner.ActivationLease) > 0 && (owner.ActivationLease["status"] != "parked" || owner.ActivationLease["pendingDemand"] != nil) {
+							return leaseConflict("active lease requires a placement migration")
+						}
+					}
+				}
+				if target.GatewayClass == "isolated" && source.GatewayClass != "shared" {
+					return leaseConflict("isolated target requires a shared source")
+				}
+				if target.GatewayClass == "shared" {
+					if err := (placementRequest{uid: uid, slug: slug, id: toGw, expected: 9007199254740991}).checkLoad(ctx, tx, target, deps.Now().UnixMilli()); err != nil {
+						return err
+					}
+				}
+				rows, err := tx.Gateways.ListAssignmentsForUID(ctx, uid)
+				if err != nil {
+					return err
+				}
+				if len(rows) != 1 || rows[0].GatewayID != fromGw || rows[0].State != "serving" || rows[0].Slug != slug || rows[0].SharedSurgeForwardRecovery != nil {
+					return leaseConflict("migration source assignment changed")
+				}
+				ops, err := tx.Journal.ListOperationsForUID(ctx, uid, "migrate-user", []string{"pending", "running"})
+				if err != nil {
+					return err
+				}
+				if len(ops) > 0 {
+					return leaseConflict("customer already has an active migration")
+				}
+				if dry {
+					return nil
+				}
+				opInput := map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": fromGw, "toGatewayId": toGw}
+				opID, err = tx.Journal.EnqueueOperation(ctx, map[string]any{"kind": "migrate-user", "status": "pending", "origin": "operator", "createdBy": actorUID, "createdAt": deps.Now().UnixMilli(), "inputUid": uid, "gatewayId": toGw, "input": opInput, "steps": []any{}})
+				return err
 			})
-			if err != nil {
-				return nil, MutationClassification{Outcome: "failed", Error: err.Error()}, err
-			}
-			return map[string]any{"operationId": opID}, MutationClassification{Outcome: "completed"}, nil
+			return opID, err
+		}
+		respondMutationOutcome(w, r, deps.Auditor, input, http.StatusAccepted, func() (bool, int, any, error) { _, err := enqueue(true); return false, 0, nil, err }, func(_ AuditClaim) (map[string]any, MutationClassification, error) {
+			id, err := enqueue(false)
+			return map[string]any{"operationId": id}, MutationClassification{}, err
 		})
 	}
 }

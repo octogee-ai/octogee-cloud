@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
@@ -234,8 +235,12 @@ func moveGateway(r platformstate.GatewayRoot, in HandoffRequest) bool {
 }
 func validMoveOwner(in HandoffRequest, source, target platformstate.GatewayRoot, u platformstate.PlatformUserRecord, op platformstate.OperationRecord) bool {
 	l := u.ActivationLease
+	manual := op.Origin != nil && *op.Origin == "operator" && op.Input["source"] == nil && u.OpenClaw.ManagedBy == "operator" && sharedLeaseAvailable(l) && u.Admitted && u.Fences.PendingNativeSchedulerRetirement == nil
 	if in.ReturnLease != "" {
 		a := source.Allocation
+		if manual {
+			return in.BuilderLease == "" && target.GatewayClass == "shared" && source.GatewayClass == "isolated" && a != nil && a.LeaseID == in.ReturnLease && strings.HasPrefix(a.LeaseID, "operator-")
+		}
 		return in.BuilderLease == "" && target.GatewayClass == "shared" && source.GatewayClass == "isolated" && a != nil && a.LeaseID == in.ReturnLease && op.ID == fmt.Sprintf("builder-return-%s-g%d", in.From, a.Generation) && u.Admitted && u.OpenClaw.ManagedBy != "operator" && u.Fences.PendingNativeSchedulerRetirement == nil && op.Input["source"] == "builder-activation-lease" && l["status"] == "returning" && l["generation"] == float64(a.Generation) && l["targetGatewayId"] == in.From && l["returnOperationId"] == op.ID && l["leaseId"] == in.ReturnLease
 	}
 	if source.GatewayClass != "shared" {
@@ -247,6 +252,9 @@ func validMoveOwner(in HandoffRequest, source, target platformstate.GatewayRoot,
 	a := target.Allocation
 	if target.GatewayClass != "isolated" || a == nil || a.LeaseID != in.BuilderLease || !u.Admitted || u.Fences.PendingNativeSchedulerRetirement != nil {
 		return false
+	}
+	if manual {
+		return strings.HasPrefix(a.LeaseID, "operator-")
 	}
 	if op.Input["source"] == "operator-isolated-gateway" {
 		return u.OpenClaw.ManagedBy == "operator" && sharedLeaseAvailable(l)

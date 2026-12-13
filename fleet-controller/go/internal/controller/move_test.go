@@ -296,6 +296,14 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			sends = map[string]int{}
 			vm := map[string]any{"instanceId": "98765", "zone": "zone", "instanceName": "fixture", "internalIp": "10.0.0.2", "status": "RUNNING"}
 			check(db.FleetRegistry.Create(ctx, map[string]any{"gatewayId": from, "release": 1, "lastError": map[string]any{}, "runtime": "gce-vm", "createdAt": 1, "lifecycle": "serving", "helm": map[string]any{}, "heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": time.Now().UnixMilli()}, "vm": vm, "vmInstance": map[string]any{"ownerUid": uid, "builderSlug": slug, "replicas": 1}}))
+			req := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/migrate?dryRun=true", strings.NewReader(`{"to":"shared-b"}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Internal-Service-Key", "fixture")
+			rec := httptest.NewRecorder()
+			adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: time.Now}).Handler().ServeHTTP(rec, req)
+			if rec.Code != 409 {
+				t.Fatal("operator bypassed active lease", rec.Code, rec.Body.String())
+			}
 			next := u.ActivationLease
 			next["returnRequestedAt"] = time.Now().UnixMilli()
 			check(db.Users.SetActivationLease(ctx, uid, next, platformstate.ActivationLeaseFence{Statuses: []string{"active"}}))

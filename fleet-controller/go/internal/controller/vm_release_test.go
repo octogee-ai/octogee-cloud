@@ -107,6 +107,40 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store) {
 	if after.LiveRelease == nil || *after.LiveRelease != 2 || rt.Release != 2 {
 		t.Fatal("release did not advance")
 	}
+	t.Run("park-and-resume", func(t *testing.T) {
+		guest := &warmVM{testVM: vm}
+		d.vm = guest
+		defer func() { d.vm = &vm }()
+		observe := func() *platformstate.FleetRegistryRecord {
+			current, err := db.Gateways.GetRoot(ctx, id)
+			check(err)
+			live, err := db.FleetRegistry.Get(ctx, id)
+			check(err)
+			check(d.observeVM(ctx, *current, live))
+			live, err = db.FleetRegistry.Get(ctx, id)
+			check(err)
+			return live
+		}
+		check(db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "paused"}, nil))
+		observe()
+		held := observe()
+		at := number(held.VMHome["parkRequestedAt"])
+		if at <= 0 || len(guest.events) > 0 {
+			t.Fatal("parked before checkpoint")
+		}
+		held.VMHome["checkpointAcknowledgedAt"] = at
+		held.VMHome["lastCheckpoint"] = map[string]any{"completedAt": at, "instanceId": "123"}
+		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmHome": held.VMHome}, nil))
+		paused := observe()
+		if paused.VM["status"] != "SUSPENDED" || number(paused.VMInstance["replicas"]) != 0 || paused.VMHome["parkRequestedAt"] != nil {
+			t.Fatal("VM parking incomplete")
+		}
+		check(db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "running"}, nil))
+		awake := observe()
+		if awake.VM["status"] != "RUNNING" || number(awake.VMInstance["replicas"]) != 1 || strings.Join(guest.events, ",") != "suspend,resume" {
+			t.Fatal("VM not resumed", guest.events)
+		}
+	})
 	t.Run("prewarm", func(t *testing.T) { testRetainedGuest(t, &d, payload, rt.VM) })
 	for _, slug := range []string{"echo", "retained"} {
 		t.Run(slug, func(t *testing.T) { verifyFirstBoot(t, &d, payload, checks, slug) })
