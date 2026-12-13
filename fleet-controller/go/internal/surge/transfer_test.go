@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -26,7 +27,7 @@ func TestTransferMaintainsForwardCustody(t *testing.T) {
 			phases = append(phases, req.URL.Path)
 			switch req.URL.Path {
 			case "/prepare-rsync-import/gw":
-				w.WriteString(`{"port":4321,"certificatePem":"fixture"}`)
+				w.WriteString(`{"migrationId":"surge-gw-b","slug":"alice","imported":true,"port":4321,"certificatePem":"fixture"}`)
 			case "/push-rsync-state/gw":
 				if m["targetHost"] != "10.0.0.2" || m["targetPort"] != float64(4321) {
 					t.Fatal("wrong import endpoint")
@@ -36,9 +37,11 @@ func TestTransferMaintainsForwardCustody(t *testing.T) {
 					w.WriteString(`{"error":"no export paths"}`)
 				} else if m["includeActivationManifest"] != true {
 					t.Fatal("activation manifest omitted")
+				} else {
+					w.WriteString(`{"migrationId":"surge-gw-b","slug":"alice","imported":true}`)
 				}
 			case "/finish-rsync-import/gw":
-				w.WriteString("{}")
+				w.WriteString(`{"migrationId":"surge-gw-b","slug":"alice","imported":true}`)
 			}
 			return w.Result(), nil
 		})}
@@ -56,6 +59,71 @@ func TestTransferMaintainsForwardCustody(t *testing.T) {
 			}
 		} else if err != nil || !slices.Equal(phases, append(expected, expected...)) {
 			t.Fatalf("%v %v", phases, err)
+		}
+	}
+}
+
+func TestCrossGatewayTransfer(t *testing.T) {
+	priv, _ := testKeyPair(t)
+	for _, fail := range []string{"", "prepare", "stores", "finish", "lost"} {
+		var phases []string
+		in := SurgeUserTransferReq{GatewayID: "dest", Slug: "alice", MigrationID: "mig-op", SourcePod: SurgePod{UID: "one", PodIP: "10.0.0.1"}, TargetPod: SurgePod{UID: "two", PodIP: "10.0.0.2"}}
+		client := SurgeRuntimeClient{PrivateKey: priv, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			var body map[string]any
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			phase := body["rpcPhase"].(string)
+			phases = append(phases, phase)
+			gw, host := "dest", "10.0.0.2"
+			if phase == "push-rsync-state" {
+				gw, host = "source", "10.0.0.1"
+				if body["includeActivationManifest"] != true || body["transferAttemptId"] != nil {
+					t.Fatal("invalid source export")
+				}
+			} else if body["transferAttemptId"] != "attempt" {
+				t.Fatal("missing attempt fence")
+			}
+			if req.URL.Path != "/"+phase+"/"+gw || req.URL.Hostname() != host || body["configTransferMode"] != nil {
+				t.Fatal("incorrect cross-gateway request")
+			}
+			w := httptest.NewRecorder()
+			if phase == "prepare-rsync-import" && body["transferAttempt"] != float64(1) {
+				t.Fatal("missing transfer attempt")
+			}
+			if phase == "abort-rsync-import" {
+				w.WriteString(`{"migrationId":"mig-op","slug":"alice","imported":false}`)
+			} else if fail == "prepare" && phase == "prepare-rsync-import" || fail == "finish" && phase == "finish-rsync-import" {
+				w.WriteString(`{"migrationId":"stale","slug":"alice","imported":true}`)
+			} else {
+				w.WriteString(`{"migrationId":"mig-op","slug":"alice","imported":true,"certificatePem":"fixture","port":4321}`)
+			}
+			return w.Result(), nil
+		})}
+		claim := TransferAttempt{SourceGatewayID: "source", Claim: platformstate.MigrationTransferClaim{Attempt: 1, AttemptID: "attempt", LeaseOwner: "controller"}, PrepareStores: func(context.Context) error {
+			phases = append(phases, "stores")
+			if fail == "stores" {
+				return errors.New("ownership changed")
+			}
+			return nil
+		}}
+		err := client.TransferAcross(context.Background(), in, "final", claim, func(context.Context) error {
+			if fail == "lost" && len(phases) > 0 {
+				return errors.New("claim lost")
+			}
+			return nil
+		})
+		expected := []string{"prepare-rsync-import", "push-rsync-state", "stores", "finish-rsync-import"}
+		switch fail {
+		case "prepare", "lost":
+			expected = expected[:1]
+		case "stores":
+			expected = append(expected[:3], "abort-rsync-import")
+		case "finish":
+			expected = append(expected, "abort-rsync-import")
+		}
+		if (err == nil) != (fail == "") || !slices.Equal(phases, expected) {
+			t.Fatalf("%s: %v %v", fail, phases, err)
 		}
 	}
 }

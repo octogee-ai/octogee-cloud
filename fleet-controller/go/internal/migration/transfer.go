@@ -1,0 +1,125 @@
+package migration
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
+)
+
+type TransferWorker struct {
+	DB            *platformstate.Store
+	Client        *surge.SurgeRuntimeClient
+	Pod           platformstate.MigrationTransferLeasePod
+	RestartCount  int
+	Now           func() time.Time
+	Check         func(context.Context, HandoffRequest) error
+	PrepareStores func(context.Context, HandoffRequest) ([]SourceAnchor, error)
+}
+
+const transferLease = 3810 * time.Second
+
+func trustedClaim(task *platformstate.MigrationTransferTask, expected platformstate.MigrationTransferTask, now int64) bool {
+	return task != nil && task.ID == expected.ID && task.Kind == expected.Kind && task.Status == "running" &&
+		task.MigrationID == expected.MigrationID && task.Mode == expected.Mode && task.Attempt == expected.Attempt && task.AttemptID == expected.AttemptID &&
+		task.Slug == expected.Slug && task.SourceGatewayID == expected.SourceGatewayID && task.TargetGatewayID == expected.TargetGatewayID &&
+		task.LeaseOwner != nil && *task.LeaseOwner == *expected.LeaseOwner && task.LeasePod != nil && *task.LeasePod == *expected.LeasePod && task.LeaseRestartCount != nil && *task.LeaseRestartCount == *expected.LeaseRestartCount && task.LeaseExpiresAt != nil && *task.LeaseExpiresAt > now
+}
+
+func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, target surge.SurgePod, mode string) error {
+	if w.Client == nil || w.DB == nil || w.Now == nil || w.Pod.UID == "" || w.Pod.Name == "" || w.RestartCount < 0 || w.Check == nil || w.PrepareStores == nil ||
+		(mode != "keys" && mode != "final") || in.OperationID == "" || in.MigrationID != "mig-"+in.OperationID || in.From == in.To || in.UID == "" || in.Epoch < 1 || len(in.Anchors) == 0 || in.ClaimStartedAt < 1 {
+		return errors.New("missing transfer authority")
+	}
+	if err := w.Check(ctx, in); err != nil {
+		return err
+	}
+	start := w.Now()
+	expires := start.Add(transferLease).UnixMilli()
+	workerID := fmt.Sprintf("%s:%d", w.Pod.UID, w.RestartCount)
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return err
+	}
+	raw[6] = (raw[6] & 15) | 0x40
+	raw[8] = (raw[8] & 63) | 0x80
+	claim := platformstate.MigrationTransferClaim{Attempt: 1, AttemptID: fmt.Sprintf("%x-%x-%x-%x-%x", raw[:4], raw[4:6], raw[6:8], raw[8:10], raw[10:]), LeaseOwner: workerID}
+	task := platformstate.MigrationTransferTask{
+		ID: platformstate.MigrationTransferTaskID(in.MigrationID, mode), Kind: "gateway-rsync-transfer", MigrationID: in.MigrationID, Slug: in.Slug,
+		Mode: mode, SourceGatewayID: in.From, TargetGatewayID: in.To, Status: "running", Attempt: claim.Attempt, AttemptID: claim.AttemptID, LeaseOwner: &workerID, LeasePod: &w.Pod, LeaseRestartCount: &w.RestartCount, LeaseExpiresAt: &expires,
+		CreatedAt: start.UnixMilli(), UpdatedAt: start.UnixMilli(), StartedAt: start.UnixMilli(),
+	}
+	err := w.DB.Transaction(ctx, platformstate.TransactionOptions{Label: "migration-transfer.claim"}, func(tx *platformstate.Store) error {
+		op, err := tx.Journal.GetOperation(ctx, in.OperationID)
+		if err != nil {
+			return err
+		}
+		if op == nil || op.Kind != "migrate-user" || op.Status != "running" || op.StartedAt == nil || *op.StartedAt != in.ClaimStartedAt || op.CancellationRequestedAt != nil || op.CutoverCommittedAt != nil || op.Input["uid"] != in.UID || op.Input["userSlug"] != in.Slug || op.Input["fromGatewayId"] != in.From || op.Input["toGatewayId"] != in.To {
+			return errors.New("migration claim changed")
+		}
+		existing, err := tx.MigrationTasks.Get(ctx, task.ID)
+		if err != nil {
+			return err
+		}
+		if existing != nil {
+			return errors.New("prior transfer requires recovery")
+		}
+		if mode == "final" {
+			keys, err := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, "keys"))
+			if err != nil {
+				return err
+			}
+			if keys == nil || keys.Status != "succeeded" || keys.MigrationID != in.MigrationID || keys.Mode != "keys" || keys.Slug != in.Slug || keys.SourceGatewayID != in.From || keys.TargetGatewayID != in.To {
+				return errors.New("source keys not synchronized")
+			}
+		}
+		return tx.MigrationTasks.Claim(ctx, task, "", true)
+	})
+	if err != nil {
+		return err
+	}
+	check := func(ctx context.Context) error {
+		if err := w.Check(ctx, in); err != nil {
+			return err
+		}
+		live, err := w.DB.MigrationTasks.Get(ctx, task.ID)
+		if err != nil {
+			return err
+		}
+		if !trustedClaim(live, task, w.Now().UnixMilli()) {
+			return errors.New("transfer lease lost")
+		}
+		return ctx.Err()
+	}
+	request := surge.SurgeUserTransferReq{GatewayID: in.To, Slug: in.Slug, MigrationID: in.MigrationID, SourcePod: source, TargetPod: target}
+	attempt := surge.TransferAttempt{SourceGatewayID: in.From, Claim: claim, PrepareStores: func(ctx context.Context) error {
+		installed, err := w.PrepareStores(ctx, in)
+		if err != nil {
+			return err
+		}
+		if !slices.Equal(installed, in.Anchors) {
+			return errors.New("installed PostgreSQL anchor mismatch")
+		}
+		return check(ctx)
+	}}
+	err = w.Client.TransferAcross(ctx, request, mode, attempt, check)
+	if err == nil && mode == "final" {
+		if err = check(ctx); err == nil {
+			err = w.Client.VerifyTarget(ctx, request)
+		}
+	}
+	if lost := check(ctx); lost != nil {
+		return errors.Join(err, lost)
+	}
+	var failure *string
+	if err != nil {
+		reason := "transfer did not complete"
+		failure = &reason
+	}
+	return errors.Join(err, w.DB.MigrationTasks.Finish(ctx, task.ID, claim, w.Now().UnixMilli(), failure))
+}

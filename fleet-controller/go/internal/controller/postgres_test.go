@@ -2,7 +2,15 @@ package controller
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
 	"fmt"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"testing"
 	"time"
@@ -99,6 +107,39 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	check(db.Users.SetFence(ctx, uid, "migration", map[string]any{"operationId": moveID, "state": "moving"}, "absent"))
 	check(db.Gateways.PatchAssignment(ctx, from, uid, map[string]any{"updatedByOperationId": moveID, "state": "quiescing"}, &platformstate.GatewayAssignmentFence{Epoch: &epoch}))
 	move := migration.HandoffRequest{UID: uid, Slug: slug, OperationID: moveID, MigrationID: "mig-" + moveID, From: from, To: to, Epoch: epoch, ClaimStartedAt: 101, FromRelease: 1, ToRelease: 1, Anchors: anchors}
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	check(err)
+	raw, err := x509.MarshalPKCS8PrivateKey(key)
+	check(err)
+	calls, prepared := 0, 0
+	worker := migration.TransferWorker{DB: db, Pod: platformstate.MigrationTransferLeasePod{Name: "controller", UID: "controller-uid"}, Now: d.now, Check: func(context.Context, migration.HandoffRequest) error { return nil }, PrepareStores: func(context.Context, migration.HandoffRequest) ([]migration.SourceAnchor, error) {
+		prepared++
+		return anchors, nil
+	},
+		Client: &surge.SurgeRuntimeClient{PrivateKey: string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: raw})), Transport: registryTransport(func(req *http.Request) (*http.Response, error) {
+			calls++
+			r := httptest.NewRecorder()
+			check(json.NewEncoder(r).Encode(map[string]any{"migrationId": move.MigrationID, "slug": slug, "imported": true, "port": 4321, "certificatePem": "fixture", "ready": true}))
+			return r.Result(), nil
+		})}}
+	source, target := surge.SurgePod{UID: "src", PodIP: "10.1.0.1"}, surge.SurgePod{UID: "dst", PodIP: "10.1.0.2"}
+	if err := worker.Run(ctx, move, source, target, "final"); err == nil || calls != 0 {
+		t.Fatal("final transfer without keys")
+	}
+	for _, mode := range []string{"keys", "final"} {
+		check(worker.Run(ctx, move, source, target, mode))
+		task, err := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(move.MigrationID, mode))
+		check(err)
+		if task == nil || task.Attempt != 1 || task.Status != "succeeded" || task.LeaseOwner != nil || task.CompletedAt == nil {
+			t.Fatalf("incomplete task: %+v", task)
+		}
+		if err := worker.Run(ctx, move, source, target, mode); err == nil {
+			t.Fatal("duplicate transfer allowed")
+		}
+	}
+	if calls != 7 || prepared != 1 {
+		t.Fatalf("calls=%d prepared=%d", calls, prepared)
+	}
 	snapshot := platformstate.ScheduleTransfer{UID: uid, MigrationID: move.MigrationID, Slug: slug, SourceGatewayID: from, TargetGatewayID: to, SnapshotAt: 102, Records: []any{map[string]any{"sourceJobId": "job"}}, Skipped: []any{}}
 	check(db.ScheduleTransfers.Create(ctx, snapshot))
 	pending, err := db.ScheduleTransfers.ListUnrestored(ctx)

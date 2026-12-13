@@ -96,18 +96,20 @@ func ReadSourceAuthority(ctx context.Context, tx *platformstate.Store, gatewayID
 	if err != nil {
 		return a, err
 	}
-	a.Users = map[string]platformstate.PlatformUserRecord{}
+	uids := make([]string, len(a.Assignments))
+	for i, row := range a.Assignments {
+		uids[i] = row.UID
+	}
+	a.Users, err = tx.Users.GetMany(ctx, uids)
+	if err != nil {
+		return a, err
+	}
+	if len(a.Users) != len(a.Assignments) {
+		return a, errors.New("source user missing or ambiguous")
+	}
 	a.Stores = map[string][]platformstate.AgentStoreRecord{}
 	a.Projects = map[string][]platformstate.WorkspaceProject{}
 	for _, row := range a.Assignments {
-		u, err := tx.Users.Get(ctx, row.UID)
-		if err != nil {
-			return a, err
-		}
-		if u == nil {
-			return a, errors.New("source user missing")
-		}
-		a.Users[row.UID] = *u
 		a.Stores[row.UID], err = tx.AgentStores.List(ctx, row.UID)
 		if err != nil {
 			return a, err

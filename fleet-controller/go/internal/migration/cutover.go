@@ -39,7 +39,7 @@ func PlanSharedCutover(in HandoffRequest, s CutoverState, now int64) (platformst
 		return empty, nil, errors.New("user migration ownership changed")
 	}
 	tr := s.Transfer
-	if tr.UID != in.UID || tr.MigrationID != in.MigrationID || tr.SourceGatewayID != in.From || tr.TargetGatewayID != in.To || tr.Slug != in.Slug || tr.RestoredTo != "" || tr.SnapshotAt < 1 || tr.Records == nil || tr.NativeExport != nil {
+	if tr.UID != in.UID || tr.MigrationID != in.MigrationID || tr.SourceGatewayID != in.From || tr.TargetGatewayID != in.To || tr.Slug != in.Slug || tr.RestoredTo != "" || tr.SnapshotAt < 1 || tr.Records == nil || tr.Skipped == nil || len(tr.Skipped) != 0 || tr.NativeExport != nil {
 		return empty, nil, errors.New("durable scheduler snapshot required")
 	}
 	anchors := map[string]SourceAnchor{}
@@ -108,6 +108,15 @@ func CommitSharedCutover(ctx context.Context, db *platformstate.Store, in Handof
 		}
 		if op == nil || user == nil || source == nil || target == nil || prior == nil || transfer == nil {
 			return errors.New("incomplete cutover state")
+		}
+		for _, mode := range []string{"keys", "final"} {
+			task, err := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, mode))
+			if err != nil {
+				return err
+			}
+			if task == nil || task.Kind != "gateway-rsync-transfer" || task.Status != "succeeded" || task.Mode != mode || task.MigrationID != in.MigrationID || task.Slug != in.Slug || task.SourceGatewayID != in.From || task.TargetGatewayID != in.To || task.CompletedAt == nil || task.StartedAt < in.ClaimStartedAt || *task.CompletedAt < task.StartedAt || task.Error != nil {
+				return errors.New("missing completed transfer proof")
+			}
 		}
 		next, rebound, err := PlanSharedCutover(in, CutoverState{*source, *target, *user, *op, *prior, dst, stores, *transfer}, now)
 		if err != nil {
