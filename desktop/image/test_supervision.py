@@ -1,3 +1,4 @@
+import fcntl
 import os
 from pathlib import Path
 import shutil
@@ -204,6 +205,17 @@ class SupervisionTests(SessionHarness, unittest.TestCase):
     def test_session_stop_terminates_chromium_and_core_services(self):
         self.process.terminate()
         self.assert_stopped()
+
+    def test_surviving_children_do_not_hold_the_session_lock_after_supervisor_crash(self):
+        self.process.kill()
+        self.process.wait(timeout=5)
+        self.assertTrue(self.alive(self.browser_pid()))
+        with (self.root / 'octo-desktop.lock').open('w') as lock_file:
+            try:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.killpg(self.process.pid, signal.SIGKILL)
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 
