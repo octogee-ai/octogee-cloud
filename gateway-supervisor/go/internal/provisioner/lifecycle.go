@@ -26,6 +26,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/surgeopenclaw"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfiglease"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/modelconfig"
 )
 
 const (
@@ -1411,7 +1412,7 @@ func (l *LifecycleService) applyUserMountConfigPatch(ctx context.Context, snap *
 		if pa.Enabled && pa.Token != nil && *pa.Token != "" {
 			setSecrets[id] = *pa.Token
 			keepProjIDs[id] = true
-			_ = os.MkdirAll(filepath.Join(l.AgentsDir, fmt.Sprintf("octogee-%s-proj-%s", snap.Slug, pa.ProjectID), "agent"), 0o755)
+			_ = os.MkdirAll(filepath.Join(l.AgentsDir, fmt.Sprintf("octogee-%s-proj-%s-coach", snap.Slug, pa.ProjectID), "agent"), 0o755)
 		} else {
 			removeSecrets = append(removeSecrets, id)
 		}
@@ -1432,16 +1433,7 @@ func (l *LifecycleService) applyUserMountConfigPatch(ctx context.Context, snap *
 	}
 
 	modelRef := prebootconfig.DefaultUserAgentModelRef
-	if snap.BuilderAgentDefault != nil {
-		if p, _ := snap.BuilderAgentDefault["primary"].(string); p != "" {
-			modelRef = p
-		}
-	}
-	if snap.FreeTierModelRef != "" {
-		if am, _ := snap.SystemConfig["agentModels"].(map[string]any); am == nil {
-			modelRef = snap.FreeTierModelRef
-		}
-	}
+	selection := modelconfig.Input{Slug: snap.Slug, Isolated: l.Isolated, Policy: snap.ResolvedPolicy, BuilderDefault: snap.BuilderAgentDefault, House: snap.FreeTierModelRef, System: snap.SystemConfig, Active: snap.BYOTActive}
 	coachName := "Octogee"
 	coachEmoji := "🐙"
 	if snap.CoachIdentity != nil {
@@ -1487,6 +1479,7 @@ func (l *LifecycleService) applyUserMountConfigPatch(ctx context.Context, snap *
 		LogPrefix: fmt.Sprintf("[add:%s] ", snap.Slug),
 		BuildPatch: func(current any) (any, error) {
 			preserved := PreserveMountedAgentModels(current, ownerEntries)
+			selection.Mount(preserved)
 			nextAgents := ReplaceUserAgentsInFullAgentList(current, snap.Slug, preserved)
 			var rosterAny []any
 			for _, a := range nextAgents {

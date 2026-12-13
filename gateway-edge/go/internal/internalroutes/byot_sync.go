@@ -7,10 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/modelconfig"
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -154,25 +154,6 @@ type ByotSyncDeps struct {
 	CallRPC     openclawrpc.LocalRPCCaller
 }
 
-func acquireSystemConfigLock(openclawDir string) (func(), error) {
-	if err := os.MkdirAll(openclawDir, 0o700); err != nil {
-		return nil, err
-	}
-	lockPath := filepath.Join(openclawDir, ".system-config-mutation.lock")
-	delays := []time.Duration{0, 250 * time.Millisecond, 750 * time.Millisecond}
-	for _, d := range delays {
-		if d > 0 {
-			time.Sleep(d)
-		}
-		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err == nil {
-			_ = f.Close()
-			return func() { _ = os.Remove(lockPath) }, nil
-		}
-	}
-	return nil, errors.New("system config writer lock is busy")
-}
-
 func NewByotSyncHandler(deps ByotSyncDeps) http.Handler {
 	getenv := deps.Getenv
 	if getenv == nil {
@@ -192,15 +173,31 @@ func NewByotSyncHandler(deps ByotSyncDeps) http.Handler {
 			if openclawDir == "" {
 				openclawDir = "/home/node/.openclaw"
 			}
-			release, err := acquireSystemConfigLock(openclawDir)
+			username, _ := payload["username"].(string)
+			prov, _ := payload["provisioning"].(map[string]any)
+			state, _ := prov["openclaw"].(map[string]any)
+			if state["status"] != "complete" {
+				return nil
+			}
+			sys, _ := payload["systemConfig"].(map[string]any)
+			def, _ := payload["builderAgentDefault"].(map[string]any)
+			house, _ := payload["freeTierModelRef"].(string)
+			in := modelconfig.Input{Slug: username, Isolated: auth.IsIsolatedGatewayClassValue(getenv("GATEWAY_CLASS")), Policy: payload["resolvedPolicy"], House: house, BuilderDefault: def, System: sys, Active: payload["byotActive"] == true}
+			if err := modelconfig.Apply(ctx, openclawDir, in, callRPC); err != nil {
+				return err
+			}
+			if _, err := callRPC(ctx, "secrets.reload", map[string]any{}); err != nil {
+				return err
+			}
+			receipt, err := callRPC(ctx, "models.authRefresh", map[string]any{"agentId": "octogee-" + username + "-coach"})
 			if err != nil {
 				return err
 			}
-			defer release()
-			_, _ = callRPC(ctx, "secrets.reload", map[string]any{})
-			username, _ := payload["username"].(string)
-			if username != "" {
-				_, _ = callRPC(ctx, "models.auth.refresh", map[string]any{"agentId": "octogee-" + strings.TrimSpace(username) + "-coach"})
+			var result struct {
+				Refreshed bool `json:"refreshed"`
+			}
+			if json.Unmarshal(receipt, &result) != nil || !result.Refreshed {
+				return errors.New("model refresh did not complete")
 			}
 			return nil
 		}
@@ -221,7 +218,7 @@ func NewByotSyncHandler(deps ByotSyncDeps) http.Handler {
 			return
 		}
 		if err := syncFn(r.Context(), body); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "model credential sync failed"})
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})

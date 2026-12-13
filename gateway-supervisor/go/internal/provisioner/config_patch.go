@@ -741,7 +741,7 @@ func BuildProjectAgentEntries(
 		if !p.Enabled || (p.MMUserID == nil || *p.MMUserID == "") || (p.Token == nil || *p.Token == "") {
 			continue
 		}
-		agentID := fmt.Sprintf("octogee-%s-proj-%s", slug, p.ProjectID)
+		agentID := fmt.Sprintf("octogee-%s-proj-%s-coach", slug, p.ProjectID)
 		name := strings.ToUpper(p.ProjectID[:1]) + p.ProjectID[1:]
 		emoji := "🤖"
 		if p.Identity != nil {
@@ -856,7 +856,7 @@ func BuildUserBindings(slug string, channels []ChannelBinding, projectAgents []B
 	}
 	for _, pid := range activeList {
 		bindings = append(bindings, map[string]any{
-			"agentId": fmt.Sprintf("octogee-%s-proj-%s", slug, pid),
+			"agentId": fmt.Sprintf("octogee-%s-proj-%s-coach", slug, pid),
 			"match": map[string]any{
 				"channel":   "mattermost",
 				"accountId": fmt.Sprintf("%s-proj-%s", slug, pid),
@@ -874,7 +874,7 @@ func BuildUserBindings(slug string, channels []ChannelBinding, projectAgents []B
 		agentID := defaultAgentID
 		acctID := coachAcctID
 		if isProj {
-			agentID = fmt.Sprintf("octogee-%s-proj-%s", slug, ch.ProjectID)
+			agentID = fmt.Sprintf("octogee-%s-proj-%s-coach", slug, ch.ProjectID)
 			acctID = fmt.Sprintf("%s-proj-%s", slug, ch.ProjectID)
 		}
 		bindings = append(bindings, map[string]any{

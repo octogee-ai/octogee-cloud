@@ -520,3 +520,18 @@ func TestHTTPHandlersAndTransferArchiveStreaming(t *testing.T) {
 		t.Fatalf("expected ReadinessGate to be released after handoff")
 	}
 }
+
+func TestProjectAgentBindingIdentity(t *testing.T) {
+	mm, token := "user", "fixture"
+	project := []BrokerProjectAgent{{ProjectID: "app", MMUserID: &mm, Token: &token, Enabled: true}}
+	entries := BuildProjectAgentEntries("alice", "/customer", "/agents", project, "model", false, func(string) string { return "" })
+	bindings := BuildUserBindings("alice", []ChannelBinding{{Scope: "project", ProjectID: "app", ChannelID: "channel"}}, project)
+	if len(entries) != 1 || entries[0]["id"] != "octogee-alice-proj-app-coach" || len(bindings) != 3 {
+		t.Fatal(entries, bindings)
+	}
+	for _, binding := range bindings[1:] {
+		if binding["agentId"] != entries[0]["id"] || asMap(binding["match"])["accountId"] != "alice-proj-app" {
+			t.Fatal(binding)
+		}
+	}
+}

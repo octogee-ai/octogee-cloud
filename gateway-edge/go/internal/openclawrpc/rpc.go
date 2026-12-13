@@ -1184,7 +1184,7 @@ func (m *MultiplexClient) SecretsReload(ctx context.Context) (json.RawMessage, e
 }
 
 func (m *MultiplexClient) ModelsAuthRefresh(ctx context.Context, agentID string) (json.RawMessage, error) {
-	return m.Call(ctx, "models.auth.refresh", map[string]any{"agentId": agentID})
+	return m.Call(ctx, "models.authRefresh", map[string]any{"agentId": agentID})
 }
 
 func (m *MultiplexClient) SessionsList(ctx context.Context, params map[string]any) (json.RawMessage, error) {

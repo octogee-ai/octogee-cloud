@@ -274,3 +274,55 @@ func TestConnectorsAndOwnerAutomations(t *testing.T) {
 		t.Fatalf("owner automation save failed: %d %s", saveRec.Code, saveRec.Body.String())
 	}
 }
+
+func TestModelRefreshRPC(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	pubDER, _ := x509.MarshalPKIXPublicKey(pub)
+	privDER, _ := x509.MarshalPKCS8PrivateKey(priv)
+	env := map[string]string{"OPENCLAW_DIR": t.TempDir(), "GATEWAY_ID": "gw1", "GATEWAY_CLASS": "shared", "BYOT_SYNC_INTERNAL_PUBLIC_KEY": string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER}))}
+	body := map[string]any{"username": "alice", "planInputs": map[string]any{}, "provisioning": map[string]any{"openclaw": map[string]any{"status": "complete"}}, "resolvedPolicy": map[string]any{"modelAccess": "house_only"}}
+	data, _ := json.Marshal(body)
+	ts, sig, err := SignByotSyncRequest(body, "gw1", string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privDER})), time.Now().UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fail := range []string{"", "config.get", "config.patch", "secrets.reload", "models.authRefresh"} {
+		calls := []string{}
+		h := NewByotSyncHandler(ByotSyncDeps{Getenv: func(k string) string { return env[k] }, CallRPC: func(ctx context.Context, method string, p map[string]any) (json.RawMessage, error) {
+			calls = append(calls, method)
+			if method == fail {
+				return nil, os.ErrInvalid
+			}
+			switch method {
+			case "config.get":
+				return []byte(`{"config":{"agents":{"entries":{"octogee-alice-coach":{}}}},"hash":"h1"}`), nil
+			case "config.patch":
+				if !strings.Contains(p["raw"].(string), "platform-openai/gpt-6-luna") {
+					t.Fatal("missing house pin")
+				}
+				return []byte(`{"ok":true}`), nil
+			case "secrets.reload":
+				return []byte("{}"), nil
+			case "models.authRefresh":
+				if p["agentId"] != "octogee-alice-coach" {
+					t.Fatal(p)
+				}
+				return []byte(`{"refreshed":true}`), nil
+			}
+			t.Fatal(method)
+			return nil, nil
+		}})
+		req := httptest.NewRequest("POST", "/model-credential-sync", strings.NewReader(string(data)))
+		req.Header.Set(ByotSyncTimestampHeader, ts)
+		req.Header.Set(ByotSyncSignatureHeader, sig)
+		out := httptest.NewRecorder()
+		h.ServeHTTP(out, req)
+		if fail == "" {
+			if out.Code != 200 || strings.Join(calls, ",") != "config.get,config.patch,secrets.reload,models.authRefresh" {
+				t.Fatal(out.Code, calls)
+			}
+		} else if out.Code != 500 || len(calls) == 0 || calls[len(calls)-1] != fail {
+			t.Fatal(fail, out.Code, calls)
+		}
+	}
+}
