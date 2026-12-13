@@ -386,6 +386,9 @@ func handleSharedPoolAdd(deps *ServerDeps) http.HandlerFunc {
 				if deps.PlatformArtifact == nil {
 					return &HTTPRefusalError{Status: http.StatusServiceUnavailable, Body: map[string]any{"error": "immutable platform release unavailable"}}
 				}
+				if err := state.put(ctx, tx, atMs, nil); err != nil {
+					return err
+				}
 				if err := tx.Gateways.CreateRoot(ctx, map[string]any{
 					"gatewayId":           gwID,
 					"createdAt":           atMs,
@@ -416,7 +419,7 @@ func handleSharedPoolAdd(deps *ServerDeps) http.HandlerFunc {
 					return err
 				}
 				opID = enq
-				return state.put(ctx, tx, atMs, nil)
+				return nil
 			})
 			if txErr != nil {
 				return nil, MutationClassification{Outcome: "failed", Error: txErr.Error()}, txErr
@@ -481,6 +484,9 @@ func handleSharedPoolDesiredStatus(deps *ServerDeps) http.HandlerFunc {
 				if !(fromStatus == "running" && toStatus == "draining" || fromStatus == "draining" && toStatus == "running") {
 					return &HTTPRefusalError{Status: http.StatusConflict, Body: map[string]any{"error": "gateway status changed"}}
 				}
+				if err := state.put(ctx, tx, atMs, map[string]any{"operationId": opID, "gatewayId": gwID, "fromDesiredStatus": fromStatus, "toDesiredStatus": toStatus, "decision": decision}); err != nil {
+					return err
+				}
 				if err := tx.Gateways.PatchRoot(ctx, gwID, map[string]any{
 					"desiredStatus": toStatus,
 					"updatedAt":     atMs,
@@ -496,7 +502,7 @@ func handleSharedPoolDesiredStatus(deps *ServerDeps) http.HandlerFunc {
 				}); err != nil {
 					return err
 				}
-				return state.put(ctx, tx, atMs, map[string]any{"operationId": opID, "gatewayId": gwID, "fromDesiredStatus": fromStatus, "toDesiredStatus": toStatus, "decision": decision})
+				return nil
 			})
 			if txErr != nil {
 				return nil, MutationClassification{Outcome: "failed", Error: txErr.Error()}, txErr

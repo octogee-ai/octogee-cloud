@@ -103,11 +103,9 @@ func SelectSurgeSourceAndTarget(snapshot SurgePodSnapshot, desiredImage string) 
 		if p.Terminating {
 			continue
 		}
-		if p.Ready && p.Image != desiredImage {
+		if p.Ready && !p.CrashLooping {
 			readySources = append(readySources, p)
 		} else if !p.Ready && !p.CrashLooping && (desiredImage == "" || p.Image == desiredImage) {
-			standbyTargets = append(standbyTargets, p)
-		} else if p.Ready && p.Image == desiredImage {
 			standbyTargets = append(standbyTargets, p)
 		}
 	}

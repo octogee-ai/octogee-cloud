@@ -138,6 +138,11 @@ func (d *deploymentReconciler) reconcilePod(ctx context.Context, root platformst
 	if err != nil {
 		return err
 	}
+	if ready && root.GatewayClass == "shared" && d.store != nil && (action.Kind == convergence.ActionMarkLive || action.Kind == convergence.ActionSteady && (root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || rt == nil || rt.Release != root.DesiredRelease)) {
+		if err := d.activateShared(ctx, root); err != nil {
+			return err
+		}
+	}
 	switch action.Kind {
 	case convergence.ActionHoldMissingRelease, convergence.ActionHoldUnreleasedChart:
 		return errors.New(action.Error)

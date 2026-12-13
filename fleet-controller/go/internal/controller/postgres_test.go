@@ -77,6 +77,21 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	check(db.AgentStores.Put(ctx, uid, store))
 	auth, err := migration.ReadSourceAuthority(ctx, db, from)
 	check(err)
+	session := sharedSession{db: db, root: auth.Root, rows: auth.Assignments, target: "replacement", now: d.now}
+	check(session.change(ctx, "reserve", ""))
+	if err := session.change(ctx, "activate", ""); err == nil {
+		t.Fatal("activated before forward proof")
+	}
+	check(session.change(ctx, "forward", slug))
+	wrong := session
+	wrong.target = "stale"
+	if err := wrong.change(ctx, "activate", ""); err == nil {
+		t.Fatal("other target activated")
+	}
+	check(session.change(ctx, "activate", ""))
+	if session.rows[0].State != "serving" || session.rows[0].SharedSurgeForwardRecovery != nil {
+		t.Fatal("scheduler handoff failed to return ownership")
+	}
 	anchors, err := auth.Anchors()
 	check(err)
 	moveID, err := db.Journal.EnqueueOperation(ctx, map[string]any{"kind": "migrate-user", "status": "running", "createdAt": 100, "startedAt": 101, "createdBy": "fixture", "input": map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": to}, "steps": []any{}})

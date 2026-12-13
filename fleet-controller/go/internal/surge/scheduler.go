@@ -331,3 +331,12 @@ func stageScheduler(ctx context.Context, deps SurgeHandoffDeps, id string, a Sur
 	}
 	return assertCustody(ctx, deps, id, a, source, target)
 }
+
+func (c *SurgeRuntimeClient) ActivateScheduler(ctx context.Context, target SurgePod, id, slug, op string) error {
+	ack, err := c.CallSchedulerMigration(ctx, SchedulerMigrationReq{GatewayID: id, Slug: slug, OperationID: op, Phase: "activate", Pod: target})
+	if err != nil {
+		return err
+	}
+	_, err = acknowledgementScope(ack, op, "activate", slug)
+	return err
+}

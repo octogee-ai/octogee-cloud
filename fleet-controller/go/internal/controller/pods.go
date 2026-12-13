@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"reflect"
+
 	"sort"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -103,14 +103,19 @@ func (d *deploymentReconciler) sharedReadiness(ctx context.Context, root platfor
 	if target == nil {
 		return nil
 	}
+	if source != nil {
+		rows, err := d.store.Gateways.ListAssignments(ctx, id, 0)
+		if err != nil {
+			return err
+		}
+		if len(rows) > 0 {
+			return d.assignedSurge(ctx, &sharedSession{db: d.store, root: root, rows: rows, target: target.UID, now: d.now}, payload, observed, *source, *target)
+		}
+	}
 	check := func(ctx context.Context) ([]platformstate.GatewayAssignment, error) {
-		list, err := d.k8s.ListResources(ctx, "v1", "Pod", d.namespace, "app=octogee-gateway,gateway-id="+id)
+		_, err := d.freshPods(ctx, id, observed)
 		if err != nil {
 			return nil, err
-		}
-		latest, err := observeSurgePods(id, list.Items)
-		if err != nil || !reflect.DeepEqual(observed, latest) {
-			return nil, errors.New("pod set changed during surge")
 		}
 		var assignments []platformstate.GatewayAssignment
 		err = d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "surge.verify-shared-roster", ReadOnly: true}, func(tx *platformstate.Store) error {

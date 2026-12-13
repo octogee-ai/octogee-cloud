@@ -60,7 +60,7 @@ func TestResolveManifestFromImmutableRegistry(t *testing.T) {
 	}
 }
 func TestNamespaceRespectsChart(t *testing.T) {
-	if namespaceFor(map[string]string{"NAMESPACE": "wrong", "K8S_NAMESPACE": "octogee-test"}) != "octogee-test" {
+	if namespaceFor(map[string]string{"NAMESPACE": "wrong", "K8S_NAMESPACE": "fixture-namespace"}) != "fixture-namespace" {
 		t.Fatal("chart namespace ignored")
 	}
 }
