@@ -21,7 +21,7 @@ func TestPreflightSignedScope(t *testing.T) {
 	raw := `{"slug":"alice","migrationId":"mig-1"}`
 	for job, want := range map[string]int{"mig-1": 401, "durable-rebuild-preflight/mig-1": 400} {
 		req := httptest.NewRequest("POST", path, strings.NewReader(raw))
-		req.Header.Set(SignatureHeader, SignFleetHTTPRequest(key, FleetHTTPRequest{Method: "POST", Path: path, JobID: GatewayScopedJobID(job, m.GatewayID), RawBody: raw}, time.Now().UnixMilli()))
+		req.Header.Set("X-Fleet-Controller-Signature", SignFleetHTTPRequest(key, FleetHTTPRequest{Method: "POST", Path: path, JobID: GatewayScopedJobID(job, m.GatewayID), RawBody: raw}, time.Now().UnixMilli()))
 		rec := httptest.NewRecorder()
 		m.HandleConfigPreflight(rec, req, m.GatewayID)
 		if rec.Code != want {

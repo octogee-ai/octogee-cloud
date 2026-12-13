@@ -1,3 +1,4 @@
+import { mountProfileSync } from "../lib/byosub-profile-http.js";
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -18,6 +19,7 @@ const KEY = "internal-key-123";
 // A mounted route validates the internal-service-key and returns 401/4xx;
 // an unmounted route 404s.
 const BYOSUB_ROUTES = [
+  "/internal/byosub/reconcile",
   "/internal/byosub/claude-sso/start",
   "/internal/byosub/claude-sso/submit",
   "/internal/byosub/google-plan/start",
@@ -72,5 +74,26 @@ describe("byosub auth route mount", () => {
       .post("/internal/byosub/claude-sso/start")
       .send({ agentId: "probe" });
     expect(res.status).toBe(401);
+  });
+});
+
+describe("Go edge subscription sync through the bundled controller", () => {
+  it("delegates only a validated owner and provider, preserving failures", async () => {
+    const app = express();
+    app.use(express.json());
+    const run = vi.fn(async (_owner: string, _provider: string) => {});
+    mountProfileSync(app, KEY, run);
+    const call = (key: string, provider: string) => request(app)
+      .post("/internal/byosub/reconcile").set("X-Internal-Service-Key", key)
+      .send({ username: "alice", provider, agentIds: ["other"] });
+    await call("wrong", "google").expect(401);
+    await call(KEY, "other").expect(400);
+    expect(run).not.toHaveBeenCalled();
+    await call(KEY, "google").expect(200, { ready: true });
+    expect(run).toHaveBeenCalledWith("alice", "google");
+    run.mockRejectedValueOnce({ code: 3 });
+    await call(KEY, "").expect(403);
+    run.mockRejectedValueOnce(new Error("private failure detail"));
+    await call(KEY, "").expect(503, { error: "subscription profile sync failed" });
   });
 });

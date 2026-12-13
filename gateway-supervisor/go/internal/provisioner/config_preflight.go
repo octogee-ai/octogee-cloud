@@ -182,8 +182,15 @@ func (p configPreflight) checkStore(id string) error {
 	return nil
 }
 
-func heldConfig(b map[string]any) bool {
-	if preflightObject(b["cron"])["enabled"] != false || !slices.Equal(runtimerestore.AgentIDsFromConfig(b), []string{sysconfig.SafeDefaultAgentID}) {
+func heldConfig(b map[string]any) bool { return heldConfigFor(b, "") }
+func heldConfigFor(b map[string]any, slug string) bool {
+	ids := runtimerestore.AgentIDsFromConfig(b)
+	for _, id := range ids {
+		if id != sysconfig.SafeDefaultAgentID && (slug == "" || !sysconfig.AgentIDBelongsToSlug(id, slug)) {
+			return false
+		}
+	}
+	if preflightObject(b["cron"])["enabled"] != false || !slices.Contains(ids, sysconfig.SafeDefaultAgentID) {
 		return false
 	}
 	channels := preflightObject(b["channels"])

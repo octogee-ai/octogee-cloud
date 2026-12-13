@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	SignatureHeader            = "x-fleet-signature"
+	SignatureHeader            = "X-Fleet-Controller-Signature"
 	FleetHTTPSignatureWindowMs = 60_000
 	InternalServiceKeyHeader   = "X-Internal-Service-Key"
 	DefaultMaxJSONBodyBytes    = 1 << 20

@@ -37,6 +37,7 @@ func TestResolveDispatch(t *testing.T) {
 		"gateway-boot",
 		"surge-openclaw-supervisor",
 		"held-native-offline-maintenance",
+		"sync-subscription-profiles",
 		"prepare-openclaw-sqlite-journals",
 		"pre-boot-config",
 	}

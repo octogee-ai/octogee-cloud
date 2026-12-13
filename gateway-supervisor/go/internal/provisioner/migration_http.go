@@ -45,6 +45,7 @@ var (
 )
 
 type MigrationHTTPState struct {
+	freshMu          sync.Mutex
 	mu               sync.Mutex
 	PublicKey        string
 	GatewayID        string
@@ -181,6 +182,12 @@ func (m *MigrationHTTPState) HandleQuiesce(w http.ResponseWriter, r *http.Reques
 	if n, ok := jsonNumberFloat(env.Parsed["timeoutMs"]); ok && n > 0 {
 		timeoutMs = int64(n)
 	}
+	if stopMM && env.Parsed["schedulerHandoff"] == true {
+		if err := m.holdQuiescingScheduler(r.Context(), env); err != nil {
+			writeJSON(w, 409, scheduleRow{"error": "scheduler hold failed", "message": err.Error(), "retryable": schedulerRetry(err)})
+			return
+		}
+	}
 	qRes, err := prestopflush.QuiesceUserSessions(r.Context(), env.Slug, prestopflush.QuiesceOptions{
 		StateDir: m.OpenClawDir,
 		Timeout:  time.Duration(timeoutMs) * time.Millisecond,
@@ -283,13 +290,20 @@ func (m *MigrationHTTPState) HandleVerify(w http.ResponseWriter, r *http.Request
 		if !ready {
 			status = http.StatusConflict
 		}
-		writeJSON(w, status, map[string]any{
+		report := map[string]any{
 			"migrationId":        env.MigrationID,
 			"slug":               env.Slug,
 			"ready":              ready,
 			"configTransferMode": UserSystemConfigTransfer,
 			"checks":             checks,
-		})
+		}
+		if m.heldFresh(env.Slug) || m.freshProjection(surgeopenclaw.MigrationRequest{MigrationID: env.MigrationID, Slug: env.Slug}, 0) {
+			if e := m.verifyFresh(r.Context(), env, report); e != nil {
+				status = 409
+				report["ready"] = false
+			}
+		}
+		writeJSON(w, status, report)
 		return
 	}
 
@@ -767,45 +781,6 @@ func (m *MigrationHTTPState) HandleUnmount(w http.ResponseWriter, r *http.Reques
 	})
 }
 
-func (m *MigrationHTTPState) HandleScheduler(w http.ResponseWriter, r *http.Request, pathGW string) {
-	env, ok := m.verifyMigration(w, r, pathGW, nil, SchedulerMaxJSONBodyBytes)
-	if !ok {
-		return
-	}
-	phase, _ := env.Parsed["phase"].(string)
-	validPhases := map[string]bool{
-		"hold": true, "export": true, "stage": true, "activate": true,
-		"resume": true, "retire": true, "abort": true, "stage-requester": true,
-	}
-	if !validPhases[phase] {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid scheduler migration request"})
-		return
-	}
-	if m.RPC == nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "scheduler migration failed", "message": "rpc unavailable"})
-		return
-	}
-	params := map[string]any{
-		"operationId": env.MigrationID,
-		"phase":       phase,
-	}
-	for _, k := range []string{"agentIds", "snapshot", "retainNonportable", "resolveAgentScope", "targetRequesterProfileId"} {
-		if v, exists := env.Parsed[k]; exists {
-			params[k] = v
-		}
-	}
-	res, err := m.RPC.SchedulerMigration(r.Context(), params)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "scheduler migration failed", "message": err.Error()})
-		return
-	}
-	status := http.StatusConflict
-	if drained, _ := res["drained"].(bool); drained {
-		status = http.StatusOK
-	}
-	writeJSON(w, status, res)
-}
-
 func (m *MigrationHTTPState) HandleSchedulerReady(w http.ResponseWriter, r *http.Request, pathGW string) {
 	if _, ok := m.verifyMigration(w, r, pathGW, nil, 0); !ok {
 		return
@@ -819,84 +794,6 @@ func (m *MigrationHTTPState) HandleSchedulerReady(w http.ResponseWriter, r *http
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ready": true})
-}
-
-func (m *MigrationHTTPState) HandleSchedulesTransfer(w http.ResponseWriter, r *http.Request, pathGW string) {
-	env, ok := m.verifyMigration(w, r, pathGW, nil, SchedulerMaxJSONBodyBytes)
-	if !ok {
-		return
-	}
-	op, _ := env.Parsed["op"].(string)
-	if op != "snapshot" && op != "restore" && op != "check" && op != "remove" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid schedule transfer request"})
-		return
-	}
-	if m.RPC == nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "schedule transfer failed", "message": "schedule transfer is not configured"})
-		return
-	}
-	switch op {
-	case "snapshot":
-		cfgRes, err := m.RPC.ConfigGet(r.Context())
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "schedule transfer failed", "message": err.Error()})
-			return
-		}
-		agentIDs := schedulerHandoffAgentIDs(cfgRes.Config, env.Slug, nil)
-		var records []map[string]any
-		for _, aid := range agentIDs {
-			listed, err := m.RPC.CronRequest(r.Context(), "cron.list", map[string]any{"agentId": aid, "enabled": "all"})
-			if err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "schedule transfer failed", "message": err.Error()})
-				return
-			}
-			lm := asMap(listed)
-			jobs, _ := lm["jobs"].([]any)
-			for _, j := range jobs {
-				jm := asMap(j)
-				if jm == nil {
-					continue
-				}
-				id, _ := jm["id"].(string)
-				records = append(records, map[string]any{
-					"sourceJobId": id,
-					"agentId":     aid,
-					"job":         jm,
-				})
-			}
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"op": "snapshot", "records": records})
-	case "remove":
-		jobIDs, _ := env.Parsed["jobIds"].([]any)
-		for _, j := range jobIDs {
-			if id, ok := j.(string); ok && id != "" {
-				if _, err := m.RPC.CronRequest(r.Context(), "cron.remove", map[string]any{"id": id}); err != nil {
-					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "schedule transfer failed", "message": err.Error()})
-					return
-				}
-			}
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"op": "remove", "removed": len(jobIDs)})
-	default:
-		records, _ := env.Parsed["records"].([]any)
-		if op == "restore" {
-			for _, rec := range records {
-				rm := asMap(rec)
-				if rm == nil {
-					continue
-				}
-				job := asMap(rm["job"])
-				if job == nil {
-					continue
-				}
-				if _, err := m.RPC.CronAdd(r.Context(), job); err != nil {
-					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "schedule transfer failed", "message": err.Error()})
-					return
-				}
-			}
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"op": op, "count": len(records)})
-	}
 }
 
 func (m *MigrationHTTPState) HandleMigrationProgress(w http.ResponseWriter, r *http.Request, pathGW string) {
@@ -919,6 +816,10 @@ func (m *MigrationHTTPState) HandleMigrationProgress(w http.ResponseWriter, r *h
 func (m *MigrationHTTPState) HandleResume(w http.ResponseWriter, r *http.Request, pathGW string) {
 	env, ok := m.verifyMigration(w, r, pathGW, nil, 0)
 	if !ok {
+		return
+	}
+	if m.freshProjection(surgeopenclaw.MigrationRequest{MigrationID: env.MigrationID, Slug: env.Slug}, 0) {
+		writeJSON(w, 409, map[string]any{"error": "Fresh Builder requires explicit activation"})
 		return
 	}
 	role, _ := env.Parsed["role"].(string)
@@ -959,6 +860,20 @@ func (m *MigrationHTTPState) HandleRestore(w http.ResponseWriter, r *http.Reques
 	rawSnap, okSnap := env.Parsed["snapshot"].(map[string]any)
 	if !okSnap || rawSnap == nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "snapshot mismatch"})
+		return
+	}
+	if _, present := env.Parsed["freshRuntimeStores"]; present {
+		d, err := parseFreshDispatch(env, rawSnap, m.GatewayID)
+		if err != nil || r.URL.Path != "/resume-restore/"+m.GatewayID {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_fresh_runtime_store_restore"})
+			return
+		}
+		result, err := m.restoreFresh(r.Context(), d)
+		if err != nil {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "fresh target restore not confirmed"})
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
 		return
 	}
 	snap, err := decodeBrokerUserSnapshot(rawSnap)
@@ -1030,7 +945,16 @@ func (m *MigrationHTTPState) HandleSurgeProcessControl(op string, w http.Respons
 	var state surgeopenclaw.GateState
 	switch op {
 	case "hold":
-		state, err = m.ProcessGate.Hold(ownPodUID, gateReq)
+		if targetPodUID == ownPodUID && m.heldFresh(slug) {
+			m.freshMu.Lock()
+			defer m.freshMu.Unlock()
+			state, err = m.freshCommand(r.Context(), gateReq, "hold")
+			if err == nil && (state.Role != "target" || state.Mode != "held" || state.Phase != "held") {
+				err = errFresh
+			}
+		} else {
+			state, err = m.ProcessGate.Hold(ownPodUID, gateReq)
+		}
 	case "resume":
 		state, err = m.ProcessGate.ResumeSource(ownPodUID, gateReq)
 	case "unreserve":
