@@ -148,7 +148,7 @@ func selectOperations(ops []platformstate.OperationRecord, now int64) []platform
 				continue
 			}
 		case "restart-gateway":
-			if op.Input["sourceRecovery"] == nil || op.Input["restoreRecovery"] != nil {
+			if (op.Input["sourceRecovery"] == nil) == (op.Input["restoreRecovery"] == nil) {
 				continue
 			}
 		case "add-gateway", "rollout", "retire-gateway":
@@ -157,6 +157,10 @@ func selectOperations(ops []platformstate.OperationRecord, now int64) []platform
 				continue
 			}
 		case "migrate-user":
+			// Older controllers retain their own forward-recovery state after cutover.
+			if op.SchedulerHandoff["forwardRecovery"] != nil && op.Output["sharedMoveVersion"] != "1" {
+				continue
+			}
 			if op.Input["durableRebuild"] == true {
 				if op.SourceRuntimeRecovery["parkedRollback"] != nil || op.Status == "running" && op.Output["sharedRebuildVersion"] == "1" && op.Input["plannedSharedRestore"] != nil {
 					break
@@ -293,6 +297,9 @@ func (d *deploymentReconciler) advanceOperation(ctx context.Context, op platform
 	}
 	if op.StartedAt == nil {
 		return errors.New("running operation has no start time")
+	}
+	if op.Kind == "restart-gateway" && op.Input["restoreRecovery"] != nil {
+		return d.recoverSharedRestore(ctx, op)
 	}
 	if op.Kind == "restart-gateway" && op.Input["sourceRecovery"] != nil {
 		return d.recoverSharedSource(ctx, op)

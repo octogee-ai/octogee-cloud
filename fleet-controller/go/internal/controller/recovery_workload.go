@@ -142,19 +142,25 @@ func recoveryPatch(obj kube.K8sObject, template bool, original, images recoveryM
 }
 
 func (r *sourceRepair) patch(ctx context.Context, kind string, obj kube.K8sObject, changes []recoveryMap) error {
+	if err := r.check(ctx); err != nil {
+		return err
+	}
+	if err := r.patchObject(ctx, kind, obj, changes); err != nil {
+		return err
+	}
+	return r.check(ctx)
+}
+func (r *sourceRepair) patchObject(ctx context.Context, kind string, obj kube.K8sObject, changes []recoveryMap) error {
 	tests := []recoveryMap{{"op": "test", "path": "/metadata/uid", "value": obj.Metadata.UID}, {"op": "test", "path": "/metadata/resourceVersion", "value": obj.Metadata.ResourceVersion}}
 	data, err := json.Marshal(append(tests, changes...))
 	if err != nil {
-		return err
-	}
-	if err = r.check(ctx); err != nil {
 		return err
 	}
 	_, _, err = r.run.Run(ctx, "kubectl", "-n", r.d.namespace, "patch", kind, obj.Metadata.Name, "--type=json", "-p", string(data), "-o", "name")
 	if err != nil {
 		return errors.New("Shared workload patch not acknowledged")
 	}
-	return r.check(ctx)
+	return nil
 }
 
 func (r *sourceRepair) pin(ctx context.Context, w recoveryWorkload, original recoveryMap) (bool, error) {
