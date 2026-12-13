@@ -107,7 +107,7 @@ func (s gatewayStore) issue(ctx context.Context, tx pgx.Tx, token string, check 
 	}
 	exec := func(q string, args ...any) error { _, err := tx.Exec(ctx, q, args...); return err }
 	lock := func(key string) error {
-		return exec("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", "octogee-agent-store-credentials:"+key)
+		return exec("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "octogee-agent-store-credentials:"+key)
 	}
 	if err := exec("SET LOCAL search_path = pg_catalog"); err != nil {
 		return err
