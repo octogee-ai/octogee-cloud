@@ -251,6 +251,9 @@ func scanRuntimeLayer(ctx context.Context, read ReadArtifact, d descriptor, file
 	*remaining -= max + 1 - limited.N
 	return nil
 }
+
+var ErrRuntimeDifferent = errors.New("verified OpenClaw runtimes differ")
+
 func CompareRuntime(ctx context.Context, read ReadArtifact, source, target string) error {
 	left, err := readRuntimeImage(ctx, read, source)
 	if err != nil {
@@ -261,7 +264,7 @@ func CompareRuntime(ctx context.Context, read ReadArtifact, source, target strin
 		return err
 	}
 	if !reflect.DeepEqual(left.launch, right.launch) {
-		return errors.New("OCI launch configuration differs")
+		return fmt.Errorf("OCI launch configuration differs: %w", ErrRuntimeDifferent)
 	}
 	i := 0
 	for i < len(left.layers) && i < len(right.layers) && left.layers[i] == right.layers[i] {
@@ -290,7 +293,7 @@ func CompareRuntime(ctx context.Context, read ReadArtifact, source, target strin
 		}
 	}
 	if !reflect.DeepEqual(files[0], files[1]) {
-		return errors.New("installed OpenClaw runtime files differ")
+		return fmt.Errorf("installed OpenClaw runtime files differ: %w", ErrRuntimeDifferent)
 	}
 	return nil
 }

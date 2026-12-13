@@ -1,0 +1,129 @@
+package controller
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
+)
+
+func testAutomaticShared(t *testing.T, db *platformstate.Store) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now()
+	const from, to, uid, slug = "shared-old", "shared-new", "auto-uid", "auto"
+	var pods [2]surge.SurgePod
+	var shas [2]string
+	for i, id := range []string{from, to} {
+		n := string(rune('a' + i))
+		sha := strings.Repeat(n, 40)
+		shas[i] = sha
+		tag := "r@sha256:" + strings.Repeat(n, 64)
+		payload := map[string]any{"openclawSourceSha": sha, "imageRepository": "reg/gw", "imageTag": tag, "gatewayEdgeImage": map[string]any{"imageRepository": "reg/edge", "imageTag": tag}}
+		pods[i] = surge.SurgePod{Name: id + "-name", UID: id + "-pod", PodIP: []string{"10.1.1.1", "10.1.1.2"}[i], Ready: true, ObservedGatewayImage: "reg/gw:" + tag, ObservedEdgeImage: "reg/edge:" + tag}
+		check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": id, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": []string{"draining", "running"}[i], "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
+		check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: id, Release: 1, CreatedAt: 1, CreatedBy: "fixture", Payload: payload, PayloadHash: helm.CanonicalFingerprint(payload)}))
+		check(db.FleetRegistry.Create(ctx, map[string]any{"gatewayId": id, "runtime": "cluster", "lifecycle": "serving", "release": 1, "createdAt": 1, "helm": map[string]any{}, "lastError": map[string]any{}, "heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": now.UnixMilli()}, "kubernetes": map[string]any{"status": "ready", "totalPods": 1, "readyPods": 1, "pods": []any{map[string]any{"uid": pods[i].UID, "name": pods[i].Name}}, "observedAt": now.UnixMilli()}, "openclawHealthyBuild": sha}))
+	}
+	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: 1}))
+	check(db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: slug, Persona: map[string]any{"name": "test"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
+	row := platformstate.GatewayAssignment{GatewayID: from, UID: uid, Slug: slug, Epoch: 7, State: "serving", Source: "onboarding", CreatedAt: 1, UpdatedAt: 1}
+	check(db.Gateways.CreateAssignment(ctx, row))
+	check(db.Users.Patch(ctx, uid, map[string]any{"gateway": map[string]any{"gatewayId": from, "gatewayAssignedAt": 1}, "openclaw": map[string]any{"status": "complete"}}, nil))
+	check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-auto-coach", GatewayID: &row.GatewayID, AssignmentEpoch: &row.Epoch, StoreID: "11111111-0000-0000-0000-000000000001", Schema: "agent_auto", RecordedAt: 1}))
+	id := adminapi.SharedDrainMove(row, to, 0).ID
+	check(db.Journal.CreateOperation(ctx, map[string]any{"id": id, "kind": "migrate-user", "status": "pending", "origin": "automatic", "createdBy": "glm-controller-placement-policy", "createdAt": 1, "inputUid": uid, "gatewayId": to, "input": map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": to, "source": "continuous-placement-policy"}, "steps": []any{}}))
+	op, e := db.Journal.GetOperation(ctx, id)
+	check(e)
+	initial, e := migration.ReadMove(ctx, db, *op)
+	check(e)
+	for _, reason := range []string{"operator", "wrong-epoch", "in-progress", "existing-fence"} {
+		other := initial
+		switch reason {
+		case "operator":
+			role := "operator"
+			other.Operation.Origin = &role
+		case "wrong-epoch":
+			other.Assignment.Epoch++
+		case "in-progress":
+			other.Operation.Progress = []any{"live"}
+		case "existing-fence":
+			other.User.Fences.Migration = map[string]any{"operationId": "other"}
+		}
+		if automaticSharedPolicy(other) {
+			t.Fatalf("accepted %s", reason)
+		}
+	}
+	_, key, e := ed25519.GenerateKey(rand.Reader)
+	check(e)
+	raw, e := x509.MarshalPKCS8PrivateKey(key)
+	check(e)
+	target := pods[1].UID
+	client := &surge.SurgeRuntimeClient{PrivateKey: string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: raw})), Transport: registryTransport(func(req *http.Request) (*http.Response, error) {
+		var b map[string]any
+		check(json.NewDecoder(req.Body).Decode(&b))
+		if b["migrationId"] != "mig-"+id || b["slug"] != slug || b["uid"] != uid || req.URL.Path != "/durable-rebuild-preflight/"+textField(b, "gatewayId") {
+			t.Fatal("unscoped preflight")
+		}
+		w := httptest.NewRecorder()
+		if b["gatewayId"] == from {
+			if nestedMap(b, "sharedSource")["sourcePodUid"] != pods[0].UID || nestedMap(b, "sharedSource")["sourceOpenClawSourceSha"] != shas[0] {
+				t.Fatal("unbound source")
+			}
+			check(json.NewEncoder(w).Encode(map[string]any{"durableExclusionReceipts": true, "sourcePodUid": pods[0].UID, "sourceOpenClawSourceSha": shas[0]}))
+		} else {
+			if nestedMap(b, "sharedEligibility")["targetPodUid"] != pods[1].UID || b["targetOpenClawSourceSha"] != shas[1] {
+				t.Fatal("unbound destination")
+			}
+			check(json.NewEncoder(w).Encode(map[string]any{"eligible": true, "targetPodUid": target, "targetOpenClawSourceSha": shas[1]}))
+		}
+		return w.Result(), nil
+	})}
+	d := deploymentReconciler{store: db, now: func() time.Time { return now }, surge: client}
+	attempt := func() error { return d.armSharedPlan(ctx, initial, pods[0], pods[1], func() error { return nil }) }
+	target = "replacement"
+	if attempt() == nil {
+		t.Fatal("wrong destination accepted")
+	}
+	target = pods[1].UID
+	now = now.Add(4 * time.Minute)
+	if attempt() == nil {
+		t.Fatal("stale observation accepted")
+	}
+	now = now.Add(-4 * time.Minute)
+	if d.armSharedPlan(ctx, initial, pods[0], pods[1], func() error { return context.Canceled }) == nil {
+		t.Fatal("lost pod accepted")
+	}
+	check(attempt())
+	if attempt() == nil {
+		t.Fatal("old operation claim reused")
+	}
+	cur, e := db.Journal.GetOperation(ctx, id)
+	check(e)
+	u, e := db.Users.Get(ctx, uid)
+	check(e)
+	a, e := db.Gateways.GetAssignment(ctx, from, uid)
+	check(e)
+	if cur.Status != "running" || cur.StartedAt == nil || cur.Output["phase"] != "quiescing" || cur.Output["sharedRebuildVersion"] != "1" || cur.Input["durableRebuild"] != true || nestedMap(cur.Input, "plannedSharedRestore")["targetPodUid"] != target || nestedMap(cur.Input, "sourceRelease")["openclawSourceSha"] != shas[0] || nestedMap(cur.Input, "targetRelease")["openclawSourceSha"] != shas[1] || a.State != "quiescing" || u.Fences.Migration["operationId"] != id || u.Fences.Migration["state"] != "preparing" {
+		t.Fatal("partial Shared claim")
+	}
+	testAutomaticSharedExecution(t, &d, *cur, pods)
+}

@@ -90,7 +90,8 @@ func TestMixedSharedRuntimeComparison(t *testing.T) {
 	} {
 		target := build(tc.path, "new", tc.env, tc.corrupt)
 		err := registry.compareGatewayImages(t.Context(), src, target)
-		if (err == nil) != tc.allowed || errors.Is(err, migration.ErrRuntimeBudget) != tc.budget {
+		changed := tc.name == "native executable" || tc.name == "native extension" || tc.name == "launch change"
+		if (err == nil) != tc.allowed || errors.Is(err, migration.ErrRuntimeBudget) != tc.budget || errors.Is(err, migration.ErrRuntimeDifferent) != changed {
 			t.Errorf("%s: %v", tc.name, err)
 		}
 	}
@@ -117,7 +118,7 @@ func TestLaunchProof(t *testing.T) {
 	for _, full := range []bool{true, false} {
 		for _, mismatch := range []bool{true, false} {
 			err := compareProbes(t.Context(), launchRunner{mismatch}, "ns", surge.SurgePod{Name: "one", UID: "source"}, surge.SurgePod{Name: "two", UID: "target"}, full)
-			if (err != nil) != mismatch {
+			if (err != nil) != mismatch || errors.Is(err, migration.ErrRuntimeDifferent) != mismatch {
 				t.Fatalf("%t %t %v", full, mismatch, err)
 			}
 		}

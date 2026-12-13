@@ -184,7 +184,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 				return err
 			}
 			if sha != "" && sha != build {
-				return errors.New("paired OpenClaw builds differ")
+				return migration.ErrRuntimeDifferent
 			}
 			sha = build
 			if !measured {
@@ -237,7 +237,23 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 	}
 	if op.Status == "pending" {
 		if err := check(ctx, initial); err != nil {
-			return err
+			if !automaticSharedPolicy(initial) || (!errors.Is(err, migration.ErrRuntimeDifferent) && !errors.Is(err, migration.ErrRuntimeBudget)) {
+				return err
+			}
+			return d.armSharedPlan(ctx, initial, src, dst, func() error {
+				for _, end := range []struct {
+					id  string
+					pod surge.SurgePod
+				}{{from, src}, {to, dst}} {
+					if e := d.checkMoveRoster(ctx, end.id, end.pod); e != nil {
+						return e
+					}
+					if _, e := d.freshPods(ctx, end.id, []surge.SurgePod{end.pod}); e != nil {
+						return e
+					}
+				}
+				return nil
+			})
 		}
 		if err := d.checkMoveRoster(ctx, from, src); err != nil {
 			return err

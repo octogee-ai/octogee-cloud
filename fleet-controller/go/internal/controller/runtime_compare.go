@@ -49,10 +49,16 @@ func compareProbes(ctx context.Context, run kube.CommandRunner, ns string, src, 
 		}()
 	}
 	a, b := <-results, <-results
-	if a.err != nil || b.err != nil || !runtimeProof.MatchString(a.value) || a.value != b.value {
+	if a.err != nil || b.err != nil || !runtimeProof.MatchString(a.value) {
 		return errors.New("shared OpenClaw runtime or launch comparison unavailable")
 	}
-	return ctx.Err()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if a.value != b.value {
+		return migration.ErrRuntimeDifferent
+	}
+	return nil
 }
 func (a *registryAuthority) compareGatewayImages(ctx context.Context, src, dst surge.SurgePod) error {
 	ctx, cancel := context.WithTimeout(ctx, 180*time.Second)
@@ -87,8 +93,11 @@ func nestedMap(m map[string]any, key string) map[string]any {
 	v, _ := m[key].(map[string]any)
 	return v
 }
+
+var errUnpaired = errors.New("paired shared recovery authority missing")
+
 func (d *deploymentReconciler) pairedReceipt(ctx context.Context, s migration.MoveState) error {
-	denied := errors.New("paired shared recovery authority missing")
+	denied := errUnpaired
 	return d.store.Transaction(ctx, platformstate.TransactionOptions{ReadOnly: true, Label: "placement.paired-shared-native-runtime"}, func(tx *platformstate.Store) error {
 		source, err := tx.Gateways.GetRoot(ctx, s.Request.From)
 		if err != nil {
@@ -162,6 +171,9 @@ func (d *deploymentReconciler) measureSharedPair(ctx context.Context, s migratio
 	err := d.registry.compareGatewayImages(ctx, src, dst)
 	if errors.Is(err, migration.ErrRuntimeBudget) {
 		if err = d.pairedReceipt(ctx, s); err != nil {
+			if errors.Is(err, errUnpaired) {
+				return migration.ErrRuntimeBudget
+			}
 			return err
 		}
 		if err = compareProbes(ctx, runner, d.namespace, src, dst, true); err != nil {
