@@ -132,7 +132,10 @@ func isolatedImage(payload map[string]any) map[string]any {
 	return iso
 }
 func GuestInstalled(root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, payload map[string]any, now int64) bool {
-	if root.GatewayClass != "isolated" || root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || rt == nil || rt.Release != *root.LiveRelease || ptrStringValue(rt.Runtime) != "gce-vm" || !sourceSHAPattern.MatchString(asString(payload["openclawSourceSha"])) {
+	return root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && rt != nil && rt.Release == *root.LiveRelease && GuestRunsRelease(root, rt, payload, now)
+}
+func GuestRunsRelease(root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, payload map[string]any, now int64) bool {
+	if root.GatewayClass != "isolated" || rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || !sourceSHAPattern.MatchString(asString(payload["openclawSourceSha"])) {
 		return false
 	}
 	id := asString(rt.VM["instanceId"])

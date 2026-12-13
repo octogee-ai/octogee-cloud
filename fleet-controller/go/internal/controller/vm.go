@@ -178,7 +178,7 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 		return err
 	}
 	if root.LiveRelease == nil || root.DesiredRelease != *root.LiveRelease || rt.Release != root.DesiredRelease {
-		return errors.New("VM release waiting for verified guest installation")
+		return d.convergeVMRelease(ctx, root, vm)
 	}
 	return nil
 }

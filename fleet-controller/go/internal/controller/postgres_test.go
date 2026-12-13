@@ -42,6 +42,7 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	check(err)
 	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
 	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	t.Run("vm", func(t *testing.T) { verifyPostgresVMRelease(t, db) })
 	now := time.Now()
 	d := deploymentReconciler{store: db, now: func() time.Time { return now }}
 	from, to := "shared-a", "shared-b"

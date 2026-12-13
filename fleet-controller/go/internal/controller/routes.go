@@ -91,6 +91,9 @@ func verifyPinnedBundle(root platformstate.GatewayRoot, bundle map[string]any, r
 	if value(root.OwnerUID) == "" || value(root.BuilderSlug) == "" || identity["ownerUid"] != *root.OwnerUID || identity["builderSlug"] != *root.BuilderSlug || bundle["gatewayId"] != root.GatewayID {
 		return errors.New("VM bundle owner mismatch")
 	}
+	if root.Allocation != nil && (identity["leaseId"] != root.Allocation.LeaseID || number(identity["generation"]) != int64(root.Allocation.Generation)) {
+		return errors.New("VM runtime allocation superseded")
+	}
 	if rel == nil || rel.GatewayID != root.GatewayID || rel.Release != root.DesiredRelease || helm.CanonicalFingerprint(rel.Payload) != rel.PayloadHash {
 		return errors.New("VM release unavailable")
 	}

@@ -75,35 +75,29 @@ func value(p *string) string {
 	}
 	return *p
 }
-func (d *deploymentReconciler) reconcilePod(ctx context.Context, root platformstate.GatewayRoot, rel *platformstate.GatewayRelease, current *helm.HelmInstance, rt *platformstate.FleetRegistryRecord, ready bool) error {
-	if root.RetirementClaim != nil || root.RuntimeRestartFence != nil || root.DesiredStatus == "retired" {
-		return nil
-	}
-	if root.DesiredStatus != "running" && root.DesiredStatus != "paused" && root.DesiredStatus != "draining" {
-		return errors.New("invalid gateway desired status")
-	}
+func (d *deploymentReconciler) releaseOptions(root platformstate.GatewayRoot, rel *platformstate.GatewayRelease) (helm.UpsertInstanceOpts, convergence.ReleasePayload, error) {
 	if rel == nil || rel.Release != root.DesiredRelease || rel.GatewayID != root.GatewayID || helm.CanonicalFingerprint(rel.Payload) != rel.PayloadHash {
-		return errors.New("invalid release evidence")
+		return helm.UpsertInstanceOpts{}, convergence.ReleasePayload{}, errors.New("invalid release evidence")
 	}
 	var payload convergence.ReleasePayload
 	b, err := json.Marshal(rel.Payload)
 	if err != nil {
-		return err
+		return helm.UpsertInstanceOpts{}, convergence.ReleasePayload{}, err
 	}
 	if err = json.Unmarshal(b, &payload); err != nil {
-		return err
+		return helm.UpsertInstanceOpts{}, convergence.ReleasePayload{}, err
 	}
 	if p, ok := payload.ProfileImages["builder"]; ok && len(payload.ProfileImages) == 1 {
 		payload.ProfileImages["isolated"] = p
 	}
 	img, err := convergence.GatewayImageFor(root, payload)
 	if err != nil {
-		return err
+		return helm.UpsertInstanceOpts{}, convergence.ReleasePayload{}, err
 	}
 	edge, _ := rel.Payload["gatewayEdgeImage"].(map[string]any)
 	edgeRepo, edgeTag := textField(edge, "imageRepository"), textField(edge, "imageTag")
 	if !imageTagPattern.MatchString(img.ImageTag) || !imageTagPattern.MatchString(edgeTag) || !strings.HasSuffix(payload.ImageRepository, "/octogee-gateway") || edgeRepo != strings.TrimSuffix(payload.ImageRepository, "/octogee-gateway")+"/gateway-edge" {
-		return errors.New("invalid paired release images")
+		return helm.UpsertInstanceOpts{}, convergence.ReleasePayload{}, errors.New("invalid paired release images")
 	}
 	replicas := convergence.DesiredReplicas(root)
 	wait := false
@@ -112,10 +106,10 @@ func (d *deploymentReconciler) reconcilePod(ctx context.Context, root platformst
 		var spec kube.GatewayServiceAccountSpec
 		raw, err := json.Marshal(root.ServiceAccount)
 		if err != nil {
-			return err
+			return helm.UpsertInstanceOpts{}, convergence.ReleasePayload{}, err
 		}
 		if err := json.Unmarshal(raw, &spec); err != nil {
-			return err
+			return helm.UpsertInstanceOpts{}, convergence.ReleasePayload{}, err
 		}
 		opts.ServiceAccount = kube.WithoutGatewayWorkloadIdentity(&spec)
 	}
@@ -123,6 +117,21 @@ func (d *deploymentReconciler) reconcilePod(ctx context.Context, root platformst
 		opts.EphemeralHomeGiB = root.Allocation.EphemeralHomeGiB
 	}
 	opts.DeploymentIntentFingerprint = convergence.GatewayDeploymentIntentFingerprint(opts)
+	return opts, payload, nil
+}
+func (d *deploymentReconciler) reconcilePod(ctx context.Context, root platformstate.GatewayRoot, rel *platformstate.GatewayRelease, current *helm.HelmInstance, rt *platformstate.FleetRegistryRecord, ready bool) error {
+	if root.RetirementClaim != nil || root.RuntimeRestartFence != nil || root.DesiredStatus == "retired" {
+		return nil
+	}
+	if root.DesiredStatus != "running" && root.DesiredStatus != "paused" && root.DesiredStatus != "draining" {
+		return errors.New("invalid gateway desired status")
+	}
+	opts, payload, err := d.releaseOptions(root, rel)
+	if err != nil {
+		return err
+	}
+	edgeRepo, edgeTag := opts.GatewayEdgeImageRepository, opts.GatewayEdgeImageTag
+	replicas := *opts.Replicas
 	var observed *convergence.ObservedHelmInstance
 	if current != nil {
 		observed = &convergence.ObservedHelmInstance{ImageRepository: current.Image.Repository, ImageTag: current.Image.Tag, Replicas: current.Replicas, ChartFingerprint: current.ChartFingerprint, DeploymentIntentFingerprint: current.DeploymentIntentFingerprint}
