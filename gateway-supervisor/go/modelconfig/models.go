@@ -125,6 +125,20 @@ func (in Input) credential() (string, string) {
 	return provider, ref
 }
 
+// SubscriptionProvider returns the broker provider of an isolated OAuth selection.
+func (in Input) SubscriptionProvider() string {
+	provider, _ := in.credential()
+	switch provider {
+	case "openai-codex":
+		return "openai"
+	case "google-plan":
+		return "google"
+	case "claude-cli":
+		return "anthropic"
+	}
+	return ""
+}
+
 func (in Input) forAgent(id string) (map[string]any, bool) {
 	provider, byotModel := in.credential()
 	house := in.House

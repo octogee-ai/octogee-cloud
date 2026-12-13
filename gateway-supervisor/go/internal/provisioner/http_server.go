@@ -21,6 +21,7 @@ const (
 )
 
 type ServerOptions struct {
+	SyncProfiles       profileSyncFunc
 	SubscriptionCall   subscriptionCall
 	GatewayID          string
 	Version            string
@@ -304,6 +305,9 @@ func NewHTTPHandler(opts ServerOptions) http.Handler {
 		mux.HandleFunc("POST /flush/{gatewayId}", func(w http.ResponseWriter, r *http.Request) {
 			mig.HandleFlush(w, r, r.PathValue("gatewayId"))
 		})
+		mux.HandleFunc("POST /durable-rebuild-preflight/{gatewayId}", func(w http.ResponseWriter, r *http.Request) {
+			mig.HandleConfigPreflight(w, r, r.PathValue("gatewayId"))
+		})
 		mux.HandleFunc("POST /verify/{gatewayId}", func(w http.ResponseWriter, r *http.Request) {
 			mig.HandleVerify(w, r, r.PathValue("gatewayId"))
 		})
@@ -375,6 +379,7 @@ func NewHTTPHandler(opts ServerOptions) http.Handler {
 	}
 
 	mountInternalAuthStatusRoutes(mux, opts.InternalServiceKey, opts.SubscriptionCall)
+	mountProfileSync(mux, opts.InternalServiceKey, opts.SyncProfiles)
 	return mux
 }
 

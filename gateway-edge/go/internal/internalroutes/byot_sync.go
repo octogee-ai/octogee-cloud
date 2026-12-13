@@ -183,6 +183,11 @@ func NewByotSyncHandler(deps ByotSyncDeps) http.Handler {
 			def, _ := payload["builderAgentDefault"].(map[string]any)
 			house, _ := payload["freeTierModelRef"].(string)
 			in := modelconfig.Input{Slug: username, Isolated: auth.IsIsolatedGatewayClassValue(getenv("GATEWAY_CLASS")), Policy: payload["resolvedPolicy"], House: house, BuilderDefault: def, System: sys, Active: payload["byotActive"] == true}
+			if in.Isolated {
+				if err := reconcileGatewayProfiles(ctx, getenv, username, in.SubscriptionProvider()); err != nil {
+					return err
+				}
+			}
 			if err := modelconfig.Apply(ctx, openclawDir, in, callRPC); err != nil {
 				return err
 			}

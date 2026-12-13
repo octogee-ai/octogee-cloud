@@ -16,13 +16,19 @@ const managers = {
   "google-plan": createGooglePlanManager(realGooglePlanDeps(config)),
 };
 
-type Request = {
+type ProfileRequest = { id: number; method: "profiles"; params: [import("../lib/openclaw-profiles.js").ProfileUpdate] };
+type Request = ProfileRequest | {
   id: number;
   method: keyof typeof managers;
   params: [{ action: "start" | "submit" | "status"; agentId: string; flowId: string; code: string }];
 };
 
-async function invoke({ method, params: [input] }: Request) {
+async function invoke(request: Request) {
+  if (request.method === "profiles") {
+    const { updateOpenClawProfiles } = await import("../lib/openclaw-profiles.js");
+    return updateOpenClawProfiles(config.openclawDir, request.params[0]);
+  }
+  const { method, params: [input] } = request;
   const manager = managers[method];
   switch (input.action) {
     case "start": return manager.start(input.agentId);
@@ -34,6 +40,9 @@ async function invoke({ method, params: [input] }: Request) {
 }
 
 // Go's JSON-RPC client correlates concurrent requests over private process pipes.
+// Reserve stdout for JSON-RPC even when an SDK method emits diagnostics.
+console.log = console.error;
+console.info = console.error;
 const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
 const idle = setTimeout(() => input.close(), 40 * 60_000);
 input.on("close", () => process.exit(0));
