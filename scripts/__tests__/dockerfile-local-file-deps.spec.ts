@@ -85,14 +85,6 @@ describe("platform image Dockerfiles (pnpm workspaces)", () => {
     expect(gateway).not.toContain("package-lock.json");
   });
 
-  it("builds npm-cache-proxy as a static Go binary on distroless without Node or pnpm", () => {
-    const source = fs.readFileSync(path.join(root, "npm-cache-proxy/Dockerfile"), "utf8");
-    expect(source).toContain("CGO_ENABLED=0");
-    expect(source).toContain("gcr.io/distroless/static-debian12:nonroot");
-    expect(source).not.toContain("pnpm");
-    expect(source).not.toContain("node_modules");
-  });
-
   it("excludes all dist directories from the Docker build context", () => {
     const lines = fs.readFileSync(path.join(root, ".dockerignore"), "utf8").split("\n").map((line) => line.trim());
     expect(lines).toContain("**/dist");

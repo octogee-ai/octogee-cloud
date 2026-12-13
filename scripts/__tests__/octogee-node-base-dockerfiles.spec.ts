@@ -27,13 +27,6 @@ const SERVICE_IMAGES = [
   "octogee-api",
 ] as const;
 
-const GO_SERVICE_DOCKERFILES = [
-  "gateway-router/Dockerfile",
-  "mattermost-callback-router/Dockerfile",
-  "npm-cache-proxy/Dockerfile",
-  "provisioning-service/Dockerfile",
-] as const;
-
 const GO_SERVICE_IMAGES = [
   "gateway-router",
   "mattermost-callback-router",
@@ -170,12 +163,14 @@ describe("centralized octogee-node-base Dockerfile", () => {
     expect(vmOnly.target[NODE_BASE_IMAGE]).toBeUndefined();
   });
 
-  it.each(GO_SERVICE_DOCKERFILES)("%s builds a static Go binary onto distroless without Node or octogee-node-base", (file) => {
-    const source = read(file);
+  it.each(GO_SERVICE_IMAGES)("%s builds a static Go binary onto distroless without Node or octogee-node-base", (image) => {
+    const source = read(`${image}/Dockerfile`);
     expect(source).toMatch(/^FROM golang:1\.27\.4-alpine@sha256:[a-f0-9]{64}\s+AS\s+builder$/m);
     expect(source).toContain("CGO_ENABLED=0");
     expect(source).toMatch(/^FROM gcr\.io\/distroless\/static-debian12:nonroot@sha256:[a-f0-9]{64}$/m);
     expect(source).toMatch(/^USER 1000:1000$/m);
+    expect(source).not.toContain("pnpm");
+    expect(source).not.toContain("node_modules");
     expect(source).not.toContain("NODE_BASE_IMAGE");
     expect(source).not.toMatch(/^FROM node:/im);
   });

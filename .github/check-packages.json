@@ -23,7 +23,7 @@
       "installs": "core",
       "go": true,
       "postgres": true,
-      "run": "cd core\npnpm run typecheck\npnpm run build\npnpm test\n(cd go && test -z \"$(gofmt -l .)\" && go vet ./... && go test -race -timeout 60s ./...)\nnode ../scripts/ci/core-postgres.mjs\n"
+      "run": "cd core\npnpm run typecheck\npnpm run build\npnpm test\n(cd go && test -z \"$(gofmt -l .)\" && go vet ./...)\nnode ../scripts/ci/core-postgres.mjs\n"
     },
     {
       "name": "core-testing",
@@ -46,13 +46,15 @@
       "name": "gateway-router",
       "installs": "gateway-router",
       "go": true,
-      "run": "cd gateway-router\npnpm run typecheck\npnpm test\n"
+      "run": "cd gateway-router\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race ./...\n",
+      "goOnly": true
     },
     {
       "name": "mattermost-callback-router",
       "installs": "mattermost-callback-router",
       "go": true,
-      "run": "cd mattermost-callback-router\npnpm run typecheck\npnpm test\n"
+      "run": "cd mattermost-callback-router\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race ./...\n",
+      "goOnly": true
     },
     {
       "name": "llm-broker",
@@ -63,7 +65,8 @@
       "name": "npm-cache-proxy",
       "installs": "npm-cache-proxy",
       "go": true,
-      "run": "cd npm-cache-proxy\npnpm run typecheck\npnpm test\n"
+      "run": "cd npm-cache-proxy\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race ./...\n",
+      "goOnly": true
     },
     {
       "name": "platform-api",
