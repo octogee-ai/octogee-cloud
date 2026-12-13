@@ -1,0 +1,867 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	GatewayIDMaxLength            = 32
+	DefaultUpstreamConnectTimeout = 10 * time.Second
+	DefaultUpstreamIdleTimeout    = 180 * time.Second
+)
+
+type LogFunc func(message string, meta map[string]any)
+
+type GatewaySurfaceTarget struct {
+	GatewayID       string
+	Revision        *int
+	Surface         string
+	Origin          string
+	Path            string
+	InvalidRevision bool
+}
+
+var hopByHopHeaders = map[string]struct{}{
+	"connection":          {},
+	"keep-alive":          {},
+	"proxy-authenticate":  {},
+	"proxy-authorization": {},
+	"te":                  {},
+	"trailer":             {},
+	"transfer-encoding":   {},
+	"upgrade":             {},
+}
+
+func isGatewayIDEndpoint(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+func IsValidGatewayID(id string) bool {
+	if len(id) == 0 || len(id) > GatewayIDMaxLength {
+		return false
+	}
+	if !isGatewayIDEndpoint(id[0]) || !isGatewayIDEndpoint(id[len(id)-1]) {
+		return false
+	}
+	for i := 1; i < len(id)-1; i++ {
+		if !isGatewayIDEndpoint(id[i]) && id[i] != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func GatewayEdgeServiceName(id string) string {
+	return "gateway-edge-" + id
+}
+
+func defaultOrigin(serviceID, namespace string) string {
+	return fmt.Sprintf("http://%s.%s.svc.cluster.local:3001", GatewayEdgeServiceName(serviceID), namespace)
+}
+
+func isPositiveIntDigits(s string) bool {
+	if len(s) == 0 || s[0] < '1' || s[0] > '9' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseRevisionSegment(parts []string) (int, bool) {
+	if len(parts) < 2 || parts[0] != "r" {
+		return 0, false
+	}
+	if !isPositiveIntDigits(parts[1]) {
+		return 0, false
+	}
+	n, err := strconv.Atoi(parts[1])
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+func splitRawTarget(rawURL string) (pathname, search string) {
+	rest := rawURL
+	if idx := strings.IndexByte(rest, '#'); idx >= 0 {
+		rest = rest[:idx]
+	}
+	if strings.HasPrefix(rest, "http://") || strings.HasPrefix(rest, "https://") {
+		schemeEnd := strings.Index(rest, "://") + 3
+		afterScheme := rest[schemeEnd:]
+		slash := strings.IndexAny(afterScheme, "/?")
+		if slash < 0 {
+			rest = "/"
+		} else {
+			rest = afterScheme[slash:]
+			if strings.HasPrefix(rest, "?") {
+				rest = "/" + rest
+			}
+		}
+	}
+	if q := strings.IndexByte(rest, '?'); q >= 0 {
+		pathname = rest[:q]
+		rawQuery := rest[q+1:]
+		if rawQuery != "" {
+			search = "?" + rawQuery
+		}
+	} else {
+		pathname = rest
+	}
+	if pathname == "" {
+		pathname = "/"
+	}
+	return removeDotSegments(pathname), search
+}
+
+func removeDotSegments(input string) string {
+	var output []string
+	i := 0
+	for i < len(input) {
+		switch {
+		case strings.HasPrefix(input[i:], "../"):
+			i += 3
+		case strings.HasPrefix(input[i:], "./"):
+			i += 2
+		case strings.HasPrefix(input[i:], "/./"):
+			input = "/" + input[i+3:]
+			i = 0
+		case input[i:] == "/.":
+			input = "/"
+			i = 0
+		case strings.HasPrefix(input[i:], "/../"):
+			input = "/" + input[i+4:]
+			i = 0
+			if len(output) > 0 {
+				output = output[:len(output)-1]
+			}
+		case input[i:] == "/..":
+			input = "/"
+			i = 0
+			if len(output) > 0 {
+				output = output[:len(output)-1]
+			}
+		case input[i:] == "." || input[i:] == "..":
+			i = len(input)
+		default:
+			start := i
+			if input[i] == '/' {
+				i++
+			}
+			for i < len(input) && input[i] != '/' {
+				i++
+			}
+			output = append(output, input[start:i])
+		}
+	}
+	if len(output) == 0 {
+		return "/"
+	}
+	return strings.Join(output, "")
+}
+
+func ResolveGatewaySurfaceTarget(
+	rawURL string,
+	namespace string,
+	targetOriginForGateway func(surface, serviceID string) string,
+) (GatewaySurfaceTarget, bool) {
+	pathname, search := splitRawTarget(rawURL)
+	parts := strings.Split(pathname, "/")
+	if len(parts) < 3 || parts[1] != "g" {
+		return GatewaySurfaceTarget{}, false
+	}
+	gatewayID, err := url.PathUnescape(parts[2])
+	if err != nil || !IsValidGatewayID(gatewayID) {
+		return GatewaySurfaceTarget{}, false
+	}
+	afterGateway := parts[3:]
+	rev, hasRev := parseRevisionSegment(afterGateway)
+	if len(afterGateway) > 0 && afterGateway[0] == "r" && !hasRev {
+		return GatewaySurfaceTarget{InvalidRevision: true}, true
+	}
+
+	tail := afterGateway
+	var revPtr *int
+	if hasRev {
+		r := rev
+		revPtr = &r
+		tail = afterGateway[2:]
+	}
+	if len(tail) > 0 {
+		if strings.Contains(tail[0], "%") {
+			return GatewaySurfaceTarget{}, false
+		}
+		firstSegment, err := url.PathUnescape(tail[0])
+		if err != nil || firstSegment == "internal" {
+			return GatewaySurfaceTarget{}, false
+		}
+	}
+	remainder := ""
+	if len(tail) > 0 {
+		remainder = "/" + strings.Join(tail, "/")
+	}
+	origin := ""
+	if targetOriginForGateway != nil {
+		origin = targetOriginForGateway("api", gatewayID)
+	}
+	if origin == "" {
+		origin = defaultOrigin(gatewayID, namespace)
+	}
+	return GatewaySurfaceTarget{
+		GatewayID: gatewayID,
+		Revision:  revPtr,
+		Surface:   "api",
+		Origin:    origin,
+		Path:      "/api/g/" + gatewayID + remainder + search,
+	}, true
+}
+
+type RouterOptions struct {
+	Namespace              string
+	TargetOriginForGateway func(surface, serviceID string) string
+	Log                    LogFunc
+	UpstreamConnectTimeout time.Duration
+	UpstreamIdleTimeout    time.Duration
+	DialContext            func(ctx context.Context, network, addr string) (net.Conn, error)
+}
+
+type Router struct {
+	namespace              string
+	targetOriginForGateway func(surface, serviceID string) string
+	log                    LogFunc
+	connectTimeout         time.Duration
+	idleTimeout            time.Duration
+	dialContext            func(ctx context.Context, network, addr string) (net.Conn, error)
+	transport              *http.Transport
+}
+
+type idleTimeoutConn struct {
+	net.Conn
+	timeout time.Duration
+}
+
+func (c *idleTimeoutConn) Read(b []byte) (int, error) {
+	if c.timeout > 0 {
+		_ = c.Conn.SetDeadline(time.Now().Add(c.timeout))
+	}
+	return c.Conn.Read(b)
+}
+
+func (c *idleTimeoutConn) Write(b []byte) (int, error) {
+	if c.timeout > 0 {
+		_ = c.Conn.SetDeadline(time.Now().Add(c.timeout))
+	}
+	return c.Conn.Write(b)
+}
+
+func NewRouter(opts RouterOptions) *Router {
+	connectTimeout := opts.UpstreamConnectTimeout
+	if connectTimeout <= 0 {
+		connectTimeout = DefaultUpstreamConnectTimeout
+	}
+	idleTimeout := opts.UpstreamIdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = DefaultUpstreamIdleTimeout
+	}
+	baseDial := opts.DialContext
+	if baseDial == nil {
+		baseDial = (&net.Dialer{}).DialContext
+	}
+	logFn := opts.Log
+	if logFn == nil {
+		logFn = func(string, map[string]any) {}
+	}
+
+	r := &Router{
+		namespace:              opts.Namespace,
+		targetOriginForGateway: opts.TargetOriginForGateway,
+		log:                    logFn,
+		connectTimeout:         connectTimeout,
+		idleTimeout:            idleTimeout,
+		dialContext:            baseDial,
+	}
+
+	r.transport = &http.Transport{
+		DisableCompression:  true,
+		MaxIdleConnsPerHost: 64,
+		IdleConnTimeout:     90 * time.Second,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialCtx, cancel := context.WithTimeout(ctx, r.connectTimeout)
+			defer cancel()
+			conn, err := r.dialContext(dialCtx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			if r.idleTimeout > 0 {
+				_ = conn.SetDeadline(time.Now().Add(r.idleTimeout))
+				return &idleTimeoutConn{Conn: conn, timeout: r.idleTimeout}, nil
+			}
+			return conn, nil
+		},
+	}
+	return r
+}
+
+func (rt *Router) CloseIdleConnections() {
+	rt.transport.CloseIdleConnections()
+}
+
+func requestRawURL(r *http.Request) string {
+	if r.RequestURI != "" {
+		return r.RequestURI
+	}
+	return r.URL.RequestURI()
+}
+
+func headerContainsToken(h http.Header, name, token string) bool {
+	for _, v := range h.Values(name) {
+		for part := range strings.SplitSeq(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), token) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isUpgradeRequest(r *http.Request) bool {
+	return headerContainsToken(r.Header, "Connection", "upgrade") && r.Header.Get("Upgrade") != ""
+}
+
+func connectionTokens(h http.Header) map[string]struct{} {
+	var tokens map[string]struct{}
+	for _, v := range h.Values("Connection") {
+		for part := range strings.SplitSeq(v, ",") {
+			name := strings.ToLower(strings.TrimSpace(part))
+			if name == "" {
+				continue
+			}
+			if tokens == nil {
+				tokens = make(map[string]struct{})
+			}
+			tokens[name] = struct{}{}
+		}
+	}
+	return tokens
+}
+
+func copyFilteredHeaders(dst, src http.Header) {
+	connTokens := connectionTokens(src)
+	for k, vals := range src {
+		lower := strings.ToLower(k)
+		if _, hop := hopByHopHeaders[lower]; hop {
+			continue
+		}
+		if _, listed := connTokens[lower]; listed {
+			continue
+		}
+		for _, v := range vals {
+			dst.Add(k, v)
+		}
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	body, _ := json.Marshal(payload)
+	_, _ = w.Write(body)
+}
+
+func writeRawStatusClose(w http.ResponseWriter, status int, text string) {
+	rc := http.NewResponseController(w)
+	if conn, _, err := rc.Hijack(); err == nil {
+		_, _ = fmt.Fprintf(conn, "HTTP/1.1 %d %s\r\nConnection: close\r\n\r\n", status, text)
+		_ = conn.Close()
+		return
+	}
+	w.Header().Set("Connection", "close")
+	w.WriteHeader(status)
+}
+
+func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	rawURL := requestRawURL(r)
+	if isUpgradeRequest(r) {
+		target, ok := ResolveGatewaySurfaceTarget(rawURL, rt.namespace, rt.targetOriginForGateway)
+		if !ok {
+			writeRawStatusClose(w, http.StatusNotFound, "Not Found")
+			return
+		}
+		if target.InvalidRevision {
+			writeRawStatusClose(w, http.StatusBadRequest, "Bad Request")
+			return
+		}
+		if target.Revision != nil {
+			writeRawStatusClose(w, http.StatusNotFound, "Not Found")
+			return
+		}
+		rt.proxyUpgrade(w, r, target)
+		return
+	}
+
+	pathname, _ := splitRawTarget(rawURL)
+	if pathname == "/health" {
+		writeJSON(w, http.StatusOK, struct {
+			Status  string `json:"status"`
+			Service string `json:"service"`
+		}{Status: "ok", Service: "gateway-router"})
+		return
+	}
+
+	target, ok := ResolveGatewaySurfaceTarget(rawURL, rt.namespace, rt.targetOriginForGateway)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, struct {
+			Error string `json:"error"`
+		}{Error: "gateway route not found"})
+		return
+	}
+	if target.InvalidRevision {
+		writeJSON(w, http.StatusBadRequest, struct {
+			Error string `json:"error"`
+		}{Error: "invalid_revision"})
+		return
+	}
+	if target.Revision != nil {
+		writeJSON(w, http.StatusNotFound, struct {
+			Error             string  `json:"error"`
+			GatewayID         string  `json:"gatewayId"`
+			Revision          int     `json:"revision"`
+			CurrentRevisionID *string `json:"currentRevisionId"`
+		}{
+			Error:             "revision_gone",
+			GatewayID:         target.GatewayID,
+			Revision:          *target.Revision,
+			CurrentRevisionID: nil,
+		})
+		return
+	}
+
+	rt.proxyHTTP(w, r, target)
+}
+
+func upstreamUnavailableReason(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "gateway_timeout"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "gateway_timeout"
+	}
+	return "gateway_unreachable"
+}
+
+func buildTargetURL(origin *url.URL, targetPath string) *url.URL {
+	pathPart := targetPath
+	rawQuery := ""
+	if q := strings.IndexByte(targetPath, '?'); q >= 0 {
+		pathPart = targetPath[:q]
+		rawQuery = targetPath[q+1:]
+	}
+	unescaped, err := url.PathUnescape(pathPart)
+	if err != nil {
+		unescaped = pathPart
+	}
+	u := &url.URL{
+		Scheme:   origin.Scheme,
+		Host:     origin.Host,
+		Path:     unescaped,
+		RawQuery: rawQuery,
+	}
+	if u.EscapedPath() != pathPart {
+		u.RawPath = pathPart
+	}
+	return u
+}
+
+func (rt *Router) proxyHTTP(w http.ResponseWriter, r *http.Request, target GatewaySurfaceTarget) {
+	origin, err := url.Parse(target.Origin)
+	if err != nil {
+		rt.log("[gateway-router] upstream HTTP proxy failed", map[string]any{
+			"gatewayId": target.GatewayID,
+			"surface":   target.Surface,
+			"reason":    "gateway_unreachable",
+			"error":     err.Error(),
+		})
+		rt.writeUpstreamUnavailable(w, target, "gateway_unreachable")
+		return
+	}
+
+	outURL := buildTargetURL(origin, target.Path)
+	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, outURL.String(), r.Body)
+	if err != nil {
+		rt.log("[gateway-router] upstream HTTP proxy failed", map[string]any{
+			"gatewayId": target.GatewayID,
+			"surface":   target.Surface,
+			"reason":    "gateway_unreachable",
+			"error":     err.Error(),
+		})
+		rt.writeUpstreamUnavailable(w, target, "gateway_unreachable")
+		return
+	}
+	outReq.ContentLength = r.ContentLength
+	outReq.TransferEncoding = r.TransferEncoding
+	outReq.Host = origin.Host
+	copyFilteredHeaders(outReq.Header, r.Header)
+	if r.Header.Get("User-Agent") == "" {
+		outReq.Header["User-Agent"] = nil
+	}
+
+	resp, err := rt.transport.RoundTrip(outReq)
+	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		reason := upstreamUnavailableReason(err)
+		rt.log("[gateway-router] upstream HTTP proxy failed", map[string]any{
+			"gatewayId": target.GatewayID,
+			"surface":   target.Surface,
+			"reason":    reason,
+			"error":     err.Error(),
+		})
+		rt.writeUpstreamUnavailable(w, target, reason)
+		return
+	}
+	defer resp.Body.Close()
+
+	copyFilteredHeaders(w.Header(), resp.Header)
+	w.WriteHeader(resp.StatusCode)
+
+	rc := http.NewResponseController(w)
+	buf := make([]byte, 32*1024)
+	for {
+		n, readErr := resp.Body.Read(buf)
+		if n > 0 {
+			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+				rt.log("[gateway-router] client response socket error", map[string]any{
+					"gatewayId": target.GatewayID,
+					"surface":   target.Surface,
+					"error":     writeErr.Error(),
+				})
+				return
+			}
+			_ = rc.Flush()
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			rt.log("[gateway-router] upstream response socket error", map[string]any{
+				"gatewayId": target.GatewayID,
+				"surface":   target.Surface,
+				"error":     readErr.Error(),
+			})
+			panic(http.ErrAbortHandler)
+		}
+	}
+}
+
+func (rt *Router) writeUpstreamUnavailable(w http.ResponseWriter, target GatewaySurfaceTarget, reason string) {
+	writeJSON(w, http.StatusBadGateway, struct {
+		Error     string `json:"error"`
+		Reason    string `json:"reason"`
+		GatewayID string `json:"gatewayId"`
+		Surface   string `json:"surface"`
+	}{
+		Error:     "gateway upstream unavailable",
+		Reason:    reason,
+		GatewayID: target.GatewayID,
+		Surface:   target.Surface,
+	})
+}
+
+func originDialAddress(origin *url.URL) string {
+	host := origin.Hostname()
+	port := origin.Port()
+	if port == "" {
+		if origin.Scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	return net.JoinHostPort(host, port)
+}
+
+func writeUpgradeRequest(dst io.Writer, method, requestURI, host string, header http.Header) error {
+	var buf bytes.Buffer
+	fmt.Fprintf(&buf, "%s %s HTTP/1.1\r\n", method, requestURI)
+	fmt.Fprintf(&buf, "Host: %s\r\n", host)
+	for k, vals := range header {
+		if strings.EqualFold(k, "Host") {
+			continue
+		}
+		for _, v := range vals {
+			fmt.Fprintf(&buf, "%s: %s\r\n", k, v)
+		}
+	}
+	buf.WriteString("\r\n")
+	_, err := dst.Write(buf.Bytes())
+	return err
+}
+
+func statusReasonPhrase(resp *http.Response) string {
+	codePrefix := strconv.Itoa(resp.StatusCode)
+	if strings.HasPrefix(resp.Status, codePrefix+" ") {
+		return resp.Status[len(codePrefix)+1:]
+	}
+	return http.StatusText(resp.StatusCode)
+}
+
+func (rt *Router) proxyUpgrade(w http.ResponseWriter, r *http.Request, target GatewaySurfaceTarget) {
+	rc := http.NewResponseController(w)
+	clientConn, clientBuf, err := rc.Hijack()
+	if err != nil {
+		rt.log("[gateway-router] upstream WebSocket proxy failed", map[string]any{
+			"gatewayId": target.GatewayID,
+			"surface":   target.Surface,
+			"error":     err.Error(),
+		})
+		w.Header().Set("Connection", "close")
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+
+	logSocketError := func(side string, err error) {
+		rt.log("[gateway-router] websocket proxy socket error", map[string]any{
+			"gatewayId": target.GatewayID,
+			"surface":   target.Surface,
+			"side":      side,
+			"error":     err.Error(),
+		})
+	}
+
+	failBeforeResponse := func(err error) {
+		rt.log("[gateway-router] upstream WebSocket proxy failed", map[string]any{
+			"gatewayId": target.GatewayID,
+			"surface":   target.Surface,
+			"error":     err.Error(),
+		})
+		_, _ = clientConn.Write([]byte("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n"))
+		_ = clientConn.Close()
+	}
+
+	origin, err := url.Parse(target.Origin)
+	if err != nil {
+		failBeforeResponse(err)
+		return
+	}
+
+	var bufferedClient []byte
+	if clientBuf != nil {
+		if n := clientBuf.Reader.Buffered(); n > 0 {
+			bufferedClient = make([]byte, n)
+			if _, err := io.ReadFull(clientBuf.Reader, bufferedClient); err != nil {
+				bufferedClient = nil
+			}
+		}
+	}
+
+	dialCtx, cancelDial := context.WithTimeout(r.Context(), rt.connectTimeout)
+	upstreamConn, err := rt.dialContext(dialCtx, "tcp", originDialAddress(origin))
+	cancelDial()
+	if err != nil {
+		failBeforeResponse(err)
+		return
+	}
+
+	var (
+		preMu         sync.Mutex
+		earlyClient   []byte
+		preDone       = make(chan struct{})
+		handshakeDone = make(chan struct{})
+	)
+	go func() {
+		defer close(preDone)
+		tmp := make([]byte, 4096)
+		for {
+			n, readErr := clientConn.Read(tmp)
+			if n > 0 {
+				preMu.Lock()
+				earlyClient = append(earlyClient, tmp[:n]...)
+				preMu.Unlock()
+			}
+			if readErr != nil {
+				select {
+				case <-handshakeDone:
+					return
+				default:
+					logSocketError("client", readErr)
+					_ = upstreamConn.Close()
+					return
+				}
+			}
+		}
+	}()
+
+	stopPreReader := func() {
+		close(handshakeDone)
+		_ = clientConn.SetReadDeadline(time.Now())
+		<-preDone
+		_ = clientConn.SetReadDeadline(time.Time{})
+	}
+
+	outHeaders := make(http.Header)
+	copyFilteredHeaders(outHeaders, r.Header)
+	outHeaders.Set("Connection", "upgrade")
+	upgradeVal := r.Header.Get("Upgrade")
+	if upgradeVal == "" {
+		upgradeVal = "websocket"
+	}
+	outHeaders.Set("Upgrade", upgradeVal)
+
+	_ = upstreamConn.SetDeadline(time.Now().Add(rt.connectTimeout))
+	if err := writeUpgradeRequest(upstreamConn, r.Method, target.Path, origin.Host, outHeaders); err != nil {
+		stopPreReader()
+		_ = upstreamConn.Close()
+		failBeforeResponse(err)
+		return
+	}
+
+	upstreamReader := bufio.NewReader(upstreamConn)
+	outReq := &http.Request{Method: r.Method}
+	resp, err := http.ReadResponse(upstreamReader, outReq)
+	if err != nil {
+		stopPreReader()
+		_ = upstreamConn.Close()
+		failBeforeResponse(err)
+		return
+	}
+	_ = upstreamConn.SetDeadline(time.Time{})
+
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		stopPreReader()
+		defer resp.Body.Close()
+
+		var headBuf bytes.Buffer
+		fmt.Fprintf(&headBuf, "HTTP/1.1 %d %s\r\n", resp.StatusCode, statusReasonPhrase(resp))
+		filtered := make(http.Header)
+		copyFilteredHeaders(filtered, resp.Header)
+		filtered.Set("Connection", "close")
+		_ = filtered.Write(&headBuf)
+		headBuf.WriteString("\r\n")
+
+		if _, err := clientConn.Write(headBuf.Bytes()); err != nil {
+			logSocketError("client", err)
+			_ = upstreamConn.Close()
+			_ = clientConn.Close()
+			return
+		}
+		if _, err := io.Copy(clientConn, resp.Body); err != nil {
+			logSocketError("upstream", err)
+		}
+		_ = upstreamConn.Close()
+		_ = clientConn.Close()
+		return
+	}
+
+	stopPreReader()
+
+	var headBuf bytes.Buffer
+	fmt.Fprintf(&headBuf, "HTTP/%d.%d %d %s\r\n", resp.ProtoMajor, resp.ProtoMinor, resp.StatusCode, statusReasonPhrase(resp))
+	_ = resp.Header.Write(&headBuf)
+	headBuf.WriteString("\r\n")
+	if _, err := clientConn.Write(headBuf.Bytes()); err != nil {
+		logSocketError("client", err)
+		_ = upstreamConn.Close()
+		_ = clientConn.Close()
+		return
+	}
+
+	if n := upstreamReader.Buffered(); n > 0 {
+		proxyHead := make([]byte, n)
+		if _, err := io.ReadFull(upstreamReader, proxyHead); err != nil {
+			logSocketError("upstream", err)
+			_ = upstreamConn.Close()
+			_ = clientConn.Close()
+			return
+		}
+		if _, err := clientConn.Write(proxyHead); err != nil {
+			logSocketError("client", err)
+			_ = upstreamConn.Close()
+			_ = clientConn.Close()
+			return
+		}
+	}
+
+	if len(bufferedClient) > 0 {
+		if _, err := upstreamConn.Write(bufferedClient); err != nil {
+			logSocketError("upstream", err)
+			_ = upstreamConn.Close()
+			_ = clientConn.Close()
+			return
+		}
+	}
+	preMu.Lock()
+	early := earlyClient
+	earlyClient = nil
+	preMu.Unlock()
+	if len(early) > 0 {
+		if _, err := upstreamConn.Write(early); err != nil {
+			logSocketError("upstream", err)
+			_ = upstreamConn.Close()
+			_ = clientConn.Close()
+			return
+		}
+	}
+
+	var closeOnce sync.Once
+	closeBoth := func() {
+		closeOnce.Do(func() {
+			_ = upstreamConn.Close()
+			_ = clientConn.Close()
+		})
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		_, copyErr := io.Copy(clientConn, upstreamConn)
+		if copyErr != nil && !errors.Is(copyErr, net.ErrClosed) && !errors.Is(copyErr, io.ErrClosedPipe) {
+			logSocketError("upstream", copyErr)
+			closeBoth()
+			return
+		}
+		if cw, ok := clientConn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		} else {
+			closeBoth()
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		_, copyErr := io.Copy(upstreamConn, clientConn)
+		if copyErr != nil && !errors.Is(copyErr, net.ErrClosed) && !errors.Is(copyErr, io.ErrClosedPipe) {
+			logSocketError("client", copyErr)
+			closeBoth()
+			return
+		}
+		if cw, ok := upstreamConn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		} else {
+			closeBoth()
+		}
+	}()
+
+	wg.Wait()
+	closeBoth()
+}
