@@ -44,7 +44,11 @@ func (m *moveSession) identity() string {
 func (m *moveSession) handoff() map[string]any {
 	in := m.Request
 	h := map[string]any{"migrationId": fmt.Sprintf("%s:scheduler:1:claim:%d", in.MigrationID, in.ClaimStartedAt), "uid": in.UID, "slug": in.Slug, "fromGatewayId": in.From, "toGatewayId": in.To, "scheduleTransfer": true}
-	if m.phase == finalStep || m.Operation.CutoverCommittedAt != nil {
+	if in.BuilderLease != "" {
+		if ack := m.Operation.SchedulerHandoff["builderAcknowledgment"]; ack != nil {
+			h["builderAcknowledgment"] = ack
+		}
+	} else if m.phase == finalStep || m.Operation.CutoverCommittedAt != nil {
 		h["forwardRecovery"] = map[string]any{"schemaVersion": float64(1), "phase": "source-flushed", "sourceEpoch": float64(in.Epoch)}
 	}
 	return h
@@ -87,6 +91,9 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 			fields["firstStartedAt"] = now
 			fields["status"] = "running"
 			fields["output"] = map[string]any{"sharedMoveVersion": "1", "identity": m.identity()}
+			if in.BuilderLease != "" {
+				fields["output"].(map[string]any)["targetPodUid"] = m.SharedMove.Target.UID
+			}
 			fields["schedulerHandoff"] = m.handoff()
 			if err := tx.Users.SetFence(ctx, in.UID, "migration", map[string]any{"operationId": op.ID, "state": "preparing", "startedAt": now}, "absent"); err != nil {
 				return err
@@ -229,10 +236,18 @@ func (m *moveSession) do(ctx context.Context) error {
 			if err = m.transfer(ctx, "final"); err != nil {
 				return err
 			}
+			if in.BuilderLease != "" && m.Operation.SchedulerHandoff["builderAcknowledgment"] == nil {
+				return nil
+			}
 			if err = m.check(ctx); err != nil {
 				return err
 			}
 			return commitSharedCutover(ctx, m.Worker.DB, in, m.Worker.Now().UnixMilli(), m.Operation.Revision)
+		}
+		if in.BuilderLease != "" {
+			if err = client.Resume(ctx, dst, true); err != nil {
+				return err
+			}
 		}
 		next = restoreStep
 	case restoreStep:

@@ -10,6 +10,8 @@ import (
 )
 
 type TransferAttempt struct {
+	PreserveSource  bool
+	BuilderAck      func(map[string]any) error
 	SourceGatewayID string
 	Claim           platformstate.MigrationTransferClaim
 	PrepareStores   func(context.Context) error
@@ -23,6 +25,8 @@ func (c *SurgeRuntimeClient) TransferAcross(ctx context.Context, in SurgeUserTra
 }
 
 type importReceipt struct {
+	BuilderHandoff                    map[string]any
+	VerificationPending               string
 	MigrationID, Slug, CertificatePEM string
 	Port                              int
 	Imported                          *bool

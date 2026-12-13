@@ -26,7 +26,7 @@ const allowedImageFile = file => imageRoots.some(root => file === root || file.s
 
 function openClawProcess() {
   const candidates = [];
-  for (const pid of fs.readdirSync("/proc").filter(name => /^[1-9][0-9]*$/.test(name))) {
+  for (const pid of fs.readdirSync("/proc").filter(name => /^[1-9]\d*$/.test(name))) {
     const proc = "/proc/" + pid;
     try {
       const cmd = fs.readFileSync(proc + "/cmdline", "utf8").split("\0").filter(Boolean);

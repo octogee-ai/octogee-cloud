@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"maps"
+	"regexp"
 	"slices"
 	"time"
 
@@ -138,8 +140,19 @@ func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, targ
 		}
 		return check(ctx)
 	}}
+	var ack map[string]any
+	if in.BuilderLease != "" {
+		attempt.PreserveSource = true
+		attempt.BuilderAck = func(receipt map[string]any) error {
+			if !validBuilderAck(receipt, in, target.UID, claim.AttemptID) {
+				return errors.New("builder handoff did not match the active claim")
+			}
+			ack = receipt
+			return nil
+		}
+	}
 	err = w.Client.TransferAcross(ctx, request, mode, attempt, check)
-	if err == nil && mode == "final" {
+	if err == nil && mode == "final" && in.BuilderLease == "" {
 		if err = check(ctx); err == nil {
 			err = w.Client.VerifyTarget(ctx, request)
 		}
@@ -147,10 +160,41 @@ func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, targ
 	if lost := check(ctx); lost != nil {
 		return errors.Join(err, lost)
 	}
+	if err == nil && ack != nil {
+		return w.DB.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.builder-ack"}, func(tx *platformstate.Store) error {
+			op, e := tx.Journal.GetOperation(ctx, in.OperationID)
+			if e != nil {
+				return e
+			}
+			if op == nil || op.StartedAt == nil || *op.StartedAt != in.ClaimStartedAt || op.Status != "running" || op.CutoverCommittedAt != nil || op.SchedulerHandoff == nil || op.SchedulerHandoff["builderAcknowledgment"] != nil || op.Output["targetPodUid"] != target.UID {
+				return errors.New("builder claim changed")
+			}
+			s, e := ReadMove(ctx, tx, *op)
+			if e != nil {
+				return e
+			}
+			if s.Request.BuilderLease != in.BuilderLease || s.Request.Epoch != in.Epoch || s.Assignment.State != "quiescing" {
+				return errors.New("builder custody changed")
+			}
+			handoff := maps.Clone(op.SchedulerHandoff)
+			handoff["builderAcknowledgment"] = ack
+			if err := tx.MigrationTasks.Finish(ctx, task.ID, claim, w.Now().UnixMilli(), nil); err != nil {
+				return err
+			}
+			return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"schedulerHandoff": handoff}, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{"running"}, HasStartedAt: true, StartedAt: op.StartedAt})
+		})
+	}
 	var failure *string
 	if err != nil {
 		reason := "transfer did not complete"
 		failure = &reason
 	}
 	return errors.Join(err, w.DB.MigrationTasks.Finish(ctx, task.ID, claim, w.Now().UnixMilli(), failure))
+}
+
+var systemConfigCommit = regexp.MustCompile("^[0-9a-f]{40,64}$")
+
+func validBuilderAck(ack map[string]any, in HandoffRequest, pod, attempt string) bool {
+	commit, _ := ack["systemConfigCommit"].(string)
+	return pod != "" && attempt != "" && ack["migrationId"] == in.MigrationID && ack["slug"] == in.Slug && ack["uid"] == in.UID && ack["gatewayId"] == in.To && ack["sourceGatewayId"] == in.From && ack["sourceEpoch"] == float64(in.Epoch) && ack["claimStartedAt"] == float64(in.ClaimStartedAt) && ack["targetPodUid"] == pod && ack["transferAttemptId"] == attempt && systemConfigCommit.MatchString(commit)
 }

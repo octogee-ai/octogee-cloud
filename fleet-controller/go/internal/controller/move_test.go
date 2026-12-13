@@ -35,11 +35,16 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 	raw, err := x509.MarshalPKCS8PrivateKey(key)
 	check(err)
 	priv := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: raw}))
-	for i, which := range []string{"wrong-job", "preflight", "interrupted", "reclaim", "restore", "ok"} {
+	for i, which := range []string{"wrong-job", "preflight", "interrupted", "reclaim", "restore", "ok", "builder", "stale-builder"} {
 		slug := "move-" + which
 		uid := "user-" + slug
 		from, to := "shared-a", "shared-b"
 		epoch := i
+		builder := strings.HasSuffix(which, "builder")
+		if builder {
+			to = "gw-" + slug
+			check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": to, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "isolated", "imageProfile": "isolated", "ownerUid": uid, "builderSlug": slug, "sizingTier": "s", "sizingProfile": "small", "builderAccess": map[string]any{"controlUiEnabled": true}, "allocation": map[string]any{"leaseId": "lease", "generation": 1, "claimedByUid": uid}}))
+		}
 		agent := "octogee-" + slug + "-coach"
 		check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: 1}))
 		check(db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: slug, Persona: map[string]any{"name": "Fixture"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
@@ -47,7 +52,12 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 		check(db.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"status": "complete"}, "gateway": map[string]any{"gatewayId": from, "gatewayAssignedAt": 100}}, nil))
 		check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: agent, GatewayID: &from, AssignmentEpoch: &epoch, StoreID: fmt.Sprintf("12345678-1234-1234-1234-%012d", i), Schema: fmt.Sprintf("agent_fixture_%d", i), RecordedAt: 100}))
 		var id string
-		if which == "ok" {
+		if builder {
+			id = "builder-activate-" + to + "-g1"
+			check(db.Users.SetActivationLease(ctx, uid, map[string]any{"leaseId": "lease", "generation": 1, "sourceGatewayId": from, "sourceAssignmentEpoch": epoch, "targetGatewayId": to, "activationOperationId": id, "status": "activating"}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
+			_, err := (adminapi.PlacementMove{UID: uid, Slug: slug, From: from, To: to, ID: id, Source: "builder-activation-lease"}).Enqueue(ctx, db, time.Now().UnixMilli(), false, true)
+			check(err)
+		} else if which == "ok" {
 			a, err := db.Gateways.GetAssignment(ctx, from, uid)
 			check(err)
 			id = testPlacementAdmission(t, db, *a, to)
@@ -76,6 +86,17 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 				rsp["certificatePem"] = "fixture"
 				rsp["port"] = 4321
 				action += "-" + body["mode"].(string)
+				if builder && action == "finish-rsync-import-final" {
+					if body["acknowledgeBuilderHandoff"] != true || body["preserveSource"] != true || body["loadStrategy"] != "expedited" {
+						t.Fatal("did not hold builder activation")
+					}
+					op := load()
+					pod := "dst"
+					if which == "stale-builder" {
+						pod = "old"
+					}
+					rsp["builderHandoff"] = map[string]any{"uid": uid, "slug": slug, "migrationId": "mig-" + id, "sourceGatewayId": from, "gatewayId": to, "sourceEpoch": epoch, "claimStartedAt": *op.StartedAt, "targetPodUid": pod, "systemConfigCommit": strings.Repeat("a", 40), "transferAttemptId": body["transferAttemptId"]}
+				}
 				if which == "reclaim" && action == "prepare-rsync-import-final" {
 					if sends[action] == 0 {
 						rsp["migrationId"] = "expired"
@@ -83,12 +104,17 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 						t.Fatal("reused prior attempt")
 					}
 				}
+			case "abort-rsync-import":
+				rsp["imported"] = false
 			case "verify":
 				rsp["ready"] = true
 			case "unmount":
 				rsp["unmounted"] = true
 				action += "-" + strings.Split(req.URL.Path, "/")[2]
 			case "resume":
+				if builder && (body["role"] != "target" || load().CutoverCommittedAt == nil) {
+					t.Fatal("builder resumed before commit")
+				}
 				rsp["resumed"] = true
 			case "flush":
 				rsp["ok"] = true
@@ -157,7 +183,13 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 		first := load()
 		err = sm.Run(ctx, first)
 		op := load()
-		if which != "ok" {
+		if which == "stale-builder" {
+			if err == nil || op.CutoverCommittedAt != nil || sends["resume"] != 0 || sends["finish-rsync-import-final"] != 1 {
+				t.Fatal("stale target not rejected", err, sends)
+			}
+			continue
+		}
+		if which != "ok" && !builder {
 			if err == nil || op.Status != "running" {
 				t.Fatalf("%s expected resumable interruption, got %v %+v", which, err, op)
 			}
@@ -188,6 +220,10 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			if op.Status != "failed" || op.RolledBack == nil || !*op.RolledBack || op.CutoverCommittedAt != nil || sends["resume"] != 1 || sends["unmount-"+to] != 1 || sends["prepare-rsync-import-final"] != 0 || which == "wrong-job" && sends["remove"] != 0 {
 				t.Fatalf("%s rollback failed: %v %+v", which, sends, op)
 			}
+		} else if builder {
+			if op.Status != "succeeded" || op.CutoverCommittedAt == nil || sends["verify"] != 0 || sends["resume"] != 1 || nestedMap(op.SchedulerHandoff, "builderAcknowledgment")["targetPodUid"] != "dst" || sends["unmount-"+from] != 1 {
+				t.Fatal("builder handoff failed", op.Status, sends)
+			}
 		} else if op.Status != "succeeded" || op.CutoverCommittedAt == nil || sends["verify"] != 1 || sends["unmount-"+from] != 1 || sends["resume"] != 0 || sends["prepare-rsync-import-final"] != attempts {
 			t.Fatalf("%s cutover failed: %v %+v", which, sends, op)
 		}
@@ -196,6 +232,9 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 		owner := to
 		if rollback {
 			owner = from
+		}
+		if builder && (u.Gateway.GatewayProfile != "isolated" || u.Gateway.ControlUIEnabled == nil || !*u.Gateway.ControlUIEnabled) {
+			t.Fatal("wrong builder mirror", u.Gateway)
 		}
 		if u.Fences.Migration != nil || u.Gateway.GatewayID != owner {
 			t.Fatal("wrong final authority")

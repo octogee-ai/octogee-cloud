@@ -51,7 +51,7 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 	if err != nil {
 		return state, err
 	}
-	if user == nil || user.Slug == nil || *user.Slug != req.Slug || user.Gateway == nil || user.OpenClaw.Status != "complete" || user.Fences.RestoreFence != nil || user.Fences.SourceTransferFence != nil || !sharedLeaseAvailable(user.ActivationLease) {
+	if user == nil || user.Slug == nil || *user.Slug != req.Slug || user.Gateway == nil || user.OpenClaw.Status != "complete" || user.Fences.RestoreFence != nil || user.Fences.SourceTransferFence != nil || user.Fences.ComputerRecovery != nil || user.Fences.RuntimeReset != nil || user.AccountLifecycle != nil && user.AccountLifecycle.Status != "active" {
 		return state, errScope
 	}
 	state.User = *user
@@ -68,7 +68,7 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 		if err != nil {
 			return state, err
 		}
-		if root == nil || root.GatewayClass != "shared" || root.OwnerUID != nil || root.BuilderSlug != nil || root.Allocation != nil || root.RuntimeRestartFence != nil || root.RetirementClaim != nil || root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || root.DesiredRelease < 1 || !sameShard(root.AgentStoreShardID, user.AgentStoreShardID) {
+		if root == nil || !moveGateway(*root, req) || root.RuntimeRestartFence != nil || root.RetirementClaim != nil || root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || root.DesiredRelease < 1 || !sameShard(root.AgentStoreShardID, user.AgentStoreShardID) {
 			return state, errScope
 		}
 		if id == req.From {
@@ -78,6 +78,9 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 			state.Target = *root
 			req.ToRelease = root.DesiredRelease
 		}
+	}
+	if state.Target.GatewayClass == "isolated" {
+		req.BuilderLease = state.Target.Allocation.LeaseID
 	}
 	if state.Source.DesiredStatus != "draining" && state.Source.DesiredStatus != "running" || state.Target.DesiredStatus != "running" {
 		return state, errScope
@@ -115,6 +118,9 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 		user.Fences.Migration = nil
 		a.State = "serving"
 	}
+	if !validMoveOwner(req, state.Target, *user, *op) {
+		return state, errScope
+	}
 	projects, err := tx.Workspaces.ListProjects(ctx, req.Slug)
 	if err != nil {
 		return state, err
@@ -124,7 +130,7 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 		return state, err
 	}
 	auth := SourceAuthority{Root: owner, Assignments: []platformstate.GatewayAssignment{a}, Users: map[string]platformstate.PlatformUserRecord{req.UID: *user}, Projects: map[string][]platformstate.WorkspaceProject{req.UID: projects}, Stores: map[string][]platformstate.AgentStoreRecord{req.UID: stores}}
-	anchors, err := auth.Anchors()
+	anchors, err := auth.assignmentAnchors()
 	if err != nil {
 		return state, err
 	}
@@ -170,6 +176,9 @@ func checkTargetCapacity(ctx context.Context, tx *platformstate.Store, in Handof
 	if err != nil {
 		return err
 	}
+	if in.BuilderLease != "" {
+		limit = 1
+	}
 	if len(rows) >= limit || slices.ContainsFunc(rows, func(a platformstate.GatewayAssignment) bool {
 		return a.Slug == in.Slug || a.UID == in.UID || a.State != "serving"
 	}) {
@@ -196,4 +205,31 @@ func JobIDs(in HandoffRequest, records []any) ([]string, error) {
 		ids = append(ids, id)
 	}
 	return ids, nil
+}
+
+func moveGateway(r platformstate.GatewayRoot, in HandoffRequest) bool {
+	switch r.GatewayClass {
+	case "shared":
+		return r.OwnerUID == nil && r.BuilderSlug == nil && r.Allocation == nil
+	case "isolated":
+		a := r.Allocation
+		return r.GatewayID == in.To && r.OwnerUID != nil && *r.OwnerUID == in.UID && r.BuilderSlug != nil && *r.BuilderSlug == in.Slug && a != nil && a.Kind == "disposable-builder" && a.Generation > 0 && a.ClaimedByUID == in.UID && a.LeaseID != "" && a.EphemeralHomeGiB == nil
+	}
+	return false
+}
+func validMoveOwner(in HandoffRequest, target platformstate.GatewayRoot, u platformstate.PlatformUserRecord, op platformstate.OperationRecord) bool {
+	l := u.ActivationLease
+	if in.BuilderLease == "" {
+		return target.GatewayClass == "shared" && sharedLeaseAvailable(l)
+	}
+	a := target.Allocation
+	if target.GatewayClass != "isolated" || a == nil || a.LeaseID != in.BuilderLease || !u.Admitted || u.Fences.PendingNativeSchedulerRetirement != nil {
+		return false
+	}
+	if op.Input["source"] == "operator-isolated-gateway" {
+		return u.OpenClaw.ManagedBy == "operator" && sharedLeaseAvailable(l)
+	}
+	return op.Input["source"] == "builder-activation-lease" && u.OpenClaw.ManagedBy != "operator" &&
+		op.ID == fmt.Sprintf("builder-activate-%s-g%d", in.To, a.Generation) && l["leaseId"] == in.BuilderLease && l["generation"] == float64(a.Generation) &&
+		(l["status"] == "activating" || l["status"] == "provisioning") && (l["activationOperationId"] == nil || l["activationOperationId"] == op.ID) && l["sourceGatewayId"] == in.From && l["sourceAssignmentEpoch"] == float64(in.Epoch) && l["targetGatewayId"] == in.To
 }

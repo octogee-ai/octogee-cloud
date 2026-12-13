@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 	"net"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -65,7 +67,7 @@ func (d *deploymentReconciler) moveBuild(ctx context.Context, root platformstate
 	if err != nil {
 		return "", err
 	}
-	if rel == nil || rt == nil || rt.Release != root.DesiredRelease || value(rt.Runtime) == "gce-vm" || rel.PayloadHash != helm.CanonicalFingerprint(rel.Payload) {
+	if rel == nil || rt == nil || rt.Release != root.DesiredRelease || root.GatewayClass == "shared" && value(rt.Runtime) == "gce-vm" || rel.PayloadHash != helm.CanonicalFingerprint(rel.Payload) {
 		return "", errors.New("shared release changed")
 	}
 	build, _ := rt.OpenClawHealthyBuild.(string)
@@ -73,7 +75,11 @@ func (d *deploymentReconciler) moveBuild(ctx context.Context, root platformstate
 		return surge.ImmutableImage(textField(m, "imageRepository") + ":" + textField(m, "imageTag"))
 	}
 	edge, _ := rel.Payload["gatewayEdgeImage"].(map[string]any)
-	if !healthyBuildRE.MatchString(build) || rel.Payload["openclawSourceSha"] != build || image(rel.Payload) == "" || image(edge) == "" || image(rel.Payload) != surge.ImmutableImage(pod.ObservedGatewayImage) || image(edge) != surge.ImmutableImage(pod.ObservedEdgeImage) {
+	gateway := rel.Payload
+	if root.GatewayClass == "isolated" {
+		gateway = isolatedReleaseImage(rel.Payload)
+	}
+	if !healthyBuildRE.MatchString(build) || rel.Payload["openclawSourceSha"] != build || image(gateway) == "" || image(edge) == "" || image(gateway) != surge.ImmutableImage(pod.ObservedGatewayImage) || image(edge) != surge.ImmutableImage(pod.ObservedEdgeImage) {
 		return "", errors.New("installed shared release not verified")
 	}
 	return build, nil
@@ -113,7 +119,13 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 	if err != nil {
 		return err
 	}
-	dst, err := d.movePod(ctx, to)
+	var dst surge.SurgePod
+	building := initial.Request.BuilderLease != ""
+	if building {
+		dst, err = d.isolatedMovePod(ctx, initial.Target, true)
+	} else {
+		dst, err = d.movePod(ctx, to)
+	}
 	if err != nil {
 		return err
 	}
@@ -121,6 +133,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 		return errors.New("shared endpoints overlap")
 	}
 	measured := false
+	lastVMRevision := ""
 	check := func(ctx context.Context, s migration.MoveState) error {
 		var family string
 		different := surge.ImmutableImage(src.ObservedGatewayImage) != surge.ImmutableImage(dst.ObservedGatewayImage)
@@ -129,7 +142,16 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 			root platformstate.GatewayRoot
 			pod  surge.SurgePod
 		}{{s.Source, src}, {s.Target, dst}} {
-			if _, err := d.freshPods(ctx, pair.root.GatewayID, []surge.SurgePod{pair.pod}); err != nil {
+			if pair.root.GatewayClass == "isolated" {
+				active, e := d.isolatedMovePod(ctx, pair.root, lastVMRevision != s.Operation.Revision)
+				if e != nil {
+					return e
+				}
+				if !reflect.DeepEqual(active, pair.pod) {
+					return errors.New("isolated migration endpoint changed")
+				}
+				lastVMRevision = s.Operation.Revision
+			} else if _, err := d.freshPods(ctx, pair.root.GatewayID, []surge.SurgePod{pair.pod}); err != nil {
 				return err
 			}
 			build, err := d.moveBuild(ctx, pair.root, pair.pod)
@@ -168,7 +190,19 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 			}
 
 		}
-		if different && !measured {
+		if building && !measured {
+			shared, err := d.store.Gateways.GetRelease(ctx, from, s.Source.DesiredRelease)
+			if err != nil {
+				return err
+			}
+			isolated, err := d.store.Gateways.GetRelease(ctx, to, s.Target.DesiredRelease)
+			if err != nil {
+				return err
+			}
+			if shared == nil || isolated == nil || !adminapi.SameGuestImages(shared.Payload, isolated.Payload) {
+				return errors.New("isolated release differs from shared guest family")
+			}
+		} else if different && !measured {
 			if err := d.measureSharedPair(ctx, s, src, dst); err != nil {
 				return err
 			}
@@ -241,4 +275,60 @@ func (d *deploymentReconciler) recoverTransfer(ctx context.Context, task platfor
 		return errors.New("transfer attempt fencing unavailable")
 	}
 	return nil
+}
+
+func isolatedReleaseImage(payload map[string]any) map[string]any {
+	profiles := nestedMap(payload, "profileImages")
+	if img := nestedMap(profiles, "isolated"); img != nil {
+		return img
+	}
+	return nestedMap(profiles, "builder")
+}
+
+func (d *deploymentReconciler) isolatedMovePod(ctx context.Context, root platformstate.GatewayRoot, provider bool) (surge.SurgePod, error) {
+	var empty surge.SurgePod
+	id := root.GatewayID
+	rt, err := d.store.FleetRegistry.Get(ctx, id)
+	if err != nil {
+		return empty, err
+	}
+	if rt == nil {
+		return empty, errors.New("isolated migration target not deployed")
+	}
+	if value(rt.Runtime) != "gce-vm" {
+		return d.movePod(ctx, id)
+	}
+	invalid := errors.New("isolated migration guest not current")
+	rel, err := d.store.Gateways.GetRelease(ctx, id, root.DesiredRelease)
+	if err != nil {
+		return empty, err
+	}
+	bundle, _, err := d.store.Gateways.GetVMRuntime(ctx, id)
+	if err != nil {
+		return empty, err
+	}
+	ip, instance := textField(rt.VM, "internalIp"), textField(rt.VM, "instanceId")
+	if rel == nil || !guestID.MatchString(instance) || !net.ParseIP(ip).IsPrivate() || rt.Release != root.DesiredRelease || rt.VMBootRecovery != nil || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != value(root.OwnerUID) || rt.VMInstance["builderSlug"] != value(root.BuilderSlug) || number(rt.VMInstance["replicas"]) != 1 || !guestReady(root, rt, rel, bundle, d.now().UnixMilli()) {
+		return empty, invalid
+	}
+	if provider {
+		vm, err := operateVM(ctx, d.vm, root, *rt, "observe", nil)
+		if err != nil {
+			return empty, err
+		}
+		if !eligibleVM(root, rt, vm) {
+			return empty, invalid
+		}
+		bridge, err := d.bridgeIP(ctx)
+		if err != nil {
+			return empty, err
+		}
+		if err := verifyPinnedBundle(root, bundle, rel, bridge); err != nil {
+			return empty, err
+		}
+	}
+	name := "octogee-gateway-" + id + "-vm-" + instance
+	gateway, edge := adminapi.GuestImageRefs(rel.Payload)
+	image := isolatedReleaseImage(rel.Payload)
+	return surge.SurgePod{UID: name, Name: name, PodIP: ip, Ready: true, GatewayContainerRunning: true, Image: textField(image, "imageRepository") + ":" + textField(image, "imageTag"), ObservedGatewayImage: gateway, ObservedEdgeImage: edge, GatewayContainerID: name + "/gateway", EdgeContainerID: name + "/gateway-edge"}, nil
 }

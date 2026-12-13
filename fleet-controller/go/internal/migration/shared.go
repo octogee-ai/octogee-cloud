@@ -41,6 +41,10 @@ func (a SourceAuthority) Anchors() ([]SourceAnchor, error) {
 	if r.GatewayID == "" || r.GatewayClass != "shared" || r.OwnerUID != nil || r.BuilderSlug != nil || r.Allocation != nil || r.RetirementClaim != nil || r.DesiredStatus != "running" && r.DesiredStatus != "draining" || r.LiveRelease == nil || *r.LiveRelease < 1 || *r.LiveRelease != r.DesiredRelease || len(a.Assignments) == 0 {
 		return nil, errors.New("shared source unavailable")
 	}
+	return a.assignmentAnchors()
+}
+func (a SourceAuthority) assignmentAnchors() ([]SourceAnchor, error) {
+	r := a.Root
 	seenAgent, seenSchema, seenStore := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	var out []SourceAnchor
 	for _, row := range a.Assignments {
@@ -261,6 +265,7 @@ func (b SharedBuild) verified() bool {
 }
 
 type HandoffRequest struct {
+	BuilderLease                                  string `json:"builderLease,omitempty"`
 	ClaimStartedAt                                int64
 	FromRelease, ToRelease                        int
 	UID, Slug, OperationID, MigrationID, From, To string

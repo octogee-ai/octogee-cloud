@@ -142,7 +142,7 @@ func selectOperations(ops []platformstate.OperationRecord, now int64) []platform
 				continue
 			}
 		case "migrate-user":
-			if !strings.HasPrefix(textField(op.Input, "fromGatewayId"), "shared-") || !strings.HasPrefix(textField(op.Input, "toGatewayId"), "shared-") || op.Status == "running" && op.Output["sharedMoveVersion"] != "1" {
+			if !strings.HasPrefix(textField(op.Input, "fromGatewayId"), "shared-") || !strings.HasPrefix(textField(op.Input, "toGatewayId"), "shared-") && op.Input["source"] != "operator-isolated-gateway" && op.Input["source"] != "builder-activation-lease" || op.Status == "running" && op.Output["sharedMoveVersion"] != "1" {
 				continue
 			}
 		case "gateway-vm":
@@ -195,6 +195,15 @@ func (d *deploymentReconciler) advanceOperation(ctx context.Context, op platform
 		return d.prewarmGuest(ctx, op)
 	}
 	if op.Kind == "migrate-user" {
+		if op.Status == "pending" && (op.Input["source"] == "operator-isolated-gateway" || op.Input["source"] == "builder-activation-lease") {
+			root, err := d.store.Gateways.GetRoot(ctx, textField(op.Input, "toGatewayId"))
+			if err != nil {
+				return err
+			}
+			if root != nil && root.GatewayClass == "isolated" && root.DesiredStatus == "running" && root.RetirementClaim == nil && (root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease) {
+				return nil
+			}
+		}
 		return d.sharedMove(ctx, op)
 	}
 	id := textField(op.Input, "gatewayId")

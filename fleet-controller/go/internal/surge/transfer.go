@@ -114,8 +114,30 @@ func (c *SurgeRuntimeClient) transferMode(ctx context.Context, in SurgeUserTrans
 			return abort(err)
 		}
 	}
-	if err := call(in.TargetPod, "finish-rsync-import", finish, &importReceipt{}); err != nil {
-		return abort(err)
+	builder := transfer != nil && transfer.PreserveSource && (mode == "pre" || mode == "final")
+	if builder {
+		finish["loadStrategy"] = "expedited"
+		finish["preserveSource"] = true
+		if mode == "final" {
+			finish["acknowledgeBuilderHandoff"] = true
+		}
+	}
+	var receipt importReceipt
+	if err := call(in.TargetPod, "finish-rsync-import", finish, &receipt); err != nil {
+		if !builder || mode != "final" {
+			return abort(err)
+		}
+		finish["readBuilderHandoffOnly"] = true
+		receipt = importReceipt{}
+		if retry := call(in.TargetPod, "finish-rsync-import", finish, &receipt); retry != nil {
+			return errors.Join(err, retry)
+		}
+	}
+	if builder && mode == "final" {
+		if receipt.VerificationPending != "" || transfer.BuilderAck == nil {
+			return errors.New("builder activation unverified")
+		}
+		return transfer.BuilderAck(receipt.BuilderHandoff)
 	}
 	return nil
 }

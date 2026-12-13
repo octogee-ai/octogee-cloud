@@ -4,7 +4,7 @@ if (process.env.POD_UID !== process.argv[1] || process.env.GATEWAY_CLASS !== "sh
 const launcher = "/usr/local/bin/openclaw";
 const expectedArgs = [launcher, "gateway", "run", "--bind", "lan", "--port", "18789"];
 const candidates = [];
-for (const pid of fs.readdirSync("/proc").filter(value => /^[1-9][0-9]*$/.test(value))) {
+for (const pid of fs.readdirSync("/proc").filter(value => /^[1-9]\d*$/.test(value))) {
   const proc = "/proc/" + pid;
   try {
     const args = fs.readFileSync(proc + "/cmdline", "utf8").split("\0").filter(Boolean);

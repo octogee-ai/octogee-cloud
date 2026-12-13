@@ -25,7 +25,7 @@ func PlanSharedCutover(in HandoffRequest, s CutoverState, now int64) (platformst
 		return empty, nil, errors.New("migration claim changed")
 	}
 	for _, r := range []platformstate.GatewayRoot{s.Source, s.Target} {
-		if r.GatewayClass != "shared" || r.Allocation != nil || r.RetirementClaim != nil || r.RuntimeRestartFence != nil || r.LiveRelease == nil || *r.LiveRelease != r.DesiredRelease || r.DesiredRelease < 1 || !reflect.DeepEqual(r.AgentStoreShardID, u.AgentStoreShardID) {
+		if !moveGateway(r, in) || r.RetirementClaim != nil || r.RuntimeRestartFence != nil || r.LiveRelease == nil || *r.LiveRelease != r.DesiredRelease || r.DesiredRelease < 1 || !reflect.DeepEqual(r.AgentStoreShardID, u.AgentStoreShardID) {
 			return empty, nil, errors.New("shared release or shard changed")
 		}
 	}
@@ -35,7 +35,7 @@ func PlanSharedCutover(in HandoffRequest, s CutoverState, now int64) (platformst
 	if a.State != "quiescing" || a.UID != in.UID || a.Slug != in.Slug || a.Epoch != in.Epoch || a.GatewayID != in.From || a.UpdatedByOperationID == nil || *a.UpdatedByOperationID != in.OperationID || s.TargetAssignment != nil {
 		return empty, nil, errors.New("assignment custody changed")
 	}
-	if u.UID != in.UID || u.Slug == nil || *u.Slug != in.Slug || u.Gateway == nil || u.Gateway.GatewayID != in.From || u.OpenClaw.Status != "complete" || u.Fences.SourceTransferFence != nil || u.Fences.RestoreFence != nil || u.Fences.Migration["operationId"] != op.ID || u.Fences.Migration["state"] != "moving" || !sharedLeaseAvailable(u.ActivationLease) {
+	if u.UID != in.UID || u.Slug == nil || *u.Slug != in.Slug || u.Gateway == nil || u.Gateway.GatewayID != in.From || u.OpenClaw.Status != "complete" || u.Fences.SourceTransferFence != nil || u.Fences.RestoreFence != nil || u.Fences.Migration["operationId"] != op.ID || u.Fences.Migration["state"] != "moving" || !validMoveOwner(in, s.Target, u, op) {
 		return empty, nil, errors.New("user migration ownership changed")
 	}
 	tr := s.Transfer
@@ -132,6 +132,13 @@ func commitSharedCutover(ctx context.Context, db *platformstate.Store, in Handof
 			if err != nil {
 				return err
 			}
+			if in.BuilderLease != "" && mode == "final" {
+				ack, _ := op.SchedulerHandoff["builderAcknowledgment"].(map[string]any)
+				pod, _ := op.Output["targetPodUid"].(string)
+				if task == nil || !validBuilderAck(ack, in, pod, task.AttemptID) {
+					return errors.New("builder handoff acknowledgment missing")
+				}
+			}
 			if !completedTask(task, in, mode) {
 				return errors.New("missing completed transfer proof")
 			}
@@ -141,6 +148,13 @@ func commitSharedCutover(ctx context.Context, db *platformstate.Store, in Handof
 			return err
 		}
 		mirror := map[string]any{"gatewayId": in.To, "gatewayAssignedAt": now, "gatewayProfile": "standard", "controlUiEnabled": false}
+		if in.BuilderLease != "" {
+			mirror["gatewayProfile"] = "isolated"
+			mirror["controlUiEnabled"] = state.Target.BuilderAccess["controlUiEnabled"] == true
+			if err := checkTargetCapacity(ctx, tx, in); err != nil {
+				return err
+			}
+		}
 		if err := tx.Users.Patch(ctx, in.UID, map[string]any{"gateway": mirror}, &platformstate.UserFence{Revision: user.Revision, HasGatewayID: true, GatewayID: &in.From}); err != nil {
 			return err
 		}

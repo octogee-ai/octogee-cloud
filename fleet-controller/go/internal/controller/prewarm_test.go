@@ -193,4 +193,21 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	if strings.Join(guest.events, ",") != "resume,publish,suspend,resume" || identity["leaseId"] != "wake" || number(identity["generation"]) != 4 {
 		t.Fatal("wrong retained generation", identity, guest.events)
 	}
+
+	now = 500
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": now}, "vmImages": map[string]any{"instanceId": "123", "observedAt": now, "containers": []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}}}, nil))
+	pod, err := d.isolatedMovePod(ctx, *root, true)
+	check(err)
+	if pod.UID != "octogee-gateway-gw-alice-vm-123" || pod.PodIP != guest.state.InternalIP || !pod.Ready {
+		t.Fatal("invalid guest transfer endpoint", pod)
+	}
+	build, err := d.moveBuild(ctx, *root, pod)
+	check(err)
+	if build != payload["openclawSourceSha"] {
+		t.Fatal("builder build missing")
+	}
+	guest.state.ID = "124"
+	if _, err := d.isolatedMovePod(ctx, *root, true); err == nil {
+		t.Fatal("accepted replaced VM")
+	}
 }
