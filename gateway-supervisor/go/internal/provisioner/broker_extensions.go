@@ -60,6 +60,12 @@ type BrokerProjectAgent struct {
 }
 
 type RestoreAuthority struct {
+	FromGatewayID              string `json:"fromGatewayId"`
+	OperationID                string `json:"operationId"`
+	AttemptID                  string `json:"attemptId"`
+	ClaimStartedAt             int64  `json:"claimStartedAt"`
+	DispatchedAt               int64  `json:"dispatchedAt"`
+	DispatchClaimStartedAt     int64  `json:"dispatchClaimStartedAt"`
 	UID                        string `json:"uid"`
 	Slug                       string `json:"slug"`
 	GatewayID                  string `json:"gatewayId"`

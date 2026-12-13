@@ -45,6 +45,7 @@ var (
 )
 
 type MigrationHTTPState struct {
+	freshMu          sync.Mutex
 	mu               sync.Mutex
 	PublicKey        string
 	GatewayID        string
@@ -959,6 +960,20 @@ func (m *MigrationHTTPState) HandleRestore(w http.ResponseWriter, r *http.Reques
 	rawSnap, okSnap := env.Parsed["snapshot"].(map[string]any)
 	if !okSnap || rawSnap == nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "snapshot mismatch"})
+		return
+	}
+	if _, present := env.Parsed["freshRuntimeStores"]; present {
+		d, err := parseFreshDispatch(env, rawSnap, m.GatewayID)
+		if err != nil || r.URL.Path != "/resume-restore/"+m.GatewayID {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_fresh_runtime_store_restore"})
+			return
+		}
+		result, err := m.restoreFresh(r.Context(), d)
+		if err != nil {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "fresh target restore not confirmed"})
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
 		return
 	}
 	snap, err := decodeBrokerUserSnapshot(rawSnap)
