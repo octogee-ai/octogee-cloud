@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/convergence"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/heartbeat"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
@@ -52,6 +53,7 @@ func sameHeartbeat(stored, next map[string]any, now int64) bool {
 }
 
 type deploymentReconciler struct {
+	vm                        compute.VmClient
 	runner                    helm.Runner
 	namespace, chart, chartFP string
 	env                       map[string]string
@@ -259,7 +261,10 @@ func (d *deploymentReconciler) reconcile(ctx context.Context, root platformstate
 		return err
 	}
 	if (rt != nil && value(rt.Runtime) == "gce-vm") || root.GatewayClass == "isolated" && d.env["GATEWAY_VM_SPEC_JSON"] != "" {
-		return errors.New("VM release requires the VM lifecycle worker")
+		if _, exists := current[id]; exists || len(d.cache.ListGatewayPods(id)) > 0 {
+			return errors.New("conflicting Kubernetes and VM runtimes")
+		}
+		return d.observeVM(ctx, root, rt)
 	}
 	rel, err := d.store.Gateways.GetRelease(ctx, id, root.DesiredRelease)
 	if err != nil {

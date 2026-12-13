@@ -1,0 +1,260 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+)
+
+type operationResult struct {
+	done    bool
+	failure string
+	output  map[string]any
+}
+
+func failed(msg string) operationResult { return operationResult{done: true, failure: msg} }
+func number(v any) int64 {
+	switch n := v.(type) {
+	case float64:
+		if n == float64(int64(n)) {
+			return int64(n)
+		}
+	case int:
+		return int64(n)
+	case int64:
+		return n
+	}
+	return 0
+}
+func evaluateRelease(op platformstate.OperationRecord, root *platformstate.GatewayRoot, rel *platformstate.GatewayRelease, rt *platformstate.FleetRegistryRecord, now int64) operationResult {
+	id := textField(op.Input, "gatewayId")
+	target := int(number(op.Input["targetRelease"]))
+	if op.Kind == "add-gateway" {
+		target = 1
+	}
+	if id == "" || target < 1 || root == nil || root.GatewayID != id || root.DesiredStatus == "retired" || root.RetirementClaim != nil || root.DesiredRelease != target {
+		return failed("release superseded or gateway no longer active")
+	}
+	if rel == nil || rel.Release != target || rel.GatewayID != id || rel.PayloadHash != helm.CanonicalFingerprint(rel.Payload) {
+		return failed("missing or invalid gateway release")
+	}
+	image := rel.Payload
+	if root.GatewayClass == "isolated" {
+		profiles, _ := rel.Payload["profileImages"].(map[string]any)
+		image, _ = profiles["isolated"].(map[string]any)
+		if image == nil {
+			image, _ = profiles["builder"].(map[string]any)
+		}
+	}
+	tag := textField(image, "imageTag")
+	repo := textField(image, "imageRepository")
+	if tag == "" || repo == "" {
+		return failed("gateway image unavailable")
+	}
+	if requested := textField(op.Input, "imageTag"); requested != "" && requested != tag && requested != textField(rel.Payload, "imageTag") {
+		return failed("release does not match requested image tag")
+	}
+	if requested := textField(op.Input, "imageRepository"); requested != "" && requested != repo && requested != textField(rel.Payload, "imageRepository") {
+		return failed("release does not match requested image repository")
+	}
+	if op.StartedAt != nil && now-*op.StartedAt >= 2700000 {
+		return failed(fmt.Sprintf("roll of %s to %s did not converge within 2700000ms", id, tag))
+	}
+	waiting := operationResult{}
+	if root.RuntimeRestartFence != nil || root.LiveRelease == nil || *root.LiveRelease != target || rt == nil || rt.Release != target || rt.GatewayID != id {
+		return waiting
+	}
+	if value(rt.Runtime) == "gce-vm" {
+		if !adminapi.GuestInstalled(*root, rt, rel.Payload, now) {
+			return waiting
+		}
+	} else {
+		if rt.Helm["imageTag"] != tag || rt.Helm["imageRepository"] != repo {
+			return waiting
+		}
+		if root.DesiredStatus != "paused" {
+			at := number(rt.Heartbeat["lastHeartbeatAt"])
+			version := textField(rt.Heartbeat, "version")
+			ref, _, _ := strings.Cut(tag, "@")
+			if rt.Lifecycle != "serving" || rt.Heartbeat["status"] != "ready" || version != tag && version != ref || at <= 0 || at > now || now-at > 180000 {
+				return waiting
+			}
+		}
+	}
+	return operationResult{done: true, output: map[string]any{"gatewayId": id, "release": target, "imageTag": tag}}
+}
+
+func resources(op platformstate.OperationRecord) []string {
+	var keys []string
+	for _, name := range []string{"gatewayId", "fromGatewayId", "toGatewayId"} {
+		if v := textField(op.Input, name); v != "" {
+			keys = append(keys, "g:"+v)
+		}
+	}
+	if op.GatewayID != nil {
+		keys = append(keys, "g:"+*op.GatewayID)
+	}
+	for _, name := range []string{"uid", "ownerUid"} {
+		if v := textField(op.Input, name); v != "" {
+			keys = append(keys, "u:"+v)
+		}
+	}
+	return keys
+}
+func selectOperations(ops []platformstate.OperationRecord, now int64) []platformstate.OperationRecord {
+	sort.Slice(ops, func(i, j int) bool {
+		a, b := ops[i], ops[j]
+		if a.Status != b.Status {
+			return a.Status == "running"
+		}
+		if a.CreatedAt != b.CreatedAt {
+			return a.CreatedAt < b.CreatedAt
+		}
+		return a.ID < b.ID
+	})
+	busy := map[string]bool{}
+	var selected []platformstate.OperationRecord
+	for _, op := range ops {
+		keys := resources(op)
+		blocked := false
+		for _, k := range keys {
+			blocked = blocked || busy[k]
+		}
+		if op.Status == "running" {
+			for _, k := range keys {
+				busy[k] = true
+			}
+		}
+		if blocked || op.CancellationRequestedAt != nil || op.NextAttemptAt != nil && *op.NextAttemptAt > now || op.Status != "running" && op.Status != "pending" {
+			continue
+		}
+		switch op.Kind {
+		case "add-gateway", "rollout":
+		case "gateway-vm":
+			if op.Input["action"] != "start" && op.Input["action"] != "stop" {
+				continue
+			}
+		default:
+			continue
+		}
+		if textField(op.Input, "gatewayId") == "" {
+			continue
+		}
+		for _, k := range keys {
+			busy[k] = true
+		}
+		selected = append(selected, op)
+	}
+	return selected
+}
+func opFence(op platformstate.OperationRecord) *platformstate.OperationFence {
+	return &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{op.Status}, HasStartedAt: true, StartedAt: op.StartedAt}
+}
+func (d *deploymentReconciler) operationTick(ctx context.Context) error {
+	ops, err := d.store.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, op := range selectOperations(ops, d.now().UnixMilli()) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := d.advanceOperation(ctx, op); err != nil {
+			errs = append(errs, fmt.Errorf("operation %s: %w", op.ID, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+func (d *deploymentReconciler) advanceOperation(ctx context.Context, op platformstate.OperationRecord) error {
+	id := textField(op.Input, "gatewayId")
+	if op.GatewayID != nil && *op.GatewayID != id {
+		return errors.New("conflicting operation gateway IDs")
+	}
+	if op.Status == "pending" {
+		now := d.now().UnixMilli()
+		fields := map[string]any{"status": "running", "startedAt": now, "lastProgressAt": now, "nextAttemptAt": platformstate.Clear, "waitingOn": platformstate.Clear}
+		if op.FirstStartedAt == nil {
+			fields["firstStartedAt"] = now
+		}
+		if err := d.store.Journal.PatchOperation(ctx, op.ID, fields, opFence(op)); err != nil {
+			return err
+		}
+		claimed, err := d.store.Journal.GetOperation(ctx, op.ID)
+		if err != nil {
+			return err
+		}
+		if claimed == nil || claimed.Status != "running" || claimed.StartedAt == nil || *claimed.StartedAt != now || claimed.CancellationRequestedAt != nil {
+			return errors.New("operation claim lost")
+		}
+		op = *claimed
+	}
+	if op.StartedAt == nil {
+		return errors.New("running operation has no start time")
+	}
+	step := "release-roll"
+	if op.Kind == "add-gateway" {
+		step = "gateway-heartbeat"
+	}
+	var vmResult operationResult
+	if op.Kind == "gateway-vm" {
+		step = "vm-" + textField(op.Input, "action")
+		vmResult = d.handleVMOperation(ctx, op)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "controller.operation-progress"}, func(tx *platformstate.Store) error {
+		current, err := tx.Journal.GetOperation(ctx, op.ID)
+		if err != nil {
+			return err
+		}
+		if current == nil || current.Revision != op.Revision || current.Status != "running" || current.CancellationRequestedAt != nil {
+			return errors.New("operation claim changed")
+		}
+		now := d.now().UnixMilli()
+		result := vmResult
+		if op.Kind != "gateway-vm" {
+			root, err := tx.Gateways.GetRoot(ctx, id)
+			if err != nil {
+				return err
+			}
+			var rel *platformstate.GatewayRelease
+			if root != nil {
+				rel, err = tx.Gateways.GetRelease(ctx, id, root.DesiredRelease)
+				if err != nil {
+					return err
+				}
+			}
+			rt, err := tx.FleetRegistry.Get(ctx, id)
+			if err != nil {
+				return err
+			}
+			result = evaluateRelease(op, root, rel, rt, now)
+		}
+		if !result.done {
+			if op.LastProgressAt != nil && now-*op.LastProgressAt < time.Minute.Milliseconds() {
+				return nil
+			}
+			return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"lastProgressAt": now, "waitingOn": "gateway-convergence"}, opFence(op))
+		}
+		s := map[string]any{"name": step, "status": "done", "startedAt": *op.StartedAt, "completedAt": now}
+		change := map[string]any{"status": "succeeded", "completedAt": now, "lastProgressAt": now, "waitingOn": platformstate.Clear, "steps": append(op.Steps, s)}
+		if result.failure != "" {
+			s["status"] = "failed"
+			s["error"] = result.failure
+			change["status"] = "failed"
+			change["error"] = result.failure
+		} else {
+			change["output"] = result.output
+		}
+		return tx.Journal.PatchOperation(ctx, op.ID, change, opFence(op))
+	})
+}

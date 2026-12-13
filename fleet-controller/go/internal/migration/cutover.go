@@ -113,7 +113,7 @@ func CommitSharedCutover(ctx context.Context, db *platformstate.Store, in Handof
 		if err != nil {
 			return err
 		}
-		mirror := map[string]any{"gatewayId": in.To, "gatewayAssignedAt": now, "gatewayProfile": "shared", "controlUiEnabled": false}
+		mirror := map[string]any{"gatewayId": in.To, "gatewayAssignedAt": now, "gatewayProfile": "standard", "controlUiEnabled": false}
 		if err := tx.Users.Patch(ctx, in.UID, map[string]any{"gateway": mirror}, &platformstate.UserFence{Revision: user.Revision, HasGatewayID: true, GatewayID: &in.From}); err != nil {
 			return err
 		}

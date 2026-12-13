@@ -20,6 +20,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/core/go/usageledger"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/convergence"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/heartbeat"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
@@ -377,6 +378,9 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		Now:       nowFn,
 	})
 	deployments := &deploymentReconciler{runner: helmRunner, cache: informerCache, store: store, env: env, namespace: namespace, chart: chartPath, chartFP: chartFP, now: nowFn}
+	if project := env["GATEWAY_COMPUTE_PROJECT_ID"]; project != "" {
+		deployments.vm = compute.NewGCEVmClient(compute.NewComputeHTTPClient(project, &compute.MetadataTokenProvider{}, nil))
+	}
 	deployments.beforeWrite = deployments.checkWrite
 	deployments.record = deployments.recordDeployment
 
@@ -417,6 +421,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		})
 
 		runner := loops.NewBackgroundLoopRunner(logger)
+		_ = runner.Register(loops.BackgroundLoopSpec{Name: "journal-operations", Interval: 5 * time.Second, Tick: deployments.operationTick})
 		_ = runner.Register(loops.BackgroundLoopSpec{
 			Name:     "heartbeat-poller",
 			Interval: parsePositiveDurationMs(env, "HEARTBEAT_POLL_MS", defaultHeartbeatPollInterval),
@@ -662,6 +667,9 @@ func buildHeartbeatPoller(store *platformstate.Store, env map[string]string, log
 		},
 		WriteHeartbeat: func(ctx context.Context, id string, rec heartbeat.GatewayHeartbeatRecord) error {
 			report := heartbeatReport(id, namespace, rec)
+			if runtime := records[id]; value(runtime.Runtime) == "gce-vm" {
+				report["internalUrl"] = fleetURL(runtime, namespace, "18789")
+			}
 			if sameHeartbeat(records[id].Heartbeat, report, nowFn().UnixMilli()) {
 				return nil
 			}

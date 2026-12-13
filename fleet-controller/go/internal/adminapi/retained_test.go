@@ -53,7 +53,7 @@ func TestRetainedGuestRequiresCurrentBootAndBothImageDigests(t *testing.T) {
 	gateway, edge := container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")
 	root := platformstate.GatewayRoot{GatewayID: "g", GatewayClass: "isolated", DesiredStatus: "paused", LiveRelease: &rel, DesiredRelease: rel}
 	rt := &platformstate.FleetRegistryRecord{Release: rel, Runtime: &kind, VM: map[string]any{"status": "SUSPENDED", "instanceId": "v", "startedAt": 11}, VMImages: map[string]any{"instanceId": "v", "observedAt": 12, "containers": []any{gateway, edge}}}
-	valid := func() bool { return guestInstalled(root, rt, payload, 100) }
+	valid := func() bool { return GuestInstalled(root, rt, payload, 100) }
 	if !valid() {
 		t.Fatal("retained guest not installed")
 	}

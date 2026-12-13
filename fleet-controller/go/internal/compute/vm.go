@@ -31,6 +31,7 @@ type VmDescription struct {
 	Labels              map[string]string `json:"labels,omitempty"`
 	Metadata            map[string]string `json:"metadata,omitempty"`
 	MetadataFingerprint string            `json:"metadataFingerprint,omitempty"`
+	LastStartTimestamp  string            `json:"lastStartTimestamp,omitempty"`
 	CreationTimestamp   string            `json:"creationTimestamp,omitempty"`
 	SelfLink            string            `json:"selfLink,omitempty"`
 }
@@ -90,15 +91,16 @@ func NewGCEVmClient(httpClient *ComputeHTTPClient) *GCEVmClient {
 }
 
 type rawGCEInstance struct {
-	ID                string            `json:"id"`
-	Name              string            `json:"name"`
-	Zone              string            `json:"zone"`
-	Status            string            `json:"status"`
-	MachineType       string            `json:"machineType"`
-	CreationTimestamp string            `json:"creationTimestamp"`
-	SelfLink          string            `json:"selfLink"`
-	Labels            map[string]string `json:"labels"`
-	Scheduling        *struct {
+	ID                 string            `json:"id"`
+	Name               string            `json:"name"`
+	Zone               string            `json:"zone"`
+	Status             string            `json:"status"`
+	MachineType        string            `json:"machineType"`
+	LastStartTimestamp string            `json:"lastStartTimestamp"`
+	CreationTimestamp  string            `json:"creationTimestamp"`
+	SelfLink           string            `json:"selfLink"`
+	Labels             map[string]string `json:"labels"`
+	Scheduling         *struct {
 		ProvisioningModel string `json:"provisioningModel"`
 		Preemptible       bool   `json:"preemptible"`
 	} `json:"scheduling"`
@@ -156,6 +158,7 @@ func (r rawGCEInstance) toDescription(fallbackZone string) *VmDescription {
 		Labels:              r.Labels,
 		Metadata:            meta,
 		MetadataFingerprint: fingerprint,
+		LastStartTimestamp:  r.LastStartTimestamp,
 		CreationTimestamp:   r.CreationTimestamp,
 		SelfLink:            r.SelfLink,
 	}
@@ -433,7 +436,7 @@ func (c *GCEVmClient) ClaimStandby(ctx context.Context, zone, name, ownerUID, ga
 	if err := c.SetMetadata(ctx, zone, name, map[string]string{
 		"octogee-standby-claim-token": claimToken,
 		"octogee-owner-uid":           ownerUID,
-		"octogee-gateway-id":          gatewayID,
+		"gateway-id":                  gatewayID,
 	}); err != nil {
 		return nil, err
 	}

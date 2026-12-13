@@ -131,7 +131,7 @@ func isolatedImage(payload map[string]any) map[string]any {
 	}
 	return iso
 }
-func guestInstalled(root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, payload map[string]any, now int64) bool {
+func GuestInstalled(root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, payload map[string]any, now int64) bool {
 	if root.GatewayClass != "isolated" || root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || rt == nil || rt.Release != *root.LiveRelease || ptrStringValue(rt.Runtime) != "gce-vm" || !sourceSHAPattern.MatchString(asString(payload["openclawSourceSha"])) {
 		return false
 	}
@@ -281,7 +281,7 @@ func retainedState(ctx context.Context, tx *platformstate.Store, uid string, now
 		if e != nil {
 			return nil, e
 		}
-		runtime := map[string]any{"gatewayId": id, "installed": latest != nil && guestInstalled(root, rt, live, now)}
+		runtime := map[string]any{"gatewayId": id, "installed": latest != nil && GuestInstalled(root, rt, live, now)}
 		if rt != nil {
 			runtime["vmImages"] = rt.VMImages
 			runtime["openclawHealthyBuild"] = rt.OpenClawHealthyBuild

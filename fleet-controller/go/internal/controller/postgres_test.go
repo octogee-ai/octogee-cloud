@@ -1,0 +1,117 @@
+package controller
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
+)
+
+func TestPostgresOperationAndSharedCutover(t *testing.T) {
+	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := context.Background()
+	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
+	check(err)
+	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-test")
+	check(err)
+	defer pool.Close()
+	schema := fmt.Sprintf("go_fleet_%d", time.Now().UnixNano())
+	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
+	check(err)
+	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
+	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	now := time.Now()
+	d := deploymentReconciler{store: db, now: func() time.Time { return now }}
+	from, to := "shared-a", "shared-b"
+	artifact := map[string]any{"imageRepository": "reg/octogee-gateway", "imageTag": "build"}
+	for id, status := range map[string]string{from: "draining", to: "running"} {
+		check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": id, "createdAt": 100, "createdBy": "fixture", "updatedAt": 100, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "desiredStatus": status, "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
+		check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: id, Release: 1, CreatedAt: 100, CreatedBy: "fixture", Payload: artifact, PayloadHash: helm.CanonicalFingerprint(artifact)}))
+		root, err := db.Gateways.GetRoot(ctx, id)
+		check(err)
+		replicas := 1
+		opts := helm.UpsertInstanceOpts{GatewayID: id, ImageTag: "build", ImageRepository: "reg/octogee-gateway", Replicas: &replicas}
+		check(d.recordDeployment(ctx, *root, opts, false))
+		check(d.recordDeployment(ctx, *root, opts, true))
+	}
+	opID, err := db.Journal.EnqueueOperation(ctx, map[string]any{"kind": "add-gateway", "status": "pending", "createdBy": "fixture", "createdAt": 100, "gatewayId": to, "input": map[string]any{"gatewayId": to, "imageTag": "build"}, "steps": []any{}})
+	check(err)
+	check(d.operationTick(ctx))
+	op, err := db.Journal.GetOperation(ctx, opID)
+	check(err)
+	if op == nil || op.Status != "running" {
+		t.Fatalf("missing heartbeat accepted: %+v", op)
+	}
+	check(db.FleetRegistry.RecordHeartbeat(ctx, to, map[string]any{"version": "build", "status": "ready"}))
+	now = time.Now().Add(time.Second)
+	check(d.operationTick(ctx))
+	op, err = db.Journal.GetOperation(ctx, opID)
+	check(err)
+	if op.Status != "succeeded" || op.CompletedAt == nil || len(op.Steps) != 1 {
+		t.Fatalf("missing terminal result: %+v", op)
+	}
+	uid, slug, epoch := "u-test", "fixture", 7
+	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: int64(1)}))
+	check(db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: slug, Persona: map[string]any{"name": "Fixture"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
+	check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "fixture"}, func(tx *platformstate.Store) error {
+		if err := tx.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: from, UID: uid, Slug: slug, Source: "onboarding", State: "serving", Epoch: epoch, CreatedAt: 100, UpdatedAt: 100}); err != nil {
+			return err
+		}
+		return tx.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"status": "complete"}, "gateway": map[string]any{"gatewayId": from, "gatewayAssignedAt": 100}}, nil)
+	}))
+	store := platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-fixture-coach", GatewayID: &from, AssignmentEpoch: &epoch, StoreID: "12345678-1234-1234-1234-123456789012", Schema: "agent_fixture", RecordedAt: 100}
+	check(db.AgentStores.Put(ctx, uid, store))
+	auth, err := migration.ReadSourceAuthority(ctx, db, from)
+	check(err)
+	anchors, err := auth.Anchors()
+	check(err)
+	moveID, err := db.Journal.EnqueueOperation(ctx, map[string]any{"kind": "migrate-user", "status": "running", "createdAt": 100, "startedAt": 101, "createdBy": "fixture", "input": map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": to}, "steps": []any{}})
+	check(err)
+	check(db.Users.SetFence(ctx, uid, "migration", map[string]any{"operationId": moveID, "state": "moving"}, "absent"))
+	check(db.Gateways.PatchAssignment(ctx, from, uid, map[string]any{"updatedByOperationId": moveID, "state": "quiescing"}, &platformstate.GatewayAssignmentFence{Epoch: &epoch}))
+	move := migration.HandoffRequest{UID: uid, Slug: slug, OperationID: moveID, MigrationID: "mig-" + moveID, From: from, To: to, Epoch: epoch, ClaimStartedAt: 101, FromRelease: 1, ToRelease: 1, Anchors: anchors}
+	snapshot := platformstate.ScheduleTransfer{UID: uid, MigrationID: move.MigrationID, Slug: slug, SourceGatewayID: from, TargetGatewayID: to, SnapshotAt: 102, Records: []any{map[string]any{"sourceJobId": "job"}}, Skipped: []any{}}
+	check(db.ScheduleTransfers.Create(ctx, snapshot))
+	pending, err := db.ScheduleTransfers.ListUnrestored(ctx)
+	check(err)
+	if len(pending) != 1 || len(pending[0].Records) != 1 {
+		t.Fatalf("snapshot was not durable: %+v", pending)
+	}
+	stale := move
+	stale.Epoch++
+	if err := migration.CommitSharedCutover(ctx, db, stale, 103); err == nil {
+		t.Fatal("stale cutover committed")
+	}
+	check(migration.CommitSharedCutover(ctx, db, move, 104))
+	user, err := db.Users.Get(ctx, uid)
+	check(err)
+	assignments, err := db.Gateways.ListAssignmentsForUID(ctx, uid)
+	check(err)
+	stores, err := db.AgentStores.List(ctx, uid)
+	check(err)
+	moveOp, err := db.Journal.GetOperation(ctx, moveID)
+	check(err)
+	if moveOp.CutoverCommittedAt == nil || *moveOp.CutoverCommittedAt != 104 || user.Fences.Migration != nil || user.Gateway.GatewayID != to || len(assignments) != 1 || assignments[0].GatewayID != to || assignments[0].State != "serving" || assignments[0].Epoch != epoch+1 || len(stores) != 1 || *stores[0].GatewayID != to || *stores[0].AssignmentEpoch != epoch+1 || stores[0].StoreID != store.StoreID || stores[0].Schema != store.Schema {
+		t.Fatal("atomic cutover lost custody")
+	}
+	check(db.ScheduleTransfers.Patch(ctx, uid, move.MigrationID, map[string]any{"restoredTo": to, "restoredAt": 105, "restoreFailures": []any{}}, pending[0].Revision))
+	pending, err = db.ScheduleTransfers.ListUnrestored(ctx)
+	check(err)
+	if len(pending) > 0 {
+		t.Fatal("schedule marked for repeated restoration")
+	}
+}
