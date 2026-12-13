@@ -12,140 +12,6 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 )
 
-func handleGetFleetState(deps *ServerDeps) http.HandlerFunc {
-	validSections := map[string]bool{
-		"users": true, "gateways": true, "releases": true, "operations": true,
-		"assignments": true, "automation": true, "shards": true,
-	}
-	validOpStatuses := map[string]bool{
-		"pending": true, "running": true, "succeeded": true, "failed": true, "rolled-back": true,
-	}
-	return func(w http.ResponseWriter, r *http.Request) {
-		ctx := r.Context()
-		q := r.URL.Query()
-		opStatuses := []string{"pending", "running"}
-		if q.Has("operationStatus") {
-			raw := strings.TrimSpace(q.Get("operationStatus"))
-			if raw == "" {
-				opStatuses = nil
-			} else {
-				opStatuses = nil
-				for _, part := range strings.Split(raw, ",") {
-					st := strings.TrimSpace(part)
-					if !validOpStatuses[st] {
-						writeJSON(w, http.StatusBadRequest, map[string]any{
-							"error": "operationStatus must be a comma-separated list of pending, running, succeeded, failed, rolled-back",
-						})
-						return
-					}
-					opStatuses = append(opStatuses, st)
-				}
-			}
-		}
-
-		var sections []string
-		hasSections := q.Has("sections") || q.Has("targetSourceSha")
-		if hasSections {
-			rawSec := strings.TrimSpace(q.Get("sections"))
-			if rawSec == "" {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "sections query parameter cannot be empty"})
-				return
-			}
-			secSet := map[string]bool{}
-			for _, part := range strings.Split(rawSec, ",") {
-				s := strings.TrimSpace(part)
-				if !validSections[s] {
-					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "unsupported fleet state section: " + s})
-					return
-				}
-				if !secSet[s] {
-					secSet[s] = true
-					sections = append(sections, s)
-				}
-			}
-			if q.Has("targetSourceSha") && !secSet["releases"] {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "targetSourceSha requires the releases section"})
-				return
-			}
-		}
-
-		wantSec := func(name string) bool {
-			if !hasSections {
-				return true
-			}
-			for _, s := range sections {
-				if s == name {
-					return true
-				}
-			}
-			return false
-		}
-
-		resp := map[string]any{
-			"now":                 deps.Now().UnixMilli(),
-			"controllerStartedAt": deps.ControllerStartedAt,
-		}
-		if wantSec("users") {
-			users, err := deps.Store.Users.ListAll(ctx)
-			if err != nil {
-				writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
-				return
-			}
-			resp["users"] = users
-		}
-		if wantSec("gateways") {
-			roots, err := deps.Store.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{})
-			if err != nil {
-				writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
-				return
-			}
-			runtimes, _ := deps.Store.FleetRegistry.List(ctx, "")
-			resp["gateways"] = roots
-			resp["runtimes"] = runtimes
-		}
-		if wantSec("assignments") {
-			assignments, err := deps.Store.Gateways.ListAllAssignments(ctx)
-			if err != nil {
-				writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
-				return
-			}
-			resp["assignments"] = assignments
-		}
-		if wantSec("operations") && len(opStatuses) > 0 {
-			ops, err := deps.Store.Journal.ListOperationsByStatus(ctx, opStatuses)
-			if err != nil {
-				writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
-				return
-			}
-			resp["operations"] = ops
-		} else if wantSec("operations") {
-			resp["operations"] = []any{}
-		}
-		if wantSec("automation") {
-			cfg, _ := deps.Store.Config.GetOrchestrator(ctx)
-			scaler, _ := deps.Store.ControllerState.GetSharedPoolScaler(ctx)
-			resp["orchestratorConfig"] = cfg
-			resp["sharedPoolScaler"] = scaler
-		}
-		if wantSec("releases") {
-			if targetSHA := q.Get("targetSourceSha"); targetSHA != "" {
-				if deps.ReleaseAuthority == nil {
-					writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "immutable build manifests are unavailable"})
-					return
-				}
-				resolved, rErr := deps.ReleaseAuthority.ResolveBySourceSHA(ctx, targetSHA)
-				if rErr != nil {
-					writeJSON(w, http.StatusBadRequest, map[string]any{"error": rErr.Error()})
-					return
-				}
-				w.Header().Set("Cache-Control", "no-store")
-				resp["targetRelease"] = resolved
-			}
-		}
-		writeJSON(w, http.StatusOK, resp)
-	}
-}
-
 func handleGetPlacement(deps *ServerDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
@@ -388,7 +254,7 @@ func handleSharedPoolAdd(deps *ServerDeps) http.HandlerFunc {
 		expSeq, nextSeq := state.expected, state.next()
 		actor := scalerCreator
 		requestedShard, _ := body["agentStoreShardId"].(string)
-		if _, requested := body["agentStoreShardId"]; requested && !shardPattern.MatchString(requestedShard) {
+		if _, requested := body["agentStoreShardId"]; requested && !platformstate.IsValidAgentStoreShardID(requestedShard) {
 			writeJSON(w, 400, map[string]any{"error": "agentStoreShardId must match agent_store_NN"})
 			return
 		}

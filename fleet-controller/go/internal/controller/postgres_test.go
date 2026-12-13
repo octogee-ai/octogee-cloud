@@ -484,4 +484,49 @@ func testSharedScaler(t *testing.T, db *platformstate.Store) {
 	if err != nil || state == nil || state.ActionSequence != 3 || len(state.Replacements) != 0 || state.LastAction["gatewayId"] != source {
 		t.Fatalf("bad scaler state %+v %v", state, err)
 	}
+	payload := map[string]any{"imageRepository": "reg/demo", "imageTag": "abcd1234"}
+	target := adminapi.ResolvedGatewayRelease{Payload: payload, Artifact: payload, SourceSHA: strings.Repeat("a", 40), PayloadHash: helm.CanonicalFingerprint(payload)}
+	installed := false
+	handler = adminapi.NewServer(adminapi.ServerDeps{Store: db, Now: time.Now, ControllerStartedAt: 100, InternalServiceKey: "fixture", PlatformArtifact: payload, ReleaseAuthority: fixtureAuthority{target}, InstalledSharedRelease: func(_ context.Context, root platformstate.GatewayRoot, release platformstate.GatewayRelease) bool {
+		return installed && root.GatewayID == slot && release.PayloadHash == target.PayloadHash
+	}}).Handler()
+	read := func(query string, status int) map[string]any {
+		t.Helper()
+		req := httptest.NewRequest("GET", "/api/admin/fleet/state?"+query, nil)
+		req.Header.Set("X-Internal-Service-Key", "fixture")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		var out map[string]any
+		if rec.Code != status || json.Unmarshal(rec.Body.Bytes(), &out) != nil {
+			t.Fatalf("fleet state %s: got %d: %.220s", query, rec.Code, rec.Body.String())
+		}
+		return out
+	}
+	read("sections=users&targetSourceSha="+target.SourceSHA, 400)
+	read("sections=unknown", 400)
+	scoped := read("sections=config,placementAutomation,migrations,sharedPoolAutomation,runtimes", 200)
+	if scoped["users"] != nil || scoped["gateways"] != nil || scoped["runtimes"] == nil || scoped["migrations"] == nil || nestedMap(scoped, "sharedPoolAutomation")["actionSequence"] != float64(3) {
+		t.Fatalf("scope mismatch: %v", scoped)
+	}
+	rt, err := db.FleetRegistry.Get(ctx, slot)
+	check(err)
+	check(d.recordClusterObservation(ctx, rt, []kube.K8sObject{{Status: map[string]any{"phase": "Running", "conditions": []any{map[string]any{"type": "Ready", "status": "True"}}}}}))
+	for _, want := range []string{"blocked", "current"} {
+		installed = want == "current"
+		snap := read("sections=releases&targetSourceSha="+target.SourceSHA, 200)
+		got := nestedMap(nestedMap(snap, "gatewayReleases"), slot)
+		decision := nestedMap(nestedMap(nestedMap(snap, "gatewayReleaseAssessment"), "gateways"), slot)
+		if snap["gateways"] != nil || snap["users"] != nil || got["latestPayloadHash"] != target.PayloadHash || got["livePayloadHash"] != target.PayloadHash || decision["state"] != want {
+			t.Fatalf("bad release summary %+v %+v", got, decision)
+		}
+	}
+	all := read("", 200)
+	userRows, _ := all["users"].([]any)
+	for _, raw := range userRows {
+		u := raw.(map[string]any)
+		if u["activationLease"] != nil || u["persona"] != nil || u["home"] != nil {
+			t.Fatal("private user metadata exposed in legacy view")
+		}
+	}
+
 }

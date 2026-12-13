@@ -832,3 +832,21 @@ func (r *GatewaysRepo) PutVMRuntime(ctx context.Context, gatewayID string, bundl
 func (r *GatewaysRepo) DeleteVMRuntime(ctx context.Context, gatewayID string) error {
 	return DeleteRecord(ctx, r.session, "gateways.vmRuntime.delete", RecordTarget{Table: gatewayVMRuntimeTable, Key: []any{gatewayID}}, nil)
 }
+
+func (r *GatewaysRepo) ListFleetReleases(ctx context.Context) (map[string]map[int]GatewayRelease, error) {
+	rows, err := SelectRecords(ctx, r.session, "gateways.releases.fleet", `SELECT rel.* FROM $schema.gateway_releases rel
+ JOIN $schema.gateways g ON g.gateway_id=rel.gateway_id AND rel.release IN (g.live_release,g.latest_release)
+ WHERE g.desired_status <> 'retired'`)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]map[int]GatewayRelease{}
+	for _, row := range rows {
+		rel := decodeGatewayReleaseRow(row)
+		if out[rel.GatewayID] == nil {
+			out[rel.GatewayID] = map[int]GatewayRelease{}
+		}
+		out[rel.GatewayID][rel.Release] = rel
+	}
+	return out, nil
+}

@@ -545,6 +545,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			GatewayServiceAccount:          strings.TrimSpace(env["GATEWAY_SERVICE_ACCOUNT"]),
 			ControllerStartedAt:            startedAtMs,
 			PlatformArtifact:               platformArtifact,
+			InstalledSharedRelease:         deployments.installedSharedRelease,
 			ReadGatewayPodDiagnosticsBatch: diagBatch,
 			ReviewBuilderOwnerProduct:      reviewProduct,
 			ReadSizingKey:                  readSizingKey,

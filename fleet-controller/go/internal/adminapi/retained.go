@@ -271,12 +271,7 @@ func retainedState(ctx context.Context, tx *platformstate.Store, uid string, now
 				}
 			}
 		}
-		edge, _ := latest["gatewayEdgeImage"].(map[string]any)
-		var builderTag any
-		if latest["profileImages"] != nil {
-			builderTag = isolatedImage(latest)["imageTag"]
-		}
-		summaries[id] = map[string]any{"latestRelease": root.LatestRelease, "liveRelease": root.LiveRelease, "latestPayloadHash": latestHash, "livePayloadHash": liveHash, "imageTag": latest["imageTag"], "builderImageTag": builderTag, "gatewayEdgeImageTag": edge["imageTag"], "openclawSourceSha": latest["openclawSourceSha"]}
+		summaries[id] = releaseSummary(root, latest, latestHash, liveHash)
 		rt, e := tx.FleetRegistry.Get(ctx, id)
 		if e != nil {
 			return nil, e

@@ -77,8 +77,6 @@ func (w scalerWrite) put(ctx context.Context, tx *platformstate.Store, at int64,
 const scalerCreator = "glm-controller-shared-pool-scaler"
 const scalerSource = "shared-pool-scaler"
 
-var shardPattern = regexp.MustCompile(`^agent_store_\d{2,4}$`)
-
 func scalerConflict(reason string) error {
 	return &HTTPRefusalError{Status: http.StatusConflict, Body: map[string]any{"error": reason, "code": "precondition-failed"}}
 }
