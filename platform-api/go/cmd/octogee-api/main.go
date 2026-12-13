@@ -474,6 +474,7 @@ func main() {
 	workspaceMux.Handle("/whiteboard/", wbTicketHandler)
 	workspaceMux.Handle("/github/", githubWorkspaceHandler)
 	workspaceMux.Handle("/import-repo", githubWorkspaceHandler)
+	workspaceMux.Handle("/", middleware.RequireAuthenticatedUser(userVerifier, internalroutes.NewPublicWorkspaceHandler(platformDeps, blobs)))
 
 	artifactJobsStore := artifacts.NewPostgresArtifactJobStore(pool, "platform")
 	artifactRegistry := artifacts.NewRegistry(artifactJobsStore, artifacts.RegistryOptions{})

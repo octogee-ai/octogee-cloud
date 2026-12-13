@@ -22,12 +22,16 @@ type issueTarget struct {
 }
 
 func resolveIssues(w http.ResponseWriter, r *http.Request, d PlatformStateAPIDeps, p *platformstate.WorkspaceProject, actor string) *issueTarget {
+	return resolveIssueProvider(w, r, d, p, actor, p.OwnerUID)
+}
+
+func resolveIssueProvider(w http.ResponseWriter, r *http.Request, d PlatformStateAPIDeps, p *platformstate.WorkspaceProject, actor, githubUID string) *issueTarget {
 	if p.RepoSource["provider"] == "github" {
 		if d.ReadFreshToken == nil {
 			server.WriteError(w, 503, "github_connector_unavailable")
 			return nil
 		}
-		token, reason, err := d.ReadFreshToken(r.Context(), p.OwnerUID, "github")
+		token, reason, err := d.ReadFreshToken(r.Context(), githubUID, "github")
 		if err != nil {
 			server.WriteError(w, 502, "connector_refresh_failed")
 			return nil
