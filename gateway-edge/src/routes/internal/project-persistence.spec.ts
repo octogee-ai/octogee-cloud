@@ -113,3 +113,26 @@ it("does not accept a request-controlled checkpoint mode on the ordinary flush r
   expect(observe).toHaveBeenCalledOnce();
   expect(strictlyVerify).not.toHaveBeenCalled();
 });
+
+it("distinguishes Shared autosave ticks from mandatory flushes", async () => {
+  vi.stubEnv("GATEWAY_CLASS", "shared");
+  vi.stubEnv("GATEWAY_PROFILE", "shared");
+  const managed = vi.fn(async () => ({ projects: 0 }));
+  const a = app(undefined, managed);
+  const flush = (body: object) => request(a).post("/internal/projects/flush").set("x-k8s-sa-token", "own-token").send(body);
+  expect((await flush({ slug: "alice", autosave: true })).status).toBe(200);
+  expect(managed).toHaveBeenNthCalledWith(1, expect.objectContaining({ slug: "alice", autosave: true }));
+  expect((await flush({ slug: "alice" })).status).toBe(200);
+  expect(managed).toHaveBeenNthCalledWith(2, { root: expect.any(String), slug: "alice" });
+});
+
+it("limits project persistence idle checks to valid Shared requests with local workload auth", async () => {
+  const a = app();
+  const probe = (slug: string) => request(a).post("/internal/projects/idle").set("x-k8s-sa-token", "own-token").send({ slug });
+  expect((await probe("alice")).status).toBe(409);
+  vi.stubEnv("GATEWAY_CLASS", "shared");
+  vi.stubEnv("GATEWAY_PROFILE", "shared");
+  expect((await request(a).post("/internal/projects/idle").send({ slug: "alice" })).status).toBe(401);
+  expect((await probe("../")).status).toBe(400);
+  expect((await probe("alice")).body).toEqual({ idle: true });
+});

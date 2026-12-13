@@ -238,18 +238,26 @@ describe("anchor-only fast quiesce", () => {
     expect(qRes.getBody()).toMatchObject({ drained: true, cleanWorkspaceAnchor: anchor });
 
     const flushBody = { migrationId: "fast-q-1", slug: "chris", reason: "migration-final", anchorOnly: true, expectedWorkspaceCommit: anchor.commit };
+    const idle = vi.fn(async () => true);
     const fRes = mkResponse();
-    await createFlushHandler(deps)(mkRequest(flushBody, "fast-q-1"), fRes.res, vi.fn());
+    await createFlushHandler(deps, idle)(mkRequest(flushBody, "fast-q-1"), fRes.res, vi.fn());
+    expect(idle).toHaveBeenCalledExactlyOnceWith("chris");
     expect(fRes.getStatus()).toBe(200);
     expect(fRes.getBody()).toMatchObject({ ok: true, anchorOnly: true, workspaceAnchorCommit: anchor.commit });
     expect(flushLocalState).not.toHaveBeenCalled();
 
     inspect.mockResolvedValueOnce(null);
     const dirtyRes = mkResponse();
-    await createFlushHandler(deps)(mkRequest(flushBody, "fast-q-1"), dirtyRes.res, vi.fn());
+    await createFlushHandler(deps, idle)(mkRequest(flushBody, "fast-q-1"), dirtyRes.res, vi.fn());
     expect(dirtyRes.getStatus()).toBe(200);
     expect(dirtyRes.getBody()).toMatchObject({ ok: true, anchorOnly: false });
     expect(flushLocalState).toHaveBeenCalledTimes(1);
+
+    idle.mockResolvedValueOnce(false);
+    const busyRes = mkResponse();
+    await createFlushHandler(deps, idle)(mkRequest(flushBody, "fast-q-1"), busyRes.res, vi.fn());
+    expect(busyRes.getBody()).toMatchObject({ ok: true, anchorOnly: false });
+    expect(flushLocalState).toHaveBeenCalledTimes(2);
   });
 
   it("omits workspace and git-metadata from rsync push on clean anchor-only final transfer and falls back when dirty", async () => {
