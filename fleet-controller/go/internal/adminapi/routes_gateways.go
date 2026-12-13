@@ -31,11 +31,14 @@ type ReleaseAuthority interface {
 }
 
 type ResolvedGatewayRelease struct {
-	SourceSHA      string         `json:"sourceSha"`
-	ManifestDigest string         `json:"manifestDigest"`
-	PayloadHash    string         `json:"payloadHash"`
-	Artifact       map[string]any `json:"artifact"`
-	Payload        map[string]any `json:"payload"`
+	OpenClawVersion     string         `json:"openclawVersion"`
+	OpenClawSourceSHA   string         `json:"openclawSourceSha,omitempty"`
+	OpenClawUpstreamRef string         `json:"openclawUpstreamRef,omitempty"`
+	SourceSHA           string         `json:"sourceSha"`
+	ManifestDigest      string         `json:"manifestDigest"`
+	PayloadHash         string         `json:"payloadHash"`
+	Artifact            map[string]any `json:"artifact"`
+	Payload             map[string]any `json:"payload"`
 }
 
 var allowedBuildServices = map[string]bool{

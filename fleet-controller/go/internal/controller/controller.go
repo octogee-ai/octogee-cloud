@@ -264,14 +264,18 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		logFn = func(msg string) { fmt.Fprintln(os.Stderr, msg) }
 	}
 
-	namespace := strings.TrimSpace(env["NAMESPACE"])
-	if namespace == "" {
-		namespace = strings.TrimSpace(env["KUBERNETES_NAMESPACE"])
+	namespace := namespaceFor(env)
+	releaseEnv, authority, err := deploymentAuthority(env, namespace)
+	if err != nil {
+		return nil, err
 	}
-	if namespace == "" {
-		namespace = defaultNamespace
+	var platformArtifact map[string]any
+	if env["PLATFORM_GATEWAY_IMAGE_REPOSITORY"] != "" || opts.Store == nil {
+		platformArtifact, err = artifact(env["PLATFORM_GATEWAY_IMAGE_REPOSITORY"], env["PLATFORM_GATEWAY_IMAGE_TAG"], env["PLATFORM_GATEWAY_BUILDER_IMAGE_TAG"], env["PLATFORM_GATEWAY_EDGE_IMAGE_REPOSITORY"], env["PLATFORM_GATEWAY_EDGE_IMAGE_TAG"], env["OPENCLAW_FORK_SHA"])
+		if err != nil {
+			return nil, err
+		}
 	}
-
 	store := opts.Store
 	ownsStore := false
 	if store == nil {
@@ -497,10 +501,11 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			AllowLocalOrigins:              allowLocal,
 			AdminRateLimitMax:              rateMax,
 			Namespace:                      namespace,
-			ReleaseEnvironment:             strings.TrimSpace(env["DEPLOYMENT_TARGET_ID"]),
+			ReleaseEnvironment:             releaseEnv,
+			ReleaseAuthority:               authority,
 			GatewayServiceAccount:          strings.TrimSpace(env["GATEWAY_SERVICE_ACCOUNT"]),
 			ControllerStartedAt:            startedAtMs,
-			PlatformArtifact:               map[string]any{"imageTag": strings.TrimSpace(env["GATEWAY_IMAGE_TAG"])},
+			PlatformArtifact:               platformArtifact,
 			ReadGatewayPodDiagnosticsBatch: diagBatch,
 			ReviewBuilderOwnerProduct:      reviewProduct,
 			Log:                            logFn,
