@@ -33,6 +33,7 @@ func (p *sharedRebuildPods) Request(_ context.Context, req kube.HTTPRequest) (*k
 
 func testAutomaticSharedExecution(t *testing.T, d *deploymentReconciler, op platformstate.OperationRecord, pods [2]surge.SurgePod) {
 	ctx, db := t.Context(), d.store
+	original := op
 	check := func(e error) {
 		t.Helper()
 		if e != nil {
@@ -100,6 +101,9 @@ func testAutomaticSharedExecution(t *testing.T, d *deploymentReconciler, op plat
 				response["configRevision"] = strings.Repeat("e", 40)
 			}
 		case "unmount":
+			if excluded {
+				t.Fatal("source excluded twice")
+			}
 			scope := nestedMap(b, "agentStoreErasure")
 			ids, _ := scope["agentIds"].([]any)
 			if scope["durableSource"] != true || scope["podUid"] != pods[0].UID || len(ids) != 1 || ids[0] != agent {
@@ -171,6 +175,20 @@ func testAutomaticSharedExecution(t *testing.T, d *deploymentReconciler, op plat
 			if err := d.advanceOperation(ctx, op); err != errRebuildStores {
 				t.Fatal("missing receipt accepted", err)
 			}
+			delete(endpoints, to)
+			op, pods[1] = testSharedRetarget(t, d, op, pods[1])
+			to = textField(op.Input, "toGatewayId")
+			endpoints[to] = pods[1]
+			for _, next := range []string{"excluded", "holding"} {
+				check(d.advanceOperation(ctx, op))
+				current, e := db.Journal.GetOperation(ctx, op.ID)
+				check(e)
+				op = *current
+				if op.Output["phase"] != next {
+					t.Fatal("retarget did not revalidate", next, op.Output)
+				}
+			}
+
 		}
 		if err := d.advanceOperation(ctx, op); err != nil {
 			t.Fatalf("before %s: %v", phase, err)
@@ -191,5 +209,5 @@ func testAutomaticSharedExecution(t *testing.T, d *deploymentReconciler, op plat
 		t.Fatal("incomplete", op.Output)
 	}
 	endpoints[from] = pods[0]
-	testSharedCompensation(t, d, op, pods[0])
+	testSharedCompensation(t, d, original, pods[0])
 }

@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"regexp"
 	"slices"
 )
@@ -13,7 +14,7 @@ func (r *rebuildRun) initialConfig(ctx context.Context) ([2]int64, error) {
 	var proof [2]int64
 	err := r.tx(ctx, func(tx *platformstate.Store) error {
 		u := r.u
-		if !u.Admitted || u.CreatedAt == nil || u.Provisioning.StartedAt == nil || u.Provisioning.GitCreatedAt == nil || *u.CreatedAt <= 0 || *u.CreatedAt > *u.Provisioning.StartedAt || *u.Provisioning.StartedAt > *u.Provisioning.GitCreatedAt || u.ActivationLease["targetGatewayId"] != nil || u.ActivationLease["status"] != nil && u.ActivationLease["status"] != "parked" || u.Fences.PendingNativeSchedulerRetirement != nil || r.op.Input["sharedRebuildRetryOf"] != nil || !initialConfigSharedSlot.MatchString(r.from) {
+		if !u.Admitted || u.CreatedAt == nil || u.Provisioning.StartedAt == nil || u.Provisioning.GitCreatedAt == nil || *u.CreatedAt <= 0 || *u.CreatedAt > *u.Provisioning.StartedAt || *u.Provisioning.StartedAt > *u.Provisioning.GitCreatedAt || u.ActivationLease["targetGatewayId"] != nil || u.ActivationLease["status"] != nil && u.ActivationLease["status"] != "parked" || u.Fences.PendingNativeSchedulerRetirement != nil || !initialConfigSharedSlot.MatchString(r.from) {
 			return nil
 		}
 		h := u.Home
@@ -24,19 +25,28 @@ func (r *rebuildRun) initialConfig(ctx context.Context) ([2]int64, error) {
 		if err != nil {
 			return err
 		}
+		retry := textField(r.op.Input, "sharedRebuildRetryOf")
+		verified := r.op.Input["sharedRebuildRetryOf"] == nil
 		var moves []platformstate.OperationRecord
 		for _, op := range history {
 			if op.ID == r.id {
 				continue
 			}
-			if op.RestoreAttempt != nil || op.SourceRuntimeRecovery != nil {
+			if retry != "" && op.ID == retry {
+				verified, err = adminapi.IsSharedRetryParent(ctx, tx, *r.op, op)
+				if err != nil || !verified {
+					return err
+				}
+			}
+			compensated := verified && op.ID == retry && op.Status == "failed" && op.CutoverCommittedAt == nil && len(op.SourceRuntimeRecovery) == 1 && op.SourceRuntimeRecovery["sharedSourceRollback"] == "complete"
+			if op.RestoreAttempt != nil || op.SourceRuntimeRecovery != nil && !compensated {
 				return nil
 			}
 			if op.CutoverCommittedAt != nil {
 				moves = append(moves, op)
 			}
 		}
-		if len(moves) != r.epoch {
+		if !verified || len(moves) != r.epoch {
 			return nil
 		}
 		slices.SortFunc(moves, func(a, b platformstate.OperationRecord) int {
