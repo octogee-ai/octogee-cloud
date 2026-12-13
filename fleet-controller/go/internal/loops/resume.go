@@ -69,6 +69,7 @@ func ResumeOrphanedOperations(ctx context.Context, deps ResumeOrphanedDeps) (Res
 				"status":        "pending",
 				"lastResumedAt": nowMs,
 			}, &platformstate.OperationFence{
+				Revision:     op.Revision,
 				Statuses:     []string{"running"},
 				HasStartedAt: true,
 				StartedAt:    op.StartedAt,
@@ -86,6 +87,7 @@ func ResumeOrphanedOperations(ctx context.Context, deps ResumeOrphanedDeps) (Res
 				"completedAt": nowMs,
 				"error":       ReapedOperationErrorPrefix + "controller restarted before operation completed",
 			}, &platformstate.OperationFence{
+				Revision:     op.Revision,
 				Statuses:     []string{"running"},
 				HasStartedAt: true,
 				StartedAt:    op.StartedAt,

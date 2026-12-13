@@ -125,3 +125,17 @@ func TestBackgroundLoopRunnerOverlapAndPanicSafety(t *testing.T) {
 		t.Fatalf("expected panic recovery error, got ran=%v err=%v", ranPanic, errPanic)
 	}
 }
+
+func TestDefaultReaperBudgetPreservesFreshProgress(t *testing.T) {
+	now := int64(9_000_000)
+	for _, tc := range []struct {
+		age  int64
+		reap bool
+	}{{0, false}, {15*60_000 - 1, false}, {15 * 60_000, true}} {
+		progress := now - tc.age
+		op := platformstate.OperationRecord{Status: "running", CreatedAt: 1, LastProgressAt: &progress}
+		if got, _ := ShouldReapOperation(op, now, 0); got != tc.reap {
+			t.Errorf("age %d: reap=%v", tc.age, got)
+		}
+	}
+}

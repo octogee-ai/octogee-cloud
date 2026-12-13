@@ -34,6 +34,9 @@ func OperationNeedsDurableRestartResume(op platformstate.OperationRecord) bool {
 }
 
 func OperationStalenessBudget(op platformstate.OperationRecord, baseStalenessMs int64) int64 {
+	if baseStalenessMs <= 0 {
+		baseStalenessMs = (15 * time.Minute).Milliseconds()
+	}
 	if op.Kind == "migrate-user" && len(op.Steps) > 0 {
 		last, _ := op.Steps[len(op.Steps)-1].(map[string]any)
 		if last != nil && last["name"] == "final-sync-state" && last["status"] == "running" {
@@ -107,6 +110,7 @@ func RunStuckOpReaperTick(ctx context.Context, deps ReaperDeps) (ReaperResult, e
 			"completedAt": nowMs,
 			"error":       errMsg,
 		}, &platformstate.OperationFence{
+			Revision:     op.Revision,
 			Statuses:     []string{"running"},
 			HasStartedAt: true,
 			StartedAt:    op.StartedAt,
