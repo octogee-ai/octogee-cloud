@@ -1,0 +1,1096 @@
+package main
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const (
+	agentTestSHA = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+)
+
+var (
+	agentTestDisk       = GatewayVmDiskSample{SizeBytes: 85_899_345_920, FreeBytes: 32_212_254_720}
+	agentTestCheckpoint = map[string]any{
+		"name":        "20260905T101500Z.tar.gz",
+		"size":        2048,
+		"sha256":      agentTestSHA,
+		"completedAt": 5,
+		"download":    map[string]any{"url": "https://storage.example/download", "method": "GET", "gcsPath": "p", "expiresAt": "e"},
+	}
+)
+
+type recordedHTTPCall struct {
+	URL     string
+	Method  string
+	Headers http.Header
+	Body    string
+}
+
+type agentTestHarness struct {
+	d          *VmAgentDeps
+	docker     *fakeDocker
+	afs        *fakeAgentFs
+	logs       *logCapture
+	errs       *logCapture
+	callsMu    sync.Mutex
+	calls      []recordedHTTPCall
+	homeState  *agentHomeMockState
+	routes     map[string]func(*http.Request, string) (int, any, map[string]string)
+	meta       *fakeMetadata
+	clock      *atomicClock
+	bundleFn   func(*http.Request, string) (int, any, map[string]string)
+	extraFetch func(*http.Request, string) (*http.Response, bool, error)
+}
+
+type agentHomeMockState struct {
+	mu      sync.Mutex
+	entries []string
+	dirty   bool
+	gate    bool
+	marks   map[string]bool
+}
+
+func newAgentHarness(
+	bundleFn func() (int, any),
+	clock *atomicClock,
+	routes map[string]func() (int, any),
+	homeOpts *struct {
+		entries []string
+		dirty   bool
+		gate    bool
+	},
+	diskUsage func(string) (GatewayVmDiskSample, error),
+	regCreds string,
+) *agentTestHarness {
+	if clock == nil {
+		clock = newAtomicClock(1_000)
+	}
+	docker := newFakeDocker()
+	if diskUsage == nil {
+		diskUsage = func(string) (GatewayVmDiskSample, error) { return agentTestDisk, nil }
+	}
+	afs := newFakeAgentFs(diskUsage)
+	logs := &logCapture{}
+	errs := &logCapture{}
+	homeState := &agentHomeMockState{
+		entries: []string{"README.md"},
+		marks:   map[string]bool{},
+	}
+	if homeOpts != nil {
+		if homeOpts.entries != nil {
+			homeState.entries = append([]string{}, homeOpts.entries...)
+		}
+		homeState.dirty = homeOpts.dirty
+		homeState.gate = homeOpts.gate
+	}
+
+	h := &agentTestHarness{
+		docker:    docker,
+		afs:       afs,
+		logs:      logs,
+		errs:      errs,
+		homeState: homeState,
+		clock:     clock,
+		routes:    map[string]func(*http.Request, string) (int, any, map[string]string){},
+	}
+	h.bundleFn = func(_ *http.Request, _ string) (int, any, map[string]string) {
+		st, body := bundleFn()
+		return st, body, nil
+	}
+
+	h.routes["/internal/fleet/computer-home/download-url"] = func(_ *http.Request, _ string) (int, any, map[string]string) {
+		return 404, map[string]any{"error": "no_checkpoint"}, nil
+	}
+	h.routes["/internal/fleet/computer-home/checkpoint-url"] = func(_ *http.Request, _ string) (int, any, map[string]string) {
+		return 200, map[string]any{
+			"name": "20260905T101500Z.tar.gz",
+			"upload": map[string]any{
+				"url": "https://storage.example/upload", "method": "PUT", "gcsPath": "p", "expiresAt": "e",
+			},
+		}, nil
+	}
+	h.routes["/internal/fleet/computer-home/commit"] = func(_ *http.Request, _ string) (int, any, map[string]string) {
+		return 200, map[string]any{
+			"name": "20260905T101500Z.tar.gz", "size": 2048, "sha256": agentTestSHA, "completedAt": clock.Now(),
+		}, nil
+	}
+	h.routes["/internal/fleet/computer-home/prune"] = func(_ *http.Request, _ string) (int, any, map[string]string) {
+		return 200, map[string]any{"deleted": 0}, nil
+	}
+	for k, fn := range routes {
+		fnCopy := fn
+		h.routes[k] = func(_ *http.Request, _ string) (int, any, map[string]string) {
+			st, b := fnCopy()
+			return st, b, nil
+		}
+	}
+
+	meta := &fakeMetadata{}
+	mfs := newMockHomeFs()
+	mfs.listDirFn = func(string) ([]string, error) {
+		homeState.mu.Lock()
+		defer homeState.mu.Unlock()
+		return append([]string{}, homeState.entries...), nil
+	}
+	mfs.existsFn = func(p string) (bool, error) {
+		homeState.mu.Lock()
+		defer homeState.mu.Unlock()
+		if strings.HasSuffix(p, "home-restore.gate") {
+			return homeState.gate, nil
+		}
+		if strings.HasSuffix(p, "home-restore.pending") || strings.Contains(p, "home-restored-") {
+			return homeState.marks[p], nil
+		}
+		return true, nil
+	}
+	mfs.mkdtempFn = func(prefix string) (string, error) { return "/tmp/" + prefix + "1", nil }
+	mfs.sha256Fn = func(string) (string, error) { return agentTestSHA, nil }
+	mfs.rmFn = func(p string) error {
+		homeState.mu.Lock()
+		delete(homeState.marks, p)
+		isGate := strings.HasSuffix(p, "home-restore.gate")
+		if isGate {
+			homeState.gate = false
+		}
+		homeState.mu.Unlock()
+		if isGate {
+			docker.mu.Lock()
+			docker.log = append(docker.log, "rm home-restore.gate")
+			docker.mu.Unlock()
+		}
+		return nil
+	}
+	mfs.touchFn = func(p string, _ int64) error {
+		homeState.mu.Lock()
+		homeState.marks[p] = true
+		homeState.dirty = false
+		homeState.mu.Unlock()
+		return nil
+	}
+	mfs.uploadBodyFn = func(string) (io.ReadCloser, int64, error) {
+		return io.NopCloser(strings.NewReader("bytes")), 5, nil
+	}
+
+	parsedCreds, _ := ParseRegistryCredentials(regCreds)
+	h.meta = meta
+	h.d = &VmAgentDeps{
+		GatewayID: "b-x",
+		APIUrl:    "http://10.128.9.9:3001",
+		StateRoot: "/srv/octogee",
+		Engine:    docker,
+		HoldOpenClaw: func(context.Context, string) error {
+			return nil
+		},
+		Metadata: meta,
+		HTTPClient: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			var bodyStr string
+			if req.Body != nil {
+				b, _ := io.ReadAll(req.Body)
+				bodyStr = string(b)
+			}
+			h.callsMu.Lock()
+			h.calls = append(h.calls, recordedHTTPCall{
+				URL:     req.URL.String(),
+				Method:  req.Method,
+				Headers: req.Header.Clone(),
+				Body:    bodyStr,
+			})
+			h.callsMu.Unlock()
+
+			if h.extraFetch != nil {
+				if resp, handled, err := h.extraFetch(req, bodyStr); handled || err != nil {
+					return resp, err
+				}
+			}
+			if strings.HasPrefix(req.URL.Path, "/internal/fleet/vm-runtime") {
+				st, b, hdrs := h.bundleFn(req, bodyStr)
+				return jsonResponse(st, b, hdrs), nil
+			}
+			if fn, ok := h.routes[req.URL.Path]; ok {
+				st, b, hdrs := fn(req, bodyStr)
+				return jsonResponse(st, b, hdrs), nil
+			}
+			return textResponse(200, ""), nil
+		}),
+		RegistryCredentials: parsedCreds,
+		Fs:                  afs,
+		Home: HomeBundle{
+			Desktop: DesktopControl{
+				Run: func(_ context.Context, action string) error {
+					docker.mu.Lock()
+					docker.log = append(docker.log, "desktop "+action)
+					docker.mu.Unlock()
+					return nil
+				},
+				Tools: func(context.Context) (*DesktopToolsStatus, error) {
+					return &DesktopToolsStatus{Rebuildable: true}, nil
+				},
+			},
+			Shell: &mockShell{fn: func(cmd string, args ...string) (ShellResult, error) {
+				docker.mu.Lock()
+				first := ""
+				if len(args) > 0 {
+					first = args[0]
+				}
+				docker.log = append(docker.log, cmd+" "+first)
+				docker.mu.Unlock()
+				if cmd == "find" {
+					homeState.mu.Lock()
+					d := homeState.dirty
+					homeState.mu.Unlock()
+					if d {
+						return ShellResult{Stdout: "changed\n"}, nil
+					}
+					return ShellResult{}, nil
+				}
+				if len(args) > 0 && args[0] == "--extract" {
+					homeState.mu.Lock()
+					homeState.entries = []string{"restored"}
+					homeState.mu.Unlock()
+				}
+				return ShellResult{}, nil
+			}},
+			Fs: mfs,
+		},
+		Now:                        clock.Now,
+		Log:                        logs.fn(),
+		LogError:                   errs.fn(),
+		CheckpointImageReportEvery: 20 * time.Millisecond,
+	}
+	return h
+}
+
+func (h *agentTestHarness) callsBySuffix(suffix string) []recordedHTTPCall {
+	h.callsMu.Lock()
+	defer h.callsMu.Unlock()
+	var out []recordedHTTPCall
+	for _, c := range h.calls {
+		if strings.HasSuffix(c.URL, suffix) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func runtimeReplyBody(bundle *GatewayVmRuntimeBundle, hc *HomeCheckpointSignal) (int, any) {
+	sig := HomeCheckpointSignal{}
+	if hc != nil {
+		sig = *hc
+	}
+	return 200, map[string]any{"bundle": bundle, "homeCheckpoint": sig}
+}
+
+func TestAgentColdBootEmptyHeldHome(t *testing.T) {
+	stateRoot := t.TempDir()
+	bundle := homeBundleFixture()
+	h := newAgentHarness(
+		func() (int, any) {
+			return runtimeReplyBody(bundle, &HomeCheckpointSignal{DeferScheduled: true})
+		},
+		newAtomicClock(1_000),
+		map[string]func() (int, any){
+			"/internal/fleet/configured-builder-bootstrap": func() (int, any) {
+				return 404, map[string]any{"error": "configured_builder_bootstrap_unavailable"}
+			},
+		},
+		nil, nil, "",
+	)
+	h.d.StateRoot = stateRoot
+	h.d.Home.Fs = CreateHomeFs(stateRoot)
+
+	state, err := ConvergeOnce(context.Background(), h.d, InitialAgentState(), nil, nil)
+	if err != nil {
+		t.Fatalf("ConvergeOnce: %v", err)
+	}
+	if state.AppliedVersion == nil || *state.AppliedVersion != bundle.Version {
+		t.Fatalf("AppliedVersion = %v", state.AppliedVersion)
+	}
+	if !h.docker.containers["octogee-gateway"].Running {
+		t.Fatal("expected octogee-gateway running")
+	}
+	var homeURLs []string
+	var bootstrapCalled bool
+	var storageCalled bool
+	for _, c := range h.calls {
+		if strings.Contains(c.URL, "/computer-home/") {
+			homeURLs = append(homeURLs, c.URL)
+		}
+		if strings.Contains(c.URL, "/configured-builder-bootstrap") {
+			bootstrapCalled = true
+		}
+		if strings.Contains(c.URL, "storage.example") {
+			storageCalled = true
+		}
+	}
+	if len(homeURLs) != 1 || !strings.HasSuffix(homeURLs[0], "/computer-home/download-url") {
+		t.Fatalf("homeURLs = %v", homeURLs)
+	}
+	if !bootstrapCalled || storageCalled {
+		t.Fatalf("bootstrapCalled=%v storageCalled=%v", bootstrapCalled, storageCalled)
+	}
+	entries, _ := os.ReadDir(stateRoot)
+	if len(entries) != 0 {
+		t.Fatalf("expected empty stateRoot, got %v", entries)
+	}
+}
+
+func TestAgentRetainsOldAndOrphanScratchCaches(t *testing.T) {
+	h := newAgentHarness(func() (int, any) { return runtimeReplyBody(bundleFixture(), nil) }, newAtomicClock(0), nil, nil, nil, "")
+	oldVol, _ := ScratchVolumeName("b-old", "builder-cache")
+	currVol, _ := ScratchVolumeName("4242", "builder-cache")
+	for _, pair := range [][2]string{{oldVol, "b-old"}, {currVol, "4242"}} {
+		h.docker.volumes[pair[0]] = map[string]any{
+			"Name":       pair[0],
+			"Driver":     "local",
+			"Mountpoint": "/var/lib/docker/volumes/" + pair[0] + "/_data",
+			"Options":    map[string]any{},
+			"Labels":     map[string]string{"ai.octogee.computer-id": pair[1], "ai.octogee.storage": "ephemeral"},
+		}
+	}
+	h.docker.containers["octogee-gateway"] = &fakeContainerEntry{
+		Running: true,
+		Config: map[string]any{
+			"Image":      "old-image",
+			"Labels":     map[string]string{"ai.octogee.bundle-version": "old", "ai.octogee.gateway-id": "b-old"},
+			"HostConfig": map[string]any{"Binds": []string{oldVol + ":/work/cache"}},
+		},
+	}
+
+	state, err := ConvergeOnce(context.Background(), h.d, InitialAgentState(), nil, nil)
+	if err != nil {
+		t.Fatalf("ConvergeOnce 1: %v", err)
+	}
+	if h.docker.volumes[oldVol] == nil || h.docker.volumes[currVol] == nil {
+		t.Fatal("expected old and current volumes retained")
+	}
+	if !h.logs.contains("exclusive writer custody unavailable") {
+		t.Fatalf("expected exclusive custody log, got %+v", h.logs.entries)
+	}
+
+	orphan, _ := ScratchVolumeName("b-retired", "builder-cache")
+	h.docker.volumes[orphan] = map[string]any{
+		"Name":       orphan,
+		"Driver":     "local",
+		"Mountpoint": "/var/lib/docker/volumes/" + orphan + "/_data",
+		"Options":    map[string]any{},
+		"Labels":     map[string]string{"ai.octogee.computer-id": "b-retired", "ai.octogee.storage": "ephemeral"},
+	}
+	state, err = ConvergeOnce(context.Background(), h.d, state, nil, nil)
+	if err != nil {
+		t.Fatalf("ConvergeOnce 2: %v", err)
+	}
+	if h.docker.volumes[orphan] == nil || *state.AppliedVersion != bundleFixture().Version {
+		t.Fatal("expected orphan volume retained and steady state")
+	}
+}
+
+func TestAgentRuntimeReplacementHoldNormal(t *testing.T) {
+	for _, kind := range []string{"bundle", "services"} {
+		t.Run(kind, func(t *testing.T) {
+			setup := func() (*agentTestHarness, *GatewayVmRuntimeBundle, BundlePlan, func() error) {
+				bundle := homeBundleFixture()
+				h := newAgentHarness(func() (int, any) { return runtimeReplyBody(bundle, nil) }, newAtomicClock(0), nil, nil, nil, "")
+				h.docker.containers["octogee-gateway"] = &fakeContainerEntry{
+					Running: true,
+					Config:  map[string]any{"Image": "old", "HostConfig": map[string]any{}},
+				}
+				plan, err := PlanBundle(bundle, PlanContext{StateRoot: h.d.StateRoot, InstanceID: "4242", DesktopAuth: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				applyFn := func() error {
+					if kind == "bundle" {
+						return ApplyBundle(context.Background(), h.d, bundle, plan)
+					}
+					return ApplyServices(context.Background(), h.d, bundle, plan.Services)
+				}
+				return h, bundle, plan, applyFn
+			}
+
+			h, _, _, applyFn := setup()
+			holdCalled := make(chan string, 1)
+			ack := make(chan struct{})
+			h.d.HoldOpenClaw = func(_ context.Context, dir string) error {
+				holdCalled <- dir
+				<-ack
+				return nil
+			}
+			done := make(chan error, 1)
+			go func() { done <- applyFn() }()
+			var dir string
+			select {
+			case dir = <-holdCalled:
+			case err := <-done:
+				t.Fatalf("apply exited early: %v", err)
+			}
+			if dir != "/srv/octogee/volumes/data/.openclaw" {
+				t.Fatalf("hold dir = %q", dir)
+			}
+			h.docker.mu.Lock()
+			img := h.docker.containers["octogee-gateway"].Config["Image"]
+			h.docker.mu.Unlock()
+			if img != "old" {
+				t.Fatalf("expected old container intact while holding, got %v", img)
+			}
+			close(ack)
+			if err := <-done; err != nil {
+				t.Fatalf("apply error: %v", err)
+			}
+			if h.docker.containers["octogee-gateway"].Config["Image"] == "old" {
+				t.Fatal("expected container replaced after hold ack")
+			}
+
+			hRefuse, _, _, applyRefuse := setup()
+			hRefuse.d.HoldOpenClaw = func(context.Context, string) error {
+				return errors.New("migration owns Native process")
+			}
+			if err := applyRefuse(); err == nil || !strings.Contains(err.Error(), "migration owns Native process") {
+				t.Fatalf("expected refusal error, got %v", err)
+			}
+			if hRefuse.docker.containers["octogee-gateway"].Config["Image"] != "old" {
+				t.Fatal("expected old container preserved on refusal")
+			}
+
+			hStop, bStop, pStop, applyStop := setup()
+			holdCount := 0
+			hStop.d.HoldOpenClaw = func(context.Context, string) error {
+				holdCount++
+				return nil
+			}
+			var edgeOnly []DockerContainerSpec
+			for _, s := range pStop.Services {
+				if s.Name != "octogee-gateway" {
+					edgeOnly = append(edgeOnly, s)
+				}
+			}
+			if err := ApplyServices(context.Background(), hStop.d, bStop, edgeOnly); err != nil {
+				t.Fatal(err)
+			}
+			if holdCount != 0 {
+				t.Fatal("expected edge-only replacement not to hold openclaw")
+			}
+			hStop.docker.containers["octogee-gateway"].Running = false
+			if err := applyStop(); err != nil {
+				t.Fatal(err)
+			}
+			if holdCount != 0 {
+				t.Fatal("expected stopped gateway not to hold openclaw")
+			}
+
+			hPaused, _, _, applyPaused := setup()
+			hPaused.docker.containers["octogee-gateway"].Paused = true
+			if err := applyPaused(); err == nil || !strings.Contains(err.Error(), "paused Native gateway") {
+				t.Fatalf("expected paused gateway refusal, got %v", err)
+			}
+
+			reqSeen := make(chan string, 1)
+			answer := make(chan struct{})
+			dirRoot := t.TempDir()
+			openclawDir := filepath.Join(dirRoot, "volumes", "data", ".openclaw")
+			_ = os.MkdirAll(openclawDir, 0o755)
+			client, _ := newPipeHTTPClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, _ := io.ReadAll(r.Body)
+				reqSeen <- string(b)
+				<-answer
+				_, _ = w.Write([]byte(`{"version":1,"podUid":"vm-4242","role":"normal","mode":"held","phase":"held"}`))
+			}))
+			hSock, bSock, _, _ := setup()
+			hSock.d.StateRoot = dirRoot
+			hSock.d.HoldOpenClaw = func(ctx context.Context, _ string) error {
+				return holdNormalOpenClawWithClient(ctx, client)
+			}
+			pSock, err := PlanBundle(bSock, PlanContext{StateRoot: dirRoot, InstanceID: "4242", DesktopAuth: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sockDone := make(chan error, 1)
+			go func() {
+				if kind == "bundle" {
+					sockDone <- ApplyBundle(context.Background(), hSock.d, bSock, pSock)
+				} else {
+					sockDone <- ApplyServices(context.Background(), hSock.d, bSock, pSock.Services)
+				}
+			}()
+			var gotBody string
+			select {
+			case gotBody = <-reqSeen:
+			case err := <-sockDone:
+				t.Fatalf("sock apply exited early before request: %v", err)
+			}
+			if !strings.Contains(gotBody, `"hold-normal"`) {
+				t.Fatalf("unexpected supervisor request: %s", gotBody)
+			}
+			close(answer)
+			if err := <-sockDone; err != nil {
+				t.Fatalf("sock apply failed: %v", err)
+			}
+			if !hSock.docker.containers["octogee-gateway"].Running {
+				t.Fatal("expected running gateway after unix hold")
+			}
+		})
+	}
+}
+
+func TestAgentRunLoopWatchersAndStandby(t *testing.T) {
+	t.Run("checkpoint watch hints with supporting vs unsupported broker", func(t *testing.T) {
+		for _, supporting := range []bool{true, false} {
+			cursor := strings.Repeat("a", 64)
+			var mu sync.Mutex
+			var events []string
+			var converges atomic.Int32
+			releasePeriodic := make(chan struct{})
+			var releaseOnce sync.Once
+			watchSeen := make(chan struct{})
+			var watchSignal sync.Once
+
+			h := newAgentHarness(func() (int, any) { return runtimeReplyBody(bundleFixture(), nil) }, newAtomicClock(1_000), nil, nil, nil, "")
+			h.meta.preemptedFn = func(context.Context, bool) (bool, error) { return true, nil }
+			h.extraFetch = func(req *http.Request, bodyStr string) (*http.Response, bool, error) {
+				if !strings.HasSuffix(req.URL.Path, "/vm-runtime") || strings.Contains(bodyStr, `"preempted"`) {
+					return nil, false, nil
+				}
+				if req.Header.Get(checkpointCursorHeader) != "" {
+					mu.Lock()
+					events = append(events, "watch")
+					mu.Unlock()
+					watchSignal.Do(func() { close(watchSeen) })
+					hdrs := map[string]string{}
+					if supporting {
+						hdrs[checkpointCursorHeader] = cursor
+					}
+					return textResponse(200, "", hdrs), true, nil
+				}
+				n := converges.Add(1)
+				mu.Lock()
+				events = append(events, "read")
+				mu.Unlock()
+				_, b, _ := h.bundleFn(req, bodyStr)
+				hdrs := map[string]string{}
+				if n == 1 {
+					hdrs[checkpointCursorHeader] = cursor
+				}
+				return jsonResponse(200, b, hdrs), true, nil
+			}
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				RunVmGatewayAgent(context.Background(), h.d, RunAgentOptions{
+					Interval: 30 * time.Second,
+					Sleep: func(ctx context.Context, _ time.Duration) {
+						if converges.Load() == 1 {
+							select {
+							case <-releasePeriodic:
+							case <-ctx.Done():
+							}
+						}
+					},
+					Stop: func() bool { return converges.Load() >= 2 },
+				})
+			}()
+
+			<-watchSeen
+			if !supporting {
+				releaseOnce.Do(func() { close(releasePeriodic) })
+			}
+			<-done
+			mu.Lock()
+			got := append([]string{}, events...)
+			mu.Unlock()
+			if !reflect.DeepEqual(got, []string{"read", "watch", "read"}) {
+				t.Fatalf("supporting=%v events=%v", supporting, got)
+			}
+		}
+	})
+
+	t.Run("forwards host journal even without bundle and handles missing agent image", func(t *testing.T) {
+		var ticks atomic.Int32
+		h := newAgentHarness(func() (int, any) { return 500, map[string]any{"error": "unavailable"} }, newAtomicClock(1_000), nil, nil, nil, "")
+		h.meta.preemptedFn = func(context.Context, bool) (bool, error) { return true, nil }
+		RunVmGatewayAgent(context.Background(), h.d, RunAgentOptions{
+			Sleep: func(context.Context, time.Duration) {},
+			Stop: func() bool {
+				return ticks.Add(1) > 1
+			},
+		})
+		if !h.docker.containers["octo-journal-forward"].Running || h.docker.containers["octo-journal-forward"].Config["Image"] != "sha256:agent" {
+			t.Fatalf("expected running journal forwarder, got %+v", h.docker.containers["octo-journal-forward"])
+		}
+
+		var ticks2 atomic.Int32
+		h2 := newAgentHarness(func() (int, any) { return 404, map[string]any{"error": "not_rendered"} }, newAtomicClock(1_000), nil, nil, nil, "")
+		h2.docker.agentImage = nil
+		h2.meta.preemptedFn = func(context.Context, bool) (bool, error) { return true, nil }
+		RunVmGatewayAgent(context.Background(), h2.d, RunAgentOptions{
+			Sleep: func(context.Context, time.Duration) {},
+			Stop: func() bool {
+				return ticks2.Add(1) > 1
+			},
+		})
+		if h2.docker.containers["octo-journal-forward"] != nil || !h2.logs.contains("journal forwarding unavailable") || !h2.logs.contains("runtime bundle not rendered yet") {
+			t.Fatalf("expected graceful degradation logs, got %+v", h2.logs.entries)
+		}
+	})
+
+	t.Run("refreshes tokens on wall-clock jump and queues overlapping bundle refreshes", func(t *testing.T) {
+		clock := newAtomicClock(1_000)
+		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(bundleFixture(), nil) }, clock, nil, nil, nil, "")
+		h.meta.preemptedFn = func(context.Context, bool) (bool, error) { return true, nil }
+		var seq atomic.Int32
+		h.meta.identityTokenFn = func(_ context.Context, aud string) (string, error) {
+			n := seq.Add(1)
+			return aud + "-" + string(rune('0'+n)), nil
+		}
+
+		sleeping := make(chan struct{})
+		var sleepOnce sync.Once
+		releaseMain := make(chan struct{})
+		releaseWatch := make(chan struct{})
+		var watchTicks atomic.Int32
+		var stopFlag atomic.Bool
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			RunVmGatewayAgent(context.Background(), h.d, RunAgentOptions{
+				Interval: 60 * time.Second,
+				Sleep: func(ctx context.Context, _ time.Duration) {
+					stopFlag.Store(true)
+					sleepOnce.Do(func() { close(sleeping) })
+					select {
+					case <-releaseMain:
+					case <-ctx.Done():
+					}
+				},
+				Stop: func() bool { return stopFlag.Load() },
+				TokenWatchSleep: func(ctx context.Context, _ time.Duration) {
+					if watchTicks.Add(1) == 1 {
+						select {
+						case <-releaseWatch:
+						case <-ctx.Done():
+						}
+						return
+					}
+					<-ctx.Done()
+				},
+			})
+		}()
+
+		<-sleeping
+		beforeJump := seq.Load()
+		clock.Add(TokenClockJumpMs + 60_000)
+		close(releaseWatch)
+		waitUntil(t, 2*time.Second, func() bool { return seq.Load() > beforeJump })
+		waitUntil(t, 2*time.Second, func() bool { return h.logs.contains("wall-clock jump") })
+		close(releaseMain)
+		<-done
+
+		hQ := newAgentHarness(func() (int, any) { return runtimeReplyBody(bundleFixture(), nil) }, newAtomicClock(1_000), nil, nil, nil, "")
+		var audMu sync.Mutex
+		var audiences []string
+		firstStarted := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		hQ.meta.identityTokenFn = func(_ context.Context, aud string) (string, error) {
+			audMu.Lock()
+			audiences = append(audiences, aud)
+			n := len(audiences)
+			audMu.Unlock()
+			if n == 1 {
+				close(firstStarted)
+				<-releaseFirst
+			}
+			return "token-" + aud, nil
+		}
+		bundleA := bundleFixture()
+		bundleB := bundleFixture()
+		bundleB.Version = "v2"
+		bundleB.Volumes = append(bundleB.Volumes[:len(bundleB.Volumes)-2],
+			GatewayVmRuntimeVolume{Name: "gateway-broker-sa-token", Kind: "identityToken", Audience: "new-audience"},
+		)
+		refresher := CreateTokenRefresher(hQ.d)
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = refresher.Refresh(context.Background(), bundleA)
+		}()
+		<-firstStarted
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = refresher.Refresh(context.Background(), bundleB)
+		}()
+		time.Sleep(10 * time.Millisecond)
+		close(releaseFirst)
+		wg.Wait()
+		if got := hQ.afs.files["/srv/octogee/tokens/gateway-broker-sa-token/token"].content; got != "token-new-audience" {
+			t.Fatalf("token file = %q, audiences=%v", got, audiences)
+		}
+	})
+}
+
+func TestAgentConvergenceBehaviors(t *testing.T) {
+	t.Run("syncs desk identity, handles missing namespace, reports images and disk", func(t *testing.T) {
+		desk := map[string]any{
+			"builderName": "Bob Builder", "agentName": "Scout",
+			"look":     map[string]any{"style": "kit", "color": "#0ea5e9"},
+			"timeZone": nil,
+		}
+		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(homeBundleFixture(), nil) }, newAtomicClock(1_000), map[string]func() (int, any){
+			"/internal/fleet/configured-builder-bootstrap": func() (int, any) {
+				return 200, map[string]any{"bootstrap": map[string]any{"coachToken": "x", "desk": desk}}
+			},
+		}, nil, nil, "")
+		state, err := ConvergeOnce(context.Background(), h.d, InitialAgentState(), nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(h.afs.files["/srv/octogee/desktop-home/.config/octogee/desk.svg"].content, "<svg") {
+			t.Fatal("expected desk.svg")
+		}
+		_, _ = ConvergeOnce(context.Background(), h.d, state, nil, nil)
+		if len(h.callsBySuffix("/internal/fleet/configured-builder-bootstrap")) != 2 {
+			t.Fatal("expected bootstrap called again on converge")
+		}
+
+		noNS := homeBundleFixture()
+		noNS.Namespace = nil
+		hNoNS := newAgentHarness(func() (int, any) { return runtimeReplyBody(noNS, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
+		if _, err := ConvergeOnce(context.Background(), hNoNS.d, InitialAgentState(), nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if !hNoNS.logs.contains("carries no namespace") {
+			t.Fatalf("expected missing namespace log")
+		}
+
+		hImg := newAgentHarness(func() (int, any) { return runtimeReplyBody(bundleFixture(), nil) }, newAtomicClock(1_000), nil, nil, nil, "")
+		hImg.docker.containers["octogee-gateway"] = &fakeContainerEntry{
+			Running: true,
+			Config:  map[string]any{"Image": "registry.example/actual:older", "Env": []string{"SECRET=hidden"}},
+		}
+		if _, err := FetchRuntimeBundle(context.Background(), hImg.d, false); err != nil {
+			t.Fatal(err)
+		}
+		body := hImg.callsBySuffix("/internal/fleet/vm-runtime")[0].Body
+		if strings.Contains(body, "hidden") || !strings.Contains(body, `"running":true`) {
+			t.Fatalf("unexpected vm-runtime body: %s", body)
+		}
+
+		hDiskErr := newAgentHarness(func() (int, any) { return runtimeReplyBody(bundleFixture(), nil) }, newAtomicClock(1_000), nil, nil, func(p string) (GatewayVmDiskSample, error) {
+			if p == "/" {
+				return agentTestDisk, nil
+			}
+			return GatewayVmDiskSample{}, errors.New("ENOENT: statfs")
+		}, "")
+		if _, err := ConvergeOnce(context.Background(), hDiskErr.d, InitialAgentState(), nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if !hDiskErr.logs.contains("disk usage unavailable for /srv/octogee: ENOENT: statfs") {
+			t.Fatal("expected disk usage unavailable log")
+		}
+	})
+
+	t.Run("headroom checks, preloaded images, per-registry credentials, and secret-ref 404", func(t *testing.T) {
+		lowBundle := bundleFixture()
+		lowBundle.Volumes = append(lowBundle.Volumes, GatewayVmRuntimeVolume{Name: "builder-cache", Kind: "ephemeral"})
+		hLow := newAgentHarness(func() (int, any) { return runtimeReplyBody(lowBundle, nil) }, newAtomicClock(1_000), nil, nil, func(string) (GatewayVmDiskSample, error) {
+			return GatewayVmDiskSample{SizeBytes: agentTestDisk.SizeBytes, FreeBytes: 1024 * 1024 * 1024}, nil
+		}, "")
+		if _, err := ConvergeOnce(context.Background(), hLow.d, InitialAgentState(), nil, nil); err == nil || !strings.Contains(err.Error(), "boot headroom") {
+			t.Fatalf("expected boot headroom refusal, got %v", err)
+		}
+
+		imgRef := "registry.example/actual:deadbee@sha256:" + strings.Repeat("a", 64)
+		preBundle := bundleFixture()
+		preBundle.Init.Image = imgRef
+		for i := range preBundle.Containers {
+			preBundle.Containers[i].Image = imgRef
+		}
+		hPre := newAgentHarness(func() (int, any) { return runtimeReplyBody(preBundle, nil) }, newAtomicClock(1_000), nil, nil, nil, "")
+		hPre.meta.accessTokenFn = func(context.Context) (string, error) { return "", errors.New("registry token unavailable") }
+		plan, _ := PlanBundle(preBundle, PlanContext{StateRoot: hPre.d.StateRoot, InstanceID: "4242", DesktopAuth: true})
+		if err := ApplyBundle(context.Background(), hPre.d, preBundle, plan); err != nil {
+			t.Fatalf("preloaded image failed: %v", err)
+		}
+
+		secretPath := "projects/fixture/secrets/registry-pull/versions/3"
+		credBundle := bundleFixture()
+		credBundle.Init.Image = "registry.example:5000/operator/fix-perms:v1"
+		credBundle.Containers[0].Image = "us-central1-docker.pkg.dev/octogee/octogee/gateway:main.abc"
+		credBundle.Containers[1].Image = "ghcr.io/operator/gateway-edge:main.abc"
+		hCred := newAgentHarness(func() (int, any) { return runtimeReplyBody(credBundle, nil) }, newAtomicClock(1_000), nil, nil, nil, "registry.example:5000 secret-ref "+secretPath+"\n")
+		hCred.d.SecretManagerBase = "https://secretmanager.googleapis.com"
+		pulls := map[string]string{}
+		var pullsMu sync.Mutex
+		hCred.docker.override = func(ctx context.Context, method, reqPath string, body any, headers map[string]string) (*DockerResponse, bool, error) {
+			if strings.HasPrefix(reqPath, "/images/create") {
+				pullsMu.Lock()
+				pulls[reqPath] = headers["X-Registry-Auth"]
+				pullsMu.Unlock()
+			}
+			return nil, false, nil
+		}
+		hCred.extraFetch = func(req *http.Request, _ string) (*http.Response, bool, error) {
+			if strings.HasPrefix(req.URL.String(), "https://secretmanager.googleapis.com/") {
+				return jsonResponse(200, map[string]any{
+					"payload": map[string]any{"data": base64.StdEncoding.EncodeToString([]byte("robot:s3cret"))},
+				}), true, nil
+			}
+			return nil, false, nil
+		}
+		planCred, _ := PlanBundle(credBundle, PlanContext{StateRoot: hCred.d.StateRoot, InstanceID: "4242", DesktopAuth: true})
+		if err := ApplyBundle(context.Background(), hCred.d, credBundle, planCred); err != nil {
+			t.Fatalf("ApplyBundle with credentials: %v", err)
+		}
+		if len(pulls) != 3 {
+			t.Fatalf("expected 3 pulls, got %d", len(pulls))
+		}
+
+		h404 := newAgentHarness(func() (int, any) { return runtimeReplyBody(credBundle, nil) }, newAtomicClock(1_000), nil, nil, nil, "registry.example:5000 secret-ref "+secretPath+"\n")
+		h404.d.SecretManagerBase = "https://secretmanager.googleapis.com"
+		for i := range credBundle.Containers {
+			credBundle.Containers[i].Image = "registry.example:5000/operator/gateway:v1"
+		}
+		h404.extraFetch = func(req *http.Request, _ string) (*http.Response, bool, error) {
+			if strings.HasPrefix(req.URL.String(), "https://secretmanager.googleapis.com/") {
+				return jsonResponse(404, map[string]any{}), true, nil
+			}
+			return nil, false, nil
+		}
+		plan404, _ := PlanBundle(credBundle, PlanContext{StateRoot: h404.d.StateRoot, InstanceID: "4242", DesktopAuth: true})
+		if err := ApplyBundle(context.Background(), h404.d, credBundle, plan404); err == nil || !strings.Contains(err.Error(), "was not found") {
+			t.Fatalf("expected missing secret error, got %v", err)
+		}
+	})
+
+	t.Run("user claim create, rebind, reject, VNC probe, selective service update, and deferred image prune", func(t *testing.T) {
+		clock := newAtomicClock(1_000)
+		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(homeBundleFixture(), nil) }, clock, nil, nil, nil, "")
+		state, err := ConvergeOnce(context.Background(), h.d, InitialAgentState(), nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		claimRaw := h.afs.files["/srv/octogee/volumes/data/.openclaw/builder-claim.json"].content
+		if !strings.Contains(claimRaw, `"ownerUid":"uid-bob"`) {
+			t.Fatalf("unexpected claim: %s", claimRaw)
+		}
+		if state.PendingImagePrune == nil || state.PendingImagePrune.DueAt != 1_000+ImagePruneDeferMs {
+			t.Fatalf("unexpected PendingImagePrune: %+v", state.PendingImagePrune)
+		}
+		clock.Set(1_000 + ImagePruneDeferMs)
+		state, err = ConvergeOnce(context.Background(), h.d, state, nil, nil)
+		if err != nil || state.PendingImagePrune != nil {
+			t.Fatalf("expected prune executed, got %+v, %v", state.PendingImagePrune, err)
+		}
+
+		claimPath := "/srv/octogee/volumes/data/.openclaw/builder-claim.json"
+		for _, tc := range []struct {
+			name     string
+			override string
+			wantErr  string
+		}{
+			{"another owner", `{"schemaVersion":1,"gatewayId":"b-x","ownerUid":"uid-mallory","builderSlug":"bob","leaseId":null,"generation":null,"claimedAt":500,"overlayAppliedAt":null}`, "uid-mallory"},
+			{"another slug", `{"schemaVersion":1,"gatewayId":"b-x","ownerUid":"uid-bob","builderSlug":"mallory","leaseId":null,"generation":null,"claimedAt":500,"overlayAppliedAt":null}`, "mallory"},
+			{"malformed", `{"schemaVersion":7,"gatewayId":"b-x","ownerUid":"uid-bob","builderSlug":"bob","leaseId":null,"generation":null,"claimedAt":500,"overlayAppliedAt":null}`, "malformed"},
+		} {
+			hBad := newAgentHarness(func() (int, any) { return runtimeReplyBody(homeBundleFixture(), nil) }, newAtomicClock(1_000), nil, nil, nil, "")
+			hBad.afs.files[claimPath] = fakeAgentFile{content: tc.override, mode: 0o600}
+			if _, err := ConvergeOnce(context.Background(), hBad.d, InitialAgentState(), nil, nil); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("%s: expected error %q, got %v", tc.name, tc.wantErr, err)
+			}
+		}
+
+		hNoVNC := newAgentHarness(func() (int, any) { return runtimeReplyBody(bundleFixture(), nil) }, newAtomicClock(1_000), nil, nil, nil, "")
+		delete(hNoVNC.docker.hostBin, "octo-desktop-openclaw-vnc")
+		sNoVNC, err := ConvergeOnce(context.Background(), hNoVNC.d, InitialAgentState(), nil, nil)
+		if err != nil || sNoVNC.HostDesktopAuth == nil || *sNoVNC.HostDesktopAuth {
+			t.Fatalf("expected HostDesktopAuth=false, got %+v, %v", sNoVNC.HostDesktopAuth, err)
+		}
+		if !hNoVNC.logs.contains("OpenClaw desktop panel is unavailable on this computer") {
+			t.Fatal("expected unavailable VNC panel log")
+		}
+
+		hNoAgent := newAgentHarness(func() (int, any) { return runtimeReplyBody(bundleFixture(), nil) }, newAtomicClock(1_000), nil, nil, nil, "")
+		hNoAgent.docker.agentImage = nil
+		if _, err := ConvergeOnce(context.Background(), hNoAgent.d, InitialAgentState(), nil, nil); err == nil || !strings.Contains(err.Error(), "octo-gateway-agent container not found") {
+			t.Fatalf("expected missing agent container error, got %v", err)
+		}
+	})
+
+	t.Run("fresh checkpoint restore backoff, checkpoint scheduling, writer holds, and preemption", func(t *testing.T) {
+		clock := newAtomicClock(1_000)
+		required := &GatewayVmHomeCheckpoint{
+			Name: "20260905T101500Z.tar.gz", Size: 2048, SHA256: agentTestSHA,
+			InstanceID: strPtr("previous"), Generation: strPtr("9007199254740995"), CompletedAt: 1000,
+			Coverage: strPtr("builder-home-v2"), WriterProtocol: intPtr(2),
+		}
+		bReq := homeBundleFixture()
+		bReq.HomeRestoreCheckpoint = required
+		h := newAgentHarness(func() (int, any) { return runtimeReplyBody(bReq, nil) }, clock, map[string]func() (int, any){
+			"/internal/fleet/computer-home/download-url": func() (int, any) {
+				return 200, map[string]any{
+					"name": required.Name, "size": required.Size, "sha256": required.SHA256,
+					"instanceId": required.InstanceID, "generation": required.Generation, "completedAt": required.CompletedAt,
+					"coverage": "builder-home-v2", "writerProtocol": 2,
+					"download": agentTestCheckpoint["download"],
+				}
+			},
+		}, &struct {
+			entries []string
+			dirty   bool
+			gate    bool
+		}{entries: []string{}, gate: true}, nil, "")
+		h.d.Home.Fs.(*mockHomeFs).sha256Fn = func(string) (string, error) { return strings.Repeat("d", 64), nil }
+		if _, err := ConvergeOnce(context.Background(), h.d, InitialAgentState(), nil, nil); err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
+			t.Fatalf("expected sha256 mismatch, got %v", err)
+		}
+		clock.Add(HomeRestoreRetryMs - 1)
+		if _, err := ConvergeOnce(context.Background(), h.d, InitialAgentState(), nil, nil); err == nil || !strings.Contains(err.Error(), "retrying after") {
+			t.Fatalf("expected backoff error, got %v", err)
+		}
+		h.d.Home.Fs.(*mockHomeFs).sha256Fn = func(string) (string, error) { return agentTestSHA, nil }
+		clock.Add(1)
+		if _, err := ConvergeOnce(context.Background(), h.d, InitialAgentState(), nil, nil); err != nil {
+			t.Fatalf("retry after backoff failed: %v", err)
+		}
+		if h.homeState.gate {
+			t.Fatal("expected restore gate opened")
+		}
+
+		clock2 := newAtomicClock(1_000)
+		var sigMu sync.Mutex
+		sig := HomeCheckpointSignal{}
+		hHold := newAgentHarness(func() (int, any) {
+			sigMu.Lock()
+			s := sig
+			sigMu.Unlock()
+			return runtimeReplyBody(homeBundleFixture(), &s)
+		}, clock2, nil, &struct {
+			entries []string
+			dirty   bool
+			gate    bool
+		}{entries: []string{"README.md"}, dirty: true}, nil, "")
+		st, err := ConvergeOnce(context.Background(), hHold.d, InitialAgentState(), nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reqAt := int64(1_000)
+		sigMu.Lock()
+		sig = HomeCheckpointSignal{RequestedAt: &reqAt}
+		sigMu.Unlock()
+		st, err = ConvergeOnce(context.Background(), hHold.d, st, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range hHold.docker.containers {
+			if !c.Paused {
+				t.Fatal("expected all containers paused for final requested checkpoint")
+			}
+		}
+		sigMu.Lock()
+		sig = HomeCheckpointSignal{RequestedAt: nil, CompletedAt: &reqAt}
+		sigMu.Unlock()
+		_, err = ConvergeOnce(context.Background(), hHold.d, st, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range hHold.docker.containers {
+			if c.Paused {
+				t.Fatal("expected containers released when controller clears requestedAt")
+			}
+		}
+
+		hPreempt := newAgentHarness(func() (int, any) { return 200, map[string]any{} }, newAtomicClock(0), nil, nil, nil, "")
+		answers := []bool{false, true}
+		var asks []bool
+		hPreempt.meta.preemptedFn = func(_ context.Context, wait bool) (bool, error) {
+			asks = append(asks, wait)
+			a := answers[0]
+			answers = answers[1:]
+			return a, nil
+		}
+		WatchPreemption(context.Background(), hPreempt.d, WatchPreemptionOptions{
+			Sleep: func(context.Context, time.Duration) {},
+		})
+		if !reflect.DeepEqual(asks, []bool{false, true}) || len(hPreempt.callsBySuffix("/internal/fleet/vm-runtime")) != 1 {
+			t.Fatalf("preemption watch mismatch: asks=%v", asks)
+		}
+	})
+
+	t.Run("warm standby prefetches unbound images and transitions cleanly upon binding", func(t *testing.T) {
+		prefetchImg := "ghcr.io/octogee/gateway@sha256:" + strings.Repeat("a", 64)
+		h := newAgentHarness(func() (int, any) { return 404, map[string]any{} }, newAtomicClock(0), nil, nil, nil, "")
+		pulled := map[string]bool{}
+		var pullMu sync.Mutex
+		h.docker.override = func(_ context.Context, method, reqPath string, _ any, _ map[string]string) (*DockerResponse, bool, error) {
+			if method == http.MethodGet && strings.HasPrefix(reqPath, "/images/") {
+				img := strings.TrimSuffix(strings.TrimPrefix(reqPath, "/images/"), "/json")
+				pullMu.Lock()
+				has := pulled[img] || pulled[strings.ReplaceAll(img, "%3A", ":")]
+				pullMu.Unlock()
+				if has {
+					return &DockerResponse{Status: 200, Body: map[string]any{"RepoDigests": []string{prefetchImg}}}, true, nil
+				}
+				return &DockerResponse{Status: 404, Body: map[string]any{"message": "No such image"}}, true, nil
+			}
+			if method == http.MethodPost && strings.HasPrefix(reqPath, "/images/create?") {
+				pullMu.Lock()
+				pulled[prefetchImg] = true
+				pullMu.Unlock()
+			}
+			return nil, false, nil
+		}
+		h.d.GatewayID = ""
+		h.d.APIUrl = ""
+		h.d.PrefetchImages = []string{prefetchImg}
+		if !IsAgentUnbound(h.d) {
+			t.Fatal("expected IsAgentUnbound=true")
+		}
+		st, err := ConvergeOnce(context.Background(), h.d, InitialAgentState(), nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !pulled[prefetchImg] || len(h.calls) != 0 || len(h.docker.containers) != 0 {
+			t.Fatalf("unexpected standby behavior: pulled=%v calls=%d containers=%d", pulled, len(h.calls), len(h.docker.containers))
+		}
+		_ = st
+
+		poll := 0
+		var stopped atomic.Bool
+		h.meta.preemptedFn = func(context.Context, bool) (bool, error) {
+			time.Sleep(5 * time.Millisecond)
+			return false, nil
+		}
+		h.d.WaitForBinding = func(context.Context) (*WarmStandbyBinding, error) {
+			poll++
+			if poll == 1 {
+				return &WarmStandbyBinding{GatewayImage: prefetchImg}, nil
+			}
+			return &WarmStandbyBinding{GatewayID: "b-claimed", APIUrl: "http://172.20.7.7:3001", GatewayImage: prefetchImg}, nil
+		}
+		RunVmGatewayAgent(context.Background(), h.d, RunAgentOptions{
+			Interval: 30 * time.Second,
+			Sleep: func(_ context.Context, d time.Duration) {
+				if d >= 30*time.Second {
+					stopped.Store(true)
+				}
+			},
+			Stop: func() bool { return stopped.Load() },
+		})
+		if poll != 2 || len(h.callsBySuffix("/internal/fleet/vm-runtime")) < 1 {
+			t.Fatalf("expected transition to bound convergence, poll=%d", poll)
+		}
+	})
+}

@@ -16,6 +16,7 @@
     {
       "name": "vm-gateway-agent",
       "installs": "vm-gateway-agent",
+      "go": true,
       "run": "cd vm-gateway-agent\npnpm run typecheck\npnpm run build\npnpm test\n"
     },
     {
