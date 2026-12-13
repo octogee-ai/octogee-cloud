@@ -454,7 +454,7 @@ func NewChannelRunControlsHandler(cfg ChannelRunControlsConfig) http.Handler {
 			})
 			ctxT, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
-			resp, err := doInternalRequest(ctxT, cfg.HTTPClient, http.MethodPost, base+"/internal/openclaw/activity/channel-run-access", map[string]string{"content-type": "application/json"}, raw, cfg.TokenPath, true, getenv)
+			resp, err := doInternalRequest(ctxT, cfg.HTTPClient, http.MethodPost, base+"/internal/openclaw/activity/run-control-access", map[string]string{"content-type": "application/json"}, raw, cfg.TokenPath, true, getenv)
 			if err != nil {
 				return nil, err
 			}

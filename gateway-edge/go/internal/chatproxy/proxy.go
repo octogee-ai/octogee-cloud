@@ -1071,8 +1071,11 @@ func (b *HTTPRuntimeBroker) RedeemOpenClawWS(ctx context.Context, ticketID, purp
 		return RedeemOutcome{Kind: "unauthorized"}, nil
 	}
 	var out RedeemedOpenClawWS
-	if err := json.Unmarshal(raw, &out); err != nil || out.UID == "" || out.GatewayID == "" || out.GatewayURL == "" || out.ExpectedAgentID == "" {
+	if err := json.Unmarshal(raw, &out); err != nil || out.UID == "" || out.GatewayID != b.gatewayID || out.GatewayURL == "" || out.ExpectedAgentID == "" {
 		return RedeemOutcome{}, &BrokerError{Status: 502, Message: "malformed redeem response"}
+	}
+	if !out.validScopes(purpose) {
+		return RedeemOutcome{}, &BrokerError{Status: 502, Message: "malformed redeem scope"}
 	}
 	return RedeemOutcome{Kind: "redeemed", Redeemed: &out}, nil
 }
@@ -1121,7 +1124,7 @@ func (b *HTTPRuntimeBroker) GetActivityConversation(ctx context.Context, uid, ch
 		return nil, err
 	}
 	var conv ActivityConversation
-	if err := json.Unmarshal(raw, &conv); err != nil || conv.GatewayID != b.gatewayID {
+	if err := json.Unmarshal(raw, &conv); err != nil || conv.GatewayID != b.gatewayID || !conv.valid() || conv.ChannelID != channelID || conv.ThreadRootPostID != threadRootPostID {
 		return nil, &BrokerError{Status: 502, Message: "malformed activity conversation"}
 	}
 	return &conv, nil
@@ -1305,7 +1308,11 @@ func (p *ChatProxy) HandleHTTP(w http.ResponseWriter, r *http.Request) bool {
 	if !OwnsHTTPPath(stripped, origPath) {
 		return false
 	}
-	if origPath == FinalReplyIntakePath || origPath == ActivityIntakePath || origPath == DirectActivityTargetPath || origPath == VoiceMigrationPath || origPath == VoiceEventRelayPath {
+	if origPath == FinalReplyIntakePath || origPath == DirectActivityTargetPath {
+		p.handleNative(w, r)
+		return true
+	}
+	if origPath == ActivityIntakePath || origPath == VoiceMigrationPath || origPath == VoiceEventRelayPath {
 		auth.WriteJSONError(w, http.StatusServiceUnavailable, "service_unavailable")
 		return true
 	}
