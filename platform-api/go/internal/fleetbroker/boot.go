@@ -2,6 +2,9 @@ package fleetbroker
 
 import (
 	"errors"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/sourcerecovery"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 	"net/http"
 	"strings"
@@ -51,7 +54,40 @@ func handleOpenClawBoot(w http.ResponseWriter, r *http.Request, d FleetDeps, act
 			denied = "gateway_runtime_missing"
 			return nil
 		}
-		if root.RuntimeRestartFence["kind"] == "source-recovery" || strings.HasPrefix(action, "doctor-") {
+		if fence := root.RuntimeRestartFence; fence["kind"] == "source-recovery" {
+			store, ok := tx.(*PlatformStateFleetStore)
+			if !ok {
+				return sourcerecovery.ErrConflict
+			}
+			id := stringField(asObject(fence["doctor"]), "requestId")
+			if id == "" || strings.Contains(id, "/") {
+				return sourcerecovery.ErrConflict
+			}
+			op, e := tx.GetOperation(ctx, id)
+			if e != nil {
+				return e
+			}
+			if op == nil || op.Kind != "restart-gateway" || op.Input["gatewayId"] != b.GatewayID || op.Status != "running" && op.Status != "pending" || op.CompletedAt != nil || op.CancellationRequestedAt != nil || op.Input["restoreRecovery"] != nil {
+				return sourcerecovery.ErrConflict
+			}
+			authority, e := sourcerecovery.Capture(ctx, store.Store, root, id)
+			if e != nil {
+				return e
+			}
+			now := d.Now
+			if now == nil {
+				now = time.Now
+			}
+			boot := sourcerecovery.Boot{Gateway: b.GatewayID, Pod: b.PodName, UID: b.PodUID, Release: releaseKey, Action: action, Request: stringField(body, "requestId"), Verified: body["verifiedAgentIds"], Now: now().UnixMilli()}
+			reply, next, e := authority.Doctor(fence, asObject(op.Input["sourceRecovery"]), boot)
+			if e != nil {
+				return e
+			}
+			result = reply
+			if next != nil {
+				return store.Store.Gateways.CompareAndSetRuntimeRestartFence(ctx, b.GatewayID, fence, next)
+			}
+		} else if strings.HasPrefix(action, "doctor-") {
 			denied = "doctor_authority_required"
 			return nil
 		}
@@ -61,6 +97,10 @@ func handleOpenClawBoot(w http.ResponseWriter, r *http.Request, d FleetDeps, act
 		return nil
 	})
 	if err != nil {
+		if errors.Is(err, sourcerecovery.ErrConflict) {
+			server.WriteError(w, 409, "doctor_authority_required")
+			return
+		}
 		if errors.Is(err, ctx.Err()) {
 			return
 		}
