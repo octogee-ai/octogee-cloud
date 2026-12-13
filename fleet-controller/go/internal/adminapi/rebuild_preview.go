@@ -87,6 +87,15 @@ func ReadRebuildPlan(ctx context.Context, tx *platformstate.Store, u *platformst
 }
 func (q rebuildSelection) read(ctx context.Context, tx *platformstate.Store, now int64) (rebuildPreview, error) {
 	var p rebuildPreview
+	if q.environment {
+		pinned, err := HasDurableSelection(ctx, tx, q.uid)
+		if err != nil {
+			return p, err
+		}
+		if pinned {
+			return p, rebuildConflict("Builder has an accepted durable release selection")
+		}
+	}
 	o, err := readRebuildOwner(ctx, tx, q.uid, q.owner || q.environment, now)
 	if err != nil {
 		return p, err

@@ -224,7 +224,7 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("POST /operations/{id}/reconcile-held-native-source", handleOperationAction(&deps, "reconcile-held-native-source", true))
 	adminMux.HandleFunc("POST /operations/{id}/hold-native-return-for-shared-drain", handleOperationAction(&deps, "hold-native-return-for-shared-drain", true))
 
-	adminMux.HandleFunc("POST /users/{uid}/durable-rebuild/environment", handleEnqueueUserAction(&deps, "environment-builder-rebuild", http.StatusAccepted))
+	adminMux.HandleFunc("POST /users/{uid}/durable-rebuild/environment", handleEnvironmentRebuild(&deps))
 	adminMux.HandleFunc("POST /users/{uid}/durable-rebuild/wake", handleEnqueueUserAction(&deps, "pinned-durable-rebuild-wake", http.StatusAccepted))
 	adminMux.HandleFunc("POST /users/{uid}/durable-rebuild/prepare", handlePrepareRebuild(&deps, false))
 	adminMux.HandleFunc("POST /users/{uid}/durable-rebuild/preview", handleReviewRebuild(&deps, false, false))

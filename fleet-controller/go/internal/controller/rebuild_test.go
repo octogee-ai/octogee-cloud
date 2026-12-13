@@ -91,7 +91,23 @@ func testRebuild(t *testing.T, d *deploymentReconciler, payload map[string]any, 
 	body["sourcePayloadHash"] = strings.Repeat("f", 64)
 	api("POST", "prepare", body, 409)
 	body["sourcePayloadHash"] = target.PayloadHash
+	env := func(want int, expected string) {
+		t.Helper()
+		data, e := json.Marshal(body)
+		check(e)
+		req := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/durable-rebuild/environment", strings.NewReader(string(data)))
+		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		var out map[string]any
+		if rec.Code != want || json.Unmarshal(rec.Body.Bytes(), &out) != nil || expected != "" && out["status"] != expected {
+			t.Fatalf("environment reply %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	env(200, "use-live-deploy")
 	first := api("POST", "prepare", body, 202)
+	env(409, "")
 	second := api("POST", "prepare", body, 202)
 	candidate := textField(first, "toGatewayId")
 	if candidate == "" || candidate == id || second["toGatewayId"] != candidate {
