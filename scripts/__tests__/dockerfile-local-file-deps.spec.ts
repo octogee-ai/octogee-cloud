@@ -15,7 +15,6 @@ const dockerfiles = [...new Set(PLATFORMS.flatMap((platform: string) =>
 const CORE_SERVICE_DOCKERFILES = [
   "fleet-controller/Dockerfile",
   "gateway-edge/Dockerfile",
-  "llm-broker/Dockerfile",
   "platform-api/Dockerfile",
   "provisioning-service/Dockerfile",
 ] as const;

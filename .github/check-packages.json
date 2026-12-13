@@ -53,7 +53,8 @@
     {
       "name": "llm-broker",
       "installs": "llm-broker",
-      "run": "cd llm-broker\npnpm run typecheck\npnpm test\n"
+      "go": true,
+      "run": "cd llm-broker\npnpm run typecheck\npnpm test\n(cd go && test -z \"$(gofmt -l .)\" && go vet ./... && go test -race -timeout 60s ./...)\n"
     },
     {
       "name": "npm-cache-proxy",

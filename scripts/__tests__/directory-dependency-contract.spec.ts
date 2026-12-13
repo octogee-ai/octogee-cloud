@@ -55,11 +55,10 @@ describe("workspace dependency repository contract", () => {
     expect(workspace).toContain("re2: false");
   });
 
-  it("copies workspace manifests before pnpm install and builds libraries from source in service Dockerfiles", () => {
+  it("copies workspace manifests before pnpm install and builds libraries from source in Node service Dockerfiles", () => {
     const sharedOnly = new Set(["npm-cache-proxy", "gateway-router", "mattermost-callback-router"]);
     for (const service of [
       "platform-api",
-      "llm-broker",
       "npm-cache-proxy",
       "gateway-router",
       "mattermost-callback-router",
