@@ -5,13 +5,20 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/agentruntimedirs"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/deskcontrol"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/ephemeralwriter"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/exporter"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/giteabrokerprobe"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/githubcliauth"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/hobbyrecovery"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/lockrecovery"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/maintgate"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/octoproject"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/openclawboot"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/projectstorage"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/secretresolver"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/supervise"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/toolchainhydrator"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/userclaim"
@@ -33,6 +40,16 @@ var subcommands = map[string]runnerFn{
 	"user-identity":                             useridentity.Run,
 	"github-cli-auth-hydrate":                   githubcliauth.Run,
 	"isolated-toolchain-hydrator":               toolchainhydrator.Run,
+	"gitea-broker-probe":                        giteabrokerprobe.Run,
+	"openclaw-boot-sentinel":                    openclawboot.Run,
+	"source-transfer-stage":                     sourcetransferstage.Run,
+	"hobby-recovery-home":                       hobbyrecovery.RunHome,
+	"hobby-recovery-verify":                     hobbyrecovery.RunVerify,
+	"ensure-configured-agent-runtime-dirs":      agentruntimedirs.Run,
+	"isolated-toolchain-command":                toolchainhydrator.RunCommand,
+	"octo-desk":                                 deskcontrol.RunOctoDesk,
+	"octo-desktop-style":                        deskcontrol.RunOctoDesktopStyle,
+	"octo-project":                              octoproject.Run,
 }
 
 func resolveDispatch(argv []string) (runnerFn, []string, int, bool) {

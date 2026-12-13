@@ -1,2 +1,2 @@
 #!/bin/sh
-exec /octogee/scripts/node_modules/.bin/tsx /octogee/scripts/entrypoints/octo-desktop-style.ts "$@"
+exec /octogee/gateway/bundled-entrypoint-runner.sh /octogee/scripts/entrypoints/octo-desktop-style.ts "$@"

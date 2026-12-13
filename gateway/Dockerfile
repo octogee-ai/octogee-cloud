@@ -63,6 +63,8 @@ FROM golang:1.27.4-alpine@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2
 ARG TARGETOS=linux
 ARG TARGETARCH
 WORKDIR /src
+COPY gateway-supervisor/go/go.mod gateway-supervisor/go/go.sum /src/
+RUN go mod download
 COPY gateway-supervisor/go/ /src/
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -trimpath -ldflags="-s -w" -o /out/octogee-supervisor .
 

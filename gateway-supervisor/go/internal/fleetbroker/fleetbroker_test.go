@@ -262,4 +262,97 @@ func TestFleetBrokerClientMethodsAndDenials(t *testing.T) {
 	if !IsGatewayBindingMismatch(mismatchErr) || IsGatewayBindingMismatch(errors.New("other")) {
 		t.Fatal("IsGatewayBindingMismatch failed")
 	}
+	if !IsNotFound(&HTTPError{Status: http.StatusNotFound}) || IsNotFound(mismatchErr) {
+		t.Fatal("IsNotFound failed")
+	}
+}
+
+func TestFleetBrokerWave3Methods(t *testing.T) {
+	dir := t.TempDir()
+	credPath := filepath.Join(dir, "cred")
+	if err := os.WriteFile(credPath, []byte("cred-tok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	pl := newPipeListener()
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/internal/fleet/assigned-users":
+				if body["completeOnly"] != false || body["gatewayId"] != "gw-alice" {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				_, _ = w.Write([]byte(`{"users":[{"uid":"u1","slug":"alice","contextTemplateKey":"default","planInputs":{},"persona":null}]}`))
+			case "/internal/fleet/openclaw-boot/claim":
+				_, _ = w.Write([]byte(`{"action":"doctor","sourceDoctor":{"requestId":"req-1","agentIds":["octogee-alice-coach"],"postgresAgentStores":[{"agentId":"octogee-alice-coach","storeId":"s1","schema":"sch1"}],"schedulerStateRecovery":true}}`))
+			case "/internal/fleet/openclaw-boot/doctor-current":
+				w.WriteHeader(http.StatusNoContent)
+			case "/internal/fleet/openclaw-boot/doctor-complete":
+				w.WriteHeader(http.StatusNoContent)
+			case "/internal/fleet/openclaw-boot/healthy":
+				w.WriteHeader(http.StatusNoContent)
+			case "/internal/fleet/blob/materialization/manifest/read-url":
+				_, _ = w.Write([]byte(`{"url":"https://signed.test/manifest","method":"GET","gcsPath":"customers/alice/projects/app/.files/manifest.json","expiresAt":"2026-12-13T00:00:00Z"}`))
+			case "/internal/fleet/blob/materialization/read-url":
+				_, _ = w.Write([]byte(`{"download":{"url":"https://signed.test/blob","method":"GET","gcsPath":"customers/alice/projects/app/a.png","expiresAt":"2026-12-13T00:00:00Z"},"generation":"17","size":3,"md5Hash":"kAFQmDzST7DWlj99KOF/cg=="}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}),
+	}
+	go func() { _ = srv.Serve(pl) }()
+	defer func() {
+		_ = srv.Close()
+		_ = pl.Close()
+	}()
+
+	env := map[string]string{
+		"FLEET_BROKER_URL":                      "http://pipe",
+		"OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH": credPath,
+	}
+	client := NewClient("gw-alice", "rev-1", ClientOptions{
+		LookupEnv:  func(k string) string { return env[k] },
+		HTTPClient: &http.Client{Transport: &http.Transport{DialContext: pl.DialContext}},
+	})
+
+	users, err := client.AssignedUsers(context.Background(), false)
+	if err != nil || len(users) != 1 || users[0].Slug != "alice" {
+		t.Fatalf("AssignedUsers = %+v, %v", users, err)
+	}
+
+	claim, err := client.ClaimOpenClawBoot(context.Background(), OpenClawBootClaimInput{
+		ReleaseKey:    "rel-1",
+		OpenClawBuild: strings.Repeat("a", 40),
+	})
+	if err != nil || claim.Action != "doctor" || claim.SourceDoctor == nil || !claim.SourceDoctor.SchedulerStateRecovery {
+		t.Fatalf("ClaimOpenClawBoot = %+v, %v", claim, err)
+	}
+	if err := client.AssertOpenClawDoctor(context.Background(), OpenClawDoctorAssertInput{ReleaseKey: "rel-1", RequestID: "req-1"}); err != nil {
+		t.Fatalf("AssertOpenClawDoctor: %v", err)
+	}
+	if err := client.CompleteOpenClawDoctor(context.Background(), OpenClawDoctorCompleteInput{
+		ReleaseKey:       "rel-1",
+		RequestID:        "req-1",
+		VerifiedAgentIDs: []string{"octogee-alice-coach"},
+	}); err != nil {
+		t.Fatalf("CompleteOpenClawDoctor: %v", err)
+	}
+	if err := client.CompleteOpenClawBoot(context.Background(), OpenClawBootClaimInput{ReleaseKey: "rel-1"}); err != nil {
+		t.Fatalf("CompleteOpenClawBoot: %v", err)
+	}
+
+	manifestURL, err := client.WorkspaceManifestReadURL(context.Background(), "alice", "app")
+	if err != nil || manifestURL.URL != "https://signed.test/manifest" {
+		t.Fatalf("WorkspaceManifestReadURL = %+v, %v", manifestURL, err)
+	}
+	blobURL, err := client.BlobMaterializationReadURL(context.Background(), BlobMaterializationReadInput{
+		Slug: "alice", Path: "projects/app/a.png", Size: 3,
+	})
+	if err != nil || blobURL.Generation != "17" || blobURL.Size != 3 {
+		t.Fatalf("BlobMaterializationReadURL = %+v, %v", blobURL, err)
+	}
 }

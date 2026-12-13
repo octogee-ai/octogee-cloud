@@ -53,6 +53,11 @@ func IsGatewayBindingMismatch(err error) bool {
 		httpErr.DenialReason == GatewayBindingMismatchReason
 }
 
+func IsNotFound(err error) bool {
+	var httpErr *HTTPError
+	return errors.As(err, &httpErr) && httpErr.Status == http.StatusNotFound
+}
+
 func IsLoopbackOrigin(rawURL string) bool {
 	u, err := url.Parse(rawURL)
 	if err != nil {
@@ -505,4 +510,334 @@ func (c *Client) SetToolchainStatus(ctx context.Context, uid string, status stri
 		"uid":       uid,
 		"status":    status,
 	}, nil)
+}
+
+type AssignedUserSnapshot struct {
+	UID                string
+	Slug               string
+	ContextTemplateKey string
+	PlanInputs         map[string]any
+	Persona            map[string]any
+}
+
+func parseUserSnapshot(v any) (AssignedUserSnapshot, error) {
+	row, ok := v.(map[string]any)
+	if !ok || row == nil {
+		return AssignedUserSnapshot{}, errors.New("fleet-broker user snapshot carries no planInputs; the API predates this gateway image")
+	}
+	planInputs, ok := row["planInputs"].(map[string]any)
+	if !ok || planInputs == nil {
+		return AssignedUserSnapshot{}, errors.New("fleet-broker user snapshot carries no planInputs; the API predates this gateway image")
+	}
+	ctk, ok := row["contextTemplateKey"].(string)
+	if !ok || ctk == "" {
+		return AssignedUserSnapshot{}, errors.New("fleet-broker user snapshot carries no contextTemplateKey; the API predates this gateway image")
+	}
+	rawPersona, hasPersona := row["persona"]
+	var persona map[string]any
+	if !hasPersona {
+		return AssignedUserSnapshot{}, errors.New("fleet-broker user snapshot carries no persona; the API predates this gateway image")
+	}
+	if rawPersona != nil {
+		p, ok := rawPersona.(map[string]any)
+		if !ok || p == nil {
+			return AssignedUserSnapshot{}, errors.New("fleet-broker user snapshot carries no persona; the API predates this gateway image")
+		}
+		persona = p
+	}
+	uid, _ := row["uid"].(string)
+	slug, _ := row["slug"].(string)
+	return AssignedUserSnapshot{
+		UID:                uid,
+		Slug:               slug,
+		ContextTemplateKey: ctk,
+		PlanInputs:         planInputs,
+		Persona:            persona,
+	}, nil
+}
+
+func (c *Client) AssignedUsers(ctx context.Context, completeOnly bool) ([]AssignedUserSnapshot, error) {
+	headers, err := c.gatewayCredentialHeaders()
+	if err != nil {
+		return nil, err
+	}
+	raw, err := c.postJSON(ctx, "/internal/fleet/assigned-users", map[string]any{
+		"gatewayId":    c.gatewayID,
+		"revisionId":   c.revisionID,
+		"completeOnly": completeOnly,
+	}, headers, false)
+	if err != nil {
+		return nil, err
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, errors.New("fleet-broker invalid assigned-user roster")
+	}
+	rows, ok := doc["users"].([]any)
+	if !ok {
+		return nil, errors.New("fleet-broker invalid assigned-user roster")
+	}
+	out := make([]AssignedUserSnapshot, 0, len(rows))
+	for _, row := range rows {
+		snap, err := parseUserSnapshot(row)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, snap)
+	}
+	return out, nil
+}
+
+type OpenClawBootClaimInput struct {
+	ReleaseKey    string
+	OpenClawBuild string
+}
+
+type PostgresAgentStoreAnchor struct {
+	AgentID string `json:"agentId"`
+	StoreID string `json:"storeId"`
+	Schema  string `json:"schema"`
+}
+
+type SourceDoctorRequest struct {
+	RequestID              string
+	AgentIDs               []string
+	HasPostgresAgentStores bool
+	PostgresAgentStores    []PostgresAgentStoreAnchor
+	HasSchedulerRecovery   bool
+	SchedulerStateRecovery bool
+}
+
+type OpenClawBootClaim struct {
+	Action       string
+	SourceDoctor *SourceDoctorRequest
+}
+
+type OpenClawDoctorCompleteInput struct {
+	ReleaseKey       string
+	RequestID        string
+	VerifiedAgentIDs []string
+}
+
+type OpenClawDoctorAssertInput struct {
+	ReleaseKey string
+	RequestID  string
+}
+
+func parseSourceDoctorClaim(raw any) (*SourceDoctorRequest, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	m, ok := raw.(map[string]any)
+	if !ok || m == nil {
+		return nil, errors.New("invalid source Doctor request")
+	}
+	reqID, _ := m["requestId"].(string)
+	rawIDs, hasIDs := m["agentIds"].([]any)
+	var agentIDs []string
+	if hasIDs {
+		agentIDs = make([]string, 0, len(rawIDs))
+		for _, item := range rawIDs {
+			s, ok := item.(string)
+			if !ok {
+				return nil, errors.New("invalid source Doctor request")
+			}
+			agentIDs = append(agentIDs, s)
+		}
+	}
+	rawStores, hasStoresField := m["postgresAgentStores"]
+	var stores []PostgresAgentStoreAnchor
+	hasStores := hasStoresField && rawStores != nil
+	if hasStores {
+		arr, ok := rawStores.([]any)
+		if !ok {
+			return nil, errors.New("invalid source Doctor request")
+		}
+		stores = make([]PostgresAgentStoreAnchor, 0, len(arr))
+		for _, item := range arr {
+			sm, ok := item.(map[string]any)
+			if !ok || sm == nil {
+				return nil, errors.New("invalid source Doctor request")
+			}
+			aid, _ := sm["agentId"].(string)
+			sid, _ := sm["storeId"].(string)
+			sch, _ := sm["schema"].(string)
+			stores = append(stores, PostgresAgentStoreAnchor{
+				AgentID: aid,
+				StoreID: sid,
+				Schema:  sch,
+			})
+		}
+	}
+	rawSched, hasSched := m["schedulerStateRecovery"]
+	schedVal := false
+	if hasSched {
+		b, ok := rawSched.(bool)
+		if !ok {
+			return nil, errors.New("invalid source Doctor request")
+		}
+		schedVal = b
+	}
+	return &SourceDoctorRequest{
+		RequestID:              reqID,
+		AgentIDs:               agentIDs,
+		HasPostgresAgentStores: hasStores,
+		PostgresAgentStores:    stores,
+		HasSchedulerRecovery:   hasSched,
+		SchedulerStateRecovery: schedVal,
+	}, nil
+}
+
+func (c *Client) ClaimOpenClawBoot(ctx context.Context, input OpenClawBootClaimInput) (OpenClawBootClaim, error) {
+	headers, err := c.gatewayCredentialHeaders()
+	if err != nil {
+		return OpenClawBootClaim{}, err
+	}
+	body := map[string]any{
+		"gatewayId":  c.gatewayID,
+		"revisionId": c.revisionID,
+		"releaseKey": input.ReleaseKey,
+	}
+	if input.OpenClawBuild != "" {
+		body["openclawBuild"] = input.OpenClawBuild
+	}
+	raw, err := c.postJSON(ctx, "/internal/fleet/openclaw-boot/claim", body, headers, false)
+	if err != nil {
+		return OpenClawBootClaim{}, err
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return OpenClawBootClaim{}, err
+	}
+	action, _ := doc["action"].(string)
+	sd, err := parseSourceDoctorClaim(doc["sourceDoctor"])
+	if err != nil {
+		return OpenClawBootClaim{}, err
+	}
+	return OpenClawBootClaim{
+		Action:       action,
+		SourceDoctor: sd,
+	}, nil
+}
+
+func (c *Client) CompleteOpenClawDoctor(ctx context.Context, input OpenClawDoctorCompleteInput) error {
+	headers, err := c.gatewayCredentialHeaders()
+	if err != nil {
+		return err
+	}
+	return c.postNoContent(ctx, "/internal/fleet/openclaw-boot/doctor-complete", map[string]any{
+		"gatewayId":        c.gatewayID,
+		"revisionId":       c.revisionID,
+		"releaseKey":       input.ReleaseKey,
+		"requestId":        input.RequestID,
+		"verifiedAgentIds": input.VerifiedAgentIDs,
+	}, headers)
+}
+
+func (c *Client) AssertOpenClawDoctor(ctx context.Context, input OpenClawDoctorAssertInput) error {
+	headers, err := c.gatewayCredentialHeaders()
+	if err != nil {
+		return err
+	}
+	return c.postNoContent(ctx, "/internal/fleet/openclaw-boot/doctor-current", map[string]any{
+		"gatewayId":  c.gatewayID,
+		"revisionId": c.revisionID,
+		"releaseKey": input.ReleaseKey,
+		"requestId":  input.RequestID,
+	}, headers)
+}
+
+func (c *Client) CompleteOpenClawBoot(ctx context.Context, input OpenClawBootClaimInput) error {
+	headers, err := c.gatewayCredentialHeaders()
+	if err != nil {
+		return err
+	}
+	body := map[string]any{
+		"gatewayId":  c.gatewayID,
+		"revisionId": c.revisionID,
+		"releaseKey": input.ReleaseKey,
+	}
+	if input.OpenClawBuild != "" {
+		body["openclawBuild"] = input.OpenClawBuild
+	}
+	return c.postNoContent(ctx, "/internal/fleet/openclaw-boot/healthy", body, headers)
+}
+
+type BlobSignedURL struct {
+	Storage         string            `json:"storage,omitempty"`
+	URL             string            `json:"url"`
+	Method          string            `json:"method"`
+	GCSPath         string            `json:"gcsPath"`
+	ExpiresAt       string            `json:"expiresAt"`
+	RequiredHeaders map[string]string `json:"requiredHeaders,omitempty"`
+}
+
+type BlobMaterializationReadInput struct {
+	Slug      string
+	Path      string
+	Size      int64
+	SHA256    string
+	Workspace bool
+}
+
+type BlobMaterialization struct {
+	Download   BlobSignedURL `json:"download"`
+	Generation string        `json:"generation"`
+	Size       int64         `json:"size"`
+	MD5Hash    string        `json:"md5Hash"`
+}
+
+func (c *Client) WorkspaceManifestReadURL(ctx context.Context, slug, projectSlug string) (BlobSignedURL, error) {
+	routePath := "/internal/fleet/blob/manifest/read-url"
+	body := map[string]any{
+		"gatewayId": c.gatewayID,
+		"slug":      slug,
+	}
+	var headers map[string]string
+	if projectSlug != "" {
+		routePath = "/internal/fleet/blob/materialization/manifest/read-url"
+		body["projectSlug"] = projectSlug
+		var err error
+		headers, err = c.gatewayCredentialHeaders()
+		if err != nil {
+			return BlobSignedURL{}, err
+		}
+	}
+	raw, err := c.postJSON(ctx, routePath, body, headers, false)
+	if err != nil {
+		return BlobSignedURL{}, err
+	}
+	var res BlobSignedURL
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return BlobSignedURL{}, err
+	}
+	return res, nil
+}
+
+func (c *Client) BlobMaterializationReadURL(ctx context.Context, input BlobMaterializationReadInput) (BlobMaterialization, error) {
+	headers, err := c.gatewayCredentialHeaders()
+	if err != nil {
+		return BlobMaterialization{}, err
+	}
+	body := map[string]any{
+		"gatewayId": c.gatewayID,
+		"slug":      input.Slug,
+		"path":      input.Path,
+		"size":      input.Size,
+	}
+	if input.SHA256 != "" {
+		body["sha256"] = input.SHA256
+	}
+	if input.Workspace {
+		body["workspace"] = true
+	}
+	raw, err := c.postJSON(ctx, "/internal/fleet/blob/materialization/read-url", body, headers, false)
+	if err != nil {
+		return BlobMaterialization{}, err
+	}
+	var res BlobMaterialization
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return BlobMaterialization{}, err
+	}
+	return res, nil
 }

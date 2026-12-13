@@ -1,4 +1,4 @@
 #!/bin/sh
-exec /octogee/scripts/node_modules/.bin/tsx \
+exec /octogee/gateway/bundled-entrypoint-runner.sh \
   /octogee/scripts/entrypoints/isolated-toolchain-command.ts \
   "$(basename "$0")" "$@"

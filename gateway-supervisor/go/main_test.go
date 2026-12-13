@@ -16,6 +16,16 @@ func TestResolveDispatch(t *testing.T) {
 		"user-identity",
 		"github-cli-auth-hydrate",
 		"isolated-toolchain-hydrator",
+		"gitea-broker-probe",
+		"openclaw-boot-sentinel",
+		"source-transfer-stage",
+		"hobby-recovery-home",
+		"hobby-recovery-verify",
+		"ensure-configured-agent-runtime-dirs",
+		"isolated-toolchain-command",
+		"octo-desk",
+		"octo-desktop-style",
+		"octo-project",
 	}
 
 	for _, name := range supported {
