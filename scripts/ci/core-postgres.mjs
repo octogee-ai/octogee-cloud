@@ -146,6 +146,7 @@ export function runCorePostgresChecks() {
     recordStepFailure(failures, "PostgreSQL integration failed", () => run("npm", ["test", "--", ...specifications, "--maxWorkers=1", "--no-file-parallelism"], { cwd: join(root, "core"), env }));
     recordStepFailure(failures, "PostgreSQL state pin-roll failed", () => runStatePinRollCheck({ bin, connection, data, directory, socket, checkout, env, run, server }));
     recordStepFailure(failures, "Go core PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "120s", "-count=1", "./..."], { cwd: join(root, "core/go"), env }));
+    recordStepFailure(failures, "Go fleet PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "120s", "-count=1", "-run", "^TestPostgres", "./internal/controller"], { cwd: join(root, "fleet-controller/go"), env }));
     if (failures.length) throw new Error(failures.join("\n"));
   } finally {
     try {

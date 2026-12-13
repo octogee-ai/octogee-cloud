@@ -20,6 +20,10 @@ describe("package checks selected before runner allocation", () => {
     ]);
   });
 
+  it("runs the shared PostgreSQL job for the Go controller", () => {
+    expect(names(["fleet-controller/go/internal/controller/worker.go"])).toEqual(expect.arrayContaining(["core", "libraries"]));
+  });
+
   it("includes build consumers and combines changed components", () => {
     expect(names(["llm-broker/src/index.ts", "fleet-controller/src/index.ts"])).toEqual([
       "scripts", "llm-broker", "platform-api", "tests", "release-artifacts", "libraries",

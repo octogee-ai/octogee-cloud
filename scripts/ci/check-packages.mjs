@@ -21,6 +21,7 @@ export function checkPackages(paths, full = false) {
     if (/(?:^|\/)(?:package(?:-lock)?\.json|pnpm-(?:lock|workspace)\.yaml)$/.test(path)) return matrix;
     if (services.has(component)) {
       changed.add(component);
+      if (path.startsWith("fleet-controller/go/")) changed.add("core");
       continue;
     }
     const extra = scopedExtras.get(component);
