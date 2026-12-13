@@ -14,6 +14,11 @@ import (
 )
 
 type sharedRetarget struct {
+	inventory                []platformstate.AgentStoreRecord
+	resetInventory           bool
+	cleanup                  *RetargetStores
+	cleanupPlan              map[string]any
+	fence                    map[string]any
 	op                       *platformstate.OperationRecord
 	uid, slug, from, old, to string
 	epoch                    int
@@ -79,7 +84,7 @@ func (s *sharedRetarget) custody(ctx context.Context, tx *platformstate.Store) (
 	}
 	attempt := maps.Clone(op.RestoreAttempt)
 	delete(attempt, "freshRuntimeStoreReceipt")
-	if !retired || len(active) != 1 || active[0].ID != op.ID || !reflect.DeepEqual(attempt, u.Fences.RestoreFence) || !reflect.DeepEqual(attempt["rebuildActivationScope"], RebuildActivationScope(u)) {
+	if !retired || len(active) != 1 || active[0].ID != op.ID || !reflect.DeepEqual(attempt, u.Fences.RestoreFence) && !reflect.DeepEqual(op.RestoreAttempt, u.Fences.RestoreFence) || !reflect.DeepEqual(attempt["rebuildActivationScope"], RebuildActivationScope(u)) {
 		return nil, invalid
 	}
 	stores, err := tx.AgentStores.List(ctx, s.uid)
@@ -90,13 +95,9 @@ func (s *sharedRetarget) custody(ctx context.Context, tx *platformstate.Store) (
 	if err != nil || rebuildDigest(agents) != rebuildDigest(rebuildMap(attempt["sharedSourceExclusion"])["excludedAgentIds"]) {
 		return nil, rebuildConflict("Shared rebuild agent roster changed")
 	}
-	if op.RestoreAttempt["freshRuntimeStoreReceipt"] != nil {
-		return nil, rebuildRefusal(503, "Retarget requires verified uncommitted store cleanup")
-	}
-	for _, row := range stores {
-		if ptrStringValue(row.GatewayID) != s.from || row.AssignmentEpoch != nil && (*row.AssignmentEpoch > s.epoch || row.Kind == "agent" && slices.Contains(agents, row.AgentID) && *row.AssignmentEpoch != s.epoch) {
-			return nil, rebuildConflict("Agent stores changed after exclusion")
-		}
+	s.fence = u.Fences.RestoreFence
+	if err = s.readInventory(effectiveShard(u.AgentStoreShardID), stores, agents); err != nil {
+		return nil, err
 	}
 	rows, err := tx.Gateways.ListAssignmentsForUID(ctx, s.uid)
 	if err != nil {
@@ -194,18 +195,24 @@ func readSharedRetarget(ctx context.Context, tx *platformstate.Store, id, to str
 		return nil, invalid
 	}
 	s.plan = map[string]any{"operationId": id, "uid": s.uid, "slug": s.slug, "fromGatewayId": s.from, "oldTargetGatewayId": s.old, "toGatewayId": s.to, "sourceAssignmentEpoch": s.epoch, "targetAssignmentEpoch": s.epoch + 1, "parkedAt": op.StallPark["parkedAt"], "oldTargetRelease": op.Input["targetRelease"], "targetRelease": pin, "plannedSharedRestore": map[string]any{"targetPodUid": pod["uid"], "targetPodName": pod["name"]}}
+	if s.cleanup != nil {
+		s.plan["uncommittedFreshStoreCleanup"] = s.cleanupPlan
+	}
 	return s, nil
 }
 
-func (s *sharedRetarget) apply(ctx context.Context, tx *platformstate.Store, actor, reason, audit string, now int64) (map[string]any, error) {
+func (s *sharedRetarget) apply(ctx context.Context, tx *platformstate.Store, actor, reason, audit string, now int64, cleaned map[string]any) (map[string]any, error) {
 	op, t, b := s.op, s.transfer, s.prior
-	if audit == "" || actor == "" || reason == "" {
+	if s.cleanup != nil && cleaned == nil || audit == "" || actor == "" || reason == "" {
 		return nil, rebuildConflict("Retarget requires an audited request")
 	}
 	if err := tx.Gateways.DeleteAssignment(ctx, s.old, s.uid, &platformstate.GatewayAssignmentFence{Revision: b.Revision, Epoch: &b.Epoch, States: []string{"migrating"}}); err != nil {
 		return nil, err
 	}
-	if err := tx.Users.SetFence(ctx, s.uid, "restoreFence", platformstate.Clear, op.RestoreAttempt); err != nil {
+	if err := s.restoreInventory(ctx, tx); err != nil {
+		return nil, err
+	}
+	if err := tx.Users.SetFence(ctx, s.uid, "restoreFence", platformstate.Clear, s.fence); err != nil {
 		return nil, err
 	}
 	if err := tx.ScheduleTransfers.Patch(ctx, s.uid, t.MigrationID, map[string]any{"targetGatewayId": s.to}, t.Revision); err != nil {
@@ -216,6 +223,9 @@ func (s *sharedRetarget) apply(ctx context.Context, tx *platformstate.Store, act
 	delete(saved, "targetSchedulerMigrationId")
 	i := maps.Clone(op.Input)
 	i["retargetedFrom"] = map[string]any{"toGatewayId": s.old, "targetRelease": i["targetRelease"], "plannedSharedRestore": i["plannedSharedRestore"], "auditId": audit, "at": now}
+	if cleaned != nil {
+		rebuildMap(i["retargetedFrom"])["uncommittedFreshStoreCleanup"] = cleaned
+	}
 	i["toGatewayId"], i["targetRelease"], i["plannedSharedRestore"] = s.to, s.plan["targetRelease"], s.plan["plannedSharedRestore"]
 	park := maps.Clone(op.StallPark)
 	park["resumedAt"], park["resumedBy"], park["resumeReason"], park["resumeAuditId"] = now, actor, reason, audit
@@ -225,6 +235,9 @@ func (s *sharedRetarget) apply(ctx context.Context, tx *platformstate.Store, act
 	}
 	out := maps.Clone(s.plan)
 	out["auditId"], out["park"] = audit, park
+	if cleaned != nil {
+		out["uncommittedFreshStoreCleanupResult"] = cleaned
+	}
 	return out, nil
 }
 
@@ -261,21 +274,28 @@ func handleRetargetSharedRebuild(deps *ServerDeps) http.HandlerFunc {
 		}
 		plan := s.plan
 		target := map[string]any{"operationId": id, "uid": s.uid, "fromGatewayId": s.from, "oldTargetGatewayId": s.old, "toGatewayId": to}
+		if s.cleanup != nil {
+			target["uncommittedFreshStoreCleanup"] = s.cleanupPlan
+		}
 		mutation := maps.Clone(plan)
 		mutation["kind"] = "retarget-shared-rebuild"
 		input := MutationInput{Req: r, What: "retarget a parked automatic Shared rebuild", Why: reason, Target: target, PreActionStatus: map[string]any{"parkedAt": plan["parkedAt"], "toGatewayId": s.old, "targetRelease": plan["oldTargetRelease"]}, Mutation: mutation, IdempotencyScope: fmt.Sprintf("retarget-shared-rebuild:%s:%d:%s", id, rollbackNumber(plan["parkedAt"]), to)}
 		respondMutationOutcome(w, r, deps.Auditor, input, 202, nil, func(claim AuditClaim) (map[string]any, MutationClassification, error) {
+			cleaned, err := s.clean(ctx, deps)
+			if err != nil {
+				return nil, MutationClassification{}, err
+			}
 			var out map[string]any
-			err := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin-retarget-shared-rebuild"}, func(tx *platformstate.Store) error {
+			err = deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin-retarget-shared-rebuild"}, func(tx *platformstate.Store) error {
 				now := deps.Now().UnixMilli()
 				current, err := readSharedRetarget(ctx, tx, id, to, now)
 				if err != nil {
 					return err
 				}
-				if !reflect.DeepEqual(plan, current.plan) || s.op.Revision != current.op.Revision {
-					return rebuildConflict("Retarget selection changed after preview")
+				if err = s.verifyScope(current); err != nil {
+					return err
 				}
-				out, err = current.apply(ctx, tx, actor.UID, reason, claim.AuditID, now)
+				out, err = current.apply(ctx, tx, actor.UID, reason, claim.AuditID, now, cleaned)
 				return err
 			})
 			return out, MutationClassification{}, err

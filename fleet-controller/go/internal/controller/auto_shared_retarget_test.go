@@ -1,6 +1,8 @@
 package controller
 
 import (
+	"context"
+	"maps"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -78,7 +80,54 @@ func testSharedRetarget(t *testing.T, d *deploymentReconciler, op platformstate.
 	if read().Revision != op.Revision {
 		t.Fatal("preview changed operation")
 	}
+	agent := "octogee-" + slug + "-coach"
+	inv, e := db.AgentStores.List(ctx, uid)
+	check(e)
+	if len(inv) != 1 {
+		t.Fatal("missing inventory")
+	}
+	original := inv[0]
+	original.Revision = ""
+	receipt := map[string]any{"podUid": nestedMap(op.Input, "plannedSharedRestore")["targetPodUid"], "roster": []string{agent}, "sourceAnchors": []any{original}, "reservedAt": now.UnixMilli()}
+	attempt := maps.Clone(op.RestoreAttempt)
+	attempt["freshRuntimeStoreReceipt"] = receipt
+	update := func() {
+		check(db.Journal.PatchOperation(ctx, op.ID, map[string]any{"restoreAttempt": attempt}, opFence(op)))
+		op = read()
+	}
+	update()
+	post(to, "?dryRun=true", 200)
+	next := int(number(op.Input["expectedSourceEpoch"])) + 1
+	fresh := platformstate.AgentStoreRecord{Kind: "agent", AgentID: agent, Schema: "fresh_uncommitted", StoreID: "11111111-0000-0000-0000-000000000009", RecordedAt: now.UnixMilli(), GatewayID: &old, AssignmentEpoch: &next}
+	check(db.AgentStores.Put(ctx, uid, fresh))
+	post(to, "?dryRun=true", 409)
+	receipt["boundAt"] = now.UnixMilli()
+	receipt["anchors"] = []any{map[string]any{"agentId": agent, "schema": original.Schema, "storeId": fresh.StoreID}}
+	update()
+	post(to, "?dryRun=true", 409)
+	receipt["anchors"] = []any{map[string]any{"agentId": agent, "schema": fresh.Schema, "storeId": fresh.StoreID}}
+	update()
+	post(to, "?dryRun=true", 200)
+	cleaned := 0
+	server = adminapi.NewServer(adminapi.ServerDeps{Store: db, Now: d.now, InternalServiceKey: "fixture", CleanupRetargetStores: func(_ context.Context, q adminapi.RetargetStores, assertCurrent func() error) (map[string]any, error) {
+		if q.UID != uid || q.Old != old || q.From != op.Input["fromGatewayId"] || len(q.Source) != 1 || len(q.Bound) != 1 || q.Source[0].Schema != original.Schema || q.Bound[0].StoreID != fresh.StoreID {
+			t.Fatal("cleanup slipped custody")
+		}
+		check(assertCurrent())
+		cleaned++
+		return map[string]any{"droppedSchemas": []string{fresh.Schema}, "revokedSourceSchemas": []string{original.Schema}}, nil
+	}})
+	defer server.Shutdown(ctx)
+	post(to, "?dryRun=true", 200)
+	if cleaned != 0 {
+		t.Fatal("preview touched storage")
+	}
 	post(to, "", 202)
+	inv, e = db.AgentStores.List(ctx, uid)
+	check(e)
+	if cleaned != 1 || len(inv) != 1 || inv[0].Schema != original.Schema || inv[0].StoreID != original.StoreID || value(inv[0].GatewayID) != value(original.GatewayID) {
+		t.Fatal("source anchors not restored")
+	}
 	post(to, "", 409)
 	current := read()
 	if current.RestoreAttempt != nil || current.SchedulerHandoff != nil || current.Output["phase"] != "saved" || !validRetarget(current) || current.SourceRuntimeRecovery["targetPreflight"] != nil || current.Input["toGatewayId"] != to {

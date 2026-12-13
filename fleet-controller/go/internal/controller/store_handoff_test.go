@@ -3,7 +3,9 @@ package controller
 import (
 	"errors"
 	"fmt"
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -101,6 +103,7 @@ func TestPostgresStoreHandoff(t *testing.T) {
 	check(move.Transfer(ctx, tx, catalog, func() error { return nil }))
 	ownedBy(move.Target.Owner)
 
+	testRetargetCleanup(t, tx, catalog, move.Target, move.Source, anchor)
 	var frozen []migration.ErasureTarget
 	custody := migration.ErasureCustody{
 		UID: anchor.UID, Slug: slug, Owner: storeRole("builder", scope+":"+anchor.UID),
@@ -159,5 +162,73 @@ func TestPostgresStoreHandoff(t *testing.T) {
 		if !gone {
 			t.Fatal("bound schema remains")
 		}
+	}
+}
+func testRetargetCleanup(t *testing.T, tx pgx.Tx, catalog migration.TrustedCatalog, source, target migration.OwnerBinding, original migration.SourceAnchor) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	sub, err := tx.Begin(ctx)
+	check(err)
+	defer sub.Rollback(ctx)
+	sql := func(query string) { t.Helper(); _, err := sub.Exec(ctx, query); check(err) }
+	fresh := original.Schema + "_fresh"
+	neighbor := original.Schema + "_peer"
+	id := "44444444-2222-3333-4444-555555555555"
+	sql("SET LOCAL ROLE " + target.Owner)
+	for name, agent := range map[string]string{fresh: original.AgentID, neighbor: "octogee-alice-smith-coach"} {
+		sql("CREATE SCHEMA " + name)
+		sql("CREATE TABLE " + name + ".schema_meta(meta_key text,role text,agent_id text)")
+		sql("CREATE TABLE " + name + ".openclaw_schema_meta(store text,store_id text)")
+		sql("INSERT INTO " + name + ".schema_meta VALUES('primary','agent','" + agent + "')")
+		sql("INSERT INTO " + name + ".openclaw_schema_meta VALUES('agent','" + id + "')")
+	}
+	sql("RESET ROLE")
+	sql("SET LOCAL ROLE " + source.Owner)
+	sql("GRANT USAGE ON SCHEMA " + original.Schema + " TO " + target.Owner)
+	sql("GRANT SELECT ON ALL TABLES IN SCHEMA " + original.Schema + " TO " + target.Owner)
+	sql("RESET ROLE")
+	scope := migration.UncommittedStores{UID: original.UID, Slug: original.Slug, Source: source, Target: target, Roster: []string{original.AgentID},
+		Original: []platformstate.AgentStoreRecord{{Kind: "agent", GatewayID: &source.Gateway, AgentID: original.AgentID, Schema: original.Schema, StoreID: original.StoreID}},
+		Bound:    []platformstate.AgentStoreRecord{{Kind: "agent", GatewayID: &target.Gateway, AgentID: original.AgentID, Schema: fresh, StoreID: id}}}
+	for _, tc := range []string{"lost-claim", "source-overlap", "changed-binding", "reserved", "bound"} {
+		child, e := sub.Begin(ctx)
+		check(e)
+		current := scope
+		current.Bound = slices.Clone(scope.Bound)
+		switch tc {
+		case "source-overlap":
+			current.Bound[0].Schema = original.Schema
+		case "changed-binding":
+			current.Bound[0].StoreID = "55555555-2222-3333-4444-555555555555"
+		case "reserved":
+			current.Bound = nil
+		}
+		n := 0
+		out, e := catalog.CleanupUncommitted(ctx, child, current, func() error {
+			n++
+			if n == 3 && tc == "lost-claim" {
+				return errors.New("lost authority")
+			}
+			return nil
+		})
+		if tc == "bound" || tc == "reserved" {
+			check(e)
+			if !slices.Equal(out["droppedSchemas"].([]string), []string{fresh}) || !slices.Equal(out["revokedSourceSchemas"].([]string), []string{original.Schema}) {
+				t.Fatal("cleanup scope changed", out)
+			}
+			var ok bool
+			check(child.QueryRow(ctx, "SELECT to_regnamespace($1) IS NOT NULL AND to_regnamespace($2) IS NOT NULL AND to_regnamespace($3) IS NULL AND NOT has_schema_privilege($4::name,$1,'USAGE')", original.Schema, neighbor, fresh, target.Owner).Scan(&ok))
+			if !ok {
+				t.Fatal("old target still holds access or adjacent schema lost")
+			}
+		} else if e == nil {
+			t.Fatal("accepted", tc)
+		}
+		check(child.Rollback(ctx))
 	}
 }
