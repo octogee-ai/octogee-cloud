@@ -1,9 +1,6 @@
 package adminapi
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"sort"
@@ -12,6 +9,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/convergence"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 )
 
 func handleGetFleetState(deps *ServerDeps) http.HandlerFunc {
@@ -365,9 +363,12 @@ func handleSharedPoolAdd(deps *ServerDeps) http.HandlerFunc {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "gatewayId must be shared- followed by 12 lowercase hex digits"})
 			return
 		}
-		autoState, _ := body["automationState"].(map[string]any)
-		expSeq, _ := parseJSONNumberInt64(autoState["expectedSequence"])
-		nextSeq := expSeq + 1
+		state, err := parseScalerWrite(body["automationState"])
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		expSeq, nextSeq := state.expected, state.next()
 		actor := "shared-pool-scaler"
 		atMs := deps.Now().UnixMilli()
 
@@ -382,10 +383,8 @@ func handleSharedPoolAdd(deps *ServerDeps) http.HandlerFunc {
 		respondMutationOutcome(w, r, deps.Auditor, input, http.StatusAccepted, nil, func(_ AuditClaim) (map[string]any, MutationClassification, error) {
 			var opID string
 			txErr := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.shared-pool.add"}, func(tx *platformstate.Store) error {
-				if cur, _ := tx.ControllerState.GetSharedPoolScaler(ctx); cur != nil && autoState != nil {
-					if cur.ActionSequence != expSeq {
-						return &HTTPRefusalError{Status: http.StatusConflict, Body: map[string]any{"error": "automation sequence conflict"}}
-					}
+				if deps.PlatformArtifact == nil {
+					return &HTTPRefusalError{Status: http.StatusServiceUnavailable, Body: map[string]any{"error": "immutable platform release unavailable"}}
 				}
 				if err := tx.Gateways.CreateRoot(ctx, map[string]any{
 					"gatewayId":           gwID,
@@ -398,34 +397,26 @@ func handleSharedPoolAdd(deps *ServerDeps) http.HandlerFunc {
 					"desiredStatus":       "running",
 					"configSchemaVersion": 1,
 					"gatewayClass":        "shared",
-					"imageProfile":        "shared",
+					"imageProfile":        "standard",
 				}); err != nil {
 					return err
 				}
-				payload := map[string]any{"artifact": deps.PlatformArtifact, "config": map[string]any{"gatewayClass": "shared", "imageProfile": "shared"}}
-				raw, _ := json.Marshal(payload)
-				sum := sha256.Sum256(raw)
+				payload := deps.PlatformArtifact
 				if err := tx.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{
-					GatewayID: gwID, Release: 1, CreatedAt: atMs, CreatedBy: actor, PayloadHash: hex.EncodeToString(sum[:]), Payload: payload,
+					GatewayID: gwID, Release: 1, CreatedAt: atMs, CreatedBy: actor, PayloadHash: helm.CanonicalFingerprint(payload), Payload: payload,
 				}); err != nil {
 					return err
 				}
 				enq, err := tx.Journal.EnqueueOperation(ctx, map[string]any{
 					"kind": "add-gateway", "status": "pending", "origin": "automatic", "createdBy": actor, "createdAt": atMs, "gatewayId": gwID,
-					"input": map[string]any{"gatewayId": gwID, "gatewayClass": "shared", "source": "shared-pool-automation", "reason": reason},
+					"input": map[string]any{"gatewayId": gwID, "gatewayClass": "shared", "source": "shared-pool-automation", "reason": reason, "imageTag": payload["imageTag"]},
 					"steps": []any{},
 				})
 				if err != nil {
 					return err
 				}
 				opID = enq
-				return tx.ControllerState.PutSharedPoolScaler(ctx, platformstate.SharedPoolScalerState{
-					SchemaVersion:  1,
-					ActionSequence: nextSeq,
-					LastActionAt:   &atMs,
-					Replacements:   []map[string]any{},
-					UpdatedAt:      &atMs,
-				}, false, nil)
+				return state.put(ctx, tx, atMs, nil)
 			})
 			if txErr != nil {
 				return nil, MutationClassification{Outcome: "failed", Error: txErr.Error()}, txErr
@@ -456,9 +447,12 @@ func handleSharedPoolDesiredStatus(deps *ServerDeps) http.HandlerFunc {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "expectedUpdatedAt is required"})
 			return
 		}
-		autoState, _ := body["automationState"].(map[string]any)
-		expSeq, _ := parseJSONNumberInt64(autoState["expectedSequence"])
-		nextSeq := expSeq + 1
+		state, err := parseScalerWrite(body["automationState"])
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		expSeq, nextSeq := state.expected, state.next()
 		opID := fmt.Sprintf("shared-pool-scale-%08d", nextSeq)
 		atMs := deps.Now().UnixMilli()
 
@@ -484,6 +478,9 @@ func handleSharedPoolDesiredStatus(deps *ServerDeps) http.HandlerFunc {
 					return &HTTPRefusalError{Status: http.StatusConflict, Body: map[string]any{"error": fmt.Sprintf("gateway %s changed since it was read", gwID)}}
 				}
 				fromStatus = root.DesiredStatus
+				if !(fromStatus == "running" && toStatus == "draining" || fromStatus == "draining" && toStatus == "running") {
+					return &HTTPRefusalError{Status: http.StatusConflict, Body: map[string]any{"error": "gateway status changed"}}
+				}
 				if err := tx.Gateways.PatchRoot(ctx, gwID, map[string]any{
 					"desiredStatus": toStatus,
 					"updatedAt":     atMs,
@@ -499,13 +496,7 @@ func handleSharedPoolDesiredStatus(deps *ServerDeps) http.HandlerFunc {
 				}); err != nil {
 					return err
 				}
-				return tx.ControllerState.PutSharedPoolScaler(ctx, platformstate.SharedPoolScalerState{
-					SchemaVersion:  1,
-					ActionSequence: nextSeq,
-					LastActionAt:   &atMs,
-					Replacements:   []map[string]any{},
-					UpdatedAt:      &atMs,
-				}, false, nil)
+				return state.put(ctx, tx, atMs, map[string]any{"operationId": opID, "gatewayId": gwID, "fromDesiredStatus": fromStatus, "toDesiredStatus": toStatus, "decision": decision})
 			})
 			if txErr != nil {
 				return nil, MutationClassification{Outcome: "failed", Error: txErr.Error()}, txErr

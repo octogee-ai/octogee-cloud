@@ -244,3 +244,15 @@ func TestSharedReleaseSelectionAndPrelaunchRefresh(t *testing.T) {
 		t.Fatalf("unexpected prelaunch decisions: %+v", prelaunch)
 	}
 }
+
+func TestDeploymentIntentMatchesSharedController(t *testing.T) {
+	opts := helm.UpsertInstanceOpts{Namespace: "ns", GatewayID: "id", ImageRepository: "repo", ImageTag: "a", GatewayEdgeImageRepository: "edge", GatewayEdgeImageTag: "b", ServiceAccountName: "service", ChartPath: "chart", GatewayClass: "shared", ImageProfile: "standard", Replicas: intPtr(1), RollStrategy: "surge"}
+	const want = "593a3781f8c7cb7bb826345f875126192d3e11034f05c4d40c580db61cc3782b"
+	if got := GatewayDeploymentIntentFingerprint(opts); got != want {
+		t.Fatalf("unexpected drift %s", got)
+	}
+	opts.ValuesFile = "changed"
+	if GatewayDeploymentIntentFingerprint(opts) == want {
+		t.Fatal("change not detected")
+	}
+}

@@ -199,33 +199,47 @@ func GatewayDeploymentIntentFingerprint(opts helm.UpsertInstanceOpts) string {
 		sa = kube.WithoutGatewayWorkloadIdentity(sa)
 	}
 	payload := map[string]any{
-		"namespace":                       opts.Namespace,
-		"gatewayId":                       opts.GatewayID,
-		"revisionId":                      opts.RevisionID,
-		"userIdentity":                    opts.UserIdentity,
-		"imageRepository":                 opts.ImageRepository,
-		"imageTag":                        opts.ImageTag,
-		"gatewayEdgeImageRepository":      opts.GatewayEdgeImageRepository,
-		"gatewayEdgeImageTag":             opts.GatewayEdgeImageTag,
-		"serviceAccountName":              opts.ServiceAccountName,
-		"serviceAccount":                  sa,
-		"gatewayContainerSecurityContext": opts.GatewayContainerSecurityContext,
-		"builderAccess":                   opts.UserAccess,
-		"chartPath":                       opts.ChartPath,
-		"valuesFile":                      opts.ValuesFile,
-		"chartFingerprint":                opts.ChartFingerprint,
-		"profile":                         opts.Profile,
-		"gatewayClass":                    opts.GatewayClass,
-		"imageProfile":                    opts.ImageProfile,
-		"sizingTier":                      opts.SizingTier,
-		"replicas":                        opts.Replicas,
-		"gcpProject":                      opts.GCPProject,
-		"kmsKeyName":                      opts.KMSKeyName,
-		"deploymentTargetId":              opts.DeploymentTargetID,
-		"deploymentProjectId":             opts.DeploymentProjectID,
-		"gatewayServiceAccount":           opts.GatewayServiceAccount,
-		"rollStrategy":                    opts.RollStrategy,
-		"ephemeralHomeGiB":                opts.EphemeralHomeGiB,
+		"namespace":                  opts.Namespace,
+		"gatewayId":                  opts.GatewayID,
+		"imageRepository":            opts.ImageRepository,
+		"imageTag":                   opts.ImageTag,
+		"gatewayEdgeImageRepository": opts.GatewayEdgeImageRepository,
+		"gatewayEdgeImageTag":        opts.GatewayEdgeImageTag,
+		"serviceAccountName":         opts.ServiceAccountName,
+		"chartPath":                  opts.ChartPath,
+		"valuesFile":                 opts.ValuesFile,
+		"chartFingerprint":           opts.ChartFingerprint,
+		"profile":                    opts.Profile,
+		"gatewayClass":               opts.GatewayClass,
+		"imageProfile":               opts.ImageProfile,
+		"sizingTier":                 opts.SizingTier,
+		"replicas":                   opts.Replicas,
+		"gcpProject":                 opts.GCPProject,
+		"kmsKeyName":                 opts.KMSKeyName,
+		"deploymentTargetId":         opts.DeploymentTargetID,
+		"deploymentProjectId":        opts.DeploymentProjectID,
+		"gatewayServiceAccount":      opts.GatewayServiceAccount,
+		"rollStrategy":               opts.RollStrategy,
+	}
+	for k, v := range payload {
+		if v == "" {
+			delete(payload, k)
+		}
+	}
+	if sa != nil {
+		payload["serviceAccount"] = sa
+	}
+	if opts.GatewayContainerSecurityContext != nil {
+		payload["gatewayContainerSecurityContext"] = opts.GatewayContainerSecurityContext
+	}
+	if opts.UserAccess != nil {
+		payload["builderAccess"] = opts.UserAccess
+	}
+	if opts.EphemeralHomeGiB != nil {
+		payload["ephemeralHomeGiB"] = *opts.EphemeralHomeGiB
+	}
+	if opts.HobbyCheckpoint != nil {
+		payload["hobbyCheckpoint"] = opts.HobbyCheckpoint
 	}
 	return helm.CanonicalFingerprint(payload)
 }

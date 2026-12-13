@@ -2,9 +2,6 @@ package adminapi
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"sort"
@@ -14,6 +11,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/convergence"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 )
 
@@ -277,8 +275,16 @@ func handleCreateGateway(deps *ServerDeps) http.HandlerFunc {
 			return
 		}
 		imageProfile, _ := body["imageProfile"].(string)
+		expectedProfile := "standard"
+		if gwClass == "isolated" {
+			expectedProfile = "isolated"
+		}
 		if imageProfile == "" {
-			imageProfile = gwClass
+			imageProfile = expectedProfile
+		}
+		if imageProfile != expectedProfile {
+			writeClientError(w, http.StatusBadRequest, errInvalidRequest, "imageProfile does not match gatewayClass")
+			return
 		}
 		gwSA := deps.GatewayServiceAccount
 		if gwSA == "" {
@@ -304,8 +310,8 @@ func handleCreateGateway(deps *ServerDeps) http.HandlerFunc {
 			artifact = deps.PlatformArtifact
 		}
 		if artifact == nil {
-			imageTag, _ := body["imageTag"].(string)
-			artifact = map[string]any{"imageTag": imageTag}
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "immutable platform release unavailable"})
+			return
 		}
 		actorUID := "unknown"
 		if actor, ok := ActorFromRequest(r); ok && actor.UID != "" {
@@ -338,16 +344,8 @@ func handleCreateGateway(deps *ServerDeps) http.HandlerFunc {
 			}
 			var opID string
 			txErr := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.fleet.addGateway"}, func(tx *platformstate.Store) error {
-				payload := map[string]any{
-					"artifact": artifact,
-					"config": map[string]any{
-						"gatewayClass": gwClass,
-						"imageProfile": imageProfile,
-					},
-				}
-				payloadBytes, _ := json.Marshal(payload)
-				payloadSum := sha256.Sum256(payloadBytes)
-				payloadHash := hex.EncodeToString(payloadSum[:])
+				payload := artifact
+				payloadHash := helm.CanonicalFingerprint(payload)
 				if err := tx.Gateways.CreateRoot(ctx, map[string]any{
 					"gatewayId":           gwID,
 					"createdAt":           atMs,
@@ -360,7 +358,6 @@ func handleCreateGateway(deps *ServerDeps) http.HandlerFunc {
 					"configSchemaVersion": 1,
 					"gatewayClass":        gwClass,
 					"imageProfile":        imageProfile,
-					"serviceAccountName":  gwSA,
 				}); err != nil {
 					return err
 				}
