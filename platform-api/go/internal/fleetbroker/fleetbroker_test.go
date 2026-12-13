@@ -209,6 +209,9 @@ func (s *mockFleetStore) GetGatewayRoot(_ context.Context, gwID string) (*platfo
 
 func (s *mockFleetStore) PatchGatewayRoot(_ context.Context, gwID string, patch map[string]any, _ *platformstate.GatewayRootFence) error {
 	if r := s.roots[gwID]; r != nil {
+		if flush, ok := patch["lastPreStopFlush"].(recoveryObject); ok {
+			r.LastPreStopFlush = flush
+		}
 		if ew, ok := patch["ephemeralWriter"].(map[string]any); ok {
 			r.EphemeralWriter = ew
 		}
@@ -505,7 +508,7 @@ func TestFleetBrokerRoutesEndToEnd(t *testing.T) {
 		t.Fatalf("npm-cache-authorize failed: %d %s", recAuthNpm.Code, recAuthNpm.Body.String())
 	}
 
-	recBlob := callRoute("/blob/upload-url", `{"gcsPath":"customers/alice/workspace/pic.png","contentType":"image/png"}`, gwBound)
+	recBlob := callRoute("/blob/upload-url", `{"slug":"alice","path":"workspace/pic.png","mimeType":"image/png","size":3}`, gwBound)
 	if recBlob.Code != http.StatusOK || !strings.Contains(recBlob.Body.String(), `"method":"PUT"`) {
 		t.Fatalf("blob upload-url failed: %d %s", recBlob.Code, recBlob.Body.String())
 	}
@@ -577,4 +580,35 @@ func (s *mockFleetStore) ListGatewayOperations(context.Context, string) ([]platf
 
 func (s *mockFleetStore) GetVMRuntime(context.Context, string) (map[string]any, error) {
 	return s.bundle, nil
+}
+
+func TestSupervisorOperationEvents(t *testing.T) {
+	s, b := snapshotFixture()
+	d := FleetDeps{Store: s}
+	postFleet(t, d, b, "/prestop-flush", `{"phase":"unknown"}`, 400)
+	const start = `{"gatewayClass":"shared","phase":"started","reason":"prestop"}`
+	postFleet(t, d, b, "/prestop-flush", start, 204)
+	root := s.roots["gw1"]
+	if root.LastPreStopFlush["phase"] != "started" || root.LastPreStopFlush["at"] == nil || root.LastPreStopFlush["podUid"] != nil {
+		t.Fatal(root.LastPreStopFlush)
+	}
+	size := 10
+	root.Allocation = &platformstate.IsolatedGatewayAllocation{EphemeralHomeGiB: &size}
+	postFleet(t, d, b, "/prestop-flush", start, 409)
+	root.EphemeralWriter = recoveryObject{"podName": b.PodName, "podUid": b.PodUID}
+	postFleet(t, d, b, "/prestop-flush", `{"gatewayClass":"isolated","phase":"completed","reason":"prestop","result":{"ok":false,"durationMs":5,"steps":[{"name":"flush","durationMs":3,"status":"failed","error":"busy"}]}}`, 204)
+	if root.LastPreStopFlush["podUid"] != b.PodUID || asObject(root.LastPreStopFlush["result"])["ok"] != false {
+		t.Fatal(root.LastPreStopFlush)
+	}
+	const event = `{"agentId":"octogee-alice-coach","usage":{"model":"sample","input":1,"output":2,"totalTokens":3,"cacheRead":0,"cacheWrite":0,"costUsd":0.015,"costBreakdown":{"input":0.005,"output":0.01,"cacheRead":0,"cacheWrite":0}}}`
+	postFleet(t, d, b, "/usage-event", event, 403)
+	s.users["u1"].Agents.AgentIDs = []string{"octogee-alice-coach"}
+	postFleet(t, d, b, "/usage-event", event, 503)
+	var seen recoveryObject
+	d.UsageEventFn = func(_ context.Context, ev recoveryObject) error { seen = ev; return nil }
+	postFleet(t, d, b, "/usage-event", strings.Replace(event, "0.015", "-1", 1), 400)
+	postFleet(t, d, b, "/usage-event", event, 204)
+	if seen["workspaceSlug"] != "alice" || seen["uid"] != "u1" || seen["gatewayId"] != "gw1" || asObject(seen["usage"])["costUsd"] != 0.015 {
+		t.Fatal(seen)
+	}
 }

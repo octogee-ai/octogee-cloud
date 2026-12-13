@@ -78,7 +78,18 @@ func gitUser(w http.ResponseWriter, r *http.Request, deps GiteaAdminDeps, slug s
 	}
 	if rt != nil {
 		candidate, _ := rt.VMHome["durableRebuildCandidate"].(map[string]any)
-		if candidate["phase"] == "preparing" || rt.Runtime != nil && *rt.Runtime == "gce-vm" && (b.PodUID == "" || b.PodUID != rt.VM["instanceId"] || b.PodName != "octogee-gateway-"+b.GatewayID+"-vm-"+b.PodUID) {
+		if candidate["phase"] == "preparing" || u.Fences.RestoreFence["freshRuntimeStores"] == true && u.Fences.RestoreFence["gatewayId"] == b.GatewayID {
+			store, ok := deps.Store.(fleetbroker.FleetBrokerStore)
+			action := r.Method + " /internal/gitea" + r.URL.Path
+			if ok && middleware.HeldGitActionAllowed(action) {
+				if _, err := fleetbroker.RestoreAuthority(r.Context(), store, b, u.UID, slug, time.Now().UnixMilli()); err == nil {
+					return u, "write:repository"
+				}
+			}
+			server.WriteError(w, 403, "forbidden")
+			return nil, ""
+		}
+		if rt.Runtime != nil && *rt.Runtime == "gce-vm" && (b.PodUID == "" || b.PodUID != rt.VM["instanceId"] || b.PodName != "octogee-gateway-"+b.GatewayID+"-vm-"+b.PodUID) {
 			server.WriteError(w, 403, "forbidden")
 			return nil, ""
 		}

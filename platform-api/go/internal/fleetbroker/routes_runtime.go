@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -126,61 +127,163 @@ func handleSystemConfigStatus(w http.ResponseWriter, r *http.Request, deps Fleet
 	w.WriteHeader(204)
 }
 
-func handlePrestopFlush(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
-	body, err := server.ReadJSONMap(r)
-	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
-		return
+func preStopEvent(body recoveryObject) recoveryObject {
+	class := stringField(body, "gatewayClass")
+	if class == "" || body["reason"] != "prestop" {
+		return nil
 	}
-	bound, ok := boundGatewayFromReq(w, r, body)
+	event := recoveryObject{"phase": body["phase"], "reason": "prestop", "gatewayClass": class}
+	if body["phase"] == "started" {
+		return event
+	}
+	result := asObject(body["result"])
+	ok, valid := result["ok"].(bool)
+	elapsed, numeric := integer(result["durationMs"])
+	steps, array := result["steps"].([]any)
+	if body["phase"] != "completed" || !valid || !numeric || elapsed < 0 || !array {
+		return nil
+	}
+	entries := []recoveryObject{}
+	for _, raw := range steps {
+		step := asObject(raw)
+		if step == nil {
+			continue
+		}
+		status := stringField(step, "status")
+		if status != "done" && status != "skipped" {
+			status = "failed"
+		}
+		duration, _ := integer(step["durationMs"])
+		name := stringField(step, "name")
+		if name == "" {
+			name = "unknown"
+		}
+		entry := recoveryObject{"name": name, "status": status, "durationMs": max(0, duration)}
+		if detail, ok := step["error"].(string); ok {
+			msg := []rune(detail)
+			entry["error"] = string(msg[:min(1000, len(msg))])
+		}
+		entries = append(entries, entry)
+	}
+	event["result"] = recoveryObject{"ok": ok, "durationMs": elapsed, "steps": entries}
+	return event
+}
+func handlePrestopFlush(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
+	body, b, ok := readFleetCall(w, r)
 	if !ok {
 		return
 	}
-	root, err := deps.Store.GetGatewayRoot(r.Context(), bound.GatewayID)
-	if err != nil || root == nil {
-		server.WriteError(w, http.StatusNotFound, "gateway_not_found")
+	event := preStopEvent(body)
+	if event == nil {
+		server.WriteError(w, 400, "invalid_prestop_flush_event")
 		return
 	}
-	nowMs := time.Now().UnixMilli()
+	now := time.Now
 	if deps.Now != nil {
-		nowMs = deps.Now().UnixMilli()
+		now = deps.Now
 	}
-	flush := map[string]any{
-		"podName":   bound.PodName,
-		"podUid":    bound.PodUID,
-		"flushedAt": nowMs,
-		"status":    body["status"],
-	}
-	if err := deps.Store.PatchGatewayRoot(r.Context(), bound.GatewayID, map[string]any{"lastPreStopFlush": flush}, &platformstate.GatewayRootFence{Revision: root.Revision}); err != nil {
-		server.WriteError(w, http.StatusConflict, "patch_conflict")
+	event["at"] = now().UnixMilli()
+	accepted := false
+	ctx := r.Context()
+	err := deps.Store.Transaction(ctx, "fleet-broker.prestop-flush", func(tx FleetBrokerStore) error {
+		accepted = false
+		root, err := tx.GetGatewayRoot(ctx, b.GatewayID)
+		if err != nil || root == nil || root.GatewayID != b.GatewayID || root.DesiredStatus == "" {
+			return err
+		}
+		delete(event, "podUid")
+		delete(event, "podName")
+		if root.Allocation != nil && root.Allocation.EphemeralHomeGiB != nil {
+			if b.PodUID == "" || b.PodName == "" || !sameWriter(root.EphemeralWriter, b) {
+				return nil
+			}
+			event["podName"] = b.PodName
+			event["podUid"] = b.PodUID
+		}
+		accepted = true
+		return tx.PatchGatewayRoot(ctx, b.GatewayID, recoveryObject{"lastPreStopFlush": event}, &platformstate.GatewayRootFence{Revision: root.Revision})
+	})
+	if err != nil {
+		server.WriteError(w, 503, "store_unavailable")
 		return
 	}
-	server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+	if !accepted {
+		server.WriteJSON(w, 409, recoveryObject{"error": "gateway_config_missing", "gatewayId": b.GatewayID})
+		return
+	}
+	w.WriteHeader(204)
 }
 
-func handleUsageEvent(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
-	body, err := server.ReadJSONMap(r)
-	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
-		return
+var validUsageAgent = regexp.MustCompile("^[A-Za-z0-9._:-]{1,160}$")
+
+func usageData(in recoveryObject) recoveryObject {
+	model := stringField(in, "model")
+	if model == "" || len(model) > 200 {
+		return nil
 	}
-	bound, ok := boundGatewayFromReq(w, r, body)
+	fields := []string{"input", "output", "cacheRead", "cacheWrite", "totalTokens", "costUsd"}
+	clean := recoveryObject{"model": model}
+	for i, data := range []recoveryObject{in, asObject(in["costBreakdown"])} {
+		out := clean
+		if i == 1 {
+			out = recoveryObject{}
+			clean["costBreakdown"] = out
+			fields = fields[:4]
+		}
+		for _, field := range fields {
+			n, ok := data[field].(json.Number)
+			if !ok {
+				return nil
+			}
+			value, err := n.Float64()
+			if err != nil || value < 0 {
+				return nil
+			}
+			out[field] = value
+		}
+	}
+	return clean
+}
+func handleUsageEvent(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
+	body, b, ok := readFleetCall(w, r)
 	if !ok {
 		return
 	}
-	uid := stringField(body, "uid")
-	if _, code, errCode := requireOwnedGatewayUser(r.Context(), deps, bound, uid); code != http.StatusOK {
-		server.WriteError(w, code, errCode)
+	id := stringField(body, "agentId")
+	if !validUsageAgent.MatchString(id) {
+		server.WriteError(w, 400, "invalid_agent_id")
 		return
 	}
-	if deps.UsageEventFn != nil {
-		body["gatewayId"] = bound.GatewayID
-		if err := deps.UsageEventFn(r.Context(), body); err != nil {
-			server.WriteError(w, http.StatusInternalServerError, "usage_event_failed")
+	usage := usageData(asObject(body["usage"]))
+	if usage == nil {
+		server.WriteError(w, 400, "invalid_usage")
+		return
+	}
+	users, err := deps.Store.ListUsersByGateway(r.Context(), b.GatewayID)
+	if err != nil {
+		server.WriteError(w, 503, "store_unavailable")
+		return
+	}
+	for _, u := range users {
+		if u.OpenClaw.AgentID != id && !slices.Contains(u.Agents.AgentIDs, id) {
+			continue
+		}
+		if claimed := stringField(body, "uid"); claimed != "" && claimed != u.UID {
+			break
+		}
+		if deps.UsageEventFn == nil {
+			server.WriteError(w, 503, "usage_recorder_unavailable")
 			return
 		}
+		event := recoveryObject{"uid": u.UID, "agentId": id, "gatewayId": b.GatewayID, "workspaceSlug": str(u.Slug), "usage": usage}
+		if err := deps.UsageEventFn(r.Context(), event); err != nil {
+			server.WriteError(w, 502, "usage_event_failed")
+			return
+		}
+		w.WriteHeader(204)
+		return
 	}
-	server.WriteJSON(w, http.StatusAccepted, map[string]any{"accepted": true})
+	server.WriteError(w, 403, "forbidden")
 }
 
 func handleBuilderRuntimeStateDownloadURL(w http.ResponseWriter, r *http.Request, deps FleetDeps) {

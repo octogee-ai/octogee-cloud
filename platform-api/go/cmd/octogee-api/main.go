@@ -233,7 +233,11 @@ func main() {
 		}
 	}
 
-	tenantAdapter := &middleware.PlatformStateTenantAdapter{Store: store}
+	fleetStore := &fleetbroker.PlatformStateFleetStore{Store: store}
+	tenantAdapter := &middleware.PlatformStateTenantAdapter{Store: store, RestoreGit: func(ctx context.Context, b middleware.BoundTenant, uid, slug string) bool {
+		_, err := fleetbroker.RestoreAuthority(ctx, fleetStore, b, uid, slug, time.Now().UnixMilli())
+		return err == nil
+	}}
 	k8sReviewer := middleware.NewKubernetesReviewerAdapter(k8sauth.NewKubernetesTokenReviewer(k8sauth.KubernetesTokenReviewerOptions{
 		ReviewerTokenPath: k8sauth.InClusterIdentityTokenPath,
 		CAPath:            k8sauth.InClusterIdentityCAPath,
@@ -279,7 +283,6 @@ func main() {
 		logger.Error("Invalid user identity configuration")
 		os.Exit(1)
 	}
-	fleetStore := &fleetbroker.PlatformStateFleetStore{Store: store}
 	byokStore := &brokers.PlatformStateByokStore{Store: store, Ledger: ledger}
 	fullPlatformAdapter := &internalroutes.FullPlatformStateAdapter{Store: store}
 	tokenStore := &brokers.PlatformStateTokenStore{Store: store}

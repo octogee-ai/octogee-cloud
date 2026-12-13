@@ -1,26 +1,19 @@
 package fleetbroker
 
 import (
-	"context"
 	"crypto/md5"
 	"encoding/base64"
-	"encoding/json"
+
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
+
 	"strings"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
-)
-
-var (
-	blobCustomerPrefixRe = regexp.MustCompile(`^customers/([a-z0-9][a-z0-9-]{0,37})/(workspace|projects)/(.+)$`)
-	materializationRe    = regexp.MustCompile(`^customers/([a-z0-9][a-z0-9-]{0,37})/projects/([a-z0-9]{1,16})/([^/]+)$`)
-	safeBlobKeyRe        = regexp.MustCompile(`^[A-Za-z0-9._/-]{1,512}$`)
 )
 
 func registerSnapshotAndBlobRoutes(mux *http.ServeMux, deps FleetDeps) {
@@ -159,91 +152,6 @@ func handleNpmCacheAuthorize(w http.ResponseWriter, r *http.Request, deps FleetD
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	server.WriteJSON(w, http.StatusOK, auth)
-}
-
-func validateBlobPathForGateway(ctx context.Context, deps FleetDeps, gatewayID, path, mode string) (int, string) {
-	if path == "" || !safeBlobKeyRe.MatchString(path) || strings.Contains(path, "..") {
-		return http.StatusBadRequest, "invalid_blob_path"
-	}
-	if mode == "materialization" || mode == "materialization-manifest" {
-		m := materializationRe.FindStringSubmatch(path)
-		if m == nil {
-			return http.StatusBadRequest, "invalid_materialization_path"
-		}
-		slug := m[1]
-		user, err := deps.Store.FindUserBySlug(ctx, slug)
-		if err != nil || user == nil || user.Gateway == nil || user.Gateway.GatewayID != gatewayID {
-			return http.StatusForbidden, "forbidden"
-		}
-		return http.StatusOK, ""
-	}
-	m := blobCustomerPrefixRe.FindStringSubmatch(path)
-	if m == nil {
-		return http.StatusBadRequest, "invalid_customer_blob_path"
-	}
-	slug := m[1]
-	user, err := deps.Store.FindUserBySlug(ctx, slug)
-	if err != nil || user == nil || user.Gateway == nil || user.Gateway.GatewayID != gatewayID {
-		return http.StatusForbidden, "forbidden"
-	}
-	return http.StatusOK, ""
-}
-
-func handleBlobSignedURL(w http.ResponseWriter, r *http.Request, deps FleetDeps, action, mode string) {
-	body, err := server.ReadJSONMap(r)
-	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	bound, ok := boundGatewayFromReq(w, r, body)
-	if !ok {
-		return
-	}
-	gcsPath := stringField(body, "gcsPath")
-	if gcsPath == "" {
-		gcsPath = stringField(body, "path")
-	}
-	if code, errCode := validateBlobPathForGateway(r.Context(), deps, bound.GatewayID, gcsPath, mode); code != http.StatusOK {
-		server.WriteError(w, code, errCode)
-		return
-	}
-	if deps.Blobs == nil {
-		server.WriteError(w, http.StatusServiceUnavailable, "blob_store_unavailable")
-		return
-	}
-	var contentLen *int64
-	if rawLen, ok := body["contentLength"]; ok {
-		switch v := rawLen.(type) {
-		case json.Number:
-			if n, err := v.Int64(); err == nil && n >= 0 {
-				contentLen = &n
-			}
-		case float64:
-			if v >= 0 {
-				n := int64(v)
-				contentLen = &n
-			}
-		}
-	}
-	now := time.Now()
-	if deps.Now != nil {
-		now = deps.Now()
-	}
-	signed, err := deps.Blobs.SignedURL(r.Context(), BlobSignedURLInput{
-		Action:            action,
-		GCSPath:           gcsPath,
-		ContentType:       stringField(body, "contentType"),
-		ContentMD5:        stringField(body, "contentMd5"),
-		ContentLength:     contentLen,
-		IfGenerationMatch: stringField(body, "ifGenerationMatch"),
-		Generation:        stringField(body, "generation"),
-	}, now.Add(5*time.Minute))
-	if err != nil {
-		server.WriteError(w, http.StatusServiceUnavailable, "signed_url_failed")
-		return
-	}
-	w.Header().Set("Cache-Control", "no-store")
-	server.WriteJSON(w, http.StatusOK, signed)
 }
 
 func handleWorkspaceBlobUpload(w http.ResponseWriter, r *http.Request, deps FleetDeps) {

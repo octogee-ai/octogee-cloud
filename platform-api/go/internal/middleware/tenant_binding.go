@@ -858,7 +858,8 @@ func NewGatewayCredentialAuthMiddleware(opts GatewayCredentialAuthOptions, next 
 }
 
 type PlatformStateTenantAdapter struct {
-	Store *platformstate.Store
+	RestoreGit func(context.Context, BoundTenant, string, string) bool
+	Store      *platformstate.Store
 }
 
 func (a *PlatformStateTenantAdapter) GetGatewayRoot(ctx context.Context, gatewayID string) (*platformstate.GatewayRoot, error) {
@@ -931,18 +932,37 @@ func (a *PlatformStateTenantAdapter) HasRunningInboundMigration(ctx context.Cont
 	return false, nil
 }
 
-func (a *PlatformStateTenantAdapter) ReadHeldBuilderGitAccess(ctx context.Context, bound BoundTenant, slug, _ string) (string, error) {
-	user, err := a.Store.Users.FindBySlug(ctx, slug)
-	if err != nil || user == nil {
-		return "ordinary", err
+func HeldGitActionAllowed(action string) bool {
+	switch action {
+	case "GET /internal/gitea/user-pubkeys", "GET /internal/gitea/repo-exists", "POST /internal/gitea/ensure-user", "POST /internal/gitea/ensure-project-coach-repo", "POST /internal/gitea/http-token":
+		return true
 	}
-	if user.Fences.RestoreFence == nil {
+	return false
+}
+
+func (a *PlatformStateTenantAdapter) ReadHeldBuilderGitAccess(ctx context.Context, bound BoundTenant, slug, action string) (string, error) {
+	rt, err := a.GetFleetRegistry(ctx, bound.GatewayID)
+	if err != nil {
+		return "denied", err
+	}
+	if rt == nil {
 		return "ordinary", nil
 	}
-	if gw, _ := user.Fences.RestoreFence["gatewayId"].(string); gw == bound.GatewayID {
-		return "restore", nil
+	candidate, _ := rt.VMHome["durableRebuildCandidate"].(map[string]any)
+	if candidate["phase"] != "preparing" {
+		return "ordinary", nil
 	}
-	return "denied", nil
+	if !HeldGitActionAllowed(action) || a.RestoreGit == nil {
+		return "denied", nil
+	}
+	user, err := a.Store.Users.FindBySlug(ctx, slug)
+	if err != nil || user == nil {
+		return "denied", err
+	}
+	if !a.RestoreGit(ctx, bound, user.UID, slug) {
+		return "denied", nil
+	}
+	return "restore", nil
 }
 
 func (a *PlatformStateTenantAdapter) RecordAccessDenial(ctx context.Context, at int64, gatewayID string, uid *string, reason string, detail map[string]any) error {

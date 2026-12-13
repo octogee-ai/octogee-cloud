@@ -1053,10 +1053,20 @@ func (s *S3BlobStore) Metadata(ctx context.Context, key string) (*BlobMetadata, 
 	if when, err := http.ParseTime(resp.Header.Get("Last-Modified")); err == nil {
 		created = when.UTC().Format(time.RFC3339Nano)
 	}
+	generation := resp.Header.Get("x-amz-version-id")
+	if generation == "null" {
+		generation = ""
+	}
+	var checksum string
+	if tag := resp.Header.Get("ETag"); len(tag) == 34 && tag[0] == '"' && tag[33] == '"' {
+		if digest, err := hex.DecodeString(tag[1:33]); err == nil {
+			checksum = base64.StdEncoding.EncodeToString(digest)
+		}
+	}
 	return &BlobMetadata{
 		ContentType: resp.Header.Get("Content-Type"), TimeCreated: created, Size: resp.Header.Get("Content-Length"),
-		Generation: resp.Header.Get("x-amz-version-id"),
-		Storage:    "s3",
+		Generation: generation, MD5Hash: checksum,
+		Storage: "s3",
 	}, nil
 }
 
