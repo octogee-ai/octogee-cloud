@@ -4,7 +4,6 @@ import (
 	"crypto/md5"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"regexp"
 	"sort"
@@ -17,7 +16,6 @@ import (
 
 var (
 	runtimeStateFileRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
-	vmInstanceIDRe     = regexp.MustCompile(`^\d+$`)
 )
 
 func registerRuntimeAndAnchorRoutes(mux *http.ServeMux, deps FleetDeps) {
@@ -330,192 +328,6 @@ func handleBuilderRuntimeStatePrune(w http.ResponseWriter, r *http.Request, deps
 				deleted++
 			}
 		}
-	}
-	server.WriteJSON(w, http.StatusOK, map[string]any{"deleted": deleted})
-}
-
-func handleComputerHomeCheckpointURL(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
-	body, err := server.ReadJSONMap(r)
-	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	bound, ok := boundGatewayFromReq(w, r, body)
-	if !ok {
-		return
-	}
-	slug := stringField(body, "slug")
-	name, validName := ValidVmHomeCheckpointName(body["name"])
-	if !isValidSlug(slug) || !validName {
-		server.WriteError(w, http.StatusBadRequest, "valid slug and checkpoint name required")
-		return
-	}
-	if bound.OwnerUID == "" {
-		server.WriteError(w, http.StatusForbidden, "forbidden")
-		return
-	}
-	user, err := deps.Store.GetUser(r.Context(), bound.OwnerUID)
-	if err != nil || user == nil || user.Slug == nil || *user.Slug != slug || user.Gateway == nil || user.Gateway.GatewayID != bound.GatewayID {
-		server.WriteError(w, http.StatusForbidden, "forbidden")
-		return
-	}
-	if deps.Blobs == nil {
-		server.WriteError(w, http.StatusServiceUnavailable, "blob_store_unavailable")
-		return
-	}
-	now := time.Now()
-	if deps.Now != nil {
-		now = deps.Now()
-	}
-	signed, err := deps.Blobs.SignedURL(r.Context(), BlobSignedURLInput{
-		Action:            "write",
-		GCSPath:           VmHomeCheckpointPath(slug, name),
-		ContentType:       "application/gzip",
-		IfGenerationMatch: "0",
-	}, now.Add(15*time.Minute))
-	if err != nil {
-		server.WriteError(w, http.StatusServiceUnavailable, "signed_url_failed")
-		return
-	}
-	server.WriteJSON(w, http.StatusOK, signed)
-}
-
-func handleComputerHomeCommit(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
-	body, err := server.ReadJSONMap(r)
-	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	bound, ok := boundGatewayFromReq(w, r, body)
-	if !ok {
-		return
-	}
-	slug := stringField(body, "slug")
-	name, validName := ValidVmHomeCheckpointName(body["name"])
-	shaHex, validSha := ValidSha256(body["sha256"])
-	if !isValidSlug(slug) || !validName || !validSha || !vmInstanceIDRe.MatchString(bound.PodUID) {
-		server.WriteError(w, http.StatusBadRequest, "invalid_checkpoint_commit")
-		return
-	}
-	var sizeVal int64
-	switch v := body["size"].(type) {
-	case json.Number:
-		sizeVal, _ = v.Int64()
-	case float64:
-		sizeVal = int64(v)
-	}
-	if sizeVal <= 0 {
-		server.WriteError(w, http.StatusBadRequest, "invalid_checkpoint_size")
-		return
-	}
-	if deps.VmHome == nil {
-		server.WriteError(w, http.StatusServiceUnavailable, "vm_home_unavailable")
-		return
-	}
-	nowMs := time.Now().UnixMilli()
-	if deps.Now != nil {
-		nowMs = deps.Now().UnixMilli()
-	}
-	cp, err := deps.VmHome.Commit(r.Context(), VmHomeCheckpointPath(slug, name), VmHomeCurrentPath(slug), VmHomeCheckpoint{
-		Name:       name,
-		Size:       sizeVal,
-		Sha256:     shaHex,
-		InstanceID: bound.PodUID,
-		CreatedAt:  nowMs,
-	})
-	if err != nil {
-		var vmErr *VmHomeCheckpointError
-		if errors.As(err, &vmErr) {
-			server.WriteError(w, http.StatusConflict, vmErr.Code, vmErr.Message)
-			return
-		}
-		server.WriteError(w, http.StatusServiceUnavailable, "checkpoint_commit_failed")
-		return
-	}
-	server.WriteJSON(w, http.StatusOK, map[string]any{"checkpoint": cp})
-}
-
-func handleComputerHomeDownloadURL(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
-	body, err := server.ReadJSONMap(r)
-	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	bound, ok := boundGatewayFromReq(w, r, body)
-	if !ok {
-		return
-	}
-	slug := stringField(body, "slug")
-	if !isValidSlug(slug) || bound.OwnerUID == "" {
-		server.WriteError(w, http.StatusBadRequest, "valid slug required")
-		return
-	}
-	user, err := deps.Store.GetUser(r.Context(), bound.OwnerUID)
-	if err != nil || user == nil || user.Slug == nil || *user.Slug != slug || user.Gateway == nil || user.Gateway.GatewayID != bound.GatewayID {
-		server.WriteError(w, http.StatusForbidden, "forbidden")
-		return
-	}
-	if deps.VmHome == nil || deps.Blobs == nil {
-		server.WriteError(w, http.StatusServiceUnavailable, "vm_home_unavailable")
-		return
-	}
-	cur, err := deps.VmHome.ReadCurrent(r.Context(), VmHomeCurrentPath(slug))
-	if err != nil {
-		server.WriteError(w, http.StatusServiceUnavailable, "read_current_failed")
-		return
-	}
-	if cur == nil {
-		server.WriteError(w, http.StatusNotFound, "not_found")
-		return
-	}
-	now := time.Now()
-	if deps.Now != nil {
-		now = deps.Now()
-	}
-	signed, err := deps.Blobs.SignedURL(r.Context(), BlobSignedURLInput{
-		Action:     "read",
-		GCSPath:    VmHomeCheckpointPath(slug, cur.Name),
-		Generation: cur.Generation,
-	}, now.Add(15*time.Minute))
-	if err != nil {
-		server.WriteError(w, http.StatusServiceUnavailable, "signed_url_failed")
-		return
-	}
-	server.WriteJSON(w, http.StatusOK, map[string]any{
-		"checkpoint": cur,
-		"download":   signed,
-	})
-}
-
-func handleComputerHomePrune(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
-	body, err := server.ReadJSONMap(r)
-	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	bound, ok := boundGatewayFromReq(w, r, body)
-	if !ok {
-		return
-	}
-	slug := stringField(body, "slug")
-	if !isValidSlug(slug) || deps.VmHome == nil {
-		server.WriteError(w, http.StatusBadRequest, "valid slug required")
-		return
-	}
-	_ = bound
-	cur, err := deps.VmHome.ReadCurrent(r.Context(), VmHomeCurrentPath(slug))
-	if err != nil {
-		server.WriteError(w, http.StatusServiceUnavailable, "read_current_failed")
-		return
-	}
-	curName := ""
-	if cur != nil {
-		curName = cur.Name
-	}
-	deleted, err := deps.VmHome.Prune(r.Context(), VmHomeCheckpointsPrefix(slug), curName, 5)
-	if err != nil {
-		server.WriteError(w, http.StatusServiceUnavailable, "prune_failed")
-		return
 	}
 	server.WriteJSON(w, http.StatusOK, map[string]any{"deleted": deleted})
 }

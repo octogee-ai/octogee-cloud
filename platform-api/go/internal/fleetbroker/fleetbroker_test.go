@@ -166,6 +166,9 @@ func (s *mockFleetStore) ListUsersByGateway(_ context.Context, gwID string) ([]p
 
 func (s *mockFleetStore) PatchUser(_ context.Context, uid string, patch map[string]any, _ *platformstate.UserFence) error {
 	if u := s.users[uid]; u != nil {
+		if cp := asObject(asObject(patch["home"])["homeCheckpoint"]); cp != nil {
+			u.Home.HomeCheckpoint = cp
+		}
 		if cp, ok := patch["workspaceCheckpoint"].(map[string]any); ok {
 			u.WorkspaceCheckpoint = cp
 		}
@@ -241,6 +244,9 @@ func (s *mockFleetStore) GetFleetRegistry(_ context.Context, gwID string) (*plat
 
 func (s *mockFleetStore) PatchFleetRegistry(_ context.Context, gwID string, patch map[string]any, _ string) error {
 	if fr := s.fleet[gwID]; fr != nil {
+		if cp := asObject(patch["vmHome"]); cp != nil {
+			fr.VMHome = cp
+		}
 		if v, ok := patch["openclawHealthyBuild"]; ok {
 			fr.OpenClawHealthyBuild = v
 		}
@@ -504,8 +510,13 @@ func TestFleetBrokerRoutesEndToEnd(t *testing.T) {
 	cpBytes := []byte("tarball-data")
 	_ = blobs.Save(context.Background(), "customers/alice/computer-home/checkpoints/20261213T120000Z.tar.gz", cpBytes, "application/gzip", "")
 	sha := sha256.Sum256(cpBytes)
-	cpReq := `{"slug":"alice","name":"20261213T120000Z.tar.gz","size":12,"sha256":"` + hex.EncodeToString(sha[:]) + `"}`
+	cpReq := `{"requestedAt":null,"slug":"alice","name":"20261213T120000Z.tar.gz","size":12,"sha256":"` + hex.EncodeToString(sha[:]) + `"}`
+	rtName := "gce-vm"
+	store.fleet["gw1"].Runtime = &rtName
+	store.fleet["gw1"].VM = map[string]any{"instanceId": "12345"}
 	recCommit := callRoute("/computer-home/commit", cpReq, gwBound)
+	store.fleet["gw1"].Runtime = nil
+	store.fleet["gw1"].VM = nil
 	if recCommit.Code != http.StatusOK {
 		t.Fatalf("computer-home/commit failed: %d %s", recCommit.Code, recCommit.Body.String())
 	}

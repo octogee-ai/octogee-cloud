@@ -128,12 +128,15 @@ func ParseRSAPrivateKeyPEM(pemData string) (*rsa.PrivateKey, error) {
 }
 
 func NewGCSBlobStoreFromEnv(client *http.Client) (*GCSBlobStore, error) {
-	bucket := strings.TrimSpace(os.Getenv("WORKSPACE_BLOB_BUCKET"))
+	bucket := strings.TrimSpace(os.Getenv("BLOB_GCS_BUCKET"))
+	if bucket == "" {
+		bucket = strings.TrimSpace(os.Getenv("WORKSPACE_BLOB_BUCKET"))
+	}
 	if bucket == "" {
 		bucket = strings.TrimSpace(os.Getenv("GCS_BUCKET"))
 	}
 	if bucket == "" {
-		return nil, errors.New("WORKSPACE_BLOB_BUCKET or GCS_BUCKET is required")
+		return nil, errors.New("BLOB_GCS_BUCKET is required")
 	}
 	opts := GCSClientOptions{
 		Bucket:         bucket,

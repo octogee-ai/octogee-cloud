@@ -47,7 +47,6 @@ func TestPostgresProductBroker(t *testing.T) {
 	enc, err := secretstore.NewRootKeyEncryptor("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
 	must(err)
 	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema, Encryptor: enc})
-	t.Run("vm-reports", func(t *testing.T) { exerciseVmReports(t, db) })
 	s := &FullPlatformStateAdapter{Store: db}
 	h := NewPlatformStateAPIHandler(PlatformStateAPIDeps{Store: s})
 	check := func(method, path, body string, code int, contains string) {
@@ -89,6 +88,7 @@ func TestPostgresProductBroker(t *testing.T) {
 		t.Fatalf("stale refresh update: %v", err)
 	}
 	must(db.Users.Admit(ctx, "u1", platformstate.AdmitUserInput{Slug: "alice", Persona: map[string]any{"name": "Alice"}, CreatedAt: int64(1000), ProvisioningStartedAt: int64(1000)}))
+	t.Run("vm-reports", func(t *testing.T) { exerciseVmReports(t, db) })
 	must(s.AddAgents(ctx, "u1", []string{"octogee-alice-coach"}))
 	check("GET", "/users/by-agent/octogee-alice-coach", "", 200, `"uid":"u1"`)
 	check("PUT", "/users/u1/agent-identity", `{"mattermostUserId":"abcdefghijklmnopqrstuvwxyz","syncMattermost":false}`, 200, `"mattermostUserId":"abcdefghijklmnopqrstuvwxyz"`)
@@ -160,7 +160,7 @@ func exerciseVmReports(t *testing.T, db *platformstate.Store) {
 	empty := map[string]any{}
 	must(db.FleetRegistry.Create(ctx, map[string]any{"gatewayId": "gw1", "release": 1, "lifecycle": "serving", "createdAt": 1000, "runtime": "gce-vm", "vm": map[string]any{"instanceId": "123"}, "helm": empty, "heartbeat": empty, "lastError": empty}))
 	must(db.Gateways.PutVMRuntime(ctx, "gw1", map[string]any{"gatewayId": "gw1", "version": "v1"}))
-	h := fleetbroker.NewHandler(fleetbroker.FleetDeps{Store: &fleetbroker.PlatformStateFleetStore{Store: db}})
+	h := fleetbroker.NewHandler(fleetbroker.FleetDeps{Store: &fleetbroker.PlatformStateFleetStore{Store: db}, VmHome: guestCheckpointStore{}})
 	b := middleware.BoundTenant{Kind: "gateway", GatewayID: "gw1", OwnerUID: "u1", PodName: "octogee-gateway-gw1-vm-123", PodUID: "123"}
 	call := func(path, body, cursor string, code int) *httptest.ResponseRecorder {
 		t.Helper()
@@ -189,6 +189,14 @@ func exerciseVmReports(t *testing.T, db *platformstate.Store) {
 	changed := call("/vm-runtime", "{}", cursor, 200)
 	if changed.Body.Len() != 0 || changed.Header().Get("X-Octogee-Checkpoint-Cursor") != cursor || ctx.Err() != nil {
 		t.Fatal("checkpoint watch did not receive the update")
+	}
+	call("/computer-home/commit", `{"slug":"alice","name":"20261213T120000Z.tar.gz","size":12,"sha256":"`+strings.Repeat("a", 64)+`","coverage":"builder-home-v2","writerProtocol":2,"requestedAt":400}`, "", 200)
+	rt, err = db.FleetRegistry.Get(ctx, "gw1")
+	must(err)
+	user, err := db.Users.Get(ctx, "u1")
+	must(err)
+	if fmt.Sprint(rt.VMHome["checkpointRequestedAt"]) != "400" || fmt.Sprint(rt.VMHome["checkpointAcknowledgedAt"]) != "400" || fmt.Sprint(user.Home.HomeCheckpoint["writerProtocol"]) != "2" || user.Home.HomeCheckpoint["generation"] != "1001" || user.Home.HomeCheckpoint["instanceId"] != "123" {
+		t.Fatalf("missing checkpoint %v %v", rt.VMHome, user.Home.HomeCheckpoint)
 	}
 }
 
@@ -364,4 +372,11 @@ func exerciseSelfDeletion(t *testing.T, db *platformstate.Store) {
 			t.Fatal(op)
 		}
 	}
+}
+
+type guestCheckpointStore struct{ fleetbroker.VmHomeStore }
+
+func (guestCheckpointStore) Commit(_ context.Context, _, _ string, cp fleetbroker.VmHomeCheckpoint) (fleetbroker.VmHomeCheckpoint, error) {
+	cp.Generation = "1001"
+	return cp, nil
 }

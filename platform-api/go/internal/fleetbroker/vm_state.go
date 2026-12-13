@@ -23,12 +23,14 @@ var (
 )
 
 type VmHomeCheckpoint struct {
-	Name       string `json:"name"`
-	Size       int64  `json:"size"`
-	Sha256     string `json:"sha256"`
-	InstanceID string `json:"instanceId"`
-	Generation string `json:"generation"`
-	CreatedAt  int64  `json:"createdAt"`
+	Name           string `json:"name"`
+	Size           int64  `json:"size"`
+	Sha256         string `json:"sha256"`
+	InstanceID     string `json:"instanceId"`
+	Generation     string `json:"generation"`
+	CompletedAt    int64  `json:"completedAt"`
+	Coverage       string `json:"coverage,omitempty"`
+	WriterProtocol int    `json:"writerProtocol,omitempty"`
 }
 
 type VmHomeCheckpointError struct {
@@ -119,7 +121,7 @@ func parseCurrentPointer(raw []byte, currentPath string) (*VmHomeCheckpoint, err
 	if err := json.Unmarshal(raw, &cp); err != nil {
 		return nil, &VmHomeCheckpointError{Code: "current_pointer_corrupt", Message: "vm-home pointer " + currentPath + " is not JSON"}
 	}
-	if !vmHomeCheckpointNameRe.MatchString(cp.Name) || !sha256HexRe.MatchString(cp.Sha256) || cp.Size <= 0 || cp.InstanceID == "" {
+	if !vmHomeCheckpointNameRe.MatchString(cp.Name) || !sha256HexRe.MatchString(cp.Sha256) || cp.Size <= 0 || cp.Size > 4<<30 || cp.InstanceID == "" || cp.CompletedAt <= 0 || cp.WriterProtocol != 0 && cp.WriterProtocol != 2 && cp.WriterProtocol != 3 || cp.Coverage != "" && cp.Coverage != "builder-home-v2" {
 		return nil, &VmHomeCheckpointError{Code: "current_pointer_corrupt", Message: "vm-home pointer " + currentPath + " is not a checkpoint record"}
 	}
 	return &cp, nil
@@ -140,7 +142,7 @@ func (s *BlobVmHomeStore) Commit(ctx context.Context, checkpointPath, currentPat
 			Message: fmt.Sprintf("vm-home checkpoint %s is %s bytes, commit claims %d", checkpointPath, meta.Size, cp.Size),
 		}
 	}
-	if meta.Generation == "" {
+	if !generationRe.MatchString(meta.Generation) {
 		return VmHomeCheckpoint{}, &VmHomeCheckpointError{Code: "checkpoint_generation_invalid", Message: "vm-home checkpoint " + checkpointPath + " has an invalid generation"}
 	}
 	cp.Generation = meta.Generation
