@@ -9,13 +9,15 @@ import (
 )
 
 type SurgePod struct {
-	UID          string `json:"uid"`
-	Name         string `json:"name"`
-	PodIP        string `json:"podIP"`
-	Image        string `json:"image"`
-	Ready        bool   `json:"ready"`
-	Terminating  bool   `json:"terminating"`
-	CrashLooping bool   `json:"crashLooping"`
+	GatewayContainerRunning bool   `json:"gatewayContainerRunning"`
+	ObservedGatewayImage    string `json:"observedGatewayImage"`
+	UID                     string `json:"uid"`
+	Name                    string `json:"name"`
+	PodIP                   string `json:"podIP"`
+	Image                   string `json:"image"`
+	Ready                   bool   `json:"ready"`
+	Terminating             bool   `json:"terminating"`
+	CrashLooping            bool   `json:"crashLooping"`
 }
 
 type SurgePodSnapshot struct {

@@ -10,6 +10,7 @@ import (
 	"syscall"
 
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/controller"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 )
 
 type commandMode int
@@ -20,6 +21,7 @@ const (
 	cmdEdgeDefaultBackend
 	cmdSweepExpired
 	cmdMigrate
+	cmdQualifyLegacy
 )
 
 func resolveCommand(args []string) commandMode {
@@ -34,6 +36,8 @@ func resolveCommand(args []string) commandMode {
 			return cmdController
 		}
 		switch rest[0] {
+		case "qualify-legacy-shared-recovery":
+			return cmdQualifyLegacy
 		case "edge-default-backend":
 			return cmdEdgeDefaultBackend
 		case "sweep-expired":
@@ -117,6 +121,13 @@ func resolveCommand(args []string) commandMode {
 func run(ctx context.Context, args []string) int {
 	mode := resolveCommand(args)
 	switch mode {
+	case cmdQualifyLegacy:
+		if err := migration.QualifyLegacySharedRecovery(ctx); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		fmt.Println("legacy shared recovery qualification passed")
+		return 0
 	case cmdEdgeDefaultBackend:
 		addr := os.Getenv("DEFAULT_BACKEND_ADDR")
 		if addr == "" {
