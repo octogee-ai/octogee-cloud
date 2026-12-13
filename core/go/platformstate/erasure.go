@@ -158,3 +158,50 @@ func (tx *Store) accelerateErasure(ctx context.Context, q DeletionRequest, u *Pl
 	}
 	return DeletionPlan{Status: "erasure_requested", DeletionID: job.DeletionID, ErasureOperationID: op.ID, EraseAfter: after, Slug: u.Slug}, nil
 }
+
+// SuspendPlatformAccess runs inside the same transaction as the deletion
+// claim. Never cancel a migration that crossed its handoff boundary.
+func (s *Store) SuspendPlatformAccess(ctx context.Context, uid, deletionID string, now int64) error {
+	tx := s.Users.session
+	if !tx.Transactional() || uid == "" || deletionID == "" {
+		return ErrDeletionConflict
+	}
+	u, err := s.Users.Get(ctx, uid)
+	if err != nil {
+		return err
+	}
+	if u == nil || u.Gateway != nil || u.AccountLifecycle == nil || u.AccountLifecycle.Status != "deletion_scheduled" || u.AccountLifecycle.DeletionID != deletionID || u.Fences.RestoreFence != nil {
+		return ErrDeletionConflict
+	}
+	ops, err := s.Journal.ListOperationsForUID(ctx, uid, "migrate-user", []string{"running", "pending"})
+	if err != nil {
+		return err
+	}
+	for _, op := range ops {
+		if op.Status != "pending" || op.Kind != "migrate-user" || op.MigrationCancellationDeferred() {
+			return ErrDeletionConflict
+		}
+		if err := s.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "failed", "completedAt": now, "error": "cancelled for account deletion", "cancelledByDeletionId": deletionID}, &OperationFence{Revision: op.Revision}); err != nil {
+			return err
+		}
+	}
+	for _, q := range []string{
+		"UPDATE $schema.workspaces SET owner_active=false WHERE owner_uid=$1 AND owner_active",
+		"UPDATE $schema.workspace_projects SET owner_active=false WHERE owner_uid=$1 AND owner_active",
+		"DELETE FROM $schema.model_broker_gateway_tokens WHERE owner_uid=$1",
+	} {
+		if _, err := tx.ExecRaw(ctx, q, uid); err != nil {
+			return err
+		}
+	}
+	_, err = tx.ExecRaw(ctx, "UPDATE $schema.model_broker_tokens SET revoked=true, revoked_at=$2 WHERE owner_uid=$1 AND NOT revoked", uid, now)
+	return err
+}
+
+func (s *Store) ArtifactWorkersDrained(ctx context.Context, uid string) (bool, error) {
+	var ok bool
+	err := s.Users.session.QueryRow(ctx, "customer-erasure.artifacts", `SELECT NOT EXISTS(
+ SELECT 1 FROM $schema.chat_artifact_jobs WHERE owner_uid=$1 AND status='processing' AND
+ (lease_expires_at IS NULL OR lease_expires_at::timestamptz > current_timestamp))`, uid).Scan(&ok)
+	return ok, err
+}

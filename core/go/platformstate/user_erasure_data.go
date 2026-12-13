@@ -65,10 +65,9 @@ func (s *Store) EraseUserPlatformData(ctx context.Context, job UserDeletionJob) 
 	if err != nil {
 		return err
 	}
-	return WithTransaction(ctx, s.pool, s.schemaIdent, s.retry, TransactionOptions{Label: "customer-erasure.platform-references"}, func(tx Session) error {
+	erase := func(tx Session) error {
 		// Fence the entire transaction against a changed job or reassigned slug.
-		var locked string
-		err := tx.QueryRow(ctx, "customer-erasure.lock", `
+		rows, err := tx.QueryRaw(ctx, `
 			SELECT deletion_id FROM $schema.user_deletion_jobs
 			WHERE deletion_id = @id AND revision::text = @revision AND status = 'hibernating'
 			AND erase_after <= $schema.now_ms() AND uid = @uid AND coalesce(slug,'') = @slug
@@ -78,7 +77,11 @@ func (s *Store) EraseUserPlatformData(ctx context.Context, job UserDeletionJob) 
 			  (coalesce(slug,'') <> @slug OR lifecycle_deletion_id IS DISTINCT FROM @id
 			       OR coalesce(lifecycle_status,'') NOT IN ('deletion_scheduled','erasing')))
 			AND NOT EXISTS (SELECT 1 FROM $schema.workspaces WHERE slug = @slug AND owner_uid <> @uid)
-			FOR UPDATE`, args).Scan(&locked)
+			FOR UPDATE`, args)
+		if err != nil {
+			return err
+		}
+		_, err = pgx.CollectExactlyOneRow(rows, pgx.RowTo[string])
 		if errors.Is(err, pgx.ErrNoRows) {
 			return errors.New("platform erasure blocked by changed scope, revision or retention deadline")
 		}
@@ -96,7 +99,7 @@ func (s *Store) EraseUserPlatformData(ctx context.Context, job UserDeletionJob) 
 			}
 			checks = append(checks, "SELECT '"+record.table+"' WHERE EXISTS (SELECT 1 FROM "+target+")")
 		}
-		rows, err := tx.QueryRaw(ctx, strings.Join(checks, " UNION ALL "), args)
+		rows, err = tx.QueryRaw(ctx, strings.Join(checks, " UNION ALL "), args)
 		if err != nil {
 			return err
 		}
@@ -108,5 +111,9 @@ func (s *Store) EraseUserPlatformData(ctx context.Context, job UserDeletionJob) 
 			return fmt.Errorf("platform erasure incomplete in %s", strings.Join(remaining, ", "))
 		}
 		return nil
-	})
+	}
+	if tx := s.Users.session; tx.Transactional() {
+		return erase(tx)
+	}
+	return WithTransaction(ctx, s.pool, s.schemaIdent, s.retry, TransactionOptions{Label: "customer-erasure.platform-references"}, erase)
 }

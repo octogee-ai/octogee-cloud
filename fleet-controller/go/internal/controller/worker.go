@@ -117,6 +117,9 @@ func selectOperations(ops []platformstate.OperationRecord, now int64) []platform
 		if a.CreatedAt != b.CreatedAt {
 			return a.CreatedAt < b.CreatedAt
 		}
+		if (a.Kind == "suspend-user") != (b.Kind == "suspend-user") {
+			return a.Kind == "suspend-user"
+		}
 		return a.ID < b.ID
 	})
 	busy := map[string]bool{}
@@ -136,6 +139,10 @@ func selectOperations(ops []platformstate.OperationRecord, now int64) []platform
 			continue
 		}
 		switch op.Kind {
+		case "suspend-user", "erase-user":
+			if textField(op.Input, "uid") == "" || textField(op.Input, "deletionId") == "" {
+				continue
+			}
 		case "add-gateway", "rollout", "retire-gateway":
 		case "prewarm-gateway":
 			if op.Input["mode"] != "guest-release" || op.Input["sourceSha"] == nil || op.Status == "running" && op.Output["retainedVersion"] != "1" {
@@ -155,7 +162,7 @@ func selectOperations(ops []platformstate.OperationRecord, now int64) []platform
 		default:
 			continue
 		}
-		if op.Kind != "migrate-user" && textField(op.Input, "gatewayId") == "" {
+		if op.Kind != "suspend-user" && op.Kind != "erase-user" && op.Kind != "migrate-user" && textField(op.Input, "gatewayId") == "" {
 			continue
 		}
 		for _, k := range keys {
@@ -194,6 +201,9 @@ func (d *deploymentReconciler) operationTick(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 func (d *deploymentReconciler) advanceOperation(ctx context.Context, op platformstate.OperationRecord) error {
+	if op.Kind == "suspend-user" || op.Kind == "erase-user" {
+		return d.userErasure(ctx, op)
+	}
 	if op.Kind == "prewarm-gateway" {
 		return d.prewarmGuest(ctx, op)
 	}

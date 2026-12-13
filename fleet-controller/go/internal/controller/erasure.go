@@ -1,0 +1,425 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"strings"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+)
+
+var errDeletionChanged = errors.New("account deletion authority changed")
+
+func checkDeletionClaim(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord, now int64) (*platformstate.UserDeletionJob, error) {
+	uid, id := textField(op.Input, "uid"), textField(op.Input, "deletionId")
+	current, err := tx.Journal.GetOperation(ctx, op.ID)
+	if err != nil {
+		return nil, err
+	}
+	if uid == "" || id == "" || current == nil || current.Revision != op.Revision || current.Kind != op.Kind || current.Status != op.Status || current.CancellationRequestedAt != nil || current.Input["uid"] != uid || current.Input["deletionId"] != id || (current.InputUID != nil && *current.InputUID != uid) {
+		return nil, errDeletionChanged
+	}
+	j, err := tx.Jobs.GetDeletion(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if j == nil || j.Version != 1 || value(j.UID) != uid || j.SuspensionOperationID == nil || j.ErasureOperationID == nil || *j.SuspensionOperationID == *j.ErasureOperationID {
+		return nil, errDeletionChanged
+	}
+	switch op.Kind {
+	case "suspend-user":
+		if *j.SuspensionOperationID != op.ID || j.Status != "suspension_pending" && j.Status != "suspending" {
+			return nil, errDeletionChanged
+		}
+	case "erase-user":
+		if *j.ErasureOperationID != op.ID || j.Status != "hibernating" || j.SuspendedAt == nil || j.EraseAfter > now || j.EraseAfter < j.RequestedAt || j.CleanupContext == nil {
+			return nil, errDeletionChanged
+		}
+		suspension, err := tx.Journal.GetOperation(ctx, *j.SuspensionOperationID)
+		if err != nil {
+			return nil, err
+		}
+		if suspension == nil || suspension.Status != "succeeded" || suspension.Kind != "suspend-user" || suspension.Input["uid"] != uid || suspension.Input["deletionId"] != id {
+			return nil, errDeletionChanged
+		}
+	default:
+		return nil, errDeletionChanged
+	}
+	if j.CleanupContext != nil && (j.CleanupContext["uid"] != uid || j.CleanupContext["slug"] != value(j.Slug) || (j.CleanupContext["currentGatewayId"] != nil && textField(j.CleanupContext, "currentGatewayId") != value(j.CurrentGatewayID))) {
+		return nil, errDeletionChanged
+	}
+	u, err := tx.Users.Get(ctx, uid)
+	if err != nil {
+		return nil, err
+	}
+	if u == nil || value(u.Slug) != value(j.Slug) || u.Gateway != nil || u.AccountLifecycle == nil {
+		return nil, errDeletionChanged
+	}
+	l, f := u.AccountLifecycle, u.Fences
+	if l.DeletionID != id || l.EraseAfter == nil || *l.EraseAfter != j.EraseAfter || (l.Status != "deletion_scheduled" && !(op.Kind == "erase-user" && l.Status == "erasing")) || f.RestoreFence != nil || f.SourceTransferFence != nil || f.ComputerRecovery != nil || f.RuntimeReset != nil || f.Migration != nil || f.PendingNativeSchedulerRetirement != nil {
+		return nil, errDeletionChanged
+	}
+	assignments, err := tx.Gateways.ListAssignmentsForUID(ctx, uid)
+	if err != nil {
+		return nil, err
+	}
+	if len(assignments) > 0 {
+		return nil, errDeletionChanged
+	}
+	return j, nil
+}
+
+func deletionFence(j *platformstate.UserDeletionJob) *platformstate.UserDeletionJobFence {
+	return &platformstate.UserDeletionJobFence{Revision: j.Revision, Statuses: []string{j.Status}}
+}
+
+func (d *deploymentReconciler) userErasure(ctx context.Context, op platformstate.OperationRecord) error {
+	now := d.now().UnixMilli()
+	if op.Status == "pending" {
+		return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "controller.claim-deletion"}, func(tx *platformstate.Store) error {
+			j, err := checkDeletionClaim(ctx, tx, op, now)
+			if err != nil {
+				return err
+			}
+			if op.Kind == "suspend-user" {
+				if err := tx.SuspendPlatformAccess(ctx, *j.UID, j.DeletionID, now); err != nil {
+					return err
+				}
+				if err := tx.Jobs.PatchDeletion(ctx, j.DeletionID, map[string]any{"status": "suspending", "updatedAt": now}, deletionFence(j)); err != nil {
+					return err
+				}
+			}
+			return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "running", "startedAt": now, "firstStartedAt": now, "lastProgressAt": now, "nextAttemptAt": platformstate.Clear}, opFence(op))
+		})
+	}
+	if op.Status != "running" || op.StartedAt == nil {
+		return errDeletionChanged
+	}
+	j, err := checkDeletionClaim(ctx, d.store, op, now)
+	if err != nil {
+		return err
+	}
+	if op.Kind == "suspend-user" {
+		return d.suspendAccount(ctx, op, j)
+	}
+	return d.eraseAccount(ctx, op, j)
+}
+
+func (d *deploymentReconciler) suspendAccount(ctx context.Context, op platformstate.OperationRecord, j *platformstate.UserDeletionJob) error {
+	if j.CleanupContext == nil {
+		cleanup, err := d.userCleanupContext(ctx, *j)
+		if err != nil {
+			return err
+		}
+		if cleanup["uid"] != *j.UID || cleanup["slug"] != value(j.Slug) {
+			return errDeletionChanged
+		}
+		return d.store.Jobs.PatchDeletion(ctx, j.DeletionID, map[string]any{"cleanupContext": cleanup, "updatedAt": d.now().UnixMilli()}, deletionFence(j))
+	}
+	if err := d.blockUserSignIn(ctx, *j); err != nil {
+		return err
+	}
+	if err := d.revokeUserCredentials(ctx, *j); err != nil {
+		return err
+	}
+	status := "skipped"
+	if gateway := value(j.CurrentGatewayID); gateway != "" {
+		status = "done"
+		if !hasUnmount(op.Steps) {
+			if _, err := checkDeletionClaim(ctx, d.store, op, d.now().UnixMilli()); err != nil {
+				return err
+			}
+			if err := d.unmountUser(ctx, gateway, op.ID, value(j.Slug)); err != nil {
+				return err
+			}
+			return d.store.Journal.PatchOperation(ctx, op.ID, map[string]any{"steps": []any{map[string]any{"name": "unmount-gateway", "status": status}}, "lastProgressAt": d.now().UnixMilli()}, opFence(op))
+		}
+	}
+	ready, err := d.retireAccountGateways(ctx, op, j)
+	if err != nil || !ready {
+		return err
+	}
+	return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "controller.hibernate"}, func(tx *platformstate.Store) error {
+		now := d.now().UnixMilli()
+		live, err := checkDeletionClaim(ctx, tx, op, now)
+		if err != nil {
+			return err
+		}
+		if live.Revision != j.Revision {
+			return errDeletionChanged
+		}
+		if err := tx.Jobs.PatchDeletion(ctx, j.DeletionID, map[string]any{"status": "hibernating", "suspendedAt": now, "updatedAt": now}, deletionFence(j)); err != nil {
+			return err
+		}
+		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "succeeded", "completedAt": now, "steps": []any{map[string]any{"name": "unmount-gateway", "status": status}}}, opFence(op))
+	})
+}
+func hasUnmount(steps []any) bool {
+	for _, raw := range steps {
+		step, _ := raw.(map[string]any)
+		if step["name"] == "unmount-gateway" && step["status"] == "done" {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *deploymentReconciler) retireAccountGateways(ctx context.Context, op platformstate.OperationRecord, j *platformstate.UserDeletionJob) (bool, error) {
+	uid := *j.UID
+	roots, err := d.store.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{OwnerUID: uid})
+	if err != nil {
+		return false, err
+	}
+	owner, err := d.store.Users.Get(ctx, uid)
+	if err != nil {
+		return false, err
+	}
+	if owner == nil {
+		return false, errDeletionChanged
+	}
+	home := textField(owner.Home.Computer, "gatewayId")
+	proofs := j.RetiredGatewayProofs
+	if proofs == nil {
+		proofs = map[string]map[string]any{}
+	}
+	for _, root := range roots {
+		id := root.GatewayID
+		ready, err := d.retireOwnedGateway(ctx, op, uid, id)
+		if err != nil || !ready {
+			return false, err
+		}
+		prior, err := d.store.Journal.GetOperation(ctx, textField(root.RetirementClaim, "operationId"))
+		if err != nil {
+			return false, err
+		}
+		if prior == nil || !matchesRetirement(&root, *prior) || prior.CompletedAt == nil || prior.Status != "succeeded" {
+			return false, errDeletionChanged
+		}
+		runtime := "cluster"
+		if home == id {
+			runtime = "gce-vm"
+		}
+		if proof := proofs[id]; proof != nil {
+			if proof["operationId"] != prior.ID || number(proof["version"]) != int64(*root.RetirementVersion) || proof["runtime"] != runtime || number(proof["completedAt"]) != *prior.CompletedAt {
+				return false, errDeletionChanged
+			}
+			continue
+		}
+		proofs[id] = map[string]any{"gatewayId": id, "operationId": prior.ID, "version": *root.RetirementVersion, "completedAt": *prior.CompletedAt, "runtime": runtime}
+		return false, d.store.Jobs.PatchDeletion(ctx, j.DeletionID, map[string]any{"retiredGatewayProofs": proofs, "updatedAt": d.now().UnixMilli()}, deletionFence(j))
+	}
+	if home != "" && proofs[home]["runtime"] != "gce-vm" || home == "" && (owner.Home.HomeDisk != nil || owner.Home.HomeArchive != nil || owner.Home.Computer != nil) {
+		return false, errDeletionChanged
+	}
+	return true, nil
+}
+
+func (d *deploymentReconciler) beginErasure(ctx context.Context, op platformstate.OperationRecord) error {
+	return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "controller.begin-erasure"}, func(tx *platformstate.Store) error {
+		now := d.now().UnixMilli()
+		j, err := checkDeletionClaim(ctx, tx, op, now)
+		if err != nil {
+			return err
+		}
+		u, err := tx.Users.Get(ctx, *j.UID)
+		if err != nil {
+			return err
+		}
+		if u == nil || u.AccountLifecycle == nil {
+			return errDeletionChanged
+		}
+		var created, class any
+		account, err := tx.UserAccounts.Get(ctx, *j.UID)
+		if err != nil {
+			return err
+		}
+		if account != nil {
+			created = time.UnixMilli(account.CreatedAt).UTC().Format("2006-01")
+		}
+		if id := value(j.CurrentGatewayID); id != "" {
+			root, err := tx.Gateways.GetRoot(ctx, id)
+			if err != nil {
+				return err
+			}
+			if root != nil && (root.GatewayClass == "shared" || root.GatewayClass == "isolated") {
+				class = root.GatewayClass
+			}
+		}
+		l := u.AccountLifecycle
+		if l.Status != "erasing" {
+			if l.SuspendedAt == nil {
+				return errDeletionChanged
+			}
+			if err := tx.Users.Patch(ctx, *j.UID, map[string]any{"accountLifecycle": map[string]any{"status": "erasing", "deletionId": j.DeletionID, "suspendedAt": *l.SuspendedAt, "eraseAfter": j.EraseAfter}}, &platformstate.UserFence{Revision: u.Revision}); err != nil {
+				return err
+			}
+		}
+		if j.ArchiveID != nil {
+			return nil
+		}
+		env := "unknown"
+		if project := d.env["GOOGLE_CLOUD_PROJECT"]; strings.HasSuffix(project, "-test") {
+			env = "test"
+		} else if project != "" {
+			env = "prod"
+		}
+		archive, err := tx.Jobs.CreateArchive(ctx, now, map[string]any{"schemaVersion": 1, "accountCreatedMonth": created, "deletionRequestedMonth": time.UnixMilli(j.RequestedAt).UTC().Format("2006-01"), "gatewayClass": class, "environment": env, "totals": map[string]any{"costUsd": 0, "totalTokens": 0, "requestCount": 0}, "models": []any{}})
+		if err != nil {
+			return err
+		}
+		return tx.Jobs.PatchDeletion(ctx, j.DeletionID, map[string]any{"archiveId": archive, "updatedAt": now}, deletionFence(j))
+	})
+}
+
+func (d *deploymentReconciler) eraseAccount(ctx context.Context, op platformstate.OperationRecord, j *platformstate.UserDeletionJob) error {
+	ready, err := d.retireAccountGateways(ctx, op, j)
+	if err != nil || !ready {
+		return err
+	}
+	if err := d.beginErasure(ctx, op); err != nil {
+		return err
+	}
+	check := func() error {
+		live, err := checkDeletionClaim(ctx, d.store, op, d.now().UnixMilli())
+		if err != nil {
+			return err
+		}
+		if value(live.ArchiveID) == "" {
+			return errDeletionChanged
+		}
+		j = live
+		ok, err := d.store.ArtifactWorkersDrained(ctx, *j.UID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return errors.New("waiting for artifact worker leases")
+		}
+		return nil
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	for id, proof := range j.RetiredGatewayProofs {
+		switch proof["runtime"] {
+		case "gce-vm":
+			done, err := d.eraseRetiredVM(ctx, op, *j.UID, id)
+			if err != nil || !done {
+				return err
+			}
+		case "cluster":
+		default:
+			return errDeletionChanged
+		}
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	if err := d.eraseAgentStores(ctx, op, *j); err != nil {
+		return err
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	fresh, err := d.userCleanupContext(ctx, *j)
+	if err != nil {
+		return err
+	}
+	if !reflect.DeepEqual(j.CleanupContext, fresh) {
+		return d.store.Jobs.PatchDeletion(ctx, j.DeletionID, map[string]any{"cleanupContext": fresh, "updatedAt": d.now().UnixMilli()}, deletionFence(j))
+	}
+	if err := d.eraseUserExternal(ctx, *j); err != nil {
+		return err
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	if err := d.verifyUserExternal(ctx, *j); err != nil {
+		return err
+	}
+	return d.finishErasure(ctx, op, j)
+}
+
+func removeRetiredRoots(ctx context.Context, tx *platformstate.Store, j *platformstate.UserDeletionJob) error {
+	roots, err := tx.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{OwnerUID: *j.UID})
+	if err != nil {
+		return err
+	}
+	for _, root := range roots {
+		id := root.GatewayID
+		proof := j.RetiredGatewayProofs[id]
+		if root.GatewayClass != "isolated" || value(root.OwnerUID) != *j.UID || proof["gatewayId"] != id || root.RetirementVersion == nil || number(proof["version"]) != int64(*root.RetirementVersion) {
+			return errDeletionChanged
+		}
+		prior, err := tx.Journal.GetOperation(ctx, textField(proof, "operationId"))
+		if err != nil {
+			return err
+		}
+		if prior == nil || prior.Kind != "retire-gateway" || prior.Input["gatewayId"] != id || prior.Status != "succeeded" || prior.CompletedAt == nil || number(proof["completedAt"]) != *prior.CompletedAt || !matchesRetirement(&root, *prior) {
+			return errDeletionChanged
+		}
+		rt, err := tx.FleetRegistry.Get(ctx, id)
+		if err != nil {
+			return err
+		}
+		assignments, err := tx.Gateways.ListAssignments(ctx, id, 1)
+		if err != nil {
+			return err
+		}
+		if rt != nil || len(assignments) > 0 {
+			return errDeletionChanged
+		}
+	}
+	for _, root := range roots {
+		id := root.GatewayID
+		if err := tx.Gateways.DeleteRootChildren(ctx, id); err != nil {
+			return err
+		}
+		if err := tx.Gateways.DeleteRoot(ctx, id, &platformstate.GatewayRootFence{Revision: root.Revision, HasRetirementVersion: true, RetirementVersion: root.RetirementVersion, DesiredStatuses: []string{"retired"}}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// All identifying records, the two journal entries and the verified receipt
+// must change atomically. A partial commit would make a retry lose its owner.
+func (d *deploymentReconciler) finishErasure(ctx context.Context, op platformstate.OperationRecord, j *platformstate.UserDeletionJob) error {
+	return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "controller.finalize-erasure"}, func(tx *platformstate.Store) error {
+		now := d.now().UnixMilli()
+		live, err := checkDeletionClaim(ctx, tx, op, now)
+		if err != nil {
+			return err
+		}
+		if live.Revision != j.Revision || value(live.ArchiveID) == "" {
+			return errDeletionChanged
+		}
+		ok, err := tx.ArtifactWorkersDrained(ctx, *live.UID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return errors.New("active artifact lease")
+		}
+		if err := removeRetiredRoots(ctx, tx, live); err != nil {
+			return err
+		}
+		if err := tx.EraseUserPlatformData(ctx, *live); err != nil {
+			return err
+		}
+		if err := tx.Journal.DeleteOperation(ctx, *live.SuspensionOperationID); err != nil {
+			return err
+		}
+		fields := map[string]any{"status": "verified", "completedAt": now, "verifiedAt": now, "cloudErasedAt": now, "updatedAt": now, "verificationOwnerDigest": platformstate.VerificationOwnerDigest(live.DeletionID, *live.UID)}
+		for _, k := range []string{"uid", "slug", "currentGatewayId", "requestedBy", "suspensionOperationId", "erasureOperationId", "cleanupContext", "productContext", "postgresAgentStoreTargets", "sharedAgentStoreCleanup", "retiredGatewayProofs"} {
+			fields[k] = platformstate.Clear
+		}
+		if err := tx.Jobs.PatchDeletion(ctx, live.DeletionID, fields, deletionFence(live)); err != nil {
+			return err
+		}
+		output := map[string]any{"archiveId": *live.ArchiveID, "verifiedDeletion": map[string]any{"deletionId": live.DeletionID, "archiveId": *live.ArchiveID}}
+		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "succeeded", "completedAt": now, "createdBy": platformstate.Clear, "input": map[string]any{}, "inputUid": platformstate.Clear, "steps": []any{}, "error": platformstate.Clear, "attemptHistory": platformstate.Clear, "progress": platformstate.Clear, "output": output}, opFence(op))
+	})
+}
