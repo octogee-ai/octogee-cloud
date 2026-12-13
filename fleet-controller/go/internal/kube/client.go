@@ -672,19 +672,19 @@ func (f *FleetInformerCache) SyncOnce(ctx context.Context) error {
 	if f == nil || f.client == nil {
 		return errors.New("informer cache requires a Kubernetes client")
 	}
-	secrets, err := f.client.ListResources(ctx, "v1", "Secret", f.namespace, "")
+	secrets, err := f.client.ListResources(ctx, "v1", "Secret", f.namespace, "owner=helm")
 	if err != nil {
 		return err
 	}
-	deps, err := f.client.ListResources(ctx, "apps/v1", "Deployment", f.namespace, "app.kubernetes.io/part-of=octogee-gateway")
+	deps, err := f.client.ListResources(ctx, "apps/v1", "Deployment", f.namespace, "app=octogee-gateway")
 	if err != nil {
 		return err
 	}
-	rss, err := f.client.ListResources(ctx, "apps/v1", "ReplicaSet", f.namespace, "app.kubernetes.io/part-of=octogee-gateway")
+	rss, err := f.client.ListResources(ctx, "apps/v1", "ReplicaSet", f.namespace, "app=octogee-gateway")
 	if err != nil {
 		return err
 	}
-	pods, err := f.client.ListResources(ctx, "v1", "Pod", f.namespace, "app.kubernetes.io/part-of=octogee-gateway")
+	pods, err := f.client.ListResources(ctx, "v1", "Pod", f.namespace, "app=octogee-gateway")
 	if err != nil {
 		return err
 	}

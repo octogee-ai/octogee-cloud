@@ -55,11 +55,11 @@ type AuthSecretEnsurer struct {
 }
 
 func DefaultGatewayAuthSecretName(gatewayID string) string {
-	return fmt.Sprintf("octogee-gateway-%s-auth", gatewayID)
+	return fmt.Sprintf("gateway-auth-token-%s", gatewayID)
 }
 
 func DefaultGatewayAuthTokenKey() string {
-	return "OPENCLAW_GATEWAY_TOKEN"
+	return "token"
 }
 
 func generateRandomToken() (string, error) {

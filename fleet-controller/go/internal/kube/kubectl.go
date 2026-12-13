@@ -256,11 +256,11 @@ func (k *DefaultKubeOps) ReadGatewayPodDiagnosticsBatch(ctx context.Context, nam
 		}
 	}
 	if k.Client != nil && k.Client.Transport != nil {
-		pods, err := k.Client.ListResources(ctx, "v1", "Pod", namespace, "app.kubernetes.io/part-of=octogee-gateway")
+		pods, err := k.Client.ListResources(ctx, "v1", "Pod", namespace, "app=octogee-gateway")
 		if err != nil {
 			return nil, err
 		}
-		rss, err := k.Client.ListResources(ctx, "apps/v1", "ReplicaSet", namespace, "app.kubernetes.io/part-of=octogee-gateway")
+		rss, err := k.Client.ListResources(ctx, "apps/v1", "ReplicaSet", namespace, "app=octogee-gateway")
 		if err != nil {
 			return nil, err
 		}

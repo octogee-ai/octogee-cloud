@@ -32,7 +32,7 @@ const (
 	defaultHTTPPort                = 8080
 	defaultNamespace               = "default"
 	defaultGatewayChart            = "/charts/octogee-gateway"
-	defaultHeartbeatPollInterval   = 15 * time.Second
+	defaultHeartbeatPollInterval   = 5 * time.Second
 	defaultReconcileInterval       = 30 * time.Second
 	defaultReaperInterval          = 60 * time.Second
 	defaultRetirementSweepInterval = 60 * time.Second
@@ -368,13 +368,17 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	if fp, fpErr := helm.ComputeChartFingerprint(chartPath); fpErr == nil {
 		chartFP = fp
 	}
+	authEnsurer := &kube.AuthSecretEnsurer{Client: k8sClient}
 	helmRunner := helm.NewSubprocessRunner(helm.RunnerDeps{
+		AuthEnsurer: authEnsurer, SAEnsurer: &kube.ServiceAccountEnsurer{Client: k8sClient},
 		K8sClient: k8sClient,
 		K8sCache:  informerCache,
 		Logger:    logger,
 		Now:       nowFn,
 	})
-	_ = helmRunner
+	deployments := &deploymentReconciler{runner: helmRunner, cache: informerCache, store: store, env: env, namespace: namespace, chart: chartPath, chartFP: chartFP, now: nowFn}
+	deployments.beforeWrite = deployments.checkWrite
+	deployments.record = deployments.recordDeployment
 
 	rt := &Runtime{
 		store:     store,
@@ -395,6 +399,16 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			return
 		}
 		leadershipStartedAt := nowFn().UnixMilli()
+		if platformArtifact != nil {
+			var source *string
+			if s := textField(platformArtifact, "openclawSourceSha"); s != "" {
+				source = &s
+			}
+			if err := store.ControllerState.PutPlatformRelease(leaderCtx, platformstate.PlatformReleaseRecord{SchemaVersion: 1, PayloadHash: helm.CanonicalFingerprint(platformArtifact), ImageTag: textField(platformArtifact, "imageTag"), OpenClawSourceSHA: source, WrittenAt: leadershipStartedAt}); err != nil {
+				logFn("record platform release: " + err.Error())
+				return
+			}
+		}
 		_, _ = loops.ResumeOrphanedOperations(leaderCtx, loops.ResumeOrphanedDeps{
 			Store:               store,
 			ControllerStartedAt: leadershipStartedAt,
@@ -414,7 +428,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			Name:     "convergence-reconcile",
 			Interval: parsePositiveDurationMs(env, "RECONCILE_INTERVAL_MS", defaultReconcileInterval),
 			Tick: func(tCtx context.Context) error {
-				tickErr := runConvergenceHealthTick(tCtx, store, metrics, nowFn)
+				tickErr := errors.Join(deployments.tick(tCtx), runConvergenceHealthTick(tCtx, store, metrics, nowFn))
 				metrics.RecordReconcile(tickErr == nil, nowFn().UnixMilli())
 				return tickErr
 			},
@@ -459,6 +473,12 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 
 	var elector *leader.Elector
 	var leaderStatusFn func() leader.Status
+	if leaderCfg.Enabled && k8sClient == nil {
+		if ownsStore {
+			store.Close()
+		}
+		return nil, errors.New("Kubernetes client is required for leader election")
+	}
 	if leaderCfg.Enabled && k8sClient != nil {
 		elector = leader.NewElector(leader.ElectorDeps{
 			Client:               k8sClient,
@@ -508,8 +528,12 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			PlatformArtifact:               platformArtifact,
 			ReadGatewayPodDiagnosticsBatch: diagBatch,
 			ReviewBuilderOwnerProduct:      reviewProduct,
-			Log:                            logFn,
-			Now:                            nowFn,
+			ProvisionGatewayAuthSecret: func(ctx context.Context, id, sa string) error {
+				_, err := authEnsurer.EnsureGatewayAuthSecret(ctx, namespace, id, "", "")
+				return err
+			},
+			Log: logFn,
+			Now: nowFn,
 		})
 	}
 
@@ -596,7 +620,10 @@ func (rt *Runtime) Shutdown(ctx context.Context) error {
 }
 
 func buildHeartbeatPoller(store *platformstate.Store, env map[string]string, logger *servicelogger.Logger, nowFn func() time.Time) *heartbeat.Poller {
-	_ = env
+	namespace := namespaceFor(env)
+	port := valueOr(env["FLEET_CONTROLLER_PORT"], "3003")
+	var records map[string]platformstate.FleetRegistryRecord
+	client := &heartbeat.FleetStateClient{PrivateKey: env["FLEET_CONTROLLER_PRIVATE_KEY"], ResolveBaseURL: func(id string) string { return fleetURL(records[id], namespace, port) }, Logger: logger, Now: nowFn}
 	return heartbeat.NewPoller(heartbeat.PollerDeps{
 		ListGatewayIDs: func(ctx context.Context) ([]string, error) {
 			roots, err := store.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{})
@@ -604,33 +631,41 @@ func buildHeartbeatPoller(store *platformstate.Store, env map[string]string, log
 				return nil, err
 			}
 			var ids []string
+			runtimes, err := store.FleetRegistry.List(ctx, "")
+			if err != nil {
+				return nil, err
+			}
+			records = make(map[string]platformstate.FleetRegistryRecord, len(runtimes))
+			for _, rec := range runtimes {
+				records[rec.GatewayID] = rec
+			}
 			for _, root := range roots {
-				if root.DesiredStatus == "running" || root.DesiredStatus == "draining" {
+				if rec, ok := records[root.GatewayID]; ok && rec.Lifecycle != "retired" && (root.DesiredStatus == "running" || root.DesiredStatus == "draining") {
 					ids = append(ids, root.GatewayID)
 				}
 			}
 			return ids, nil
 		},
-		ReadAssignedSlugs: func(ctx context.Context, gatewayID string) ([]string, error) {
-			assignments, err := store.Gateways.ListAssignments(ctx, gatewayID, 0)
+		FetchFleetState: client.FetchFleetState,
+		ReadAssignedSlugs: func(ctx context.Context, id string) ([]string, error) {
+			users, err := store.Users.ListByGateway(ctx, id, platformstate.IsolatedGatewayFilter{})
 			if err != nil {
 				return nil, err
 			}
-			slugs := make([]string, 0, len(assignments))
-			for _, a := range assignments {
-				if a.Slug != "" {
-					slugs = append(slugs, a.Slug)
+			var slugs []string
+			for _, u := range users {
+				if u.Slug != nil && u.Gateway != nil && u.Gateway.GatewayID == id {
+					slugs = append(slugs, *u.Slug)
 				}
 			}
 			return slugs, nil
 		},
-		WriteHeartbeat: func(ctx context.Context, gatewayID string, rec heartbeat.GatewayHeartbeatRecord) error {
-			raw := map[string]any{
-				"status":           rec.Status,
-				"mountedCustomers": rec.MountedCustomers,
-				"lastHeartbeatAt":  nowFn().UnixMilli(),
+		WriteHeartbeat: func(ctx context.Context, id string, rec heartbeat.GatewayHeartbeatRecord) error {
+			report := heartbeatReport(id, namespace, rec)
+			if sameHeartbeat(records[id].Heartbeat, report, nowFn().UnixMilli()) {
+				return nil
 			}
-			return store.FleetRegistry.RecordHeartbeat(ctx, gatewayID, raw)
+			return store.FleetRegistry.RecordHeartbeat(ctx, id, report)
 		},
 		ListActiveMigrations: func(ctx context.Context) ([]heartbeat.ActiveMigrationSource, error) {
 			ops, err := store.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
