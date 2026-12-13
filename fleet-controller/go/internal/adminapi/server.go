@@ -14,6 +14,7 @@ import (
 )
 
 type ServerDeps struct {
+	CleanupRetargetStores          func(context.Context, RetargetStores, func() error) (map[string]any, error)
 	RebuildPreflight               func(context.Context, string, string, map[string]any) (map[string]any, error)
 	Store                          *platformstate.Store
 	UsageLedger                    *usageledger.PostgresUsageLedger
@@ -186,17 +187,17 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("POST /isolated-gateways/{id}/delete-retired", handleIsolatedRetirementAction(&deps, "delete-retired-gateway"))
 	adminMux.HandleFunc("POST /isolated-gateways/{id}/prewarm-guest-release", handlePrewarm(&deps))
 	adminMux.HandleFunc("POST /isolated-gateways/{id}/retire-owned", handleEnqueueGatewayAction(&deps, "retire-owned-isolated-gateway"))
-	adminMux.HandleFunc("POST /isolated-gateways/{id}/recover-unreachable", handleEnqueueGatewayAction(&deps, "recover-unreachable-isolated-gateway"))
+	adminMux.HandleFunc("POST /isolated-gateways/{id}/recover-unreachable", handleIsolatedRepair(&deps, "recover"))
 
 	adminMux.HandleFunc("POST /users/{uid}/activation-lease/advance", handleLeaseCommand(&deps, "advance"))
 	adminMux.HandleFunc("POST /users/{uid}/activation-lease/complete", handleLeaseCommand(&deps, "complete"))
 	adminMux.HandleFunc("POST /users/{uid}/activation-lease/fail", handleLeaseCommand(&deps, "fail"))
-	adminMux.HandleFunc("POST /users/{uid}/activation-lease/fail-and-park", handleEnqueueUserAction(&deps, "fail-and-park-activation-lease", http.StatusAccepted))
+	adminMux.HandleFunc("POST /users/{uid}/activation-lease/fail-and-park", handleIsolatedRepair(&deps, "rollback"))
 	adminMux.HandleFunc("POST /users/{uid}/activation-lease/sizing-transition", handleLeaseCommand(&deps, "sizing-transition"))
 	adminMux.HandleFunc("POST /users/{uid}/activation-lease/return", handleLeaseReturn(&deps))
 	adminMux.HandleFunc("POST /users/{uid}/activation-lease/return/retry", handleReturnRetry(&deps))
 	adminMux.HandleFunc("POST /users/{uid}/isolated-gateway/allocate", handleAllocate(&deps))
-	adminMux.HandleFunc("POST /users/{uid}/isolated-gateway/repark", handleEnqueueUserAction(&deps, "repark-isolated-gateway", http.StatusAccepted))
+	adminMux.HandleFunc("POST /users/{uid}/isolated-gateway/repark", handleIsolatedRepair(&deps, "repark"))
 	adminMux.HandleFunc("POST /users/{uid}/home/prepare", handlePrepareHome(&deps))
 
 	adminMux.HandleFunc("POST /users/{uid}/runtime-reset", handleEnqueueUserAction(&deps, "runtime-reset", http.StatusAccepted))

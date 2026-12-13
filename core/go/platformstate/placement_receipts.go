@@ -49,3 +49,16 @@ func (r *UsersRepo) ListPlacementReceipts(ctx context.Context, uid string, limit
 	}
 	return out, len(rows) > limit, nil
 }
+
+func (r *UsersRepo) GetPlacementReceipt(ctx context.Context, uid, lease string, generation int, kind string) (map[string]any, error) {
+	id := fmt.Sprintf("%s-%d-%s", lease, generation, kind)
+	row, err := SelectByKey(ctx, r.session, "builders.placementReceipts.get", RecordTarget{Table: placementReceiptTable, Key: []any{uid, id}})
+	if err != nil || row == nil {
+		return nil, err
+	}
+	receipt := map[string]any{}
+	for _, c := range placementReceiptTable.Columns {
+		receipt[c.Field] = row[c.Column]
+	}
+	return receipt, nil
+}
