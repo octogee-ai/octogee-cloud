@@ -145,7 +145,7 @@ func selectOperations(ops []platformstate.OperationRecord, now int64) []platform
 			}
 		case "add-gateway", "rollout", "retire-gateway":
 		case "prewarm-gateway":
-			if op.Input["mode"] != "guest-release" || op.Input["sourceSha"] == nil || op.Status == "running" && op.Output["retainedVersion"] != "1" {
+			if op.Input["mode"] != "guest-release" || op.Input["sourceSha"] == nil && textField(op.Input, "operatorMove") == "" || op.Status == "running" && op.Output["retainedVersion"] != "1" {
 				continue
 			}
 		case "migrate-user":
@@ -208,6 +208,21 @@ func (d *deploymentReconciler) advanceOperation(ctx context.Context, op platform
 		return d.prewarmGuest(ctx, op)
 	}
 	if op.Kind == "migrate-user" {
+		if warmID := textField(op.Input, "awaitGuestRelease"); warmID != "" && op.Status == "pending" {
+			warm, err := d.store.Journal.GetOperation(ctx, warmID)
+			if err != nil {
+				return err
+			}
+			if warm == nil || warm.Kind != "prewarm-gateway" || warm.Input["operatorMove"] != op.ID || warm.Input["gatewayId"] != op.Input["toGatewayId"] || warm.Input["uid"] != op.Input["uid"] {
+				return errors.New("invalid retained activation")
+			}
+			if warm.Status == "pending" || warm.Status == "running" {
+				return nil
+			}
+			if warm.Status != "succeeded" || warm.Output["prewarmState"] != "activation-ready" {
+				return d.store.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "failed", "completedAt": d.now().UnixMilli(), "error": "retained guest activation failed"}, opFence(op))
+			}
+		}
 		if op.Status == "pending" && (op.Input["source"] == "operator-isolated-gateway" || op.Input["source"] == "builder-activation-lease") {
 			root, err := d.store.Gateways.GetRoot(ctx, textField(op.Input, "toGatewayId"))
 			if err != nil {

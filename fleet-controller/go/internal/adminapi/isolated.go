@@ -14,10 +14,12 @@ import (
 )
 
 type isolatedPlan struct {
-	uid, slug, source, profile, tier string
-	payload                          map[string]any
-	shard                            *string
-	revision                         string
+	retainedID, retainedRevision, instanceID string
+	generation, epoch                        int
+	uid, slug, source, profile, tier         string
+	payload                                  map[string]any
+	shard                                    *string
+	revision                                 string
 }
 
 func isolatedID(slug, tier, lease string, generation int) (string, error) {
@@ -64,7 +66,49 @@ func isolatedTier(ctx context.Context, tx *platformstate.Store, name string) (st
 	return asString(p["sizingTier"]), nil
 }
 
-func planIsolated(ctx context.Context, tx *platformstate.Store, uid, profile string, override map[string]any) (isolatedPlan, error) {
+func (p *isolatedPlan) reuseReturnedGuest(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, u *platformstate.PlatformUserRecord) (bool, error) {
+	if !ParkedCandidate(&root, u, p.uid) || root.DesiredStatus != "paused" || root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease ||
+		!strings.HasPrefix(root.Allocation.LeaseID, "operator-") || root.Allocation.EphemeralHomeGiB != nil || root.Allocation.Generation < 1 ||
+		ptrStringValue(root.SizingTier) != p.tier || ptrStringValue(root.SizingProfile) != p.profile || ptrStringValue(root.BuilderSlug) != p.slug {
+		return false, nil
+	}
+	lease := u.ActivationLease
+	if u.OpenClaw.ManagedBy != "operator" || u.Gateway == nil || u.Home.HomeDisk == nil || u.Fences.PendingNativeSchedulerRetirement != nil ||
+		len(u.Home.HomeErasure) != 0 || len(lease) != 0 && (lease["status"] != "parked" || lease["pendingDemand"] != nil) {
+		return false, nil
+	}
+	prior, err := tx.Journal.GetOperation(ctx, root.UpdatedBy)
+	if err != nil {
+		return false, err
+	}
+	if prior == nil || prior.Kind != "migrate-user" || prior.Status != "succeeded" || prior.CutoverCommittedAt == nil ||
+		prior.SchedulerHandoffReleased == nil || !*prior.SchedulerHandoffReleased || prior.Input["uid"] != p.uid || prior.Input["fromGatewayId"] != root.GatewayID {
+		return false, nil
+	}
+	park, _ := prior.Output["nativeSourcePark"].(map[string]any)
+	if park["parked"] != "suspended" {
+		return false, nil
+	}
+	empty, err := tx.Gateways.IsEmpty(ctx, root.GatewayID)
+	if err != nil || !empty {
+		return false, err
+	}
+	rt, err := tx.FleetRegistry.Get(ctx, root.GatewayID)
+	if err != nil {
+		return false, err
+	}
+	if rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || rt.Release != root.DesiredRelease || rt.VM["status"] != "SUSPENDED" ||
+		rt.VM["stopReason"] != "idle" || rt.VMInstance["ownerUid"] != p.uid || rt.VMHome["returnOperationId"] != nil ||
+		rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || rt.VMStopOnPark != nil || rt.VMBootRecovery != nil ||
+		asString(rt.VM["instanceId"]) == "" {
+		return false, nil
+	}
+	p.retainedID, p.retainedRevision = root.GatewayID, root.Revision
+	p.instanceID, p.generation = asString(rt.VM["instanceId"]), root.Allocation.Generation+1
+	return true, nil
+}
+
+func planIsolated(ctx context.Context, tx *platformstate.Store, uid, profile string, override map[string]any, operator bool) (isolatedPlan, error) {
 	plan := isolatedPlan{uid: uid, profile: profile}
 	tier, err := isolatedTier(ctx, tx, profile)
 	if err != nil {
@@ -107,6 +151,15 @@ func planIsolated(ctx context.Context, tx *platformstate.Store, uid, profile str
 	}
 	for _, root := range owned {
 		if root.DesiredStatus != "retired" {
+			if operator && plan.retainedID == "" {
+				accepted, err := plan.reuseReturnedGuest(ctx, tx, root, u)
+				if err != nil {
+					return plan, err
+				}
+				if accepted {
+					continue
+				}
+			}
 			return refuse("user-has-isolated-gateway", "user already has isolated gateway "+root.GatewayID, root.GatewayID)
 		}
 		rt, err := tx.FleetRegistry.Get(ctx, root.GatewayID)
@@ -170,6 +223,16 @@ func planIsolated(ctx context.Context, tx *platformstate.Store, uid, profile str
 	if profiles["isolated"] == nil && profiles["builder"] == nil {
 		return refuse("source-release-unreadable", "isolated image missing from release", id)
 	}
+	if plan.retainedID != "" {
+		active, err := tx.Journal.ListOperationsForUID(ctx, uid, "", []string{"pending", "running"})
+		if err != nil {
+			return plan, err
+		}
+		if len(active) > 0 || !SameGuestImages(plan.payload, plan.payload) || a.Epoch < 0 || root.DesiredStatus != "running" {
+			return refuse("retained-guest-unavailable", "retained guest has unresolved work or release identity", plan.retainedID)
+		}
+		plan.epoch = a.Epoch
+	}
 	return plan, nil
 }
 
@@ -212,15 +275,33 @@ func (p isolatedPlan) commit(ctx context.Context, tx *platformstate.Store, actor
 	if err != nil {
 		return nil, err
 	}
-	if err := p.create(ctx, tx, id, actor, lease, 1, now); err != nil {
+	input := map[string]any{"uid": p.uid, "userSlug": p.slug, "fromGatewayId": p.source, "source": "operator-isolated-gateway"}
+	operation := platformstate.MintOperationID()
+	if p.retainedID != "" {
+		id = p.retainedID
+		generation := p.generation - 1
+		allocation := map[string]any{"leaseId": lease, "generation": p.generation, "claimedByUid": p.uid}
+		if err := tx.Gateways.PatchRoot(ctx, id, map[string]any{"allocation": allocation, "updatedBy": actor, "updatedAt": now}, &platformstate.GatewayRootFence{Revision: p.retainedRevision, DesiredStatuses: []string{"paused"}, HasAllocGeneration: true, AllocationGeneration: &generation}); err != nil {
+			return nil, err
+		}
+		warmID := "prepare-" + operation
+		warm := map[string]any{"uid": p.uid, "gatewayId": id, "mode": "guest-release", "generation": p.generation, "payload": p.payload, "operatorMove": operation, "instanceId": p.instanceID, "fromGatewayId": p.source, "sourceAssignmentEpoch": p.epoch, "leaseId": lease}
+		if err := tx.Journal.CreateOperation(ctx, map[string]any{"id": warmID, "kind": "prewarm-gateway", "status": "pending", "createdBy": actor, "createdAt": now, "input": warm, "inputUid": p.uid, "gatewayId": id, "steps": []any{}}); err != nil {
+			return nil, err
+		}
+		input["awaitGuestRelease"] = warmID
+		input["sourceAssignmentEpoch"] = p.epoch
+		now++
+	} else if err := p.create(ctx, tx, id, actor, lease, 1, now); err != nil {
 		return nil, err
 	}
 	if err := tx.Users.Patch(ctx, p.uid, map[string]any{"openclaw": map[string]any{"managedBy": "operator"}}, &platformstate.UserFence{Revision: p.revision}); err != nil {
 		return nil, err
 	}
-	operation, err := tx.Journal.EnqueueOperation(ctx, map[string]any{
+	input["toGatewayId"] = id
+	err = tx.Journal.CreateOperation(ctx, map[string]any{"id": operation,
 		"kind": "migrate-user", "status": "pending", "createdBy": actor, "createdAt": now, "steps": []any{}, "gatewayId": id, "inputUid": p.uid,
-		"input": map[string]any{"uid": p.uid, "userSlug": p.slug, "fromGatewayId": p.source, "toGatewayId": id, "source": "operator-isolated-gateway"},
+		"input": input,
 	})
 	if err != nil {
 		return nil, err
@@ -256,7 +337,7 @@ func handleOperatorIsolated(deps *ServerDeps) http.HandlerFunc {
 			override = resolved.Artifact
 			mutation["sourceSha"] = sha
 		}
-		plan, err := planIsolated(ctx, deps.Store, uid, profile, override)
+		plan, err := planIsolated(ctx, deps.Store, uid, profile, override, true)
 		if err != nil {
 			if !RespondAuditOrRefusalError(w, err) {
 				writeClientError(w, 500, errInternalError, err.Error())
@@ -270,11 +351,11 @@ func handleOperatorIsolated(deps *ServerDeps) http.HandlerFunc {
 		respondMutationOutcome(w, r, deps.Auditor, in, 202, nil, func(_ AuditClaim) (map[string]any, MutationClassification, error) {
 			var result map[string]any
 			err := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.fleet.giveIsolatedGateway"}, func(tx *platformstate.Store) error {
-				current, err := planIsolated(ctx, tx, uid, profile, override)
+				current, err := planIsolated(ctx, tx, uid, profile, override, true)
 				if err != nil {
 					return err
 				}
-				if current.source != plan.source || current.slug != plan.slug || current.tier != plan.tier || helm.CanonicalFingerprint(current.payload) != helm.CanonicalFingerprint(plan.payload) {
+				if current.retainedID != plan.retainedID || current.retainedRevision != plan.retainedRevision || current.instanceID != plan.instanceID || current.epoch != plan.epoch || current.source != plan.source || current.slug != plan.slug || current.tier != plan.tier || helm.CanonicalFingerprint(current.payload) != helm.CanonicalFingerprint(plan.payload) {
 					return &HTTPRefusalError{Status: 409, Body: map[string]any{"error": "placement changed during allocation"}}
 				}
 				result, err = current.commit(ctx, tx, actor.UID, lease, deps.Now().UnixMilli())

@@ -235,4 +235,68 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	if _, err := d.isolatedMovePod(ctx, *root, true); err == nil {
 		t.Fatal("accepted replaced VM")
 	}
+	guest.state.ID = "123"
+	now = 600
+	check(db.Users.SetActivationLease(ctx, uid, platformstate.Clear, platformstate.ActivationLeaseFence{Statuses: []string{"provisioning"}}))
+	check(db.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"managedBy": "operator"}}, nil))
+	check(db.Gateways.PatchRoot(ctx, id, map[string]any{"allocation": map[string]any{"leaseId": "operator-prior", "claimedByUid": uid, "generation": 4}, "desiredStatus": "paused", "updatedBy": "return-proof"}, nil))
+	returned, err := db.FleetRegistry.Get(ctx, id)
+	check(err)
+	returned.VM["status"], returned.VM["stopReason"] = "SUSPENDED", "idle"
+	returned.VMInstance["replicas"] = 0
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vm": returned.VM, "vmInstance": returned.VMInstance}, nil))
+	guest.state.Status = "SUSPENDED"
+	release.Artifact = old
+	release.PayloadHash = helm.CanonicalFingerprint(old)
+	handler = adminapi.NewServer(adminapi.ServerDeps{Store: db, ReleaseAuthority: fixtureAuthority{release}, InternalServiceKey: "fixture", Now: d.now}).Handler()
+	give := func(code int) string {
+		t.Helper()
+		req := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/isolated-gateway", strings.NewReader(`{"sourceSha":"`+sha+`","sizingProfile":"retained"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Internal-Service-Key", "fixture")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != code {
+			t.Fatal(rec.Code, rec.Body.String())
+		}
+		var result map[string]any
+		check(json.Unmarshal(rec.Body.Bytes(), &result))
+		if code == 202 && result["gatewayId"] != id {
+			t.Fatal("operator created a duplicate computer")
+		}
+		return textField(result, "operationId")
+	}
+	give(409)
+	check(db.Journal.CreateOperation(ctx, map[string]any{"id": "return-proof", "kind": "migrate-user", "origin": "operator", "status": "succeeded", "createdAt": 510, "startedAt": 520, "cutoverCommittedAt": 530, "completedAt": 560, "schedulerHandoffReleased": true, "createdBy": "fixture", "inputUid": uid, "input": map[string]any{"uid": uid, "fromGatewayId": id, "toGatewayId": source}, "output": map[string]any{"nativeSourcePark": map[string]any{"parked": "suspended"}}, "steps": []any{}}))
+	giveID := give(202)
+	give(409)
+	move, err := db.Journal.GetOperation(ctx, giveID)
+	check(err)
+	warmID := textField(move.Input, "awaitGuestRelease")
+	if warmID == "" {
+		t.Fatal("migration not linked to verified guest deployment")
+	}
+	check(d.advanceOperation(ctx, *move))
+	for range 3 {
+		check(d.operationTick(ctx))
+	}
+	if guest.state.Status != "RUNNING" {
+		t.Fatal("operator did not resume original guest")
+	}
+	now = 700
+	digest = "sha256:" + strings.Repeat("1", 64)
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": now}, "vmImages": map[string]any{"instanceId": "123", "observedAt": now, "containers": []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}}}, nil))
+	for range 2 {
+		check(d.operationTick(ctx))
+	}
+	warmer, err := db.Journal.GetOperation(ctx, warmID)
+	check(err)
+	move, err = db.Journal.GetOperation(ctx, giveID)
+	check(err)
+	root, err = db.Gateways.GetRoot(ctx, id)
+	check(err)
+	if root.Allocation.Generation != 5 || !strings.HasPrefix(root.Allocation.LeaseID, "operator-") || root.DesiredStatus != "running" || root.LiveRelease == nil || *root.LiveRelease != 4 || warmer.Status != "succeeded" || warmer.Output["prewarmState"] != "activation-ready" || move.Status != "pending" || strings.Join(guest.events, ",") != "resume,publish,suspend,resume,resume,publish" {
+		t.Fatalf("repeated operator activation failed %v %+v %+v", guest.events, root, warmer)
+	}
+	check(db.Journal.PatchOperation(ctx, giveID, map[string]any{"status": "failed", "completedAt": now, "error": "fixture end"}, nil))
 }

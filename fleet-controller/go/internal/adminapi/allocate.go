@@ -199,7 +199,7 @@ func (q allocationRequest) allocate(ctx context.Context, tx *platformstate.Store
 	if len(ops) > 0 {
 		return conflict("owner VM operation is still active")
 	}
-	plan, err := planIsolated(ctx, tx, q.uid, key, q.artifact)
+	plan, err := planIsolated(ctx, tx, q.uid, key, q.artifact, false)
 	if err != nil {
 		return nil, err
 	}

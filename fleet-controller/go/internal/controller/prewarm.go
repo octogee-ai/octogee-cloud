@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"reflect"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -70,17 +71,26 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 		}
 	}
 	l := owner.ActivationLease
-	switch l["status"] {
-	case "parked":
-		if l["targetGatewayId"] != id || number(l["generation"]) != int64(root.Allocation.Generation) || l["leaseId"] != root.Allocation.LeaseID {
+	operator := textField(op.Input, "operatorMove")
+	if operator != "" {
+		if checkVMStorage(*root, owner) != nil || !strings.HasPrefix(root.Allocation.LeaseID, "operator-") ||
+			op.Input["leaseId"] != root.Allocation.LeaseID || owner.OpenClaw.ManagedBy != "operator" || owner.Fences.PendingNativeSchedulerRetirement != nil ||
+			len(l) > 0 && (l["status"] != "parked" || l["pendingDemand"] != nil) || op.Input["fromGatewayId"] != owner.Gateway.GatewayID {
 			return s, invalid
 		}
-	case "requested":
-		if number(l["generation"]) != int64(root.Allocation.Generation+1) || l["targetGatewayId"] != nil || l["sourceGatewayId"] != owner.Gateway.GatewayID {
+	} else {
+		switch l["status"] {
+		case "parked":
+			if l["targetGatewayId"] != id || number(l["generation"]) != int64(root.Allocation.Generation) || l["leaseId"] != root.Allocation.LeaseID {
+				return s, invalid
+			}
+		case "requested":
+			if number(l["generation"]) != int64(root.Allocation.Generation+1) || l["targetGatewayId"] != nil || l["sourceGatewayId"] != owner.Gateway.GatewayID {
+				return s, invalid
+			}
+		default:
 			return s, invalid
 		}
-	default:
-		return s, invalid
 	}
 	source, err := tx.Gateways.GetRoot(ctx, owner.Gateway.GatewayID)
 	if err != nil {
@@ -108,7 +118,15 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 	if err != nil {
 		return s, err
 	}
+	if operator != "" && len(ops) != 2 {
+		return s, invalid
+	}
 	for _, other := range ops {
+		if operator != "" && other.ID == operator && other.Kind == "migrate-user" && other.Status == "pending" && other.CancellationRequestedAt == nil &&
+			other.Input["awaitGuestRelease"] == op.ID && other.Input["uid"] == uid && other.Input["source"] == "operator-isolated-gateway" && other.Input["toGatewayId"] == id &&
+			other.Input["fromGatewayId"] == source.GatewayID && number(op.Input["sourceAssignmentEpoch"]) == int64(s.assignment.Epoch) {
+			continue
+		}
 		if other.ID != op.ID {
 			return s, errors.New("another operation holds the guest")
 		}
@@ -117,7 +135,7 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 	if err != nil {
 		return s, err
 	}
-	if rt == nil || value(rt.Runtime) != "gce-vm" || rt.VMBootRecovery != nil || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != uid || rt.VMInstance["builderSlug"] != *root.BuilderSlug || !guestID.MatchString(textField(rt.VM, "instanceId")) || rt.Release != *root.LiveRelease {
+	if rt == nil || operator != "" && rt.VM["instanceId"] != op.Input["instanceId"] || value(rt.Runtime) != "gce-vm" || rt.VMBootRecovery != nil || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != uid || rt.VMInstance["builderSlug"] != *root.BuilderSlug || !guestID.MatchString(textField(rt.VM, "instanceId")) || rt.Release != *root.LiveRelease {
 		return s, invalid
 	}
 	s.bundle, s.revision, err = tx.Gateways.GetVMRuntime(ctx, id)
@@ -215,7 +233,7 @@ func (d *deploymentReconciler) startGuest(ctx context.Context, s parkedGuest, op
 	}
 	now := d.now().UnixMilli()
 	return d.guestAuthority(ctx, op, &s, func(tx *platformstate.Store, live parkedGuest) error {
-		if live.owner.ActivationLease["status"] != "parked" || live.runtime.VM["status"] != "SUSPENDED" || live.owner.Revision != s.owner.Revision {
+		if op.Input["operatorMove"] == nil && live.owner.ActivationLease["status"] != "parked" || live.runtime.VM["status"] != "SUSPENDED" || live.owner.Revision != s.owner.Revision {
 			return errors.New("guest demand changed")
 		}
 		if before.PayloadHash != hash {
@@ -285,6 +303,19 @@ func (d *deploymentReconciler) verifyGuest(ctx context.Context, s parkedGuest, o
 			return errors.New("guest proof changed")
 		}
 		output := maps.Clone(op.Output)
+		if textField(op.Input, "operatorMove") != "" {
+			output["prewarmState"] = "activation-ready"
+			output["instanceId"] = vm.ID
+			output["guestVerifiedAt"] = live.runtime.VMImages["observedAt"]
+			maps.Copy(output, nestedMap(op.Output, "guestDisks"))
+			if err := tx.Gateways.PatchRoot(ctx, id, map[string]any{"liveRelease": live.root.DesiredRelease, "updatedAt": now, "updatedBy": op.ID}, &platformstate.GatewayRootFence{Revision: live.root.Revision}); err != nil {
+				return err
+			}
+			if err := tx.FleetRegistry.Patch(ctx, id, map[string]any{"release": live.root.DesiredRelease}, &platformstate.FleetRegistryFence{Revision: live.runtime.Revision}); err != nil {
+				return err
+			}
+			return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "succeeded", "completedAt": now, "lastProgressAt": now, "output": output}, opFence(op))
+		}
 		output["prewarmState"] = "parking"
 		output["guestVerifiedAt"] = live.runtime.VMImages["observedAt"]
 		instance := maps.Clone(live.runtime.VMInstance)
