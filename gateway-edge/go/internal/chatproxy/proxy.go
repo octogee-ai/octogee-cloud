@@ -1260,6 +1260,7 @@ type ProxyConfig struct {
 }
 
 type ChatProxy struct {
+	activityRuns  activityCache
 	cfg           ProxyConfig
 	bridgeLog     logging.BridgeLog
 	uidCacheMu    sync.Mutex
@@ -1308,11 +1309,11 @@ func (p *ChatProxy) HandleHTTP(w http.ResponseWriter, r *http.Request) bool {
 	if !OwnsHTTPPath(stripped, origPath) {
 		return false
 	}
-	if origPath == FinalReplyIntakePath || origPath == DirectActivityTargetPath {
+	if origPath == FinalReplyIntakePath || origPath == DirectActivityTargetPath || origPath == ActivityIntakePath {
 		p.handleNative(w, r)
 		return true
 	}
-	if origPath == ActivityIntakePath || origPath == VoiceMigrationPath || origPath == VoiceEventRelayPath {
+	if origPath == VoiceMigrationPath || origPath == VoiceEventRelayPath {
 		auth.WriteJSONError(w, http.StatusServiceUnavailable, "service_unavailable")
 		return true
 	}

@@ -43,6 +43,10 @@ func (p *ChatProxy) handleNative(w http.ResponseWriter, r *http.Request) {
 		auth.WriteJSONError(w, 401, "unauthorized")
 		return
 	}
+	if r.URL.Path == ActivityIntakePath {
+		p.activity(w, r, b)
+		return
+	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<10))
 	if err != nil {
 		auth.WriteJSONError(w, 413, "body_too_large")
@@ -133,6 +137,9 @@ func (m activityMM) get(ctx context.Context, path string, to any) error {
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == 404 {
+		return missingActivityObject
+	}
 	if resp.StatusCode != 200 {
 		return errors.New("mattermost read failed")
 	}
