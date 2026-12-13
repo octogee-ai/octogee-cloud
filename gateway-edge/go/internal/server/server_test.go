@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -208,5 +209,42 @@ func TestServerMountsWave2RoutesAndVoiceEndpoints(t *testing.T) {
 	srv.Handler().ServeHTTP(autoRec, autoReq)
 	if autoRec.Code == http.StatusNotFound {
 		t.Fatalf("expected automations/rpc mounted (got 404)")
+	}
+}
+
+func TestChatModelWithConfiguredBroker(t *testing.T) {
+	token := t.TempDir() + "/token"
+	if err := os.WriteFile(token, []byte("sidecar"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != auth.UserIdentityBrokerPath || r.Header.Get(auth.SidecarBrokerTokenHeader) != "sidecar" {
+			t.Error("incorrect broker request")
+			w.WriteHeader(403)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer good" {
+			w.WriteHeader(401)
+			return
+		}
+		w.WriteHeader(200)
+		w.(http.Flusher).Flush()
+		_, _ = w.Write([]byte(`{"uid":"user","authTime":1700000000,"user":{"status":"active"}}`))
+	}))
+	defer broker.Close()
+	env := map[string]string{"OPENCLAW_RUNTIME_BROKER_URL": broker.URL, "GATEWAY_ID": "gw-1", "PUBLIC_APP_ORIGINS": "https://example.org", "OCTOGEE_SIDECAR_BROKER_TOKEN_PATH": token}
+	srv, err := New(Config{Getenv: func(k string) string { return env[k] }, DisableBackgroundBoot: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	for bearer, want := range map[string]int{"bad": 401, "good": 400} {
+		r := httptest.NewRequest("GET", "/api/g/gw-1/chat-model", nil)
+		r.Header.Set("Authorization", "Bearer "+bearer)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, r)
+		if rec.Code != want {
+			t.Errorf("got %d %s, want %d", rec.Code, rec.Body, want)
+		}
 	}
 }

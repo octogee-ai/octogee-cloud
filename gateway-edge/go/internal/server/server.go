@@ -157,12 +157,14 @@ func New(cfg Config) (*Server, error) {
 	var idProvider auth.UserIdentityProvider = cfg.IdentityProvider
 	if idProvider == nil && strings.TrimSpace(getenv("OPENCLAW_RUNTIME_BROKER_URL")) != "" {
 		bp, err := auth.NewBrokeredUserIdentityProvider(auth.BrokeredUserIdentityOptions{
+			GatewayID: gatewayID,
 			BrokerURL: getenv("OPENCLAW_RUNTIME_BROKER_URL"),
 			Getenv:    getenv,
 		})
-		if err == nil {
-			idProvider = bp
+		if err != nil {
+			return nil, err
 		}
+		idProvider = bp
 	}
 
 	rosterStore := cfg.RosterStore

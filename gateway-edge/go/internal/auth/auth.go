@@ -220,13 +220,11 @@ func InternalFetch(ctx context.Context, method, rawURL string, headers http.Head
 	if timeout <= 0 {
 		timeout = DefaultInternalFetchTimeout
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 	var bodyReader io.Reader
 	if body != nil {
 		bodyReader = bytes.NewReader(body)
 	}
-	req, err := http.NewRequestWithContext(reqCtx, method, rawURL, bodyReader)
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, bodyReader)
 	if err != nil {
 		return nil, err
 	}
@@ -235,7 +233,11 @@ func InternalFetch(ctx context.Context, method, rawURL string, headers http.Head
 	if client == nil {
 		client = http.DefaultClient
 	}
-	return client.Do(req)
+	bounded := *client
+	if bounded.Timeout == 0 || bounded.Timeout > timeout {
+		bounded.Timeout = timeout
+	}
+	return bounded.Do(req)
 }
 
 var ErrUserCredentialRejected = errors.New("user credential rejected")
