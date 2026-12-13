@@ -118,24 +118,11 @@ func handleGetUserDeletion(store *platformstate.Store) http.HandlerFunc {
 			writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
 			return
 		}
-		if job == nil || ptrStringValue(job.UID) != uid {
+		if job == nil || job.ReceiptFor(uid) == "" {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "deletion_not_found"})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"deletionId": deletionID,
-			"status": map[string]any{
-				"uid":                     ptrStringValue(job.UID),
-				"status":                  job.Status,
-				"requestedAt":             job.RequestedAt,
-				"eraseAfter":              job.EraseAfter,
-				"suspendedAt":             job.SuspendedAt,
-				"cloudErasedAt":           job.CloudErasedAt,
-				"verifiedAt":              job.VerifiedAt,
-				"completedAt":             job.CompletedAt,
-				"verificationOwnerDigest": job.VerificationOwnerDigest,
-			},
-		})
+		writeJSON(w, http.StatusOK, map[string]any{"deletionId": deletionID, "status": job.ReceiptFor(uid)})
 	}
 }
 

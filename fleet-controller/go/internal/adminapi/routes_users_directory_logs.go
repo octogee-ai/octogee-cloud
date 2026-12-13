@@ -742,7 +742,7 @@ func handleCreateUserAccount(deps *ServerDeps) http.HandlerFunc {
 }
 
 func handleDeleteUser(deps *ServerDeps) http.HandlerFunc {
-	return handleEnqueueUserAction(deps, "deprovision-user", http.StatusAccepted)
+	return scheduleUserDeletion(deps)
 }
 
 func handleProvisioningGetUser(deps *ServerDeps) http.HandlerFunc {
