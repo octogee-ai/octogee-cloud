@@ -32,6 +32,7 @@
     {
       "name": "provisioning-service",
       "installs": "provisioning-service",
+      "go": true,
       "postgres": true,
       "run": "cd provisioning-service\npnpm run typecheck\nnode ../scripts/ci/provisioning-service-postgres.mjs\n"
     },

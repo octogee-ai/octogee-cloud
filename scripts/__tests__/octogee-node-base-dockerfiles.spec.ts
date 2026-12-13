@@ -21,7 +21,6 @@ const SERVICE_DOCKERFILES = [
   "mattermost-callback-router/Dockerfile",
   "npm-cache-proxy/Dockerfile",
   "platform-api/Dockerfile",
-  "provisioning-service/Dockerfile",
 ] as const;
 
 const SERVICE_IMAGES = [
@@ -32,7 +31,6 @@ const SERVICE_IMAGES = [
   "mattermost-callback-router",
   "npm-cache-proxy",
   "octogee-api",
-  "provisioning-service",
 ] as const;
 
 const SKIP_DIRS = new Set([".git", "node_modules", "dist", "coverage", "vendor"]);
@@ -120,7 +118,7 @@ describe("centralized octogee-node-base Dockerfile", () => {
     }
   });
 
-  it("tracks all octogee-node-base fingerprint inputs and wires one shared bake target across all 8 services", () => {
+  it("tracks all octogee-node-base fingerprint inputs and wires one shared bake target across all 7 node services", () => {
     expect(nodeBaseRecipe(repoRoot).sort()).toEqual([
       ".dockerignore",
       NODE_BASE_DOCKERFILE,

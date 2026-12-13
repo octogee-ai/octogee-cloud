@@ -17,7 +17,6 @@ const CORE_SERVICE_DOCKERFILES = [
   "gateway-edge/Dockerfile",
   "llm-broker/Dockerfile",
   "platform-api/Dockerfile",
-  "provisioning-service/Dockerfile",
 ] as const;
 
 const SHARED_ONLY_SERVICE_DOCKERFILES = [
