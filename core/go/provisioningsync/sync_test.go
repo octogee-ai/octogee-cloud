@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
+	"github.com/octogee-ai/octogee-cloud/core/go/usersnapshot"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -149,6 +150,29 @@ func TestPostgresUserProjection(t *testing.T) {
 			t.Fatal("missing chat identity")
 		}
 	}
+	check(db.Gateways.CreateRoot(ctx, object{"gatewayId": "shared-a", "createdAt": int64(1000), "createdBy": "op", "updatedAt": int64(1000), "updatedBy": "op", "latestRelease": 1, "desiredRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
+	check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "check-fleet-snapshot"}, func(tx *platformstate.Store) error {
+		snapshot, err := usersnapshot.Load(ctx, tx, "u1", "shared-a")
+		if err != nil {
+			return err
+		}
+		data, err := json.Marshal(snapshot)
+		if err != nil {
+			return err
+		}
+		var guest struct {
+			Slug, CustomerMmUserID, CoachMmUserID, CoachToken, OwnerName string
+			Channels                                                     []object
+			AgentIDs                                                     []string
+		}
+		if err := json.Unmarshal(data, &guest); err != nil {
+			return err
+		}
+		if guest.Slug != "alice" || guest.OwnerName != "alice" || guest.CustomerMmUserID != "caller" || guest.CoachMmUserID != "coach" || guest.CoachToken != "fixture-agent-chat-token" || len(guest.Channels) != 2 || len(guest.AgentIDs) != 1 {
+			return fmt.Errorf("incomplete recovery snapshot, channels=%d agents=%d", len(guest.Channels), len(guest.AgentIDs))
+		}
+		return nil
+	}))
 	check(s.reconcile(ctx, "u1", &resourceReady))
 	unchanged, err := db.Users.Get(ctx, "u1")
 	check(err)
