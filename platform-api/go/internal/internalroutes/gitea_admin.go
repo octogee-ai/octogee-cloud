@@ -10,6 +10,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
@@ -17,17 +18,21 @@ import (
 var (
 	validUsernameRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$`)
 	validProjectRe  = regexp.MustCompile(`^[a-z0-9]{1,16}$`)
-	validRepoRe     = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,99}$`)
+	validRepoRe     = regexp.MustCompile(`^(?:[a-z0-9][a-z0-9-]{0,99}|system_config|github_checkpoint_[0-9a-f]{32})$`)
 )
 
 type GiteaAdminStore interface {
+	GetGatewayRoot(context.Context, string) (*platformstate.GatewayRoot, error)
+	GetFleetRegistry(context.Context, string) (*platformstate.FleetRegistryRecord, error)
+	ListOperationsForUID(context.Context, string, string, []string) ([]platformstate.OperationRecord, error)
 	FindUserBySlug(ctx context.Context, slug string) (*platformstate.PlatformUserRecord, error)
 	GetWorkspaceProject(ctx context.Context, workspaceSlug, projectSlug string) (*platformstate.WorkspaceProject, error)
 }
 
 type GiteaAdminDeps struct {
-	GitHost *hosts.GiteaGitHost
-	Store   GiteaAdminStore
+	ProvisioningService *fleetbroker.ProvisioningService
+	GitHost             *hosts.GiteaGitHost
+	Store               GiteaAdminStore
 }
 
 func requireBoundOrgMatches(w http.ResponseWriter, r *http.Request, org string, deps GiteaAdminDeps) bool {
@@ -51,23 +56,97 @@ func requireBoundOrgMatches(w http.ResponseWriter, r *http.Request, org string, 
 	return true
 }
 
+func gitUser(w http.ResponseWriter, r *http.Request, deps GiteaAdminDeps, slug string) (*platformstate.PlatformUserRecord, string) {
+	b, ok := middleware.BoundTenantFromContext(r.Context())
+	if !ok || b.Kind != "gateway" || b.GatewayID == "" {
+		server.WriteError(w, 403, "forbidden")
+		return nil, ""
+	}
+	u, err := deps.Store.FindUserBySlug(r.Context(), slug)
+	if err != nil {
+		server.WriteError(w, 503, "store_unavailable")
+		return nil, ""
+	}
+	if u == nil || u.Slug == nil || *u.Slug != slug || b.OwnerUID != "" && b.OwnerUID != u.UID {
+		server.WriteError(w, 403, "forbidden")
+		return nil, ""
+	}
+	rt, err := deps.Store.GetFleetRegistry(r.Context(), b.GatewayID)
+	if err != nil {
+		server.WriteError(w, 503, "store_unavailable")
+		return nil, ""
+	}
+	if rt != nil {
+		candidate, _ := rt.VMHome["durableRebuildCandidate"].(map[string]any)
+		if candidate["phase"] == "preparing" || rt.Runtime != nil && *rt.Runtime == "gce-vm" && (b.PodUID == "" || b.PodUID != rt.VM["instanceId"] || b.PodName != "octogee-gateway-"+b.GatewayID+"-vm-"+b.PodUID) {
+			server.WriteError(w, 403, "forbidden")
+			return nil, ""
+		}
+	}
+	if u.Gateway != nil && u.Gateway.GatewayID == b.GatewayID {
+		return u, "write:repository"
+	}
+	ops, err := deps.Store.ListOperationsForUID(r.Context(), u.UID, "migrate-user", []string{"running"})
+	if err != nil {
+		server.WriteError(w, 503, "store_unavailable")
+		return nil, ""
+	}
+	for _, op := range ops {
+		if op.Input["uid"] == u.UID && op.Input["toGatewayId"] == b.GatewayID {
+			return u, "write:repository"
+		}
+	}
+	root, err := deps.Store.GetGatewayRoot(r.Context(), b.GatewayID)
+	if err != nil {
+		server.WriteError(w, 503, "store_unavailable")
+		return nil, ""
+	}
+	if !middleware.ConfiguredBootstrapAllowed(root, b.GatewayID, b.PodName, slug) {
+		server.WriteError(w, 403, "forbidden")
+		return nil, ""
+	}
+	if u.Gateway != nil {
+		return u, "read:repository"
+	}
+	return u, "write:repository"
+}
+
+func gitUserBody(w http.ResponseWriter, r *http.Request, deps GiteaAdminDeps) (*platformstate.PlatformUserRecord, string, map[string]any) {
+	body, err := server.ReadJSONMap(r)
+	if err != nil {
+		server.WriteError(w, 400, "invalid_request")
+		return nil, "", nil
+	}
+	slug, _ := body["slug"].(string)
+	org, _ := body["org"].(string)
+	if slug == "" {
+		slug = org
+	}
+	if !validUsernameRe.MatchString(slug) || org != "" && slug != org {
+		server.WriteError(w, 400, "invalid_org")
+		return nil, "", nil
+	}
+	u, scope := gitUser(w, r, deps, slug)
+	return u, scope, body
+}
+
 func NewGiteaAdminHandler(deps GiteaAdminDeps) http.Handler {
 	mux := http.NewServeMux()
+	for endpoint, role := range map[string]string{"ensure-org": "", "ensure-workspace-repo": "workspace", "ensure-system-config-repo": "system-config", "ensure-project-coach-repo": "project-coaches"} {
+		mux.HandleFunc("POST /"+endpoint, func(w http.ResponseWriter, r *http.Request) {
+			u, _, _ := gitUserBody(w, r, deps)
+			if u == nil {
+				return
+			}
+			deps.ProvisioningService.GitReadiness(r.Context(), w, u, role)
+		})
+	}
 	mux.HandleFunc("POST /http-token", func(w http.ResponseWriter, r *http.Request) {
-		body, err := server.ReadJSONMap(r)
-		if err != nil {
-			server.WriteError(w, http.StatusBadRequest, "invalid_request")
+		u, scope, body := gitUserBody(w, r, deps)
+		if u == nil {
 			return
 		}
-		org, _ := body["org"].(string)
-		org = strings.TrimSpace(org)
-		if !validUsernameRe.MatchString(org) {
-			server.WriteError(w, http.StatusBadRequest, "invalid_org")
-			return
-		}
-		if !requireBoundOrgMatches(w, r, org, deps) {
-			return
-		}
+		org := *u.Slug
 		if deps.GitHost == nil {
 			server.WriteError(w, http.StatusServiceUnavailable, "gitea_unavailable")
 			return
@@ -80,11 +159,11 @@ func NewGiteaAdminHandler(deps GiteaAdminDeps) http.Handler {
 			}
 		}
 		tok, err := deps.GitHost.IssueHTTPToken(r.Context(), org, hosts.IssueGiteaHTTPTokenOptions{
-			GatewayID: bound.GatewayID,
-			TTL:       time.Duration(ttlSec) * time.Second,
+			GatewayID: bound.GatewayID, Scopes: []string{scope},
+			TTL: time.Duration(ttlSec) * time.Second,
 		})
 		if err != nil {
-			server.WriteError(w, http.StatusBadGateway, "gitea_token_issue_failed", err.Error())
+			server.WriteError(w, http.StatusBadGateway, "gitea_token_issue_failed")
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
@@ -99,6 +178,10 @@ func NewGiteaAdminHandler(deps GiteaAdminDeps) http.Handler {
 		}
 		org, _ := body["org"].(string)
 		projectSlug, _ := body["projectSlug"].(string)
+		if org == "" && projectSlug == "" {
+			org, _ = body["workspaceId"].(string)
+			projectSlug, _ = body["slug"].(string)
+		}
 		org = strings.TrimSpace(org)
 		projectSlug = strings.TrimSpace(projectSlug)
 		if !validUsernameRe.MatchString(org) || !validProjectRe.MatchString(projectSlug) {
@@ -135,6 +218,10 @@ func NewGiteaAdminHandler(deps GiteaAdminDeps) http.Handler {
 		}
 		org, _ := body["org"].(string)
 		projectSlug, _ := body["projectSlug"].(string)
+		if org == "" && projectSlug == "" {
+			org, _ = body["workspaceId"].(string)
+			projectSlug, _ = body["slug"].(string)
+		}
 		org = strings.TrimSpace(org)
 		projectSlug = strings.TrimSpace(projectSlug)
 		if !validUsernameRe.MatchString(org) || !validProjectRe.MatchString(projectSlug) {
@@ -171,6 +258,10 @@ func NewGiteaAdminHandler(deps GiteaAdminDeps) http.Handler {
 		}
 		org, _ := body["org"].(string)
 		projectSlug, _ := body["projectSlug"].(string)
+		if org == "" && projectSlug == "" {
+			org, _ = body["workspaceId"].(string)
+			projectSlug, _ = body["slug"].(string)
+		}
 		org = strings.TrimSpace(org)
 		projectSlug = strings.TrimSpace(projectSlug)
 		if !validUsernameRe.MatchString(org) || !validProjectRe.MatchString(projectSlug) {
@@ -202,7 +293,7 @@ func NewGiteaAdminHandler(deps GiteaAdminDeps) http.Handler {
 			server.WriteError(w, http.StatusBadRequest, "invalid_repo_ref")
 			return
 		}
-		if !requireBoundOrgMatches(w, r, org, deps) {
+		if u, _ := gitUser(w, r, deps, org); u == nil {
 			return
 		}
 		if deps.GitHost == nil {

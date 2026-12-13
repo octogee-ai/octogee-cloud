@@ -532,7 +532,7 @@ func uidBelongsToGateway(ctx context.Context, store TenantEnforcementStore, uid,
 		*root.OwnerUID == uid, nil
 }
 
-func configuredBootstrapAllowed(root *platformstate.GatewayRoot, gatewayID, podName, slug string) bool {
+func ConfiguredBootstrapAllowed(root *platformstate.GatewayRoot, gatewayID, podName, slug string) bool {
 	if root == nil || root.GatewayID != gatewayID || root.DesiredStatus == "retired" || root.GatewayClass != "isolated" {
 		return false
 	}
@@ -589,7 +589,7 @@ func slugAllowedForRequest(ctx context.Context, store TenantEnforcementStore, sl
 	if err != nil {
 		return false, err
 	}
-	return configuredBootstrapAllowed(root, bound.GatewayID, bound.PodName, slug), nil
+	return ConfiguredBootstrapAllowed(root, bound.GatewayID, bound.PodName, slug), nil
 }
 
 func TenantDenialCause(reason string) string {

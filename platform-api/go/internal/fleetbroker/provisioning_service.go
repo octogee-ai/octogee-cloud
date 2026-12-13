@@ -38,7 +38,11 @@ type provisionResource struct {
 	UID        string
 	Generation int64
 	Spec       struct {
-		Slug     string
+		Slug string
+		Git  struct {
+			SystemConfigRepository bool
+			Repositories           []string
+		}
 		AgentIDs []string
 	}
 	Status struct {
@@ -102,6 +106,14 @@ func (p *provisionResource) condition(name string) string {
 	}
 	return name + "Unknown"
 }
+func (s *ProvisioningService) GitReadiness(ctx context.Context, w http.ResponseWriter, u *platformstate.PlatformUserRecord, role string) {
+	if s == nil {
+		server.WriteError(w, 409, "provisioning_service_not_configured")
+		return
+	}
+	s.respond(ctx, w, "git/"+role, nil, u)
+}
+
 func (s *ProvisioningService) respond(ctx context.Context, w http.ResponseWriter, path string, store FleetBrokerStore, u *platformstate.PlatformUserRecord) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -143,6 +155,18 @@ func (s *ProvisioningService) respond(ctx context.Context, w http.ResponseWriter
 		return
 	}
 	parked := p.Status.Work.State == "parked" && p.Status.ObservedGeneration >= p.Generation
+	if role, git := strings.CutPrefix(path, "git/"); git {
+		if role == "system-config" && !p.Spec.Git.SystemConfigRepository || role != "" && role != "system-config" && !slices.Contains(p.Spec.Git.Repositories, role) {
+			pending("RepositoryNotInSpec", false)
+			return
+		}
+		if why := p.condition("GitReady"); why != "" {
+			pending(why, parked)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	if why := p.condition("ChatReady"); why != "" {
 		pending(why, parked)
 		return

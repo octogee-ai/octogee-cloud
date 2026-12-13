@@ -562,6 +562,7 @@ func main() {
 		},
 	})))
 
+	provisioning := fleetbroker.NewProvisioningService(os.Getenv("PROVISIONING_SERVICE_URL"), os.Getenv("PROVISIONING_SERVICE_TOKEN_PATH"), os.Getenv("API_PUBLIC_URL"))
 	var readRuntimePolicies func(context.Context, []string) (map[string]fleetbroker.RuntimePolicy, error)
 	if productModelAccess != nil {
 		readRuntimePolicies = productModelAccess.ReadRuntimePolicies
@@ -570,7 +571,7 @@ func main() {
 	routesMux.Handle("/internal/fleet/", stripMount("/internal/fleet", fleetbroker.NewHandler(fleetbroker.FleetDeps{
 		OnProjectReady:      platformDeps.DeliverProjectAgent,
 		ReadRuntimePolicies: readRuntimePolicies,
-		ProvisioningService: fleetbroker.NewProvisioningService(os.Getenv("PROVISIONING_SERVICE_URL"), os.Getenv("PROVISIONING_SERVICE_TOKEN_PATH"), os.Getenv("API_PUBLIC_URL")),
+		ProvisioningService: provisioning,
 		Store:               fleetStore,
 		Blobs:               blobs,
 		Secrets:             secrets,
@@ -580,7 +581,7 @@ func main() {
 		Namespace:           namespace,
 	})))
 
-	routesMux.Handle("/internal/gitea/", stripMount("/internal/gitea", internalroutes.NewGiteaAdminHandler(internalroutes.GiteaAdminDeps{
+	routesMux.Handle("/internal/gitea/", stripMount("/internal/gitea", internalroutes.NewGiteaAdminHandler(internalroutes.GiteaAdminDeps{ProvisioningService: provisioning,
 		GitHost: gitHost,
 		Store:   fleetStore,
 	})))

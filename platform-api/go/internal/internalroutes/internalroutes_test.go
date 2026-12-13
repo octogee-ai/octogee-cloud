@@ -455,3 +455,7 @@ func (m *mockPlatformStore) PutAgentIdentity(context.Context, string, string, in
 func (m *mockPlatformStore) SubscriptionSummaries(context.Context, string) ([]map[string]any, error) {
 	return nil, nil
 }
+
+func (m *mockPlatformStore) ListOperationsForUID(context.Context, string, string, []string) ([]platformstate.OperationRecord, error) {
+	return nil, nil
+}
