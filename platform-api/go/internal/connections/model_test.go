@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"strings"
 	"testing"
@@ -244,4 +245,23 @@ func TestPostgresModelRoutes(t *testing.T) {
 		t.Fatal(out)
 	}
 	sub("revoke", anthropic, 200)
+}
+
+func TestCompatibleProviderResolvesOnce(t *testing.T) {
+	ips := []netip.Addr{netip.MustParseAddr("2001:db8::25"), netip.MustParseAddr("192.0.2.25")}
+	resolve := func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+		if host != "models.example.org" || network != "ip" {
+			t.Fatal("unexpected DNS name")
+		}
+		return ips, nil
+	}
+	base := "https://models.example.org:8443/v1"
+	got, authority, host, err := compatibleEndpoint(t.Context(), base, resolve)
+	if err != nil || got.String() != "https://192.0.2.25:8443/v1/models" || authority != "models.example.org:8443" || host != "models.example.org" {
+		t.Fatal("provider binding failed")
+	}
+	ips = append(ips, netip.MustParseAddr("10.1.1.2"))
+	if _, _, _, err := compatibleEndpoint(t.Context(), base, resolve); !errors.Is(err, errProbeHost) {
+		t.Fatal("mixed destinations accepted")
+	}
 }

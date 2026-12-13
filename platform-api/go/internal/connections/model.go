@@ -3,6 +3,7 @@ package connections
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -96,27 +98,67 @@ func compatibleDial(_ context.Context, _, address string, _ syscall.RawConn) err
 
 var errProbeHost = errors.New("baseUrl host not permitted")
 
+type probeLookup func(context.Context, string, string) ([]netip.Addr, error)
+
+func compatibleEndpoint(ctx context.Context, base string, lookup probeLookup) (*url.URL, string, string, error) {
+	u, err := url.Parse(base)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
+		return nil, "", "", errProbeHost
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if host == "" || host == "localhost" || strings.Contains(host, "%") || strings.HasSuffix(host, ".internal") || strings.HasSuffix(host, ".local") || (!strings.ContainsAny(host, ".:")) {
+		return nil, "", "", errProbeHost
+	}
+	port := uint64(443)
+	if raw := u.Port(); raw != "" {
+		port, err = strconv.ParseUint(raw, 10, 16)
+		if err != nil || port == 0 {
+			return nil, "", "", errProbeHost
+		}
+	}
+	ips, err := lookup(ctx, "ip", host)
+	if err != nil {
+		return nil, "", "", err
+	}
+	if len(ips) == 0 {
+		return nil, "", "", errProbeHost
+	}
+	var pinned netip.AddrPort
+	for _, ip := range ips {
+		ap := netip.AddrPortFrom(ip.Unmap(), uint16(port))
+		if compatibleDial(ctx, "tcp", ap.String(), nil) != nil || netip.MustParsePrefix("34.118.224.0/20").Contains(ap.Addr()) {
+			return nil, "", "", errProbeHost
+		}
+		if !pinned.IsValid() || ap.Addr().Is4() && !pinned.Addr().Is4() {
+			pinned = ap
+		}
+	}
+	target := &url.URL{Scheme: "https", Host: pinned.String(), Path: strings.TrimSuffix(u.Path, "/") + "/models"}
+	return target, u.Host, host, nil
+}
+
 func (d Deps) probeKey(ctx context.Context, provider, key, base string) (status int, detail string) {
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	endpoint := staticEndpoints[provider]
+	var authority string
 	client := *d.Client
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	if provider == "openai-compatible" {
 		if base == "" {
 			return 0, "baseUrl is required for openai-compatible providers"
 		}
-		u, err := url.Parse(base)
-		if err != nil || u.Scheme != "https" {
-			return 0, "baseUrl must use https://"
-		}
-		host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
-		if host == "localhost" || strings.HasSuffix(host, ".internal") || strings.HasSuffix(host, ".svc.cluster.local") {
-			return 0, errProbeHost.Error()
+		target, requested, host, err := compatibleEndpoint(ctx, base, net.DefaultResolver.LookupNetIP)
+		if err != nil {
+			if errors.Is(err, errProbeHost) {
+				return 0, errProbeHost.Error()
+			}
+			return 0, "baseUrl host could not be resolved"
 		}
 		dialer := net.Dialer{ControlContext: compatibleDial}
-		client.Transport = &http.Transport{DialContext: dialer.DialContext, DisableKeepAlives: true}
-		endpoint = strings.TrimSuffix(base, "/") + "/models"
+		client.Transport = &http.Transport{DialContext: dialer.DialContext, DisableKeepAlives: true, TLSClientConfig: &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}}
+		authority = requested
+		endpoint = target.String()
 	}
 	method := http.MethodGet
 	var body io.Reader
@@ -127,6 +169,9 @@ func (d Deps) probeKey(ctx context.Context, provider, key, base string) (status 
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, body)
 	if err != nil {
 		return 0, "Invalid baseUrl"
+	}
+	if authority != "" {
+		req.Host = authority
 	}
 	if provider == "anthropic" {
 		req.Header.Set("x-api-key", key)

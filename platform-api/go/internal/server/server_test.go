@@ -230,3 +230,34 @@ func TestStatusRecorderHijackPassesThroughWrap(t *testing.T) {
 	}
 	_ = rec.conn.Close()
 }
+
+func TestResponseTypeDefaultAndJSONEscaping(t *testing.T) {
+	for _, kind := range []string{"implicit", "explicit", "json", "binary"} {
+		h := Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch kind {
+			case "json":
+				WriteJSON(w, 200, map[string]string{"name": "<test>"})
+				return
+			case "explicit":
+				w.WriteHeader(201)
+			case "binary":
+				w.Header().Set("Content-Type", "application/octet-stream")
+			}
+			w.Write([]byte("<test>"))
+		}), Options{})
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", "/test", nil))
+		want := "text/plain; charset=utf-8"
+		if kind == "json" {
+			want = "application/json; charset=utf-8"
+			if strings.Contains(rec.Body.String(), "<") {
+				t.Error("unescaped JSON")
+			}
+		} else if kind == "binary" {
+			want = "application/octet-stream"
+		}
+		if got := rec.Result().Header.Get("Content-Type"); got != want {
+			t.Errorf("%s got %q", kind, got)
+		}
+	}
+}

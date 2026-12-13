@@ -213,11 +213,17 @@ type statusRecorder struct {
 }
 
 func (s *statusRecorder) WriteHeader(code int) {
+	if s.Header().Get("Content-Type") == "" && code >= 200 && code != 204 && code != 304 {
+		s.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	}
 	s.status = code
 	s.ResponseWriter.WriteHeader(code)
 }
 
 func (s *statusRecorder) Write(p []byte) (int, error) {
+	if s.Header().Get("Content-Type") == "" {
+		s.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	}
 	n, err := s.ResponseWriter.Write(p)
 	s.bytes += n
 	return n, err
@@ -340,6 +346,14 @@ func DefaultMaxBodyBytes(r *http.Request) int64 {
 		return 8 * 1024 * 1024
 	case path == "/internal/fleet/blob/workspace/upload":
 		return LargeUploadBodyBytes
+	case path == "/api/workspace/upload-blob":
+		return 101 << 20
+	case path == "/api/workspace/upload":
+		return LargeUploadBodyBytes
+	case path == "/api/workspace/save":
+		return 2 << 20
+	case strings.HasPrefix(path, "/api/workspace/issues/") && strings.HasSuffix(path, "/attachments"):
+		return 26 << 20
 	case strings.HasPrefix(path, "/api/projects"):
 		return 4 * 1024 * 1024
 	default:
@@ -479,10 +493,8 @@ func Wrap(handler http.Handler, opts Options) http.Handler {
 }
 
 func WriteJSON(w http.ResponseWriter, status int, payload any) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(payload); err != nil {
+	data, err := json.Marshal(payload)
+	if err != nil {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusInternalServerError)
 		_, _ = io.WriteString(w, `{"error":"json_encode_failed"}`)
@@ -490,7 +502,7 @@ func WriteJSON(w http.ResponseWriter, status int, payload any) {
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
-	_, _ = w.Write(bytes.TrimSuffix(buf.Bytes(), []byte("\n")))
+	_, _ = w.Write(data)
 }
 
 func WriteError(w http.ResponseWriter, status int, code string, message ...string) {
