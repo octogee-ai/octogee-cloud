@@ -5,6 +5,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/heartbeat"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"strings"
 	"testing"
 )
@@ -64,5 +65,30 @@ func TestReconcileUsesVerifiedImageAndGuardsInFlightCutover(t *testing.T) {
 	rel.PayloadHash = "other"
 	if err := d.reconcilePod(context.Background(), root, rel, nil, nil, false); err == nil || len(runner.writes) != 1 {
 		t.Fatal("invalid release hash admitted")
+	}
+}
+
+func TestReadinessChecksInstalledPair(t *testing.T) {
+	tag := "release@sha256:" + strings.Repeat("1", 64)
+	release := map[string]any{"imageRepository": "registry/gateway", "imageTag": tag, "gatewayEdgeImage": map[string]any{"imageRepository": "registry/gateway-edge", "imageTag": tag}}
+	p := kube.K8sObject{Metadata: kube.ObjectMeta{UID: "uid", Name: "pod", Labels: map[string]string{"gateway-id": "g"}}, Status: map[string]any{"podIP": "10.0.0.1", "phase": "Running", "conditions": []any{map[string]any{"type": "Ready", "status": "True"}}}}
+	var spec, status []any
+	for _, name := range []string{"gateway", "gateway-edge"} {
+		spec = append(spec, map[string]any{"name": name, "image": "registry/" + name + ":" + tag})
+		status = append(status, map[string]any{"name": name, "imageID": "registry/" + name + "@sha256:" + strings.Repeat("1", 64), "state": map[string]any{"running": map[string]any{}}})
+	}
+	p.Spec = map[string]any{"containers": spec}
+	p.Status["containerStatuses"] = status
+	if !podReady("g", p, release) || podReady("other", p, release) {
+		t.Fatal("incorrect assignment")
+	}
+	for _, item := range status {
+		c := item.(map[string]any)
+		expected := c["imageID"]
+		c["imageID"] = "registry/old@sha256:" + strings.Repeat("0", 64)
+		if podReady("g", p, release) {
+			t.Fatal("accepted stale installed image", c["name"])
+		}
+		c["imageID"] = expected
 	}
 }

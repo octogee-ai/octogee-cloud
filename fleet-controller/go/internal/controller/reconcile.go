@@ -140,7 +140,7 @@ func (d *deploymentReconciler) reconcilePod(ctx context.Context, root platformst
 	if err != nil {
 		return err
 	}
-	if ready && root.GatewayClass == "shared" && d.store != nil && (action.Kind == convergence.ActionMarkLive || action.Kind == convergence.ActionSteady && (root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || rt == nil || rt.Release != root.DesiredRelease)) {
+	if ready && root.GatewayClass == "shared" && d.store != nil && (action.Kind == convergence.ActionMarkLive || action.Kind == convergence.ActionSteady) {
 		if err := d.activateShared(ctx, root); err != nil {
 			return err
 		}
@@ -211,21 +211,14 @@ func (d *deploymentReconciler) recordDeployment(ctx context.Context, root platfo
 		return tx.FleetRegistry.Upsert(ctx, id, base, patch)
 	})
 }
-func podReady(pod kube.K8sObject, release map[string]any) bool {
-	if !podConditionReady(pod) {
+func podReady(id string, pod kube.K8sObject, release map[string]any) bool {
+	observed, err := observeSurgePods(id, []kube.K8sObject{pod})
+	if err != nil || !observed[0].Ready {
 		return false
 	}
 	edge, _ := release["gatewayEdgeImage"].(map[string]any)
-	expected := map[string]string{"gateway": textField(release, "imageRepository") + ":" + textField(release, "imageTag"), "gateway-edge": textField(edge, "imageRepository") + ":" + textField(edge, "imageTag")}
-	containers, _ := pod.Spec["containers"].([]any)
-	for _, item := range containers {
-		c, _ := item.(map[string]any)
-		name := textField(c, "name")
-		if image, ok := expected[name]; ok && c["image"] == image {
-			delete(expected, name)
-		}
-	}
-	return len(expected) == 0
+	return observed[0].Image == textField(release, "imageRepository")+":"+textField(release, "imageTag") &&
+		observed[0].EdgeImage == textField(edge, "imageRepository")+":"+textField(edge, "imageTag")
 }
 func (d *deploymentReconciler) tick(ctx context.Context) error {
 	if d.cache == nil {
@@ -295,6 +288,6 @@ func (d *deploymentReconciler) reconcile(ctx context.Context, root platformstate
 			}
 		}
 	}
-	ready = ready && ok && len(pods) == 1 && podReady(pods[0], proof)
+	ready = ready && ok && len(pods) == 1 && podReady(id, pods[0], proof)
 	return d.reconcilePod(ctx, root, rel, observed, rt, ready)
 }
