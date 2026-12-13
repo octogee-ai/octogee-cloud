@@ -106,8 +106,11 @@ func (m *MigrationHTTPState) installReceived(ctx context.Context, s *rsyncImport
 			return err
 		}
 		// Do not carry a source's proof of readiness over to the target.
-		args := []string{"-a", "--no-owner", "--no-group", "--no-devices", "--no-specials", "--exclude=/.system/.mounted", "--exclude=/.system/.migrating-in", "--exclude=/.mounted", "--exclude=/.migrating-in.json", filepath.Join(s.stage, rel) + "/", dst + "/"}
-		if err := rsyncCommand(ctx, args...).Run(); err != nil {
+		cmd := rsyncCommand(ctx, "-a", "--no-owner", "--no-group", "--no-devices", "--no-specials", "--relative", "--recursive", "--from0", "--files-from=-", "--exclude=/*/*/.system/.mounted", "--exclude=/*/*/.system/.migrating-in",
+			"--exclude=/*/*/.mounted", "--exclude=/*/*/.migrating-in.json", "--", "./", scratch+"/")
+		cmd.Dir = s.stage
+		cmd.Stdin = strings.NewReader(filepath.ToSlash(rel) + "\x00")
+		if err := cmd.Run(); err != nil {
 			return err
 		}
 	}

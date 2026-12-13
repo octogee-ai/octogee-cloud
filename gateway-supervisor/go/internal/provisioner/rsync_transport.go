@@ -10,7 +10,6 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
-	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -252,19 +251,24 @@ func (d transferDestination) push(ctx context.Context, mode string, sources []so
 	if err = os.WriteFile(cert, []byte(d.cert), 0600); err != nil {
 		return err
 	}
-	host := d.host
-	if strings.Contains(host, ":") {
-		host = "[" + host + "]"
-	}
-	dest := fmt.Sprintf("rsync://%s@%s/state/", d.credentials.user, host)
-	args, err := sourcetransferstage.SourceTransferRsyncArgs(sources, pass, dest, mode)
+	root, list, rules, err := sourcetransferstage.NativeRsyncList(sources)
 	if err != nil {
 		return err
 	}
+	filter := filepath.Join(scratch, "rsync.rules")
+	if err := os.WriteFile(filter, []byte(rules), 0600); err != nil {
+		return err
+	}
+	// The TLS connector owns the actual peer address. Use a fixed module URL
+	// and let rsync read the validated daemon username from its environment.
+	args := sourcetransferstage.RsyncTransferOptions(mode)
+	args = append(args, "--recursive", "--from0", "--files-from=-", "--filter=merge "+filter, "--password-file", pass, "--", "./", "rsync://localhost/state/")
 	ctx, cancel := context.WithTimeout(ctx, migrationTransferTimeout)
 	defer cancel()
 	cmd := rsyncCommand(ctx, args...)
-	cmd.Env = []string{"PATH=/usr/bin:/bin", "RSYNC_CONNECT_PROG=" + sourcetransferstage.RsyncTLSConnectProgram(cert, d.host, d.port)}
+	cmd.Stdin = strings.NewReader(list)
+	cmd.Dir = root
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "USER=" + d.credentials.user, "LOGNAME=" + d.credentials.user, "RSYNC_CONNECT_PROG=" + sourcetransferstage.RsyncTLSConnectProgram(cert, d.host, d.port)}
 	return cmd.Run()
 }
 

@@ -137,7 +137,7 @@ func TestNativeRsyncSigned(t *testing.T) {
 		}
 		return out
 	}
-	for _, rel := range []string{"customers/alice/data", "customers/alice/.system/.mounted", "agents/octogee-alice-coach/openclaw-agent.sqlite", "customer-keys/alice/fixture", "customers/bob/other"} {
+	for _, rel := range []string{"customers/alice/data", "customers/alice/workspace/.mounted", "customers/alice/.system/.mounted", "agents/octogee-alice-coach/openclaw-agent.sqlite", "customer-keys/alice/fixture", "customers/bob/other"} {
 		p := filepath.Join(src, rel)
 		if err = os.MkdirAll(filepath.Dir(p), 0700); err != nil {
 			t.Fatal(err)
@@ -200,6 +200,9 @@ func TestNativeRsyncSigned(t *testing.T) {
 		if _, err = os.Lstat(filepath.Join(dst, rel)); !os.IsNotExist(err) {
 			t.Fatalf("published %s during pre-copy", rel)
 		}
+	}
+	if data, err := os.ReadFile(filepath.Join(dst, "customers/alice/workspace/.mounted")); err != nil || string(data) != "fixture" {
+		t.Fatal("lost a user workspace file", err)
 	}
 	if !IsMigratingInPinned(filepath.Join(dst, "customers"), "alice", 60000, time.Now().UnixMilli()) {
 		t.Fatal("pre-copy is not pinned")

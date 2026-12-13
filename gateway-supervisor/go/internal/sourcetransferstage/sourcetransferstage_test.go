@@ -218,3 +218,26 @@ func TestPostgresAnchorRefusedAndCliStderr(t *testing.T) {
 		t.Fatalf("RunWithIO: code=%d stderr=%q", code, stderr.String())
 	}
 }
+
+func TestNativeRsyncList(t *testing.T) {
+	root := t.TempDir()
+	for _, id := range []string{"app1", "app2"} {
+		dir := filepath.Join(root, "customers", "alice", "projects", id)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), deferredProjectPlaceholder("alice", id), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	paths := []TransferSource{{Cwd: root, Path: "customers/alice"}, {Cwd: root, Path: "agents/octogee-alice-coach"}}
+	dir, list, rules, err := NativeRsyncList(paths)
+	if err != nil || dir != root || list != "customers/alice\x00agents/octogee-alice-coach\x00" || rules != "H /customers/alice/projects/app1/AGENTS.md\x00H /customers/alice/projects/app2/AGENTS.md\x00" {
+		t.Fatalf("dir=%s list=%q rules=%q err=%v", dir, list, rules, err)
+	}
+	for _, invalid := range []TransferSource{{Cwd: root, Path: "."}, {Cwd: root, Path: "../other"}, {Cwd: root, Path: "customers/alice\x00other"}, {Cwd: root, Path: "/absolute"}, {Cwd: t.TempDir(), Path: "customers/alice"}} {
+		if _, _, _, err := NativeRsyncList([]TransferSource{paths[0], invalid}); err == nil {
+			t.Errorf("accepted %+v", invalid)
+		}
+	}
+}

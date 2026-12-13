@@ -1124,7 +1124,8 @@ func deferredProjectPlaceholderPaths(stateDir, slug string) ([]string, error) {
 	return out, nil
 }
 
-func SourceTransferRsyncArgs(sources []TransferSource, passwordFile, destination, mode string) ([]string, error) {
+// RsyncTransferOptions returns fixed flags shared by the native and staged senders.
+func RsyncTransferOptions(mode string) []string {
 	args := []string{"-a", "--relative"}
 	if mode == "final" {
 		args = append(args, "--delete-delay", "--checksum")
@@ -1135,7 +1136,40 @@ func SourceTransferRsyncArgs(sources []TransferSource, passwordFile, destination
 	args = append(args, codexTempExcludeArgs...)
 	args = append(args, sqliteCarryExcludeArgs...)
 	args = append(args, gitMetadataLockFilterArgs...)
+	return args
+}
 
+// Native sends one admitted tree per invocation. Pass relative source names
+// as NUL-delimited data, never as executable options. Rsync's --files-from
+// disables archive recursion unless --recursive is explicitly restored.
+func NativeRsyncList(sources []TransferSource) (root, list, filters string, err error) {
+	if len(sources) == 0 {
+		return "", "", "", errors.New("empty transfer source list")
+	}
+	root = sources[0].Cwd
+	var files, rules strings.Builder
+	for _, src := range sources {
+		if src.Cwd != root || !filepath.IsAbs(root) || !filepath.IsLocal(src.Path) || filepath.Clean(src.Path) != src.Path || src.Path == "." || strings.ContainsAny(src.Path, "\x00\n\r") {
+			return "", "", "", errors.New("invalid transfer source path")
+		}
+		files.WriteString(filepath.ToSlash(src.Path))
+		files.WriteByte(0)
+		parts := strings.Split(src.Path, string(filepath.Separator))
+		if len(parts) == 2 && parts[0] == "customers" {
+			placeholders, e := deferredProjectPlaceholderPaths(root, parts[1])
+			if e != nil {
+				return "", "", "", e
+			}
+			for _, path := range placeholders {
+				rules.WriteString("H /" + path + "\x00")
+			}
+		}
+	}
+	return root, files.String(), rules.String(), nil
+}
+
+func SourceTransferRsyncArgs(sources []TransferSource, passwordFile, destination, mode string) ([]string, error) {
+	args := RsyncTransferOptions(mode)
 	for _, src := range sources {
 		parts := strings.Split(src.Path, string(filepath.Separator))
 		if len(parts) == 2 && parts[0] == "customers" && identity.IsValidUsername(parts[1]) {
