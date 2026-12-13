@@ -732,10 +732,13 @@ describe("system_config restore", () => {
 
     try {
       const logs: string[] = [];
+      const env = competingWriter ? {} : withUserClaim({
+        OPENCLAW_DIR: openclawDir, GATEWAY_CLASS: "isolated", GATEWAY_ID: "acme-user", API_PUBLIC_URL: "https://api.example.test",
+      }, "acme");
       const first = await restoreSystemConfigForSlug("acme", {
         openclawDir,
         templatePath,
-        env: {},
+        env,
         log: (msg) => logs.push(msg),
       });
       expect(first).toEqual({
@@ -746,12 +749,24 @@ describe("system_config restore", () => {
       expect(logs.join("\n")).toContain("deferring initial push until serving write access");
       expect(execFileSync("git", ["--git-dir", remote, "ls-remote", remote, "refs/heads/main"], { encoding: "utf8" }).trim()).toBe("");
 
-      // Retrying pre-boot restore while still in standby reuses the clean retained initial seed cleanly.
+      // A Go standby seed has sorted JSON keys. The runtime roster overlays
+      // the checkout before the remote has a main branch.
+      if (!competingWriter) {
+        const configPath = path.join(repoDir, "openclaw.json");
+        const seed = execFileSync("git", ["-C", repoDir, "show", "HEAD:openclaw.json"], { encoding: "utf8" });
+        const sorted = JSON.stringify(JSON.parse(seed), (_key, value) => value && typeof value === "object" && !Array.isArray(value)
+          ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value, 2);
+        fs.writeFileSync(configPath, `${sorted}\n`);
+        execFileSync("git", ["-C", repoDir, "commit", "--amend", "--no-edit", "--", "openclaw.json"], { stdio: "pipe" });
+        await disableSystemConfigWatch(openclawDir, "acme", { runtimeProjection: true });
+        writeJson(configPath, { bindings: [], cron: { enabled: false } });
+      }
+      // Exercise both the projected and clean retained seed on restart.
       logs.length = 0;
       const second = await restoreSystemConfigForSlug("acme", {
         openclawDir,
         templatePath,
-        env: {},
+        env,
         log: (msg) => logs.push(msg),
       });
       expect(second).toEqual({
@@ -775,7 +790,7 @@ describe("system_config restore", () => {
         scopes: ["write:repository"],
       };
       const readHandoffCommit = () =>
-        ensureBuilderHandoffSystemConfigCommit("acme", openclawDir, { env: {}, templatePath });
+        ensureBuilderHandoffSystemConfigCommit("acme", openclawDir, { env, templatePath });
       if (competingWriter) {
         competingCommit = execFileSync("git", ["commit-tree", "HEAD^{tree}", "-p", seed, "-m", "concurrent initial publication"],
           { cwd: repoDir, encoding: "utf8" }).trim();
