@@ -87,9 +87,11 @@ export async function copyStageToOpenClaw(
   stageDir: string,
   importDir: string,
   slug: string,
-  options: { baselineEntries?: readonly string[]; deferAgentState: boolean; stagedEntries: ReadonlySet<string>; preserveWorkspaceEntries?: boolean },
+  options: { mode: MigrationTransferMode; baselineEntries?: readonly string[]; deferAgentState: boolean; stagedEntries: ReadonlySet<string>; preserveWorkspaceEntries?: boolean },
 ): Promise<void> {
   const { baselineEntries, deferAgentState, stagedEntries, preserveWorkspaceEntries } = options;
+  // The live tree can also contain a pre-copy. Check its bytes independently of source-to-stage.
+  const copyFlags = options.mode === "final" ? [...STAGED_RSYNC_COPY_OPTIONS, "--checksum"] : STAGED_RSYNC_COPY_OPTIONS;
   const mountMarker = path.join("customers", slug, ".system", ".mounted");
   const preservedPrefixes = preserveWorkspaceEntries ? [`customers/${slug}/`, `${GIT_METADATA_DIR}/${slug}/`] : [];
   if (baselineEntries) {
@@ -101,7 +103,7 @@ export async function copyStageToOpenClaw(
   }
   await runSpawnChecked(
     RSYNC_BIN,
-    [...STAGED_RSYNC_COPY_OPTIONS, `--exclude=/${mountMarker}`, ...CODEX_STORE_EXCLUDE_ARGS, CODEX_SNAPSHOT_EXCLUDE_ARG, ...CODEX_TEMP_EXCLUDE_ARGS, ...(deferAgentState ? ["--exclude=/agents/"] : []), `${trimTrailingSlash(stageDir)}/`, `${trimTrailingSlash(importDir)}/`],
+    [...copyFlags, `--exclude=/${mountMarker}`, ...CODEX_STORE_EXCLUDE_ARGS, CODEX_SNAPSHOT_EXCLUDE_ARG, ...CODEX_TEMP_EXCLUDE_ARGS, ...(deferAgentState ? ["--exclude=/agents/"] : []), `${trimTrailingSlash(stageDir)}/`, `${trimTrailingSlash(importDir)}/`],
     { label: "rsync import copy", timeoutMs: MIGRATION_TRANSFER_TIMEOUT_MS },
   );
   if (baselineEntries || preserveWorkspaceEntries) return;
@@ -109,7 +111,7 @@ export async function copyStageToOpenClaw(
     const relative = path.join(directory, slug);
     if (!await hasRealStageAncestors(stageDir, path.join(relative, ".entry"))) continue;
     await runSpawnChecked(RSYNC_BIN, [
-      ...STAGED_RSYNC_COPY_OPTIONS, ...(directory === "customers" ? ["--exclude=/.system/.mounted"] : []), "--delete", `${path.join(stageDir, relative)}/`, `${path.join(importDir, relative)}/`,
+      ...copyFlags, ...(directory === "customers" ? ["--exclude=/.system/.mounted"] : []), "--delete", `${path.join(stageDir, relative)}/`, `${path.join(importDir, relative)}/`,
     ], { label: "rsync user state copy", timeoutMs: MIGRATION_TRANSFER_TIMEOUT_MS });
   }
 }

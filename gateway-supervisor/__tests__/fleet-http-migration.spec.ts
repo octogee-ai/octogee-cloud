@@ -5895,6 +5895,7 @@ describe("Git metadata across migration imports", () => {
       const copies = spawnMock.mock.calls.filter(([command, args]) => command === "/usr/bin/rsync" && args[0] === "-a");
       expect(copies).toHaveLength(2);
       expect(copies.every(([, args]) => args.includes("--munge-links"))).toBe(true);
+      expect(copies.every(([, args]) => args.includes("--checksum"))).toBe(true);
       expect(await fs.readFile(path.join(importDir, "customers/chris/draft.txt"), "utf8")).toBe("source draft");
       expect(result.adapter.activateImportedUser).toHaveBeenCalledOnce();
     });
@@ -6818,12 +6819,17 @@ describe("prepared migration staging", () => {
       await fs.writeFile(path.join(stageDir, relative, "AGENTS.md"),
         kind === "generated" ? deferredProjectPlaceholder("chris", path.basename(relative)) : "authored source instructions\n");
     }
-    await fs.writeFile(path.join(stageDir, projectPath, "SOUL.md"), "retained project context\n");
+    const stagedContext = path.join(stageDir, projectPath, "SOUL.md");
+    await fs.writeFile(stagedContext, "prepared project context\n");
+    await fs.utimes(stagedContext, 1700000000, 1700000000);
     await finish("pre");
     expect(prepareSurgeTarget).toHaveBeenCalledOnce();
     expect(await prepare("final")).toBe(stageDir);
     await fs.rm(path.join(stageDir, projectPath, "AGENTS.md"));
     await fs.rm(path.join(stageDir, obsoletePath), { recursive: true });
+    // The final edit preserves both file size and mtime of the prepared copy.
+    await fs.writeFile(stagedContext, "retained project context\n");
+    await fs.utimes(stagedContext, 1700000000, 1700000000);
 
     await finish("final");
 
