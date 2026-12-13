@@ -77,6 +77,7 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	if op.Status != "succeeded" || op.CompletedAt == nil || len(op.Steps) != 1 {
 		t.Fatalf("missing terminal result: %+v", op)
 	}
+	check(db.Config.PatchOrchestrator(ctx, map[string]any{"sharedGatewayAutoscaling": map[string]any{"enabled": true, "buildersPerGateway": 8}, "sizingProfiles": map[string]any{"small": map[string]any{"isolation": "isolated", "sizingTier": "s", "computer": map[string]any{"runtime": "cluster"}}}}, ""))
 	t.Run("assignment", func(t *testing.T) {
 		user := "new-user"
 		check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: user, CreatedAt: int64(1)}))
@@ -122,7 +123,6 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 		if same == nil || same.Revision != a.Revision {
 			t.Fatal("repair overwrote current assignment")
 		}
-		check(db.Config.PatchOrchestrator(ctx, map[string]any{"sharedGatewayAutoscaling": map[string]any{"enabled": true, "buildersPerGateway": 8}, "sizingProfiles": map[string]any{"small": map[string]any{"isolation": "isolated", "sizingTier": "s", "computer": map[string]any{"runtime": "cluster"}}}}, ""))
 		api("isolated-gateway", `{"sizingProfile":"unknown"}`, 400)
 		api("isolated-gateway?dryRun=true", `{"sizingProfile":"small"}`, 200)
 		api("isolated-gateway", `{"sizingProfile":"small"}`, 202)
@@ -280,6 +280,38 @@ func verifyPostgresLeases(t *testing.T, d *deploymentReconciler, uid string) {
 	if api("placement-automation", "", 200)["phase"] != "client" {
 		t.Fatal("did not yield")
 	}
+	t.Run("retry return and resize", func(t *testing.T) {
+		id, owner, slug := "gw-resize", "u-resize", "resize"
+		op := "builder-return-gw-resize-g3"
+		check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: owner, CreatedAt: int64(1)}))
+		check(db.Users.Admit(ctx, owner, platformstate.AdmitUserInput{Slug: slug, Persona: map[string]any{"name": "Resize"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
+		check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": id, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "isolated", "imageProfile": "isolated", "sizingTier": "s", "ownerUid": owner, "builderSlug": slug, "allocation": map[string]any{"kind": "disposable-builder", "leaseId": "lease", "generation": 3, "claimedByUid": owner}}))
+		check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: id, UID: owner, Slug: slug, Source: "onboarding", State: "serving", Epoch: 1, CreatedAt: 1, UpdatedAt: 1}))
+		check(db.Users.Patch(ctx, owner, map[string]any{"gateway": map[string]any{"gatewayId": id, "gatewayAssignedAt": 1}}, nil))
+		check(db.Users.SetActivationLease(ctx, owner, map[string]any{"leaseId": "lease", "generation": 3, "targetGatewayId": id, "status": "active"}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
+		key := "small"
+		meta.Set(owner, adminapi.ResolvedAccountMetadata{SizingKey: &key})
+		prefix := "users/" + owner + "/activation-lease/"
+		body := `{"leaseId":"lease","generation":3,"targetGatewayId":"gw-resize","sizingKey":"small"}`
+		api(prefix+"sizing-transition", strings.Replace(body, "small", "large", 1), 409)
+		api(prefix+"sizing-transition", body, 200)
+		user, err := db.Users.Get(ctx, owner)
+		check(err)
+		lease := user.ActivationLease
+		pending, _ := lease["pendingDemand"].(map[string]any)
+		if pending["eventKey"] != "tier:lease:3:small" || lease["status"] != "active" || lease["returnReason"] != "tier-change" {
+			t.Fatal("lost pending demand")
+		}
+		lease["status"], lease["returnOperationId"] = "returning", op
+		check(db.Users.SetActivationLease(ctx, owner, lease, platformstate.ActivationLeaseFence{Statuses: []string{"active"}}))
+		check(db.Journal.CreateOperation(ctx, map[string]any{"id": op, "kind": "migrate-user", "status": "failed", "rolledBack": true, "inputUid": owner, "origin": "automatic", "createdBy": "glm-controller-placement-policy", "createdAt": 100, "gatewayId": "shared-b", "steps": []any{}, "input": map[string]any{"uid": owner, "fromGatewayId": id, "toGatewayId": "shared-b", "source": "builder-activation-lease"}}))
+		api(prefix+"return/retry", `{"operationId":"builder-return-gw-resize-g3"}`, 202)
+		retry, err := db.Journal.GetOperation(ctx, op)
+		check(err)
+		if retry.Status != "failed" || retry.RetryRequestedAt == nil || retry.RetryRequestedBy == nil {
+			t.Fatal("retry did not preserve terminal operation and journal request")
+		}
+	})
 	check(db.Users.SetActivationLease(ctx, uid, map[string]any{"leaseId": "lease", "generation": 2, "status": "provisioning", "targetGatewayId": "gw-test", "requestedAt": 1, "pendingDemand": map[string]any{"cause": "chat", "eventKey": "wake", "observedAt": 5}}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
 	api(advance, strings.Replace(active, ":2", ":1", 1), 409)
 	api(advance+"?dryRun=true", active, 200)
@@ -289,9 +321,24 @@ func verifyPostgresLeases(t *testing.T, d *deploymentReconciler, uid string) {
 	complete := "users/" + uid + "/activation-lease/complete"
 	body := `{"leaseId":"lease","generation":2,"targetGatewayId":"gw-test"}`
 	api(complete, body, 409)
-	key := "small"
-	meta.Set(uid, adminapi.ResolvedAccountMetadata{SizingKey: &key})
+	calls := 0
+	handler = adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: d.now, ReadSizingKey: func(ctx context.Context, id string) (string, error) {
+		calls++
+		if id != uid {
+			t.Fatal("unexpected sizing lookup")
+		}
+		if calls == 1 {
+			u, err := db.Users.Get(ctx, uid)
+			check(err)
+			check(db.Users.SetActivationLease(ctx, uid, u.ActivationLease, platformstate.ActivationLeaseFence{Statuses: []string{"returning"}}))
+			return "", nil
+		}
+		return "small", nil
+	}}).Handler()
 	api(complete, body, 200)
+	if calls < 2 {
+		t.Fatal("used sizing from an obsolete user revision")
+	}
 	api(complete, body, 409)
 	u, err := db.Users.Get(ctx, uid)
 	check(err)

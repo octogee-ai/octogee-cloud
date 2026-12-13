@@ -2,6 +2,7 @@ package adminapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -12,9 +13,9 @@ import (
 )
 
 type leaseCommand struct {
-	uid, id, from, to, target, operation, message string
-	generation                                    int
-	parked                                        bool
+	uid, id, from, to, target, operation, message, sizing string
+	generation                                            int
+	parked                                                bool
 }
 
 func leaseConflict(msg string) error {
@@ -122,7 +123,7 @@ func (q leaseCommand) prepareReturn(ctx context.Context, tx *platformstate.Store
 	}
 	return nil
 }
-func (q leaseCommand) completeReturn(ctx context.Context, tx *platformstate.Store, u *platformstate.PlatformUserRecord, next platformstate.UserActivationLease, now int64, accounts *ResolvedUserAccountStore) (platformstate.UserActivationLease, error) {
+func (q leaseCommand) completeReturn(ctx context.Context, tx *platformstate.Store, u *platformstate.PlatformUserRecord, next platformstate.UserActivationLease, now int64, key *string) (platformstate.UserActivationLease, error) {
 	if u.Gateway == nil || u.Gateway.GatewayID == "" || u.Gateway.GatewayID == q.target {
 		return nil, leaseConflict("User has not returned from the isolated gateway")
 	}
@@ -142,15 +143,13 @@ func (q leaseCommand) completeReturn(ctx context.Context, tx *platformstate.Stor
 	if u.AccountLifecycle != nil && u.AccountLifecycle.Status != "active" {
 		return park("not-authorized", "pending demand was parked because interactive access ended")
 	}
-	meta, known := accounts.Get(q.uid)
-	if !known {
+	if key == nil {
 		return nil, leaseConflict("waiting for current sizing entitlement for pending demand")
 	}
-	key := ptrStringValue(meta.SizingKey)
-	if key == "" {
+	if *key == "" {
 		return park("not-entitled", "pending demand was parked because user entitlement ended")
 	}
-	profile, err := tx.Config.GetSizingProfile(ctx, key)
+	profile, err := tx.Config.GetSizingProfile(ctx, *key)
 	if err != nil {
 		return nil, err
 	}
@@ -165,9 +164,45 @@ func (q leaseCommand) completeReturn(ctx context.Context, tx *platformstate.Stor
 	if a == nil || a.State != "serving" || a.Slug != *u.Slug {
 		return park("assignment-unavailable", "pending demand was parked because the shared assignment fence was unavailable")
 	}
-	return platformstate.UserActivationLease{"leaseId": newUUIDLike(), "generation": q.generation + 1, "status": "requested", "cause": pending["cause"], "eventKey": pending["eventKey"], "requestedAt": now, "lastActiveAt": observed, "requestedBy": "pending-return-demand", "builderSlug": *u.Slug, "sourceGatewayId": a.GatewayID, "sourceAssignmentEpoch": a.Epoch, "entitlementTier": key, "sizingTier": tier}, nil
+	return platformstate.UserActivationLease{"leaseId": newUUIDLike(), "generation": q.generation + 1, "status": "requested", "cause": pending["cause"], "eventKey": pending["eventKey"], "requestedAt": now, "lastActiveAt": observed, "requestedBy": "pending-return-demand", "builderSlug": *u.Slug, "sourceGatewayId": a.GatewayID, "sourceAssignmentEpoch": a.Epoch, "entitlementTier": *key, "sizingTier": tier}, nil
 }
+
+var errSizingChanged = errors.New("user changed during sizing lookup")
+
 func (q leaseCommand) apply(ctx context.Context, deps *ServerDeps, dry bool) (map[string]any, error) {
+	if q.to != "parked" && q.sizing == "" {
+		return q.transition(ctx, deps, dry, "", nil)
+	}
+	for range 3 {
+		u, err := deps.Store.Users.Get(ctx, q.uid)
+		if err != nil {
+			return nil, err
+		}
+		if u == nil || u.ActivationLease == nil {
+			return nil, leaseConflict("activation lease is missing")
+		}
+		var key *string
+		if q.sizing != "" || u.ActivationLease["pendingDemand"] != nil {
+			if deps.ReadSizingKey != nil {
+				k, err := deps.ReadSizingKey(ctx, q.uid)
+				if err != nil {
+					return nil, err
+				}
+				key = &k
+			} else if meta, ok := deps.AccountMeta.Get(q.uid); ok {
+				k := ptrStringValue(meta.SizingKey)
+				key = &k
+			}
+		}
+		out, err := q.transition(ctx, deps, dry, u.Revision, key)
+		if !errors.Is(err, errSizingChanged) {
+			return out, err
+		}
+	}
+	return nil, leaseConflict(errSizingChanged.Error())
+}
+
+func (q leaseCommand) transition(ctx context.Context, deps *ServerDeps, dry bool, revision string, key *string) (map[string]any, error) {
 	var response map[string]any
 	err := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "disposable-gateway.lease-" + q.to, ReadOnly: dry}, func(tx *platformstate.Store) error {
 		if err := checkClientPlacement(ctx, tx); err != nil {
@@ -179,6 +214,9 @@ func (q leaseCommand) apply(ctx context.Context, deps *ServerDeps, dry bool) (ma
 		}
 		if u == nil || u.ActivationLease == nil {
 			return leaseConflict("activation lease is missing")
+		}
+		if revision != "" && u.Revision != revision {
+			return errSizingChanged
 		}
 		lease := u.ActivationLease
 		gen, ok := parseJSONNumberInt64(lease["generation"])
@@ -199,6 +237,24 @@ func (q leaseCommand) apply(ctx context.Context, deps *ServerDeps, dry bool) (ma
 			return err
 		}
 		response = map[string]any{"uid": q.uid, "leaseId": q.id, "generation": q.generation, "status": q.to}
+		if q.sizing != "" {
+			if key == nil || *key != q.sizing || lease["status"] != "active" || u.Gateway == nil || u.Gateway.GatewayID != q.target || u.AccountLifecycle != nil && u.AccountLifecycle.Status != "active" {
+				return leaseConflict("User tier transition authority changed")
+			}
+			profile, err := tx.Config.GetSizingProfile(ctx, q.sizing)
+			if err != nil || profile["isolation"] != "isolated" {
+				return leaseConflict("User tier requires an operator-selected VM policy")
+			}
+			response = map[string]any{"uid": q.uid, "leaseId": q.id, "generation": q.generation, "returnRequested": true}
+			if dry {
+				return nil
+			}
+			now := deps.Now().UnixMilli()
+			next := maps.Clone(lease)
+			next["returnRequestedAt"], next["returnReason"] = now, "tier-change"
+			next["pendingDemand"] = map[string]any{"cause": "manual", "observedAt": now, "eventKey": fmt.Sprintf("tier:%s:%d:%s", q.id, q.generation, q.sizing)}
+			return tx.Users.SetActivationLease(ctx, q.uid, next, platformstate.ActivationLeaseFence{HasLeaseID: true, LeaseID: &q.id, HasGeneration: true, Generation: &q.generation, Statuses: []string{"active"}})
+		}
 		if q.to != "parked" && lease["status"] == q.to && (q.to != "activating" || lease["activationOperationId"] == cmd.operation) && (q.to != "returning" || lease["returnOperationId"] == cmd.operation) {
 			return nil
 		}
@@ -238,7 +294,7 @@ func (q leaseCommand) apply(ctx context.Context, deps *ServerDeps, dry bool) (ma
 			next["failedAt"], next["lastError"] = now, map[string]any{"at": now, "code": "activation-migration-failed", "message": q.message, "operationId": cmd.operation}
 			receipt = cmd.receipt(snapshot, "", now)
 		case "parked":
-			next, err = cmd.completeReturn(ctx, tx, u, next, now, deps.AccountMeta)
+			next, err = cmd.completeReturn(ctx, tx, u, next, now, key)
 			if err != nil {
 				return err
 			}
@@ -334,6 +390,16 @@ func handleLeaseCommand(deps *ServerDeps, action string) http.HandlerFunc {
 			}
 		}
 		switch action {
+		case "sizing-transition":
+			q.sizing = strings.TrimSpace(asString(body["sizingKey"]))
+			if q.sizing == "" {
+				bad("sizingKey is required")
+				return
+			}
+			q.from, q.to = "active", "active"
+			in.Why = "the user's sizing profile changed while active"
+			in.PreActionStatus["status"] = "active"
+			in.Mutation = map[string]any{"kind": "request-sizing-transition", "sizingKey": q.sizing}
 		case "advance":
 			q.from, q.to = asString(body["fromStatus"]), asString(body["toStatus"])
 			if !(q.from == "provisioning" && (q.to == "activating" || q.to == "active") || q.from == "activating" && q.to == "active" || q.from == "active" && q.to == "returning") {

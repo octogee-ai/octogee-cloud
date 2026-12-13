@@ -16,6 +16,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/k8sauth"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/productpolicy"
 	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/core/go/usageledger"
@@ -337,6 +338,13 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		}
 	}
 
+	readSizingKey, err := productpolicy.SizingKeysFromEnv(env)
+	if err != nil {
+		if ownsStore {
+			store.Close()
+		}
+		return nil, err
+	}
 	var reviewProduct func(context.Context, string) (bool, error)
 	if k8sClient != nil {
 		reviewer := k8sauth.NewKubernetesTokenReviewer(k8sauth.KubernetesTokenReviewerOptions{
@@ -536,6 +544,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			PlatformArtifact:               platformArtifact,
 			ReadGatewayPodDiagnosticsBatch: diagBatch,
 			ReviewBuilderOwnerProduct:      reviewProduct,
+			ReadSizingKey:                  readSizingKey,
 			ProvisionGatewayAuthSecret: func(ctx context.Context, id, sa string) error {
 				_, err := authEnsurer.EnsureGatewayAuthSecret(ctx, namespace, id, "", "")
 				return err

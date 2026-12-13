@@ -43,10 +43,11 @@ type ServerDeps struct {
 	Log                            func(string)
 	Now                            func() time.Time
 
-	Auditor     *MutationAuditor
-	AccountMeta *ResolvedUserAccountStore
-	StateFeed   *StateChangeFeed
-	FleetEvents *FleetEventHub
+	Auditor       *MutationAuditor
+	AccountMeta   *ResolvedUserAccountStore
+	ReadSizingKey func(context.Context, string) (string, error)
+	StateFeed     *StateChangeFeed
+	FleetEvents   *FleetEventHub
 }
 
 type Server struct {
@@ -188,7 +189,7 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("POST /users/{uid}/activation-lease/complete", handleLeaseCommand(&deps, "complete"))
 	adminMux.HandleFunc("POST /users/{uid}/activation-lease/fail", handleLeaseCommand(&deps, "fail"))
 	adminMux.HandleFunc("POST /users/{uid}/activation-lease/fail-and-park", handleEnqueueUserAction(&deps, "fail-and-park-activation-lease", http.StatusAccepted))
-	adminMux.HandleFunc("POST /users/{uid}/activation-lease/sizing-transition", handleEnqueueUserAction(&deps, "sizing-transition-activation-lease", http.StatusAccepted))
+	adminMux.HandleFunc("POST /users/{uid}/activation-lease/sizing-transition", handleLeaseCommand(&deps, "sizing-transition"))
 	adminMux.HandleFunc("POST /users/{uid}/activation-lease/return", handleLeaseReturn(&deps))
 	adminMux.HandleFunc("POST /users/{uid}/activation-lease/return/retry", handleReturnRetry(&deps))
 	adminMux.HandleFunc("POST /users/{uid}/isolated-gateway/allocate", handleEnqueueUserAction(&deps, "allocate-isolated-gateway", http.StatusAccepted))
