@@ -22,18 +22,19 @@ func (f rtFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 type mockPlatformStore struct {
-	schedule *platformstate.GatewayTicket
-	ticket   *platformstate.ControlTicket
-	fleet    *platformstate.FleetRegistryRecord
-	users    map[string]*platformstate.PlatformUserRecord
-	accounts map[string]*platformstate.UserAccountRecord
-	secrets  map[string]*platformstate.UserSecret
-	configs  map[string]*platformstate.PlatformConfigEntry
-	sizing   map[string]map[string]any
-	ws       map[string]*platformstate.WorkspaceRecord
-	projs    map[string]*platformstate.WorkspaceProject
-	gateways map[string]*platformstate.GatewayRoot
-	flows    map[string]map[string]any
+	connector map[string]any
+	schedule  *platformstate.GatewayTicket
+	ticket    *platformstate.ControlTicket
+	fleet     *platformstate.FleetRegistryRecord
+	users     map[string]*platformstate.PlatformUserRecord
+	accounts  map[string]*platformstate.UserAccountRecord
+	secrets   map[string]*platformstate.UserSecret
+	configs   map[string]*platformstate.PlatformConfigEntry
+	sizing    map[string]map[string]any
+	ws        map[string]*platformstate.WorkspaceRecord
+	projs     map[string]*platformstate.WorkspaceProject
+	gateways  map[string]*platformstate.GatewayRoot
+	flows     map[string]map[string]any
 }
 
 func (m *mockPlatformStore) GetUser(_ context.Context, uid string) (*platformstate.PlatformUserRecord, error) {
@@ -90,8 +91,15 @@ func (m *mockPlatformStore) DeleteUserSecret(_ context.Context, uid, sid string)
 	delete(m.secrets, uid+":"+sid)
 	return nil
 }
-func (m *mockPlatformStore) ListUserConnectors(_ context.Context, _ string) ([]platformstate.UserSecret, error) {
+func (m *mockPlatformStore) ListUserConnectors(_ context.Context, uid, id string) ([]map[string]any, error) {
+	if m.connector != nil && m.connector["uid"] == uid && (id == "" || m.connector["connectorId"] == id) {
+		return []map[string]any{m.connector}, nil
+	}
 	return nil, nil
+}
+func (m *mockPlatformStore) PutConnector(_ context.Context, record map[string]any) error {
+	m.connector = record
+	return nil
 }
 func (m *mockPlatformStore) CreateConnectFlow(_ context.Context, flow map[string]any) error {
 	m.flows[flow["flowId"].(string)] = flow

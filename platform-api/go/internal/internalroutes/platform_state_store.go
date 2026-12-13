@@ -39,7 +39,8 @@ type PlatformStateAPIStore interface {
 	GetUserSecret(ctx context.Context, uid, secretID string) (*platformstate.UserSecret, error)
 	PutUserSecret(ctx context.Context, uid string, secret platformstate.UserSecret) error
 	DeleteUserSecret(ctx context.Context, uid, secretID string) error
-	ListUserConnectors(ctx context.Context, uid string) ([]platformstate.UserSecret, error)
+	ListUserConnectors(context.Context, string, string) ([]map[string]any, error)
+	PutConnector(context.Context, map[string]any) error
 	CreateConnectFlow(ctx context.Context, flow map[string]any) error
 	GetConnectFlow(ctx context.Context, flowID string) (map[string]any, error)
 	PatchConnectFlow(ctx context.Context, flowID string, patch map[string]any) error
@@ -182,44 +183,21 @@ func (a *FullPlatformStateAdapter) DeleteUserSecret(ctx context.Context, uid, se
 	return a.Store.Secrets.Delete(ctx, uid, secretID)
 }
 
-func (a *FullPlatformStateAdapter) ListUserConnectors(ctx context.Context, uid string) ([]platformstate.UserSecret, error) {
-	return a.Store.Secrets.List(ctx, uid, "connector")
+func (a *FullPlatformStateAdapter) ListUserConnectors(ctx context.Context, uid, id string) ([]map[string]any, error) {
+	return a.Store.Users.ListConnectors(ctx, uid, id)
 }
-
+func (a *FullPlatformStateAdapter) PutConnector(ctx context.Context, input map[string]any) error {
+	return a.Store.Users.PutConnector(ctx, input)
+}
 func (a *FullPlatformStateAdapter) CreateConnectFlow(ctx context.Context, flow map[string]any) error {
-	flowID, _ := flow["flowId"].(string)
-	if flowID == "" {
-		return errors.New("flowId required")
-	}
-	return a.Store.Config.PutPlatformConfig(ctx, "connect-flow:"+flowID, flow, "product-api", time.Now().UnixMilli())
+	return a.Store.Users.CreateConnectFlow(ctx, flow)
 }
-
-func (a *FullPlatformStateAdapter) GetConnectFlow(ctx context.Context, flowID string) (map[string]any, error) {
-	entry, err := a.Store.Config.GetPlatformConfig(ctx, "connect-flow:"+flowID)
-	if err != nil || entry == nil {
-		return nil, err
-	}
-	return entry.Value, nil
+func (a *FullPlatformStateAdapter) GetConnectFlow(ctx context.Context, id string) (map[string]any, error) {
+	return a.Store.Users.GetConnectFlow(ctx, id)
 }
-
-func (a *FullPlatformStateAdapter) PatchConnectFlow(ctx context.Context, flowID string, patch map[string]any) error {
-	entry, err := a.Store.Config.GetPlatformConfig(ctx, "connect-flow:"+flowID)
-	if err != nil {
-		return err
-	}
-	if entry == nil {
-		return &platformstate.MissingRecordError{}
-	}
-	merged := make(map[string]any, len(entry.Value)+len(patch))
-	for k, v := range entry.Value {
-		merged[k] = v
-	}
-	for k, v := range patch {
-		merged[k] = v
-	}
-	return a.Store.Config.PutPlatformConfig(ctx, "connect-flow:"+flowID, merged, "product-api", time.Now().UnixMilli())
+func (a *FullPlatformStateAdapter) PatchConnectFlow(ctx context.Context, id string, patch map[string]any) error {
+	return a.Store.Users.PatchConnectFlow(ctx, id, patch)
 }
-
 func (a *FullPlatformStateAdapter) GetGatewayRoot(ctx context.Context, gatewayID string) (*platformstate.GatewayRoot, error) {
 	return a.Store.Gateways.GetRoot(ctx, gatewayID)
 }

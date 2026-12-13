@@ -15,11 +15,13 @@ The Go platform API now registers the product routes in shared/server/platform-a
 - [x] Exercise activation requests, parked wakeup, demand during return and monotonic activity updates with generation and status checks.
 - [x] Exercise account appearance, default agent identity synchronization flags, model subscription summaries and role-based actor checks.
 
+- [x] Exercise integration metadata, connectors, disconnect and connect-flow records in disposable PostgreSQL, and contextual and legacy Cloud KMS envelopes against a fake endpoint.
+
 ## Remaining behavior checks
 
 - [ ] Exercise activation requests against a live fleet controller, including source assignment changes and duplicate demand during a return.
 - [ ] Verify self-deletion dispatch, provider suspension and display fields for the default agent. Current PostgreSQL identity rows persist the external ID and timestamps only.
-- [ ] Use the existing connector integration and connect-flow records, including provider refresh, BYOT sync and GitHub repository access.
+- [ ] Exercise provider refresh, BYOT sync and GitHub repository access.
 - [ ] Verify project file reads and writes, issue actions, GitHub export, archive side effects, full deletion cleanup and repository access.
 - [ ] Verify conversation authorization and control session expiration, attachment revocation and idempotency.
 - [ ] Check isolated diskless migration preflight, durable restore authorization, prelaunch placement and VM runtime behavior.

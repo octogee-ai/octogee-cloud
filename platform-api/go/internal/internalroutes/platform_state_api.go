@@ -106,7 +106,8 @@ func registerPlatformUserRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
 				server.WriteError(w, http.StatusNotFound, "not_found")
 				return
 			}
-			server.WriteJSON(w, http.StatusOK, sec)
+			w.Header().Set("Cache-Control", "no-store")
+			server.WriteJSON(w, 200, secretRecord(sec))
 		case len(parts) == 2 && parts[1] == "agent-identity":
 			id, err := deps.Store.GetAgentIdentity(r.Context(), uid)
 			if err != nil {
@@ -130,20 +131,12 @@ func registerPlatformUserRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
 				return
 			}
 			server.WriteJSON(w, 200, publicCredential(uid, cred, links))
-		case len(parts) == 2 && parts[1] == "connectors":
-			items, err := deps.Store.ListUserConnectors(r.Context(), uid)
-			if err != nil {
-				server.WriteError(w, http.StatusServiceUnavailable, "store_unavailable")
-				return
+		case (len(parts) == 2 || len(parts) == 3) && parts[1] == "connectors":
+			id := ""
+			if len(parts) == 3 {
+				id = parts[2]
 			}
-			server.WriteJSON(w, http.StatusOK, map[string]any{"connectors": items})
-		case len(parts) == 3 && parts[1] == "connectors":
-			sec, err := deps.Store.GetUserSecret(r.Context(), uid, parts[2])
-			if err != nil || sec == nil {
-				server.WriteError(w, http.StatusNotFound, "not_found")
-				return
-			}
-			server.WriteJSON(w, http.StatusOK, map[string]any{"connector": sec})
+			writeConnectors(w, r, deps, uid, id)
 		case len(parts) == 2 && parts[1] == "github-repos":
 			if deps.External == nil {
 				server.WriteError(w, http.StatusServiceUnavailable, "github_unavailable")
@@ -169,25 +162,7 @@ func registerPlatformUserRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
 		writeAgentIdentity(w, r, deps)
 	})
 
-	mux.HandleFunc("PUT /users/{uid}/secrets/{secretId}", func(w http.ResponseWriter, r *http.Request) {
-		body, err := server.ReadJSONMap(r)
-		if err != nil {
-			server.WriteError(w, http.StatusBadRequest, "invalid_request")
-			return
-		}
-		kind, _ := body["kind"].(string)
-		token, _ := body["personalToken"].(string)
-		if err := deps.Store.PutUserSecret(r.Context(), r.PathValue("uid"), platformstate.UserSecret{
-			SecretID:      r.PathValue("secretId"),
-			Kind:          kind,
-			PersonalToken: token,
-		}); err != nil {
-			server.WriteError(w, http.StatusServiceUnavailable, "secret_put_failed")
-			return
-		}
-		server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
-	})
-
+	registerProductConnectors(mux, deps)
 	mux.HandleFunc("DELETE /users/{uid}/secrets/{secretId}", func(w http.ResponseWriter, r *http.Request) {
 		if err := deps.Store.DeleteUserSecret(r.Context(), r.PathValue("uid"), r.PathValue("secretId")); err != nil {
 			server.WriteError(w, http.StatusServiceUnavailable, "secret_delete_failed")
@@ -237,32 +212,6 @@ func registerPlatformUserRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
 		server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "uid": uid})
 	})
 
-	mux.HandleFunc("PUT /users/{uid}/connectors/{connectorId}", func(w http.ResponseWriter, r *http.Request) {
-		body, err := server.ReadJSONMap(r)
-		if err != nil {
-			server.WriteError(w, http.StatusBadRequest, "invalid_request")
-			return
-		}
-		encTok, _ := body["encryptedAccessToken"].(string)
-		if err := deps.Store.PutUserSecret(r.Context(), r.PathValue("uid"), platformstate.UserSecret{
-			SecretID:             r.PathValue("connectorId"),
-			Kind:                 "connector",
-			EncryptedAccessToken: &encTok,
-		}); err != nil {
-			server.WriteError(w, http.StatusServiceUnavailable, "connector_put_failed")
-			return
-		}
-		server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
-	})
-
-	mux.HandleFunc("DELETE /users/{uid}/connectors/{connectorId}", func(w http.ResponseWriter, r *http.Request) {
-		if err := deps.Store.DeleteUserSecret(r.Context(), r.PathValue("uid"), r.PathValue("connectorId")); err != nil {
-			server.WriteError(w, http.StatusServiceUnavailable, "connector_delete_failed")
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	})
-
 	mux.HandleFunc("POST /users/{uid}/connectors/{connectorId}/fresh-token", func(w http.ResponseWriter, r *http.Request) {
 		if deps.External == nil {
 			server.WriteError(w, http.StatusServiceUnavailable, "connector_refresh_unavailable")
@@ -276,46 +225,6 @@ func registerPlatformUserRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
 		server.WriteJSON(w, http.StatusOK, map[string]any{"accessToken": tok})
 	})
 
-	mux.HandleFunc("POST /users/{uid}/connect-flows", func(w http.ResponseWriter, r *http.Request) {
-		body, err := server.ReadJSONMap(r)
-		if err != nil {
-			server.WriteError(w, http.StatusBadRequest, "invalid_request")
-			return
-		}
-		flowID, _ := body["flowId"].(string)
-		if flowID == "" {
-			flowID = randomPlatformID("flow-")
-			body["flowId"] = flowID
-		}
-		body["uid"] = r.PathValue("uid")
-		if err := deps.Store.CreateConnectFlow(r.Context(), body); err != nil {
-			server.WriteError(w, http.StatusServiceUnavailable, "connect_flow_create_failed")
-			return
-		}
-		server.WriteJSON(w, http.StatusCreated, body)
-	})
-
-	mux.HandleFunc("GET /connect-flows/{flowId}", func(w http.ResponseWriter, r *http.Request) {
-		flow, err := deps.Store.GetConnectFlow(r.Context(), r.PathValue("flowId"))
-		if err != nil || flow == nil {
-			server.WriteError(w, http.StatusNotFound, "not_found")
-			return
-		}
-		server.WriteJSON(w, http.StatusOK, flow)
-	})
-
-	mux.HandleFunc("PATCH /connect-flows/{flowId}", func(w http.ResponseWriter, r *http.Request) {
-		body, err := server.ReadJSONMap(r)
-		if err != nil {
-			server.WriteError(w, http.StatusBadRequest, "invalid_request")
-			return
-		}
-		if err := deps.Store.PatchConnectFlow(r.Context(), r.PathValue("flowId"), body); err != nil {
-			server.WriteError(w, http.StatusNotFound, "not_found")
-			return
-		}
-		server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
-	})
 }
 
 func registerPlatformGatewayAndConfigRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
