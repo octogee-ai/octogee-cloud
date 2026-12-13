@@ -833,8 +833,12 @@ func handleProvisioningList(deps *ServerDeps) http.HandlerFunc {
 		if listed == nil {
 			listed = map[string]any{}
 		}
-		listed["specWriteFailures"] = []any{}
-		listed["mirrorRefusals"] = []any{}
+		if listed["specWriteFailures"] == nil {
+			listed["specWriteFailures"] = []any{}
+		}
+		if listed["mirrorRefusals"] == nil {
+			listed["mirrorRefusals"] = []any{}
+		}
 		writeJSON(w, http.StatusOK, listed)
 	}
 }

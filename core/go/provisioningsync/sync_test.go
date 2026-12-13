@@ -1,0 +1,166 @@
+package provisioningsync
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestEndpointScope(t *testing.T) {
+	env := map[string]string{"PROVISIONING_SERVICE_TOKEN_PATH": "/fixture", "K8S_NAMESPACE": "fixture"}
+	for _, endpoint := range []string{"https://example.com", "http://provisioning-service.other.svc.cluster.local:8080", "http://provisioning-service:8080/elsewhere"} {
+		env["PROVISIONING_SERVICE_URL"] = endpoint
+		if _, err := New(nil, env); err == nil {
+			t.Fatal(endpoint)
+		}
+	}
+}
+func TestPostgresUserProjection(t *testing.T) {
+	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("requires disposable PostgreSQL")
+	}
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
+	check(err)
+	pool, err := platformstate.NewPool(ctx, settings, "projection-fixture")
+	check(err)
+	defer pool.Close()
+	schema := fmt.Sprintf("projection_test_%d", time.Now().UnixNano())
+	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
+	check(err)
+	defer func() { _, e := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(e) }()
+	enc, err := secretstore.NewRootKeyEncryptor("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
+	check(err)
+	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema, Encryptor: enc})
+	account := platformstate.UserAccountRecord{UID: "u1", Name: "alice", Email: "alice@example.test", CreatedAt: 1000}
+	check(db.Users.Admit(ctx, "u1", platformstate.AdmitUserInput{Slug: "alice", CreatedAt: int64(1000), ProvisioningStartedAt: int64(1000)}))
+	check(db.UserAccounts.Create(ctx, account))
+	token := t.TempDir() + "/token"
+	check(os.WriteFile(token, []byte("test"), 0600))
+	s, err := New(db, map[string]string{"PROVISIONING_SERVICE_URL": "http://provisioning-service.fixture.svc.cluster.local:8080", "PROVISIONING_SERVICE_TOKEN_PATH": token, "K8S_NAMESPACE": "fixture", "OPENCLAW_DIR": "/state"})
+	check(err)
+	ready := object{"uid": "u1", "generation": 1, "sourceRevision": "1", "resourceVersion": "2", "spec": desired(&account, "", nil), "status": object{"observedGeneration": 1, "conditions": []object{{"type": "ChatReady", "status": "True"}, {"type": "CredentialsIssued", "status": "True"}}, "outputs": object{"chat": object{"userId": "caller", "teamId": "team", "agentBotUserId": "coach", "channels": object{"general": "general", "agent": "agent"}}}}}
+	var resourceReady resource
+	raw, err := json.Marshal(ready)
+	check(err)
+	check(json.Unmarshal(raw, &resourceReady))
+	var writes, reads atomic.Int32
+	put := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test" {
+			w.WriteHeader(403)
+			return
+		}
+		switch r.Method + " " + r.URL.Path {
+		case "GET /v1/provisionings":
+			if !r.URL.Query().Has("watch") {
+				fmt.Fprint(w, `{"resourceVersion":"0","items":[]}`)
+				return
+			}
+			if r.URL.Query().Get("resourceVersion") == "0" {
+				select {
+				case <-r.Context().Done():
+					return
+				case <-put:
+				}
+				json.NewEncoder(w).Encode(object{"resourceVersion": "2", "items": []any{ready}})
+				return
+			}
+			<-r.Context().Done()
+		case "PUT /v1/users/u1/provisioning":
+			var doc object
+			if json.NewDecoder(r.Body).Decode(&doc) != nil || doc["sourceRevision"] == nil || doc["spec"].(object)["email"] != account.Email {
+				t.Error("bad provisioning request")
+				w.WriteHeader(400)
+				return
+			}
+			writes.Add(1)
+			select {
+			case put <- struct{}{}:
+			default:
+			}
+			json.NewEncoder(w).Encode(object{"uid": "u1", "resourceVersion": "1", "spec": doc["spec"], "generation": 1})
+		case "GET /v1/users/u1/credentials/user-chat-token", "GET /v1/users/u1/credentials/agent-chat-token":
+			reads.Add(1)
+			name := strings.TrimPrefix(r.URL.Path, "/v1/users/u1/credentials/")
+			json.NewEncoder(w).Encode(object{"name": name, "value": "fixture-" + name, "version": 1})
+		default:
+			t.Error(r.Method, r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+	s.base = srv.URL
+	run, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- s.Run(run) }()
+	for {
+		u, err := db.Users.Get(ctx, "u1")
+		check(err)
+		if u.OpenClaw.ProvisionedAt != nil {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("sync exited %v, writes=%d reads=%d failures=%v", err, writes.Load(), reads.Load(), s.failures)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	cancel()
+	check(<-done)
+	u, err := db.Users.Get(ctx, "u1")
+	check(err)
+	if str(u.WorkspaceID) != "alice" || u.OpenClaw.CustomerDir != "/state/customers/alice" || str(u.Role) != "user" || str(u.MattermostUserID) != "caller" || len(u.Agents.AgentIDs) != 1 || u.Agents.AgentIDs[0] != "octogee-alice-coach" {
+		t.Fatalf("incomplete mirror")
+	}
+	member, id, err := db.Workspaces.MirrorIdentity(ctx, "u1", "alice")
+	check(err)
+	if !member || id != "coach" {
+		t.Fatal(member, id)
+	}
+	for key, want := range map[string]string{"coach-dm": "agent", "general": "general"} {
+		row, err := db.Workspaces.GetChannel(ctx, platformstate.WorkspaceChannelScope{WorkspaceSlug: "alice"}, key)
+		check(err)
+		if row == nil || str(row.MattermostChannelID) != want {
+			t.Fatal(key)
+		}
+	}
+	for _, id := range []string{"mattermost", "coachMattermost"} {
+		sec, err := db.Secrets.Get(ctx, "u1", id)
+		check(err)
+		if sec == nil || !strings.HasPrefix(sec.PersonalToken, "fixture-") {
+			t.Fatal("missing chat identity")
+		}
+	}
+	check(s.reconcile(ctx, "u1", &resourceReady))
+	unchanged, err := db.Users.Get(ctx, "u1")
+	check(err)
+	if unchanged.Revision != u.Revision || writes.Load() != 1 || reads.Load() != 2 {
+		t.Fatalf("repeated writes or reads, puts %d reads %d", writes.Load(), reads.Load())
+	}
+	resourceReady.Status.Outputs.Chat.AgentBotUserID = "other"
+	if err := s.reconcile(ctx, "u1", &resourceReady); err != errConflict {
+		t.Fatal("foreign identity accepted", err)
+	}
+	resourceReady.Spec["slug"] = "bob"
+	if err := s.reconcile(ctx, "u1", &resourceReady); err != errSlug {
+		t.Fatal("foreign slug accepted", err)
+	}
+}

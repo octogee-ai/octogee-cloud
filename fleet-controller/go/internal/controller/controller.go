@@ -17,6 +17,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/k8sauth"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/productpolicy"
+	"github.com/octogee-ai/octogee-cloud/core/go/provisioningsync"
 	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/core/go/usageledger"
@@ -107,7 +108,13 @@ func openStoreFromEnv(ctx context.Context, env map[string]string, appName string
 		}
 	}
 	var encryptor secretstore.Encryptor
-	if rootKey := strings.TrimSpace(env["PLATFORM_SECRET_ROOT_KEY"]); rootKey != "" {
+	if keyName := strings.TrimSpace(env["OCTOGEE_KMS_KEY_NAME"]); keyName != "" {
+		encryptor, err = secretstore.NewCloudKMSEncryptor(keyName)
+		if err != nil {
+			pool.Close()
+			return nil, err
+		}
+	} else if rootKey := strings.TrimSpace(env["PLATFORM_SECRET_ROOT_KEY"]); rootKey != "" {
 		enc, encErr := secretstore.NewRootKeyEncryptor(rootKey)
 		if encErr != nil {
 			pool.Close()
@@ -338,6 +345,17 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		}
 	}
 
+	provisioning, err := provisioningsync.New(store, env)
+	if err != nil {
+		if ownsStore {
+			store.Close()
+		}
+		return nil, err
+	}
+	var provisioningClient adminapi.UserProvisioningClient
+	if provisioning != nil {
+		provisioningClient = provisioning
+	}
 	readSizingKey, err := productpolicy.SizingKeysFromEnv(env)
 	if err != nil {
 		if ownsStore {
@@ -435,6 +453,15 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		runner := loops.NewBackgroundLoopRunner(logger)
 		placement := &adminapi.ServerDeps{Store: store, ReadSizingKey: readSizingKey, VerifyHome: deployments.verifyHome, Now: nowFn}
 		_ = runner.Register(loops.BackgroundLoopSpec{Name: "activation-placement", Interval: 5 * time.Second, Tick: placement.ReconcilePlacement})
+		if provisioning != nil {
+			_ = runner.Register(loops.BackgroundLoopSpec{Name: "provisioning-sync", Interval: 5 * time.Second, Tick: func(ctx context.Context) error {
+				err := provisioning.Run(ctx)
+				if err != nil && ctx.Err() == nil {
+					logFn("[glm-controller] provisioning sync interrupted, retrying")
+				}
+				return err
+			}})
+		}
 		_ = runner.Register(loops.BackgroundLoopSpec{Name: "journal-operations", Interval: 5 * time.Second, Tick: deployments.operationTick})
 		_ = runner.Register(loops.BackgroundLoopSpec{
 			Name:     "heartbeat-poller",
@@ -530,6 +557,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	} else {
 		rateMax := parsePositiveIntEnv(env, "ADMIN_RATE_LIMIT_MAX", adminapi.DefaultAdminRateLimitMax)
 		rt.server = adminapi.NewServer(adminapi.ServerDeps{
+			ProvisioningClient:             provisioningClient,
 			RebuildPreflight:               deployments.surge.RebuildPreflight,
 			Store:                          store,
 			UsageLedger:                    usage,
