@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -19,7 +21,29 @@ const (
 	ProvisioningSpot     ProvisioningModel = "SPOT"
 )
 
+type ServiceAccount struct {
+	Email  string   `json:"email"`
+	Scopes []string `json:"scopes"`
+}
+
+var requiredScopes = []string{"https://www.googleapis.com/auth/cloud-platform", "https://www.googleapis.com/auth/userinfo.email"}
+
+func (v *VmDescription) HasIdentity(email string) bool {
+	if v == nil || email == "" {
+		return false
+	}
+	for _, account := range v.ServiceAccounts {
+		if account.Email == email && slices.Contains(account.Scopes, requiredScopes[0]) && slices.Contains(account.Scopes, requiredScopes[1]) {
+			return true
+		}
+	}
+	return false
+}
+
 type VmDescription struct {
+	ServiceAccounts []ServiceAccount    `json:"serviceAccounts"`
+	Disks           []AttachedGuestDisk `json:"disks"`
+
 	ID                  string            `json:"id"`
 	Name                string            `json:"name"`
 	Zone                string            `json:"zone"`
@@ -43,6 +67,7 @@ type VmCreateOpts struct {
 	ProvisioningModel ProvisioningModel
 	BootImage         string
 	BootDiskSizeGiB   int
+	BootDiskType      string
 	HomeDiskSource    string
 	HomeDiskSizeGiB   int
 	Network           string
@@ -56,6 +81,8 @@ type VmCreateOpts struct {
 }
 
 type BootImageConfig struct {
+	ID          string `json:"id"`
+	Status      string `json:"status"`
 	Project     string `json:"project,omitempty"`
 	Family      string `json:"family,omitempty"`
 	Image       string `json:"image,omitempty"`
@@ -91,15 +118,17 @@ func NewGCEVmClient(httpClient *ComputeHTTPClient) *GCEVmClient {
 }
 
 type rawGCEInstance struct {
-	ID                 string            `json:"id"`
-	Name               string            `json:"name"`
-	Zone               string            `json:"zone"`
-	Status             string            `json:"status"`
-	MachineType        string            `json:"machineType"`
-	LastStartTimestamp string            `json:"lastStartTimestamp"`
-	CreationTimestamp  string            `json:"creationTimestamp"`
-	SelfLink           string            `json:"selfLink"`
-	Labels             map[string]string `json:"labels"`
+	ServiceAccounts    []ServiceAccount    `json:"serviceAccounts"`
+	Disks              []AttachedGuestDisk `json:"disks"`
+	ID                 string              `json:"id"`
+	Name               string              `json:"name"`
+	Zone               string              `json:"zone"`
+	Status             string              `json:"status"`
+	MachineType        string              `json:"machineType"`
+	LastStartTimestamp string              `json:"lastStartTimestamp"`
+	CreationTimestamp  string              `json:"creationTimestamp"`
+	SelfLink           string              `json:"selfLink"`
+	Labels             map[string]string   `json:"labels"`
 	Scheduling         *struct {
 		ProvisioningModel string `json:"provisioningModel"`
 		Preemptible       bool   `json:"preemptible"`
@@ -147,6 +176,7 @@ func (r rawGCEInstance) toDescription(fallbackZone string) *VmDescription {
 		}
 	}
 	return &VmDescription{
+		ServiceAccounts: r.ServiceAccounts, Disks: r.Disks,
 		ID:                  r.ID,
 		Name:                r.Name,
 		Zone:                zone,
@@ -194,39 +224,67 @@ func (c *GCEVmClient) List(ctx context.Context, zone string, labelFilter map[str
 	if len(labelFilter) > 0 {
 		parts := make([]string, 0, len(labelFilter))
 		for k, v := range labelFilter {
-			parts = append(parts, fmt.Sprintf("labels.%s=%q", k, v))
+			parts = append(parts, fmt.Sprintf("(labels.%s = %q)", k, v))
 		}
+		slices.Sort(parts)
 		reqPath += "?filter=" + url.QueryEscape(strings.Join(parts, " AND "))
 	}
-	if zone != "" {
-		var listResp struct {
-			Items []rawGCEInstance `json:"items"`
-		}
-		if err := c.HTTP.doJSON(ctx, false, http.MethodGet, reqPath, nil, &listResp); err != nil {
-			return nil, err
-		}
-		out := make([]VmDescription, 0, len(listResp.Items))
-		for _, item := range listResp.Items {
-			out = append(out, *item.toDescription(zone))
-		}
-		return out, nil
-	}
-	var aggResp struct {
-		Items map[string]struct {
-			Instances []rawGCEInstance `json:"instances"`
-		} `json:"items"`
-	}
-	if err := c.HTTP.doJSON(ctx, false, http.MethodGet, reqPath, nil, &aggResp); err != nil {
-		return nil, err
-	}
 	var out []VmDescription
-	for scope, group := range aggResp.Items {
-		z := strings.TrimPrefix(scope, "zones/")
-		for _, item := range group.Instances {
-			out = append(out, *item.toDescription(z))
+	seen := map[string]bool{}
+	for page := ""; ; {
+		if seen[page] {
+			return nil, errors.New("repeated Compute inventory page")
+		}
+		seen[page] = true
+		endpoint := reqPath
+		if page != "" {
+			sep := "?"
+			if strings.Contains(endpoint, "?") {
+				sep = "&"
+			}
+			endpoint += sep + "pageToken=" + url.QueryEscape(page)
+		}
+		if zone != "" {
+			var resp struct {
+				Items         []rawGCEInstance
+				NextPageToken string
+			}
+			if err := c.HTTP.doJSON(ctx, false, http.MethodGet, endpoint, nil, &resp); err != nil {
+				return nil, err
+			}
+			for _, item := range resp.Items {
+				out = append(out, *item.toDescription(zone))
+			}
+			page = resp.NextPageToken
+		} else {
+			var resp struct {
+				Items map[string]struct {
+					Instances []rawGCEInstance
+					Warning   *struct{ Code string }
+				}
+				NextPageToken string
+				Unreachables  []string
+			}
+			if err := c.HTTP.doJSON(ctx, false, http.MethodGet, endpoint, nil, &resp); err != nil {
+				return nil, err
+			}
+			if len(resp.Unreachables) > 0 {
+				return nil, errors.New("incomplete Compute inventory")
+			}
+			for scope, group := range resp.Items {
+				if group.Warning != nil && group.Warning.Code != "NO_RESULTS_ON_PAGE" {
+					return nil, errors.New("incomplete zonal inventory")
+				}
+				for _, item := range group.Instances {
+					out = append(out, *item.toDescription(strings.TrimPrefix(scope, "zones/")))
+				}
+			}
+			page = resp.NextPageToken
+		}
+		if page == "" {
+			return out, nil
 		}
 	}
-	return out, nil
 }
 
 func (c *GCEVmClient) Create(ctx context.Context, opts VmCreateOpts) (*VmDescription, error) {
@@ -257,21 +315,33 @@ func (c *GCEVmClient) Create(ctx context.Context, opts VmCreateOpts) (*VmDescrip
 			},
 		},
 	}
+	if opts.BootDiskType != "" {
+		if opts.BootDiskType != "pd-ssd" && opts.BootDiskType != "pd-balanced" || opts.BootDiskSizeGiB < 1 {
+			return nil, errors.New("invalid VM boot disk")
+		}
+		params := disks[0]["initializeParams"].(map[string]any)
+		params["diskSizeGb"] = strconv.Itoa(opts.BootDiskSizeGiB)
+		params["diskType"] = "zones/" + opts.Zone + "/diskTypes/" + opts.BootDiskType
+	}
 	if opts.HomeDiskSource != "" {
 		disks = append(disks, map[string]any{
 			"boot":       false,
 			"autoDelete": false,
 			"deviceName": "octogee-home",
-			"source":     opts.HomeDiskSource,
+			"source":     opts.HomeDiskSource, "mode": "READ_WRITE",
 		})
 	} else if opts.HomeDiskSizeGiB > 0 {
+		owner := opts.Labels["octogee-owner-uid"]
+		if owner == "" || opts.HomeDiskSizeGiB < 10 {
+			return nil, errors.New("new VM home requires owner label and capacity")
+		}
 		disks = append(disks, map[string]any{
 			"boot":       false,
 			"autoDelete": false,
 			"deviceName": "octogee-home",
 			"initializeParams": map[string]any{
-				"diskSizeGb": opts.HomeDiskSizeGiB,
-				"diskType":   fmt.Sprintf("projects/%s/zones/%s/diskTypes/pd-balanced", c.HTTP.ProjectID, opts.Zone),
+				"diskSizeGb": strconv.Itoa(opts.HomeDiskSizeGiB), "diskName": opts.Name + "-home", "labels": map[string]string{"octogee-owner-uid": owner, "octogee-storage": "customer-home"},
+				"diskType": fmt.Sprintf("projects/%s/zones/%s/diskTypes/pd-balanced", c.HTTP.ProjectID, opts.Zone),
 			},
 		})
 	}
@@ -282,9 +352,9 @@ func (c *GCEVmClient) Create(ctx context.Context, opts VmCreateOpts) (*VmDescrip
 	if opts.Subnetwork != "" {
 		netIface["subnetwork"] = opts.Subnetwork
 	}
-	scheduling := map[string]any{"provisioningModel": string(model)}
+	scheduling := map[string]any{"provisioningModel": string(model), "automaticRestart": true, "onHostMaintenance": "MIGRATE"}
 	if model == ProvisioningSpot {
-		scheduling["preemptible"] = true
+		scheduling["automaticRestart"], scheduling["onHostMaintenance"] = false, "TERMINATE"
 		scheduling["instanceTerminationAction"] = "STOP"
 	}
 	payload := map[string]any{
@@ -294,7 +364,7 @@ func (c *GCEVmClient) Create(ctx context.Context, opts VmCreateOpts) (*VmDescrip
 		"networkInterfaces": []map[string]any{netIface},
 		"labels":            opts.Labels,
 		"metadata":          map[string]any{"items": metaItems},
-		"scheduling":        scheduling,
+		"scheduling":        scheduling, "shieldedInstanceConfig": map[string]bool{"enableSecureBoot": false, "enableVtpm": true, "enableIntegrityMonitoring": true},
 	}
 	if len(opts.Tags) > 0 {
 		payload["tags"] = map[string]any{"items": opts.Tags}
@@ -302,7 +372,7 @@ func (c *GCEVmClient) Create(ctx context.Context, opts VmCreateOpts) (*VmDescrip
 	if opts.ServiceAccount != "" {
 		payload["serviceAccounts"] = []map[string]any{{
 			"email":  opts.ServiceAccount,
-			"scopes": []string{"https:" + string([]byte{'/', '/'}) + "www.googleapis.com/auth/cloud-platform"},
+			"scopes": requiredScopes,
 		}}
 	}
 	var op ComputeOperation
@@ -479,6 +549,8 @@ func (c *GCEVmClient) ReadImage(ctx context.Context, project, name string) (*Boo
 	}
 	var raw struct {
 		Name        string `json:"name"`
+		ID          string `json:"id"`
+		Status      string `json:"status"`
 		SelfLink    string `json:"selfLink"`
 		Description string `json:"description"`
 	}
@@ -490,7 +562,7 @@ func (c *GCEVmClient) ReadImage(ctx context.Context, project, name string) (*Boo
 		return nil, err
 	}
 	return &BootImageConfig{
-		Project:     project,
+		Project: project, ID: raw.ID, Status: raw.Status,
 		Image:       raw.Name,
 		SelfLink:    raw.SelfLink,
 		Description: raw.Description,
@@ -503,6 +575,8 @@ func (c *GCEVmClient) ReadFamilyImage(ctx context.Context, project, family strin
 	}
 	var raw struct {
 		Name        string `json:"name"`
+		ID          string `json:"id"`
+		Status      string `json:"status"`
 		SelfLink    string `json:"selfLink"`
 		Description string `json:"description"`
 	}
@@ -514,7 +588,7 @@ func (c *GCEVmClient) ReadFamilyImage(ctx context.Context, project, family strin
 		return nil, err
 	}
 	return &BootImageConfig{
-		Project:     project,
+		Project: project, ID: raw.ID, Status: raw.Status,
 		Family:      family,
 		Image:       raw.Name,
 		SelfLink:    raw.SelfLink,

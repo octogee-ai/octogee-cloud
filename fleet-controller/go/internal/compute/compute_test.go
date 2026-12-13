@@ -88,6 +88,14 @@ func TestVmPlacementStockoutFallbackAndClaim(t *testing.T) {
 		case strings.HasSuffix(p, "/instances") && req.Method == http.MethodPost:
 			var body map[string]any
 			_ = json.NewDecoder(req.Body).Decode(&body)
+			disks := body["disks"].([]any)
+			boot := disks[0].(map[string]any)["initializeParams"].(map[string]any)
+			home := disks[1].(map[string]any)
+			data := home["initializeParams"].(map[string]any)
+			labels := data["labels"].(map[string]any)
+			if !strings.HasSuffix(boot["diskType"].(string), "/pd-ssd") || boot["diskSizeGb"] != "25" || home["autoDelete"] != false || data["diskName"] != "vm-1-home" || labels["octogee-owner-uid"] != "alice" || labels["octogee-storage"] != "customer-home" {
+				t.Fatal("invalid scoped disk request")
+			}
 			sched, _ := body["scheduling"].(map[string]any)
 			model, _ := sched["provisioningModel"].(string)
 			parts := strings.Split(p, "/")
@@ -141,7 +149,7 @@ func TestVmPlacementStockoutFallbackAndClaim(t *testing.T) {
 	vmClient := NewGCEVmClient(httpClient)
 
 	vm, err := vmClient.PlaceAcrossZones(context.Background(), []string{"us-central1-a", "us-central1-b"}, VmCreateOpts{
-		Name:              "vm-1",
+		Name: "vm-1", BootDiskSizeGiB: 25, BootDiskType: "pd-ssd", HomeDiskSizeGiB: 30, Labels: map[string]string{"octogee-owner-uid": "alice"},
 		MachineType:       "n2-standard-4",
 		ProvisioningModel: ProvisioningSpot,
 		BootImage:         "projects/octogee/global/images/vm-os-1",
@@ -234,5 +242,62 @@ func TestPlacementAndVmEndpoints(t *testing.T) {
 	snap := ListVMEndpoints(context.Background(), "gw-vm-1", "RUNNING", "999", "octogee-vm-1", "10.0.0.8", probe)
 	if len(snap.Pods) != 1 || !snap.Pods[0].Ready || snap.Pods[0].UID != "octogee-gateway-gw-vm-1-999" {
 		t.Fatalf("unexpected VM endpoint snapshot: %+v", snap)
+	}
+}
+
+func TestGuestEvidence(t *testing.T) {
+	for _, failure := range []string{"", "swap", "foreign", "automatic-delete", "incomplete"} {
+		t.Run("inventory-"+failure, func(t *testing.T) {
+			reads := 0
+			base := "projects/fleet/zones/z/disks/"
+			client := NewGCEVmClient(NewComputeHTTPClient("fleet", StaticTokenProvider{Token: "fixture"}, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				switch {
+				case strings.HasSuffix(req.URL.Path, "/aggregated/instances"):
+					if req.URL.Query().Get("pageToken") == "" {
+						return jsonResp(200, map[string]any{"nextPageToken": "next"}), nil
+					}
+					if failure == "incomplete" {
+						return jsonResp(200, map[string]any{"unreachables": []string{"z"}}), nil
+					}
+					return jsonResp(200, map[string]any{"items": map[string]any{"zones/z": map[string]any{"instances": []any{map[string]any{"id": "42", "name": "alice"}}}}}), nil
+				case strings.HasSuffix(req.URL.Path, "/instances/alice"):
+					return jsonResp(200, map[string]any{"name": "alice", "id": "42", "metadata": map[string]any{"items": []any{map[string]string{"key": "gateway-id", "value": "gw"}, map[string]string{"key": "octogee-owner-uid", "value": "Alice"}}}, "disks": []any{map[string]any{"boot": true, "source": base + "boot"}, map[string]any{"deviceName": "octogee-home", "source": base + "home", "autoDelete": failure == "automatic-delete"}}}), nil
+				case strings.HasSuffix(req.URL.Path, "/disks/home"):
+					reads++
+					owner, id := "alice", "11"
+					if failure == "foreign" {
+						owner = "other"
+					}
+					if failure == "swap" && reads == 2 {
+						id = "12"
+					}
+					return jsonResp(200, map[string]any{"id": id, "name": "home", "sizeGb": "40", "type": "pd-balanced", "labels": map[string]string{"octogee-owner-uid": owner}}), nil
+				case strings.HasSuffix(req.URL.Path, "/disks/boot"):
+					return jsonResp(200, map[string]any{"sourceImageId": "99"}), nil
+				}
+				t.Fatalf("unexpected path %s", req.URL.Path)
+				return nil, nil
+			})))
+			inventory, err := client.List(t.Context(), "", map[string]string{"purpose": "octogee-computer"})
+			if failure == "incomplete" {
+				if err == nil {
+					t.Fatal("partial inventory accepted")
+				}
+				return
+			}
+			if err != nil || len(inventory) != 1 {
+				t.Fatal("missed paginated inventory", err)
+			}
+			evidence, err := client.VerifiedGuestDisks(t.Context(), inventory[0], "Alice", "gw")
+			if failure != "" {
+				if err == nil {
+					t.Fatal("unverified home retained")
+				}
+				return
+			}
+			if err != nil || evidence.BootImageID != "99" || evidence.Home["id"] != "11" || evidence.Home["source"] != base+"home" {
+				t.Fatal("invalid guest evidence", err)
+			}
+		})
 	}
 }
