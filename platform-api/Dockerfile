@@ -5,6 +5,9 @@ FROM golang:1.27.4-alpine@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2
 ARG TARGETOS
 ARG TARGETARCH
 WORKDIR /go-src
+COPY core/go/go.mod core/go/go.sum ./core/go/
+COPY platform-api/go/go.mod platform-api/go/go.sum ./platform-api/go/
+RUN cd platform-api/go && go mod download
 COPY core/go/ ./core/go/
 COPY platform-api/go/ ./platform-api/go/
 WORKDIR /go-src/platform-api/go
@@ -37,21 +40,11 @@ COPY shared/types/ ./shared/types/
 COPY shared/server/ ./shared/server/
 COPY core/tsconfig.json ./core/
 COPY core/src/ ./core/src/
-COPY core-testing/tsconfig.json ./core-testing/
-COPY core-testing/src/ ./core-testing/src/
-COPY platform-api/tsconfig.json ./platform-api/
-COPY platform-api/src/ ./platform-api/src/
-
 RUN pnpm --filter @octogee/shared build \
-    && pnpm --filter @octogee/core build \
-    && pnpm --filter @octogee/core-testing build \
-    && pnpm --filter @octogee/platform-api build
+    && pnpm --filter @octogee/core build
 
-FROM node:26.13.0-slim@sha256:5adad64f9a1fca2d51972caa65983634c8a774eb300d72b20f7f2a0f60368072
-ARG OS_PACKAGE_REFRESH=2026-12-07
-RUN test -n "$OS_PACKAGE_REFRESH" && apt-get update && apt-get upgrade -y \
-    && apt-get install -y --no-install-recommends git ca-certificates \
-    && rm -rf /var/lib/apt/lists/* /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/pnpm /usr/local/bin/pnpm /usr/local/bin/pnpx
+FROM node:26.13.0-slim@sha256:5adad64f9a1fca2d51972caa65983634c8a774eb300d72b20f7f2a0f60368072 AS adapter-libs
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/pnpm /usr/local/bin/pnpm /usr/local/bin/pnpx
 COPY --from=platform-npm /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
 COPY --from=platform-npm /usr/local/lib/node_modules/pnpm /usr/local/lib/node_modules/pnpm
 RUN ln -sfn ../lib/node_modules/pnpm/pnpm /usr/local/bin/pnpm \
@@ -67,9 +60,7 @@ RUN pnpm install --frozen-lockfile --prod --ignore-scripts --filter @octogee/pla
 
 COPY --from=builder /workspace/shared/dist ./shared/dist
 COPY --from=builder /workspace/core/dist ./core/dist
-COPY --from=builder /workspace/platform-api/dist ./platform-api/dist
 COPY --from=builder /tmp/better_sqlite3.node /tmp/better_sqlite3.node
-COPY --from=go-builder /out/octogee-api /usr/local/bin/octogee-api
 
 WORKDIR /workspace/platform-api
 RUN --network=none set -eu; \
@@ -78,6 +69,19 @@ RUN --network=none set -eu; \
     && cp /tmp/better_sqlite3.node "$SQLITE_DIR/build/Release/better_sqlite3.node" \
     && rm /tmp/better_sqlite3.node \
     && node -e "const { createRequire } = require('node:module'); const apiReq = createRequire('/workspace/platform-api/package.json'); const obsReq = createRequire(apiReq.resolve('obsidian-headless/package.json')); const Database = obsReq('better-sqlite3'); const db = new Database(':memory:'); db.close()"
+
+FROM node:26.13.0-slim@sha256:5adad64f9a1fca2d51972caa65983634c8a774eb300d72b20f7f2a0f60368072
+ARG OS_PACKAGE_REFRESH=2026-12-07
+RUN test -n "$OS_PACKAGE_REFRESH" && apt-get update && apt-get upgrade -y \
+    && apt-get install -y --no-install-recommends git ca-certificates \
+    && rm -rf /var/lib/apt/lists/* /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/pnpm /usr/local/bin/pnpm /usr/local/bin/pnpx /usr/local/bin/npm /usr/local/bin/npx
+
+COPY --from=adapter-libs /workspace/ /workspace/
+COPY --from=go-builder /out/octogee-api /usr/local/bin/octogee-api
+WORKDIR /workspace/platform-api
+COPY platform-api/src/project-home/ ./project-home/
+RUN --network=none node --input-type=module -e 'import {getConnector} from "@octogee/core/connectors"; if(!getConnector("github")) process.exit(1)' \
+    && test -r node_modules/obsidian-headless/cli.js && test -r project-home/index.html
 
 ARG BUILD_SHA=unknown
 ENV BUILD_SHA=${BUILD_SHA}
