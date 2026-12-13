@@ -29,6 +29,9 @@ spec:
   template:
     metadata:
       labels:
+        {{- if $computer.enabled }}
+        octogee.ai/vm-route-consumer: "true"
+        {{- end }}
         app: mattermost-callback-router
     spec:
       {{- with (.Values.global).nodeSelector }}

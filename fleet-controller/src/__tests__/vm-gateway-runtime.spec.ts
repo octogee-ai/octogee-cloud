@@ -102,7 +102,7 @@ function harness(
   vmOverrides: Partial<VmClientMocks> = {},
   bridge = "172.20.7.7",
   desiredStatus: Record<string, string | null> = {},
-  extra: { beforeWrite?: (path: string, data: Record<string, unknown>) => void; disposableParking?: boolean; clock?: { now: number }; onWait?: (ms: number, waits: number) => void | Promise<void>; homeCheckpointTimeoutMs?: number; applyFails?: boolean; onApply?: (routes: Record<string, string>) => Promise<void>; vmSpec?: GatewayVmSpec } = {},
+  extra: { beforeWrite?: (path: string, data: Record<string, unknown>) => void; disposableParking?: boolean; clock?: { now: number }; onWait?: (ms: number, waits: number) => void | Promise<void>; homeCheckpointTimeoutMs?: number; applyFails?: boolean; onApply?: (routes: Record<string, string>) => Promise<string | void>; onAnnotate?: VmGatewayRuntimeDeps["runKubectl"]; vmSpec?: GatewayVmSpec } = {},
 ) {
   docs["users/UidA"] ??= { provisioning: { openclaw: { gatewayId: "b-x" } } };
   const { store, writes, deletes } = recordingStore(docs, extra.beforeWrite);
@@ -169,7 +169,11 @@ function harness(
         return { stdout: JSON.stringify({ data }), stderr: "", code: 0 };
       }
       if (args[0] === "apply" && extra.applyFails) return { stdout: "", stderr: "configmaps is forbidden", code: 1 };
-      if (args[0] === "apply") await extra.onApply?.(JSON.parse(JSON.parse(opts!.stdin!).data["routes.json"]));
+      if (args[0] === "apply") {
+        const version = await extra.onApply?.(JSON.parse(JSON.parse(opts!.stdin!).data["routes.json"]));
+        return { stdout: version ?? "", stderr: "", code: 0 };
+      }
+      if (args[0] === "annotate" && extra.onAnnotate) return extra.onAnnotate(args, opts);
       return { stdout: "", stderr: "", code: 0 };
     },
     vm, vmSpec: extra.vmSpec ?? spec, computeProjectId: "octogee", bridgeServiceName: "octogee-vm-bridge",
@@ -427,6 +431,49 @@ describe("createVmGatewayRuntime.upsertInstance", () => {
     }
     expect(applied[0]).toEqual({ "b-x": "172.20.0.9" });
     expect(applied.at(-1)).toEqual({ "b-x": "172.20.0.9", "b-y": "172.20.0.10" });
+  });
+
+  it("refreshes only labeled route consumers once per applied version even across queued publications", async () => {
+    const versions = [" 941\n", "941", "942"];
+    const annotate = vi.fn<VmGatewayRuntimeDeps["runKubectl"]>(async () => ({ stdout: "", stderr: "", code: 0 }));
+    const h = harness({ "glmGateways/b-x": { docKind: "runtime", gatewayId: "b-x", runtime: "gce-vm", vm: { ...recorded } } },
+      {}, "172.20.7.7", {}, { onApply: async () => versions.shift(), onAnnotate: annotate });
+
+    await Promise.all([h.runtime.upsertInstance(upsertOpts), h.runtime.upsertInstance(upsertOpts)]);
+    await h.runtime.upsertInstance(upsertOpts);
+
+    const commands = h.kubectlCalls.map(call => call.args).filter(args => ["apply", "annotate"].includes(args[0]));
+    expect(commands.map(args => args[0])).toEqual(["apply", "annotate", "apply", "apply", "annotate"]);
+    expect(commands[0]).toContain("jsonpath={.metadata.resourceVersion}");
+    expect(annotate.mock.calls).toEqual(["941", "942"].map(version => [[
+      "annotate", "pods", "-n", "octogee-test", "-l", "octogee.ai/vm-route-consumer=true",
+      "octogee.ai/vm-routes-version=" + version, "--overwrite", "--request-timeout=3s",
+    ], { timeoutMs: 5_000 }]));
+  });
+
+  it("keeps routes published and retries the same version after a failed or timed-out consumer refresh", async () => {
+    const annotate = vi.fn<VmGatewayRuntimeDeps["runKubectl"]>()
+      .mockResolvedValueOnce({ stdout: "", stderr: "pods is forbidden", code: 1 })
+      .mockRejectedValueOnce(new Error("kubectl request timed out"))
+      .mockResolvedValue({ stdout: "", stderr: "No resources found", code: 0 });
+    const h = harness({ "glmGateways/b-x": { docKind: "runtime", gatewayId: "b-x", runtime: "gce-vm", vm: { ...recorded } } },
+      {}, "172.20.7.7", {}, { onApply: async () => "731", onAnnotate: annotate });
+
+    for (let i = 0; i < 4; i++) await h.runtime.upsertInstance(upsertOpts);
+
+    expect(h.routesPublished()).toHaveLength(4);
+    expect(h.docs["glmGateways/b-x"].vmInstance).toMatchObject({ gatewayId: "b-x" });
+    expect(annotate).toHaveBeenCalledTimes(3);
+    expect(h.log).toHaveBeenCalledWith(expect.stringContaining("pods is forbidden"));
+    expect(h.log).toHaveBeenCalledWith(expect.stringContaining("kubectl request timed out"));
+  });
+
+  it("skips the refresh when apply returns no resource version", async () => {
+    const h = harness({ "glmGateways/b-x": { docKind: "runtime", gatewayId: "b-x", runtime: "gce-vm", vm: { ...recorded } } },
+      {}, "172.20.7.7", {}, { onApply: async () => "  \n" });
+    await h.runtime.upsertInstance(upsertOpts);
+    expect(h.routesPublished()).toHaveLength(1);
+    expect(h.kubectlCalls.some(({ args }) => args[0] === "annotate")).toBe(false);
   });
 
   it("reports a route publication failure while allowing the next queued publication to succeed", async () => {

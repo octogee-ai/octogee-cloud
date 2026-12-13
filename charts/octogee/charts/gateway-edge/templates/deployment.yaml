@@ -30,6 +30,9 @@ spec:
   template:
     metadata:
       labels:
+        {{- if ((.Values.global).computer | default dict).enabled }}
+        octogee.ai/vm-route-consumer: "true"
+        {{- end }}
         {{- include "gateway-edge.labels" . | nindent 8 }}
         app: {{ $router.serviceName | default "gateway-router" }}
     spec:
