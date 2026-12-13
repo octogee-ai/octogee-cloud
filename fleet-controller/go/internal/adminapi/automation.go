@@ -134,6 +134,9 @@ func (deps *ServerDeps) ReconcileActivation(ctx context.Context, u *platformstat
 		_, err = q.apply(ctx, deps, false)
 		return err
 	}
+	if status == "active" || status == "returning" {
+		return deps.reconcileReturn(ctx, u, leaseCommand{uid: u.UID, controller: true, id: id, generation: int(gen), target: target, from: status})
+	}
 	if target == "" || status != "provisioning" && status != "activating" {
 		return nil
 	}
@@ -181,5 +184,97 @@ func (deps *ServerDeps) ReconcileActivation(ctx context.Context, u *platformstat
 		return nil
 	}
 	_, err = cmd.apply(ctx, deps, false)
+	return err
+}
+
+func (deps *ServerDeps) reconcileReturn(ctx context.Context, u *platformstate.PlatformUserRecord, cmd leaseCommand) error {
+	db := deps.Store
+	root, err := db.Gateways.GetRoot(ctx, cmd.target)
+	if err != nil {
+		return err
+	}
+	if root == nil || root.GatewayClass != "isolated" || root.Allocation == nil || root.Allocation.ClaimedByUID != u.UID || root.Allocation.Generation != cmd.generation || root.Allocation.LeaseID != cmd.id || ptrStringValue(root.OwnerUID) != u.UID || ptrStringValue(root.BuilderSlug) != *u.Slug || root.RuntimeRestartFence != nil || root.RetirementClaim != nil {
+		return leaseConflict("isolated return owner changed")
+	}
+	rt, err := db.FleetRegistry.Get(ctx, cmd.target)
+	if err != nil {
+		return err
+	}
+	if rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || rt.VMInstance["ownerUid"] != u.UID || rt.VMInstance["builderSlug"] != *u.Slug || rt.VMStopOnPark != nil || rt.VMBootRecovery != nil {
+		return leaseConflict("native return requires a verified VM")
+	}
+	cmd.operation = cmd.canonical("return")
+	if cmd.from == "active" {
+		if u.ActivationLease["returnRequestedAt"] == nil || u.Gateway.GatewayID != cmd.target || rt.VM["status"] != "RUNNING" {
+			return nil
+		}
+		cmd.to = "returning"
+		_, err = cmd.apply(ctx, deps, false)
+		return err
+	}
+	if u.ActivationLease["returnOperationId"] != cmd.operation {
+		return leaseConflict("native return operation changed")
+	}
+	op, err := db.Journal.GetOperation(ctx, cmd.operation)
+	if err != nil {
+		return err
+	}
+	if op != nil {
+		if op.Kind != "migrate-user" || op.Input["uid"] != u.UID || op.Input["source"] != leaseSource || op.Input["fromGatewayId"] != cmd.target {
+			return leaseConflict("native return ownership changed")
+		}
+		if op.Status == "pending" || op.Status == "running" {
+			return nil
+		}
+		park, _ := op.Output["nativeSourcePark"].(map[string]any)
+		if op.Status != "succeeded" || op.CutoverCommittedAt == nil || op.Input["toGatewayId"] != u.Gateway.GatewayID || park["parked"] != "suspended" || root.DesiredStatus != "paused" || rt.VM["status"] != "SUSPENDED" {
+			return leaseConflict("native return not parked")
+		}
+		cmd.to = "parked"
+		cmd.parked = true
+		_, err = cmd.apply(ctx, deps, false)
+		return err
+	}
+	if u.Gateway.GatewayID != cmd.target || root.DesiredStatus != "running" || rt.VM["status"] != "RUNNING" {
+		return leaseConflict("native source no longer serving")
+	}
+	roots, err := db.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{GatewayClass: "shared"})
+	if err != nil {
+		return err
+	}
+	now := deps.Now().UnixMilli()
+	preferred := asString(u.ActivationLease["sourceGatewayId"])
+	var best string
+	var count int
+	for i := range roots {
+		r := &roots[i]
+		if r.DesiredStatus != "running" || effectiveShard(r.AgentStoreShardID) != effectiveShard(u.AgentStoreShardID) {
+			continue
+		}
+		shared, err := db.FleetRegistry.Get(ctx, r.GatewayID)
+		if err != nil {
+			return err
+		}
+		if !ReadyForPlacement(r, shared, now) {
+			continue
+		}
+		rows, err := db.Gateways.ListAssignments(ctx, r.GatewayID, 0)
+		if err != nil {
+			return err
+		}
+		candidate := placementRequest{uid: u.UID, slug: *u.Slug, id: r.GatewayID, expected: int64(len(rows))}
+		if err := candidate.checkLoad(ctx, db, r, now); err != nil {
+			continue
+		}
+		if best == "" || r.GatewayID == preferred || best != preferred && len(rows) < count {
+			best = r.GatewayID
+			count = len(rows)
+		}
+	}
+	if best == "" {
+		return leaseConflict("no Shared target ready for return")
+	}
+	m := PlacementMove{UID: u.UID, Slug: *u.Slug, Source: leaseSource, ID: cmd.operation, From: cmd.target, To: best, Expected: int64(count)}
+	_, err = m.Enqueue(ctx, db, now, false, false)
 	return err
 }

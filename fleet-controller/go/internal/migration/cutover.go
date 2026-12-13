@@ -35,11 +35,11 @@ func PlanSharedCutover(in HandoffRequest, s CutoverState, now int64) (platformst
 	if a.State != "quiescing" || a.UID != in.UID || a.Slug != in.Slug || a.Epoch != in.Epoch || a.GatewayID != in.From || a.UpdatedByOperationID == nil || *a.UpdatedByOperationID != in.OperationID || s.TargetAssignment != nil {
 		return empty, nil, errors.New("assignment custody changed")
 	}
-	if u.UID != in.UID || u.Slug == nil || *u.Slug != in.Slug || u.Gateway == nil || u.Gateway.GatewayID != in.From || u.OpenClaw.Status != "complete" || u.Fences.SourceTransferFence != nil || u.Fences.RestoreFence != nil || u.Fences.Migration["operationId"] != op.ID || u.Fences.Migration["state"] != "moving" || !validMoveOwner(in, s.Target, u, op) {
+	if u.UID != in.UID || u.Slug == nil || *u.Slug != in.Slug || u.Gateway == nil || u.Gateway.GatewayID != in.From || u.OpenClaw.Status != "complete" || u.Fences.SourceTransferFence != nil || u.Fences.RestoreFence != nil || u.Fences.Migration["operationId"] != op.ID || u.Fences.Migration["state"] != "moving" || !validMoveOwner(in, s.Source, s.Target, u, op) {
 		return empty, nil, errors.New("user migration ownership changed")
 	}
 	tr := s.Transfer
-	if tr.UID != in.UID || tr.MigrationID != in.MigrationID || tr.SourceGatewayID != in.From || tr.TargetGatewayID != in.To || tr.Slug != in.Slug || tr.RestoredTo != "" || tr.SnapshotAt < 1 || tr.Records == nil || tr.Skipped == nil || len(tr.Skipped) != 0 || tr.NativeExport != nil {
+	if tr.UID != in.UID || tr.MigrationID != in.MigrationID || tr.SourceGatewayID != in.From || tr.TargetGatewayID != in.To || tr.Slug != in.Slug || tr.RestoredTo != "" || tr.SnapshotAt < 1 || tr.Records == nil || tr.Skipped == nil || len(tr.Skipped) != 0 || (tr.NativeExport != nil) != (in.ReturnLease != "") || in.ReturnLease != "" && tr.NativeExport["operationId"] != op.SchedulerHandoff["migrationId"] {
 		return empty, nil, errors.New("durable scheduler snapshot required")
 	}
 	anchors := map[string]SourceAnchor{}
@@ -128,6 +128,9 @@ func commitSharedCutover(ctx context.Context, db *platformstate.Store, in Handof
 			return errors.New("migration checkpoint changed")
 		}
 		for _, mode := range []string{"keys", "pre", "final"} {
+			if in.ReturnLease != "" && mode == "pre" {
+				continue
+			}
 			task, err := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, mode))
 			if err != nil {
 				return err
@@ -146,6 +149,14 @@ func commitSharedCutover(ctx context.Context, db *platformstate.Store, in Handof
 		next, rebound, err := PlanSharedCutover(in, state, now)
 		if err != nil {
 			return err
+		}
+		if in.ReturnLease != "" {
+			if err := checkTargetCapacity(ctx, tx, in); err != nil {
+				return err
+			}
+			if err := requestCheckpoint(ctx, tx, in, now); err != nil {
+				return err
+			}
 		}
 		mirror := map[string]any{"gatewayId": in.To, "gatewayAssignedAt": now, "gatewayProfile": "standard", "controlUiEnabled": false}
 		if in.BuilderLease != "" {

@@ -142,7 +142,10 @@ func selectOperations(ops []platformstate.OperationRecord, now int64) []platform
 				continue
 			}
 		case "migrate-user":
-			if !strings.HasPrefix(textField(op.Input, "fromGatewayId"), "shared-") || !strings.HasPrefix(textField(op.Input, "toGatewayId"), "shared-") && op.Input["source"] != "operator-isolated-gateway" && op.Input["source"] != "builder-activation-lease" || op.Status == "running" && op.Output["sharedMoveVersion"] != "1" {
+			sharedSource := strings.HasPrefix(textField(op.Input, "fromGatewayId"), "shared-")
+			sharedTarget := strings.HasPrefix(textField(op.Input, "toGatewayId"), "shared-")
+			activation := op.Input["source"] == "builder-activation-lease" || op.Input["source"] == "operator-isolated-gateway"
+			if (!sharedSource || !sharedTarget) && !activation || op.Status == "running" && op.Output["sharedMoveVersion"] != "1" {
 				continue
 			}
 		case "gateway-vm":

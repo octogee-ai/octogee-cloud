@@ -14,6 +14,7 @@ import (
 )
 
 type SharedMove struct {
+	Park           func(context.Context, MoveState, func(context.Context) error) error
 	Worker         TransferWorker
 	Source, Target surge.SurgePod
 	CheckPair      func(context.Context, MoveState) error
@@ -44,6 +45,9 @@ func (m *moveSession) identity() string {
 func (m *moveSession) handoff() map[string]any {
 	in := m.Request
 	h := map[string]any{"migrationId": fmt.Sprintf("%s:scheduler:1:claim:%d", in.MigrationID, in.ClaimStartedAt), "uid": in.UID, "slug": in.Slug, "fromGatewayId": in.From, "toGatewayId": in.To, "scheduleTransfer": true}
+	if in.ReturnLease != "" {
+		delete(h, "scheduleTransfer")
+	}
 	if in.BuilderLease != "" {
 		if ack := m.Operation.SchedulerHandoff["builderAcknowledgment"]; ack != nil {
 			h["builderAcknowledgment"] = ack
@@ -91,6 +95,10 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 			fields["firstStartedAt"] = now
 			fields["status"] = "running"
 			fields["output"] = map[string]any{"sharedMoveVersion": "1", "identity": m.identity()}
+			if in.ReturnLease != "" {
+				fields["output"].(map[string]any)["returnInstance"] = in.ReturnInstance
+				fields["output"].(map[string]any)["sourceEndpoint"] = m.SharedMove.Source
+			}
 			if in.BuilderLease != "" {
 				fields["output"].(map[string]any)["targetPodUid"] = m.SharedMove.Target.UID
 			}
@@ -133,6 +141,11 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 		if next == finalStep {
 			m.phase = next
 			fields["schedulerHandoff"] = m.handoff()
+		}
+		if in.ReturnLease != "" {
+			if err := m.nativeTransition(ctx, tx, next, fields, now); err != nil {
+				return err
+			}
 		}
 		if next == cleanupStep || next == "" && m.phase == revertStep && m.Transfer != nil {
 			at := in.To
@@ -180,6 +193,9 @@ func (m *moveSession) do(ctx context.Context) error {
 	dst := surge.MoveEndpoint{Pod: m.SharedMove.Target, GatewayID: in.To, MigrationID: in.MigrationID, Slug: in.Slug}
 	if err := m.check(ctx); err != nil {
 		return err
+	}
+	if in.ReturnLease != "" {
+		return m.native(ctx, src, dst)
 	}
 	var err error
 	next := ""
@@ -328,6 +344,9 @@ func (sm SharedMove) Run(ctx context.Context, op platformstate.OperationRecord) 
 			}
 		}
 		if err := m.do(ctx); err != nil {
+			if errors.Is(err, errAwaitingCheckpoint) {
+				return nil
+			}
 			return err
 		}
 		current, err := sm.Worker.DB.Journal.GetOperation(ctx, op.ID)

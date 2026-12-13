@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
@@ -88,7 +89,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 		client := &surge.SurgeRuntimeClient{PrivateKey: priv, Transport: registryTransport(func(req *http.Request) (*http.Response, error) {
 			var body map[string]any
 			check(json.NewDecoder(req.Body).Decode(&body))
-			if body["migrationId"] != "mig-"+id || body["slug"] != slug {
+			if body["migrationId"] != "mig-"+id && !strings.HasPrefix(textField(body, "migrationId"), "mig-"+id+":scheduler:") || body["slug"] != slug {
 				t.Fatal("wrong request scope")
 			}
 			action := strings.Split(req.URL.Path, "/")[1]
@@ -119,6 +120,31 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 				}
 			case "abort-rsync-import":
 				rsp["imported"] = false
+			case "source-activation-ready":
+				rsp["exportable"] = true
+			case "scheduler":
+				action = textField(body, "phase")
+				rsp["operationId"], rsp["phase"], rsp["drained"], rsp["agentIds"] = body["migrationId"], action, true, []string{agent}
+				switch action {
+				case "stage-requester":
+					rsp["stageRequesterProfileId"] = "fixture"
+					rsp["agentIds"] = []string{}
+				case "export":
+					if body["retainNonportable"] != true || body["targetRequesterProfileId"] != "fixture" {
+						t.Fatal("requester scope lost")
+					}
+					rsp["snapshot"] = map[string]any{"version": 1, "operationId": body["migrationId"], "agentIds": []string{agent}, "jobs": []any{}, "scratch": []any{}, "retainedJobIds": []string{"retained"}}
+				case "stage":
+					if nestedMap(body, "snapshot")["retainedJobIds"] == nil {
+						t.Fatal("dropped nonportable scope")
+					}
+				case "retire", "activate":
+					if load().CutoverCommittedAt == nil {
+						t.Fatal("scheduler released before commit")
+					}
+				default:
+					t.Fatal(action)
+				}
 			case "verify":
 				rsp["ready"] = true
 			case "unmount":
@@ -263,6 +289,64 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 		if which != "wrong-job" && (tr == nil || tr.RestoredTo != owner) {
 			t.Fatal("missing recovery receipt")
 		}
+		if which == "builder" {
+			builder = false
+			from, to = to, "shared-b"
+			id = "builder-return-" + from + "-g1"
+			sends = map[string]int{}
+			vm := map[string]any{"instanceId": "98765", "zone": "zone", "instanceName": "fixture", "internalIp": "10.0.0.2", "status": "RUNNING"}
+			check(db.FleetRegistry.Create(ctx, map[string]any{"gatewayId": from, "release": 1, "lastError": map[string]any{}, "runtime": "gce-vm", "createdAt": 1, "lifecycle": "serving", "helm": map[string]any{}, "heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": time.Now().UnixMilli()}, "vm": vm, "vmInstance": map[string]any{"ownerUid": uid, "builderSlug": slug, "replicas": 1}}))
+			next := u.ActivationLease
+			next["returnRequestedAt"] = time.Now().UnixMilli()
+			check(db.Users.SetActivationLease(ctx, uid, next, platformstate.ActivationLeaseFence{Statuses: []string{"active"}}))
+			reconcile()
+			reconcile()
+			sm.Source, sm.Target = sm.Target, sm.Source
+			sm.Source.UID = "octogee-gateway-" + from + "-vm-98765"
+			sm.Source.Name = sm.Source.UID
+			disk := map[string]any{"id": "88", "source": "projects/project/zones/zone/disks/home"}
+			check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeDisk": disk}}, nil))
+			guest := &warmVM{testVM: testVM{state: compute.VmDescription{ID: "98765", Name: "fixture", Zone: "zone", Status: "RUNNING", InternalIP: "10.0.0.2", Metadata: map[string]string{"gateway-id": from, "octogee-owner-uid": uid}}}, disks: compute.GuestDisks{Home: disk, BootImageID: "21", BootDiskID: "22"}}
+			d := deploymentReconciler{store: db, vm: guest}
+			parked := false
+			sm.Park = func(ctx context.Context, s migration.MoveState, check func(context.Context) error) error {
+				if s.Operation.CutoverCommittedAt == nil || sends["retire"] != 1 || sends["unmount-"+from] != 1 || sends["activate"] != 0 {
+					t.Fatal("misordered parking", sends)
+				}
+				if err := d.parkReturnedVM(ctx, s, check); err != nil {
+					return err
+				}
+				parked = guest.state.Status == "SUSPENDED"
+				return nil
+			}
+			check(sm.Run(ctx, load()))
+			op := load()
+			rt, err := db.FleetRegistry.Get(ctx, from)
+			check(err)
+			at := number(rt.VMHome["checkpointRequestedAt"])
+			if op.Status != "running" || op.CutoverCommittedAt == nil || at <= 0 || rt.VMHome["returnOperationId"] != id || parked || sends["verify"] != 0 {
+				t.Fatal("checkpoint not held", op.Status, sends, rt.VMHome)
+			}
+			for _, instance := range []string{"124", "98765"} {
+				rt.VMHome["checkpointAcknowledgedAt"] = at
+				rt.VMHome["lastCheckpoint"] = map[string]any{"completedAt": at, "instanceId": instance}
+				check(db.FleetRegistry.Patch(ctx, from, map[string]any{"vmHome": rt.VMHome}, nil))
+				check(sm.Run(ctx, load()))
+				if parked != (instance == "98765") {
+					t.Fatal("checkpoint accepted wrong instance")
+				}
+			}
+
+			reconcile()
+			u, err = db.Users.Get(ctx, uid)
+			check(err)
+			rt, err = db.FleetRegistry.Get(ctx, from)
+			check(err)
+			if load().Status != "succeeded" || u.Gateway.GatewayID != to || u.ActivationLease["status"] != "parked" || rt.VMHome["checkpointRequestedAt"] != nil || rt.VM["status"] != "SUSPENDED" || sends["activate"] != 1 || sends["verify"] != 1 || sends["finish-rsync-import-final"] != 1 {
+				t.Fatal("native return incomplete", load().Status, sends, u.ActivationLease, rt.VMHome)
+			}
+		}
+
 	}
 }
 

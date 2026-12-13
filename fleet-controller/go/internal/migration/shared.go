@@ -265,6 +265,8 @@ func (b SharedBuild) verified() bool {
 }
 
 type HandoffRequest struct {
+	ReturnLease                                   string `json:"returnLease,omitempty"`
+	ReturnInstance                                string `json:"returnInstance,omitempty"`
 	BuilderLease                                  string `json:"builderLease,omitempty"`
 	ClaimStartedAt                                int64
 	FromRelease, ToRelease                        int

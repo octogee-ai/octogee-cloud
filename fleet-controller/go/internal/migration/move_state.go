@@ -82,7 +82,22 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 	if state.Target.GatewayClass == "isolated" {
 		req.BuilderLease = state.Target.Allocation.LeaseID
 	}
-	if state.Source.DesiredStatus != "draining" && state.Source.DesiredStatus != "running" || state.Target.DesiredStatus != "running" {
+	if state.Source.GatewayClass == "isolated" {
+		req.ReturnLease = state.Source.Allocation.LeaseID
+		rt, e := tx.FleetRegistry.Get(ctx, req.From)
+		if e != nil {
+			return state, e
+		}
+		if rt == nil || rt.Runtime == nil || *rt.Runtime != "gce-vm" || rt.VMInstance["ownerUid"] != req.UID || rt.VMInstance["builderSlug"] != req.Slug || rt.VMBootRecovery != nil || rt.VMStopOnPark != nil {
+			return state, errScope
+		}
+		req.ReturnInstance, _ = rt.VM["instanceId"].(string)
+		if req.ReturnInstance == "" || op.Status == "running" && op.Output["returnInstance"] != req.ReturnInstance {
+			return state, errScope
+		}
+	}
+	parked := req.ReturnLease != "" && op.CutoverCommittedAt != nil && state.Source.DesiredStatus == "paused" && state.Source.UpdatedBy == op.ID
+	if !parked && state.Source.DesiredStatus != "draining" && state.Source.DesiredStatus != "running" || state.Target.DesiredStatus != "running" {
 		return state, errScope
 	}
 	if op.CutoverCommittedAt == nil {
@@ -118,7 +133,7 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 		user.Fences.Migration = nil
 		a.State = "serving"
 	}
-	if !validMoveOwner(req, state.Target, *user, *op) {
+	if !validMoveOwner(req, state.Source, state.Target, *user, *op) {
 		return state, errScope
 	}
 	projects, err := tx.Workspaces.ListProjects(ctx, req.Slug)
@@ -144,7 +159,7 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 		return state, err
 	}
 	if tr != nil {
-		if op.Status == "pending" || tr.UID != req.UID || tr.SourceGatewayID != req.From || tr.TargetGatewayID != req.To || tr.Slug != req.Slug || tr.MigrationID != req.MigrationID || tr.SnapshotAt < req.ClaimStartedAt || tr.Skipped == nil || len(tr.Skipped) != 0 || tr.NativeExport != nil || tr.RestoredTo != "" && tr.RestoredTo != owner.GatewayID {
+		if op.Status == "pending" || tr.UID != req.UID || tr.SourceGatewayID != req.From || tr.TargetGatewayID != req.To || tr.Slug != req.Slug || tr.MigrationID != req.MigrationID || tr.SnapshotAt < req.ClaimStartedAt || tr.Skipped == nil || len(tr.Skipped) != 0 || (tr.NativeExport != nil) != (req.ReturnLease != "") || req.ReturnLease != "" && tr.NativeExport["operationId"] != op.SchedulerHandoff["migrationId"] || tr.RestoredTo != "" && tr.RestoredTo != owner.GatewayID {
 			return state, errScope
 		}
 		if _, err := JobIDs(req, tr.Records); err != nil {
@@ -213,12 +228,19 @@ func moveGateway(r platformstate.GatewayRoot, in HandoffRequest) bool {
 		return r.OwnerUID == nil && r.BuilderSlug == nil && r.Allocation == nil
 	case "isolated":
 		a := r.Allocation
-		return r.GatewayID == in.To && r.OwnerUID != nil && *r.OwnerUID == in.UID && r.BuilderSlug != nil && *r.BuilderSlug == in.Slug && a != nil && a.Kind == "disposable-builder" && a.Generation > 0 && a.ClaimedByUID == in.UID && a.LeaseID != "" && a.EphemeralHomeGiB == nil
+		return (r.GatewayID == in.To || r.GatewayID == in.From) && r.OwnerUID != nil && *r.OwnerUID == in.UID && r.BuilderSlug != nil && *r.BuilderSlug == in.Slug && a != nil && a.Kind == "disposable-builder" && a.Generation > 0 && a.ClaimedByUID == in.UID && a.LeaseID != "" && a.EphemeralHomeGiB == nil
 	}
 	return false
 }
-func validMoveOwner(in HandoffRequest, target platformstate.GatewayRoot, u platformstate.PlatformUserRecord, op platformstate.OperationRecord) bool {
+func validMoveOwner(in HandoffRequest, source, target platformstate.GatewayRoot, u platformstate.PlatformUserRecord, op platformstate.OperationRecord) bool {
 	l := u.ActivationLease
+	if in.ReturnLease != "" {
+		a := source.Allocation
+		return in.BuilderLease == "" && target.GatewayClass == "shared" && source.GatewayClass == "isolated" && a != nil && a.LeaseID == in.ReturnLease && op.ID == fmt.Sprintf("builder-return-%s-g%d", in.From, a.Generation) && u.Admitted && u.OpenClaw.ManagedBy != "operator" && u.Fences.PendingNativeSchedulerRetirement == nil && op.Input["source"] == "builder-activation-lease" && l["status"] == "returning" && l["generation"] == float64(a.Generation) && l["targetGatewayId"] == in.From && l["returnOperationId"] == op.ID && l["leaseId"] == in.ReturnLease
+	}
+	if source.GatewayClass != "shared" {
+		return false
+	}
 	if in.BuilderLease == "" {
 		return target.GatewayClass == "shared" && sharedLeaseAvailable(l)
 	}

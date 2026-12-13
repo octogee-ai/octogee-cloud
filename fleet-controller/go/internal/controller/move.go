@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
@@ -115,7 +116,20 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 		return err
 	}
 	from, to := initial.Request.From, initial.Request.To
-	src, err := d.movePod(ctx, from)
+	returning := initial.Request.ReturnLease != ""
+	var src surge.SurgePod
+	if returning {
+		if op.CutoverCommittedAt != nil {
+			raw, _ := json.Marshal(op.Output["sourceEndpoint"])
+			if json.Unmarshal(raw, &src) != nil || src.UID != "octogee-gateway-"+from+"-vm-"+initial.Request.ReturnInstance {
+				return errors.New("committed guest identity unavailable")
+			}
+		} else {
+			src, err = d.isolatedMovePod(ctx, initial.Source, true)
+		}
+	} else {
+		src, err = d.movePod(ctx, from)
+	}
 	if err != nil {
 		return err
 	}
@@ -142,7 +156,18 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 			root platformstate.GatewayRoot
 			pod  surge.SurgePod
 		}{{s.Source, src}, {s.Target, dst}} {
-			if pair.root.GatewayClass == "isolated" {
+			if returning && pair.root.GatewayID == from && s.Operation.CutoverCommittedAt != nil {
+				rt, err := d.store.FleetRegistry.Get(ctx, from)
+				if err != nil {
+					return err
+				}
+				if rt == nil || rt.VM["instanceId"] != s.Request.ReturnInstance || rt.VM["internalIp"] != src.PodIP || rt.VMInstance["ownerUid"] != s.Request.UID || rt.VMInstance["builderSlug"] != s.Request.Slug {
+					return errors.New("committed guest changed")
+				}
+				if s.Source.DesiredStatus == "paused" && rt.VM["status"] != "SUSPENDED" {
+					return errors.New("native return writer still running")
+				}
+			} else if pair.root.GatewayClass == "isolated" {
 				active, e := d.isolatedMovePod(ctx, pair.root, lastVMRevision != s.Operation.Revision)
 				if e != nil {
 					return e
@@ -190,7 +215,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 			}
 
 		}
-		if building && !measured {
+		if (building || returning) && !measured {
 			shared, err := d.store.Gateways.GetRelease(ctx, from, s.Source.DesiredRelease)
 			if err != nil {
 				return err
@@ -221,7 +246,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 			return err
 		}
 	}
-	sm := migration.SharedMove{Worker: w, Source: src, Target: dst, CheckPair: check, Preflight: func(ctx context.Context, in migration.HandoffRequest, verify func(context.Context) error) error {
+	sm := migration.SharedMove{Worker: w, Park: d.parkReturnedVM, Source: src, Target: dst, CheckPair: check, Preflight: func(ctx context.Context, in migration.HandoffRequest, verify func(context.Context) error) error {
 		_, err := d.runStoreHandoff(ctx, in, verify, true)
 		return err
 	}}
@@ -331,4 +356,53 @@ func (d *deploymentReconciler) isolatedMovePod(ctx context.Context, root platfor
 	gateway, edge := adminapi.GuestImageRefs(rel.Payload)
 	image := isolatedReleaseImage(rel.Payload)
 	return surge.SurgePod{UID: name, Name: name, PodIP: ip, Ready: true, GatewayContainerRunning: true, Image: textField(image, "imageRepository") + ":" + textField(image, "imageTag"), ObservedGatewayImage: gateway, ObservedEdgeImage: edge, GatewayContainerID: name + "/gateway", EdgeContainerID: name + "/gateway-edge"}, nil
+}
+
+func (d *deploymentReconciler) parkReturnedVM(ctx context.Context, s migration.MoveState, check func(context.Context) error) error {
+	in := s.Request
+	refuse := errors.New("native return guest authority changed")
+	if in.ReturnLease == "" || in.ReturnInstance == "" || s.Operation.CutoverCommittedAt == nil || s.Source.DesiredStatus != "running" || s.Assignment.State != "serving" || s.Assignment.GatewayID != in.To || check == nil {
+		return refuse
+	}
+	rt, err := d.store.FleetRegistry.Get(ctx, in.From)
+	if err != nil {
+		return err
+	}
+	if rt == nil || rt.VM["instanceId"] != in.ReturnInstance || rt.VMHome["returnOperationId"] != nil || rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || number(rt.VMHome["checkpointAcknowledgedAt"]) != *s.Operation.CutoverCommittedAt || nestedMap(rt.VMHome, "lastCheckpoint")["instanceId"] != in.ReturnInstance || number(nestedMap(rt.VMHome, "lastCheckpoint")["completedAt"]) < *s.Operation.CutoverCommittedAt {
+		return refuse
+	}
+	vm, err := operateVM(ctx, d.vm, s.Source, *rt, "observe", nil)
+	if err != nil {
+		return err
+	}
+	if vm.Status != "SUSPENDED" && vm.Status != "RUNNING" {
+		return refuse
+	}
+	verifier, ok := d.vm.(diskVerifier)
+	if !ok || checkVMStorage(s.Source, &s.User) != nil {
+		return refuse
+	}
+	proof, err := verifier.VerifiedGuestDisks(ctx, *vm, in.UID, in.From)
+	if err != nil {
+		return err
+	}
+	if proof.Home["id"] == nil || proof.Home["id"] != s.User.Home.HomeDisk["id"] || proof.Home["source"] != s.User.Home.HomeDisk["source"] {
+		return refuse
+	}
+	if err := check(ctx); err != nil {
+		return err
+	}
+	if vm.Status == "RUNNING" {
+		if err := d.vm.Suspend(ctx, vm.Zone, vm.Name); err != nil {
+			return err
+		}
+	}
+	vm, err = operateVM(ctx, d.vm, s.Source, *rt, "observe", nil)
+	if err != nil {
+		return err
+	}
+	if vm.Status != "SUSPENDED" {
+		return errors.New("waiting for VM suspension")
+	}
+	return check(ctx)
 }
