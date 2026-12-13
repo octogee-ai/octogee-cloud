@@ -372,7 +372,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 	authEnsurer := &kube.AuthSecretEnsurer{Client: k8sClient}
 	helmRunner := helm.NewSubprocessRunner(helm.RunnerDeps{
-		AuthEnsurer: authEnsurer, SAEnsurer: &kube.ServiceAccountEnsurer{Client: k8sClient},
+		SAEnsurer: &kube.ServiceAccountEnsurer{Client: k8sClient},
 		K8sClient: k8sClient,
 		K8sCache:  informerCache,
 		Logger:    logger,
@@ -384,7 +384,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 	deployments.k8s = k8sClient
 	deployments.surge = &surge.SurgeRuntimeClient{PrivateKey: env["FLEET_CONTROLLER_PRIVATE_KEY"], Port: valueOr(env["FLEET_CONTROLLER_PORT"], "3003"), Now: nowFn}
-	deployments.beforeWrite = deployments.checkWrite
+	deployments.beforeWrite = deployments.prepareGateway
 	deployments.record = deployments.recordDeployment
 
 	rt := &Runtime{

@@ -60,6 +60,7 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 		check(d.recordDeployment(ctx, *root, opts, false))
 		check(d.recordDeployment(ctx, *root, opts, true))
 	}
+	t.Run("store-publication", func(t *testing.T) { verifyGatewayStorePublication(t, db, to) })
 	opID, err := db.Journal.EnqueueOperation(ctx, map[string]any{"kind": "add-gateway", "status": "pending", "createdBy": "fixture", "createdAt": 100, "gatewayId": to, "input": map[string]any{"gatewayId": to, "imageTag": "build"}, "steps": []any{}})
 	check(err)
 	check(d.operationTick(ctx))
