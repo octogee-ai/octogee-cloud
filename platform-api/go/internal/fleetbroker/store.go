@@ -67,13 +67,6 @@ type FleetBrokerStore interface {
 	ReadSizingProfile(ctx context.Context, sizingKey string) (map[string]any, error)
 }
 
-type AgentToolsRunner interface {
-	ChatSearch(ctx context.Context, uid, slug, query string) (map[string]any, error)
-	ChatHistory(ctx context.Context, uid, slug, channelID string, limit int) (map[string]any, error)
-	WebSearch(ctx context.Context, query string, count int) (map[string]any, error)
-	WebExtract(ctx context.Context, urls []string) (map[string]any, error)
-}
-
 type RuntimePolicy struct {
 	ResolvedPolicy     map[string]any `json:"resolvedPolicy"`
 	ContextTemplateKey string         `json:"contextTemplateKey"`
@@ -97,14 +90,14 @@ type FleetDeps struct {
 	GitHost              *hosts.GiteaGitHost
 	ChatHost             *hosts.MattermostChatHost
 	NpmCapabilities      NpmCacheCapabilityStore
-	AgentTools           AgentToolsRunner
-	Logger               *servicelogger.Logger
-	BrokerLimiter        *middleware.RateLimiter
-	Now                  func() time.Time
-	Namespace            string
-	ProvisioningFn       func(ctx context.Context, gatewayID, uid string, report map[string]any) error
-	UsageEventFn         func(ctx context.Context, ev map[string]any) error
-	OnUserProvisioned    func(ctx context.Context, user *platformstate.PlatformUserRecord, first bool) error
+
+	Logger            *servicelogger.Logger
+	BrokerLimiter     *middleware.RateLimiter
+	Now               func() time.Time
+	Namespace         string
+	ProvisioningFn    func(ctx context.Context, gatewayID, uid string, report map[string]any) error
+	UsageEventFn      func(ctx context.Context, ev map[string]any) error
+	OnUserProvisioned func(ctx context.Context, user *platformstate.PlatformUserRecord, first bool) error
 }
 
 func boundGatewayFromReq(w http.ResponseWriter, r *http.Request, body map[string]any) (middleware.BoundTenant, bool) {

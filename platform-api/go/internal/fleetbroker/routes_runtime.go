@@ -84,10 +84,10 @@ func registerRuntimeAndAnchorRoutes(mux *http.ServeMux, deps FleetDeps) {
 		})
 	}
 	mux.HandleFunc("POST /agent/web-search", func(w http.ResponseWriter, r *http.Request) {
-		handleAgentToolWebSearch(w, r, deps)
+		handleAgentWebSearch(w, r, deps)
 	})
 	mux.HandleFunc("POST /agent/web-extract", func(w http.ResponseWriter, r *http.Request) {
-		handleAgentToolWebExtract(w, r, deps)
+		handleAgentWebExtract(w, r, deps)
 	})
 
 }
@@ -465,80 +465,4 @@ func handleComputerEgress(w http.ResponseWriter, r *http.Request, deps FleetDeps
 		return
 	}
 	server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func authorizeAgentToolCaller(w http.ResponseWriter, r *http.Request, deps FleetDeps, body map[string]any) (string, string, bool) {
-	bound, ok := boundGatewayFromReq(w, r, body)
-	if !ok {
-		return "", "", false
-	}
-	uid := stringField(body, "uid")
-	if uid == "" {
-		uid = bound.OwnerUID
-	}
-	user, code, errCode := requireOwnedGatewayUser(r.Context(), deps, bound, uid)
-	if code != http.StatusOK {
-		server.WriteError(w, code, errCode)
-		return "", "", false
-	}
-	slug := ""
-	if user.Slug != nil {
-		slug = *user.Slug
-	}
-	return uid, slug, true
-}
-
-func handleAgentToolWebSearch(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
-	body, err := server.ReadJSONMap(r)
-	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	if _, _, ok := authorizeAgentToolCaller(w, r, deps, body); !ok {
-		return
-	}
-	if deps.AgentTools == nil {
-		server.WriteError(w, http.StatusServiceUnavailable, "agent_tools_unavailable")
-		return
-	}
-	count := 5
-	if num, ok := body["count"].(json.Number); ok {
-		if n, err := num.Int64(); err == nil && n > 0 && n <= 20 {
-			count = int(n)
-		}
-	}
-	res, err := deps.AgentTools.WebSearch(r.Context(), stringField(body, "query"), count)
-	if err != nil {
-		server.WriteError(w, http.StatusBadGateway, "web_search_failed")
-		return
-	}
-	server.WriteJSON(w, http.StatusOK, res)
-}
-
-func handleAgentToolWebExtract(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
-	body, err := server.ReadJSONMap(r)
-	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	if _, _, ok := authorizeAgentToolCaller(w, r, deps, body); !ok {
-		return
-	}
-	if deps.AgentTools == nil {
-		server.WriteError(w, http.StatusServiceUnavailable, "agent_tools_unavailable")
-		return
-	}
-	rawURLs, _ := body["urls"].([]any)
-	var urls []string
-	for _, raw := range rawURLs {
-		if s, ok := raw.(string); ok && strings.TrimSpace(s) != "" {
-			urls = append(urls, strings.TrimSpace(s))
-		}
-	}
-	res, err := deps.AgentTools.WebExtract(r.Context(), urls)
-	if err != nil {
-		server.WriteError(w, http.StatusBadGateway, "web_extract_failed")
-		return
-	}
-	server.WriteJSON(w, http.StatusOK, res)
 }
