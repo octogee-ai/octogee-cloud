@@ -185,7 +185,7 @@ type MattermostProxyDeps struct {
 	CredsCache    *MMCredsCache
 	MintLimiter   *middleware.RateLimiter
 	Logger        *servicelogger.Logger
-	OnPostCreated func(status int, body []byte, authHeader string)
+	OnPostCreated func(status int, body []byte)
 }
 
 func NewMattermostMintHandler(deps MattermostProxyDeps) http.Handler {
@@ -369,7 +369,7 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 			}
 		}
 		if !overflow {
-			deps.OnPostCreated(upResp.StatusCode, capBuf.Bytes(), r.Header.Get("Authorization"))
+			deps.OnPostCreated(upResp.StatusCode, capBuf.Bytes())
 		}
 	})
 }

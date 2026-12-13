@@ -306,9 +306,14 @@ func main() {
 
 	userGWAdapter := &userGatewaysStoreAdapter{store: store, pool: pool}
 	mmProxyAdapter := &mmProxyStoreAdapter{store: store}
+	events := newTestProductEvents(namespace, os.Getenv("PRODUCT_EVENTS_WEBHOOK_URL"), os.Getenv("INTERNAL_PROXY_SIGNING_KEY"), logger)
+	if events == nil && os.Getenv("PRODUCT_EVENTS_WEBHOOK_URL") != "" {
+		logger.Warn("Product notifications disabled outside verified TEST service")
+	}
 	runtimeDeps := brokers.OpenClawRuntimeDeps{
-		ReadSizingKey: readSizingKey,
-		DB:            store, Store: &brokers.RuntimeStore{DB: store}, MMInternalURL: mmURL,
+		NotifyFinalReply: events.finalReply,
+		ReadSizingKey:    readSizingKey,
+		DB:               store, Store: &brokers.RuntimeStore{DB: store}, MMInternalURL: mmURL,
 		ModelLabels: map[string]string{},
 		ReadModelAccess: func(ctx context.Context, uid string) (string, error) {
 			if productModelAccess != nil {
@@ -330,7 +335,7 @@ func main() {
 		MintLimiter:   middleware.NewRateLimiter(120, time.Minute, nil, logger),
 		Logger:        logger,
 	}
-
+	mmProxyDeps.OnPostCreated = events.postObserver(os.Getenv("PRODUCT_EVENTS_INCLUDE_CHAT_POSTS"))
 	profileAppearanceSource := publicroutes.PlatformStateUserProfileAppearance(userGWAdapter, blobs)
 	openClawControlHandler := brokers.NewOpenClawControlBrokerHandler(brokers.OpenClawControlDeps{
 		Store: &controlStoreAdapter{store: store},
@@ -587,6 +592,7 @@ func main() {
 		platformDeps.ReadRuntimePolicies = readRuntimePolicies
 	}
 	routesMux.Handle("/internal/fleet/", stripMount("/internal/fleet", fleetbroker.NewHandler(fleetbroker.FleetDeps{
+		OnUserProvisioned:   events.provisioned,
 		OnProjectReady:      platformDeps.DeliverProjectAgent,
 		ReadRuntimePolicies: readRuntimePolicies,
 		ProvisioningService: provisioning,
