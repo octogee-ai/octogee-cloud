@@ -4991,6 +4991,65 @@ describe("source-owned user activation", () => {
 });
 
 describe("live handoff runtime identity", () => {
+  function builderReturn() {
+    const h = mkDeps();
+    const native = mockNativeReturn();
+    vi.mocked(h.deps.prepareNativeVmReturn).mockResolvedValue(native);
+    vi.mocked(h.deps.resolveSourcePlacement).mockResolvedValue({ release: 1, epoch: 4, assignmentMode: "assigned", gatewayClass: "isolated" });
+    const operation = mkOp({
+      id: builderReturnOperationId("gw-blue", 26), origin: "automatic",
+      input: { uid: "uid-alice", userSlug: "alice", source: "builder-activation-lease", fromGatewayId: "gw-blue", toGatewayId: "gw-green" },
+    });
+    const source = verifiedBuild(1);
+    const target = { ...verifiedBuild(2, source.openclawSourceSha, `sha256:${"a".repeat(64)}`),
+      isolatedImageDigest: `sha256:${"b".repeat(64)}`, payloadHash: "c".repeat(64) };
+    vi.mocked(h.deps.readOpenClawBuild).mockImplementation(async id => id === "gw-blue" ? source : target);
+    return { ...h, operation, native, source, target };
+  }
+
+  it("returns a Builder to replacement Shared images running the same verified OpenClaw revision", async () => {
+    const h = builderReturn();
+    expect(await createMigrateUserHandler(h.deps)(h.operation, h.ctx)).toMatchObject({ success: true });
+    expect(h.client.transferState).toHaveBeenCalledWith(expect.objectContaining({ mode: "final", includeActivationManifest: true }));
+    expect(h.deps.commitCutover).toHaveBeenCalledOnce();
+    expect(h.native.park).toHaveBeenCalledOnce();
+  });
+
+  it.each(["different revision", "invalid revision", "operator move", "foreign return", "unassigned source"])("refuses a cross-image return with %s before quiesce", async scenario => {
+    const h = builderReturn();
+    if (scenario === "different revision") h.target.openclawSourceSha = "a".repeat(40);
+    if (scenario === "invalid revision") {
+      h.source.openclawSourceSha = "2026.12.10";
+      h.target.openclawSourceSha = "2026.12.10";
+    }
+    if (scenario === "foreign return") h.operation.id = builderReturnOperationId("other", 26);
+    if (scenario === "operator move") h.operation.origin = "operator";
+    if (scenario === "unassigned source") vi.mocked(h.deps.resolveSourcePlacement).mockResolvedValue({
+      release: 1, epoch: 4, assignmentMode: "unassigned-live", gatewayClass: "isolated",
+    });
+    expect(await createMigrateUserHandler(h.deps)(h.operation, h.ctx)).toMatchObject({
+      success: false, error: expect.stringContaining("same verified OpenClaw build"),
+    });
+    expect(h.client.quiesce).not.toHaveBeenCalled();
+    expect(h.deps.commitCutover).not.toHaveBeenCalled();
+  });
+
+  it.each(["transfer", "cutover"])("rechecks the returning Builder and Shared revision before %s", async phase => {
+    const h = builderReturn();
+    vi.mocked(h.deps.readOpenClawBuild).mockImplementation(async id => {
+      if (id === "gw-blue") return h.source;
+      const changed = phase === "transfer" ? vi.mocked(h.client.flushGateway).mock.calls.length : h.native.requestCheckpoint.mock.calls.length;
+      return changed ? verifiedBuild(2, "a".repeat(40)) : h.target;
+    });
+    expect(await createMigrateUserHandler(h.deps)(h.operation, h.ctx)).toMatchObject({
+      success: false, error: expect.stringContaining("same verified OpenClaw build"),
+    });
+    expect(h.native.requestCheckpoint).toHaveBeenCalledTimes(phase === "transfer" ? 0 : 1);
+    expect(h.client.transferState).toHaveBeenCalledTimes(phase === "transfer" ? 1 : 2);
+    expect(h.deps.commitCutover).not.toHaveBeenCalled();
+    expect(h.native.park).not.toHaveBeenCalled();
+  });
+
   it.each(["same", "unknown"] as const)("keeps the paired measurement result %s after the registry budget is exceeded", async result => {
     const h = mkDeps();
     vi.mocked(h.deps.resolveSourcePlacement).mockResolvedValue({ release: 1, epoch: 4, assignmentMode: "assigned", gatewayClass: "shared" });

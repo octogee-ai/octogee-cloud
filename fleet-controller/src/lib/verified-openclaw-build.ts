@@ -25,13 +25,20 @@ export interface VerifiedOpenClawBuild {
 export type OpenClawBuildComparison = "same" | "different" | "unknown" | "unavailable" | "budget-exceeded";
 export type CompareInstalledOpenClaw = (sourceImage: string, targetImage: string) => Promise<OpenClawBuildComparison>;
 
+export function compareOpenClawRevisions(
+  source: VerifiedOpenClawBuild | null, target: VerifiedOpenClawBuild | null,
+): "same" | "different" | "unknown" {
+  if (!source || !target || ![source, target].every(build => /^[a-f0-9]{40}$/.test(build.openclawSourceSha))) return "unknown";
+  return source.openclawSourceSha === target.openclawSourceSha ? "same" : "different";
+}
+
 export async function compareVerifiedOpenClawBuilds(
   source: VerifiedOpenClawBuild | null,
   target: VerifiedOpenClawBuild | null,
   compareInstalled?: CompareInstalledOpenClaw,
 ): Promise<OpenClawBuildComparison> {
-  if (!source || !target || ![source, target].every(build => /^[a-f0-9]{40}$/.test(build.openclawSourceSha))) return "unknown";
-  if (source.openclawSourceSha !== target.openclawSourceSha) return "different";
+  const revision = compareOpenClawRevisions(source, target);
+  if (revision !== "same" || !source || !target) return revision;
   if (source.imageDigest === target.imageDigest && source.isolatedImageDigest === target.isolatedImageDigest) return "same";
   if (!compareInstalled || !source.observedImageReference || !target.observedImageReference) return "unknown";
   return compareInstalled(source.observedImageReference, target.observedImageReference);

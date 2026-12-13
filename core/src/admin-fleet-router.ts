@@ -102,7 +102,7 @@ import {
 } from "@octogee/shared/types/cost-estimator";
 import { isIsolatedGatewayAllocation } from "@octogee/shared/types/gateway-mutable-config";
 import type { FleetRegistryVmFields } from "./platform-state/fleet-registry.js";
-import { GATEWAY_UNREACHABLE_AFTER_MS, parseOpenClawProcessReport } from "@octogee/shared/types/fleet-controller";
+import { GATEWAY_UNREACHABLE_AFTER_MS, LIVE_HANDOFF_BUILD_MISMATCH, parseOpenClawProcessReport } from "@octogee/shared/types/fleet-controller";
 import {
   builderReturnOperationId,
   placementRetireOperationId,
@@ -4285,7 +4285,14 @@ export async function requestActivationLeaseTermination(
 const WORKSPACE_IDENTITIES_NOT_INITIALIZED =
   "OpenClaw workspace identities are not initialized for this boot";
 
-function isEndpointPreflightError(error: string, operationInput: GlmDoc): boolean {
+function isEndpointPreflightError(operation: GlmDoc, operationInput: GlmDoc): boolean {
+  const { error } = operation;
+  if (typeof error !== "string") return false;
+  if (error === LIVE_HANDOFF_BUILD_MISMATCH) {
+    return operation.schedulerHandoff === undefined && operation.cutoverCommittedAt === undefined &&
+      operation.sourceTransferExecution === undefined && operationInput.durableRecovery === undefined &&
+      operationInput.recoverSourceOnly === undefined && operation.cancellationRequestedAt === undefined;
+  }
   const { fromGatewayId, toGatewayId } = operationInput;
   const preflightPrefix = [
     `source gateway ${fromGatewayId} is not migration-ready (`,
@@ -4312,9 +4319,7 @@ function rearmableUserReturnOperation(input: {
   const operationInput = operation.input;
   const terminalStatus = operation.status === "failed" || operation.status === ROLLED_BACK_STATUS;
   const steps = operation.steps;
-  const error = operation.error;
-  const endpointPreflightFailure = Array.isArray(steps) && steps.length === 0 &&
-    typeof error === "string" && isEndpointPreflightError(error, operationInput);
+  const endpointPreflightFailure = Array.isArray(steps) && steps.length === 0 && isEndpointPreflightError(operation, operationInput);
   const failedBeforeSourceQuiesce = operation.rolledBack === false &&
     (endpointPreflightFailure || (Array.isArray(steps) && steps.length === 1 &&
       isPlainRecord(steps[0]) && steps[0].name === "keys-sync-state" &&

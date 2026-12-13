@@ -509,6 +509,33 @@ function returnRetryFleet(overrides: Record<string, unknown> = {}): Seed {
 }
 
 describe("activation lease return retry", () => {
+  const buildMismatch = "Live handoff requires the same verified OpenClaw build on source and target. Placement otherwise requires durable rebuild.";
+
+  it("rearms the failed build preflight on a serving Builder without recovering the source", async () => {
+    const h = harness(returnRetryFleet({ rolledBack: false, error: buildMismatch }));
+    await request(h.app).post(retryPath + "?dryRun=true").send({ operationId: retryId }).expect(200);
+    expect(h.records.get(GLM_OPERATIONS_COLLECTION + "/" + retryId)).not.toHaveProperty("retryRequestedAt");
+    await request(h.app).post(retryPath).send({ operationId: retryId }).expect(202);
+    expect(h.records.get(GLM_OPERATIONS_COLLECTION + "/" + retryId)).toMatchObject({
+      status: "failed", error: buildMismatch, retryRequestedAt: expect.any(Number), retryRequestedBy: "operator",
+    });
+    expect(h.effects.requestNativeReturnSourceRecovery).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { steps: [{ name: "quiesce-source", status: "done" }] },
+    { schedulerHandoff: { migrationId: "held-migration" } },
+    { cutoverCommittedAt: 3 },
+    { cancellationRequestedAt: 3 },
+    { sourceTransferExecution: { phase: "running" } },
+    { error: "unrelated failure" },
+  ])("does not treat %j as a failed build preflight", async overrides => {
+    const h = harness(returnRetryFleet({ rolledBack: false, error: buildMismatch, ...overrides }));
+    h.effects.requestNativeReturnSourceRecovery.mockResolvedValue(false);
+    await request(h.app).post(retryPath).send({ operationId: retryId }).expect(409);
+    expect(h.records.get(GLM_OPERATIONS_COLLECTION + "/" + retryId)).not.toHaveProperty("retryRequestedAt");
+  });
+
   it("records only the authenticated retry request, preserving the original failure across idempotent replay", async () => {
     const h = harness(returnRetryFleet());
     const apply = () => request(h.app).post(retryPath).set("Idempotency-Key", "return-retry-test").send({ operationId: retryId });
