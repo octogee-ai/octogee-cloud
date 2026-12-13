@@ -447,7 +447,7 @@ describe("createVmGatewayRuntime.upsertInstance", () => {
     expect(commands[0]).toContain("jsonpath={.metadata.resourceVersion}");
     expect(annotate.mock.calls).toEqual(["941", "942"].map(version => [[
       "annotate", "pods", "-n", "octogee-test", "-l", "octogee.ai/vm-route-consumer=true",
-      "octogee.ai/vm-routes-version=" + version, "--overwrite", "--request-timeout=3s",
+      "octogee.ai/vm-routes-version=" + version, "--overwrite",
     ], { timeoutMs: 5_000 }]));
   });
 
