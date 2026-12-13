@@ -238,6 +238,39 @@ describe("/internal/platform extended API", () => {
       .toMatchObject({ status: 200, body: { uid: "u-alice", lease: { ...active, lastActiveAt: 9000 } } });
   });
 
+  it("queues chat on the returning generation until Shared takes over, keeping the newest demand", async () => {
+    const store = createDocumentFixtureStore({ "users/u-alice": { username: "alice" } });
+    const returning = {
+      leaseId: "lease-1", generation: 26, status: "returning" as const, targetGatewayId: "alice-m-1",
+      sourceGatewayId: "shared-1", sourceAssignmentEpoch: 87, returnOperationId: "builder-return-alice-m-1-g26",
+      activationOperationId: "builder-activate-alice-m-1-g26", lastActiveAt: 100, returningAt: 200,
+    };
+    await store.users.records.setActivationLease("u-alice", returning, { leaseId: null, generation: null });
+    const app = appWith({ store, now: () => 9000 });
+    const req = { method: "POST", path: "/internal/platform/users/u-alice/activation-lease" };
+    const source = { sourceGatewayId: "alice-m-1", sourceAssignmentEpoch: 88 };
+    const demand = (observedAt: number) => ({
+      ...source, reason: "chat", lastActiveAt: observedAt, sizingKey: "pro", sizingTier: "m",
+      metadata: { cause: "chat", eventKey: `mm-post:${observedAt}`, createdBy: "mm-chat:alice", observedAt },
+    });
+    const expected = {
+      ...returning, pendingDemand: { ...source, cause: "chat", eventKey: "mm-post:500", observedAt: 500 },
+    };
+    expect(await dispatch(app, { ...req, body: { ...demand(600), expectedStatuses: ["active"] } }))
+      .toMatchObject({ status: 409, body: { error: "fence_mismatch" } });
+    expect(await dispatch(app, { ...req, body: demand(300) })).toMatchObject({
+      status: 200, body: { lease: { ...returning, pendingDemand: { eventKey: "mm-post:300" } } },
+    });
+    for (const body of [demand(500), demand(400), demand(500)]) {
+      expect(await dispatch(app, { ...req, body })).toMatchObject({ status: 200, body: { lease: expected } });
+    }
+    for (const metadata of [{ cause: "chat" }, { cause: "unknown", eventKey: "bad" }]) {
+      expect(await dispatch(app, { ...req, body: { ...demand(600), metadata } }))
+        .toMatchObject({ status: 400, body: { error: "invalid_activation_lease" } });
+    }
+    expect((await store.users.records.get("u-alice"))?.activationLease).toEqual(expected);
+  });
+
   it("keeps the stored lease when a transition names its current generation, and starts a later generation fresh", async () => {
     const store = createDocumentFixtureStore({
       "users/u-alice": { username: "alice", provisioning: { openclaw: { slug: "alice" } } },
