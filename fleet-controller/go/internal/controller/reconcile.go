@@ -16,6 +16,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/heartbeat"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
 func fleetURL(rt platformstate.FleetRegistryRecord, ns, port string) string {
@@ -53,6 +54,8 @@ func sameHeartbeat(stored, next map[string]any, now int64) bool {
 }
 
 type deploymentReconciler struct {
+	k8s                       *kube.Client
+	surge                     *surge.SurgeRuntimeClient
 	vm                        compute.VmClient
 	runner                    helm.Runner
 	namespace, chart, chartFP string
@@ -149,6 +152,9 @@ func (d *deploymentReconciler) reconcilePod(ctx context.Context, root platformst
 	case convergence.ActionMarkLive:
 		return d.record(ctx, root, opts, true)
 	case convergence.ActionSteady:
+		if !ready && replicas > 0 && root.GatewayClass == "shared" {
+			return d.sharedReadiness(ctx, root, rel.Payload)
+		}
 		if ready && replicas > 0 && (rt == nil || rt.Lifecycle != "serving" || rt.Release != root.DesiredRelease) {
 			return d.record(ctx, root, opts, true)
 		}
@@ -199,18 +205,7 @@ func (d *deploymentReconciler) recordDeployment(ctx context.Context, root platfo
 	})
 }
 func podReady(pod kube.K8sObject, release map[string]any) bool {
-	if pod.Metadata.DeletionTimestamp != "" || pod.Status["phase"] != "Running" {
-		return false
-	}
-	conditions, _ := pod.Status["conditions"].([]any)
-	ready := false
-	for _, c := range conditions {
-		cond, _ := c.(map[string]any)
-		if cond["type"] == "Ready" && cond["status"] == "True" {
-			ready = true
-		}
-	}
-	if !ready {
+	if !podConditionReady(pod) {
 		return false
 	}
 	edge, _ := release["gatewayEdgeImage"].(map[string]any)
@@ -278,7 +273,10 @@ func (d *deploymentReconciler) reconcile(ctx context.Context, root platformstate
 		observed = &item
 	}
 	pods := d.cache.ListGatewayPods(id)
-	_, _, ready, ok := d.cache.ReadDeploymentReplicas("octogee-gateway-" + id)
+	desired, available, ready, ok := d.cache.ReadDeploymentReplicas("octogee-gateway-" + id)
+	if root.DesiredStatus == "paused" && observed != nil && observed.Replicas != nil && *observed.Replicas == 0 && (!ok || desired != 0 || available != 0 || len(pods) != 0) {
+		return errors.New("waiting for paused deployment to drain")
+	}
 	proof := rel.Payload
 	if convergence.ResolveGatewayImageProfile(root) == "isolated" {
 		if p, ok := proof["profileImages"].(map[string]any); ok {

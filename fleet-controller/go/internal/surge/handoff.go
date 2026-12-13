@@ -9,6 +9,8 @@ import (
 )
 
 type SurgePod struct {
+	EdgeImage               string `json:"edgeImage"`
+	ObservedEdgeImage       string `json:"observedEdgeImage"`
 	GatewayContainerRunning bool   `json:"gatewayContainerRunning"`
 	ObservedGatewayImage    string `json:"observedGatewayImage"`
 	UID                     string `json:"uid"`

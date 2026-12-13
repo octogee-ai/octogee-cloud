@@ -1,0 +1,139 @@
+package surge
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/heartbeat"
+)
+
+func (c *SurgeRuntimeClient) ReadPodHealth(ctx context.Context, pod SurgePod, gatewayID string) (*SurgePodHealth, error) {
+	if net.ParseIP(pod.PodIP) == nil || pod.UID == "" || pod.Terminating || pod.CrashLooping || !pod.GatewayContainerRunning {
+		return nil, errors.New("pod identity unavailable")
+	}
+	base := c.podBaseURL(pod)
+	httpClient := &http.Client{Transport: c.Transport, Timeout: 5 * time.Second}
+	get := func(path string, dst any) error {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+path, nil)
+		if err != nil {
+			return err
+		}
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != 200 && !(path == "/surge-ready" && resp.StatusCode == 503) {
+			return fmt.Errorf("%s returned HTTP %d", path, resp.StatusCode)
+		}
+		return json.NewDecoder(io.LimitReader(resp.Body, 128<<10)).Decode(dst)
+	}
+	var health struct {
+		Status    string
+		Customers []string
+	}
+	if err := get("/health", &health); err != nil {
+		return nil, err
+	}
+	if health.Customers != nil || health.Status != "booting" && health.Status != "ready" {
+		return nil, errors.New("gateway-scoped health unavailable")
+	}
+	var ready struct {
+		HandoffReleased, OpenclawUp *bool
+		PrelaunchState              string
+		TerminalTarget              any
+	}
+	if err := get("/surge-ready", &ready); err != nil {
+		return nil, err
+	}
+	if ready.PrelaunchState == "" {
+		ready.PrelaunchState = "none"
+	}
+	if ready.OpenclawUp == nil || ready.HandoffReleased == nil || ready.TerminalTarget != nil || !slices.Contains([]string{"none", "held", "hydrated", "starting", "serving"}, ready.PrelaunchState) {
+		return nil, errors.New("target readiness unavailable")
+	}
+	reader := heartbeat.FleetStateClient{PrivateKey: c.PrivateKey, Now: c.Now, Transport: c.Transport}
+	status, body, err := reader.RequestFleetState(ctx, base, gatewayID, "")
+	if err != nil {
+		return nil, err
+	}
+	var raw struct {
+		GatewayID   string
+		Customers   []string
+		MigratingIn []string
+	}
+	state := heartbeat.ParseFleetStateResponse(body)
+	if status != 200 || state == nil || state.Version == "" || json.Unmarshal(body, &raw) != nil || raw.GatewayID != "" && raw.GatewayID != gatewayID || len(raw.Customers) != len(state.Users) || len(raw.MigratingIn) != len(state.MigratingIn) {
+		return nil, errors.New("pod roster unavailable")
+	}
+	result := &SurgePodHealth{Status: "booting", Version: state.Version, FleetSignatureCapability: "gateway-scoped", HandoffReleased: *ready.HandoffReleased, PrelaunchState: ready.PrelaunchState, MountedCustomers: state.Users, MigratingIn: state.MigratingIn}
+	if *ready.OpenclawUp {
+		result.Status = "ready"
+	}
+	return result, nil
+}
+
+func (c *SurgeRuntimeClient) ReleaseSharedIfSettled(ctx context.Context, id string, target SurgePod, source *SurgePod, tag string, check func(context.Context) ([]platformstate.GatewayAssignment, error)) error {
+	th, err := c.ReadPodHealth(ctx, target, id)
+	if err != nil {
+		return err
+	}
+	if th.HandoffReleased {
+		return nil
+	}
+	version, _, _ := strings.Cut(tag, "@")
+	if target.Ready || len(th.MigratingIn) > 0 || th.Version != tag && th.Version != version {
+		return errors.New("standby version or migration state changed")
+	}
+	if source != nil {
+		if source.UID == target.UID || !source.Ready {
+			return errors.New("invalid surge source")
+		}
+		sh, err := c.ReadPodHealth(ctx, *source, id)
+		if err != nil {
+			return err
+		}
+		if !sh.HandoffReleased || sh.Status != "ready" || len(sh.MountedCustomers) > 0 || len(sh.MigratingIn) > 0 {
+			return errors.New("source requires assigned migration")
+		}
+	}
+	assignments, err := check(ctx)
+	if err != nil {
+		return err
+	}
+	if source != nil && len(assignments) > 0 {
+		return errors.New("source custody requires a live handoff")
+	}
+	mounted := map[string]bool{}
+	for _, slug := range th.MountedCustomers {
+		if slug == "" || mounted[slug] {
+			return errors.New("ambiguous mounted roster")
+		}
+		mounted[slug] = true
+	}
+	for _, a := range assignments {
+		if a.GatewayID != id || a.UID == "" || a.State != "serving" || a.SharedSurgeForwardRecovery != nil || !mounted[a.Slug] {
+			return errors.New("standby missing assigned users")
+		}
+		delete(mounted, a.Slug)
+	}
+	if len(mounted) != 0 {
+		return errors.New("unassigned users mounted on target")
+	}
+	if err := c.CompleteSurgeHandoff(ctx, target, id, "surge-"+id+"-"+target.UID); err != nil {
+		current, confirmErr := c.ReadPodHealth(ctx, target, id)
+		if confirmErr != nil || !current.HandoffReleased {
+			return err
+		}
+	}
+	return nil
+}
