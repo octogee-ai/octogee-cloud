@@ -22,7 +22,6 @@ const CORE_SERVICE_DOCKERFILES = [
 
 const SHARED_ONLY_SERVICE_DOCKERFILES = [
   "gateway-router/Dockerfile",
-  "mattermost-callback-router/Dockerfile",
   "npm-cache-proxy/Dockerfile",
 ] as const;
 

@@ -56,13 +56,12 @@ describe("workspace dependency repository contract", () => {
   });
 
   it("copies workspace manifests before pnpm install and builds libraries from source in service Dockerfiles", () => {
-    const sharedOnly = new Set(["npm-cache-proxy", "gateway-router", "mattermost-callback-router"]);
+    const sharedOnly = new Set(["npm-cache-proxy", "gateway-router"]);
     for (const service of [
       "platform-api",
       "llm-broker",
       "npm-cache-proxy",
       "gateway-router",
-      "mattermost-callback-router",
       "gateway-edge",
       "fleet-controller",
       "provisioning-service",
