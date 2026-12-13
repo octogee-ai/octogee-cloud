@@ -45,6 +45,7 @@ type Options struct {
 	OpenClawBinary         string
 	InstalledOpenClawBuild func() (string, error)
 	RepairSourceDoctor     func(ctx context.Context, req fleetbroker.SourceDoctorRequest, releaseKey string, assertCurrent func() error) error
+	InspectUserStores      func(ctx context.Context) error
 	NodeDoctorRunner       func(ctx context.Context) error
 	Now                    func() time.Time
 	Wait                   func(context.Context, time.Duration) error
@@ -280,6 +281,11 @@ func RunPhase(ctx context.Context, phase string, hasPhase bool, opts Options) er
 	}
 	if claim.Action == "doctor" && claim.SourceDoctor == nil {
 		return errors.New("OpenClaw boot claim requested Doctor without a source request")
+	}
+	if opts.InspectUserStores != nil {
+		if err := opts.InspectUserStores(ctx); err != nil {
+			return err
+		}
 	}
 	if claim.Action == "start" || claim.SourceDoctor == nil {
 		return nil

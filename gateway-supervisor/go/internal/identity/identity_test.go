@@ -166,3 +166,43 @@ func TestParseUserIdentity(t *testing.T) {
 		t.Fatal("expected mismatched gatewayId rejected")
 	}
 }
+
+func TestBeginWorkspaceIdentityBoot(t *testing.T) {
+	dir := t.TempDir()
+	ready := filepath.Join(dir, "workspace-identity-ready")
+	if err := os.WriteFile(ready, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := BeginWorkspaceIdentityBoot(map[string]string{
+		"GATEWAY_CLASS":             "shared",
+		"OPENCLAW_CONTROL_IDENTITY": "per-user",
+		"OPENCLAW_DIR":              dir,
+		"GATEWAY_ID":                "gw-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(ready); err != nil {
+		t.Fatal("expected shared gateway to leave ready marker untouched")
+	}
+	if err := BeginWorkspaceIdentityBoot(map[string]string{
+		"GATEWAY_CLASS":             "isolated",
+		"OPENCLAW_CONTROL_IDENTITY": "per-user",
+	}); err == nil {
+		t.Fatal("expected missing OPENCLAW_DIR/GATEWAY_ID to fail")
+	}
+	if err := BeginWorkspaceIdentityBoot(map[string]string{
+		"GATEWAY_CLASS":             "builder",
+		"OPENCLAW_CONTROL_IDENTITY": "per-user",
+		"OPENCLAW_DIR":              dir,
+		"GATEWAY_ID":                "gw-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(ready); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected ready marker removed, got %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "workspace-identity-boot"))
+	if err != nil || len(raw) != 36 {
+		t.Fatalf("unexpected boot marker: %q err=%v", string(raw), err)
+	}
+}

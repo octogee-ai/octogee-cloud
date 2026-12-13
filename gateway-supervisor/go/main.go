@@ -11,8 +11,10 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/deskcontrol"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/ephemeralwriter"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/exporter"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/gatewayboot"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/giteabrokerprobe"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/githubcliauth"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/heldnativeoffline"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/hobbyrecovery"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/lockrecovery"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/maintgate"
@@ -24,6 +26,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/secretresolver"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/supervise"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/surgeopenclaw"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/toolchainhydrator"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/userclaim"
@@ -63,6 +66,9 @@ var subcommands = map[string]runnerFn{
 	"agent-anchor-restore":                      runtimerestore.RunAgentAnchorRestoreCommand,
 	"octogee-config":                            sysconfig.RunOctogeeConfigCommand,
 	"prestop-flush":                             prestopflush.RunCommand,
+	"gateway-boot":                              gatewayboot.Run,
+	"surge-openclaw-supervisor":                 surgeopenclaw.Run,
+	"held-native-offline-maintenance":           heldnativeoffline.Run,
 }
 
 func resolveDispatch(argv []string) (runnerFn, []string, int, bool) {

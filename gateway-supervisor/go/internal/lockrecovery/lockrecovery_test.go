@@ -127,4 +127,15 @@ func TestRecoverRestartedGatewayContainerLocks(t *testing.T) {
 	if err != nil || res6 != "absent" || len(*calls6) != 0 {
 		t.Fatalf("absent: res=%s err=%v", res6, err)
 	}
+
+	isoRes, err := RecoverIsolatedPodGatewayLocks(StartOptions{
+		Env:          map[string]string{"GATEWAY_CLASS": "shared"},
+		Hostname:     thisPod,
+		PIDNamespace: secondInstance,
+		Run:          func([]string, map[string]string) (CommandResult, error) { return CommandResult{}, nil },
+		Log:          func(string) {},
+	})
+	if err != nil || isoRes != "not-an-isolated-pod" {
+		t.Fatalf("RecoverIsolatedPodGatewayLocks shared = %s, %v", isoRes, err)
+	}
 }

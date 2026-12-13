@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -516,4 +517,36 @@ func ParseUserIdentity(raw any, expectedGatewayID string) (*UserIdentity, bool) 
 		BootMode:              bootMode,
 		ActivationMigrationID: activationMigrationID,
 	}, true
+}
+
+func randomUUIDv4() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
+}
+
+func BeginWorkspaceIdentityBoot(env map[string]string) error {
+	if !IsIsolatedGatewayClassValue(env["GATEWAY_CLASS"]) || env["OPENCLAW_CONTROL_IDENTITY"] != "per-user" {
+		return nil
+	}
+	openclawDir := env["OPENCLAW_DIR"]
+	gatewayID := env["GATEWAY_ID"]
+	if openclawDir == "" || gatewayID == "" {
+		return errors.New("Workspace identity initialization requires gateway and state directory")
+	}
+	bootID, err := randomUUIDv4()
+	if err != nil {
+		return err
+	}
+	if err := atomicfile.WriteFileStrictAtomically(filepath.Join(openclawDir, "workspace-identity-boot"), []byte(bootID), 0o600); err != nil {
+		return err
+	}
+	if err := os.Remove(filepath.Join(openclawDir, "workspace-identity-ready")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }

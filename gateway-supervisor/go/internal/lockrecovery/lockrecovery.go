@@ -320,32 +320,7 @@ func recoverInspectedGatewayLocks(run OpenClawRunner, env map[string]string, con
 	return int(removed), nil
 }
 
-func RecoverRestartedGatewayContainerLocks(start StartOptions) (string, error) {
-	if !gatewayRunsInPod(start.Env) {
-		return "not-a-pod", nil
-	}
-	gatewayID, err := singlePodHomeGatewayID(start.Env)
-	if err != nil {
-		return "", err
-	}
-	file := filepath.Join(openclawStateRoot(start.Env), RecordFile)
-	earlier, err := earlierContainerNamespaces(file, start)
-	if err != nil {
-		return "", err
-	}
-	nextNamespaces := make([]string, 0, len(earlier)+1)
-	nextNamespaces = append(nextNamespaces, earlier...)
-	nextNamespaces = append(nextNamespaces, start.PIDNamespace)
-	if err := writeNamespaces(file, GatewayContainerNamespaces{
-		Host:          start.Hostname,
-		PIDNamespaces: nextNamespaces,
-	}); err != nil {
-		return "", err
-	}
-	if len(earlier) == 0 {
-		start.Log(fmt.Sprintf("[gateway-locks] pod %s: recorded gateway container PID namespace %s", start.Hostname, start.PIDNamespace))
-		return "first-start", nil
-	}
+func recoverLocksForEarlierNamespaces(start StartOptions, earlier []string, gatewayID string) (string, error) {
 	absent, err := stateStoreFileAbsent(start.Env)
 	if err != nil {
 		return "", err
@@ -378,6 +353,50 @@ func RecoverRestartedGatewayContainerLocks(start StartOptions) (string, error) {
 	}
 	start.Log(fmt.Sprintf("[gateway-locks] pod %s: recovered %d Gateway lock record(s) whose holders stopped", start.Hostname, removed))
 	return "recovered", nil
+}
+
+func RecoverRestartedGatewayContainerLocks(start StartOptions) (string, error) {
+	if !gatewayRunsInPod(start.Env) {
+		return "not-a-pod", nil
+	}
+	gatewayID, err := singlePodHomeGatewayID(start.Env)
+	if err != nil {
+		return "", err
+	}
+	file := filepath.Join(openclawStateRoot(start.Env), RecordFile)
+	earlier, err := earlierContainerNamespaces(file, start)
+	if err != nil {
+		return "", err
+	}
+	nextNamespaces := make([]string, 0, len(earlier)+1)
+	nextNamespaces = append(nextNamespaces, earlier...)
+	nextNamespaces = append(nextNamespaces, start.PIDNamespace)
+	if err := writeNamespaces(file, GatewayContainerNamespaces{
+		Host:          start.Hostname,
+		PIDNamespaces: nextNamespaces,
+	}); err != nil {
+		return "", err
+	}
+	if len(earlier) == 0 {
+		start.Log(fmt.Sprintf("[gateway-locks] pod %s: recorded gateway container PID namespace %s", start.Hostname, start.PIDNamespace))
+		return "first-start", nil
+	}
+	return recoverLocksForEarlierNamespaces(start, earlier, gatewayID)
+}
+
+func RecoverIsolatedPodGatewayLocks(start StartOptions) (string, error) {
+	gatewayID, err := singlePodHomeGatewayID(start.Env)
+	if err != nil {
+		return "", err
+	}
+	if gatewayID == "" {
+		return "not-an-isolated-pod", nil
+	}
+	earlier, err := earlierContainerNamespaces(filepath.Join(openclawStateRoot(start.Env), RecordFile), start)
+	if err != nil {
+		return "", err
+	}
+	return recoverLocksForEarlierNamespaces(start, earlier, gatewayID)
 }
 
 type limitedBuffer struct {
