@@ -40,7 +40,7 @@ function record(value: unknown): Record<string, unknown> {
 }
 
 // Mattermost checks the socket every 30s and allows 10s for a pong. Give a
-// restored connection one check plus 5s scheduling margin. A healthy socket
+// restored connection one check plus 5s for scheduling. A healthy socket
 // can survive a pause and never repeat authentication, so do not wait forever.
 const RESUMED_SOCKET_CHECK_MS = 45_000;
 
