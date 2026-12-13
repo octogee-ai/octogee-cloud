@@ -22,7 +22,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
-	"github.com/octogee-ai/octogee-cloud/core/go/usageledger"
+
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
@@ -204,211 +204,6 @@ func (f *fakePublicStore) PutPlatformConfig(_ context.Context, key string, val m
 		ts = &n
 	}
 	f.platConfig[key] = &platformstate.PlatformConfigEntry{Key: key, Value: val, UpdatedBy: &by, UpdatedAt: ts}
-	return nil
-}
-
-func (f *fakePublicStore) GetOrchestratorConfig(_ context.Context) (*platformstate.OrchestratorConfig, error) {
-	return f.orchConfig, nil
-}
-
-func (f *fakePublicStore) PatchOrchestratorConfig(_ context.Context, patch map[string]any, _ string) error {
-	if sp, ok := patch["sizingProfiles"].(map[string]any); ok {
-		f.orchConfig.SizingProfiles = sp
-	}
-	if own, ok := patch["placementAutomationOwner"].(string); ok {
-		f.orchConfig.PlacementAutomationOwner = own
-	}
-	return nil
-}
-
-func (f *fakePublicStore) ListUsers(_ context.Context, _ platformstate.PageRequest) (platformstate.UserPage, error) {
-	items, _ := f.ListAllUsers(context.Background())
-	return platformstate.UserPage{Items: items}, nil
-}
-
-func (f *fakePublicStore) ListAllUsers(_ context.Context) ([]platformstate.PlatformUserRecord, error) {
-	var out []platformstate.PlatformUserRecord
-	for _, u := range f.users {
-		out = append(out, *u)
-	}
-	return out, nil
-}
-
-func (f *fakePublicStore) PatchUser(_ context.Context, uid string, patch map[string]any, _ *platformstate.UserFence) error {
-	u := f.users[uid]
-	if u == nil {
-		return errors.New("missing user")
-	}
-	if lc, ok := patch["accountLifecycle"].(map[string]any); ok {
-		st, _ := lc["status"].(string)
-		delID, _ := lc["deletionId"].(string)
-		u.AccountLifecycle = &platformstate.AccountLifecycle{Status: st, DeletionID: delID}
-	}
-	return nil
-}
-
-func (f *fakePublicStore) GetUserAccount(_ context.Context, uid string) (*platformstate.UserAccountRecord, error) {
-	a, ok := f.accounts[uid]
-	if !ok {
-		return nil, nil
-	}
-	return &a, nil
-}
-
-func (f *fakePublicStore) ListAllUserAccounts(_ context.Context) ([]platformstate.UserAccountRecord, error) {
-	var out []platformstate.UserAccountRecord
-	for _, a := range f.accounts {
-		out = append(out, a)
-	}
-	return out, nil
-}
-
-func (f *fakePublicStore) GetModelCredential(_ context.Context, uid string) (*platformstate.ModelCredentialRecord, error) {
-	return f.creds[uid], nil
-}
-
-func (f *fakePublicStore) ListArchives(_ context.Context, _ int) ([]AdminArchiveRecord, error) {
-	return []AdminArchiveRecord{{ID: "arch-1", ArchivedAt: 1000, Record: map[string]any{"accountCreatedMonth": "2026-01", "totals": map[string]any{"costUsd": 1.25, "totalTokens": 100, "requestCount": 2}}}}, nil
-}
-
-func (f *fakePublicStore) ListPlacementReceipts(_ context.Context, _ string, _ int) ([]map[string]any, error) {
-	return []map[string]any{}, nil
-}
-
-func (f *fakePublicStore) ListAdminAuditActions(_ context.Context, _ string, _ int) ([]map[string]any, error) {
-	return f.audits, nil
-}
-
-func (f *fakePublicStore) ListUserWorkspaces(_ context.Context, uid string) ([]platformstate.WorkspaceRecord, error) {
-	var out []platformstate.WorkspaceRecord
-	for _, ws := range f.workspaces {
-		if ws.OwnerUID == uid {
-			out = append(out, *ws)
-		}
-	}
-	return out, nil
-}
-
-func (f *fakePublicStore) ListBrokerEvents(_ context.Context, _ string, _ int64, _ int) ([]map[string]any, error) {
-	return nil, nil
-}
-
-func (f *fakePublicStore) ReadOwnerUsageSummary(_ context.Context, _ string, _ int64) (*usageledger.OwnerUsageSummary, error) {
-	return &usageledger.OwnerUsageSummary{}, nil
-}
-
-func (f *fakePublicStore) ListGateways(_ context.Context) ([]platformstate.GatewayRoot, error) {
-	var out []platformstate.GatewayRoot
-	for _, g := range f.gateways {
-		out = append(out, *g)
-	}
-	return out, nil
-}
-
-func (f *fakePublicStore) UpsertGatewayRoot(_ context.Context, root map[string]any) error {
-	id, _ := root["gatewayId"].(string)
-	gc, _ := root["gatewayClass"].(string)
-	ds, _ := root["desiredStatus"].(string)
-	f.gateways[id] = &platformstate.GatewayRoot{GatewayID: id, GatewayClass: gc, DesiredStatus: ds, LatestRelease: 1, DesiredRelease: 1}
-	return nil
-}
-
-func (f *fakePublicStore) PatchGatewayRoot(_ context.Context, id string, patch map[string]any, _ *platformstate.GatewayRootFence) error {
-	g := f.gateways[id]
-	if g == nil {
-		return errors.New("missing gateway")
-	}
-	if ds, ok := patch["desiredStatus"].(string); ok {
-		g.DesiredStatus = ds
-	}
-	if dr, ok := patch["desiredRelease"].(int); ok {
-		g.DesiredRelease = dr
-	}
-	if lr, ok := patch["latestRelease"].(int); ok {
-		g.LatestRelease = lr
-	}
-	return nil
-}
-
-func (f *fakePublicStore) ListGatewayReleases(_ context.Context, id string) ([]platformstate.GatewayRelease, error) {
-	return f.releases[id], nil
-}
-
-func (f *fakePublicStore) AppendGatewayRelease(_ context.Context, rel map[string]any) error {
-	id, _ := rel["gatewayId"].(string)
-	num, _ := rel["release"].(int)
-	payload, _ := rel["payload"].(map[string]any)
-	f.releases[id] = append(f.releases[id], platformstate.GatewayRelease{GatewayID: id, Release: num, Payload: payload})
-	return nil
-}
-
-func (f *fakePublicStore) ListGatewayAssignments(_ context.Context) ([]platformstate.GatewayAssignment, error) {
-	var out []platformstate.GatewayAssignment
-	for _, a := range f.assignments {
-		out = append(out, a)
-	}
-	return out, nil
-}
-
-func (f *fakePublicStore) PutGatewayAssignment(_ context.Context, a platformstate.GatewayAssignment) error {
-	f.assignments[a.GatewayID+":"+a.UID] = a
-	return nil
-}
-
-func (f *fakePublicStore) DeleteGatewayAssignment(_ context.Context, id, uid string) error {
-	delete(f.assignments, id+":"+uid)
-	return nil
-}
-
-func (f *fakePublicStore) ListFleetRegistry(_ context.Context) ([]platformstate.FleetRegistryRecord, error) {
-	var out []platformstate.FleetRegistryRecord
-	for _, r := range f.registry {
-		out = append(out, r)
-	}
-	return out, nil
-}
-
-func (f *fakePublicStore) ListOperations(_ context.Context, _ string, _ []string) ([]platformstate.OperationRecord, error) {
-	var out []platformstate.OperationRecord
-	for _, op := range f.ops {
-		out = append(out, op)
-	}
-	return out, nil
-}
-
-func (f *fakePublicStore) ListOperationsByGateway(_ context.Context, id string, _ int) ([]platformstate.OperationRecord, error) {
-	var out []platformstate.OperationRecord
-	for _, op := range f.ops {
-		if op.GatewayID != nil && *op.GatewayID == id {
-			out = append(out, op)
-		}
-	}
-	return out, nil
-}
-
-func (f *fakePublicStore) GetOperation(_ context.Context, id string) (*platformstate.OperationRecord, error) {
-	op, ok := f.ops[id]
-	if !ok {
-		return nil, nil
-	}
-	return &op, nil
-}
-
-func (f *fakePublicStore) CreateOperation(_ context.Context, op map[string]any) error {
-	id, _ := op["id"].(string)
-	kind, _ := op["kind"].(string)
-	st, _ := op["status"].(string)
-	gwID, _ := op["gatewayId"].(string)
-	f.ops[id] = platformstate.OperationRecord{ID: id, Kind: kind, Status: st, GatewayID: &gwID}
-	return nil
-}
-
-func (f *fakePublicStore) PatchOperation(_ context.Context, _ string, _ map[string]any) error {
-	return nil
-}
-
-func (f *fakePublicStore) CreateAudit(_ context.Context, audit map[string]any) error {
-	f.audits = append(f.audits, audit)
 	return nil
 }
 
@@ -745,36 +540,20 @@ func TestAdminRoutesAuthorizationAndCRUD(t *testing.T) {
 		t.Fatalf("PUT platform-config failed: %d %s", putRec.Code, putRec.Body.String())
 	}
 
-	dryReq := httptest.NewRequest(http.MethodPost, "/gateways?dryRun=true", strings.NewReader(`{"gatewayId":"gw-test-1"}`))
-	dryReq.Header.Set("Authorization", "Bearer adm")
-	dryRec := httptest.NewRecorder()
-	h.ServeHTTP(dryRec, dryReq)
-	if dryRec.Code != http.StatusOK || !strings.Contains(dryRec.Body.String(), `"dryRun":true`) {
-		t.Fatalf("dryRun add gateway failed: %d %s", dryRec.Code, dryRec.Body.String())
+	for _, tc := range []struct{ method, path string }{
+		{"POST", "/gateways"}, {"POST", "/users/u1/delete"}, {"GET", "/users"}, {"PUT", "/sizing-profiles/builder-1"}, {"GET", "/fleet/state"}, {"GET", "/placement-automation"}, {"POST", "/shared-gateways"}, {"GET", "/gateway-releases/example"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		req.Header.Set("Authorization", "Bearer adm")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("fleet route %s reached platform handler: %d", tc.path, rec.Code)
+		}
 	}
-
-	addReq := httptest.NewRequest(http.MethodPost, "/gateways", strings.NewReader(`{"gatewayId":"gw-test-1","imageTag":"v1"}`))
-	addReq.Header.Set("Authorization", "Bearer adm")
-	addRec := httptest.NewRecorder()
-	h.ServeHTTP(addRec, addReq)
-	if addRec.Code != http.StatusAccepted || store.gateways["gw-test-1"] == nil {
-		t.Fatalf("add gateway failed: %d %s", addRec.Code, addRec.Body.String())
-	}
-
-	profReq := httptest.NewRequest(http.MethodPut, "/sizing-profiles/builder-1", strings.NewReader(`{"isolation":"isolated","sizingTier":"standard"}`))
-	profReq.Header.Set("Authorization", "Bearer adm")
-	profRec := httptest.NewRecorder()
-	h.ServeHTTP(profRec, profReq)
-	if profRec.Code != http.StatusOK {
-		t.Fatalf("sizing profile failed: %d %s", profRec.Code, profRec.Body.String())
-	}
-
-	usersReq := httptest.NewRequest(http.MethodGet, "/users?search=ali", nil)
-	usersReq.Header.Set("Authorization", "Bearer adm")
-	usersRec := httptest.NewRecorder()
-	h.ServeHTTP(usersRec, usersReq)
-	if usersRec.Code != http.StatusOK || !strings.Contains(usersRec.Body.String(), `"uid":"u1"`) {
-		t.Fatalf("GET /users failed: %d %s", usersRec.Code, usersRec.Body.String())
+	t.Setenv("DEPLOYMENT_TARGET_ID", "unverified")
+	if _, err := (&AdminPlatformStateAdapter{}).VerifiedDeploymentTarget(t.Context()); err == nil {
+		t.Fatal("unverified deployment target")
 	}
 }
 

@@ -470,7 +470,7 @@ func NewProjectsHandler(deps ProjectsDeps) http.Handler {
 		wrapCreate = deps.CreateLimiter.Middleware("user", wrapCreate)
 		wrapRepoSrc = deps.CreateLimiter.Middleware("user", wrapRepoSrc)
 	}
-	mux.Handle("POST /", middleware.RequireAuthenticatedUser(deps.VerifyToken, wrapCreate))
+	mux.Handle("POST /{$}", middleware.RequireAuthenticatedUser(deps.VerifyToken, wrapCreate))
 	mux.Handle("PATCH /{wid}/{pid}/repo-source", middleware.RequireAuthenticatedUser(deps.VerifyToken, wrapRepoSrc))
 	return mux
 }

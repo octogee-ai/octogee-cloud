@@ -522,16 +522,14 @@ func main() {
 	})
 
 	adminAdapter := &publicroutes.AdminPlatformStateAdapter{
-		Store:  store,
-		Pool:   pool,
-		Ledger: ledger,
+		Store: store,
+		Pool:  pool,
 	}
 	adminHandler := publicroutes.NewAdminHandler(publicroutes.AdminDeps{
 		Store:       adminAdapter,
 		VerifyToken: userVerifier,
 		Logger:      logger,
 		Limiter:     middleware.NewRateLimiter(300, time.Minute, nil, logger),
-		Namespace:   namespace,
 	})
 
 	featuresHandler := publicroutes.NewFeaturesHandler(publicroutes.FeaturesDeps{

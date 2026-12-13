@@ -200,6 +200,11 @@ func TestProjectCreateRepoSourceAndRollback(t *testing.T) {
 		VerifyToken:     testVerifier(map[string]middleware.AuthUser{"tok": {UID: "u1", WorkspaceSlug: "alice"}}),
 	})
 
+	unknown := httptest.NewRecorder()
+	h.ServeHTTP(unknown, httptest.NewRequest(http.MethodPost, "/alice/demo/retry-provisioning", nil))
+	if unknown.Code != http.StatusNotFound {
+		t.Fatalf("unknown subroute reached create: %d", unknown.Code)
+	}
 	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"name":"Demo App","slug":"demo","projectType":"game"}`))
 	req.Header.Set("Authorization", "Bearer tok")
 	rec := httptest.NewRecorder()
