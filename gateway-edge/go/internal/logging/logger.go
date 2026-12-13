@@ -423,6 +423,9 @@ func (s *StatusRecorder) Write(p []byte) (int, error) {
 	if s.Status == 0 {
 		s.Status = http.StatusOK
 	}
+	if s.Header().Get("Content-Type") == "" {
+		s.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	}
 	return s.ResponseWriter.Write(p)
 }
 
@@ -436,6 +439,7 @@ func RequestLoggerMiddleware(l *Logger, next http.Handler) http.Handler {
 		reqID := newRequestID()
 		reqPath := r.URL.Path
 		redactedPath := RedactRequestPath(reqPath)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		rec := &StatusRecorder{ResponseWriter: w}
 		ctx := WithContext(r.Context(), Fields{
 			"category":  "request",

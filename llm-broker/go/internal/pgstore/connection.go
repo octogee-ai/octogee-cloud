@@ -128,6 +128,9 @@ func DatabaseSettingsFromEnvironment(getenv func(string) string) (DatabaseSettin
 	if err != nil {
 		return DatabaseSettings{}, err
 	}
+	if poolMax < 1 || poolMax > 1<<30 {
+		return DatabaseSettings{}, fmt.Errorf("invalid database pool size")
+	}
 	return DatabaseSettings{
 		Host:              host,
 		Port:              port,
@@ -147,8 +150,8 @@ func buildTLSConfig(settings DatabaseSettings) (*tls.Config, error) {
 		return nil, nil
 	case SSLRequire:
 		return &tls.Config{
-			InsecureSkipVerify: true,
-			MinVersion:         tls.VersionTLS12,
+			ServerName: settings.Host,
+			MinVersion: tls.VersionTLS12,
 		}, nil
 	case SSLVerifyFull:
 		identity := settings.TLSServerIdentity
@@ -182,7 +185,11 @@ func NewPool(ctx context.Context, settings DatabaseSettings, applicationName str
 		return nil, err
 	}
 	cfg.ConnConfig.Host = settings.Host
+	if settings.Port < 1 || settings.Port > maxPort {
+		return nil, fmt.Errorf("invalid database port")
+	}
 	cfg.ConnConfig.Port = uint16(settings.Port)
+	cfg.ConnConfig.Fallbacks = nil
 	cfg.ConnConfig.Database = settings.Database
 	cfg.ConnConfig.User = settings.User
 	cfg.ConnConfig.Password = settings.Password

@@ -400,7 +400,7 @@ func (s *httpAgentImportStore) ReadGithubRepoSize(ctx context.Context, owner, re
 	if tok == "" {
 		return 0, &AgentImportError{Code: "github_not_connected", Message: "GitHub is not connected"}
 	}
-	if !ghOwnerRe.MatchString(owner) || !ghRepoRe.MatchString(repo) || strings.HasPrefix(repo, "-") {
+	if !ghOwnerRe.MatchString(owner) || !ghRepoRe.MatchString(repo) || strings.HasPrefix(repo, "-") || repo == "." || repo == ".." {
 		return 0, &AgentImportError{Code: "invalid_github_source", Message: "GitHub owner or repository is invalid"}
 	}
 	reqURL := fmt.Sprintf("https://api.github.com/repos/%s/%s", url.PathEscape(owner), url.PathEscape(repo))
@@ -628,6 +628,12 @@ func extractLocalImportZip(archiveBytes []byte) (string, string, map[string]any,
 		return "", "", nil, nil, nil, err
 	}
 
+	ws, err := os.OpenRoot(wsDir)
+	if err != nil {
+		cleanup()
+		return "", "", nil, nil, nil, err
+	}
+	defer ws.Close()
 	var totalUnpacked int64
 	var manifestBytes, openclawBytes []byte
 	for _, f := range zr.File {
@@ -643,7 +649,7 @@ func extractLocalImportZip(archiveBytes []byte) (string, string, map[string]any,
 			cleanup()
 			return "", "", nil, nil, nil, &AgentImportError{Code: "unsafe_archive_entry", Message: "unsafe archive entry: " + f.Name}
 		}
-		if int64(f.UncompressedSize64) > maxImportEntryBytes {
+		if f.UncompressedSize64 > maxImportEntryBytes {
 			cleanup()
 			return "", "", nil, nil, nil, &AgentImportError{Code: "binary_too_large", Message: "archive entry exceeds 32 MiB"}
 		}
@@ -676,12 +682,16 @@ func extractLocalImportZip(archiveBytes []byte) (string, string, map[string]any,
 			if rel == "" {
 				continue
 			}
-			dest := filepath.Join(wsDir, filepath.FromSlash(rel))
-			if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
+			dest := filepath.FromSlash(rel)
+			if !filepath.IsLocal(dest) {
+				cleanup()
+				return "", "", nil, nil, nil, &AgentImportError{Code: "unsafe_archive_entry", Message: "invalid workspace path"}
+			}
+			if err := ws.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
 				cleanup()
 				return "", "", nil, nil, nil, err
 			}
-			if err := os.WriteFile(dest, data, 0o600); err != nil {
+			if err := ws.WriteFile(dest, data, 0o600); err != nil {
 				cleanup()
 				return "", "", nil, nil, nil, err
 			}
@@ -801,7 +811,7 @@ func compareImportWorkspaces(ctx context.Context, sourceDir, targetDir string, p
 }
 
 func validBranchName(branch string) bool {
-	if len(branch) == 0 || len(branch) > 250 {
+	if len(branch) == 0 || len(branch) > 250 || strings.HasPrefix(branch, "-") || strings.HasPrefix(branch, "/") || strings.Contains(branch, "//") {
 		return false
 	}
 	if strings.Contains(branch, "..") || strings.Contains(branch, "@{") || strings.HasSuffix(branch, "/") || strings.HasSuffix(branch, ".") || strings.HasSuffix(branch, ".lock") {
@@ -818,7 +828,7 @@ func validBranchName(branch string) bool {
 }
 
 func (rt *defaultAgentImportRuntime) PreviewGithub(ctx context.Context, uid, slug, gatewayID string, workspacePolicy map[string]any, owner, repo, branch string, artifacts map[string]any) (any, error) {
-	if !validBranchName(branch) || !ghOwnerRe.MatchString(owner) || !ghRepoRe.MatchString(repo) || strings.HasPrefix(repo, "-") {
+	if !validBranchName(branch) || !ghOwnerRe.MatchString(owner) || !ghRepoRe.MatchString(repo) || strings.HasPrefix(repo, "-") || repo == "." || repo == ".." {
 		return nil, &AgentImportError{Code: "invalid_github_source", Message: "GitHub owner, repository, or branch is invalid"}
 	}
 	targetDir, destHead, clean, err := readWorkspaceStateForImport(ctx, slug, rt.getenv)
@@ -849,8 +859,8 @@ func (rt *defaultAgentImportRuntime) PreviewGithub(ctx context.Context, uid, slu
 	defer os.RemoveAll(tmpRoot)
 	repoDir := filepath.Join(tmpRoot, "source")
 	credHelper := `credential.https://github.com.helper=!f() { test "$1" = get || exit 0; printf '%s\n' username=x-access-token password="$OCTOGEE_GITHUB_TOKEN"; }; f`
-	cloneArgs := append(append([]string{}, gitHardeningPins...), "-c", credHelper, "clone", "--quiet", "--single-branch", "--no-checkout", "--no-tags", "--branch", branch, fmt.Sprintf("https://github.com/%s/%s.git", owner, repo), repoDir)
-	cmd := exec.CommandContext(ctx, "git", cloneArgs...)
+	cmd := exec.CommandContext(ctx, "git", gitHardeningPins...)
+	cmd.Args = append(cmd.Args, "-c", credHelper, "clone", "--quiet", "--single-branch", "--no-checkout", "--no-tags", "--branch="+branch, "--", fmt.Sprintf("https://github.com/%s/%s.git", owner, repo), repoDir)
 	cmd.Dir = tmpRoot
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "OCTOGEE_GITHUB_TOKEN="+tok)
 	if out, err := cmd.CombinedOutput(); err != nil {

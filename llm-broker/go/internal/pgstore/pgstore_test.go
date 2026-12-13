@@ -544,3 +544,10 @@ func TestSecretManagerStoreAndGCPTokenSourceOverPipe(t *testing.T) {
 		t.Fatalf("expected cached GCP access token reuse (1 call), got %d", tokenCalls.Load())
 	}
 }
+
+func TestRequiredTLSUsesServerIdentity(t *testing.T) {
+	cfg, err := buildTLSConfig(DatabaseSettings{Host: "database.example", SSLMode: SSLRequire})
+	if err != nil || cfg == nil || cfg.ServerName != "database.example" || cfg.InsecureSkipVerify {
+		t.Fatalf("required TLS must verify the configured database host: %v", err)
+	}
+}

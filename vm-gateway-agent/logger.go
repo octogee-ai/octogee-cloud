@@ -356,7 +356,7 @@ func (l *ServiceLogger) emit(level, message string, fieldSets ...LogContext) {
 		redacted["migrationId"] = s
 	}
 
-	record := make(map[string]any, len(redacted)+4)
+	record := make(map[string]any, len(redacted))
 	for k, v := range redacted {
 		if !reservedLogKeys[k] {
 			record[k] = v

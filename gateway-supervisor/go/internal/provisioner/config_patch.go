@@ -580,9 +580,7 @@ func MergeUserBindings(currentRaw any, slugs []string, nextUserBindings []map[st
 			kept = append(kept, bm)
 		}
 	}
-	rebuilt := make([]map[string]any, 0, len(kept)+len(nextUserBindings))
-	rebuilt = append(rebuilt, kept...)
-	rebuilt = append(rebuilt, nextUserBindings...)
+	rebuilt := append(kept, nextUserBindings...)
 	if len(rebuilt) == len(currentMaps) {
 		counts := make(map[string]int, len(currentMaps))
 		for _, item := range currentMaps {

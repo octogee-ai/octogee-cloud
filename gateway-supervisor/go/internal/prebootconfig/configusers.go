@@ -132,8 +132,8 @@ func stringListAt(parent map[string]any, key string) ([]string, error) {
 }
 
 func unionStrings(base, extra []string) []any {
-	seen := make(map[string]bool, len(base)+len(extra))
-	out := make([]any, 0, len(base)+len(extra))
+	seen := make(map[string]bool, len(base))
+	out := make([]any, 0, len(base))
 	for _, s := range base {
 		if !seen[s] {
 			seen[s] = true
@@ -469,8 +469,7 @@ func GatewayAgentRoster(agents []any, builderSlug string) []any {
 		withoutDefault = append(withoutDefault, prepareGatewayAgentEntry(agent))
 	}
 	if builderSlug == "" {
-		out := make([]any, 0, len(withoutDefault)+1)
-		out = append(out, BuildSafeDefaultAgent(nil))
+		out := []any{BuildSafeDefaultAgent(nil)}
 		out = append(out, withoutDefault...)
 		return out
 	}

@@ -79,7 +79,7 @@ func (l *Logger) emit(level Level, severity string, message string, fields map[s
 	if l == nil || level < l.level {
 		return
 	}
-	record := make(map[string]any, len(fields)+4)
+	record := make(map[string]any, len(fields))
 	for key, value := range fields {
 		switch key {
 		case "severity", "level", "timestamp", "time", "message", "msg", "service", "pid", "hostname":

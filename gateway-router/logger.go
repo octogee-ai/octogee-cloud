@@ -117,7 +117,7 @@ func (l *Logger) emit(level LogLevel, message string, fields map[string]any) {
 	if level < l.level {
 		return
 	}
-	entry := make(map[string]any, len(fields)+5)
+	entry := make(map[string]any, len(fields))
 	if l.gatewayID != "" {
 		entry["gatewayId"] = l.gatewayID
 	}

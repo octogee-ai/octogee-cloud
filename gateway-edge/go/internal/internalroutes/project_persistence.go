@@ -455,15 +455,29 @@ func userProjectCheckouts(user PersistenceUser) (map[string]projectRepository, e
 }
 
 func assertCheckpointDir(root, slug, project string) error {
-	userDir := filepath.Join(root, slug)
-	dirs := []string{root, userDir}
-	if project != "" {
-		dirs = append(dirs, filepath.Join(userDir, "projects"), filepath.Join(userDir, "projects", project))
+	errDir := errors.New("Project checkpoint directory is not confined")
+	info, err := os.Lstat(root)
+	if err != nil || !info.IsDir() {
+		return errDir
 	}
-	for _, d := range dirs {
-		st, err := os.Lstat(d)
+	dir, err := os.OpenRoot(root)
+	if err != nil {
+		return errDir
+	}
+	defer dir.Close()
+	parts := []string{slug}
+	if project != "" {
+		parts = append(parts, "projects", project)
+	}
+	rel := "."
+	for _, part := range parts {
+		if !filepath.IsLocal(part) || filepath.Base(part) != part || part == "." {
+			return errDir
+		}
+		rel = filepath.Join(rel, part)
+		st, err := dir.Lstat(rel)
 		if err != nil || !st.IsDir() {
-			return errors.New("Project checkpoint directory is not confined")
+			return errDir
 		}
 	}
 	return nil

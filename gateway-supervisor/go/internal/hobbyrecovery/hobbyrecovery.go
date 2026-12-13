@@ -330,9 +330,11 @@ func SealHobbyHome(ctx context.Context, input EnvelopeInput, tarReader io.Reader
 	if err != nil {
 		return Proof{}, err
 	}
-	authenticatedHeader := make([]byte, 4+len(encoded))
-	binary.BigEndian.PutUint32(authenticatedHeader[:4], uint32(len(encoded)))
-	copy(authenticatedHeader[4:], encoded)
+	if len(encoded) > 1<<24 {
+		return Proof{}, fmt.Errorf("archive header too large")
+	}
+	authenticatedHeader := binary.BigEndian.AppendUint32(nil, uint32(len(encoded)))
+	authenticatedHeader = append(authenticatedHeader, encoded...)
 
 	gcm, err := newStreamGCM(dataKey, nonce, authenticatedHeader, true)
 	if err != nil {

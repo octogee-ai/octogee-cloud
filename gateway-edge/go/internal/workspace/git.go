@@ -329,8 +329,20 @@ func DefaultGitRunner(ctx context.Context, cwd string, args []string, stdin stri
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	fullArgs := append(WorkspaceGitHardeningPins(), args...)
-	cmd := exec.CommandContext(runCtx, "git", fullArgs...)
+	if len(args) == 0 {
+		return "", &GitError{Code: ErrInternal, Message: "missing git subcommand"}
+	}
+	switch args[0] {
+	case "status", "diff", "diff-tree", "log", "branch", "switch", "add", "reset", "rm", "rev-parse", "ls-files", "ls-remote", "push", "ls-tree", "cat-file", "fetch", "merge-base", "merge", "rebase":
+	case "-c":
+		if len(args) < 5 || !strings.HasPrefix(args[1], "user.name=") || args[2] != "-c" || !strings.HasPrefix(args[3], "user.email=") || (args[4] != "commit" && args[4] != "rebase") {
+			return "", &GitError{Code: ErrInternal, Message: "invalid git identity options"}
+		}
+	default:
+		return "", &GitError{Code: ErrInternal, Message: "unsupported workspace git command"}
+	}
+	cmd := exec.CommandContext(runCtx, "git", WorkspaceGitHardeningPins()...)
+	cmd.Args = append(cmd.Args, args...)
 	cmd.Dir = cwd
 	cmd.Env = WorkspaceGitEnv(envSliceFromOS(), cwd)
 	if stdin != "" {

@@ -816,6 +816,10 @@ func (h *Handler) handleListUsageEvents(w http.ResponseWriter, r *http.Request) 
 		input.AfterSeq = *afterSeqPtr
 	}
 	if limitPtr != nil {
+		if *limitPtr < 1 || *limitPtr > 1000 {
+			http.Error(w, "invalid limit", http.StatusBadRequest)
+			return
+		}
 		input.Limit = int(*limitPtr)
 	}
 	res, err := h.deps.Ledger.ListUsageEvents(r.Context(), input)

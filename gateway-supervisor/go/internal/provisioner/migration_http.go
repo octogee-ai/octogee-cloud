@@ -528,7 +528,7 @@ func (m *MigrationHTTPState) HandlePrepareRsyncImport(w http.ResponseWriter, r *
 		m.mu.Unlock()
 	}()
 
-	tmpDir, err := os.MkdirTemp("", fmt.Sprintf("migration-rsync-%s-", env.MigrationID))
+	tmpDir, err := os.MkdirTemp("", "migration-rsync-")
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "prepare-rsync-import failed", "message": err.Error()})
 		return

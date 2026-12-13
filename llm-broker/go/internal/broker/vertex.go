@@ -316,7 +316,7 @@ func TranslateVertexMessagesRequest(body []byte, betaHeader string) (TranslatedV
 	if modelID == "" {
 		return TranslatedVertexRequest{}, &VertexRequestError{Message: fmt.Sprintf("vertex does not serve model %s", requestedModel)}
 	}
-	out := make(map[string]any, len(record)+2)
+	out := make(map[string]any, len(record))
 	for k, v := range record {
 		if k == "model" {
 			continue
@@ -357,7 +357,7 @@ func TranslateVertexChatCompletionsRequest(body []byte) (TranslatedVertexRequest
 	if modelID == "" {
 		return TranslatedVertexRequest{}, &VertexRequestError{Message: fmt.Sprintf("vertex does not serve model %s", requestedModel)}
 	}
-	out := make(map[string]any, len(record)+2)
+	out := make(map[string]any, len(record))
 	for k, v := range record {
 		out[k] = v
 	}

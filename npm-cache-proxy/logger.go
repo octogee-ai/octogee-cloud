@@ -197,7 +197,7 @@ func (l *ServiceLogger) emit(level logLevel, message string, fields map[string]a
 		return
 	}
 
-	entry := make(map[string]any, len(fields)+4)
+	entry := make(map[string]any, len(fields))
 	if gw := os.Getenv("GATEWAY_ID"); gw != "" {
 		if safeIdentifierPattern.MatchString(gw) {
 			entry["gatewayId"] = gw

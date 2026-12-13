@@ -208,7 +208,7 @@ func (s *TerminalConversationScope) Request(raw string) (string, bool) {
 		if _, has := params["sessionKey"]; has {
 			return "", false
 		}
-		next := make(map[string]any, len(params)+2)
+		next := make(map[string]any, len(params))
 		for k, v := range params {
 			next[k] = v
 		}
