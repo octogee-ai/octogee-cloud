@@ -366,12 +366,59 @@ async function resumePinnedVmInstance(
   if (vmDeploymentBecameRoutable(previousRuntime, activeVm)) deps.onVmDeploymentPublished(gatewayId);
 }
 
+function createRouteReconciler(
+  deps: Pick<VmGatewayRuntimeDeps, "namespace" | "log" | "store" | "routesConfigMap">,
+  kubectl: (args: string[], opts?: Parameters<KubectlSubprocess>[1]) => Promise<string>,
+): () => Promise<void> {
+  let routesTail: Promise<void> = Promise.resolve();
+  let refreshedRoutesVersion: string | undefined;
+
+  function reconcileRoutes(): Promise<void> {
+    const pending = routesTail.then(publishRoutes);
+    routesTail = pending.catch(() => undefined);
+    return pending;
+  }
+
+  async function publishRoutes(): Promise<void> {
+    const routes = vmRoutesFromRecords(await deps.store.fleetRegistry.list({ runtime: "gce-vm" }));
+    const manifest = JSON.stringify({
+      apiVersion: "v1",
+      kind: "ConfigMap",
+      metadata: {
+        name: deps.routesConfigMap,
+        namespace: deps.namespace,
+        labels: { "app.kubernetes.io/managed-by": "glm-controller", "octogee.ai/controller": "cowboy" },
+      },
+      data: { [VM_ROUTES_CONFIGMAP_KEY]: JSON.stringify(routes) },
+    });
+    const version = (await kubectl([
+      "apply", "-n", deps.namespace, "-f", "-", "-o", "jsonpath={.metadata.resourceVersion}",
+    ], { stdin: `${manifest}\n` })).trim();
+    deps.log(`[vm-gateway-runtime] routes reconciled: ${Object.keys(routes).length} VM gateway(s)`);
+    if (!version || version === refreshedRoutesVersion) return;
+
+    // A pod metadata update prompts kubelet to refresh its projected routes.
+    // The ConfigMap is authoritative and still propagates if the refresh fails.
+    try {
+      await kubectl([
+        "annotate", "pods", "-n", deps.namespace, "-l", "octogee.ai/vm-route-consumer=true",
+        `octogee.ai/vm-routes-version=${version}`, "--overwrite", "--request-timeout=3s",
+      ], { timeoutMs: 5_000 });
+      refreshedRoutesVersion = version;
+    } catch (error) {
+      deps.log(`[vm-gateway-runtime] route consumer refresh failed for version ${version}: ${String(error)}`);
+    }
+  }
+
+  return reconcileRoutes;
+}
+
 export function createVmGatewayRuntime(deps: VmGatewayRuntimeDeps): VmGatewayRuntime {
   const upgradeTimeout = deps.upgradeTimeout ?? "10m";
-  let routesTail: Promise<void> = Promise.resolve();
+  const reconcileRoutes = createRouteReconciler(deps, kubectl);
 
-  async function kubectl(args: string[], stdin?: string): Promise<string> {
-    const result = await deps.runKubectl(args, stdin === undefined ? undefined : { stdin });
+  async function kubectl(args: string[], opts?: Parameters<KubectlSubprocess>[1]): Promise<string> {
+    const result = await deps.runKubectl(args, opts);
     if (result.code !== 0) {
       throw new Error(`kubectl ${args.slice(0, 3).join(" ")} failed (code=${result.code}): ${result.stderr.trim() || result.stdout.trim()}`);
     }
@@ -398,29 +445,7 @@ export function createVmGatewayRuntime(deps: VmGatewayRuntimeDeps): VmGatewayRun
     if (rendered.code !== 0) {
       throw new Error(`helm template ${release} failed (code=${rendered.code}): ${rendered.stderr.trim() || rendered.stdout.trim()}`);
     }
-    return parseConcatenatedJson(await kubectl(["create", "--dry-run=client", "-o", "json", "-f", "-"], rendered.stdout));
-  }
-
-  function reconcileRoutes(): Promise<void> {
-    const pending = routesTail.then(publishRoutes);
-    routesTail = pending.catch(() => undefined);
-    return pending;
-  }
-
-  async function publishRoutes(): Promise<void> {
-    const routes = vmRoutesFromRecords(await deps.store.fleetRegistry.list({ runtime: "gce-vm" }));
-    const manifest = JSON.stringify({
-      apiVersion: "v1",
-      kind: "ConfigMap",
-      metadata: {
-        name: deps.routesConfigMap,
-        namespace: deps.namespace,
-        labels: { "app.kubernetes.io/managed-by": "glm-controller", "octogee.ai/controller": "cowboy" },
-      },
-      data: { [VM_ROUTES_CONFIGMAP_KEY]: JSON.stringify(routes) },
-    });
-    await kubectl(["apply", "-n", deps.namespace, "-f", "-"], `${manifest}\n`);
-    deps.log(`[vm-gateway-runtime] routes reconciled: ${Object.keys(routes).length} VM gateway(s)`);
+    return parseConcatenatedJson(await kubectl(["create", "--dry-run=client", "-o", "json", "-f", "-"], { stdin: rendered.stdout }));
   }
 
   const vmLifecycle = createVmLifecycle({

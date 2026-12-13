@@ -43,10 +43,10 @@ describe("the Mattermost callback router", () => {
     expect(key?.valueFrom?.secretKeyRef).toEqual({ name: "agent-control-router", key: "secret" });
   });
 
-  it("reads the VM routes table when the computer is enabled", () => {
-    const container = routerContainer({
+  it.each([true, false])("labels only pods mounting VM routes when computer.enabled is %s", (enabled) => {
+    const output = chart.helmTemplate({ sets: {
       ...IMAGE,
-      "global.computer.enabled": "true",
+      "global.computer.enabled": String(enabled),
       "global.computer.cidr": "10.8.0.0/16",
       "global.computer.projectId": "example",
       "global.computer.serviceAccountEmail": "vm@example.iam.gserviceaccount.com",
@@ -54,9 +54,16 @@ describe("the Mattermost callback router", () => {
       "global.computer.vmSpec.machineType": "n2-standard-2",
       "global.computer.bridge.image.tag": "aaaaaaa",
       "global.computer.bridge.image.digest": DIGEST,
-    });
-
-    expect(container.env).toContainEqual({ name: "GATEWAY_VM_ROUTES_FILE", value: "/etc/octogee/vm-routes/routes.json" });
+    } });
+    for (const router of ["gateway-router", "mattermost-callback-router"]) {
+      const { spec } = parse(findDoc(output, "Deployment", router)!);
+      const template = spec.template;
+      expect(template.metadata.labels["octogee.ai/vm-route-consumer"]).toBe(enabled ? "true" : undefined);
+      expect(spec.selector.matchLabels["octogee.ai/vm-route-consumer"]).toBeUndefined();
+      const env = template.spec.containers[0].env as RouterContainer["env"];
+      expect(env.find(entry => entry.name === "GATEWAY_VM_ROUTES_FILE")?.value)
+        .toBe(enabled ? "/etc/octogee/vm-routes/routes.json" : undefined);
+    }
   });
 
   it.each(["repository", "tag", "digest"])("stops at render when mattermostCallbackRouter.image.%s is empty", (field) => {
