@@ -224,6 +224,7 @@ import {
   mattermostProjectAccountSecretChange,
   updateMattermostAccountSecrets,
 } from "./mattermost-account-secrets.js";
+import { mattermostAccountReady, type MattermostAccountStatus } from "./mattermost-account-status.js";
 import { quarantineMalformedDefaultAgentMattermostAccount } from "./mattermost-default-agent-quarantine.js";
 import {
   activateMattermostRoutingAfterConfigPatch,
@@ -2225,12 +2226,12 @@ async function waitForAccountHealthy(
     attempt++;
     try {
       const snapshot = (await ctx.rpc.channelsStatus()) as {
-        channelAccounts?: Record<string, Array<{ accountId?: string; running?: boolean; connected?: boolean }>>;
+        channelAccounts?: { mattermost?: MattermostAccountStatus[] };
       };
       const entry = (snapshot.channelAccounts?.mattermost ?? []).find(
         (a) => a.accountId === accountId,
       );
-      if (entry?.running === true && entry.connected === true) return true;
+      if (mattermostAccountReady(entry)) return true;
     } catch (err) {
       ctx.log(
         `[verify:${slug}] attempt=${attempt} channels.status threw: ${

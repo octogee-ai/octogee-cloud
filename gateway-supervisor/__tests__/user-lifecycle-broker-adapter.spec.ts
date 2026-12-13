@@ -630,6 +630,25 @@ function configuredUserClient(): FleetBrokerClient {
   });
 }
 
+describe("coach account readiness", () => {
+  it("waits for bot authentication after socket open", async () => {
+    const account = { accountId: "alice-coach", running: true, connected: true };
+    const channelsStatus = vi.fn()
+      .mockResolvedValueOnce({ channelAccounts: { mattermost: [{ ...account, lifecycle: "starting" }] } })
+      .mockResolvedValue({ channelAccounts: { mattermost: [{ ...account, lifecycle: "ready" }] } });
+    const adapter = buildBrokeredLifecycleAdapter({ client: mkClient(), rpc: mkGatewayRpc({ channelsStatus }), log: vi.fn() });
+    vi.useFakeTimers();
+    try {
+      const ready = adapter.waitForAccountHealthy({ slug: "alice", timeoutMs: 5_000 });
+      await vi.advanceTimersByTimeAsync(2_000);
+      await expect(ready).resolves.toBe(true);
+      expect(channelsStatus).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("Isolated target runtime enablement", () => {
   it.each(["isolated", "shared"] as const)("reconciles %s durable membership after ACK and before enabling effects", async gatewayClass => {
     const isolated = gatewayClass === "isolated";

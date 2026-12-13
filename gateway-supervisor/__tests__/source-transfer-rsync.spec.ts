@@ -21,7 +21,7 @@ function transfer(mode: "pre" | "final", preparedArgs?: string[]) {
     [{ cwd: source, path: "customers/alice" }], "/unused/local-transfer-password", stage, mode,
   );
   execFileSync("rsync", [
-    "-a", "--relative", ...(mode === "final" ? ["--delete-delay"] : []),
+    "-a", "--relative", ...args.filter(arg => arg === "--delete-delay" || arg === "--checksum"),
     ...args.filter((arg) => arg.startsWith("--exclude=") || arg.startsWith("--filter=")),
     "customers/alice", `${stage}/`,
   ], { cwd: source });
@@ -34,6 +34,22 @@ function installStage() {
 
 beforeEach(() => { fs.rmSync(paths.root, { recursive: true, force: true }); });
 afterEach(() => { fs.rmSync(paths.root, { recursive: true, force: true }); });
+
+it("refreshes a same-length, same-time edit after pre-copy", () => {
+  const rel = "customers/alice/draft.txt";
+  const file = path.join(source, rel);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const write = (value: string) => {
+    fs.writeFileSync(file, value);
+    fs.utimesSync(file, 1700000000, 1700000000);
+  };
+  write("before");
+  transfer("pre");
+  expect(fs.readFileSync(path.join(stage, rel), "utf8")).toBe("before");
+  write("edited");
+  transfer("final");
+  expect(fs.readFileSync(path.join(stage, rel), "utf8")).toBe("edited");
+});
 
 describe("deferred project workspace transfer", () => {
   it("deletes a placeholder staged when its project appeared after pre-copy planning", () => {

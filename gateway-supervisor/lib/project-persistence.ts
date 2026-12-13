@@ -21,25 +21,55 @@ export async function persistSharedUserFiles(slug: string, deps: PersistenceClie
   return persistUserFiles(slug, deps);
 }
 
+export async function autosaveSharedUserFiles(slug: string, deps: PersistenceClientDeps = defaults): Promise<void> {
+  if (deps.env.GATEWAY_CLASS !== "shared" || !isValidUsername(slug)) throw new Error("Shared autosave requires its gateway identity and user slug");
+  return persistUserFiles(slug, deps, "autosave");
+}
+
 export async function checkpointBuilderWorkspace(slug: string, deps: PersistenceClientDeps = defaults): Promise<void> {
   if (!isValidUsername(slug) || userClaimSlug(deps.env) !== slug) throw new Error("workspace checkpoint requires this user's slug");
   return persistUserFiles(slug, deps, "checkpoint");
 }
 
-async function persistUserFiles(slug: string, deps: PersistenceClientDeps, route: "flush" | "checkpoint" = "flush"): Promise<void> {
+export async function sharedPersistenceIdle(slug: string, deps: PersistenceClientDeps = defaults): Promise<boolean> {
+  if (deps.env.GATEWAY_CLASS !== "shared" || !isValidUsername(slug)) return false;
+  try {
+    const response = await requestPersistence(slug, deps, "idle");
+    return response.ok && (await response.json() as { idle?: unknown }).idle === true;
+  } catch {
+    // Missing or incompatible edge, failed authentication or timeout. Require the ordinary full flush.
+    return false;
+  }
+}
+
+type SaveMode = "flush" | "checkpoint" | "autosave";
+
+async function requestPersistence(slug: string, deps: PersistenceClientDeps, mode: SaveMode | "idle"): Promise<Response> {
   const token = (await deps.readToken(deps.env.OCTOGEE_API_SA_TOKEN_PATH || "/var/run/secrets/octogee-gateway-broker/token")).trim();
   if (!token) throw new Error("project flush has no gateway credential");
-  const response = await deps.fetch(`${(deps.env.GATEWAY_EDGE_INTERNAL_URL || "http://127.0.0.1:3001").replace(/\/$/u, "")}/internal/projects/${route}`, {
+  const route = mode === "autosave" ? "flush" : mode;
+  return deps.fetch(`${(deps.env.GATEWAY_EDGE_INTERNAL_URL || "http://127.0.0.1:3001").replace(/\/$/u, "")}/internal/projects/${route}`, {
     method: "POST", headers: { "content-type": "application/json", "x-k8s-sa-token": token },
-    body: JSON.stringify({ slug }), signal: AbortSignal.timeout(10 * 60_000),
+    body: JSON.stringify(mode === "autosave" ? { slug, autosave: true } : { slug }), signal: AbortSignal.timeout(mode === "idle" ? 5_000 : 10 * 60_000),
   });
+}
+
+async function persistUserFiles(slug: string, deps: PersistenceClientDeps, mode: SaveMode = "flush"): Promise<void> {
+  const response = await requestPersistence(slug, deps, mode);
   if (!response.ok) {
-    if (route === "checkpoint") throw new Error("Workspace checkpoint could not be verified. Save pending workspace changes before retrying.");
+    if (mode === "checkpoint") throw new Error("Workspace checkpoint could not be verified. Save pending workspace changes before retrying.");
     throw new Error(`project remote save failed: HTTP ${response.status}; retain local work`);
   }
-  const result = await response.json() as { projects?: unknown; workspaceCheckpoint?: unknown };
-  if (!Number.isSafeInteger(result.projects) || Number(result.projects) < 0 ||
-      (route === "checkpoint" && result.workspaceCheckpoint !== true)) {
+  checkPersistenceReceipt(await response.json(), mode);
+}
+
+function checkPersistenceReceipt(result: {
+  projects?: unknown; workspaceCheckpoint?: unknown; deferred?: unknown;
+}, mode: SaveMode): void {
+  // A background tick can defer to the next roster read. Never acknowledge a deferred explicit flush.
+  if (mode === "autosave" && result.deferred === true && result.projects === 0) return;
+  if (result.deferred !== undefined || !Number.isSafeInteger(result.projects) || Number(result.projects) < 0 ||
+      (mode === "checkpoint" && result.workspaceCheckpoint !== true)) {
     throw new Error("project remote save acknowledgement is invalid");
   }
 }

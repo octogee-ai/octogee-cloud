@@ -27,6 +27,7 @@ import { isMigrationCertificatePem, rsyncTlsConnectProgram } from "../migration-
 import { sourceActivationReadinessJobId } from "../fleet-signature.js";
 import { readActivationManifest } from "../migration-activation-manifest.js";
 import { dlog, OPENCLAW_DIR } from "../config.js";
+import { sharedPersistenceIdle } from "../project-persistence.js";
 import { checkpointColdTranscripts } from "../transcript-checkpoint.js";
 import {
   USER_SYSTEM_CONFIG_TRANSFER,
@@ -141,11 +142,15 @@ function matchAnchorForFlush(
 async function tryAnchorOnlyFlush(
   deps: MigrationHandlerDeps,
   body: AnchorFlushRequestBody,
+  checkIdle: (slug: string) => Promise<boolean>,
 ): Promise<(FlushGatewayResponse & { anchorOnly: true; workspaceAnchorCommit: string; workspaceAnchorProjectCommits?: Record<string, string> }) | null> {
   const startedAt = Date.now();
+  const isShared = deps.adapter.isIsolatedGateway?.() === false;
+  // Once quiescing blocks new autosaves, drain earlier ticks via the regular flush if the queue is busy.
+  // A matching workspace HEAD alone cannot attest the separate project-agent saves.
+  if (isShared && !await checkIdle(body.slug)) return null;
   const matched = matchAnchorForFlush(await resolveCleanWorkspaceAnchor(deps, body.slug), body);
   if (!matched) return null;
-  const isShared = deps.adapter.isIsolatedGateway?.() === false;
   const cleanSystemCommit = !isShared && deps.readCleanSystemConfigCommit
     ? await deps.readCleanSystemConfigCommit(body.slug)
     : null;
@@ -175,7 +180,7 @@ function validateFlushSystemConfigCommit(reason: string, expectedSystemConfigCom
   return expectedSystemConfigCommit !== undefined ? "unexpected expectedSystemConfigCommit" : null;
 }
 
-export function createFlushHandler(deps: MigrationHandlerDeps): RequestHandler {
+export function createFlushHandler(deps: MigrationHandlerDeps, checkIdle = sharedPersistenceIdle): RequestHandler {
   const log = deps.log ?? provisionerLog;
   return (req, res, _next) => withLogContext({}, async () => {
     const body = parseAndVerifyJsonBody<AnchorFlushRequestBody>(req, res, deps, log);
@@ -194,7 +199,7 @@ export function createFlushHandler(deps: MigrationHandlerDeps): RequestHandler {
 
     try {
       if (reason === "migration-final" && body.anchorOnly === true) {
-        const anchorResponse = await tryAnchorOnlyFlush(deps, body);
+        const anchorResponse = await tryAnchorOnlyFlush(deps, body, checkIdle);
         if (anchorResponse) {
           logFlushResult(true, log, `migrationId=${body.migrationId} slug=${body.slug} ok=true anchorOnly=true durationMs=${anchorResponse.durationMs}`);
           res.status(200).json(anchorResponse);

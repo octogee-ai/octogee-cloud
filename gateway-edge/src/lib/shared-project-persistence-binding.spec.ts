@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { logger } from "@octogee/core/http/logging";
-import { persistSharedUserFiles } from "./project-persistence.js";
+import { persistSharedUserFiles, sharedPersistenceIdle } from "./project-persistence.js";
 
 let root: string;
 beforeEach(async () => {
@@ -92,4 +92,39 @@ it("commits shared repos concurrently with deduplicated readUser calls and sets 
     uid: "uid-alice", gatewayId: "shared-one", assignmentEpoch: 3,
     commits: { workspace: "a".repeat(40), demo: "b".repeat(40), assets: "c".repeat(40) },
   });
+});
+
+it("drains an existing autosave before final flush and defers a queued tick until serving again", async () => {
+  const d = deps();
+  const read = d.readUser.getMockImplementation()!;
+  let state: "serving" | "quiescing" = "serving";
+  d.readUser.mockImplementation(async slug => ({ ...await read(slug), checkpointState: state, projects: [] }));
+  let markEntered!: () => void;
+  let release!: () => void;
+  const entered = new Promise<void>(resolve => { markEntered = resolve; });
+  const finish = new Promise<void>(resolve => { release = resolve; });
+  const commit = d.commit.getMockImplementation()!;
+  d.commit.mockImplementationOnce(async (dir, opts) => {
+    markEntered();
+    await finish;
+    return commit(dir, opts);
+  });
+  const save = (autosave?: true) => persistSharedUserFiles({ root, slug: "alice", autosave }, d as never);
+  const existing = save(true);
+  await entered;
+  expect(sharedPersistenceIdle({ root, slug: "alice" })).toBe(false);
+  expect(sharedPersistenceIdle({ root, slug: "bob" })).toBe(true);
+  const final = save();
+  const next = save(true);
+  state = "quiescing";
+  release();
+  await expect(existing).resolves.toEqual({ projects: 0 });
+  await expect(final).resolves.toEqual({ projects: 0 });
+  await expect(next).resolves.toEqual({ projects: 0, deferred: true });
+  expect(d.commit).toHaveBeenCalledTimes(2);
+  expect(d.recordCheckpoint).toHaveBeenCalledTimes(2);
+  state = "serving";
+  await expect(save(true)).resolves.toEqual({ projects: 0 });
+  expect(d.recordCheckpoint).toHaveBeenCalledTimes(3);
+  expect(sharedPersistenceIdle({ root, slug: "alice" })).toBe(true);
 });

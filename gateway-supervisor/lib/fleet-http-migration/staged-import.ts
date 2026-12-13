@@ -191,6 +191,7 @@ export async function deliverStagedImport(input: StagedImportInput) {
   }
   const deferAgentState = input.mode === "pre" && (!input.activation || input.activation.live);
   const copyOptions = {
+    mode: input.mode,
     baselineEntries: session.baselineEntries,
     deferAgentState,
     stagedEntries: input.stagedEntries,

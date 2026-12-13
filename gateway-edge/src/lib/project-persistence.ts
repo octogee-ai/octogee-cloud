@@ -17,7 +17,7 @@ import type { WorkspaceBlobTarget } from "@octogee/core/workspace/workspace-blob
 import { PROJECT_AGENT_WORKSPACE_PARTS, giteaProjectCheckoutRepository, githubCheckpointBranch, projectCheckoutEnabled, type CheckoutRepository } from "@octogee/shared/types/project";
 import { isDeepStrictEqual } from "node:util";
 
-type PersistenceUser = Pick<FleetBrokerUserSnapshot, "uid" | "slug" | "gatewayId" | "status" | "projects" | "projectAgents"> & { checkpointEpoch: number };
+type PersistenceUser = Pick<FleetBrokerUserSnapshot, "uid" | "slug" | "gatewayId" | "status" | "projects" | "projectAgents"> & { checkpointEpoch: number; checkpointState?: FleetBrokerAssignmentRosterEntry["state"] };
 
 interface ProjectPersistenceDeps {
   readUser: (slug: string) => Promise<PersistenceUser>;
@@ -43,6 +43,11 @@ const defaults: ProjectPersistenceDeps = {
 
 const persistenceTails = new Map<string, Promise<void>>();
 const PERSISTENCE_QUEUE_WAIT_MS = 60_000;
+
+// A quiesced Shared source may skip the explicit flush only once previously admitted saves have settled.
+export function sharedPersistenceIdle(input: { root: string; slug: string }): boolean {
+  return !persistenceTails.has(path.resolve(input.root, input.slug));
+}
 
 async function waitForPreviousPersistence(previous: Promise<void>): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -109,7 +114,8 @@ async function readPersistenceUser(slug: string): Promise<PersistenceUser> {
     post("assignment-roster", { revisionId: gatewayId }) as Promise<{ assignments?: FleetBrokerAssignmentRosterEntry[] }>,
   ]);
   assertPersistenceUser(user, { uid, slug, gatewayId });
-  return { ...user, checkpointEpoch: checkpointAssignmentEpoch(assignments, uid) };
+  const assignment = checkpointAssignment(assignments, uid);
+  return { ...user, checkpointEpoch: assignment.epoch, checkpointState: assignment.state };
 }
 
 function assertPersistenceUser(user: FleetBrokerUserSnapshot | undefined, expected: { uid: string; slug: string; gatewayId: string }): asserts user is FleetBrokerUserSnapshot {
@@ -119,13 +125,13 @@ function assertPersistenceUser(user: FleetBrokerUserSnapshot | undefined, expect
   }
 }
 
-function checkpointAssignmentEpoch(assignments: FleetBrokerAssignmentRosterEntry[] | undefined, uid: string): number {
+function checkpointAssignment(assignments: FleetBrokerAssignmentRosterEntry[] | undefined, uid: string): FleetBrokerAssignmentRosterEntry {
   const owned = assignments?.filter(row => row.uid === uid);
   if (!owned || owned.length !== 1 || !["serving", "quiescing"].includes(owned[0].state) ||
       !Number.isSafeInteger(owned[0].epoch) || owned[0].epoch < 0) {
     throw new Error("Project checkpoint canonical assignment is unavailable");
   }
-  return owned[0].epoch;
+  return owned[0];
 }
 
 async function recordWorkspaceCheckpoint(input: {
@@ -260,9 +266,14 @@ async function mapWithConcurrency<T, R>(
   return results;
 }
 
-export async function persistSharedUserFiles(input: { root: string; slug: string }, deps: SharedPersistenceDeps = sharedDefaults): Promise<{ projects: number }> {
+export async function persistSharedUserFiles(
+  input: { root: string; slug: string; autosave?: true }, deps: SharedPersistenceDeps = sharedDefaults,
+): Promise<{ projects: number; deferred?: true }> {
   return serializePersistence(input, async () => {
     const user = await deps.readUser(input.slug);
+    // Check *inside* the queue. A tick selected while serving can run after the final migration flush.
+    // Explicit flushes must still save and acknowledge a quiescing assignment.
+    if (input.autosave && user.checkpointState !== "serving") return { projects: 0, deferred: true as const };
     await saveGithubProjectAgents(input, user, deps.readUser);
     const projects = sharedGiteaProjects(user);
     const workspace: ProjectRepository = { repo: "workspace", checkout: { kind: "workspace" } };

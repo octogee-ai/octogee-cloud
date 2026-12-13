@@ -12,7 +12,9 @@ const GIT_METADATA_LOCK_FILTER_ARGS = [
 ];
 
 export function sourceTransferRsyncArgs(sources: TransferSource[], passwordFile: string, destination: string, mode?: string): string[] {
- return ['-a', '--relative', ...(mode === 'final' ? ['--delete-delay'] : []), '--ignore-missing-args', '--compress', '--compress-choice=zstd', '--checksum-choice=xxh128', ...LIVE_AGENT_STORE_EXCLUDE_ARGS, ...CODEX_STORE_EXCLUDE_ARGS, ...CODEX_TEMP_EXCLUDE_ARGS, ...SQLITE_CARRY_EXCLUDE_ARGS, ...GIT_METADATA_LOCK_FILTER_ARGS, ...sources.flatMap(deferredProjectPlaceholderExcludes), '--password-file', passwordFile, ...sources.map(source => `${path.resolve(source.cwd)}/./${source.path.split(path.sep).join('/')}`), destination];
+ // The stage retains pre-copy files. A final edit can have the same size and mtime.
+ const finalOptions = mode === 'final' ? ['--delete-delay', '--checksum'] : [];
+ return ['-a', '--relative', ...finalOptions, '--ignore-missing-args', '--compress', '--compress-choice=zstd', '--checksum-choice=xxh128', ...LIVE_AGENT_STORE_EXCLUDE_ARGS, ...CODEX_STORE_EXCLUDE_ARGS, ...CODEX_TEMP_EXCLUDE_ARGS, ...SQLITE_CARRY_EXCLUDE_ARGS, ...GIT_METADATA_LOCK_FILTER_ARGS, ...sources.flatMap(deferredProjectPlaceholderExcludes), '--password-file', passwordFile, ...sources.map(source => `${path.resolve(source.cwd)}/./${source.path.split(path.sep).join('/')}`), destination];
 }
 
 function deferredProjectPlaceholderExcludes(source: TransferSource): string[] {

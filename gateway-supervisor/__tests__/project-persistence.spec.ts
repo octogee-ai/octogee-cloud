@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { checkpointBuilderWorkspace, persistUserProjects, persistSharedUserFiles, persistAssignedSharedUsers, startProjectAutosave } from "../lib/project-persistence.js";
+import { autosaveSharedUserFiles, checkpointBuilderWorkspace, persistUserProjects, persistSharedUserFiles, persistAssignedSharedUsers, sharedPersistenceIdle, startProjectAutosave } from "../lib/project-persistence.js";
 import { withUserClaim } from "./helpers/user-claim.js";
 
 afterEach(() => vi.useRealTimers());
@@ -17,6 +17,29 @@ describe("project remote save client", () => {
     await expect(persistSharedUserFiles("alice", deps)).rejects.toThrow(/acknowledgement/);
     await expect(persistSharedUserFiles("alice", { ...deps, env: { GATEWAY_CLASS: "isolated" } })).rejects.toThrow(/identity/);
   });
+  it("defers only background ticks and retries with the next Shared roster", async () => {
+    const deps = { env: { GATEWAY_CLASS: "shared" }, readToken: vi.fn(async () => "fixture"),
+      fetch: vi.fn(async () => Response.json({ projects: 0, deferred: true })) };
+    await autosaveSharedUserFiles("alice", deps);
+    expect(deps.fetch).toHaveBeenCalledWith("http://127.0.0.1:3001/internal/projects/flush",
+      expect.objectContaining({ body: JSON.stringify({ slug: "alice", autosave: true }) }));
+    await expect(persistSharedUserFiles("alice", deps)).rejects.toThrow(/acknowledgement/);
+    deps.fetch.mockResolvedValueOnce(Response.json({ projects: 1 }));
+    await autosaveSharedUserFiles("alice", deps);
+    expect(deps.fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it("allows the anchor shortcut only with a positive Shared queue acknowledgment", async () => {
+    const deps = { env: { GATEWAY_CLASS: "shared" }, readToken: vi.fn(async () => "fixture"),
+      fetch: vi.fn(async () => Response.json({ idle: true })) };
+    expect(await sharedPersistenceIdle("alice", deps)).toBe(true);
+    expect(deps.fetch).toHaveBeenCalledWith("http://127.0.0.1:3001/internal/projects/idle",
+      expect.objectContaining({ body: JSON.stringify({ slug: "alice" }) }));
+    deps.fetch.mockResolvedValueOnce(Response.json({ idle: false })).mockResolvedValueOnce(Response.json({ projects: 0 }))
+      .mockResolvedValueOnce(new Response("", { status: 404 })).mockRejectedValueOnce(new Error("offline"));
+    for (let attempt = 0; attempt < 4; attempt++) expect(await sharedPersistenceIdle("alice", deps)).toBe(false);
+  });
+
   it("reads each fresh Shared roster and isolates one user's remote-save failure", async () => {
     const readUsers = vi.fn().mockResolvedValueOnce([{ slug: "alice" }, { slug: "bob" }]).mockResolvedValueOnce([{ slug: "bob" }]);
     const persist = vi.fn().mockRejectedValueOnce(new Error("offline")).mockResolvedValue(undefined);

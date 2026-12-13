@@ -1,7 +1,7 @@
 import { startGatewayScheduleObserver } from "../lib/gateway-schedule-observer.js";
 import "../src/main.js";
 import { createBrokeredProjectBlobHydrator } from "../lib/project-blob-materialization.js";
-import { checkpointBuilderWorkspace, persistUserProjects, persistSharedUserFiles, persistAssignedSharedUsers, startProjectAutosave } from "../lib/project-persistence.js";
+import { autosaveSharedUserFiles, checkpointBuilderWorkspace, persistUserProjects, persistSharedUserFiles, persistAssignedSharedUsers, startProjectAutosave } from "../lib/project-persistence.js";
 import { createServiceLogger } from "@octogee/shared/server/service-logger";
 const runtimeLogger = createServiceLogger("provisioner");
 import { CONFIG_RELOAD_DEADLINE_MS } from "@octogee/shared/types/fleet-controller";
@@ -454,7 +454,7 @@ async function main(): Promise<void> {
   // :18789; GATEWAY-SIMPLE-ROLL-SPEC).
   if (builderSlug) startUserServices(builderSlug);
   const sharedAutosave = GATEWAY_CLASS === "shared" ? startProjectAutosave({
-    save: createSharedAutosave(brokerClient, persistSharedUserFiles, log), log,
+    save: createSharedAutosave(brokerClient, autosaveSharedUserFiles, log), log,
   }) : undefined;
 
   const blobSyncTimer = startBlobSyncLoop({
