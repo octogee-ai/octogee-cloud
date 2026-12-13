@@ -4,8 +4,8 @@ import { describe, expect, it, vi } from "vitest";
 vi.mock("@octogee/core/http/logging", () => ({ logger: { error: vi.fn() } }));
 import { createChannelAgentReadinessRouter } from "./channel-agent-readiness.js";
 const channelId = "a".repeat(26);
-function setup() {
-  const authorization = { gatewayId: "gateway-alice", workspaceId: "alice", project: null,
+function setup(vmStartedAt?: number) {
+  const authorization = { vmStartedAt, gatewayId: "gateway-alice", workspaceId: "alice", project: null,
     channelId, agentId: "octogee-alice-coach", agentMmUserId: "b".repeat(26), peerKind: "group" };
   const authorize = vi.fn(async () => ({ kind: "authorized" as const, authorization }));
   const read = vi.fn(async () => false);
@@ -25,6 +25,12 @@ describe("channel Agent readiness route", () => {
     expect(r.body).toEqual({ channelId, agentMmUserId: "b".repeat(26), ready });
     expect(h.authorize).toHaveBeenCalledWith({ gatewayId: "gateway-alice", channelId, authorization: "Bearer caller" });
     expect(h.read).toHaveBeenCalledWith({ workspaceId: "alice", project: null, channelId, agentId: "octogee-alice-coach", peerKind: "group" });
+  });
+  it("passes only the broker VM time to the local check and keeps it private", async () => {
+    const h = setup(120_000);
+    const r = await request(h.app).get(path + "?vmStartedAt=1");
+    expect(h.read).toHaveBeenCalledWith(expect.objectContaining({ vmStartedAt: 120_000 }));
+    expect(r.body).toEqual({ channelId, agentMmUserId: "b".repeat(26), ready: false });
   });
   it.each(["not_found", "unauthenticated"])("never reads native configuration for broker refusal: %s", async (kind) => {
     const h = setup(); h.authorize.mockResolvedValue({ kind } as never);

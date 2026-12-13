@@ -2,6 +2,8 @@ import type { WebSocket } from "ws";
 import type { UpstreamRpcClient } from "../chat-proxy/openclaw/bridge-upstream-rpc.js";
 
 export interface ChannelAgentScope {
+  /** Last VM start or resume observed by the fleet, in Unix milliseconds. */
+  vmStartedAt?: number;
   workspaceId: string;
   project: string | null;
   channelId: string;
@@ -37,7 +39,12 @@ function record(value: unknown): Record<string, unknown> {
     ? value as Record<string, unknown> : {};
 }
 
-export function channelAgentReady(scope: ChannelAgentScope, snapshot: ReadinessSnapshot): boolean {
+// Mattermost checks the socket every 30s and allows 10s for a pong. Give a
+// restored connection one check plus 5s scheduling margin. A healthy socket
+// can survive a pause and never repeat authentication, so do not wait forever.
+const RESUMED_SOCKET_CHECK_MS = 45_000;
+
+export function channelAgentReady(scope: ChannelAgentScope, snapshot: ReadinessSnapshot, now = Date.now()): boolean {
   const state = record(snapshot.config);
   if (typeof state.configRevisionHash !== "string" || !state.configRevisionHash ||
       state.appliedConfigHash !== state.configRevisionHash) return false;
@@ -65,6 +72,11 @@ export function channelAgentReady(scope: ChannelAgentScope, snapshot: ReadinessS
   const accounts = record(record(snapshot.channels).channelAccounts).mattermost;
   return routed && Array.isArray(accounts) && accounts.some((value) => {
     const account = record(value);
+    // A resumed VM can still report the previous connection as ready.
+    if (account.ingressUnavailable === true) return false;
+    if (scope.vmStartedAt !== undefined && now - scope.vmStartedAt < RESUMED_SOCKET_CHECK_MS &&
+        (typeof account.lastConnectedAt !== "number" ||
+         !Number.isSafeInteger(account.lastConnectedAt) || account.lastConnectedAt < scope.vmStartedAt)) return false;
     // Socket open can precede bot authentication. Older connectors omit lifecycle.
     return account.accountId === accountId && account.running === true && account.connected === true &&
       (account.lifecycle === undefined || account.lifecycle === "ready");

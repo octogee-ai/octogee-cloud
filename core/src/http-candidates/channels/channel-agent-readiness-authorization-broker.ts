@@ -27,9 +27,14 @@ function validAgentId(value: unknown): value is string {
   return typeof value === "string" && value.length <= 256 && value.trim().length > 0;
 }
 
+function validVmStart(value: unknown): value is number | undefined {
+  return value === undefined || (typeof value === "number" && Number.isSafeInteger(value) && value > 0);
+}
+
 function parseAuthorization(value: unknown, request: ChannelReadinessAuthorizationRequest): ChannelReadinessAuthorization | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const body = value as Record<string, unknown>;
+  if (!validVmStart(body.vmStartedAt)) return null;
   if (body.gatewayId !== request.gatewayId || body.channelId !== request.channelId ||
       !isValidUsername(body.workspaceId) ||
       (body.project !== null && !isValidProjectId(body.project)) ||
@@ -39,6 +44,7 @@ function parseAuthorization(value: unknown, request: ChannelReadinessAuthorizati
   return {
     gatewayId: request.gatewayId, channelId: request.channelId,
     workspaceId: body.workspaceId, project: body.project,
+    vmStartedAt: body.vmStartedAt,
     peerKind: body.peerKind, agentId: body.agentId, agentMmUserId: body.agentMmUserId,
   };
 }
