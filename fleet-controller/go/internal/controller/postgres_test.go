@@ -268,6 +268,7 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	t.Run("lease transitions", func(t *testing.T) { verifyPostgresLeases(t, &d, uid) })
 	t.Run("shared-moves", func(t *testing.T) { testSharedMoves(t, db) })
 	t.Run("shared-scaler", func(t *testing.T) { testSharedScaler(t, db) })
+	t.Run("source-recovery", func(t *testing.T) { testSourceRecovery(t, db) })
 }
 
 func verifyPostgresLeases(t *testing.T, d *deploymentReconciler, uid string) {

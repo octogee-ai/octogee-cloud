@@ -1108,10 +1108,6 @@ func handleReleaseStatus(deps *ServerDeps) http.HandlerFunc {
 	}
 }
 
-func handleRecoverGatewaySource(deps *ServerDeps) http.HandlerFunc {
-	return handleRecoverGatewayAction(deps, "recover-source")
-}
-
 func handleRecoverGatewayRestore(deps *ServerDeps) http.HandlerFunc {
 	return handleRecoverGatewayAction(deps, "recover-restore")
 }

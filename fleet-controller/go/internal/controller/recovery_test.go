@@ -1,0 +1,135 @@
+package controller
+
+import (
+	"encoding/json"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/sourcerecovery"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
+)
+
+func TestRecoveryTemplateDrift(t *testing.T) {
+	images := recoveryMap{"gateway": "new", "gateway-edge": "edge"}
+	original := recoveryMap{"gateway": "old", "gateway-edge": "edge"}
+	row := recoveryMap{"name": "gateway", "image": "old"}
+	spec := recoveryMap{"containers": []any{row, recoveryMap{"name": "gateway-edge", "image": "edge"}}}
+	v := kube.K8sObject{Spec: recoveryMap{"template": recoveryMap{"spec": spec}}}
+	patch, e := recoveryPatch(v, true, original, images)
+	if e != nil || len(patch) != 2 || patch[0]["op"] != "test" || patch[0]["value"] != "old" || patch[1]["value"] != "new" {
+		t.Fatalf("bad template patch: %v %v", patch, e)
+	}
+	row["image"] = "other"
+	if _, e = recoveryPatch(v, true, original, images); e == nil {
+		t.Fatal("accepted outside update")
+	}
+	row["image"] = "new"
+	if p, e := recoveryPatch(v, true, original, images); e != nil || len(p) > 0 {
+		t.Fatal("not idempotent")
+	}
+	v.Metadata = kube.ObjectMeta{Name: "octogee-gateway-shared", UID: "dep", ResourceVersion: "2", Namespace: "test"}
+	v.Spec["replicas"] = 1
+	r := sourceRepair{gw: "shared", d: &deploymentReconciler{namespace: "test"}, images: images}
+	receipt := recoveryMap{"workload": recoveryMap{"deploymentName": v.Metadata.Name, "deploymentUid": "dep"}}
+	if e := r.checkResumed(v, receipt); e != nil {
+		t.Fatal(e)
+	}
+	v.Spec["paused"] = true
+	if e := r.checkResumed(v, receipt); e == nil {
+		t.Fatal("accepted paused deployment")
+	}
+	delete(v.Spec, "paused")
+	v.Metadata.UID = "replaced"
+	if e := r.checkResumed(v, receipt); e == nil {
+		t.Fatal("accepted replacement deployment")
+	}
+	v.Metadata.UID = "dep"
+	row["image"] = "other"
+	if e := r.checkResumed(v, receipt); e == nil {
+		t.Fatal("accepted changed deployment image")
+	}
+	spec["containers"] = []any{row, row}
+	if _, e = recoveryPatch(v, true, original, images); e == nil {
+		t.Fatal("accepted changed container roster")
+	}
+}
+
+func testSourceRecovery(t *testing.T, db *platformstate.Store) {
+	check := func(e error) {
+		t.Helper()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	ctx := t.Context()
+	gw, uid, slug, epoch := "shared-recovery", "recover-user", "recover", 7
+	now := time.Now().UnixMilli()
+	sha, oc := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	payload := recoveryMap{"imageRepository": "repo/gateway", "imageTag": "a@sha256:" + strings.Repeat("1", 64), "gatewayEdgeImage": recoveryMap{"imageRepository": "repo/edge", "imageTag": "a@sha256:" + strings.Repeat("2", 64)}, "openclawSourceSha": oc}
+	auth := fixtureAuthority{release: adminapi.ResolvedGatewayRelease{SourceSHA: sha, OpenClawSourceSHA: oc, Payload: payload}}
+	check(db.Gateways.CreateRoot(ctx, recoveryMap{"gatewayId": gw, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "draining", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
+	check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: gw, Release: 1, CreatedAt: 1, CreatedBy: "fixture", Payload: payload, PayloadHash: strings.Repeat("f", 64)}))
+	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: 1}))
+	check(db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: slug, Persona: recoveryMap{"name": "Test"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
+	check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: gw, UID: uid, Slug: slug, Epoch: epoch, State: "serving", Source: "onboarding", CreatedAt: 1, UpdatedAt: 1}))
+	check(db.Users.Patch(ctx, uid, recoveryMap{"openclaw": recoveryMap{"status": "complete"}, "gateway": recoveryMap{"gatewayId": gw, "gatewayAssignedAt": 2}}, nil))
+	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", ReleaseAuthority: auth}).Handler()
+	request := func(want int) string {
+		req := httptest.NewRequest("POST", "/api/admin/gateways/"+gw+"/recover-source", strings.NewReader(`{"sourceSha":"`+sha+`"}`))
+		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("want %d got %d %s", want, rec.Code, rec.Body.String())
+		}
+		var result recoveryMap
+		check(json.Unmarshal(rec.Body.Bytes(), &result))
+		return textField(result, "operationId")
+	}
+	request(409)
+	agent := "octogee-" + slug + "-coach"
+	check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: agent, GatewayID: &gw, AssignmentEpoch: &epoch, StoreID: "11111111-1111-1111-1111-111111111111", Schema: "agent_recover", RecordedAt: 1}))
+	id := request(202)
+	op, e := db.Journal.GetOperation(ctx, id)
+	check(e)
+	if op == nil || op.Kind != "restart-gateway" || len(selectOperations([]platformstate.OperationRecord{*op}, now)) != 1 {
+		t.Fatal("repair is not executable")
+	}
+	check(db.Journal.PatchOperation(ctx, id, recoveryMap{"status": "running", "startedAt": now}, opFence(*op)))
+	op, e = db.Journal.GetOperation(ctx, id)
+	check(e)
+	in := nestedMap(op.Input, "sourceRecovery")
+	d := &deploymentReconciler{store: db, now: time.Now, env: map[string]string{"BUILD_SHA": sha}}
+	r := sourceRepair{d: d, gw: gw, op: *op, input: in, images: nestedMap(in, "images"), payload: nestedMap(in, "payload"), pod: kube.ObjectMeta{UID: "pod", Name: "name"}}
+	check(r.verifyRegistry(ctx, auth))
+	check(r.check(ctx))
+	w := recoveryWorkload{}
+	target := recoveryMap{"podUid": "pod", "podName": "name", "sourceSha": sha, "agents": r.authority.Agents, "images": r.images, "postgresAgentStores": r.authority.Stores, "schedulerStateRecovery": true, "workload": w.identity()}
+	fence := recoveryMap{"kind": "source-recovery", "attemptId": id, "auditId": id, "phase": "dispatched", "startedAt": now, "gatewayId": gw, "target": target, "doctor": recoveryMap{"requestId": id}, "installedImage": recoveryMap{"podUid": "pod", "gatewayImageId": r.images["gateway"], "verifiedAt": now}}
+	check(db.Gateways.CompareAndSetRuntimeRestartFence(ctx, gw, nil, fence))
+	for _, action := range []string{"claim", "doctor-complete", "healthy"} {
+		r.fence = nil
+		check(r.check(ctx))
+		_, next, e := r.authority.Doctor(r.fence, in, sourcerecovery.Boot{Action: action, Gateway: gw, UID: "pod", Pod: "name", Release: "key", Request: id, Verified: []string{agent}, Now: now})
+		check(e)
+		if next != nil {
+			check(db.Gateways.CompareAndSetRuntimeRestartFence(ctx, gw, r.fence, next))
+		}
+	}
+	check(r.finish(ctx, w, recoveryMap{"health": true, "attemptId": id, "bootId": "boot", "version": 1}))
+	if e = r.finish(ctx, w, nil); e == nil {
+		t.Fatal("accepted old claim")
+	}
+	root, e := db.Gateways.GetRoot(ctx, gw)
+	check(e)
+	cur, e := db.Journal.GetOperation(ctx, id)
+	check(e)
+	if root.RuntimeRestartFence != nil || root.DesiredRelease != 2 || *root.LiveRelease != 1 || number(nestedMap(cur.SourceRuntimeRecovery, "release")["release"]) != 2 {
+		t.Fatal("recovery receipt or release missing")
+	}
+}

@@ -594,7 +594,11 @@ func (r *GatewaysRepo) CompareAndSetRuntimeRestartFence(ctx context.Context, gat
 	if next != nil {
 		nextVal = next
 	}
-	fences := []FenceCheck{{Fence: "runtimeRestartFence", Column: &gwColRestartFence, Match: FenceEquals, Expected: expected}}
+	var expectedValue any
+	if expected != nil {
+		expectedValue = expected
+	}
+	fences := []FenceCheck{{Fence: "runtimeRestartFence", Column: &gwColRestartFence, Match: FenceEquals, Expected: expectedValue}}
 	return UpdateRecord(ctx, r.session, "gateways.roots.compareAndSetRuntimeRestartFence", RecordTarget{Table: gatewaysTable, Key: []any{gatewayID}}, map[string]any{
 		"runtimeRestartFence": nextVal,
 	}, fences)
