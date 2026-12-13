@@ -29,6 +29,9 @@ func (deps *ServerDeps) lookupSizing(ctx context.Context, uid string) (*string, 
 		}
 		return &key, nil
 	}
+	if deps.AccountMeta == nil {
+		return nil, nil
+	}
 	if meta, ok := deps.AccountMeta.Get(uid); ok {
 		key := ptrStringValue(meta.SizingKey)
 		return &key, nil

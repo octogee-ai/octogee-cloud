@@ -52,11 +52,24 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 		check(db.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"status": "complete"}, "gateway": map[string]any{"gatewayId": from, "gatewayAssignedAt": 100}}, nil))
 		check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: agent, GatewayID: &from, AssignmentEpoch: &epoch, StoreID: fmt.Sprintf("12345678-1234-1234-1234-%012d", i), Schema: fmt.Sprintf("agent_fixture_%d", i), RecordedAt: 100}))
 		var id string
+		deps := adminapi.ServerDeps{Store: db, Now: time.Now}
+		reconcile := func() {
+			users, err := db.Users.ListPendingPlacement(ctx)
+			check(err)
+			for i := range users {
+				if users[i].UID == uid {
+					check(deps.ReconcileActivation(ctx, &users[i]))
+					return
+				}
+			}
+			t.Fatal("missing pending placement")
+		}
 		if builder {
 			id = "builder-activate-" + to + "-g1"
-			check(db.Users.SetActivationLease(ctx, uid, map[string]any{"leaseId": "lease", "generation": 1, "sourceGatewayId": from, "sourceAssignmentEpoch": epoch, "targetGatewayId": to, "activationOperationId": id, "status": "activating"}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
-			_, err := (adminapi.PlacementMove{UID: uid, Slug: slug, From: from, To: to, ID: id, Source: "builder-activation-lease"}).Enqueue(ctx, db, time.Now().UnixMilli(), false, true)
-			check(err)
+			check(db.Users.SetActivationLease(ctx, uid, map[string]any{"leaseId": "lease", "generation": 1, "sourceGatewayId": from, "sourceAssignmentEpoch": epoch, "targetGatewayId": to, "status": "provisioning"}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
+			check(db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "fleet-controller", "placementAutomationYieldedAt": nil}, ""))
+			reconcile()
+			reconcile()
 		} else if which == "ok" {
 			a, err := db.Gateways.GetAssignment(ctx, from, uid)
 			check(err)
@@ -227,8 +240,14 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 		} else if op.Status != "succeeded" || op.CutoverCommittedAt == nil || sends["verify"] != 1 || sends["unmount-"+from] != 1 || sends["resume"] != 0 || sends["prepare-rsync-import-final"] != attempts {
 			t.Fatalf("%s cutover failed: %v %+v", which, sends, op)
 		}
+		if builder {
+			reconcile()
+		}
 		u, err := db.Users.Get(ctx, uid)
 		check(err)
+		if builder && u.ActivationLease["status"] != "active" {
+			t.Fatal("activation not complete", u.ActivationLease)
+		}
 		owner := to
 		if rollback {
 			owner = from

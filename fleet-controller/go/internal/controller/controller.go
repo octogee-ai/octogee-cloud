@@ -433,6 +433,8 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		})
 
 		runner := loops.NewBackgroundLoopRunner(logger)
+		placement := &adminapi.ServerDeps{Store: store, ReadSizingKey: readSizingKey, VerifyHome: deployments.verifyHome, Now: nowFn}
+		_ = runner.Register(loops.BackgroundLoopSpec{Name: "activation-placement", Interval: 5 * time.Second, Tick: placement.ReconcilePlacement})
 		_ = runner.Register(loops.BackgroundLoopSpec{Name: "journal-operations", Interval: 5 * time.Second, Tick: deployments.operationTick})
 		_ = runner.Register(loops.BackgroundLoopSpec{
 			Name:     "heartbeat-poller",
