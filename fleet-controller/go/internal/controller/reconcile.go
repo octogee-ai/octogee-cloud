@@ -56,6 +56,7 @@ func sameHeartbeat(stored, next map[string]any, now int64) bool {
 }
 
 type deploymentReconciler struct {
+	initializeSharedConfig    func(context.Context, string, string, int64, int64) (string, error)
 	registry                  *registryAuthority
 	releaseEnvironment        string
 	routesMu                  sync.Mutex

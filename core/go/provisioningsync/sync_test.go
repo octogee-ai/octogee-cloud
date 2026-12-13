@@ -188,3 +188,31 @@ func TestPostgresUserProjection(t *testing.T) {
 		t.Fatal("foreign slug accepted", err)
 	}
 }
+
+func TestInitializeSharedSystemConfig(t *testing.T) {
+	token := t.TempDir() + "/token"
+	if err := os.WriteFile(token, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sha := strings.Repeat("a", 40)
+	for _, tc := range []struct {
+		reply, want string
+		ok          bool
+	}{
+		{`{"commit":"` + sha + `"}`, sha, true}, {`{"commit":null}`, "", true}, {`{}`, "", false}, {`{"commit":"invalid"}`, "", false},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body object
+			if r.Method != "POST" || r.URL.Path != "/v1/users/user1/provisioning/initial-shared-system-config" || r.Header.Get("Authorization") != "Bearer fixture" || json.NewDecoder(r.Body).Decode(&body) != nil || len(body) != 3 || body["slug"] != "alice" || body["startedAt"] != float64(10) || body["gitCreatedAt"] != float64(20) {
+				t.Error("unexpected initialization request")
+			}
+			fmt.Fprint(w, tc.reply)
+		}))
+		s := &Sync{client: srv.Client(), tokenPath: token, base: srv.URL}
+		got, err := s.InitializeSharedSystemConfig(t.Context(), "user1", "alice", 10, 20)
+		srv.Close()
+		if got != tc.want || (err == nil) != tc.ok {
+			t.Errorf("response %s got %s err %v", tc.reply, got, err)
+		}
+	}
+}

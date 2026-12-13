@@ -167,3 +167,29 @@ func (s *Sync) ListProvisionings(ctx context.Context, q map[string]string) (obje
 	}
 	return out, nil
 }
+
+var initialCommit = regexp.MustCompile("^[a-f0-9]{40}$")
+
+func (s *Sync) InitializeSharedSystemConfig(ctx context.Context, uid, slug string, startedAt, gitCreatedAt int64) (string, error) {
+	path := userPath(uid)
+	if path == "" || !platformstate.ValidUsername(slug) || startedAt <= 0 || gitCreatedAt < startedAt || gitCreatedAt >= 1<<53 {
+		return "", errors.New("invalid shared system config scope")
+	}
+	var result object
+	err := s.request(ctx, http.MethodPost, path+"/initial-shared-system-config", nil, object{"slug": slug, "startedAt": startedAt, "gitCreatedAt": gitCreatedAt}, "", &result)
+	if err != nil {
+		return "", err
+	}
+	raw, ok := result["commit"]
+	if !ok {
+		return "", errResponse
+	}
+	if raw == nil {
+		return "", nil
+	}
+	commit, _ := raw.(string)
+	if !initialCommit.MatchString(commit) {
+		return "", errResponse
+	}
+	return commit, nil
+}

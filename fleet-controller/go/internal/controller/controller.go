@@ -412,6 +412,9 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	if project := env["GATEWAY_COMPUTE_PROJECT_ID"]; project != "" {
 		deployments.vm = compute.NewGCEVmClient(compute.NewComputeHTTPClient(project, &compute.MetadataTokenProvider{}, nil))
 	}
+	if provisioning != nil {
+		deployments.initializeSharedConfig = provisioning.InitializeSharedSystemConfig
+	}
 	deployments.registry, _ = authority.(*registryAuthority)
 	deployments.k8s = k8sClient
 	deployments.surge = &surge.SurgeRuntimeClient{PrivateKey: env["FLEET_CONTROLLER_PRIVATE_KEY"], Port: valueOr(env["FLEET_CONTROLLER_PORT"], "3003"), Now: nowFn}
