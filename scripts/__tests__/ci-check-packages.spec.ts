@@ -10,7 +10,9 @@ const always = ["scripts", "tests", "release-artifacts"];
 
 describe("package checks selected before runner allocation", () => {
   it("executes only a named repository command, never a command supplied through the matrix", () => {
-    expect(packageCommand("llm-broker")).toBe("cd llm-broker\npnpm run typecheck\npnpm test\n");
+    expect(packageCommand("llm-broker")).toBe(
+      "cd llm-broker\npnpm run typecheck\npnpm test\n(cd go && test -z \"$(gofmt -l .)\" && go vet ./... && go test -race -timeout 60s ./...)\n",
+    );
     expect(() => packageCommand("llm-broker; touch /tmp/injected")).toThrow("Unknown package check");
   });
 

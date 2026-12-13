@@ -18,7 +18,8 @@
       "name": "vm-gateway-agent",
       "installs": "vm-gateway-agent",
       "go": true,
-      "run": "cd vm-gateway-agent\npnpm run typecheck\npnpm run build\npnpm test\n"
+      "run": "cd vm-gateway-agent\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\nCGO_ENABLED=0 go build -trimpath -ldflags=\"-s -w\" -o dist/octogee-vm-gateway-agent .\ngo test -race -timeout 60s ./...\n",
+      "goOnly": true
     },
     {
       "name": "core",
@@ -62,7 +63,8 @@
     {
       "name": "llm-broker",
       "installs": "llm-broker",
-      "run": "cd llm-broker\npnpm run typecheck\npnpm test\n"
+      "go": true,
+      "run": "cd llm-broker\npnpm run typecheck\npnpm test\n(cd go && test -z \"$(gofmt -l .)\" && go vet ./... && go test -race -timeout 60s ./...)\n"
     },
     {
       "name": "npm-cache-proxy",

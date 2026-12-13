@@ -58,7 +58,6 @@ describe("workspace dependency repository contract", () => {
   it("copies workspace manifests before pnpm install and builds libraries from source in Node service Dockerfiles", () => {
     for (const service of [
       "platform-api",
-      "llm-broker",
       "fleet-controller",
     ]) {
       const image = dockerfile(`${service}/Dockerfile`);
@@ -72,7 +71,7 @@ describe("workspace dependency repository contract", () => {
     }
   });
 
-  it.each(["platform-api", "llm-broker", "npm-cache-proxy", "gateway-router", "mattermost-callback-router"])(
+  it.each(["platform-api", "gateway-edge", "llm-broker", "npm-cache-proxy", "gateway-router", "mattermost-callback-router"])(
     "builds the %s image without the product tree or an overlay",
     (service) => {
       expect(dockerfile(`${service}/Dockerfile`)).not.toMatch(/--from=(?:product|overlay)\b/);
@@ -87,6 +86,7 @@ describe("workspace dependency repository contract", () => {
       "gateway-router",
       "mattermost-callback-router",
       "fleet-controller",
+      "gateway-edge",
       "provisioning-service",
     ]) {
       const image = dockerfile(`${service}/Dockerfile`);

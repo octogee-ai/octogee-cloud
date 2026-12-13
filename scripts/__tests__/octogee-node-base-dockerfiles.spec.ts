@@ -15,17 +15,16 @@ const repoRoot = dirname(realpathSync(resolve(import.meta.dirname, "../../docker
 
 const SERVICE_DOCKERFILES = [
   "fleet-controller/Dockerfile",
-  "llm-broker/Dockerfile",
   "platform-api/Dockerfile",
 ] as const;
 
 const SERVICE_IMAGES = [
   "glm-controller",
-  "llm-broker",
   "octogee-api",
 ] as const;
 
 const GO_SERVICE_IMAGES = [
+  "llm-broker",
   "gateway-router",
   "mattermost-callback-router",
   "npm-cache-proxy",
@@ -173,6 +172,7 @@ describe("centralized octogee-node-base Dockerfile", () => {
     const source = read(`${image}/Dockerfile`);
     expect(source).toMatch(/^FROM golang:1\.27\.4-alpine@sha256:[a-f0-9]{64}\s+AS\s+builder$/m);
     expect(source).toContain("CGO_ENABLED=0");
+    expect(source).toContain("go build");
     expect(source).toMatch(/^FROM gcr\.io\/distroless\/static-debian12:nonroot@sha256:[a-f0-9]{64}$/m);
     expect(source).toMatch(/^USER 1000:1000$/m);
     expect(source).not.toContain("pnpm");
@@ -185,6 +185,7 @@ describe("centralized octogee-node-base Dockerfile", () => {
     const source = read(file);
     expect(source).toMatch(/^FROM golang:1\.27\.4-alpine@sha256:[a-f0-9]{64} AS go-builder$/m);
     expect(source).toContain("CGO_ENABLED=0");
+    expect(source).toContain("go build");
     expect(source).toMatch(/^FROM debian:bookworm-slim@sha256:[a-f0-9]{64}$/m);
     expect(source).toContain("git");
     expect(source).toContain("openssh-client");
@@ -194,6 +195,7 @@ describe("centralized octogee-node-base Dockerfile", () => {
     expect(source).toContain("USER 1000:1000");
     expect(source).not.toContain("NODE_BASE_IMAGE");
     expect(source).not.toContain("pnpm install");
+    expect(source).not.toContain("node_modules");
     expect(source).not.toMatch(/^FROM node:/im);
   });
 });

@@ -12,11 +12,11 @@ const scriptsPackageJson = readJson("gateway-supervisor/package.json");
 
 const serviceImagesWithIgnoredScripts = [
   "fleet-controller/Dockerfile",
-  "llm-broker/Dockerfile",
   "platform-api/Dockerfile",
 ];
 
 const goServiceImages = [
+  "llm-broker/Dockerfile",
   "gateway-edge/Dockerfile",
 ];
 
