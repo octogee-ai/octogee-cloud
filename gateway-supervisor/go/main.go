@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/agentruntimedirs"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/byosubsyncback"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/configureduserbootstrap"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/deskcontrol"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/ephemeralwriter"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/exporter"
@@ -16,10 +18,13 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/maintgate"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/octoproject"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/openclawboot"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/prestopflush"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/projectstorage"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/secretresolver"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/supervise"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/toolchainhydrator"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/userclaim"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/useridentity"
@@ -50,6 +55,14 @@ var subcommands = map[string]runnerFn{
 	"octo-desk":                                 deskcontrol.RunOctoDesk,
 	"octo-desktop-style":                        deskcontrol.RunOctoDesktopStyle,
 	"octo-project":                              octoproject.Run,
+	"system-config-restore":                     sysconfig.RunSystemConfigRestoreCommand,
+	"system-config-watch":                       sysconfig.RunSystemConfigWatchCommand,
+	"byosub-syncback-runner":                    byosubsyncback.RunCommand,
+	"configured-user-bootstrap":                 configureduserbootstrap.RunCommand,
+	"isolated-runtime-state-restore":            runtimerestore.RunIsolatedRuntimeStateRestoreCommand,
+	"agent-anchor-restore":                      runtimerestore.RunAgentAnchorRestoreCommand,
+	"octogee-config":                            sysconfig.RunOctogeeConfigCommand,
+	"prestop-flush":                             prestopflush.RunCommand,
 }
 
 func resolveDispatch(argv []string) (runnerFn, []string, int, bool) {

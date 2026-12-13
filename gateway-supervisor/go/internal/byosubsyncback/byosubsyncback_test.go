@@ -1,0 +1,263 @@
+package byosubsyncback
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
+)
+
+type fakeStoreReader struct {
+	mu           sync.Mutex
+	sharedUsable bool
+	stores       map[string]string
+	states       map[string]string
+}
+
+func (f *fakeStoreReader) SharedAuthStoreUsable(_ context.Context, _ string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.sharedUsable, nil
+}
+
+func (f *fakeStoreReader) ReadAuthProfileStore(_ context.Context, agentDir string) (*string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	v, ok := f.stores[agentDir]
+	if !ok {
+		return nil, nil
+	}
+	return &v, nil
+}
+
+func (f *fakeStoreReader) ReadAuthProfileState(_ context.Context, agentDir string) (*string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	v, ok := f.states[agentDir]
+	if !ok {
+		return nil, nil
+	}
+	return &v, nil
+}
+
+func makeJWT(t *testing.T, claims map[string]any) string {
+	t.Helper()
+	raw, _ := json.Marshal(claims)
+	return "e30." + base64.RawURLEncoding.EncodeToString(raw) + ".sig"
+}
+
+func makeCodexStoreJSON(t *testing.T, refresh string, iat int64) string {
+	t.Helper()
+	obj := map[string]any{
+		"version": 1,
+		"profiles": map[string]any{
+			OpenAICodexDefaultProfileID: map[string]any{
+				"type":     "oauth",
+				"provider": "openai",
+				"access":   makeJWT(t, map[string]any{"iat": iat, "exp": iat + 864000}),
+				"refresh":  refresh,
+				"expires":  (iat + 864000) * 1000,
+			},
+		},
+	}
+	raw, _ := json.Marshal(obj)
+	return string(raw)
+}
+
+func TestByosubSharedGatewaySkipsAndIsolatedPushesRotations(t *testing.T) {
+	home := t.TempDir()
+	openclawDir := filepath.Join(home, ".openclaw")
+	if err := os.MkdirAll(openclawDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := map[string]any{
+		"agents": map[string]any{
+			"entries": map[string]any{
+				"octogee-alice-coach":             map[string]any{},
+				"octogee-alice-proj-garden-coach": map[string]any{},
+				"../../not-an-agent":              map[string]any{},
+			},
+		},
+	}
+	cfgBytes, _ := json.Marshal(cfg)
+	if err := os.WriteFile(filepath.Join(openclawDir, "openclaw.json"), cfgBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sharedTargets, err := LoadTargets(context.Background(), RunnerOptions{
+		LookupEnv: func(k string) string {
+			switch k {
+			case "HOME":
+				return home
+			case "GATEWAY_CLASS":
+				return "shared"
+			default:
+				return ""
+			}
+		},
+	})
+	if err != nil || len(sharedTargets) != 0 {
+		t.Fatalf("expected 0 targets on shared gateway, got len=%d err=%v", len(sharedTargets), err)
+	}
+
+	sharedDir := filepath.Join(openclawDir, "agents", "main", "agent")
+	store := &fakeStoreReader{
+		sharedUsable: true,
+		stores: map[string]string{
+			sharedDir: makeCodexStoreJSON(t, "r1", 1789736218),
+		},
+		states: map[string]string{},
+	}
+
+	var pushes [][3]string
+	opts := RunnerOptions{
+		LookupEnv: func(k string) string {
+			switch k {
+			case "HOME":
+				return home
+			case "GATEWAY_CLASS":
+				return "isolated"
+			case "GATEWAY_ID":
+				return "alice-gw-1"
+			default:
+				return ""
+			}
+		},
+		Store: store,
+		PushFn: func(_ context.Context, agentID, provider, payload string) (fleetbroker.ByosubPushResult, error) {
+			pushes = append(pushes, [3]string{agentID, provider, payload})
+			return fleetbroker.ByosubPushResult{Changed: true, Destroyed: 1}, nil
+		},
+	}
+
+	res1, err := SweepOnce(context.Background(), map[string]AuthFingerprint{}, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res1.Pushed != 1 || len(pushes) != 1 || pushes[0][0] != "octogee-alice-coach" || pushes[0][1] != "openai" {
+		t.Fatalf("unexpected first sweep: res=%+v pushes=%v", res1, pushes)
+	}
+	if !strings.Contains(pushes[0][2], `"refresh_token":"r1"`) || !strings.Contains(pushes[0][2], `"2026-09-18T12:56:58.000Z"`) {
+		t.Fatalf("unexpected codex auth json: %s", pushes[0][2])
+	}
+
+	pushes = nil
+	res2, err := SweepOnce(context.Background(), res1.Prev, opts)
+	if err != nil || res2.Pushed != 0 || len(pushes) != 0 {
+		t.Fatalf("expected no push when unchanged: res=%+v err=%v", res2, err)
+	}
+
+	store.mu.Lock()
+	store.stores[sharedDir] = makeCodexStoreJSON(t, "r2", 1789740000)
+	store.mu.Unlock()
+	res3, err := SweepOnce(context.Background(), res2.Prev, opts)
+	if err != nil || res3.Pushed != 1 || len(pushes) != 1 || !strings.Contains(pushes[0][2], `"refresh_token":"r2"`) {
+		t.Fatalf("expected second push after rotation: res=%+v err=%v pushes=%v", res3, err, pushes)
+	}
+}
+
+func TestGooglePlanAndAuthHealthAndRunLoop(t *testing.T) {
+	home := t.TempDir()
+	openclawDir := filepath.Join(home, ".openclaw")
+	if err := os.MkdirAll(openclawDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgBytes := []byte(`{"agents":{"list":[{"id":"octogee-alice-coach"}]}}`)
+	if err := os.WriteFile(filepath.Join(openclawDir, "openclaw.json"), cfgBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nowMs := int64(1789736218000)
+	agentDir := filepath.Join(openclawDir, "agents", "octogee-alice-coach", "agent")
+	googleStore, _ := json.Marshal(map[string]any{
+		"version": 1,
+		"profiles": map[string]any{
+			GooglePlanDefaultProfileID: map[string]any{
+				"type":             "oauth",
+				"provider":         "google",
+				"access":           "ya29.g1",
+				"refresh":          "1//ref-g",
+				"expires":          nowMs + 3600000,
+				"accountId":        "sub-g",
+				"subscriptionType": "google-ai-ultra",
+				"dpop": map[string]any{
+					"jwk":   map[string]any{"kty": "EC", "crv": "P-256", "x": "x", "y": "y", "d": "d"},
+					"nonce": "n1",
+				},
+			},
+		},
+	})
+	rejectedState, _ := json.Marshal(map[string]any{
+		"version": 1,
+		"usageStats": map[string]any{
+			ClaudeCLIDefaultProfileID: map[string]any{
+				"disabledReason": "auth_permanent",
+				"disabledUntil":  nowMs + 600000,
+				"lastFailureAt":  nowMs - 60000,
+			},
+			OpenAICodexDefaultProfileID: map[string]any{
+				"cooldownReason": "rate_limit",
+				"cooldownUntil":  nowMs + 60000,
+				"lastFailureAt":  nowMs - 1,
+			},
+		},
+	})
+
+	store := &fakeStoreReader{
+		sharedUsable: false,
+		stores:       map[string]string{agentDir: string(googleStore)},
+		states:       map[string]string{agentDir: string(rejectedState)},
+	}
+	var signals []SubscriptionAuthRejection
+	var pushCount atomic.Int32
+
+	opts := RunnerOptions{
+		LookupEnv: func(k string) string {
+			switch k {
+			case "HOME":
+				return home
+			case "GATEWAY_CLASS":
+				return "isolated"
+			case "GATEWAY_ID":
+				return "alice-gw-1"
+			case "BYOSUB_SYNCBACK_INTERVAL_MS":
+				return "15"
+			default:
+				return ""
+			}
+		},
+		Store: store,
+		PushFn: func(_ context.Context, agentID, provider, payload string) (fleetbroker.ByosubPushResult, error) {
+			if provider != "google" || !strings.Contains(payload, `"nonce":"n1"`) {
+				t.Fatalf("unexpected google push: agent=%s provider=%s payload=%s", agentID, provider, payload)
+			}
+			pushCount.Add(1)
+			return fleetbroker.ByosubPushResult{Changed: true}, nil
+		},
+		ReauthFn: func(_ context.Context, _ string, agentID, provider string, observedAt int64) error {
+			signals = append(signals, SubscriptionAuthRejection{AgentID: agentID, Provider: provider, ObservedAt: observedAt})
+			return nil
+		},
+	}
+
+	if err := AuthHealthSweepOnce(context.Background(), nowMs, opts); err != nil {
+		t.Fatal(err)
+	}
+	if len(signals) != 1 || signals[0].Provider != "anthropic" || signals[0].ObservedAt != nowMs-60000 {
+		t.Fatalf("unexpected auth health signals: %+v", signals)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	RunLoop(ctx, opts)
+	if pushCount.Load() != 1 {
+		t.Fatalf("expected exactly 1 deduplicated google push, got %d", pushCount.Load())
+	}
+}

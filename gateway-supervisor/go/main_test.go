@@ -26,6 +26,14 @@ func TestResolveDispatch(t *testing.T) {
 		"octo-desk",
 		"octo-desktop-style",
 		"octo-project",
+		"system-config-restore",
+		"system-config-watch",
+		"byosub-syncback-runner",
+		"configured-user-bootstrap",
+		"isolated-runtime-state-restore",
+		"agent-anchor-restore",
+		"octogee-config",
+		"prestop-flush",
 	}
 
 	for _, name := range supported {

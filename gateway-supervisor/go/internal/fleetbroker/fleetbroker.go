@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -840,4 +841,509 @@ func (c *Client) BlobMaterializationReadURL(ctx context.Context, input BlobMater
 		return BlobMaterialization{}, err
 	}
 	return res, nil
+}
+
+type ConfiguredUserProjectCredential struct {
+	ProjectID string `json:"projectId"`
+	AgentID   string `json:"agentId"`
+	AccountID string `json:"accountId"`
+	Token     string `json:"token"`
+}
+
+type AgentLook struct {
+	Style string `json:"style"`
+	Color string `json:"color"`
+}
+
+type ConfiguredUserDesk struct {
+	BuilderName string    `json:"builderName"`
+	AgentName   string    `json:"agentName"`
+	Look        AgentLook `json:"look"`
+	TimeZone    *string   `json:"timeZone"`
+}
+
+type ConfiguredUserBootstrap struct {
+	UID                string                            `json:"uid"`
+	Slug               string                            `json:"slug"`
+	AgentID            string                            `json:"agentId"`
+	AccountID          string                            `json:"accountId"`
+	CoachToken         string                            `json:"coachToken"`
+	ProjectCredentials []ConfiguredUserProjectCredential `json:"projectCredentials"`
+	Desk               any                               `json:"desk"`
+}
+
+func (c *Client) ConfiguredUserBootstrap(ctx context.Context, slug string) (ConfiguredUserBootstrap, error) {
+	headers, err := c.gatewayCredentialHeaders()
+	if err != nil {
+		return ConfiguredUserBootstrap{}, err
+	}
+	raw, err := c.postJSON(ctx, "/internal/fleet/configured-builder-bootstrap", map[string]any{
+		"gatewayId":  c.gatewayID,
+		"revisionId": c.revisionID,
+		"slug":       slug,
+	}, headers, false)
+	if err != nil {
+		return ConfiguredUserBootstrap{}, err
+	}
+	var doc struct {
+		Bootstrap ConfiguredUserBootstrap `json:"bootstrap"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return ConfiguredUserBootstrap{}, err
+	}
+	return doc.Bootstrap, nil
+}
+
+func (c *Client) ProvisionMattermost(ctx context.Context, uid string) (map[string]any, error) {
+	headers, err := c.gatewayCredentialHeaders()
+	if err != nil {
+		return nil, err
+	}
+	raw, err := c.postJSON(ctx, "/internal/fleet/provision-mattermost", map[string]any{
+		"gatewayId": c.gatewayID,
+		"uid":       uid,
+	}, headers, false)
+	if err != nil {
+		return nil, err
+	}
+	var doc struct {
+		MMUpdate map[string]any `json:"mmUpdate"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, err
+	}
+	return doc.MMUpdate, nil
+}
+
+func (c *Client) SetMattermostFields(ctx context.Context, uid string, mmUpdate map[string]any) error {
+	return c.postNoContent(ctx, "/internal/fleet/set-mattermost-fields", map[string]any{
+		"gatewayId": c.gatewayID,
+		"uid":       uid,
+		"mmUpdate":  mmUpdate,
+	}, nil)
+}
+
+func (c *Client) EnsureAgentIds(ctx context.Context, uid string, agentIds []string) error {
+	return c.postNoContent(ctx, "/internal/fleet/set-agent-ids", map[string]any{
+		"gatewayId": c.gatewayID,
+		"uid":       uid,
+		"agentIds":  agentIds,
+	}, nil)
+}
+
+type AgentAnchor struct {
+	AgentID string `json:"agentId"`
+	StoreID string `json:"storeId"`
+	Schema  string `json:"schema"`
+}
+
+type GatewayStateAnchor struct {
+	StoreID string `json:"storeId"`
+	Schema  string `json:"schema"`
+}
+
+type AuxiliaryAnchor struct {
+	Family  string `json:"family"`
+	StoreID string `json:"storeId"`
+	Schema  string `json:"schema"`
+}
+
+type FreshRuntimeStoreRestore struct {
+	MigrationID     string `json:"migrationId"`
+	AssignmentEpoch int64  `json:"assignmentEpoch"`
+	AttemptID       string `json:"attemptId"`
+}
+
+type AgentAnchorMigration struct {
+	MigrationID     string `json:"migrationId"`
+	ClaimStartedAt  int64  `json:"claimStartedAt"`
+	SourceGatewayID string `json:"sourceGatewayId"`
+	SourceEpoch     int64  `json:"sourceEpoch"`
+}
+
+type AgentAnchorsResponse struct {
+	FreshRuntimeStoreState   string                 `json:"freshRuntimeStoreState,omitempty"`
+	SourceAnchorFingerprints []string               `json:"sourceAnchorFingerprints,omitempty"`
+	TranscriptSources        []AgentAnchor          `json:"transcriptSources,omitempty"`
+	SharedToShared           bool                   `json:"sharedToShared,omitempty"`
+	BuilderToShared          bool                   `json:"builderToShared,omitempty"`
+	Migration                *AgentAnchorMigration  `json:"migration,omitempty"`
+	Anchors                  []AgentAnchor          `json:"anchors"`
+	State                    *GatewayStateAnchor    `json:"state,omitempty"`
+	Auxiliary                []AuxiliaryAnchor      `json:"auxiliary,omitempty"`
+	Assignment               *AssignmentRosterEntry `json:"assignment,omitempty"`
+}
+
+type ReadAgentAnchorsInput struct {
+	Slug                     string                    `json:"slug"`
+	UID                      string                    `json:"uid,omitempty"`
+	MigrationID              string                    `json:"migrationId,omitempty"`
+	FreshRuntimeStoreRestore *FreshRuntimeStoreRestore `json:"freshRuntimeStoreRestore,omitempty"`
+	ConfiguredAgentIDs       []string                  `json:"configuredAgentIds,omitempty"`
+}
+
+func (c *Client) ReadAgentAnchors(ctx context.Context, input ReadAgentAnchorsInput) (AgentAnchorsResponse, error) {
+	headers, err := c.gatewayCredentialHeaders()
+	if err != nil {
+		return AgentAnchorsResponse{}, err
+	}
+	body := map[string]any{
+		"gatewayId":  c.gatewayID,
+		"revisionId": c.revisionID,
+		"slug":       input.Slug,
+	}
+	if input.UID != "" {
+		body["uid"] = input.UID
+	}
+	if input.MigrationID != "" {
+		body["migrationId"] = input.MigrationID
+	}
+	if input.FreshRuntimeStoreRestore != nil {
+		body["freshRuntimeStoreRestore"] = input.FreshRuntimeStoreRestore
+	}
+	if len(input.ConfiguredAgentIDs) > 0 {
+		body["configuredAgentIds"] = input.ConfiguredAgentIDs
+	}
+	raw, err := c.postJSON(ctx, "/internal/fleet/agent-anchors/read", body, headers, false)
+	if err != nil {
+		return AgentAnchorsResponse{}, err
+	}
+	var res AgentAnchorsResponse
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return AgentAnchorsResponse{}, err
+	}
+	return res, nil
+}
+
+type ReportAgentAnchorsInput struct {
+	Slug                     string                    `json:"slug"`
+	UID                      string                    `json:"uid,omitempty"`
+	Migration                *AgentAnchorMigration     `json:"migration,omitempty"`
+	AssignmentEpoch          *int64                    `json:"assignmentEpoch,omitempty"`
+	AssignmentState          string                    `json:"assignmentState,omitempty"`
+	Anchors                  []AgentAnchor             `json:"anchors"`
+	ConfiguredAgentIDs       []string                  `json:"configuredAgentIds"`
+	FreshRuntimeStoreRestore *FreshRuntimeStoreRestore `json:"freshRuntimeStoreRestore,omitempty"`
+	State                    *GatewayStateAnchor       `json:"state,omitempty"`
+	Auxiliary                []AuxiliaryAnchor         `json:"auxiliary,omitempty"`
+}
+
+func (c *Client) ReportAgentAnchors(ctx context.Context, input ReportAgentAnchorsInput) error {
+	headers, err := c.gatewayCredentialHeaders()
+	if err != nil {
+		return err
+	}
+	body := map[string]any{
+		"gatewayId":          c.gatewayID,
+		"revisionId":         c.revisionID,
+		"slug":               input.Slug,
+		"anchors":            input.Anchors,
+		"configuredAgentIds": input.ConfiguredAgentIDs,
+	}
+	if input.UID != "" {
+		body["uid"] = input.UID
+	}
+	if input.Migration != nil {
+		body["migration"] = input.Migration
+	}
+	if input.AssignmentEpoch != nil {
+		body["assignmentEpoch"] = *input.AssignmentEpoch
+	}
+	if input.AssignmentState != "" {
+		body["assignmentState"] = input.AssignmentState
+	}
+	if input.FreshRuntimeStoreRestore != nil {
+		body["freshRuntimeStoreRestore"] = input.FreshRuntimeStoreRestore
+	}
+	if input.State != nil {
+		body["state"] = input.State
+	}
+	if len(input.Auxiliary) > 0 {
+		body["auxiliary"] = input.Auxiliary
+	}
+	return c.postNoContent(ctx, "/internal/fleet/agent-anchors/report", body, headers)
+}
+
+type PreStopFlushStep struct {
+	Name       string `json:"name"`
+	Status     string `json:"status"`
+	Error      string `json:"error,omitempty"`
+	DurationMs int64  `json:"durationMs"`
+}
+
+type PreStopFlushResult struct {
+	OK                 bool               `json:"ok"`
+	DurationMs         int64              `json:"durationMs"`
+	SystemConfigCommit string             `json:"systemConfigCommit,omitempty"`
+	Steps              []PreStopFlushStep `json:"steps"`
+}
+
+type PreStopFlushEvent struct {
+	GatewayClass string              `json:"gatewayClass"`
+	Phase        string              `json:"phase"`
+	Reason       string              `json:"reason"`
+	Result       *PreStopFlushResult `json:"result,omitempty"`
+}
+
+func (c *Client) RecordPreStopFlush(ctx context.Context, event PreStopFlushEvent, timeout time.Duration) error {
+	body := map[string]any{
+		"gatewayId":    c.gatewayID,
+		"gatewayClass": event.GatewayClass,
+		"phase":        event.Phase,
+		"reason":       event.Reason,
+	}
+	if event.Result != nil {
+		body["result"] = event.Result
+	}
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	resp, err := InternalFetch(ctx, FetchOptions{
+		Method:     http.MethodPost,
+		URL:        BaseURL(c.lookupEnv) + "/internal/fleet/prestop-flush",
+		Headers:    map[string]string{"Content-Type": "application/json"},
+		Body:       payload,
+		Timeout:    timeout,
+		LookupEnv:  c.lookupEnv,
+		HTTPClient: c.httpClient,
+	})
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return brokerHTTPError("/internal/fleet/prestop-flush", resp, false)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return nil
+}
+
+func (c *Client) ProvisionedUserSlugs(ctx context.Context) ([]string, error) {
+	headers, err := c.gatewayCredentialHeaders()
+	if err != nil {
+		return nil, err
+	}
+	raw, err := c.postJSON(ctx, "/internal/fleet/assigned-users", map[string]any{
+		"gatewayId":    c.gatewayID,
+		"revisionId":   c.revisionID,
+		"completeOnly": true,
+	}, headers, false)
+	if err != nil {
+		return nil, err
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, errors.New("fleet-broker invalid assigned-user roster")
+	}
+	rows, ok := doc["users"].([]any)
+	if !ok {
+		return nil, errors.New("fleet-broker invalid assigned-user roster")
+	}
+	slugs := make([]string, 0, len(rows))
+	for _, row := range rows {
+		m, ok := row.(map[string]any)
+		if !ok || m == nil {
+			return nil, errors.New("fleet-broker assigned-user roster entry carries no slug")
+		}
+		slug, ok := m["slug"].(string)
+		if !ok || slug == "" {
+			return nil, errors.New("fleet-broker assigned-user roster entry carries no slug")
+		}
+		slugs = append(slugs, slug)
+	}
+	return slugs, nil
+}
+
+func (c *Client) BlobDownloadURL(ctx context.Context, slug, relPath string) (BlobSignedURL, error) {
+	raw, err := c.postJSON(ctx, "/internal/fleet/blob/download-url", map[string]any{
+		"gatewayId": c.gatewayID,
+		"slug":      slug,
+		"path":      relPath,
+	}, nil, false)
+	if err != nil {
+		return BlobSignedURL{}, err
+	}
+	var res BlobSignedURL
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return BlobSignedURL{}, err
+	}
+	return res, nil
+}
+
+func (c *Client) BlobUploadURL(ctx context.Context, slug, relPath, mimeType string, size int64) (BlobSignedURL, error) {
+	raw, err := c.postJSON(ctx, "/internal/fleet/blob/upload-url", map[string]any{
+		"gatewayId": c.gatewayID,
+		"slug":      slug,
+		"path":      relPath,
+		"mimeType":  mimeType,
+		"size":      size,
+	}, nil, false)
+	if err != nil {
+		return BlobSignedURL{}, err
+	}
+	var res BlobSignedURL
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return BlobSignedURL{}, err
+	}
+	return res, nil
+}
+
+func (c *Client) WorkspaceManifestWriteURL(ctx context.Context, slug, ifGenerationMatch string) (BlobSignedURL, error) {
+	raw, err := c.postJSON(ctx, "/internal/fleet/blob/manifest/write-url", map[string]any{
+		"gatewayId":         c.gatewayID,
+		"slug":              slug,
+		"ifGenerationMatch": ifGenerationMatch,
+	}, nil, false)
+	if err != nil {
+		return BlobSignedURL{}, err
+	}
+	var res BlobSignedURL
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return BlobSignedURL{}, err
+	}
+	return res, nil
+}
+
+func namesBrokerError(raw []byte, expected string) bool {
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err != nil || parsed == nil {
+		return false
+	}
+	v, _ := parsed["error"].(string)
+	return v == expected
+}
+
+func (c *Client) ReleaseGitKey(ctx context.Context, slug, publicKey string) (string, error) {
+	const routePath = "/internal/fleet/git-key/release"
+	payload, err := json.Marshal(map[string]string{
+		"slug":      slug,
+		"publicKey": publicKey,
+	})
+	if err != nil {
+		return "", err
+	}
+	resp, err := InternalFetch(ctx, FetchOptions{
+		Method:     http.MethodPost,
+		URL:        BaseURL(c.lookupEnv) + routePath,
+		Headers:    map[string]string{"Content-Type": "application/json"},
+		Body:       payload,
+		LookupEnv:  c.lookupEnv,
+		HTTPClient: c.httpClient,
+	})
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return "released", nil
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode == http.StatusConflict && namesBrokerError(raw, "provisioning_service_not_configured") {
+		return "not-configured", nil
+	}
+	if resp.StatusCode == http.StatusNotFound && namesBrokerError(raw, "not_found") {
+		return "unknown-user", nil
+	}
+	snippet := string(raw)
+	if len(snippet) > 300 {
+		snippet = snippet[:300]
+	}
+	return "", &HTTPError{
+		Message: fmt.Sprintf("fleet-broker POST %s → %d %s", routePath, resp.StatusCode, snippet),
+		Status:  resp.StatusCode,
+	}
+}
+
+func byokBrokerBaseURL(lookup func(string) string) string {
+	if lookup == nil {
+		lookup = os.Getenv
+	}
+	configured := lookup("FLEET_BROKER_URL")
+	if configured == "" {
+		configured = lookup("OCTOGEE_API_URL")
+	}
+	if configured != "" {
+		return strings.TrimRight(configured, "/")
+	}
+	ns := lookup("K8S_NAMESPACE")
+	if ns == "" {
+		ns = "octogee"
+	}
+	return fmt.Sprintf("http://octogee-api.%s.svc.cluster.local:3001", ns)
+}
+
+type ByosubPushResult struct {
+	Changed   bool
+	Destroyed int64
+}
+
+func (c *Client) PushByosubCred(ctx context.Context, agentID, provider, credential string) (ByosubPushResult, error) {
+	payload, err := json.Marshal(map[string]string{
+		"agentId":    agentID,
+		"provider":   provider,
+		"credential": credential,
+	})
+	if err != nil {
+		return ByosubPushResult{}, err
+	}
+	resp, err := InternalFetch(ctx, FetchOptions{
+		Method:     http.MethodPost,
+		URL:        byokBrokerBaseURL(c.lookupEnv) + "/internal/byok/byosub-cred-syncback",
+		Headers:    map[string]string{"Content-Type": "application/json"},
+		Body:       payload,
+		LookupEnv:  c.lookupEnv,
+		HTTPClient: c.httpClient,
+	})
+	if err != nil {
+		return ByosubPushResult{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 200))
+		return ByosubPushResult{}, fmt.Errorf("byosub-cred-syncback %d %s", resp.StatusCode, string(raw))
+	}
+	var doc map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+		return ByosubPushResult{}, errors.New("byosub-cred-syncback: malformed broker response")
+	}
+	changed, okC := doc["changed"].(bool)
+	destroyed, okD := doc["destroyed"].(float64)
+	if !okC || !okD || math.IsNaN(destroyed) || math.IsInf(destroyed, 0) {
+		return ByosubPushResult{}, errors.New("byosub-cred-syncback: malformed broker response")
+	}
+	return ByosubPushResult{Changed: changed, Destroyed: int64(destroyed)}, nil
+}
+
+func (c *Client) SignalSubscriptionNeedsReauth(ctx context.Context, gatewayID, agentID, provider string, observedAt int64) error {
+	payload, err := json.Marshal(map[string]any{
+		"gatewayId":  gatewayID,
+		"agentId":    agentID,
+		"provider":   provider,
+		"observedAt": observedAt,
+		"state":      "needs_reauth",
+	})
+	if err != nil {
+		return err
+	}
+	resp, err := InternalFetch(ctx, FetchOptions{
+		Method:                http.MethodPost,
+		URL:                   byokBrokerBaseURL(c.lookupEnv) + "/api/model-credentials/subscription/auth-state",
+		Headers:               map[string]string{"Content-Type": "application/json"},
+		Body:                  payload,
+		RequireProjectedToken: true,
+		LookupEnv:             c.lookupEnv,
+		HTTPClient:            c.httpClient,
+	})
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 200))
+		return fmt.Errorf("subscription auth-state %d %s", resp.StatusCode, string(raw))
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return nil
 }

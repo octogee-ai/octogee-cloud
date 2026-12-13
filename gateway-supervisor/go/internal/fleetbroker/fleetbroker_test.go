@@ -356,3 +356,132 @@ func TestFleetBrokerWave3Methods(t *testing.T) {
 		t.Fatalf("BlobMaterializationReadURL = %+v, %v", blobURL, err)
 	}
 }
+
+func TestFleetBrokerWave4Methods(t *testing.T) {
+	dir := t.TempDir()
+	credPath := filepath.Join(dir, "cred")
+	saPath := filepath.Join(dir, "sa")
+	if err := os.WriteFile(credPath, []byte("cred-tok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(saPath, []byte("sa-tok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	pl := newPipeListener()
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/internal/fleet/configured-builder-bootstrap":
+				_, _ = w.Write([]byte(`{"bootstrap":{"uid":"u1","slug":"alice","agentId":"octogee-alice-coach","accountId":"alice-coach","coachToken":"mm-1","projectCredentials":[],"desk":{"builderName":"Alice","agentName":"Octo","look":{"style":"octo","color":"#e74e3c"},"timeZone":null}}}`))
+			case "/internal/fleet/provision-mattermost":
+				_, _ = w.Write([]byte(`{"mmUpdate":{"mattermostUserId":"mm1"}}`))
+			case "/internal/fleet/set-mattermost-fields", "/internal/fleet/set-agent-ids", "/internal/fleet/agent-anchors/report", "/internal/fleet/prestop-flush":
+				w.WriteHeader(http.StatusNoContent)
+			case "/internal/fleet/agent-anchors/read":
+				_, _ = w.Write([]byte(`{"anchors":[{"agentId":"octogee-alice-coach","storeId":"92c817cc-770f-466d-b4a6-4e9b02998363","schema":"octogee_agent_92c817cc770f466d"}]}`))
+			case "/internal/fleet/assigned-users":
+				_, _ = w.Write([]byte(`{"users":[{"slug":"alice"},{"slug":"bob"}]}`))
+			case "/internal/fleet/blob/download-url":
+				_, _ = w.Write([]byte(`{"url":"https://signed.test/dl","method":"GET","gcsPath":"customers/alice/a.bin","expiresAt":"later"}`))
+			case "/internal/fleet/blob/upload-url":
+				_, _ = w.Write([]byte(`{"url":"https://signed.test/ul","method":"PUT","gcsPath":"customers/alice/a.bin","expiresAt":"later"}`))
+			case "/internal/fleet/blob/manifest/write-url":
+				_, _ = w.Write([]byte(`{"url":"https://signed.test/mw","method":"PUT","gcsPath":"customers/alice/.files/manifest.json","expiresAt":"later"}`))
+			case "/internal/fleet/git-key/release":
+				if body["slug"] == "missing" {
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = w.Write([]byte(`{"error":"not_found"}`))
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+			case "/internal/byok/byosub-cred-syncback":
+				_, _ = w.Write([]byte(`{"changed":true,"destroyed":2}`))
+			case "/api/model-credentials/subscription/auth-state":
+				if r.Header.Get(K8sSATokenHeader) != "sa-tok" {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}),
+	}
+	go func() { _ = srv.Serve(pl) }()
+	defer func() {
+		_ = srv.Close()
+		_ = pl.Close()
+	}()
+
+	env := map[string]string{
+		"FLEET_BROKER_URL":                      "http://pipe",
+		"OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH": credPath,
+		"OCTOGEE_API_SA_TOKEN_PATH":             saPath,
+	}
+	client := NewClient("gw-alice", "rev-1", ClientOptions{
+		LookupEnv:  func(k string) string { return env[k] },
+		HTTPClient: &http.Client{Transport: &http.Transport{DialContext: pl.DialContext}},
+	})
+	ctx := context.Background()
+
+	boot, err := client.ConfiguredUserBootstrap(ctx, "alice")
+	if err != nil || boot.Slug != "alice" || boot.CoachToken != "mm-1" {
+		t.Fatalf("ConfiguredUserBootstrap = %+v, %v", boot, err)
+	}
+	mm, err := client.ProvisionMattermost(ctx, "u1")
+	if err != nil || mm["mattermostUserId"] != "mm1" {
+		t.Fatalf("ProvisionMattermost = %+v, %v", mm, err)
+	}
+	if err := client.SetMattermostFields(ctx, "u1", mm); err != nil {
+		t.Fatalf("SetMattermostFields: %v", err)
+	}
+	if err := client.EnsureAgentIds(ctx, "u1", []string{"octogee-alice-coach"}); err != nil {
+		t.Fatalf("EnsureAgentIds: %v", err)
+	}
+	anchors, err := client.ReadAgentAnchors(ctx, ReadAgentAnchorsInput{Slug: "alice"})
+	if err != nil || len(anchors.Anchors) != 1 {
+		t.Fatalf("ReadAgentAnchors = %+v, %v", anchors, err)
+	}
+	if err := client.ReportAgentAnchors(ctx, ReportAgentAnchorsInput{
+		Slug:               "alice",
+		Anchors:            anchors.Anchors,
+		ConfiguredAgentIDs: []string{"octogee-alice-coach"},
+	}); err != nil {
+		t.Fatalf("ReportAgentAnchors: %v", err)
+	}
+	if err := client.RecordPreStopFlush(ctx, PreStopFlushEvent{
+		GatewayClass: "isolated", Phase: "started", Reason: "prestop",
+	}, 0); err != nil {
+		t.Fatalf("RecordPreStopFlush: %v", err)
+	}
+	slugs, err := client.ProvisionedUserSlugs(ctx)
+	if err != nil || len(slugs) != 2 || slugs[1] != "bob" {
+		t.Fatalf("ProvisionedUserSlugs = %v, %v", slugs, err)
+	}
+	if dl, err := client.BlobDownloadURL(ctx, "alice", "a.bin"); err != nil || dl.URL != "https://signed.test/dl" {
+		t.Fatalf("BlobDownloadURL = %+v, %v", dl, err)
+	}
+	if ul, err := client.BlobUploadURL(ctx, "alice", "a.bin", "application/octet-stream", 5); err != nil || ul.URL != "https://signed.test/ul" {
+		t.Fatalf("BlobUploadURL = %+v, %v", ul, err)
+	}
+	if mw, err := client.WorkspaceManifestWriteURL(ctx, "alice", "0"); err != nil || mw.URL != "https://signed.test/mw" {
+		t.Fatalf("WorkspaceManifestWriteURL = %+v, %v", mw, err)
+	}
+	if rel, err := client.ReleaseGitKey(ctx, "alice", "ssh-ed25519 AAA"); err != nil || rel != "released" {
+		t.Fatalf("ReleaseGitKey = %q, %v", rel, err)
+	}
+	if rel, err := client.ReleaseGitKey(ctx, "missing", "ssh-ed25519 AAA"); err != nil || rel != "unknown-user" {
+		t.Fatalf("ReleaseGitKey missing = %q, %v", rel, err)
+	}
+	pushRes, err := client.PushByosubCred(ctx, "octogee-alice-coach", "openai", "{}")
+	if err != nil || !pushRes.Changed || pushRes.Destroyed != 2 {
+		t.Fatalf("PushByosubCred = %+v, %v", pushRes, err)
+	}
+	if err := client.SignalSubscriptionNeedsReauth(ctx, "gw-alice", "octogee-alice-coach", "anthropic", 12345); err != nil {
+		t.Fatalf("SignalSubscriptionNeedsReauth: %v", err)
+	}
+}
