@@ -1,0 +1,476 @@
+package brokers
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"math"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
+)
+
+const (
+	WorkspaceCommitProofPath  = "/internal/workspace/commit"
+	OwnerAutomationsProofPath = "/internal/owner-automations"
+	proofMaxAgeMs             = 30_000
+)
+
+var (
+	timestampDigitsRe = regexp.MustCompile(`^\d{10,16}$`)
+	sha256SignatureRe = regexp.MustCompile(`^[a-f0-9]{64}$`)
+)
+
+func ComputeProofSignature(domain, secret, timestamp, path, body string) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte(domain + "\n" + timestamp + "\n" + path + "\n" + body))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func signaturesEqualHex(actual, expected string) bool {
+	if !sha256SignatureRe.MatchString(actual) || !sha256SignatureRe.MatchString(expected) {
+		return false
+	}
+	a, errA := hex.DecodeString(actual)
+	b, errB := hex.DecodeString(expected)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return hmac.Equal(a, b)
+}
+
+func freshProofTimestamp(ts string, nowMs int64) bool {
+	if !timestampDigitsRe.MatchString(ts) {
+		return false
+	}
+	n, err := strconv.ParseInt(ts, 10, 64)
+	if err != nil {
+		return false
+	}
+	return math.Abs(float64(nowMs-n)) <= proofMaxAgeMs
+}
+
+type AuthBrokersStore interface {
+	GetUser(ctx context.Context, uid string) (*platformstate.PlatformUserRecord, error)
+	ListUsersByGateway(ctx context.Context, gatewayID string) ([]platformstate.PlatformUserRecord, error)
+	GetUserSecret(ctx context.Context, uid, secretID string) (*platformstate.UserSecret, error)
+	GetWorkspace(ctx context.Context, slug string) (*platformstate.WorkspaceRecord, error)
+	GetWorkspaceProject(ctx context.Context, workspaceSlug, projectSlug string) (*platformstate.WorkspaceProject, error)
+	GetWorkspaceChannel(ctx context.Context, scope platformstate.WorkspaceChannelScope, channelID string) (*platformstate.WorkspaceChannel, error)
+}
+
+type AuthBrokersDeps struct {
+	Store              AuthBrokersStore
+	ResolveFileTarget  func(ctx context.Context, slug, projectSlug, callerUID, callerWS, access string) (map[string]any, int, string, string)
+	VerifyChannelReady func(ctx context.Context, uid, channelID, gatewayID string) (map[string]any, error)
+	VerifyOwnerTurn    func(ctx context.Context, agentID, ownerUID string, owner *platformstate.PlatformUserRecord, reqCtx any) (string, string, bool)
+	AutomationLimiter  *middleware.RateLimiter
+	Now                func() time.Time
+}
+
+func NewWorkspaceCommitProofBrokerHandler(deps AuthBrokersDeps) http.Handler {
+	mux := http.NewServeMux()
+	nowFn := deps.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	mux.HandleFunc("POST /verify-proof", func(w http.ResponseWriter, r *http.Request) {
+		body, err := server.ReadJSONMap(r)
+		if err != nil {
+			server.WriteError(w, http.StatusBadRequest, "invalid_proof")
+			return
+		}
+		if _, ok := boundGatewayForBroker(w, r, body); !ok {
+			return
+		}
+		proofMap, _ := body["proof"].(map[string]any)
+		targetMap, _ := body["target"].(map[string]any)
+		if proofMap == nil || targetMap == nil {
+			server.WriteError(w, http.StatusBadRequest, "invalid_proof")
+			return
+		}
+		ts := strings.TrimSpace(stringValue(proofMap["timestamp"]))
+		sig := strings.TrimSpace(stringValue(proofMap["signature"]))
+		proofBody := stringValue(proofMap["body"])
+		if ts == "" || sig == "" || proofBody == "" {
+			server.WriteError(w, http.StatusBadRequest, "invalid_proof")
+			return
+		}
+		reqAgent := stringValue(targetMap["agentId"])
+		reqSlug := stringValue(targetMap["slug"])
+		reqProj, projIsStr := targetMap["project"].(string)
+		if reqAgent == "" || reqSlug == "" || (targetMap["project"] != nil && !projIsStr) {
+			server.WriteError(w, http.StatusBadRequest, "invalid_proof")
+			return
+		}
+
+		var signedBody map[string]any
+		if err := json.Unmarshal([]byte(proofBody), &signedBody); err != nil {
+			server.WriteError(w, http.StatusBadRequest, "invalid_proof")
+			return
+		}
+		sAgent := stringValue(signedBody["agentId"])
+		sSlug := stringValue(signedBody["slug"])
+		sProj, _ := signedBody["project"].(string)
+		if sAgent != reqAgent || sSlug != reqSlug || sProj != reqProj {
+			server.WriteError(w, http.StatusBadRequest, "invalid_proof")
+			return
+		}
+		if !freshProofTimestamp(ts, nowFn().UnixMilli()) {
+			server.WriteError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		parsedSlug, parsedProj, validAgent := slugFromAgentID(sAgent)
+		if !validAgent || parsedSlug != sSlug || parsedProj != sProj {
+			server.WriteError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		ws, err := deps.Store.GetWorkspace(r.Context(), sSlug)
+		if err != nil || ws == nil || ws.OwnerUID == "" {
+			server.WriteError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		secID := "coachMattermost"
+		if sProj != "" {
+			secID = "projectAgentMattermost-" + sProj
+		}
+		sec, err := deps.Store.GetUserSecret(r.Context(), ws.OwnerUID, secID)
+		if err != nil || sec == nil || sec.PersonalToken == "" {
+			server.WriteError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		expected := ComputeProofSignature("octogee-workspace-commit-v1", sec.PersonalToken, ts, WorkspaceCommitProofPath, proofBody)
+		if !signaturesEqualHex(sig, expected) {
+			server.WriteError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		var repoOut any = map[string]any{"kind": "workspace"}
+		if sProj != "" {
+			proj, err := deps.Store.GetWorkspaceProject(r.Context(), sSlug, sProj)
+			if err != nil || proj == nil {
+				server.WriteError(w, http.StatusNotFound, "not_found")
+				return
+			}
+			repoOut = map[string]any{
+				"kind": "project",
+				"org":  hosts.WorkspaceGiteaOrg(sSlug),
+				"repo": hosts.ProjectRepoName(sProj),
+			}
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		server.WriteJSON(w, http.StatusOK, map[string]any{"repository": repoOut})
+	})
+	return mux
+}
+
+func NewWorkspaceGitAuthorizationBrokerHandler(deps AuthBrokersDeps) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /authorize", func(w http.ResponseWriter, r *http.Request) {
+		body, err := server.ReadJSONMap(r)
+		if err != nil {
+			server.WriteError(w, http.StatusBadRequest, "invalid workspace git authorization request")
+			return
+		}
+		gwID := strings.TrimSpace(stringValue(body["gatewayId"]))
+		slug := strings.TrimSpace(stringValue(body["slug"]))
+		access := strings.TrimSpace(stringValue(body["access"]))
+		resolveGH, hasResolveGH := body["resolveGithubToken"].(bool)
+		projSlug, _ := body["projectSlug"].(string)
+		if !bareGatewayIDRe.MatchString(gwID) || !workspaceSlugRe.MatchString(slug) ||
+			(body["projectSlug"] != nil && !projectIDRe.MatchString(projSlug)) ||
+			(access != "read" && access != "write") || !hasResolveGH {
+			server.WriteError(w, http.StatusBadRequest, "invalid workspace git authorization request")
+			return
+		}
+		bound, ok := middleware.BoundTenantFromContext(r.Context())
+		if !ok || bound.Kind != "gateway" || bound.GatewayID != gwID {
+			server.WriteError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		user, hasUser := middleware.AuthUserFromContext(r.Context())
+		if !hasUser || user.UID == "" {
+			server.WriteError(w, http.StatusUnauthorized, "Unauthenticated")
+			return
+		}
+		assigned, err := deps.Store.ListUsersByGateway(r.Context(), gwID)
+		if err != nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "store_unavailable")
+			return
+		}
+		found := false
+		for _, u := range assigned {
+			if u.Slug != nil && *u.Slug == slug {
+				found = true
+				break
+			}
+		}
+		if !found {
+			server.WriteError(w, http.StatusNotFound, "not_found")
+			return
+		}
+		var repo map[string]any = map[string]any{"kind": "workspace"}
+		var provider string
+		if deps.ResolveFileTarget != nil {
+			rMap, status, errMsg, prov := deps.ResolveFileTarget(r.Context(), slug, projSlug, user.UID, user.WorkspaceSlug, access)
+			if status != http.StatusOK {
+				server.WriteError(w, status, errMsg)
+				return
+			}
+			repo = rMap
+			provider = prov
+		}
+		if resolveGH && provider == "github" {
+			server.WriteJSON(w, http.StatusConflict, map[string]any{
+				"error":  "GitHub project changes must be published through a pull request",
+				"reason": "github_pull_request_required",
+			})
+			return
+		}
+		var projOut any
+		if projSlug != "" {
+			projOut = projSlug
+		}
+		authorName := user.Name
+		if authorName == "" {
+			authorName = slug
+		}
+		authorEmail := user.Email
+		if authorEmail == "" {
+			if ph, perr := hosts.PlaceholderEmail(slug); perr == nil && ph != "" {
+				authorEmail = ph
+			} else {
+				authorEmail = slug + "@octogee.invalid"
+			}
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		server.WriteJSON(w, http.StatusOK, map[string]any{
+			"gatewayId":    gwID,
+			"uid":          user.UID,
+			"slug":         slug,
+			"projectSlug":  projOut,
+			"githubToken":  nil,
+			"commitAuthor": map[string]any{"name": authorName, "email": authorEmail},
+			"repository":   repo,
+		})
+	})
+	return mux
+}
+
+func NewAutomationAuthorizationBrokerHandler(deps AuthBrokersDeps) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /authorize", func(w http.ResponseWriter, r *http.Request) {
+		body, err := server.ReadJSONMap(r)
+		if err != nil {
+			server.WriteError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		bound, ok := boundGatewayForBroker(w, r, body)
+		if !ok || len(body) != 1 || stringValue(body["gatewayId"]) != bound.GatewayID {
+			if ok {
+				server.WriteError(w, http.StatusForbidden, "forbidden")
+			}
+			return
+		}
+		authUser, hasUser := middleware.AuthUserFromContext(r.Context())
+		if !hasUser || authUser.UID == "" || strings.Contains(authUser.UID, "/") {
+			server.WriteError(w, http.StatusUnauthorized, "Unauthenticated")
+			return
+		}
+		if bound.OwnerUID != "" && bound.OwnerUID != authUser.UID {
+			server.WriteError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		u, err := deps.Store.GetUser(r.Context(), authUser.UID)
+		if err != nil || !userAllowsInteractive(u) {
+			server.WriteError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		if u.Slug == nil || u.Gateway == nil || u.Gateway.GatewayID != bound.GatewayID {
+			server.WriteError(w, http.StatusNotFound, "not_found")
+			return
+		}
+		slug := *u.Slug
+		ws, err := deps.Store.GetWorkspace(r.Context(), slug)
+		if err != nil || ws == nil || ws.OwnerUID != authUser.UID {
+			server.WriteError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		ch, err := deps.Store.GetWorkspaceChannel(r.Context(), platformstate.WorkspaceChannelScope{WorkspaceSlug: slug}, "coach-dm")
+		if err != nil || ch == nil || ch.MattermostChannelID == nil || !mmPostIDRe.MatchString(*ch.MattermostChannelID) {
+			server.WriteError(w, http.StatusConflict, "coach_channel_not_ready")
+			return
+		}
+		server.WriteJSON(w, http.StatusOK, map[string]any{
+			"slug":           slug,
+			"gatewayId":      bound.GatewayID,
+			"coachChannelId": *ch.MattermostChannelID,
+		})
+	})
+	return mux
+}
+
+func NewOwnerAutomationAuthorizationBrokerHandler(deps AuthBrokersDeps) http.Handler {
+	mux := http.NewServeMux()
+	nowFn := deps.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	mux.HandleFunc("POST /authorize", func(w http.ResponseWriter, r *http.Request) {
+		body, err := server.ReadJSONMap(r)
+		if err != nil {
+			server.WriteError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		bound, ok := boundGatewayForBroker(w, r, body)
+		if !ok || stringValue(body["gatewayId"]) != bound.GatewayID {
+			if ok {
+				server.WriteError(w, http.StatusForbidden, "forbidden")
+			}
+			return
+		}
+		proofMap, _ := body["proof"].(map[string]any)
+		if proofMap == nil {
+			server.WriteError(w, http.StatusBadRequest, "invalid_proof")
+			return
+		}
+		ts := strings.TrimSpace(stringValue(proofMap["timestamp"]))
+		sig := strings.TrimSpace(stringValue(proofMap["signature"]))
+		proofBody := stringValue(proofMap["body"])
+		if ts == "" || sig == "" || proofBody == "" || len(proofBody) > 16384 {
+			server.WriteError(w, http.StatusBadRequest, "invalid_proof")
+			return
+		}
+		if !freshProofTimestamp(ts, nowFn().UnixMilli()) {
+			server.WriteError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		var signed map[string]any
+		if err := json.Unmarshal([]byte(proofBody), &signed); err != nil {
+			server.WriteError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		agentID := stringValue(signed["agentId"])
+		if !strings.HasPrefix(agentID, "coach-") {
+			server.WriteError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		slug := strings.TrimPrefix(agentID, "coach-")
+		users, err := deps.Store.ListUsersByGateway(r.Context(), bound.GatewayID)
+		if err != nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "authorization_unavailable")
+			return
+		}
+		var assigned *platformstate.PlatformUserRecord
+		for i := range users {
+			if users[i].Slug != nil && *users[i].Slug == slug {
+				assigned = &users[i]
+				break
+			}
+		}
+		if assigned == nil || !userAllowsInteractive(assigned) {
+			server.WriteError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		sec, err := deps.Store.GetUserSecret(r.Context(), assigned.UID, "coachMattermost")
+		if err != nil || sec == nil || sec.PersonalToken == "" {
+			server.WriteError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		expected := ComputeProofSignature("octogee-owner-automation-v1", sec.PersonalToken, ts, OwnerAutomationsProofPath, proofBody)
+		if !signaturesEqualHex(sig, expected) {
+			server.WriteError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		if deps.AutomationLimiter != nil {
+			mode := "write"
+			if stringValue(signed["action"]) == "list" {
+				mode = "read"
+			}
+			allowed, _, retryAfter, _ := deps.AutomationLimiter.Allow(bound.GatewayID + ":" + agentID + ":" + mode)
+			if !allowed {
+				server.WriteJSON(w, http.StatusTooManyRequests, map[string]any{
+					"error":             "rate_limited",
+					"retryAfterSeconds": retryAfter,
+				})
+				return
+			}
+		}
+		var ownerMM string
+		var coachChID string
+		if deps.VerifyOwnerTurn != nil {
+			var okTurn bool
+			ownerMM, coachChID, okTurn = deps.VerifyOwnerTurn(r.Context(), agentID, assigned.UID, assigned, signed["requestContext"])
+			if !okTurn {
+				server.WriteError(w, http.StatusForbidden, "forbidden")
+				return
+			}
+		} else {
+			if assigned.MattermostUserID != nil {
+				ownerMM = *assigned.MattermostUserID
+			}
+			if ch, _ := deps.Store.GetWorkspaceChannel(r.Context(), platformstate.WorkspaceChannelScope{WorkspaceSlug: slug}, "coach-dm"); ch != nil && ch.MattermostChannelID != nil {
+				coachChID = *ch.MattermostChannelID
+			}
+		}
+		server.WriteJSON(w, http.StatusOK, map[string]any{
+			"gatewayId":             bound.GatewayID,
+			"slug":                  slug,
+			"agentId":               agentID,
+			"ownerMattermostUserId": ownerMM,
+			"coachChannelId":        coachChID,
+		})
+	})
+	return mux
+}
+
+func NewChannelReadinessAuthorizationBrokerHandler(deps AuthBrokersDeps) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /authorize", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		body, err := server.ReadJSONMap(r)
+		if err != nil {
+			server.WriteError(w, http.StatusBadRequest, "invalid channel readiness request")
+			return
+		}
+		gwID := strings.TrimSpace(stringValue(body["gatewayId"]))
+		chID := strings.TrimSpace(stringValue(body["channelId"]))
+		if !bareGatewayIDRe.MatchString(gwID) || !mmPostIDRe.MatchString(chID) {
+			server.WriteError(w, http.StatusBadRequest, "invalid channel readiness request")
+			return
+		}
+		bound, ok := middleware.BoundTenantFromContext(r.Context())
+		if !ok || bound.Kind != "gateway" || bound.GatewayID != gwID {
+			server.WriteError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		authUser, hasUser := middleware.AuthUserFromContext(r.Context())
+		if !hasUser || authUser.UID == "" {
+			server.WriteError(w, http.StatusUnauthorized, "Unauthenticated")
+			return
+		}
+		if deps.VerifyChannelReady == nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "channel_readiness_unavailable")
+			return
+		}
+		meta, err := deps.VerifyChannelReady(r.Context(), authUser.UID, chID, gwID)
+		if err != nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "channel_readiness_unavailable")
+			return
+		}
+		if meta == nil {
+			server.WriteError(w, http.StatusNotFound, "not_found")
+			return
+		}
+		server.WriteJSON(w, http.StatusOK, meta)
+	})
+	return mux
+}

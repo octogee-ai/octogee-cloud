@@ -1,0 +1,227 @@
+package fleetbroker
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
+	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
+)
+
+var (
+	validUsernameRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$`)
+	validGatewayRe  = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+	validProjectRe  = regexp.MustCompile(`^[a-z0-9]{1,16}$`)
+	mattermostIDRe  = regexp.MustCompile(`^[a-z0-9]{26}$`)
+)
+
+type FleetBrokerStore interface {
+	GetUser(ctx context.Context, uid string) (*platformstate.PlatformUserRecord, error)
+	GetManyUsers(ctx context.Context, uids []string) (map[string]platformstate.PlatformUserRecord, error)
+	FindUserBySlug(ctx context.Context, slug string) (*platformstate.PlatformUserRecord, error)
+	ListUsersByGateway(ctx context.Context, gatewayID string) ([]platformstate.PlatformUserRecord, error)
+	PatchUser(ctx context.Context, uid string, patch map[string]any, fence *platformstate.UserFence) error
+	GetUserAccount(ctx context.Context, uid string) (*platformstate.UserAccountRecord, error)
+	GetManyUserAccounts(ctx context.Context, uids []string) (map[string]platformstate.UserAccountRecord, error)
+	GetUserSecret(ctx context.Context, uid, secretID string) (*platformstate.UserSecret, error)
+	PutUserSecret(ctx context.Context, uid string, secret platformstate.UserSecret) error
+	GetGatewayRoot(ctx context.Context, gatewayID string) (*platformstate.GatewayRoot, error)
+	PatchGatewayRoot(ctx context.Context, gatewayID string, patch map[string]any, fence *platformstate.GatewayRootFence) error
+	ListAssignments(ctx context.Context, gatewayID string) ([]platformstate.GatewayAssignment, error)
+	GetAssignment(ctx context.Context, gatewayID, uid string) (*platformstate.GatewayAssignment, error)
+	FindAssignmentBySlug(ctx context.Context, gatewayID, slug string) (*platformstate.GatewayAssignment, error)
+	GetFleetRegistry(ctx context.Context, gatewayID string) (*platformstate.FleetRegistryRecord, error)
+	PatchFleetRegistry(ctx context.Context, gatewayID string, patch map[string]any, revision string) error
+	GetWorkspace(ctx context.Context, slug string) (*platformstate.WorkspaceRecord, error)
+	PutWorkspace(ctx context.Context, rec map[string]any) error
+	GetWorkspaceProject(ctx context.Context, workspaceSlug, projectSlug string) (*platformstate.WorkspaceProject, error)
+	ListWorkspaceProjects(ctx context.Context, workspaceSlug string) ([]platformstate.WorkspaceProject, error)
+	PatchWorkspaceProject(ctx context.Context, workspaceSlug, projectSlug string, patch map[string]any, revision string) error
+	GetWorkspaceChannel(ctx context.Context, scope platformstate.WorkspaceChannelScope, channelID string) (*platformstate.WorkspaceChannel, error)
+	PutWorkspaceChannel(ctx context.Context, scope platformstate.WorkspaceChannelScope, fields map[string]any) error
+	ListOperationsForUID(ctx context.Context, uid, kind string, statuses []string) ([]platformstate.OperationRecord, error)
+	GetOperation(ctx context.Context, opID string) (*platformstate.OperationRecord, error)
+	WatchAssignments(ctx context.Context, gatewayID string) (*platformstate.WatchSubscription, error)
+	ReadSizingProfile(ctx context.Context, sizingKey string) (map[string]any, error)
+}
+
+type AgentToolsRunner interface {
+	ChatSearch(ctx context.Context, uid, slug, query string) (map[string]any, error)
+	ChatHistory(ctx context.Context, uid, slug, channelID string, limit int) (map[string]any, error)
+	WebSearch(ctx context.Context, query string, count int) (map[string]any, error)
+	WebExtract(ctx context.Context, urls []string) (map[string]any, error)
+}
+
+type FleetDeps struct {
+	Store             FleetBrokerStore
+	Blobs             BlobStore
+	VmHome            VmHomeStore
+	Secrets           secretstore.SecretStore
+	GitHost           *hosts.GiteaGitHost
+	ChatHost          *hosts.MattermostChatHost
+	NpmCapabilities   NpmCacheCapabilityStore
+	AgentTools        AgentToolsRunner
+	Logger            *servicelogger.Logger
+	BrokerLimiter     *middleware.RateLimiter
+	Now               func() time.Time
+	Namespace         string
+	ProvisioningFn    func(ctx context.Context, gatewayID, uid string, report map[string]any) error
+	UsageEventFn      func(ctx context.Context, ev map[string]any) error
+	OnUserProvisioned func(ctx context.Context, uid string) error
+}
+
+func boundGatewayFromReq(w http.ResponseWriter, r *http.Request, body map[string]any) (middleware.BoundTenant, bool) {
+	bound, ok := middleware.BoundTenantFromContext(r.Context())
+	if !ok || bound.Kind != "gateway" {
+		server.WriteError(w, http.StatusForbidden, "forbidden")
+		return middleware.BoundTenant{}, false
+	}
+	if claimed, exists := body["gatewayId"].(string); exists && strings.TrimSpace(claimed) != "" && claimed != bound.GatewayID {
+		server.WriteError(w, http.StatusForbidden, "forbidden")
+		return middleware.BoundTenant{}, false
+	}
+	return bound, true
+}
+
+func stringField(m map[string]any, key string) string {
+	v, _ := m[key].(string)
+	return strings.TrimSpace(v)
+}
+
+func isValidSlug(s string) bool {
+	return len(s) >= 2 && len(s) <= 24 && validUsernameRe.MatchString(s)
+}
+
+func isSafeDocID(s string) bool {
+	return len(s) > 0 && len(s) <= 128 && !strings.Contains(s, "/")
+}
+
+func randomHexID(nBytes int) string {
+	b := make([]byte, nBytes)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+type PlatformStateFleetStore struct {
+	Store *platformstate.Store
+}
+
+func (p *PlatformStateFleetStore) GetUser(ctx context.Context, uid string) (*platformstate.PlatformUserRecord, error) {
+	return p.Store.Users.Get(ctx, uid)
+}
+
+func (p *PlatformStateFleetStore) GetManyUsers(ctx context.Context, uids []string) (map[string]platformstate.PlatformUserRecord, error) {
+	return p.Store.Users.GetMany(ctx, uids)
+}
+
+func (p *PlatformStateFleetStore) FindUserBySlug(ctx context.Context, slug string) (*platformstate.PlatformUserRecord, error) {
+	return p.Store.Users.FindBySlug(ctx, slug)
+}
+
+func (p *PlatformStateFleetStore) ListUsersByGateway(ctx context.Context, gatewayID string) ([]platformstate.PlatformUserRecord, error) {
+	return p.Store.Users.ListByGateway(ctx, gatewayID, platformstate.IsolatedGatewayFilter{})
+}
+
+func (p *PlatformStateFleetStore) PatchUser(ctx context.Context, uid string, patch map[string]any, fence *platformstate.UserFence) error {
+	return p.Store.Users.Patch(ctx, uid, patch, fence)
+}
+
+func (p *PlatformStateFleetStore) GetUserAccount(ctx context.Context, uid string) (*platformstate.UserAccountRecord, error) {
+	return p.Store.UserAccounts.Get(ctx, uid)
+}
+
+func (p *PlatformStateFleetStore) GetManyUserAccounts(ctx context.Context, uids []string) (map[string]platformstate.UserAccountRecord, error) {
+	return p.Store.UserAccounts.GetMany(ctx, uids)
+}
+
+func (p *PlatformStateFleetStore) GetUserSecret(ctx context.Context, uid, secretID string) (*platformstate.UserSecret, error) {
+	return p.Store.Secrets.Get(ctx, uid, secretID)
+}
+
+func (p *PlatformStateFleetStore) PutUserSecret(ctx context.Context, uid string, secret platformstate.UserSecret) error {
+	return p.Store.Secrets.Put(ctx, uid, secret)
+}
+
+func (p *PlatformStateFleetStore) GetGatewayRoot(ctx context.Context, gatewayID string) (*platformstate.GatewayRoot, error) {
+	return p.Store.Gateways.GetRoot(ctx, gatewayID)
+}
+
+func (p *PlatformStateFleetStore) PatchGatewayRoot(ctx context.Context, gatewayID string, patch map[string]any, fence *platformstate.GatewayRootFence) error {
+	return p.Store.Gateways.PatchRoot(ctx, gatewayID, patch, fence)
+}
+
+func (p *PlatformStateFleetStore) ListAssignments(ctx context.Context, gatewayID string) ([]platformstate.GatewayAssignment, error) {
+	return p.Store.Gateways.ListAssignments(ctx, gatewayID, 0)
+}
+
+func (p *PlatformStateFleetStore) GetAssignment(ctx context.Context, gatewayID, uid string) (*platformstate.GatewayAssignment, error) {
+	return p.Store.Gateways.GetAssignment(ctx, gatewayID, uid)
+}
+
+func (p *PlatformStateFleetStore) FindAssignmentBySlug(ctx context.Context, gatewayID, slug string) (*platformstate.GatewayAssignment, error) {
+	return p.Store.Gateways.FindAssignmentBySlug(ctx, gatewayID, slug)
+}
+
+func (p *PlatformStateFleetStore) GetFleetRegistry(ctx context.Context, gatewayID string) (*platformstate.FleetRegistryRecord, error) {
+	return p.Store.FleetRegistry.Get(ctx, gatewayID)
+}
+
+func (p *PlatformStateFleetStore) PatchFleetRegistry(ctx context.Context, gatewayID string, patch map[string]any, revision string) error {
+	return p.Store.FleetRegistry.Patch(ctx, gatewayID, patch, &platformstate.FleetRegistryFence{Revision: revision})
+}
+
+func (p *PlatformStateFleetStore) GetWorkspace(ctx context.Context, slug string) (*platformstate.WorkspaceRecord, error) {
+	return p.Store.Workspaces.Get(ctx, slug)
+}
+
+func (p *PlatformStateFleetStore) PutWorkspace(ctx context.Context, rec map[string]any) error {
+	return p.Store.Workspaces.Put(ctx, rec)
+}
+
+func (p *PlatformStateFleetStore) GetWorkspaceProject(ctx context.Context, workspaceSlug, projectSlug string) (*platformstate.WorkspaceProject, error) {
+	return p.Store.Workspaces.GetProject(ctx, workspaceSlug, projectSlug)
+}
+
+func (p *PlatformStateFleetStore) ListWorkspaceProjects(ctx context.Context, workspaceSlug string) ([]platformstate.WorkspaceProject, error) {
+	return p.Store.Workspaces.ListProjects(ctx, workspaceSlug)
+}
+
+func (p *PlatformStateFleetStore) PatchWorkspaceProject(ctx context.Context, workspaceSlug, projectSlug string, patch map[string]any, revision string) error {
+	return p.Store.Workspaces.PatchProject(ctx, workspaceSlug, projectSlug, patch, revision)
+}
+
+func (p *PlatformStateFleetStore) GetWorkspaceChannel(ctx context.Context, scope platformstate.WorkspaceChannelScope, channelID string) (*platformstate.WorkspaceChannel, error) {
+	return p.Store.Workspaces.GetChannel(ctx, scope, channelID)
+}
+
+func (p *PlatformStateFleetStore) PutWorkspaceChannel(ctx context.Context, scope platformstate.WorkspaceChannelScope, fields map[string]any) error {
+	return p.Store.Workspaces.PutChannel(ctx, scope, fields)
+}
+
+func (p *PlatformStateFleetStore) ListOperationsForUID(ctx context.Context, uid, kind string, statuses []string) ([]platformstate.OperationRecord, error) {
+	return p.Store.Journal.ListOperationsForUID(ctx, uid, kind, statuses)
+}
+
+func (p *PlatformStateFleetStore) GetOperation(ctx context.Context, opID string) (*platformstate.OperationRecord, error) {
+	return p.Store.Journal.GetOperation(ctx, opID)
+}
+
+func (p *PlatformStateFleetStore) WatchAssignments(ctx context.Context, gatewayID string) (*platformstate.WatchSubscription, error) {
+	return p.Store.Watch(ctx, platformstate.WatchRequest{
+		Aggregate: "assignments",
+		Filter:    map[string]any{"gatewayId": gatewayID},
+	}, platformstate.WatchOptions{})
+}
+
+func (p *PlatformStateFleetStore) ReadSizingProfile(ctx context.Context, sizingKey string) (map[string]any, error) {
+	return p.Store.Config.GetSizingProfile(ctx, sizingKey)
+}
