@@ -2635,6 +2635,10 @@ func CheckpointDurableSystemConfigForSlug(slug string, opts SyncOptions) (SyncRe
 	return result, nil
 }
 
+func AgentIDsFromConfigMap(config map[string]any) []string {
+	return agentIDsFromConfigMap(config)
+}
+
 func agentIDsFromConfigMap(config map[string]any) []string {
 	agents, _ := config["agents"].(map[string]any)
 	if agents == nil {

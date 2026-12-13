@@ -550,3 +550,26 @@ func BeginWorkspaceIdentityBoot(env map[string]string) error {
 	}
 	return nil
 }
+
+func WorkspaceIdentityReady(lookup func(string) string) bool {
+	if lookup == nil {
+		lookup = os.Getenv
+	}
+	if !IsIsolatedGatewayClassValue(lookup("GATEWAY_CLASS")) || lookup("OPENCLAW_CONTROL_IDENTITY") != "per-user" {
+		return true
+	}
+	openclawDir := strings.TrimSpace(lookup("OPENCLAW_DIR"))
+	gatewayID := strings.TrimSpace(lookup("GATEWAY_ID"))
+	if openclawDir == "" || gatewayID == "" {
+		return false
+	}
+	bootBytes, err := os.ReadFile(filepath.Join(openclawDir, "workspace-identity-boot"))
+	if err != nil {
+		return false
+	}
+	readyBytes, err := os.ReadFile(filepath.Join(openclawDir, "workspace-identity-ready"))
+	if err != nil {
+		return false
+	}
+	return string(bootBytes) == string(readyBytes)
+}

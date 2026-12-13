@@ -249,6 +249,30 @@ type platformInvariant struct {
 	project       bool
 }
 
+func PlatformBrokerProviderDeclarations(env map[string]string) map[string]map[string]any {
+	return platformBrokerProviderDeclarations(env)
+}
+
+func UserCodeDeniedTools() []string {
+	out := make([]string, len(userCodeDeniedTools))
+	copy(out, userCodeDeniedTools)
+	return out
+}
+
+func SharedUnknownAgentAllowedTools() []string {
+	out := make([]string, len(sharedUnknownAgentAllowedTools))
+	copy(out, sharedUnknownAgentAllowedTools)
+	return out
+}
+
+func CloneValue(v any) any {
+	return cloneValue(v)
+}
+
+func JSONEqual(a, b any) bool {
+	return jsonEqual(a, b)
+}
+
 func platformBrokerProviderDeclarations(env map[string]string) map[string]map[string]any {
 	out := map[string]map[string]any{}
 	for _, pair := range brokerProviderDeclarations {
@@ -872,13 +896,13 @@ func mattermostRootEndpointSatisfied(mm map[string]any) bool {
 	return hasToken && baseURL == platformMattermostBaseURL
 }
 
-func projectIsolatedMattermostRootEndpoint(mm map[string]any) {
+func ProjectIsolatedMattermostRootEndpoint(mm map[string]any) bool {
 	if mattermostRootEndpointSatisfied(mm) {
-		return
+		return false
 	}
 	if _, hasToken := mm["botToken"]; hasToken {
 		mm["baseUrl"] = platformMattermostBaseURL
-		return
+		return true
 	}
 	if accounts, ok := mm["accounts"].(map[string]any); ok && accounts != nil {
 		for _, v := range accounts {
@@ -890,6 +914,11 @@ func projectIsolatedMattermostRootEndpoint(mm map[string]any) {
 		}
 	}
 	delete(mm, "baseUrl")
+	return true
+}
+
+func projectIsolatedMattermostRootEndpoint(mm map[string]any) {
+	ProjectIsolatedMattermostRootEndpoint(mm)
 }
 
 func allowFromPermitted(account map[string]any, platformOwned bool) bool {

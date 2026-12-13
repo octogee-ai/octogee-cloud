@@ -1,0 +1,1856 @@
+package provisioner
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/atomicfile"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/giteabroker"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/mmsecrets"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/prebootconfig"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/prestopflush"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/surgeopenclaw"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfiglease"
+)
+
+const (
+	NeedsFullAttachFingerprint        = "__octogee_needs_full_attach__"
+	pendingCloneFingerprintPrefix     = "__octogee_pending_clone__:"
+	pendingImportFingerprintPrefix    = "__octogee_pending_import__:"
+	MountedMarkerFile                 = ".mounted"
+	MigratingInPinFile                = ".migrating-in.json"
+	MigratingInPinTTLMs               = 10 * 60 * 1000
+	BrokerProfileRetryInterval        = 20 * time.Second
+	BrokerTokenRefreshSkew            = 5 * time.Minute
+	BrokerTokenRefreshFallback        = 23 * time.Hour
+	BrokerTokenRefreshRetry           = 60 * time.Second
+	ReconcileMaxConcurrent            = 4
+	ReconcileDefaultInterval          = 2 * time.Second
+	ReconcileSubscribeRefreshInterval = 60 * time.Second
+	AddUserDeadline                   = 10 * time.Minute
+	VerifyAccountTimeout              = 90 * time.Second
+	ConfigPatchDeadline               = 120 * time.Second
+	UserPostStartHealthTimeout        = 600 * time.Second
+	ServiceProvisioningWait           = 90 * time.Second
+)
+
+var (
+	cloneRetryDelays       = []time.Duration{15 * time.Second, 30 * time.Second, 60 * time.Second, 300 * time.Second, 900 * time.Second}
+	fastReadinessPollSteps = []time.Duration{50 * time.Millisecond, 100 * time.Millisecond, 250 * time.Millisecond, 500 * time.Millisecond}
+	brokerTokenRefIDRe     = regexp.MustCompile(`^(?:agent-model-token-(?:(?:openrouter|openai|vertex|meta)-)?|agent-embedding-token-openai-)(octogee-[a-z0-9-]{1,64}-coach)$`)
+	systemConfigCommitRe   = regexp.MustCompile(`^[a-f0-9]{40,64}$`)
+)
+
+func brokerTokenExpiryDirectory(openclawDir string) string {
+	return filepath.Join(openclawDir, "secrets", "agent-model-token-expiry")
+}
+
+type brokerTokenExpiry struct {
+	RefID     string `json:"refId"`
+	ExpiresAt int64  `json:"expiresAt"`
+}
+
+func readBrokerTokenExpiries(directory string, logFn func(string)) []brokerTokenExpiry {
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		return nil
+	}
+	var out []brokerTokenExpiry
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(directory, e.Name()))
+		if err != nil {
+			continue
+		}
+		var rec brokerTokenExpiry
+		if json.Unmarshal(raw, &rec) == nil && brokerTokenRefIDRe.MatchString(rec.RefID) && rec.ExpiresAt > 0 {
+			out = append(out, rec)
+		} else if logFn != nil {
+			logFn(fmt.Sprintf("[agent-model-token] ignored malformed expiry metadata %s", e.Name()))
+		}
+	}
+	return out
+}
+
+func removeBrokerTokenExpiriesForSlug(directory, slug string, logFn func(string)) {
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		full := filepath.Join(directory, e.Name())
+		raw, err := os.ReadFile(full)
+		if err != nil {
+			continue
+		}
+		var rec brokerTokenExpiry
+		if json.Unmarshal(raw, &rec) != nil {
+			continue
+		}
+		m := brokerTokenRefIDRe.FindStringSubmatch(rec.RefID)
+		if len(m) == 2 && sysconfig.AgentIDBelongsToSlug(m[1], slug) {
+			_ = os.Remove(full)
+		}
+	}
+	_ = logFn
+}
+
+func HasMountedMarker(customersDir, slug string) bool {
+	if !identity.IsValidUsername(slug) {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(customersDir, slug, MountedMarkerFile))
+	return err == nil
+}
+
+func WriteMountedMarker(customersDir, slug string) error {
+	if !identity.IsValidUsername(slug) {
+		return errors.New("invalid slug")
+	}
+	dir := filepath.Join(customersDir, slug)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	return atomicfile.WriteFileStrictAtomically(filepath.Join(dir, MountedMarkerFile), []byte("1\n"), 0o600)
+}
+
+func ClearMountedMarker(customersDir, slug string) {
+	if !identity.IsValidUsername(slug) {
+		return
+	}
+	_ = os.Remove(filepath.Join(customersDir, slug, MountedMarkerFile))
+}
+
+func IsMigratingInPinned(customersDir, slug string, ttlMs int64, nowMs int64) bool {
+	if !identity.IsValidUsername(slug) {
+		return false
+	}
+	raw, err := os.ReadFile(filepath.Join(customersDir, slug, MigratingInPinFile))
+	if err != nil {
+		return false
+	}
+	var rec struct {
+		PinnedAt int64 `json:"pinnedAt"`
+	}
+	if json.Unmarshal(raw, &rec) != nil || rec.PinnedAt <= 0 {
+		return false
+	}
+	return nowMs-rec.PinnedAt <= ttlMs
+}
+
+func WriteMigratingInPin(customersDir, slug string, nowMs int64) error {
+	if !identity.IsValidUsername(slug) {
+		return errors.New("invalid slug")
+	}
+	dir := filepath.Join(customersDir, slug)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	b, _ := json.Marshal(map[string]int64{"pinnedAt": nowMs})
+	return atomicfile.WriteFileStrictAtomically(filepath.Join(dir, MigratingInPinFile), b, 0o600)
+}
+
+func clearMigratingInPin(customersDir, slug string) error {
+	if !identity.IsValidUsername(slug) {
+		return nil
+	}
+	err := os.Remove(filepath.Join(customersDir, slug, MigratingInPinFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+func ListLocalUserDirs(customersDir string) []string {
+	entries, err := os.ReadDir(customersDir)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range entries {
+		if !e.IsDir() || !identity.IsValidUsername(e.Name()) {
+			continue
+		}
+		out = append(out, e.Name())
+	}
+	sort.Strings(out)
+	return out
+}
+
+func ListMigratingInSlugs(customersDir string, nowMs int64) []string {
+	var out []string
+	for _, slug := range ListLocalUserDirs(customersDir) {
+		if IsMigratingInPinned(customersDir, slug, MigratingInPinTTLMs, nowMs) {
+			out = append(out, slug)
+		}
+	}
+	return out
+}
+
+func PendingCloneAppliedFingerprint(fp string) string {
+	return pendingCloneFingerprintPrefix + fp
+}
+
+func PendingCloneOnlyStale(appliedFP, desiredFP string) bool {
+	if !strings.HasPrefix(appliedFP, pendingCloneFingerprintPrefix) {
+		return false
+	}
+	return strings.TrimPrefix(appliedFP, pendingCloneFingerprintPrefix) == desiredFP
+}
+
+func PendingImportOnlyStale(appliedFP, desiredFP string) bool {
+	if !strings.HasPrefix(appliedFP, pendingImportFingerprintPrefix) {
+		return false
+	}
+	return strings.TrimPrefix(appliedFP, pendingImportFingerprintPrefix) == desiredFP
+}
+
+type CloneRetryState struct {
+	Attempts    int
+	NextAtMs    int64
+	Fingerprint string
+}
+
+type PermanentConfigPatchRetryState struct {
+	NextAtMs    int64
+	Fingerprint string
+	Reason      string
+}
+
+func CloneRetryDelay(attempts int) time.Duration {
+	if attempts < 1 {
+		attempts = 1
+	}
+	if attempts > len(cloneRetryDelays) {
+		attempts = len(cloneRetryDelays)
+	}
+	return cloneRetryDelays[attempts-1]
+}
+
+func CloneRetryReady(prior *CloneRetryState, desiredFP string, nowMs int64) bool {
+	if prior == nil || desiredFP != prior.Fingerprint {
+		return true
+	}
+	return nowMs >= prior.NextAtMs
+}
+
+func PermanentConfigPatchRetryReady(prior *PermanentConfigPatchRetryState, desiredFP string, nowMs int64) bool {
+	return prior == nil || desiredFP != prior.Fingerprint || nowMs >= prior.NextAtMs
+}
+
+func SelectStableContentStale(mounted []string, desired map[string]string, applied map[string]string, pending map[string]string) []string {
+	mountedSet := make(map[string]bool, len(mounted))
+	for _, s := range mounted {
+		mountedSet[s] = true
+	}
+	for s := range pending {
+		d, hasD := desired[s]
+		if !mountedSet[s] || (hasD && d == applied[s]) {
+			delete(pending, s)
+		}
+	}
+	var stable []string
+	for _, s := range mounted {
+		fp, hasD := desired[s]
+		if !hasD || fp == applied[s] {
+			continue
+		}
+		if prev, ok := pending[s]; ok && prev == fp {
+			stable = append(stable, s)
+		} else {
+			pending[s] = fp
+		}
+	}
+	return stable
+}
+
+type BrokerTokenRefreshScheduler struct {
+	rpc         GatewayRPCClient
+	openclawDir string
+	logFn       func(string)
+	ctx         context.Context
+	cancel      context.CancelFunc
+	mu          sync.Mutex
+	stopped     bool
+	lastAt      time.Time
+	retryNeeded bool
+	wg          sync.WaitGroup
+}
+
+func StartBrokerTokenRefreshAfterGatewayReady(ctx context.Context, rpc GatewayRPCClient, openclawDir string, whenReady <-chan struct{}, logFn func(string)) *BrokerTokenRefreshScheduler {
+	if logFn == nil {
+		logFn = func(string) {}
+	}
+	schedCtx, cancel := context.WithCancel(ctx)
+	s := &BrokerTokenRefreshScheduler{
+		rpc:         rpc,
+		openclawDir: openclawDir,
+		logFn:       logFn,
+		ctx:         schedCtx,
+		cancel:      cancel,
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		select {
+		case <-schedCtx.Done():
+			return
+		case <-whenReady:
+		}
+		for schedCtx.Err() == nil {
+			delay := s.runOnce()
+			t := time.NewTimer(delay)
+			select {
+			case <-schedCtx.Done():
+				t.Stop()
+				return
+			case <-t.C:
+			}
+		}
+	}()
+	return s
+}
+
+func (s *BrokerTokenRefreshScheduler) runOnce() time.Duration {
+	res, err := s.rpc.SecretsReload(s.ctx)
+	if err != nil {
+		s.logFn(fmt.Sprintf("[agent-model-token] refresh failed: %v; retrying in 60s", err))
+		return BrokerTokenRefreshRetry
+	}
+	if !res.OK {
+		s.logFn("[agent-model-token] secrets.reload did not acknowledge success; retrying in 60s")
+		return BrokerTokenRefreshRetry
+	}
+	now := time.Now()
+	if res.WarningCount > 0 {
+		s.logFn(fmt.Sprintf("[agent-model-token] secrets.reload completed with %d warning(s); retrying soon", res.WarningCount))
+		return BrokerTokenRefreshRetry
+	}
+	expDir := brokerTokenExpiryDirectory(s.openclawDir)
+	dueAt := now.Add(BrokerTokenRefreshFallback)
+	for _, exp := range readBrokerTokenExpiries(expDir, s.logFn) {
+		cand := time.UnixMilli(exp.ExpiresAt).Add(-BrokerTokenRefreshSkew)
+		if cand.After(now) && cand.Before(dueAt) {
+			dueAt = cand
+		}
+	}
+	d := time.Until(dueAt)
+	if d < 0 {
+		return 0
+	}
+	return d
+}
+
+func (s *BrokerTokenRefreshScheduler) Close() {
+	s.cancel()
+	s.wg.Wait()
+}
+
+type BrokerProfileReadiness struct {
+	Settled  bool
+	Deferred []string
+	Reason   string
+	Skipped  bool
+}
+
+type BrokerProfileSweeper struct {
+	mu                    sync.Mutex
+	openclawDir           string
+	rpc                   GatewayRPCClient
+	lookupEnv             func(string) string
+	readAssignedSlugs     func(context.Context) ([]string, error)
+	logFn                 func(string)
+	reloadPending         bool
+	settledSignature      string
+	hasSettled            bool
+	lastReloadError       string
+	lastDeferredSignature string
+	hasDeferredSignature  bool
+}
+
+func NewBrokerProfileSweeper(
+	openclawDir string,
+	rpc GatewayRPCClient,
+	lookupEnv func(string) string,
+	readAssignedSlugs func(context.Context) ([]string, error),
+	logFn func(string),
+) *BrokerProfileSweeper {
+	if lookupEnv == nil {
+		lookupEnv = os.Getenv
+	}
+	if logFn == nil {
+		logFn = func(string) {}
+	}
+	return &BrokerProfileSweeper{
+		openclawDir:       openclawDir,
+		rpc:               rpc,
+		lookupEnv:         lookupEnv,
+		readAssignedSlugs: readAssignedSlugs,
+		logFn:             logFn,
+	}
+}
+
+func (s *BrokerProfileSweeper) SweepOnce(ctx context.Context) BrokerProfileReadiness {
+	cfgPath := strings.TrimSpace(s.lookupEnv("OPENCLAW_CONFIG_PATH"))
+	if cfgPath == "" {
+		cfgPath = filepath.Join(s.openclawDir, "openclaw.json")
+	}
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		s.logFn(fmt.Sprintf("[agent-model-token] post-boot sweep skipped — config unreadable: %v", err))
+		return BrokerProfileReadiness{Settled: false, Reason: "config unreadable"}
+	}
+	var cfg map[string]any
+	if json.Unmarshal(raw, &cfg) != nil || cfg == nil {
+		return BrokerProfileReadiness{Settled: false, Reason: "config unreadable"}
+	}
+	allIDs := sysconfig.AgentIDsFromConfigMap(cfg)
+	assignedSet := make(map[string]bool)
+	if s.readAssignedSlugs != nil {
+		if slugs, err := s.readAssignedSlugs(ctx); err == nil {
+			for _, sl := range slugs {
+				assignedSet[sl] = true
+			}
+		}
+	}
+	var targetIDs []string
+	for _, id := range allIDs {
+		parsed := identity.ParseAgentID(id)
+		if parsed.Kind == "unknown" || len(assignedSet) == 0 || assignedSet[parsed.Username] {
+			targetIDs = append(targetIDs, id)
+		}
+	}
+	catOpts := prebootconfig.PlatformBrokerCatalogOpts(s.lookupEnv)
+	res := prebootconfig.MaterializeBrokerProfilesForAgents(ctx, targetIDs, prebootconfig.BrokerProfileSweepOptions{
+		AgentsDir:  filepath.Join(s.openclawDir, "agents"),
+		OpenRouter: catOpts.OpenRouter,
+		OpenAI:     catOpts.OpenAI,
+		Meta:       catOpts.Meta,
+		Vertex:     catOpts.Vertex,
+		LogFn:      s.logFn,
+	})
+	s.mu.Lock()
+	if res.Materialized > 0 {
+		s.logFn(fmt.Sprintf("[agent-model-token] post-boot sweep materialized %d agent(s)", res.Materialized))
+		if s.rpc != nil {
+			s.reloadPending = true
+		}
+	}
+	needReload := s.reloadPending && s.rpc != nil
+	s.mu.Unlock()
+
+	if needReload {
+		sr, err := s.rpc.SecretsReload(ctx)
+		if err != nil || !sr.OK {
+			msg := "secrets.reload failed"
+			if err != nil {
+				msg = err.Error()
+			}
+			s.mu.Lock()
+			if msg != s.lastReloadError {
+				s.lastReloadError = msg
+				s.logFn(fmt.Sprintf("[agent-model-token] active secret snapshot reload deferred — %s", msg))
+			}
+			s.mu.Unlock()
+		} else {
+			s.mu.Lock()
+			s.reloadPending = false
+			s.lastReloadError = ""
+			s.mu.Unlock()
+			s.logFn("[agent-model-token] active secret snapshot reloaded after broker profile materialization")
+		}
+	}
+
+	sig := strings.Join(res.Deferred, ",")
+	s.mu.Lock()
+	if !s.hasDeferredSignature || sig != s.lastDeferredSignature {
+		if len(res.Deferred) > 0 {
+			s.logFn(fmt.Sprintf("[agent-model-token] broker profile still deferred for %s — %s", sig, res.DeferralReason))
+		} else if s.hasDeferredSignature {
+			s.logFn("[agent-model-token] broker profiles settled — every rostered agent has its profile")
+		}
+		s.lastDeferredSignature = sig
+		s.hasDeferredSignature = true
+	}
+	reloadSettled := !s.reloadPending
+	s.mu.Unlock()
+
+	reason := res.DeferralReason
+	if reason == "" && !reloadSettled {
+		reason = "active secret snapshot reload deferred"
+	}
+	return BrokerProfileReadiness{
+		Settled:  len(res.Deferred) == 0 && reloadSettled,
+		Deferred: res.Deferred,
+		Reason:   reason,
+	}
+}
+
+func nextReadinessPollDelay(attempt int, ceiling time.Duration) time.Duration {
+	if attempt >= len(fastReadinessPollSteps) {
+		attempt = len(fastReadinessPollSteps) - 1
+	}
+	d := fastReadinessPollSteps[attempt]
+	if ceiling > 0 && d > ceiling {
+		return ceiling
+	}
+	return d
+}
+
+func WaitForOpenClawHealthz(ctx context.Context, probeHealthz func(context.Context) bool, timeout time.Duration) error {
+	deadline := time.Time{}
+	if timeout > 0 {
+		deadline = time.Now().Add(timeout)
+	}
+	for attempt := 0; ; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if probeHealthz(ctx) {
+			return nil
+		}
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			return fmt.Errorf("OpenClaw healthz did not answer within %dms", timeout.Milliseconds())
+		}
+		if err := sleepCtx(ctx, nextReadinessPollDelay(attempt, 1*time.Second)); err != nil {
+			return err
+		}
+	}
+}
+
+func WaitForBrokerProfilesSettled(ctx context.Context, sweep func(context.Context) BrokerProfileReadiness, onSettled func(BrokerProfileReadiness)) error {
+	for attempt := 0; ; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		res := sweep(ctx)
+		if onSettled != nil {
+			onSettled(res)
+		}
+		if res.Settled {
+			return nil
+		}
+		if err := sleepCtx(ctx, nextReadinessPollDelay(attempt, 1*time.Second)); err != nil {
+			return err
+		}
+	}
+}
+
+func DashboardBridgeReady(openclawDir, gatewayID string, required bool, nowMs int64) (bool, string) {
+	if !required {
+		return true, "not-required"
+	}
+	obs, err := ObserveDashboardControl(openclawDir, gatewayID, nowMs)
+	if err != nil {
+		return false, "invalid"
+	}
+	return obs.DashboardControlState == "ready", obs.DashboardControlState
+}
+
+func WaitForDashboardBridgeReady(ctx context.Context, openclawDir, gatewayID string, required bool, logFn func(string)) error {
+	if !required {
+		return nil
+	}
+	var lastState string
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		ready, state := DashboardBridgeReady(openclawDir, gatewayID, true, time.Now().UnixMilli())
+		if ready {
+			return nil
+		}
+		if state != lastState {
+			lastState = state
+			if logFn != nil {
+				logFn(fmt.Sprintf("[fleet] waiting for Dashboard bridge capability handshake (state=%s)", state))
+			}
+		}
+		if err := sleepCtx(ctx, 500*time.Millisecond); err != nil {
+			return err
+		}
+	}
+}
+
+type FlushDeps struct {
+	GatewayID       string
+	GatewayClass    string
+	BuilderSlug     string
+	Isolated        bool
+	OpenClawDir     string
+	Broker          *ProvisionerBroker
+	LookupEnv       func(string) string
+	PersistProjects func(context.Context, string) error
+	CheckpointWS    func(context.Context, string) error
+	SyncBlobs       func(context.Context, string) error
+	Log             func(string)
+}
+
+func CreateFleetControllerRequestedFlush(deps FlushDeps) func(ctx context.Context, slug, reason, expectedSystemConfigCommit string) (map[string]any, error) {
+	return func(ctx context.Context, slug, reason, expectedCommit string) (map[string]any, error) {
+		deps.Log(fmt.Sprintf("[fleet] controller-requested flush slug=%s reason=%s", slug, reason))
+		if reason == "migration-converge" && expectedCommit == "" {
+			return nil, fmt.Errorf("migration converge is missing expected system config commit for %s", slug)
+		}
+		nativeReturn := reason == "native-return"
+		if nativeReturn && (!deps.Isolated || !identity.IsIsolatedGatewayClassValue(deps.GatewayClass) || deps.BuilderSlug != slug || expectedCommit != "") {
+			return nil, errors.New("native return requires the configured user and a full-home checkpoint, not a config transfer")
+		}
+		sharedDurable := reason == "shared-durable-rebuild" && !deps.Isolated
+		var syncSystemConfig func(context.Context) (string, error)
+		if !nativeReturn && deps.BuilderSlug != "" {
+			syncSystemConfig = func(callCtx context.Context) (string, error) {
+				if sharedDurable || !deps.Isolated {
+					head, err := readDurableSystemConfigHead(deps.OpenClawDir, slug)
+					if err != nil {
+						return "", err
+					}
+					if expectedCommit != "" && head != expectedCommit {
+						return "", fmt.Errorf("durable system config head changed: expected %s, observed %s", expectedCommit, head)
+					}
+					return head, nil
+				}
+				res, err := sysconfig.SyncSystemConfigForSlug(slug, sysconfig.SyncOptions{
+					OpenClawDir:          deps.OpenClawDir,
+					ExpectedRemoteCommit: expectedCommit,
+					LookupEnv:            deps.LookupEnv,
+					Log:                  deps.Log,
+				})
+				if err != nil {
+					return "", err
+				}
+				return res.AcceptedCommit, nil
+			}
+		} else if expectedCommit != "" {
+			return nil, fmt.Errorf("converge fence rejected: this gateway holds no durable system config for %s", slug)
+		}
+
+		if reason == "migration-converge" {
+			if syncSystemConfig == nil {
+				return nil, fmt.Errorf("migration converge has no durable system config for %s", slug)
+			}
+			started := time.Now().UnixMilli()
+			commit, err := syncSystemConfig(ctx)
+			dur := time.Now().UnixMilli() - started
+			stepStatus := "done"
+			errMsg := ""
+			if err != nil {
+				stepStatus = "failed"
+				errMsg = err.Error()
+			}
+			return map[string]any{
+				"ok":                 err == nil,
+				"durationMs":         dur,
+				"systemConfigCommit": commit,
+				"steps": []map[string]any{
+					{"name": "system-config", "status": stepStatus, "error": errMsg, "durationMs": dur},
+				},
+			}, nil
+		}
+
+		strictWorkspace := reason == "builder-durable-rebuild"
+		flushFilesFn := func(callCtx context.Context) error {
+			pFn := deps.PersistProjects
+			if strictWorkspace {
+				pFn = deps.CheckpointWS
+			}
+			if strictWorkspace && pFn == nil {
+				return errors.New("Builder workspace checkpoint is unavailable")
+			}
+			return prestopflush.FlushUserFiles(callCtx, deps.OpenClawDir, slug, pFn, nil)
+		}
+		var blobFn func(context.Context) error
+		if deps.SyncBlobs != nil {
+			blobFn = func(callCtx context.Context) error {
+				return deps.SyncBlobs(callCtx, slug)
+			}
+		}
+		result := prestopflush.RunGatewayPreStopFlush(ctx, prestopflush.GatewayPreStopFlushDeps{
+			GatewayID:        deps.GatewayID,
+			GatewayClass:     deps.GatewayClass,
+			FlushFiles:       flushFilesFn,
+			SyncBlobs:        blobFn,
+			SyncSystemConfig: syncSystemConfig,
+			Log:              deps.Log,
+		})
+		out := map[string]any{
+			"ok":         result.OK,
+			"durationMs": result.DurationMs,
+			"steps":      result.Steps,
+		}
+		if result.SystemConfigCommit != "" {
+			out["systemConfigCommit"] = result.SystemConfigCommit
+		}
+		if strictWorkspace && result.OK {
+			out["workspaceCheckpoint"] = true
+		}
+		return out, nil
+	}
+}
+
+func readDurableSystemConfigHead(openclawDir, slug string) (string, error) {
+	status := sysconfig.ReadFullStatus(openclawDir)
+	if commit, _ := status["acceptedCommit"].(string); commit != "" {
+		return commit, nil
+	}
+	repoDir := filepath.Join(openclawDir, "system_config")
+	out, err := exec.Command("git", "-C", repoDir, "rev-parse", "HEAD").Output()
+	if err != nil {
+		return "", fmt.Errorf("unable to read durable system config head for %s: %w", slug, err)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+type EnsureResult struct {
+	Outcome                   string
+	PendingProjectClones      []string
+	AppliedFingerprint        string
+	PermanentConfigPatchError bool
+}
+
+type RuntimeTracker struct {
+	mu                 sync.Mutex
+	activeProvisioning int
+	drainCond          *sync.Cond
+	status             string
+	mountedUsers       []string
+	migratingInUsers   []string
+}
+
+func NewRuntimeTracker() *RuntimeTracker {
+	rt := &RuntimeTracker{status: "booting"}
+	rt.drainCond = sync.NewCond(&rt.mu)
+	return rt
+}
+
+func (r *RuntimeTracker) BeginProvisioning() {
+	r.mu.Lock()
+	r.activeProvisioning++
+	r.mu.Unlock()
+}
+
+func (r *RuntimeTracker) FinishProvisioning() {
+	r.mu.Lock()
+	if r.activeProvisioning > 0 {
+		r.activeProvisioning--
+	}
+	if r.activeProvisioning == 0 {
+		r.drainCond.Broadcast()
+	}
+	r.mu.Unlock()
+}
+
+func (r *RuntimeTracker) WaitForDrain() {
+	r.mu.Lock()
+	for r.activeProvisioning > 0 {
+		r.drainCond.Wait()
+	}
+	r.mu.Unlock()
+}
+
+func (r *RuntimeTracker) ActiveProvisioning() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.activeProvisioning
+}
+
+func (r *RuntimeTracker) Status() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.status
+}
+
+func (r *RuntimeTracker) SetStatus(s string) {
+	r.mu.Lock()
+	r.status = s
+	r.mu.Unlock()
+}
+
+func (r *RuntimeTracker) SetMountedUsers(users []string) {
+	r.mu.Lock()
+	r.mountedUsers = append([]string(nil), users...)
+	r.mu.Unlock()
+}
+
+func (r *RuntimeTracker) MountedUsers() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.mountedUsers...)
+}
+
+func (r *RuntimeTracker) MarkMounted(slug string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, s := range r.mountedUsers {
+		if s == slug {
+			return
+		}
+	}
+	r.mountedUsers = append(r.mountedUsers, slug)
+}
+
+func (r *RuntimeTracker) UnmarkMounted(slug string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := r.mountedUsers[:0]
+	for _, s := range r.mountedUsers {
+		if s != slug {
+			out = append(out, s)
+		}
+	}
+	r.mountedUsers = out
+}
+
+type LifecycleService struct {
+	GatewayID      string
+	GatewayClass   string
+	OpenClawDir    string
+	OpenClawConfig string
+	CustomersDir   string
+	AgentsDir      string
+	Isolated       bool
+	BuilderSlug    string
+	LookupEnv      func(string) string
+	Broker         *ProvisionerBroker
+	Gitea          *giteabroker.Client
+	RPC            GatewayRPCClient
+	ConfigCache    *ConfigCache
+	Runtime        *RuntimeTracker
+	ReadinessGate  *surgeopenclaw.ReadinessGate
+	ProcessGate    *surgeopenclaw.Gate
+	Log            func(string)
+
+	mu                        sync.Mutex
+	snapshotsByUID            map[string]*BrokerUserSnapshot
+	snapshotsBySlug           map[string]*BrokerUserSnapshot
+	appliedFP                 map[string]string
+	appliedFPFile             string
+	pendingContentFP          map[string]string
+	desiredUsers              map[string]DesiredUser
+	cloneRetry                map[string]*CloneRetryState
+	permanentConfigPatchRetry map[string]*PermanentConfigPatchRetryState
+	inFlightUIDs              map[string]bool
+	inFlightSlugs             map[string]bool
+	lastReconcileEnsureTime   map[string]time.Time
+	reconcileRunning          int
+	reconcilePending          bool
+	reconciledDesired         map[string]bool
+}
+
+func NewLifecycleService(
+	gatewayID, gatewayClass, openclawDir string,
+	isolated bool,
+	builderSlug string,
+	broker *ProvisionerBroker,
+	rpc GatewayRPCClient,
+	rt *RuntimeTracker,
+	lookup func(string) string,
+	logFn func(string),
+) *LifecycleService {
+	if lookup == nil {
+		lookup = os.Getenv
+	}
+	if logFn == nil {
+		logFn = func(string) {}
+	}
+	cfgPath := strings.TrimSpace(lookup("OPENCLAW_CONFIG_PATH"))
+	if cfgPath == "" {
+		cfgPath = filepath.Join(openclawDir, "openclaw.json")
+	}
+	appliedPath := filepath.Join(openclawDir, "applied-fingerprints.json")
+	podUID := strings.TrimSpace(lookup("POD_UID"))
+	var procGate *surgeopenclaw.Gate
+	if isolated {
+		procGate = surgeopenclaw.NewGate(openclawDir, logFn)
+	}
+	return &LifecycleService{
+		GatewayID:                 gatewayID,
+		GatewayClass:              gatewayClass,
+		OpenClawDir:               openclawDir,
+		OpenClawConfig:            cfgPath,
+		CustomersDir:              filepath.Join(openclawDir, "customers"),
+		AgentsDir:                 filepath.Join(openclawDir, "agents"),
+		Isolated:                  isolated,
+		BuilderSlug:               builderSlug,
+		LookupEnv:                 lookup,
+		Broker:                    broker,
+		Gitea:                     giteabroker.NewClient(giteabroker.ClientOptions{LookupEnv: lookup}),
+		RPC:                       rpc,
+		ConfigCache:               &ConfigCache{},
+		Runtime:                   rt,
+		ReadinessGate:             surgeopenclaw.NewReadinessGate(openclawDir, podUID),
+		ProcessGate:               procGate,
+		Log:                       logFn,
+		snapshotsByUID:            make(map[string]*BrokerUserSnapshot),
+		snapshotsBySlug:           make(map[string]*BrokerUserSnapshot),
+		appliedFP:                 LoadAppliedFingerprints(appliedPath),
+		appliedFPFile:             appliedPath,
+		pendingContentFP:          make(map[string]string),
+		desiredUsers:              make(map[string]DesiredUser),
+		cloneRetry:                make(map[string]*CloneRetryState),
+		permanentConfigPatchRetry: make(map[string]*PermanentConfigPatchRetryState),
+		inFlightUIDs:              make(map[string]bool),
+		inFlightSlugs:             make(map[string]bool),
+		lastReconcileEnsureTime:   make(map[string]time.Time),
+		reconciledDesired:         make(map[string]bool),
+	}
+}
+
+func (l *LifecycleService) SeedSnapshot(snap *BrokerUserSnapshot) {
+	if snap == nil {
+		return
+	}
+	l.mu.Lock()
+	l.snapshotsByUID[snap.UID] = snap
+	l.snapshotsBySlug[snap.Slug] = snap
+	l.mu.Unlock()
+}
+
+func (l *LifecycleService) IsConfiguredUser(slug string) bool {
+	return l.Isolated && l.BuilderSlug != "" && l.BuilderSlug == slug
+}
+
+func (l *LifecycleService) ConfiguredUserOverlayPresent(slug string) bool {
+	if !l.IsConfiguredUser(slug) {
+		return false
+	}
+	claim, err := identity.ReadUserClaim(l.OpenClawDir, l.GatewayID)
+	if err != nil || claim == nil || claim.BuilderSlug != slug || claim.OverlayAppliedAt == nil {
+		return false
+	}
+	return true
+}
+
+func (l *LifecycleService) GetMountObservedSlugs() []string {
+	dirs := ListLocalUserDirs(l.CustomersDir)
+	var out []string
+	for _, slug := range dirs {
+		if l.Isolated {
+			if l.IsConfiguredUser(slug) && l.ConfiguredUserOverlayPresent(slug) &&
+				HasMountedMarker(l.CustomersDir, slug) && hasWorkspaceGitDir(l.CustomersDir, slug) {
+				out = append(out, slug)
+			}
+			continue
+		}
+		if UserDefaultAgentWiredInOpenClawConfig(l.OpenClawConfig, slug) &&
+			HasMountedMarker(l.CustomersDir, slug) &&
+			hasWorkspaceGitDir(l.CustomersDir, slug) {
+			out = append(out, slug)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (l *LifecycleService) GetEvictObservedSlugs() []string {
+	nowMs := time.Now().UnixMilli()
+	var out []string
+	for _, slug := range ListLocalUserDirs(l.CustomersDir) {
+		if IsMigratingInPinned(l.CustomersDir, slug, MigratingInPinTTLMs, nowMs) {
+			continue
+		}
+		if l.IsConfiguredUser(slug) {
+			continue
+		}
+		out = append(out, slug)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func hasWorkspaceGitDir(customersDir, slug string) bool {
+	info, err := os.Stat(filepath.Join(customersDir, slug, ".git"))
+	return err == nil && info.IsDir()
+}
+
+func (l *LifecycleService) ReadDesiredUsers(ctx context.Context) ([]string, error) {
+	users, err := l.Broker.AssignedFullUsers(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	roster, err := l.Broker.Base.AssignmentRoster(ctx)
+	if err != nil {
+		return nil, err
+	}
+	desired, err := DesiredUsers(users, roster, l.SeedSnapshot)
+	if err != nil {
+		return nil, err
+	}
+	l.mu.Lock()
+	l.desiredUsers = desired
+	slugs := make([]string, 0, len(desired))
+	for s := range desired {
+		slugs = append(slugs, s)
+	}
+	sort.Strings(slugs)
+	l.mu.Unlock()
+	return slugs, nil
+}
+
+func (l *LifecycleService) CanReconcile(ctx context.Context) (bool, error) {
+	if !l.Isolated || l.ProcessGate == nil {
+		return true, nil
+	}
+	state, err := l.ProcessGate.Read()
+	if err != nil || state == nil {
+		return false, nil
+	}
+	if state.Mode != "permitted" {
+		return false, nil
+	}
+	podUID := strings.TrimSpace(l.LookupEnv("POD_UID"))
+	normalNoMig := state.Role == "normal" && state.TerminalTarget == nil
+	if normalNoMig && podUID != "" && state.PodUID != podUID {
+		return false, nil
+	}
+	if normalNoMig && state.Phase != "running" {
+		return false, nil
+	}
+	l.mu.Lock()
+	_, assigned := l.desiredUsers[l.BuilderSlug]
+	l.mu.Unlock()
+	if !assigned {
+		if _, err := l.ReadDesiredUsers(ctx); err == nil {
+			l.mu.Lock()
+			_, assigned = l.desiredUsers[l.BuilderSlug]
+			l.mu.Unlock()
+		}
+	}
+	return assigned, nil
+}
+
+func (l *LifecycleService) CanEnsureSlug(ctx context.Context, slug string) (bool, error) {
+	l.mu.Lock()
+	d, ok := l.desiredUsers[slug]
+	l.mu.Unlock()
+	if !ok || d.UID == "" {
+		return false, fmt.Errorf("missing desired user UID for %s", slug)
+	}
+	roster, err := l.Broker.Base.AssignmentRoster(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range roster {
+		if entry.UID == d.UID {
+			return entry.State != "quiescing" && !entry.RestorePending, nil
+		}
+	}
+	return false, fmt.Errorf("missing canonical assignment for %s", d.UID)
+}
+
+func (l *LifecycleService) recordApplied(slug, fp string) {
+	if fp == "" {
+		return
+	}
+	l.mu.Lock()
+	l.appliedFP[slug] = fp
+	copied := make(map[string]string, len(l.appliedFP))
+	for k, v := range l.appliedFP {
+		copied[k] = v
+	}
+	l.mu.Unlock()
+	if l.appliedFPFile != "" {
+		if err := SaveAppliedFingerprints(l.appliedFPFile, copied); err != nil {
+			l.Log(fmt.Sprintf("[reconcile] applied-fingerprint persist failed: %v", err))
+		}
+	}
+}
+
+func (l *LifecycleService) ReconcileOnce(ctx context.Context) error {
+	allowed, err := l.CanReconcile(ctx)
+	if err != nil || !allowed {
+		return err
+	}
+	mounted := l.GetMountObservedSlugs()
+	l.Runtime.SetMountedUsers(mounted)
+	evictObserved := l.GetEvictObservedSlugs()
+	desiredList, err := l.ReadDesiredUsers(ctx)
+	if err != nil {
+		return err
+	}
+	allowedAgain, err := l.CanReconcile(ctx)
+	if err != nil || !allowedAgain {
+		return err
+	}
+
+	desiredSet := make(map[string]bool, len(desiredList))
+	for _, s := range desiredList {
+		desiredSet[s] = true
+	}
+	mountedSet := make(map[string]bool, len(mounted))
+	for _, s := range mounted {
+		mountedSet[s] = true
+	}
+
+	l.mu.Lock()
+	l.reconciledDesired = desiredSet
+	desiredFPs := make(map[string]string, len(l.desiredUsers))
+	for s, du := range l.desiredUsers {
+		desiredFPs[s] = du.Fingerprint
+	}
+	stale := SelectStableContentStale(mounted, desiredFPs, l.appliedFP, l.pendingContentFP)
+	staleSet := make(map[string]bool, len(stale))
+	for _, s := range stale {
+		staleSet[s] = true
+	}
+	nowMs := time.Now().UnixMilli()
+	var createMounts, moveMounts, toEvict []string
+	for _, s := range desiredList {
+		if (mountedSet[s] && !staleSet[s]) || l.inFlightSlugs[s] {
+			continue
+		}
+		du := l.desiredUsers[s]
+		if !du.EnsureAllowed || !CloneRetryReady(l.cloneRetry[s], du.Fingerprint, nowMs) || !PermanentConfigPatchRetryReady(l.permanentConfigPatchRetry[s], du.Fingerprint, nowMs) {
+			continue
+		}
+		if du.Lane == "create" {
+			createMounts = append(createMounts, s)
+		} else {
+			moveMounts = append(moveMounts, s)
+		}
+	}
+	for _, s := range evictObserved {
+		if !desiredSet[s] && !l.inFlightSlugs[s] {
+			toEvict = append(toEvict, s)
+		}
+	}
+	l.mu.Unlock()
+
+	toMount := append(createMounts, moveMounts...)
+	if len(toMount) == 0 && len(toEvict) == 0 {
+		return nil
+	}
+	l.Log(fmt.Sprintf("[reconcile] %s: +%d mount / -%d evict", l.GatewayID, len(toMount), len(toEvict)))
+
+	sem := make(chan struct{}, ReconcileMaxConcurrent)
+	var wg sync.WaitGroup
+	for _, slug := range toMount {
+		l.mu.Lock()
+		if l.inFlightSlugs[slug] {
+			l.mu.Unlock()
+			continue
+		}
+		l.inFlightSlugs[slug] = true
+		l.mu.Unlock()
+		wg.Add(1)
+		go func(s string) {
+			defer wg.Done()
+			defer func() {
+				l.mu.Lock()
+				delete(l.inFlightSlugs, s)
+				l.mu.Unlock()
+			}()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			l.ensureSlug(ctx, s)
+		}(slug)
+	}
+	wg.Wait()
+
+	for _, slug := range toEvict {
+		if ctx.Err() != nil {
+			break
+		}
+		l.evictSlug(ctx, slug)
+	}
+	return nil
+}
+
+func (l *LifecycleService) ensureSlug(ctx context.Context, slug string) {
+	l.Runtime.BeginProvisioning()
+	defer l.Runtime.FinishProvisioning()
+
+	ok, err := l.CanEnsureSlug(ctx, slug)
+	if err != nil || !ok {
+		return
+	}
+	l.mu.Lock()
+	du := l.desiredUsers[slug]
+	l.mu.Unlock()
+
+	if err := l.ConsumeRecoveredRuntimeReset(ctx, du.UID, slug); err != nil {
+		l.Log(fmt.Sprintf("[reconcile] %s: ensure failed for %s: %v", l.GatewayID, slug, err))
+		_ = l.Broker.RecordReconcileError(ctx, slug, err.Error())
+		return
+	}
+	err = l.MountOrConvergeUser(ctx, du.UID, slug, du.Fingerprint)
+	if err != nil {
+		l.Log(fmt.Sprintf("[reconcile] %s: ensure failed for %s: %v", l.GatewayID, slug, err))
+		if IsPermanentConfigPatchFailure(err) {
+			l.mu.Lock()
+			l.permanentConfigPatchRetry[slug] = &PermanentConfigPatchRetryState{
+				Fingerprint: du.Fingerprint,
+				NextAtMs:    time.Now().Add(60 * time.Second).UnixMilli(),
+				Reason:      err.Error(),
+			}
+			l.mu.Unlock()
+		}
+		_ = l.Broker.RecordReconcileError(ctx, slug, err.Error())
+		return
+	}
+	l.mu.Lock()
+	delete(l.permanentConfigPatchRetry, slug)
+	delete(l.cloneRetry, slug)
+	l.mu.Unlock()
+	_ = l.Broker.ClearReconcileError(ctx, slug)
+	l.Log(fmt.Sprintf("[reconcile] %s: mounted %s", l.GatewayID, slug))
+}
+
+func (l *LifecycleService) ConsumeRecoveredRuntimeReset(ctx context.Context, uid, slug string) error {
+	snap, err := l.Broker.UserSnapshot(ctx, uid)
+	if err != nil {
+		return err
+	}
+	if snap == nil {
+		return fmt.Errorf("[runtime-reset:%s] assigned user snapshot unavailable", slug)
+	}
+	if snap.RuntimeReset == nil {
+		return nil
+	}
+	marker := snap.RuntimeReset
+	if snap.UID != uid || snap.Slug != slug || snap.GatewayID != l.GatewayID ||
+		marker.UID != uid || marker.Slug != slug || marker.TargetGatewayID != l.GatewayID {
+		return fmt.Errorf("[runtime-reset:%s] recovery marker identity fence changed", slug)
+	}
+	if err := l.Broker.AcknowledgeRuntimeReset(ctx, uid, marker.OperationID, marker.Generation); err != nil {
+		return err
+	}
+	l.Log(fmt.Sprintf("[runtime-reset:%s] acknowledged %s generation %d", slug, marker.OperationID, marker.Generation))
+	return nil
+}
+
+func (l *LifecycleService) MountOrConvergeUser(ctx context.Context, uid, slug, desiredFP string) error {
+	l.mu.Lock()
+	if l.inFlightUIDs[uid] {
+		l.mu.Unlock()
+		return fmt.Errorf("[add:%s] another mount is already in-flight for this uid", uid)
+	}
+	l.inFlightUIDs[uid] = true
+	l.mu.Unlock()
+	defer func() {
+		l.mu.Lock()
+		delete(l.inFlightUIDs, uid)
+		l.mu.Unlock()
+	}()
+
+	snap, err := l.Broker.UserSnapshot(ctx, uid)
+	if err != nil {
+		return err
+	}
+	if snap == nil {
+		return fmt.Errorf("[add:%s] user snapshot not found", uid)
+	}
+	l.SeedSnapshot(snap)
+
+	newUser := snap.Status != "complete"
+	if newUser {
+		_ = l.Broker.SetProvisioningStatus(ctx, uid, "provisioning")
+		_ = l.Broker.Base.EnsureAgentIds(ctx, uid, []string{"octogee-" + slug + "-coach"})
+	}
+
+	if snap.ProvisionedBy == "service" {
+		if err := l.awaitServiceProvisioning(ctx, uid, slug); err != nil {
+			return err
+		}
+		if refreshed, err := l.Broker.UserSnapshot(ctx, uid); err == nil && refreshed != nil {
+			snap = refreshed
+			l.SeedSnapshot(snap)
+		}
+	}
+
+	if l.Gitea != nil {
+		if _, err := l.Gitea.EnsureHTTPToken(ctx, slug, giteabroker.EnsureTokenOptions{ForceRefresh: true}); err != nil {
+			return fmt.Errorf("[add:%s] git HTTP auth failed: %w", slug, err)
+		}
+	}
+	if err := l.ensureWorkspaceRepo(ctx, snap); err != nil {
+		return err
+	}
+	if snap.MMUserIDMissing() && snap.ProvisionedBy != "service" {
+		if mmUpdate, err := l.Broker.Base.ProvisionMattermost(ctx, uid); err == nil {
+			_ = l.Broker.Base.SetMattermostFields(ctx, uid, mmUpdate)
+			if refreshed, err := l.Broker.UserSnapshot(ctx, uid); err == nil && refreshed != nil {
+				snap = refreshed
+				l.SeedSnapshot(snap)
+			}
+		} else {
+			return err
+		}
+	}
+	_ = l.Broker.ReconcileProjectAgentMembership(ctx, uid)
+
+	if err := l.applyUserMountConfigPatch(ctx, snap); err != nil {
+		return err
+	}
+	l.Runtime.MarkMounted(slug)
+
+	healthy, err := l.WaitForAccountHealthy(ctx, slug, VerifyAccountTimeout)
+	if err != nil {
+		return err
+	}
+	if !healthy {
+		return fmt.Errorf("[add:%s] channel did not reach running+connected within timeout", slug)
+	}
+	if newUser || len(snap.AgentIDs) == 0 {
+		if newUser {
+			coachChan := ""
+			for _, ch := range snap.Channels {
+				if ch.Scope == "workspace" && ch.Kind == "coach-dm" {
+					coachChan = ch.ChannelID
+					break
+				}
+			}
+			if coachChan != "" {
+				if _, err := ProvisionDefaultAgentAutomation(ctx, l.RPC, slug, coachChan); err != nil {
+					return err
+				}
+			}
+		}
+		_ = l.Broker.Base.EnsureAgentIds(ctx, uid, []string{"octogee-" + slug + "-coach"})
+		_ = l.Broker.SetProvisioningStatus(ctx, uid, "complete")
+	}
+	_ = WriteMountedMarker(l.CustomersDir, slug)
+	_ = l.Broker.SetMounted(ctx, uid, true)
+	_ = l.Broker.ReportProvisioned(ctx, uid, newUser)
+	l.recordApplied(slug, SnapshotConfigFingerprint(snap))
+	return nil
+}
+
+func (s *BrokerUserSnapshot) MMUserIDMissing() bool {
+	return s.MattermostUserID == nil || *s.MattermostUserID == ""
+}
+
+func (l *LifecycleService) awaitServiceProvisioning(ctx context.Context, uid, slug string) error {
+	deadline := time.Now().Add(ServiceProvisioningWait)
+	for round := 0; ; round++ {
+		ans, err := l.Broker.ProvisioningReadiness(ctx, uid)
+		if err != nil {
+			return err
+		}
+		if ans.Ready {
+			return nil
+		}
+		if ans.Refused {
+			return fmt.Errorf("[add:%s] provisioning refused: %s", slug, ans.Reason)
+		}
+		delay := time.Duration(1000*(1<<min(round, 4))) * time.Millisecond
+		if retry := time.Duration(ans.RetryAfterMs) * time.Millisecond; retry > delay {
+			delay = retry
+		}
+		if delay > 15*time.Second {
+			delay = 15 * time.Second
+		}
+		if time.Now().Add(delay).After(deadline) {
+			return fmt.Errorf("[add:%s] gave up waiting for provisioning service (%s)", slug, ans.Reason)
+		}
+		if err := sleepCtx(ctx, delay); err != nil {
+			return err
+		}
+	}
+}
+
+func (l *LifecycleService) ensureWorkspaceRepo(ctx context.Context, snap *BrokerUserSnapshot) error {
+	customerDir := filepath.Join(l.CustomersDir, snap.Slug)
+	for _, sub := range []string{"projects", "ideas", ".system"} {
+		if err := os.MkdirAll(filepath.Join(customerDir, sub), 0o755); err != nil {
+			return err
+		}
+	}
+	if hasWorkspaceGitDir(l.CustomersDir, snap.Slug) {
+		return nil
+	}
+	if snap.RepoURL != "" {
+		cmd := exec.CommandContext(ctx, "git", "clone", snap.RepoURL, customerDir)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			if _, initErr := os.Stat(filepath.Join(customerDir, ".git")); initErr != nil {
+				return fmt.Errorf("git clone failed for %s: %w (%s)", snap.Slug, err, strings.TrimSpace(string(out)))
+			}
+		}
+	} else {
+		cmd := exec.CommandContext(ctx, "git", "init", customerDir)
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("git init failed for %s: %w", snap.Slug, err)
+		}
+	}
+	return nil
+}
+
+func (l *LifecycleService) applyUserMountConfigPatch(ctx context.Context, snap *BrokerUserSnapshot) error {
+	agentID := "octogee-" + snap.Slug + "-coach"
+	accountID := snap.Slug + "-coach"
+	_ = os.MkdirAll(filepath.Join(l.AgentsDir, agentID, "agent"), 0o755)
+	setSecrets := map[string]string{}
+	if snap.CoachToken != "" {
+		setSecrets[accountID] = snap.CoachToken
+	}
+	var removeSecrets []string
+	keepProjIDs := make(map[string]bool)
+	for _, pa := range snap.ProjectAgents {
+		id := fmt.Sprintf("%s-proj-%s", snap.Slug, pa.ProjectID)
+		if pa.Enabled && pa.Token != nil && *pa.Token != "" {
+			setSecrets[id] = *pa.Token
+			keepProjIDs[id] = true
+			_ = os.MkdirAll(filepath.Join(l.AgentsDir, fmt.Sprintf("octogee-%s-proj-%s", snap.Slug, pa.ProjectID), "agent"), 0o755)
+		} else {
+			removeSecrets = append(removeSecrets, id)
+		}
+	}
+	if existingSecrets, err := mmsecrets.ReadSecrets(l.OpenClawDir); err == nil {
+		for k := range existingSecrets {
+			if strings.HasPrefix(k, snap.Slug+"-proj-") && !keepProjIDs[k] {
+				removeSecrets = append(removeSecrets, k)
+			}
+		}
+	}
+	_, err := mmsecrets.UpdateMattermostAccountSecrets(ctx, l.OpenClawDir, mmsecrets.SecretChange{
+		Set:    setSecrets,
+		Remove: removeSecrets,
+	})
+	if err != nil {
+		return err
+	}
+
+	modelRef := prebootconfig.DefaultUserAgentModelRef
+	if snap.BuilderAgentDefault != nil {
+		if p, _ := snap.BuilderAgentDefault["primary"].(string); p != "" {
+			modelRef = p
+		}
+	}
+	if snap.FreeTierModelRef != "" {
+		if am, _ := snap.SystemConfig["agentModels"].(map[string]any); am == nil {
+			modelRef = snap.FreeTierModelRef
+		}
+	}
+	coachName := "Octogee"
+	coachEmoji := "🐙"
+	if snap.CoachIdentity != nil {
+		if n, _ := snap.CoachIdentity["name"].(string); n != "" {
+			coachName = n
+		}
+		if e, _ := snap.CoachIdentity["emoji"].(string); e != "" {
+			coachEmoji = e
+		}
+	}
+	var memSearch map[string]any
+	if strings.EqualFold(l.LookupEnv("OPENAI_EMBEDDINGS_ENABLED"), "true") {
+		memSearch = prebootconfig.PlatformOpenAIEmbeddingMemorySearch(agentID, l.LookupEnv)
+	}
+	coachEntry := BuildUserAgentEntry(
+		snap.Slug,
+		filepath.Join(l.CustomersDir, snap.Slug),
+		filepath.Join(l.AgentsDir, agentID, "agent"),
+		coachName,
+		coachEmoji,
+		modelRef,
+		l.Isolated,
+		l.Isolated,
+		memSearch,
+	)
+	projEntries := BuildProjectAgentEntries(
+		snap.Slug,
+		filepath.Join(l.CustomersDir, snap.Slug),
+		l.AgentsDir,
+		snap.ProjectAgents,
+		modelRef,
+		l.Isolated,
+		l.LookupEnv,
+	)
+	ownerEntries := append([]map[string]any{coachEntry}, projEntries...)
+	mmAccounts, err := BuildMattermostAccountsMap(snap.Slug, snap.CustomerMMUserID, snap.CoachToken, snap.ProjectAgents)
+	if err != nil {
+		return err
+	}
+	bindings := BuildUserBindings(snap.Slug, snap.Channels, snap.ProjectAgents)
+
+	_, err = ApplyConfigPatch(ctx, ApplyConfigPatchArgs{
+		LogPrefix: fmt.Sprintf("[add:%s] ", snap.Slug),
+		BuildPatch: func(current any) (any, error) {
+			preserved := PreserveMountedAgentModels(current, ownerEntries)
+			nextAgents := ReplaceUserAgentsInFullAgentList(current, snap.Slug, preserved)
+			var rosterAny []any
+			for _, a := range nextAgents {
+				rosterAny = append(rosterAny, a)
+			}
+			slugFilter := ""
+			if l.Isolated {
+				slugFilter = snap.Slug
+			}
+			rostered := prebootconfig.GatewayAgentRoster(rosterAny, slugFilter)
+			rosteredMaps := make([]map[string]any, 0, len(rostered))
+			for _, r := range rostered {
+				if m, ok := r.(map[string]any); ok {
+					rosteredMaps = append(rosteredMaps, m)
+				}
+			}
+			if l.Isolated {
+				safe := prebootconfig.BuildSafeDefaultAgent(l.LookupEnv)
+				rosteredMaps = OrderIsolatedGatewayRoster(append(rosteredMaps, safe), agentID, SafeDefaultAgentID)
+			}
+			accountsPatch := make(map[string]any, len(mmAccounts))
+			keepIDs := make([]string, 0, len(mmAccounts))
+			for k, v := range mmAccounts {
+				accountsPatch[k] = v
+				keepIDs = append(keepIDs, k)
+			}
+			for k, v := range StaleProjectAgentAccountNulls(current, snap.Slug, keepIDs) {
+				accountsPatch[k] = v
+			}
+			curBindings := asMap(current)["bindings"]
+			mergedBindings := MergeUserBindings(curBindings, []string{snap.Slug}, bindings)
+			return map[string]any{
+				"agents": map[string]any{
+					"ownership": "explicit",
+					"entries":   UserAgentRosterPatch(current, snap.Slug, rosteredMaps)["entries"],
+				},
+				"bindings": mergedBindings,
+				"channels": map[string]any{
+					"mattermost": map[string]any{
+						"accounts": accountsPatch,
+					},
+				},
+			}, nil
+		},
+		BuildReplacePaths: func(current any) []string {
+			return UserConfigAgentRosterReplacePaths(current, snap.Slug, []string{SafeDefaultAgentID})
+		},
+	}, ApplyConfigPatchOptions{
+		RPC:           l.RPC,
+		Cache:         l.ConfigCache,
+		Log:           l.Log,
+		TotalDeadline: ConfigPatchDeadline,
+	})
+	return err
+}
+
+func (l *LifecycleService) WaitForAccountHealthy(ctx context.Context, slug string, timeout time.Duration) (bool, error) {
+	deadline := time.Now().Add(timeout)
+	accountID := slug + "-coach"
+	for {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		statusRaw, err := l.RPC.ChannelsStatus(ctx)
+		if err == nil {
+			if mattermostAccountHealthy(statusRaw, accountID) {
+				return true, nil
+			}
+		}
+		if !time.Now().Before(deadline) {
+			return false, nil
+		}
+		if err := sleepCtx(ctx, 1*time.Second); err != nil {
+			return false, err
+		}
+	}
+}
+
+func mattermostAccountHealthy(statusRaw any, accountID string) bool {
+	m := asMap(statusRaw)
+	if m == nil {
+		return false
+	}
+	chAcc := asMap(asMap(m["channelAccounts"])["mattermost"])
+	if chAcc != nil {
+		if acct := asMap(chAcc[accountID]); acct != nil {
+			running, _ := acct["running"].(bool)
+			connected, _ := acct["connected"].(bool)
+			return running && connected
+		}
+	}
+	channels := asMap(m["channels"])
+	if mm := asMap(channels["mattermost"]); mm != nil {
+		if accts, ok := mm["accounts"].(map[string]any); ok {
+			if acct := asMap(accts[accountID]); acct != nil {
+				running, _ := acct["running"].(bool)
+				connected, _ := acct["connected"].(bool)
+				return running && connected
+			}
+		}
+	}
+	return false
+}
+
+func (l *LifecycleService) evictSlug(ctx context.Context, slug string) {
+	l.Runtime.BeginProvisioning()
+	defer l.Runtime.FinishProvisioning()
+
+	if l.IsConfiguredUser(slug) {
+		ClearMountedMarker(l.CustomersDir, slug)
+		_ = clearMigratingInPin(l.CustomersDir, slug)
+		l.Runtime.UnmarkMounted(slug)
+		return
+	}
+	uid, _ := l.Broker.Base.UIDForSlug(ctx, slug)
+	cfgRes, err := l.RPC.ConfigGet(ctx)
+	if err == nil {
+		for _, id := range sysconfig.AgentIDsFromConfigMap(asMap(cfgRes.Config)) {
+			if sysconfig.AgentIDBelongsToSlug(id, slug) {
+				if err := l.RPC.AgentsDelete(ctx, id, false); err != nil && !IsAgentNotFoundRPCError(err) {
+					l.Log(fmt.Sprintf("[reconcile] %s: evict failed deleting agent %s: %v", l.GatewayID, id, err))
+					return
+				}
+			}
+		}
+		_, _ = ApplyConfigPatch(ctx, ApplyConfigPatchArgs{
+			LogPrefix: fmt.Sprintf("[remove:%s] ", slug),
+			BuildPatch: func(current any) (any, error) {
+				patch := BuildRemoveUserAccountsPatch(current, []string{slug})
+				patch["bindings"] = MergeUserBindings(asMap(current)["bindings"], []string{slug}, nil)
+				return patch, nil
+			},
+			BuildReplacePaths: func(current any) []string {
+				return UserConfigReplacePaths(current, slug)
+			},
+		}, ApplyConfigPatchOptions{RPC: l.RPC, Cache: l.ConfigCache, Log: l.Log})
+	}
+	if err := RemoveDepartedUserFileState(l.OpenClawDir, slug, l.Log); err != nil {
+		l.Log(fmt.Sprintf("[reconcile] %s: remove state failed for %s: %v", l.GatewayID, slug, err))
+		return
+	}
+	ClearMountedMarker(l.CustomersDir, slug)
+	l.Runtime.UnmarkMounted(slug)
+	l.mu.Lock()
+	delete(l.appliedFP, slug)
+	delete(l.pendingContentFP, slug)
+	delete(l.cloneRetry, slug)
+	delete(l.permanentConfigPatchRetry, slug)
+	l.mu.Unlock()
+	if uid != "" {
+		_ = l.Broker.SetMounted(ctx, uid, false)
+	}
+	l.Log(fmt.Sprintf("[reconcile] %s: evicted %s", l.GatewayID, slug))
+}
+
+func (l *LifecycleService) StartReconcileLoop(ctx context.Context, readinessGate *surgeopenclaw.ReadinessGate, subscribe bool) func() {
+	runCtx, cancel := context.WithCancel(ctx)
+	interval := ReconcileDefaultInterval
+	if subscribe {
+		interval = ReconcileSubscribeRefreshInterval
+	}
+	wakeCh := make(chan struct{}, 1)
+	wake := func() {
+		select {
+		case wakeCh <- struct{}{}:
+		default:
+		}
+	}
+	var stopWatch func()
+	if subscribe && l.Broker != nil {
+		stopWatch = l.Broker.WatchAssignments(runCtx, wake, l.Log)
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for runCtx.Err() == nil {
+			released, _ := readinessGate.Released()
+			if released {
+				break
+			}
+			if err := sleepCtx(runCtx, 250*time.Millisecond); err != nil {
+				return
+			}
+		}
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			if err := l.ReconcileOnce(runCtx); err != nil && runCtx.Err() == nil {
+				l.Log(fmt.Sprintf("[reconcile] %s: tick failed: %v", l.GatewayID, err))
+			}
+			select {
+			case <-runCtx.Done():
+				return
+			case <-wakeCh:
+			case <-ticker.C:
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		if stopWatch != nil {
+			stopWatch()
+		}
+		wg.Wait()
+	}
+}
+
+func OpenClawProcessReport(l *LifecycleService) map[string]any {
+	if !l.Isolated || l.ProcessGate == nil {
+		return nil
+	}
+	state, err := l.ProcessGate.Read()
+	if err != nil || state == nil {
+		return map[string]any{"state": "unavailable", "migrationId": nil}
+	}
+	configured := l.ConfiguredUserOverlayPresent(l.BuilderSlug)
+	if !configured {
+		if state.Mode == "held" && state.Phase == "held" {
+			return map[string]any{"state": "held", "migrationId": nullableString(state.MigrationID)}
+		}
+		return nil
+	}
+	prelaunch := "starting"
+	if state.Mode == "held" {
+		prelaunch = "held"
+		if state.Role == "target" && l.ConfiguredUserOverlayPresent(l.BuilderSlug) && HasMountedMarker(l.CustomersDir, l.BuilderSlug) {
+			prelaunch = "hydrated"
+		}
+	} else if state.Phase == "running" {
+		prelaunch = "serving"
+	}
+	return map[string]any{
+		"state":       prelaunch,
+		"migrationId": nullableString(state.MigrationID),
+	}
+}
+
+func nullableString(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+func IsolatedPrelaunchState(l *LifecycleService, observed *surgeopenclaw.GateState) (string, error) {
+	if l.ProcessGate == nil || !l.ConfiguredUserOverlayPresent(l.BuilderSlug) {
+		return "none", nil
+	}
+	state := observed
+	if state == nil {
+		var err error
+		state, err = l.ProcessGate.Read()
+		if err != nil {
+			return "", err
+		}
+		if state == nil {
+			return "none", nil
+		}
+	}
+	if state.Mode == "held" {
+		if state.Role == "target" && HasMountedMarker(l.CustomersDir, l.BuilderSlug) {
+			return "hydrated", nil
+		}
+		return "held", nil
+	}
+	if state.Phase == "running" {
+		return "serving", nil
+	}
+	return "starting", nil
+}
+
+func IsProjectedTokenFresh(tokenPath string, now func() time.Time) bool {
+	if tokenPath == "" {
+		return true
+	}
+	raw, err := os.ReadFile(tokenPath)
+	if err != nil {
+		return false
+	}
+	token := strings.TrimSpace(string(raw))
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return token != ""
+	}
+	payloadRaw, err := decodeBase64JWT(parts[1])
+	if err != nil {
+		return false
+	}
+	var claims struct {
+		Exp int64 `json:"exp"`
+	}
+	if json.Unmarshal(payloadRaw, &claims) != nil || claims.Exp <= 0 {
+		return false
+	}
+	return time.Unix(claims.Exp, 0).After(now())
+}
+
+func decodeBase64JWT(s string) ([]byte, error) {
+	return base64.RawURLEncoding.DecodeString(strings.TrimRight(s, "="))
+}
+
+func ListExportPaths(openclawDir, slug string) ([]map[string]string, error) {
+	if !identity.IsValidUsername(slug) {
+		return nil, errors.New("invalid slug")
+	}
+	var sources []map[string]string
+	for _, parent := range []string{"customers", "git-metadata", "customer-keys"} {
+		rel := filepath.Join(parent, slug)
+		info, err := os.Lstat(filepath.Join(openclawDir, rel))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, err
+		}
+		if info.IsDir() {
+			sources = append(sources, map[string]string{"cwd": openclawDir, "path": rel})
+		}
+	}
+	stateDir := openclawDir
+	agentsRoot := filepath.Join(stateDir, "agents")
+	if entries, err := os.ReadDir(agentsRoot); err == nil {
+		for _, e := range entries {
+			if e.IsDir() && sysconfig.AgentIDBelongsToSlug(e.Name(), slug) {
+				rel := filepath.Join("agents", e.Name())
+				sources = append(sources, map[string]string{"cwd": stateDir, "path": rel})
+			}
+		}
+	}
+	memRoot := filepath.Join(stateDir, "memory")
+	if entries, err := os.ReadDir(memRoot); err == nil {
+		for _, e := range entries {
+			name := e.Name()
+			if strings.HasPrefix(name, "octogee-"+slug+"-") && strings.HasSuffix(name, ".sqlite") {
+				sources = append(sources, map[string]string{"cwd": stateDir, "path": filepath.Join("memory", name)})
+			}
+		}
+	}
+	return sources, nil
+}
+
+func PrepareImportDir(openclawDir, slug, mode string) (string, error) {
+	if !identity.IsValidUsername(slug) {
+		return "", errors.New("invalid slug")
+	}
+	if mode == "keys" {
+		dir := filepath.Join(openclawDir, "customer-keys", slug)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return "", err
+		}
+		return dir, nil
+	}
+	if err := os.MkdirAll(openclawDir, 0o755); err != nil {
+		return "", err
+	}
+	return openclawDir, nil
+}
+
+func AssertHeldSourceNotFenced(lease *sysconfiglease.SyncLease) {
+	if lease != nil {
+		_ = lease.Release()
+	}
+}
+
+var _ = runtimerestore.OpenClawStateRoot
+var _ = http.StatusOK
