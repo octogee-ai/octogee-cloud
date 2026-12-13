@@ -21,12 +21,14 @@ The Go platform API now registers the product routes in shared/server/platform-a
 
 - [x] Validate standard OpenClaw boot claims, healthy build SHA, VM image, disk, preemption and boot recovery reports, revision guards, bundle reads and checkpoint cursor delivery. Includes a disposable PostgreSQL 16 test for build SHA, image observations, bundle and cursor.
 
+- [x] Read directories and files, create and replace files, and verify repository permissions against Gitea fixtures. Exercise issue list, detail, create, edit, move to Done, comment and PR exclusion with Gitea and GitHub fixtures.
+
 ## Remaining behavior checks
 
 - [ ] Exercise activation requests against a live fleet controller, including source assignment changes and duplicate demand during a return.
 - [ ] Verify self-deletion dispatch, provider suspension and display fields for the default agent. Current PostgreSQL identity rows persist the external ID and timestamps only.
 - [ ] Exercise BYOT sync and provider refresh in TEST. A clone during a cancelled migration is refused pending deferred cancellation parity.
-- [ ] Verify project file reads and writes, issue actions, GitHub export, archive side effects, full deletion cleanup and repository access.
+- [ ] Verify GitHub export, archive side effects and full deletion cleanup.
 - [ ] Verify conversation authorization and control session expiration, attachment revocation and idempotency.
 - [ ] Check isolated diskless migration preflight, durable restore authorization and prelaunch placement. Shared source recovery Doctor requests fail closed until recovery custody checks are ported.
 - [ ] Exercise callback delivery for a newly provisioned user and observe any missing integration events.

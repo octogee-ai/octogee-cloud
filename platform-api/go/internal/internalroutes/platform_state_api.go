@@ -3,7 +3,6 @@ package internalroutes
 import (
 	"encoding/json"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -516,146 +515,9 @@ func registerPlatformWorkspaceAndProjectRoutes(mux *http.ServeMux, deps Platform
 		writeProductProject(w, r, deps, r.PathValue("pid"), 200)
 	})
 
-	mux.HandleFunc("GET /workspaces/{slug}/projects/{pid}/repository-access", func(w http.ResponseWriter, r *http.Request) {
-		proj, err := deps.Store.GetWorkspaceProject(r.Context(), r.PathValue("slug"), r.PathValue("pid"))
-		if err != nil || proj == nil {
-			server.WriteError(w, http.StatusNotFound, "not_found")
-			return
-		}
-		server.WriteJSON(w, http.StatusOK, map[string]any{
-			"repoSource":      proj.RepoSource,
-			"checkoutEnabled": proj.CheckoutEnabled,
-		})
-	})
-
-	mux.HandleFunc("GET /workspaces/{slug}/projects/{pid}/files", func(w http.ResponseWriter, r *http.Request) {
-		if deps.External == nil {
-			server.WriteError(w, http.StatusServiceUnavailable, "project_repo_unavailable")
-			return
-		}
-		res, err := deps.External.GetProjectFiles(r.Context(), r.PathValue("slug"), r.PathValue("pid"), r.URL.Query().Get("path"))
-		if err != nil {
-			server.WriteError(w, http.StatusBadGateway, "project_files_failed")
-			return
-		}
-		server.WriteJSON(w, http.StatusOK, res)
-	})
-
-	mux.HandleFunc("PUT /workspaces/{slug}/projects/{pid}/files", func(w http.ResponseWriter, r *http.Request) {
-		if deps.External == nil {
-			server.WriteError(w, http.StatusServiceUnavailable, "project_repo_unavailable")
-			return
-		}
-		body, err := server.ReadJSONMap(r)
-		if err != nil {
-			server.WriteError(w, http.StatusBadRequest, "invalid_request")
-			return
-		}
-		res, err := deps.External.PutProjectFiles(r.Context(), r.PathValue("slug"), r.PathValue("pid"), body)
-		if err != nil {
-			server.WriteError(w, http.StatusBadGateway, "project_files_write_failed")
-			return
-		}
-		server.WriteJSON(w, http.StatusOK, res)
-	})
-
+	registerProjectFiles(mux, deps)
 	registerProjectReads(mux, deps)
-	mux.HandleFunc("GET /workspaces/{slug}/projects/{pid}/issues", func(w http.ResponseWriter, r *http.Request) {
-		if deps.External == nil {
-			server.WriteError(w, http.StatusServiceUnavailable, "project_repo_unavailable")
-			return
-		}
-		issues, err := deps.External.ListProjectIssues(r.Context(), r.PathValue("slug"), r.PathValue("pid"))
-		if err != nil {
-			server.WriteError(w, http.StatusBadGateway, "issues_list_failed")
-			return
-		}
-		server.WriteJSON(w, http.StatusOK, map[string]any{"issues": issues})
-	})
-
-	mux.HandleFunc("GET /workspaces/{slug}/projects/{pid}/issues/{number}", func(w http.ResponseWriter, r *http.Request) {
-		if deps.External == nil {
-			server.WriteError(w, http.StatusServiceUnavailable, "project_repo_unavailable")
-			return
-		}
-		num, err := strconv.Atoi(r.PathValue("number"))
-		if err != nil || num < 1 {
-			server.WriteError(w, http.StatusBadRequest, "invalid_issue_number")
-			return
-		}
-		issue, err := deps.External.GetProjectIssue(r.Context(), r.PathValue("slug"), r.PathValue("pid"), num)
-		if err != nil {
-			server.WriteError(w, http.StatusNotFound, "not_found")
-			return
-		}
-		server.WriteJSON(w, http.StatusOK, map[string]any{"issue": issue})
-	})
-
-	mux.HandleFunc("POST /workspaces/{slug}/projects/{pid}/issues", func(w http.ResponseWriter, r *http.Request) {
-		if deps.External == nil {
-			server.WriteError(w, http.StatusServiceUnavailable, "project_repo_unavailable")
-			return
-		}
-		body, err := server.ReadJSONMap(r)
-		if err != nil {
-			server.WriteError(w, http.StatusBadRequest, "invalid_request")
-			return
-		}
-		issue, err := deps.External.CreateProjectIssue(r.Context(), r.PathValue("slug"), r.PathValue("pid"), body)
-		if err != nil {
-			server.WriteError(w, http.StatusBadGateway, "issue_create_failed")
-			return
-		}
-		server.WriteJSON(w, http.StatusCreated, map[string]any{"issue": issue})
-	})
-
-	mux.HandleFunc("PATCH /workspaces/{slug}/projects/{pid}/issues/{number}", func(w http.ResponseWriter, r *http.Request) {
-		if deps.External == nil {
-			server.WriteError(w, http.StatusServiceUnavailable, "project_repo_unavailable")
-			return
-		}
-		num, err := strconv.Atoi(r.PathValue("number"))
-		if err != nil || num < 1 {
-			server.WriteError(w, http.StatusBadRequest, "invalid_issue_number")
-			return
-		}
-		body, err := server.ReadJSONMap(r)
-		if err != nil {
-			server.WriteError(w, http.StatusBadRequest, "invalid_request")
-			return
-		}
-		issue, err := deps.External.PatchProjectIssue(r.Context(), r.PathValue("slug"), r.PathValue("pid"), num, body)
-		if err != nil {
-			server.WriteError(w, http.StatusBadGateway, "issue_patch_failed")
-			return
-		}
-		server.WriteJSON(w, http.StatusOK, map[string]any{"issue": issue})
-	})
-
-	mux.HandleFunc("POST /workspaces/{slug}/projects/{pid}/issues/{number}/comments", func(w http.ResponseWriter, r *http.Request) {
-		if deps.External == nil {
-			server.WriteError(w, http.StatusServiceUnavailable, "project_repo_unavailable")
-			return
-		}
-		num, err := strconv.Atoi(r.PathValue("number"))
-		if err != nil || num < 1 {
-			server.WriteError(w, http.StatusBadRequest, "invalid_issue_number")
-			return
-		}
-		body, err := server.ReadJSONMap(r)
-		if err != nil {
-			server.WriteError(w, http.StatusBadRequest, "invalid_request")
-			return
-		}
-		text, _ := body["body"].(string)
-		comment, err := deps.External.AddIssueComment(r.Context(), r.PathValue("slug"), r.PathValue("pid"), num, text)
-		if err != nil {
-			server.WriteError(w, http.StatusBadGateway, "comment_create_failed")
-			return
-		}
-		server.WriteJSON(w, http.StatusCreated, map[string]any{"comment": comment})
-	})
-
+	registerProjectIssues(mux, deps)
 	mux.HandleFunc("POST /workspaces/{slug}/projects/{pid}/github-export", func(w http.ResponseWriter, r *http.Request) {
 		if deps.External == nil {
 			server.WriteError(w, http.StatusServiceUnavailable, "project_repo_unavailable")

@@ -31,11 +31,15 @@ func validGitRef(ref string) bool {
 	return true
 }
 
-func projectReadRepo(project *platformstate.WorkspaceProject) (hosts.GitRepoRef, bool) {
+func nativeProjectRepo(project *platformstate.WorkspaceProject) hosts.GitRepoRef {
 	repo := hosts.GitRepoRef{Owner: hosts.WorkspaceGiteaOrg(project.WorkspaceSlug), Repo: hosts.ProjectRepoName(project.ProjectSlug)}
 	if project.GiteaRepoName != nil && *project.GiteaRepoName != "" {
 		repo.Repo = *project.GiteaRepoName
 	}
+	return repo
+}
+func projectReadRepo(project *platformstate.WorkspaceProject) (hosts.GitRepoRef, bool) {
+	repo := nativeProjectRepo(project)
 	if project.RepoSource["provider"] == "github" {
 		working, _ := project.RepoSource["workingCopy"].(map[string]any)
 		id, _ := working["id"].(string)

@@ -85,13 +85,6 @@ type PlatformStateAPIStore interface {
 type PlatformStateExternalDeps interface {
 	AddGiteaCollaborator(ctx context.Context, org, repo, username, permission string) error
 	RemoveGiteaCollaborator(ctx context.Context, org, repo, username string) error
-	GetProjectFiles(ctx context.Context, workspaceSlug, projectSlug, filePath string) (map[string]any, error)
-	PutProjectFiles(ctx context.Context, workspaceSlug, projectSlug string, body map[string]any) (map[string]any, error)
-	ListProjectIssues(ctx context.Context, workspaceSlug, projectSlug string) ([]map[string]any, error)
-	GetProjectIssue(ctx context.Context, workspaceSlug, projectSlug string, num int) (map[string]any, error)
-	CreateProjectIssue(ctx context.Context, workspaceSlug, projectSlug string, body map[string]any) (map[string]any, error)
-	PatchProjectIssue(ctx context.Context, workspaceSlug, projectSlug string, num int, body map[string]any) (map[string]any, error)
-	AddIssueComment(ctx context.Context, workspaceSlug, projectSlug string, num int, body string) (map[string]any, error)
 	PublishGithubExport(ctx context.Context, workspaceSlug, projectSlug string, body map[string]any) (map[string]any, error)
 }
 

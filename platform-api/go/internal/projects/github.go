@@ -1,6 +1,7 @@
 package projects
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -97,9 +98,38 @@ func (c *GithubClient) client() *http.Client {
 }
 
 func (c *GithubClient) doJSON(ctx context.Context, targetURL, token, etag string) (int, http.Header, []byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	return c.requestJSON(ctx, http.MethodGet, targetURL, token, etag, nil)
+}
+
+func (c *GithubClient) ProjectRequest(ctx context.Context, owner, repo, token, method, suffix string, body any) (any, int, error) {
+	if !ghOwnerRe.MatchString(owner) || !ghRepoRe.MatchString(repo) || repo == "." || repo == ".." || !strings.HasPrefix(suffix, "/") {
+		return nil, 0, errors.New("invalid project request")
+	}
+	target := c.base() + "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(repo) + suffix
+	status, _, raw, err := c.requestJSON(ctx, method, target, token, "", body)
+	if err != nil || status/100 != 2 || len(raw) == 0 {
+		return nil, status, err
+	}
+	var result any
+	err = json.Unmarshal(raw, &result)
+	return result, status, err
+}
+
+func (c *GithubClient) requestJSON(ctx context.Context, method, targetURL, token, etag string, body any) (int, http.Header, []byte, error) {
+	var reader io.Reader
+	if body != nil {
+		data, err := json.Marshal(body)
+		if err != nil {
+			return 0, nil, nil, err
+		}
+		reader = bytes.NewReader(data)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, targetURL, reader)
 	if err != nil {
 		return 0, nil, nil, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "octogee-api")

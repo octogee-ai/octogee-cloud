@@ -96,3 +96,47 @@ func (g *GiteaGitHost) RepositoryID(ctx context.Context, repo GitRepoRef) (int64
 	}
 	return int64(id), nil
 }
+
+func (g *GiteaGitHost) NativeAccountID(ctx context.Context, login string) (int64, error) {
+	if err := ValidateGiteaSudo(login); err != nil {
+		return 0, err
+	}
+	resp, err := g.send(ctx, "GET", "/user", nil, map[string]string{"Sudo": login})
+	if err != nil {
+		return 0, err
+	}
+	if resp.status == 403 || resp.status == 404 {
+		return 0, nil
+	}
+	if !isStatusOK(resp.status) {
+		return 0, fmt.Errorf("gitea account: %d", resp.status)
+	}
+	row, _ := resp.json.(map[string]any)
+	id, _ := row["id"].(float64)
+	if row["login"] != login || id <= 0 || id >= 1<<53 || float64(int64(id)) != id {
+		return 0, nil
+	}
+	return int64(id), nil
+}
+
+func (g *GiteaGitHost) ProjectRequest(ctx context.Context, repo GitRepoRef, actor, method, suffix string, body any) (any, int, error) {
+	root, err := repo.endpoint()
+	if err != nil {
+		return nil, 0, err
+	}
+	if suffix != "" && (!strings.HasPrefix(suffix, "/") || strings.Contains(suffix, "..")) {
+		return nil, 0, errors.New("invalid repository path")
+	}
+	headers := map[string]string{}
+	if actor != "" {
+		if err := ValidateGiteaSudo(actor); err != nil {
+			return nil, 0, err
+		}
+		headers["Sudo"] = actor
+	}
+	resp, err := g.send(ctx, method, root+suffix, body, headers)
+	if err != nil {
+		return nil, 0, err
+	}
+	return resp.json, resp.status, nil
+}
