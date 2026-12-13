@@ -24,6 +24,7 @@ type waiter struct {
 type ChangeNotifier struct {
 	db                 *Database
 	log                *logger.Logger
+	startMu            sync.Mutex
 	mu                 sync.Mutex
 	waiters            map[*waiter]struct{}
 	uidEpochs          map[string]uint64
@@ -60,6 +61,8 @@ func (n *ChangeNotifier) EpochFor(uid string) uint64 {
 }
 
 func (n *ChangeNotifier) connectAndListen(ctx context.Context) (*pgx.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	connCfg := n.db.PoolConfig.ConnConfig.Copy()
 	if connCfg.RuntimeParams == nil {
 		connCfg.RuntimeParams = make(map[string]string)
@@ -77,12 +80,25 @@ func (n *ChangeNotifier) connectAndListen(ctx context.Context) (*pgx.Conn, error
 }
 
 func (n *ChangeNotifier) Start(ctx context.Context) error {
+	n.startMu.Lock()
+	defer n.startMu.Unlock()
+	n.mu.Lock()
+	if n.stopped || n.done != nil {
+		n.mu.Unlock()
+		return nil
+	}
+	n.mu.Unlock()
 	conn, err := n.connectAndListen(ctx)
 	if err != nil {
 		return err
 	}
 	runCtx, cancel := context.WithCancel(context.Background())
 	n.mu.Lock()
+	if n.stopped {
+		n.mu.Unlock()
+		cancel()
+		return conn.Close(context.Background())
+	}
 	n.connected = true
 	n.cancel = cancel
 	n.done = make(chan struct{})
@@ -90,6 +106,11 @@ func (n *ChangeNotifier) Start(ctx context.Context) error {
 	n.WakeAll("")
 	go n.listenLoop(runCtx, conn)
 	return nil
+}
+
+func reconnectDelay(failures int) time.Duration {
+	ceiling := min(30*time.Second, 500*time.Millisecond<<min(failures, 6))
+	return ceiling/2 + time.Duration(rand.Int64N(int64(ceiling/2)+1))
 }
 
 func (n *ChangeNotifier) listenLoop(ctx context.Context, conn *pgx.Conn) {
@@ -103,9 +124,10 @@ func (n *ChangeNotifier) listenLoop(ctx context.Context, conn *pgx.Conn) {
 		n.mu.Unlock()
 	}()
 
+	failures := 0
 	for {
 		if conn == nil {
-			jitter := PollInterval + time.Duration(rand.Int64N(int64(PollInterval/2)))
+			jitter := reconnectDelay(failures)
 			timer := time.NewTimer(jitter)
 			select {
 			case <-ctx.Done():
@@ -115,11 +137,17 @@ func (n *ChangeNotifier) listenLoop(ctx context.Context, conn *pgx.Conn) {
 			}
 			nextConn, err := n.connectAndListen(ctx)
 			if err != nil {
+				failures++
 				if ctx.Err() == nil && n.log != nil {
-					n.log.Error("change listener reconnect failed", map[string]any{"error": err.Error()})
+					log := n.log.Warn
+					if failures >= 3 {
+						log = n.log.Error
+					}
+					log("change listener reconnect failed", map[string]any{"error": err.Error(), "failures": failures})
 				}
 				continue
 			}
+			failures = 0
 			conn = nextConn
 			n.mu.Lock()
 			n.connected = true
@@ -139,7 +167,7 @@ func (n *ChangeNotifier) listenLoop(ctx context.Context, conn *pgx.Conn) {
 				return
 			}
 			if n.log != nil {
-				n.log.Error("change listener connection failed; waiters fall back to polling", map[string]any{"error": err.Error()})
+				n.log.Warn("change listener connection failed; waiters fall back to polling", map[string]any{"error": err.Error()})
 			}
 			continue
 		}
