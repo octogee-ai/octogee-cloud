@@ -1,0 +1,289 @@
+package provisioner
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
+)
+
+type scheduleOwner struct {
+	UID             string
+	Slug            string
+	AssignmentEpoch int64
+	AgentIDs        []string
+}
+
+type ScheduleObserverDeps struct {
+	RPC            GatewayRPCClient
+	Broker         *ProvisionerBroker
+	Log            func(string)
+	OnConfigChange func()
+}
+
+func schedulerHandoffAgentIDs(config any, slug string, additional []string) []string {
+	seen := make(map[string]bool)
+	defaultID := "octogee-" + slug + "-coach"
+	seen[defaultID] = true
+	for _, id := range sysconfig.AgentIDsFromConfigMap(asMap(config)) {
+		if sysconfig.AgentIDBelongsToSlug(id, slug) {
+			seen[id] = true
+		}
+	}
+	for _, id := range additional {
+		if sysconfig.AgentIDBelongsToSlug(id, slug) {
+			seen[id] = true
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for id := range seen {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func scheduleOwners(ctx context.Context, deps ScheduleObserverDeps) ([]scheduleOwner, error) {
+	var (
+		roster []fleetbroker.AssignmentRosterEntry
+		users  []*BrokerUserSnapshot
+		cfgRes ConfigGetResult
+		err1   error
+		err2   error
+		err3   error
+		wg     sync.WaitGroup
+	)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		roster, err1 = deps.Broker.Base.AssignmentRoster(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		users, err2 = deps.Broker.AssignedFullUsers(ctx, true)
+	}()
+	go func() {
+		defer wg.Done()
+		cfgRes, err3 = deps.RPC.ConfigGet(ctx)
+	}()
+	wg.Wait()
+	if err1 != nil {
+		return nil, err1
+	}
+	if err2 != nil {
+		return nil, err2
+	}
+	if err3 != nil {
+		return nil, err3
+	}
+	epochs := make(map[string]int64)
+	for _, row := range roster {
+		if row.State == "serving" {
+			epochs[row.UID] = row.Epoch
+		}
+	}
+	var owners []scheduleOwner
+	for _, u := range users {
+		epoch, ok := epochs[u.UID]
+		if !ok {
+			continue
+		}
+		agentIDs := schedulerHandoffAgentIDs(cfgRes.Config, u.Slug, nil)
+		if len(agentIDs) > 0 {
+			owners = append(owners, scheduleOwner{
+				UID:             u.UID,
+				Slug:            u.Slug,
+				AssignmentEpoch: epoch,
+				AgentIDs:        agentIDs,
+			})
+		}
+	}
+	return owners, nil
+}
+
+func captureScheduleOwner(ctx context.Context, deps ScheduleObserverDeps, owner scheduleOwner) (bool, error) {
+	observedAt := time.Now().UnixMilli()
+	sum := sha256.Sum256([]byte(owner.UID))
+	operationID := "checkpoint-" + hex.EncodeToString(sum[:])[:32]
+	res, err := deps.RPC.SchedulerMigration(ctx, map[string]any{
+		"operationId":       operationID,
+		"phase":             "checkpoint",
+		"agentIds":          owner.AgentIDs,
+		"retainNonportable": true,
+	})
+	if err != nil {
+		return false, err
+	}
+	if drained, _ := res["drained"].(bool); !drained || ctx.Err() != nil {
+		return false, nil
+	}
+	snap, _ := res["snapshot"].(map[string]any)
+	if snap == nil {
+		return false, errors.New("scheduler returned a missing checkpoint")
+	}
+	snapOpID, _ := snap["operationId"].(string)
+	if snapOpID != operationID {
+		return false, errors.New("scheduler returned a mismatched checkpoint")
+	}
+	if err := deps.Broker.RecordScheduleCheckpoint(ctx, owner.UID, owner.AssignmentEpoch, observedAt, snap); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func CheckpointGatewaySchedules(ctx context.Context, deps ScheduleObserverDeps, requireSlug string) error {
+	owners, err := scheduleOwners(ctx, deps)
+	if err != nil {
+		return err
+	}
+	if requireSlug != "" {
+		for _, o := range owners {
+			if o.Slug == requireSlug {
+				done, err := captureScheduleOwner(ctx, deps, o)
+				if err != nil {
+					return err
+				}
+				if !done {
+					return errors.New("schedule checkpoint is waiting for running jobs to settle")
+				}
+				return nil
+			}
+		}
+		return errors.New("schedule checkpoint owner or assignment is unavailable")
+	}
+	for _, owner := range owners {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if _, err := captureScheduleOwner(ctx, deps, owner); err != nil && deps.Log != nil {
+			deps.Log(fmt.Sprintf("[gateway-schedules] checkpoint failed for %s: %v", owner.Slug, err))
+		}
+	}
+	return nil
+}
+
+type ScheduleObserver struct {
+	deps    ScheduleObserverDeps
+	ctx     context.Context
+	cancel  context.CancelFunc
+	mu      sync.Mutex
+	pending bool
+	running bool
+	wg      sync.WaitGroup
+}
+
+func StartGatewayScheduleObserver(ctx context.Context, deps ScheduleObserverDeps, auditInterval time.Duration) *ScheduleObserver {
+	if auditInterval <= 0 {
+		auditInterval = 30 * time.Second
+	}
+	if deps.Log == nil {
+		deps.Log = func(string) {}
+	}
+	obsCtx, cancel := context.WithCancel(ctx)
+	obs := &ScheduleObserver{
+		deps:   deps,
+		ctx:    obsCtx,
+		cancel: cancel,
+	}
+	obs.wg.Add(2)
+	go obs.runAuditLoop(auditInterval)
+	go obs.runSubscribeLoop()
+	return obs
+}
+
+func (o *ScheduleObserver) notify(event string) {
+	if o.ctx.Err() != nil {
+		return
+	}
+	if (event == "config.changed" || event == "connected") && o.deps.OnConfigChange != nil {
+		o.deps.OnConfigChange()
+	}
+	o.mu.Lock()
+	o.pending = true
+	shouldStart := !o.running
+	if shouldStart {
+		o.running = true
+	}
+	o.mu.Unlock()
+	if shouldStart {
+		o.wg.Add(1)
+		go o.refresh()
+	}
+}
+
+func (o *ScheduleObserver) Wake() {
+	o.notify("")
+}
+
+func (o *ScheduleObserver) refresh() {
+	defer o.wg.Done()
+	for {
+		o.mu.Lock()
+		if !o.pending || o.ctx.Err() != nil {
+			o.running = false
+			o.mu.Unlock()
+			return
+		}
+		o.pending = false
+		o.mu.Unlock()
+
+		if err := CheckpointGatewaySchedules(o.ctx, o.deps, ""); err != nil && o.ctx.Err() == nil {
+			o.deps.Log(fmt.Sprintf("[gateway-schedules] checkpoint failed: %v", err))
+		}
+	}
+}
+
+func (o *ScheduleObserver) runAuditLoop(interval time.Duration) {
+	defer o.wg.Done()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-o.ctx.Done():
+			return
+		case <-ticker.C:
+			o.Wake()
+		}
+	}
+}
+
+func (o *ScheduleObserver) runSubscribeLoop() {
+	defer o.wg.Done()
+	for o.ctx.Err() == nil {
+		if err := o.deps.RPC.WatchScheduleInventory(o.ctx, o.notify); err != nil && o.ctx.Err() == nil {
+			o.deps.Log(fmt.Sprintf("[gateway-schedules] notification connection failed: %v", err))
+		}
+		if o.ctx.Err() != nil {
+			return
+		}
+		t := time.NewTimer(2 * time.Second)
+		select {
+		case <-o.ctx.Done():
+			t.Stop()
+			return
+		case <-t.C:
+		}
+	}
+}
+
+func (o *ScheduleObserver) Close() {
+	o.cancel()
+	o.wg.Wait()
+}
+
+func asMap(v any) map[string]any {
+	m, _ := v.(map[string]any)
+	return m
+}
+
+func isValidUsernameSlug(slug string) bool {
+	return identity.IsValidUsername(slug)
+}

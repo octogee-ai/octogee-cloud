@@ -1,0 +1,475 @@
+package prebootconfig
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/servicelogger"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
+)
+
+func envMapLookup(m map[string]string) func(string) string {
+	return func(k string) string {
+		if m == nil {
+			return ""
+		}
+		return m[k]
+	}
+}
+
+func TestModelCatalogAndRefs(t *testing.T) {
+	refs := PlatformModelRefs()
+	hasOR := false
+	hasOAI := false
+	hasVertex := false
+	hasMeta := false
+	for _, r := range refs {
+		if strings.HasPrefix(r, "platform-openrouter/") {
+			hasOR = true
+		}
+		if strings.HasPrefix(r, "platform-openai/") {
+			hasOAI = true
+		}
+		if strings.HasPrefix(r, "platform-vertex/") {
+			hasVertex = true
+		}
+		if strings.HasPrefix(r, "platform-meta/") {
+			hasMeta = true
+		}
+		if r == "platform-openrouter/google/gemini-3.1-flash-lite-preview" {
+			t.Fatalf("filtered model leaked into PlatformModelRefs")
+		}
+	}
+	if !hasOR || !hasOAI || !hasVertex || !hasMeta {
+		t.Fatalf("missing provider refs: or=%v oai=%v vertex=%v meta=%v", hasOR, hasOAI, hasVertex, hasMeta)
+	}
+	vCat := VertexCatalogInputForBaseURL("http://broker:3010/vertex/")
+	foundGemini := false
+	for _, m := range vCat.Models {
+		if m.Model == "gemini-3.8-flash" {
+			foundGemini = true
+			if m.API != openAICompletionsAPI || m.ModelBaseURL != "http://broker:3010/vertex/v1" {
+				t.Fatalf("unexpected vertex gemini model: %+v", m)
+			}
+		}
+	}
+	if !foundGemini {
+		t.Fatalf("vertex gemini model missing")
+	}
+	glm := CanonicalUserModelDefinition("platform-openrouter/z-ai/glm-5.2")
+	if glm["alias"] != "glm" {
+		t.Fatalf("unexpected glm def: %v", glm)
+	}
+}
+
+func TestBrokerProfileMaterializationAndRetry(t *testing.T) {
+	dir := t.TempDir()
+	agentDir := filepath.Join(dir, "octogee-alice-coach", "agent")
+	orCat := OpenRouterCatalogInputForBaseURL("http://broker:3010/openrouter/v1")
+	oaiCat := OpenAICatalogInputForBaseURL("http://broker:3010/openai/v1")
+	vCat := VertexCatalogInputForBaseURL("http://broker:3010/vertex")
+	mCat := MetaCatalogInputForBaseURL("http://broker:3010/meta/v1")
+
+	attempts := 0
+	var appliedAgents [][]string
+	res := MaterializeBrokerProfilesForAgents(context.Background(), []string{"octogee-alice-coach", "octogee-bob-coach", "octogee-unmatched-route"}, BrokerProfileSweepOptions{
+		AgentsDir:  dir,
+		OpenRouter: &orCat,
+		OpenAI:     &oaiCat,
+		Vertex:     &vCat,
+		Meta:       &mCat,
+		ReadAuthStore: func(_ context.Context, d string) (map[string]any, error) {
+			if strings.Contains(d, "alice") {
+				return map[string]any{
+					"profiles": map[string]any{
+						"anthropic:default": map[string]any{
+							"type":     "api_key",
+							"provider": "anthropic",
+							"keyRef":   map[string]any{"id": "agent-model-token-octogee-alice-coach"},
+						},
+					},
+				}, nil
+			}
+			return map[string]any{}, nil
+		},
+		SecretsApply: func(_ context.Context, plan OpenClawSecretsPlan) error {
+			attempts++
+			var ids []string
+			for _, tgt := range plan.Targets {
+				ids = append(ids, tgt.AgentID)
+			}
+			appliedAgents = append(appliedAgents, ids)
+			if attempts == 1 {
+				return &OpenClawSecretsApplyError{Message: "batch rejected"}
+			}
+			if len(plan.Targets) > 0 && plan.Targets[0].AgentID == "octogee-bob-coach" {
+				return &OpenClawSecretsApplyError{Message: "bob store missing"}
+			}
+			return nil
+		},
+	})
+	if res.Materialized != 2 {
+		t.Fatalf("materialized = %d, want 2", res.Materialized)
+	}
+	if !reflect.DeepEqual(res.Deferred, []string{"octogee-bob-coach"}) {
+		t.Fatalf("deferred = %v, want [octogee-bob-coach]", res.Deferred)
+	}
+	if attempts != 3 || len(appliedAgents) != 3 {
+		t.Fatalf("expected batch + 2 individual attempts, got %d", attempts)
+	}
+	modelsRaw, err := os.ReadFile(filepath.Join(agentDir, "models.json"))
+	if err != nil {
+		t.Fatalf("models.json missing: %v", err)
+	}
+	var modelsDoc map[string]any
+	if err := json.Unmarshal(modelsRaw, &modelsDoc); err != nil {
+		t.Fatalf("invalid models.json: %v", err)
+	}
+	providers := modelsDoc["providers"].(map[string]any)
+	for _, pid := range []string{"platform-openrouter", "platform-openai", "platform-vertex", "platform-meta"} {
+		if providers[pid] == nil {
+			t.Fatalf("missing provider %s in models.json", pid)
+		}
+	}
+	wroteAgain, err := UpsertOpenRouterBrokerCatalog(agentDir, orCat)
+	if err != nil || wroteAgain {
+		t.Fatalf("expected idempotent catalog upsert, got wrote=%v err=%v", wroteAgain, err)
+	}
+
+	var conflictAttempts int
+	err = ApplyOpenClawSecretsPlan(
+		context.Background(),
+		BuildOpenClawSecretsPlan([]AuthProfileAPIKeyTarget{{AgentID: "a"}}, nil),
+		nil,
+		func(string) {},
+		func(context.Context, time.Duration) error { return nil },
+	)
+	_ = conflictAttempts
+	_ = err
+}
+
+func TestPreBootPatchesAndUnknownFieldPreservation(t *testing.T) {
+	config := map[string]any{
+		"customTopLevel": map[string]any{"keep": "yes"},
+		"meta":           map[string]any{"lastTouchedAt": "2026-01-01T00:00:00Z"},
+		"commands":       map[string]any{"ownerDisplay": "raw"},
+		"tools":          map[string]any{"profile": "coding", "allow": []any{"read"}},
+		"secrets": map[string]any{
+			"providers": map[string]any{
+				"gcp-secret-manager": map[string]any{
+					"source":            "exec",
+					"command":           "/usr/local/bin/node",
+					"args":              []any{"/octogee/scripts/secret-resolver.mjs"},
+					"allowInsecurePath": true,
+				},
+			},
+		},
+		"agents": map[string]any{
+			"defaults": map[string]any{
+				"compaction":                 map[string]any{"mode": "safeguard"},
+				"skipOptionalBootstrapFiles": []any{"USER.md"},
+			},
+			"list": []any{
+				map[string]any{
+					"id":           "octogee-alice-coach",
+					"customAgent":  true,
+					"memorySearch": map[string]any{"enabled": true, "__proto__": "bad"},
+				},
+				map[string]any{
+					"id": "octogee-bob-coach",
+				},
+			},
+		},
+		"channels": map[string]any{
+			"mattermost": map[string]any{
+				"agentActivity":        true,
+				"threadDirectMessages": true,
+				"accounts": map[string]any{
+					"alice-coach": map[string]any{
+						"agentActivity": true,
+						"actions":       map[string]any{"messages": false},
+					},
+					"stray-coach": map[string]any{},
+				},
+			},
+		},
+		"bindings": []any{
+			map[string]any{
+				"agentId": "octogee-alice-coach",
+				"match":   map[string]any{"channel": "mattermost", "accountId": "alice-coach", "peer": map[string]any{"kind": "group", "id": "aaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+			},
+			map[string]any{
+				"agentId": "octogee-stray-coach",
+				"match":   map[string]any{"channel": "mattermost", "accountId": "stray-coach"},
+			},
+		},
+	}
+
+	env := envMapLookup(map[string]string{
+		"GATEWAY_CLASS":             "shared",
+		"ANTHROPIC_BASE_URL":        "http://llm-broker:3010",
+		"OPENROUTER_BASE_URL":       "http://llm-broker:3010/openrouter/v1",
+		"PLATFORM_OPENAI_BASE_URL":  "http://llm-broker:3010/openai/v1",
+		"MM_REPLY_TO_MODE":          "all",
+		"MM_STREAMING_MODE":         "partial",
+		"OPENAI_EMBEDDINGS_ENABLED": "true",
+	})
+
+	var logs []string
+	changed, err := ApplyPreBootPatches(config, env, func(m string) { logs = append(logs, m) }, PatchOptions{StateStore: runtimerestore.StateStoreAbsent})
+	if err != nil {
+		t.Fatalf("ApplyPreBootPatches: %v", err)
+	}
+	if !changed {
+		t.Fatalf("expected changed=true")
+	}
+
+	if config["customTopLevel"].(map[string]any)["keep"] != "yes" {
+		t.Fatalf("custom top-level field lost")
+	}
+	db := config["database"].(map[string]any)
+	if db["engine"] != "postgres" {
+		t.Fatalf("database.engine = %v, want postgres", db["engine"])
+	}
+	agents := config["agents"].(map[string]any)
+	if agents["ownership"] != "explicit" {
+		t.Fatalf("agents.ownership = %v", agents["ownership"])
+	}
+	list := agents["list"].([]any)
+	if len(list) != 3 || list[0].(map[string]any)["id"] != SafeDefaultAgentID {
+		t.Fatalf("expected safe default agent prepended, got %v", list)
+	}
+	alice := list[1].(map[string]any)
+	if alice["customAgent"] != true {
+		t.Fatalf("customAgent field lost")
+	}
+	if _, hasLegacy := alice["memorySearch"]; hasLegacy {
+		t.Fatalf("legacy memorySearch not migrated")
+	}
+	memSearch := alice["memory"].(map[string]any)["search"].(map[string]any)
+	if _, hasProto := memSearch["__proto__"]; hasProto {
+		t.Fatalf("unsafe key leaked into memory.search")
+	}
+	if memSearch["enabled"] != true {
+		t.Fatalf("expected migrated memory.search enabled=true, got %v", memSearch)
+	}
+	bob := list[2].(map[string]any)
+	bobSearch := bob["memory"].(map[string]any)["search"].(map[string]any)
+	if bobSearch["provider"] != platformEmbeddingProvider {
+		t.Fatalf("expected platform embeddings provider on bob, got %v", bobSearch)
+	}
+	mm := config["channels"].(map[string]any)["mattermost"].(map[string]any)
+	if mm["replyToMode"] != "all" || mm["threadSessionScope"] != "channel" {
+		t.Fatalf("unexpected mattermost fields: %v", mm)
+	}
+	if _, hasOld := mm["agentActivity"]; hasOld {
+		t.Fatalf("agentActivity not removed")
+	}
+	aliceAcct := mm["accounts"].(map[string]any)["alice-coach"].(map[string]any)
+	if aliceAcct["actions"].(map[string]any)["messageWrites"] != false {
+		t.Fatalf("messageWrites migration failed: %v", aliceAcct["actions"])
+	}
+	bindings := config["bindings"].([]any)
+	if len(bindings) != 2 {
+		t.Fatalf("expected stray binding pruned and alice account binding added, got %v", bindings)
+	}
+	defaults := agents["defaults"].(map[string]any)
+	if defaults["typingMode"] != "instant" || defaults["verboseDefault"] != "off" {
+		t.Fatalf("defaults not applied: %v", defaults)
+	}
+	models := defaults["models"].(map[string]any)
+	if models["platform-openai/gpt-6-astra"] == nil || models["platform-vertex/claude-opus-5"] != nil {
+		t.Fatalf("allowlist mismatch")
+	}
+
+	changed2, err := ApplyPreBootPatches(config, env, func(string) {}, PatchOptions{StateStore: runtimerestore.StateStoreAbsent})
+	if err != nil {
+		t.Fatalf("second ApplyPreBootPatches: %v", err)
+	}
+	if changed2 {
+		t.Fatalf("expected idempotent second run")
+	}
+}
+
+func TestComputerBrowserAndConnectorApprovals(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := identity.WriteUserClaim(dir, identity.UserClaimRecord{
+		SchemaVersion: 1,
+		GatewayID:     "gw-1",
+		OwnerUID:      "uid-alice-123",
+		BuilderSlug:   "alice",
+		ClaimedAt:     1,
+	}); err != nil {
+		t.Fatalf("WriteUserClaim: %v", err)
+	}
+	config := map[string]any{
+		"agents": map[string]any{
+			"entries": map[string]any{
+				"octogee-alice-coach": map[string]any{
+					"tools": map[string]any{"profile": "coding", "allow": []any{"read"}, "deny": []any{"browser", "exec"}},
+				},
+				"octogee-alice-proj-app-coach": map[string]any{
+					"tools": map[string]any{"deny": []any{"exec"}},
+				},
+			},
+		},
+	}
+	env := envMapLookup(map[string]string{
+		"GATEWAY_CLASS":            "isolated",
+		"GATEWAY_RUNTIME_KIND":     "cluster",
+		"GATEWAY_COMPUTER_DESKTOP": "x11",
+		"OPENCLAW_DIR":             dir,
+		"GATEWAY_ID":               "gw-1",
+	})
+	changed, err := ApplyOpenClawComputerBrowserConfig(config, env)
+	if err != nil || !changed {
+		t.Fatalf("ApplyOpenClawComputerBrowserConfig: changed=%v err=%v", changed, err)
+	}
+	aliceTools := config["agents"].(map[string]any)["entries"].(map[string]any)["octogee-alice-coach"].(map[string]any)["tools"].(map[string]any)
+	if aliceTools["profile"] != "full" {
+		t.Fatalf("expected owner coach profile=full, got %v", aliceTools)
+	}
+	if _, hasAllow := aliceTools["allow"]; hasAllow {
+		t.Fatalf("owner coach allow should be deleted")
+	}
+	projTools := config["agents"].(map[string]any)["entries"].(map[string]any)["octogee-alice-proj-app-coach"].(map[string]any)["tools"].(map[string]any)
+	if len(projTools["deny"].([]any)) < 6 {
+		t.Fatalf("expected desktop tools denied on project agent: %v", projTools["deny"])
+	}
+
+	appChanged, err := ApplyConnectorApprovalDelivery(config)
+	if err != nil || !appChanged {
+		t.Fatalf("ApplyConnectorApprovalDelivery: changed=%v err=%v", appChanged, err)
+	}
+	if config["approvals"].(map[string]any)["plugin"].(map[string]any)["mode"] != "session" {
+		t.Fatalf("approvals plugin missing")
+	}
+}
+
+func TestExecuteDeferMigrationAndFatalAndHeldCandidate(t *testing.T) {
+	t.Run("defer-isolated-sqlite", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "openclaw.json")
+		raw := `{"database":{"engine":"sqlite"}}`
+		if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		var buf bytes.Buffer
+		logger := servicelogger.NewWithWriters("pre-boot-config", &buf, &buf)
+		err := Execute(context.Background(), []string{"--defer-builder-store-migration"}, Dependencies{
+			LookupEnv: envMapLookup(map[string]string{
+				"GATEWAY_CLASS":        "isolated",
+				"OPENCLAW_DIR":         dir,
+				"OPENCLAW_STATE_DIR":   dir,
+				"OPENCLAW_CONFIG_PATH": cfgPath,
+			}),
+			Logger: logger,
+			InspectStoreKind: func(context.Context, string) (runtimerestore.LocalStateStoreKind, error) {
+				return runtimerestore.StateStoreAbsent, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("expected deferred exit nil, got %v", err)
+		}
+		got, _ := os.ReadFile(cfgPath)
+		if string(got) != raw {
+			t.Fatalf("expected config preserved, got %s", string(got))
+		}
+	})
+
+	t.Run("shared-sqlite-fails", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "openclaw.json")
+		if err := os.WriteFile(cfgPath, []byte(`{"database":{"engine":"sqlite"}}`), 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		var buf bytes.Buffer
+		logger := servicelogger.NewWithWriters("pre-boot-config", &buf, &buf)
+		err := Execute(context.Background(), []string{"--defer-builder-store-migration"}, Dependencies{
+			LookupEnv: envMapLookup(map[string]string{
+				"GATEWAY_CLASS":        "shared",
+				"OPENCLAW_DIR":         dir,
+				"OPENCLAW_STATE_DIR":   dir,
+				"OPENCLAW_CONFIG_PATH": cfgPath,
+			}),
+			Logger: logger,
+			InspectStoreKind: func(context.Context, string) (runtimerestore.LocalStateStoreKind, error) {
+				return runtimerestore.StateStoreAbsent, nil
+			},
+		})
+		var migErr *GatewayStoreMigrationRequiredError
+		if !errors.As(err, &migErr) {
+			t.Fatalf("expected GatewayStoreMigrationRequiredError, got %v", err)
+		}
+	})
+
+	t.Run("held-candidate", func(t *testing.T) {
+		dir := t.TempDir()
+		tmpl := filepath.Join(dir, "template.json")
+		if err := os.WriteFile(tmpl, []byte(`{
+			"tools":{"sessions":{"visibility":"self"}},
+			"channels":{"mattermost":{"enabled":true,"accounts":{"a":{"enabled":true}}}},
+			"cron":{"enabled":true},
+			"talk":{"agentId":"old"}
+		}`), 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		cfg, err := PrepareHeldCandidateConfig(tmpl, dir, envMapLookup(map[string]string{"GATEWAY_CLASS": "isolated"}), func(string) {})
+		if err != nil {
+			t.Fatalf("PrepareHeldCandidateConfig: %v", err)
+		}
+		agents := cfg["agents"].(map[string]any)
+		if agents["ownership"] != "explicit" {
+			t.Fatalf("ownership = %v", agents["ownership"])
+		}
+		if _, hasList := agents["list"]; hasList {
+			t.Fatalf("list should be deleted")
+		}
+		entries := agents["entries"].(map[string]any)
+		if entries[SafeDefaultAgentID] == nil || len(entries) != 1 {
+			t.Fatalf("unexpected entries: %v", entries)
+		}
+		mm := cfg["channels"].(map[string]any)["mattermost"].(map[string]any)
+		if mm["enabled"] != false || mm["accounts"].(map[string]any)["a"].(map[string]any)["enabled"] != false {
+			t.Fatalf("channels should be disabled: %v", mm)
+		}
+		if cfg["cron"].(map[string]any)["enabled"] != false {
+			t.Fatalf("cron should be disabled")
+		}
+		if cfg["talk"].(map[string]any)["agentId"] != SafeDefaultAgentID {
+			t.Fatalf("talk.agentId = %v", cfg["talk"])
+		}
+	})
+
+	t.Run("gitconfig-hydration", func(t *testing.T) {
+		dir := t.TempDir()
+		gcPath := filepath.Join(dir, ".gitconfig")
+		wrote := HydrateGitIdentity(GitIdentityDeps{
+			GitconfigPath: gcPath,
+			AgentIDs:      []string{"octogee-alice-coach"},
+			FileExists:    func(string) (bool, error) { return false, nil },
+			WriteFile:     func(p, c string) error { return os.WriteFile(p, []byte(c), 0o644) },
+		})
+		if !wrote {
+			t.Fatalf("expected gitconfig written")
+		}
+		raw, _ := os.ReadFile(gcPath)
+		expectedEmail := strings.Join([]string{"email = alice", "users.noreply.octogee.com"}, "@")
+		if !strings.Contains(string(raw), "name = alice") || !strings.Contains(string(raw), expectedEmail) {
+			t.Fatalf("unexpected gitconfig: %s", string(raw))
+		}
+		if sysconfig.JSONEqual(nil, nil) == false {
+			t.Fatalf("sanity check")
+		}
+	})
+}
