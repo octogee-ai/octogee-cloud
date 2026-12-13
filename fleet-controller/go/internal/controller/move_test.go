@@ -1,0 +1,180 @@
+package controller
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+func testSharedMoves(t *testing.T, db *platformstate.Store) {
+	ctx := context.Background()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	check(err)
+	raw, err := x509.MarshalPKCS8PrivateKey(key)
+	check(err)
+	priv := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: raw}))
+	for i, which := range []string{"wrong-job", "preflight", "interrupted", "restore", "ok"} {
+		slug := "move-" + which
+		uid := "user-" + slug
+		from, to := "shared-a", "shared-b"
+		epoch := i
+		agent := "octogee-" + slug + "-coach"
+		check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: 1}))
+		check(db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: slug, Persona: map[string]any{"name": "Fixture"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
+		check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: from, UID: uid, Slug: slug, Source: "onboarding", State: "serving", Epoch: epoch, CreatedAt: 100, UpdatedAt: 100}))
+		check(db.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"status": "complete"}, "gateway": map[string]any{"gatewayId": from, "gatewayAssignedAt": 100}}, nil))
+		check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: agent, GatewayID: &from, AssignmentEpoch: &epoch, StoreID: fmt.Sprintf("12345678-1234-1234-1234-%012d", i), Schema: fmt.Sprintf("agent_fixture_%d", i), RecordedAt: 100}))
+		id, err := db.Journal.EnqueueOperation(ctx, map[string]any{"kind": "migrate-user", "status": "pending", "createdAt": 100, "createdBy": "fixture", "inputUid": uid, "gatewayId": to, "input": map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": to}, "steps": []any{}})
+		check(err)
+		load := func() platformstate.OperationRecord {
+			op, err := db.Journal.GetOperation(ctx, id)
+			check(err)
+			return *op
+		}
+		sends := map[string]int{}
+		stale := false
+		client := &surge.SurgeRuntimeClient{PrivateKey: priv, Transport: registryTransport(func(req *http.Request) (*http.Response, error) {
+			var body map[string]any
+			check(json.NewDecoder(req.Body).Decode(&body))
+			if body["migrationId"] != "mig-"+id || body["slug"] != slug {
+				t.Fatal("wrong request scope")
+			}
+			action := strings.Split(req.URL.Path, "/")[1]
+			rsp := map[string]any{"slug": slug, "migrationId": "mig-" + id}
+			switch action {
+			case "prepare-rsync-import", "push-rsync-state", "finish-rsync-import":
+				rsp["imported"] = true
+				rsp["certificatePem"] = "fixture"
+				rsp["port"] = 4321
+				action += "-" + body["mode"].(string)
+			case "verify":
+				rsp["ready"] = true
+			case "unmount":
+				rsp["unmounted"] = true
+				action += "-" + strings.Split(req.URL.Path, "/")[2]
+			case "resume":
+				rsp["resumed"] = true
+			case "flush":
+				rsp["ok"] = true
+			case "quiesce":
+				rsp["drained"] = true
+			case "schedules":
+				rsp["op"] = body["op"]
+				action = body["op"].(string)
+				switch action {
+				case "snapshot":
+					a := agent
+					if which == "wrong-job" {
+						a = "other-agent"
+					}
+					rsp["records"] = []any{map[string]any{"agentId": a, "job": map[string]any{"name": "test"}, "sourceJobId": "j"}}
+					rsp["skipped"] = []any{}
+				case "remove":
+					rsp["removed"] = 1
+					rsp["failed"] = []any{}
+				case "restore":
+					rsp["created"] = 1
+					rsp["existing"] = 0
+					rsp["failed"] = []any{}
+					if which == "restore" && sends[action] == 0 {
+						rsp["migrationId"] = "stale"
+					}
+				default:
+					t.Fatal("unexpected schedule call")
+				}
+			default:
+				t.Fatal(action)
+			}
+			sends[action]++
+			rec := httptest.NewRecorder()
+			check(json.NewEncoder(rec).Encode(rsp))
+			return rec.Result(), nil
+		})}
+		sm := migration.SharedMove{
+			Worker: migration.TransferWorker{DB: db, Client: client, Now: time.Now, Pod: platformstate.MigrationTransferLeasePod{Name: "fleet", UID: "pod-fleet"}, PrepareStores: func(ctx context.Context, in migration.HandoffRequest, verify func(context.Context) error) ([]migration.SourceAnchor, error) {
+				return in.Anchors, verify(ctx)
+			}},
+			Source: surge.SurgePod{UID: "src", PodIP: "10.0.0.1"}, Target: surge.SurgePod{UID: "dst", PodIP: "10.0.0.2"},
+			CheckPair: func(_ context.Context, s migration.MoveState) error {
+				if which == "interrupted" && !stale && sends["verify"] == 1 {
+					task, err := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID("mig-"+id, "final"))
+					check(err)
+					if task.Status == "succeeded" {
+						stale = true
+						return errors.New("lost observation")
+					}
+				}
+				return nil
+			},
+			Preflight: func(ctx context.Context, in migration.HandoffRequest, verify func(context.Context) error) error {
+				if which == "preflight" {
+					return errors.New("unsupported catalog")
+				}
+				return verify(ctx)
+			},
+		}
+		first := load()
+		err = sm.Run(ctx, first)
+		op := load()
+		if which != "ok" {
+			if err == nil || op.Status != "running" {
+				t.Fatalf("%s expected resumable interruption, got %v %+v", which, err, op)
+			}
+			if which == "interrupted" {
+				changed := sm
+				changed.Target.UID = "unexpected"
+				if err := changed.Run(ctx, op); err == nil {
+					t.Fatal("replayed against another pod")
+				}
+			}
+			check(sm.Run(ctx, op))
+			op = load()
+		} else if err != nil {
+			t.Fatalf("%s: %v %+v", which, err, op)
+		}
+		if err := sm.Run(ctx, first); err == nil {
+			t.Fatal("replayed stale claim")
+		}
+		rollback := which == "wrong-job" || which == "preflight"
+		if rollback {
+			if op.Status != "failed" || op.RolledBack == nil || !*op.RolledBack || op.CutoverCommittedAt != nil || sends["resume"] != 1 || sends["unmount-"+to] != 1 || sends["prepare-rsync-import-final"] != 0 || which == "wrong-job" && sends["remove"] != 0 {
+				t.Fatalf("%s rollback failed: %v %+v", which, sends, op)
+			}
+		} else if op.Status != "succeeded" || op.CutoverCommittedAt == nil || sends["verify"] != 1 || sends["unmount-"+from] != 1 || sends["resume"] != 0 || sends["prepare-rsync-import-final"] != 1 {
+			t.Fatalf("%s cutover failed: %v %+v", which, sends, op)
+		}
+		u, err := db.Users.Get(ctx, uid)
+		check(err)
+		owner := to
+		if rollback {
+			owner = from
+		}
+		if u.Fences.Migration != nil || u.Gateway.GatewayID != owner {
+			t.Fatal("wrong final authority")
+		}
+		tr, err := db.ScheduleTransfers.Get(ctx, uid, "mig-"+id)
+		check(err)
+		if which != "wrong-job" && (tr == nil || tr.RestoredTo != owner) {
+			t.Fatal("missing recovery receipt")
+		}
+	}
+}

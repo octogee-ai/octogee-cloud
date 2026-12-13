@@ -33,7 +33,7 @@ func trustedClaim(task *platformstate.MigrationTransferTask, expected platformst
 
 func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, target surge.SurgePod, mode string) error {
 	if w.Client == nil || w.DB == nil || w.Now == nil || w.Pod.UID == "" || w.Pod.Name == "" || w.RestartCount < 0 || w.Check == nil || w.PrepareStores == nil ||
-		(mode != "keys" && mode != "final") || in.OperationID == "" || in.MigrationID != "mig-"+in.OperationID || in.From == in.To || in.UID == "" || in.Epoch < 0 || len(in.Anchors) == 0 || in.ClaimStartedAt < 1 {
+		(mode != "keys" && mode != "pre" && mode != "final") || in.OperationID == "" || in.MigrationID != "mig-"+in.OperationID || in.From == in.To || in.UID == "" || in.Epoch < 0 || len(in.Anchors) == 0 || in.ClaimStartedAt < 1 {
 		return errors.New("missing transfer authority")
 	}
 	if err := w.Check(ctx, in); err != nil {
@@ -69,13 +69,17 @@ func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, targ
 		if existing != nil {
 			return errors.New("prior transfer requires recovery")
 		}
-		if mode == "final" {
-			keys, err := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, "keys"))
+		if mode != "keys" {
+			previous := "keys"
+			if mode == "final" {
+				previous = "pre"
+			}
+			keys, err := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, previous))
 			if err != nil {
 				return err
 			}
-			if keys == nil || keys.Status != "succeeded" || keys.MigrationID != in.MigrationID || keys.Mode != "keys" || keys.Slug != in.Slug || keys.SourceGatewayID != in.From || keys.TargetGatewayID != in.To {
-				return errors.New("source keys not synchronized")
+			if keys == nil || keys.Status != "succeeded" || keys.MigrationID != in.MigrationID || keys.Mode != previous || keys.StartedAt < in.ClaimStartedAt || keys.CompletedAt == nil || keys.Error != nil || keys.Slug != in.Slug || keys.SourceGatewayID != in.From || keys.TargetGatewayID != in.To {
+				return errors.New("previous transfer not synchronized")
 			}
 		}
 		return tx.MigrationTasks.Claim(ctx, task, "", true)

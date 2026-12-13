@@ -29,7 +29,7 @@ func PlanSharedCutover(in HandoffRequest, s CutoverState, now int64) (platformst
 			return empty, nil, errors.New("shared release or shard changed")
 		}
 	}
-	if s.Source.GatewayID != in.From || s.Source.DesiredStatus != "draining" || s.Target.GatewayID != in.To || s.Target.DesiredStatus != "running" || s.Source.DesiredRelease != in.FromRelease || s.Target.DesiredRelease != in.ToRelease {
+	if s.Source.GatewayID != in.From || s.Source.DesiredStatus != "draining" && s.Source.DesiredStatus != "running" || s.Target.GatewayID != in.To || s.Target.DesiredStatus != "running" || s.Source.DesiredRelease != in.FromRelease || s.Target.DesiredRelease != in.ToRelease {
 		return empty, nil, errors.New("gateway unavailable for cutover")
 	}
 	if a.State != "quiescing" || a.UID != in.UID || a.Slug != in.Slug || a.Epoch != in.Epoch || a.GatewayID != in.From || a.UpdatedByOperationID == nil || *a.UpdatedByOperationID != in.OperationID || s.TargetAssignment != nil {
@@ -111,19 +111,28 @@ func ReadSharedCutover(ctx context.Context, tx *platformstate.Store, in HandoffR
 	return CutoverState{*source, *target, *user, *op, *prior, dst, stores, *transfer}, nil
 }
 
+func completedTask(task *platformstate.MigrationTransferTask, in HandoffRequest, mode string) bool {
+	return !(task == nil || task.Kind != "gateway-rsync-transfer" || task.Status != "succeeded" || task.Mode != mode || task.MigrationID != in.MigrationID || task.Slug != in.Slug || task.SourceGatewayID != in.From || task.TargetGatewayID != in.To || task.CompletedAt == nil || task.StartedAt < in.ClaimStartedAt || *task.CompletedAt < task.StartedAt || task.Error != nil)
+}
 func CommitSharedCutover(ctx context.Context, db *platformstate.Store, in HandoffRequest, now int64) error {
+	return commitSharedCutover(ctx, db, in, now, "")
+}
+func commitSharedCutover(ctx context.Context, db *platformstate.Store, in HandoffRequest, now int64, revision string) error {
 	return db.Transaction(ctx, platformstate.TransactionOptions{Label: "fleet-state.commitCutoverAtomic"}, func(tx *platformstate.Store) error {
 		state, err := ReadSharedCutover(ctx, tx, in)
 		if err != nil {
 			return err
 		}
 		user, prior, op := state.User, state.SourceAssignment, state.Op
-		for _, mode := range []string{"keys", "final"} {
+		if revision != "" && revision != op.Revision {
+			return errors.New("migration checkpoint changed")
+		}
+		for _, mode := range []string{"keys", "pre", "final"} {
 			task, err := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, mode))
 			if err != nil {
 				return err
 			}
-			if task == nil || task.Kind != "gateway-rsync-transfer" || task.Status != "succeeded" || task.Mode != mode || task.MigrationID != in.MigrationID || task.Slug != in.Slug || task.SourceGatewayID != in.From || task.TargetGatewayID != in.To || task.CompletedAt == nil || task.StartedAt < in.ClaimStartedAt || *task.CompletedAt < task.StartedAt || task.Error != nil {
+			if !completedTask(task, in, mode) {
 				return errors.New("missing completed transfer proof")
 			}
 		}

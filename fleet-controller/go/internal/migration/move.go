@@ -1,0 +1,330 @@
+package migration
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
+	"slices"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
+)
+
+type SharedMove struct {
+	Worker         TransferWorker
+	Source, Target surge.SurgePod
+	CheckPair      func(context.Context, MoveState) error
+	Preflight      func(context.Context, HandoffRequest, func(context.Context) error) error
+}
+type moveSession struct {
+	SharedMove
+	MoveState
+	phase string
+}
+
+const (
+	keysStep    = "keys-sync-state"
+	preStep     = "pre-sync-state"
+	drainStep   = "wait-for-active-work"
+	stopStep    = "quiesce-source"
+	flushStep   = "flush-source"
+	finalStep   = "final-sync-state"
+	restoreStep = "restore-schedules"
+	cleanupStep = "unmount-source"
+	revertStep  = "rollback:unmount-target"
+)
+
+func (m *moveSession) identity() string {
+	raw, _ := json.Marshal([]any{m.Request, m.SharedMove.Source, m.SharedMove.Target})
+	return fmt.Sprintf("%x", sha256.Sum256(raw))
+}
+func (m *moveSession) handoff() map[string]any {
+	in := m.Request
+	h := map[string]any{"migrationId": fmt.Sprintf("%s:scheduler:1:claim:%d", in.MigrationID, in.ClaimStartedAt), "uid": in.UID, "slug": in.Slug, "fromGatewayId": in.From, "toGatewayId": in.To, "scheduleTransfer": true}
+	if m.phase == finalStep || m.Operation.CutoverCommittedAt != nil {
+		h["forwardRecovery"] = map[string]any{"schemaVersion": float64(1), "phase": "source-flushed", "sourceEpoch": float64(in.Epoch)}
+	}
+	return h
+}
+func (m *moveSession) read(ctx context.Context, tx *platformstate.Store) error {
+	s, err := ReadMove(ctx, tx, m.Operation)
+	if err != nil {
+		return err
+	}
+	if !reflect.DeepEqual(s.Request, m.Request) || s.Assignment.Revision != m.Assignment.Revision || s.Source.Revision != m.MoveState.Source.Revision || s.Target.Revision != m.MoveState.Target.Revision || !reflect.DeepEqual(s.Transfer, m.Transfer) {
+		return errors.New("migration state changed")
+	}
+	return nil
+}
+func (m *moveSession) check(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := m.CheckPair(ctx, m.MoveState); err != nil {
+		return err
+	}
+	return m.Worker.DB.Transaction(ctx, platformstate.TransactionOptions{ReadOnly: true, Label: "migration.move-check"}, func(tx *platformstate.Store) error { return m.read(ctx, tx) })
+}
+func (m *moveSession) advance(ctx context.Context, next string, snapshot *platformstate.ScheduleTransfer) error {
+	if err := m.CheckPair(ctx, m.MoveState); err != nil {
+		return err
+	}
+	return m.Worker.DB.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.advance"}, func(tx *platformstate.Store) error {
+		if err := m.read(ctx, tx); err != nil {
+			return err
+		}
+		in, op, a := m.Request, m.Operation, m.Assignment
+		now := m.Worker.Now().UnixMilli()
+		fields := map[string]any{"lastProgressAt": now}
+		steps := slices.Clone(op.Steps)
+		if m.phase == "" {
+			in.ClaimStartedAt = now
+			m.Request = in
+			fields["startedAt"] = now
+			fields["firstStartedAt"] = now
+			fields["status"] = "running"
+			fields["output"] = map[string]any{"sharedMoveVersion": "1", "identity": m.identity()}
+			fields["schedulerHandoff"] = m.handoff()
+			if err := tx.Users.SetFence(ctx, in.UID, "migration", map[string]any{"operationId": op.ID, "state": "preparing", "startedAt": now}, "absent"); err != nil {
+				return err
+			}
+		} else {
+			last := steps[len(steps)-1].(map[string]any)
+			status := "done"
+			if next == revertStep {
+				status = "failed"
+			}
+			steps[len(steps)-1] = map[string]any{"name": m.phase, "status": status, "startedAt": last["startedAt"], "completedAt": now}
+		}
+		if snapshot != nil {
+			if m.phase != stopStep || next != flushStep || m.Transfer != nil {
+				return errors.New("schedule snapshot already present")
+			}
+			if err := tx.ScheduleTransfers.Create(ctx, *snapshot); err != nil {
+				return err
+			}
+		}
+		if next == stopStep || next == "" && m.phase == revertStep {
+			marker := any(platformstate.Clear)
+			state := "serving"
+			if next == stopStep {
+				state = "quiescing"
+				marker = map[string]any{"state": "moving", "operationId": op.ID, "startedAt": in.ClaimStartedAt}
+			}
+			if err := tx.Users.SetFence(ctx, in.UID, "migration", marker, m.User.Fences.Migration); err != nil {
+				return err
+			}
+			if a.State != state {
+				if err := tx.Gateways.PatchAssignment(ctx, in.From, in.UID, map[string]any{"state": state, "updatedByOperationId": op.ID, "updatedAt": now}, &platformstate.GatewayAssignmentFence{Revision: a.Revision, Epoch: &a.Epoch, States: []string{a.State}}); err != nil {
+					return err
+				}
+			}
+		}
+		if next == finalStep {
+			m.phase = next
+			fields["schedulerHandoff"] = m.handoff()
+		}
+		if next == cleanupStep || next == "" && m.phase == revertStep && m.Transfer != nil {
+			at := in.To
+			if m.phase == revertStep {
+				at = in.From
+			}
+			if m.Transfer == nil {
+				return errors.New("missing transfer")
+			}
+			if err := tx.ScheduleTransfers.Patch(ctx, in.UID, in.MigrationID, map[string]any{"restoreAttemptedTo": at, "restoreAttemptedAt": now, "restoreFailures": []any{}, "restoredTo": at, "restoredAt": now}, m.Transfer.Revision); err != nil {
+				return err
+			}
+		}
+		if next == "" {
+			fields["completedAt"] = now
+			fields["status"] = "succeeded"
+			fields["rolledBack"] = false
+			if m.phase == revertStep {
+				fields["rolledBack"] = true
+				fields["status"] = "failed"
+				fields["error"] = "shared migration failed before final sync; source retained"
+			}
+		} else {
+			steps = append(steps, map[string]any{"name": next, "status": "running", "startedAt": now})
+		}
+		fields["steps"] = steps
+		return tx.Journal.PatchOperation(ctx, op.ID, fields, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{op.Status}, HasStartedAt: true, StartedAt: op.StartedAt})
+	})
+}
+func (m *moveSession) transfer(ctx context.Context, mode string) error {
+	w, in := m.Worker, m.Request
+	task, err := w.DB.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, mode))
+	if err != nil {
+		return err
+	}
+	if task != nil {
+		if !completedTask(task, in, mode) {
+			return errors.New("prior transfer requires recovery")
+		}
+		return nil
+	}
+	w.Check = func(ctx context.Context, _ HandoffRequest) error { return m.check(ctx) }
+	return w.Run(ctx, in, m.SharedMove.Source, m.SharedMove.Target, mode)
+}
+func (m *moveSession) do(ctx context.Context) error {
+	in, client := m.Request, m.Worker.Client
+	src := surge.MoveEndpoint{Pod: m.SharedMove.Source, GatewayID: in.From, MigrationID: in.MigrationID, Slug: in.Slug}
+	dst := surge.MoveEndpoint{Pod: m.SharedMove.Target, GatewayID: in.To, MigrationID: in.MigrationID, Slug: in.Slug}
+	if err := m.check(ctx); err != nil {
+		return err
+	}
+	var err error
+	next := ""
+	var snapshot *platformstate.ScheduleTransfer
+	switch m.phase {
+	case "":
+		next = keysStep
+	case keysStep:
+		err = m.transfer(ctx, "keys")
+		next = preStep
+	case preStep:
+		err = m.transfer(ctx, "pre")
+		next = drainStep
+	case drainStep:
+		err = client.Drain(ctx, src, true)
+		next = stopStep
+	case stopStep:
+		if err = client.Drain(ctx, src, false); err == nil {
+			if err = m.check(ctx); err != nil {
+				return err
+			}
+			var records []any
+			records, err = client.SnapshotJobs(ctx, src)
+			if err == nil {
+				_, err = JobIDs(in, records)
+			}
+			snapshot = &platformstate.ScheduleTransfer{MigrationID: in.MigrationID, UID: in.UID, Slug: in.Slug, SourceGatewayID: in.From, TargetGatewayID: in.To, SnapshotAt: m.Worker.Now().UnixMilli(), Records: records, Skipped: []any{}}
+		}
+		next = flushStep
+	case flushStep:
+		if m.Transfer == nil || m.Transfer.RestoredTo != "" {
+			return errors.New("missing schedule snapshot")
+		}
+		ids, e := JobIDs(in, m.Transfer.Records)
+		if e != nil {
+			return e
+		}
+		if err = client.RemoveJobs(ctx, src, ids); err == nil {
+			if err = m.check(ctx); err != nil {
+				return err
+			}
+			err = client.Flush(ctx, src)
+		}
+		if err == nil {
+			err = m.Preflight(ctx, in, m.check)
+		}
+		next = finalStep
+	case finalStep:
+		if m.Operation.CutoverCommittedAt == nil {
+			if err = m.transfer(ctx, "final"); err != nil {
+				return err
+			}
+			if err = m.check(ctx); err != nil {
+				return err
+			}
+			return commitSharedCutover(ctx, m.Worker.DB, in, m.Worker.Now().UnixMilli(), m.Operation.Revision)
+		}
+		next = restoreStep
+	case restoreStep:
+		if m.Operation.CutoverCommittedAt == nil || m.Transfer == nil {
+			return errors.New("attempted schedule restore before cutover")
+		}
+		if err = client.RestoreJobs(ctx, dst, m.Transfer.Records); err != nil {
+			return err
+		}
+		next = cleanupStep
+	case cleanupStep:
+		if m.Operation.CutoverCommittedAt == nil || m.Transfer == nil || m.Transfer.RestoredTo != in.To {
+			return errors.New("source unmount before schedule restoration")
+		}
+		if err = client.Unmount(ctx, src.Pod, in.From, in.MigrationID, in.Slug); err != nil {
+			return err
+		}
+	case revertStep:
+		if m.Operation.CutoverCommittedAt != nil || m.Operation.SchedulerHandoff["forwardRecovery"] != nil {
+			return errors.New("cannot reverse committed migration")
+		}
+		for _, mode := range []string{"keys", "pre", "final"} {
+			task, e := m.Worker.DB.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, mode))
+			if e != nil {
+				return e
+			}
+			if task != nil && (mode == "final" || task.Status == "running") {
+				return errors.New("target import still holds state")
+			}
+		}
+		if err = client.Unmount(ctx, dst.Pod, in.To, in.MigrationID, in.Slug); err != nil {
+			return err
+		}
+		if m.Assignment.State == "quiescing" {
+			if err = m.check(ctx); err != nil {
+				return err
+			}
+			if err = client.Resume(ctx, src, false); err != nil {
+				return err
+			}
+			if m.Transfer != nil {
+				if err = m.check(ctx); err != nil {
+					return err
+				}
+				if err = client.RestoreJobs(ctx, src, m.Transfer.Records); err != nil {
+					return err
+				}
+			}
+		}
+	default:
+		return errors.New("invalid migration checkpoint")
+	}
+	if err != nil {
+		return errors.Join(err, m.advance(ctx, revertStep, nil))
+	}
+	return m.advance(ctx, next, snapshot)
+}
+
+func (sm SharedMove) Run(ctx context.Context, op platformstate.OperationRecord) error {
+	if sm.CheckPair == nil || sm.Preflight == nil || sm.Worker.Now == nil || sm.Worker.Client == nil || sm.Worker.DB == nil || sm.Worker.PrepareStores == nil || sm.Worker.Pod.UID == "" || sm.Worker.Pod.Name == "" {
+		return errors.New("shared migration dependencies missing")
+	}
+	for i := 0; i < 14; i++ {
+		var state MoveState
+		err := sm.Worker.DB.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.read-move", ReadOnly: true}, func(tx *platformstate.Store) error { var e error; state, e = ReadMove(ctx, tx, op); return e })
+		if err != nil {
+			return err
+		}
+		m := moveSession{SharedMove: sm, MoveState: state}
+		if op.Status == "running" {
+			if len(op.Steps) == 0 {
+				return errors.New("shared migration has no checkpoint")
+			}
+			last, _ := op.Steps[len(op.Steps)-1].(map[string]any)
+			m.phase, _ = last["name"].(string)
+			if m.phase == "" || last["status"] != "running" || op.Output["identity"] != m.identity() || !reflect.DeepEqual(op.SchedulerHandoff, m.handoff()) {
+				return errors.New("migration checkpoint mismatch")
+			}
+		}
+		if err := m.do(ctx); err != nil {
+			return err
+		}
+		current, err := sm.Worker.DB.Journal.GetOperation(ctx, op.ID)
+		if err != nil {
+			return err
+		}
+		if current == nil {
+			return errors.New("migration lost")
+		}
+		if current.Status != "running" {
+			return nil
+		}
+		op = *current
+	}
+	return errors.New("migration step limit reached")
+}

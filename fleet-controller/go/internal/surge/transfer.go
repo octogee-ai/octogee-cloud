@@ -94,7 +94,7 @@ func (c *SurgeRuntimeClient) transferMode(ctx context.Context, in SurgeUserTrans
 		"targetPort": prepare.Port, "targetCertificatePem": prepare.CertificatePEM,
 	}
 	finish := map[string]any{}
-	if mode == "final" {
+	if mode == "final" || mode == "pre" {
 		push["includeActivationManifest"] = true
 		if transfer == nil {
 			finish["loadStrategy"] = "standard"

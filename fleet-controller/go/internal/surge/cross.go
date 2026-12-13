@@ -16,7 +16,7 @@ type TransferAttempt struct {
 }
 
 func (c *SurgeRuntimeClient) TransferAcross(ctx context.Context, in SurgeUserTransferReq, mode string, transfer TransferAttempt, check func(context.Context) error) error {
-	if mode != "keys" && mode != "final" || transfer.SourceGatewayID == "" || transfer.SourceGatewayID == in.GatewayID || in.GatewayID == "" || in.MigrationID == "" || !slugRe.MatchString(in.Slug) || transfer.Claim.Attempt < 1 || transfer.Claim.AttemptID == "" || transfer.Claim.LeaseOwner == "" || in.SourcePod.UID == "" || in.TargetPod.UID == "" || in.SourcePod.UID == in.TargetPod.UID || !net.ParseIP(in.SourcePod.PodIP).IsPrivate() || !net.ParseIP(in.TargetPod.PodIP).IsPrivate() || in.SourcePod.PodIP == in.TargetPod.PodIP || check == nil || mode == "final" && transfer.PrepareStores == nil {
+	if mode != "keys" && mode != "pre" && mode != "final" || transfer.SourceGatewayID == "" || transfer.SourceGatewayID == in.GatewayID || in.GatewayID == "" || in.MigrationID == "" || !slugRe.MatchString(in.Slug) || transfer.Claim.Attempt < 1 || transfer.Claim.AttemptID == "" || transfer.Claim.LeaseOwner == "" || in.SourcePod.UID == "" || in.TargetPod.UID == "" || in.SourcePod.UID == in.TargetPod.UID || !net.ParseIP(in.SourcePod.PodIP).IsPrivate() || !net.ParseIP(in.TargetPod.PodIP).IsPrivate() || in.SourcePod.PodIP == in.TargetPod.PodIP || check == nil || mode == "final" && transfer.PrepareStores == nil {
 		return errors.New("invalid cross-gateway transfer claim")
 	}
 	return c.transferMode(ctx, in, mode, check, &transfer)

@@ -219,7 +219,7 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	if err := worker.Run(ctx, move, source, target, "final"); err == nil || calls != 0 {
 		t.Fatal("final transfer without keys")
 	}
-	for _, mode := range []string{"keys", "final"} {
+	for _, mode := range []string{"keys", "pre", "final"} {
 		check(worker.Run(ctx, move, source, target, mode))
 		task, err := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(move.MigrationID, mode))
 		check(err)
@@ -230,7 +230,7 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 			t.Fatal("duplicate transfer allowed")
 		}
 	}
-	if calls != 7 || prepared != 1 {
+	if calls != 10 || prepared != 1 {
 		t.Fatalf("calls=%d prepared=%d", calls, prepared)
 	}
 	pending, err := db.ScheduleTransfers.ListUnrestored(ctx)
@@ -263,6 +263,7 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	}
 	check(db.Journal.PatchOperation(ctx, moveID, map[string]any{"status": "succeeded", "completedAt": 105}, &platformstate.OperationFence{Revision: moveOp.Revision}))
 	t.Run("lease transitions", func(t *testing.T) { verifyPostgresLeases(t, &d, uid) })
+	t.Run("shared-moves", func(t *testing.T) { testSharedMoves(t, db) })
 }
 
 func verifyPostgresLeases(t *testing.T, d *deploymentReconciler, uid string) {
