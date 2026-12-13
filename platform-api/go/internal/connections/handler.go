@@ -40,6 +40,7 @@ func NewHandler(d Deps) http.Handler {
 		d.Reader = &connectors.Reader{Store: d.Store.Secrets, Encryptor: d.Encryptor, Client: d.Client, Now: d.Now, Getenv: d.Getenv}
 	}
 	mux := http.NewServeMux()
+	d.mountModels(mux)
 	mux.Handle("GET /api/connect/status", d.user(120, d.status))
 	mux.Handle("GET /api/connect/availability", d.user(120, d.availability))
 	mux.Handle("GET /api/connect/google/picker-token", d.user(60, d.picker))
