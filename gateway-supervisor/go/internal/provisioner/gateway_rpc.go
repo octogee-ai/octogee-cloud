@@ -36,7 +36,7 @@ import (
 )
 
 const (
-	OpenClawProtocolVersion            = 3
+	OpenClawProtocolVersion            = 4
 	OpenClawControlUIClientID          = "openclaw-control-ui"
 	OpenClawProvisionerServiceIdentity = "svc:octogee-provisioner"
 	OpenClawProxyUserHeader            = "x-octogee-user"
@@ -1028,9 +1028,15 @@ func (w *wsGatewayRPCClient) openAndConnect(ctx context.Context) (*wsClientConn,
 			connectParams["auth"] = map[string]any{"token": w.token}
 		}
 	}
-	if _, err := conn.request(connCtx, "connect", connectParams, true); err != nil {
+	reply, err := conn.request(connCtx, "connect", connectParams, true)
+	if err != nil {
 		conn.close()
 		return nil, err
+	}
+	hello, _ := reply.(map[string]any)
+	if hello["protocol"] != float64(OpenClawProtocolVersion) {
+		conn.close()
+		return nil, &OpenclawWireError{Code: "connect-failed", Message: "unexpected gateway protocol"}
 	}
 	return conn, nil
 }
