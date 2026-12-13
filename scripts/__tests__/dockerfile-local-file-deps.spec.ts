@@ -14,10 +14,13 @@ const dockerfiles = [...new Set(PLATFORMS.flatMap((platform: string) =>
 
 const CORE_SERVICE_DOCKERFILES = [
   "fleet-controller/Dockerfile",
-  "gateway-edge/Dockerfile",
   "llm-broker/Dockerfile",
   "platform-api/Dockerfile",
   "provisioning-service/Dockerfile",
+] as const;
+
+const GO_SERVICE_DOCKERFILES = [
+  "gateway-edge/Dockerfile",
 ] as const;
 
 const SHARED_ONLY_SERVICE_DOCKERFILES = [
@@ -116,6 +119,14 @@ describe("platform image Dockerfiles (pnpm workspaces)", () => {
     expect(lines).not.toContain("!core/dist/");
     expect(lines).not.toContain("!shared/dist/");
     expect(lines).not.toContain("!core-testing/dist/");
+  });
+
+  it.each(GO_SERVICE_DOCKERFILES)("%s builds from Go without pnpm or Node workspace artifacts", (file) => {
+    const source = fs.readFileSync(path.join(root, file), "utf8");
+    expect(source).toContain("go build");
+    expect(source).not.toContain("pnpm install");
+    expect(source).not.toContain("node_modules");
+    expect(source).not.toMatch(/^FROM node:/im);
   });
 });
 

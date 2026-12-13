@@ -156,3 +156,57 @@ func TestServerWSAndMountedVMRoutesOverPipe(t *testing.T) {
 		t.Fatalf("expected 401 for internal computer auth failure, got %d", rec.Code)
 	}
 }
+
+func TestServerMountsWave2RoutesAndVoiceEndpoints(t *testing.T) {
+	envMap := map[string]string{
+		"GATEWAY_ID":                    "gw-wave2",
+		"GATEWAY_CLASS":                 "isolated",
+		"OPENCLAW_GATEWAY_TOKEN":        "gw-token-secret-value-1234",
+		"INTERNAL_SERVICE_KEY":          "internal-secret-value-1234",
+		"GATEWAY_AGENT_PROFILE_ENABLED": "true",
+		"PUBLIC_APP_ORIGINS":            "https://app.example.com",
+	}
+	srv, err := New(Config{
+		Getenv:                func(k string) string { return envMap[k] },
+		IdentityProvider:      stubIDProvider{},
+		DisableBackgroundBoot: true,
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	defer srv.Close()
+
+	vReq := httptest.NewRequest(http.MethodPost, "/internal/openclaw/voice/v1/events", strings.NewReader(`{"schemaVersion":1,"agentId":"octogee-alice-coach","kind":"ready","ts":1}`))
+	vReq.RemoteAddr = "127.0.0.1:4000"
+	vReq.Header.Set("Authorization", "Bearer gw-token-secret-value-1234")
+	vRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(vRec, vReq)
+	if vRec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 on voice event relay, got %d %s", vRec.Code, vRec.Body.String())
+	}
+
+	mReq := httptest.NewRequest(http.MethodPost, "/internal/openclaw/voice/v1/migration", strings.NewReader(`{"slug":"alice","operationId":"op-1","phase":"hold"}`))
+	mReq.RemoteAddr = "127.0.0.1:4000"
+	mReq.Header.Set("Authorization", "Bearer gw-token-secret-value-1234")
+	mRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(mRec, mReq)
+	if mRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on voice migration hold, got %d %s", mRec.Code, mRec.Body.String())
+	}
+
+	bareByosub := httptest.NewRequest(http.MethodPost, "/api/byosub/connect", strings.NewReader(`{}`))
+	bareByosub.Header.Set("Authorization", "Bearer good-tok")
+	bareRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(bareRec, bareByosub)
+	if bareRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on bare /api/byosub/connect, got %d", bareRec.Code)
+	}
+
+	autoReq := httptest.NewRequest(http.MethodPost, "/api/g/gw-wave2/automations/rpc", strings.NewReader(`{}`))
+	autoReq.Header.Set("Authorization", "Bearer good-tok")
+	autoRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(autoRec, autoReq)
+	if autoRec.Code == http.StatusNotFound {
+		t.Fatalf("expected automations/rpc mounted (got 404)")
+	}
+}

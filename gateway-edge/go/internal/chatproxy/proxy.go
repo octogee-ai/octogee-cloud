@@ -955,12 +955,23 @@ type ActivityConversation struct {
 	SessionKey       string `json:"sessionKey"`
 }
 
+type VoiceConversationTicket struct {
+	OwnerUID         string `json:"ownerUid"`
+	WorkspaceSlug    string `json:"workspaceSlug"`
+	ChannelID        string `json:"channelId"`
+	ThreadRootPostID string `json:"threadRootPostId"`
+	SessionKey       string `json:"sessionKey"`
+}
+
 type RedeemedOpenClawWS struct {
-	UID                  string                `json:"uid"`
-	GatewayID            string                `json:"gatewayId"`
-	GatewayURL           string                `json:"gatewayUrl"`
-	ExpectedAgentID      string                `json:"expectedAgentId"`
-	ActivityConversation *ActivityConversation `json:"activityConversation,omitempty"`
+	UID                  string                   `json:"uid"`
+	GatewayID            string                   `json:"gatewayId"`
+	GatewayURL           string                   `json:"gatewayUrl"`
+	ExpectedAgentID      string                   `json:"expectedAgentId"`
+	ActivityConversation *ActivityConversation    `json:"activityConversation,omitempty"`
+	VoiceConversation    *VoiceConversationTicket `json:"voiceConversation,omitempty"`
+	VoiceGrant           string                   `json:"voiceGrant,omitempty"`
+	VoiceGrantExpiresAt  int64                    `json:"voiceGrantExpiresAt,omitempty"`
 }
 
 type RedeemOutcome struct {
@@ -1282,6 +1293,10 @@ func NewChatProxy(cfg ProxyConfig) *ChatProxy {
 		bridgeLog:     logging.NewBridgeLog(cfg.Logger),
 		uidByMMUserID: make(map[string]string),
 	}
+}
+
+func (p *ChatProxy) RuntimeBroker() RuntimeBroker {
+	return p.cfg.RuntimeBroker
 }
 
 func (p *ChatProxy) HandleHTTP(w http.ResponseWriter, r *http.Request) bool {

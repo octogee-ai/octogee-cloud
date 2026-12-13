@@ -13,13 +13,17 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/chatproxy"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/edgeroutes"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/egress"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/internalroutes"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/logging"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/metrics"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawcontrol"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/rollroster"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/vmroutes"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/voice"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/webauthn"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/workspace"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/ws"
 )
 
@@ -37,29 +41,54 @@ func ValidateRequiredEnv(getenv func(string) string, isProd bool) []string {
 }
 
 type Config struct {
-	Getenv                func(string) string
-	Logger                *logging.Logger
-	Metrics               *metrics.EdgeMetrics
-	IdentityProvider      auth.UserIdentityProvider
-	RosterStore           *rollroster.Store
-	RosterSubscription    rollroster.SubscribeFunc
-	ControlSurface        *openclawcontrol.Surface
-	ControlBroker         openclawcontrol.Broker
-	ControlAuthCache      *openclawcontrol.AuthorizationCache
-	ChatProxy             *chatproxy.ChatProxy
-	MMHTTPProxy           http.Handler
-	VMEgressService       *egress.VmEgressService
-	PasskeyHost           *webauthn.PasskeyLinkHost
-	WebAuthnProxy         *webauthn.CdpProxy
-	VMEgressHandler       http.Handler
-	VMPasskeysHandler     http.Handler
-	VMSessionsHandler     http.Handler
-	InternalVMHandler     http.Handler
-	VMEgressRouter        *vmroutes.VMEgressRouter
-	VMPasskeysRouter      *vmroutes.VMPasskeysRouter
-	ClaimedOwnerUID       func() string
-	DashboardBridgeOn     *bool
-	DisableBackgroundBoot bool
+	Getenv                  func(string) string
+	Logger                  *logging.Logger
+	Metrics                 *metrics.EdgeMetrics
+	IdentityProvider        auth.UserIdentityProvider
+	RosterStore             *rollroster.Store
+	RosterSubscription      rollroster.SubscribeFunc
+	ControlSurface          *openclawcontrol.Surface
+	ControlBroker           openclawcontrol.Broker
+	ControlAuthCache        *openclawcontrol.AuthorizationCache
+	ChatProxy               *chatproxy.ChatProxy
+	MMHTTPProxy             http.Handler
+	VMEgressService         *egress.VmEgressService
+	PasskeyHost             *webauthn.PasskeyLinkHost
+	WebAuthnProxy           *webauthn.CdpProxy
+	VMEgressHandler         http.Handler
+	VMPasskeysHandler       http.Handler
+	VMSessionsHandler       http.Handler
+	InternalVMHandler       http.Handler
+	VMEgressRouter          *vmroutes.VMEgressRouter
+	VMPasskeysRouter        *vmroutes.VMPasskeysRouter
+	WorkspaceGitHandler     http.Handler
+	AgentProfileHandler     http.Handler
+	WorkspaceRolesHandler   http.Handler
+	AutomationsHandler      http.Handler
+	AgentImportsHandler     http.Handler
+	AgentExportsHandler     http.Handler
+	ByosubAuthHandler       http.Handler
+	ByosubHealthHandler     http.Handler
+	ChannelReadinessHandler http.Handler
+	ChannelRunHandler       http.Handler
+	ChatModelHandler        http.Handler
+	TerminalRouter          *edgeroutes.TerminalRouter
+	ToolSurface             *edgeroutes.ToolSurface
+	ProjectPersistence      *internalroutes.PersistenceService
+	ProjectPersistHandler   http.Handler
+	WorkspaceCommitHandler  http.Handler
+	OwnerAutomationsHandler http.Handler
+	ConnectorsHandler       http.Handler
+	ConnectorApprovals      http.Handler
+	ByotSyncHandler         http.Handler
+	VoiceEventRelay         *voice.VoiceEventRelay
+	VoiceMigrationRegistry  *voice.VoiceMigrationRegistry
+	VoiceMigrationHandler   http.Handler
+	VoiceRouteConfig        *voice.VoiceRouteConfig
+	ClaimedOwnerUID         func() string
+	ClaimedOwnerSlug        func() string
+	DashboardBridgeOn       *bool
+	DisableBackgroundBoot   bool
 }
 
 type Server struct {
@@ -82,17 +111,12 @@ type Server struct {
 	cdpStarted    bool
 }
 
-type gwCtxKey struct{}
-
 func gatewayIDFromContext(r *http.Request) string {
-	if v, ok := r.Context().Value(gwCtxKey{}).(string); ok {
-		return v
-	}
-	return ""
+	return edgeroutes.GatewayIDFromContext(r)
 }
 
 func withGatewayID(r *http.Request, gwID string) *http.Request {
-	return r.WithContext(context.WithValue(r.Context(), gwCtxKey{}, gwID))
+	return edgeroutes.WithGatewayID(r, gwID)
 }
 
 func New(cfg Config) (*Server, error) {
@@ -128,6 +152,7 @@ func New(cfg Config) (*Server, error) {
 	if cfg.DashboardBridgeOn != nil {
 		dashboardEnabled = *cfg.DashboardBridgeOn
 	}
+	agentProfileEnabled := getenv("GATEWAY_AGENT_PROFILE_ENABLED") == "true"
 
 	var idProvider auth.UserIdentityProvider = cfg.IdentityProvider
 	if idProvider == nil && strings.TrimSpace(getenv("OPENCLAW_RUNTIME_BROKER_URL")) != "" {
@@ -366,14 +391,263 @@ func New(cfg Config) (*Server, error) {
 		})
 	}
 
+	wsGitH := cfg.WorkspaceGitHandler
+	if wsGitH == nil {
+		wsGitH = workspace.NewWorkspaceGitHandler(workspace.GitHandlerDeps{
+			Getenv: getenv,
+			Logger: logger,
+		}, gatewayIDFromContext)
+	}
+	agentProfH := cfg.AgentProfileHandler
+	if agentProfH == nil && agentProfileEnabled {
+		agentProfH = workspace.NewWorkspaceAgentProfileHandler(workspace.AgentProfileDeps{
+			Getenv: getenv,
+			Logger: logger,
+		}, gatewayIDFromContext)
+	}
+	wsRolesH := cfg.WorkspaceRolesHandler
+	if wsRolesH == nil {
+		wsRolesH = workspace.NewWorkspaceRolesHandler(workspace.WorkspaceRolesDeps{
+			AuthMW: requireUID,
+			Getenv: getenv,
+		}, gatewayIDFromContext)
+	}
+
+	claimedSlug := cfg.ClaimedOwnerSlug
+	if claimedSlug == nil {
+		claimedSlug = func() string {
+			if s := strings.TrimSpace(getenv("BUILDER_SLUG")); s != "" {
+				return s
+			}
+			return strings.TrimSpace(getenv("GATEWAY_USER_SLUG"))
+		}
+	}
+
+	projPersistH := cfg.ProjectPersistHandler
+	if projPersistH == nil {
+		svc := cfg.ProjectPersistence
+		if svc == nil {
+			svc = internalroutes.NewPersistenceService(internalroutes.ProjectPersistenceDeps{
+				Getenv:           getenv,
+				Logger:           logger,
+				ClaimedOwnerSlug: claimedSlug,
+			})
+		}
+		projPersistH = internalroutes.NewProjectPersistenceHandler(svc)
+	}
+	wsCommitH := cfg.WorkspaceCommitHandler
+	if wsCommitH == nil {
+		wsCommitH = internalroutes.NewWorkspaceCommitHandler(internalroutes.WorkspaceCommitDeps{
+			Getenv: getenv,
+			Logger: logger,
+		})
+	}
+	ownerAutoH := cfg.OwnerAutomationsHandler
+	if ownerAutoH == nil {
+		ownerAutoH = internalroutes.NewInternalOwnerAutomationsHandler(internalroutes.OwnerAutomationDeps{
+			Getenv: getenv,
+			Logger: logger,
+		})
+	}
+	connectorsH := cfg.ConnectorsHandler
+	if connectorsH == nil {
+		connectorsH = internalroutes.NewInternalConnectorsHandler(internalroutes.ConnectorsDeps{
+			Getenv:           getenv,
+			Logger:           logger,
+			ClaimedOwnerSlug: claimedSlug,
+		})
+	}
+	connApprovalsH := cfg.ConnectorApprovals
+	if connApprovalsH == nil {
+		connApprovalsH = internalroutes.NewInternalConnectorApprovalsHandler(internalroutes.ConnectorApprovalsDeps{
+			Getenv: getenv,
+			Logger: logger,
+		}, gatewayIDFromContext)
+	}
+	byotSyncH := cfg.ByotSyncHandler
+	if byotSyncH == nil {
+		byotSyncH = internalroutes.NewByotSyncHandler(internalroutes.ByotSyncDeps{
+			Getenv: getenv,
+			Logger: logger,
+		})
+	}
+
+	automationsH := cfg.AutomationsHandler
+	if automationsH == nil {
+		automationsH = edgeroutes.NewAutomationsHandler(edgeroutes.AutomationsConfig{
+			AuthMW: requireUID,
+			Getenv: getenv,
+		})
+	}
+	agentImportsH := cfg.AgentImportsHandler
+	if agentImportsH == nil {
+		agentImportsH = edgeroutes.NewAgentImportsHandler(edgeroutes.AgentImportsConfig{
+			AuthMW: requireUID,
+			Getenv: getenv,
+		})
+	}
+	agentExportsH := cfg.AgentExportsHandler
+	if agentExportsH == nil {
+		agentExportsH = edgeroutes.NewAgentExportsHandler(edgeroutes.AgentExportsConfig{
+			AuthMW: requireUID,
+			Getenv: getenv,
+		})
+	}
+	byosubAuthH := cfg.ByosubAuthHandler
+	if byosubAuthH == nil {
+		byosubAuthH = edgeroutes.NewByosubAuthHandler(edgeroutes.ByosubAuthConfig{
+			AuthMW: requireUID,
+			Getenv: getenv,
+		})
+	}
+	byosubHealthH := cfg.ByosubHealthHandler
+	if byosubHealthH == nil {
+		byosubHealthH = edgeroutes.NewByosubHealthHandler(edgeroutes.ByosubHealthConfig{
+			AuthMW: requireUID,
+			Getenv: getenv,
+		})
+	}
+	chReadinessH := cfg.ChannelReadinessHandler
+	if chReadinessH == nil {
+		chReadinessH = edgeroutes.NewChannelAgentReadinessHandler(edgeroutes.ChannelAgentReadinessConfig{
+			Getenv: getenv,
+		})
+	}
+	var chRunH http.Handler = cfg.ChannelRunHandler
+	if chRunH == nil && gatewayID != "" && strings.TrimSpace(getenv("OPENCLAW_RUNTIME_BROKER_URL")) != "" {
+		chRunH = edgeroutes.NewChannelRunControlsHandler(edgeroutes.ChannelRunControlsConfig{
+			AuthMW: requireUID,
+			Getenv: getenv,
+		})
+	}
+	chatModelH := cfg.ChatModelHandler
+	if chatModelH == nil {
+		chatModelH = edgeroutes.NewChatModelHandler(edgeroutes.ChatModelConfig{
+			AuthMW: requireUID,
+			Getenv: getenv,
+		})
+	}
+
+	termRouter := cfg.TerminalRouter
+	if termRouter == nil {
+		termRouter = edgeroutes.NewTerminalRouter(edgeroutes.TerminalConfig{
+			Available:     edgeroutes.TerminalAvailable(getenv),
+			ResolveAccess: adminResolver,
+			DefaultAgentID: func() string {
+				if slug := claimedSlug(); slug != "" {
+					return "octogee-" + slug + "-coach"
+				}
+				return ""
+			},
+			AuthMW: requireUID,
+			Log:    func(msg string, meta map[string]any) { logger.Warn(msg, meta) },
+			Getenv: getenv,
+		})
+	}
+	toolSurface := cfg.ToolSurface
+	if toolSurface == nil {
+		toolSurface = edgeroutes.NewToolSurface(edgeroutes.ToolSurfaceConfig{
+			Getenv:        getenv,
+			ResolveAccess: adminResolver,
+			AuthMW:        requireUID,
+			Log:           func(msg string, meta map[string]any) { logger.Warn(msg, meta) },
+			EgressReport: func() *edgeroutes.DesktopEgressReport {
+				st := egSvc.Status()
+				if st.Listener == egress.ListenerOff {
+					return nil
+				}
+				return &edgeroutes.DesktopEgressReport{
+					Mode:     string(st.Mode),
+					Shell:    string(st.Shell),
+					Listener: string(st.Listener),
+				}
+			},
+		})
+	}
+
+	voiceMigReg := cfg.VoiceMigrationRegistry
+	if voiceMigReg == nil {
+		voiceMigReg = voice.NewVoiceMigrationRegistry(0, nil)
+	}
+	voiceRelay := cfg.VoiceEventRelay
+	voiceMigH := cfg.VoiceMigrationHandler
+	gwTok := strings.TrimSpace(getenv("OPENCLAW_GATEWAY_TOKEN"))
+	if gwTok != "" {
+		if voiceRelay == nil {
+			if vr, vrErr := voice.NewVoiceEventRelay(gwTok, 0, nil, func(msg string, fields map[string]any) { logger.Warn(msg, fields) }); vrErr == nil {
+				voiceRelay = vr
+			}
+		}
+		if voiceMigH == nil {
+			if vm, vmErr := voice.NewVoiceMigrationHandler(gwTok, voiceMigReg); vmErr == nil {
+				voiceMigH = vm
+			}
+		}
+	}
+
 	wsRouter := ws.NewUpgradeRouter()
 	allowWSOrigin := func(origin string, hasOrigin bool) bool {
 		return auth.IsAllowedWSOrigin(origin, hasOrigin, getenv)
 	}
 	egRouter.RegisterWS(wsRouter, allowWSOrigin)
 	pkRouter.RegisterWS(wsRouter, allowWSOrigin)
+	toolSurface.RegisterWS(wsRouter, allowWSOrigin)
+	if edgeroutes.TerminalAvailable(getenv) {
+		termRouter.RegisterWS(wsRouter, allowWSOrigin)
+	}
 	if controlSurface != nil {
 		controlSurface.AttachWSRoutes(wsRouter)
+	}
+	if cfg.VoiceRouteConfig != nil {
+		vc := *cfg.VoiceRouteConfig
+		if vc.UpgradeGate == nil {
+			vc.UpgradeGate = rosterUpgradeGate
+		}
+		if vc.MigrationRegistry == nil {
+			vc.MigrationRegistry = voiceMigReg
+		}
+		voice.RegisterVoiceWSRoute(wsRouter, vc)
+	} else if voiceRelay != nil && cp.RuntimeBroker() != nil {
+		relayBase := strings.TrimSpace(getenv("VOICE_RELAY_URL"))
+		if relayBase == "" {
+			relayBase = strings.TrimSpace(getenv("OPENCLAW_RUNTIME_BROKER_URL"))
+		}
+		rb := cp.RuntimeBroker()
+		voice.RegisterVoiceWSRoute(wsRouter, voice.VoiceRouteConfig{
+			RedeemTicket: func(ctx context.Context, ticket string) (*voice.RedeemedVoiceTicket, int, error) {
+				out, err := rb.RedeemOpenClawWS(ctx, ticket, "voice-ws")
+				if err != nil {
+					return nil, http.StatusServiceUnavailable, err
+				}
+				if out.Kind == "unauthorized" {
+					return nil, http.StatusUnauthorized, nil
+				}
+				if out.Kind != "redeemed" || out.Redeemed == nil || out.Redeemed.VoiceConversation == nil {
+					return nil, http.StatusServiceUnavailable, nil
+				}
+				vc := out.Redeemed.VoiceConversation
+				return &voice.RedeemedVoiceTicket{
+					UID:                 out.Redeemed.UID,
+					GatewayID:           out.Redeemed.GatewayID,
+					ExpectedAgentID:     out.Redeemed.ExpectedAgentID,
+					OwnerUID:            vc.OwnerUID,
+					WorkspaceSlug:       vc.WorkspaceSlug,
+					ChannelID:           vc.ChannelID,
+					ThreadRootPostID:    vc.ThreadRootPostID,
+					SessionKey:          vc.SessionKey,
+					VoiceGrant:          out.Redeemed.VoiceGrant,
+					VoiceGrantExpiresAt: out.Redeemed.VoiceGrantExpiresAt,
+				}, http.StatusOK, nil
+			},
+			EventSourceFor:    voiceRelay.Source,
+			IsAgentReady:      voiceRelay.Readiness,
+			UpgradeGate:       rosterUpgradeGate,
+			AllowOrigin:       allowWSOrigin,
+			RelayBaseURL:      relayBase,
+			MigrationRegistry: voiceMigReg,
+			Getenv:            getenv,
+			Log:               func(msg string, fields map[string]any) { logger.Info(msg, fields) },
+		})
 	}
 
 	srv := &Server{
@@ -414,14 +688,38 @@ func New(cfg Config) (*Server, error) {
 
 		afterGate := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			p := r.URL.Path
-			if strings.HasPrefix(p, "/internal/computer") {
-				r2 := r.Clone(r.Context())
-				sub := strings.TrimPrefix(p, "/internal/computer")
-				if sub == "" {
-					sub = "/"
+
+			switch {
+			case p == "/internal/workspace" || strings.HasPrefix(p, "/internal/workspace/"):
+				dispatchSubpath(wsCommitH, w, r, "/internal/workspace")
+				return
+			case p == "/internal/owner-automations" || strings.HasPrefix(p, "/internal/owner-automations/"):
+				dispatchSubpath(ownerAutoH, w, r, "/internal/owner-automations")
+				return
+			case p == "/internal/projects" || strings.HasPrefix(p, "/internal/projects/"):
+				dispatchSubpath(projPersistH, w, r, "/internal/projects")
+				return
+			case p == "/internal/connectors" || strings.HasPrefix(p, "/internal/connectors/"):
+				dispatchSubpath(connectorsH, w, r, "/internal/connectors")
+				return
+			case p == "/internal/computer" || strings.HasPrefix(p, "/internal/computer/"):
+				dispatchSubpath(internalVM, w, r, "/internal/computer")
+				return
+			}
+
+			if gwID, sub, ok := matchMountedGatewaySubpath(p, "/internal"); ok {
+				r2 := withGatewayID(r.Clone(r.Context()), gwID)
+				if sub == "/connector-approvals" || strings.HasPrefix(sub, "/connector-approvals/") {
+					tail := strings.TrimPrefix(sub, "/connector-approvals")
+					if tail == "" {
+						tail = "/"
+					}
+					r2.URL.Path = tail
+					connApprovalsH.ServeHTTP(w, r2)
+					return
 				}
 				r2.URL.Path = sub
-				internalVM.ServeHTTP(w, r2)
+				byotSyncH.ServeHTTP(w, r2)
 				return
 			}
 
@@ -431,6 +729,99 @@ func New(cfg Config) (*Server, error) {
 				return
 			} else if ok {
 				_ = sub
+			}
+
+			if gwID, sub, ok := matchMountedGatewaySubpath(p, "/chat-run"); ok && chRunH != nil {
+				r2 := withGatewayID(r.Clone(r.Context()), gwID)
+				r2.URL.Path = sub
+				chRunH.ServeHTTP(w, r2)
+				return
+			}
+
+			if gwID, sub, ok := matchMountedGatewaySubpath(p, "/chat-model"); ok && (sub == "/" || sub == "") {
+				r2 := withGatewayID(r.Clone(r.Context()), gwID)
+				r2.URL.Path = "/"
+				chatModelH.ServeHTTP(w, r2)
+				return
+			}
+
+			if gwID, sub, ok := matchMountedGatewaySubpath(p, "/workspace/agent-profile"); ok && agentProfH != nil && (sub == "/" || sub == "") {
+				r2 := withGatewayID(r.Clone(r.Context()), gwID)
+				r2.URL.Path = "/"
+				agentProfH.ServeHTTP(w, r2)
+				return
+			}
+
+			if gwID, sub, ok := matchMountedGatewaySubpath(p, "/byosub"); ok {
+				if sub != "/health" {
+					r2 := withGatewayID(r.Clone(r.Context()), gwID)
+					r2.URL.Path = sub
+					byosubAuthH.ServeHTTP(w, r2)
+					return
+				}
+			}
+
+			if gwID, sub, ok := matchMountedAPI(p, "/channel-agent-readiness"); ok {
+				r2 := withGatewayID(r.Clone(r.Context()), gwID)
+				r2.URL.Path = sub
+				chReadinessH.ServeHTTP(w, r2)
+				return
+			}
+
+			if gwID, sub, ok := matchMountedAPI(p, "/workspace"); ok {
+				r2 := withGatewayID(r.Clone(r.Context()), gwID)
+				r2.URL.Path = sub
+				wsGitH.ServeHTTP(w, r2)
+				return
+			}
+
+			if gwID, sub, ok := matchMountedAPI(p, "/byosub"); ok && sub == "/health" {
+				r2 := withGatewayID(r.Clone(r.Context()), gwID)
+				r2.URL.Path = sub
+				byosubHealthH.ServeHTTP(w, r2)
+				return
+			}
+
+			if gwID, sub, ok := matchMountedAPI(p, "/automations"); ok {
+				r2 := withGatewayID(r.Clone(r.Context()), gwID)
+				r2.URL.Path = sub
+				automationsH.ServeHTTP(w, r2)
+				return
+			}
+
+			if gwID, sub, ok := matchMountedAPI(p, "/agent-imports"); ok {
+				r2 := withGatewayID(r.Clone(r.Context()), gwID)
+				r2.URL.Path = sub
+				agentImportsH.ServeHTTP(w, r2)
+				return
+			}
+
+			if gwID, sub, ok := matchMountedAPI(p, "/agent-exports"); ok {
+				r2 := withGatewayID(r.Clone(r.Context()), gwID)
+				r2.URL.Path = sub
+				agentExportsH.ServeHTTP(w, r2)
+				return
+			}
+
+			if gwID, sub, ok := matchMountedAPI(p, "/workspace-roles"); ok {
+				r2 := withGatewayID(r.Clone(r.Context()), gwID)
+				r2.URL.Path = sub
+				wsRolesH.ServeHTTP(w, r2)
+				return
+			}
+
+			if gwID, sub, ok := matchMountedAPI(p, "/terminal"); ok {
+				r2 := withGatewayID(r.Clone(r.Context()), gwID)
+				r2.URL.Path = sub
+				termRouter.Handler().ServeHTTP(w, r2)
+				return
+			}
+
+			if gwID, sub, ok := matchMountedAPI(p, "/tools"); ok {
+				r2 := withGatewayID(r.Clone(r.Context()), gwID)
+				r2.URL.Path = sub
+				toolSurface.Handler().ServeHTTP(w, r2)
+				return
 			}
 
 			if gwID, sub, ok := matchMountedAPI(p, "/computer"); ok {
@@ -492,6 +883,14 @@ func New(cfg Config) (*Server, error) {
 			http.Error(w, "Not Found", http.StatusNotFound)
 			return
 		}
+		if r.URL.Path == voice.VoiceEventRelayPath && voiceRelay != nil {
+			voiceRelay.ServeHTTP(w, r)
+			return
+		}
+		if r.URL.Path == voice.VoiceMigrationPath && voiceMigH != nil {
+			voiceMigH.ServeHTTP(w, r)
+			return
+		}
 		if cp.HandleHTTP(w, r) {
 			return
 		}
@@ -502,7 +901,22 @@ func New(cfg Config) (*Server, error) {
 	srv.cfg.PasskeyHost = passHost
 	srv.cfg.WebAuthnProxy = cdpProxy
 	srv.cfg.ChatProxy = cp
+	srv.cfg.TerminalRouter = termRouter
+	srv.cfg.ToolSurface = toolSurface
+	srv.cfg.VoiceEventRelay = voiceRelay
+	srv.cfg.VoiceMigrationRegistry = voiceMigReg
+	srv.cfg.VoiceMigrationHandler = voiceMigH
 	return srv, nil
+}
+
+func dispatchSubpath(h http.Handler, w http.ResponseWriter, r *http.Request, prefix string) {
+	r2 := r.Clone(r.Context())
+	sub := strings.TrimPrefix(r.URL.Path, prefix)
+	if sub == "" {
+		sub = "/"
+	}
+	r2.URL.Path = sub
+	h.ServeHTTP(w, r2)
 }
 
 func (s *Server) Handler() http.Handler {
@@ -586,14 +1000,7 @@ func matchOpenClawControlPath(p string) (string, string, bool) {
 	return "", "", false
 }
 
-func matchMountedAPI(p, mount string) (string, string, bool) {
-	if strings.HasPrefix(p, "/api"+mount+"/") || p == "/api"+mount {
-		sub := strings.TrimPrefix(p, "/api"+mount)
-		if sub == "" {
-			sub = "/"
-		}
-		return "", sub, true
-	}
+func matchMountedGatewaySubpath(p, mount string) (string, string, bool) {
 	if !strings.HasPrefix(p, "/api/g/") {
 		return "", "", false
 	}
@@ -615,6 +1022,17 @@ func matchMountedAPI(p, mount string) (string, string, bool) {
 		return gwID, sub, true
 	}
 	return "", "", false
+}
+
+func matchMountedAPI(p, mount string) (string, string, bool) {
+	if strings.HasPrefix(p, "/api"+mount+"/") || p == "/api"+mount {
+		sub := strings.TrimPrefix(p, "/api"+mount)
+		if sub == "" {
+			sub = "/"
+		}
+		return "", sub, true
+	}
+	return matchMountedGatewaySubpath(p, mount)
 }
 
 type statusRecorder struct {

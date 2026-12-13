@@ -11,7 +11,6 @@ const workspaceYaml = read("pnpm-workspace.yaml");
 const scriptsPackageJson = readJson("gateway-supervisor/package.json");
 
 const serviceImagesWithIgnoredScripts = [
-  "gateway-edge/Dockerfile",
   "fleet-controller/Dockerfile",
   "llm-broker/Dockerfile",
   "provisioning-service/Dockerfile",
@@ -19,6 +18,10 @@ const serviceImagesWithIgnoredScripts = [
   "mattermost-callback-router/Dockerfile",
   "npm-cache-proxy/Dockerfile",
   "platform-api/Dockerfile",
+];
+
+const goServiceImages = [
+  "gateway-edge/Dockerfile",
 ];
 
 const SMOKE_CHECK_RUN = "RUN node /octogee/scripts/ops/verify-native-modules.mjs";
@@ -87,6 +90,14 @@ describe.each(serviceImagesWithIgnoredScripts)("%s opts out of dependency instal
     for (const line of dependencyInstalls) {
       expect(line, `${file}: "${line}" must pass --ignore-scripts`).toContain("--ignore-scripts");
     }
+  });
+});
+
+describe.each(goServiceImages)("%s runs as a Go binary without Node or pnpm installs", (file) => {
+  it("contains zero pnpm install or Node base layers", () => {
+    const source = read(file);
+    expect(source).not.toContain("pnpm install");
+    expect(source).not.toMatch(/^FROM node:/im);
   });
 });
 
