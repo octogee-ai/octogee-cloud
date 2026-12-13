@@ -26,49 +26,14 @@ metadata:
     {{- include "octogee-monitoring.labels" . | nindent 4 }}
 rules:
   - apiGroups: [""]
-    # `secrets` intentionally excluded from the upstream KSM role: list/watch on
-    # secrets returns their data cluster-wide, and we do not use kube_secret_*
-    # metrics. Re-adding it trips Trivy KSV-0041 (CRITICAL). Least-privilege.
-    resources: [configmaps, nodes, pods, services, serviceaccounts, resourcequotas, replicationcontrollers, limitranges, persistentvolumeclaims, persistentvolumes, namespaces, endpoints]
+    # Match the explicit collectors and the GMP keep-list below.
+    resources: [namespaces, nodes, persistentvolumeclaims, pods]
     verbs: [list, watch]
   - apiGroups: [apps]
-    resources: [statefulsets, daemonsets, deployments, replicasets]
+    resources: [daemonsets, deployments, statefulsets]
     verbs: [list, watch]
   - apiGroups: [batch]
-    resources: [cronjobs, jobs]
-    verbs: [list, watch]
-  - apiGroups: [autoscaling]
-    resources: [horizontalpodautoscalers]
-    verbs: [list, watch]
-  - apiGroups: [authentication.k8s.io]
-    resources: [tokenreviews]
-    verbs: [create]
-  - apiGroups: [authorization.k8s.io]
-    resources: [subjectaccessreviews]
-    verbs: [create]
-  - apiGroups: [policy]
-    resources: [poddisruptionbudgets]
-    verbs: [list, watch]
-  - apiGroups: [certificates.k8s.io]
-    resources: [certificatesigningrequests]
-    verbs: [list, watch]
-  - apiGroups: [discovery.k8s.io]
-    resources: [endpointslices]
-    verbs: [list, watch]
-  - apiGroups: [storage.k8s.io]
-    resources: [storageclasses, volumeattachments]
-    verbs: [list, watch]
-  - apiGroups: [admissionregistration.k8s.io]
-    resources: [mutatingwebhookconfigurations, validatingwebhookconfigurations]
-    verbs: [list, watch]
-  - apiGroups: [networking.k8s.io]
-    resources: [networkpolicies, ingressclasses, ingresses]
-    verbs: [list, watch]
-  - apiGroups: [coordination.k8s.io]
-    resources: [leases]
-    verbs: [list, watch]
-  - apiGroups: [rbac.authorization.k8s.io]
-    resources: [clusterrolebindings, clusterroles, rolebindings, roles]
+    resources: [cronjobs]
     verbs: [list, watch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -114,6 +79,7 @@ spec:
         - name: kube-state-metrics
           image: registry.k8s.io/kube-state-metrics/kube-state-metrics:v2.20.0
           args:
+            - --resources=cronjobs,daemonsets,deployments,namespaces,nodes,persistentvolumeclaims,pods,statefulsets
             - --port=8080
             - --telemetry-port=8081
             - --metric-labels-allowlist=nodes=[cloud.google.com/gke-spot,cloud.google.com/gke-provisioning,cloud.google.com/compute-class,topology.kubernetes.io/zone],pods=[gateway-class,gateway-id,gateway-instance]
@@ -176,7 +142,7 @@ spec:
 #
 # keep-list is the EXACT metric names the boards + gmp-rules.yaml query, not
 # whole kube_* families (see DECISIONS.md for why + the measured numbers). Add
-# a name here when a new panel/alert needs one — that's the whole contract.
+# a name here for new panels and extend collectors and RBAC for new resources.
 apiVersion: monitoring.googleapis.com/v1
 kind: ClusterPodMonitoring
 metadata:

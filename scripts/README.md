@@ -28,6 +28,34 @@ tests under `desktop/image/`.
 | `ci/` | CI | `cloud-build.mjs` and `image-build.mjs` (what each image builds from), `release-packages.mjs` and `release-charts.mjs`, `factory-deny-list-scan.ts`, `core-postgres.mjs` |
 | `__tests__/` | Specs | Vitest specs; shell scripts are tested against stubbed commands, see `__tests__/deploy/stub-host.ts` |
 
+## Retiring the legacy Discord placeholder
+
+After building the libraries, use the hosted deployment registry in
+`OCTOGEE_DEPLOYMENT_TARGETS` and the existing active PROD kube context.
+Run the read-only check from the repository root.
+
+```bash
+node scripts/ops/retire-legacy-alertmanager.mjs
+```
+
+The check requires the original managed Alertmanager selector, recent
+`discord.invalid` errors from the Discord receiver, and enabled email,
+verified SMS and Pub/Sub channels on all three replacement policies.
+It checks configuration only. Confirm delivery through Cloud Monitoring
+and confirm the legacy config has no other required routes before applying.
+
+```bash
+node scripts/ops/retire-legacy-alertmanager.mjs --apply
+```
+
+This separate, one-time action checks the resource version and selector,
+detaches the legacy config, and reads the OperatorConfig back. It leaves
+the Secret intact. Re-run the read-only check and verify that fresh
+Alertmanager logs have stopped reporting the placeholder. If needed,
+restore the previous `managedAlertmanager.configSecret` selector with
+name `alertmanager` and key `alertmanager.yaml` after checking for
+concurrent edits. Regular monitoring setup does not run this cleanup.
+
 ## Build and test
 
 Run these commands from the repository root.

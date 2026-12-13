@@ -42,8 +42,76 @@ describe("abandoned forward migration fences", () => {
       const result = await releaseAbandonedSchedulerHandoffs({
         store: createDocumentFixtureStore(records), gatewayExists: async id => liveGateways.includes(id), migrationIdForOperation: id => `mig-${id}`, scheduler, log, now: () => 2000,
       });
+      expect(log.mock.calls.flat().join(" ")).not.toContain("release failed");
       return { result, scheduler, log };
     };
+
+    const superseded = () => ({
+      "glmOperations/stuck": failedForward({
+        completedAt: 1000,
+        input: { uid: "alice", userSlug: "alice", fromGatewayId: "shared-old", toGatewayId: "shared-new" },
+        schedulerHandoff: { ...failedForward().schedulerHandoff, scheduleTransfer: true },
+      }),
+      "users/alice": { provisioning: { openclaw: { slug: "alice", gatewayId: "shared-current" } } },
+      "gateways/shared-current": { gatewayId: "shared-current", gatewayClass: "shared", desiredStatus: "running", liveRelease: 1, desiredRelease: 1, latestRelease: 1 },
+      "gateways/shared-current/assignments/alice": {
+        gatewayId: "shared-current", uid: "alice", slug: "alice", state: "serving", epoch: 24,
+        source: "onboarding", updatedAt: 1600, updatedByOperationId: "later",
+      },
+      "glmOperations/later": {
+        kind: "migrate-user", status: "succeeded", createdAt: 1200, cutoverCommittedAt: 1550, completedAt: 1700, schedulerHandoffReleased: false,
+        input: { uid: "alice", userSlug: "alice", fromGatewayId: "shared-previous", toGatewayId: "shared-current", expectedSourceEpoch: 23 },
+        steps: [{ name: "activate-scheduler", status: "done" }, { name: "restore-durable-schedule-declarations", status: "done" }],
+      },
+    });
+
+    it("acknowledges a superseded legacy handoff only once without touching the new writer", async () => {
+      const records = superseded();
+      const before = structuredClone(records);
+      const { result, scheduler } = await run(records, ["shared-current"]);
+      expect(result).toEqual({ released: 1 });
+      expect(scheduler).not.toHaveBeenCalled();
+      expect(records).toEqual({ ...before, "glmOperations/stuck": {
+        ...before["glmOperations/stuck"], schedulerHandoffReleased: true, schedulerHandoffReleasedAt: 2000,
+      } });
+      expect((await run(records, ["shared-current"])).result.released).toBe(0);
+    });
+
+    it.each([
+      ["another owner", { input: { uid: "bob", toGatewayId: "shared-current" } }],
+      ["a pending migration", { status: "running" }],
+      ["a prior migration", { createdAt: 900 }],
+      ["a missing cutover", { cutoverCommittedAt: undefined }],
+      ["incomplete scheduling", { steps: [] }],
+      ["a rollback", { rolledBack: true }],
+      ["a different destination", { input: { uid: "alice", userSlug: "alice", expectedSourceEpoch: 23, toGatewayId: "other" } }],
+    ])("keeps the old handoff with %s", async (_label, later) => {
+      const records = superseded();
+      Object.assign(records["glmOperations/later"], later);
+      expect((await run(records, ["shared-current"])).result.released).toBe(0);
+    });
+
+    it.each([
+      ["an epoch that does not match the later cutover", { epoch: 25 }],
+      ["a quiescing writer", { state: "quiescing" }],
+      ["a missing receipt", { updatedByOperationId: "missing" }],
+      ["a stale assignment", { updatedAt: 1100 }],
+    ])("keeps the old handoff for %s", async (_label, assignment) => {
+      const records = superseded();
+      Object.assign(records["gateways/shared-current/assignments/alice"], assignment);
+      expect((await run(records, ["shared-current"])).result.released).toBe(0);
+    });
+
+    it("does not acknowledge a later move while another assignment remains", async () => {
+      const records = superseded();
+      const other = { ...records["gateways/shared-current/assignments/alice"], gatewayId: "shared-other" };
+      expect((await run({ ...records, "gateways/shared-other/assignments/alice": other }, ["shared-current"])).result.released).toBe(0);
+    });
+
+    it("keeps the handoff if the original destination is still present", async () => {
+      const records = { ...superseded(), "gateways/shared-new": { gatewayId: "shared-new", desiredRelease: 1, latestRelease: 1, gatewayClass: "shared", desiredStatus: "running" } };
+      expect((await run(records, ["shared-new", "shared-current"])).result.released).toBe(0);
+    });
 
     it("closes the fence once the source is retired and the user holds no gateway", async () => {
       const records: Record<string, Record<string, unknown>> = { "glmOperations/stuck": failedForward(), "users/alice": {} };
