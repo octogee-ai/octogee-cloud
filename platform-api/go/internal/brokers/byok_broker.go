@@ -115,11 +115,9 @@ func boundGatewayForBroker(w http.ResponseWriter, r *http.Request, body map[stri
 }
 
 func findAssignedUserByAgentID(ctx context.Context, store ByokBrokerStore, gatewayID, agentID string) (*platformstate.PlatformUserRecord, error) {
-	slug := agentID
-	if strings.HasPrefix(agentID, "coach-") {
-		slug = strings.TrimPrefix(agentID, "coach-")
-	} else if idx := strings.Index(agentID, "-project-"); idx > 0 {
-		slug = agentID[:idx]
+	slug, _, ok := slugFromAgentID(agentID)
+	if !ok {
+		return nil, nil
 	}
 	users, err := store.ListUsersByGateway(ctx, gatewayID)
 	if err != nil {
@@ -289,7 +287,7 @@ func NewByokBrokerHandler(deps ByokBrokerDeps) http.Handler {
 			server.WriteError(w, http.StatusBadRequest, "valid agentId required")
 			return
 		}
-		if !strings.HasPrefix(agentID, "coach-") {
+		if _, pid, valid := slugFromAgentID(agentID); !valid || pid != "" {
 			server.WriteError(w, http.StatusForbidden, "forbidden")
 			return
 		}

@@ -3,8 +3,6 @@ package publicroutes
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -178,6 +176,7 @@ func IsAllowedMMRestRequest(method, rawURL string) bool {
 }
 
 type MattermostProxyDeps struct {
+	ActivityScope func(context.Context, string, string, string) (map[string]any, error)
 	Store         MattermostProxyStore
 	VerifyToken   middleware.TokenVerifier
 	MMInternalURL string
@@ -439,6 +438,8 @@ func NewMattermostTokenHandler(deps MattermostProxyDeps) http.Handler {
 	return mux
 }
 
+var ticketMMID = regexp.MustCompile("^[a-z0-9]{26}$")
+
 func NewOpenClawTicketHandler(deps MattermostProxyDeps) http.Handler {
 	mux := http.NewServeMux()
 	apiPublic := strings.TrimSpace(deps.APIPublicURL)
@@ -451,18 +452,47 @@ func NewOpenClawTicketHandler(deps MattermostProxyDeps) http.Handler {
 			server.WriteError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
-		rec, err := deps.Store.GetUser(r.Context(), user.UID)
-		if err != nil {
-			server.WriteError(w, http.StatusInternalServerError, "lookup_failed")
+		body, err := server.ReadJSONMap(r)
+		if err != nil && r.ContentLength != 0 {
+			server.WriteError(w, 400, "invalid_activity_channel")
 			return
 		}
-		var gwID string
-		if rec != nil && rec.Gateway != nil && validGatewayIDRe.MatchString(rec.Gateway.GatewayID) {
-			gwID = rec.Gateway.GatewayID
+		payload := map[string]any{}
+		gwID := ""
+		if len(body) > 0 {
+			id, _ := body["channelId"].(string)
+			root, hasRoot := body["threadRootPostId"].(string)
+			_, provided := body["threadRootPostId"]
+			if !ticketMMID.MatchString(id) || provided && (!hasRoot || !ticketMMID.MatchString(root)) || len(body) > 2 || len(body) == 2 && !provided {
+				server.WriteError(w, 400, "invalid_activity_channel")
+				return
+			}
+			if deps.ActivityScope == nil {
+				server.WriteError(w, 503, "activity_unavailable")
+				return
+			}
+			payload, err = deps.ActivityScope(r.Context(), user.UID, id, root)
+			if err != nil {
+				server.WriteError(w, 503, "activity_unavailable")
+				return
+			}
+			gwID, _ = payload["gatewayId"].(string)
+			if gwID == "" {
+				server.WriteError(w, 403, "activity_channel_forbidden")
+				return
+			}
+			delete(payload, "gatewayId")
+		} else {
+			rec, err := deps.Store.GetUser(r.Context(), user.UID)
+			if err != nil {
+				server.WriteError(w, 500, "lookup_failed")
+				return
+			}
+			if rec != nil && rec.Gateway != nil && validGatewayIDRe.MatchString(rec.Gateway.GatewayID) {
+				gwID = rec.Gateway.GatewayID
+			}
 		}
-		var raw [16]byte
-		_, _ = rand.Read(raw[:])
-		ticketID := hex.EncodeToString(raw[:])
+		ticketID := server.NewTicketID()
 		expiresAt := time.Now().Add(30 * time.Second).UnixMilli()
 		if err := deps.Store.CreateGatewayTicket(r.Context(), platformstate.GatewayTicket{
 			TicketID:  ticketID,
@@ -471,17 +501,18 @@ func NewOpenClawTicketHandler(deps MattermostProxyDeps) http.Handler {
 			ExpiresAt: expiresAt,
 			Grant: map[string]any{
 				"purpose": "openclaw-ws",
-				"payload": map[string]any{},
+				"payload": payload,
 			},
 		}); err != nil {
 			server.WriteError(w, http.StatusInternalServerError, "ticket_create_failed")
 			return
 		}
-		server.WriteJSON(w, http.StatusOK, map[string]any{
-			"wsTicket":  ticketID,
-			"proxyUrl":  apiPublic,
-			"gatewayId": gwID,
-		})
+		w.Header().Set("Cache-Control", "no-store")
+		result := map[string]any{"wsTicket": ticketID, "proxyUrl": apiPublic, "gatewayId": gwID}
+		if key, ok := payload["sessionKey"]; ok {
+			result["sessionKey"] = key
+		}
+		server.WriteJSON(w, 200, result)
 	})
 	mux.Handle("POST /ticket", middleware.RequireAuthenticatedUser(deps.VerifyToken, h))
 	return mux

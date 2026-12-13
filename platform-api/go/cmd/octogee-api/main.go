@@ -303,7 +303,21 @@ func main() {
 
 	userGWAdapter := &userGatewaysStoreAdapter{store: store, pool: pool}
 	mmProxyAdapter := &mmProxyStoreAdapter{store: store}
+	runtimeDeps := brokers.OpenClawRuntimeDeps{
+		DB: store, Store: &brokers.RuntimeStore{DB: store}, MMInternalURL: mmURL,
+		ModelLabels: map[string]string{},
+		ReadModelAccess: func(ctx context.Context, uid string) (string, error) {
+			if productModelAccess != nil {
+				return productModelAccess.ReadModelAccess(ctx, uid)
+			}
+			return "catalog", nil
+		},
+	}
+	for _, entry := range publicroutes.PlatformModelCatalog {
+		runtimeDeps.ModelLabels[entry.Ref] = entry.Label
+	}
 	mmProxyDeps := publicroutes.MattermostProxyDeps{
+		ActivityScope: runtimeDeps.ActivityScope,
 		Store:         mmProxyAdapter,
 		VerifyToken:   userVerifier,
 		APIPublicURL:  apiPublicURL,
@@ -621,15 +635,7 @@ func main() {
 		AccessReader: productModelAccess,
 	})))
 
-	routesMux.Handle("/internal/openclaw/", stripMount("/internal/openclaw", brokers.NewOpenClawRuntimeHandler(brokers.OpenClawRuntimeDeps{
-		Store: &runtimeStoreAdapter{store: store},
-		ReadModelAccess: func(ctx context.Context, uid string) (string, error) {
-			if productModelAccess != nil {
-				return productModelAccess.ReadModelAccess(ctx, uid)
-			}
-			return "catalog", nil
-		},
-	})))
+	routesMux.Handle("/internal/openclaw/", stripMount("/internal/openclaw", brokers.NewOpenClawRuntimeHandler(runtimeDeps)))
 
 	routesMux.Handle("/internal/openclaw-control/", stripMount("/internal/openclaw-control", combinedControlMux))
 	routesMux.Handle("/internal/voice/", stripMount("/internal/voice", combinedVoiceInternalMux))
@@ -1054,58 +1060,6 @@ func (a *reaperStoreAdapter) ListExpiredAgentImports(_ context.Context, _ int64,
 
 func (a *reaperStoreAdapter) DeleteAgentImport(ctx context.Context, uid, importID string) error {
 	return a.store.Jobs.DeleteAgentImport(ctx, uid, importID)
-}
-
-type runtimeStoreAdapter struct {
-	store *platformstate.Store
-}
-
-func (a *runtimeStoreAdapter) GetUser(ctx context.Context, uid string) (*platformstate.PlatformUserRecord, error) {
-	return a.store.Users.Get(ctx, uid)
-}
-
-func (a *runtimeStoreAdapter) FindUserByMattermostUserID(ctx context.Context, mmUserID string) (*platformstate.PlatformUserRecord, error) {
-	return a.store.Users.FindByMattermostUserID(ctx, mmUserID)
-}
-
-func (a *runtimeStoreAdapter) FindUserBySlug(ctx context.Context, slug string) (*platformstate.PlatformUserRecord, error) {
-	return a.store.Users.FindBySlug(ctx, slug)
-}
-
-func (a *runtimeStoreAdapter) GetUserSecret(ctx context.Context, uid, secretID string) (*platformstate.UserSecret, error) {
-	return a.store.Secrets.Get(ctx, uid, secretID)
-}
-
-func (a *runtimeStoreAdapter) GetGatewayRoot(ctx context.Context, gwID string) (*platformstate.GatewayRoot, error) {
-	return a.store.Gateways.GetRoot(ctx, gwID)
-}
-
-func (a *runtimeStoreAdapter) GetGatewayTicket(ctx context.Context, ticketID string) (*platformstate.GatewayTicket, error) {
-	return a.store.Access.GetGatewayTicket(ctx, ticketID)
-}
-
-func (a *runtimeStoreAdapter) CreateGatewayTicket(ctx context.Context, ticket platformstate.GatewayTicket) error {
-	return a.store.Access.CreateGatewayTicket(ctx, ticket)
-}
-
-func (a *runtimeStoreAdapter) DeleteGatewayTicket(ctx context.Context, ticketID, revision string) error {
-	return a.store.Access.DeleteGatewayTicket(ctx, ticketID, revision)
-}
-
-func (a *runtimeStoreAdapter) GetWorkspace(ctx context.Context, slug string) (*platformstate.WorkspaceRecord, error) {
-	return a.store.Workspaces.Get(ctx, slug)
-}
-
-func (a *runtimeStoreAdapter) GetWorkspaceProject(ctx context.Context, workspaceSlug, projectSlug string) (*platformstate.WorkspaceProject, error) {
-	return a.store.Workspaces.GetProject(ctx, workspaceSlug, projectSlug)
-}
-
-func (a *runtimeStoreAdapter) GetWorkspaceChannel(ctx context.Context, scope platformstate.WorkspaceChannelScope, channelID string) (*platformstate.WorkspaceChannel, error) {
-	return a.store.Workspaces.GetChannel(ctx, scope, channelID)
-}
-
-func (a *runtimeStoreAdapter) ListWorkspaceChannels(ctx context.Context, scope platformstate.WorkspaceChannelScope) ([]platformstate.WorkspaceChannel, error) {
-	return a.store.Workspaces.ListChannels(ctx, scope)
 }
 
 type controlStoreAdapter struct {

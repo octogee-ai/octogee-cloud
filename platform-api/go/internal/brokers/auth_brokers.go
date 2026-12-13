@@ -359,11 +359,11 @@ func NewOwnerAutomationAuthorizationBrokerHandler(deps AuthBrokersDeps) http.Han
 			return
 		}
 		agentID := stringValue(signed["agentId"])
-		if !strings.HasPrefix(agentID, "coach-") {
+		slug, pid, valid := slugFromAgentID(agentID)
+		if !valid || pid != "" {
 			server.WriteError(w, http.StatusForbidden, "forbidden")
 			return
 		}
-		slug := strings.TrimPrefix(agentID, "coach-")
 		users, err := deps.Store.ListUsersByGateway(r.Context(), bound.GatewayID)
 		if err != nil {
 			server.WriteError(w, http.StatusServiceUnavailable, "authorization_unavailable")

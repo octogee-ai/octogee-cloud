@@ -143,6 +143,9 @@ func TestPostgresProductBroker(t *testing.T) {
 	if current != nil {
 		t.Fatal("attachment session survived revocation")
 	}
+	assignForActivity(t, db)
+	t.Run("activity-ledger", func(t *testing.T) { exerciseActivityLedger(t, db) })
+	t.Run("activity-access", func(t *testing.T) { exerciseActivityAccess(t, db) })
 	t.Run("self-deletion", func(t *testing.T) { exerciseSelfDeletion(t, db) })
 
 }
@@ -301,7 +304,7 @@ func (s observedDeletions) ScheduleDeletion(ctx context.Context, uid string, pro
 	return out, err
 }
 
-func exerciseSelfDeletion(t *testing.T, db *platformstate.Store) {
+func assignForActivity(t *testing.T, db *platformstate.Store) {
 	ctx := t.Context()
 	must := func(err error) {
 		t.Helper()
@@ -315,6 +318,16 @@ func exerciseSelfDeletion(t *testing.T, db *platformstate.Store) {
 		}
 		return tx.Users.SetGatewayMirror(ctx, "u1", map[string]any{"gatewayId": "gw1", "gatewayAssignedAt": 1000}, nil)
 	}))
+}
+
+func exerciseSelfDeletion(t *testing.T, db *platformstate.Store) {
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := t.Context()
 	var revoked atomic.Int32
 	h := NewPlatformStateAPIHandler(PlatformStateAPIDeps{Store: observedDeletions{&FullPlatformStateAdapter{Store: db}, t}, Now: func() time.Time { return time.UnixMilli(2000) }, RevokeConnectorGrants: func(ctx context.Context, uid string) error {
 		if uid != "u1" {

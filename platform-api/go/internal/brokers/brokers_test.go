@@ -283,19 +283,19 @@ func TestModelKeyIssuerAndByokAndConnectorsAndAuthBrokers(t *testing.T) {
 	byokH := NewByokBrokerHandler(ByokBrokerDeps{Store: store, Secrets: secStore, TokenStore: tokStore})
 
 	recKey := httptest.NewRecorder()
-	byokH.ServeHTTP(recKey, httptest.NewRequest(http.MethodPost, "/api-key", strings.NewReader(`{"agentId":"coach-alice","provider":"openai"}`)).WithContext(gwCtx))
+	byokH.ServeHTTP(recKey, httptest.NewRequest(http.MethodPost, "/api-key", strings.NewReader(`{"agentId":"octogee-alice-coach","provider":"openai"}`)).WithContext(gwCtx))
 	if recKey.Code != http.StatusOK || !strings.Contains(recKey.Body.String(), "sk-test-openai") {
 		t.Fatalf("byok /api-key failed: %d %s", recKey.Code, recKey.Body.String())
 	}
 
 	recTok := httptest.NewRecorder()
-	byokH.ServeHTTP(recTok, httptest.NewRequest(http.MethodPost, "/agent-model-token", strings.NewReader(`{"agentId":"coach-alice","provider":"anthropic","purpose":"chat"}`)).WithContext(gwCtx))
+	byokH.ServeHTTP(recTok, httptest.NewRequest(http.MethodPost, "/agent-model-token", strings.NewReader(`{"agentId":"octogee-alice-coach","provider":"anthropic","purpose":"chat"}`)).WithContext(gwCtx))
 	if recTok.Code != http.StatusOK || !strings.Contains(recTok.Body.String(), "octk_test_token_value") {
 		t.Fatalf("byok /agent-model-token failed: %d %s", recTok.Code, recTok.Body.String())
 	}
 
 	recFlow := httptest.NewRecorder()
-	byokH.ServeHTTP(recFlow, httptest.NewRequest(http.MethodPost, "/byosub-flow", strings.NewReader(`{"agentId":"coach-alice","flowId":"flow_123456","provider":"claude-max"}`)).WithContext(gwCtx))
+	byokH.ServeHTTP(recFlow, httptest.NewRequest(http.MethodPost, "/byosub-flow", strings.NewReader(`{"agentId":"octogee-alice-coach","flowId":"flow_123456","provider":"claude-max"}`)).WithContext(gwCtx))
 	if recFlow.Code != http.StatusOK {
 		t.Fatalf("byok /byosub-flow failed: %d %s", recFlow.Code, recFlow.Body.String())
 	}
@@ -305,7 +305,7 @@ func TestModelKeyIssuerAndByokAndConnectorsAndAuthBrokers(t *testing.T) {
 	store.gwTickets["t1"].ExpiresAt = now.Add(time.Minute).UnixMilli()
 	recRedeem := httptest.NewRecorder()
 	rtH.ServeHTTP(recRedeem, httptest.NewRequest(http.MethodPost, "/ws/redeem", strings.NewReader(`{"ticketId":"t1"}`)).WithContext(gwCtx))
-	if recRedeem.Code != http.StatusOK || !strings.Contains(recRedeem.Body.String(), `"expectedAgentId":"coach-alice"`) {
+	if recRedeem.Code != http.StatusOK || !strings.Contains(recRedeem.Body.String(), `"expectedAgentId":"octogee-alice-coach"`) {
 		t.Fatalf("openclaw /ws/redeem failed: %d %s", recRedeem.Code, recRedeem.Body.String())
 	}
 	recReplay := httptest.NewRecorder()
@@ -335,11 +335,11 @@ func TestModelKeyIssuerAndByokAndConnectorsAndAuthBrokers(t *testing.T) {
 	}
 
 	ts := "1700000000000"
-	commitPayload := `{"agentId":"coach-alice","slug":"alice","project":null}`
+	commitPayload := `{"agentId":"octogee-alice-coach","slug":"alice","project":null}`
 	commitSig := ComputeProofSignature("octogee-workspace-commit-v1", "coach-secret-token", ts, WorkspaceCommitProofPath, commitPayload)
 	wcH := NewWorkspaceCommitProofBrokerHandler(AuthBrokersDeps{Store: store, Now: func() time.Time { return now }})
 	wcReqBody, _ := json.Marshal(map[string]any{
-		"target": map[string]any{"agentId": "coach-alice", "slug": "alice", "project": nil},
+		"target": map[string]any{"agentId": "octogee-alice-coach", "slug": "alice", "project": nil},
 		"proof":  map[string]any{"timestamp": ts, "signature": commitSig, "body": commitPayload},
 	})
 	recWC := httptest.NewRecorder()
@@ -348,7 +348,7 @@ func TestModelKeyIssuerAndByokAndConnectorsAndAuthBrokers(t *testing.T) {
 		t.Fatalf("workspace-commit verify-proof failed: %d %s", recWC.Code, recWC.Body.String())
 	}
 
-	oaPayload := `{"agentId":"coach-alice","action":"list"}`
+	oaPayload := `{"agentId":"octogee-alice-coach","action":"list"}`
 	oaSig := ComputeProofSignature("octogee-owner-automation-v1", "coach-secret-token", ts, OwnerAutomationsProofPath, oaPayload)
 	oaH := NewOwnerAutomationAuthorizationBrokerHandler(AuthBrokersDeps{Store: store, Now: func() time.Time { return now }})
 	oaReqBody, _ := json.Marshal(map[string]any{
