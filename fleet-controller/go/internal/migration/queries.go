@@ -72,3 +72,46 @@ const metadataTypesSQL = `SELECT a.attname FROM pg_attribute a JOIN pg_class c O
 const relationsSQL = `SELECT c.oid, c.relname, c.relkind::text, s.seqcache FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_sequence s ON s.seqrelid = c.oid WHERE n.nspname = $1 AND c.relkind IN ('r','p','S','v','m','f') ORDER BY c.relkind = 'S'`
 
 const routineCostsSQL = `SELECT p.oid::regprocedure::text AS signature, p.procost FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = $1 AND p.prokind = 'f' ORDER BY p.oid`
+
+const eraseCandidatesSQL = `SELECT n.nspname, n.oid::text AS oid, r.rolname FROM pg_catalog.pg_namespace n
+    JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner
+    WHERE r.rolname = $1
+      OR (r.rolname ~ '^octogee_shared_[0-9a-f]{24}$' AND NOT r.rolcanlogin)
+      OR ((r.rolname LIKE 'octogee_gateway_%' OR r.rolname LIKE 'octogee_unclaimed_%')
+        AND r.oid IN (SELECT m.member FROM pg_catalog.pg_auth_members m JOIN pg_catalog.pg_roles parent ON parent.oid = m.roleid WHERE parent.rolname = $1))
+    ORDER BY n.nspname`
+
+const eraseDependenciesSQL = `WITH RECURSIVE removed(classid, objid, objsubid) AS (
+      SELECT 'pg_catalog.pg_namespace'::regclass::oid, $1::text::oid, 0
+      UNION
+      SELECT d.classid, d.objid, d.objsubid FROM pg_catalog.pg_depend d JOIN removed r
+        ON d.refclassid = r.classid AND d.refobjid = r.objid AND (r.objsubid = 0 OR d.refobjsubid = r.objsubid)
+    )
+    SELECT i.type, i.identity FROM removed r
+    CROSS JOIN LATERAL pg_catalog.pg_identify_object(r.classid, r.objid, r.objsubid) i
+    LEFT JOIN pg_catalog.pg_namespace owned_namespace ON owned_namespace.oid = CASE
+      WHEN r.classid = 'pg_catalog.pg_trigger'::regclass THEN
+        (SELECT c.relnamespace FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid WHERE t.oid = r.objid)
+      WHEN r.classid = 'pg_catalog.pg_attrdef'::regclass THEN
+        (SELECT c.relnamespace FROM pg_catalog.pg_attrdef a JOIN pg_catalog.pg_class c ON c.oid = a.adrelid WHERE a.oid = r.objid)
+      WHEN r.classid = 'pg_catalog.pg_rewrite'::regclass THEN
+        (SELECT c.relnamespace FROM pg_catalog.pg_rewrite w JOIN pg_catalog.pg_class c ON c.oid = w.ev_class WHERE w.oid = r.objid)
+      WHEN r.classid = 'pg_catalog.pg_constraint'::regclass THEN
+        (SELECT c.connamespace FROM pg_catalog.pg_constraint c WHERE c.oid = r.objid)
+    END
+    WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_shdepend d WHERE d.dbid = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())
+      AND d.classid = r.classid AND d.objid = r.objid AND d.deptype = 'o'
+      AND d.refobjid <> (SELECT nspowner FROM pg_catalog.pg_namespace WHERE oid = $1::text::oid))
+    OR (NOT (r.classid = 'pg_catalog.pg_namespace'::regclass AND r.objid = $1::text::oid)
+      AND (COALESCE(i.schema, owned_namespace.nspname) IS DISTINCT FROM $2)
+      AND NOT (r.classid = 'pg_catalog.pg_class'::regclass AND EXISTS (
+        SELECT 1 FROM pg_catalog.pg_class t JOIN pg_catalog.pg_class b ON b.reltoastrelid = t.oid
+        WHERE b.relnamespace = $1::text::oid AND (t.oid = r.objid OR r.objid IN (
+          SELECT indexrelid FROM pg_catalog.pg_index WHERE indrelid = t.oid)))))
+    LIMIT 1`
+
+const ownerLoginsSQL = `WITH RECURSIVE members(oid) AS (
+      SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1
+      UNION SELECT m.member FROM pg_catalog.pg_auth_members m JOIN members parent ON parent.oid = m.roleid
+      WHERE m.member <> (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user))
+      SELECT r.rolname FROM members m JOIN pg_catalog.pg_roles r ON r.oid = m.oid WHERE r.rolcanlogin ORDER BY r.rolname`

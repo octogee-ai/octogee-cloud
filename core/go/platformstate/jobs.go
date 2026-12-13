@@ -174,6 +174,7 @@ func decodeDeletionJobRow(row map[string]any) UserDeletionJob {
 	}
 	j.CleanupContext, _ = row["cleanup_context"].(map[string]any)
 	if arr, ok := row["postgres_agent_store_targets"].([]any); ok {
+		j.PostgresAgentStoreTargets = make([]map[string]any, 0, len(arr))
 		for _, item := range arr {
 			if m, ok := item.(map[string]any); ok {
 				j.PostgresAgentStoreTargets = append(j.PostgresAgentStoreTargets, m)

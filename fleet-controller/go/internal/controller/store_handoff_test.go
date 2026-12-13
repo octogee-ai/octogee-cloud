@@ -100,4 +100,64 @@ func TestPostgresStoreHandoff(t *testing.T) {
 	move.Source, move.Target = move.Target, move.Source
 	check(move.Transfer(ctx, tx, catalog, func() error { return nil }))
 	ownedBy(move.Target.Owner)
+
+	var frozen []migration.ErasureTarget
+	custody := migration.ErasureCustody{
+		UID: anchor.UID, Slug: slug, Owner: storeRole("builder", scope+":"+anchor.UID),
+		AssertCurrent: func() error { return nil },
+		Bind: func(targets []migration.ErasureTarget) ([]migration.ErasureTarget, error) {
+			if frozen == nil {
+				frozen = targets
+			}
+			return frozen, nil
+		},
+		AssertStopped: func(targets []migration.ErasureTarget) ([]string, error) {
+			if len(targets) != 1 || targets[0].Schema != schema || targets[0].StoreID != anchor.StoreID || targets[0].AgentID != anchor.AgentID || targets[0].Owner != move.Target.Owner {
+				return nil, errors.New("unexpected erasure coverage")
+			}
+			return []string{move.Target.Login}, nil
+		},
+	}
+	for _, tc := range []string{"external-dependency", "changed-oid", "lost-claim", "foreign-agent", "unsafe-function"} {
+		sub, err := tx.Begin(ctx)
+		check(err)
+		claim := custody
+		switch tc {
+		case "external-dependency":
+			sql("CREATE TEMP VIEW uses_fixture AS SELECT * FROM " + schema + ".schema_meta")
+		case "changed-oid":
+			claim.Bind = func(a []migration.ErasureTarget) ([]migration.ErasureTarget, error) {
+				b := a[0]
+				b.OID = "1"
+				return []migration.ErasureTarget{b}, nil
+			}
+		case "lost-claim":
+			calls := 0
+			claim.AssertCurrent = func() error {
+				calls++
+				if calls >= 3 {
+					return errors.New("lost claim")
+				}
+				return nil
+			}
+		case "foreign-agent":
+			sql("UPDATE " + schema + ".schema_meta SET agent_id='octogee-alice-smith-coach'")
+		case "unsafe-function":
+			sql("CREATE FUNCTION " + schema + ".unreviewed() RETURNS int LANGUAGE SQL AS 'SELECT 1'")
+		}
+		err = catalog.EraseBoundSchemas(ctx, sub, claim)
+		if err == nil && tc != "foreign-agent" {
+			t.Fatalf("erasure crossed %s", tc)
+		}
+		check(sub.Rollback(ctx))
+		ownedBy(move.Target.Owner)
+	}
+	for range 2 {
+		check(catalog.EraseBoundSchemas(ctx, tx, custody))
+		var gone bool
+		check(tx.QueryRow(ctx, "SELECT to_regnamespace($1) IS NULL", schema).Scan(&gone))
+		if !gone {
+			t.Fatal("bound schema remains")
+		}
+	}
 }
