@@ -183,3 +183,41 @@ func (g *GiteaGitHost) collaborator(ctx context.Context, method, org, repo, user
 func (c *MattermostChatHost) RenameBot(ctx context.Context, id, name string) error {
 	return c.productRequest(ctx, "PUT", "/bots/"+url.PathEscape(id), map[string]string{"display_name": name}, nil)
 }
+
+func (c *MattermostChatHost) VerifyConversation(ctx context.Context, token, caller, channel string) (string, int, error) {
+	if token == "" || caller == "" || channel == "" {
+		return "", 403, nil
+	}
+	client := *c
+	client.adminToken = token
+	var channelType string
+	for i, path := range []string{"/users/me", "/channels/" + url.PathEscape(channel) + "/members/" + url.PathEscape(caller), "/channels/" + url.PathEscape(channel)} {
+		resp, content, err := client.rawFetch(ctx, "GET", path, nil)
+		if err != nil {
+			return "", 0, err
+		}
+		if resp.StatusCode == 401 || resp.StatusCode == 403 || i == 1 && resp.StatusCode == 404 {
+			return "", 403, nil
+		}
+		if resp.StatusCode == 404 {
+			return "", 404, nil
+		}
+		if resp.StatusCode/100 != 2 {
+			return "", 0, errors.New("conversation lookup failed")
+		}
+		var doc map[string]any
+		if err = json.Unmarshal(content, &doc); err != nil {
+			return "", 0, err
+		}
+		if i == 0 && doc["id"] != caller {
+			return "", 403, nil
+		}
+		if i == 2 {
+			channelType, _ = doc["type"].(string)
+			if doc["id"] != channel || channelType == "" || doc["delete_at"] != float64(0) {
+				return "", 410, nil
+			}
+		}
+	}
+	return channelType, 200, nil
+}

@@ -3,6 +3,7 @@ package internalroutes
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/fleetbroker"
@@ -94,6 +96,7 @@ func TestPostgresProductBroker(t *testing.T) {
 	check("PUT", "/workspaces/alice/projects/app/members/u1", `{"role":"owner","joinedAt":500}`, 200, `"uid":"u1"`)
 	check("GET", "/projects?ownerUid=u1", "", 200, `"projectSlug":"app"`)
 	check("GET", "/workspaces/alice?include=members,projects,agentIdentity", "", 200, `"mattermostUserId":"abcdefghijklmnopqrstuvwxyz"`)
+	t.Run("project-lifecycle", func(t *testing.T) { exerciseProjectLifecycle(t, db) })
 	must(s.PutScheduleTicket(ctx, platformstate.GatewayTicket{TicketID: "schedule-1", UID: "u1", GatewayID: "gw1", Grant: map[string]any{"jobId": "daily"}, ExpiresAt: 9999}))
 	ticket, err := s.GetGatewayTicket(ctx, "schedule-1")
 	must(err)
@@ -121,9 +124,25 @@ func TestPostgresProductBroker(t *testing.T) {
 	if redeemed != 1 || refused != 1 {
 		t.Fatalf("redemptions %d refused %d", redeemed, refused)
 	}
-	attachment := "attachment"
-	must(s.PutControlSession(ctx, platformstate.ControlSession{SessionHash: "session", GatewayID: "gw1", UID: "u1", Grant: map[string]any{}, ExpiresAt: 9999, AttachmentID: &attachment}))
-	check("DELETE", "/control-sessions/by-attachment/attachment", "", 200, `"deleted":1`)
+	session := `{"sessionHash":"session","gatewayId":"gw1","uid":"u1","grant":{},"expiresAt":9999,"attachmentId":"attachment"}`
+	check("POST", "/control-sessions", `{"sessionHash":"session"}`, 400, "invalid_control_session")
+	for range 2 {
+		check("POST", "/control-sessions", session, 201, `"attachmentId":"attachment"`)
+	}
+	current, err := db.Access.GetControlSession(ctx, "session")
+	must(err)
+	if current == nil || current.CreatedAt == nil || current.ExpiresAt != 9999 {
+		t.Fatal("control session timestamps missing")
+	}
+	for range 2 {
+		check("DELETE", "/control-sessions/by-attachment/attachment", "", 204, "")
+	}
+	current, err = db.Access.GetControlSession(ctx, "session")
+	must(err)
+	if current != nil {
+		t.Fatal("attachment session survived revocation")
+	}
+
 }
 
 func exerciseVmReports(t *testing.T, db *platformstate.Store) {
@@ -168,5 +187,93 @@ func exerciseVmReports(t *testing.T, db *platformstate.Store) {
 	changed := call("/vm-runtime", "{}", cursor, 200)
 	if changed.Body.Len() != 0 || changed.Header().Get("X-Octogee-Checkpoint-Cursor") != cursor || ctx.Err() != nil {
 		t.Fatal("checkpoint watch did not receive the update")
+	}
+}
+
+func exerciseProjectLifecycle(t *testing.T, db *platformstate.Store) {
+	ctx := t.Context()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := db.Pool().Exec(ctx, "UPDATE "+db.Schema()+".workspaces SET channel_host_team_id='team1' WHERE slug='alice'")
+	must(err)
+	_, err = db.Pool().Exec(ctx, "INSERT INTO "+db.Schema()+".project_membership_teams(team_id,chat_user_id,manage_team) VALUES('team1','user1',false)")
+	must(err)
+	_, err = db.Pool().Exec(ctx, "INSERT INTO "+db.Schema()+".project_membership_grants(workspace_slug,project_slug,uid,id,chat_user_id,team_id,channel_id,repo,repo_id,git_username,manage_chat,manage_git) VALUES('alice','app','u2','grant','user1','team1','channel1','app','8','ws-bob',true,true)")
+	must(err)
+	pid, bot := "app", "bot1"
+	scope := platformstate.WorkspaceChannelScope{WorkspaceSlug: "alice", ProjectSlug: &pid}
+	must(db.Workspaces.PutChannel(ctx, scope, map[string]any{"channelId": "general", "kind": "general", "mattermostChannelId": "channel1"}))
+	must(db.Secrets.Put(ctx, "u1", platformstate.UserSecret{SecretID: platformstate.ProjectAgentSecretPrefix + pid, PersonalToken: "fixture", MattermostUserID: &bot}))
+	archived, removed, revoked, chatRevoked, gitRevoked := false, false, false, false, false
+	name := "alice-proj-app-general"
+	transport := rtFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/v4/channels/channel1":
+			deleted := 0
+			if archived {
+				deleted = 1
+			}
+			return projectResponse(200, fmt.Sprintf(`{"name":%q,"team_id":"team1","id":"channel1","type":"P","delete_at":%d}`, name, deleted)), nil
+		case "GET /api/v1/repos/alice/app":
+			if removed {
+				return projectResponse(404, ""), nil
+			}
+			return projectResponse(200, `{"name":"app","id":8,"owner":{"login":"alice"},"full_name":"alice/app"}`), nil
+		case "GET /api/v1/repos/alice/app/collaborators/ws-bob/permission":
+			return projectResponse(200, `{"permission":"read"}`), nil
+		case "DELETE /api/v1/repos/alice/app/collaborators/ws-bob":
+			gitRevoked = true
+		case "DELETE /api/v4/channels/channel1/members/user1":
+			chatRevoked = true
+		case "GET /api/v4/users/bot1/tokens":
+			return projectResponse(200, `[{"id":"fixture"}]`), nil
+		case "POST /api/v4/users/tokens/revoke":
+			revoked = true
+		case "DELETE /api/v4/users/bot1", "PATCH /api/v1/repos/alice/app":
+		case "DELETE /api/v4/channels/channel1":
+			archived = true
+		case "POST /api/v4/channels/channel1/restore":
+			archived = false
+		case "PUT /api/v4/channels/channel1/patch":
+			name = "retired"
+		case "DELETE /api/v1/repos/alice/app":
+			removed = true
+		default:
+			t.Errorf("unexpected lifecycle %s %s", r.Method, r.URL)
+			return projectResponse(502, ""), nil
+		}
+		return projectResponse(200, "{}"), nil
+	})
+	_, d := projectFixture(t, transport)
+	d.ChatHost = hosts.NewMattermostChatHost(hosts.ChatHostConfig{BaseURL: "https://chat.test", AdminToken: "fixture", HTTPClient: &http.Client{Transport: transport}})
+	d.Store = &FullPlatformStateAdapter{Store: db}
+	h := NewPlatformStateAPIHandler(d)
+	check := func(method, path string, status int) {
+		t.Helper()
+		r := productCall(h, method, "/workspaces/alice/projects/app"+path, "")
+		if r.Code != status {
+			t.Fatalf("%s %s returned %d %s", method, path, r.Code, r.Body)
+		}
+	}
+	for _, action := range []string{"/archive", "/restore"} {
+		check("POST", action, 200)
+		channel, err := db.Workspaces.GetChannel(ctx, scope, "general")
+		must(err)
+		if channel == nil || (channel.ArchivedAt != nil) != archived || archived != (action == "/archive") {
+			t.Errorf("archive state mismatch: %v", channel)
+		}
+	}
+	check("DELETE", "", 204)
+	check("DELETE", "", 404)
+	channels, err := db.Workspaces.ListChannels(ctx, scope)
+	must(err)
+	members, err := db.Workspaces.ListProjectMembers(ctx, "alice", pid, "")
+	must(err)
+	if !revoked || !removed || !archived || !chatRevoked || !gitRevoked || len(channels) != 0 || len(members) != 0 {
+		t.Fatalf("cleanup incomplete: bot %t repo %t channel %t chat %t git %t", revoked, removed, archived, chatRevoked, gitRevoked)
 	}
 }

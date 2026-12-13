@@ -135,7 +135,7 @@ func (t *issueTarget) board(ctx context.Context) (map[string]any, error) {
 	}
 	issues := []map[string]any{}
 	for _, item := range raw {
-		if row := agentObject(item); row != nil && row["pull_request"] == nil {
+		if row, ok := item.(map[string]any); ok && row["pull_request"] == nil {
 			issues = append(issues, normalizeIssue(row))
 		}
 	}

@@ -1,0 +1,69 @@
+package platformstate
+
+import (
+	"context"
+	"errors"
+)
+
+type ProjectGrant struct {
+	UID, TeamID, ChannelID, ChatUserID, Repo, RepoID, GitUsername string
+	ManageGit, ManageChat, RemoveTeam                             bool
+}
+
+func (r *WorkspacesRepo) RevokeProjectGrants(ctx context.Context, p *WorkspaceProject, revoke func(ProjectGrant) error) error {
+	if !r.session.Transactional() {
+		return errors.New("membership removal requires a transaction")
+	}
+	rows, err := SelectRecords(ctx, r.session, "project.removal.grants", `
+ SELECT g.*,
+ NOT EXISTS (SELECT 1 FROM $schema.project_membership_grants other WHERE other.team_id=g.team_id AND other.chat_user_id=g.chat_user_id AND other.id<>g.id) AS last_grant,
+ EXISTS (SELECT 1 FROM $schema.workspaces w WHERE w.channel_host_team_id=g.team_id AND w.channel_provider='managed' AND w.channel_installation='default' AND (
+   EXISTS (SELECT 1 FROM $schema.workspace_members m WHERE m.workspace_slug=w.slug AND m.uid=g.uid AND (m.canonical_state IS NULL OR m.canonical_state='active')) OR
+   EXISTS (SELECT 1 FROM $schema.workspace_project_members m WHERE m.workspace_slug=w.slug AND m.uid=g.uid AND (m.workspace_slug<>g.workspace_slug OR m.project_slug<>g.project_slug))
+ )) AS independent
+ FROM $schema.project_membership_grants g
+ WHERE g.workspace_slug=$1 AND g.project_slug=$2
+ ORDER BY g.team_id,g.chat_user_id FOR UPDATE OF g`, p.WorkspaceSlug, p.ProjectSlug)
+	if err != nil {
+		return err
+	}
+	grants := make([]ProjectGrant, len(rows))
+	for i, row := range rows {
+		field := func(k string) string { s, _ := row[k].(string); return s }
+		g := ProjectGrant{UID: field("uid"), TeamID: field("team_id"), ChannelID: field("channel_id"), ChatUserID: field("chat_user_id"), Repo: field("repo"), RepoID: field("repo_id"), GitUsername: field("git_username"), ManageChat: row["manage_chat"] == true, ManageGit: row["manage_git"] == true}
+		var managed bool
+		err := r.session.QueryRow(ctx, "project.removal.team", "SELECT manage_team FROM $schema.project_membership_teams WHERE team_id=$1 AND chat_user_id=$2 FOR UPDATE", g.TeamID, g.ChatUserID).Scan(&managed)
+		if err != nil {
+			return err
+		}
+		g.RemoveTeam = managed && row["last_grant"] == true && row["independent"] != true
+		grants[i] = g
+	}
+	for i, g := range grants {
+		row := rows[i]
+		if err := revoke(g); err != nil {
+			return err
+		}
+		if err := r.DeleteProjectMember(ctx, p.WorkspaceSlug, p.ProjectSlug, g.UID); err != nil {
+			return err
+		}
+		key := RecordKey{Aggregate: "project-membership-grant", Key: row["id"].(string)}
+		if _, err := r.session.Exec(ctx, "project.removal.grant", key, "DELETE FROM $schema.project_membership_grants WHERE workspace_slug=$1 AND project_slug=$2 AND uid=$3 AND id=$4", p.WorkspaceSlug, p.ProjectSlug, g.UID, row["id"]); err != nil {
+			return err
+		}
+		if row["last_grant"] == true {
+			if _, err := r.session.Exec(ctx, "project.removal.team", key, "DELETE FROM $schema.project_membership_teams WHERE team_id=$1 AND chat_user_id=$2", g.TeamID, g.ChatUserID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (r *WorkspacesRepo) PatchProjectChannelArchive(ctx context.Context, scope WorkspaceChannelScope, channel WorkspaceChannel, at any) error {
+	return UpdateRecord(ctx, r.session, "workspaces.channels.archive", RecordTarget{Table: workspaceChannelsTable, Key: []any{scope.WorkspaceSlug, storedProjectSlug(scope), channel.ChannelID}}, map[string]any{"archivedAt": at}, RevisionFence(channel.Revision))
+}
+
+func (r *WorkspacesRepo) DeleteProjectRevision(ctx context.Context, p *WorkspaceProject) error {
+	return DeleteRecord(ctx, r.session, "workspaces.projects.remove", RecordTarget{Table: workspaceProjectsTable, Key: []any{p.WorkspaceSlug, p.ProjectSlug}}, RevisionFence(p.Revision))
+}

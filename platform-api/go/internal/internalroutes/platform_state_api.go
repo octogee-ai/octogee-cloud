@@ -217,26 +217,32 @@ func registerPlatformGatewayAndConfigRoutes(mux *http.ServeMux, deps PlatformSta
 		}
 		var cs platformstate.ControlSession
 		raw, _ := json.Marshal(body)
-		if err := json.Unmarshal(raw, &cs); err != nil || cs.SessionHash == "" {
+		if err := json.Unmarshal(raw, &cs); err != nil || strings.TrimSpace(cs.SessionHash) == "" || strings.TrimSpace(cs.UID) == "" || strings.TrimSpace(cs.GatewayID) == "" || body["expiresAt"] == nil || cs.Grant == nil {
 			server.WriteError(w, http.StatusBadRequest, "invalid_control_session")
 			return
+		}
+		if cs.CreatedAt == nil {
+			now := deps.millis()
+			cs.CreatedAt = &now
 		}
 		if err := deps.Store.PutControlSession(r.Context(), cs); err != nil {
 			server.WriteError(w, http.StatusServiceUnavailable, "control_session_put_failed")
 			return
 		}
-		server.WriteJSON(w, http.StatusCreated, map[string]any{"ok": true})
+		server.WriteJSON(w, http.StatusCreated, cs)
 	})
-
 	mux.HandleFunc("DELETE /control-sessions/by-attachment/{attachmentId}", func(w http.ResponseWriter, r *http.Request) {
-		deleted, err := deps.Store.DeleteControlSessionsByAttachment(r.Context(), r.PathValue("attachmentId"))
-		if err != nil {
-			server.WriteError(w, http.StatusServiceUnavailable, "control_session_delete_failed")
+		id := strings.TrimSpace(r.PathValue("attachmentId"))
+		if id == "" {
+			server.WriteError(w, 400, "invalid_control_session")
 			return
 		}
-		server.WriteJSON(w, http.StatusOK, map[string]any{"deleted": deleted})
+		if _, err := deps.Store.DeleteControlSessionsByAttachment(r.Context(), id); err != nil {
+			server.WriteError(w, 503, "control_session_delete_failed")
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	})
-
 	mux.HandleFunc("DELETE /control-sessions/{sessionHash}", func(w http.ResponseWriter, r *http.Request) {
 		if err := deps.Store.DeleteControlSession(r.Context(), r.PathValue("sessionHash")); err != nil {
 			server.WriteError(w, http.StatusServiceUnavailable, "control_session_delete_failed")
@@ -439,14 +445,7 @@ func registerPlatformWorkspaceAndProjectRoutes(mux *http.ServeMux, deps Platform
 		writeProductProject(w, r, deps, r.PathValue("pid"), 200)
 	})
 
-	mux.HandleFunc("DELETE /workspaces/{slug}/projects/{pid}", func(w http.ResponseWriter, r *http.Request) {
-		if err := deps.Store.DeleteWorkspaceProject(r.Context(), r.PathValue("slug"), r.PathValue("pid")); err != nil {
-			server.WriteError(w, http.StatusServiceUnavailable, "project_delete_failed")
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	})
-
+	mux.HandleFunc("DELETE /workspaces/{slug}/projects/{pid}", func(w http.ResponseWriter, r *http.Request) { removeProductProject(w, r, deps) })
 	mux.HandleFunc("GET /projects", func(w http.ResponseWriter, r *http.Request) {
 		ownerUID := strings.TrimSpace(r.URL.Query().Get("ownerUid"))
 		projs, err := deps.Store.ListAllProjectsByOwner(r.Context(), ownerUID)
@@ -481,40 +480,9 @@ func registerPlatformWorkspaceAndProjectRoutes(mux *http.ServeMux, deps Platform
 		w.WriteHeader(http.StatusNoContent)
 	})
 
-	mux.HandleFunc("POST /workspaces/{slug}/projects/{pid}/archive", func(w http.ResponseWriter, r *http.Request) {
-		proj, err := deps.Store.GetWorkspaceProject(r.Context(), r.PathValue("slug"), r.PathValue("pid"))
-		if err != nil || proj == nil {
-			server.WriteError(w, http.StatusNotFound, "not_found")
-			return
-		}
-		nowMs := time.Now().UnixMilli()
-		if deps.Now != nil {
-			nowMs = deps.Now().UnixMilli()
-		}
-		if err := deps.Store.PatchWorkspaceProject(r.Context(), r.PathValue("slug"), r.PathValue("pid"), map[string]any{
-			"archivedAt": nowMs, "archived": true,
-		}, proj.Revision); err != nil {
-			server.WriteError(w, http.StatusConflict, "archive_conflict")
-			return
-		}
-		writeProductProject(w, r, deps, r.PathValue("pid"), 200)
-	})
-
-	mux.HandleFunc("POST /workspaces/{slug}/projects/{pid}/restore", func(w http.ResponseWriter, r *http.Request) {
-		proj, err := deps.Store.GetWorkspaceProject(r.Context(), r.PathValue("slug"), r.PathValue("pid"))
-		if err != nil || proj == nil {
-			server.WriteError(w, http.StatusNotFound, "not_found")
-			return
-		}
-		if err := deps.Store.PatchWorkspaceProject(r.Context(), r.PathValue("slug"), r.PathValue("pid"), map[string]any{
-			"archivedAt": nil, "archived": false,
-		}, proj.Revision); err != nil {
-			server.WriteError(w, http.StatusConflict, "restore_conflict")
-			return
-		}
-		writeProductProject(w, r, deps, r.PathValue("pid"), 200)
-	})
-
+	for _, action := range []string{"archive", "restore"} {
+		mux.HandleFunc("POST /workspaces/{slug}/projects/{pid}/"+action, func(w http.ResponseWriter, r *http.Request) { archiveProductProject(w, r, deps, action == "archive") })
+	}
 	registerProjectFiles(mux, deps)
 	registerProjectReads(mux, deps)
 	registerProjectIssues(mux, deps)
@@ -565,40 +533,7 @@ func registerPlatformHostAndLedgerRoutes(mux *http.ServeMux, deps PlatformStateA
 		})
 	}
 
-	mux.HandleFunc("POST /conversations/authorize", func(w http.ResponseWriter, r *http.Request) {
-		body, err := server.ReadJSONMap(r)
-		if err != nil {
-			server.WriteError(w, http.StatusBadRequest, "invalid_request")
-			return
-		}
-		uid, _ := body["uid"].(string)
-		slug, _ := body["workspaceSlug"].(string)
-		if !isSafeUID(uid) || !validUsernameRe.MatchString(slug) {
-			server.WriteError(w, http.StatusBadRequest, "invalid_conversation_request")
-			return
-		}
-		ws, err := deps.Store.GetWorkspace(r.Context(), slug)
-		if err != nil || ws == nil {
-			server.WriteError(w, http.StatusNotFound, "not_found")
-			return
-		}
-		authorized := ws.OwnerUID == uid
-		if !authorized {
-			members, _ := deps.Store.ListWorkspaceMembers(r.Context(), slug)
-			for _, m := range members {
-				if m.UID == uid {
-					authorized = true
-					break
-				}
-			}
-		}
-		if !authorized {
-			server.WriteError(w, http.StatusForbidden, "forbidden")
-			return
-		}
-		server.WriteJSON(w, http.StatusOK, map[string]any{"authorized": true, "workspaceSlug": slug})
-	})
-
+	mux.HandleFunc("POST /conversations/authorize", func(w http.ResponseWriter, r *http.Request) { authorizeConversation(w, r, deps) })
 	registerProductLedger(mux, deps)
 }
 

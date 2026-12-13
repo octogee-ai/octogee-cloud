@@ -3,7 +3,6 @@
 The Go platform API now registers the product routes in shared/server/platform-api-v1.ts. The route check verifies the HTTP method and path. The remaining checks concern behavior. Keep unverified operations on the existing service until they pass an integration test.
 
 ## Exercised locally
-
 - [x] Boot the combined octogee-api binary and read /health.
 - [x] Decode real Go handler responses with the supervisor provisioner and gateway edge consumers.
 - [x] Exercise assignment roster, snapshot, watch cancellation, checkpoint fencing, VM migration holds, bootstrap identity and project-agent readiness.
@@ -11,32 +10,27 @@ The Go platform API now registers the product routes in shared/server/platform-a
 - [x] Read Gitea and ready GitHub working-copy commits with tree SHA, stream archives for exact refs, reject unavailable copies.
 - [x] Test project provisioning with starter files, identity updates, agent activation, handoff and duplicate delivery recovery.
 - [x] Exercise schedule authorization, owner/instance checks and single-use VM review grants through the producer and consumer handlers.
-
 - [x] Exercise activation requests, parked wakeup, demand during return and monotonic activity updates with generation and status checks.
 - [x] Exercise account appearance, default agent identity synchronization flags, model subscription summaries and role-based actor checks.
-
 - [x] Exercise integration metadata, connectors, disconnect and connect-flow records in disposable PostgreSQL, and contextual and legacy Cloud KMS envelopes against a fake endpoint.
-
 - [x] Exercise connector refresh, refresh races, stale credentials and GitHub summaries with fixture providers. Reject a stale refresh update against PostgreSQL. Verify project ownership, clone identity and public-canvas paths.
-
 - [x] Validate standard OpenClaw boot claims, healthy build SHA, VM image, disk, preemption and boot recovery reports, revision guards, bundle reads and checkpoint cursor delivery. Includes a disposable PostgreSQL 16 test for build SHA, image observations, bundle and cursor.
-
 - [x] Read directories and files, create and replace files, and verify repository permissions against Gitea fixtures. Exercise issue list, detail, create, edit, move to Done, comment and PR exclusion with Gitea and GitHub fixtures.
-
 - [x] Verify queued GitHub export using local Git history and fixture providers, including changed base, stale checkout, reserved file changes and duplicate pull request recovery.
+- [x] Verify archive, restore, project deletion, grant cleanup, channel retirement and agent revocation with fixture providers and disposable PostgreSQL.
+- [x] Verify conversation authorization with a Mattermost fixture and exercise typed control session creation and idempotent attachment revocation.
 
 ## Remaining behavior checks
 
 - [ ] Exercise activation requests against a live fleet controller, including source assignment changes and duplicate demand during a return.
 - [ ] Verify self-deletion dispatch, provider suspension and display fields for the default agent. Current PostgreSQL identity rows persist the external ID and timestamps only.
 - [ ] Exercise BYOT sync and provider refresh in TEST. A clone during a cancelled migration is refused pending deferred cancellation parity.
-- [ ] Verify archive side effects and full deletion cleanup. Validate GitHub export against authorized TEST repositories.
-- [ ] Verify conversation authorization and control session expiration, attachment revocation and idempotency.
+- [ ] Validate project lifecycle and GitHub export against disposable TEST repositories.
+- [ ] Verify control session expiration and end-to-end conversation delivery in TEST.
 - [ ] Check isolated diskless migration preflight, durable restore authorization and prelaunch placement. Shared source recovery Doctor requests fail closed until recovery custody checks are ported.
 - [ ] Exercise callback delivery for a newly provisioned user and observe any missing integration events.
 
 ## TEST release gates
-
 - [x] Exercise accounts, activation leases, agent lookups, project membership, schedule tickets, concurrent one-use ticket redemption and attachment revocation against disposable PostgreSQL 16.
 - [ ] Exercise concurrent project delivery against TEST with a real chat service.
 - [ ] Verify provider writes, retries, cleanup, gateway rollout and rollback with disposable TEST tenants.
