@@ -22,8 +22,25 @@ The Go platform API now registers the product routes in shared/server/platform-a
 - [x] Test BYOT model sync dispatch, waits and asynchronous responses, model policy, isolated VM and Kubernetes routing and signature verification with a fixture gateway.
 - [x] Verify the supervisor Git request payload, standby scopes, checkpoint repositories and provisioning service repository checks. A local Git HTTP test in the supervisor also checks authenticated clone, staged checkout, no overwrite, receipt and checkpoint branch.
 - [x] Verify agent binding and fresh project account activation reports in the supervisor. Apply model policy on mount and signed sync under the supervisor config lease.
-
 - [x] Exercise concurrent self-deletion requests, a single suspension, delayed erasure, lifecycle and assignment changes, audit and connector revocation with PostgreSQL and a fixture provider. Verify deferred migration cancellation.
+- [x] Exercise workspace upload, ZIP extraction, repository import, channel session transitions, Project Home and issue attachments using fixture providers.
+- [x] Check workspace and automation principals, chat history and search, web research grant enforcement and ledger idempotency using disposable PostgreSQL.
+- [x] Reject invalid OIDC identities, test subscription rotation and provider model-token issuance against PostgreSQL, and verify voice ticket replay protection.
+- [x] Build the amd64 runtime image and verify the Go health endpoint, Project Home HTML and JavaScript, unauthenticated admin response, connector adapter and native Obsidian database binding in an isolated container.
+- [x] Verify operator and application-admin access to fleet state, placement automation, release and shared gateway routes against the TypeScript fleet HTTP server. Render both ingress modes and verify fleet paths precede the API fallback.
+- [x] Exercise service callback delivery against local fixtures with the opt-in TEST service, namespace and address checks. Verify disabled delivery when configuration is absent or inconsistent.
+
+## Runtime and deployment boundaries
+
+The platform image starts the Go API directly. Its health probe is `/health`. The image retains Node for the connector registry and Obsidian Headless, plus their dependencies and compiled shared libraries. Project Home ships as static assets. TypeScript API source, package exports and development commands remain for legacy package consumers and side-by-side tests. The image omits the TypeScript API build and distribution.
+
+Fleet owns the operator routes. The API validates the database deployment target for `/api/admin/identity` and serves platform model and connector configuration. Both ingress templates send gateway, placement, user and operation administration to the fleet controller. Existing callers bypassing ingress must address the fleet service for those operations.
+
+The Product ingress owns `/api/projects` and its subpaths. The platform handles Product's internal project operations and the standalone project creation and repository-source endpoints. Standalone deployments still need the legacy public handlers for retry, members, join and leave, agent management, settings and GitHub pull requests. Verify project ownership and limits against Product before rollout. The default cloud policy has no workspace storage cap callback.
+
+Event delivery is off by default. Use `productEventsTestNamespace` and `productEventsTestClusterIP` only with the approved TEST service and the existing webhook URL and signing key. Chat post delivery also requires the existing opt-in. Verify the three supported event types with disposable accounts. A service address change requires updating the private TEST value. Production event delivery and a budget-interruption event have no approved destination.
+
+Model and web ledger writes are wired. The generic usage endpoint returns a service-unavailable response without a product recorder. PostgreSQL default-agent identity persists the external ID and timestamps. Verify UI appearance through the configured profile provider. Legacy SSH-based Git and older builder runtime-state clients still require a compatibility check. Use the HTTP Git broker with the Go supervisor.
 
 ## Remaining behavior checks
 
@@ -32,8 +49,10 @@ The Go platform API now registers the product routes in shared/server/platform-a
 - [ ] Exercise BYOT sync and provider refresh in TEST. Test OAuth profile restoration and isolated runtime provider materialization. A changed checkout source needs reconciliation before the supervisor accepts it.
 - [ ] Validate project lifecycle and GitHub export against disposable TEST repositories.
 - [ ] Verify control session expiration and end-to-end conversation delivery in TEST.
-- [ ] Check isolated diskless migration preflight, durable restore authorization and prelaunch placement. Shared source recovery Doctor requests fail closed until recovery custody checks are ported.
+- [ ] Check isolated diskless migration preflight, durable restore authorization and prelaunch placement. Verify shared-source Doctor recovery with current restart custody and stale claim rejection.
 - [ ] Exercise callback delivery for a newly provisioned user and observe any missing integration events.
+- [ ] Verify a fresh admission from Product to the fleet provisioning watch and workspace projection, including the initial bot credentials, replay after restart and a restored gateway snapshot.
+- [ ] Verify ordinary and durable migration claims, target acknowledgements and anchor receipts with a live supervisor.
 
 ## TEST release gates
 - [x] Exercise accounts, activation leases, agent lookups, project membership, schedule tickets, concurrent one-use ticket redemption and attachment revocation against disposable PostgreSQL 16.
