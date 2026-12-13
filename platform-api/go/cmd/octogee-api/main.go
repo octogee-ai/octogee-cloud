@@ -140,30 +140,36 @@ func main() {
 	}
 	defer pool.Close()
 
-	rootKey := strings.TrimSpace(os.Getenv("SECRET_STORE_ROOT_KEY"))
-	prevRootKey := strings.TrimSpace(os.Getenv("SECRET_STORE_ROOT_KEY_PREVIOUS"))
 	var encryptor secretstore.Encryptor
-	var keyRing *secretstore.KeyRing
-	if rootKey != "" {
-		encryptor, err = secretstore.NewRootKeyEncryptor(rootKey, prevRootKey)
-		if err != nil {
-			logger.Error("Failed to initialize secret encryptor", servicelogger.Fields{"error": err.Error()})
-			os.Exit(1)
-		}
-		keyRing, err = secretstore.NewKeyRing(rootKey, prevRootKey)
-		if err != nil {
-			logger.Error("Failed to initialize secret keyring", servicelogger.Fields{"error": err.Error()})
-			os.Exit(1)
-		}
+	if keyName := firstNonEmptyEnv("OCTOGEE_KMS_KEY_NAME"); keyName != "" {
+		encryptor, err = secretstore.NewCloudKMSEncryptor(keyName)
+	} else if key := firstNonEmptyEnv("ENCRYPTION_ROOT_KEY", "SECRET_STORE_ROOT_KEY"); key != "" {
+		encryptor, err = secretstore.NewRootKeyEncryptor(key, firstNonEmptyEnv("ENCRYPTION_ROOT_KEY_PREVIOUS", "SECRET_STORE_PREVIOUS_ROOT_KEY", "SECRET_STORE_ROOT_KEY_PREVIOUS"))
 	}
-
+	if err != nil {
+		logger.Error("Failed to initialize credential encryptor", servicelogger.Fields{"error": err.Error()})
+		os.Exit(1)
+	}
 	store := platformstate.NewStore(platformstate.StoreOptions{
 		Pool:      pool,
 		Encryptor: encryptor,
 	})
 	var secrets secretstore.SecretStore
-	if keyRing != nil {
-		secrets = secretstore.NewPostgresSecretStore(pool, keyRing)
+	switch firstNonEmptyEnv("SECRET_STORE_BACKEND") {
+	case "secret-manager":
+		secrets = secretstore.NewGCPSecretManagerStore(secretstore.GCPSecretManagerOptions{})
+	case "", "postgres":
+		if key := firstNonEmptyEnv("SECRET_STORE_ROOT_KEY", "ENCRYPTION_ROOT_KEY"); key != "" {
+			keyRing, err := secretstore.NewKeyRing(key, firstNonEmptyEnv("SECRET_STORE_PREVIOUS_ROOT_KEY", "SECRET_STORE_ROOT_KEY_PREVIOUS"))
+			if err != nil {
+				logger.Error("Failed to initialize secret keyring", servicelogger.Fields{"error": err.Error()})
+				os.Exit(1)
+			}
+			secrets = secretstore.NewPostgresSecretStore(pool, keyRing)
+		}
+	default:
+		logger.Error("Invalid SECRET_STORE_BACKEND", nil)
+		os.Exit(1)
 	}
 	ledger := usageledger.NewPostgresUsageLedger(pool)
 
