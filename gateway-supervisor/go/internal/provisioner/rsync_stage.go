@@ -1,0 +1,135 @@
+package provisioner
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
+)
+
+var errRefuseStage = errors.New("unsupported or unsafe staged import")
+
+// A pre-copy must never expose agent databases or announce mount completion.
+// Until full activation is implemented, only install onto an empty shared
+// target. Leave existing user directories and live agent stores untouched.
+func checkedImportRoots(s *rsyncImportSession) ([]string, error) {
+	parents := []string{"git-metadata", "customers"}
+	if s.mode == "keys" {
+		parents = []string{"customer-keys"}
+	} else if s.mode != "pre" {
+		return nil, errRefuseStage
+	}
+	present := map[string]bool{}
+	err := filepath.WalkDir(s.stage, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && !d.Type().IsRegular() {
+			return errRefuseStage
+		}
+		if path == s.stage {
+			return nil
+		}
+		rel, err := filepath.Rel(s.stage, path)
+		if err != nil {
+			return err
+		}
+		parts := strings.Split(rel, string(filepath.Separator))
+		if parts[0] == "agents" && s.mode == "pre" {
+			if len(parts) == 1 && d.IsDir() {
+				return nil
+			}
+			if len(parts) == 2 && d.IsDir() && sysconfig.AgentIDBelongsToConfigOwner(parts[1], s.slug) {
+				return filepath.SkipDir
+			}
+			return errRefuseStage
+		}
+		if !slices.Contains(parents, parts[0]) || len(parts) <= 2 && !d.IsDir() {
+			return errRefuseStage
+		}
+		if len(parts) == 1 {
+			return nil
+		}
+		if parts[1] != s.slug {
+			return errRefuseStage
+		}
+		if len(parts) == 2 {
+			present[parts[0]] = true
+			return nil
+		}
+		if strings.HasPrefix(d.Name(), "openclaw-agent.sqlite") {
+			return errRefuseStage
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !present[parents[len(parents)-1]] {
+		return nil, errRefuseStage
+	}
+	return slices.DeleteFunc(parents, func(p string) bool { return !present[p] }), nil
+}
+
+func (m *MigrationHTTPState) installReceived(ctx context.Context, s *rsyncImportSession) error {
+	parents, err := checkedImportRoots(s)
+	if err != nil {
+		return err
+	}
+	scratch, err := os.MkdirTemp(m.OpenClawDir, ".transfer-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(scratch)
+	var paths []string
+	for _, parent := range parents {
+		root := filepath.Join(m.OpenClawDir, parent)
+		if err := os.Mkdir(root, 0700); err != nil && !os.IsExist(err) {
+			return err
+		}
+		if fi, err := os.Lstat(root); err != nil || !fi.IsDir() {
+			return errRefuseStage
+		}
+		rel := filepath.Join(parent, s.slug)
+		if _, err := os.Lstat(filepath.Join(m.OpenClawDir, rel)); !os.IsNotExist(err) {
+			return errRefuseStage
+		}
+		paths = append(paths, rel)
+		dst := filepath.Join(scratch, rel)
+		if err := os.MkdirAll(dst, 0700); err != nil {
+			return err
+		}
+		// Do not carry a source's proof of readiness over to the target.
+		args := []string{"-a", "--no-owner", "--no-group", "--no-devices", "--no-specials", "--exclude=/.system/.mounted", "--exclude=/.system/.migrating-in", "--exclude=/.mounted", "--exclude=/.migrating-in.json", filepath.Join(s.stage, rel) + "/", dst + "/"}
+		if err := rsyncCommand(ctx, args...).Run(); err != nil {
+			return err
+		}
+	}
+	if s.mode == "pre" {
+		if err := WriteMigratingInPin(filepath.Join(scratch, "customers"), s.slug, time.Now().UnixMilli()); err != nil {
+			return err
+		}
+	}
+	if !m.untouchedTarget(ctx, s.slug) {
+		return errRefuseStage
+	}
+	if s.mode == "keys" && m.Lifecycle.Gitea != nil {
+		m.Lifecycle.Gitea.ClearCachedHTTPToken(s.slug)
+	}
+	for i, rel := range paths {
+		if err := os.Rename(filepath.Join(scratch, rel), filepath.Join(m.OpenClawDir, rel)); err != nil {
+			// Roll back just-published metadata if the workspace could not be installed.
+			for _, prev := range paths[:i] {
+				err = errors.Join(err, os.Rename(filepath.Join(m.OpenClawDir, prev), filepath.Join(scratch, prev)))
+			}
+			return err
+		}
+	}
+	return nil
+}

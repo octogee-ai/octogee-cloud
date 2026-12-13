@@ -33,8 +33,8 @@ const (
 	NeedsFullAttachFingerprint        = "__octogee_needs_full_attach__"
 	pendingCloneFingerprintPrefix     = "__octogee_pending_clone__:"
 	pendingImportFingerprintPrefix    = "__octogee_pending_import__:"
-	MountedMarkerFile                 = ".mounted"
-	MigratingInPinFile                = ".migrating-in.json"
+	MountedMarkerFile                 = ".system/.mounted"
+	MigratingInPinFile                = ".system/.migrating-in"
 	MigratingInPinTTLMs               = 10 * 60 * 1000
 	BrokerProfileRetryInterval        = 20 * time.Second
 	BrokerTokenRefreshSkew            = 5 * time.Minute
@@ -128,11 +128,21 @@ func WriteMountedMarker(customersDir, slug string) error {
 	if !identity.IsValidUsername(slug) {
 		return errors.New("invalid slug")
 	}
-	dir := filepath.Join(customersDir, slug)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	return writeMigrationMarker(customersDir, slug, MountedMarkerFile, time.Now())
+}
+
+func writeMigrationMarker(customersDir, slug, rel string, now time.Time) error {
+	path := filepath.Join(customersDir, slug, rel)
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err
 	}
-	return atomicfile.WriteFileStrictAtomically(filepath.Join(dir, MountedMarkerFile), []byte("1\n"), 0o600)
+	if fi, err := os.Lstat(filepath.Dir(path)); err != nil || !fi.IsDir() {
+		return errors.New("invalid marker directory")
+	}
+	if err := atomicfile.WriteFileStrictAtomically(path, nil, 0600); err != nil {
+		return err
+	}
+	return os.Chtimes(path, now, now)
 }
 
 func ClearMountedMarker(customersDir, slug string) {
@@ -146,29 +156,15 @@ func IsMigratingInPinned(customersDir, slug string, ttlMs int64, nowMs int64) bo
 	if !identity.IsValidUsername(slug) {
 		return false
 	}
-	raw, err := os.ReadFile(filepath.Join(customersDir, slug, MigratingInPinFile))
-	if err != nil {
-		return false
-	}
-	var rec struct {
-		PinnedAt int64 `json:"pinnedAt"`
-	}
-	if json.Unmarshal(raw, &rec) != nil || rec.PinnedAt <= 0 {
-		return false
-	}
-	return nowMs-rec.PinnedAt <= ttlMs
+	stat, err := os.Lstat(filepath.Join(customersDir, slug, MigratingInPinFile))
+	return err == nil && stat.Mode().IsRegular() && nowMs-stat.ModTime().UnixMilli() < ttlMs
 }
 
 func WriteMigratingInPin(customersDir, slug string, nowMs int64) error {
 	if !identity.IsValidUsername(slug) {
 		return errors.New("invalid slug")
 	}
-	dir := filepath.Join(customersDir, slug)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	b, _ := json.Marshal(map[string]int64{"pinnedAt": nowMs})
-	return atomicfile.WriteFileStrictAtomically(filepath.Join(dir, MigratingInPinFile), b, 0o600)
+	return writeMigrationMarker(customersDir, slug, MigratingInPinFile, time.UnixMilli(nowMs))
 }
 
 func clearMigratingInPin(customersDir, slug string) error {

@@ -1160,7 +1160,7 @@ func SourceTransferRsyncArgs(sources []TransferSource, passwordFile, destination
 	return args, nil
 }
 
-func rsyncTLSConnectProgram(certificatePath, host string, port int) string {
+func RsyncTLSConnectProgram(certificatePath, host string, port int) string {
 	addr := host
 	if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
 		addr = "[" + host + "]"
@@ -1426,7 +1426,7 @@ func Prepare(ctx context.Context, phase, scratch, executionID, podUID, root stri
 	}
 	transferBytes, err := json.Marshal(map[string]any{
 		"args":           args,
-		"connectProgram": rsyncTLSConnectProgram(certificatePath, req.TargetHost, req.TargetPort),
+		"connectProgram": RsyncTLSConnectProgram(certificatePath, req.TargetHost, req.TargetPort),
 	})
 	if err != nil {
 		return err
