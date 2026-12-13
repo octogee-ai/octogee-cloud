@@ -14,13 +14,13 @@ import { queryAgentStore, readPostgresAgentAnchor, type PostgresAgentAnchor } fr
 import { createGatewayRpc, type GatewayRpcClient } from "../lib/gateway-rpc.js";
 import { deleteRosterAgents } from "../lib/agent-roster-deletion.js";
 import { createRosterAgents } from "../lib/agent-roster-creation.js";
+import { mattermostAccountReady, type MattermostAccountStatus } from "../lib/mattermost-account-status.js";
 import { setUserChannelsRunning } from "../lib/user-channel-quiesce.js";
 import { exportAgentStoreSnapshots, prepareAgentStoreSnapshots, installPreparedAgentStores } from "../lib/agent-store-snapshot.js";
 
 type Account = { agentId: string; accountId: string; botUserId: string; channelId: string; token: string };
 type MattermostFixture = { baseUrl: string; adminToken: string; adminUserId: string; entries: Account[] };
 type History = { sessionId: string; messages: unknown[] };
-type ChannelAccount = { accountId: string; running?: boolean; connected?: boolean };
 type FixtureClient = {
   start(): void;
   stop(): Promise<void>;
@@ -117,8 +117,8 @@ function accountConfig(entry: Account) {
     requireMention: false, threadSessionScope: "channel", network: { dangerouslyAllowPrivateNetwork: true } };
 }
 
-async function channelAccounts(rpc: GatewayRpcClient): Promise<ChannelAccount[]> {
-  const status = await rpc.channelsStatus() as { channelAccounts?: { mattermost?: ChannelAccount[] } };
+async function channelAccounts(rpc: GatewayRpcClient): Promise<MattermostAccountStatus[]> {
+  const status = await rpc.channelsStatus() as { channelAccounts?: { mattermost?: MattermostAccountStatus[] } };
   const accounts = status.channelAccounts?.mattermost;
   assert(Array.isArray(accounts), "Mattermost runtime status missing");
   return accounts;
@@ -126,7 +126,7 @@ async function channelAccounts(rpc: GatewayRpcClient): Promise<ChannelAccount[]>
 
 async function channelRunning(rpc: GatewayRpcClient, accountId: string) {
   const account = (await channelAccounts(rpc)).find(entry => entry.accountId === accountId);
-  return account?.running === true && account.connected === true;
+  return mattermostAccountReady(account);
 }
 
 function historyWithoutLocationCursor(history: History) {

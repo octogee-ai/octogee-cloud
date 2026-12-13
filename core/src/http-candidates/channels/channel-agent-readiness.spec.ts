@@ -79,6 +79,21 @@ describe("channel Agent readiness", () => {
     const agentId = project ? `octogee-alice-proj-${project}-coach` : scope.agentId;
     expect(channelAgentReady({ ...scope, project, agentId }, ready(project))).toBe(true);
   });
+  it.each([null, "orbit"])("requires authenticated lifecycle when reported for scope %s", project => {
+    const snapshot = ready(project);
+    const agentId = project ? `octogee-alice-proj-${project}-coach` : scope.agentId;
+    const account = snapshot.channels.channelAccounts.mattermost[0];
+    const check = () => channelAgentReady({ ...scope, project, agentId }, snapshot);
+    expect(check()).toBe(true); // Older connectors omit lifecycle.
+    for (const lifecycle of ["starting", "stopped", "unknown", null]) {
+      Object.assign(account, { lifecycle });
+      expect(check()).toBe(false);
+    }
+    Object.assign(account, { lifecycle: "ready" });
+    expect(check()).toBe(true);
+    account.connected = false;
+    expect(check()).toBe(false);
+  });
   it.each(["unapplied", "wrong-channel", "wrong-account", "wrong-agent", "missing-agent", "disconnected", "stopped", "account-fallback", "missing-credential", "expired-credential"])("does not mark a channel ready with %s", (failure) => {
     const snapshot = ready();
     const binding = snapshot.config.config.bindings[0];
