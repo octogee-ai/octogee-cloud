@@ -417,7 +417,7 @@ type GatewayRpcCall = (method: string, params: unknown) => Promise<unknown>;
 const SCHEDULE_TRANSFER_CRON_METHODS = ["cron.list", "cron.add", "cron.remove", "cron.scratch.get", "cron.scratch.set", "cron.update"] as const;
 export type ScheduleTransferCronMethod = (typeof SCHEDULE_TRANSFER_CRON_METHODS)[number];
 
-function configChangedHash(data: unknown): string | null {
+function parseGatewayEventFrame(data: unknown): { event?: unknown; payload?: unknown } | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(
@@ -428,15 +428,16 @@ function configChangedHash(data: unknown): string | null {
   } catch {
     return null;
   }
-  if (
-    !parsed ||
-    typeof parsed !== "object" ||
-    (parsed as { type?: unknown }).type !== "event" ||
-    (parsed as { event?: unknown }).event !== "config.changed"
-  ) {
+  if (!parsed || typeof parsed !== "object" || (parsed as { type?: unknown }).type !== "event") {
     return null;
   }
-  const hash = (parsed as { payload?: { hash?: unknown } }).payload?.hash;
+  return parsed as { event?: unknown; payload?: unknown };
+}
+
+function configChangedHash(data: unknown): string | null {
+  const frame = parseGatewayEventFrame(data);
+  if (frame?.event !== "config.changed") return null;
+  const hash = (frame.payload as { hash?: unknown } | undefined)?.hash;
   return typeof hash === "string" && hash.length > 0 ? hash : null;
 }
 
@@ -736,7 +737,7 @@ async function patchConfigAndWaitForChange(
   }
 }
 
-interface ChannelsStatusConnectionOptions {
+interface PersistentRpcConnectionOptions {
   url: string;
   auth: GatewayRpcAuth;
   connectTimeoutMs: number;
@@ -746,25 +747,48 @@ interface ChannelsStatusConnectionOptions {
   onConnectTrace: (trace: ConnectTrace) => void;
 }
 
-function createChannelsStatusConnection(connection: ChannelsStatusConnectionOptions): {
-  call: () => Promise<unknown>;
+interface SocketHandle {
+  unref?: () => void;
+  ref?: () => void;
+}
+
+interface PersistentSocketState {
+  ws: WebSocket;
+  inFlight: number;
+  cleanupListeners: () => void;
+}
+
+function setSocketRef(ws: WebSocket, active: boolean): void {
+  const socket = (ws as unknown as { _socket?: SocketHandle })._socket;
+  if (active) socket?.ref?.();
+  else socket?.unref?.();
+}
+
+function isGatewayRestartEvent(data: unknown): boolean {
+  const frame = parseGatewayEventFrame(data);
+  return frame?.event === "gateway.restart" || frame?.event === "shutdown";
+}
+
+function createPersistentRpcConnection(connection: PersistentRpcConnectionOptions): {
+  call: (method: string, params: unknown, requestTimeoutMs?: number) => Promise<unknown>;
   connectionGeneration: () => number;
   close: () => Promise<void>;
 } {
-  let ws: WebSocket | null = null;
-  let connecting: Promise<WebSocket> | null = null;
+  let current: PersistentSocketState | null = null;
+  let connecting: Promise<PersistentSocketState> | null = null;
   let generation = 0;
   let connectionGeneration = 0;
 
-  function disconnect(activeWs: WebSocket): void {
-    if (ws === activeWs) ws = null;
+  function disconnect(state: PersistentSocketState): void {
+    if (current === state) current = null;
+    state.cleanupListeners();
     try {
-      activeWs.close();
+      state.ws.close();
     } catch { /* */ }
   }
 
-  async function getConnection(): Promise<WebSocket> {
-    if (ws?.readyState === WebSocket.OPEN) return ws;
+  async function getConnection(): Promise<PersistentSocketState> {
+    if (current && current.ws.readyState === WebSocket.OPEN) return current;
     if (connecting) return await connecting;
 
     const activeGeneration = generation;
@@ -778,18 +802,42 @@ function createChannelsStatusConnection(connection: ChannelsStatusConnectionOpti
         onConnectTrace: connection.onConnectTrace,
       });
       if (generation !== activeGeneration) {
-        disconnect(activeWs);
+        try {
+          activeWs.close();
+        } catch { /* */ }
         throw new OpenclawWireError(
           "connect-failed",
-          "gateway RPC client closed while channels.status was connecting",
+          "gateway RPC client closed while connecting",
         );
       }
-      ws = activeWs;
+      if (typeof activeWs.setMaxListeners === "function") {
+        activeWs.setMaxListeners(0);
+      }
+      const onClose = () => {
+        if (current === state) current = null;
+        state.cleanupListeners();
+      };
+      const onError = () => {
+        disconnect(state);
+      };
+      const onMessage = (data: unknown) => {
+        if (isGatewayRestartEvent(data)) disconnect(state);
+      };
+      const state: PersistentSocketState = {
+        ws: activeWs,
+        inFlight: 0,
+        cleanupListeners() {
+          activeWs.removeListener("close", onClose);
+          activeWs.removeListener("error", onError);
+          activeWs.removeListener("message", onMessage);
+        },
+      };
+      activeWs.once("close", onClose);
+      activeWs.once("error", onError);
+      activeWs.on("message", onMessage);
+      current = state;
       connectionGeneration += 1;
-      activeWs.once("close", () => {
-        if (ws === activeWs) ws = null;
-      });
-      return activeWs;
+      return state;
     })();
     connecting = pending;
     try {
@@ -800,29 +848,43 @@ function createChannelsStatusConnection(connection: ChannelsStatusConnectionOpti
   }
 
   return {
-    async call() {
-      const activeWs = await getConnection();
+    async call(method, params, requestTimeoutMs = connection.callTimeoutMs) {
+      const state = await getConnection();
+      if (state.ws.readyState !== WebSocket.OPEN) {
+        disconnect(state);
+        throw new OpenclawWireError(
+          "connect-failed",
+          `socket closed before ${method} request`,
+        );
+      }
+      state.inFlight += 1;
+      setSocketRef(state.ws, true);
       try {
         return await sendWsRequest({
-          ws: activeWs,
+          ws: state.ws,
           id: randomUUID(),
-          method: "channels.status",
-          params: {},
-          timeoutMs: connection.callTimeoutMs,
+          method,
+          params,
+          timeoutMs: requestTimeoutMs,
         });
       } catch (err) {
         if (!(err instanceof OpenclawWireError) || err.code !== "rpc-error") {
-          disconnect(activeWs);
+          disconnect(state);
         }
         throw err;
+      } finally {
+        state.inFlight -= 1;
+        if (state.inFlight === 0 && current === state) {
+          setSocketRef(state.ws, false);
+        }
       }
     },
     connectionGeneration: () => connectionGeneration,
     async close() {
       generation++;
-      const activeWs = ws;
-      ws = null;
-      if (activeWs) disconnect(activeWs);
+      const activeState = current;
+      current = null;
+      if (activeState) disconnect(activeState);
 
       const pending = connecting;
       connecting = null;
@@ -1074,6 +1136,15 @@ export function createGatewayRpc(opts: GatewayRpcClientOptions = {}): GatewayRpc
     createDefaultConnectTraceHandler(traceVerbose, slowTraceMs, failureSampleMs);
 
   const resolveIdentity = createIdentityResolver(opts.identity);
+  const persistentConnection = createPersistentRpcConnection({
+    url,
+    auth,
+    connectTimeoutMs,
+    callTimeoutMs,
+    identity: resolveIdentity,
+    scopes,
+    onConnectTrace,
+  });
   const withRecoveryRestart = createRecoveryRestart(url, (method, params) => call(method, params));
 
   async function call(
@@ -1081,33 +1152,10 @@ export function createGatewayRpc(opts: GatewayRpcClientOptions = {}): GatewayRpc
     params: unknown,
     requestTimeoutMs = callTimeoutMs,
   ): Promise<unknown> {
-    const ws = await openAndConnect({
-      url,
-      ...auth,
-      connectTimeoutMs,
-      identity: resolveIdentity(),
-      scopes,
-      onConnectTrace,
-    });
-    try {
-      return await withRecoveryRestart(method, () => sendWsRequest({
-        ws,
-        id: randomUUID(),
-        method,
-        params,
-        timeoutMs: requestTimeoutMs,
-      }));
-    } finally {
-      try {
-        ws.close();
-      } catch { /* */ }
-    }
+    return await withRecoveryRestart(method, () =>
+      persistentConnection.call(method, params, requestTimeoutMs),
+    );
   }
-
-  const statusConnection = createChannelsStatusConnection({
-    url, auth, connectTimeoutMs, callTimeoutMs, identity: resolveIdentity,
-    scopes, onConnectTrace,
-  });
 
   return {
     async watchScheduleInventory(onChange, signal) {
@@ -1147,8 +1195,8 @@ export function createGatewayRpc(opts: GatewayRpcClientOptions = {}): GatewayRpc
       ));
     },
 
-    channelsStatus: statusConnection.call,
-    channelsStatusConnectionGeneration: statusConnection.connectionGeneration,
+    channelsStatus: () => persistentConnection.call("channels.status", {}),
+    channelsStatusConnectionGeneration: persistentConnection.connectionGeneration,
 
     channelsStop: (params) => stopChannels(call, params),
     channelsStart: (params) => startChannels(call, params),
@@ -1275,7 +1323,7 @@ export function createGatewayRpc(opts: GatewayRpcClientOptions = {}): GatewayRpc
       }
     },
 
-    close: statusConnection.close,
+    close: persistentConnection.close,
   };
 }
 
