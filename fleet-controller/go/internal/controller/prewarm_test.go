@@ -149,4 +149,48 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	if enqueue("", 200) != "" {
 		t.Fatal("already-current requeued")
 	}
+	check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: source, Release: 1, CreatedAt: 1, CreatedBy: "fixture", Payload: payload, PayloadHash: helm.CanonicalFingerprint(payload)}))
+	check(db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "client", "placementAutomationYieldedAt": now, "sizingProfiles": map[string]any{"retained": map[string]any{"isolation": "isolated", "sizingTier": "s", "computer": map[string]any{"runtime": "gce-vm", "machineType": "e2-standard-4", "provisioningModel": "STANDARD", "bootDisk": map[string]any{"type": "pd-balanced", "sizeGb": 40}}}}}, ""))
+	defer func() {
+		check(db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "fleet-controller", "placementAutomationYieldedAt": nil}, ""))
+	}()
+	lease := map[string]any{"status": "requested", "leaseId": "wake", "generation": 4, "sourceGatewayId": source, "sourceAssignmentEpoch": 2, "entitlementTier": "retained", "sizingTier": "s", "builderSlug": "alice"}
+	check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{Statuses: []string{"parked"}}))
+	check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeMigration": map[string]any{"phase": "complete", "preparedFor": map[string]any{"leaseId": "wake", "generation": 4, "sizingKey": "retained"}}}}, nil))
+	handler = adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: d.now, ReadSizingKey: func(context.Context, string) (string, error) { return "retained", nil }}).Handler()
+	allocate := func(p string, code int) {
+		t.Helper()
+		req := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/isolated-gateway/allocate", strings.NewReader(`{"leaseId":"wake","generation":4,"sourceGatewayId":"shared-warm","sourceAssignmentEpoch":2,"sizingKey":"retained","sizingTier":"s"`+p+"}"))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Internal-Service-Key", "fixture")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != code || code == 200 && (!strings.Contains(rec.Body.String(), `"outcome":"resumed"`) || !strings.Contains(rec.Body.String(), `"gatewayId":"gw-alice"`)) {
+			t.Fatal(rec.Code, rec.Body.String())
+		}
+	}
+	allocate(`,"parkedGateway":{"gatewayId":"gw-alice","generation":2}`, 409)
+	allocate("", 200)
+	allocate(`,"parkedGateway":{"gatewayId":"gw-alice","generation":3}`, 200)
+	root, err := db.Gateways.GetRoot(ctx, id)
+	check(err)
+	status, err := db.FleetRegistry.Get(ctx, id)
+	check(err)
+	guest.disks.Home = map[string]any{"id": "34", "source": home["source"]}
+	if err := d.observeVM(ctx, *root, status); err == nil || len(guest.events) != 3 {
+		t.Fatal("changed home disk resumed")
+	}
+	guest.disks.Home = home
+	guest.disks.BootDiskID = "56"
+	if err := d.observeVM(ctx, *root, status); err == nil || len(guest.events) != 3 {
+		t.Fatal("resumed with a replaced boot disk")
+	}
+	guest.disks.BootDiskID = "55"
+	check(d.observeVM(ctx, *root, status))
+	bundle, _, err := db.Gateways.GetVMRuntime(ctx, id)
+	check(err)
+	identity := nestedMap(bundle, "builderIdentity")
+	if strings.Join(guest.events, ",") != "resume,publish,suspend,resume" || identity["leaseId"] != "wake" || number(identity["generation"]) != 4 {
+		t.Fatal("wrong retained generation", identity, guest.events)
+	}
 }

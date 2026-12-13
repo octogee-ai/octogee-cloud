@@ -126,6 +126,15 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 	if err != nil {
 		return err
 	}
+	if root.DesiredStatus == "running" && root.Allocation != nil && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && rt.Release == root.DesiredRelease && rt.VM["status"] == "SUSPENDED" {
+		owner, err := d.store.Users.Get(ctx, value(root.OwnerUID))
+		if err != nil {
+			return err
+		}
+		if owner != nil && owner.ActivationLease["status"] == "provisioning" && owner.ActivationLease["targetGatewayId"] == root.GatewayID {
+			return d.wakeRetained(ctx, root, rt, vm, owner)
+		}
+	}
 	action := "observe"
 	if root.DesiredStatus == "running" && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && rt.Release == root.DesiredRelease && rt.VM["stopReason"] == "idle" && number(rt.VMInstance["replicas"]) == 0 && (vm.Status == "SUSPENDED" || vm.Status == "TERMINATED") {
 		bridge, err := d.bridgeIP(ctx)
