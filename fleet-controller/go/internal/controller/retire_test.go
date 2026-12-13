@@ -54,6 +54,7 @@ func (r *retiringGateway) Request(_ context.Context, req kube.HTTPRequest) (*kub
 }
 
 func testRetirement(t *testing.T, db *platformstate.Store) {
+	t.Run("store-erasure", func(t *testing.T) { testStoreErasure(t, db) })
 	ctx := t.Context()
 	check := func(err error) {
 		t.Helper()
