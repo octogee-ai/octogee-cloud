@@ -32,6 +32,7 @@ export function createChannelAgentReadinessRouter(deps = {
       const ready = await deps.read({
         workspaceId: scope.workspaceId, project: scope.project,
         channelId, agentId: scope.agentId, peerKind: scope.peerKind,
+        ...(scope.vmStartedAt === undefined ? {} : { vmStartedAt: scope.vmStartedAt }),
       });
       res.set("cache-control", "no-store").json({ channelId, agentMmUserId: scope.agentMmUserId, ready });
     } catch (error) {
