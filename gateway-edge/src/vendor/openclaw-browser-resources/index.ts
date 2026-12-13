@@ -611,7 +611,6 @@ function ne(e, n) {
     sendId: l === "user" ? t ?? b : null,
     runId: b,
     isImported: k,
-    // Imported IDs belong to their provider and CLI session, never the native ID namespace.
     externalSource: k && f && y && h ? JSON.stringify([f, y, h]) : null
   };
 }
@@ -913,7 +912,6 @@ function F(e, n) {
   return n.map((a) => [a, e]);
 }
 var nd = new Map([
-  // A launched subagent is a worker, not one more operation of the launcher.
   ...F("subagents", ["sessions_spawn"]),
   ...F("commands", ["exec", "bash", "shell", "run_command", "run_terminal_cmd"]),
   ...F("reads", ["read", "read_file", "readfile", "notebookread", "notebook_read"]),
@@ -1244,7 +1242,6 @@ var Gn = {
   },
   devices: {
     readOnly: {},
-    // The trigger and load failure stay eager; dialog copy follows its lazy renderer.
     pairing: {
       button: "Connect a device",
       adminRequired: "You need admin access to create setup codes.",
@@ -1253,7 +1250,6 @@ var Gn = {
     },
     binding: {},
     inventory: {},
-    // Lazy: en-devices.ts registers this subtree when the Devices page renders chips.
     capabilities: {},
     execApprovals: {}
   },
@@ -1412,9 +1408,6 @@ var Gn = {
     defaultValue: "Default: {value}",
     sections: {}
   },
-  // Historical namespace from the pre-restructure "quick settings" page; its
-  // keys now serve Models, Privacy & Security, Appearance, and Profile.
-  // Renaming would force retranslation of every key, so the name stays.
   quickSettings: {
     appearance: {
       lobsterVisits: "Lobster visits"
@@ -1826,8 +1819,6 @@ var Gn = {
     modelAccounts: {}
   },
   skillWorkshop: {},
-  // Chat swarm summaries render before the lazy Activity catalog loads.
-  // Keep their shared label in startup English; Activity replaces the full namespace on entry.
   activity: {
     status: {
       done: "Done"
@@ -1924,7 +1915,6 @@ var Gn = {
     sessionOperationCompletedPreviousConnection: "The session operation completed on the previous connection. Check the current session list before continuing.",
     sessionOperationCompletedPreviousConnectionWithRefreshError: "Couldn\u2019t refresh sessions. The operation completed on the previous connection. Try again. {error}",
     scopeUpgrade: {},
-    // Settings → Gateway copy lives in the lazy en-settings catalog; the anchor keeps its merge target.
     access: {},
     switchGateway: {},
     help: {
@@ -1937,7 +1927,6 @@ var Gn = {
       copyCommandAria: "Copy command: {command}"
     }
   },
-  // The Notifications loader renders before its diagnostics catalog loads.
   attention: {
     issues: "Notifications"
   },
@@ -1948,7 +1937,6 @@ var Gn = {
     placeholder: "Search or start a task\u2026",
     modeLabel: "Command palette mode",
     modes: { search: "Search", compose: "Compose" },
-    // Footer key hint: "Tab compose" switches to the other mode.
     modeSwitch: { search: "search", compose: "compose" },
     searchPlaceholder: "Search\u2026",
     composePlaceholder: "Ask me anything, or hand me something to do",
@@ -1964,7 +1952,6 @@ var Gn = {
     },
     loading: {},
     metrics: {},
-    // Settings search uses these headings before the Usage route loads.
     heatmap: {
       title: "Token activity",
       subtitle: "Daily token intensity in this range, up to one year."
@@ -1988,7 +1975,6 @@ var Gn = {
       title: "Usage overview"
     },
     sessions: {},
-    // Sidebar collapse stays eager; Usage registers the remaining detail copy.
     details: {
       noUsageData: {},
       duration: {},
@@ -2024,7 +2010,6 @@ var Gn = {
       loadedIntervalMessages: {}
     }
   },
-  // Login copy lives in the lazy en-login catalog; the anchor keeps its merge target.
   login: {},
   chat: {
     sessionAutomation: {},
@@ -2443,7 +2428,6 @@ Do the update it asks for on this machine, confirm the installed version, and te
     }
   },
   languages: {},
-  // Navigation and in-chat secret requests render before the Secrets page loads.
   secretsStore: {
     allowedHosts: "Allowed hosts",
     allowedHostsPlaceholder: "api.example.com",
@@ -2988,10 +2972,7 @@ function on(e) {
       continue;
     }
     let A = k.find((_) => _.id === j.id) ?? k.find(
-      (_) => (
-        // Same-name fallback belongs to legacy blocks missing an explicit identity.
-        (!E || !_.callId) && _.name === D && _.outputText === void 0 && !u.has(_)
-      )
+      (_) => (!E || !_.callId) && _.name === D && _.outputText === void 0 && !u.has(_)
     ), v = f ? ce({}, n) : void 0, un = v && v !== "browser" ? v : A?.name ?? v ?? D, q = s(c, un);
     if (A) {
       u.add(A), A.callId ??= E, A.runId ??= C, A.parentToolCallId ??= S, I || (A.completed = !0), Object.assign(A, q, {

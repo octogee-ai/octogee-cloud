@@ -9,13 +9,18 @@ import (
 	"os/exec"
 	"sync"
 	"time"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
 )
 
 type subscriptionInput struct {
-	Action  string `json:"action"`
-	AgentID string `json:"agentId,omitempty"`
-	FlowID  string `json:"flowId,omitempty"`
-	Code    string `json:"code,omitempty"`
+	AgentIDs     []string                             `json:"agentIds,omitempty"`
+	Credentials  []fleetbroker.SubscriptionCredential `json:"credentials"`
+	Disconnected []string                             `json:"disconnected"`
+	Action       string                               `json:"action"`
+	AgentID      string                               `json:"agentId,omitempty"`
+	FlowID       string                               `json:"flowId,omitempty"`
+	Code         string                               `json:"code,omitempty"`
 }
 type subscriptionCall func(context.Context, string, subscriptionInput) (json.RawMessage, error)
 

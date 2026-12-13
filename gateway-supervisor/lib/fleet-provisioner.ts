@@ -82,6 +82,7 @@ import type { DesiredUser } from "./snapshot-fingerprint.js";
 import { loadAppliedFingerprints, saveAppliedFingerprints } from "./applied-fingerprint-store.js";
 import { createDeviceAuthManager } from "./byosub-device-auth.js";
 import { realDeviceAuthDeps } from "./byosub-device-auth-io.js";
+import { mountProfileSync } from "./byosub-profile-http.js";
 import { mountByosubDeviceAuth } from "./byosub-device-auth-http.js";
 import { createClaudeSsoManager } from "./claude-sso-auth.js";
 import { realClaudeSsoDeps } from "./claude-sso-auth-io.js";
@@ -390,6 +391,7 @@ export function registerByosubDeviceAuth(
   const googlePlanManager = createGooglePlanManager(
     realGooglePlanDeps({ openclawDir, internalServiceKey, log: opts.log }),
   );
+  mountProfileSync(app, internalServiceKey);
   mountByosubDeviceAuth(app, { manager, internalServiceKey, log: opts.log });
   mountClaudeSsoAuth(app, {
     manager: claudeSsoManager,

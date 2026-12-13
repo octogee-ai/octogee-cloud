@@ -1458,3 +1458,12 @@ func RunWithIO(ctx context.Context, args []string, lookup func(string) string, o
 func Run(args []string) int {
 	return RunWithIO(context.Background(), args, os.Getenv, StageOptions{}, os.Stderr)
 }
+
+// CanExportActivationManifest checks the full export without revealing any account secrets.
+func CanExportActivationManifest(root, slug string) bool {
+	if root == "" {
+		return false
+	}
+	_, err := exportActivationManifestWithSecret(filepath.Join(root, "openclaw.json"), root, slug)
+	return err == nil
+}

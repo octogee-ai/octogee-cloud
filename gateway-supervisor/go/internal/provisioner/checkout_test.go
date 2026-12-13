@@ -58,7 +58,10 @@ func TestBrokeredCheckout(t *testing.T) {
 		return ""
 	}
 	ctx := context.Background()
-	dir := t.TempDir()
+	dir, canonicalErr := filepath.EvalSymlinks(t.TempDir())
+	if canonicalErr != nil {
+		t.Fatal(canonicalErr)
+	}
 	l := &LifecycleService{OpenClawDir: dir, CustomersDir: filepath.Join(dir, "customers"), LookupEnv: lookup, Gitea: giteabroker.NewClient(giteabroker.ClientOptions{LookupEnv: lookup})}
 	l.Gitea.SeedHTTPToken("alice", &giteabroker.HTTPToken{AuthorizationHeader: "Basic fixture", RemoteBaseURL: srv.URL, ExpiresAt: float64(time.Now().Add(time.Hour).UnixMilli())})
 	workspace := filepath.Join(l.CustomersDir, "alice")
@@ -100,6 +103,42 @@ func TestBrokeredCheckout(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(workspace, "projects", ".octogee-state", "app.json")); err != nil {
 		t.Fatal(err)
+	}
+	l.GatewayID, l.Runtime = "gw-fixture", NewRuntimeTracker()
+	fenced := true
+	snap.UID, snap.GatewayID, snap.RepoURL, snap.RuntimeMutationFenced = "uid", l.GatewayID, srv.URL, &fenced
+	snap.RestoreAuthority = &RestoreAuthority{UID: snap.UID, GatewayID: l.GatewayID, Slug: "alice", MigrationID: "migration", FreshRuntimeStores: true, Phase: "dispatched"}
+	sha := git(fixture, "rev-parse", "HEAD")
+	commits := map[string]string{"workspace": sha, snap.Projects[0].GiteaRepoName: sha}
+	check := func() error { return nil }
+	if err := l.restoreCommittedWorkspace(ctx, snap, commits, check); err != nil {
+		t.Fatal(err)
+	}
+	commits["pending"] = sha
+	if err := l.restoreCommittedWorkspace(ctx, snap, commits, check); err == nil {
+		t.Fatal("accepted pending project")
+	}
+	delete(commits, "pending")
+	if err := l.restoreCommittedWorkspace(ctx, snap, commits, func() error { return context.Canceled }); err == nil {
+		t.Fatal("accepted stale authority")
+	}
+	l.Runtime.MarkMounted("alice")
+	if err := l.restoreCommittedWorkspace(ctx, snap, commits, check); err != nil {
+		t.Fatal(err)
+	}
+	commits["workspace"] = strings.Repeat("0", 40)
+	if err := l.restoreCommittedWorkspace(ctx, snap, commits, check); err == nil {
+		t.Fatal("accepted different HEAD")
+	}
+	commits["workspace"] = sha
+	if err := os.WriteFile(filepath.Join(workspace, "content"), []byte("new work"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.restoreCommittedWorkspace(ctx, snap, commits, check); err == nil {
+		t.Fatal("accepted dirty workspace")
+	}
+	if data, err := os.ReadFile(filepath.Join(workspace, "content")); err != nil || string(data) != "new work" {
+		t.Fatal("restore changed uncommitted work")
 	}
 	snap.Projects[0].GiteaRepoName = "other"
 	if err := l.ensureWorkspaceRepo(ctx, snap); err == nil {
