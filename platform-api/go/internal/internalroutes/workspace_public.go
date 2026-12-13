@@ -28,7 +28,13 @@ func NewPublicWorkspaceHandler(d PlatformStateAPIDeps, blobs fleetbroker.BlobSto
 	bind := func(route string, handle func(*workspaceTarget, http.ResponseWriter, *http.Request, fileObject)) {
 		mux.HandleFunc(route, func(w http.ResponseWriter, r *http.Request) {
 			var b fileObject
-			if (r.Method == "POST" || r.Method == "PATCH") && !strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+			if r.URL.Path == "/upload-blob" {
+				var ok bool
+				b, ok = multipartWorkspace(w, r)
+				if !ok {
+					return
+				}
+			} else if (r.Method == "POST" || r.Method == "PATCH") && !strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
 				var err error
 				b, err = server.ReadJSONMap(r)
 				if err != nil {
@@ -47,6 +53,9 @@ func NewPublicWorkspaceHandler(d PlatformStateAPIDeps, blobs fleetbroker.BlobSto
 	}
 	for _, route := range []string{"GET /issues", "POST /issues", "GET /issues/{number}", "PATCH /issues/{number}", "POST /issues/{number}/comments", "PATCH /issues/{number}/move"} {
 		bind(route, (*workspaceTarget).issueRequest)
+	}
+	for _, route := range []string{"POST /upload-blob", "POST /delete-blob", "POST /extract-zip"} {
+		bind(route, (*workspaceTarget).blobRequest)
 	}
 	return mux
 }
@@ -138,6 +147,10 @@ func resolveWorkspaceTarget(w http.ResponseWriter, r *http.Request, d PlatformSt
 		login = hosts.GiteaUsername(*user.Slug)
 		repo = nativeProjectRepo(p)
 		if p.RepoSource["provider"] == "github" {
+			if write && !issues && r.URL.Path != "/save" {
+				server.WriteJSON(w, 409, fileObject{"error": "Not available for GitHub-backed projects", "code": "GITHUB_READ_ONLY"})
+				return nil
+			}
 			if copy, ok := projectReadRepo(p); ok && !issues {
 				if p.OwnerUID != actor.UID {
 					server.WriteError(w, 403, "Private project checkpoint is only available to its owner")

@@ -96,6 +96,8 @@ func (t *workspaceTarget) readAssets(ctx context.Context, ref string) (workspace
 		if ref != "" {
 			return workspaceManifest{}, "", nil
 		}
+		entries, _, err := t.readBlobManifest(ctx)
+		return entries, "", err
 	}
 	return t.readBlobManifest(ctx)
 }

@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -47,10 +48,12 @@ type BlobSignedURL struct {
 }
 
 type BlobMetadata struct {
-	Size       string `json:"size"`
-	Generation string `json:"generation,omitempty"`
-	MD5Hash    string `json:"md5Hash,omitempty"`
-	Storage    string `json:"storage,omitempty"`
+	ContentType string `json:"contentType,omitempty"`
+	TimeCreated string `json:"timeCreated,omitempty"`
+	Size        string `json:"size"`
+	Generation  string `json:"generation,omitempty"`
+	MD5Hash     string `json:"md5Hash,omitempty"`
+	Storage     string `json:"storage,omitempty"`
 }
 
 type BlobObject struct {
@@ -530,15 +533,17 @@ func (g *GCSBlobStore) Metadata(ctx context.Context, key string) (*BlobMetadata,
 		return nil, fmt.Errorf("gcs metadata status %d", resp.StatusCode)
 	}
 	var doc struct {
-		Size       string `json:"size"`
-		Generation string `json:"generation"`
-		MD5Hash    string `json:"md5Hash"`
+		ContentType string `json:"contentType"`
+		TimeCreated string `json:"timeCreated"`
+		Size        string `json:"size"`
+		Generation  string `json:"generation"`
+		MD5Hash     string `json:"md5Hash"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return nil, err
 	}
 	return &BlobMetadata{
-		Size:       doc.Size,
+		ContentType: doc.ContentType, TimeCreated: doc.TimeCreated, Size: doc.Size,
 		Generation: doc.Generation,
 		MD5Hash:    doc.MD5Hash,
 		Storage:    "gcs",
@@ -1044,20 +1049,75 @@ func (s *S3BlobStore) Metadata(ctx context.Context, key string) (*BlobMetadata, 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("s3 head status %d", resp.StatusCode)
 	}
+	created := ""
+	if when, err := http.ParseTime(resp.Header.Get("Last-Modified")); err == nil {
+		created = when.UTC().Format(time.RFC3339Nano)
+	}
 	return &BlobMetadata{
-		Size:       resp.Header.Get("Content-Length"),
+		ContentType: resp.Header.Get("Content-Type"), TimeCreated: created, Size: resp.Header.Get("Content-Length"),
 		Generation: resp.Header.Get("x-amz-version-id"),
 		Storage:    "s3",
 	}, nil
 }
 
-func (s *S3BlobStore) ListPrefix(ctx context.Context, _ string) ([]string, error) {
-	return nil, nil
+func (s *S3BlobStore) ListPrefix(ctx context.Context, prefix string) ([]string, error) {
+	if prefix == "" || strings.HasPrefix(prefix, "/") || strings.Contains(prefix, "../") {
+		return nil, errors.New("invalid object prefix")
+	}
+	bucket := s.bucketFor(prefix)
+	result := []string{}
+	query := url.Values{"list-type": {"2"}, "prefix": {prefix}}
+	seen := map[string]bool{}
+	for {
+		target := s.endpoint + "/" + bucket + "?" + strings.ReplaceAll(query.Encode(), "+", "%20")
+		req, err := http.NewRequestWithContext(ctx, "GET", target, nil)
+		if err != nil {
+			return nil, err
+		}
+		s.signRequestHeaders(req, nil)
+		resp, err := s.httpClient.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		var page struct {
+			Contents  []struct{ Key string } `xml:"Contents"`
+			Truncated bool                   `xml:"IsTruncated"`
+			Next      string                 `xml:"NextContinuationToken"`
+		}
+		err = xml.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&page)
+		resp.Body.Close()
+		if resp.StatusCode != 200 || err != nil {
+			return nil, fmt.Errorf("s3 list failed, status %d", resp.StatusCode)
+		}
+		for _, item := range page.Contents {
+			if !strings.HasPrefix(item.Key, prefix) || s.bucketFor(item.Key) != bucket {
+				return nil, errors.New("s3 listing outside requested prefix")
+			}
+			result = append(result, item.Key)
+		}
+		if !page.Truncated {
+			return result, nil
+		}
+		if page.Next == "" || seen[page.Next] {
+			return nil, errors.New("s3 invalid page token")
+		}
+		seen[page.Next] = true
+		query.Set("continuation-token", page.Next)
+	}
 }
 
-func (s *S3BlobStore) DeletePrefix(_ context.Context, prefix string) error {
+func (s *S3BlobStore) DeletePrefix(ctx context.Context, prefix string) error {
 	if prefix == "" || !strings.HasSuffix(prefix, "/") {
 		return errors.New("object deletion requires a directory prefix")
+	}
+	names, err := s.ListPrefix(ctx, prefix)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		if err := s.Delete(ctx, name, ""); err != nil {
+			return err
+		}
 	}
 	return nil
 }
