@@ -289,12 +289,6 @@ func (s *Supervisor) setChild(next SpawnedOpenClaw) {
 	s.child = next
 }
 
-func (s *Supervisor) isStopping() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.stopping || s.shutdownCtx.Err() != nil
-}
-
 func (s *Supervisor) recordChildPID(pid int) error {
 	if pid <= 0 {
 		return nil
@@ -552,8 +546,8 @@ func (s *Supervisor) preparePermittedOpenClawChild(before GateState, prepare boo
 }
 
 func (s *Supervisor) startPermittedOpenClawChild(before GateState, prepare bool) (GateState, error) {
-	retriedPreHealthExit := false
-	for {
+	for attempt := 0; ; attempt++ {
+		retryable := attempt == 0
 		afterPrep, err := s.preparePermittedOpenClawChild(before, prepare)
 		if err != nil {
 			return GateState{}, err
@@ -580,9 +574,7 @@ func (s *Supervisor) startPermittedOpenClawChild(before GateState, prepare bool)
 		}
 		s.opts.Log("[surge-openclaw] OpenClaw spawned pid=" + pidLabel)
 
-		var stateMu sync.Mutex
 		healthy := false
-		exitedBeforeHealth := false
 		exitCleanupDone := make(chan struct{})
 
 		go func() {
@@ -599,6 +591,7 @@ func (s *Supervisor) startPermittedOpenClawChild(before GateState, prepare bool)
 
 			s.mu.Lock()
 			isOwned := s.child == spawned
+			unexpected := !s.stopping && s.shutdownCtx.Err() == nil && (healthy || !retryable)
 			if isOwned {
 				s.child = nil
 			}
@@ -611,15 +604,7 @@ func (s *Supervisor) startPermittedOpenClawChild(before GateState, prepare bool)
 			_ = s.forgetChildPID()
 			close(exitCleanupDone)
 
-			if !s.isStopping() {
-				stateMu.Lock()
-				isHealthy := healthy
-				if !isHealthy && !retriedPreHealthExit {
-					exitedBeforeHealth = true
-					stateMu.Unlock()
-					return
-				}
-				stateMu.Unlock()
+			if unexpected {
 				s.opts.Log("[surge-openclaw] OpenClaw exited outside a supervised stop")
 				if s.opts.OnUnexpectedChildExit != nil {
 					s.opts.OnUnexpectedChildExit()
@@ -636,41 +621,27 @@ func (s *Supervisor) startPermittedOpenClawChild(before GateState, prepare bool)
 		}
 
 		healthErr := s.waitForHealth(spawned)
+		s.mu.Lock()
+		if healthErr == nil && s.child != spawned {
+			healthErr = errors.New("OpenClaw exited before becoming healthy")
+		}
+		healthy = healthErr == nil
+		s.mu.Unlock()
 		if healthErr != nil {
-			if !retriedPreHealthExit && s.shutdownCtx.Err() == nil {
-				s.opts.Log(fmt.Sprintf("[surge-openclaw] OpenClaw did not become healthy; restarting once: %s", healthErr.Error()))
-				_ = s.stopChild(false)
-				stateMu.Lock()
-				ebh := exitedBeforeHealth
-				stateMu.Unlock()
-				if ebh {
-					<-exitCleanupDone
-				}
-				retriedPreHealthExit = true
-				continue
+			if !retryable || s.shutdownCtx.Err() != nil {
+				return GateState{}, healthErr
 			}
-			return GateState{}, healthErr
-		}
-
-		if s.getChild() != spawned {
-			stateMu.Lock()
-			ebh := exitedBeforeHealth
-			stateMu.Unlock()
-			if ebh && !retriedPreHealthExit && s.shutdownCtx.Err() == nil {
-				<-exitCleanupDone
-				retriedPreHealthExit = true
-				continue
+			s.opts.Log(fmt.Sprintf("[surge-openclaw] OpenClaw did not become healthy; restarting once: %s", healthErr.Error()))
+			if err := s.stopChild(false); err != nil {
+				return GateState{}, err
 			}
-			return GateState{}, errors.New("OpenClaw exited before becoming healthy")
+			<-exitCleanupDone
+			continue
 		}
-
 		s.opts.Log(fmt.Sprintf("[surge-openclaw] OpenClaw healthy after %dms", time.Since(spawnedAt).Milliseconds()))
 		if err := s.shutdownCtx.Err(); err != nil {
 			return GateState{}, err
 		}
-		stateMu.Lock()
-		healthy = true
-		stateMu.Unlock()
 		if err := s.opts.BootWatcher.Healthy(s.shutdownCtx); err != nil {
 			return GateState{}, err
 		}

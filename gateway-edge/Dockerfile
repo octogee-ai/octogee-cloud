@@ -2,7 +2,11 @@ FROM golang:1.27.4-alpine@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
 WORKDIR /src
-COPY gateway-supervisor/go/ ./gateway-supervisor/go/
+COPY gateway-supervisor/go/go.mod gateway-supervisor/go/go.sum ./gateway-supervisor/go/
+COPY gateway-edge/go/go.mod ./gateway-edge/go/
+RUN cd gateway-edge/go && go mod download
+COPY gateway-supervisor/go/modelconfig/ ./gateway-supervisor/go/modelconfig/
+COPY gateway-supervisor/go/internal/ ./gateway-supervisor/go/internal/
 COPY gateway-edge/go/ ./gateway-edge/go/
 RUN cd gateway-edge/go \
     && CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -trimpath -ldflags="-s -w" -o /out/octogee-gateway-edge ./cmd/gateway-edge
