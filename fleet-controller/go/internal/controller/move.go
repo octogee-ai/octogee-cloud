@@ -236,7 +236,12 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 		return nil
 	}
 	if op.Status == "pending" {
-		if err := check(ctx, initial); err != nil {
+		// An audited rollback retry must never fall through to an ordinary live handoff.
+		retry := op.Input["sharedRebuildRetryOf"] != nil || op.Input["sharedRebuildRetryAuditId"] != nil
+		if err := check(ctx, initial); err != nil || retry {
+			if err == nil {
+				return errSharedSelection
+			}
 			if !automaticSharedPolicy(initial) || (!errors.Is(err, migration.ErrRuntimeDifferent) && !errors.Is(err, migration.ErrRuntimeBudget)) {
 				return err
 			}

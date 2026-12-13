@@ -10,6 +10,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
@@ -90,5 +91,95 @@ func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platfor
 	check(e)
 	if current.Status != "failed" || current.RolledBack == nil || !*current.RolledBack || current.SourceRuntimeRecovery["sharedSourceRollback"] != "complete" || current.RestoreAttempt != nil || len(current.AttemptHistory) != 1 || a.State != "serving" || u.Fences.Migration != nil || strings.Join(calls, ",") != "scheduler,resume" {
 		t.Fatal("rollback incomplete")
+	}
+
+	srv := adminapi.NewServer(adminapi.ServerDeps{Store: db, Now: d.now, InternalServiceKey: "fixture"})
+	defer srv.Shutdown(ctx)
+	retry := func(query string, status int) string {
+		t.Helper()
+		r := httptest.NewRequest("POST", "/api/admin/operations/"+id+"/retry-shared-rebuild"+query, strings.NewReader(`{"reason":"verified original source restored"}`))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-Internal-Service-Key", "fixture")
+		r.Header.Set("Idempotency-Key", "retry-shared-back")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, r)
+		if rec.Code != status {
+			t.Fatalf("retry got %d wanted %d: %s", rec.Code, status, rec.Body.String())
+		}
+		var reply map[string]any
+		check(json.Unmarshal(rec.Body.Bytes(), &reply))
+		return textField(reply, "retryOperationId")
+	}
+	check(db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "client", "placementAutomationYieldedAt": now}, ""))
+	defer func() {
+		check(db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "fleet-controller", "placementAutomationYieldedAt": nil}, ""))
+	}()
+	heartbeat := func(id string, mounted ...string) {
+		check(db.FleetRegistry.RecordHeartbeat(ctx, id, map[string]any{"status": "ready", "lastHeartbeatAt": now, "mountedCustomers": mounted}))
+	}
+	heartbeat(from, slug)
+	heartbeat(to, slug)
+	retry("", 409)
+	heartbeat(to, "neighbor")
+	retry("?dryRun=true", 200)
+	active, e := db.Journal.ListOperationsForUID(ctx, uid, "", []string{"pending", "running"})
+	check(e)
+	if len(active) != 0 {
+		t.Fatal("dry run changed operations")
+	}
+	child := retry("", 202)
+	if child == "" || retry("", 202) != child {
+		t.Fatal("retry did not replay")
+	}
+	op, e := db.Journal.GetOperation(ctx, child)
+	check(e)
+	if op == nil || op.Status != "pending" || op.Input["sharedRebuildRetryOf"] != id {
+		t.Fatal("missing child")
+	}
+	for _, bad := range []string{"exclusion", "cutover", "missing rollback", "duplicate ingress", "wrong epoch"} {
+		broken := current
+		broken.SourceRuntimeRecovery = maps.Clone(current.SourceRuntimeRecovery)
+		broken.Input = maps.Clone(current.Input)
+		switch bad {
+		case "exclusion":
+			broken.SourceRuntimeRecovery["sharedSourceExclusionStarted"] = map[string]any{}
+		case "cutover":
+			broken.CutoverCommittedAt = &now
+		case "missing rollback":
+			broken.RolledBack = nil
+		case "wrong epoch":
+			broken.Input["expectedSourceEpoch"] = 2
+		case "duplicate ingress":
+			entry, _ := current.AttemptHistory[0].(map[string]any)
+			last := maps.Clone(entry)
+			steps, _ := last["steps"].([]any)
+			last["steps"] = append(steps[:len(steps):len(steps)], steps[len(steps)-1])
+			broken.AttemptHistory = []any{last}
+		}
+		ok, e := adminapi.IsSharedRetryParent(ctx, db, *op, broken)
+		check(e)
+		if ok {
+			t.Fatalf("accepted invalid parent: %s", bad)
+		}
+	}
+	ok, e := adminapi.IsSharedRetryParent(ctx, db, *op, current)
+	check(e)
+	if !ok {
+		t.Fatal("retry audit not bound to compensated operation")
+	}
+	initial, e := migration.ReadMove(ctx, db, *op)
+	check(e)
+	if !automaticSharedPolicy(initial) {
+		t.Fatal("retry not recognized")
+	}
+	check(adminapi.VerifySharedRetry(ctx, db, *op, now))
+	heartbeat(to, slug)
+	if adminapi.VerifySharedRetry(ctx, db, *op, now) == nil {
+		t.Fatal("retry allowed on occupied destination")
+	}
+	heartbeat(to, "neighbor")
+	op.Input["sharedRebuildRetryAuditId"] = "wrong"
+	if adminapi.VerifySharedRetry(ctx, db, *op, now) == nil {
+		t.Fatal("accepted wrong audit")
 	}
 }

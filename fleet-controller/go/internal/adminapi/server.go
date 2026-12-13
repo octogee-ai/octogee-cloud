@@ -216,7 +216,7 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("GET /operations/lookup", handleLookupOperations(&deps))
 	adminMux.HandleFunc("GET /operations/{id}", handleGetOperation(&deps))
 	adminMux.HandleFunc("POST /operations/{id}/resume-parked", handleResumeParkedOperation(&deps))
-	adminMux.HandleFunc("POST /operations/{id}/retry-shared-rebuild", handleOperationAction(&deps, "retry-shared-rebuild", false))
+	adminMux.HandleFunc("POST /operations/{id}/retry-shared-rebuild", handleRetrySharedRebuild(&deps))
 	adminMux.HandleFunc("GET /operations/{id}/rollback-durable-rebuild", handleRollbackRebuild(&deps))
 	adminMux.HandleFunc("POST /operations/{id}/rollback-durable-rebuild", handleRollbackRebuild(&deps))
 	adminMux.HandleFunc("POST /operations/{id}/retarget-shared-rebuild", handleRetargetSharedRebuild(&deps))

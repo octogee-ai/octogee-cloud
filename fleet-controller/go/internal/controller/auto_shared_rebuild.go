@@ -18,39 +18,9 @@ func (r *rebuildRun) automaticGuest(ctx context.Context, tx *platformstate.Store
 	if source {
 		id, pod, name, pin = r.from, r.sourcePodUID, textField(i, "sourcePodName"), nestedMap(i, "sourceRelease")
 	}
-	root, err := tx.Gateways.GetRoot(ctx, id)
+	root, rt, release, err := adminapi.ReadSharedWriter(ctx, tx, id, pod, name, pin, source, r.d.now().UnixMilli())
 	if err != nil {
 		return err
-	}
-	if root == nil || root.GatewayClass != "shared" || root.OwnerUID != nil || root.BuilderSlug != nil || root.Allocation != nil || root.RetirementClaim != nil || root.RuntimeRestartFence != nil || root.DesiredStatus != "running" && !(source && root.DesiredStatus == "draining") || root.LiveRelease == nil || int64(*root.LiveRelease) != number(pin["release"]) || !source && root.DesiredRelease != *root.LiveRelease {
-		return errRebuildOwner
-	}
-	rt, err := tx.FleetRegistry.Get(ctx, id)
-	if err != nil {
-		return err
-	}
-	if rt == nil || value(rt.Runtime) != "cluster" || rt.Release != *root.LiveRelease || rt.OpenClawHealthyBuild != pin["openclawSourceSha"] || name == "" || pod == "" {
-		return errRebuildOwner
-	}
-	if writer := root.EphemeralWriter; writer != nil && (writer["exclusion"] != nil || writer["podUid"] != pod || writer["podName"] != name) {
-		return errRebuildOwner
-	}
-	k := rt.Kubernetes
-	pods, _ := k["pods"].([]any)
-	now, seen := r.d.now().UnixMilli(), number(k["observedAt"])
-	if len(pods) != 1 || k["status"] != "ready" || number(k["totalPods"]) != 1 || number(k["readyPods"]) != 1 || seen > now || now-seen > 180000 {
-		return errRebuildOwner
-	}
-	current, _ := pods[0].(map[string]any)
-	if current["uid"] != pod || current["name"] != name {
-		return errRebuildOwner
-	}
-	release, err := tx.Gateways.GetRelease(ctx, id, rt.Release)
-	if err != nil {
-		return err
-	}
-	if release == nil || release.PayloadHash != pin["payloadHash"] || release.PayloadHash != helm.CanonicalFingerprint(release.Payload) || release.Payload["openclawSourceSha"] != pin["openclawSourceSha"] {
-		return errRebuildOwner
 	}
 	if source {
 		r.src, r.sr = root, rt

@@ -24,10 +24,18 @@ type sharedReleaseProof struct {
 
 func automaticSharedPolicy(s migration.MoveState) bool {
 	op := s.Operation
-	if op.Status != "pending" || op.Kind != "migrate-user" || value(op.Origin) != "automatic" || value(op.CreatedBy) != "glm-controller-placement-policy" || op.Input["source"] != "continuous-placement-policy" || op.Input["durableRecovery"] != nil || op.Input["durableRebuild"] != nil || op.Input["sharedRebuildRetryOf"] != nil || len(op.Progress) != 0 || op.CompletedAt != nil {
+	if op.Status != "pending" || op.Kind != "migrate-user" || value(op.Origin) != "automatic" || value(op.CreatedBy) != "glm-controller-placement-policy" || op.Input["source"] != "continuous-placement-policy" || op.Input["durableRecovery"] != nil || op.Input["durableRebuild"] != nil || len(op.Progress) != 0 || op.CompletedAt != nil {
 		return false
 	}
-	return s.Source.GatewayClass == "shared" && s.Target.GatewayClass == "shared" && s.Assignment.State == "serving" && op.ID == adminapi.SharedDrainMove(s.Assignment, s.Target.GatewayID, 0).ID && s.User.OpenClaw.ManagedBy != "operator" && s.User.Fences.Migration == nil
+	expected := adminapi.SharedDrainMove(s.Assignment, s.Target.GatewayID, 0).ID
+	if op.Input["sharedRebuildRetryOf"] != nil || op.Input["sharedRebuildRetryAuditId"] != nil {
+		parent := textField(op.Input, "sharedRebuildRetryOf")
+		if parent == "" || textField(op.Input, "sharedRebuildRetryAuditId") == "" {
+			return false
+		}
+		expected = adminapi.SharedRetryID(parent)
+	}
+	return s.Source.GatewayClass == "shared" && s.Target.GatewayClass == "shared" && s.Assignment.State == "serving" && op.ID == expected && s.User.OpenClaw.ManagedBy != "operator" && s.User.Fences.Migration == nil
 }
 
 func sharedWriterProof(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, pod surge.SurgePod, now int64) (sharedReleaseProof, error) {
@@ -75,6 +83,11 @@ func sharedPlanProof(ctx context.Context, tx *platformstate.Store, s migration.M
 	}
 	if !automaticSharedPolicy(current) || src.UID == dst.UID || !reflect.DeepEqual(current.Request, s.Request) || current.Assignment.Revision != s.Assignment.Revision || current.Source.Revision != s.Source.Revision || current.Target.Revision != s.Target.Revision {
 		return pair, errSharedSelection
+	}
+	if current.Operation.Input["sharedRebuildRetryOf"] != nil {
+		if e := adminapi.VerifySharedRetry(ctx, tx, current.Operation, now); e != nil {
+			return pair, e
+		}
 	}
 	ok, err := adminapi.ConfirmedSchedulerRetirement(ctx, tx, current.User)
 	if err != nil {
