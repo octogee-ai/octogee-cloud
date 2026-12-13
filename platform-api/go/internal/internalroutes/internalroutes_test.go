@@ -371,3 +371,5 @@ func (m *mockPlatformStore) FindChannelByMattermostID(_ context.Context, id stri
 func (m *mockPlatformStore) GetAgentIdentity(_ context.Context, uid string) (map[string]any, error) {
 	return map[string]any{"uid": uid, "mattermostUserId": "agent1"}, nil
 }
+
+func (m *mockPlatformStore) AddAgents(context.Context, string, []string) error { return nil }

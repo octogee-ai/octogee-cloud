@@ -416,6 +416,9 @@ func main() {
 		CreateLimiter:   middleware.NewRateLimiter(30, time.Minute, nil, logger),
 		Logger:          logger,
 	}
+	platformDeps := internalroutes.PlatformStateAPIDeps{Store: fullPlatformAdapter, ChatHost: chatHost, GitHost: gitHost, Secrets: secrets, Intents: projectsDeps.DeliveryIntents}
+	projectsDeps.ProvisionAgent = platformDeps.ProvisionProjectAgent
+	platformDeps.ProjectCreator = projects.NewProductProjectHandler(projectsDeps)
 	projectsHandler := projects.NewProjectsHandler(projectsDeps)
 	githubWorkspaceHandler := projects.NewGithubWorkspaceRoutesHandler(projectsDeps)
 	projectHomeUIHandler := projects.NewProjectHomeUIHandler(projects.ProjectHomeUIDeps{
@@ -555,6 +558,7 @@ func main() {
 		readRuntimePolicies = productModelAccess.ReadRuntimePolicies
 	}
 	routesMux.Handle("/internal/fleet/", stripMount("/internal/fleet", fleetbroker.NewHandler(fleetbroker.FleetDeps{
+		OnProjectReady:      platformDeps.DeliverProjectAgent,
 		ReadRuntimePolicies: readRuntimePolicies,
 		ProvisioningService: fleetbroker.NewProvisioningService(os.Getenv("PROVISIONING_SERVICE_URL"), os.Getenv("PROVISIONING_SERVICE_TOKEN_PATH"), os.Getenv("API_PUBLIC_URL")),
 		Store:               fleetStore,
@@ -571,12 +575,7 @@ func main() {
 		Store:   fleetStore,
 	})))
 
-	routesMux.Handle("/internal/platform/", stripMount("/internal/platform", internalroutes.NewPlatformStateAPIHandler(internalroutes.PlatformStateAPIDeps{
-		Store:    fullPlatformAdapter,
-		ChatHost: chatHost,
-		GitHost:  gitHost,
-		Secrets:  secrets,
-	})))
+	routesMux.Handle("/internal/platform/", stripMount("/internal/platform", internalroutes.NewPlatformStateAPIHandler(platformDeps)))
 
 	routesMux.Handle("/internal/computer/", stripMount("/internal/computer", internalroutes.NewGatewayVmContextHandler(internalroutes.GatewayVmContextDeps{
 		Store: &vmContextStoreAdapter{store: store},

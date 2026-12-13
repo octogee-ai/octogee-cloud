@@ -339,3 +339,35 @@ func TestGithubRoutesAndProjectHomeUI(t *testing.T) {
 		t.Fatalf("project-home login failed: %d %s", loginRec.Code, loginRec.Body.String())
 	}
 }
+
+func TestProductProvisioning(t *testing.T) {
+	s := newFakeProjectsStore()
+	slug, team := "alice", "t1"
+	s.users["u1"] = &platformstate.PlatformUserRecord{UID: "u1", Slug: &slug}
+	s.workspaces[slug] = &platformstate.WorkspaceRecord{Slug: slug, OwnerUID: "u1", MattermostTeamID: &team}
+	provisioned := ""
+	h := NewProductProjectHandler(ProjectsDeps{Store: s, ProvisionAgent: func(_ context.Context, uid, ws, pid string) error {
+		provisioned = uid + "/" + ws + "/" + pid
+		return nil
+	}})
+	for _, tc := range []struct {
+		slug, body string
+		code       int
+	}{
+		{"other", `{"name":"app","slug":"app","actorUid":"u1"}`, 403},
+		{"alice", `{"name":"app","slug":"app","actorUid":"u1","starterFiles":[{"path":"../bad","content":"unsafe"}]}`, 400},
+		{"alice", `{"name":"app","projectSlug":"app","actorUid":"u1","source":"agent","starterFiles":[{"path":"index.html","content":"starter"}]}`, 200},
+		{"alice", `{"name":"app","slug":"app","actorUid":"u1"}`, 409},
+	} {
+		req := httptest.NewRequest("POST", "/", strings.NewReader(tc.body))
+		req.SetPathValue("slug", tc.slug)
+		out := httptest.NewRecorder()
+		h.ServeHTTP(out, req)
+		if out.Code != tc.code {
+			t.Fatalf("expected %d, got %d: %s", tc.code, out.Code, out.Body)
+		}
+	}
+	if provisioned != "u1/alice/app" || len(s.giteaWrites) == 0 || s.giteaWrites[0] != "index.html" {
+		t.Fatalf("project not provisioned with supplied starter: %q %v", provisioned, s.giteaWrites)
+	}
+}

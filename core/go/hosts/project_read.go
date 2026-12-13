@@ -76,3 +76,23 @@ func (g *GiteaGitHost) OpenArchive(ctx context.Context, repo GitRepoRef, ref, fo
 	}
 	return resp, nil
 }
+
+func (g *GiteaGitHost) RepositoryID(ctx context.Context, repo GitRepoRef) (int64, error) {
+	path, err := repo.endpoint()
+	if err != nil {
+		return 0, err
+	}
+	resp, err := g.send(ctx, "GET", path, nil, nil)
+	if err != nil {
+		return 0, err
+	}
+	if !isStatusOK(resp.status) {
+		return 0, giteaFail("repo-id", resp)
+	}
+	row, _ := resp.json.(map[string]any)
+	id, _ := row["id"].(float64)
+	if id <= 0 || float64(int64(id)) != id {
+		return 0, errors.New("invalid Gitea repository ID")
+	}
+	return int64(id), nil
+}

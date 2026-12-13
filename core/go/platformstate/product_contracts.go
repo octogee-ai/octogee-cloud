@@ -57,3 +57,7 @@ func (r *WorkspacesRepo) GetAgentIdentity(ctx context.Context, uid string) (map[
 	row := rows[0]
 	return map[string]any{"uid": uid, "mattermostUserId": row["channel_host_user_id"], "createdAt": row["created_at"], "updatedAt": row["updated_at"]}, nil
 }
+
+func (r *WorkspacesRepo) ReserveProject(ctx context.Context, project map[string]any) error {
+	return InsertRecord(ctx, r.session, "workspaces.projects.reserve", workspaceProjectsTable, project, false)
+}

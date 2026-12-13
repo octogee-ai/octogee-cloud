@@ -99,7 +99,8 @@ func TestRuntimeResetAckRequiresMatchingAssignment(t *testing.T) {
 func TestProjectAgentReadiness(t *testing.T) {
 	s, b := snapshotFixture()
 	store := &provisioningStore{mockFleetStore: s}
-	deps := FleetDeps{Store: store}
+	ready := ""
+	deps := FleetDeps{Store: store, OnProjectReady: func(_ context.Context, uid, slug, pid string) error { ready = uid + "/" + slug + "/" + pid; return nil }}
 	id, ch := "app1", "ch"
 	pr := &s.projects["alice"][0]
 	pr.OwnerUID = "u1"
@@ -107,11 +108,14 @@ func TestProjectAgentReadiness(t *testing.T) {
 	s.secrets = map[string]platformstate.UserSecret{"u1:" + platformstate.ProjectAgentSecretPrefix + id: {Kind: "project-agent-mattermost", PersonalToken: "fixture"}}
 	body := fmt.Sprintf(`{"uid":"u1","projects":[{"projectId":"app1","activationId":"id","tokenHash":"%x","channelIds":["ch"]}]}`, sha256.Sum256([]byte("fixture")))
 	postFleet(t, deps, b, "/project-agent-readiness", body, 409)
-	if store.patch != nil {
+	if store.patch != nil || ready != "" {
 		t.Fatal("stale activation applied")
 	}
 	store.channels = []platformstate.WorkspaceChannel{{Scope: platformstate.WorkspaceChannelScope{ProjectSlug: &id}, MattermostChannelID: &ch}}
 	postFleet(t, deps, b, "/project-agent-readiness", body, 204)
+	if ready != "u1/alice/app1" {
+		t.Fatal("readiness delivery callback missing")
+	}
 	if a := asObject(store.patch["agent"]); a["status"] != "ready" || a["identity"] != "keep" {
 		t.Fatal(a)
 	}

@@ -81,6 +81,7 @@ type RuntimePolicy struct {
 }
 
 type FleetDeps struct {
+	OnProjectReady      func(context.Context, string, string, string) error
 	watches             *assignmentWatches
 	ReadRuntimePolicies func(context.Context, []string) (map[string]RuntimePolicy, error)
 	ProvisioningService *ProvisioningService

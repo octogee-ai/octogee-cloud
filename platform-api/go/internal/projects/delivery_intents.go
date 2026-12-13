@@ -28,6 +28,7 @@ type ProjectHandoff struct {
 }
 
 type DeliveryIntentsStore interface {
+	SetRecoveryCursor(context.Context, DeliveryIntent, string) error
 	OpenIntent(ctx context.Context, workspaceSlug, projectSlug, kind string, startedAt int64) (*DeliveryIntent, error)
 	MarkPostAttempted(ctx context.Context, workspaceSlug, projectSlug, kind string) error
 	ReadIntent(ctx context.Context, workspaceSlug, projectSlug, kind string) (*DeliveryIntent, error)
@@ -51,7 +52,7 @@ func (s *PostgresDeliveryIntentsStore) OpenIntent(ctx context.Context, workspace
 	err := s.pool.QueryRow(ctx, `
 		INSERT INTO platform.project_agent_delivery_intents (workspace_slug, project_slug, kind, started_at, post_attempted)
 		VALUES ($1, $2, $3, $4, false)
-		ON CONFLICT (workspace_slug, project_slug, kind) DO UPDATE SET started_at = EXCLUDED.started_at
+		ON CONFLICT (workspace_slug, project_slug, kind) DO UPDATE SET started_at = platform.project_agent_delivery_intents.started_at
 		RETURNING workspace_slug, project_slug, kind, started_at, post_attempted, recovery_before
 	`, workspaceSlug, projectSlug, kind, startedAt).Scan(
 		&out.WorkspaceSlug, &out.ProjectSlug, &out.Kind, &out.StartedAt, &out.PostAttempted, &out.RecoveryBefore,
@@ -67,7 +68,7 @@ func (s *PostgresDeliveryIntentsStore) MarkPostAttempted(ctx context.Context, wo
 		return errors.New("delivery intents pool unavailable")
 	}
 	_, err := s.pool.Exec(ctx, `
-		UPDATE platform.project_agent_delivery_intents SET post_attempted = true
+		UPDATE platform.project_agent_delivery_intents SET post_attempted = true,recovery_before = NULL
 		WHERE workspace_slug = $1 AND project_slug = $2 AND kind = $3
 	`, workspaceSlug, projectSlug, kind)
 	return err
@@ -151,6 +152,9 @@ func (m *MemoryDeliveryIntentsStore) OpenIntent(_ context.Context, ws, proj, kin
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	k := ws + ":" + proj + ":" + kind
+	if existing, ok := m.intents[k]; ok {
+		return &existing, nil
+	}
 	cur := DeliveryIntent{WorkspaceSlug: ws, ProjectSlug: proj, Kind: kind, StartedAt: startedAt}
 	m.intents[k] = cur
 	return &cur, nil
@@ -162,6 +166,7 @@ func (m *MemoryDeliveryIntentsStore) MarkPostAttempted(_ context.Context, ws, pr
 	k := ws + ":" + proj + ":" + kind
 	if cur, ok := m.intents[k]; ok {
 		cur.PostAttempted = true
+		cur.RecoveryBefore = nil
 		m.intents[k] = cur
 	}
 	return nil
@@ -194,4 +199,19 @@ func (m *MemoryDeliveryIntentsStore) ReadHandoff(_ context.Context, ws, proj str
 	}
 	cp := h
 	return &cp, nil
+}
+
+func (s *PostgresDeliveryIntentsStore) SetRecoveryCursor(ctx context.Context, target DeliveryIntent, before string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE platform.project_agent_delivery_intents SET recovery_before=$5 WHERE workspace_slug=$1 AND project_slug=$2 AND kind=$3 AND started_at=$4`, target.WorkspaceSlug, target.ProjectSlug, target.Kind, target.StartedAt, before)
+	return err
+}
+func (m *MemoryDeliveryIntentsStore) SetRecoveryCursor(_ context.Context, target DeliveryIntent, before string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := target.WorkspaceSlug + ":" + target.ProjectSlug + ":" + target.Kind
+	if current, ok := m.intents[key]; ok && current.StartedAt == target.StartedAt {
+		current.RecoveryBefore = &before
+		m.intents[key] = current
+	}
+	return nil
 }

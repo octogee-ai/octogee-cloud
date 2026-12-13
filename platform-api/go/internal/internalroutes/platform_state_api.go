@@ -1036,5 +1036,6 @@ func newPlatformRoutes(deps PlatformStateAPIDeps) *http.ServeMux {
 	registerPlatformWorkspaceAndProjectRoutes(mux, deps)
 	registerPlatformHostAndLedgerRoutes(mux, deps)
 	registerProductQueries(mux, deps)
+	registerProductLifecycle(mux, deps)
 	return mux
 }

@@ -91,7 +91,7 @@ func (p *PlatformStateProjectsStore) GetWorkspaceProject(ctx context.Context, ws
 }
 
 func (p *PlatformStateProjectsStore) PutWorkspaceProject(ctx context.Context, project map[string]any) error {
-	return p.Store.Workspaces.PutProject(ctx, project)
+	return p.Store.Workspaces.ReserveProject(ctx, project)
 }
 
 func (p *PlatformStateProjectsStore) PatchWorkspaceProject(ctx context.Context, wsSlug, projSlug string, patch map[string]any, revision string) error {
@@ -172,10 +172,16 @@ func (p *PlatformStateProjectsStore) EnsureProjectRepo(ctx context.Context, wsSl
 		return 0, false, errors.New("Gitea host unavailable")
 	}
 	role := hosts.GitRepoRole{Kind: hosts.RepoRoleProject, ProjectSlug: projSlug}
-	exists, _ := p.GitHost.RepoExists(ctx, hosts.GitRepoRef{
+	exists, err := p.GitHost.RepoExists(ctx, hosts.GitRepoRef{
 		Owner: hosts.WorkspaceGiteaOrg(wsSlug),
 		Repo:  hosts.RepoNameForRole(role),
 	})
+	if err != nil {
+		return 0, false, err
+	}
+	if exists {
+		return 0, false, errors.New("project repository already exists")
+	}
 	if err := p.GitHost.EnsureRepo(ctx, wsSlug, role); err != nil {
 		return 0, false, err
 	}
@@ -190,7 +196,8 @@ func (p *PlatformStateProjectsStore) EnsureProjectRepo(ctx context.Context, wsSl
 			return 0, !exists, err
 		}
 	}
-	return 1, !exists, nil
+	id, err := p.GitHost.RepositoryID(ctx, hosts.GitRepoRef{Owner: org, Repo: repo})
+	return id, !exists, err
 }
 
 func (p *PlatformStateProjectsStore) DeleteProjectRepo(ctx context.Context, wsSlug, projSlug string) error {
@@ -279,6 +286,7 @@ type AdmissionDecision struct {
 type AdmissionFunc func(ctx context.Context, req AdmissionRequest) (AdmissionDecision, error)
 
 type ProjectsDeps struct {
+	ProvisionAgent  func(context.Context, string, string, string) error
 	Store           ProjectsStore
 	Github          *GithubClient
 	Blobs           fleetbroker.BlobStore
@@ -383,248 +391,7 @@ func NewProjectsHandler(deps ProjectsDeps) http.Handler {
 		server.WriteJSON(w, http.StatusOK, map[string]any{"available": existing == nil})
 	})))
 
-	createHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		user, ok := middleware.AuthUserFromContext(r.Context())
-		if !ok || user.UID == "" {
-			server.WriteError(w, http.StatusUnauthorized, "unauthorized")
-			return
-		}
-		body, err := server.ReadJSONMap(r)
-		if err != nil {
-			server.WriteError(w, http.StatusBadRequest, "invalid_request")
-			return
-		}
-		name, _ := body["name"].(string)
-		name = strings.TrimSpace(name)
-		slug, _ := body["slug"].(string)
-		tagline, _ := body["tagline"].(string)
-		tagline = strings.TrimSpace(tagline)
-		category, _ := body["category"].(string)
-		if category == "" {
-			category = "other"
-		}
-		projectType, _ := body["projectType"].(string)
-		visibility, _ := body["visibility"].(string)
-		if visibility == "" {
-			visibility = "private"
-		}
-		if name == "" {
-			server.WriteError(w, http.StatusBadRequest, "Project name is required")
-			return
-		}
-		if slug == "" {
-			server.WriteError(w, http.StatusBadRequest, "Project slug is required")
-			return
-		}
-		if reason := ValidateProjectSlug(slug); reason != "" {
-			server.WriteError(w, http.StatusBadRequest, reason)
-			return
-		}
-		if agentNameRaw, hasAgent := body["agentName"]; hasAgent && agentNameRaw != nil {
-			s, ok := agentNameRaw.(string)
-			if !ok || len(strings.TrimSpace(s)) > 80 {
-				server.WriteError(w, http.StatusBadRequest, "Agent name must be text with 80 characters or fewer")
-				return
-			}
-		}
-
-		recipe, _ := body["recipe"].(string)
-		if recipe == "" {
-			recipe = DefaultProjectRecipe(projectType)
-		} else if !IsValidProjectRecipe(recipe) {
-			server.WriteError(w, http.StatusBadRequest, "Invalid recipe")
-			return
-		}
-		if starterRaw, hasStarter := body["starter"]; hasStarter && starterRaw != nil {
-			s, ok := starterRaw.(string)
-			if !ok || !IsValidProjectStarter(s) {
-				server.WriteError(w, http.StatusBadRequest, "Invalid starter")
-				return
-			}
-		}
-
-		rec, _ := deps.Store.GetUser(r.Context(), user.UID)
-		wsSlug := callerWorkspaceSlug(user, rec)
-		if wsSlug == "" {
-			server.WriteError(w, http.StatusUnprocessableEntity, "Workspace not provisioned")
-			return
-		}
-
-		var ghRepo *GithubRepoSource
-		if rsRaw, hasRS := body["repoSource"]; hasRS && rsRaw != nil {
-			access := evaluateRepoSourceAccess(r.Context(), deps.FeaturePolicy, deps.Store, rec, user, wsSlug, "projects-create")
-			if access == "unavailable" {
-				server.WriteError(w, http.StatusServiceUnavailable, "feature_evaluation_unavailable")
-				return
-			}
-			if access != "enabled" {
-				server.WriteError(w, http.StatusForbidden, "GitHub-backed projects are not enabled for this account")
-				return
-			}
-			rawBytes, _ := json.Marshal(rsRaw)
-			var parsed GithubRepoSource
-			_ = json.Unmarshal(rawBytes, &parsed)
-			if !IsValidGithubRepoSource(&parsed) {
-				server.WriteError(w, http.StatusBadRequest, "Invalid repoSource (expected { provider: 'github', owner, repo })")
-				return
-			}
-			ghRepo = &parsed
-		}
-
-		if deps.AdmitCreate != nil {
-			dec, derr := deps.AdmitCreate(r.Context(), AdmissionRequest{
-				UID: user.UID, WorkspaceSlug: wsSlug, ProjectSlug: slug, Source: "ui",
-			})
-			if derr != nil {
-				server.WriteError(w, http.StatusInternalServerError, "Project creation could not be admitted")
-				return
-			}
-			if !dec.Allowed {
-				status := dec.Status
-				if status == 0 {
-					status = http.StatusForbidden
-				}
-				server.WriteJSON(w, status, dec.Body)
-				return
-			}
-		}
-
-		existing, err := deps.Store.GetWorkspaceProject(r.Context(), wsSlug, slug)
-		if err != nil {
-			server.WriteError(w, http.StatusInternalServerError, "Failed to verify project slug")
-			return
-		}
-		if existing != nil {
-			server.WriteError(w, http.StatusConflict, "A project with this slug already exists in your workspace")
-			return
-		}
-
-		ws, err := deps.Store.GetWorkspace(r.Context(), wsSlug)
-		if err != nil || ws == nil || ws.MattermostTeamID == nil || *ws.MattermostTeamID == "" {
-			server.WriteError(w, http.StatusServiceUnavailable, "workspace_chat_not_ready")
-			return
-		}
-
-		if ghRepo != nil {
-			st, msg, reason, perr := proveGithubRepoReachable(r.Context(), deps.Store, gh, user.UID, *ghRepo)
-			if perr != nil {
-				server.WriteError(w, http.StatusBadGateway, msg)
-				return
-			}
-			if st != http.StatusOK {
-				server.WriteJSON(w, st, map[string]any{"error": msg, "reason": reason})
-				return
-			}
-		}
-
-		starterFiles := DefaultProjectSeeds(name, slug, projectType, recipe, nowFn().UTC().Format("2006-01-02"))
-		readme := ProjectStarterFile{
-			Path:    "README.md",
-			Content: RenderReadmeTemplate(projectType, name, tagline, wsSlug, nowFn().UTC().Format("2006-01-02")),
-		}
-		starterFiles = append([]ProjectStarterFile{readme}, starterFiles...)
-
-		nowMs := nowFn().UnixMilli()
-		projDoc := map[string]any{
-			"workspaceSlug":     wsSlug,
-			"projectSlug":       slug,
-			"name":              name,
-			"tagline":           tagline,
-			"ownerUid":          user.UID,
-			"ownerActive":       true,
-			"giteaRepoName":     "proj-" + slug,
-			"provisioningState": "provisioning",
-			"pendingVisibility": visibility,
-			"visibility":        "private",
-			"recipe":            recipe,
-			"status":            "building",
-			"updatedAt":         nowMs,
-		}
-		if ghRepo != nil {
-			projDoc["repoSource"] = ghRepo
-			projDoc["checkoutEnabled"] = false
-		}
-		if err := deps.Store.PutWorkspaceProject(r.Context(), projDoc); err != nil {
-			server.WriteError(w, http.StatusInternalServerError, "Failed to reserve project")
-			return
-		}
-		_ = deps.Store.PutProjectMember(r.Context(), map[string]any{
-			"workspaceSlug": wsSlug,
-			"projectSlug":   slug,
-			"uid":           user.UID,
-			"role":          "owner",
-			"joinedAt":      nowMs,
-		})
-
-		channelName := wsSlug + "-proj-" + slug + "-general"
-		mmChannelID, chErr := deps.Store.CreatePrivateChannel(r.Context(), *ws.MattermostTeamID, channelName, name)
-		if chErr != nil {
-			_ = deps.Store.DeleteWorkspaceProject(r.Context(), wsSlug, slug)
-			server.WriteJSON(w, http.StatusBadGateway, map[string]any{
-				"error":       "Project provisioning failed - could not create chat channel",
-				"workspaceId": wsSlug,
-				"slug":        slug,
-			})
-			return
-		}
-		if rec != nil && rec.MattermostUserID != nil && *rec.MattermostUserID != "" {
-			if merr := deps.Store.AddChannelMember(r.Context(), mmChannelID, *rec.MattermostUserID); merr != nil {
-				_ = deps.Store.ArchiveChannel(r.Context(), mmChannelID)
-				_ = deps.Store.DeleteWorkspaceProject(r.Context(), wsSlug, slug)
-				server.WriteJSON(w, http.StatusBadGateway, map[string]any{
-					"error":       "Project provisioning failed - could not add channel members",
-					"workspaceId": wsSlug,
-					"slug":        slug,
-				})
-				return
-			}
-		}
-		_ = deps.Store.PutWorkspaceChannel(r.Context(), platformstate.WorkspaceChannelScope{
-			WorkspaceSlug: wsSlug,
-			ProjectSlug:   &slug,
-		}, map[string]any{
-			"channelId":           "general",
-			"kind":                "general",
-			"mattermostChannelId": mmChannelID,
-			"createdAt":           nowMs,
-		})
-
-		repoID, repoCreated, repoErr := deps.Store.EnsureProjectRepo(r.Context(), wsSlug, slug, starterFiles)
-		if repoErr != nil {
-			_ = deps.Store.ArchiveChannel(r.Context(), mmChannelID)
-			if repoCreated {
-				_ = deps.Store.DeleteProjectRepo(r.Context(), wsSlug, slug)
-			}
-			_ = deps.Store.DeleteWorkspaceProject(r.Context(), wsSlug, slug)
-			server.WriteJSON(w, http.StatusBadGateway, map[string]any{
-				"error":       "Project provisioning failed - could not create code repo",
-				"workspaceId": wsSlug,
-				"slug":        slug,
-			})
-			return
-		}
-
-		_ = deps.Store.PatchWorkspaceProject(r.Context(), wsSlug, slug, map[string]any{
-			"giteaRepoId":       repoID,
-			"provisioningState": "active",
-			"provisioningError": nil,
-			"visibility":        visibility,
-			"pendingVisibility": nil,
-			"updatedAt":         nowFn().UnixMilli(),
-		}, "")
-
-		if deps.DeliveryIntents != nil {
-			_, _ = deps.DeliveryIntents.OpenIntent(r.Context(), wsSlug, slug, "kickoff", nowFn().UnixMilli())
-		}
-
-		server.WriteJSON(w, http.StatusOK, map[string]any{
-			"success":     true,
-			"workspaceId": wsSlug,
-			"slug":        slug,
-			"channelId":   mmChannelID,
-		})
-	})
-
+	createHandler := newCreateProjectHandler(deps, false)
 	repoSourceHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user, ok := middleware.AuthUserFromContext(r.Context())
 		if !ok || user.UID == "" {
@@ -1073,4 +840,346 @@ func NewProjectHomeUIHandler(deps ProjectHomeUIDeps) http.Handler {
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		mux.ServeHTTP(w, r)
 	})
+}
+
+func NewProductProjectHandler(deps ProjectsDeps) http.Handler {
+	return newCreateProjectHandler(deps, true)
+}
+
+func newCreateProjectHandler(deps ProjectsDeps, internal bool) http.Handler {
+	gh := deps.Github
+	if gh == nil {
+		gh = NewGithubClient(nil)
+	}
+	nowFn := deps.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, ok := middleware.AuthUserFromContext(r.Context())
+		if !internal && (!ok || user.UID == "") {
+			server.WriteError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		body, err := server.ReadJSONMap(r)
+		if err != nil {
+			server.WriteError(w, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		source := "ui"
+		var supplied []ProjectStarterFile
+		if internal {
+			user = middleware.AuthUser{WorkspaceSlug: r.PathValue("slug")}
+			user.UID, _ = body["actorUid"].(string)
+			if user.UID == "" || len(user.UID) > 128 || strings.Contains(user.UID, "/") || user.WorkspaceSlug == "" {
+				server.WriteError(w, 400, "invalid_provision_input")
+				return
+			}
+			if body["source"] == "agent" {
+				source = "agent"
+			}
+			if body["slug"] == nil || body["slug"] == "" {
+				body["slug"] = body["projectSlug"]
+			}
+			if body["tagline"] == nil || body["tagline"] == "" {
+				body["tagline"] = body["description"]
+			}
+			if raw, exists := body["starterFiles"]; exists {
+				data, _ := json.Marshal(raw)
+				if json.Unmarshal(data, &supplied) != nil || supplied == nil || ValidateProjectStarterFiles(supplied) != nil {
+					server.WriteError(w, 400, "invalid_starter_files")
+					return
+				}
+			}
+		}
+		name, _ := body["name"].(string)
+		name = strings.TrimSpace(name)
+		slug, _ := body["slug"].(string)
+		tagline, _ := body["tagline"].(string)
+		tagline = strings.TrimSpace(tagline)
+		category, _ := body["category"].(string)
+		if category == "" {
+			category = "other"
+		}
+		projectType, _ := body["projectType"].(string)
+		visibility, _ := body["visibility"].(string)
+		if visibility == "" {
+			visibility = "private"
+		}
+		if name == "" {
+			server.WriteError(w, http.StatusBadRequest, "Project name is required")
+			return
+		}
+		if slug == "" {
+			server.WriteError(w, http.StatusBadRequest, "Project slug is required")
+			return
+		}
+		if reason := ValidateProjectSlug(slug); reason != "" {
+			server.WriteError(w, http.StatusBadRequest, reason)
+			return
+		}
+		if agentNameRaw, hasAgent := body["agentName"]; hasAgent && agentNameRaw != nil {
+			s, ok := agentNameRaw.(string)
+			if !ok || len(strings.TrimSpace(s)) > 80 {
+				server.WriteError(w, http.StatusBadRequest, "Agent name must be text with 80 characters or fewer")
+				return
+			}
+		}
+
+		recipe, _ := body["recipe"].(string)
+		if recipe == "" {
+			recipe = DefaultProjectRecipe(projectType)
+		} else if !IsValidProjectRecipe(recipe) {
+			server.WriteError(w, http.StatusBadRequest, "Invalid recipe")
+			return
+		}
+		if starterRaw, hasStarter := body["starter"]; hasStarter && starterRaw != nil {
+			s, ok := starterRaw.(string)
+			if !ok || !IsValidProjectStarter(s) {
+				server.WriteError(w, http.StatusBadRequest, "Invalid starter")
+				return
+			}
+		}
+
+		rec, userErr := deps.Store.GetUser(r.Context(), user.UID)
+		if userErr != nil {
+			server.WriteError(w, 503, "store_unavailable")
+			return
+		}
+		if internal {
+			if rec == nil {
+				server.WriteError(w, 404, "actor_not_found")
+				return
+			}
+			if rec.Slug == nil || *rec.Slug != user.WorkspaceSlug {
+				server.WriteError(w, 403, "workspace_mismatch")
+				return
+			}
+		}
+		wsSlug := callerWorkspaceSlug(user, rec)
+		if wsSlug == "" {
+			server.WriteError(w, http.StatusUnprocessableEntity, "Workspace not provisioned")
+			return
+		}
+
+		var ghRepo *GithubRepoSource
+		if rsRaw, hasRS := body["repoSource"]; hasRS && rsRaw != nil {
+			if internal && body["repoSourceAccess"] != "enabled" {
+				server.WriteError(w, 403, "repo_source_disabled")
+				return
+			}
+			access := evaluateRepoSourceAccess(r.Context(), deps.FeaturePolicy, deps.Store, rec, user, wsSlug, "projects-create")
+			if access == "unavailable" {
+				server.WriteError(w, http.StatusServiceUnavailable, "feature_evaluation_unavailable")
+				return
+			}
+			if access != "enabled" {
+				server.WriteError(w, http.StatusForbidden, "GitHub-backed projects are not enabled for this account")
+				return
+			}
+			rawBytes, _ := json.Marshal(rsRaw)
+			var parsed GithubRepoSource
+			_ = json.Unmarshal(rawBytes, &parsed)
+			if !IsValidGithubRepoSource(&parsed) {
+				server.WriteError(w, http.StatusBadRequest, "Invalid repoSource (expected { provider: 'github', owner, repo })")
+				return
+			}
+			ghRepo = &parsed
+		}
+
+		if deps.AdmitCreate != nil {
+			dec, derr := deps.AdmitCreate(r.Context(), AdmissionRequest{
+				UID: user.UID, WorkspaceSlug: wsSlug, ProjectSlug: slug, Source: source,
+			})
+			if derr != nil {
+				server.WriteError(w, http.StatusInternalServerError, "Project creation could not be admitted")
+				return
+			}
+			if !dec.Allowed {
+				status := dec.Status
+				if status == 0 {
+					status = http.StatusForbidden
+				}
+				server.WriteJSON(w, status, dec.Body)
+				return
+			}
+		}
+
+		existing, err := deps.Store.GetWorkspaceProject(r.Context(), wsSlug, slug)
+		if err != nil {
+			server.WriteError(w, http.StatusInternalServerError, "Failed to verify project slug")
+			return
+		}
+		if existing != nil {
+			server.WriteError(w, http.StatusConflict, "A project with this slug already exists in your workspace")
+			return
+		}
+
+		ws, err := deps.Store.GetWorkspace(r.Context(), wsSlug)
+		if err != nil || ws == nil || ws.MattermostTeamID == nil || *ws.MattermostTeamID == "" {
+			server.WriteError(w, http.StatusServiceUnavailable, "workspace_chat_not_ready")
+			return
+		}
+
+		if ws.OwnerUID != user.UID {
+			server.WriteError(w, 403, "workspace_mismatch")
+			return
+		}
+		if ghRepo != nil {
+			st, msg, reason, perr := proveGithubRepoReachable(r.Context(), deps.Store, gh, user.UID, *ghRepo)
+			if perr != nil {
+				server.WriteError(w, http.StatusBadGateway, msg)
+				return
+			}
+			if st != http.StatusOK {
+				server.WriteJSON(w, st, map[string]any{"error": msg, "reason": reason})
+				return
+			}
+		}
+
+		starterFiles := DefaultProjectSeeds(name, slug, projectType, recipe, nowFn().UTC().Format("2006-01-02"))
+		readme := ProjectStarterFile{
+			Path:    "README.md",
+			Content: RenderReadmeTemplate(projectType, name, tagline, wsSlug, nowFn().UTC().Format("2006-01-02")),
+		}
+		starterFiles = append([]ProjectStarterFile{readme}, starterFiles...)
+
+		if len(supplied) > 0 {
+			paths := map[string]bool{}
+			for _, f := range supplied {
+				paths[f.Path] = true
+			}
+			for _, f := range starterFiles {
+				if !paths[f.Path] {
+					supplied = append(supplied, f)
+				}
+			}
+			starterFiles = supplied
+		}
+		nowMs := nowFn().UnixMilli()
+		agent := map[string]any{"status": "provisioning", "updatedAt": nowMs}
+		if name, _ := body["agentName"].(string); strings.TrimSpace(name) != "" {
+			agent["requestedName"] = strings.TrimSpace(name)
+		}
+		if source == "ui" {
+			agent["kickoff"] = map[string]any{"status": "pending"}
+		}
+		projDoc := map[string]any{
+			"workspaceSlug": wsSlug,
+			"projectSlug":   slug,
+			"name":          name,
+			"tagline":       tagline,
+			"ownerUid":      user.UID,
+			"ownerActive":   true,
+			"giteaRepoName": hosts.ProjectRepoName(slug), "agent": agent,
+			"provisioningState": "provisioning",
+			"pendingVisibility": visibility,
+			"visibility":        "private",
+			"recipe":            recipe,
+			"status":            "building",
+			"updatedAt":         nowMs,
+		}
+		if ghRepo != nil {
+			projDoc["repoSource"] = map[string]any{"provider": ghRepo.Provider, "owner": ghRepo.Owner, "repo": ghRepo.Repo}
+			projDoc["checkoutEnabled"] = false
+		}
+		if err := deps.Store.PutWorkspaceProject(r.Context(), projDoc); err != nil {
+			server.WriteError(w, http.StatusInternalServerError, "Failed to reserve project")
+			return
+		}
+		if err := deps.Store.PutProjectMember(r.Context(), map[string]any{
+			"workspaceSlug": wsSlug,
+			"projectSlug":   slug,
+			"uid":           user.UID,
+			"role":          "owner",
+			"joinedAt":      nowMs,
+		}); err != nil {
+			_ = deps.Store.DeleteWorkspaceProject(r.Context(), wsSlug, slug)
+			server.WriteError(w, 503, "project_membership_failed")
+			return
+		}
+		channelName := wsSlug + "-proj-" + slug + "-general"
+		mmChannelID, chErr := deps.Store.CreatePrivateChannel(r.Context(), *ws.MattermostTeamID, channelName, name)
+		if chErr != nil {
+			_ = deps.Store.DeleteWorkspaceProject(r.Context(), wsSlug, slug)
+			server.WriteJSON(w, http.StatusBadGateway, map[string]any{
+				"error":       "Project provisioning failed - could not create chat channel",
+				"workspaceId": wsSlug,
+				"slug":        slug,
+			})
+			return
+		}
+		if rec != nil && rec.MattermostUserID != nil && *rec.MattermostUserID != "" {
+			if merr := deps.Store.AddChannelMember(r.Context(), mmChannelID, *rec.MattermostUserID); merr != nil {
+				_ = deps.Store.ArchiveChannel(r.Context(), mmChannelID)
+				_ = deps.Store.DeleteWorkspaceProject(r.Context(), wsSlug, slug)
+				server.WriteJSON(w, http.StatusBadGateway, map[string]any{
+					"error":       "Project provisioning failed - could not add channel members",
+					"workspaceId": wsSlug,
+					"slug":        slug,
+				})
+				return
+			}
+		}
+		if err := deps.Store.PutWorkspaceChannel(r.Context(), platformstate.WorkspaceChannelScope{
+			WorkspaceSlug: wsSlug,
+			ProjectSlug:   &slug,
+		}, map[string]any{
+			"channelId":           "general",
+			"kind":                "general",
+			"mattermostChannelId": mmChannelID,
+			"createdAt":           nowMs,
+		}); err != nil {
+			_ = deps.Store.ArchiveChannel(r.Context(), mmChannelID)
+			_ = deps.Store.DeleteWorkspaceProject(r.Context(), wsSlug, slug)
+			server.WriteError(w, 503, "project_channel_failed")
+			return
+		}
+		repoID, repoCreated, repoErr := deps.Store.EnsureProjectRepo(r.Context(), wsSlug, slug, starterFiles)
+		if repoErr != nil {
+			_ = deps.Store.ArchiveChannel(r.Context(), mmChannelID)
+			if repoCreated {
+				_ = deps.Store.DeleteProjectRepo(r.Context(), wsSlug, slug)
+			}
+			_ = deps.Store.DeleteWorkspaceProject(r.Context(), wsSlug, slug)
+			server.WriteJSON(w, http.StatusBadGateway, map[string]any{
+				"error":       "Project provisioning failed - could not create code repo",
+				"workspaceId": wsSlug,
+				"slug":        slug,
+			})
+			return
+		}
+
+		if err := deps.Store.PatchWorkspaceProject(r.Context(), wsSlug, slug, map[string]any{
+			"giteaRepoId":       repoID,
+			"provisioningState": "active",
+			"provisioningError": nil,
+			"visibility":        visibility,
+			"pendingVisibility": nil,
+			"updatedAt":         nowFn().UnixMilli(),
+		}, ""); err != nil {
+			server.WriteError(w, 503, "project_activation_failed")
+			return
+		}
+		if deps.DeliveryIntents != nil && source == "ui" {
+			if _, err := deps.DeliveryIntents.OpenIntent(r.Context(), wsSlug, slug, "kickoff", nowFn().UnixMilli()); err != nil {
+				server.WriteError(w, 503, "project_kickoff_failed")
+				return
+			}
+		}
+		if deps.ProvisionAgent != nil {
+			if err := deps.ProvisionAgent(r.Context(), user.UID, wsSlug, slug); err != nil {
+				server.WriteError(w, 502, "project_agent_failed")
+				return
+			}
+		}
+
+		server.WriteJSON(w, http.StatusOK, map[string]any{
+			"success": true, "ok": true,
+			"workspaceId": wsSlug,
+			"slug":        slug,
+			"channelId":   mmChannelID,
+		})
+	})
+
 }

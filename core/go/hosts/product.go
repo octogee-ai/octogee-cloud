@@ -179,3 +179,7 @@ func (g *GiteaGitHost) collaborator(ctx context.Context, method, org, repo, user
 	}
 	return giteaFail("collaborator", resp)
 }
+
+func (c *MattermostChatHost) RenameBot(ctx context.Context, id, name string) error {
+	return c.productRequest(ctx, "PUT", "/bots/"+url.PathEscape(id), map[string]string{"display_name": name}, nil)
+}

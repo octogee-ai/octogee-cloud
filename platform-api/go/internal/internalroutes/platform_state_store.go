@@ -14,6 +14,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/projects"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
 
@@ -22,6 +23,7 @@ var (
 )
 
 type PlatformStateAPIStore interface {
+	AddAgents(context.Context, string, []string) error
 	ListProjectMembers(context.Context, string, string, string) ([]platformstate.WorkspaceProjectMember, error)
 	FindChannelByMattermostID(context.Context, string) (*platformstate.WorkspaceChannel, error)
 	GetAgentIdentity(context.Context, string) (map[string]any, error)
@@ -91,12 +93,14 @@ type PlatformStateExternalDeps interface {
 }
 
 type PlatformStateAPIDeps struct {
-	Store    PlatformStateAPIStore
-	ChatHost *hosts.MattermostChatHost
-	GitHost  *hosts.GiteaGitHost
-	Secrets  secretstore.SecretStore
-	External PlatformStateExternalDeps
-	Now      func() time.Time
+	ProjectCreator http.Handler
+	Intents        projects.DeliveryIntentsStore
+	Store          PlatformStateAPIStore
+	ChatHost       *hosts.MattermostChatHost
+	GitHost        *hosts.GiteaGitHost
+	Secrets        secretstore.SecretStore
+	External       PlatformStateExternalDeps
+	Now            func() time.Time
 }
 
 func requireProductAPIActor(w http.ResponseWriter, r *http.Request) bool {
@@ -347,4 +351,8 @@ func (a *FullPlatformStateAdapter) FindChannelByMattermostID(ctx context.Context
 }
 func (a *FullPlatformStateAdapter) GetAgentIdentity(ctx context.Context, uid string) (map[string]any, error) {
 	return a.Store.Workspaces.GetAgentIdentity(ctx, uid)
+}
+
+func (a *FullPlatformStateAdapter) AddAgents(ctx context.Context, uid string, ids []string) error {
+	return a.Store.Users.AddAgents(ctx, uid, ids)
 }

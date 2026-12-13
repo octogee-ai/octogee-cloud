@@ -26,20 +26,12 @@ func TestProductPlatformMethods(t *testing.T) {
 		t.Fatalf("only %d platform contracts recognized", len(methods))
 	}
 	param := regexp.MustCompile(`/:\w+`)
-	pending := map[string]bool{"provisionProject": true, "syncProjectAgent": true, "handoffProjectAgent": true}
 	for _, m := range methods {
 		path := param.ReplaceAllString(m[3], "/sample")
 		_, pattern := mux.Handler(httptest.NewRequest(m[2], path, nil))
-		if pattern == "" && pending[m[1]] {
-			delete(pending, m[1])
-			continue
-		}
 		if pattern == "" {
 			t.Errorf("missing %s: %s %s", m[1], m[2], m[3])
 		}
-	}
-	if len(pending) > 0 {
-		t.Errorf("stale exceptions: %v", pending)
 	}
 }
 

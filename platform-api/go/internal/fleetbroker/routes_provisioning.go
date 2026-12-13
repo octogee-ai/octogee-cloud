@@ -192,7 +192,15 @@ func handleProvisioningUser(w http.ResponseWriter, ctx context.Context, deps Fle
 			server.WriteError(w, 400, "invalid_project_agent_readiness")
 			return
 		}
-		writeProvisioningResult(w, acceptAgentReports(ctx, store, u, reports))
+		err := acceptAgentReports(ctx, store, u, reports)
+		if err == nil && deps.OnProjectReady != nil {
+			for _, report := range reports {
+				if err = deps.OnProjectReady(ctx, uid, str(u.Slug), report.project); err != nil {
+					break
+				}
+			}
+		}
+		writeProvisioningResult(w, err)
 		return
 	case "/provisioned":
 		first, ok := body["first"].(bool)
