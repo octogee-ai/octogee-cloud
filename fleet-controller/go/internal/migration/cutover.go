@@ -35,7 +35,7 @@ func PlanSharedCutover(in HandoffRequest, s CutoverState, now int64) (platformst
 	if a.State != "quiescing" || a.UID != in.UID || a.Slug != in.Slug || a.Epoch != in.Epoch || a.GatewayID != in.From || a.UpdatedByOperationID == nil || *a.UpdatedByOperationID != in.OperationID || s.TargetAssignment != nil {
 		return empty, nil, errors.New("assignment custody changed")
 	}
-	if u.UID != in.UID || u.Slug == nil || *u.Slug != in.Slug || u.Gateway == nil || u.Gateway.GatewayID != in.From || u.OpenClaw.Status != "complete" || u.Fences.SourceTransferFence != nil || u.Fences.RestoreFence != nil || u.Fences.Migration["operationId"] != op.ID || u.Fences.Migration["state"] != "moving" || len(u.ActivationLease) > 0 {
+	if u.UID != in.UID || u.Slug == nil || *u.Slug != in.Slug || u.Gateway == nil || u.Gateway.GatewayID != in.From || u.OpenClaw.Status != "complete" || u.Fences.SourceTransferFence != nil || u.Fences.RestoreFence != nil || u.Fences.Migration["operationId"] != op.ID || u.Fences.Migration["state"] != "moving" || !sharedLeaseAvailable(u.ActivationLease) {
 		return empty, nil, errors.New("user migration ownership changed")
 	}
 	tr := s.Transfer

@@ -51,7 +51,7 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 	if err != nil {
 		return state, err
 	}
-	if user == nil || user.Slug == nil || *user.Slug != req.Slug || user.Gateway == nil || user.OpenClaw.Status != "complete" || user.Fences.RestoreFence != nil || user.Fences.SourceTransferFence != nil || len(user.ActivationLease) != 0 {
+	if user == nil || user.Slug == nil || *user.Slug != req.Slug || user.Gateway == nil || user.OpenClaw.Status != "complete" || user.Fences.RestoreFence != nil || user.Fences.SourceTransferFence != nil || !sharedLeaseAvailable(user.ActivationLease) {
 		return state, errScope
 	}
 	state.User = *user
@@ -149,6 +149,9 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 	}
 	state.Transfer = tr
 	return state, nil
+}
+func sharedLeaseAvailable(l platformstate.UserActivationLease) bool {
+	return len(l) == 0 || l["status"] == "parked" && l["pendingDemand"] == nil
 }
 func sameShard(a, b *string) bool { return a == nil && b == nil || a != nil && b != nil && *a == *b }
 func checkTargetCapacity(ctx context.Context, tx *platformstate.Store, in HandoffRequest) error {

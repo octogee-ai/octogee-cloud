@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
@@ -45,8 +46,15 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 		check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: from, UID: uid, Slug: slug, Source: "onboarding", State: "serving", Epoch: epoch, CreatedAt: 100, UpdatedAt: 100}))
 		check(db.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"status": "complete"}, "gateway": map[string]any{"gatewayId": from, "gatewayAssignedAt": 100}}, nil))
 		check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: agent, GatewayID: &from, AssignmentEpoch: &epoch, StoreID: fmt.Sprintf("12345678-1234-1234-1234-%012d", i), Schema: fmt.Sprintf("agent_fixture_%d", i), RecordedAt: 100}))
-		id, err := db.Journal.EnqueueOperation(ctx, map[string]any{"kind": "migrate-user", "status": "pending", "createdAt": 100, "createdBy": "fixture", "inputUid": uid, "gatewayId": to, "input": map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": to}, "steps": []any{}})
-		check(err)
+		var id string
+		if which == "ok" {
+			a, err := db.Gateways.GetAssignment(ctx, from, uid)
+			check(err)
+			id = testPlacementAdmission(t, db, *a, to)
+		} else {
+			id, err = db.Journal.EnqueueOperation(ctx, map[string]any{"kind": "migrate-user", "status": "pending", "createdAt": 100, "createdBy": "fixture", "inputUid": uid, "gatewayId": to, "input": map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": to}, "steps": []any{}})
+			check(err)
+		}
 		load := func() platformstate.OperationRecord {
 			op, err := db.Journal.GetOperation(ctx, id)
 			check(err)
@@ -235,4 +243,46 @@ func TestTransferReclaimProof(t *testing.T) {
 			t.Fatalf("%+v: %v %v", tc, gone, err)
 		}
 	}
+}
+func testPlacementAdmission(t *testing.T, db *platformstate.Store, row platformstate.GatewayAssignment, target string) string {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now()
+	check(db.FleetRegistry.Patch(ctx, target, map[string]any{"heartbeat": map[string]any{"lastHeartbeatAt": now.UnixMilli(), "status": "ready"}, "kubernetes": map[string]any{"status": "ready", "observedAt": now.UnixMilli(), "totalPods": 1, "readyPods": 1}}, nil))
+	check(db.Users.SetActivationLease(ctx, row.UID, map[string]any{"targetGatewayId": "gw-parked", "status": "parked", "leaseId": "parked", "generation": 9}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
+	check(db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "client", "placementAutomationYieldedAt": now.UnixMilli()}, ""))
+	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: func() time.Time { return now }}).Handler()
+	move := adminapi.SharedDrainMove(row, target, 7)
+	api := func(id string, pair any, dry bool, status int) string {
+		t.Helper()
+		body, err := json.Marshal(map[string]any{"operationId": id, "slug": row.Slug, "fromGatewayId": row.GatewayID, "toGatewayId": target, "expectedTargetUsersAtMost": 7, "source": move.Source, "sharedDrain": map[string]any{"pairedTargetGatewayId": pair}})
+		check(err)
+		url := "/api/admin/users/" + row.UID + "/placement-migrations"
+		if dry {
+			url += "?dryRun=true"
+		}
+		req := httptest.NewRequest("POST", url, strings.NewReader(string(body)))
+		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != status {
+			t.Fatalf("placement admission %d: %s", rec.Code, rec.Body.String())
+		}
+		var result map[string]any
+		check(json.Unmarshal(rec.Body.Bytes(), &result))
+		return textField(result, "outcome")
+	}
+	api(move.ID, target, false, 409)
+	api("stale", nil, false, 409)
+	api(move.ID, nil, true, 200)
+	if api(move.ID, nil, false, 200) != "created" || api(move.ID, nil, false, 200) != "already-enqueued" {
+		t.Fatal("unsafe placement replay")
+	}
+	return move.ID
 }
