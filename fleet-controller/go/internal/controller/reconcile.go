@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -318,7 +319,9 @@ func (d *deploymentReconciler) recordClusterObservation(ctx context.Context, rt 
 	}
 	status := "missing"
 	ready := 0
+	roster := make([]any, 0, len(pods))
 	for _, pod := range pods {
+		roster = append(roster, map[string]any{"name": pod.Metadata.Name, "uid": pod.Metadata.UID})
 		if podConditionReady(pod) {
 			ready++
 		}
@@ -329,13 +332,16 @@ func (d *deploymentReconciler) recordClusterObservation(ctx context.Context, rt 
 	if ready > 0 {
 		status = "ready"
 	}
+	slices.SortFunc(roster, func(a, b any) int {
+		return strings.Compare(textField(a.(map[string]any), "uid"), textField(b.(map[string]any), "uid"))
+	})
 	prev := rt.Kubernetes
 	now := d.now().UnixMilli()
 	at := number(prev["observedAt"])
-	if prev["status"] == status && number(prev["readyPods"]) == int64(ready) && number(prev["totalPods"]) == int64(len(pods)) && at <= now && now-at < 120000 {
+	if reflect.DeepEqual(prev["pods"], roster) && prev["status"] == status && number(prev["readyPods"]) == int64(ready) && number(prev["totalPods"]) == int64(len(pods)) && at <= now && now-at < 120000 {
 		return nil
 	}
-	return d.store.FleetRegistry.Patch(ctx, rt.GatewayID, map[string]any{"kubernetes": map[string]any{"status": status, "readyPods": ready, "totalPods": len(pods), "observedAt": now}}, &platformstate.FleetRegistryFence{Revision: rt.Revision})
+	return d.store.FleetRegistry.Patch(ctx, rt.GatewayID, map[string]any{"kubernetes": map[string]any{"status": status, "readyPods": ready, "totalPods": len(pods), "observedAt": now, "pods": roster}}, &platformstate.FleetRegistryFence{Revision: rt.Revision})
 }
 
 func (d *deploymentReconciler) installedSharedRelease(ctx context.Context, root platformstate.GatewayRoot, release platformstate.GatewayRelease) bool {

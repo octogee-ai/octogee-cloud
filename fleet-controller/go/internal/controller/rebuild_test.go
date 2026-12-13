@@ -38,7 +38,23 @@ func testRebuild(t *testing.T, d *deploymentReconciler, payload map[string]any, 
 	check(db.Users.Patch(ctx, uid, map[string]any{"gateway": map[string]any{"gatewayId": id, "gatewayAssignedAt": 1}, "openclaw": map[string]any{"status": "complete"}, "home": map[string]any{"homeDisk": map[string]any{"id": "456"}}}, nil))
 	check(db.Users.SetActivationLease(ctx, uid, map[string]any{"leaseId": "active", "generation": 2, "targetGatewayId": id, "status": "active"}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
 	check(db.FleetRegistry.Create(ctx, map[string]any{"gatewayId": id, "runtime": "gce-vm", "lifecycle": "serving", "release": 1, "createdAt": 1, "helm": map[string]any{}, "lastError": map[string]any{}, "heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": at.UnixMilli()}, "vm": map[string]any{"status": "RUNNING", "instanceId": "767654", "startedAt": 100, "instanceName": "original"}, "vmImages": map[string]any{"instanceId": "767654", "containers": checks, "observedAt": at.UnixMilli()}, "openclawHealthyBuild": build}))
-	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, Now: func() time.Time { return at }, InternalServiceKey: "fixture", ReleaseAuthority: fixtureAuthority{target}, ReviewBuilderOwnerProduct: func(context.Context, string) (bool, error) { return true, nil }, Identity: adminapi.IdentityProviderFunc{Fn: func(context.Context, string) (adminapi.VerifiedIdentity, error) {
+	rev := strings.Repeat("d", 40)
+	mutate := false
+	calls := 0
+	workspace := func(commit string) map[string]any {
+		return map[string]any{"gatewayId": id, "assignmentEpoch": 3, "commits": map[string]any{"workspace": commit}}
+	}
+	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, RebuildPreflight: func(_ context.Context, ip, targetID string, b map[string]any) (map[string]any, error) {
+		calls++
+		scope := nestedMap(b, "isolatedCandidate")
+		if ip != "10.1.2.7" || targetID != b["gatewayId"] || b["uid"] != uid || b["slug"] != slug || b["expectedSystemConfigCommit"] != rev || scope["fromGatewayId"] != id || scope["targetInstanceId"] != "71211" || nestedMap(scope, "targetRelease")["payloadHash"] != target.PayloadHash {
+			t.Fatalf("incorrect preflight %v", b)
+		}
+		if mutate {
+			check(db.Users.Patch(ctx, uid, map[string]any{"workspaceCheckpoint": workspace(strings.Repeat("e", 40))}, nil))
+		}
+		return map[string]any{"configRevision": rev, "skippedSettings": []any{map[string]any{"path": "agents.defaults.thinkingDefault", "reason": "target_rejected"}}}, nil
+	}, Now: func() time.Time { return at }, InternalServiceKey: "fixture", ReleaseAuthority: fixtureAuthority{target}, ReviewBuilderOwnerProduct: func(context.Context, string) (bool, error) { return true, nil }, Identity: adminapi.IdentityProviderFunc{Fn: func(context.Context, string) (adminapi.VerifiedIdentity, error) {
 		return adminapi.VerifiedIdentity{OwnerID: uid}, nil
 	}}}).Handler()
 	api := func(method, suffix string, body map[string]any, want int) map[string]any {
@@ -119,6 +135,41 @@ func testRebuild(t *testing.T, d *deploymentReconciler, payload map[string]any, 
 	check(err)
 	if root.LiveRelease == nil || *root.LiveRelease != 1 || u.Home.HomeDisk["id"] != "456" || u.Gateway.GatewayID != id || machine.writes != 1 {
 		t.Fatal("destination admission changed original custody")
+	}
+	selection := map[string]any{"toGatewayId": candidate, "manifestDigest": target.ManifestDigest, "sourceSha": target.SourceSHA}
+	if blocked := api("POST", "preview", selection, 200); blocked["status"] != "blocked" || calls != 0 {
+		t.Fatalf("missing checkpoints: %v", blocked)
+	}
+	check(db.Users.Patch(ctx, uid, map[string]any{"workspaceCheckpoint": workspace(rev), "scheduleCheckpoint": map[string]any{"gatewayId": id, "assignmentEpoch": 3, "snapshot": map[string]any{"version": 1, "agentIds": []string{"octogee-rebuild-coach"}, "jobs": []any{map[string]any{"id": "held", "agentId": "octogee-rebuild-coach"}}, "scratch": []any{}, "operationId": "checkpoint"}}}, nil))
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": at.UnixMilli(), "configStatus": map[string]any{"state": "clean", "acceptedCommit": rev}}}, nil))
+	preview := api("POST", "preview", selection, 200)
+	opID := textField(preview, "previewId")
+	if preview["status"] != "ready" || len(opID) != 72 || len(preview["skippedSettings"].([]any)) != 1 || len(preview["heldSchedules"].([]any)) != 1 || calls != 1 {
+		t.Fatalf("invalid preview %+v", preview)
+	}
+	selection["previewId"] = opID
+	mutate = true
+	api("POST", "confirm", selection, 409)
+	if prior, e := db.Journal.GetOperation(ctx, opID); e != nil || prior != nil {
+		t.Fatal("accepted stale preview")
+	}
+	mutate = false
+	check(db.Users.Patch(ctx, uid, map[string]any{"workspaceCheckpoint": workspace(rev)}, nil))
+	for range 2 {
+		if receipt := api("POST", "confirm", selection, 202); receipt["operationId"] != opID {
+			t.Fatal(receipt)
+		}
+	}
+	if calls != 3 {
+		t.Fatal("command replay repeated preflight")
+	}
+	if lookup := api("GET", "operations/"+opID, nil, 200); lookup["status"] != "pending" || lookup["toGatewayId"] != candidate {
+		t.Fatal(lookup)
+	}
+	journal, err := db.Journal.GetOperation(ctx, opID)
+	check(err)
+	if journal == nil || journal.Input["durableRebuild"] != true || nestedMap(journal.Input, "approvedDurableInputs")["configRevision"] != rev {
+		t.Fatalf("missing approval %v", journal)
 	}
 	at = at.Add(31 * time.Minute)
 	api(http.MethodGet, "source", nil, 409)

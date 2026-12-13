@@ -14,6 +14,7 @@ import (
 )
 
 type ServerDeps struct {
+	RebuildPreflight               func(context.Context, string, string, map[string]any) (map[string]any, error)
 	Store                          *platformstate.Store
 	UsageLedger                    *usageledger.PostgresUsageLedger
 	Identity                       IdentityProvider
@@ -101,9 +102,9 @@ func NewServer(deps ServerDeps) *Server {
 		ownerMux := http.NewServeMux()
 		ownerMux.HandleFunc("GET /source", handleOwnerRebuildSource(&deps))
 		ownerMux.HandleFunc("POST /prepare", handlePrepareRebuild(&deps, true))
-		ownerMux.HandleFunc("POST /preview", handleEnqueueUserAction(&deps, "preview-durable-rebuild", http.StatusOK))
+		ownerMux.HandleFunc("POST /preview", handleReviewRebuild(&deps, true, false))
 		ownerMux.HandleFunc("GET /operations/{id}", handleDurableRebuildOperationGet(&deps, true))
-		ownerMux.HandleFunc("POST /confirm", handleEnqueueUserAction(&deps, "confirm-durable-rebuild", http.StatusAccepted))
+		ownerMux.HandleFunc("POST /confirm", handleReviewRebuild(&deps, true, true))
 
 		ipLim := NewRateLimiter(300, time.Minute, deps.Now)
 		uidLim := NewRateLimiter(30, time.Minute, deps.Now)
@@ -226,9 +227,9 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("POST /users/{uid}/durable-rebuild/environment", handleEnqueueUserAction(&deps, "environment-builder-rebuild", http.StatusAccepted))
 	adminMux.HandleFunc("POST /users/{uid}/durable-rebuild/wake", handleEnqueueUserAction(&deps, "pinned-durable-rebuild-wake", http.StatusAccepted))
 	adminMux.HandleFunc("POST /users/{uid}/durable-rebuild/prepare", handlePrepareRebuild(&deps, false))
-	adminMux.HandleFunc("POST /users/{uid}/durable-rebuild/preview", handleEnqueueUserAction(&deps, "preview-durable-rebuild", http.StatusOK))
+	adminMux.HandleFunc("POST /users/{uid}/durable-rebuild/preview", handleReviewRebuild(&deps, false, false))
 	adminMux.HandleFunc("GET /users/{uid}/durable-rebuild/operations/{id}", handleDurableRebuildOperationGet(&deps, false))
-	adminMux.HandleFunc("POST /users/{uid}/durable-rebuild/confirm", handleEnqueueUserAction(&deps, "confirm-durable-rebuild", http.StatusAccepted))
+	adminMux.HandleFunc("POST /users/{uid}/durable-rebuild/confirm", handleReviewRebuild(&deps, false, true))
 
 	preLimit := deps.AdminRateLimitMax * 2
 	if preLimit < 1200 {

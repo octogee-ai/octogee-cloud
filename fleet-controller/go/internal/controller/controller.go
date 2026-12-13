@@ -530,6 +530,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	} else {
 		rateMax := parsePositiveIntEnv(env, "ADMIN_RATE_LIMIT_MAX", adminapi.DefaultAdminRateLimitMax)
 		rt.server = adminapi.NewServer(adminapi.ServerDeps{
+			RebuildPreflight:               deployments.surge.RebuildPreflight,
 			Store:                          store,
 			UsageLedger:                    usage,
 			Identity:                       identity,
