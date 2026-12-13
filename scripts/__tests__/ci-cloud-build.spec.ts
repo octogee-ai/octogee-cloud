@@ -82,7 +82,7 @@ describe("public platform image plan", () => {
     }
     expect(target["octogee-api"].contexts).toEqual({ "octogee-node-base": "target:octogee-node-base" });
     expect(target["octogee-api"].target).toBeUndefined();
-    expect(target["glm-controller"].contexts).toEqual({ "octogee-node-base": "target:octogee-node-base" });
+    expect(target["glm-controller"].contexts).toBeUndefined();
     expect(target["octogee-node-base"]).toMatchObject({
       dockerfile: "docker/octogee-node-base/Dockerfile",
       output: ["type=cacheonly"],

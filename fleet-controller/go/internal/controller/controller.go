@@ -1,0 +1,648 @@
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/k8sauth"
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
+	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
+	"github.com/octogee-ai/octogee-cloud/core/go/usageledger"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/convergence"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/heartbeat"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/leader"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
+)
+
+const (
+	defaultHTTPPort                = 8080
+	defaultNamespace               = "default"
+	defaultGatewayChart            = "/charts/octogee-gateway"
+	defaultHeartbeatPollInterval   = 15 * time.Second
+	defaultReconcileInterval       = 30 * time.Second
+	defaultReaperInterval          = 60 * time.Second
+	defaultRetirementSweepInterval = 60 * time.Second
+	defaultSweepExpiredLimit       = 500
+)
+
+type Options struct {
+	Env              map[string]string
+	Store            *platformstate.Store
+	UsageLedger      *usageledger.PostgresUsageLedger
+	K8sClient        *kube.Client
+	AdminServer      *adminapi.Server
+	Now              func() time.Time
+	Log              func(string)
+	DisableListening bool
+}
+
+func envMapFromOS() map[string]string {
+	out := map[string]string{}
+	for _, entry := range os.Environ() {
+		if idx := strings.IndexByte(entry, '='); idx > 0 {
+			out[entry[:idx]] = entry[idx+1:]
+		}
+	}
+	return out
+}
+
+func parsePositiveIntEnv(env map[string]string, key string, fallback int) int {
+	raw := strings.TrimSpace(env[key])
+	if raw == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return fallback
+	}
+	return n
+}
+
+func parsePositiveDurationMs(env map[string]string, key string, fallback time.Duration) time.Duration {
+	raw := strings.TrimSpace(env[key])
+	if raw == "" {
+		return fallback
+	}
+	ms, err := strconv.Atoi(raw)
+	if err != nil || ms <= 0 {
+		return fallback
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+func openStoreFromEnv(ctx context.Context, env map[string]string, appName string) (*platformstate.Store, error) {
+	settings, err := platformstate.SettingsFromEnv(env)
+	if err != nil {
+		return nil, err
+	}
+	pool, err := platformstate.NewPool(ctx, settings, appName)
+	if err != nil {
+		return nil, err
+	}
+	schema := strings.TrimSpace(env["PLATFORM_STATE_SCHEMA"])
+	if schema == "" {
+		schema = platformstate.DefaultSchema
+	}
+	if targetID := strings.TrimSpace(env["DEPLOYMENT_TARGET_ID"]); targetID != "" {
+		if err := platformstate.AssertDeploymentTarget(ctx, pool, targetID, schema); err != nil {
+			pool.Close()
+			return nil, err
+		}
+	}
+	var encryptor secretstore.Encryptor
+	if rootKey := strings.TrimSpace(env["PLATFORM_SECRET_ROOT_KEY"]); rootKey != "" {
+		enc, encErr := secretstore.NewRootKeyEncryptor(rootKey)
+		if encErr != nil {
+			pool.Close()
+			return nil, encErr
+		}
+		encryptor = enc
+	}
+	return platformstate.NewStore(platformstate.StoreOptions{
+		Pool:      pool,
+		Schema:    schema,
+		Encryptor: encryptor,
+	}), nil
+}
+
+func EdgeDefaultBackendHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		if r.URL.Path == "/healthz" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok\n"))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte("404 not found\n"))
+	})
+}
+
+func RunEdgeDefaultBackend(ctx context.Context, addr string, logFn func(string)) error {
+	if addr == "" {
+		addr = "0.0.0.0:8080"
+	}
+	if logFn == nil {
+		logFn = func(msg string) { fmt.Fprintln(os.Stderr, msg) }
+	}
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           EdgeDefaultBackendHandler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		err := srv.ListenAndServe()
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+			return
+		}
+		errCh <- nil
+	}()
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+		logFn("[edge-default-backend] stopped")
+		return <-errCh
+	}
+}
+
+func RunSweepExpired(ctx context.Context, env map[string]string, storeOverride *platformstate.Store, now func() time.Time, out io.Writer) (platformstate.ExpirySweepResult, error) {
+	if env == nil {
+		env = envMapFromOS()
+	}
+	if now == nil {
+		now = time.Now
+	}
+	if out == nil {
+		out = os.Stdout
+	}
+	store := storeOverride
+	closeAfter := false
+	if store == nil {
+		opened, err := openStoreFromEnv(ctx, env, "platform-state-expiry")
+		if err != nil {
+			return platformstate.ExpirySweepResult{}, err
+		}
+		store = opened
+		closeAfter = true
+	}
+	if closeAfter {
+		defer store.Close()
+	}
+	limit := parsePositiveIntEnv(env, "PLATFORM_EXPIRY_SWEEP_LIMIT", defaultSweepExpiredLimit)
+	res, err := store.SweepExpired(ctx, now().UnixMilli(), limit)
+	if err != nil {
+		return platformstate.ExpirySweepResult{}, err
+	}
+	raw, _ := json.Marshal(res)
+	_, _ = fmt.Fprintln(out, string(raw))
+	return res, nil
+}
+
+type Runtime struct {
+	server     *adminapi.Server
+	elector    *leader.Elector
+	store      *platformstate.Store
+	ownsStore  bool
+	loopsMu    sync.Mutex
+	loopCancel context.CancelFunc
+	loopRunner *loops.BackgroundLoopRunner
+	log        func(string)
+	doneCh     chan struct{}
+}
+
+func Start(ctx context.Context, opts Options) (*Runtime, error) {
+	env := opts.Env
+	if env == nil {
+		env = envMapFromOS()
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	logFn := opts.Log
+	if logFn == nil {
+		logFn = func(msg string) { fmt.Fprintln(os.Stderr, msg) }
+	}
+
+	namespace := strings.TrimSpace(env["NAMESPACE"])
+	if namespace == "" {
+		namespace = strings.TrimSpace(env["KUBERNETES_NAMESPACE"])
+	}
+	if namespace == "" {
+		namespace = defaultNamespace
+	}
+
+	store := opts.Store
+	ownsStore := false
+	if store == nil {
+		opened, err := openStoreFromEnv(ctx, env, "glm-controller")
+		if err != nil {
+			return nil, fmt.Errorf("connect platform state store: %w", err)
+		}
+		store = opened
+		ownsStore = true
+	}
+
+	usage := opts.UsageLedger
+	if usage == nil && store.Pool() != nil {
+		schema := strings.TrimSpace(env["PLATFORM_STATE_SCHEMA"])
+		if schema == "" {
+			schema = platformstate.DefaultSchema
+		}
+		usage = usageledger.NewPostgresUsageLedger(store.Pool(), schema)
+	}
+
+	k8sClient := opts.K8sClient
+	if k8sClient == nil {
+		if cfg, cfgErr := kube.InClusterConfigFromEnv(""); cfgErr == nil {
+			if tr, trErr := kube.NewInClusterTransport(cfg); trErr == nil {
+				ns := cfg.Namespace
+				if ns == "" {
+					ns = namespace
+				}
+				k8sClient = kube.NewClient(ns, tr)
+			}
+		}
+	}
+
+	var informerCache *kube.FleetInformerCache
+	if k8sClient != nil {
+		informerCache = kube.NewFleetInformerCache(k8sClient, nowFn)
+	}
+
+	metrics := adminapi.NewMetricsRegistry()
+	var allowedOrigins []string
+	if rawOrigins := strings.TrimSpace(env["PUBLIC_APP_ORIGINS"]); rawOrigins != "" {
+		parsed, err := adminapi.ParsePublicAppOrigins(rawOrigins)
+		if err != nil {
+			if ownsStore {
+				store.Close()
+			}
+			return nil, err
+		}
+		allowedOrigins = parsed
+	}
+	allowLocal := env["OCTOGEE_ALLOW_LOCAL_ORIGINS"] == "true"
+
+	identity, err := adminapi.IdentityFromEnvironment(env, nil, nowFn)
+	if err != nil && opts.AdminServer == nil {
+		if strings.TrimSpace(env["INTERNAL_SERVICE_KEY"]) == "" {
+			logFn("[glm-controller] ⚠ admin identity warning: " + err.Error())
+		}
+	}
+
+	var reviewProduct func(context.Context, string) (bool, error)
+	if k8sClient != nil {
+		reviewer := k8sauth.NewKubernetesTokenReviewer(k8sauth.KubernetesTokenReviewerOptions{
+			Audience: "octogee-builder-owner-rebuild",
+		})
+		reviewProduct = adminapi.NewBuilderOwnerProductReview(namespace, reviewer)
+	}
+
+	var diagBatch func(context.Context, []string) (map[string]kube.GatewayPodDiagnostics, error)
+	if informerCache != nil {
+		diagBatch = func(_ context.Context, ids []string) (map[string]kube.GatewayPodDiagnostics, error) {
+			out := make(map[string]kube.GatewayPodDiagnostics, len(ids))
+			for _, id := range ids {
+				if diag, ok := informerCache.ReadGatewayPodDiagnostics(id); ok && diag != nil {
+					out[id] = *diag
+				}
+			}
+			return out, nil
+		}
+	}
+
+	leaderCfg := leader.ConfigFromEnv(env, namespace)
+	startedAtMs := nowFn().UnixMilli()
+	logger := servicelogger.New("glm-controller")
+
+	chartPath := strings.TrimSpace(env["GATEWAY_CHART"])
+	if chartPath == "" {
+		chartPath = defaultGatewayChart
+	}
+	chartFP := "unknown"
+	if fp, fpErr := helm.ComputeChartFingerprint(chartPath); fpErr == nil {
+		chartFP = fp
+	}
+	helmRunner := helm.NewSubprocessRunner(helm.RunnerDeps{
+		K8sClient: k8sClient,
+		K8sCache:  informerCache,
+		Logger:    logger,
+		Now:       nowFn,
+	})
+	_ = helmRunner
+
+	rt := &Runtime{
+		store:     store,
+		ownsStore: ownsStore,
+		log:       logFn,
+		doneCh:    make(chan struct{}),
+	}
+
+	poller := buildHeartbeatPoller(store, env, logger, nowFn)
+
+	registerLeaderLoops := func(leaderCtx context.Context) {
+		rt.stopLeaderLoops()
+		if leaderCtx.Err() != nil {
+			return
+		}
+		if store == nil || store.Pool() == nil {
+			logFn("[glm-controller] skipping DB-backed leader background loops without PostgreSQL pool")
+			return
+		}
+		leadershipStartedAt := nowFn().UnixMilli()
+		_, _ = loops.ResumeOrphanedOperations(leaderCtx, loops.ResumeOrphanedDeps{
+			Store:               store,
+			ControllerStartedAt: leadershipStartedAt,
+			Now:                 nowFn,
+			Logger:              logger,
+		})
+
+		runner := loops.NewBackgroundLoopRunner(logger)
+		_ = runner.Register(loops.BackgroundLoopSpec{
+			Name:     "heartbeat-poller",
+			Interval: parsePositiveDurationMs(env, "HEARTBEAT_POLL_MS", defaultHeartbeatPollInterval),
+			Tick: func(tCtx context.Context) error {
+				return poller.PollOnce(tCtx)
+			},
+		})
+		_ = runner.Register(loops.BackgroundLoopSpec{
+			Name:     "convergence-reconcile",
+			Interval: parsePositiveDurationMs(env, "RECONCILE_INTERVAL_MS", defaultReconcileInterval),
+			Tick: func(tCtx context.Context) error {
+				tickErr := runConvergenceHealthTick(tCtx, store, metrics, nowFn)
+				metrics.RecordReconcile(tickErr == nil, nowFn().UnixMilli())
+				return tickErr
+			},
+		})
+		_ = runner.Register(loops.BackgroundLoopSpec{
+			Name:     "stuck-op-reaper",
+			Interval: defaultReaperInterval,
+			Tick: func(tCtx context.Context) error {
+				_, rErr := loops.RunStuckOpReaperTick(tCtx, loops.ReaperDeps{
+					Store:  store,
+					Now:    nowFn,
+					Logger: logger,
+				})
+				return rErr
+			},
+		})
+		_ = runner.Register(loops.BackgroundLoopSpec{
+			Name:     "retired-shared-gateway-sweep",
+			Interval: defaultRetirementSweepInterval,
+			Tick: func(tCtx context.Context) error {
+				_, _, sErr := convergence.SweepRetiredSharedGateways(tCtx, convergence.RetirementSweepDeps{
+					Store:         store,
+					IsReapedError: loops.IsReapedOperationError,
+					Logger:        logger,
+				})
+				return sErr
+			},
+		})
+
+		loopCtx, loopCancel := context.WithCancel(leaderCtx)
+		if startErr := runner.Start(loopCtx); startErr != nil {
+			loopCancel()
+			logFn("[glm-controller] failed to start leader background loops: " + startErr.Error())
+			return
+		}
+		rt.loopsMu.Lock()
+		rt.loopCancel = loopCancel
+		rt.loopRunner = runner
+		rt.loopsMu.Unlock()
+		logFn("[glm-controller] started leader background loops")
+	}
+
+	var elector *leader.Elector
+	var leaderStatusFn func() leader.Status
+	if leaderCfg.Enabled && k8sClient != nil {
+		elector = leader.NewElector(leader.ElectorDeps{
+			Client:               k8sClient,
+			Namespace:            leaderCfg.Namespace,
+			LeaseName:            leaderCfg.LeaseName,
+			Identity:             leaderCfg.Identity,
+			LeaseDurationSeconds: leaderCfg.LeaseDurationSeconds,
+			RenewDeadlineSeconds: leaderCfg.RenewDeadlineSeconds,
+			RetryPeriod:          leaderCfg.RetryPeriod,
+			Now:                  nowFn,
+			Log:                  logFn,
+			OnStartedLeading:     registerLeaderLoops,
+			OnStoppedLeading:     rt.stopLeaderLoops,
+		})
+		leaderStatusFn = elector.Status
+	} else {
+		leaderStatusFn = func() leader.Status {
+			return leader.Status{
+				IsLeader:       true,
+				Identity:       leaderCfg.Identity,
+				HolderIdentity: leaderCfg.Identity,
+				LeaseName:      leaderCfg.LeaseName,
+			}
+		}
+	}
+	rt.elector = elector
+
+	if opts.AdminServer != nil {
+		rt.server = opts.AdminServer
+	} else {
+		rateMax := parsePositiveIntEnv(env, "ADMIN_RATE_LIMIT_MAX", adminapi.DefaultAdminRateLimitMax)
+		rt.server = adminapi.NewServer(adminapi.ServerDeps{
+			Store:                          store,
+			UsageLedger:                    usage,
+			Identity:                       identity,
+			InternalServiceKey:             strings.TrimSpace(env["INTERNAL_SERVICE_KEY"]),
+			Metrics:                        metrics,
+			LeaderStatus:                   leaderStatusFn,
+			AllowedOrigins:                 allowedOrigins,
+			AllowLocalOrigins:              allowLocal,
+			AdminRateLimitMax:              rateMax,
+			Namespace:                      namespace,
+			ReleaseEnvironment:             strings.TrimSpace(env["DEPLOYMENT_TARGET_ID"]),
+			GatewayServiceAccount:          strings.TrimSpace(env["GATEWAY_SERVICE_ACCOUNT"]),
+			ControllerStartedAt:            startedAtMs,
+			PlatformArtifact:               map[string]any{"imageTag": strings.TrimSpace(env["GATEWAY_IMAGE_TAG"])},
+			ReadGatewayPodDiagnosticsBatch: diagBatch,
+			ReviewBuilderOwnerProduct:      reviewProduct,
+			Log:                            logFn,
+			Now:                            nowFn,
+		})
+	}
+
+	shortFP := chartFP
+	if len(shortFP) > 12 {
+		shortFP = shortFP[:12]
+	}
+	logFn(fmt.Sprintf("[glm-controller] boot sha=%s oc=%s namespace=%s gatewayChart=%s chartFingerprint=%s",
+		valueOr(env["BUILD_SHA"], "unknown"),
+		valueOr(env["OPENCLAW_VERSION"], "n/a"),
+		namespace,
+		filepath.Base(chartPath),
+		shortFP,
+	))
+
+	httpPort := parsePositiveIntEnv(env, "HTTP_PORT", defaultHTTPPort)
+	if !opts.DisableListening {
+		addr := fmt.Sprintf(":%d", httpPort)
+		go func() {
+			if err := rt.server.ListenAndServe(addr); err != nil {
+				logFn("[glm-controller] http server error: " + err.Error())
+			}
+		}()
+	}
+
+	if elector != nil {
+		logFn(fmt.Sprintf("[glm-controller] leader election enabled lease=%s identity=%s duration=%ds renewDeadline=%ds retryPeriod=%s",
+			leaderCfg.LeaseName, leaderCfg.Identity, leaderCfg.LeaseDurationSeconds, leaderCfg.RenewDeadlineSeconds, leaderCfg.RetryPeriod))
+		elector.Start(ctx)
+	} else {
+		registerLeaderLoops(ctx)
+	}
+
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = rt.Shutdown(shutCtx)
+	}()
+
+	return rt, nil
+}
+
+func (rt *Runtime) Wait() {
+	<-rt.doneCh
+}
+
+func (rt *Runtime) Server() *adminapi.Server {
+	return rt.server
+}
+
+func (rt *Runtime) stopLeaderLoops() {
+	rt.loopsMu.Lock()
+	cancel := rt.loopCancel
+	runner := rt.loopRunner
+	rt.loopCancel = nil
+	rt.loopRunner = nil
+	rt.loopsMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if runner != nil {
+		runner.Stop()
+	}
+}
+
+func (rt *Runtime) Shutdown(ctx context.Context) error {
+	if rt.server != nil {
+		_ = rt.server.Shutdown(ctx)
+	}
+	if rt.elector != nil {
+		_ = rt.elector.Stop(ctx)
+	}
+	rt.stopLeaderLoops()
+	if rt.ownsStore && rt.store != nil {
+		rt.store.Close()
+	}
+	select {
+	case <-rt.doneCh:
+	default:
+		close(rt.doneCh)
+	}
+	return nil
+}
+
+func buildHeartbeatPoller(store *platformstate.Store, env map[string]string, logger *servicelogger.Logger, nowFn func() time.Time) *heartbeat.Poller {
+	_ = env
+	return heartbeat.NewPoller(heartbeat.PollerDeps{
+		ListGatewayIDs: func(ctx context.Context) ([]string, error) {
+			roots, err := store.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{})
+			if err != nil {
+				return nil, err
+			}
+			var ids []string
+			for _, root := range roots {
+				if root.DesiredStatus == "running" || root.DesiredStatus == "draining" {
+					ids = append(ids, root.GatewayID)
+				}
+			}
+			return ids, nil
+		},
+		ReadAssignedSlugs: func(ctx context.Context, gatewayID string) ([]string, error) {
+			assignments, err := store.Gateways.ListAssignments(ctx, gatewayID, 0)
+			if err != nil {
+				return nil, err
+			}
+			slugs := make([]string, 0, len(assignments))
+			for _, a := range assignments {
+				if a.Slug != "" {
+					slugs = append(slugs, a.Slug)
+				}
+			}
+			return slugs, nil
+		},
+		WriteHeartbeat: func(ctx context.Context, gatewayID string, rec heartbeat.GatewayHeartbeatRecord) error {
+			raw := map[string]any{
+				"status":           rec.Status,
+				"mountedCustomers": rec.MountedCustomers,
+				"lastHeartbeatAt":  nowFn().UnixMilli(),
+			}
+			return store.FleetRegistry.RecordHeartbeat(ctx, gatewayID, raw)
+		},
+		ListActiveMigrations: func(ctx context.Context) ([]heartbeat.ActiveMigrationSource, error) {
+			ops, err := store.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
+			if err != nil {
+				return nil, err
+			}
+			var out []heartbeat.ActiveMigrationSource
+			for _, op := range ops {
+				if op.Kind == "migrate-user" {
+					if from, ok := op.Input["fromGatewayId"].(string); ok && from != "" {
+						out = append(out, heartbeat.ActiveMigrationSource{FromGatewayID: from})
+					}
+				}
+			}
+			return out, nil
+		},
+		Logger: logger,
+	})
+}
+
+func runConvergenceHealthTick(ctx context.Context, store *platformstate.Store, metrics *adminapi.MetricsRegistry, nowFn func() time.Time) error {
+	roots, err := store.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{})
+	if err != nil {
+		return err
+	}
+	runtimes, err := store.FleetRegistry.List(ctx, "")
+	if err != nil {
+		return err
+	}
+	rtByID := map[string]platformstate.FleetRegistryRecord{}
+	for _, rt := range runtimes {
+		rtByID[rt.GatewayID] = rt
+	}
+	var samples []adminapi.GatewayHealthSample
+	for _, root := range roots {
+		if root.DesiredStatus != "running" {
+			continue
+		}
+		avail := 0
+		if rt, ok := rtByID[root.GatewayID]; ok && rt.Lifecycle == "serving" {
+			avail = 1
+		}
+		samples = append(samples, adminapi.GatewayHealthSample{
+			GatewayID:         root.GatewayID,
+			AvailableReplicas: avail,
+		})
+	}
+	metrics.RecordGatewayHealth(samples)
+	_ = nowFn
+	return nil
+}
+
+func valueOr(v, fallback string) string {
+	trimmed := strings.TrimSpace(v)
+	if trimmed == "" {
+		return fallback
+	}
+	return trimmed
+}

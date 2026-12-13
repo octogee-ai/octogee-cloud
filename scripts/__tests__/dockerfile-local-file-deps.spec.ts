@@ -13,7 +13,6 @@ const dockerfiles = [...new Set(PLATFORMS.flatMap((platform: string) =>
     .map((target) => (target as { dockerfile: string }).dockerfile)))].sort();
 
 const CORE_SERVICE_DOCKERFILES = [
-  "fleet-controller/Dockerfile",
   "gateway-edge/Dockerfile",
   "llm-broker/Dockerfile",
   "platform-api/Dockerfile",

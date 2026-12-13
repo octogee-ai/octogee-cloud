@@ -14,7 +14,6 @@ import {
 const repoRoot = dirname(realpathSync(resolve(import.meta.dirname, "../../docker")));
 
 const SERVICE_DOCKERFILES = [
-  "fleet-controller/Dockerfile",
   "gateway-edge/Dockerfile",
   "gateway-router/Dockerfile",
   "llm-broker/Dockerfile",
@@ -25,7 +24,6 @@ const SERVICE_DOCKERFILES = [
 ] as const;
 
 const SERVICE_IMAGES = [
-  "glm-controller",
   "gateway-edge",
   "gateway-router",
   "llm-broker",
@@ -33,6 +31,14 @@ const SERVICE_IMAGES = [
   "npm-cache-proxy",
   "octogee-api",
   "provisioning-service",
+] as const;
+
+const GO_SERVICE_DOCKERFILES = [
+  "fleet-controller/Dockerfile",
+] as const;
+
+const GO_SERVICE_IMAGES = [
+  "glm-controller",
 ] as const;
 
 const SKIP_DIRS = new Set([".git", "node_modules", "dist", "coverage", "vendor"]);
@@ -150,6 +156,9 @@ describe("centralized octogee-node-base Dockerfile", () => {
         [NODE_BASE_IMAGE]: `target:${NODE_BASE_IMAGE}`,
       });
     }
+    for (const image of GO_SERVICE_IMAGES) {
+      expect(plan.target[image].contexts).toBeUndefined();
+    }
 
     const vmOnly = cloudBakePlan({
       registry: "ghcr.io/octogee-ai/octogee-cloud",
@@ -159,5 +168,15 @@ describe("centralized octogee-node-base Dockerfile", () => {
       images: ["vm-bridge"],
     });
     expect(vmOnly.target[NODE_BASE_IMAGE]).toBeUndefined();
+  });
+
+  it.each(GO_SERVICE_DOCKERFILES)("%s builds a static Go binary onto distroless without Node or octogee-node-base", (file) => {
+    const source = read(file);
+    expect(source).toMatch(/^FROM golang:1\.27\.4-alpine@sha256:[a-f0-9]{64}\s+AS\s+builder$/m);
+    expect(source).toContain("CGO_ENABLED=0");
+    expect(source).toMatch(/^FROM gcr\.io\/distroless\/static-debian12:nonroot@sha256:[a-f0-9]{64}$/m);
+    expect(source).toMatch(/^USER 1000:1000$/m);
+    expect(source).not.toContain("NODE_BASE_IMAGE");
+    expect(source).not.toMatch(/^FROM node:/im);
   });
 });
