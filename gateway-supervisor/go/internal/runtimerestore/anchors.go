@@ -98,6 +98,10 @@ if (op === 'readAnchor') {
     db.close();
   }
   process.stdout.write('{}');
+} else if (op === 'schedulerOwners') {
+  const db = new DatabaseSync(process.argv[2], { readOnly: true });
+  try { process.stdout.write(JSON.stringify(db.prepare('SELECT DISTINCT agent_id FROM cron_jobs').all())); }
+  finally { db.close(); }
 } else if (op === 'sqliteJournal') {
   const dbPath = process.argv[2];
   const db = new DatabaseSync(dbPath, { readOnly: true });
@@ -708,4 +712,14 @@ func AgentIDsFromConfig(config map[string]any) []string {
 		}
 	}
 	return ids
+}
+
+func (n NodeAnchorOps) SchedulerOwners(ctx context.Context, file string) ([]map[string]any, error) {
+	raw, err := n.runNode(ctx, "schedulerOwners", file)
+	if err != nil {
+		return nil, err
+	}
+	var rows []map[string]any
+	err = json.Unmarshal(raw, &rows)
+	return rows, err
 }

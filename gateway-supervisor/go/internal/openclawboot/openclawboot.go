@@ -8,13 +8,14 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 )
 
 const (
@@ -46,7 +47,6 @@ type Options struct {
 	InstalledOpenClawBuild func() (string, error)
 	RepairSourceDoctor     func(ctx context.Context, req fleetbroker.SourceDoctorRequest, releaseKey string, assertCurrent func() error) error
 	InspectUserStores      func(ctx context.Context) error
-	NodeDoctorRunner       func(ctx context.Context) error
 	Now                    func() time.Time
 	Wait                   func(context.Context, time.Duration) error
 }
@@ -118,6 +118,15 @@ func validateSourceDoctorRequest(req *fleetbroker.SourceDoctorRequest) (*fleetbr
 		}
 		seen[id] = struct{}{}
 	}
+	for _, anchor := range req.PostgresAgentStores {
+		if _, ok := seen[anchor.AgentID]; !ok || anchor.Schema == "" || anchor.StoreID == "" {
+			return nil, errors.New("invalid source Doctor store roster")
+		}
+		delete(seen, anchor.AgentID)
+	}
+	if len(seen) > 0 {
+		return nil, errors.New("incomplete source Doctor store roster")
+	}
 	if req.HasSchedulerRecovery && (!req.SchedulerStateRecovery || !req.HasPostgresAgentStores) {
 		return nil, errors.New("invalid source Doctor request")
 	}
@@ -133,28 +142,6 @@ func defaultWait(ctx context.Context, d time.Duration) error {
 	case <-t.C:
 		return nil
 	}
-}
-
-func defaultNodeDoctorRunner(ctx context.Context) error {
-	nodeBin := "/usr/local/bin/node"
-	if _, err := os.Stat(nodeBin); err != nil {
-		nodeBin = "node"
-	}
-	bundled := "/octogee/scripts/bundled-entrypoints/openclaw-boot-sentinel.mjs"
-	if _, err := os.Stat(bundled); err == nil {
-		cmd := exec.CommandContext(ctx, nodeBin, bundled, "before-start")
-		cmd.Stdin = os.Stdin
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		return cmd.Run()
-	}
-	tsxBin := "/octogee/scripts/node_modules/.bin/tsx"
-	tsEntry := "/octogee/scripts/entrypoints/openclaw-boot-sentinel.ts"
-	cmd := exec.CommandContext(ctx, tsxBin, tsEntry, "before-start")
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
 }
 
 func RunPhase(ctx context.Context, phase string, hasPhase bool, opts Options) error {
@@ -230,14 +217,14 @@ func RunPhase(ctx context.Context, phase string, hasPhase bool, opts Options) er
 
 	var claim fleetbroker.OpenClawBootClaim
 	deadline := nowFn().Add(waitTimeout)
-	pendingRequest := ""
+	var pendingRequest *fleetbroker.SourceDoctorRequest
 	for {
 		c, claimErr := client.ClaimOpenClawBoot(ctx, fleetbroker.OpenClawBootClaimInput{
 			ReleaseKey:    releaseKey,
 			OpenClawBuild: build,
 		})
 		if claimErr != nil {
-			if pendingRequest != "" {
+			if pendingRequest != nil {
 				return fmt.Errorf("source Doctor claim failed while awaiting installed image proof: %w", claimErr)
 			}
 			if missingBrokerRoute(claimErr, claimPath) {
@@ -251,7 +238,7 @@ func RunPhase(ctx context.Context, phase string, hasPhase bool, opts Options) er
 		if reqErr != nil {
 			return reqErr
 		}
-		if pendingRequest != "" && (req == nil || req.RequestID != pendingRequest) {
+		if pendingRequest != nil && !reflect.DeepEqual(req, pendingRequest) {
 			return errors.New("source Doctor request changed while waiting for installed image proof")
 		}
 		if c.Action != "wait" {
@@ -261,7 +248,7 @@ func RunPhase(ctx context.Context, phase string, hasPhase bool, opts Options) er
 		if req == nil {
 			return errors.New("source Doctor image wait requires an explicit request")
 		}
-		pendingRequest = req.RequestID
+		pendingRequest = req
 		remaining := deadline.Sub(nowFn())
 		if remaining <= 0 {
 			return errors.New("source Doctor installed image proof wait timed out")
@@ -291,29 +278,28 @@ func RunPhase(ctx context.Context, phase string, hasPhase bool, opts Options) er
 		return nil
 	}
 
-	if opts.RepairSourceDoctor != nil {
-		logFn("[openclaw-boot] running explicitly requested source Doctor before gateway startup")
-		assertCurrent := func() error {
-			return client.AssertOpenClawDoctor(ctx, fleetbroker.OpenClawDoctorAssertInput{
-				ReleaseKey: releaseKey,
-				RequestID:  claim.SourceDoctor.RequestID,
-			})
+	repair := opts.RepairSourceDoctor
+	if repair == nil {
+		repair = func(ctx context.Context, req fleetbroker.SourceDoctorRequest, release string, assert func() error) error {
+			d := sourceDoctor{binary: openclawBin, env: lookup, assert: assert, ops: runtimerestore.NodeAnchorOps{LookupEnv: lookup}}
+			return d.repair(ctx, req, release, logFn)
 		}
-		if err := opts.RepairSourceDoctor(ctx, *claim.SourceDoctor, releaseKey, assertCurrent); err != nil {
-			return err
-		}
-		return client.CompleteOpenClawDoctor(ctx, fleetbroker.OpenClawDoctorCompleteInput{
-			ReleaseKey:       releaseKey,
-			RequestID:        claim.SourceDoctor.RequestID,
-			VerifiedAgentIDs: claim.SourceDoctor.AgentIDs,
+	}
+	logFn("[openclaw-boot] running explicitly requested source Doctor before gateway startup")
+	assertCurrent := func() error {
+		return client.AssertOpenClawDoctor(ctx, fleetbroker.OpenClawDoctorAssertInput{
+			ReleaseKey: releaseKey,
+			RequestID:  claim.SourceDoctor.RequestID,
 		})
 	}
-
-	nodeRunner := opts.NodeDoctorRunner
-	if nodeRunner == nil {
-		nodeRunner = defaultNodeDoctorRunner
+	if err := repair(ctx, *claim.SourceDoctor, releaseKey, assertCurrent); err != nil {
+		return err
 	}
-	return nodeRunner(ctx)
+	return client.CompleteOpenClawDoctor(ctx, fleetbroker.OpenClawDoctorCompleteInput{
+		ReleaseKey:       releaseKey,
+		RequestID:        claim.SourceDoctor.RequestID,
+		VerifiedAgentIDs: claim.SourceDoctor.AgentIDs,
+	})
 }
 
 func RunWithIO(ctx context.Context, args []string, opts Options, stderr io.Writer) int {
