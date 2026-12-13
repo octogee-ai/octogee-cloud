@@ -70,6 +70,10 @@ func (s *PostgresArtifactJobStore) tableName() string {
 	return pgx.Identifier{s.schema, "chat_artifact_jobs"}.Sanitize()
 }
 
+func (s *PostgresArtifactJobStore) deletionTable() string {
+	return pgx.Identifier{s.schema, "user_deletion_jobs"}.Sanitize()
+}
+
 func (s *PostgresArtifactJobStore) CreateIfAbsent(ctx context.Context, job ArtifactJob) (ArtifactJob, error) {
 	raw, err := json.Marshal(job)
 	if err != nil {
@@ -123,14 +127,15 @@ func (s *PostgresArtifactJobStore) Get(ctx context.Context, artifactID string) (
 
 func (s *PostgresArtifactJobStore) FindClaimable(ctx context.Context, nowISO string, limit int) ([]string, error) {
 	if limit <= 0 {
-		limit = 20
+		return nil, nil
 	}
 	q := fmt.Sprintf(
-		`SELECT artifact_id FROM %s
-		 WHERE status = 'queued' OR (status = 'processing' AND lease_expires_at <= $1)
-		 ORDER BY created_at ASC
+		`SELECT artifact_id FROM %s AS job
+		 WHERE (status = 'queued' OR (status = 'processing' AND lease_expires_at <= $1))
+           AND NOT EXISTS (SELECT 1 FROM %s WHERE uid=job.owner_uid AND status<>'verified')
+		 ORDER BY created_at,artifact_id
 		 LIMIT $2`,
-		s.tableName(),
+		s.tableName(), s.deletionTable(),
 	)
 	rows, err := s.pool.Query(ctx, q, nowISO, limit)
 	if err != nil {
@@ -172,6 +177,17 @@ func (s *PostgresArtifactJobStore) Transact(ctx context.Context, artifactID stri
 	next, err := update(current)
 	if err != nil {
 		return ArtifactJob{}, err
+	}
+	// Admission can arrive between queue selection and row locking. Keep
+	// existing leases renewable while refusing every new processing attempt.
+	if next.Status == "processing" && (current == nil || next.Attempt != current.Attempt) {
+		var deleting bool
+		if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM "+s.deletionTable()+" WHERE uid=$1 AND status<>'verified')", next.OwnerUID).Scan(&deleting); err != nil {
+			return ArtifactJob{}, err
+		}
+		if deleting {
+			return ArtifactJob{}, errNotClaimable
+		}
 	}
 	nextRaw, err := json.Marshal(next)
 	if err != nil {
