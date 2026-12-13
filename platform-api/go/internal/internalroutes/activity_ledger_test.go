@@ -7,12 +7,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/brokers"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/publicroutes"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/voice"
 )
 
 func exerciseActivityLedger(t *testing.T, db *platformstate.Store) {
@@ -96,8 +99,9 @@ func exerciseActivityAccess(t *testing.T, db *platformstate.Store) {
 	for id, mm := range map[string]string{"coachMattermost": agent, "mattermost": caller} {
 		must(db.Secrets.Put(ctx, "u1", platformstate.UserSecret{Kind: platformstate.SecretKindOf(id), SecretID: id, MattermostUserID: &mm, PersonalToken: "fixture"}))
 	}
-	must(db.Gateways.PatchRoot(ctx, "gw1", obj{"liveRelease": 1}, nil))
+	must(db.Gateways.PatchRoot(ctx, "gw1", obj{"liveRelease": 1, "builderAccess": obj{"controlIdentity": "per-user", "controlUiEnabled": true}}, nil))
 	must(db.FleetRegistry.Patch(ctx, "gw1", obj{"heartbeat": obj{"internalUrl": "ws://gateway:18789"}}, nil))
+	var posts atomic.Int32
 	mm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer fixture" {
 			w.WriteHeader(403)
@@ -109,6 +113,22 @@ func exerciseActivityAccess(t *testing.T, db *platformstate.Store) {
 			v = obj{"id": ch, "name": "alice-general", "type": "P", "team_id": "team", "delete_at": 0}
 		case "channels/" + ch + "/members/" + caller, "channels/" + ch + "/members/" + agent:
 			v = obj{"user_id": r.URL.Path[len(r.URL.Path)-26:], "channel_id": ch}
+		case "posts":
+			var b obj
+			if r.Method != "POST" || json.NewDecoder(r.Body).Decode(&b) != nil || b["channel_id"] != ch {
+				w.WriteHeader(400)
+				return
+			}
+			posts.Add(1)
+			if b["root_id"] == "" {
+				v = obj{"id": thread, "channel_id": ch, "root_id": "", "user_id": agent}
+			} else if b["message"] == "🎙 fixture" && b["root_id"] == thread {
+				v = obj{"id": post, "channel_id": ch, "root_id": thread, "user_id": caller}
+			} else {
+				w.WriteHeader(400)
+				return
+			}
+			w.WriteHeader(201)
 		case "posts/" + thread:
 			v = obj{"id": thread, "channel_id": ch, "delete_at": 0, "root_id": ""}
 		case "posts/" + post:
@@ -130,8 +150,8 @@ func exerciseActivityAccess(t *testing.T, db *platformstate.Store) {
 			sent++
 			return nil
 		}}
-	h := brokers.NewOpenClawRuntimeHandler(deps)
-	call := func(path string, body obj, code int, want string) {
+	var h http.Handler = brokers.NewOpenClawRuntimeHandler(deps)
+	call := func(path string, body obj, code int, want string) obj {
 		t.Helper()
 		raw, err := json.Marshal(body)
 		must(err)
@@ -142,6 +162,9 @@ func exerciseActivityAccess(t *testing.T, db *platformstate.Store) {
 		if rec.Code != code || !strings.Contains(rec.Body.String(), want) {
 			t.Fatalf("%s: %d %s", path, rec.Code, rec.Body)
 		}
+		var data obj
+		must(json.Unmarshal(rec.Body.Bytes(), &data))
+		return data
 	}
 	agentID := "octogee-alice-coach"
 	key := "agent:" + agentID + ":mattermost:group:" + ch
@@ -177,6 +200,46 @@ func exerciseActivityAccess(t *testing.T, db *platformstate.Store) {
 	delete(scope, "expectedAgentId")
 	scope["workspaceSlug"] = "alice"
 	scope["sessionKey"] = key
-	create("voice", "voice-ws")
-	call("/ws/redeem", obj{"ticketId": "voice", "purpose": "voice-ws"}, 200, "voiceGrantExpiresAt")
+	vs := &voice.PlatformStateVoiceStore{Store: db}
+	for _, id := range []string{"voice", "v1", "v2", "v3", "v4", "v5"} {
+		err := vs.CreateGatewayTicket(ctx, platformstate.GatewayTicket{TicketID: id, UID: "u1", GatewayID: "gw1", ExpiresAt: time.Now().Add(30 * time.Second).UnixMilli(), Grant: obj{"purpose": "voice-ws", "payload": scope}})
+		if id == "v5" && err == nil {
+			t.Fatal("voice ticket cap not applied")
+		}
+		if id != "v5" {
+			must(err)
+		}
+	}
+	claim := publicroutes.ToolConversationClaim{UID: "u1", GatewayID: "gw1", ChannelID: ch, Purpose: "conversation", ThreadRootPostID: thread}
+	tool, err := deps.ToolConversation(ctx, claim)
+	must(err)
+	if tool != nil {
+		t.Fatalf("unapproved workspace access %v", tool)
+	}
+	deps.ReadSizingKey = func(context.Context, string) (string, error) { return "paid", nil }
+	tool, err = deps.ToolConversation(ctx, claim)
+	must(err)
+	if tool["sessionKey"] != key || tool["threadRootPostId"] != thread {
+		t.Fatalf("wrong tool conversation %v", tool)
+	}
+	started, err := deps.StartVoiceConversation(ctx, "u1", ch, "")
+	must(err)
+	if started == nil || !started.NativeInterrupt || started.ThreadRootPostID != thread {
+		t.Fatalf("start voice: %+v", started)
+	}
+	reply = call("/ws/redeem", obj{"ticketId": "voice", "purpose": "voice-ws"}, 200, "voiceGrantExpiresAt")
+	grant := reply["voiceGrant"]
+	h = voice.NewVoiceConversationHandler(voice.VoiceConversationDeps{Store: &voice.PlatformStateVoiceStore{Store: db}, ResolveConversation: deps.VoiceConversation})
+	call("/conversation", obj{"uid": "u1", "gatewayId": "gw1", "channelId": ch, "threadRootPostId": thread}, 200, key)
+	binding := obj{"voiceGrant": grant, "sessionId": "session1"}
+	call("/bind", binding, 200, caller)
+	call("/bind", obj{"voiceGrant": grant, "sessionId": "session2"}, 403, "forbidden")
+	turn := obj{"voiceGrant": grant, "sessionId": "session1", "turnId": "t1", "text": "fixture"}
+	call("/turn", turn, 200, post)
+	call("/turn", turn, 200, caller)
+	call("/end", binding, 200, "revoked")
+	call("/turn", turn, 403, "forbidden")
+	if posts.Load() != 2 {
+		t.Fatal("duplicate post")
+	}
 }

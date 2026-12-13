@@ -19,6 +19,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/k8sauth"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/productpolicy"
 	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/core/go/usageledger"
@@ -292,19 +293,22 @@ func main() {
 		logger.Error("Invalid feature flag configuration", servicelogger.Fields{"error": ferr.Error()})
 		os.Exit(1)
 	}
-	readSizingKey := func(ctx context.Context, uid string) (string, error) {
-		u, uerr := store.Users.Get(ctx, uid)
-		if uerr != nil || u == nil || u.Gateway == nil {
-			return "", uerr
-		}
-		return u.Gateway.GatewayProfile, nil
+	sizingEnv := map[string]string{"PRODUCT_SIZING_KEYS_URL": os.Getenv("PRODUCT_SIZING_KEYS_URL")}
+	if v := os.Getenv("PRODUCT_MODEL_ACCESS_TOKEN_PATH"); v != "" {
+		sizingEnv["PRODUCT_MODEL_ACCESS_TOKEN_PATH"] = v
+	}
+	readSizingKey, err := productpolicy.SizingKeysFromEnv(sizingEnv)
+	if err != nil {
+		logger.Error("Invalid sizing policy configuration")
+		os.Exit(1)
 	}
 	apiPublicURL := strings.TrimSpace(os.Getenv("API_PUBLIC_URL"))
 
 	userGWAdapter := &userGatewaysStoreAdapter{store: store, pool: pool}
 	mmProxyAdapter := &mmProxyStoreAdapter{store: store}
 	runtimeDeps := brokers.OpenClawRuntimeDeps{
-		DB: store, Store: &brokers.RuntimeStore{DB: store}, MMInternalURL: mmURL,
+		ReadSizingKey: readSizingKey,
+		DB:            store, Store: &brokers.RuntimeStore{DB: store}, MMInternalURL: mmURL,
 		ModelLabels: map[string]string{},
 		ReadModelAccess: func(ctx context.Context, uid string) (string, error) {
 			if productModelAccess != nil {
@@ -355,7 +359,7 @@ func main() {
 		Store:                   userGWAdapter,
 		ReadSizingKey:           readSizingKey,
 		VerifyToken:             userVerifier,
-		ResolveToolConversation: resolveToolConversationFn(store, pool, userGWAdapter, readSizingKey),
+		ResolveToolConversation: runtimeDeps.ToolConversation,
 		UserAccessLimiter:       middleware.NewRateLimiter(360, time.Minute, nil, logger),
 		ToolConvLimiter:         middleware.NewRateLimiter(1200, time.Minute, nil, logger),
 	})
@@ -383,7 +387,7 @@ func main() {
 		Logger:       logger,
 	})
 	voiceConvRoutes := voice.NewVoiceConversationHandler(voice.VoiceConversationDeps{
-		Store: voiceTicketStore,
+		Store: voiceTicketStore, ResolveConversation: runtimeDeps.VoiceConversation,
 	})
 	combinedVoiceInternalMux := http.NewServeMux()
 	combinedVoiceInternalMux.Handle("/status", voiceRelayRoutes)
@@ -395,7 +399,7 @@ func main() {
 	combinedVoiceInternalMux.Handle("/archive", voiceConvRoutes)
 
 	voicePublicHandler := voice.NewPublicVoiceHandler(voice.VoiceRoutesDeps{
-		Store:          voiceTicketStore,
+		Store: voiceTicketStore, ResolveConversation: runtimeDeps.StartVoiceConversation, ResolveChannel: runtimeDeps.VoiceChannel,
 		FeaturePolicy:  featurePolicy,
 		Catalog:        voiceCatalog,
 		VerifyToken:    userVerifier,
@@ -939,74 +943,6 @@ func whiteboardTargetResolver(store *platformstate.Store, pool *pgxpool.Pool) wh
 			}
 		}
 		return whiteboard.TargetResolution{Status: http.StatusForbidden, Error: "Access denied"}, nil
-	}
-}
-
-func resolveToolConversationFn(
-	store *platformstate.Store,
-	pool *pgxpool.Pool,
-	gwStore publicroutes.UserGatewaysStore,
-	readSizingKey func(ctx context.Context, uid string) (string, error),
-) func(ctx context.Context, claim publicroutes.ToolConversationClaim) (map[string]any, error) {
-	return func(ctx context.Context, claim publicroutes.ToolConversationClaim) (map[string]any, error) {
-		if pool == nil || store == nil {
-			return nil, nil
-		}
-		var wsSlug, projSlug string
-		var archivedAt *int64
-		err := pool.QueryRow(
-			ctx,
-			`SELECT workspace_slug, project_slug, archived_at FROM platform.workspace_channels WHERE channel_id = $1 OR channel_host_channel_id = $1 LIMIT 1`,
-			claim.ChannelID,
-		).Scan(&wsSlug, &projSlug, &archivedAt)
-		if err != nil || wsSlug == "" || projSlug != "" || archivedAt != nil {
-			return nil, nil
-		}
-		ws, err := store.Workspaces.Get(ctx, wsSlug)
-		if err != nil || ws == nil {
-			return nil, err
-		}
-		owner, err := store.Users.Get(ctx, ws.OwnerUID)
-		caller, uerr := store.Users.Get(ctx, claim.UID)
-		if err != nil || uerr != nil || owner == nil || caller == nil {
-			return nil, nil
-		}
-		if owner.AccountLifecycle != nil && owner.AccountLifecycle.Status != "" && owner.AccountLifecycle.Status != "active" {
-			return nil, nil
-		}
-		if caller.AccountLifecycle != nil && caller.AccountLifecycle.Status != "" && caller.AccountLifecycle.Status != "active" {
-			return nil, nil
-		}
-		root, err := store.Gateways.GetRoot(ctx, claim.GatewayID)
-		if err != nil || root == nil {
-			return nil, nil
-		}
-		sizingKey, _ := readSizingKey(ctx, ws.OwnerUID)
-		if !publicroutes.PerUserControlIdentity(root) || sizingKey == "" {
-			return nil, nil
-		}
-		scope := publicroutes.GatewayWorkspaceScope{GatewayID: claim.GatewayID, WorkspaceSlug: ws.Slug, OwnerUID: ws.OwnerUID}
-		access, err := publicroutes.ResolvePrincipalAccess(ctx, gwStore, scope, claim.UID, sizingKey)
-		if err != nil || access.Kind == "denied" {
-			return nil, nil
-		}
-		callerMM := ""
-		if caller.MattermostUserID != nil {
-			callerMM = *caller.MattermostUserID
-		}
-		out := map[string]any{
-			"uid":            claim.UID,
-			"gatewayId":      claim.GatewayID,
-			"workspaceSlug":  ws.Slug,
-			"channelId":      claim.ChannelID,
-			"callerMmUserId": callerMM,
-		}
-		if claim.Purpose != "control" {
-			agentID := "octogee-" + ws.Slug + "-coach"
-			out["agentId"] = agentID
-			out["sessionKey"] = "agent:" + agentID + ":mattermost:channel:" + claim.ChannelID
-		}
-		return out, nil
 	}
 }
 

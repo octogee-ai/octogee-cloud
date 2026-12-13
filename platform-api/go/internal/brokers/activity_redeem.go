@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -35,6 +34,7 @@ func (d OpenClawRuntimeDeps) redeem(w http.ResponseWriter, ctx context.Context, 
 	payload, _ := t.Grant["payload"].(map[string]any)
 	owner := t.UID
 	var scope record
+	var selected *conversation
 	voice := purpose == "voice-ws"
 	if _, scoped := payload["channelId"]; scoped || voice {
 		c, e := d.conversation(ctx, t.UID, strField(payload, "channelId"), strField(payload, "threadRootPostId"))
@@ -54,15 +54,11 @@ func (d OpenClawRuntimeDeps) redeem(w http.ResponseWriter, ctx context.Context, 
 		}
 		result["expectedAgentId"] = c.agent
 		if voice {
-			if payload["workspaceSlug"] != c.lane.slug || scope["threadRootPostId"] == nil || strings.Contains(strField(scope, "sessionKey"), ":direct:") || c.lane.pid != "" && c.agent != "octogee-"+c.lane.slug+"-proj-"+c.lane.pid+"-coach" {
+			if payload["workspaceSlug"] != c.lane.slug || scope["threadRootPostId"] == nil {
 				server.WriteError(w, 403, "forbidden")
 				return
 			}
-			role, e := d.role(ctx, c.lane, t.UID, c.caller)
-			if e != nil || role == "" {
-				server.WriteError(w, 403, "forbidden")
-				return
-			}
+			selected = c
 			result["voiceConversation"] = record{"workspaceSlug": c.lane.slug, "ownerUid": owner, "channelId": scope["channelId"], "threadRootPostId": scope["threadRootPostId"], "sessionKey": scope["sessionKey"]}
 		} else {
 			if payload["expectedAgentId"] != c.agent {
@@ -96,6 +92,23 @@ func (d OpenClawRuntimeDeps) redeem(w http.ResponseWriter, ctx context.Context, 
 		}
 		if scope == nil {
 			result["expectedAgentId"] = "octogee-" + *mirror.Slug + "-coach"
+		}
+		if voice {
+			if tx == nil {
+				return errBinding
+			}
+			local := d
+			local.DB = tx
+			local.Store = store
+			lane, e := local.lane(ctx, strField(scope, "channelId"))
+			if e != nil || !lane.usable() || lane.slug != selected.lane.slug || lane.pid != selected.lane.pid || lane.workspace.OwnerUID != owner {
+				return errBinding
+			}
+			live := *selected
+			live.lane = lane
+			if e = local.authorizeVoice(ctx, &live, t.UID); e != nil {
+				return e
+			}
 		}
 		root, e := store.GetGatewayRoot(ctx, gw)
 		if e != nil || root == nil {

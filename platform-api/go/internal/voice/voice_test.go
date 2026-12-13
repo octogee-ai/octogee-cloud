@@ -273,18 +273,23 @@ func (f *fakeVoiceTicketStore) GetGatewayTicket(_ context.Context, id string) (*
 		return nil, nil
 	}
 	cp := t
+	data, _ := json.Marshal(t.Grant)
+	cp.Grant = nil
+	if err := json.Unmarshal(data, &cp.Grant); err != nil {
+		return nil, err
+	}
 	return &cp, nil
 }
 
-func (f *fakeVoiceTicketStore) PatchGatewayTicketGrant(_ context.Context, id string, patch map[string]any) error {
+func (f *fakeVoiceTicketStore) UpdateGrant(_ context.Context, id string, change func(*platformstate.GatewayTicket) error) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	t, ok := f.tickets[id]
 	if !ok {
 		return errors.New("not found")
 	}
-	for k, v := range patch {
-		t.Grant[k] = v
+	if err := change(&t); err != nil {
+		return err
 	}
 	f.tickets[id] = t
 	return nil
@@ -338,6 +343,14 @@ func TestPublicVoiceAndConversationRoutes(t *testing.T) {
 		t.Fatalf("POST /ticket failed: %d %s", tRec.Code, tRec.Body.String())
 	}
 
+	var minted struct{ WsTicket string }
+	if err := json.Unmarshal(tRec.Body.Bytes(), &minted); err != nil {
+		t.Fatal(err)
+	}
+	issued, err := store.GetGatewayTicket(t.Context(), minted.WsTicket)
+	if err != nil || issued == nil || issued.Grant["purpose"] != "voice-ws" || issued.Grant["payload"].(map[string]any)["channelId"] != chID {
+		t.Fatal("voice ticket contract")
+	}
 	pReq := httptest.NewRequest(http.MethodPost, "/preview", strings.NewReader(`{"voice":"marin","name":"Octo"}`))
 	pReq.Header.Set("Authorization", "Bearer u1-tok")
 	pRec := httptest.NewRecorder()
@@ -354,18 +367,33 @@ func TestPublicVoiceAndConversationRoutes(t *testing.T) {
 		GatewayID: "gw-1",
 		ExpiresAt: time.Now().Add(10 * time.Minute).UnixMilli(),
 		Grant: map[string]any{
+			"purpose": "voice.turn.post", "workspaceSlug": "alice", "ownerUid": "u1", "agentId": "octogee-alice-coach", "sessionKey": "agent:octogee-alice-coach:mattermost:channel:" + chID, "turns": fields{}, "createdAt": time.Now().UnixMilli(),
 			"channelId":        chID,
 			"threadRootPostId": "root1234567890123456789012",
 		},
 	})
 
+	calls := 0
+	caller, agent := strings.Repeat("u", 26), strings.Repeat("a", 26)
 	convH := NewVoiceConversationHandler(VoiceConversationDeps{
 		Store: store,
-		CreatePost: func(_ context.Context, cid, rid, msg string, _ map[string]any) (map[string]any, error) {
-			return map[string]any{"id": "post1234567890123456789012", "channel_id": cid, "root_id": rid}, nil
+		ResolveConversation: func(ctx context.Context, uid, cid, rid string) (*VoiceChannelScope, error) {
+			return &VoiceChannelScope{UID: uid, CallerMMUserID: caller, AgentID: "octogee-alice-coach", AgentMMUserID: agent, GatewayID: "gw-1", WorkspaceSlug: "alice", OwnerUID: uid, ChannelID: cid, ThreadRootPostID: rid, SessionKey: "agent:octogee-alice-coach:mattermost:channel:" + cid,
+				Post: func(ctx context.Context, asAgent bool, msg string, props fields) (fields, error) {
+					calls++
+					author := caller
+					if asAgent {
+						author = agent
+						if strings.Contains(msg, "@") || !strings.Contains(msg, "＠test") {
+							t.Fatal(msg)
+						}
+					} else if msg != "🎙 hello world" {
+						t.Fatal(msg)
+					}
+					return fields{"id": "post1234567890123456789012", "channel_id": cid, "root_id": rid, "user_id": author}, nil
+				}}, nil
 		},
 	})
-
 	withGateway := func(req *http.Request) *http.Request {
 		return req.WithContext(middleware.WithBoundTenant(req.Context(), middleware.BoundTenant{Kind: "gateway", GatewayID: "gw-1"}))
 	}
@@ -386,7 +414,30 @@ func TestPublicVoiceAndConversationRoutes(t *testing.T) {
 
 	var postOut map[string]any
 	_ = json.Unmarshal(turnRec.Body.Bytes(), &postOut)
-	if postOut["channelId"] != chID {
+	if postOut["channelId"] != chID || postOut["userId"] != caller || !strings.Contains(bindRec.Body.String(), caller) {
 		t.Fatalf("unexpected postOut: %v", postOut)
+	}
+	for _, tc := range []struct {
+		path, extra string
+		code        int
+	}{
+		{"bind", `"sessionId":"sess-2"`, 403},
+		{"turn", `"sessionId":"sess-1","turnId":"t1","text":"hello world"`, 200},
+		{"turn", `"sessionId":"sess-1","turnId":"t1","text":"mismatch"`, 409},
+		{"archive", `"sessionId":"sess-1","entries":[],"truncated":false`, 400},
+		{"archive", `"sessionId":"sess-1","entries":[{"transcriptId":"tr1","role":"user","text":"@test"}],"truncated":false`, 200},
+		{"archive", `"sessionId":"sess-1","entries":[{"transcriptId":"tr1","role":"user","text":"@test"}],"truncated":false`, 200},
+		{"end", `"sessionId":"sess-2"`, 403},
+		{"end", `"sessionId":"sess-1"`, 200},
+		{"bind", `"sessionId":"sess-1"`, 403},
+	} {
+		rec := httptest.NewRecorder()
+		convH.ServeHTTP(rec, withGateway(httptest.NewRequest(http.MethodPost, "/"+tc.path, strings.NewReader(`{"voiceGrant":"`+grantSecret+`",`+tc.extra+`}`))))
+		if rec.Code != tc.code {
+			t.Fatalf("%s: %d %s", tc.path, rec.Code, rec.Body)
+		}
+	}
+	if calls != 2 {
+		t.Fatalf("got %d posts", calls)
 	}
 }

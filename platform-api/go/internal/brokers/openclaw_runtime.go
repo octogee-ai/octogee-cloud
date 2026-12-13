@@ -32,6 +32,7 @@ type OpenClawRuntimeStore interface {
 }
 
 type OpenClawRuntimeDeps struct {
+	ReadSizingKey     func(context.Context, string) (string, error)
 	MMInternalURL     string
 	ModelLabels       map[string]string
 	Store             OpenClawRuntimeStore

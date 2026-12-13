@@ -1,6 +1,7 @@
 package brokers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -13,14 +14,31 @@ import (
 )
 
 func (d OpenClawRuntimeDeps) mmRead(ctx context.Context, token, path string, to any) error {
+	return d.mmCall(ctx, token, path, nil, to)
+}
+
+func (d OpenClawRuntimeDeps) mmCall(ctx context.Context, token, path string, post record, to any) error {
 	if token == "" || d.MMInternalURL == "" {
 		return errBinding
 	}
-	req, err := http.NewRequestWithContext(ctx, "GET", strings.TrimRight(d.MMInternalURL, "/")+"/api/v4/"+path, nil)
+	method := "GET"
+	var body io.Reader
+	if post != nil {
+		data, err := json.Marshal(post)
+		if err != nil {
+			return err
+		}
+		method = "POST"
+		body = bytes.NewReader(data)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(d.MMInternalURL, "/")+"/api/v4/"+path, body)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
+	if post != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	client := http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -30,7 +48,7 @@ func (d OpenClawRuntimeDeps) mmRead(ctx context.Context, token, path string, to 
 	if resp.StatusCode == 403 || resp.StatusCode == 404 {
 		return errBinding
 	}
-	if resp.StatusCode != 200 {
+	if resp.StatusCode != 200 && (post == nil || resp.StatusCode != 201) {
 		return errMissing
 	}
 	return json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(to)
@@ -53,6 +71,7 @@ type conversation struct {
 	scope                record
 	lane                 *chatLane
 	caller, agent, token string
+	coach, coachToken    string
 }
 
 func (d OpenClawRuntimeDeps) conversation(ctx context.Context, uid, id, root string) (*conversation, error) {
@@ -141,7 +160,7 @@ func (d OpenClawRuntimeDeps) conversation(ctx context.Context, uid, id, root str
 	default:
 		return nil, errBinding
 	}
-	return &conversation{scope, lane, userID, agent, token}, nil
+	return &conversation{scope: scope, lane: lane, caller: userID, agent: agent, token: token, coach: coach, coachToken: strField(identity, "coachToken")}, nil
 }
 func (d OpenClawRuntimeDeps) ActivityScope(ctx context.Context, uid, id, root string) (record, error) {
 	access, err := d.conversation(ctx, uid, id, root)

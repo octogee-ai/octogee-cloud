@@ -2,13 +2,9 @@ package voice
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"os"
 	"regexp"
@@ -26,7 +22,7 @@ const (
 	talkTicketPurpose  = "voice-ws"
 	voiceGrantTTL      = 30 * time.Minute
 	voiceGrantMaxTurns = 256
-	voiceTicketTTL     = 120 * time.Second
+	voiceTicketTTL     = 30 * time.Second
 	flagVoiceTalk      = publicroutes.FeatureFlagKey("release-voice-talk")
 )
 
@@ -36,13 +32,21 @@ var (
 	gwIDValidRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 )
 
+type VoicePostFunc func(ctx context.Context, asAgent bool, message string, props map[string]any) (map[string]any, error)
+
 type VoiceChannelScope struct {
-	GatewayID        string `json:"gatewayId"`
-	WorkspaceSlug    string `json:"workspaceSlug,omitempty"`
-	OwnerUID         string `json:"ownerUid,omitempty"`
-	ChannelID        string `json:"channelId"`
-	ThreadRootPostID string `json:"threadRootPostId,omitempty"`
-	SessionKey       string `json:"sessionKey,omitempty"`
+	UID              string        `json:"uid"`
+	AgentID          string        `json:"agentId"`
+	CallerMMUserID   string        `json:"callerMmUserId"`
+	AgentMMUserID    string        `json:"-"`
+	NativeInterrupt  bool          `json:"nativeInterrupt"`
+	Post             VoicePostFunc `json:"-"`
+	GatewayID        string        `json:"gatewayId"`
+	WorkspaceSlug    string        `json:"workspaceSlug,omitempty"`
+	OwnerUID         string        `json:"ownerUid,omitempty"`
+	ChannelID        string        `json:"channelId"`
+	ThreadRootPostID string        `json:"threadRootPostId,omitempty"`
+	SessionKey       string        `json:"sessionKey,omitempty"`
 }
 
 type VoiceRoutesDeps struct {
@@ -62,36 +66,11 @@ type VoiceRoutesDeps struct {
 type VoiceRoutesStore interface {
 	CreateGatewayTicket(ctx context.Context, ticket platformstate.GatewayTicket) error
 	GetGatewayTicket(ctx context.Context, ticketID string) (*platformstate.GatewayTicket, error)
-	PatchGatewayTicketGrant(ctx context.Context, ticketID string, patch map[string]any) error
+	UpdateGrant(ctx context.Context, id string, change func(*platformstate.GatewayTicket) error) error
 }
 
 type PlatformStateVoiceStore struct {
 	Store *platformstate.Store
-}
-
-func (s *PlatformStateVoiceStore) CreateGatewayTicket(ctx context.Context, t platformstate.GatewayTicket) error {
-	return s.Store.Access.CreateGatewayTicket(ctx, t)
-}
-
-func (s *PlatformStateVoiceStore) GetGatewayTicket(ctx context.Context, id string) (*platformstate.GatewayTicket, error) {
-	return s.Store.Access.GetGatewayTicket(ctx, id)
-}
-
-func (s *PlatformStateVoiceStore) PatchGatewayTicketGrant(ctx context.Context, id string, patch map[string]any) error {
-	existing, err := s.Store.Access.GetGatewayTicket(ctx, id)
-	if err != nil || existing == nil {
-		return errors.New("voice grant not found")
-	}
-	merged := make(map[string]any, len(existing.Grant)+len(patch))
-	for k, v := range existing.Grant {
-		merged[k] = v
-	}
-	for k, v := range patch {
-		merged[k] = v
-	}
-	existing.Grant = merged
-	_ = s.Store.Access.DeleteGatewayTicket(ctx, id, existing.Revision)
-	return s.Store.Access.CreateGatewayTicket(ctx, *existing)
 }
 
 func evaluateVoiceTalkAccess(ctx context.Context, policy *publicroutes.FeaturePolicy, user middleware.AuthUser, logCtx string) string {
@@ -211,29 +190,28 @@ func NewPublicVoiceHandler(deps VoiceRoutesDeps) http.Handler {
 			server.WriteError(w, http.StatusInternalServerError, "voice scope mismatch")
 			return
 		}
-		var randBuf [24]byte
-		_, _ = rand.Read(randBuf[:])
-		ticketStr := base64.RawURLEncoding.EncodeToString(randBuf[:])
-		if deps.Store != nil {
-			sum := sha256.Sum256([]byte(ticketStr))
-			err := deps.Store.CreateGatewayTicket(r.Context(), platformstate.GatewayTicket{
-				TicketID:  hex.EncodeToString(sum[:]),
-				UID:       user.UID,
-				GatewayID: scope.GatewayID,
-				ExpiresAt: nowFn().Add(voiceTicketTTL).UnixMilli(),
-				Grant: map[string]any{
-					"purpose":          talkTicketPurpose,
-					"workspaceSlug":    scope.WorkspaceSlug,
-					"ownerUid":         scope.OwnerUID,
-					"channelId":        scope.ChannelID,
-					"threadRootPostId": scope.ThreadRootPostID,
-					"sessionKey":       scope.SessionKey,
-				},
-			})
-			if err != nil {
-				server.WriteError(w, http.StatusInternalServerError, "ticket_store_failed")
+		ticketStr := server.NewTicketID()
+		if deps.Store == nil {
+			server.WriteError(w, 503, "voice_conversation_unavailable")
+			return
+		}
+		if err := deps.Store.CreateGatewayTicket(r.Context(), platformstate.GatewayTicket{
+			TicketID: ticketStr, UID: user.UID, GatewayID: scope.GatewayID, ExpiresAt: nowFn().Add(voiceTicketTTL).UnixMilli(),
+			Grant: map[string]any{"purpose": talkTicketPurpose, "payload": map[string]any{
+				"workspaceSlug": scope.WorkspaceSlug, "ownerUid": scope.OwnerUID, "channelId": scope.ChannelID, "threadRootPostId": scope.ThreadRootPostID, "sessionKey": scope.SessionKey,
+			}},
+		}); err != nil {
+			if errors.Is(err, errQuota) {
+				w.Header().Set("Retry-After", "300")
+				server.WriteError(w, 429, "voice_ticket_quota_exceeded")
 				return
 			}
+			if errors.Is(err, errLimit) {
+				server.WriteError(w, 429, "too_many_voice_tickets")
+				return
+			}
+			server.WriteError(w, 500, "ticket_store_failed")
+			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		server.WriteJSON(w, http.StatusOK, map[string]any{
@@ -326,7 +304,6 @@ func NewPublicVoiceHandler(deps VoiceRoutesDeps) http.Handler {
 type VoiceConversationDeps struct {
 	Store               VoiceRoutesStore
 	ResolveConversation func(ctx context.Context, uid, channelID, threadRootPostID string) (*VoiceChannelScope, error)
-	CreatePost          func(ctx context.Context, channelID, rootID, message string, props map[string]any) (map[string]any, error)
 	Now                 func() time.Time
 }
 
@@ -373,203 +350,8 @@ func NewVoiceConversationHandler(deps VoiceConversationDeps) http.Handler {
 		server.WriteJSON(w, http.StatusOK, scope)
 	})
 
-	mux.HandleFunc("POST /bind", func(w http.ResponseWriter, r *http.Request) {
-		bound, ok := middleware.BoundTenantFromContext(r.Context())
-		body, err := server.ReadJSONMap(r)
-		if !ok || bound.Kind != "gateway" || err != nil || deps.Store == nil {
-			server.WriteError(w, http.StatusForbidden, "voice_grant_forbidden")
-			return
-		}
-		vg, _ := body["voiceGrant"].(string)
-		sessID, _ := body["sessionId"].(string)
-		ticketID, okHash := voiceGrantHash(vg)
-		if !okHash || sessID == "" || len(sessID) > 128 {
-			server.WriteError(w, http.StatusForbidden, "voice_grant_forbidden")
-			return
-		}
-		ticket, err := deps.Store.GetGatewayTicket(r.Context(), ticketID)
-		if err != nil || ticket == nil || ticket.GatewayID != bound.GatewayID || ticket.ExpiresAt <= nowFn().UnixMilli() {
-			server.WriteError(w, http.StatusForbidden, "voice_grant_forbidden")
-			return
-		}
-		if curSess, _ := ticket.Grant["sessionId"].(string); curSess != "" && curSess != sessID {
-			server.WriteError(w, http.StatusForbidden, "voice_grant_forbidden")
-			return
-		}
-		if ticket.Grant["revokedAt"] != nil {
-			server.WriteError(w, http.StatusForbidden, "voice_grant_forbidden")
-			return
-		}
-		if perr := deps.Store.PatchGatewayTicketGrant(r.Context(), ticketID, map[string]any{"sessionId": sessID}); perr != nil {
-			server.WriteError(w, http.StatusForbidden, "voice_grant_forbidden")
-			return
-		}
-		out := map[string]any{
-			"uid":              ticket.UID,
-			"gatewayId":        ticket.GatewayID,
-			"sessionId":        sessID,
-			"expiresAt":        ticket.ExpiresAt,
-			"channelId":        ticket.Grant["channelId"],
-			"threadRootPostId": ticket.Grant["threadRootPostId"],
-		}
-		w.Header().Set("Cache-Control", "no-store")
-		server.WriteJSON(w, http.StatusOK, out)
-	})
-
-	mux.HandleFunc("POST /end", func(w http.ResponseWriter, r *http.Request) {
-		bound, ok := middleware.BoundTenantFromContext(r.Context())
-		body, err := server.ReadJSONMap(r)
-		if !ok || bound.Kind != "gateway" || err != nil || deps.Store == nil {
-			server.WriteError(w, http.StatusForbidden, "voice_grant_forbidden")
-			return
-		}
-		vg, _ := body["voiceGrant"].(string)
-		ticketID, okHash := voiceGrantHash(vg)
-		if !okHash {
-			server.WriteError(w, http.StatusForbidden, "voice_grant_forbidden")
-			return
-		}
-		ticket, err := deps.Store.GetGatewayTicket(r.Context(), ticketID)
-		if err != nil || ticket == nil || ticket.GatewayID != bound.GatewayID {
-			server.WriteError(w, http.StatusForbidden, "voice_grant_forbidden")
-			return
-		}
-		_ = deps.Store.PatchGatewayTicketGrant(r.Context(), ticketID, map[string]any{"revokedAt": nowFn().UnixMilli()})
-		w.Header().Set("Cache-Control", "no-store")
-		server.WriteJSON(w, http.StatusOK, map[string]any{"revoked": true})
-	})
-
-	mux.HandleFunc("POST /turn", func(w http.ResponseWriter, r *http.Request) {
-		bound, ok := middleware.BoundTenantFromContext(r.Context())
-		body, err := server.ReadJSONMap(r)
-		if !ok || bound.Kind != "gateway" || err != nil || deps.Store == nil {
-			server.WriteError(w, http.StatusForbidden, "voice_grant_forbidden")
-			return
-		}
-		vg, _ := body["voiceGrant"].(string)
-		sessID, _ := body["sessionId"].(string)
-		turnID, _ := body["turnId"].(string)
-		text, _ := body["text"].(string)
-		ticketID, okHash := voiceGrantHash(vg)
-		if !okHash || sessID == "" || turnID == "" || strings.TrimSpace(text) == "" {
-			server.WriteError(w, http.StatusForbidden, "voice_grant_forbidden")
-			return
-		}
-		ticket, err := deps.Store.GetGatewayTicket(r.Context(), ticketID)
-		if err != nil || ticket == nil || ticket.GatewayID != bound.GatewayID || ticket.ExpiresAt <= nowFn().UnixMilli() || ticket.Grant["revokedAt"] != nil {
-			server.WriteError(w, http.StatusForbidden, "voice_grant_forbidden")
-			return
-		}
-		if curSess, _ := ticket.Grant["sessionId"].(string); curSess != sessID {
-			server.WriteError(w, http.StatusForbidden, "voice_grant_forbidden")
-			return
-		}
-		turns, _ := ticket.Grant["turns"].(map[string]any)
-		if turns == nil {
-			turns = map[string]any{}
-		}
-		digestSum := sha256.Sum256([]byte(text))
-		digest := hex.EncodeToString(digestSum[:])
-		if existing, exists := turns[turnID].(map[string]any); exists {
-			if existing["digest"] != digest {
-				server.WriteError(w, http.StatusConflict, "voice_turn_conflict")
-				return
-			}
-			if existing["state"] == "posted" {
-				server.WriteJSON(w, http.StatusOK, existing["post"])
-				return
-			}
-			server.WriteError(w, http.StatusConflict, "voice_turn_pending")
-			return
-		}
-		if len(turns) >= voiceGrantMaxTurns {
-			server.WriteError(w, http.StatusTooManyRequests, "voice_turn_limit")
-			return
-		}
-		if deps.CreatePost == nil {
-			server.WriteError(w, http.StatusBadGateway, "voice_turn_failed")
-			return
-		}
-		chID, _ := ticket.Grant["channelId"].(string)
-		rootID, _ := ticket.Grant["threadRootPostId"].(string)
-		post, perr := deps.CreatePost(r.Context(), chID, rootID, text, map[string]any{
-			"octogee": map[string]any{"kind": "voice-turn", "turnId": turnID},
-		})
-		if perr != nil {
-			server.WriteError(w, http.StatusBadGateway, "voice_turn_failed")
-			return
-		}
-		postID, _ := post["id"].(string)
-		result := map[string]any{
-			"postId":           postID,
-			"channelId":        chID,
-			"threadRootPostId": rootID,
-		}
-		turns[turnID] = map[string]any{"state": "posted", "digest": digest, "post": result}
-		_ = deps.Store.PatchGatewayTicketGrant(r.Context(), ticketID, map[string]any{"turns": turns})
-		w.Header().Set("Cache-Control", "no-store")
-		server.WriteJSON(w, http.StatusOK, result)
-	})
-
-	mux.HandleFunc("POST /archive", func(w http.ResponseWriter, r *http.Request) {
-		bound, ok := middleware.BoundTenantFromContext(r.Context())
-		body, err := server.ReadJSONMap(r)
-		if !ok || bound.Kind != "gateway" || err != nil || deps.Store == nil {
-			server.WriteError(w, http.StatusForbidden, "voice_grant_forbidden")
-			return
-		}
-		vg, _ := body["voiceGrant"].(string)
-		sessID, _ := body["sessionId"].(string)
-		ticketID, okHash := voiceGrantHash(vg)
-		if !okHash || sessID == "" {
-			server.WriteError(w, http.StatusForbidden, "voice_grant_forbidden")
-			return
-		}
-		ticket, err := deps.Store.GetGatewayTicket(r.Context(), ticketID)
-		if err != nil || ticket == nil || ticket.GatewayID != bound.GatewayID || ticket.Grant["revokedAt"] != nil {
-			server.WriteError(w, http.StatusForbidden, "voice_grant_forbidden")
-			return
-		}
-		if curSess, _ := ticket.Grant["sessionId"].(string); curSess != sessID {
-			server.WriteError(w, http.StatusForbidden, "voice_grant_forbidden")
-			return
-		}
-		if deps.CreatePost == nil {
-			server.WriteError(w, http.StatusBadGateway, "voice_archive_failed")
-			return
-		}
-		entries, _ := body["entries"].([]any)
-		var lines []string
-		lines = append(lines, "Voice call record", "")
-		for _, rawEntry := range entries {
-			m, ok := rawEntry.(map[string]any)
-			if !ok {
-				continue
-			}
-			role, _ := m["role"].(string)
-			label := "Coach"
-			if role == "user" {
-				label = "Participant"
-			}
-			txt, _ := m["text"].(string)
-			lines = append(lines, fmt.Sprintf("%s: %s", label, strings.TrimSpace(txt)))
-		}
-		chID, _ := ticket.Grant["channelId"].(string)
-		rootID, _ := ticket.Grant["threadRootPostId"].(string)
-		post, perr := deps.CreatePost(r.Context(), chID, rootID, strings.Join(lines, "\n"), map[string]any{
-			"octogee": map[string]any{"kind": "voice-archive"},
-		})
-		if perr != nil {
-			server.WriteError(w, http.StatusBadGateway, "voice_archive_failed")
-			return
-		}
-		postID, _ := post["id"].(string)
-		out := map[string]any{"postId": postID, "channelId": chID, "threadRootPostId": rootID}
-		w.Header().Set("Cache-Control", "no-store")
-		server.WriteJSON(w, http.StatusOK, out)
-	})
-
+	for _, op := range []string{"bind", "end", "turn", "archive"} {
+		mux.HandleFunc("POST /"+op, func(w http.ResponseWriter, r *http.Request) { deps.grantOperation(w, r, op, nowFn) })
+	}
 	return mux
 }
-
-var _ = json.Marshal
