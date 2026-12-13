@@ -292,19 +292,28 @@ func (r *rebuildRun) promote(ctx context.Context, tx *platformstate.Store) error
 	at := r.d.now().UnixMilli()
 	attempt := maps.Clone(r.op.RestoreAttempt)
 	promotion := nestedMap(attempt, "durableRebuildHomePromotion")
-	if !reflect.DeepEqual(nestedMap(attempt, "rebuildActivationScope"), activationScope(r.u)) || !reflect.DeepEqual(promotion["sourceHome"], r.sourceHome) || !reflect.DeepEqual(promotion["targetHome"], r.targetHome) || promotion["sourceInstanceId"] != r.sr.VM["instanceId"] || promotion["targetInstanceId"] != r.dr.VM["instanceId"] || r.sr.VM["status"] != "TERMINATED" || r.dr.OpenClawHealthyBuild == nil || r.dr.OpenClawHealthyBuild != r.payload["openclawSourceSha"] || !adminapi.RebuiltGuestInstalled(*r.dst, r.dr, r.payload, at) {
+	if !reflect.DeepEqual(nestedMap(attempt, "rebuildActivationScope"), activationScope(r.u)) || !reflect.DeepEqual(promotion["targetHome"], r.targetHome) || promotion["targetInstanceId"] != r.dr.VM["instanceId"] || r.dr.OpenClawHealthyBuild == nil || r.dr.OpenClawHealthyBuild != r.payload["openclawSourceSha"] || !adminapi.RebuiltGuestInstalled(*r.dst, r.dr, r.payload, at) {
 		return errRebuildOwner
 	}
-	retired := map[string]any{}
-	maps.Copy(retired, r.sr.VMHome)
-	retired["durableRebuildRetiredHome"] = map[string]any{"uid": r.uid, "operationId": r.id, "home": r.sourceHome, "instanceId": r.sr.VM["instanceId"]}
+	if r.sourcePodUID != "" {
+		if promotion["sourcePodUid"] != r.sourcePodUID || promotion["sourceHome"] != nil || promotion["sourceInstanceId"] != nil {
+			return errRebuildOwner
+		}
+	} else {
+		if !reflect.DeepEqual(promotion["sourceHome"], r.sourceHome) || promotion["sourceInstanceId"] != r.sr.VM["instanceId"] || r.sr.VM["status"] != "TERMINATED" || promotion["sourcePodUid"] != nil {
+			return errRebuildOwner
+		}
+		retired := map[string]any{}
+		maps.Copy(retired, r.sr.VMHome)
+		retired["durableRebuildRetiredHome"] = map[string]any{"uid": r.uid, "operationId": r.id, "home": r.sourceHome, "instanceId": r.sr.VM["instanceId"]}
+		if err := tx.FleetRegistry.Patch(ctx, r.from, map[string]any{"vmHome": retired}, &platformstate.FleetRegistryFence{Revision: r.sr.Revision}); err != nil {
+			return err
+		}
+	}
 	target := maps.Clone(r.dr.VMHome)
 	candidate := maps.Clone(nestedMap(target, "durableRebuildCandidate"))
 	candidate["phase"] = "promoted"
 	target["durableRebuildCandidate"] = candidate
-	if err := tx.FleetRegistry.Patch(ctx, r.from, map[string]any{"vmHome": retired}, &platformstate.FleetRegistryFence{Revision: r.sr.Revision}); err != nil {
-		return err
-	}
 	if err := tx.FleetRegistry.Patch(ctx, r.to, map[string]any{"vmHome": target, "lifecycle": "serving"}, &platformstate.FleetRegistryFence{Revision: r.dr.Revision}); err != nil {
 		return err
 	}
@@ -320,19 +329,39 @@ func (r *rebuildRun) promote(ctx context.Context, tx *platformstate.Store) error
 		return err
 	}
 	for name, old := range map[string]map[string]any{"migration": r.u.Fences.Migration, "computerRecovery": r.u.Fences.ComputerRecovery, "restoreFence": r.u.Fences.RestoreFence} {
+		if old == nil {
+			continue
+		}
 		if err := tx.Users.SetFence(ctx, r.uid, name, platformstate.Clear, old); err != nil {
 			return err
 		}
 	}
 	if lease := maps.Clone(r.u.ActivationLease); len(lease) != 0 {
 		a := r.dst.Allocation
+		status := textField(lease, "status")
 		lease["targetGatewayId"] = r.to
+		if r.sourcePodUID != "" {
+			lease["status"] = "active"
+			if lease["activeAt"] == nil {
+				lease["activeAt"] = at
+			}
+		}
 		if lease["status"] == "active" {
 			lease["recoveryReadyAt"] = at
 		}
-		if err := tx.Users.SetActivationLease(ctx, r.uid, lease, platformstate.ActivationLeaseFence{HasLeaseID: true, LeaseID: &a.LeaseID, HasGeneration: true, Generation: &a.Generation, Statuses: []string{textField(lease, "status")}}); err != nil {
+		if err := tx.Users.SetActivationLease(ctx, r.uid, lease, platformstate.ActivationLeaseFence{HasLeaseID: true, LeaseID: &a.LeaseID, HasGeneration: true, Generation: &a.Generation, Statuses: []string{status}}); err != nil {
 			return err
 		}
+	}
+	roster, _ := nestedMap(attempt, "freshRuntimeStoreReceipt")["roster"].([]any)
+	var dropped []string
+	for _, id := range r.u.Agents.AgentIDs {
+		if !slices.Contains(roster, any(id)) {
+			dropped = append(dropped, id)
+		}
+	}
+	if err := tx.Users.RemoveAgents(ctx, r.uid, dropped); err != nil {
+		return err
 	}
 	attempt["phase"], attempt["acknowledgedAt"] = "acknowledged", at
 	return r.patch(ctx, tx, "acknowledged", map[string]any{"restoreAttempt": attempt, "cutoverCommittedAt": at})

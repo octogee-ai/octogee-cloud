@@ -190,6 +190,7 @@ func resolveRebuildRelease(ctx context.Context, deps *ServerDeps, body map[strin
 }
 
 type rebuildPreparation struct {
+	wake                                    *wakeRequest
 	uid, actor, source, sourceHash, profile string
 	expected                                *int
 	owner, environment                      bool
@@ -251,6 +252,12 @@ func (q rebuildPreparation) prepare(ctx context.Context, tx *platformstate.Store
 		}
 	}
 	a, u, root := o.assignment, o.user, o.source
+	if err := q.wake.validate(ctx, tx, u); err != nil {
+		return nil, err
+	}
+	if q.wake != nil && root.GatewayClass != "shared" {
+		return nil, rebuildConflict("Pinned wake requires an acknowledged Shared source")
+	}
 	if q.expected != nil && (a.GatewayID != q.source || *q.expected != a.Epoch) || q.sourceHash != "" && (o.release == nil || o.release.PayloadHash != q.sourceHash) {
 		return nil, rebuildConflict("The source assignment or active release has changed")
 	}
@@ -548,7 +555,7 @@ func ReservedRebuildGuest(root platformstate.GatewayRoot, rt *platformstate.Flee
 	process, _ := rt.Heartbeat["openclawProcess"].(map[string]any)
 	mounted, ok := rt.Heartbeat["mountedCustomers"].([]any)
 	gen, _ := parseJSONNumberInt64(configured["generation"])
-	if !ok || len(mounted) > 0 || configured["state"] != "claimed" || gen != int64(root.Allocation.Generation) || process["state"] != "held" || process["migrationId"] != nil && (migration == "" || process["migrationId"] != migration) {
+	if !ok || len(mounted) > 0 || configured["state"] != "claimed" || gen != int64(root.Allocation.Generation) || process["state"] != "held" && (process["state"] != "hydrated" || migration == "" || process["migrationId"] != migration) || process["migrationId"] != nil && (migration == "" || process["migrationId"] != migration) {
 		return false
 	}
 	started, _ := parseJSONNumberInt64(rt.VM["startedAt"])

@@ -13,6 +13,7 @@ import (
 var validPreviewPath = regexp.MustCompile("^[^\\x00-\\x1f]{1,512}$")
 
 type rebuildSelection struct {
+	wake               *wakeRequest
 	uid, actor, target string
 	owner, environment bool
 	build              *ResolvedGatewayRelease
@@ -98,6 +99,9 @@ func (q rebuildSelection) read(ctx context.Context, tx *platformstate.Store, now
 	}
 	o, err := readRebuildOwner(ctx, tx, q.uid, q.owner || q.environment, now)
 	if err != nil {
+		return p, err
+	}
+	if err := q.wake.validate(ctx, tx, o.user); err != nil {
 		return p, err
 	}
 	scope, err := o.sourceIdentity(ctx, tx, now)
@@ -187,7 +191,7 @@ func (q rebuildSelection) preflight(ctx context.Context, deps *ServerDeps) (rebu
 }
 
 func (q rebuildSelection) receipt(op *platformstate.OperationRecord) (map[string]any, error) {
-	if op.Kind != "migrate-user" || ptrStringValue(op.InputUID) != q.uid || ptrStringValue(op.CreatedBy) != q.actor || op.Input["uid"] != q.uid || op.Input["source"] != rebuildSource || op.Input["durableRebuild"] != true || op.Input["toGatewayId"] != q.target || op.Input["sourceSha"] != q.build.SourceSHA || op.Input["manifestDigest"] != q.build.ManifestDigest || (op.Input["ownerRequested"] == true) != q.owner || (op.Input["environmentBuilderRollout"] == true) != q.environment {
+	if !q.wake.matches(rebuildMap(op.Input["wakeLease"])) || op.Kind != "migrate-user" || ptrStringValue(op.InputUID) != q.uid || ptrStringValue(op.CreatedBy) != q.actor || op.Input["uid"] != q.uid || op.Input["source"] != rebuildSource || op.Input["durableRebuild"] != true || op.Input["toGatewayId"] != q.target || op.Input["sourceSha"] != q.build.SourceSHA || op.Input["manifestDigest"] != q.build.ManifestDigest || (op.Input["ownerRequested"] == true) != q.owner || (op.Input["environmentBuilderRollout"] == true) != q.environment {
 		return nil, rebuildConflict("The confirmation does not match the recorded rebuild")
 	}
 	return map[string]any{"operationId": op.ID, "acceptedAt": op.CreatedAt, "sourceAssignmentEpoch": op.Input["expectedSourceEpoch"]}, nil
@@ -207,7 +211,7 @@ func (q rebuildSelection) confirm(ctx context.Context, deps *ServerDeps, id stri
 	if id == "" || p.id() != id {
 		return nil, rebuildConflict("The rebuild preview has changed")
 	}
-	if q.environment && (len(p.skipped) > 0 || len(p.plan.Held) > 0) {
+	if (q.environment || q.wake != nil) && (len(p.skipped) > 0 || len(p.plan.Held) > 0) {
 		return nil, rebuildConflict("The automatic rebuild requires operator review")
 	}
 	var out map[string]any
@@ -241,7 +245,10 @@ func (q rebuildSelection) confirm(ctx context.Context, deps *ServerDeps, id stri
 		input := maps.Clone(current.scope)
 		input["source"], input["durableRebuild"], input["openclawVersion"], input["approvedDurableInputs"] = rebuildSource, true, q.build.OpenClawVersion, current.approval()
 		origin := "operator"
-		if q.environment {
+		if q.wake != nil {
+			input["wakeLease"] = map[string]any{"leaseId": q.wake.lease, "generation": q.wake.generation}
+		}
+		if q.environment || q.wake != nil {
 			origin = "automatic"
 		}
 		out = map[string]any{"operationId": id, "sourceAssignmentEpoch": input["expectedSourceEpoch"], "acceptedAt": now}

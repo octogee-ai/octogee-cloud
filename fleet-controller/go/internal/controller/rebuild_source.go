@@ -17,6 +17,11 @@ func (r *rebuildRun) call(ctx context.Context, src bool, action string, body map
 	if err := r.tx(ctx, nil); err != nil {
 		return nil, err
 	}
+	if src && r.sourcePodUID != "" {
+		if err := r.observeSource(ctx); err != nil {
+			return nil, err
+		}
+	}
 	at := r.endpoint(src)
 	if action == "scheduler" && body["target"] == true {
 		at.MigrationID += "-declarations"
@@ -122,11 +127,15 @@ func (r *rebuildRun) checkpoint(ctx context.Context, disks map[string]any) error
 		return errRebuildAck
 	}
 	started := r.d.now().UnixMilli()
-	ack, err := r.call(ctx, true, "flush", map[string]any{"reason": "builder-durable-rebuild"})
+	reason := "builder-durable-rebuild"
+	if r.sourcePodUID != "" {
+		reason = "shared-durable-rebuild"
+	}
+	ack, err := r.call(ctx, true, "flush", map[string]any{"reason": reason})
 	if err != nil {
 		return err
 	}
-	if ack["ok"] != true || ack["workspaceCheckpoint"] != true {
+	if ack["ok"] != true || r.sourcePodUID == "" && ack["workspaceCheckpoint"] != true {
 		return errRebuildAck
 	}
 	proof, err := r.proof(ctx, false)
@@ -149,15 +158,17 @@ func (r *rebuildRun) checkpoint(ctx context.Context, disks map[string]any) error
 		if err != nil {
 			return err
 		}
-		saved := map[string]any{"kind": "durable-rebuild", "expectedSystemConfigCommit": plan.Revision, "workspaceCommits": plan.Commits, "savedAt": at, "source": rebuildWriter(r.sr), "target": rebuildWriter(r.dr), "disks": disks}
+		saved := map[string]any{"kind": "durable-rebuild", "expectedSystemConfigCommit": plan.Revision, "workspaceCommits": plan.Commits, "savedAt": at, "source": r.sourceWriter(), "target": rebuildWriter(r.dr), "disks": disks}
 		if err := tx.ScheduleTransfers.Create(ctx, platformstate.ScheduleTransfer{UID: r.uid, MigrationID: r.mig, Slug: r.slug, SourceGatewayID: r.from, TargetGatewayID: r.to, SnapshotAt: at, NativeExport: map[string]any{"agentIds": snap["agentIds"], "snapshot": snap}, Records: []any{}, Skipped: []any{}}); err != nil {
 			return err
 		}
-		if err := tx.Users.SetFence(ctx, r.uid, "computerRecovery", map[string]any{"operationId": r.id, "gatewayId": r.from, "instanceId": r.sr.VM["instanceId"], "assignmentEpoch": r.epoch}, "absent"); err != nil {
-			return err
-		}
-		if err := tx.Gateways.PatchRoot(ctx, r.from, map[string]any{"desiredStatus": "paused", "updatedBy": r.id, "updatedAt": at}, &platformstate.GatewayRootFence{Revision: r.src.Revision}); err != nil {
-			return err
+		if r.sourcePodUID == "" {
+			if err := tx.Users.SetFence(ctx, r.uid, "computerRecovery", map[string]any{"operationId": r.id, "gatewayId": r.from, "instanceId": r.sr.VM["instanceId"], "assignmentEpoch": r.epoch}, "absent"); err != nil {
+				return err
+			}
+			if err := tx.Gateways.PatchRoot(ctx, r.from, map[string]any{"desiredStatus": "paused", "updatedBy": r.id, "updatedAt": at}, &platformstate.GatewayRootFence{Revision: r.src.Revision}); err != nil {
+				return err
+			}
 		}
 		return r.patch(ctx, tx, "saved", map[string]any{"sourceRuntimeRecovery": saved})
 	})
@@ -209,14 +220,23 @@ func activationScope(u *platformstate.PlatformUserRecord) map[string]any {
 	return map[string]any{"leaseId": l["leaseId"], "generation": l["generation"], "status": l["status"], "targetGatewayId": l["targetGatewayId"]}
 }
 func (r *rebuildRun) exclude(ctx context.Context) error {
-	vm, err := operateVM(ctx, r.d.vm, *r.src, *r.sr, "stop", func(ctx context.Context) error { return r.tx(ctx, nil) })
-	if err != nil {
-		return err
+	var excluded []string
+	if r.sourcePodUID != "" {
+		var err error
+		excluded, err = r.excludeShared(ctx)
+		if err != nil {
+			return err
+		}
+	} else {
+		vm, err := operateVM(ctx, r.d.vm, *r.src, *r.sr, "stop", func(ctx context.Context) error { return r.tx(ctx, nil) })
+		if err != nil {
+			return err
+		}
+		if vm.Status != "TERMINATED" {
+			return errRebuildOwner
+		}
 	}
-	if vm.Status != "TERMINATED" {
-		return errRebuildOwner
-	}
-	if _, err = r.proof(ctx, false); err != nil {
+	if _, err := r.proof(ctx, false); err != nil {
 		return err
 	}
 	return r.tx(ctx, func(tx *platformstate.Store) error {
@@ -232,11 +252,23 @@ func (r *rebuildRun) exclude(ctx context.Context) error {
 		at := r.d.now().UnixMilli()
 		dispatch := map[string]any{"uid": r.uid, "slug": r.slug, "gatewayId": r.to, "fromGatewayId": r.from, "assignmentEpoch": r.epoch + 1, "operationId": r.id, "claimStartedAt": r.claim, "attemptId": fmt.Sprintf("%s-%d", r.id, r.claim), "dispatchClaimStartedAt": r.claim, "phase": "dispatched", "dispatchedAt": at, "targetRelease": r.op.Input["targetRelease"], "expectedSystemConfigCommit": plan.Revision, "workspaceCommits": plan.Commits, "freshRuntimeStores": true, "rebuildActivationScope": activationScope(r.u), "durableRebuildHomePromotion": map[string]any{"sourceHome": r.sourceHome, "targetHome": r.targetHome, "sourceInstanceId": r.sr.VM["instanceId"], "targetInstanceId": r.dr.VM["instanceId"]}}
 		handoff := map[string]any{"uid": r.uid, "slug": r.slug, "migrationId": r.mig, "fromGatewayId": r.from, "toGatewayId": r.to, "stageAfterCutover": true}
-		state := maps.Clone(r.sr.VM)
-		instance := maps.Clone(r.sr.VMInstance)
-		state["status"], state["stopReason"], state["updatedAt"], instance["replicas"] = "TERMINATED", "operator", at, 0
-		if err := tx.FleetRegistry.Patch(ctx, r.from, map[string]any{"vm": state, "vmInstance": instance}, &platformstate.FleetRegistryFence{Revision: r.sr.Revision}); err != nil {
-			return err
+		if r.sourcePodUID != "" {
+			agents, err := r.sharedAgents(ctx, tx)
+			if err != nil {
+				return err
+			}
+			if !reflect.DeepEqual(agents, excluded) {
+				return errRebuildOwner
+			}
+			dispatch["sharedSourceExclusion"] = map[string]any{"podUid": r.sourcePodUID, "excludedAgentIds": excluded}
+			dispatch["durableRebuildHomePromotion"] = map[string]any{"sourceHome": nil, "targetHome": r.targetHome, "sourcePodUid": r.sourcePodUID, "targetInstanceId": r.dr.VM["instanceId"]}
+		} else {
+			state := maps.Clone(r.sr.VM)
+			instance := maps.Clone(r.sr.VMInstance)
+			state["status"], state["stopReason"], state["updatedAt"], instance["replicas"] = "TERMINATED", "operator", at, 0
+			if err := tx.FleetRegistry.Patch(ctx, r.from, map[string]any{"vm": state, "vmInstance": instance}, &platformstate.FleetRegistryFence{Revision: r.sr.Revision}); err != nil {
+				return err
+			}
 		}
 		if err := tx.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: r.to, UID: r.uid, Slug: r.slug, State: "migrating", Source: "migrate-user", Epoch: r.epoch + 1, CreatedAt: at, UpdatedAt: at, UpdatedByOperationID: &r.id}); err != nil {
 			return err

@@ -157,7 +157,7 @@ func selectOperations(ops []platformstate.OperationRecord, now int64) []platform
 			}
 		case "migrate-user":
 			if op.Input["durableRebuild"] == true {
-				if op.Input["sourceInstanceId"] == nil || op.Status == "running" && op.Output["rebuildVersion"] != "1" {
+				if (op.Input["sourceInstanceId"] == nil) == (textField(op.Input, "sourcePodUid") == "") || op.Status == "running" && op.Output["rebuildVersion"] != "1" {
 					continue
 				}
 				break

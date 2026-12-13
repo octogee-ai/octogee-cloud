@@ -19,6 +19,8 @@ var errRebuildOwner = errors.New("durable rebuild owner or VM changed")
 var errRebuildApproval = errors.New("durable rebuild input changed since preview")
 
 type rebuildRun struct {
+	sourcePodUID                              string
+	pod                                       surge.SurgePod
 	d                                         *deploymentReconciler
 	id, uid, slug, from, to, mig, phase       string
 	epoch                                     int
@@ -75,15 +77,23 @@ func (r *rebuildRun) load(ctx context.Context, tx *platformstate.Store) error {
 	if err != nil {
 		return err
 	}
-	if r.src == nil || r.dst == nil || r.sr == nil || r.dr == nil || r.src.GatewayID == r.dst.GatewayID || r.sr.VM["instanceId"] != op.Input["sourceInstanceId"] || r.dr.VM["instanceId"] != op.Input["targetInstanceId"] || r.sr.VM["instanceId"] == r.dr.VM["instanceId"] || r.dst.DesiredStatus != "running" {
+	if r.src == nil || r.dst == nil || r.sr == nil || r.dr == nil || r.src.GatewayID == r.dst.GatewayID || r.sourcePodUID == "" && (r.sr.VM["instanceId"] != op.Input["sourceInstanceId"] || op.Input["sourcePodUid"] != nil || op.Input["wakeLease"] != nil) || r.dr.VM["instanceId"] != op.Input["targetInstanceId"] || r.sr.VM["instanceId"] == r.dr.VM["instanceId"] || r.dst.DesiredStatus != "running" {
 		return fmt.Errorf("%w (guest identity)", errRebuildOwner)
 	}
 	committed := op.CutoverCommittedAt != nil
 	saved := op.SourceRuntimeRecovery != nil
-	if saved != (r.src.DesiredStatus == "paused") || !saved && r.src.DesiredStatus != "running" {
+	native := r.sourcePodUID == ""
+	if !native {
+		if err := r.validateSharedSource(r.d.now().UnixMilli()); err != nil {
+			return err
+		}
+	} else if saved != (r.src.DesiredStatus == "paused") || !saved && r.src.DesiredStatus != "running" {
 		return fmt.Errorf("%w (source operation)", errRebuildOwner)
 	}
 	for _, root := range []*platformstate.GatewayRoot{r.src, r.dst} {
+		if !native && root == r.src {
+			continue
+		}
 		if root.GatewayClass != "isolated" || value(root.OwnerUID) != r.uid || value(root.BuilderSlug) != r.slug || root.Allocation == nil || root.Allocation.EphemeralHomeGiB != nil || root.RetirementClaim != nil || root.RuntimeRestartFence != nil || root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease {
 			return fmt.Errorf("%w (gateway allocation)", errRebuildOwner)
 		}
@@ -92,12 +102,15 @@ func (r *rebuildRun) load(ctx context.Context, tx *platformstate.Store) error {
 		}
 	}
 	for _, rt := range []*platformstate.FleetRegistryRecord{r.sr, r.dr} {
+		if !native && rt == r.sr {
+			continue
+		}
 		if value(rt.Runtime) != "gce-vm" || rt.VMInstance["ownerUid"] != r.uid || rt.VMInstance["builderSlug"] != r.slug || rt.VMBootRecovery != nil || rt.VMStopOnPark != nil || rt.VMHome["returnOperationId"] != nil || rt.VMHome["parkRequestedAt"] != nil {
 			return fmt.Errorf("%w (guest custody)", errRebuildOwner)
 		}
 	}
 	now := r.d.now().UnixMilli()
-	if !saved {
+	if native && !saved {
 		rel, err := tx.Gateways.GetRelease(ctx, r.from, r.src.DesiredRelease)
 		if err != nil {
 			return err
@@ -124,14 +137,19 @@ func (r *rebuildRun) load(ctx context.Context, tx *platformstate.Store) error {
 		return fmt.Errorf("%w (held candidate)", errRebuildOwner)
 	}
 	r.sourceHome, r.targetHome = u.Home.HomeDisk, nestedMap(candidate, "home")
-	if committed {
+	if !native {
+		if committed && !reflect.DeepEqual(u.Home.HomeDisk, r.targetHome) {
+			return errRebuildOwner
+		}
+		r.sourceHome = nil
+	} else if committed {
 		retired := nestedMap(r.sr.VMHome, "durableRebuildRetiredHome")
 		if !reflect.DeepEqual(u.Home.HomeDisk, r.targetHome) || retired["operationId"] != op.ID || retired["instanceId"] != op.Input["sourceInstanceId"] || retired["uid"] != r.uid {
 			return fmt.Errorf("%w (original home retention)", errRebuildOwner)
 		}
 		r.sourceHome = nestedMap(retired, "home")
 	}
-	if !adminapi.ValidRebuildDisk(r.sourceHome) || !adminapi.ValidRebuildDisk(r.targetHome) || r.sourceHome["id"] == r.targetHome["id"] || r.sourceHome["source"] == r.targetHome["source"] {
+	if native && !adminapi.ValidRebuildDisk(r.sourceHome) || !adminapi.ValidRebuildDisk(r.targetHome) || r.sourceHome["id"] == r.targetHome["id"] || r.sourceHome["source"] == r.targetHome["source"] {
 		return fmt.Errorf("%w (separate home disks)", errRebuildOwner)
 	}
 	assignments, err := tx.Gateways.ListAssignmentsForUID(ctx, r.uid)
@@ -157,7 +175,7 @@ func (r *rebuildRun) load(ctx context.Context, tx *platformstate.Store) error {
 			return fmt.Errorf("%w (committed placement)", errRebuildOwner)
 		}
 	} else {
-		if r.prior == nil || r.prior.Epoch != r.epoch || u.Gateway.GatewayID != r.from || candidate["phase"] != "preparing" || saved != (u.Fences.ComputerRecovery != nil) || saved && u.Fences.ComputerRecovery["operationId"] != r.id {
+		if r.prior == nil || r.prior.Epoch != r.epoch || u.Gateway.GatewayID != r.from || candidate["phase"] != "preparing" || (native && saved) != (u.Fences.ComputerRecovery != nil) || native && saved && u.Fences.ComputerRecovery["operationId"] != r.id {
 			return fmt.Errorf("%w (prior home custody)", errRebuildOwner)
 		}
 		if r.phase == "" {
@@ -192,7 +210,7 @@ func (r *rebuildRun) load(ctx context.Context, tx *platformstate.Store) error {
 	if saved && (r.op.SourceRuntimeRecovery["kind"] != "durable-rebuild" || r.op.SourceRuntimeRecovery["expectedSystemConfigCommit"] != r.approval["configRevision"]) {
 		return errRebuildApproval
 	}
-	if !committed && saved {
+	if native && !committed && saved {
 		recovery := u.Fences.ComputerRecovery
 		if recovery["gatewayId"] != r.from || recovery["instanceId"] != r.sr.VM["instanceId"] || number(recovery["assignmentEpoch"]) != int64(r.epoch) {
 			return errRebuildOwner
@@ -247,7 +265,7 @@ func (r *rebuildRun) plan(ctx context.Context, tx *platformstate.Store, snapshot
 			return nil, errRebuildApproval
 		}
 		u.ScheduleCheckpoint = map[string]any{"snapshot": snapshot, "gatewayId": r.from, "assignmentEpoch": r.epoch}
-	} else {
+	} else if r.sourcePodUID == "" {
 		status := nestedMap(r.sr.Heartbeat, "configStatus")
 		if status["state"] != "clean" || status["acceptedCommit"] != revision {
 			return nil, errRebuildApproval
@@ -265,6 +283,9 @@ func (r *rebuildRun) plan(ctx context.Context, tx *platformstate.Store, snapshot
 func (r *rebuildRun) endpoint(src bool) surge.MoveEndpoint {
 	rt := r.dr
 	if src {
+		if r.sourcePodUID != "" {
+			return surge.MoveEndpoint{GatewayID: r.from, Slug: r.slug, MigrationID: r.mig, Pod: r.pod}
+		}
 		rt = r.sr
 	}
 	return surge.MoveEndpoint{GatewayID: rt.GatewayID, Slug: r.slug, MigrationID: r.mig, Pod: surge.SurgePod{PodIP: textField(rt.VM, "internalIp"), UID: textField(rt.VM, "instanceId")}}
@@ -279,6 +300,14 @@ func (r *rebuildRun) proof(ctx context.Context, stopping bool) (map[string]any, 
 	for _, name := range []string{"target", "source"} {
 		root, rt, home := r.dst, r.dr, r.targetHome
 		if name == "source" {
+			if r.sourcePodUID != "" {
+				if r.op.RestoreAttempt == nil {
+					if err := r.observeSource(ctx); err != nil {
+						return nil, err
+					}
+				}
+				continue
+			}
 			root, rt, home = r.src, r.sr, r.sourceHome
 		}
 		vm, err := operateVM(ctx, r.d.vm, *root, *rt, "observe", nil)
@@ -307,7 +336,7 @@ func (r *rebuildRun) proof(ctx context.Context, stopping bool) (map[string]any, 
 			disks[name+key] = id
 		}
 	}
-	if saved := r.op.SourceRuntimeRecovery; saved != nil && (!reflect.DeepEqual(disks, saved["disks"]) || !reflect.DeepEqual(saved["source"], rebuildWriter(r.sr)) || !reflect.DeepEqual(saved["target"], rebuildWriter(r.dr))) {
+	if saved := r.op.SourceRuntimeRecovery; saved != nil && (!reflect.DeepEqual(disks, saved["disks"]) || !reflect.DeepEqual(saved["source"], r.sourceWriter()) || !reflect.DeepEqual(saved["target"], rebuildWriter(r.dr))) {
 		return nil, fmt.Errorf("%w (original disk receipt)", errRebuildOwner)
 	}
 	return disks, nil
@@ -317,11 +346,11 @@ func rebuildWriter(rt *platformstate.FleetRegistryRecord) map[string]any {
 }
 func (d *deploymentReconciler) durableRebuild(ctx context.Context, op platformstate.OperationRecord) error {
 	i := op.Input
-	r := &rebuildRun{d: d, id: op.ID, uid: textField(i, "uid"), slug: textField(i, "userSlug"), from: textField(i, "fromGatewayId"), to: textField(i, "toGatewayId"), mig: "mig-" + op.ID, epoch: int(number(i["expectedSourceEpoch"])), phase: textField(op.Output, "phase")}
+	r := &rebuildRun{sourcePodUID: textField(i, "sourcePodUid"), d: d, id: op.ID, uid: textField(i, "uid"), slug: textField(i, "userSlug"), from: textField(i, "fromGatewayId"), to: textField(i, "toGatewayId"), mig: "mig-" + op.ID, epoch: int(number(i["expectedSourceEpoch"])), phase: textField(op.Output, "phase")}
 	if op.StartedAt != nil {
 		r.claim = *op.StartedAt
 	}
-	if d.surge == nil || r.id == "" || r.uid == "" || !strings.HasPrefix(r.id, "rebuild-") || i["sourceInstanceId"] == nil {
+	if d.surge == nil || r.id == "" || r.uid == "" || !strings.HasPrefix(r.id, "rebuild-") || (i["sourceInstanceId"] == nil) == (r.sourcePodUID == "") {
 		return fmt.Errorf("%w (unsupported operation)", errRebuildOwner)
 	}
 	if err := r.tx(ctx, nil); err != nil {
