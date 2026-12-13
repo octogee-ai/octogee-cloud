@@ -823,6 +823,7 @@ func (r *RuntimeTracker) UnmarkMounted(slug string) {
 }
 
 type LifecycleService struct {
+	SyncProfiles   profileSyncFunc
 	GatewayID      string
 	GatewayClass   string
 	OpenClawDir    string
@@ -1540,6 +1541,14 @@ func (l *LifecycleService) applyUserMountConfigPatch(ctx context.Context, snap *
 	})
 	if err != nil {
 		return err
+	}
+	if selection.SubscriptionProvider() != "" && l.SyncProfiles != nil {
+		// A disconnected or expired subscription must not prevent the owner from
+		// mounting the workspace and signing in again. Pushes require a match.
+		if err := l.SyncProfiles(ctx, snap.Slug, ""); err != nil {
+			return err
+		}
+		secretsChanged = true
 	}
 	if secretsChanged {
 		if _, err := l.RPC.SecretsReload(ctx); err != nil {

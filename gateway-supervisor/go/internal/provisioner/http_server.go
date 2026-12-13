@@ -21,6 +21,7 @@ const (
 )
 
 type ServerOptions struct {
+	SyncProfiles       profileSyncFunc
 	SubscriptionCall   subscriptionCall
 	GatewayID          string
 	Version            string
@@ -375,6 +376,7 @@ func NewHTTPHandler(opts ServerOptions) http.Handler {
 	}
 
 	mountInternalAuthStatusRoutes(mux, opts.InternalServiceKey, opts.SubscriptionCall)
+	mountProfileSync(mux, opts.InternalServiceKey, opts.SyncProfiles)
 	return mux
 }
 

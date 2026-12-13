@@ -234,8 +234,20 @@ func RunMain(ctx context.Context, lookup func(string) string, logger *servicelog
 	internalKey := lookup("OPENCLAW_GATEWAY_TOKEN")
 	subscriptions := &subscriptionWorker{ctx: ctx, dir: openclawDir, runner: "/octogee/scripts/shared-runners/openclaw-subscriptions.mjs"}
 	defer subscriptions.close()
+	if isolated {
+		profiles := &profileSync{
+			isolated: isolated,
+			claim: func() (*identity.UserClaimRecord, error) {
+				return identity.ReadUserClaim(openclawDir, cfg.GatewayID)
+			},
+			readConfig: rpc.ConfigGet, fetch: broker.Base.FetchSubscriptionCredentials,
+			call: subscriptions.call, restart: rpc.GatewayRestartRequest,
+		}
+		lifecycle.SyncProfiles = profiles.reconcile
+	}
 	handler := NewHTTPHandler(ServerOptions{
 		SubscriptionCall:   subscriptions.call,
+		SyncProfiles:       lifecycle.SyncProfiles,
 		GatewayID:          cfg.GatewayID,
 		Version:            cfg.Version,
 		OpenClawVersion:    openclawVersion,
