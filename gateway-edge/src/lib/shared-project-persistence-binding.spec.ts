@@ -1,8 +1,19 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { logger } from "@octogee/core/http/logging";
+
+const testProjectAgents = vi.hoisted(() => ({ save: null as null | (() => Promise<void>) }));
+vi.mock("@octogee/core/project-agent-workspaces", async importOriginal => {
+  const actual = await importOriginal<typeof import("@octogee/core/project-agent-workspaces")>();
+  return {
+    ...actual,
+    saveProjectAgentWorkspaces: vi.fn(async (...args: Parameters<typeof actual.saveProjectAgentWorkspaces>) =>
+      testProjectAgents.save ? testProjectAgents.save() : actual.saveProjectAgentWorkspaces(...args)),
+  };
+});
+
 import { persistSharedUserFiles, sharedPersistenceIdle } from "./project-persistence.js";
 
 let root: string;
@@ -10,7 +21,7 @@ beforeEach(async () => {
   root = await mkdtemp(path.join(tmpdir(), "shared-binding-"));
   await mkdir(path.join(root, "alice", "projects", "demo"), { recursive: true });
 });
-afterEach(async () => { vi.restoreAllMocks(); await rm(root, { recursive: true, force: true }); });
+afterEach(async () => { testProjectAgents.save = null; vi.restoreAllMocks(); await rm(root, { recursive: true, force: true }); });
 
 function deps() {
   return {
@@ -127,4 +138,181 @@ it("drains an existing autosave before final flush and defers a queued tick unti
   await expect(save(true)).resolves.toEqual({ projects: 0 });
   expect(d.recordCheckpoint).toHaveBeenCalledTimes(3);
   expect(sharedPersistenceIdle({ root, slug: "alice" })).toBe(true);
+});
+
+it("short-circuits redundant post-loop authority and checkpoint writes on subsequent clean autosave ticks", async () => {
+  const d = deps();
+  d.readUser.mockImplementation(async slug => ({
+    uid: `uid-${slug}`,
+    slug,
+    gatewayId: "shared-one",
+    status: "complete" as const,
+    checkpointEpoch: 3,
+    checkpointState: "serving" as const,
+    projects: [{ projectSlug: "demo", giteaRepoName: "demo", giteaRepoId: 42, provisioningState: "active" }],
+  }));
+  const cleanCommits = new Map<string, string>([
+    ["workspace", "a".repeat(40)],
+    ["demo", "b".repeat(40)],
+  ]);
+  let committedRepo: string | null = null;
+  d.commit.mockImplementation(async (dir: string, options: { repository: { kind: string } }) => {
+    const repo = options.repository.kind === "workspace" ? "workspace" : path.basename(dir);
+    const changed = committedRepo === repo;
+    return {
+      ok: true as const,
+      result: { committed: changed, pushed: true, nothingToCommit: !changed, commit: cleanCommits.get(repo)! },
+    };
+  });
+
+  await expect(persistSharedUserFiles({ root, slug: "alice", autosave: true }, d as never)).resolves.toEqual({ projects: 1 });
+  expect(d.readUser).toHaveBeenCalledTimes(2);
+  expect(d.recordCheckpoint).toHaveBeenCalledTimes(1);
+
+  await expect(persistSharedUserFiles({ root, slug: "alice", autosave: true }, d as never)).resolves.toEqual({ projects: 1 });
+  expect(d.readUser).toHaveBeenCalledTimes(3);
+  expect(d.recordCheckpoint).toHaveBeenCalledTimes(1);
+
+  cleanCommits.set("demo", "c".repeat(40));
+  committedRepo = "demo";
+  await expect(persistSharedUserFiles({ root, slug: "alice", autosave: true }, d as never)).resolves.toEqual({ projects: 1 });
+  committedRepo = null;
+  expect(d.readUser).toHaveBeenCalledTimes(5);
+  expect(d.recordCheckpoint).toHaveBeenCalledTimes(2);
+  expect(d.recordCheckpoint).toHaveBeenLastCalledWith({
+    uid: "uid-alice",
+    gatewayId: "shared-one",
+    assignmentEpoch: 3,
+    commits: { workspace: "a".repeat(40), demo: "c".repeat(40) },
+  });
+
+  await expect(persistSharedUserFiles({ root, slug: "alice", autosave: true }, d as never)).resolves.toEqual({ projects: 1 });
+  expect(d.readUser).toHaveBeenCalledTimes(6);
+  expect(d.recordCheckpoint).toHaveBeenCalledTimes(2);
+
+  cleanCommits.set("demo", "d".repeat(40));
+  await expect(persistSharedUserFiles({ root, slug: "alice", autosave: true }, d as never)).resolves.toEqual({ projects: 1 });
+  expect(d.readUser).toHaveBeenCalledTimes(8);
+  expect(d.recordCheckpoint).toHaveBeenCalledTimes(3);
+  expect(d.recordCheckpoint).toHaveBeenLastCalledWith({
+    uid: "uid-alice",
+    gatewayId: "shared-one",
+    assignmentEpoch: 3,
+    commits: { workspace: "a".repeat(40), demo: "d".repeat(40) },
+  });
+
+  d.readUser.mockImplementation(async slug => ({
+    uid: `uid-${slug}`,
+    slug,
+    gatewayId: "shared-one",
+    status: "complete" as const,
+    checkpointEpoch: 4,
+    checkpointState: "serving" as const,
+    projects: [{ projectSlug: "demo", giteaRepoName: "demo", giteaRepoId: 42, provisioningState: "active" }],
+  }));
+  await expect(persistSharedUserFiles({ root, slug: "alice", autosave: true }, d as never)).resolves.toEqual({ projects: 1 });
+  expect(d.readUser).toHaveBeenCalledTimes(10);
+  expect(d.recordCheckpoint).toHaveBeenCalledTimes(4);
+  expect(d.recordCheckpoint).toHaveBeenLastCalledWith({
+    uid: "uid-alice",
+    gatewayId: "shared-one",
+    assignmentEpoch: 4,
+    commits: { workspace: "a".repeat(40), demo: "d".repeat(40) },
+  });
+
+  await expect(persistSharedUserFiles({ root, slug: "alice" }, d as never)).resolves.toEqual({ projects: 1 });
+  expect(d.readUser).toHaveBeenCalledTimes(12);
+  expect(d.recordCheckpoint).toHaveBeenCalledTimes(5);
+});
+
+it("does not cache an unacknowledged checkpoint and clears cached state after failures", async () => {
+  const d = deps();
+  d.readUser.mockImplementation(async slug => ({
+    uid: `uid-${slug}`,
+    slug,
+    gatewayId: "shared-one",
+    status: "complete" as const,
+    checkpointEpoch: 3,
+    checkpointState: "serving" as const,
+    projects: [],
+  }));
+  d.commit.mockImplementation(async () => ({
+    ok: true as const,
+    result: { committed: false, pushed: true, nothingToCommit: true, commit: "a".repeat(40) },
+  }));
+  const recordCheckpoint = vi.fn<() => Promise<boolean | void>>()
+    .mockResolvedValueOnce(false)
+    .mockResolvedValue(true);
+  d.recordCheckpoint = recordCheckpoint as never;
+
+  await expect(persistSharedUserFiles({ root, slug: "alice", autosave: true }, d as never)).resolves.toEqual({ projects: 0 });
+  expect(recordCheckpoint).toHaveBeenCalledTimes(1);
+  expect(d.readUser).toHaveBeenCalledTimes(2);
+
+  await expect(persistSharedUserFiles({ root, slug: "alice", autosave: true }, d as never)).resolves.toEqual({ projects: 0 });
+  expect(recordCheckpoint).toHaveBeenCalledTimes(2);
+  expect(d.readUser).toHaveBeenCalledTimes(4);
+
+  await expect(persistSharedUserFiles({ root, slug: "alice", autosave: true }, d as never)).resolves.toEqual({ projects: 0 });
+  expect(recordCheckpoint).toHaveBeenCalledTimes(2);
+  expect(d.readUser).toHaveBeenCalledTimes(5);
+
+  d.commit.mockRejectedValueOnce(new Error("transient git failure"));
+  await expect(persistSharedUserFiles({ root, slug: "alice", autosave: true }, d as never)).rejects.toThrow("transient git failure");
+
+  await expect(persistSharedUserFiles({ root, slug: "alice", autosave: true }, d as never)).resolves.toEqual({ projects: 0 });
+  expect(recordCheckpoint).toHaveBeenCalledTimes(3);
+  expect(d.readUser).toHaveBeenCalledTimes(8);
+});
+
+it("primes the cache on explicit flushes and invalidates on identity, directory replacement, or github project agents", async () => {
+  const d = deps();
+  let uid = "uid-alice";
+  let gatewayId = "shared-one";
+  let projectAgents: Array<{ projectId: string; githubBacked: boolean; enabled: boolean; status: string; token: string }> = [];
+  d.readUser.mockImplementation(async slug => ({
+    uid,
+    slug,
+    gatewayId,
+    status: "complete" as const,
+    checkpointEpoch: 3,
+    checkpointState: "serving" as const,
+    projects: [],
+    projectAgents,
+  }) as never);
+  d.commit.mockImplementation(async () => ({
+    ok: true as const,
+    result: { committed: false, pushed: true, nothingToCommit: true, commit: "a".repeat(40) },
+  }));
+
+  await expect(persistSharedUserFiles({ root, slug: "alice" }, d as never)).resolves.toEqual({ projects: 0 });
+  expect(d.readUser).toHaveBeenCalledTimes(2);
+  expect(d.recordCheckpoint).toHaveBeenCalledTimes(1);
+
+  await expect(persistSharedUserFiles({ root, slug: "alice", autosave: true }, d as never)).resolves.toEqual({ projects: 0 });
+  expect(d.readUser).toHaveBeenCalledTimes(3);
+  expect(d.recordCheckpoint).toHaveBeenCalledTimes(1);
+
+  uid = "uid-alice-2";
+  await expect(persistSharedUserFiles({ root, slug: "alice", autosave: true }, d as never)).resolves.toEqual({ projects: 0 });
+  expect(d.readUser).toHaveBeenCalledTimes(5);
+  expect(d.recordCheckpoint).toHaveBeenCalledTimes(2);
+
+  gatewayId = "shared-two";
+  await expect(persistSharedUserFiles({ root, slug: "alice", autosave: true }, d as never)).resolves.toEqual({ projects: 0 });
+  expect(d.readUser).toHaveBeenCalledTimes(7);
+  expect(d.recordCheckpoint).toHaveBeenCalledTimes(3);
+
+  const userDir = path.join(root, "alice");
+  await rename(userDir, path.join(root, "alice-old"));
+  await mkdir(userDir, { recursive: true });
+  await expect(persistSharedUserFiles({ root, slug: "alice", autosave: true }, d as never)).resolves.toEqual({ projects: 0 });
+  expect(d.readUser).toHaveBeenCalledTimes(9);
+  expect(d.recordCheckpoint).toHaveBeenCalledTimes(4);
+
+  testProjectAgents.save = async () => undefined;
+  projectAgents = [{ projectId: "demo", githubBacked: true, enabled: true, status: "active", token: "tok" }];
+  await expect(persistSharedUserFiles({ root, slug: "alice", autosave: true }, d as never)).resolves.toEqual({ projects: 0 });
+  expect(d.readUser).toHaveBeenCalledTimes(11);
+  expect(d.recordCheckpoint).toHaveBeenCalledTimes(5);
 });
