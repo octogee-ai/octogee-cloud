@@ -120,7 +120,7 @@ func (d *deploymentReconciler) recordVM(ctx context.Context, root platformstate.
 }
 func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord) error {
 	if rt == nil || rt.VM == nil {
-		return errors.New("waiting for VM provisioning")
+		return d.firstBoot(ctx, root, rt)
 	}
 	vm, err := operateVM(ctx, d.vm, root, *rt, "observe", nil)
 	if err != nil {
@@ -176,6 +176,9 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 	}
 	if err := d.recordVM(ctx, root, vm, action); err != nil {
 		return err
+	}
+	if root.LiveRelease == nil && rt.Lifecycle == "provisioning" && rt.Release == 0 {
+		return d.admitFirstVM(ctx, root, vm)
 	}
 	if root.LiveRelease == nil || root.DesiredRelease != *root.LiveRelease || rt.Release != root.DesiredRelease {
 		return d.convergeVMRelease(ctx, root, vm)

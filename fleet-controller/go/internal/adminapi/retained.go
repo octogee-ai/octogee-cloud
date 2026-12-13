@@ -151,7 +151,7 @@ func GuestRunsRelease(root platformstate.GatewayRoot, rt *platformstate.FleetReg
 		}
 	case "running":
 		heartbeat, ok := parseJSONNumberInt64(rt.Heartbeat["lastHeartbeatAt"])
-		if !ok || rt.VM["status"] != "RUNNING" || now-observed > 180000 || rt.Lifecycle != "serving" || rt.Heartbeat["status"] != "ready" || heartbeat > now || now-heartbeat > 180000 || rt.OpenClawHealthyBuild != payload["openclawSourceSha"] {
+		if !ok || rt.VM["status"] != "RUNNING" || now-observed > 180000 || (rt.Lifecycle != "serving" && !(rt.Lifecycle == "provisioning" && root.LiveRelease == nil && rt.Release == 0 && root.DesiredRelease == 1)) || rt.Heartbeat["status"] != "ready" || heartbeat > now || now-heartbeat > 180000 || rt.OpenClawHealthyBuild != payload["openclawSourceSha"] {
 			return false
 		}
 	default:

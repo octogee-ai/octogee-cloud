@@ -107,4 +107,91 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store) {
 	if after.LiveRelease == nil || *after.LiveRelease != 2 || rt.Release != 2 {
 		t.Fatal("release did not advance")
 	}
+	verifyFirstBoot(t, &d, payload, checks)
+}
+
+type firstVMFixture struct {
+	testVM
+	home map[string]any
+}
+
+func (v *firstVMFixture) ReadFamilyImage(_ context.Context, project, family string) (*compute.BootImageConfig, error) {
+	return &compute.BootImageConfig{Project: project, Family: family, Image: "sample", Status: "READY", ID: "101"}, nil
+}
+func (v *firstVMFixture) List(context.Context, string, map[string]string) ([]compute.VmDescription, error) {
+	if v.writes != 0 {
+		return []compute.VmDescription{v.state}, nil
+	}
+	return nil, nil
+}
+func (v *firstVMFixture) VerifiedGuestDisks(context.Context, compute.VmDescription, string, string) (compute.GuestDisks, error) {
+	return compute.GuestDisks{Home: v.home, BootImageID: "101"}, nil
+}
+func (v *firstVMFixture) PlaceAcrossZones(_ context.Context, zones []string, opts compute.VmCreateOpts, allow bool) (*compute.VmDescription, error) {
+	if allow || len(zones) != 1 || opts.BootImage != "projects/project/global/images/sample" || opts.Subnetwork != "fixture" || opts.Name != "octogee-computer-test-u-echo" || opts.Metadata["gateway-id"] != "gw-echo" || opts.Metadata["octogee-owner-uid"] != "u-echo" || opts.HomeDiskSizeGiB != 30 {
+		return nil, context.Canceled
+	}
+	v.writes++
+	at := time.UnixMilli(10).UTC().Format(time.RFC3339Nano)
+	v.state = compute.VmDescription{ID: "456", Name: opts.Name, Zone: zones[0], InternalIP: "10.1.1.3", Status: "RUNNING", LastStartTimestamp: at, CreationTimestamp: at, Metadata: opts.Metadata, Labels: opts.Labels, MachineType: opts.MachineType, ProvisioningModel: opts.ProvisioningModel, ServiceAccounts: []compute.ServiceAccount{{Email: opts.ServiceAccount, Scopes: []string{"https://www.googleapis.com/auth/cloud-platform", "https://www.googleapis.com/auth/userinfo.email"}}}}
+	return &v.state, nil
+}
+func verifyFirstBoot(t *testing.T, d *deploymentReconciler, payload map[string]any, checks []any) {
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, db := t.Context(), d.store
+	id, uid, slug, from := "gw-echo", "u-echo", "echo", "shared-echo"
+	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: int64(1)}))
+	check(db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: slug, Persona: map[string]any{"name": "Echo"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
+	check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": from, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
+	check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: from, UID: uid, Slug: slug, Source: "onboarding", State: "serving", Epoch: 1, CreatedAt: 1, UpdatedAt: 1}))
+	check(db.Users.Patch(ctx, uid, map[string]any{"gateway": map[string]any{"gatewayId": from, "gatewayAssignedAt": 1}}, nil))
+	lease := map[string]any{"leaseId": "lease", "generation": 1, "sourceGatewayId": from, "sourceAssignmentEpoch": 0, "targetGatewayId": id, "status": "provisioning"}
+	check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{HasLeaseID: true}))
+	check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": id, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "isolated", "imageProfile": "isolated", "ownerUid": uid, "builderSlug": slug, "sizingTier": "s", "allocation": map[string]any{"leaseId": "lease", "generation": 1, "claimedByUid": uid}}))
+	check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: id, Release: 1, CreatedAt: 1, CreatedBy: "fixture", Payload: payload, PayloadHash: helm.CanonicalFingerprint(payload)}))
+	fields := initialRegistry(id, 1)
+	fields["runtime"] = "gce-vm"
+	fields["vmSpec"] = map[string]any{"zones": []string{"zone"}, "machineType": "e2-standard-4", "provisioningModel": "STANDARD", "diskSizeGb": 40, "bootDiskType": "pd-balanced", "homeDiskSizeGb": 30, "subnetwork": "fixture", "imageFamily": "family", "desktop": "x11", "serviceAccountEmail": "fixture"}
+	check(db.FleetRegistry.Create(ctx, fields))
+	root, err := db.Gateways.GetRoot(ctx, id)
+	check(err)
+	rt, err := db.FleetRegistry.Get(ctx, id)
+	check(err)
+	machine := &firstVMFixture{home: map[string]any{"name": "octogee-computer-test-u-echo-home", "id": "11", "source": "projects/project/zones/zone/disks/octogee-computer-test-u-echo-home", "sizeGb": 30}}
+	d.vm = machine
+	d.releaseEnvironment = "test"
+	d.beforeWrite = d.checkWrite
+	if err := d.observeVM(ctx, *root, rt); err == nil || machine.writes != 0 {
+		t.Fatal("created a VM with stale source assignment")
+	}
+	lease["sourceAssignmentEpoch"] = 1
+	check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{Statuses: []string{"provisioning"}}))
+	check(d.observeVM(ctx, *root, rt))
+	staged, err := db.FleetRegistry.Get(ctx, id)
+	check(err)
+	user, err := db.Users.Get(ctx, uid)
+	check(err)
+	if user.Home.HomeDisk["id"] != "11" || staged.VM["instanceId"] != "456" || staged.Lifecycle != "provisioning" || staged.VMInstance["ownerUid"] != uid {
+		t.Fatal("first boot did not persist the protected home and VM binding")
+	}
+	if err := d.observeVM(ctx, *root, staged); err == nil {
+		t.Fatal("admitted VM before healthy boot")
+	}
+	if err := d.firstBoot(ctx, *root, rt); err == nil || machine.writes != 1 {
+		t.Fatal("recreated a retained computer")
+	}
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmImages": map[string]any{"instanceId": "456", "observedAt": 200, "containers": checks}, "openclawHealthyBuild": payload["openclawSourceSha"], "heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": 200}}, nil))
+	check(d.observeVM(ctx, *root, staged))
+	live, err := db.Gateways.GetRoot(ctx, id)
+	check(err)
+	running, err := db.FleetRegistry.Get(ctx, id)
+	check(err)
+	if live.LiveRelease == nil || *live.LiveRelease != 1 || running.Release != 1 || running.Lifecycle != "serving" || machine.writes != 1 {
+		t.Fatal("VM never admitted")
+	}
 }

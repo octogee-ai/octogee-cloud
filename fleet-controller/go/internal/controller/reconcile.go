@@ -55,6 +55,7 @@ func sameHeartbeat(stored, next map[string]any, now int64) bool {
 }
 
 type deploymentReconciler struct {
+	releaseEnvironment        string
 	routesMu                  sync.Mutex
 	k8s                       *kube.Client
 	surge                     *surge.SurgeRuntimeClient
