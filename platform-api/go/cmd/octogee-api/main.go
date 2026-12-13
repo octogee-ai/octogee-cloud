@@ -30,6 +30,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/internalroutes"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/modelcatalog"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/projects"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/publicroutes"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
@@ -322,16 +323,13 @@ func main() {
 		NotifyFinalReply: events.finalReply,
 		ReadSizingKey:    readSizingKey,
 		DB:               store, Store: &brokers.RuntimeStore{DB: store}, MMInternalURL: mmURL,
-		ModelLabels: map[string]string{},
+		ModelLabels: modelcatalog.Labels,
 		ReadModelAccess: func(ctx context.Context, uid string) (string, error) {
 			if productModelAccess != nil {
 				return productModelAccess.ReadModelAccess(ctx, uid)
 			}
 			return "catalog", nil
 		},
-	}
-	for _, entry := range publicroutes.PlatformModelCatalog {
-		runtimeDeps.ModelLabels[entry.Ref] = entry.Label
 	}
 	mmProxyDeps := publicroutes.MattermostProxyDeps{
 		ActivityScope: runtimeDeps.ActivityScope,

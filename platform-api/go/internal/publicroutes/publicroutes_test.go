@@ -540,6 +540,23 @@ func TestAdminRoutesAuthorizationAndCRUD(t *testing.T) {
 		t.Fatalf("PUT platform-config failed: %d %s", putRec.Code, putRec.Body.String())
 	}
 
+	for _, tc := range []struct {
+		method, body, fragment string
+		code                   int
+	}{
+		{"GET", "", "platform-openrouter/mistralai/mistral-medium-3", 200},
+		{"PUT", `{"freeTierModelRef":"platform-openrouter/mistralai/mistral-medium-3"}`, defaultUserAgentFallbackRef, 200},
+		{"PUT", `{"freeTierModelRef":"platform-openai/gpt-6-luna","builderAgentFallbackModelRef":null}`, `"builderAgentFallbackModelRef":null`, 200},
+		{"PUT", `{"freeTierModelRef":"platform-openai/gpt-6-luna","opsAgentModelRef":"platform-openai/gpt-6-luna"}`, "invalid_model_ref", 400},
+	} {
+		req := httptest.NewRequest(tc.method, "/platform-config", strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer adm")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != tc.code || !strings.Contains(rec.Body.String(), tc.fragment) {
+			t.Fatalf("%s %s code=%d missing %s", tc.method, tc.body, rec.Code, tc.fragment)
+		}
+	}
 	for _, tc := range []struct{ method, path string }{
 		{"POST", "/gateways"}, {"POST", "/users/u1/delete"}, {"GET", "/users"}, {"PUT", "/sizing-profiles/builder-1"}, {"GET", "/fleet/state"}, {"GET", "/placement-automation"}, {"POST", "/shared-gateways"}, {"GET", "/gateway-releases/example"},
 	} {

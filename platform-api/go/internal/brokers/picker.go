@@ -2,8 +2,7 @@ package brokers
 
 import (
 	"context"
-	_ "embed"
-	"encoding/json"
+
 	"net/http"
 	"regexp"
 	"slices"
@@ -13,24 +12,11 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/modelcatalog"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
 
-//go:embed picker_catalog.json
-var pickerData []byte
-
-var pickerCatalog []record
-var pickerLabels = map[string]string{}
 var modelSyntax = regexp.MustCompile("(?i)^[a-z0-9][a-z0-9._:-]*(/[a-z0-9][a-z0-9._:-]*){1,2}$")
-
-func init() {
-	if err := json.Unmarshal(pickerData, &pickerCatalog); err != nil {
-		panic(err)
-	}
-	for _, entry := range pickerCatalog {
-		pickerLabels[strField(entry, "ref")] = strField(entry, "label")
-	}
-}
 
 func validModel(model string) bool { return len(model) <= 128 && modelSyntax.MatchString(model) }
 
@@ -47,21 +33,21 @@ func offerings(providers []string) []record {
 			}
 		case "anthropic":
 			for _, id := range []string{"claude-opus-5", "claude-sonnet-5", "claude-opus-4-8", "claude-opus-4-7", "claude-sonnet-4-6", "claude-opus-4-6"} {
-				label := pickerLabels["anthropic/"+id]
+				label := modelcatalog.Labels["anthropic/"+id]
 				if label == "" {
 					label = id
 				}
 				add("claude-cli", id, label)
 			}
 		case "openai":
-			for _, m := range pickerCatalog {
+			for _, m := range modelcatalog.Entries {
 				if m["provider"] == "openai" {
 					add("openai", strField(m, "id"), strField(m, "label"))
 				}
 			}
 		}
 	}
-	for _, entry := range pickerCatalog {
+	for _, entry := range modelcatalog.Entries {
 		if entry["hidden"] != true {
 			result = append(result, entry)
 		}
@@ -173,7 +159,7 @@ func (p ModelPicker) agent(w http.ResponseWriter, r *http.Request) {
 		}
 		ref := func(k, fallback string) string {
 			v := strField(values, k)
-			if pickerLabels[v] == "" {
+			if modelcatalog.Labels[v] == "" {
 				return fallback
 			}
 			return v
@@ -191,7 +177,7 @@ func (p ModelPicker) agent(w http.ResponseWriter, r *http.Request) {
 		}
 		if access == "house_only" {
 			model := ref("freeTierModelRef", "platform-openai/gpt-6-luna")
-			out["lockedModel"] = record{"ref": model, "label": pickerLabels[model]}
+			out["lockedModel"] = record{"ref": model, "label": modelcatalog.Labels[model]}
 		}
 		server.WriteJSON(w, 200, out)
 		return
@@ -223,7 +209,7 @@ func (p ModelPicker) agent(w http.ResponseWriter, r *http.Request) {
 		}
 		if !subscription {
 			for _, id := range append([]string{primary}, fallbacks...) {
-				if pickerLabels[id] == "" {
+				if modelcatalog.Labels[id] == "" {
 					server.WriteError(w, 400, "Not in the platform catalog: "+id)
 					return
 				}

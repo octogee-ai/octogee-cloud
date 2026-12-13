@@ -12,6 +12,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/modelcatalog"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
 
@@ -26,38 +27,6 @@ var (
 	googleConnectCapabilities = []string{"calendar", "gmail", "drive", "drive-full", "tasks", "contacts"}
 	googleConnectStages       = map[string]bool{"off": true, "allowlist": true, "on": true}
 )
-
-type CatalogModelEntry struct {
-	Ref      string `json:"ref"`
-	Label    string `json:"label"`
-	Provider string `json:"provider"`
-}
-
-var PlatformModelCatalog = []CatalogModelEntry{
-	{Ref: "anthropic/claude-fable-5-1", Label: "Claude Fable 5.1", Provider: "anthropic"},
-	{Ref: "anthropic/claude-opus-5", Label: "Claude Opus 5", Provider: "anthropic"},
-	{Ref: "anthropic/claude-sonnet-5", Label: "Claude Sonnet 5", Provider: "anthropic"},
-	{Ref: "anthropic/claude-opus-4-8", Label: "Claude Opus 4.8", Provider: "anthropic"},
-	{Ref: "anthropic/claude-sonnet-4-6", Label: "Claude Sonnet 4.6", Provider: "anthropic"},
-	{Ref: "anthropic/claude-haiku-4-5", Label: "Claude Haiku 4.5", Provider: "anthropic"},
-	{Ref: "platform-openai/gpt-6-luna", Label: "GPT-6 Luna", Provider: "openai"},
-	{Ref: "platform-openai/gpt-6.1-terra", Label: "GPT-6.1 Terra", Provider: "openai"},
-	{Ref: "platform-openai/gpt-6.1-sol", Label: "GPT-6.1 Sol", Provider: "openai"},
-	{Ref: "platform-openai/gpt-6-astra", Label: "GPT-6 Astra", Provider: "openai"},
-	{Ref: "platform-openai/gpt-5.6-sol", Label: "GPT-5.6 Sol", Provider: "openai"},
-	{Ref: "platform-openai/gpt-5.6-terra", Label: "GPT-5.6 Terra", Provider: "openai"},
-	{Ref: "platform-openai/gpt-5.6-luna", Label: "GPT-5.6 Luna", Provider: "openai"},
-	{Ref: "platform-openai/gpt-5.4-mini", Label: "GPT-5.4 Mini", Provider: "openai"},
-	{Ref: "platform-meta/muse-ember-1.0", Label: "Muse Ember (max)", Provider: "meta"},
-	{Ref: "platform-openrouter/openai/gpt-6-luna", Label: "OpenRouter GPT-6 Luna", Provider: "openrouter"},
-	{Ref: "platform-openrouter/z-ai/glm-5.2", Label: "GLM 5.2", Provider: "openrouter"},
-	{Ref: "platform-openrouter/deepseek/deepseek-v4-pro", Label: "DeepSeek V4 Pro", Provider: "openrouter"},
-	{Ref: "platform-openrouter/x-ai/grok-4.6", Label: "Grok 4.6", Provider: "openrouter"},
-	{Ref: "platform-openrouter/google/gemini-3.8-flash", Label: "Gemini 3.8 Flash", Provider: "openrouter"},
-	{Ref: "platform-vertex/gemini-3.1-flash-lite", Label: "Gemini 3.1 Flash Lite", Provider: "vertex"},
-	{Ref: "platform-vertex/gemini-3.5-flash-lite", Label: "Gemini 3.5 Flash Lite", Provider: "vertex"},
-	{Ref: "platform-vertex/gemini-3-flash-preview", Label: "Gemini 3 Flash Preview", Provider: "vertex"},
-}
 
 type AdminStore interface {
 	VerifiedDeploymentTarget(ctx context.Context) (string, error)
@@ -95,37 +64,6 @@ func (a *AdminPlatformStateAdapter) GetPlatformConfig(ctx context.Context, key s
 
 func (a *AdminPlatformStateAdapter) PutPlatformConfig(ctx context.Context, key string, value map[string]any, updatedBy string, updatedAt any) error {
 	return a.Store.Config.PutPlatformConfig(ctx, key, value, updatedBy, updatedAt)
-}
-
-func isCatalogModelRef(ref string) bool {
-	if ref == "" {
-		return false
-	}
-	for _, entry := range PlatformModelCatalog {
-		if entry.Ref == ref {
-			return true
-		}
-	}
-	return false
-}
-
-func isOpsModelRef(ref string) bool {
-	for _, entry := range PlatformModelCatalog {
-		if entry.Ref == ref && entry.Provider == "openrouter" {
-			return true
-		}
-	}
-	return false
-}
-
-func opsCatalog() []CatalogModelEntry {
-	var out []CatalogModelEntry
-	for _, entry := range PlatformModelCatalog {
-		if entry.Provider == "openrouter" {
-			out = append(out, entry)
-		}
-	}
-	return out
 }
 
 func requireAdminMiddleware(verify middleware.TokenVerifier, limiter *middleware.RateLimiter, next http.Handler) http.Handler {
@@ -194,22 +132,22 @@ func NewAdminHandler(deps AdminDeps) http.Handler {
 			val = entry.Value
 		}
 		freeTier := defaultFreeTierModelRef
-		if raw, ok := val["freeTierModelRef"].(string); ok && isCatalogModelRef(raw) {
+		if raw, ok := val["freeTierModelRef"].(string); ok && modelcatalog.Valid(raw) {
 			freeTier = raw
 		}
 		opsAgent := defaultOpsAgentModelRef
-		if raw, ok := val["opsAgentModelRef"].(string); ok && isOpsModelRef(raw) {
+		if raw, ok := val["opsAgentModelRef"].(string); ok && modelcatalog.ValidOps(raw) {
 			opsAgent = raw
 		}
 		builder := defaultUserAgentModelRef
-		if raw, ok := val["builderAgentModelRef"].(string); ok && isCatalogModelRef(raw) {
+		if raw, ok := val["builderAgentModelRef"].(string); ok && modelcatalog.Valid(raw) {
 			builder = raw
 		}
 		var fallback any = defaultUserAgentFallbackRef
 		if fbRaw, exists := val["builderAgentFallbackModelRef"]; exists {
 			if fbRaw == nil {
 				fallback = nil
-			} else if s, ok := fbRaw.(string); ok && isCatalogModelRef(s) {
+			} else if s, ok := fbRaw.(string); ok && modelcatalog.Valid(s) {
 				fallback = s
 			}
 		}
@@ -222,8 +160,8 @@ func NewAdminHandler(deps AdminDeps) http.Handler {
 			"defaultBuilderAgentModelRef":         defaultUserAgentModelRef,
 			"builderAgentFallbackModelRef":        fallback,
 			"defaultBuilderAgentFallbackModelRef": defaultUserAgentFallbackRef,
-			"catalog":                             PlatformModelCatalog,
-			"opsCatalog":                          opsCatalog(),
+			"catalog":                             modelcatalog.Visible,
+			"opsCatalog":                          modelcatalog.Operations,
 		})
 	})
 
@@ -237,14 +175,22 @@ func NewAdminHandler(deps AdminDeps) http.Handler {
 		freeTier, _ := body["freeTierModelRef"].(string)
 		opsAgent, _ := body["opsAgentModelRef"].(string)
 		builder, _ := body["builderAgentModelRef"].(string)
-		if !isCatalogModelRef(freeTier) || !isOpsModelRef(opsAgent) || !isCatalogModelRef(builder) {
+		if body["opsAgentModelRef"] == nil {
+			opsAgent = defaultOpsAgentModelRef
+		}
+		if body["builderAgentModelRef"] == nil {
+			builder = defaultUserAgentModelRef
+		}
+		if !modelcatalog.Valid(freeTier) || !modelcatalog.ValidOps(opsAgent) || !modelcatalog.Valid(builder) {
 			server.WriteError(w, http.StatusBadRequest, "invalid_model_ref")
 			return
 		}
-		var fallback any
-		if fbRaw, exists := body["builderAgentFallbackModelRef"]; exists && fbRaw != nil {
+		var fallback any = defaultUserAgentFallbackRef
+		if fbRaw, exists := body["builderAgentFallbackModelRef"]; exists && fbRaw == nil {
+			fallback = nil
+		} else if exists {
 			s, ok := fbRaw.(string)
-			if !ok || !isCatalogModelRef(s) {
+			if !ok || !modelcatalog.Valid(s) {
 				server.WriteError(w, http.StatusBadRequest, "invalid_model_ref")
 				return
 			}
