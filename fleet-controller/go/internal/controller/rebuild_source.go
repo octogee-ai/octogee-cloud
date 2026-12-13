@@ -121,6 +121,9 @@ func (r *rebuildRun) checkpoint(ctx context.Context, disks map[string]any) error
 		return err
 	}
 	if out["drained"] != true || out["runningCount"] != float64(0) {
+		if r.automatic {
+			return errRebuildDrain
+		}
 		return errRebuildAck
 	}
 	exported, err := r.call(ctx, true, "scheduler", map[string]any{"phase": "export", "retainNonportable": true})

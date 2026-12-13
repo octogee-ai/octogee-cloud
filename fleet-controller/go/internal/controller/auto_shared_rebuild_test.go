@@ -190,4 +190,6 @@ func testAutomaticSharedExecution(t *testing.T, d *deploymentReconciler, op plat
 	if !activated || op.Status != "succeeded" || op.CutoverCommittedAt == nil || op.RestoreAttempt["phase"] != "acknowledged" {
 		t.Fatal("incomplete", op.Output)
 	}
+	endpoints[from] = pods[0]
+	testSharedCompensation(t, d, op, pods[0])
 }

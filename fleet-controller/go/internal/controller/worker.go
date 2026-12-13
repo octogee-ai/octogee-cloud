@@ -213,7 +213,11 @@ func (d *deploymentReconciler) operationTick(ctx context.Context) error {
 		}
 		if err := d.advanceOperation(ctx, op); err != nil {
 			if op.Input["durableRebuild"] == true {
-				if stallErr := d.trackRebuildStall(ctx, op, err); stallErr != nil {
+				if op.Output["sharedRebuildVersion"] == "1" && !errors.Is(err, errRebuildDrain) {
+					if rollbackErr := d.compensateAutomatic(ctx, op); rollbackErr != nil {
+						err = errors.Join(err, rollbackErr)
+					}
+				} else if stallErr := d.trackRebuildStall(ctx, op, err); stallErr != nil {
 					err = errors.Join(err, stallErr)
 				}
 			}

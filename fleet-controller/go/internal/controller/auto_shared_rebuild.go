@@ -71,12 +71,18 @@ func (r *rebuildRun) loadAutomatic(ctx context.Context, tx *platformstate.Store,
 	committed := op.CutoverCommittedAt != nil
 	saved := op.SourceRuntimeRecovery
 	dispatch := op.RestoreAttempt
-	if (saved == nil) != (r.phase == "quiescing") || (dispatch == nil) != slices.Contains([]string{"quiescing", "saved", "prepared", "excluding", "excluded"}, r.phase) || committed != slices.Contains([]string{"acknowledged", "activated", "serving"}, r.phase) {
+	if r.compensating {
+		if dispatch != nil || committed || saved["sharedSourceExclusionStarted"] != nil || saved["sharedSourceExclusionConfirmed"] != nil || (saved["sharedSourceRollback"] == "started") != slices.Contains([]string{"resume-source-scheduler", "resume-source-ingress"}, r.phase) {
+			return errRebuildOwner
+		}
+	} else if (saved == nil) != (r.phase == "quiescing") || (dispatch == nil) != slices.Contains([]string{"quiescing", "saved", "prepared", "excluding", "excluded"}, r.phase) || committed != slices.Contains([]string{"acknowledged", "activated", "serving"}, r.phase) {
 		return errRebuildOwner
 	}
 	r.op = op
-	if err := r.automaticGuest(ctx, tx, false); err != nil {
-		return err
+	if !r.compensating {
+		if err := r.automaticGuest(ctx, tx, false); err != nil {
+			return err
+		}
 	}
 	if saved["sharedSourceExclusionConfirmed"] == nil {
 		if err := r.automaticGuest(ctx, tx, true); err != nil {
@@ -138,6 +144,9 @@ func (r *rebuildRun) loadAutomatic(ctx context.Context, tx *platformstate.Store,
 		if r.next.Epoch != r.epoch+1 || dispatch["operationId"] != op.ID || dispatch["uid"] != r.uid || dispatch["slug"] != r.slug || dispatch["gatewayId"] != r.to || dispatch["fromGatewayId"] != r.from || number(dispatch["assignmentEpoch"]) != int64(r.epoch+1) || number(dispatch["claimStartedAt"]) != r.claim || dispatch["freshRuntimeStores"] != true || dispatch["durableRebuildHomePromotion"] != nil || dispatch["expectedSystemConfigCommit"] != saved["expectedSystemConfigCommit"] || !reflect.DeepEqual(dispatch["workspaceCommits"], saved["workspaceCommits"]) || !reflect.DeepEqual(dispatch["sharedSourceExclusion"], saved["sharedSourceExclusionConfirmed"]) || !reflect.DeepEqual(dispatch["plannedSharedRestore"], plan) || !reflect.DeepEqual(dispatch["targetRelease"], i["targetRelease"]) {
 			return errRebuildOwner
 		}
+	}
+	if r.compensating {
+		return r.compensationCustody(ctx, tx)
 	}
 	r.transfer, err = tx.ScheduleTransfers.Get(ctx, r.uid, r.mig)
 	if err != nil {

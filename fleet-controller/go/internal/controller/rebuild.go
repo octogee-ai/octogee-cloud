@@ -19,6 +19,7 @@ var errRebuildOwner = errors.New("durable rebuild owner or VM changed")
 var errRebuildApproval = errors.New("durable rebuild input changed since preview")
 
 type rebuildRun struct {
+	compensating                              bool
 	automatic                                 bool
 	targetPod                                 surge.SurgePod
 	sourcePodUID                              string
@@ -377,14 +378,23 @@ func (r *rebuildRun) proof(ctx context.Context, stopping bool) (map[string]any, 
 func rebuildWriter(rt *platformstate.FleetRegistryRecord) map[string]any {
 	return map[string]any{"name": rt.VM["instanceName"], "zone": rt.VM["zone"], "instanceId": rt.VM["instanceId"]}
 }
-func (d *deploymentReconciler) durableRebuild(ctx context.Context, op platformstate.OperationRecord) error {
+func (d *deploymentReconciler) rebuildRun(op platformstate.OperationRecord) *rebuildRun {
 	i := op.Input
 	r := &rebuildRun{automatic: op.Output["sharedRebuildVersion"] == "1", sourcePodUID: textField(i, "sourcePodUid"), d: d, id: op.ID, uid: textField(i, "uid"), slug: textField(i, "userSlug"), from: textField(i, "fromGatewayId"), to: textField(i, "toGatewayId"), mig: "mig-" + op.ID, epoch: int(number(i["expectedSourceEpoch"])), phase: textField(op.Output, "phase")}
 	if op.StartedAt != nil {
 		r.claim = *op.StartedAt
 	}
+	return r
+}
+func (d *deploymentReconciler) durableRebuild(ctx context.Context, op platformstate.OperationRecord) error {
+	r := d.rebuildRun(op)
+	i := op.Input
 	if d.surge == nil || r.id == "" || r.uid == "" || !r.automatic && !strings.HasPrefix(r.id, "rebuild-") || (i["sourceInstanceId"] == nil) == (r.sourcePodUID == "") {
 		return fmt.Errorf("%w (unsupported operation)", errRebuildOwner)
+	}
+	if r.automatic && op.SourceRuntimeRecovery["sharedSourceRollback"] == "started" {
+		r.compensating = true
+		return r.resumeAutomaticSource(ctx)
 	}
 	if err := r.tx(ctx, nil); err != nil {
 		return err
