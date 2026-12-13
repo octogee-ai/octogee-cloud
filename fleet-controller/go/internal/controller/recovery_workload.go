@@ -187,7 +187,7 @@ func (r *sourceRepair) probe(ctx context.Context, health bool) (recoveryMap, err
 		if e != nil {
 			return nil, e
 		}
-		script = "const input = " + string(data) + ";\n" + discoveryDriver
+		script = discoveryDriver + "\nprocess.stdout.write(JSON.stringify(module.exports(" + string(data) + ")));\n"
 	}
 	cmd := exec.CommandContext(ctx, "kubectl", "-n", r.d.namespace, "exec", r.pod.Name, "-c", "gateway", "-i", "--", "node", "--input-type=commonjs", "-", r.op.ID)
 	cmd.Stdin = strings.NewReader(script)

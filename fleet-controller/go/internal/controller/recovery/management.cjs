@@ -1,4 +1,7 @@
-const attemptId=process.argv[2];if(!/^[A-Za-z0-9_-]{1,128}$/.test(attemptId??''))throw new Error('invalid restart attempt');const deadline=setTimeout(()=>{process.stderr.write('management health unconfirmed\n');process.exit(1)},45000);const prove=async function proveManagementHealth(attemptId, deps) {
+const attemptId=process.argv[2];
+if(!/^[A-Za-z0-9_-]{1,128}$/.test(attemptId??''))throw new Error('invalid restart attempt');
+const deadline=setTimeout(()=>{process.stderr.write('management health unconfirmed\n');process.exit(1)},45000);
+const prove=async function proveManagementHealth(attemptId, deps) {
     const connection = await deps.connect();
     try {
         if (!/^[A-Za-z0-9_-]{1,128}$/.test(connection.bootId) || !await deps.ready()) throw new Error('management health identity unavailable');
@@ -13,7 +16,8 @@ const attemptId=process.argv[2];if(!/^[A-Za-z0-9_-]{1,128}$/.test(attemptId??'')
     } finally{
         connection.close();
     }
-};const dependencies=async function createRestartDriverDeps(packagePath = '/octogee/scripts/package.json') {
+};
+const dependencies=async function createRestartDriverDeps(packagePath = '/octogee/scripts/package.json') {
     const { createRequire } = await import('node:module');
     const { closeSync, constants, fstatSync, openSync, readSync } = await import('node:fs');
     const { homedir, networkInterfaces } = await import('node:os');
@@ -175,4 +179,5 @@ const attemptId=process.argv[2];if(!/^[A-Za-z0-9_-]{1,128}$/.test(attemptId??'')
             }
         }
     };
-};dependencies().then(d=>prove(attemptId,d)).then(r=>{clearTimeout(deadline);process.stdout.write(JSON.stringify(r))}).catch(()=>{process.stderr.write('management health unconfirmed\n');process.exit(1)});
+};
+dependencies().then(d=>prove(attemptId,d)).then(r=>{clearTimeout(deadline);process.stdout.write(JSON.stringify(r))}).catch(()=>{process.stderr.write('management health unconfirmed\n');process.exit(1)});

@@ -1,17 +1,14 @@
-function sourceRecoveryDiscoveryPreflight() {
-  const fs = require('node:fs'), path = require('node:path');
-  const fail = message => { throw new Error('source discovery requires stale local store resolution before source recovery: ' + message); };
-  if (!input.podUid || process.env.POD_UID !== input.podUid) fail('retained Pod identity changed');
-  const root = path.resolve(process.env.OPENCLAW_STATE_DIR || process.env.OPENCLAW_DIR || '/home/node/.openclaw');
-  const directory = file => {
-    if (!fs.lstatSync(file).isDirectory() || fs.realpathSync(file) !== file) fail('noncanonical directory ' + file);
-  };
-  const regularFile = file => {
-    const stat = fs.lstatSync(file);
-    if (!stat.isFile() || stat.nlink !== 1 || fs.realpathSync(file) !== file) fail('noncanonical file ' + file);
-    return stat;
-  };
-  directory(root);
+const fs = require('node:fs'), path = require('node:path');
+const fail = message => { throw new Error('source discovery requires stale local store resolution before source recovery: ' + message); };
+const directory = file => {
+  if (!fs.lstatSync(file).isDirectory() || fs.realpathSync(file) !== file) fail('noncanonical directory ' + file);
+};
+const regularFile = file => {
+  const stat = fs.lstatSync(file);
+  if (!stat.isFile() || stat.nlink !== 1 || fs.realpathSync(file) !== file) fail('noncanonical file ' + file);
+  return stat;
+};
+function configuration(root) {
   const configPath = path.resolve(process.env.OPENCLAW_CONFIG_PATH || path.join(root, 'openclaw.json'));
   regularFile(configPath);
   if (fs.statSync(configPath).size > 4 * 1024 * 1024) fail('config exceeds discovery bound');
@@ -19,7 +16,10 @@ function sourceRecoveryDiscoveryPreflight() {
   if (config.agents?.ownership !== 'explicit' || !config.agents.entries || typeof config.agents.entries !== 'object' ||
       Array.isArray(config.agents.entries) || config.agents.list !== undefined) fail('canonical explicit agent entries required');
   if (config.session?.store !== undefined) fail('custom session discovery root requires operator review');
-  const agentsRoot = path.join(root, 'agents'); directory(agentsRoot);
+  return { config, configBytes, configPath };
+}
+
+function roster(input, config, agentsRoot) {
   const selected = new Map();
   for (const store of input.stores) {
     if (!/^octogee-[a-z0-9][a-z0-9_-]*-coach$/.test(store.agentId) || selected.has(store.agentId) ||
@@ -33,19 +33,10 @@ function sourceRecoveryDiscoveryPreflight() {
   for (const [agentId, entry] of Object.entries(config.agents.entries)) {
     if (entry?.agentDir !== undefined && entry.agentDir !== path.join(agentsRoot, agentId, 'agent')) fail('custom agent discovery path: ' + agentId);
   }
-  const entries = fs.readdirSync(agentsRoot, { withFileTypes: true });
-  if (entries.length > 4096) fail('agent directory count exceeds discovery bound');
-  const foreign = entries.filter(entry => entry.isDirectory() && !selected.has(entry.name)).map(entry => entry.name).sort();
-  if (foreign.length) fail('foreign agent directories: ' + foreign.join(', '));
-  if (entries.some(entry => entry.isSymbolicLink())) fail('symlink in agent discovery root');
-  const files = [...selected].map(([agentId, expected]) => {
-    const agentRoot = path.join(agentsRoot, agentId); directory(agentRoot);
-    const agentDir = path.join(agentRoot, 'agent'); directory(agentDir);
-    const file = path.join(agentDir, 'openclaw-agent.sqlite'); regularFile(file);
-    const sessions = path.join(agentRoot, 'sessions');
-    if (fs.existsSync(sessions)) directory(sessions);
-    return { agentId, expected, file };
-  });
+  return selected;
+}
+
+function readIdentities(files) {
   const { DatabaseSync } = require('node:sqlite'), identities = [];
   for (const { agentId, expected, file } of files) {
     const db = new DatabaseSync(file, { readOnly: true });
@@ -61,10 +52,32 @@ function sourceRecoveryDiscoveryPreflight() {
     identities.push({ agentId, storeId: row.store_id, schema: row.schema });
     regularFile(file);
   }
+  return identities;
+}
+
+module.exports = function discover(input) {
+  if (!input.podUid || process.env.POD_UID !== input.podUid) fail('retained Pod identity changed');
+  const root = path.resolve(process.env.OPENCLAW_STATE_DIR || process.env.OPENCLAW_DIR || '/home/node/.openclaw');
+  directory(root);
+  const { config, configBytes, configPath } = configuration(root);
+  const agentsRoot = path.join(root, 'agents'); directory(agentsRoot);
+  const selected = roster(input, config, agentsRoot);
+  const entries = fs.readdirSync(agentsRoot, { withFileTypes: true });
+  if (entries.length > 4096) fail('agent directory count exceeds discovery bound');
+  const foreign = entries.filter(entry => entry.isDirectory() && !selected.has(entry.name)).map(entry => entry.name).sort();
+  if (foreign.length) fail('foreign agent directories: ' + foreign.join(', '));
+  if (entries.some(entry => entry.isSymbolicLink())) fail('symlink in agent discovery root');
+  const files = [...selected].map(([agentId, expected]) => {
+    const agentRoot = path.join(agentsRoot, agentId); directory(agentRoot);
+    const agentDir = path.join(agentRoot, 'agent'); directory(agentDir);
+    const file = path.join(agentDir, 'openclaw-agent.sqlite'); regularFile(file);
+    const sessions = path.join(agentRoot, 'sessions');
+    if (fs.existsSync(sessions)) directory(sessions);
+    return { agentId, expected, file };
+  });
+  const identities = readIdentities(files);
   if (!fs.readFileSync(configPath).equals(configBytes)) fail('serving config changed during discovery');
   directory(agentsRoot);
   if (JSON.stringify(fs.readdirSync(agentsRoot).sort()) !== JSON.stringify(entries.map(entry => entry.name).sort())) fail('agent discovery roster changed');
   return { version: 1, podUid: input.podUid, agentIds: identities.map(identity => identity.agentId).sort() };
-}
-try { process.stdout.write(JSON.stringify(sourceRecoveryDiscoveryPreflight())); }
-catch (error) { process.stderr.write(String(error.message)); process.exitCode = 1; }
+};
