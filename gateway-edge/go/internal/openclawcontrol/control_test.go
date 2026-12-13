@@ -264,12 +264,28 @@ func TestCapabilityHeartbeatAndMutationLease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := os.ReadFile(filepath.Join(dir, CapabilityHeartbeatFile))
+	raw, err := os.ReadFile(filepath.Join(dir, "dashboard_bridge.capability.json"))
+	stop()
 	if err != nil || !strings.Contains(string(raw), `"openclawVersion":"1.2.3"`) {
 		t.Fatalf("expected heartbeat file written, err=%v raw=%s", err, raw)
 	}
-	stop()
-	if _, err := os.Stat(filepath.Join(dir, CapabilityHeartbeatFile)); !os.IsNotExist(err) {
+	// Both provisioners accept only the UTC millisecond form of Date.toISOString().
+	var heartbeat struct {
+		Protocol   string `json:"protocol"`
+		Version    int    `json:"version"`
+		RevisionID string `json:"revisionId"`
+		ObservedAt string `json:"observedAt"`
+	}
+	if err := json.Unmarshal(raw, &heartbeat); err != nil {
+		t.Fatal(err)
+	}
+	if heartbeat.Protocol != "openclaw-dashboard-bridge" || heartbeat.Version != 1 || heartbeat.RevisionID != "gw-1" {
+		t.Fatalf("invalid dashboard heartbeat: %+v", heartbeat)
+	}
+	if _, err := time.Parse("2006-01-02T15:04:05.000Z", heartbeat.ObservedAt); err != nil {
+		t.Fatalf("isolated startup would reject dashboard capability time %q", heartbeat.ObservedAt)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "dashboard_bridge.capability.json")); !os.IsNotExist(err) {
 		t.Fatalf("expected heartbeat file removed on stop")
 	}
 
