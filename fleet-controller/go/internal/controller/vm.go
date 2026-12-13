@@ -127,6 +127,12 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 	if err != nil {
 		return err
 	}
+	if candidate := nestedMap(rt.VMHome, "durableRebuildCandidate"); candidate["phase"] == "preparing" {
+		if root.LiveRelease == nil {
+			return d.admitFirstVM(ctx, root, vm)
+		}
+		return nil
+	}
 	if root.Allocation != nil && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && rt.Release == root.DesiredRelease && rt.VMHome["returnOperationId"] == nil && number(rt.VMInstance["replicas"]) == 1 && (root.DesiredStatus == "paused" || root.DesiredStatus == "running" && rt.VMHome["parkRequestedAt"] != nil) {
 		return d.parkAssignedVM(ctx, root, rt, vm)
 	}

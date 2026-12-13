@@ -91,6 +91,10 @@ func readRebuildOwner(ctx context.Context, tx *platformstate.Store, uid string, 
 
 func handleOwnerRebuildSource(deps *ServerDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if deps.Store == nil {
+			writeClientError(w, 503, "unavailable", "store is not configured")
+			return
+		}
 		actor, ok := ActorFromRequest(r)
 		if !ok || actor.UID == "" {
 			writeJSON(w, 401, map[string]any{"error": "Unauthenticated"})
@@ -366,6 +370,10 @@ func (q rebuildPreparation) prepare(ctx context.Context, tx *platformstate.Store
 
 func handlePrepareRebuild(deps *ServerDeps, owner bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if deps.Store == nil {
+			writeClientError(w, 503, "unavailable", "store is not configured")
+			return
+		}
 		body, err := decodeJSONObjectBody(r)
 		if err != nil {
 			writeClientError(w, 400, errInvalidRequest, err.Error())
@@ -403,6 +411,10 @@ func handlePrepareRebuild(deps *ServerDeps, owner bool) http.HandlerFunc {
 }
 func handleDurableRebuildOperationGet(deps *ServerDeps, owner bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if deps.Store == nil {
+			writeClientError(w, 503, "unavailable", "store is not configured")
+			return
+		}
 		id := r.PathValue("id")
 		uid := r.PathValue("uid")
 		if owner {
@@ -456,4 +468,89 @@ func handleDurableRebuildOperationGet(deps *ServerDeps, owner bool) http.Handler
 			"result":                fields(op.Output, "configOmissions", "heldSchedules"),
 		})
 	}
+}
+
+func ValidRebuildDisk(h map[string]any) bool {
+	project, zone, name := asString(h["projectId"]), asString(h["zone"]), asString(h["name"])
+	size, ok := parseJSONNumberInt64(h["sizeGb"])
+	return isValidGatewayID(project) && isValidGatewayID(zone) && isValidGatewayID(name) && h["source"] == "projects/"+project+"/zones/"+zone+"/disks/"+name && numericDiskID.MatchString(asString(h["id"])) && ok && size >= 10 && (h["diskType"] == "pd-balanced" || h["diskType"] == "pd-ssd")
+}
+
+var numericDiskID = regexp.MustCompile("^[0-9]+$")
+
+func RebuildCandidateOwner(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, now int64) (*platformstate.PlatformUserRecord, error) {
+	refuse := rebuildConflict("Durable rebuild candidate ownership changed")
+	if rt == nil || rt.GatewayID != root.GatewayID || root.Allocation == nil || root.Allocation.EphemeralHomeGiB != nil || root.DesiredStatus != "running" || root.DesiredRelease != 1 || root.LatestRelease != 1 || root.CreatedAt <= now-1800000 || root.CreatedAt > now || rt.Release != 1 || ptrStringValue(rt.Runtime) != "gce-vm" || rt.VMStopOnPark != nil || rt.VMBootRecovery != nil {
+		return nil, refuse
+	}
+	marker, _ := rt.VMHome["durableRebuildCandidate"].(map[string]any)
+	uid := ptrStringValue(root.OwnerUID)
+	epoch, ok := parseJSONNumberInt64(marker["sourceAssignmentEpoch"])
+	if !ok || epoch < 0 || marker["phase"] != "preparing" || marker["uid"] != uid || uid == "" || marker["sourceGatewayId"] == root.GatewayID {
+		return nil, refuse
+	}
+	o, err := readRebuildOwner(ctx, tx, uid, false, now)
+	if err != nil {
+		return nil, err
+	}
+	u := o.user
+	if _, err := o.sourceIdentity(ctx, tx, now); err != nil {
+		return nil, err
+	}
+	if !ParkedCandidate(&root, u, uid) || o.assignment.GatewayID != marker["sourceGatewayId"] || int64(o.assignment.Epoch) != epoch || ptrStringValue(root.BuilderSlug) != o.assignment.Slug || effectiveShard(root.AgentStoreShardID) != effectiveShard(o.source.AgentStoreShardID) {
+		return nil, refuse
+	}
+	if lease := u.ActivationLease; len(lease) > 0 {
+		gen, ok := parseJSONNumberInt64(lease["generation"])
+		if !ok || lease["leaseId"] != root.Allocation.LeaseID || gen != int64(root.Allocation.Generation) {
+			return nil, refuse
+		}
+	} else if !strings.HasPrefix(root.Allocation.LeaseID, "operator-rebuild-") || root.Allocation.Generation != 1 {
+		return nil, refuse
+	}
+	assigned, err := tx.Gateways.ListAssignments(ctx, root.GatewayID, 1)
+	if err != nil {
+		return nil, err
+	}
+	if len(assigned) > 0 {
+		return nil, refuse
+	}
+	target, _ := marker["targetRelease"].(map[string]any)
+	rel, err := tx.Gateways.GetRelease(ctx, root.GatewayID, root.DesiredRelease)
+	if err != nil {
+		return nil, err
+	}
+	revision, _ := parseJSONNumberInt64(target["release"])
+	if rel == nil || revision != int64(rel.Release) || rel.PayloadHash != target["payloadHash"] || rel.PayloadHash != helm.CanonicalFingerprint(rel.Payload) || target["openclawSourceSha"] != rel.Payload["openclawSourceSha"] || !SameGuestImages(rel.Payload, rel.Payload) {
+		return nil, refuse
+	}
+	if rt.VM == nil {
+		if marker["home"] != nil || marker["instanceId"] != nil || rt.VMInstance != nil {
+			return nil, refuse
+		}
+	} else {
+		disk, _ := marker["home"].(map[string]any)
+		if !ValidRebuildDisk(disk) || disk["id"] == u.Home.HomeDisk["id"] || disk["source"] == u.Home.HomeDisk["source"] || !numericDiskID.MatchString(asString(marker["instanceId"])) || marker["instanceId"] != rt.VM["instanceId"] || marker["instanceId"] == o.runtime.VM["instanceId"] {
+			return nil, refuse
+		}
+	}
+	return u, nil
+}
+
+func HeldRebuildGuest(root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, payload map[string]any, now int64) bool {
+	if rt == nil || root.Allocation == nil || rt.VM["status"] != "RUNNING" || ptrStringValue(rt.Runtime) != "gce-vm" || rt.Release != root.DesiredRelease {
+		return false
+	}
+	configured, _ := rt.Heartbeat["configuredBuilder"].(map[string]any)
+	process, _ := rt.Heartbeat["openclawProcess"].(map[string]any)
+	mounted, ok := rt.Heartbeat["mountedCustomers"].([]any)
+	gen, _ := parseJSONNumberInt64(configured["generation"])
+	if !ok || len(mounted) > 0 || configured["state"] != "claimed" || gen != int64(root.Allocation.Generation) || process["state"] != "held" || process["migrationId"] != nil {
+		return false
+	}
+	started, _ := parseJSONNumberInt64(rt.VM["startedAt"])
+	boot, _ := parseJSONNumberInt64(rt.Heartbeat["startedAt"])
+	at, _ := parseJSONNumberInt64(rt.Heartbeat["lastHeartbeatAt"])
+	observed, _ := parseJSONNumberInt64(rt.VMImages["observedAt"])
+	return started > 0 && boot >= started && at >= boot && at <= now && now-at <= 180000 && observed >= started && observed <= now && now-observed <= 180000 && rt.VMImages["instanceId"] == rt.VM["instanceId"] && guestImageProof(rt, payload)
 }

@@ -226,6 +226,15 @@ func (s *fleetSnapshot) assessment(root platformstate.GatewayRoot, w releaseWork
 		}
 		return observe("current", "Shared release and installed software verified")
 	}
+	if rt != nil && rt.VMHome["durableRebuildCandidate"] != nil {
+		candidate, _ := rt.VMHome["durableRebuildCandidate"].(map[string]any)
+		if candidate["phase"] == "preparing" {
+			return observe("deferred", "Preparing a durable rebuild candidate")
+		}
+		if candidate["phase"] != "promoted" {
+			return blocked("Malformed rebuild home custody")
+		}
+	}
 	owner, ok := s.users[ptrStringValue(root.OwnerUID)]
 	if root.GatewayClass != "isolated" || !ok || !AccountAllowsInteractiveAccess(&owner) {
 		return blocked("Interactive owner is unavailable")

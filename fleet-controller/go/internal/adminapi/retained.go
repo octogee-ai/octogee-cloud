@@ -157,6 +157,9 @@ func GuestRunsRelease(root platformstate.GatewayRoot, rt *platformstate.FleetReg
 	default:
 		return false
 	}
+	return guestImageProof(rt, payload)
+}
+func guestImageProof(rt *platformstate.FleetRegistryRecord, payload map[string]any) bool {
 	var containers []struct {
 		Name           string
 		Running        bool

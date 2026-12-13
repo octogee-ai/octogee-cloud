@@ -15,6 +15,7 @@ import (
 	"unicode/utf16"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 )
@@ -43,9 +44,27 @@ func computerName(environment, uid string) string {
 	return fmt.Sprintf("%s%s-%08x", prefix, strings.TrimRight(normalized[:63-len(prefix)-9], "-"), hash)
 }
 
-func freshTarget(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord) (*platformstate.PlatformUserRecord, error) {
+func freshTarget(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, now int64) (*platformstate.PlatformUserRecord, error) {
 	id, uid := root.GatewayID, value(root.OwnerUID)
 	refuse := errors.New("first boot requires a new isolated allocation with an authoritative shared source")
+	if rt != nil && rt.VMHome["durableRebuildCandidate"] != nil {
+		if root.LiveRelease != nil || rt.Lifecycle != "provisioning" || rt.VM != nil || rt.VMSpec == nil {
+			return nil, refuse
+		}
+		prior, revision, err := tx.Gateways.GetVMRuntime(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if prior != nil || revision != "" {
+			return nil, refuse
+		}
+		owner, err := adminapi.RebuildCandidateOwner(ctx, tx, root, rt, now)
+		if err != nil {
+			return nil, err
+		}
+		owner.Home = platformstate.UserHomeState{}
+		return owner, nil
+	}
 	if rt == nil || rt.GatewayID != id || value(rt.Runtime) != "gce-vm" || rt.Lifecycle != "provisioning" || rt.Release != 0 || rt.VM != nil || rt.VMInstance != nil || rt.VMHome != nil || rt.VMStopOnPark != nil || rt.VMBootRecovery != nil || rt.VMSpec == nil || uid == "" || root.GatewayClass != "isolated" || root.DesiredStatus != "running" || root.LiveRelease != nil || root.DesiredRelease != 1 || root.RuntimeRestartFence != nil || root.RetirementClaim != nil {
 		return nil, refuse
 	}
@@ -182,10 +201,10 @@ func (d *deploymentReconciler) bootForHome(ctx context.Context, root platformsta
 			if err != nil {
 				return err
 			}
-			if current == nil || current.Revision != root.Revision || status == nil || !reflect.DeepEqual(status.VMSpec, rt.VMSpec) {
+			if current == nil || current.Revision != root.Revision || status == nil || !reflect.DeepEqual(status.VMSpec, rt.VMSpec) || !reflect.DeepEqual(status.VMHome, rt.VMHome) {
 				return errors.New("retained VM allocation changed during selection")
 			}
-			owner, err := freshTarget(ctx, tx, *current, status)
+			owner, err := freshTarget(ctx, tx, *current, status, d.now().UnixMilli())
 			if err != nil {
 				return err
 			}
@@ -231,6 +250,13 @@ func (d *deploymentReconciler) createFirstVM(ctx context.Context, root platforms
 		return nil, empty, errors.New("unknown compute environment")
 	}
 	name := computerName(environment, uid)
+	candidate := rt.VMHome["durableRebuildCandidate"] != nil
+	if candidate {
+		if user.Home.HomeDisk != nil {
+			return nil, empty, errors.New("candidate cannot attach an existing home")
+		}
+		name = computerName(environment, "rebuild-"+helm.CanonicalFingerprint([]string{uid, id})[:24])
+	}
 	spec := rt.VMSpec
 	zonesRaw, _ := spec["zones"].([]any)
 	zones := make([]string, 0, len(zonesRaw))
@@ -246,6 +272,10 @@ func (d *deploymentReconciler) createFirstVM(ctx context.Context, root platforms
 	}
 	labels := map[string]string{"octogee-environment": environment, "octogee-owner-uid": strings.ToLower(uid), "purpose": "octogee-computer"}
 	metadata := map[string]string{"gateway-id": id, "octogee-owner-uid": uid, "octogee-environment": environment, "gateway-image": opts.ImageRepository + ":" + opts.ImageTag, "octogee-api-url": "http://" + bridge + ":3001", "octogee-computer-desktop": textField(spec, "desktop")}
+	if candidate {
+		labels["purpose"] = "octogee-rebuild-candidate"
+		labels["octogee-gateway-id"] = strings.ToLower(id)
+	}
 	found, err := d.vm.List(ctx, "", maps.Clone(labels))
 	if err != nil {
 		return nil, empty, err
@@ -320,7 +350,7 @@ func (d *deploymentReconciler) firstBoot(ctx context.Context, root platformstate
 	if d.vm == nil || d.beforeWrite == nil || d.chartFP == "" || d.chartFP == "unknown" {
 		return errors.New("VM provisioning unavailable")
 	}
-	user, err := freshTarget(ctx, d.store, root, rt)
+	user, err := freshTarget(ctx, d.store, root, rt, d.now().UnixMilli())
 	if err != nil {
 		return err
 	}
@@ -363,10 +393,10 @@ func (d *deploymentReconciler) firstBoot(ctx context.Context, root platformstate
 			if err != nil {
 				return err
 			}
-			if current == nil || current.Revision != root.Revision || status == nil || !reflect.DeepEqual(status.VMSpec, rt.VMSpec) {
+			if current == nil || current.Revision != root.Revision || status == nil || !reflect.DeepEqual(status.VMSpec, rt.VMSpec) || !reflect.DeepEqual(status.VMHome, rt.VMHome) {
 				return errors.New("VM allocation changed")
 			}
-			owner, err := freshTarget(ctx, tx, *current, status)
+			owner, err := freshTarget(ctx, tx, *current, status, d.now().UnixMilli())
 			if err != nil {
 				return err
 			}
@@ -399,13 +429,24 @@ func (d *deploymentReconciler) firstBoot(ctx context.Context, root platformstate
 					home["projectStorageNativeBoot"] = true
 				}
 			}
-			if err := tx.Users.Patch(ctx, owner.UID, map[string]any{"home": home}, &platformstate.UserFence{Revision: owner.Revision}); err != nil {
+			patch := map[string]any{"vmInstance": deploymentInstance(opts, root), "vm": state}
+			if candidate := nestedMap(status.VMHome, "durableRebuildCandidate"); candidate != nil {
+				original, err := tx.Users.Get(ctx, owner.UID)
+				if err != nil {
+					return err
+				}
+				if original == nil || !adminapi.ValidRebuildDisk(anchored) || anchored["id"] == original.Home.HomeDisk["id"] || anchored["source"] == original.Home.HomeDisk["source"] {
+					return errors.New("candidate must own a new home")
+				}
+				candidate["home"], candidate["instanceId"] = anchored, vm.ID
+				patch["vmHome"] = status.VMHome
+			} else if err := tx.Users.Patch(ctx, owner.UID, map[string]any{"home": home}, &platformstate.UserFence{Revision: owner.Revision}); err != nil {
 				return err
 			}
 			if err := tx.Gateways.PutVMRuntime(ctx, id, bundle); err != nil {
 				return err
 			}
-			return tx.FleetRegistry.Patch(ctx, id, map[string]any{"vmInstance": deploymentInstance(opts, root), "vm": state}, &platformstate.FleetRegistryFence{Revision: status.Revision, HasVMInstID: true})
+			return tx.FleetRegistry.Patch(ctx, id, patch, &platformstate.FleetRegistryFence{Revision: status.Revision, HasVMInstID: true})
 		})
 	}
 	vm, disks, err = d.createFirstVM(ctx, root, rt, opts, bridge, user, image, publish)
@@ -438,7 +479,7 @@ func (d *deploymentReconciler) admitFirstVM(ctx context.Context, root platformst
 		if err != nil {
 			return err
 		}
-		if current == nil || current.Revision != root.Revision || root.DesiredStatus != "running" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil || root.LiveRelease != nil || root.DesiredRelease != 1 || rt == nil || rt.Release != 0 || rt.Lifecycle != "provisioning" || rt.VM["instanceId"] != vm.ID || rt.VM["internalIp"] != vm.InternalIP || rt.VMInstance["ownerUid"] != value(root.OwnerUID) || rt.VMInstance["builderSlug"] != value(root.BuilderSlug) || rt.VMStopOnPark != nil || rt.VMBootRecovery != nil {
+		if current == nil || current.Revision != root.Revision || root.DesiredStatus != "running" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil || root.LiveRelease != nil || root.DesiredRelease != 1 || rt == nil || rt.Release != 0 && rt.VMHome["durableRebuildCandidate"] == nil || rt.Lifecycle != "provisioning" || rt.VM["instanceId"] != vm.ID || rt.VM["internalIp"] != vm.InternalIP || rt.VMInstance["ownerUid"] != value(root.OwnerUID) || rt.VMInstance["builderSlug"] != value(root.BuilderSlug) || rt.VMStopOnPark != nil || rt.VMBootRecovery != nil {
 			return errors.New("first boot superseded")
 		}
 		u, err := tx.Users.Get(ctx, value(root.OwnerUID))
@@ -448,11 +489,21 @@ func (d *deploymentReconciler) admitFirstVM(ctx context.Context, root platformst
 		if err := checkVMStorage(root, u); err != nil {
 			return err
 		}
-		if err := firstSource(ctx, tx, root, u); err != nil {
-			return err
-		}
-		if u.Home.HomeDisk["id"] != disks.Home["id"] || u.Home.HomeDisk["source"] != disks.Home["source"] || u.Fences.RestoreFence != nil || u.Fences.ComputerRecovery != nil || u.Fences.RuntimeReset != nil {
-			return errors.New("first boot storage changed")
+		candidate := nestedMap(rt.VMHome, "durableRebuildCandidate")
+		if candidate != nil {
+			if _, err := adminapi.RebuildCandidateOwner(ctx, tx, root, rt, d.now().UnixMilli()); err != nil {
+				return err
+			}
+			if vm.Labels["purpose"] != "octogee-rebuild-candidate" || helm.CanonicalFingerprint(candidate["home"]) != helm.CanonicalFingerprint(disks.Home) {
+				return errors.New("rebuild destination storage changed")
+			}
+		} else {
+			if err := firstSource(ctx, tx, root, u); err != nil {
+				return err
+			}
+			if u.Home.HomeDisk["id"] != disks.Home["id"] || u.Home.HomeDisk["source"] != disks.Home["source"] || u.Fences.RestoreFence != nil || u.Fences.ComputerRecovery != nil || u.Fences.RuntimeReset != nil {
+				return errors.New("first boot storage changed")
+			}
 		}
 		bundle, _, err := tx.Gateways.GetVMRuntime(ctx, id)
 		if err != nil {
@@ -464,6 +515,12 @@ func (d *deploymentReconciler) admitFirstVM(ctx context.Context, root platformst
 		}
 		if err := verifyPinnedBundle(root, bundle, rel, bridge); err != nil {
 			return err
+		}
+		if candidate != nil {
+			if number(bundle["renderedAt"]) > number(rt.VMImages["observedAt"]) || !adminapi.HeldRebuildGuest(root, rt, rel.Payload, d.now().UnixMilli()) {
+				return errors.New("waiting for a verified held candidate")
+			}
+			return tx.Gateways.PatchRoot(ctx, id, map[string]any{"liveRelease": root.DesiredRelease}, &platformstate.GatewayRootFence{Revision: root.Revision})
 		}
 		if !guestReady(root, rt, rel, bundle, d.now().UnixMilli()) {
 			return errors.New("waiting for first guest boot proof")

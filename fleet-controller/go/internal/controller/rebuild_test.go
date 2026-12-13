@@ -11,6 +11,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 )
 
@@ -80,7 +81,59 @@ func testRebuild(t *testing.T, d *deploymentReconciler, payload map[string]any, 
 	if nestedMap(rt.VMHome, "durableRebuildCandidate")["phase"] != "preparing" || u.Home.HomeDisk["id"] != "456" || u.Gateway.GatewayID != id {
 		t.Fatal("source custody changed")
 	}
+	machine := &candidateMachine{}
+	oldVM, oldNow, oldWrite, oldEnv := d.vm, d.now, d.beforeWrite, d.releaseEnvironment
+	defer func() { d.vm, d.now, d.beforeWrite, d.releaseEnvironment = oldVM, oldNow, oldWrite, oldEnv }()
+	d.vm, d.now, d.beforeWrite, d.releaseEnvironment = machine, func() time.Time { return at }, d.checkWrite, "test"
+	check(db.FleetRegistry.Patch(ctx, candidate, map[string]any{"vmSpec": map[string]any{"zones": []string{"zone"}, "machineType": "e2-standard-4", "provisioningModel": "STANDARD", "diskSizeGb": 40, "bootDiskType": "pd-balanced", "homeDiskSizeGb": 30, "subnetwork": "fixture", "imageFamily": "family", "desktop": "x11", "serviceAccountEmail": "fixture"}}, nil))
+	observe := func() error {
+		root, err := db.Gateways.GetRoot(ctx, candidate)
+		check(err)
+		rt, err = db.FleetRegistry.Get(ctx, candidate)
+		check(err)
+		return d.observeVM(ctx, *root, rt)
+	}
+	check(observe())
+	if err := observe(); err == nil {
+		t.Fatal("admitted a destination without held guest evidence")
+	}
+	marker := nestedMap(rt.VMHome, "durableRebuildCandidate")
+	if nestedMap(marker, "home")["id"] != "71212" || marker["instanceId"] != "71211" || machine.writes != 1 {
+		t.Fatal("fresh destination custody missing", marker)
+	}
+	if at.UnixMilli() != 10000000 {
+		t.Fatal("wrong time")
+	}
+	report := map[string]any{"status": "ready", "configuredBuilder": map[string]any{"state": "claimed", "generation": 2}, "startedAt": at.UnixMilli(), "lastHeartbeatAt": at.UnixMilli(), "mountedCustomers": []string{}, "openclawProcess": map[string]any{"state": "serving"}}
+	check(db.FleetRegistry.Patch(ctx, candidate, map[string]any{"vmImages": map[string]any{"instanceId": "71211", "observedAt": at.UnixMilli(), "containers": checks}, "heartbeat": report}, nil))
+	if err := observe(); err == nil {
+		t.Fatal("admitted a destination with active effects")
+	}
+	report["openclawProcess"] = map[string]any{"state": "held", "migrationId": nil}
+	check(db.FleetRegistry.Patch(ctx, candidate, map[string]any{"heartbeat": report}, nil))
+	check(observe())
+	check(observe())
+	root, err := db.Gateways.GetRoot(ctx, candidate)
+	check(err)
+	u, err = db.Users.Get(ctx, uid)
+	check(err)
+	if root.LiveRelease == nil || *root.LiveRelease != 1 || u.Home.HomeDisk["id"] != "456" || u.Gateway.GatewayID != id || machine.writes != 1 {
+		t.Fatal("destination admission changed original custody")
+	}
 	at = at.Add(31 * time.Minute)
 	api(http.MethodGet, "source", nil, 409)
 	api("POST", "prepare", body, 409)
+}
+
+type candidateMachine struct{ firstVMFixture }
+
+func (m *candidateMachine) PlaceAcrossZones(_ context.Context, zones []string, opts compute.VmCreateOpts, allow bool) (*compute.VmDescription, error) {
+	if allow || opts.Labels["purpose"] != "octogee-rebuild-candidate" || opts.HomeDiskSource != "" || opts.HomeDiskSizeGiB != 30 || opts.Metadata["gateway-id"] == "gw-rebuild" || !strings.HasPrefix(opts.Name, "octogee-computer-test-rebuild-") {
+		return nil, context.Canceled
+	}
+	m.writes++
+	at := time.UnixMilli(10000000).UTC().Format(time.RFC3339Nano)
+	m.state = compute.VmDescription{ID: "71211", Name: opts.Name, Zone: zones[0], InternalIP: "10.1.2.7", Status: "RUNNING", LastStartTimestamp: at, CreationTimestamp: at, Metadata: opts.Metadata, Labels: opts.Labels, MachineType: opts.MachineType, ProvisioningModel: opts.ProvisioningModel, ServiceAccounts: []compute.ServiceAccount{{Email: opts.ServiceAccount, Scopes: []string{"https://www.googleapis.com/auth/cloud-platform", "https://www.googleapis.com/auth/userinfo.email"}}}}
+	m.home = map[string]any{"projectId": "project", "zone": zones[0], "name": opts.Name + "-home", "id": "71212", "source": "projects/project/zones/zone/disks/" + opts.Name + "-home", "diskType": "pd-balanced", "sizeGb": 30}
+	return &m.state, nil
 }
