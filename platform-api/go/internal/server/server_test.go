@@ -1,12 +1,23 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -137,4 +148,85 @@ func TestNormalizeMetricRouteAndPanicRecovery(t *testing.T) {
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("expected 500 on panic recovery, got %d", rec.Code)
 	}
+}
+
+func TestLoadExtraCACerts(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(42),
+		Subject:               pkix.Name{CommonName: "test-extra-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemData := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	certPath := filepath.Join(t.TempDir(), "ca.crt")
+	if err := os.WriteFile(certPath, pemData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	pool, err := LoadExtraCACerts(certPath)
+	if err != nil {
+		t.Fatalf("LoadExtraCACerts failed: %v", err)
+	}
+	if _, err := cert.Verify(x509.VerifyOptions{Roots: pool}); err != nil {
+		t.Fatalf("expected extra CA cert in pool: %v", err)
+	}
+
+	if _, err := LoadExtraCACerts(filepath.Join(t.TempDir(), "missing.crt")); err == nil {
+		t.Fatalf("expected error for missing CA file")
+	}
+
+	badPath := filepath.Join(t.TempDir(), "bad.crt")
+	_ = os.WriteFile(badPath, []byte("not pem"), 0o600)
+	if _, err := LoadExtraCACerts(badPath); err == nil {
+		t.Fatalf("expected error for invalid CA PEM")
+	}
+}
+
+type hijackRecorder struct {
+	*httptest.ResponseRecorder
+	conn net.Conn
+}
+
+func (h *hijackRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	c1, c2 := net.Pipe()
+	h.conn = c1
+	return c2, bufio.NewReadWriter(bufio.NewReader(c2), bufio.NewWriter(c2)), nil
+}
+
+func TestStatusRecorderHijackPassesThroughWrap(t *testing.T) {
+	h := Wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Fatalf("expected ResponseWriter to implement http.Hijacker")
+		}
+		conn, _, err := hj.Hijack()
+		if err != nil {
+			t.Fatalf("hijack failed: %v", err)
+		}
+		_ = conn.Close()
+	}), Options{})
+
+	rec := &hijackRecorder{ResponseRecorder: httptest.NewRecorder()}
+	req := httptest.NewRequest(http.MethodGet, "/ws", nil)
+	req.Header.Set("Upgrade", "websocket")
+	h.ServeHTTP(rec, req)
+	if rec.conn == nil {
+		t.Fatalf("expected hijack to succeed")
+	}
+	_ = rec.conn.Close()
 }

@@ -1,6 +1,15 @@
 ARG NODE_BASE_IMAGE=octogee-node-base
 FROM ${NODE_BASE_IMAGE} AS platform-npm
 
+FROM golang:1.27.4-alpine@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf AS go-builder
+ARG TARGETOS
+ARG TARGETARCH
+WORKDIR /go-src
+COPY core/go/ ./core/go/
+COPY platform-api/go/ ./platform-api/go/
+WORKDIR /go-src/platform-api/go
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -trimpath -ldflags="-s -w" -o /out/octogee-api ./cmd/octogee-api
+
 FROM node:26.13.0-slim@sha256:5adad64f9a1fca2d51972caa65983634c8a774eb300d72b20f7f2a0f60368072 AS builder
 RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/pnpm /usr/local/bin/pnpm /usr/local/bin/pnpx
 COPY --from=platform-npm /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
@@ -60,6 +69,7 @@ COPY --from=builder /workspace/shared/dist ./shared/dist
 COPY --from=builder /workspace/core/dist ./core/dist
 COPY --from=builder /workspace/platform-api/dist ./platform-api/dist
 COPY --from=builder /tmp/better_sqlite3.node /tmp/better_sqlite3.node
+COPY --from=go-builder /out/octogee-api /usr/local/bin/octogee-api
 
 WORKDIR /workspace/platform-api
 RUN --network=none set -eu; \
@@ -75,4 +85,4 @@ ENV BUILD_SHA=${BUILD_SHA}
 USER node
 EXPOSE 3001
 ENV PORT=3001
-CMD ["node", "dist/octogee-api/src/main.js"]
+CMD ["/usr/local/bin/octogee-api"]

@@ -1,14 +1,18 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"runtime"
@@ -203,8 +207,9 @@ type Options struct {
 
 type statusRecorder struct {
 	http.ResponseWriter
-	status int
-	bytes  int
+	status   int
+	bytes    int
+	hijacked bool
 }
 
 func (s *statusRecorder) WriteHeader(code int) {
@@ -222,6 +227,19 @@ func (s *statusRecorder) Flush() {
 	if flusher, ok := s.ResponseWriter.(http.Flusher); ok {
 		flusher.Flush()
 	}
+}
+
+func (s *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hijacker, ok := s.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("response writer does not support hijacking")
+	}
+	conn, rw, err := hijacker.Hijack()
+	if err == nil {
+		s.hijacked = true
+		s.status = http.StatusSwitchingProtocols
+	}
+	return conn, rw, err
 }
 
 func (s *statusRecorder) Unwrap() http.ResponseWriter {
@@ -318,8 +336,12 @@ func DefaultMaxBodyBytes(r *http.Request) int64 {
 	case strings.HasPrefix(path, "/internal/agent-imports/archives/"),
 		strings.HasPrefix(path, "/internal/agent-imports/blobs/"):
 		return 100 * 1024 * 1024
+	case strings.HasPrefix(path, "/internal/chat-artifacts/"):
+		return 8 * 1024 * 1024
 	case path == "/internal/fleet/blob/workspace/upload":
 		return LargeUploadBodyBytes
+	case strings.HasPrefix(path, "/api/projects"):
+		return 4 * 1024 * 1024
 	default:
 		return DefaultMaxJSONBodyBytes
 	}
@@ -330,6 +352,10 @@ func BodyLimitMiddleware(limitFn func(r *http.Request) int64, next http.Handler)
 		limitFn = DefaultMaxBodyBytes
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			next.ServeHTTP(w, r)
+			return
+		}
 		limit := limitFn(r)
 		if limit > 0 {
 			if r.ContentLength > limit {
@@ -430,7 +456,7 @@ func Wrap(handler http.Handler, opts Options) http.Handler {
 						"panic":  fmt.Sprintf("%v", recovered),
 					})
 				}
-				if rec.status == http.StatusOK && rec.bytes == 0 {
+				if !rec.hijacked && rec.status == http.StatusOK && rec.bytes == 0 {
 					WriteError(rec, http.StatusInternalServerError, "internal_error", "Internal server error")
 				}
 			}
@@ -503,4 +529,44 @@ func ReadJSONMap(r *http.Request) (map[string]any, error) {
 		out = map[string]any{}
 	}
 	return out, nil
+}
+
+func LoadExtraCACerts(extraCertsPath string) (*x509.CertPool, error) {
+	pool, err := x509.SystemCertPool()
+	if err != nil || pool == nil {
+		pool = x509.NewCertPool()
+	}
+	trimmed := strings.TrimSpace(extraCertsPath)
+	if trimmed == "" {
+		return pool, nil
+	}
+	pemBytes, err := os.ReadFile(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("read extra CA certs %q: %w", trimmed, err)
+	}
+	if !pool.AppendCertsFromPEM(pemBytes) {
+		return nil, fmt.Errorf("no valid PEM certificates found in %q", trimmed)
+	}
+	return pool, nil
+}
+
+func ConfigureDefaultHTTPTransportExtraCAs(extraCertsPath string) (*x509.CertPool, error) {
+	if strings.TrimSpace(extraCertsPath) == "" {
+		extraCertsPath = os.Getenv("NODE_EXTRA_CA_CERTS")
+	}
+	pool, err := LoadExtraCACerts(extraCertsPath)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(extraCertsPath) != "" {
+		if tr, ok := http.DefaultTransport.(*http.Transport); ok {
+			if tr.TLSClientConfig == nil {
+				tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+			} else {
+				tr.TLSClientConfig = tr.TLSClientConfig.Clone()
+				tr.TLSClientConfig.RootCAs = pool
+			}
+		}
+	}
+	return pool, nil
 }
