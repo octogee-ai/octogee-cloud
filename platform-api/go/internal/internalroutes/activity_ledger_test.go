@@ -13,6 +13,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/brokers"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/publicroutes"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/voice"
@@ -95,7 +96,7 @@ func exerciseActivityAccess(t *testing.T, db *platformstate.Store) {
 	must(err)
 	must(db.Workspaces.Patch(ctx, "alice", obj{"mattermostTeamId": "team"}, workspace.Revision))
 	caller, agent, ch, thread, post := strings.Repeat("u", 26), strings.Repeat("a", 26), strings.Repeat("b", 26), strings.Repeat("t", 26), strings.Repeat("p", 26)
-	must(db.Users.Patch(ctx, "u1", obj{"mattermostUserId": caller}, nil))
+	must(db.Users.Patch(ctx, "u1", obj{"mattermostUserId": caller, "workspaceId": "alice"}, nil))
 	for id, mm := range map[string]string{"coachMattermost": agent, "mattermost": caller} {
 		must(db.Secrets.Put(ctx, "u1", platformstate.UserSecret{Kind: platformstate.SecretKindOf(id), SecretID: id, MattermostUserID: &mm, PersonalToken: "fixture"}))
 	}
@@ -109,6 +110,13 @@ func exerciseActivityAccess(t *testing.T, db *platformstate.Store) {
 		}
 		var v obj
 		switch strings.TrimPrefix(r.URL.Path, "/api/v4/") {
+		case "teams/name/alice":
+			v = obj{"id": strings.Repeat("x", 26)}
+		case "users/ids":
+			json.NewEncoder(w).Encode([]obj{{"id": agent, "username": "alice-coach"}})
+			return
+		case "teams/" + strings.Repeat("x", 26) + "/posts/search", "channels/" + ch + "/posts", "users/" + agent + "/channels/" + ch + "/posts/unread":
+			v = obj{"order": []string{post, thread}, "posts": obj{post: obj{"id": post, "channel_id": ch, "user_id": agent, "message": "canonical", "create_at": 1000}, thread: obj{"id": thread, "channel_id": thread, "user_id": agent, "message": "unresolved", "create_at": 2000}}}
 		case "channels/" + ch:
 			v = obj{"id": ch, "name": "alice-general", "type": "P", "team_id": "team", "delete_at": 0}
 		case "channels/" + ch + "/members/" + caller, "channels/" + ch + "/members/" + agent:
@@ -173,6 +181,23 @@ func exerciseActivityAccess(t *testing.T, db *platformstate.Store) {
 		return data
 	}
 	agentID := "octogee-alice-coach"
+	oldHandler := h
+	h = fleetbroker.NewHandler(fleetbroker.FleetDeps{Store: &fleetbroker.PlatformStateFleetStore{Store: db}, AgentChat: brokers.AgentChat{Runtime: deps}})
+	chat := obj{"workspaceSlug": "alice", "agentId": agentID, "siteUrl": "https://chat.example", "query": "canonical", "currentChannelId": ch}
+	result := call("/agent/chat-search", chat, 200, "canonical")
+	if len(result["results"].([]any)) != 1 {
+		t.Fatal("unresolved channel escaped authorization")
+	}
+	call("/agent/chat-history", chat, 200, `"self":true`)
+	chat["direction"] = "unread"
+	call("/agent/chat-history", chat, 200, `"author":{"display_name":"alice-coach"`)
+	chat["currentChannelId"] = thread
+	call("/agent/chat-history", chat, 403, "channel-forbidden")
+	chat["workspaceSlug"] = "bob"
+	call("/agent/chat-search", chat, 403, "forbidden")
+	call("/agent/set-coach-identity", obj{"workspaceSlug": "alice", "agentId": agentID, "vibe": "warm"}, 200, `"updated":["persona"]`)
+	call("/agent/set-coach-identity", obj{"workspaceSlug": "alice", "agentId": agentID, "emoji": ""}, 400, "invalid_emoji")
+	h = oldHandler
 	key := "agent:" + agentID + ":mattermost:group:" + ch
 	call("/activity/agent-identity", obj{"agentId": agentID}, 200, agent)
 	call("/activity/conversation-target", obj{"agentId": agentID, "conversationId": ch}, 200, "alice-general")

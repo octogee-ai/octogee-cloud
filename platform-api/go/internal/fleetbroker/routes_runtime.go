@@ -74,21 +74,22 @@ func registerRuntimeAndAnchorRoutes(mux *http.ServeMux, deps FleetDeps) {
 	mux.HandleFunc("POST /agent-anchors/read", func(w http.ResponseWriter, r *http.Request) {
 		handleAgentAnchors(w, r, deps, false)
 	})
-	mux.HandleFunc("POST /agent/chat-search", func(w http.ResponseWriter, r *http.Request) {
-		handleAgentToolChatSearch(w, r, deps)
-	})
-	mux.HandleFunc("POST /agent/chat-history", func(w http.ResponseWriter, r *http.Request) {
-		handleAgentToolChatHistory(w, r, deps)
-	})
+	for _, route := range []string{"/agent/chat-search", "/agent/chat-history", "/agent/set-coach-identity"} {
+		mux.HandleFunc("POST "+route, func(w http.ResponseWriter, r *http.Request) {
+			if deps.AgentChat == nil {
+				server.WriteError(w, 503, "agent_tools_unavailable")
+				return
+			}
+			deps.AgentChat.ServeHTTP(w, r)
+		})
+	}
 	mux.HandleFunc("POST /agent/web-search", func(w http.ResponseWriter, r *http.Request) {
 		handleAgentToolWebSearch(w, r, deps)
 	})
 	mux.HandleFunc("POST /agent/web-extract", func(w http.ResponseWriter, r *http.Request) {
 		handleAgentToolWebExtract(w, r, deps)
 	})
-	mux.HandleFunc("POST /agent/set-coach-identity", func(w http.ResponseWriter, r *http.Request) {
-		handleAgentSetCoachIdentity(w, r, deps)
-	})
+
 }
 
 func handleSystemConfigStatus(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
@@ -487,56 +488,6 @@ func authorizeAgentToolCaller(w http.ResponseWriter, r *http.Request, deps Fleet
 	return uid, slug, true
 }
 
-func handleAgentToolChatSearch(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
-	body, err := server.ReadJSONMap(r)
-	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	uid, slug, ok := authorizeAgentToolCaller(w, r, deps, body)
-	if !ok {
-		return
-	}
-	if deps.AgentTools == nil {
-		server.WriteError(w, http.StatusServiceUnavailable, "agent_tools_unavailable")
-		return
-	}
-	res, err := deps.AgentTools.ChatSearch(r.Context(), uid, slug, stringField(body, "query"))
-	if err != nil {
-		server.WriteError(w, http.StatusBadGateway, "chat_search_failed")
-		return
-	}
-	server.WriteJSON(w, http.StatusOK, res)
-}
-
-func handleAgentToolChatHistory(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
-	body, err := server.ReadJSONMap(r)
-	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	uid, slug, ok := authorizeAgentToolCaller(w, r, deps, body)
-	if !ok {
-		return
-	}
-	if deps.AgentTools == nil {
-		server.WriteError(w, http.StatusServiceUnavailable, "agent_tools_unavailable")
-		return
-	}
-	limit := 50
-	if num, ok := body["limit"].(json.Number); ok {
-		if n, err := num.Int64(); err == nil && n > 0 && n <= 200 {
-			limit = int(n)
-		}
-	}
-	res, err := deps.AgentTools.ChatHistory(r.Context(), uid, slug, stringField(body, "channelId"), limit)
-	if err != nil {
-		server.WriteError(w, http.StatusBadGateway, "chat_history_failed")
-		return
-	}
-	server.WriteJSON(w, http.StatusOK, res)
-}
-
 func handleAgentToolWebSearch(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
 	body, err := server.ReadJSONMap(r)
 	if err != nil {
@@ -590,39 +541,4 @@ func handleAgentToolWebExtract(w http.ResponseWriter, r *http.Request, deps Flee
 		return
 	}
 	server.WriteJSON(w, http.StatusOK, res)
-}
-
-func handleAgentSetCoachIdentity(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
-	body, err := server.ReadJSONMap(r)
-	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	bound, ok := boundGatewayFromReq(w, r, body)
-	if !ok {
-		return
-	}
-	uid := stringField(body, "uid")
-	if uid == "" {
-		uid = bound.OwnerUID
-	}
-	user, code, errCode := requireOwnedGatewayUser(r.Context(), deps, bound, uid)
-	if code != http.StatusOK {
-		server.WriteError(w, code, errCode)
-		return
-	}
-	persona := make(map[string]any, len(user.Persona)+3)
-	for k, v := range user.Persona {
-		persona[k] = v
-	}
-	for _, k := range []string{"name", "persona", "emoji"} {
-		if v := stringField(body, k); v != "" {
-			persona[k] = v
-		}
-	}
-	if err := deps.Store.PatchUser(r.Context(), uid, map[string]any{"persona": persona}, &platformstate.UserFence{Revision: user.Revision}); err != nil {
-		server.WriteError(w, http.StatusConflict, "patch_conflict")
-		return
-	}
-	server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "persona": persona})
 }

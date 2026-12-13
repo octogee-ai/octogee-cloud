@@ -13,6 +13,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
+	"github.com/octogee-ai/octogee-cloud/core/go/usageledger"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
@@ -81,26 +82,29 @@ type RuntimePolicy struct {
 }
 
 type FleetDeps struct {
-	OnProjectReady      func(context.Context, string, string, string) error
-	watches             *assignmentWatches
-	vmWatches           *assignmentWatches
-	ReadRuntimePolicies func(context.Context, []string) (map[string]RuntimePolicy, error)
-	ProvisioningService *ProvisioningService
-	Store               FleetBrokerStore
-	Blobs               BlobStore
-	VmHome              VmHomeStore
-	Secrets             secretstore.SecretStore
-	GitHost             *hosts.GiteaGitHost
-	ChatHost            *hosts.MattermostChatHost
-	NpmCapabilities     NpmCacheCapabilityStore
-	AgentTools          AgentToolsRunner
-	Logger              *servicelogger.Logger
-	BrokerLimiter       *middleware.RateLimiter
-	Now                 func() time.Time
-	Namespace           string
-	ProvisioningFn      func(ctx context.Context, gatewayID, uid string, report map[string]any) error
-	UsageEventFn        func(ctx context.Context, ev map[string]any) error
-	OnUserProvisioned   func(ctx context.Context, user *platformstate.PlatformUserRecord, first bool) error
+	OnBudgetInterruption func(uid, reason string)
+	WebLedger            *usageledger.PostgresUsageLedger
+	AgentChat            http.Handler
+	OnProjectReady       func(context.Context, string, string, string) error
+	watches              *assignmentWatches
+	vmWatches            *assignmentWatches
+	ReadRuntimePolicies  func(context.Context, []string) (map[string]RuntimePolicy, error)
+	ProvisioningService  *ProvisioningService
+	Store                FleetBrokerStore
+	Blobs                BlobStore
+	VmHome               VmHomeStore
+	Secrets              secretstore.SecretStore
+	GitHost              *hosts.GiteaGitHost
+	ChatHost             *hosts.MattermostChatHost
+	NpmCapabilities      NpmCacheCapabilityStore
+	AgentTools           AgentToolsRunner
+	Logger               *servicelogger.Logger
+	BrokerLimiter        *middleware.RateLimiter
+	Now                  func() time.Time
+	Namespace            string
+	ProvisioningFn       func(ctx context.Context, gatewayID, uid string, report map[string]any) error
+	UsageEventFn         func(ctx context.Context, ev map[string]any) error
+	OnUserProvisioned    func(ctx context.Context, user *platformstate.PlatformUserRecord, first bool) error
 }
 
 func boundGatewayFromReq(w http.ResponseWriter, r *http.Request, body map[string]any) (middleware.BoundTenant, bool) {

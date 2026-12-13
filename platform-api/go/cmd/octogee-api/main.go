@@ -609,6 +609,8 @@ func main() {
 
 	provisioning := fleetbroker.NewProvisioningService(os.Getenv("PROVISIONING_SERVICE_URL"), os.Getenv("PROVISIONING_SERVICE_TOKEN_PATH"), os.Getenv("API_PUBLIC_URL"))
 	routesMux.Handle("/internal/fleet/", stripMount("/internal/fleet", fleetbroker.NewHandler(fleetbroker.FleetDeps{
+		WebLedger:           ledger,
+		AgentChat:           brokers.AgentChat{Runtime: runtimeDeps, Host: chatHost, RenderAvatar: publicroutes.RenderAvatarPNG, Limiter: middleware.NewRateLimiter(240, time.Minute, nil, logger)},
 		OnUserProvisioned:   events.provisioned,
 		OnProjectReady:      platformDeps.DeliverProjectAgent,
 		ReadRuntimePolicies: readRuntimePolicies,
@@ -655,6 +657,7 @@ func main() {
 	})))
 
 	routesMux.Handle("/internal/byok/", stripMount("/internal/byok", brokers.NewByokBrokerHandler(brokers.ByokBrokerDeps{
+		TurnVerifier: runtimeDeps.VerifyAgentOwner,
 		Store:        byokStore,
 		Secrets:      secrets,
 		TokenStore:   tokenStore,
@@ -672,6 +675,7 @@ func main() {
 	})))
 
 	authDeps := brokers.AuthBrokersDeps{
+		VerifyOwnerTurn:   runtimeDeps.VerifyOwnerAutomation,
 		Store:             &authBrokersStoreAdapter{store: store},
 		AutomationLimiter: middleware.NewRateLimiter(240, time.Minute, nil, logger),
 	}

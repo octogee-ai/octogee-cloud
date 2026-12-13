@@ -17,7 +17,7 @@ func (d OpenClawRuntimeDeps) mmRead(ctx context.Context, token, path string, to 
 	return d.mmCall(ctx, token, path, nil, to)
 }
 
-func (d OpenClawRuntimeDeps) mmCall(ctx context.Context, token, path string, post record, to any) error {
+func (d OpenClawRuntimeDeps) mmCall(ctx context.Context, token, path string, post any, to any) error {
 	if token == "" || d.MMInternalURL == "" {
 		return errBinding
 	}
