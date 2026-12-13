@@ -49,7 +49,7 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	now := time.Now()
 	d := deploymentReconciler{store: db, now: func() time.Time { return now }}
 	from, to := "shared-a", "shared-b"
-	artifact := map[string]any{"imageRepository": "reg/octogee-gateway", "imageTag": "build"}
+	artifact := map[string]any{"imageRepository": "reg/octogee-gateway", "imageTag": "build", "profileImages": map[string]any{"isolated": map[string]any{"imageRepository": "reg/octogee-gateway-builder", "imageTag": "build"}}}
 	for id, status := range map[string]string{from: "draining", to: "running"} {
 		check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": id, "createdAt": 100, "createdBy": "fixture", "updatedAt": 100, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "desiredStatus": status, "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
 		check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: id, Release: 1, CreatedAt: 100, CreatedBy: "fixture", Payload: artifact, PayloadHash: helm.CanonicalFingerprint(artifact)}))
@@ -121,6 +121,22 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 		if same == nil || same.Revision != a.Revision {
 			t.Fatal("repair overwrote current assignment")
 		}
+		check(db.Config.PatchOrchestrator(ctx, map[string]any{"sharedGatewayAutoscaling": map[string]any{"enabled": true, "buildersPerGateway": 8}, "sizingProfiles": map[string]any{"small": map[string]any{"isolation": "isolated", "sizingTier": "s", "computer": map[string]any{"runtime": "cluster"}}}}, ""))
+		api("isolated-gateway", `{"sizingProfile":"unknown"}`, 400)
+		api("isolated-gateway?dryRun=true", `{"sizingProfile":"small"}`, 200)
+		api("isolated-gateway", `{"sizingProfile":"small"}`, 202)
+		api("isolated-gateway", `{"sizingProfile":"small"}`, 409)
+		ops, err := db.Journal.ListOperationsForUID(ctx, user, "migrate-user", []string{"pending"})
+		check(err)
+		if len(ops) != 1 || ops[0].Input["fromGatewayId"] != to || ops[0].Input["source"] != "operator-isolated-gateway" || ops[0].GatewayID == nil {
+			t.Fatal("missing isolated migration")
+		}
+		target, err := db.Gateways.GetRoot(ctx, *ops[0].GatewayID)
+		check(err)
+		if target == nil || target.Allocation == nil || target.Allocation.ClaimedByUID != user || !strings.HasPrefix(target.Allocation.LeaseID, "operator-") {
+			t.Fatal("missing isolated allocation")
+		}
+
 	})
 	uid, slug, epoch := "u-test", "fixture", 0
 	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: int64(1)}))

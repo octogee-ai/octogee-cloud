@@ -138,7 +138,7 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("POST /users/{uid}/first-placement", handlePlacementWrite(&deps, true))
 	adminMux.HandleFunc("POST /users/{uid}/assign", handlePlacementWrite(&deps, false))
 	adminMux.HandleFunc("PATCH /users/{uid}/placement", handlePatchUserPlacement(&deps))
-	adminMux.HandleFunc("POST /users/{uid}/isolated-gateway", handleEnqueueUserAction(&deps, "move-to-isolated-gateway", http.StatusAccepted))
+	adminMux.HandleFunc("POST /users/{uid}/isolated-gateway", handleOperatorIsolated(&deps))
 	adminMux.HandleFunc("POST /users/{uid}/migrate", handleMigrateUser(&deps))
 	adminMux.HandleFunc("POST /users/{uid}/unassign", handleUnassignUser(&deps))
 
