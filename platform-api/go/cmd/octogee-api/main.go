@@ -454,6 +454,11 @@ func main() {
 		Logger:          logger,
 	}
 	platformDeps := internalroutes.PlatformStateAPIDeps{RevokeConnectorGrants: connectorReader.RevokeForDeletion, ReadFreshToken: connectorReader.ReadFreshToken, Github: projects.NewGithubClient(nil), Store: fullPlatformAdapter, ChatHost: chatHost, GitHost: gitHost, Secrets: secrets, Intents: projectsDeps.DeliveryIntents}
+	var readRuntimePolicies func(context.Context, []string) (map[string]fleetbroker.RuntimePolicy, error)
+	if productModelAccess != nil {
+		readRuntimePolicies = productModelAccess.ReadRuntimePolicies
+		platformDeps.ReadRuntimePolicies = readRuntimePolicies
+	}
 	projectsDeps.ProvisionAgent = platformDeps.ProvisionProjectAgent
 	platformDeps.ProjectCreator = projects.NewProductProjectHandler(projectsDeps)
 	projectsHandler := projects.NewProjectsHandler(projectsDeps)
@@ -463,7 +468,9 @@ func main() {
 		Limiter:       middleware.NewRateLimiter(30, time.Minute, nil, logger),
 	})
 
+	sessions := publicroutes.WorkspaceSessions{DB: store, Gateways: userGWAdapter, Chat: chatHost, VerifyToken: userVerifier, MMInternalURL: mmURL, MMAdminToken: mmAdminToken}.Handler()
 	workspaceMux := http.NewServeMux()
+	workspaceMux.Handle("/display-name", sessions)
 	workspaceMux.Handle("/whiteboard/", wbTicketHandler)
 	workspaceMux.Handle("/github/", githubWorkspaceHandler)
 	workspaceMux.Handle("/import-repo", githubWorkspaceHandler)
@@ -558,6 +565,9 @@ func main() {
 	})
 
 	routesMux := http.NewServeMux()
+	for _, path := range []string{"/api/channels", "/api/channels/", "/api/project-home", "/api/project-home/"} {
+		routesMux.Handle(path, sessions)
+	}
 	picker := brokers.ModelPicker{Runtime: runtimeDeps, VerifyToken: userVerifier, TriggerCredentialSync: platformDeps.TriggerCredentialSync}.Handler()
 	for _, route := range []string{"/api/agent-models", "/api/agent-models/", "/api/channel-session-models/"} {
 		routesMux.Handle(route, picker)
@@ -594,11 +604,6 @@ func main() {
 	})))
 
 	provisioning := fleetbroker.NewProvisioningService(os.Getenv("PROVISIONING_SERVICE_URL"), os.Getenv("PROVISIONING_SERVICE_TOKEN_PATH"), os.Getenv("API_PUBLIC_URL"))
-	var readRuntimePolicies func(context.Context, []string) (map[string]fleetbroker.RuntimePolicy, error)
-	if productModelAccess != nil {
-		readRuntimePolicies = productModelAccess.ReadRuntimePolicies
-		platformDeps.ReadRuntimePolicies = readRuntimePolicies
-	}
 	routesMux.Handle("/internal/fleet/", stripMount("/internal/fleet", fleetbroker.NewHandler(fleetbroker.FleetDeps{
 		OnUserProvisioned:   events.provisioned,
 		OnProjectReady:      platformDeps.DeliverProjectAgent,

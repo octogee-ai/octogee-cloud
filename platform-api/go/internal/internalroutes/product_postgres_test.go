@@ -146,6 +146,7 @@ func TestPostgresProductBroker(t *testing.T) {
 	assignForActivity(t, db)
 	t.Run("activity-ledger", func(t *testing.T) { exerciseActivityLedger(t, db) })
 	t.Run("activity-access", func(t *testing.T) { exerciseActivityAccess(t, db) })
+	t.Run("workspace-sessions", func(t *testing.T) { exerciseWorkspaceSessions(t, db) })
 	t.Run("self-deletion", func(t *testing.T) { exerciseSelfDeletion(t, db) })
 
 }
