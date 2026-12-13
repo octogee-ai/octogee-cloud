@@ -255,7 +255,7 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 		}
 		gen = &alloc.Generation
 	} else {
-		if a == nil || a.State != "serving" || u.Gateway == nil || u.Gateway.GatewayID != b.GatewayID || writerRefusal(root, s.runtime, b, s.now) != "" {
+		if u.Fences.Migration != nil || a == nil || a.State != "serving" || u.Gateway == nil || u.Gateway.GatewayID != b.GatewayID || writerRefusal(root, s.runtime, b, s.now) != "" {
 			return nil, errAnchorDenied
 		}
 		epoch = &a.Epoch
@@ -346,7 +346,7 @@ func handleAgentAnchors(w http.ResponseWriter, r *http.Request, d FleetDeps, rep
 	if !ok {
 		return
 	}
-	if body["revisionId"] != b.GatewayID {
+	if revision, ok := body["revisionId"]; ok && revision != "" && revision != b.GatewayID {
 		server.WriteError(w, 403, "forbidden")
 		return
 	}
@@ -363,15 +363,8 @@ func handleAgentAnchors(w http.ResponseWriter, r *http.Request, d FleetDeps, rep
 			return errPreflight
 		}
 		s := anchorSession{uid: stringField(body, "uid"), slug: stringField(body, "slug"), body: body, bound: b, report: report, now: now().UnixMilli()}
-		if err := s.load(ctx, tx); err != nil {
-			return err
-		}
 		var err error
-		if fresh {
-			result, err = s.fresh(ctx, tx)
-		} else {
-			result, err = s.ordinary(ctx, tx)
-		}
+		result, err = s.run(ctx, tx, fresh)
 		return err
 	})
 	switch {
