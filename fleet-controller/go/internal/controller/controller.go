@@ -88,6 +88,20 @@ func parsePositiveDurationMs(env map[string]string, key string, fallback time.Du
 	return time.Duration(ms) * time.Millisecond
 }
 
+func fleetEncryptor(env map[string]string) (secretstore.Encryptor, error) {
+	if key := strings.TrimSpace(env["OCTOGEE_KMS_KEY_NAME"]); key != "" {
+		return secretstore.NewCloudKMSEncryptor(key)
+	}
+	root := strings.TrimSpace(env["ENCRYPTION_ROOT_KEY"])
+	if root == "" {
+		root = strings.TrimSpace(env["PLATFORM_SECRET_ROOT_KEY"])
+	}
+	if root == "" {
+		return nil, nil
+	}
+	return secretstore.NewRootKeyEncryptor(root, strings.TrimSpace(env["ENCRYPTION_ROOT_KEY_PREVIOUS"]))
+}
+
 func openStoreFromEnv(ctx context.Context, env map[string]string, appName string) (*platformstate.Store, error) {
 	settings, err := platformstate.SettingsFromEnv(env)
 	if err != nil {
@@ -107,20 +121,10 @@ func openStoreFromEnv(ctx context.Context, env map[string]string, appName string
 			return nil, err
 		}
 	}
-	var encryptor secretstore.Encryptor
-	if keyName := strings.TrimSpace(env["OCTOGEE_KMS_KEY_NAME"]); keyName != "" {
-		encryptor, err = secretstore.NewCloudKMSEncryptor(keyName)
-		if err != nil {
-			pool.Close()
-			return nil, err
-		}
-	} else if rootKey := strings.TrimSpace(env["PLATFORM_SECRET_ROOT_KEY"]); rootKey != "" {
-		enc, encErr := secretstore.NewRootKeyEncryptor(rootKey)
-		if encErr != nil {
-			pool.Close()
-			return nil, encErr
-		}
-		encryptor = enc
+	encryptor, err := fleetEncryptor(env)
+	if err != nil {
+		pool.Close()
+		return nil, err
 	}
 	return platformstate.NewStore(platformstate.StoreOptions{
 		Pool:      pool,
