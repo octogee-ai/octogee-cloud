@@ -298,7 +298,7 @@ func (c *GCEVmClient) Create(ctx context.Context, opts VmCreateOpts) (*VmDescrip
 	if model == "" {
 		model = ProvisioningStandard
 	}
-	metaItems := make([]map[string]string, 0, len(opts.Metadata)+2)
+	metaItems := make([]map[string]string, 0, len(opts.Metadata))
 	for k, v := range opts.Metadata {
 		metaItems = append(metaItems, map[string]string{"key": k, "value": v})
 	}
@@ -454,7 +454,7 @@ func (c *GCEVmClient) PublishGuestImage(ctx context.Context, expected VmDescript
 }
 func (c *GCEVmClient) updateMetadata(ctx context.Context, zone, name string, inst *VmDescription, updates map[string]string) error {
 	var err error
-	merged := make(map[string]string, len(inst.Metadata)+len(updates))
+	merged := make(map[string]string, max(len(inst.Metadata), len(updates)))
 	for k, v := range inst.Metadata {
 		merged[k] = v
 	}
