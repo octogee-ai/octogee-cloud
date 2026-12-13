@@ -271,6 +271,38 @@ describe("/internal/platform extended API", () => {
     expect((await store.users.records.get("u-alice"))?.activationLease).toEqual(expected);
   });
 
+  it("starts a distinct lease on Shared when chat from the Builder arrives just after return", async () => {
+    const store = createDocumentFixtureStore({
+      "users/u-alice": { username: "alice", provisioning: { openclaw: { slug: "alice", gatewayId: "shared-2" } } },
+    });
+    const parked = {
+      leaseId: "lease-1", generation: 26, status: "parked" as const, targetGatewayId: "alice-m-1",
+      returnOperationId: "builder-return-alice-m-1-g26",
+    };
+    await store.users.records.setActivationLease("u-alice", parked, { leaseId: null, generation: null });
+    const app = appWith({ store, now: () => 9000 });
+    const req = {
+      method: "POST", path: "/internal/platform/users/u-alice/activation-lease",
+      body: {
+        reason: "chat", sizingKey: "pro", sizingTier: "m", sourceGatewayId: "alice-m-1", sourceAssignmentEpoch: 88,
+        metadata: { eventKey: "mm-post:late", cause: "chat", observedAt: 500 },
+      },
+    };
+    expect(await dispatch(app, req)).toMatchObject({ status: 409 });
+    expect((await store.users.records.get("u-alice"))?.activationLease).toEqual(parked);
+    await store.gateways.assignments.put({
+      uid: "u-alice", gatewayId: "shared-2", slug: "alice", source: "migrate-user", epoch: 89, state: "serving",
+      createdAt: 10, updatedAt: 20, updatedByOperationId: null,
+    });
+    expect(await dispatch(app, req)).toMatchObject({ status: 200 });
+    const next = (await store.users.records.get("u-alice"))?.activationLease;
+    expect(next).toMatchObject({
+      status: "requested", generation: 27, sourceGatewayId: "shared-2", sourceAssignmentEpoch: 89, eventKey: "mm-post:late",
+    });
+    expect(next?.leaseId).not.toBe(parked.leaseId);
+    expect(next).not.toHaveProperty("returnOperationId");
+  });
+
   it("keeps the stored lease when a transition names its current generation, and starts a later generation fresh", async () => {
     const store = createDocumentFixtureStore({
       "users/u-alice": { username: "alice", provisioning: { openclaw: { slug: "alice" } } },

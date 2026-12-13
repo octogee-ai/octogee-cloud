@@ -333,6 +333,24 @@ function buildNextActivationLease(
   };
 }
 
+async function resolveWakeRequest(
+  store: PlatformStateRepositories,
+  user: PlatformUserRecord,
+  body: ActivationLeaseRequest,
+): Promise<ActivationLeaseRequest | null> {
+  if (user.activationLease?.status !== "parked" || !user.activationLease.targetGatewayId) return body;
+  // The reporting Builder may have finished returning since the event was sent.
+  const sourceGatewayId = user.gateway?.gatewayId;
+  if (!sourceGatewayId || sourceGatewayId === user.activationLease.targetGatewayId) return null;
+  const assignment = await store.gateways.assignments.get(sourceGatewayId, user.uid);
+  if (assignment?.state !== "serving" || !Number.isSafeInteger(assignment.epoch)) return null;
+  return {
+    ...body,
+    leaseId: randomUUID(),
+    extras: { ...body.extras, sourceGatewayId, sourceAssignmentEpoch: assignment.epoch },
+  };
+}
+
 async function requestActivationLease(
   store: PlatformStateRepositories,
   uid: string,
@@ -343,7 +361,7 @@ async function requestActivationLease(
   if (!user) return { error: ERR_NOT_FOUND, status: 404 };
   const existing = user.activationLease;
   const fence = buildLeaseFence(body, existing);
-  const implicit = body.status === undefined && body.leaseId === undefined && body.generation === undefined;
+  const implicit = [body.status, body.leaseId, body.generation].every(value => value === undefined);
   if (implicit && existing?.status === "returning") {
     const pendingDemand = pendingReturnDemand(existing, body.extras, body.lastActiveAt ?? nowMs);
     if (!pendingDemand) return { error: "invalid_activation_lease", status: 400 };
@@ -355,7 +373,9 @@ async function requestActivationLease(
     await store.users.records.patchActivationLease(uid, { lastActiveAt }, fence);
     return { lease: { ...existing, lastActiveAt } };
   }
-  const next = buildNextActivationLease(body, existing, nowMs);
+  const request = implicit ? await resolveWakeRequest(store, user, body) : body;
+  if (!request) return { error: "fence_mismatch", status: 409 };
+  const next = buildNextActivationLease(request, existing, nowMs);
   if (!next) return { error: "invalid_activation_lease", status: 400 };
   const snapshot = withActivationRequestSnapshot(next, user.slug, next.status === "requested" ? nowMs : undefined);
   await store.users.records.setActivationLease(uid, snapshot, fence);
