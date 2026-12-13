@@ -104,12 +104,19 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 24.22.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        if: matrix.go
+        with:
+          go-version: "1.27.4"
+          cache: false
       - name: Use the gateway image's npm
         if: matrix.gateway-npm
         run: npm install --global "npm@$(sed -n 's/^ARG NPM_VERSION=//p' gateway/Dockerfile.base)" --no-audit --no-fund
       - name: Install pnpm
+        if: ${{ !matrix.goOnly }}
         run: npm install --global pnpm@12.23.0 --ignore-scripts --no-audit --no-fund && node "$(npm root -g)/pnpm/install.js"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: ${{ !matrix.goOnly }}
         with:
           path: ${{ runner.temp }}/pnpm-store
           key: pnpm-store-${{ runner.os }}-node24-${{ hashFiles('pnpm-lock.yaml') }}
@@ -140,6 +147,7 @@ jobs:
           path: ${{ runner.temp }}/openclaw-native-cache
           key: openclaw-native-${{ runner.os }}-node24-${{ hashFiles('gateway/openclaw-tarball/current.json') }}
       - name: Install dependencies and build workspace libraries
+        if: ${{ !matrix.goOnly }}
         env:
           BUILDS: ${{ matrix.builds }}
           pnpm_config_store_dir: ${{ runner.temp }}/pnpm-store
@@ -153,6 +161,7 @@ jobs:
           fi
       - name: Typecheck and test
         env:
+          GORACE: atexit_sleep_ms=0
           PACKAGE_CHECK: ${{ matrix.name }}
           pnpm_config_store_dir: ${{ runner.temp }}/pnpm-store
           OCTOGEE_CI_NATIVE_CACHE_DIR: ${{ matrix.name == 'core' && format('{0}/openclaw-native-cache', runner.temp) || '' }}
