@@ -509,7 +509,13 @@ describe("Mattermost routing activation", () => {
       {
         channelAccounts: { mattermost: [
           { accountId: "fixture-coach", running: true, connected: true, lastStartAt: 101 },
-          { accountId: "fixture-proj-gardyn", running: true, connected: true, lastStartAt: 201 },
+          { accountId: "fixture-proj-gardyn", running: true, connected: true, lastStartAt: 201, lifecycle: "starting" },
+        ] },
+      },
+      {
+        channelAccounts: { mattermost: [
+          { accountId: "fixture-coach", running: true, connected: true, lastStartAt: 101 },
+          { accountId: "fixture-proj-gardyn", running: true, connected: true, lastStartAt: 201, lifecycle: "ready" },
         ] },
       },
     ];
@@ -524,7 +530,7 @@ describe("Mattermost routing activation", () => {
 
     expect(rpc.channelsStop).not.toHaveBeenCalled();
     expect(rpc.channelsStart).not.toHaveBeenCalled();
-    expect(rpc.channelsStatus).toHaveBeenCalledTimes(3);
+    expect(rpc.channelsStatus).toHaveBeenCalledTimes(4);
     expect(mattermostRoutingActivationPending(openclawDir)).toBe(false);
   });
 

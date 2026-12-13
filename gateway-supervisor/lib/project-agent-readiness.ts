@@ -3,8 +3,7 @@ import { projectAgentId } from "@octogee/shared/types/identity";
 import type { FleetBrokerChannelBinding, FleetBrokerProjectAgent, FleetBrokerProjectAgentReadiness } from "@octogee/shared/types/fleet-broker";
 import { activeAgentProjectIds } from "./openclaw-config-users.js";
 import { agentIdsFromConfig } from "./byosub-restore.js";
-
-interface AccountStatus { accountId?: string; running?: boolean; connected?: boolean; lastStartAt?: number | null }
+import { mattermostAccountReady, type MattermostAccountStatus } from "./mattermost-account-status.js";
 
 interface RuntimeConfig {
   agents?: { entries?: Record<string, unknown>; list?: unknown[] };
@@ -20,8 +19,8 @@ function runtimeProjectBound(config: RuntimeConfig, agentId: string, accountId: 
     bindings.some((binding) => binding.match?.peer?.kind === "group" && binding.match.peer.id === channelId));
 }
 
-function accountActivated(account: AccountStatus | undefined, baseline: number | undefined): boolean {
-  return account?.running === true && account.connected === true &&
+function accountActivated(account: MattermostAccountStatus | undefined, baseline: number | undefined): boolean {
+  return mattermostAccountReady(account) &&
     typeof account.lastStartAt === "number" && Number.isFinite(baseline) && account.lastStartAt > baseline!;
 }
 
@@ -37,7 +36,7 @@ export async function projectAgentsRuntimeReady(input: {
   const snapshot = await input.rpc.configGet();
   if (!snapshot.configRevisionHash || snapshot.appliedConfigHash !== snapshot.configRevisionHash) return false;
   const config = snapshot.config as RuntimeConfig;
-  const status = await input.rpc.channelsStatus() as { channelAccounts?: { mattermost?: AccountStatus[] } };
+  const status = await input.rpc.channelsStatus() as { channelAccounts?: { mattermost?: MattermostAccountStatus[] } };
   return [...active].every((projectId) => {
     const accountId = `${input.slug}-proj-${projectId}`;
     const account = status.channelAccounts?.mattermost?.find((entry) => entry.accountId === accountId);
@@ -45,7 +44,7 @@ export async function projectAgentsRuntimeReady(input: {
       channel.scope === "project" && channel.projectId === projectId && channel.kind !== "admin"
     ).map((channel) => channel.channelId);
     return runtimeProjectBound(config, projectAgentId(input.slug, projectId), accountId, channelIds)
-      && account?.running === true && account.connected === true;
+      && mattermostAccountReady(account);
   });
 }
 
@@ -66,7 +65,7 @@ export async function reportProjectAgentReadiness(input: {
   }
   const config = snapshot.config as RuntimeConfig;
   const statuses = await input.rpc.channelsStatus() as {
-    channelAccounts?: { mattermost?: AccountStatus[] };
+    channelAccounts?: { mattermost?: MattermostAccountStatus[] };
   };
   const errors: Error[] = [];
   for (const agent of active) {
@@ -76,7 +75,7 @@ export async function reportProjectAgentReadiness(input: {
     const channelIds = [...new Set(input.channels.filter((channel) =>
       channel.scope === "project" && channel.projectId === agent.projectId && channel.kind !== "admin"
     ).map((channel) => channel.channelId))].sort();
-    if (!runtimeProjectBound(config, agentId, accountId, channelIds) || !(agent.status === "ready" ? account?.running && account.connected : accountActivated(account, input.baseline[accountId]))) {
+    if (!runtimeProjectBound(config, agentId, accountId, channelIds) || !(agent.status === "ready" ? mattermostAccountReady(account) : accountActivated(account, input.baseline[accountId]))) {
       errors.push(new Error(`Project Agent ${agent.projectId} is not connected to its configured channels`));
       continue;
     }

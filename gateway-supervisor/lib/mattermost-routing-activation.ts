@@ -4,6 +4,7 @@ import * as path from "node:path";
 
 import { CONFIG_PATCH_DEADLINE_MS } from "@octogee/shared/types/fleet-controller";
 import type { GatewayRpcClient } from "./gateway-rpc.js";
+import { mattermostAccountReady, type MattermostAccountStatus } from "./mattermost-account-status.js";
 
 const MARKER_FILE = ".mattermost-routing-restart-required.json";
 const ACTIVATION_TIMEOUT_MS = CONFIG_PATCH_DEADLINE_MS + 30_000;
@@ -225,13 +226,6 @@ function clearPendingActivation(
   return readPendingActivation(openclawDir) === null;
 }
 
-interface MattermostAccountStatus {
-  accountId?: string;
-  lastStartAt?: number | null;
-  running?: boolean;
-  connected?: boolean;
-}
-
 async function mattermostAccountStatuses(
   rpc: GatewayRpcClient,
 ): Promise<Map<string, MattermostAccountStatus>> {
@@ -356,7 +350,7 @@ function accountsActivated(
 ): boolean {
   return accountIds.every((accountId) => {
     const account = after.get(accountId);
-    if (account?.running !== true || account.connected !== true) return false;
+    if (!mattermostAccountReady(account)) return false;
     if (
       typeof account.lastStartAt !== "number" ||
       !Number.isFinite(account.lastStartAt) ||

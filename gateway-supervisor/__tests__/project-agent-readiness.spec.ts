@@ -22,6 +22,22 @@ function fixture() {
 }
 
 describe("project agent runtime readiness", () => {
+  it.each(["starting", "recovering", "blocked", "stopped", "unknown"])(
+    "withholds migration and delivery readiness for a connected but %s bot",
+    async (lifecycle) => {
+      const f = fixture();
+      const account = { accountId: "alice-proj-orbit", running: true, connected: true, lastStartAt: 2, lifecycle };
+      f.rpc.channelsStatus.mockResolvedValue({ channelAccounts: { mattermost: [account] } });
+      expect(await projectAgentsRuntimeReady({
+        rpc: f.rpc, slug: "alice", projectAgents: [{ ...agent, status: "ready" }],
+        channels: [{ scope: "project", projectId: "orbit", kind: "general", channelId: "channel-orbit" }],
+      })).toBe(false);
+      await expect(f.run()).rejects.toThrow("orbit is not connected");
+      await expect(f.run([{ ...agent, status: "ready", deliveryPending: true }])).rejects.toThrow("orbit is not connected");
+      expect(f.report).not.toHaveBeenCalled();
+    },
+  );
+
   it.each([false, true])("verifies list-shaped project rosters without overriding keyed entries (keyed present: %s)", async (keyedPresent) => {
     const f = fixture();
     const config = {
