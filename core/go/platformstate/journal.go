@@ -243,8 +243,7 @@ func normalizeOperationInputForStore(input map[string]any) map[string]any {
 		return nil
 	}
 	if slug, ok := input["userSlug"].(string); ok {
-		out := make(map[string]any, len(input)+1)
-		maps.Copy(out, input)
+		out := maps.Clone(input)
 		out["builderSlug"] = slug
 		return out
 	}
