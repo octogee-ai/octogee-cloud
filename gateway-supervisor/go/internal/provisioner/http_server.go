@@ -299,6 +299,8 @@ func NewHTTPHandler(opts ServerOptions) http.Handler {
 	})
 
 	if mig := opts.Migration; mig != nil {
+		mux.HandleFunc("POST /source-activation-ready/{gatewayId}", mig.sourceActivationReady)
+		mux.HandleFunc("POST /held-native-source-reconcile/{gatewayId}", mig.heldNativeSourceReconcile)
 		mux.HandleFunc("POST /quiesce/{gatewayId}", func(w http.ResponseWriter, r *http.Request) {
 			mig.HandleQuiesce(w, r, r.PathValue("gatewayId"))
 		})
