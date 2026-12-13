@@ -556,7 +556,7 @@ func main() {
 	}
 	routesMux.Handle("/internal/fleet/", stripMount("/internal/fleet", fleetbroker.NewHandler(fleetbroker.FleetDeps{
 		ReadRuntimePolicies: readRuntimePolicies,
-		ProvisioningService: strings.TrimSpace(os.Getenv("PROVISIONING_SERVICE_URL")) != "",
+		ProvisioningService: fleetbroker.NewProvisioningService(os.Getenv("PROVISIONING_SERVICE_URL"), os.Getenv("PROVISIONING_SERVICE_TOKEN_PATH"), os.Getenv("API_PUBLIC_URL")),
 		Store:               fleetStore,
 		Blobs:               blobs,
 		Secrets:             secrets,

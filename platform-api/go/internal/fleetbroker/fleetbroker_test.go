@@ -18,7 +18,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 )
@@ -172,7 +171,7 @@ func (s *mockFleetStore) PatchUser(_ context.Context, uid string, patch map[stri
 		if cp, ok := patch["scheduleCheckpoint"].(map[string]any); ok {
 			u.ScheduleCheckpoint = cp
 		}
-		if st, ok := patch["provisioning.status"].(string); ok {
+		if st, ok := asObject(patch["provisioning"])["status"].(string); ok {
 			u.Provisioning.Status = st
 		}
 	}
@@ -428,32 +427,14 @@ func TestFleetBrokerRoutesEndToEnd(t *testing.T) {
 		secrets: map[string]platformstate.UserSecret{},
 	}
 
-	var gitKeyCalled bool
-	gitHost, err := hosts.NewGiteaGitHost(hosts.GitHostConfig{
-		APIBaseURL: "http://gitea.local/api/v1",
-		Token:      func() string { return "admin-tok" },
-		HTTPClient: &http.Client{
-			Transport: rtFunc(func(r *http.Request) (*http.Response, error) {
-				gitKeyCalled = true
-				if r.Method == http.MethodGet {
-					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`[]`))}, nil
-				}
-				return &http.Response{StatusCode: http.StatusCreated, Body: io.NopCloser(strings.NewReader(`{"id":1}`))}, nil
-			}),
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	blobs := newMemBlobStore()
 	fixedTime := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	h := NewHandler(FleetDeps{
-		Store:     store,
-		Blobs:     blobs,
-		GitHost:   gitHost,
-		Namespace: "octogee",
-		Now:       func() time.Time { return fixedTime },
+		Store:               store,
+		Blobs:               blobs,
+		ProvisioningService: &ProvisioningService{},
+		Namespace:           "octogee",
+		Now:                 func() time.Time { return fixedTime },
 	})
 
 	callRoute := func(path, payload string, bound middleware.BoundTenant) *httptest.ResponseRecorder {
@@ -525,13 +506,13 @@ func TestFleetBrokerRoutesEndToEnd(t *testing.T) {
 		t.Fatalf("system-config-status failed: %d %s", recStatus.Code, recStatus.Body.String())
 	}
 
-	recGit := callRoute("/git-key", `{"slug":"alice","publicKey":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK0 test@host"}`, gwBound)
-	if recGit.Code != http.StatusOK || !gitKeyCalled {
-		t.Fatalf("git-key failed: %d gitKeyCalled=%v body=%s", recGit.Code, gitKeyCalled, recGit.Body.String())
+	recGit := callRoute("/git-key", `{"uid":"u1"}`, gwBound)
+	if recGit.Code != http.StatusNoContent {
+		t.Fatalf("git-key failed: %d body=%s", recGit.Code, recGit.Body.String())
 	}
 
-	recProv := callRoute("/provisioned", `{"uid":"u1","version":"oc2026","agentId":"coach-alice"}`, gwBound)
-	if recProv.Code != http.StatusOK {
+	recProv := callRoute("/provisioned", `{"uid":"u1","first":true}`, gwBound)
+	if recProv.Code != http.StatusNoContent {
 		t.Fatalf("provisioned failed: %d %s", recProv.Code, recProv.Body.String())
 	}
 }
@@ -550,3 +531,12 @@ func (s *mockFleetStore) SnapshotModels(context.Context, string) (map[string]any
 	return nil, nil
 }
 func (s *mockFleetStore) ModelDefaults(context.Context) (map[string]any, error) { return nil, nil }
+
+func (s *mockFleetStore) AddAgents(context.Context, string, []string) error { return nil }
+func (s *mockFleetStore) SetRuntimeReset(_ context.Context, uid string, marker, _ map[string]any) error {
+	s.users[uid].Fences.RuntimeReset = marker
+	return nil
+}
+func (s *mockFleetStore) MirrorIdentity(context.Context, string, string) (bool, string, error) {
+	return false, "", nil
+}

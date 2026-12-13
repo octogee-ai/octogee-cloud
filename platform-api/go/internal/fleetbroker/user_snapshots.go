@@ -442,7 +442,7 @@ func handleUserSnapshot(w http.ResponseWriter, r *http.Request, deps FleetDeps) 
 		snapshotFailure(w, err)
 		return
 	}
-	if deps.ProvisioningService {
+	if deps.ProvisioningService != nil {
 		holder := b.GatewayID
 		if b.PodName != "" {
 			holder = hosts.GatewayKeyOwnerID(b.GatewayID, b.PodName)

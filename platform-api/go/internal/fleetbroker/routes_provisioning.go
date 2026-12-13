@@ -2,595 +2,357 @@ package fleetbroker
 
 import (
 	"context"
+	"crypto/sha256"
+	"errors"
 	"fmt"
+	"maps"
 	"net/http"
-	"strings"
+	"regexp"
+	"slices"
 	"time"
 
-	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
 
 func registerProvisioningRoutes(mux *http.ServeMux, deps FleetDeps) {
-	mux.HandleFunc("POST /set-provisioning-status", func(w http.ResponseWriter, r *http.Request) {
-		handleSetProvisioningStatus(w, r, deps)
-	})
-	mux.HandleFunc("POST /set-repo-url", func(w http.ResponseWriter, r *http.Request) {
-		handleSetRepoURL(w, r, deps)
-	})
-	mux.HandleFunc("POST /provision-mattermost", func(w http.ResponseWriter, r *http.Request) {
-		handleProvisionMattermost(w, r, deps)
-	})
-	mux.HandleFunc("POST /set-mattermost-fields", func(w http.ResponseWriter, r *http.Request) {
-		handleSetMattermostFields(w, r, deps)
-	})
-	mux.HandleFunc("POST /set-agent-ids", func(w http.ResponseWriter, r *http.Request) {
-		handleSetAgentIDs(w, r, deps)
-	})
-	mux.HandleFunc("POST /set-toolchain-status", func(w http.ResponseWriter, r *http.Request) {
-		handleSetToolchainStatus(w, r, deps)
-	})
-	mux.HandleFunc("POST /runtime-reset-ack", func(w http.ResponseWriter, r *http.Request) {
-		handleRuntimeResetAck(w, r, deps)
-	})
-	mux.HandleFunc("POST /project-agent-readiness", func(w http.ResponseWriter, r *http.Request) {
-		handleProjectAgentReadiness(w, r, deps)
-	})
-	mux.HandleFunc("POST /mounted", func(w http.ResponseWriter, r *http.Request) {
-		handleMounted(w, r, deps)
-	})
-	mux.HandleFunc("POST /reconcile-error", func(w http.ResponseWriter, r *http.Request) {
-		handleReconcileError(w, r, deps)
-	})
-	mux.HandleFunc("POST /clear-reconcile-error", func(w http.ResponseWriter, r *http.Request) {
-		handleClearReconcileError(w, r, deps)
-	})
-	mux.HandleFunc("POST /provisioned", func(w http.ResponseWriter, r *http.Request) {
-		handleProvisioned(w, r, deps)
-	})
-	mux.HandleFunc("POST /provisioning-readiness", func(w http.ResponseWriter, r *http.Request) {
-		handleProvisioningReadiness(w, r, deps)
-	})
-	mux.HandleFunc("POST /git-key", func(w http.ResponseWriter, r *http.Request) {
-		handleGitKey(w, r, deps, false)
-	})
-	mux.HandleFunc("POST /git-key/release", func(w http.ResponseWriter, r *http.Request) {
-		handleGitKey(w, r, deps, true)
-	})
+	for _, path := range []string{"/set-provisioning-status", "/set-repo-url", "/set-agent-ids", "/set-toolchain-status", "/mounted", "/runtime-reset-ack", "/project-agent-readiness", "/provisioned", "/provisioning-readiness", "/provision-mattermost", "/set-mattermost-fields", "/git-key", "/git-key/release", "/reconcile-error", "/clear-reconcile-error"} {
+		mux.HandleFunc("POST "+path, func(w http.ResponseWriter, r *http.Request) {
+			body, b, ok := readFleetCall(w, r)
+			if !ok {
+				return
+			}
+			if path == "/git-key/release" || path == "/reconcile-error" || path == "/clear-reconcile-error" {
+				handleProvisioningSlug(w, r.Context(), deps, path, b.GatewayID, body)
+				return
+			}
+			u, status, code := requireOwnedGatewayUser(r.Context(), deps, b, stringField(body, "uid"))
+			if u == nil {
+				server.WriteError(w, status, code)
+				return
+			}
+			handleProvisioningUser(w, r.Context(), deps, path, u, body)
+		})
+	}
 }
 
 func requireOwnedGatewayUser(ctx context.Context, deps FleetDeps, bound middleware.BoundTenant, uid string) (*platformstate.PlatformUserRecord, int, string) {
 	if !isSafeDocID(uid) {
-		return nil, http.StatusBadRequest, "valid uid required"
+		return nil, 400, "uid_required"
 	}
-	user, err := deps.Store.GetUser(ctx, uid)
+	u, err := deps.Store.GetUser(ctx, uid)
 	if err != nil {
-		return nil, http.StatusServiceUnavailable, "store_unavailable"
+		return nil, 503, "store_unavailable"
 	}
-	if user == nil || user.Gateway == nil || user.Gateway.GatewayID != bound.GatewayID {
-		return nil, http.StatusForbidden, "forbidden"
+	if u == nil || u.Gateway == nil || u.Gateway.GatewayID != bound.GatewayID {
+		return nil, 403, "forbidden"
 	}
-	return user, http.StatusOK, ""
+	return u, 200, ""
 }
 
-func handleSetProvisioningStatus(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
-	body, err := server.ReadJSONMap(r)
+func writeProvisioningResult(w http.ResponseWriter, err error) {
+	if errors.Is(err, errResetChanged) {
+		server.WriteError(w, 409, "runtime_reset_fence_changed")
+		return
+	}
+	if errors.Is(err, errStaleReadiness) {
+		server.WriteError(w, 409, "stale_project_agent_readiness")
+		return
+	}
 	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
+		server.WriteError(w, 502, "broker_error")
 		return
 	}
-	bound, ok := boundGatewayFromReq(w, r, body)
-	if !ok {
-		return
-	}
-	uid := stringField(body, "uid")
-	status := stringField(body, "status")
-	if status == "" {
-		server.WriteError(w, http.StatusBadRequest, "status required")
-		return
-	}
-	user, code, errCode := requireOwnedGatewayUser(r.Context(), deps, bound, uid)
-	if code != http.StatusOK {
-		server.WriteError(w, code, errCode)
-		return
-	}
-	patch := map[string]any{
-		"provisioning.status": status,
-	}
-	if err := deps.Store.PatchUser(r.Context(), uid, patch, &platformstate.UserFence{Revision: user.Revision}); err != nil {
-		server.WriteError(w, http.StatusConflict, "patch_conflict")
-		return
-	}
-	server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+	w.WriteHeader(204)
 }
 
-func handleSetRepoURL(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
-	body, err := server.ReadJSONMap(r)
-	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
+func handleProvisioningSlug(w http.ResponseWriter, ctx context.Context, deps FleetDeps, path, gw string, body map[string]any) {
+	slug, _ := body["slug"].(string)
+	if !isValidSlug(slug) {
+		server.WriteError(w, 400, "invalid_slug")
 		return
 	}
-	bound, ok := boundGatewayFromReq(w, r, body)
-	if !ok {
-		return
-	}
-	uid := stringField(body, "uid")
-	repoURL := stringField(body, "gitRepoUrl")
-	if repoURL == "" {
-		repoURL = stringField(body, "repoUrl")
-	}
-	if repoURL == "" {
-		server.WriteError(w, http.StatusBadRequest, "gitRepoUrl required")
-		return
-	}
-	user, code, errCode := requireOwnedGatewayUser(r.Context(), deps, bound, uid)
-	if code != http.StatusOK {
-		server.WriteError(w, code, errCode)
-		return
-	}
-	nowMs := time.Now().UnixMilli()
-	if deps.Now != nil {
-		nowMs = deps.Now().UnixMilli()
-	}
-	patch := map[string]any{
-		"provisioning.gitRepoUrl":   repoURL,
-		"provisioning.gitCreatedAt": nowMs,
-	}
-	if err := deps.Store.PatchUser(r.Context(), uid, patch, &platformstate.UserFence{Revision: user.Revision}); err != nil {
-		server.WriteError(w, http.StatusConflict, "patch_conflict")
-		return
-	}
-	server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func handleProvisionMattermost(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
-	body, err := server.ReadJSONMap(r)
-	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	bound, ok := boundGatewayFromReq(w, r, body)
-	if !ok {
-		return
-	}
-	uid := stringField(body, "uid")
-	user, code, errCode := requireOwnedGatewayUser(r.Context(), deps, bound, uid)
-	if code != http.StatusOK {
-		server.WriteError(w, code, errCode)
-		return
-	}
-	if deps.ProvisioningFn != nil {
-		if err := deps.ProvisioningFn(r.Context(), bound.GatewayID, uid, body); err != nil {
-			server.WriteError(w, http.StatusBadGateway, "mattermost_provision_failed")
+	if path == "/git-key/release" {
+		if deps.ProvisioningService == nil {
+			server.WriteError(w, 409, "provisioning_service_not_configured")
 			return
 		}
-		server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+		w.WriteHeader(204)
 		return
 	}
-	if deps.ChatHost == nil || user.Slug == nil {
-		server.WriteError(w, http.StatusServiceUnavailable, "mattermost_unavailable")
-		return
-	}
-	slug := *user.Slug
-	email, _ := hosts.PlaceholderEmail("user-" + uid)
-	mmUser, err := deps.ChatHost.EnsureUser(r.Context(), hosts.ChannelUserSpec{
-		Username: slug,
-		Email:    email,
-	})
+	u, err := deps.Store.FindUserBySlug(ctx, slug)
 	if err != nil {
-		server.WriteError(w, http.StatusBadGateway, "mattermost_user_failed")
+		writeProvisioningResult(w, err)
 		return
 	}
-	mmUserID, _ := mmUser["id"].(string)
-	team, err := deps.ChatHost.EnsureTeam(r.Context(), hosts.ChannelTeamSpec{
-		Name:        slug,
-		DisplayName: slug,
-		InviteOnly:  true,
-	})
-	if err != nil {
-		server.WriteError(w, http.StatusBadGateway, "mattermost_team_failed")
+	if u == nil || u.Gateway == nil || u.Gateway.GatewayID != gw {
+		server.WriteError(w, 403, "forbidden")
 		return
 	}
-	teamID, _ := team["id"].(string)
-	if err := deps.ChatHost.AddTeamMember(r.Context(), teamID, mmUserID, ""); err != nil {
-		server.WriteError(w, http.StatusBadGateway, "mattermost_team_member_failed")
-		return
-	}
-	bot, err := deps.ChatHost.EnsureBot(r.Context(), hosts.ChannelBotSpec{
-		Username:    "coach-" + slug,
-		DisplayName: "Coach",
-	})
-	if err != nil {
-		server.WriteError(w, http.StatusBadGateway, "mattermost_bot_failed")
-		return
-	}
-	botUserID, _ := bot["user_id"].(string)
-	botToken, err := deps.ChatHost.IssueToken(r.Context(), botUserID, "octogee-coach-"+uid)
-	if err != nil {
-		server.WriteError(w, http.StatusBadGateway, "mattermost_bot_token_failed")
-		return
-	}
-	if err := deps.Store.PutUserSecret(r.Context(), uid, platformstate.UserSecret{
-		SecretID:         "coachMattermost",
-		Kind:             "coach-mattermost",
-		PersonalToken:    botToken,
-		MattermostUserID: &botUserID,
-	}); err != nil {
-		server.WriteError(w, http.StatusServiceUnavailable, "secret_store_failed")
-		return
-	}
-	if err := deps.Store.PutWorkspace(r.Context(), map[string]any{
-		"slug":             slug,
-		"ownerUid":         uid,
-		"mattermostTeamId": teamID,
-	}); err != nil {
-		server.WriteError(w, http.StatusServiceUnavailable, "workspace_store_failed")
-		return
-	}
-	if err := deps.Store.PatchUser(r.Context(), uid, map[string]any{
-		"mattermostUserId": mmUserID,
-	}, &platformstate.UserFence{Revision: user.Revision}); err != nil {
-		server.WriteError(w, http.StatusConflict, "user_patch_conflict")
-		return
-	}
-	server.WriteJSON(w, http.StatusOK, map[string]any{
-		"ok":               true,
-		"mattermostUserId": mmUserID,
-		"teamId":           teamID,
-		"botUserId":        botUserID,
-	})
-}
-
-func handleSetMattermostFields(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
-	body, err := server.ReadJSONMap(r)
-	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	bound, ok := boundGatewayFromReq(w, r, body)
-	if !ok {
-		return
-	}
-	uid := stringField(body, "uid")
-	user, code, errCode := requireOwnedGatewayUser(r.Context(), deps, bound, uid)
-	if code != http.StatusOK {
-		server.WriteError(w, code, errCode)
-		return
-	}
-	patch := map[string]any{}
-	if v := stringField(body, "mattermostUserId"); v != "" {
-		patch["mattermostUserId"] = v
-	}
-	if len(patch) == 0 {
-		server.WriteError(w, http.StatusBadRequest, "no fields provided")
-		return
-	}
-	if err := deps.Store.PatchUser(r.Context(), uid, patch, &platformstate.UserFence{Revision: user.Revision}); err != nil {
-		server.WriteError(w, http.StatusConflict, "patch_conflict")
-		return
-	}
-	server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func handleSetAgentIDs(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
-	body, err := server.ReadJSONMap(r)
-	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	bound, ok := boundGatewayFromReq(w, r, body)
-	if !ok {
-		return
-	}
-	uid := stringField(body, "uid")
-	user, code, errCode := requireOwnedGatewayUser(r.Context(), deps, bound, uid)
-	if code != http.StatusOK {
-		server.WriteError(w, code, errCode)
-		return
-	}
-	rawIDs, _ := body["agentIds"].([]any)
-	var ids []string
-	for _, raw := range rawIDs {
-		if s, ok := raw.(string); ok && strings.TrimSpace(s) != "" {
-			ids = append(ids, strings.TrimSpace(s))
+	if path == "/clear-reconcile-error" {
+		err = deps.Store.PatchGatewayRoot(ctx, gw, map[string]any{"lastError": nil}, &platformstate.GatewayRootFence{LastErrorSlug: &slug})
+		if _, ok := errors.AsType[*platformstate.FenceMismatchError](err); ok {
+			err = nil
 		}
-	}
-	if err := deps.Store.PatchUser(r.Context(), uid, map[string]any{"agents.agentIds": ids}, &platformstate.UserFence{Revision: user.Revision}); err != nil {
-		server.WriteError(w, http.StatusConflict, "patch_conflict")
+		if _, ok := errors.AsType[*platformstate.MissingRecordError](err); ok {
+			err = nil
+		}
+		writeProvisioningResult(w, err)
 		return
 	}
-	server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "agentIds": ids})
-}
-
-func handleSetToolchainStatus(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
-	body, err := server.ReadJSONMap(r)
-	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	bound, ok := boundGatewayFromReq(w, r, body)
-	if !ok {
-		return
-	}
-	uid := stringField(body, "uid")
-	user, code, errCode := requireOwnedGatewayUser(r.Context(), deps, bound, uid)
-	if code != http.StatusOK {
-		server.WriteError(w, code, errCode)
-		return
-	}
-	tc, _ := body["toolchain"].(map[string]any)
-	if tc == nil {
-		server.WriteError(w, http.StatusBadRequest, "toolchain object required")
-		return
-	}
-	if err := deps.Store.PatchUser(r.Context(), uid, map[string]any{"openclaw.toolchain": tc}, &platformstate.UserFence{Revision: user.Revision}); err != nil {
-		server.WriteError(w, http.StatusConflict, "patch_conflict")
-		return
-	}
-	server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func handleRuntimeResetAck(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
-	body, err := server.ReadJSONMap(r)
-	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	bound, ok := boundGatewayFromReq(w, r, body)
-	if !ok {
-		return
-	}
-	uid := stringField(body, "uid")
-	user, code, errCode := requireOwnedGatewayUser(r.Context(), deps, bound, uid)
-	if code != http.StatusOK {
-		server.WriteError(w, code, errCode)
-		return
-	}
-	if err := deps.Store.PatchUser(r.Context(), uid, map[string]any{"fences.runtimeReset": nil}, &platformstate.UserFence{Revision: user.Revision}); err != nil {
-		server.WriteError(w, http.StatusConflict, "patch_conflict")
-		return
-	}
-	server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func handleProjectAgentReadiness(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
-	body, err := server.ReadJSONMap(r)
-	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	bound, ok := boundGatewayFromReq(w, r, body)
-	if !ok {
-		return
-	}
-	slug := stringField(body, "slug")
-	projectSlug := stringField(body, "projectSlug")
-	if !isValidSlug(slug) || !validProjectRe.MatchString(projectSlug) {
-		server.WriteError(w, http.StatusBadRequest, "valid slug and projectSlug required")
-		return
-	}
-	user, err := deps.Store.FindUserBySlug(r.Context(), slug)
-	if err != nil || user == nil || user.Gateway == nil || user.Gateway.GatewayID != bound.GatewayID {
-		server.WriteError(w, http.StatusForbidden, "forbidden")
-		return
-	}
-	proj, err := deps.Store.GetWorkspaceProject(r.Context(), slug, projectSlug)
-	if err != nil || proj == nil {
-		server.WriteError(w, http.StatusNotFound, "not_found")
-		return
-	}
-	agentPatch := map[string]any{
-		"agent": body["agent"],
-	}
-	if err := deps.Store.PatchWorkspaceProject(r.Context(), slug, projectSlug, agentPatch, proj.Revision); err != nil {
-		server.WriteError(w, http.StatusConflict, "patch_conflict")
-		return
-	}
-	server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func handleMounted(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
-	body, err := server.ReadJSONMap(r)
-	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	bound, ok := boundGatewayFromReq(w, r, body)
-	if !ok {
-		return
-	}
-	uid := stringField(body, "uid")
-	mounted, _ := body["mounted"].(bool)
-	user, code, errCode := requireOwnedGatewayUser(r.Context(), deps, bound, uid)
-	if code != http.StatusOK {
-		server.WriteError(w, code, errCode)
-		return
-	}
-	if err := deps.Store.PatchUser(r.Context(), uid, map[string]any{"openclaw.mounted": mounted}, &platformstate.UserFence{Revision: user.Revision}); err != nil {
-		server.WriteError(w, http.StatusConflict, "patch_conflict")
-		return
-	}
-	server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func handleReconcileError(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
-	body, err := server.ReadJSONMap(r)
-	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	bound, ok := boundGatewayFromReq(w, r, body)
-	if !ok {
-		return
-	}
-	msg := stringField(body, "message")
+	msg, _ := body["message"].(string)
 	if msg == "" {
-		msg = "reconcile error"
-	}
-	slug := stringField(body, "slug")
-	root, err := deps.Store.GetGatewayRoot(r.Context(), bound.GatewayID)
-	if err != nil || root == nil {
-		server.WriteError(w, http.StatusNotFound, "gateway_not_found")
+		server.WriteError(w, 400, "invalid_message")
 		return
 	}
-	nowMs := time.Now().UnixMilli()
+	if chars := []rune(msg); len(chars) > 2000 {
+		msg = string(chars[:2000])
+	}
+	root, err := deps.Store.GetGatewayRoot(ctx, gw)
+	if err != nil {
+		writeProvisioningResult(w, err)
+		return
+	}
+	now := time.Now
 	if deps.Now != nil {
-		nowMs = deps.Now().UnixMilli()
+		now = deps.Now
 	}
-	var slugPtr *string
-	if slug != "" {
-		slugPtr = &slug
-	}
-	if err := deps.Store.PatchGatewayRoot(r.Context(), bound.GatewayID, map[string]any{
-		"lastError": map[string]any{
-			"slug":    slugPtr,
-			"message": msg,
-			"at":      nowMs,
-		},
-	}, &platformstate.GatewayRootFence{Revision: root.Revision}); err != nil {
-		server.WriteError(w, http.StatusConflict, "patch_conflict")
+	if root != nil && root.LastError != nil && str(root.LastError.Slug) == slug && root.LastError.Message == msg && now().UnixMilli()-root.LastError.At < 60000 {
+		w.WriteHeader(204)
 		return
 	}
-	server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeProvisioningResult(w, deps.Store.PatchGatewayRoot(ctx, gw, map[string]any{"lastError": map[string]any{"slug": slug, "message": msg, "at": platformstate.ServerNowMarker}}, nil))
 }
 
-func handleClearReconcileError(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
-	body, err := server.ReadJSONMap(r)
-	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	bound, ok := boundGatewayFromReq(w, r, body)
-	if !ok {
-		return
-	}
-	root, err := deps.Store.GetGatewayRoot(r.Context(), bound.GatewayID)
-	if err != nil || root == nil {
-		server.WriteError(w, http.StatusNotFound, "gateway_not_found")
-		return
-	}
-	if err := deps.Store.PatchGatewayRoot(r.Context(), bound.GatewayID, map[string]any{
-		"lastError": nil,
-	}, &platformstate.GatewayRootFence{Revision: root.Revision}); err != nil {
-		server.WriteError(w, http.StatusConflict, "patch_conflict")
-		return
-	}
-	server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func handleProvisioned(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
-	body, err := server.ReadJSONMap(r)
-	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	bound, ok := boundGatewayFromReq(w, r, body)
-	if !ok {
-		return
-	}
-	uid := stringField(body, "uid")
-	user, code, errCode := requireOwnedGatewayUser(r.Context(), deps, bound, uid)
-	if code != http.StatusOK {
-		server.WriteError(w, code, errCode)
-		return
-	}
-	nowMs := time.Now().UnixMilli()
-	if deps.Now != nil {
-		nowMs = deps.Now().UnixMilli()
-	}
-	patch := map[string]any{
-		"provisioning.status":    "complete",
-		"openclaw.status":        "complete",
-		"openclaw.provisionedAt": nowMs,
-		"openclaw.mounted":       true,
-	}
-	if v := stringField(body, "version"); v != "" {
-		patch["openclaw.version"] = v
-	}
-	if v := stringField(body, "agentId"); v != "" {
-		patch["openclaw.agentId"] = v
-	}
-	if err := deps.Store.PatchUser(r.Context(), uid, patch, &platformstate.UserFence{Revision: user.Revision}); err != nil {
-		server.WriteError(w, http.StatusConflict, "patch_conflict")
-		return
-	}
-	if deps.OnUserProvisioned != nil {
-		if err := deps.OnUserProvisioned(r.Context(), uid); err != nil {
-			server.WriteError(w, http.StatusInternalServerError, "post_provision_hook_failed")
+func handleProvisioningUser(w http.ResponseWriter, ctx context.Context, deps FleetDeps, path string, u *platformstate.PlatformUserRecord, body map[string]any) {
+	store, uid := deps.Store, u.UID
+	patch := map[string]any{}
+	status, _ := body["status"].(string)
+	switch path {
+	case "/mounted":
+		mounted, ok := body["mounted"].(bool)
+		if !ok {
+			server.WriteError(w, 400, "invalid_mounted")
 			return
 		}
+		patch["openclaw"] = map[string]any{"mounted": mounted}
+	case "/set-provisioning-status":
+		if status != "provisioning" && status != "complete" {
+			server.WriteError(w, 400, "invalid_status")
+			return
+		}
+		patch["openclaw"] = map[string]any{"status": status}
+		if status == "provisioning" {
+			status = "in_progress"
+		}
+		patch["provisioning"] = map[string]any{"status": status}
+	case "/set-repo-url":
+		url, _ := body["repoUrl"].(string)
+		if url == "" || len(url) > 2048 {
+			server.WriteError(w, 400, "invalid_repo_url")
+			return
+		}
+		patch["provisioning"] = map[string]any{"gitRepoUrl": url, "gitCreatedAt": platformstate.ServerNowMarker}
+	case "/set-agent-ids":
+		ids, ok := stringList(body["agentIds"])
+		if !ok {
+			server.WriteError(w, 400, "invalid_agent_ids")
+			return
+		}
+		if len(ids) == 0 {
+			w.WriteHeader(204)
+			return
+		}
+		writeProvisioningResult(w, store.AddAgents(ctx, uid, ids))
+		return
+	case "/set-toolchain-status":
+		switch status {
+		case "pending", "downloading", "verifying", "ready", "failed":
+		default:
+			server.WriteError(w, 400, "invalid_status")
+			return
+		}
+		tool := map[string]any{}
+		maps.Copy(tool, u.OpenClaw.Toolchain)
+		tool["status"], tool["updatedAt"] = status, platformstate.ServerNowMarker
+		patch["openclaw"] = map[string]any{"toolchain": tool}
+	case "/runtime-reset-ack":
+		generation, ok := integer(body["generation"])
+		op := stringField(body, "operationId")
+		if !ok || generation < 0 || op == "" {
+			server.WriteError(w, 400, "invalid_runtime_reset_ack")
+			return
+		}
+		writeProvisioningResult(w, ackRuntimeReset(ctx, store, u, op, generation))
+		return
+	case "/project-agent-readiness":
+		reports := parseAgentReports(body["projects"])
+		if len(reports) == 0 {
+			server.WriteError(w, 400, "invalid_project_agent_readiness")
+			return
+		}
+		writeProvisioningResult(w, acceptAgentReports(ctx, store, u, reports))
+		return
+	case "/provisioned":
+		first, ok := body["first"].(bool)
+		if !ok {
+			server.WriteError(w, 400, "invalid_first")
+			return
+		}
+		var err error
+		if deps.OnUserProvisioned != nil {
+			err = deps.OnUserProvisioned(ctx, u, first)
+		}
+		writeProvisioningResult(w, err)
+		return
+	default:
+		if path == "/set-mattermost-fields" && asObject(body["mmUpdate"]) == nil {
+			server.WriteError(w, 400, "invalid_mm_update")
+			return
+		}
+		if deps.ProvisioningService == nil {
+			server.WriteError(w, 409, "provisioning_service_not_configured")
+			return
+		}
+		if path == "/git-key" {
+			w.WriteHeader(204)
+			return
+		}
+		deps.ProvisioningService.respond(ctx, w, path, store, u)
+		return
 	}
-	server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeProvisioningResult(w, store.PatchUser(ctx, uid, patch, &platformstate.UserFence{Revision: u.Revision, HasGatewayID: true, GatewayID: &u.Gateway.GatewayID}))
 }
 
-func handleProvisioningReadiness(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
-	body, err := server.ReadJSONMap(r)
-	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	bound, ok := boundGatewayFromReq(w, r, body)
+func stringList(v any) ([]string, bool) {
+	vals, ok := v.([]any)
 	if !ok {
-		return
+		return nil, false
 	}
-	uid := stringField(body, "uid")
-	user, code, errCode := requireOwnedGatewayUser(r.Context(), deps, bound, uid)
-	if code != http.StatusOK {
-		server.WriteError(w, code, errCode)
-		return
-	}
-	coachSecret, _ := deps.Store.GetUserSecret(r.Context(), uid, "coachMattermost")
-	var mmToken string
-	if deps.Secrets != nil && user.MattermostUserID != nil {
-		tok, err := deps.Secrets.ReadSecret(r.Context(), "mm-user-token-"+uid, "latest")
-		if err == nil {
-			mmToken = tok
+	ids := make([]string, len(vals))
+	for i, raw := range vals {
+		id, ok := raw.(string)
+		if !ok || id == "" {
+			return nil, false
 		}
+		ids[i] = id
 	}
-	server.WriteJSON(w, http.StatusOK, map[string]any{
-		"uid":               user.UID,
-		"slug":              user.Slug,
-		"mattermostUserId":  user.MattermostUserID,
-		"hasMattermostAuth": mmToken != "",
-		"hasCoachSecret":    coachSecret != nil && coachSecret.PersonalToken != "",
+	return ids, true
+}
+
+var errResetChanged = errors.New("runtime reset changed")
+
+func ackRuntimeReset(ctx context.Context, store FleetBrokerStore, u *platformstate.PlatformUserRecord, op string, generation int64) error {
+	gw, uid := u.Gateway.GatewayID, u.UID
+	return store.Transaction(ctx, "fleet-broker.runtime-reset-ack", func(tx FleetBrokerStore) error {
+		user, err := tx.GetUser(ctx, uid)
+		if err != nil {
+			return err
+		}
+		if user == nil || user.Gateway == nil || user.Gateway.GatewayID != gw {
+			return errResetChanged
+		}
+		m := user.Fences.RuntimeReset
+		if m == nil || m["status"] == "acknowledged" {
+			return nil
+		}
+		a, err := tx.GetAssignment(ctx, gw, uid)
+		if err != nil {
+			return err
+		}
+		if a == nil || a.GatewayID != gw || a.Source != "repair" || str(a.UpdatedByOperationID) != op || int64(a.Epoch) != generation ||
+			m["status"] != "pending" || m["uid"] != uid || m["slug"] != str(user.Slug) || m["targetGatewayId"] != gw || m["operationId"] != op || !sameInt(m["generation"], generation) {
+			return errResetChanged
+		}
+		next := maps.Clone(m)
+		next["status"], next["acknowledgedAt"] = "acknowledged", platformstate.ServerNowMarker
+		return tx.SetRuntimeReset(ctx, uid, next, m)
 	})
 }
 
-func handleGitKey(w http.ResponseWriter, r *http.Request, deps FleetDeps, release bool) {
-	body, err := server.ReadJSONMap(r)
-	if err != nil {
-		server.WriteError(w, http.StatusBadRequest, "invalid_request")
-		return
+var errStaleReadiness = errors.New("stale project activation")
+var tokenHashRE = regexp.MustCompile("^[a-f0-9]{64}$")
+
+type agentReport struct {
+	project, activation, hash string
+	channels                  []string
+}
+
+func parseAgentReports(raw any) []agentReport {
+	rows, _ := raw.([]any)
+	if len(rows) < 1 || len(rows) > 100 {
+		return nil
 	}
-	bound, ok := boundGatewayFromReq(w, r, body)
-	if !ok {
-		return
-	}
-	slug := stringField(body, "slug")
-	pubKey := stringField(body, "publicKey")
-	if !isValidSlug(slug) || pubKey == "" {
-		server.WriteError(w, http.StatusBadRequest, "valid slug and publicKey required")
-		return
-	}
-	if deps.GitHost == nil {
-		server.WriteError(w, http.StatusServiceUnavailable, "gitea_unavailable")
-		return
-	}
-	keyOwnerID := hosts.GatewayKeyOwnerID(bound.GatewayID, bound.PodName)
-	if release {
-		if err := deps.GitHost.ReleaseKey(r.Context(), slug, pubKey, keyOwnerID); err != nil {
-			server.WriteError(w, http.StatusBadGateway, fmt.Sprintf("gitea_release_key_failed: %v", err))
-			return
+	seen := map[string]bool{}
+	out := make([]agentReport, 0, len(rows))
+	for _, row := range rows {
+		r := asObject(row)
+		id, _ := r["projectId"].(string)
+		act, _ := r["activationId"].(string)
+		hash, _ := r["tokenHash"].(string)
+		ids, ok := stringList(r["channelIds"])
+		if !validProjectRe.MatchString(id) || seen[id] || act == "" || len(act) > 128 || !tokenHashRE.MatchString(hash) || !ok || len(ids) < 1 || len(ids) > 100 || slices.ContainsFunc(ids, func(s string) bool { return len(s) > 128 }) {
+			return nil
 		}
-		server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "released": true})
-		return
+		seen[id] = true
+		slices.Sort(ids)
+		out = append(out, agentReport{id, act, hash, slices.Compact(ids)})
 	}
-	takeHeld, _ := body["takesHeldKey"].(bool)
-	if err := deps.GitHost.RegisterKey(r.Context(), slug, pubKey, keyOwnerID, takeHeld); err != nil {
-		server.WriteError(w, http.StatusBadGateway, fmt.Sprintf("gitea_register_key_failed: %v", err))
-		return
-	}
-	server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "registered": true})
+	return out
+}
+func acceptAgentReports(ctx context.Context, store FleetBrokerStore, u *platformstate.PlatformUserRecord, reports []agentReport) error {
+	uid, slug := u.UID, str(u.Slug)
+	return store.Transaction(ctx, "project-agent-readiness", func(tx FleetBrokerStore) error {
+		user, err := tx.GetUser(ctx, uid)
+		if err != nil {
+			return err
+		}
+		if user == nil || user.Gateway == nil || user.Gateway.GatewayID != u.Gateway.GatewayID || str(user.Slug) != slug {
+			return errStaleReadiness
+		}
+		channels, err := tx.SnapshotChannels(ctx, slug)
+		if err != nil {
+			return err
+		}
+		byProject := map[string][]string{}
+		for _, c := range channels {
+			if id := str(c.Scope.ProjectSlug); id != "" && str(c.Kind) != "admin" && c.MattermostChannelID != nil {
+				byProject[id] = append(byProject[id], *c.MattermostChannelID)
+			}
+		}
+		var updates []*platformstate.WorkspaceProject
+		for _, r := range reports {
+			ids := byProject[r.project]
+			slices.Sort(ids)
+			if !slices.Equal(slices.Compact(ids), r.channels) {
+				return errStaleReadiness
+			}
+			pr, err := tx.GetWorkspaceProject(ctx, slug, r.project)
+			if err != nil {
+				return err
+			}
+			if pr == nil || pr.OwnerUID != uid || str(pr.CommercialLifecycleStatus) == "archived" || pr.Agent["activationId"] != r.activation || pr.Agent["status"] != "provisioning" && pr.Agent["status"] != "ready" {
+				return errStaleReadiness
+			}
+			secret, err := tx.GetUserSecret(ctx, uid, platformstate.ProjectAgentSecretPrefix+r.project)
+			if err != nil {
+				return err
+			}
+			if secret == nil || secret.Kind != "project-agent-mattermost" || secret.PersonalToken == "" || fmt.Sprintf("%x", sha256.Sum256([]byte(secret.PersonalToken))) != r.hash {
+				return errStaleReadiness
+			}
+			if pr.Agent["status"] != "ready" {
+				updates = append(updates, pr)
+			}
+		}
+		for _, pr := range updates {
+			agent := maps.Clone(pr.Agent)
+			agent["status"], agent["lastError"], agent["updatedAt"] = "ready", nil, platformstate.ServerNowMarker
+			if err := tx.PatchWorkspaceProject(ctx, slug, pr.ProjectSlug, map[string]any{"agent": agent}, pr.Revision); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }

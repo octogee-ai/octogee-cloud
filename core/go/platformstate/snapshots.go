@@ -26,3 +26,14 @@ func (r *UsersRepo) SnapshotAgentModels(ctx context.Context, uid string) (map[st
 	}
 	return out, nil
 }
+
+func (r *WorkspacesRepo) MirrorIdentity(ctx context.Context, uid, slug string) (bool, string, error) {
+	rows, err := SelectRecords(ctx, r.session, "workspaces.members.mirrorIdentity",
+		"SELECT EXISTS(SELECT 1 FROM $schema.workspace_members WHERE uid = $1::text AND workspace_slug = $2::text) AS member, (SELECT "+managedExternalUserIDSQL("agent", "user_agent_identities.uid")+" FROM $schema.user_agent_identities WHERE uid = $1::text) AS agent", uid, slug)
+	if err != nil {
+		return false, "", err
+	}
+	member, _ := rows[0]["member"].(bool)
+	agent, _ := rows[0]["agent"].(string)
+	return member, agent, nil
+}

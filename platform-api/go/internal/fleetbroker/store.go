@@ -18,13 +18,16 @@ import (
 )
 
 var (
-	validUsernameRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$`)
+	validUsernameRe = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 	validGatewayRe  = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 	validProjectRe  = regexp.MustCompile(`^[a-z0-9]{1,16}$`)
 	mattermostIDRe  = regexp.MustCompile(`^[a-z0-9]{26}$`)
 )
 
 type FleetBrokerStore interface {
+	AddAgents(ctx context.Context, uid string, ids []string) error
+	SetRuntimeReset(ctx context.Context, uid string, marker, expected map[string]any) error
+	MirrorIdentity(ctx context.Context, uid, slug string) (bool, string, error)
 	SnapshotChannels(ctx context.Context, slug string) ([]platformstate.WorkspaceChannel, error)
 	SnapshotModels(ctx context.Context, uid string) (map[string]any, error)
 	ModelDefaults(ctx context.Context) (map[string]any, error)
@@ -77,7 +80,7 @@ type RuntimePolicy struct {
 type FleetDeps struct {
 	watches             *assignmentWatches
 	ReadRuntimePolicies func(context.Context, []string) (map[string]RuntimePolicy, error)
-	ProvisioningService bool
+	ProvisioningService *ProvisioningService
 	Store               FleetBrokerStore
 	Blobs               BlobStore
 	VmHome              VmHomeStore
@@ -92,7 +95,7 @@ type FleetDeps struct {
 	Namespace           string
 	ProvisioningFn      func(ctx context.Context, gatewayID, uid string, report map[string]any) error
 	UsageEventFn        func(ctx context.Context, ev map[string]any) error
-	OnUserProvisioned   func(ctx context.Context, uid string) error
+	OnUserProvisioned   func(ctx context.Context, user *platformstate.PlatformUserRecord, first bool) error
 }
 
 func boundGatewayFromReq(w http.ResponseWriter, r *http.Request, body map[string]any) (middleware.BoundTenant, bool) {
@@ -114,7 +117,21 @@ func stringField(m map[string]any, key string) string {
 }
 
 func isValidSlug(s string) bool {
-	return len(s) >= 2 && len(s) <= 24 && validUsernameRe.MatchString(s)
+	if len(s) < 2 || len(s) > 24 || !validUsernameRe.MatchString(s) || s == "town-square" || s == "off-topic" {
+		return false
+	}
+	for _, p := range []string{"admin", "api", "channel", "claim", "error", "files", "help", "landing", "login", "mfa", "oauth", "plug", "plugins", "post", "signup", "boards", "playbooks"} {
+		if strings.HasPrefix(s, p) {
+			return false
+		}
+	}
+	for _, part := range strings.Split(s, "-") {
+		switch part {
+		case "general", "coach", "admin", "proj", "community":
+			return false
+		}
+	}
+	return true
 }
 
 func isSafeDocID(s string) bool {
@@ -282,4 +299,14 @@ func (p *PlatformStateFleetStore) ModelDefaults(ctx context.Context) (map[string
 		return nil, err
 	}
 	return m.Value, nil
+}
+
+func (p *PlatformStateFleetStore) AddAgents(ctx context.Context, uid string, ids []string) error {
+	return p.Store.Users.AddAgents(ctx, uid, ids)
+}
+func (p *PlatformStateFleetStore) SetRuntimeReset(ctx context.Context, uid string, marker, expected map[string]any) error {
+	return p.Store.Users.SetFence(ctx, uid, "runtimeReset", marker, expected)
+}
+func (p *PlatformStateFleetStore) MirrorIdentity(ctx context.Context, uid, slug string) (bool, string, error) {
+	return p.Store.Workspaces.MirrorIdentity(ctx, uid, slug)
 }
