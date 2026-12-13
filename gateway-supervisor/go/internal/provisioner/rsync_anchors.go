@@ -4,6 +4,7 @@ import (
 	"context"
 	"reflect"
 	"slices"
+	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
@@ -62,14 +63,14 @@ func (m *MigrationHTTPState) transferClaim(ctx context.Context, scope transferSc
 	}
 	assignment, migration := roster.Assignment, roster.Migration
 	if source {
-		current, err := m.sourceCustody(ctx, scope.slug)
-		if err != nil || current.uid != claim.custody.UID || current.epoch != *claim.custody.Epoch || current.pod != claim.custody.PodUID {
+		if scope.mode == "final" && !m.Lifecycle.Isolated && (assignment == nil || assignment.State != "quiescing" ||
+			migration == nil && !strings.HasPrefix(scope.migration, "surge-")) {
 			return claim, staleSource
 		}
-		if assignment != nil && (assignment.UID != current.uid || assignment.Epoch != current.epoch || assignment.RestorePending) {
+		if assignment != nil && (assignment.UID != claim.custody.UID || assignment.Epoch != *claim.custody.Epoch || assignment.RestorePending) {
 			return claim, staleSource
 		}
-		if migration != nil && (migration.SourceGatewayID != m.GatewayID || migration.SourceEpoch != current.epoch || migration.MigrationID != scope.migration || migration.ClaimStartedAt <= 0) {
+		if migration != nil && (migration.SourceGatewayID != m.GatewayID || migration.SourceEpoch != *claim.custody.Epoch || migration.MigrationID != scope.migration || migration.ClaimStartedAt <= 0) {
 			return claim, staleSource
 		}
 	} else {
@@ -104,23 +105,15 @@ func (m *MigrationHTTPState) stillCurrent(scope transferScope, source bool, prev
 
 // Capture a single authority for the workspace witness and anchor files.
 // A claim rollover, roster change or pod replacement invalidates both.
-func (m *MigrationHTTPState) handoff(ctx context.Context, scope transferScope, source bool, root string, private map[string]bool) (sourcetransferstage.PostgresHandoff, sourcetransferstage.WorkspacePlan, error) {
-	var handoff sourcetransferstage.PostgresHandoff
-	var workspace sourcetransferstage.WorkspacePlan
-	if scope.mode != "final" {
-		return handoff, workspace, staleSource
-	}
-	claim, err := m.transferClaim(ctx, scope, source)
-	if err != nil {
-		return handoff, workspace, err
-	}
+func (m *MigrationHTTPState) handoff(scope transferScope, claim transferClaim, root string) (sourcetransferstage.PostgresHandoff, sourcetransferstage.WorkspacePlan) {
+	source := claim.custody.Epoch != nil
 	current := m.stillCurrent(scope, source, claim)
-	handoff = sourcetransferstage.PostgresHandoff{
+	handoff := sourcetransferstage.PostgresHandoff{
 		Slug: scope.slug, Anchors: slices.Clone(claim.roster.Anchors), Current: current, Ops: runtimerestore.NodeAnchorOps{LookupEnv: m.LookupEnv},
 	}
-	workspace = sourcetransferstage.WorkspacePlan{Root: root, Slug: scope.slug, Private: private, Custody: claim.custody, Current: current}
+	workspace := sourcetransferstage.WorkspacePlan{Root: root, Slug: scope.slug, Custody: claim.custody, Current: current}
 	for _, a := range handoff.Anchors {
 		workspace.Agents = append(workspace.Agents, a.AgentID)
 	}
-	return handoff, workspace, nil
+	return handoff, workspace
 }

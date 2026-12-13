@@ -1,0 +1,123 @@
+package provisioner
+
+import (
+	"context"
+	"errors"
+	"os"
+	"slices"
+	"strings"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
+)
+
+// Staged handoff is independent of runtime publication. The HTTP final route
+// stays closed until publication, verification and rollback are available.
+func (m *MigrationHTTPState) stageSharedSource(ctx context.Context, scope transferScope, stage string) (*sourcetransferstage.SharedActivation, []sourcetransferstage.TransferSource, error) {
+	if m.Lifecycle == nil || m.Lifecycle.Isolated || m.RPC == nil || scope.mode != "final" {
+		return nil, nil, errRefuseStage
+	}
+	info, err := os.ReadDir(stage)
+	if err != nil || len(info) != 0 {
+		return nil, nil, errRefuseStage
+	}
+	claim, err := m.transferClaim(ctx, scope, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	handoff, workspace := m.handoff(scope, claim, m.OpenClawDir)
+	sources, err := m.transferPaths(scope, claim)
+	if err != nil {
+		return nil, nil, err
+	}
+	activation, err := sourcetransferstage.CaptureSharedSource(ctx, workspace, stage)
+	if err != nil {
+		return nil, nil, err
+	}
+	handoff.Current = activation.Current
+	detach := func(ctx context.Context, ids []string) error {
+		if cache := m.Lifecycle.ConfigCache; cache != nil {
+			defer cache.Invalidate()
+		}
+		if len(ids) == 1 {
+			return m.RPC.AgentsDetach(ctx, ids[0])
+		}
+		for batch := range slices.Chunk(ids, 5) {
+			if err := activation.Current(ctx); err != nil {
+				return err
+			}
+			if err := m.RPC.AgentsDetachMany(ctx, batch); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if _, err := handoff.Export(ctx, m.OpenClawDir, stage, sources, detach); err != nil {
+		return nil, nil, err
+	}
+	if err := copySharedSources(ctx, stage, sources); err != nil {
+		return nil, nil, err
+	}
+	if err := sourcetransferstage.ExportPortableCodex(ctx, sources, stage, m.Log); err != nil {
+		return nil, nil, err
+	}
+	if err := activation.Current(ctx); err != nil {
+		return nil, nil, err
+	}
+	for i := range sources {
+		sources[i].Cwd = stage
+	}
+	return activation, append(sources, activation.TransferSource(stage)), nil
+}
+
+// Overlay regular files on the detached snapshot tree without deleting it.
+// The outgoing final rsync still uses checksums and deletion at its peer.
+func copySharedSources(ctx context.Context, stage string, sources []sourcetransferstage.TransferSource) error {
+	root, list, rules, err := sourcetransferstage.NativeRsyncList(sources)
+	if err != nil {
+		return err
+	}
+	if !transferScratch.MatchString(stage) {
+		return errRefuseStage
+	}
+	tmp, err := os.CreateTemp("", "migration-rules-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, err = tmp.WriteString(rules)
+	if err := errors.Join(err, tmp.Close()); err != nil {
+		return err
+	}
+	opts := sourcetransferstage.RsyncTransferOptions("pre")
+	opts = append(opts, "--no-owner", "--no-group", "--no-devices", "--no-specials", "--no-links",
+		"--exclude=.octogee-snapshot", "--exclude=.octogee-codex-snapshots", "--exclude=/*/*/.system/.mounted",
+		"--exclude=/*/*/.system/.migrating-in", "--exclude=/*/*/.mounted", "--exclude=/*/*/.migrating-in.json",
+		"--recursive", "--from0", "--files-from=-", "--filter=merge "+tmp.Name(), "--", "./", stage+"/")
+	cmd := rsyncCommand(ctx, opts...)
+	cmd.Dir = root
+	cmd.Stdin = strings.NewReader(list)
+	return cmd.Run()
+}
+
+func (m *MigrationHTTPState) stageSharedTarget(ctx context.Context, scope transferScope, stage, landing string, source sourcetransferstage.IdentityCustody) (*sourcetransferstage.SharedActivation, error) {
+	if !m.untouchedTarget(ctx, scope.slug) || scope.mode != "final" || source.Epoch == nil {
+		return nil, errRefuseStage
+	}
+	claim, err := m.transferClaim(ctx, scope, false)
+	if err != nil {
+		return nil, err
+	}
+	receipt := claim.roster.Migration
+	if receipt == nil || receipt.SourceGatewayID != source.GatewayID || receipt.SourceEpoch != *source.Epoch ||
+		claim.custody.UID != source.UID || source.MigrationID != scope.migration || !claim.roster.SharedToShared {
+		return nil, staleSource
+	}
+	handoff, workspace := m.handoff(scope, claim, stage)
+	if err := handoff.Prepare(ctx, stage, landing); err != nil {
+		return nil, err
+	}
+	if !m.untouchedTarget(ctx, scope.slug) {
+		return nil, errRefuseStage
+	}
+	return sourcetransferstage.CaptureSharedTarget(ctx, workspace, m.OpenClawDir, source)
+}

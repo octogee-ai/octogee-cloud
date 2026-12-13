@@ -27,6 +27,12 @@ async function run() {
     }
     return;
   }
+  if (operation === "verify-manifest") {
+    const { readActivationManifest } = await import("../../lib/migration-activation-manifest.js");
+    const value = await readActivationManifest(root, "alice");
+    if (value.sourceWorkspaceIdentities?.migrationId !== "mig-test") throw new Error("missing source capture");
+    return;
+  }
   if (operation === "export-anchor") {
     const { exportAgentStoreSnapshots } = await import("../../lib/agent-store-snapshot.js");
     const id = "octogee-alice-coach";

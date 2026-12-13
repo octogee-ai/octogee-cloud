@@ -253,7 +253,9 @@ func TestRsyncTargetClaimBinding(t *testing.T) {
 		return ""
 	}
 	m := &MigrationHTTPState{GatewayID: "dst", LookupEnv: env, Lifecycle: &LifecycleService{Broker: NewProvisionerBroker("dst", "dst", env, broker.Client())}}
-	handoff, workspace, err := m.handoff(ctx, transferScope{"mig-test", "alice", "final"}, false, t.TempDir(), nil)
+	scope := transferScope{"mig-test", "alice", "final"}
+	claim, err := m.transferClaim(ctx, scope, false)
+	handoff, workspace := m.handoff(scope, claim, t.TempDir())
 	if err != nil || workspace.Custody.UID != "u1" || workspace.Custody.Epoch != nil || len(handoff.Anchors) != 1 || len(workspace.Agents) != 1 {
 		t.Fatal(err, workspace)
 	}

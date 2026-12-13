@@ -346,6 +346,17 @@ func (m *MigrationHTTPState) exportSources(ctx context.Context, p transferReques
 	if err != nil {
 		return nil, err
 	}
+	sources, err := m.transferPaths(p.transferScope, claim)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.stillCurrent(p.transferScope, true, claim)(ctx); err != nil {
+		return nil, staleSource
+	}
+	return sources, nil
+}
+
+func (m *MigrationHTTPState) transferPaths(p transferScope, claim transferClaim) ([]sourcetransferstage.TransferSource, error) {
 	var sources []sourcetransferstage.TransferSource
 	for _, a := range claim.roster.Anchors {
 		sources = append(sources, sourcetransferstage.TransferSource{Cwd: m.OpenClawDir, Path: filepath.Join("agents", a.AgentID)})
@@ -363,11 +374,9 @@ func (m *MigrationHTTPState) exportSources(ctx context.Context, p transferReques
 		}
 		sources = append(sources, sourcetransferstage.TransferSource{Cwd: m.OpenClawDir, Path: path})
 	}
-	if _, _, err = sourcetransferstage.AdmitSourceTree(m.OpenClawDir, p.slug, sources); err != nil {
+	if _, _, err := sourcetransferstage.AdmitSourceTree(m.OpenClawDir, p.slug, sources); err != nil {
 		return nil, err
 	}
-	if err := m.stillCurrent(p.transferScope, true, claim)(ctx); err != nil {
-		return nil, staleSource
-	}
+
 	return sources, nil
 }

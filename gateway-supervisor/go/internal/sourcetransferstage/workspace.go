@@ -225,24 +225,13 @@ func (p WorkspacePlan) Capture(ctx context.Context) (WorkspaceIdentities, error)
 // Restore checks all digests before writing and rechecks both broker custody
 // and the pinned directory immediately before each atomic replacement.
 func (p WorkspacePlan) Restore(ctx context.Context, snapshot WorkspaceIdentities) error {
-	dirs, err := p.paths()
+	restored, err := p.validatedFiles(snapshot)
 	if err != nil {
 		return err
 	}
-	if !p.Custody.Equal(snapshot.IdentityCustody) || len(dirs) != len(snapshot.Files) {
-		return errIdentity
-	}
-	restored := map[string][]byte{}
-	for _, file := range snapshot.Files {
-		_, seen := restored[file.AgentID]
-		if seen || dirs[file.AgentID] == "" {
-			return errIdentity
-		}
-		raw, err := file.bytes()
-		if err != nil {
-			return err
-		}
-		restored[file.AgentID] = raw
+	dirs, err := p.paths()
+	if err != nil {
+		return err
 	}
 	if err := p.Current(ctx); err != nil {
 		return err
@@ -306,4 +295,28 @@ func (p WorkspacePlan) restoreOne(ctx context.Context, path string, want []byte)
 		return err
 	}
 	return errors.Join(fd.Sync(), fd.Close())
+}
+
+func (p WorkspacePlan) validatedFiles(snapshot WorkspaceIdentities) (map[string][]byte, error) {
+	dirs, err := p.paths()
+	if err != nil {
+		return nil, err
+	}
+	if !p.Custody.Equal(snapshot.IdentityCustody) || len(dirs) != len(snapshot.Files) {
+		return nil, errIdentity
+	}
+	restored := map[string][]byte{}
+	for _, file := range snapshot.Files {
+		_, seen := restored[file.AgentID]
+		if seen || dirs[file.AgentID] == "" {
+			return nil, errIdentity
+		}
+		raw, err := file.bytes()
+		if err != nil {
+			return nil, err
+		}
+		restored[file.AgentID] = raw
+	}
+
+	return restored, nil
 }

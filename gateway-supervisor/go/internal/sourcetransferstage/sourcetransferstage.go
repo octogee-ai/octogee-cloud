@@ -1049,7 +1049,7 @@ func writeActivationManifest(rootDir, slug string, manifest map[string]any) (Tra
 	if len(encoded) > maxActivationBytes {
 		return TransferSource{}, errors.New("Source activation manifest exceeds transfer limit")
 	}
-	relPath := filepath.Join(".octogee-migration-activation", slug, "activation.json")
+	relPath := filepath.Join(activationDir, slug, activationFile)
 	fullPath := filepath.Join(rootDir, relPath)
 	if err := os.MkdirAll(filepath.Dir(fullPath), 0o700); err != nil {
 		return TransferSource{}, err
