@@ -192,6 +192,18 @@ spec:
             - name: PRODUCT_EVENTS_WEBHOOK_URL
               value: {{ . | quote }}
             {{- end }}
+            {{- if or .Values.productEventsTestNamespace .Values.productEventsTestClusterIP }}
+            {{- $service := "octogee-product-api" }}
+            {{- $namespace := required "productEventsTestNamespace is required with productEventsTestClusterIP" .Values.productEventsTestNamespace }}
+            {{- $origin := printf "http://%s.%s.svc.cluster.local:3002" $service $namespace }}
+            {{- if or (ne $namespace .Release.Namespace) (ne $namespace (printf "%s-test" (trimSuffix "-product-api" $service))) (ne .Values.productEventsWebhookUrl $origin) }}
+            {{- fail "Product event pins require the matching TEST deployment and internal service" }}
+            {{- end }}
+            - name: PRODUCT_EVENTS_TEST_NAMESPACE
+              value: {{ $namespace | quote }}
+            - name: PRODUCT_EVENTS_TEST_CLUSTER_IP
+              value: {{ required "productEventsTestClusterIP is required with productEventsTestNamespace" .Values.productEventsTestClusterIP | quote }}
+            {{- end }}
             {{- if .Values.productEventsIncludeChatPosts }}
             - name: PRODUCT_EVENTS_INCLUDE_CHAT_POSTS
               value: "true"

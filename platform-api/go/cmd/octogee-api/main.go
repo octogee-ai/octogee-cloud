@@ -306,7 +306,7 @@ func main() {
 
 	userGWAdapter := &userGatewaysStoreAdapter{store: store, pool: pool}
 	mmProxyAdapter := &mmProxyStoreAdapter{store: store}
-	events := newTestProductEvents(namespace, os.Getenv("PRODUCT_EVENTS_WEBHOOK_URL"), os.Getenv("INTERNAL_PROXY_SIGNING_KEY"), logger)
+	events := newTestProductEvents(namespace, os.Getenv("PRODUCT_EVENTS_TEST_NAMESPACE"), os.Getenv("PRODUCT_EVENTS_TEST_CLUSTER_IP"), os.Getenv("PRODUCT_EVENTS_WEBHOOK_URL"), os.Getenv("INTERNAL_PROXY_SIGNING_KEY"), logger)
 	if events == nil && os.Getenv("PRODUCT_EVENTS_WEBHOOK_URL") != "" {
 		logger.Warn("Product notifications disabled outside verified TEST service")
 	}

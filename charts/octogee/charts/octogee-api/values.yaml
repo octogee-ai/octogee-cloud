@@ -47,6 +47,8 @@ internalUpstreamRoutes: []
 internalProxySigningKeySecretName: ""
 internalProxySigningKeySecretKey: "signing-key"
 productEventsWebhookUrl: ""
+productEventsTestNamespace: ""
+productEventsTestClusterIP: ""
 productModelAccessUrl: ""
 productFeatureFlagsUrl: ""
 productSizingKeysUrl: ""

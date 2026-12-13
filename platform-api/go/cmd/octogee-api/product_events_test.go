@@ -21,7 +21,10 @@ type eventTransport func(*http.Request) (*http.Response, error)
 func (f eventTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestInternalProductEvents(t *testing.T) {
-	const ns = "octogee-test"
+	ns := strings.TrimSuffix(productServiceName, "-product-api") + "-test"
+	testProductService := productServiceName + "." + ns + ".svc.cluster.local:3002"
+	testProductURL := "http://" + testProductService
+	const fixtureIP = "34.118.224.2"
 	const key = "local-fixture"
 	for _, tc := range []struct{ namespace, url, key string }{
 		{"octogee", testProductURL, key},
@@ -31,11 +34,19 @@ func TestInternalProductEvents(t *testing.T) {
 		{ns, testProductURL + ".example", key},
 		{ns, "http://example.test:3002", key},
 	} {
-		if newTestProductEvents(tc.namespace, tc.url, tc.key, nil) != nil {
+		if newTestProductEvents(tc.namespace, ns, fixtureIP, tc.url, tc.key, nil) != nil {
 			t.Fatal("accepted unapproved event configuration")
 		}
 	}
-	events := newTestProductEvents(ns, testProductURL, key, nil)
+	for _, pin := range []string{"", "127.0.0.1", "192.0.2.1"} {
+		if newTestProductEvents(ns, ns, pin, testProductURL, key, nil) != nil {
+			t.Fatal("invalid service pin")
+		}
+	}
+	if newTestProductEvents(ns, "", fixtureIP, testProductURL, key, nil) != nil {
+		t.Fatal("unconfigured namespace")
+	}
+	events := newTestProductEvents(ns, ns, fixtureIP, testProductURL, key, nil)
 	if events == nil || events.client.Transport.(*http.Transport).Proxy != nil || events.client.CheckRedirect(nil, nil) != http.ErrUseLastResponse {
 		t.Fatal("service transport")
 	}

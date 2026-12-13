@@ -18,40 +18,49 @@ import (
 )
 
 const (
-	testProductHost    = "octogee-product-api.octogee-test.svc.cluster.local"
-	testProductService = testProductHost + ":3002"
-	testProductURL     = "http://" + testProductService
-	testProductIP      = "34.118.231.131"
+	productServiceName = "octogee-product-api"
 	provisionedPath    = "/internal/events/user.provisioned"
 	notificationPath   = "/internal/events/notification"
 	chatPostPath       = "/internal/events/chat.post.created"
 )
 
 type productEvents struct {
+	origin  string
 	client  *http.Client
 	key     string
 	logger  *servicelogger.Logger
 	sending chan struct{}
 }
 
-func newTestProductEvents(namespace, configured, key string, logger *servicelogger.Logger) *productEvents {
-	if namespace != "octogee-test" || strings.TrimRight(strings.TrimSpace(configured), "/") != testProductURL || strings.TrimSpace(key) == "" {
+func newTestProductEvents(namespace, testNamespace, clusterIP, configured, key string, logger *servicelogger.Logger) *productEvents {
+	base, ok := strings.CutSuffix(testNamespace, "-test")
+	if !ok || base+"-product-api" != productServiceName || namespace != testNamespace {
+		return nil
+	}
+	ip, err := netip.ParseAddr(clusterIP)
+	if err != nil || !netip.MustParsePrefix("34.118.224.0/20").Contains(ip) {
+		return nil
+	}
+	host := productServiceName + "." + namespace + ".svc.cluster.local"
+	service := net.JoinHostPort(host, "3002")
+	origin := "http://" + service
+	if strings.TrimRight(strings.TrimSpace(configured), "/") != origin || strings.TrimSpace(key) == "" {
 		return nil
 	}
 	return &productEvents{
-		key: key, logger: logger, sending: make(chan struct{}, 64),
+		origin: origin, key: key, logger: logger, sending: make(chan struct{}, 64),
 		client: &http.Client{
 			Timeout:       5 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 			Transport: &http.Transport{IdleConnTimeout: 30 * time.Second, DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-				if address != testProductService || network != "tcp" {
+				if address != service || network != "tcp" {
 					return nil, errors.New("unexpected product service")
 				}
-				ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", testProductHost+".")
-				if err != nil || len(ips) != 1 || ips[0] != netip.MustParseAddr(testProductIP) {
+				ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", host+".")
+				if err != nil || len(ips) != 1 || ips[0] != ip {
 					return nil, errors.New("TEST product ClusterIP changed")
 				}
-				return (&net.Dialer{}).DialContext(ctx, "tcp4", testProductIP+":3002")
+				return (&net.Dialer{}).DialContext(ctx, "tcp4", net.JoinHostPort(ip.String(), "3002"))
 			}},
 		},
 	}
@@ -121,7 +130,7 @@ func (e *productEvents) emit(path string, payload map[string]any) {
 	}()
 }
 func (e *productEvents) send(path string, data []byte) bool {
-	req, err := http.NewRequest(http.MethodPost, testProductURL+path, bytes.NewReader(data))
+	req, err := http.NewRequest(http.MethodPost, e.origin+path, bytes.NewReader(data))
 	if err != nil {
 		return false
 	}

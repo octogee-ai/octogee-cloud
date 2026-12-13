@@ -201,7 +201,7 @@ func transactReceipt(ctx context.Context, db *platformstate.Store, gateway, acti
 	args = append(args, key)
 	table := schema + ".activity_receipts"
 	if action != "read" {
-		if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1,0))", doc[0]+"/"+key); err != nil {
+		if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))", doc[0]+"/"+key); err != nil {
 			return result, err
 		}
 	}
