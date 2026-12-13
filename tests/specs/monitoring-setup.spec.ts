@@ -26,7 +26,7 @@ function chart(path: string): string {
   return readFileSync(resolve(root, "charts/monitoring", path), "utf8");
 }
 
-function renderedDeployment(name: string): Record<string, unknown> {
+function renderedResource(kind: string, name: string): Record<string, unknown> {
   const rendered = execFileSync(
     "helm",
     [
@@ -41,11 +41,15 @@ function renderedDeployment(name: string): Record<string, unknown> {
   const deployment = parseAllDocuments(rendered)
     .map((document) => document.toJSON() as Record<string, unknown> | null)
     .find((document) =>
-      document?.kind === "Deployment" &&
+      document?.kind === kind &&
       (document.metadata as Record<string, unknown> | undefined)?.name === name,
     );
-  if (!deployment) throw new Error(`Deployment ${name} did not render`);
+  if (!deployment) throw new Error(`${kind} ${name} did not render`);
   return deployment;
+}
+
+function renderedDeployment(name: string) {
+  return renderedResource("Deployment", name);
 }
 
 function renderedPodMonitorNames(): string[] {
@@ -69,6 +73,27 @@ function renderedPodMonitorNames(): string[] {
 }
 
 describe("monitoring setup", () => {
+  it("checks the freshest reconcile within each cluster and namespace", () => {
+    const spec = renderedResource("ClusterRules", "octogee-alerts").spec as {
+      groups: { rules: { alert: string; expr: string; for: string }[] }[];
+    };
+    const stalled = spec.groups.flatMap(group => group.rules).find(rule => rule.alert === "GlmControllerReconcileStalled");
+    expect(stalled).toMatchObject({
+      expr: '(time() - max by (project_id, location, cluster, namespace) (glm_reconcile_last_success_timestamp_seconds{namespace=~"octogee"})) > 600',
+      for: "5m",
+    });
+  });
+
+  it("watches only resources with retained kube-state-metrics series", () => {
+    const name = "gmp-kube-state-metrics";
+    const spec = renderedDeployment(name).spec as { template: { spec: { containers: { args: string[] }[] } } };
+    const resources = ["cronjobs", "daemonsets", "deployments", "namespaces", "nodes", "persistentvolumeclaims", "pods", "statefulsets"];
+    expect(spec.template.spec.containers[0].args.filter(arg => arg.startsWith("--resources="))).toEqual(["--resources=" + resources.join(",")]);
+    const rules = renderedResource("ClusterRole", name).rules as { resources: string[]; verbs: string[] }[];
+    expect(rules.flatMap(rule => rule.resources).sort()).toEqual(resources);
+    for (const rule of rules) expect(rule.verbs).toEqual(["list", "watch"]);
+  });
+
   it("adopts all first-party monitoring objects through one pinned Helm release", () => {
     expect(chart("Chart.yaml")).toContain("name: octogee-monitoring");
     expect(chart("Chart.yaml")).toContain("name: grafana");

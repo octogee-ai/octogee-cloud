@@ -122,12 +122,38 @@ describe("GET /api/openclaw-release", () => {
     });
   });
 
-  it("answers unavailable, not a guess, while no shared gateway serves the platform build", async () => {
+  it("uses the serving pool after the environment advances beyond bootstrap", async () => {
+    const { app } = appWith(storeWith({
+      platformImageTag: "bbbbbbb-oc2026.11.1",
+      gateways: [
+        { gatewayId: "shared-a", gatewayClass: "shared", liveRelease: 1, releases: { 1: { imageTag: "aaaaaaa-oc2026.12.10", createdAt: NOV_25 } } },
+        { gatewayId: "shared-b", gatewayClass: "shared", liveRelease: 3, releases: { 3: { imageTag: "aaaaaaa-oc2026.12.10", createdAt: NOV_20 } } },
+        { gatewayId: "old", gatewayClass: "shared", desiredStatus: "retired", liveRelease: 2, releases: { 2: { imageTag: "bbbbbbb-oc2026.11.1", createdAt: NOV_12 } } },
+      ],
+    }));
+    const response = await dispatch(app, { method: "GET", path: "/api/openclaw-release" });
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual({ schemaVersion: 1, openclaw: { version: "2026.12.10", updatedAt: new Date(NOV_20).toISOString() } });
+  });
+
+  it("withholds the stamp when a running gateway references a missing release", async () => {
+    const { app, log } = appWith(storeWith({
+      gateways: [
+        { gatewayId: "a", gatewayClass: "shared", liveRelease: 1, releases: { 1: { imageTag: "aaaaaaa-oc2026.12.10", createdAt: NOV_20 } } },
+        { gatewayId: "b", gatewayClass: "shared", liveRelease: 2, releases: {} },
+      ],
+    }));
+    expect((await dispatch(app, { method: "GET", path: "/api/openclaw-release" })).status).toBe(503);
+    expect(log).toHaveBeenCalledWith("OpenClaw release stamp unavailable", { reason: "missing-live-release" });
+  });
+
+  it("does not guess between two different serving builds during rollout", async () => {
     const current = `a0ce842-oc2026.11.10@${DIGEST}`;
     const { app, log } = appWith(storeWith({
       platformImageTag: current,
       gateways: [
         { gatewayId: "shared-old", gatewayClass: "shared", liveRelease: 2, releases: { 2: { imageTag: `9999999-oc2026.11.1@${DIGEST}`, createdAt: NOV_12 } } },
+        { gatewayId: "other", gatewayClass: "shared", liveRelease: 1, releases: { 1: { imageTag: "bbbbbbb-oc2026.11.2", createdAt: NOV_20 } } },
         { gatewayId: "shared-paused", gatewayClass: "shared", desiredStatus: "paused", liveRelease: 1, releases: { 1: { imageTag: current, createdAt: NOV_12 } } },
       ],
     }));

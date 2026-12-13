@@ -43,17 +43,21 @@ type PlatformStamp =
   | { kind: "unavailable"; reason: string };
 
 async function platformStamp(store: OpenClawReleaseStore): Promise<PlatformStamp> {
-  const platformRelease = await store.controllerState.platformRelease.get();
-  if (!platformRelease) return { kind: "unavailable", reason: "no-platform-release" };
-  const version = openClawVersionFromImageTag(platformRelease.imageTag);
-  if (!version) return { kind: "unavailable", reason: "platform-release-has-no-openclaw-version" };
   const shared = await store.gateways.roots.list({ gatewayClass: "shared" });
-  const rolledOutAt = await Promise.all(shared.map(async (root) => {
-    if (root.desiredStatus !== "running" || typeof root.liveRelease !== "number") return null;
-    const release = await store.gateways.releases.get(root.gatewayId, root.liveRelease);
-    return release?.payload.imageTag === platformRelease.imageTag ? release.createdAt : null;
+  const releases = await Promise.all(shared.map(async root => {
+    if (root.desiredStatus !== "running" || typeof root.liveRelease !== "number") return undefined;
+    return store.gateways.releases.get(root.gatewayId, root.liveRelease);
   }));
-  const servingSince = rolledOutAt.filter((at): at is number => at !== null);
+  if (releases.includes(null)) return { kind: "unavailable", reason: "missing-live-release" };
+  const live = releases.filter(release => release != null);
+  const tags = new Set(live.map(release => release.payload.imageTag));
+  // The controller bootstrap can outlive multiple environment rollouts. Only use it
+  // to identify a serving build when the pool is mixed.
+  const imageTag = tags.size === 1 ? live[0]?.payload.imageTag : (await store.controllerState.platformRelease.get())?.imageTag;
+  if (!imageTag) return { kind: "unavailable", reason: "no-platform-release" };
+  const version = openClawVersionFromImageTag(imageTag);
+  if (!version) return { kind: "unavailable", reason: "platform-release-has-no-openclaw-version" };
+  const servingSince = live.filter(release => release.payload.imageTag === imageTag).map(release => release.createdAt);
   if (servingSince.length === 0) {
     return { kind: "unavailable", reason: "no-shared-gateway-serving-platform-release" };
   }

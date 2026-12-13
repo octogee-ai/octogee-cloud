@@ -1,4 +1,5 @@
-import type { PlatformUserRecord, OperationRecord, PlatformStateStore, Stored, UntypedRecord } from "@octogee/core/platform-state";
+import { gatewayRetiredInStore } from "@octogee/core/gateway-retirement-claim";
+import type { GatewayAssignment, PlatformStateTransaction, PlatformUserRecord, OperationRecord, PlatformStateStore, Stored, UntypedRecord } from "@octogee/core/platform-state";
 import type { Operation, SchedulerHandoffState } from "@octogee/shared/types/glm";
 import type { SchedulerMigrationRequestBody } from "@octogee/shared/types/fleet-controller";
 import { userActivationSourceRecoveryPending } from "./legacy-migration-recovery.js";
@@ -130,12 +131,10 @@ async function releaseHandoff(deps: SchedulerHandoffReleaseDeps, operation: List
   return true;
 }
 
-async function acknowledgeRestoredSharedSource(deps: SchedulerHandoffReleaseDeps, listed: ListedOperation): Promise<boolean> {
-  const handoff = listed.schedulerHandoff;
-  const checkpoint = handoff?.forwardRecovery;
-  const completedAt = listed.completedAt;
-  if (!isHandoff(handoff) || !checkpoint || typeof completedAt !== "number") return false;
-  const recoverableSharedMove = [
+function isLegacySharedTransfer(listed: OperationRecord, handoff: SchedulerHandoffState): boolean {
+  const checkpoint = handoff.forwardRecovery;
+  if (!checkpoint) return false;
+  return [
     handoff.scheduleTransfer === true, handoff.stageAfterCutover === undefined, handoff.sourceRecovery === undefined,
     checkpoint.schemaVersion === 1, checkpoint.phase === "source-flushed", checkpoint.sourceReconcile === undefined,
     checkpoint.offlineSourceRecovery === undefined, checkpoint.sharedTargetImportHold === undefined, checkpoint.targetReleased === undefined,
@@ -145,7 +144,14 @@ async function acknowledgeRestoredSharedSource(deps: SchedulerHandoffReleaseDeps
     listed.input.uid === handoff.uid, listed.input.fromGatewayId === handoff.fromGatewayId,
     listed.input.toGatewayId === handoff.toGatewayId, handoff.fromGatewayId !== handoff.toGatewayId,
   ].every(Boolean);
-  if (!recoverableSharedMove) return false;
+}
+
+async function acknowledgeRestoredSharedSource(deps: SchedulerHandoffReleaseDeps, listed: ListedOperation): Promise<boolean> {
+  const handoff = listed.schedulerHandoff;
+  const checkpoint = handoff?.forwardRecovery;
+  const completedAt = listed.completedAt;
+  if (!isHandoff(handoff) || !checkpoint || typeof completedAt !== "number") return false;
+  if (!isLegacySharedTransfer(listed, handoff)) return false;
 
   const { uid, slug, fromGatewayId, toGatewayId } = handoff;
   const migrationId = deps.migrationIdForOperation(listed.id);
@@ -179,10 +185,49 @@ async function acknowledgeRestoredSharedSource(deps: SchedulerHandoffReleaseDeps
   });
 }
 
+async function supersededSharedHandoff(
+  tx: PlatformStateTransaction, op: OperationRecord, handoff: SchedulerHandoffState,
+  owner: PlatformUserRecord | null, assignments: readonly GatewayAssignment[],
+): Promise<boolean> {
+  const { uid, slug, fromGatewayId, toGatewayId } = handoff;
+  const [current] = assignments;
+  if (!current?.updatedByOperationId || assignments.length !== 1 || !owner || !isLegacySharedTransfer(op, handoff)) return false;
+  if (![
+    op.input.userSlug === slug, fromGatewayId.startsWith("shared-"), toGatewayId.startsWith("shared-"),
+    owner.slug === slug, owner.gateway?.gatewayId === current.gatewayId, current.slug === slug, current.uid === uid,
+    owner.fences.migration === undefined, owner.fences.restoreFence === undefined, owner.fences.sourceTransferFence === undefined,
+    current.state === "serving", current.sharedSurgeForwardRecovery === undefined,
+    current.gatewayId !== fromGatewayId, current.gatewayId !== toGatewayId,
+  ].every(Boolean)) return false;
+  const [sourceGone, targetGone, root, later] = await Promise.all([
+    gatewayRetiredInStore(tx, fromGatewayId), gatewayRetiredInStore(tx, toGatewayId),
+    tx.gateways.roots.get(current.gatewayId), tx.journal.operations.get(current.updatedByOperationId),
+  ]);
+  if (!sourceGone || !targetGone || root?.gatewayClass !== "shared" || root.desiredStatus !== "running") return false;
+  return confirmsLaterCutover(later, current, op.completedAt);
+}
+
+function confirmsLaterCutover(later: OperationRecord | null, current: GatewayAssignment, failedAt: OperationRecord["completedAt"]): boolean {
+  if (!later || !failedAt || !later.cutoverCommittedAt || !later.completedAt) return false;
+  const { uid, slug } = current;
+  // A successful move can retain the original handoff flag. The committed
+  // cutover and completed scheduler steps establish the new writer.
+  // Epochs belong to a placement chain. Compare the current assignment to its own cutover.
+  return [
+    later.kind === "migrate-user", later.status === "succeeded", later.rolledBack !== true,
+    later.input.uid === uid, later.input.userSlug === slug, later.input.toGatewayId === current.gatewayId,
+    typeof later.input.expectedSourceEpoch === "number" && later.input.expectedSourceEpoch + 1 === current.epoch,
+    later.createdAt > failedAt, later.cutoverCommittedAt >= later.createdAt, later.completedAt >= later.cutoverCommittedAt,
+    current.updatedAt >= later.createdAt, later.schedulerHandoffLost === undefined,
+    ...["activate-scheduler", "restore-durable-schedule-declarations"].map(name =>
+      later.steps?.some(step => step.name === name && step.status === "done")),
+  ].every(Boolean);
+}
+
 async function closeOrphanedForwardRecovery(deps: SchedulerHandoffReleaseDeps, listed: ListedOperation): Promise<boolean> {
   const closed = await closeWhenUserLeftBothGateways(deps, listed);
   deps.log(closed
-    ? `[scheduler-handoff-release] closed stuck forward recovery ${listed.id}: source ${listed.schedulerHandoff?.fromGatewayId} is retired and the user holds no gateway`
+    ? `[scheduler-handoff-release] closed stuck forward recovery ${listed.id}: the original source is retired and the handoff no longer owns the user`
     : `[scheduler-handoff-release] ${listed.id} requires forward recovery; source stays fenced`);
   return closed;
 }
@@ -194,7 +239,9 @@ async function closeWhenUserLeftBothGateways(deps: SchedulerHandoffReleaseDeps, 
     const op = await tx.journal.operations.get(listed.id);
     if (!op || op.revision !== listed.revision || op.status !== "failed" || op.schedulerHandoffReleased !== false) return false;
     const [owner, assignments] = await Promise.all([tx.users.records.get(handoff.uid), tx.gateways.assignments.listForUid(handoff.uid)]);
-    if (owner?.gateway?.gatewayId !== undefined || assignments.length > 0) return false;
+    if (owner?.gateway?.gatewayId !== undefined || assignments.length > 0) {
+      if (!await supersededSharedHandoff(tx, op, handoff, owner, assignments)) return false;
+    }
     await tx.journal.operations.patch(op.id, { schedulerHandoffReleased: true, schedulerHandoffReleasedAt: deps.now() },
       { revision: listed.revision });
     return true;
