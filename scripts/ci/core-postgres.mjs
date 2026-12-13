@@ -140,6 +140,8 @@ export function runCorePostgresChecks() {
     catch (error) { failures.push(`PostgreSQL integration failed: ${error.message}`); }
     try { runStatePinRollCheck({ bin, connection, data, directory, socket, checkout, env, run, server }); }
     catch (error) { failures.push(`PostgreSQL state pin-roll failed: ${error.message}`); }
+    try { run("go", ["test", "-race", "-timeout", "120s", "-count=1", "./..."], { cwd: join(root, "core/go"), env }); }
+    catch (error) { failures.push(`Go core PostgreSQL integration failed: ${error.message}`); }
     if (failures.length) throw new Error(failures.join("\n"));
   } finally {
     try {
