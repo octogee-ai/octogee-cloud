@@ -81,13 +81,16 @@ type VmCreateOpts struct {
 }
 
 type BootImageConfig struct {
-	ID          string `json:"id"`
-	Status      string `json:"status"`
-	Project     string `json:"project,omitempty"`
-	Family      string `json:"family,omitempty"`
-	Image       string `json:"image,omitempty"`
-	SelfLink    string `json:"selfLink,omitempty"`
-	Description string `json:"description,omitempty"`
+	HomeAdmission bool
+	RestoreGate   bool
+	Deprecated    bool
+	ID            string `json:"id"`
+	Status        string `json:"status"`
+	Project       string `json:"project,omitempty"`
+	Family        string `json:"family,omitempty"`
+	Image         string `json:"image,omitempty"`
+	SelfLink      string `json:"selfLink,omitempty"`
+	Description   string `json:"description,omitempty"`
 }
 
 type VmClient interface {
@@ -544,56 +547,28 @@ func (c *GCEVmClient) PlaceAcrossZones(ctx context.Context, zones []string, opts
 }
 
 func (c *GCEVmClient) ReadImage(ctx context.Context, project, name string) (*BootImageConfig, error) {
-	if project == "" {
-		project = c.HTTP.ProjectID
-	}
-	var raw struct {
-		Name        string `json:"name"`
-		ID          string `json:"id"`
-		Status      string `json:"status"`
-		SelfLink    string `json:"selfLink"`
-		Description string `json:"description"`
-	}
-	err := c.HTTP.doJSON(ctx, false, http.MethodGet, fmt.Sprintf("projects/%s/global/images/%s", url.PathEscape(project), url.PathEscape(name)), nil, &raw)
-	if err != nil {
-		if IsNotFoundError(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	return &BootImageConfig{
-		Project: project, ID: raw.ID, Status: raw.Status,
-		Image:       raw.Name,
-		SelfLink:    raw.SelfLink,
-		Description: raw.Description,
-	}, nil
+	return c.readImage(ctx, project, url.PathEscape(name), "")
 }
-
 func (c *GCEVmClient) ReadFamilyImage(ctx context.Context, project, family string) (*BootImageConfig, error) {
+	return c.readImage(ctx, project, "family/"+url.PathEscape(family), family)
+}
+func (c *GCEVmClient) readImage(ctx context.Context, project, selector, family string) (*BootImageConfig, error) {
 	if project == "" {
 		project = c.HTTP.ProjectID
 	}
 	var raw struct {
-		Name        string `json:"name"`
-		ID          string `json:"id"`
-		Status      string `json:"status"`
-		SelfLink    string `json:"selfLink"`
-		Description string `json:"description"`
+		Name, ID, Status, SelfLink, Description string
+		Labels                                  map[string]string
+		Deprecated                              struct{ State string }
 	}
-	err := c.HTTP.doJSON(ctx, false, http.MethodGet, fmt.Sprintf("projects/%s/global/images/family/%s", url.PathEscape(project), url.PathEscape(family)), nil, &raw)
+	err := c.HTTP.doJSON(ctx, false, http.MethodGet, fmt.Sprintf("projects/%s/global/images/%s", url.PathEscape(project), selector), nil, &raw)
+	if IsNotFoundError(err) {
+		return nil, nil
+	}
 	if err != nil {
-		if IsNotFoundError(err) {
-			return nil, nil
-		}
 		return nil, err
 	}
-	return &BootImageConfig{
-		Project: project, ID: raw.ID, Status: raw.Status,
-		Family:      family,
-		Image:       raw.Name,
-		SelfLink:    raw.SelfLink,
-		Description: raw.Description,
-	}, nil
+	return &BootImageConfig{Project: project, Family: family, Image: raw.Name, ID: raw.ID, Status: raw.Status, SelfLink: raw.SelfLink, Description: raw.Description, HomeAdmission: raw.Labels["home-admission"] == "retained-v1", RestoreGate: raw.Labels["home-restore"] == "gated-v1", Deprecated: raw.Deprecated.State != "" && raw.Deprecated.State != "ACTIVE"}, nil
 }
 
 func (c *GCEVmClient) LastPreemptedAt(ctx context.Context, zone, name string) (*int64, error) {

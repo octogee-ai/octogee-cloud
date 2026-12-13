@@ -6,9 +6,34 @@ import (
 	"fmt"
 	"net/http"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
 )
+
+var diskSegment = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
+
+func (c *GCEVmClient) VerifyDetachedOwnerHome(ctx context.Context, home map[string]any, uid string) error {
+	name, _ := home["name"].(string)
+	zone, _ := home["zone"].(string)
+	source := fmt.Sprintf("projects/%s/zones/%s/disks/%s", c.HTTP.ProjectID, zone, name)
+	if uid == "" || !diskSegment.MatchString(name) || !diskSegment.MatchString(zone) || home["projectId"] != c.HTTP.ProjectID || home["source"] != source {
+		return errors.New("retained home project, zone or disk mismatch")
+	}
+	var disk struct {
+		ID, Name, SizeGb, Type string
+		Labels                 map[string]string
+		Users                  []string
+	}
+	if err := c.HTTP.doJSON(ctx, false, http.MethodGet, source, nil, &disk); err != nil {
+		return err
+	}
+	id, err := strconv.ParseUint(disk.ID, 10, 64)
+	if err != nil || id == 0 || disk.ID != home["id"] || disk.Name != name || disk.Labels["octogee-owner-uid"] != strings.ToLower(uid) || disk.Labels["octogee-storage"] != "customer-home" || len(disk.Users) != 0 {
+		return errors.New("retained home ownership or detachment unverified")
+	}
+	return nil
+}
 
 type GuestDisks struct {
 	Home        map[string]any
@@ -32,7 +57,8 @@ func (c *GCEVmClient) VerifiedGuestDisks(ctx context.Context, expected VmDescrip
 		var boot, home string
 		for _, d := range vm.Disks {
 			name := path.Base(d.Source)
-			if name == "." || name == ".." || name == "/" || !(d.Source == base+name || strings.HasSuffix(d.Source, "/"+base+name)) {
+			source := strings.TrimPrefix(strings.TrimPrefix(d.Source, "https://www.googleapis.com/compute/v1/"), "https://compute.googleapis.com/compute/v1/")
+			if !diskSegment.MatchString(name) || source != base+name {
 				return "", "", errors.New("unexpected disk source")
 			}
 			if d.Boot {

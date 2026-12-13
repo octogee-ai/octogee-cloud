@@ -61,13 +61,17 @@ func freshTarget(ctx context.Context, tx *platformstate.Store, root platformstat
 		return nil, refuse
 	}
 	h, f := user.Home, user.Fences
+	retained := h.HomeDisk != nil
+	if retained && (h.HomeMigration == nil || h.HomeDisk["id"] == nil || h.HomeDisk["source"] == nil) {
+		return nil, refuse
+	}
 	if h.HomeMigration != nil {
 		prepared, _ := h.HomeMigration["preparedFor"].(map[string]any)
-		if h.HomeMigration["phase"] != "complete" || h.HomeMigration["target"] != nil || h.HomeMigration["source"] != nil || prepared["leaseId"] != a.LeaseID || number(prepared["generation"]) != int64(a.Generation) || prepared["sizingKey"] != value(root.SizingProfile) {
+		if h.HomeMigration["phase"] != "complete" || !retained && (h.HomeMigration["target"] != nil || h.HomeMigration["source"] != nil) || prepared["leaseId"] != a.LeaseID || number(prepared["generation"]) != int64(a.Generation) || prepared["sizingKey"] != value(root.SizingProfile) {
 			return nil, refuse
 		}
 	}
-	if h.Computer != nil || h.HomeArchive != nil || h.HomeStorage != nil || h.HomeDisk != nil || h.HomeCheckpoint != nil || len(h.HomeErasure) > 0 || h.ProjectStorageNativeBoot != nil && *h.ProjectStorageNativeBoot || f.ComputerRecovery != nil || f.RestoreFence != nil || f.SourceTransferFence != nil || f.Migration != nil || f.RuntimeReset != nil {
+	if h.Computer != nil || h.HomeArchive != nil || h.HomeCheckpoint != nil || len(h.HomeErasure) > 0 || !retained && h.ProjectStorageNativeBoot != nil && *h.ProjectStorageNativeBoot || f.ComputerRecovery != nil || f.RestoreFence != nil || f.SourceTransferFence != nil || f.Migration != nil || f.RuntimeReset != nil {
 		return nil, refuse
 	}
 	prior, revision, err := tx.Gateways.GetVMRuntime(ctx, id)
@@ -126,7 +130,7 @@ func (d *deploymentReconciler) firstImage(ctx context.Context, spec map[string]a
 		if err != nil {
 			return nil, err
 		}
-		if image != nil && image.ID == pin["id"] && image.Image == pin["name"] && image.Status == "READY" {
+		if image != nil && image.ID == pin["id"] && image.Image == pin["name"] && image.Status == "READY" && !image.Deprecated {
 			return image, nil
 		}
 	}
@@ -140,7 +144,82 @@ func (d *deploymentReconciler) firstImage(ctx context.Context, spec map[string]a
 	return image, nil
 }
 
-func (d *deploymentReconciler) createFirstVM(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, opts helm.UpsertInstanceOpts, bridge string, check func() error) (*compute.VmDescription, compute.GuestDisks, error) {
+type retainedHomeVerifier interface {
+	VerifyDetachedOwnerHome(context.Context, map[string]any, string) error
+}
+
+func (d *deploymentReconciler) bootForHome(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, u *platformstate.PlatformUserRecord, opts helm.UpsertInstanceOpts) (*compute.BootImageConfig, error) {
+	disk := u.Home.HomeDisk
+	if disk == nil {
+		return d.firstImage(ctx, rt.VMSpec, opts)
+	}
+	project := valueOr(textField(rt.VMSpec, "imageProject"), d.env["GATEWAY_COMPUTE_PROJECT_ID"])
+	pin, _ := disk["bootImage"].(map[string]any)
+	if disk["bootImage"] == nil {
+		verifier, ok := d.vm.(retainedHomeVerifier)
+		if !ok {
+			return nil, errors.New("retained disk confirmation unavailable")
+		}
+		if err := verifier.VerifyDetachedOwnerHome(ctx, disk, u.UID); err != nil {
+			return nil, err
+		}
+		candidate, err := d.vm.ReadFamilyImage(ctx, project, textField(rt.VMSpec, "imageFamily"))
+		if err != nil {
+			return nil, err
+		}
+		if candidate == nil || candidate.Status != "READY" || candidate.Deprecated || !candidate.HomeAdmission || !numericID.MatchString(candidate.ID) || !imageName.MatchString(candidate.Image) {
+			return nil, errors.New("image family cannot admit retained storage")
+		}
+		pin = map[string]any{"project": project, "name": candidate.Image, "id": candidate.ID, "homeId": disk["id"], "previous": nil, "operationId": nil, "sourceComputer": nil, "homeAdmission": true}
+		updated := maps.Clone(disk)
+		updated["bootImage"] = pin
+		err = d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "retained-boot-image.select"}, func(tx *platformstate.Store) error {
+			current, err := tx.Gateways.GetRoot(ctx, root.GatewayID)
+			if err != nil {
+				return err
+			}
+			status, err := tx.FleetRegistry.Get(ctx, root.GatewayID)
+			if err != nil {
+				return err
+			}
+			if current == nil || current.Revision != root.Revision || status == nil || !reflect.DeepEqual(status.VMSpec, rt.VMSpec) {
+				return errors.New("retained VM allocation changed during selection")
+			}
+			owner, err := freshTarget(ctx, tx, *current, status)
+			if err != nil {
+				return err
+			}
+			if owner.Revision != u.Revision || !reflect.DeepEqual(owner.Home.HomeDisk, disk) {
+				return errors.New("retained disk anchor changed")
+			}
+			return tx.Users.Patch(ctx, u.UID, map[string]any{"home": map[string]any{"homeDisk": updated}}, &platformstate.UserFence{Revision: u.Revision})
+		})
+		if err != nil {
+			return nil, err
+		}
+		refreshed, err := d.store.Users.Get(ctx, u.UID)
+		if err != nil {
+			return nil, err
+		}
+		if refreshed == nil || !reflect.DeepEqual(refreshed.Home.HomeDisk, updated) {
+			return nil, errors.New("retained boot selection changed")
+		}
+		*u = *refreshed
+	}
+	if !imageName.MatchString(textField(pin, "project")) || !imageName.MatchString(textField(pin, "name")) || !numericID.MatchString(textField(pin, "id")) || pin["homeId"] != disk["id"] {
+		return nil, errors.New("invalid retained image anchor")
+	}
+	image, err := d.vm.ReadImage(ctx, textField(pin, "project"), textField(pin, "name"))
+	if err != nil {
+		return nil, err
+	}
+	if image == nil || !image.HomeAdmission || image.Image != pin["name"] || image.ID != pin["id"] || image.Status != "READY" {
+		return nil, errors.New("pinned boot image changed or cannot admit retained storage")
+	}
+	return image, nil
+}
+
+func (d *deploymentReconciler) createFirstVM(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, opts helm.UpsertInstanceOpts, bridge string, user *platformstate.PlatformUserRecord, image *compute.BootImageConfig, check func() error) (*compute.VmDescription, compute.GuestDisks, error) {
 	var empty compute.GuestDisks
 	verifier, ok := d.vm.(diskVerifier)
 	if !ok {
@@ -177,9 +256,13 @@ func (d *deploymentReconciler) createFirstVM(ctx context.Context, root platforms
 	labels["octogee-gateway-id"] = strings.ToLower(id)
 	account := textField(spec, "serviceAccountEmail")
 	var vm *compute.VmDescription
-	image, err := d.firstImage(ctx, spec, opts)
-	if err != nil {
-		return nil, empty, err
+	home := user.Home.HomeDisk
+	if home != nil {
+		zone := textField(home, "zone")
+		if !slices.Contains(zones, zone) {
+			return nil, empty, errors.New("retained disk outside configured zones")
+		}
+		zones = []string{zone}
 	}
 	bootID := image.ID
 
@@ -191,6 +274,17 @@ func (d *deploymentReconciler) createFirstVM(ctx context.Context, root platforms
 		}
 	} else {
 		request := compute.VmCreateOpts{Name: name, MachineType: textField(spec, "machineType"), ProvisioningModel: compute.ProvisioningModel(textField(spec, "provisioningModel")), BootImage: "projects/" + image.Project + "/global/images/" + image.Image, BootDiskType: textField(spec, "bootDiskType"), BootDiskSizeGiB: int(number(spec["diskSizeGb"])), HomeDiskSizeGiB: int(number(spec["homeDiskSizeGb"])), Subnetwork: textField(spec, "subnetwork"), ServiceAccount: account, Tags: []string{"octogee-computer"}, Labels: labels, Metadata: metadata}
+		if home != nil {
+			verifier, ok := d.vm.(retainedHomeVerifier)
+			if !ok {
+				return nil, empty, errors.New("retained disk confirmation unavailable")
+			}
+			if err := verifier.VerifyDetachedOwnerHome(ctx, home, uid); err != nil {
+				return nil, empty, err
+			}
+			request.HomeDiskSource = textField(home, "source")
+			request.HomeDiskSizeGiB = 0
+		}
 		if err := check(); err != nil {
 			return nil, empty, err
 		}
@@ -213,7 +307,10 @@ func (d *deploymentReconciler) createFirstVM(ctx context.Context, root platforms
 	if err != nil {
 		return nil, empty, err
 	}
-	if disks.BootImageID != bootID || disks.Home["name"] != name+"-home" || number(disks.Home["sizeGb"]) < number(spec["homeDiskSizeGb"]) {
+	if home != nil && (disks.Home["id"] != home["id"] || disks.Home["source"] != home["source"]) {
+		return nil, empty, errors.New("retained disk attachment changed")
+	}
+	if disks.BootImageID != bootID || home == nil && disks.Home["name"] != name+"-home" || number(disks.Home["sizeGb"]) < number(spec["homeDiskSizeGb"]) {
 		return nil, empty, errors.New("guest disk identity changed during placement")
 	}
 	return vm, disks, nil
@@ -232,6 +329,10 @@ func (d *deploymentReconciler) firstBoot(ctx context.Context, root platformstate
 		return err
 	}
 	opts, _, err := d.releaseOptions(root, rel)
+	if err != nil {
+		return err
+	}
+	image, err := d.bootForHome(ctx, root, rt, user, opts)
 	if err != nil {
 		return err
 	}
@@ -287,7 +388,10 @@ func (d *deploymentReconciler) firstBoot(ctx context.Context, root platformstate
 				return errors.New("VM start time unavailable")
 			}
 			state := map[string]any{"instanceName": vm.Name, "zone": vm.Zone, "instanceId": vm.ID, "internalIp": vm.InternalIP, "status": vm.Status, "startedAt": started.UnixMilli(), "provisioningModel": vm.ProvisioningModel, "updatedAt": d.now().UnixMilli(), "stopReason": nil}
-			home := map[string]any{"homeDisk": disks.Home}
+			anchored := map[string]any{}
+			maps.Copy(anchored, owner.Home.HomeDisk)
+			maps.Copy(anchored, disks.Home)
+			home := map[string]any{"homeDisk": anchored}
 			volumes, _ := bundle["volumes"].([]any)
 			for _, item := range volumes {
 				v, _ := item.(map[string]any)
@@ -304,7 +408,7 @@ func (d *deploymentReconciler) firstBoot(ctx context.Context, root platformstate
 			return tx.FleetRegistry.Patch(ctx, id, map[string]any{"vmInstance": deploymentInstance(opts, root), "vm": state}, &platformstate.FleetRegistryFence{Revision: status.Revision, HasVMInstID: true})
 		})
 	}
-	vm, disks, err = d.createFirstVM(ctx, root, rt, opts, bridge, publish)
+	vm, disks, err = d.createFirstVM(ctx, root, rt, opts, bridge, user, image, publish)
 	if err != nil {
 		return err
 	}

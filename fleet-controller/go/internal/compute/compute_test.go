@@ -301,3 +301,27 @@ func TestGuestEvidence(t *testing.T) {
 		})
 	}
 }
+
+func TestDetachedOwnerHome(t *testing.T) {
+	home := map[string]any{"projectId": "fleet", "zone": "z", "name": "home", "source": "projects/fleet/zones/z/disks/home", "id": "15"}
+	for _, tc := range []struct {
+		name, id, owner string
+		attached, ok    bool
+	}{{"detached", "15", "alice", false, true}, {"wrong-owner", "15", "other", false, false}, {"attached", "15", "alice", true, false}, {"recreated", "16", "alice", false, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := NewGCEVmClient(NewComputeHTTPClient("fleet", StaticTokenProvider{Token: "fixture"}, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if !strings.HasSuffix(req.URL.Path, "/projects/fleet/zones/z/disks/home") || req.Method != "GET" {
+					t.Fatal("unexpected disk action")
+				}
+				disk := map[string]any{"name": "home", "id": tc.id, "labels": map[string]string{"octogee-owner-uid": tc.owner, "octogee-storage": "customer-home"}}
+				if tc.attached {
+					disk["users"] = []string{"current"}
+				}
+				return jsonResp(200, disk), nil
+			})))
+			if err := client.VerifyDetachedOwnerHome(t.Context(), home, "Alice"); (err == nil) != tc.ok {
+				t.Fatal("unexpected home admission", err)
+			}
+		})
+	}
+}
