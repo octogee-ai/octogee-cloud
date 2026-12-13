@@ -1,31 +1,11 @@
-ARG NODE_BASE_IMAGE=octogee-node-base
-FROM ${NODE_BASE_IMAGE} AS platform-npm
-
-FROM node:26.13.0-slim@sha256:5adad64f9a1fca2d51972caa65983634c8a774eb300d72b20f7f2a0f60368072 AS builder
-RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/pnpm /usr/local/bin/pnpm /usr/local/bin/pnpx
-COPY --from=platform-npm /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
-COPY --from=platform-npm /usr/local/lib/node_modules/pnpm /usr/local/lib/node_modules/pnpm
-RUN ln -sfn ../lib/node_modules/pnpm/pnpm /usr/local/bin/pnpm \
-    && ln -sfn ../lib/node_modules/pnpm/pnpx /usr/local/bin/pnpx
-WORKDIR /workspace
-COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
-COPY vendor/picomatch/ ./vendor/picomatch/
-COPY shared/package.json ./shared/
-COPY core/package.json ./core/
-COPY core-testing/package.json ./core-testing/
-COPY gateway-edge/package.json ./gateway-edge/
-RUN pnpm install --frozen-lockfile --ignore-scripts --filter @octogee/gateway-edge...
-
-COPY shared/tsconfig.json ./shared/
-COPY shared/types/ ./shared/types/
-COPY shared/server/ ./shared/server/
-COPY core/tsconfig.json ./core/
-COPY core/src/ ./core/src/
-COPY gateway-edge/tsconfig.json ./gateway-edge/
-COPY gateway-edge/src/ ./gateway-edge/src/
-RUN pnpm --filter @octogee/shared build \
-    && pnpm --filter @octogee/core build \
-    && pnpm --filter @octogee/gateway-edge build
+FROM golang:1.27.4-alpine@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf AS go-builder
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+WORKDIR /src
+COPY gateway-edge/go/go.mod ./gateway-edge/go/
+COPY gateway-edge/go/ ./gateway-edge/go/
+RUN cd gateway-edge/go \
+    && CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -trimpath -ldflags="-s -w" -o /out/octogee-gateway-edge ./cmd/gateway-edge
 
 FROM golang:1.27.4-alpine@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf AS gitleaks-builder
 ARG GITLEAKS_VERSION=8.30.1
@@ -34,37 +14,28 @@ RUN GODEBUG=http2client=0 CGO_ENABLED=0 go install \
       github.com/zricethezav/gitleaks/v8@v${GITLEAKS_VERSION} \
     && test "$(/go/bin/gitleaks version)" = "${GITLEAKS_VERSION}"
 
-FROM node:26.13.0-slim@sha256:5adad64f9a1fca2d51972caa65983634c8a774eb300d72b20f7f2a0f60368072
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 ARG OS_PACKAGE_REFRESH=2026-12-07
+ARG BUILD_SHA=unknown
+ENV BUILD_SHA=${BUILD_SHA}
 RUN test -n "$OS_PACKAGE_REFRESH" && apt-get update && apt-get upgrade -y \
-    && rm -rf /var/lib/apt/lists/* /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/pnpm /usr/local/bin/pnpm /usr/local/bin/pnpx
-COPY --from=platform-npm /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
-COPY --from=platform-npm /usr/local/lib/node_modules/pnpm /usr/local/lib/node_modules/pnpm
-RUN ln -sfn ../lib/node_modules/pnpm/pnpm /usr/local/bin/pnpm \
-    && ln -sfn ../lib/node_modules/pnpm/pnpx /usr/local/bin/pnpx
+    && apt-get install -y --no-install-recommends \
+      git \
+      openssh-client \
+      curl \
+      ca-certificates \
+      tini \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 1000 node \
+    && useradd -u 1000 -g 1000 -m -s /usr/sbin/nologin node
 COPY deploy/cloud-sql/octogee-pg-server-ca.pem /etc/ssl/certs/octogee-postgres-ca.pem
-WORKDIR /workspace
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    git \
-    openssh-client \
-    curl \
-    ca-certificates \
-    tini \
-    && rm -rf /var/lib/apt/lists/*
 COPY --from=gitleaks-builder /go/bin/gitleaks /usr/local/bin/gitleaks
-COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
-COPY vendor/picomatch/ ./vendor/picomatch/
-COPY shared/package.json ./shared/
-COPY core/package.json ./core/
-COPY gateway-edge/package.json ./gateway-edge/
-RUN pnpm install --frozen-lockfile --prod --ignore-scripts --filter @octogee/gateway-edge... && pnpm store prune
-COPY --from=builder /workspace/shared/dist ./shared/dist
-COPY --from=builder /workspace/core/dist ./core/dist
-COPY --from=builder /workspace/gateway-edge/dist ./gateway-edge/dist
+COPY --from=go-builder /out/octogee-gateway-edge /usr/local/bin/octogee-gateway-edge
+RUN ln -sfn /usr/local/bin/octogee-gateway-edge /usr/local/bin/node \
+    && ln -sfn /usr/local/bin/octogee-gateway-edge /usr/local/bin/docker-entrypoint.sh
 WORKDIR /workspace/gateway-edge
 COPY gateway-edge/agent-import-gitleaks.toml ./agent-import-gitleaks.toml
-USER node
+USER 1000:1000
 EXPOSE 3001
 ENV PORT=3001
-ENTRYPOINT ["/usr/bin/tini", "--", "docker-entrypoint.sh"]
-CMD ["node", "dist/gateway-edge/src/main.js"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/octogee-gateway-edge"]

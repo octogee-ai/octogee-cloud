@@ -18,8 +18,8 @@ const dockerfileOrderingTargets = [
   },
   {
     file: "gateway-edge/Dockerfile",
-    depsMarker: "RUN pnpm install --frozen-lockfile --ignore-scripts --filter @octogee/gateway-edge...",
-    sourceMarker: "COPY gateway-edge/src/ ./gateway-edge/src/",
+    depsMarker: "COPY gateway-edge/go/go.mod ./gateway-edge/go/",
+    sourceMarker: "COPY gateway-edge/go/ ./gateway-edge/go/",
   },
 ];
 

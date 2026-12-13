@@ -59,7 +59,6 @@ describe("workspace dependency repository contract", () => {
     for (const service of [
       "platform-api",
       "llm-broker",
-      "gateway-edge",
       "fleet-controller",
     ]) {
       const image = dockerfile(`${service}/Dockerfile`);
@@ -87,7 +86,6 @@ describe("workspace dependency repository contract", () => {
       "npm-cache-proxy",
       "gateway-router",
       "mattermost-callback-router",
-      "gateway-edge",
       "fleet-controller",
       "provisioning-service",
     ]) {

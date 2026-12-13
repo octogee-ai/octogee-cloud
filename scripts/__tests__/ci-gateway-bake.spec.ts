@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -117,11 +117,8 @@ describe("gateway bake plan", () => {
     mkdirSync(join(root, "product"), { recursive: true });
     const { target } = plan({ base: false, isolatedBase: false, images }, root);
     expect(target["gateway-edge"]).toMatchObject({ context: "platform", dockerfile: "gateway-edge/Dockerfile" });
-    expect(target["gateway-edge"].contexts).toEqual({ "octogee-node-base": "target:octogee-node-base" });
-    expect(target["octogee-node-base"]).toMatchObject({
-      dockerfile: "docker/octogee-node-base/Dockerfile",
-      output: ["type=cacheonly"],
-    });
+    expect(target["gateway-edge"].contexts).toBeUndefined();
+    expect(target["octogee-node-base"]).toBeUndefined();
     expect(target["octogee-gateway"].contexts).toMatchObject({ product: "product" });
     expect(target["octogee-gateway-builder"].contexts).toMatchObject({ product: "product" });
   });
@@ -152,14 +149,14 @@ describe("gateway bake plan", () => {
 
 describe("gateway image family build", () => {
   const short = sha.slice(0, 7);
-  const harness = ({ existing = [] as string[], reusable = [] as string[], bakeError = undefined as Error | undefined, edge = undefined as { dockerfile: string; context?: string } | undefined, nodeBase = "" } = {}) => {
+  const harness = ({ existing = [] as string[], reusable = [] as string[], bakeError = undefined as Error | undefined, edge = undefined as { dockerfile: string; context?: string } | undefined, nodeBase = "", root = platformOnly } = {}) => {
     const calls: string[][] = [];
     const bakes: ReturnType<typeof gatewayBakePlan>[] = [];
     let clock = 0;
     return {
       calls,
       bakes,
-      run: () => buildGatewayImages({ repository, sha, base, isolatedBase, nodeBase, toolchain, edge, root: platformOnly }, {
+      run: () => buildGatewayImages({ repository, sha, base, isolatedBase, nodeBase, toolchain, edge, root }, {
         exists: async (ref: string) => existing.includes(ref),
         script: async (file: string, args: string[]) => {
           calls.push([file, ...args]);
@@ -252,29 +249,48 @@ describe("gateway image family build", () => {
     expect(calls).not.toContainEqual(["prepare-base"]);
   });
 
-  it("forwards a pre-published or missing nodeBase to gateway-edge in buildGatewayImages", async () => {
+  it("skips octogee-node-base for the Go gateway-edge Dockerfile and forwards it only when gateway-edge consumes NODE_BASE_IMAGE", async () => {
     const nodeBase = `inputs-${"f".repeat(64)}`;
     const nodeBaseImageRef = `${repository}/octogee-node-base:${nodeBase}`;
-    const published = harness({
-      existing: [baseRef, isolatedBaseRef, nodeBaseImageRef, ...images.slice(1).map(image => `${repository}/${image}:${sha}`)],
-      nodeBase,
-    });
-    await published.run();
-    expect(published.bakes[0].target["gateway-edge"].contexts).toEqual({
-      "octogee-node-base": `docker-image://${nodeBaseImageRef}`,
-    });
-    expect(published.bakes[0].target["octogee-node-base"]).toBeUndefined();
-
-    const missing = harness({
+    const goEdge = harness({
       existing: [baseRef, isolatedBaseRef, ...images.slice(1).map(image => `${repository}/${image}:${sha}`)],
       nodeBase,
     });
-    await missing.run();
-    expect(missing.bakes[0].group.default.targets).toEqual(["octogee-node-base", "gateway-edge"]);
-    expect(missing.bakes[0].target["octogee-node-base"].tags).toEqual([nodeBaseImageRef]);
-    expect(missing.bakes[0].target["gateway-edge"].contexts).toEqual({
-      "octogee-node-base": "target:octogee-node-base",
-    });
+    await goEdge.run();
+    expect(goEdge.bakes[0].group.default.targets).toEqual(["gateway-edge"]);
+    expect(goEdge.bakes[0].target["gateway-edge"].contexts).toBeUndefined();
+    expect(goEdge.bakes[0].target["octogee-node-base"]).toBeUndefined();
+
+    const nodeRoot = mkdtempSync(join(tmpdir(), "gateway-bake-node-edge-"));
+    try {
+      mkdirSync(join(nodeRoot, "gateway-edge"), { recursive: true });
+      writeFileSync(join(nodeRoot, "gateway-edge/Dockerfile"), "ARG NODE_BASE_IMAGE=octogee-node-base\nFROM ${NODE_BASE_IMAGE} AS platform-npm\n");
+
+      const published = harness({
+        existing: [baseRef, isolatedBaseRef, nodeBaseImageRef, ...images.slice(1).map(image => `${repository}/${image}:${sha}`)],
+        nodeBase,
+        root: nodeRoot,
+      });
+      await published.run();
+      expect(published.bakes[0].target["gateway-edge"].contexts).toEqual({
+        "octogee-node-base": `docker-image://${nodeBaseImageRef}`,
+      });
+      expect(published.bakes[0].target["octogee-node-base"]).toBeUndefined();
+
+      const missing = harness({
+        existing: [baseRef, isolatedBaseRef, ...images.slice(1).map(image => `${repository}/${image}:${sha}`)],
+        nodeBase,
+        root: nodeRoot,
+      });
+      await missing.run();
+      expect(missing.bakes[0].group.default.targets).toEqual(["octogee-node-base", "gateway-edge"]);
+      expect(missing.bakes[0].target["octogee-node-base"].tags).toEqual([nodeBaseImageRef]);
+      expect(missing.bakes[0].target["gateway-edge"].contexts).toEqual({
+        "octogee-node-base": "target:octogee-node-base",
+      });
+    } finally {
+      rmSync(nodeRoot, { recursive: true, force: true });
+    }
   });
 
   it("bakes gateway-edge from the caller's image definition", async () => {

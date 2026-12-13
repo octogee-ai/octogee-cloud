@@ -1,0 +1,212 @@
+package server
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/rollroster"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/ws"
+)
+
+func TestValidateRequiredEnv(t *testing.T) {
+	if missing := ValidateRequiredEnv(func(string) string { return "" }, false); len(missing) != 0 {
+		t.Fatalf("expected none in dev, got %v", missing)
+	}
+	if missing := ValidateRequiredEnv(func(string) string { return "" }, true); len(missing) != 1 || missing[0] != "GCP_PROJECT_ID" {
+		t.Fatalf("expected GCP_PROJECT_ID missing, got %v", missing)
+	}
+	if missing := ValidateRequiredEnv(func(k string) string { return "proj-1" }, true); len(missing) != 0 {
+		t.Fatalf("expected none when set, got %v", missing)
+	}
+}
+
+func TestServerHealthMetricsAndRollRosterGate(t *testing.T) {
+	var subMu sync.Mutex
+	var pushDocs func([]rollroster.RosterEntry)
+	sub := func(onDocs func([]rollroster.RosterEntry), onError func(error)) func() {
+		subMu.Lock()
+		pushDocs = onDocs
+		subMu.Unlock()
+		return func() {}
+	}
+	store := rollroster.NewStore(rollroster.StoreOptions{Subscribe: sub})
+	envMap := map[string]string{
+		"GATEWAY_ID":          "gw-1",
+		"GATEWAY_REVISION_ID": "gw-1-rev-2",
+		"PUBLIC_APP_ORIGINS":  "https://app.example.com",
+	}
+	srv, err := New(Config{
+		Getenv:                func(k string) string { return envMap[k] },
+		RosterStore:           store,
+		DisableBackgroundBoot: true,
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	defer srv.Close()
+
+	recH := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recH, httptest.NewRequest(http.MethodGet, "/health", nil))
+	if recH.Code != http.StatusOK || !strings.Contains(recH.Body.String(), `"gateway-edge"`) {
+		t.Fatalf("GET /health failed: %d %s", recH.Code, recH.Body.String())
+	}
+	if recH.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("expected security headers")
+	}
+
+	recHZ := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recHZ, httptest.NewRequest(http.MethodGet, "/api/g/gw-1/healthz", nil))
+	if recHZ.Code != http.StatusOK || !strings.Contains(recHZ.Body.String(), `"ok"`) {
+		t.Fatalf("GET /healthz via chatproxy failed: %d %s", recHZ.Code, recHZ.Body.String())
+	}
+
+	recGate := httptest.NewRecorder()
+	reqGate := httptest.NewRequest(http.MethodGet, "/api/g/gw-1/computer/egress", nil)
+	srv.Handler().ServeHTTP(recGate, reqGate)
+	if recGate.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 while roster unloaded, got %d", recGate.Code)
+	}
+
+	subMu.Lock()
+	fn := pushDocs
+	subMu.Unlock()
+	if fn != nil {
+		fn([]rollroster.RosterEntry{{UID: "uid-1", State: rollroster.StateServing, Epoch: 1}})
+	}
+
+	recM := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recM, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if recM.Code != http.StatusOK || !strings.Contains(recM.Body.String(), "http_requests_total") {
+		t.Fatalf("GET /metrics failed: %d %s", recM.Code, recM.Body.String())
+	}
+}
+
+type stubIDProvider struct{}
+
+func (stubIDProvider) VerifyBearer(_ context.Context, token string) (auth.VerifiedUser, error) {
+	if token == "good-tok" {
+		return auth.VerifiedUser{UID: "uid-1"}, nil
+	}
+	return auth.VerifiedUser{}, auth.ErrUserCredentialRejected
+}
+
+func (stubIDProvider) LoadUser(_ context.Context, uid string) (map[string]any, error) {
+	return map[string]any{"uid": uid}, nil
+}
+
+func TestServerWSAndMountedVMRoutesOverPipe(t *testing.T) {
+	envMap := map[string]string{
+		"GATEWAY_ID":           "gw-vm-1",
+		"GATEWAY_CLASS":        "isolated",
+		"GATEWAY_RUNTIME_KIND": "gce-vm",
+		"INTERNAL_SERVICE_KEY": "internal-secret-value-1234",
+		"PUBLIC_APP_ORIGINS":   "https://app.example.com",
+	}
+	srv, err := New(Config{
+		Getenv:                func(k string) string { return envMap[k] },
+		IdentityProvider:      stubIDProvider{},
+		DisableBackgroundBoot: true,
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	defer srv.Close()
+
+	srv.WSRouter().Add(ws.Route{
+		Match: func(p string) bool { return p == "/test/echo" },
+		OnUpgrade: func(c *ws.Conn, _ *http.Request, _ string) {
+			defer c.Terminate()
+			op, msg, err := c.ReadMessage()
+			if err == nil {
+				_ = c.WriteMessage(op, msg)
+			}
+		},
+	})
+
+	ln := ws.NewPipeListener()
+	defer ln.Close()
+	httpSrv := &http.Server{Handler: srv.Handler()}
+	go httpSrv.Serve(ln)
+	defer httpSrv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	c, _, err := ws.Dial(ctx, "ws://pipe.local/api/g/gw-vm-1/test/echo", ws.DialOptions{DialContext: ln.DialContext})
+	if err != nil {
+		t.Fatalf("ws dial prefixed route: %v", err)
+	}
+	defer c.Terminate()
+	_ = c.WriteText("ping")
+	_, got, err := c.ReadMessage()
+	if err != nil || string(got) != "ping" {
+		t.Fatalf("unexpected ws echo: %q err=%v", string(got), err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/internal/computer/style", strings.NewReader(`{"style":"omarchy"}`))
+	req.Header.Set(auth.GatewayInternalKeyHeader, "wrong")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for internal computer auth failure, got %d", rec.Code)
+	}
+}
+
+func TestServerMountsWave2RoutesAndVoiceEndpoints(t *testing.T) {
+	envMap := map[string]string{
+		"GATEWAY_ID":                    "gw-wave2",
+		"GATEWAY_CLASS":                 "isolated",
+		"OPENCLAW_GATEWAY_TOKEN":        "gw-token-secret-value-1234",
+		"INTERNAL_SERVICE_KEY":          "internal-secret-value-1234",
+		"GATEWAY_AGENT_PROFILE_ENABLED": "true",
+		"PUBLIC_APP_ORIGINS":            "https://app.example.com",
+	}
+	srv, err := New(Config{
+		Getenv:                func(k string) string { return envMap[k] },
+		IdentityProvider:      stubIDProvider{},
+		DisableBackgroundBoot: true,
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	defer srv.Close()
+
+	vReq := httptest.NewRequest(http.MethodPost, "/internal/openclaw/voice/v1/events", strings.NewReader(`{"schemaVersion":1,"agentId":"octogee-alice-coach","kind":"ready","ts":1}`))
+	vReq.RemoteAddr = "127.0.0.1:4000"
+	vReq.Header.Set("Authorization", "Bearer gw-token-secret-value-1234")
+	vRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(vRec, vReq)
+	if vRec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 on voice event relay, got %d %s", vRec.Code, vRec.Body.String())
+	}
+
+	mReq := httptest.NewRequest(http.MethodPost, "/internal/openclaw/voice/v1/migration", strings.NewReader(`{"slug":"alice","operationId":"op-1","phase":"hold"}`))
+	mReq.RemoteAddr = "127.0.0.1:4000"
+	mReq.Header.Set("Authorization", "Bearer gw-token-secret-value-1234")
+	mRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(mRec, mReq)
+	if mRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on voice migration hold, got %d %s", mRec.Code, mRec.Body.String())
+	}
+
+	bareByosub := httptest.NewRequest(http.MethodPost, "/api/byosub/connect", strings.NewReader(`{}`))
+	bareByosub.Header.Set("Authorization", "Bearer good-tok")
+	bareRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(bareRec, bareByosub)
+	if bareRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on bare /api/byosub/connect, got %d", bareRec.Code)
+	}
+
+	autoReq := httptest.NewRequest(http.MethodPost, "/api/g/gw-wave2/automations/rpc", strings.NewReader(`{}`))
+	autoReq.Header.Set("Authorization", "Bearer good-tok")
+	autoRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(autoRec, autoReq)
+	if autoRec.Code == http.StatusNotFound {
+		t.Fatalf("expected automations/rpc mounted (got 404)")
+	}
+}

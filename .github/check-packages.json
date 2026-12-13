@@ -42,6 +42,7 @@
     {
       "name": "gateway-edge",
       "installs": "shared gateway-edge",
+      "go": true,
       "run": "cd gateway-edge\npnpm run typecheck\npnpm test\n"
     },
     {

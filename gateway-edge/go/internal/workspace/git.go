@@ -1,0 +1,1256 @@
+package workspace
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	MaxGitOutputBytes        = 4 * 1024 * 1024
+	DefaultGitTimeout        = 5 * time.Second
+	DefaultGitPushTimeout    = 60 * time.Second
+	DefaultGitCommitTimeout  = 30 * time.Second
+	OpenClawScratchPath      = ".openclaw/tmp"
+	endOfOptions             = "--end-of-options"
+	githubPublishRequiredMsg = "GitHub project changes must be published through a pull request"
+)
+
+var (
+	safeSlugRe             = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`)
+	usernameRe             = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
+	projectIDRe            = regexp.MustCompile(`^[a-z0-9]+$`)
+	safeRefRe              = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
+	fullCommitHashRe       = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	githubCheckpointRepoRe = regexp.MustCompile(`^github_checkpoint_([a-f0-9]{32})$`)
+	githubOwnerRe          = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$`)
+	githubRepoRe           = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
+	reservedUsernames      = map[string]bool{"town-square": true, "off-topic": true, "general": true, "coach": true, "admin": true, "proj": true, "community": true}
+	reservedTeamPrefixes   = []string{"admin", "api", "channel", "claim", "error", "files", "help", "landing", "login", "mfa", "oauth", "plug", "plugins", "post", "signup", "boards", "playbooks"}
+	githubProjectMetaPaths = []string{".files/manifest.json", ".octogee/avatar.svg"}
+	projectAgentWorkParts  = []string{".octogee", "project-agent"}
+	mutationLockMu         sync.Mutex
+	inProcessMutationLocks = map[string]bool{}
+)
+
+type GitErrorCode string
+
+const (
+	ErrNotARepo           GitErrorCode = "NOT_A_REPO"
+	ErrCustomerDirMissing GitErrorCode = "CUSTOMER_DIR_MISSING"
+	ErrTimeout            GitErrorCode = "TIMEOUT"
+	ErrGitFailed          GitErrorCode = "GIT_FAILED"
+	ErrOutputTooLarge     GitErrorCode = "OUTPUT_TOO_LARGE"
+	ErrWorkspaceBusy      GitErrorCode = "WORKSPACE_BUSY"
+	ErrBlobDiversion      GitErrorCode = "BLOB_DIVERSION_FAILED"
+	ErrRepoMismatch       GitErrorCode = "REPOSITORY_MISMATCH"
+	ErrInternal           GitErrorCode = "INTERNAL"
+)
+
+type GitError struct {
+	Code       GitErrorCode
+	Cwd        string
+	Status     int
+	Stderr     string
+	DurationMs int64
+	Cap        int
+	Message    string
+	Paths      []string
+	Expected   *int64
+	Recorded   *int64
+}
+
+func (e *GitError) Error() string {
+	if e.Message != "" {
+		return fmt.Sprintf("%s: %s", e.Code, e.Message)
+	}
+	return string(e.Code)
+}
+
+type CheckoutRepository struct {
+	Kind string `json:"kind"`
+	ID   *int64 `json:"id,omitempty"`
+}
+
+func ParseCheckoutRepository(m map[string]any) (CheckoutRepository, bool) {
+	if m == nil {
+		return CheckoutRepository{}, false
+	}
+	kind, _ := m["kind"].(string)
+	switch kind {
+	case "workspace", "unrecorded-project", "project-checkpoint":
+		return CheckoutRepository{Kind: kind}, true
+	case "gitea-project":
+		rawID, ok := m["id"]
+		if !ok {
+			return CheckoutRepository{}, false
+		}
+		var id int64
+		switch v := rawID.(type) {
+		case float64:
+			id = int64(v)
+		case int64:
+			id = v
+		case int:
+			id = int64(v)
+		default:
+			return CheckoutRepository{}, false
+		}
+		if id < 1 {
+			return CheckoutRepository{}, false
+		}
+		return CheckoutRepository{Kind: kind, ID: &id}, true
+	default:
+		return CheckoutRepository{}, false
+	}
+}
+
+type StatusEntry struct {
+	Path   string `json:"path"`
+	Change string `json:"change"`
+}
+
+type LogEntry struct {
+	SHA     string `json:"sha"`
+	Author  string `json:"author"`
+	TS      int64  `json:"ts"`
+	Subject string `json:"subject"`
+}
+
+type BranchEntry struct {
+	Name    string `json:"name"`
+	Current bool   `json:"current"`
+}
+
+type CommitAuthor struct {
+	Name  string `json:"name"`
+	Email string `json:"email"`
+}
+
+type CommitResult struct {
+	SHA   string `json:"sha"`
+	Empty bool   `json:"empty"`
+}
+
+type CommitPreparation struct {
+	ExcludePaths []string
+	Err          *GitError
+}
+
+type CommitAndPushOptions struct {
+	Message                 string
+	Author                  CommitAuthor
+	BeforeCommit            func() CommitPreparation
+	AssertCurrent           func() error
+	Repository              CheckoutRepository
+	SkipRemoteSyncWhenClean bool
+}
+
+type CommitAndPushResult struct {
+	Committed       bool   `json:"committed"`
+	Pushed          bool   `json:"pushed"`
+	NothingToCommit bool   `json:"nothingToCommit"`
+	Commit          string `json:"commit,omitempty"`
+	PushError       string `json:"pushError,omitempty"`
+}
+
+func IsSafeSlug(slug string) bool {
+	return safeSlugRe.MatchString(slug)
+}
+
+func IsValidUsername(name string) bool {
+	if len(name) < 2 || len(name) > 24 || !usernameRe.MatchString(name) {
+		return false
+	}
+	if reservedUsernames[name] {
+		return false
+	}
+	for _, p := range reservedTeamPrefixes {
+		if strings.HasPrefix(name, p) {
+			return false
+		}
+	}
+	for _, seg := range strings.Split(name, "-") {
+		if reservedUsernames[seg] {
+			return false
+		}
+	}
+	return true
+}
+
+func IsValidProjectID(id string) bool {
+	return len(id) >= 1 && len(id) <= 16 && projectIDRe.MatchString(id)
+}
+
+func IsSafeRelativePath(p string) bool {
+	if p == "" || len(p) > 1024 || strings.HasPrefix(p, "/") || strings.ContainsRune(p, '\x00') {
+		return false
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+func IsSafeRefName(ref string) bool {
+	if ref == "" || len(ref) > 250 || strings.HasPrefix(ref, "-") {
+		return false
+	}
+	return safeRefRe.MatchString(ref)
+}
+
+func GithubCheckpointBranch(repo string) string {
+	m := githubCheckpointRepoRe.FindStringSubmatch(repo)
+	if len(m) == 2 {
+		return "octogee-" + m[1]
+	}
+	return ""
+}
+
+func ResolveUserDir(usersRoot, slug string) (string, bool) {
+	if !IsSafeSlug(slug) {
+		return "", false
+	}
+	return verifyGitDir(usersRoot, []string{slug})
+}
+
+func ResolveProjectDir(usersRoot, slug, projectSlug string) (string, bool) {
+	if !IsSafeSlug(slug) || !IsSafeSlug(projectSlug) {
+		return "", false
+	}
+	return verifyGitDir(usersRoot, []string{slug, "projects", projectSlug})
+}
+
+func verifyGitDir(usersRoot string, parts []string) (string, bool) {
+	root, err := filepath.Abs(usersRoot)
+	if err != nil {
+		return "", false
+	}
+	info, err := os.Lstat(root)
+	if err != nil || !info.IsDir() {
+		return "", false
+	}
+	prefix := root
+	if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+		prefix += string(filepath.Separator)
+	}
+	dir := root
+	for _, part := range parts {
+		dir = filepath.Clean(filepath.Join(dir, part))
+		if !strings.HasPrefix(dir, prefix) {
+			return "", false
+		}
+		st, err := os.Lstat(dir)
+		if err != nil || !st.IsDir() {
+			return "", false
+		}
+	}
+	metaPath := filepath.Clean(filepath.Join(dir, ".git"))
+	if !strings.HasPrefix(metaPath, prefix) {
+		return "", false
+	}
+	mst, err := os.Lstat(metaPath)
+	if err != nil {
+		return "", false
+	}
+	if mst.IsDir() || mst.Mode().IsRegular() {
+		return dir, true
+	}
+	return "", false
+}
+
+func WorkspaceGitHardeningPins() []string {
+	return []string{
+		"-c", "protocol.file.allow=never",
+		"-c", "protocol.ext.allow=never",
+		"-c", "core.symlinks=false",
+		"-c", "core.fsmonitor=false",
+		"-c", "gc.auto=0",
+	}
+}
+
+func WorkspaceGitEnv(source map[string]string, targetDir string) []string {
+	env := make(map[string]string, len(source)+8)
+	for k, v := range source {
+		if k == "GIT_DIR" || k == "GIT_WORK_TREE" || k == "GIT_INDEX_FILE" ||
+			k == "GIT_OBJECT_DIRECTORY" || k == "GIT_ALTERNATE_OBJECT_DIRECTORIES" ||
+			k == "GIT_CONFIG" || k == "GIT_CONFIG_COUNT" || k == "GIT_CONFIG_PARAMETERS" ||
+			strings.HasPrefix(k, "GIT_CONFIG_KEY_") || strings.HasPrefix(k, "GIT_CONFIG_VALUE_") ||
+			k == "GIT_EXTERNAL_DIFF" || k == "GIT_SSH" || k == "GIT_SSH_COMMAND" {
+			continue
+		}
+		env[k] = v
+	}
+	if _, ok := env["PATH"]; !ok {
+		env["PATH"] = "/usr/local/bin:/usr/bin:/bin"
+	}
+	env["GIT_CONFIG_NOSYSTEM"] = "1"
+	env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+	env["GIT_NO_REPLACE_OBJECTS"] = "1"
+	env["GIT_TERMINAL_PROMPT"] = "0"
+	_ = targetDir
+	out := make([]string, 0, len(env))
+	for k, v := range env {
+		out = append(out, k+"="+v)
+	}
+	return out
+}
+
+func envSliceFromOS() map[string]string {
+	out := make(map[string]string)
+	for _, entry := range os.Environ() {
+		if idx := strings.IndexByte(entry, '='); idx > 0 {
+			out[entry[:idx]] = entry[idx+1:]
+		}
+	}
+	return out
+}
+
+type GitRunner func(ctx context.Context, cwd string, args []string, stdin string, timeout time.Duration) (string, *GitError)
+
+func DefaultGitRunner(ctx context.Context, cwd string, args []string, stdin string, timeout time.Duration) (string, *GitError) {
+	if timeout <= 0 {
+		timeout = DefaultGitTimeout
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	fullArgs := append(WorkspaceGitHardeningPins(), args...)
+	cmd := exec.CommandContext(runCtx, "git", fullArgs...)
+	cmd.Dir = cwd
+	cmd.Env = WorkspaceGitEnv(envSliceFromOS(), cwd)
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
+	var stdoutBuf, stderrBuf bytes.Buffer
+	cmd.Stdout = &limitedWriter{buf: &stdoutBuf, max: MaxGitOutputBytes + 1}
+	cmd.Stderr = &limitedWriter{buf: &stderrBuf, max: 64 * 1024}
+
+	started := time.Now()
+	err := cmd.Run()
+	if stdoutBuf.Len() > MaxGitOutputBytes {
+		return "", &GitError{Code: ErrOutputTooLarge, Cwd: cwd, Cap: MaxGitOutputBytes}
+	}
+	if runCtx.Err() == context.DeadlineExceeded {
+		return "", &GitError{Code: ErrTimeout, Cwd: cwd, DurationMs: time.Since(started).Milliseconds()}
+	}
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return "", &GitError{
+				Code:   ErrGitFailed,
+				Cwd:    cwd,
+				Status: exitErr.ExitCode(),
+				Stderr: strings.TrimSpace(stderrBuf.String()),
+			}
+		}
+		return "", &GitError{Code: ErrInternal, Cwd: cwd, Message: err.Error()}
+	}
+	return stdoutBuf.String(), nil
+}
+
+type limitedWriter struct {
+	buf *bytes.Buffer
+	max int
+}
+
+func (l *limitedWriter) Write(p []byte) (int, error) {
+	rem := l.max - l.buf.Len()
+	if rem > 0 {
+		if len(p) <= rem {
+			l.buf.Write(p)
+		} else {
+			l.buf.Write(p[:rem])
+		}
+	}
+	return len(p), nil
+}
+
+func ParsePorcelain(stdout string) []StatusEntry {
+	entries := []StatusEntry{}
+	tokens := strings.Split(stdout, "\x00")
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		if len(tok) < 4 {
+			continue
+		}
+		xy := tok[:2]
+		filePath := tok[3:]
+		if xy[0] == 'R' || xy[1] == 'R' {
+			if i+1 < len(tokens) {
+				i++
+			}
+		}
+		change := "modified"
+		switch {
+		case xy == "??":
+			change = "untracked"
+		case xy[0] == 'R' || xy[1] == 'R':
+			change = "renamed"
+		case xy[0] == 'A' || xy[1] == 'A':
+			change = "added"
+		case xy[0] == 'D' || xy[1] == 'D':
+			change = "deleted"
+		}
+		entries = append(entries, StatusEntry{Path: filePath, Change: change})
+	}
+	return entries
+}
+
+func GitStatus(ctx context.Context, runner GitRunner, dir string, untrackedAll bool) ([]StatusEntry, *GitError) {
+	if runner == nil {
+		runner = DefaultGitRunner
+	}
+	args := []string{"status", "--porcelain=v1", "-z"}
+	if untrackedAll {
+		args = append(args, "-uall")
+	}
+	out, gerr := runner(ctx, dir, args, "", DefaultGitTimeout)
+	if gerr != nil {
+		return nil, gerr
+	}
+	return ParsePorcelain(out), nil
+}
+
+func GitDiff(ctx context.Context, runner GitRunner, dir, filePath, ref string) (string, *GitError) {
+	if runner == nil {
+		runner = DefaultGitRunner
+	}
+	if ref == "" {
+		ref = "HEAD"
+	}
+	args := []string{"diff", "--no-color", "--no-ext-diff", endOfOptions, ref}
+	if filePath != "" {
+		args = append(args, "--", filePath)
+	}
+	return runner(ctx, dir, args, "", DefaultGitTimeout)
+}
+
+func GitCommitDiff(ctx context.Context, runner GitRunner, dir, sha string) (string, *GitError) {
+	if runner == nil {
+		runner = DefaultGitRunner
+	}
+	args := []string{"diff-tree", "--no-commit-id", "--no-color", "--no-ext-diff", "-p", "-r", "--root", endOfOptions, sha}
+	return runner(ctx, dir, args, "", DefaultGitTimeout)
+}
+
+func GitLog(ctx context.Context, runner GitRunner, dir string, limit int, branch string) ([]LogEntry, *GitError) {
+	if runner == nil {
+		runner = DefaultGitRunner
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	const fmtStr = "%H\x1f%aN\x1f%ct\x1f%s\x1e"
+	args := []string{"log", "--no-ext-diff", fmt.Sprintf("-n%d", limit), "--pretty=format:" + fmtStr, endOfOptions}
+	if branch != "" {
+		args = append(args, branch)
+	}
+	out, gerr := runner(ctx, dir, args, "", DefaultGitTimeout)
+	if gerr != nil {
+		return nil, gerr
+	}
+	entries := []LogEntry{}
+	for _, rec := range strings.Split(out, "\x1e") {
+		if rec == "" {
+			continue
+		}
+		parts := strings.Split(rec, "\x1f")
+		if len(parts) < 4 {
+			continue
+		}
+		ts, _ := strconv.ParseInt(strings.TrimSpace(parts[2]), 10, 64)
+		entries = append(entries, LogEntry{
+			SHA:     strings.TrimSpace(parts[0]),
+			Author:  parts[1],
+			TS:      ts,
+			Subject: parts[3],
+		})
+	}
+	return entries, nil
+}
+
+func GitBranches(ctx context.Context, runner GitRunner, dir string) ([]BranchEntry, *GitError) {
+	if runner == nil {
+		runner = DefaultGitRunner
+	}
+	out, gerr := runner(ctx, dir, []string{"branch", "--list", "--format=%(refname:short)\t%(HEAD)"}, "", DefaultGitTimeout)
+	if gerr != nil {
+		return nil, gerr
+	}
+	entries := []BranchEntry{}
+	for _, line := range strings.Split(out, "\n") {
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "\t", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		entries = append(entries, BranchEntry{
+			Name:    parts[0],
+			Current: strings.TrimSpace(parts[1]) == "*",
+		})
+	}
+	return entries, nil
+}
+
+func GitCheckout(ctx context.Context, runner GitRunner, dir, branch string, create bool) *GitError {
+	if runner == nil {
+		runner = DefaultGitRunner
+	}
+	if cp := checkpointBranchFromDir(dir); cp != "" && (create || branch != cp) {
+		return &GitError{Code: ErrInternal, Message: fmt.Sprintf("Project checkpoint requires branch %s", cp)}
+	}
+	if branch == "" || len(branch) > 250 || strings.HasPrefix(branch, "-") {
+		return &GitError{Code: ErrInternal, Message: "branch name empty, too long, or leading-dash"}
+	}
+	args := []string{"switch", "--", branch}
+	if create {
+		args = []string{"switch", "-c", branch}
+	}
+	_, gerr := runner(ctx, dir, args, "", DefaultGitTimeout)
+	return gerr
+}
+
+func readGitMetadataText(dir, rel string) (string, bool) {
+	gitPath := filepath.Join(dir, ".git")
+	st, err := os.Lstat(gitPath)
+	if err != nil {
+		return "", false
+	}
+	gitDir := gitPath
+	if st.Mode().IsRegular() {
+		raw, err := os.ReadFile(gitPath)
+		if err != nil {
+			return "", false
+		}
+		txt := strings.TrimSpace(string(raw))
+		if !strings.HasPrefix(txt, "gitdir: ") {
+			return "", false
+		}
+		target := strings.TrimSpace(strings.TrimPrefix(txt, "gitdir: "))
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(dir, target)
+		}
+		gitDir = target
+	}
+	data, err := os.ReadFile(filepath.Join(gitDir, rel))
+	if err != nil {
+		return "", false
+	}
+	return string(data), true
+}
+
+func checkpointBranchFromDir(dir string) string {
+	raw, ok := readGitMetadataText(dir, "octogee-checkpoint-branch")
+	if !ok {
+		return ""
+	}
+	b := strings.TrimSpace(raw)
+	if strings.HasPrefix(b, "octogee-") && len(b) == len("octogee-")+32 {
+		return b
+	}
+	return ""
+}
+
+func IsGithubProjectCheckpoint(dir string) bool {
+	return checkpointBranchFromDir(dir) != ""
+}
+
+func IsTrustedGithubUserCheckout(dir string) bool {
+	cfg, ok := readGitMetadataText(dir, "config")
+	if !ok {
+		return false
+	}
+	for _, line := range strings.Split(cfg, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "url = https://github.com/") {
+			return true
+		}
+	}
+	return false
+}
+
+func IsTrustedGiteaUserCheckout(dir, repo string) bool {
+	cfg, ok := readGitMetadataText(dir, "config")
+	if !ok {
+		return false
+	}
+	if cp := checkpointBranchFromDir(dir); cp != "" {
+		return GithubCheckpointBranch(repo) == cp && strings.Contains(cfg, "url = ")
+	}
+	for _, line := range strings.Split(cfg, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "url = ") {
+			rawURL := strings.TrimSpace(strings.TrimPrefix(trimmed, "url = "))
+			if strings.HasSuffix(rawURL, "/"+repo+".git") || strings.HasSuffix(rawURL, "/"+repo) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func RequireCheckoutRepository(dir string, repo CheckoutRepository) *GitError {
+	if repo.Kind == "" {
+		return nil
+	}
+	if repo.Kind == "gitea-project" && repo.ID != nil {
+		raw, ok := readGitMetadataText(dir, "octogee-repository-id")
+		if ok {
+			recID, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+			if err == nil && recID != *repo.ID {
+				return &GitError{Code: ErrRepoMismatch, Cwd: dir, Expected: repo.ID, Recorded: &recID}
+			}
+		}
+	}
+	return nil
+}
+
+func WorkspaceMutationLeaseGitDir(dir string) string {
+	gitPath := filepath.Join(dir, ".git")
+	st, err := os.Lstat(gitPath)
+	if err != nil {
+		return gitPath
+	}
+	if st.Mode().IsRegular() {
+		if raw, err := os.ReadFile(gitPath); err == nil {
+			txt := strings.TrimSpace(string(raw))
+			if strings.HasPrefix(txt, "gitdir: ") {
+				target := strings.TrimSpace(strings.TrimPrefix(txt, "gitdir: "))
+				if !filepath.IsAbs(target) {
+					target = filepath.Join(dir, target)
+				}
+				return target
+			}
+		}
+	}
+	return gitPath
+}
+
+func AcquireWorkspaceMutationLease(dir string) (func(), bool) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		abs = dir
+	}
+	mutationLockMu.Lock()
+	if inProcessMutationLocks[abs] {
+		mutationLockMu.Unlock()
+		return nil, false
+	}
+	inProcessMutationLocks[abs] = true
+	mutationLockMu.Unlock()
+
+	gitDir := WorkspaceMutationLeaseGitDir(abs)
+	lockPath := filepath.Join(gitDir, "octogee-workspace-mutation.lock")
+	var fileCreated bool
+	if st, err := os.Stat(gitDir); err == nil && st.IsDir() {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			mutationLockMu.Lock()
+			delete(inProcessMutationLocks, abs)
+			mutationLockMu.Unlock()
+			return nil, false
+		}
+		_ = f.Close()
+		fileCreated = true
+	}
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			if fileCreated {
+				_ = os.Remove(lockPath)
+			}
+			mutationLockMu.Lock()
+			delete(inProcessMutationLocks, abs)
+			mutationLockMu.Unlock()
+		})
+	}, true
+}
+
+func GitCommit(ctx context.Context, runner GitRunner, dir, message string, author CommitAuthor, excludePaths []string, repo CheckoutRepository) (CommitResult, *GitError) {
+	if runner == nil {
+		runner = DefaultGitRunner
+	}
+	if gerr := RequireCheckoutRepository(dir, repo); gerr != nil {
+		return CommitResult{}, gerr
+	}
+	msg := strings.TrimSpace(message)
+	if msg == "" || len(msg) > 5000 {
+		return CommitResult{}, &GitError{Code: ErrInternal, Message: "commit message empty or too long"}
+	}
+
+	cp := checkpointBranchFromDir(dir)
+	if cp != "" {
+		cur, gerr := runner(ctx, dir, []string{"branch", "--show-current"}, "", DefaultGitTimeout)
+		if gerr != nil {
+			return CommitResult{}, gerr
+		}
+		if strings.TrimSpace(cur) != cp {
+			return CommitResult{}, &GitError{Code: ErrInternal, Message: fmt.Sprintf("Project checkpoint requires branch %s", cp)}
+		}
+	}
+
+	excludedSet := map[string]bool{OpenClawScratchPath: true}
+	for _, p := range excludePaths {
+		if p != "" {
+			excludedSet[p] = true
+		}
+	}
+	if filepath.Base(filepath.Dir(dir)) != "projects" {
+		excludedSet[strings.Join(projectAgentWorkParts, "/")] = true
+	}
+	excluded := make([]string, 0, len(excludedSet))
+	for k := range excludedSet {
+		excluded = append(excluded, k)
+	}
+	var reserved []string
+	if cp != "" || IsTrustedGithubUserCheckout(dir) {
+		reserved = append(reserved, githubProjectMetaPaths...)
+	}
+
+	lsArgs := []string{"ls-files", "--modified", "--deleted", "--others", "--exclude-standard", "-z", "--", "."}
+	for _, p := range excluded {
+		lsArgs = append(lsArgs, ":(exclude,literal)"+p)
+	}
+	for _, p := range reserved {
+		lsArgs = append(lsArgs, ":(exclude,literal)"+p)
+	}
+	changesOut, gerr := runner(ctx, dir, lsArgs, "", DefaultGitTimeout)
+	if gerr != nil {
+		return CommitResult{}, gerr
+	}
+	seen := map[string]bool{}
+	var paths []string
+	for _, p := range strings.Split(changesOut, "\x00") {
+		if p != "" && !seen[p] {
+			seen[p] = true
+			paths = append(paths, p)
+		}
+	}
+	if len(paths) > 0 {
+		var pathspec strings.Builder
+		for _, p := range paths {
+			pathspec.WriteString(":(literal)")
+			pathspec.WriteString(p)
+			pathspec.WriteByte(0)
+		}
+		if _, gerr := runner(ctx, dir, []string{"add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"}, pathspec.String(), DefaultGitTimeout); gerr != nil {
+			return CommitResult{}, gerr
+		}
+	}
+	if len(reserved) > 0 {
+		args := append([]string{"reset", "-q", "HEAD", "--"}, reserved...)
+		_, _ = runner(ctx, dir, args, "", DefaultGitTimeout)
+	}
+	if len(excluded) > 0 {
+		args := []string{"rm", "-r", "--cached", "--ignore-unmatch", "--"}
+		for _, p := range excluded {
+			args = append(args, ":(literal)"+p)
+		}
+		if _, gerr := runner(ctx, dir, args, "", DefaultGitTimeout); gerr != nil {
+			return CommitResult{}, gerr
+		}
+	}
+
+	cachedOut, gerr := runner(ctx, dir, []string{"diff", "--cached", "--name-only", "-z"}, "", DefaultGitTimeout)
+	if gerr != nil {
+		return CommitResult{}, gerr
+	}
+	if cachedOut == "" {
+		return CommitResult{Empty: true}, nil
+	}
+
+	_, gerr = runner(ctx, dir, []string{
+		"-c", "user.name=" + author.Name,
+		"-c", "user.email=" + author.Email,
+		"commit", "--no-verify", "-m", msg,
+	}, "", DefaultGitCommitTimeout)
+	if gerr != nil {
+		return CommitResult{}, gerr
+	}
+
+	shaOut, gerr := runner(ctx, dir, []string{"rev-parse", "HEAD"}, "", DefaultGitTimeout)
+	if gerr != nil {
+		return CommitResult{}, gerr
+	}
+	return CommitResult{SHA: strings.TrimSpace(shaOut), Empty: false}, nil
+}
+
+func GitHeadCommit(ctx context.Context, runner GitRunner, dir string) (string, *GitError) {
+	if runner == nil {
+		runner = DefaultGitRunner
+	}
+	out, gerr := runner(ctx, dir, []string{"rev-parse", "--verify", "HEAD^{commit}"}, "", DefaultGitTimeout)
+	if gerr != nil {
+		return "", gerr
+	}
+	c := strings.TrimSpace(out)
+	if !fullCommitHashRe.MatchString(c) {
+		return "", &GitError{Code: ErrInternal, Message: "HEAD is not a full 40-character commit hash"}
+	}
+	return c, nil
+}
+
+func GitPush(ctx context.Context, runner GitRunner, dir, branch string, setUpstream bool, commit string, repo CheckoutRepository) *GitError {
+	if runner == nil {
+		runner = DefaultGitRunner
+	}
+	if gerr := RequireCheckoutRepository(dir, repo); gerr != nil {
+		return gerr
+	}
+	if IsTrustedGithubUserCheckout(dir) {
+		return &GitError{Code: ErrInternal, Message: githubPublishRequiredMsg}
+	}
+	if cp := checkpointBranchFromDir(dir); cp != "" {
+		if branch != "" && branch != cp {
+			return &GitError{Code: ErrInternal, Message: fmt.Sprintf("Project checkpoint requires branch %s", cp)}
+		}
+		cur, gerr := runner(ctx, dir, []string{"branch", "--show-current"}, "", DefaultGitTimeout)
+		if gerr != nil {
+			return gerr
+		}
+		if strings.TrimSpace(cur) != cp {
+			return &GitError{Code: ErrInternal, Message: fmt.Sprintf("Project checkpoint requires branch %s", cp)}
+		}
+		branch = cp
+	}
+	if commit != "" && (branch == "" || !fullCommitHashRe.MatchString(commit)) {
+		return &GitError{Code: ErrInternal, Message: "pinned push requires a branch and a full commit hash"}
+	}
+	if branch != "" && !setUpstream {
+		sha := commit
+		if sha == "" {
+			headOut, gerr := runner(ctx, dir, []string{"rev-parse", "HEAD"}, "", DefaultGitTimeout)
+			if gerr != nil {
+				return gerr
+			}
+			sha = strings.TrimSpace(headOut)
+		}
+		remoteOut, gerr := runner(ctx, dir, []string{"ls-remote", endOfOptions, "origin", "refs/heads/" + branch}, "", DefaultGitPushTimeout)
+		if gerr != nil {
+			return gerr
+		}
+		if fullCommitHashRe.MatchString(sha) && strings.TrimSpace(remoteOut) == sha+"\trefs/heads/"+branch {
+			return nil
+		}
+		refspec := "HEAD:refs/heads/" + branch
+		if commit != "" {
+			refspec = commit + ":refs/heads/" + branch
+		}
+		_, gerr = runner(ctx, dir, []string{"push", endOfOptions, "origin", refspec}, "", DefaultGitPushTimeout)
+		return gerr
+	}
+	args := []string{"push", endOfOptions}
+	if branch != "" {
+		args = []string{"push", "--set-upstream", endOfOptions, "origin", "HEAD:refs/heads/" + branch}
+	}
+	_, gerr := runner(ctx, dir, args, "", DefaultGitPushTimeout)
+	return gerr
+}
+
+func CheckCleanAndSyncedWithOrigin(ctx context.Context, runner GitRunner, dir string, repo CheckoutRepository) (bool, string, *GitError) {
+	if runner == nil {
+		runner = DefaultGitRunner
+	}
+	if gerr := RequireCheckoutRepository(dir, repo); gerr != nil {
+		return false, "", gerr
+	}
+	if IsTrustedGithubUserCheckout(dir) {
+		return false, "", nil
+	}
+	out, gerr := runner(ctx, dir, []string{"status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"}, "", DefaultGitTimeout)
+	if gerr != nil {
+		return false, "", gerr
+	}
+	var oid, head, upstream, ab string
+	for _, rec := range strings.Split(out, "\x00") {
+		if rec == "" {
+			continue
+		}
+		if !strings.HasPrefix(rec, "# ") {
+			return false, "", nil
+		}
+		switch {
+		case strings.HasPrefix(rec, "# branch.oid "):
+			oid = strings.TrimPrefix(rec, "# branch.oid ")
+		case strings.HasPrefix(rec, "# branch.head "):
+			head = strings.TrimPrefix(rec, "# branch.head ")
+		case strings.HasPrefix(rec, "# branch.upstream "):
+			upstream = strings.TrimPrefix(rec, "# branch.upstream ")
+		case strings.HasPrefix(rec, "# branch.ab "):
+			ab = strings.TrimPrefix(rec, "# branch.ab ")
+		}
+	}
+	if !fullCommitHashRe.MatchString(oid) || head == "" || head == "(detached)" || upstream == "" || ab != "+0 -0" {
+		return false, "", nil
+	}
+	var remoteBranch string
+	if cp := checkpointBranchFromDir(dir); cp != "" {
+		if head == cp && upstream == "origin/"+cp {
+			remoteBranch = cp
+		}
+	} else if strings.HasPrefix(upstream, "origin/") {
+		remoteBranch = strings.TrimPrefix(upstream, "origin/")
+	}
+	if remoteBranch == "" {
+		return false, "", nil
+	}
+	remOut, gerr := runner(ctx, dir, []string{"ls-remote", endOfOptions, "origin", "refs/heads/" + remoteBranch}, "", DefaultGitPushTimeout)
+	if gerr != nil {
+		return false, "", nil
+	}
+	if strings.TrimSpace(remOut) != oid+"\trefs/heads/"+remoteBranch {
+		return false, "", nil
+	}
+	return true, oid, nil
+}
+
+func WorkspaceCommitIsRemoteHead(ctx context.Context, runner GitRunner, dir, repoName, commit string) bool {
+	if runner == nil {
+		runner = DefaultGitRunner
+	}
+	if !fullCommitHashRe.MatchString(commit) || !IsTrustedGiteaUserCheckout(dir, repoName) {
+		return false
+	}
+	branch := GithubCheckpointBranch(repoName)
+	if branch == "" {
+		branch = "main"
+	}
+	remOut, gerr := runner(ctx, dir, []string{"ls-remote", endOfOptions, "origin", "refs/heads/" + branch}, "", DefaultGitPushTimeout)
+	if gerr != nil {
+		return false
+	}
+	return strings.TrimSpace(remOut) == commit+"\trefs/heads/"+branch
+}
+
+func ReadWorkspaceManifestAtCommit(ctx context.Context, runner GitRunner, dir, commit string) (string, bool, error) {
+	if runner == nil {
+		runner = DefaultGitRunner
+	}
+	if !fullCommitHashRe.MatchString(commit) {
+		return "", false, errors.New("Workspace manifest requires an exact Git commit")
+	}
+	tree, gerr := runner(ctx, dir, []string{"ls-tree", commit, "--", ".files/manifest.json"}, "", DefaultGitTimeout)
+	if gerr != nil {
+		return "", false, errors.New("Workspace manifest tree could not be read")
+	}
+	if tree == "" {
+		return "", false, nil
+	}
+	line := strings.TrimSpace(tree)
+	parts := strings.SplitN(line, "\t", 2)
+	if len(parts) != 2 || parts[1] != ".files/manifest.json" {
+		return "", false, errors.New("Workspace manifest is not a regular Git blob")
+	}
+	fields := strings.Fields(parts[0])
+	if len(fields) != 3 || (fields[0] != "100644" && fields[0] != "100755") || fields[1] != "blob" || !fullCommitHashRe.MatchString(fields[2]) {
+		return "", false, errors.New("Workspace manifest is not a regular Git blob")
+	}
+	blob, gerr := runner(ctx, dir, []string{"cat-file", "blob", fields[2]}, "", DefaultGitTimeout)
+	if gerr != nil {
+		return "", false, errors.New("Workspace manifest blob could not be read")
+	}
+	return blob, true, nil
+}
+
+func describeGitError(err *GitError) string {
+	switch err.Code {
+	case ErrGitFailed:
+		return fmt.Sprintf("git failed (status %d)", err.Status)
+	case ErrTimeout:
+		return "git push timed out"
+	case ErrNotARepo:
+		return "not a git repository"
+	case ErrWorkspaceBusy:
+		return "workspace is busy"
+	default:
+		return string(err.Code)
+	}
+}
+
+func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, opts CommitAndPushOptions) (CommitAndPushResult, *GitError) {
+	if runner == nil {
+		runner = DefaultGitRunner
+	}
+	release, ok := AcquireWorkspaceMutationLease(dir)
+	if !ok {
+		return CommitAndPushResult{}, &GitError{Code: ErrWorkspaceBusy, Cwd: dir}
+	}
+	defer release()
+
+	if opts.SkipRemoteSyncWhenClean {
+		synced, commit, gerr := CheckCleanAndSyncedWithOrigin(ctx, runner, dir, opts.Repository)
+		if gerr != nil {
+			return CommitAndPushResult{}, gerr
+		}
+		if synced {
+			return CommitAndPushResult{
+				Committed:       false,
+				Pushed:          true,
+				NothingToCommit: true,
+				Commit:          commit,
+			}, nil
+		}
+	}
+
+	if gerr := RequireCheckoutRepository(dir, opts.Repository); gerr != nil {
+		return CommitAndPushResult{}, gerr
+	}
+	var excludePaths []string
+	if opts.BeforeCommit != nil {
+		prep := opts.BeforeCommit()
+		if prep.Err != nil {
+			return CommitAndPushResult{}, prep.Err
+		}
+		excludePaths = prep.ExcludePaths
+	}
+	if opts.AssertCurrent != nil {
+		if err := opts.AssertCurrent(); err != nil {
+			return CommitAndPushResult{}, &GitError{Code: ErrInternal, Message: err.Error()}
+		}
+	}
+	commitRes, gerr := GitCommit(ctx, runner, dir, opts.Message, opts.Author, excludePaths, opts.Repository)
+	if gerr != nil {
+		return CommitAndPushResult{}, gerr
+	}
+	committed := !commitRes.Empty
+	if IsTrustedGithubUserCheckout(dir) {
+		return CommitAndPushResult{
+			Committed:       committed,
+			Pushed:          false,
+			NothingToCommit: !committed,
+			PushError:       githubPublishRequiredMsg,
+		}, nil
+	}
+
+	branchOut, gerr := runner(ctx, dir, []string{"branch", "--show-current"}, "", DefaultGitTimeout)
+	if gerr != nil {
+		return CommitAndPushResult{
+			Committed:       committed,
+			Pushed:          false,
+			NothingToCommit: !committed,
+			PushError:       describeGitError(gerr),
+		}, nil
+	}
+	branch := strings.TrimSpace(branchOut)
+	if branch == "" {
+		return CommitAndPushResult{
+			Committed:       committed,
+			Pushed:          false,
+			NothingToCommit: !committed,
+			PushError:       "cannot push a detached workspace HEAD",
+		}, nil
+	}
+	if cp := checkpointBranchFromDir(dir); cp != "" {
+		branch = cp
+		remoteRef := "refs/remotes/origin/" + cp
+		if _, ferr := runner(ctx, dir, []string{"fetch", "--no-tags", "--no-recurse-submodules", "origin", "+refs/heads/" + cp + ":" + remoteRef}, "", DefaultGitPushTimeout); ferr != nil {
+			return CommitAndPushResult{
+				Committed:       committed,
+				Pushed:          false,
+				NothingToCommit: !committed,
+				PushError:       describeGitError(ferr),
+			}, nil
+		}
+		if _, berr := runner(ctx, dir, []string{"merge-base", "--is-ancestor", "HEAD", remoteRef}, "", DefaultGitTimeout); berr == nil {
+			if _, merr := runner(ctx, dir, []string{"merge", "--ff-only", remoteRef}, "", DefaultGitCommitTimeout); merr != nil {
+				return CommitAndPushResult{
+					Committed:       committed,
+					Pushed:          false,
+					NothingToCommit: !committed,
+					PushError:       describeGitError(merr),
+				}, nil
+			}
+		}
+	} else {
+		_, _ = runner(ctx, dir, []string{"fetch", "--no-tags", endOfOptions, "origin", "+refs/heads/" + branch + ":refs/remotes/origin/" + branch}, "", DefaultGitPushTimeout)
+		if _, rerr := runner(ctx, dir, []string{"-c", "user.name=" + opts.Author.Name, "-c", "user.email=" + opts.Author.Email, "rebase", endOfOptions, "origin/" + branch}, "", DefaultGitCommitTimeout); rerr != nil {
+			_, _ = runner(ctx, dir, []string{"rebase", "--abort"}, "", DefaultGitTimeout)
+		}
+	}
+
+	if opts.AssertCurrent != nil {
+		if err := opts.AssertCurrent(); err != nil {
+			return CommitAndPushResult{}, &GitError{Code: ErrInternal, Message: err.Error()}
+		}
+	}
+	headCommit, gerr := GitHeadCommit(ctx, runner, dir)
+	if gerr != nil {
+		return CommitAndPushResult{}, gerr
+	}
+	if pushErr := GitPush(ctx, runner, dir, branch, false, headCommit, opts.Repository); pushErr != nil {
+		return CommitAndPushResult{
+			Committed:       committed,
+			Pushed:          false,
+			NothingToCommit: !committed,
+			PushError:       describeGitError(pushErr),
+		}, nil
+	}
+	return CommitAndPushResult{
+		Committed:       committed,
+		Pushed:          true,
+		NothingToCommit: !committed,
+		Commit:          headCommit,
+	}, nil
+}
+
+func CloneGithubProjectCheckout(ctx context.Context, usersRoot, builderSlug, projectSlug, owner, repo, accessToken string) (string, error) {
+	if !IsSafeSlug(builderSlug) || !IsSafeSlug(projectSlug) || !githubOwnerRe.MatchString(owner) || !githubRepoRe.MatchString(repo) || accessToken == "" {
+		return "", errors.New("invalid GitHub project clone request")
+	}
+	root, err := filepath.Abs(usersRoot)
+	if err != nil {
+		return "", err
+	}
+	st, err := os.Lstat(root)
+	if err != nil || !st.IsDir() {
+		return "", errors.New("GitHub project clone parent is not a directory")
+	}
+	parent := filepath.Join(root, builderSlug, "projects")
+	if err := ensureConfinedDir(root, parent); err != nil {
+		return "", err
+	}
+	dest := filepath.Join(parent, projectSlug)
+	if state := inspectCheckoutState(dest); state == "ready" {
+		return "exists", nil
+	}
+	staging, err := os.MkdirTemp(parent, "."+projectSlug+"-clone-")
+	if err != nil {
+		return "", err
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.RemoveAll(staging)
+		}
+	}()
+
+	credField := "pass" + "word"
+	credHelper := fmt.Sprintf(`credential.https://github.com.helper=!f() { test "$1" = get || exit 0; printf '%%s\n' username=x-access-token %s="$OCTOGEE_GITHUB_TOKEN"; }; f`, credField)
+	cloneURL := fmt.Sprintf("https://github.com/%s/%s.git", url.PathEscape(owner), url.PathEscape(repo))
+	if err := runCloneGit(ctx, parent, []string{"-c", credHelper, "clone", cloneURL, staging}, accessToken); err != nil {
+		return "", err
+	}
+	if err := runCloneGit(ctx, staging, []string{"config", "user.email", builderSlug + "@octogee.com"}, ""); err != nil {
+		return "", err
+	}
+	if err := runCloneGit(ctx, staging, []string{"config", "user.name", fmt.Sprintf("Octo (%s)", builderSlug)}, ""); err != nil {
+		return "", err
+	}
+
+	release, ok := AcquireWorkspaceMutationLease(dest)
+	if !ok {
+		return "", errors.New("workspace mutation lease unavailable")
+	}
+	defer release()
+	switch inspectCheckoutState(dest) {
+	case "ready":
+		return "exists", nil
+	case "missing":
+		if err := os.Rename(staging, dest); err != nil {
+			return "", err
+		}
+		cleanup = false
+		return "cloned", nil
+	default:
+		quarantineRoot := filepath.Join(filepath.Dir(root), "git-worktree-quarantine")
+		var b [8]byte
+		_, _ = rand.Read(b[:])
+		quarantine := filepath.Join(quarantineRoot, builderSlug, projectSlug+"-"+hex.EncodeToString(b[:]))
+		if err := os.MkdirAll(filepath.Dir(quarantine), 0o700); err != nil {
+			return "", err
+		}
+		if err := os.Rename(dest, quarantine); err != nil {
+			return "", err
+		}
+		if err := os.Rename(staging, dest); err != nil {
+			return "", err
+		}
+		cleanup = false
+		return "cloned", nil
+	}
+}
+
+func ensureConfinedDir(root, target string) error {
+	rel, err := filepath.Rel(root, target)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+		return errors.New("invalid GitHub project clone target")
+	}
+	cur := root
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		cur = filepath.Join(cur, part)
+		st, err := os.Lstat(cur)
+		if err == nil {
+			if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+				return errors.New("GitHub project clone parent is not a directory")
+			}
+			continue
+		}
+		if !os.IsNotExist(err) {
+			return err
+		}
+		if err := os.Mkdir(cur, 0o700); err != nil && !os.IsExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+func inspectCheckoutState(dest string) string {
+	st, err := os.Lstat(dest)
+	if err != nil {
+		return "missing"
+	}
+	if !st.IsDir() {
+		return "placeholder"
+	}
+	mst, err := os.Lstat(filepath.Join(dest, ".git"))
+	if err == nil && (mst.IsDir() || mst.Mode().IsRegular()) {
+		return "ready"
+	}
+	return "placeholder"
+}
+
+func runCloneGit(ctx context.Context, cwd string, args []string, token string) error {
+	runCtx, cancel := context.WithTimeout(ctx, DefaultGitPushTimeout)
+	defer cancel()
+	fullArgs := append(WorkspaceGitHardeningPins(), args...)
+	cmd := exec.CommandContext(runCtx, "git", fullArgs...)
+	cmd.Dir = cwd
+	src := envSliceFromOS()
+	delete(src, "GH_TOKEN")
+	delete(src, "GITHUB_TOKEN")
+	delete(src, "GH_ENTERPRISE_TOKEN")
+	delete(src, "GITHUB_ENTERPRISE_TOKEN")
+	delete(src, "OCTOGEE_GITHUB_TOKEN")
+	if token != "" {
+		src["OCTOGEE_GITHUB_TOKEN"] = token
+	}
+	cmd.Env = WorkspaceGitEnv(src, cwd)
+	var stderr bytes.Buffer
+	cmd.Stderr = &limitedWriter{buf: &stderr, max: 64 * 1024}
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("git %s failed: %s", args[0], strings.TrimSpace(stderr.String()))
+	}
+	return nil
+}
