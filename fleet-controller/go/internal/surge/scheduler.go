@@ -18,19 +18,23 @@ var (
 )
 
 type SchedulerMigrationReq struct {
-	GatewayID   string
-	Slug        string
-	Pod         SurgePod
-	OperationID string
-	Phase       string
+	GatewayID         string
+	Slug              string
+	Pod               SurgePod
+	OperationID       string
+	Phase             string
+	ResolveAgentScope bool
+	AgentIDs          []string
+	Snapshot          *SchedulerSnapshot
 }
 
 type SchedulerSnapshot struct {
-	Version     int      `json:"version"`
-	OperationID string   `json:"operationId"`
-	AgentIDs    []string `json:"agentIds"`
-	Jobs        []any    `json:"jobs"`
-	Scratch     []any    `json:"scratch"`
+	Version        int      `json:"version"`
+	OperationID    string   `json:"operationId"`
+	AgentIDs       []string `json:"agentIds"`
+	Jobs           []any    `json:"jobs"`
+	Scratch        []any    `json:"scratch"`
+	RetainedJobIDs []string `json:"retainedJobIds,omitempty"`
 }
 
 type SchedulerMigrationResult struct {
@@ -52,7 +56,11 @@ func (e *SchedulerError) Error() string {
 }
 
 func SurgeSchedulerOperationID(gatewayID string, assignment SurgeAssignment, targetUID string) string {
-	return fmt.Sprintf("surge-%s-%s-%d-%s", gatewayID, assignment.UID, assignment.Epoch, targetUID)
+	if original, ok := assignment.SharedSurgeForwardRecovery["targetPodUid"].(string); ok && original != "" {
+		targetUID = original
+	}
+	raw, _ := json.Marshal([]any{gatewayID, targetUID, assignment.UID, assignment.Slug, assignment.Epoch, assignment.UpdatedAt})
+	return fmt.Sprintf("surge-cron:%x", sha256.Sum256(raw))
 }
 
 func IsSurgeSchedulerAlreadyResumed(err error) bool {
@@ -142,7 +150,8 @@ func assertRecoveryCustody(ctx context.Context, deps SurgeHandoffDeps, in SurgeS
 	}
 	if current == nil || !slugRe.MatchString(in.Assignment.Slug) || in.Assignment.State != "quiescing" ||
 		current.Slug != in.Assignment.Slug || current.Epoch != in.Assignment.Epoch ||
-		current.State != in.Assignment.State || current.UpdatedAt != in.Assignment.UpdatedAt {
+		current.State != in.Assignment.State || current.UpdatedAt != in.Assignment.UpdatedAt || current.UpdatedAt <= 0 ||
+		current.UpdatedByOperationID == nil || in.Assignment.UpdatedByOperationID == nil || *current.UpdatedByOperationID != *in.Assignment.UpdatedByOperationID {
 		return "", errors.New("scheduler recovery assignment custody changed")
 	}
 	snap, err := deps.ListPods(ctx, in.GatewayID)
@@ -256,4 +265,69 @@ func RecoverAbandonedSurgeSchedulerSource(ctx context.Context, deps SurgeHandoff
 		AgentIDs:                          agentIDs,
 		ObservationFingerprint:            fp,
 	}, nil
+}
+
+func assertCustody(ctx context.Context, deps SurgeHandoffDeps, gatewayID string, a SurgeAssignment, source, target SurgePod) error {
+	rows, err := deps.ReadAssignments(ctx, gatewayID)
+	if err != nil {
+		return err
+	}
+	if err := AssertSurgeAssignmentCoverage(rows); err != nil {
+		return err
+	}
+	if !slices.ContainsFunc(rows, func(v SurgeAssignment) bool {
+		return v.UID == a.UID && v.Slug == a.Slug && v.State == "quiescing" && v.Epoch == a.Epoch && v.UpdatedAt == a.UpdatedAt && v.UpdatedByOperationID != nil && *v.UpdatedByOperationID == *a.UpdatedByOperationID && SurgeSchedulerOperationID(gatewayID, v, target.UID) == SurgeSchedulerOperationID(gatewayID, a, target.UID)
+	}) {
+		return errors.New("scheduler assignment custody changed")
+	}
+	snap, err := deps.ListPods(ctx, gatewayID)
+	if err != nil {
+		return err
+	}
+	if source.UID == target.UID || len(snap.Pods) != 2 || len(snap.ObservedPodUIDs) != 2 {
+		return errors.New("unexpected pod count")
+	}
+	for _, p := range []SurgePod{source, target} {
+		if p.UID == "" || p.CrashLooping || p.Terminating || !slices.Contains(snap.ObservedPodUIDs, p.UID) || !slices.Contains(snap.Pods, p) {
+			return errors.New("scheduler pod custody changed")
+		}
+	}
+	return nil
+}
+func stageScheduler(ctx context.Context, deps SurgeHandoffDeps, id string, a SurgeAssignment, source, target SurgePod) error {
+	op := SurgeSchedulerOperationID(id, a, target.UID)
+	if err := assertCustody(ctx, deps, id, a, source, target); err != nil {
+		return err
+	}
+	exported, err := deps.Scheduler(ctx, SchedulerMigrationReq{GatewayID: id, Slug: a.Slug, Pod: source, OperationID: op, Phase: "export", ResolveAgentScope: a.SharedSurgeForwardRecovery == nil})
+	if err != nil {
+		return err
+	}
+	ids, err := acknowledgementScope(exported, op, "export", a.Slug)
+	if err != nil {
+		return err
+	}
+	s := exported.Snapshot
+	if s == nil || s.Version != 1 || s.OperationID != op || s.Jobs == nil || s.Scratch == nil || len(s.RetainedJobIDs) > 0 {
+		return errors.New("full scheduler snapshot required")
+	}
+	scope := slices.Clone(s.AgentIDs)
+	slices.Sort(scope)
+	if !slices.Equal(scope, ids) {
+		return errors.New("scheduler snapshot scope changed")
+	}
+	if err := assertCustody(ctx, deps, id, a, source, target); err != nil {
+		return err
+	}
+	staged, err := deps.Scheduler(ctx, SchedulerMigrationReq{GatewayID: id, Slug: a.Slug, Pod: target, OperationID: op, Phase: "stage", AgentIDs: exported.AgentIDs, Snapshot: s})
+	if err != nil {
+		return err
+	}
+	if _, err := acknowledgementScope(staged, op, "stage", a.Slug); err != nil {
+		return err
+	}
+	if !slices.Equal(staged.AgentIDs, exported.AgentIDs) {
+		return errors.New("scheduler stage scope changed")
+	}
+	return assertCustody(ctx, deps, id, a, source, target)
 }

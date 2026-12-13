@@ -115,15 +115,23 @@ func (c *SurgeRuntimeClient) CompleteSurgeHandoff(ctx context.Context, pod Surge
 }
 
 func (c *SurgeRuntimeClient) CallSchedulerMigration(ctx context.Context, req SchedulerMigrationReq) (*SchedulerMigrationResult, error) {
-	route := "/migrate-scheduler/" + req.GatewayID
+	route := "/scheduler/" + req.GatewayID
 	var out SchedulerMigrationResult
-	_, err := c.signedPost(ctx, req.Pod, req.GatewayID, route, req.OperationID, map[string]any{
-		"operationId": req.OperationID,
-		"slug":        req.Slug,
-		"phase":       req.Phase,
-	}, &out)
+	body := map[string]any{"migrationId": req.OperationID, "slug": req.Slug, "phase": req.Phase}
+	if req.ResolveAgentScope {
+		body["resolveAgentScope"] = true
+		body["retainNonportable"] = true
+	}
+	if req.Snapshot != nil {
+		body["snapshot"] = req.Snapshot
+		body["agentIds"] = req.AgentIDs
+	}
+	_, err := c.signedPost(ctx, req.Pod, req.GatewayID, route, req.OperationID, body, &out)
 	if err != nil {
 		return nil, err
+	}
+	if out.OperationID != req.OperationID || out.Phase != req.Phase || !out.Drained || out.AgentIDs == nil || (req.Phase == "export" && out.Snapshot == nil) {
+		return nil, fmt.Errorf("invalid %s scheduler receipt", req.Phase)
 	}
 	return &out, nil
 }

@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -107,10 +107,8 @@ func SelectSurgeSourceAndTarget(snapshot SurgePodSnapshot, desiredImage string) 
 			standbyTargets = append(standbyTargets, p)
 		}
 	}
-	sort.Slice(readySources, func(i, j int) bool { return readySources[i].Name < readySources[j].Name })
-	sort.Slice(standbyTargets, func(i, j int) bool { return standbyTargets[i].Name < standbyTargets[j].Name })
-	if len(standbyTargets) == 0 {
-		return nil, nil, errors.New("no eligible target pod found for surge handoff")
+	if len(standbyTargets) != 1 || len(readySources) > 1 || len(readySources)+len(standbyTargets) != len(snapshot.Pods) {
+		return nil, nil, errors.New("ambiguous or incomplete pod selection for surge handoff")
 	}
 	if len(readySources) > 0 {
 		s := readySources[0]
@@ -147,54 +145,36 @@ func OrchestrateSurgeHandoff(ctx context.Context, deps SurgeHandoffDeps, gateway
 	if err := AssertSurgeAssignmentCoverage(assignments); err != nil {
 		return nil, err
 	}
-	migID := fmt.Sprintf("surge-%s", target.UID)
-	if deps.NewMigrationID != nil {
-		migID = deps.NewMigrationID(gatewayID)
+	migID := fmt.Sprintf("surge-%s-%s", gatewayID, target.UID)
+	if deps.NewMigrationID != nil && deps.NewMigrationID(gatewayID) != migID {
+		return nil, errors.New("surge owner differs from observed target")
 	}
-
-	var transferred []string
-	if source != nil {
-		for _, a := range assignments {
-			if a.State != "serving" && a.State != "quiescing" {
-				continue
-			}
-			if deps.TransferUser != nil {
-				if err := deps.TransferUser(ctx, SurgeUserTransferReq{
-					GatewayID:   gatewayID,
-					Slug:        a.Slug,
-					SourcePod:   *source,
-					TargetPod:   *target,
-					MigrationID: migID,
-				}); err != nil {
-					return nil, err
-				}
-			}
-			if deps.Scheduler != nil {
-				opID := SurgeSchedulerOperationID(gatewayID, a, target.UID)
-				_, err := deps.Scheduler(ctx, SchedulerMigrationReq{
-					GatewayID:   gatewayID,
-					Slug:        a.Slug,
-					Pod:         *source,
-					OperationID: opID,
-					Phase:       "export",
-				})
-				if err != nil && !IsSurgeSchedulerAlreadyResumed(err) {
-					return nil, err
-				}
-				if _, err := deps.Scheduler(ctx, SchedulerMigrationReq{
-					GatewayID:   gatewayID,
-					Slug:        a.Slug,
-					Pod:         *target,
-					OperationID: opID,
-					Phase:       "resume",
-				}); err != nil && !IsSurgeSchedulerAlreadyResumed(err) {
-					return nil, err
-				}
-			}
-			transferred = append(transferred, a.Slug)
+	if target.UID == "" || target.CrashLooping || target.Terminating || target.Ready || len(snapshot.ObservedPodUIDs) != len(snapshot.Pods) || !slices.Contains(snapshot.ObservedPodUIDs, target.UID) {
+		return nil, errors.New("target is not a unique standby")
+	}
+	if len(assignments) > 0 && (source == nil || deps.TransferUser == nil || deps.Scheduler == nil) {
+		return nil, errors.New("cannot transfer assigned users without source, scheduler and transfer handler")
+	}
+	for _, a := range assignments {
+		if a.State != "quiescing" || a.UpdatedByOperationID == nil || *a.UpdatedByOperationID != migID || a.UpdatedAt <= 0 || a.Epoch < 1 {
+			return nil, errors.New("unverified assignment custody")
 		}
 	}
-
+	var transferred []string
+	for _, a := range assignments {
+		if err := stageScheduler(ctx, deps, gatewayID, a, *source, *target); err != nil {
+			return nil, err
+		}
+		if err := deps.TransferUser(ctx, SurgeUserTransferReq{GatewayID: gatewayID, Slug: a.Slug, SourcePod: *source, TargetPod: *target, MigrationID: migID}); err != nil {
+			return nil, err
+		}
+		transferred = append(transferred, a.Slug)
+	}
+	for _, a := range assignments {
+		if err := assertCustody(ctx, deps, gatewayID, a, *source, *target); err != nil {
+			return nil, err
+		}
+	}
 	if err := deps.CompleteHandoff(ctx, gatewayID, *target, migID); err != nil {
 		return nil, err
 	}

@@ -51,13 +51,18 @@ func TestOrchestrateSurgeHandoffAndRuntimeClient(t *testing.T) {
 			}
 			_ = pubPEM
 			rec.WriteHeader(200)
-			if req.URL.Path == "/migrate-scheduler/shared-1" {
+			if req.URL.Path == "/scheduler/shared-1" {
 				var body struct {
-					OperationID string `json:"operationId"`
+					OperationID string `json:"migrationId"`
 					Phase       string `json:"phase"`
 				}
 				_ = json.Unmarshal(raw, &body)
+				var snapshot *SchedulerSnapshot
+				if body.Phase == "export" {
+					snapshot = &SchedulerSnapshot{Version: 1, OperationID: body.OperationID, AgentIDs: []string{"octogee-alice-coach"}, Jobs: []any{}, Scratch: []any{}}
+				}
 				_ = json.NewEncoder(rec).Encode(SchedulerMigrationResult{
+					Snapshot:    snapshot,
 					OperationID: body.OperationID,
 					Phase:       body.Phase,
 					Drained:     true,
@@ -70,7 +75,8 @@ func TestOrchestrateSurgeHandoffAndRuntimeClient(t *testing.T) {
 		}),
 	}
 
-	var completed bool
+	owner := "surge-shared-1-pod-new"
+	var completed, transferred bool
 	outcome, err := OrchestrateSurgeHandoff(context.Background(), SurgeHandoffDeps{
 		ListPods: func(_ context.Context, _ string) (SurgePodSnapshot, error) {
 			return SurgePodSnapshot{
@@ -91,8 +97,12 @@ func TestOrchestrateSurgeHandoffAndRuntimeClient(t *testing.T) {
 		},
 		ReadAssignments: func(_ context.Context, _ string) ([]SurgeAssignment, error) {
 			return []SurgeAssignment{
-				{UID: "u-alice", Slug: "alice", State: "serving", Epoch: 1, UpdatedAt: 100},
+				{UID: "u-alice", Slug: "alice", State: "quiescing", UpdatedByOperationID: &owner, Epoch: 1, UpdatedAt: 100},
 			}, nil
+		},
+		TransferUser: func(_ context.Context, req SurgeUserTransferReq) error {
+			transferred = req.Slug == "alice" && req.MigrationID == owner
+			return nil
 		},
 		Scheduler: client.CallSchedulerMigration,
 		CompleteHandoff: func(_ context.Context, gwID string, target SurgePod, migID string) error {
@@ -103,11 +113,11 @@ func TestOrchestrateSurgeHandoffAndRuntimeClient(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OrchestrateSurgeHandoff failed: %v", err)
 	}
-	if !completed || outcome.TargetPodUID != "pod-new" || len(outcome.TransferredSlugs) != 1 || outcome.TransferredSlugs[0] != "alice" {
+	if !transferred || !completed || outcome.TargetPodUID != "pod-new" || len(outcome.TransferredSlugs) != 1 || outcome.TransferredSlugs[0] != "alice" {
 		t.Fatalf("unexpected surge handoff outcome: %+v completed=%v", outcome, completed)
 	}
 	if len(calledPaths) != 3 {
-		t.Fatalf("expected export + resume + complete-surge-handoff calls, got %v", calledPaths)
+		t.Fatalf("expected export + stage + complete-surge-handoff calls, got %v", calledPaths)
 	}
 }
 
