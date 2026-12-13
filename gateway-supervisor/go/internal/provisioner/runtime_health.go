@@ -527,7 +527,7 @@ func DesiredUsers(
 		if user.Status == "complete" {
 			lane = "move"
 		}
-		allowed := assignment.State != "quiescing" && !assignment.RestorePending && user.RestoreAuthority == nil
+		allowed := assignment.State != "quiescing" && !assignment.RestorePending && user.RestoreAuthority == nil && (user.RuntimeMutationFenced == nil || !*user.RuntimeMutationFenced)
 		out[user.Slug] = DesiredUser{
 			UID:           user.UID,
 			Fingerprint:   SnapshotConfigFingerprint(user),

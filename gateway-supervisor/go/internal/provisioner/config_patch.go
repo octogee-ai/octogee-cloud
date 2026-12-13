@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/mmsecrets"
@@ -58,14 +59,26 @@ var (
 )
 
 type ConfigCache struct {
+	mu      sync.Mutex
 	Current any
 	Hash    string
+}
+
+func (c *ConfigCache) read() (any, string) {
+	if c == nil {
+		return nil, ""
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.Current, c.Hash
 }
 
 func (c *ConfigCache) Invalidate() {
 	if c == nil {
 		return
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.Current = nil
 	c.Hash = ""
 }
@@ -74,6 +87,8 @@ func (c *ConfigCache) Seed(cfg any, hash string) {
 	if c == nil {
 		return
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.Current = cfg
 	c.Hash = hash
 }
@@ -214,12 +229,8 @@ func ApplyConfigPatch(ctx context.Context, args ApplyConfigPatchArgs, opts Apply
 		if ctx.Err() != nil {
 			return AppliedConfigPatchReceipt{}, ctx.Err()
 		}
-		var current any
-		var hash string
-		if opts.Cache != nil && opts.Cache.Hash != "" && opts.Cache.Current != nil {
-			current = opts.Cache.Current
-			hash = opts.Cache.Hash
-		} else {
+		current, hash := opts.Cache.read()
+		if current == nil || hash == "" {
 			res, err := opts.RPC.ConfigGet(ctx)
 			if err != nil {
 				if attempt >= maxRetries || IsPermanentConfigPatchFailure(err) || time.Now().After(deadline) {

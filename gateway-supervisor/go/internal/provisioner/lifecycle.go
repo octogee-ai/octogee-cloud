@@ -1258,25 +1258,34 @@ func (l *LifecycleService) MountOrConvergeUser(ctx context.Context, uid, slug, d
 	if err != nil {
 		return err
 	}
-	if snap == nil {
-		return fmt.Errorf("[add:%s] user snapshot not found", uid)
+	if err := validateMount(snap, uid, slug, l.GatewayID); err != nil {
+		return err
 	}
 	l.SeedSnapshot(snap)
 
 	newUser := snap.Status != "complete"
 	if newUser {
-		_ = l.Broker.SetProvisioningStatus(ctx, uid, "provisioning")
-		_ = l.Broker.Base.EnsureAgentIds(ctx, uid, []string{"octogee-" + slug + "-coach"})
+		if err := l.Broker.SetProvisioningStatus(ctx, uid, "provisioning"); err != nil {
+			return err
+		}
+		if err := l.Broker.Base.EnsureAgentIds(ctx, uid, []string{"octogee-" + slug + "-coach"}); err != nil {
+			return err
+		}
 	}
 
 	if snap.ProvisionedBy == "service" {
 		if err := l.awaitServiceProvisioning(ctx, uid, slug); err != nil {
 			return err
 		}
-		if refreshed, err := l.Broker.UserSnapshot(ctx, uid); err == nil && refreshed != nil {
-			snap = refreshed
-			l.SeedSnapshot(snap)
+		refreshed, err := l.Broker.UserSnapshot(ctx, uid)
+		if err != nil {
+			return err
 		}
+		if err := validateMount(refreshed, uid, slug, l.GatewayID); err != nil {
+			return err
+		}
+		snap = refreshed
+		l.SeedSnapshot(snap)
 	}
 
 	if l.Gitea != nil {
@@ -1289,21 +1298,38 @@ func (l *LifecycleService) MountOrConvergeUser(ctx context.Context, uid, slug, d
 	}
 	if snap.MMUserIDMissing() && snap.ProvisionedBy != "service" {
 		if mmUpdate, err := l.Broker.Base.ProvisionMattermost(ctx, uid); err == nil {
-			_ = l.Broker.Base.SetMattermostFields(ctx, uid, mmUpdate)
-			if refreshed, err := l.Broker.UserSnapshot(ctx, uid); err == nil && refreshed != nil {
-				snap = refreshed
-				l.SeedSnapshot(snap)
+			if err := l.Broker.Base.SetMattermostFields(ctx, uid, mmUpdate); err != nil {
+				return err
 			}
+			refreshed, err := l.Broker.UserSnapshot(ctx, uid)
+			if err != nil {
+				return err
+			}
+			if err := validateMount(refreshed, uid, slug, l.GatewayID); err != nil {
+				return err
+			}
+			snap = refreshed
+			l.SeedSnapshot(snap)
 		} else {
 			return err
 		}
 	}
-	_ = l.Broker.ReconcileProjectAgentMembership(ctx, uid)
+	if len(snap.ProjectAgents) > 0 {
+		if err := l.Broker.ReconcileProjectAgentMembership(ctx, uid); err != nil {
+			return err
+		}
+	}
+	pending, err := captureProjectBaselines(ctx, l.RPC, snap)
+	if err != nil {
+		return err
+	}
 
 	if err := l.applyUserMountConfigPatch(ctx, snap); err != nil {
 		return err
 	}
-	l.Runtime.MarkMounted(slug)
+	if err := settleProjects(ctx, l.RPC, pending, l.Broker.ReportProjectAgentReadiness); err != nil {
+		return err
+	}
 
 	healthy, err := l.WaitForAccountHealthy(ctx, slug, VerifyAccountTimeout)
 	if err != nil {
@@ -1327,12 +1353,23 @@ func (l *LifecycleService) MountOrConvergeUser(ctx context.Context, uid, slug, d
 				}
 			}
 		}
-		_ = l.Broker.Base.EnsureAgentIds(ctx, uid, []string{"octogee-" + slug + "-coach"})
-		_ = l.Broker.SetProvisioningStatus(ctx, uid, "complete")
+		if err := l.Broker.Base.EnsureAgentIds(ctx, uid, []string{"octogee-" + slug + "-coach"}); err != nil {
+			return err
+		}
+		if err := l.Broker.SetProvisioningStatus(ctx, uid, "complete"); err != nil {
+			return err
+		}
 	}
-	_ = WriteMountedMarker(l.CustomersDir, slug)
-	_ = l.Broker.SetMounted(ctx, uid, true)
-	_ = l.Broker.ReportProvisioned(ctx, uid, newUser)
+	if err := WriteMountedMarker(l.CustomersDir, slug); err != nil {
+		return err
+	}
+	if err := l.Broker.SetMounted(ctx, uid, true); err != nil {
+		return err
+	}
+	if err := l.Broker.ReportProvisioned(ctx, uid, newUser); err != nil {
+		return err
+	}
+	l.Runtime.MarkMounted(slug)
 	l.recordApplied(slug, SnapshotConfigFingerprint(snap))
 	return nil
 }
@@ -1424,7 +1461,7 @@ func (l *LifecycleService) applyUserMountConfigPatch(ctx context.Context, snap *
 			}
 		}
 	}
-	_, err := mmsecrets.UpdateMattermostAccountSecrets(ctx, l.OpenClawDir, mmsecrets.SecretChange{
+	secretsChanged, err := mmsecrets.UpdateMattermostAccountSecrets(ctx, l.OpenClawDir, mmsecrets.SecretChange{
 		Set:    setSecrets,
 		Remove: removeSecrets,
 	})
@@ -1533,7 +1570,15 @@ func (l *LifecycleService) applyUserMountConfigPatch(ctx context.Context, snap *
 		Log:           l.Log,
 		TotalDeadline: ConfigPatchDeadline,
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	if secretsChanged {
+		if _, err := l.RPC.SecretsReload(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (l *LifecycleService) WaitForAccountHealthy(ctx context.Context, slug string, timeout time.Duration) (bool, error) {
@@ -1556,32 +1601,6 @@ func (l *LifecycleService) WaitForAccountHealthy(ctx context.Context, slug strin
 			return false, err
 		}
 	}
-}
-
-func mattermostAccountHealthy(statusRaw any, accountID string) bool {
-	m := asMap(statusRaw)
-	if m == nil {
-		return false
-	}
-	chAcc := asMap(asMap(m["channelAccounts"])["mattermost"])
-	if chAcc != nil {
-		if acct := asMap(chAcc[accountID]); acct != nil {
-			running, _ := acct["running"].(bool)
-			connected, _ := acct["connected"].(bool)
-			return running && connected
-		}
-	}
-	channels := asMap(m["channels"])
-	if mm := asMap(channels["mattermost"]); mm != nil {
-		if accts, ok := mm["accounts"].(map[string]any); ok {
-			if acct := asMap(accts[accountID]); acct != nil {
-				running, _ := acct["running"].(bool)
-				connected, _ := acct["connected"].(bool)
-				return running && connected
-			}
-		}
-	}
-	return false
 }
 
 func (l *LifecycleService) evictSlug(ctx context.Context, slug string) {
