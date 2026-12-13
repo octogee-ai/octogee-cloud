@@ -222,3 +222,7 @@ func (p *RebuildPlan) parseSchedule(slug, channel, sender string) bool {
 	p.ScheduleHash = rebuildDigest(map[string]any{"version": 1, "agentIds": ids, "jobs": normalized, "scratch": clean, "retainedJobIds": retained})
 	return p.ScheduleHash != ""
 }
+
+func (p *RebuildPlan) Approved(input map[string]any) bool {
+	return p.Revision == input["configRevision"] && rebuildDigest(p.Commits) == input["workspaceCheckpoint"] && p.ScheduleHash == input["scheduleCheckpoint"] && rebuildDigest(p.HeldIDs()) == rebuildDigest(input["heldScheduleIds"])
+}

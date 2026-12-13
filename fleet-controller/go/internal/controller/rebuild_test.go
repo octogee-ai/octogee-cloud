@@ -2,7 +2,14 @@ package controller
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
+	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -171,12 +178,155 @@ func testRebuild(t *testing.T, d *deploymentReconciler, payload map[string]any, 
 	if journal == nil || journal.Input["durableRebuild"] != true || nestedMap(journal.Input, "approvedDurableInputs")["configRevision"] != rev {
 		t.Fatalf("missing approval %v", journal)
 	}
+	machine.source = compute.VmDescription{ID: "767654", Name: "original", Zone: "zone", InternalIP: "10.1.2.6", Status: "RUNNING", Metadata: map[string]string{"gateway-id": id, "octogee-owner-uid": uid}}
+	machine.sourceHome = map[string]any{"projectId": "project", "zone": "zone", "name": "original-home", "id": "456", "source": "projects/project/zones/zone/disks/original-home", "diskType": "pd-balanced", "sizeGb": 30}
+	check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeDisk": machine.sourceHome}}, nil))
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vm": map[string]any{"status": "RUNNING", "instanceId": "767654", "startedAt": 100, "instanceName": "original", "zone": "zone", "internalIp": "10.1.2.6"}, "vmInstance": map[string]any{"ownerUid": uid, "builderSlug": slug, "replicas": 1}}, nil))
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	check(err)
+	raw, err := x509.MarshalPKCS8PrivateKey(key)
+	check(err)
+	prev := d.surge
+	defer func() { d.surge = prev }()
+	agent := "octogee-rebuild-coach"
+	stale := true
+	activated := false
+	d.surge = &surge.SurgeRuntimeClient{PrivateKey: string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: raw})), Transport: registryTransport(func(req *http.Request) (*http.Response, error) {
+		var b map[string]any
+		check(json.NewDecoder(req.Body).Decode(&b))
+		action := strings.Split(req.URL.Path, "/")[1]
+		mig := "mig-" + opID
+		if req.Header.Get("X-Fleet-Controller-Signature") == "" || b["slug"] != slug || b["migrationId"] != mig && b["migrationId"] != mig+"-declarations" {
+			t.Fatal("bad request", b)
+		}
+		response := map[string]any{"slug": slug, "migrationId": mig}
+		switch action {
+		case "resume-fresh-target":
+			response["phase"], response["assignmentEpoch"] = b["phase"], 4
+			if b["phase"] == "check-support" {
+				response["supported"] = true
+			} else {
+				response["resumed"] = true
+			}
+			if b["phase"] == "activate" {
+				activated = true
+			}
+		case "quiesce":
+			response["drained"], response["runningCount"] = true, 0
+		case "scheduler":
+			response["operationId"], response["phase"], response["drained"], response["agentIds"] = b["migrationId"], b["phase"], true, []any{agent}
+			if b["phase"] == "export" {
+				response["snapshot"] = map[string]any{"version": 1, "operationId": mig, "agentIds": []any{agent}, "jobs": []any{map[string]any{"id": "held", "agentId": agent}}, "scratch": []any{}}
+			}
+			if b["phase"] == "stage" && len(nestedMap(b, "snapshot")["jobs"].([]any)) != 0 {
+				t.Fatal("held job was staged")
+			}
+		case "flush":
+			cp := workspace(rev)
+			cp["observedAt"] = at.UnixMilli()
+			check(db.Users.Patch(ctx, uid, map[string]any{"workspaceCheckpoint": cp}, nil))
+			response["ok"], response["workspaceCheckpoint"], response["systemConfigCommit"] = true, true, rev
+		case "hold-surge-openclaw":
+			if b["reserveTarget"] != true || b["targetPodUid"] != "octogee-gateway-"+candidate+"-vm-71211" {
+				t.Fatal(b)
+			}
+			response["targetPodUid"], response["operation"], response["role"], response["mode"], response["phase"], response["completionStarted"] = b["targetPodUid"], "hold", "target", "held", "held", false
+		case "resume-restore":
+			if machine.source.Status != "TERMINATED" || nestedMap(nestedMap(b, "snapshot"), "restoreAuthority")["operationId"] != opID || nestedMap(b, "workspaceCommits")["workspace"] != rev {
+				t.Fatal("restore before exclusion")
+			}
+			response["restored"], response["configOmissions"] = true, preview["skippedSettings"]
+			if stale {
+				stale = false
+				break
+			}
+			recorded, e := db.Journal.GetOperation(ctx, opID)
+			check(e)
+			attempt := maps.Clone(recorded.RestoreAttempt)
+			gen, epoch := 2, 4
+			fresh := map[string]any{"agentId": agent, "storeId": "12345678-1234-1234-1234-000000009900", "schema": "agent_test_rebuild"}
+			state := map[string]any{"storeId": "12345678-1234-1234-1234-000000009901", "schema": "gateway_test_rebuild"}
+			for kind, row := range map[string]map[string]any{"agent": fresh, "gateway-state": state} {
+				check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: kind, AgentID: textField(row, "agentId"), GatewayID: &candidate, Generation: &gen, AssignmentEpoch: &epoch, StoreID: textField(row, "storeId"), Schema: textField(row, "schema"), RecordedAt: at.UnixMilli()}))
+			}
+			attempt["freshRuntimeStoreReceipt"] = map[string]any{"state": state, "anchors": []any{fresh}, "auxiliary": []any{}, "sourceAnchors": []any{}, "roster": []any{agent}, "podUid": "71211", "reservedAt": at.UnixMilli(), "boundAt": at.UnixMilli()}
+			check(db.Journal.PatchOperation(ctx, opID, map[string]any{"restoreAttempt": attempt}, opFence(*recorded)))
+			report["openclawProcess"], report["configStatus"] = map[string]any{"state": "serving", "migrationId": mig}, map[string]any{"runtimeReady": true}
+			check(db.FleetRegistry.Patch(ctx, candidate, map[string]any{"heartbeat": report, "openclawHealthyBuild": build}, nil))
+		case "verify":
+			response["ready"] = true
+			if !activated {
+				response["configTransferMode"] = "configured-builder-system-config"
+				response["checks"] = map[string]bool{"customerDir": true, "configuredBuilderOverlay": true, "mountMarked": true, "workspaceGit": true, "gitRemote": true}
+			} else {
+				response["prelaunchState"], response["role"], response["phase"], response["handoffReleased"], response["terminalTarget"] = "serving", "normal", "running", true, map[string]any{"migrationId": mig}
+			}
+		default:
+			t.Fatal(action)
+		}
+		data, e := json.Marshal(response)
+		check(e)
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(data)))}, nil
+	})}
+	for _, phase := range []string{"quiescing", "saved", "dispatched", "holding", "holding", "restored", "staged", "acknowledged", "activated", "serving", "complete"} {
+		if selected := selectOperations([]platformstate.OperationRecord{*journal}, at.UnixMilli()); len(selected) != 1 {
+			t.Fatal("rebuild worker not selected")
+		}
+		err := d.advanceOperation(ctx, *journal)
+		if phase == "holding" && !stale {
+			if err != errRebuildStores {
+				t.Fatal("missing store proof accepted", err)
+			}
+		} else if err != nil {
+			t.Fatalf("before %s: %v", phase, err)
+		}
+		journal, err = db.Journal.GetOperation(ctx, opID)
+		check(err)
+		if journal.Output["phase"] != phase {
+			t.Fatalf("got %v wanted %s", journal.Output, phase)
+		}
+		owner, e := db.Users.Get(ctx, uid)
+		check(e)
+		if journal.CutoverCommittedAt == nil && (owner.Gateway.GatewayID != id || owner.Home.HomeDisk["id"] != "456") {
+			t.Fatal("source custody lost early")
+		}
+	}
+	owner, err := db.Users.Get(ctx, uid)
+	check(err)
+	if journal.Status != "succeeded" || owner.Gateway.GatewayID != candidate || owner.Home.HomeDisk["id"] != "71212" || owner.Fences.ComputerRecovery != nil || owner.Fences.RestoreFence != nil || owner.ActivationLease["targetGatewayId"] != candidate || journal.Output["heldSchedules"] != float64(1) {
+		t.Fatalf("cutover incomplete %+v %+v", owner.Gateway, journal.Output)
+	}
 	at = at.Add(31 * time.Minute)
 	api(http.MethodGet, "source", nil, 409)
 	api("POST", "prepare", body, 409)
 }
 
-type candidateMachine struct{ firstVMFixture }
+type candidateMachine struct {
+	firstVMFixture
+	source     compute.VmDescription
+	sourceHome map[string]any
+}
+
+func (m *candidateMachine) Get(ctx context.Context, zone, name string) (*compute.VmDescription, error) {
+	if name == "original" {
+		vm := m.source
+		return &vm, nil
+	}
+	return m.firstVMFixture.Get(ctx, zone, name)
+}
+func (m *candidateMachine) Stop(_ context.Context, zone, name string) error {
+	if zone != "zone" || name != "original" {
+		return context.Canceled
+	}
+	m.source.Status = "TERMINATED"
+	return nil
+}
+func (m *candidateMachine) VerifiedGuestDisks(_ context.Context, vm compute.VmDescription, uid, id string) (compute.GuestDisks, error) {
+	if vm.Name == "original" {
+		return compute.GuestDisks{Home: m.sourceHome, BootImageID: "101", BootDiskID: "457"}, nil
+	}
+	return compute.GuestDisks{Home: m.home, BootImageID: "101", BootDiskID: "71213"}, nil
+}
 
 func (m *candidateMachine) PlaceAcrossZones(_ context.Context, zones []string, opts compute.VmCreateOpts, allow bool) (*compute.VmDescription, error) {
 	if allow || opts.Labels["purpose"] != "octogee-rebuild-candidate" || opts.HomeDiskSource != "" || opts.HomeDiskSizeGiB != 30 || opts.Metadata["gateway-id"] == "gw-rebuild" || !strings.HasPrefix(opts.Name, "octogee-computer-test-rebuild-") {

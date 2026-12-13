@@ -27,7 +27,7 @@ func OperationNeedsDurableRestartResume(op platformstate.OperationRecord) bool {
 	if op.Kind == "prewarm-gateway" && op.Output["retainedVersion"] == "1" {
 		return true
 	}
-	if op.Kind == "migrate-user" && (op.UserMigrationV2 != nil || op.Output["sharedMoveVersion"] == "1" && op.SchedulerHandoff != nil) {
+	if op.Kind == "migrate-user" && (op.Output["rebuildVersion"] == "1" || op.UserMigrationV2 != nil || op.Output["sharedMoveVersion"] == "1" && op.SchedulerHandoff != nil) {
 		return true
 	}
 	if op.SourceTransferExecution != nil {

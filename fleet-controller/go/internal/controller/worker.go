@@ -114,6 +114,9 @@ func selectOperations(ops []platformstate.OperationRecord, now int64) []platform
 		if a.Status != b.Status {
 			return a.Status == "running"
 		}
+		if a.Status == "pending" && (a.Kind == "restart-gateway") != (b.Kind == "restart-gateway") {
+			return a.Kind == "restart-gateway"
+		}
 		if a.CreatedAt != b.CreatedAt {
 			return a.CreatedAt < b.CreatedAt
 		}
@@ -143,12 +146,22 @@ func selectOperations(ops []platformstate.OperationRecord, now int64) []platform
 			if textField(op.Input, "uid") == "" || textField(op.Input, "deletionId") == "" {
 				continue
 			}
+		case "restart-gateway":
+			if op.Input["sourceRecovery"] == nil || op.Input["restoreRecovery"] != nil {
+				continue
+			}
 		case "add-gateway", "rollout", "retire-gateway":
 		case "prewarm-gateway":
 			if op.Input["mode"] != "guest-release" || op.Input["sourceSha"] == nil && textField(op.Input, "operatorMove") == "" || op.Status == "running" && op.Output["retainedVersion"] != "1" {
 				continue
 			}
 		case "migrate-user":
+			if op.Input["durableRebuild"] == true {
+				if op.Input["sourceInstanceId"] == nil || op.Status == "running" && op.Output["rebuildVersion"] != "1" {
+					continue
+				}
+				break
+			}
 			sharedSource := strings.HasPrefix(textField(op.Input, "fromGatewayId"), "shared-")
 			sharedTarget := strings.HasPrefix(textField(op.Input, "toGatewayId"), "shared-")
 			activation := value(op.Origin) == "operator" && op.Input["source"] == nil || op.Input["source"] == "builder-activation-lease" || op.Input["source"] == "operator-isolated-gateway"
@@ -208,6 +221,9 @@ func (d *deploymentReconciler) advanceOperation(ctx context.Context, op platform
 		return d.prewarmGuest(ctx, op)
 	}
 	if op.Kind == "migrate-user" {
+		if op.Input["durableRebuild"] == true {
+			return d.durableRebuild(ctx, op)
+		}
 		if warmID := textField(op.Input, "awaitGuestRelease"); warmID != "" && op.Status == "pending" {
 			warm, err := d.store.Journal.GetOperation(ctx, warmID)
 			if err != nil {
@@ -258,6 +274,9 @@ func (d *deploymentReconciler) advanceOperation(ctx context.Context, op platform
 	}
 	if op.StartedAt == nil {
 		return errors.New("running operation has no start time")
+	}
+	if op.Kind == "restart-gateway" && op.Input["sourceRecovery"] != nil {
+		return d.recoverSharedSource(ctx, op)
 	}
 	if op.Kind == "retire-gateway" {
 		return d.retireGateway(ctx, op)

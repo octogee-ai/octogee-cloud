@@ -1,0 +1,333 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"reflect"
+	"slices"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
+)
+
+var errRebuildStores = errors.New("missing or changed fresh store evidence")
+
+func (r *rebuildRun) freshStores(ctx context.Context, tx *platformstate.Store) error {
+	receipt := nestedMap(r.op.RestoreAttempt, "freshRuntimeStoreReceipt")
+	roster, ok := receipt["roster"].([]any)
+	anchors, anchored := receipt["anchors"].([]any)
+	aux, hasAux := receipt["auxiliary"].([]any)
+	archived, hasSource := receipt["sourceAnchors"].([]any)
+	if !ok || !anchored || !hasAux || !hasSource || receipt["podUid"] != r.dr.VM["instanceId"] || len(anchors) != len(roster) || !slices.Contains(roster, any("octogee-"+r.slug+"-coach")) || number(receipt["reservedAt"]) < number(r.op.RestoreAttempt["dispatchedAt"]) || number(receipt["boundAt"]) < number(receipt["reservedAt"]) {
+		return errRebuildStores
+	}
+	rows, err := tx.AgentStores.List(ctx, r.uid)
+	if err != nil {
+		return err
+	}
+	byID := map[string]platformstate.AgentStoreRecord{}
+	used := map[string]bool{}
+	for _, v := range archived {
+		a, _ := v.(map[string]any)
+		used[textField(a, "storeId")] = true
+		used[textField(a, "schema")] = true
+	}
+	for _, a := range rows {
+		if value(a.GatewayID) != r.to || a.Generation == nil || *a.Generation != r.dst.Allocation.Generation || a.AssignmentEpoch == nil || *a.AssignmentEpoch != r.epoch+1 || a.StoreID == "" || a.Schema == "" || used[a.StoreID] || used[a.Schema] {
+			return errRebuildStores
+		}
+		used[a.StoreID], used[a.Schema] = true, true
+		byID[a.StoreID] = a
+	}
+	verify := func(raw any, kind string) bool {
+		a, _ := raw.(map[string]any)
+		row, ok := byID[textField(a, "storeId")]
+		if !ok || row.Kind != kind || a["schema"] != row.Schema || row.AgentID != textField(a, "agentId") || row.Family != textField(a, "family") {
+			return false
+		}
+		delete(byID, row.StoreID)
+		return true
+	}
+	for i, v := range anchors {
+		a, _ := v.(map[string]any)
+		if a["agentId"] != roster[i] || !migration.AgentForSlug(textField(a, "agentId"), r.slug) || !verify(a, "agent") {
+			return errRebuildStores
+		}
+	}
+	for _, v := range aux {
+		if !verify(v, "auxiliary") {
+			return errRebuildStores
+		}
+	}
+	if !verify(receipt["state"], "gateway-state") || len(byID) != 0 {
+		return errRebuildStores
+	}
+	return nil
+}
+func (r *rebuildRun) verify(ctx context.Context, active bool) error {
+	v, err := r.call(ctx, false, "verify", map[string]any{})
+	if err != nil {
+		return err
+	}
+	if v["ready"] == true && v["prelaunchState"] == nil && v["configTransferMode"] == "configured-builder-system-config" {
+		checks := nestedMap(v, "checks")
+		for _, k := range []string{"customerDir", "configuredBuilderOverlay", "mountMarked", "workspaceGit", "gitRemote"} {
+			if checks[k] != true {
+				return errRebuildAck
+			}
+		}
+		hb := r.dr.Heartbeat
+		process := nestedMap(hb, "openclawProcess")
+		mounted, ok := hb["mountedCustomers"].([]any)
+		if !ok || process["state"] != "serving" || !adminapi.RebuiltGuestInstalled(*r.dst, r.dr, r.payload, r.d.now().UnixMilli()) {
+			return errRebuildAck
+		}
+		if active {
+			if len(mounted) != 1 || mounted[0] != r.slug {
+				return errRebuildAck
+			}
+		} else if len(mounted) != 0 || process["migrationId"] != r.mig || nestedMap(hb, "configStatus")["runtimeReady"] != true {
+			return errRebuildAck
+		}
+		return nil
+	}
+	if v["ready"] != true || v["prelaunchState"] != "serving" || v["phase"] != "running" || v["handoffReleased"] != active {
+		return errRebuildAck
+	}
+	if active {
+		if v["role"] != "normal" || nestedMap(v, "terminalTarget")["migrationId"] != r.mig {
+			return errRebuildAck
+		}
+	} else if v["mode"] != "permitted" || v["role"] != "target" {
+		return errRebuildAck
+	}
+	return nil
+}
+func (r *rebuildRun) restore(ctx context.Context) error {
+	var plan *adminapi.RebuildPlan
+	check := func(tx *platformstate.Store) error {
+		if r.transfer == nil || r.op.RestoreAttempt == nil || r.op.SourceRuntimeRecovery["targetSchedulerMigrationId"] != r.mig+"-declarations" {
+			return errRebuildOwner
+		}
+		user := *r.u
+		user.WorkspaceCheckpoint = map[string]any{"gatewayId": r.from, "assignmentEpoch": r.epoch, "commits": r.op.SourceRuntimeRecovery["workspaceCommits"]}
+		r.u = &user
+		var err error
+		plan, err = r.plan(ctx, tx, nestedMap(r.transfer.NativeExport, "snapshot"))
+		if err != nil {
+			return err
+		}
+		if r.phase != "dispatched" && r.phase != "holding" {
+			return r.freshStores(ctx, tx)
+		}
+		return nil
+	}
+	if err := r.tx(ctx, check); err != nil {
+		return err
+	}
+	if r.phase == "dispatched" {
+		pod := "octogee-gateway-" + r.to + "-vm-" + textField(r.dr.VM, "instanceId")
+		ack, err := r.call(ctx, false, "hold-surge-openclaw", map[string]any{"targetPodUid": pod, "receivingPodUid": pod, "reserveTarget": true})
+		if err != nil {
+			return err
+		}
+		if ack["targetPodUid"] != pod || ack["operation"] != "hold" || ack["role"] != "target" || ack["mode"] != "held" || ack["phase"] != "held" || ack["completionStarted"] != false {
+			return errRebuildAck
+		}
+		return r.tx(ctx, func(tx *platformstate.Store) error { return r.patch(ctx, tx, "holding", nil) })
+	}
+	if r.phase == "holding" {
+		authority := map[string]any{"migrationId": r.mig}
+		for _, k := range []string{"uid", "slug", "operationId", "attemptId", "gatewayId", "fromGatewayId", "phase", "freshRuntimeStores", "expectedSystemConfigCommit", "claimStartedAt", "assignmentEpoch", "dispatchedAt", "dispatchClaimStartedAt"} {
+			authority[k] = r.op.RestoreAttempt[k]
+		}
+		snapshot := map[string]any{"uid": r.uid, "slug": r.slug, "gatewayId": r.to, "status": "complete", "restoreAuthority": authority, "runtimeMutationFenced": true}
+		ack, err := r.call(ctx, false, "resume-restore", map[string]any{"uid": r.uid, "snapshot": snapshot, "workspaceCommits": plan.Commits, "expectedSystemConfigCommit": plan.Revision, "freshRuntimeStores": true})
+		if err != nil {
+			return err
+		}
+		omissions, ok := ack["configOmissions"].([]any)
+		if !ok && ack["configOmissions"] == nil {
+			omissions = []any{}
+		}
+		if ack["restored"] != true || !reflect.DeepEqual(omissions, r.approval["configOmissions"]) {
+			return errRebuildApproval
+		}
+		return r.tx(ctx, func(tx *platformstate.Store) error {
+			if err := r.freshStores(ctx, tx); err != nil {
+				return err
+			}
+			return r.patch(ctx, tx, "restored", nil)
+		})
+	}
+	ids := plan.Snapshot["agentIds"]
+	schedule := func(phase string, data map[string]any) error {
+		data["phase"] = phase
+		ack, err := r.call(ctx, false, "scheduler", data)
+		if err != nil {
+			return err
+		}
+		if !sameAgentSet(ids, ack["agentIds"]) {
+			return errRebuildAck
+		}
+		return nil
+	}
+	switch r.phase {
+	case "restored":
+		if err := schedule("abort", map[string]any{"agentIds": ids}); err != nil {
+			return err
+		}
+		jobs := make([]map[string]any, 0, len(plan.Declarations))
+		for _, decl := range plan.Declarations {
+			row := maps.Clone(nestedMap(decl, "job"))
+			row["id"], row["enabled"], row["state"], row["createdAtMs"], row["updatedAtMs"] = decl["sourceJobId"], false, map[string]any{}, 0, 0
+			jobs = append(jobs, row)
+		}
+		if plan.Scratch == nil {
+			plan.Scratch = []map[string]any{}
+		}
+		snap := map[string]any{"operationId": r.mig + "-declarations", "version": 1, "agentIds": ids, "jobs": jobs, "scratch": plan.Scratch}
+		if err := schedule("stage", map[string]any{"agentIds": ids, "snapshot": snap, "retainNonportable": true, "target": true}); err != nil {
+			return err
+		}
+		return r.tx(ctx, func(tx *platformstate.Store) error { return r.patch(ctx, tx, "staged", nil) })
+	case "staged":
+		if err := r.verify(ctx, false); err != nil {
+			return err
+		}
+		if _, err := r.proof(ctx, false); err != nil {
+			return err
+		}
+		return r.tx(ctx, func(tx *platformstate.Store) error {
+			if err := check(tx); err != nil {
+				return err
+			}
+			return r.promote(ctx, tx)
+		})
+	case "acknowledged":
+		if err := r.resume(ctx, "ensure-process"); err != nil {
+			return err
+		}
+		if err := schedule("activate", map[string]any{"target": true}); err != nil {
+			return err
+		}
+		return r.milestone(ctx, "activated", "targetSchedulerActivatedAt")
+	case "activated":
+		if err := r.resume(ctx, "activate"); err != nil {
+			return err
+		}
+		if err := r.verify(ctx, true); err != nil {
+			return err
+		}
+		return r.milestone(ctx, "serving", "targetServingAt")
+	case "serving":
+		if len(plan.Declarations) > 0 {
+			ack, err := r.call(ctx, false, "schedules", map[string]any{"op": "restore", "records": plan.Declarations, "reconcileDeclarations": true})
+			if err != nil {
+				return err
+			}
+			failed, ok := ack["failed"].([]any)
+			if !ok || ack["op"] != "restore" || len(failed) != 0 || number(ack["created"])+number(ack["existing"]) != int64(len(plan.Declarations)) {
+				return errRebuildAck
+			}
+		}
+		return r.tx(ctx, func(tx *platformstate.Store) error {
+			if err := check(tx); err != nil {
+				return err
+			}
+			at := r.d.now().UnixMilli()
+			if plan.Retained == nil {
+				plan.Retained = []map[string]any{}
+			}
+			if err := tx.ScheduleTransfers.Patch(ctx, r.uid, r.mig, map[string]any{"restoreAttemptedTo": r.to, "restoreAttemptedAt": at, "restoredTo": r.to, "restoredAt": at, "restoreFailures": plan.Retained}, r.transfer.Revision); err != nil {
+				return err
+			}
+			return r.patch(ctx, tx, "complete", map[string]any{"status": "succeeded", "completedAt": at, "schedulerHandoffReleased": true, "schedulerHandoffReleasedAt": at})
+		})
+	}
+	return errRebuildOwner
+}
+func sameAgentSet(a, b any) bool {
+	left, l := a.([]any)
+	right, ok := b.([]any)
+	if !l || !ok || len(left) != len(right) || len(left) == 0 {
+		return false
+	}
+	seen := map[string]bool{}
+	for _, id := range left {
+		s, ok := id.(string)
+		if !ok || seen[s] {
+			return false
+		}
+		seen[s] = true
+	}
+	for _, id := range right {
+		s, ok := id.(string)
+		if !ok || !seen[s] {
+			return false
+		}
+		delete(seen, s)
+	}
+	return len(seen) == 0
+}
+func (r *rebuildRun) milestone(ctx context.Context, phase, key string) error {
+	return r.tx(ctx, func(tx *platformstate.Store) error {
+		if err := r.freshStores(ctx, tx); err != nil {
+			return err
+		}
+		next := maps.Clone(r.op.SourceRuntimeRecovery)
+		next[key] = r.d.now().UnixMilli()
+		return r.patch(ctx, tx, phase, map[string]any{"sourceRuntimeRecovery": next})
+	})
+}
+func (r *rebuildRun) promote(ctx context.Context, tx *platformstate.Store) error {
+	at := r.d.now().UnixMilli()
+	attempt := maps.Clone(r.op.RestoreAttempt)
+	promotion := nestedMap(attempt, "durableRebuildHomePromotion")
+	if !reflect.DeepEqual(nestedMap(attempt, "rebuildActivationScope"), activationScope(r.u)) || !reflect.DeepEqual(promotion["sourceHome"], r.sourceHome) || !reflect.DeepEqual(promotion["targetHome"], r.targetHome) || promotion["sourceInstanceId"] != r.sr.VM["instanceId"] || promotion["targetInstanceId"] != r.dr.VM["instanceId"] || r.sr.VM["status"] != "TERMINATED" || r.dr.OpenClawHealthyBuild == nil || r.dr.OpenClawHealthyBuild != r.payload["openclawSourceSha"] || !adminapi.RebuiltGuestInstalled(*r.dst, r.dr, r.payload, at) {
+		return errRebuildOwner
+	}
+	retired := map[string]any{}
+	maps.Copy(retired, r.sr.VMHome)
+	retired["durableRebuildRetiredHome"] = map[string]any{"uid": r.uid, "operationId": r.id, "home": r.sourceHome, "instanceId": r.sr.VM["instanceId"]}
+	target := maps.Clone(r.dr.VMHome)
+	candidate := maps.Clone(nestedMap(target, "durableRebuildCandidate"))
+	candidate["phase"] = "promoted"
+	target["durableRebuildCandidate"] = candidate
+	if err := tx.FleetRegistry.Patch(ctx, r.from, map[string]any{"vmHome": retired}, &platformstate.FleetRegistryFence{Revision: r.sr.Revision}); err != nil {
+		return err
+	}
+	if err := tx.FleetRegistry.Patch(ctx, r.to, map[string]any{"vmHome": target, "lifecycle": "serving"}, &platformstate.FleetRegistryFence{Revision: r.dr.Revision}); err != nil {
+		return err
+	}
+	mirror := map[string]any{"gatewayId": r.to, "gatewayAssignedAt": at, "gatewayProfile": "isolated", "controlUiEnabled": r.dst.BuilderAccess["controlUiEnabled"] == true}
+	home := map[string]any{"homeDisk": r.targetHome, "computer": platformstate.Clear, "homeCheckpoint": platformstate.Clear, "homeMigration": platformstate.Clear}
+	if err := tx.Users.Patch(ctx, r.uid, map[string]any{"gateway": mirror, "home": home}, &platformstate.UserFence{Revision: r.u.Revision, HasGatewayID: true, GatewayID: &r.from}); err != nil {
+		return err
+	}
+	if err := tx.Gateways.DeleteAssignment(ctx, r.from, r.uid, &platformstate.GatewayAssignmentFence{Revision: r.prior.Revision, Epoch: &r.epoch, States: []string{"quiescing"}}); err != nil {
+		return err
+	}
+	if err := tx.Gateways.PatchAssignment(ctx, r.to, r.uid, map[string]any{"state": "serving", "updatedAt": at}, &platformstate.GatewayAssignmentFence{Revision: r.next.Revision, Epoch: &r.next.Epoch, States: []string{"migrating"}}); err != nil {
+		return err
+	}
+	for name, old := range map[string]map[string]any{"migration": r.u.Fences.Migration, "computerRecovery": r.u.Fences.ComputerRecovery, "restoreFence": r.u.Fences.RestoreFence} {
+		if err := tx.Users.SetFence(ctx, r.uid, name, platformstate.Clear, old); err != nil {
+			return err
+		}
+	}
+	if lease := maps.Clone(r.u.ActivationLease); len(lease) != 0 {
+		a := r.dst.Allocation
+		lease["targetGatewayId"] = r.to
+		if lease["status"] == "active" {
+			lease["recoveryReadyAt"] = at
+		}
+		if err := tx.Users.SetActivationLease(ctx, r.uid, lease, platformstate.ActivationLeaseFence{HasLeaseID: true, LeaseID: &a.LeaseID, HasGeneration: true, Generation: &a.Generation, Statuses: []string{textField(lease, "status")}}); err != nil {
+			return err
+		}
+	}
+	attempt["phase"], attempt["acknowledgedAt"] = "acknowledged", at
+	return r.patch(ctx, tx, "acknowledged", map[string]any{"restoreAttempt": attempt, "cutoverCommittedAt": at})
+}

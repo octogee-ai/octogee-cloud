@@ -135,6 +135,12 @@ func GuestInstalled(root platformstate.GatewayRoot, rt *platformstate.FleetRegis
 	return root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && rt != nil && rt.Release == *root.LiveRelease && GuestRunsRelease(root, rt, payload, now)
 }
 func GuestRunsRelease(root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, payload map[string]any, now int64) bool {
+	return guestReleaseMatches(root, rt, payload, now, false)
+}
+func RebuiltGuestInstalled(root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, payload map[string]any, now int64) bool {
+	return rt != nil && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && rt.Release == root.DesiredRelease && rt.VMHome["durableRebuildCandidate"] != nil && guestReleaseMatches(root, rt, payload, now, true)
+}
+func guestReleaseMatches(root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, payload map[string]any, now int64, allowPrepared bool) bool {
 	if root.GatewayClass != "isolated" || rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || !sourceSHAPattern.MatchString(asString(payload["openclawSourceSha"])) {
 		return false
 	}
@@ -151,7 +157,7 @@ func GuestRunsRelease(root platformstate.GatewayRoot, rt *platformstate.FleetReg
 		}
 	case "running":
 		heartbeat, ok := parseJSONNumberInt64(rt.Heartbeat["lastHeartbeatAt"])
-		if !ok || rt.VM["status"] != "RUNNING" || now-observed > 180000 || (rt.Lifecycle != "serving" && !(rt.Lifecycle == "provisioning" && root.LiveRelease == nil && rt.Release == 0 && root.DesiredRelease == 1)) || rt.Heartbeat["status"] != "ready" || heartbeat > now || now-heartbeat > 180000 || rt.OpenClawHealthyBuild != payload["openclawSourceSha"] {
+		if !ok || rt.VM["status"] != "RUNNING" || now-observed > 180000 || (rt.Lifecycle != "serving" && !(rt.Lifecycle == "provisioning" && (allowPrepared || root.LiveRelease == nil && rt.Release == 0 && root.DesiredRelease == 1))) || rt.Heartbeat["status"] != "ready" || heartbeat > now || now-heartbeat > 180000 || rt.OpenClawHealthyBuild != payload["openclawSourceSha"] {
 			return false
 		}
 	default:

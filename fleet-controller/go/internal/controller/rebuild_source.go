@@ -1,0 +1,207 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"reflect"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+)
+
+var errRebuildAck = errors.New("durable rebuild acknowledgement incomplete")
+
+func (r *rebuildRun) call(ctx context.Context, src bool, action string, body map[string]any) (map[string]any, error) {
+	if err := r.tx(ctx, nil); err != nil {
+		return nil, err
+	}
+	at := r.endpoint(src)
+	if action == "scheduler" && body["target"] == true {
+		at.MigrationID += "-declarations"
+		delete(body, "target")
+	}
+	out, err := r.d.surge.RebuildRequest(ctx, at, action, body, 330*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if action == "scheduler" {
+		if out["operationId"] != at.MigrationID || out["phase"] != body["phase"] || out["drained"] != true {
+			return nil, errRebuildAck
+		}
+		return out, nil
+	}
+	if out["migrationId"] != r.mig || out["slug"] != r.slug {
+		return nil, errRebuildAck
+	}
+	return out, nil
+}
+func (r *rebuildRun) resume(ctx context.Context, phase string) error {
+	out, err := r.call(ctx, false, "resume-fresh-target", map[string]any{"phase": phase, "assignmentEpoch": r.epoch + 1})
+	if err != nil {
+		return err
+	}
+	field := "resumed"
+	if phase == "check-support" {
+		field = "supported"
+	}
+	if out["phase"] != phase || number(out["assignmentEpoch"]) != int64(r.epoch+1) || out[field] != true {
+		return errRebuildAck
+	}
+	return nil
+}
+func (r *rebuildRun) begin(ctx context.Context) error {
+	if err := r.resume(ctx, "check-support"); err != nil {
+		return err
+	}
+	return r.tx(ctx, func(tx *platformstate.Store) error {
+		if _, err := r.plan(ctx, tx, nil); err != nil {
+			return err
+		}
+		now := r.d.now().UnixMilli()
+		if err := tx.Gateways.PatchAssignment(ctx, r.from, r.uid, map[string]any{"state": "quiescing", "updatedAt": now, "updatedByOperationId": r.id}, &platformstate.GatewayAssignmentFence{Revision: r.prior.Revision, Epoch: &r.epoch, States: []string{"serving"}}); err != nil {
+			return err
+		}
+		if err := tx.Users.SetFence(ctx, r.uid, "migration", map[string]any{"operationId": r.id, "state": "preparing", "startedAt": now}, "absent"); err != nil {
+			return err
+		}
+		return r.patch(ctx, tx, "quiescing", map[string]any{"status": "running", "startedAt": now, "firstStartedAt": now})
+	})
+}
+func (r *rebuildRun) checkpoint(ctx context.Context, disks map[string]any) error {
+	ids := nestedMap(r.u.ScheduleCheckpoint, "snapshot")["agentIds"]
+	if _, err := r.call(ctx, true, "scheduler", map[string]any{"phase": "hold", "agentIds": ids, "retainNonportable": true}); err != nil {
+		return err
+	}
+	out, err := r.call(ctx, true, "quiesce", map[string]any{"timeoutMs": 60000, "stopMattermost": true, "schedulerHandoff": true, "schedulerMigrationId": r.mig, "retainNonportable": true})
+	if err != nil {
+		return err
+	}
+	if out["drained"] != true || out["runningCount"] != float64(0) {
+		return errRebuildAck
+	}
+	exported, err := r.call(ctx, true, "scheduler", map[string]any{"phase": "export", "retainNonportable": true})
+	if err != nil {
+		return err
+	}
+	snap := nestedMap(exported, "snapshot")
+	if snap == nil || !reflect.DeepEqual(snap["agentIds"], exported["agentIds"]) {
+		return errRebuildAck
+	}
+	started := r.d.now().UnixMilli()
+	ack, err := r.call(ctx, true, "flush", map[string]any{"reason": "builder-durable-rebuild"})
+	if err != nil {
+		return err
+	}
+	if ack["ok"] != true || ack["workspaceCheckpoint"] != true {
+		return errRebuildAck
+	}
+	proof, err := r.proof(ctx, false)
+	if err != nil {
+		return err
+	}
+	if !reflect.DeepEqual(proof, disks) {
+		return errRebuildOwner
+	}
+	err = r.tx(ctx, func(tx *platformstate.Store) error {
+		at := r.d.now().UnixMilli()
+		if ack["systemConfigCommit"] != r.approval["configRevision"] {
+			return errRebuildApproval
+		}
+		observed := number(r.u.WorkspaceCheckpoint["observedAt"])
+		if observed < started || observed > at+5000 {
+			return errRebuildAck
+		}
+		plan, err := r.plan(ctx, tx, snap)
+		if err != nil {
+			return err
+		}
+		saved := map[string]any{"kind": "durable-rebuild", "expectedSystemConfigCommit": plan.Revision, "workspaceCommits": plan.Commits, "savedAt": at, "source": rebuildWriter(r.sr), "target": rebuildWriter(r.dr), "disks": disks}
+		if err := tx.ScheduleTransfers.Create(ctx, platformstate.ScheduleTransfer{UID: r.uid, MigrationID: r.mig, Slug: r.slug, SourceGatewayID: r.from, TargetGatewayID: r.to, SnapshotAt: at, NativeExport: map[string]any{"agentIds": snap["agentIds"], "snapshot": snap}, Records: []any{}, Skipped: []any{}}); err != nil {
+			return err
+		}
+		if err := tx.Users.SetFence(ctx, r.uid, "computerRecovery", map[string]any{"operationId": r.id, "gatewayId": r.from, "instanceId": r.sr.VM["instanceId"], "assignmentEpoch": r.epoch}, "absent"); err != nil {
+			return err
+		}
+		if err := tx.Gateways.PatchRoot(ctx, r.from, map[string]any{"desiredStatus": "paused", "updatedBy": r.id, "updatedAt": at}, &platformstate.GatewayRootFence{Revision: r.src.Revision}); err != nil {
+			return err
+		}
+		return r.patch(ctx, tx, "saved", map[string]any{"sourceRuntimeRecovery": saved})
+	})
+	if errors.Is(err, errRebuildApproval) {
+		return r.tx(ctx, func(tx *platformstate.Store) error { return r.patch(ctx, tx, "declined", nil) })
+	}
+	return err
+}
+func (r *rebuildRun) decline(ctx context.Context) error {
+	if _, err := r.call(ctx, true, "scheduler", map[string]any{"phase": "resume"}); err != nil {
+		return err
+	}
+	ack, err := r.call(ctx, true, "resume", map[string]any{})
+	if err != nil {
+		return err
+	}
+	if ack["resumed"] != true {
+		return errRebuildAck
+	}
+	return r.tx(ctx, func(tx *platformstate.Store) error {
+		if r.op.SourceRuntimeRecovery != nil || r.op.RestoreAttempt != nil {
+			return errRebuildOwner
+		}
+		now := r.d.now().UnixMilli()
+		if err := tx.Gateways.PatchAssignment(ctx, r.from, r.uid, map[string]any{"state": "serving", "updatedAt": now, "updatedByOperationId": r.id}, &platformstate.GatewayAssignmentFence{Revision: r.prior.Revision, Epoch: &r.epoch, States: []string{"quiescing"}}); err != nil {
+			return err
+		}
+		if err := tx.Users.SetFence(ctx, r.uid, "migration", platformstate.Clear, r.u.Fences.Migration); err != nil {
+			return err
+		}
+		return r.patch(ctx, tx, "failed", map[string]any{"status": "failed", "completedAt": now, "error": errRebuildApproval.Error()})
+	})
+}
+func activationScope(u *platformstate.PlatformUserRecord) map[string]any {
+	l := u.ActivationLease
+	if len(l) == 0 {
+		return nil
+	}
+	return map[string]any{"leaseId": l["leaseId"], "generation": l["generation"], "status": l["status"], "targetGatewayId": l["targetGatewayId"]}
+}
+func (r *rebuildRun) exclude(ctx context.Context) error {
+	vm, err := operateVM(ctx, r.d.vm, *r.src, *r.sr, "stop", func(ctx context.Context) error { return r.tx(ctx, nil) })
+	if err != nil {
+		return err
+	}
+	if vm.Status != "TERMINATED" {
+		return errRebuildOwner
+	}
+	if _, err = r.proof(ctx, false); err != nil {
+		return err
+	}
+	return r.tx(ctx, func(tx *platformstate.Store) error {
+		saved := maps.Clone(r.op.SourceRuntimeRecovery)
+		plan, err := r.plan(ctx, tx, nestedMap(r.transfer.NativeExport, "snapshot"))
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(saved["workspaceCommits"], plan.Commits) {
+			return errRebuildApproval
+		}
+		saved["targetSchedulerMigrationId"] = r.mig + "-declarations"
+		at := r.d.now().UnixMilli()
+		dispatch := map[string]any{"uid": r.uid, "slug": r.slug, "gatewayId": r.to, "fromGatewayId": r.from, "assignmentEpoch": r.epoch + 1, "operationId": r.id, "claimStartedAt": r.claim, "attemptId": fmt.Sprintf("%s-%d", r.id, r.claim), "dispatchClaimStartedAt": r.claim, "phase": "dispatched", "dispatchedAt": at, "targetRelease": r.op.Input["targetRelease"], "expectedSystemConfigCommit": plan.Revision, "workspaceCommits": plan.Commits, "freshRuntimeStores": true, "rebuildActivationScope": activationScope(r.u), "durableRebuildHomePromotion": map[string]any{"sourceHome": r.sourceHome, "targetHome": r.targetHome, "sourceInstanceId": r.sr.VM["instanceId"], "targetInstanceId": r.dr.VM["instanceId"]}}
+		handoff := map[string]any{"uid": r.uid, "slug": r.slug, "migrationId": r.mig, "fromGatewayId": r.from, "toGatewayId": r.to, "stageAfterCutover": true}
+		state := maps.Clone(r.sr.VM)
+		instance := maps.Clone(r.sr.VMInstance)
+		state["status"], state["stopReason"], state["updatedAt"], instance["replicas"] = "TERMINATED", "operator", at, 0
+		if err := tx.FleetRegistry.Patch(ctx, r.from, map[string]any{"vm": state, "vmInstance": instance}, &platformstate.FleetRegistryFence{Revision: r.sr.Revision}); err != nil {
+			return err
+		}
+		if err := tx.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: r.to, UID: r.uid, Slug: r.slug, State: "migrating", Source: "migrate-user", Epoch: r.epoch + 1, CreatedAt: at, UpdatedAt: at, UpdatedByOperationID: &r.id}); err != nil {
+			return err
+		}
+		if err := tx.Users.SetFence(ctx, r.uid, "restoreFence", dispatch, "absent"); err != nil {
+			return err
+		}
+		return r.patch(ctx, tx, "dispatched", map[string]any{"sourceRuntimeRecovery": saved, "schedulerHandoff": handoff, "restoreAttempt": dispatch})
+	})
+}

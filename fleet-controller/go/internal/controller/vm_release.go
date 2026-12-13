@@ -96,8 +96,11 @@ func deploymentInstance(o helm.UpsertInstanceOpts, root platformstate.GatewayRoo
 	return instance
 }
 func eligibleVM(root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, vm *compute.VmDescription) bool {
+	return rt != nil && rt.Lifecycle == "serving" && currentOwnerVM(root, rt, vm)
+}
+func currentOwnerVM(root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, vm *compute.VmDescription) bool {
 	return root.GatewayClass == "isolated" && root.DesiredStatus == "running" && root.RetirementClaim == nil && root.RuntimeRestartFence == nil && root.Allocation != nil && value(root.OwnerUID) != "" && value(root.BuilderSlug) != "" &&
-		rt != nil && rt.GatewayID == root.GatewayID && value(rt.Runtime) == "gce-vm" && rt.Lifecycle == "serving" && rt.VMBootRecovery == nil && rt.VMStopOnPark == nil && rt.VM["status"] == "RUNNING" &&
+		rt != nil && rt.GatewayID == root.GatewayID && value(rt.Runtime) == "gce-vm" && rt.VMBootRecovery == nil && rt.VMStopOnPark == nil && rt.VM["status"] == "RUNNING" &&
 		vm != nil && vm.Status == "RUNNING" && vm.ID != "" && rt.VM["instanceId"] == vm.ID && rt.VM["instanceName"] == vm.Name && rt.VM["zone"] == vm.Zone && rt.VM["internalIp"] == vm.InternalIP && vm.Metadata["gateway-id"] == root.GatewayID && vm.Metadata["octogee-owner-uid"] == *root.OwnerUID &&
 		rt.VMInstance["ownerUid"] == *root.OwnerUID && rt.VMInstance["builderSlug"] == *root.BuilderSlug && number(rt.VMInstance["replicas"]) == 1
 }
