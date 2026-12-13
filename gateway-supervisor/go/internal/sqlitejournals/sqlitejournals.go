@@ -247,7 +247,7 @@ func runSqliteQuery(filename string, timeout int, pragmaSQL string) ([]string, e
 		RawQuery: "mode=rw",
 	}).String()
 	sql := fmt.Sprintf("PRAGMA trusted_schema = OFF; PRAGMA busy_timeout = %s; SELECT '%s'; %s", strconv.Itoa(timeout), resultSentinel, pragmaSQL)
-	cmd := exec.Command("sqlite3", "-bail", "-batch", "-noheader", "-noinit", "--", uri, sql)
+	cmd := exec.Command("sqlite3", "-bail", "-batch", "-noheader", "-init", "/dev/null", "--", uri, sql)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

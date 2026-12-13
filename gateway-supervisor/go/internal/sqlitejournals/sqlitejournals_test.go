@@ -27,7 +27,7 @@ func createWalStore(t *testing.T, root, relative string) string {
 		t.Fatalf("MkdirAll: %v", err)
 	}
 	sql := "PRAGMA journal_mode = WAL; CREATE TABLE durable_state(value TEXT); INSERT INTO durable_state VALUES ('keep-me');"
-	cmd := exec.Command("sqlite3", "-bail", "-batch", "-noheader", "-noinit", "--", filename, sql)
+	cmd := exec.Command("sqlite3", "-bail", "-batch", "-noheader", "-init", "/dev/null", "--", filename, sql)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("sqlite3 createWalStore: %v: %s", err, string(out))
 	}
@@ -36,7 +36,7 @@ func createWalStore(t *testing.T, root, relative string) string {
 
 func readStoreModeAndValues(t *testing.T, filename string) (string, []string) {
 	t.Helper()
-	cmd := exec.Command("sqlite3", "-bail", "-batch", "-noheader", "-noinit", "-readonly", "--", filename, "PRAGMA journal_mode; SELECT value FROM durable_state;")
+	cmd := exec.Command("sqlite3", "-bail", "-batch", "-noheader", "-init", "/dev/null", "-readonly", "--", filename, "PRAGMA journal_mode; SELECT value FROM durable_state;")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("sqlite3 readStore: %v: %s", err, string(out))
