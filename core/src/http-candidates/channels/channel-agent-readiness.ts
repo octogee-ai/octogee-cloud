@@ -65,7 +65,9 @@ export function channelAgentReady(scope: ChannelAgentScope, snapshot: ReadinessS
   const accounts = record(record(snapshot.channels).channelAccounts).mattermost;
   return routed && Array.isArray(accounts) && accounts.some((value) => {
     const account = record(value);
-    return account.accountId === accountId && account.running === true && account.connected === true;
+    // Socket open can precede bot authentication. Older connectors omit lifecycle.
+    return account.accountId === accountId && account.running === true && account.connected === true &&
+      (account.lifecycle === undefined || account.lifecycle === "ready");
   });
 }
 
