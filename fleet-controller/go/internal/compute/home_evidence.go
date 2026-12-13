@@ -28,6 +28,9 @@ func (c *GCEVmClient) VerifyDetachedOwnerHome(ctx context.Context, home map[stri
 	if err := c.HTTP.doJSON(ctx, false, http.MethodGet, source, nil, &disk); err != nil {
 		return err
 	}
+	if size, ok := home["sizeGb"]; ok && fmt.Sprint(size) != disk.SizeGb {
+		return errors.New("retained disk capacity changed")
+	}
 	id, err := strconv.ParseUint(disk.ID, 10, 64)
 	if err != nil || id == 0 || disk.ID != home["id"] || disk.Name != name || disk.Labels["octogee-owner-uid"] != strings.ToLower(uid) || disk.Labels["octogee-storage"] != "customer-home" || len(disk.Users) != 0 {
 		return errors.New("retained home ownership or detachment unverified")

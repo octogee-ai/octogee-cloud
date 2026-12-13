@@ -22,6 +22,9 @@ type warmVM struct {
 	events []string
 }
 
+func (v *warmVM) List(context.Context, string, map[string]string) ([]compute.VmDescription, error) {
+	return []compute.VmDescription{v.state}, nil
+}
 func (v *warmVM) VerifiedGuestDisks(context.Context, compute.VmDescription, string, string) (compute.GuestDisks, error) {
 	return v.disks, nil
 }
@@ -63,7 +66,7 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	}
 	id, uid, source := "gw-alice", "u-alice", "shared-warm"
 	check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": source, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
-	home := map[string]any{"id": "33", "source": "projects/project/zones/zone/disks/home"}
+	home := map[string]any{"id": "33", "sizeGb": 30, "source": "projects/project/zones/zone/disks/home"}
 	check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "parked-fixture"}, func(tx *platformstate.Store) error {
 		check(tx.Gateways.DeleteAssignment(ctx, id, uid, nil))
 		check(tx.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: source, UID: uid, Slug: "alice", State: "serving", Epoch: 2, Source: "migrate-user", CreatedAt: 200, UpdatedAt: 200}))
@@ -150,14 +153,35 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 		t.Fatal("already-current requeued")
 	}
 	check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: source, Release: 1, CreatedAt: 1, CreatedBy: "fixture", Payload: payload, PayloadHash: helm.CanonicalFingerprint(payload)}))
-	check(db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "client", "placementAutomationYieldedAt": now, "sizingProfiles": map[string]any{"retained": map[string]any{"isolation": "isolated", "sizingTier": "s", "computer": map[string]any{"runtime": "gce-vm", "machineType": "e2-standard-4", "provisioningModel": "STANDARD", "bootDisk": map[string]any{"type": "pd-balanced", "sizeGb": 40}}}}}, ""))
+	check(db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "client", "placementAutomationYieldedAt": now, "sizingProfiles": map[string]any{"retained": map[string]any{"isolation": "isolated", "sizingTier": "s", "computer": map[string]any{"runtime": "gce-vm", "homeSizeGiB": 40, "machineType": "e2-standard-4", "provisioningModel": "STANDARD", "bootDisk": map[string]any{"type": "pd-balanced", "sizeGb": 40}}}}}, ""))
 	defer func() {
 		check(db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "fleet-controller", "placementAutomationYieldedAt": nil}, ""))
 	}()
 	lease := map[string]any{"status": "requested", "leaseId": "wake", "generation": 4, "sourceGatewayId": source, "sourceAssignmentEpoch": 2, "entitlementTier": "retained", "sizingTier": "s", "builderSlug": "alice"}
 	check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{Statuses: []string{"parked"}}))
-	check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeMigration": map[string]any{"phase": "complete", "preparedFor": map[string]any{"leaseId": "wake", "generation": 4, "sizingKey": "retained"}}}}, nil))
-	handler = adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: d.now, ReadSizingKey: func(context.Context, string) (string, error) { return "retained", nil }}).Handler()
+	d.releaseEnvironment = "test"
+	handler = adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: d.now, ReadSizingKey: func(context.Context, string) (string, error) { return "retained", nil }, VerifyHome: d.verifyHome}).Handler()
+	homeReq := func(suffix string, code int) {
+		t.Helper()
+		req := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/home/prepare"+suffix, strings.NewReader(`{"leaseId":"wake","generation":4,"sourceGatewayId":"shared-warm","sourceAssignmentEpoch":2,"sizingKey":"retained","sizingTier":"s"}`))
+		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != code {
+			t.Fatal(rec.Code, rec.Body.String())
+		}
+	}
+	homeReq("?dryRun=true", 200)
+	owner, err := db.Users.Get(ctx, uid)
+	check(err)
+	if owner.Home.HomeMigration != nil {
+		t.Fatal("dry preparation wrote state")
+	}
+	guest.disks.Home = map[string]any{"id": "77", "sizeGb": 30, "source": home["source"]}
+	homeReq("", 409)
+	guest.disks.Home = home
+	homeReq("", 200)
 	allocate := func(p string, code int) {
 		t.Helper()
 		req := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/isolated-gateway/allocate", strings.NewReader(`{"leaseId":"wake","generation":4,"sourceGatewayId":"shared-warm","sourceAssignmentEpoch":2,"sizingKey":"retained","sizingTier":"s"`+p+"}"))
@@ -171,6 +195,7 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	}
 	allocate(`,"parkedGateway":{"gatewayId":"gw-alice","generation":2}`, 409)
 	allocate("", 200)
+	homeReq("", 200)
 	allocate(`,"parkedGateway":{"gatewayId":"gw-alice","generation":3}`, 200)
 	root, err := db.Gateways.GetRoot(ctx, id)
 	check(err)

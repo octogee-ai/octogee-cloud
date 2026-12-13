@@ -45,6 +45,7 @@ type ServerDeps struct {
 
 	Auditor       *MutationAuditor
 	AccountMeta   *ResolvedUserAccountStore
+	VerifyHome    func(context.Context, platformstate.PlatformUserRecord, int64) error
 	ReadSizingKey func(context.Context, string) (string, error)
 	StateFeed     *StateChangeFeed
 	FleetEvents   *FleetEventHub
@@ -194,7 +195,7 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("POST /users/{uid}/activation-lease/return/retry", handleReturnRetry(&deps))
 	adminMux.HandleFunc("POST /users/{uid}/isolated-gateway/allocate", handleAllocate(&deps))
 	adminMux.HandleFunc("POST /users/{uid}/isolated-gateway/repark", handleEnqueueUserAction(&deps, "repark-isolated-gateway", http.StatusAccepted))
-	adminMux.HandleFunc("POST /users/{uid}/home/prepare", handleEnqueueUserAction(&deps, "prepare-user-home", http.StatusAccepted))
+	adminMux.HandleFunc("POST /users/{uid}/home/prepare", handlePrepareHome(&deps))
 
 	adminMux.HandleFunc("POST /users/{uid}/runtime-reset", handleEnqueueUserAction(&deps, "runtime-reset", http.StatusAccepted))
 	adminMux.HandleFunc("POST /users/{uid}/placement-migrations", handlePlacementMove(&deps))

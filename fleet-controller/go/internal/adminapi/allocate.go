@@ -12,6 +12,7 @@ import (
 )
 
 type allocationRequest struct {
+	controller                    bool
 	uid, lease, source, key, tier string
 	generation, epoch             int
 	refresh                       bool
@@ -53,7 +54,7 @@ func (q allocationRequest) apply(ctx context.Context, deps *ServerDeps, dry bool
 		}
 		var result map[string]any
 		err = deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "disposable-gateway.allocate", ReadOnly: dry}, func(tx *platformstate.Store) error {
-			if err := checkClientPlacement(ctx, tx); err != nil {
+			if err := checkPlacementOwner(ctx, tx, q.controller); err != nil {
 				return err
 			}
 			current, err := tx.Users.Get(ctx, q.uid)

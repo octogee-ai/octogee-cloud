@@ -546,6 +546,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			ReadGatewayPodDiagnosticsBatch: diagBatch,
 			ReviewBuilderOwnerProduct:      reviewProduct,
 			ReadSizingKey:                  readSizingKey,
+			VerifyHome:                     deployments.verifyHome,
 			ProvisionGatewayAuthSecret: func(ctx context.Context, id, sa string) error {
 				_, err := authEnsurer.EnsureGatewayAuthSecret(ctx, namespace, id, "", "")
 				return err
