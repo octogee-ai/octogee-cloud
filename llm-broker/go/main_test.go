@@ -7,70 +7,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/octogee-ai/octogee-cloud/llm-broker/go/internal/model"
 	"github.com/octogee-ai/octogee-cloud/llm-broker/go/internal/pgstore"
 )
-
-func TestParsePreStopSleepCommand(t *testing.T) {
-	valid := []struct {
-		args []string
-		want time.Duration
-	}{
-		{[]string{"sh", "-c", "sleep 15"}, 15 * time.Second},
-		{[]string{"/bin/sh", "-c", "sleep 0"}, 0},
-		{[]string{"sh", "-c", "sleep 1.5"}, 1500 * time.Millisecond},
-		{[]string{"sh", "-c", "sleep 2s"}, 2 * time.Second},
-		{[]string{"sh", "-c", "sleep   0.25s"}, 250 * time.Millisecond},
-	}
-	for _, tc := range valid {
-		d, ok := parsePreStopSleepCommand(tc.args)
-		if !ok || d != tc.want {
-			t.Fatalf("parsePreStopSleepCommand(%v) = (%v, %v), want (%v, true)", tc.args, d, ok, tc.want)
-		}
-	}
-
-	invalid := [][]string{
-		{"sh"},
-		{"sh", "-c"},
-		{"sh", "-c", "sleep 15", "extra"},
-		{"sh", "-lc", "sleep 15"},
-		{"sh", "-c", "sleep 15; id"},
-		{"sh", "-c", "sleep -5"},
-		{"sh", "-c", "sleep 15m"},
-		{"sh", "-c", "echo hi"},
-		{"sh", "-c", " sleep 15"},
-		{"sh", "-c", "sleep 15 && true"},
-	}
-	for _, args := range invalid {
-		if d, ok := parsePreStopSleepCommand(args); ok {
-			t.Fatalf("parsePreStopSleepCommand(%v) unexpectedly accepted (%v)", args, d)
-		}
-	}
-
-	validNode := [][]string{
-		{"node", "dist/main.js"},
-		{"/usr/bin/node", "./dist/main.js"},
-		{"/usr/local/bin/node", "/workspace/llm-broker/dist/main.js"},
-	}
-	for _, args := range validNode {
-		if !isAllowedNodeEntrypointInvocation(args) {
-			t.Fatalf("isAllowedNodeEntrypointInvocation(%v) = false, want true", args)
-		}
-	}
-	invalidNode := [][]string{
-		{"node"},
-		{"node", "-e", "process.exit(0)"},
-		{"node", "dist/other.js"},
-		{"node", "dist/main.js", "--extra"},
-	}
-	for _, args := range invalidNode {
-		if isAllowedNodeEntrypointInvocation(args) {
-			t.Fatalf("isAllowedNodeEntrypointInvocation(%v) = true, want false", args)
-		}
-	}
-}
 
 func TestLoggerJSONFormattingAndSanitization(t *testing.T) {
 	var buf bytes.Buffer

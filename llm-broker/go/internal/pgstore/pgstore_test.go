@@ -16,10 +16,12 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/octogee-ai/octogee-cloud/llm-broker/go/internal/model"
 )
 
@@ -215,10 +217,60 @@ func TestSha256TtlLruCacheAndCachedTokenStore(t *testing.T) {
 }
 
 func TestInMemoryUsageLedgerContracts(t *testing.T) {
-	ctx := context.Background()
-	ledger := NewInMemoryUsageLedger()
+	checkUsageLedger(t, NewInMemoryUsageLedger())
+}
+
+func TestPostgresUsageLedgerContracts(t *testing.T) {
+	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("requires disposable PostgreSQL")
+	}
+	ddl, err := exec.CommandContext(t.Context(), "node", "--input-type=module", "-e", `import {PLATFORM_STATE_MIGRATIONS as migrations} from "../../../../core/src/platform-state/postgres/migrations.ts";
+ for (const migration of migrations) console.log(migration.sql);`).CombinedOutput()
+	if err != nil {
+		t.Fatalf("platform migrations: %v: %s", err, ddl)
+	}
+	ctx := t.Context()
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	const schema = "broker_ledger_contract"
+	if _, err := tx.Exec(ctx, "CREATE SCHEMA "+schema+"; SET LOCAL search_path TO "+schema+"; "+string(ddl)); err != nil {
+		t.Fatal(err)
+	}
+	checkUsageLedger(t, NewPostgresUsageLedger(tx, schema))
+}
+
+func checkUsageLedger(t *testing.T, ledger UsageLedger) {
+	t.Helper()
+	ctx := t.Context()
 	now := int64(1700000000000)
 	uid := "owner-1"
+
+	for _, tc := range []struct{ start, want int64 }{{now, 1}, {now, 2}, {now + 60000, 1}, {now, 2}} {
+		if got, err := ledger.ReserveRequest(ctx, uid, tc.start); err != nil || got != tc.want {
+			t.Fatalf("request at %d: count=%d want=%d err=%v", tc.start, got, tc.want, err)
+		}
+	}
+	grant := model.OwnerModelBrokerGrant{Rail: "house"}
+	if _, err := ledger.PutOwnerGrant(ctx, uid, grant, now); err != nil {
+		t.Fatal(err)
+	}
+	if g, err := ledger.GetOwnerGrant(ctx, uid); err != nil || g == nil || g.Grant.Rail != grant.Rail || g.UpdatedAt != now {
+		t.Fatalf("stored grant: %+v err=%v", g, err)
+	}
+	for _, want := range []bool{true, false} {
+		if got, err := ledger.DeleteOwnerGrant(ctx, uid); err != nil || got != want {
+			t.Fatalf("delete grant: deleted=%t want=%t err=%v", got, want, err)
+		}
+	}
 
 	bal1, err := ledger.AdjustBalance(ctx, model.AdjustBalanceInput{
 		OwnerUID:       uid,
@@ -300,16 +352,25 @@ func TestInMemoryUsageLedgerContracts(t *testing.T) {
 		t.Fatalf("Record idempotent: applied=%v err=%v", applied2, err)
 	}
 
-	balAfter, _ := ledger.ReadBalance(ctx, uid)
+	balAfter, err := ledger.ReadBalance(ctx, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if balAfter != 4.5 {
 		t.Fatalf("unexpected balance after debit: %v", balAfter)
 	}
-	fbAfter, _ := ledger.ReadFundedBudgetLedger(ctx, "starter")
+	fbAfter, err := ledger.ReadFundedBudgetLedger(ctx, "starter")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if fbAfter.ChargeUsd != 0.5 || fbAfter.RequestCount != 1 {
 		t.Fatalf("unexpected funded budget after record: %+v", fbAfter)
 	}
 
-	summary, _ := ledger.ReadOwnerUsageSummary(ctx, uid, now)
+	summary, err := ledger.ReadOwnerUsageSummary(ctx, uid, now)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if summary.Window.RequestCount != 1 || summary.BalanceUsd != 4.5 {
 		t.Fatalf("unexpected owner summary: %+v", summary)
 	}
@@ -318,12 +379,20 @@ func TestInMemoryUsageLedgerContracts(t *testing.T) {
 	ev2.EventID = "ev-2"
 	ev2.BalanceDebitOwner = nil
 	ev2.FundedBudget = nil
-	_, _ = ledger.Record(ctx, ev2)
-	page1, _ := ledger.ListUsageEvents(ctx, model.ListUsageEventsInput{AfterSeq: 0, Limit: 1})
+	if ok, err := ledger.Record(ctx, ev2); err != nil || !ok {
+		t.Fatalf("second record: applied=%t err=%v", ok, err)
+	}
+	page1, err := ledger.ListUsageEvents(ctx, model.ListUsageEventsInput{AfterSeq: 0, Limit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(page1.Events) != 1 || page1.NextSeq != 1 {
 		t.Fatalf("unexpected page1: %+v", page1)
 	}
-	page2, _ := ledger.ListUsageEvents(ctx, model.ListUsageEventsInput{AfterSeq: page1.NextSeq, Limit: 10})
+	page2, err := ledger.ListUsageEvents(ctx, model.ListUsageEventsInput{AfterSeq: page1.NextSeq, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(page2.Events) != 1 || page2.Events[0].EventID != "ev-2" {
 		t.Fatalf("unexpected page2: %+v", page2)
 	}

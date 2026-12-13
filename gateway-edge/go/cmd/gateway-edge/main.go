@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -137,32 +136,8 @@ func Run(ctx context.Context, opts Options) error {
 	}
 }
 
-func isSupportedGatewayEdgeInvocation(args []string) bool {
-	if len(args) <= 1 {
-		return true
-	}
-	base := filepath.Base(args[0])
-	rest := args[1:]
-	if (base == "node" || base == "docker-entrypoint.sh") && len(rest) == 1 && (rest[0] == "dist/gateway-edge/src/main.js" || strings.HasSuffix(rest[0], "/dist/gateway-edge/src/main.js")) {
-		return true
-	}
-	if len(rest) == 1 && (rest[0] == "gateway-edge" || rest[0] == "dist/gateway-edge/src/main.js" || strings.HasSuffix(rest[0], "/dist/gateway-edge/src/main.js")) {
-		return true
-	}
-	if len(rest) >= 1 && filepath.Base(rest[0]) == "docker-entrypoint.sh" {
-		rest = rest[1:]
-		if len(rest) == 0 {
-			return true
-		}
-	}
-	if len(rest) == 2 && filepath.Base(rest[0]) == "node" && (rest[1] == "dist/gateway-edge/src/main.js" || strings.HasSuffix(rest[1], "/dist/gateway-edge/src/main.js")) {
-		return true
-	}
-	return false
-}
-
 func main() {
-	if !isSupportedGatewayEdgeInvocation(os.Args) {
+	if len(os.Args) > 1 {
 		fmt.Fprintf(os.Stderr, "unsupported gateway-edge arguments: %v\n", os.Args[1:])
 		os.Exit(2)
 	}

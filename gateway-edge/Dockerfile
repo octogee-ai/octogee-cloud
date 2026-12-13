@@ -35,8 +35,6 @@ RUN test -n "$OS_PACKAGE_REFRESH" && apt-get update && apt-get upgrade -y \
 COPY deploy/cloud-sql/octogee-pg-server-ca.pem /etc/ssl/certs/octogee-postgres-ca.pem
 COPY --from=gitleaks-builder /go/bin/gitleaks /usr/local/bin/gitleaks
 COPY --from=go-builder /out/octogee-gateway-edge /usr/local/bin/octogee-gateway-edge
-RUN ln -sfn /usr/local/bin/octogee-gateway-edge /usr/local/bin/node \
-    && ln -sfn /usr/local/bin/octogee-gateway-edge /usr/local/bin/docker-entrypoint.sh
 WORKDIR /workspace/gateway-edge
 COPY gateway-edge/agent-import-gitleaks.toml ./agent-import-gitleaks.toml
 USER 1000:1000

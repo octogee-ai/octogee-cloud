@@ -4,15 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
-	"regexp"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -24,40 +20,6 @@ import (
 	"github.com/octogee-ai/octogee-cloud/llm-broker/go/internal/model"
 	"github.com/octogee-ai/octogee-cloud/llm-broker/go/internal/pgstore"
 )
-
-var preStopSleepPattern = regexp.MustCompile(`^sleep\s+([0-9]+(?:\.[0-9]+)?)s?$`)
-
-func parsePreStopSleepCommand(osArgs []string) (time.Duration, bool) {
-	if len(osArgs) != 3 || osArgs[1] != "-c" {
-		return 0, false
-	}
-	match := preStopSleepPattern.FindStringSubmatch(osArgs[2])
-	if len(match) != 2 {
-		return 0, false
-	}
-	seconds, err := strconv.ParseFloat(match[1], 64)
-	if err != nil || math.IsNaN(seconds) || math.IsInf(seconds, 0) || seconds < 0 {
-		return 0, false
-	}
-	maxSeconds := float64(math.MaxInt64) / float64(time.Second)
-	if seconds > maxSeconds {
-		return 0, false
-	}
-	return time.Duration(seconds * float64(time.Second)), true
-}
-
-func runSleep(d time.Duration) int {
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer stop()
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return 0
-	case <-ctx.Done():
-		return 0
-	}
-}
 
 func buildAppDeps(
 	getenv func(string) string,
@@ -301,33 +263,7 @@ func run(ctx context.Context, getenv func(string) string, logger *Logger, onList
 	}
 }
 
-func isAllowedNodeEntrypointInvocation(osArgs []string) bool {
-	if len(osArgs) != 2 {
-		return false
-	}
-	switch filepath.Clean(osArgs[1]) {
-	case "dist/main.js", "/workspace/llm-broker/dist/main.js":
-		return true
-	default:
-		return false
-	}
-}
-
 func main() {
-	switch filepath.Base(os.Args[0]) {
-	case "sh":
-		dur, ok := parsePreStopSleepCommand(os.Args)
-		if !ok {
-			fmt.Fprintln(os.Stderr, "preStop shim accepts only: -c 'sleep <duration>'")
-			os.Exit(2)
-		}
-		os.Exit(runSleep(dur))
-	case "node":
-		if !isAllowedNodeEntrypointInvocation(os.Args) {
-			fmt.Fprintln(os.Stderr, "node entrypoint shim accepts only: dist/main.js")
-			os.Exit(2)
-		}
-	}
 	logger, err := NewLogger("llm-broker", os.Getenv, os.Stdout)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
