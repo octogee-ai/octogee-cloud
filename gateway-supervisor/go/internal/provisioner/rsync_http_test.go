@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -76,7 +77,7 @@ func TestNativeRsyncSigned(t *testing.T) {
 		case "/internal/fleet/assignment-roster":
 			fmt.Fprint(w, `{"assignments":[{"uid":"u","epoch":1,"state":"quiescing"}]}`)
 		case "/internal/fleet/agent-anchors/read":
-			fmt.Fprint(w, `{"anchors":[{"agentId":"octogee-alice-coach","storeId":"test","schema":"test"}]}`)
+			fmt.Fprint(w, `{"anchors":[{"agentId":"octogee-alice-coach","storeId":"11111111-aaaa-bbbb-cccc-dddddddddddd","schema":"test"}]}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -211,5 +212,56 @@ func TestNativeRsyncSigned(t *testing.T) {
 	call(to, "activate-import", map[string]any{"migrationId": "mig", "slug": "alice"}, 409)
 	if len(to.Runtime.MountedUsers()) > 0 || HasMountedMarker(filepath.Join(dst, "customers"), "alice") {
 		t.Fatal("unproven activation")
+	}
+}
+func TestRsyncTargetClaimBinding(t *testing.T) {
+	ctx := t.Context()
+	var changed atomic.Bool
+	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			http.Error(w, "bad", 400)
+			return
+		}
+		if r.URL.Path != "/internal/fleet/agent-anchors/read" || body["gatewayId"] != "dst" || body["revisionId"] != "dst" ||
+			body["uid"] != nil || body["slug"] != "alice" || body["migrationId"] != "mig-test" {
+			t.Error("unexpected target request", body)
+			http.Error(w, "bad", 400)
+			return
+		}
+		started := 12345
+		if changed.Load() {
+			started++
+		}
+		fmt.Fprintf(w, `{"assignment":{"uid":"u1","state":"quiescing","epoch":0},"migration":{"migrationId":"mig-test","sourceGatewayId":"src","sourceEpoch":0,"claimStartedAt":%d},"sharedToShared":true,"anchors":[{"agentId":"octogee-alice-coach","storeId":"11111111-aaaa-bbbb-cccc-dddddddddddd","schema":"coach"}]}`, started)
+	}))
+	defer broker.Close()
+	fixture := filepath.Join(t.TempDir(), "fixture")
+	if err := os.WriteFile(fixture, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	env := func(key string) string {
+		switch key {
+		case "OCTOGEE_API_SA_TOKEN_PATH", "OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH":
+			return fixture
+		case "FLEET_BROKER_URL", "OCTOGEE_API_URL":
+			return broker.URL
+		case "POD_UID":
+			return "pod1"
+		}
+		return ""
+	}
+	m := &MigrationHTTPState{GatewayID: "dst", LookupEnv: env, Lifecycle: &LifecycleService{Broker: NewProvisionerBroker("dst", "dst", env, broker.Client())}}
+	handoff, workspace, err := m.handoff(ctx, transferScope{"mig-test", "alice", "final"}, false, t.TempDir(), nil)
+	if err != nil || workspace.Custody.UID != "u1" || workspace.Custody.Epoch != nil || len(handoff.Anchors) != 1 || len(workspace.Agents) != 1 {
+		t.Fatal(err, workspace)
+	}
+	if err := handoff.Current(ctx); err != nil {
+		t.Fatal(err)
+	}
+	changed.Store(true)
+	if handoff.Current(ctx) == nil || workspace.Current(ctx) == nil {
+		t.Fatal("accepted a replaced migration claim")
 	}
 }

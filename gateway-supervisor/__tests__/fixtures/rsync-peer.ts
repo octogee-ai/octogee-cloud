@@ -1,7 +1,7 @@
 // Linux-only peer for the Go transfer contract tests. Exercise the bundled
 // provisioner's real TLS endpoint, daemon launch and source argument builder.
 import { execFileSync } from "node:child_process";
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { once } from "node:events";
 import { reserveLoopbackPort, rsyncTlsConnectProgram } from "../../lib/migration-rsync-tls.js";
@@ -11,6 +11,22 @@ import { startRsyncTransport, stopRsyncDaemon, writeRsyncDaemonConfig } from "..
 async function run() {
   const [, , operation, tmpDir, root, port] = process.argv;
   const host = "127.0.0.1";
+  if (operation === "capture-identity" || operation === "restore-identity") {
+    const { captureTargetWorkspaceIdentities, restoreTargetWorkspaceIdentities } = await import("../../lib/migration-activation-manifest.js");
+    const custody = { migrationId: "mig-test", uid: "u1", gatewayId: "shared-a", podUid: "pod1" };
+    const agents = ["octogee-alice-coach", "octogee-alice-proj-app1-coach"];
+    const privateWorkspaces = new Set([agents[1]!]);
+    const file = path.join(tmpDir, "witness.json");
+    if (operation === "capture-identity") {
+      const value = await captureTargetWorkspaceIdentities("alice", agents, root, custody, privateWorkspaces);
+      await writeFile(file, JSON.stringify(value));
+    } else {
+      await restoreTargetWorkspaceIdentities(JSON.parse(await readFile(file, "utf8")), "alice", agents, root, {
+        custody, privateWorkspaces, assertCurrent: async () => {},
+      });
+    }
+    return;
+  }
   if (operation === "export-anchor") {
     const { exportAgentStoreSnapshots } = await import("../../lib/agent-store-snapshot.js");
     const id = "octogee-alice-coach";

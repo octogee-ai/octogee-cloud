@@ -2,6 +2,7 @@ package provisioner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -137,4 +138,68 @@ func TestNativeRsyncTypeScriptAnchors(t *testing.T) {
 		call("prepare-anchor", stage, landing)
 		check(filepath.Join(landing, ".octogee-import", "mig-test"))
 	})
+}
+func TestNativeRsyncTypeScriptIdentity(t *testing.T) {
+	peer := os.Getenv("OCTOGEE_RSYNC_TS_PEER")
+	if peer == "" {
+		t.Skip("requires isolated TypeScript peer")
+	}
+	ctx := t.Context()
+	root, tmp := t.TempDir(), t.TempDir()
+	call := func(action string) {
+		t.Helper()
+		if raw, err := exec.CommandContext(ctx, "node", peer, action, tmp, root).CombinedOutput(); err != nil {
+			t.Fatalf("TS %s: %v %s", action, err, raw)
+		}
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := filepath.Join(root, "customers/alice")
+	private := filepath.Join(dir, ".system/project-coaches/app1")
+	check(os.MkdirAll(private, 0700))
+	workspace := filepath.Join(dir, "IDENTITY.md")
+	project := filepath.Join(private, "IDENTITY.md")
+	raw := []byte("original 🪶\n")
+	check(os.WriteFile(workspace, raw, 0600))
+	ids := []string{"octogee-alice-coach", "octogee-alice-proj-app1-coach"}
+	plan := sourcetransferstage.WorkspacePlan{
+		Root: root, Slug: "alice", Agents: ids, Private: map[string]bool{ids[1]: true},
+		Custody: sourcetransferstage.IdentityCustody{MigrationID: "mig-test", UID: "u1", GatewayID: "shared-a", PodUID: "pod1"},
+		Current: func(ctx context.Context) error { return ctx.Err() },
+	}
+	file := filepath.Join(tmp, "witness.json")
+	native, err := plan.Capture(ctx)
+	check(err)
+	call("capture-identity")
+	encoded, err := os.ReadFile(file)
+	check(err)
+	var other sourcetransferstage.WorkspaceIdentities
+	check(json.Unmarshal(encoded, &other))
+	replace := func() {
+		check(os.WriteFile(workspace, []byte("updated"), 0600))
+		check(os.WriteFile(project, []byte("added"), 0600))
+	}
+	verify := func() {
+		data, err := os.ReadFile(workspace)
+		check(err)
+		if !slices.Equal(raw, data) {
+			t.Fatal("lost workspace identity")
+		}
+		if _, err := os.Lstat(project); !os.IsNotExist(err) {
+			t.Fatal("added project identity survived")
+		}
+	}
+	replace()
+	check(plan.Restore(ctx, other))
+	verify()
+	encoded, err = json.Marshal(native)
+	check(err)
+	check(os.WriteFile(file, encoded, 0600))
+	replace()
+	call("restore-identity")
+	verify()
 }

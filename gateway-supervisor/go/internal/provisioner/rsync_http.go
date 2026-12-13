@@ -13,9 +13,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
-	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
 )
 
 type transferScope struct{ migration, slug, mode string }
@@ -332,7 +330,7 @@ func (m *MigrationHTTPState) sourceCustody(ctx context.Context, slug string) (tr
 		if a.UID != uid {
 			continue
 		}
-		if result.uid != "" || a.State != "serving" && a.State != "quiescing" || a.Epoch <= 0 {
+		if result.uid != "" || a.State != "serving" && a.State != "quiescing" || a.Epoch < 0 || a.RestorePending {
 			return result, staleSource
 		}
 		result.uid, result.epoch = uid, a.Epoch
@@ -344,33 +342,13 @@ func (m *MigrationHTTPState) sourceCustody(ctx context.Context, slug string) (tr
 }
 
 func (m *MigrationHTTPState) exportSources(ctx context.Context, p transferRequest) ([]sourcetransferstage.TransferSource, error) {
-	custody, err := m.sourceCustody(ctx, p.slug)
+	claim, err := m.transferClaim(ctx, p.transferScope, true)
 	if err != nil {
 		return nil, err
 	}
-	agents := map[string]bool{}
-	if p.mode == "pre" {
-		input := fleetbroker.ReadAgentAnchorsInput{Slug: p.slug, UID: custody.uid}
-		if m.Lifecycle.Isolated {
-			input.MigrationID = p.migration
-		}
-		anchors, err := m.Lifecycle.Broker.Base.ReadAgentAnchors(ctx, input)
-		if err != nil {
-			return nil, err
-		}
-		for _, a := range anchors.Anchors {
-			if a.AgentID == "octogee-unmatched-route" {
-				continue
-			}
-			if !sysconfig.AgentIDBelongsToConfigOwner(a.AgentID, p.slug) || agents[a.AgentID] {
-				return nil, staleSource
-			}
-			agents[a.AgentID] = true
-		}
-	}
 	var sources []sourcetransferstage.TransferSource
-	for id := range agents {
-		sources = append(sources, sourcetransferstage.TransferSource{Cwd: m.OpenClawDir, Path: filepath.Join("agents", id)})
+	for _, a := range claim.roster.Anchors {
+		sources = append(sources, sourcetransferstage.TransferSource{Cwd: m.OpenClawDir, Path: filepath.Join("agents", a.AgentID)})
 	}
 	parents := []string{"customers", "git-metadata"}
 	if p.mode == "keys" {
@@ -388,7 +366,7 @@ func (m *MigrationHTTPState) exportSources(ctx context.Context, p transferReques
 	if _, _, err = sourcetransferstage.AdmitSourceTree(m.OpenClawDir, p.slug, sources); err != nil {
 		return nil, err
 	}
-	if current, err := m.sourceCustody(ctx, p.slug); err != nil || current != custody {
+	if err := m.stillCurrent(p.transferScope, true, claim)(ctx); err != nil {
 		return nil, staleSource
 	}
 	return sources, nil
