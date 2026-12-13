@@ -14,7 +14,6 @@ const serviceImagesWithIgnoredScripts = [
   "gateway-edge/Dockerfile",
   "fleet-controller/Dockerfile",
   "llm-broker/Dockerfile",
-  "provisioning-service/Dockerfile",
   "platform-api/Dockerfile",
 ];
 

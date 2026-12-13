@@ -61,7 +61,6 @@ describe("workspace dependency repository contract", () => {
       "llm-broker",
       "gateway-edge",
       "fleet-controller",
-      "provisioning-service",
     ]) {
       const image = dockerfile(`${service}/Dockerfile`);
       const builder = dockerStage(image, "builder");

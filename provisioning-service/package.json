@@ -6,11 +6,11 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "start": "node dist/src/main.js",
-    "typecheck": "tsc --noEmit -p tsconfig.spec.json",
-    "test": "vitest run",
-    "conformance": "vitest run --config vitest.conformance.config.ts"
+    "build": "mkdir -p dist && (cd go && CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o ../dist/provisioning-service .)",
+    "start": "./dist/provisioning-service",
+    "typecheck": "tsc --noEmit -p tsconfig.conformance.json && (cd go && test -z \"$(gofmt -l .)\" && go vet ./...)",
+    "test": "(cd go && go test -race -timeout 120s ./...) && vitest run --passWithNoTests",
+    "conformance": "npm run build && vitest run --config vitest.conformance.config.ts"
   },
   "dependencies": {
     "@octogee/core": "workspace:*",

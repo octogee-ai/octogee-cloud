@@ -3,6 +3,6 @@
   "compilerOptions": {
     "noEmit": true
   },
-  "include": ["src/**/*.ts", "conformance/**/*.ts", "*.config.ts"],
+  "include": ["conformance/**/*.ts", "*.config.ts"],
   "exclude": ["node_modules", "dist"]
 }
