@@ -263,6 +263,10 @@ func handleCreateGateway(deps *ServerDeps) http.HandlerFunc {
 			writeClientError(w, http.StatusBadRequest, errInvalidRequest, `gatewayClass must be "shared" or "isolated"`)
 			return
 		}
+		if len(gwID) > 32 || gwClass == "shared" && (!strings.HasPrefix(gwID, "shared-") || strings.Contains(strings.TrimPrefix(gwID, "shared-"), "-")) {
+			writeClientError(w, http.StatusBadRequest, errInvalidRequest, "invalid gateway ID for class")
+			return
+		}
 		imageProfile, _ := body["imageProfile"].(string)
 		expectedProfile := "standard"
 		if gwClass == "isolated" {
@@ -325,7 +329,22 @@ func handleCreateGateway(deps *ServerDeps) http.HandlerFunc {
 			},
 		}
 		var outResp map[string]any
-		if respondMutationOutcome(w, r, deps.Auditor, input, http.StatusAccepted, nil, func(_ AuditClaim) (map[string]any, MutationClassification, error) {
+		checkAvailable := func() (bool, int, any, error) {
+			existing, err := deps.Store.Gateways.GetRoot(ctx, gwID)
+			if err != nil {
+				return false, 0, nil, err
+			}
+			if existing != nil {
+				return true, http.StatusConflict, map[string]any{"error": "gateway already exists", "gatewayId": gwID}, nil
+			}
+			return false, 0, nil, nil
+		}
+		if respondMutationOutcome(w, r, deps.Auditor, input, http.StatusAccepted, checkAvailable, func(_ AuditClaim) (map[string]any, MutationClassification, error) {
+			if conflict, status, body, err := checkAvailable(); err != nil {
+				return nil, MutationClassification{Outcome: "failed", Error: err.Error()}, err
+			} else if conflict {
+				return nil, MutationClassification{Outcome: "failed", Error: "gateway already exists"}, &HTTPRefusalError{Status: status, Body: body.(map[string]any)}
+			}
 			if deps.ProvisionGatewayAuthSecret != nil {
 				if pErr := deps.ProvisionGatewayAuthSecret(ctx, gwID, gwSA); pErr != nil {
 					return nil, MutationClassification{Outcome: "failed", Error: pErr.Error()}, pErr
