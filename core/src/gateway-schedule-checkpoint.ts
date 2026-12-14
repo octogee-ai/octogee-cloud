@@ -133,7 +133,9 @@ interface CheckpointRequest extends GatewayCheckpointScope {
   snapshot: NativeScheduleCheckpoint;
 }
 
-function ownsAssignment(user: PlatformUserRecord, assignment: GatewayAssignment, input: GatewayCheckpointScope): boolean {
+type GatewayWriterScope = Omit<GatewayCheckpointScope, "observedAt">;
+
+function ownsAssignment(user: PlatformUserRecord, assignment: GatewayAssignment, input: GatewayWriterScope): boolean {
   return !!user.slug && user.gateway?.gatewayId === input.gatewayId &&
     assignment.slug === user.slug && assignment.epoch === input.assignmentEpoch;
 }
@@ -170,7 +172,7 @@ async function activeFences(tx: PlatformStateTransaction, user: PlatformUserReco
 type CheckpointOwner = { user: Stored<PlatformUserRecord>; assignment: GatewayAssignment };
 
 async function checkpointOwner(
-  tx: PlatformStateTransaction, input: GatewayCheckpointScope,
+  tx: PlatformStateTransaction, input: GatewayWriterScope,
 ): Promise<CheckpointOwner | GatewayCheckpointRefusal> {
   const { gatewayId, uid } = input;
   const [root, runtime, user, assignment] = await Promise.all([
@@ -216,6 +218,36 @@ export async function recordGatewayScheduleCheckpoint(input: CheckpointRequest):
   });
 }
 
+
+export type GatewayScheduleRestoreRefusal =
+  GatewayCheckpointRefusal | "gateway_not_shared" | "schedule_transfer_unresolved" | "nothing_to_restore";
+
+export type GatewayScheduleRestore = { snapshot: NativeScheduleCheckpoint } | GatewayScheduleRestoreRefusal;
+
+export function scheduleRestoreOperationId(gatewayId: string, uid: string, assignmentEpoch: number, podUid: string): string {
+  return `restore-${createHash("sha256").update(JSON.stringify([gatewayId, uid, assignmentEpoch, podUid])).digest("hex").slice(0, 32)}`;
+}
+
+export async function readGatewayScheduleRestore(input: GatewayWriterScope): Promise<GatewayScheduleRestore> {
+  const { store, gatewayId, uid, assignmentEpoch, pod } = input;
+  return store.transaction({ label: "gateway-schedule-checkpoint.restore" }, async (tx): Promise<GatewayScheduleRestore> => {
+    const owner = await checkpointOwner(tx, input);
+    if (typeof owner === "string") return owner;
+    const { user, assignment } = owner;
+    if ((await tx.gateways.roots.get(gatewayId))?.gatewayClass !== "shared") return "gateway_not_shared";
+    if (assignment.state !== "serving") return "assignment_not_serving";
+    if ((await activeFences(tx, user)).length) return "user_fenced";
+    if ((await tx.users.scheduleTransfers.listUnrestored()).some(row => row.uid === uid)) return "schedule_transfer_unresolved";
+    const stored = user.scheduleCheckpoint;
+    const recorded = stored && parseScheduleCheckpoint(stored.snapshot);
+    if (!stored || !recorded || stored.gatewayId !== gatewayId || stored.assignmentEpoch !== assignmentEpoch ||
+        stored.podUid === pod.podUid || !recorded.jobs.length || !schedulesBelongTo(assignment.slug, recorded)) {
+      return "nothing_to_restore";
+    }
+    const { retainedJobIds: _retained, ...portable } = recorded;
+    return { snapshot: { ...portable, operationId: scheduleRestoreOperationId(gatewayId, uid, assignmentEpoch, pod.podUid) } };
+  });
+}
 
 export function parseWorkspaceCheckpoint(value: unknown): Readonly<Record<string, string>> | null {
   if (!isRecord(value) || typeof value.workspace !== "string") return null;

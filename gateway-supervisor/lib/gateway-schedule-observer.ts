@@ -7,7 +7,7 @@ import { schedulerHandoffAgentIds } from "./agent-roster-deletion.js";
 
 type CheckpointInput = {
   rpc: Pick<GatewayRpcClient, "configGet" | "schedulerMigration" | "watchScheduleInventory">;
-  broker: Pick<FleetBrokerClient, "assignmentRoster" | "assignedUsers" | "recordScheduleCheckpoint">;
+  broker: Pick<FleetBrokerClient, "assignmentRoster" | "assignedUsers" | "recordScheduleCheckpoint" | "recordedSchedules">;
   log(message: string): void;
   onConfigChange?(): void;
 };
@@ -67,23 +67,62 @@ export async function checkpointGatewaySchedules(
   }
 }
 
+async function restoreRecordedSchedules(input: CheckpointInput, owner: ScheduleOwner): Promise<void> {
+  const { snapshot } = await input.broker.recordedSchedules({ uid: owner.uid, assignmentEpoch: owner.assignmentEpoch });
+  const { operationId, agentIds } = snapshot;
+  const staged = await input.rpc.schedulerMigration({ operationId, phase: "stage", agentIds, snapshot });
+  if (!staged.drained) throw new Error("scheduler did not stage the recorded schedules");
+  let failure: unknown = new Error("scheduler did not activate the recorded schedules");
+  try {
+    if ((await input.rpc.schedulerMigration({ operationId, phase: "activate", agentIds })).drained) return;
+  } catch (error) {
+    failure = error;
+  }
+  await input.rpc.schedulerMigration({ operationId, phase: "abort", agentIds });
+  throw failure;
+}
+
+async function recoverRecordedSchedules(input: CheckpointInput, owner: ScheduleOwner, signal?: AbortSignal): Promise<boolean> {
+  try {
+    await restoreRecordedSchedules(input, owner);
+    input.log(`[gateway-schedules] restored recorded schedules for ${owner.slug}`);
+    return await captureScheduleOwner(input, owner, signal);
+  } catch (error) {
+    input.log(`[gateway-schedules] schedule restore failed for ${owner.slug}: ${error instanceof Error ? error.message : String(error)}`);
+    return false;
+  }
+}
+
+async function settleRefusedOwner(
+  input: CheckpointInput, owner: ScheduleOwner, signal: AbortSignal | undefined, settled: SettledOwners, firstThisGeneration: boolean,
+): Promise<boolean> {
+  settled.owners.set(owner.uid, { generation: settled.generation, at: Date.now() });
+  if (firstThisGeneration && await recoverRecordedSchedules(input, owner, signal)) {
+    settled.logged.delete(owner.uid);
+    return true;
+  }
+  if (settled.logged.has(owner.uid)) return true;
+  settled.logged.add(owner.uid);
+  return false;
+}
+
+function recentlySettled(last: { generation: number; at: number } | undefined, generation: number): boolean {
+  return last?.generation === generation && Date.now() - last.at < SETTLED_OWNER_RECHECK_MS;
+}
+
 async function auditScheduleOwner(
   input: CheckpointInput, owner: ScheduleOwner, signal?: AbortSignal, settled?: SettledOwners,
 ): Promise<void> {
   const last = settled?.owners.get(owner.uid);
   const generation = settled?.generation ?? 0;
-  if (last && last.generation === generation && Date.now() - last.at < SETTLED_OWNER_RECHECK_MS) return;
+  if (recentlySettled(last, generation)) return;
   try {
     if (await captureScheduleOwner(input, owner, signal)) {
       settled?.owners.set(owner.uid, { generation, at: Date.now() });
       settled?.logged.delete(owner.uid);
     }
   } catch (error) {
-    if (settled && missingRecordedJobs(error)) {
-      settled.owners.set(owner.uid, { generation, at: Date.now() });
-      if (settled.logged.has(owner.uid)) return;
-      settled.logged.add(owner.uid);
-    }
+    if (settled && missingRecordedJobs(error) && await settleRefusedOwner(input, owner, signal, settled, last?.generation !== generation)) return;
     input.log(`[gateway-schedules] checkpoint failed for ${owner.slug}: ${error instanceof Error ? error.message : String(error)}`);
   }
 }

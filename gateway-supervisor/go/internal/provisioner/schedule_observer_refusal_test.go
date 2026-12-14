@@ -53,6 +53,9 @@ func TestScheduleObserverCapturesOnlyAfterSchedulerEvents(t *testing.T) {
 				return
 			}
 			w.WriteHeader(http.StatusNoContent)
+		case "/internal/fleet/schedule-restore":
+			w.WriteHeader(http.StatusConflict)
+			fmt.Fprint(w, `{"error":"schedule_restore_refused","reason":"user_fenced"}`)
 		default:
 			t.Error("unexpected broker call", r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)

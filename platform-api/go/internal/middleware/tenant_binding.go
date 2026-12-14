@@ -82,6 +82,7 @@ var SelfScopedInternalBrokerRoutes = map[string]struct{}{
 	"/internal/fleet/configured-builder-bootstrap":           {},
 	"/internal/fleet/ephemeral-writer/claim":                 {},
 	"/internal/fleet/schedule-checkpoint":                    {},
+	"/internal/fleet/schedule-restore":                       {},
 	"/internal/fleet/workspace-checkpoint":                   {},
 	"/internal/fleet/builder-identity":                       {},
 	"/internal/fleet/npm-registry-credentials":               {},

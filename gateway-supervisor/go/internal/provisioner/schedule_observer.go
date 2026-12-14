@@ -150,6 +150,46 @@ func missingRecordedJobs(err error) bool {
 	return errors.As(err, &httpErr) && httpErr.Status == http.StatusConflict && strings.Contains(httpErr.Message, "schedule_checkpoint_missing_jobs")
 }
 
+func restoreRecordedSchedules(ctx context.Context, deps ScheduleObserverDeps, owner scheduleOwner) error {
+	snapshot, err := deps.Broker.RecordedSchedules(ctx, owner.UID, owner.AssignmentEpoch)
+	if err != nil {
+		return err
+	}
+	operationID, _ := snapshot["operationId"].(string)
+	agentIDs := snapshot["agentIds"]
+	staged, err := deps.RPC.SchedulerMigration(ctx, map[string]any{"operationId": operationID, "phase": "stage", "agentIds": agentIDs, "snapshot": snapshot})
+	if err != nil {
+		return err
+	}
+	if drained, _ := staged["drained"].(bool); !drained {
+		return errors.New("scheduler did not stage the recorded schedules")
+	}
+	activated, err := deps.RPC.SchedulerMigration(ctx, map[string]any{"operationId": operationID, "phase": "activate", "agentIds": agentIDs})
+	if drained, _ := activated["drained"].(bool); err == nil && drained {
+		return nil
+	}
+	if err == nil {
+		err = errors.New("scheduler did not activate the recorded schedules")
+	}
+	if _, abortErr := deps.RPC.SchedulerMigration(ctx, map[string]any{"operationId": operationID, "phase": "abort", "agentIds": agentIDs}); abortErr != nil {
+		return errors.Join(err, abortErr)
+	}
+	return err
+}
+
+func recoverRecordedSchedules(ctx context.Context, deps ScheduleObserverDeps, owner scheduleOwner) bool {
+	err := restoreRecordedSchedules(ctx, deps, owner)
+	if err == nil {
+		deps.Log("[gateway-schedules] restored recorded schedules for " + owner.Slug)
+		var done bool
+		if done, err = captureScheduleOwner(ctx, deps, owner); err == nil {
+			return done
+		}
+	}
+	deps.Log(fmt.Sprintf("[gateway-schedules] schedule restore failed for %s: %v", owner.Slug, err))
+	return false
+}
+
 const settledOwnerRecheck = 10 * time.Minute
 
 type settledCapture struct {
@@ -187,11 +227,13 @@ func checkpointGatewaySchedules(ctx context.Context, deps ScheduleObserverDeps, 
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		firstThisGeneration := true
 		if settled != nil {
 			last, ok := settled.owners[owner.UID]
 			if ok && last.generation == settled.generation && time.Since(last.at) < settledOwnerRecheck {
 				continue
 			}
+			firstThisGeneration = !ok || last.generation != settled.generation
 		}
 		done, err := captureScheduleOwner(ctx, deps, owner)
 		if err == nil {
@@ -203,6 +245,10 @@ func checkpointGatewaySchedules(ctx context.Context, deps ScheduleObserverDeps, 
 		}
 		if settled != nil && missingRecordedJobs(err) {
 			settled.owners[owner.UID] = settledCapture{settled.generation, time.Now()}
+			if firstThisGeneration && recoverRecordedSchedules(ctx, deps, owner) {
+				delete(settled.logged, owner.UID)
+				continue
+			}
 			if settled.logged[owner.UID] {
 				continue
 			}

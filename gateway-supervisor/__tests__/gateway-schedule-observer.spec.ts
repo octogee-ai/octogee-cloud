@@ -70,6 +70,9 @@ it("retries an owner refused for missing recorded schedules only on an inventory
     operationId, phase, agentIds, drained: true, snapshot: { version: 1, operationId, agentIds, jobs: [], scratch: [] },
   }));
   const recordScheduleCheckpoint = vi.fn(async () => { if (refuse) throw refusal; });
+  const recordedSchedules = vi.fn(async (): Promise<never> => {
+    throw new FleetBrokerHttpError('fleet-broker POST /internal/fleet/schedule-restore → 409 {"reason":"user_fenced"}', 409, null);
+  });
   const assignedUsers = vi.fn(async () => [{ uid: "u-a", slug: "alice" }] as never);
   const log = vi.fn();
   const observer = startGatewayScheduleObserver({
@@ -86,6 +89,7 @@ it("retries an owner refused for missing recorded schedules only on an inventory
       assignmentRoster: async () => [{ uid: "u-a", epoch: 2, state: "serving" }],
       assignedUsers,
       recordScheduleCheckpoint,
+      recordedSchedules,
     },
     log,
   }, 5);
@@ -166,3 +170,111 @@ it("captures an unchanged owner only after a scheduler event, and a newly assign
     observer.close();
   }
 });
+
+it("restores the recorded schedules once per scheduler event when the replacement pod is refused for missing them", async () => {
+  const alice = workspaceDefaultAgentId("alice");
+  const recorded = { id: "job-daily", agentId: alice, enabled: true, name: "Daily", state: { nextRunAtMs: 1 } };
+  const refusal = new FleetBrokerHttpError(
+    'fleet-broker POST /internal/fleet/schedule-checkpoint → 409 {"error":"schedule_checkpoint_writer_conflict","reason":"schedule_checkpoint_missing_jobs"}',
+    409, null,
+  );
+  let live: typeof recorded[] = [];
+  let conflict = true;
+  let notify: ((event: GatewayInventoryEvent) => void) | undefined;
+  const phases: string[] = [];
+  const schedulerMigration = vi.fn(async ({ phase, operationId, agentIds = [], snapshot }: SchedulerMigrationRequest) => {
+    phases.push(phase);
+    if (phase === "stage") {
+      if (conflict) throw new Error("Cron migration target job conflict");
+      expect(snapshot).toEqual({ version: 1, operationId, agentIds, jobs: [recorded], scratch: [] });
+    }
+    if (phase === "activate") live = [recorded];
+    return { operationId, phase, agentIds, drained: true, snapshot: { version: 1, operationId, agentIds, jobs: live, scratch: [] } };
+  });
+  const recordScheduleCheckpoint = vi.fn(async ({ snapshot }: { snapshot: { jobs: unknown[] } }) => {
+    if (!snapshot.jobs.length) throw refusal;
+  });
+  const recordedSchedules = vi.fn(async () => ({
+    snapshot: { version: 1 as const, operationId: "restore-op", agentIds: [alice], jobs: [recorded], scratch: [] },
+  }));
+  const assignedUsers = vi.fn(async () => [{ uid: "u-a", slug: "alice" }] as never);
+  const log = vi.fn();
+  const observer = startGatewayScheduleObserver({
+    rpc: {
+      schedulerMigration,
+      watchScheduleInventory: async (listener: (event: GatewayInventoryEvent) => void, signal: AbortSignal) => {
+        notify = listener;
+        listener("connected");
+        await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+      },
+      configGet: async () => ({ config: { agents: { list: [{ id: alice }] } }, hash: "hash", appliedConfigHash: "hash", configRevisionHash: "hash" }),
+    },
+    broker: { assignmentRoster: async () => [{ uid: "u-a", epoch: 2, state: "serving" }], assignedUsers, recordScheduleCheckpoint, recordedSchedules },
+    log,
+  }, 5);
+  const ticks = async (n: number) => {
+    const seen = assignedUsers.mock.calls.length;
+    await vi.waitFor(() => expect(assignedUsers.mock.calls.length).toBeGreaterThan(seen + n));
+  };
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    await vi.waitFor(() => expect(recordedSchedules).toHaveBeenCalledTimes(1));
+    await ticks(10);
+    expect(recordedSchedules).toHaveBeenCalledWith({ uid: "u-a", assignmentEpoch: 2 });
+    expect(phases).toEqual(["checkpoint", "stage"]);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("schedule restore failed for alice: Cron migration target job conflict"));
+
+    vi.setSystemTime(Date.now() + 11 * 60_000);
+    await vi.waitFor(() => expect(phases).toEqual(["checkpoint", "stage", "checkpoint"]));
+    await ticks(10);
+    expect(recordedSchedules).toHaveBeenCalledTimes(1);
+
+    conflict = false;
+    notify?.("cron.inventory.changed");
+    await vi.waitFor(() => expect(recordScheduleCheckpoint).toHaveBeenLastCalledWith(expect.objectContaining({
+      uid: "u-a", snapshot: expect.objectContaining({ jobs: [recorded] }),
+    })));
+    expect(phases).toEqual(["checkpoint", "stage", "checkpoint", "checkpoint", "stage", "activate", "checkpoint"]);
+    await ticks(10);
+    expect(recordedSchedules).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+    observer.close();
+  }
+});
+
+it("aborts a staged restore that the scheduler cannot activate", async () => {
+  const alice = workspaceDefaultAgentId("alice");
+  const phases: string[] = [];
+  const schedulerMigration = vi.fn(async ({ phase, operationId, agentIds = [] }: SchedulerMigrationRequest) => {
+    phases.push(phase);
+    return { operationId, phase, agentIds, drained: phase !== "activate", snapshot: { version: 1, operationId, agentIds, jobs: [], scratch: [] } };
+  });
+  const log = vi.fn();
+  const observer = startGatewayScheduleObserver({
+    rpc: {
+      schedulerMigration,
+      watchScheduleInventory: async (listener: (event: GatewayInventoryEvent) => void, signal: AbortSignal) => {
+        listener("connected");
+        await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+      },
+      configGet: async () => ({ config: { agents: { list: [{ id: alice }] } }, hash: "hash", appliedConfigHash: "hash", configRevisionHash: "hash" }),
+    },
+    broker: {
+      assignmentRoster: async () => [{ uid: "u-a", epoch: 2, state: "serving" }],
+      assignedUsers: async () => [{ uid: "u-a", slug: "alice" }] as never,
+      recordScheduleCheckpoint: async () => {
+        throw new FleetBrokerHttpError("409 schedule_checkpoint_missing_jobs", 409, null);
+      },
+      recordedSchedules: async () => ({ snapshot: { version: 1 as const, operationId: "restore-op", agentIds: [alice], jobs: [{ id: "j", agentId: alice }], scratch: [] } }),
+    },
+    log,
+  }, 5);
+  try {
+    await vi.waitFor(() => expect(phases).toEqual(["checkpoint", "stage", "activate", "abort"]));
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("schedule restore failed for alice: scheduler did not activate the recorded schedules"));
+  } finally {
+    observer.close();
+  }
+});
+

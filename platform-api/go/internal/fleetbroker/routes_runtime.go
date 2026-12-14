@@ -59,6 +59,9 @@ func registerRuntimeAndAnchorRoutes(mux *http.ServeMux, deps FleetDeps) {
 	mux.HandleFunc("POST /schedule-checkpoint", func(w http.ResponseWriter, r *http.Request) {
 		handleUserCheckpoint(w, r, deps, "scheduleCheckpoint")
 	})
+	mux.HandleFunc("POST /schedule-restore", func(w http.ResponseWriter, r *http.Request) {
+		handleScheduleRestore(w, r, deps)
+	})
 	mux.HandleFunc("POST /workspace-checkpoint", func(w http.ResponseWriter, r *http.Request) {
 		handleUserCheckpoint(w, r, deps, "workspaceCheckpoint")
 	})
