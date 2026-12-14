@@ -448,6 +448,42 @@ func TestServerLeavesMobileRoutesUnmountedWithoutTheDashboard(t *testing.T) {
 	}
 }
 
+func TestMetricsMiddlewareLetsAStreamedResponseFlushBeforeTheHandlerReturns(t *testing.T) {
+	release := make(chan struct{})
+	edge := httptest.NewServer(metricsMiddleware(metrics.NewEdgeMetrics(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "first")
+		_ = http.NewResponseController(w).Flush()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+		_, _ = io.WriteString(w, "second")
+	})))
+	t.Cleanup(edge.Close)
+	t.Cleanup(func() { close(release) })
+
+	got := make(chan string, 1)
+	go func() {
+		resp, err := edge.Client().Get(edge.URL + "/api/stream")
+		if err != nil {
+			got <- err.Error()
+			return
+		}
+		defer resp.Body.Close()
+		buf := make([]byte, len("first"))
+		_, _ = io.ReadFull(resp.Body, buf)
+		got <- string(buf)
+	}()
+	select {
+	case first := <-got:
+		if first != "first" {
+			t.Fatalf("first bytes = %q", first)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("flushed bytes did not reach the client before the handler returned")
+	}
+}
+
 func TestServerSharesThePhonesRequestLimitBetweenHTTPAndItsSockets(t *testing.T) {
 	env := map[string]string{
 		"GATEWAY_ID":                        "gw-mobile",
