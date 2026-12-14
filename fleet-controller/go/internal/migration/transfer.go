@@ -35,7 +35,7 @@ func trustedClaim(task *platformstate.MigrationTransferTask, expected platformst
 		task.LeaseOwner != nil && *task.LeaseOwner == *expected.LeaseOwner && task.LeasePod != nil && *task.LeasePod == *expected.LeasePod && task.LeaseRestartCount != nil && *task.LeaseRestartCount == *expected.LeaseRestartCount && task.LeaseExpiresAt != nil && *task.LeaseExpiresAt > now
 }
 
-func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, target surge.SurgePod, mode string) error {
+func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, target surge.SurgePod, mode string) (err error) {
 	if w.Client == nil || w.DB == nil || w.Now == nil || w.Pod.UID == "" || w.Pod.Name == "" || w.RestartCount < 0 || w.Check == nil || w.PrepareStores == nil ||
 		(mode != "keys" && mode != "pre" && mode != "final") || in.OperationID == "" || in.MigrationID != "mig-"+in.OperationID || in.From == in.To || in.UID == "" || in.Epoch < 0 || len(in.Anchors) == 0 || in.ClaimStartedAt < 1 {
 		return errors.New("missing transfer authority")
@@ -108,6 +108,15 @@ func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, targ
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if err == nil || ctx.Err() == nil {
+			return
+		}
+		release, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		reason := "controller stopped during transfer"
+		err = errors.Join(err, w.DB.MigrationTasks.Finish(release, task.ID, claim, w.Now().UnixMilli(), &reason))
+	}()
 	check := func(ctx context.Context) error {
 		if err := w.Check(ctx, in); err != nil {
 			return err
