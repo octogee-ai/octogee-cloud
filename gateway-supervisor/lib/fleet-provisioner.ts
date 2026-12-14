@@ -534,6 +534,7 @@ export function cancelRemovedEviction(
 }
 
 export interface StartedFleetController {
+  sharedAutosave: { released: () => Promise<boolean>; mounted: (slug: string) => boolean };
   stop: () => Promise<void>;
 
 whenReady: Promise<void>;
@@ -3116,7 +3117,11 @@ export async function startFleetController(
     `[fleet] listening on 0.0.0.0:${boundPort}; gatewayId=${opts.gatewayId}; reconcile-loop=${reconcileLoopStatus}`,
   );
 
-return {
+  return {
+    sharedAutosave: {
+      released: surgeReadiness.released,
+      mounted: slug => runtime.mountedCustomers.includes(slug),
+    },
     port: boundPort,
     whenReady,
     stop: async () => {
