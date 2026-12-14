@@ -122,6 +122,10 @@ type KubernetesTokenReviewer struct {
 	mu         sync.Mutex
 	cache      map[string]cacheEntry
 	cacheOrder []string
+
+	clientMu    sync.Mutex
+	clientCAPEM string
+	caClient    *http.Client
 }
 
 func NewKubernetesTokenReviewer(opts KubernetesTokenReviewerOptions) *KubernetesTokenReviewer {
@@ -307,27 +311,7 @@ func (r *KubernetesTokenReviewer) defaultTransport(ctx context.Context, req Toke
 
 	client := r.httpClient
 	if client == nil {
-		var tlsConfig *tls.Config
-		if req.CAPEM != "" {
-			pool := x509.NewCertPool()
-			if pool.AppendCertsFromPEM([]byte(req.CAPEM)) {
-				tlsConfig = &tls.Config{
-					RootCAs:    pool,
-					MinVersion: tls.VersionTLS12,
-				}
-			}
-		}
-		transport := &http.Transport{
-			TLSClientConfig: tlsConfig,
-		}
-		defer transport.CloseIdleConnections()
-		client = &http.Client{
-			Transport: transport,
-			Timeout:   defaultReviewTimeout,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
+		client = r.clientForCA(req.CAPEM)
 	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, req.URL, bytes.NewReader(payload))
@@ -358,6 +342,36 @@ func (r *KubernetesTokenReviewer) defaultTransport(ctx context.Context, req Toke
 		Status: httpResp.StatusCode,
 		Body:   parsed,
 	}, nil
+}
+
+func (r *KubernetesTokenReviewer) clientForCA(caPEM string) *http.Client {
+	r.clientMu.Lock()
+	defer r.clientMu.Unlock()
+	if r.caClient != nil && r.clientCAPEM == caPEM {
+		return r.caClient
+	}
+	if r.caClient != nil {
+		r.caClient.CloseIdleConnections()
+	}
+	var tlsConfig *tls.Config
+	if caPEM != "" {
+		pool := x509.NewCertPool()
+		if pool.AppendCertsFromPEM([]byte(caPEM)) {
+			tlsConfig = &tls.Config{
+				RootCAs:    pool,
+				MinVersion: tls.VersionTLS12,
+			}
+		}
+	}
+	r.clientCAPEM = caPEM
+	r.caClient = &http.Client{
+		Transport: &http.Transport{TLSClientConfig: tlsConfig},
+		Timeout:   defaultReviewTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	return r.caClient
 }
 
 func sha256Hex(value string) string {
