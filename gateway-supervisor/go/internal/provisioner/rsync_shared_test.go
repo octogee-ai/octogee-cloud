@@ -437,6 +437,14 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 			delete(finalize, "configTransferMode")
 			finalize["preserveSource"], finalize["acknowledgeBuilderHandoff"] = true, true
 			finalize["loadStrategy"] = "expedited"
+			if held {
+				call(target, finish, finalize, 409)
+				if runtime.patches != 0 || alive.Load() || dirExists(filepath.Join(root, "agents")) {
+					t.Fatal("held import accepted preserveSource")
+				}
+				delete(finalize, "preserveSource")
+				delete(finalize, "loadStrategy")
+			}
 			call(target, finish, finalize, 409)
 			if runtime.patches != 1 {
 				t.Fatal("runtime patch not committed before Git failure")

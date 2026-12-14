@@ -178,6 +178,7 @@ func rosterDigest(claim transferClaim) [sha256.Size]byte {
 }
 
 type stageReceipt struct {
+	Preserve    bool
 	Attempt     string
 	Manifest    [sha256.Size]byte
 	Expedited   bool

@@ -28,6 +28,9 @@ func (m *MigrationHTTPState) sharedCandidate(p transferRequest) bool {
 		return false
 	}
 	if m.Lifecycle.Isolated {
+		if v, seen := p.body["preserveSource"]; seen && v != true {
+			return false
+		}
 		if p.body["rpcPhase"] == "push-rsync-state" {
 			return m.Lifecycle.IsConfiguredUser(p.slug) && p.body["includeActivationManifest"] == true && p.body["anchorOnly"] == nil && p.body["workspaceAnchorCommit"] == nil && p.body["workspaceAnchorProjectCommits"] == nil
 		}
@@ -106,6 +109,7 @@ func (m *MigrationHTTPState) finishShared(ctx context.Context, p transferRequest
 	}
 	if d.builder != nil {
 		d.builder.attempt = p.attemptID
+		d.builder.preserve = p.body["preserveSource"] == true
 	}
 	if landing == "" && d.tx == nil {
 		return errRefuseStage

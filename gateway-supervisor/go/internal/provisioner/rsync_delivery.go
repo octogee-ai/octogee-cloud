@@ -258,7 +258,7 @@ func (d *sharedDelivery) rollback(ctx context.Context) error {
 
 func (d *sharedDelivery) install(ctx context.Context, landing string, expedited bool) error {
 	m := d.m
-	if !m.untouchedTarget(ctx, d.scope.slug) {
+	if d.builder != nil && d.builder.preserve && d.builder.held || !m.untouchedTarget(ctx, d.scope.slug) {
 		return errRefuseStage
 	}
 	var live []string
@@ -301,6 +301,7 @@ func (d *sharedDelivery) install(ctx context.Context, landing string, expedited 
 			return errors.Join(errRefuseStage, d.rollback(ctx))
 		}
 		tx.Attempt = d.builder.attempt
+		tx.Preserve = d.builder.preserve
 		if d.builder.held {
 			if err := tx.mark("attaching"); err != nil {
 				return err
@@ -514,7 +515,7 @@ func (d *sharedDelivery) publish(ctx context.Context, landing string, expedited 
 		}
 	} else if d.tx.Phase == "files" {
 		return errors.Join(errRefuseStage, d.rollback(ctx))
-	} else if d.tx.Expedited != expedited || d.builder != nil && d.tx.Attempt != d.builder.attempt {
+	} else if d.tx.Expedited != expedited || d.builder != nil && (d.tx.Attempt != d.builder.attempt || d.tx.Preserve != d.builder.preserve) {
 		return errRefuseStage
 	} else if d.tx.Phase == "attaching" {
 		if d.builder == nil {

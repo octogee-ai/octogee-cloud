@@ -32,6 +32,7 @@ type builderHandoff struct {
 var commitSHA = regexp.MustCompile("^[a-f0-9]{40}$")
 
 type builderAdmission struct {
+	preserve     bool
 	resumeSource bool
 	claim        identity.UserClaimRecord
 	req          surgeopenclaw.MigrationRequest
@@ -207,10 +208,11 @@ func (m *MigrationHTTPState) builderControl(w http.ResponseWriter, r *http.Reque
 // attempt. Receipt-only reads above must never change process or disk state.
 func (m *MigrationHTTPState) retryBuilder(ctx context.Context, p transferRequest) (builderHandoff, error) {
 	d, err := m.openSharedDelivery(ctx, p.transferScope, m.finalCandidate.ops)
-	if err != nil || d.tx == nil || d.builder == nil || d.tx.Attempt != p.attemptID || d.tx.Expedited != (p.body["loadStrategy"] == "expedited") {
+	if err != nil || d.tx == nil || d.builder == nil || d.tx.Attempt != p.attemptID || d.tx.Preserve != (p.body["preserveSource"] == true) || d.tx.Expedited != (p.body["loadStrategy"] == "expedited") {
 		return builderHandoff{}, errRefuseStage
 	}
 	d.builder.attempt = p.attemptID
+	d.builder.preserve = d.tx.Preserve
 	if err = d.publish(ctx, "", d.tx.Expedited); err != nil {
 		return builderHandoff{}, err
 	}

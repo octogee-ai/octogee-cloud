@@ -275,6 +275,19 @@ func (m *MigrationHTTPState) HandleFinishRsyncImport(w http.ResponseWriter, r *h
 		busyImport(w)
 		return
 	}
+	if p.body["preserveSource"] == true && m.Lifecycle.Isolated {
+		if s.finalClaim == nil {
+			busyImport(w)
+			return
+		}
+		b, err := m.builderAdmission(r.Context(), p.transferScope, *s.finalClaim)
+		if err != nil || b.held {
+			// The retained-source transfer is only legal on a target that
+			// finished normal startup. No live files or roster are touched.
+			busyImport(w)
+			return
+		}
+	}
 	select {
 	case <-s.listener.done:
 	case <-time.After(2 * time.Second):
