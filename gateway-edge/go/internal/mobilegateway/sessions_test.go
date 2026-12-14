@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawcontrol"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/ws"
 )
 
@@ -203,5 +205,19 @@ func TestMobileSocketRefusesASessionForAnAgentThePlatformRefuses(t *testing.T) {
 	case sent := <-f.requests:
 		t.Fatalf("gateway received %v", sent)
 	default:
+	}
+}
+
+func TestMobileSocketHoldsAPhoneToItsOwnInFlightLimit(t *testing.T) {
+	f := newPairingFixture(t)
+	c := f.operator()
+	f.unanswered.Store(true)
+	for i := 0; i < openclawcontrol.MobileMaxInFlight; i++ {
+		f.send(c, map[string]any{"type": "req", "id": fmt.Sprintf("h%d", i), "method": "health", "params": map[string]any{}})
+	}
+	f.send(c, map[string]any{"type": "req", "id": "over", "method": "health", "params": map[string]any{}})
+	reply := readFrame(t, c)
+	if reply["id"] != "over" || reply["ok"] != false || !strings.Contains(fmt.Sprint(reply["error"]), "inflight-limited") {
+		t.Fatalf("phone received %v", reply)
 	}
 }

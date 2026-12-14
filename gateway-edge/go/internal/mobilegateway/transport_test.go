@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -77,6 +78,7 @@ type pairingFixture struct {
 	connects    chan map[string]any
 	requests    chan map[string]any
 	withhold    bool
+	unanswered  atomic.Bool
 	rotation    chan struct{}
 	browserLn   *ws.PipeListener
 }
@@ -164,6 +166,9 @@ func (f *pairingFixture) serveNative(w http.ResponseWriter, r *http.Request) {
 		var frame map[string]any
 		_ = json.Unmarshal(data, &frame)
 		if frame["method"] != "connect" {
+			if f.unanswered.Load() {
+				continue
+			}
 			f.answer(c, frame)
 			continue
 		}
