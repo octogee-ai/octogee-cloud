@@ -254,7 +254,7 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 		}
 		write(src, "applied-fingerprints.json", `{"alice":"abcdefabcdef0123"}`)
 		write(src, "secrets/mattermost-accounts.json", `{"alice-coach":"fixture"}`)
-		write(src, "openclaw.json", fmt.Sprintf(`{"agents":{"entries":{"octogee-alice-coach":{"workspace":%q}}},"channels":{"mattermost":{"accounts":{"alice-coach":{}}}},"bindings":[{"agentId":"octogee-alice-coach","match":{"channel":"mattermost","accountId":"alice-coach"}}]}`, filepath.Join(src, "customers/alice")))
+		write(src, "openclaw.json", fmt.Sprintf(`{"agents":{"entries":{"octogee-alice-coach":{"workspace":%q}}},"channels":{"mattermost":{"accounts":{"alice-coach":{"allowFrom":["abcdefghijklmnopqrstuvwxyz"],"groupAllowFrom":["abcdefghijklmnopqrstuvwxyz"]}}}},"bindings":[{"agentId":"octogee-alice-coach","match":{"channel":"mattermost","accountId":"alice-coach"}}]}`, filepath.Join(src, "customers/alice")))
 	}
 	seed(t, src)
 	dst := t.TempDir()
@@ -788,7 +788,7 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 	// Shared config at the state root must never override the live roster.
 	write(src, "system_config/openclaw.json", fmt.Sprintf(`{
 		"agents":{"entries":{"octogee-alice-coach":{"workspace":%q},"octogee-alice-proj-tide-coach":{"workspace":%q}}},
-		"channels":{"mattermost":{"accounts":{"alice-coach":{},"alice-proj-tide":{}}}},
+		"channels":{"mattermost":{"accounts":{"alice-coach":{"allowFrom":["abcdefghijklmnopqrstuvwxyz"],"groupAllowFrom":["abcdefghijklmnopqrstuvwxyz"]},"alice-proj-tide":{"allowFrom":["abcdefghijklmnopqrstuvwxyz"],"groupAllowFrom":["abcdefghijklmnopqrstuvwxyz"]}}}},
 		"bindings":[{"agentId":"octogee-alice-coach","match":{"channel":"mattermost","accountId":"alice-coach"}},
 		{"agentId":"octogee-alice-proj-tide-coach","match":{"channel":"mattermost","accountId":"alice-proj-tide"}}]
 	}`, filepath.Join(src, "customers/alice"), filepath.Join(src, tide)))
