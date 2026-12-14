@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -175,33 +176,37 @@ func (p *HTTPProductModelAccess) call(ctx context.Context, payload any) (map[str
 	raw, _ := json.Marshal(payload)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.Endpoint, bytes.NewReader(raw))
 	if err != nil {
-		return nil, err
+		return nil, &fleetbroker.RuntimePolicyError{Phase: "configuration"}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	endpoint, err := url.Parse(p.Endpoint)
 	if err != nil || endpoint.Host == "" || (endpoint.Scheme != "http" && endpoint.Scheme != "https") || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" {
-		return nil, errors.New("invalid product model access URL")
+		return nil, &fleetbroker.RuntimePolicyError{Phase: "configuration"}
 	}
 	token, err := os.ReadFile(p.TokenPath)
 	if err != nil || strings.TrimSpace(string(token)) == "" {
-		return nil, errors.New("product model access token unavailable")
+		return nil, &fleetbroker.RuntimePolicyError{Phase: "projection"}
 	}
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
 	resp, err := p.Client.Do(req)
 	if err != nil {
-		return nil, err
+		phase := "transport"
+		if errors.Is(err, context.DeadlineExceeded) {
+			phase = "timeout"
+		}
+		return nil, &fleetbroker.RuntimePolicyError{Phase: phase}
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
-		return nil, err
+		return nil, &fleetbroker.RuntimePolicyError{Phase: "read", Status: resp.StatusCode}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, errors.New("product model access callback failed")
+		return nil, &fleetbroker.RuntimePolicyError{Phase: "callback", Status: resp.StatusCode}
 	}
 	var out map[string]any
 	if err := json.Unmarshal(body, &out); err != nil {
-		return nil, err
+		return nil, &fleetbroker.RuntimePolicyError{Phase: "decode", Status: resp.StatusCode}
 	}
 	return out, nil
 }
@@ -219,33 +224,36 @@ func (p *HTTPProductModelAccess) ReadModelAccess(ctx context.Context, uid string
 }
 
 func (p *HTTPProductModelAccess) ReadRuntimePolicies(ctx context.Context, uids []string) (map[string]RuntimeModelPolicy, error) {
-	res := make(map[string]RuntimeModelPolicy, len(uids))
-	for start := 0; start < len(uids); start += 100 {
-		end := start + 100
-		if end > len(uids) {
-			end = len(uids)
+	// Product expects distinct UIDs per request. Deduplicate across the
+	// entire roster first, preserving first-seen order across batches.
+	unique := make([]string, 0, len(uids))
+	seen := make(map[string]bool, len(uids))
+	for _, uid := range uids {
+		if !seen[uid] {
+			unique = append(unique, uid)
+			seen[uid] = true
 		}
-		batch := uids[start:end]
+	}
+	res := make(map[string]RuntimeModelPolicy, len(unique))
+	invalid := &fleetbroker.RuntimePolicyError{Phase: "validate", Status: http.StatusOK}
+	for batch := range slices.Chunk(unique, 100) {
 		out, err := p.call(ctx, map[string]any{"uids": batch})
 		if err != nil {
 			return nil, err
 		}
 		rawPolicies, _ := out["policies"].(map[string]any)
 		if len(rawPolicies) != len(batch) {
-			return nil, errors.New("product runtime model policy mismatch")
+			return nil, invalid
 		}
 		for _, uid := range batch {
 			rawPol, exists := rawPolicies[uid]
 			if !exists {
-				return nil, errors.New("product runtime model policy missing uid")
+				return nil, invalid
 			}
 			encoded, _ := json.Marshal(rawPol)
 			var pol RuntimeModelPolicy
-			if err := json.Unmarshal(encoded, &pol); err != nil {
-				return nil, err
-			}
-			if !validRuntimePolicy(pol) {
-				return nil, errors.New("invalid runtime model policy")
+			if err := json.Unmarshal(encoded, &pol); err != nil || !validRuntimePolicy(pol) {
+				return nil, invalid
 			}
 			res[uid] = pol
 		}
