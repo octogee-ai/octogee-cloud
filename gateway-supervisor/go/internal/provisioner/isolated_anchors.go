@@ -27,12 +27,9 @@ func (l *LifecycleService) reportServingAnchors(ctx context.Context) error {
 		snapshot.Status != "complete" || snapshot.RuntimeMutationFenced == nil || snapshot.RuntimeReset != nil {
 		return nil
 	}
-	owner, err := identity.ReadUserClaim(l.OpenClawDir, l.GatewayID)
-	if err != nil || owner == nil || owner.OwnerUID != desired.UID || owner.BuilderSlug != slug || owner.OverlayAppliedAt == nil {
-		return staleSource
-	}
-	if owner.LeaseID == nil || owner.Generation == nil || *owner.Generation <= 0 || *owner.LeaseID == "" {
-		return staleSource
+	owner, err := l.isolatedServingClaim(desired.UID, slug)
+	if err != nil {
+		return err
 	}
 	root, ops := runtimerestore.OpenClawStateRoot(l.LookupEnv), l.mountAnchorOps
 	raw, err := os.ReadFile(l.OpenClawConfig)
@@ -108,10 +105,8 @@ func (l *LifecycleService) reportServingAnchors(ctx context.Context) error {
 			return err
 		}
 	}
-	id, err := l.Broker.Base.BuilderIdentity(ctx, fleetbroker.BuilderIdentityOptions{NativeBoot: true})
-	if err != nil || id == nil || id.State != "claimed" || id.BootMode != "normal" || id.OwnerUID != owner.OwnerUID || id.BuilderSlug != slug ||
-		id.Generation == nil || id.LeaseID == nil || *owner.Generation != *id.Generation || *owner.LeaseID != *id.LeaseID {
-		return staleSource
+	if err := l.confirmServingClaim(ctx, owner); err != nil {
+		return err
 	}
 	// An ordinary report retires absent active agent records. A stale or
 	// partially written local roster must never authorize such a deletion.
@@ -127,9 +122,8 @@ func (l *LifecycleService) reportServingAnchors(ctx context.Context) error {
 			}
 		}
 	}
-	gate, err := l.ProcessGate.Read()
-	if err != nil || gate == nil || gate.PodUID == "" || gate.PodUID != l.LookupEnv("POD_UID") || gate.Role != "normal" || gate.Phase != "running" || gate.Mode != "permitted" || !HasMountedMarker(l.CustomersDir, slug) {
-		return staleSource
+	if err := l.checkServingProcess(slug); err != nil {
+		return err
 	}
 	if err := l.Broker.Base.ReportAgentAnchors(ctx, input); err != nil {
 		return err
@@ -137,5 +131,33 @@ func (l *LifecycleService) reportServingAnchors(ctx context.Context) error {
 	l.mu.Lock()
 	l.reportedAnchors = digest
 	l.mu.Unlock()
+	return nil
+}
+
+func (l *LifecycleService) isolatedServingClaim(uid, slug string) (*identity.UserClaimRecord, error) {
+	owner, err := identity.ReadUserClaim(l.OpenClawDir, l.GatewayID)
+	if err != nil || owner == nil || owner.OwnerUID != uid || owner.BuilderSlug != slug || owner.OverlayAppliedAt == nil {
+		return nil, staleSource
+	}
+	if owner.LeaseID == nil || owner.Generation == nil || *owner.Generation <= 0 || *owner.LeaseID == "" {
+		return nil, staleSource
+	}
+	return owner, nil
+}
+
+func (l *LifecycleService) confirmServingClaim(ctx context.Context, owner *identity.UserClaimRecord) error {
+	id, err := l.Broker.Base.BuilderIdentity(ctx, fleetbroker.BuilderIdentityOptions{NativeBoot: true})
+	if err != nil || id == nil || id.State != "claimed" || id.BootMode != "normal" || id.OwnerUID != owner.OwnerUID || id.BuilderSlug != owner.BuilderSlug ||
+		id.Generation == nil || id.LeaseID == nil || *owner.Generation != *id.Generation || *owner.LeaseID != *id.LeaseID {
+		return staleSource
+	}
+	return nil
+}
+
+func (l *LifecycleService) checkServingProcess(slug string) error {
+	gate, err := l.ProcessGate.Read()
+	if err != nil || gate == nil || gate.PodUID == "" || gate.PodUID != l.LookupEnv("POD_UID") || gate.Role != "normal" || gate.Phase != "running" || gate.Mode != "permitted" || !HasMountedMarker(l.CustomersDir, slug) {
+		return staleSource
+	}
 	return nil
 }
