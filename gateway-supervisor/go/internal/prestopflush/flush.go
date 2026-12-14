@@ -210,24 +210,12 @@ func RunFullFlush(ctx context.Context, opts FullFlushOptions) (fleetbroker.PreSt
 		if cfg.BuilderSlug == "" {
 			slugs = ListOnDiskUserSlugs(openclawDir)
 		}
-		var failures []string
-		for _, slug := range slugs {
-			res, err := QuiesceUserSessions(c, slug, QuiesceOptions{
-				Timeout:  PreStopSessionQuiesceTimeout,
-				StateDir: stateDir,
-				Reader:   sessionReader,
-				LogFn:    logFn,
-			})
-			if err != nil {
-				failures = append(failures, fmt.Sprintf("%s: %v", slug, err))
-			} else if !res.Drained {
-				failures = append(failures, fmt.Sprintf("%s: %d session(s) still running", slug, res.RunningCount))
-			}
-		}
-		if len(failures) > 0 {
-			return fmt.Errorf("[prestop-flush] session quiesce incomplete: %s", strings.Join(failures, "; "))
-		}
-		return nil
+		return QuiesceUsers(c, slugs, QuiesceOptions{
+			Timeout:  PreStopSessionQuiesceTimeout,
+			StateDir: stateDir,
+			Reader:   sessionReader,
+			LogFn:    logFn,
+		})
 	}
 
 	persistFn := opts.PersistProjects
