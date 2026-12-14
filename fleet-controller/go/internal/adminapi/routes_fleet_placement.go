@@ -548,6 +548,19 @@ func handleListOperations(deps *ServerDeps) http.HandlerFunc {
 	}
 }
 
+// A native worker can park between polls without losing the original
+// claim that binds its scheduler tasks and runtime receipts.
+func resumablePark(op platformstate.OperationRecord) bool {
+	if op.StallPark == nil || op.StallPark["resumedAt"] != nil || op.SupersededBy != nil || op.CancellationRequestedAt != nil || op.CompletedAt != nil {
+		return false
+	}
+	if op.Status == "pending" {
+		return op.StartedAt == nil
+	}
+	started, ok := parseJSONNumberInt64(op.StallPark["claimStartedAt"])
+	return op.Status == "running" && ok && started > 0 && op.StartedAt != nil && *op.StartedAt == started
+}
+
 func handleListParkedOperations(deps *ServerDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
@@ -558,7 +571,7 @@ func handleListParkedOperations(deps *ServerDeps) http.HandlerFunc {
 		}
 		var parked []platformstate.OperationRecord
 		for _, op := range active {
-			if op.Status == "pending" && op.StallPark != nil && op.StallPark["resumedAt"] == nil {
+			if resumablePark(op) {
 				parked = append(parked, op)
 			}
 		}
@@ -658,7 +671,7 @@ func handleResumeParkedOperation(deps *ServerDeps) http.HandlerFunc {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "operation does not exist"})
 			return
 		}
-		if op.Status != "pending" || op.StartedAt != nil || op.StallPark == nil || op.StallPark["resumedAt"] != nil {
+		if !resumablePark(*op) {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "operation is not parked"})
 			return
 		}
@@ -684,7 +697,7 @@ func handleResumeParkedOperation(deps *ServerDeps) http.HandlerFunc {
 				"stallPark": nextPark, "waitingOn": platformstate.Clear,
 				"nextAttemptAt":  atMs,
 				"lastProgressAt": atMs,
-			}, &platformstate.OperationFence{Revision: op.Revision}); pErr != nil {
+			}, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{op.Status}, HasStartedAt: true, StartedAt: op.StartedAt}); pErr != nil {
 				return nil, MutationClassification{Outcome: "failed", Error: pErr.Error()}, pErr
 			}
 			return map[string]any{"operationId": id, "park": nextPark}, MutationClassification{Outcome: "completed"}, nil

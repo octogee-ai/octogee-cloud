@@ -514,6 +514,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 				return tickErr
 			},
 		})
+		_ = runner.Register(loops.BackgroundLoopSpec{Name: "operation-stall", Interval: time.Minute, Tick: func(ctx context.Context) error { return deployments.observeStalls(ctx, metrics) }})
 		_ = runner.Register(loops.BackgroundLoopSpec{
 			Name:     "stuck-op-reaper",
 			Interval: defaultReaperInterval,
