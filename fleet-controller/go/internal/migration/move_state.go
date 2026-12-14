@@ -198,7 +198,20 @@ func currentPodSource(rt *platformstate.FleetRegistryRecord, in HandoffRequest, 
 func sharedLeaseAvailable(l platformstate.UserActivationLease) bool {
 	return len(l) == 0 || l["status"] == "parked" && l["pendingDemand"] == nil
 }
-func sameShard(a, b *string) bool { return a == nil && b == nil || a != nil && b != nil && *a == *b }
+
+// An omitted pin selects the first cell, just as it does during assignment
+// and gateway credential provisioning. An explicit invalid pin never matches.
+func sameShard(a, b *string) bool {
+	cell := func(pin *string) string {
+		if pin == nil {
+			return "agent_store_01"
+		}
+		return *pin
+	}
+	left := cell(a)
+	return left == cell(b) && platformstate.IsValidAgentStoreShardID(left)
+}
+
 func checkTargetCapacity(ctx context.Context, tx *platformstate.Store, in HandoffRequest) error {
 	cfg, err := tx.Config.GetOrchestrator(ctx)
 	if err != nil {

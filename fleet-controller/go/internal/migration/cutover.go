@@ -3,7 +3,6 @@ package migration
 import (
 	"context"
 	"errors"
-	"reflect"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
@@ -26,7 +25,7 @@ func PlanSharedCutover(in HandoffRequest, s CutoverState, now int64) (platformst
 		return empty, nil, errors.New("migration claim changed")
 	}
 	for _, r := range []platformstate.GatewayRoot{s.Source, s.Target} {
-		if !moveGateway(r, in) || r.RetirementClaim != nil || r.RuntimeRestartFence != nil || r.LiveRelease == nil || *r.LiveRelease != r.DesiredRelease || r.DesiredRelease < 1 || !reflect.DeepEqual(r.AgentStoreShardID, u.AgentStoreShardID) {
+		if !moveGateway(r, in) || r.RetirementClaim != nil || r.RuntimeRestartFence != nil || r.LiveRelease == nil || *r.LiveRelease != r.DesiredRelease || r.DesiredRelease < 1 || !sameShard(r.AgentStoreShardID, u.AgentStoreShardID) {
 			return empty, nil, errors.New("shared release or shard changed")
 		}
 	}
