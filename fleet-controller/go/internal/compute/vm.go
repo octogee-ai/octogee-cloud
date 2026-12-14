@@ -586,28 +586,46 @@ func (c *GCEVmClient) readImage(ctx context.Context, project, selector, family s
 }
 
 func (c *GCEVmClient) LastPreemptedAt(ctx context.Context, zone, name string) (*int64, error) {
-	filter := fmt.Sprintf(`targetLink="%s" AND operationType="compute.instances.preempted"`, url.PathEscape(name))
-	if zone == "" {
+	if zone == "" || name == "" {
 		return nil, nil
 	}
-	reqPath := fmt.Sprintf("projects/%s/zones/%s/operations?filter=%s&maxResults=1", url.PathEscape(c.HTTP.ProjectID), url.PathEscape(zone), url.QueryEscape(filter))
-	var resp struct {
-		Items []struct {
-			EndTime string `json:"endTime"`
-		} `json:"items"`
+	base := fmt.Sprintf("projects/%s/zones/%s/operations", url.PathEscape(c.HTTP.ProjectID), url.PathEscape(zone))
+	q := url.Values{"filter": {`operationType = "compute.instances.preempted"`}}
+	var latest *int64
+	seen := map[string]bool{}
+	for {
+		var resp struct {
+			Items []struct {
+				TargetLink string `json:"targetLink"`
+				InsertTime string `json:"insertTime"`
+			} `json:"items"`
+			Next string `json:"nextPageToken"`
+		}
+		if err := c.HTTP.doJSON(ctx, false, http.MethodGet, base+"?"+q.Encode(), nil, &resp); err != nil {
+			return nil, err
+		}
+		for _, item := range resp.Items {
+			if !strings.HasSuffix(item.TargetLink, "/instances/"+name) {
+				continue
+			}
+			ts, err := time.Parse(time.RFC3339Nano, item.InsertTime)
+			if err != nil {
+				continue
+			}
+			ms := ts.UnixMilli()
+			if latest == nil || *latest < ms {
+				latest = &ms
+			}
+		}
+		if resp.Next == "" {
+			return latest, nil
+		}
+		if seen[resp.Next] {
+			return nil, errors.New("repeated Compute operation page")
+		}
+		seen[resp.Next] = true
+		q.Set("pageToken", resp.Next)
 	}
-	if err := c.HTTP.doJSON(ctx, false, http.MethodGet, reqPath, nil, &resp); err != nil {
-		return nil, err
-	}
-	if len(resp.Items) == 0 || resp.Items[0].EndTime == "" {
-		return nil, nil
-	}
-	ts, err := time.Parse(time.RFC3339, resp.Items[0].EndTime)
-	if err != nil {
-		return nil, err
-	}
-	ms := ts.UnixMilli()
-	return &ms, nil
 }
 
 func IsEphemeralComputeWriter(meta map[string]string) bool {

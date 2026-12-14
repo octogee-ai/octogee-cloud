@@ -356,3 +356,27 @@ func TestEraseDetachedOwnerHome(t *testing.T) {
 		}
 	}
 }
+
+func TestPreemptionUsesExactInstanceAndLatestInsertAcrossPages(t *testing.T) {
+	calls := 0
+	client := NewGCEVmClient(NewComputeHTTPClient("fleet", StaticTokenProvider{Token: "fixture"}, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		q := req.URL.Query()
+		if !strings.HasSuffix(req.URL.Path, "/projects/fleet/zones/z/operations") || q.Get("filter") != `operationType = "compute.instances.preempted"` {
+			t.Fatalf("unexpected operation request %v", req.URL)
+		}
+		switch q.Get("pageToken") {
+		case "":
+			return jsonResp(200, map[string]any{"nextPageToken": "p&2", "items": []any{map[string]any{"targetLink": "/instances/other-vm", "insertTime": "2026-12-13T10:00:09Z"}, map[string]any{"targetLink": "/instances/vm", "insertTime": "2026-12-13T10:00:01Z"}}}), nil
+		case "p&2":
+			return jsonResp(200, map[string]any{"items": []any{map[string]any{"targetLink": "/instances/vm", "insertTime": "2026-12-13T10:00:03.5Z"}, map[string]any{"targetLink": "/instances/vm", "insertTime": "2026-12-13T10:00:02Z"}}}), nil
+		default:
+			t.Fatalf("invalid paging %v", q)
+			return nil, context.Canceled
+		}
+	})))
+	got, err := client.LastPreemptedAt(t.Context(), "z", "vm")
+	if err != nil || got == nil || *got != time.Date(2026, 12, 13, 10, 0, 3, 500000000, time.UTC).UnixMilli() || calls != 2 {
+		t.Fatalf("latest preemption: %v %v", got, err)
+	}
+}

@@ -118,3 +118,45 @@ func TestVMRouteAndPinnedBundle(t *testing.T) {
 		t.Fatal("stale image permitted")
 	}
 }
+
+type exhaustedSpot struct {
+	testVM
+	events []string
+}
+
+func (v *exhaustedSpot) SetProvisioningModel(_ context.Context, _, _ string, model compute.ProvisioningModel) error {
+	v.events = append(v.events, string(model))
+	v.state.ProvisioningModel = model
+	return nil
+}
+func (v *exhaustedSpot) Start(context.Context, string, string) error {
+	v.events = append(v.events, "start")
+	if v.state.ProvisioningModel == compute.ProvisioningSpot {
+		return &compute.ComputeError{Reason: "ZONE_RESOURCE_POOL_EXHAUSTED"}
+	}
+	v.state.Status = "RUNNING"
+	return nil
+}
+
+func TestVMPreemptionRetriesSpotAndChecksCustodyBeforeFallback(t *testing.T) {
+	uid, runtime := "user", "gce-vm"
+	root := platformstate.GatewayRoot{GatewayID: "gw", GatewayClass: "isolated", DesiredStatus: "running", OwnerUID: &uid}
+	rt := platformstate.FleetRegistryRecord{GatewayID: "gw", Runtime: &runtime, VMSpec: map[string]any{"provisioningModel": "SPOT"}, VM: map[string]any{"instanceName": "vm", "instanceId": "1", "zone": "z", "stopReason": "preempted"}}
+	for _, fail := range []bool{true, false} {
+		v := &exhaustedSpot{}
+		v.state = compute.VmDescription{ID: "1", Name: "vm", Zone: "z", Metadata: map[string]string{"gateway-id": "gw", "octogee-owner-uid": uid}, Status: "TERMINATED", ProvisioningModel: compute.ProvisioningStandard}
+		_, err := operateVM(t.Context(), v, root, rt, "start", func(context.Context) error {
+			if fail && len(v.events) == 2 {
+				return context.Canceled
+			}
+			return nil
+		})
+		want := "SPOT,start,STANDARD,start"
+		if fail {
+			want = "SPOT,start"
+		}
+		if (err != nil) != fail || strings.Join(v.events, ",") != want {
+			t.Fatalf("events %v err %v", v.events, err)
+		}
+	}
+}

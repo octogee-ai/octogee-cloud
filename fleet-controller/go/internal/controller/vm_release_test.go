@@ -107,6 +107,38 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store) {
 	if after.LiveRelease == nil || *after.LiveRelease != 2 || rt.Release != 2 {
 		t.Fatal("release did not advance")
 	}
+	t.Run("preemption", func(t *testing.T) {
+		check := func(err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		guest := vm
+		d.vm = &guest
+		defer func() { d.vm = &vm }()
+		guest.state.Status = "TERMINATED"
+		check(db.Journal.CreateOperation(ctx, map[string]any{"id": "pending-stop", "status": "pending", "kind": "gateway-vm", "createdAt": 150, "gatewayId": id, "input": map[string]any{"gatewayId": id, "action": "stop"}, "steps": []any{}}))
+		if err := d.observeVM(ctx, *after, rt); err == nil || guest.writes != 0 {
+			t.Fatal("operator stop superseded")
+		}
+		check(db.Journal.PatchOperation(ctx, "pending-stop", map[string]any{"status": "failed", "completedAt": 160}, nil))
+		check(db.Gateways.PatchAssignment(ctx, id, uid, map[string]any{"state": "quiescing"}, nil))
+		if err := d.observeVM(ctx, *after, rt); err == nil || guest.writes != 0 {
+			t.Fatal("restart during migration")
+		}
+		check(db.Gateways.PatchAssignment(ctx, id, uid, map[string]any{"state": "serving"}, nil))
+		check(d.observeVM(ctx, *after, rt))
+		live, err := db.FleetRegistry.Get(ctx, id)
+		check(err)
+		if guest.writes != 1 || live.VM["status"] != "RUNNING" || live.VM["stopReason"] != nil {
+			t.Fatal("failed to restart current VM")
+		}
+		check(d.observeVM(ctx, *after, live))
+		if guest.writes != 1 {
+			t.Fatal("repeated restart")
+		}
+	})
 	t.Run("rebuild", func(t *testing.T) { testRebuild(t, &d, payload, checks) })
 	t.Run("park-and-resume", func(t *testing.T) {
 		guest := &warmVM{testVM: vm}
