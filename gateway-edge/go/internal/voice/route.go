@@ -58,6 +58,7 @@ type VoiceRouteConfig struct {
 	Getenv             func(string) string
 	HTTPClient         *http.Client
 	TokenPath          string
+	OpenNativeSocket   func(ctx context.Context, opts openclawrpc.NativeUserSocketOptions) (*openclawrpc.NativeUserSocket, error)
 }
 
 func RegisterVoiceWSRoute(router *ws.UpgradeRouter, cfg VoiceRouteConfig) {
@@ -279,6 +280,7 @@ func runVoiceConnection(
 	var conversation *VoiceConversation
 	var session VoiceClientSession
 	var bindingStarted bool
+	var startupRaw string
 	var admitted bool
 	var closed bool
 
@@ -435,6 +437,54 @@ func runVoiceConnection(
 		})
 	}
 
+	startPlatformVoice := func(sessionID, start string) error {
+		vad = cfg.CreateVAD()
+		mu.Lock()
+		isClosed := closed
+		mu.Unlock()
+		if isClosed {
+			return nil
+		}
+		if _, err := reauthorize(context.Background()); err != nil {
+			return err
+		}
+		legacy := createLegacySession(sessionID)
+		if _, err := broker.BindGrant(context.Background(), redeemed.VoiceGrant, sessionID); err != nil {
+			legacy.Close()
+			return err
+		}
+		mu.Lock()
+		if closed {
+			mu.Unlock()
+			legacy.Close()
+			return nil
+		}
+		session = legacy
+		admitted = true
+		mu.Unlock()
+		msg, ok := ParseTalkClientMessage(start)
+		if !ok || msg.Type != "session.start" {
+			return errors.New("Voice fallback startup is unavailable")
+		}
+		return legacy.HandleText(platformVoiceFrame(start, msg, true))
+	}
+
+	fallbackToPlatformVoice := func(sessionID, reason string) {
+		mu.Lock()
+		session = nil
+		admitted = false
+		start := startupRaw
+		mu.Unlock()
+		cfg.Log("OpenAI voice startup failed; using original voice", map[string]any{"uid": redeemed.UID, "gatewayId": redeemed.GatewayID, "reason": reason})
+		go func() {
+			if err := startPlatformVoice(sessionID, start); err != nil {
+				cfg.Log("original voice fallback failed", map[string]any{"uid": redeemed.UID, "gatewayId": redeemed.GatewayID, "error": strings.ReplaceAll(err.Error(), redeemed.VoiceGrant, "[redacted]")})
+				send(map[string]any{"type": "error", "code": "internal", "message": "The voice engine could not start.", "recoverable": false})
+				teardown("fallback-failed")
+			}
+		}()
+	}
+
 	bindConversation := func(channelID, threadRootPostID string) bool {
 		mu.Lock()
 		bindingStarted = true
@@ -464,14 +514,19 @@ func runVoiceConnection(
 			if useOpenAIVoice {
 				prov = "octogee-openai"
 			}
+			var onUnavailable func(sessionID, reason string)
+			if useOpenAIVoice && status.Configured {
+				onUnavailable = fallbackToPlatformVoice
+			}
 			nts := NewNativeTalkSession(NativeTalkOptions{
-				Provider:     prov,
-				VoiceGrant:   redeemed.VoiceGrant,
-				Conversation: *resolved,
-				Send:         send,
-				SendAudio:    sendAudio,
-				Getenv:       getenv,
-				Log:          cfg.Log,
+				Provider:      prov,
+				OnUnavailable: onUnavailable,
+				VoiceGrant:    redeemed.VoiceGrant,
+				Conversation:  *resolved,
+				Send:          send,
+				SendAudio:     sendAudio,
+				Getenv:        getenv,
+				Log:           cfg.Log,
 				Reauthorize: func(ctx context.Context) error {
 					_, err := reauthorize(ctx)
 					return err
@@ -479,7 +534,8 @@ func runVoiceConnection(
 				BindSession: func(ctx context.Context, sessionID string) (*VoiceGrantBinding, error) {
 					return broker.BindGrant(ctx, redeemed.VoiceGrant, sessionID)
 				},
-				OnClose: func() { teardown("native-session-closed") },
+				OnClose:    func() { teardown("native-session-closed") },
+				OpenSocket: cfg.OpenNativeSocket,
 			})
 			mu.Lock()
 			session = nts
@@ -541,6 +597,9 @@ func runVoiceConnection(
 		isAdmitted := admitted
 		mu.Unlock()
 		if ok && msg.Type == "session.start" && !started {
+			mu.Lock()
+			startupRaw = raw
+			mu.Unlock()
 			if !bindConversation(msg.ChannelID, msg.ThreadRootPostID) {
 				return
 			}
@@ -557,17 +616,44 @@ func runVoiceConnection(
 		sess := session
 		mu.Unlock()
 		if sess != nil {
+			if _, legacy := sess.(*TalkSession); legacy {
+				raw = platformVoiceFrame(raw, msg, status.NativeOpenAI)
+			}
 			if err := sess.HandleText(raw); err != nil {
 				send(map[string]any{"type": "error", "code": "internal", "message": "the voice engine hit an error; please reconnect", "recoverable": false})
 				teardown("session-error")
 				return
 			}
-			if sess.CurrentState() == "closed" {
+			mu.Lock()
+			current := session
+			mu.Unlock()
+			if current == sess && sess.CurrentState() == "closed" {
 				teardown("session-ended")
 				return
 			}
 		}
 	}
+}
+
+func platformVoiceFrame(raw string, msg *TalkClientMessage, openAIConfigured bool) string {
+	if !openAIConfigured || msg == nil || (msg.Type != "session.start" && msg.Type != "settings.update") {
+		return raw
+	}
+	var frame map[string]any
+	if err := json.Unmarshal([]byte(raw), &frame); err != nil {
+		return raw
+	}
+	settings, _ := frame["settings"].(map[string]any)
+	if settings == nil {
+		settings = map[string]any{}
+	}
+	settings["voice"] = ""
+	frame["settings"] = settings
+	out, err := json.Marshal(frame)
+	if err != nil {
+		return raw
+	}
+	return string(out)
 }
 
 type voicePostAdapter struct {

@@ -1452,9 +1452,12 @@ func (n *NativeTalkSession) startSession(msg *TalkClientMessage) error {
 	}, 15*time.Second)
 	if err != nil {
 		var we *openclawrpc.WireError
-		if errors.As(err, &we) && string(we.Code) == "UNAVAILABLE" && n.opts.Provider == "octogee-openai" && n.opts.OnUnavailable != nil {
-			n.Close()
-			n.opts.OnUnavailable(n.sessionID, n.safeError(err))
+		serverCode := ""
+		if errors.As(err, &we) && we.Code == openclawrpc.ErrCodeRPCError {
+			serverCode, _ = we.Details["serverCode"].(string)
+		}
+		if serverCode == "UNAVAILABLE" && n.opts.Provider == "octogee-openai" && n.opts.OnUnavailable != nil {
+			n.handleUnavailable(n.safeError(err))
 			return nil
 		}
 		return err
@@ -1659,8 +1662,24 @@ func (n *NativeTalkSession) handleTalkEvent(ev map[string]any) {
 		if msg == "" {
 			msg = "Native voice session ended"
 		}
-		n.fail(errors.New(msg))
+		n.handleUnavailable(n.safeError(errors.New(msg)))
 	}
+}
+
+func (n *NativeTalkSession) handleUnavailable(reason string) {
+	n.mu.Lock()
+	fallback := n.state != "closed" && n.opts.Provider == "octogee-openai" && !n.ready && n.opts.OnUnavailable != nil
+	sessionID := n.nativeID
+	if sessionID == "" {
+		sessionID = n.sessionID
+	}
+	n.mu.Unlock()
+	if !fallback {
+		n.fail(errors.New(reason))
+		return
+	}
+	n.close(false)
+	n.opts.OnUnavailable(sessionID, reason)
 }
 
 func (n *NativeTalkSession) recordFinalSpeechLocked(ev map[string]any) {
@@ -1775,6 +1794,10 @@ func (n *NativeTalkSession) Finalize(ctx context.Context) error {
 }
 
 func (n *NativeTalkSession) Close() {
+	n.close(true)
+}
+
+func (n *NativeTalkSession) close(notify bool) {
 	n.mu.Lock()
 	if n.state == "closed" && n.sock == nil {
 		n.mu.Unlock()
@@ -1792,7 +1815,7 @@ func (n *NativeTalkSession) Close() {
 	if sock != nil {
 		sock.Close()
 	}
-	if n.opts.OnClose != nil {
+	if notify && n.opts.OnClose != nil {
 		n.opts.OnClose()
 	}
 }
