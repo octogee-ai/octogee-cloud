@@ -3,6 +3,7 @@ package platformstate
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
@@ -129,18 +130,59 @@ func (s *TxSession) Query(ctx context.Context, operation, sqlText string, args .
 	if s.wrote {
 		return nil, &UnsupportedOperationError{Backend: "postgresql", Operation: operation, Reason: "read-after-write"}
 	}
-	rows, err := s.tx.Query(ctx, Qualify(sqlText, s.schemaIdent), args...)
-	if err != nil && s.firstErr == nil {
+	return s.QueryRaw(ctx, sqlText, args...)
+}
+
+// pgx reports server errors lazily on Scan, iteration or Close. Keep the
+// original SQLSTATE even if a later statement only sees an aborted transaction.
+func (s *TxSession) remember(err error) error {
+	if err != nil && s.firstErr == nil && !errors.Is(err, pgx.ErrNoRows) {
 		s.firstErr = err
 	}
-	return rows, err
+	return err
+}
+
+type txRow struct {
+	pgx.Row
+	session *TxSession
+}
+
+func (r txRow) Scan(dest ...any) error {
+	return r.session.remember(r.Row.Scan(dest...))
+}
+
+type txRows struct {
+	pgx.Rows
+	session *TxSession
+}
+
+func (r txRows) Next() bool {
+	if r.Rows.Next() {
+		return true
+	}
+	r.session.remember(r.Rows.Err())
+	return false
+}
+
+func (r txRows) Close() {
+	r.Rows.Close()
+	r.session.remember(r.Rows.Err())
+}
+
+func (r txRows) Scan(dest ...any) error {
+	return r.session.remember(r.Rows.Scan(dest...))
+}
+
+func (r txRows) Values() ([]any, error) {
+	values, err := r.Rows.Values()
+	return values, r.session.remember(err)
 }
 
 func (s *TxSession) QueryRow(ctx context.Context, operation, sqlText string, args ...any) pgx.Row {
 	if s.wrote {
 		return errRow{err: &UnsupportedOperationError{Backend: "postgresql", Operation: operation, Reason: "read-after-write"}}
 	}
-	return s.tx.QueryRow(ctx, Qualify(sqlText, s.schemaIdent), args...)
+	return txRow{s.tx.QueryRow(ctx, Qualify(sqlText, s.schemaIdent), args...), s}
 }
 
 func (s *TxSession) Exec(ctx context.Context, operation string, record RecordKey, sqlText string, args ...any) (pgconn.CommandTag, error) {
@@ -150,9 +192,7 @@ func (s *TxSession) Exec(ctx context.Context, operation string, record RecordKey
 	s.wrote = true
 	tag, err := s.tx.Exec(ctx, Qualify(sqlText, s.schemaIdent), args...)
 	if err != nil {
-		if s.firstErr == nil {
-			s.firstErr = err
-		}
+		s.remember(err)
 		return tag, TranslateWriteError(err, record)
 	}
 	return tag, nil
@@ -160,18 +200,15 @@ func (s *TxSession) Exec(ctx context.Context, operation string, record RecordKey
 
 func (s *TxSession) ExecRaw(ctx context.Context, sqlText string, args ...any) (pgconn.CommandTag, error) {
 	tag, err := s.tx.Exec(ctx, Qualify(sqlText, s.schemaIdent), args...)
-	if err != nil && s.firstErr == nil {
-		s.firstErr = err
-	}
-	return tag, err
+	return tag, s.remember(err)
 }
 
 func (s *TxSession) QueryRaw(ctx context.Context, sqlText string, args ...any) (pgx.Rows, error) {
 	rows, err := s.tx.Query(ctx, Qualify(sqlText, s.schemaIdent), args...)
-	if err != nil && s.firstErr == nil {
-		s.firstErr = err
+	if err != nil {
+		return rows, s.remember(err)
 	}
-	return rows, err
+	return txRows{rows, s}, nil
 }
 
 func (s *TxSession) Atomically(_ context.Context, _ string, fn func(Session) error) error {
@@ -269,6 +306,9 @@ func WithTransaction(
 				attempt:     attempt,
 			}
 			if err := body(session); err != nil {
+				if SQLState(err) == "25P02" && session.firstErr != nil {
+					return session.firstErr
+				}
 				return err
 			}
 			if session.firstErr != nil {

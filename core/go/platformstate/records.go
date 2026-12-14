@@ -433,6 +433,19 @@ func keyPredicate(target RecordTarget, params *SQLParams) (string, error) {
 	return strings.Join(parts, " AND "), nil
 }
 
+func nilFenceValue(value any) bool {
+	if value == nil {
+		return true
+	}
+	v := reflect.ValueOf(value)
+	switch v.Kind() {
+	case reflect.Map, reflect.Slice, reflect.Ptr:
+		return v.IsNil()
+	default:
+		return false
+	}
+}
+
 func fencePredicate(check FenceCheck, params *SQLParams) (string, error) {
 	if check.Match == FenceRevision || check.Column == nil {
 		return fmt.Sprintf("revision::text = %s", params.Add(check.Expected, "text")), nil
@@ -465,7 +478,7 @@ func fencePredicate(check FenceCheck, params *SQLParams) (string, error) {
 		}
 		return fmt.Sprintf("(%s IS NULL OR %s = %s)", name, name, params.Add(val, cast)), nil
 	default:
-		if check.Expected == nil || (reflect.ValueOf(check.Expected).Kind() == reflect.Ptr && reflect.ValueOf(check.Expected).IsNil()) {
+		if nilFenceValue(check.Expected) {
 			if check.Column.Type == ColJSONB {
 				return fmt.Sprintf("(%s IS NULL OR %s = 'null'::jsonb)", name, name), nil
 			}

@@ -49,6 +49,13 @@ func testRebuildRollback(t *testing.T, d *deploymentReconciler, handler http.Han
 		check(d.trackRebuildStall(ctx, *read(), errRebuildAck))
 	}
 	parked := read()
+	auditID := textField(parked.StallPark, "auditId")
+	audit, e := db.Journal.GetAudit(ctx, auditID)
+	check(e)
+	if audit["action_claim_id"] != auditID || audit["action_started_at"] != at.UnixMilli() ||
+		audit["action_recovery_count"] != int32(0) || audit["expire_at"] != at.Add(30*24*time.Hour).UnixMilli() {
+		t.Fatal("incomplete stalled operation audit")
+	}
 	if parked.Status != "pending" || parked.StartedAt != nil || len(selectOperations([]platformstate.OperationRecord{*parked}, at.UnixMilli())) != 0 {
 		t.Fatal("stalled rebuild can run", parked.Status, parked.Output)
 	}
