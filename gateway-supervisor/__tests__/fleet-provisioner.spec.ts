@@ -417,7 +417,7 @@ describe("ensureUserCheckoutsOnly — the pending-clone retry lane", () => {
 
 describe("settleImportedAccountVerification", () => {
   const desired = "0123456789abcdef";
-  const verifyAfterRestart = async (applied: string, ownerOnly: boolean) => {
+  const verifyAfterRestart = async (applied: string, matchesMount: boolean) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "octogee-account-verify-"));
     const file = path.join(dir, "applied-fingerprints.json");
     try {
@@ -426,13 +426,13 @@ describe("settleImportedAccountVerification", () => {
       const hooks = createReconcileConvergenceHooks({
         userSource: async () => new Map(), appliedFp, cloneRetry: new Map(), persistAppliedFp: () => saveAppliedFingerprints(file, appliedFp),
       });
-      const mattermostAccountsAllowOnlyOwner = vi.fn(async () => ownerOnly);
+      const mattermostAccountsMatchMount = vi.fn(async () => matchesMount);
       const outcome = await settleImportedAccountVerification(
-        { mattermostAccountsAllowOnlyOwner },
+        { mattermostAccountsMatchMount },
         { uid: "uid-chris", slug: "chris", applied: appliedFp.get("chris"), desired, log: vi.fn() },
         hooks,
       );
-      return { outcome, mattermostAccountsAllowOnlyOwner, recorded: appliedFp.get("chris"), persisted: loadAppliedFingerprints(file).get("chris") };
+      return { outcome, mattermostAccountsMatchMount, recorded: appliedFp.get("chris"), persisted: loadAppliedFingerprints(file).get("chris") };
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -440,7 +440,7 @@ describe("settleImportedAccountVerification", () => {
 
   it("records the real fingerprint without a mount when the persisted marker's accounts allow only the owner", async () => {
     const result = await verifyAfterRestart(`${desired}!accounts-verify-pending`, true);
-    expect(result.mattermostAccountsAllowOnlyOwner).toHaveBeenCalledExactlyOnceWith("uid-chris", "chris");
+    expect(result.mattermostAccountsMatchMount).toHaveBeenCalledExactlyOnceWith("uid-chris", "chris");
     expect(result.outcome).toBe("noop");
     expect(result.persisted).toBe(desired);
   });
@@ -460,7 +460,7 @@ describe("settleImportedAccountVerification", () => {
 
   it("does not check accounts without the marker", async () => {
     const result = await verifyAfterRestart(desired, true);
-    expect(result.mattermostAccountsAllowOnlyOwner).not.toHaveBeenCalled();
+    expect(result.mattermostAccountsMatchMount).not.toHaveBeenCalled();
     expect(result.outcome).toBeNull();
     expect(result.persisted).toBe(desired);
   });

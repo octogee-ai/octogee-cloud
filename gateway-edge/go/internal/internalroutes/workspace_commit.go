@@ -223,15 +223,12 @@ func NewWorkspaceCommitHandler(deps WorkspaceCommitDeps) http.Handler {
 					return workspace.CommitPreparation{}
 				}
 				gcsPrefix := "customers/" + slug
-				var ex []string
 				retain := false
 				if projPtr != nil {
 					gcsPrefix = fmt.Sprintf("customers/%s/projects/%s", slug, *projPtr)
 					retain = true
-				} else {
-					ex = []string{".octogee/project-agent"}
 				}
-				div := divert(r.Context(), dir, workspace.BlobTarget{Slug: slug, ProjectSlug: projPtr, GCSPrefix: gcsPrefix}, retain, ex)
+				div := divert(r.Context(), dir, workspace.BlobTarget{Slug: slug, ProjectSlug: projPtr, GCSPrefix: gcsPrefix}, retain, nil)
 				if len(div.Failures) > 0 {
 					return workspace.CommitPreparation{Err: &workspace.GitError{
 						Code:  workspace.ErrBlobDiversion,
