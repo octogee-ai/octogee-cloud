@@ -120,6 +120,10 @@ describe("required core PostgreSQL CI", () => {
     expect(runs[1].env).toEqual(runs[0].env);
     const dsn = new URL(calls[integration].env!.OCTOGEE_TEST_POSTGRES_DSN!);
     expect(dsn.username).toBe("octogee_ci_admin");
+    const platform = calls.filter(call => call.command === "go" && call.args.includes("./internal/..."));
+    expect(platform).toHaveLength(1);
+    expect(platform[0]!.args).toEqual(expect.arrayContaining(["^TestPostgres", "./internal/...", "./cmd/octogee-api"]));
+    expect(platform[0]!.env!.OCTOGEE_TEST_POSTGRES_DSN).toBe(dsn.href);
     expect(dsn.searchParams.get("host")).toBe(join(directory, "socket"));
     expect(startedConfiguration).toMatch(/^max_locks_per_transaction = 10$/m);
     expect(calls[integration].env!.PATH!.split(":")[0]).toBe("/usr/lib/postgresql/16/bin");

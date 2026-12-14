@@ -273,6 +273,26 @@ func (r *JobsRepo) GetAgentImport(ctx context.Context, uid, importID string) (*A
 	if err != nil || row == nil {
 		return nil, err
 	}
+	return decodeAgentImportRow(row), nil
+}
+
+func (r *JobsRepo) ListExpiredAgentImports(ctx context.Context, now int64, limit int) ([]AgentImportRecord, error) {
+	rows, err := SelectRecords(ctx, r.session, "jobs.agentImports.listExpired", "SELECT * FROM $schema.agent_imports WHERE cleanup_at IS NOT NULL AND cleanup_at < $1::bigint ORDER BY cleanup_at, uid, import_id LIMIT $2::integer", now, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]AgentImportRecord, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, *decodeAgentImportRow(row))
+	}
+	return out, nil
+}
+
+func (r *JobsRepo) DeleteAgentImportPointer(ctx context.Context, uid, pointer string) error {
+	return DeleteRecord(ctx, r.session, "jobs.agentImports.deletePointer", RecordTarget{Table: agentImportPointersTable, Key: []any{uid, pointer}}, nil)
+}
+
+func decodeAgentImportRow(row map[string]any) *AgentImportRecord {
 	var rec AgentImportRecord
 	rec.UID, _ = rowString(row, "uid")
 	rec.ImportID, _ = rowString(row, "import_id")
@@ -291,7 +311,7 @@ func (r *JobsRepo) GetAgentImport(ctx context.Context, uid, importID string) (*A
 	rec.UpdatedAt, _ = rowInt64(row, "updated_at")
 	rec.Record, _ = row["record"].(map[string]any)
 	rec.Revision = revisionOfRow(row)
-	return &rec, nil
+	return &rec
 }
 
 func (r *JobsRepo) PutAgentImport(ctx context.Context, rec AgentImportRecord) error {
