@@ -91,6 +91,7 @@ const EXPECTED_ROUTES = [
   "POST /ephemeral-writer/claim handler",
   "POST /schedule-checkpoint handler",
   "POST /workspace-checkpoint handler",
+  "POST /schedule-restore handler",
   "POST /vm-runtime handler",
   "POST /computer-egress handler",
   "POST /agent/chat-search handler",

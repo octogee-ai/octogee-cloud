@@ -68,6 +68,7 @@ import {
   preserveMountedAgentModels,
   replaceUserAgentsInFullAgentList,
   staleProjectAgentAccountNulls,
+  mergePatchValueAlreadyApplied,
   type ConfigCache,
 } from "./apply-config-patch.js";
 import {
@@ -276,6 +277,31 @@ function brokerProjectAgents(
   if (!withoutProjectIds?.length) return agents;
   const excluded = new Set(withoutProjectIds);
   return agents.filter((p) => !excluded.has(p.projectId));
+}
+
+async function mattermostAccountsMatchMount(ctx: BrokerCtx, uid: string, slug: string): Promise<boolean> {
+  const snapshot = await snapshotForUid(ctx, uid);
+  if (!snapshot || snapshot.uid !== uid || snapshot.slug !== slug) throw new Error(`User snapshot unavailable for ${slug}`);
+  const owner = snapshot.customerMmUserId;
+  if (typeof owner !== "string" || !/^[a-z0-9]{26}$/u.test(owner) || !snapshot.coachToken) return false;
+  const projectAgents = brokerProjectAgents(snapshot);
+  const accountId = `${slug}-coach`;
+  const accountEntry = buildMattermostAccounts([{
+    uid, slug, customerMmUserId: owner, channels: snapshot.channels, agentProjects: activeAgentProjectIds(projectAgents),
+  }], new Map([[uid, snapshot.coachToken]]))[accountId];
+  if (!accountEntry) return false;
+  const current = (await ctx.rpc.configGet()).config;
+  const patch = brokerUserMountAccountsPatch(current, {
+    slug, evictionSlugs: [], brokerSnapshot: snapshot, accountId, accountEntry,
+    projectAccounts: buildProjectAgentAccounts(slug, projectAgents, owner), normalizeAccountEndpoints: !ctx.isIsolatedGateway(),
+  });
+  const withoutTokens = Object.fromEntries(Object.entries(patch).map(([id, account]) => {
+    if (!account || typeof account !== "object") return [id, account];
+    const { botToken: _botToken, ...fields } = account as Record<string, unknown>;
+    return [id, fields];
+  }));
+  const accounts = (current as { channels?: { mattermost?: { accounts?: unknown } } }).channels?.mattermost?.accounts ?? {};
+  return mergePatchValueAlreadyApplied(accounts, withoutTokens);
 }
 
 function brokerUserMattermostUserId(
@@ -1358,6 +1384,17 @@ function markPendingProjectActivations(reason: string, accountIds: string[], bas
   return true;
 }
 
+function brokerUserMountAccountsPatch(
+  current: unknown,
+  input: Pick<BrokerUserMountConfig, "evictionSlugs" | "brokerSnapshot" | "accountId" | "accountEntry" | "projectAccounts" | "normalizeAccountEndpoints"> & { slug: string },
+): Record<string, unknown> {
+  const coach = mountedCoachAccount(current, input.brokerSnapshot, input.accountEntry);
+  const accounts = mattermostAccountEndpointsForTarget(
+    current, { [input.accountId]: coach, ...input.projectAccounts }, input.normalizeAccountEndpoints,
+  );
+  return mountMattermostAccountsPatch(current, input.slug, input.evictionSlugs, accounts);
+}
+
 function mountMattermostAccountsPatch(
   current: unknown,
   slug: string,
@@ -1658,8 +1695,6 @@ export function composeBrokerUserMountConfig(current: unknown, input: BrokerUser
   const projectedRoster = input.preserveEffectivePreferences
     ? roster.map(agent => preserveEffectiveAgentPreferences(current, agent, snapshot.slug)) : roster;
   const ownerCommands = isolatedGateway ? userOwnerCommandsPatch(current, snapshot.slug, ownerMmUserId) : undefined;
-  const coach = mountedCoachAccount(current, brokerSnapshot, accountEntry);
-  const accounts = mattermostAccountEndpointsForTarget(current, { [accountId]: coach, ...projectAccounts }, normalizeAccountEndpoints);
   const mountPatch = {
     ...(ownerCommands ? { commands: ownerCommands } : {}),
     agents: {
@@ -1671,7 +1706,9 @@ export function composeBrokerUserMountConfig(current: unknown, input: BrokerUser
     channels: {
       mattermost: {
         ...(input.enableMattermost ? { enabled: true } : {}),
-        accounts: mountMattermostAccountsPatch(current, snapshot.slug, evictionSlugs, accounts),
+        accounts: brokerUserMountAccountsPatch(current, {
+          slug: snapshot.slug, evictionSlugs, brokerSnapshot, accountId, accountEntry, projectAccounts, normalizeAccountEndpoints,
+        }),
       },
     },
   };
@@ -3401,6 +3438,7 @@ export function buildBrokeredLifecycleAdapter(
     clearUserMigratingIn: (slug) => clearMigratingInPin(CUSTOMERS_DIR, slug),
     listMigratingInSlugs: () => listMigratingInSlugs(CUSTOMERS_DIR, MIGRATING_IN_PIN_TTL_MS),
 
+    mattermostAccountsMatchMount: (uid, slug) => mattermostAccountsMatchMount(ctx, uid, slug),
     loadUserSnapshot: async (uid, options) => {
       if (options?.refresh) invalidateSnapshot(ctx, uid);
       const snapshot = await snapshotForUid(ctx, uid);

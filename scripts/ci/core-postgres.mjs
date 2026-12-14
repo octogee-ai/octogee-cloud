@@ -3,6 +3,7 @@ import { appendFileSync, existsSync, globSync, mkdirSync, mkdtempSync, readFileS
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { checkPinnedSchedulerMessages } from "./pinned-scheduler-messages.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 function postgresSuites() {
@@ -146,6 +147,7 @@ export function runCorePostgresChecks() {
     env.OCTOGEE_TEST_NATIVE_AGENT_DDL = nativeDdlPath;
     run(process.execPath, [qualifier, `--ddl=${nativeDdlPath}`, `--source-sha=${sourceSha}`, "--write"], { env });
     const failures = [];
+    recordStepFailure(failures, "Pinned scheduler messages", () => checkPinnedSchedulerMessages(root, checkout));
     recordStepFailure(failures, "Qualified Native catalog drift", () => run("git", ["diff", "--exit-code", "--", "core/src/agent-store-routines.json", "core/src/builder-state-routines.json"]));
     const integrate = (specs, workers) => recordStepFailure(failures, "PostgreSQL integration failed", () =>
       run("npm", ["test", "--", ...specs, `--maxWorkers=${workers}`], { cwd: join(root, "core"), env }));

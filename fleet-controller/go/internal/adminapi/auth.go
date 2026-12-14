@@ -776,13 +776,13 @@ func (rl *RateLimiter) Refund(key string) {
 	}
 }
 
+const trustedProxyHops = 2
+
 func RequestClientIP(r *http.Request) string {
-	if fwd := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); fwd != "" {
+	if fwd := strings.Join(r.Header.Values("X-Forwarded-For"), ","); strings.TrimSpace(fwd) != "" {
 		parts := strings.Split(fwd, ",")
-		if len(parts) > 0 {
-			if ip := strings.TrimSpace(parts[0]); ip != "" {
-				return ip
-			}
+		if ip := strings.TrimSpace(parts[max(len(parts)-trustedProxyHops, 0)]); ip != "" {
+			return ip
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)

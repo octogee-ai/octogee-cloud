@@ -23,7 +23,7 @@ afterEach(async () => {
 });
 
 describe("migration activation Mattermost secrets", () => {
-  it.each([undefined, "!import-reconcile-pending", "invalid!import-reconcile-pending"])(
+  it.each([undefined, "!import-reconcile-pending", "invalid!import-reconcile-pending", "0123456789abcdef!accounts-verify-pending"])(
     "rejects export without a genuine applied fingerprint (%s)", async (fingerprint) => {
     const openclawDir = await tmp();
     if (fingerprint !== undefined) {
