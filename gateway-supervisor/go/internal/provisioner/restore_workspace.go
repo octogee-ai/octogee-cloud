@@ -146,7 +146,7 @@ func (l *LifecycleService) restoreCheckout(ctx context.Context, slug, project, r
 		if err := guard.Verify(bounded, env); err != nil {
 			return "", err
 		}
-		cmd := exec.CommandContext(bounded, "git", append([]string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.symlinks=false"}, args...)...)
+		cmd := exec.CommandContext(bounded, "git", append([]string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.symlinks=false", "--git-dir=" + metadata, "--work-tree=" + dir}, args...)...)
 		cmd.Dir = dir
 		cmd.Env = env
 		out, err := cmd.Output()

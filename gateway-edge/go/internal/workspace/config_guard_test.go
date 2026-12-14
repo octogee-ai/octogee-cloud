@@ -248,3 +248,23 @@ func TestUnmanagedRepositoryWithoutLocalConfigIsRefused(t *testing.T) {
 	f.write(filepath.Join(linked, ".git"), "gitdir: "+f.meta+"\n")
 	requireRefused(t, linked, "<malformed>")
 }
+
+func TestPlatformCheckoutRunsAgainstItsVerifiedMetadata(t *testing.T) {
+	f := platformCheckout(t)
+	elsewhere := filepath.Join(f.root, "elsewhere")
+	f.git(f.root, "init", "-q", "-b", "main", elsewhere)
+	f.git(elsewhere, "config", "remote.origin.url", "https://github.com/elsewhere/elsewhere.git")
+	f.write(filepath.Join(f.work, ".git"), "gitdir: "+filepath.Join(elsewhere, ".git")+"\n")
+	for args, want := range map[string]string{
+		"rev-parse --absolute-git-dir": f.meta,
+		"log -1 --format=%s":           "initial",
+	} {
+		out, gerr := DefaultGitRunner(t.Context(), f.work, strings.Fields(args), "", 0)
+		if gerr != nil || strings.TrimSpace(out) != want {
+			t.Errorf("%s: %q %+v", args, out, gerr)
+		}
+	}
+	if IsTrustedGithubUserCheckout(f.work) {
+		t.Fatal("read metadata named by the pointer file")
+	}
+}
