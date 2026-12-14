@@ -1431,6 +1431,9 @@ func (s *Surface) handleAssetProxy(w http.ResponseWriter, r *http.Request, gwID 
 			w.Header().Add(k, v)
 		}
 	}
+	if _, ok := w.Header()["Content-Type"]; !ok {
+		w.Header()["Content-Type"] = nil
+	}
 	setDashboardSecurityHeaders(w, s.opts.AppOrigin, w.Header().Get("Content-Security-Policy"))
 	w.Header().Set("Set-Cookie", touchedCookie)
 	if upResp.StatusCode < 500 {

@@ -304,3 +304,21 @@ func (f readerFunc) Read(p []byte) (int, error) {
 	}
 	return n, err
 }
+
+func TestAssetProxyAddsNoContentTypeWhenUpstreamSentNone(t *testing.T) {
+	h := startAssetProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header()["Content-Type"] = nil
+		_, _ = io.WriteString(w, "<!doctype html><html><body><p>media</p></body></html>")
+	}, nil)
+
+	resp := h.get()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	if got, ok := resp.Header["Content-Type"]; ok {
+		t.Fatalf("Content-Type = %q, want none", got)
+	}
+	if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("X-Content-Type-Options = %q, want nosniff", got)
+	}
+}
