@@ -482,9 +482,8 @@ func configuredUserReport(openclawDir, gatewayID string) map[string]any {
 		return nil
 	}
 	return map[string]any{
-		"slug":             claim.BuilderSlug,
-		"ownerUid":         claim.OwnerUID,
-		"overlayAppliedAt": claim.OverlayAppliedAt,
+		"state":      "claimed",
+		"generation": claim.Generation,
 	}
 }
 

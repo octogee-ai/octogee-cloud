@@ -49,6 +49,9 @@ type configuredSurge struct {
 	claim        transferClaim
 	source, held bool
 	state        surgeopenclaw.GateState
+	retained     *BrokerUserSnapshot
+	lease        string
+	generation   int64
 }
 
 func (m *MigrationHTTPState) surgeAuthority(ctx context.Context, scope transferScope, source, held bool) (*configuredSurge, error) {
@@ -97,10 +100,17 @@ func (m *MigrationHTTPState) surgeAuthority(ctx context.Context, scope transferS
 	if scope.migration != "surge-"+m.GatewayID+"-"+target {
 		return d, staleSource
 	}
-	if scope.mode != "final" {
+	// Only the signed completion handler can ask to release a retained
+	// serving home. A quiescing transfer still requires the source's exact
+	// convergence receipt and publication journal.
+	if scope.mode == "release" && !source && !held && a.state == "serving" {
+		if err := d.retainedOwner(ctx, a, owner); err != nil {
+			return d, err
+		}
+	} else if scope.mode != "final" && scope.mode != "release" {
 		return d, nil
 	}
-	if !source {
+	if !source && d.retained == nil {
 		var proof surgeProof
 		file, e := publicationFile(m.OpenClawDir, scope.slug, "converged.json")
 		if e != nil || readReceipt(file, &proof) != nil || !commitSHA.MatchString(proof.Commit) {
@@ -138,7 +148,7 @@ func (d *configuredSurge) request() surgeopenclaw.MigrationRequest {
 
 func (d *configuredSurge) current(ctx context.Context) error {
 	next, err := d.m.surgeAuthority(ctx, d.scope, d.source, d.held)
-	if err != nil || next.proof != d.proof || next.claim.heldFor != d.claim.heldFor || next.claim.assignmentState != d.claim.assignmentState || rosterDigest(next.claim) != rosterDigest(d.claim) {
+	if err != nil || next.proof != d.proof || next.lease != d.lease || next.generation != d.generation || next.claim.heldFor != d.claim.heldFor || next.claim.assignmentState != d.claim.assignmentState || rosterDigest(next.claim) != rosterDigest(d.claim) {
 		return staleSource
 	}
 	return nil
@@ -224,6 +234,15 @@ func (d *configuredSurge) configMatches(config map[string]any) error {
 	ids := slices.DeleteFunc(plan.AgentIDs, func(id string) bool { return id == SafeDefaultAgentID })
 	dirs := make(map[string]string, len(ids))
 	for _, id := range ids {
+		// A retained config may predate the archive. Permit this entry
+		// only when both its own store and the broker archive agree. The
+		// full attach after restart removes it from the running roster.
+		if d.retained != nil && d.claim.archived(id) {
+			if !slices.Contains(plan.AgentDirs, "agents/"+id+"/agent") {
+				return errRefuseStage
+			}
+			continue
+		}
 		dirs[id] = "agents/" + id + "/agent"
 	}
 	active, err := d.claim.activeRoster(dirs)
@@ -237,6 +256,9 @@ func (d *configuredSurge) configMatches(config map[string]any) error {
 	}
 	for _, item := range plan.Paths {
 		rel := item.RelativePath
+		if d.retained != nil && rel == "workspace-"+SafeDefaultAgentID {
+			continue
+		}
 		if strings.HasPrefix(rel, "agents/") || rel == "customers/"+d.scope.slug || strings.HasPrefix(rel, "customers/"+d.scope.slug+"/") {
 			continue
 		}
@@ -264,7 +286,7 @@ func (d *configuredSurge) verifyConfig() error {
 	if err := d.configMatches(config); err != nil {
 		return err
 	}
-	if d.source {
+	if d.source || d.retained != nil {
 		return nil
 	}
 	// The runtime projection may differ from the tracked config. Its

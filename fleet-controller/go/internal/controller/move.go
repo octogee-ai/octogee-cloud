@@ -62,6 +62,33 @@ func (d *deploymentReconciler) readMovePod(ctx context.Context, id string, allow
 	}
 	return pods[0], nil
 }
+
+func (d *deploymentReconciler) checkReturningPod(ctx context.Context, s migration.MoveState, expected surge.SurgePod) error {
+	// A cluster source restarts prelaunch OpenClaw without waiting for
+	// readiness on unmount. The acknowledged pod must still be running
+	// with the same containers and images. ReadMove rechecks runtime and
+	// custody in the transaction that records completion.
+	var active surge.SurgePod
+	var err error
+	if s.UnmountedSourcePodUID == "" {
+		active, err = d.isolatedMovePod(ctx, s.Source, false)
+	} else {
+		if s.UnmountedSourcePodUID != expected.UID || s.Operation.CutoverCommittedAt == nil ||
+			s.Transfer == nil || s.Transfer.RestoredTo != s.Request.To {
+			return errors.New("unmount acknowledgement outside committed return")
+		}
+		active, err = d.readMovePod(ctx, s.Request.From, true)
+		active.Ready = expected.Ready
+	}
+	if err != nil {
+		return err
+	}
+	if active != expected {
+		return errors.New("isolated migration endpoint changed")
+	}
+	return nil
+}
+
 func (d *deploymentReconciler) moveBuild(ctx context.Context, root platformstate.GatewayRoot, pod surge.SurgePod) (string, error) {
 	return d.moveBuildFor(ctx, root, pod, false)
 }
@@ -176,6 +203,10 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 				}
 				if s.Source.DesiredStatus == "paused" && rt.VM["status"] != "SUSPENDED" {
 					return errors.New("native return writer still running")
+				}
+			} else if s.Request.ReturnLease != "" && s.Request.ReturnInstance == "" && pair.root.GatewayID == from {
+				if err := d.checkReturningPod(ctx, s, pair.pod); err != nil {
+					return err
 				}
 			} else if pair.root.GatewayClass == "isolated" {
 				migrationID := ""

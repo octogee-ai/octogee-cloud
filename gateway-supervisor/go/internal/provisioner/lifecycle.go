@@ -1086,6 +1086,10 @@ func (l *LifecycleService) recordApplied(slug, fp string) {
 	if fp == "" {
 		return
 	}
+	l.replaceApplied(slug, fp)
+}
+
+func (l *LifecycleService) replaceApplied(slug, fp string) {
 	l.mu.Lock()
 	l.appliedFP[slug] = fp
 	copied := make(map[string]string, len(l.appliedFP))

@@ -44,7 +44,7 @@ func TestPostgresStoreHandoff(t *testing.T) {
 	}
 	schema := "fixture_" + suffix
 	slug := "alice"
-	anchor := migration.SourceAnchor{UID: "fixture", Slug: slug, Epoch: 2, AgentID: "octogee-alice-coach", StoreID: "11111111-2222-3333-4444-555555555555", Schema: schema}
+	anchor := migration.SourceAnchor{UID: "fixture-" + suffix, Slug: slug, Epoch: 2, AgentID: "octogee-alice-coach", StoreID: "11111111-2222-3333-4444-555555555555", Schema: schema}
 	binding := func(s gatewayStore) migration.OwnerBinding {
 		return migration.OwnerBinding{Gateway: s.id, Login: s.login(), Owner: storeRole("shared", scope+":"+s.id)}
 	}
@@ -103,6 +103,63 @@ func TestPostgresStoreHandoff(t *testing.T) {
 	check(move.Transfer(ctx, tx, catalog, func() error { return nil }))
 	ownedBy(move.Target.Owner)
 
+	// Operator-issued pod homes return to Shared, retire, then move out
+	// again under the same per-user owner with a new gateway login.
+	t.Run("second-isolated-home", func(t *testing.T) {
+		run := func(err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		sub, err := tx.Begin(ctx)
+		run(err)
+		defer sub.Rollback(ctx)
+		current := func() error { return nil }
+		first := gatewayStore{id: "first-" + suffix, uid: anchor.UID, scope: scope, owner: "builder:" + anchor.UID}
+		second := first
+		second.id = "second-" + suffix
+		run(first.issue(ctx, sub, "fixture", current))
+		trip := move
+		trip.Source, trip.Target = move.Target, first.binding()
+		run(trip.Transfer(ctx, sub, catalog, current))
+		trip.Source, trip.Target = trip.Target, trip.Source
+		run(trip.Transfer(ctx, sub, catalog, current))
+		run(second.issue(ctx, sub, "fixture", current))
+		trip.Source, trip.Target = move.Target, second.binding()
+		assertBlocked := func() {
+			t.Helper()
+			err := trip.Transfer(ctx, sub, catalog, current)
+			if err == nil || err.Error() != "agent store owner is ambiguous" {
+				t.Fatalf("extra builder login admitted: %v", err)
+			}
+		}
+		assertBlocked()
+		stale, err := sub.Begin(ctx)
+		run(err)
+		lost := errors.New("lost retirement claim")
+		calls := 0
+		if err := first.revoke(ctx, stale, func() error {
+			calls++
+			if calls > 1 {
+				return lost
+			}
+			return nil
+		}); !errors.Is(err, lost) {
+			t.Fatalf("stale retirement succeeded: %v", err)
+		}
+		run(stale.Rollback(ctx))
+		assertBlocked()
+		run(first.revoke(ctx, sub, current))
+		run(first.revoke(ctx, sub, current))
+		var retired bool
+		run(sub.QueryRow(ctx, `SELECT NOT rolcanlogin AND NOT pg_has_role(oid, $2::name, 'MEMBER')
+			FROM pg_roles WHERE rolname=$1`, first.login(), second.binding().Owner).Scan(&retired))
+		if !retired {
+			t.Fatal("retired login retained access")
+		}
+		run(trip.Transfer(ctx, sub, catalog, current))
+	})
 	testRetargetCleanup(t, tx, catalog, move.Target, move.Source, anchor)
 	var frozen []migration.ErasureTarget
 	custody := migration.ErasureCustody{

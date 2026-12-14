@@ -44,8 +44,14 @@ func heldGuest(r platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecor
 // An isolated gateway cannot become ready until its owner has been transferred.
 // Permit the migration to begin only on the independently observed, reserved target.
 func (d *deploymentReconciler) admitHeldPod(ctx context.Context, r platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, rel *platformstate.GatewayRelease, opts helm.UpsertInstanceOpts) error {
-	if r.Allocation == nil || r.LiveRelease != nil || r.DesiredStatus != "running" || d.surge == nil || rt == nil || value(rt.Runtime) != "cluster" || rt.Release != r.DesiredRelease {
+	if r.Allocation == nil || r.DesiredStatus != "running" || d.surge == nil || rt == nil || value(rt.Runtime) != "cluster" || rt.Release != r.DesiredRelease {
 		return nil
+	}
+	if r.LiveRelease != nil {
+		if *r.LiveRelease != r.DesiredRelease || opts.EphemeralHomeGiB != nil || opts.HobbyCheckpoint != nil {
+			return nil
+		}
+		return d.resumeOwnedPod(ctx, r, rel, opts)
 	}
 	pod, err := d.readMovePod(ctx, r.GatewayID, true)
 	if err != nil {

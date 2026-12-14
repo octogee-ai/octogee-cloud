@@ -65,6 +65,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-" + slug + "-proj-app1-coach", GatewayID: &from, AssignmentEpoch: &epoch, StoreID: "22222222-aaaa-bbbb-cccc-dddddddddddd", Schema: "project", RecordedAt: 100}))
 		}
 		var id string
+		var operatorPod *prelaunchTransport
 		deps := adminapi.ServerDeps{Store: db, Now: time.Now}
 		reconcile := func() {
 			users, err := db.Users.ListPendingPlacement(ctx)
@@ -82,7 +83,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			check(db.Users.Patch(ctx, uid, map[string]any{"agentStoreShardId": "agent_store_01", "openclaw": map[string]any{"managedBy": "operator"}}, nil))
 			id, err = db.Journal.EnqueueOperation(ctx, map[string]any{"kind": "migrate-user", "status": "pending", "createdAt": 100, "createdBy": "fixture", "inputUid": uid, "gatewayId": to, "input": map[string]any{"source": "operator-isolated-gateway", "uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": to}, "steps": []any{}})
 			check(err)
-			testOperatorPrelaunch(t, db, to, priv)
+			operatorPod = testOperatorPrelaunch(t, db, to, priv)
 		} else if builder {
 			id = "builder-activate-" + to + "-g1"
 			check(db.Users.SetActivationLease(ctx, uid, map[string]any{"leaseId": "lease", "generation": 1, "sourceGatewayId": from, "sourceAssignmentEpoch": epoch, "targetGatewayId": to, "status": "provisioning"}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
@@ -209,6 +210,10 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			case "verify":
 				rsp["ready"] = true
 			case "unmount":
+				if operator && !builder {
+					// Cluster cleanup restarts only OpenClaw, acknowledging before Ready.
+					delete(operatorPod.pod.Status, "conditions")
+				}
 				rsp["unmounted"] = true
 				action += "-" + strings.Split(req.URL.Path, "/")[2]
 			case "resume":
@@ -349,7 +354,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 		if operator {
 			sm.Worker.Now = func() time.Time { return time.Now().Add(offset) }
 		}
-		retryBusy := func() {
+		retryBusy := func() error {
 			t.Helper()
 			held := load()
 			user, e := db.Users.Get(ctx, uid)
@@ -370,10 +375,11 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			if changed.Run(ctx, held) == nil || sends["quiesce"] != prev {
 				t.Fatal("retry accepted changed target")
 			}
-			err = sm.Run(ctx, held)
+			err := sm.Run(ctx, held)
 			if *load().StartedAt != *held.StartedAt || sends["prepare-rsync-import-pre"] != 1 || sends["prepare-rsync-import-keys"] != 1 {
 				t.Fatal("busy retry lost claim or repeated staging")
 			}
+			return err
 		}
 		first := load()
 		err = sm.Run(ctx, first)
@@ -385,9 +391,8 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			if sends["quiesce"] != 1 {
 				t.Fatal("repeated drain before resume proof")
 			}
-			retryBusy()
-			check(err)
-			retryBusy()
+			check(retryBusy())
+			err = retryBusy()
 		}
 		op := load()
 		if which == "flush-builder" || which == "failed-flush" {
@@ -556,6 +561,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			}
 		}
 		if operator {
+			t.Run("resume-owned-home", func(t *testing.T) { testOwnedPodResume(t, db, to, operatorPod.pod) })
 			builder = false
 			from, to = to, "shared-pod"
 			check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": to, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
@@ -563,10 +569,33 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			id, err = db.Journal.EnqueueOperation(ctx, map[string]any{"kind": "migrate-user", "status": "pending", "origin": "operator", "createdAt": 101, "createdBy": "fixture", "inputUid": uid, "gatewayId": to, "input": map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": to}, "steps": []any{}})
 			check(err)
 			sm.Source, sm.Target = sm.Target, sm.Source
+			probe := &deploymentReconciler{namespace: "ns", store: db, k8s: kube.NewClient("ns", operatorPod)}
+			operatorPod.pod.Status["conditions"] = []any{map[string]any{"type": "Ready", "status": "True"}}
+			sm.Source, err = probe.movePod(ctx, from)
+			check(err)
+			sm.CheckPair = func(ctx context.Context, s migration.MoveState) error {
+				if sends["unmount-"+from] > 0 {
+					beforeAck := s
+					beforeAck.UnmountedSourcePodUID = ""
+					if probe.checkReturningPod(ctx, beforeAck, sm.Source) == nil {
+						t.Fatal("unready source allowed before acknowledgement")
+					}
+					stale := sm.Source
+					stale.GatewayContainerID = "replacement"
+					if probe.checkReturningPod(ctx, s, stale) == nil {
+						t.Fatal("unmount acknowledged for a replacement container")
+					}
+					stale = sm.Source
+					stale.UID = "replacement"
+					if probe.checkReturningPod(ctx, s, stale) == nil {
+						t.Fatal("unmount acknowledged for a replacement pod")
+					}
+				}
+				return probe.checkReturningPod(ctx, s, sm.Source)
+			}
 			sends = map[string]int{}
 			check(sm.Run(ctx, load()))
-			retryBusy()
-			check(err)
+			check(retryBusy())
 			if sends["resume-source"] != 1 || sends["quiesce"] != 4 {
 				t.Fatal("return did not repeat both drains", sends)
 			}

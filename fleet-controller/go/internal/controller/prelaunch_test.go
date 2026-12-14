@@ -29,7 +29,7 @@ func (p *prelaunchTransport) Request(_ context.Context, req kube.HTTPRequest) (*
 	return &kube.HTTPResponse{Status: 200, Body: out}, nil
 }
 
-func testOperatorPrelaunch(t *testing.T, db *platformstate.Store, id, key string) {
+func testOperatorPrelaunch(t *testing.T, db *platformstate.Store, id, key string) *prelaunchTransport {
 	ctx := t.Context()
 	check := func(err error) {
 		t.Helper()
@@ -90,6 +90,7 @@ func testOperatorPrelaunch(t *testing.T, db *platformstate.Store, id, key string
 	if _, err := d.movePod(ctx, id); err == nil {
 		t.Fatal("unready migration source admitted")
 	}
+	return tr
 }
 
 func prelaunchClient(t *testing.T, id, key, pod, version string, generation *int, uid, migration *string) *surge.SurgeRuntimeClient {
