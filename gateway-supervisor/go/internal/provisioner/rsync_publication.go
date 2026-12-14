@@ -173,11 +173,12 @@ type publishMove struct {
 }
 
 func rosterDigest(claim transferClaim) [sha256.Size]byte {
-	data, _ := json.Marshal(claim.roster)
+	data, _ := json.Marshal([]any{claim.roster, claim.builderClaimedAt})
 	return sha256.Sum256(data)
 }
 
 type stageReceipt struct {
+	Attempt     string
 	Manifest    [sha256.Size]byte
 	Expedited   bool
 	Authority   [sha256.Size]byte

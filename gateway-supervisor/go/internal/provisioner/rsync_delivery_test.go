@@ -13,7 +13,7 @@ type deliveryOps struct{ runtimerestore.AnchorOps }
 
 func (o deliveryOps) QueryPostgresStore(_ context.Context, a runtimerestore.PostgresAnchor, sql string) ([]map[string]any, error) {
 	if strings.Contains(sql, "openclaw_schema_meta") {
-		return []map[string]any{{"store_id": a.StoreID}}, nil
+		return []map[string]any{{"store_id": a.StoreID, "role": "agent", "agent_id": "octogee-alice-coach", "schema_version": "16", "version": float64(16)}}, nil
 	}
 	return []map[string]any{{"agent_id": "octogee-alice-coach"}}, nil
 }

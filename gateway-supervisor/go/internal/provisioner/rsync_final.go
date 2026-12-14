@@ -3,15 +3,22 @@ package provisioner
 import (
 	"context"
 	"errors"
+	"os"
+
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
-	"os"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
 )
 
-type finalTransferCandidate struct{ ops runtimerestore.AnchorOps }
+type finalTransferCandidate struct {
+	schemaVersion func() (int, error)
+	ops           runtimerestore.AnchorOps
+	git           sysconfig.GitExecFn
+	cli           func(context.Context, ...string) ([]byte, error)
+}
 
 func (m *MigrationHTTPState) sharedCandidate(p transferRequest) bool {
-	if m.finalCandidate == nil || m.Lifecycle == nil || m.Lifecycle.Isolated || m.RPC == nil {
+	if m.finalCandidate == nil || m.Lifecycle == nil || m.RPC == nil {
 		return false
 	}
 	if v, ok := p.body["configTransferMode"]; ok && v != ActivationManifestTransfer {
@@ -19,6 +26,12 @@ func (m *MigrationHTTPState) sharedCandidate(p transferRequest) bool {
 	}
 	if v, ok := p.body["loadStrategy"]; ok && v != "standard" && v != "expedited" {
 		return false
+	}
+	if m.Lifecycle.Isolated {
+		if !m.Lifecycle.IsConfiguredUser(p.slug) || p.attemptID == "" || p.body["rpcPhase"] == "push-rsync-state" || p.body["anchorOnly"] != nil || p.body["workspaceAnchorCommit"] != nil || p.body["workspaceAnchorProjectCommits"] != nil {
+			return false
+		}
+		return p.body["rpcPhase"] == "prepare-rsync-import" || p.body["acknowledgeBuilderHandoff"] == true
 	}
 	for _, key := range []string{"readBuilderHandoffOnly", "acknowledgeBuilderHandoff", "preserveSource", "anchorOnly", "workspaceAnchorCommit", "workspaceAnchorProjectCommits"} {
 		if _, ok := p.body[key]; ok {
@@ -88,8 +101,26 @@ func (m *MigrationHTTPState) finishShared(ctx context.Context, p transferRequest
 	if err != nil {
 		return err
 	}
+	if d.builder != nil {
+		d.builder.attempt = p.attemptID
+	}
 	if landing == "" && d.tx == nil {
 		return errRefuseStage
 	}
 	return d.publish(ctx, landing, p.body["loadStrategy"] == "expedited")
+}
+
+func (m *MigrationHTTPState) targetTransferAllowed(ctx context.Context, scope transferScope, claim transferClaim) bool {
+	if m.Lifecycle.Isolated {
+		_, err := m.builderAdmission(ctx, scope, claim)
+		return err == nil
+	}
+	return claim.roster.SharedToShared || claim.roster.BuilderToShared
+}
+
+func (m *MigrationHTTPState) imageSchema() (int, error) {
+	if m.finalCandidate != nil && m.finalCandidate.schemaVersion != nil {
+		return m.finalCandidate.schemaVersion()
+	}
+	return runtimerestore.ImageAgentSchemaVersion()
 }

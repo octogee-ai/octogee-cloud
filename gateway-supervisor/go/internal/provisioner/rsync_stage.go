@@ -16,8 +16,7 @@ import (
 var errRefuseStage = errors.New("unsupported or unsafe staged import")
 
 // A pre-copy must never expose agent databases or announce mount completion.
-// Until full activation is implemented, only install onto an empty shared
-// target. Leave existing user directories and live agent stores untouched.
+// Leave existing user directories and live agent stores untouched.
 func checkedImportRoots(s *rsyncImportSession) ([]string, error) {
 	parents := []string{"git-metadata", "customers"}
 	if s.mode == "keys" {
@@ -120,6 +119,9 @@ func (m *MigrationHTTPState) installReceived(ctx context.Context, s *rsyncImport
 		}
 	}
 	if !m.untouchedTarget(ctx, s.slug) {
+		return errRefuseStage
+	}
+	if m.Lifecycle.Isolated && (s.finalClaim == nil || m.stillCurrent(s.transferScope, false, *s.finalClaim)(ctx) != nil || !m.targetTransferAllowed(ctx, s.transferScope, *s.finalClaim)) {
 		return errRefuseStage
 	}
 	if s.mode == "pre" {

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
@@ -19,17 +20,19 @@ import (
 var errUnconfirmed = errors.New("migration runtime publication requires verification")
 
 type sharedDelivery struct {
-	m     *MigrationHTTPState
-	scope transferScope
-	claim transferClaim
-	a     *sourcetransferstage.SharedActivation
-	ops   runtimerestore.AnchorOps
-	tx    *publication
-	specs []GatewayRetainedAgentSpec
+	version int
+	builder *builderAdmission
+	m       *MigrationHTTPState
+	scope   transferScope
+	claim   transferClaim
+	a       *sourcetransferstage.SharedActivation
+	ops     runtimerestore.AnchorOps
+	tx      *publication
+	specs   []GatewayRetainedAgentSpec
 }
 
 func (m *MigrationHTTPState) openSharedDelivery(ctx context.Context, scope transferScope, ops runtimerestore.AnchorOps) (*sharedDelivery, error) {
-	if scope.mode != "final" || m.RPC == nil || m.Runtime == nil || m.Lifecycle == nil || m.Lifecycle.Isolated || m.ReadImportPermit == nil || m.LookupEnv == nil {
+	if scope.mode != "final" || m.RPC == nil || m.Runtime == nil || m.Lifecycle == nil || !m.Lifecycle.Isolated && m.ReadImportPermit == nil || m.LookupEnv == nil {
 		return nil, errRefuseStage
 	}
 	return m.readDelivery(ctx, scope, false, ops)
@@ -43,7 +46,7 @@ func (m *MigrationHTTPState) readDelivery(ctx context.Context, scope transferSco
 	if err != nil {
 		return nil, err
 	}
-	if !source && !claim.roster.SharedToShared || len(claim.roster.Anchors) == 0 || len(claim.roster.Anchors) > 32 {
+	if !source && !m.Lifecycle.Isolated && !m.targetTransferAllowed(ctx, scope, claim) || len(claim.roster.Anchors) == 0 || len(claim.roster.Anchors) > 32 {
 		return nil, errRefuseStage
 	}
 	handoff, plan := m.handoff(scope, claim, m.OpenClawDir)
@@ -58,7 +61,11 @@ func (m *MigrationHTTPState) readDelivery(ctx context.Context, scope transferSco
 	if err != nil || len(dirs) != len(claim.roster.Anchors) {
 		return nil, errRefuseStage
 	}
-	d := &sharedDelivery{m: m, scope: scope, claim: claim, a: a, ops: ops}
+	version, err := m.imageSchema()
+	if err != nil || version < 1 {
+		return nil, errRefuseStage
+	}
+	d := &sharedDelivery{version: version, m: m, scope: scope, claim: claim, a: a, ops: ops}
 	for _, anchor := range claim.roster.Anchors {
 		id := anchor.AgentID
 		if dirs[id] == "" {
@@ -71,6 +78,17 @@ func (m *MigrationHTTPState) readDelivery(ctx context.Context, scope transferSco
 			return nil, errRefuseStage
 		}
 		return d, nil
+	}
+	if m.Lifecycle.Isolated {
+		d.builder, err = m.builderAdmission(ctx, scope, claim)
+		if err != nil {
+			return nil, err
+		}
+		snap, err := m.Lifecycle.Broker.UserSnapshot(ctx, claim.custody.UID)
+		if err != nil || snap == nil || snap.UID != claim.custody.UID || snap.Slug != scope.slug || snap.CustomerMMUserID == nil || !mattermostIDRe.MatchString(*snap.CustomerMMUserID) {
+			return nil, errRefuseStage
+		}
+		d.builder.owner = *snap.CustomerMMUserID
 	}
 	receipt, err := sourcetransferstage.SourceReceipt(m.OpenClawDir, scope.slug)
 	migration := claim.roster.Migration
@@ -99,6 +117,13 @@ func (d *sharedDelivery) current(ctx context.Context) error {
 			}
 		}
 	}
+	if d.builder != nil {
+		b, err := d.m.builderAdmission(ctx, d.scope, d.claim)
+		if err != nil || !identity.SameUserOwner(&b.claim, &d.builder.claim) || b.claim.ClaimedAt != d.builder.claim.ClaimedAt || b.held != d.builder.held {
+			return errRefuseStage
+		}
+		return d.a.Current(ctx)
+	}
 	permit, err := d.m.ReadImportPermit(ctx, d.scope.slug)
 	if err != nil || permit != "permitted" {
 		return errRefuseStage
@@ -122,7 +147,7 @@ func (d *sharedDelivery) verifyAnchors(ctx context.Context, root string, report 
 		if err != nil || got == nil || got.Schema != anchor.Schema || got.StoreID != anchor.StoreID {
 			return errRefuseStage
 		}
-		if err := runtimerestore.VerifyAgentAnchorInPostgres(ctx, d.ops, anchor); err != nil {
+		if err := runtimerestore.VerifyAgentSchema(ctx, d.ops, *got, anchor.AgentID, d.version, true); err != nil {
 			return err
 		}
 		ids = append(ids, anchor.AgentID)
@@ -130,7 +155,7 @@ func (d *sharedDelivery) verifyAnchors(ctx context.Context, root string, report 
 	if err := d.current(ctx); err != nil {
 		return err
 	}
-	if !report {
+	if !report || d.builder != nil {
 		return nil
 	}
 	as := d.claim.roster.Assignment
@@ -226,9 +251,19 @@ func (d *sharedDelivery) install(ctx context.Context, landing string, expedited 
 	if !m.untouchedTarget(ctx, d.scope.slug) {
 		return errRefuseStage
 	}
-	live, err := d.live(ctx)
-	if err != nil || len(live) > 0 {
-		return errRefuseStage
+	var live []string
+	var err error
+	if d.builder == nil || !d.builder.held {
+		live, err = d.live(ctx)
+		if err != nil || len(live) > 0 {
+			return errRefuseStage
+		}
+		if d.builder != nil {
+			cfg, e := m.RPC.ConfigGet(ctx)
+			if e != nil || !d.builder.dormant(cfg.Config, false) {
+				return errRefuseStage
+			}
+		}
 	}
 	if err := d.verifyAnchors(ctx, landing, false); err != nil {
 		return err
@@ -249,6 +284,18 @@ func (d *sharedDelivery) install(ctx context.Context, landing string, expedited 
 		}
 		if err := os.MkdirAll(spec.Workspace, 0700); err != nil {
 			return errors.Join(err, d.rollback(ctx))
+		}
+	}
+	if d.builder != nil {
+		if d.builder.attempt == "" {
+			return errors.Join(errRefuseStage, d.rollback(ctx))
+		}
+		tx.Attempt = d.builder.attempt
+		if d.builder.held {
+			if err := tx.mark("attaching"); err != nil {
+				return err
+			}
+			return d.releaseHeld(ctx)
 		}
 	}
 	if err := tx.mark("restoring"); err != nil {
@@ -311,12 +358,17 @@ func (d *sharedDelivery) apply(ctx context.Context) error {
 				if err := d.current(ctx); err != nil {
 					return nil, err
 				}
-				change, err := sharedPatchForTarget(raw, projection, m.LookupEnv("MM_URL"))
+				change, err := activationPatch(raw, projection, m.LookupEnv("MM_URL"), d.builder, m.LookupEnv)
 				if err != nil {
 					return nil, err
 				}
 				return change.Patch, nil
-			}, BuildReplacePaths: func(raw any) []string { return UserConfigAgentRosterReplacePaths(raw, d.scope.slug, nil) },
+			}, BuildReplacePaths: func(raw any) []string {
+				if d.builder != nil {
+					return UserConfigAgentRosterReplacePaths(raw, d.scope.slug, []string{SafeDefaultAgentID})
+				}
+				return UserConfigAgentRosterReplacePaths(raw, d.scope.slug, nil)
+			},
 		}, ApplyConfigPatchOptions{RPC: m.RPC, Log: m.Log, TotalDeadline: ConfigPatchDeadline})
 		if err != nil {
 			return err
@@ -346,6 +398,18 @@ func (d *sharedDelivery) apply(ctx context.Context) error {
 	if len(accountRoutingChanges(bindings, projection.Bindings)) > 0 {
 		return errUnconfirmed
 	}
+	if d.builder != nil {
+		accounts := asMap(asMap(asMap(asMap(cfg.Config)["channels"])["mattermost"])["accounts"])
+		for id := range projection.Accounts {
+			if asMap(accounts[id])["enabled"] != false {
+				return errUnconfirmed
+			}
+		}
+		if !d.builder.dormant(cfg.Config, true) {
+			return errUnconfirmed
+		}
+		return d.current(ctx)
+	}
 	status, err := m.RPC.ChannelsStatus(ctx)
 	if err != nil {
 		return err
@@ -372,11 +436,32 @@ func (d *sharedDelivery) finish(ctx context.Context, expedited bool) error {
 		return errRefuseStage
 	}
 	users := filepath.Join(m.OpenClawDir, "customers")
+	if d.builder != nil {
+		state, err := m.ProcessGate.Read()
+		if err != nil || state == nil {
+			return errRefuseStage
+		}
+		if state.Role == "target" {
+			g, err := m.freshCommand(ctx, d.builder.req, "release-target")
+			if err != nil || g.Role != "normal" || g.Mode != "permitted" || g.Phase != "running" {
+				return errUnconfirmed
+			}
+		}
+		if err := d.current(ctx); err != nil {
+			return err
+		}
+	}
 	if err := WriteMountedMarker(users, slug); err != nil {
 		return err
 	}
 	if err := d.tx.mark("mounted"); err != nil {
 		return err
+	}
+	if d.builder != nil {
+		p := transferRequest{transferScope: d.scope, attemptID: d.builder.attempt}
+		if _, err := d.m.recordBuilderHandoff(ctx, p, d.claim); err != nil {
+			return err
+		}
 	}
 	m.Lifecycle.recordApplied(slug, fp)
 	m.Runtime.MarkMounted(slug)
@@ -414,8 +499,15 @@ func (d *sharedDelivery) publish(ctx context.Context, landing string, expedited 
 		}
 	} else if d.tx.Phase == "files" {
 		return errors.Join(errRefuseStage, d.rollback(ctx))
-	} else if d.tx.Expedited != expedited {
+	} else if d.tx.Expedited != expedited || d.builder != nil && d.tx.Attempt != d.builder.attempt {
 		return errRefuseStage
+	} else if d.tx.Phase == "attaching" {
+		if d.builder == nil {
+			return errRefuseStage
+		}
+		if err := d.releaseHeld(ctx); err != nil {
+			return err
+		}
 	} else if d.tx.Phase == "restoring" {
 		live, err := d.live(ctx)
 		if err != nil || len(live) != len(d.specs) {

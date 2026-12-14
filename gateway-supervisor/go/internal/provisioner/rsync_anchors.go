@@ -13,8 +13,9 @@ import (
 )
 
 type transferClaim struct {
-	custody sourcetransferstage.IdentityCustody
-	roster  fleetbroker.AgentAnchorsResponse
+	builderClaimedAt int64
+	custody          sourcetransferstage.IdentityCustody
+	roster           fleetbroker.AgentAnchorsResponse
 }
 
 // Match the bundled provisioner's two distinct reads. Sources first
@@ -26,6 +27,27 @@ func (m *MigrationHTTPState) transferClaim(ctx context.Context, scope transferSc
 		return claim, staleSource
 	}
 	claim.custody = sourcetransferstage.IdentityCustody{MigrationID: scope.migration, GatewayID: m.GatewayID, PodUID: m.LookupEnv("POD_UID")}
+	// Keys and the initial copy precede source quiescence. The broker
+	// authorizes the retained Builder overlay at this stage, not an anchor
+	// handoff. Final publication always needs the quiescing migration below.
+	if !source && m.Lifecycle.Isolated {
+		owner, err := m.freshClaim(scope.slug)
+		if err != nil || owner.OverlayAppliedAt == nil {
+			return claim, staleSource
+		}
+		claim.builderClaimedAt = owner.ClaimedAt
+		if scope.mode == "keys" || scope.mode == "pre" {
+			snap, err := m.Lifecycle.Broker.UserSnapshot(ctx, owner.OwnerUID)
+			if err != nil || snap == nil || snap.UID != owner.OwnerUID || snap.Slug != scope.slug || snap.GatewayID == m.GatewayID || snap.Status != "complete" {
+				return claim, staleSource
+			}
+			claim.custody.UID = owner.OwnerUID
+			if !claim.custody.Valid() {
+				return claim, staleSource
+			}
+			return claim, nil
+		}
+	}
 	input := fleetbroker.ReadAgentAnchorsInput{Slug: scope.slug}
 	if source {
 		start, err := m.sourceCustody(ctx, scope.slug)
@@ -96,7 +118,7 @@ func (m *MigrationHTTPState) stillCurrent(scope transferScope, source bool, prev
 		if err != nil {
 			return err
 		}
-		if !previous.custody.Equal(now.custody) || !reflect.DeepEqual(previous.roster, now.roster) {
+		if previous.builderClaimedAt != now.builderClaimedAt || !previous.custody.Equal(now.custody) || !reflect.DeepEqual(previous.roster, now.roster) {
 			return staleSource
 		}
 		return nil

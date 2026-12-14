@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -13,14 +14,18 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/mmsecrets"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/surgeopenclaw"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfiglease"
 )
 
 type stagedDetach struct {
@@ -56,10 +61,19 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/internal/fleet/user-snapshot":
-			fmt.Fprint(w, `{"user":{"uid":"u1","slug":"alice","gatewayId":"src","status":"complete","persona":null,"planInputs":{},"contextTemplateKey":"fixture"}}`)
+			fmt.Fprint(w, `{"user":{"uid":"u1","slug":"alice","gatewayId":"src","status":"complete","persona":null,"planInputs":{},"contextTemplateKey":"fixture","customerMmUserId":"abcdefghijklmnopqrstuvwxyz"}}`)
 		case "/internal/fleet/uid-for-slug":
 			fmt.Fprint(w, `{"uid":"u1"}`)
 		case "/internal/fleet/assignment-roster":
+			var req map[string]string
+			if json.NewDecoder(r.Body).Decode(&req) != nil {
+				w.WriteHeader(400)
+				return
+			}
+			if req["gatewayId"] == "builder" {
+				fmt.Fprint(w, `{"assignments":[]}`)
+				return
+			}
 			fmt.Fprint(w, `{"assignments":[{"uid":"u1","epoch":1,"state":"quiescing"}]}`)
 		case "/internal/fleet/agent-anchors/report":
 			var input fleetbroker.ReportAgentAnchorsInput
@@ -101,6 +115,16 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 				return fixture
 			case "FLEET_BROKER_URL", "OCTOGEE_API_URL":
 				return broker.URL
+			case "GATEWAY_ID":
+				return id
+			case "GATEWAY_CLASS":
+				if id == "builder" {
+					return "isolated"
+				}
+			case "OPENCLAW_DIR":
+				return root
+			case "GITEA_URL":
+				return "http://gitea.local:3000"
 			case "POD_UID":
 				return "pod-" + id
 			}
@@ -116,6 +140,7 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 	}
 	const identityPath = "customers/alice/IDENTITY.md"
 	write(src, identityPath, "original")
+	write(src, "customer-keys/alice/fixture", "fixture")
 	const home = "agents/octogee-alice-coach/agent/codex-home/"
 	write(src, home+"state.sqlite", "")
 	write(src, home+"tmp/ignored", "ignored")
@@ -253,6 +278,8 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 	live := &deliveryRPC{root: dst}
 	to.RPC = live
 	to.Lifecycle = NewLifecycleService("dst", "shared", dst, false, "", to.Lifecycle.Broker, live, to.Runtime, to.LookupEnv, nil)
+	schemaVersion := func() (int, error) { return 16, nil }
+	to.finalCandidate = &finalTransferCandidate{schemaVersion: schemaVersion}
 	open := func() *sharedDelivery {
 		d, err := to.openSharedDelivery(ctx, scope, deliveryOps{plan.Ops})
 		check(err)
@@ -271,7 +298,7 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 	call := signedTransferCall(t, key)
 	sourceRPC := &deliveryRPC{root: src, ready: true}
 	from.RPC = sourceRPC
-	from.finalCandidate = &finalTransferCandidate{ops: deliveryOps{plan.Ops}}
+	from.finalCandidate = &finalTransferCandidate{schemaVersion: schemaVersion, ops: deliveryOps{plan.Ops}}
 	control := func() map[string]any { return map[string]any{"slug": scope.slug, "migrationId": scope.migration} }
 	resume := control()
 	resume["role"] = "source"
@@ -294,12 +321,19 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 		}
 		return b
 	}
+	to.finalCandidate = nil
 	call(to, prepare, body(prepare), 409)
-	to.finalCandidate = &finalTransferCandidate{ops: deliveryOps{plan.Ops}}
+	to.finalCandidate = &finalTransferCandidate{schemaVersion: schemaVersion, ops: deliveryOps{plan.Ops}}
 	prepared := call(to, prepare, body(prepare), 200)
 	send := body(push)
 	send["targetHost"], send["targetPort"], send["targetCertificatePem"] = prepared["host"], prepared["port"], prepared["certificatePem"]
 	send["includeActivationManifest"] = true
+	from.finalCandidate.schemaVersion = func() (int, error) { return 17, nil }
+	call(from, push, send, 409)
+	if sourceRPC.detached != 0 {
+		t.Fatal("detached source with incompatible schema")
+	}
+	from.finalCandidate.schemaVersion = schemaVersion
 	call(from, push, send, 200)
 	call(to, finish, body(finish), 409)
 	if live.patches != 1 || live.detached != 1 || len(to.Runtime.MountedUsers()) != 0 {
@@ -311,5 +345,171 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 	check(err)
 	if string(raw) != "original" || live.patches != 1 || live.restored != 2 || reports.Load() != 3 || !HasMountedMarker(filepath.Join(dst, "customers"), "alice") || !reflect.DeepEqual(to.Runtime.MountedUsers(), []string{"alice"}) {
 		t.Fatal("interrupted activation lost identity or repeated publication", live.patches, live.restored, reports.Load(), string(raw))
+	}
+
+	for _, held := range []bool{false, true} {
+		t.Run(fmt.Sprintf("builder-held-%v", held), func(t *testing.T) {
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			call := signedTransferCall(t, key)
+			root := t.TempDir()
+			target := gateway("builder", root)
+			target.PublicKey = pub
+			rev := strings.Repeat("a", 40)
+			accepted := false
+			claimAt := int64(1700000000000)
+			target.finalCandidate = &finalTransferCandidate{schemaVersion: schemaVersion, ops: deliveryOps{plan.Ops}, git: func(cwd string, args []string, key string) (string, bool) {
+				switch args[0] {
+				case "ls-remote":
+					if !accepted {
+						return "", false
+					}
+					return rev + "\trefs/heads/main", true
+				case "rev-parse":
+					return rev, true
+				}
+				return "", false
+			}}
+			_, err := identity.WriteUserClaim(root, identity.UserClaimRecord{SchemaVersion: 1, GatewayID: "builder", OwnerUID: "u1", BuilderSlug: "alice", ClaimedAt: claimAt, OverlayAppliedAt: &claimAt})
+			check(err)
+			_, err = sysconfiglease.DisableSystemConfigWatch(ctx, root, "alice", sysconfiglease.WatchFenceOptions{RuntimeProjection: true})
+			check(err)
+			gates := surgeopenclaw.NewGate(root, nil)
+			target.ProcessGate = gates
+			const pod = "pod-builder"
+			target.ReadinessGate = surgeopenclaw.NewReadinessGate(root, pod)
+			_, err = gates.Ensure(pod, !held)
+			check(err)
+			entries := map[string]any{SafeDefaultAgentID: map[string]any{}}
+			config := map[string]any{"agents": map[string]any{"entries": entries}, "cron": map[string]any{"enabled": false}, "channels": map[string]any{"mattermost": map[string]any{"enabled": false}}}
+			data, err := json.Marshal(config)
+			check(err)
+			write(root, "openclaw.json", string(data))
+			runtime := &deliveryRPC{cfg: config, root: root}
+			target.RPC = runtime
+			target.Lifecycle = NewLifecycleService("builder", "isolated", root, true, "alice", target.Lifecycle.Broker, runtime, target.Runtime, target.LookupEnv, nil)
+			req := surgeopenclaw.MigrationRequest{MigrationID: scope.migration, Slug: scope.slug, TargetPodUID: pod}
+			if held {
+				sock, err := net.Listen("unix", surgeopenclaw.SocketPath(root))
+				check(err)
+				server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					var a surgeopenclaw.SupervisorRequest
+					if json.NewDecoder(r.Body).Decode(&a) != nil || a.Slug != req.Slug || a.TargetPodUID != pod || a.MigrationID != req.MigrationID {
+						w.WriteHeader(400)
+						return
+					}
+					var err error
+					switch a.Action {
+					case "hydrate":
+						_, err = gates.HydrateTarget(pod, req)
+					case "release-target":
+						err = target.ReadinessGate.Release(pod)
+						if err == nil {
+							_, err = gates.SettleTargetCompletion(pod, req)
+						}
+					case "status":
+					case "claim":
+						_, err = gates.ClaimTargetCompletion(pod, req)
+					case "permit":
+						_, err = gates.PermitTarget(pod, req)
+						if err == nil {
+							_, err = gates.MarkRunning(pod, req.MigrationID)
+						}
+					default:
+						w.WriteHeader(400)
+						return
+					}
+					if err != nil {
+						t.Error(err)
+						w.WriteHeader(409)
+						return
+					}
+					state, err := gates.Read()
+					if err != nil {
+						t.Error(err)
+						w.WriteHeader(409)
+						return
+					}
+					_ = json.NewEncoder(w).Encode(state)
+				})}
+				go server.Serve(sock)
+				defer server.Close()
+				target.finalCandidate.cli = func(ctx context.Context, args ...string) ([]byte, error) {
+					if reflect.DeepEqual(args, []string{"agents", "list", "--json"}) {
+						return []byte("[]"), nil
+					}
+					const id = "octogee-alice-coach"
+					workspace, dir := filepath.Join(root, "customers", "alice"), filepath.Join(root, "agents", id, "agent")
+					if !reflect.DeepEqual(args, []string{"agents", "add", id, "--workspace", workspace, "--agent-dir", dir, "--non-interactive", "--json"}) {
+						return nil, errRefuseStage
+					}
+					entries[id] = map[string]any{"workspace": workspace, "agentDir": dir}
+					return json.Marshal(map[string]string{"agentId": id, "workspace": workspace, "agentDir": dir})
+				}
+			} else {
+				check(target.ReadinessGate.Release(pod))
+				_, err = gates.MarkRunning(pod, "")
+				check(err)
+			}
+			for _, mode := range []string{"keys", "pre", "final"} {
+				phase := func(op string) map[string]any {
+					b := body(op)
+					b["mode"] = mode
+					delete(b, "configTransferMode")
+					return b
+				}
+				prepared := call(target, prepare, phase(prepare), 200)
+				send := phase(push)
+				send["targetHost"], send["targetPort"], send["targetCertificatePem"] = prepared["host"], prepared["port"], prepared["certificatePem"]
+				send["includeActivationManifest"] = mode == "final"
+				call(from, push, send, 200)
+				if mode != "final" {
+					call(target, finish, phase(finish), 200)
+					if dirExists(filepath.Join(root, "agents")) || HasMountedMarker(filepath.Join(root, "customers"), "alice") {
+						t.Fatal("pre-copy published agent or mount")
+					}
+				}
+			}
+			finalize := body(finish)
+			delete(finalize, "configTransferMode")
+			finalize["preserveSource"], finalize["acknowledgeBuilderHandoff"] = true, true
+			finalize["loadStrategy"] = "expedited"
+			call(target, finish, finalize, 409)
+			if runtime.patches != 1 {
+				t.Fatal("runtime patch not committed before Git failure")
+			}
+			finalize["readBuilderHandoffOnly"] = true
+			call(target, finish, finalize, 404)
+			delete(finalize, "readBuilderHandoffOnly")
+			finalize["transferAttemptId"] = "stale"
+			call(target, finish, finalize, 409)
+			finalize["transferAttemptId"] = "last"
+			accepted = true
+			result := call(target, finish, finalize, 200)
+			if ready, err := target.ReadinessGate.Released(); err != nil || !ready {
+				t.Fatal("standby readiness not released")
+			}
+			receipt := asMap(result["builderHandoff"])
+			if receipt["systemConfigCommit"] != rev || receipt["targetPodUid"] != pod || receipt["transferAttemptId"] != "last" || receipt["uid"] != "u1" || receipt["migrationId"] != "mig-test" || receipt["sourceGatewayId"] != "src" {
+				t.Fatal("unexpected handoff")
+			}
+			finalize["readBuilderHandoffOnly"] = true
+			if !reflect.DeepEqual(result, call(target, finish, finalize, 200)) {
+				t.Fatal("replay changed receipt")
+			}
+			finalize["transferAttemptId"] = "stale"
+			call(target, finish, finalize, 404)
+			if runtime.patches != 1 || reports.Load() != 3 || held && runtime.restored != 0 || !held && runtime.restored != 1 {
+				t.Fatal("duplicate application or anchor report")
+			}
+			mm := asMap(asMap(asMap(runtime.cfg)["channels"])["mattermost"])
+			if asMap(asMap(mm["accounts"])["alice-coach"])["enabled"] != false || asMap(asMap(runtime.cfg)["cron"])["enabled"] != false {
+				t.Fatal("channels or cron live before cutover")
+			}
+		})
 	}
 }

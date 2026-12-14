@@ -95,7 +95,13 @@ func (m *MigrationHTTPState) admitAttempt(p transferRequest) int {
 }
 
 func (m *MigrationHTTPState) untouchedTarget(ctx context.Context, slug string) bool {
-	if m.ReadImportPermit == nil || m.Runtime == nil || m.Lifecycle == nil || m.Lifecycle.Isolated {
+	if m.Runtime == nil || m.Lifecycle == nil {
+		return false
+	}
+	if m.Lifecycle.Isolated {
+		return m.finalCandidate != nil && m.Lifecycle.IsConfiguredUser(slug) && m.Runtime.ActiveProvisioning() == 0 && !slices.Contains(m.Runtime.MountedUsers(), slug) && !HasMountedMarker(filepath.Join(m.OpenClawDir, "customers"), slug)
+	}
+	if m.ReadImportPermit == nil {
 		return false
 	}
 	permit, err := m.ReadImportPermit(ctx, slug)
@@ -145,22 +151,26 @@ func (m *MigrationHTTPState) HandlePrepareRsyncImport(w http.ResponseWriter, r *
 		busyImport(w)
 		return
 	}
-	var final *transferClaim
-	if p.mode == "final" {
-		claim, err := m.transferClaim(r.Context(), p.transferScope, false)
-		if err != nil || !claim.roster.SharedToShared {
-			busyImport(w)
-			return
-		}
-		final = &claim
-	}
 	if status := m.admitAttempt(p); status != 0 {
 		writeJSON(w, status, map[string]string{"error": "invalid or superseded transfer attempt"})
 		return
 	}
+	// A newer signed attempt supersedes even an incomplete listener.
 	if m.receiving != nil {
 		m.receiving.close()
 		m.receiving = nil
+	}
+	var final *transferClaim
+	if p.mode == "final" || m.Lifecycle.Isolated {
+		claim, err := m.transferClaim(r.Context(), p.transferScope, false)
+		if err == nil && m.Lifecycle.Isolated {
+			_, err = m.checkBuilder(r.Context(), p.transferScope, claim, true)
+		}
+		if err != nil || !m.Lifecycle.Isolated && !m.targetTransferAllowed(r.Context(), p.transferScope, claim) {
+			busyImport(w)
+			return
+		}
+		final = &claim
 	}
 	local, _ := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
 	addr, err := transferBind(local, m.LookupEnv("MIGRATION_RSYNC_PORT"))
@@ -235,6 +245,9 @@ func (m *MigrationHTTPState) HandleFinishRsyncImport(w http.ResponseWriter, r *h
 	if !ok {
 		return
 	}
+	if m.finalCandidate != nil && m.builderControl(w, r, p) {
+		return
+	}
 	if p.mode == "final" && !m.sharedCandidate(p) {
 		incompleteImport(w)
 		return
@@ -245,6 +258,15 @@ func (m *MigrationHTTPState) HandleFinishRsyncImport(w http.ResponseWriter, r *h
 	}
 	defer m.transferMu.Unlock()
 	s := m.receiving
+	if s == nil && p.mode == "final" && m.Lifecycle.Isolated {
+		ack, e := m.retryBuilder(r.Context(), p)
+		if e != nil {
+			busyImport(w)
+			return
+		}
+		p.ack(w, ack)
+		return
+	}
 	if s == nil || s.transferScope != p.transferScope {
 		writeJSON(w, 404, map[string]string{"error": "rsync import session not found"})
 		return
@@ -271,9 +293,24 @@ func (m *MigrationHTTPState) HandleFinishRsyncImport(w http.ResponseWriter, r *h
 		busyImport(w)
 		return
 	}
+	if m.Lifecycle.Isolated {
+		if s.finalClaim == nil || !m.targetTransferAllowed(r.Context(), p.transferScope, *s.finalClaim) || m.stillCurrent(p.transferScope, false, *s.finalClaim)(r.Context()) != nil {
+			busyImport(w)
+			return
+		}
+	}
 	if p.mode == "final" {
 		if err := m.finishShared(r.Context(), p, s); err != nil {
 			busyImport(w)
+			return
+		}
+		if m.Lifecycle.Isolated {
+			ack, err := m.replayBuilderHandoff(r.Context(), p)
+			if err != nil {
+				busyImport(w)
+				return
+			}
+			p.ack(w, ack)
 			return
 		}
 		p.reply(w, true)

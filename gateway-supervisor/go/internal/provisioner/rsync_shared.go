@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
 )
 
@@ -36,6 +37,30 @@ func (m *MigrationHTTPState) stageSharedSource(ctx context.Context, scope transf
 	}
 	handoff.Current = activation.Current
 	detach := func(ctx context.Context, ids []string) error {
+		if m.finalCandidate != nil {
+			// The source must also be able to resume this exact roster.
+			// Refuse a skewed image before detaching the first live agent.
+			version, err := m.imageSchema()
+			if err != nil {
+				return err
+			}
+			ops := handoff.Ops
+			if m.finalCandidate.ops != nil {
+				ops = m.finalCandidate.ops
+			}
+			for _, a := range handoff.Anchors {
+				if err := activation.Current(ctx); err != nil {
+					return err
+				}
+				target := runtimerestore.PostgresAnchor{StoreID: a.StoreID, Schema: a.Schema}
+				if err := runtimerestore.VerifyAgentSchema(ctx, ops, target, a.AgentID, version, true); err != nil {
+					return err
+				}
+			}
+			if err := activation.Current(ctx); err != nil {
+				return err
+			}
+		}
 		if cache := m.Lifecycle.ConfigCache; cache != nil {
 			defer cache.Invalidate()
 		}
@@ -110,7 +135,7 @@ func (m *MigrationHTTPState) stageSharedTarget(ctx context.Context, scope transf
 	}
 	receipt := claim.roster.Migration
 	if receipt == nil || receipt.SourceGatewayID != source.GatewayID || receipt.SourceEpoch != *source.Epoch ||
-		claim.custody.UID != source.UID || source.MigrationID != scope.migration || !claim.roster.SharedToShared {
+		claim.custody.UID != source.UID || source.MigrationID != scope.migration || !m.targetTransferAllowed(ctx, scope, claim) {
 		return nil, staleSource
 	}
 	handoff, workspace := m.handoff(scope, claim, stage)
