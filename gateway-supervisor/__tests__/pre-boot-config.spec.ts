@@ -1775,6 +1775,11 @@ describe("applyPreBootPatches — shared agent entry allowlist at start", () => 
         allowFrom: ["*"],
         groupAllowFrom: ["*"],
       },
+      "dave-coach": {
+        botToken: { source: "exec", provider: "gcp-secret-manager", id: "mm-bot-dave-coach" },
+        baseUrl: "http://mattermost:8065",
+        chatmode: "onmessage",
+      },
       "carol-coach": {
         botToken: { source: "exec", provider: "gcp-secret-manager", id: "mm-bot-carol-coach" },
         baseUrl: "http://mattermost:8065",
@@ -1816,7 +1821,8 @@ describe("applyPreBootPatches — shared agent entry allowlist at start", () => 
     const accounts = config.channels.mattermost.accounts;
     expect(accounts["alice-coach"]).toMatchObject({ dmPolicy: "disabled", allowFrom: [owner], groupAllowFrom: [owner] });
     expect(accounts["alice-coach"]).not.toHaveProperty("network");
-    expect(accounts["bob-coach"]).toMatchObject({ enabled: false, groupPolicy: "disabled" });
+    expect(accounts["bob-coach"]).toMatchObject({ dmPolicy: "disabled", groupPolicy: "disabled" });
+    expect(accounts["dave-coach"]).toMatchObject({ dmPolicy: "disabled", groupPolicy: "disabled", botToken: { id: "mm-bot-dave-coach" } });
     expect(accounts["bob-coach"]).not.toHaveProperty("allowFrom");
     expect(accounts["bob-coach"]).not.toHaveProperty("groupAllowFrom");
     expect(accounts["carol-coach"]).toEqual(sharedStartConfig().channels.mattermost.accounts["carol-coach"]);
@@ -1831,6 +1837,29 @@ describe("applyPreBootPatches — shared agent entry allowlist at start", () => 
     const settled = structuredClone(config);
     expect(applyPreBootPatches(config, env, () => {})).toBe(false);
     expect(config).toEqual(settled);
+  });
+
+  it("places a shared account's replies by the channel reply and streaming modes once its own overrides are removed", () => {
+    const config: Record<string, any> = sharedStartConfig();
+    Object.assign(config.channels.mattermost.accounts["carol-coach"], {
+      replyToMode: "off", replyToModeByChatType: { channel: "off" }, streaming: { mode: "off" },
+    });
+    applyPreBootPatches(config, { GATEWAY_CLASS: "shared", MM_REPLY_TO_MODE: "all", MM_STREAMING_MODE: "progress" }, () => {});
+    const { accounts, ...channel } = config.channels.mattermost;
+    const effective = { ...channel, ...accounts["carol-coach"] };
+    expect(effective.replyToMode).toBe("all");
+    expect(effective.replyToModeByChatType).toBeUndefined();
+    expect(effective.streaming).toEqual({ mode: "progress", preview: { toolProgress: true }, progress: { toolProgress: true } });
+  });
+
+  it("serves an account it disabled again once the mount writes its allowlists", () => {
+    const config: Record<string, any> = sharedStartConfig();
+    applySharedGatewayAllowlistPatch(config, { GATEWAY_CLASS: "shared" }, () => {});
+    const accounts = config.channels.mattermost.accounts;
+    Object.assign(accounts["bob-coach"], { groupPolicy: "open", allowFrom: [owner], groupAllowFrom: [owner] });
+    applySharedGatewayAllowlistPatch(config, { GATEWAY_CLASS: "shared" }, () => {});
+    expect(accounts["bob-coach"]).toMatchObject({ groupPolicy: "open", allowFrom: [owner], groupAllowFrom: [owner] });
+    expect(accounts["bob-coach"]).not.toHaveProperty("enabled");
   });
 
   it("leaves an isolated gateway's agent entries and accounts untouched", () => {

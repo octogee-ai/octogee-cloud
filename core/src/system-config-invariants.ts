@@ -932,7 +932,7 @@ export function reconcileSharedGatewayMattermostAccount(
   }
   for (const key of ["allowFrom", "groupAllowFrom"]) {
     const ids = mattermostUserIds(account[key]);
-    if (ids.length === 0) return { account: { ...out, enabled: false, groupPolicy: "disabled" }, repairable: false };
+    if (ids.length === 0) return { account: { ...out, groupPolicy: "disabled" }, repairable: false };
     out[key] = ids;
   }
   if (typeof account.enabled === "boolean") out.enabled = account.enabled;

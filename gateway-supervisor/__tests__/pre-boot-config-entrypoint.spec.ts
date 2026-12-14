@@ -132,7 +132,7 @@ describe("pre-boot config entrypoint", () => {
     expect(config.agents.entries["octogee-alice-coach"]).toEqual({ workspace: "/root/customers/alice", tools: { deny: ["exec"] } });
     expect(config.agents.entries["octogee-carol-coach"]).toEqual({ workspace: "/root/customers/carol", tools: { deny: ["exec"] } });
     expect(config.channels.mattermost.accounts["alice-coach"]).not.toHaveProperty("network");
-    expect(config.channels.mattermost.accounts["bob-coach"]).toMatchObject({ enabled: false, groupPolicy: "disabled" });
+    expect(config.channels.mattermost.accounts["bob-coach"]).toMatchObject({ dmPolicy: "disabled", groupPolicy: "disabled" });
     expect(config.channels.mattermost.accounts["carol-coach"]).toEqual(account(["c".repeat(26)]));
   });
 });

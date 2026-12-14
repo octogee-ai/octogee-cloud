@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -530,6 +531,11 @@ func sharedStartConfig() map[string]any {
 				"allowFrom":          []any{"*"},
 				"groupAllowFrom":     []any{"*"},
 			},
+			"dave-coach": map[string]any{
+				"botToken": map[string]any{"source": "exec", "provider": "gcp-secret-manager", "id": "mm-bot-dave-coach"},
+				"baseUrl":  "http://mattermost:8065",
+				"chatmode": "onmessage",
+			},
 			"carol-coach": map[string]any{
 				"botToken":           map[string]any{"source": "exec", "provider": "gcp-secret-manager", "id": "mm-bot-carol-coach"},
 				"baseUrl":            "http://mattermost:8065",
@@ -576,8 +582,11 @@ func TestSharedStartStripsFieldsOutsideTheActivationAllowlist(t *testing.T) {
 		t.Fatalf("alice account = %#v", aliceAccount)
 	}
 	bobAccount := accounts["bob-coach"].(map[string]any)
-	if bobAccount["enabled"] != false || bobAccount["groupPolicy"] != "disabled" || bobAccount["allowFrom"] != nil || bobAccount["groupAllowFrom"] != nil {
+	if bobAccount["dmPolicy"] != "disabled" || bobAccount["groupPolicy"] != "disabled" || bobAccount["allowFrom"] != nil || bobAccount["groupAllowFrom"] != nil {
 		t.Fatalf("bob account = %#v", bobAccount)
+	}
+	if dave := accounts["dave-coach"].(map[string]any); dave["groupPolicy"] != "disabled" || dave["botToken"] == nil {
+		t.Fatalf("dave account = %#v", dave)
 	}
 	if !sysconfig.JSONEqual(accounts["carol-coach"], carolAccount) {
 		t.Fatalf("carol account changed: %#v", accounts["carol-coach"])
@@ -598,6 +607,20 @@ func TestSharedStartStripsFieldsOutsideTheActivationAllowlist(t *testing.T) {
 	changed, err := ApplyPreBootPatches(config, lookup, func(string) {}, PatchOptions{})
 	if err != nil || changed || !sysconfig.JSONEqual(config, settled) {
 		t.Fatalf("second start changed=%v err=%v", changed, err)
+	}
+}
+
+func TestSharedStartDisabledAccountServesAgainAfterTheMountWritesItsAllowlists(t *testing.T) {
+	config := sharedStartConfig()
+	lookup := envMapLookup(map[string]string{"GATEWAY_CLASS": "shared"})
+	ApplySharedGatewayAllowlistPatch(config, lookup, nil)
+	accounts := config["channels"].(map[string]any)["mattermost"].(map[string]any)["accounts"].(map[string]any)
+	bob := accounts["bob-coach"].(map[string]any)
+	maps.Copy(bob, map[string]any{"groupPolicy": "open", "allowFrom": []any{sharedStartOwner}, "groupAllowFrom": []any{sharedStartOwner}})
+	ApplySharedGatewayAllowlistPatch(config, lookup, nil)
+	bob = accounts["bob-coach"].(map[string]any)
+	if bob["groupPolicy"] != "open" || bob["enabled"] != nil || !sysconfig.JSONEqual(bob["allowFrom"], []any{sharedStartOwner}) {
+		t.Fatalf("bob account after the mount = %#v", bob)
 	}
 }
 

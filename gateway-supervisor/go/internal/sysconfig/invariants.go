@@ -966,7 +966,6 @@ func ReconcileSharedGatewayMattermostAccount(account map[string]any) (map[string
 	for _, key := range []string{"allowFrom", "groupAllowFrom"} {
 		ids := mattermostUserIDs(account[key])
 		if len(ids) == 0 {
-			out["enabled"] = false
 			out["groupPolicy"] = "disabled"
 			return out, false
 		}
