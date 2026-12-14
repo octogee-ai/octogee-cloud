@@ -25,7 +25,10 @@ func TestIsolatedPublicationAfterPrelaunch(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	check(err)
 	lookup := func(k string) string {
-		return map[string]string{"GATEWAY_CLASS": "isolated", "POD_UID": "pod", "OPENCLAW_DIR": root}[k]
+		return map[string]string{
+			"GATEWAY_CLASS": "isolated", "POD_UID": "pod", "OPENCLAW_DIR": root,
+			"OPENROUTER_BASE_URL": "http://broker.invalid/v1", "PLATFORM_OPENAI_BASE_URL": "http://broker.invalid/v1",
+		}[k]
 	}
 	// Initial system_config creates the user's roster. The prelaunch overlay
 	// then removes that coach from the runtime but leaves its empty agent dir.
@@ -41,6 +44,20 @@ func TestIsolatedPublicationAfterPrelaunch(t *testing.T) {
 	dir := filepath.Join(root, rel)
 	before, err := os.Lstat(dir)
 	check(err)
+	// The auxiliary provisioner can start before the held supervisor has
+	// projected the safe default. A refused RPC is already too late to stop
+	// a catalog write to the temporary coach roster.
+	ready := make(chan struct{})
+	sweep := NewBrokerProfileSweeper(root, nil, lookup, func(context.Context) ([]string, error) { return []string{"alice"}, nil }, nil)
+	sweep.retry(ctx, true, ready)
+	if _, err := os.Lstat(filepath.Join(dir, "models.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("isolated background sweep wrote a catalog before the safe default projection")
+	}
+	check(os.WriteFile(file, []byte(`{"agents":{"entries":{"octogee-unmatched-route":{}}}}`), 0600))
+	if !sweep.SweepOnce(ctx).Settled {
+		t.Fatal("initial readiness sweep blocked on the safe default")
+	}
+	close(ready)
 	landing, err := os.MkdirTemp(root, ".migration-landing-")
 	check(err)
 	check(os.MkdirAll(filepath.Join(landing, "customers/alice"), 0700))
@@ -52,30 +69,37 @@ func TestIsolatedPublicationAfterPrelaunch(t *testing.T) {
 	claim.roster.Migration = &fleetbroker.AgentAnchorMigration{MigrationID: "mig", SourceGatewayID: "src", ClaimStartedAt: 123}
 	m := &MigrationHTTPState{OpenClawDir: root, GatewayID: "dst", LookupEnv: lookup, Lifecycle: &LifecycleService{Isolated: true, BuilderSlug: "alice"}, finalCandidate: &finalTransferCandidate{}}
 	current := func(ctx context.Context) error { return ctx.Err() }
-	refuse := func() {
+	refuse := func(reason string) {
 		t.Helper()
+		var log string
+		m.Log = func(line string) { log += line }
 		if _, err := m.newPublication(ctx, scope, claim, landing, current); err == nil {
 			t.Fatal("unexpected permission to replace an agent directory")
 		}
+		if log != "[native-sync] publish-agent-"+reason+" failed" {
+			t.Fatalf("expected only bounded %q conflict, got %q", reason, log)
+		}
 	}
 	m.Lifecycle.Isolated = false
-	refuse()
+	refuse("claim")
 	m.Lifecycle.Isolated = true
 	claim.builderClaimedAt = 0
-	refuse()
+	refuse("claim")
 	claim.builderClaimedAt = 42
 	check(os.Rename(dir, dir+"-original"))
 	check(os.Symlink(dir+"-original", dir))
-	refuse()
+	refuse("layout")
 	check(os.Remove(dir))
 	check(os.Rename(dir+"-original", dir))
-	work := filepath.Join(dir, "openclaw-agent.sqlite")
-	check(os.WriteFile(work, []byte("preserve"), 0600))
-	refuse()
-	if data, err := os.ReadFile(work); err != nil || string(data) != "preserve" {
-		t.Fatal("modified existing state")
+	for name, reason := range map[string]string{"openclaw-agent.sqlite": "anchor", "models.json": "catalog", "unknown": "layout"} {
+		work := filepath.Join(dir, name)
+		check(os.WriteFile(work, []byte("preserve"), 0600))
+		refuse(reason)
+		if data, err := os.ReadFile(work); err != nil || string(data) != "preserve" {
+			t.Fatal("modified existing state")
+		}
+		check(os.Remove(work))
 	}
-	check(os.Remove(work))
 	tx, err := m.newPublication(ctx, scope, claim, landing, current)
 	check(err)
 	check(tx.install(ctx))
@@ -98,6 +122,10 @@ func TestIsolatedPublicationAfterPrelaunch(t *testing.T) {
 	if data, err := os.ReadFile(filepath.Join(dir, "late")); err != nil || string(data) != "keep" {
 		t.Fatal("lost late write on rollback")
 	}
+	check(os.WriteFile(file, raw, 0600))
+	sweep.retry(ctx, true, ready)
+	_, err = os.Lstat(filepath.Join(dir, "models.json"))
+	check(err)
 }
 
 func TestSharedPublicationRecovery(t *testing.T) {

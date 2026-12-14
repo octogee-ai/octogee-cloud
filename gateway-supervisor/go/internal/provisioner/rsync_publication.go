@@ -208,23 +208,38 @@ func (m *MigrationHTTPState) prelaunchTarget(scope transferScope, c transferClai
 
 // Never replace a store, session, symlink, or even a generated file. The
 // original empty directory travels through the ordinary rollback journal.
-func (tx *publication) emptyAgentDir(path string, want directoryKey) bool {
+func (tx *publication) agentConflict(path string, want directoryKey) string {
 	key, err := dirKey(tx.root, path)
 	if err != nil || key != want || key.Inode == 0 {
-		return false
+		return "publish-agent-layout"
 	}
 	children, err := os.ReadDir(path)
 	if err != nil || len(children) != 1 || children[0].Name() != "agent" || !children[0].IsDir() {
-		return false
+		return "publish-agent-layout"
 	}
 	files, err := os.ReadDir(filepath.Join(path, "agent"))
-	return err == nil && len(files) == 0
+	if err != nil {
+		return "publish-agent-layout"
+	}
+	if len(files) == 0 {
+		return ""
+	}
+	conflict := "publish-agent-layout"
+	for _, entry := range files {
+		switch entry.Name() {
+		case "openclaw-agent.sqlite":
+			return "publish-agent-anchor"
+		case "models.json":
+			conflict = "publish-agent-catalog"
+		}
+	}
+	return conflict
 }
 
 func (tx *publication) checkPreviousAgents() error {
 	if tx.prelaunch {
 		for i, move := range tx.Moves {
-			if i >= 2 && move.Before.Inode != 0 && !tx.emptyAgentDir(filepath.Join(tx.dir, "previous", move.Relative), move.Before) {
+			if i >= 2 && move.Before.Inode != 0 && tx.agentConflict(filepath.Join(tx.dir, "previous", move.Relative), move.Before) != "" {
 				return errRefuseStage
 			}
 		}
@@ -278,8 +293,12 @@ func (m *MigrationHTTPState) newPublication(ctx context.Context, scope transferS
 			return nil, errRefuseStage
 		}
 		if i > 1 && before.Inode != 0 && m.bootstrapAgent(ctx, claim, rel) != nil {
-			if !tx.prelaunch || !tx.emptyAgentDir(filepath.Join(root, rel), before) {
-				phase = "publish-agent"
+			if !tx.prelaunch {
+				phase = "publish-agent-claim"
+				return nil, errRefuseStage
+			}
+			if reason := tx.agentConflict(filepath.Join(root, rel), before); reason != "" {
+				phase = reason
 				return nil, errRefuseStage
 			}
 		}

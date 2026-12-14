@@ -363,7 +363,7 @@ func RunMain(ctx context.Context, lookup func(string) string, logger *servicelog
 		ticker := time.NewTicker(BrokerProfileRetryInterval)
 		defer ticker.Stop()
 		for {
-			res := sweeper.SweepOnce(sweepCtx)
+			res := sweeper.retry(sweepCtx, isolated, whenReadyCh)
 			if !res.Skipped {
 				setProfilesSettled(res.Settled)
 			}
