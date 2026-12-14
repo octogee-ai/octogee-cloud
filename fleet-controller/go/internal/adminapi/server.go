@@ -14,6 +14,7 @@ import (
 )
 
 type ServerDeps struct {
+	ObserveGatewayPods             func(context.Context, string) (kube.GatewayPodDiagnostics, error)
 	StrandedSourceRPC              StrandedRPC
 	CleanupRetargetStores          func(context.Context, RetargetStores, func() error) (map[string]any, error)
 	RebuildPreflight               func(context.Context, string, string, map[string]any) (map[string]any, error)

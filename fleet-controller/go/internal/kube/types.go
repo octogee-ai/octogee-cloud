@@ -37,6 +37,7 @@ type K8sObject struct {
 
 type K8sList[T any] struct {
 	Metadata struct {
+		Continue        string `json:"continue,omitempty"`
 		ResourceVersion string `json:"resourceVersion,omitempty"`
 	} `json:"metadata,omitempty"`
 	Items []T `json:"items"`

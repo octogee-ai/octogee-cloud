@@ -42,15 +42,15 @@ func testIsolatedRepairs(t *testing.T, db *platformstate.Store) {
 		Identity: IdentityProviderFunc{Fn: func(context.Context, string) (VerifiedIdentity, error) {
 			return VerifiedIdentity{OwnerID: "operator", Operator: true, OperatorOnly: true}, nil
 		}},
-		ReadGatewayPodDiagnosticsBatch: func(_ context.Context, ids []string) (map[string]kube.GatewayPodDiagnostics, error) {
+		ObserveGatewayPods: func(_ context.Context, gateway string) (kube.GatewayPodDiagnostics, error) {
 			calls++
 			if onObservation != nil {
 				onObservation()
 			}
-			if len(ids) != 1 || ids[0] != id {
+			if gateway != id {
 				t.Fatal("wrong diagnostic target")
 			}
-			return map[string]kube.GatewayPodDiagnostics{id: diag}, nil
+			return diag, nil
 		}})
 	defer srv.Shutdown(ctx)
 	request := func(path string, body rec, want int, part string) {

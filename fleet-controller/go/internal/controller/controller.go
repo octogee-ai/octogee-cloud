@@ -584,6 +584,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			ControllerStartedAt:            startedAtMs,
 			PlatformArtifact:               platformArtifact,
 			InstalledSharedRelease:         deployments.installedSharedRelease,
+			ObserveGatewayPods:             k8sClient.ObserveGatewayPods,
 			ReadGatewayPodDiagnosticsBatch: diagBatch,
 			ReviewBuilderOwnerProduct:      reviewProduct,
 			ReadSizingKey:                  readSizingKey,

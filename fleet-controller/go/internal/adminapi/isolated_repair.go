@@ -280,9 +280,8 @@ func (q isolatedRepair) recover(ctx context.Context, deps *ServerDeps) (map[stri
 	}
 	result := map[string]any{"gatewayId": q.target, "operationId": q.operation}
 	reason := "observation-unknown"
-	if deps.ReadGatewayPodDiagnosticsBatch != nil {
-		rows, err := deps.ReadGatewayPodDiagnosticsBatch(ctx, []string{q.target})
-		if d, ok := rows[q.target]; err == nil && ok && d.Status != "" && d.Status != "unknown" && d.Error == "" {
+	if deps.ObserveGatewayPods != nil {
+		if d, err := deps.ObserveGatewayPods(ctx, q.target); err == nil && d.Status != "" && d.Status != "unknown" && d.Error == "" {
 			if d.Status == "missing" && d.TotalPods == 0 {
 				result["state"] = "recovered"
 				return result, class, q.recoveryFence(ctx, deps, false, true)

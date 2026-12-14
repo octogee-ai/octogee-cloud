@@ -854,7 +854,7 @@ func (f *FleetInformerCache) ListGatewayPods(gatewayID string) []K8sObject {
 	}
 	out := make([]K8sObject, 0)
 	for _, p := range f.pods {
-		if p.Metadata.Labels["octogee.io/gateway-id"] == gatewayID || p.Metadata.Labels["gateway-id"] == gatewayID {
+		if gatewayLabel(p.Metadata.Labels) == gatewayID {
 			out = append(out, p)
 		}
 	}
@@ -906,7 +906,7 @@ func (f *FleetInformerCache) ListObservedReplicaSets(gatewayID string) ([]Observ
 	}
 	out := make([]ObservedReplicaSet, 0)
 	for _, rs := range f.replicaSets {
-		if rs.Metadata.Labels["octogee.io/gateway-id"] != gatewayID {
+		if gatewayLabel(rs.Metadata.Labels) != gatewayID {
 			continue
 		}
 		desired := readIntField(rs.Spec, "replicas", 0)
@@ -935,13 +935,13 @@ func (f *FleetInformerCache) ReadGatewayPodDiagnostics(gatewayID string) (*Gatew
 	}
 	var pods []K8sObject
 	for _, p := range f.pods {
-		if p.Metadata.Labels["octogee.io/gateway-id"] == gatewayID {
+		if gatewayLabel(p.Metadata.Labels) == gatewayID {
 			pods = append(pods, p)
 		}
 	}
 	var rss []K8sObject
 	for _, rs := range f.replicaSets {
-		if rs.Metadata.Labels["octogee.io/gateway-id"] == gatewayID {
+		if gatewayLabel(rs.Metadata.Labels) == gatewayID {
 			rss = append(rss, rs)
 		}
 	}

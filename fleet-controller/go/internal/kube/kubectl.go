@@ -208,7 +208,7 @@ func (k *DefaultKubeOps) ReadGatewayPodDiagnostics(ctx context.Context, namespac
 		}
 	}
 	if k.Client != nil && k.Client.Transport != nil {
-		selector := "octogee.io/gateway-id=" + gatewayID
+		selector := "app=octogee-gateway,gateway-id=" + gatewayID
 		pods, err := k.Client.ListResources(ctx, "v1", "Pod", namespace, selector)
 		if err != nil {
 			return GatewayPodDiagnostics{Status: PodStatusUnknown, Error: err.Error()}, err
@@ -272,14 +272,14 @@ func (k *DefaultKubeOps) ReadGatewayPodDiagnosticsBatch(ctx context.Context, nam
 		}
 		podsByGW := map[string][]K8sObject{}
 		for _, p := range pods.Items {
-			id := p.Metadata.Labels["octogee.io/gateway-id"]
+			id := gatewayLabel(p.Metadata.Labels)
 			if id != "" {
 				podsByGW[id] = append(podsByGW[id], p)
 			}
 		}
 		rssByGW := map[string][]K8sObject{}
 		for _, rs := range rss.Items {
-			id := rs.Metadata.Labels["octogee.io/gateway-id"]
+			id := gatewayLabel(rs.Metadata.Labels)
 			if id != "" {
 				rssByGW[id] = append(rssByGW[id], rs)
 			}
@@ -494,7 +494,7 @@ func BuildGatewayPodDiagnostics(pods []K8sObject, replicaSets []K8sObject, nodes
 
 func buildSinglePodDiagnostic(p K8sObject, nodes map[string]K8sObject, nowMs int64) GatewayPodDiagnostic {
 	var gatewayID *string
-	if gw := p.Metadata.Labels["octogee.io/gateway-id"]; gw != "" {
+	if gw := gatewayLabel(p.Metadata.Labels); gw != "" {
 		gatewayID = &gw
 	}
 	var uid *string
