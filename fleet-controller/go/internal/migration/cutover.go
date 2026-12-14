@@ -69,6 +69,7 @@ func PlanSharedCutover(in HandoffRequest, s CutoverState, now int64) (platformst
 		delete(anchors, v.AgentID)
 		v.GatewayID = &in.To
 		v.AssignmentEpoch = &epoch
+		v.Generation = nil
 		if alloc := s.Target.Allocation; alloc != nil {
 			v.Generation = &alloc.Generation
 			v.AssignmentEpoch = nil

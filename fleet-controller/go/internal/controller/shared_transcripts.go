@@ -81,13 +81,15 @@ func (r *rebuildRun) transcriptScope(ctx context.Context) (transcriptScope, erro
 			if a.Kind != "agent" || !slices.Contains(roster, any(a.AgentID)) {
 				continue
 			}
-			if value(a.GatewayID) != r.from || a.Generation != nil || a.AssignmentEpoch != nil && *a.AssignmentEpoch != r.epoch {
-				return errRebuildStores
+			// Older isolated returns retained the Builder generation. It cannot
+			// establish Shared ownership. Require the current Shared epoch when present.
+			if value(a.GatewayID) != r.from || a.Generation != nil && (*a.Generation < 1 || a.AssignmentEpoch == nil) || a.AssignmentEpoch != nil && *a.AssignmentEpoch != r.epoch {
+				return errors.New("Shared transcript source or epoch changed")
 			}
 			h.Anchors = append(h.Anchors, migration.SourceAnchor{UID: r.uid, Slug: r.slug, Epoch: r.epoch, AgentID: a.AgentID, StoreID: a.StoreID, Schema: a.Schema})
 		}
 		if len(h.Anchors) != len(roster) {
-			return errRebuildStores
+			return errors.New("Shared transcript inventory lacks an excluded agent")
 		}
 		slices.SortFunc(h.Anchors, func(a, b migration.SourceAnchor) int { return strings.Compare(a.Schema, b.Schema) })
 		scope.handoff, scope.admin = h, src.admin
