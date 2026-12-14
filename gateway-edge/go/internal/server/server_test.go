@@ -359,7 +359,7 @@ func (b *stubMobileBroker) Call(_ context.Context, op, id string, _ map[string]a
 	return &mobilegateway.Binding{ID: id, UID: "someone-else", GatewayID: "gw-mobile", State: "pending", HTTPTokens: []mobilegateway.HTTPToken{}}, nil
 }
 
-func TestServerRoutesMobileSetupToTheAuthenticatedMobileGateway(t *testing.T) {
+func TestServerRoutesMobileSetupAndResourcesToTheMobileGateway(t *testing.T) {
 	env := map[string]string{
 		"GATEWAY_ID":                "gw-mobile",
 		"GATEWAY_CLASS":             "isolated",
@@ -407,5 +407,11 @@ func TestServerRoutesMobileSetupToTheAuthenticatedMobileGateway(t *testing.T) {
 	}
 	if len(broker.calls) != 30 {
 		t.Fatalf("broker reached %d times, want 30", len(broker.calls))
+	}
+
+	resource := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(resource, httptest.NewRequest(http.MethodGet, strings.TrimSuffix(path, "/setup")+"/plugins/tab/page", nil))
+	if resource.Code != http.StatusUnauthorized || len(broker.calls) != 30 {
+		t.Fatalf("mobile resource without a credential: %d %v", resource.Code, broker.calls)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 )
@@ -49,6 +50,8 @@ var unsafeConfigKeys = map[string]bool{
 var errSplitIndex = errors.New("split index")
 
 var unsafeRemoteVariables = []string{".uploadpack", ".receivepack", ".vcs"}
+
+var looseObjectDirectory = regexp.MustCompile(`^objects/[0-9a-f]{2}$`)
 
 var gitIndirections = map[string]bool{
 	"commondir": true, "objects/info/alternates": true, "objects/info/http-alternates": true,
@@ -213,7 +216,7 @@ func unsafeMetadataEntry(root, gitDir string) (string, error) {
 			if gitIndirections[child] || !mode.IsRegular() && !mode.IsDir() {
 				return child, nil
 			}
-			if mode.IsDir() {
+			if mode.IsDir() && !looseObjectDirectory.MatchString(child) {
 				pending = append(pending, child)
 			}
 		}

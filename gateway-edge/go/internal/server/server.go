@@ -687,15 +687,22 @@ func New(cfg Config) (*Server, error) {
 	if mobileBroker == nil {
 		mobileBroker = mobilegateway.NewHTTPBroker(gatewayID, getenv)
 	}
+	mobileRPC := func(ctx context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		return openclawrpc.InvokeLocalOpenClaw(ctx, gatewayID, getenv, nil, 15*time.Second, method, params)
+	}
 	mobileSetupH := authenticated(auth.UserRequestLimit{Method: http.MethodPost, Limit: 30})(mobilegateway.NewSetupHandler(mobilegateway.Options{
 		GatewayID: gatewayID,
 		Getenv:    getenv,
 		Broker:    mobileBroker,
-		RPC: func(ctx context.Context, method string, params map[string]any) (json.RawMessage, error) {
-			return openclawrpc.InvokeLocalOpenClaw(ctx, gatewayID, getenv, nil, 15*time.Second, method, params)
-		},
-		Log: func(message string, fields map[string]any) { logger.Warn(message, fields) },
+		RPC:       mobileRPC,
+		Log:       func(message string, fields map[string]any) { logger.Warn(message, fields) },
 	}))
+	mobileResourceH := mobilegateway.NewResourceHandler(mobilegateway.ResourceOptions{
+		GatewayID: gatewayID,
+		Getenv:    getenv,
+		Broker:    mobileBroker,
+		Log:       func(message string, fields map[string]any) { logger.Warn(message, fields) },
+	})
 
 	assetLimiter := auth.NewDashboardAssetLimiter(trustHops)
 
@@ -753,9 +760,12 @@ func New(cfg Config) (*Server, error) {
 				return
 			}
 
-			if gwID, sub, ok := matchOpenClawControlPath(p); ok && strings.HasPrefix(sub, "/openclaw/mobile/") && strings.HasSuffix(sub, "/setup") {
-				_ = gwID
-				mobileSetupH.ServeHTTP(w, r)
+			if _, sub, ok := matchOpenClawControlPath(p); ok && strings.HasPrefix(sub, "/openclaw/mobile/") {
+				if r.Method == http.MethodPost && strings.HasSuffix(sub, "/setup") && strings.Count(sub, "/") == 4 {
+					mobileSetupH.ServeHTTP(w, r)
+				} else {
+					mobileResourceH.ServeHTTP(w, r)
+				}
 				return
 			}
 

@@ -2,6 +2,7 @@ package provisioner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -31,6 +32,9 @@ func (*refusalScheduler) ConfigGet(context.Context) (ConfigGetResult, error) {
 }
 
 func (s *refusalScheduler) SchedulerMigration(_ context.Context, b map[string]any) (map[string]any, error) {
+	if _, scoped := b["agentIds"]; b["phase"] == "activate" && !scoped {
+		return nil, errors.New(schedulerMissingOperationMessage)
+	}
 	s.calls.Add(1)
 	return map[string]any{"drained": true, "snapshot": map[string]any{"version": 1, "operationId": b["operationId"], "agentIds": b["agentIds"], "jobs": []any{}, "scratch": []any{}}}, nil
 }
@@ -53,6 +57,9 @@ func TestScheduleObserverCapturesOnlyAfterSchedulerEvents(t *testing.T) {
 				return
 			}
 			w.WriteHeader(http.StatusNoContent)
+		case "/internal/fleet/schedule-restore":
+			w.WriteHeader(http.StatusConflict)
+			fmt.Fprint(w, `{"error":"schedule_restore_refused","reason":"user_fenced"}`)
 		default:
 			t.Error("unexpected broker call", r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
