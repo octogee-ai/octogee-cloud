@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/workspace"
@@ -167,24 +168,6 @@ func CanonicalExportJSON(val any) ([]byte, error) {
 }
 
 func ExportDigest(val any) (string, error) {
-	// Hash file lists one item at a time. A full capture can carry 128 MiB
-	// before base64 and must not round-trip the entire array through maps.
-	if files, ok := val.([]AgentExportFile); ok && files != nil {
-		h := sha256.New()
-		h.Write([]byte("["))
-		for i, f := range files {
-			if i > 0 {
-				h.Write([]byte(","))
-			}
-			b, err := json.Marshal(f)
-			if err != nil {
-				return "", err
-			}
-			h.Write(b)
-		}
-		h.Write([]byte("]"))
-		return hex.EncodeToString(h.Sum(nil)), nil
-	}
 	b, err := CanonicalExportJSON(val)
 	if err != nil {
 		return "", err
@@ -193,33 +176,105 @@ func ExportDigest(val any) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-// Field order is canonical JSON order, checked by TestExportFileDigest.
-type AgentExportFile struct {
-	Content string `json:"content"`
-	Mode    string `json:"mode"`
-	Path    string `json:"path"`
-	SHA256  string `json:"sha256"`
-	Size    int    `json:"size"`
+type exportFile struct {
+	Path   string
+	Mode   string
+	SHA256 string
+	Size   int
+	staged string
 }
 
-type AgentExportSnapshot struct {
-	Files         []AgentExportFile `json:"files"`
-	Digest        string            `json:"digest"`
-	AssetIdentity string            `json:"assetIdentity"`
+type exportCapture struct {
+	files         []exportFile
+	digest        string
+	assetIdentity string
+	staging       string
 }
 
-func CaptureLocalExportFiles(root string, defaultAgentWorkspace bool) ([]AgentExportFile, error) {
-	dir, err := os.OpenRoot(root)
-	if err != nil {
-		return nil, err
+func (c *exportCapture) Close() error {
+	return os.RemoveAll(c.staging)
+}
+
+const exportEntryPrefix = `{"content":"`
+
+type exportEntryFields struct {
+	Mode   string `json:"mode"`
+	Path   string `json:"path"`
+	SHA256 string `json:"sha256"`
+	Size   int    `json:"size"`
+}
+
+func exportEntrySuffix(f exportFile) []byte {
+	fields, _ := json.Marshal(exportEntryFields{Mode: f.Mode, Path: f.Path, SHA256: f.SHA256, Size: f.Size})
+	return append([]byte(`",`), fields[1:]...)
+}
+
+func writeExportFiles(w io.Writer, files []exportFile) error {
+	if _, err := io.WriteString(w, "["); err != nil {
+		return err
 	}
-	defer dir.Close()
-	return capturePinnedFiles(dir, defaultAgentWorkspace)
+	for i, f := range files {
+		if i > 0 {
+			if _, err := io.WriteString(w, ","); err != nil {
+				return err
+			}
+		}
+		if err := writeExportEntry(w, f); err != nil {
+			return err
+		}
+	}
+	_, err := io.WriteString(w, "]")
+	return err
 }
 
-func capturePinnedFiles(dir *os.Root, defaultAgentWorkspace bool) ([]AgentExportFile, error) {
-	files := []AgentExportFile{}
-	var totalBytes int
+func writeExportEntry(w io.Writer, f exportFile) error {
+	src, err := os.Open(f.staged)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	if _, err := io.WriteString(w, exportEntryPrefix); err != nil {
+		return err
+	}
+	enc := base64.NewEncoder(base64.StdEncoding, w)
+	n, err := io.Copy(enc, src)
+	if err != nil {
+		return err
+	}
+	if err := enc.Close(); err != nil {
+		return err
+	}
+	if n != int64(f.Size) {
+		return errors.New("authored file changed during capture")
+	}
+	_, err = w.Write(exportEntrySuffix(f))
+	return err
+}
+
+func exportFilesDigest(files []exportFile) (string, error) {
+	h := sha256.New()
+	if err := writeExportFiles(h, files); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func stageExportFile(staging, name string) (*os.File, string, error) {
+	dest := filepath.Join(staging, filepath.FromSlash(name))
+	if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
+		return nil, "", err
+	}
+	out, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	return out, dest, err
+}
+
+type exportCandidate struct {
+	rel  string
+	info fs.FileInfo
+}
+
+func capturePinnedFiles(dir *os.Root, defaultAgentWorkspace bool, staging string) ([]exportFile, string, error) {
+	var candidates []exportCandidate
 	err := fs.WalkDir(dir.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -246,49 +301,90 @@ func capturePinnedFiles(dir *os.Root, defaultAgentWorkspace bool) ([]AgentExport
 		if info.Size() > maxAgentExportFileBytes {
 			return errors.New("authored file exceeds export size limit")
 		}
-		file, err := dir.Open(rel)
-		if err != nil {
-			return err
-		}
-		defer file.Close()
-		before, err := file.Stat()
-		if err != nil || !before.Mode().IsRegular() || !os.SameFile(before, info) {
-			return errors.New("authored file changed during capture")
-		}
-		b, err := io.ReadAll(io.LimitReader(file, maxAgentExportFileBytes+1))
-		if err != nil {
-			return err
-		}
-		if len(b) > maxAgentExportFileBytes {
-			return errors.New("authored file exceeds export size limit")
-		}
-		after, err := file.Stat()
-		if err != nil || !os.SameFile(after, before) || before.Mode() != after.Mode() || !before.ModTime().Equal(after.ModTime()) || int64(len(b)) != before.Size() || after.Size() != before.Size() {
-			return errors.New("authored file changed during capture")
-		}
-		totalBytes += len(b)
-		if totalBytes > maxAgentExportTotalBytes || len(files) >= maxAgentExportFiles {
+		if len(candidates) >= maxAgentExportFiles {
 			return errors.New("authored export exceeds capture limit")
 		}
-		mode := "100644"
-		if info.Mode()&0o111 != 0 {
-			mode = "100755"
-		}
-		sum := sha256.Sum256(b)
-		files = append(files, AgentExportFile{
-			Path:    rel,
-			Content: base64.StdEncoding.EncodeToString(b),
-			SHA256:  hex.EncodeToString(sum[:]),
-			Size:    len(b),
-			Mode:    mode,
-		})
+		candidates = append(candidates, exportCandidate{rel: rel, info: info})
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
-	return files, nil
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].rel < candidates[j].rel })
+	digest := sha256.New()
+	files := make([]exportFile, 0, len(candidates))
+	digest.Write([]byte("["))
+	var totalBytes int64
+	for i, c := range candidates {
+		if i > 0 {
+			digest.Write([]byte(","))
+		}
+		f, err := captureExportFile(dir, c, staging, digest)
+		if err != nil {
+			return nil, "", err
+		}
+		totalBytes += int64(f.Size)
+		if totalBytes > maxAgentExportTotalBytes {
+			return nil, "", errors.New("authored export exceeds capture limit")
+		}
+		files = append(files, f)
+	}
+	digest.Write([]byte("]"))
+	return files, hex.EncodeToString(digest.Sum(nil)), nil
+}
+
+func captureExportFile(dir *os.Root, c exportCandidate, staging string, digest io.Writer) (exportFile, error) {
+	f := exportFile{Path: c.rel, Mode: "100644"}
+	if c.info.Mode()&0o111 != 0 {
+		f.Mode = "100755"
+	}
+	file, err := dir.Open(c.rel)
+	if err != nil {
+		return f, err
+	}
+	defer file.Close()
+	before, err := file.Stat()
+	if err != nil || !before.Mode().IsRegular() || !os.SameFile(before, c.info) {
+		return f, errors.New("authored file changed during capture")
+	}
+	sum := sha256.New()
+	enc := base64.NewEncoder(base64.StdEncoding, digest)
+	sink := io.MultiWriter(sum, enc)
+	var out *os.File
+	if staging != "" {
+		out, f.staged, err = stageExportFile(staging, c.rel)
+		if err != nil {
+			return f, err
+		}
+		defer out.Close()
+		sink = io.MultiWriter(sum, enc, out)
+	}
+	if _, err := io.WriteString(digest, exportEntryPrefix); err != nil {
+		return f, err
+	}
+	n, err := io.Copy(sink, io.LimitReader(file, maxAgentExportFileBytes+1))
+	if err != nil {
+		return f, err
+	}
+	if n > maxAgentExportFileBytes {
+		return f, errors.New("authored file exceeds export size limit")
+	}
+	if err := enc.Close(); err != nil {
+		return f, err
+	}
+	after, err := file.Stat()
+	if err != nil || !os.SameFile(after, before) || before.Mode() != after.Mode() || !before.ModTime().Equal(after.ModTime()) || n != before.Size() || after.Size() != before.Size() {
+		return f, errors.New("authored file changed during capture")
+	}
+	if out != nil {
+		if err := out.Close(); err != nil {
+			return f, err
+		}
+	}
+	f.Size = int(n)
+	f.SHA256 = hex.EncodeToString(sum.Sum(nil))
+	_, err = digest.Write(exportEntrySuffix(f))
+	return f, err
 }
 
 type defaultAgentExportRuntime struct {
@@ -296,9 +392,10 @@ type defaultAgentExportRuntime struct {
 	getenv         func(string) string
 	gitleaksBin    string
 	gitleaksConfig string
+	limiter        *exportLimiter
 }
 
-func newDefaultAgentExportRuntime(gatewayID, authorization string, cfg AgentExportsConfig) AgentExportRuntime {
+func newDefaultAgentExportRuntime(gatewayID, authorization string, cfg AgentExportsConfig, limiter *exportLimiter) AgentExportRuntime {
 	getenv := getenvOrDefault(cfg.Getenv)
 	rawBase := strings.TrimSpace(getenv("AGENT_IMPORT_BROKER_URL"))
 	if rawBase == "" {
@@ -317,6 +414,7 @@ func newDefaultAgentExportRuntime(gatewayID, authorization string, cfg AgentExpo
 		getenv:         getenv,
 		gitleaksBin:    cfg.GitleaksBin,
 		gitleaksConfig: cfg.GitleaksConfig,
+		limiter:        limiter,
 	}
 }
 
@@ -348,7 +446,7 @@ func (rt *defaultAgentExportRuntime) authorizeExportSource(ctx context.Context, 
 	return m, nil
 }
 
-func (rt *defaultAgentExportRuntime) captureSnapshot(ctx context.Context, source map[string]any) (*AgentExportSnapshot, error) {
+func (rt *defaultAgentExportRuntime) captureSnapshot(ctx context.Context, source map[string]any) (*exportCapture, error) {
 	slug, _ := source["slug"].(string)
 	proj, _ := source["project"].(string)
 	root := strings.TrimSpace(rt.getenv("CUSTOMERS_DIR"))
@@ -391,35 +489,24 @@ func (rt *defaultAgentExportRuntime) captureSnapshot(ctx context.Context, source
 	if err != nil {
 		return nil, err
 	}
-	local, err := capturePinnedFiles(pinned, proj == "")
-	if err != nil {
-		return nil, err
-	}
-	localDigest, err := ExportDigest(local)
-	if err != nil {
-		return nil, err
-	}
-	files, err := mergeExportAssets(ctx, client, slug, proj, local, assets)
-	if err != nil {
-		return nil, err
-	}
 	staging, err := os.MkdirTemp("", "octogee-agent-export-")
 	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(staging)
-	for _, f := range files {
-		decoded, decErr := base64.StdEncoding.DecodeString(f.Content)
-		if decErr != nil {
-			return nil, decErr
+	capture := &exportCapture{staging: staging, assetIdentity: assetID}
+	captured := false
+	defer func() {
+		if !captured {
+			capture.Close()
 		}
-		dest := filepath.Join(staging, filepath.FromSlash(f.Path))
-		if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
-			return nil, err
-		}
-		if err := os.WriteFile(dest, decoded, 0o600); err != nil {
-			return nil, err
-		}
+	}()
+	local, localDigest, err := capturePinnedFiles(pinned, proj == "", staging)
+	if err != nil {
+		return nil, err
+	}
+	capture.files, err = mergeExportAssets(ctx, client, slug, proj, staging, local, assets)
+	if err != nil {
+		return nil, err
 	}
 	findings, err := RunGitleaksScan(ctx, staging, GitleaksRunnerConfig{
 		GitleaksBin: rt.gitleaksBin,
@@ -432,7 +519,7 @@ func (rt *defaultAgentExportRuntime) captureSnapshot(ctx context.Context, source
 	if len(findings) > 0 {
 		return nil, errors.New("authored export contains secret findings")
 	}
-	digest, err := ExportDigest(files)
+	capture.digest, err = exportFilesDigest(capture.files)
 	if err != nil {
 		return nil, err
 	}
@@ -440,11 +527,7 @@ func (rt *defaultAgentExportRuntime) captureSnapshot(ctx context.Context, source
 	if err != nil {
 		return nil, err
 	}
-	fresh, err := capturePinnedFiles(pinned, proj == "")
-	if err != nil {
-		return nil, err
-	}
-	localCheck, err := ExportDigest(fresh)
+	_, localCheck, err := capturePinnedFiles(pinned, proj == "", "")
 	if err != nil {
 		return nil, err
 	}
@@ -459,22 +542,136 @@ func (rt *defaultAgentExportRuntime) captureSnapshot(ctx context.Context, source
 	if err := rt.assertExportSource(ctx, source); err != nil {
 		return nil, err
 	}
-	return &AgentExportSnapshot{
-		Files:         files,
-		Digest:        digest,
-		AssetIdentity: assetID,
-	}, nil
+	captured = true
+	return capture, nil
+}
+
+func writeExportSnapshot(w io.Writer, c *exportCapture) error {
+	if _, err := io.WriteString(w, `{"files":`); err != nil {
+		return err
+	}
+	if err := writeExportFiles(w, c.files); err != nil {
+		return err
+	}
+	_, err := w.Write(exportSnapshotTail(c))
+	return err
+}
+
+func exportSnapshotTail(c *exportCapture) []byte {
+	tail, _ := json.Marshal(struct {
+		Digest        string `json:"digest"`
+		AssetIdentity string `json:"assetIdentity"`
+	}{c.digest, c.assetIdentity})
+	tail[0] = ','
+	return tail
+}
+
+func exportSnapshotLength(c *exportCapture) int64 {
+	n := int64(len(`{"files":[]`) + len(exportSnapshotTail(c)))
+	for i, f := range c.files {
+		if i > 0 {
+			n++
+		}
+		n += int64(len(exportEntryPrefix)+base64.StdEncoding.EncodedLen(f.Size)) + int64(len(exportEntrySuffix(f)))
+	}
+	return n
+}
+
+var errExportUploadEnded = errors.New("authored export upload ended")
+
+type pipedBody struct {
+	write   func(io.Writer) error
+	mu      sync.Mutex
+	readers []*io.PipeReader
+	writers sync.WaitGroup
+}
+
+func (b *pipedBody) open() (io.ReadCloser, error) {
+	r, w := io.Pipe()
+	b.mu.Lock()
+	b.readers = append(b.readers, r)
+	b.mu.Unlock()
+	b.writers.Add(1)
+	go func() {
+		defer b.writers.Done()
+		w.CloseWithError(b.write(w))
+	}()
+	return r, nil
+}
+
+func (b *pipedBody) finish() {
+	b.mu.Lock()
+	for _, r := range b.readers {
+		r.CloseWithError(errExportUploadEnded)
+	}
+	b.mu.Unlock()
+	b.writers.Wait()
+}
+
+func (rt *defaultAgentExportRuntime) putSnapshot(ctx context.Context, id string, c *exportCapture) error {
+	body := &pipedBody{write: func(w io.Writer) error { return writeExportSnapshot(w, c) }}
+	resp, err := rt.store.send(ctx, http.MethodPut, "/exports/snapshots/"+id, map[string]string{"content-type": "application/octet-stream"}, body.open, exportSnapshotLength(c))
+	body.finish()
+	_, err = brokerJSON(resp, err)
+	return err
 }
 
 func (rt *defaultAgentExportRuntime) githubJSON(ctx context.Context, method, rawURL, token string, body any) (map[string]any, error) {
-	var bodyReader io.Reader
-	if body != nil {
-		b, _ := json.Marshal(body)
-		bodyReader = strings.NewReader(string(b))
+	if body == nil {
+		return rt.githubSend(ctx, method, rawURL, token, nil, 0)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, rawURL, bodyReader)
+	b, _ := json.Marshal(body)
+	return rt.githubSend(ctx, method, rawURL, token, bytesBody(b), int64(len(b)))
+}
+
+const (
+	exportBlobPrefix = `{"content":"`
+	exportBlobSuffix = `","encoding":"base64"}`
+)
+
+func (rt *defaultAgentExportRuntime) postBlob(ctx context.Context, repoBase, token string, f exportFile) (map[string]any, error) {
+	body := &pipedBody{write: func(w io.Writer) error { return writeExportBlob(w, f) }}
+	size := int64(len(exportBlobPrefix) + base64.StdEncoding.EncodedLen(f.Size) + len(exportBlobSuffix))
+	out, err := rt.githubSend(ctx, http.MethodPost, repoBase+"/git/blobs", token, body.open, size)
+	body.finish()
+	return out, err
+}
+
+func writeExportBlob(w io.Writer, f exportFile) error {
+	if _, err := io.WriteString(w, exportBlobPrefix); err != nil {
+		return err
+	}
+	in, err := os.Open(f.staged)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	enc := base64.NewEncoder(base64.StdEncoding, w)
+	n, err := io.Copy(enc, io.LimitReader(in, int64(f.Size)+1))
+	if err != nil {
+		return err
+	}
+	if n != int64(f.Size) {
+		return errExportSnapshotChanged
+	}
+	if err := enc.Close(); err != nil {
+		return err
+	}
+	_, err = io.WriteString(w, exportBlobSuffix)
+	return err
+}
+
+func (rt *defaultAgentExportRuntime) githubSend(ctx context.Context, method, rawURL, token string, body func() (io.ReadCloser, error), size int64) (map[string]any, error) {
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, nil)
 	if err != nil {
 		return nil, err
+	}
+	if body != nil {
+		if req.Body, err = body(); err != nil {
+			return nil, err
+		}
+		req.GetBody = body
+		req.ContentLength = size
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/vnd.github+json")
@@ -517,10 +714,20 @@ func (rt *defaultAgentExportRuntime) Preview(ctx context.Context, agentID, owner
 	if err != nil {
 		return nil, err
 	}
+	uid, _ := src["uid"].(string)
+	if uid == "" {
+		return nil, errors.New("authored export source authority invalid")
+	}
+	release, err := rt.limiter.acquire(ctx, uid)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	snap, err := rt.captureSnapshot(ctx, src)
 	if err != nil {
 		return nil, err
 	}
+	defer snap.Close()
 	tok, err := rt.store.ReadGithubToken(ctx)
 	if err != nil || tok == "" {
 		return nil, &AgentImportError{Code: "github_not_connected", Message: "Connect GitHub in Connections, then choose your repository."}
@@ -567,8 +774,8 @@ func (rt *defaultAgentExportRuntime) Preview(ctx context.Context, agentID, owner
 	if err := rt.assertExportSource(ctx, src); err != nil {
 		return nil, err
 	}
-	changes := make([]map[string]any, 0, len(snap.Files))
-	for _, f := range snap.Files {
+	changes := make([]map[string]any, 0, len(snap.files))
+	for _, f := range snap.files {
 		act := "add"
 		for _, df := range destFilesRaw {
 			dm, _ := toMap(df)
@@ -594,8 +801,8 @@ func (rt *defaultAgentExportRuntime) Preview(ctx context.Context, agentID, owner
 		"source":        src,
 		"destination":   dest,
 		"changes":       changes,
-		"sourceDigest":  snap.Digest,
-		"assetIdentity": snap.AssetIdentity,
+		"sourceDigest":  snap.digest,
+		"assetIdentity": snap.assetIdentity,
 		"createdAt":     nowISO,
 	}
 	approvalHash, err := ExportDigest(approvalPayload)
@@ -612,8 +819,8 @@ func (rt *defaultAgentExportRuntime) Preview(ctx context.Context, agentID, owner
 		"destination":   dest,
 		"status":        "previewed",
 		"changes":       changes,
-		"sourceDigest":  snap.Digest,
-		"assetIdentity": snap.AssetIdentity,
+		"sourceDigest":  snap.digest,
+		"assetIdentity": snap.assetIdentity,
 		"createdAt":     nowISO,
 		"updatedAt":     nowISO,
 		"approvalHash":  approvalHash,
@@ -622,8 +829,7 @@ func (rt *defaultAgentExportRuntime) Preview(ctx context.Context, agentID, owner
 	if _, err := rt.store.ExportRequest(ctx, http.MethodPut, "/exports/records/"+id, map[string]string{"content-type": "application/json"}, recBytes); err != nil {
 		return nil, err
 	}
-	snapBytes, _ := json.Marshal(snap)
-	if _, err := rt.store.ExportRequest(ctx, http.MethodPut, "/exports/snapshots/"+id, map[string]string{"content-type": "application/octet-stream"}, snapBytes); err != nil {
+	if err := rt.putSnapshot(ctx, id, snap); err != nil {
 		return nil, err
 	}
 	return record, nil
@@ -643,31 +849,34 @@ func (rt *defaultAgentExportRuntime) assertExportSource(ctx context.Context, sou
 	return nil
 }
 
-func (rt *defaultAgentExportRuntime) savedExport(ctx context.Context, id string, rec map[string]any) (*AgentExportSnapshot, error) {
+func (rt *defaultAgentExportRuntime) savedExport(ctx context.Context, id string, rec map[string]any) (*exportCapture, error) {
 	resp, err := rt.store.request(ctx, http.MethodGet, "/exports/snapshots/"+id, nil, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	var snap AgentExportSnapshot
-	dec := json.NewDecoder(io.LimitReader(resp.Body, 180<<20))
-	if resp.StatusCode != 200 || dec.Decode(&snap) != nil || dec.Decode(new(any)) != io.EOF || len(snap.Files) > maxAgentExportFiles || snap.Digest != rec["sourceDigest"] || snap.AssetIdentity != rec["assetIdentity"] {
-		return nil, errors.New("authored export snapshot changed")
+	if resp.StatusCode != 200 {
+		return nil, errExportSnapshotChanged
 	}
-	digest, err := ExportDigest(snap.Files)
-	if err != nil || digest != snap.Digest {
-		return nil, errors.New("authored export snapshot changed")
+	staging, err := os.MkdirTemp("", "octogee-agent-export-")
+	if err != nil {
+		return nil, err
 	}
-	return &snap, nil
+	snap, err := readExportSnapshot(io.LimitReader(resp.Body, 180<<20), staging)
+	if err == nil && (snap.digest != rec["sourceDigest"] || snap.assetIdentity != rec["assetIdentity"]) {
+		err = errExportSnapshotChanged
+	}
+	if err != nil {
+		_ = os.RemoveAll(staging)
+		return nil, err
+	}
+	return snap, nil
 }
 
-func (rt *defaultAgentExportRuntime) prepareExport(ctx context.Context, repoBase, tok, id string, rec, dest map[string]any, curSnap *AgentExportSnapshot) (string, error) {
-	treeItems := make([]map[string]any, 0, len(curSnap.Files))
-	for _, f := range curSnap.Files {
-		blobResp, err := rt.githubJSON(ctx, http.MethodPost, repoBase+"/git/blobs", tok, map[string]any{
-			"content":  f.Content,
-			"encoding": "base64",
-		})
+func (rt *defaultAgentExportRuntime) prepareExport(ctx context.Context, repoBase, tok, id string, rec, dest map[string]any, snap *exportCapture) (string, error) {
+	treeItems := make([]map[string]any, 0, len(snap.files))
+	for _, f := range snap.files {
+		blobResp, err := rt.postBlob(ctx, repoBase, tok, f)
 		if err != nil {
 			return "", err
 		}
@@ -755,6 +964,15 @@ func (rt *defaultAgentExportRuntime) Apply(ctx context.Context, id, approvalHash
 	if rec["status"] == "complete" {
 		return rec, nil
 	}
+	uid, _ := rec["uid"].(string)
+	if uid == "" {
+		return nil, invalid
+	}
+	release, err := rt.limiter.acquire(ctx, uid)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	src, _ := toMap(rec["source"])
 	dest, _ := toMap(rec["destination"])
 	expected, _ := rec["expectedCommit"].(string)
@@ -807,13 +1025,17 @@ func (rt *defaultAgentExportRuntime) Apply(ctx context.Context, id, approvalHash
 	if err != nil {
 		return nil, err
 	}
-	if current.Digest != rec["sourceDigest"] || current.AssetIdentity != rec["assetIdentity"] {
+	if err := current.Close(); err != nil {
+		return nil, err
+	}
+	if current.digest != rec["sourceDigest"] || current.assetIdentity != rec["assetIdentity"] {
 		return nil, errors.New("authored export source content changed; preview again")
 	}
 	snap, err := rt.savedExport(ctx, id, rec)
 	if err != nil {
 		return nil, err
 	}
+	defer snap.Close()
 	head, err := rt.readExportHead(ctx, repoBase, tok, branch)
 	if err != nil {
 		return nil, err
@@ -901,6 +1123,12 @@ func writeExportError(w http.ResponseWriter, err error) {
 				"message": "Export requires the active workspace owner and a serving, unchanged agent workspace.",
 			})
 			return
+		case "export_busy":
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{
+				"error":   "export_busy",
+				"message": impErr.Message,
+			})
+			return
 		case "export_unconfirmed":
 			writeJSON(w, http.StatusGatewayTimeout, map[string]string{
 				"error":   "export_unconfirmed",
@@ -923,8 +1151,9 @@ func NewAgentExportsHandler(cfg AgentExportsConfig) http.Handler {
 	}
 	createRuntime := cfg.CreateRuntime
 	if createRuntime == nil {
+		limiter := newExportLimiter(2, 15*time.Second)
 		createRuntime = func(gatewayID, authorization string) AgentExportRuntime {
-			return newDefaultAgentExportRuntime(gatewayID, authorization, cfg)
+			return newDefaultAgentExportRuntime(gatewayID, authorization, cfg, limiter)
 		}
 	}
 

@@ -3,7 +3,6 @@ package edgeroutes
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"os"
@@ -62,7 +61,7 @@ func readExportAssets(ctx context.Context, client *workspace.HTTPBrokerBlobClien
 	return assets, nil
 }
 
-func mergeExportAssets(ctx context.Context, client *workspace.HTTPBrokerBlobClient, slug, project string, local []AgentExportFile, assets exportAssets) ([]AgentExportFile, error) {
+func mergeExportAssets(ctx context.Context, client *workspace.HTTPBrokerBlobClient, slug, project, staging string, local []exportFile, assets exportAssets) ([]exportFile, error) {
 	seen := make(map[string]bool, len(local)+len(assets.Deleted))
 	var total int64
 	for _, f := range local {
@@ -84,8 +83,19 @@ func mergeExportAssets(ctx context.Context, client *workspace.HTTPBrokerBlobClie
 		if err != nil {
 			return nil, err
 		}
+		out, dest, err := stageExportFile(staging, name)
+		if err != nil {
+			return nil, err
+		}
+		_, err = out.Write(data)
+		if closeErr := out.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			return nil, err
+		}
 		sum := sha256.Sum256(data)
-		files = append(files, AgentExportFile{Path: name, Content: base64.StdEncoding.EncodeToString(data), SHA256: hex.EncodeToString(sum[:]), Size: len(data), Mode: "100644"})
+		files = append(files, exportFile{Path: name, SHA256: hex.EncodeToString(sum[:]), Size: len(data), Mode: "100644", staged: dest})
 		total += entry.Size
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
