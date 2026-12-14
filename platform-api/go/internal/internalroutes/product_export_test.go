@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -34,6 +35,10 @@ func TestGithubExport(t *testing.T) {
 	creates := 0
 	transport := rtFunc(func(r *http.Request) (*http.Response, error) {
 		switch r.Method + " " + r.URL.Path {
+		case "GET /api/v1/repos/team/github_checkpoint_" + id:
+			return projectResponse(200, `{"id":71}`), nil
+		case "GET /api/v1/repos/team/github_checkpoint_" + id + "/branches/" + branch:
+			return projectResponse(200, `{"commit":{"id":"`+commit+`"}}`), nil
 		case "GET /repos/acme/demo":
 			return projectResponse(200, `{"id":15,"default_branch":"main"}`), nil
 		case "GET /repos/acme/demo/pulls":
@@ -85,6 +90,22 @@ func TestGithubExport(t *testing.T) {
 	check(body, 200, "https://github.com/acme/demo/pull/4")
 	if publisher.pushed != 2 || creates != 1 {
 		t.Error("duplicate PR on retry")
+	}
+	direct := func(actor string, want int) {
+		t.Helper()
+		req := httptest.NewRequest("POST", "/team/app/github-pull-request", nil)
+		req.SetPathValue("wid", "team")
+		req.SetPathValue("pid", "app")
+		rec := httptest.NewRecorder()
+		d.ProjectPullRequest(rec, req, actor)
+		if rec.Code != want {
+			t.Fatalf("direct export: %d %s", rec.Code, rec.Body)
+		}
+	}
+	direct("stranger", 403)
+	direct("u1", 200)
+	if publisher.pushed != 3 || creates != 1 {
+		t.Fatal("expected reuse of the open pull request")
 	}
 	pulls = `[{"state":"closed","number":4}]`
 	check(body, 409, "diverged")

@@ -29,22 +29,24 @@ func (g *GiteaGitHost) RevokeManagedRead(ctx context.Context, ref GitRepoRef, id
 		row, _ := raw.(map[string]any)
 		return row, nil
 	}
-	row, err := get("")
+	repoID, err := g.BoundProjectRepoID(ctx, ref)
 	if err != nil {
 		return err
 	}
-	repoID, _ := row["id"].(float64)
-	if repoID <= 0 || row["full_name"] != ref.Owner+"/"+ref.Repo || id != strconv.FormatFloat(repoID, 'f', -1, 64) {
+	if repoID == "" || id != repoID {
 		return nil
 	}
+	if exists, err := g.HasProjectCollaborator(ctx, ref, login); err != nil || !exists {
+		return err
+	}
 	permission, err := get("/collaborators/" + url.PathEscape(login) + "/permission")
-	if err != nil || permission == nil {
+	if err != nil {
 		return err
 	}
 	switch permission["permission"] {
 	case "read":
 		return g.RemoveGiteaCollaborator(ctx, ref.Owner, ref.Repo, login)
-	case "admin", "write", "owner", "none":
+	case "admin", "write", "owner":
 		return nil
 	}
 	return errBindingChanged
@@ -102,9 +104,9 @@ func (c *MattermostChatHost) SetProjectChannelArchived(ctx context.Context, id, 
 	return c.productRequest(ctx, "POST", path+"/restore", nil, nil)
 }
 
-func (c *MattermostChatHost) RevokeProjectMember(ctx context.Context, id, team, name, user string, manageChat, removeTeam bool) error {
+func (c *MattermostChatHost) RevokeProjectMember(ctx context.Context, id, team, name, user string, manageChat, removeTeam, deleting bool) error {
 	if manageChat {
-		_, err := c.projectChannel(ctx, id, team, name, true, true)
+		_, err := c.projectChannel(ctx, id, team, name, deleting, true)
 		if err != nil && !errors.Is(err, ErrChatNotFound) {
 			return err
 		}
@@ -168,7 +170,7 @@ func (c *MattermostChatHost) RevokeProjectMember(ctx context.Context, id, team, 
 	if err := c.productRequest(ctx, "DELETE", path, nil, nil); err != nil && !errors.Is(err, ErrChatNotFound) {
 		return err
 	}
-	if err := c.productRequest(ctx, "GET", path, nil, &member); !errors.Is(err, ErrChatNotFound) {
+	if present, err := c.HasProjectTeamMember(ctx, team, user); err != nil || present {
 		return errBindingChanged
 	}
 	return nil

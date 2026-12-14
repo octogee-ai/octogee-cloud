@@ -23,6 +23,7 @@ var (
 )
 
 type githubExport struct {
+	directTitle                    string
 	d                              PlatformStateAPIDeps
 	input                          hosts.GithubCheckpointExport
 	slug, uid, branch, base, token string
@@ -92,6 +93,10 @@ func (x *githubExport) findPull(ctx context.Context) (*pullRequest, error) {
 }
 
 func (x *githubExport) confirmBase(ctx context.Context) error {
+	if x.directTitle != "" {
+		_, err := x.current(ctx)
+		return err
+	}
 	raw, err := x.request(ctx, "/commits/"+url.PathEscape(x.base), nil)
 	if err != nil {
 		return err
@@ -142,7 +147,11 @@ func (x *githubExport) run(ctx context.Context) (*pullRequest, error) {
 		if err = x.confirmBase(ctx); err != nil {
 			return nil, err
 		}
-		raw, err := x.request(ctx, "/pulls", map[string]any{"title": "Update " + x.slug, "head": x.branch, "base": x.base, "draft": true})
+		title := x.directTitle
+		if title == "" {
+			title = "Update " + x.slug
+		}
+		raw, err := x.request(ctx, "/pulls", map[string]any{"title": title, "head": x.branch, "base": x.base, "draft": true})
 		if err == nil {
 			pull, err = x.parsePull(raw)
 		}
@@ -177,6 +186,20 @@ func publishGithubExport(w http.ResponseWriter, r *http.Request, d PlatformState
 		server.WriteError(w, 400, "invalid_export_request")
 		return
 	}
+	d.publishProject(w, r, slug, actor, in, false)
+}
+
+func (d PlatformStateAPIDeps) ProjectPullRequest(w http.ResponseWriter, r *http.Request, actor string) {
+	ws, slug := r.PathValue("wid"), r.PathValue("pid")
+	if !platformstate.ValidUsername(ws) || !productProjectSlug.MatchString(slug) || !isSafeUID(actor) {
+		server.WriteError(w, 400, "invalid_project")
+		return
+	}
+	d.publishProject(w, r, slug, actor, hosts.GithubCheckpointExport{Workspace: ws}, true)
+}
+
+func (d PlatformStateAPIDeps) publishProject(w http.ResponseWriter, r *http.Request, slug, actor string, in hosts.GithubCheckpointExport, direct bool) {
+	ws := in.Workspace
 	p, err := d.Store.GetWorkspaceProject(r.Context(), ws, slug)
 	if err != nil {
 		server.WriteError(w, 503, "store_unavailable")
@@ -195,6 +218,36 @@ func publishGithubExport(w http.ResponseWriter, r *http.Request, d PlatformState
 		server.WriteError(w, 409, "waiting_for_upstream")
 		return
 	}
+	title := ""
+	if direct {
+		in.CheckoutID, in.BaseCommit = bodyString(copy, "id"), bodyString(copy, "baseCommit")
+		if !checkpointID.MatchString(in.CheckoutID) || !exportSHA.MatchString(in.BaseCommit) || p.CheckoutEnabled != nil && !*p.CheckoutEnabled {
+			server.WriteError(w, 409, "checkpoint_changed")
+			return
+		}
+		if d.GitHost == nil {
+			server.WriteError(w, 503, "project_repo_unavailable")
+			return
+		}
+		ref := hosts.GitRepoRef{Owner: hosts.WorkspaceGiteaOrg(ws), Repo: "github_checkpoint_" + in.CheckoutID}
+		in.PrivateID, err = d.GitHost.RepositoryID(r.Context(), ref)
+		if err != nil || in.PrivateID < 1 {
+			server.WriteError(w, 409, "checkpoint_changed")
+			return
+		}
+		head, status, err := d.GitHost.ProjectRequest(r.Context(), ref, "", "GET", "/branches/octogee-"+in.CheckoutID, nil)
+		in.Commit = bodyString(agentObject(agentObject(head)["commit"]), "id")
+		if err != nil || status != 200 || !exportSHA.MatchString(in.Commit) {
+			server.WriteError(w, 409, "checkpoint_changed")
+			return
+		}
+		name := slug
+		if p.Name != nil && *p.Name != "" {
+			name = *p.Name
+		}
+		chars := []rune("Update " + name)
+		title = string(chars[:min(256, len(chars))])
+	}
 	if copy["id"] != in.CheckoutID || copy["baseCommit"] != in.BaseCommit {
 		server.WriteError(w, 409, "checkpoint_changed")
 		return
@@ -209,7 +262,7 @@ func publishGithubExport(w http.ResponseWriter, r *http.Request, d PlatformState
 	if d.Github == nil {
 		d.Github = projects.NewGithubClient(nil)
 	}
-	x := githubExport{d: d, input: in, uid: actor, slug: slug, base: base, branch: "octogee-" + in.CheckoutID, githubID: id}
+	x := githubExport{directTitle: title, d: d, input: in, uid: actor, slug: slug, base: base, branch: "octogee-" + in.CheckoutID, githubID: id}
 	result, err := x.run(r.Context())
 	switch {
 	case errors.Is(err, errReconnect):
