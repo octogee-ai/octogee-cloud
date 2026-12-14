@@ -893,6 +893,15 @@ func (s *PersistenceService) runProjectSave(ctx context.Context, root, slug stri
 			return PersistenceUser{}, 0, fmt.Errorf("project repository unavailable: %s", project)
 		}
 		isCP := workspace.GithubCheckpointBranch(repo.repo) != ""
+		if !isCP {
+			state, err := workspace.ReadProjectRestoreState(dir, slug, project)
+			if err != nil {
+				return PersistenceUser{}, 0, err
+			}
+			if state == "unrestored" {
+				return PersistenceUser{}, 0, fmt.Errorf("project restore is incomplete: %s", project)
+			}
+		}
 		res, gerr := s.deps.CommitAndPush(ctx, dir, workspace.CommitAndPushOptions{
 			Message:       "autosave: project changes",
 			Author:        workspace.CommitAuthor{Name: "Octogee autosave", Email: slug + "@octogee.com"},
