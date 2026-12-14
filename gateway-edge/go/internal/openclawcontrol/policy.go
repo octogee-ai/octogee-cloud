@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf16"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawrpc"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/configinvariants"
@@ -710,7 +711,7 @@ func SanitizeServerFrame(frame map[string]any, credentials []string) string {
 				if validScopes {
 					for _, s := range rawScopes {
 						str, ok := s.(string)
-						if !ok || len(str) == 0 || len(str) > 128 {
+						if !ok || str == "" || len(utf16.Encode([]rune(str))) > 128 {
 							validScopes = false
 							break
 						}

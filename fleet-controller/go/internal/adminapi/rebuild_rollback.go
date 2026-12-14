@@ -12,6 +12,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
 
@@ -301,7 +302,7 @@ func handleRollbackRebuild(deps *ServerDeps) http.HandlerFunc {
 		body, err := decodeJSONObjectBody(r)
 		plan, reason := rebuildMap(body["plan"]), strings.TrimSpace(asString(body["reason"]))
 		uid := asString(plan["uid"])
-		if err != nil || len(body) != 2 || reason == "" || len(reason) > 500 || len(plan) != 7 || plan["operationId"] != id || uid == "" || len(uid) > 128 || strings.Contains(uid, "/") || !isValidGatewayID(asString(plan["sourceGatewayId"])) || !isValidGatewayID(asString(plan["targetGatewayId"])) || plan["sourceGatewayId"] == plan["targetGatewayId"] || rollbackNumber(plan["sourceAssignmentEpoch"]) < 0 || rollbackNumber(plan["targetAssignmentEpoch"]) < 0 || rollbackNumber(plan["parkedAt"]) < 0 {
+		if err != nil || len(body) != 2 || reason == "" || jstext.Length(reason) > 500 || len(plan) != 7 || plan["operationId"] != id || uid == "" || len(uid) > 128 || strings.Contains(uid, "/") || !isValidGatewayID(asString(plan["sourceGatewayId"])) || !isValidGatewayID(asString(plan["targetGatewayId"])) || plan["sourceGatewayId"] == plan["targetGatewayId"] || rollbackNumber(plan["sourceAssignmentEpoch"]) < 0 || rollbackNumber(plan["targetAssignmentEpoch"]) < 0 || rollbackNumber(plan["parkedAt"]) < 0 {
 			writeClientError(w, 400, errInvalidRequest, "An exact rollback plan and reason are required")
 			return
 		}

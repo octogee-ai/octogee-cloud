@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/jstext"
 )
 
 type ChannelBinding struct {
@@ -186,10 +187,7 @@ func (b *ProvisionerBroker) doJSON(ctx context.Context, routePath string, body a
 		return nil, resp.StatusCode, resp.Header, readErr
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		snippet := string(raw)
-		if len(snippet) > 300 {
-			snippet = snippet[:300]
-		}
+		snippet := jstext.Truncate(string(raw), 300)
 		return raw, resp.StatusCode, resp.Header, &fleetbroker.HTTPError{
 			Status:  resp.StatusCode,
 			Message: fmt.Sprintf("fleet-broker POST %s -> %d %s", routePath, resp.StatusCode, snippet),

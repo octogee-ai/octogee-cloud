@@ -92,9 +92,7 @@ func (c *MattermostChatHost) SetProjectChannelArchived(ctx context.Context, id, 
 	}
 	path := "/channels/" + url.PathEscape(id)
 	if retire {
-		suffix := "-x" + strconv.FormatInt(now/1000, 36)
-		newName := name[:min(len(name), 64-len(suffix))] + suffix
-		if err := c.productRequest(ctx, "PUT", path+"/patch", map[string]any{"name": newName}, nil); err != nil {
+		if err := c.productRequest(ctx, "PUT", path+"/patch", map[string]any{"name": retiredChannelName(name, now)}, nil); err != nil {
 			return err
 		}
 	}

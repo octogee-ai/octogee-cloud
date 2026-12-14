@@ -24,6 +24,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/connectors"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/fleetbroker"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/publicroutes"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
@@ -123,20 +124,7 @@ func (p *PlatformStateProjectsStore) CreatePrivateChannel(ctx context.Context, t
 	if p.ChatHost == nil {
 		return "", errors.New("Mattermost chat host unavailable")
 	}
-	ch, err := p.ChatHost.EnsureChannel(ctx, hosts.ChannelSpec{
-		TeamID:      teamID,
-		Name:        channelName,
-		DisplayName: displayName,
-		Private:     true,
-	})
-	if err != nil {
-		return "", err
-	}
-	id, _ := ch["id"].(string)
-	if id == "" {
-		return "", errors.New("Mattermost channel created without id")
-	}
-	return id, nil
+	return p.ChatHost.CreateFreshPrivateChannel(ctx, teamID, channelName, displayName)
 }
 
 func (p *PlatformStateProjectsStore) AddChannelMember(ctx context.Context, channelID, mmUserID string) error {
@@ -684,7 +672,7 @@ func NewProjectHomeUIHandler(deps ProjectHomeUIDeps) http.Handler {
 		login, _ := body["login"].(string)
 		password, _ := body["password"].(string)
 		mfaCode, _ := body["mfaCode"].(string)
-		if login == "" || len(login) > 320 || password == "" || len(password) > 1024 {
+		if login == "" || jstext.Length(login) > 320 || password == "" || jstext.Length(password) > 1024 {
 			server.WriteError(w, http.StatusBadRequest, "Enter your Mattermost login and password.")
 			return
 		}
@@ -896,7 +884,7 @@ func newCreateProjectHandler(deps ProjectsDeps, internal bool) http.Handler {
 		}
 		if agentNameRaw, hasAgent := body["agentName"]; hasAgent && agentNameRaw != nil {
 			s, ok := agentNameRaw.(string)
-			if !ok || len(strings.TrimSpace(s)) > 80 {
+			if !ok || jstext.Length(strings.TrimSpace(s)) > 80 {
 				server.WriteError(w, http.StatusBadRequest, "Agent name must be text with 80 characters or fewer")
 				return
 			}
@@ -1075,8 +1063,12 @@ func newCreateProjectHandler(deps ProjectsDeps, internal bool) http.Handler {
 		mmChannelID, chErr := deps.Store.CreatePrivateChannel(r.Context(), *ws.MattermostTeamID, channelName, name)
 		if chErr != nil {
 			_ = deps.Store.DeleteWorkspaceProject(r.Context(), wsSlug, slug)
+			message := "Project provisioning failed - could not create chat channel"
+			if errors.Is(chErr, hosts.ErrChatChannelNameInUse) {
+				message = "Project provisioning failed - chat channel name is in use"
+			}
 			server.WriteJSON(w, http.StatusBadGateway, map[string]any{
-				"error":       "Project provisioning failed - could not create chat channel",
+				"error":       message,
 				"workspaceId": wsSlug,
 				"slug":        slug,
 			})

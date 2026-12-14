@@ -307,10 +307,7 @@ func PullImage(ctx context.Context, engine DockerEngine, imageRef string, regist
 		}
 	}
 	if pullStreamErrorRe.MatchString(text) {
-		tail := text
-		if len(tail) > 300 {
-			tail = tail[len(tail)-300:]
-		}
+		tail := lastText(text, 300)
 		return &DockerEngineError{
 			Status:  resp.Status,
 			Message: fmt.Sprintf("pull %s: %s", imageRef, tail),

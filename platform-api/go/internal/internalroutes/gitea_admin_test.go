@@ -28,6 +28,10 @@ func TestSupervisorGitContract(t *testing.T) {
 				t.Error("missing projected token")
 			}
 			fmt.Fprint(w, `{"uid":"u1","generation":1,"spec":{"slug":"alice","git":{"repositories":["workspace"],"systemConfigRepository":true}},"status":{"observedGeneration":1,"conditions":[{"type":"GitReady","status":"True"}]}}`)
+		case "/api/v1/users/ws-alice", "/api/v1/users/gw-alice":
+			fmt.Fprint(w, `{"prohibit_login":false}`)
+		case "/api/v1/orgs/alice/members/gw-alice":
+			w.WriteHeader(204)
 		case "/api/v1/users/gw-alice/tokens":
 			if r.Method == "GET" {
 				fmt.Fprint(w, "[]")

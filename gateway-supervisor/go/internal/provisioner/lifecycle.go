@@ -1599,6 +1599,10 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 		return err
 	}
 	stage = "roster"
+	mmAccounts, err := BuildMattermostAccountsMap(snap.Slug, snap.CustomerMMUserID, snap.CoachToken, snap.ProjectAgents)
+	if err != nil {
+		return err
+	}
 	agentID := "octogee-" + snap.Slug + "-coach"
 	accountID := snap.Slug + "-coach"
 	_ = os.MkdirAll(filepath.Join(l.AgentsDir, agentID, "agent"), 0o755)
@@ -1677,10 +1681,6 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 		l.LookupEnv,
 	)
 	ownerEntries := append([]map[string]any{coachEntry}, projEntries...)
-	mmAccounts, err := BuildMattermostAccountsMap(snap.Slug, snap.CustomerMMUserID, snap.CoachToken, snap.ProjectAgents)
-	if err != nil {
-		return err
-	}
 	bindings := BuildUserBindings(snap.Slug, snap.Channels, snap.ProjectAgents)
 	if heldCurrent != nil {
 		for _, v := range mmAccounts {

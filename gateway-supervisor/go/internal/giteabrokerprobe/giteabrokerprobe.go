@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/jstext"
 )
 
 type BrokerClient interface {
@@ -67,10 +68,7 @@ func defaultRepoExists(ctx context.Context, lookup func(string) string, httpClie
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		snippet := string(raw)
-		if len(snippet) > 300 {
-			snippet = snippet[:300]
-		}
+		snippet := jstext.Truncate(string(raw), 300)
 		return false, fmt.Errorf("gitea-broker GET %s → %d %s", routePath, resp.StatusCode, snippet)
 	}
 

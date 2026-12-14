@@ -19,6 +19,10 @@ type pointerBucket struct {
 	revision          *string
 	archiveSize       string
 	archiveGeneration string
+	archiveErr        error
+	downloadErr       error
+	beforeSave        func(VmHomeCheckpoint)
+	afterSaveErr      error
 	writes            []string
 }
 
@@ -31,11 +35,26 @@ func (b *pointerBucket) put(cp VmHomeCheckpoint) {
 	b.generation++
 }
 
-func (b *pointerBucket) Metadata(context.Context, string) (*BlobMetadata, error) {
+func (b *pointerBucket) current(t *testing.T) VmHomeCheckpoint {
+	t.Helper()
+	var cp VmHomeCheckpoint
+	if err := json.Unmarshal(b.pointer, &cp); err != nil {
+		t.Fatalf("pointer %s: %v", b.pointer, err)
+	}
+	return cp
+}
+
+func (b *pointerBucket) Metadata(_ context.Context, key string) (*BlobMetadata, error) {
+	if b.archiveErr != nil {
+		return nil, b.archiveErr
+	}
 	return &BlobMetadata{Size: b.archiveSize, Generation: b.archiveGeneration}, nil
 }
 
-func (b *pointerBucket) Download(context.Context, string) (*BlobObject, error) {
+func (b *pointerBucket) Download(_ context.Context, key string) (*BlobObject, error) {
+	if b.downloadErr != nil {
+		return nil, b.downloadErr
+	}
 	if b.pointer == nil {
 		return nil, nil
 	}
@@ -46,14 +65,19 @@ func (b *pointerBucket) Download(context.Context, string) (*BlobObject, error) {
 	return &BlobObject{Bytes: b.pointer, Revision: revision}, nil
 }
 
-func (b *pointerBucket) Save(_ context.Context, _ string, data []byte, _ string, ifGen string) error {
+func (b *pointerBucket) Save(_ context.Context, key string, data []byte, _ string, ifGen string) error {
+	if b.beforeSave != nil {
+		var cp VmHomeCheckpoint
+		_ = json.Unmarshal(data, &cp)
+		b.beforeSave(cp)
+	}
 	if ifGen == "0" && b.pointer != nil || ifGen != "0" && ifGen != "" && ifGen != strconv.FormatUint(b.generation, 10) {
 		return ErrBlobPreconditionFailed
 	}
 	b.writes = append(b.writes, ifGen)
 	b.pointer = append([]byte(nil), data...)
 	b.generation++
-	return nil
+	return b.afterSaveErr
 }
 
 func TestComputerHomeCommitNeverOverwritesAPointerWithoutAGeneration(t *testing.T) {
