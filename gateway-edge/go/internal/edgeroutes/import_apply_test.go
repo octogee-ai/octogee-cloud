@@ -32,7 +32,7 @@ func localImportRemote(ctx context.Context, dir string, args []string, stdin str
 func TestImportPublicationAndRollback(t *testing.T) {
 	ctx := t.Context()
 	source, head := importTestRepo(t, map[string]string{"notes": "imported", "pic.bin": "\x00image", "AGENTS.md": "source", ".gitignore": "source-only\nshared\n", "projects/wrong": "source"})
-	target, original := importTestRepo(t, map[string]string{"notes": "before", "AGENTS.md": "target", ".gitignore": "target-only\nshared\n", "projects/kept": "keep", ".files/manifest.json": `{"notes":{"type":"blob"},"retained":{"type":"blob"}}`})
+	target, original := importTestRepo(t, map[string]string{"notes": "before", "AGENTS.md": "target", ".gitignore": "target-only\nshared\n", "projects/kept": "keep", ".files/manifest.json": `{"notes":{"type":"blob"},"retained":{"type":"blob","mimeType":"image/png","size":1,"uploadedAt":"2026-01-01T00:00:00Z","gcsPath":"customers/alice/retained"}}`})
 	bare := t.TempDir()
 	gitForImportTest(t, bare, "init", "--quiet", "--bare", "--initial-branch", "main")
 	gitForImportTest(t, target, "remote", "add", "origin", bare)
@@ -40,14 +40,14 @@ func TestImportPublicationAndRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	cleaned, uploaded := 0, 0
-	opts := importRepositoryOptions{SourceDir: source, SourceHead: head, TargetDir: target, DestinationHead: original, ImportID: "transfer1",
+	opts := importRepositoryOptions{SourceDir: source, SourceHead: head, TargetDir: target, DestinationHead: original, ImportID: "transfer1", Slug: "alice",
 		WorkspacePolicy: map[string]any{"preserveConvergedContextFiles": true},
 		StoreBlob: func(_ context.Context, name string, body []byte, mime string) (map[string]any, error) {
 			if name != "pic.bin" || string(body) != "\x00image" || mime == "" {
 				t.Fatal("unexpected upload")
 			}
 			uploaded++
-			return map[string]any{"type": "blob", "size": len(body)}, nil
+			return testImportBlob(body, mime), nil
 		},
 		CleanupBlobs: func(context.Context) error { cleaned++; return nil },
 	}

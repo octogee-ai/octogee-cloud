@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/workspace"
 )
 
 // The edge creates a runtime per request. Serialize by user across those
@@ -100,15 +102,18 @@ func (j *importJournal) deleteBlobs(ctx context.Context) error {
 }
 
 func (j *importJournal) storeBlob(ctx context.Context, path string, data []byte, mime string) (importObject, error) {
+	if !workspace.IsManifestPath(path) {
+		return nil, transferError("invalid_platform_manifest", "binary path cannot be restored")
+	}
 	raw, err := j.rt.store.jsonRequest(ctx, http.MethodPut, "/blobs/"+j.id+"?path="+url.QueryEscape(path), map[string]string{"content-type": "application/octet-stream", "x-agent-import-mime": mime}, data)
 	if err != nil {
 		return nil, err
 	}
 	entry, _ := toMap(raw)
 	_, sizeOK := jsonInt(entry["size"], int64(len(data)), int64(len(data)))
-	_, pathOK := nonBlankExactString(entry["gcsPath"])
+	digest := strings.TrimPrefix(sha256Prefixed(data), "sha256:")
 	_, timeOK := nonBlankExactString(entry["uploadedAt"])
-	if entry["type"] != "blob" || !pathOK || !timeOK || !sizeOK || entry["mimeType"] != mime {
+	if entry["type"] != "blob" || entry["sha256"] != digest || entry["gcsPath"] != "customers/"+j.slug+"/.objects/"+digest || !timeOK || !sizeOK || entry["mimeType"] != mime {
 		return nil, errors.New("invalid agent import blob receipt")
 	}
 	return entry, nil

@@ -135,6 +135,7 @@ func localPreviewArchive(t *testing.T) []byte {
 		"portable-agent.json":   `{"sourceAgentId":"coach","name":"Demo","timeoutSeconds":10}`,
 		"config-inventory.json": "[]",
 		"doctor-candidate.json": `{"agents":{"list":[{"id":"coach","name":"Demo","timeoutSeconds":10}]}}`,
+		"workspace/pic.bin":     "\x00x",
 		"workspace/README.md":   "imported\n",
 	} {
 		w, err := zw.Create(k)
@@ -199,7 +200,7 @@ func TestLocalImportLifecycle(t *testing.T) {
 		case "GET plans":
 			_ = json.NewEncoder(w).Encode(plan)
 			return
-		case "PUT records", "GET records", "DELETE staging", "DELETE blobs", "GET identity", "PATCH identity", "PUT identity":
+		case "PUT blobs", "PUT records", "GET records", "DELETE staging", "DELETE blobs", "GET identity", "PATCH identity", "PUT identity":
 			lifecycle.serve(t, w, r, lane)
 			return
 		case "GET archives":
@@ -232,7 +233,7 @@ func TestLocalImportLifecycle(t *testing.T) {
 	}
 	preview := importObj(value)
 	workspace := importObj(preview["workspace"])
-	if preview["preview"] != nil || preview["uid"] != nil || workspace["historyPreserved"] != false || fmt.Sprint(workspace["totalBytes"]) != "9" || strings.Join(calls, ",") != "PUT plans,PUT archives,PUT records" {
+	if preview["preview"] != nil || preview["uid"] != nil || workspace["historyPreserved"] != false || fmt.Sprint(workspace["totalBytes"]) != "11" || strings.Join(calls, ",") != "PUT plans,PUT archives,PUT records" {
 		t.Fatal(preview, calls)
 	}
 	id := importStr(preview["id"])

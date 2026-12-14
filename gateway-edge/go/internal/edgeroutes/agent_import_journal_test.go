@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -11,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/workspace"
 )
 
 func importTestWorkspace(t *testing.T) (root, target string) {
@@ -30,6 +33,11 @@ func importTestWorkspace(t *testing.T) (root, target string) {
 type importTestBroker struct {
 	record, identity                                        importObject
 	failIdentity, failCleanup, stagingDeleted, blobsDeleted bool
+}
+
+func testImportBlob(data []byte, mime string) importObject {
+	sha := strings.TrimPrefix(sha256Prefixed(data), "sha256:")
+	return importObject{"type": "blob", "sha256": sha, "gcsPath": "customers/alice/.objects/" + sha, "size": len(data), "mimeType": mime, "uploadedAt": importNow()}
 }
 
 func (b *importTestBroker) serve(t *testing.T, w http.ResponseWriter, r *http.Request, lane string) {
@@ -63,6 +71,17 @@ func (b *importTestBroker) serve(t *testing.T, w http.ResponseWriter, r *http.Re
 		b.identity = decode()
 	case "DELETE staging":
 		b.stagingDeleted = true
+	case "PUT blobs":
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		entry := testImportBlob(body, r.Header.Get("x-agent-import-mime"))
+		if r.URL.Query().Get("path") == "mismatch.bin" {
+			entry["gcsPath"] = "customers/alice/agent-imports/staging/mismatch.bin"
+		}
+		_ = json.NewEncoder(w).Encode(entry)
+		return
 	case "DELETE blobs":
 		if b.failCleanup {
 			http.Error(w, "interrupted", 503)
@@ -112,6 +131,11 @@ func (b *importTestBroker) exercise(t *testing.T, rt *defaultAgentImportRuntime,
 		}
 	}
 	initial := head()
+	j := importJournal{rt: rt, id: id, slug: "alice"}
+	if _, err := j.storeBlob(ctx, "mismatch.bin", []byte("abc"), "application/octet-stream"); err == nil {
+		t.Fatal("accepted a staging path in a durable workspace")
+	}
+
 	_, err := rt.Apply(ctx, id, "u2", hash, policy)
 	wantImportError(t, err, "forbidden")
 	_, err = rt.Apply(ctx, id, "u1", "other", policy)
@@ -132,6 +156,11 @@ func (b *importTestBroker) exercise(t *testing.T, rt *defaultAgentImportRuntime,
 	}
 	check("failed", "imported\n")
 	imported := head()
+	manifest, err := workspace.ParseManifest("customers/alice/"+workspace.ManifestObjectSuffix, gitForImportTest(t, target, "show", "HEAD:"+workspace.ManifestObjectSuffix))
+	if err != nil || manifest["pic.bin"].Size != 2 || manifest["pic.bin"].SHA256 == "" {
+		t.Fatal("unreadable published blob", err)
+	}
+
 	if b.stagingDeleted || imported == initial || b.record["importCommit"] != imported {
 		t.Fatal("workspace receipt not recoverable", b.record["error"])
 	}

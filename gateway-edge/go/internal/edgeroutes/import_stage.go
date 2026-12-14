@@ -184,7 +184,7 @@ func importTextFile(name string, data []byte) bool {
 }
 
 func (o importRepositoryOptions) normalizeBinaries(ctx context.Context, stage *os.Root) error {
-	const path = ".files/manifest.json"
+	const path = workspace.ManifestObjectSuffix
 	manifest := map[string]any{}
 	data, err := readImportFile(stage, path)
 	if err == nil {
@@ -241,6 +241,10 @@ func (o importRepositoryOptions) normalizeBinaries(ctx context.Context, stage *o
 	out, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		return err
+	}
+	// A published workspace must also be readable on the next gateway.
+	if _, err := workspace.ParseManifest("customers/"+o.Slug+"/"+path, string(out)); err != nil {
+		return importFailure("invalid_platform_manifest")
 	}
 	if err = stage.MkdirAll(".files", 0700); err != nil {
 		return err
