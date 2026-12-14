@@ -60,13 +60,22 @@ func runConfiguredSurge(t *testing.T, mismatch bool) {
 	}
 	plan, src, _ := anchorTransferFixture(t)
 	_, dst, _ := anchorTransferFixture(t)
-	var paused atomic.Bool
+	archive := fleetbroker.AgentAnchor{AgentID: "octogee-alice-proj-harbor-coach", StoreID: "a0556906-dcae-4809-9f22-9ee01d658379", Schema: "alice_harbor"}
+	archivePath := runtimerestore.AgentStorePath(src, archive.AgentID)
+	check(os.MkdirAll(filepath.Dir(archivePath), 0700))
+	check(plan.Ops.WriteAnchorTempFile(ctx, archivePath, runtimerestore.PostgresAnchor{StoreID: archive.StoreID, Schema: archive.Schema}))
+	plan.Anchors = append(plan.Anchors, archive)
+	var paused, unarchived atomic.Bool
 	var changed atomic.Bool
 	host := fleetbroker.GatewayStateAnchor{StoreID: "11833c6c-dcae-4809-9f22-9ee01d658378", Schema: "alice_state"}
 	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/internal/fleet/user-snapshot":
-			fmt.Fprint(w, `{"user":{"uid":"u1","slug":"alice","gatewayId":"gw","status":"complete","persona":null,"planInputs":{},"contextTemplateKey":"fixture"}}`)
+			var projects []string
+			if !unarchived.Load() {
+				projects = []string{"harbor"}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"user": map[string]any{"uid": "u1", "slug": "alice", "gatewayId": "gw", "status": "complete", "persona": nil, "planInputs": map[string]any{}, "contextTemplateKey": "fixture", "archivedProjectIds": projects}})
 		case "/internal/fleet/uid-for-slug":
 			fmt.Fprint(w, `{"uid":"u1"}`)
 		case "/internal/fleet/assignment-roster":
@@ -241,6 +250,9 @@ func runConfiguredSurge(t *testing.T, mismatch bool) {
 	changed.Store(true)
 	call(to, "complete-surge-handoff", release, 409)
 	changed.Store(false)
+	unarchived.Store(true)
+	call(to, "complete-surge-handoff", release, 409)
+	unarchived.Store(false)
 	if source.Load() || target.Load() || HasMountedMarker(filepath.Join(dst, "customers"), "alice") {
 		t.Fatal("target opened before valid cutover")
 	}
@@ -272,6 +284,10 @@ func runConfiguredSurge(t *testing.T, mismatch bool) {
 	}
 	if data, err := os.ReadFile(filepath.Join(dst, "customers/alice/IDENTITY.md")); err != nil || string(data) != "original" {
 		t.Fatal("lost workspace")
+	}
+	retained, err := plan.Ops.ReadPostgresAgentAnchor(ctx, runtimerestore.AgentStorePath(dst, archive.AgentID))
+	if err != nil || retained == nil || retained.StoreID != archive.StoreID || retained.Schema != archive.Schema {
+		t.Fatal("lost archived project store", err)
 	}
 	verify := map[string]any{"migrationId": id, "slug": "alice", "configTransferMode": UserSystemConfigTransfer}
 	if !slices.Equal(to.Lifecycle.GetMountObservedSlugs(), []string{"alice"}) || call(to, "verify", verify, 200)["ready"] != true {

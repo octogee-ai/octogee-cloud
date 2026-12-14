@@ -116,7 +116,7 @@ func (m *MigrationHTTPState) surgeAuthority(ctx context.Context, scope transferS
 		return d, staleSource
 	}
 	roster.Anchors = slices.DeleteFunc(roster.Anchors, func(a fleetbroker.AgentAnchor) bool { return a.AgentID == SafeDefaultAgentID })
-	if len(roster.Anchors) == 0 {
+	if len(roster.Anchors) == 0 || len(roster.ArchivedAgentIDs) != 0 {
 		return d, staleSource
 	}
 	for _, anchor := range roster.Anchors {
@@ -124,6 +124,7 @@ func (m *MigrationHTTPState) surgeAuthority(ctx context.Context, scope transferS
 			return d, staleSource
 		}
 	}
+	a.retainArchived(&roster)
 	c.roster = roster
 	if _, err := publishDirs(scope, *c); err != nil {
 		return d, err
@@ -221,11 +222,16 @@ func (d *configuredSurge) configMatches(config map[string]any) error {
 		return err
 	}
 	ids := slices.DeleteFunc(plan.AgentIDs, func(id string) bool { return id == SafeDefaultAgentID })
-	if len(ids) != len(d.claim.roster.Anchors) {
-		return errRefuseStage
+	dirs := make(map[string]string, len(ids))
+	for _, id := range ids {
+		dirs[id] = "agents/" + id + "/agent"
 	}
-	for _, a := range d.claim.roster.Anchors {
-		if !slices.Contains(ids, a.AgentID) || !slices.Contains(plan.AgentDirs, "agents/"+a.AgentID+"/agent") {
+	active, err := d.claim.activeRoster(dirs)
+	if err != nil {
+		return err
+	}
+	for _, a := range active {
+		if !slices.Contains(plan.AgentDirs, dirs[a.AgentID]) {
 			return errRefuseStage
 		}
 	}

@@ -103,7 +103,7 @@ func (m *MigrationHTTPState) readDelivery(ctx context.Context, scope transferSco
 	}
 	receipt, err := sourcetransferstage.SourceReceipt(m.OpenClawDir, scope.slug)
 	migration := claim.roster.Migration
-	if err != nil || migration == nil || receipt.UID != claim.custody.UID || receipt.GatewayID != migration.SourceGatewayID || receipt.MigrationID != scope.migration || *receipt.Epoch != migration.SourceEpoch {
+	if err != nil || migration == nil || receipt.PodUID == claim.custody.PodUID || receipt.UID != claim.custody.UID || receipt.GatewayID != migration.SourceGatewayID || receipt.MigrationID != scope.migration || *receipt.Epoch != migration.SourceEpoch {
 		return nil, errRefuseStage
 	}
 	d.tx, err = m.pendingPublication(ctx, scope, claim, d.current)

@@ -53,6 +53,7 @@ func (m *MigrationHTTPState) transferClaim(ctx context.Context, scope transferSc
 		}
 	}
 	input := fleetbroker.ReadAgentAnchorsInput{Slug: scope.slug}
+	var assigned transferCustody
 	if source {
 		start, err := m.sourceCustody(ctx, scope.slug)
 		if err != nil {
@@ -63,6 +64,7 @@ func (m *MigrationHTTPState) transferClaim(ctx context.Context, scope transferSc
 			return claim, staleSource
 		}
 		claim.assignmentState = start.state
+		assigned = start
 		if m.Lifecycle.Isolated {
 			if err := m.bindBuilderSource(ctx, scope, &claim); err != nil {
 				return claim, err
@@ -79,6 +81,9 @@ func (m *MigrationHTTPState) transferClaim(ctx context.Context, scope transferSc
 	roster, err := m.Lifecycle.Broker.Base.ReadAgentAnchors(ctx, input)
 	if err != nil {
 		return claim, err
+	}
+	if source && input.MigrationID == "" && roster.Migration == nil && len(roster.ArchivedAgentIDs) == 0 {
+		assigned.retainArchived(&roster)
 	}
 	claim.roster = roster
 	claim.roster.Anchors = nil
@@ -101,6 +106,11 @@ func (m *MigrationHTTPState) transferClaim(ctx context.Context, scope transferSc
 	}
 	assignment, migration := roster.Assignment, roster.Migration
 	if source {
+		// A Shared rollout returns only assignment proof to its sender.
+		// A migration envelope here would identify the receiving pod.
+		if strings.HasPrefix(scope.migration, "surge-") && migration != nil {
+			return claim, staleSource
+		}
 		if scope.mode == "final" && !m.Lifecycle.Isolated && (assignment == nil || assignment.State != "quiescing" ||
 			migration == nil && !strings.HasPrefix(scope.migration, "surge-")) {
 			return claim, staleSource
@@ -115,6 +125,17 @@ func (m *MigrationHTTPState) transferClaim(ctx context.Context, scope transferSc
 		if assignment == nil || migration == nil || assignment.UID == "" || assignment.State != "quiescing" || assignment.RestorePending ||
 			assignment.Epoch < 0 || assignment.Epoch != migration.SourceEpoch || migration.MigrationID != scope.migration ||
 			migration.SourceGatewayID == "" || migration.ClaimStartedAt <= 0 || roster.State != nil || len(roster.Auxiliary) != 0 {
+			return claim, staleSource
+		}
+		if migration.SourceGatewayID == m.GatewayID {
+			// The broker binds a replacement receiver to the original
+			// operation ID. Its pod UID can differ from the logical target.
+			prefix := "surge-" + m.GatewayID + "-"
+			if m.Lifecycle.Isolated || !strings.HasPrefix(scope.migration, prefix) || len(scope.migration) == len(prefix) || roster.SharedToShared || roster.BuilderToShared {
+				return claim, staleSource
+			}
+			claim.sameGateway = true
+		} else if strings.HasPrefix(scope.migration, "surge-") {
 			return claim, staleSource
 		}
 		claim.custody.UID = assignment.UID
@@ -176,4 +197,12 @@ func (c transferClaim) activeRoster(dirs map[string]string) ([]fleetbroker.Agent
 		return nil, errRefuseStage
 	}
 	return active, nil
+}
+
+func (s transferCustody) retainArchived(roster *fleetbroker.AgentAnchorsResponse) {
+	for _, anchor := range roster.Anchors {
+		if s.archived[anchor.AgentID] {
+			roster.ArchivedAgentIDs = append(roster.ArchivedAgentIDs, anchor.AgentID)
+		}
+	}
 }

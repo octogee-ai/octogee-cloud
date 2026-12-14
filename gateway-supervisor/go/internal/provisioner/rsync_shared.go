@@ -154,7 +154,7 @@ func (m *MigrationHTTPState) stageSharedTarget(ctx context.Context, scope transf
 		return nil, err
 	}
 	receipt := claim.roster.Migration
-	if receipt == nil || receipt.SourceGatewayID != source.GatewayID || receipt.SourceEpoch != *source.Epoch ||
+	if receipt == nil || claim.custody.PodUID == source.PodUID || receipt.SourceGatewayID != source.GatewayID || receipt.SourceEpoch != *source.Epoch ||
 		claim.custody.UID != source.UID || source.MigrationID != scope.migration || !m.targetTransferAllowed(ctx, scope, claim) {
 		return nil, staleSource
 	}

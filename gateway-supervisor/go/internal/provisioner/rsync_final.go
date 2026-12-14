@@ -122,7 +122,7 @@ func (m *MigrationHTTPState) targetTransferAllowed(ctx context.Context, scope tr
 		_, err := m.builderAdmission(ctx, scope, claim)
 		return err == nil
 	}
-	return claim.roster.SharedToShared || claim.roster.BuilderToShared
+	return claim.sameGateway || claim.roster.SharedToShared || claim.roster.BuilderToShared
 }
 
 func (m *MigrationHTTPState) imageSchema() (int, error) {

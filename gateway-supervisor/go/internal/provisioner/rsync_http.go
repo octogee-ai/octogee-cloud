@@ -13,6 +13,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
 )
 
@@ -431,6 +432,7 @@ func (m *MigrationHTTPState) HandlePushRsyncState(w http.ResponseWriter, r *http
 }
 
 type transferCustody struct {
+	archived        map[string]bool
 	uid, pod, state string
 	epoch           int64
 }
@@ -450,6 +452,20 @@ func (m *MigrationHTTPState) sourceCustody(ctx context.Context, slug string) (tr
 	snap, err := b.UserSnapshot(ctx, uid)
 	if err != nil || snap == nil || snap.Slug != slug || snap.UID != uid || snap.GatewayID != m.GatewayID || snap.Status != "complete" {
 		return result, staleSource
+	}
+	// Ordinary assigned reads do not carry migration metadata. Reuse
+	// the already authenticated snapshot for a rolling upgrade or resume.
+	result.archived = map[string]bool{}
+	for _, id := range snap.ArchivedProjectIDs {
+		if !identity.IsValidProjectID(id) {
+			return result, staleSource
+		}
+		result.archived["octogee-"+slug+"-proj-"+id+"-coach"] = true
+	}
+	for _, agent := range snap.ProjectAgents {
+		if agent.Enabled && result.archived["octogee-"+slug+"-proj-"+agent.ProjectID+"-coach"] {
+			return result, staleSource
+		}
 	}
 	assignments, err := b.Base.AssignmentRoster(ctx)
 	if err != nil {
