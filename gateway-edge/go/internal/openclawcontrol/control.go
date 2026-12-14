@@ -1995,7 +1995,7 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 				}
 			}
 
-			if methods := InstalledMethodsFromHello(frame); methods != nil {
+			if methods := InstalledMethodsFromHello(frame); methods != nil && mobile == nil {
 				mu.Lock()
 				installed = methods
 				mu.Unlock()
@@ -2037,6 +2037,11 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 						return
 					}
 					outFrame = accepted
+					if methods := InstalledMethodsFromHello(accepted); methods != nil {
+						mu.Lock()
+						installed = methods
+						mu.Unlock()
+					}
 				}
 				if req != nil && req.method == "desktop.observe" {
 					outFrame = mobileDesktopPath(s.projectDesktopObserver(id, outFrame, sess), "/g/"+sess.GatewayID+"/openclaw", mobile.BasePath())
