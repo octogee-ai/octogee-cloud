@@ -595,9 +595,8 @@ func (b *HTTPBroker) post(ctx context.Context, reqPath string, body map[string]a
 	raw, _ := json.Marshal(body)
 	hdr := make(http.Header)
 	hdr.Set("Content-Type", "application/json")
-	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	resp, err := auth.InternalFetch(reqCtx, http.MethodPost, b.baseURL+reqPath, hdr, raw, auth.InternalFetchOptions{
+	// InternalFetch bounds the entire exchange including response reads.
+	resp, err := auth.InternalFetch(ctx, http.MethodPost, b.baseURL+reqPath, hdr, raw, auth.InternalFetchOptions{
 		Client:    b.client,
 		TokenPath: b.tokenPath,
 		Timeout:   5 * time.Second,
@@ -605,7 +604,7 @@ func (b *HTTPBroker) post(ctx context.Context, reqPath string, body map[string]a
 	})
 	if err != nil {
 		kind := "unavailable"
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
+		if errors.Is(err, context.DeadlineExceeded) {
 			kind = "timeout"
 		}
 		return nil, &BrokerError{Kind: kind, Message: err.Error()}

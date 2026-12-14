@@ -325,7 +325,7 @@ func main() {
 	}
 	apiPublicURL := strings.TrimSpace(os.Getenv("API_PUBLIC_URL"))
 
-	userGWAdapter := &userGatewaysStoreAdapter{store: store, pool: pool}
+	userGWAdapter := &publicroutes.UserGatewayStore{DB: store}
 	mmProxyAdapter := &mmProxyStoreAdapter{store: store}
 	events := newTestProductEvents(namespace, os.Getenv("PRODUCT_EVENTS_TEST_NAMESPACE"), os.Getenv("PRODUCT_EVENTS_TEST_CLUSTER_IP"), os.Getenv("PRODUCT_EVENTS_WEBHOOK_URL"), os.Getenv("INTERNAL_PROXY_SIGNING_KEY"), logger)
 	if events == nil && os.Getenv("PRODUCT_EVENTS_WEBHOOK_URL") != "" {
@@ -356,7 +356,7 @@ func main() {
 	mmProxyDeps.OnPostCreated = events.postObserver(os.Getenv("PRODUCT_EVENTS_INCLUDE_CHAT_POSTS"))
 	profileAppearanceSource := publicroutes.PlatformStateUserProfileAppearance(userGWAdapter, blobs)
 	openClawControlHandler := brokers.NewOpenClawControlBrokerHandler(brokers.OpenClawControlDeps{
-		Store: &controlStoreAdapter{store: store},
+		Runtime: runtimeDeps,
 		LoadProfile: func(ctx context.Context, uid string) (map[string]any, error) {
 			app, aerr := publicroutes.LoadOpenClawProfileAppearance(ctx, userGWAdapter, mmURL, nil, profileAppearanceSource, uid)
 			if aerr != nil {
@@ -695,9 +695,11 @@ func main() {
 	})))
 
 	authDeps := brokers.AuthBrokersDeps{
-		VerifyOwnerTurn:   runtimeDeps.VerifyOwnerAutomation,
-		Store:             &authBrokersStoreAdapter{store: store},
-		AutomationLimiter: middleware.NewRateLimiter(240, time.Minute, nil, logger),
+		ResolveFileTarget:  brokers.NewWorkspaceFileResolver(fullPlatformAdapter),
+		VerifyOwnerTurn:    runtimeDeps.VerifyOwnerAutomation,
+		Store:              &authBrokersStoreAdapter{store: store},
+		VerifyChannelReady: runtimeDeps.ChannelReadiness,
+		AutomationLimiter:  middleware.NewRateLimiter(240, time.Minute, nil, logger),
 	}
 	routesMux.Handle("/internal/workspace-commit/", stripMount("/internal/workspace-commit", brokers.NewWorkspaceCommitProofBrokerHandler(authDeps)))
 	routesMux.Handle("/internal/workspace-git/", stripMount("/internal/workspace-git", middleware.RequireAuthenticatedUser(userVerifier, brokers.NewWorkspaceGitAuthorizationBrokerHandler(authDeps))))
@@ -849,112 +851,6 @@ func main() {
 	_ = httpServer.Shutdown(shutdownCtx)
 }
 
-type userGatewaysStoreAdapter struct {
-	store *platformstate.Store
-	pool  *pgxpool.Pool
-}
-
-func (a *userGatewaysStoreAdapter) GetUser(ctx context.Context, uid string) (*platformstate.PlatformUserRecord, error) {
-	return a.store.Users.Get(ctx, uid)
-}
-
-func (a *userGatewaysStoreAdapter) FindUserByMattermostUserID(ctx context.Context, mmUserID string) (*platformstate.PlatformUserRecord, error) {
-	return a.store.Users.FindByMattermostUserID(ctx, mmUserID)
-}
-
-func (a *userGatewaysStoreAdapter) GetUserSecret(ctx context.Context, uid, secretID string) (*platformstate.UserSecret, error) {
-	return a.store.Secrets.Get(ctx, uid, secretID)
-}
-
-func (a *userGatewaysStoreAdapter) GetGatewayRoot(ctx context.Context, gatewayID string) (*platformstate.GatewayRoot, error) {
-	return a.store.Gateways.GetRoot(ctx, gatewayID)
-}
-
-func (a *userGatewaysStoreAdapter) ListGatewayRootsByOwner(ctx context.Context, ownerUID string) ([]platformstate.GatewayRoot, error) {
-	return a.store.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{OwnerUID: ownerUID})
-}
-
-func (a *userGatewaysStoreAdapter) GetGatewayRelease(ctx context.Context, gatewayID string, release int) (*platformstate.GatewayRelease, error) {
-	return a.store.Gateways.GetRelease(ctx, gatewayID, release)
-}
-
-func (a *userGatewaysStoreAdapter) GetGatewayAssignment(ctx context.Context, gatewayID, uid string) (*platformstate.GatewayAssignment, error) {
-	return a.store.Gateways.GetAssignment(ctx, gatewayID, uid)
-}
-
-func (a *userGatewaysStoreAdapter) GetFleetRegistry(ctx context.Context, gatewayID string) (*platformstate.FleetRegistryRecord, error) {
-	return a.store.FleetRegistry.Get(ctx, gatewayID)
-}
-
-func (a *userGatewaysStoreAdapter) GetWorkspace(ctx context.Context, slug string) (*platformstate.WorkspaceRecord, error) {
-	return a.store.Workspaces.Get(ctx, slug)
-}
-
-func (a *userGatewaysStoreAdapter) FindWorkspaceByMattermostTeamID(ctx context.Context, teamID string) (*platformstate.WorkspaceRecord, error) {
-	return a.store.Workspaces.FindByMattermostTeamID(ctx, teamID)
-}
-
-func (a *userGatewaysStoreAdapter) ListWorkspaceMembersForUID(ctx context.Context, uid string) ([]platformstate.WorkspaceMember, error) {
-	if a.pool == nil {
-		return nil, nil
-	}
-	rows, err := a.pool.Query(ctx, `SELECT workspace_slug, uid, role FROM platform.workspace_members WHERE uid = $1`, uid)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []platformstate.WorkspaceMember
-	for rows.Next() {
-		var m platformstate.WorkspaceMember
-		if scanErr := rows.Scan(&m.WorkspaceSlug, &m.UID, &m.Role); scanErr != nil {
-			return nil, scanErr
-		}
-		out = append(out, m)
-	}
-	return out, rows.Err()
-}
-
-func (a *userGatewaysStoreAdapter) GetWorkspaceMember(ctx context.Context, slug, uid string) (*platformstate.WorkspaceMember, error) {
-	if a.pool == nil {
-		return nil, nil
-	}
-	var m platformstate.WorkspaceMember
-	err := a.pool.QueryRow(ctx, `SELECT workspace_slug, uid, role FROM platform.workspace_members WHERE workspace_slug = $1 AND uid = $2 LIMIT 1`, slug, uid).Scan(&m.WorkspaceSlug, &m.UID, &m.Role)
-	if err != nil {
-		return nil, nil
-	}
-	return &m, nil
-}
-
-func (a *userGatewaysStoreAdapter) ListProjectMembersForUID(ctx context.Context, uid string) ([]string, error) {
-	if a.pool == nil {
-		return nil, nil
-	}
-	rows, err := a.pool.Query(ctx, `SELECT DISTINCT workspace_slug FROM platform.workspace_project_members WHERE uid = $1`, uid)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []string
-	for rows.Next() {
-		var slug string
-		if scanErr := rows.Scan(&slug); scanErr != nil {
-			return nil, scanErr
-		}
-		out = append(out, slug)
-	}
-	return out, rows.Err()
-}
-
-func (a *userGatewaysStoreAdapter) CreateControlTicket(ctx context.Context, ticket platformstate.ControlTicket) error {
-	return a.store.Access.CreateControlTicket(ctx, ticket)
-}
-
-func (a *userGatewaysStoreAdapter) RecordAccessDenial(ctx context.Context, at int64, gatewayID string, uid *string, reason string, detail map[string]any) error {
-	_, err := a.store.Access.RecordAccessDenial(ctx, at, gatewayID, uid, reason, detail)
-	return err
-}
-
 type mmProxyStoreAdapter struct {
 	store *platformstate.Store
 }
@@ -1057,38 +953,6 @@ func (a *reaperStoreAdapter) ListExpiredAgentImports(_ context.Context, _ int64,
 
 func (a *reaperStoreAdapter) DeleteAgentImport(ctx context.Context, uid, importID string) error {
 	return a.store.Jobs.DeleteAgentImport(ctx, uid, importID)
-}
-
-type controlStoreAdapter struct {
-	store *platformstate.Store
-}
-
-func (a *controlStoreAdapter) GetGatewayRoot(ctx context.Context, gwID string) (*platformstate.GatewayRoot, error) {
-	return a.store.Gateways.GetRoot(ctx, gwID)
-}
-
-func (a *controlStoreAdapter) GetControlTicket(ctx context.Context, ticketHash string) (*platformstate.ControlTicket, error) {
-	return a.store.Access.GetControlTicket(ctx, ticketHash)
-}
-
-func (a *controlStoreAdapter) MarkControlTicketRedeemed(ctx context.Context, ticketHash string, redeemedAt int64) error {
-	return a.store.Access.MarkControlTicketRedeemed(ctx, ticketHash, redeemedAt)
-}
-
-func (a *controlStoreAdapter) GetControlSession(ctx context.Context, sessionHash string) (*platformstate.ControlSession, error) {
-	return a.store.Access.GetControlSession(ctx, sessionHash)
-}
-
-func (a *controlStoreAdapter) PutControlSession(ctx context.Context, cs platformstate.ControlSession) error {
-	return a.store.Access.PutControlSession(ctx, cs)
-}
-
-func (a *controlStoreAdapter) GetUser(ctx context.Context, uid string) (*platformstate.PlatformUserRecord, error) {
-	return a.store.Users.Get(ctx, uid)
-}
-
-func (a *controlStoreAdapter) GetWorkspace(ctx context.Context, slug string) (*platformstate.WorkspaceRecord, error) {
-	return a.store.Workspaces.Get(ctx, slug)
 }
 
 type authBrokersStoreAdapter struct {

@@ -29,10 +29,6 @@ func repositoryProject(w http.ResponseWriter, r *http.Request, d PlatformStateAP
 	return projectForRequest(w, r, d)
 }
 
-func activeProject(p *platformstate.WorkspaceProject) bool {
-	return p.OwnerActive != nil && *p.OwnerActive && p.ProvisioningState != nil && *p.ProvisioningState == "active" && (p.Archived == nil || !*p.Archived) && (p.PendingDeletion == nil || !*p.PendingDeletion) && (p.CommercialLifecycleStatus == nil || *p.CommercialLifecycleStatus == "active")
-}
-
 type repoBinding struct {
 	OwnerUID     string `json:"ownerUid"`
 	AccountID    int64  `json:"accountId"`
@@ -46,7 +42,7 @@ type repoBinding struct {
 }
 
 func readRepoBinding(ctx context.Context, d PlatformStateAPIDeps, p *platformstate.WorkspaceProject) (*repoBinding, error) {
-	if p == nil || !activeProject(p) || !isSafeUID(p.OwnerUID) {
+	if p == nil || !p.Active() || !isSafeUID(p.OwnerUID) {
 		return nil, nil
 	}
 	repo, ok := projectReadRepo(p)

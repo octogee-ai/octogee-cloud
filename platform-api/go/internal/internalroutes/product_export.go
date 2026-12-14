@@ -35,7 +35,7 @@ func (x *githubExport) current(ctx context.Context) (*platformstate.WorkspacePro
 	if err != nil {
 		return nil, err
 	}
-	if p == nil || !activeProject(p) || p.OwnerUID != x.uid || p.CheckoutEnabled != nil && !*p.CheckoutEnabled {
+	if p == nil || !p.Active() || p.OwnerUID != x.uid || p.CheckoutEnabled != nil && !*p.CheckoutEnabled {
 		return nil, hosts.ErrDiverged
 	}
 	src := p.RepoSource
@@ -205,7 +205,7 @@ func (d PlatformStateAPIDeps) publishProject(w http.ResponseWriter, r *http.Requ
 		server.WriteError(w, 503, "store_unavailable")
 		return
 	}
-	if p == nil || p.OwnerUID != actor || !activeProject(p) {
+	if p == nil || p.OwnerUID != actor || !p.Active() {
 		server.WriteError(w, 403, "project_owner_required")
 		return
 	}

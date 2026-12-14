@@ -381,7 +381,7 @@ func buildProjectRepo(p PersistenceProject) projectRepository {
 		id := *p.GiteaRepoID
 		return projectRepository{
 			repo:     p.GiteaRepoName,
-			checkout: workspace.CheckoutRepository{Kind: "gitea-project", ID: &id},
+			checkout: workspace.CheckoutRepository{Kind: "repository", ID: &id},
 		}
 	}
 	kind := "unrecorded-project"

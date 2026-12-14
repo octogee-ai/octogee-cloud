@@ -159,7 +159,7 @@ func DefaultGitAuthorizer(client *http.Client, getenv func(string) string) GitAu
 		authorMap, _ := body["commitAuthor"].(map[string]any)
 		repoMap, _ := body["repository"].(map[string]any)
 		repo, okRepo := ParseCheckoutRepository(repoMap)
-		if !okRepo || gwID != req.GatewayID || uid == "" || slug != req.Slug || authorMap == nil {
+		if !okRepo || (repo.Kind == "workspace") != (req.ProjectSlug == nil) || gwID != req.GatewayID || uid == "" || slug != req.Slug || authorMap == nil {
 			return GitAuthOutcome{}, errors.New("workspace git authorization broker returned a malformed grant")
 		}
 		var projPtr *string
