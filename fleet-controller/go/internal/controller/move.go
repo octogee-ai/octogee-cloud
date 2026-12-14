@@ -122,7 +122,7 @@ func (d *deploymentReconciler) moveBuildFor(ctx context.Context, root platformst
 	}
 	return build, nil
 }
-func (d *deploymentReconciler) checkMoveRoster(ctx context.Context, id string, pod surge.SurgePod) error {
+func (d *deploymentReconciler) checkMoveRoster(ctx context.Context, id string, pod surge.SurgePod, source *migration.MoveState) error {
 	rows, err := d.store.Gateways.ListAssignments(ctx, id, 0)
 	if err != nil {
 		return err
@@ -133,10 +133,43 @@ func (d *deploymentReconciler) checkMoveRoster(ctx context.Context, id string, p
 	}
 	tag, _, _ := strings.Cut(pod.Image, "@")
 	tag = tag[strings.LastIndex(tag, ":")+1:]
-	if h.Status != "ready" || !h.HandoffReleased || len(h.MigratingIn) > 0 || h.Version != tag && !strings.HasSuffix(pod.Image, ":"+h.Version) || !(&sharedSession{rows: rows}).exactRoster(h.MountedCustomers) || slices.ContainsFunc(rows, func(a platformstate.GatewayAssignment) bool { return a.State != "serving" }) {
+	if h.Status != "ready" || !h.HandoffReleased || h.Version != tag && !strings.HasSuffix(pod.Image, ":"+h.Version) || !(&sharedSession{rows: rows}).exactRoster(h.MountedCustomers) || slices.ContainsFunc(rows, func(a platformstate.GatewayAssignment) bool { return a.State != "serving" }) {
 		return errors.New("shared migration roster not settled")
 	}
-	return nil
+	if len(h.MigratingIn) == 0 {
+		return nil
+	}
+	// A successful import leaves a timed eviction guard on the destination.
+	// Only that exact serving owner can carry it into an isolated return or
+	// the next move out of Shared. Targets and Shared rolls stay strict.
+	unsettled := errors.New("migration source has an unverified import pin")
+	if source == nil || source.Request.From != id || source.Operation.Status != "pending" ||
+		!h.OnlyOwnerImportPin(source.Request.Slug) || !pod.Ready || source.Assignment.Revision == "" {
+		return unsettled
+	}
+	return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.confirm-source-pin", ReadOnly: true}, func(tx *platformstate.Store) error {
+		live, err := migration.ReadMove(ctx, tx, source.Operation)
+		if err != nil {
+			return err
+		}
+		current, err := tx.Gateways.ListAssignments(ctx, id, 0)
+		if err != nil {
+			return err
+		}
+		if !slices.EqualFunc(rows, current, func(a, b platformstate.GatewayAssignment) bool { return a.UID == b.UID && a.Revision == b.Revision }) {
+			return unsettled
+		}
+		a := live.Assignment
+		if live.Request.From != id || live.Request.ReturnLease == "" && live.Request.BuilderLease == "" ||
+			live.Source.Revision != source.Source.Revision || live.Target.Revision != source.Target.Revision ||
+			a.Source != "migrate-user" || a.Epoch < 1 || a.Epoch != source.Assignment.Epoch || a.State != "serving" || a.GatewayID != id ||
+			a.Slug != source.Request.Slug || a.UID != source.Request.UID || a.Revision != source.Assignment.Revision ||
+			live.Source.GatewayClass == "isolated" && len(rows) != 1 ||
+			!slices.ContainsFunc(rows, func(r platformstate.GatewayAssignment) bool { return r.UID == a.UID && r.Revision == a.Revision }) {
+			return unsettled
+		}
+		return excludeCompetingTransfers(ctx, tx, a, live.Operation.ID)
+	})
 }
 func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.OperationRecord) error {
 	var initial migration.MoveState
@@ -314,7 +347,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 					id  string
 					pod surge.SurgePod
 				}{{from, src}, {to, dst}} {
-					if e := d.checkMoveRoster(ctx, end.id, end.pod); e != nil {
+					if e := d.checkMoveRoster(ctx, end.id, end.pod, nil); e != nil {
 						return e
 					}
 					if _, e := d.freshPods(ctx, end.id, []surge.SurgePod{end.pod}); e != nil {
@@ -324,11 +357,11 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 				return nil
 			})
 		}
-		if err := d.checkMoveRoster(ctx, from, src); err != nil {
+		if err := d.checkMoveRoster(ctx, from, src, &initial); err != nil {
 			return err
 		}
 		if !held {
-			if err := d.checkMoveRoster(ctx, to, dst); err != nil {
+			if err := d.checkMoveRoster(ctx, to, dst, nil); err != nil {
 				return err
 			}
 		}
@@ -348,7 +381,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 				return errors.New("waiting for old destination pod to disappear")
 			}
 		}
-		return d.checkMoveRoster(ctx, to, dst)
+		return d.checkMoveRoster(ctx, to, dst, nil)
 	}, Worker: w, Park: d.parkReturnedVM, Source: src, Target: dst, CheckPair: check, Preflight: func(ctx context.Context, in migration.HandoffRequest, verify func(context.Context) error) error {
 		_, err := d.runStoreHandoff(ctx, in, verify, true)
 		return err

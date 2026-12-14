@@ -102,12 +102,12 @@ func testOwnedPodResume(t *testing.T, db *platformstate.Store, id string, previo
 }
 
 type resumeGate struct {
-	client              *surge.SurgeRuntimeClient
-	holds, releases     int
-	held, ackUID        string
-	ready, loseResponse bool
-	pins                []string
-	afterHold           func()
+	client                  *surge.SurgeRuntimeClient
+	holds, releases         int
+	held, ackUID, reportUID string
+	ready, loseResponse     bool
+	pins                    []string
+	afterHold               func()
 }
 
 func signedResumeGate(t *testing.T, id, slug, pod, version string, generation int) *resumeGate {
@@ -119,7 +119,7 @@ func signedResumeGate(t *testing.T, id, slug, pod, version string, generation in
 		}
 	}
 	migrationID := "surge-" + id + "-" + pod
-	gate := &resumeGate{ackUID: pod, pins: []string{}}
+	gate := &resumeGate{ackUID: pod, reportUID: pod, pins: []string{}}
 	key := testFleetKey(t)
 	block, _ := pem.Decode([]byte(key))
 	private, err := x509.ParsePKCS8PrivateKey(block.Bytes)
@@ -152,7 +152,7 @@ func signedResumeGate(t *testing.T, id, slug, pod, version string, generation in
 				if gate.ready {
 					process = map[string]any{"state": "serving"}
 				}
-				check(json.NewEncoder(w).Encode(map[string]any{"gatewayId": id, "podUid": pod, "startedAt": 100, "status": "booting", "version": version, "customers": []string{slug}, "migratingIn": gate.pins, "configuredBuilder": map[string]any{"state": "claimed", "generation": generation}, "openclawProcess": process}))
+				check(json.NewEncoder(w).Encode(map[string]any{"gatewayId": id, "podUid": gate.reportUID, "startedAt": 100, "status": "booting", "version": version, "customers": []string{slug}, "migratingIn": gate.pins, "configuredBuilder": map[string]any{"state": "claimed", "generation": generation}, "openclawProcess": process}))
 			case "/hold-surge-openclaw/" + id:
 				if b["slug"] != slug || b["reserveTarget"] != true || b["receivingPodUid"] != pod {
 					t.Fatal("wrong hold")

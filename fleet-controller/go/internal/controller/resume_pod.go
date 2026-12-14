@@ -153,23 +153,36 @@ func ownedPodAssignment(ctx context.Context, tx *platformstate.Store, observed p
 	if err := confirmRegistry(tx, rt, user); err != nil {
 		return nil, err
 	}
-	ops, err := tx.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
-	if err != nil {
+	if err := excludeCompetingTransfers(ctx, tx, rows[0], ""); err != nil {
 		return nil, err
 	}
+	return &rows[0], nil
+}
+
+// A retained import marker may coexist with a committed assignment. Never
+// interpret it as historical while another operation or copy owns the source.
+func excludeCompetingTransfers(ctx context.Context, tx *platformstate.Store, a platformstate.GatewayAssignment, authorized string) error {
+	id, uid := a.GatewayID, a.UID
+	ops, err := tx.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
+	if err != nil {
+		return err
+	}
 	for _, op := range ops {
+		if authorized != "" && op.ID == authorized {
+			continue
+		}
 		if value(op.GatewayID) == id || value(op.InputUID) == uid || op.Input["gatewayId"] == id || op.Input["fromGatewayId"] == id || op.Input["toGatewayId"] == id || op.Input["uid"] == uid {
-			return nil, errResumeChanged
+			return fmt.Errorf("%w: competing operation", errResumeChanged)
 		}
 	}
 	tasks, err := tx.MigrationTasks.ListByStatus(ctx, []string{"pending", "running"})
 	if err != nil {
-		return nil, err
+		return err
 	}
 	for _, task := range tasks {
-		if task.SourceGatewayID == id || task.TargetGatewayID == id || task.Slug == rows[0].Slug {
-			return nil, errResumeChanged
+		if task.SourceGatewayID == id || task.TargetGatewayID == id || task.Slug == a.Slug {
+			return fmt.Errorf("%w: outstanding transfer attempt", errResumeChanged)
 		}
 	}
-	return &rows[0], nil
+	return nil
 }

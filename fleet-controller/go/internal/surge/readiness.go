@@ -79,7 +79,8 @@ func (c *SurgeRuntimeClient) ReadPodHealth(ctx context.Context, pod SurgePod, ga
 		return nil, errors.New("pod roster unavailable")
 	}
 	result := &SurgePodHealth{AttemptFencing: health.RsyncAttemptFencing, Status: "booting", Version: state.Version, FleetSignatureCapability: "gateway-scoped", HandoffReleased: *ready.HandoffReleased, PrelaunchState: ready.PrelaunchState, MountedCustomers: state.Users, MigratingIn: state.MigratingIn}
-	if !*ready.OpenclawUp && (ready.PrelaunchState == "held" || ready.PrelaunchState == "hydrated") && raw.GatewayID == gatewayID && raw.PodUID == pod.UID && health.PodUID == pod.UID && state.OpenClawProcess != nil && state.OpenClawProcess.State == ready.PrelaunchState && state.ConfiguredUser != nil && state.ConfiguredUser.Generation != nil && raw.MigratingIn != nil && state.StartedAt != nil && *state.StartedAt > 0 && (state.Status == "booting" || state.Status == "ready") {
+	result.boundToPod = raw.GatewayID == gatewayID && raw.PodUID == pod.UID && health.PodUID == pod.UID && raw.MigratingIn != nil && state.StartedAt != nil && *state.StartedAt > 0 && (state.Status == "booting" || state.Status == "ready")
+	if result.boundToPod && !*ready.OpenclawUp && (ready.PrelaunchState == "held" || ready.PrelaunchState == "hydrated") && state.OpenClawProcess != nil && state.OpenClawProcess.State == ready.PrelaunchState && state.ConfiguredUser != nil && state.ConfiguredUser.Generation != nil {
 		result.HeldGeneration = *state.ConfiguredUser.Generation
 		if state.OpenClawProcess.MigrationID != nil {
 			result.HeldMigrationID = *state.OpenClawProcess.MigrationID
@@ -151,7 +152,7 @@ func (c *SurgeRuntimeClient) ReleaseSharedIfSettled(ctx context.Context, id stri
 // owner's home after import. It is not transfer authority. Callers must
 // separately prove a sole committed owner and exclude any active transfer.
 func (h *SurgePodHealth) OnlyOwnerImportPin(slug string) bool {
-	return slug != "" && (len(h.MigratingIn) == 0 || len(h.MigratingIn) == 1 && h.MigratingIn[0] == slug)
+	return slug != "" && (len(h.MigratingIn) == 0 || h.boundToPod && len(h.MigratingIn) == 1 && h.MigratingIn[0] == slug)
 }
 
 // ResumeOwnedPod performs the same reservation and release as a sourceless

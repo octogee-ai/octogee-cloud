@@ -573,6 +573,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			operatorPod.pod.Status["conditions"] = []any{map[string]any{"type": "Ready", "status": "True"}}
 			sm.Source, err = probe.movePod(ctx, from)
 			check(err)
+			t.Run("return-pins", func(t *testing.T) { testMoveImportPin(t, db, load(), sm.Source) })
 			sm.CheckPair = func(ctx context.Context, s migration.MoveState) error {
 				if sends["unmount-"+from] > 0 {
 					beforeAck := s
@@ -606,6 +607,17 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			if load().Status != "succeeded" || a == nil || a.Epoch != epoch+2 || tr == nil || tr.NativeExport != nil || tr.RestoredTo != to || sends["verify"] != 1 || sends["prepare-rsync-import-pre"] != 1 || sends["unmount-"+from] != 1 || sends["retire"] != 0 {
 				t.Fatal("cluster return incomplete", sends, tr, a)
 			}
+			t.Run("repeat-pins", func(t *testing.T) {
+				repeat, err := db.Journal.EnqueueOperation(ctx, map[string]any{"kind": "migrate-user", "status": "pending", "createdAt": 102, "createdBy": "fixture", "inputUid": uid, "gatewayId": from, "input": map[string]any{"source": "operator-isolated-gateway", "uid": uid, "userSlug": slug, "fromGatewayId": to, "toGatewayId": from}, "steps": []any{}})
+				check(err)
+				defer func() { check(db.Journal.DeleteOperation(ctx, repeat)) }()
+				next, err := db.Journal.GetOperation(ctx, repeat)
+				check(err)
+				shared := sm.Target
+				shared.Image = "registry/octogee-gateway:aaaaaaa"
+				shared.Ready, shared.GatewayContainerRunning = true, true
+				testMoveImportPin(t, db, *next, shared)
+			})
 			t.Run("departed-owner", func(t *testing.T) { testDepartedOwner(t, db, *a, from, id) })
 		}
 		if which == "builder" {
@@ -829,4 +841,49 @@ func testFleetKey(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: raw}))
+}
+
+// Exercise both pending transitions immediately after successful cutover.
+// The target retains its import marker on disk into the next move.
+func testMoveImportPin(t *testing.T, db *platformstate.Store, op platformstate.OperationRecord, pod surge.SurgePod) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	state, err := migration.ReadMove(ctx, db, op)
+	check(err)
+	id, slug := state.Request.From, state.Request.Slug
+	gate := signedResumeGate(t, id, slug, pod.UID, "aaaaaaa", 1)
+	d := deploymentReconciler{store: db, surge: gate.client}
+	gate.ready = true
+	check(d.checkMoveRoster(ctx, id, pod, &state))
+	refuse := func(s *migration.MoveState) {
+		t.Helper()
+		if d.checkMoveRoster(ctx, id, pod, s) == nil {
+			t.Fatal("accepted ambiguous source marker")
+		}
+	}
+	for _, pins := range [][]string{{"other"}, {slug, slug}, {slug, "other"}} {
+		gate.pins = pins
+		refuse(&state)
+	}
+	gate.pins = []string{slug}
+	refuse(nil)
+	gate.ready = false
+	refuse(&state)
+	gate.ready = true
+	gate.reportUID = "old-pod"
+	refuse(&state)
+	gate.reportUID = pod.UID
+	stale := state
+	stale.Assignment.Revision = "stale"
+	refuse(&stale)
+	other, err := db.Journal.EnqueueOperation(ctx, map[string]any{"kind": "migrate-user", "status": "pending", "createdAt": 105, "createdBy": "fixture", "inputUid": state.Request.UID, "input": map[string]any{"uid": state.Request.UID, "fromGatewayId": id, "toGatewayId": "other"}, "steps": []any{}})
+	check(err)
+	refuse(&state)
+	check(db.Journal.DeleteOperation(ctx, other))
+	check(d.checkMoveRoster(ctx, id, pod, &state))
 }
