@@ -90,9 +90,12 @@ func ParseCheckoutRepository(m map[string]any) (CheckoutRepository, bool) {
 	}
 	kind, _ := m["kind"].(string)
 	switch kind {
-	case "workspace", "unrecorded-project", "project-checkpoint":
+	case "workspace", "unrecorded-project", "project-checkpoint", "github-checkout":
+		if _, present := m["id"]; present {
+			return CheckoutRepository{}, false
+		}
 		return CheckoutRepository{Kind: kind}, true
-	case "gitea-project":
+	case "repository":
 		rawID, ok := m["id"]
 		if !ok {
 			return CheckoutRepository{}, false
@@ -101,6 +104,9 @@ func ParseCheckoutRepository(m map[string]any) (CheckoutRepository, bool) {
 		switch v := rawID.(type) {
 		case float64:
 			id = int64(v)
+			if float64(id) != v {
+				return CheckoutRepository{}, false
+			}
 		case int64:
 			id = v
 		case int:
@@ -108,7 +114,7 @@ func ParseCheckoutRepository(m map[string]any) (CheckoutRepository, bool) {
 		default:
 			return CheckoutRepository{}, false
 		}
-		if id < 1 {
+		if id < 1 || id >= 1<<53 {
 			return CheckoutRepository{}, false
 		}
 		return CheckoutRepository{Kind: kind, ID: &id}, true
@@ -641,20 +647,22 @@ func RequireCheckoutRepository(dir string, repo CheckoutRepository) *GitError {
 	if repo.Kind == "" {
 		return nil
 	}
-	if m, managed := customerCheckout(dir); managed && repo.Kind == "gitea-project" {
-		if !m.bind(dir) || (repo.ID == nil) != (m.id == nil) || (repo.ID != nil && *repo.ID != *m.id) {
-			return &GitError{Code: ErrRepoMismatch, Cwd: dir, Expected: repo.ID, Recorded: m.id}
+	m, managed := customerCheckout(dir)
+	if repo.Kind == "workspace" {
+		if managed && m.project {
+			return &GitError{Code: ErrInternal, Cwd: dir, Message: "a project checkout cannot be written as the workspace repository"}
 		}
 		return nil
 	}
-	if repo.Kind == "gitea-project" && repo.ID != nil {
-		raw, ok := readGitMetadataText(dir, "octogee-repository-id")
-		if ok {
-			recID, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
-			if err == nil && recID != *repo.ID {
-				return &GitError{Code: ErrRepoMismatch, Cwd: dir, Expected: repo.ID, Recorded: &recID}
-			}
-		}
+	if repo.Kind == "repository" && (!managed || !m.project || repo.ID == nil || !m.bind(dir)) {
+		return &GitError{Code: ErrInternal, Cwd: dir, Message: "repository binding requires a canonical Gitea checkout"}
+	}
+	if managed && repo.Kind != "repository" {
+		// Even an unbound project must not reuse an existing numbered checkout.
+		m.readReceipt()
+	}
+	if (repo.ID == nil) != (m.id == nil) || (repo.ID != nil && *repo.ID != *m.id) {
+		return &GitError{Code: ErrRepoMismatch, Cwd: dir, Expected: repo.ID, Recorded: m.id}
 	}
 	return nil
 }
