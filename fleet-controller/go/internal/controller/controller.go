@@ -152,7 +152,7 @@ func RunEdgeDefaultBackend(ctx context.Context, addr string, logFn func(string))
 		addr = "0.0.0.0:8080"
 	}
 	if logFn == nil {
-		logFn = func(msg string) { fmt.Fprintln(os.Stderr, msg) }
+		logFn = controllerLog(servicelogger.New("edge-default-backend"))
 	}
 	srv := &http.Server{
 		Addr:              addr,
@@ -254,6 +254,7 @@ func RunMigratePlatformState(ctx context.Context, env map[string]string) (platfo
 }
 
 type Runtime struct {
+	metrics      *adminapi.MetricsRegistry
 	server       *adminapi.Server
 	elector      *leader.Elector
 	store        *platformstate.Store
@@ -268,6 +269,34 @@ type Runtime struct {
 	shutdownErr  error
 }
 
+// Keep the injectable string sink used by tests and the leader elector, but
+// preserve the top-level fields of controller-generated event records.
+func controllerLog(logger *servicelogger.Logger) func(string) {
+	return func(line string) {
+		var fields servicelogger.Fields
+		if strings.HasPrefix(line, "{") && json.Unmarshal([]byte(line), &fields) == nil && strings.HasPrefix(textField(fields, "schema"), "octogee.") {
+			message := valueOr(textField(fields, "message"), textField(fields, "recordType"))
+			switch {
+			case fields["severity"] == "ERROR" || fields["recordType"] == "operation_stall":
+				logger.Error(message, fields)
+			case fields["severity"] == "WARNING" || fields["severity"] == "WARN":
+				logger.Warn(message, fields)
+			default:
+				logger.Info(message, fields)
+			}
+			return
+		}
+		switch {
+		case strings.HasPrefix(line, "[glm-controller] failed "), strings.HasPrefix(line, "[glm-controller] http server error:"), strings.HasPrefix(line, "[glm-controller] shutdown:"), strings.HasPrefix(line, "record platform release:"), strings.HasPrefix(line, "[leader-election] lease release failed"), strings.HasPrefix(line, "[leader-election] tick error"), strings.HasPrefix(line, "[retire-gateway]"):
+			logger.Error(line)
+		case strings.HasPrefix(line, "[glm-controller] ⚠"), strings.HasPrefix(line, "[glm-controller] provisioning sync interrupted"), strings.HasPrefix(line, "[glm-controller] skipping DB-backed"):
+			logger.Warn(line)
+		default:
+			logger.Info(line)
+		}
+	}
+}
+
 func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	env := opts.Env
 	if env == nil {
@@ -277,9 +306,10 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	logger := servicelogger.New("glm-controller")
 	logFn := opts.Log
 	if logFn == nil {
-		logFn = func(msg string) { fmt.Fprintln(os.Stderr, msg) }
+		logFn = controllerLog(logger)
 	}
 
 	namespace := namespaceFor(env)
@@ -401,8 +431,6 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 
 	leaderCfg := leader.ConfigFromEnv(env, namespace)
 	startedAtMs := nowFn().UnixMilli()
-	logger := servicelogger.New("glm-controller")
-
 	chartPath := strings.TrimSpace(env["GATEWAY_CHART"])
 	if chartPath == "" {
 		chartPath = defaultGatewayChart
@@ -436,6 +464,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	deployments.record = deployments.recordDeployment
 
 	rt := &Runtime{
+		metrics:   metrics,
 		store:     store,
 		ownsStore: ownsStore,
 		log:       logFn,
@@ -510,7 +539,10 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			Name:     "convergence-reconcile",
 			Interval: parsePositiveDurationMs(env, "RECONCILE_INTERVAL_MS", defaultReconcileInterval),
 			Tick: func(tCtx context.Context) error {
-				tickErr := errors.Join(deployments.tick(tCtx, pendingHelm), runConvergenceHealthTick(tCtx, store, metrics, nowFn))
+				tickErr := deployments.tick(tCtx, pendingHelm, metrics, logger)
+				if tickErr == nil {
+					tickErr = runConvergenceHealthTick(tCtx, store, metrics, informerCache)
+				}
 				metrics.RecordReconcile(tickErr == nil, nowFn().UnixMilli())
 				return tickErr
 			},
@@ -709,6 +741,11 @@ func (rt *Runtime) stopLeaderLoops() {
 	if poller != nil {
 		poller.WaitBackgroundEvictions()
 	}
+	// Stop waits for the writers. A former leader must no longer advertise
+	// the previous fleet snapshot or last successful sweep.
+	if rt.metrics != nil {
+		rt.metrics.ClearLeaderGauges()
+	}
 }
 
 // Shutdown starts one drain. A caller timing out must not close the store
@@ -832,7 +869,7 @@ func vmDiskSample(rt platformstate.FleetRegistryRecord) (adminapi.VMDiskUsageSam
 	return adminapi.VMDiskUsageSample{GatewayID: rt.GatewayID, SizeBytes: int64(size), FreeBytes: int64(free), ObservedAt: int64(observed)}, true
 }
 
-func runConvergenceHealthTick(ctx context.Context, store *platformstate.Store, metrics *adminapi.MetricsRegistry, nowFn func() time.Time) error {
+func runConvergenceHealthTick(ctx context.Context, store *platformstate.Store, metrics *adminapi.MetricsRegistry, cache *kube.FleetInformerCache) error {
 	roots, err := store.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{})
 	if err != nil {
 		return err
@@ -853,20 +890,23 @@ func runConvergenceHealthTick(ctx context.Context, store *platformstate.Store, m
 	metrics.RecordVMDiskUsage(disks)
 	var samples []adminapi.GatewayHealthSample
 	for _, root := range roots {
-		if root.DesiredStatus != "running" {
+		if root.DesiredStatus != "running" || cache == nil || !cache.HasSynced() {
 			continue
 		}
-		avail := 0
-		if rt, ok := rtByID[root.GatewayID]; ok && rt.Lifecycle == "serving" {
-			avail = 1
+		// A VM has no deployment. A missing Deployment after a successful
+		// sync means zero replicas, including when the registry says serving.
+		runtime := value(rtByID[root.GatewayID].Runtime)
+		if runtime != "cluster" && !(runtime == "" && root.GatewayClass == "shared") {
+			continue
 		}
+		_, avail, _, _ := cache.ReadDeploymentReplicas("octogee-gateway-" + root.GatewayID)
 		samples = append(samples, adminapi.GatewayHealthSample{
-			GatewayID:         root.GatewayID,
-			AvailableReplicas: avail,
+			GatewayID:           root.GatewayID,
+			AvailableReplicas:   avail,
+			InitialProvisioning: root.LiveRelease == nil,
 		})
 	}
 	metrics.RecordGatewayHealth(samples)
-	_ = nowFn
 	return nil
 }
 

@@ -58,13 +58,29 @@ spec:
             summary: "Gateway pod {{ $labels.pod }} CPU has stayed above 90% of its gateway limit for 30m"
             description: "Pod {{ $labels.pod }} in {{ $labels.namespace }} is sustaining over 90% of its gateway container CPU limit. Sustained saturation indicates a runaway child-process leak or tight loop; inspect running processes and container logs before the pod fails readiness or exhausts its spawn broker."
         - alert: GatewayDesiredRunningUnavailable
-          expr: glm_gateway_desired_running_unavailable{namespace=~"__ENVIRONMENT_NAMESPACES__"} == 1
+          expr: (glm_gateway_desired_running_unavailable{namespace=~"__ENVIRONMENT_NAMESPACES__"} == 1) unless (glm_gateway_initial_provisioning{namespace=~"__ENVIRONMENT_NAMESPACES__"} == 1)
           for: 3m
           labels:
             severity: critical
           annotations:
             summary: "Desired-running gateway {{ $labels.gateway_id }} has no available pod"
             description: "The fleet controller expects gateway {{ $labels.gateway_id }} to be running, but Kubernetes has reported zero available replicas for 3 minutes. Check the gateway card, rollout operation, and pod events."
+        - alert: GatewayInitialProvisioningStalled
+          expr: (glm_gateway_desired_running_unavailable{namespace=~"__ENVIRONMENT_NAMESPACES__"} == 1) and (glm_gateway_initial_provisioning{namespace=~"__ENVIRONMENT_NAMESPACES__"} == 1)
+          for: 15m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Gateway {{ $labels.gateway_id }} has no available pod after 15 minutes of initial provisioning"
+            description: "Check the initial gateway operation, Helm release and pod events for provisioning failures."
+        - alert: GatewayConvergenceFailed
+          expr: glm_gateway_reconcile_failed{namespace=~"__ENVIRONMENT_NAMESPACES__"} == 1
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Gateway {{ $labels.gateway_id }} has failed to converge for 15 minutes"
+            description: "Inspect the gateway convergence stage in controller logs and check the latest operation for held releases or a slow drain."
         - alert: GatewayOnDemandFallback
           expr: |
             (
@@ -148,16 +164,17 @@ spec:
             severity: critical
           annotations:
             summary: "Fleet operation {{ $labels.operation_id }} ({{ $labels.kind }}) is parked and needs an operator"
-            description: "The operation stalled (the same failure repeated as many times as the ordinary attempt cap allows, or it kept conflicting operations queued behind it for over 30 minutes) and stayed stalled for another 30 minutes, so the fleet controller parked it: the operation stays pending, stops retrying, keeps its lock and leaves every user's state as it is, and conflicting operations stay queued behind it. Its 'Fleet operation stalled' log record (schema octogee.operation-stall.v1) and its operations-journal entry name the repeated error, the attempt count, how long it has been stuck and what is queued behind it; `fleet op parked` lists the same. Fix the cause it names (for a target gateway that refuses an import, restart that gateway), then resume it with `fleet op resume <operation-id> --reason=<text> --apply`."
+            description: "Inspect the operations journal and glm_operation_stalled reason. Pending or running claims can remain locked, keeping conflicting work queued. For controller-incompatible claims, complete recovery with the compatible controller. For a resumable entry listed by `fleet op parked`, check its stall evidence and fix the cause before using `fleet op resume <operation-id> --reason=<text> --apply`."
         - alert: GlmControllerReconcileStalled
           # Only the elected controller reconciles. A standby can report zero indefinitely.
-          expr: (time() - max by (project_id, location, cluster, namespace) (glm_reconcile_last_success_timestamp_seconds{namespace=~"__ENVIRONMENT_NAMESPACES__"})) > 900
-          for: 5m
+          # Allow ten missed 30s sweeps and a further two minutes for leader handoff.
+          expr: (time() - max by (project_id, location, cluster, namespace) (glm_reconcile_last_success_timestamp_seconds{namespace=~"__ENVIRONMENT_NAMESPACES__"})) > 300
+          for: 2m
           labels:
             severity: critical
           annotations:
-            summary: "The fleet controller has not completed a successful reconcile in >15m"
-            description: "glm-controller reconcile success is stale. Gateway desired state may not be reaching Kubernetes; check glm-controller logs and /metrics."
+            summary: "The fleet controller has not completed a fleet sweep for over 5 minutes"
+            description: "The controller normally sweeps the fleet every 30 seconds. Check leader election, database connectivity, Kubernetes observations and fleet routing in controller logs and /metrics."
     - name: octogee.provisioning
       rules:
         - alert: ProvisioningWorkParked

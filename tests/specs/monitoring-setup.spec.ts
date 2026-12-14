@@ -79,8 +79,24 @@ describe("monitoring setup", () => {
     };
     const stalled = spec.groups.flatMap(group => group.rules).find(rule => rule.alert === "GlmControllerReconcileStalled");
     expect(stalled).toMatchObject({
-      expr: '(time() - max by (project_id, location, cluster, namespace) (glm_reconcile_last_success_timestamp_seconds{namespace=~"octogee"})) > 900',
-      for: "5m",
+      expr: '(time() - max by (project_id, location, cluster, namespace) (glm_reconcile_last_success_timestamp_seconds{namespace=~"octogee"})) > 300',
+      for: "2m",
+    });
+    const rules = spec.groups.flatMap(group => group.rules);
+    const unavailable = '(glm_gateway_desired_running_unavailable{namespace=~"octogee"} == 1)';
+    const initial = '(glm_gateway_initial_provisioning{namespace=~"octogee"} == 1)';
+    expect(rules.find(rule => rule.alert === "GatewayDesiredRunningUnavailable")).toMatchObject({
+      expr: unavailable + " unless " + initial,
+      for: "3m",
+    });
+    expect(rules.find(rule => rule.alert === "GatewayInitialProvisioningStalled")).toMatchObject({
+      expr: unavailable + " and " + initial,
+      for: "15m",
+    });
+    expect(rules.find(rule => rule.alert === "GatewayConvergenceFailed")).toMatchObject({
+      expr: 'glm_gateway_reconcile_failed{namespace=~"octogee"} == 1',
+      for: "15m",
+      labels: { severity: "warning" },
     });
   });
 
