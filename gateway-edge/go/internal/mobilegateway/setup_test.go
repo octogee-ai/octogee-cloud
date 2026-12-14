@@ -31,6 +31,7 @@ type fakeBroker struct {
 	binding Binding
 	calls   []string
 	fields  []map[string]any
+	failure string
 }
 
 func (b *fakeBroker) Call(_ context.Context, op, id string, fields map[string]any) (*Binding, error) {
@@ -38,6 +39,9 @@ func (b *fakeBroker) Call(_ context.Context, op, id string, fields map[string]an
 	defer b.mu.Unlock()
 	b.calls = append(b.calls, op)
 	b.fields = append(b.fields, fields)
+	if b.failure != "" {
+		return nil, errors.New(b.failure)
+	}
 	if id != b.binding.ID {
 		return nil, errors.New("mobile-broker-404")
 	}
@@ -155,6 +159,7 @@ func TestSetupRefusals(t *testing.T) {
 		"code for another url":          {uid: "owner", path: setupPath, mutate: func(f *setupFixture) { f.payload["url"] = "wss://elsewhere.test/" }, status: 500},
 		"short bootstrap token":         {uid: "owner", path: setupPath, mutate: func(f *setupFixture) { f.payload["bootstrapToken"] = "short" }, status: 500},
 		"qr that is not a png":          {uid: "owner", path: setupPath, mutate: func(f *setupFixture) { f.reply["qrDataUrl"] = "https://elsewhere.test/qr" }, status: 500},
+		"broker unavailable":            {uid: "owner", path: setupPath, mutate: func(f *setupFixture) { f.broker.failure = "dial tcp 10.0.0.7:3001: connection refused" }, status: 500},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newSetupFixture()
@@ -164,6 +169,9 @@ func TestSetupRefusals(t *testing.T) {
 			rec := f.serve(tc.uid, tc.path)
 			if rec.Code != tc.status {
 				t.Fatalf("status %d, want %d: %s", rec.Code, tc.status, rec.Body)
+			}
+			if tc.status == 500 && strings.TrimSpace(rec.Body.String()) != `{"error":"mobile-setup-failed"}` {
+				t.Fatalf("body %s", rec.Body)
 			}
 			if tc.error != "" && !strings.Contains(rec.Body.String(), `"error":"`+tc.error+`"`) {
 				t.Fatalf("body %s, want error %s", rec.Body, tc.error)

@@ -133,10 +133,12 @@ func NewSetupHandler(opts Options) http.Handler {
 		}
 		setup, status, err := issueSetup(r.Context(), opts, uid, id)
 		if err != nil {
+			message := err.Error()
 			if status >= 500 {
-				opts.Log("Mobile setup failed", map[string]any{"enrollmentId": id, "error": err.Error()})
+				opts.Log("Mobile setup failed", map[string]any{"enrollmentId": id, "error": message})
+				message = "mobile-setup-failed"
 			}
-			writeJSON(w, status, map[string]string{"error": err.Error()})
+			writeJSON(w, status, map[string]string{"error": message})
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
