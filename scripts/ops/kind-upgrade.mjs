@@ -38,7 +38,7 @@ const STATE_FILE = "kind-upgrade.json";
 const FULL_SHA = /^[a-f0-9]{40}$/;
 const RETURN_TIMEOUT_MS = 900_000;
 
-const USAGE = `Usage: kind-upgrade.mjs seed|verify --state=DIR --previous=SHA --candidate=SHA [--fleet=PATH]
+const USAGE = `Usage: kind-upgrade.mjs seed|verify --state=DIR --previous=SHA --candidate=SHA [--fleet=PATH] [--park-returned]
   [--model=platform-<provider>/<model>] [--reply-timeout=SECONDS]`;
 
 export function parseUpgradeArgs(argv) {
@@ -49,6 +49,7 @@ export function parseUpgradeArgs(argv) {
   for (const arg of rest) {
     const [flag, value] = arg.split(/=(.*)/s, 2);
     if (flag === "--previous" || flag === "--candidate") builds[flag.slice(2)] = value;
+    else if (arg === "--park-returned" && phase === "verify") builds.parkReturned = true;
     else forwarded.push(arg);
   }
   for (const name of ["previous", "candidate"]) {
@@ -88,6 +89,13 @@ function logGatewayBuild(deps, gatewayId) {
 const ownerLedger = user => ({ sql: LEDGER_SQL, variables: { owner: user.id }, caller: user.name ?? "the user" });
 const gatewayLedger = gatewayId => ({ sql: GATEWAY_LEDGER_SQL, variables: { gateway: gatewayId }, caller: `isolated gateway ${gatewayId}` });
 
+async function parkWithHome(deps, gatewayId) {
+  deps.fleet(["gateway", "park", gatewayId, "--apply"]);
+  await waitFor(() => deps.gatewayPodCount(gatewayId) === 0,
+    { timeoutMs: 300_000, intervalMs: 5_000, label: `${gatewayId}'s pod to stop after park` }, deps.clock);
+  requireBoundHome(deps, gatewayId);
+}
+
 export async function seed(deps, options) {
   const shared = { ...options, user: SHARED_USER };
   const isolated = { ...options, user: ISOLATED_USER };
@@ -123,10 +131,7 @@ export async function seed(deps, options) {
     const marker = `${gatewayId}-${deps.clock.now()}`;
     deps.writeGatewayFile(gatewayId, HOME_MARKER, marker);
     const bootBeforePark = deps.readGatewayFile(gatewayId, IDENTITY_BOOT);
-    deps.fleet(["gateway", "park", gatewayId, "--apply"]);
-    await waitFor(() => deps.gatewayPodCount(gatewayId) === 0,
-      { timeoutMs: 300_000, intervalMs: 5_000, label: `${gatewayId}'s pod to stop after park` }, deps.clock);
-    requireBoundHome(deps, gatewayId);
+    await parkWithHome(deps, gatewayId);
     return { gatewayId, marker, bootBeforePark };
   }));
 
@@ -177,6 +182,12 @@ export async function verify(deps, options) {
     requireReturnedAgentStores(deps, user.id, options.gateway, [`octogee-${ISOLATED_USER}-coach`]);
     await coachRoundTrip(deps, isolated, ownerLedger(user));
   });
+
+  if (options.parkReturned) {
+    // Free the former guest's CPU reservation on the single-node Kind runner
+    // only after both users have replied on Shared. Preserve the old home.
+    await step(deps, options, "park the vacated guest", () => parkWithHome(deps, gatewayId));
+  }
 
   deps.log(`${SHARED_USER} and ${ISOLATED_USER}, seeded on ${short(options.previous)}, kept working after the platform rolled to ${short(options.candidate)}`);
 }

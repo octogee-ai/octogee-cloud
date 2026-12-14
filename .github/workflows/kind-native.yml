@@ -119,7 +119,7 @@ jobs:
         env:
           PREVIOUS_SHA: ${{ steps.previous.outputs.sha }}
         run: |
-          node scripts/ops/kind-upgrade.mjs verify --state="$RUNNER_TEMP/kind-state/octogee" --fleet="$RUNNER_TEMP/bin/octogee-fleet" \
+          node scripts/ops/kind-upgrade.mjs verify --park-returned --state="$RUNNER_TEMP/kind-state/octogee" --fleet="$RUNNER_TEMP/bin/octogee-fleet" \
             --model="$KIND_AGENT_MODEL" --previous="$PREVIOUS_SHA" --candidate="$GITHUB_SHA"
       - name: Verify executable identity at every new gateway mount
         env:
