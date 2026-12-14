@@ -727,7 +727,10 @@ A rebuild with `KIND_NATIVE_PROVISIONER=false` selects the bundled listener.
 
 The two amd64 jobs compile the supervisor target from the same revision
 and replace that executable in the disposable registry's shared and Builder
-images. The installer records their new digests locally. The isolated job
+images. The installer records their new digests locally. This overlay checks the
+exact executable at every mount, including after resume. It rebuilds the
+same selection as the published image. The regular Kind smoke tests the
+unmodified published image. The isolated job
 exercises the full project lifecycle with a teammate. The upgrade job first
 verifies users retained on the previous gateway images, then creates
 `shared-native` and moves a separate user through new gateways on the upgraded

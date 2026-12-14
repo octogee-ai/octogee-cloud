@@ -3,7 +3,13 @@
 # The transfer cases use only disposable directories and loopback sockets.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-suite() { (cd go && go test -race -timeout 60s ./...); }
+suite() (
+  cd go
+  # Exercise the shipped implementation with the peer fixture. Also verify
+  # that an explicit fallback build leaves provisioner dispatch to the bundle.
+  go test -race -tags kind_native_provisioner -timeout 60s ./...
+  go test -race -run '^TestResolveDispatch$' -timeout 60s .
+)
 case "${1:-}" in
   --suite)
     # Local package checks must also work on developers' Macs.
@@ -28,5 +34,5 @@ if [[ "${1:-}" == --suite ]]; then
   suite
 else
   cd go
-  go test -race -count=1 -run 'Test(NativeRsync|Rsync)' -timeout 60s -v ./internal/provisioner
+  go test -race -tags kind_native_provisioner -count=1 -run 'Test(NativeRsync|Rsync)' -timeout 60s -v ./internal/provisioner
 fi
