@@ -161,30 +161,52 @@ func TestMobileSocketBridgesTheDesktopObserverItWasGranted(t *testing.T) {
 	}
 }
 
-func TestMobileSocketsOfOneEnrollmentShareTheirPeriodicCheck(t *testing.T) {
-	f := newPairingFixtureFresh(t, time.Second)
-	f.operator()
-	time.Sleep(50 * time.Millisecond)
-	count := func() (int, int) {
-		f.broker.mu.Lock()
-		authorizes := 0
-		for _, op := range f.broker.ops {
-			if op == "authorize" {
-				authorizes++
-			}
+func (f *pairingFixture) checks() (int, int) {
+	f.broker.mu.Lock()
+	authorizes := 0
+	for _, op := range f.broker.ops {
+		if op == "authorize" {
+			authorizes++
 		}
-		f.broker.mu.Unlock()
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		return authorizes, f.pairLists
 	}
-	authorizes, lists := count()
-	time.Sleep(300 * time.Millisecond)
-	moreAuthorizes, moreLists := count()
-	if moreAuthorizes-authorizes > 1 || moreLists-lists > 1 {
-		t.Fatalf("two sockets made %d authorize calls and %d device lists in 300ms of 20ms checks", moreAuthorizes-authorizes, moreLists-lists)
+	f.broker.mu.Unlock()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return authorizes, f.pairLists
+}
+
+func TestMobileSocketsOfOneEnrollmentShareOnePeriodicCheck(t *testing.T) {
+	f := newPairingFixtureChecking(t, 50*time.Millisecond)
+	f.operator()
+	time.Sleep(60 * time.Millisecond)
+	authorizes, lists := f.checks()
+	time.Sleep(500 * time.Millisecond)
+	moreAuthorizes, moreLists := f.checks()
+	if moreAuthorizes-authorizes > 11 || moreLists-lists > 11 {
+		t.Fatalf("two sockets made %d authorize calls and %d device lists over ten checks", moreAuthorizes-authorizes, moreLists-lists)
 	}
 	if state := f.state(); state != "active" {
 		t.Fatalf("enrollment %s", state)
+	}
+}
+
+func TestMobileEnrollmentCheckContinuesAfterItsFirstSocketCloses(t *testing.T) {
+	f := newPairingFixtureChecking(t, 50*time.Millisecond)
+	node, _ := f.connect(phoneConnect(f.key, "node", nativeNonce, "bootstrapToken", "bootstrap"))
+	operator, hello := f.connect(phoneConnect(f.key, "operator", nativeNonce, "deviceToken", "operator-token"))
+	if hello["ok"] != true {
+		t.Fatalf("operator hello %v", hello)
+	}
+	_ = node.Close()
+	time.Sleep(60 * time.Millisecond)
+	f.broker.mu.Lock()
+	f.broker.binding.State = "revoked"
+	f.broker.mu.Unlock()
+	start := time.Now()
+	if reason := closedWith(t, operator); reason != "capability-revoked" {
+		t.Fatalf("close %q", reason)
+	}
+	if waited := time.Since(start); waited > 150*time.Millisecond {
+		t.Fatalf("remaining socket closed %v after revocation, interval 50ms", waited)
 	}
 }

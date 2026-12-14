@@ -10,21 +10,22 @@ import (
 )
 
 type transport struct {
-	mu        sync.Mutex
-	broker    Broker
-	rpc       RPC
-	now       func() time.Time
-	binding   *Binding
-	proof     *ConnectProof
-	handoff   bool
-	connected bool
-	basePath  string
-	publicURL string
-	closeConn func(reason string)
-	timer     *time.Timer
-	enroll    *Enrollments
-	aliases   map[string]string
-	mutations map[string]*mutation
+	mu          sync.Mutex
+	broker      Broker
+	rpc         RPC
+	now         func() time.Time
+	binding     *Binding
+	proof       *ConnectProof
+	handoff     bool
+	connected   bool
+	onConnected func(role string)
+	basePath    string
+	publicURL   string
+	closeConn   func(reason string)
+	timer       *time.Timer
+	enroll      *Enrollments
+	aliases     map[string]string
+	mutations   map[string]*mutation
 }
 
 type mutation struct {
@@ -178,6 +179,9 @@ func (t *transport) hello(ctx context.Context, frame, payload map[string]any, pr
 	}
 	t.mu.Lock()
 	t.binding, t.connected = binding, true
+	if t.onConnected != nil {
+		t.onConnected(proof.Role)
+	}
 	t.mu.Unlock()
 	t.timer.Stop()
 	projected := make(map[string]any, len(payload)+2)
@@ -194,19 +198,11 @@ func (t *transport) hello(ctx context.Context, frame, payload map[string]any, pr
 	return out, nil
 }
 
-func (t *transport) Authorize(ctx context.Context) error {
+func (t *transport) Authorize(context.Context) error {
 	t.mu.Lock()
-	id, proof, connected := t.binding.ID, t.proof, t.connected
-	t.mu.Unlock()
-	binding, paired, err := t.enroll.current(ctx, t.broker, t.rpc, id)
-	if err != nil {
-		return err
-	}
-	t.mu.Lock()
-	t.binding = binding
-	t.mu.Unlock()
-	if proof != nil && connected {
-		return checkNativeFrom(ctx, t.broker, t.rpc, t.enroll, binding, paired, proof.Role)
+	defer t.mu.Unlock()
+	if binding := t.enroll.latestBinding(t.binding.ID); binding != nil {
+		t.binding = binding
 	}
 	return nil
 }

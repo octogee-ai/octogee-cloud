@@ -1,7 +1,6 @@
 package mobilegateway
 
 import (
-	"context"
 	"net"
 	"net/http"
 	"strings"
@@ -119,22 +118,23 @@ func AttachSocket(router *ws.UpgradeRouter, opts SocketOptions) {
 			b := grant.binding
 			sess := openclawcontrol.Session{SessionID: b.ID, UID: b.UID, GatewayID: b.GatewayID, RevisionID: b.GatewayID, WorkspaceSlug: b.WorkspaceSlug}
 			if strings.HasPrefix(path, "/desktop/observe?") {
-				defer opts.Enrollments.register(b.ID, conn)()
-				opts.Surface.BridgeMobileDesktop(conn, sess, path, func(ctx context.Context) bool {
-					current, paired, err := opts.Enrollments.current(ctx, opts.Broker, opts.RPC, b.ID)
-					return err == nil && checkNativeFrom(ctx, opts.Broker, opts.RPC, opts.Enrollments, current, paired, "operator") == nil
-				})
+				setRole, release := opts.Enrollments.register(b.ID, conn, opts.Broker, opts.RPC)
+				defer release()
+				setRole("operator")
+				opts.Surface.BridgeMobileDesktop(conn, sess, path, nil)
 				return
 			}
 			if path != "/" || err != nil {
 				_ = conn.WriteClose(ws.ClosePolicyViolation, "invalid-mobile-path")
 				return
 			}
-			defer opts.Enrollments.register(b.ID, conn)()
+			setRole, release := opts.Enrollments.register(b.ID, conn, opts.Broker, opts.RPC)
+			defer release()
 			t := newTransport(b, opts.Broker, opts.RPC, opts.Enrollments, opts.Now, origin, "/g/"+opts.GatewayID+"/openclaw/mobile/"+b.ID, func(reason string) {
 				_ = conn.WriteClose(ws.ClosePolicyViolation, reason)
 				conn.Terminate()
 			})
+			t.onConnected = setRole
 			defer t.stop()
 			opts.Surface.BridgeMobileSocket(conn, r, sess, t)
 		},

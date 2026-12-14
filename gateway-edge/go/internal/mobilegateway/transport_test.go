@@ -80,12 +80,12 @@ type pairingFixture struct {
 }
 
 func newPairingFixture(t *testing.T) *pairingFixture {
-	return newPairingFixtureFresh(t, 0)
+	return newPairingFixtureChecking(t, 20*time.Millisecond)
 }
 
-func newPairingFixtureFresh(t *testing.T, fresh time.Duration) *pairingFixture {
+func newPairingFixtureChecking(t *testing.T, every time.Duration) *pairingFixture {
 	enrollments := NewEnrollments()
-	enrollments.freshFor = fresh
+	enrollments.checkEvery = every
 	f := &pairingFixture{
 		t:   t,
 		key: newPhoneKey(t),
