@@ -151,12 +151,12 @@ spec:
             description: "The operation stalled (the same failure repeated as many times as the ordinary attempt cap allows, or it kept conflicting operations queued behind it for over 30 minutes) and stayed stalled for another 30 minutes, so the fleet controller parked it: the operation stays pending, stops retrying, keeps its lock and leaves every user's state as it is, and conflicting operations stay queued behind it. Its 'Fleet operation stalled' log record (schema octogee.operation-stall.v1) and its operations-journal entry name the repeated error, the attempt count, how long it has been stuck and what is queued behind it; `fleet op parked` lists the same. Fix the cause it names (for a target gateway that refuses an import, restart that gateway), then resume it with `fleet op resume <operation-id> --reason=<text> --apply`."
         - alert: GlmControllerReconcileStalled
           # Only the elected controller reconciles. A standby can report zero indefinitely.
-          expr: (time() - max by (project_id, location, cluster, namespace) (glm_reconcile_last_success_timestamp_seconds{namespace=~"__ENVIRONMENT_NAMESPACES__"})) > 600
+          expr: (time() - max by (project_id, location, cluster, namespace) (glm_reconcile_last_success_timestamp_seconds{namespace=~"__ENVIRONMENT_NAMESPACES__"})) > 900
           for: 5m
           labels:
             severity: critical
           annotations:
-            summary: "The fleet controller has not completed a successful reconcile in >10m"
+            summary: "The fleet controller has not completed a successful reconcile in >15m"
             description: "glm-controller reconcile success is stale. Gateway desired state may not be reaching Kubernetes; check glm-controller logs and /metrics."
     - name: octogee.provisioning
       rules:

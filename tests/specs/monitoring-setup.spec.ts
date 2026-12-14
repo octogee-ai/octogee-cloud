@@ -79,7 +79,7 @@ describe("monitoring setup", () => {
     };
     const stalled = spec.groups.flatMap(group => group.rules).find(rule => rule.alert === "GlmControllerReconcileStalled");
     expect(stalled).toMatchObject({
-      expr: '(time() - max by (project_id, location, cluster, namespace) (glm_reconcile_last_success_timestamp_seconds{namespace=~"octogee"})) > 600',
+      expr: '(time() - max by (project_id, location, cluster, namespace) (glm_reconcile_last_success_timestamp_seconds{namespace=~"octogee"})) > 900',
       for: "5m",
     });
   });
