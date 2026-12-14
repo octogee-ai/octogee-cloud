@@ -10,7 +10,7 @@ import (
 
 func (c *SurgeRuntimeClient) NativeDrain(ctx context.Context, src MoveEndpoint, scheduler string) error {
 	ack, err := c.move(ctx, src, "quiesce", map[string]any{"schedulerHandoff": true, "schedulerMigrationId": scheduler, "retainNonportable": true})
-	if err == nil && !ack.Drained {
+	if err == nil && (ack.Drained == nil || !*ack.Drained || ack.RunningCount == nil || *ack.RunningCount != 0) {
 		return errors.New("native scheduler not quiesced")
 	}
 	return err
