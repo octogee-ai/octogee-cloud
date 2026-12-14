@@ -410,7 +410,7 @@ func NewInternalOwnerAutomationsHandler(deps OwnerAutomationDeps) http.Handler {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "Not found"})
 			return
 		}
-		if !limiter.Allow("internal-owner-automations") {
+		if !limiter.Allow(auth.ClientIP(r, 0)) {
 			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "Too many requests, please try again later."})
 			return
 		}

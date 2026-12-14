@@ -1369,8 +1369,9 @@ func NewInternalVMHandler(deps InternalVMRouterDeps) http.Handler {
 			http.NotFound(w, r)
 		}
 	})
+	var authed http.Handler = h
 	if deps.InternalAuth != nil {
-		return deps.InternalAuth(h)
+		authed = deps.InternalAuth(h)
 	}
-	return h
+	return auth.NewRateLimiter(600, time.Minute).Middleware(func(r *http.Request) string { return auth.ClientIP(r, 0) }, authed)
 }
