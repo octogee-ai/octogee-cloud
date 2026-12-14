@@ -795,7 +795,7 @@ func BuildProjectAgentEntries(
 		}
 		workspace := filepath.Join(customerDir, "projects", p.ProjectID)
 		if p.GithubBacked {
-			workspace = filepath.Join(customerDir, ".octogee", "project-agents", p.ProjectID)
+			workspace = filepath.Join(customerDir, ".system", "project-coaches", p.ProjectID)
 		}
 		entry := map[string]any{
 			"id":        agentID,

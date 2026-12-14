@@ -1554,13 +1554,17 @@ func (l *LifecycleService) applyUserMountConfigPatch(ctx context.Context, snap *
 }
 
 func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, snap *BrokerUserSnapshot, heldCurrent func() error) (result error) {
-	stage := "roster"
+	stage := "projects"
 	defer func() { l.mountFailure(stage, result) }()
 	if heldCurrent != nil {
 		if err := heldCurrent(); err != nil {
 			return err
 		}
 	}
+	if err := l.restoreMountedProjectAgents(ctx, snap, heldCurrent); err != nil {
+		return err
+	}
+	stage = "roster"
 	agentID := "octogee-" + snap.Slug + "-coach"
 	accountID := snap.Slug + "-coach"
 	_ = os.MkdirAll(filepath.Join(l.AgentsDir, agentID, "agent"), 0o755)

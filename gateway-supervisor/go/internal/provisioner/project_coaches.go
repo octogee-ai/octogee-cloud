@@ -63,6 +63,30 @@ func (d *sharedDelivery) prepareProjectWorkspaces(ctx context.Context, p *source
 	return d.current(ctx)
 }
 
+func (l *LifecycleService) restoreMountedProjectAgents(ctx context.Context, snap *BrokerUserSnapshot, heldCurrent func() error) error {
+	var projects []string
+	for _, pa := range snap.ProjectAgents {
+		if !pa.GithubBacked || !pa.Enabled || pa.Token == nil || *pa.Token == "" || pa.Status != nil && *pa.Status == "error" {
+			continue
+		}
+		projects = append(projects, pa.ProjectID)
+	}
+	if len(projects) == 0 {
+		return nil
+	}
+	if l.CustomersDir != filepath.Join(l.OpenClawDir, "customers") {
+		return errRefuseStage
+	}
+	return l.restoreProjectCoaches(ctx, snap.Slug, projects, func(ctx context.Context) error {
+		if heldCurrent != nil {
+			if err := heldCurrent(); err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
+	})
+}
+
 func (l *LifecycleService) restoreProjectCoaches(ctx context.Context, slug string, projects []string, current func(context.Context) error) error {
 	if err := current(ctx); err != nil {
 		return err
