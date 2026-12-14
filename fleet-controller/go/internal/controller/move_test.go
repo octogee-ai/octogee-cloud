@@ -25,7 +25,7 @@ import (
 	"time"
 )
 
-func testSharedMoves(t *testing.T, db *platformstate.Store) {
+func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 	ctx := context.Background()
 	check := func(err error) {
 		t.Helper()
@@ -35,12 +35,16 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 	}
 	priv := testFleetKey(t)
 	var err error
-	for i, which := range []string{"wrong-job", "preflight", "failed-flush", "interrupted", "reclaim", "preempted", "restore", "ok", "builder", "stale-builder", "flush-builder", "partial", "missing"} {
+	for i, which := range []string{"wrong-job", "preflight", "failed-flush", "interrupted", "reclaim", "preempted", "restore", "ok", "builder", "stale-builder", "flush-builder", "partial", "missing", "legacy-builder"} {
+		if legacyOnly != (which == "legacy-builder") {
+			continue
+		}
 		slug := "move-" + which
 		uid := "user-" + slug
 		from, to := "shared-a", "shared-b"
 		epoch := i
 		builder := strings.HasSuffix(which, "builder")
+		legacy := which == "legacy-builder"
 		operator := which == "flush-builder"
 		lease := "lease"
 		if operator {
@@ -87,6 +91,14 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			operatorPod = testOperatorPrelaunch(t, db, to, priv)
 		} else if builder {
 			id = "builder-activate-" + to + "-g1"
+			if legacy {
+				type rec = map[string]any
+				receipt := rec{"uid": uid, "slug": slug, "sourceGatewayId": to, "sharedGatewayId": from, "returnOperationId": "builder-return-" + to + "-g3", "migrationId": "original-retirement", "homeDiskId": "102", "homeDiskSource": "fixture-source", "instanceId": "99891", "instanceName": "legacy-vm", "zone": "test-a", "cutoverCommittedAt": 9, "completedAt": 10}
+				check(db.Users.Patch(ctx, uid, rec{"home": rec{"homeDisk": rec{"id": "102", "source": "fixture-source"}}}, nil))
+				check(db.Users.SetFence(ctx, uid, "pendingNativeSchedulerRetirement", receipt, "absent"))
+				check(db.Journal.CreateOperation(ctx, rec{"id": receipt["returnOperationId"], "kind": "migrate-user", "status": "succeeded", "createdAt": 1, "createdBy": "fixture", "steps": []any{}, "completedAt": 11, "cutoverCommittedAt": 9, "inputUid": uid, "input": rec{"uid": uid, "fromGatewayId": to, "toGatewayId": from}, "schedulerHandoff": rec{"uid": uid, "slug": slug, "migrationId": receipt["migrationId"], "fromGatewayId": to, "toGatewayId": from}}))
+				check(db.FleetRegistry.Create(ctx, rec{"gatewayId": to, "runtime": "gce-vm", "createdAt": 1, "release": 1, "lastError": rec{}, "lifecycle": "serving", "helm": rec{}, "heartbeat": rec{}, "vm": rec{"instanceId": "99891", "instanceName": "legacy-vm", "status": "RUNNING", "zone": "test-a", "internalIp": "10.0.0.2"}, "vmInstance": rec{"ownerUid": uid, "builderSlug": slug, "replicas": 1}}))
+			}
 			check(db.Users.SetActivationLease(ctx, uid, map[string]any{"leaseId": "lease", "generation": 1, "sourceGatewayId": from, "sourceAssignmentEpoch": epoch, "targetGatewayId": to, "status": "provisioning"}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
 			check(db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "fleet-controller", "placementAutomationYieldedAt": nil}, ""))
 			reconcile()
@@ -108,7 +120,9 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			testQueuedHandoff(t, db, load())
 		}
 		targetUID := "dst"
-		if which == "builder" {
+		if legacy {
+			targetUID = compute.GatewayVMPodName(to, "99891")
+		} else if which == "builder" {
 			targetUID = compute.GatewayVMPodName(to, "98765")
 		}
 		sends := map[string]int{}
@@ -121,7 +135,8 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 		client := &surge.SurgeRuntimeClient{PrivateKey: priv, Transport: registryTransport(func(req *http.Request) (*http.Response, error) {
 			var body map[string]any
 			check(json.NewDecoder(req.Body).Decode(&body))
-			if body["migrationId"] != "mig-"+id && !strings.HasPrefix(textField(body, "migrationId"), "mig-"+id+":scheduler:") || body["slug"] != slug {
+			retirement := legacy && req.URL.Path == "/scheduler/"+to && body["phase"] == "retire" && body["migrationId"] == "original-retirement"
+			if !retirement && body["migrationId"] != "mig-"+id && !strings.HasPrefix(textField(body, "migrationId"), "mig-"+id+":scheduler:") || body["slug"] != slug {
 				t.Fatal("wrong request scope")
 			}
 			action := strings.Split(req.URL.Path, "/")[1]
@@ -230,6 +245,12 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 						t.Fatal("dropped nonportable scope")
 					}
 				case "retire", "activate":
+					if legacy && sends["retire"] == 0 {
+						rsp["operationId"] = "another-scheduler"
+					}
+					if legacy && (!retirement || sends["restore"] != 0) {
+						t.Fatal("retirement before restore requires the prior scheduler identity")
+					}
 					if load().CutoverCommittedAt == nil {
 						t.Fatal("scheduler released before commit")
 					}
@@ -359,7 +380,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			return rec.Result(), nil
 		})}
 		var sawAck, sawCutover bool
-		sm := migration.SharedMove{
+		sm := migration.SharedMove{VM: &priorSchedulerVM{testVM: testVM{state: compute.VmDescription{ID: "99891", Name: "legacy-vm", Zone: "test-a", InternalIP: "10.0.0.2", Status: "RUNNING", Metadata: map[string]string{"gateway-id": to, "octogee-owner-uid": uid}}}},
 			Worker: migration.TransferWorker{DB: db, Recover: func(_ context.Context, task platformstate.MigrationTransferTask, _ surge.SurgePod) error {
 				if which != "reclaim" && which != "preempted" || task.Status != "failed" || task.Attempt != 1 {
 					return errors.New("unverified attempt")
@@ -467,6 +488,15 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			first = selected[0]
 		}
 		err = sm.Run(ctx, first)
+		if legacy {
+			held := load()
+			owner, e := db.Users.Get(ctx, uid)
+			check(e)
+			if err == nil || held.CutoverCommittedAt == nil || held.Status != "running" || sends["resume"] != 1 || sends["restore"] != 0 || sends["retire"] != 1 || owner.Fences.PendingNativeSchedulerRetirement["migrationId"] != "original-retirement" || !loops.OperationNeedsDurableRestartResume(held) {
+				t.Fatal("lost custody after invalid acknowledgement", err, sends)
+			}
+			err = sm.Run(ctx, held)
+		}
 		if operator {
 			if err == nil || sends["resume-source"] != 1 || load().NextAttemptAt != nil {
 				t.Fatal("missing scoped source resume", err, sends)
@@ -624,6 +654,13 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 		if which == "preflight" {
 			testRestoredHandoff(t, db, op, epoch)
 		}
+		if legacy {
+			after, err := db.Users.Get(ctx, uid)
+			check(err)
+			if after.Fences.PendingNativeSchedulerRetirement != nil || sends["retire"] != 2 || op.Output["retiredSchedulerMigrationId"] != "original-retirement" {
+				t.Fatal("scheduler not settled")
+			}
+		}
 		if builder && !operator {
 			reconcile()
 		}
@@ -651,7 +688,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			rows, err := db.AgentStores.List(ctx, uid)
 			check(err)
 			want := 1
-			if !operator {
+			if which == "builder" {
 				want = 2
 			}
 			if len(rows) != want {
@@ -1125,4 +1162,13 @@ func testPreviousBuilderReceipt(t *testing.T, db *platformstate.Store, returning
 	if err := db.MigrationTasks.Claim(ctx, saved, updated.Revision, false); err != nil {
 		t.Fatal(err)
 	}
+}
+
+type priorSchedulerVM struct{ testVM }
+
+func (*priorSchedulerVM) VerifiedGuestDisks(context.Context, compute.VmDescription, string, string) (compute.GuestDisks, error) {
+	return compute.GuestDisks{Home: map[string]any{"id": "102", "source": "fixture-source"}}, nil
+}
+func (*priorSchedulerVM) VerifyBootReplacement(context.Context, compute.BootReplacementWindow) (bool, error) {
+	return false, errors.New("unexpected boot replacement")
 }

@@ -12,6 +12,7 @@ import (
 )
 
 type MoveState struct {
+	retirement *retirementPlan
 	// Set only for the final check following an acknowledged cluster source
 	// unmount. Never persisted or inferred from an in-progress cleanup step.
 	UnmountedSourcePodUID string
@@ -159,7 +160,11 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 		user.Fences.Migration = nil
 		a.State = "serving"
 	}
-	if !validMoveOwner(req, state.Source, state.Target, *user, *op) {
+	state.retirement, err = checkedRetirement(ctx, tx, *user, *op, req)
+	if err != nil {
+		return state, err
+	}
+	if !validMoveOwner(req, state.Source, state.Target, *user, *op, state.retirement) {
 		return state, errScope
 	}
 	projects, err := tx.Workspaces.ListProjects(ctx, req.Slug)
@@ -330,7 +335,7 @@ func moveGateway(r platformstate.GatewayRoot, in HandoffRequest) bool {
 	}
 	return false
 }
-func validMoveOwner(in HandoffRequest, source, target platformstate.GatewayRoot, u platformstate.PlatformUserRecord, op platformstate.OperationRecord) bool {
+func validMoveOwner(in HandoffRequest, source, target platformstate.GatewayRoot, u platformstate.PlatformUserRecord, op platformstate.OperationRecord, proof *retirementPlan) bool {
 	l := u.ActivationLease
 	manual := op.Origin != nil && *op.Origin == "operator" && op.Input["source"] == nil && u.OpenClaw.ManagedBy == "operator" && sharedLeaseAvailable(l) && u.Admitted && u.Fences.PendingNativeSchedulerRetirement == nil
 	if in.ReturnInstance != "" && in.ReturnLease == "" {
@@ -350,7 +355,7 @@ func validMoveOwner(in HandoffRequest, source, target platformstate.GatewayRoot,
 		return target.GatewayClass == "shared" && sharedLeaseAvailable(l)
 	}
 	a := target.Allocation
-	if target.GatewayClass != "isolated" || a == nil || a.LeaseID != in.BuilderLease || !u.Admitted || u.Fences.PendingNativeSchedulerRetirement != nil {
+	if target.GatewayClass != "isolated" || a == nil || a.LeaseID != in.BuilderLease || !u.Admitted || u.Fences.PendingNativeSchedulerRetirement != nil && (proof == nil || op.Input["source"] != "builder-activation-lease") {
 		return false
 	}
 	if manual {
