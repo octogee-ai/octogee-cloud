@@ -1,8 +1,10 @@
 package chatproxy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -17,6 +19,8 @@ const (
 	activityRPCPrefix  = "octogee-activity-"
 	activityRPCTimeout = 10 * time.Second
 )
+
+var activityRPCPrefixBytes = []byte(activityRPCPrefix)
 
 type activityRPC struct {
 	upstream *ws.Conn
@@ -59,7 +63,7 @@ func (r *activityRPC) call(ctx context.Context, method string, params map[string
 }
 
 func (r *activityRPC) deliver(data []byte) bool {
-	if !strings.Contains(string(data), activityRPCPrefix) {
+	if !bytes.Contains(data, activityRPCPrefixBytes) {
 		return false
 	}
 	var res struct {
@@ -76,14 +80,19 @@ func (r *activityRPC) deliver(data []byte) bool {
 	r.mu.Lock()
 	done := r.pending[res.ID]
 	r.mu.Unlock()
-	if done != nil {
-		if res.OK {
-			done <- nil
-		} else if res.Error != nil && res.Error.Code != "" {
-			done <- fmt.Errorf("refused: %s", res.Error.Code)
-		} else {
-			done <- fmt.Errorf("refused")
+	if done == nil {
+		return true
+	}
+	var result error
+	if !res.OK {
+		result = errors.New("refused")
+		if res.Error != nil && res.Error.Code != "" {
+			result = fmt.Errorf("refused: %s", res.Error.Code)
 		}
+	}
+	select {
+	case done <- result:
+	default:
 	}
 	return true
 }

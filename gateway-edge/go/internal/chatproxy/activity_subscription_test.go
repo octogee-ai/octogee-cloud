@@ -38,6 +38,7 @@ type activityUpstream struct {
 	methods []string
 	params  []map[string]any
 	refuse  bool
+	stream  string
 }
 
 func (u *activityUpstream) serve(t *testing.T, ln *ws.PipeListener) func() {
@@ -47,6 +48,23 @@ func (u *activityUpstream) serve(t *testing.T, ln *ws.PipeListener) func() {
 			return
 		}
 		defer c.Close()
+		if u.stream != "" {
+			stop := make(chan struct{})
+			defer close(stop)
+			go func() {
+				frame := `{"type":"event","event":"agent","payload":{"sessionKey":"` + u.stream + `","stream":"lifecycle","runId":"r1","data":{"phase":"start"}}}`
+				for {
+					select {
+					case <-stop:
+						return
+					case <-time.After(time.Millisecond):
+						if c.WriteText(frame) != nil {
+							return
+						}
+					}
+				}
+			}()
+		}
 		for {
 			_, data, err := c.ReadMessage()
 			if err != nil {
@@ -146,10 +164,26 @@ func readActivityClose(t *testing.T, client *ws.Conn) *ws.CloseError {
 			}
 			return closed
 		}
-		if strings.Contains(string(data), "activity.ready") {
+		if strings.Contains(string(data), "activity.ready") || strings.Contains(string(data), `"runId":"r1"`) {
 			continue
 		}
 		t.Fatalf("unexpected frame %s", data)
+	}
+}
+
+func awaitActivityReady(t *testing.T, client *ws.Conn) {
+	t.Helper()
+	for {
+		_, data, err := client.ReadMessage()
+		if err != nil {
+			t.Fatalf("expected activity.ready, got %v", err)
+		}
+		if strings.Contains(string(data), "activity.ready") {
+			return
+		}
+		if !strings.Contains(string(data), `"runId":"r1"`) {
+			t.Fatalf("unexpected frame %s", data)
+		}
 	}
 }
 
@@ -211,10 +245,8 @@ func TestActivitySocketClosesWhenAccessChanges(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			scope := activityScopeFixture()
 			broker := activityBroker(scope)
-			client := openActivitySocket(t, broker, &activityUpstream{}, 20*time.Millisecond)
-			if _, data, err := client.ReadMessage(); err != nil || !strings.Contains(string(data), "activity.ready") {
-				t.Fatalf("expected activity.ready, got %q %v", data, err)
-			}
+			client := openActivitySocket(t, broker, &activityUpstream{stream: scope.SessionKey}, 20*time.Millisecond)
+			awaitActivityReady(t, client)
 			broker.set(func() (*ActivityConversation, error) { return tc.after(scope) })
 			closed := readActivityClose(t, client)
 			if closed.Code != tc.code || closed.Reason != tc.reason {
@@ -246,5 +278,27 @@ func TestActivitySocketKeepsAccessThatStillMatches(t *testing.T) {
 	}
 	if err := client.WriteText(`{"type":"req","id":"1","method":"exec.eval","params":{}}`); err != nil {
 		t.Fatalf("socket closed while access still matched: %v", err)
+	}
+}
+
+func TestActivityRepliesNeverStallTheRelay(t *testing.T) {
+	rpc := newActivityRPC(nil)
+	rpc.pending[activityRPCPrefix+"1"] = make(chan error, 1)
+	reply := []byte(`{"type":"res","id":"` + activityRPCPrefix + `1","ok":true,"payload":{}}`)
+	late := []byte(`{"type":"res","id":"` + activityRPCPrefix + `9","ok":true,"payload":{}}`)
+	relayed := make(chan bool, 1)
+	go func() {
+		relayed <- rpc.deliver(reply) && rpc.deliver(reply) && rpc.deliver(late)
+	}()
+	select {
+	case ok := <-relayed:
+		if !ok {
+			t.Fatal("edge reply was not consumed")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("a duplicate reply blocked the upstream reader")
+	}
+	if rpc.deliver([]byte(`{"type":"res","id":"browser-1","ok":true}`)) {
+		t.Fatal("consumed a reply the edge did not request")
 	}
 }
