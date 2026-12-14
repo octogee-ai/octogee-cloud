@@ -1063,7 +1063,7 @@ func (r *UsersRepo) SetFence(ctx context.Context, uid, fenceName string, value a
 	}
 	params := &SQLParams{}
 	var valSQL string
-	if value == nil || isClearValue(value) {
+	if nilFenceValue(value) || isClearValue(value) {
 		valSQL = "NULL"
 	} else {
 		var err error
@@ -1073,6 +1073,11 @@ func (r *UsersRepo) SetFence(ctx context.Context, uid, fenceName string, value a
 		}
 	}
 	conds := []string{"uid = " + params.Add(uid, "text")}
+	// An omitted expectation is unconditional. A typed nil carries the
+	// explicit assertion that no fence was present in the snapshot.
+	if expected != nil && nilFenceValue(expected) {
+		expected = "absent"
+	}
 	if expected == "absent" {
 		conds = append(conds, spec.Column+" IS NULL")
 	} else if expected != nil {

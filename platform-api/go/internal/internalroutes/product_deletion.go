@@ -130,7 +130,15 @@ func (a *FullPlatformStateAdapter) ScheduleDeletion(ctx context.Context, uid str
 		mutation := map[string]any{"kind": "schedule-user-deletion", "uid": uid, "eraseNow": false}
 		raw, _ := json.Marshal(mutation)
 		key := "self-deletion:" + id
-		audit := map[string]any{"id": fmt.Sprintf("audit-%x", sha256.Sum256([]byte(key))), "schemaVersion": 1, "actor": uid, "forced": false, "what": "schedule user deletion", "why": "User account deletion request", "target": map[string]any{"uid": uid}, "preActionStatus": map[string]any{"lifecycleStatus": previous}, "mutation": mutation, "mutationFingerprint": fmt.Sprintf("%x", sha256.Sum256(raw)), "idempotencyKey": key, "aliasPlan": []any{}, "status": "completed", "lifecycleStage": "action-completed", "outcome": "completed", "createdAt": now, "actionClaimId": id, "actionStartedAt": now, "completedAt": now, "expireAt": now + int64(30*24*time.Hour/time.Millisecond)}
+		audit := map[string]any{
+			"id": fmt.Sprintf("audit-%x", sha256.Sum256([]byte(key))), "idempotencyKey": key, "recordType": "audit", "schemaVersion": 1,
+			"actor": uid, "forced": false, "what": "schedule user deletion", "why": "User account deletion request",
+			"target": map[string]any{"uid": uid}, "preActionStatus": map[string]any{"lifecycleStatus": previous},
+			"mutation": mutation, "mutationFingerprint": fmt.Sprintf("%x", sha256.Sum256(raw)), "aliasPlan": []any{},
+			"actionClaimId": id, "actionStartedAt": now, "actionRecoveryCount": 0,
+			"status": "completed", "lifecycleStage": "action-completed", "outcome": "completed",
+			"createdAt": now, "completedAt": now, "expireAt": platformstate.JournalExpiry(now),
+		}
 		if err := tx.Journal.CreateAudit(ctx, audit); err != nil {
 			return err
 		}

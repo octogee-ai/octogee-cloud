@@ -40,12 +40,36 @@ describe("project remote save client", () => {
     for (let attempt = 0; attempt < 4; attempt++) expect(await sharedPersistenceIdle("alice", deps)).toBe(false);
   });
 
+  it("rechecks the Shared handoff and each mount on every autosave", async () => {
+    let released = false;
+    const mounted = new Set(["alice"]);
+    const readUsers = vi.fn(async () => [{ slug: "alice" }, { slug: "bob" }]);
+    const persist = vi.fn(async () => undefined);
+    const log = vi.fn();
+    const tick = () => persistAssignedSharedUsers({
+      readUsers, persist, log, released: async () => released, mounted: slug => mounted.has(slug),
+    });
+    await tick();
+    expect(readUsers).not.toHaveBeenCalled();
+    released = true;
+    await tick();
+    expect(persist.mock.calls).toEqual([["alice"]]);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("deferred 1"));
+    mounted.add("bob");
+    persist.mockImplementationOnce(async () => { released = false; });
+    await tick();
+    released = true;
+    await tick();
+    expect(persist.mock.calls).toEqual([["alice"], ["alice"], ["alice"], ["bob"]]);
+  });
+
   it("reads each fresh Shared roster and isolates one user's remote-save failure", async () => {
     const readUsers = vi.fn().mockResolvedValueOnce([{ slug: "alice" }, { slug: "bob" }]).mockResolvedValueOnce([{ slug: "bob" }]);
     const persist = vi.fn().mockRejectedValueOnce(new Error("offline")).mockResolvedValue(undefined);
     const log = vi.fn();
-    await persistAssignedSharedUsers({ readUsers, persist, log });
-    await persistAssignedSharedUsers({ readUsers, persist, log });
+    const deps = { readUsers, persist, log, released: async () => true, mounted: () => true };
+    await persistAssignedSharedUsers(deps);
+    await persistAssignedSharedUsers(deps);
     expect(persist.mock.calls.map(([slug]) => slug)).toEqual(["alice", "bob", "bob"]);
     expect(log).toHaveBeenCalledOnce();
     expect(log).toHaveBeenCalledWith(expect.stringContaining("alice"));

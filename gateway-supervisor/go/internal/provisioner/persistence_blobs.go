@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/prestopflush"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/surgeopenclaw"
 )
 
 var departedUserGitStateRoots = []string{
@@ -143,21 +145,54 @@ func SharedPersistenceIdle(ctx context.Context, slug string, lookup func(string)
 	return doc["idle"] == true
 }
 
-func PersistAssignedSharedUsers(ctx context.Context, readUsers func(context.Context) ([]string, error), persist func(context.Context, string) error, logFn func(string)) {
-	slugs, err := readUsers(ctx)
-	if err != nil {
-		if logFn != nil {
-			logFn(fmt.Sprintf("[project-autosave] assigned user read failed: %v", err))
+func (r *RuntimeTracker) isMounted(slug string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Contains(r.mountedUsers, slug)
+}
+
+// A replacement Shared pod can have a complete broker roster before it owns
+// the handoff or has restored any local checkouts. Only background saves may
+// defer here. Explicit migration and shutdown flushes still require receipts.
+func PersistAssignedSharedUsers(ctx context.Context, gate *surgeopenclaw.ReadinessGate, runtime *RuntimeTracker,
+	readUsers func(context.Context) ([]string, error), persist func(context.Context, string) error, logFn func(string)) {
+	if logFn == nil {
+		logFn = func(string) {}
+	}
+	released := func() bool {
+		ok, err := gate.Released()
+		if err != nil {
+			logFn(fmt.Sprintf("[project-autosave] handoff check failed: %v", err))
+			return false
 		}
+		if !ok {
+			logFn("[project-autosave] deferred until handoff is released for this pod")
+		}
+		return ok
+	}
+	if ctx.Err() != nil || !released() {
 		return
 	}
+	slugs, err := readUsers(ctx)
+	if err != nil {
+		logFn(fmt.Sprintf("[project-autosave] assigned user read failed: %v", err))
+		return
+	}
+	deferred := 0
 	for _, slug := range slugs {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || !released() {
 			return
 		}
-		if err := persist(ctx, slug); err != nil && logFn != nil {
+		if !runtime.isMounted(slug) {
+			deferred++
+			continue
+		}
+		if err := persist(ctx, slug); err != nil {
 			logFn(fmt.Sprintf("[project-autosave:%s] %v; local work retained", slug, err))
 		}
+	}
+	if deferred > 0 {
+		logFn(fmt.Sprintf("[project-autosave] deferred %d assigned saves pending local mount", deferred))
 	}
 }
 

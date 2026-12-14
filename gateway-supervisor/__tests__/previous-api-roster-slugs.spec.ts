@@ -53,7 +53,7 @@ describe("roster reads that only need slugs, against an API that predates the pl
     const persist = vi.fn(async () => undefined);
     const log = vi.fn();
 
-    await createSharedAutosave(client(), persist, log)();
+    await createSharedAutosave(client(), persist, log, { released: async () => true, mounted: () => true })();
 
     expect(persist.mock.calls).toEqual([["alice"], ["bob"]]);
     expect(log).not.toHaveBeenCalled();

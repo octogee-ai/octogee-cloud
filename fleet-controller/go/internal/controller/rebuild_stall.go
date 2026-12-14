@@ -43,7 +43,15 @@ func (d *deploymentReconciler) trackRebuildStall(ctx context.Context, op platfor
 		auditID := fmt.Sprintf("audit-%x", sha256.Sum256([]byte(key)))
 		mutation := map[string]any{"operationId": op.ID, "kind": "park-operation", "reason": "repeated-failure", "stalledSince": out["stalledSince"]}
 		message := "Durable rebuild is awaiting a verified target restore"
-		if err := tx.Journal.CreateAudit(ctx, map[string]any{"id": auditID, "idempotencyKey": key, "recordType": "audit", "lifecycleStage": "action-completed", "schemaVersion": 1, "actor": "fleet-controller", "forced": false, "what": "park a stalled durable rebuild", "why": message, "target": map[string]any{"operationId": op.ID}, "preActionStatus": map[string]any{"status": op.Status}, "mutation": mutation, "mutationFingerprint": helm.CanonicalFingerprint(mutation), "status": "completed", "outcome": "completed", "aliasPlan": []any{}, "createdAt": now, "completedAt": now}); err != nil {
+		if err := tx.Journal.CreateAudit(ctx, map[string]any{
+			"id": auditID, "idempotencyKey": key, "recordType": "audit", "schemaVersion": 1,
+			"actor": "fleet-controller", "forced": false, "what": "park a stalled durable rebuild", "why": message,
+			"target": map[string]any{"operationId": op.ID}, "preActionStatus": map[string]any{"status": op.Status},
+			"mutation": mutation, "mutationFingerprint": helm.CanonicalFingerprint(mutation), "aliasPlan": []any{},
+			"actionClaimId": auditID, "actionStartedAt": now, "actionRecoveryCount": 0,
+			"status": "completed", "lifecycleStage": "action-completed", "outcome": "completed",
+			"createdAt": now, "completedAt": now, "expireAt": platformstate.JournalExpiry(now),
+		}); err != nil {
 			return err
 		}
 		patch["stallPark"] = map[string]any{"parkedAt": now, "reason": "repeated-failure", "repeatedError": message, "lastError": message, "attempts": count, "consecutiveFailures": count, "stuckSince": out["stuckSince"], "stalledSince": out["stalledSince"], "auditId": auditID, "queuedBehind": []any{}}

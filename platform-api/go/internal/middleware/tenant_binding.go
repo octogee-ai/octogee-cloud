@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -351,14 +352,15 @@ type TenantDenial struct {
 }
 
 type TenantAccessRecord struct {
-	Method   string
-	Path     string
-	Decision string
-	Status   int
-	Reason   string
-	Tenant   BoundTenant
-	PodName  string
-	AgentID  string
+	ResponseCompleted bool
+	Method            string
+	Path              string
+	Decision          string
+	Status            int
+	Reason            string
+	Tenant            BoundTenant
+	PodName           string
+	AgentID           string
 }
 
 type TenantEnforcementStore interface {
@@ -437,33 +439,71 @@ func isSelfScopedInternalBrokerRoute(path string, pr ProductTenantRoutes) bool {
 	return path == "/internal/agent-imports" || strings.HasPrefix(path, "/internal/agent-imports/")
 }
 
-type inspectedBodyKey struct{}
+// These handlers read opaque bytes. Their tenant fields live in the URL
+// or are checked by the upload handler. Never buffer or decode their files.
+func binaryTenantUpload(r *http.Request) bool {
+	path := NormalizeTenantPolicyPath(r.URL.Path)
+	if r.Method == http.MethodPost && path == "/internal/fleet/blob/workspace/upload" {
+		return true
+	}
+	if r.Method != http.MethodPut {
+		return false
+	}
+	for _, prefix := range []string{"/internal/agent-imports/archives/", "/internal/agent-imports/blobs/", "/internal/agent-imports/exports/snapshots/"} {
+		if id, ok := strings.CutPrefix(path, prefix); ok && id != "" && !strings.Contains(id, "/") {
+			return true
+		}
+	}
+	return false
+}
 
-func peekJSONBodyMap(r *http.Request) (*http.Request, map[string]any) {
-	if existing, ok := r.Context().Value(inspectedBodyKey{}).(map[string]any); ok {
-		return r, existing
-	}
-	if r.Body == nil || r.Method == http.MethodGet || r.Method == http.MethodHead {
-		return r, map[string]any{}
-	}
-	ct := strings.ToLower(r.Header.Get("Content-Type"))
-	if ct != "" && !strings.Contains(ct, "application/json") {
-		return r, map[string]any{}
+// Inspect the same bytes as the JSON handler, regardless of the supplied
+// media type. Do not treat a failed read or partial decode as an empty map.
+func tenantBody(r *http.Request) (map[string]any, error) {
+	if r.Body == nil || r.Body == http.NoBody || binaryTenantUpload(r) {
+		return nil, nil
 	}
 	raw, err := io.ReadAll(r.Body)
 	if err != nil {
-		return r, map[string]any{}
+		return nil, err
 	}
 	r.Body = io.NopCloser(bytes.NewReader(raw))
-	var parsed map[string]any
-	if len(bytes.TrimSpace(raw)) > 0 {
-		_ = json.Unmarshal(raw, &parsed)
+	if len(raw) == 0 {
+		return nil, nil
 	}
-	if parsed == nil {
-		parsed = map[string]any{}
+	var body map[string]any
+	if err := json.Unmarshal(raw, &body); err != nil || body == nil {
+		return nil, errors.New("invalid request object")
 	}
-	r = r.WithContext(context.WithValue(r.Context(), inspectedBodyKey{}, parsed))
-	return r, parsed
+	return body, nil
+}
+
+func TenantAccessLogger(logger *servicelogger.Logger) func(TenantAccessRecord) {
+	return func(a TenantAccessRecord) {
+		tenant := map[string]any{"kind": "unbound"}
+		switch a.Tenant.Kind {
+		case "gateway":
+			tenant["kind"] = "gateway"
+			tenant["gatewayId"] = a.Tenant.GatewayID
+			if a.Tenant.OwnerUID != "" {
+				tenant["ownerUid"] = a.Tenant.OwnerUID
+			}
+		case "platform":
+			tenant["kind"] = "platform"
+			tenant["actor"] = a.Tenant.Actor
+		}
+		fields := servicelogger.Fields{"category": "data-access", "tenant": tenant, "method": a.Method, "path": a.Path, "decision": a.Decision, "status": a.Status, "responseCompleted": a.ResponseCompleted}
+		if a.AgentID != "" {
+			fields["agentId"] = a.AgentID
+		}
+		if a.PodName != "" {
+			fields["podName"] = a.PodName
+		}
+		if a.Reason != "" {
+			fields["reason"] = a.Reason
+		}
+		logger.Info("[data-access] "+a.Method+" "+a.Path+" "+a.Decision, fields)
+	}
 }
 
 func addNonEmptyString(dst []string, v any) []string {
@@ -612,13 +652,60 @@ func ShouldEnforceTenantBinding(r *http.Request, tenantBoundAPIRoutes []string) 
 	return slices.Contains(tenantBoundAPIRoutes, path)
 }
 
+// NewTenantRouter applies the same policy to local and delegated routes.
+func NewTenantRouter(policy TenantEnforcementOptions, upstream InternalUpstreamProxyOptions, local http.Handler) (http.Handler, error) {
+	routes, err := NewInternalUpstreamProxyMiddleware(upstream, local)
+	if err != nil {
+		return nil, err
+	}
+	return NewTenantEnforcementMiddleware(policy, routes), nil
+}
+
 func NewTenantEnforcementMiddleware(opts TenantEnforcementOptions, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		r, body := peekJSONBodyMap(r)
 		bound, hasBound := BoundTenantFromContext(r.Context())
-		agentID, _ := body["agentId"].(string)
+		enforce := ShouldEnforceTenantBinding(r, opts.ProductRoutes.TenantBoundAPIRoutes)
+		if opts.EnforceWhen != nil {
+			enforce = opts.EnforceWhen(r)
+		}
+		if !enforce {
+			next.ServeHTTP(w, r)
+			return
+		}
+		record := TenantAccessRecord{Method: r.Method, Path: server.RedactRequestPath(r.URL.Path), Tenant: bound, PodName: bound.PodName, Decision: "pending"}
+		if opts.OnAccess != nil && NormalizeTenantPolicyPath(r.URL.Path) != "/internal/fleet/assignment-roster" {
+			var status func() int
+			w, status = server.TrackStatus(w)
+			defer func() {
+				record.Status = status()
+				record.ResponseCompleted = record.ResponseCompleted && r.Context().Err() == nil
+				opts.OnAccess(record)
+			}()
+		}
+		admit := func() {
+			record.Decision = "admitted"
+			next.ServeHTTP(w, r)
+			record.ResponseCompleted = true
+		}
 
+		body, err := tenantBody(r)
+		if err != nil {
+			status := http.StatusBadRequest
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				status = http.StatusRequestEntityTooLarge
+			}
+			record.Decision = "denied"
+			record.Reason = "invalid_request_body"
+			server.WriteError(w, status, record.Reason)
+			record.ResponseCompleted = true
+			return
+		}
+		agentID, _ := body["agentId"].(string)
+		record.AgentID = agentID
 		deny := func(reason string) {
+			record.Decision = "denied"
+			record.Reason = reason
 			denial := TenantDenial{
 				Method:  r.Method,
 				Path:    r.URL.Path,
@@ -640,47 +727,11 @@ func NewTenantEnforcementMiddleware(opts TenantEnforcementOptions, next http.Han
 					"cause":  denial.Cause,
 				})
 			}
-			if opts.OnAccess != nil {
-				opts.OnAccess(TenantAccessRecord{
-					Method:   r.Method,
-					Path:     r.URL.Path,
-					Decision: "denied",
-					Status:   http.StatusForbidden,
-					Reason:   reason,
-					Tenant:   bound,
-					PodName:  bound.PodName,
-					AgentID:  agentID,
-				})
-			}
 			server.WriteJSON(w, http.StatusForbidden, map[string]any{
 				"error": "forbidden: " + reason,
 				"code":  "tenant-enforcement",
 			})
-		}
-
-		admit := func() {
-			if opts.OnAccess != nil && NormalizeTenantPolicyPath(r.URL.Path) != "/internal/fleet/assignment-roster" {
-				opts.OnAccess(TenantAccessRecord{
-					Method:   r.Method,
-					Path:     r.URL.Path,
-					Decision: "admitted",
-					Status:   http.StatusOK,
-					Tenant:   bound,
-					PodName:  bound.PodName,
-					AgentID:  agentID,
-				})
-			}
-			next.ServeHTTP(w, r)
-		}
-
-		if opts.EnforceWhen != nil {
-			if !opts.EnforceWhen(r) {
-				admit()
-				return
-			}
-		} else if !ShouldEnforceTenantBinding(r, opts.ProductRoutes.TenantBoundAPIRoutes) {
-			admit()
-			return
+			record.ResponseCompleted = true
 		}
 		if !hasBound {
 			deny("request carries no gateway tenant binding")

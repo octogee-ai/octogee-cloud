@@ -150,7 +150,7 @@ func (d *deploymentReconciler) checkMoveEndpoint(ctx context.Context, id string,
 		return nil
 	}
 	if incoming != nil && id == incoming.Request.To && automaticSharedPolicy(*incoming) && pod.Ready && h.BoundImportPins() {
-		return d.checkCompletedImports(ctx, id, pod.UID, rows, h.MigratingIn, incoming.Request.UID)
+		return d.checkCompletedImports(ctx, id, pod.UID, rows, h.MigratingIn, incoming.Request.UID, incoming.Request.From)
 	}
 	// A successful import leaves a timed eviction guard, and an isolated
 	// resume retains a completed receipt. Only the serving owner can
@@ -380,7 +380,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 			return err
 		}
 		if !held {
-			if err := d.checkMoveRoster(ctx, to, dst, nil); err != nil {
+			if err := d.checkMoveEndpoint(ctx, to, dst, nil, &initial); err != nil {
 				return err
 			}
 		}

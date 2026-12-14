@@ -74,15 +74,32 @@ function checkPersistenceReceipt(result: {
   }
 }
 
+// Broker assignment can predate the replacement pod's handoff and local checkouts.
+// Explicit migration and shutdown flushes still require a verified save.
 export async function persistAssignedSharedUsers(deps: {
+  released: () => Promise<boolean>;
+  mounted: (slug: string) => boolean;
   readUsers: () => Promise<readonly { slug: string }[]>;
   persist: (slug: string) => Promise<void>;
   log: (message: string) => void;
 }): Promise<void> {
+  const released = async () => {
+    if (await deps.released()) return true;
+    deps.log("[project-autosave] deferred until handoff is released for this pod");
+    return false;
+  };
+  if (!await released()) return;
+  let deferred = 0;
   for (const user of await deps.readUsers()) {
+    if (!await released()) return;
+    if (!deps.mounted(user.slug)) {
+      deferred++;
+      continue;
+    }
     try { await deps.persist(user.slug); }
     catch (error) { deps.log(`[project-autosave:${user.slug}] ${String(error)}; local work retained`); }
   }
+  if (deferred) deps.log(`[project-autosave] deferred ${deferred} assigned saves pending local mount`);
 }
 
 export function startProjectAutosave(deps: {
