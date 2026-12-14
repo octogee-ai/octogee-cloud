@@ -284,7 +284,7 @@ func (d *deploymentReconciler) verifyGuest(ctx context.Context, s parkedGuest, o
 			return errors.New("operator prelaunch client unavailable")
 		}
 		img := isolatedReleaseImage(payload)
-		pod := surge.SurgePod{UID: "octogee-gateway-" + id + "-vm-" + vm.ID, PodIP: vm.InternalIP, GatewayContainerRunning: true, Image: textField(img, "imageRepository") + ":" + textField(img, "imageTag")}
+		pod := surge.SurgePod{UID: compute.GatewayVMPodName(id, vm.ID), PodIP: vm.InternalIP, GatewayContainerRunning: true, Image: textField(img, "imageRepository") + ":" + textField(img, "imageTag")}
 		h, err := d.surge.ReadPodHealth(ctx, pod, id)
 		if err != nil {
 			return err

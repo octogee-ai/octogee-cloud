@@ -10,6 +10,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 )
 
 var errRebuildAck = errors.New("durable rebuild acknowledgement incomplete")
@@ -81,7 +82,7 @@ func (r *rebuildRun) begin(ctx context.Context) error {
 	})
 }
 func (r *rebuildRun) reservation(ctx context.Context, release bool) error {
-	pod := "octogee-gateway-" + r.to + "-vm-" + textField(r.dr.VM, "instanceId")
+	pod := compute.GatewayVMPodName(r.to, textField(r.dr.VM, "instanceId"))
 	operation, role := "hold", "target"
 	body := map[string]any{"targetPodUid": pod, "receivingPodUid": pod}
 	if release {

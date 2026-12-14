@@ -26,7 +26,7 @@ func (d *deploymentReconciler) resumeOwnedVM(ctx context.Context, root platforms
 	if rel == nil {
 		return errResumeChanged
 	}
-	pod := surge.SurgePod{UID: "octogee-gateway-" + id + "-vm-" + vm.ID, Name: vm.Name, PodIP: vm.InternalIP, GatewayContainerRunning: true}
+	pod := surge.SurgePod{UID: compute.GatewayVMPodName(id, vm.ID), Name: vm.Name, PodIP: vm.InternalIP, GatewayContainerRunning: true}
 	mig := "surge-" + id + "-" + pod.UID
 	started := number(rt.VM["startedAt"])
 	held := func(live *platformstate.FleetRegistryRecord) bool {
