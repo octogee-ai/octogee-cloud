@@ -90,6 +90,43 @@ func TestPostgresBuilderStateErasure(t *testing.T) {
 			return bound, nil
 		},
 	}
+	if _, err := migration.LoadCatalog(custody.BuilderStateCatalogPath); err == nil {
+		t.Fatal("state catalog accepted as agent trust")
+	}
+	for _, name := range []string{"agent", "member-owned", "wrong-pin", "wrong-family", "unexpected-default", "retirement-lost"} {
+		sub, err := tx.Begin(ctx)
+		check(err)
+		claim, agent := custody, catalog
+		switch name {
+		case "agent":
+			sql("UPDATE " + schema + ".schema_meta SET role='agent',agent_id='octogee-alice-coach'")
+			sql("UPDATE " + schema + ".openclaw_schema_meta SET store='agent'")
+		case "member-owned":
+			// Discovery includes legacy child roles. Membership alone cannot
+			// substitute for the direct builder owner of a state database.
+			child := gateway.login()
+			sql("GRANT " + owner + " TO " + child)
+			sql("ALTER SCHEMA " + schema + " OWNER TO " + child)
+			claim.AssertStopped = func([]migration.ErasureTarget) ([]string, error) { return nil, nil }
+		case "wrong-pin":
+			agent.SourceSHA = "1234567890123456789012345678901234567890"
+		case "wrong-family":
+			claim.BuilderStateCatalogPath = "../../../../core/src/agent-store-routines.json"
+		case "unexpected-default":
+			sql("ALTER TABLE " + schema + ".acp_replay_events ALTER COLUMN estimated_bytes SET DEFAULT 999")
+		case "retirement-lost":
+			claim.AssertStopped = func([]migration.ErasureTarget) ([]string, error) { return nil, errors.New("retirement lost") }
+		}
+		err = agent.EraseBoundSchemas(ctx, sub, claim)
+		if name == "member-owned" && (err == nil || err.Error() != "invalid builder state erasure owner") {
+			t.Fatalf("member ownership check: %v", err)
+		}
+		if err == nil || (name == "agent" || name == "unexpected-default") && err.Error() != "unknown native schema expression" {
+			t.Fatalf("%s: unexpected erasure result: %v", name, err)
+		}
+		check(sub.Rollback(ctx))
+		bound = nil
+	}
 	for range 2 {
 		check(catalog.EraseBoundSchemas(ctx, tx, custody))
 		var gone bool
