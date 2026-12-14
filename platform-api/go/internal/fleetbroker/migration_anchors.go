@@ -304,11 +304,15 @@ func (m *anchorMigration) recoveryIntent(s *anchorSession) bool {
 
 func (m *anchorMigration) isolated(ctx context.Context, tx anchorStore, s *anchorSession, target *platformstate.GatewayRoot) error {
 	op, a, root, rt := m.op, m.source, s.root, s.runtime
+	marker := s.user.Fences.Migration
+	phase, hasPhase := marker["phase"]
+	// Allocated Builders pre-sync while still serving. The final export requires moving.
+	preSync := root.Allocation != nil && a.State == "serving" && marker["state"] == "preparing" && (!hasPhase || phase == "preparing")
 	if s.report || s.body["migration"] != nil ||
 		!middleware.ConfiguredBootstrapAllowed(root, s.bound.GatewayID, s.bound.PodName, s.slug) ||
 		op.Status != "running" || op.CompletedAt != nil || op.CancellationRequestedAt != nil || op.CutoverCommittedAt != nil ||
 		m.started <= 0 || m.started > s.now ||
-		s.user.Fences.Migration["state"] != "moving" || s.user.AccountLifecycle != nil && s.user.AccountLifecycle.Status != "active" ||
+		!preSync && marker["state"] != "moving" || s.user.AccountLifecycle != nil && s.user.AccountLifecycle.Status != "active" ||
 		target == nil || target.GatewayClass != "shared" || target.DesiredStatus != "running" || target.RetirementClaim != nil ||
 		a.State != "serving" && (a.State != "quiescing" || str(a.UpdatedByOperationID) != op.ID) {
 		return errAnchorDenied
