@@ -67,6 +67,7 @@ type deploymentReconciler struct {
 	releaseEnvironment        string
 	routesMu                  sync.Mutex
 	operationsMu              sync.Mutex
+	mutatingGateways          sync.Map
 	k8s                       *kube.Client
 	surge                     *surge.SurgeRuntimeClient
 	vm                        compute.VmClient
@@ -317,27 +318,8 @@ func (d *deploymentReconciler) tick(ctx context.Context, pending pendingReleases
 			return err
 		}
 		release, _ := d.cache.ReadHelmRelease(helm.ReleaseNameForGateway(root.GatewayID))
-		if hold, err := d.holdPending(ctx, root, release, pending); hold {
-			if err != nil {
-				report(root.GatewayID, "pending-helm", err)
-			}
-			continue
-		}
-		if inst, ok := current[root.GatewayID]; ok && release != nil && release.Status == "failed" {
-			inst.Image.Tag = ""
-			current[root.GatewayID] = inst
-		}
-		if root.DesiredStatus == "retired" || root.RuntimeRestartFence != nil || root.RetirementClaim != nil {
-			continue
-		}
-		if keys != nil {
-			if _, err := keys.Sync(ctx, d.namespace, root.GatewayID, value(root.OwnerUID), root.GatewayClass == "isolated", func() error { return d.checkWrite(ctx, root) }); err != nil {
-				report(root.GatewayID, "model-projection", err)
-				continue
-			}
-		}
-		if err := d.reconcile(ctx, root, current); err != nil {
-			report(root.GatewayID, "gateway", err)
+		if stage, err := d.convergeGateway(ctx, root, current, release, pending, keys); err != nil {
+			report(root.GatewayID, stage, err)
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -353,6 +335,46 @@ func (d *deploymentReconciler) tick(ctx context.Context, pending pendingReleases
 	}
 	return errors.Join(errs...)
 }
+
+// A retirement can be admitted after the final database fence but before
+// Helm or the provider returns. Serialize those external effects within the
+// leader. Never wait behind another loop: poll again with fresh observations.
+func (d *deploymentReconciler) tryGatewayMutation(id string) func() {
+	if _, busy := d.mutatingGateways.LoadOrStore(id, struct{}{}); busy {
+		return nil
+	}
+	return func() { d.mutatingGateways.Delete(id) }
+}
+
+func (d *deploymentReconciler) convergeGateway(ctx context.Context, root platformstate.GatewayRoot, current map[string]helm.HelmInstance, release *kube.DecodedHelmRelease, pending pendingReleases, keys *kube.ModelKeySecretEnsurer) (string, error) {
+	id := root.GatewayID
+	if root.DesiredStatus == "retired" || root.RuntimeRestartFence != nil || root.RetirementClaim != nil {
+		delete(pending, id)
+		return "", nil
+	}
+	releaseMutation := d.tryGatewayMutation(id)
+	if releaseMutation == nil {
+		return "", nil
+	}
+	defer releaseMutation()
+	if err := ctx.Err(); err != nil {
+		return "gateway", err
+	}
+	if hold, err := d.holdPending(ctx, root, release, pending); hold {
+		return "pending-helm", err
+	}
+	if inst, ok := current[id]; ok && release != nil && release.Status == "failed" {
+		inst.Image.Tag = ""
+		current[id] = inst
+	}
+	if keys != nil {
+		if _, err := keys.Sync(ctx, d.namespace, id, value(root.OwnerUID), root.GatewayClass == "isolated", func() error { return d.checkWrite(ctx, root) }); err != nil {
+			return "model-projection", err
+		}
+	}
+	return "gateway", d.reconcile(ctx, root, current)
+}
+
 func (d *deploymentReconciler) reconcile(ctx context.Context, root platformstate.GatewayRoot, current map[string]helm.HelmInstance) error {
 	id := root.GatewayID
 	_, installed := current[id]

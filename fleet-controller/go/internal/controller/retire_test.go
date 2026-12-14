@@ -22,7 +22,13 @@ import (
 type retiringGateway struct {
 	mockKubeTransport
 	helm.LoggingRunner
+	upsert            func()
 	attempts, removed int
+}
+
+func (r *retiringGateway) UpsertInstance(context.Context, helm.UpsertInstanceOpts) error {
+	r.upsert()
+	return nil
 }
 
 func (r *retiringGateway) RemoveInstance(_ context.Context, ns, id string) error {
@@ -66,7 +72,9 @@ func testRetirement(t *testing.T, db *platformstate.Store) {
 	}
 	const id = "shared-retire"
 	check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": id, "createdAt": 100, "createdBy": "fixture", "updatedAt": 100, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "desiredStatus": "draining", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
-	check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: id, Release: 1, CreatedAt: 100, CreatedBy: "fixture", Payload: map[string]any{"imageTag": "test"}, PayloadHash: helm.CanonicalFingerprint(map[string]any{"imageTag": "test"})}))
+	tag := "aaaaaaa-oc2026.12.13@sha256:" + strings.Repeat("1", 64)
+	payload := map[string]any{"imageRepository": "reg/octogee-gateway", "imageTag": tag, "gatewayEdgeImage": map[string]any{"imageRepository": "reg/gateway-edge", "imageTag": tag}}
+	check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: id, Release: 1, CreatedAt: 100, CreatedBy: "fixture", Payload: payload, PayloadHash: helm.CanonicalFingerprint(payload)}))
 	transport := &retiringGateway{}
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	d := deploymentReconciler{store: db, now: time.Now, namespace: "fixture", runner: transport, k8s: kube.NewClient("fixture", transport), env: map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": dsn, "OPENCLAW_AGENT_STORE_DSN": dsn, "GKE_WORKLOAD_IDENTITY_PROJECT": "none"}}
@@ -95,7 +103,27 @@ func testRetirement(t *testing.T, db *platformstate.Store) {
 	heartbeat("in-use")
 	retire(409)
 	heartbeat()
-	opID := retire(202)
+	// Interleave admission and a worker poll after the last write fence
+	// but before Helm returns. The pending retirement must wait for that write.
+	root, err = db.Gateways.GetRoot(ctx, id)
+	check(err)
+	d.cache = kube.NewFleetInformerCache(d.k8s, d.now)
+	d.beforeWrite, d.record = d.checkWrite, d.recordDeployment
+	var opID string
+	transport.upsert = func() {
+		opID = retire(202)
+		pending, err := db.Journal.GetOperation(ctx, opID)
+		check(err)
+		check(d.operationTick(ctx))
+		after, err := db.Journal.GetOperation(ctx, opID)
+		check(err)
+		if after.Revision != pending.Revision || transport.attempts != 0 {
+			t.Fatalf("retirement raced in-flight upsert: status %s, uninstalls %d", after.Status, transport.attempts)
+		}
+	}
+	if _, err := d.convergeGateway(ctx, *root, nil, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "superseded release") {
+		t.Fatalf("stale deployment recorded after retirement claim: %v", err)
+	}
 	root, err = db.Gateways.GetRoot(ctx, id)
 	check(err)
 	if opID == "" || root.RetirementClaim["operationId"] != opID || number(root.RetirementClaim["version"]) != 1 {
