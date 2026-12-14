@@ -116,7 +116,7 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	leaderAt := oldClaim + 1
 	_, err = loops.ResumeOrphanedOperations(ctx, loops.ResumeOrphanedDeps{Store: db, ControllerStartedAt: leaderAt})
 	check(err)
-	_, err = loops.RunStuckOpReaperTick(ctx, loops.ReaperDeps{Store: db, Now: func() time.Time { return time.UnixMilli(leaderAt).Add(time.Hour) }})
+	_, err = loops.RunStuckOpReaperTick(ctx, loops.ReaperDeps{Store: db, Now: func() time.Time { return time.UnixMilli(leaderAt).Add(14 * time.Minute) }})
 	check(err)
 	op, err = db.Journal.GetOperation(ctx, opID)
 	check(err)
