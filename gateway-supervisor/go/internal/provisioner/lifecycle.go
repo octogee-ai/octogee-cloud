@@ -218,6 +218,16 @@ func PendingCloneOnlyStale(appliedFP, desiredFP string) bool {
 	return strings.TrimPrefix(appliedFP, pendingCloneFingerprintPrefix) == desiredFP
 }
 
+const accountVerifyPendingSuffix = "!accounts-verify-pending"
+
+func AccountVerifyAppliedFingerprint(fp string) string {
+	return fp + accountVerifyPendingSuffix
+}
+
+func accountVerifyPendingFingerprint(appliedFP string) (string, bool) {
+	return strings.CutSuffix(appliedFP, accountVerifyPendingSuffix)
+}
+
 func PendingImportOnlyStale(appliedFP, desiredFP string) bool {
 	if !strings.HasPrefix(appliedFP, pendingImportFingerprintPrefix) {
 		return false
@@ -883,6 +893,8 @@ type LifecycleService struct {
 	ProcessGate    *surgeopenclaw.Gate
 	Log            func(string)
 
+	dialOpenClawIdentity openClawIdentityDial
+
 	mu                        sync.Mutex
 	reportedAnchors           [32]byte
 	snapshotsByUID            map[string]*BrokerUserSnapshot
@@ -1252,6 +1264,16 @@ func (l *LifecycleService) ensureSlug(ctx context.Context, slug string) {
 		_ = l.Broker.RecordReconcileError(ctx, slug, err.Error())
 		return
 	}
+	verified, err := l.settleImportedAccountVerification(ctx, du.UID, slug, du.Fingerprint)
+	if err != nil {
+		l.Log(fmt.Sprintf("[reconcile] %s: ensure failed for %s: %v", l.GatewayID, slug, err))
+		_ = l.Broker.RecordReconcileError(ctx, slug, err.Error())
+		return
+	}
+	if verified {
+		_ = l.Broker.ClearReconcileError(ctx, slug)
+		return
+	}
 	err = l.MountOrConvergeUser(ctx, du.UID, slug, du.Fingerprint)
 	if err != nil {
 		l.Log(fmt.Sprintf("[reconcile] %s: ensure failed for %s: %v", l.GatewayID, slug, err))
@@ -1273,6 +1295,58 @@ func (l *LifecycleService) ensureSlug(ctx context.Context, slug string) {
 	l.mu.Unlock()
 	_ = l.Broker.ClearReconcileError(ctx, slug)
 	l.Log(fmt.Sprintf("[reconcile] %s: mounted %s", l.GatewayID, slug))
+}
+
+func (l *LifecycleService) settleImportedAccountVerification(ctx context.Context, uid, slug, desiredFP string) (bool, error) {
+	l.mu.Lock()
+	applied := l.appliedFP[slug]
+	l.mu.Unlock()
+	inner, pending := accountVerifyPendingFingerprint(applied)
+	if !pending {
+		return false, nil
+	}
+	ownerOnly, err := l.mattermostAccountsAllowOnlyOwner(ctx, uid, slug)
+	if err != nil {
+		return false, err
+	}
+	if !ownerOnly {
+		l.replaceApplied(slug, NeedsFullAttachFingerprint)
+		l.Log(fmt.Sprintf("[reconcile] %s: Mattermost account allowlists differ from the owner; remounting", slug))
+		return false, nil
+	}
+	l.replaceApplied(slug, inner)
+	l.Log(fmt.Sprintf("[reconcile] %s: Mattermost account allowlists match the owner", slug))
+	return inner == desiredFP, nil
+}
+
+func (l *LifecycleService) mattermostAccountsAllowOnlyOwner(ctx context.Context, uid, slug string) (bool, error) {
+	snap, err := l.Broker.UserSnapshot(ctx, uid)
+	if err != nil {
+		return false, err
+	}
+	if snap == nil || snap.UID != uid || snap.Slug != slug {
+		return false, fmt.Errorf("[reconcile] user snapshot unavailable for %s", slug)
+	}
+	expected, err := BuildMattermostAccountsMap(slug, snap.CustomerMMUserID, snap.CoachToken, snap.ProjectAgents)
+	if err != nil {
+		return false, nil
+	}
+	cfg, err := l.RPC.ConfigGet(ctx)
+	if err != nil {
+		return false, err
+	}
+	accounts := asMap(asMap(asMap(asMap(cfg.Config)["channels"])["mattermost"])["accounts"])
+	owner := *snap.CustomerMMUserID
+	for id := range expected {
+		account := asMap(accounts[id])
+		for _, key := range []string{"allowFrom", "groupAllowFrom"} {
+			ids, _ := account[key].([]any)
+			if len(ids) != 1 || ids[0] != owner {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
 }
 
 func (l *LifecycleService) ConsumeRecoveredRuntimeReset(ctx context.Context, uid, slug string) error {
@@ -1802,11 +1876,31 @@ func (l *LifecycleService) StartReconcileLoop(ctx context.Context, readinessGate
 		default:
 		}
 	}
+	var wg sync.WaitGroup
+	var workspaceWake func()
+	if subscribe && l.Broker != nil && l.Isolated && strings.TrimSpace(l.LookupEnv("OPENCLAW_CONTROL_IDENTITY")) == "per-user" {
+		dial := l.dialOpenClawIdentity
+		if dial == nil {
+			dial = perUserOpenClawIdentityDial(l.LookupEnv, l.Log)
+		}
+		reconciler := &workspaceAccessReconciler{read: l.Broker.WorkspaceAccess, dial: dial, log: l.Log}
+		workspaceCh := make(chan struct{}, 1)
+		workspaceWake = func() {
+			select {
+			case workspaceCh <- struct{}{}:
+			default:
+			}
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			reconciler.run(runCtx, readinessGate, workspaceCh)
+		}()
+	}
 	var stopWatch func()
 	if subscribe && l.Broker != nil {
-		stopWatch = l.Broker.WatchAssignments(runCtx, wake, l.Log)
+		stopWatch = l.Broker.WatchAssignments(runCtx, wake, workspaceWake, l.Log)
 	}
-	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()

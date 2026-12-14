@@ -123,6 +123,25 @@ it("requires the selected conversation and an ordered, successful run for this e
   }
 });
 
+it.each([
+  ["transcript only", undefined, "run", true],
+  ["different transcript", undefined, "other", false],
+  ["envelope cannot override the transcript", "run", "other", false],
+  ["no identity", undefined, undefined, false],
+] as const)("matches the persisted prompt to the lifecycle run (%s)", (_, envelope, transcript, expected) => {
+  const socket = { onmessage: (_message: { data: string }) => {}, close() {} };
+  const proof = observeActivity(socket, KEY);
+  send(socket, "activity.ready");
+  proof.arm("fresh-reference");
+  send(socket, "agent", { runId: "run", stream: "lifecycle", seq: 1, data: { phase: "start" } });
+  send(socket, "session.message", {
+    runId: envelope,
+    message: { role: "user", content: "Coach prompt fresh-reference", __openclaw: { id: "m1", seq: 1, runId: transcript } },
+  });
+  send(socket, "agent", { runId: "run", stream: "lifecycle", seq: 2, data: { phase: "end" } });
+  expect(proof.completed("sent")).toBe(expected);
+});
+
 it("rejects a completed run for another prompt", () => {
   const socket = { onmessage: (_message: { data: string }) => {}, close() {} };
   const proof = observeActivity(socket, KEY);

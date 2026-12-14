@@ -29,10 +29,5 @@ export function maybeHandoffX11Desktop(
   if (deps.env.GATEWAY_COMPUTER_DESKTOP !== "x11") return;
   if ((deps.env.OCTOGEE_X11_SESSION || "0") === "1") return;
 
-  if (deps.env.OCTOGEE_CHECKPOINT_SLOT_ID) {
-    const gateScript = resolveEntrypoint(deps.paths, BOOT_ENTRYPOINTS.hobbyCheckpointGate);
-    deps.execve(deps.paths.nodeBinary, [deps.paths.nodeBinary, gateScript], deps.env);
-  }
-
   deps.execve(deps.paths.hobbyDesktopBinary, [deps.paths.hobbyDesktopBinary], deps.env);
 }

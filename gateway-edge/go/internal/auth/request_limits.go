@@ -22,12 +22,13 @@ func (l *AuthenticationFailureLimit) RequireAuthenticatedUID(provider UserIdenti
 			WriteJSONError(w, http.StatusTooManyRequests, "Too many authentication attempts, please try again later.")
 			return
 		}
-		authenticated, ok := authenticateBearer(provider, w, r)
-		if !ok {
+		authenticated, outcome := authenticateBearer(provider, w, r)
+		switch outcome {
+		case bearerAccepted:
+			next.ServeHTTP(w, authenticated)
+		case bearerRejected:
 			l.failures.Allow(client)
-			return
 		}
-		next.ServeHTTP(w, authenticated)
 	})
 }
 

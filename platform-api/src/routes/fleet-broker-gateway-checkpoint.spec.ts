@@ -33,25 +33,47 @@ function seed(fences: Record<string, unknown> = {}): Record<string, Record<strin
   };
 }
 
-function server(docs: Record<string, Record<string, unknown>>) {
+function server(docs: Record<string, Record<string, unknown>>, pod: () => typeof POD = () => POD) {
   const app = express();
   app.use(express.json());
   app.use(((req, _res, next) => {
-    req.boundTenant = { kind: "gateway", gatewayId: GATEWAY_ID, tokenSource: "ksa", ...POD } as never;
+    req.boundTenant = { kind: "gateway", gatewayId: GATEWAY_ID, tokenSource: "ksa", ...pod() } as never;
     next();
   }) as RequestHandler);
-  app.use("/internal/fleet", createFleetBrokerRoutes({
-    store: createDocumentFixtureStore(new RecordingDocuments(docs)),
-    now: () => NOW,
-  }));
+  const store = createDocumentFixtureStore(new RecordingDocuments(docs));
+  app.use("/internal/fleet", createFleetBrokerRoutes({ store, now: () => NOW }));
+  return Object.assign(app, { store });
+}
+
+const JOB = { id: "job", agentId: AGENT, state: { nextRunAtMs: NOW - 60_000 } };
+
+function scheduleCheckpoint(app: express.Express, jobs: unknown[] = [JOB], observedAt = NOW - 100) {
+  return request(app).post("/internal/fleet/schedule-checkpoint").send({
+    gatewayId: GATEWAY_ID, uid: "uid-alice", assignmentEpoch: 3, observedAt,
+    snapshot: { version: 1, operationId: "checkpoint-alice", agentIds: [AGENT], jobs, scratch: [], retainedJobIds: ["job-host"] },
+  });
+}
+
+const REPLACEMENT = { podUid: "pod-two", podName: "octogee-gateway-shared-blue-rs-two" };
+
+async function replacedPod(fences: Record<string, unknown> = {}) {
+  let pod = POD;
+  const app = server(seed(fences), () => pod);
+  await scheduleCheckpoint(app).expect(204);
+  pod = REPLACEMENT;
+  const kubernetes = { status: "ready" as const, readyPods: 1, totalPods: 1, observedAt: NOW - 1_000,
+    pods: [{ uid: pod.podUid, name: pod.podName, replicaSetUid: "rs", nodeName: "node", nodePool: "pool", instanceId: "1" }] };
+  await app.store.fleetRegistry.patch(GATEWAY_ID, { kubernetes });
+  await scheduleCheckpoint(app, [], NOW - 50).expect(409);
   return app;
 }
 
-function scheduleCheckpoint(app: express.Express) {
-  return request(app).post("/internal/fleet/schedule-checkpoint").send({
-    gatewayId: GATEWAY_ID, uid: "uid-alice", assignmentEpoch: 3, observedAt: NOW - 100,
-    snapshot: { version: 1, operationId: "checkpoint-alice", agentIds: [AGENT], jobs: [{ id: "job", agentId: AGENT }], scratch: [] },
-  });
+function scheduleRestore(app: express.Express) {
+  return request(app).post("/internal/fleet/schedule-restore").send({ uid: "uid-alice", assignmentEpoch: 3 });
+}
+
+function refusedWith(reason: string) {
+  return { error: "schedule_restore_refused", reason };
 }
 
 describe("gateway checkpoint routes", () => {
@@ -64,4 +86,52 @@ describe("gateway checkpoint routes", () => {
     const response = await scheduleCheckpoint(server(seed({ pendingNativeSchedulerRetirement: { uid: "uid-alice", slug: "alice" } }))).expect(409);
     expect(response.body).toEqual({ error: "schedule_checkpoint_writer_conflict", reason: "user_fenced" });
   });
+
+  it("hands a replacement pod the recorded schedules with their ids and recorded state", async () => {
+    const app = await replacedPod();
+    const { body } = await scheduleRestore(app).expect(200);
+    expect(body.snapshot.jobs).toEqual([JOB]);
+    expect(body.snapshot).not.toHaveProperty("retainedJobIds");
+  });
+
+  it("refuses the pod that recorded the schedules", async () => {
+    await scheduleRestore(server(seed())).expect(409);
+    const app = server(seed());
+    await scheduleCheckpoint(app).expect(204);
+    expect((await scheduleRestore(app).expect(409)).body).toEqual(refusedWith("nothing_to_restore"));
+  });
+
+  it("refuses again once the replacement pod reports every recorded schedule", async () => {
+    const app = await replacedPod();
+    await scheduleRestore(app).expect(200);
+    await scheduleCheckpoint(app, [JOB], NOW - 10).expect(204);
+    expect((await scheduleRestore(app).expect(409)).body).toEqual(refusedWith("nothing_to_restore"));
+  });
+
+  it("refuses an isolated gateway", async () => {
+    const app = await replacedPod();
+    await app.store.gateways.roots.patch(GATEWAY_ID, { gatewayClass: "isolated" });
+    expect((await scheduleRestore(app).expect(409)).body).toEqual(refusedWith("gateway_not_shared"));
+  });
+
+  it("refuses during a planned handoff", async () => {
+    const app = await replacedPod();
+    await app.store.gateways.assignments.patch(GATEWAY_ID, "uid-alice", { state: "quiescing" });
+    expect((await scheduleRestore(app).expect(409)).body).toEqual(refusedWith("assignment_not_serving"));
+  });
+
+  it("refuses during a move", async () => {
+    const app = await replacedPod();
+    await app.store.users.records.setFence("uid-alice", "migration", { migrationId: "move-1" } as never);
+    expect((await scheduleRestore(app).expect(409)).body).toEqual(refusedWith("user_fenced"));
+  });
+
+  it("refuses while a schedule transfer is unresolved", async () => {
+    const app = await replacedPod();
+    await app.store.users.scheduleTransfers.put("uid-alice", {
+      migrationId: "move-1", slug: "alice", sourceGatewayId: "shared-green", targetGatewayId: GATEWAY_ID, records: [], skipped: [], snapshotAt: 1,
+    });
+    expect((await scheduleRestore(app).expect(409)).body).toEqual(refusedWith("schedule_transfer_unresolved"));
+  });
 });
+

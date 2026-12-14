@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -97,8 +98,11 @@ func TestServerHealthMetricsAndRollRosterGate(t *testing.T) {
 type stubIDProvider struct{}
 
 func (stubIDProvider) VerifyBearer(_ context.Context, token string) (auth.VerifiedUser, error) {
-	if token == "good-tok" {
+	switch token {
+	case "good-tok":
 		return auth.VerifiedUser{UID: "uid-1"}, nil
+	case "lookup-unavailable-tok":
+		return auth.VerifiedUser{}, errors.New("user identity broker answered HTTP 503")
 	}
 	return auth.VerifiedUser{}, auth.ErrUserCredentialRejected
 }
