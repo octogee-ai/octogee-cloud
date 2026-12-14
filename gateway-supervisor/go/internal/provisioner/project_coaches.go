@@ -66,7 +66,7 @@ func (d *sharedDelivery) prepareProjectWorkspaces(ctx context.Context, p *source
 func (l *LifecycleService) restoreMountedProjectAgents(ctx context.Context, snap *BrokerUserSnapshot, heldCurrent func() error) error {
 	var projects []string
 	for _, pa := range snap.ProjectAgents {
-		if !pa.GithubBacked || !pa.Enabled || pa.Token == nil || *pa.Token == "" || pa.Status != nil && *pa.Status == "error" {
+		if !pa.GithubBacked || !pa.Active() {
 			continue
 		}
 		projects = append(projects, pa.ProjectID)

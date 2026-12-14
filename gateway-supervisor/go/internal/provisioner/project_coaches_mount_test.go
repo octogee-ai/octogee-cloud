@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -133,5 +134,30 @@ func TestGithubProjectAgentWorksInItsRestoredWorkspace(t *testing.T) {
 		"model", true, func(string) string { return "" })
 	if len(entries) != 1 || entries[0]["workspace"] != "/root/customers/alice/.system/project-coaches/app1" {
 		t.Fatalf("a GitHub-backed project agent must work where its workspace is restored and saved: %v", entries)
+	}
+}
+
+func TestAProjectAgentInErrorIsLeftOutOfEveryMountSelection(t *testing.T) {
+	owner, member, token, failed := "aaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbb", "fixture", "error"
+	agents := []BrokerProjectAgent{
+		{ProjectID: "app1", Enabled: true, Token: &token, MMUserID: &member, GithubBacked: true, Status: &failed},
+		{ProjectID: "app2", Enabled: true, Token: &token, MMUserID: &member},
+	}
+	entries := BuildProjectAgentEntries("alice", "/root/customers/alice", "/root/agents", agents, "model", true, func(string) string { return "" })
+	if len(entries) != 1 || entries[0]["id"] != "octogee-alice-proj-app2-coach" {
+		t.Fatalf("agent entries = %v", entries)
+	}
+	accounts, err := BuildMattermostAccountsMap("alice", &owner, "fixture", agents)
+	if err != nil || accounts["alice-proj-app1"] != nil || accounts["alice-proj-app2"] == nil {
+		t.Fatalf("accounts = %v %v", accounts, err)
+	}
+	for _, binding := range BuildUserBindings("alice", nil, agents) {
+		if binding["agentId"] == "octogee-alice-proj-app1-coach" {
+			t.Fatalf("bindings route to an agent in error: %v", binding)
+		}
+	}
+	roster, err := freshRoster(&BrokerUserSnapshot{Slug: "alice", ProjectAgents: agents})
+	if err != nil || slices.Contains(roster, "octogee-alice-proj-app1-coach") || !slices.Contains(roster, "octogee-alice-proj-app2-coach") {
+		t.Fatalf("fresh roster = %v %v", roster, err)
 	}
 }

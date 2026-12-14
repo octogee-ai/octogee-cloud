@@ -1576,7 +1576,7 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 	keepProjIDs := make(map[string]bool)
 	for _, pa := range snap.ProjectAgents {
 		id := fmt.Sprintf("%s-proj-%s", snap.Slug, pa.ProjectID)
-		if pa.Enabled && pa.Token != nil && *pa.Token != "" {
+		if pa.Active() {
 			setSecrets[id] = *pa.Token
 			keepProjIDs[id] = true
 			_ = os.MkdirAll(filepath.Join(l.AgentsDir, fmt.Sprintf("octogee-%s-proj-%s-coach", snap.Slug, pa.ProjectID), "agent"), 0o755)
