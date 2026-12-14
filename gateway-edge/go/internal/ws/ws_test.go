@@ -3,6 +3,7 @@ package ws
 import (
 	"bytes"
 	"context"
+	"net"
 	"net/http"
 	"strings"
 	"testing"
@@ -120,5 +121,25 @@ func TestUpgradeRouterAuthErrorHeaders(t *testing.T) {
 	}
 	if resp.Header.Get("x-octogee-ws-error") != "POLICY_DENIED" {
 		t.Fatalf("expected POLICY_DENIED header, got %q", resp.Header.Get("x-octogee-ws-error"))
+	}
+}
+
+type discardConn struct{ net.Conn }
+
+func (discardConn) Write(p []byte) (int, error) { return len(p), nil }
+
+func TestClientWriteOfSmallFrameAllocatesNothing(t *testing.T) {
+	if !allocationCountsAreExact {
+		t.Skip("the race detector adds allocations of its own")
+	}
+	c := NewConn(discardConn{}, false, 0)
+	payload := bytes.Repeat([]byte{'x'}, 512)
+	allocs := testing.AllocsPerRun(100, func() {
+		if err := c.WriteBinary(payload); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("client frame write allocated %.0f times, want 0", allocs)
 	}
 }
