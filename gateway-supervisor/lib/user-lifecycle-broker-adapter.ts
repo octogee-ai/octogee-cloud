@@ -2831,6 +2831,7 @@ async function activateImportedUser(
     signal: opts.signal,
     log: ctx.log,
     gatewayClass: ctx.isIsolatedGateway() ? "isolated" : "shared",
+    platformMemorySearch: (agentId) => platformOpenAiEmbeddingsEnabled() ? platformOpenAiEmbeddingMemorySearch(agentId) : undefined,
     ...isolatedActivationPatchOptions({ configuredBuilder, slug, ownerMmUserId, projectSnapshot }),
     onRoutingActivationRequired: (accountIds) => {
       markMattermostRoutingActivationPending(

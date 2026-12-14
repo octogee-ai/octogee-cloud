@@ -174,7 +174,7 @@ func DepartedFromAssigned(present, assigned []string) []string {
 type PollerDeps struct {
 	ListGatewayIDs       func(ctx context.Context) ([]string, error)
 	FetchFleetState      func(ctx context.Context, gatewayID string) (*GatewayFleetState, error)
-	ReadAssignedSlugs    func(ctx context.Context, gatewayID string) ([]string, error)
+	ReadAssignedSlugs    func(ctx context.Context, gatewayIDs []string) (map[string][]string, error)
 	WriteHeartbeat       func(ctx context.Context, gatewayID string, rec GatewayHeartbeatRecord) error
 	OnUnreachable        func(ctx context.Context, gatewayID string)
 	OwnsEviction         func(ctx context.Context, gatewayID string) (bool, error)
@@ -244,22 +244,58 @@ func (p *Poller) PollOnce(ctx context.Context) error {
 		}
 	}
 
-	sem := make(chan struct{}, p.deps.Concurrency)
-	var wg sync.WaitGroup
-	for _, gwID := range gatewayIDs {
-		wg.Add(1)
-		go func(id string) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			p.pollOneGateway(ctx, id, unknownMigrations || movingGateways[id])
-		}(gwID)
+	states := make([]*GatewayFleetState, len(gatewayIDs))
+	var reachable []string
+	p.forEach(gatewayIDs, func(i int, id string) {
+		state, err := p.deps.FetchFleetState(ctx, id)
+		if err != nil || state == nil {
+			if p.deps.OnUnreachable != nil {
+				p.deps.OnUnreachable(ctx, id)
+			}
+			return
+		}
+		states[i] = state
+	})
+	for i, state := range states {
+		if state != nil {
+			reachable = append(reachable, gatewayIDs[i])
+		}
 	}
-	wg.Wait()
+	var assigned map[string][]string
+	if len(reachable) > 0 {
+		assigned, err = p.deps.ReadAssignedSlugs(ctx, reachable)
+		if err != nil {
+			if p.deps.Logger != nil {
+				p.deps.Logger.Error("read assigned slugs failed", servicelogger.Fields{"gatewayIds": reachable, "error": err.Error()})
+			}
+			p.mu.Lock()
+			clear(p.streaks)
+			p.mu.Unlock()
+			return nil
+		}
+	}
+	p.forEach(gatewayIDs, func(i int, id string) {
+		p.applyObservation(ctx, id, states[i], assigned[id], unknownMigrations || movingGateways[id])
+	})
 	return nil
 }
 
-func (p *Poller) pollOneGateway(ctx context.Context, gatewayID string, migrationLocked bool) {
+func (p *Poller) forEach(gatewayIDs []string, fn func(i int, id string)) {
+	sem := make(chan struct{}, p.deps.Concurrency)
+	var wg sync.WaitGroup
+	for i, id := range gatewayIDs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			fn(i, id)
+		}()
+	}
+	wg.Wait()
+}
+
+func (p *Poller) applyObservation(ctx context.Context, gatewayID string, state *GatewayFleetState, assigned []string, migrationLocked bool) {
 	// An interrupted or suppressed observation breaks the departure streak.
 	confirmed := false
 	defer func() {
@@ -269,18 +305,7 @@ func (p *Poller) pollOneGateway(ctx context.Context, gatewayID string, migration
 			p.mu.Unlock()
 		}
 	}()
-	state, err := p.deps.FetchFleetState(ctx, gatewayID)
-	if err != nil || state == nil {
-		if p.deps.OnUnreachable != nil {
-			p.deps.OnUnreachable(ctx, gatewayID)
-		}
-		return
-	}
-	assigned, err := p.deps.ReadAssignedSlugs(ctx, gatewayID)
-	if err != nil {
-		if p.deps.Logger != nil {
-			p.deps.Logger.Error("read assigned slugs failed", servicelogger.Fields{"gatewayId": gatewayID, "error": err.Error()})
-		}
+	if state == nil {
 		return
 	}
 	mounted := IntersectMounted(state.Users, assigned)

@@ -60,6 +60,7 @@ type ModelBrokerTokenStore interface {
 	IssueToken(ctx context.Context, input IssueModelTokenInput) (*IssuedModelToken, error)
 	RevokeGatewayToken(ctx context.Context, gatewayID, provider string, nowMs int64) (bool, error)
 	RevokeOwnerGatewayTokens(ctx context.Context, ownerUID, excludeGatewayID string, nowMs int64) error
+	DeleteExpiredOwnerTokens(ctx context.Context, ownerUID string, nowMs int64) error
 }
 
 type IssueModelTokenInput struct {
@@ -382,16 +383,11 @@ func (s *PlatformStateTokenStore) RevokeGatewayToken(ctx context.Context, gatewa
 }
 
 func (s *PlatformStateTokenStore) RevokeOwnerGatewayTokens(ctx context.Context, ownerUID, excludeGatewayID string, nowMs int64) error {
-	toks, err := s.Store.Access.ListModelBrokerTokensForOwner(ctx, ownerUID, true)
-	if err != nil {
-		return err
-	}
-	for _, tok := range toks {
-		if tok.GatewayID != excludeGatewayID {
-			_ = s.Store.Access.RevokeModelBrokerToken(ctx, tok.TokenHash, nowMs)
-		}
-	}
-	return nil
+	return s.Store.Access.RevokeOwnerModelBrokerTokensOutsideGateway(ctx, ownerUID, excludeGatewayID, nowMs)
+}
+
+func (s *PlatformStateTokenStore) DeleteExpiredOwnerTokens(ctx context.Context, ownerUID string, nowMs int64) error {
+	return s.Store.Access.DeleteExpiredOwnerModelBrokerTokens(ctx, ownerUID, nowMs)
 }
 
 type ModelKeyIssuerDeps struct {

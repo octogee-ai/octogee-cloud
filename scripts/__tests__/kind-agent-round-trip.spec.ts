@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   agentReply,
-  completedActivity,
+  observeActivity,
   fleetJson,
   gatewayReady,
   ledgerEvidence,
@@ -22,13 +22,28 @@ function postList(...posts: Post[]) {
   return { order: posts.map(post => post.id), posts: Object.fromEntries(posts.map(post => [post.id, post])) };
 }
 
-function cluster(overrides: { gateways?: unknown[]; users?: unknown[]; replies?: Post[]; ledger?: unknown[]; activity?: Post[] } = {}) {
+function cluster(overrides: { gateways?: unknown[]; users?: unknown[]; replies?: Post[]; ledger?: unknown[]; activity?: boolean } = {}) {
   let now = SENT_AT - 60_000;
   const calls = { fleet: [] as string[][], sql: [] as Array<{ sql: string; variables: Record<string, string> }>, posts: [] as unknown[], signIn: [] as string[][] };
   const lines: string[] = [];
   let gateways = overrides.gateways ?? [];
   let users = overrides.users ?? [];
+  const socket = {
+    close() { lines.push("closed"); },
+    onmessage: (_message: { data: string }) => {},
+  };
   const deps = {
+    platformApi: async () => ({ post: async (path: string, body: unknown) => {
+      expect(path).toBe("/api/openclaw/ticket");
+      expect(body).toEqual({ channelId: "channel-1" });
+      return { sessionKey: KEY, gatewayId: "shared-a", wsTicket: "a".repeat(36) };
+    } }),
+    routerOrigin: async () => "http://127.0.0.1:1234",
+    openSocket(url: string) {
+      expect(url).toBe("ws://127.0.0.1:1234/g/shared-a/api/openclaw/ws/" + "a".repeat(36));
+      queueMicrotask(() => send(socket, "activity.ready"));
+      return socket;
+    },
     log: (line: string) => lines.push(line),
     clock: { now: () => now, sleep: async (ms: number) => { now += ms; } },
     fleet: (args: string[]) => {
@@ -60,7 +75,7 @@ function cluster(overrides: { gateways?: unknown[]; users?: unknown[]; replies?:
           if (path === "/api/v4/users/username/lin-coach") return { id: BOT, username: "lin-coach" };
           if (path === "/api/v4/users/me/teams") return [{ id: "team-1" }];
           if (path === "/api/v4/teams/team-1/channels/name/lin-coach") return { id: "channel-1" };
-          if (path === "/api/v4/posts/sent/thread") return postList(...(overrides.activity ?? activity()));
+          if (path === "/api/v4/posts/sent/thread") return postList(...(overrides.replies ?? []).filter(post => post.create_at <= now));
           if (path.startsWith("/api/v4/channels/channel-1/posts?since=")) {
             return postList(...(overrides.replies ?? []).filter(post => post.create_at <= now));
           }
@@ -68,6 +83,7 @@ function cluster(overrides: { gateways?: unknown[]; users?: unknown[]; replies?:
         },
         post: async (path: string, body: unknown) => {
           calls.posts.push({ path, body });
+          if (overrides.activity !== false) emitRun(socket, {}, (body as { message: string }).message);
           now = SENT_AT;
           return { id: "sent", create_at: SENT_AT };
         },
@@ -79,33 +95,41 @@ function cluster(overrides: { gateways?: unknown[]; users?: unknown[]; replies?:
 
 const options = { fleet: "octogee-fleet", gateway: "shared-a", user: "lin", model: MODEL, replyTimeoutMs: 300_000, state: "/state/roundtrip" };
 const reply: Post = { id: "reply", root_id: "sent", user_id: BOT, create_at: SENT_AT + 20_000, message: "I can hear you." };
-const query = { channel: "channel-1", prompt: "sent", bot: BOT, reply: reply.id };
-function activity() {
-  const event = (id: string, kind: string, ordinal: number, extra = {}) => ({
-    ...reply, channel_id: query.channel, id, message: kind,
-    props: { octogee: { kind, ordinal, schemaVersion: 3, projectionKind: "run", origin: "human", runId: "run",
-      turnId: "sent", agentId: "lin-coach", mainChannelId: query.channel, mainRootPostId: "sent", inputPostId: "sent",
-      activityRootPostId: "root", ...extra } },
-  });
-  return [
-    event("root", "activity.run-root", 0),
-    event("answer", "agent.answer-commit", 2, { answer: { terminalOutcome: "completed", deliveryOutcome: "delivered", postIds: [reply.id] } }),
-    event("end", "activity.run-complete", 3, { status: "completed" }),
-  ];
+const KEY = "agent:octogee-lin-coach:mattermost:group:channel-1";
+type Sink = { onmessage: (message: { data: string }) => void };
+function send(socket: Sink, event: string, fields = {}) {
+  socket.onmessage({ data: JSON.stringify({ type: "event", event, payload: { sessionKey: KEY, ...fields } }) });
+}
+function emitRun(socket: Sink, end = {}, input = "sent") {
+  const runId = "run";
+  send(socket, "agent", { runId, stream: "lifecycle", seq: 1, data: { phase: "start" } });
+  const content = "Coach prompt " + input;
+  send(socket, "session.message", { runId, message: { role: "user", content } });
+  send(socket, "agent", { runId, stream: "lifecycle", seq: 3, data: { phase: "end" }, ...end });
 }
 
-it("requires one ordered run linked to this bot, prompt and delivered answer", () => {
-  const events = activity();
-  expect(completedActivity(postList(...events.reverse()), query)).toBe(true);
-  for (const key of Object.keys(query)) {
-    expect(completedActivity(postList(...events), { ...query, [key]: "another" })).toBe(false);
+it("requires the selected conversation and an ordered, successful run for this exact prompt", () => {
+  for (const bad of [{ runId: "other" }, { seq: 1 }, { sessionKey: KEY + ":thread:other" }, { data: { phase: "end", aborted: true } }]) {
+    const socket = { onmessage: (_message: { data: string }) => {}, close() {} };
+    const proof = observeActivity(socket, KEY);
+    send(socket, "activity.ready", { sessionKey: "wrong" });
+    expect(proof.ready()).toBe(false);
+    send(socket, "activity.ready");
+    emitRun(socket);
+    proof.arm("sent");
+    expect(proof.completed("sent")).toBe(false);
+    emitRun(socket, bad);
+    expect(proof.completed("sent")).toBe(false);
   }
-  for (const bad of [{runId:"other"}, {activityRootPostId:"other"}, {ordinal:4}, {kind:"activity.text"}]) {
-    const [root, commit, end] = activity();
-    Object.assign(commit.props.octogee, bad);
-    expect(completedActivity(postList(root, commit, end), query)).toBe(false);
-  }
-  expect(agentReply(postList(...events), { botUserId: BOT, after: SENT_AT })).toBeNull();
+});
+
+it("rejects a completed run for another prompt", () => {
+  const socket = { onmessage: (_message: { data: string }) => {}, close() {} };
+  const proof = observeActivity(socket, KEY);
+  send(socket, "activity.ready");
+  proof.arm("matching-reference");
+  emitRun(socket, {}, "unrelated");
+  expect(proof.completed("sent")).toBe(false);
 });
 
 const ledgerRow = { provider: "openrouter", model: "meta/muse-ember", upstreamStatus: 200, totalTokens: 1200, costUsd: 0.0002 };
@@ -157,8 +181,9 @@ describe("kind agent round trip", () => {
   });
 
   it("fails when Coach and billing work but Activity intake does not", async () => {
-    const { deps, calls } = cluster({ replies: [reply], ledger: [ledgerRow], activity: [] });
-    await expect(run(deps, options)).rejects.toThrow("Activity start, answer and completion");
+    const { deps, calls, lines } = cluster({ replies: [reply], ledger: [ledgerRow], activity: false });
+    await expect(run(deps, options)).rejects.toThrow("native Activity start and completion");
+    expect(lines.at(-1)).toBe("closed");
     expect(calls.posts).toHaveLength(1);
   });
 
@@ -225,6 +250,7 @@ describe("agentReply", () => {
     );
 
     expect(agentReply(posts, { botUserId: BOT, after: SENT_AT })?.id).toBe("first");
+    expect(agentReply(postList(reply), { botUserId: BOT, after: SENT_AT, prompt: "different" })).toBeNull();
     expect(agentReply(postList(), { botUserId: BOT, after: SENT_AT })).toBeNull();
   });
 });

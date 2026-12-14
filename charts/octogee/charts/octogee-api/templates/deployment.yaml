@@ -55,6 +55,7 @@ spec:
             - name: http
               containerPort: {{ .Values.port }}
           env:
+            {{- include "octogee.goMemoryLimitEnv" .Values.resources | nindent 12 }}
             - name: NATIVE_SHARED_CONTEXT_WORKER_IMAGE
               value: "{{ .Values.image.repository }}:{{ .Values.image.tag }}@{{ .Values.image.digest }}"
             - name: LOG_LEVEL

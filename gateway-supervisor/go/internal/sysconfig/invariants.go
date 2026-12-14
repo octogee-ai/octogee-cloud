@@ -3,10 +3,12 @@ package sysconfig
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -134,7 +136,8 @@ var (
 		{"platform-vertex", "PLATFORM_VERTEX_BASE_URL"},
 		{"platform-meta", "PLATFORM_META_BASE_URL"},
 	}
-	platformOwnedConnectionKeys = []string{"network", "interactions", "callbackBaseUrl"}
+	platformOwnedConnectionKeys   = []string{"network", "interactions", "callbackBaseUrl"}
+	sharedGatewayAgentEntryFields = [][]string{{"id"}, {"workspace"}, {"agentDir"}, {"model"}}
 )
 
 type PlatformInvariantPolicyError struct {
@@ -948,6 +951,76 @@ func enforcePlatformAgentAccountPolicy(account map[string]any, platformOwned boo
 	}
 }
 
+func ReconcileSharedGatewayMattermostAccount(account map[string]any) (map[string]any, bool) {
+	out := map[string]any{
+		"dmPolicy":           "disabled",
+		"groupPolicy":        "open",
+		"threadSessionScope": "channel",
+		"commands":           map[string]any{"native": false},
+	}
+	for _, key := range []string{"allowFrom", "groupAllowFrom"} {
+		ids := mattermostUserIDs(account[key])
+		if len(ids) == 0 {
+			return nil, false
+		}
+		out[key] = ids
+	}
+	for _, key := range []string{"botToken", "baseUrl"} {
+		if val, ok := account[key]; ok {
+			out[key] = cloneValue(val)
+		}
+	}
+	if enabled, ok := account["enabled"].(bool); ok {
+		out["enabled"] = enabled
+	}
+	maps.Copy(out, mattermostChannelPolicy(account))
+	return out, true
+}
+
+var mattermostChatmodes = []string{"oncall", "onmessage", "onchar"}
+
+func mattermostChannelPolicy(account map[string]any) map[string]any {
+	policy := map[string]any{}
+	if mode, ok := account["chatmode"].(string); ok && slices.Contains(mattermostChatmodes, mode) {
+		policy["chatmode"] = mode
+	}
+	if mention, ok := account["requireMention"].(bool); ok {
+		policy["requireMention"] = mention
+	}
+	if val, ok := account["groups"]; ok && val == nil {
+		policy["groups"] = nil
+	}
+	if groups, ok := account["groups"].(map[string]any); ok {
+		out := map[string]any{}
+		for channelID, raw := range groups {
+			group, ok := raw.(map[string]any)
+			if !ok || (channelID != "*" && !mattermostIDRe.MatchString(channelID)) {
+				continue
+			}
+			entry := map[string]any{}
+			for _, key := range []string{"requireMention", "requireMentionInBotThreads"} {
+				if v, ok := group[key].(bool); ok {
+					entry[key] = v
+				}
+			}
+			out[channelID] = entry
+		}
+		policy["groups"] = out
+	}
+	return policy
+}
+
+func mattermostUserIDs(val any) []any {
+	list, _ := val.([]any)
+	ids := []any{}
+	for _, item := range list {
+		if s, ok := item.(string); ok && mattermostIDRe.MatchString(s) && !slices.Contains(ids, any(s)) {
+			ids = append(ids, s)
+		}
+	}
+	return ids
+}
+
 func secretRefMatches(value any, accountID string) bool {
 	ref, ok := value.(map[string]any)
 	if !ok || ref == nil {
@@ -1102,9 +1175,22 @@ func forceAgentWorkspaceOnly(rec map[string]any) {
 }
 
 func ReconcileSharedGatewayAgentEntry(id string, entry map[string]any) map[string]any {
-	agent := cloneValue(entry).(map[string]any)
+	agent := map[string]any{}
+	for _, field := range append(slices.Clone(sharedGatewayAgentEntryFields), agentProjectionFields...) {
+		if val, ok := readField(entry, field); ok {
+			writeField(agent, field, val, true)
+		}
+	}
+	tools := map[string]any{}
+	if deny, ok := readField(entry, []string{"tools", "deny"}); ok {
+		tools["deny"] = cloneValue(deny)
+	}
+	agent["tools"] = tools
 	forceAgentWorkspaceOnly(agent)
 	forceAgentToolPolicy(agent, id)
+	if identity.ParseAgentID(id).Kind == identity.AgentKindProject {
+		agent["tools"].(map[string]any)["exec"] = map[string]any{"mode": "deny", "host": "node"}
+	}
 	return agent
 }
 

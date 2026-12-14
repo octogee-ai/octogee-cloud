@@ -299,7 +299,12 @@ func TestAgentExportsCaptureAndHandler(t *testing.T) {
 	_ = os.MkdirAll(filepath.Join(tmp, ".files"), 0o755)
 	_ = os.WriteFile(filepath.Join(tmp, ".files", "manifest.json"), []byte("{}"), 0o644)
 
-	files, err := CaptureLocalExportFiles(tmp, true)
+	pinned, err := os.OpenRoot(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pinned.Close()
+	files, _, err := capturePinnedFiles(pinned, true, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}

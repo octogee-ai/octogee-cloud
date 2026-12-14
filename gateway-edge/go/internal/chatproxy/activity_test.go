@@ -3,6 +3,7 @@ package chatproxy
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -280,6 +281,47 @@ func TestActivityCanonicalVectors(t *testing.T) {
 			_, _, err := activityRoute(r)
 			if (err == nil) != tc.ok {
 				t.Fatalf("route error %v", err)
+			}
+		})
+	}
+}
+
+func TestActivityAttachmentSensitivityAcrossChunkBoundaries(t *testing.T) {
+	filler := func(n int) string { return strings.Repeat("lorem ipsum dolor sit amet ", n/27+1)[:n] }
+	secret := " ghp_ABCDEFGHIJKLMNOPQRSTUVWX0123 "
+	cases := []struct {
+		name      string
+		body      string
+		sensitive bool
+		err       string
+	}{
+		{"plain text over several chunks", filler(3*attachmentChunk + 100), false, ""},
+		{"secret straddling the first chunk boundary", filler(attachmentChunk-10) + secret + filler(attachmentChunk), true, ""},
+		{"secret straddling a later chunk boundary", filler(2*attachmentChunk-5) + secret + filler(100), true, ""},
+		{"secret after a rune split across the boundary", filler(attachmentChunk-1) + "é " + secret + filler(100), true, ""},
+		{"private key marker split across the boundary", filler(attachmentChunk-6) + "PRIVATE KEY-----" + filler(100), true, ""},
+		{"invalid encoding", filler(attachmentChunk-1) + "\xff" + filler(10), false, "invalid_attachment_encoding"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var d activityDetail
+			defer d.close()
+			err := d.read(bytes.NewReader([]byte(tc.body)))
+			if tc.err != "" {
+				var problem activityProblem
+				if !errors.As(err, &problem) || problem.code != tc.err {
+					t.Fatalf("read error = %v, want %s", err, tc.err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("read: %v", err)
+			}
+			if d.sensitive != tc.sensitive {
+				t.Fatalf("sensitive = %v, want %v", d.sensitive, tc.sensitive)
+			}
+			if d.length != int64(len(tc.body)) || d.digest != digest([]byte(tc.body)) {
+				t.Fatalf("length %d digest %s do not match the body", d.length, d.digest)
 			}
 		})
 	}
