@@ -22,6 +22,7 @@ type fakeMobileTransport struct {
 	rejectAuth  bool
 	rejectHello bool
 	connectErr  error
+	observed    []string
 	notServing  bool
 }
 
@@ -45,6 +46,31 @@ func (f *fakeMobileTransport) AcceptFrame(_ context.Context, frame map[string]an
 	}
 	frame["accepted"] = true
 	return frame, nil
+}
+
+func (f *fakeMobileTransport) PrepareRequest(_ context.Context, frame map[string]any) (map[string]any, error) {
+	params, _ := frame["params"].(map[string]any)
+	if params["sessionKey"] == "refused" {
+		return nil, errors.New("refused")
+	}
+	if params["sessionKey"] == "main" {
+		params["sessionKey"] = "agent:coach:canonical"
+	}
+	return frame, nil
+}
+
+func (f *fakeMobileTransport) ObserveRequest(frame map[string]any) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.observed = append(f.observed, frame["method"].(string))
+	return nil
+}
+
+func (f *fakeMobileTransport) ProjectFrame(frame map[string]any) map[string]any {
+	if payload, ok := frame["payload"].(map[string]any); ok && payload["sessionKey"] == "agent:coach:canonical" {
+		payload["sessionKey"] = "main"
+	}
+	return frame
 }
 
 func (f *fakeMobileTransport) Authorize(context.Context) error {
@@ -89,6 +115,13 @@ func newMobileBridgeFixture(t *testing.T, transport *fakeMobileTransport) *mobil
 				_ = c.WriteText(`{"type":"res","id":"` + req.ID + `","ok":true,"payload":{"type":"hello-ok","auth":{"role":"operator","scopes":["operator.admin"],"deviceToken":"native-device-token"},"features":{"methods":["status","desktop.observe"]}}}`)
 			case "desktop.observe":
 				_ = c.WriteText(`{"type":"res","id":"` + req.ID + `","ok":true,"payload":{"transport":"rfb","wsPath":"/desktop/observe?token=native","expiresAtMs":4102444800000}}`)
+			default:
+				var frame struct {
+					Params map[string]any `json:"params"`
+				}
+				_ = json.Unmarshal(data, &frame)
+				reply, _ := json.Marshal(map[string]any{"type": "res", "id": req.ID, "ok": true, "payload": map[string]any{"sessionKey": frame.Params["sessionKey"]}})
+				_ = c.WriteText(string(reply))
 			}
 		}
 	})}
@@ -252,6 +285,29 @@ func TestMobileBridgeClosesWhenTheTransportRejectsAFrame(t *testing.T) {
 	_ = f.browser.WriteText(`{"type":"req","id":"c1","method":"connect","params":{}}`)
 	if reason := closeReason(t, f.browser); !strings.Contains(reason, "transport-rejected") {
 		t.Fatalf("close %q", reason)
+	}
+}
+
+func TestMobileBridgeMapsThePhonesSessionKeysBothWays(t *testing.T) {
+	transport := &fakeMobileTransport{role: "operator"}
+	f := newMobileBridgeFixture(t, transport)
+	f.connect(t)
+	f.upstream(t)
+	_ = f.browser.WriteText(`{"type":"req","id":"r1","method":"chat.history","params":{"sessionKey":"main"}}`)
+	if sent := f.upstream(t); !strings.Contains(sent, `"sessionKey":"agent:coach:canonical"`) {
+		t.Fatalf("gateway received %s", sent)
+	}
+	if reply := f.read(t); reply["payload"].(map[string]any)["sessionKey"] != "main" {
+		t.Fatalf("phone received %v", reply)
+	}
+	_ = f.browser.WriteText(`{"type":"req","id":"r2","method":"chat.history","params":{"sessionKey":"refused"}}`)
+	if reply := f.read(t); reply["ok"] != false || reply["id"] != "r2" {
+		t.Fatalf("refused request reply %v", reply)
+	}
+	transport.mu.Lock()
+	defer transport.mu.Unlock()
+	if strings.Join(transport.observed, ",") != "chat.history" {
+		t.Fatalf("observed %v", transport.observed)
 	}
 }
 

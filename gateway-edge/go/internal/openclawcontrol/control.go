@@ -1549,6 +1549,9 @@ type MobileTransport interface {
 	PrepareConnect(ctx context.Context, frame map[string]any, nonce string) (string, error)
 	AcceptFrame(ctx context.Context, frame map[string]any) (map[string]any, error)
 	Authorize(ctx context.Context) error
+	PrepareRequest(ctx context.Context, frame map[string]any) (map[string]any, error)
+	ObserveRequest(frame map[string]any) error
+	ProjectFrame(frame map[string]any) map[string]any
 }
 
 func (s *Surface) BridgeMobileSocket(browser *ws.Conn, r *http.Request, sess Session, mobile MobileTransport) {
@@ -1875,7 +1878,7 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 				if req != nil && req.method == "desktop.observe" {
 					outFrame = withoutDesktopPath(outFrame)
 				}
-				raw, _ := json.Marshal(outFrame)
+				raw, _ := json.Marshal(mobile.ProjectFrame(outFrame))
 				if err := browser.WriteText(string(raw)); err != nil {
 					closeBoth("browser-closed")
 					return
@@ -2016,6 +2019,14 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 				s.recordPolicy(dec.Reason)
 				continue
 			}
+			if mobile != nil {
+				prepared, err := mobile.PrepareRequest(ctx, dec.Outbound)
+				if err != nil {
+					_ = browser.WriteText(PolicyErrorJSON(id, "mobile-request-rejected"))
+					continue
+				}
+				dec.Outbound = prepared
+			}
 			if IsMutationCategory(dec.Category) && !s.opts.Limiter.ConsumeMutation(resID) {
 				_ = browser.WriteText(PolicyErrorJSON(id, "rate-limited"))
 				s.recordRPC(dec.Category, "rate_limited")
@@ -2072,6 +2083,12 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 			mu.Lock()
 			pending[id] = pr
 			mu.Unlock()
+			if mobile != nil {
+				if err := mobile.ObserveRequest(dec.Outbound); err != nil {
+					closeBoth("transport-rejected")
+					return
+				}
+			}
 			outboundBytes, _ := json.Marshal(dec.Outbound)
 			if err := upstream.WriteText(string(outboundBytes)); err != nil {
 				closeBoth("upstream-unavailable")

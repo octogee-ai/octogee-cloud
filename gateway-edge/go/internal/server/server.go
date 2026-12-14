@@ -697,21 +697,24 @@ func New(cfg Config) (*Server, error) {
 		RPC:       mobileRPC,
 		Log:       func(message string, fields map[string]any) { logger.Warn(message, fields) },
 	}))
+	mobileEnrollments := mobilegateway.NewEnrollments()
 	mobileResourceH := mobilegateway.NewResourceHandler(mobilegateway.ResourceOptions{
-		GatewayID: gatewayID,
-		Getenv:    getenv,
-		Broker:    mobileBroker,
-		RPC:       mobileRPC,
-		Log:       func(message string, fields map[string]any) { logger.Warn(message, fields) },
+		Enrollments: mobileEnrollments,
+		GatewayID:   gatewayID,
+		Getenv:      getenv,
+		Broker:      mobileBroker,
+		RPC:         mobileRPC,
+		Log:         func(message string, fields map[string]any) { logger.Warn(message, fields) },
 	})
 	if controlSurface != nil {
 		mobilegateway.AttachSocket(wsRouter, mobilegateway.SocketOptions{
-			TrustHops: trustHops,
-			GatewayID: gatewayID,
-			Getenv:    getenv,
-			Broker:    mobileBroker,
-			RPC:       mobileRPC,
-			Surface:   controlSurface,
+			GatewayID:   gatewayID,
+			Getenv:      getenv,
+			Broker:      mobileBroker,
+			RPC:         mobileRPC,
+			Surface:     controlSurface,
+			Enrollments: mobileEnrollments,
+			TrustHops:   trustHops,
 		})
 	}
 

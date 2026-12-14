@@ -41,6 +41,7 @@ type ResourceOptions struct {
 	Broker                Broker
 	RPC                   RPC
 	Limiter               *openclawcontrol.ResourceLimiter
+	Enrollments           *Enrollments
 	Client                *http.Client
 	AuthorizationInterval time.Duration
 	IdleTimeout           time.Duration
@@ -81,6 +82,9 @@ func classify(path, gatewayID string) resource {
 func NewResourceHandler(opts ResourceOptions) http.Handler {
 	if opts.Limiter == nil {
 		opts.Limiter = openclawcontrol.NewResourceLimiter()
+	}
+	if opts.Enrollments == nil {
+		opts.Enrollments = NewEnrollments()
 	}
 	if opts.Client == nil {
 		opts.Client = &http.Client{Transport: &http.Transport{ResponseHeaderTimeout: 30 * time.Second}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -150,7 +154,7 @@ func access(ctx context.Context, opts ResourceOptions, id, token string, res res
 	if binding.State != "active" {
 		return nil, errInactive
 	}
-	if err := checkNative(ctx, opts.Broker, opts.RPC, binding, "operator"); err != nil {
+	if err := checkNative(ctx, opts.Broker, opts.RPC, opts.Enrollments, binding, "operator"); err != nil {
 		return nil, err
 	}
 	if token != "" {
@@ -189,7 +193,7 @@ func reauthorize(ctx context.Context, opts ResourceOptions, binding *Binding, to
 	if current.State != "active" {
 		return errInactive
 	}
-	return checkNative(ctx, opts.Broker, opts.RPC, current, "operator")
+	return checkNative(ctx, opts.Broker, opts.RPC, opts.Enrollments, current, "operator")
 }
 
 func proxy(w http.ResponseWriter, r *http.Request, opts ResourceOptions, binding *Binding, token string, cookies []string, res resource) {

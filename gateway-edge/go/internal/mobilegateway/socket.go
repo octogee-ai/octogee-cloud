@@ -12,13 +12,14 @@ import (
 )
 
 type SocketOptions struct {
-	GatewayID string
-	Getenv    func(string) string
-	Broker    Broker
-	RPC       RPC
-	Surface   *openclawcontrol.Surface
-	Now       func() time.Time
-	TrustHops int
+	GatewayID   string
+	Getenv      func(string) string
+	Broker      Broker
+	RPC         RPC
+	Surface     *openclawcontrol.Surface
+	Enrollments *Enrollments
+	Now         func() time.Time
+	TrustHops   int
 }
 
 type candidates struct {
@@ -66,6 +67,9 @@ func socketRoute(r *http.Request, gatewayID string) (string, string, bool) {
 func AttachSocket(router *ws.UpgradeRouter, opts SocketOptions) {
 	if opts.Now == nil {
 		opts.Now = time.Now
+	}
+	if opts.Enrollments == nil {
+		opts.Enrollments = NewEnrollments()
 	}
 	held := &candidates{enrollments: map[string]int{}, addresses: map[string]int{}}
 	var pending sync.Map
@@ -118,7 +122,8 @@ func AttachSocket(router *ws.UpgradeRouter, opts SocketOptions) {
 				return
 			}
 			b := grant.binding
-			t := newTransport(b, opts.Broker, opts.RPC, opts.Now, origin, "/g/"+opts.GatewayID+"/openclaw/mobile/"+b.ID, func(reason string) {
+			defer opts.Enrollments.register(b.ID, conn)()
+			t := newTransport(b, opts.Broker, opts.RPC, opts.Enrollments, opts.Now, origin, "/g/"+opts.GatewayID+"/openclaw/mobile/"+b.ID, func(reason string) {
 				_ = conn.WriteClose(ws.ClosePolicyViolation, reason)
 				conn.Terminate()
 			})

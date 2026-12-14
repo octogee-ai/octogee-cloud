@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 )
@@ -21,15 +22,34 @@ type transport struct {
 	publicURL string
 	closeConn func(reason string)
 	timer     *time.Timer
+	enroll    *Enrollments
+	aliases   map[string]string
+	mutations map[string]*mutation
 }
 
-func newTransport(binding *Binding, broker Broker, rpc RPC, now func() time.Time, origin, basePath string, closeConn func(string)) *transport {
-	t := &transport{broker: broker, rpc: rpc, now: now, binding: binding, basePath: basePath, publicURL: origin + basePath, closeConn: closeConn}
+type mutation struct {
+	method string
+	params map[string]any
+	finish func()
+}
+
+func newTransport(binding *Binding, broker Broker, rpc RPC, enroll *Enrollments, now func() time.Time, origin, basePath string, closeConn func(string)) *transport {
+	t := &transport{broker: broker, rpc: rpc, enroll: enroll, now: now, binding: binding, basePath: basePath, publicURL: origin + basePath,
+		closeConn: closeConn, aliases: map[string]string{}, mutations: map[string]*mutation{}}
 	t.timer = time.AfterFunc(10*time.Second, func() { closeConn("mobile-handshake-timeout") })
 	return t
 }
 
-func (t *transport) stop() { t.timer.Stop() }
+func (t *transport) stop() {
+	t.timer.Stop()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, m := range t.mutations {
+		if m.finish != nil {
+			m.finish()
+		}
+	}
+}
 
 func (t *transport) Role() string {
 	t.mu.Lock()
@@ -53,7 +73,7 @@ func (t *transport) PrepareConnect(ctx context.Context, frame map[string]any, no
 		if proof.DeviceID != binding.DeviceID || proof.PublicKey != binding.PublicKey {
 			return "", errors.New("mobile-key-mismatch")
 		}
-		if err := checkNative(ctx, t.broker, t.rpc, binding, proof.Role); err != nil {
+		if err := checkNative(ctx, t.broker, t.rpc, t.enroll, binding, proof.Role); err != nil {
 			return "", err
 		}
 	} else {
@@ -75,9 +95,21 @@ func (t *transport) PrepareConnect(ctx context.Context, frame map[string]any, no
 
 func (t *transport) AcceptFrame(ctx context.Context, frame map[string]any) (map[string]any, error) {
 	payload, _ := frame["payload"].(map[string]any)
+	id, _ := frame["id"].(string)
 	t.mu.Lock()
 	proof := t.proof
+	m := t.mutations[id]
+	delete(t.mutations, id)
 	t.mu.Unlock()
+	if m != nil {
+		err := t.acceptMutation(ctx, m, frame, payload)
+		if m.finish != nil {
+			m.finish()
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
 	if payload == nil || payload["type"] != "hello-ok" || proof == nil {
 		return frame, nil
 	}
@@ -174,7 +206,198 @@ func (t *transport) Authorize(ctx context.Context) error {
 	t.binding = binding
 	t.mu.Unlock()
 	if proof != nil && connected {
-		return checkNative(ctx, t.broker, t.rpc, binding, proof.Role)
+		return checkNative(ctx, t.broker, t.rpc, t.enroll, binding, proof.Role)
 	}
 	return nil
+}
+
+func (t *transport) acceptMutation(ctx context.Context, m *mutation, frame, payload map[string]any) error {
+	t.mu.Lock()
+	binding := t.binding
+	t.mu.Unlock()
+	if frame["ok"] != true || m.params["deviceId"] != binding.DeviceID {
+		return nil
+	}
+	if m.method != "device.token.rotate" {
+		return t.enroll.revoke(ctx, t.broker, binding.ID, 0)
+	}
+	token, isToken := payload["token"].(string)
+	if payload["tokenDelivery"] == "withheld-cross-device" && payload["token"] == nil {
+		return t.enroll.revoke(ctx, t.broker, binding.ID, 25*time.Millisecond)
+	}
+	rotatedAt, _ := integer(payload["rotatedAtMs"])
+	if !isToken {
+		return errors.New("Invalid native token rotation")
+	}
+	fields := map[string]any{"deviceId": binding.DeviceID}
+	if m.params["role"] == "node" {
+		fields["nodeTokenIssuedAtMs"] = rotatedAt
+	} else {
+		scopes := []string{}
+		raw, _ := payload["scopes"].([]any)
+		for _, s := range raw {
+			if str, ok := s.(string); ok {
+				scopes = append(scopes, str)
+			}
+		}
+		fields["httpTokens"] = []HTTPToken{{Hash: Digest(token), Scopes: scopes, IssuedAtMs: rotatedAt}}
+	}
+	updated, err := t.broker.Call(ctx, "tokens", binding.ID, fields)
+	if err != nil {
+		return err
+	}
+	t.mu.Lock()
+	t.binding = updated
+	t.mu.Unlock()
+	return nil
+}
+
+func (t *transport) ObserveRequest(frame map[string]any) error {
+	id, _ := frame["id"].(string)
+	method, _ := frame["method"].(string)
+	if id == "" || (method != "device.pair.remove" && method != "device.token.revoke" && method != "device.token.rotate") {
+		return nil
+	}
+	params, _ := frame["params"].(map[string]any)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.mutations) >= 64 {
+		return errors.New("mobile-mutation-limit")
+	}
+	m := &mutation{method: method, params: params}
+	if method == "device.token.rotate" && params["deviceId"] == t.binding.DeviceID {
+		done := t.enroll.beginRotation(t.binding.ID)
+		timer := time.AfterFunc(30*time.Second, func() {
+			t.closeConn("mobile-rotation-timeout")
+			done()
+		})
+		m.finish = func() {
+			timer.Stop()
+			done()
+		}
+	}
+	if previous := t.mutations[id]; previous != nil && previous.finish != nil {
+		previous.finish()
+	}
+	t.mutations[id] = m
+	return nil
+}
+
+func sessionField(params map[string]any) string {
+	if _, ok := params["sessionKey"].(string); ok {
+		return "sessionKey"
+	}
+	if _, ok := params["key"].(string); ok {
+		return "key"
+	}
+	return ""
+}
+
+func defaultAgent(sessionKey, deviceID, workspaceSlug string) string {
+	if sessionKey == "main" {
+		return "octogee-" + workspaceSlug + "-coach"
+	}
+	parts := strings.Split(sessionKey, ":")
+	if len(parts) != 3 || parts[0] != "agent" || (parts[2] != "main" && parts[2] != "node-"+deviceID[:12]) {
+		return ""
+	}
+	if parts[1] == "main" {
+		return "octogee-" + workspaceSlug + "-coach"
+	}
+	return parts[1]
+}
+
+func (t *transport) PrepareRequest(ctx context.Context, frame map[string]any) (map[string]any, error) {
+	params, _ := frame["params"].(map[string]any)
+	t.mu.Lock()
+	proof, binding := t.proof, t.binding
+	t.mu.Unlock()
+	field := sessionField(params)
+	if params == nil || proof == nil || field == "" {
+		return frame, nil
+	}
+	key := params[field].(string)
+	agentID := defaultAgent(key, proof.DeviceID, binding.WorkspaceSlug)
+	if agentID == "" {
+		t.mu.Lock()
+		if _, aliased := t.aliases[key]; aliased {
+			t.aliases[key] = key
+		}
+		t.mu.Unlock()
+		return frame, nil
+	}
+	resolved, err := t.broker.Call(ctx, "session", binding.ID, map[string]any{"agentId": agentID})
+	if err != nil {
+		return nil, err
+	}
+	if !strings.HasPrefix(resolved.ResolvedSessionKey, "agent:"+agentID+":mattermost:") {
+		return nil, errors.New("Invalid mobile conversation route")
+	}
+	t.mu.Lock()
+	if _, known := t.aliases[resolved.ResolvedSessionKey]; len(t.aliases) >= 64 && !known {
+		t.mu.Unlock()
+		return nil, errors.New("Mobile conversation limit exceeded")
+	}
+	t.aliases[resolved.ResolvedSessionKey] = key
+	t.mu.Unlock()
+	nextParams := make(map[string]any, len(params)+1)
+	for k, v := range params {
+		nextParams[k] = v
+	}
+	nextParams[field] = resolved.ResolvedSessionKey
+	if params["agentId"] == "main" {
+		nextParams["agentId"] = agentID
+	}
+	out := make(map[string]any, len(frame))
+	for k, v := range frame {
+		out[k] = v
+	}
+	out["params"] = nextParams
+	return out, nil
+}
+
+func (t *transport) ProjectFrame(frame map[string]any) map[string]any {
+	payload, _ := frame["payload"].(map[string]any)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if payload == nil || len(t.aliases) == 0 {
+		return frame
+	}
+	project := func(value map[string]any) map[string]any {
+		out := make(map[string]any, len(value))
+		for k, v := range value {
+			out[k] = v
+		}
+		for _, field := range []string{"key", "sessionKey"} {
+			if key, ok := value[field].(string); ok {
+				if alias, aliased := t.aliases[key]; aliased {
+					out[field] = alias
+				}
+			}
+		}
+		return out
+	}
+	result := project(payload)
+	for _, field := range []string{"session", "sessionInfo"} {
+		if info, ok := payload[field].(map[string]any); ok {
+			result[field] = project(info)
+		}
+	}
+	if sessions, ok := payload["sessions"].([]any); ok {
+		projected := make([]any, len(sessions))
+		for i, entry := range sessions {
+			if session, ok := entry.(map[string]any); ok {
+				projected[i] = project(session)
+			} else {
+				projected[i] = entry
+			}
+		}
+		result["sessions"] = projected
+	}
+	out := make(map[string]any, len(frame))
+	for k, v := range frame {
+		out[k] = v
+	}
+	out["payload"] = result
+	return out
 }

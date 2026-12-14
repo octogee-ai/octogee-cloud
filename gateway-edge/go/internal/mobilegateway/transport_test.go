@@ -42,6 +42,20 @@ func (b *pairingBroker) Call(_ context.Context, op, id string, fields map[string
 		b.binding.State = "active"
 	case "revoke":
 		b.binding.State = "revoked"
+	case "tokens":
+		if v, ok := fields["httpTokens"].([]HTTPToken); ok {
+			b.binding.HTTPTokens = v
+		}
+		if v, ok := fields["nodeTokenIssuedAtMs"].(int64); ok {
+			b.binding.NodeTokenIssuedAtMs = v
+		}
+	case "session":
+		if !strings.HasPrefix(fields["agentId"].(string), "octogee-"+b.binding.WorkspaceSlug+"-") {
+			return nil, errors.New("mobile-agent-forbidden")
+		}
+		out := b.binding
+		out.ResolvedSessionKey = "agent:" + fields["agentId"].(string) + ":mattermost:group:" + strings.Repeat("c", 26)
+		return &out, nil
 	}
 	out := b.binding
 	return &out, nil
@@ -61,6 +75,9 @@ type pairingFixture struct {
 	paired      []any
 	omitHandoff bool
 	connects    chan map[string]any
+	requests    chan map[string]any
+	withhold    bool
+	rotation    chan struct{}
 	browserLn   *ws.PipeListener
 }
 
@@ -73,6 +90,7 @@ func newPairingFixture(t *testing.T) *pairingFixture {
 			BootstrapHash: Digest("bootstrap"), HTTPTokens: []HTTPToken{},
 		}},
 		connects: make(chan map[string]any, 8),
+		requests: make(chan map[string]any, 8),
 	}
 	native := ws.NewPipeListener()
 	t.Cleanup(func() { _ = native.Close() })
@@ -132,6 +150,7 @@ func (f *pairingFixture) serveNative(w http.ResponseWriter, r *http.Request) {
 		var frame map[string]any
 		_ = json.Unmarshal(data, &frame)
 		if frame["method"] != "connect" {
+			f.answer(c, frame)
 			continue
 		}
 		f.connects <- frame
@@ -245,7 +264,7 @@ func TestMobileSocketPairsAPhoneThroughItsNodeAndOperatorConnections(t *testing.
 	f.mu.Lock()
 	f.paired = []any{}
 	f.mu.Unlock()
-	if reason := closedWith(t, operator); reason != "capability-revoked" {
+	if reason := closedWith(t, operator); reason != "capability-revoked" && reason != "mobile-device-revoked" {
 		t.Fatalf("close %q", reason)
 	}
 	if f.broker.binding.State != "revoked" {
@@ -345,4 +364,31 @@ func TestMobileSocketRefusesUpgradesOutsideAnEnrollment(t *testing.T) {
 	if reason := closedWith(t, c); reason != "invalid-mobile-path" {
 		t.Fatalf("close %q", reason)
 	}
+}
+
+func (f *pairingFixture) answer(c *ws.Conn, frame map[string]any) {
+	f.requests <- frame
+	p, _ := frame["params"].(map[string]any)
+	payload := map[string]any{"ok": true}
+	switch frame["method"] {
+	case "chat.history":
+		payload = map[string]any{"sessionKey": p["sessionKey"], "sessions": []any{map[string]any{"key": p["sessionKey"]}}}
+	case "device.token.rotate":
+		f.mu.Lock()
+		for _, tok := range f.paired[0].(map[string]any)["tokens"].([]any) {
+			if tok.(map[string]any)["role"] == p["role"] {
+				tok.(map[string]any)["rotatedAtMs"] = 2
+			}
+		}
+		f.mu.Unlock()
+		if f.rotation != nil {
+			<-f.rotation
+		}
+		payload = map[string]any{"token": "rotated-" + p["role"].(string), "role": p["role"], "rotatedAtMs": 2, "scopes": []any{"operator.admin"}}
+		if f.withhold {
+			payload = map[string]any{"role": p["role"], "tokenDelivery": "withheld-cross-device"}
+		}
+	}
+	reply, _ := json.Marshal(map[string]any{"type": "res", "id": frame["id"], "ok": true, "payload": payload})
+	_ = c.WriteText(string(reply))
 }
