@@ -29,6 +29,9 @@ func (*restoreScheduler) ConfigGet(context.Context) (ConfigGetResult, error) {
 
 func (s *restoreScheduler) SchedulerMigration(_ context.Context, b map[string]any) (map[string]any, error) {
 	phase := b["phase"].(string)
+	if _, scoped := b["agentIds"]; phase == "activate" && !scoped {
+		return nil, errors.New("Cron migration requires an exact nonempty agentIds scope")
+	}
 	s.phases = append(s.phases, phase)
 	switch phase {
 	case "stage":
@@ -104,7 +107,7 @@ func TestScheduleObserverRestoresRecordedSchedules(t *testing.T) {
 	}
 	t.Run("stages and activates the recorded schedules, then reports them", func(t *testing.T) {
 		rpc, deps, lines, _ := setup(t)
-		settled := &settledOwners{owners: map[string]settledCapture{}, logged: map[string]bool{}}
+		settled := &settledOwners{owners: map[string]settledCapture{}, logged: map[string]bool{}, resolved: map[string]bool{}}
 		if err := checkpointGatewaySchedules(t.Context(), deps, "", settled); err != nil {
 			t.Fatal(err)
 		}
@@ -118,7 +121,7 @@ func TestScheduleObserverRestoresRecordedSchedules(t *testing.T) {
 	t.Run("stages nothing on a conflict and tries again only in a new generation", func(t *testing.T) {
 		rpc, deps, lines, restores := setup(t)
 		rpc.conflict = true
-		settled := &settledOwners{owners: map[string]settledCapture{}, logged: map[string]bool{}}
+		settled := &settledOwners{owners: map[string]settledCapture{}, logged: map[string]bool{}, resolved: map[string]bool{}}
 		if err := checkpointGatewaySchedules(t.Context(), deps, "", settled); err != nil {
 			t.Fatal(err)
 		}
@@ -144,7 +147,7 @@ func TestScheduleObserverRestoresRecordedSchedules(t *testing.T) {
 	t.Run("aborts a staged restore the scheduler cannot activate", func(t *testing.T) {
 		rpc, deps, lines, _ := setup(t)
 		rpc.stuck = true
-		settled := &settledOwners{owners: map[string]settledCapture{}, logged: map[string]bool{}}
+		settled := &settledOwners{owners: map[string]settledCapture{}, logged: map[string]bool{}, resolved: map[string]bool{}}
 		if err := checkpointGatewaySchedules(t.Context(), deps, "", settled); err != nil {
 			t.Fatal(err)
 		}

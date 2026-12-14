@@ -91,9 +91,7 @@ describe("gateway checkpoint routes", () => {
     const app = await replacedPod();
     const { body } = await scheduleRestore(app).expect(200);
     expect(body.snapshot.jobs).toEqual([JOB]);
-    expect(body.snapshot.operationId).toMatch(/^restore-[0-9a-f]{32}$/u);
     expect(body.snapshot).not.toHaveProperty("retainedJobIds");
-    expect((await scheduleRestore(app).expect(200)).body.snapshot.operationId).toBe(body.snapshot.operationId);
   });
 
   it("refuses the pod that recorded the schedules", async () => {

@@ -1,10 +1,7 @@
 package fleetbroker
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"time"
@@ -13,15 +10,6 @@ import (
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
-
-func scheduleRestoreOperationID(gw, uid string, epoch int64, podUID string) string {
-	var key bytes.Buffer
-	enc := json.NewEncoder(&key)
-	enc.SetEscapeHTML(false)
-	_ = enc.Encode([]any{gw, uid, epoch, podUID})
-	sum := sha256.Sum256(bytes.TrimSuffix(key.Bytes(), []byte("\n")))
-	return "restore-" + hex.EncodeToString(sum[:])[:32]
-}
 
 func scheduleRestore(ctx context.Context, tx FleetBrokerStore, b middleware.BoundTenant, uid string, epoch, now int64) (map[string]any, string, error) {
 	gw := b.GatewayID
@@ -73,7 +61,6 @@ func scheduleRestore(ctx context.Context, tx FleetBrokerStore, b middleware.Boun
 		return nil, "nothing_to_restore", nil
 	}
 	delete(recorded, "retainedJobIds")
-	recorded["operationId"] = scheduleRestoreOperationID(gw, uid, epoch, b.PodUID)
 	return recorded, "", nil
 }
 

@@ -224,10 +224,6 @@ export type GatewayScheduleRestoreRefusal =
 
 export type GatewayScheduleRestore = { snapshot: NativeScheduleCheckpoint } | GatewayScheduleRestoreRefusal;
 
-export function scheduleRestoreOperationId(gatewayId: string, uid: string, assignmentEpoch: number, podUid: string): string {
-  return `restore-${createHash("sha256").update(JSON.stringify([gatewayId, uid, assignmentEpoch, podUid])).digest("hex").slice(0, 32)}`;
-}
-
 export async function readGatewayScheduleRestore(input: GatewayWriterScope): Promise<GatewayScheduleRestore> {
   const { store, gatewayId, uid, assignmentEpoch, pod } = input;
   return store.transaction({ label: "gateway-schedule-checkpoint.restore" }, async (tx): Promise<GatewayScheduleRestore> => {
@@ -245,7 +241,7 @@ export async function readGatewayScheduleRestore(input: GatewayWriterScope): Pro
       return "nothing_to_restore";
     }
     const { retainedJobIds: _retained, ...portable } = recorded;
-    return { snapshot: { ...portable, operationId: scheduleRestoreOperationId(gatewayId, uid, assignmentEpoch, pod.podUid) } };
+    return { snapshot: portable };
   });
 }
 

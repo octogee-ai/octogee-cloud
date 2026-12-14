@@ -45,7 +45,7 @@ func TestScheduleRestoreForReplacementPod(t *testing.T) {
 			t.Fatal(r)
 		}
 	}
-	t.Run("returns the recorded schedules with their ids and state under an operation for the replacement pod", func(t *testing.T) {
+	t.Run("returns the recorded schedules with their ids and state to the replacement pod", func(t *testing.T) {
 		s, post := setup(t)
 		s.users["u1"].ScheduleCheckpoint["snapshot"].(map[string]any)["retainedJobIds"] = []any{"job-host"}
 		r := post("/schedule-restore", "p2", restore)
@@ -58,11 +58,8 @@ func TestScheduleRestoreForReplacementPod(t *testing.T) {
 		if len(jobs) != 1 || job["id"] != "job-daily" || job["state"].(map[string]any)["nextRunAtMs"] != float64(900000) {
 			t.Fatal(snapshot)
 		}
-		if _, retained := snapshot["retainedJobIds"]; retained || snapshot["operationId"] != scheduleRestoreOperationID("gw1", "u1", 2, "p2") {
+		if _, retained := snapshot["retainedJobIds"]; retained {
 			t.Fatal(snapshot)
-		}
-		if again := post("/schedule-restore", "p2", restore); again.doc["snapshot"].(map[string]any)["operationId"] != snapshot["operationId"] {
-			t.Fatal(again)
 		}
 	})
 	t.Run("refuses the pod that recorded the schedules", func(t *testing.T) {

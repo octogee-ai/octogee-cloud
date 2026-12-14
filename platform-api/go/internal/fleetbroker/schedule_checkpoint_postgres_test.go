@@ -129,7 +129,7 @@ func TestPostgresScheduleRestoreForReplacementPod(t *testing.T) {
 	}
 	snapshot := postFleet(t, f.deps, replacement, "/schedule-restore", restore, 200)["snapshot"].(map[string]any)
 	job := snapshot["jobs"].([]any)[0].(map[string]any)
-	if job["id"] != "job-daily" || job["state"].(map[string]any)["nextRunAtMs"] != float64(999000) || snapshot["operationId"] != scheduleRestoreOperationID("shared-a", "u1", 2, "p2") {
+	if job["id"] != "job-daily" || job["state"].(map[string]any)["nextRunAtMs"] != float64(999000) {
 		t.Fatal(snapshot)
 	}
 	postFleet(t, f.deps, f.observe(t, 1070000, "p2"), "/schedule-checkpoint", scheduleReport(1070000, 2, daily), 204)

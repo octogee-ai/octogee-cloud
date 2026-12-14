@@ -5,6 +5,13 @@ import type { GatewayInventoryEvent } from "../lib/gateway-rpc.js";
 import { FleetBrokerHttpError } from "../lib/fleet-broker-client.js";
 import { startGatewayScheduleObserver } from "../lib/gateway-schedule-observer.js";
 
+function withNoStagedRestore<R>(scheduler: (request: SchedulerMigrationRequest) => Promise<R>) {
+  return async (request: SchedulerMigrationRequest): Promise<R> => {
+    if (request.phase === "activate" && !request.agentIds) throw new Error("Cron migration requires an exact nonempty agentIds scope");
+    return scheduler(request);
+  };
+}
+
 it("refreshes on connect, publishes changes and removals per owner, and never mutates live cron", async () => {
   const alice = workspaceDefaultAgentId("alice"), bob = workspaceDefaultAgentId("bob");
   let jobs = [
@@ -25,7 +32,7 @@ it("refreshes on connect, publishes changes and removals per owner, and never mu
   const recordScheduleCheckpoint = vi.fn(async () => {});
   const observer = startGatewayScheduleObserver({
     rpc: {
-      schedulerMigration, watchScheduleInventory,
+      schedulerMigration: withNoStagedRestore(schedulerMigration), watchScheduleInventory,
       configGet: async () => ({ config: { agents: { list: [{ id: alice }, { id: bob }] } }, hash: "hash", appliedConfigHash: "hash", configRevisionHash: "hash" }),
     },
     broker: {
@@ -77,7 +84,7 @@ it("retries an owner refused for missing recorded schedules only on an inventory
   const log = vi.fn();
   const observer = startGatewayScheduleObserver({
     rpc: {
-      schedulerMigration,
+      schedulerMigration: withNoStagedRestore(schedulerMigration),
       watchScheduleInventory: async (listener: (event: GatewayInventoryEvent) => void, signal: AbortSignal) => {
         notify = listener;
         listener("connected");
@@ -127,7 +134,7 @@ it("captures an unchanged owner only after a scheduler event, and a newly assign
   const assignedUsers = vi.fn(async () => users as never);
   const observer = startGatewayScheduleObserver({
     rpc: {
-      schedulerMigration,
+      schedulerMigration: withNoStagedRestore(schedulerMigration),
       watchScheduleInventory: async (listener: (event: GatewayInventoryEvent) => void, signal: AbortSignal) => {
         notify = listener;
         listener("connected");
@@ -201,7 +208,7 @@ it("restores the recorded schedules once per scheduler event when the replacemen
   const log = vi.fn();
   const observer = startGatewayScheduleObserver({
     rpc: {
-      schedulerMigration,
+      schedulerMigration: withNoStagedRestore(schedulerMigration),
       watchScheduleInventory: async (listener: (event: GatewayInventoryEvent) => void, signal: AbortSignal) => {
         notify = listener;
         listener("connected");
@@ -253,7 +260,7 @@ it("aborts a staged restore that the scheduler cannot activate", async () => {
   const log = vi.fn();
   const observer = startGatewayScheduleObserver({
     rpc: {
-      schedulerMigration,
+      schedulerMigration: withNoStagedRestore(schedulerMigration),
       watchScheduleInventory: async (listener: (event: GatewayInventoryEvent) => void, signal: AbortSignal) => {
         listener("connected");
         await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
@@ -278,3 +285,111 @@ it("aborts a staged restore that the scheduler cannot activate", async () => {
   }
 });
 
+
+it("activates a restore left staged by a stopped observer before reporting, and leaves other staged operations alone", async () => {
+  const alice = workspaceDefaultAgentId("alice"), bob = workspaceDefaultAgentId("bob");
+  const recorded = { id: "job-daily", agentId: alice, enabled: true, name: "Daily" };
+  type Row = { status: string; agentIds: string[]; jobs: typeof recorded[] };
+  const rows = new Map<string, Row>([["handoff-bob", { status: "staged", agentIds: [bob], jobs: [] }]]);
+  let live: typeof recorded[] = [];
+  let crash = true;
+  const touched: string[] = [];
+  const held = () => [...rows.values()].filter(row => row.status === "staged").flatMap(row => row.agentIds);
+  const schedulerMigration = vi.fn(async ({ phase, operationId, agentIds, snapshot }: SchedulerMigrationRequest) => {
+    if (phase !== "checkpoint") touched.push(`${phase}:${operationId}`);
+    const row = rows.get(operationId);
+    if (phase === "stage") rows.set(operationId, { status: "staged", agentIds: agentIds!, jobs: (snapshot as { jobs: typeof recorded[] }).jobs });
+    if (phase === "activate") {
+      if (!row && !agentIds) throw new Error("Cron migration requires an exact nonempty agentIds scope");
+      if (!row) throw new Error("Cron migration must acquire hold before this phase");
+      if (crash) return new Promise<never>(() => {});
+      row.status = "activated";
+      live = [...live, ...row.jobs];
+    }
+    const staged = [...rows.values()].filter(r => r.status === "staged").flatMap(r => r.jobs);
+    const ids = agentIds ?? row?.agentIds ?? [];
+    return { operationId, phase, agentIds: ids, drained: true,
+      snapshot: { version: 1, operationId, agentIds: ids, jobs: [...live, ...staged].filter(job => ids.includes(job.agentId)), scratch: [] } };
+  });
+  const acceptedWhileHeld: string[][] = [];
+  const recordScheduleCheckpoint = vi.fn(async ({ snapshot }: { snapshot: { jobs: unknown[] } }) => {
+    if (!snapshot.jobs.length) throw new FleetBrokerHttpError("409 schedule_checkpoint_missing_jobs", 409, null);
+    if (held().includes(alice)) acceptedWhileHeld.push(held());
+  });
+  const recordedSchedules = vi.fn(async () => ({
+    snapshot: { version: 1 as const, operationId: "checkpoint-alice", agentIds: [alice], jobs: [recorded], scratch: [] },
+  }));
+  const start = () => startGatewayScheduleObserver({
+    rpc: {
+      schedulerMigration,
+      watchScheduleInventory: async (listener: (event: GatewayInventoryEvent) => void, signal: AbortSignal) => {
+        listener("connected");
+        await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+      },
+      configGet: async () => ({ config: { agents: { list: [{ id: alice }] } }, hash: "hash", appliedConfigHash: "hash", configRevisionHash: "hash" }),
+    },
+    broker: {
+      assignmentRoster: async () => [{ uid: "u-a", epoch: 2, state: "serving" }],
+      assignedUsers: async () => [{ uid: "u-a", slug: "alice" }] as never,
+      recordScheduleCheckpoint, recordedSchedules,
+    },
+    log: vi.fn(),
+  }, 5);
+  const first = start();
+  await vi.waitFor(() => expect(touched.filter(call => call.startsWith("activate:restore-"))).toHaveLength(2));
+  first.close();
+  expect(held()).toEqual([bob, alice]);
+  crash = false;
+  const second = start();
+  try {
+    await vi.waitFor(() => expect(recordScheduleCheckpoint).toHaveBeenLastCalledWith(expect.objectContaining({
+      snapshot: expect.objectContaining({ jobs: [recorded] }),
+    })));
+    expect(live).toEqual([recorded]);
+    expect(held()).toEqual([bob]);
+    expect(acceptedWhileHeld).toEqual([]);
+    expect(recordedSchedules).toHaveBeenCalledTimes(1);
+    expect(touched.filter(call => call.startsWith("stage:"))).toHaveLength(1);
+    expect(touched.filter(call => call.endsWith(":handoff-bob"))).toEqual([]);
+  } finally {
+    second.close();
+  }
+});
+
+it("reports nothing for an owner while a staged restore does not activate", async () => {
+  const alice = workspaceDefaultAgentId("alice");
+  let busy = true;
+  const schedulerMigration = vi.fn(async ({ phase, operationId, agentIds = [alice] }: SchedulerMigrationRequest) => ({
+    operationId, phase, agentIds, drained: phase !== "activate" || !busy,
+    snapshot: { version: 1, operationId, agentIds, jobs: [{ id: "job-daily", agentId: alice }], scratch: [] },
+  }));
+  const recordScheduleCheckpoint = vi.fn(async () => {});
+  const log = vi.fn();
+  const observer = startGatewayScheduleObserver({
+    rpc: {
+      schedulerMigration,
+      watchScheduleInventory: async (listener: (event: GatewayInventoryEvent) => void, signal: AbortSignal) => {
+        listener("connected");
+        await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+      },
+      configGet: async () => ({ config: { agents: { list: [{ id: alice }] } }, hash: "hash", appliedConfigHash: "hash", configRevisionHash: "hash" }),
+    },
+    broker: {
+      assignmentRoster: async () => [{ uid: "u-a", epoch: 2, state: "serving" }],
+      assignedUsers: async () => [{ uid: "u-a", slug: "alice" }] as never,
+      recordScheduleCheckpoint,
+      recordedSchedules: vi.fn(),
+    },
+    log,
+  }, 5);
+  try {
+    await vi.waitFor(() => expect(schedulerMigration.mock.calls.length).toBeGreaterThan(5));
+    expect(schedulerMigration.mock.calls.every(([request]) => request.phase === "activate")).toBe(true);
+    expect(recordScheduleCheckpoint).not.toHaveBeenCalled();
+    expect(log.mock.calls.filter(([line]) => String(line).includes("staged restore unresolved for alice"))).toHaveLength(1);
+    busy = false;
+    await vi.waitFor(() => expect(recordScheduleCheckpoint).toHaveBeenCalledTimes(1));
+  } finally {
+    observer.close();
+  }
+});

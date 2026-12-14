@@ -47,7 +47,9 @@ function missingRecordedJobs(error: unknown): boolean {
 
 const SETTLED_OWNER_RECHECK_MS = 10 * 60_000;
 
-type SettledOwners = { generation: number; owners: Map<string, { generation: number; at: number }>; logged: Set<string> };
+type SettledOwners = {
+  generation: number; owners: Map<string, { generation: number; at: number }>; logged: Set<string>; resolved: Set<string>;
+};
 
 export async function checkpointGatewaySchedules(
   input: CheckpointInput,
@@ -67,8 +69,36 @@ export async function checkpointGatewaySchedules(
   }
 }
 
+function restoreOperationId(uid: string): string {
+  return `restore-${createHash("sha256").update(uid).digest("hex").slice(0, 32)}`;
+}
+
+const NO_STAGED_RESTORE = /exact nonempty agentIds scope|already aborted/u;
+
+async function activateStagedRestore(input: CheckpointInput, owner: ScheduleOwner, settled: SettledOwners): Promise<boolean> {
+  try {
+    if ((await input.rpc.schedulerMigration({ operationId: restoreOperationId(owner.uid), phase: "activate" })).drained) return true;
+    throw new Error("scheduler did not activate the staged restore");
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (NO_STAGED_RESTORE.test(message)) return true;
+    if (!settled.logged.has(`restore:${owner.uid}`)) input.log(`[gateway-schedules] staged restore unresolved for ${owner.slug}: ${message}`);
+    settled.logged.add(`restore:${owner.uid}`);
+    return false;
+  }
+}
+
+async function readyToCapture(input: CheckpointInput, owner: ScheduleOwner, settled: SettledOwners | undefined): Promise<boolean> {
+  if (!settled || settled.resolved.has(owner.uid)) return true;
+  if (!await activateStagedRestore(input, owner, settled)) return false;
+  settled.resolved.add(owner.uid);
+  settled.logged.delete(`restore:${owner.uid}`);
+  return true;
+}
+
 async function restoreRecordedSchedules(input: CheckpointInput, owner: ScheduleOwner): Promise<void> {
-  const { snapshot } = await input.broker.recordedSchedules({ uid: owner.uid, assignmentEpoch: owner.assignmentEpoch });
+  const recorded = (await input.broker.recordedSchedules({ uid: owner.uid, assignmentEpoch: owner.assignmentEpoch })).snapshot;
+  const snapshot = { ...recorded, operationId: restoreOperationId(owner.uid) };
   const { operationId, agentIds } = snapshot;
   const staged = await input.rpc.schedulerMigration({ operationId, phase: "stage", agentIds, snapshot });
   if (!staged.drained) throw new Error("scheduler did not stage the recorded schedules");
@@ -115,7 +145,7 @@ async function auditScheduleOwner(
 ): Promise<void> {
   const last = settled?.owners.get(owner.uid);
   const generation = settled?.generation ?? 0;
-  if (recentlySettled(last, generation)) return;
+  if (recentlySettled(last, generation) || !await readyToCapture(input, owner, settled)) return;
   try {
     if (await captureScheduleOwner(input, owner, signal)) {
       settled?.owners.set(owner.uid, { generation, at: Date.now() });
@@ -133,7 +163,7 @@ export function startGatewayScheduleObserver(input: CheckpointInput, auditMs = 3
   const watch = subscribeInventory.bind(input.rpc);
   const control = new AbortController();
   const { signal } = control;
-  const settled: SettledOwners = { generation: 0, owners: new Map(), logged: new Set() };
+  const settled: SettledOwners = { generation: 0, owners: new Map(), logged: new Set(), resolved: new Set() };
   let pending = false;
   let running = false;
 

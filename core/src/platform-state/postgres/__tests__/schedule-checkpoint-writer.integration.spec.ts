@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { readGatewayScheduleRestore, recordGatewayScheduleCheckpoint, scheduleRestoreOperationId } from "../../../gateway-schedule-checkpoint.js";
+import { readGatewayScheduleRestore, recordGatewayScheduleCheckpoint } from "../../../gateway-schedule-checkpoint.js";
 import type { NativeScheduleCheckpoint } from "@octogee/shared/types/fleet-controller";
 import { dsn } from "./fixtures/harness.js";
 import { NOW, useUserFixture, type UserFixture } from "./fixtures/users.js";
@@ -206,7 +206,7 @@ describe.skipIf(!dsn)("PostgreSQL schedule restore for a replacement pod", () =>
     const f = await replaced();
     await expect(restore(f, first, NOW + 2_000)).resolves.toBe("kubernetes_writer_mismatch");
     await expect(restore(f, replacement, NOW + 2_000)).resolves.toEqual({
-      snapshot: { ...snapshot(missed), operationId: scheduleRestoreOperationId(gatewayId, uid, 0, replacement.podUid) },
+      snapshot: snapshot(missed),
     });
     await expect(report(f, replacement, NOW + 3_000, [missed])).resolves.toBe("accepted");
     await expect(restore(f, replacement, NOW + 3_000)).resolves.toBe("nothing_to_restore");
