@@ -379,6 +379,24 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 			delete(b, "configTransferMode")
 			return b
 		}
+		// An isolated boot can leave an empty agent directory. The keys and
+		// pre-copy phases must neither create nor change the agent tree.
+		agentTree := func() (directoryKey, string) {
+			dir := filepath.Join(target.OpenClawDir, "agents")
+			key, err := dirKey(target.OpenClawDir, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if key.Inode == 0 {
+				return key, ""
+			}
+			digest, err := treeDigest(ctx, target.OpenClawDir, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return key, digest
+		}
+		before, digest := agentTree()
 		prepared := call(target, prepare, phase(prepare), 200)
 		send := phase(push)
 		send["targetHost"], send["targetPort"], send["targetCertificatePem"] = prepared["host"], prepared["port"], prepared["certificatePem"]
@@ -386,7 +404,7 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 		call(from, push, send, 200)
 		if mode != "final" {
 			call(target, finish, phase(finish), 200)
-			if dirExists(filepath.Join(target.OpenClawDir, "agents")) || HasMountedMarker(filepath.Join(target.OpenClawDir, "customers"), "alice") {
+			if after, got := agentTree(); after != before || got != digest || HasMountedMarker(filepath.Join(target.OpenClawDir, "customers"), "alice") {
 				t.Fatal("pre-copy published agent or mount")
 			}
 		}
