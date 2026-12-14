@@ -1,0 +1,972 @@
+package middleware
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/k8sauth"
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
+)
+
+const (
+	GatewayBindingMismatchReason = "request names a gatewayId other than the bound gateway"
+	RetiredVMBindingDenialReason = "retired computer bindings may only reach final-checkpoint routes"
+	UserIdentityBrokerPath       = "/internal/user-identity/verify"
+	DefaultProjectedAPITokenPath = k8sauth.DefaultProjectedAPITokenPath
+)
+
+var GatewayCredentialRoutes = map[string]struct{}{
+	"/internal/fleet/blob/materialization/read-url":          {},
+	"/internal/fleet/blob/materialization/manifest/read-url": {},
+	"/internal/fleet/vm-runtime":                             {},
+	"/internal/fleet/assigned-users":                         {},
+	"/internal/fleet/assignment-watch":                       {},
+	"/internal/fleet/configured-builder-bootstrap":           {},
+	"/internal/fleet/builder-identity":                       {},
+	"/internal/fleet/npm-registry-credentials":               {},
+	"/internal/fleet/user-snapshot":                          {},
+	"/internal/fleet/migration/target-import-permit":         {},
+	"/internal/fleet/runtime-reset-ack":                      {},
+	"/internal/fleet/provision-mattermost":                   {},
+}
+
+var SidecarBrokerRoutes = map[string]struct{}{
+	"/internal/connectors/access-token":                {},
+	"/internal/fleet/computer-home/checkpoint-url":     {},
+	"/internal/fleet/computer-home/commit":             {},
+	"/internal/fleet/computer-home/download-url":       {},
+	"/internal/fleet/computer-home/prune":              {},
+	"/internal/fleet/blob/project/upload-url":          {},
+	"/internal/fleet/blob/workspace/upload":            {},
+	"/internal/connectors/github-project-clone-access": {},
+	"/internal/openclaw/activity/agent-identity":       {},
+	"/internal/workspace-commit/verify-proof":          {},
+	"/internal/owner-automations/authorize":            {},
+	UserIdentityBrokerPath:                             {},
+}
+
+var InternalSelfAuthenticatedRoutes = map[string]struct{}{
+	"/internal/mattermost/commands/control-ui": {},
+	"/internal/model-keys/issue":               {},
+	"/internal/model-keys/revoke":              {},
+}
+
+var SelfScopedInternalBrokerRoutes = map[string]struct{}{
+	"/internal/fleet/blob/workspace/upload":                  {},
+	"/internal/fleet/blob/materialization/read-url":          {},
+	"/internal/fleet/blob/materialization/manifest/read-url": {},
+	"/internal/computer/agent-context":                       {},
+	"/internal/computer/verify-approval":                     {},
+	"/internal/connectors/access-token":                      {},
+	"/internal/connectors/github-project-clone-access":       {},
+	"/internal/byok/agent-usage-status":                      {},
+	"/internal/byok/broker-inspect":                          {},
+	"/internal/byok/byosub-cred":                             {},
+	"/internal/byok/byosub-cred-syncback":                    {},
+	"/internal/byok/api-key":                                 {},
+	"/internal/byok/agent-model-token":                       {},
+	"/internal/byok/byosub-flow":                             {},
+	"/internal/byok/byosub-user":                             {},
+	"/internal/byok/byosub-flow-read":                        {},
+	"/internal/fleet/configured-builder-bootstrap":           {},
+	"/internal/fleet/ephemeral-writer/claim":                 {},
+	"/internal/fleet/schedule-checkpoint":                    {},
+	"/internal/fleet/workspace-checkpoint":                   {},
+	"/internal/fleet/builder-identity":                       {},
+	"/internal/fleet/npm-registry-credentials":               {},
+	"/internal/fleet/user-snapshot":                          {},
+	"/internal/fleet/reconcile-project-coach-membership":     {},
+	"/internal/fleet/migration/target-import-permit":         {},
+	"/internal/fleet/builder-runtime-state/download-url":     {},
+	"/internal/fleet/builder-runtime-state/snapshot-urls":    {},
+	"/internal/fleet/builder-runtime-state/prune":            {},
+	"/internal/fleet/agent-anchors/report":                   {},
+	"/internal/fleet/agent-anchors/read":                     {},
+	"/internal/fleet/computer-home/checkpoint-url":           {},
+	"/internal/fleet/computer-home/commit":                   {},
+	"/internal/fleet/computer-home/download-url":             {},
+	"/internal/fleet/computer-home/prune":                    {},
+	"/internal/fleet/openclaw-boot/claim":                    {},
+	"/internal/fleet/openclaw-boot/healthy":                  {},
+	"/internal/fleet/uid-for-slug":                           {},
+	"/internal/fleet/vm-runtime":                             {},
+	"/internal/fleet/computer-egress":                        {},
+	"/internal/openclaw-control/redeem":                      {},
+	"/internal/openclaw-control/authorize":                   {},
+	"/internal/openclaw-control/profile":                     {},
+	"/internal/openclaw-control/tool-conversation":           {},
+	"/internal/voice/conversation":                           {},
+	"/internal/voice/turn":                                   {},
+	"/internal/voice/bind":                                   {},
+	"/internal/voice/end":                                    {},
+	"/internal/voice/archive":                                {},
+	"/internal/openclaw-control/mattermost/authorize":        {},
+	"/internal/openclaw-control/mattermost/channels":         {},
+	"/internal/workspace-git/authorize":                      {},
+	"/internal/channel-agent-readiness/authorize":            {},
+	"/internal/openclaw/notifications/final-reply":           {},
+	"/internal/openclaw/activity/session-context":            {},
+	"/internal/openclaw/activity/dispatch-context":           {},
+	"/internal/openclaw/activity/conversation-access":        {},
+	"/internal/openclaw/activity/run-control-access":         {},
+}
+
+var FinalHomeCheckpointRoutes = map[string]struct{}{
+	"/internal/fleet/vm-runtime":                   {},
+	"/internal/fleet/computer-home/checkpoint-url": {},
+	"/internal/fleet/computer-home/commit":         {},
+	"/internal/fleet/computer-home/prune":          {},
+}
+
+var OwnGitKeyReleaseRoutes = map[string]struct{}{
+	"/internal/fleet/git-key/release":  {},
+	"/internal/gitea/release-user-key": {},
+}
+
+var CorePlatformOnlyRoutes = map[string]struct{}{
+	"/internal/model-keys/issue":          {},
+	"/internal/model-keys/revoke":         {},
+	"/internal/fleet/npm-cache-authorize": {},
+}
+
+func NormalizeTenantPolicyPath(path string) string {
+	out := strings.ToLower(path)
+	for len(out) > 1 && strings.HasSuffix(out, "/") {
+		out = out[:len(out)-1]
+	}
+	if out == "" {
+		return "/"
+	}
+	return out
+}
+
+type TenantBindingHealth = server.TenantBindingHealth
+
+type TenantBindingHealthState struct {
+	mu    sync.RWMutex
+	value TenantBindingHealth
+}
+
+func NewTenantBindingHealthState() *TenantBindingHealthState {
+	return &TenantBindingHealthState{
+		value: TenantBindingHealth{Status: "pending"},
+	}
+}
+
+func (s *TenantBindingHealthState) Get() TenantBindingHealth {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.value
+}
+
+func (s *TenantBindingHealthState) Set(v TenantBindingHealth) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.value = v
+}
+
+type TenantBindingSelfCheckOptions struct {
+	Reviewer  Reviewer
+	TokenPath string
+	InCluster *bool
+	Logger    *servicelogger.Logger
+}
+
+func StartTenantBindingSelfCheck(ctx context.Context, state *TenantBindingHealthState, opts TenantBindingSelfCheckOptions) {
+	inCluster := os.Getenv("KUBERNETES_SERVICE_HOST") != ""
+	if opts.InCluster != nil {
+		inCluster = *opts.InCluster
+	}
+	if !inCluster {
+		state.Set(TenantBindingHealth{Status: "skipped", Reason: "not-in-kubernetes"})
+		return
+	}
+	tokenPath := opts.TokenPath
+	if tokenPath == "" {
+		tokenPath = DefaultProjectedAPITokenPath
+	}
+	go func() {
+		raw, err := os.ReadFile(tokenPath)
+		if err != nil {
+			reason := err.Error()
+			if opts.Logger != nil {
+				opts.Logger.Error("FATAL: tenant-binding self-check failed", servicelogger.Fields{"reason": reason})
+			}
+			state.Set(TenantBindingHealth{Status: "unhealthy", CheckedAt: time.Now().UTC().Format(time.RFC3339), Reason: reason})
+			return
+		}
+		token := strings.TrimSpace(string(raw))
+		if token == "" {
+			reason := "empty projected token at " + tokenPath
+			if opts.Logger != nil {
+				opts.Logger.Error("FATAL: tenant-binding self-check failed", servicelogger.Fields{"reason": reason})
+			}
+			state.Set(TenantBindingHealth{Status: "unhealthy", CheckedAt: time.Now().UTC().Format(time.RFC3339), Reason: reason})
+			return
+		}
+		review, err := opts.Reviewer(ctx, token)
+		if err != nil || !review.Authenticated {
+			reason := "projected token was not authenticated for octogee-api audience"
+			if err != nil {
+				reason = err.Error()
+			}
+			if opts.Logger != nil {
+				opts.Logger.Error("FATAL: tenant-binding self-check failed", servicelogger.Fields{"reason": reason})
+			}
+			state.Set(TenantBindingHealth{Status: "unhealthy", CheckedAt: time.Now().UTC().Format(time.RFC3339), Reason: reason})
+			return
+		}
+		state.Set(TenantBindingHealth{Status: "healthy", CheckedAt: time.Now().UTC().Format(time.RFC3339)})
+	}()
+}
+
+type TenantBindingMiddlewareOptions struct {
+	Reviewer  Reviewer
+	Store     TenantStateReader
+	Namespace string
+	Metrics   *server.Metrics
+	Logger    *servicelogger.Logger
+}
+
+func boundTenantForReview(tenant BoundTenant, review ExtendedReviewResult) BoundTenant {
+	if tenant.Kind != "gateway" || review.PodName == "" || review.PodUID == "" {
+		return tenant
+	}
+	tenant.SAName = review.SAName
+	if review.ComputeInstance != nil {
+		tenant.PodName = GatewayVmPodName(tenant.GatewayID, review.ComputeInstance.InstanceID)
+	} else {
+		tenant.PodName = review.PodName
+	}
+	tenant.PodUID = review.PodUID
+	return tenant
+}
+
+func NewTenantBindingMiddleware(opts TenantBindingMiddlewareOptions, next http.Handler) http.Handler {
+	namespace := opts.Namespace
+	if namespace == "" {
+		namespace = os.Getenv("K8S_NAMESPACE")
+		if namespace == "" {
+			namespace = "octogee"
+		}
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token := strings.TrimSpace(r.Header.Get(k8sauth.K8sSATokenHeader))
+		if token == "" {
+			opts.Metrics.ObserveTenantBindingAttempt("missing", "none")
+			next.ServeHTTP(w, r)
+			return
+		}
+		if !k8sauth.IsWellFormedServiceAccountJWT(token) {
+			opts.Metrics.ObserveTenantBindingAttempt("malformed", "none")
+			if opts.Logger != nil {
+				opts.Logger.WarnContext(r.Context(), "[tenant-binding] service account token malformed", servicelogger.Fields{"route": r.URL.Path})
+			}
+			next.ServeHTTP(w, r)
+			return
+		}
+		if opts.Reviewer == nil {
+			opts.Metrics.ObserveTenantBindingAttempt("reviewer_error", "none")
+			next.ServeHTTP(w, r)
+			return
+		}
+		review, err := opts.Reviewer(r.Context(), token)
+		if err != nil {
+			opts.Metrics.ObserveTenantBindingAttempt("reviewer_error", "none")
+			if opts.Logger != nil {
+				opts.Logger.WarnContext(r.Context(), "[tenant-binding] TokenReview failed", servicelogger.Fields{"route": r.URL.Path, "error": err.Error()})
+			}
+			next.ServeHTTP(w, r)
+			return
+		}
+		if !review.Authenticated {
+			opts.Metrics.ObserveTenantBindingAttempt("invalid", "none")
+			if opts.Logger != nil {
+				opts.Logger.WarnContext(r.Context(), "[tenant-binding] service account token rejected", servicelogger.Fields{"route": r.URL.Path})
+			}
+			next.ServeHTTP(w, r)
+			return
+		}
+		if !slices.Contains(review.Audiences, k8sauth.TenantBindingAudience) {
+			opts.Metrics.ObserveTenantBindingAttempt("audience_mismatch", "none")
+			next.ServeHTTP(w, r)
+			return
+		}
+		mapped, err := MapReviewToTenant(r.Context(), opts.Store, review, namespace)
+		if err != nil {
+			opts.Metrics.ObserveTenantBindingAttempt("reviewer_error", "none")
+			if opts.Logger != nil {
+				opts.Logger.WarnContext(r.Context(), "[tenant-binding] tenant lookup failed", servicelogger.Fields{"route": r.URL.Path, "error": err.Error()})
+			}
+			next.ServeHTTP(w, r)
+			return
+		}
+		if mapped.Attached && mapped.Retiring {
+			fresh, err := opts.Reviewer(r.Context(), token, ReviewOptions{Fresh: true})
+			if err != nil {
+				opts.Metrics.ObserveTenantBindingAttempt("reviewer_error", "none")
+				next.ServeHTTP(w, r)
+				return
+			}
+			if !fresh.Authenticated || fresh.SAName != review.SAName || fresh.PodUID != review.PodUID {
+				opts.Metrics.ObserveTenantBindingAttempt("invalid", "none")
+				next.ServeHTTP(w, r)
+				return
+			}
+		}
+		opts.Metrics.ObserveTenantBindingAttempt(string(mapped.Result), mapped.Tenant.Kind)
+		if mapped.Attached {
+			bound := boundTenantForReview(mapped.Tenant, review)
+			r = r.WithContext(WithBoundTenant(r.Context(), bound))
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+type ProductTenantRoutes struct {
+	PlatformActorRoutes    map[string][]string
+	UserTargetedRoutes     []string
+	PlatformOnlyRoutes     []string
+	TenantBoundAPIRoutes   []string
+	SelfScopedBrokerRoutes []string
+}
+
+type TenantDenial struct {
+	Method  string
+	Path    string
+	Reason  string
+	Cause   string
+	Tenant  BoundTenant
+	AgentID string
+}
+
+type TenantAccessRecord struct {
+	Method   string
+	Path     string
+	Decision string
+	Status   int
+	Reason   string
+	Tenant   BoundTenant
+	PodName  string
+	AgentID  string
+}
+
+type TenantEnforcementStore interface {
+	GetUser(ctx context.Context, uid string) (*platformstate.PlatformUserRecord, error)
+	FindUserBySlug(ctx context.Context, slug string) (*platformstate.PlatformUserRecord, error)
+	ListUsersByGateway(ctx context.Context, gatewayID string) ([]platformstate.PlatformUserRecord, error)
+	GetGatewayRoot(ctx context.Context, gatewayID string) (*platformstate.GatewayRoot, error)
+	HasRunningInboundMigration(ctx context.Context, uid, gatewayID string) (bool, error)
+	ReadHeldBuilderGitAccess(ctx context.Context, bound BoundTenant, slug, operation string) (string, error)
+	RecordAccessDenial(ctx context.Context, at int64, gatewayID string, uid *string, reason string, detail map[string]any) error
+}
+
+type FlowGatewayReader func(ctx context.Context, flowID string) (string, error)
+
+type TenantEnforcementOptions struct {
+	Store           TenantEnforcementStore
+	ReadFlowGateway FlowGatewayReader
+	ProductRoutes   ProductTenantRoutes
+	EnforceWhen     func(r *http.Request) bool
+	OnDenied        func(ctx context.Context, denial TenantDenial)
+	OnAccess        func(record TenantAccessRecord)
+	Logger          *servicelogger.Logger
+}
+
+func matchesPolicyRoute(path, entry string) bool {
+	np := NormalizeTenantPolicyPath(path)
+	ne := NormalizeTenantPolicyPath(entry)
+	return np == ne || strings.HasPrefix(np, ne+"/")
+}
+
+func platformBindingAuthorized(bound BoundTenant, path string, pr ProductTenantRoutes) bool {
+	for _, entry := range pr.PlatformActorRoutes[bound.Actor] {
+		if matchesPolicyRoute(path, entry) {
+			return true
+		}
+	}
+	switch bound.Actor {
+	case "artifact-worker":
+		return path == "/internal/chat-artifacts" || strings.HasPrefix(path, "/internal/chat-artifacts/")
+	case "npm-cache-proxy":
+		return path == "/internal/fleet/npm-cache-authorize"
+	case "product-api":
+		return matchesPolicyRoute(path, "/internal/platform")
+	case "glm-controller":
+		return path == "/internal/model-keys/issue" || path == "/internal/model-keys/revoke"
+	default:
+		return false
+	}
+}
+
+func routeIsPlatformOnly(path string, pr ProductTenantRoutes) bool {
+	norm := NormalizeTenantPolicyPath(path)
+	if _, ok := CorePlatformOnlyRoutes[norm]; ok {
+		return true
+	}
+	if matchesPolicyRoute(path, "/internal/chat-artifacts") || matchesPolicyRoute(path, "/internal/platform") {
+		return true
+	}
+	for _, entry := range pr.PlatformOnlyRoutes {
+		if matchesPolicyRoute(path, entry) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSelfScopedInternalBrokerRoute(path string, pr ProductTenantRoutes) bool {
+	if _, ok := SelfScopedInternalBrokerRoutes[path]; ok {
+		return true
+	}
+	for _, entry := range pr.SelfScopedBrokerRoutes {
+		if matchesPolicyRoute(path, entry) {
+			return true
+		}
+	}
+	return path == "/internal/agent-imports" || strings.HasPrefix(path, "/internal/agent-imports/")
+}
+
+type inspectedBodyKey struct{}
+
+func peekJSONBodyMap(r *http.Request) (*http.Request, map[string]any) {
+	if existing, ok := r.Context().Value(inspectedBodyKey{}).(map[string]any); ok {
+		return r, existing
+	}
+	if r.Body == nil || r.Method == http.MethodGet || r.Method == http.MethodHead {
+		return r, map[string]any{}
+	}
+	ct := strings.ToLower(r.Header.Get("Content-Type"))
+	if ct != "" && !strings.Contains(ct, "application/json") {
+		return r, map[string]any{}
+	}
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		return r, map[string]any{}
+	}
+	r.Body = io.NopCloser(bytes.NewReader(raw))
+	var parsed map[string]any
+	if len(bytes.TrimSpace(raw)) > 0 {
+		_ = json.Unmarshal(raw, &parsed)
+	}
+	if parsed == nil {
+		parsed = map[string]any{}
+	}
+	r = r.WithContext(context.WithValue(r.Context(), inspectedBodyKey{}, parsed))
+	return r, parsed
+}
+
+func addNonEmptyString(dst []string, v any) []string {
+	if s, ok := v.(string); ok {
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			return append(dst, trimmed)
+		}
+	}
+	return dst
+}
+
+func requestedGatewayIDs(r *http.Request, body map[string]any) []string {
+	var out []string
+	out = addNonEmptyString(out, body["gatewayId"])
+	out = addNonEmptyString(out, r.PathValue("gatewayId"))
+	out = addNonEmptyString(out, r.URL.Query().Get("gatewayId"))
+	return out
+}
+
+func requestedUIDs(r *http.Request, body map[string]any) []string {
+	var out []string
+	out = addNonEmptyString(out, body["uid"])
+	out = addNonEmptyString(out, body["ownerUid"])
+	out = addNonEmptyString(out, body["actorUid"])
+	out = addNonEmptyString(out, r.PathValue("uid"))
+	if arr, ok := body["targetUserIds"].([]any); ok {
+		for _, item := range arr {
+			out = addNonEmptyString(out, item)
+		}
+	}
+	return out
+}
+
+func requestedSlugs(r *http.Request, body map[string]any) []string {
+	var out []string
+	out = addNonEmptyString(out, body["slug"])
+	out = addNonEmptyString(out, body["workspaceSlug"])
+	out = addNonEmptyString(out, body["org"])
+	out = addNonEmptyString(out, r.PathValue("slug"))
+	out = addNonEmptyString(out, r.URL.Query().Get("slug"))
+	out = addNonEmptyString(out, r.URL.Query().Get("org"))
+	return out
+}
+
+func uidBelongsToGateway(ctx context.Context, store TenantEnforcementStore, uid, gatewayID string) (bool, error) {
+	u, err := store.GetUser(ctx, uid)
+	if err != nil {
+		return false, err
+	}
+	if u != nil && u.Gateway != nil && u.Gateway.GatewayID == gatewayID {
+		return true, nil
+	}
+	root, err := store.GetGatewayRoot(ctx, gatewayID)
+	if err != nil {
+		return false, err
+	}
+	if root == nil || root.DesiredStatus == "retired" || root.Allocation == nil || root.OwnerUID == nil {
+		return false, nil
+	}
+	return root.Allocation.Kind == "disposable-builder" &&
+		root.Allocation.ClaimedByUID == uid &&
+		*root.OwnerUID == uid, nil
+}
+
+func ConfiguredBootstrapAllowed(root *platformstate.GatewayRoot, gatewayID, podName, slug string) bool {
+	if root == nil || root.GatewayID != gatewayID || root.DesiredStatus == "retired" || root.GatewayClass != "isolated" {
+		return false
+	}
+	if root.BuilderSlug != nil && *root.BuilderSlug != slug {
+		return false
+	}
+	if podName != "" && !strings.HasPrefix(podName, "octogee-gateway-"+gatewayID+"-") {
+		return false
+	}
+	return root.BuilderSlug != nil && *root.BuilderSlug == slug
+}
+
+func slugAllowedForRequest(ctx context.Context, store TenantEnforcementStore, slug string, bound BoundTenant, r *http.Request) (bool, error) {
+	routeAllowsInbound := r.URL.Path == "/internal/gitea" || strings.HasPrefix(r.URL.Path, "/internal/gitea/")
+	_, isOwnRelease := OwnGitKeyReleaseRoutes[r.URL.Path]
+	if routeAllowsInbound && !isOwnRelease && store != nil {
+		gitAccess, err := store.ReadHeldBuilderGitAccess(ctx, bound, slug, r.Method+" "+r.URL.Path)
+		if err != nil {
+			return false, err
+		}
+		if gitAccess != "" && gitAccess != "ordinary" {
+			return gitAccess == "restore", nil
+		}
+	}
+	assigned, err := store.ListUsersByGateway(ctx, bound.GatewayID)
+	if err != nil {
+		return false, err
+	}
+	for _, u := range assigned {
+		if u.Slug != nil && *u.Slug == slug {
+			return true, nil
+		}
+	}
+	if bound.PodName != "" && isOwnRelease {
+		return true, nil
+	}
+	if !routeAllowsInbound {
+		return false, nil
+	}
+	user, err := store.FindUserBySlug(ctx, slug)
+	if err != nil {
+		return false, err
+	}
+	if user != nil {
+		migrating, err := store.HasRunningInboundMigration(ctx, user.UID, bound.GatewayID)
+		if err != nil {
+			return false, err
+		}
+		if migrating {
+			return true, nil
+		}
+	}
+	root, err := store.GetGatewayRoot(ctx, bound.GatewayID)
+	if err != nil {
+		return false, err
+	}
+	return ConfiguredBootstrapAllowed(root, bound.GatewayID, bound.PodName, slug), nil
+}
+
+func TenantDenialCause(reason string) string {
+	switch reason {
+	case GatewayBindingMismatchReason,
+		"request names a user not assigned to the bound gateway",
+		"request names a workspace slug not assigned to the bound gateway",
+		RetiredVMBindingDenialReason:
+		return "placement"
+	default:
+		return "policy"
+	}
+}
+
+func ShouldEnforceTenantBinding(r *http.Request, tenantBoundAPIRoutes []string) bool {
+	path := NormalizeTenantPolicyPath(r.URL.Path)
+	if _, selfAuth := InternalSelfAuthenticatedRoutes[path]; selfAuth {
+		_, hasBound := BoundTenantFromContext(r.Context())
+		return hasBound || strings.TrimSpace(r.Header.Get(k8sauth.K8sSATokenHeader)) != ""
+	}
+	if path == "/internal" || strings.HasPrefix(path, "/internal/") {
+		return true
+	}
+	return slices.Contains(tenantBoundAPIRoutes, path)
+}
+
+func NewTenantEnforcementMiddleware(opts TenantEnforcementOptions, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r, body := peekJSONBodyMap(r)
+		bound, hasBound := BoundTenantFromContext(r.Context())
+		agentID, _ := body["agentId"].(string)
+
+		deny := func(reason string) {
+			denial := TenantDenial{
+				Method:  r.Method,
+				Path:    r.URL.Path,
+				Reason:  reason,
+				Cause:   TenantDenialCause(reason),
+				Tenant:  bound,
+				AgentID: agentID,
+			}
+			if opts.OnDenied != nil {
+				opts.OnDenied(r.Context(), denial)
+			} else if opts.Store != nil && bound.Kind == "gateway" {
+				var uidPtr *string
+				if bound.OwnerUID != "" {
+					uidPtr = &bound.OwnerUID
+				}
+				_ = opts.Store.RecordAccessDenial(r.Context(), time.Now().UnixMilli(), bound.GatewayID, uidPtr, reason, map[string]any{
+					"method": r.Method,
+					"path":   r.URL.Path,
+					"cause":  denial.Cause,
+				})
+			}
+			if opts.OnAccess != nil {
+				opts.OnAccess(TenantAccessRecord{
+					Method:   r.Method,
+					Path:     r.URL.Path,
+					Decision: "denied",
+					Status:   http.StatusForbidden,
+					Reason:   reason,
+					Tenant:   bound,
+					PodName:  bound.PodName,
+					AgentID:  agentID,
+				})
+			}
+			server.WriteJSON(w, http.StatusForbidden, map[string]any{
+				"error": "forbidden: " + reason,
+				"code":  "tenant-enforcement",
+			})
+		}
+
+		admit := func() {
+			if opts.OnAccess != nil && NormalizeTenantPolicyPath(r.URL.Path) != "/internal/fleet/assignment-roster" {
+				opts.OnAccess(TenantAccessRecord{
+					Method:   r.Method,
+					Path:     r.URL.Path,
+					Decision: "admitted",
+					Status:   http.StatusOK,
+					Tenant:   bound,
+					PodName:  bound.PodName,
+					AgentID:  agentID,
+				})
+			}
+			next.ServeHTTP(w, r)
+		}
+
+		if opts.EnforceWhen != nil {
+			if !opts.EnforceWhen(r) {
+				admit()
+				return
+			}
+		} else if !ShouldEnforceTenantBinding(r, opts.ProductRoutes.TenantBoundAPIRoutes) {
+			admit()
+			return
+		}
+		if !hasBound {
+			deny("request carries no gateway tenant binding")
+			return
+		}
+		if bound.Kind == "platform" {
+			if platformBindingAuthorized(bound, r.URL.Path, opts.ProductRoutes) {
+				admit()
+				return
+			}
+			deny("platform actor " + bound.Actor + " is not admitted on this route")
+			return
+		}
+		if bound.Kind != "gateway" {
+			deny("request carries no gateway tenant binding")
+			return
+		}
+
+		gwIDs := requestedGatewayIDs(r, body)
+		for _, id := range gwIDs {
+			if id != bound.GatewayID {
+				deny(GatewayBindingMismatchReason)
+				return
+			}
+		}
+		if routeIsPlatformOnly(r.URL.Path, opts.ProductRoutes) {
+			deny("route is platform-only")
+			return
+		}
+		if bound.FinalHomeCheckpoint {
+			if _, ok := FinalHomeCheckpointRoutes[r.URL.Path]; !ok {
+				deny(RetiredVMBindingDenialReason)
+				return
+			}
+			admit()
+			return
+		}
+		if isSelfScopedInternalBrokerRoute(r.URL.Path, opts.ProductRoutes) {
+			admit()
+			return
+		}
+
+		uids := requestedUIDs(r, body)
+		normPath := NormalizeTenantPolicyPath(r.URL.Path)
+		if slices.Contains(opts.ProductRoutes.UserTargetedRoutes, normPath) && len(uids) == 0 {
+			deny("request names a user not assigned to the bound gateway")
+			return
+		}
+		for _, uid := range uids {
+			ok, err := uidBelongsToGateway(r.Context(), opts.Store, uid, bound.GatewayID)
+			if err != nil {
+				deny("authorization check failed: " + err.Error())
+				return
+			}
+			if !ok {
+				deny("request names a user not assigned to the bound gateway")
+				return
+			}
+		}
+		slugs := requestedSlugs(r, body)
+		for _, slug := range slugs {
+			ok, err := slugAllowedForRequest(r.Context(), opts.Store, slug, bound, r)
+			if err != nil {
+				deny("authorization check failed: " + err.Error())
+				return
+			}
+			if !ok {
+				deny("request names a workspace slug not assigned to the bound gateway")
+				return
+			}
+		}
+		flowID, _ := body["flowId"].(string)
+		flowID = strings.TrimSpace(flowID)
+		if flowID != "" {
+			if opts.ReadFlowGateway == nil {
+				deny("request names a flow owned by another gateway")
+				return
+			}
+			fg, err := opts.ReadFlowGateway(r.Context(), flowID)
+			if err != nil {
+				deny("authorization check failed: " + err.Error())
+				return
+			}
+			if fg != bound.GatewayID {
+				deny("request names a flow owned by another gateway")
+				return
+			}
+		}
+		if len(uids) == 0 && len(slugs) == 0 && len(gwIDs) == 0 && flowID == "" {
+			deny("route is not admitted for gateway tenants and the request names no owned user, slug, gateway, or flow")
+			return
+		}
+		admit()
+	})
+}
+
+type GatewayCredentialAuthOptions struct {
+	Reviewer    Reviewer
+	Store       TenantStateReader
+	MapIdentity func(ctx context.Context, review ExtendedReviewResult) (*BoundTenant, error)
+	TokenHeader string
+	Audience    string
+	Namespace   string
+	Logger      *servicelogger.Logger
+}
+
+func exactPodMatch(bound BoundTenant, review ExtendedReviewResult) bool {
+	if bound.PodName == "" || bound.PodUID == "" || bound.SAName == "" || review.SAName != bound.SAName {
+		return false
+	}
+	if review.ComputeInstance != nil {
+		return review.ComputeInstance.InstanceID == bound.PodUID
+	}
+	return review.PodName == bound.PodName && review.PodUID == bound.PodUID
+}
+
+func NewGatewayCredentialAuthMiddleware(opts GatewayCredentialAuthOptions, next http.Handler) http.Handler {
+	namespace := opts.Namespace
+	if namespace == "" {
+		namespace = os.Getenv("K8S_NAMESPACE")
+		if namespace == "" {
+			namespace = "octogee"
+		}
+	}
+	tokenHeader := opts.TokenHeader
+	if tokenHeader == "" {
+		tokenHeader = k8sauth.GatewayCredentialTokenHeader
+	}
+	audience := opts.Audience
+	if audience == "" {
+		audience = k8sauth.GatewayCredentialTokenAudience
+	}
+	mapIdentity := opts.MapIdentity
+	if mapIdentity == nil {
+		mapIdentity = func(ctx context.Context, review ExtendedReviewResult) (*BoundTenant, error) {
+			mapped, err := MapReviewToTenant(ctx, opts.Store, review, namespace)
+			if err != nil || !mapped.Attached {
+				return nil, err
+			}
+			t := mapped.Tenant
+			return &t, nil
+		}
+	}
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bound, ok := BoundTenantFromContext(r.Context())
+		token := strings.TrimSpace(r.Header.Get(tokenHeader))
+		if !ok || bound.Kind != "gateway" || !k8sauth.IsWellFormedServiceAccountJWT(token) || opts.Reviewer == nil {
+			server.WriteError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		review, err := opts.Reviewer(r.Context(), token)
+		if err != nil {
+			if opts.Logger != nil {
+				opts.Logger.WarnContext(r.Context(), "[gateway-credential-auth] credential TokenReview failed", servicelogger.Fields{"error": err.Error()})
+			}
+			server.WriteError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		if !review.Authenticated || !slices.Contains(review.Audiences, audience) || review.Namespace != namespace || !exactPodMatch(bound, review) {
+			server.WriteError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		credTenant, err := mapIdentity(r.Context(), review)
+		if err != nil || credTenant == nil || credTenant.Kind != "gateway" || credTenant.GatewayID != bound.GatewayID {
+			server.WriteError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+type PlatformStateTenantAdapter struct {
+	RestoreGit func(context.Context, BoundTenant, string, string) bool
+	Store      *platformstate.Store
+}
+
+func (a *PlatformStateTenantAdapter) GetGatewayRoot(ctx context.Context, gatewayID string) (*platformstate.GatewayRoot, error) {
+	return a.Store.Gateways.GetRoot(ctx, gatewayID)
+}
+
+func (a *PlatformStateTenantAdapter) FindGatewayRootByServiceAccountName(ctx context.Context, saName string) (*platformstate.GatewayRoot, error) {
+	return a.Store.Gateways.FindRootByServiceAccountName(ctx, saName)
+}
+
+func (a *PlatformStateTenantAdapter) GetFleetRegistry(ctx context.Context, gatewayID string) (*platformstate.FleetRegistryRecord, error) {
+	return a.Store.FleetRegistry.Get(ctx, gatewayID)
+}
+
+func (a *PlatformStateTenantAdapter) FindVMRuntimeByInstanceID(ctx context.Context, instanceID string) (string, map[string]any, error) {
+	u, err := a.Store.Users.FindByVMInstanceID(ctx, instanceID)
+	if err != nil {
+		return "", nil, err
+	}
+	if u != nil && u.Gateway != nil {
+		fr, err := a.Store.FleetRegistry.Get(ctx, u.Gateway.GatewayID)
+		if err != nil {
+			return "", nil, err
+		}
+		if fr != nil {
+			return fr.GatewayID, fr.VMHome, nil
+		}
+	}
+	roots, err := a.Store.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{})
+	if err != nil {
+		return "", nil, err
+	}
+	for _, root := range roots {
+		fr, err := a.Store.FleetRegistry.Get(ctx, root.GatewayID)
+		if err != nil {
+			return "", nil, err
+		}
+		if fr != nil && fr.VM != nil {
+			if id, _ := fr.VM["instanceId"].(string); id == instanceID {
+				return fr.GatewayID, fr.VMHome, nil
+			}
+		}
+	}
+	return "", nil, nil
+}
+
+func (a *PlatformStateTenantAdapter) GetUser(ctx context.Context, uid string) (*platformstate.PlatformUserRecord, error) {
+	return a.Store.Users.Get(ctx, uid)
+}
+
+func (a *PlatformStateTenantAdapter) FindUserBySlug(ctx context.Context, slug string) (*platformstate.PlatformUserRecord, error) {
+	return a.Store.Users.FindBySlug(ctx, slug)
+}
+
+func (a *PlatformStateTenantAdapter) ListUsersByGateway(ctx context.Context, gatewayID string) ([]platformstate.PlatformUserRecord, error) {
+	return a.Store.Users.ListByGateway(ctx, gatewayID, platformstate.IsolatedGatewayFilter{})
+}
+
+func (a *PlatformStateTenantAdapter) HasRunningInboundMigration(ctx context.Context, uid, gatewayID string) (bool, error) {
+	ops, err := a.Store.Journal.ListOperationsForUID(ctx, uid, "migrate-user", []string{"running"})
+	if err != nil {
+		return false, err
+	}
+	for _, op := range ops {
+		toGw, _ := op.Input["toGatewayId"].(string)
+		if toGw == gatewayID {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func HeldGitActionAllowed(action string) bool {
+	switch action {
+	case "GET /internal/gitea/user-pubkeys", "GET /internal/gitea/repo-exists", "POST /internal/gitea/ensure-user", "POST /internal/gitea/ensure-project-coach-repo", "POST /internal/gitea/http-token":
+		return true
+	}
+	return false
+}
+
+func (a *PlatformStateTenantAdapter) ReadHeldBuilderGitAccess(ctx context.Context, bound BoundTenant, slug, action string) (string, error) {
+	rt, err := a.GetFleetRegistry(ctx, bound.GatewayID)
+	if err != nil {
+		return "denied", err
+	}
+	if rt == nil {
+		return "ordinary", nil
+	}
+	candidate, _ := rt.VMHome["durableRebuildCandidate"].(map[string]any)
+	if candidate["phase"] != "preparing" {
+		return "ordinary", nil
+	}
+	if !HeldGitActionAllowed(action) || a.RestoreGit == nil {
+		return "denied", nil
+	}
+	user, err := a.Store.Users.FindBySlug(ctx, slug)
+	if err != nil || user == nil {
+		return "denied", err
+	}
+	if !a.RestoreGit(ctx, bound, user.UID, slug) {
+		return "denied", nil
+	}
+	return "restore", nil
+}
+
+func (a *PlatformStateTenantAdapter) RecordAccessDenial(ctx context.Context, at int64, gatewayID string, uid *string, reason string, detail map[string]any) error {
+	_, err := a.Store.Access.RecordAccessDenial(ctx, at, gatewayID, uid, reason, detail)
+	return err
+}
+
+func SubscriptionRoutes() []string {
+	const prefix = "/api/model-credentials/subscription/"
+	return []string{prefix + "auth-state", prefix + "capture", prefix + "sync-back"}
+}

@@ -1,0 +1,256 @@
+package fleetbroker
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
+)
+
+func migrationFixture() (*anchorFixture, middleware.BoundTenant, middleware.BoundTenant) {
+	store, src := snapshotFixture()
+	src.GatewayID, src.PodName = "shared-a", "octogee-gateway-shared-a-0"
+	store.users["u1"].Gateway.GatewayID = src.GatewayID
+	store.assignments = map[string][]platformstate.GatewayAssignment{"shared-a": {{GatewayID: src.GatewayID, UID: "u1", Slug: "alice", Epoch: 2}}}
+	store.roots = map[string]*platformstate.GatewayRoot{"shared-a": {GatewayID: "shared-a", GatewayClass: "shared", DesiredStatus: "running", LatestRelease: 1, DesiredRelease: 1}}
+	store.fleet = map[string]*platformstate.FleetRegistryRecord{"shared-a": {GatewayID: "shared-a", Lifecycle: "serving", Release: 1}}
+	dst := middleware.BoundTenant{Kind: "gateway", GatewayID: "shared-b", PodName: "octogee-gateway-shared-b-0", PodUID: "p2"}
+	store.roots["shared-b"] = &platformstate.GatewayRoot{GatewayID: "shared-b", GatewayClass: "shared", DesiredStatus: "running", LatestRelease: 1, DesiredRelease: 1}
+	store.fleet["shared-b"] = &platformstate.FleetRegistryRecord{GatewayID: "shared-b", Lifecycle: "serving", Release: 1}
+	started := int64(800000)
+	op := &platformstate.OperationRecord{ID: "test", Kind: "migrate-user", Status: "running", StartedAt: &started, Input: recoveryObject{"uid": "u1", "userSlug": "alice", "fromGatewayId": "shared-a", "toGatewayId": "shared-b"}}
+	a := &store.assignments["shared-a"][0]
+	a.State, a.Source, a.CreatedAt, a.UpdatedAt, a.UpdatedByOperationID = "quiescing", "onboarding", 3, 900000, &op.ID
+	store.users["u1"].Fences.Migration = recoveryObject{"state": "moving", "operationId": op.ID, "startedAt": started}
+	row := agentRow{Kind: "agent", AgentID: "octogee-alice-coach", StoreID: "11111111-aaaa-bbbb-cccc-dddddddddddd", Schema: "coach", GatewayID: &a.GatewayID, AssignmentEpoch: &a.Epoch, RecordedAt: 200}
+	return &anchorFixture{recoveryFixture: &recoveryFixture{mockFleetStore: store, operation: op}, rows: []agentRow{row}}, src, dst
+}
+
+func anchorCall(t *testing.T, store FleetBrokerStore, b middleware.BoundTenant, body recoveryObject, status int) recoveryObject {
+	t.Helper()
+	path := "/agent-anchors/read"
+	if _, ok := body["anchors"]; ok {
+		path = "/agent-anchors/report"
+	}
+	body["gatewayId"], body["revisionId"], body["slug"] = b.GatewayID, b.GatewayID, "alice"
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deps := FleetDeps{Store: store, Now: func() time.Time { return time.UnixMilli(1000000) }}
+	if pg, ok := store.(*PlatformStateFleetStore); ok {
+		enforcement := middleware.TenantEnforcementOptions{Store: &middleware.PlatformStateTenantAdapter{Store: pg.Store}}
+		h := middleware.NewTenantEnforcementMiddleware(enforcement, http.StripPrefix("/internal/fleet", NewHandler(deps)))
+		req := httptest.NewRequest(http.MethodPost, "/internal/fleet"+path, bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		res := httptest.NewRecorder()
+		h.ServeHTTP(res, req.WithContext(middleware.WithBoundTenant(req.Context(), b)))
+		if res.Code != status {
+			t.Fatalf("%s: got %d, want %d: %s", path, res.Code, status, res.Body.String())
+		}
+		var result recoveryObject
+		if status != http.StatusNoContent {
+			if err := json.Unmarshal(res.Body.Bytes(), &result); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return result
+	}
+	return postFleet(t, deps, b, path, string(raw), status)
+}
+
+// Mirrors fleet-broker-client.ts readAgentAnchors({slug,migrationId}) and
+// agent-anchor-record.ts reportAgentAnchors({uid,slug,...,migration}).
+func TestPostgresProvisionerMigrationAnchors(t *testing.T) {
+	if os.Getenv("OCTOGEE_TEST_POSTGRES_DSN") == "" {
+		t.Skip("requires disposable PostgreSQL")
+	}
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	settings, err := platformstate.SettingsFromOS()
+	check(err)
+	pool, err := platformstate.NewPool(ctx, settings, "migration-anchor-fixture")
+	check(err)
+	defer pool.Close()
+	schema := fmt.Sprintf("migration_anchors_test_%d", time.Now().UnixNano())
+	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fixture"})
+	check(err)
+	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
+	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	store := &PlatformStateFleetStore{Store: db}
+	f, src, dst := migrationFixture()
+	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: "u1", CreatedAt: int64(1)}))
+	check(db.Users.Admit(ctx, "u1", platformstate.AdmitUserInput{Slug: "alice", Persona: recoveryObject{}, CreatedAt: int64(1), ProvisioningStartedAt: int64(2)}))
+	for gw := range f.roots {
+		check(db.Gateways.CreateRoot(ctx, recoveryObject{"gatewayId": gw, "createdAt": int64(1), "createdBy": "op", "updatedAt": int64(1), "updatedBy": "op", "latestRelease": 1, "desiredRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
+		check(db.FleetRegistry.Create(ctx, recoveryObject{"gatewayId": gw, "release": 1, "lifecycle": "serving", "createdAt": int64(1), "runtime": "cluster", "helm": recoveryObject{}, "heartbeat": recoveryObject{}, "lastError": recoveryObject{}}))
+	}
+	check(db.Journal.CreateOperation(ctx, recoveryObject{"id": "test", "status": "running", "kind": "migrate-user", "createdAt": int64(3), "createdBy": "fixture", "startedAt": int64(800000), "input": f.operation.Input}))
+	check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "fixture"}, func(tx *platformstate.Store) error {
+		if err := tx.Gateways.CreateAssignment(ctx, f.assignments["shared-a"][0]); err != nil {
+			return err
+		}
+		return tx.Users.SetGatewayMirror(ctx, "u1", recoveryObject{"gatewayId": "shared-a", "gatewayAssignedAt": int64(3)}, nil)
+	}))
+	check(db.Users.SetFence(ctx, "u1", "migration", f.users["u1"].Fences.Migration, nil))
+	row := f.rows[0]
+	check(db.AgentStores.Put(ctx, "u1", row))
+	project := row
+	project.AgentID = "octogee-alice-proj-app1-coach"
+	project.StoreID = "22222222-aaaa-bbbb-cccc-dddddddddddd"
+	project.Schema = "project"
+	check(db.AgentStores.Put(ctx, "u1", project))
+	read := recoveryObject{"migrationId": "mig-test"}
+	result := anchorCall(t, store, dst, read, 200)
+	m := asObject(result["migration"])
+	if !sameRecoveryValue(m, recoveryObject{"migrationId": "mig-test", "claimStartedAt": 800000, "sourceGatewayId": "shared-a", "sourceEpoch": 2}) ||
+		!sameRecoveryValue(result["assignment"], recoveryObject{"uid": "u1", "epoch": 2, "state": "quiescing"}) || result["sharedToShared"] != true ||
+		!sameRecoveryValue(result["anchors"], []any{anchorWire(row), anchorWire(project)}) {
+		t.Fatal(result)
+	}
+	current := anchorCall(t, store, src, recoveryObject{"uid": "u1"}, 200)
+	if !sameRecoveryValue(current["migration"], m) || current["sharedToShared"] != nil {
+		t.Fatal(current)
+	}
+	report := recoveryObject{"uid": "u1", "migration": m, "assignmentEpoch": 2, "assignmentState": "quiescing", "anchors": []any{anchorWire(row)}, "configuredAgentIds": []string{row.AgentID}}
+	anchorCall(t, store, dst, report, 204)
+	rows, err := db.AgentStores.List(ctx, "u1")
+	check(err)
+	if len(rows) != 2 {
+		t.Fatalf("migration pruned stores: %+v", rows)
+	}
+	for _, got := range rows {
+		if str(got.GatewayID) != "shared-a" || got.AssignmentEpoch == nil || *got.AssignmentEpoch != 2 || got.AgentID == row.AgentID && got.RecordedAt != 1000000 {
+			t.Fatal(got)
+		}
+	}
+	report["anchors"] = []any{testAnchor("2", "other")}
+	anchorCall(t, store, dst, report, 409)
+	report["anchors"] = []any{anchorWire(row)}
+	check(db.Journal.PatchOperation(ctx, "test", recoveryObject{"startedAt": int64(850000)}, nil))
+	anchorCall(t, store, dst, report, 403)
+	check(db.Journal.PatchOperation(ctx, "test", recoveryObject{"cutoverCommittedAt": int64(860000)}, nil))
+	anchorCall(t, store, dst, read, 403)
+	anchorCall(t, store, src, recoveryObject{"uid": "u1"}, 403)
+}
+func TestMigrationAnchorsBoundToJournal(t *testing.T) {
+	f, src, dst := migrationFixture()
+	read := recoveryObject{"migrationId": "mig-test"}
+	f.operation.UserMigrationV2 = recoveryObject{"phase": "sourceQuiesced", "operationId": "test", "migrationId": "mig-test", "uid": "u1", "slug": "alice", "sourceGatewayId": "shared-a", "targetGatewayId": "shared-b", "sourceAssignmentMode": "assigned", "sourceEpoch": 2}
+	anchorCall(t, f, dst, read, 200)
+	f.operation.UserMigrationV2["sourceEpoch"] = 3
+	anchorCall(t, f, dst, read, 403)
+	f.operation.UserMigrationV2 = nil
+	f.operation.SchedulerHandoff = recoveryObject{"forwardRecovery": recoveryObject{"sharedTargetImportHold": recoveryObject{"gatewayId": "shared-b"}}}
+	anchorCall(t, f, dst, read, 403)
+	f.operation.SchedulerHandoff = nil
+	f.assignments["shared-b"] = []platformstate.GatewayAssignment{{GatewayID: "shared-b", UID: "u1", Slug: "alice", Epoch: 3, State: "serving"}}
+	anchorCall(t, f, dst, read, 403)
+	delete(f.assignments, "shared-b")
+	for _, invalid := range []recoveryObject{
+		{"migrationId": "mig-test", "uid": "u2"},
+		{"migrationId": "mig-unknown"},
+		{"migrationId": true},
+		{"migrationId": "mig-test", "migration": recoveryObject{"migrationId": "mig-test"}},
+		{"migrationId": "mig-test", "freshRuntimeStoreRestore": recoveryObject{}},
+		{"migrationId": "mig-test", "anchors": []any{}},
+	} {
+		anchorCall(t, f, dst, invalid, 403)
+	}
+	rolledBack := false
+	f.operation.Status = "failed"
+	f.operation.RolledBack = &rolledBack
+	f.operation.StartedAt = nil
+	f.operation.AttemptHistory = []any{recoveryObject{"startedAt": 700000}}
+	anchorCall(t, f, dst, read, 403)
+	got := anchorCall(t, f, src, read, 200)
+	if !sameInt(asObject(got["migration"])["claimStartedAt"], 700000) {
+		t.Fatal(got)
+	}
+	rolledBack = true
+	anchorCall(t, f, src, read, 403)
+}
+func TestMigrationAnchorsBuilderTarget(t *testing.T) {
+	f, src, dst := migrationFixture()
+	u := f.users["u1"]
+	root := f.roots[dst.GatewayID]
+	root.GatewayClass, root.OwnerUID, root.BuilderSlug = "isolated", &u.UID, u.Slug
+	root.Allocation = &platformstate.IsolatedGatewayAllocation{Kind: "disposable-builder", LeaseID: "lease", Generation: 2, ClaimedByUID: u.UID}
+	f.operation.Input["source"] = "builder-activation-lease"
+	f.operation.ID = "builder-activate-shared-b-g2"
+	u.Fences.Migration["operationId"] = f.operation.ID
+	u.ActivationLease = platformstate.UserActivationLease{"leaseId": "lease", "generation": 2, "status": "activating", "sourceGatewayId": src.GatewayID, "targetGatewayId": dst.GatewayID, "sourceAssignmentEpoch": 2}
+	read := recoveryObject{"migrationId": "mig-" + f.operation.ID}
+	got := anchorCall(t, f, dst, read, 200)
+	if got["sharedToShared"] != nil || got["builderToShared"] != nil || asObject(got["migration"])["sourceGatewayId"] != src.GatewayID {
+		t.Fatal(got)
+	}
+	anchorCall(t, f, dst, recoveryObject{"migration": got["migration"], "anchors": []any{}, "assignmentEpoch": 2, "assignmentState": "quiescing"}, 403)
+	u.ActivationLease["status"] = "failed"
+	anchorCall(t, f, dst, read, 403)
+	anchorCall(t, f, src, read, 200)
+	root.Allocation.Generation++
+	anchorCall(t, f, src, read, 403)
+}
+func TestMigrationAnchorsIsolatedSource(t *testing.T) {
+	f, src, dst := migrationFixture()
+	root, rt, user := f.roots[src.GatewayID], f.fleet[src.GatewayID], f.users["u1"]
+	root.GatewayClass, root.OwnerUID, root.BuilderSlug, root.LiveRelease = "isolated", &user.UID, user.Slug, &root.DesiredRelease
+	cluster := "cluster"
+	rt.Runtime = &cluster
+	rt.Kubernetes = recoveryObject{"status": "not-ready", "totalPods": 1, "observedAt": 990000, "pods": []any{recoveryObject{"name": src.PodName, "uid": src.PodUID}}}
+	f.rows = append(f.rows, agentRow{Kind: "gateway-state"}, agentRow{Kind: "auxiliary"}, agentRow{Kind: "agent", AgentID: fallbackAgent})
+	read := recoveryObject{"migrationId": "mig-test", "uid": "u1"}
+	got := anchorCall(t, f, src, read, 200)
+	if len(got) != 1 || !sameRecoveryValue(got["anchors"], []any{anchorWire(f.rows[0])}) {
+		t.Fatal(got)
+	}
+	got = anchorCall(t, f, dst, read, 200)
+	if got["builderToShared"] != true || got["sharedToShared"] != nil {
+		t.Fatal(got)
+	}
+	rt.Kubernetes["observedAt"] = 800000
+	anchorCall(t, f, src, read, 403)
+	rt.Kubernetes["observedAt"] = 990000
+	f.assignments["other"] = []platformstate.GatewayAssignment{{UID: user.UID}}
+	anchorCall(t, f, src, read, 403)
+}
+func TestMigrationAnchorsSurge(t *testing.T) {
+	f, src, _ := migrationFixture()
+	src.PodUID = "11111111-aaaa-bbbb-cccc-dddddddddddd"
+	dst := src
+	dst.PodUID = "22222222-aaaa-bbbb-cccc-dddddddddddd"
+	id := "surge-shared-a-" + dst.PodUID
+	a := &f.assignments["shared-a"][0]
+	a.UpdatedByOperationID = &id
+	f.users["u1"].Fences.Migration["operationId"] = id
+	read := recoveryObject{"migrationId": id}
+	got := anchorCall(t, f, dst, read, 200)
+	if !sameInt(asObject(got["migration"])["claimStartedAt"], a.UpdatedAt) {
+		t.Fatal(got)
+	}
+	anchorCall(t, f, src, read, 403)
+	own := anchorCall(t, f, src, recoveryObject{"uid": "u1", "migrationId": id}, 200)
+	if own["migration"] != nil || !sameRecoveryValue(own["anchors"], got["anchors"]) {
+		t.Fatal(own)
+	}
+	next := dst
+	next.PodUID = "33333333-aaaa-bbbb-cccc-dddddddddddd"
+	a.SharedSurgeForwardRecovery = recoveryObject{"operationId": id, "targetPodUid": dst.PodUID, "receivingPodUid": next.PodUID}
+	anchorCall(t, f, dst, read, 403)
+	anchorCall(t, f, next, read, 200)
+	f.rows[0].AssignmentEpoch = nil
+	anchorCall(t, f, src, recoveryObject{"uid": "u1"}, 409)
+}

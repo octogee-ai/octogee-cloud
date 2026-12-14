@@ -597,3 +597,17 @@ func (c *MattermostChatHost) CommandTokenMatches(ctx context.Context, teamID, tr
 	}
 	return false, nil
 }
+
+func (c *MattermostChatHost) EnsureChannelMember(ctx context.Context, channelID, userID string) (bool, error) {
+	resp, _, err := c.rawFetch(ctx, http.MethodGet, "/channels/"+url.PathEscape(channelID)+"/members/"+url.PathEscape(userID), nil)
+	if err != nil {
+		return false, err
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return false, c.AddChannelMember(ctx, channelID, userID)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return false, fmt.Errorf("mattermost channel membership read failed: %d", resp.StatusCode)
+	}
+	return true, nil
+}

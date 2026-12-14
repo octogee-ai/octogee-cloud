@@ -7,6 +7,8 @@ import {
   modelRefForCatalogEntry,
 } from "@octogee/shared/types/agent-models";
 
+import { MODEL_CATALOG, VERTEX_MODEL_CATALOG } from "@octogee/shared/types/model-catalog";
+
 const repoRoot = path.resolve(__dirname, "../..");
 const DEFAULT_MODEL_REF = "platform-openrouter/z-ai/glm-5.2";
 
@@ -50,4 +52,14 @@ describe("gateway/openclaw.template.json — platform default model", () => {
       params: { cacheRetention: "short" },
     });
   });
+});
+
+it("keeps the Go platform picker and administrator model references aligned with the shared catalog", () => {
+  const catalog = JSON.parse(readFileSync(path.join(repoRoot, "platform-api/go/internal/modelcatalog/catalog.json"), "utf8")) as Record<string, unknown>[];
+  expect(catalog.map(({ ref, provider, label, id, hidden }) => ({ ref, provider, label, id, hidden: hidden === true }))).toEqual(
+    [...MODEL_CATALOG, ...VERTEX_MODEL_CATALOG].map((entry, index) => ({
+      ref: modelRefForCatalogEntry(entry), provider: entry.provider, label: entry.label, id: entry.id,
+      hidden: index >= MODEL_CATALOG.length,
+    })),
+  );
 });

@@ -557,6 +557,10 @@ func (r *WorkspacesRepo) PutChannel(ctx context.Context, scope WorkspaceChannelS
 	return mergePutRecord(ctx, r.session, "workspaces.channels.put", workspaceChannelsTable, channelKey(scope, chID), input, nil)
 }
 
+func (r *WorkspacesRepo) PatchChannel(ctx context.Context, scope WorkspaceChannelScope, channelID string, patch map[string]any, revision string) error {
+	return UpdateRecord(ctx, r.session, "workspaces.channels.patch", RecordTarget{Table: workspaceChannelsTable, Key: []any{scope.WorkspaceSlug, storedProjectSlug(scope), channelID}}, patch, RevisionFence(revision))
+}
+
 func (r *WorkspacesRepo) DeleteChannel(ctx context.Context, scope WorkspaceChannelScope, channelID string) error {
 	return DeleteRecord(ctx, r.session, "workspaces.channels.delete", RecordTarget{Table: workspaceChannelsTable, Key: []any{scope.WorkspaceSlug, storedProjectSlug(scope), channelID}}, nil)
 }

@@ -1,0 +1,511 @@
+package internalroutes
+
+import (
+	"encoding/json"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
+)
+
+func NewPlatformStateAPIHandler(deps PlatformStateAPIDeps) http.Handler {
+	mux := newPlatformRoutes(deps)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !requireProductAPIActor(w, r) {
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func registerPlatformUserRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
+	registerProductAccount(mux, deps)
+	batchHandler := func(w http.ResponseWriter, r *http.Request) {
+		body, err := server.ReadJSONMap(r)
+		if err != nil {
+			server.WriteError(w, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		rawUIDs, ok := body["uids"].([]any)
+		if !ok || len(rawUIDs) > 500 {
+			server.WriteError(w, 400, "invalid_uids")
+			return
+		}
+		var uids []string
+		for _, v := range rawUIDs {
+			if s, ok := v.(string); ok && isSafeUID(s) {
+				uids = append(uids, s)
+			} else {
+				server.WriteError(w, 400, "invalid_uids")
+				return
+			}
+		}
+		res, err := deps.Store.GetManyUsers(r.Context(), uids)
+		if err != nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "store_unavailable")
+			return
+		}
+		server.WriteJSON(w, http.StatusOK, map[string]any{"users": res})
+	}
+	mux.HandleFunc("POST /users/batch-get", batchHandler)
+	mux.HandleFunc("POST /users:batchGet", batchHandler)
+
+	mux.HandleFunc("GET /users/", func(w http.ResponseWriter, r *http.Request) {
+		rest := strings.TrimPrefix(r.URL.Path, "/users/")
+		parts := strings.Split(strings.Trim(rest, "/"), "/")
+		if len(parts) == 0 || parts[0] == "" {
+			server.WriteError(w, http.StatusNotFound, "not_found")
+			return
+		}
+		if parts[0] == "by-mattermost" && len(parts) == 2 {
+			u, err := deps.Store.FindUserByMattermostUserID(r.Context(), parts[1])
+			if err != nil || u == nil {
+				server.WriteError(w, http.StatusNotFound, "not_found")
+				return
+			}
+			server.WriteJSON(w, http.StatusOK, u)
+			return
+		}
+		if parts[0] == "by-agent" && (len(parts) == 2 || len(parts) == 3) {
+			gw := ""
+			if len(parts) == 3 {
+				gw = parts[1]
+			}
+			u, err := deps.Store.FindByAgent(r.Context(), parts[len(parts)-1], gw)
+			if err != nil {
+				server.WriteError(w, 503, "store_unavailable")
+				return
+			}
+			if u == nil {
+				server.WriteError(w, 404, "not_found")
+				return
+			}
+			server.WriteJSON(w, 200, u)
+			return
+		}
+		uid := parts[0]
+		if !isSafeUID(uid) {
+			server.WriteError(w, http.StatusBadRequest, "invalid_uid")
+			return
+		}
+		switch {
+		case len(parts) == 1:
+			u, err := deps.Store.GetUser(r.Context(), uid)
+			if err != nil || u == nil {
+				server.WriteError(w, http.StatusNotFound, "not_found")
+				return
+			}
+			server.WriteJSON(w, http.StatusOK, u)
+		case len(parts) == 3 && parts[1] == "secrets":
+			sec, err := deps.Store.GetUserSecret(r.Context(), uid, parts[2])
+			if err != nil || sec == nil {
+				server.WriteError(w, http.StatusNotFound, "not_found")
+				return
+			}
+			w.Header().Set("Cache-Control", "no-store")
+			server.WriteJSON(w, 200, secretRecord(sec))
+		case len(parts) == 2 && parts[1] == "agent-identity":
+			id, err := deps.Store.GetAgentIdentity(r.Context(), uid)
+			if err != nil {
+				server.WriteError(w, 503, "agent_identity_unavailable")
+				return
+			}
+			if id == nil {
+				server.WriteError(w, 404, "not_found")
+				return
+			}
+			server.WriteJSON(w, http.StatusOK, id)
+		case len(parts) == 2 && parts[1] == "model-credentials":
+			cred, err := deps.Store.GetModelCredential(r.Context(), uid)
+			if err != nil {
+				server.WriteError(w, 503, "store_unavailable")
+				return
+			}
+			links, err := deps.Store.SubscriptionSummaries(r.Context(), uid)
+			if err != nil {
+				server.WriteError(w, 503, "store_unavailable")
+				return
+			}
+			server.WriteJSON(w, 200, publicCredential(uid, cred, links))
+		case (len(parts) == 2 || len(parts) == 3) && parts[1] == "connectors":
+			id := ""
+			if len(parts) == 3 {
+				id = parts[2]
+			}
+			writeConnectors(w, r, deps, uid, id)
+		case len(parts) == 2 && parts[1] == "github-repos":
+			writeGithubRepos(w, r, deps, uid)
+		default:
+			server.WriteError(w, http.StatusNotFound, "not_found")
+		}
+	})
+
+	mux.HandleFunc("GET /agents/{agentId}", func(w http.ResponseWriter, r *http.Request) {
+		writeAgentIdentity(w, r, deps)
+	})
+
+	registerProductConnectors(mux, deps)
+	mux.HandleFunc("DELETE /users/{uid}/secrets/{secretId}", func(w http.ResponseWriter, r *http.Request) {
+		if err := deps.Store.DeleteUserSecret(r.Context(), r.PathValue("uid"), r.PathValue("secretId")); err != nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "secret_delete_failed")
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	mux.HandleFunc("POST /users/{uid}/self-deletion", deps.scheduleSelfDeletion)
+	registerUserLeaseRoutes(mux, deps)
+	mux.HandleFunc("POST /users/{uid}/byot-sync", deps.syncModelCredential)
+}
+
+func registerPlatformGatewayAndConfigRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
+	mux.HandleFunc("GET /gateways/{gatewayId}", func(w http.ResponseWriter, r *http.Request) {
+		root, err := deps.Store.GetGatewayRoot(r.Context(), r.PathValue("gatewayId"))
+		if err != nil || root == nil {
+			server.WriteError(w, http.StatusNotFound, "not_found")
+			return
+		}
+		server.WriteJSON(w, http.StatusOK, root)
+	})
+
+	mux.HandleFunc("POST /control-sessions", func(w http.ResponseWriter, r *http.Request) {
+		body, err := server.ReadJSONMap(r)
+		if err != nil {
+			server.WriteError(w, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		var cs platformstate.ControlSession
+		raw, _ := json.Marshal(body)
+		if err := json.Unmarshal(raw, &cs); err != nil || strings.TrimSpace(cs.SessionHash) == "" || strings.TrimSpace(cs.UID) == "" || strings.TrimSpace(cs.GatewayID) == "" || body["expiresAt"] == nil || cs.Grant == nil {
+			server.WriteError(w, http.StatusBadRequest, "invalid_control_session")
+			return
+		}
+		if cs.CreatedAt == nil {
+			now := deps.millis()
+			cs.CreatedAt = &now
+		}
+		if err := deps.Store.PutControlSession(r.Context(), cs); err != nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "control_session_put_failed")
+			return
+		}
+		server.WriteJSON(w, http.StatusCreated, cs)
+	})
+	mux.HandleFunc("DELETE /control-sessions/by-attachment/{attachmentId}", func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimSpace(r.PathValue("attachmentId"))
+		if id == "" {
+			server.WriteError(w, 400, "invalid_control_session")
+			return
+		}
+		if _, err := deps.Store.DeleteControlSessionsByAttachment(r.Context(), id); err != nil {
+			server.WriteError(w, 503, "control_session_delete_failed")
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("DELETE /control-sessions/{sessionHash}", func(w http.ResponseWriter, r *http.Request) {
+		if err := deps.Store.DeleteControlSession(r.Context(), r.PathValue("sessionHash")); err != nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "control_session_delete_failed")
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	getConfig := func(w http.ResponseWriter, r *http.Request) {
+		entry, err := deps.Store.GetPlatformConfig(r.Context(), r.PathValue("key"))
+		if err != nil || entry == nil {
+			server.WriteError(w, http.StatusNotFound, "not_found")
+			return
+		}
+		server.WriteJSON(w, http.StatusOK, entry)
+	}
+	putConfig := func(w http.ResponseWriter, r *http.Request) {
+		body, err := server.ReadJSONMap(r)
+		if err != nil {
+			server.WriteError(w, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		nowMs := time.Now().UnixMilli()
+		if deps.Now != nil {
+			nowMs = deps.Now().UnixMilli()
+		}
+		val, _ := body["value"].(map[string]any)
+		if val == nil {
+			val = body
+		}
+		if err := deps.Store.PutPlatformConfig(r.Context(), r.PathValue("key"), val, "product-api", nowMs); err != nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "config_put_failed")
+			return
+		}
+		server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}
+	getSizing := func(w http.ResponseWriter, r *http.Request) {
+		prof, err := deps.Store.GetSizingProfile(r.Context(), r.PathValue("key"))
+		if err != nil || prof == nil {
+			server.WriteError(w, http.StatusNotFound, "not_found")
+			return
+		}
+		server.WriteJSON(w, http.StatusOK, prof)
+	}
+	mux.HandleFunc("GET /config/platform/{key}", getConfig)
+	mux.HandleFunc("PUT /config/platform/{key}", putConfig)
+	mux.HandleFunc("GET /config/sizing-profiles/{key}", getSizing)
+	mux.HandleFunc("GET /config/{key}", getConfig)
+	mux.HandleFunc("PUT /config/{key}", putConfig)
+	mux.HandleFunc("GET /sizing-profiles/{key}", getSizing)
+}
+
+func registerPlatformWorkspaceAndProjectRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
+	mux.HandleFunc("POST /workspaces", func(w http.ResponseWriter, r *http.Request) {
+		body, err := server.ReadJSONMap(r)
+		if err != nil {
+			server.WriteError(w, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		if err := deps.Store.PutWorkspace(r.Context(), body); err != nil {
+			server.WriteError(w, http.StatusConflict, "workspace_put_failed")
+			return
+		}
+		server.WriteJSON(w, http.StatusCreated, map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("DELETE /workspaces/{slug}", func(w http.ResponseWriter, r *http.Request) {
+		if err := deps.Store.DeleteWorkspace(r.Context(), r.PathValue("slug")); err != nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "workspace_delete_failed")
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	mux.HandleFunc("GET /workspaces/{slug}", func(w http.ResponseWriter, r *http.Request) {
+		ws, err := deps.Store.GetWorkspace(r.Context(), r.PathValue("slug"))
+		if err != nil || ws == nil {
+			server.WriteError(w, http.StatusNotFound, "not_found")
+			return
+		}
+		writeWorkspaceIncludes(w, r, deps, ws)
+	})
+
+	mux.HandleFunc("GET /workspaces/{slug}/members", func(w http.ResponseWriter, r *http.Request) {
+		members, err := deps.Store.ListWorkspaceMembers(r.Context(), r.PathValue("slug"))
+		if err != nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "store_unavailable")
+			return
+		}
+		server.WriteJSON(w, http.StatusOK, productItems(members))
+	})
+
+	mux.HandleFunc("GET /workspaces/{slug}/members/{uid}", func(w http.ResponseWriter, r *http.Request) {
+		writeWorkspaceMember(w, r, deps)
+	})
+
+	mux.HandleFunc("PUT /workspaces/{slug}/members/{uid}", func(w http.ResponseWriter, r *http.Request) {
+		body, err := server.ReadJSONMap(r)
+		if err != nil {
+			server.WriteError(w, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		body["workspaceSlug"] = r.PathValue("slug")
+		body["uid"] = r.PathValue("uid")
+		if err := deps.Store.PutWorkspaceMember(r.Context(), body); err != nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "member_put_failed")
+			return
+		}
+		writeWorkspaceMember(w, r, deps)
+	})
+
+	mux.HandleFunc("DELETE /workspaces/{slug}/members/{uid}", func(w http.ResponseWriter, r *http.Request) {
+		if err := deps.Store.DeleteWorkspaceMember(r.Context(), r.PathValue("slug"), r.PathValue("uid")); err != nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "member_delete_failed")
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	mux.HandleFunc("GET /workspaces/{slug}/channels", func(w http.ResponseWriter, r *http.Request) {
+		chans, err := deps.Store.ListWorkspaceChannels(r.Context(), productChannelScope(r))
+		if err != nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "store_unavailable")
+			return
+		}
+		server.WriteJSON(w, http.StatusOK, productItems(chans))
+	})
+
+	mux.HandleFunc("GET /workspaces/{slug}/channels/{channelId}", func(w http.ResponseWriter, r *http.Request) {
+		ch, err := deps.Store.GetWorkspaceChannel(r.Context(), productChannelScope(r), r.PathValue("channelId"))
+		if err != nil || ch == nil {
+			server.WriteError(w, http.StatusNotFound, "not_found")
+			return
+		}
+		server.WriteJSON(w, http.StatusOK, ch)
+	})
+
+	mux.HandleFunc("PATCH /workspaces/{slug}/channels/{channelId}", func(w http.ResponseWriter, r *http.Request) {
+		body, err := server.ReadJSONMap(r)
+		if err != nil {
+			server.WriteError(w, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		body["channelId"] = r.PathValue("channelId")
+		if err := deps.Store.PutWorkspaceChannel(r.Context(), productChannelScope(r), body); err != nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "channel_patch_failed")
+			return
+		}
+		server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("GET /workspaces/{slug}/projects", func(w http.ResponseWriter, r *http.Request) {
+		projs, err := deps.Store.ListWorkspaceProjects(r.Context(), r.PathValue("slug"))
+		if err != nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "store_unavailable")
+			return
+		}
+		server.WriteJSON(w, http.StatusOK, productItems(projs))
+	})
+
+	mux.HandleFunc("POST /workspaces/{slug}/projects", func(w http.ResponseWriter, r *http.Request) {
+		body, err := server.ReadJSONMap(r)
+		if err != nil {
+			server.WriteError(w, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		body["workspaceSlug"] = r.PathValue("slug")
+		if err := deps.Store.PutWorkspaceProject(r.Context(), body); err != nil {
+			server.WriteError(w, http.StatusConflict, "project_put_failed")
+			return
+		}
+		pid, _ := body["projectSlug"].(string)
+		writeProductProject(w, r, deps, pid, 201)
+	})
+
+	mux.HandleFunc("GET /workspaces/{slug}/projects/{pid}", func(w http.ResponseWriter, r *http.Request) {
+		proj, err := deps.Store.GetWorkspaceProject(r.Context(), r.PathValue("slug"), r.PathValue("pid"))
+		if err != nil || proj == nil {
+			server.WriteError(w, http.StatusNotFound, "not_found")
+			return
+		}
+		server.WriteJSON(w, http.StatusOK, proj)
+	})
+
+	mux.HandleFunc("PATCH /workspaces/{slug}/projects/{pid}", func(w http.ResponseWriter, r *http.Request) {
+		body, err := server.ReadJSONMap(r)
+		if err != nil {
+			server.WriteError(w, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		proj, err := deps.Store.GetWorkspaceProject(r.Context(), r.PathValue("slug"), r.PathValue("pid"))
+		if err != nil || proj == nil {
+			server.WriteError(w, http.StatusNotFound, "not_found")
+			return
+		}
+		if err := deps.Store.PatchWorkspaceProject(r.Context(), r.PathValue("slug"), r.PathValue("pid"), body, proj.Revision); err != nil {
+			server.WriteError(w, http.StatusConflict, "project_patch_conflict")
+			return
+		}
+		writeProductProject(w, r, deps, r.PathValue("pid"), 200)
+	})
+
+	mux.HandleFunc("DELETE /workspaces/{slug}/projects/{pid}", func(w http.ResponseWriter, r *http.Request) { removeProductProject(w, r, deps) })
+	mux.HandleFunc("GET /projects", func(w http.ResponseWriter, r *http.Request) {
+		ownerUID := strings.TrimSpace(r.URL.Query().Get("ownerUid"))
+		projs, err := deps.Store.ListAllProjectsByOwner(r.Context(), ownerUID)
+		if err != nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "store_unavailable")
+			return
+		}
+		server.WriteJSON(w, http.StatusOK, productItems(projs))
+	})
+
+	mux.HandleFunc("PUT /workspaces/{slug}/projects/{pid}/members/{uid}", func(w http.ResponseWriter, r *http.Request) {
+		body, err := server.ReadJSONMap(r)
+		if err != nil {
+			server.WriteError(w, http.StatusBadRequest, "invalid_request")
+			return
+		}
+		body["workspaceSlug"] = r.PathValue("slug")
+		body["projectSlug"] = r.PathValue("pid")
+		body["uid"] = r.PathValue("uid")
+		if err := deps.Store.PutProjectMember(r.Context(), body); err != nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "project_member_put_failed")
+			return
+		}
+		writeProjectMembers(w, r, deps)
+	})
+
+	mux.HandleFunc("DELETE /workspaces/{slug}/projects/{pid}/members/{uid}", func(w http.ResponseWriter, r *http.Request) {
+		if err := deps.Store.DeleteProjectMember(r.Context(), r.PathValue("slug"), r.PathValue("pid"), r.PathValue("uid")); err != nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "project_member_delete_failed")
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	for _, action := range []string{"archive", "restore"} {
+		mux.HandleFunc("POST /workspaces/{slug}/projects/{pid}/"+action, func(w http.ResponseWriter, r *http.Request) { archiveProductProject(w, r, deps, action == "archive") })
+	}
+	registerProjectFiles(mux, deps)
+	registerProjectReads(mux, deps)
+	registerProjectIssues(mux, deps)
+	mux.HandleFunc("POST /workspaces/{slug}/projects/{pid}/github-export", func(w http.ResponseWriter, r *http.Request) {
+		publishGithubExport(w, r, deps)
+	})
+}
+
+func registerPlatformHostAndLedgerRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
+	registerProductHostRoutes(mux, deps)
+	for _, col := range []string{"teams", "users", "bots", "channels", "commands"} {
+		collection := col
+		mux.HandleFunc("POST /mattermost/"+collection+"/ensure", func(w http.ResponseWriter, r *http.Request) {
+			if deps.ChatHost == nil {
+				server.WriteError(w, http.StatusServiceUnavailable, "mattermost_unavailable")
+				return
+			}
+			body, err := server.ReadJSONMap(r)
+			if err != nil {
+				server.WriteError(w, http.StatusBadRequest, "invalid_request")
+				return
+			}
+			switch collection {
+			case "teams":
+				name, _ := body["name"].(string)
+				display, _ := body["displayName"].(string)
+				typ, _ := body["type"].(string)
+				out, err := deps.ChatHost.EnsureTeam(r.Context(), hosts.ChannelTeamSpec{Name: name, DisplayName: display, InviteOnly: typ != "O"})
+				if err != nil {
+					server.WriteError(w, http.StatusBadGateway, "mattermost_failed")
+					return
+				}
+				server.WriteJSON(w, http.StatusOK, out)
+			case "channels":
+				teamID, _ := body["teamId"].(string)
+				name, _ := body["name"].(string)
+				display, _ := body["displayName"].(string)
+				typ, _ := body["type"].(string)
+				out, err := deps.ChatHost.EnsureChannel(r.Context(), hosts.ChannelSpec{TeamID: teamID, Name: name, DisplayName: display, Private: typ == "P"})
+				if err != nil {
+					server.WriteError(w, http.StatusBadGateway, "mattermost_failed")
+					return
+				}
+				server.WriteJSON(w, http.StatusOK, out)
+			default:
+				server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+			}
+		})
+	}
+
+	mux.HandleFunc("POST /conversations/authorize", func(w http.ResponseWriter, r *http.Request) { authorizeConversation(w, r, deps) })
+	registerProductLedger(mux, deps)
+}
+
+func newPlatformRoutes(deps PlatformStateAPIDeps) *http.ServeMux {
+	mux := http.NewServeMux()
+	registerPlatformUserRoutes(mux, deps)
+	registerPlatformGatewayAndConfigRoutes(mux, deps)
+	registerPlatformWorkspaceAndProjectRoutes(mux, deps)
+	registerPlatformHostAndLedgerRoutes(mux, deps)
+	registerProductQueries(mux, deps)
+	registerProductLifecycle(mux, deps)
+	return mux
+}
