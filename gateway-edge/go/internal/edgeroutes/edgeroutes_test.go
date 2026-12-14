@@ -754,3 +754,41 @@ func TestToolSurfaceValidatorsAndWSBridge(t *testing.T) {
 	}
 	_ = io.Discard
 }
+
+func TestCoachReadinessBrokerContract(t *testing.T) {
+	const channel = "abcdefghijklmnopqrstuvwxyz"
+	path := filepath.Join(t.TempDir(), "projected")
+	if err := os.WriteFile(path, []byte("synthetic-gateway"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" || r.URL.Path != "/internal/channel-agent-readiness/authorize" ||
+			r.Header.Get("X-K8s-Sa-Token") != "synthetic-gateway" || r.Header.Get("Authorization") != "Bearer synthetic-user" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"gatewayId": "shared-a", "channelId": channel, "workspaceId": "alice", "project": nil, "agentId": "octogee-alice-coach", "agentMmUserId": channel, "peerKind": "group"})
+	}))
+	defer broker.Close()
+	handler := NewChannelAgentReadinessHandler(ChannelAgentReadinessConfig{
+		TokenPath: path, HTTPClient: broker.Client(),
+		Getenv: func(k string) string {
+			return map[string]string{"GATEWAY_ID": "shared-a", "OPENCLAW_RUNTIME_BROKER_URL": broker.URL}[k]
+		},
+		Read: func(_ context.Context, scope ChannelReadinessScope) (bool, error) {
+			return scope.ChannelID == channel && scope.GatewayID == "shared-a", nil
+		},
+	})
+	for _, tc := range []struct {
+		user string
+		want int
+	}{{"synthetic-user", 200}, {"unconfirmed", 404}} {
+		req := WithGatewayID(httptest.NewRequest("GET", "/"+channel, nil), "shared-a")
+		req.Header.Set("Authorization", "Bearer "+tc.user)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != tc.want || tc.want == 200 && !strings.Contains(rec.Body.String(), `"ready":true`) {
+			t.Errorf("readiness returned %d, want %d", rec.Code, tc.want)
+		}
+	}
+}
