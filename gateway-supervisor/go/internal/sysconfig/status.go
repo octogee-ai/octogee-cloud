@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	dashboardBridgeProtocol        = "octogee-openclaw-dashboard-bridge"
+	dashboardBridgeProtocol        = "openclaw-dashboard-bridge"
 	dashboardBridgeProtocolVersion = 1
 	statusLockName                 = "system_config.status.lock"
 	statusLockMaxAttempts          = 200

@@ -1195,8 +1195,18 @@ func readInitialSystemConfigSeed(repoDir string, execGit GitExecFn) string {
 	return head
 }
 
-func retainedSeedFilesMatch(repoDir, templatePath string, lookup func(string) string) bool {
-	cfgBytes, err := os.ReadFile(filepath.Join(repoDir, OpenClawConfigFilename))
+func retainedSeedFilesMatch(repoDir, templatePath, seed string, lookup func(string) string) bool {
+	read := func(file string) ([]byte, error) {
+		if seed == "" {
+			return os.ReadFile(filepath.Join(repoDir, file))
+		}
+		blob, ok := DefaultReadSystemConfigCommitBlob(repoDir, seed, file)
+		if !ok {
+			return nil, errors.New("unavailable seed blob")
+		}
+		return blob, nil
+	}
+	cfgBytes, err := read(OpenClawConfigFilename)
 	if err != nil {
 		return false
 	}
@@ -1207,7 +1217,7 @@ func retainedSeedFilesMatch(repoDir, templatePath string, lookup func(string) st
 	if err != nil || !bytes.Equal(cfgBytes, seedBytes) {
 		return false
 	}
-	metaBytes, err := os.ReadFile(filepath.Join(repoDir, SystemConfigMetadataFilename))
+	metaBytes, err := read(SystemConfigMetadataFilename)
 	if err != nil {
 		return false
 	}
@@ -1219,7 +1229,7 @@ func retainedSeedFilesMatch(repoDir, templatePath string, lookup func(string) st
 	if !ok || int(sv) != CurrentSystemConfigSchemaVersion || meta["lastMigration"] != "initial" {
 		return false
 	}
-	ignBytes, err := os.ReadFile(filepath.Join(repoDir, SystemConfigGitignoreFilename))
+	ignBytes, err := read(SystemConfigGitignoreFilename)
 	if err != nil {
 		return false
 	}
@@ -1228,22 +1238,52 @@ func retainedSeedFilesMatch(repoDir, templatePath string, lookup func(string) st
 
 func retryRetainedInitialSeedPush(slug, repoDir, templatePath string, broker *giteabroker.Client, lookup func(string) string, execGit GitExecFn, logFn func(string)) bool {
 	lsOut, lsOK := execGit(repoDir, []string{"ls-remote", "origin", MainRef}, "")
-	if !lsOK || lsOut != "" || readInitialSystemConfigSeed(repoDir, execGit) == "" {
+	if !lsOK || lsOut != "" {
+		return false
+	}
+	seed := readInitialSystemConfigSeed(repoDir, execGit)
+	if seed == "" {
 		return false
 	}
 	statusArgs := append([]string{"status", "--porcelain", "--"}, SystemConfigPathspecArgs...)
 	stOut, stOK := execGit(repoDir, statusArgs, "")
-	if !stOK || stOut != "" {
+	if !stOK {
 		return false
 	}
-	if !retainedSeedFilesMatch(repoDir, templatePath, lookup) {
+	push := []string{"push", "-u", "origin", "main"}
+	committed := ""
+	if stOut != "" {
+		// The isolated prelaunch roster overlays the tracked config before
+		// serving write access exists. Trust only the original committed seed.
+		root := filepath.Dir(repoDir)
+		claim, err := identity.UserClaimSlug(lookup)
+		if err != nil || claim != slug || !identity.IsIsolatedGatewayClassValue(lookup("GATEWAY_CLASS")) {
+			return false
+		}
+		projected, err := sysconfiglease.IsSystemConfigRuntimeProjection(root, slug)
+		if err != nil || !projected {
+			return false
+		}
+		if durable, err := ReadProjectedConfigState(root, slug); err != nil || durable != nil {
+			return false
+		}
+		if _, ok := execGit(repoDir, []string{"diff", "--cached", "--quiet", seed, "--"}, ""); !ok {
+			return false
+		}
+		if _, ok := execGit(repoDir, []string{"diff", "--quiet", "--", SystemConfigGitignoreFilename}, ""); !ok {
+			return false
+		}
+		committed = seed
+		push = []string{"push", "--force-with-lease=" + MainRef + ":", "origin", seed + ":" + MainRef}
+	}
+	if !retainedSeedFilesMatch(repoDir, templatePath, committed, lookup) {
 		return false
 	}
 	if hasReadOnlyToken(broker, slug) {
 		logFn(fmt.Sprintf("[system_config] retained initial commit for %s/%s; deferring push until serving write access", slug, giteabroker.SystemConfigRepoName()))
 		return true
 	}
-	if _, ok := execGit(repoDir, []string{"push", "-u", "origin", "main"}, ""); !ok {
+	if _, ok := execGit(repoDir, push, ""); !ok {
 		if hasReadOnlyToken(broker, slug) {
 			logFn(fmt.Sprintf("[system_config] retained initial commit for %s/%s; deferring push until serving write access", slug, giteabroker.SystemConfigRepoName()))
 			return true
