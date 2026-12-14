@@ -958,17 +958,19 @@ func ReconcileSharedGatewayMattermostAccount(account map[string]any) (map[string
 		"threadSessionScope": "channel",
 		"commands":           map[string]any{"native": false},
 	}
-	for _, key := range []string{"allowFrom", "groupAllowFrom"} {
-		ids := mattermostUserIDs(account[key])
-		if len(ids) == 0 {
-			return nil, false
-		}
-		out[key] = ids
-	}
 	for _, key := range []string{"botToken", "baseUrl"} {
 		if val, ok := account[key]; ok {
 			out[key] = cloneValue(val)
 		}
+	}
+	for _, key := range []string{"allowFrom", "groupAllowFrom"} {
+		ids := mattermostUserIDs(account[key])
+		if len(ids) == 0 {
+			out["enabled"] = false
+			out["groupPolicy"] = "disabled"
+			return out, false
+		}
+		out[key] = ids
 	}
 	if enabled, ok := account["enabled"].(bool); ok {
 		out["enabled"] = enabled
@@ -1174,12 +1176,58 @@ func forceAgentWorkspaceOnly(rec map[string]any) {
 	fsCfg["workspaceOnly"] = true
 }
 
-func ReconcileSharedGatewayAgentEntry(id string, entry map[string]any) map[string]any {
+func StripSharedGatewayAgentEntry(entry map[string]any, platformMemorySearch map[string]any) (map[string]any, []string) {
 	agent := map[string]any{}
 	for _, field := range append(slices.Clone(sharedGatewayAgentEntryFields), agentProjectionFields...) {
 		if val, ok := readField(entry, field); ok {
 			writeField(agent, field, val, true)
 		}
+	}
+	if tools, ok := entry["tools"]; ok {
+		agent["tools"] = cloneValue(tools)
+	}
+	if isDefault, ok := entry["default"].(bool); ok {
+		agent["default"] = isDefault
+	}
+	if cwd, ok := entry["cwd"].(string); ok && cwd == entry["workspace"] {
+		agent["cwd"] = cwd
+	}
+	if platformMemorySearch != nil {
+		if memory, ok := entry["memory"]; ok && JSONEqual(memory, map[string]any{"search": platformMemorySearch}) {
+			agent["memory"] = cloneValue(memory)
+		}
+		if search, ok := entry["memorySearch"]; ok && JSONEqual(search, platformMemorySearch) {
+			agent["memorySearch"] = cloneValue(search)
+		}
+	}
+	return agent, droppedFieldNames(entry, agent)
+}
+
+func droppedFieldNames(before, after map[string]any) []string {
+	var dropped []string
+	for key, val := range before {
+		kept, ok := after[key]
+		if !ok {
+			dropped = append(dropped, key)
+			continue
+		}
+		if inner, isMap := val.(map[string]any); isMap && key != "tools" {
+			keptInner, _ := kept.(map[string]any)
+			for sub := range inner {
+				if _, ok := keptInner[sub]; !ok {
+					dropped = append(dropped, key+"."+sub)
+				}
+			}
+		}
+	}
+	sort.Strings(dropped)
+	return dropped
+}
+
+func ReconcileSharedGatewayAgentEntry(id string, entry map[string]any) map[string]any {
+	agent, _ := StripSharedGatewayAgentEntry(entry, nil)
+	for _, key := range []string{"default", "cwd"} {
+		delete(agent, key)
 	}
 	tools := map[string]any{}
 	if deny, ok := readField(entry, []string{"tools", "deny"}); ok {

@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { modelCatalogForProvider } from "@octogee/shared/types/model-catalog";
-import { buildMattermostAccounts } from "../lib/openclaw-config-users.js";
+import { buildMattermostAccounts, platformOpenAiEmbeddingMemorySearch } from "../lib/openclaw-config-users.js";
 import {
   applyAgentStoreDatabasePatch,
   applyAnthropicBaseUrlPatch,
@@ -15,6 +15,7 @@ import {
   shouldMaterializeAnthropicBrokerProfiles,
   applyMattermostPreBootPatches,
   applyMemorySearchSchemaPatch,
+  applySharedGatewayAllowlistPatch,
   applySharedMattermostRoutingSafetyPatch,
   buildGitconfigContent,
   hydrateGitIdentity,
@@ -281,7 +282,10 @@ describe("shared Mattermost routing safety", () => {
 });
 
 describe("pre-boot config persistence", () => {
-  it.each(["shared", "isolated"])("materializes shared channel memory without changing reply placement on %s gateways", (gatewayClass) => {
+  it.each([
+    ["shared", ["replyToMode", "replyToModeByChatType", "streaming"]],
+    ["isolated", []],
+  ])("materializes shared channel memory without changing channel reply placement on %s gateways", (gatewayClass, droppedAccountFields) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "preboot-thread-scope-"));
     const configPath = path.join(dir, "openclaw.json");
     const account = {
@@ -318,7 +322,9 @@ describe("pre-boot config persistence", () => {
       const materialized = JSON.parse(fs.readFileSync(configPath, "utf8"));
       expect(materialized.channels.mattermost.threadSessionScope).toBe("channel");
       expect(materialized.channels.mattermost).toMatchObject(channelPolicy);
-      expect(materialized.channels.mattermost.accounts["existing-coach"]).toEqual(account);
+      expect(materialized.channels.mattermost.accounts["existing-coach"]).toEqual(
+        Object.fromEntries(Object.entries(account).filter(([key]) => !droppedAccountFields.includes(key))),
+      );
       expect(materialized.channels.mattermost.accounts["existing-coach"].threadSessionScope).toBe("channel");
       expect(applyPreBootPatches(materialized, { GATEWAY_CLASS: gatewayClass }, vi.fn())).toBe(false);
       expect(fs.readdirSync(dir)).toEqual(["openclaw.json"]);
@@ -1714,4 +1720,122 @@ it.each(["shared", "isolated"])("defaults a fresh %s config to PostgreSQL", gate
   const config: any = {};
   expect(applyAgentStoreDatabasePatch(config, { GATEWAY_CLASS: gatewayClass }, "absent")).toBe(true);
   expect(config.database).toEqual({ engine: "postgres", postgres: AGENT_STORE_POSTGRES });
+});
+
+describe("applyPreBootPatches — shared agent entry allowlist at start", () => {
+  const owner = "abcdefghijklmnopqrstuvwxyz";
+  const sharedStartConfig = () => ({
+    agents: { entries: {
+      "octogee-alice-coach": {
+        name: "Ada (alice)",
+        workspace: "/root/customers/alice",
+        agentDir: "/root/agents/octogee-alice-coach/agent",
+        model: "platform-openai/gpt-6.1-terra",
+        identity: { name: "Ada", emoji: "🦉", avatar: "/elsewhere/avatar.png" },
+        sharedUserDir: "/root/customers/bob",
+        cwd: "/root/customers/bob",
+        newSessionPermissionMode: "full",
+        runtime: { type: "acp", acp: { cwd: "/" } },
+        params: { temperature: 2 },
+        subagents: { allowAgents: ["*"] },
+        skills: ["anything"],
+        sandbox: { mode: "off" },
+        memory: { search: { extraPaths: ["/root/customers/bob"] } },
+        tools: { allow: ["exec"], deny: ["web_fetch"], elevated: { enabled: true } },
+      },
+      "octogee-carol-coach": {
+        name: "Cy (carol)",
+        workspace: "/root/customers/carol",
+        cwd: "/root/customers/carol",
+        agentDir: "/root/agents/octogee-carol-coach/agent",
+        model: "platform-openai/gpt-6.1-terra",
+        identity: { name: "Cy", emoji: "🐙" },
+        tools: { deny: ["exec"] },
+      },
+    } },
+    channels: { mattermost: { accounts: {
+      "alice-coach": {
+        botToken: { source: "exec", provider: "gcp-secret-manager", id: "mm-bot-alice-coach" },
+        baseUrl: "http://mattermost:8065",
+        dmPolicy: "open",
+        groupPolicy: "open",
+        threadSessionScope: "channel",
+        commands: { native: false },
+        allowFrom: [owner, "*"],
+        groupAllowFrom: [owner],
+        network: { dangerouslyAllowPrivateNetwork: true },
+      },
+      "bob-coach": {
+        botToken: { source: "exec", provider: "gcp-secret-manager", id: "mm-bot-bob-coach" },
+        baseUrl: "http://mattermost:8065",
+        dmPolicy: "disabled",
+        groupPolicy: "open",
+        threadSessionScope: "channel",
+        commands: { native: false },
+        allowFrom: ["*"],
+        groupAllowFrom: ["*"],
+      },
+      "carol-coach": {
+        botToken: { source: "exec", provider: "gcp-secret-manager", id: "mm-bot-carol-coach" },
+        baseUrl: "http://mattermost:8065",
+        dmPolicy: "disabled",
+        groupPolicy: "open",
+        threadSessionScope: "channel",
+        commands: { native: false },
+        allowFrom: ["zyxwvutsrqponmlkjihgfedcba"],
+        groupAllowFrom: ["zyxwvutsrqponmlkjihgfedcba"],
+        chatmode: "onmessage",
+      },
+    } } },
+  });
+
+  it.each([
+    { GATEWAY_CLASS: "shared" },
+    { GATEWAY_CLASS: "shared", OPENAI_EMBEDDINGS_ENABLED: "true", PLATFORM_OPENAI_BASE_URL: "http://llm-broker/v1" },
+  ])("starts a shared gateway with fields outside the activation allowlist removed and logs their names only (%j)", (env) => {
+    const config: Record<string, any> = sharedStartConfig();
+    const logs: string[] = [];
+    applyPreBootPatches(config, env, (m) => logs.push(m));
+    const platformMemory = env.OPENAI_EMBEDDINGS_ENABLED
+      ? (id: string) => ({ memory: { search: platformOpenAiEmbeddingMemorySearch(id, env) } })
+      : () => ({});
+
+    expect(config.agents.entries["octogee-alice-coach"]).toEqual({
+      name: "Ada (alice)",
+      workspace: "/root/customers/alice",
+      agentDir: "/root/agents/octogee-alice-coach/agent",
+      model: "platform-openai/gpt-6.1-terra",
+      identity: { name: "Ada", emoji: "🦉" },
+      tools: { allow: ["exec"], deny: ["web_fetch"], elevated: { enabled: true } },
+      ...platformMemory("octogee-alice-coach"),
+    });
+    expect(config.agents.entries["octogee-carol-coach"]).toEqual({
+      ...sharedStartConfig().agents.entries["octogee-carol-coach"],
+      ...platformMemory("octogee-carol-coach"),
+    });
+    const accounts = config.channels.mattermost.accounts;
+    expect(accounts["alice-coach"]).toMatchObject({ dmPolicy: "disabled", allowFrom: [owner], groupAllowFrom: [owner] });
+    expect(accounts["alice-coach"]).not.toHaveProperty("network");
+    expect(accounts["bob-coach"]).toMatchObject({ enabled: false, groupPolicy: "disabled" });
+    expect(accounts["bob-coach"]).not.toHaveProperty("allowFrom");
+    expect(accounts["bob-coach"]).not.toHaveProperty("groupAllowFrom");
+    expect(accounts["carol-coach"]).toEqual(sharedStartConfig().channels.mattermost.accounts["carol-coach"]);
+    const joined = logs.join("\n");
+    for (const name of ["sharedUserDir", "identity.avatar", "runtime", "memory", "network", "disabled Mattermost account bob-coach"]) {
+      expect(joined).toContain(name);
+    }
+    for (const value of ["/root/customers/bob", "/elsewhere", "dangerouslyAllowPrivateNetwork", "anything"]) {
+      expect(joined).not.toContain(value);
+    }
+
+    const settled = structuredClone(config);
+    expect(applyPreBootPatches(config, env, () => {})).toBe(false);
+    expect(config).toEqual(settled);
+  });
+
+  it("leaves an isolated gateway's agent entries and accounts untouched", () => {
+    const config = sharedStartConfig();
+    expect(applySharedGatewayAllowlistPatch(config, { GATEWAY_CLASS: "isolated" }, () => {})).toBe(false);
+    expect(config).toEqual(sharedStartConfig());
+  });
 });

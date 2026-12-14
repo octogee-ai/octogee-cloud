@@ -851,12 +851,43 @@ function copyField(source: JsonObject, target: JsonObject, field: readonly strin
   parent[field[field.length - 1]!] = structuredClone(value);
 }
 
+export function stripSharedGatewayAgentEntry(
+  entry: Record<string, unknown>,
+  platformMemorySearch?: Record<string, unknown>,
+): { entry: Record<string, unknown>; dropped: string[] } {
+  const agent: JsonObject = {};
+  for (const field of SHARED_GATEWAY_AGENT_ENTRY_FIELDS) copyField(entry, agent, field);
+  if (Object.prototype.hasOwnProperty.call(entry, "tools")) agent.tools = structuredClone(entry.tools);
+  if (typeof entry.default === "boolean") agent.default = entry.default;
+  if (typeof entry.cwd === "string" && entry.cwd === entry.workspace) agent.cwd = entry.cwd;
+  if (platformMemorySearch) {
+    if (Object.prototype.hasOwnProperty.call(entry, "memory") && isDeepStrictEqual(entry.memory, { search: platformMemorySearch })) {
+      agent.memory = structuredClone(entry.memory);
+    }
+    if (Object.prototype.hasOwnProperty.call(entry, "memorySearch") && isDeepStrictEqual(entry.memorySearch, platformMemorySearch)) {
+      agent.memorySearch = structuredClone(entry.memorySearch);
+    }
+  }
+  return { entry: agent, dropped: droppedFieldNames(entry, agent) };
+}
+
+function droppedFieldNames(before: Record<string, unknown>, after: JsonObject): string[] {
+  return Object.entries(before).flatMap(([key, value]) => {
+    if (!Object.prototype.hasOwnProperty.call(after, key)) return [key];
+    const inner = asObject(value);
+    if (!inner || key === "tools") return [];
+    const kept = asObject(after[key]) ?? {};
+    return Object.keys(inner).filter((sub) => !Object.prototype.hasOwnProperty.call(kept, sub)).map((sub) => `${key}.${sub}`);
+  }).sort();
+}
+
 export function reconcileSharedGatewayAgentEntry(
   agentId: string,
   entry: Record<string, unknown>,
 ): Record<string, unknown> {
-  const agent: JsonObject = {};
-  for (const field of SHARED_GATEWAY_AGENT_ENTRY_FIELDS) copyField(entry, agent, field);
+  const agent = stripSharedGatewayAgentEntry(entry).entry;
+  delete agent.default;
+  delete agent.cwd;
   const sourceTools = asObject(entry.tools);
   agent.tools = sourceTools && Object.prototype.hasOwnProperty.call(sourceTools, "deny")
     ? { deny: structuredClone(sourceTools.deny) }
@@ -889,23 +920,23 @@ function mattermostChannelPolicy(account: Record<string, unknown>): JsonObject {
 
 export function reconcileSharedGatewayMattermostAccount(
   account: Record<string, unknown>,
-): Record<string, unknown> | undefined {
+): { account: Record<string, unknown>; repairable: boolean } {
   const out: JsonObject = {
     dmPolicy: "disabled",
     groupPolicy: "open",
     threadSessionScope: "channel",
     commands: { native: false },
   };
-  for (const key of ["allowFrom", "groupAllowFrom"]) {
-    const ids = mattermostUserIds(account[key]);
-    if (ids.length === 0) return undefined;
-    out[key] = ids;
-  }
   for (const key of ["botToken", "baseUrl"]) {
     if (Object.prototype.hasOwnProperty.call(account, key)) out[key] = structuredClone(account[key]);
   }
+  for (const key of ["allowFrom", "groupAllowFrom"]) {
+    const ids = mattermostUserIds(account[key]);
+    if (ids.length === 0) return { account: { ...out, enabled: false, groupPolicy: "disabled" }, repairable: false };
+    out[key] = ids;
+  }
   if (typeof account.enabled === "boolean") out.enabled = account.enabled;
-  return { ...out, ...mattermostChannelPolicy(account) };
+  return { account: { ...out, ...mattermostChannelPolicy(account) }, repairable: true };
 }
 
 function mattermostUserIds(value: unknown): string[] {
