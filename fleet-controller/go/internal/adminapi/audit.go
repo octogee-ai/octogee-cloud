@@ -249,6 +249,7 @@ func recordMutation[T any](ctx context.Context, auditor *MutationAuditor, input 
 			"mutationFingerprint": mutDigest,
 			"status":              "in-progress",
 			"actionClaimId":       claimID,
+			"actionRecoveryCount": 0,
 			"actionStartedAt":     nowMs,
 			"createdAt":           nowMs,
 		}

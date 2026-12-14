@@ -523,7 +523,7 @@ func handleSharedPoolRetire(deps *ServerDeps) http.HandlerFunc {
 
 func handleListOperations(deps *ServerDeps) http.HandlerFunc {
 	validFilters := map[string]bool{
-		"pending": true, "running": true, "succeeded": true, "failed": true, "rolled-back": true, "unresolved": true,
+		"pending": true, "running": true, "succeeded": true, "failed": true, "rolled-back": true, "unresolved": true, "recorded": true, "in-progress": true, "completed": true,
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
@@ -531,31 +531,15 @@ func handleListOperations(deps *ServerDeps) http.HandlerFunc {
 		status := r.URL.Query().Get("status")
 		if status != "" && !validFilters[status] {
 			writeJSON(w, http.StatusBadRequest, map[string]any{
-				"error": `status must be omitted, "unresolved", or one of: pending, running, succeeded, failed, rolled-back`,
+				"error": `status must be omitted, "unresolved", or one of: pending, running, succeeded, failed, rolled-back, recorded, in-progress, completed`,
 				"got":   status,
 			})
 			return
 		}
-		var statuses []string
-		switch status {
-		case "":
-			statuses = []string{"pending", "running", "succeeded", "failed", "rolled-back"}
-		case "unresolved":
-			statuses = []string{"pending", "running"}
-		default:
-			statuses = []string{status}
-		}
-		ops, err := deps.Store.Journal.ListOperationsByStatus(ctx, statuses)
+		ops, err := listOperationHistory(ctx, deps.Store.Journal, status, limit)
 		if err != nil {
 			writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
 			return
-		}
-		sort.Slice(ops, func(i, j int) bool { return ops[i].CreatedAt > ops[j].CreatedAt })
-		if len(ops) > limit {
-			ops = ops[:limit]
-		}
-		if ops == nil {
-			ops = []platformstate.OperationRecord{}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"operations":  ops,

@@ -36,6 +36,7 @@ func TestPostgresPlatformAdminContract(t *testing.T) {
 	check(db.Users.Admit(ctx, "u1", platformstate.AdmitUserInput{Slug: "alice", CreatedAt: int64(1000), ProvisioningStartedAt: int64(1000)}))
 	check(db.UserAccounts.Create(ctx, platformstate.UserAccountRecord{UID: "u1", Name: "alice", Email: "alice@example.test", CreatedAt: 1000}))
 	check(db.Users.Patch(ctx, "u1", map[string]any{"role": "admin"}, nil))
+	t.Run("history", func(t *testing.T) { testOperationHistory(t, db) })
 	t.Run("scheduler-retirement", func(t *testing.T) { testSchedulerRetirement(t, db) })
 	t.Run("held-return", func(t *testing.T) { testHeldReturn(t, db) })
 	prepares := 0
