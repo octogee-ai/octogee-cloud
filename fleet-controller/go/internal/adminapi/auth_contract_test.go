@@ -1,0 +1,150 @@
+package adminapi
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/k8sauth"
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+)
+
+type recordingUserLookup struct {
+	users map[string]*platformstate.PlatformUserRecord
+	err   error
+	reads int
+}
+
+func (l *recordingUserLookup) GetUserRecord(_ context.Context, uid string) (*platformstate.PlatformUserRecord, error) {
+	l.reads++
+	return l.users[uid], l.err
+}
+
+func stubIdentity(ident VerifiedIdentity, err error) IdentityProvider {
+	return IdentityProviderFunc{Fn: func(context.Context, string) (VerifiedIdentity, error) { return ident, err }}
+}
+
+func TestAdminAuthRefusals(t *testing.T) {
+	admin := "admin"
+	for _, tc := range []struct {
+		name      string
+		header    string
+		identity  IdentityProvider
+		lookupErr error
+		want      int
+		wantReads int
+	}{
+		{"non-bearer credential", "Basic YWRtaW4=", stubIdentity(VerifiedIdentity{OwnerID: "admin-uid"}, nil), nil, http.StatusUnauthorized, 0},
+		{"unverifiable token", "Bearer forged", stubIdentity(VerifiedIdentity{}, errors.New("bad signature")), nil, http.StatusUnauthorized, 0},
+		{"operator-only provider without operator", "Bearer t", stubIdentity(VerifiedIdentity{OwnerID: "admin-uid", OperatorOnly: true}, nil), nil, http.StatusForbidden, 0},
+		{"verified identity with no account", "Bearer t", stubIdentity(VerifiedIdentity{OwnerID: "stranger"}, nil), nil, http.StatusForbidden, 1},
+		{"role lookup failure", "Bearer t", stubIdentity(VerifiedIdentity{OwnerID: "admin-uid"}, nil), errors.New("database unavailable"), http.StatusInternalServerError, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lookup := &recordingUserLookup{users: map[string]*platformstate.PlatformUserRecord{"admin-uid": {UID: "admin-uid", Role: &admin}}, err: tc.lookupErr}
+			reached := false
+			mw := NewRequireAdminMiddleware(AuthMiddlewareDeps{Identity: tc.identity, UserLookup: lookup}, nil, nil)
+			h := mw(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true }))
+			req := httptest.NewRequest(http.MethodGet, "/gateways", nil)
+			req.Header.Set("Authorization", tc.header)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.want || reached || lookup.reads != tc.wantReads {
+				t.Fatalf("status %d reached %t reads %d, want %d with %d reads", rec.Code, reached, lookup.reads, tc.want, tc.wantReads)
+			}
+		})
+	}
+}
+
+func TestBuilderOwnerRebuildRefusals(t *testing.T) {
+	owner := VerifiedIdentity{OwnerID: "actual-owner"}
+	trusted := func(context.Context, string) (bool, error) { return true, nil }
+	for _, tc := range []struct {
+		name     string
+		service  string
+		owner    string
+		identity VerifiedIdentity
+		review   func(context.Context, string) (bool, error)
+		want     int
+	}{
+		{"missing owner credential", "projected", "", owner, trusted, http.StatusUnauthorized},
+		{"service review unavailable", "projected", "Bearer user", owner, func(context.Context, string) (bool, error) { return false, errors.New("apiserver down") }, http.StatusServiceUnavailable},
+		{"operator credential", "projected", "Bearer user", VerifiedIdentity{OwnerID: "ops@example.com", Operator: true}, trusted, http.StatusForbidden},
+		{"operator-only provider", "projected", "Bearer user", VerifiedIdentity{OwnerID: "ops@example.com", OperatorOnly: true}, trusted, http.StatusForbidden},
+		{"verified owner", "projected", "Bearer user", owner, trusted, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var actor ActorInfo
+			mw := NewRequireBuilderOwnerRebuild(stubIdentity(tc.identity, nil), tc.review, nil, nil, nil)
+			h := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				actor, _ = ActorFromRequest(r)
+				w.WriteHeader(http.StatusOK)
+			}))
+			req := httptest.NewRequest(http.MethodPost, "/prepare", nil)
+			req.Header.Set("X-Octogee-Owner-Rebuild-Service", tc.service)
+			if tc.owner != "" {
+				req.Header.Set("Authorization", tc.owner)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("status %d want %d", rec.Code, tc.want)
+			}
+			if tc.want == http.StatusOK && (actor.UID != "actual-owner" || actor.IsAdmin) {
+				t.Fatalf("owner rebuild actor %+v", actor)
+			}
+		})
+	}
+}
+
+func TestBuilderOwnerProductReview(t *testing.T) {
+	tokenPath := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenPath, []byte("reviewer"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		username  string
+		audiences []any
+		want      bool
+	}{
+		{"product service account", "system:serviceaccount:octogee-test:octogee-product-api", []any{builderOwnerRebuildAudience}, true},
+		{"other namespace", "system:serviceaccount:other:octogee-product-api", []any{builderOwnerRebuildAudience}, false},
+		{"other audience", "system:serviceaccount:octogee-test:octogee-product-api", []any{"octogee-api"}, false},
+		{"other service account", "system:serviceaccount:octogee-test:gateway", []any{builderOwnerRebuildAudience}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reviewer := k8sauth.NewKubernetesTokenReviewer(k8sauth.KubernetesTokenReviewerOptions{
+				Audience:          builderOwnerRebuildAudience,
+				ReviewerTokenPath: tokenPath,
+				Transport: func(context.Context, k8sauth.TokenReviewHTTPRequest) (k8sauth.TokenReviewHTTPResponse, error) {
+					return k8sauth.TokenReviewHTTPResponse{Status: 201, Body: map[string]any{"status": map[string]any{
+						"authenticated": true, "audiences": tc.audiences, "user": map[string]any{"username": tc.username},
+					}}}, nil
+				},
+			})
+			got, err := NewBuilderOwnerProductReview("octogee-test", reviewer)(context.Background(), "projected")
+			if err != nil || got != tc.want {
+				t.Fatalf("review %t err %v, want %t", got, err, tc.want)
+			}
+		})
+	}
+	if _, err := NewBuilderOwnerProductReview("octogee-test", nil)(context.Background(), "projected"); err == nil {
+		t.Fatal("missing reviewer must not trust the Product credential")
+	}
+}
+
+func TestAdminCORSDeniesLocalhostByDefault(t *testing.T) {
+	h := CORSMiddleware([]string{"https://app.example.com"}, false, http.NotFoundHandler())
+	req := httptest.NewRequest(http.MethodOptions, "/api/admin/gateways", nil)
+	req.Header.Set("Origin", "http://localhost:4322")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("localhost origin admitted without explicit local development: %q", got)
+	}
+}
