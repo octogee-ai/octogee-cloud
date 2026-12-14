@@ -247,16 +247,24 @@ func generateRandomPassword() string {
 	return b.String()
 }
 
-func (c *MattermostChatHost) EnsureTeam(ctx context.Context, spec ChannelTeamSpec) (map[string]any, error) {
+func (c *MattermostChatHost) FindTeamByName(ctx context.Context, name string) (map[string]any, error) {
+	return c.find(ctx, "/teams/name/"+url.PathEscape(name))
+}
+
+func (c *MattermostChatHost) CreateTeam(ctx context.Context, spec ChannelTeamSpec) (map[string]any, error) {
 	teamType := "O"
 	if spec.InviteOnly {
 		teamType = "I"
 	}
-	team, err := c.callJSON(ctx, http.MethodPost, "/teams", map[string]any{
+	return c.callJSON(ctx, http.MethodPost, "/teams", map[string]any{
 		"name":         spec.Name,
 		"display_name": spec.DisplayName,
 		"type":         teamType,
 	})
+}
+
+func (c *MattermostChatHost) EnsureTeam(ctx context.Context, spec ChannelTeamSpec) (map[string]any, error) {
+	team, err := c.CreateTeam(ctx, spec)
 	if err != nil {
 		team, err = c.existing(ctx, err, "/teams/name/"+url.PathEscape(spec.Name))
 	}
@@ -319,18 +327,26 @@ func (c *MattermostChatHost) EnsureBot(ctx context.Context, spec ChannelBotSpec)
 	return identified("bot", bot, err)
 }
 
-func (c *MattermostChatHost) EnsureChannel(ctx context.Context, spec ChannelSpec) (map[string]any, error) {
+func (c *MattermostChatHost) FindChannelByName(ctx context.Context, teamID, name string) (map[string]any, error) {
+	return c.find(ctx, "/teams/"+url.PathEscape(teamID)+"/channels/name/"+url.PathEscape(name))
+}
+
+func (c *MattermostChatHost) CreateChannel(ctx context.Context, spec ChannelSpec) (map[string]any, error) {
 	chType := "O"
 	if spec.Private {
 		chType = "P"
 	}
-	ch, err := c.callJSON(ctx, http.MethodPost, "/channels", map[string]any{
+	return c.callJSON(ctx, http.MethodPost, "/channels", map[string]any{
 		"team_id":      spec.TeamID,
 		"name":         spec.Name,
 		"display_name": spec.DisplayName,
 		"type":         chType,
 		"purpose":      spec.Purpose,
 	})
+}
+
+func (c *MattermostChatHost) EnsureChannel(ctx context.Context, spec ChannelSpec) (map[string]any, error) {
+	ch, err := c.CreateChannel(ctx, spec)
 	if err == nil {
 		return identified("channel", ch, nil)
 	}
