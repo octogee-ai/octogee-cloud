@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -180,6 +181,9 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 		}
 		return nil
 	}
+	if root.LiveRelease == nil && rt.Release == 0 && rt.Lifecycle == "provisioning" && vm.Status == "TERMINATED" && root.Allocation != nil && strings.HasPrefix(root.Allocation.LeaseID, "operator-") {
+		return d.restartFirstSpot(ctx, root, rt, vm)
+	}
 	if root.Allocation != nil && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && rt.Release == root.DesiredRelease && rt.VMHome["returnOperationId"] == nil && number(rt.VMInstance["replicas"]) == 1 && (root.DesiredStatus == "paused" || root.DesiredStatus == "running" && rt.VMHome["parkRequestedAt"] != nil) {
 		return d.parkAssignedVM(ctx, root, rt, vm)
 	}
@@ -278,6 +282,9 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 		return err
 	}
 	if root.LiveRelease == nil && rt.Lifecycle == "provisioning" && rt.Release == 0 {
+		if vm.Status != "RUNNING" {
+			return errors.New("waiting for a running first boot guest")
+		}
 		return d.admitFirstVM(ctx, root, vm)
 	}
 	if root.LiveRelease == nil || root.DesiredRelease != *root.LiveRelease || rt.Release != root.DesiredRelease {
@@ -396,4 +403,170 @@ func activeVMStopped(root platformstate.GatewayRoot, rt *platformstate.FleetRegi
 	return root.DesiredStatus == "running" && root.Allocation != nil && root.RetirementClaim == nil && root.RuntimeRestartFence == nil && value(root.OwnerUID) != "" && value(root.BuilderSlug) != "" &&
 		rt != nil && rt.GatewayID == root.GatewayID && rt.VMInstance["ownerUid"] == *root.OwnerUID && rt.VMInstance["builderSlug"] == *root.BuilderSlug && number(rt.VMInstance["replicas"]) == 1 &&
 		(rt.VM["stopReason"] == nil || rt.VM["stopReason"] == "preempted") && vm.Status == "TERMINATED" && vm.ID == rt.VM["instanceId"] && vm.Zone == rt.VM["zone"] && vm.Name == rt.VM["instanceName"]
+}
+
+// restartFirstSpot is intentionally separate from assigned-owner recovery.
+// Only an unstarted operator move authorizes starting this same interrupted
+// guest. Never replace it, change its scheduling class, or admit it here.
+func (d *deploymentReconciler) restartFirstSpot(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, vm *compute.VmDescription) error {
+	id, uid, slug, a := root.GatewayID, value(root.OwnerUID), value(root.BuilderSlug), root.Allocation
+	if root.DesiredStatus != "running" || root.DesiredRelease != 1 || root.LatestRelease != 1 || !activeVMStopped(root, rt, vm) ||
+		!strings.HasPrefix(a.LeaseID, "operator-") || a.Generation != 1 || a.ClaimedByUID != uid || a.EphemeralHomeGiB != nil ||
+		rt.RetiredAt != nil || rt.VMHome != nil || rt.VMStopOnPark != nil || vmhealth.BootRecoveryBlocked(rt) ||
+		rt.VMInstance["gatewayId"] != id || rt.VMSpec["provisioningModel"] != "SPOT" || rt.VM["provisioningModel"] != "SPOT" ||
+		rt.VMImages != nil || rt.OpenClawHealthyBuild != nil || rt.Heartbeat["lastHeartbeatAt"] != nil || rt.Heartbeat["startedAt"] != nil {
+		return errors.New("first Spot boot is not eligible for restart")
+	}
+	for _, key := range []string{"mountedCustomers", "migratingIn"} {
+		if items, ok := rt.Heartbeat[key].([]any); rt.Heartbeat[key] != nil && (!ok || len(items) != 0) {
+			return errors.New("first Spot boot has roster evidence")
+		}
+	}
+	bridge, err := d.bridgeIP(ctx)
+	if err != nil {
+		return err
+	}
+	verifier, ok := d.vm.(diskVerifier)
+	if !ok {
+		return errors.New("first Spot boot requires verified disks")
+	}
+	env := d.releaseEnvironment
+	image := nestedMap(rt.VMInstance, "image")
+	if env != "test" && env != "prod" || vm.Name != computerName(env, uid) || vm.ProvisioningModel != compute.ProvisioningSpot ||
+		!vm.HasIdentity(textField(rt.VMSpec, "serviceAccountEmail")) || vm.ExternalIP != "" || vm.MachineType != rt.VMSpec["machineType"] ||
+		vm.Labels["purpose"] != "octogee-computer" || vm.Labels["octogee-owner-uid"] != strings.ToLower(uid) ||
+		vm.Labels["octogee-environment"] != env || vm.Labels["octogee-gateway-id"] != strings.ToLower(id) ||
+		vm.Metadata["octogee-environment"] != env || vm.Metadata["octogee-api-url"] != "http://"+bridge+":3001" ||
+		vm.Metadata["gateway-image"] != textField(image, "repository")+":"+textField(image, "tag") {
+		return errors.New("first Spot guest identity changed")
+	}
+	// Snapshot allocation, assignment, source epoch and migration before the
+	// provider reads. Repeat all DB checks immediately before requesting start.
+	var proof [5]string
+	check := func(disks *compute.GuestDisks) error {
+		return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "gateway-runtime.restart-first-spot", ReadOnly: true}, func(tx *platformstate.Store) error {
+			current, e := tx.Gateways.GetRoot(ctx, id)
+			if e != nil {
+				return e
+			}
+			live, e := tx.FleetRegistry.Get(ctx, id)
+			if e != nil {
+				return e
+			}
+			if current == nil || current.Revision != root.Revision || live == nil || live.Revision != rt.Revision {
+				return errors.New("first Spot allocation changed")
+			}
+			empty, e := tx.Gateways.IsEmpty(ctx, id)
+			if e != nil {
+				return e
+			}
+			user, e := tx.Users.Get(ctx, uid)
+			if e != nil {
+				return e
+			}
+			if !empty || checkVMStorage(root, user) != nil || user.Gateway == nil || user.OpenClaw.ManagedBy != "operator" || len(user.ActivationLease) > 0 ||
+				user.AccountLifecycle != nil && user.AccountLifecycle.Status != "active" || user.Home.Computer != nil || len(user.Home.HomeErasure) > 0 ||
+				user.Fences.Migration != nil || user.Fences.SourceTransferFence != nil || user.Fences.RestoreFence != nil ||
+				user.Fences.RuntimeReset != nil || user.Fences.ComputerRecovery != nil || user.Fences.PendingNativeSchedulerRetirement != nil {
+				return errors.New("first Spot owner no longer eligible")
+			}
+			sourceID := user.Gateway.GatewayID
+			source, e := tx.Gateways.GetRoot(ctx, sourceID)
+			if e != nil {
+				return e
+			}
+			rows, e := tx.Gateways.ListAssignmentsForUID(ctx, uid)
+			if e != nil {
+				return e
+			}
+			if source == nil || source.GatewayClass != "shared" || source.RetirementClaim != nil || source.RuntimeRestartFence != nil ||
+				source.DesiredStatus != "running" && source.DesiredStatus != "draining" || source.LiveRelease == nil || *source.LiveRelease != source.DesiredRelease ||
+				len(rows) != 1 || rows[0].GatewayID != sourceID || rows[0].State != "serving" || rows[0].Slug != slug || rows[0].SharedSurgeForwardRecovery != nil {
+				return errors.New("first Spot shared source changed")
+			}
+			ops, e := tx.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
+			if e != nil {
+				return e
+			}
+			var opRevision string
+			for _, op := range ops {
+				keys := resources(op)
+				if !slices.Contains(keys, "g:"+id) && !slices.Contains(keys, "u:"+uid) && value(op.InputUID) != uid {
+					continue
+				}
+				if opRevision != "" || op.Kind != "migrate-user" || op.Status != "pending" || op.StartedAt != nil || op.FirstStartedAt != nil || op.CompletedAt != nil ||
+					op.CancellationRequestedAt != nil || op.SupersededBy != nil || op.StallPark != nil || op.SchedulerHandoff != nil || op.SourceTransferExecution != nil ||
+					len(op.Steps) != 0 || op.CreatedAt != root.CreatedAt || value(op.CreatedBy) != root.CreatedBy || value(op.GatewayID) != id || value(op.InputUID) != uid ||
+					!reflect.DeepEqual(op.Input, map[string]any{"uid": uid, "userSlug": slug, "source": "operator-isolated-gateway", "fromGatewayId": sourceID, "toGatewayId": id}) {
+					return errors.New("conflicting operation before first Spot boot")
+				}
+				opRevision = op.Revision
+			}
+			if opRevision == "" {
+				return errors.New("first Spot boot lacks pending operator move")
+			}
+			tasks, e := tx.MigrationTasks.ListByStatus(ctx, []string{"pending", "running"})
+			if e != nil {
+				return e
+			}
+			for _, task := range tasks {
+				if task.SourceGatewayID == id || task.TargetGatewayID == id || task.Slug == slug {
+					return errors.New("transfer active before first Spot boot")
+				}
+			}
+			bundle, revision, e := tx.Gateways.GetVMRuntime(ctx, id)
+			if e != nil {
+				return e
+			}
+			rel, e := tx.Gateways.GetRelease(ctx, id, root.DesiredRelease)
+			if e != nil {
+				return e
+			}
+			if e = verifyPinnedBundle(root, bundle, rel, bridge); e != nil {
+				return e
+			}
+			if bundle["imageTag"] != image["tag"] {
+				return errors.New("interrupted first Spot image changed")
+			}
+			stamp := [5]string{user.Revision, source.Revision, rows[0].Revision, opRevision, revision}
+			if disks == nil {
+				proof = stamp
+				return nil
+			}
+			home := user.Home.HomeDisk
+			if stamp != proof || disks.BootDiskID == "" || disks.BootImageID == "" || !numericID.MatchString(textField(disks.Home, "id")) || textField(disks.Home, "source") == "" ||
+				disks.Home["id"] != home["id"] || disks.Home["source"] != home["source"] || home["bootImage"] != nil && nestedMap(home, "bootImage")["id"] != disks.BootImageID {
+				return errors.New("first Spot evidence changed during verification")
+			}
+			return ctx.Err()
+		})
+	}
+	if err = check(nil); err != nil {
+		return err
+	}
+	disks, err := verifier.VerifiedGuestDisks(ctx, *vm, uid, id)
+	if err != nil {
+		return err
+	}
+	latest, err := operateVM(ctx, d.vm, root, *rt, "observe", nil)
+	if err != nil {
+		return err
+	}
+	if !reflect.DeepEqual(vm, latest) {
+		return errors.New("first Spot guest changed during verification")
+	}
+	if err = check(&disks); err != nil {
+		return err
+	}
+	if err = d.vm.Start(ctx, vm.Zone, vm.Name); err != nil {
+		return err
+	}
+	started, err := operateVM(ctx, d.vm, root, *rt, "observe", nil)
+	if err != nil {
+		return err
+	}
+	if started.Status != "RUNNING" || started.ProvisioningModel != compute.ProvisioningSpot {
+		return errors.New("first Spot restart incomplete")
+	}
+	return d.recordVM(ctx, root, started, "observe")
 }
