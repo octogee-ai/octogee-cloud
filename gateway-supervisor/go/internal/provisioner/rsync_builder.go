@@ -228,9 +228,11 @@ func (d *sharedDelivery) publishImport(ctx context.Context, landing string, expe
 }
 
 func failedImport(w http.ResponseWriter, err error) {
-	if errors.Is(err, errBuilderPending) {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": errBuilderPending.Error()})
-		return
+	for _, named := range []error{errBuilderPending, errSharedAccountAllowlist} {
+		if errors.Is(err, named) {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": named.Error()})
+			return
+		}
 	}
 	busyImport(w)
 }

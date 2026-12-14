@@ -2,6 +2,7 @@ package provisioner
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"reflect"
 	"slices"
@@ -208,7 +209,7 @@ func activationPatch(current any, p *sourcetransferstage.SharedProjection, mmURL
 			}
 			reconciled, ok := sysconfig.ReconcileSharedGatewayMattermostAccount(account)
 			if !ok {
-				return nil, errRefuseStage
+				return nil, fmt.Errorf("%w: %s", errSharedAccountAllowlist, id)
 			}
 			account = reconciled
 		}

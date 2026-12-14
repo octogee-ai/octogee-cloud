@@ -1,9 +1,12 @@
 package provisioner
 
 import (
+	"errors"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/prebootconfig"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
@@ -224,8 +227,14 @@ func TestSharedActivationKeepsOnlyManagedAgentFields(t *testing.T) {
 			if ids == nil {
 				delete(source, key)
 			}
-			if _, err := activationPatch(map[string]any{}, p, "", nil, lookup); err != errRefuseStage {
+			_, err := activationPatch(map[string]any{}, p, "", nil, lookup)
+			if !errors.Is(err, errSharedAccountAllowlist) || !errors.Is(err, errRefuseStage) {
 				t.Fatalf("activated an account with %s %v: %v", key, ids, err)
+			}
+			w := httptest.NewRecorder()
+			failedImport(w, err)
+			if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "Mattermost account has no valid user allowlist") {
+				t.Fatalf("refused import reported as %d %s", w.Code, w.Body.String())
 			}
 		}
 		source[key] = valid

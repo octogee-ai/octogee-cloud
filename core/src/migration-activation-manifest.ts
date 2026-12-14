@@ -740,6 +740,28 @@ function ownerCommandsSection(
   return commands ? { commands } : {};
 }
 
+function sharedActivationAgent(
+  agentId: string,
+  agent: Record<string, unknown>,
+  platformMemorySearch: ((agentId: string) => Record<string, unknown> | undefined) | undefined,
+): Record<string, unknown> {
+  const reconciled = reconcileSharedGatewayAgentEntry(agentId, agent);
+  const memorySearch = platformMemorySearch?.(agentId);
+  if (memorySearch) reconciled.memory = { search: memorySearch };
+  return reconciled;
+}
+
+function activationAccountsForTarget(slug: string, accounts: Record<string, unknown>, sharedTarget: boolean): Record<string, unknown> {
+  if (!sharedTarget) return accounts;
+  return Object.fromEntries(Object.entries(accounts).map(([accountId, account]) => {
+    const reconciled = isRecord(account) ? reconcileSharedGatewayMattermostAccount(account) : undefined;
+    if (!reconciled) {
+      throw new Error(`[migration-activation:${slug}] activation account ${accountId} has no valid Mattermost user allowlist`);
+    }
+    return [accountId, reconciled];
+  }));
+}
+
 function privateProjectAgentForImport(agent: Record<string, unknown>, keyed: boolean, cwd?: string): Record<string, unknown> {
   if (cwd !== undefined) return { ...agent, cwd };
   const entry = { ...agent };
@@ -824,12 +846,7 @@ export async function applyOpenClawActivationManifest(
         const targetUsesKeyedEntries = isRecord(agents?.entries);
         const activationAgents = manifestAgents(manifest).map(entry => {
           const existing = currentActivationAgent(current, entry.agentId);
-          let agent = entry.agent;
-          if (sharedTarget) {
-            agent = reconcileSharedGatewayAgentEntry(entry.agentId, agent);
-            const memorySearch = opts.platformMemorySearch?.(entry.agentId);
-            if (memorySearch) agent.memory = { search: memorySearch };
-          }
+          let agent = sharedTarget ? sharedActivationAgent(entry.agentId, entry.agent, opts.platformMemorySearch) : entry.agent;
           if (privateProjects.has(entry.agentId)) {
             if (opts.gatewayClass === "isolated" && existing?.sandbox !== undefined) agent = { ...agent, sandbox: existing.sandbox };
             const defaults = isRecord(agents?.defaults) ? agents.defaults : undefined;
@@ -886,15 +903,7 @@ export async function applyOpenClawActivationManifest(
         const targetAccounts = mattermostAccountEndpointsForTarget(current, Object.fromEntries(
           activationAgents.map((entry) => [entry.accountId, entry.mattermostAccount]),
         ), sharedTarget);
-        const nextAccounts = sharedTarget
-          ? Object.fromEntries(Object.entries(targetAccounts).map(([accountId, account]) => {
-            const reconciled = isRecord(account) ? reconcileSharedGatewayMattermostAccount(account) : undefined;
-            if (!reconciled) {
-              throw new Error(`[migration-activation:${manifest.slug}] activation account ${accountId} has no valid Mattermost user allowlist`);
-            }
-            return [accountId, reconciled];
-          }))
-          : targetAccounts;
+        const nextAccounts = activationAccountsForTarget(manifest.slug, targetAccounts, sharedTarget);
         secretContractChanged = accountsSecretContractChanged(currentAccounts, staleAccounts, nextAccounts);
         return {
           ...ownerCommandsSection(opts.ownerCommandsPatch, current),
