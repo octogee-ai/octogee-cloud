@@ -57,7 +57,7 @@ func retainsJournalClaim(op platformstate.OperationRecord) bool {
 		// The worker only dispatches journal versions it understands.
 		return true
 	case "restart-gateway":
-		return op.Input["sourceRecovery"] != nil || op.Input["restoreRecovery"] != nil
+		return true // Process restarts observe the existing dispatch on takeover.
 	}
 	return false
 }

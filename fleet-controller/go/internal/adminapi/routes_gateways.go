@@ -645,7 +645,12 @@ func handleRestartGateway(deps *ServerDeps) http.HandlerFunc {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "return this builder to a shared gateway before restarting its ephemeral home", "gatewayId": id})
 			return
 		}
-		if rt, _ := deps.Store.FleetRegistry.Get(ctx, id); rt != nil && ptrStringValue(rt.Runtime) == "gce-vm" {
+		rt, err := deps.Store.FleetRegistry.Get(ctx, id)
+		if err != nil {
+			writeClientError(w, http.StatusInternalServerError, errInternalError, "gateway runtime unavailable")
+			return
+		}
+		if rt != nil && ptrStringValue(rt.Runtime) == "gce-vm" {
 			writeJSON(w, http.StatusConflict, map[string]any{
 				"code":      "gateway-restart-unsupported-runtime",
 				"error":     fmt.Sprintf("gateway restart works on a pod gateway only; %s runs on a VM, which has no restart path", id),
@@ -666,14 +671,14 @@ func handleRestartGateway(deps *ServerDeps) http.HandlerFunc {
 			PreActionStatus: map[string]any{"desiredStatus": root.DesiredStatus, "desiredRelease": root.DesiredRelease},
 			Mutation:        map[string]any{"kind": "restart-gateway", "gatewayId": id},
 		}
-		respondMutationOutcome(w, r, deps.Auditor, input, http.StatusAccepted, nil, func(_ AuditClaim) (map[string]any, MutationClassification, error) {
+		respondMutationOutcome(w, r, deps.Auditor, input, http.StatusAccepted, nil, func(claim AuditClaim) (map[string]any, MutationClassification, error) {
 			opID, err := deps.Store.Journal.EnqueueOperation(ctx, map[string]any{
 				"kind":      "restart-gateway",
 				"status":    "pending",
 				"createdBy": actorUID,
 				"createdAt": deps.Now().UnixMilli(),
 				"gatewayId": id,
-				"input":     map[string]any{"gatewayId": id},
+				"input":     map[string]any{"gatewayId": id, "auditId": claim.AuditID, "release": root.DesiredRelease},
 				"steps":     []any{},
 			})
 			if err != nil {

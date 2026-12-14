@@ -128,6 +128,7 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	if op.Status != "succeeded" || op.CompletedAt == nil || len(op.Steps) != 1 {
 		t.Fatalf("missing terminal result: %+v", op)
 	}
+	t.Run("process-restart", func(t *testing.T) { testProcessRestart(t, db, to) })
 	// Kind installs just a sizing profile before the first operator move.
 	check(db.Config.PatchOrchestrator(ctx, map[string]any{"sizingProfiles": map[string]any{"small": map[string]any{"isolation": "isolated", "sizingTier": "s", "computer": map[string]any{"runtime": "cluster", "homeSizeGiB": 2}}}}, ""))
 	t.Run("pod-home", func(t *testing.T) { testPodHome(t, db) })

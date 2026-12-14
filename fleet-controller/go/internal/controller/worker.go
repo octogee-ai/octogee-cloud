@@ -161,7 +161,7 @@ func selectOperations(ops []platformstate.OperationRecord, now int64) []platform
 				continue
 			}
 		case "restart-gateway":
-			if (op.Input["sourceRecovery"] == nil) == (op.Input["restoreRecovery"] == nil) {
+			if op.Input["sourceRecovery"] != nil && op.Input["restoreRecovery"] != nil {
 				continue
 			}
 		case "add-gateway", "rollout", "retire-gateway":
@@ -316,11 +316,18 @@ func (d *deploymentReconciler) advanceOperation(ctx context.Context, op platform
 	if op.StartedAt == nil {
 		return errors.New("running operation has no start time")
 	}
+	if op.Kind == "restart-gateway" && op.Input["restoreRecovery"] != nil && op.Input["sourceRecovery"] != nil {
+		return errors.New("conflicting restart protocols")
+	}
 	if op.Kind == "restart-gateway" && op.Input["restoreRecovery"] != nil {
 		return d.recoverSharedRestore(ctx, op)
 	}
 	if op.Kind == "restart-gateway" && op.Input["sourceRecovery"] != nil {
 		return d.recoverSharedSource(ctx, op)
+	}
+	if op.Kind == "restart-gateway" {
+
+		return d.restartProcess(ctx, op)
 	}
 	if op.Kind == "retire-gateway" {
 		return d.retireGateway(ctx, op)
