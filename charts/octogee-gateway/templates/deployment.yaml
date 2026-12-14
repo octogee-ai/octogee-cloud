@@ -182,7 +182,7 @@ spec:
                 cp -rn /etc/skel/. /home/node/
                 mkdir -p /home/node/.npm-cache
                 {{- if $vmIsolated }}
-                /octogee/scripts/node_modules/.bin/tsx /octogee/scripts/entrypoints/prepare-project-storage.ts
+                /octogee/gateway/bundled-entrypoint-runner.sh /octogee/scripts/entrypoints/prepare-project-storage.ts
                 {{- end }}
                 install -m 0500 /octogee/scripts/secret-resolver.mjs /octogee-secret-resolver/secret-resolver.mjs
               '
@@ -261,7 +261,7 @@ spec:
                   - -c
                   - |
                     exec > /proc/1/fd/1 2> /proc/1/fd/2
-                    timeout {{ .Values.preStopFlush.timeoutSeconds | default 10 }}s /octogee/scripts/node_modules/.bin/tsx /octogee/scripts/entrypoints/prestop-flush.ts
+                    timeout {{ .Values.preStopFlush.timeoutSeconds | default 10 }}s /octogee/gateway/bundled-entrypoint-runner.sh /octogee/scripts/entrypoints/prestop-flush.ts
                     status=$?
                     {{- if $ephemeralHomeGiB }}
                     touch /home/node/.openclaw/prestop-finished
