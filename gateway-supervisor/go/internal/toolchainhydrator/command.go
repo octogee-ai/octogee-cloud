@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/claudefirstrun"
 )
 
 type ResolvedCommand struct {
@@ -192,13 +194,14 @@ func RunIsolatedToolchainCommand(ctx context.Context, args []string, opts Comman
 		}
 		executable = resolvedChrome
 	} else if command == "claude" {
-		stamper := lookup("OCTOGEE_CLAUDE_FIRST_RUN_STAMPER")
-		if stamper == "" {
-			stamper = "/octogee/gateway/stamp-claude-first-run.mjs"
+		if stamper := lookup("OCTOGEE_CLAUDE_FIRST_RUN_STAMPER"); stamper != "" {
+			// Preserve explicit custom hooks. The built-in path needs no Node helper.
+			stampCmd := exec.CommandContext(ctx, resolveNodeExecutable(), stamper)
+			stampCmd.Env = append(os.Environ(), "CLAUDE_BIN="+executable)
+			_ = stampCmd.Run()
+		} else {
+			_, _ = claudefirstrun.Stamp(ctx, lookup("HOME"), lookup("CLAUDE_CONFIG_DIR"), executable)
 		}
-		stampCmd := exec.CommandContext(ctx, resolveNodeExecutable(), stamper)
-		stampCmd.Env = append(os.Environ(), "CLAUDE_BIN="+executable)
-		_ = stampCmd.Run()
 	}
 
 	child := exec.CommandContext(ctx, executable, cmdArgs...)
