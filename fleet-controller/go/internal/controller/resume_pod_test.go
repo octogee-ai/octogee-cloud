@@ -54,6 +54,14 @@ func testOwnedPodResume(t *testing.T, db *platformstate.Store, id string, previo
 			t.Fatalf("got %d reservations %d releases, want %d/%d: %v", gate.holds, gate.releases, wantHolds, wantReleases, err)
 		}
 	}
+	// A successful import writes .mounted without removing .migrating-in.
+	// Its TTL lasts through the park and the new boot. The signed fleet
+	// state therefore still reports the owner even after cutover.
+	for _, pin := range [][]string{{"other"}, {slug, slug}, {slug, "other"}} {
+		gate.pins = pin
+		run(0, 0)
+	}
+	gate.pins = []string{slug}
 	gate.held = "mig-other"
 	run(0, 0)
 	gate.held = ""
@@ -61,6 +69,13 @@ func testOwnedPodResume(t *testing.T, db *platformstate.Store, id string, previo
 	check(err)
 	run(0, 0)
 	check(db.Journal.PatchOperation(ctx, op, map[string]any{"status": "failed", "completedAt": 102, "rolledBack": true}, nil))
+	// An expired transfer attempt is still running until separately fenced.
+	claim := platformstate.MigrationTransferClaim{Attempt: 1, AttemptID: "e71154f0-5807-4120-b153-db68985c0001", LeaseOwner: "worker:1"}
+	expired, restarts := int64(110), 1
+	task := platformstate.MigrationTransferTask{ID: "mig-resume__final", MigrationID: "mig-resume", Mode: "final", Kind: "gateway-rsync-transfer", Slug: slug, SourceGatewayID: "shared-a", TargetGatewayID: id, Status: "running", Attempt: claim.Attempt, AttemptID: claim.AttemptID, LeaseOwner: &claim.LeaseOwner, LeaseRestartCount: &restarts, LeasePod: &platformstate.MigrationTransferLeasePod{Name: "worker", UID: "worker"}, LeaseExpiresAt: &expired, CreatedAt: 103, UpdatedAt: 103, StartedAt: 103}
+	check(db.MigrationTasks.Claim(ctx, task, "", true))
+	run(0, 0)
+	check(db.MigrationTasks.Finish(ctx, task.ID, claim, 120, nil))
 	gate.afterHold = func() { tr.pod.Metadata.UID = "replacement" }
 	run(1, 0)
 	tr.pod.Metadata.UID = pod
@@ -77,14 +92,22 @@ func testOwnedPodResume(t *testing.T, db *platformstate.Store, id string, previo
 	gate.ready, gate.held, gate.loseResponse = false, "", true
 	run(5, 2)
 	run(5, 2)
+	// A lost acknowledgement cannot be inferred if the later signed
+	// roster has gained another transfer, even when OpenClaw is up.
+	gate.ready, gate.held = false, ""
+	gate.afterHold = func() { gate.pins = []string{slug, "other"} }
+	if err := d.reconcilePod(ctx, *root, rel, current, rt, false); err == nil || gate.releases != 3 {
+		t.Fatal("accepted ambiguous release after transport failure")
+	}
 }
 
 type resumeGate struct {
-	client              *surge.SurgeRuntimeClient
-	holds, releases     int
-	held, ackUID        string
-	ready, loseResponse bool
-	afterHold           func()
+	client                  *surge.SurgeRuntimeClient
+	holds, releases         int
+	held, ackUID, reportUID string
+	ready, loseResponse     bool
+	pins                    []string
+	afterHold               func()
 }
 
 func signedResumeGate(t *testing.T, id, slug, pod, version string, generation int) *resumeGate {
@@ -96,7 +119,7 @@ func signedResumeGate(t *testing.T, id, slug, pod, version string, generation in
 		}
 	}
 	migrationID := "surge-" + id + "-" + pod
-	gate := &resumeGate{ackUID: pod}
+	gate := &resumeGate{ackUID: pod, reportUID: pod, pins: []string{}}
 	key := testFleetKey(t)
 	block, _ := pem.Decode([]byte(key))
 	private, err := x509.ParsePKCS8PrivateKey(block.Bytes)
@@ -129,7 +152,7 @@ func signedResumeGate(t *testing.T, id, slug, pod, version string, generation in
 				if gate.ready {
 					process = map[string]any{"state": "serving"}
 				}
-				check(json.NewEncoder(w).Encode(map[string]any{"gatewayId": id, "podUid": pod, "startedAt": 100, "status": "booting", "version": version, "customers": []string{slug}, "migratingIn": []string{}, "configuredBuilder": map[string]any{"state": "claimed", "generation": generation}, "openclawProcess": process}))
+				check(json.NewEncoder(w).Encode(map[string]any{"gatewayId": id, "podUid": gate.reportUID, "startedAt": 100, "status": "booting", "version": version, "customers": []string{slug}, "migratingIn": gate.pins, "configuredBuilder": map[string]any{"state": "claimed", "generation": generation}, "openclawProcess": process}))
 			case "/hold-surge-openclaw/" + id:
 				if b["slug"] != slug || b["reserveTarget"] != true || b["receivingPodUid"] != pod {
 					t.Fatal("wrong hold")

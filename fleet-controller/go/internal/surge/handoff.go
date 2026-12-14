@@ -30,6 +30,7 @@ type SurgePodSnapshot struct {
 }
 
 type SurgePodHealth struct {
+	boundToPod               bool
 	HeldGeneration           int      `json:"-"`
 	HeldMigrationID          string   `json:"-"`
 	AttemptFencing           bool     `json:"rsyncAttemptFencing,omitempty"`
