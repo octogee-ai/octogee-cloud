@@ -41,7 +41,7 @@ export function requestLocalAddress(req: Request): string {
 
 
 export function rsyncPortFromDeps(deps: MigrationHandlerDeps): number {
-  if (deps.migrationRsyncPort) return deps.migrationRsyncPort;
+  if (deps.migrationRsyncPort !== undefined) return deps.migrationRsyncPort;
   const fromEnv = Number.parseInt(process.env.MIGRATION_RSYNC_PORT ?? "", 10);
   return Number.isInteger(fromEnv) && fromEnv > 0 ? fromEnv : MIGRATION_RSYNC_PORT_DEFAULT;
 }

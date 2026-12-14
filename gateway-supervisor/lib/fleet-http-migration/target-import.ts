@@ -286,7 +286,7 @@ export function createPrepareRsyncImportHandler(deps: MigrationHandlerDeps): Req
         slug: body.slug,
         imported: true,
         host: requestLocalAddress(req),
-        port,
+        port: transport.publicPort ?? port,
         module: RSYNC_IMPORT_MODULE,
         certificatePem: transport.certificatePem,
       };
