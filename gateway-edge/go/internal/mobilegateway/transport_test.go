@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -56,6 +57,9 @@ func (b *pairingBroker) Call(_ context.Context, op, id string, fields map[string
 			b.binding.NodeTokenIssuedAtMs = v
 		}
 	case "session":
+		if !strings.HasPrefix(fields["agentId"].(string), "octogee-"+b.binding.WorkspaceSlug+"-") {
+			return nil, errors.New("mobile-agent-forbidden")
+		}
 		out := b.binding
 		out.ResolvedSessionKey = "agent:" + fields["agentId"].(string) + ":mattermost:group:" + strings.Repeat("c", 26)
 		return &out, nil
@@ -80,6 +84,7 @@ type pairingFixture struct {
 	connects    chan map[string]any
 	requests    chan map[string]any
 	withhold    bool
+	unanswered  atomic.Bool
 	rotation    chan struct{}
 	browserLn   *ws.PipeListener
 }
@@ -167,6 +172,9 @@ func (f *pairingFixture) serveNative(w http.ResponseWriter, r *http.Request) {
 		var frame map[string]any
 		_ = json.Unmarshal(data, &frame)
 		if frame["method"] != "connect" {
+			if f.unanswered.Load() {
+				continue
+			}
 			f.answer(c, frame)
 			continue
 		}

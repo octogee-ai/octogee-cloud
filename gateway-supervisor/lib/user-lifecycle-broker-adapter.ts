@@ -300,8 +300,22 @@ async function mattermostAccountsMatchMount(ctx: BrokerCtx, uid: string, slug: s
     const { botToken: _botToken, ...fields } = account as Record<string, unknown>;
     return [id, fields];
   }));
-  const accounts = (current as { channels?: { mattermost?: { accounts?: unknown } } }).channels?.mattermost?.accounts ?? {};
-  return mergePatchValueAlreadyApplied(accounts, withoutTokens);
+  const accounts = (current as { channels?: { mattermost?: { accounts?: Record<string, unknown> } } }).channels?.mattermost?.accounts ?? {};
+  const differences = mattermostAccountMountDifferences(accounts, withoutTokens);
+  if (differences.length > 0) ctx.log(`[reconcile] ${slug}: Mattermost accounts differ from the mount at ${differences.join(", ")}`);
+  return differences.length === 0;
+}
+
+function mattermostAccountMountDifferences(accounts: Record<string, unknown>, patch: Record<string, unknown>): string[] {
+  return Object.entries(patch).flatMap(([id, want]) => {
+    const present = Object.prototype.hasOwnProperty.call(accounts, id);
+    if ((want === null) === present) return [id];
+    if (!want || typeof want !== "object") return [];
+    const have = (accounts[id] ?? {}) as Record<string, unknown>;
+    return Object.entries(want)
+      .filter(([field, value]) => !mergePatchValueAlreadyApplied(have, { [field]: value }))
+      .map(([field]) => `${id}.${field}`);
+  }).sort();
 }
 
 function brokerUserMattermostUserId(

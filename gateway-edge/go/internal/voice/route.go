@@ -350,6 +350,9 @@ func runVoiceConnection(
 			if err != nil {
 				return nil, err
 			}
+			if err := checkConversationScope(resolved, redeemed); err != nil {
+				return nil, err
+			}
 			current = resolved
 		}
 		if current.SessionKey != conv.SessionKey || current.AgentID != conv.AgentID || current.CallerMMUserID != conv.CallerMMUserID {
@@ -524,6 +527,9 @@ func runVoiceConnection(
 			return false
 		}
 		resolved, err := broker.ResolveConversation(context.Background(), redeemed.UID, redeemed.GatewayID, channelID, threadRootPostID, redeemed.ExpectedAgentID)
+		if err == nil {
+			err = checkConversationScope(resolved, redeemed)
+		}
 		if err != nil {
 			send(map[string]any{"type": "error", "code": "internal", "message": "This voice conversation is not available. Reconnect from your current conversation.", "recoverable": false})
 			teardown("conversation-refused")
@@ -561,7 +567,14 @@ func runVoiceConnection(
 					return err
 				},
 				BindSession: func(ctx context.Context, sessionID string) (*VoiceGrantBinding, error) {
-					return bindGrant(ctx, sessionID)
+					bound, err := bindGrant(ctx, sessionID)
+					if err != nil {
+						return nil, err
+					}
+					if !bound.NativeInterrupt || bound.CallerMMUserID != resolved.CallerMMUserID {
+						return nil, errors.New("Native voice conversation changed")
+					}
+					return bound, nil
 				},
 				OnClose:    func() { teardown("native-session-closed") },
 				OpenSocket: cfg.OpenNativeSocket,
@@ -730,11 +743,18 @@ func IsAllowedVoiceOrigin(origin string, hasOrigin bool, getenv func(string) str
 	return auth.IsAllowedWSOrigin(origin, hasOrigin, getenv) || strings.HasPrefix(origin, "http://127.0.0.1")
 }
 
-func checkGrantBinding(binding *VoiceGrantBinding, ticket *RedeemedVoiceTicket, sessionID string, now time.Time) error {
-	if binding.UID != ticket.UID || binding.GatewayID != ticket.GatewayID || binding.AgentID != ticket.ExpectedAgentID ||
-		binding.ChannelID != ticket.ChannelID || binding.ThreadRootPostID != ticket.ThreadRootPostID ||
-		binding.WorkspaceSlug != ticket.WorkspaceSlug || binding.SessionKey != ticket.SessionKey {
+func checkConversationScope(conv *VoiceConversation, ticket *RedeemedVoiceTicket) error {
+	if conv.UID != ticket.UID || conv.GatewayID != ticket.GatewayID || conv.AgentID != ticket.ExpectedAgentID ||
+		conv.ChannelID != ticket.ChannelID || conv.ThreadRootPostID != ticket.ThreadRootPostID ||
+		conv.WorkspaceSlug != ticket.WorkspaceSlug || conv.SessionKey != ticket.SessionKey {
 		return errors.New("Voice conversation does not match its grant")
+	}
+	return nil
+}
+
+func checkGrantBinding(binding *VoiceGrantBinding, ticket *RedeemedVoiceTicket, sessionID string, now time.Time) error {
+	if err := checkConversationScope(&binding.VoiceConversation, ticket); err != nil {
+		return err
 	}
 	if binding.SessionID != sessionID || binding.ExpiresAt <= now.UnixMilli() || binding.ExpiresAt > ticket.VoiceGrantExpiresAt {
 		return errors.New("Voice grant binding is invalid")
