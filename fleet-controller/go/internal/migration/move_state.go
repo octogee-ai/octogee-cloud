@@ -1,0 +1,291 @@
+package migration
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+)
+
+type MoveState struct {
+	QueuedRetry    bool
+	Request        HandoffRequest
+	User           platformstate.PlatformUserRecord
+	Assignment     platformstate.GatewayAssignment
+	Operation      platformstate.OperationRecord
+	Transfer       *platformstate.ScheduleTransfer
+	Source, Target platformstate.GatewayRoot
+}
+
+func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformstate.OperationRecord) (MoveState, error) {
+	var state MoveState
+	errScope := errors.New("migration scope changed")
+	op, err := tx.Journal.GetOperation(ctx, expected.ID)
+	if err != nil {
+		return state, err
+	}
+	if op == nil || op.Kind != "migrate-user" || op.Input == nil || op.Revision != expected.Revision || op.Status != "pending" && op.Status != "running" || op.SupersededBy != nil || op.CancellationRequestedAt != nil || op.SourceTransferExecution != nil || op.RestoreAttempt != nil || op.UserMigrationV2 != nil || op.SchedulerHandoffLost != nil || op.SourceRuntimeRecovery != nil {
+		return state, errScope
+	}
+	state.Operation = *op
+	req := HandoffRequest{OperationID: op.ID, MigrationID: "mig-" + op.ID}
+	req.UID, _ = op.Input["uid"].(string)
+	req.Slug, _ = op.Input["userSlug"].(string)
+	req.From, _ = op.Input["fromGatewayId"].(string)
+	req.To, _ = op.Input["toGatewayId"].(string)
+	if req.UID == "" || !namePattern.MatchString(req.Slug) || req.From == req.To || !namePattern.MatchString(req.From) || !namePattern.MatchString(req.To) || op.InputUID != nil && *op.InputUID != req.UID || op.GatewayID != nil && *op.GatewayID != req.To {
+		return state, errScope
+	}
+	if op.Status == "pending" {
+		state.QueuedRetry = op.SchedulerHandoffReleased != nil && *op.SchedulerHandoffReleased && op.SchedulerHandoffReleasedAt != nil
+		if op.StartedAt != nil || op.CutoverCommittedAt != nil || op.Output != nil || len(op.Steps) > 0 || !state.QueuedRetry && (op.FirstStartedAt != nil || op.SchedulerHandoff != nil || op.SchedulerHandoffReleased != nil || op.SchedulerHandoffReleasedAt != nil) {
+			return state, errScope
+		}
+	} else {
+		if op.SchedulerHandoffReleasedAt != nil || op.SchedulerHandoffReleased != nil && *op.SchedulerHandoffReleased || op.StartedAt == nil || *op.StartedAt < 1 || op.SchedulerHandoff == nil || op.Output["sharedMoveVersion"] != "1" {
+			return state, errScope
+		}
+		req.ClaimStartedAt = *op.StartedAt
+	}
+	user, err := tx.Users.Get(ctx, req.UID)
+	if err != nil {
+		return state, err
+	}
+	if user == nil || user.Slug == nil || *user.Slug != req.Slug || user.Gateway == nil || user.OpenClaw.Status != "complete" || user.Fences.RestoreFence != nil || user.Fences.SourceTransferFence != nil || user.Fences.ComputerRecovery != nil || user.Fences.RuntimeReset != nil || user.AccountLifecycle != nil && user.AccountLifecycle.Status != "active" {
+		return state, errScope
+	}
+	state.User = *user
+	rows, err := tx.Gateways.ListAssignmentsForUID(ctx, req.UID)
+	if err != nil {
+		return state, err
+	}
+	if len(rows) != 1 || rows[0].Slug != req.Slug || rows[0].GatewayID != user.Gateway.GatewayID || rows[0].SharedSurgeForwardRecovery != nil || rows[0].Epoch < 0 {
+		return state, errScope
+	}
+	state.Assignment = rows[0]
+	if state.QueuedRetry {
+		if user.Gateway.GatewayID != req.From || rows[0].State != "serving" || !queuedBeforeTransport(*op, *user, rows[0]) {
+			return state, errScope
+		}
+		user.Fences.Migration = nil
+	}
+	for _, id := range []string{req.From, req.To} {
+		root, err := tx.Gateways.GetRoot(ctx, id)
+		if err != nil {
+			return state, err
+		}
+		if root == nil || !moveGateway(*root, req) || root.RuntimeRestartFence != nil || root.RetirementClaim != nil || root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || root.DesiredRelease < 1 || !sameShard(root.AgentStoreShardID, user.AgentStoreShardID) {
+			return state, errScope
+		}
+		if id == req.From {
+			state.Source = *root
+			req.FromRelease = root.DesiredRelease
+		} else {
+			state.Target = *root
+			req.ToRelease = root.DesiredRelease
+		}
+	}
+	if state.Target.GatewayClass == "isolated" {
+		req.BuilderLease = state.Target.Allocation.LeaseID
+	}
+	if state.Source.GatewayClass == "isolated" {
+		req.ReturnLease = state.Source.Allocation.LeaseID
+		rt, e := tx.FleetRegistry.Get(ctx, req.From)
+		if e != nil {
+			return state, e
+		}
+		if rt == nil || rt.Runtime == nil || rt.VMBootRecovery != nil || rt.VMStopOnPark != nil {
+			return state, errScope
+		}
+		switch *rt.Runtime {
+		case "cluster":
+			if !currentPodSource(rt, req, *op) {
+				return state, errScope
+			}
+		case "gce-vm":
+			if rt.VMInstance["ownerUid"] != req.UID || rt.VMInstance["builderSlug"] != req.Slug {
+				return state, errScope
+			}
+			req.ReturnInstance, _ = rt.VM["instanceId"].(string)
+			if req.ReturnInstance == "" || op.Status == "running" && op.Output["returnInstance"] != req.ReturnInstance {
+				return state, errScope
+			}
+		default:
+			return state, errScope
+		}
+	}
+	parked := req.ReturnInstance != "" && op.CutoverCommittedAt != nil && state.Source.DesiredStatus == "paused" && state.Source.UpdatedBy == op.ID
+	if !parked && state.Source.DesiredStatus != "draining" && state.Source.DesiredStatus != "running" || state.Target.DesiredStatus != "running" {
+		return state, errScope
+	}
+	if op.CutoverCommittedAt == nil {
+		if err := checkTargetCapacity(ctx, tx, req); err != nil {
+			return state, err
+		}
+	}
+	owner := state.Source
+	a := rows[0]
+	req.Epoch = a.Epoch
+	if op.CutoverCommittedAt != nil {
+		if op.Status != "running" || a.State != "serving" || a.Source != "migrate-user" || a.Epoch < 1 || user.Fences.Migration != nil {
+			return state, errScope
+		}
+		req.Epoch--
+		owner = state.Target
+	} else if op.Status == "running" {
+		if user.Fences.Migration["operationId"] != op.ID {
+			return state, errScope
+		}
+		switch a.State {
+		case "serving":
+			if user.Fences.Migration["state"] != "preparing" {
+				return state, errScope
+			}
+		case "quiescing":
+			if a.UpdatedByOperationID == nil || *a.UpdatedByOperationID != op.ID || user.Fences.Migration["state"] != "moving" {
+				return state, errScope
+			}
+		default:
+			return state, errScope
+		}
+		user.Fences.Migration = nil
+		a.State = "serving"
+	}
+	if !validMoveOwner(req, state.Source, state.Target, *user, *op) {
+		return state, errScope
+	}
+	projects, err := tx.Workspaces.ListProjects(ctx, req.Slug)
+	if err != nil {
+		return state, err
+	}
+	stores, err := tx.AgentStores.List(ctx, req.UID)
+	if err != nil {
+		return state, err
+	}
+	auth := SourceAuthority{Root: owner, Assignments: []platformstate.GatewayAssignment{a}, Users: map[string]platformstate.PlatformUserRecord{req.UID: *user}, Projects: map[string][]platformstate.WorkspaceProject{req.UID: projects}, Stores: map[string][]platformstate.AgentStoreRecord{req.UID: stores}}
+	anchors, err := auth.assignmentAnchors()
+	if err != nil {
+		return state, err
+	}
+	for i := range anchors {
+		anchors[i].Epoch = req.Epoch
+	}
+	req.Anchors = anchors
+	state.Request = req
+	tr, err := tx.ScheduleTransfers.Get(ctx, req.UID, req.MigrationID)
+	if err != nil {
+		return state, err
+	}
+	if tr != nil {
+		if op.Status == "pending" || tr.UID != req.UID || tr.SourceGatewayID != req.From || tr.TargetGatewayID != req.To || tr.Slug != req.Slug || tr.MigrationID != req.MigrationID || tr.SnapshotAt < req.ClaimStartedAt || tr.Skipped == nil || len(tr.Skipped) != 0 || (tr.NativeExport != nil) != (req.ReturnInstance != "") || req.ReturnInstance != "" && tr.NativeExport["operationId"] != op.SchedulerHandoff["migrationId"] || tr.RestoredTo != "" && tr.RestoredTo != owner.GatewayID {
+			return state, errScope
+		}
+		if _, err := JobIDs(req, tr.Records); err != nil {
+			return state, err
+		}
+	} else if op.CutoverCommittedAt != nil {
+		return state, errScope
+	}
+	state.Transfer = tr
+	return state, nil
+}
+func currentPodSource(rt *platformstate.FleetRegistryRecord, in HandoffRequest, op platformstate.OperationRecord) bool {
+	return rt != nil && rt.Runtime != nil && *rt.Runtime == "cluster" && rt.Release == in.FromRelease && rt.VM == nil && rt.VMInstance == nil && rt.VMHome == nil && rt.VMBootRecovery == nil && rt.VMStopOnPark == nil && op.Output["returnInstance"] == nil
+}
+func sharedLeaseAvailable(l platformstate.UserActivationLease) bool {
+	return len(l) == 0 || l["status"] == "parked" && l["pendingDemand"] == nil
+}
+func sameShard(a, b *string) bool { return a == nil && b == nil || a != nil && b != nil && *a == *b }
+func checkTargetCapacity(ctx context.Context, tx *platformstate.Store, in HandoffRequest) error {
+	cfg, err := tx.Config.GetOrchestrator(ctx)
+	if err != nil {
+		return err
+	}
+	limit := 10
+	if cfg != nil {
+		if cfg.SharedGatewayAutoscaling == nil || cfg.SharedGatewayAutoscaling.BuildersPerGateway < 1 {
+			return errors.New("invalid shared capacity")
+		}
+		limit = cfg.SharedGatewayAutoscaling.BuildersPerGateway
+	}
+	rows, err := tx.Gateways.ListAssignments(ctx, in.To, 0)
+	if err != nil {
+		return err
+	}
+	if in.BuilderLease != "" {
+		limit = 1
+	}
+	if len(rows) >= limit || slices.ContainsFunc(rows, func(a platformstate.GatewayAssignment) bool {
+		return a.Slug == in.Slug || a.UID == in.UID || a.State != "serving"
+	}) {
+		return errors.New("shared target unavailable")
+	}
+	return nil
+}
+
+func JobIDs(in HandoffRequest, records []any) ([]string, error) {
+	if records == nil {
+		return nil, errors.New("missing schedule records")
+	}
+	jobs := map[string]bool{}
+	var ids []string
+	for _, item := range records {
+		m, _ := item.(map[string]any)
+		id, _ := m["sourceJobId"].(string)
+		agent, _ := m["agentId"].(string)
+		job, _ := m["job"].(map[string]any)
+		if id == "" || jobs[id] || job == nil || !slices.ContainsFunc(in.Anchors, func(a SourceAnchor) bool { return a.AgentID == agent }) || job["agentId"] != nil && job["agentId"] != agent {
+			return nil, fmt.Errorf("invalid scheduler snapshot for %s", in.Slug)
+		}
+		jobs[id] = true
+		ids = append(ids, id)
+	}
+	return ids, nil
+}
+
+func moveGateway(r platformstate.GatewayRoot, in HandoffRequest) bool {
+	switch r.GatewayClass {
+	case "shared":
+		return r.OwnerUID == nil && r.BuilderSlug == nil && r.Allocation == nil
+	case "isolated":
+		a := r.Allocation
+		return (r.GatewayID == in.To || r.GatewayID == in.From) && r.OwnerUID != nil && *r.OwnerUID == in.UID && r.BuilderSlug != nil && *r.BuilderSlug == in.Slug && a != nil && a.Kind == "disposable-builder" && a.Generation > 0 && a.ClaimedByUID == in.UID && a.LeaseID != "" && a.EphemeralHomeGiB == nil
+	}
+	return false
+}
+func validMoveOwner(in HandoffRequest, source, target platformstate.GatewayRoot, u platformstate.PlatformUserRecord, op platformstate.OperationRecord) bool {
+	l := u.ActivationLease
+	manual := op.Origin != nil && *op.Origin == "operator" && op.Input["source"] == nil && u.OpenClaw.ManagedBy == "operator" && sharedLeaseAvailable(l) && u.Admitted && u.Fences.PendingNativeSchedulerRetirement == nil
+	if in.ReturnInstance != "" && in.ReturnLease == "" {
+		return false
+	}
+	if in.ReturnLease != "" {
+		a := source.Allocation
+		if manual {
+			return in.BuilderLease == "" && target.GatewayClass == "shared" && source.GatewayClass == "isolated" && a != nil && a.LeaseID == in.ReturnLease && strings.HasPrefix(a.LeaseID, "operator-")
+		}
+		return in.BuilderLease == "" && target.GatewayClass == "shared" && source.GatewayClass == "isolated" && a != nil && a.LeaseID == in.ReturnLease && op.ID == fmt.Sprintf("builder-return-%s-g%d", in.From, a.Generation) && u.Admitted && u.OpenClaw.ManagedBy != "operator" && u.Fences.PendingNativeSchedulerRetirement == nil && op.Input["source"] == "builder-activation-lease" && l["status"] == "returning" && l["generation"] == float64(a.Generation) && l["targetGatewayId"] == in.From && l["returnOperationId"] == op.ID && l["leaseId"] == in.ReturnLease
+	}
+	if source.GatewayClass != "shared" {
+		return false
+	}
+	if in.BuilderLease == "" {
+		return target.GatewayClass == "shared" && sharedLeaseAvailable(l)
+	}
+	a := target.Allocation
+	if target.GatewayClass != "isolated" || a == nil || a.LeaseID != in.BuilderLease || !u.Admitted || u.Fences.PendingNativeSchedulerRetirement != nil {
+		return false
+	}
+	if manual {
+		return strings.HasPrefix(a.LeaseID, "operator-")
+	}
+	if op.Input["source"] == "operator-isolated-gateway" {
+		return u.OpenClaw.ManagedBy == "operator" && sharedLeaseAvailable(l)
+	}
+	return op.Input["source"] == "builder-activation-lease" && u.OpenClaw.ManagedBy != "operator" &&
+		op.ID == fmt.Sprintf("builder-activate-%s-g%d", in.To, a.Generation) && l["leaseId"] == in.BuilderLease && l["generation"] == float64(a.Generation) &&
+		(l["status"] == "activating" || l["status"] == "provisioning") && (l["activationOperationId"] == nil || l["activationOperationId"] == op.ID) && l["sourceGatewayId"] == in.From && l["sourceAssignmentEpoch"] == float64(in.Epoch) && l["targetGatewayId"] == in.To
+}

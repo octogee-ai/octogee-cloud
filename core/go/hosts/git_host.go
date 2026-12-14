@@ -210,9 +210,10 @@ func giteaFail(op string, resp *giteaResponse) error {
 }
 
 type giteaPublicKey struct {
-	ID    int64  `json:"id"`
-	Title string `json:"title"`
-	Key   string `json:"key"`
+	CreatedAt string `json:"created_at"`
+	ID        int64  `json:"id"`
+	Title     string `json:"title"`
+	Key       string `json:"key"`
 }
 
 func publicKeysMatch(left, right string) bool {

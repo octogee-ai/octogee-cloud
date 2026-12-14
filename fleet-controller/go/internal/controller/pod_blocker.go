@@ -1,0 +1,150 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
+)
+
+func (d *deploymentReconciler) observePodBlockers(ctx context.Context) error {
+	if !d.cache.HasSynced() {
+		return nil
+	}
+	runtimes, err := d.store.FleetRegistry.List(ctx, "cluster")
+	if err != nil {
+		return err
+	}
+	ids := make([]string, len(runtimes))
+	for i, r := range runtimes {
+		ids[i] = r.GatewayID
+	}
+	roots, err := d.store.Gateways.GetRoots(ctx, ids)
+	if err != nil {
+		return err
+	}
+	var failures []error
+	for _, rt := range runtimes {
+		id := rt.GatewayID
+		root := roots[id]
+		if root.GatewayClass != "isolated" || root.DesiredStatus != "running" {
+			continue
+		}
+		old := textField(rt.LastError, "message")
+		if old != "" && !strings.HasPrefix(old, "home claim ") && !strings.HasPrefix(old, "the isolated gateway image ") && !strings.HasPrefix(old, "the gateway pod cannot be scheduled:") {
+			continue
+		}
+		reason, err := d.podBlocker(ctx, root)
+		if err != nil {
+			failures = append(failures, fmt.Errorf("%s pod observation: %w", id, err))
+			continue
+		}
+		reason = strings.Join(strings.Fields(reason), " ")
+		if old == reason {
+			continue
+		}
+		last := map[string]any{"message": nil, "at": nil}
+		if reason != "" {
+			last["message"], last["at"] = reason, d.now().UnixMilli()
+		}
+		if err := d.store.FleetRegistry.Patch(ctx, id, map[string]any{"lastError": last}, &platformstate.FleetRegistryFence{Revision: rt.Revision}); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func (d *deploymentReconciler) disklessHome(id string) bool {
+	name := "octogee-gateway-" + id
+	for _, dep := range d.cache.ListGatewayDeployments(name) {
+		template := nestedMap(dep.Spec, "template")
+		labels := nestedMap(nestedMap(template, "metadata"), "labels")
+		rev, e := strconv.Atoi(textField(labels, "octogee.ai/checkpoint-release"))
+		if dep.Metadata.Name != name || labels["gateway-instance"] != id || labels["octogee-hobby-checkpoint-slot"] != id && (e != nil || rev <= 0) {
+			continue
+		}
+		vols, _ := nestedMap(template, "spec")["volumes"].([]any)
+		for _, item := range vols {
+			v, _ := item.(map[string]any)
+			if v["name"] == "data" {
+				return v["emptyDir"] != nil && v["persistentVolumeClaim"] == nil
+			}
+		}
+	}
+	return false
+}
+
+func (d *deploymentReconciler) podBlocker(ctx context.Context, root platformstate.GatewayRoot) (string, error) {
+	id := root.GatewayID
+	pending := ""
+	if (root.Allocation == nil || root.Allocation.EphemeralHomeGiB == nil) && !d.disklessHome(id) {
+		name := "octogee-gateway-" + id + "-data"
+		claim, ok, err := d.k8s.GetResource(ctx, "v1", "PersistentVolumeClaim", d.namespace, name)
+		if err != nil {
+			return "", err
+		}
+		if !ok {
+			return "home claim " + name + " is missing", nil
+		}
+		if nestedMap(claim, "status")["phase"] == "Pending" {
+			meta := nestedMap(claim, "metadata")
+			var events kube.K8sList[struct {
+				clusterEvent
+				EventTime string
+			}]
+			if err := d.k8s.List(ctx, "/api/v1/namespaces/"+d.namespace+"/events", map[string]string{"fieldSelector": "involvedObject.kind=PersistentVolumeClaim,involvedObject.name=" + name}, &events); err != nil {
+				return "", err
+			}
+			var latest, warning string
+			var last, failed time.Time
+			for _, ev := range events.Items {
+				if uid := ev.InvolvedObject.UID; uid != "" && meta["uid"] != uid {
+					continue
+				}
+				at, _ := time.Parse(time.RFC3339Nano, valueOr(ev.LastTimestamp, valueOr(ev.EventTime, ev.Metadata.CreationTimestamp)))
+				if latest == "" || at.After(last) {
+					latest, last = ev.Message, at
+				}
+				if ev.Type == "Warning" && (warning == "" || at.After(failed)) {
+					warning, failed = ev.Reason+": "+ev.Message, at
+				}
+			}
+			if warning != "" {
+				return "home claim " + name + " cannot bind: " + warning, nil
+			}
+			created, e := time.Parse(time.RFC3339Nano, textField(meta, "creationTimestamp"))
+			if elapsed := d.now().Sub(created); e == nil && elapsed >= 5*time.Minute {
+				pending = fmt.Sprintf("home claim %s has been pending for %d minutes", name, elapsed/time.Minute)
+				if latest != "" {
+					pending += ": " + latest
+				}
+			}
+		}
+	}
+	for _, pod := range d.cache.ListGatewayPods(id) {
+		if revision := pod.Metadata.Labels["gateway-instance"]; revision != "" && revision != id {
+			continue
+		}
+		conditions, _ := pod.Status["conditions"].([]any)
+		for _, item := range conditions {
+			condition, _ := item.(map[string]any)
+			if condition["type"] != "PodScheduled" || condition["status"] != "False" || condition["reason"] != "Unschedulable" {
+				continue
+			}
+			nodes, err := d.k8s.ListResources(ctx, "v1", "Node", "", "kubernetes.io/arch=amd64")
+			if err != nil {
+				return "", err
+			}
+			if len(nodes.Items) == 0 {
+				return "the isolated gateway image is linux/amd64 only, and this cluster has no amd64 node", nil
+			}
+			return "the gateway pod cannot be scheduled: " + valueOr(textField(condition, "message"), "Unschedulable"), nil
+		}
+	}
+	return pending, nil
+}

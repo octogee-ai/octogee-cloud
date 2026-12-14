@@ -1,0 +1,244 @@
+package surge
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/heartbeat"
+)
+
+type roundTripFunc func(req *http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func testKeyPair(t *testing.T) (privPEM string, pubPEM string) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p8, _ := x509.MarshalPKCS8PrivateKey(priv)
+	spki, _ := x509.MarshalPKIXPublicKey(pub)
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: p8})),
+		string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: spki}))
+}
+
+func TestOrchestrateSurgeHandoffAndRuntimeClient(t *testing.T) {
+	privPEM, pubPEM := testKeyPair(t)
+	var calledPaths []string
+
+	client := &SurgeRuntimeClient{
+		PrivateKey: privPEM,
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			calledPaths = append(calledPaths, req.URL.Path)
+			raw, _ := io.ReadAll(req.Body)
+			sig := req.Header.Get(heartbeat.SignatureHeader)
+			rec := httptest.NewRecorder()
+			if stringsContains := len(raw) > 0 && sig != ""; !stringsContains {
+				rec.WriteHeader(400)
+				return rec.Result(), nil
+			}
+			_ = pubPEM
+			rec.WriteHeader(200)
+			if req.URL.Path == "/scheduler/shared-1" {
+				var body struct {
+					OperationID string `json:"migrationId"`
+					Phase       string `json:"phase"`
+				}
+				_ = json.Unmarshal(raw, &body)
+				var snapshot *SchedulerSnapshot
+				if body.Phase == "export" {
+					snapshot = &SchedulerSnapshot{Version: 1, OperationID: body.OperationID, AgentIDs: []string{"octogee-alice-coach"}, Jobs: []any{}, Scratch: []any{}}
+				}
+				_ = json.NewEncoder(rec).Encode(SchedulerMigrationResult{
+					Snapshot:    snapshot,
+					OperationID: body.OperationID,
+					Phase:       body.Phase,
+					Drained:     true,
+					AgentIDs:    []string{"octogee-alice-coach"},
+				})
+			} else {
+				_, _ = rec.Write([]byte(`{"ok":true}`))
+			}
+			return rec.Result(), nil
+		}),
+	}
+
+	owner := "surge-shared-1-pod-new"
+	var completed, transferred bool
+	outcome, err := OrchestrateSurgeHandoff(context.Background(), SurgeHandoffDeps{
+		ListPods: func(_ context.Context, _ string) (SurgePodSnapshot, error) {
+			return SurgePodSnapshot{
+				ObservedPodUIDs: []string{"pod-old", "pod-new"},
+				Pods: []SurgePod{
+					{UID: "pod-old", Name: "gw-old", PodIP: "10.1.0.1", Image: "repo:old", Ready: true},
+					{UID: "pod-new", Name: "gw-new", PodIP: "10.1.0.2", Image: "repo:new", Ready: false},
+				},
+			}, nil
+		},
+		ReadPodHealth: func(_ context.Context, _ SurgePod, _ string) (*SurgePodHealth, error) {
+			return &SurgePodHealth{
+				Status:                   "ready",
+				Version:                  "v2",
+				FleetSignatureCapability: "gateway-scoped",
+				PrelaunchState:           "none",
+			}, nil
+		},
+		ReadAssignments: func(_ context.Context, _ string) ([]SurgeAssignment, error) {
+			return []SurgeAssignment{
+				{UID: "u-alice", Slug: "alice", State: "quiescing", UpdatedByOperationID: &owner, Epoch: 1, UpdatedAt: 100},
+			}, nil
+		},
+		TransferUser: func(_ context.Context, req SurgeUserTransferReq) error {
+			transferred = req.Slug == "alice" && req.MigrationID == owner
+			return nil
+		},
+		Scheduler: client.CallSchedulerMigration,
+		CompleteHandoff: func(_ context.Context, gwID string, target SurgePod, migID string) error {
+			completed = true
+			return client.CompleteSurgeHandoff(context.Background(), target, gwID, migID)
+		},
+	}, "shared-1", "repo:new")
+	if err != nil {
+		t.Fatalf("OrchestrateSurgeHandoff failed: %v", err)
+	}
+	if !transferred || !completed || outcome.TargetPodUID != "pod-new" || len(outcome.TransferredSlugs) != 1 || outcome.TransferredSlugs[0] != "alice" {
+		t.Fatalf("unexpected surge handoff outcome: %+v completed=%v", outcome, completed)
+	}
+	if len(calledPaths) != 3 {
+		t.Fatalf("expected export + stage + complete-surge-handoff calls, got %v", calledPaths)
+	}
+}
+
+func TestRecoverAbandonedSurgeSchedulerSource(t *testing.T) {
+	formerUID := "11111111-1111-1111-1111-111111111111"
+	owner := "surge-shared-1-" + formerUID
+	srcPod := SurgePod{UID: "22222222-2222-2222-2222-222222222222", Name: "pod-src", PodIP: "10.1.0.5", Ready: true}
+	assignment := SurgeAssignment{
+		UID:                  "u-alice",
+		Slug:                 "alice",
+		State:                "quiescing",
+		Epoch:                3,
+		UpdatedAt:            500,
+		UpdatedByOperationID: &owner,
+	}
+
+	proof, err := RecoverAbandonedSurgeSchedulerSource(context.Background(), SurgeHandoffDeps{
+		ReadAssignments: func(_ context.Context, _ string) ([]SurgeAssignment, error) {
+			return []SurgeAssignment{assignment}, nil
+		},
+		ListPods: func(_ context.Context, _ string) (SurgePodSnapshot, error) {
+			return SurgePodSnapshot{
+				ObservedPodUIDs: []string{srcPod.UID},
+				Pods:            []SurgePod{srcPod},
+			}, nil
+		},
+		ReadPodHealth: func(_ context.Context, _ SurgePod, _ string) (*SurgePodHealth, error) {
+			return &SurgePodHealth{
+				Status:                   "ready",
+				Version:                  "v1",
+				FleetSignatureCapability: "gateway-scoped",
+				HandoffReleased:          true,
+				PrelaunchState:           "none",
+				MountedCustomers:         []string{"alice"},
+			}, nil
+		},
+		Scheduler: func(_ context.Context, req SchedulerMigrationReq) (*SchedulerMigrationResult, error) {
+			res := &SchedulerMigrationResult{
+				OperationID: req.OperationID,
+				Phase:       req.Phase,
+				Drained:     true,
+				AgentIDs:    []string{"octogee-alice-coach"},
+			}
+			if req.Phase == "export" {
+				res.Snapshot = &SchedulerSnapshot{
+					Version:     1,
+					OperationID: req.OperationID,
+					AgentIDs:    []string{"octogee-alice-coach"},
+				}
+			}
+			return res, nil
+		},
+	}, SurgeSchedulerSourceRecoveryInput{
+		GatewayID:  "shared-1",
+		Assignment: assignment,
+		SourcePod:  srcPod,
+	})
+	if err != nil || proof.Phase != "resume" || len(proof.AgentIDs) != 1 {
+		t.Fatalf("RecoverAbandonedSurgeSchedulerSource failed: proof=%+v err=%v", proof, err)
+	}
+}
+
+func TestCrashLoopEvictionBudgetAndRollQualification(t *testing.T) {
+	allowed, count := CrashLoopEvictionDecision(map[string]any{"imageTag": "t1", "count": float64(2)}, "t1")
+	if !allowed || count != 3 {
+		t.Fatalf("expected 3rd eviction allowed, got allowed=%v count=%d", allowed, count)
+	}
+	allowed, count = CrashLoopEvictionDecision(map[string]any{"imageTag": "t1", "count": float64(3)}, "t1")
+	if allowed || count != 3 {
+		t.Fatalf("expected 4th eviction denied at budget=3, got allowed=%v count=%d", allowed, count)
+	}
+	allowed, count = CrashLoopEvictionDecision(map[string]any{"imageTag": "t1", "count": float64(3)}, "t2")
+	if !allowed || count != 1 {
+		t.Fatalf("expected new imageTag to reset budget, got allowed=%v count=%d", allowed, count)
+	}
+
+	live := 1
+	slug := "alice"
+	opID := UserActivateOperationID("iso-1", 4)
+	qual := QualifyUserActivationRollRecovery(UserActivationRollRecoveryRecords{
+		Gateway: platformstate.GatewayRoot{
+			GatewayID:      "iso-1",
+			GatewayClass:   "isolated",
+			DesiredStatus:  "running",
+			LiveRelease:    &live,
+			DesiredRelease: 2,
+		},
+		Operation: platformstate.OperationRecord{
+			ID:     opID,
+			Kind:   "migrate-user",
+			Status: "pending",
+			Input: map[string]any{
+				"uid":           "u-alice",
+				"userSlug":      "alice",
+				"fromGatewayId": "shared-1",
+				"toGatewayId":   "iso-1",
+			},
+			SchedulerHandoff: map[string]any{"migrationId": "mig-1"},
+		},
+		User: &platformstate.PlatformUserRecord{
+			UID:  "u-alice",
+			Slug: &slug,
+			Gateway: &platformstate.IsolatedGatewayMirror{
+				GatewayID: "shared-1",
+			},
+			ActivationLease: platformstate.UserActivationLease{
+				"leaseId":    "lease-4",
+				"generation": float64(4),
+			},
+		},
+		SourceRoot: &platformstate.GatewayRoot{GatewayID: "shared-1", GatewayClass: "shared"},
+		SourceAssignment: &platformstate.GatewayAssignment{
+			GatewayID:            "shared-1",
+			UID:                  "u-alice",
+			Slug:                 "alice",
+			State:                "quiescing",
+			Epoch:                2,
+			UpdatedByOperationID: &opID,
+		},
+	})
+	if qual == nil || qual.Generation != 4 || qual.SourceEpoch != 2 {
+		t.Fatalf("expected roll recovery qualification, got %+v", qual)
+	}
+}

@@ -1,0 +1,102 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
+	"maps"
+)
+
+func (d *deploymentReconciler) parkAssignedVM(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, vm *compute.VmDescription) error {
+	id, uid := root.GatewayID, value(root.OwnerUID)
+	invalid := errors.New("assigned VM parking authority changed")
+	if vm.Status != "RUNNING" && vm.Status != "SUSPENDED" {
+		return invalid
+	}
+	home := rt.VMHome
+	requested := number(home["parkRequestedAt"])
+	if home["returnOperationId"] != nil || home["checkpointRequestedAt"] != home["parkRequestedAt"] || rt.VMStopOnPark != nil || rt.VMBootRecovery != nil || rt.VMInstance["ownerUid"] != uid || rt.VMInstance["builderSlug"] != value(root.BuilderSlug) {
+		return invalid
+	}
+	cancel := root.DesiredStatus == "running"
+	request := requested <= 0 && !cancel
+	check := func(commit bool) error {
+		return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "gateway-runtime.park-assigned", ReadOnly: !commit}, func(tx *platformstate.Store) error {
+			current, err := tx.Gateways.GetRoot(ctx, id)
+			if err != nil {
+				return err
+			}
+			live, err := tx.FleetRegistry.Get(ctx, id)
+			if err != nil {
+				return err
+			}
+			user, err := tx.Users.Get(ctx, uid)
+			if err != nil {
+				return err
+			}
+			assigned, err := tx.Gateways.GetAssignment(ctx, id, uid)
+			if err != nil {
+				return err
+			}
+			ops, err := tx.Journal.ListOperationsForUID(ctx, uid, "", []string{"pending", "running"})
+			if err != nil {
+				return err
+			}
+			if current == nil || current.Revision != root.Revision || live == nil || live.VM["instanceId"] != vm.ID || live.VMHome["returnOperationId"] != nil || live.VMHome["checkpointRequestedAt"] != home["checkpointRequestedAt"] || live.VMHome["parkRequestedAt"] != home["parkRequestedAt"] || live.VMBootRecovery != nil || live.VMStopOnPark != nil || !leaseCurrent(root, user) || checkVMStorage(root, user) != nil || assigned == nil || assigned.Slug != value(root.BuilderSlug) || assigned.State != "serving" || len(ops) != 0 {
+				return invalid
+			}
+			if !cancel && !request {
+				last := nestedMap(live.VMHome, "lastCheckpoint")
+				if last["instanceId"] != vm.ID || number(last["completedAt"]) < requested || number(live.VMHome["checkpointAcknowledgedAt"]) != requested || number(live.VM["startedAt"]) > requested {
+					return invalid
+				}
+			}
+			if !commit {
+				return nil
+			}
+			next := map[string]any{}
+			maps.Copy(next, live.VMHome)
+			patch := map[string]any{"vmHome": next}
+			now := d.now().UnixMilli()
+			if request {
+				next["checkpointRequestedAt"], next["parkRequestedAt"] = now, now
+			} else {
+				delete(next, "checkpointRequestedAt")
+				delete(next, "parkRequestedAt")
+				delete(next, "checkpointAcknowledgedAt")
+				if vm.Status == "SUSPENDED" {
+					instance := maps.Clone(live.VMInstance)
+					instance["replicas"] = 0
+					state := maps.Clone(live.VM)
+					state["status"], state["updatedAt"], state["stopReason"] = "SUSPENDED", now, "idle"
+					patch["vm"], patch["vmInstance"] = state, instance
+				}
+			}
+			return tx.FleetRegistry.Patch(ctx, id, patch, &platformstate.FleetRegistryFence{Revision: live.Revision, HasVMInstID: true, VMInstanceID: &vm.ID})
+		})
+	}
+	if request || cancel {
+		return check(true)
+	}
+	if number(home["checkpointAcknowledgedAt"]) != requested {
+		return nil
+	}
+	if err := check(false); err != nil {
+		return err
+	}
+	if vm.Status == "RUNNING" {
+		if err := d.vm.Suspend(ctx, vm.Zone, vm.Name); err != nil {
+			return err
+		}
+		current, err := operateVM(ctx, d.vm, root, *rt, "observe", nil)
+		if err != nil {
+			return err
+		}
+		vm = current
+		if vm.Status != "SUSPENDED" {
+			return errors.New("assigned VM suspension pending")
+		}
+	}
+	return check(true)
+}

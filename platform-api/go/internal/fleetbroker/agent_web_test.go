@@ -152,7 +152,7 @@ func TestWebAllowance(t *testing.T) {
 		}
 	}
 }
-func TestWebLedgerIdempotent(t *testing.T) {
+func TestPostgresWebLedgerIdempotent(t *testing.T) {
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("local fixture ledger not configured")

@@ -100,13 +100,17 @@ func pristine(op platformstate.OperationRecord, gw string, owner bool) bool {
 }
 
 func Capture(ctx context.Context, tx *platformstate.Store, r *platformstate.GatewayRoot, id string) (a Authority, err error) {
+	return CaptureFor(ctx, tx, r, id, id)
+}
+
+func CaptureFor(ctx context.Context, tx *platformstate.Store, r *platformstate.GatewayRoot, id, fenceOwner string) (a Authority, err error) {
 	a.Root, err = identity(r)
 	if err != nil {
 		return
 	}
 	gw := r.GatewayID
 	f := r.RuntimeRestartFence
-	if f != nil && (id == "" || f["kind"] != "source-recovery" || f["attemptId"] != id || f["auditId"] != id || f["gatewayId"] != gw) {
+	if f != nil && (fenceOwner == "" || f["kind"] != "source-recovery" || f["attemptId"] != fenceOwner || f["auditId"] != fenceOwner || f["gatewayId"] != gw) {
 		return a, ErrConflict
 	}
 	rows, err := tx.Gateways.ListAssignments(ctx, gw, 0)

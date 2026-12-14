@@ -1,0 +1,129 @@
+package adminapi
+
+import (
+	"context"
+
+	"fmt"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+)
+
+type retirementRefusal string
+
+func (e retirementRefusal) Error() string { return string(e) }
+
+func RetirementUnoccupied(ctx context.Context, tx *platformstate.Store, id, opID string) error {
+	if !isValidGatewayID(id) {
+		return retirementRefusal("invalid gateway ID")
+	}
+	empty, err := tx.Gateways.IsEmpty(ctx, id)
+	if err != nil {
+		return err
+	}
+	if !empty {
+		return retirementRefusal(fmt.Sprintf("gateway %s still has assigned users", id))
+	}
+	active, err := tx.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
+	if err != nil {
+		return err
+	}
+	for _, op := range active {
+		if op.ID != opID && (op.Input["fromGatewayId"] == id || op.Input["toGatewayId"] == id || op.Input["gatewayId"] == id || ptrStringValue(op.GatewayID) == id) {
+			return retirementRefusal("gateway operation in flight")
+		}
+	}
+	tasks, err := tx.MigrationTasks.ListByStatus(ctx, []string{"pending", "running"})
+	if err != nil {
+		return err
+	}
+	for _, task := range tasks {
+		if task.SourceGatewayID == id || task.TargetGatewayID == id {
+			return retirementRefusal("gateway transfer in flight")
+		}
+	}
+	return nil
+}
+
+func RetirementHeartbeat(rt *platformstate.FleetRegistryRecord, release int, now int64) (map[string]any, error) {
+	if rt == nil || rt.Release != release {
+		return nil, retirementRefusal("retirement release changed")
+	}
+	h := rt.Heartbeat
+	mounted, ok := h["mountedCustomers"].([]any)
+	if !ok || len(mounted) > 0 {
+		return nil, retirementRefusal("gateway still mounted or telemetry unavailable")
+	}
+	if incoming, ok := h["migratingIn"].([]any); ok && len(incoming) > 0 {
+		return nil, retirementRefusal("gateway import active")
+	}
+	if now > 0 {
+		at, ok := parseJSONNumberInt64(h["lastHeartbeatAt"])
+		if !ok || at <= 0 || at > now+15000 || now-at > 180000 {
+			return nil, retirementRefusal("mount telemetry expired")
+		}
+	}
+	started, ok := parseJSONNumberInt64(h["startedAt"])
+	if !ok || asString(h["version"]) == "" || asString(h["openclawVersion"]) == "" {
+		return nil, nil
+	}
+	return map[string]any{"version": h["version"], "startedAt": started, "openclawVersion": h["openclawVersion"]}, nil
+}
+
+func ClaimRetirement(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, opID, actor string, at int64, options map[string]any) error {
+	return claimRetirement(ctx, tx, root, opID, actor, at, options, false)
+}
+func claimRetirement(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, opID, actor string, at int64, options map[string]any, dry bool) error {
+	if root == nil || root.RetirementClaim != nil || root.RuntimeRestartFence != nil || (root.DesiredStatus != "paused" && root.DesiredStatus != "running" && root.DesiredStatus != "draining") {
+		return retirementRefusal("gateway unavailable for retirement")
+	}
+	id := root.GatewayID
+	if err := RetirementUnoccupied(ctx, tx, id, opID); err != nil {
+		return err
+	}
+	rt, err := tx.FleetRegistry.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	var identity map[string]any
+	if root.DesiredStatus != "paused" && (root.LiveRelease != nil || rt != nil) {
+		if root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease {
+			return retirementRefusal("gateway release not converged")
+		}
+		identity, err = RetirementHeartbeat(rt, root.DesiredRelease, at)
+		if err != nil {
+			return err
+		}
+	}
+	if rt != nil && ptrStringValue(rt.Runtime) == "gce-vm" && (root.DesiredStatus != "paused" || rt.VM["status"] != "SUSPENDED" && rt.VM["status"] != "TERMINATED" && rt.VM["status"] != "STOPPED") {
+		if root.DesiredStatus != "paused" || root.GatewayClass != "isolated" || rt.VM != nil || rt.VMInstance != nil || ptrStringValue(root.OwnerUID) == "" {
+			return retirementRefusal("park the isolated computer before retiring it")
+		}
+		owner, e := tx.Users.Get(ctx, *root.OwnerUID)
+		if e != nil {
+			return e
+		}
+		if owner == nil || owner.Home.HomeArchive["phase"] != "archived" || owner.Home.HomeArchive["gatewayId"] != id {
+			return retirementRefusal("park the isolated computer before retiring it")
+		}
+		if e = ArchivedHomeProof(ctx, tx, owner); e != nil {
+			return e
+		}
+	}
+	version := ptrIntValue(root.RetirementVersion) + 1
+	if version < 1 {
+		return retirementRefusal("invalid retirement version")
+	}
+	if dry {
+		return nil
+	}
+	claim := map[string]any{"operationId": opID, "claimedAt": at, "phase": "claimed", "version": version, "liveRelease": root.LiveRelease, "liveRuntimeIdentity": identity, "previousDesiredStatus": root.DesiredStatus}
+	origin := "operator"
+	if options["source"] != nil || actor == placementActor {
+		origin = "automatic"
+	}
+	options["gatewayId"], options["retirementClaimVersion"] = id, version
+	if err := tx.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "retired", "retirementVersion": version, "retirementClaim": claim, "updatedAt": at, "updatedBy": actor}, &platformstate.GatewayRootFence{Revision: root.Revision, HasRetirementVersion: true, RetirementVersion: root.RetirementVersion}); err != nil {
+		return err
+	}
+	return tx.Journal.CreateOperation(ctx, map[string]any{"id": opID, "kind": "retire-gateway", "status": "pending", "origin": origin, "createdBy": actor, "createdAt": at, "gatewayId": id, "input": options, "steps": []any{}})
+}

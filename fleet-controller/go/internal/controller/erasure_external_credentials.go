@@ -1,0 +1,152 @@
+package controller
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
+)
+
+func (d *deploymentReconciler) credentialStore() (secretstore.SecretStore, error) {
+	switch d.env["SECRET_STORE_BACKEND"] {
+	case "", "postgres":
+		ring, err := secretstore.NewKeyRing(valueOr(d.env["SECRET_STORE_ROOT_KEY"], d.env["ENCRYPTION_ROOT_KEY"]), d.env["SECRET_STORE_PREVIOUS_ROOT_KEY"])
+		if err != nil {
+			return nil, err
+		}
+		return secretstore.NewPostgresSecretStore(d.store.Pool(), ring, d.store.Schema()), nil
+	case "secret-manager":
+		return secretstore.NewGCPSecretManagerStore(secretstore.GCPSecretManagerOptions{Getenv: func(k string) string { return d.env[k] }}), nil
+	default:
+		return nil, errors.New("unsupported credential store")
+	}
+}
+func (d *deploymentReconciler) cleanupCredentials(ctx context.Context, c userCleanup, verify bool) error {
+	store, err := d.credentialStore()
+	if err != nil {
+		return err
+	}
+	// A legacy cleanup context can also contain product-owned names. Restrict
+	// this controller to credentials derived from the validated platform scope.
+	for _, name := range platformCredentialNames(c.UID, c.Slug) {
+		if verify {
+			exists, err := store.SecretExists(ctx, name)
+			if err != nil {
+				return err
+			}
+			if exists {
+				return errors.New("platform credential remains after erasure")
+			}
+		} else if _, err := store.DeleteSecret(ctx, name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func decryptGrant(ctx context.Context, env map[string]string, encrypted string) (string, error) {
+	key := env["OCTOGEE_KMS_KEY_NAME"]
+	if key == "" {
+		enc, err := secretstore.NewRootKeyEncryptor(env["ENCRYPTION_ROOT_KEY"])
+		if err != nil {
+			return "", err
+		}
+		return enc.Decrypt(ctx, encrypted, "")
+	}
+	if strings.HasPrefix(encrypted, "kmsaad:") {
+		return "", errors.New("missing grant encryption context")
+	}
+	g, err := cleanupGoogleClient(env, "cloud-platform")
+	if err != nil {
+		return "", err
+	}
+	data, err := json.Marshal(map[string]string{"ciphertext": encrypted})
+	if err != nil {
+		return "", err
+	}
+	var resp struct {
+		Plaintext []byte `json:"plaintext"`
+	}
+	err = g.request(ctx, "POST", "https://cloudkms.googleapis.com/v1/"+key+":decrypt", bytes.NewReader(data), &resp)
+	return string(resp.Plaintext), err
+}
+
+func revokeGoogleGrant(ctx context.Context, client *http.Client, token string) error {
+	if token == "" {
+		return errors.New("missing connector grant")
+	}
+	body := url.Values{"token": {token}}
+	req, err := http.NewRequestWithContext(ctx, "POST", "https://oauth2.googleapis.com/revoke", strings.NewReader(body.Encode()))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return errors.New("provider declined grant revocation")
+	}
+	return nil
+}
+
+func (d *deploymentReconciler) revokeConnector(ctx context.Context, uid string) error {
+	grant, err := d.store.Secrets.Get(ctx, uid, "google")
+	if err != nil || grant == nil {
+		return err
+	}
+	if grant.Kind != "connector" {
+		return errors.New("unexpected connector grant type")
+	}
+	encrypted := valueOr(value(grant.EncryptedRefreshToken), value(grant.EncryptedAccessToken))
+	if encrypted == "" {
+		return nil
+	}
+	token, err := decryptGrant(ctx, d.env, encrypted)
+	if err != nil {
+		return err
+	}
+	request, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return revokeGoogleGrant(request, cleanupClient(), token)
+}
+
+func (d *deploymentReconciler) revokeUserCredentials(ctx context.Context, job platformstate.UserDeletionJob) error {
+	c, err := d.externalCleanupScope(ctx, job)
+	if err != nil {
+		return err
+	}
+	// Provider revocation is best effort in the existing suspension contract.
+	if err := d.revokeConnector(ctx, c.UID); err != nil {
+		slog.WarnContext(ctx, "Google connector grant revocation failed during suspension")
+	}
+	credentialErr := d.cleanupCredentials(ctx, c, false)
+	var chatErr error
+	if len(c.Agents) > 0 {
+		chat, e := d.cleanupChat()
+		chatErr = e
+		if e == nil {
+			chatErr = chat.Erase(ctx, hosts.ChannelEraseSpec{UserIDs: c.Agents})
+		}
+	}
+	docsErr := d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "suspension.delete-project-agent-secrets"}, func(tx *platformstate.Store) error {
+		for _, path := range c.AgentPaths {
+			if err := tx.Secrets.Delete(ctx, c.UID, strings.TrimPrefix(path, "users/"+c.UID+"/secrets/")); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return errors.Join(credentialErr, chatErr, docsErr)
+}

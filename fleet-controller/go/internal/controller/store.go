@@ -1,0 +1,403 @@
+package controller
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
+)
+
+const defaultCell = "agent_store_01"
+
+type gatewayStore struct {
+	id, uid, owner, cell, scope string
+	admin                       string
+	client                      url.URL
+}
+
+func resolveStore(root platformstate.GatewayRoot, user *platformstate.PlatformUserRecord, env map[string]string) (gatewayStore, error) {
+	s := gatewayStore{id: root.GatewayID, uid: value(root.OwnerUID), owner: "unclaimed", cell: value(root.AgentStoreShardID)}
+	if s.id == "" || root.RetirementClaim != nil || root.DesiredStatus == "retired" || (s.uid == "") != (value(root.BuilderSlug) == "") {
+		return s, errors.New("gateway retired or missing store identity")
+	}
+	switch root.GatewayClass {
+	case "shared":
+		if s.uid != "" {
+			return s, errors.New("shared gateway cannot have an isolated owner")
+		}
+		s.owner = "shared"
+	case "isolated":
+		if s.uid != "" {
+			if user == nil || user.UID != s.uid || value(user.Slug) != value(root.BuilderSlug) {
+				return s, errors.New("gateway store owner changed")
+			}
+			s.owner = "builder:" + s.uid
+			if other := value(user.AgentStoreShardID); other != "" {
+				if s.cell != "" && s.cell != other {
+					return s, errors.New("gateway and owner store cells differ")
+				}
+				s.cell = other
+			}
+		}
+	default:
+		return s, errors.New("unknown gateway class")
+	}
+	if s.cell == "" {
+		s.cell = defaultCell
+	}
+	if !platformstate.IsValidAgentStoreShardID(s.cell) {
+		return s, errors.New("invalid store cell")
+	}
+	clientConfig := valueOr(env["AGENT_STORE_CELL_DSNS"], env["AGENT_STORE_CELL_CLIENT_DSNS"])
+	read := func(raw, fallback string) (*url.URL, error) {
+		var m map[string]string
+		if strings.TrimSpace(raw) != "" && (json.Unmarshal([]byte(raw), &m) != nil || m == nil) {
+			return nil, errors.New("invalid store cell map")
+		}
+		dsn, ok := m[s.cell]
+		if !ok && s.cell == defaultCell {
+			dsn = fallback
+		}
+		u, err := url.Parse(strings.TrimSpace(dsn))
+		if err != nil || u.Host == "" || (u.Scheme != "postgres" && u.Scheme != "postgresql") || len(u.Path) < 2 || u.Fragment != "" {
+			return nil, fmt.Errorf("missing or invalid store configuration for %s", s.cell)
+		}
+		return u, nil
+	}
+	admin, err := read(env["AGENT_STORE_CELL_ADMIN_DSNS"], env["OPENCLAW_AGENT_STORE_ADMIN_DSN"])
+	if err != nil {
+		return s, err
+	}
+	client, err := read(clientConfig, valueOr(env["OPENCLAW_AGENT_STORE_CLIENT_DSN"], env["OPENCLAW_AGENT_STORE_DSN"]))
+	if err != nil {
+		return s, err
+	}
+	if client.Path != admin.Path || client.Query().Has("password") || client.Query().Has("user") {
+		return s, errors.New("gateway client must use the configured store database and scoped identity")
+	}
+	s.scope = strings.TrimPrefix(client.Path, "/")
+	s.admin = admin.String()
+	s.client = *client
+	return s, nil
+}
+
+func storeRole(kind, scope string) string {
+	return fmt.Sprintf("octogee_%s_%.12x", kind, sha256.Sum256([]byte(scope)))
+}
+
+func (s gatewayStore) login() string { return storeRole("gateway", s.scope+":"+s.id) }
+func (s gatewayStore) endpoint(token string) string {
+	s.client.User = url.UserPassword(s.login(), token)
+	return s.client.String()
+}
+
+func (s gatewayStore) issue(ctx context.Context, tx pgx.Tx, token string, check func() error) error {
+	if token == "" {
+		return errors.New("gateway token unavailable")
+	}
+	exec := func(q string, args ...any) error { _, err := tx.Exec(ctx, q, args...); return err }
+	lock := func(key string) error {
+		return exec("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "octogee-agent-store-credentials:"+key)
+	}
+	if err := exec("SET LOCAL search_path = pg_catalog"); err != nil {
+		return err
+	}
+	if err := lock("gateway:" + s.id); err != nil {
+		return err
+	}
+	if s.uid != "" {
+		if err := lock("user:" + s.uid); err != nil {
+			return err
+		}
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	login := s.login()
+	neutral := storeRole("unclaimed", s.scope+":"+s.id)
+	owner := neutral
+	parents := func(role string) ([]string, error) {
+		rows, err := tx.Query(ctx, "SELECT parent.rolname::text FROM pg_auth_members m JOIN pg_roles parent ON parent.oid=m.roleid JOIN pg_roles member ON member.oid=m.member WHERE member.rolname=$1", role)
+		if err != nil {
+			return nil, err
+		}
+		return pgx.CollectRows(rows, pgx.RowTo[string])
+	}
+	roles, err := parents(login)
+	if err != nil {
+		return err
+	}
+	if s.owner == "shared" {
+		owner = storeRole("shared", s.scope+":"+s.id)
+		if legacy := storeRole("shared", s.scope); slices.Contains(roles, legacy) && !slices.Contains(roles, owner) {
+			owner = legacy
+		}
+	} else if s.uid != "" {
+		owner = storeRole("builder", s.scope+":"+s.uid)
+		var occupied bool
+		if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_namespace n JOIN pg_roles r ON r.oid=n.nspowner WHERE r.rolname=$1)", neutral).Scan(&occupied); err != nil {
+			return err
+		}
+		if occupied {
+			return errors.New("neutral stores require a validated ownership handoff")
+		}
+	}
+	for _, r := range roles {
+		if r != owner && !(s.uid != "" && r == neutral) {
+			return errors.New("gateway login has a different owner")
+		}
+	}
+	if err := lock("shared-catalog"); err != nil {
+		return err
+	}
+	var db, admin string
+	if err := tx.QueryRow(ctx, "SELECT current_database(),current_user").Scan(&db, &admin); err != nil {
+		return err
+	}
+	if db != s.scope {
+		return errors.New("store scope changed")
+	}
+	ident := func(v string) string { return pgx.Identifier{v}.Sanitize() }
+	for _, r := range []string{login, owner} {
+		var exists bool
+		if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM pg_roles WHERE rolname=$1)", r).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			if err := exec("CREATE ROLE " + ident(r) + " NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE"); err != nil {
+				return err
+			}
+		}
+	}
+	if s.owner == "shared" {
+		held, err := parents(owner)
+		if err != nil {
+			return err
+		}
+		for _, r := range held {
+			if err := exec("REVOKE " + ident(r) + " FROM " + ident(owner)); err != nil {
+				return err
+			}
+		}
+	}
+	if s.uid != "" && slices.Contains(roles, neutral) {
+		if err := exec("GRANT " + ident(owner) + " TO " + ident(neutral)); err != nil {
+			return err
+		}
+		if err := exec("REVOKE " + ident(neutral) + " FROM " + ident(login)); err != nil {
+			return err
+		}
+	}
+	for _, stmt := range []string{
+		"GRANT " + ident(owner) + " TO " + ident(admin) + " WITH INHERIT TRUE, SET TRUE",
+		"GRANT CONNECT,CREATE ON DATABASE " + ident(db) + " TO " + ident(owner),
+		"GRANT " + ident(owner) + " TO " + ident(login),
+		"ALTER ROLE " + ident(login) + " SET role = " + ident(owner),
+	} {
+		if err := exec(stmt); err != nil {
+			return err
+		}
+	}
+	var limit int
+	if err := tx.QueryRow(ctx, "SELECT rolconnlimit FROM pg_roles WHERE rolname=$1", login).Scan(&limit); err != nil {
+		return err
+	}
+	if limit < 0 || limit == 16 || limit > 40 {
+		if err := exec("ALTER ROLE " + ident(login) + " CONNECTION LIMIT 40"); err != nil {
+			return err
+		}
+	}
+	var password string
+	if err := tx.QueryRow(ctx, "SELECT quote_literal($1::text)", token).Scan(&password); err != nil {
+		return errors.New("failed to prepare gateway login")
+	}
+	if err := exec("ALTER ROLE " + ident(login) + " LOGIN PASSWORD " + password); err != nil {
+		return errors.New("failed to configure gateway login")
+	}
+	return check()
+}
+
+func (s gatewayStore) provision(ctx context.Context, token string, check func() error) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	conn, err := pgx.Connect(ctx, s.admin)
+	if err != nil {
+		return errors.New("store administration connection failed")
+	}
+	defer conn.Close(ctx)
+	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error { return s.issue(ctx, tx, token, check) })
+}
+
+func (d *deploymentReconciler) prepareGateway(ctx context.Context, root platformstate.GatewayRoot) error {
+	read := func() (gatewayStore, error) {
+		if err := d.checkWrite(ctx, root); err != nil {
+			return gatewayStore{}, err
+		}
+		var u *platformstate.PlatformUserRecord
+		if uid := value(root.OwnerUID); uid != "" {
+			var err error
+			u, err = d.store.Users.Get(ctx, uid)
+			if err != nil {
+				return gatewayStore{}, err
+			}
+		}
+		return resolveStore(root, u, d.env)
+	}
+	s, err := read()
+	if err != nil {
+		return err
+	}
+	check := func() error {
+		current, err := read()
+		if err != nil {
+			return err
+		}
+		if current.cell != s.cell {
+			return errors.New("gateway store cell changed")
+		}
+		return nil
+	}
+	auth := kube.AuthSecretEnsurer{Client: d.k8s}
+	token, err := auth.EnsureGatewayAuthSecret(ctx, d.namespace, s.id, "", "")
+	if err != nil {
+		return errors.New("gateway authentication unavailable")
+	}
+	name := kube.DefaultGatewayAuthSecretName(s.id)
+	obj, ok, err := d.k8s.GetResource(ctx, "v1", "Secret", d.namespace, name)
+	if err != nil || !ok {
+		return errors.New("gateway secret unavailable")
+	}
+	data, _ := obj["data"].(map[string]any)
+	meta, _ := obj["metadata"].(map[string]any)
+	version, _ := meta["resourceVersion"].(string)
+	enc := func(v string) string { return base64.StdEncoding.EncodeToString([]byte(v)) }
+	if version == "" || data["token"] != enc(token) {
+		return errors.New("gateway secret changed")
+	}
+	dsn, owner := enc(s.endpoint(token)), enc(s.owner)
+	if data["agent-store-dsn"] == dsn && data["agent-store-owner"] == owner {
+		return check()
+	}
+	if err := s.provision(ctx, token, check); err != nil {
+		return fmt.Errorf("store provisioning failed: %w", err)
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	path, err := kube.ResourcePath("v1", "Secret", d.namespace, name)
+	if err != nil {
+		return err
+	}
+	patch := map[string]any{"metadata": map[string]string{"resourceVersion": version}, "data": map[string]string{"agent-store-dsn": dsn, "agent-store-owner": owner}}
+	if err := d.k8s.PatchJSONMerge(ctx, path, patch, nil); err != nil {
+		return errors.New("gateway store publication failed")
+	}
+	return check()
+}
+
+func (s gatewayStore) revoke(ctx context.Context, tx pgx.Tx, check func() error) error {
+	if s.id == "" || s.scope == "" || check == nil {
+		return errors.New("gateway store retirement scope missing")
+	}
+	exec := func(sql string, args ...any) error { _, err := tx.Exec(ctx, sql, args...); return err }
+	if err := exec("SET LOCAL search_path = pg_catalog"); err != nil {
+		return err
+	}
+	if err := exec("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "octogee-agent-store-credentials:gateway:"+s.id); err != nil {
+		return err
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	login := pgx.Identifier{s.login()}.Sanitize()
+	var oid uint32
+	err := tx.QueryRow(ctx, "SELECT oid FROM pg_roles WHERE rolname=$1", s.login()).Scan(&oid)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if err == nil {
+		const from = " FROM pg_stat_activity WHERE usesysid=$1 AND pid<>pg_backend_pid()"
+		sessions := func() (bool, error) {
+			if err := exec("SELECT pg_stat_clear_snapshot()"); err != nil {
+				return false, err
+			}
+			var active bool
+			err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1"+from+")", oid).Scan(&active)
+			return active, err
+		}
+		active, err := sessions()
+		if err != nil {
+			return err
+		}
+		if active {
+			if err := exec("GRANT " + login + " TO CURRENT_USER WITH SET TRUE"); err != nil {
+				return err
+			}
+			if err := exec("SET LOCAL ROLE " + login); err != nil {
+				return err
+			}
+			if err := exec("SELECT pg_terminate_backend(pid)"+from, oid); err != nil {
+				return err
+			}
+			if err := exec("RESET ROLE"); err != nil {
+				return err
+			}
+			if err := exec("REVOKE " + login + " FROM CURRENT_USER"); err != nil {
+				return err
+			}
+		}
+		if err := exec("ALTER ROLE " + login + " NOLOGIN"); err != nil {
+			return err
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			active, err := sessions()
+			if err != nil {
+				return err
+			}
+			if !active {
+				break
+			}
+			if time.Now().After(deadline) {
+				return errors.New("gateway sessions still active")
+			}
+			if err := exec("SELECT pg_sleep(0.1)"); err != nil {
+				return err
+			}
+		}
+	}
+	for _, kind := range []string{"shared", "unclaimed"} {
+		name := storeRole(kind, s.scope+":"+s.id)
+		var exists bool
+		if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname=$1)", name).Scan(&exists); err != nil {
+			return err
+		}
+		if exists {
+			if err := exec("REVOKE CREATE ON DATABASE " + pgx.Identifier{s.scope}.Sanitize() + " FROM " + pgx.Identifier{name}.Sanitize()); err != nil {
+				return err
+			}
+		}
+	}
+	return check()
+}
+
+func (s gatewayStore) retire(ctx context.Context, check func() error) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	conn, err := pgx.Connect(ctx, s.admin)
+	if err != nil {
+		return errors.New("store retirement connection failed")
+	}
+	defer conn.Close(ctx)
+	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error { return s.revoke(ctx, tx, check) })
+}

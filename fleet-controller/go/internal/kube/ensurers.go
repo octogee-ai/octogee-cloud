@@ -1,0 +1,368 @@
+package kube
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
+	"io"
+	"maps"
+	"net/http"
+	"strings"
+)
+
+const WorkloadIdentityAnnotation = "iam.gke.io/gcp-service-account"
+
+type GatewayServiceAccountSpec struct {
+	Create      bool              `json:"create,omitempty"`
+	Name        string            `json:"name,omitempty"`
+	Annotations map[string]string `json:"annotations,omitempty"`
+}
+
+func WithoutGatewayWorkloadIdentity(sa *GatewayServiceAccountSpec) *GatewayServiceAccountSpec {
+	if sa == nil {
+		return nil
+	}
+	if len(sa.Annotations) == 0 {
+		return sa
+	}
+	if _, hasWI := sa.Annotations[WorkloadIdentityAnnotation]; !hasWI {
+		return sa
+	}
+	nextAnnotations := make(map[string]string, len(sa.Annotations))
+	for k, v := range sa.Annotations {
+		if k != WorkloadIdentityAnnotation {
+			nextAnnotations[k] = v
+		}
+	}
+	if len(nextAnnotations) == 0 {
+		nextAnnotations = nil
+	}
+	return &GatewayServiceAccountSpec{
+		Create:      sa.Create,
+		Name:        sa.Name,
+		Annotations: nextAnnotations,
+	}
+}
+
+type AuthSecretEnsurer struct {
+	Client       *Client
+	RandTokenGen func() (string, error)
+}
+
+func DefaultGatewayAuthSecretName(gatewayID string) string {
+	return fmt.Sprintf("gateway-auth-token-%s", gatewayID)
+}
+
+func DefaultGatewayAuthTokenKey() string {
+	return "token"
+}
+
+func generateRandomToken() (string, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+func (e *AuthSecretEnsurer) ReadGatewayAuthSecret(ctx context.Context, namespace, secretName string) (string, bool, error) {
+	if e == nil || e.Client == nil {
+		return "", false, errors.New("auth secret ensurer client is nil")
+	}
+	obj, ok, err := e.Client.GetResource(ctx, "v1", "Secret", namespace, secretName)
+	if err != nil || !ok {
+		return "", ok, err
+	}
+	data, _ := obj["data"].(map[string]any)
+	encoded, _ := data[DefaultGatewayAuthTokenKey()].(string)
+	if encoded == "" {
+		return "", true, nil
+	}
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return "", true, fmt.Errorf("decode auth secret token: %w", err)
+	}
+	return string(raw), true, nil
+}
+
+func (e *AuthSecretEnsurer) EnsureGatewayAuthSecret(ctx context.Context, namespace, gatewayID, secretName, key string) (string, error) {
+	if e == nil || e.Client == nil {
+		return "", errors.New("auth secret ensurer client is nil")
+	}
+	if secretName == "" {
+		secretName = DefaultGatewayAuthSecretName(gatewayID)
+	}
+	if key == "" {
+		key = DefaultGatewayAuthTokenKey()
+	}
+	obj, ok, err := e.Client.GetResource(ctx, "v1", "Secret", namespace, secretName)
+	if err != nil {
+		return "", err
+	}
+	if ok {
+		data, _ := obj["data"].(map[string]any)
+		if encoded, _ := data[key].(string); encoded != "" {
+			if decoded, decErr := base64.StdEncoding.DecodeString(encoded); decErr == nil && len(decoded) > 0 {
+				return string(decoded), nil
+			}
+		}
+	}
+	gen := e.RandTokenGen
+	if gen == nil {
+		gen = generateRandomToken
+	}
+	token, err := gen()
+	if err != nil {
+		return "", err
+	}
+	manifest := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Secret",
+		"metadata": map[string]any{
+			"name":      secretName,
+			"namespace": namespace,
+			"labels": map[string]string{
+				"app.kubernetes.io/part-of": "octogee-gateway",
+				"octogee.io/gateway-id":     gatewayID,
+			},
+		},
+		"type": "Opaque",
+		"data": map[string]string{
+			key: base64.StdEncoding.EncodeToString([]byte(token)),
+		},
+	}
+	path, err := ResourcePath("v1", "Secret", namespace, "")
+	if err != nil {
+		return "", err
+	}
+	if err := e.Client.Create(ctx, path, manifest, nil); err != nil {
+		if IsAlreadyExistsError(err) || IsConflictError(err) {
+			existing, found, readErr := e.ReadGatewayAuthSecret(ctx, namespace, secretName)
+			if readErr == nil && found && existing != "" {
+				return existing, nil
+			}
+		}
+		return "", err
+	}
+	return token, nil
+}
+
+type ServiceAccountEnsurer struct {
+	Client *Client
+}
+
+func (e *ServiceAccountEnsurer) EnsureGatewayServiceAccount(ctx context.Context, namespace, gatewayID string, spec *GatewayServiceAccountSpec) (string, error) {
+	if e == nil || e.Client == nil {
+		return "", errors.New("service account ensurer client is nil")
+	}
+	if spec == nil {
+		return "", nil
+	}
+	name := strings.TrimSpace(spec.Name)
+	if name == "" {
+		name = fmt.Sprintf("octogee-gateway-%s", gatewayID)
+	}
+	if !spec.Create {
+		return name, nil
+	}
+	manifest := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ServiceAccount",
+		"metadata": map[string]any{
+			"name":        name,
+			"namespace":   namespace,
+			"annotations": maps.Clone(spec.Annotations),
+			"labels": map[string]string{
+				"app.kubernetes.io/part-of": "octogee-gateway",
+				"octogee.io/gateway-id":     gatewayID,
+			},
+		},
+	}
+	path, err := ResourcePath("v1", "ServiceAccount", namespace, name)
+	if err != nil {
+		return "", err
+	}
+	if err := e.Client.ServerSideApply(ctx, path, manifest, DefaultHelmFieldManager, true, nil); err != nil {
+		return "", err
+	}
+	return name, nil
+}
+
+type ModelKeySource interface {
+	ReadSecretWithLabels(context.Context, string, string) (string, map[string]string, error)
+	WriteSecret(context.Context, secretstore.SecretWrite) (string, error)
+	DeleteSecret(context.Context, string) (bool, error)
+}
+
+type ModelKeySecretEnsurer struct {
+	Client                      *Client
+	Source                      ModelKeySource
+	IssueURL, RevokeURL, Bearer string
+	HTTP                        *http.Client
+}
+
+func DefaultModelKeySecretName(gatewayID string) string {
+	return fmt.Sprintf("gateway-model-key-%s", gatewayID)
+}
+
+func (e *ModelKeySecretEnsurer) exchange(ctx context.Context, id, owner string, revoke bool) (string, error) {
+	url := e.IssueURL
+	if revoke {
+		url = e.RevokeURL
+	}
+	if url == "" {
+		return "", nil
+	}
+	if e.HTTP == nil || e.Bearer == "" {
+		return "", errors.New("model issuer unavailable")
+	}
+	body := map[string]string{"gatewayId": id, "secretName": DefaultModelKeySecretName(id), "provider": "anthropic"}
+	if owner != "" {
+		body["ownerUid"] = owner
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(raw))
+	if err != nil {
+		return "", errors.New("invalid model issuer endpoint")
+	}
+	req.Header.Set("Authorization", "Bearer "+e.Bearer)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := e.HTTP.Do(req)
+	if err != nil {
+		return "", errors.New("model issuer unavailable")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("model issuer returned HTTP %d", resp.StatusCode)
+	}
+	if revoke || resp.StatusCode == http.StatusNoContent {
+		return "", nil
+	}
+	var result struct {
+		Value, APIKey, Provider string
+		Capped                  bool
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result); err != nil {
+		return "", errors.New("invalid model issuer response")
+	}
+	if result.Value == "" {
+		result.Value = result.APIKey
+	}
+	if result.Value == "" {
+		return "", nil
+	}
+	if result.Provider != "anthropic" || !result.Capped || strings.TrimSpace(result.Value) == "" {
+		return "", errors.New("model issuer did not confirm a capped provider grant")
+	}
+	return strings.TrimSpace(result.Value), nil
+}
+
+func (e *ModelKeySecretEnsurer) Sync(ctx context.Context, namespace, id, owner string, eligible bool, check func() error) (bool, error) {
+	if e == nil || e.Client == nil || e.Source == nil || check == nil || namespace == "" || id == "" {
+		return false, errors.New("model issuer needs gateway custody")
+	}
+	name := DefaultModelKeySecretName(id)
+	value, labels, err := e.Source.ReadSecretWithLabels(ctx, name, "latest")
+	missing := secretstore.IsSecretNotFound(err)
+	if err != nil && !missing {
+		return false, errors.New("model source unavailable")
+	}
+	expected := map[string]string{"octogee_kind": "gateway_model_key", "gateway_id": id, "provider": "anthropic", "capped": "true"}
+	if !eligible && !missing {
+		if err := check(); err != nil {
+			return false, err
+		}
+		if _, err := e.exchange(ctx, id, owner, true); err != nil {
+			return false, err
+		}
+		if err := check(); err != nil {
+			return false, err
+		}
+		if _, err := e.Source.DeleteSecret(ctx, name); err != nil {
+			return false, errors.New("model source retirement failed")
+		}
+	} else if eligible && missing && e.IssueURL != "" {
+		if err := check(); err != nil {
+			return false, err
+		}
+		value, err = e.exchange(ctx, id, owner, false)
+		if err != nil {
+			return false, err
+		}
+		if value != "" {
+			if err := check(); err != nil {
+				return false, err
+			}
+			if _, err := e.Source.WriteSecret(ctx, secretstore.SecretWrite{Name: name, Value: value, Labels: expected}); err != nil {
+				return false, errors.New("model source publication failed")
+			}
+			value, labels, err = e.Source.ReadSecretWithLabels(ctx, name, "latest")
+			if err != nil {
+				return false, errors.New("model source verification failed")
+			}
+		}
+	}
+	valid := eligible && strings.TrimSpace(value) != ""
+	for k, v := range expected {
+		valid = valid && labels[k] == v
+	}
+	live, found, err := e.Client.GetResource(ctx, "v1", "Secret", namespace, name)
+	if err != nil {
+		return false, errors.New("gateway model projection unavailable")
+	}
+	if !valid {
+		if !found {
+			return false, nil
+		}
+		if err := check(); err != nil {
+			return false, err
+		}
+		if err := e.Client.DeleteObservedResource(ctx, "Secret", namespace, name); err != nil {
+			return false, errors.New("gateway model projection retirement failed")
+		}
+		return true, nil
+	}
+	meta := map[string]any{"name": name, "namespace": namespace}
+	liveMeta, _ := live["metadata"].(map[string]any)
+	encoded := base64.StdEncoding.EncodeToString([]byte(strings.TrimSpace(value)))
+	const field = "anthropic_api_key"
+	data, _ := live["data"].(map[string]any)
+	same := found && data[field] == encoded
+	for k, want := range map[string]map[string]string{
+		"labels":      {"app.kubernetes.io/managed-by": "glm-controller", "octogee.ai/secret-kind": "gateway-model-key", "octogee.ai/gateway-id": id, "octogee.ai/provider": "anthropic"},
+		"annotations": {"octogee.ai/source-secret": name, "octogee.ai/source-contract": "Secret Manager labels octogee_kind=gateway_model_key,gateway_id=<gateway>,provider=anthropic,capped=true"},
+	} {
+		meta[k] = want
+		have, _ := liveMeta[k].(map[string]any)
+		for key, v := range want {
+			same = same && have[key] == v
+		}
+	}
+	if same {
+		return false, nil
+	}
+	if found {
+		meta["resourceVersion"] = liveMeta["resourceVersion"]
+	}
+	if err := check(); err != nil {
+		return false, err
+	}
+	path, err := ResourcePath("v1", "Secret", namespace, name)
+	if err != nil {
+		return false, err
+	}
+	obj := map[string]any{"apiVersion": "v1", "kind": "Secret", "type": "Opaque", "metadata": meta, "data": map[string]string{field: encoded}}
+	if err := e.Client.ServerSideApply(ctx, path, obj, DefaultHelmFieldManager, true, nil); err != nil {
+		return false, errors.New("gateway model projection failed")
+	}
+	return true, nil
+}

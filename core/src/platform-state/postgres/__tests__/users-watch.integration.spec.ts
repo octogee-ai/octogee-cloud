@@ -21,8 +21,11 @@ function snapshotOf(event: WatchEvent<"builders"> | undefined) {
   return event.records;
 }
 
-async function watched({ store }: UserFixture, request: WatchRequest<"builders">): Promise<UsersListener> {
-  const listener = recordingListener<"builders">();
+async function watched(
+  { store }: UserFixture,
+  request: WatchRequest<"builders">,
+  listener: UsersListener = recordingListener<"builders">(),
+): Promise<UsersListener> {
   store.watch(request, listener);
   await vi.waitFor(() => expect(listener.events.length).toBeGreaterThan(0), WAIT);
   return listener;
@@ -110,15 +113,25 @@ describe.skipIf(!dsn)("PostgreSQL user watch", { timeout: 30_000 }, () => {
     }
     await harness.query(`UPDATE $schema.users SET restore_fence = '"x"'::jsonb WHERE uid = 'broken'`);
 
-    const listener = await watched(fixture(), { aggregate: "builders", filter: { gatewayId: "g1" } });
+    // The snapshot and a later poll can both see the same malformed row.
+    // Take the error count at delivery, before the next poll can run.
+    let snapshotErrors: UsersListener["errors"] = [];
+    const listener: UsersListener = recordingListener<"builders">((_event, index) => {
+      if (index === 0) snapshotErrors = [...listener.errors];
+    });
+    await watched(fixture(), { aggregate: "builders", filter: { gatewayId: "g1" } }, listener);
 
     expect(snapshotOf(listener.events[0]).map((record) => record.uid)).toEqual(["alice"]);
-    expect(listener.errors).toEqual([
-      expect.objectContaining({
-        constructor: MalformedRecordError,
-        record: { aggregate: "builder", key: "broken" },
-        detail: "restore_fence is not a map",
-      }),
-    ]);
+    const malformed = expect.objectContaining({
+      constructor: MalformedRecordError,
+      record: { aggregate: "builder", key: "broken" },
+      detail: "restore_fence is not a map",
+    });
+    expect(snapshotErrors).toEqual([malformed]);
+
+    await records.patch("alice", { workspaceId: "recovered" });
+    await untilChange(listener, { type: "modified", key: "alice", record: expect.objectContaining({ workspaceId: "recovered" }) });
+    expect(summary(listener)).toEqual(["modified:alice"]);
+    for (const error of listener.errors) expect(error).toEqual(malformed);
   });
 });

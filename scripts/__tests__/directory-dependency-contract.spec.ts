@@ -58,7 +58,6 @@ describe("workspace dependency repository contract", () => {
   it("copies workspace manifests before pnpm install and builds libraries from source in Node service Dockerfiles", () => {
     for (const service of [
       "platform-api",
-      "fleet-controller",
     ]) {
       const image = dockerfile(`${service}/Dockerfile`);
       const builder = dockerStage(image, "builder");
@@ -69,6 +68,11 @@ describe("workspace dependency repository contract", () => {
       expectBefore(builder, `COPY ${service}/package.json ./${service}/`, install);
       expectBefore(builder, install, "pnpm --filter @octogee/shared build");
     }
+
+    const fleetBuilder = dockerStage(dockerfile("fleet-controller/Dockerfile"), "builder");
+    expectBefore(fleetBuilder, "COPY core/go/go.mod core/go/go.sum ./core/go/", "RUN cd fleet-controller/go && go mod download");
+    expectBefore(fleetBuilder, "COPY fleet-controller/go/go.mod fleet-controller/go/go.sum ./fleet-controller/go/", "RUN cd fleet-controller/go && go mod download");
+    expectBefore(fleetBuilder, "RUN cd fleet-controller/go && go mod download", "COPY fleet-controller/go/ ./fleet-controller/go/");
   });
 
   it.each(["platform-api", "gateway-edge", "llm-broker", "npm-cache-proxy", "gateway-router", "mattermost-callback-router"])(

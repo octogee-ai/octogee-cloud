@@ -594,7 +594,11 @@ func (r *GatewaysRepo) CompareAndSetRuntimeRestartFence(ctx context.Context, gat
 	if next != nil {
 		nextVal = next
 	}
-	fences := []FenceCheck{{Fence: "runtimeRestartFence", Column: &gwColRestartFence, Match: FenceEquals, Expected: expected}}
+	var expectedValue any
+	if expected != nil {
+		expectedValue = expected
+	}
+	fences := []FenceCheck{{Fence: "runtimeRestartFence", Column: &gwColRestartFence, Match: FenceEquals, Expected: expectedValue}}
 	return UpdateRecord(ctx, r.session, "gateways.roots.compareAndSetRuntimeRestartFence", RecordTarget{Table: gatewaysTable, Key: []any{gatewayID}}, map[string]any{
 		"runtimeRestartFence": nextVal,
 	}, fences)
@@ -831,4 +835,40 @@ func (r *GatewaysRepo) PutVMRuntime(ctx context.Context, gatewayID string, bundl
 
 func (r *GatewaysRepo) DeleteVMRuntime(ctx context.Context, gatewayID string) error {
 	return DeleteRecord(ctx, r.session, "gateways.vmRuntime.delete", RecordTarget{Table: gatewayVMRuntimeTable, Key: []any{gatewayID}}, nil)
+}
+
+func (r *GatewaysRepo) ListFleetReleases(ctx context.Context) (map[string]map[int]GatewayRelease, error) {
+	rows, err := SelectRecords(ctx, r.session, "gateways.releases.fleet", `SELECT rel.* FROM $schema.gateway_releases rel
+ JOIN $schema.gateways g ON g.gateway_id=rel.gateway_id AND rel.release IN (g.live_release,g.latest_release)
+ WHERE g.desired_status <> 'retired'`)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]map[int]GatewayRelease{}
+	for _, row := range rows {
+		rel := decodeGatewayReleaseRow(row)
+		if out[rel.GatewayID] == nil {
+			out[rel.GatewayID] = map[int]GatewayRelease{}
+		}
+		out[rel.GatewayID][rel.Release] = rel
+	}
+	return out, nil
+}
+
+// DesiredImageTags reads the selected release even during rollback, when it
+// can differ from both the newest and the currently serving release.
+func (r *GatewaysRepo) DesiredImageTags(ctx context.Context) (map[string]string, error) {
+	rows, err := SelectRecords(ctx, r.session, "gateways.releases.desiredImageTags", `SELECT rel.gateway_id, rel.payload->>'imageTag' AS image_tag
+ FROM $schema.gateway_releases rel
+ JOIN $schema.gateways g ON g.gateway_id=rel.gateway_id AND g.desired_release=rel.release
+ WHERE jsonb_typeof(rel.payload->'imageTag')='string'`)
+	if err != nil {
+		return nil, err
+	}
+	tags := make(map[string]string, len(rows))
+	for _, row := range rows {
+		id, _ := rowString(row, "gateway_id")
+		tags[id], _ = rowString(row, "image_tag")
+	}
+	return tags, nil
 }

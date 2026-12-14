@@ -1,0 +1,57 @@
+package migration
+
+import (
+	"context"
+	"testing"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+)
+
+func TestLegacySharedRecovery(t *testing.T) {
+	if err := QualifyLegacySharedRecovery(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBuilderStoreCustody(t *testing.T) {
+	a := platformstate.GatewayAssignment{UID: "owner", Slug: "alice", GatewayID: "gw-alice", Epoch: 1}
+	previous, foreign, archived := "shared-a", "shared-b", "archived"
+	zero, one, two := 0, 1, 2
+	root := platformstate.GatewayRoot{GatewayID: a.GatewayID, GatewayClass: "isolated", OwnerUID: &a.UID, BuilderSlug: &a.Slug,
+		Allocation: &platformstate.IsolatedGatewayAllocation{Kind: "disposable-builder", Generation: 2, LeaseID: "lease", ClaimedByUID: a.UID}}
+	user := platformstate.PlatformUserRecord{UID: a.UID, ActivationLease: platformstate.UserActivationLease{
+		"leaseId": "lease", "status": "returning", "targetGatewayId": a.GatewayID, "generation": float64(2),
+		"sourceGatewayId": previous, "sourceAssignmentEpoch": float64(0),
+	}}
+	project := platformstate.WorkspaceProject{WorkspaceSlug: a.Slug, ProjectSlug: "p", OwnerUID: a.UID, Agent: map[string]any{}, Status: &archived}
+	for _, tc := range []struct {
+		name              string
+		gateway           *string
+		generation, epoch *int
+		change            func(*platformstate.WorkspaceProject)
+		want              bool
+	}{
+		{"isolated", &a.GatewayID, &two, nil, nil, true},
+		{"reported", &a.GatewayID, &two, &one, nil, true},
+		{"expired allocation", &a.GatewayID, &one, nil, nil, false},
+		{"missing allocation", &a.GatewayID, nil, &one, nil, false},
+		{"old report", &a.GatewayID, &two, &zero, nil, false},
+		{"dormant", &previous, nil, &zero, nil, true},
+		{"billing archive", &previous, nil, &zero, func(p *platformstate.WorkspaceProject) { p.Status = nil; p.CommercialLifecycleStatus = &archived }, true},
+		{"active", &previous, nil, &zero, func(p *platformstate.WorkspaceProject) { p.Status = nil }, false},
+		{"unconfigured", &previous, nil, &zero, func(p *platformstate.WorkspaceProject) { p.Agent = nil }, false},
+		{"foreign owner", &previous, nil, &zero, func(p *platformstate.WorkspaceProject) { p.OwnerUID = "other" }, false},
+		{"foreign workspace", &previous, nil, &zero, func(p *platformstate.WorkspaceProject) { p.WorkspaceSlug = "other" }, false},
+		{"foreign gateway", &foreign, nil, &zero, nil, false},
+		{"wrong epoch", &previous, nil, &one, nil, false},
+	} {
+		p := project
+		if tc.change != nil {
+			tc.change(&p)
+		}
+		row := platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-alice-proj-p-coach", GatewayID: tc.gateway, Generation: tc.generation, AssignmentEpoch: tc.epoch}
+		if sourceStoreCurrent(root, user, a, []platformstate.WorkspaceProject{p}, row) != tc.want {
+			t.Error(tc.name)
+		}
+	}
+}
