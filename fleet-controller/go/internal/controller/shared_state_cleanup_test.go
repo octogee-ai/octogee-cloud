@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -50,7 +51,7 @@ func TestSharedStateCleanupDropsNothingWithoutOneReportingPod(t *testing.T) {
 		"zero pods":          {},
 		"surge pod":          {pods: []surge.SurgePod{ready, {UID: "pod-2", Name: "gw-1", PodIP: "10.0.0.2", Ready: true}}},
 		"pod not ready":      {pods: []surge.SurgePod{{UID: "pod-1", PodIP: "10.0.0.1"}}},
-		"unstable pod set":   {podsErr: errors.New("waiting for a stable pod set")},
+		"unstable pod set":   {podsErr: fmt.Errorf("%w: waiting for a stable pod set", errUnstablePodSet)},
 		"pod not answering":  {pods: []surge.SurgePod{ready}, liveErr: errors.New("connection refused")},
 		"store not reported": {pods: []surge.SurgePod{ready}, liveErr: errors.New("pod does not report its state store")},
 	} {
@@ -166,5 +167,17 @@ func TestSharedStateCleanupSkipsTheStoreWhileTheCleanPodStays(t *testing.T) {
 	}
 	if c.cleanPod("shared-a") != "" || calls["pods"] != 3 || calls["health"] != 1 {
 		t.Fatalf("a replaced pod must be observed again: %v", calls)
+	}
+}
+
+func TestSharedStateCleanupReportsAKubernetesFailure(t *testing.T) {
+	c := &sharedStateCleanup{
+		now: time.Now,
+		pods: func(context.Context, string) ([]surge.SurgePod, error) {
+			return nil, errors.New("apiserver unavailable")
+		},
+	}
+	if err := c.gateway(t.Context(), settledSharedRoot()); err == nil {
+		t.Fatal("a failed pod list must be reported")
 	}
 }

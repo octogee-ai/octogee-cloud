@@ -28,7 +28,10 @@ var sharedStateLostWork = []struct{ name, table, pending string }{
 	{"pendingApprovals", "operator_approvals", "status = 'pending'"},
 }
 
-var errStateIdentityUnreadable = errors.New("state store identity unreadable")
+var (
+	errStateIdentityUnreadable = errors.New("state store identity unreadable")
+	errUnstablePodSet          = errors.New("the pod set is not stable")
+)
 
 type sharedStateSchema struct {
 	OID, Name, StoreID string
@@ -62,7 +65,11 @@ func (d *deploymentReconciler) sharedStateCleanup(log func(string)) *sharedState
 			if err != nil {
 				return nil, err
 			}
-			return observeSurgePods(id, list.Items)
+			pods, err := observeSurgePods(id, list.Items)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %w", errUnstablePodSet, err)
+			}
+			return pods, nil
 		},
 	}
 }
@@ -119,36 +126,38 @@ func sharedStateSettled(root platformstate.GatewayRoot) bool {
 		root.RuntimeRestartFence == nil && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease
 }
 
-func (c *sharedStateCleanup) singlePod(ctx context.Context, gatewayID string) (surge.SurgePod, string) {
+func (c *sharedStateCleanup) singlePod(ctx context.Context, gatewayID string) (surge.SurgePod, string, error) {
 	pods, err := c.pods(ctx, gatewayID)
 	switch {
+	case errors.Is(err, errUnstablePodSet):
+		return surge.SurgePod{}, "the pod set is not stable", nil
 	case err != nil:
-		return surge.SurgePod{}, "the pod set is not stable"
+		return surge.SurgePod{}, "", err
 	case len(pods) == 0:
-		return surge.SurgePod{}, "no pod is running"
+		return surge.SurgePod{}, "no pod is running", nil
 	case len(pods) > 1:
-		return surge.SurgePod{}, "more than one pod is running"
+		return surge.SurgePod{}, "more than one pod is running", nil
 	case !pods[0].Ready:
-		return surge.SurgePod{}, "the pod is not ready"
+		return surge.SurgePod{}, "the pod is not ready", nil
 	}
-	return pods[0], ""
+	return pods[0], "", nil
 }
 
-func (c *sharedStateCleanup) observe(ctx context.Context, gatewayID string) (surge.SurgePod, surge.PodStateStore, string) {
-	pod, reason := c.singlePod(ctx, gatewayID)
-	if reason != "" {
-		return pod, surge.PodStateStore{}, reason
+func (c *sharedStateCleanup) observe(ctx context.Context, gatewayID string) (surge.SurgePod, surge.PodStateStore, string, error) {
+	pod, reason, err := c.singlePod(ctx, gatewayID)
+	if reason != "" || err != nil {
+		return pod, surge.PodStateStore{}, reason, err
 	}
 	live, err := c.live(ctx, pod)
 	if err != nil {
-		return pod, live, "the pod does not report its state store"
+		return pod, live, "the pod does not report its state store", nil
 	}
-	return pod, live, ""
+	return pod, live, "", nil
 }
 
 func (c *sharedStateCleanup) confirm(ctx context.Context, gatewayID string, pod surge.SurgePod, live surge.PodStateStore) bool {
-	again, store, reason := c.observe(ctx, gatewayID)
-	if reason != "" || again.UID != pod.UID || store != live {
+	again, store, reason, err := c.observe(ctx, gatewayID)
+	if reason != "" || err != nil || again.UID != pod.UID || store != live {
 		c.skip(gatewayID, "the pod or its state store changed during the pass")
 		return false
 	}
@@ -160,12 +169,19 @@ func (c *sharedStateCleanup) gateway(ctx context.Context, root platformstate.Gat
 		return nil
 	}
 	if uid := c.cleanPod(root.GatewayID); uid != "" {
-		if pod, reason := c.singlePod(ctx, root.GatewayID); reason == "" && pod.UID == uid {
+		pod, reason, err := c.singlePod(ctx, root.GatewayID)
+		if err != nil {
+			return err
+		}
+		if reason == "" && pod.UID == uid {
 			return nil
 		}
 		c.setCleanPod(root.GatewayID, "")
 	}
-	pod, live, reason := c.observe(ctx, root.GatewayID)
+	pod, live, reason, err := c.observe(ctx, root.GatewayID)
+	if err != nil {
+		return err
+	}
 	if reason != "" {
 		c.skip(root.GatewayID, reason)
 		return nil
