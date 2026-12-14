@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -113,11 +114,40 @@ func (m *MigrationHTTPState) stageSharedTarget(ctx context.Context, scope transf
 		return nil, staleSource
 	}
 	handoff, workspace := m.handoff(scope, claim, stage)
+	resolved, err := filepath.EvalSymlinks(landing)
+	if err != nil || resolved != landing || landing == m.OpenClawDir {
+		return nil, errRefuseStage
+	}
+	entries, err := os.ReadDir(landing)
+	if err != nil || len(entries) > 0 {
+		return nil, errRefuseStage
+	}
+	var sources []sourcetransferstage.TransferSource
+	for _, a := range handoff.Anchors {
+		sources = append(sources, sourcetransferstage.TransferSource{Cwd: stage, Path: filepath.Join("agents", a.AgentID)})
+	}
+	sources = append(sources, sourcetransferstage.TransferSource{Cwd: stage, Path: filepath.Join("customers", scope.slug)})
+	gitDir := filepath.Join("git-metadata", scope.slug)
+	if _, err := os.Lstat(filepath.Join(stage, gitDir)); err == nil {
+		sources = append(sources, sourcetransferstage.TransferSource{Cwd: stage, Path: gitDir})
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	if _, _, err := sourcetransferstage.AdmitSourceTree(stage, scope.slug, sources); err != nil {
+		return nil, err
+	}
 	if err := handoff.Prepare(ctx, stage, landing); err != nil {
+		return nil, err
+	}
+	if err := copySharedSources(ctx, landing, sources); err != nil {
+		return nil, err
+	}
+	if err := handoff.PreparePortableCodex(ctx, stage, landing, m.Log); err != nil {
 		return nil, err
 	}
 	if !m.untouchedTarget(ctx, scope.slug) {
 		return nil, errRefuseStage
 	}
+	// Keep the activation envelope in staging, outside the portable files.
 	return sourcetransferstage.CaptureSharedTarget(ctx, workspace, m.OpenClawDir, source)
 }

@@ -98,6 +98,14 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 	}
 	const identityPath = "customers/alice/IDENTITY.md"
 	write(src, identityPath, "original")
+	const home = "agents/octogee-alice-coach/agent/codex-home/"
+	write(src, home+"state.sqlite", "")
+	write(src, home+"tmp/ignored", "ignored")
+	write(src, "customers/alice/.system/.mounted", "ignored")
+	write(src, "git-metadata/alice/workspace.git/HEAD", "ref: refs/heads/main")
+	if out, err := exec.CommandContext(ctx, "node", "-e", "const {DatabaseSync} =require('node:sqlite'); const db=new DatabaseSync(process.argv[1]); db.exec('CREATE TABLE data(i); INSERT INTO data VALUES(42)');db.close()", filepath.Join(src, home, "state.sqlite")).CombinedOutput(); err != nil {
+		t.Fatalf("seed Codex database: %v %s", err, out)
+	}
 	write(src, "applied-fingerprints.json", `{"alice":"abcdefabcdef0123"}`)
 	write(src, "secrets/mattermost-accounts.json", `{"alice-coach":"fixture"}`)
 	write(src, "openclaw.json", fmt.Sprintf(`{"agents":{"entries":{"octogee-alice-coach":{"workspace":%q}}},"channels":{"mattermost":{"accounts":{"alice-coach":{}}}},"bindings":[{"agentId":"octogee-alice-coach","match":{"channel":"mattermost","accountId":"alice-coach"}}]}`, filepath.Join(src, "customers/alice")))
@@ -127,6 +135,19 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 	custody := sourcetransferstage.IdentityCustody{MigrationID: scope.migration, UID: "u1", GatewayID: "src", PodUID: "pod-src", Epoch: &epoch}
 	target, err := to.stageSharedTarget(ctx, scope, received, landing, custody)
 	check(err)
+	for name, want := range map[string]string{identityPath: "original", "git-metadata/alice/workspace.git/HEAD": "ref: refs/heads/main"} {
+		if raw, err := os.ReadFile(filepath.Join(landing, name)); err != nil || string(raw) != want {
+			t.Fatalf("landed %s: %v %q", name, err, raw)
+		}
+	}
+	if out, err := exec.CommandContext(ctx, "node", "-e", "const {DatabaseSync}=require('node:sqlite');const db=new DatabaseSync(process.argv[1],{readOnly:true});if(db.prepare('SELECT i FROM data').get().i!==42) process.exit(1);db.close()", filepath.Join(landing, home, "state.sqlite")).CombinedOutput(); err != nil {
+		t.Fatalf("Codex database: %v %s", err, out)
+	}
+	for _, name := range []string{"customers/alice/.system/.mounted", home + "tmp", home + ".octogee-codex-snapshots", "agents/octogee-alice-coach/agent/.octogee-snapshot"} {
+		if _, err := os.Lstat(filepath.Join(landing, name)); !os.IsNotExist(err) {
+			t.Fatal("unexpected private artifact", name, err)
+		}
+	}
 	store := runtimerestore.AgentStorePath(landing, plan.Anchors[0].AgentID)
 	got, err := plan.Ops.ReadPostgresAgentAnchor(ctx, store)
 	check(err)

@@ -70,6 +70,16 @@ func TestNativeRsyncAnchorHandoff(t *testing.T) {
 	if err := plan.Prepare(ctx, stage, landing); err == nil {
 		t.Fatal("overwrote an installed identity")
 	}
+	extra := filepath.Join(stage, "agents", a.AgentID, "agent", "unexpected.sqlite")
+	if err := os.WriteFile(extra, []byte("unexpected"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.Prepare(ctx, stage, t.TempDir()); err == nil {
+		t.Fatal("accepted an unlisted database")
+	}
+	if err := os.Remove(extra); err != nil {
+		t.Fatal(err)
+	}
 	corrupt := filepath.Join(stage, out[0].Path, "postgres-anchor", "database.sqlite")
 	f, err := os.OpenFile(corrupt, os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
@@ -109,6 +119,24 @@ func TestNativeRsyncTypeScriptAnchors(t *testing.T) {
 	plan, root, sources := anchorTransferFixture(t)
 	ctx := t.Context()
 	a := plan.Anchors[0]
+	home := filepath.Join("agents", a.AgentID, "agent", "codex-home")
+	if err := os.MkdirAll(filepath.Join(root, home), 0700); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(runtimerestore.AgentStorePath(root, a.AgentID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, home, "state.sqlite"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	checkCodex := func(t *testing.T, landing string) {
+		t.Helper()
+		got, err := plan.Ops.ReadPostgresAgentAnchor(ctx, filepath.Join(landing, home, "state.sqlite"))
+		if err != nil || got == nil || got.StoreID != a.StoreID || got.Schema != a.Schema {
+			t.Fatalf("lost portable SQLite data: %v %v", got, err)
+		}
+	}
 	call := func(op, stage, dir string) {
 		t.Helper()
 		if raw, err := exec.CommandContext(ctx, "node", peer, op, stage, dir).CombinedOutput(); err != nil {
@@ -129,13 +157,24 @@ func TestNativeRsyncTypeScriptAnchors(t *testing.T) {
 			t.Fatal(err)
 		}
 		check(landing)
+		if err := plan.PreparePortableCodex(ctx, stage, landing, func(s string) { t.Log(s) }); err != nil {
+			t.Fatal(err)
+		}
+		checkCodex(t, landing)
 	})
 	t.Run("Go-to-TS", func(t *testing.T) {
 		stage, landing := t.TempDir(), t.TempDir()
 		if _, err := plan.Export(ctx, root, stage, sources, func(context.Context, []string) error { return nil }); err != nil {
 			t.Fatal(err)
 		}
+		if err := sourcetransferstage.ExportPortableCodex(ctx, sources, stage, func(s string) { t.Log(s) }); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(landing, home), 0700); err != nil {
+			t.Fatal(err)
+		}
 		call("prepare-anchor", stage, landing)
+		checkCodex(t, landing)
 		check(filepath.Join(landing, ".octogee-import", "mig-test"))
 	})
 }
@@ -202,4 +241,59 @@ func TestNativeRsyncTypeScriptIdentity(t *testing.T) {
 	replace()
 	call("restore-identity")
 	verify()
+}
+
+func TestNativeRsyncCodexPreservesExistingAndOmitsCorrupt(t *testing.T) {
+	plan, root, sources := anchorTransferFixture(t)
+	ctx := t.Context()
+	home := filepath.Join("agents", plan.Anchors[0].AgentID, "agent", "codex-home")
+	src := runtimerestore.AgentStorePath(root, plan.Anchors[0].AgentID)
+	write := func(file string, b []byte) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := []string{"a.sqlite", "b.sqlite", "c.sqlite", "d.sqlite"}
+	for _, name := range names {
+		write(filepath.Join(root, home, name), data)
+	}
+	// The source worker emits genuine SQLite backups and artifact receipts.
+	stage, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sourcetransferstage.ExportPortableCodex(ctx, sources, stage, func(s string) { t.Log(s) }); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := filepath.Join(stage, home, ".octogee-codex-snapshots")
+	write(filepath.Join(snapshot, "a.sqlite.backup.json"), []byte("{}"))
+	write(filepath.Join(snapshot, "b.sqlite.backup"), []byte("bad"))
+	landing, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	journal := filepath.Join(landing, home, "c.sqlite-wal")
+	write(journal, []byte("original"))
+	if err := plan.PreparePortableCodex(ctx, stage, landing, func(s string) { t.Log(s) }); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range names[:3] {
+		if _, err := os.Lstat(filepath.Join(landing, home, name)); !os.IsNotExist(err) {
+			t.Fatal("published", name, err)
+		}
+	}
+	if file, err := os.ReadFile(journal); err != nil || string(file) != "original" {
+		t.Fatal(err)
+	}
+	if file, err := os.Stat(filepath.Join(landing, home, "d.sqlite")); err != nil || file.Size() == 0 || file.Mode().Perm() != 0600 {
+		t.Fatal("verified sibling lost", file, err)
+	}
 }

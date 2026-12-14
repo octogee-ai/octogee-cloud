@@ -36,6 +36,8 @@ async function run() {
   if (operation === "export-anchor") {
     const { exportAgentStoreSnapshots } = await import("../../lib/agent-store-snapshot.js");
     const id = "octogee-alice-coach";
+    const { exportCodexStoreSnapshots } = await import("../../lib/codex-store-snapshot.js");
+    await exportCodexStoreSnapshots({ sources: [{ cwd: root, path: "agents/" + id }], exportRoot: tmpDir });
     await exportAgentStoreSnapshots({
       sources: [{ cwd: root, path: "agents/" + id }], exportRoot: tmpDir,
       detachAgents: async (ids) => {
@@ -47,6 +49,9 @@ async function run() {
   if (operation === "prepare-anchor") {
     const { prepareAgentStoreSnapshots } = await import("../../lib/agent-store-snapshot.js");
     const result = await prepareAgentStoreSnapshots({ stageDir: tmpDir, importDir: root, migrationId: "mig-test" });
+    const { prepareCodexStoreSnapshots, installCodexStoreSnapshots } = await import("../../lib/codex-store-snapshot.js");
+    const prepared = await prepareCodexStoreSnapshots(tmpDir);
+    await installCodexStoreSnapshots({ prepared, importDir: root, procRoot: "/proc" });
     if (result.stores.length !== 1 || result.stores[0].agentId !== "octogee-alice-coach") {
       throw new Error("unexpected received fixture roster");
     }

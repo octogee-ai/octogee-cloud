@@ -101,36 +101,44 @@ func handoffFile(root, file string, limit int64) (*os.File, os.FileInfo, error) 
 	return f, info, nil
 }
 
-func copyAnchor(source, src, landing, dst string, a fleetbroker.AgentAnchor, budget *int64) (handoffManifest, error) {
-	var m handoffManifest
-	in, info, err := handoffFile(source, src, *budget)
+func copyArtifact(source, src, landing, dst string, limit int64) (codexArtifact, error) {
+	in, info, err := handoffFile(source, src, limit)
 	if err != nil {
-		return m, err
+		return codexArtifact{}, err
 	}
 	defer in.Close()
 	if err := runtimerestore.AssertUserStorePath(landing, dst); err != nil {
-		return m, err
+		return codexArtifact{}, err
 	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
-		return m, err
+		return codexArtifact{}, err
 	}
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
-		return m, err
+		return codexArtifact{}, err
 	}
 	hash := sha256.New()
 	n, err := io.Copy(io.MultiWriter(out, hash), io.LimitReader(in, info.Size()+1))
 	if err := errors.Join(err, out.Close()); err != nil {
-		return m, err
+		return codexArtifact{}, err
 	}
 	after, err := os.Lstat(src)
 	if err != nil || !os.SameFile(info, after) || n != info.Size() || n != after.Size() || !info.ModTime().Equal(after.ModTime()) {
-		return m, errHandoff
+		return codexArtifact{}, errHandoff
 	}
-	*budget -= n
+	return codexArtifact{Size: n, SHA256: hex.EncodeToString(hash.Sum(nil))}, nil
+}
+
+func copyAnchor(source, src, landing, dst string, a fleetbroker.AgentAnchor, budget *int64) (handoffManifest, error) {
+	var m handoffManifest
+	artifact, err := copyArtifact(source, src, landing, dst, *budget)
+	if err != nil {
+		return m, err
+	}
+	*budget -= artifact.Size
 	m.Version = 1
 	m.Database.Role, m.Database.Engine, m.Database.AgentAnchor = "agent", "postgres", a
-	m.Artifact.Path, m.Artifact.Size, m.Artifact.SHA256 = anchorSnapshotFile, n, hex.EncodeToString(hash.Sum(nil))
+	m.Artifact.Path, m.Artifact.Size, m.Artifact.SHA256 = anchorSnapshotFile, artifact.Size, artifact.SHA256
 	return m, nil
 }
 
@@ -259,6 +267,18 @@ func (h PostgresHandoff) Prepare(ctx context.Context, stage, landing string) err
 		}
 		if !d.IsDir() && !d.Type().IsRegular() || d.Name() == agentStoreBasename || strings.HasPrefix(d.Name(), agentStoreBasename+"-") {
 			return errHandoff
+		}
+		if !d.IsDir() && isSqliteStorePath(d.Name()) {
+			rel, err := filepath.Rel(stage, path)
+			if err != nil {
+				return err
+			}
+			parts := strings.Split(rel, string(filepath.Separator))
+			if len(parts) > 1 && parts[0] == "agents" && !isCodexDatabase(filepath.ToSlash(rel)) {
+				if _, ok := rows[parts[1]]; !ok || rel != filepath.Join(snapshotRelative(parts[1]), anchorSnapshotFile) {
+					return errHandoff
+				}
+			}
 		}
 		if d.Name() == agentSnapshotDirname {
 			if !expected[path] || !d.IsDir() {
