@@ -26,9 +26,18 @@ describe("package checks selected before runner allocation", () => {
     expect(names(["fleet-controller/go/internal/controller/worker.go"])).toEqual(expect.arrayContaining(["core", "libraries"]));
   });
 
+  it("runs the shared PostgreSQL job for every Go module whose PostgreSQL tests it runs", () => {
+    const script = readFileSync(new URL("../ci/core-postgres.mjs", import.meta.url), "utf8");
+    const modules = [...script.matchAll(/cwd: join\(root, "([a-z-]+\/go)"\)/gu)].map(match => match[1]);
+    expect(modules).toEqual(expect.arrayContaining(["core/go", "fleet-controller/go", "platform-api/go", "llm-broker/go"]));
+    for (const module of modules) {
+      expect(names([`${module}/internal/store.go`]), module).toContain("core");
+    }
+  });
+
   it("includes build consumers and combines changed components", () => {
     expect(names(["llm-broker/go/main.go", "fleet-controller/src/index.ts"])).toEqual([
-      "scripts", "llm-broker", "platform-api", "tests", "release-artifacts", "libraries",
+      "scripts", "core", "llm-broker", "platform-api", "tests", "release-artifacts", "libraries",
     ]);
   });
 

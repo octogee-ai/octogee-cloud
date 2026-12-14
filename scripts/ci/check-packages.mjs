@@ -23,7 +23,7 @@ export function checkPackages(paths, full = false) {
       changed.add(component);
       // The platform API consumes the broker HTTP contract.
       if (component === "llm-broker") changed.add("platform-api");
-      if (path.startsWith("fleet-controller/go/")) changed.add("core");
+      if (/^(?:fleet-controller|platform-api|llm-broker)\/go\//.test(path)) changed.add("core");
       continue;
     }
     const extra = scopedExtras.get(component);
