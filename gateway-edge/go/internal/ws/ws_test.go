@@ -129,6 +129,9 @@ type discardConn struct{ net.Conn }
 func (discardConn) Write(p []byte) (int, error) { return len(p), nil }
 
 func TestClientWriteOfSmallFrameAllocatesNothing(t *testing.T) {
+	if !allocationCountsAreExact {
+		t.Skip("the race detector adds allocations of its own")
+	}
 	c := NewConn(discardConn{}, false, 0)
 	payload := bytes.Repeat([]byte{'x'}, 512)
 	allocs := testing.AllocsPerRun(100, func() {
