@@ -198,9 +198,36 @@ func (s gatewayStore) issue(ctx context.Context, tx pgx.Tx, token string, check 
 			return err
 		}
 	}
+	// Refresh only missing owner grants. Inherited rights and PUBLIC access
+	// are not evidence of the explicit privileges required for this role.
+	var adopted, granted bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM pg_auth_members m
+			JOIN pg_roles owner ON owner.oid = m.roleid
+			JOIN pg_roles admin ON admin.oid = m.member
+			WHERE owner.rolname = $1 AND admin.rolname = current_user
+			  AND m.inherit_option AND m.set_option
+		), (
+			SELECT count(DISTINCT a.privilege_type) = 2
+			FROM pg_database d CROSS JOIN LATERAL aclexplode(d.datacl) a
+			JOIN pg_roles owner ON owner.oid = a.grantee
+			WHERE d.datname = current_database() AND owner.rolname = $1
+			  AND a.privilege_type IN ('CONNECT', 'CREATE')
+		)`, owner).Scan(&adopted, &granted); err != nil {
+		return err
+	}
+	if !adopted {
+		if err := exec("GRANT " + ident(owner) + " TO " + ident(admin) + " WITH INHERIT TRUE, SET TRUE"); err != nil {
+			return err
+		}
+	}
+	if !granted {
+		if err := exec("GRANT CONNECT,CREATE ON DATABASE " + ident(db) + " TO " + ident(owner)); err != nil {
+			return err
+		}
+	}
 	for _, stmt := range []string{
-		"GRANT " + ident(owner) + " TO " + ident(admin) + " WITH INHERIT TRUE, SET TRUE",
-		"GRANT CONNECT,CREATE ON DATABASE " + ident(db) + " TO " + ident(owner),
 		"GRANT " + ident(owner) + " TO " + ident(login),
 		"ALTER ROLE " + ident(login) + " SET role = " + ident(owner),
 	} {

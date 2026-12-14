@@ -9,10 +9,12 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 )
@@ -49,6 +51,24 @@ func TestGatewayStoreIdentity(t *testing.T) {
 	if _, err := resolveStore(root, u, env); err == nil {
 		t.Fatal("different databases accepted")
 	}
+}
+
+// Count only the owner grants, never retain role names or statements.
+type storeGrantTrace struct {
+	pgx.Tx
+	membership, database int
+}
+
+func (s *storeGrantTrace) Exec(ctx context.Context, stmt string, args ...any) (pgconn.CommandTag, error) {
+	if strings.HasPrefix(stmt, "GRANT ") {
+		if strings.Contains(stmt, " WITH INHERIT ") {
+			s.membership++
+		}
+		if strings.Contains(stmt, " ON DATABASE ") {
+			s.database++
+		}
+	}
+	return s.Tx.Exec(ctx, stmt, args...)
 }
 
 func TestPostgresGatewayStore(t *testing.T) {
@@ -97,9 +117,31 @@ func TestPostgresGatewayStore(t *testing.T) {
 	if _, err := tx.Exec(ctx, "ALTER ROLE "+pgx.Identifier{s.login()}.Sanitize()+" CONNECTION LIMIT 0"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.issue(ctx, tx, "fixture-refresh", check); err != nil {
-		t.Fatal(err)
+	refresh := func(membership, database int) {
+		t.Helper()
+		trace := &storeGrantTrace{Tx: tx}
+		if err := s.issue(ctx, trace, "fixture-refresh", check); err != nil {
+			t.Fatal(err)
+		}
+		if trace.membership != membership || trace.database != database {
+			t.Fatalf("owner grant writes: membership=%d database=%d, want %d and %d", trace.membership, trace.database, membership, database)
+		}
 	}
+	refresh(0, 0)
+	qOwner, qDB := pgx.Identifier{owner}.Sanitize(), pgx.Identifier{s.scope}.Sanitize()
+	for _, privilege := range []string{"CONNECT", "CREATE"} {
+		if _, err := tx.Exec(ctx, "REVOKE "+privilege+" ON DATABASE "+qDB+" FROM "+qOwner); err != nil {
+			t.Fatal(err)
+		}
+		refresh(0, 1)
+	}
+	for _, option := range []string{"INHERIT", "SET"} {
+		if _, err := tx.Exec(ctx, "GRANT "+qOwner+" TO CURRENT_USER WITH "+option+" FALSE"); err != nil {
+			t.Fatal(err)
+		}
+		refresh(1, 0)
+	}
+	refresh(0, 0)
 	read()
 	if limit != 0 {
 		t.Fatal("issued through a migration hold")
