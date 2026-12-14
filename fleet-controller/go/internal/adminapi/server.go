@@ -202,7 +202,7 @@ func NewServer(deps ServerDeps) *Server {
 
 	adminMux.HandleFunc("POST /users/{uid}/runtime-reset", handleEnqueueUserAction(&deps, "runtime-reset", http.StatusAccepted))
 	adminMux.HandleFunc("POST /users/{uid}/placement-migrations", handlePlacementMove(&deps))
-	adminMux.HandleFunc("POST /placement-migrations/{operationId}/supersede", handleEnqueueUserAction(&deps, "supersede-shared-drain-move", http.StatusAccepted))
+	adminMux.HandleFunc("POST /placement-migrations/{operationId}/supersede", handleSupersedeDrain(&deps))
 	adminMux.HandleFunc("GET /users/{uid}/retained-release", handleRetainedRelease(&deps))
 	adminMux.HandleFunc("POST /users/{uid}/restore-serving", handleEnqueueUserAction(&deps, "restore-serving", http.StatusOK))
 	adminMux.HandleFunc("GET /users/{uid}/schedule-restore", handleScheduleRestore(&deps))
