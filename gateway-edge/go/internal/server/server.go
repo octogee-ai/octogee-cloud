@@ -25,6 +25,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/webauthn"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/workspace"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/ws"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/builderidentity"
 )
 
 func ValidateRequiredEnv(getenv func(string) string, isProd bool) []string {
@@ -417,11 +418,9 @@ func New(cfg Config) (*Server, error) {
 
 	claimedSlug := cfg.ClaimedOwnerSlug
 	if claimedSlug == nil {
-		claimedSlug = func() string {
-			if s := strings.TrimSpace(getenv("BUILDER_SLUG")); s != "" {
-				return s
-			}
-			return strings.TrimSpace(getenv("GATEWAY_USER_SLUG"))
+		claimedSlug = func() string { return "" }
+		if auth.IsIsolatedGatewayClassValue(getenv("GATEWAY_CLASS")) {
+			claimedSlug = builderidentity.ClaimedSlug(getenv)
 		}
 	}
 
