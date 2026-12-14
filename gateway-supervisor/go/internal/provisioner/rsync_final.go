@@ -29,7 +29,8 @@ func (m *MigrationHTTPState) syncFailure(stage string, err error) {
 		"stage", "admission", "publish", "publish-precopy",
 		"publish-agent-claim", "publish-agent-layout", "publish-agent-anchor", "publish-agent-catalog",
 		"publish-install", "restore", "projects", "profiles",
-		"apply", "verify", "commit", "ack":
+		"apply", "verify", "verify-revision", "verify-roster", "verify-bindings",
+		"verify-accounts", "verify-dormant", "verify-authority", "verify-reload", "commit", "ack":
 		m.Log("[native-sync] " + stage + " failed")
 	}
 }

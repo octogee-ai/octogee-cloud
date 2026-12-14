@@ -418,35 +418,15 @@ func (d *sharedDelivery) apply(ctx context.Context) (result error) {
 	if err := d.current(ctx); err != nil {
 		return err
 	}
-	phase = "verify"
-	reload, err := m.RPC.SecretsReload(ctx)
-	if err != nil || !reload.OK || reload.WarningCount > 0 {
-		return errUnconfirmed
-	}
-	cfg, err := m.RPC.ConfigGet(ctx)
-	if err != nil {
+	phase = "" // verifyProjection reports a bounded failure stage.
+	if err := d.verifyProjection(ctx, projection); err != nil {
 		return err
 	}
-	ids, err := d.roster(cfg)
-	if err != nil || len(ids) != len(d.specs) {
-		return errUnconfirmed
-	}
-	bindings, _ := asMap(cfg.Config)["bindings"].([]any)
-	if len(accountRoutingChanges(bindings, projection.Bindings)) > 0 {
-		return errUnconfirmed
-	}
+	phase = "verify-authority"
 	if d.builder != nil && !d.builder.resumeSource {
-		accounts := asMap(asMap(asMap(asMap(cfg.Config)["channels"])["mattermost"])["accounts"])
-		for id := range projection.Accounts {
-			if asMap(accounts[id])["enabled"] != false {
-				return errUnconfirmed
-			}
-		}
-		if !d.builder.dormant(cfg.Config, true) {
-			return errUnconfirmed
-		}
 		return d.current(ctx)
 	}
+	phase = "verify"
 	if d.tx == nil {
 		if err := m.setUserChannels(ctx, d.scope.slug, true, nil); err != nil {
 			return err
@@ -468,6 +448,85 @@ func (d *sharedDelivery) apply(ctx context.Context) (result error) {
 		}
 	}
 	return d.current(ctx)
+}
+
+// Config writes can restart the gateway. Match waitForAppliedConfigRevision:
+// tolerate a transient refused socket, never a superseding revision.
+func appliedImportConfig(ctx context.Context, rpc GatewayRPCClient) (ConfigGetResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, ConfigPatchDeadline)
+	defer cancel()
+	var revision string
+	for ctx.Err() == nil {
+		cfg, err := rpc.ConfigGet(ctx)
+		if err == nil {
+			if cfg.ConfigRevisionHash == "" || revision != "" && cfg.ConfigRevisionHash != revision {
+				return ConfigGetResult{}, errUnconfirmed
+			}
+			revision = cfg.ConfigRevisionHash
+			if cfg.AppliedConfigHash == revision && ctx.Err() == nil {
+				return cfg, nil
+			}
+		} else {
+			var wire *OpenclawWireError
+			if !errors.As(err, &wire) || wire.Code != "connect-failed" && wire.Code != "timeout" {
+				return ConfigGetResult{}, err
+			}
+		}
+		if sleepCtx(ctx, 250*time.Millisecond) != nil {
+			break
+		}
+	}
+	return ConfigGetResult{}, errors.Join(errUnconfirmed, ctx.Err())
+}
+
+func (d *sharedDelivery) verifyProjection(ctx context.Context, projection *sourcetransferstage.SharedProjection) (result error) {
+	m := d.m
+	phase := "verify-revision"
+	defer func() { m.syncFailure(phase, result) }()
+	var cfg ConfigGetResult
+	var err error
+	dormant := d.builder != nil && !d.builder.resumeSource
+	if dormant {
+		// Like settleDeferredImportVerification, verify the applied patch
+		// while accounts are disabled. Inactive secret references generate
+		// warnings by design. Channel activation belongs to resumeAssigned.
+		cfg, err = appliedImportConfig(ctx, m.RPC)
+	} else {
+		phase = "verify-reload"
+		reload, reloadErr := m.RPC.SecretsReload(ctx)
+		if reloadErr != nil || !reload.OK || reload.WarningCount > 0 {
+			return errUnconfirmed
+		}
+		phase = "verify-revision"
+		cfg, err = m.RPC.ConfigGet(ctx)
+	}
+	if err != nil {
+		return err
+	}
+	phase = "verify-roster"
+	ids, err := d.roster(cfg)
+	if err != nil || len(ids) != len(d.specs) {
+		return errUnconfirmed
+	}
+	phase = "verify-bindings"
+	bindings, _ := asMap(cfg.Config)["bindings"].([]any)
+	if len(accountRoutingChanges(bindings, projection.Bindings)) > 0 {
+		return errUnconfirmed
+	}
+	if dormant {
+		phase = "verify-accounts"
+		accounts := mattermostAccounts(cfg.Config)
+		for id := range projection.Accounts {
+			if asMap(accounts[id])["enabled"] != false {
+				return errUnconfirmed
+			}
+		}
+		phase = "verify-dormant"
+		if !d.builder.dormant(cfg.Config, true) {
+			return errUnconfirmed
+		}
+	}
+	return nil
 }
 
 func (d *sharedDelivery) finish(ctx context.Context, expedited bool) error {
