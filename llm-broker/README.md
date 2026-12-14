@@ -46,6 +46,15 @@ Tokens arrive in `x-api-key` or `Authorization: Bearer`. Unknown, expired or
 revoked tokens get 401. An upstream that sends no headers in time gets 504, and
 other upstream failures get 502.
 
+A successful response is metered even when it does not reach the caller: if the
+client leaves or the upstream body fails, the broker records an estimate from
+the request and the bytes received. A usage write that fails is retried twice.
+If it still fails, or the model cannot be priced, the broker logs the usage
+record at error level and refuses that owner's gated calls with 503 until the
+held record is written; each refused call tries the write again. A write
+refused because the funded budget ledger is missing or no longer matches its
+binding is recorded at cost without the funded budget charge.
+
 ## Configuration
 
 | Variable | Meaning |

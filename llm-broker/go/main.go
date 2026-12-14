@@ -122,19 +122,15 @@ func buildAppDeps(
 		ResolveHouseModel:         houseModelResolver.Resolve,
 		HTTPClient:                httpClient,
 		Now:                       nowFn,
-		OnMeteringError: func(err error) {
-			if err != nil {
-				logger.Error("llm-broker usage metering failed", map[string]any{"err": err.Error()})
-			}
-		},
-		GrantResolver:        resolveGrant,
-		RequireOwnerGrants:   getenv("LLM_BROKER_REQUIRE_OWNER_GRANTS") == "true",
-		OwnerResolver:        ownerResolver,
-		Log:                  logFn,
-		OnBudgetInterruption: budgetWebhook,
-		Rails:                rails,
-		ControlHandler:       controlHandler,
-		ControlPathMatcher:   control.MatchesControlPath,
+		OnMeteringError:           meteringErrorLogger(logger),
+		GrantResolver:             resolveGrant,
+		RequireOwnerGrants:        getenv("LLM_BROKER_REQUIRE_OWNER_GRANTS") == "true",
+		OwnerResolver:             ownerResolver,
+		Log:                       logFn,
+		OnBudgetInterruption:      budgetWebhook,
+		Rails:                     rails,
+		ControlHandler:            controlHandler,
+		ControlPathMatcher:        control.MatchesControlPath,
 	}, nil
 }
 
@@ -274,5 +270,21 @@ func main() {
 	if err := run(ctx, os.Getenv, logger, nil); err != nil {
 		logger.Fatal("llm-broker exited with error", map[string]any{"error": err.Error()})
 		os.Exit(1)
+	}
+}
+
+func meteringErrorLogger(logger *Logger) func(error) {
+	return func(err error) {
+		if err == nil {
+			return
+		}
+		fields := map[string]any{"err": err.Error()}
+		var unrecorded *broker.UsageNotRecordedError
+		if errors.As(err, &unrecorded) {
+			for k, v := range unrecorded.LogFields() {
+				fields[k] = v
+			}
+		}
+		logger.Error("llm-broker usage metering failed", fields)
 	}
 }
