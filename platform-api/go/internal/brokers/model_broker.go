@@ -305,11 +305,8 @@ func (s *PlatformStateTokenStore) IssueToken(ctx context.Context, input IssueMod
 		Trace: input.Trace,
 	}
 	err := s.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "modelBroker.issue"}, func(tx *platformstate.Store) error {
-		var previous *platformstate.ModelBrokerGatewayToken
 		if input.PointerKey != "" && !input.PreservePreviousOnReissue {
-			var err error
-			previous, err = tx.Access.GetModelBrokerGatewayToken(ctx, input.PointerKey)
-			if err != nil {
+			if _, err := revokeModelPointers(ctx, tx, input.PointerKey, input.GatewayID, input.Provider, input.SecretName, input.NowMs); err != nil {
 				return err
 			}
 		}
@@ -318,11 +315,6 @@ func (s *PlatformStateTokenStore) IssueToken(ctx context.Context, input IssueMod
 		}
 		if input.PointerKey == "" {
 			return nil
-		}
-		if previous != nil {
-			if err := tx.Access.RevokeModelBrokerToken(ctx, previous.TokenHash, input.NowMs); err != nil {
-				return err
-			}
 		}
 		return tx.Access.PutModelBrokerGatewayToken(ctx, platformstate.ModelBrokerGatewayToken{
 			PointerKey: input.PointerKey, GatewayID: input.GatewayID, OwnerUID: ownerPtr, Provider: input.Provider, SecretName: input.SecretName, TokenHash: tokenHash, UpdatedAt: input.NowMs,
@@ -334,16 +326,51 @@ func (s *PlatformStateTokenStore) IssueToken(ctx context.Context, input IssueMod
 	return &IssuedModelToken{Token: plaintext, Record: rec}, nil
 }
 
+// TypeScript and the fleet issuer use the gateway ID. Also retire the
+// provider-qualified pointer written by early Go builds. Agent pointers have
+// an independent lifetime and are never included in a gateway rotation.
+func revokeModelPointers(ctx context.Context, tx *platformstate.Store, key, gatewayID, provider, secretName string, nowMs int64) (bool, error) {
+	keys := []string{key}
+	if key == gatewayID && secretName == "gateway-model-key-"+gatewayID {
+		keys = append(keys, "gateway-model-key:"+gatewayID+":"+provider)
+	}
+	var pointers []*platformstate.ModelBrokerGatewayToken
+	for _, k := range keys {
+		ptr, err := tx.Access.GetModelBrokerGatewayToken(ctx, k)
+		if err != nil {
+			return false, err
+		}
+		if ptr == nil || ptr.GatewayID != gatewayID || ptr.Provider != provider || ptr.SecretName != secretName {
+			continue
+		}
+		token, err := tx.Access.GetModelBrokerToken(ctx, ptr.TokenHash)
+		if err != nil {
+			return false, err
+		}
+		if token == nil || token.GatewayID != gatewayID || token.Provider != provider || token.SecretName != secretName {
+			continue
+		}
+		pointers = append(pointers, ptr)
+	}
+	for _, ptr := range pointers {
+		if err := tx.Access.RevokeModelBrokerToken(ctx, ptr.TokenHash, nowMs); err != nil {
+			return false, err
+		}
+		if err := tx.Access.DeleteModelBrokerGatewayToken(ctx, ptr.PointerKey); err != nil {
+			return false, err
+		}
+	}
+	return len(pointers) > 0, nil
+}
+
 func (s *PlatformStateTokenStore) RevokeGatewayToken(ctx context.Context, gatewayID, provider string, nowMs int64) (bool, error) {
-	ptrKey := "gateway-model-key:" + gatewayID + ":" + provider
-	ptr, err := s.Store.Access.GetModelBrokerGatewayToken(ctx, ptrKey)
-	if err != nil || ptr == nil {
-		return false, err
-	}
-	if err := s.Store.Access.RevokeModelBrokerToken(ctx, ptr.TokenHash, nowMs); err != nil {
-		return false, err
-	}
-	return true, nil
+	var revoked bool
+	err := s.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "modelBroker.revoke"}, func(tx *platformstate.Store) error {
+		var err error
+		revoked, err = revokeModelPointers(ctx, tx, gatewayID, gatewayID, provider, "gateway-model-key-"+gatewayID, nowMs)
+		return err
+	})
+	return revoked && err == nil, err
 }
 
 func (s *PlatformStateTokenStore) RevokeOwnerGatewayTokens(ctx context.Context, ownerUID, excludeGatewayID string, nowMs int64) error {
@@ -439,7 +466,7 @@ func NewModelKeyIssuerHandler(deps ModelKeyIssuerDeps) http.Handler {
 			GatewayID:  gwID,
 			OwnerUID:   ownerUID,
 			SecretName: secretName,
-			PointerKey: "gateway-model-key:" + gwID + ":anthropic",
+			PointerKey: gwID,
 			Provider:   "anthropic",
 			TTLSeconds: deps.TTLSeconds,
 			Limits:     grant.Limits,

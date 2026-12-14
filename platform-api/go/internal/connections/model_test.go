@@ -76,6 +76,7 @@ func TestPostgresModelRoutes(t *testing.T) {
 	check(err)
 	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
 	s := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	t.Run("gateway rotation", func(t *testing.T) { testGatewayRotation(t, s) })
 	ring, err := secretstore.NewKeyRing("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
 	check(err)
 	secrets := secretstore.NewPostgresSecretStore(pool, ring, schema)
@@ -264,4 +265,61 @@ func TestCompatibleProviderResolvesOnce(t *testing.T) {
 	if _, _, _, err := compatibleEndpoint(t.Context(), base, resolve); !errors.Is(err, errProbeHost) {
 		t.Fatal("mixed destinations accepted")
 	}
+}
+
+func testGatewayRotation(t *testing.T, s *platformstate.Store) {
+	ctx := t.Context()
+	store := brokers.PlatformStateTokenStore{Store: s}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	const id, alias, agent = "gw-rotate", "gateway-model-key:gw-rotate:anthropic", "agent-model-token:gw-rotate:u1:anthropic:model"
+	issue := func(key, secret string) string {
+		t.Helper()
+		token, err := store.IssueToken(ctx, brokers.IssueModelTokenInput{GatewayID: id, Provider: "anthropic", SecretName: secret, PointerKey: key, NowMs: 100, Policy: brokers.PendingHostedGrant().Policy})
+		check(err)
+		return token.Record.TokenHash
+	}
+	revoked := func(hash string, want bool) {
+		t.Helper()
+		grant, err := s.Access.GetModelBrokerToken(ctx, hash)
+		check(err)
+		if grant == nil || grant.Revoked != want {
+			t.Fatalf("expected revoked=%v", want)
+		}
+	}
+	pointer := func(key, hash string) {
+		t.Helper()
+		ptr, err := s.Access.GetModelBrokerGatewayToken(ctx, key)
+		check(err)
+		if hash == "" && ptr != nil || hash != "" && (ptr == nil || ptr.TokenHash != hash) {
+			t.Fatalf("unexpected %s pointer", key)
+		}
+	}
+	agentGrant := issue(agent, "agent-specific")
+	const name = "gateway-model-key-" + id
+	old, early := issue(id, name), issue(alias, name)
+	current := issue(id, name)
+	revoked(old, true)
+	revoked(early, true)
+	revoked(current, false)
+	pointer(alias, "")
+	pointer(id, current)
+	early = issue(alias, name)
+	for _, want := range []bool{true, false} {
+		got, err := store.RevokeGatewayToken(ctx, id, "anthropic", 200)
+		check(err)
+		if got != want {
+			t.Fatalf("revoked=%v want %v", got, want)
+		}
+	}
+	revoked(current, true)
+	revoked(early, true)
+	revoked(agentGrant, false)
+	pointer(alias, "")
+	pointer(id, "")
+	pointer(agent, agentGrant)
 }
