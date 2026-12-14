@@ -19,6 +19,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/logging"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/metrics"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawcontrol"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawrpc"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/rollroster"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/vmroutes"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/voice"
@@ -946,6 +947,20 @@ func (s *Server) StartBackground(ctx context.Context) {
 				}
 			}()
 		}
+		s.mu.Unlock()
+		stopPairing := edgeroutes.StartDesktopNodePairing(edgeroutes.DesktopNodePairingLoop{
+			DesktopNodePairingDeps: edgeroutes.DesktopNodePairingDeps{
+				Invoke: func(ctx context.Context, method string, params map[string]any) (json.RawMessage, error) {
+					return openclawrpc.InvokeLocalOpenClaw(ctx, strings.TrimSpace(s.getenv("GATEWAY_ID")), s.getenv, nil, 15*time.Second, method, params)
+				},
+				Log:          func(message string, fields map[string]any) { s.logger.Info(message, fields) },
+				IdentityPath: s.getenv("OCTOGEE_DESKTOP_NODE_IDENTITY_PATH"),
+				NodeName:     s.getenv("OCTOGEE_DESKTOP_NODE_NAME"),
+			},
+			Getenv: s.getenv,
+		})
+		s.mu.Lock()
+		s.stopFns = append(s.stopFns, stopPairing)
 		s.mu.Unlock()
 	}
 	if s.getenv("OPENCLAW_DASHBOARD_BRIDGE_ENABLED") == "true" {
