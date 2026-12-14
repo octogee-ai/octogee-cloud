@@ -32,10 +32,17 @@ func TestNativeRsyncConfiguredSurge(t *testing.T) {
 		t.Skip("requires rsync")
 	}
 	for _, mismatch := range []bool{false, true} {
-		t.Run(fmt.Sprintf("runtime-mismatch-%t", mismatch), func(t *testing.T) { runConfiguredSurge(t, mismatch) })
+		t.Run(fmt.Sprintf("runtime-mismatch-%t", mismatch), func(t *testing.T) { runConfiguredSurge(t, mismatch, false) })
 	}
 }
-func runConfiguredSurge(t *testing.T, mismatch bool) {
+
+// A retained home needs neither rsync nor a source pod.
+func TestSourcelessResume(t *testing.T) {
+	t.Setenv("TMPDIR", "/tmp")
+	runConfiguredSurge(t, false, true)
+}
+
+func runConfiguredSurge(t *testing.T, mismatch, sourceless bool) {
 	ctx := t.Context()
 	check := func(err error) {
 		t.Helper()
@@ -67,18 +74,33 @@ func runConfiguredSurge(t *testing.T, mismatch bool) {
 	plan.Anchors = append(plan.Anchors, archive)
 	var paused, unarchived atomic.Bool
 	var changed atomic.Bool
+	var staleGeneration, noLease, extraOwner, fenced, drift atomic.Bool
 	host := fleetbroker.GatewayStateAnchor{StoreID: "11833c6c-dcae-4809-9f22-9ee01d658378", Schema: "alice_state"}
 	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/internal/fleet/builder-identity":
+			if noLease.Load() {
+				fmt.Fprint(w, `{"identity":{"state":"claimed","gatewayId":"gw","builderSlug":"alice","ownerUid":"u1","generation":null,"leaseId":null,"bootMode":"normal"}}`)
+				return
+			}
+			generation := 1
+			if staleGeneration.Load() {
+				generation++
+			}
+			fmt.Fprintf(w, `{"identity":{"state":"claimed","gatewayId":"gw","builderSlug":"alice","ownerUid":"u1","generation":%d,"leaseId":"l1","bootMode":"normal"}}`, generation)
 		case "/internal/fleet/user-snapshot":
 			var projects []string
 			if !unarchived.Load() {
 				projects = []string{"harbor"}
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"user": map[string]any{"uid": "u1", "slug": "alice", "gatewayId": "gw", "status": "complete", "persona": nil, "planInputs": map[string]any{}, "contextTemplateKey": "fixture", "archivedProjectIds": projects}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"user": map[string]any{"uid": "u1", "slug": "alice", "gatewayId": "gw", "status": "complete", "persona": nil, "planInputs": map[string]any{}, "contextTemplateKey": "fixture", "archivedProjectIds": projects, "runtimeMutationFenced": fenced.Load()}})
 		case "/internal/fleet/uid-for-slug":
 			fmt.Fprint(w, `{"uid":"u1"}`)
 		case "/internal/fleet/assignment-roster":
+			if extraOwner.Load() {
+				fmt.Fprint(w, `{"assignments":[{"uid":"u1","epoch":0,"state":"serving"},{"uid":"u2","epoch":0,"state":"serving"}]}`)
+				return
+			}
 			epoch := 0
 			if changed.Load() {
 				epoch++
@@ -89,6 +111,9 @@ func runConfiguredSurge(t *testing.T, mismatch bool) {
 			}
 			fmt.Fprintf(w, `{"assignments":[{"uid":"u1","epoch":%d,"state":%q}]}`, epoch, state)
 		case "/internal/fleet/agent-anchors/read":
+			if drift.Load() {
+				changed.Store(true)
+			}
 			var input map[string]any
 			if json.NewDecoder(r.Body).Decode(&input) != nil || input["uid"] != "u1" || input["gatewayId"] != "gw" || input["slug"] != "alice" || input["migrationId"] != nil {
 				w.WriteHeader(409)
@@ -106,7 +131,12 @@ func runConfiguredSurge(t *testing.T, mismatch bool) {
 	write(fixture, "fixture")
 	gateway := func(root, pod string) (*MigrationHTTPState, *atomic.Bool) {
 		when := int64(1700000000000)
-		_, err := identity.WriteUserClaim(root, identity.UserClaimRecord{SchemaVersion: 1, GatewayID: "gw", OwnerUID: "u1", BuilderSlug: "alice", ClaimedAt: when, OverlayAppliedAt: &when})
+		claim := identity.UserClaimRecord{SchemaVersion: 1, GatewayID: "gw", OwnerUID: "u1", BuilderSlug: "alice", ClaimedAt: when, OverlayAppliedAt: &when}
+		if sourceless {
+			lease, gen := "l1", int64(1)
+			claim.LeaseID, claim.Generation = &lease, &gen
+		}
+		_, err := identity.WriteUserClaim(root, claim)
 		check(err)
 		env := map[string]string{"GITEA_URL": "https://fixture.invalid", "OPENCLAW_DIR": root, "GATEWAY_CLASS": "isolated", "GATEWAY_ID": "gw", "OCTOGEE_API_SA_TOKEN_PATH": fixture, "OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH": fixture, "FLEET_BROKER_URL": broker.URL, "OCTOGEE_API_URL": broker.URL, "POD_UID": pod}
 		lookup := func(k string) string { return env[k] }
@@ -125,6 +155,75 @@ func runConfiguredSurge(t *testing.T, mismatch bool) {
 		m := &MigrationHTTPState{GatewayID: cfg.GatewayID, OpenClawDir: root, Runtime: NewRuntimeTracker(), LookupEnv: lookup, PublicKey: pub, RPC: rpc, Log: func(string) {}, finalCandidate: &finalTransferCandidate{schemaVersion: func() (int, error) { return 16, nil }, ops: deliveryOps{plan.Ops}}}
 		m.Lifecycle = NewLifecycleService(cfg.GatewayID, "isolated", root, true, cfg.BuilderSlug, NewProvisionerBroker("gw", "rev", lookup, broker.Client()), rpc, m.Runtime, lookup, m.Log)
 		return m, transferSupervisor(t, m, pod == "src")
+	}
+	if sourceless {
+		to, target := gateway(src, "dst")
+		const bodyState = `{"requestId":"state","gatewayId":"gw"}`
+		r := httptest.NewRequest("POST", "/fleet-state/gw", strings.NewReader(bodyState))
+		r.Header.Set(SignatureHeader, SignFleetHTTPRequest(key, FleetHTTPRequest{Method: r.Method, Path: r.URL.Path, JobID: "state", RawBody: bodyState}, time.Now().UnixMilli()))
+		out := httptest.NewRecorder()
+		NewHTTPHandler(ServerOptions{GatewayID: "gw", PublicKey: pub, Runtime: to.Runtime, Lifecycle: to.Lifecycle, LookupEnv: to.LookupEnv, OpenClawDir: src}).ServeHTTP(out, r)
+		var state map[string]any
+		check(json.Unmarshal(out.Body.Bytes(), &state))
+		builder, process := asMap(state["configuredBuilder"]), asMap(state["openclawProcess"])
+		if out.Code != 200 || state["podUid"] != "dst" || builder["state"] != "claimed" || builder["generation"] != float64(1) || len(builder) != 2 || process["state"] != "held" || process["migrationId"] != nil || state["status"] != "booting" {
+			t.Fatalf("wrong retained home report %s", out.Body)
+		}
+		workspace := filepath.Join(src, "customers/alice")
+		write(filepath.Join(workspace, "IDENTITY.md"), "retained")
+		meta := to.Lifecycle.metadataPath("alice", "")
+		check(os.MkdirAll(filepath.Dir(meta), 0700))
+		git(workspace, "init", "-q", "--separate-git-dir", meta)
+		git(workspace, "remote", "add", "origin", "https://fixture.invalid/alice/workspace.git")
+		write(meta+".octogee-trusted-v3", "octogee-customer-git-v3\ngitea:workspace\n")
+		const op = "surge-gw-dst"
+		release := map[string]any{"migrationId": op, "targetPodUid": "dst"}
+		call(to, "complete-surge-handoff", release, 409)
+		resp := call(to, "hold-surge-openclaw", map[string]any{"migrationId": op, "slug": "alice", "targetPodUid": "dst", "receivingPodUid": "dst", "reserveTarget": true}, 200)
+		if resp["mode"] != "held" || resp["role"] != "target" || resp["phase"] != "held" || resp["completionStarted"] == true {
+			t.Fatal("unexpected hold receipt", resp)
+		}
+		for _, reject := range []*atomic.Bool{&extraOwner, &fenced, &noLease, &staleGeneration, &paused, &unarchived, &drift} {
+			reject.Store(true)
+			call(to, "complete-surge-handoff", release, 409)
+			reject.Store(false)
+			changed.Store(false)
+			if target.Load() {
+				t.Fatal("invalid release started the child")
+			}
+		}
+		call(to, "complete-surge-handoff", map[string]any{"migrationId": "surge-gw-other", "targetPodUid": "dst"}, 409)
+		// Kind archives Harbor immediately before parking. The retained
+		// runtime can still include the project until reconciliation.
+		to.Lifecycle.recordApplied("alice", "prepark")
+		cfg := asMap(to.RPC.(*deliveryRPC).cfg)
+		entries := asMap(asMap(cfg["agents"])["entries"])
+		entries[archive.AgentID] = map[string]any{"workspace": filepath.Join(workspace, "projects", "harbor")}
+		safe := filepath.Join(src, "workspace-"+SafeDefaultAgentID)
+		check(os.MkdirAll(safe, 0700))
+		entries[SafeDefaultAgentID] = map[string]any{"workspace": safe}
+		const unknown = "octogee-alice-proj-unknown-coach"
+		entries[unknown] = map[string]any{"workspace": filepath.Join(workspace, "projects", "unknown")}
+		bad, err := json.Marshal(cfg)
+		check(err)
+		write(filepath.Join(src, "openclaw.json"), string(bad))
+		call(to, "complete-surge-handoff", release, 409)
+		delete(entries, unknown)
+		raw, err := json.Marshal(cfg)
+		check(err)
+		write(filepath.Join(src, "openclaw.json"), string(raw))
+		for range 2 {
+			got := call(to, "complete-surge-handoff", release, 200)
+			if got["targetPodUid"] != "dst" || got["released"] != true || !target.Load() || !HasMountedMarker(to.Lifecycle.CustomersDir, "alice") {
+				t.Fatal("release unconfirmed", got)
+			}
+		}
+		body, err := os.ReadFile(filepath.Join(workspace, "IDENTITY.md"))
+		check(err)
+		if string(body) != "retained" || to.Lifecycle.appliedFP["alice"] != "" {
+			t.Fatal("retained workspace changed or runtime reconciliation not scheduled")
+		}
+		return
 	}
 	from, source := gateway(src, "src")
 	to, target := gateway(dst, "dst")

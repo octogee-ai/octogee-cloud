@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/surgeopenclaw"
 )
@@ -92,8 +93,50 @@ func (m *MigrationHTTPState) undoConfiguredSurge(ctx context.Context, req surgeo
 	return tx.rollback(ctx)
 }
 
+// A pod recreated on its own retained home has no rsync source. Bind
+// the local claim to the live allocation, including its lease and generation.
+func (d *configuredSurge) retainedOwner(ctx context.Context, a transferCustody, owner *identity.UserClaimRecord) error {
+	m, slug, u := d.m, d.scope.slug, a.snapshot
+	if owner.Generation == nil || owner.LeaseID == nil || *owner.Generation <= 0 || *owner.LeaseID == "" || !a.sole {
+		return staleSource
+	}
+	if validateMount(u, a.uid, slug, m.GatewayID) != nil || u.RuntimeMutationFenced == nil || u.RuntimeReset != nil || len(ListMigratingInSlugs(m.Lifecycle.CustomersDir, time.Now().UnixMilli())) != 0 {
+		return staleSource
+	}
+	slot, err := publicationFile(m.OpenClawDir, slug, "publishing")
+	if err != nil {
+		return err
+	}
+	if _, err := os.Lstat(slot); !os.IsNotExist(err) {
+		return errRefuseStage
+	}
+	id, err := m.Lifecycle.Broker.Base.BuilderIdentity(ctx, fleetbroker.BuilderIdentityOptions{NativeBoot: true})
+	if err != nil || id == nil || id.State != "claimed" || id.BootMode != "normal" || id.OwnerUID != a.uid || id.BuilderSlug != slug {
+		return staleSource
+	}
+	if id.Generation == nil || id.LeaseID == nil || *owner.Generation != *id.Generation || *owner.LeaseID != *id.LeaseID {
+		return staleSource
+	}
+	d.generation, d.lease = *id.Generation, *id.LeaseID
+	d.retained = u
+	return nil
+}
+
+func (d *configuredSurge) verifyRelease(ctx context.Context, tx *publication) error {
+	if d.retained == nil {
+		return d.verifyPublished(ctx, tx)
+	}
+	if !d.m.Lifecycle.hasCanonicalWorkspace(ctx, d.scope.slug) {
+		return errRefuseStage
+	}
+	if err := d.verifyConfig(); err != nil {
+		return err
+	}
+	return d.verifyStores(ctx, d.m.OpenClawDir)
+}
+
 func (m *MigrationHTTPState) completeConfiguredSurge(ctx context.Context, migration, pod string) (result error) {
-	scope := transferScope{migration, m.Lifecycle.BuilderSlug, "final"}
+	scope := transferScope{migration, m.Lifecycle.BuilderSlug, "release"}
 	d, err := m.surgeAuthority(ctx, scope, false, false)
 	if err != nil || pod != d.proof.Pod {
 		return errRefuseStage
@@ -108,14 +151,18 @@ func (m *MigrationHTTPState) completeConfiguredSurge(ctx context.Context, migrat
 		m.Runtime.MarkMounted(scope.slug)
 		return nil
 	}
-	if d.claim.assignmentState != "quiescing" {
-		return errRefuseStage
+	var tx *publication
+	if d.retained == nil {
+		if d.claim.assignmentState != "quiescing" {
+			return errRefuseStage
+		}
+		scope.mode = "final"
+		tx, err = m.pendingPublication(ctx, scope, d.claim, d.current)
+		if err != nil {
+			return err
+		}
 	}
-	tx, err := m.pendingPublication(ctx, scope, d.claim, d.current)
-	if err != nil {
-		return err
-	}
-	if err := d.verifyPublished(ctx, tx); err != nil {
+	if err := d.verifyRelease(ctx, tx); err != nil {
 		return err
 	}
 	req := d.request()
@@ -145,6 +192,14 @@ func (m *MigrationHTTPState) completeConfiguredSurge(ctx context.Context, migrat
 		if _, err := m.freshCommand(ctx, req, "claim"); err != nil {
 			return err
 		}
+		if d.retained != nil {
+			if err := m.Lifecycle.ensureWorkspaceRepo(ctx, d.retained); err != nil {
+				return err
+			}
+			if err := WriteMountedMarker(users, scope.slug); err != nil {
+				return err
+			}
+		}
 		if err := d.current(ctx); err != nil {
 			return err
 		}
@@ -156,22 +211,33 @@ func (m *MigrationHTTPState) completeConfiguredSurge(ctx context.Context, migrat
 	if err != nil || cfg.ConfigRevisionHash == "" || cfg.AppliedConfigHash != cfg.ConfigRevisionHash || d.configMatches(asMap(cfg.Config)) != nil {
 		return errUnconfirmed
 	}
-	if err := d.verifyPublished(ctx, tx); err != nil {
+	if err := d.verifyRelease(ctx, tx); err != nil {
 		return err
 	}
-	if err := WriteMountedMarker(users, scope.slug); err != nil {
+	if d.retained != nil {
+		if !HasMountedMarker(users, scope.slug) {
+			return errRefuseStage
+		}
+		// Project changes while parked need a full attach after startup.
+		m.Lifecycle.replaceApplied(scope.slug, "")
+	} else if err := WriteMountedMarker(users, scope.slug); err != nil {
 		return err
 	}
 	if err := d.current(ctx); err != nil {
 		return err
 	}
-	if err := clearMigratingInPin(users, scope.slug); err != nil {
-		return err
+	if tx != nil {
+		if err := clearMigratingInPin(users, scope.slug); err != nil {
+			return err
+		}
 	}
 	state, err := m.freshCommand(ctx, req, "release-target")
 	if err != nil || state.Role != "normal" || state.Mode != "permitted" || state.Phase != "running" {
 		return errUnconfirmed
 	}
 	m.Runtime.MarkMounted(scope.slug)
+	if tx == nil {
+		return nil
+	}
 	return os.RemoveAll(tx.dir)
 }

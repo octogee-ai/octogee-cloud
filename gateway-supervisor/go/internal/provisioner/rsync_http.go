@@ -438,6 +438,8 @@ func (m *MigrationHTTPState) HandlePushRsyncState(w http.ResponseWriter, r *http
 }
 
 type transferCustody struct {
+	snapshot        *BrokerUserSnapshot
+	sole            bool
 	archived        map[string]bool
 	uid, pod, state string
 	epoch           int64
@@ -478,6 +480,7 @@ func (m *MigrationHTTPState) sourceCustody(ctx context.Context, slug string) (tr
 		return result, err
 	}
 	result.pod = m.LookupEnv("POD_UID")
+	result.snapshot, result.sole = snap, len(assignments) == 1
 	for _, a := range assignments {
 		if a.UID != uid {
 			continue
