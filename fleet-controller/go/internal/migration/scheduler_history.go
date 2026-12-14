@@ -132,6 +132,9 @@ func parkedPath(edges []parkedEdge, from, to string, after int64) []parkedEdge {
 // Accept only a unique journal chain or one gap with independent Compute
 // history and an unambiguous readiness receipt for its successor.
 func historicalBoot(r, image retirementRecord, current string, prior *platformstate.OperationRecord, ops []platformstate.OperationRecord, now int64) (*compute.BootReplacementWindow, error) {
+	if prior == nil || prior.CompletedAt == nil {
+		return nil, errRetirement
+	}
 	original, gw := retirementText(r, "instanceId"), retirementText(r, "sourceGatewayId")
 	generation, err := strconv.ParseInt(strings.TrimPrefix(prior.ID, "builder-return-"+gw+"-g"), 10, 53)
 	park := retirementObject(prior.Output, "nativeSourcePark")["parked"]
