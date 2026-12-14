@@ -786,49 +786,6 @@ func handleResumeParkedOperation(deps *ServerDeps) http.HandlerFunc {
 	}
 }
 
-func handleOperationAction(deps *ServerDeps, kind string, testOnly bool) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if testOnly && deps.ReleaseEnvironment != "test" {
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": "available only in TEST"})
-			return
-		}
-		id := r.PathValue("id")
-		body, err := decodeJSONObjectBody(r)
-		if err != nil {
-			writeClientError(w, http.StatusBadRequest, errInvalidRequest, err.Error())
-			return
-		}
-		op, err := deps.Store.Journal.GetOperation(r.Context(), id)
-		if err != nil {
-			writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
-			return
-		}
-		if op == nil {
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": "operation not found", "operationId": id})
-			return
-		}
-		input := MutationInput{
-			Req:             r,
-			What:            kind,
-			Why:             adminFleetRequestReason,
-			Target:          map[string]any{"operationId": id},
-			PreActionStatus: map[string]any{"status": op.Status},
-			Mutation:        map[string]any{"kind": kind, "operationId": id, "body": body},
-		}
-		respondMutationOutcome(w, r, deps.Auditor, input, http.StatusAccepted, nil, func(_ AuditClaim) (map[string]any, MutationClassification, error) {
-			atMs := deps.Now().UnixMilli()
-			patch := map[string]any{"retryRequestedAt": atMs}
-			for k, v := range body {
-				patch[k] = v
-			}
-			if err := deps.Store.Journal.PatchOperation(r.Context(), id, patch, nil); err != nil {
-				return nil, MutationClassification{Outcome: "failed", Error: err.Error()}, err
-			}
-			return map[string]any{"operationId": id, "kind": kind}, MutationClassification{Outcome: "completed"}, nil
-		})
-	}
-}
-
 func handleEnqueueUserAction(deps *ServerDeps, kind string, successStatus int) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
