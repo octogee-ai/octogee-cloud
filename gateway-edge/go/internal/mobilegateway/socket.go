@@ -1,7 +1,7 @@
 package mobilegateway
 
 import (
-	"net"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
 	"net/http"
 	"strings"
 	"sync"
@@ -18,6 +18,7 @@ type SocketOptions struct {
 	RPC       RPC
 	Surface   *openclawcontrol.Surface
 	Now       func() time.Time
+	TrustHops int
 }
 
 type candidates struct {
@@ -80,11 +81,7 @@ func AttachSocket(router *ws.UpgradeRouter, opts SocketOptions) {
 			if !ok || !Enabled(opts.Getenv) {
 				return &ws.AuthorizeError{StatusCode: http.StatusUnauthorized, ErrorCode: "MOBILE_FORBIDDEN"}
 			}
-			address, _, err := net.SplitHostPort(r.RemoteAddr)
-			if err != nil {
-				address = r.RemoteAddr
-			}
-			release, ok := held.acquire(address, id)
+			release, ok := held.acquire(auth.ClientIP(r, opts.TrustHops), id)
 			if !ok {
 				return &ws.AuthorizeError{StatusCode: http.StatusUnauthorized, ErrorCode: "MOBILE_LIMITED"}
 			}

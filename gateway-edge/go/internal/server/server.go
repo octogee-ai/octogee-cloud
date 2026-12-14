@@ -706,6 +706,7 @@ func New(cfg Config) (*Server, error) {
 	})
 	if controlSurface != nil {
 		mobilegateway.AttachSocket(wsRouter, mobilegateway.SocketOptions{
+			TrustHops: trustHops,
 			GatewayID: gatewayID,
 			Getenv:    getenv,
 			Broker:    mobileBroker,
