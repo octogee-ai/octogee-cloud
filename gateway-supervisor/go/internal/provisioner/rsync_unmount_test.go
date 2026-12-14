@@ -84,3 +84,65 @@ func TestRsyncEvictionRequiresDetachAndCurrentOwnership(t *testing.T) {
 		t.Fatal("failed to retire Shared mount")
 	}
 }
+
+func TestUnmountOfPodHoldingNothingForMigrationIsNoOp(t *testing.T) {
+	receipt := func(name string, value any) func(*testing.T, string) {
+		return func(t *testing.T, root string) {
+			file, err := publicationFile(root, "alice", name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := writeReceipt(file, value); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		state  func(*testing.T, string)
+		status int
+	}{
+		{"fresh pod", func(*testing.T, string) {}, 200},
+		{"mounted user", func(t *testing.T, root string) {
+			if err := WriteMountedMarker(filepath.Join(root, "customers"), "alice"); err != nil {
+				t.Fatal(err)
+			}
+		}, 409},
+		{"home without marker", func(t *testing.T, root string) {
+			if err := os.MkdirAll(filepath.Join(root, "customers", "alice"), 0700); err != nil {
+				t.Fatal(err)
+			}
+		}, 409},
+		{"import staged by another pod", receipt("incoming.json", incomingReceipt{Migration: "mig-1", Gateway: "shared-b", Pod: "old-pod", Slug: "alice"}), 409},
+		{"another migration cancelled", receipt("cancelled.json", incomingReceipt{Migration: "mig-0", Gateway: "shared-b", Pod: "new-pod", Slug: "alice"}), 409},
+		{"pre-copy staged", receipt("pre.json", map[string]any{}), 409},
+		{"publication in progress", receipt("publishing", map[string]any{}), 409},
+		{"another migration retired", receipt("retired.json", map[string]any{}), 409},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				t.Error("unexpected broker call", r.URL.Path)
+				w.WriteHeader(http.StatusForbidden)
+			}))
+			defer srv.Close()
+			root := t.TempDir()
+			file := filepath.Join(root, "fixture")
+			if err := os.WriteFile(file, []byte("fixture"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			env := func(key string) string {
+				return map[string]string{"OPENCLAW_STATE_DIR": root, "POD_UID": "new-pod", "OCTOGEE_API_URL": srv.URL, "FLEET_BROKER_URL": srv.URL, "OCTOGEE_API_SA_TOKEN_PATH": file, "OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH": file}[key]
+			}
+			tc.state(t, root)
+			rpc := &eraseRPC{live: map[string]any{}, root: root}
+			runtime := NewRuntimeTracker()
+			l := NewLifecycleService("shared-b", "shared", root, false, "", NewProvisionerBroker("shared-b", "rev", env, srv.Client()), rpc, runtime, env, nil)
+			pub, key := testEd25519Pair(t)
+			m := &MigrationHTTPState{PublicKey: pub, GatewayID: "shared-b", OpenClawDir: root, Lifecycle: l, Runtime: runtime, RPC: rpc, LookupEnv: env, finalCandidate: &finalTransferCandidate{}}
+			got := signedTransferCall(t, key)(m, "unmount", map[string]any{"migrationId": "mig-1", "slug": "alice"}, tc.status)
+			if tc.status == 200 && (got["unmounted"] != false || got["migrationId"] != "mig-1" || got["slug"] != "alice") {
+				t.Fatal(got)
+			}
+		})
+	}
+}
