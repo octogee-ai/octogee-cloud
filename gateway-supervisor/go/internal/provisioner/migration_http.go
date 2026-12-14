@@ -3,21 +3,15 @@ package provisioner
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
-	"math/big"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -27,6 +21,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/giteabroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/prestopflush"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/surgeopenclaw"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/transferarchive"
@@ -35,7 +30,7 @@ import (
 const (
 	UserSystemConfigTransfer   = "configured-builder-system-config"
 	ActivationManifestTransfer = "activation-manifest"
-	DefaultRsyncPort           = 18790
+	DefaultRsyncPort           = 30873
 )
 
 var (
@@ -61,34 +56,17 @@ type MigrationHTTPState struct {
 	WaitGatewayReady func(context.Context) error
 	Log              func(string)
 
-	rsyncSessions    map[string]*rsyncImportSession
-	rsyncAttempts    map[string]rsyncAttempt
-	rsyncPreparing   bool
-	rsyncAborting    bool
-	finishingImports map[string]bool
-	activeRelease    *activeSurgeRelease
+	// Set by the Kind-only runner and signed HTTP fixtures.
+	finalCandidate *finalTransferCandidate
+	transferMu     sync.Mutex
+	receiving      *rsyncImportSession
+	rsyncAttempts  map[transferScope]rsyncAttempt
+	activeRelease  *activeSurgeRelease
 }
 
 type rsyncAttempt struct {
 	Attempt int64
 	ID      string
-}
-
-type rsyncImportSession struct {
-	Key                string
-	TransferAttemptID  string
-	MigrationID        string
-	Slug               string
-	Mode               string
-	ConfigTransferMode string
-	StageDir           string
-	ImportDir          string
-	ConfigPath         string
-	SecretsPath        string
-	TmpDir             string
-	CertPEM            string
-	Cmd                *exec.Cmd
-	Port               int
 }
 
 type activeSurgeRelease struct {
@@ -132,9 +110,7 @@ func NewMigrationHTTPState(
 		ReadImportPermit: permitFn,
 		WaitGatewayReady: waitReadyFn,
 		Log:              logFn,
-		rsyncSessions:    make(map[string]*rsyncImportSession),
-		rsyncAttempts:    make(map[string]rsyncAttempt),
-		finishingImports: make(map[string]bool),
+		rsyncAttempts:    make(map[transferScope]rsyncAttempt),
 	}
 }
 
@@ -143,35 +119,28 @@ func (m *MigrationHTTPState) verifyMigration(w http.ResponseWriter, r *http.Requ
 }
 
 func (m *MigrationHTTPState) migrationImportBusy() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.rsyncPreparing || m.rsyncAborting || len(m.finishingImports) > 0
+	if !m.transferMu.TryLock() {
+		return true
+	}
+	defer m.transferMu.Unlock()
+	return m.receiving != nil
 }
-
 func (m *MigrationHTTPState) hasQuietTargetImportState(slug string) bool {
-	if m.Runtime != nil {
-		for _, mounted := range m.Runtime.MountedUsers() {
-			if mounted == slug {
-				return false
-			}
-		}
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.rsyncPreparing || m.rsyncAborting || len(m.finishingImports) > 0 {
-		return false
-	}
-	for _, sess := range m.rsyncSessions {
-		if sess.Slug == slug {
-			return false
-		}
-	}
-	return true
+	return m.Runtime != nil && !slices.Contains(m.Runtime.MountedUsers(), slug) && !m.migrationImportBusy()
 }
 
 func (m *MigrationHTTPState) HandleQuiesce(w http.ResponseWriter, r *http.Request, pathGW string) {
 	env, ok := m.verifyMigration(w, r, pathGW, nil, 0)
 	if !ok {
+		return
+	}
+	calls, err := m.drainVoice(r.Context(), env.Slug, env.MigrationID)
+	if err != nil {
+		writeJSON(w, 500, map[string]string{"error": "voice hold unavailable"})
+		return
+	}
+	if calls != 0 {
+		writeJSON(w, 200, map[string]any{"migrationId": env.MigrationID, "slug": env.Slug, "drained": false, "runningCount": calls})
 		return
 	}
 	stopMM := true
@@ -197,14 +166,10 @@ func (m *MigrationHTTPState) HandleQuiesce(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "quiesce failed", "message": err.Error()})
 		return
 	}
-	if qRes.Drained && stopMM && m.RPC != nil {
-		if cfgRes, cfgErr := m.RPC.ConfigGet(r.Context()); cfgErr == nil {
-			accounts := asMap(asMap(asMap(asMap(cfgRes.Config)["channels"])["mattermost"])["accounts"])
-			for acctID := range accounts {
-				if acctID == env.Slug+"-coach" || strings.HasPrefix(acctID, env.Slug+"-proj-") {
-					_ = m.RPC.ChannelsStop(r.Context(), "mattermost", acctID)
-				}
-			}
+	if qRes.Drained && stopMM {
+		if err := m.setUserChannels(r.Context(), env.Slug, false, nil); err != nil {
+			writeJSON(w, 500, map[string]string{"error": "channel quiescence not confirmed"})
+			return
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -238,7 +203,27 @@ func (m *MigrationHTTPState) HandleFlush(w http.ResponseWriter, r *http.Request,
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "unexpected expectedSystemConfigCommit"})
 		return
 	}
+	var surge *configuredSurge
+	if reason == "migration-converge" && m.finalCandidate != nil && m.Lifecycle != nil && m.Lifecycle.IsConfiguredUser(env.Slug) {
+		if !m.transferMu.TryLock() {
+			busyImport(w)
+			return
+		}
+		defer m.transferMu.Unlock()
+		var err error
+		surge, err = m.surgeAuthority(r.Context(), transferScope{env.MigrationID, env.Slug, "converge"}, false, true)
+		if err != nil || m.receiving != nil {
+			busyImport(w)
+			return
+		}
+	}
 	res, err := m.FlushLocalState(r.Context(), env.Slug, reason, expectedCommit)
+	if surge != nil && err == nil && res["ok"] == true {
+		if res["systemConfigCommit"] != expectedCommit || surge.acceptCommit(r.Context(), expectedCommit) != nil {
+			busyImport(w)
+			return
+		}
+	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "flush failed", "message": err.Error()})
 		return
@@ -277,7 +262,7 @@ func (m *MigrationHTTPState) HandleVerify(w http.ResponseWriter, r *http.Request
 			"configuredBuilderOverlay": m.Lifecycle != nil && m.Lifecycle.ConfiguredUserOverlayPresent(env.Slug),
 			"mountMarked":              HasMountedMarker(filepath.Join(m.OpenClawDir, "customers"), env.Slug),
 			"workspaceGit":             m.Lifecycle.hasWorkspaceGitDir(env.Slug),
-			"gitRemote":                m.Lifecycle.hasWorkspaceGitDir(env.Slug),
+			"gitRemote":                m.Lifecycle.hasCanonicalWorkspace(r.Context(), env.Slug),
 		}
 		ready := true
 		for _, v := range checks {
@@ -356,26 +341,13 @@ func (m *MigrationHTTPState) HandleExportPaths(w http.ResponseWriter, r *http.Re
 }
 
 func filterExportSourcesForMode(all []map[string]string, slug, mode string) []map[string]string {
-	keyPrefix := filepath.Join("customer-keys", slug)
-	if mode == "keys" {
-		var out []map[string]string
-		for _, s := range all {
-			if s["path"] == keyPrefix {
-				out = append(out, s)
-			}
+	var filtered []map[string]string
+	for _, s := range all {
+		if (mode == "keys") == (s["path"] == filepath.Join("customer-keys", slug)) {
+			filtered = append(filtered, s)
 		}
-		return out
 	}
-	if mode == "pre" {
-		var out []map[string]string
-		for _, s := range all {
-			if strings.HasPrefix(s["path"], filepath.Join("customers", slug)) || strings.HasPrefix(s["path"], filepath.Join("git-metadata", slug)) {
-				out = append(out, s)
-			}
-		}
-		return out
-	}
-	return all
+	return filtered
 }
 
 func (m *MigrationHTTPState) HandleTargetImportHold(w http.ResponseWriter, r *http.Request, pathGW string) {
@@ -420,7 +392,7 @@ func (m *MigrationHTTPState) HandlePrepareImport(w http.ResponseWriter, r *http.
 		return
 	}
 	if m.ReadImportPermit != nil {
-		if permit, err := m.ReadImportPermit(r.Context(), env.Slug); err == nil && permit == "held" {
+		if permit, err := m.ReadImportPermit(r.Context(), env.Slug); err != nil || permit != "permitted" {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "prepare-import failed", "message": "Migration target import is held"})
 			return
 		}
@@ -444,314 +416,27 @@ func (m *MigrationHTTPState) HandleActivateImport(w http.ResponseWriter, r *http
 	if !ok {
 		return
 	}
-	if m.ReadImportPermit != nil {
-		if permit, err := m.ReadImportPermit(r.Context(), env.Slug); err == nil && permit == "held" {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "activate-import failed", "message": "Migration target import is held"})
-			return
-		}
-	}
-	_ = WriteMigratingInPin(filepath.Join(m.OpenClawDir, "customers"), env.Slug, time.Now().UnixMilli())
-	if m.Lifecycle != nil {
-		if uid, err := m.Lifecycle.Broker.Base.UIDForSlug(r.Context(), env.Slug); err == nil && uid != "" {
-			if err := m.Lifecycle.MountOrConvergeUser(r.Context(), uid, env.Slug, ""); err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "activate-import failed", "message": err.Error()})
-				return
-			}
-		}
-	}
-	_ = WriteMountedMarker(filepath.Join(m.OpenClawDir, "customers"), env.Slug)
-	if m.Runtime != nil {
-		m.Runtime.MarkMounted(env.Slug)
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"migrationId": env.MigrationID,
-		"slug":        env.Slug,
-		"imported":    true,
-	})
-}
-
-func (m *MigrationHTTPState) HandlePrepareRsyncImport(w http.ResponseWriter, r *http.Request, pathGW string) {
-	env, ok := m.verifyMigration(w, r, pathGW, nil, 0)
-	if !ok {
+	// An activation request can resume only an existing validated journal.
+	if m.finalCandidate == nil || m.Lifecycle == nil || m.Lifecycle.Isolated {
+		incompleteImport(w)
 		return
 	}
-	rpcPhase, _ := env.Parsed["rpcPhase"].(string)
-	if rpcPhase != "prepare-rsync-import" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid rsync RPC phase"})
+	if !m.transferMu.TryLock() {
+		busyImport(w)
 		return
 	}
-	mode, _ := env.Parsed["mode"].(string)
-	if mode != "keys" && mode != "pre" && mode != "final" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid migration mode"})
+	defer m.transferMu.Unlock()
+	if m.receiving != nil {
+		busyImport(w)
 		return
 	}
-	transferUser, _ := env.Parsed["transferUser"].(string)
-	transferKey, _ := env.Parsed["transferKey"].(string)
-	if !rsyncCredentialRe.MatchString(transferUser) {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid transferUser"})
+	scope := transferScope{env.MigrationID, env.Slug, "final"}
+	d, err := m.openSharedDelivery(r.Context(), scope, m.finalCandidate.ops)
+	if err != nil || d.tx == nil || d.publish(r.Context(), "", d.tx.Expedited) != nil {
+		busyImport(w)
 		return
 	}
-	if !rsyncCredentialRe.MatchString(transferKey) {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid transferKey"})
-		return
-	}
-	transferAttemptID, _ := env.Parsed["transferAttemptId"].(string)
-	if transferAttemptID != "" && !rsyncCredentialRe.MatchString(transferAttemptID) {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid transferAttemptId"})
-		return
-	}
-	cfgMode := ActivationManifestTransfer
-	if rawCfgMode, exists := env.Parsed["configTransferMode"]; exists {
-		s, _ := rawCfgMode.(string)
-		if mode != "final" {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "configTransferMode is valid only for final imports"})
-			return
-		}
-		if s != ActivationManifestTransfer && s != UserSystemConfigTransfer {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid configTransferMode"})
-			return
-		}
-		cfgMode = s
-	}
-
-	if m.migrationImportBusy() {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "migration import preparation is already in progress"})
-		return
-	}
-
-	sessKey := fmt.Sprintf("%s:%s:%s", env.MigrationID, env.Slug, mode)
-	m.mu.Lock()
-	prior, hasPrior := m.rsyncAttempts[sessKey]
-	if attemptSeq, hasSeq := jsonNumberFloat(env.Parsed["transferAttempt"]); hasSeq {
-		if transferAttemptID == "" || attemptSeq < 1 || (hasPrior && int64(attemptSeq) <= prior.Attempt) {
-			m.mu.Unlock()
-			writeJSON(w, http.StatusConflict, map[string]any{"error": "transfer attempt has already been superseded or admitted"})
-			return
-		}
-		m.rsyncAttempts[sessKey] = rsyncAttempt{Attempt: int64(attemptSeq), ID: transferAttemptID}
-	} else if hasPrior && transferAttemptID == "" {
-		m.mu.Unlock()
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "transfer attempt has already been superseded or admitted"})
-		return
-	}
-	m.rsyncPreparing = true
-	m.mu.Unlock()
-	defer func() {
-		m.mu.Lock()
-		m.rsyncPreparing = false
-		m.mu.Unlock()
-	}()
-
-	tmpDir, err := os.MkdirTemp("", "migration-rsync-")
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "prepare-rsync-import failed", "message": err.Error()})
-		return
-	}
-	stageDir := filepath.Join(tmpDir, "stage")
-	if err := os.MkdirAll(stageDir, 0o700); err != nil {
-		_ = os.RemoveAll(tmpDir)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "prepare-rsync-import failed", "message": err.Error()})
-		return
-	}
-	secretsPath := filepath.Join(tmpDir, "rsyncd.secrets")
-	if err := os.WriteFile(secretsPath, []byte(transferUser+":"+transferKey+"\n"), 0o600); err != nil {
-		_ = os.RemoveAll(tmpDir)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "prepare-rsync-import failed", "message": err.Error()})
-		return
-	}
-	configPath := filepath.Join(tmpDir, "rsyncd.conf")
-	certPEM, err := generateSelfSignedMigrationCertPEM()
-	if err != nil {
-		_ = os.RemoveAll(tmpDir)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "prepare-rsync-import failed", "message": err.Error()})
-		return
-	}
-	port := DefaultRsyncPort
-	sess := &rsyncImportSession{
-		Key:                sessKey,
-		TransferAttemptID:  transferAttemptID,
-		MigrationID:        env.MigrationID,
-		Slug:               env.Slug,
-		Mode:               mode,
-		ConfigTransferMode: cfgMode,
-		StageDir:           stageDir,
-		ImportDir:          m.OpenClawDir,
-		ConfigPath:         configPath,
-		SecretsPath:        secretsPath,
-		TmpDir:             tmpDir,
-		CertPEM:            certPEM,
-		Port:               port,
-	}
-	m.mu.Lock()
-	m.rsyncSessions[sessKey] = sess
-	m.mu.Unlock()
-
-	host := "127.0.0.1"
-	if h, _, splitErr := net.SplitHostPort(r.Host); splitErr == nil && h != "" {
-		host = h
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"migrationId":    env.MigrationID,
-		"slug":           env.Slug,
-		"imported":       true,
-		"host":           host,
-		"port":           port,
-		"module":         "state",
-		"certificatePem": certPEM,
-	})
-}
-
-func (m *MigrationHTTPState) HandleFinishRsyncImport(w http.ResponseWriter, r *http.Request, pathGW string) {
-	env, ok := m.verifyMigration(w, r, pathGW, nil, 0)
-	if !ok {
-		return
-	}
-	rpcPhase, _ := env.Parsed["rpcPhase"].(string)
-	if rpcPhase != "finish-rsync-import" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid rsync RPC phase"})
-		return
-	}
-	mode, _ := env.Parsed["mode"].(string)
-	if mode != "keys" && mode != "pre" && mode != "final" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid migration mode"})
-		return
-	}
-	attemptID, _ := env.Parsed["transferAttemptId"].(string)
-	sessKey := fmt.Sprintf("%s:%s:%s", env.MigrationID, env.Slug, mode)
-	m.mu.Lock()
-	sess, exists := m.rsyncSessions[sessKey]
-	if !exists {
-		m.mu.Unlock()
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": "rsync import session not found"})
-		return
-	}
-	if sess.TransferAttemptID != attemptID {
-		m.mu.Unlock()
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "rsync transfer attempt does not own the import session"})
-		return
-	}
-	if len(m.finishingImports) > 0 {
-		m.mu.Unlock()
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "migration import completion is already in progress"})
-		return
-	}
-	m.finishingImports[sessKey] = true
-	m.mu.Unlock()
-	defer func() {
-		m.mu.Lock()
-		delete(m.finishingImports, sessKey)
-		if mode != "pre" {
-			delete(m.rsyncSessions, sessKey)
-		}
-		m.mu.Unlock()
-		if mode != "pre" && sess.TmpDir != "" {
-			_ = os.RemoveAll(sess.TmpDir)
-		}
-	}()
-
-	if mode != "keys" {
-		_ = WriteMigratingInPin(filepath.Join(m.OpenClawDir, "customers"), env.Slug, time.Now().UnixMilli())
-	}
-	if mode == "final" {
-		_ = WriteMountedMarker(filepath.Join(m.OpenClawDir, "customers"), env.Slug)
-		if m.Runtime != nil {
-			m.Runtime.MarkMounted(env.Slug)
-		}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"migrationId": env.MigrationID,
-		"slug":        env.Slug,
-		"imported":    true,
-	})
-}
-
-func (m *MigrationHTTPState) HandleAbortRsyncImport(w http.ResponseWriter, r *http.Request, pathGW string) {
-	env, ok := m.verifyMigration(w, r, pathGW, nil, 0)
-	if !ok {
-		return
-	}
-	rpcPhase, _ := env.Parsed["rpcPhase"].(string)
-	if rpcPhase != "abort-rsync-import" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid rsync RPC phase"})
-		return
-	}
-	mode, _ := env.Parsed["mode"].(string)
-	if mode != "keys" && mode != "pre" && mode != "final" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid migration mode"})
-		return
-	}
-	if m.migrationImportBusy() {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "migration import is still in progress"})
-		return
-	}
-	attemptID, _ := env.Parsed["transferAttemptId"].(string)
-	sessKey := fmt.Sprintf("%s:%s:%s", env.MigrationID, env.Slug, mode)
-	m.mu.Lock()
-	att, hasAtt := m.rsyncAttempts[sessKey]
-	sess := m.rsyncSessions[sessKey]
-	ownerID := ""
-	if hasAtt {
-		ownerID = att.ID
-	} else if sess != nil {
-		ownerID = sess.TransferAttemptID
-	}
-	if ownerID != "" && ownerID != attemptID {
-		m.mu.Unlock()
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "rsync transfer attempt does not own the import session"})
-		return
-	}
-	delete(m.rsyncSessions, sessKey)
-	m.mu.Unlock()
-	if sess != nil && sess.TmpDir != "" {
-		_ = os.RemoveAll(sess.TmpDir)
-	}
-	_ = clearMigratingInPin(filepath.Join(m.OpenClawDir, "customers"), env.Slug)
-	ClearMountedMarker(filepath.Join(m.OpenClawDir, "customers"), env.Slug)
-	if m.Runtime != nil {
-		m.Runtime.UnmarkMounted(env.Slug)
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"migrationId": env.MigrationID,
-		"slug":        env.Slug,
-		"imported":    false,
-	})
-}
-
-func (m *MigrationHTTPState) HandlePushRsyncState(w http.ResponseWriter, r *http.Request, pathGW string) {
-	env, ok := m.verifyMigration(w, r, pathGW, nil, 0)
-	if !ok {
-		return
-	}
-	rpcPhase, _ := env.Parsed["rpcPhase"].(string)
-	if rpcPhase != "push-rsync-state" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid rsync RPC phase"})
-		return
-	}
-	mode, _ := env.Parsed["mode"].(string)
-	if mode != "keys" && mode != "pre" && mode != "final" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid migration mode"})
-		return
-	}
-	certPEM, _ := env.Parsed["targetCertificatePem"].(string)
-	if !certPemBlockRe.MatchString(certPEM) {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid targetCertificatePem"})
-		return
-	}
-	allSources, err := ListExportPaths(m.OpenClawDir, env.Slug)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "push-rsync-state failed", "message": err.Error()})
-		return
-	}
-	sources := filterExportSourcesForMode(allSources, env.Slug, mode)
-	if len(sources) == 0 {
-		if mode == "keys" {
-			writeJSON(w, http.StatusOK, map[string]any{"migrationId": env.MigrationID, "slug": env.Slug, "imported": true})
-			return
-		}
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": "no export paths", "message": fmt.Sprintf("nothing to push for slug=%s", env.Slug)})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"migrationId": env.MigrationID, "slug": env.Slug, "imported": true})
+	transferRequest{transferScope: scope}.reply(w, true)
 }
 
 func (m *MigrationHTTPState) HandleUnmount(w http.ResponseWriter, r *http.Request, pathGW string) {
@@ -759,20 +444,33 @@ func (m *MigrationHTTPState) HandleUnmount(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
-	if m.Lifecycle != nil && m.Lifecycle.Isolated && m.migrationImportBusy() {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "migration import is still in progress"})
+	// Account erasure and target cleanup have different admission and
+	// receipt requirements. Neither may fall through to source retirement.
+	if !m.transferMu.TryLock() {
+		busyImport(w)
 		return
 	}
-	wasMounted := dirExists(filepath.Join(m.OpenClawDir, "customers", env.Slug)) ||
-		UserDefaultAgentWiredInOpenClawConfig(filepath.Join(m.OpenClawDir, "openclaw.json"), env.Slug)
-	if m.Lifecycle != nil {
-		if !m.Lifecycle.IsConfiguredUser(env.Slug) {
-			m.Lifecycle.evictSlug(r.Context(), env.Slug)
-		} else {
-			ClearMountedMarker(m.Lifecycle.CustomersDir, env.Slug)
-			_ = clearMigratingInPin(m.Lifecycle.CustomersDir, env.Slug)
-			m.Runtime.UnmarkMounted(env.Slug)
-		}
+	defer m.transferMu.Unlock()
+	if m.receiving != nil {
+		busyImport(w)
+		return
+	}
+	if _, erasing := env.Parsed["agentStoreErasure"]; erasing {
+		m.handleErasure(w, r, env)
+		return
+	}
+	if m.finalCandidate == nil {
+		busyImport(w)
+		return
+	}
+	cancelled, err := m.rollbackIncoming(r.Context(), env.Slug, env.MigrationID)
+	var wasMounted bool
+	if err == nil && !cancelled {
+		wasMounted, err = m.unmountSource(r.Context(), env.Slug, env.MigrationID)
+	}
+	if err != nil {
+		busyImport(w)
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"migrationId": env.MigrationID,
@@ -823,26 +521,49 @@ func (m *MigrationHTTPState) HandleResume(w http.ResponseWriter, r *http.Request
 		return
 	}
 	role, _ := env.Parsed["role"].(string)
-	if m.Lifecycle != nil && m.Lifecycle.Gitea != nil {
+	if !slices.Contains([]string{"", "source", "target"}, role) {
+		writeJSON(w, 400, map[string]string{"error": "invalid role"})
+		return
+	}
+	if !m.transferMu.TryLock() {
+		busyImport(w)
+		return
+	}
+	defer m.transferMu.Unlock()
+	if m.receiving != nil || m.Lifecycle == nil || m.RPC == nil {
+		busyImport(w)
+		return
+	}
+	if m.Lifecycle.Gitea != nil {
 		if _, err := m.Lifecycle.Gitea.EnsureHTTPToken(r.Context(), env.Slug, giteabroker.EnsureTokenOptions{ForceRefresh: true}); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "resume failed", "message": err.Error()})
+			writeJSON(w, 500, map[string]string{"error": "source control unavailable"})
 			return
 		}
 	}
-	if m.RPC != nil {
-		if cfgRes, err := m.RPC.ConfigGet(r.Context()); err == nil {
-			accounts := asMap(asMap(asMap(asMap(cfgRes.Config)["channels"])["mattermost"])["accounts"])
-			for acctID := range accounts {
-				if acctID == env.Slug+"-coach" || strings.HasPrefix(acctID, env.Slug+"-proj-") {
-					_, _ = m.RPC.ChannelsStart(r.Context(), "mattermost", acctID)
-				}
+	if role == "target" {
+		uid, err := m.resumeAssigned(r.Context(), env.Slug, env.MigrationID, 0)
+		if err != nil {
+			busyImport(w)
+			return
+		}
+		if err = m.Lifecycle.Broker.ReportProvisioned(r.Context(), uid, false); err != nil {
+			writeJSON(w, 500, map[string]string{"error": "target readiness report failed"})
+			return
+		}
+	} else {
+		if _, err := sourcetransferstage.SourceReceipt(m.OpenClawDir, env.Slug); !errors.Is(err, os.ErrNotExist) {
+			if err != nil || m.finalCandidate == nil || m.resumeDetached(r.Context(), transferScope{env.MigrationID, env.Slug, "final"}, m.finalCandidate.ops) != nil {
+				busyImport(w)
+				return
 			}
+		} else if err := m.setUserChannels(r.Context(), env.Slug, true, nil); err != nil {
+			writeJSON(w, 500, map[string]string{"error": "channel resume failed"})
+			return
 		}
 	}
-	if role == "target" && m.Lifecycle != nil {
-		if uid, err := m.Lifecycle.Broker.Base.UIDForSlug(r.Context(), env.Slug); err == nil && uid != "" {
-			_ = m.Lifecycle.Broker.ReportProvisioned(r.Context(), uid, false)
-		}
+	if _, err := m.voiceTransition(r.Context(), env.Slug, env.MigrationID, "resume"); err != nil {
+		writeJSON(w, 500, map[string]string{"error": "voice resume failed"})
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"migrationId": env.MigrationID, "slug": env.Slug, "resumed": true})
 }
@@ -911,7 +632,11 @@ func (m *MigrationHTTPState) HandleSurgeProcessControl(op string, w http.Respons
 	slug, _ := parsed["slug"].(string)
 	targetPodUID, _ := parsed["targetPodUid"].(string)
 	recvPodUID, _ := parsed["receivingPodUid"].(string)
-	if migID == "" || !identity.IsValidUsername(slug) || targetPodUID == "" || recvPodUID == "" {
+	inspect, inspectOK := parsed["inspectTarget"].(bool)
+	reserve, reserveOK := parsed["reserveTarget"].(bool)
+	_, hasInspect := parsed["inspectTarget"]
+	_, hasReserve := parsed["reserveTarget"]
+	if inspect && reserve || hasInspect && !inspectOK || hasReserve && !reserveOK || migID == "" || len(migID) > 512 || !identity.IsValidUsername(slug) || targetPodUID == "" || len(targetPodUID) > 512 || recvPodUID == "" || len(recvPodUID) > 512 {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing or invalid migrationId/slug/targetPodUid/receivingPodUid"})
 		return
 	}
@@ -933,37 +658,14 @@ func (m *MigrationHTTPState) HandleSurgeProcessControl(op string, w http.Respons
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "OpenClaw process request receiving pod UID does not match this allocation"})
 		return
 	}
-	if m.ProcessGate == nil {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "configured user OpenClaw process control is unavailable"})
+	if m.ProcessGate == nil || m.Lifecycle == nil || !m.Lifecycle.IsConfiguredUser(slug) || !m.Lifecycle.ConfiguredUserOverlayPresent(slug) && !m.heldFresh(slug) {
+		writeJSON(w, 409, map[string]string{"error": "configured user OpenClaw process control is unavailable"})
 		return
 	}
-	gateReq := surgeopenclaw.MigrationRequest{
-		MigrationID:  migID,
-		Slug:         slug,
-		TargetPodUID: targetPodUID,
-	}
-	var state surgeopenclaw.GateState
-	switch op {
-	case "hold":
-		if targetPodUID == ownPodUID && m.heldFresh(slug) {
-			m.freshMu.Lock()
-			defer m.freshMu.Unlock()
-			state, err = m.freshCommand(r.Context(), gateReq, "hold")
-			if err == nil && (state.Role != "target" || state.Mode != "held" || state.Phase != "held") {
-				err = errFresh
-			}
-		} else {
-			state, err = m.ProcessGate.Hold(ownPodUID, gateReq)
-		}
-	case "resume":
-		state, err = m.ProcessGate.ResumeSource(ownPodUID, gateReq)
-	case "unreserve":
-		state, err = m.ProcessGate.UnreserveTarget(ownPodUID, gateReq)
-	default:
-		err = fmt.Errorf("unsupported process gate operation %s", op)
-	}
+	req := surgeopenclaw.MigrationRequest{MigrationID: migID, Slug: slug, TargetPodUID: targetPodUID}
+	state, err := m.surgeControl(r.Context(), req, op, inspect, reserve)
 	if err != nil {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": fmt.Sprintf("OpenClaw process %s failed", op), "message": err.Error()})
+		writeJSON(w, 409, map[string]string{"error": fmt.Sprintf("OpenClaw process %s failed", op)})
 		return
 	}
 	resp := map[string]any{
@@ -1017,7 +719,19 @@ func (m *MigrationHTTPState) HandleCompleteSurgeHandoff(w http.ResponseWriter, r
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "surge readiness release failed", "message": "target pod UID mismatch"})
 		return
 	}
-	if err := m.ReadinessGate.Release(parsed.TargetPodUID); err != nil {
+	if m.finalCandidate != nil && m.Lifecycle != nil && m.Lifecycle.Isolated {
+		if !m.transferMu.TryLock() {
+			busyImport(w)
+			return
+		}
+		defer m.transferMu.Unlock()
+		m.freshMu.Lock()
+		defer m.freshMu.Unlock()
+		if m.receiving != nil || m.completeConfiguredSurge(r.Context(), parsed.MigrationID, parsed.TargetPodUID) != nil {
+			busyImport(w)
+			return
+		}
+	} else if err := m.ReadinessGate.Release(parsed.TargetPodUID); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "surge readiness release failed", "message": err.Error()})
 		return
 	}
@@ -1092,7 +806,7 @@ func (m *MigrationHTTPState) HandleArchiveImport(w http.ResponseWriter, r *http.
 		return
 	}
 	if m.ReadImportPermit != nil {
-		if permit, err := m.ReadImportPermit(r.Context(), slug); err == nil && permit == "held" {
+		if permit, err := m.ReadImportPermit(r.Context(), slug); err != nil || permit != "permitted" {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "Migration target import is held"})
 			return
 		}
@@ -1335,32 +1049,77 @@ func collectChangedPaths(before, after any, prefix string) []string {
 	return out
 }
 
-func generateSelfSignedMigrationCertPEM() (string, error) {
-	priv, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		return "", err
-	}
-	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 64))
-	if err != nil {
-		return "", err
-	}
-	tmpl := x509.Certificate{
-		SerialNumber: serial,
-		Subject:      pkix.Name{CommonName: "octogee-migration"},
-		NotBefore:    time.Now().Add(-1 * time.Minute),
-		NotAfter:     time.Now().Add(24 * time.Hour),
-		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:     []string{"octogee-migration"},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &priv.PublicKey, priv)
-	if err != nil {
-		return "", err
-	}
-	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})), nil
-}
-
 func dirExists(p string) bool {
 	info, err := os.Stat(p)
 	return err == nil && info.IsDir()
+}
+
+func (m *MigrationHTTPState) surgeControl(ctx context.Context, req surgeopenclaw.MigrationRequest, op string, inspect, reserve bool) (surgeopenclaw.GateState, error) {
+	var empty surgeopenclaw.GateState
+	own := m.LookupEnv("POD_UID")
+	target := own == req.TargetPodUID
+	if (inspect || reserve) && (!target || op != "hold") || op == "resume" && target || op == "unreserve" && !target || !slices.Contains([]string{"hold", "resume", "unreserve"}, op) {
+		return empty, errFresh
+	}
+	if !m.transferMu.TryLock() {
+		return empty, errRefuseStage
+	}
+	defer m.transferMu.Unlock()
+	m.freshMu.Lock()
+	defer m.freshMu.Unlock()
+	if m.receiving != nil && !inspect {
+		return empty, errRefuseStage
+	}
+	if m.finalCandidate != nil && op == "unreserve" {
+		if err := m.undoConfiguredSurge(ctx, req); err != nil {
+			return empty, err
+		}
+	}
+	action := op
+	if inspect {
+		action = "status"
+	} else if reserve {
+		action = "hydrate"
+	}
+	s, err := m.processCommand(ctx, req, action)
+	if err != nil {
+		return empty, err
+	}
+	if op == "resume" {
+		if s.Role != "normal" || s.Mode != "permitted" || s.Phase != "running" {
+			return empty, errFresh
+		}
+		return s, nil
+	}
+	if op == "unreserve" {
+		if s.Role != "normal" || s.Mode != "held" || s.Phase != "held" {
+			return empty, errFresh
+		}
+		return s, nil
+	}
+	if !inspect && m.Runtime != nil {
+		wait, cancel := context.WithTimeout(ctx, 90*time.Second)
+		defer cancel()
+		for m.Runtime.ActiveProvisioning() != 0 {
+			select {
+			case <-wait.Done():
+				return empty, wait.Err()
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+	}
+	if target && s.Phase == "cancelling" && !reserve && !inspect {
+		s, err = m.processCommand(ctx, req, "finalize-cancellation")
+		if err != nil {
+			return empty, err
+		}
+	}
+	if s.Mode != "held" || s.Phase != "held" || target && (s.Role != "target" || !matchesFresh(s, req)) || !target && !heldSourceFor(s, req) {
+		return empty, errFresh
+	}
+	return s, nil
+}
+
+func heldSourceFor(s surgeopenclaw.GateState, r surgeopenclaw.MigrationRequest) bool {
+	return s.Role == "source" && s.Mode == "held" && s.Phase == "held" && s.Slug == r.Slug && s.TargetPodUID == r.TargetPodUID && s.MigrationID == r.MigrationID && s.PodUID != r.TargetPodUID
 }

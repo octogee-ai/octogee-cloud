@@ -134,6 +134,9 @@ func NewHTTPHandler(opts ServerOptions) http.Handler {
 		if opts.Lifecycle != nil {
 			if ps, err := IsolatedPrelaunchState(opts.Lifecycle, nil); err == nil {
 				prelaunch = ps
+			} else {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "process state is unavailable"})
+				return
 			}
 		}
 		rtStatus := "booting"
@@ -180,9 +183,25 @@ func NewHTTPHandler(opts ServerOptions) http.Handler {
 			handoffReleased = rel
 		}
 		prelaunch := "none"
-		if opts.Lifecycle != nil {
-			if ps, err := IsolatedPrelaunchState(opts.Lifecycle, nil); err == nil {
-				prelaunch = ps
+		var terminal map[string]any
+		if l := opts.Lifecycle; l != nil && l.Isolated && l.ProcessGate != nil {
+			gate, err := l.ProcessGate.Read()
+			if err != nil || gate != nil && gate.PodUID != lookup("POD_UID") {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"ready": false, "error": "process gate is unavailable"})
+				return
+			}
+			prelaunch, err = IsolatedPrelaunchState(l, gate)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"ready": false, "error": "process state is unavailable"})
+				return
+			}
+			if gate != nil && gate.TerminalTarget != nil {
+				t := gate.TerminalTarget
+				terminal = map[string]any{"migrationId": t.MigrationID, "slug": t.Slug, "targetPodUid": t.TargetPodUID,
+					"processHeld": gate.Role == "normal" && gate.Mode == "held" && gate.Phase == "held"}
+				if t.CompletionStarted != nil {
+					terminal["completionStarted"] = *t.CompletionStarted
+				}
 			}
 		}
 		rtStatus := "booting"
@@ -193,6 +212,9 @@ func NewHTTPHandler(opts ServerOptions) http.Handler {
 		res := computeReadiness(r.Context(), handoffReleased, processSettled)
 		res["runtimeStatus"] = rtStatus
 		res["handoffReleased"] = handoffReleased
+		if terminal != nil {
+			res["terminalTarget"] = terminal
+		}
 		res["prelaunchState"] = prelaunch
 		st := http.StatusServiceUnavailable
 		if ready, _ := res["ready"].(bool); ready {
@@ -208,6 +230,9 @@ func NewHTTPHandler(opts ServerOptions) http.Handler {
 		if opts.Lifecycle != nil {
 			if ps, err := IsolatedPrelaunchState(opts.Lifecycle, nil); err == nil {
 				prelaunch = ps
+			} else {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "process state is unavailable"})
+				return
 			}
 			slug = opts.Lifecycle.BuilderSlug
 			if slug != "" {

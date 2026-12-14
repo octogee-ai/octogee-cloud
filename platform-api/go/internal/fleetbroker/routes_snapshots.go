@@ -1,15 +1,8 @@
 package fleetbroker
 
 import (
-	"crypto/md5"
-	"encoding/base64"
-
 	"errors"
-	"fmt"
-	"io"
 	"net/http"
-
-	"strings"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
@@ -71,9 +64,13 @@ func registerSnapshotAndBlobRoutes(mux *http.ServeMux, deps FleetDeps) {
 	mux.HandleFunc("POST /blob/materialization/read-url", func(w http.ResponseWriter, r *http.Request) {
 		handleBlobSignedURL(w, r, deps, "read", "materialization")
 	})
-	mux.HandleFunc("POST /blob/workspace/upload", func(w http.ResponseWriter, r *http.Request) {
-		handleWorkspaceBlobUpload(w, r, deps)
-	})
+	upload := deps.WorkspaceBlobUpload
+	if upload == nil {
+		upload = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			server.WriteError(w, http.StatusServiceUnavailable, "blob_store_unavailable")
+		})
+	}
+	mux.Handle("POST /blob/workspace/upload", middleware.NewRateLimiter(1800, time.Minute, nil, deps.Logger).Middleware("gateway", upload))
 }
 
 func handleNpmRegistryCredentials(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
@@ -152,48 +149,4 @@ func handleNpmCacheAuthorize(w http.ResponseWriter, r *http.Request, deps FleetD
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	server.WriteJSON(w, http.StatusOK, auth)
-}
-
-func handleWorkspaceBlobUpload(w http.ResponseWriter, r *http.Request, deps FleetDeps) {
-	bound, ok := middleware.BoundTenantFromContext(r.Context())
-	if !ok || bound.Kind != "gateway" {
-		server.WriteError(w, http.StatusForbidden, "forbidden")
-		return
-	}
-	slug := strings.TrimSpace(r.URL.Query().Get("slug"))
-	relPath := strings.TrimSpace(r.URL.Query().Get("path"))
-	contentType := strings.TrimSpace(r.Header.Get("Content-Type"))
-	if contentType == "" {
-		contentType = "application/octet-stream"
-	}
-	if !isValidSlug(slug) || relPath == "" || strings.Contains(relPath, "..") || strings.HasPrefix(relPath, "/") {
-		server.WriteError(w, http.StatusBadRequest, "invalid_upload_target")
-		return
-	}
-	user, err := deps.Store.FindUserBySlug(r.Context(), slug)
-	if err != nil || user == nil || user.Gateway == nil || user.Gateway.GatewayID != bound.GatewayID {
-		server.WriteError(w, http.StatusForbidden, "forbidden")
-		return
-	}
-	if deps.Blobs == nil {
-		server.WriteError(w, http.StatusServiceUnavailable, "blob_store_unavailable")
-		return
-	}
-	raw, err := io.ReadAll(r.Body)
-	if err != nil || len(raw) == 0 {
-		server.WriteError(w, http.StatusBadRequest, "invalid_upload_body")
-		return
-	}
-	gcsPath := fmt.Sprintf("customers/%s/workspace/%s", slug, relPath)
-	if err := deps.Blobs.Save(r.Context(), gcsPath, raw, contentType, ""); err != nil {
-		server.WriteError(w, http.StatusServiceUnavailable, "blob_upload_failed")
-		return
-	}
-	sum := md5.Sum(raw)
-	server.WriteJSON(w, http.StatusCreated, map[string]any{
-		"gcsPath":     gcsPath,
-		"size":        len(raw),
-		"contentType": contentType,
-		"md5Hash":     base64.StdEncoding.EncodeToString(sum[:]),
-	})
 }

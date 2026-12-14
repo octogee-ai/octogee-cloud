@@ -254,6 +254,11 @@ func (c *Client) EnsureOwner(ctx context.Context, slug string) error {
 	return err
 }
 
+func (c *Client) EnsureProjectCoachRepo(ctx context.Context, slug string) error {
+	_, err := c.postJSON(ctx, "/internal/gitea/ensure-project-coach-repo", map[string]string{"slug": slug}, fleetbroker.DefaultFetchTimeout)
+	return err
+}
+
 func (c *Client) EnsureSystemConfigRepo(ctx context.Context, slug string) error {
 	_, err := c.postJSON(ctx, "/internal/gitea/ensure-system-config-repo", map[string]string{"slug": slug}, fleetbroker.DefaultFetchTimeout)
 	return err

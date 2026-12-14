@@ -524,22 +524,24 @@ async function recordSharedAgentAnchors(
   });
 }
 
-async function readScopedAgentAnchorRecords(
+async function readScopedAgentAnchors(
   store: PlatformStateStore, scope: AgentAnchorScope, now: () => number,
-): Promise<readonly AgentStoreRecord[] | null> {
-  if ("ownerAssignmentEpoch" in scope) {
-    return store.transaction({ label: "fleet-broker.read-agent-anchors", readOnly: true }, async tx => {
-      if (!await assignedIsolatedAgentAnchorScopeIsCurrent(tx, scope, now())) return null;
-      return tx.users.agentStores.list(scope.uid);
-    });
+): Promise<FleetBrokerAgentAnchors | null> {
+  const migrating = "assignmentEpoch" in scope ? sharedAnchorMigrationBound(scope) : scope.sourceMigration;
+  if (!migrating && !("ownerAssignmentEpoch" in scope)) {
+    return buildAgentAnchorReadResponse(scope, await store.users.agentStores.list(scope.uid));
   }
-  if ("assignmentEpoch" in scope && sharedAnchorMigrationBound(scope)) {
-    return store.transaction({ label: "fleet-broker.read-agent-anchors", readOnly: true }, async tx => {
-      const current = await recheckSharedAnchorMigration(tx, scope);
-      return current?.uid === scope.uid ? tx.users.agentStores.list(scope.uid) : null;
-    });
-  }
-  return store.users.agentStores.list(scope.uid);
+  return store.transaction({ label: "fleet-broker.read-agent-anchors", readOnly: true }, async tx => {
+    if ("ownerAssignmentEpoch" in scope && !await assignedIsolatedAgentAnchorScopeIsCurrent(tx, scope, now())) return null;
+    if ("assignmentEpoch" in scope && (await recheckSharedAnchorMigration(tx, scope))?.uid !== scope.uid) return null;
+    const result = buildAgentAnchorReadResponse(scope, await tx.users.agentStores.list(scope.uid));
+    if (migrating && result.anchors.some(anchor => parseAgentId(anchor.agentId).kind === "project")) {
+      const archived = archivedProjectAgentIds(scope, await tx.workspaces.projects.list(scope.slug));
+      const ids = result.anchors.map(anchor => anchor.agentId).filter(id => archived.has(id));
+      if (ids.length) result.archivedAgentIds = ids;
+    }
+    return result;
+  });
 }
 
 function buildAgentAnchorReadResponse(
@@ -613,10 +615,10 @@ export function installAgentAnchorRoutes(router: Router, deps: ResolvedFleetBrok
     const scope = await requireAgentAnchorScope(store, req, res, deps.now());
     if (!scope) return;
     await runBrokered(res, async () => {
-      const records = await readScopedAgentAnchorRecords(store, scope, deps.now);
-      if (!records) { res.status(403).json(FORBIDDEN); return; }
       try {
-        res.json(buildAgentAnchorReadResponse(scope, records));
+        const result = await readScopedAgentAnchors(store, scope, deps.now);
+        if (!result) { res.status(403).json(FORBIDDEN); return; }
+        res.json(result);
       } catch (error) {
         if (!(error instanceof AgentAnchorConflictError)) throw error;
         res.status(409).json({ error: "agent_anchor_conflict", agentId: error.agentId });

@@ -704,3 +704,25 @@ are reported in the run summary and do not fail publication. Scanner errors,
 missing digests, or missing reports fail the scan job. The weekly scan reuses
 the latest published Build main manifest from a push to `main` and uses current
 vulnerability data.
+
+## Manual native provisioner check
+
+After Build main succeeds at the tip of `main`, open the **Native provisioner check**
+workflow and select **Run workflow** on `main`. This check uses the existing
+agent-round-trip environment and its model calls. Release checks remain on
+`kind-smoke.yml`.
+
+The two amd64 jobs compile the opt-in supervisor target from the same revision
+and replace that executable in the disposable registry's shared and Builder
+images. The installer records their new digests locally. The isolated job
+exercises the full project lifecycle with a teammate. The upgrade job first
+verifies users retained on the previous gateway images, then creates
+`shared-native` and moves a separate user through new gateways on the upgraded
+platform. Existing gateways keep their original image pins.
+
+At every native user mount, the smoke locates the running provisioner in the
+gateway container and compares its executable hash with the compiled binary.
+Both jobs require receipts for shared and isolated gateways and a new pod UID
+for the same isolated gateway after park and resume. The job summary records
+the pod UIDs and digests. A passing check leaves the published images and
+the deployed provisioner selection unchanged.

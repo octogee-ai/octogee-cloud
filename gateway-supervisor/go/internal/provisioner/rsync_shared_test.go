@@ -1,0 +1,710 @@
+package provisioner
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/mmsecrets"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/surgeopenclaw"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfiglease"
+)
+
+type stagedDetach struct {
+	GatewayRPCClient
+	detached int
+}
+
+func (d *stagedDetach) AgentsDetach(_ context.Context, id string) error {
+	if id != "octogee-alice-coach" {
+		return errRefuseStage
+	}
+	d.detached++
+	return nil
+}
+
+func TestNativeRsyncSharedStaging(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux rsync 3")
+	}
+	if _, err := os.Stat(rsyncBin); err != nil {
+		t.Skip("requires rsync")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+	defer cancel()
+	plan, src, _ := anchorTransferFixture(t)
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	archived := fleetbroker.AgentAnchor{AgentID: "octogee-alice-proj-harbor-coach", StoreID: "a0556906-dcae-4809-9f22-9ee01d658379", Schema: "alice_harbor"}
+	active := fleetbroker.AgentAnchor{AgentID: "octogee-alice-proj-tide-coach", StoreID: "a0556906-dcae-4809-9f22-9ee01d658380", Schema: "alice_tide"}
+	carried := []fleetbroker.AgentAnchor{plan.Anchors[0], archived, active}
+	var isolated, cutOver, reassigned, preparing atomic.Bool
+	var reports, preparedReads atomic.Int32
+	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/internal/openclaw/voice/v1/migration":
+			fmt.Fprint(w, `{"activeCalls":0}`)
+		case "/internal/fleet/user-snapshot":
+			fmt.Fprint(w, `{"user":{"uid":"u1","slug":"alice","gatewayId":"src","status":"complete","persona":null,"planInputs":{},"contextTemplateKey":"fixture","customerMmUserId":"abcdefghijklmnopqrstuvwxyz"}}`)
+		case "/internal/fleet/uid-for-slug":
+			var req map[string]string
+			if json.NewDecoder(r.Body).Decode(&req) != nil {
+				w.WriteHeader(400)
+				return
+			}
+			if req["gatewayId"] == "discard" && !reassigned.Load() {
+				w.WriteHeader(404)
+				return
+			}
+			fmt.Fprint(w, `{"uid":"u1"}`)
+		case "/internal/fleet/assignment-roster":
+			var req map[string]string
+			if json.NewDecoder(r.Body).Decode(&req) != nil {
+				w.WriteHeader(400)
+				return
+			}
+			if req["gatewayId"] == "builder" && !reassigned.Load() || cutOver.Load() {
+				fmt.Fprint(w, `{"assignments":[]}`)
+				return
+			}
+			if preparing.Load() {
+				fmt.Fprint(w, `{"assignments":[{"uid":"u1","epoch":1,"state":"serving"}]}`)
+				return
+			}
+			fmt.Fprint(w, `{"assignments":[{"uid":"u1","epoch":1,"state":"quiescing"}]}`)
+		case "/internal/fleet/agent-anchors/report":
+			want, ids := plan.Anchors, []string{"octogee-alice-coach"}
+			if isolated.Load() {
+				want = []fleetbroker.AgentAnchor{plan.Anchors[0], active}
+				ids = append(ids, active.AgentID)
+			}
+			var input fleetbroker.ReportAgentAnchorsInput
+			if json.NewDecoder(r.Body).Decode(&input) != nil || input.Migration == nil || input.Migration.MigrationID != "mig-test" || input.AssignmentState != "quiescing" || input.AssignmentEpoch == nil || *input.AssignmentEpoch != 1 || input.UID != "u1" || input.Slug != "alice" || !reflect.DeepEqual(input.Anchors, want) || !reflect.DeepEqual(input.ConfiguredAgentIDs, ids) {
+				t.Error("incorrect anchor report")
+				http.Error(w, "bad report", 400)
+				return
+			}
+			if reports.Add(1) == 1 {
+				http.Error(w, "refused", 409)
+				return
+			}
+			w.WriteHeader(204)
+		case "/internal/fleet/agent-anchors/read":
+			var b map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
+				t.Error(err)
+				http.Error(w, "bad", 400)
+				return
+			}
+			if (b["migrationId"] != "mig-test" && !(b["gatewayId"] == "src" && b["migrationId"] == nil && b["uid"] == "u1")) || b["slug"] != "alice" {
+				http.Error(w, "bad", 400)
+				return
+			}
+			if isolated.Load() {
+				if b["gatewayId"] == "src" {
+					if preparing.Load() {
+						if b["uid"] != "u1" || b["migrationId"] != "mig-test" {
+							w.WriteHeader(403)
+							return
+						}
+						preparedReads.Add(1)
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"anchors": carried, "archivedAgentIds": []string{archived.AgentID}})
+				} else {
+					_ = json.NewEncoder(w).Encode(map[string]any{"anchors": carried, "archivedAgentIds": []string{archived.AgentID}, "assignment": map[string]any{"uid": "u1", "state": "quiescing", "epoch": 1}, "migration": map[string]any{"migrationId": "mig-test", "sourceGatewayId": "src", "sourceEpoch": 1, "claimStartedAt": 100}, "builderToShared": true})
+				}
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"anchors": plan.Anchors, "assignment": map[string]any{"uid": "u1", "state": "quiescing", "epoch": 1},
+				"migration": map[string]any{"migrationId": "mig-test", "sourceGatewayId": "src", "sourceEpoch": 1, "claimStartedAt": 100}, "sharedToShared": b["gatewayId"] == "dst"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer broker.Close()
+	fixture := filepath.Join(t.TempDir(), "fixture")
+	check(os.WriteFile(fixture, []byte("fixture"), 0600))
+	rpc := &stagedDetach{}
+	gateway := func(id, root string) *MigrationHTTPState {
+		env := func(k string) string {
+			switch k {
+			case "OCTOGEE_API_SA_TOKEN_PATH", "OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH":
+				return fixture
+			case "OPENCLAW_GATEWAY_TOKEN":
+				return "fixture"
+			case "GATEWAY_EDGE_INTERNAL_URL", "FLEET_BROKER_URL", "OCTOGEE_API_URL":
+				return broker.URL
+			case "GATEWAY_ID":
+				return id
+			case "GATEWAY_CLASS":
+				if id == "builder" {
+					return "isolated"
+				}
+			case "OPENCLAW_DIR":
+				return root
+			case "OPENCLAW_CONFIG_PATH":
+				if id == "src" && isolated.Load() {
+					return filepath.Join(root, "system_config", "openclaw.json")
+				}
+			case "GITEA_URL":
+				return "http://gitea.local:3000"
+			case "POD_UID":
+				return "pod-" + id
+			}
+			return ""
+		}
+		return &MigrationHTTPState{GatewayID: id, OpenClawDir: root, LookupEnv: env, RPC: rpc, Runtime: NewRuntimeTracker(), Lifecycle: &LifecycleService{Broker: NewProvisionerBroker(id, id, env, broker.Client())},
+			ReadImportPermit: func(context.Context, string) (string, error) { return "permitted", nil }}
+	}
+	write := func(root, rel, val string) {
+		file := filepath.Join(root, rel)
+		check(os.MkdirAll(filepath.Dir(file), 0700))
+		check(os.WriteFile(file, []byte(val), 0600))
+	}
+	const identityPath = "customers/alice/IDENTITY.md"
+	write(src, identityPath, "original")
+	write(src, "customer-keys/alice/fixture", "fixture")
+	const home = "agents/octogee-alice-coach/agent/codex-home/"
+	write(src, home+"state.sqlite", "")
+	write(src, home+"tmp/ignored", "ignored")
+	write(src, "customers/alice/.system/.mounted", "ignored")
+	write(src, "git-metadata/alice/workspace.git/HEAD", "ref: refs/heads/main")
+	if out, err := exec.CommandContext(ctx, "node", "-e", "const {DatabaseSync} =require('node:sqlite'); const db=new DatabaseSync(process.argv[1]); db.exec('CREATE TABLE data(i); INSERT INTO data VALUES(42)');db.close()", filepath.Join(src, home, "state.sqlite")).CombinedOutput(); err != nil {
+		t.Fatalf("seed Codex database: %v %s", err, out)
+	}
+	write(src, "applied-fingerprints.json", `{"alice":"abcdefabcdef0123"}`)
+	write(src, "secrets/mattermost-accounts.json", `{"alice-coach":"fixture"}`)
+	write(src, "openclaw.json", fmt.Sprintf(`{"agents":{"entries":{"octogee-alice-coach":{"workspace":%q}}},"channels":{"mattermost":{"accounts":{"alice-coach":{}}}},"bindings":[{"agentId":"octogee-alice-coach","match":{"channel":"mattermost","accountId":"alice-coach"}}]}`, filepath.Join(src, "customers/alice")))
+	dst := t.TempDir()
+	from, to := gateway("src", src), gateway("dst", dst)
+	scope := transferScope{"mig-test", "alice", "final"}
+	stage, received := t.TempDir(), t.TempDir()
+	landing, err := os.MkdirTemp(dst, ".migration-landing-")
+	check(err)
+	source, sources, err := from.stageSharedSource(ctx, scope, stage)
+	check(err)
+	if rpc.detached != 1 {
+		t.Fatal("detach not confirmed")
+	}
+	cred := transferCredentials{"fixture", "fixture"}
+	bind := netip.MustParseAddrPort("127.0.0.1:0")
+	listener, err := openTransfer(t.TempDir(), received, bind, bind.Addr(), cred)
+	check(err)
+	defer listener.stop()
+	destination := transferDestination{bind.Addr().String(), int(listener.addr.Port()), listener.cert, cred}
+	check(destination.push(ctx, "final", sources))
+	select {
+	case <-listener.done:
+		check(listener.err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	epoch := int64(1)
+	custody := sourcetransferstage.IdentityCustody{MigrationID: scope.migration, UID: "u1", GatewayID: "src", PodUID: "pod-src", Epoch: &epoch}
+	target, err := to.stageSharedTarget(ctx, scope, received, landing, custody)
+	check(err)
+	for name, want := range map[string]string{identityPath: "original", "git-metadata/alice/workspace.git/HEAD": "ref: refs/heads/main"} {
+		if raw, err := os.ReadFile(filepath.Join(landing, name)); err != nil || string(raw) != want {
+			t.Fatalf("landed %s: %v %q", name, err, raw)
+		}
+	}
+	if out, err := exec.CommandContext(ctx, "node", "-e", "const {DatabaseSync}=require('node:sqlite');const db=new DatabaseSync(process.argv[1],{readOnly:true});if(db.prepare('SELECT i FROM data').get().i!==42) process.exit(1);db.close()", filepath.Join(landing, home, "state.sqlite")).CombinedOutput(); err != nil {
+		t.Fatalf("Codex database: %v %s", err, out)
+	}
+	for _, name := range []string{"customers/alice/.system/.mounted", home + "tmp", home + ".octogee-codex-snapshots", "agents/octogee-alice-coach/agent/.octogee-snapshot"} {
+		if _, err := os.Lstat(filepath.Join(landing, name)); !os.IsNotExist(err) {
+			t.Fatal("unexpected private artifact", name, err)
+		}
+	}
+	store := runtimerestore.AgentStorePath(landing, plan.Anchors[0].AgentID)
+	got, err := plan.Ops.ReadPostgresAgentAnchor(ctx, store)
+	check(err)
+	if got == nil || got.StoreID != plan.Anchors[0].StoreID {
+		t.Fatal(got)
+	}
+	if dirExists(filepath.Join(dst, "agents")) || len(to.Runtime.MountedUsers()) != 0 {
+		t.Fatal("staging published an unverified target")
+	}
+	if _, err := from.prepareSharedPatch(ctx, target, nil); err == nil {
+		t.Fatal("accepted a different gateway target")
+	}
+	write(dst, "secrets/mattermost-accounts.json", `{"alice-proj-old":"obsolete","other-coach":"keep"}`)
+	targetPatch, err := to.prepareSharedPatch(ctx, target, map[string]any{"agents": map[string]any{"entries": map[string]any{}}})
+	check(err)
+	values, err := mmsecrets.ReadSecrets(dst)
+	check(err)
+	if len(values) != 2 || values["alice-coach"] != "fixture" || values["other-coach"] != "keep" || !targetPatch.SecretsChanged {
+		t.Fatal("wrong account rotation")
+	}
+	entry := asMap(asMap(asMap(targetPatch.Patch["agents"])["entries"])["octogee-alice-coach"])
+	if entry["workspace"] != filepath.Join(dst, "customers", "alice") {
+		t.Fatal("source workspace leaked into target")
+	}
+	if peer := os.Getenv("OCTOGEE_RSYNC_TS_PEER"); peer != "" {
+		tmp := t.TempDir()
+		const raw = `{"agents":{"entries":{"octogee-alice-coach":{"model":"local","default":true,"tools":{"profile":"minimal","alsoAllow":["known"]}},"octogee-other-coach":{"model":"other"}}},"channels":{"mattermost":{"accounts":{"alice-coach":{},"alice-proj-old":{},"other-coach":{}}}},"bindings":[{"agentId":"octogee-alice-coach","match":{"channel":"discord","accountId":"custom"}}]}`
+		var current map[string]any
+		check(json.Unmarshal([]byte(raw), &current))
+		check(os.WriteFile(filepath.Join(tmp, "current.json"), []byte(raw), 0600))
+		if out, err := exec.CommandContext(ctx, "node", peer, "patch-manifest", tmp, src).CombinedOutput(); err != nil {
+			t.Fatalf("TS patch: %v %s", err, out)
+		}
+		expected, err := os.ReadFile(filepath.Join(tmp, "expected.json"))
+		check(err)
+		var want struct {
+			Patch  map[string]any
+			Result struct {
+				RoutingActivationRequired, SecretContractChanged bool
+				RestartExistingAccountIds                        []string
+			}
+		}
+		check(json.Unmarshal(expected, &want))
+		change, err := from.prepareSharedPatch(ctx, source, current)
+		check(err)
+		rawPatch, err := json.Marshal(change.Patch)
+		check(err)
+		if bytes.Contains(rawPatch, []byte("fixture")) {
+			t.Fatal("raw fixture token in config patch")
+		}
+		var patch map[string]any
+		check(json.Unmarshal(rawPatch, &patch))
+		if !reflect.DeepEqual(patch, want.Patch) || len(change.Routing) == 0 || !want.Result.RoutingActivationRequired || !reflect.DeepEqual(change.RestartExisting, want.Result.RestartExistingAccountIds) || change.SecretContractChanged != want.Result.SecretContractChanged {
+			t.Fatalf("shared patch mismatch: %s vs %s", rawPatch, expected)
+		}
+	}
+	for _, root := range []string{src, dst} {
+		write(root, identityPath, "temporary")
+		if root == src {
+			check(source.Restore(ctx))
+		} else {
+			check(target.Restore(ctx))
+		}
+		data, err := os.ReadFile(filepath.Join(root, identityPath))
+		if err != nil || string(data) != "original" {
+			t.Fatal(root, err)
+		}
+		if peer := os.Getenv("OCTOGEE_RSYNC_TS_PEER"); peer != "" {
+			if out, err := exec.CommandContext(ctx, "node", peer, "verify-manifest", root, root).CombinedOutput(); err != nil {
+				t.Fatalf("TS manifest: %v %s", err, out)
+			}
+		}
+	}
+
+	// Use a real pre-copy owner record and fail the first anchor ACK. The
+	// rollback must detach the new roster and recover the previous tree.
+	write(dst, identityPath, "pre-copy")
+	proof, err := to.preCopyReceipt(ctx, dst, scope)
+	check(err)
+	receipt, err := publicationFile(dst, scope.slug, "pre.json")
+	check(err)
+	check(writeReceipt(receipt, proof))
+	live := &deliveryRPC{root: dst}
+	to.RPC = live
+	to.Lifecycle = NewLifecycleService("dst", "shared", dst, false, "", to.Lifecycle.Broker, live, to.Runtime, to.LookupEnv, nil)
+	schemaVersion := func() (int, error) { return 16, nil }
+	to.finalCandidate = &finalTransferCandidate{schemaVersion: schemaVersion}
+	open := func() *sharedDelivery {
+		d, err := to.openSharedDelivery(ctx, scope, deliveryOps{plan.Ops})
+		check(err)
+		return d
+	}
+	if err := open().publish(ctx, landing, false); err == nil {
+		t.Fatal("failed anchor ACK accepted")
+	}
+	raw, err := os.ReadFile(filepath.Join(dst, identityPath))
+	check(err)
+	if string(raw) != "pre-copy" || live.detached != 1 || HasMountedMarker(filepath.Join(dst, "customers"), "alice") {
+		t.Fatal("unrolled admission", string(raw), live.detached)
+	}
+	pub, key := testEd25519Pair(t)
+	from.PublicKey, to.PublicKey = pub, pub
+	call := signedTransferCall(t, key)
+	sourceRPC := &deliveryRPC{root: src, ready: true}
+	from.RPC = sourceRPC
+	from.finalCandidate = &finalTransferCandidate{schemaVersion: schemaVersion, ops: deliveryOps{plan.Ops}}
+	control := func() map[string]any { return map[string]any{"slug": scope.slug, "migrationId": scope.migration} }
+	resume := control()
+	resume["role"] = "source"
+	call(from, "resume", resume, 200)
+	if sourceRPC.restored != 1 || sourceRPC.patches != 1 {
+		t.Fatal("source did not resume")
+	}
+	prepare, finish, push := "prepare-rsync-import", "finish-rsync-import", "push-rsync-state"
+	body := func(phase string) map[string]any {
+		b := control()
+		b["rpcPhase"], b["mode"], b["configTransferMode"] = phase, "final", ActivationManifestTransfer
+		if phase != push {
+			b["transferAttemptId"] = "last"
+		}
+		if phase != finish {
+			b["transferUser"], b["transferKey"] = "fixture", "fixture"
+		}
+		if phase == prepare {
+			b["transferAttempt"], b["sourcePodIp"] = 1, "127.0.0.1"
+		}
+		return b
+	}
+	transferPhase := func(t *testing.T, target *MigrationHTTPState, mode string) {
+		t.Helper()
+		call := signedTransferCall(t, key)
+		phase := func(op string) map[string]any {
+			b := body(op)
+			b["mode"] = mode
+			delete(b, "configTransferMode")
+			return b
+		}
+		prepared := call(target, prepare, phase(prepare), 200)
+		send := phase(push)
+		send["targetHost"], send["targetPort"], send["targetCertificatePem"] = prepared["host"], prepared["port"], prepared["certificatePem"]
+		send["includeActivationManifest"] = mode == "final"
+		call(from, push, send, 200)
+		if mode != "final" {
+			call(target, finish, phase(finish), 200)
+			if dirExists(filepath.Join(target.OpenClawDir, "agents")) || HasMountedMarker(filepath.Join(target.OpenClawDir, "customers"), "alice") {
+				t.Fatal("pre-copy published agent or mount")
+			}
+		}
+	}
+	to.finalCandidate = nil
+	call(to, prepare, body(prepare), 409)
+	to.finalCandidate = &finalTransferCandidate{schemaVersion: schemaVersion, ops: deliveryOps{plan.Ops}}
+	prepared := call(to, prepare, body(prepare), 200)
+	send := body(push)
+	send["targetHost"], send["targetPort"], send["targetCertificatePem"] = prepared["host"], prepared["port"], prepared["certificatePem"]
+	send["includeActivationManifest"] = true
+	from.finalCandidate.schemaVersion = func() (int, error) { return 17, nil }
+	call(from, push, send, 409)
+	if sourceRPC.detached != 0 {
+		t.Fatal("detached source with incompatible schema")
+	}
+	from.finalCandidate.schemaVersion = schemaVersion
+	call(from, push, send, 200)
+	live.delayRestart = true
+	call(to, finish, body(finish), 409)
+	if live.patches != 1 || live.detached != 1 || len(to.Runtime.MountedUsers()) != 0 {
+		t.Fatal("unconfirmed runtime published or rolled back")
+	}
+	live.ready = true
+	// A healthy account can still be on the old binding. Wait for a
+	// fresh start without restarting it a second time on verification.
+	call(to, "activate-import", control(), 409)
+	if live.stops != 1 || live.started != 1 || live.patches != 1 {
+		t.Fatal("retried an already applied routing change")
+	}
+	live.delayRestart = false
+	call(to, "activate-import", control(), 200)
+	raw, err = os.ReadFile(filepath.Join(dst, identityPath))
+	check(err)
+	if string(raw) != "original" || live.patches != 1 || live.restored != 2 || reports.Load() != 3 || !HasMountedMarker(filepath.Join(dst, "customers"), "alice") || !reflect.DeepEqual(to.Runtime.MountedUsers(), []string{"alice"}) {
+		t.Fatal("interrupted activation lost identity or repeated publication", live.patches, live.restored, reports.Load(), string(raw))
+	}
+
+	for _, tc := range []struct {
+		name                 string
+		held, cancel, shared bool
+	}{
+		{name: "builder-live"},
+		{name: "builder-held", held: true},
+		{name: "cancel-live", cancel: true},
+		{name: "cancel-held", cancel: true, held: true},
+		{name: "cancel-shared", cancel: true, shared: true},
+	} {
+		held := tc.held
+		t.Run(tc.name, func(t *testing.T) {
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			call := signedTransferCall(t, key)
+			root := t.TempDir()
+			target := gateway("builder", root)
+			target.PublicKey = pub
+			rev := strings.Repeat("a", 40)
+			accepted := false
+			claimAt := int64(1700000000000)
+			target.finalCandidate = &finalTransferCandidate{schemaVersion: schemaVersion, ops: deliveryOps{plan.Ops}, git: func(cwd string, args []string, key string) (string, bool) {
+				switch args[0] {
+				case "ls-remote":
+					if !accepted {
+						return "", false
+					}
+					return rev + "\trefs/heads/main", true
+				case "rev-parse":
+					return rev, true
+				}
+				return "", false
+			}}
+			_, err := identity.WriteUserClaim(root, identity.UserClaimRecord{SchemaVersion: 1, GatewayID: "builder", OwnerUID: "u1", BuilderSlug: "alice", ClaimedAt: claimAt, OverlayAppliedAt: &claimAt})
+			check(err)
+			_, err = sysconfiglease.DisableSystemConfigWatch(ctx, root, "alice", sysconfiglease.WatchFenceOptions{RuntimeProjection: true})
+			check(err)
+			const pod = "pod-builder"
+			entries := map[string]any{SafeDefaultAgentID: map[string]any{}}
+			config := map[string]any{"agents": map[string]any{"entries": entries}, "cron": map[string]any{"enabled": false}, "channels": map[string]any{"mattermost": map[string]any{"enabled": false}}}
+			data, err := json.Marshal(config)
+			check(err)
+			write(root, "openclaw.json", string(data))
+			runtime := &deliveryRPC{cfg: config, root: root}
+			target.RPC = runtime
+			target.Lifecycle = NewLifecycleService("builder", "isolated", root, true, "alice", target.Lifecycle.Broker, runtime, target.Runtime, target.LookupEnv, nil)
+			alive := transferSupervisor(t, target, !held)
+			if held {
+				target.finalCandidate.cli = func(ctx context.Context, args ...string) ([]byte, error) {
+					if reflect.DeepEqual(args, []string{"agents", "list", "--json"}) {
+						return []byte("[]"), nil
+					}
+					const id = "octogee-alice-coach"
+					workspace, dir := filepath.Join(root, "customers", "alice"), filepath.Join(root, "agents", id, "agent")
+					if !reflect.DeepEqual(args, []string{"agents", "add", id, "--workspace", workspace, "--agent-dir", dir, "--non-interactive", "--json"}) {
+						return nil, errRefuseStage
+					}
+					entries[id] = map[string]any{"workspace": workspace, "agentDir": dir}
+					return json.Marshal(map[string]string{"agentId": id, "workspace": workspace, "agentDir": dir})
+				}
+			}
+			if tc.shared {
+				target = gateway("discard", t.TempDir())
+				root = target.OpenClawDir
+				target.PublicKey = pub
+				target.finalCandidate = &finalTransferCandidate{}
+				target.Lifecycle = NewLifecycleService(target.GatewayID, "shared", root, false, "", target.Lifecycle.Broker, runtime, target.Runtime, target.LookupEnv, nil)
+			}
+			for _, mode := range []string{"keys", "pre", "final"} {
+				if mode == "final" && tc.cancel {
+					write(root, "customers/other/data", "witness")
+					call(target, "unmount", map[string]any{"slug": "alice", "migrationId": "stale"}, 409)
+					reassigned.Store(true)
+					call(target, "unmount", control(), 409)
+					reassigned.Store(false)
+					write(root, identityPath, "changed")
+					call(target, "unmount", control(), 409)
+					for _, path := range []string{"customer-keys/alice/fixture", identityPath, "git-metadata/alice/workspace.git/HEAD"} {
+						_, err := os.Stat(filepath.Join(root, path))
+						check(err)
+					}
+					write(root, identityPath, "original")
+					for i := 0; i < 2; i++ {
+						if call(target, "unmount", control(), 200)["unmounted"] != false {
+							t.Fatal("reported an uncommitted workspace as mounted")
+						}
+					}
+					for _, parent := range []string{"customer-keys", "customers", "git-metadata"} {
+						if dirExists(filepath.Join(root, parent, "alice")) {
+							t.Fatal("staged directory remained", parent)
+						}
+					}
+					if raw, err := os.ReadFile(filepath.Join(root, "customers/other/data")); err != nil || string(raw) != "witness" {
+						t.Fatal("changed another tenant")
+					}
+					if !tc.shared {
+						gate, err := target.ProcessGate.Read()
+						check(err)
+						if gate.Role != "normal" || (gate.Mode == "held") != held || alive.Load() == held {
+							t.Fatal("wrong post-rollback state")
+						}
+					}
+					return
+				}
+				transferPhase(t, target, mode)
+			}
+			finalize := body(finish)
+			delete(finalize, "configTransferMode")
+			finalize["preserveSource"], finalize["acknowledgeBuilderHandoff"] = true, true
+			finalize["loadStrategy"] = "expedited"
+			if held {
+				call(target, finish, finalize, 409)
+				if runtime.patches != 0 || alive.Load() || dirExists(filepath.Join(root, "agents")) {
+					t.Fatal("held import accepted preserveSource")
+				}
+				delete(finalize, "preserveSource")
+				delete(finalize, "loadStrategy")
+			}
+			call(target, finish, finalize, 409)
+			if runtime.patches != 1 {
+				t.Fatal("runtime patch not committed before Git failure")
+			}
+			finalize["readBuilderHandoffOnly"] = true
+			call(target, finish, finalize, 404)
+			delete(finalize, "readBuilderHandoffOnly")
+			finalize["transferAttemptId"] = "stale"
+			call(target, finish, finalize, 409)
+			finalize["transferAttemptId"] = "last"
+			accepted = true
+			result := call(target, finish, finalize, 200)
+			if ready, err := target.ReadinessGate.Released(); err != nil || !ready || !alive.Load() {
+				t.Fatal("standby readiness not released")
+			}
+			receipt := asMap(result["builderHandoff"])
+			if receipt["systemConfigCommit"] != rev || receipt["targetPodUid"] != pod || receipt["transferAttemptId"] != "last" || receipt["uid"] != "u1" || receipt["migrationId"] != "mig-test" || receipt["sourceGatewayId"] != "src" {
+				t.Fatal("unexpected handoff")
+			}
+			finalize["readBuilderHandoffOnly"] = true
+			if !reflect.DeepEqual(result, call(target, finish, finalize, 200)) {
+				t.Fatal("replay changed receipt")
+			}
+			finalize["transferAttemptId"] = "stale"
+			call(target, finish, finalize, 404)
+			if runtime.patches != 1 || reports.Load() != 3 || held && runtime.restored != 0 || !held && runtime.restored != 1 {
+				t.Fatal("duplicate application or anchor report")
+			}
+			mm := asMap(asMap(asMap(runtime.cfg)["channels"])["mattermost"])
+			if asMap(asMap(mm["accounts"])["alice-coach"])["enabled"] != false || asMap(asMap(runtime.cfg)["cron"])["enabled"] != false {
+				t.Fatal("channels or cron live before cutover")
+			}
+		})
+	}
+
+	// Retire the preceding source receipt before simulating the new assignment.
+	call(from, "resume", resume, 200)
+	// Returning from Builder after Harbor was archived. Its store still
+	// travels to Shared, but neither runtime may re-register it.
+	for _, anchor := range carried[1:] {
+		path := runtimerestore.AgentStorePath(src, anchor.AgentID)
+		check(os.MkdirAll(filepath.Dir(path), 0700))
+		check(plan.Ops.WriteAnchorTempFile(ctx, path, runtimerestore.PostgresAnchor{StoreID: anchor.StoreID, Schema: anchor.Schema}))
+	}
+	const tide = "customers/alice/projects/tide"
+	write(src, tide+"/IDENTITY.md", "Tide")
+	write(src, "secrets/mattermost-accounts.json", `{"alice-coach":"fixture","alice-proj-tide":"fixture-tide"}`)
+	// The chart keeps the isolated runtime under system_config. The stale
+	// Shared config at the state root must never override the live roster.
+	write(src, "system_config/openclaw.json", fmt.Sprintf(`{
+		"agents":{"entries":{"octogee-alice-coach":{"workspace":%q},"octogee-alice-proj-tide-coach":{"workspace":%q}}},
+		"channels":{"mattermost":{"accounts":{"alice-coach":{},"alice-proj-tide":{}}}},
+		"bindings":[{"agentId":"octogee-alice-coach","match":{"channel":"mattermost","accountId":"alice-coach"}},
+		{"agentId":"octogee-alice-proj-tide-coach","match":{"channel":"mattermost","accountId":"alice-proj-tide"}}]
+	}`, filepath.Join(src, "customers/alice"), filepath.Join(src, tide)))
+	sourceRPC.tide = true
+	isolated.Store(true)
+	when := int64(1700000000000)
+	_, err = identity.WriteUserClaim(src, identity.UserClaimRecord{SchemaVersion: 1, GatewayID: "src", OwnerUID: "u1", BuilderSlug: "alice", ClaimedAt: when, OverlayAppliedAt: &when})
+	check(err)
+	from.Lifecycle.OpenClawConfig = from.LookupEnv("OPENCLAW_CONFIG_PATH")
+	from.Lifecycle.Isolated = true
+	from.Lifecycle.BuilderSlug = "alice"
+	from.Lifecycle.OpenClawDir = src
+	from.Lifecycle.GatewayID = "src"
+	running := transferSupervisor(t, from, true)
+	for _, held := range []bool{false, true} {
+		t.Run(fmt.Sprintf("isolated-source-held-%v", held), func(t *testing.T) {
+			call := signedTransferCall(t, key)
+			targetRoot := t.TempDir()
+			target := gateway("dst", targetRoot)
+			targetRPC := &deliveryRPC{root: targetRoot, ready: true, tide: true}
+			target.PublicKey = pub
+			target.RPC = targetRPC
+			target.finalCandidate = &finalTransferCandidate{ops: deliveryOps{plan.Ops}, schemaVersion: schemaVersion}
+			target.Lifecycle = NewLifecycleService("dst", "shared", targetRoot, false, "", target.Lifecycle.Broker, targetRPC, target.Runtime, target.LookupEnv, nil)
+			beforeDetach, beforeReport := sourceRPC.detached, reports.Load()
+			if !held {
+				// The first copy runs while the assignment is still serving.
+				// The broker binds this read to the active migration.
+				preparing.Store(true)
+				transferPhase(t, target, "keys")
+				transferPhase(t, target, "pre")
+				preparing.Store(false)
+				if preparedReads.Load() == 0 || sourceRPC.detached != beforeDetach || !running.Load() {
+					t.Fatal("pre-sync lacked migration custody or interrupted the serving source")
+				}
+			}
+			req := surgeopenclaw.MigrationRequest{MigrationID: scope.migration, Slug: scope.slug, TargetPodUID: "pod-dst"}
+			if held {
+				if _, err := from.surgeControl(ctx, req, "hold", false, false); err != nil || running.Load() {
+					t.Fatal("source failed to hold", err)
+				}
+			}
+			prepared := call(target, prepare, body(prepare), 200)
+			request := body(push)
+			request["targetHost"], request["targetPort"], request["targetCertificatePem"] = prepared["host"], prepared["port"], prepared["certificatePem"]
+			request["includeActivationManifest"] = true
+			call(from, push, request, 200)
+			if held {
+				if running.Load() || sourceRPC.detached != beforeDetach {
+					t.Fatal("held source was restarted or detached")
+				}
+			} else if sourceRPC.detached != beforeDetach+1 {
+				t.Fatal("live source was not detached")
+			}
+			call(target, finish, body(finish), 200)
+			if reports.Load() != beforeReport+1 || !HasMountedMarker(filepath.Join(targetRoot, "customers"), scope.slug) {
+				t.Fatal("missing shared anchor receipt")
+			}
+			if raw, err := os.ReadFile(filepath.Join(targetRoot, tide, "IDENTITY.md")); err != nil || string(raw) != "Tide" {
+				t.Fatal("active project identity changed", err)
+			}
+			retained, err := plan.Ops.ReadPostgresAgentAnchor(ctx, runtimerestore.AgentStorePath(targetRoot, archived.AgentID))
+			if err != nil || retained == nil || retained.StoreID != archived.StoreID || retained.Schema != archived.Schema {
+				t.Fatal("archived store was not carried intact", err)
+			}
+			if held {
+				call(from, "resume", resume, 409)
+				if _, err := from.surgeControl(ctx, req, "resume", false, false); err != nil || !running.Load() {
+					t.Fatal("source failed to resume", err)
+				}
+			}
+			call(from, "resume", resume, 200)
+			if reports.Load() != beforeReport+1 {
+				t.Fatal("isolated source reported as shared")
+			}
+			if _, err := sourcetransferstage.SourceReceipt(src, scope.slug); !os.IsNotExist(err) {
+				t.Fatal("source receipt not retired", err)
+			}
+		})
+	}
+	t.Run("retire-isolated-source", func(t *testing.T) {
+		call := signedTransferCall(t, key)
+		from.Lifecycle = NewLifecycleService("src", "isolated", src, true, "alice", from.Lifecycle.Broker, sourceRPC, from.Runtime, from.LookupEnv, func(string) {})
+		from.Runtime.MarkMounted(scope.slug)
+		check(WriteMountedMarker(from.Lifecycle.CustomersDir, scope.slug))
+		_, _, err := from.stageSharedSource(ctx, scope, t.TempDir())
+		check(err)
+		call(from, "unmount", control(), 409)
+		cutOver.Store(true)
+		call(from, "unmount", map[string]any{"slug": scope.slug, "migrationId": "mig-other"}, 409)
+		call(from, "unmount", map[string]any{"slug": scope.slug, "migrationId": scope.migration, "agentStoreErasure": map[string]any{}}, 400)
+		sourceRPC.cfg = map[string]any{"agents": map[string]any{"entries": map[string]any{}}, "channels": map[string]any{"mattermost": map[string]any{"accounts": map[string]any{"alice-coach": map[string]any{}, "alice-proj-tide": map[string]any{}}}}}
+		sourceRPC.stopBlocked = true
+		call(from, "unmount", control(), 409)
+		if !HasMountedMarker(from.Lifecycle.CustomersDir, scope.slug) {
+			t.Fatal("premature mount removal")
+		}
+		sourceRPC.stopBlocked = false
+		if call(from, "unmount", control(), 200)["unmounted"] != true || sourceRPC.stops != 2 || len(from.Runtime.MountedUsers()) != 0 || HasMountedMarker(from.Lifecycle.CustomersDir, scope.slug) {
+			t.Fatal("retirement did not stop channels and clear mount")
+		}
+		if call(from, "unmount", control(), 200)["unmounted"] != false || sourceRPC.stops != 2 {
+			t.Fatal("replayed cleanup ran twice")
+		}
+		call(from, "unmount", map[string]any{"slug": scope.slug, "migrationId": "mig-other"}, 409)
+		if _, err := sourcetransferstage.SourceReceipt(src, scope.slug); !os.IsNotExist(err) {
+			t.Fatal("stale source receipt", err)
+		}
+		if !from.Lifecycle.ConfiguredUserOverlayPresent("alice") || !dirExists(filepath.Join(src, tide)) {
+			t.Fatal("retirement damaged retained Builder home")
+		}
+	})
+
+}

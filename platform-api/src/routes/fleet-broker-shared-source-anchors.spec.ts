@@ -46,6 +46,8 @@ async function sourceMoving(
   const store = createDocumentFixtureStore({
     [`gateways/${SOURCE}`]: root(SOURCE, "shared"),
     [`gateways/${target.gatewayId}`]: root(target.gatewayId, target.gatewayClass),
+    "workspaces/alice/projects/shelved": { ownerUid: UID, agent: {}, status: "archived" },
+    "workspaces/alice/projects/other": { ownerUid: UID, agent: {}, status: "archived" },
     [`users/${UID}`]: { username: "alice", provisioning: { openclaw: { gatewayId: SOURCE, slug: "alice", status: "complete" } } },
   });
   const operationId = surge ? SURGE_MIGRATION : OPERATION;
@@ -69,7 +71,7 @@ async function sourceMoving(
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
-    req.boundTenant = { kind: "gateway", gatewayId: callerGatewayId, podName: POD_NAME, podUid: callerPodUid };
+    req.boundTenant = { kind: "gateway", gatewayId: callerGatewayId, podName: POD_NAME.replace(SOURCE, callerGatewayId), podUid: callerPodUid };
     next();
   });
   app.use("/internal/fleet", createFleetBrokerRoutes({ store, now: () => NOW }));
@@ -89,7 +91,7 @@ describe("a Shared surge source exporting its quiesced user's state", () => {
     const response = await read({ uid: UID, migrationId: SURGE_MIGRATION });
     expect(response.status, JSON.stringify(response.body)).toBe(200);
     expect(response.body).toEqual({
-      anchors: [COACH, SHELVED], assignment: { uid: UID, epoch: 3, state: "quiescing" },
+      anchors: [COACH, SHELVED], archivedAgentIds: [SHELVED.agentId], assignment: { uid: UID, epoch: 3, state: "quiescing" },
     });
   });
 
@@ -129,11 +131,21 @@ describe.each([
     expect(response.status, JSON.stringify(response.body)).toBe(200);
   });
 
+  it("gives only migration peers the archived subset of the carried stores", async () => {
+    for (const callerGatewayId of [SOURCE, target.gatewayId]) {
+      const read = await sourceMoving(target, { quiesced: true, callerGatewayId });
+      const response = await read({ migrationId: MIGRATION }).expect(200);
+      expect(response.body.anchors).toEqual([COACH, SHELVED]);
+      expect(response.body.archivedAgentIds).toEqual([SHELVED.agentId]);
+    }
+  });
+
   it("reads its assigned user's full anchor authority through its serving assignment", async () => {
     const read = await sourceMoving(target);
     const response = await read({ uid: UID });
     expect(response.status, JSON.stringify(response.body)).toBe(200);
     expect(response.body.anchors).toEqual([COACH, SHELVED]);
+    expect(response.body.archivedAgentIds).toBeUndefined();
     expect(response.body.assignment).toEqual({ uid: UID, epoch: 3, state: "serving" });
   });
 });

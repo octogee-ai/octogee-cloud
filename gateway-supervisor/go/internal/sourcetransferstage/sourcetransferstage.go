@@ -556,9 +556,13 @@ func AdmitSourceTree(root, slug string, sources []TransferSource) (int64, int, e
 	return bytesCount, filesCount, nil
 }
 
-func validateSourceConfigFiles(root string) error {
-	for _, rel := range []string{"openclaw.json", "applied-fingerprints.json", filepath.Join("secrets", "mattermost-accounts.json")} {
-		filename := filepath.Join(root, rel)
+func validateSourceConfigFiles(root, configPath string) error {
+	// Only accept the chart's two runtime layouts. Never silently switch to
+	// a stale root config when a configured Builder projection is unavailable.
+	if configPath != filepath.Join(root, "openclaw.json") && configPath != filepath.Join(root, "system_config", "openclaw.json") {
+		return errors.New("unexpected source config location")
+	}
+	for _, filename := range []string{configPath, filepath.Join(root, "applied-fingerprints.json"), filepath.Join(root, "secrets", "mattermost-accounts.json")} {
 		real, err := filepath.EvalSymlinks(filename)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
@@ -1049,7 +1053,7 @@ func writeActivationManifest(rootDir, slug string, manifest map[string]any) (Tra
 	if len(encoded) > maxActivationBytes {
 		return TransferSource{}, errors.New("Source activation manifest exceeds transfer limit")
 	}
-	relPath := filepath.Join(".octogee-migration-activation", slug, "activation.json")
+	relPath := filepath.Join(activationDir, slug, activationFile)
 	fullPath := filepath.Join(rootDir, relPath)
 	if err := os.MkdirAll(filepath.Dir(fullPath), 0o700); err != nil {
 		return TransferSource{}, err
@@ -1124,7 +1128,8 @@ func deferredProjectPlaceholderPaths(stateDir, slug string) ([]string, error) {
 	return out, nil
 }
 
-func SourceTransferRsyncArgs(sources []TransferSource, passwordFile, destination, mode string) ([]string, error) {
+// RsyncTransferOptions returns fixed flags shared by the native and staged senders.
+func RsyncTransferOptions(mode string) []string {
 	args := []string{"-a", "--relative"}
 	if mode == "final" {
 		args = append(args, "--delete-delay", "--checksum")
@@ -1135,7 +1140,40 @@ func SourceTransferRsyncArgs(sources []TransferSource, passwordFile, destination
 	args = append(args, codexTempExcludeArgs...)
 	args = append(args, sqliteCarryExcludeArgs...)
 	args = append(args, gitMetadataLockFilterArgs...)
+	return args
+}
 
+// Native sends one admitted tree per invocation. Pass relative source names
+// as NUL-delimited data, never as executable options. Rsync's --files-from
+// disables archive recursion unless --recursive is explicitly restored.
+func NativeRsyncList(sources []TransferSource) (root, list, filters string, err error) {
+	if len(sources) == 0 {
+		return "", "", "", errors.New("empty transfer source list")
+	}
+	root = sources[0].Cwd
+	var files, rules strings.Builder
+	for _, src := range sources {
+		if src.Cwd != root || !filepath.IsAbs(root) || !filepath.IsLocal(src.Path) || filepath.Clean(src.Path) != src.Path || src.Path == "." || strings.ContainsAny(src.Path, "\x00\n\r") {
+			return "", "", "", errors.New("invalid transfer source path")
+		}
+		files.WriteString(filepath.ToSlash(src.Path))
+		files.WriteByte(0)
+		parts := strings.Split(src.Path, string(filepath.Separator))
+		if len(parts) == 2 && parts[0] == "customers" {
+			placeholders, e := deferredProjectPlaceholderPaths(root, parts[1])
+			if e != nil {
+				return "", "", "", e
+			}
+			for _, path := range placeholders {
+				rules.WriteString("H /" + path + "\x00")
+			}
+		}
+	}
+	return root, files.String(), rules.String(), nil
+}
+
+func SourceTransferRsyncArgs(sources []TransferSource, passwordFile, destination, mode string) ([]string, error) {
+	args := RsyncTransferOptions(mode)
 	for _, src := range sources {
 		parts := strings.Split(src.Path, string(filepath.Separator))
 		if len(parts) == 2 && parts[0] == "customers" && identity.IsValidUsername(parts[1]) {
@@ -1160,7 +1198,7 @@ func SourceTransferRsyncArgs(sources []TransferSource, passwordFile, destination
 	return args, nil
 }
 
-func rsyncTLSConnectProgram(certificatePath, host string, port int) string {
+func RsyncTLSConnectProgram(certificatePath, host string, port int) string {
 	addr := host
 	if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
 		addr = "[" + host + "]"
@@ -1299,7 +1337,7 @@ func Prepare(ctx context.Context, phase, scratch, executionID, podUID, root stri
 	if _, _, err := AdmitSourceTree(root, req.Slug, sources); err != nil {
 		return err
 	}
-	if err := validateSourceConfigFiles(root); err != nil {
+	if err := validateSourceConfigFiles(root, filepath.Join(root, "openclaw.json")); err != nil {
 		return err
 	}
 	stores, err := findPortableAgentStores(sources)
@@ -1426,7 +1464,7 @@ func Prepare(ctx context.Context, phase, scratch, executionID, podUID, root stri
 	}
 	transferBytes, err := json.Marshal(map[string]any{
 		"args":           args,
-		"connectProgram": rsyncTLSConnectProgram(certificatePath, req.TargetHost, req.TargetPort),
+		"connectProgram": RsyncTLSConnectProgram(certificatePath, req.TargetHost, req.TargetPort),
 	})
 	if err != nil {
 		return err

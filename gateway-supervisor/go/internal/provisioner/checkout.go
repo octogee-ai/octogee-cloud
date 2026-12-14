@@ -20,6 +20,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/giteabroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/octoproject"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
 )
 
@@ -73,6 +74,87 @@ func checkoutMetadata(dir, target string) (bool, error) {
 func (l *LifecycleService) hasWorkspaceGitDir(slug string) bool {
 	ok, _ := checkoutMetadata(filepath.Join(l.CustomersDir, slug), l.metadataPath(slug, ""))
 	return ok
+}
+
+// A valid Git pointer alone does not prove the user's workspace has
+// the correct origin. Use the same check before and after a handoff.
+func (l *LifecycleService) hasCanonicalWorkspace(ctx context.Context, slug string) bool {
+	if l.LookupEnv == nil {
+		return false
+	}
+	want, err := giteabroker.GiteaHTTPRemoteURL(l.LookupEnv, giteabroker.WorkspaceGiteaOrg(slug), giteabroker.WorkspaceRepo)
+	return err == nil && l.canonicalCheckout(ctx, slug, "", "gitea:"+giteabroker.WorkspaceRepo, want)
+}
+
+var githubOwner = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,38}$`)
+var githubRepo = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
+
+// A private coach can work from the project checkout only on its Builder,
+// and only when both the source receipt and the actual remote match.
+func (l *LifecycleService) githubCheckoutReady(ctx context.Context, snap *BrokerUserSnapshot, project string) bool {
+	if !l.Isolated || snap == nil || !identity.IsValidUsername(snap.Slug) || !identity.IsValidProjectID(project) || snap.ProjectCheckoutScope != "workspace-and-projects" {
+		return false
+	}
+	for _, p := range snap.Projects {
+		if p.ProjectSlug != project {
+			continue
+		}
+		s := p.RepoSource
+		if s == nil || s.Provider != "github" || p.CheckoutEnabled != nil && !*p.CheckoutEnabled {
+			return false
+		}
+		if s.WorkingCopy != nil && s.WorkingCopy.Ready {
+			if !checkpointRepo.MatchString(p.GiteaRepoName) || l.LookupEnv == nil {
+				return false
+			}
+			source := "gitea:" + p.GiteaRepoName
+			if p.GiteaRepoID != nil {
+				if *p.GiteaRepoID <= 0 || *p.GiteaRepoID >= 1<<53 {
+					return false
+				}
+				source += fmt.Sprintf("@%d", *p.GiteaRepoID)
+			}
+			want, err := giteabroker.GiteaHTTPRemoteURL(l.LookupEnv, giteabroker.WorkspaceGiteaOrg(snap.Slug), p.GiteaRepoName)
+			return err == nil && l.canonicalCheckout(ctx, snap.Slug, project, source, want)
+		}
+		if !githubOwner.MatchString(s.Owner) || !githubRepo.MatchString(s.Repo) {
+			return false
+		}
+		ref := s.Owner + "/" + s.Repo
+		return l.canonicalCheckout(ctx, snap.Slug, project, "github:"+ref, "https://github.com/"+ref+".git")
+	}
+	return false
+}
+
+func (l *LifecycleService) canonicalCheckout(ctx context.Context, slug, project, source, want string) bool {
+	meta := l.metadataPath(slug, project)
+	dir := filepath.Join(l.CustomersDir, slug)
+	if project != "" {
+		dir = filepath.Join(dir, "projects", project)
+	}
+	pointer := filepath.Join(dir, ".git")
+	receipt, config := meta+".octogee-trusted-v3", filepath.Join(meta, "config")
+	for _, file := range []string{pointer, receipt, config} {
+		if err := runtimerestore.AssertUserStorePath(l.OpenClawDir, file); err != nil {
+			return false
+		}
+		if info, err := os.Lstat(file); err != nil || !info.Mode().IsRegular() || info.Size() > 65536 {
+			return false
+		}
+	}
+	if ok, err := checkoutMetadata(dir, meta); err != nil || !ok {
+		return false
+	}
+	data, err := os.ReadFile(receipt)
+	if err != nil || string(data) != "octogee-customer-git-v3\n"+source+"\n" {
+		return false
+	}
+	bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(bounded, "git", "config", "--file", config, "--no-includes", "--get-all", "remote.origin.url")
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0"}
+	out, err := cmd.Output()
+	return err == nil && strings.TrimSpace(string(out)) == want
 }
 
 func (l *LifecycleService) ensureWorkspaceRepo(ctx context.Context, snap *BrokerUserSnapshot) error {

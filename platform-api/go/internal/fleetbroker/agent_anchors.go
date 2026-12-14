@@ -309,17 +309,12 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 		}
 	}
 	if a != nil && a.State == "serving" && u.Gateway != nil && u.Gateway.GatewayID == b.GatewayID && ownerUnfenced(u.Fences) {
-		projects, err := tx.ListWorkspaceProjects(ctx, s.slug)
+		archived, err := s.archivedProjectAnchors(ctx, tx)
 		if err != nil {
 			return nil, err
 		}
-		for _, project := range projects {
-			if project.OwnerUID == s.uid && project.Agent != nil && (str(project.Status) == "archived" || str(project.CommercialLifecycleStatus) == "archived") {
-				configured["octogee-"+s.slug+"-proj-"+project.ProjectSlug+"-coach"] = true
-			}
-		}
 		for _, row := range owned {
-			if row.Kind == "agent" && !configured[row.AgentID] {
+			if row.Kind == "agent" && !configured[row.AgentID] && !archived[row.AgentID] {
 				if err := tx.deleteAnchor(ctx, s.uid, anchorKey(row)); err != nil {
 					return nil, err
 				}
@@ -385,4 +380,20 @@ func handleAgentAnchors(w http.ResponseWriter, r *http.Request, d FleetDeps, rep
 	default:
 		server.WriteJSON(w, 200, result)
 	}
+}
+
+// Use the same definition for admission during transfer and retention
+// during later roster reconciliation.
+func (s *anchorSession) archivedProjectAnchors(ctx context.Context, tx anchorStore) (map[string]bool, error) {
+	projects, err := tx.ListWorkspaceProjects(ctx, s.slug)
+	if err != nil {
+		return nil, err
+	}
+	archived := map[string]bool{}
+	for _, project := range projects {
+		if project.OwnerUID == s.uid && project.Agent != nil && (str(project.Status) == "archived" || str(project.CommercialLifecycleStatus) == "archived") {
+			archived["octogee-"+s.slug+"-proj-"+project.ProjectSlug+"-coach"] = true
+		}
+	}
+	return archived, nil
 }

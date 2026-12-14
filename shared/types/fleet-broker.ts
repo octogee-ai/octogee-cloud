@@ -236,6 +236,8 @@ export interface FleetBrokerFreshRuntimeStoreRestore {
 }
 
 export interface FleetBrokerAgentAnchors {
+  /** Migration only. Carry these project stores without attaching them to OpenClaw. */
+  archivedAgentIds?: string[];
   freshRuntimeStoreState?: "new" | "staging" | "bound";
   sourceAnchorFingerprints?: string[];
   /** Read-only history sources during a fenced rebuild. Never mount these as target anchors. */

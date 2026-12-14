@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { proveNativeMount } from "./kind-native-provisioner.mjs";
 
 const NAMESPACE = "octogee-local";
 const PROMPT = "Reply with one short sentence to confirm you can hear me.";
@@ -135,6 +136,7 @@ export async function waitForUserMount(deps, options, gatewayId, timeoutMs = 600
     const current = deps.fleet(["user", "inspect", options.user]).user;
     return userMounted(current, gatewayId) ? current : null;
   }, { timeoutMs, intervalMs: 10_000, label: `${options.user} to be provisioned and mounted on ${gatewayId}` }, deps.clock);
+  deps.proveNativeMount?.(gatewayId);
   deps.log(`${options.user} is provisioned and mounted on ${gatewayId}`);
   return user;
 }
@@ -316,6 +318,9 @@ export async function kindDependencies(options) {
       close,
       scratch,
       log: timedLog("agent-round-trip", clock),
+      proveNativeMount: process.env.OCTOGEE_EXPECT_NATIVE_PROVISIONER === "true"
+        ? id => proveNativeMount(options.state, id, options.gateway, args => command("kubectl", [...kubectl, ...args]))
+        : undefined,
       clock,
       fleet: args => fleetJson(args, command(options.fleet, ["--env=kind", ...args, "--format=json"], { env: fleetEnv })),
       sql: (sql, variables) => command("kubectl", [...kubectl, "exec", "-i", "statefulset/postgres", "--",

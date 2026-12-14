@@ -77,6 +77,12 @@ var subcommands = map[string]runnerFn{
 	"pre-boot-config":                           prebootconfig.Run,
 }
 
+func init() {
+	if provisioner.NativeRunner {
+		subcommands["provisioner"] = provisioner.Run
+	}
+}
+
 func resolveDispatch(argv []string) (runnerFn, []string, int, bool) {
 	if len(argv) == 0 {
 		return nil, nil, 2, false

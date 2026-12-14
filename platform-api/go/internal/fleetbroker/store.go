@@ -74,6 +74,7 @@ type FleetDeps struct {
 	OnBudgetInterruption func(uid, reason string)
 	WebLedger            *usageledger.PostgresUsageLedger
 	AgentChat            http.Handler
+	WorkspaceBlobUpload  http.Handler
 	OnProjectReady       func(context.Context, string, string, string) error
 	watches              *assignmentWatches
 	vmWatches            *assignmentWatches

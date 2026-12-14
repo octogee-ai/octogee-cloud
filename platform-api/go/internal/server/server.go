@@ -354,9 +354,8 @@ func DefaultMaxBodyBytes(r *http.Request) int64 {
 		return 100 * 1024 * 1024
 	case strings.HasPrefix(path, "/internal/chat-artifacts/"):
 		return 8 * 1024 * 1024
-	case path == "/internal/fleet/blob/workspace/upload":
-		return LargeUploadBodyBytes
-	case path == "/api/workspace/upload-blob":
+	case path == "/internal/fleet/blob/workspace/upload", path == "/api/workspace/upload-blob":
+		// Both accept a 100 MiB file plus multipart framing.
 		return 101 << 20
 	case path == "/api/workspace/upload":
 		return LargeUploadBodyBytes

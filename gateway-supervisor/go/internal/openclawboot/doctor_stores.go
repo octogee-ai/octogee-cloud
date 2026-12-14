@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
@@ -90,36 +89,13 @@ func (d *sourceDoctor) captureStores(ctx context.Context, req fleetbroker.Source
 	return d.current()
 }
 
-func positiveVersion(v any) int {
-	switch value := v.(type) {
-	case float64:
-		if value >= 1 && value <= 9007199254740991 && float64(int(value)) == value {
-			return int(value)
-		}
-	case string:
-		n, err := strconv.Atoi(value)
-		if err == nil && n > 0 && n <= 9007199254740991 && strconv.Itoa(n) == value {
-			return n
-		}
-	}
-	return 0
-}
-
 func (d *sourceDoctor) metadata(ctx context.Context, version int, exact bool) error {
 	for _, s := range d.stores {
 		if err := d.current(); err != nil {
 			return err
 		}
-		rows, err := d.ops.QueryPostgresStore(ctx, s.anchor, `SELECT physical.store_id, physical.version, owner.role, owner.agent_id, owner.schema_version
-FROM $schema.openclaw_schema_meta physical CROSS JOIN $schema.schema_meta owner
-WHERE physical.store='agent' AND owner.meta_key='primary'`)
-		if err != nil || len(rows) != 1 {
-			return fmt.Errorf("source Doctor metadata unavailable: %s", s.id)
-		}
-		r := rows[0]
-		n := positiveVersion(r["version"])
-		if n == 0 || n != positiveVersion(r["schema_version"]) || n > version || exact && n != version || r["store_id"] != s.anchor.StoreID || r["role"] != "agent" || r["agent_id"] != s.id {
-			return fmt.Errorf("source Doctor PostgreSQL identity/version mismatch: %s", s.id)
+		if err := runtimerestore.VerifyAgentSchema(ctx, d.ops, s.anchor, s.id, version, exact); err != nil {
+			return fmt.Errorf("source Doctor %w", err)
 		}
 		if err := d.current(); err != nil {
 			return err

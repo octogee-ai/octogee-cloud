@@ -501,6 +501,28 @@ func UserConfigAgentRosterReplacePaths(current any, slug string, additionalAgent
 	return out
 }
 
+// Agent tools are merged by key. Explicitly remove any settings from the
+// previous tool policy that are incompatible with the incoming one.
+func reconcileKeyedAgentTools(old, next map[string]any) {
+	if next == nil || old == nil {
+		return
+	}
+	if next["alsoAllow"] != nil && next["allow"] == nil {
+		if _, ok := old["allow"]; ok {
+			next["allow"] = nil
+		}
+	}
+	if next["allow"] != nil && next["alsoAllow"] == nil {
+		if _, ok := old["alsoAllow"]; ok {
+			next["alsoAllow"] = nil
+		}
+		_, hasProfile := next["profile"]
+		if _, ok := old["profile"]; ok && !hasProfile {
+			next["profile"] = nil
+		}
+	}
+}
+
 func UserAgentRosterPatch(current any, slug string, agentEntries []map[string]any) map[string]any {
 	entries := asMap(asMap(asMap(current)["agents"])["entries"])
 	if entries != nil {
@@ -512,6 +534,16 @@ func UserAgentRosterPatch(current any, slug string, agentEntries []map[string]an
 			}
 			copied := cloneMapStringAny(entry)
 			delete(copied, "id")
+			if search := asMap(copied["memorySearch"]); search != nil {
+				memory := asMap(copied["memory"])
+				if memory == nil {
+					memory = map[string]any{}
+				}
+				memory["search"] = search
+				copied["memory"] = memory
+			}
+			delete(copied, "memorySearch")
+			reconcileKeyedAgentTools(asMap(asMap(entries[id])["tools"]), asMap(copied["tools"]))
 			if sysconfig.AgentIDBelongsToSlug(id, slug) || !sysconfig.JSONEqual(entries[id], copied) {
 				outEntries[id] = copied
 			}

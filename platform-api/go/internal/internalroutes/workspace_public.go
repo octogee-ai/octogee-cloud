@@ -30,7 +30,7 @@ func NewPublicWorkspaceHandler(d PlatformStateAPIDeps, blobs fleetbroker.BlobSto
 			var b fileObject
 			if r.URL.Path == "/upload-blob" {
 				var ok bool
-				b, ok = multipartWorkspace(w, r, false)
+				b, ok = multipartWorkspace(w, r, publicAssetUpload)
 				if !ok {
 					return
 				}
