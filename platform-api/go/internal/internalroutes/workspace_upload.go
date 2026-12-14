@@ -33,10 +33,25 @@ type workspaceUpload struct {
 	filename string
 }
 
-func multipartWorkspace(w http.ResponseWriter, r *http.Request, attachment bool) (fileObject, bool) {
+type uploadScope int
+
+const (
+	publicAssetUpload uploadScope = iota
+	issueAttachmentUpload
+	gatewayAssetUpload
+)
+
+func multipartWorkspace(w http.ResponseWriter, r *http.Request, scope uploadScope) (fileObject, bool) {
+	attachment := scope == issueAttachmentUpload
+	fail := func(status int, msg string) {
+		if scope == gatewayAssetUpload {
+			msg = "invalid_workspace_blob"
+		}
+		server.WriteError(w, status, msg)
+	}
 	reader, err := r.MultipartReader()
 	if err != nil {
-		server.WriteError(w, 400, "Multipart upload required")
+		fail(400, "Multipart upload required")
 		return nil, false
 	}
 	b := fileObject{}
@@ -46,11 +61,15 @@ func multipartWorkspace(w http.ResponseWriter, r *http.Request, attachment bool)
 			break
 		}
 		if err != nil {
-			server.WriteError(w, 400, "Invalid multipart upload")
+			fail(400, "Invalid multipart upload")
 			return nil, false
 		}
 		name := part.FormName()
 		file := part.FileName() != ""
+		if scope == gatewayAssetUpload && (file && name != "file" || name == "project") {
+			fail(400, "Unexpected upload field")
+			return nil, false
+		}
 		limit := int64(1024)
 		if file {
 			limit = 100 << 20
@@ -59,11 +78,11 @@ func multipartWorkspace(w http.ResponseWriter, r *http.Request, attachment bool)
 			}
 			name = "upload"
 		} else if name != "path" && name != "slug" && name != "project" {
-			server.WriteError(w, 400, "Invalid field")
+			fail(400, "Invalid field")
 			return nil, false
 		}
 		if _, dup := b[name]; dup {
-			server.WriteError(w, 400, "Duplicate field")
+			fail(400, "Duplicate field")
 			return nil, false
 		}
 		data, err := io.ReadAll(io.LimitReader(part, limit+1))
@@ -71,12 +90,12 @@ func multipartWorkspace(w http.ResponseWriter, r *http.Request, attachment bool)
 			if attachment && file {
 				server.WriteJSON(w, 413, fileObject{"error": "Attachment too large", "maxBytes": maxAttachmentBytes})
 			} else {
-				server.WriteError(w, 413, "Upload too large")
+				fail(413, "Upload too large")
 			}
 			return nil, false
 		}
 		if err != nil {
-			server.WriteError(w, 400, "Invalid upload")
+			fail(400, "Invalid upload")
 			return nil, false
 		}
 		if file {
@@ -86,12 +105,12 @@ func multipartWorkspace(w http.ResponseWriter, r *http.Request, attachment bool)
 		}
 	}
 	if b["upload"] == nil || !attachment && (bodyString(b, "path") == "" || bodyString(b, "slug") == "") {
-		server.WriteError(w, 400, "Missing upload fields")
+		fail(400, "Missing upload fields")
 		return nil, false
 	}
 	for _, k := range []string{"slug", "project"} {
 		if v := r.URL.Query().Get(k); v != "" && (!attachment || b[k] != nil) && v != bodyString(b, k) {
-			server.WriteError(w, 400, "Conflicting upload target")
+			fail(400, "Conflicting upload target")
 			return nil, false
 		}
 	}
