@@ -240,7 +240,7 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store) {
 
 	})
 	t.Run("prewarm", func(t *testing.T) { testRetainedGuest(t, &d, payload, rt.VM) })
-	for _, slug := range []string{"echo", "retained"} {
+	for _, slug := range []string{"echo", "retained", "spot"} {
 		t.Run(slug, func(t *testing.T) { verifyFirstBoot(t, &d, payload, checks, slug) })
 	}
 }
@@ -276,7 +276,7 @@ func (v *firstVMFixture) List(context.Context, string, map[string]string) ([]com
 	return nil, nil
 }
 func (v *firstVMFixture) VerifiedGuestDisks(context.Context, compute.VmDescription, string, string) (compute.GuestDisks, error) {
-	return compute.GuestDisks{Home: v.home, BootImageID: "101"}, nil
+	return compute.GuestDisks{Home: v.home, BootImageID: "101", BootDiskID: "102"}, nil
 }
 func (v *firstVMFixture) PlaceAcrossZones(_ context.Context, zones []string, opts compute.VmCreateOpts, allow bool) (*compute.VmDescription, error) {
 	if v.retained {
@@ -292,6 +292,9 @@ func (v *firstVMFixture) PlaceAcrossZones(_ context.Context, zones []string, opt
 	v.writes++
 	at := time.UnixMilli(10).UTC().Format(time.RFC3339Nano)
 	v.state = compute.VmDescription{ID: map[bool]string{true: "457", false: "456"}[v.retained], Name: opts.Name, Zone: zones[0], InternalIP: "10.1.1.3", Status: "RUNNING", LastStartTimestamp: at, CreationTimestamp: at, Metadata: opts.Metadata, Labels: opts.Labels, MachineType: opts.MachineType, ProvisioningModel: opts.ProvisioningModel, ServiceAccounts: []compute.ServiceAccount{{Email: opts.ServiceAccount, Scopes: []string{"https://www.googleapis.com/auth/cloud-platform", "https://www.googleapis.com/auth/userinfo.email"}}}}
+	if opts.ProvisioningModel == compute.ProvisioningSpot {
+		v.state.ID = "458"
+	}
 	return &v.state, nil
 }
 func verifyFirstBoot(t *testing.T, d *deploymentReconciler, payload map[string]any, checks []any, slug string) {
@@ -309,12 +312,19 @@ func verifyFirstBoot(t *testing.T, d *deploymentReconciler, payload map[string]a
 	check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: from, UID: uid, Slug: slug, Source: "onboarding", State: "serving", Epoch: 1, CreatedAt: 1, UpdatedAt: 1}))
 	check(db.Users.Patch(ctx, uid, map[string]any{"gateway": map[string]any{"gatewayId": from, "gatewayAssignedAt": 1}}, nil))
 	lease := map[string]any{"leaseId": "lease", "generation": 1, "sourceGatewayId": from, "sourceAssignmentEpoch": 0, "targetGatewayId": id, "status": "provisioning"}
-	check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{HasLeaseID: true}))
-	check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": id, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "isolated", "imageProfile": "isolated", "ownerUid": uid, "builderSlug": slug, "sizingTier": "s", "sizingProfile": "small", "allocation": map[string]any{"leaseId": "lease", "generation": 1, "claimedByUid": uid}}))
+	spot := slug == "spot"
+	model, leaseID := "STANDARD", "lease"
+	if spot {
+		model, leaseID = "SPOT", "operator-spot"
+		check(db.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"managedBy": "operator"}}, nil))
+	} else {
+		check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{HasLeaseID: true}))
+	}
+	check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": id, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "isolated", "imageProfile": "isolated", "ownerUid": uid, "builderSlug": slug, "sizingTier": "s", "sizingProfile": "small", "allocation": map[string]any{"leaseId": leaseID, "generation": 1, "claimedByUid": uid}}))
 	check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: id, Release: 1, CreatedAt: 1, CreatedBy: "fixture", Payload: payload, PayloadHash: helm.CanonicalFingerprint(payload)}))
 	fields := initialRegistry(id, 1)
 	fields["runtime"] = "gce-vm"
-	fields["vmSpec"] = map[string]any{"zones": []string{"zone"}, "machineType": "e2-standard-4", "provisioningModel": "STANDARD", "diskSizeGb": 40, "bootDiskType": "pd-balanced", "homeDiskSizeGb": 30, "subnetwork": "fixture", "imageFamily": "family", "desktop": "x11", "serviceAccountEmail": "fixture"}
+	fields["vmSpec"] = map[string]any{"zones": []string{"zone"}, "machineType": "e2-standard-4", "provisioningModel": model, "diskSizeGb": 40, "bootDiskType": "pd-balanced", "homeDiskSizeGb": 30, "subnetwork": "fixture", "imageFamily": "family", "desktop": "x11", "serviceAccountEmail": "fixture"}
 	check(db.FleetRegistry.Create(ctx, fields))
 	root, err := db.Gateways.GetRoot(ctx, id)
 	check(err)
@@ -332,8 +342,17 @@ func verifyFirstBoot(t *testing.T, d *deploymentReconciler, payload map[string]a
 	if err := d.observeVM(ctx, *root, rt); err == nil || machine.writes != 0 {
 		t.Fatal("created a VM with stale source assignment")
 	}
-	lease["sourceAssignmentEpoch"] = 1
-	check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{Statuses: []string{"provisioning"}}))
+	if spot {
+		defer func() {
+			check(db.Journal.PatchOperation(ctx, "spot-move", map[string]any{"status": "failed", "completedAt": 201, "error": "end of test"}, nil))
+		}()
+		machine.home["name"] = computerName("test", uid) + "-home"
+		machine.home["source"] = "projects/project/zones/zone/disks/" + textField(machine.home, "name")
+		check(db.Journal.CreateOperation(ctx, map[string]any{"id": "spot-move", "kind": "migrate-user", "status": "pending", "createdBy": "fixture", "createdAt": 1, "steps": []any{}, "gatewayId": id, "inputUid": uid, "input": map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": id, "source": "operator-isolated-gateway"}}))
+	} else {
+		lease["sourceAssignmentEpoch"] = 1
+		check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{Statuses: []string{"provisioning"}}))
+	}
 	if machine.retained {
 		machine.changed = true
 		if err := d.observeVM(ctx, *root, rt); err == nil || machine.writes != 0 {
@@ -355,6 +374,13 @@ func verifyFirstBoot(t *testing.T, d *deploymentReconciler, payload map[string]a
 	if err := d.firstBoot(ctx, *root, rt); err == nil || machine.writes != 1 {
 		t.Fatal("recreated a retained computer")
 	}
+	writes := 1
+	if spot {
+		testInterruptedFirstBoot(t, d, *root, machine)
+		writes++
+		staged, err = db.FleetRegistry.Get(ctx, id)
+		check(err)
+	}
 	if !machine.retained {
 		for _, generation := range []int{2, 1} {
 			check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmImages": map[string]any{"instanceId": machine.state.ID, "observedAt": 200, "containers": checks}, "heartbeat": map[string]any{"status": "booting", "lastHeartbeatAt": 200, "startedAt": 200, "mountedCustomers": []string{}, "openclawProcess": map[string]any{"state": "held"}, "configuredBuilder": map[string]any{"state": "claimed", "generation": generation}}}, nil))
@@ -370,10 +396,95 @@ func verifyFirstBoot(t *testing.T, d *deploymentReconciler, payload map[string]a
 	check(err)
 	running, err := db.FleetRegistry.Get(ctx, id)
 	check(err)
-	if live.LiveRelease == nil || *live.LiveRelease != 1 || running.Release != 1 || running.Lifecycle != "serving" || machine.writes != 1 {
+	if live.LiveRelease == nil || *live.LiveRelease != 1 || running.Release != 1 || running.Lifecycle != "serving" || machine.writes != writes {
 		t.Fatal("VM never admitted")
 	}
 	if machine.retained {
 		t.Run("archive", func(t *testing.T) { testArchivedGuest(t, d, machine) })
+	}
+}
+
+type spotVerification struct {
+	*firstVMFixture
+	afterDisks func()
+}
+
+func (s *spotVerification) VerifiedGuestDisks(ctx context.Context, vm compute.VmDescription, uid, id string) (compute.GuestDisks, error) {
+	disks, err := s.firstVMFixture.VerifiedGuestDisks(ctx, vm, uid, id)
+	if s.afterDisks != nil {
+		s.afterDisks()
+	}
+	return disks, err
+}
+func testInterruptedFirstBoot(t *testing.T, d *deploymentReconciler, root platformstate.GatewayRoot, m *firstVMFixture) {
+	t.Helper()
+	ctx, db, id := t.Context(), d.store, root.GatewayID
+	check := func(e error) {
+		t.Helper()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	vm := &spotVerification{firstVMFixture: m}
+	d.vm = vm
+	defer func() { d.vm = m }()
+	observe := func() error { rt, e := db.FleetRegistry.Get(ctx, id); check(e); return d.observeVM(ctx, root, rt) }
+	reject := func(reason string) {
+		t.Helper()
+		if observe() == nil || m.writes != 1 {
+			t.Fatalf("started unproven guest: %s", reason)
+		}
+	}
+	m.state.Status = "TERMINATED"
+	rt, e := db.FleetRegistry.Get(ctx, id)
+	check(e)
+	rt.VM["status"] = "TERMINATED"
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vm": rt.VM}, nil))
+	uid, slug := *root.OwnerUID, *root.BuilderSlug
+	source := "shared-" + slug
+	check(db.Gateways.PatchAssignment(ctx, source, uid, map[string]any{"state": "quiescing"}, nil))
+	reject("source not serving")
+	check(db.Gateways.PatchAssignment(ctx, source, uid, map[string]any{"state": "serving"}, nil))
+	check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: id, UID: uid, Slug: slug, State: "serving", Source: "onboarding", Epoch: 2, CreatedAt: 1, UpdatedAt: 1}))
+	reject("target occupied")
+	check(db.Gateways.DeleteAssignment(ctx, id, uid, nil))
+	vm.afterDisks = func() { check(db.Gateways.PatchAssignment(ctx, source, uid, map[string]any{"epoch": 2}, nil)) }
+	reject("source epoch changed during verification")
+	vm.afterDisks = nil
+	check(db.Gateways.PatchAssignment(ctx, source, uid, map[string]any{"epoch": 1}, nil))
+	m.state.ProvisioningModel = compute.ProvisioningStandard
+	reject("not Spot")
+	m.state.ProvisioningModel = compute.ProvisioningSpot
+	m.home["id"] = "12"
+	reject("wrong disk")
+	m.home["id"] = "11"
+	m.state.Labels["purpose"] = "other"
+	reject("incorrect owner labels")
+	m.state.Labels["purpose"] = "octogee-computer"
+	vm.afterDisks = func() { m.state.ID = "999" }
+	reject("replacement during observation")
+	m.state.ID = "458"
+	vm.afterDisks = func() {
+		check(db.Journal.PatchOperation(ctx, "spot-move", map[string]any{"cancellationRequestedAt": int64(100)}, nil))
+	}
+	reject("cancel during proof")
+	vm.afterDisks = nil
+	check(db.Journal.PatchOperation(ctx, "spot-move", map[string]any{"cancellationRequestedAt": platformstate.Clear}, nil))
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"lastHeartbeatAt": 100}}, nil))
+	reject("previous heartbeat")
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": initialRegistry(id, 1)["heartbeat"]}, nil))
+	check(observe())
+	if m.writes != 2 || m.state.Status != "RUNNING" {
+		t.Fatal("terminated first boot did not restart exactly once")
+	}
+	if observe() == nil || m.writes != 2 {
+		t.Fatal("retried running start or admitted before fresh proof")
+	}
+	live, e := db.Gateways.GetRoot(ctx, id)
+	check(e)
+	op, e := db.Journal.GetOperation(ctx, "spot-move")
+	check(e)
+	if live.LiveRelease != nil || op.Status != "pending" || len(op.Steps) > 0 {
+		t.Fatal("restart advanced authority")
 	}
 }
