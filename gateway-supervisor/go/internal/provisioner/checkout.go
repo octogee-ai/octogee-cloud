@@ -380,7 +380,7 @@ func (l *LifecycleService) ensureCheckout(ctx context.Context, slug, dir string,
 			if originURL(ctx, filepath.Join(target, "config")) != remote {
 				reason = fmt.Sprintf("%s/%s: checkout metadata does not name its canonical source", slug, p.ProjectSlug)
 			}
-		} else if p.GiteaRepoID != nil {
+		} else if _, err := os.Lstat(marker); os.IsNotExist(err) && p.GiteaRepoID != nil {
 			reason = fmt.Sprintf("PROJECT_REPOSITORY_REPLACED %s/%s: checkout metadata is missing, project repository is %d", slug, p.ProjectSlug, *p.GiteaRepoID)
 		}
 		if reason != "" {

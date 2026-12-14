@@ -361,3 +361,24 @@ func TestProjectWithCanonicalRemoteAndGarbledReceiptKeepsTree(t *testing.T) {
 		t.Fatal("canonical checkout was not repaired in place")
 	}
 }
+
+func TestProjectRepairInterruptedAfterMetadataSetAsideKeepsTree(t *testing.T) {
+	f := newHealFixture(t)
+	id := int64(7)
+	app := f.projectFixture(t, &id)
+	meta := f.l.metadataPath("alice", "app")
+	for _, path := range []string{filepath.Join(app, ".git"), meta + ".octogee-trusted-v3", meta} {
+		if err := os.RemoveAll(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(t, meta+".octogee-refresh-required", "octogee-customer-git-v3\n")
+	writeFile(t, filepath.Join(app, "content"), "unsaved")
+	f.mount(t)
+	if data, _ := os.ReadFile(filepath.Join(app, "content")); string(data) != "unsaved" || len(f.setAside(t)) != 0 || len(f.logs) != 0 {
+		t.Fatalf("interrupted repair was treated as a replaced repository: %q %q", data, f.logs)
+	}
+	if !f.l.canonicalCheckout(context.Background(), "alice", "app", "gitea:workspace@7", f.l.LookupEnv("GITEA_URL")+"/alice/workspace.git") {
+		t.Fatal("project checkout is not canonical")
+	}
+}
