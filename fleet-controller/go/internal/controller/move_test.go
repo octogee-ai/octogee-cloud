@@ -368,7 +368,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			}, Client: client, Now: time.Now, Pod: platformstate.MigrationTransferLeasePod{Name: "fleet", UID: "pod-fleet"}, PrepareStores: func(ctx context.Context, in migration.HandoffRequest, verify func(context.Context) error) ([]migration.SourceAnchor, error) {
 				return in.Anchors, verify(ctx)
 			}},
-			Source: surge.SurgePod{UID: "src", PodIP: "10.0.0.1"}, Target: surge.SurgePod{UID: targetUID, PodIP: "10.0.0.2"},
+			Source: surge.SurgePod{UID: "src", PodIP: "10.0.0.1"}, Target: surge.SurgePod{UID: targetUID, PodIP: "10.0.0.2", Ready: which == "ok", GatewayContainerRunning: true},
 			CheckPair: func(_ context.Context, s migration.MoveState) error {
 				if operator && s.Operation.SchedulerHandoff["builderAcknowledgment"] != nil {
 					if s.Operation.CutoverCommittedAt == nil && !sawAck {
@@ -588,6 +588,20 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			}
 		} else if op.Status != "succeeded" || op.CutoverCommittedAt == nil || sends["verify"] != 1 || sends["unmount-"+from] != 1 || sends["resume"] != 0 || sends["prepare-rsync-import-final"] != attempts {
 			t.Fatalf("%s cutover failed: %v %+v", which, sends, op)
+		}
+		if which == "ok" {
+			d := deploymentReconciler{store: db}
+			rows, err := db.Gateways.ListAssignments(ctx, to, 0)
+			check(err)
+			pins := []string{slug}
+			check(d.checkCompletedImports(ctx, to, targetUID, rows, pins, "next-user", from))
+			for _, bad := range []struct{ pod, uid, src string }{
+				{"other-pod", "next-user", from}, {targetUID, uid, from}, {targetUID, "next-user", "other-source"},
+			} {
+				if d.checkCompletedImports(ctx, to, bad.pod, rows, pins, bad.uid, bad.src) == nil {
+					t.Fatal("invalid live import proof accepted")
+				}
+			}
 		}
 		if which == "ok" && (!strings.Contains(textField(op.SchedulerHandoff, "migrationId"), ":scheduler:2:claim:") || op.FirstStartedAt == nil || *op.FirstStartedAt != 101) {
 			t.Fatal("lost queued claim history")
