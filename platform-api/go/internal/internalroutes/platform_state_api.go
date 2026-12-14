@@ -2,6 +2,7 @@ package internalroutes
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -260,15 +261,45 @@ func registerPlatformGatewayAndConfigRoutes(mux *http.ServeMux, deps PlatformSta
 func registerPlatformWorkspaceAndProjectRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
 	mux.HandleFunc("POST /workspaces", func(w http.ResponseWriter, r *http.Request) {
 		body, err := server.ReadJSONMap(r)
-		if err != nil {
-			server.WriteError(w, http.StatusBadRequest, "invalid_request")
+		slug, _ := body["slug"].(string)
+		owner, _ := body["ownerUid"].(string)
+		slug, owner = strings.TrimSpace(slug), strings.TrimSpace(owner)
+		if err != nil || slug == "" || owner == "" {
+			server.WriteError(w, http.StatusBadRequest, "invalid_workspace_input")
 			return
 		}
-		if err := deps.Store.PutWorkspace(r.Context(), body); err != nil {
-			server.WriteError(w, http.StatusConflict, "workspace_put_failed")
+		id, _ := body["id"].(string)
+		if id = strings.TrimSpace(id); id == "" {
+			id = slug
+		}
+		fields := map[string]any{"slug": slug, "id": id, "ownerUid": owner, "ownerActive": true,
+			"createdAt": platformstate.ServerNowMarker, "updatedAt": platformstate.ServerNowMarker}
+		if active, present := body["ownerActive"]; present {
+			if _, ok := active.(bool); ok || active == nil {
+				fields["ownerActive"] = active
+			}
+		}
+		for _, key := range []string{"mattermostTeamId", "giteaOrgName", "giteaRepoName"} {
+			if value, ok := body[key].(string); ok {
+				fields[key] = value
+			}
+		}
+		if err := deps.Store.ReserveWorkspace(r.Context(), fields); err != nil {
+			var exists *platformstate.AlreadyExistsError
+			var duplicate *platformstate.DuplicateRecordError
+			if errors.As(err, &exists) || errors.As(err, &duplicate) {
+				server.WriteError(w, http.StatusConflict, "workspace_taken")
+			} else {
+				server.WriteError(w, http.StatusServiceUnavailable, "workspace_put_failed")
+			}
 			return
 		}
-		server.WriteJSON(w, http.StatusCreated, map[string]any{"ok": true})
+		ws, err := deps.Store.GetWorkspace(r.Context(), slug)
+		if err != nil || ws == nil || ws.OwnerUID != owner {
+			server.WriteError(w, http.StatusServiceUnavailable, "workspace_read_failed")
+			return
+		}
+		server.WriteJSON(w, http.StatusCreated, ws)
 	})
 
 	mux.HandleFunc("DELETE /workspaces/{slug}", func(w http.ResponseWriter, r *http.Request) {
@@ -353,7 +384,12 @@ func registerPlatformWorkspaceAndProjectRoutes(mux *http.ServeMux, deps Platform
 			server.WriteError(w, http.StatusServiceUnavailable, "channel_patch_failed")
 			return
 		}
-		server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+		channel, err := deps.Store.GetWorkspaceChannel(r.Context(), productChannelScope(r), r.PathValue("channelId"))
+		if err != nil || channel == nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "channel_read_failed")
+			return
+		}
+		server.WriteJSON(w, http.StatusOK, channel)
 	})
 
 	mux.HandleFunc("GET /workspaces/{slug}/projects", func(w http.ResponseWriter, r *http.Request) {
