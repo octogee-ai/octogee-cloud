@@ -422,6 +422,7 @@ func (m *MigrationHTTPState) HandlePushRsyncState(w http.ResponseWriter, r *http
 	}
 	sources, err := m.exportSources(r.Context(), p)
 	if err != nil {
+		m.syncFailure("source-authority", err)
 		writeJSON(w, 409, map[string]string{"error": "source ownership or inventory unavailable"})
 		return
 	}
@@ -434,6 +435,7 @@ func (m *MigrationHTTPState) HandlePushRsyncState(w http.ResponseWriter, r *http
 		return
 	}
 	if err = d.push(r.Context(), p.mode, sources); err != nil {
+		m.syncFailure("send", err)
 		writeJSON(w, 500, map[string]string{"error": "push-rsync-state failed"})
 		return
 	}
@@ -500,7 +502,7 @@ func (m *MigrationHTTPState) sourceCustody(ctx context.Context, slug string) (tr
 }
 
 func (m *MigrationHTTPState) exportSources(ctx context.Context, p transferRequest) ([]sourcetransferstage.TransferSource, error) {
-	claim, err := m.transferClaim(ctx, p.transferScope, true)
+	claim, err := m.initialExportClaim(ctx, p.transferScope)
 	if err != nil {
 		return nil, err
 	}

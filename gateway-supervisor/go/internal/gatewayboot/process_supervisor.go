@@ -2,14 +2,25 @@ package gatewayboot
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/claudefirstrun"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/exporter"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/heartbeat"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/supervise"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
 )
 
-const openClawHealthzURL = "http://127.0.0.1:18789/healthz"
+const (
+	openClawHealthzURL       = "http://127.0.0.1:18789/healthz"
+	defaultRunnerMetricsPort = "9092"
+)
 
 type SupervisedRunnerSpec struct {
 	Name           string
@@ -122,71 +133,73 @@ func (s *ProcessSupervisor) TrackChild(handle BackgroundChildHandle) {
 	}()
 }
 
-func (s *ProcessSupervisor) launchSuperviseLoop(spec SupervisedRunnerSpec, isPrimary bool) {
-	superviseEntrypoint := ResolveEntrypoint(s.deps.Paths, BootEntrypoints.SuperviseRunner)
-	guardRestartDelay := s.deps.SupervisorRestartDelay
-	if guardRestartDelay <= 0 {
-		guardRestartDelay = DefaultSupervisorRestartDelay
-	}
-	args := []string{
-		superviseEntrypoint,
-		spec.Name,
-		fmt.Sprintf("--restart-delay-ms=%d", spec.RestartDelayMs),
-		spec.RunnerCommand,
-		spec.EntrypointPath,
-	}
+type supervisedRunner struct {
+	s         *ProcessSupervisor
+	handle    BackgroundChildHandle
+	isPrimary bool
+}
 
-	spawnOne := func() BackgroundChildHandle {
+func (r *supervisedRunner) WaitForExit() int {
+	code := r.handle.WaitForExit()
+	r.s.mu.Lock()
+	delete(r.s.activeChildren, r.handle)
+	if r.isPrimary && r.s.primary == r.handle {
+		r.s.primary = nil
+	}
+	r.s.mu.Unlock()
+	return code
+}
+
+func (r *supervisedRunner) Kill() {
+	r.handle.Kill(syscall.SIGTERM)
+}
+
+type unstartedRunner struct{}
+
+func (unstartedRunner) WaitForExit() int { return 0 }
+func (unstartedRunner) Kill()            {}
+
+func (s *ProcessSupervisor) guardRestartDelay() time.Duration {
+	if s.deps.SupervisorRestartDelay > 0 {
+		return s.deps.SupervisorRestartDelay
+	}
+	return DefaultSupervisorRestartDelay
+}
+
+func (s *ProcessSupervisor) heartbeatDir() string {
+	return heartbeat.DefaultHeartbeatDir(func(key string) (string, bool) {
+		v, ok := s.deps.Env[key]
+		return v, ok
+	})
+}
+
+func (s *ProcessSupervisor) launchSuperviseLoop(spec SupervisedRunnerSpec, isPrimary bool) {
+	spawn := func() supervise.SupervisedChild {
 		s.mu.Lock()
+		defer s.mu.Unlock()
 		if s.shuttingDown {
-			s.mu.Unlock()
-			return nil
+			return unstartedRunner{}
 		}
-		handle := s.deps.Spawn.SpawnBackground(spec.RunnerCommand, args, cloneEnv(s.deps.Env))
+		handle := s.deps.Spawn.SpawnBackground(spec.RunnerCommand, []string{spec.EntrypointPath}, cloneEnv(s.deps.Env))
 		s.activeChildren[handle] = struct{}{}
 		if isPrimary {
 			s.primary = handle
 		}
-		s.mu.Unlock()
-
-		s.wg.Add(1)
-		go func() {
-			defer s.wg.Done()
-			handle.WaitForExit()
-			s.mu.Lock()
-			delete(s.activeChildren, handle)
-			s.mu.Unlock()
-		}()
-		return handle
+		return &supervisedRunner{s: s, handle: handle, isPrimary: isPrimary}
 	}
-
-	first := spawnOne()
-	if first == nil {
-		return
+	opts := supervise.Options{
+		Name:         spec.Name,
+		Spawn:        spawn,
+		HeartbeatDir: s.heartbeatDir(),
+		RestartDelay: time.Duration(spec.RestartDelayMs) * time.Millisecond,
+		Sleep:        s.deps.Sleep,
+		ShouldStop:   s.IsShuttingDown,
 	}
 
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		handle := first
-		for {
-			handle.WaitForExit()
-			s.mu.Lock()
-			if isPrimary && s.primary == handle {
-				s.primary = nil
-			}
-			stopping := s.shuttingDown
-			s.mu.Unlock()
-			if stopping {
-				return
-			}
-			s.deps.Log(fmt.Sprintf("supervise-runner[%s] exited — restarting in 5s...", spec.Name))
-			s.deps.Sleep(s.shutdownCtx, guardRestartDelay)
-			handle = spawnOne()
-			if handle == nil {
-				return
-			}
-		}
+		supervise.RunLoop(s.shutdownCtx, opts)
 	}()
 }
 
@@ -198,57 +211,51 @@ func (s *ProcessSupervisor) SupervisePrimaryRunner(spec SupervisedRunnerSpec) {
 	s.launchSuperviseLoop(spec, true)
 }
 
-func (s *ProcessSupervisor) StartMetricsExporter(runnerCommand string) {
-	metricsEntrypoint := ResolveEntrypoint(s.deps.Paths, BootEntrypoints.RunnerMetricsExporter)
-	guardRestartDelay := s.deps.SupervisorRestartDelay
-	if guardRestartDelay <= 0 {
-		guardRestartDelay = DefaultSupervisorRestartDelay
+func (s *ProcessSupervisor) StartMetricsExporter() {
+	port := s.deps.Env["OCTOGEE_RUNNER_METRICS_PORT"]
+	if port == "" {
+		port = defaultRunnerMetricsPort
 	}
-	args := []string{metricsEntrypoint}
-
-	spawnOne := func() BackgroundChildHandle {
-		s.mu.Lock()
-		if s.shuttingDown {
-			s.mu.Unlock()
-			return nil
-		}
-		handle := s.deps.Spawn.SpawnBackground(runnerCommand, args, cloneEnv(s.deps.Env))
-		s.activeChildren[handle] = struct{}{}
-		s.mu.Unlock()
-
-		s.wg.Add(1)
-		go func() {
-			defer s.wg.Done()
-			handle.WaitForExit()
-			s.mu.Lock()
-			delete(s.activeChildren, handle)
-			s.mu.Unlock()
-		}()
-		return handle
-	}
-
-	first := spawnOne()
-	if first == nil {
-		return
-	}
+	handler := exporter.NewHandler(exporter.Options{
+		Dir:         s.heartbeatDir(),
+		OpenClawDir: sysconfig.OpenClawDir(func(key string) string { return s.deps.Env[key] }),
+	})
 
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		handle := first
-		for {
-			handle.WaitForExit()
-			if s.IsShuttingDown() {
+		for !s.IsShuttingDown() {
+			err := serveRunnerMetrics(s.shutdownCtx, ":"+port, handler)
+			if err == nil {
 				return
 			}
-			s.deps.Log("runner-metrics-exporter exited — restarting in 5s...")
-			s.deps.Sleep(s.shutdownCtx, guardRestartDelay)
-			handle = spawnOne()
-			if handle == nil {
-				return
-			}
+			s.deps.Log(fmt.Sprintf("runner metrics on :%s failed (%s) — restarting in %s...", port, err, s.guardRestartDelay()))
+			s.deps.Sleep(s.shutdownCtx, s.guardRestartDelay())
 		}
 	}()
+}
+
+func serveRunnerMetrics(ctx context.Context, addr string, handler http.Handler) error {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}()
+	err = srv.Serve(ln)
+	if errors.Is(err, http.ErrServerClosed) {
+		<-stopped
+		return nil
+	}
+	_ = srv.Close()
+	return err
 }
 
 func (s *ProcessSupervisor) MarkExitingWithoutSignal() {
@@ -453,7 +460,7 @@ func StartAuxiliaryRunners(deps *BootDeps, supervisor *ProcessSupervisor, gatewa
 		})
 	}
 
-	supervisor.StartMetricsExporter(runnerCommand)
+	supervisor.StartMetricsExporter()
 
 	if gatewayClass == GatewayClassIsolated {
 		status, err := claudefirstrun.Stamp(supervisor.ShutdownContext(), deps.Paths.HomeDir, deps.Env["CLAUDE_CONFIG_DIR"], deps.Env["CLAUDE_BIN"])

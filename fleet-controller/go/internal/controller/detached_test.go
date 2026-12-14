@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
@@ -76,7 +77,8 @@ func testDetachedBoot(t *testing.T, d *deploymentReconciler, root platformstate.
 	slug := value(root.BuilderSlug)
 	restored := slug == "rearmed"
 	prior, from := "gw-previous-"+slug, "shared-"+slug
-	replaced := slug == "replaced" || slug == "interruption"
+	expired := slug == "expired" || slug == "expiredimage"
+	replaced := slug == "replaced" || slug == "interruption" || slug == "expiredimage"
 	instance := "4499"
 	if slug == "replaced" {
 		instance = "4502"
@@ -88,24 +90,41 @@ func testDetachedBoot(t *testing.T, d *deploymentReconciler, root platformstate.
 		instance = "4501"
 	}
 
+	if expired {
+		now := d.now
+		defer func() { d.now = now }()
+		d.now = func() time.Time { return time.UnixMilli(platformstate.JournalExpiry(12) + 1) }
+		instance = "4504"
+		if replaced {
+			instance = "4505"
+		}
+	}
 	computer := map[string]any{"gatewayId": prior, "instanceName": "original-computer", "instanceId": instance, "zone": "zone", "parkedAt": 1, "checkpoint": map[string]any{"outcome": "stale", "requestedAt": nil, "completedAt": nil}}
 	home := row{"computer": computer}
 	receipt := row{"uid": uid, "slug": slug, "sourceGatewayId": prior, "sharedGatewayId": from, "returnOperationId": "builder-return-" + prior + "-g1", "migrationId": "old-" + slug, "homeDiskId": m.home["id"], "homeDiskSource": m.home["source"], "instanceId": instance, "instanceName": computer["instanceName"], "zone": "zone", "cutoverCommittedAt": 9, "completedAt": 10}
+	if expired {
+		receipt["returnOperationId"] = "builder-return-" + prior + "-g2"
+		receipt["migrationId"] = "mig-builder-return-" + prior + "-g2:scheduler:2:claim:7"
+	}
 	if replaced {
 		receipt["instanceId"] = "100"
 		m.home["bootImage"] = row{"id": "101", "project": "project", "name": "sample", "homeId": m.home["id"], "previous": row{"id": "99"}, "homeAdmission": true, "operationId": "boot-" + prior + "-200-101", "sourceComputer": row{"gatewayId": prior, "instanceId": "200", "name": computer["instanceName"], "zone": "zone"}}
 		home["homeDisk"] = m.home
-		for _, o := range []struct {
-			from, to, image string
-			start           int
-		}{{"100", "200", "99", 12}, {"200", instance, "101", 17}} {
-			op := row{"id": "ship-" + slug + "-" + o.image, "kind": "prewarm-gateway", "status": "succeeded", "gatewayId": prior, "inputUid": uid, "input": row{"uid": uid, "gatewayId": prior, "generation": 1, "sourceSha": strings.Repeat("a", 40), "bootImageId": o.image}, "createdBy": "fixture", "createdAt": o.start - 1, "firstStartedAt": o.start, "startedAt": o.start, "completedAt": o.start + 3, "steps": []any{row{"name": "verify-prewarmed-computer", "status": "done", "detail": "instance=" + o.to + " bootImage=" + o.image, "completedAt": o.start + 1}}, "output": row{"prewarmState": "parked", "previousInstanceId": o.from, "instanceId": o.to, "bootImageId": o.image}}
-			if slug == "interruption" && o.image == "101" {
-				op["output"] = row{"prewarmState": "ineligible"}
-				op["steps"] = []any{}
-				op["startedAt"] = 19
+		if expired {
+			m.home["bootImage"].(row)["nativeSchedulerRetirement"] = maps.Clone(receipt)
+		} else {
+			for _, o := range []struct {
+				from, to, image string
+				start           int
+			}{{"100", "200", "99", 12}, {"200", instance, "101", 17}} {
+				op := row{"id": "ship-" + slug + "-" + o.image, "kind": "prewarm-gateway", "status": "succeeded", "gatewayId": prior, "inputUid": uid, "input": row{"uid": uid, "gatewayId": prior, "generation": 1, "sourceSha": strings.Repeat("a", 40), "bootImageId": o.image}, "createdBy": "fixture", "createdAt": o.start - 1, "firstStartedAt": o.start, "startedAt": o.start, "completedAt": o.start + 3, "steps": []any{row{"name": "verify-prewarmed-computer", "status": "done", "detail": "instance=" + o.to + " bootImage=" + o.image, "completedAt": o.start + 1}}, "output": row{"prewarmState": "parked", "previousInstanceId": o.from, "instanceId": o.to, "bootImageId": o.image}}
+				if slug == "interruption" && o.image == "101" {
+					op["output"] = row{"prewarmState": "ineligible"}
+					op["steps"] = []any{}
+					op["startedAt"] = 19
+				}
+				check(db.Journal.CreateOperation(ctx, op))
 			}
-			check(db.Journal.CreateOperation(ctx, op))
 		}
 	}
 	if restored {
@@ -115,8 +134,12 @@ func testDetachedBoot(t *testing.T, d *deploymentReconciler, root platformstate.
 	}
 	check(db.Users.Patch(ctx, uid, row{"home": home}, nil))
 	check(db.Users.SetFence(ctx, uid, "pendingNativeSchedulerRetirement", receipt, "absent"))
-	check(db.Journal.CreateOperation(ctx, row{"id": receipt["returnOperationId"], "kind": "migrate-user", "status": "succeeded", "createdAt": 1, "createdBy": "fixture", "steps": []any{}, "completedAt": 11, "output": row{"nativeSourcePark": row{"parked": "suspended"}}, "cutoverCommittedAt": 9, "inputUid": uid, "input": row{"uid": uid, "fromGatewayId": receipt["sourceGatewayId"], "toGatewayId": from}, "schedulerHandoff": row{"uid": uid, "slug": slug, "migrationId": receipt["migrationId"], "fromGatewayId": receipt["sourceGatewayId"], "toGatewayId": from}}))
+	if expired {
+		check(db.Users.CreatePlacementReceipt(ctx, uid, row{"leaseId": "previous", "generation": 2, "kind": "returned", "at": 12, "builderSlug": slug, "operationId": receipt["returnOperationId"], "gatewayId": prior, "sharedGatewayId": from, "operatorTerminated": false}))
+	} else {
+		check(db.Journal.CreateOperation(ctx, row{"id": receipt["returnOperationId"], "kind": "migrate-user", "status": "succeeded", "createdAt": 1, "createdBy": "fixture", "steps": []any{}, "completedAt": 11, "output": row{"nativeSourcePark": row{"parked": "suspended"}}, "cutoverCommittedAt": 9, "inputUid": uid, "input": row{"uid": uid, "fromGatewayId": receipt["sourceGatewayId"], "toGatewayId": from}, "schedulerHandoff": row{"uid": uid, "slug": slug, "migrationId": receipt["migrationId"], "fromGatewayId": receipt["sourceGatewayId"], "toGatewayId": from}}))
 
+	}
 	v := &detachedFixture{firstVMFixture: m}
 	v.state = compute.VmDescription{ID: instance, Name: "original-computer", Zone: "zone", Status: "SUSPENDED", InternalIP: "10.0.0.4", MachineType: "e2-standard-4", ProvisioningModel: compute.ProvisioningStandard, MetadataFingerprint: "finger", Labels: map[string]string{"octogee-owner-uid": uid, "octogee-environment": "test", "purpose": "octogee-computer", "octogee-gateway-id": prior}, Metadata: map[string]string{"gateway-id": prior, "octogee-owner-uid": uid}, ServiceAccounts: []compute.ServiceAccount{{Email: "fixture", Scopes: []string{"https://www.googleapis.com/auth/cloud-platform", "https://www.googleapis.com/auth/userinfo.email"}}}}
 	d.vm = v

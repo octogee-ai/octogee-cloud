@@ -3,7 +3,6 @@ package leader
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -19,10 +18,6 @@ type fakeLeaseTransport struct {
 	forceConflict bool
 	forceError    error
 	requests      []string
-}
-
-func (t *fakeLeaseTransport) OpenStream(_ context.Context, _ kube.HTTPRequest) (io.ReadCloser, error) {
-	return nil, context.Canceled
 }
 
 func (t *fakeLeaseTransport) Request(_ context.Context, req kube.HTTPRequest) (*kube.HTTPResponse, error) {

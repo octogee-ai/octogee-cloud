@@ -8,7 +8,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 
@@ -63,24 +62,16 @@ func TestComputeChartFingerprintAndSharedIntent(t *testing.T) {
 	}
 }
 
-func TestBuildUpgradeArgsAndHobbyValidation(t *testing.T) {
-	relNum := 3
+func TestBuildUpgradeArgsForAnIsolatedGateway(t *testing.T) {
 	args, err := BuildUpgradeArgs(UpsertInstanceOpts{
 		Namespace:                   "octogee",
-		GatewayID:                   "hobby-slot-0123456789ab",
+		GatewayID:                   "gw-s-0a1b2c3d",
 		ImageRepository:             "ghcr.io/octogee-ai/gateway",
 		ImageTag:                    "12345",
 		ChartPath:                   "/charts/octogee-gateway",
 		GatewayClass:                "isolated",
 		DeploymentIntentFingerprint: strings.Repeat("c", 64),
-		HobbyCheckpoint: &HobbyCheckpointPod{
-			SlotID:        "hobby-slot-0123456789ab",
-			Mode:          "cold",
-			ReleaseNumber: &relNum,
-			Zone:          "us-central1-a",
-			MachineFamily: "n2",
-		},
-	}, "octogee-gw-hobby-slot-0123456789ab", "10m", "")
+	}, "octogee-gw-gw-s-0a1b2c3d", "10m", "")
 	if err != nil {
 		t.Fatalf("BuildUpgradeArgs failed: %v", err)
 	}
@@ -90,34 +81,11 @@ func TestBuildUpgradeArgsAndHobbyValidation(t *testing.T) {
 		"--force-conflicts",
 		"--take-ownership",
 		"--set-string imageTag=12345",
-		"--set-string rollStrategy=surge",
-		"--set-string computeClass=Balanced",
+		"--wait",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("missing %q in args: %s", want, joined)
 		}
-	}
-	if slices.Contains(args, "--wait") {
-		t.Fatalf("hobbyCheckpoint upgrade should omit --wait: %v", args)
-	}
-
-	_, badErr := BuildUpgradeArgs(UpsertInstanceOpts{
-		Namespace:       "octogee",
-		GatewayID:       "hobby-slot-0123456789ab",
-		ImageRepository: "repo",
-		ImageTag:        "tag",
-		ChartPath:       "/chart",
-		GatewayClass:    "shared",
-		HobbyCheckpoint: &HobbyCheckpointPod{
-			SlotID:        "hobby-slot-0123456789ab",
-			Mode:          "cold",
-			ReleaseNumber: &relNum,
-			Zone:          "us-central1-a",
-			MachineFamily: "n2",
-		},
-	}, "rel", "10m", "")
-	if badErr == nil {
-		t.Fatal("expected error when hobbyCheckpoint used with shared gatewayClass")
 	}
 }
 

@@ -45,7 +45,7 @@ func TestNativeRsyncSharedUpgrade(t *testing.T) {
 	write("customers/alice/IDENTITY.md", "original")
 	write("applied-fingerprints.json", `{"alice":"abcdefabcdef0123"}`)
 	write("secrets/mattermost-accounts.json", `{"alice-coach":"fixture"}`)
-	write("openclaw.json", fmt.Sprintf(`{"agents":{"entries":{"octogee-alice-coach":{"workspace":%q}}},"channels":{"mattermost":{"accounts":{"alice-coach":{}}}},"bindings":[{"agentId":"octogee-alice-coach","match":{"channel":"mattermost","accountId":"alice-coach"}}]}`, filepath.Join(src, "customers/alice")))
+	write("openclaw.json", fmt.Sprintf(`{"agents":{"entries":{"octogee-alice-coach":{"workspace":%q}}},"channels":{"mattermost":{"accounts":{"alice-coach":{"allowFrom":["abcdefghijklmnopqrstuvwxyz"],"groupAllowFrom":["abcdefghijklmnopqrstuvwxyz"]}}}},"bindings":[{"agentId":"octogee-alice-coach","match":{"channel":"mattermost","accountId":"alice-coach"}}]}`, filepath.Join(src, "customers/alice")))
 	write("fixture", "fixture")
 	pub, key := testEd25519Pair(t)
 	call := signedTransferCall(t, key)

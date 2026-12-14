@@ -192,6 +192,9 @@ func (m *mockTokenStore) RevokeGatewayToken(_ context.Context, _, _ string, _ in
 	m.revoked = true
 	return true, nil
 }
+func (m *mockTokenStore) DeleteExpiredOwnerTokens(_ context.Context, _ string, _ int64) error {
+	return nil
+}
 func (m *mockTokenStore) RevokeOwnerGatewayTokens(_ context.Context, _, _ string, _ int64) error {
 	return nil
 }

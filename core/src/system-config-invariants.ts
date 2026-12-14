@@ -817,14 +817,131 @@ function forceAgentToolPolicy(config: JsonObject, agent: JsonObject, agentId: st
   tools.toolsBySender = userToolsBySenderPolicy(config, agentId);
 }
 
+const SHARED_GATEWAY_AGENT_ENTRY_FIELDS: readonly (readonly string[])[] = [
+  ["id"],
+  ["workspace"],
+  ["agentDir"],
+  ["model"],
+  ["bootstrapMaxChars"],
+  ["bootstrapTotalMaxChars"],
+  ["thinkingDefault"],
+  ["verboseDefault"],
+  ["timeoutSeconds"],
+  ["name"],
+  ["persona"],
+  ["identity", "name"],
+  ["identity", "emoji"],
+];
+
+const MATTERMOST_ID = /^[a-z0-9]{26}$/u;
+
+function copyField(source: JsonObject, target: JsonObject, field: readonly string[]): void {
+  let value: unknown = source;
+  for (const key of field) {
+    const object = asObject(value);
+    if (!object || !Object.prototype.hasOwnProperty.call(object, key)) return;
+    value = object[key];
+  }
+  let parent = target;
+  for (const key of field.slice(0, -1)) {
+    const child = asObject(parent[key]) ?? {};
+    parent[key] = child;
+    parent = child;
+  }
+  parent[field[field.length - 1]!] = structuredClone(value);
+}
+
+export function stripSharedGatewayAgentEntry(
+  entry: Record<string, unknown>,
+  platformMemorySearch?: Record<string, unknown>,
+): { entry: Record<string, unknown>; dropped: string[] } {
+  const agent: JsonObject = {};
+  for (const field of SHARED_GATEWAY_AGENT_ENTRY_FIELDS) copyField(entry, agent, field);
+  if (Object.prototype.hasOwnProperty.call(entry, "tools")) agent.tools = structuredClone(entry.tools);
+  if (typeof entry.default === "boolean") agent.default = entry.default;
+  if (typeof entry.cwd === "string" && entry.cwd === entry.workspace) agent.cwd = entry.cwd;
+  if (platformMemorySearch) {
+    if (Object.prototype.hasOwnProperty.call(entry, "memory") && isDeepStrictEqual(entry.memory, { search: platformMemorySearch })) {
+      agent.memory = structuredClone(entry.memory);
+    }
+    if (Object.prototype.hasOwnProperty.call(entry, "memorySearch") && isDeepStrictEqual(entry.memorySearch, platformMemorySearch)) {
+      agent.memorySearch = structuredClone(entry.memorySearch);
+    }
+  }
+  return { entry: agent, dropped: droppedFieldNames(entry, agent) };
+}
+
+function droppedFieldNames(before: Record<string, unknown>, after: JsonObject): string[] {
+  return Object.entries(before).flatMap(([key, value]) => {
+    if (!Object.prototype.hasOwnProperty.call(after, key)) return [key];
+    const inner = asObject(value);
+    if (!inner || key === "tools") return [];
+    const kept = asObject(after[key]) ?? {};
+    return Object.keys(inner).filter((sub) => !Object.prototype.hasOwnProperty.call(kept, sub)).map((sub) => `${key}.${sub}`);
+  }).sort();
+}
+
 export function reconcileSharedGatewayAgentEntry(
   agentId: string,
   entry: Record<string, unknown>,
 ): Record<string, unknown> {
-  const agent = structuredClone(entry);
+  const agent = stripSharedGatewayAgentEntry(entry).entry;
+  delete agent.default;
+  delete agent.cwd;
+  const sourceTools = asObject(entry.tools);
+  agent.tools = sourceTools && Object.prototype.hasOwnProperty.call(sourceTools, "deny")
+    ? { deny: structuredClone(sourceTools.deny) }
+    : {};
   forceAgentWorkspaceOnly(agent);
   forceAgentToolPolicy({}, agent, agentId);
+  if (parseAgentId(agentId).kind === "project") (agent.tools as JsonObject).exec = { mode: "deny", host: "node" };
   return agent;
+}
+
+const MATTERMOST_CHATMODES = new Set(["oncall", "onmessage", "onchar"]);
+const MATTERMOST_GROUP_MENTION_FIELDS = ["requireMention", "requireMentionInBotThreads"];
+
+function mattermostChannelPolicy(account: Record<string, unknown>): JsonObject {
+  const policy: JsonObject = {};
+  if (typeof account.chatmode === "string" && MATTERMOST_CHATMODES.has(account.chatmode)) policy.chatmode = account.chatmode;
+  if (typeof account.requireMention === "boolean") policy.requireMention = account.requireMention;
+  if (account.groups === null) policy.groups = null;
+  const groups = asObject(account.groups);
+  if (groups) {
+    policy.groups = Object.fromEntries(Object.entries(groups).flatMap(([channelId, group]) => {
+      const entry = asObject(group);
+      if (!entry || (channelId !== "*" && !MATTERMOST_ID.test(channelId))) return [];
+      return [[channelId, Object.fromEntries(MATTERMOST_GROUP_MENTION_FIELDS
+        .filter((key) => typeof entry[key] === "boolean").map((key) => [key, entry[key]]))]];
+    }));
+  }
+  return policy;
+}
+
+export function reconcileSharedGatewayMattermostAccount(
+  account: Record<string, unknown>,
+): { account: Record<string, unknown>; repairable: boolean } {
+  const out: JsonObject = {
+    dmPolicy: "disabled",
+    groupPolicy: "open",
+    threadSessionScope: "channel",
+    commands: { native: false },
+  };
+  for (const key of ["botToken", "baseUrl"]) {
+    if (Object.prototype.hasOwnProperty.call(account, key)) out[key] = structuredClone(account[key]);
+  }
+  for (const key of ["allowFrom", "groupAllowFrom"]) {
+    const ids = mattermostUserIds(account[key]);
+    if (ids.length === 0) return { account: { ...out, groupPolicy: "disabled" }, repairable: false };
+    out[key] = ids;
+  }
+  if (typeof account.enabled === "boolean") out.enabled = account.enabled;
+  return { account: { ...out, ...mattermostChannelPolicy(account) }, repairable: true };
+}
+
+function mattermostUserIds(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return [...new Set(value.filter((id): id is string => typeof id === "string" && MATTERMOST_ID.test(id)))];
 }
 
 export function reconcileIsolatedGatewayAgentEntry(

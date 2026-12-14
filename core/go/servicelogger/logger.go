@@ -92,7 +92,7 @@ var reservedKeys = map[string]struct{}{
 	"hostname":  {},
 }
 
-var safeIdentityKeys = []string{
+var safeIdentityKeys = [...]string{
 	"builderSlug",
 	"gatewayId",
 	"operationId",
@@ -271,37 +271,46 @@ func (l *Logger) emit(ctx context.Context, level Level, message string, fields F
 		return
 	}
 
-	merged := Fields{}
+	var contextFields Fields
+	if ctx != nil {
+		contextFields, _ = ctx.Value(contextKey{}).(Fields)
+	}
+	record := Fields{}
 	if gatewayID := l.cfg.getenv("GATEWAY_ID"); gatewayID != "" {
-		merged["gatewayId"] = gatewayID
+		record["gatewayId"] = gatewayID
 	}
-	maps.Copy(merged, l.bindings)
-	if ctxFields := ContextFields(ctx); len(ctxFields) > 0 {
-		maps.Copy(merged, ctxFields)
-	}
-	maps.Copy(merged, fields)
-
-	safe := make(Fields, len(merged))
-	for k, v := range merged {
-		if _, reserved := reservedKeys[k]; reserved {
-			continue
+	for _, source := range [...]Fields{l.bindings, contextFields, fields} {
+		for k, v := range source {
+			if _, reserved := reservedKeys[k]; !reserved {
+				record[k] = v
+			}
 		}
-		safe[k] = v
+	}
+
+	var preserved [len(safeIdentityKeys) + 1]string
+	for i, key := range safeIdentityKeys {
+		if raw, ok := record[key].(string); ok && isSafeIdentity(raw) {
+			preserved[i] = raw
+		}
+	}
+	if migrationID, ok := record["migrationId"].(string); ok && strings.HasPrefix(migrationID, "mig-") && isSafeIdentity(migrationID[len("mig-"):]) {
+		preserved[len(safeIdentityKeys)] = migrationID
 	}
 
 	keepLong := l.keepLongTokens()
-	redactedAny := RedactStructuredSecrets(safe, keepLong)
-	record, _ := redactedAny.(Fields)
-	if record == nil {
-		record = Fields{}
-	}
-
-	for _, key := range safeIdentityKeys {
-		if raw, ok := safe[key].(string); ok && safeIdentityValueRegex.MatchString(raw) {
-			record[key] = raw
+	for k, v := range record {
+		if isCredentialField(k) {
+			record[k] = redactedText
+		} else {
+			record[k] = RedactStructuredSecrets(v, keepLong)
 		}
 	}
-	if migrationID, ok := safe["migrationId"].(string); ok && safeMigrationIDRegex.MatchString(migrationID) {
+	for i, key := range safeIdentityKeys {
+		if preserved[i] != "" {
+			record[key] = preserved[i]
+		}
+	}
+	if migrationID := preserved[len(safeIdentityKeys)]; migrationID != "" {
 		record["migrationId"] = migrationID
 	}
 

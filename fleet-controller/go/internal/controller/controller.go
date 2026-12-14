@@ -809,19 +809,6 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 		FetchFleetState: client.FetchFleetState,
 		OwnsEviction:    func(_ context.Context, id string) (bool, error) { return isolated[id], nil },
 		EvictSlug:       d.evictDeparted,
-		ReadAssignedSlugs: func(ctx context.Context, id string) ([]string, error) {
-			users, err := store.Users.ListByGateway(ctx, id, platformstate.IsolatedGatewayFilter{})
-			if err != nil {
-				return nil, err
-			}
-			var slugs []string
-			for _, u := range users {
-				if u.Slug != nil && u.Gateway != nil && u.Gateway.GatewayID == id {
-					slugs = append(slugs, *u.Slug)
-				}
-			}
-			return slugs, nil
-		},
 		WriteHeartbeat: func(ctx context.Context, id string, rec heartbeat.GatewayHeartbeatRecord) error {
 			report := heartbeatReport(id, namespace, rec)
 			if runtime := records[id]; value(runtime.Runtime) == "gce-vm" {
@@ -832,6 +819,7 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 			}
 			return store.FleetRegistry.RecordHeartbeat(ctx, id, report)
 		},
+		ReadAssignedSlugs: store.Users.ListSlugsByGateway,
 		ListActiveMigrations: func(ctx context.Context) ([]heartbeat.ActiveMigrationSource, error) {
 			ops, err := store.Journal.ListOperationsByKind(ctx, "migrate-user", "pending", "running")
 			if err != nil {

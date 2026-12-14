@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/fleetbroker"
@@ -146,6 +147,8 @@ func storeExport(ctx context.Context, tx *platformstate.Store, o *AgentImportOwn
 	}
 	return tx.Jobs.PutAgentImportPointer(ctx, o.UID, "export-latest", platformstate.AgentImportPointer{ImportID: key})
 }
+
+const exportTransferLimit = 5 * time.Minute
 
 func exportError(w http.ResponseWriter, err error) {
 	if errors.Is(err, errExportUnavailable) {
@@ -288,20 +291,28 @@ func mountExports(mux *http.ServeMux, d AgentImportDeps) {
 			return
 		}
 		path := "agent-imports/" + o.UID + "/" + id + "/export.json"
+		deadline := time.Now().Add(exportTransferLimit)
+		ctl := http.NewResponseController(w)
+		if ctl.SetReadDeadline(deadline) != nil || ctl.SetWriteDeadline(deadline) != nil {
+			server.WriteError(w, 503, "export_store_unavailable")
+			return
+		}
+		ctx, cancel := context.WithDeadline(r.Context(), deadline)
+		defer cancel()
 		if r.Method == "PUT" {
 			size := r.ContentLength
 			if rec.Status != "previewed" || !strings.HasPrefix(r.Header.Get("Content-Type"), "application/octet-stream") || size <= 0 || size > server.HugeExportBodyBytes {
 				exportError(w, errExportUnavailable)
 				return
 			}
-			if blobs.SaveStream(r.Context(), path, http.MaxBytesReader(w, r.Body, size), size, "application/json", "0") != nil {
+			if blobs.SaveStream(ctx, path, http.MaxBytesReader(w, r.Body, size), size, "application/json", "0") != nil {
 				exportError(w, errExportUnavailable)
 				return
 			}
 			w.WriteHeader(204)
 			return
 		}
-		body, size, err := blobs.OpenStream(r.Context(), path)
+		body, size, err := blobs.OpenStream(ctx, path)
 		if err != nil {
 			server.WriteError(w, 404, "not_found")
 			return

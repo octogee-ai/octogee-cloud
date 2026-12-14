@@ -122,7 +122,7 @@ func TestRetirementCustody(t *testing.T) {
 			case "wrong-owner":
 				u.UID = "other"
 			}
-			plan, err := retirementProof(u, vm, "next", &prior, ops, 60)
+			plan, err := retirementProof(u, vm, "next", &prior, ops, nil, 60)
 			if (err == nil) != accepted {
 				t.Fatalf("expected admission %v, error %v", accepted, err)
 			}
@@ -157,7 +157,7 @@ func TestRetireOriginalScheduler(t *testing.T) {
 	for _, kind := range []string{"success", "disk", "image", "missing-provider-proof", "wrong-instance", "undrained", "wrong-ack", "wrong-phase", "replaced-after", "changed-claim"} {
 		t.Run(kind, func(t *testing.T) {
 			u, prior, _ := retirementFixture()
-			plan, err := retirementProof(u, fixtureRecord{"instanceName": "vm", "zone": "z", "instanceId": "201"}, "next", &prior, []history{parked("100", "200", "408", 12), gap("200", "201", "409", 16)}, 60)
+			plan, err := retirementProof(u, fixtureRecord{"instanceName": "vm", "zone": "z", "instanceId": "201"}, "next", &prior, []history{parked("100", "200", "408", 12), gap("200", "201", "409", 16)}, nil, 60)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -205,6 +205,129 @@ func TestRetireOriginalScheduler(t *testing.T) {
 			})
 			if (err == nil) != (kind == "success") || (calls == 1) != call {
 				t.Fatalf("unexpected result calls=%d err=%v", calls, err)
+			}
+		})
+	}
+}
+
+func TestExpiredReturnCustody(t *testing.T) {
+	for _, kind := range []string{
+		"original", "explicit", "legacy", "fresh", "boundary", "no-placement", "ambiguous", "later-attempt",
+		"wrong-owner", "wrong-slug", "wrong-target", "wrong-generation", "old-lease", "bad-cutover", "incomplete",
+		"wrong-source", "wrong-shared", "wrong-operation", "retired", "bad-time", "before-return", "before-activation", "before-request", "bad-claim", "late-claim", "bad-attempt", "different-id", "non-canonical",
+		"other-disk", "other-zone", "other-name", "implicit", "historical", "contradiction", "loop", "wrong-boot", "failed-journal", "foreign-journal",
+	} {
+		t.Run(kind, func(t *testing.T) {
+			u, prior, image := retirementFixture()
+			r := u.Fences.PendingNativeSchedulerRetirement
+			r["migrationId"] = "mig-builder-return-old-g1:scheduler:2:claim:7"
+			prior.SchedulerHandoff["migrationId"] = r["migrationId"]
+			var op *history
+			p := fixtureRecord{"kind": "returned", "leaseId": "previous", "generation": int32(1), "builderSlug": "alice", "gatewayId": "old", "sharedGatewayId": "shared-b", "operationId": prior.ID, "at": int64(12)}
+			placements := []fixtureRecord{p, {"kind": "activated", "leaseId": "previous", "generation": int32(1), "builderSlug": "alice", "gatewayId": "old", "at": int64(6)}}
+			vm := fixtureRecord{"instanceId": "100", "instanceName": "vm", "zone": "z"}
+			now := platformstate.JournalExpiry(12) + 1
+			accept := false
+			switch kind {
+			case "original":
+				accept = true
+			case "fresh":
+				now = platformstate.JournalExpiry(10) - 1
+			case "boundary":
+				now--
+			case "no-placement":
+				placements = nil
+			case "ambiguous":
+				placements = append(placements, maps.Clone(p))
+			case "later-attempt":
+				placements[1]["generation"] = int32(2)
+			case "wrong-owner":
+				u.UID = "another"
+			case "wrong-slug":
+				p["builderSlug"] = "other"
+			case "wrong-target":
+				u.ActivationLease["targetGatewayId"] = "another"
+			case "wrong-generation":
+				u.ActivationLease["generation"] = float64(3)
+			case "old-lease":
+				u.ActivationLease["leaseId"] = "previous"
+			case "bad-cutover":
+				r["cutoverCommittedAt"] = 11
+			case "incomplete":
+				delete(r, "completedAt")
+			case "wrong-source":
+				p["gatewayId"] = "elsewhere"
+			case "wrong-shared":
+				p["sharedGatewayId"] = "shared-c"
+			case "wrong-operation":
+				p["operationId"] = "other"
+			case "retired":
+				p["retirementOperationId"] = "retire-old"
+			case "bad-time":
+				p["at"] = 8
+			case "before-return":
+				u.ActivationLease["requestedAt"] = float64(11)
+			case "before-activation":
+				placements[1]["at"] = int64(8)
+			case "before-request":
+				p["requestedAt"] = int64(8)
+			case "bad-claim":
+				r["migrationId"] = "mig-builder-return-old-g1:scheduler:1:claim:07"
+			case "late-claim":
+				r["migrationId"] = "mig-builder-return-old-g1:scheduler:1:claim:10"
+			case "bad-attempt":
+				r["migrationId"] = "mig-builder-return-old-g1:scheduler:0:claim:7"
+			case "different-id":
+				r["migrationId"] = "mig-builder-return-other-g1:scheduler:2:claim:7"
+			case "non-canonical":
+				r["returnOperationId"] = "builder-return-old-g01"
+				p["operationId"] = r["returnOperationId"]
+			case "other-disk":
+				u.Home.HomeDisk["source"] = "other"
+			case "other-zone":
+				vm["zone"] = "other"
+			case "other-name":
+				vm["instanceName"] = "other"
+			case "failed-journal":
+				prior.Status = "failed"
+				op = &prior
+			case "foreign-journal":
+				prior.InputUID = pointerTo("another")
+				op = &prior
+			default:
+				vm["instanceId"] = "201"
+				image["nativeSchedulerRetirement"] = maps.Clone(r)
+				switch kind {
+				case "explicit":
+					accept = true
+				case "legacy":
+					delete(image, "nativeSchedulerRetirement")
+					image["legacySchedulerRetirement"] = maps.Clone(r)
+					accept = true
+				case "implicit":
+					delete(image, "nativeSchedulerRetirement")
+					image["sourceComputer"].(fixtureRecord)["instanceId"] = "100"
+					image["operationId"] = "boot-old-100-409"
+				case "historical":
+					delete(image, "nativeSchedulerRetirement")
+				case "contradiction":
+					image["legacySchedulerRetirement"] = fixtureRecord{"uid": "other"}
+				case "loop":
+					vm["instanceId"] = "200"
+				case "wrong-boot":
+					image["operationId"] = "boot-old-200-410"
+				default:
+					t.Fatal("unhandled case")
+				}
+			}
+			ops := []history{parked("100", "200", "408", 12), parked("200", "201", "409", 16)}
+			plan, err := retirementProof(u, vm, "next", op, ops, placements, now)
+			if accept {
+				if err != nil || plan == nil || plan.Window != nil || plan.Instance != vm["instanceId"] || plan.Receipt["migrationId"] != r["migrationId"] || kind != "original" && plan.ImageID != "409" {
+					t.Fatalf("lost scheduler proof: %+v err=%v", plan, err)
+				}
+			} else if err != errRetirement || plan != nil {
+				t.Fatalf("accepted conflicting evidence: %+v err=%v", plan, err)
 			}
 		})
 	}

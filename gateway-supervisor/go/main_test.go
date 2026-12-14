@@ -8,8 +8,6 @@ import (
 
 func TestResolveDispatch(t *testing.T) {
 	supported := []string{
-		"supervise-runner",
-		"runner-metrics-exporter",
 		"secret-resolver",
 		"clean-user-project-placeholders",
 		"claim-ephemeral-writer",
