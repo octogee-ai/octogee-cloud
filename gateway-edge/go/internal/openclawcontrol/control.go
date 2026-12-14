@@ -1971,7 +1971,7 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 			limit := MaxBrowserWSFrameBytes
 			if mobile != nil {
 				mu.Lock()
-				if installed != nil {
+				if installed != nil && mobile.Role() == "node" {
 					limit = MaxUpstreamWSFrameBytes
 				}
 				mu.Unlock()
@@ -2040,7 +2040,7 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 				continue
 			}
 			cat := RpcCategoryOf(method)
-			if mobile == nil && cat != CategoryRead && cat != CategoryApprovalRead {
+			if cat != CategoryRead && cat != CategoryApprovalRead {
 				if denial := WorkspaceServingDenial(s.opts.WorkspaceServing()); denial != "" {
 					_ = browser.WriteText(PolicyErrorJSON(id, denial))
 					s.recordPolicy(denial)
@@ -2057,17 +2057,9 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 					_, err := os.Stat(filepath.Join(openclawDir, "system_config.freeze.json"))
 					frozen = err == nil
 				}
-				invCtx := InvariantContext{
-					GatewayClass:    s.opts.GatewayClass,
-					GatewayID:       sess.GatewayID,
-					APIOrigin:       s.opts.APIOrigin,
-					ControlIdentity: s.opts.Getenv("OPENCLAW_CONTROL_IDENTITY"),
-					OwnerUID:        sess.UID,
-					WorkspaceSlug:   sess.WorkspaceSlug,
-				}
 				dec = EvaluateOpenClawControlRPC(frame, RpcPolicyContext{
 					InstalledMethods: inst,
-					InvariantContext: invCtx,
+					InvariantEnv:     s.opts.Getenv,
 					CurrentConfig:    curCfg,
 					ConfigFrozen:     frozen,
 				}, !perUser || admin)

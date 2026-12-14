@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
+import { loadAppliedFingerprints, saveAppliedFingerprints } from "../lib/applied-fingerprint-store.js";
 import {
   CLONE_RETRY_DELAYS_MS,
   buildFleetHealthResponse,
@@ -27,6 +28,7 @@ import {
   permanentConfigPatchRetryReady,
   createMountRefusalReader,
   ensureImportedCheckoutsOnly,
+  settleImportedAccountVerification,
   ensureUserCheckoutsOnly,
   importedRuntimeAccountsEnabled,
   NEEDS_FULL_ATTACH_FINGERPRINT,
@@ -410,6 +412,57 @@ describe("ensureUserCheckoutsOnly — the pending-clone retry lane", () => {
       nextAt: 1_000 + cloneRetryDelayMs(3),
       fingerprint: "fp1",
     });
+  });
+});
+
+describe("settleImportedAccountVerification", () => {
+  const desired = "0123456789abcdef";
+  const verifyAfterRestart = async (applied: string, matchesMount: boolean) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "octogee-account-verify-"));
+    const file = path.join(dir, "applied-fingerprints.json");
+    try {
+      saveAppliedFingerprints(file, new Map([["chris", applied]]));
+      const appliedFp = loadAppliedFingerprints(file);
+      const hooks = createReconcileConvergenceHooks({
+        userSource: async () => new Map(), appliedFp, cloneRetry: new Map(), persistAppliedFp: () => saveAppliedFingerprints(file, appliedFp),
+      });
+      const mattermostAccountsMatchMount = vi.fn(async () => matchesMount);
+      const outcome = await settleImportedAccountVerification(
+        { mattermostAccountsMatchMount },
+        { uid: "uid-chris", slug: "chris", applied: appliedFp.get("chris"), desired, log: vi.fn() },
+        hooks,
+      );
+      return { outcome, mattermostAccountsMatchMount, recorded: appliedFp.get("chris"), persisted: loadAppliedFingerprints(file).get("chris") };
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  it("records the real fingerprint without a mount when the persisted marker's accounts allow only the owner", async () => {
+    const result = await verifyAfterRestart(`${desired}!accounts-verify-pending`, true);
+    expect(result.mattermostAccountsMatchMount).toHaveBeenCalledExactlyOnceWith("uid-chris", "chris");
+    expect(result.outcome).toBe("noop");
+    expect(result.persisted).toBe(desired);
+  });
+
+  it("requires a full mount when the accounts allow anyone but the owner alone", async () => {
+    const result = await verifyAfterRestart(`${desired}!accounts-verify-pending`, false);
+    expect(result.outcome).toBeNull();
+    expect(result.recorded).toBe(NEEDS_FULL_ATTACH_FINGERPRINT);
+    expect(result.persisted).toBeUndefined();
+  });
+
+  it("hands a verified pending-clone marker to the checkout-only lane", async () => {
+    const result = await verifyAfterRestart(`${pendingCloneAppliedFingerprint(desired)}!accounts-verify-pending`, true);
+    expect(result.outcome).toBeNull();
+    expect(result.persisted).toBe(pendingCloneAppliedFingerprint(desired));
+  });
+
+  it("does not check accounts without the marker", async () => {
+    const result = await verifyAfterRestart(desired, true);
+    expect(result.mattermostAccountsMatchMount).not.toHaveBeenCalled();
+    expect(result.outcome).toBeNull();
+    expect(result.persisted).toBe(desired);
   });
 });
 
