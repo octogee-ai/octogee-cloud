@@ -77,7 +77,8 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			t.Fatal("missing pending placement")
 		}
 		if operator {
-			check(db.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"managedBy": "operator"}}, nil))
+			// An explicit user pin and a gateway with no override resolve to the same default cell.
+			check(db.Users.Patch(ctx, uid, map[string]any{"agentStoreShardId": "agent_store_01", "openclaw": map[string]any{"managedBy": "operator"}}, nil))
 			id, err = db.Journal.EnqueueOperation(ctx, map[string]any{"kind": "migrate-user", "status": "pending", "createdAt": 100, "createdBy": "fixture", "inputUid": uid, "gatewayId": to, "input": map[string]any{"source": "operator-isolated-gateway", "uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": to}, "steps": []any{}})
 			check(err)
 			testOperatorPrelaunch(t, db, to, priv)
