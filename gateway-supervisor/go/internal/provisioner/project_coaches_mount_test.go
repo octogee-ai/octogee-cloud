@@ -135,3 +135,40 @@ func TestGithubProjectAgentWorksInItsRestoredWorkspace(t *testing.T) {
 		t.Fatalf("a GitHub-backed project agent must work where its workspace is restored and saved: %v", entries)
 	}
 }
+
+func TestMountRecordsACompletedProjectAgentRestore(t *testing.T) {
+	for name, remote := range map[string]map[string]string{
+		"stored memory": {"app1/AGENTS.md": "guide", "app1/IDENTITY.md": "identity", "app1/memory/notes.md": "remembered"},
+		"empty project": {"other/AGENTS.md": "guide"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l, snap, workspace := githubAgentMount(t, projectAgentRepoServer(t, remote, http.StatusOK), &mountProbeRPC{})
+			if err := l.applyUserMountConfigPatch(t.Context(), snap); !errors.Is(err, errMountProbeStop) {
+				t.Fatalf("mount must reach the config patch: %v", err)
+			}
+			marker, err := os.ReadFile(filepath.Join(filepath.Dir(workspace), ".app1.restored"))
+			if err != nil || string(marker) != "{\"version\":1,\"project\":\"app1\"}\n" {
+				t.Fatalf("a completed restore must be recorded: %q %v", marker, err)
+			}
+		})
+	}
+}
+
+func TestMountMergesStoredMemoryIntoAnUnrecordedWorkspace(t *testing.T) {
+	lookup := projectAgentRepoServer(t, map[string]string{
+		"app1/AGENTS.md": "guide", "app1/IDENTITY.md": "identity", "app1/memory/notes.md": "remembered",
+	}, http.StatusOK)
+	l, snap, workspace := githubAgentMount(t, lookup, &mountProbeRPC{})
+	coachWrite(t, filepath.Join(workspace, "AGENTS.md"), "template")
+	coachWrite(t, filepath.Join(workspace, "IDENTITY.md"), "template")
+
+	if err := l.applyUserMountConfigPatch(t.Context(), snap); !errors.Is(err, errMountProbeStop) {
+		t.Fatalf("mount must reach the config patch: %v", err)
+	}
+	if raw, err := os.ReadFile(filepath.Join(workspace, "memory", "notes.md")); err != nil || string(raw) != "remembered" {
+		t.Fatalf("stored memory must be restored into a workspace with no recorded restore: %q %v", raw, err)
+	}
+	if raw, _ := os.ReadFile(filepath.Join(workspace, "AGENTS.md")); string(raw) != "template" {
+		t.Fatalf("local files are never overwritten: %q", raw)
+	}
+}

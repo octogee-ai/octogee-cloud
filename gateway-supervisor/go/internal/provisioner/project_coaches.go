@@ -111,7 +111,11 @@ func (l *LifecycleService) restoreProjectCoaches(ctx context.Context, slug strin
 		if err != nil {
 			return err
 		}
-		if files["AGENTS.md"] == nil || files["IDENTITY.md"] == nil {
+		recorded, err := coachRestoreRecorded(local, slug, project)
+		if err != nil {
+			return err
+		}
+		if files["AGENTS.md"] == nil || files["IDENTITY.md"] == nil || !recorded {
 			missing = append(missing, project)
 		}
 	}
@@ -127,13 +131,15 @@ func (l *LifecycleService) restoreProjectCoaches(ctx context.Context, slug strin
 			if err != nil {
 				return err
 			}
-			if len(files) == 0 {
-				continue
-			}
 			if err := current(ctx); err != nil {
 				return err
 			}
-			if err := restoreCoachFiles(local, coachParts(slug, project), files); err != nil {
+			if len(files) > 0 {
+				if err := restoreCoachFiles(local, coachParts(slug, project), files); err != nil {
+					return err
+				}
+			}
+			if err := recordCoachRestore(local, slug, project); err != nil {
 				return err
 			}
 		}
@@ -143,6 +149,43 @@ func (l *LifecycleService) restoreProjectCoaches(ctx context.Context, slug strin
 
 func coachParts(slug, project string) []string {
 	return []string{"customers", slug, ".system", "project-coaches", project}
+}
+
+func coachRestoreMarker(project string) (string, []byte) {
+	return "." + project + ".restored", fmt.Appendf(nil, "{\"version\":1,\"project\":%q}\n", project)
+}
+
+func coachRestoreRecorded(local *os.Root, slug, project string) (bool, error) {
+	dir, err := coachDirectory(local, coachParts(slug, project)[:4], false)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer dir.Close()
+	name, want := coachRestoreMarker(project)
+	data, err := readCoachFile(dir, name)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if string(data) != string(want) {
+		return false, errRefuseStage
+	}
+	return true, nil
+}
+
+func recordCoachRestore(local *os.Root, slug, project string) error {
+	dir, err := coachDirectory(local, coachParts(slug, project)[:4], true)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	name, data := coachRestoreMarker(project)
+	return restoreCoachFile(dir, name, data)
 }
 
 var coachManaged = []string{"SOUL.md", "USER.md", "TOOLS.md", "HEARTBEAT.md", "BOOTSTRAP.md", "BRIEF.md", "MEMORY.md", "AGENTS.md", "IDENTITY.md"}
