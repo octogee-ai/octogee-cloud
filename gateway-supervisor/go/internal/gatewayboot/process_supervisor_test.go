@@ -121,7 +121,8 @@ func TestSupervisedRunnerRunsItsEntrypointDirectlyWithHeartbeatAndBackoff(t *tes
 }
 
 func TestSupervisedPrimaryRunnerIsTheRunnerProcess(t *testing.T) {
-	h := newTestHarness(map[string]string{"OCTOGEE_RUNNER_HEARTBEAT_DIR": t.TempDir()})
+	hbDir := t.TempDir()
+	h := newTestHarness(map[string]string{"OCTOGEE_RUNNER_HEARTBEAT_DIR": hbDir})
 	kids := &sequencedChildren{}
 	h.spawn.spawnBgFn = kids.spawn
 	sup := NewProcessSupervisor(h.deps)
@@ -142,6 +143,10 @@ func TestSupervisedPrimaryRunnerIsTheRunnerProcess(t *testing.T) {
 	if code := sup.WaitForShutdown(); code != 7 {
 		t.Fatalf("shutdown code = %d, want the runner's 7", code)
 	}
+	waitFor(t, "stopped heartbeat", func() bool {
+		hb, ok := readRunnerHeartbeat(hbDir, "surge-openclaw-supervisor")
+		return ok && !hb.Running
+	})
 }
 
 func freeTCPPort(t *testing.T) string {

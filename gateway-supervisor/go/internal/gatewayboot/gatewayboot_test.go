@@ -431,6 +431,16 @@ func newTestHarness(env map[string]string) *testHarness {
 	return h
 }
 
+func runnerHeartbeatDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "runner-heartbeats-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 func TestEnvAndClass(t *testing.T) {
 	if DualReadGatewayClass("builder") != "isolated" || DualReadGatewayClass("shared") != "shared" {
 		t.Fatal("DualReadGatewayClass mismatch")
@@ -631,7 +641,7 @@ func TestRunGatewayBootShared(t *testing.T) {
 		"GATEWAY_ID":                   "gw-shared-1",
 		"OPENCLAW_GATEWAY_TOKEN":       "tok-shared",
 		"BUILD_SHA":                    "sha-123",
-		"OCTOGEE_RUNNER_HEARTBEAT_DIR": t.TempDir(),
+		"OCTOGEE_RUNNER_HEARTBEAT_DIR": runnerHeartbeatDir(t),
 		"OCTOGEE_RUNNER_METRICS_PORT":  "0",
 	})
 	h.fs.dirs["/octogee/extensions"] = true
@@ -703,13 +713,14 @@ func TestRunGatewayBootShared(t *testing.T) {
 
 func TestRunGatewayBootIsolatedAndDurableRebuildHeld(t *testing.T) {
 	for _, held := range []bool{false, true} {
+		hbDir := runnerHeartbeatDir(t)
 		h := newTestHarness(map[string]string{
 			"GATEWAY_CLASS":                "builder",
 			"GATEWAY_PROFILE":              "builder",
 			"GATEWAY_ID":                   "gw-iso-1",
 			"OPENCLAW_GATEWAY_TOKEN":       "tok-iso",
 			"GATEWAY_EPHEMERAL_HOME":       "true",
-			"OCTOGEE_RUNNER_HEARTBEAT_DIR": t.TempDir(),
+			"OCTOGEE_RUNNER_HEARTBEAT_DIR": hbDir,
 			"OCTOGEE_RUNNER_METRICS_PORT":  "0",
 		})
 		h.fs.dirs["/octogee/extensions"] = true
