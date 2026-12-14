@@ -36,7 +36,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 	raw, err := x509.MarshalPKCS8PrivateKey(key)
 	check(err)
 	priv := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: raw}))
-	for i, which := range []string{"wrong-job", "preflight", "interrupted", "reclaim", "preempted", "restore", "ok", "builder", "stale-builder", "flush-builder", "failed-flush"} {
+	for i, which := range []string{"wrong-job", "preflight", "failed-flush", "interrupted", "reclaim", "preempted", "restore", "ok", "builder", "stale-builder", "flush-builder"} {
 		slug := "move-" + which
 		uid := "user-" + slug
 		from, to := "shared-a", "shared-b"
