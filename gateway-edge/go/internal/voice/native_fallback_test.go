@@ -21,9 +21,11 @@ const (
 
 type fallbackBroker struct {
 	mockVoiceBroker
-	mu     sync.Mutex
-	bound  []string
-	rebind func(b *VoiceGrantBinding)
+	mu      sync.Mutex
+	bound   []string
+	rebind  func(b *VoiceGrantBinding)
+	binding chan struct{}
+	hold    chan struct{}
 }
 
 func (b *fallbackBroker) conversation() VoiceConversation {
@@ -44,6 +46,10 @@ func (b *fallbackBroker) BindGrant(_ context.Context, _ string, sessionID string
 	b.bound = append(b.bound, sessionID)
 	rebind := b.rebind
 	b.mu.Unlock()
+	if b.binding != nil {
+		b.binding <- struct{}{}
+		<-b.hold
+	}
 	binding := &VoiceGrantBinding{VoiceConversation: b.conversation(), SessionID: sessionID, ExpiresAt: time.Now().Add(30 * time.Second).UnixMilli()}
 	if rebind != nil {
 		rebind(binding)
@@ -126,12 +132,16 @@ func isFatalError(ev map[string]any) bool {
 	return ev["type"] == "error" && ev["recoverable"] == false
 }
 
-func startFallbackRun(t *testing.T, relayConfigured bool, script nativeScript, start string) *fallbackRun {
-	t.Helper()
-	return startFallbackRunWith(t, &fallbackBroker{mockVoiceBroker: mockVoiceBroker{ended: make(chan struct{}, 4)}}, relayConfigured, script, start)
+func newFallbackBroker() *fallbackBroker {
+	return &fallbackBroker{mockVoiceBroker: mockVoiceBroker{ended: make(chan struct{}, 4)}}
 }
 
-func startFallbackRunWith(t *testing.T, broker *fallbackBroker, relayConfigured bool, script nativeScript, start string) *fallbackRun {
+func startFallbackRun(t *testing.T, relayConfigured bool, script nativeScript, start string) *fallbackRun {
+	t.Helper()
+	return startFallbackRunWith(t, newFallbackBroker(), true, relayConfigured, script, start)
+}
+
+func startFallbackRunWith(t *testing.T, broker *fallbackBroker, native, relayConfigured bool, script nativeScript, start string) *fallbackRun {
 	t.Helper()
 	run := &fallbackRun{broker: broker, relay: &countingRelay{}, native: make(chan *ws.Conn, 1)}
 
@@ -164,7 +174,6 @@ func startFallbackRunWith(t *testing.T, broker *fallbackBroker, relayConfigured 
 	if err != nil {
 		t.Fatal(err)
 	}
-	native := true
 	status := &RelayStatus{Configured: relayConfigured, NativeOpenAI: true}
 	if relayConfigured {
 		status.Engines = &VoiceEngines{STT: "platform-stt", TTS: "platform-tts"}
@@ -391,8 +400,9 @@ func TestNativeVoiceFallbackRefusesABindingOutsideItsTicket(t *testing.T) {
 		"outlasting its grant": func(b *VoiceGrantBinding) { b.ExpiresAt = time.Now().Add(time.Hour).UnixMilli() },
 	} {
 		t.Run(name, func(t *testing.T) {
-			broker := &fallbackBroker{mockVoiceBroker: mockVoiceBroker{ended: make(chan struct{}, 4)}, rebind: rebind}
-			run := startFallbackRunWith(t, broker, true, func(conn *ws.Conn, reqID, method string) {
+			broker := newFallbackBroker()
+			broker.rebind = rebind
+			run := startFallbackRunWith(t, broker, true, true, func(conn *ws.Conn, reqID, method string) {
 				if method == "talk.session.create" {
 					_ = conn.WriteText(`{"type":"res","id":"` + reqID + `","ok":false,"error":{"code":"UNAVAILABLE","message":"provider unavailable"}}`)
 				}
@@ -401,4 +411,42 @@ func TestNativeVoiceFallbackRefusesABindingOutsideItsTicket(t *testing.T) {
 			run.none(t, isReadyWithEngine("platform-stt"))
 		})
 	}
+}
+
+func TestPlatformVoiceKeepsTheClientsVoiceWhenNativeVoiceIsOff(t *testing.T) {
+	run := startFallbackRunWith(t, newFallbackBroker(), false, true, func(*ws.Conn, string, string) {}, sessionStart(`,"settings":{"voice":"marin"}`))
+	ready := run.waitFor(t, isReadyWithEngine("platform-stt"))
+	if settings, _ := ready["settings"].(map[string]any); settings["voice"] != "marin" {
+		t.Fatalf("platform voice dropped the client's voice: %v", ready)
+	}
+	_ = run.client.WriteText(`{"type":"settings.update","settings":{"voice":"cedar"}}`)
+	updated := run.waitFor(t, func(ev map[string]any) bool { return ev["type"] == "settings" })
+	if settings, _ := updated["settings"].(map[string]any); settings["voice"] != "cedar" {
+		t.Fatalf("settings update dropped the client's voice: %v", updated)
+	}
+}
+
+func TestNativeVoiceFallbackAppliesSettingsSentWhileItStarts(t *testing.T) {
+	broker := newFallbackBroker()
+	broker.binding = make(chan struct{}, 1)
+	broker.hold = make(chan struct{})
+	run := startFallbackRunWith(t, broker, true, true, func(conn *ws.Conn, reqID, method string) {
+		if method == "talk.session.create" {
+			_ = conn.WriteText(`{"type":"res","id":"` + reqID + `","ok":false,"error":{"code":"UNAVAILABLE","message":"provider unavailable"}}`)
+		}
+	}, sessionStart(""))
+	select {
+	case <-broker.binding:
+	case <-time.After(3 * time.Second):
+		t.Fatal("fallback never bound its grant")
+	}
+	_ = run.client.WriteText(`{"type":"settings.update","settings":{"speed":1.25,"voice":"cedar"}}`)
+	time.Sleep(50 * time.Millisecond)
+	close(broker.hold)
+	run.waitFor(t, isReadyWithEngine("platform-stt"))
+	updated := run.waitFor(t, func(ev map[string]any) bool { return ev["type"] == "settings" })
+	if settings, _ := updated["settings"].(map[string]any); settings["speed"] != 1.25 || settings["voice"] != "" {
+		t.Fatalf("settings after fallback: %v", updated)
+	}
+	run.none(t, func(ev map[string]any) bool { return ev["code"] == "session_not_started" })
 }
