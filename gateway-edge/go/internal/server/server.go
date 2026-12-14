@@ -701,6 +701,7 @@ func New(cfg Config) (*Server, error) {
 		GatewayID: gatewayID,
 		Getenv:    getenv,
 		Broker:    mobileBroker,
+		RPC:       mobileRPC,
 		Log:       func(message string, fields map[string]any) { logger.Warn(message, fields) },
 	})
 

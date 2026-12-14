@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -120,6 +121,15 @@ func newResourceFixture(t *testing.T) *resourceFixture {
 		GatewayID: "walter",
 		Getenv:    func(k string) string { return f.env[k] },
 		Broker:    f.broker,
+		RPC: func(_ context.Context, method string, _ map[string]any) (json.RawMessage, error) {
+			if method != "device.pair.list" {
+				return nil, errors.New("unexpected " + method)
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			return json.Marshal(map[string]any{"paired": []any{f.paired}})
+		},
+		AuthorizationInterval: 20 * time.Millisecond,
 	})
 	return f
 }
@@ -144,9 +154,9 @@ func (f *resourceFixture) calls() []upstreamCall {
 	return append([]upstreamCall(nil), f.upstream...)
 }
 
-func TestResourceProjectsTheControlPageOntoTheEnrollmentPath(t *testing.T) {
+func TestResourceProxiesAPhoneControlPageWithItsOperatorIdentity(t *testing.T) {
 	f := newResourceFixture(t)
-	rec := f.do(http.MethodGet, mobileBase+"/chat", "", "Cookie", "__openclaw_plugin_tab_auth_ab12_tab-1=v; session=private")
+	rec := f.do(http.MethodGet, mobileBase+"/chat", operatorToken, "Cookie", "__openclaw_plugin_tab_auth_ab12_tab-1=v; session=private")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status %d %s", rec.Code, rec.Body)
 	}
@@ -154,7 +164,9 @@ func TestResourceProjectsTheControlPageOntoTheEnrollmentPath(t *testing.T) {
 	if len(calls) != 1 || calls[0].path != "/g/walter/openclaw/chat" {
 		t.Fatalf("upstream %v", calls)
 	}
-	if h := calls[0].header; h.Get("Cookie") != "" || h.Get("X-Octogee-User") != "" || h.Get("Authorization") != "" {
+	h := calls[0].header
+	if h.Get("X-Octogee-User") != "owner" || h.Get("Authorization") != "Bearer "+operatorToken || h.Get("X-Openclaw-Scopes") != "operator.read,operator.write" ||
+		h.Get("Cookie") != "__openclaw_plugin_tab_auth_ab12_tab-1=v" || h.Get("Origin") != "https://api.example.test" {
 		t.Fatalf("upstream headers %v", h)
 	}
 	body := rec.Body.String()
@@ -209,16 +221,20 @@ func TestResourceRefusals(t *testing.T) {
 		revoked              bool
 	}{
 		"no credential":            {path: mobileBase + "/plugins/tab/page", status: 401},
-		"unknown enrollment":       {path: mobileBase + "/assets/app.js", mutate: func(f *resourceFixture) { f.broker.binding.ID = "other" }, status: 401},
-		"revoked enrollment":       {path: mobileBase + "/assets/app.js", mutate: func(f *resourceFixture) { f.broker.binding.State = "revoked" }, status: 401},
-		"write to a public asset":  {method: http.MethodPost, path: mobileBase + "/assets/app.js", status: 401},
-		"another gateway":          {path: "/api/g/other/openclaw/mobile/" + enrollmentID + "/chat", status: 404},
-		"unlisted resource":        {path: mobileBase + "/api/sessions", status: 404},
-		"sensitive query":          {path: mobileBase + "/chat?token=x", status: 404},
-		"unsupported method":       {method: http.MethodDelete, path: mobileBase + "/chat", status: 404},
-		"shared gateway":           {path: mobileBase + "/chat", mutate: func(f *resourceFixture) { f.env["GATEWAY_CLASS"] = "shared" }, status: 404},
-		"websocket upgrade":        {path: mobileBase + "/", status: 404},
-		"media with unknown query": {path: mobileBase + "/__openclaw__/assistant-media?source=a&extra=1", status: 404},
+		"unknown bearer":           {path: mobileBase + "/chat", bearer: "someone-elses-token", status: 401},
+		"enrollment not active":    {path: mobileBase + "/plugins/tab/page", bearer: operatorToken, mutate: func(f *resourceFixture) { f.broker.binding.State = "awaiting-operator" }, status: 401},
+		"revoked enrollment":       {path: mobileBase + "/chat", bearer: operatorToken, mutate: func(f *resourceFixture) { f.broker.binding.State = "revoked" }, status: 401},
+		"write without bearer":     {method: http.MethodPost, path: mobileBase + "/assets/app.js", status: 401},
+		"native device replaced":   {path: mobileBase + "/plugins/tab/page", bearer: operatorToken, mutate: func(f *resourceFixture) { f.paired["publicKey"] = "another-key" }, status: 401, revoked: true},
+		"native token rotated":     {path: mobileBase + "/plugins/tab/page", bearer: operatorToken, mutate: func(f *resourceFixture) { f.paired["tokens"].([]any)[1].(map[string]any)["rotatedAtMs"] = float64(2) }, status: 401, revoked: true},
+		"native operator revoked":  {path: mobileBase + "/plugins/tab/page", bearer: operatorToken, mutate: func(f *resourceFixture) { f.paired["roles"] = []any{"node"} }, status: 401, revoked: true},
+		"another gateway":          {path: "/api/g/other/openclaw/mobile/" + enrollmentID + "/chat", bearer: operatorToken, status: 404},
+		"unlisted resource":        {path: mobileBase + "/api/sessions", bearer: operatorToken, status: 404},
+		"sensitive query":          {path: mobileBase + "/chat?token=x", bearer: operatorToken, status: 404},
+		"unsupported method":       {method: http.MethodDelete, path: mobileBase + "/chat", bearer: operatorToken, status: 404},
+		"shared gateway":           {path: mobileBase + "/chat", bearer: operatorToken, mutate: func(f *resourceFixture) { f.env["GATEWAY_CLASS"] = "shared" }, status: 404},
+		"websocket upgrade":        {path: mobileBase + "/", bearer: operatorToken, status: 404},
+		"media with unknown query": {path: mobileBase + "/__openclaw__/assistant-media?source=a&extra=1", bearer: operatorToken, status: 404},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newResourceFixture(t)
@@ -246,5 +262,52 @@ func TestResourceRefusals(t *testing.T) {
 				t.Fatalf("broker calls %s, revoked want %v", ops, tc.revoked)
 			}
 		})
+	}
+}
+
+func TestResourceChecksTheNativePairingForAPrivateResource(t *testing.T) {
+	f := newResourceFixture(t)
+	rec := f.do(http.MethodGet, mobileBase+"/plugins/tab/page", operatorToken)
+	if rec.Code != http.StatusOK || len(f.calls()) != 1 || f.calls()[0].path != "/plugins/tab/page" {
+		t.Fatalf("plugin page %d %v", rec.Code, f.calls())
+	}
+	if ops := strings.Join(f.broker.ops(), ","); ops != "http,http" {
+		t.Fatalf("broker calls %s", ops)
+	}
+}
+
+func TestResourceProxiesAssistantMediaWithItsTicket(t *testing.T) {
+	f := newResourceFixture(t)
+	path := mobileBase + "/__openclaw__/assistant-media?source=" + url.QueryEscape("file:a.png") + "&mediaTicket=v1.abc"
+	rec := f.do(http.MethodGet, path, "")
+	if rec.Code != http.StatusOK || len(f.calls()) != 1 || !strings.HasPrefix(f.calls()[0].path, "/g/walter/openclaw/__openclaw__/assistant-media?") {
+		t.Fatalf("media %d %v", rec.Code, f.calls())
+	}
+}
+
+func TestResourceStopsALiveResponseWhenTheEnrollmentIsRevoked(t *testing.T) {
+	f := newResourceFixture(t)
+	srv := httptest.NewServer(f.handler)
+	defer srv.Close()
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+mobileBase+"/plugins/slow/stream", nil)
+	req.Header.Set("Authorization", "Bearer "+operatorToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	f.broker.mu.Lock()
+	f.broker.binding.State = "revoked"
+	f.broker.mu.Unlock()
+	select {
+	case <-f.block:
+	case <-time.After(3 * time.Second):
+		t.Fatal("upstream response kept running after revocation")
+	}
+	if _, err := io.ReadAll(resp.Body); err == nil {
+		t.Fatal("client response completed normally after revocation")
 	}
 }

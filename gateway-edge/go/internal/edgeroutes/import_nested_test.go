@@ -10,7 +10,7 @@ import (
 func importNestedRepository(t *testing.T, parent, name, marker string) (string, string) {
 	t.Helper()
 	nested := filepath.Join(parent, name)
-	gitForImportTest(t, parent, "init", "--quiet", "--initial-branch", "main", nested)
+	gitForImportTest(t, t.TempDir(), "init", "--quiet", "--initial-branch", "main", nested)
 	head := importTestCommit(t, nested, map[string]string{".gitattributes": "* filter=probe\n", "a.txt": "aaaa\n"})
 	gitForImportTest(t, nested, "config", "filter.probe.clean", "touch "+marker+"; cat")
 	if err := os.WriteFile(filepath.Join(nested, "a.txt"), []byte("bbbb\n"), 0600); err != nil {
