@@ -691,6 +691,7 @@ spec:
             capabilities:
               drop: [ALL]
           env:
+            {{- include "octogee-gateway.goMemoryLimitEnv" .Values.gatewayEdge.resources | nindent 12 }}
             - name: LOG_LEVEL
               value: {{ .Values.env.logLevel | default "info" | quote }}
             - name: LOG_KEEP_LONG_IDENTIFIERS
