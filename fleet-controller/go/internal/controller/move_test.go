@@ -484,6 +484,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			if load().Status != "succeeded" || a == nil || a.Epoch != epoch+2 || tr == nil || tr.NativeExport != nil || tr.RestoredTo != to || sends["verify"] != 1 || sends["prepare-rsync-import-pre"] != 1 || sends["unmount-"+from] != 1 || sends["retire"] != 0 {
 				t.Fatal("cluster return incomplete", sends, tr, a)
 			}
+			t.Run("departed-owner", func(t *testing.T) { testDepartedOwner(t, db, *a, from, id) })
 		}
 		if which == "builder" {
 			builder = false
