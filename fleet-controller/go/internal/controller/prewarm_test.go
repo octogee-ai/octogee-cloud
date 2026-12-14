@@ -204,6 +204,7 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	defer func() {
 		check(db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "fleet-controller", "placementAutomationYieldedAt": nil}, ""))
 	}()
+	t.Run("fresh-builder-admission", func(t *testing.T) { testBuilderImageAdmission(t, d, source, digest) })
 	lease := map[string]any{"status": "requested", "leaseId": "wake", "generation": 4, "sourceGatewayId": source, "sourceAssignmentEpoch": 2, "entitlementTier": "retained", "sizingTier": "s", "builderSlug": "alice"}
 	check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{Statuses: []string{"parked"}}))
 	d.releaseEnvironment = "test"

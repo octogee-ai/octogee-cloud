@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -158,21 +159,67 @@ func firstSource(ctx context.Context, tx *platformstate.Store, root platformstat
 	return nil
 }
 
-func (d *deploymentReconciler) firstImage(ctx context.Context, spec map[string]any, opts helm.UpsertInstanceOpts) (*compute.BootImageConfig, error) {
+var imageProject = regexp.MustCompile(`^[a-z][a-z0-9-]{4,28}[a-z0-9]$`)
+
+func freshBuilderPin(raw, project, gateway, edge string) (map[string]string, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	var pin map[string]string
+	if json.Unmarshal([]byte(raw), &pin) != nil || len(pin) != 5 || !imageProject.MatchString(pin["project"]) || !imageName.MatchString(pin["name"]) || !guestID.MatchString(pin["id"]) || !digestPattern.MatchString(pin["gatewayDigest"]) || !digestPattern.MatchString(pin["edgeDigest"]) {
+		return nil, errors.New("invalid fresh Builder image configuration")
+	}
+	if _, err := strconv.ParseUint(pin["id"], 10, 64); err != nil {
+		return nil, errors.New("invalid fresh Builder image ID")
+	}
+	if pin["project"] != project {
+		return nil, errors.New("fresh Builder image project mismatch")
+	}
+	if !strings.HasSuffix(gateway, "@"+pin["gatewayDigest"]) || !strings.HasSuffix(edge, "@"+pin["edgeDigest"]) {
+		return nil, errors.New("fresh Builder image does not match the requested gateway and edge release")
+	}
+	return pin, nil
+}
+
+// Helm can install a pin before Shared has rolled. Check the actual proposed
+// release before allocating a root, not the controller's bootstrap defaults.
+// This runs inside the placement transaction and must not contact Compute.
+func (d *deploymentReconciler) checkFreshBuilderRelease(payload map[string]any) error {
+	raw := d.env["OCTOGEE_FRESH_BUILDER_IMAGE"]
+	if raw == "" {
+		return nil
+	}
+	var spec map[string]any
+	if json.Unmarshal([]byte(d.env["GATEWAY_VM_SPEC_JSON"]), &spec) != nil || spec == nil {
+		return errors.New("fresh Builder VM specification unavailable")
+	}
+	gateway, edge := adminapi.GuestImageRefs(payload)
+	_, err := freshBuilderPin(raw, valueOr(textField(spec, "imageProject"), d.env["GATEWAY_COMPUTE_PROJECT_ID"]), gateway, edge)
+	return err
+}
+
+func (d *deploymentReconciler) firstImage(ctx context.Context, spec map[string]any, opts helm.UpsertInstanceOpts, fresh bool) (*compute.BootImageConfig, error) {
 	project := valueOr(textField(spec, "imageProject"), d.env["GATEWAY_COMPUTE_PROJECT_ID"])
 	if project == "" || textField(spec, "imageFamily") == "" {
 		return nil, errors.New("VM image project or family unavailable")
 	}
-	var pin map[string]string
-	if json.Unmarshal([]byte(d.env["OCTOGEE_FRESH_BUILDER_IMAGE"]), &pin) == nil && len(pin) == 5 && pin["project"] == project && numericID.MatchString(pin["id"]) && imageName.MatchString(pin["name"]) && strings.HasSuffix(opts.ImageTag, "@"+pin["gatewayDigest"]) && strings.HasSuffix(opts.GatewayEdgeImageTag, "@"+pin["edgeDigest"]) {
+	pin, err := freshBuilderPin(d.env["OCTOGEE_FRESH_BUILDER_IMAGE"], project, opts.ImageTag, opts.GatewayEdgeImageTag)
+	if err != nil && fresh {
+		return nil, err
+	}
+	if pin != nil {
 		image, err := d.vm.ReadImage(ctx, project, pin["name"])
 		if err != nil {
 			return nil, err
 		}
-		if image != nil && image.ID == pin["id"] && image.Image == pin["name"] && image.Status == "READY" && !image.Deprecated {
+		if image != nil && image.Project == project && image.ID == pin["id"] && image.Image == pin["name"] && image.Status == "READY" && !image.Deprecated {
 			return image, nil
 		}
+		if fresh {
+			return nil, errors.New("configured fresh Builder image is missing, changed, deprecated or not ready")
+		}
 	}
+	// Only unpinned fresh allocations and legacy recovery paths may use the family.
 	image, err := d.vm.ReadFamilyImage(ctx, project, textField(spec, "imageFamily"))
 	if err != nil {
 		return nil, err
@@ -193,7 +240,8 @@ func (d *deploymentReconciler) bootForHome(ctx context.Context, root platformsta
 		return d.prepareArchivedHome(ctx, root, rt, u, opts)
 	}
 	if disk == nil {
-		return d.firstImage(ctx, rt.VMSpec, opts)
+		fresh := root.ImageProfile != "standard" && rt.VMHome["durableRebuildCandidate"] == nil && rt.VMHome["restoreCheckpoint"] == nil && u.Home.HomeCheckpoint == nil
+		return d.firstImage(ctx, rt.VMSpec, opts, fresh)
 	}
 	project := valueOr(textField(rt.VMSpec, "imageProject"), d.env["GATEWAY_COMPUTE_PROJECT_ID"])
 	pin, _ := disk["bootImage"].(map[string]any)

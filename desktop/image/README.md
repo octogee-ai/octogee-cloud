@@ -391,7 +391,9 @@ glm-controller:
     edgeDigest: "sha256:<64 lowercase hex digits for gateway-edge>"
 ```
 
-The controller checks the configured image project and both runtime digests. A missing or mismatched candidate leaves the ordinary family path available. Retained disks, checkpoint restores and VM replacements keep their own recovery rules. Clear the override with `freshBuilderImage: {}` to return new allocations to family selection. Keep the accepted image until the override is removed. Verify a fresh boot by comparing the boot disk's `sourceImage` and `sourceImageId` with the accepted artifact and checking the guest's image cache and first reply.
+When a pin is configured, the Go controller checks its project and both runtime digests against the requested release before allocating a new Builder. During a rollout the pin can arrive before Shared updates. A `fresh-builder-image-mismatch` response (HTTP 409) leaves demand pending. Wait for the release to settle before retrying an operator move. At first boot the named image must still have the configured ID, be ready and active. A failed check blocks the boot even if the family has another image.
+
+An installation without a pin uses its configured family. Retained disks, checkpoint restores and VM replacements keep their own recovery rules. When layering values over an installed pin, use `freshBuilderImage: null` and verify that the rendered controller no longer has `OCTOGEE_FRESH_BUILDER_IMAGE` before relying on family selection. Keep the accepted image until the override is removed. Verify a fresh boot by comparing the boot disk's `sourceImage` and `sourceImageId` with the accepted artifact and checking the guest's image cache and first reply.
 
 ### Publish the family
 

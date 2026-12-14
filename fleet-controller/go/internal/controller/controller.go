@@ -506,7 +506,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			observer := newDisruptionObserver(deployments, metrics, clusterName, logFn)
 			_ = runner.Register(loops.BackgroundLoopSpec{Name: "disruption-observer", Interval: parsePositiveDurationMs(env, "DISRUPTION_OBSERVER_MS", 15*time.Second), Tick: observer.tick})
 		}
-		placement := &adminapi.ServerDeps{Metrics: metrics, ReleaseEnvironment: releaseEnv, TestHomeArchiveGrant: env["GATEWAY_TEST_HOME_ARCHIVE_GRANT"], Store: store, ReadSizingKey: readSizingKey, VerifyHome: deployments.verifyHome, Now: nowFn}
+		placement := &adminapi.ServerDeps{CheckFreshBuilderRelease: deployments.checkFreshBuilderRelease, Metrics: metrics, ReleaseEnvironment: releaseEnv, TestHomeArchiveGrant: env["GATEWAY_TEST_HOME_ARCHIVE_GRANT"], Store: store, ReadSizingKey: readSizingKey, VerifyHome: deployments.verifyHome, Now: nowFn}
 		_ = runner.Register(loops.BackgroundLoopSpec{Name: "activation-placement", Interval: 5 * time.Second, Tick: placement.ReconcilePlacement})
 		if provisioning != nil {
 			if k8sClient != nil {
@@ -632,6 +632,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		signInChat, _ := deployments.cleanupChat()
 		signInGit, _ := deployments.cleanupGit()
 		rt.server = adminapi.NewServer(adminapi.ServerDeps{
+			CheckFreshBuilderRelease:       deployments.checkFreshBuilderRelease,
 			CreateUserAccount:              operatorAccounts{store: store, cells: cells, now: nowFn}.create,
 			SelectAdmissionCell:            cells.selectCell,
 			SignIn:                         adminapi.SignInHosts{Chat: signInChat, Git: signInGit},

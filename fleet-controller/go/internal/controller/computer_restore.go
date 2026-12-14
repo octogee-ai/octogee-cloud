@@ -68,7 +68,7 @@ func (d *deploymentReconciler) prepareArchivedHome(ctx context.Context, root pla
 	if e := provider.VerifyOwnedSnapshot(ctx, uid, snap); e != nil {
 		return nil, e
 	}
-	image, e := d.firstImage(ctx, rt.VMSpec, opts)
+	image, e := d.firstImage(ctx, rt.VMSpec, opts, false)
 	if e != nil {
 		return nil, e
 	}
