@@ -22,6 +22,7 @@ const (
 	DefaultEdgeBrokerURL     = "http://127.0.0.1:3001"
 	DefaultGitAPIURL         = "http://gitea-http.octogee.svc.cluster.local:3000/api/v1"
 	SystemConfigRepo         = "system_config"
+	ProjectAgentRepo         = "project_coaches"
 	WorkspaceRepo            = "workspace"
 	httpTokenRefreshBufferMs = 30_000
 	httpTokenMinRemainingMs  = 5_000

@@ -35,7 +35,7 @@ func TestCoachRestoreDelegated(t *testing.T) {
 	state := filepath.Join(temp, "state")
 	local := filepath.Join(state, "customers/alice/.system/project-coaches/app1")
 	coachWrite(t, filepath.Join(local, "IDENTITY.md"), "from migration")
-	repo := filepath.Join(temp, "alice/project-coaches.git")
+	repo := filepath.Join(temp, "alice/project_coaches.git")
 	for name, data := range map[string]string{"AGENTS.md": "guide", "IDENTITY.md": "old", "SOUL.md": "persona", "memory/notes.md": "notes", "memory/.skip.md": "ignore", "index.js": "ignore"} {
 		coachWrite(t, filepath.Join(repo, "app1", name), data)
 	}
@@ -75,7 +75,7 @@ func TestCoachRestoreDelegated(t *testing.T) {
 			}
 			return
 		}
-		if !strings.HasPrefix(r.URL.Path, "/alice/project-coaches.git/") || r.Header.Get("Authorization") != "Bearer fixture2" {
+		if !strings.HasPrefix(r.URL.Path, "/alice/project_coaches.git/") || r.Header.Get("Authorization") != "Bearer fixture2" {
 			http.Error(w, "denied", 403)
 			return
 		}

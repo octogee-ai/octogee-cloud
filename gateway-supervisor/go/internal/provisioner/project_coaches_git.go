@@ -25,7 +25,7 @@ func (l *LifecycleService) withCoachRepo(ctx context.Context, slug string, use f
 	if err != nil {
 		return err
 	}
-	remote, err := giteabroker.GiteaHTTPRemoteURL(l.LookupEnv, giteabroker.WorkspaceGiteaOrg(slug), "project-coaches")
+	remote, err := giteabroker.GiteaHTTPRemoteURL(l.LookupEnv, giteabroker.WorkspaceGiteaOrg(slug), giteabroker.ProjectAgentRepo)
 	if err != nil {
 		return err
 	}
