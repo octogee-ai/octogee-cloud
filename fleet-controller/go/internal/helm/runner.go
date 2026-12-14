@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
@@ -16,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"gopkg.in/yaml.v3"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
@@ -1069,44 +1072,72 @@ func (r *SubprocessRunner) ReadSharedInstallation(ctx context.Context, namespace
 }
 
 func verifySharedRenderedManifest(manifest, namespace string, inst HelmInstance) bool {
-	if inst.GatewayEdgeImage == nil {
-		return false
-	}
-	targetName := fmt.Sprintf("octogee-gateway-%s", inst.GatewayID)
-	docs := kube.ParseRenderedManifests(manifest)
-	for _, doc := range docs {
-		if doc["kind"] != "Deployment" {
+	decoder := yaml.NewDecoder(strings.NewReader(manifest))
+	found := false
+	for {
+		var node yaml.Node
+		if err := decoder.Decode(&node); err == io.EOF {
+			return found
+		} else if err != nil {
+			return false
+		}
+		if len(node.Content) == 0 || node.Content[0].Kind != yaml.MappingNode {
 			continue
+		}
+		// Ignore unrelated resources, including legacy Service labels with duplicate keys.
+		fields := node.Content[0].Content
+		deployment := false
+		for i := 0; i+1 < len(fields); i += 2 {
+			if fields[i].Value == "kind" && fields[i+1].Value == "Deployment" {
+				deployment = true
+				break
+			}
+		}
+		if !deployment {
+			continue
+		}
+		var doc map[string]any
+		if node.Decode(&doc) != nil {
+			return false
 		}
 		meta, _ := doc["metadata"].(map[string]any)
-		if meta["name"] != targetName {
-			continue
-		}
-		if ns, _ := meta["namespace"].(string); ns != "" && ns != namespace {
+		if doc["apiVersion"] != "apps/v1" || meta["name"] != "octogee-gateway-"+inst.GatewayID || meta["namespace"] != nil && meta["namespace"] != namespace {
 			continue
 		}
 		spec, _ := doc["spec"].(map[string]any)
-		tpl, _ := spec["template"].(map[string]any)
-		tplSpec, _ := tpl["spec"].(map[string]any)
-		containers, _ := tplSpec["containers"].([]any)
-		gwMatch := false
-		edgeMatch := false
-		wantGW := inst.Image.Repository + ":" + inst.Image.Tag
-		wantEdge := inst.GatewayEdgeImage.ImageRepository + ":" + inst.GatewayEdgeImage.ImageTag
-		for _, c := range containers {
-			cm, _ := c.(map[string]any)
-			name, _ := cm["name"].(string)
-			img, _ := cm["image"].(string)
-			if name == "gateway" && img == wantGW {
-				gwMatch = true
-			}
-			if name == "gateway-edge" && img == wantEdge {
-				edgeMatch = true
-			}
+		if found || !SharedDeploymentImagesMatch(spec, inst) {
+			return false
 		}
-		return gwMatch && edgeMatch
+		found = true
 	}
-	return false
+}
+
+func SharedDeploymentImagesMatch(spec map[string]any, inst HelmInstance) bool {
+	edge := inst.GatewayEdgeImage
+	if edge == nil {
+		return false
+	}
+	tpl, _ := spec["template"].(map[string]any)
+	meta, _ := tpl["metadata"].(map[string]any)
+	labels, _ := meta["labels"].(map[string]any)
+	if labels["gateway-id"] != inst.GatewayID || labels["gateway-class"] != "shared" {
+		return false
+	}
+	pod, _ := tpl["spec"].(map[string]any)
+	containers, _ := pod["containers"].([]any)
+	images := map[string]string{"gateway": inst.Image.Repository + ":" + inst.Image.Tag, "gateway-edge": edge.ImageRepository + ":" + edge.ImageTag}
+	seen := map[string]bool{}
+	for _, entry := range containers {
+		container, _ := entry.(map[string]any)
+		name, _ := container["name"].(string)
+		if want, ok := images[name]; ok {
+			if seen[name] || container["image"] != want {
+				return false
+			}
+			seen[name] = true
+		}
+	}
+	return len(seen) == len(images)
 }
 
 func (r *SubprocessRunner) MatchesDeployedManifest(ctx context.Context, opts UpsertInstanceOpts, revision int) (bool, error) {

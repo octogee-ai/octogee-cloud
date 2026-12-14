@@ -204,7 +204,8 @@ func handleGetUserAccount(store *platformstate.Store, metaStore *ResolvedUserAcc
 	}
 }
 
-func handlePutUserAccount(store *platformstate.Store, metaStore *ResolvedUserAccountStore, now func() time.Time) http.HandlerFunc {
+func handlePutUserAccount(deps *ServerDeps) http.HandlerFunc {
+	store, metaStore, now := deps.Store, deps.AccountMeta, deps.Now
 	if now == nil {
 		now = time.Now
 	}
@@ -298,44 +299,58 @@ func handlePutUserAccount(store *platformstate.Store, metaStore *ResolvedUserAcc
 				return accErr
 			}
 
-			if existingRec == nil {
-				created = true
-				if admit {
-					if err := tx.Users.Admit(r.Context(), uid, platformstate.AdmitUserInput{
-						Slug:                  slugVal,
-						Persona:               persona,
-						CreatedAt:             atMs,
-						ProvisioningStartedAt: atMs,
-					}); err != nil {
+			created = existingRec == nil && existingAcc == nil
+			if admit {
+				// Product reserves the workspace before asking Fleet to admit
+				// the account. Verify that binding even on an idempotent retry.
+				ws, err := tx.Workspaces.Get(r.Context(), slugVal)
+				if err != nil {
+					return err
+				}
+				if ws == nil || ws.OwnerUID != uid || existingRec != nil && existingRec.Slug != nil && *existingRec.Slug != slugVal {
+					return &HTTPRefusalError{Status: 409, Body: map[string]any{"error": "conflict", "field": "slug", "message": "workspace reservation does not match this user and slug"}}
+				}
+				if existingRec != nil && !existingRec.Admitted && existingRec.Provisioning.Status != "" {
+					return &HTTPRefusalError{Status: 409, Body: map[string]any{"error": "conflict", "field": "slug", "message": "existing user provisioning state conflicts with admission"}}
+				}
+				// Provisioning reads user_accounts. A retry can omit the email
+				// only if a durable account already exists.
+				if existingAcc == nil && !hasEmail {
+					return &HTTPRefusalError{Status: http.StatusBadRequest, Body: map[string]any{"error": errInvalidRequest, "message": "email is required to create the account for admission"}}
+				}
+			}
+			if admit && (existingRec == nil || !existingRec.Admitted) {
+				var cell *string
+				if existingRec != nil {
+					cell = existingRec.AgentStoreShardID
+				}
+				if cell == nil && deps.SelectAdmissionCell != nil {
+					var err error
+					cell, err = deps.SelectAdmissionCell(r.Context(), tx)
+					if err != nil {
 						return err
-					}
-				} else {
-					if err := tx.Users.Create(r.Context(), platformstate.NewUserRecord{
-						UID:       uid,
-						CreatedAt: atMs,
-					}); err != nil {
-						return err
-					}
-					if hasSlug {
-						if err := tx.Users.Patch(r.Context(), uid, map[string]any{"slug": slugVal}, nil); err != nil {
-							return err
-						}
 					}
 				}
-			} else {
-				if admit && !existingRec.Admitted {
-					if err := tx.Users.Admit(r.Context(), uid, platformstate.AdmitUserInput{
-						Slug:                  slugVal,
-						Persona:               persona,
-						CreatedAt:             atMs,
-						ProvisioningStartedAt: atMs,
-					}); err != nil {
-						return err
-					}
-				} else if hasSlug && (existingRec.Slug == nil || *existingRec.Slug != slugVal) {
+				if err := tx.Users.Admit(r.Context(), uid, platformstate.AdmitUserInput{
+					Slug: slugVal, Persona: persona, CreatedAt: atMs, ProvisioningStartedAt: atMs, AgentStoreShardID: cell,
+				}); err != nil {
+					return err
+				}
+			} else if existingRec == nil {
+				if err := tx.Users.Create(r.Context(), platformstate.NewUserRecord{
+					UID:       uid,
+					CreatedAt: atMs,
+				}); err != nil {
+					return err
+				}
+				if hasSlug {
 					if err := tx.Users.Patch(r.Context(), uid, map[string]any{"slug": slugVal}, nil); err != nil {
 						return err
 					}
+				}
+			} else if hasSlug && (existingRec.Slug == nil || *existingRec.Slug != slugVal) {
+				if err := tx.Users.Patch(r.Context(), uid, map[string]any{"slug": slugVal}, nil); err != nil {
+					return err
 				}
 			}
 
@@ -359,6 +374,11 @@ func handlePutUserAccount(store *platformstate.Store, metaStore *ResolvedUserAcc
 			return nil
 		})
 		if err != nil {
+			var refusal *HTTPRefusalError
+			if errors.As(err, &refusal) {
+				writeJSON(w, refusal.Status, refusal.Body)
+				return
+			}
 			var dupErr *platformstate.DuplicateRecordError
 			if errors.As(err, &dupErr) {
 				writeJSON(w, http.StatusConflict, map[string]any{

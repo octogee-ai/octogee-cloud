@@ -201,6 +201,53 @@ func TestPostgresOperatorAdmission(t *testing.T) {
 			t.Fatal("exhausted cell leaked workspace", err)
 		}
 	})
+
+	t.Run("signup", func(t *testing.T) {
+		env["AGENT_STORE_CELL_DSNS"] = `{"agent_store_04":"postgres://fixture/four"}`
+		env["AGENT_STORE_ACTIVE_CELLS"] = "agent_store_04"
+		env["AGENT_STORE_MAX_USERS_PER_CELL"] = "1"
+		req := start(t)
+		// Product reserves the workspace and writes a user stub before the
+		// signup worker requests admission through the Fleet API.
+		reserve := func(name, uid string) {
+			check(db.Workspaces.ReserveWorkspace(ctx, map[string]any{"slug": name, "id": name, "ownerUid": uid, "ownerActive": true, "mattermostTeamId": ""}))
+		}
+		const path = "/users/signup/account"
+		const body = `{"slug":"signup","admit":true,"email":"signup@example.org","displayName":"Signup","persona":{"timeZone":"UTC"}}`
+		reserve("missing", "missing")
+		req("PUT", "/users/missing/account", `{"slug":"missing","admit":true}`, 400)
+		if u, err := db.Users.Get(ctx, "missing"); err != nil || u != nil {
+			t.Fatal("admitted user without an account for provisioning", err)
+		}
+		check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: "signup", CreatedAt: int64(10)}))
+		check(db.UserAccounts.Create(ctx, platformstate.UserAccountRecord{UID: "signup", Name: "signup", Email: "signup@example.org", CreatedAt: 10}))
+		reserve("signup", "signup")
+		for _, input := range []string{body, `{"slug":"signup","admit":true}`} {
+			result := req("PUT", path, input, 200)
+			if result["uid"] != "signup" || result["slug"] != "signup" || result["admitted"] != true {
+				t.Fatal("invalid signup receipt")
+			}
+			u, err := db.Users.Get(ctx, "signup")
+			check(err)
+			if !u.Admitted || value(u.AgentStoreShardID) != "agent_store_04" || u.Provisioning.Status != "in_progress" || u.Persona["timeZone"] != "UTC" {
+				t.Error("admission failed to persist configured cell, status and persona")
+			}
+		}
+		req("PUT", "/users/signup/desired-placement", `{"desiredMode":"shared","sizingProfile":null,"generation":1}`, 202)
+		req("PUT", path, `{"slug":"unreserved","admit":true}`, 409)
+		reserve("other", "owner")
+		req("PUT", "/users/outsider/account", `{"slug":"other","admit":true,"email":"other@example.org"}`, 409)
+		reserve("full", "full")
+		refusal := req("PUT", "/users/full/account", `{"slug":"full","admit":true,"email":"full@example.org"}`, 503)
+		if refusal["error"] != "agent_store_capacity_exhausted" {
+			t.Fatal(refusal)
+		}
+		for _, uid := range []string{"full", "outsider"} {
+			if u, err := db.Users.Get(ctx, uid); err != nil || u != nil {
+				t.Fatal("refused admission wrote user", uid, err)
+			}
+		}
+	})
 }
 
 func TestOperatorCellConfiguration(t *testing.T) {

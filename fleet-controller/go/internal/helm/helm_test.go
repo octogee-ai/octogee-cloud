@@ -212,6 +212,10 @@ func TestSubprocessRunnerUninstallAndSharedInspection(t *testing.T) {
 		"  namespace: octogee",
 		"spec:",
 		"  template:",
+		"    metadata:",
+		"      labels:",
+		"        gateway-class: shared",
+		"        gateway-id: shared-1",
 		"    spec:",
 		"      containers:",
 		"        - name: gateway",
@@ -256,6 +260,17 @@ func TestSubprocessRunnerUninstallAndSharedInspection(t *testing.T) {
 	if err != nil || obs == nil || obs.SoftwareMatches == nil || !*obs.SoftwareMatches {
 		t.Fatalf("unexpected shared installation observation: %+v err=%v", obs, err)
 	}
+	for _, bad := range []string{
+		manifest + "\n---\n" + manifest,
+		strings.Replace(manifest, "kind: Deployment", "kind: Service\nkind: Deployment", 1),
+		strings.Replace(manifest, "gateway-id: shared-1", "gateway-id: shared-2", 1),
+		strings.Replace(manifest, "name: gateway-edge", "name: gateway", 1),
+	} {
+		if verifySharedRenderedManifest(bad, "octogee", obs.Instance) {
+			t.Fatal("accepted ambiguous or unrelated deployment")
+		}
+	}
+
 	match, err := runner.MatchesDeployedManifest(context.Background(), UpsertInstanceOpts{
 		Namespace:       "octogee",
 		GatewayID:       "shared-1",

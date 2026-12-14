@@ -8,6 +8,15 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 )
 
+// SharedInstallationStatus keeps unavailable evidence separate from verified drift.
+type SharedInstallationStatus uint8
+
+const (
+	SharedInstallationUnknown SharedInstallationStatus = iota
+	SharedInstallationVerified
+	SharedInstallationDrifted
+)
+
 type releaseDecision struct {
 	State  string `json:"state"`
 	Action string `json:"action"`
@@ -88,8 +97,13 @@ func (s *fleetSnapshot) publishReleases(ctx context.Context, deps *ServerDeps) {
 		if latestHash == platform {
 			current = append(current, id)
 		}
-		if deps.InstalledSharedRelease != nil && deps.InstalledSharedRelease(ctx, root, *latest) {
-			summary["installedPayloadHash"] = latestHash
+		if deps.InstalledSharedRelease != nil {
+			switch deps.InstalledSharedRelease(ctx, root, *latest) {
+			case SharedInstallationVerified:
+				summary["installedPayloadHash"] = latestHash
+			case SharedInstallationDrifted:
+				summary["installedPayloadHash"] = nil
+			}
 		}
 		if s.target != nil && s.decisions[id].State == "current" && summary["installedPayloadHash"] != s.target.PayloadHash {
 			s.decisions[id] = blocked("Shared installation is unverified or differs from the target")

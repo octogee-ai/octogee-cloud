@@ -35,6 +35,14 @@ func VerifySharedReleaseSelection(
 	if err != nil || obs == nil {
 		return nil, false, err
 	}
+	return VerifyObservedSharedRelease(ctx, runner, gatewayID, opts, verifySoftware, obs)
+}
+
+// VerifyObservedSharedRelease uses the same Helm revision as the caller's software check.
+func VerifyObservedSharedRelease(ctx context.Context, runner helm.Runner, gatewayID string, opts helm.UpsertInstanceOpts, verifySoftware bool, obs *helm.SharedInstallationObservation) (*SharedReleaseSelection, bool, error) {
+	if obs == nil || runner == nil {
+		return nil, false, nil
+	}
 	if verifySoftware && (obs.SoftwareMatches == nil || !*obs.SoftwareMatches) {
 		return nil, false, nil
 	}

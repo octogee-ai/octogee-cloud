@@ -112,6 +112,10 @@ func TestKindSharedChartWithDefaultRunner(t *testing.T) {
 	if err != nil || result.Code != 0 {
 		t.Fatalf("Helm template: %v %s", err, result.Stderr)
 	}
+	inst := HelmInstance{GatewayID: opts.GatewayID, Image: ImageSpec{Repository: opts.ImageRepository, Tag: tag}, GatewayEdgeImage: &GatewayEdgeImageSpec{ImageRepository: opts.GatewayEdgeImageRepository, ImageTag: tag}}
+	if !verifySharedRenderedManifest(result.Stdout, opts.Namespace, inst) {
+		t.Fatal("rendered Kind deployment lost its installed image identity")
+	}
 	for _, want := range []string{"name: octogee-gateway-shared-a", opts.ImageRepository + ":" + tag, opts.GatewayEdgeImageRepository + ":" + tag} {
 		if !strings.Contains(result.Stdout, want) {
 			t.Errorf("missing %q from rendered shared gateway", want)

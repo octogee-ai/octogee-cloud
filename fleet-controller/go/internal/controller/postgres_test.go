@@ -529,9 +529,12 @@ func testSharedScaler(t *testing.T, db *platformstate.Store) {
 	}
 	payload := map[string]any{"imageRepository": "reg/demo", "imageTag": "abcd1234"}
 	target := adminapi.ResolvedGatewayRelease{Payload: payload, Artifact: payload, SourceSHA: strings.Repeat("a", 40), PayloadHash: helm.CanonicalFingerprint(payload)}
-	installed := false
-	handler = adminapi.NewServer(adminapi.ServerDeps{Store: db, Now: time.Now, ControllerStartedAt: 100, InternalServiceKey: "fixture", PlatformArtifact: payload, ReleaseAuthority: fixtureAuthority{target}, InstalledSharedRelease: func(_ context.Context, root platformstate.GatewayRoot, release platformstate.GatewayRelease) bool {
-		return installed && root.GatewayID == slot && release.PayloadHash == target.PayloadHash
+	installed := adminapi.SharedInstallationUnknown
+	handler = adminapi.NewServer(adminapi.ServerDeps{Store: db, Now: time.Now, ControllerStartedAt: 100, InternalServiceKey: "fixture", PlatformArtifact: payload, ReleaseAuthority: fixtureAuthority{target}, InstalledSharedRelease: func(_ context.Context, root platformstate.GatewayRoot, release platformstate.GatewayRelease) adminapi.SharedInstallationStatus {
+		if root.GatewayID != slot || release.PayloadHash != target.PayloadHash {
+			return adminapi.SharedInstallationUnknown
+		}
+		return installed
 	}}).Handler()
 	readAdmin := func(query string, status int) map[string]any {
 		t.Helper()
@@ -573,14 +576,27 @@ func testSharedScaler(t *testing.T, db *platformstate.Store) {
 	rt, err := db.FleetRegistry.Get(ctx, slot)
 	check(err)
 	check(d.recordClusterObservation(ctx, rt, []kube.K8sObject{{Status: map[string]any{"phase": "Running", "conditions": []any{map[string]any{"type": "Ready", "status": "True"}}}}}))
-	for _, want := range []string{"blocked", "current"} {
-		installed = want == "current"
+	for _, tc := range []struct {
+		status  adminapi.SharedInstallationStatus
+		want    string
+		present bool
+		hash    any
+	}{
+		{adminapi.SharedInstallationUnknown, "blocked", false, nil},
+		{adminapi.SharedInstallationDrifted, "blocked", true, nil},
+		{adminapi.SharedInstallationVerified, "current", true, target.PayloadHash},
+	} {
+		installed = tc.status
+		want := tc.want
 		snap := read("sections=releases&targetSourceSha="+target.SourceSHA, 200)
 		assessment := readAdmin("release-status?targetSourceSha="+target.SourceSHA, 200)
 		if len(assessment) != 1 || !reflect.DeepEqual(assessment["gatewayReleaseAssessment"], snap["gatewayReleaseAssessment"]) {
 			t.Fatal("inconsistent release assessments", assessment)
 		}
 		got := nestedMap(nestedMap(snap, "gatewayReleases"), slot)
+		if hash, present := got["installedPayloadHash"]; present != tc.present || hash != tc.hash {
+			t.Fatalf("bad installation observation for %v: hash %v, present %t", installed, hash, present)
+		}
 		decision := nestedMap(nestedMap(nestedMap(snap, "gatewayReleaseAssessment"), "gateways"), slot)
 		if snap["gateways"] != nil || snap["users"] != nil || got["latestPayloadHash"] != target.PayloadHash || got["livePayloadHash"] != target.PayloadHash || decision["state"] != want {
 			t.Fatalf("bad release summary %+v %+v", got, decision)
