@@ -12,7 +12,9 @@ type MoveEndpoint struct {
 }
 type moveAck struct {
 	MigrationID, Slug, Op      string
-	Drained, Resumed           bool
+	Drained                    *bool
+	RunningCount               *int
+	Resumed                    bool
 	OK                         *bool
 	Records, Skipped, Failed   []any
 	Removed, Created, Existing *int
@@ -27,6 +29,17 @@ func (c *SurgeRuntimeClient) move(ctx context.Context, at MoveEndpoint, action s
 	body["slug"] = at.Slug
 	client := *c
 	client.Timeout = 330 * time.Second
+	switch action {
+	case "quiesce":
+		// The supervisor defaults to a 60-second window. Allow 30 seconds
+		// beyond its requested window for the response, as in the TS client.
+		client.Timeout = 90 * time.Second
+		if body["stopMattermost"] == false {
+			client.Timeout = 60 * time.Second
+		}
+	case "resume":
+		client.Timeout = 60 * time.Second
+	}
 	_, err := client.signedPost(ctx, at.Pod, at.GatewayID, "/"+action+"/"+at.GatewayID, at.MigrationID, body, &ack)
 	if err != nil {
 		return ack, err
@@ -36,6 +49,9 @@ func (c *SurgeRuntimeClient) move(ctx context.Context, at MoveEndpoint, action s
 	}
 	return ack, nil
 }
+
+var ErrDrainPending = errors.New("source still processing work")
+
 func (c *SurgeRuntimeClient) Drain(ctx context.Context, at MoveEndpoint, pre bool) error {
 	body := map[string]any{}
 	if pre {
@@ -43,10 +59,16 @@ func (c *SurgeRuntimeClient) Drain(ctx context.Context, at MoveEndpoint, pre boo
 		body["stopMattermost"] = false
 	}
 	ack, err := c.move(ctx, at, "quiesce", body)
-	if err == nil && !ack.Drained {
-		return errors.New("source still processing work")
+	if err != nil {
+		return err
 	}
-	return err
+	if ack.Drained == nil || ack.RunningCount == nil || *ack.RunningCount < 0 || *ack.Drained && *ack.RunningCount != 0 {
+		return errors.New("invalid source drain acknowledgement")
+	}
+	if !*ack.Drained {
+		return ErrDrainPending
+	}
+	return nil
 }
 
 var ErrFlushRejected = errors.New("source flush failed")

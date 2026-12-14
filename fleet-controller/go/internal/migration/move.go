@@ -32,6 +32,7 @@ const (
 	keysStep    = "keys-sync-state"
 	preStep     = "pre-sync-state"
 	drainStep   = "wait-for-active-work"
+	resumeStep  = "resume-busy-source"
 	stopStep    = "quiesce-source"
 	removeStep  = "remove-schedules"
 	flushStep   = "flush-source"
@@ -77,6 +78,36 @@ func (m *moveSession) read(ctx context.Context, tx *platformstate.Store) error {
 	if !reflect.DeepEqual(s.Request, m.Request) || s.Assignment.Revision != m.Assignment.Revision || s.Source.Revision != m.MoveState.Source.Revision || s.Target.Revision != m.MoveState.Target.Revision || !reflect.DeepEqual(s.Transfer, m.Transfer) {
 		return errors.New("migration state changed")
 	}
+	if m.phase == drainStep || m.phase == stopStep || m.phase == resumeStep {
+		drain := m.phase
+		if drain == resumeStep {
+			steps := s.Operation.Steps
+			if len(steps) < 2 {
+				return errors.New("missing deferred source drain")
+			}
+			previous, _ := steps[len(steps)-2].(map[string]any)
+			drain, _ = previous["name"].(string)
+			if previous["status"] != "skipped" || drain != drainStep && drain != stopStep || drain == stopStep && s.Request.ReturnInstance != "" {
+				return errors.New("invalid deferred source drain")
+			}
+		}
+		if s.Transfer != nil || s.Operation.CutoverCommittedAt != nil || s.Operation.SchedulerHandoff["forwardRecovery"] != nil ||
+			drain == drainStep && s.Assignment.State != "serving" || drain == stopStep && s.Assignment.State != "quiescing" {
+			return errors.New("source drain authority changed")
+		}
+		for _, mode := range []string{"keys", "pre"} {
+			if mode == "pre" && s.Request.ReturnInstance != "" {
+				continue
+			}
+			task, err := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(s.Request.MigrationID, mode))
+			if err != nil {
+				return err
+			}
+			if !completedTask(task, s.Request, mode) {
+				return errors.New("source drain lost transfer evidence")
+			}
+		}
+	}
 	return nil
 }
 func (m *moveSession) check(ctx context.Context) error {
@@ -88,6 +119,35 @@ func (m *moveSession) check(ctx context.Context) error {
 	}
 	return m.Worker.DB.Transaction(ctx, platformstate.TransactionOptions{ReadOnly: true, Label: "migration.move-check"}, func(tx *platformstate.Store) error { return m.read(ctx, tx) })
 }
+
+// Keep the latest 20 complete busy retries. A legacy or unrelated step
+// interrupts this sequence and is never pruned.
+func boundDrainHistory(steps []any) []any {
+	matches := func(i int, name, status string) bool {
+		if i < 0 {
+			return false
+		}
+		step, _ := steps[i].(map[string]any)
+		return step["name"] == name && step["status"] == status
+	}
+	end := len(steps)
+	for n := 0; matches(end-1, resumeStep, "done"); n++ {
+		start := end - 2
+		switch {
+		case matches(start, drainStep, "skipped"):
+		case matches(start, stopStep, "skipped") && matches(start-1, drainStep, "done"):
+			start--
+		default:
+			return steps
+		}
+		if n == 20 {
+			return slices.Delete(steps, start, end)
+		}
+		end = start
+	}
+	return steps
+}
+
 func (m *moveSession) advance(ctx context.Context, next string, snapshot *platformstate.ScheduleTransfer) error {
 	if err := m.CheckPair(ctx, m.MoveState); err != nil {
 		return err
@@ -99,6 +159,9 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 		in, op, a := m.Request, m.Operation, m.Assignment
 		now := m.Worker.Now().UnixMilli()
 		fields := map[string]any{"lastProgressAt": now}
+		if op.WaitingOn != nil && *op.WaitingOn == "builder-idle" {
+			fields["waitingOn"], fields["nextAttemptAt"] = platformstate.Clear, platformstate.Clear
+		}
 		steps := slices.Clone(op.Steps)
 		if m.phase == "" {
 			in.ClaimStartedAt = now
@@ -131,6 +194,9 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 		} else {
 			last := steps[len(steps)-1].(map[string]any)
 			status := "done"
+			if next == resumeStep {
+				status = "skipped"
+			}
 			if next == revertStep || m.phase == flushStep && next == flushStep {
 				status = "failed"
 			}
@@ -151,6 +217,18 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 		if next == drainStep {
 			marker := maps.Clone(m.User.Fences.Migration)
 			marker["phase"] = "waiting"
+			if m.phase == resumeStep {
+				// Preserve this claim and the staged transfer. Only publish a
+				// serving assignment after the matching ingress resume receipt.
+				if a.State == "quiescing" {
+					if err := tx.Gateways.PatchAssignment(ctx, in.From, in.UID, map[string]any{"state": "serving", "updatedByOperationId": op.ID, "updatedAt": now}, &platformstate.GatewayAssignmentFence{Revision: a.Revision, Epoch: &a.Epoch, States: []string{"quiescing"}}); err != nil {
+						return err
+					}
+				}
+				marker["state"] = "preparing"
+				fields["waitingOn"], fields["nextAttemptAt"] = "builder-idle", now+15_000
+				steps = boundDrainHistory(steps)
+			}
 			if err := tx.Users.SetFence(ctx, in.UID, "migration", marker, m.User.Fences.Migration); err != nil {
 				return err
 			}
@@ -230,6 +308,25 @@ func (m *moveSession) do(ctx context.Context) error {
 	if err := m.check(ctx); err != nil {
 		return err
 	}
+	if m.phase == resumeStep {
+		if err := client.Resume(ctx, src, false); err != nil {
+			return err
+		}
+		return m.advance(ctx, drainStep, nil)
+	}
+	if m.phase == drainStep {
+		err := client.Drain(ctx, src, true)
+		if errors.Is(err, surge.ErrDrainPending) {
+			return m.advance(ctx, resumeStep, nil)
+		}
+		if err != nil {
+			if in.ReturnInstance != "" {
+				return err
+			}
+			return errors.Join(err, m.advance(ctx, revertStep, nil))
+		}
+		return m.advance(ctx, stopStep, nil)
+	}
 	if in.ReturnInstance != "" {
 		return m.native(ctx, src, dst)
 	}
@@ -249,11 +346,12 @@ func (m *moveSession) do(ctx context.Context) error {
 			return m.failedTransfer(ctx, "pre", err)
 		}
 		next = drainStep
-	case drainStep:
-		err = client.Drain(ctx, src, true)
-		next = stopStep
 	case stopStep:
-		if err = client.Drain(ctx, src, false); err == nil {
+		err = client.Drain(ctx, src, false)
+		if errors.Is(err, surge.ErrDrainPending) {
+			return m.advance(ctx, resumeStep, nil)
+		}
+		if err == nil {
 			if err = m.check(ctx); err != nil {
 				return err
 			}
@@ -354,7 +452,12 @@ func (m *moveSession) do(ctx context.Context) error {
 		if err = client.Unmount(ctx, dst.Pod, in.To, in.MigrationID, in.Slug); err != nil {
 			return err
 		}
-		if m.Assignment.State == "quiescing" {
+		priorDrainFailed := false
+		if n := len(m.Operation.Steps); n >= 2 {
+			prior, _ := m.Operation.Steps[n-2].(map[string]any)
+			priorDrainFailed = prior["name"] == drainStep && prior["status"] == "failed"
+		}
+		if m.Assignment.State == "quiescing" || priorDrainFailed {
 			if err = m.check(ctx); err != nil {
 				return err
 			}
@@ -384,6 +487,9 @@ func (sm SharedMove) Run(ctx context.Context, op platformstate.OperationRecord) 
 		return errors.New("shared migration dependencies missing")
 	}
 	for i := 0; i < 14; i++ {
+		if op.NextAttemptAt != nil && *op.NextAttemptAt > sm.Worker.Now().UnixMilli() {
+			return nil
+		}
 		var state MoveState
 		err := sm.Worker.DB.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.read-move", ReadOnly: true}, func(tx *platformstate.Store) error { var e error; state, e = ReadMove(ctx, tx, op); return e })
 		if err != nil {

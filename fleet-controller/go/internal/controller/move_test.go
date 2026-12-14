@@ -212,7 +212,15 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 				rsp["unmounted"] = true
 				action += "-" + strings.Split(req.URL.Path, "/")[2]
 			case "resume":
-				if builder && (body["role"] != "target" || load().CutoverCommittedAt == nil) {
+				if operator && body["role"] == nil {
+					if req.URL.Path != "/resume/"+from || load().CutoverCommittedAt != nil {
+						t.Fatal("busy drain resumed wrong gateway")
+					}
+					action = "resume-source"
+					if builder && sends[action] == 0 {
+						rsp["migrationId"] = "other"
+					}
+				} else if builder && (body["role"] != "target" || load().CutoverCommittedAt == nil) {
 					t.Fatal("builder resumed before commit")
 				}
 				rsp["resumed"] = true
@@ -231,7 +239,27 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 				}
 				rsp["ok"] = which != "failed-flush" && (!operator || !builder || sends[action] >= 2)
 			case "quiesce":
-				rsp["drained"] = true
+				rsp["drained"], rsp["runningCount"] = true, 0
+				if operator {
+					if req.URL.Path != "/quiesce/"+from {
+						t.Fatal("wrong drain target")
+					}
+					if body["stopMattermost"] == false {
+						if body["timeoutMs"] != float64(30000) || len(body) != 4 {
+							t.Fatal("bad initial drain request", body)
+						}
+						if builder && sends[action] < 2 {
+							rsp["drained"], rsp["runningCount"] = false, 2-2*sends[action]
+						}
+					} else {
+						if len(body) != 2 {
+							t.Fatal("bad final drain request", body)
+						}
+						if !builder && sends[action] == 1 {
+							rsp["drained"], rsp["runningCount"] = false, 1
+						}
+					}
+				}
 			case "schedules":
 				rsp["op"] = body["op"]
 				action = body["op"].(string)
@@ -317,8 +345,50 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 				return nil
 			}
 		}
+		var offset time.Duration
+		if operator {
+			sm.Worker.Now = func() time.Time { return time.Now().Add(offset) }
+		}
+		retryBusy := func() {
+			t.Helper()
+			held := load()
+			user, e := db.Users.Get(ctx, uid)
+			check(e)
+			a, e := db.Gateways.GetAssignment(ctx, from, uid)
+			check(e)
+			if !loops.OperationNeedsDurableRestartResume(held) || held.NextAttemptAt == nil || held.LastProgressAt == nil || *held.NextAttemptAt-*held.LastProgressAt != 15000 || value(held.WaitingOn) != "builder-idle" || held.CutoverCommittedAt != nil || a == nil || a.State != "serving" || user.Fences.Migration["phase"] != "waiting" || sends["snapshot"]+sends["flush"]+sends["unmount-"+to] != 0 {
+				t.Fatal("busy source incorrectly transitioned", held.Status, sends)
+			}
+			prev := sends["quiesce"]
+			check(sm.Run(ctx, held))
+			if sends["quiesce"] != prev || load().Revision != held.Revision {
+				t.Fatal("ignored drain backoff")
+			}
+			offset += 16 * time.Second
+			changed := sm
+			changed.Target.UID = "replaced"
+			if changed.Run(ctx, held) == nil || sends["quiesce"] != prev {
+				t.Fatal("retry accepted changed target")
+			}
+			err = sm.Run(ctx, held)
+			if *load().StartedAt != *held.StartedAt || sends["prepare-rsync-import-pre"] != 1 || sends["prepare-rsync-import-keys"] != 1 {
+				t.Fatal("busy retry lost claim or repeated staging")
+			}
+		}
 		first := load()
 		err = sm.Run(ctx, first)
+		if operator {
+			if err == nil || sends["resume-source"] != 1 || load().NextAttemptAt != nil {
+				t.Fatal("missing scoped source resume", err, sends)
+			}
+			check(sm.Run(ctx, load()))
+			if sends["quiesce"] != 1 {
+				t.Fatal("repeated drain before resume proof")
+			}
+			retryBusy()
+			check(err)
+			retryBusy()
+		}
 		op := load()
 		if which == "flush-builder" || which == "failed-flush" {
 			for attempt := 1; attempt <= 2; attempt++ {
@@ -495,6 +565,11 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			sm.Source, sm.Target = sm.Target, sm.Source
 			sends = map[string]int{}
 			check(sm.Run(ctx, load()))
+			retryBusy()
+			check(err)
+			if sends["resume-source"] != 1 || sends["quiesce"] != 4 {
+				t.Fatal("return did not repeat both drains", sends)
+			}
 			tr, err := db.ScheduleTransfers.Get(ctx, uid, "mig-"+id)
 			check(err)
 			a, err := db.Gateways.GetAssignment(ctx, to, uid)

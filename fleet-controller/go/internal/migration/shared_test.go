@@ -70,3 +70,26 @@ func TestMigrationCellEquivalence(t *testing.T) {
 		}
 	}
 }
+
+func TestBoundDrainHistory(t *testing.T) {
+	step := func(name, status string) any { return map[string]any{"name": name, "status": status} }
+	for _, late := range []bool{false, true} {
+		steps := []any{"unrelated", step(resumeStep, "done")}
+		if late {
+			steps = append(steps, step(drainStep, "done"), step(stopStep, "skipped"))
+		} else {
+			steps = append(steps, step(drainStep, "skipped"))
+		}
+		steps = append(steps, step(resumeStep, "done"))
+		for range 20 {
+			steps = append(steps, step(drainStep, "skipped"), step(resumeStep, "done"))
+		}
+		got := boundDrainHistory(steps)
+		if len(got) != 42 || got[0] != "unrelated" || len(boundDrainHistory(got)) != 42 {
+			t.Fatal("unexpected journal trim", got)
+		}
+	}
+	if len(boundDrainHistory([]any{step(resumeStep, "done")})) != 1 {
+		t.Fatal("malformed journal trimmed")
+	}
+}
