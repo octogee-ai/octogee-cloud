@@ -15,6 +15,7 @@ import (
 	"sync"
 	"testing"
 	"testing/iotest"
+	"time"
 )
 
 func TestBlobStreamsRoundTripWithoutPartialObjects(t *testing.T) {
@@ -56,11 +57,13 @@ func TestBlobStreamsRoundTripWithoutPartialObjects(t *testing.T) {
 		objects[key] = data
 	}))
 	defer remote.Close()
-	gcs, err := NewGCSBlobStore(GCSClientOptions{Bucket: "bucket", StorageAPIBaseURL: remote.URL, UploadAPIBaseURL: remote.URL, HTTPClient: remote.Client(), TokenProvider: func(context.Context) (string, error) { return "fixture", nil }})
+	const timeout = 400 * time.Millisecond
+	client := &http.Client{Timeout: timeout, Transport: remote.Client().Transport}
+	gcs, err := NewGCSBlobStore(GCSClientOptions{Bucket: "bucket", StorageAPIBaseURL: remote.URL, UploadAPIBaseURL: remote.URL, HTTPClient: client, TokenProvider: func(context.Context) (string, error) { return "fixture", nil }})
 	if err != nil {
 		t.Fatal(err)
 	}
-	s3, err := NewS3BlobStore(S3BlobStoreOptions{Endpoint: remote.URL, Bucket: "exports", WorkspaceBucket: "workspace", HTTPClient: remote.Client()})
+	s3, err := NewS3BlobStore(S3BlobStoreOptions{Endpoint: remote.URL, Bucket: "exports", WorkspaceBucket: "workspace", HTTPClient: client})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,6 +98,63 @@ func TestBlobStreamsRoundTripWithoutPartialObjects(t *testing.T) {
 			if err != nil || n != size || !bytes.Equal(got, payload) {
 				t.Fatal("round trip changed the object", err, n, len(got))
 			}
+
+			slow := &pacedReader{parts: [][]byte{payload[:size/4], payload[size/4 : size/2], payload[size/2 : 3*size/4], payload[3*size/4:]}, pause: timeout / 2}
+			if err := store.SaveStream(ctx, "agent-imports/u1/slow/export.json", slow, size, "application/json", "0"); err != nil {
+				t.Fatal("slow upload cut off by the client timeout", err)
+			}
+			body, _, err = store.OpenStream(ctx, "agent-imports/u1/slow/export.json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer body.Close()
+			var read bytes.Buffer
+			for {
+				_, err := io.CopyN(&read, body, size/4)
+				if err != nil {
+					if err != io.EOF {
+						t.Fatal("slow download cut off by the client timeout", err)
+					}
+					break
+				}
+				time.Sleep(timeout / 2)
+			}
+			if !bytes.Equal(read.Bytes(), payload) {
+				t.Fatal("slow round trip changed the object")
+			}
+
+			stalled, cancel := context.WithCancel(ctx)
+			time.AfterFunc(timeout/4, cancel)
+			if err := store.SaveStream(stalled, "agent-imports/u1/stalled/export.json", io.MultiReader(bytes.NewReader(payload[:1024]), stalledBody{stalled}), 2048, "application/json", "0"); err == nil {
+				t.Fatal("stalled upload outlived its request")
+			}
 		})
 	}
+}
+
+type pacedReader struct {
+	parts [][]byte
+	pause time.Duration
+}
+
+func (p *pacedReader) Read(b []byte) (int, error) {
+	for len(p.parts) > 0 && len(p.parts[0]) == 0 {
+		p.parts = p.parts[1:]
+		if len(p.parts) > 0 {
+			time.Sleep(p.pause)
+		}
+	}
+	if len(p.parts) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(b, p.parts[0])
+	p.parts[0] = p.parts[0][n:]
+	return n, nil
+}
+
+type stalledBody struct{ ctx context.Context }
+
+func (s stalledBody) Read([]byte) (int, error) {
+	<-s.ctx.Done()
+	return 0, s.ctx.Err()
 }
