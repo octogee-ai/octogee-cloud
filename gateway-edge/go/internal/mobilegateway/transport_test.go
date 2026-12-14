@@ -91,10 +91,18 @@ type pairingFixture struct {
 }
 
 func newPairingFixture(t *testing.T) *pairingFixture {
-	return newPairingFixtureChecking(t, 20*time.Millisecond)
+	return newPairingFixtureTimed(t, 20*time.Millisecond, 0)
 }
 
 func newPairingFixtureChecking(t *testing.T, every time.Duration) *pairingFixture {
+	return newPairingFixtureTimed(t, every, 0)
+}
+
+func newPairingFixtureWith(t *testing.T, rpcTimeout time.Duration) *pairingFixture {
+	return newPairingFixtureTimed(t, 20*time.Millisecond, rpcTimeout)
+}
+
+func newPairingFixtureTimed(t *testing.T, every, rpcTimeout time.Duration) *pairingFixture {
 	enrollments := NewEnrollments()
 	enrollments.checkEvery = every
 	f := &pairingFixture{
@@ -121,7 +129,7 @@ func newPairingFixtureChecking(t *testing.T, every time.Duration) *pairingFixtur
 		GatewayID: "walter", RevisionID: "walter", GatewayClass: "isolated",
 		AppOrigin: "https://app.example.test", APIOrigin: "https://api.example.test",
 		UpstreamBase: &url.URL{Scheme: "http", Host: "127.0.0.1:18789"},
-		DialContext:  native.DialContext, AuthInterval: every,
+		DialContext:  native.DialContext, AuthInterval: every, RPCTimeout: rpcTimeout,
 		Getenv: func(k string) string { return env[k] },
 	})
 	if err != nil {

@@ -260,7 +260,7 @@ func NewMattermostMintHandler(deps MattermostProxyDeps) http.Handler {
 	if deps.MintLimiter != nil {
 		wrapped = deps.MintLimiter.Middleware("user", wrapped)
 	}
-	wrapped = middleware.RequireAuthenticatedUser(deps.VerifyToken, wrapped)
+	wrapped = middleware.LimitAuthenticationFailures(middleware.RequireAuthenticatedUser(deps.VerifyToken, wrapped))
 	mux.Handle("POST /", wrapped)
 	return mux
 }
@@ -476,7 +476,7 @@ func NewMattermostTokenHandler(deps MattermostProxyDeps) http.Handler {
 			"coachName":     mmIdentityField(agent, "name"),
 		})
 	})
-	mux.Handle("GET /token", middleware.RequireAuthenticatedUser(deps.VerifyToken, h))
+	mux.Handle("GET /token", middleware.LimitAuthenticationFailures(middleware.RequireAuthenticatedUser(deps.VerifyToken, h)))
 	return mux
 }
 
@@ -556,7 +556,8 @@ func NewOpenClawTicketHandler(deps MattermostProxyDeps) http.Handler {
 		}
 		server.WriteJSON(w, 200, result)
 	})
-	mux.Handle("POST /ticket", middleware.RequireAuthenticatedUser(deps.VerifyToken, h))
+	perUser := middleware.NewRateLimiter(60, time.Minute, map[string]any{"error": "Too many requests, please try again later."}, nil)
+	mux.Handle("POST /ticket", middleware.LimitAuthenticationFailures(middleware.RequireAuthenticatedUser(deps.VerifyToken, perUser.Middleware("user", h))))
 	return mux
 }
 
