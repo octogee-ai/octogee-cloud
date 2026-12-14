@@ -694,7 +694,11 @@ func NewChatModelHandler(cfg ChatModelConfig) http.Handler {
 			sk, _ := scope["sessionKey"].(string)
 			aid, _ := scope["expectedAgentId"].(string)
 			access := &ChatModelAccess{SessionKey: sk, AgentID: aid}
-			if rawLocked, has := scope["lockedModel"]; has && rawLocked != nil {
+			rawLocked, has := scope["lockedModel"]
+			if !has {
+				return nil, errors.New("Conversation model allowance unavailable")
+			}
+			if rawLocked != nil {
 				lm, ok := toMap(rawLocked)
 				if !ok {
 					return nil, errors.New("Conversation model allowance unavailable")

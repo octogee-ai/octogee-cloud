@@ -525,6 +525,21 @@ func InstalledMethodsFromHello(frame map[string]any) map[string]bool {
 	return out
 }
 
+func NativeAdminFromConnectResponse(frame map[string]any) bool {
+	if ok, _ := frame["ok"].(bool); !ok {
+		return false
+	}
+	payload, _ := frame["payload"].(map[string]any)
+	authBlock, _ := payload["auth"].(map[string]any)
+	scopes, _ := authBlock["scopes"].([]any)
+	for _, scope := range scopes {
+		if scope == "operator.admin" {
+			return true
+		}
+	}
+	return false
+}
+
 func PolicyErrorJSON(id, reason string) string {
 	if id == "" {
 		id = "policy"

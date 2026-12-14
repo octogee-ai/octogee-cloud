@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
 )
 
 func TestNativeIntake(t *testing.T) {
@@ -34,6 +36,10 @@ func TestNativeIntake(t *testing.T) {
 			w.WriteHeader(202)
 			return
 		case "/internal/openclaw/activity/agent-identity":
+			if r.Header.Get(auth.SidecarBrokerTokenHeader) != "sidecar-jwt" {
+				w.WriteHeader(403)
+				return
+			}
 			out = fields{"identity": fields{"agentId": agent, "coachMmUserId": coach, "coachToken": "fixture-coach"}}
 		case "/internal/openclaw/activity/direct-conversation-target":
 			out = fields{"target": fields{"primaryChannelId": channel, "expectedChannelType": "D", "expectedMemberIds": []string{peer, coach}}}
@@ -53,9 +59,13 @@ func TestNativeIntake(t *testing.T) {
 		json.NewEncoder(w).Encode(out)
 	}))
 	defer fixture.Close()
+	sidecar := sidecarBrokerTokenFile(t)
 	getenv := func(k string) string {
-		if k == "OPENCLAW_GATEWAY_TOKEN" {
+		switch k {
+		case "OPENCLAW_GATEWAY_TOKEN":
 			return "fixture"
+		case "OCTOGEE_SIDECAR_BROKER_TOKEN_PATH":
+			return sidecar
 		}
 		return ""
 	}
