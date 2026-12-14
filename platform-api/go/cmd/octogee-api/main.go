@@ -637,6 +637,7 @@ func main() {
 		ProvisioningService: provisioning,
 		Store:               fleetStore,
 		Blobs:               blobs,
+		WorkspaceBlobUpload: internalroutes.NewWorkspaceBlobUpload(fleetStore, blobs),
 		Secrets:             secrets,
 		GitHost:             gitHost,
 		ChatHost:            chatHost,

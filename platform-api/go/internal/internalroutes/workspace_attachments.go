@@ -96,7 +96,7 @@ func (t *workspaceTarget) attachment(w http.ResponseWriter, r *http.Request, pat
 	ctx := r.Context()
 	var upload workspaceUpload
 	if r.Method == "POST" {
-		b, ok := multipartWorkspace(w, r, true)
+		b, ok := multipartWorkspace(w, r, issueAttachmentUpload)
 		if !ok {
 			return
 		}
