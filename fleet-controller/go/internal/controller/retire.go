@@ -134,7 +134,7 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 		if owner == nil || owner.UID != uid || value(owner.Slug) != value(root.BuilderSlug) || owner.Fences.ComputerRecovery != nil || owner.Fences.SourceTransferFence != nil || owner.Fences.RestoreFence != nil || owner.Fences.RuntimeReset != nil || owner.Fences.Migration != nil {
 			return invalid
 		}
-		if r.user != nil && (value(owner.AgentStoreShardID) != value(r.user.AgentStoreShardID) || !reflect.DeepEqual(owner.Home.HomeDisk, r.user.Home.HomeDisk)) {
+		if r.user != nil && (value(owner.AgentStoreShardID) != value(r.user.AgentStoreShardID) || !reflect.DeepEqual(owner.Home.HomeDisk, r.user.Home.HomeDisk) || !reflect.DeepEqual(owner.Home.HomeArchive, r.user.Home.HomeArchive)) {
 			return invalid
 		}
 	}
@@ -156,6 +156,14 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 		if owner == nil || root.GatewayClass != "isolated" || claim["previousDesiredStatus"] != "paused" || rt.VMHome["returnOperationId"] != nil || rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || rt.VMBootRecovery != nil || rt.VMStopOnPark != nil || rt.VMInstance != nil && rt.VMInstance["ownerUid"] != owner.UID {
 			return invalid
 		}
+		if rt.VM == nil {
+			if owner.Home.HomeArchive["phase"] != "archived" || owner.Home.HomeArchive["gatewayId"] != id || rt.VMInstance != nil {
+				return invalid
+			}
+			if err := adminapi.ArchivedHomeProof(ctx, tx, owner); err != nil {
+				return err
+			}
+		}
 		if c := owner.Home.Computer; c != nil && (c["gatewayId"] != id || c["instanceId"] != rt.VM["instanceId"]) {
 			return invalid
 		}
@@ -169,6 +177,18 @@ func (d *deploymentReconciler) retirementVM(ctx context.Context, r retirement) (
 		return nil, nil
 	}
 	rt, root := r.rt, r.root
+	if rt.VM == nil && r.user != nil && r.user.Home.HomeArchive["phase"] == "archived" && r.user.Home.HomeArchive["gatewayId"] == root.GatewayID {
+		if e := adminapi.ArchivedHomeProof(ctx, d.store, r.user); e != nil {
+			return nil, e
+		}
+		provider, ok := d.vm.(interface {
+			VerifyOwnedSnapshot(context.Context, string, map[string]any) error
+		})
+		if !ok {
+			return nil, errors.New("unable to verify archived home")
+		}
+		return nil, provider.VerifyOwnedSnapshot(ctx, r.user.UID, nestedMap(r.user.Home.HomeArchive, "snapshot"))
+	}
 	name, zone, id := textField(rt.VM, "instanceName"), textField(rt.VM, "zone"), textField(rt.VM, "instanceId")
 	uid := value(root.OwnerUID)
 	invalid := errors.New("parked guest identity changed or power not off")

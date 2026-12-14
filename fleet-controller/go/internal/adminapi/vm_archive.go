@@ -101,3 +101,39 @@ func RecheckArchiveGrant(ctx context.Context, tx *platformstate.Store, env, gran
 	_, err := archivePlan(ctx, tx, &ServerDeps{ReleaseEnvironment: env, TestHomeArchiveGrant: grant}, u, root, a, id)
 	return err
 }
+
+// ArchivedHomeProof requires both the durable snapshot identity and the
+// original successful journal. A missing runtime alone proves nothing.
+func ArchivedHomeProof(ctx context.Context, tx *platformstate.Store, u *platformstate.PlatformUserRecord) error {
+	refused := retirementRefusal("archived home ownership or zero-disk proof changed")
+	if u == nil {
+		return refused
+	}
+	a := u.Home.HomeArchive
+	id, opID := asString(a["gatewayId"]), asString(a["operationId"])
+	snapshot, _ := a["snapshot"].(map[string]any)
+	if !isValidGatewayID(id) || opID == "" || !positiveIdentity.MatchString(asString(a["instanceId"])) || !positiveIdentity.MatchString(asString(snapshot["id"])) || snapshot["name"] != "home-archive-"+opID || !positiveIdentity.MatchString(asString(snapshot["sourceDiskId"])) || asString(snapshot["sourceDisk"]) == "" {
+		return refused
+	}
+	switch a["phase"] {
+	case "archived", "restoring":
+		if u.Home.Computer != nil || u.Home.HomeDisk["source"] != snapshot["sourceDisk"] || u.Home.HomeDisk["id"] != snapshot["sourceDiskId"] {
+			return refused
+		}
+	case "restored":
+		disk, _ := a["restoredDisk"].(map[string]any)
+		if disk["id"] == nil || u.Home.HomeDisk["id"] != disk["id"] || u.Home.HomeDisk["source"] != disk["source"] || disk["id"] == snapshot["sourceDiskId"] {
+			return refused
+		}
+	default:
+		return refused
+	}
+	op, e := tx.Journal.GetOperation(ctx, opID)
+	if e != nil {
+		return e
+	}
+	if op == nil || op.Kind != "gateway-vm" || op.Status != "succeeded" || ptrStringValue(op.Origin) != "operator" && !(ptrStringValue(op.Origin) == "automatic" && ptrStringValue(op.CreatedBy) == returnedArchiveActor) || ptrStringValue(op.InputUID) != u.UID || ptrStringValue(op.GatewayID) != id || op.Input["action"] != "archive" || op.Input["ownerUid"] != u.UID || op.Input["expectedInstanceId"] != a["instanceId"] || op.Input["expectedGatewayId"] != id || op.Output["zeroProvisionedDisks"] != true || !reflect.DeepEqual(op.Output["snapshot"], snapshot) {
+		return refused
+	}
+	return nil
+}

@@ -209,6 +209,7 @@ func testArchivedGuest(t *testing.T, d *deploymentReconciler, m *firstVMFixture)
 	if v.deletes != 1 || v.erasures != 1 || owner().Home.HomeArchive["phase"] != "archived" || owner().Fences.ComputerRecovery != nil {
 		t.Fatal("archive completion not atomic")
 	}
+	check(adminapi.ArchivedHomeProof(ctx, db, owner()))
 	check(db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "running", "allocation": map[string]any{"leaseId": "lease2", "generation": 2, "claimedByUid": uid}}, nil))
 	check(db.Users.SetActivationLease(ctx, uid, map[string]any{"leaseId": "lease2", "generation": 2, "status": "provisioning", "targetGatewayId": id, "sourceGatewayId": from, "sourceAssignmentEpoch": 1}, platformstate.ActivationLeaseFence{Statuses: []string{"parked"}}))
 	check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeMigration": map[string]any{"phase": "complete", "preparedFor": map[string]any{"leaseId": "lease2", "generation": 2, "sizingKey": "small"}}}}, nil))

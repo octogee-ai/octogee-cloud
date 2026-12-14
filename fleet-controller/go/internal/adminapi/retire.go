@@ -95,7 +95,19 @@ func claimRetirement(ctx context.Context, tx *platformstate.Store, root *platfor
 		}
 	}
 	if rt != nil && ptrStringValue(rt.Runtime) == "gce-vm" && (root.DesiredStatus != "paused" || rt.VM["status"] != "SUSPENDED" && rt.VM["status"] != "TERMINATED" && rt.VM["status"] != "STOPPED") {
-		return retirementRefusal("park the isolated computer before retiring it")
+		if root.DesiredStatus != "paused" || root.GatewayClass != "isolated" || rt.VM != nil || rt.VMInstance != nil || ptrStringValue(root.OwnerUID) == "" {
+			return retirementRefusal("park the isolated computer before retiring it")
+		}
+		owner, e := tx.Users.Get(ctx, *root.OwnerUID)
+		if e != nil {
+			return e
+		}
+		if owner == nil || owner.Home.HomeArchive["phase"] != "archived" || owner.Home.HomeArchive["gatewayId"] != id {
+			return retirementRefusal("park the isolated computer before retiring it")
+		}
+		if e = ArchivedHomeProof(ctx, tx, owner); e != nil {
+			return e
+		}
 	}
 	version := ptrIntValue(root.RetirementVersion) + 1
 	if version < 1 {
