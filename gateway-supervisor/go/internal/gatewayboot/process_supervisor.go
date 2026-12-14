@@ -199,14 +199,7 @@ func (s *ProcessSupervisor) launchSuperviseLoop(spec SupervisedRunnerSpec, isPri
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		for !s.IsShuttingDown() {
-			_, err := supervise.RunLoop(s.shutdownCtx, opts)
-			if err == nil {
-				return
-			}
-			s.deps.Log(fmt.Sprintf("runner[%s] heartbeat failed (%s) — restarting in %s...", spec.Name, err, s.guardRestartDelay()))
-			s.deps.Sleep(s.shutdownCtx, s.guardRestartDelay())
-		}
+		supervise.RunLoop(s.shutdownCtx, opts)
 	}()
 }
 

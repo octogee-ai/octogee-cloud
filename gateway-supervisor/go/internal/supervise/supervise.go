@@ -3,6 +3,7 @@ package supervise
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"sync"
 	"time"
@@ -43,7 +44,7 @@ type restartLog struct {
 	BackoffMs int64  `json:"backoffMs"`
 }
 
-func RunLoop(ctx context.Context, opts Options) (int, error) {
+func RunLoop(ctx context.Context, opts Options) int {
 	hbDir := opts.HeartbeatDir
 	if hbDir == "" {
 		hbDir = heartbeat.DefaultHeartbeatDir(os.LookupEnv)
@@ -88,6 +89,12 @@ func RunLoop(ctx context.Context, opts Options) (int, error) {
 		shouldStop = func() bool { return ctx.Err() != nil }
 	}
 
+	writeHeartbeat := func(hb heartbeat.RunnerHeartbeat) {
+		if err := writeHB(hbDir, hb); err != nil {
+			logFn(fmt.Sprintf("runner[%s] heartbeat write failed: %v", opts.Name, err))
+		}
+	}
+
 	restarts := -1
 	lastExitCode := 0
 	for !shouldStop() {
@@ -100,9 +107,7 @@ func RunLoop(ctx context.Context, opts Options) (int, error) {
 			Restarts:  restarts,
 			Ts:        startedAt,
 		}
-		if err := writeHB(hbDir, base); err != nil {
-			return 1, err
-		}
+		writeHeartbeat(base)
 
 		child := opts.Spawn()
 
@@ -119,7 +124,7 @@ func RunLoop(ctx context.Context, opts Options) (int, error) {
 					return
 				case <-ticker.C:
 					b.Ts = now()
-					_ = writeHB(hbDir, b)
+					writeHeartbeat(b)
 				}
 			}
 		}(base)
@@ -130,16 +135,14 @@ func RunLoop(ctx context.Context, opts Options) (int, error) {
 		lastExitCode = code
 
 		exitCode := code
-		if err := writeHB(hbDir, heartbeat.RunnerHeartbeat{
+		writeHeartbeat(heartbeat.RunnerHeartbeat{
 			Name:         opts.Name,
 			Running:      false,
 			StartedAt:    startedAt,
 			Restarts:     restarts,
 			LastExitCode: &exitCode,
 			Ts:           now(),
-		}); err != nil {
-			return 1, err
-		}
+		})
 
 		payload, _ := json.Marshal(restartLog{
 			Severity:  "WARNING",
@@ -156,5 +159,5 @@ func RunLoop(ctx context.Context, opts Options) (int, error) {
 		}
 		sleep(ctx, restartDelay)
 	}
-	return lastExitCode, nil
+	return lastExitCode
 }
