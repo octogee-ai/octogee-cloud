@@ -20,6 +20,7 @@ const (
 	cmdSweepExpired
 	cmdMigrate
 	cmdQualifyLegacy
+	cmdDesktopPostgres
 )
 
 func resolveCommand(args []string) commandMode {
@@ -30,6 +31,8 @@ func resolveCommand(args []string) commandMode {
 		return cmdUnknown
 	}
 	switch args[1] {
+	case "desktop-postgres":
+		return cmdDesktopPostgres
 	case "qualify-legacy-shared-recovery":
 		return cmdQualifyLegacy
 	case "edge-default-backend":
@@ -48,6 +51,12 @@ func resolveCommand(args []string) commandMode {
 func run(ctx context.Context, args []string) int {
 	mode := resolveCommand(args)
 	switch mode {
+	case cmdDesktopPostgres:
+		if err := runDesktopPostgres(ctx, os.Getenv("PLATFORM_DB_HOST"), os.Getenv("PLATFORM_DB_PORT")); err != nil {
+			fmt.Fprintf(os.Stderr, "[desktop-publication] %v\n", err)
+			return 1
+		}
+		return 0
 	case cmdQualifyLegacy:
 		if err := migration.QualifyLegacySharedRecovery(ctx); err != nil {
 			fmt.Fprintln(os.Stderr, err)
