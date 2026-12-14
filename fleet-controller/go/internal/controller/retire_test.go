@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -125,11 +126,58 @@ func testRetirement(t *testing.T, db *platformstate.Store) {
 	if retire(202) != opID {
 		t.Fatal("lost claim on retry")
 	}
+	// The cloud controller uses Secret Manager. No cloud calls may occur
+	// before uninstall succeeds, or after a failed retirement loses custody.
+	d.env["SECRET_STORE_BACKEND"] = "unknown"
+	advance("failed")
+	if transport.attempts != 0 || retire(202) != opID {
+		t.Fatal("unsupported secret backend did not fail closed")
+	}
+	d.env["SECRET_STORE_BACKEND"] = "secret-manager"
+	d.env["GCP_PROJECT_ID"], d.env["GOOGLE_CLOUD_PROJECT"] = "fixture", "other"
+	advance("failed")
+	if transport.attempts != 0 || retire(202) != opID {
+		t.Fatal("inconsistent project binding did not fail closed")
+	}
+	d.env["GCP_PROJECT_ID"], d.env["GOOGLE_CLOUD_PROJECT"] = "fixture", "fixture"
+	d.env["GOOGLE_OAUTH_ACCESS_TOKEN"] = "fixture"
+	previous := http.DefaultTransport
+	defer func() { http.DefaultTransport = previous }()
+	deleted := 0
+	http.DefaultTransport = registryTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host != "secretmanager.googleapis.com" || transport.attempts < 2 {
+			t.Fatal("unexpected external call")
+		}
+		code := http.StatusNotFound
+		switch req.Method + " " + req.URL.Path {
+		case "GET /v1/projects/fixture/secrets/gateway-model-key-shared-retire":
+			// Shared gateways have no model key.
+		case "DELETE /v1/projects/fixture/secrets/gateway-auth-token-shared-retire":
+			deleted++
+			if deleted == 1 {
+				code = http.StatusServiceUnavailable
+			}
+		default:
+			t.Fatal("unexpected retirement resource")
+		}
+		return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	})
 	advance("failed")
 	if transport.attempts != 1 || transport.removed != 0 {
 		t.Fatal("teardown crossed failed uninstall")
 	}
 	retire(202)
+	advance("failed")
+	preview := httptest.NewRequest("DELETE", "/api/admin/gateways/"+id+"?dryRun=true", nil)
+	preview.Header.Set("X-Internal-Service-Key", "fixture")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, preview)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), opID) {
+		t.Fatalf("missing failed operation in dry run: %d", rec.Code)
+	}
+	if deleted != 1 || retire(202) != opID {
+		t.Fatal("external store failure lost the retirement claim")
+	}
 	pointers := []string{id, "gateway-model-key:" + id + ":anthropic", "agent-model-token:" + id + ":neighbor:anthropic:model"}
 	for i, key := range pointers {
 		hash := strings.Repeat(string(rune('a'+i)), 64)
@@ -141,6 +189,9 @@ func testRetirement(t *testing.T, db *platformstate.Store) {
 		check(db.Access.PutModelBrokerGatewayToken(ctx, platformstate.ModelBrokerGatewayToken{PointerKey: key, GatewayID: id, Provider: "anthropic", SecretName: name, TokenHash: hash, UpdatedAt: 1}))
 	}
 	advance("succeeded")
+	if deleted != 2 {
+		t.Fatal("missing idempotent source cleanup")
+	}
 	for i, key := range pointers {
 		hash := strings.Repeat(string(rune('a'+i)), 64)
 		grant, err := db.Access.GetModelBrokerToken(ctx, hash)

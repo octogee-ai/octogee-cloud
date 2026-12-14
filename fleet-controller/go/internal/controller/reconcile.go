@@ -267,6 +267,19 @@ func podReady(id string, pod kube.K8sObject, release map[string]any) bool {
 	return observed[0].Image == textField(release, "imageRepository")+":"+textField(release, "imageTag") &&
 		observed[0].EdgeImage == textField(edge, "imageRepository")+":"+textField(edge, "imageTag")
 }
+func (d *deploymentReconciler) modelKeyEnsurer() (*kube.ModelKeySecretEnsurer, error) {
+	source, err := d.credentialStore()
+	if err != nil {
+		return nil, err
+	}
+	return &kube.ModelKeySecretEnsurer{
+		Client: d.k8s, Source: source,
+		IssueURL: d.env["GATEWAY_MODEL_KEY_ISSUER_URL"], RevokeURL: d.env["GATEWAY_MODEL_KEY_REVOKE_URL"],
+		Bearer: d.env["GATEWAY_MODEL_KEY_ISSUER_BEARER_TOKEN"],
+		HTTP:   &http.Client{Timeout: parsePositiveDurationMs(d.env, "GATEWAY_MODEL_KEY_ISSUER_TIMEOUT_MS", 10*time.Second), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+	}, nil
+}
+
 func (d *deploymentReconciler) tick(ctx context.Context, pending pendingReleases) error {
 	if d.cache == nil {
 		return errors.New("gateway convergence needs Kubernetes observation")
@@ -285,11 +298,10 @@ func (d *deploymentReconciler) tick(ctx context.Context, pending pendingReleases
 	}
 	var keys *kube.ModelKeySecretEnsurer
 	if d.env["SECRET_STORE_BACKEND"] != "" || d.env["GATEWAY_MODEL_KEY_ISSUER_URL"] != "" {
-		source, err := d.credentialStore()
+		keys, err = d.modelKeyEnsurer()
 		if err != nil {
 			return err
 		}
-		keys = &kube.ModelKeySecretEnsurer{Client: d.k8s, Source: source, IssueURL: d.env["GATEWAY_MODEL_KEY_ISSUER_URL"], RevokeURL: d.env["GATEWAY_MODEL_KEY_REVOKE_URL"], Bearer: d.env["GATEWAY_MODEL_KEY_ISSUER_BEARER_TOKEN"], HTTP: &http.Client{Timeout: parsePositiveDurationMs(d.env, "GATEWAY_MODEL_KEY_ISSUER_TIMEOUT_MS", 10*time.Second), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	}
 	var errs []error
 	for _, root := range convergence.OrderGatewaysForConvergence(roots) {
