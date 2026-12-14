@@ -797,7 +797,10 @@ func NewGceIdentityReviewer(opts GceIdentityReviewerOptions) Reviewer {
 		}
 		payload, err := opts.Verify(ctx, jwt, opts.Audience)
 		if err != nil {
-			return reject("token verification failed: " + err.Error()), nil
+			if errors.Is(err, errSigningKeysUnavailable) {
+				return ReviewResult{}, err
+			}
+			return reject("token verification failed"), nil
 		}
 		if payload == nil {
 			return reject("token verification returned no payload"), nil
@@ -912,6 +915,23 @@ func ResolveGatewayInternalAuthSecret(opts InternalAuthOptions) *GatewayInternal
 	return nil
 }
 
+func gatewayInternalReviewer(getenv func(string) string, kube Reviewer) (Reviewer, error) {
+	vm, err := ParseGatewayVMIdentity(getenv)
+	if err != nil {
+		return nil, err
+	}
+	if vm == nil {
+		return kube, nil
+	}
+	gce := NewGceIdentityReviewer(GceIdentityReviewerOptions{
+		Config:    *vm,
+		Namespace: expectedNamespace(getenv),
+		Audience:  TokenReviewAudience,
+		Verify:    googleSigningKeys.verify,
+	})
+	return NewIssuerDispatchingReviewer(kube, gce), nil
+}
+
 func IsValidGatewayInternalAuth(ctx context.Context, provided string, opts InternalAuthOptions) (bool, error) {
 	if provided == "" {
 		return false, nil
@@ -929,7 +949,11 @@ func IsValidGatewayInternalAuth(ctx context.Context, provided string, opts Inter
 	}
 	reviewer := opts.Reviewer
 	if reviewer == nil {
-		reviewer = NewKubernetesTokenReviewer(K8sReviewerOptions{Getenv: getenv})
+		var err error
+		reviewer, err = gatewayInternalReviewer(getenv, NewKubernetesTokenReviewer(K8sReviewerOptions{Getenv: getenv}))
+		if err != nil {
+			return false, err
+		}
 	}
 	res, err := reviewer(ctx, provided)
 	if err != nil {
