@@ -73,7 +73,17 @@ func (q allocationRequest) rearmRestore(ctx context.Context, tx *platformstate.S
 			return nil, e
 		}
 		disk, _ := a["restoredDisk"].(map[string]any)
-		if rt == nil || a["restoredInstanceId"] == nil || rt.VM["instanceId"] != a["restoredInstanceId"] || rt.VM["zone"] != disk["zone"] || disk["id"] == nil || u.Home.HomeDisk["id"] != disk["id"] || disk["source"] != u.Home.HomeDisk["source"] {
+		var vm map[string]any
+		if rt != nil {
+			vm = rt.VM
+		}
+		if c := u.Home.Computer; c != nil && vm == nil {
+			if c["gatewayId"] != a["targetGatewayId"] {
+				return nil, leaseConflict("restored computer binding changed")
+			}
+			vm = c
+		}
+		if a["restoredInstanceId"] == nil || vm["instanceId"] != a["restoredInstanceId"] || vm["zone"] != disk["zone"] || disk["id"] == nil || u.Home.HomeDisk["id"] != disk["id"] || disk["source"] != u.Home.HomeDisk["source"] {
 			return nil, leaseConflict("restored VM or disk attachment changed")
 		}
 	}

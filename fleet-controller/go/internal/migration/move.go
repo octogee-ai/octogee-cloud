@@ -469,6 +469,13 @@ func (m *moveSession) do(ctx context.Context) error {
 			if in.BuilderLease != "" && m.Operation.SchedulerHandoff["builderAcknowledgment"] == nil {
 				return nil
 			}
+			// The final transfer can outlive an image proof. Recheck the physical
+			// replacement and current claim just before committing ownership.
+			if m.retirement != nil && m.retirement.ImageID != "" {
+				if err = m.retirement.verify(ctx, m.VM, dst.Pod); err != nil {
+					return err
+				}
+			}
 			if err = m.check(ctx); err != nil {
 				return err
 			}

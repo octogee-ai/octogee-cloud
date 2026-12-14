@@ -107,7 +107,18 @@ func (p *retirementPlan) verify(ctx context.Context, vm compute.VmClient, pod su
 	if guest == nil || guest.ID != p.Instance || guest.Name != p.Name || guest.Zone != p.Zone || guest.Status != "RUNNING" || guest.InternalIP != pod.PodIP || guest.Metadata["gateway-id"] != p.Target || guest.Metadata["octogee-owner-uid"] != uid {
 		return errRetirement
 	}
+	disks, err := v.VerifiedGuestDisks(ctx, *guest, uid, p.Target)
+	if err != nil {
+		return err
+	}
+	return p.verifyStorage(ctx, vm, disks)
+}
+func (p *retirementPlan) verifyStorage(ctx context.Context, vm compute.VmClient, disks compute.GuestDisks) error {
 	if p.Window != nil {
+		v, ok := vm.(retirementVM)
+		if !ok {
+			return errRetirement
+		}
 		ok, err := v.VerifyBootReplacement(ctx, *p.Window)
 		if err != nil {
 			return err
@@ -115,10 +126,6 @@ func (p *retirementPlan) verify(ctx context.Context, vm compute.VmClient, pod su
 		if !ok {
 			return errRetirement
 		}
-	}
-	disks, err := v.VerifiedGuestDisks(ctx, *guest, uid, p.Target)
-	if err != nil {
-		return err
 	}
 	if disks.Home["id"] != p.HomeID || disks.Home["source"] != p.HomeSource {
 		return errRetirement
@@ -169,18 +176,23 @@ func ReadSchedulerRetirement(ctx context.Context, tx *platformstate.Store, u pla
 	if rt == nil || rt.Runtime == nil || *rt.Runtime != "gce-vm" || rt.VM["status"] != "RUNNING" || rt.VMInstance["ownerUid"] != u.UID || u.Slug == nil || rt.VMInstance["builderSlug"] != *u.Slug || retirementTime(rt.VMInstance, "replicas") != 1 || rt.VMStopOnPark != nil {
 		return nil, errRetirement
 	}
+	return readRetirementHistory(ctx, tx, u, rt.VM, target, now)
+}
+
+func readRetirementHistory(ctx context.Context, tx *platformstate.Store, u platformstate.PlatformUserRecord, vm retirementRecord, target string, now int64) (*retirementPlan, error) {
+	r := u.Fences.PendingNativeSchedulerRetirement
 	prior, err := tx.Journal.GetOperation(ctx, retirementText(r, "returnOperationId"))
 	if err != nil {
 		return nil, err
 	}
 	var ops []platformstate.OperationRecord
-	if rt.VM["instanceId"] != r["instanceId"] && u.Home.HomeDisk["id"] == r["homeDiskId"] {
+	if vm["instanceId"] != r["instanceId"] && u.Home.HomeDisk["id"] == r["homeDiskId"] {
 		ops, err = tx.Journal.ListOperationsForUID(ctx, u.UID, "prewarm-gateway", []string{"succeeded"})
 		if err != nil {
 			return nil, err
 		}
 	}
-	return retirementProof(u, rt.VM, target, prior, ops, now)
+	return retirementProof(u, vm, target, prior, ops, now)
 }
 
 func (p *retirementPlan) digest() string {
