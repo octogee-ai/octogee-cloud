@@ -34,23 +34,24 @@ describe.skipIf(!dsn)("held return database writer", () => {
       ),
     });
     await Promise.all([original.connect(), neighbor.connect()]);
+    const login = pg.escapeIdentifier(decodeURIComponent(new URL(connect).username));
     try {
       await original.query(`CREATE SCHEMA ${quotedSchema}`);
       await original.query(
         `CREATE TABLE ${quotedSchema}.notes(id integer); INSERT INTO ${quotedSchema}.notes VALUES(7)`,
       );
-      const login = decodeURIComponent(new URL(connect).username);
-      await admin.query(`ALTER ROLE ${pg.escapeIdentifier(login)} CONNECTION LIMIT 3`);
-      const operator = (
+      await admin.query(`GRANT ${login} TO CURRENT_USER WITH INHERIT TRUE`);
+      await admin.query(`ALTER ROLE ${login} CONNECTION LIMIT 3`);
+      const operators = (
         await admin.query(
-          "SELECT oid::text,rolname AS name FROM pg_roles WHERE rolname=current_user",
+          "SELECT oid::text,rolname AS name FROM pg_roles WHERE rolname IN (current_user, 'postgres') AND rolcanlogin",
         )
-      ).rows[0];
+      ).rows;
       const scope = {
         uid,
         sourceGatewayId: gatewayId,
         schemas: [schema],
-        trustedOperators: [operator],
+        trustedOperators: operators,
       };
       const barrier = createHeldReturnDatabaseBarrier(dsn!);
       const current = async () => {};
@@ -100,6 +101,7 @@ describe.skipIf(!dsn)("held return database writer", () => {
         await resumed.end();
       }
     } finally {
+      await admin.query(`REVOKE ${login} FROM CURRENT_USER`);
       await admin.query(`DROP SCHEMA IF EXISTS ${quotedSchema} CASCADE`);
       await Promise.allSettled([original.end(), neighbor.end(), admin.end()]);
     }

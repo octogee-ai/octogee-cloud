@@ -36,9 +36,17 @@ async function sharedLockTableCapacity(admin: pg.Client): Promise<number> {
   return capacity;
 }
 
-async function provisionSharedGateway(suffix: string, index: number): Promise<{ login: string; owner: string; schema: string; client: pg.Client }> {
+async function provisionFixture(...args: Parameters<ReturnType<typeof createAgentStoreCredentialProvisioner>>) {
   const provision = createAgentStoreCredentialProvisioner(dsn!, dsn!);
-  const gatewayDsn = await provision({ gatewayClass: "shared", gatewayId: `shared-${index}-${suffix}`, token: `synthetic-${index}` }, async () => {});
+  try {
+    return await provision(...args);
+  } finally {
+    await provision.close();
+  }
+}
+
+async function provisionSharedGateway(suffix: string, index: number): Promise<{ login: string; owner: string; schema: string; client: pg.Client }> {
+  const gatewayDsn = await provisionFixture({ gatewayClass: "shared", gatewayId: `shared-${index}-${suffix}`, token: `synthetic-${index}` }, async () => {});
   const client = await connected(gatewayDsn);
   const schema = `shared_${index}_${suffix}`;
   await client.query(`CREATE SCHEMA ${id(schema)}`);
@@ -86,9 +94,8 @@ async function roleName(client: pg.Client, query: string): Promise<string> {
 describe.skipIf(!dsn)("agent-store reset", { timeout: 60_000 }, () => {
   it("removes every fleet role and agent schema while keeping the database, its owner and its extensions", async () => {
     const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
-    const provision = createAgentStoreCredentialProvisioner(dsn!, dsn!);
-    const sharedDsn = await provision({ gatewayClass: "shared", gatewayId: `shared-reset-${suffix}`, token: "synthetic-shared" }, async () => {});
-    const userDsn = await provision(
+    const sharedDsn = await provisionFixture({ gatewayClass: "shared", gatewayId: `shared-reset-${suffix}`, token: "synthetic-shared" }, async () => {});
+    const userDsn = await provisionFixture(
       { gatewayClass: "isolated", gatewayId: `user-reset-${suffix}`, token: "synthetic-user", user: { uid: `uid-${suffix}`, slug: `reset${suffix}` } },
       async () => {},
     );
@@ -137,8 +144,7 @@ describe.skipIf(!dsn)("agent-store reset", { timeout: 60_000 }, () => {
   it("refuses before changing anything when the database grants a role the fleet did not create", async () => {
     const suffix = randomUUID().replaceAll("-", "").slice(0, 12);
     const foreign = `agent_store_reset_foreign_${suffix}`;
-    const provision = createAgentStoreCredentialProvisioner(dsn!, dsn!);
-    const sharedDsn = await provision({ gatewayClass: "shared", gatewayId: `shared-refuse-${suffix}`, token: "synthetic-shared" }, async () => {});
+    const sharedDsn = await provisionFixture({ gatewayClass: "shared", gatewayId: `shared-refuse-${suffix}`, token: "synthetic-shared" }, async () => {});
     const shared = new pg.Client({ connectionString: sharedDsn });
     let admin = new pg.Client({ connectionString: dsn! });
     await shared.connect(); await admin.connect();
