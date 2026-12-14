@@ -716,6 +716,7 @@ type Route struct {
 	MaxPayloadBytes  int64
 	Authorize        func(r *http.Request) error
 	OnUpgrade        func(conn *Conn, r *http.Request, ticket string)
+	OnAcceptFailed   func(r *http.Request)
 }
 
 type UpgradeRouter struct {
@@ -795,6 +796,9 @@ func (u *UpgradeRouter) Dispatch(w http.ResponseWriter, r *http.Request) bool {
 	}
 	conn, err := Accept(w, r, AcceptOptions{MaxPayloadBytes: maxPayload})
 	if err != nil {
+		if matched.OnAcceptFailed != nil {
+			matched.OnAcceptFailed(r)
+		}
 		return true
 	}
 	if matched.OnUpgrade != nil {
