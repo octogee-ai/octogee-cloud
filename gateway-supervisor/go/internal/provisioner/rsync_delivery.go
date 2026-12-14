@@ -363,6 +363,11 @@ func (d *sharedDelivery) apply(ctx context.Context) error {
 				if err != nil {
 					return nil, err
 				}
+				if d.builder == nil && d.tx != nil {
+					if err := d.captureRouting(ctx, change.Routing); err != nil {
+						return nil, err
+					}
+				}
 				return change.Patch, nil
 			}, BuildReplacePaths: func(raw any) []string {
 				if d.builder != nil {
@@ -419,6 +424,12 @@ func (d *sharedDelivery) apply(ctx context.Context) error {
 	status, err := m.RPC.ChannelsStatus(ctx)
 	if err != nil {
 		return err
+	}
+	if d.tx != nil && len(d.tx.Routing) > 0 {
+		status, err = d.confirmRouting(ctx, status, projection)
+		if err != nil {
+			return err
+		}
 	}
 	for account := range projection.Accounts {
 		if !mattermostAccountHealthy(status, account) {

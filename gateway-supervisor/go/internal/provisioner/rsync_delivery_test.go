@@ -27,9 +27,11 @@ func (o deliveryOps) QueryPostgresStore(_ context.Context, a runtimerestore.Post
 }
 
 type deliveryRPC struct {
-	stopBlocked bool
-	stops       int
-	tide        bool
+	started      int
+	delayRestart bool
+	stopBlocked  bool
+	stops        int
+	tide         bool
 	GatewayRPCClient
 	root                        string
 	cfg                         any
@@ -92,9 +94,13 @@ func (r *deliveryRPC) SecretsReload(context.Context) (SecretsReloadResult, error
 	return SecretsReloadResult{OK: true}, nil
 }
 func (r *deliveryRPC) ChannelsStatus(context.Context) (any, error) {
-	channels := []any{map[string]any{"accountId": "alice-coach", "running": r.ready, "connected": r.ready}}
+	start := r.started
+	if r.delayRestart {
+		start = 0
+	}
+	channels := []any{map[string]any{"lastStartAt": float64(start), "accountId": "alice-coach", "running": r.ready, "connected": r.ready}}
 	if r.tide {
-		channels = append(channels, map[string]any{"accountId": "alice-proj-tide", "running": r.ready, "connected": r.ready})
+		channels = append(channels, map[string]any{"lastStartAt": float64(start), "accountId": "alice-proj-tide", "running": r.ready, "connected": r.ready})
 	}
 	return map[string]any{"channelAccounts": map[string]any{"mattermost": channels}}, nil
 }
@@ -102,6 +108,7 @@ func (r *deliveryRPC) ChannelsStart(_ context.Context, channel, account string) 
 	if channel != "mattermost" || account != "alice-coach" && !(r.tide && account == "alice-proj-tide") {
 		return false, errRefuseStage
 	}
+	r.started++
 	return true, nil
 }
 

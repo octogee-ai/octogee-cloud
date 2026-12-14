@@ -178,6 +178,7 @@ func rosterDigest(claim transferClaim) [sha256.Size]byte {
 }
 
 type stageReceipt struct {
+	Routing     map[string]routingStart `json:"routing,omitempty"`
 	Preserve    bool
 	Attempt     string
 	Manifest    [sha256.Size]byte

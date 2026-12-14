@@ -355,11 +355,19 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 	}
 	from.finalCandidate.schemaVersion = schemaVersion
 	call(from, push, send, 200)
+	live.delayRestart = true
 	call(to, finish, body(finish), 409)
 	if live.patches != 1 || live.detached != 1 || len(to.Runtime.MountedUsers()) != 0 {
 		t.Fatal("unconfirmed runtime published or rolled back")
 	}
 	live.ready = true
+	// A healthy account can still be on the old binding. Wait for a
+	// fresh start without restarting it a second time on verification.
+	call(to, "activate-import", control(), 409)
+	if live.stops != 1 || live.started != 1 || live.patches != 1 {
+		t.Fatal("retried an already applied routing change")
+	}
+	live.delayRestart = false
 	call(to, "activate-import", control(), 200)
 	raw, err = os.ReadFile(filepath.Join(dst, identityPath))
 	check(err)
