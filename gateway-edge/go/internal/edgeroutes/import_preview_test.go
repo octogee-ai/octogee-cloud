@@ -135,6 +135,7 @@ func localPreviewArchive(t *testing.T) []byte {
 		"portable-agent.json":   `{"sourceAgentId":"coach","name":"Demo","timeoutSeconds":10}`,
 		"config-inventory.json": "[]",
 		"doctor-candidate.json": `{"agents":{"list":[{"id":"coach","name":"Demo","timeoutSeconds":10}]}}`,
+		"workspace/pic.bin":     "\x00x",
 		"workspace/README.md":   "imported\n",
 	} {
 		w, err := zw.Create(k)
@@ -152,17 +153,11 @@ func localPreviewArchive(t *testing.T) []byte {
 }
 
 func TestLocalImportLifecycle(t *testing.T) {
-	root := t.TempDir()
-	target := filepath.Join(root, "alice")
-	if err := os.MkdirAll(target, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := runGitSimple(t.Context(), target, "init", "-b", "main"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := runGitSimple(t.Context(), target, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "fixture"); err != nil {
-		t.Fatal(err)
-	}
+	root, target := importTestWorkspace(t)
+	remote := t.TempDir()
+	gitForImportTest(t, remote, "init", "--bare", "--initial-branch", "main")
+	gitForImportTest(t, target, "remote", "add", "origin", remote)
+	var lifecycle importTestBroker
 	const auth = "fixture"
 	token := filepath.Join(root, "projected")
 	if err := os.WriteFile(token, []byte(auth), 0600); err != nil {
@@ -202,7 +197,12 @@ func TestLocalImportLifecycle(t *testing.T) {
 			if err != nil || !bytes.Equal(data, archive) {
 				t.Error("unexpected archive")
 			}
-		case "PUT records", "DELETE staging":
+		case "GET plans":
+			_ = json.NewEncoder(w).Encode(plan)
+			return
+		case "PUT blobs", "PUT records", "GET records", "DELETE staging", "DELETE blobs", "GET identity", "PATCH identity", "PUT identity":
+			lifecycle.serve(t, w, r, lane)
+			return
 		case "GET archives":
 			if changed {
 				_, _ = w.Write([]byte("changed"))
@@ -223,7 +223,7 @@ func TestLocalImportLifecycle(t *testing.T) {
 		fmt.Fprint(w, `{"outcome":"unchanged","doctorVersion":"fixture","changedPaths":[],"diagnostics":[]}`)
 	}))
 	defer doctor.Close()
-	env := map[string]string{"CUSTOMERS_DIR": root, "OPENCLAW_GATEWAY_TOKEN": auth, "FLEET_CONTROLLER_PORT": strings.TrimPrefix(doctor.URL, "http://127.0.0.1:")}
+	env := map[string]string{"CUSTOMERS_DIR": root, "OPENCLAW_DIR": root, "OPENCLAW_GATEWAY_TOKEN": auth, "FLEET_CONTROLLER_PORT": strings.TrimPrefix(doctor.URL, "http://127.0.0.1:")}
 	rt := &defaultAgentImportRuntime{store: &httpAgentImportStore{httpClient: broker.Client(), baseURL: broker.URL, tokenPath: token}, getenv: func(k string) string { return env[k] }, gitleaksBin: bin, gitleaksConfig: cfg}
 	policy := importMap{"preserveConvergedContextFiles": true}
 	ctx := t.Context()
@@ -233,7 +233,7 @@ func TestLocalImportLifecycle(t *testing.T) {
 	}
 	preview := importObj(value)
 	workspace := importObj(preview["workspace"])
-	if preview["preview"] != nil || preview["uid"] != nil || workspace["historyPreserved"] != false || fmt.Sprint(workspace["totalBytes"]) != "9" || strings.Join(calls, ",") != "PUT plans,PUT archives,PUT records" {
+	if preview["preview"] != nil || preview["uid"] != nil || workspace["historyPreserved"] != false || fmt.Sprint(workspace["totalBytes"]) != "11" || strings.Join(calls, ",") != "PUT plans,PUT archives,PUT records" {
 		t.Fatal(preview, calls)
 	}
 	id := importStr(preview["id"])
@@ -256,6 +256,12 @@ func TestLocalImportLifecycle(t *testing.T) {
 	var outcome *AgentImportError
 	if !errors.As(err, &outcome) || outcome.Code != "local_archive_missing" {
 		t.Fatal("archive mismatch", err)
+	}
+	changed = false
+	rt.remote = localImportRemote
+	lifecycle.exercise(t, rt, target, id, importStr(preview["approvalHash"]), policy)
+	if gitForImportTest(t, remote, "rev-parse", "refs/heads/main") != gitForImportTest(t, target, "rev-parse", "HEAD") {
+		t.Fatal("remote not restored")
 	}
 	calls = nil
 	fail = true
