@@ -162,6 +162,8 @@ type retireAfterReturn struct {
 	helm.LoggingRunner
 	id, scenario           string
 	checks, homes, removed int
+	onUninstall            func() error
+	onTerminating          func() error
 }
 
 func (k *retireAfterReturn) RemoveInstance(ctx context.Context, ns, id string) error {
@@ -169,6 +171,9 @@ func (k *retireAfterReturn) RemoveInstance(ctx context.Context, ns, id string) e
 		return errors.New("uninstall scope changed")
 	}
 	k.removed++
+	if k.onUninstall != nil {
+		return k.onUninstall()
+	}
 	return nil
 }
 func (k *retireAfterReturn) Request(ctx context.Context, r kube.HTTPRequest) (*kube.HTTPResponse, error) {
@@ -177,7 +182,15 @@ func (k *retireAfterReturn) Request(ctx context.Context, r kube.HTTPRequest) (*k
 		return &kube.HTTPResponse{Status: 200, Body: b}, err
 	}
 	if strings.HasSuffix(r.Path, "/pods") {
+		if k.onUninstall != nil && k.removed == 0 {
+			return respond(map[string]any{"metadata": map[string]any{"resourceVersion": "19"}, "items": []any{map[string]any{"metadata": map[string]any{"name": "terminating", "uid": "retiring-pod", "labels": map[string]string{"gateway-id": k.id}}}}})
+		}
 		k.checks++
+		if k.checks == 1 && k.onTerminating != nil {
+			if err := k.onTerminating(); err != nil {
+				return nil, err
+			}
+		}
 		items := []any{}
 		if k.checks == 1 || k.scenario == "replaced" || k.scenario == "stuck" {
 			pod := map[string]any{"name": "terminating", "uid": "retiring-pod", "deletionTimestamp": "2026-01-01T00:00:00Z", "labels": map[string]string{"gateway-id": k.id}}
@@ -207,7 +220,7 @@ func (k *retireAfterReturn) Request(ctx context.Context, r kube.HTTPRequest) (*k
 }
 
 func TestRetirementWaitIsFenced(t *testing.T) {
-	for _, scenario := range []string{"paused", "live", "claim-changed", "replaced", "stuck"} {
+	for _, scenario := range []string{"paused", "live", "claim-changed", "replaced", "replaced-during-uninstall", "stuck"} {
 		t.Run(scenario, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				k := &retireAfterReturn{id: "gw-test", scenario: scenario}
@@ -219,7 +232,14 @@ func TestRetirementWaitIsFenced(t *testing.T) {
 					}
 					return nil
 				}
-				err := d.awaitRetirementPods(t.Context(), k.id, scenario != "paused", check)
+				uid := "retiring-pod"
+				if scenario == "replaced-during-uninstall" {
+					uid = "prior-pod"
+				}
+				if scenario == "paused" {
+					uid = ""
+				}
+				err := d.awaitRetirementPods(t.Context(), k.id, uid, check)
 				if err == nil || scenario == "claim-changed" && !errors.Is(err, stale) || scenario == "stuck" && !errors.Is(err, context.DeadlineExceeded) ||
 					scenario == "replaced" && k.checks != 2 || scenario != "replaced" && scenario != "stuck" && k.checks != 1 {
 					t.Fatal("unexpected retirement wait result", err, k.checks)
@@ -238,6 +258,21 @@ func testRetireAfterReturn(t *testing.T, db *platformstate.Store, id string) {
 		}
 	}
 	k := &retireAfterReturn{id: id}
+	// The broker writes both preStop observations to the claimed gateway
+	// root, including on PVC-backed pods which have no ephemeral writer.
+	record := func(db *platformstate.Store, phase string) error {
+		root, err := db.Gateways.GetRoot(ctx, id)
+		if err != nil {
+			return err
+		}
+		event := map[string]any{"reason": "prestop", "phase": phase, "at": time.Now().UnixMilli(), "gatewayClass": "isolated"}
+		if phase == "completed" {
+			event["result"] = map[string]any{"ok": true, "durationMs": 1, "steps": []any{}}
+		}
+		return db.Gateways.PatchRoot(ctx, id, map[string]any{"lastPreStopFlush": event}, &platformstate.GatewayRootFence{Revision: root.Revision})
+	}
+
+	k.onTerminating = func() error { return record(db, "completed") }
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	d := &deploymentReconciler{store: db, now: time.Now, namespace: "fixture", runner: k, k8s: kube.NewClient("fixture", k), env: map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": dsn, "OPENCLAW_AGENT_STORE_CLIENT_DSN": dsn, "GKE_WORKLOAD_IDENTITY_PROJECT": "none"}}
 	check(db.FleetRegistry.RecordHeartbeat(ctx, id, map[string]any{"version": "build", "openclawVersion": "1", "startedAt": 123, "mountedCustomers": []string{}, "migratingIn": []string{}}))
@@ -253,10 +288,96 @@ func testRetireAfterReturn(t *testing.T, db *platformstate.Store, id string) {
 	check(json.Unmarshal(rec.Body.Bytes(), &result))
 	op, err := db.Journal.GetOperation(ctx, result.OperationID)
 	check(err)
+	k.onUninstall = func() error {
+		// Check races in independent rolled-back transactions while the
+		// actual operation is running. Only the preStop event can advance.
+		for _, scenario := range []string{"before-uninstall", "new-work", "new-runtime", "root-drift", "journal-drift"} {
+			rollback := errors.New("expected refusal")
+			err := db.Transaction(ctx, platformstate.TransactionOptions{Label: "fixture.retirement-fences"}, func(tx *platformstate.Store) error {
+				running, err := tx.Journal.GetOperation(ctx, op.ID)
+				if err != nil {
+					return err
+				}
+				var state retirement
+				if err := state.check(ctx, tx, *running); err != nil {
+					return err
+				}
+				if scenario != "before-uninstall" {
+					uid := "retiring-pod"
+					state.removedPod = kube.GatewayPodDiagnostic{Name: "terminating", UID: &uid}
+				}
+				if err := record(tx, "started"); err != nil {
+					return err
+				}
+				switch scenario {
+				case "new-work":
+					err = tx.Journal.CreateOperation(ctx, map[string]any{"id": "competing-roll", "kind": "rollout", "status": "pending", "createdAt": 1, "gatewayId": id, "input": map[string]any{"gatewayId": id}, "steps": []any{}})
+				case "new-runtime":
+					err = tx.FleetRegistry.RecordHeartbeat(ctx, id, map[string]any{"version": "build", "openclawVersion": "1", "startedAt": 124, "mountedCustomers": []string{}})
+				case "root-drift":
+					err = tx.Gateways.PatchRoot(ctx, id, map[string]any{"updatedBy": "other"}, nil)
+				case "journal-drift":
+					err = tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"lastProgressAt": 1}, opFence(*running))
+				}
+				if err != nil {
+					return err
+				}
+				if err := state.check(ctx, tx, *running); err == nil {
+					return errors.New("retirement accepted drift")
+				}
+				return rollback
+			})
+			if !errors.Is(err, rollback) {
+				return errors.Join(errors.New(scenario), err)
+			}
+		}
+		return record(db, "started")
+	}
 	check(d.advanceOperation(ctx, *op))
 	op, err = db.Journal.GetOperation(ctx, result.OperationID)
 	check(err)
 	if op.Status != "succeeded" || k.homes != 1 || k.removed != 1 {
 		t.Fatalf("stalled retirement: %s %s (%d pod checks, %d homes deleted)", op.Status, value(op.Error), k.checks, k.homes)
+	}
+}
+
+func TestRetirementPreStopScope(t *testing.T) {
+	uid, owner, runtime, size := "pod-1", "user-1", "cluster", 10
+	previous := platformstate.GatewayRoot{
+		GatewayClass: "isolated", OwnerUID: &owner, Revision: "claimed",
+		RetirementClaim: map[string]any{"claimedAt": 100, "operationId": "retire"},
+		Allocation:      &platformstate.IsolatedGatewayAllocation{EphemeralHomeGiB: &size},
+		EphemeralWriter: map[string]any{"podUid": uid, "podName": "original"},
+	}
+	state := retirement{root: &previous, rt: &platformstate.FleetRegistryRecord{Runtime: &runtime},
+		removedPod: kube.GatewayPodDiagnostic{UID: &uid, Name: "original"}}
+	current := previous
+	current.Revision = "observed"
+	event := map[string]any{"gatewayClass": "isolated", "reason": "prestop", "phase": "started", "at": 101, "podName": "original", "podUid": uid}
+	current.LastPreStopFlush = event
+	if !state.observedPreStop(&current) {
+		t.Fatal("matching writer refused")
+	}
+	for key, invalid := range map[string]any{"podUid": "replacement", "podName": "other", "at": 99, "phase": "unknown", "gatewayClass": "shared"} {
+		saved := event[key]
+		event[key] = invalid
+		if state.observedPreStop(&current) {
+			t.Fatalf("accepted invalid %s", key)
+		}
+		event[key] = saved
+	}
+	changed := current
+	changed.OwnerUID = nil
+	if state.observedPreStop(&changed) {
+		t.Fatal("accepted ownership drift")
+	}
+	changed = current
+	changed.RetirementClaim = map[string]any{"claimedAt": 100, "operationId": "replacement"}
+	if state.observedPreStop(&changed) {
+		t.Fatal("accepted another claim")
+	}
+	runtime = "gce-vm"
+	if state.observedPreStop(&current) {
+		t.Fatal("accepted a VM observation")
 	}
 }

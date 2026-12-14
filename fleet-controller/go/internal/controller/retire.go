@@ -94,27 +94,56 @@ func matchesRetirement(root *platformstate.GatewayRoot, op platformstate.Operati
 }
 
 type retirement struct {
-	root *platformstate.GatewayRoot
-	rt   *platformstate.FleetRegistryRecord
-	user *platformstate.PlatformUserRecord
+	root       *platformstate.GatewayRoot
+	rt         *platformstate.FleetRegistryRecord
+	user       *platformstate.PlatformUserRecord
+	removedPod kube.GatewayPodDiagnostic
+}
+
+// The broker records preStop start/completion on the root during Helm
+// uninstall. These are observations, never a substitute for retirement
+// authority. Permit only this change for the pod observed before removal.
+func (r *retirement) observedPreStop(root *platformstate.GatewayRoot) bool {
+	pod := r.removedPod
+	if value(pod.UID) == "" || pod.Name == "" || r.rt == nil || value(r.rt.Runtime) != "cluster" || r.rt.VM != nil || r.rt.VMInstance != nil {
+		return false
+	}
+	event := root.LastPreStopFlush
+	if event["reason"] != "prestop" || event["gatewayClass"] != root.GatewayClass ||
+		(event["phase"] != "started" && event["phase"] != "completed") ||
+		number(event["at"]) < number(root.RetirementClaim["claimedAt"]) ||
+		reflect.DeepEqual(event, r.root.LastPreStopFlush) {
+		return false
+	}
+	if root.Allocation != nil && root.Allocation.EphemeralHomeGiB != nil {
+		if root.EphemeralWriter["podUid"] != value(pod.UID) || root.EphemeralWriter["podName"] != pod.Name ||
+			event["podUid"] != value(pod.UID) || event["podName"] != pod.Name {
+			return false
+		}
+	} else if event["podUid"] != nil || event["podName"] != nil {
+		return false
+	}
+	expected := *r.root
+	expected.LastPreStopFlush, expected.Revision = event, root.Revision
+	return reflect.DeepEqual(expected, *root)
 }
 
 func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord) error {
 	id := textField(op.Input, "gatewayId")
-	invalid := errors.New("retirement authority changed")
+	invalid := func(scope string) error { return errors.New("retirement authority changed: " + scope) }
 	current, err := tx.Journal.GetOperation(ctx, op.ID)
 	if err != nil {
 		return err
 	}
 	if current == nil || current.Revision != op.Revision || current.Status != "running" || current.Kind != "retire-gateway" || current.CancellationRequestedAt != nil {
-		return invalid
+		return invalid("operation")
 	}
 	root, err := tx.Gateways.GetRoot(ctx, id)
 	if err != nil {
 		return err
 	}
-	if !matchesRetirement(root, op) || r.root != nil && root.Revision != r.root.Revision {
-		return invalid
+	if !matchesRetirement(root, op) || r.root != nil && root.Revision != r.root.Revision && !r.observedPreStop(root) {
+		return invalid("gateway root")
 	}
 	if err := adminapi.RetirementUnoccupied(ctx, tx, id, op.ID); err != nil {
 		return err
@@ -124,7 +153,7 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 		return err
 	}
 	if r.root != nil && ((rt == nil) != (r.rt == nil) || rt != nil && (value(rt.Runtime) != value(r.rt.Runtime) || rt.VM["instanceId"] != r.rt.VM["instanceId"] || rt.VM["instanceName"] != r.rt.VM["instanceName"] || rt.VM["zone"] != r.rt.VM["zone"])) {
-		return invalid
+		return invalid("runtime")
 	}
 	var owner *platformstate.PlatformUserRecord
 	if uid := value(root.OwnerUID); uid != "" {
@@ -133,16 +162,16 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 			return err
 		}
 		if owner == nil || owner.UID != uid || value(owner.Slug) != value(root.BuilderSlug) || owner.Fences.ComputerRecovery != nil || owner.Fences.SourceTransferFence != nil || owner.Fences.RestoreFence != nil || owner.Fences.RuntimeReset != nil || owner.Fences.Migration != nil {
-			return invalid
+			return invalid("owner")
 		}
 		if r.user != nil && (value(owner.AgentStoreShardID) != value(r.user.AgentStoreShardID) || !reflect.DeepEqual(owner.Home.HomeDisk, r.user.Home.HomeDisk) || !reflect.DeepEqual(owner.Home.HomeArchive, r.user.Home.HomeArchive)) {
-			return invalid
+			return invalid("owner home")
 		}
 	}
 	claim := root.RetirementClaim
 	if claim["previousDesiredStatus"] != "paused" && (root.LiveRelease != nil || rt != nil) {
 		if root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || number(claim["liveRelease"]) != int64(*root.LiveRelease) {
-			return invalid
+			return invalid("release")
 		}
 		got, err := adminapi.RetirementHeartbeat(rt, *root.LiveRelease, 0)
 		if err != nil {
@@ -150,23 +179,23 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 		}
 		expected := nestedMap(claim, "liveRuntimeIdentity")
 		if expected != nil && (got == nil || number(got["startedAt"]) != number(expected["startedAt"]) || got["version"] != expected["version"] || got["openclawVersion"] != expected["openclawVersion"]) {
-			return invalid
+			return invalid("heartbeat")
 		}
 	}
 	if rt != nil && value(rt.Runtime) == "gce-vm" {
 		if owner == nil || root.GatewayClass != "isolated" || claim["previousDesiredStatus"] != "paused" || rt.VMHome["returnOperationId"] != nil || rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || rt.VMBootRecovery != nil || rt.VMStopOnPark != nil || rt.VMInstance != nil && rt.VMInstance["ownerUid"] != owner.UID {
-			return invalid
+			return invalid("guest")
 		}
 		if rt.VM == nil {
 			if owner.Home.HomeArchive["phase"] != "archived" || owner.Home.HomeArchive["gatewayId"] != id || rt.VMInstance != nil {
-				return invalid
+				return invalid("archive")
 			}
 			if err := adminapi.ArchivedHomeProof(ctx, tx, owner); err != nil {
 				return err
 			}
 		}
 		if c := owner.Home.Computer; c != nil && (c["gatewayId"] != id || c["instanceId"] != rt.VM["instanceId"]) {
-			return invalid
+			return invalid("computer")
 		}
 	}
 	r.root, r.rt, r.user = root, rt, owner
@@ -232,10 +261,10 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 		return d.store.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "failed", "error": err.Error(), "completedAt": now(), "lastProgressAt": now()}, opFence(op))
 	}
 	var r retirement
-	check := func() error {
+	authority := func() error {
 		return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "controller.retire-fence", ReadOnly: true}, func(tx *platformstate.Store) error { return r.check(ctx, tx, op) })
 	}
-	if err := check(); err != nil {
+	if err := authority(); err != nil {
 		return finish(err)
 	}
 	id := r.root.GatewayID
@@ -253,24 +282,41 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 	if err != nil {
 		return finish(err)
 	}
-	noPods := func(wait bool) error {
-		stage = "pod-observation"
-		return d.awaitRetirementPods(ctx, id, wait, check)
+	stage = "pod-observation"
+	obs, err := d.k8s.ObserveGatewayPods(ctx, id)
+	if err != nil {
+		return finish(err)
 	}
-	if source.DesiredStatus == "paused" {
-		if err := noPods(false); err != nil {
-			return finish(err)
-		}
+	var pod kube.GatewayPodDiagnostic
+	switch {
+	case obs.Status == kube.PodStatusMissing && obs.TotalPods == 0:
+	case source.DesiredStatus != "paused" && obs.TotalPods == 1 && len(obs.Pods) == 1 && value(obs.Pods[0].UID) != "" && obs.Pods[0].Name != "":
+		pod = obs.Pods[0]
+	default:
+		return finish(errors.New("ambiguous gateway pods before retirement"))
 	}
-	if err := check(); err != nil {
+	if err := authority(); err != nil {
 		return finish(err)
 	}
 	stage = "helm-uninstall"
 	if err := d.runner.RemoveInstance(ctx, d.namespace, id); err != nil {
 		return finish(fmt.Errorf("helm uninstall failed: %w", err))
 	}
-	if err := noPods(true); err != nil {
+	stage = "pod-observation"
+	r.removedPod = pod
+	if err := authority(); err != nil {
 		return finish(err)
+	}
+	if err := d.awaitRetirementPods(ctx, id, value(pod.UID), authority); err != nil {
+		return finish(err)
+	}
+	// Once the retiring pod is gone, require an empty observation and
+	// current authority again before every cleanup action.
+	check := func() error {
+		if err := d.awaitRetirementPods(ctx, id, "", nil); err != nil {
+			return err
+		}
+		return authority()
 	}
 	stage = "store-revocation"
 	if err := scoped.retire(ctx, check); err != nil {
@@ -287,9 +333,6 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 			return finish(err)
 		}
 		if resource[0] == "PersistentVolumeClaim" && source.GatewayClass == "isolated" {
-			if err := noPods(false); err != nil {
-				return finish(err)
-			}
 			stage = "home-delete"
 			if err := d.k8s.DeleteOwnedPodHome(ctx, d.namespace, id); err != nil {
 				errs = append(errs, err)
@@ -312,6 +355,9 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 	}
 	parked, err := d.retirementVM(ctx, r)
 	if err != nil {
+		return finish(err)
+	}
+	if err := check(); err != nil {
 		return finish(err)
 	}
 	return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "controller.retire-complete"}, func(tx *platformstate.Store) error {
@@ -342,10 +388,10 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 // A foreground Helm uninstall can return while a terminating pod is
 // still visible. Recheck custody on each poll. Never wait out an active
 // or replacement workload, and never infer absence from a partial list.
-func (d *deploymentReconciler) awaitRetirementPods(ctx context.Context, id string, wait bool, check func() error) error {
+func (d *deploymentReconciler) awaitRetirementPods(ctx context.Context, id, retiringUID string, check func() error) error {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	var terminating map[string]bool
+	waiting := false
 	for {
 		obs, err := d.k8s.ObserveGatewayPods(ctx, id)
 		if err != nil {
@@ -354,25 +400,17 @@ func (d *deploymentReconciler) awaitRetirementPods(ctx context.Context, id strin
 		if obs.TotalPods == 0 && obs.Status == kube.PodStatusMissing {
 			return nil
 		}
-		if !wait || obs.Status != kube.PodStatusNotReady || len(obs.Pods) == 0 || len(obs.Pods) != obs.TotalPods {
-			return errors.New("gateway pods remain during retirement")
+		if retiringUID == "" || obs.Status != kube.PodStatusNotReady || len(obs.Pods) != 1 || obs.TotalPods != 1 || value(obs.Pods[0].UID) != retiringUID || !obs.Pods[0].Deleting {
+			return errors.New("unexpected gateway pod during retirement")
 		}
-		seen := map[string]bool{}
-		for _, pod := range obs.Pods {
-			uid := value(pod.UID)
-			if uid == "" || !pod.Deleting || seen[uid] || terminating != nil && !terminating[uid] {
-				return errors.New("unexpected gateway pod during retirement")
-			}
-			seen[uid] = true
-		}
-		if terminating != nil {
+		if waiting {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
 			case <-time.After(time.Second):
 			}
 		}
-		terminating = seen
+		waiting = true
 		if err := check(); err != nil {
 			return err
 		}
