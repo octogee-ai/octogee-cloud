@@ -167,13 +167,14 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 			in.ClaimStartedAt = now
 			m.Request = in
 			fields["startedAt"] = now
+			// The fenced claim consumes any pending readiness backoff.
+			fields["nextAttemptAt"] = platformstate.Clear
 			if op.FirstStartedAt == nil {
 				fields["firstStartedAt"] = now
 			}
 			if m.QueuedRetry {
 				fields["schedulerHandoffReleasedAt"] = platformstate.Clear
 				fields["error"] = platformstate.Clear
-				fields["nextAttemptAt"] = platformstate.Clear
 			}
 			fields["status"] = "running"
 			fields["output"] = map[string]any{"sharedMoveVersion": "1", "identity": m.identity(), "targetEndpoint": m.SharedMove.Target}
