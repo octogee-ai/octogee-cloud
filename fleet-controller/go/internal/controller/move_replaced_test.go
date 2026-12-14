@@ -174,6 +174,11 @@ func TestPostgresSharedMoveReplacedPod(t *testing.T) {
 			if sends["unmount@"+tc.target.PodIP] != 1 {
 				t.Fatal("rollback did not unmount the current target", sends)
 			}
+			for call := range sends {
+				if !tc.sourceHome && strings.HasSuffix(call, "@"+tc.target.PodIP) && call != "unmount@"+tc.target.PodIP {
+					t.Fatal("a rollback onto a replaced source must only discard the target's copy", sends)
+				}
+			}
 			resumed := sends["resume@"+tc.source.PodIP] + sends["restore@"+tc.source.PodIP]
 			if tc.sourceHome != (resumed == 2) || !tc.sourceHome && resumed != 0 {
 				t.Fatal("source resume and schedule restore do not follow the source home", sends)
