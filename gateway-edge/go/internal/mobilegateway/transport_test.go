@@ -20,10 +20,11 @@ import (
 const nativeNonce = "native-nonce"
 
 type pairingBroker struct {
-	mu      sync.Mutex
-	binding Binding
-	ops     []string
-	fields  map[string]map[string]any
+	mu            sync.Mutex
+	binding       Binding
+	ops           []string
+	fields        map[string]map[string]any
+	anyEnrollment bool
 }
 
 func (b *pairingBroker) Call(_ context.Context, op, id string, fields map[string]any) (*Binding, error) {
@@ -31,6 +32,11 @@ func (b *pairingBroker) Call(_ context.Context, op, id string, fields map[string
 	defer b.mu.Unlock()
 	b.ops = append(b.ops, op)
 	b.fields[op] = fields
+	if op == "inspect" && b.anyEnrollment {
+		out := b.binding
+		out.ID = id
+		return &out, nil
+	}
 	if id != b.binding.ID || b.binding.State == "revoked" {
 		return nil, errors.New("mobile-broker-404")
 	}
@@ -115,7 +121,7 @@ func newPairingFixtureChecking(t *testing.T, every time.Duration) *pairingFixtur
 		GatewayID: "walter", RevisionID: "walter", GatewayClass: "isolated",
 		AppOrigin: "https://app.example.test", APIOrigin: "https://api.example.test",
 		UpstreamBase: &url.URL{Scheme: "http", Host: "127.0.0.1:18789"},
-		DialContext:  native.DialContext, AuthInterval: 20 * time.Millisecond,
+		DialContext:  native.DialContext, AuthInterval: every,
 		Getenv: func(k string) string { return env[k] },
 	})
 	if err != nil {

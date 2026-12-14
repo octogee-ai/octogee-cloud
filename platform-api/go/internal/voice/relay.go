@@ -18,7 +18,6 @@ import (
 
 const (
 	VoiceRelaySTTPath         = "/internal/voice/stt"
-	VoiceRelayAPIPublicWSPath = "/api/voice/relay"
 	OpenAILiveRelayPath       = "/internal/voice/openai/live"
 	OpenAILiveModel           = "gpt-live-1"
 	MaxSTTSessionsPerGateway  = 4
@@ -211,10 +210,6 @@ type VoiceRelayUpgradeDeps struct {
 	STTDeps   STTSessionDeps
 	Authorize func(r *http.Request) (VoiceUpgradeAuthResult, error)
 	Logger    *servicelogger.Logger
-}
-
-func MatchesVoiceRelayUpgradePath(path string) bool {
-	return path == VoiceRelaySTTPath || path == VoiceRelayAPIPublicWSPath
 }
 
 func NewVoiceRelayUpgradeHandler(deps VoiceRelayUpgradeDeps) http.Handler {
