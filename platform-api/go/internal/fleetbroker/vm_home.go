@@ -43,11 +43,12 @@ func loadHomeScope(w http.ResponseWriter, r *http.Request, d FleetDeps, download
 		return fail(403, "forbidden")
 	}
 	normal := root.DesiredStatus == "running" && root.RetireAfter == nil && root.RetirementClaim == nil
+	parking := !download && root.DesiredStatus == "paused" && root.RetireAfter == nil && root.RetirementClaim == nil && root.RuntimeRestartFence == nil && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease
 	if b.FinalHomeCheckpoint {
 		if download || root.DesiredStatus != "retired" {
 			return fail(403, "forbidden")
 		}
-	} else if !normal {
+	} else if !normal && !parking {
 		return fail(403, "forbidden")
 	}
 	rt, err := d.Store.GetFleetRegistry(r.Context(), b.GatewayID)
@@ -56,6 +57,17 @@ func loadHomeScope(w http.ResponseWriter, r *http.Request, d FleetDeps, download
 	}
 	if rt == nil || str(rt.Runtime) != "gce-vm" || rt.VM["instanceId"] != b.PodUID {
 		return fail(403, "forbidden")
+	}
+	if parking {
+		// Fleet parks an assigned guest before requesting the final home upload.
+		// Keep reads disabled, and restrict writes to the active park request.
+		at, valid := integer(rt.VMHome["parkRequestedAt"])
+		if !valid || at <= 0 || !sameInt(rt.VMHome["checkpointRequestedAt"], at) || rt.VM["status"] != "RUNNING" || rt.VMInstance["ownerUid"] != str(root.OwnerUID) || rt.VMInstance["builderSlug"] != slug || rt.VMHome["durableRebuildCandidate"] != nil {
+			return fail(403, "forbidden")
+		}
+		if r.URL.Path == "/internal/fleet/computer-home/commit" && !sameInt(body["requestedAt"], at) {
+			return fail(409, "checkpoint_request_changed")
+		}
 	}
 	s = vmHomeScope{bound: b, owner: str(root.OwnerUID), slug: slug, now: time.Now()}
 	if d.Now != nil {

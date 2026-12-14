@@ -59,6 +59,17 @@ func TestGuestHomeCheckpoint(t *testing.T) {
 		stale.PodUID = "222"
 		postFleet(t, d, stale, path, request, 403)
 	}
+	root.DesiredStatus = "paused"
+	live := root.DesiredRelease
+	root.LiveRelease = &live
+	rt.VM["status"] = "RUNNING"
+	rt.VMInstance = map[string]any{"ownerUid": owner, "builderSlug": slug}
+	postFleet(t, d, b, write, request, 403)
+	rt.VMHome["parkRequestedAt"] = 101
+	postFleet(t, d, b, write, request, 403)
+	rt.VMHome["checkpointRequestedAt"] = 101
+	postFleet(t, d, b, read, request, 403)
+	postFleet(t, d, b, write, request, 200)
 	root.DesiredStatus = "retired"
 	postFleet(t, d, b, write, request, 403)
 	b.FinalHomeCheckpoint = true
