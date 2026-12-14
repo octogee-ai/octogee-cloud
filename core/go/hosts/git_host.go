@@ -323,46 +323,86 @@ func (g *GiteaGitHost) RegisterKey(ctx context.Context, workspaceSlug, pubKey, k
 		}
 	}
 
-	var removed []giteaPublicKey
-	for _, k := range toReplace {
-		delResp, err := g.send(ctx, http.MethodDelete, fmt.Sprintf("/admin/users/%s/keys/%d", url.PathEscape(username), k.ID), nil, nil)
-		if err != nil {
-			return err
-		}
-		if delResp.status != http.StatusNotFound {
-			if !isStatusOK(delResp.status) {
-				return giteaFail("delete-key", delResp)
-			}
-			removed = append(removed, k)
-		}
+	heldTitle := ""
+	if claimsHeldKey {
+		heldTitle = requestedTitle
 	}
-
-	regResp, err := g.send(ctx, http.MethodPost, "/admin/users/"+url.PathEscape(username)+"/keys", map[string]any{
-		"title": requestedTitle,
-		"key":   pubKey,
-	}, nil)
-	if err == nil && isStatusOK(regResp.status) {
+	var removed []giteaPublicKey
+	err = func() error {
+		for _, k := range toReplace {
+			deleted, err := g.deleteUserKey(ctx, username, k)
+			if err != nil {
+				return err
+			}
+			if deleted {
+				removed = append(removed, k)
+			}
+		}
+		return g.registerUserKey(ctx, "register-key", username, pubKey, requestedTitle, heldTitle)
+	}()
+	if err == nil {
 		return nil
 	}
-	if err == nil && regResp.status == http.StatusUnprocessableEntity {
-		reqTitle := ""
-		if claimsHeldKey {
-			reqTitle = requestedTitle
-		}
-		if ok, _ := g.hasManagedKey(ctx, username, pubKey, reqTitle); ok {
-			return nil
-		}
+	if held, checkErr := g.hasManagedKey(ctx, username, pubKey, heldTitle); checkErr == nil && held {
+		return nil
 	}
-	for _, k := range removed {
-		_, _ = g.send(ctx, http.MethodPost, "/admin/users/"+url.PathEscape(username)+"/keys", map[string]any{
-			"title": k.Title,
-			"key":   k.Key,
-		}, nil)
+	if len(removed) == 0 {
+		return err
 	}
+	if restoreErr := g.restoreUserKeys(ctx, username, removed); restoreErr != nil {
+		return fmt.Errorf("gitea-admin key ownership transfer failed and predecessor key restoration failed: %w", errors.Join(err, restoreErr))
+	}
+	return err
+}
+
+func (g *GiteaGitHost) deleteUserKey(ctx context.Context, username string, key giteaPublicKey) (bool, error) {
+	deleted, err := g.send(ctx, http.MethodDelete, fmt.Sprintf("/admin/users/%s/keys/%d", url.PathEscape(username), key.ID), nil, nil)
+	if err != nil {
+		return false, err
+	}
+	if deleted.status == http.StatusNotFound {
+		return false, nil
+	}
+	if !isStatusOK(deleted.status) {
+		return false, giteaFail("delete-key", deleted)
+	}
+	return true, nil
+}
+
+func (g *GiteaGitHost) registerUserKey(ctx context.Context, op, username, pubKey, title, heldTitle string) error {
+	registered, err := g.send(ctx, http.MethodPost, "/admin/users/"+url.PathEscape(username)+"/keys", map[string]any{
+		"title": title,
+		"key":   pubKey,
+	}, nil)
 	if err != nil {
 		return err
 	}
-	return giteaFail("register-key", regResp)
+	if isStatusOK(registered.status) {
+		return nil
+	}
+	if registered.status == http.StatusUnprocessableEntity {
+		held, err := g.hasManagedKey(ctx, username, pubKey, heldTitle)
+		if err != nil {
+			return err
+		}
+		if held {
+			return nil
+		}
+	}
+	return giteaFail(op, registered)
+}
+
+func (g *GiteaGitHost) restoreUserKeys(ctx context.Context, username string, keys []giteaPublicKey) error {
+	var failures []error
+	for _, key := range keys {
+		if err := g.registerUserKey(ctx, "restore-key", username, key.Key, key.Title, key.Title); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	if len(failures) > 0 {
+		return fmt.Errorf("gitea-admin predecessor key restoration failed: %w", errors.Join(failures...))
+	}
+	return nil
 }
 
 func (g *GiteaGitHost) HoldsKey(ctx context.Context, workspaceSlug, pubKey, keyOwnerID string) (bool, error) {
