@@ -85,6 +85,7 @@ export function agentReply(postList, { botUserId, after, prompt }) {
 export function observeActivity(socket, key) {
   let ready = false, closed = false, challenge;
   const runs = new Map();
+  let userMessages = 0, identified = 0;
   socket.onclose = socket.onerror = () => { closed = true; };
   socket.onmessage = ({ data }) => {
     let frame;
@@ -92,16 +93,24 @@ export function observeActivity(socket, key) {
     const p = frame?.payload;
     if (frame?.type !== "event" || !p) return;
     if (frame.event === "activity.ready" && p.sessionKey === key) ready = true;
-    if (!challenge || typeof p.runId !== "string" || !p.runId) return;
-    if (p.sessionKey !== key && !p.sessionKey?.startsWith?.(key + ":thread:")) return;
-    const id = JSON.stringify([p.sessionKey, p.runId]);
+    if (!challenge || typeof p.sessionKey !== "string") return;
+    if (p.sessionKey !== key && !p.sessionKey.startsWith(key + ":thread:")) return;
+    const user = frame.event === "session.message" && p.message?.role === "user";
+    if (!user && (frame.event !== "agent" || p.stream !== "lifecycle" || !Number.isSafeInteger(p.seq))) return;
+    // OpenClaw can annotate a persisted user turn without a run ID on the envelope.
+    // As in the native client, the transcript identity takes precedence.
+    if (user) userMessages++;
+    const runId = user ? (p.message.__openclaw?.runId ?? p.runId) : p.runId;
+    if (typeof runId !== "string" || !runId) return;
+    if (user) identified++;
+    const id = JSON.stringify([p.sessionKey, runId]);
     if (!runs.has(id) && runs.size >= 32) return;
     const run = runs.get(id) ?? { key: p.sessionKey };
     runs.set(id, run);
-    if (frame.event === "session.message" && p.message?.role === "user" && typeof p.message.content === "string") {
-      if (p.message.content.includes(challenge)) run.matched = true;
+    if (user) {
+      if (typeof p.message.content === "string" && p.message.content.includes(challenge)) run.matched = true;
+      return;
     }
-    if (frame.event !== "agent" || p.stream !== "lifecycle" || !Number.isSafeInteger(p.seq)) return;
     const d = p.data;
     if (d?.phase === "start") run.start ??= p.seq;
     if (d?.phase === "error" || d?.aborted || d?.isError || d?.error || d?.stopReason === "error") run.failed = true;
@@ -118,7 +127,8 @@ export function observeActivity(socket, key) {
     },
     summary() {
       const seen = [...runs.values()];
-      return ["start", "matched", "done", "failed"].map(k => k + "=" + seen.filter(r => r[k] !== undefined).length).join(" ");
+      return "userMessages=" + userMessages + " identified=" + identified + " " +
+        ["start", "matched", "done", "failed"].map(k => k + "=" + seen.filter(r => r[k] !== undefined).length).join(" ");
     },
     close() { socket.close(); },
   };

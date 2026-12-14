@@ -2,9 +2,7 @@ package workspace
 
 import (
 	"context"
-	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -14,9 +12,9 @@ import (
 )
 
 type managedRepo struct {
-	slug, repo, metadata string
-	project              bool
-	id                   *int64
+	slug, repo, metadata, metadataRoot string
+	project                            bool
+	id                                 *int64
 }
 
 var receiptPattern = regexp.MustCompile("^octogee-customer-git-v3\\ngitea:([^@\\n]+)(?:@([1-9][0-9]{0,15}))?\\n$")
@@ -47,7 +45,8 @@ func customerCheckout(dir string) (managedRepo, bool) {
 	if !IsSafeSlug(parts[0]) {
 		return managedRepo{}, false
 	}
-	base := filepath.Join(filepath.Dir(root), "git-metadata", parts[0])
+	metadataRoot := filepath.Join(filepath.Dir(root), "git-metadata")
+	base := filepath.Join(metadataRoot, parts[0])
 	var meta string
 	switch {
 	case len(parts) == 1:
@@ -57,7 +56,7 @@ func customerCheckout(dir string) (managedRepo, bool) {
 	default:
 		return managedRepo{}, false
 	}
-	return managedRepo{slug: parts[0], metadata: meta, project: len(parts) == 3}, true
+	return managedRepo{slug: parts[0], metadata: meta, metadataRoot: metadataRoot, project: len(parts) == 3}, true
 }
 
 func (m *managedRepo) bind(dir string) bool {
@@ -93,68 +92,30 @@ func (m *managedRepo) readReceipt() bool {
 	return true
 }
 
-func (m managedRepo) canonical(ctx context.Context, env []string) bool {
+func workspaceCommandEnv(ctx context.Context, dir, command string, env []string) ([]string, error) {
+	m, managed := customerCheckout(dir)
+	if !managed {
+		if err := workspacegit.VerifyLocalConfig(ctx, filepath.Join(dir, ".git"), env); err != nil {
+			return nil, err
+		}
+		return env, nil
+	}
+	if !m.bind(dir) {
+		return nil, &workspacegit.UnsafeRepositoryError{Entry: workspacegit.UntrustedMetadata}
+	}
 	remote, err := workspacegit.Remote(m.slug, m.repo)
 	if err != nil {
-		return false
-	}
-	cfg := filepath.Join(m.metadata, "config")
-	if _, ok := metadataFile(cfg, 65536); !ok {
-		return false
-	}
-	cmd := exec.CommandContext(ctx, "git", "config", "--no-includes", "--file", cfg, "--null", "--list")
-	cmd.Env = env
-	raw, err := cmd.Output()
-	if err != nil {
-		return false
+		return nil, err
 	}
 	branch := GithubCheckpointBranch(m.repo)
 	if branch == "" {
 		branch = "main"
 	}
-	var urls, fetches int
-	for _, entry := range strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00") {
-		key, value, ok := strings.Cut(entry, "\n")
-		if !ok {
-			return false
-		}
-		switch key {
-		case "core.repositoryformatversion", "core.filemode", "core.bare", "core.logallrefupdates", "core.symlinks", "core.ignorecase", "core.precomposeunicode", "user.name", "user.email":
-		case "remote.origin.url":
-			if value != remote {
-				return false
-			}
-			urls++
-		case "remote.origin.fetch":
-			if value != "+refs/heads/*:refs/remotes/origin/*" {
-				return false
-			}
-			fetches++
-		case "branch." + branch + ".remote":
-			if value != "origin" {
-				return false
-			}
-		case "branch." + branch + ".merge":
-			if value != "refs/heads/"+branch {
-				return false
-			}
-		default:
-			return false
-		}
+	if err := (workspacegit.Checkout{MetadataRoot: m.metadataRoot, GitDir: m.metadata, Remote: remote, Branch: branch}).Verify(ctx, env); err != nil {
+		return nil, err
 	}
-	return urls == 1 && fetches == 1
-}
-
-func workspaceRemoteEnv(ctx context.Context, dir, command string, env []string) ([]string, error) {
 	if command != "ls-remote" && command != "push" && command != "fetch" {
 		return env, nil
-	}
-	m, ok := customerCheckout(dir)
-	if !ok {
-		return env, nil
-	}
-	if !m.bind(dir) || !m.canonical(ctx, env) {
-		return nil, errors.New("workspace remote binding unavailable")
 	}
 	config, err := workspacegit.RequestEnvironment(ctx, m.slug, m.repo, command == "push")
 	if err != nil {

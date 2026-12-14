@@ -391,4 +391,17 @@ func TestServerRoutesMobileSetupToTheAuthenticatedMobileGateway(t *testing.T) {
 	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "mobile-setup-forbidden") || len(broker.calls) != 1 {
 		t.Fatalf("setup for another user's enrollment: %d %s %v", rec.Code, rec.Body, broker.calls)
 	}
+
+	for i := 2; i <= 31; i++ {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`))
+		req.Header.Set("Authorization", "Bearer good-tok")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if want := map[bool]int{true: http.StatusTooManyRequests, false: http.StatusForbidden}[i == 31]; rec.Code != want {
+			t.Fatalf("setup call %d: %d, want %d", i, rec.Code, want)
+		}
+	}
+	if len(broker.calls) != 30 {
+		t.Fatalf("broker reached %d times, want 30", len(broker.calls))
+	}
 }

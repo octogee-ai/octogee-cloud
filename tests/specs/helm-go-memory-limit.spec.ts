@@ -100,6 +100,21 @@ describe("GOMEMLIMIT for Go containers", () => {
     expect(goMemoryLimit(container!)).toBe(ninetyPercentOf(limit!));
   });
 
+  it("renders the gateway router without the controller subchart", () => {
+    const edge = path.resolve(__dirname, "../../charts/octogee/charts/gateway-edge");
+    const result = spawnSync("helm", [
+      "template", "gateway-edge", edge,
+      "--set", "global.publicAppOrigins[0]=https://app-test.example.com",
+      "--set", "image.repository=registry.example/edge,image.tag=latest,image.digest=" + DIGEST,
+      "--set", "router.image.repository=registry.example/router,router.image.tag=latest,router.image.digest=" + DIGEST,
+      "--set", "router.resources.limits.memory=2Gi",
+    ], { encoding: "utf-8" });
+    expect(result.status, result.stderr).toBe(0);
+    const router = containers(result.stdout).get("Deployment/gateway-router/gateway-router");
+    expect(router).toBeDefined();
+    expect(goMemoryLimit(router!)).toBe("1843MiB");
+  });
+
   it("follows a changed memory limit", () => {
     const rendered = containers(chart.helmTemplate({ sets: { "octogee-api.resources.limits.memory": "2Gi", "llmBroker.resources.limits.memory": "300Mi" } }));
     expect(goMemoryLimit(rendered.get("Deployment/octogee-api/octogee-api")!)).toBe("1843MiB");

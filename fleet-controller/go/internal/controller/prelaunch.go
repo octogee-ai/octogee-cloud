@@ -48,7 +48,7 @@ func (d *deploymentReconciler) admitHeldPod(ctx context.Context, r platformstate
 		return nil
 	}
 	if r.LiveRelease != nil {
-		if *r.LiveRelease != r.DesiredRelease || opts.EphemeralHomeGiB != nil || opts.HobbyCheckpoint != nil {
+		if *r.LiveRelease != r.DesiredRelease || opts.EphemeralHomeGiB != nil {
 			return nil
 		}
 		return d.resumeOwnedPod(ctx, r, rel, opts)

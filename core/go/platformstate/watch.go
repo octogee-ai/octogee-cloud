@@ -260,8 +260,32 @@ func buildWatchSource(req WatchRequest) (WatchSource, error) {
 				return false
 			},
 		}, nil
+	case "workspaceMembers", "workspaceProjects", "workspaceChannels", "workspaceProjectMembers":
+		return workspaceWatchSource(req.Aggregate), nil
 	default:
 		return WatchSource{}, fmt.Errorf("unsupported watch aggregate %q", req.Aggregate)
+	}
+}
+
+var workspaceWatchTables = map[string][2]string{
+	"workspaceMembers":        {"workspace_members", "workspace_slug || '/' || uid"},
+	"workspaceProjects":       {"workspace_projects", "workspace_slug || '/' || project_slug"},
+	"workspaceChannels":       {"workspace_channels", "channel_key"},
+	"workspaceProjectMembers": {"workspace_project_members", "workspace_slug || '/' || project_slug || '/' || uid"},
+}
+
+func workspaceWatchSource(aggregate string) WatchSource {
+	table, key := workspaceWatchTables[aggregate][0], workspaceWatchTables[aggregate][1]
+	selectRows := "SELECT " + key + " AS record_key, revision::text AS revision FROM $schema." + table
+	return WatchSource{
+		Aggregate: aggregate,
+		Operation: "watch " + aggregate,
+		SelectAll: func(*SQLParams) string { return selectRows + " ORDER BY 1" },
+		SelectKeys: func(keys []string, p *SQLParams) string {
+			return selectRows + " WHERE " + key + " = ANY(" + p.Add(keys, "text[]") + ")"
+		},
+		KeyOf:    func(row map[string]any) string { s, _ := rowString(row, "record_key"); return s },
+		MayMatch: func(map[string][]any) bool { return true },
 	}
 }
 

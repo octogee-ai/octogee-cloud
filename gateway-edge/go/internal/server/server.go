@@ -334,6 +334,16 @@ func New(cfg Config) (*Server, error) {
 		}
 		return auth.RequireAuthenticatedUID(idProvider, next)
 	}
+	authFailures := auth.NewAuthenticationFailureLimit(1200, time.Minute, trustHops)
+	authenticated := func(limits ...auth.UserRequestLimit) func(http.Handler) http.Handler {
+		perUser := auth.NewUserRequestLimits(limits...)
+		return func(next http.Handler) http.Handler {
+			if idProvider == nil {
+				return requireUID(next)
+			}
+			return authFailures.RequireAuthenticatedUID(idProvider, perUser.Middleware(next))
+		}
+	}
 	adminResolver := vmroutes.DefaultAdminAccessResolver(vmroutes.NativeAdminAccessOptions{Getenv: getenv})
 
 	egRouter := cfg.VMEgressRouter
@@ -342,7 +352,7 @@ func New(cfg Config) (*Server, error) {
 			Service:       egSvc,
 			Getenv:        getenv,
 			ResolveAccess: adminResolver,
-			AuthMW:        requireUID,
+			AuthMW:        authenticated(auth.UserRequestLimit{Method: http.MethodGet, Path: "/egress", Limit: 180}, auth.UserRequestLimit{Method: http.MethodPost, Path: "/egress/mode", Limit: 60}, auth.UserRequestLimit{Method: http.MethodPost, Path: "/egress/ticket", Limit: 60}),
 			Log:           func(msg string, meta map[string]any) { logger.Warn(msg, meta) },
 		})
 	}
@@ -353,7 +363,7 @@ func New(cfg Config) (*Server, error) {
 			Available:     func() bool { return vmroutes.IsGatewayVM(getenv) },
 			Getenv:        getenv,
 			ResolveAccess: adminResolver,
-			AuthMW:        requireUID,
+			AuthMW:        authenticated(auth.UserRequestLimit{Method: http.MethodPost, Path: "/passkeys/ticket", Limit: 60}),
 			Log:           func(msg string, meta map[string]any) { logger.Warn(msg, meta) },
 		})
 	}
@@ -379,7 +389,7 @@ func New(cfg Config) (*Server, error) {
 			ApplyCookies: func(ctx context.Context, cookies []vmroutes.CdpCookie) (vmroutes.CdpCookieOutcome, error) {
 				return vmroutes.ApplyCookiesOverCdp(ctx, cookies, vmroutes.ApplyCookiesDeps{CdpURL: cdpURL})
 			},
-			AuthMW: requireUID,
+			AuthMW: authenticated(auth.UserRequestLimit{Method: http.MethodPost, Path: "/sessions/import", Limit: 60}),
 			Log:    func(msg string, meta map[string]any) { logger.Info(msg, meta) },
 		}, gatewayIDFromContext)
 	}
@@ -414,7 +424,7 @@ func New(cfg Config) (*Server, error) {
 	wsRolesH := cfg.WorkspaceRolesHandler
 	if wsRolesH == nil {
 		wsRolesH = workspace.NewWorkspaceRolesHandler(workspace.WorkspaceRolesDeps{
-			AuthMW: requireUID,
+			AuthMW: authenticated(),
 			Getenv: getenv,
 		}, gatewayIDFromContext)
 	}
@@ -479,35 +489,35 @@ func New(cfg Config) (*Server, error) {
 	automationsH := cfg.AutomationsHandler
 	if automationsH == nil {
 		automationsH = edgeroutes.NewAutomationsHandler(edgeroutes.AutomationsConfig{
-			AuthMW: requireUID,
+			AuthMW: authenticated(auth.UserRequestLimit{Method: http.MethodPost, Path: "/rpc", Limit: 120}),
 			Getenv: getenv,
 		})
 	}
 	agentImportsH := cfg.AgentImportsHandler
 	if agentImportsH == nil {
 		agentImportsH = edgeroutes.NewAgentImportsHandler(edgeroutes.AgentImportsConfig{
-			AuthMW: requireUID,
+			AuthMW: authenticated(),
 			Getenv: getenv,
 		})
 	}
 	agentExportsH := cfg.AgentExportsHandler
 	if agentExportsH == nil {
 		agentExportsH = edgeroutes.NewAgentExportsHandler(edgeroutes.AgentExportsConfig{
-			AuthMW: requireUID,
+			AuthMW: authenticated(auth.UserRequestLimit{Method: http.MethodGet, Path: "/agents", Limit: 120}, auth.UserRequestLimit{Method: http.MethodGet, Path: "/repos", Limit: 120}, auth.UserRequestLimit{Method: http.MethodGet, Path: "/latest", Limit: 120}, auth.UserRequestLimit{Method: http.MethodPost, Path: "/preview", Limit: 30}, auth.UserRequestLimit{Method: http.MethodPost, Path: "/*/apply", Limit: 30}),
 			Getenv: getenv,
 		})
 	}
 	byosubAuthH := cfg.ByosubAuthHandler
 	if byosubAuthH == nil {
 		byosubAuthH = edgeroutes.NewByosubAuthHandler(edgeroutes.ByosubAuthConfig{
-			AuthMW: requireUID,
+			AuthMW: authenticated(auth.UserRequestLimit{Method: http.MethodPost, Path: "/connect", Limit: 12}, auth.UserRequestLimit{Method: http.MethodGet, Path: "/status/*", Limit: 120}, auth.UserRequestLimit{Method: http.MethodPost, Path: "/sso/submit", Limit: 12}),
 			Getenv: getenv,
 		})
 	}
 	byosubHealthH := cfg.ByosubHealthHandler
 	if byosubHealthH == nil {
 		byosubHealthH = edgeroutes.NewByosubHealthHandler(edgeroutes.ByosubHealthConfig{
-			AuthMW: requireUID,
+			AuthMW: authenticated(auth.UserRequestLimit{Method: http.MethodGet, Path: "/health", Limit: 120}),
 			Getenv: getenv,
 		})
 	}
@@ -517,17 +527,18 @@ func New(cfg Config) (*Server, error) {
 			Getenv: getenv,
 		})
 	}
+	chReadinessH = auth.NewRateLimiter(600, time.Minute).Middleware(func(r *http.Request) string { return auth.ClientIP(r, trustHops) }, chReadinessH)
 	var chRunH http.Handler = cfg.ChannelRunHandler
 	if chRunH == nil && gatewayID != "" && strings.TrimSpace(getenv("OPENCLAW_RUNTIME_BROKER_URL")) != "" {
 		chRunH = edgeroutes.NewChannelRunControlsHandler(edgeroutes.ChannelRunControlsConfig{
-			AuthMW: requireUID,
+			AuthMW: authenticated(auth.UserRequestLimit{Limit: 45}),
 			Getenv: getenv,
 		})
 	}
 	chatModelH := cfg.ChatModelHandler
 	if chatModelH == nil {
 		chatModelH = edgeroutes.NewChatModelHandler(edgeroutes.ChatModelConfig{
-			AuthMW: requireUID,
+			AuthMW: authenticated(auth.UserRequestLimit{Method: http.MethodGet, Limit: 60}, auth.UserRequestLimit{Method: http.MethodPost, Limit: 30}),
 			Getenv: getenv,
 		})
 	}
@@ -543,7 +554,7 @@ func New(cfg Config) (*Server, error) {
 				}
 				return ""
 			},
-			AuthMW: requireUID,
+			AuthMW: authenticated(auth.UserRequestLimit{Limit: 30}),
 			Log:    func(msg string, meta map[string]any) { logger.Warn(msg, meta) },
 			Getenv: getenv,
 		})
@@ -553,7 +564,7 @@ func New(cfg Config) (*Server, error) {
 		toolSurface = edgeroutes.NewToolSurface(edgeroutes.ToolSurfaceConfig{
 			Getenv:        getenv,
 			ResolveAccess: adminResolver,
-			AuthMW:        requireUID,
+			AuthMW:        authenticated(auth.UserRequestLimit{Method: http.MethodPost, Path: "/ticket", Limit: 60}, auth.UserRequestLimit{Method: http.MethodGet, Path: "/__openclaw__/assistant-media", Limit: 360}),
 			Log:           func(msg string, meta map[string]any) { logger.Warn(msg, meta) },
 			EgressReport: func() *edgeroutes.DesktopEgressReport {
 				st := egSvc.Status()
@@ -675,7 +686,7 @@ func New(cfg Config) (*Server, error) {
 	if mobileBroker == nil {
 		mobileBroker = mobilegateway.NewHTTPBroker(gatewayID, getenv)
 	}
-	mobileSetupH := requireUID(mobilegateway.NewSetupHandler(mobilegateway.Options{
+	mobileSetupH := authenticated(auth.UserRequestLimit{Method: http.MethodPost, Limit: 30})(mobilegateway.NewSetupHandler(mobilegateway.Options{
 		GatewayID: gatewayID,
 		Getenv:    getenv,
 		Broker:    mobileBroker,
@@ -969,6 +980,20 @@ func (s *Server) StartBackground(ctx context.Context) {
 				}
 			}()
 		}
+		s.mu.Unlock()
+		stopPairing := edgeroutes.StartDesktopNodePairing(edgeroutes.DesktopNodePairingLoop{
+			DesktopNodePairingDeps: edgeroutes.DesktopNodePairingDeps{
+				Invoke: func(ctx context.Context, method string, params map[string]any) (json.RawMessage, error) {
+					return openclawrpc.InvokeLocalOpenClaw(ctx, strings.TrimSpace(s.getenv("GATEWAY_ID")), s.getenv, nil, 15*time.Second, method, params)
+				},
+				Log:          func(message string, fields map[string]any) { s.logger.Info(message, fields) },
+				IdentityPath: s.getenv("OCTOGEE_DESKTOP_NODE_IDENTITY_PATH"),
+				NodeName:     s.getenv("OCTOGEE_DESKTOP_NODE_NAME"),
+			},
+			Getenv: s.getenv,
+		})
+		s.mu.Lock()
+		s.stopFns = append(s.stopFns, stopPairing)
 		s.mu.Unlock()
 	}
 	if s.getenv("OPENCLAW_DASHBOARD_BRIDGE_ENABLED") == "true" {

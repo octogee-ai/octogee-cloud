@@ -6,7 +6,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/http"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -140,6 +142,28 @@ func captureScheduleOwner(ctx context.Context, deps ScheduleObserverDeps, owner 
 }
 
 func CheckpointGatewaySchedules(ctx context.Context, deps ScheduleObserverDeps, requireSlug string) error {
+	return checkpointGatewaySchedules(ctx, deps, requireSlug, nil)
+}
+
+func missingRecordedJobs(err error) bool {
+	var httpErr *fleetbroker.HTTPError
+	return errors.As(err, &httpErr) && httpErr.Status == http.StatusConflict && strings.Contains(httpErr.Message, "schedule_checkpoint_missing_jobs")
+}
+
+const settledOwnerRecheck = 10 * time.Minute
+
+type settledCapture struct {
+	generation uint64
+	at         time.Time
+}
+
+type settledOwners struct {
+	generation uint64
+	owners     map[string]settledCapture
+	logged     map[string]bool
+}
+
+func checkpointGatewaySchedules(ctx context.Context, deps ScheduleObserverDeps, requireSlug string, settled *settledOwners) error {
 	owners, err := scheduleOwners(ctx, deps)
 	if err != nil {
 		return err
@@ -163,7 +187,28 @@ func CheckpointGatewaySchedules(ctx context.Context, deps ScheduleObserverDeps, 
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if _, err := captureScheduleOwner(ctx, deps, owner); err != nil && deps.Log != nil {
+		if settled != nil {
+			last, ok := settled.owners[owner.UID]
+			if ok && last.generation == settled.generation && time.Since(last.at) < settledOwnerRecheck {
+				continue
+			}
+		}
+		done, err := captureScheduleOwner(ctx, deps, owner)
+		if err == nil {
+			if done && settled != nil {
+				settled.owners[owner.UID] = settledCapture{settled.generation, time.Now()}
+				delete(settled.logged, owner.UID)
+			}
+			continue
+		}
+		if settled != nil && missingRecordedJobs(err) {
+			settled.owners[owner.UID] = settledCapture{settled.generation, time.Now()}
+			if settled.logged[owner.UID] {
+				continue
+			}
+			settled.logged[owner.UID] = true
+		}
+		if deps.Log != nil {
 			deps.Log(fmt.Sprintf("[gateway-schedules] checkpoint failed for %s: %v", owner.Slug, err))
 		}
 	}
@@ -178,6 +223,7 @@ type ScheduleObserver struct {
 	pending bool
 	running bool
 	wg      sync.WaitGroup
+	settled settledOwners
 }
 
 func StartGatewayScheduleObserver(ctx context.Context, deps ScheduleObserverDeps, auditInterval time.Duration) *ScheduleObserver {
@@ -189,9 +235,10 @@ func StartGatewayScheduleObserver(ctx context.Context, deps ScheduleObserverDeps
 	}
 	obsCtx, cancel := context.WithCancel(ctx)
 	obs := &ScheduleObserver{
-		deps:   deps,
-		ctx:    obsCtx,
-		cancel: cancel,
+		deps:    deps,
+		ctx:     obsCtx,
+		cancel:  cancel,
+		settled: settledOwners{owners: map[string]settledCapture{}, logged: map[string]bool{}},
 	}
 	obs.wg.Add(2)
 	go obs.runAuditLoop(auditInterval)
@@ -207,6 +254,9 @@ func (o *ScheduleObserver) notify(event string) {
 		o.deps.OnConfigChange()
 	}
 	o.mu.Lock()
+	if event != "" {
+		o.settled.generation++
+	}
 	o.pending = true
 	shouldStart := !o.running
 	if shouldStart {
@@ -220,7 +270,7 @@ func (o *ScheduleObserver) notify(event string) {
 }
 
 func (o *ScheduleObserver) Wake() {
-	o.notify("")
+	o.notify("wake")
 }
 
 func (o *ScheduleObserver) refresh() {
@@ -233,9 +283,10 @@ func (o *ScheduleObserver) refresh() {
 			return
 		}
 		o.pending = false
+		settled := o.settled
 		o.mu.Unlock()
 
-		if err := CheckpointGatewaySchedules(o.ctx, o.deps, ""); err != nil && o.ctx.Err() == nil {
+		if err := checkpointGatewaySchedules(o.ctx, o.deps, "", &settled); err != nil && o.ctx.Err() == nil {
 			o.deps.Log(fmt.Sprintf("[gateway-schedules] checkpoint failed: %v", err))
 		}
 	}
@@ -250,7 +301,7 @@ func (o *ScheduleObserver) runAuditLoop(interval time.Duration) {
 		case <-o.ctx.Done():
 			return
 		case <-ticker.C:
-			o.Wake()
+			o.notify("")
 		}
 	}
 }

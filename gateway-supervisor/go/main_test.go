@@ -21,8 +21,6 @@ func TestResolveDispatch(t *testing.T) {
 		"gitea-broker-probe",
 		"openclaw-boot-sentinel",
 		"source-transfer-stage",
-		"hobby-recovery-home",
-		"hobby-recovery-verify",
 		"ensure-configured-agent-runtime-dirs",
 		"isolated-toolchain-command",
 		"octo-desk",
