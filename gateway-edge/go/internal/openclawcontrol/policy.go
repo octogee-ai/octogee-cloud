@@ -705,7 +705,7 @@ func SanitizeServerFrame(frame map[string]any, credentials []string) string {
 			if authMap, ok := payload["auth"].(map[string]any); ok {
 				role, _ := authMap["role"].(string)
 				rawScopes, okScopes := authMap["scopes"].([]any)
-				var scopes []string
+				scopes := []string{}
 				validScopes := okScopes
 				if validScopes {
 					for _, s := range rawScopes {
