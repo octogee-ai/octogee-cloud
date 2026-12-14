@@ -59,8 +59,8 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 	archived := fleetbroker.AgentAnchor{AgentID: "octogee-alice-proj-harbor-coach", StoreID: "a0556906-dcae-4809-9f22-9ee01d658379", Schema: "alice_harbor"}
 	active := fleetbroker.AgentAnchor{AgentID: "octogee-alice-proj-tide-coach", StoreID: "a0556906-dcae-4809-9f22-9ee01d658380", Schema: "alice_tide"}
 	carried := []fleetbroker.AgentAnchor{plan.Anchors[0], archived, active}
-	var isolated, cutOver, reassigned atomic.Bool
-	var reports atomic.Int32
+	var isolated, cutOver, reassigned, preparing atomic.Bool
+	var reports, preparedReads atomic.Int32
 	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/internal/openclaw/voice/v1/migration":
@@ -86,6 +86,10 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 			}
 			if req["gatewayId"] == "builder" && !reassigned.Load() || cutOver.Load() {
 				fmt.Fprint(w, `{"assignments":[]}`)
+				return
+			}
+			if preparing.Load() {
+				fmt.Fprint(w, `{"assignments":[{"uid":"u1","epoch":1,"state":"serving"}]}`)
 				return
 			}
 			fmt.Fprint(w, `{"assignments":[{"uid":"u1","epoch":1,"state":"quiescing"}]}`)
@@ -119,6 +123,13 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 			}
 			if isolated.Load() {
 				if b["gatewayId"] == "src" {
+					if preparing.Load() {
+						if b["uid"] != "u1" || b["migrationId"] != "mig-test" {
+							w.WriteHeader(403)
+							return
+						}
+						preparedReads.Add(1)
+					}
 					_ = json.NewEncoder(w).Encode(map[string]any{"anchors": carried, "archivedAgentIds": []string{archived.AgentID}})
 				} else {
 					_ = json.NewEncoder(w).Encode(map[string]any{"anchors": carried, "archivedAgentIds": []string{archived.AgentID}, "assignment": map[string]any{"uid": "u1", "state": "quiescing", "epoch": 1}, "migration": map[string]any{"migrationId": "mig-test", "sourceGatewayId": "src", "sourceEpoch": 1, "claimStartedAt": 100}, "builderToShared": true})
@@ -350,6 +361,27 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 		}
 		return b
 	}
+	transferPhase := func(t *testing.T, target *MigrationHTTPState, mode string) {
+		t.Helper()
+		call := signedTransferCall(t, key)
+		phase := func(op string) map[string]any {
+			b := body(op)
+			b["mode"] = mode
+			delete(b, "configTransferMode")
+			return b
+		}
+		prepared := call(target, prepare, phase(prepare), 200)
+		send := phase(push)
+		send["targetHost"], send["targetPort"], send["targetCertificatePem"] = prepared["host"], prepared["port"], prepared["certificatePem"]
+		send["includeActivationManifest"] = mode == "final"
+		call(from, push, send, 200)
+		if mode != "final" {
+			call(target, finish, phase(finish), 200)
+			if dirExists(filepath.Join(target.OpenClawDir, "agents")) || HasMountedMarker(filepath.Join(target.OpenClawDir, "customers"), "alice") {
+				t.Fatal("pre-copy published agent or mount")
+			}
+		}
+	}
 	to.finalCandidate = nil
 	call(to, prepare, body(prepare), 409)
 	to.finalCandidate = &finalTransferCandidate{schemaVersion: schemaVersion, ops: deliveryOps{plan.Ops}}
@@ -492,23 +524,7 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 					}
 					return
 				}
-				phase := func(op string) map[string]any {
-					b := body(op)
-					b["mode"] = mode
-					delete(b, "configTransferMode")
-					return b
-				}
-				prepared := call(target, prepare, phase(prepare), 200)
-				send := phase(push)
-				send["targetHost"], send["targetPort"], send["targetCertificatePem"] = prepared["host"], prepared["port"], prepared["certificatePem"]
-				send["includeActivationManifest"] = mode == "final"
-				call(from, push, send, 200)
-				if mode != "final" {
-					call(target, finish, phase(finish), 200)
-					if dirExists(filepath.Join(root, "agents")) || HasMountedMarker(filepath.Join(root, "customers"), "alice") {
-						t.Fatal("pre-copy published agent or mount")
-					}
-				}
+				transferPhase(t, target, mode)
 			}
 			finalize := body(finish)
 			delete(finalize, "configTransferMode")
@@ -596,6 +612,17 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 			target.finalCandidate = &finalTransferCandidate{ops: deliveryOps{plan.Ops}, schemaVersion: schemaVersion}
 			target.Lifecycle = NewLifecycleService("dst", "shared", targetRoot, false, "", target.Lifecycle.Broker, targetRPC, target.Runtime, target.LookupEnv, nil)
 			beforeDetach, beforeReport := sourceRPC.detached, reports.Load()
+			if !held {
+				// The first copy runs while the assignment is still serving.
+				// The broker binds this read to the active migration.
+				preparing.Store(true)
+				transferPhase(t, target, "keys")
+				transferPhase(t, target, "pre")
+				preparing.Store(false)
+				if preparedReads.Load() == 0 || sourceRPC.detached != beforeDetach || !running.Load() {
+					t.Fatal("pre-sync lacked migration custody or interrupted the serving source")
+				}
+			}
 			req := surgeopenclaw.MigrationRequest{MigrationID: scope.migration, Slug: scope.slug, TargetPodUID: "pod-dst"}
 			if held {
 				if _, err := from.surgeControl(ctx, req, "hold", false, false); err != nil || running.Load() {
@@ -650,7 +677,7 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 		call(from, "unmount", control(), 409)
 		cutOver.Store(true)
 		call(from, "unmount", map[string]any{"slug": scope.slug, "migrationId": "mig-other"}, 409)
-		call(from, "unmount", map[string]any{"slug": scope.slug, "migrationId": scope.migration, "agentStoreErasure": map[string]any{}}, 409)
+		call(from, "unmount", map[string]any{"slug": scope.slug, "migrationId": scope.migration, "agentStoreErasure": map[string]any{}}, 400)
 		sourceRPC.cfg = map[string]any{"agents": map[string]any{"entries": map[string]any{}}, "channels": map[string]any{"mattermost": map[string]any{"accounts": map[string]any{"alice-coach": map[string]any{}, "alice-proj-tide": map[string]any{}}}}}
 		sourceRPC.stopBlocked = true
 		call(from, "unmount", control(), 409)
