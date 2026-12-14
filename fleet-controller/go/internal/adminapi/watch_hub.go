@@ -13,7 +13,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
 
@@ -183,39 +182,6 @@ func startPollWatchHandle(ctx context.Context, store *platformstate.Store, aggre
 	}
 }
 
-func readTableRowsAsJSONMaps(ctx context.Context, store *platformstate.Store, table, orderBy string) ([]map[string]any, error) {
-	if store == nil || store.Pool() == nil {
-		return nil, nil
-	}
-	schema := store.Schema()
-	if schema == "" {
-		schema = platformstate.DefaultSchema
-	}
-	ident := pgx.Identifier{schema, table}.Sanitize()
-	sqlQuery := "SELECT to_jsonb(t) FROM " + ident + " t"
-	if orderBy != "" {
-		sqlQuery += " ORDER BY " + orderBy
-	}
-	rows, err := store.Pool().Query(ctx, sqlQuery)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []map[string]any
-	for rows.Next() {
-		var raw []byte
-		if err := rows.Scan(&raw); err != nil {
-			return nil, err
-		}
-		var row map[string]any
-		if err := json.Unmarshal(raw, &row); err != nil {
-			return nil, err
-		}
-		out = append(out, row)
-	}
-	return out, rows.Err()
-}
-
 func readAggregateSnapshot(ctx context.Context, store *platformstate.Store, aggregate string) (map[string]map[string]any, error) {
 	out := map[string]map[string]any{}
 	if store == nil {
@@ -234,66 +200,16 @@ func readAggregateSnapshot(ctx context.Context, store *platformstate.Store, aggr
 	if store.Pool() == nil {
 		return out, nil
 	}
-	switch aggregate {
-	case "workspaces":
-		rows, err := readTableRowsAsJSONMaps(ctx, store, "workspaces", "slug")
-		if err != nil {
-			return nil, err
+	rows, err := projectionRows(ctx, store, aggregate)
+	if err != nil {
+		return nil, err
+	}
+	for _, record := range rows {
+		key := recordKeyForAggregate(aggregate, record)
+		if _, duplicate := out[key]; key == "" || duplicate {
+			return nil, fmt.Errorf("invalid or duplicate %s snapshot key", aggregate)
 		}
-		for _, r := range rows {
-			if k := asString(r["slug"]); k != "" {
-				out[k] = r
-			}
-		}
-	case "workspaceMembers":
-		rows, err := readTableRowsAsJSONMaps(ctx, store, "workspace_members", "workspace_slug, uid")
-		if err != nil {
-			return nil, err
-		}
-		for _, r := range rows {
-			out[asString(r["workspace_slug"])+"/"+asString(r["uid"])] = r
-		}
-	case "workspaceProjects":
-		rows, err := readTableRowsAsJSONMaps(ctx, store, "workspace_projects", "workspace_slug, project_slug")
-		if err != nil {
-			return nil, err
-		}
-		for _, r := range rows {
-			out[asString(r["workspace_slug"])+"/"+asString(r["project_slug"])] = r
-		}
-	case "workspaceProjectMembers":
-		rows, err := readTableRowsAsJSONMaps(ctx, store, "workspace_project_members", "workspace_slug, project_slug, uid")
-		if err != nil {
-			return nil, err
-		}
-		for _, r := range rows {
-			out[asString(r["workspace_slug"])+"/"+asString(r["project_slug"])+"/"+asString(r["uid"])] = r
-		}
-	case "workspaceChannels":
-		rows, err := readTableRowsAsJSONMaps(ctx, store, "workspace_channels", "workspace_slug, project_slug, channel_id")
-		if err != nil {
-			return nil, err
-		}
-		for _, r := range rows {
-			ws := asString(r["workspace_slug"])
-			ps := asString(r["project_slug"])
-			cid := asString(r["channel_id"])
-			if ps == "" {
-				out[ws+"/"+cid] = r
-			} else {
-				out[ws+"/"+ps+"/"+cid] = r
-			}
-		}
-	case "agentIdentities":
-		rows, err := readTableRowsAsJSONMaps(ctx, store, "user_agent_identities", "uid")
-		if err != nil {
-			return nil, err
-		}
-		for _, r := range rows {
-			if k := asString(r["uid"]); k != "" {
-				out[k] = r
-			}
-		}
+		out[key] = record
 	}
 	return out, nil
 }
@@ -523,7 +439,7 @@ func (f *StateChangeFeed) consumeWatcher(w *aggregateWatcher) {
 				for _, rec := range ev.Records {
 					k := recordKeyForAggregate(w.aggregate, rec)
 					if k != "" {
-						w.records[k] = rec
+						w.records[k] = stateFeedRecord(w.aggregate, rec)
 					}
 				}
 				if w.primed {
@@ -544,10 +460,11 @@ func (f *StateChangeFeed) consumeWatcher(w *aggregateWatcher) {
 							item: StateChangeItem{Aggregate: w.aggregate, Key: ch.Key, Cursor: cursor, Deleted: true, Value: nil},
 						})
 					} else {
-						w.records[ch.Key] = ch.Record
+						record := stateFeedRecord(w.aggregate, ch.Record)
+						w.records[ch.Key] = record
 						f.entries = append(f.entries, stateLogEntry{
 							seq:  seq,
-							item: StateChangeItem{Aggregate: w.aggregate, Key: ch.Key, Cursor: cursor, Deleted: false, Value: ch.Record},
+							item: StateChangeItem{Aggregate: w.aggregate, Key: ch.Key, Cursor: cursor, Deleted: false, Value: record},
 						})
 					}
 				}
