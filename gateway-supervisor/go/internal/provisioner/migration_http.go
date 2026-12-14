@@ -56,8 +56,7 @@ type MigrationHTTPState struct {
 	WaitGatewayReady func(context.Context) error
 	Log              func(string)
 
-	// Remains nil in production. The native final lifecycle is qualified
-	// using the signed HTTP fixture before a separate selection change.
+	// Set by the Kind-only runner and signed HTTP fixtures.
 	finalCandidate *finalTransferCandidate
 	transferMu     sync.Mutex
 	receiving      *rsyncImportSession

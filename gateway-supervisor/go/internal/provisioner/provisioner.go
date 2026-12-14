@@ -231,6 +231,10 @@ func RunMain(ctx context.Context, lookup func(string) string, logger *servicelog
 		logFn,
 	)
 
+	if NativeRunner {
+		migHTTP.finalCandidate = &finalTransferCandidate{}
+	}
+
 	internalKey := lookup("OPENCLAW_GATEWAY_TOKEN")
 	subscriptions := &subscriptionWorker{ctx: ctx, dir: openclawDir, runner: subscriptionRunner}
 	defer subscriptions.close()

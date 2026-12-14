@@ -64,7 +64,13 @@ WORKDIR /src
 COPY gateway-supervisor/go/go.mod gateway-supervisor/go/go.sum /src/
 RUN go mod download
 COPY gateway-supervisor/go/ /src/
-RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -trimpath -ldflags="-s -w" -o /out/octogee-supervisor .
+# Only disposable Kind qualification images may select the Go provisioner.
+ARG KIND_NATIVE_PROVISIONER=false
+RUN case "$KIND_NATIVE_PROVISIONER" in \
+      false) tags='' ;; \
+      true) tags=kind_native_provisioner ;; \
+      *) echo "Expected true or false for KIND_NATIVE_PROVISIONER" >&2; exit 2 ;; \
+    esac && CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -tags "$tags" -trimpath -ldflags="-s -w" -o /out/octogee-supervisor .
 
 FROM ${GATEWAY_SYSTEM_IMAGE} AS gateway-build
 
