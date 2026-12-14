@@ -4,14 +4,11 @@ import (
 	"context"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
-	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/giteabroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/surgeopenclaw"
 )
@@ -177,31 +174,4 @@ func (m *MigrationHTTPState) completeConfiguredSurge(ctx context.Context, migrat
 	}
 	m.Runtime.MarkMounted(scope.slug)
 	return os.RemoveAll(tx.dir)
-}
-
-func (l *LifecycleService) hasCanonicalWorkspace(ctx context.Context, slug string) bool {
-	if !l.hasWorkspaceGitDir(slug) {
-		return false
-	}
-	meta := l.metadataPath(slug, "")
-	pointer := filepath.Join(l.CustomersDir, slug, ".git")
-	receipt, config := meta+".octogee-trusted-v3", filepath.Join(meta, "config")
-	for _, file := range []string{pointer, receipt, config} {
-		if err := runtimerestore.AssertUserStorePath(l.OpenClawDir, file); err != nil {
-			return false
-		}
-		if info, err := os.Lstat(file); err != nil || !info.Mode().IsRegular() || info.Size() > 65536 {
-			return false
-		}
-	}
-	data, err := os.ReadFile(receipt)
-	if err != nil || string(data) != "octogee-customer-git-v3\ngitea:"+giteabroker.WorkspaceRepo+"\n" {
-		return false
-	}
-	want, err := giteabroker.GiteaHTTPRemoteURL(l.LookupEnv, giteabroker.WorkspaceGiteaOrg(slug), giteabroker.WorkspaceRepo)
-	if err != nil {
-		return false
-	}
-	out, err := exec.CommandContext(ctx, "git", "config", "--file", config, "--no-includes", "--get-all", "remote.origin.url").Output()
-	return err == nil && strings.TrimSpace(string(out)) == want
 }

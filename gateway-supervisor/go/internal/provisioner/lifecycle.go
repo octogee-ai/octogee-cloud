@@ -943,16 +943,17 @@ func (l *LifecycleService) GetMountObservedSlugs() []string {
 	dirs := ListLocalUserDirs(l.CustomersDir)
 	var out []string
 	for _, slug := range dirs {
-		if l.Isolated {
-			if l.IsConfiguredUser(slug) && l.ConfiguredUserOverlayPresent(slug) &&
-				HasMountedMarker(l.CustomersDir, slug) && l.hasWorkspaceGitDir(slug) {
-				out = append(out, slug)
-			}
+		if !HasMountedMarker(l.CustomersDir, slug) {
 			continue
 		}
-		if UserDefaultAgentWiredInOpenClawConfig(l.OpenClawConfig, slug) &&
-			HasMountedMarker(l.CustomersDir, slug) &&
-			l.hasWorkspaceGitDir(slug) {
+		if l.Isolated {
+			if !l.ConfiguredUserOverlayPresent(slug) {
+				continue
+			}
+		} else if !UserDefaultAgentWiredInOpenClawConfig(l.OpenClawConfig, slug) {
+			continue
+		}
+		if l.hasCanonicalWorkspace(context.Background(), slug) {
 			out = append(out, slug)
 		}
 	}

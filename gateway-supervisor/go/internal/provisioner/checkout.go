@@ -20,6 +20,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/giteabroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/octoproject"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
 )
 
@@ -73,6 +74,39 @@ func checkoutMetadata(dir, target string) (bool, error) {
 func (l *LifecycleService) hasWorkspaceGitDir(slug string) bool {
 	ok, _ := checkoutMetadata(filepath.Join(l.CustomersDir, slug), l.metadataPath(slug, ""))
 	return ok
+}
+
+// A valid Git pointer alone does not prove the user's workspace has
+// the correct origin. Use the same check before and after a handoff.
+func (l *LifecycleService) hasCanonicalWorkspace(ctx context.Context, slug string) bool {
+	if l.LookupEnv == nil || !l.hasWorkspaceGitDir(slug) {
+		return false
+	}
+	meta := l.metadataPath(slug, "")
+	pointer := filepath.Join(l.CustomersDir, slug, ".git")
+	receipt, config := meta+".octogee-trusted-v3", filepath.Join(meta, "config")
+	for _, file := range []string{pointer, receipt, config} {
+		if err := runtimerestore.AssertUserStorePath(l.OpenClawDir, file); err != nil {
+			return false
+		}
+		if info, err := os.Lstat(file); err != nil || !info.Mode().IsRegular() || info.Size() > 65536 {
+			return false
+		}
+	}
+	data, err := os.ReadFile(receipt)
+	if err != nil || string(data) != "octogee-customer-git-v3\ngitea:"+giteabroker.WorkspaceRepo+"\n" {
+		return false
+	}
+	want, err := giteabroker.GiteaHTTPRemoteURL(l.LookupEnv, giteabroker.WorkspaceGiteaOrg(slug), giteabroker.WorkspaceRepo)
+	if err != nil {
+		return false
+	}
+	bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(bounded, "git", "config", "--file", config, "--no-includes", "--get-all", "remote.origin.url")
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0"}
+	out, err := cmd.Output()
+	return err == nil && strings.TrimSpace(string(out)) == want
 }
 
 func (l *LifecycleService) ensureWorkspaceRepo(ctx context.Context, snap *BrokerUserSnapshot) error {

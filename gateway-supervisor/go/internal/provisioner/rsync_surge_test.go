@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -272,4 +273,16 @@ func runConfiguredSurge(t *testing.T, mismatch bool) {
 	if data, err := os.ReadFile(filepath.Join(dst, "customers/alice/IDENTITY.md")); err != nil || string(data) != "original" {
 		t.Fatal("lost workspace")
 	}
+	verify := map[string]any{"migrationId": id, "slug": "alice", "configTransferMode": UserSystemConfigTransfer}
+	if !slices.Equal(to.Lifecycle.GetMountObservedSlugs(), []string{"alice"}) || call(to, "verify", verify, 200)["ready"] != true {
+		t.Fatal("expected mounted workspace after handoff")
+	}
+	// Preserve the external Git pointer and change only the origin.
+	git(filepath.Join(dst, "customers/alice"), "remote", "set-url", "origin", "https://fixture.invalid/other/workspace.git")
+	report := call(to, "verify", verify, 409)
+	checks := asMap(report["checks"])
+	if checks["workspaceGit"] != true || checks["gitRemote"] != false || report["ready"] != false || len(to.Lifecycle.GetMountObservedSlugs()) != 0 {
+		t.Fatalf("wrong workspace origin passed verification: %v", report)
+	}
+
 }
