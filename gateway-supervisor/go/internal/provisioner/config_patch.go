@@ -38,24 +38,6 @@ var (
 		"prototype":   true,
 		"constructor": true,
 	}
-	productivityToolNames = []string{
-		"exec", "process", "bash", "read", "write", "edit", "apply_patch", "glob", "grep",
-		"memory_search", "memory_get", "cron", "gateway", "sessions_spawn", "sessions_send",
-		"sessions_list", "sessions_history", "session_status", "agents_list", "subagents", "nodes", "tts",
-	}
-	projectAgentAllowedTools = []string{
-		"read", "write", "edit", "apply_patch", "web_search", "web_fetch",
-		"memory_search", "memory_get", "image", "message",
-	}
-	projectAgentDeniedTools = []string{
-		"exec", "process", "bash", "browser", "canvas", "cron", "gateway",
-		"sessions_spawn", "sessions_send", "sessions_list", "sessions_history",
-		"session_status", "agents_list", "subagents", "nodes", "tts",
-	}
-	userWorkflowTools = []string{
-		"read", "write", "edit", "apply_patch", "web_search", "web_fetch",
-		"memory_search", "memory_get", "image", "message",
-	}
 )
 
 type ConfigCache struct {
@@ -729,7 +711,7 @@ var mattermostIDRe = regexp.MustCompile(`^[a-z0-9]{26}$`)
 func workspaceDefaultAgentTools() map[string]any {
 	return map[string]any{
 		"profile":       "coding",
-		"alsoAllow":     append([]string(nil), userWorkflowTools...),
+		"alsoAllow":     sysconfig.UserWorkflowTools(),
 		"deny":          sysconfig.UserCodeDeniedTools(),
 		"fs":            map[string]any{"workspaceOnly": true},
 		"toolsBySender": map[string]any{},
@@ -814,11 +796,11 @@ func BuildProjectAgentEntries(
 		if hostCode != "builder-full" {
 			tools := workspaceDefaultAgentTools()
 			tools["profile"] = "minimal"
-			tools["alsoAllow"] = append([]string(nil), projectAgentAllowedTools...)
-			tools["deny"] = append([]string(nil), projectAgentDeniedTools...)
+			tools["alsoAllow"] = sysconfig.ProjectAgentAllowedTools()
+			tools["deny"] = sysconfig.ProjectAgentDeniedTools()
 			tools["exec"] = map[string]any{"mode": "deny", "host": "node"}
 			tools["fs"] = map[string]any{"workspaceOnly": true}
-			tools["toolsBySender"] = map[string]any{"*": map[string]any{"deny": append([]string(nil), productivityToolNames...)}}
+			tools["toolsBySender"] = map[string]any{"*": map[string]any{"deny": sysconfig.ProductivityToolNames()}}
 			entry["tools"] = tools
 		}
 		out = append(out, entry)
