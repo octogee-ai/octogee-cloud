@@ -356,7 +356,7 @@ func DefaultGitRunner(ctx context.Context, cwd string, args []string, stdin stri
 	cmd := exec.CommandContext(runCtx, "git", WorkspaceGitHardeningPins()...)
 	cmd.Args = append(cmd.Args, args...)
 	cmd.Dir = cwd
-	env, accessErr := workspaceRemoteEnv(runCtx, cwd, args[0], WorkspaceGitEnv(envSliceFromOS(), cwd))
+	env, accessErr := workspaceCommandEnv(runCtx, cwd, args[0], WorkspaceGitEnv(envSliceFromOS(), cwd))
 	if accessErr != nil {
 		return "", &GitError{Code: ErrInternal, Cwd: cwd, Message: accessErr.Error()}
 	}
