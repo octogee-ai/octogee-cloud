@@ -70,6 +70,18 @@ func firstNonEmptyEnv(keys ...string) string {
 	return ""
 }
 
+// The API chart leaves GITEA_URL empty to follow the pod namespace.
+// Resolve the same origin as the gateway workspace and system-config clients.
+func deploymentGiteaURL(namespace string) string {
+	if explicit := firstNonEmptyEnv("GITEA_URL"); explicit != "" {
+		return strings.TrimRight(explicit, "/")
+	}
+	if !callbackNamespace.MatchString(namespace) {
+		return ""
+	}
+	return "http://octogee-gitea-http." + namespace + ".svc.cluster.local:3000"
+}
+
 func ignoreCompatArgs(args []string) []string {
 	if len(args) > 1 && strings.HasSuffix(args[1], "main.js") {
 		out := make([]string, 0, len(args)-1)
@@ -177,7 +189,7 @@ func main() {
 	}
 	ledger := usageledger.NewPostgresUsageLedger(pool)
 
-	giteaURL := firstNonEmptyEnv("GITEA_URL")
+	giteaURL := deploymentGiteaURL(namespace)
 	giteaToken := firstNonEmptyEnv("GITEA_ADMIN_TOKEN", "GITEA_TOKEN")
 	var gitHost *hosts.GiteaGitHost
 	if giteaURL != "" {

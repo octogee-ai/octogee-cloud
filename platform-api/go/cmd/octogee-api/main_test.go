@@ -99,3 +99,19 @@ func TestExtraCACertsLoadingAndWSRouting(t *testing.T) {
 		}
 	}
 }
+
+func TestDeploymentGiteaURL(t *testing.T) {
+	t.Setenv("GITEA_URL", "")
+	for _, namespace := range []string{"octogee", "octogee-test"} {
+		if got := deploymentGiteaURL(namespace); got != "http://octogee-gitea-http."+namespace+".svc.cluster.local:3000" {
+			t.Fatalf("workspace broker origin %q", got)
+		}
+	}
+	if deploymentGiteaURL("invalid/namespace") != "" {
+		t.Fatal("invalid pod namespace")
+	}
+	t.Setenv("GITEA_URL", "https://git.example.test/")
+	if deploymentGiteaURL("octogee") != "https://git.example.test" {
+		t.Fatal("explicit Gitea origin ignored")
+	}
+}

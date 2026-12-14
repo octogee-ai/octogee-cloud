@@ -2,6 +2,7 @@ package internalroutes
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -73,6 +75,13 @@ func TestSupervisorGitContract(t *testing.T) {
 		req := httptest.NewRequest(method, "/"+tc.route, strings.NewReader(`{"slug":"alice"}`)).WithContext(ctx)
 		out := httptest.NewRecorder()
 		h.ServeHTTP(out, req)
+		if tc.route == "http-token" && tc.status == 200 {
+			var reply hosts.GiteaHTTPToken
+			if out.Code != 200 || out.Header().Get("Cache-Control") != "no-store" || json.Unmarshal(out.Body.Bytes(), &reply) != nil || reply.RemoteBaseURL != service.URL || reply.ExpiresAt <= time.Now().Add(5*time.Second).UnixMilli() || reply.Username != "gw-alice" || reply.Token != "fixture" || !strings.HasPrefix(reply.AuthorizationHeader, "Basic ") || len(reply.Scopes) != 1 || reply.Scopes[0] != tc.want {
+				t.Errorf("%s: workspace Git token contract changed (status %d)", tc.gw, out.Code)
+			}
+			continue
+		}
 		if out.Code != tc.status || !strings.Contains(out.Body.String(), tc.want) {
 			t.Errorf("%s/%s: %d %s", tc.gw, tc.route, out.Code, out.Body.String())
 		}
