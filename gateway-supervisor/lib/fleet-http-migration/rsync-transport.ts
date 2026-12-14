@@ -248,7 +248,7 @@ export async function startRsyncTransport(input: {
   publicPort: number;
   sourcePodIp?: string;
   log: (msg: string, fields?: LogContext) => void;
-}): Promise<{ child: ReturnType<typeof spawn>; transport: MigrationTlsEndpoint }> {
+}): Promise<{ child: ReturnType<typeof spawn>; transport: MigrationTlsEndpoint; publicPort: number }> {
   const { deps } = input;
   const daemonPort = await (deps.reserveLoopbackPort ?? reserveLoopbackPort)();
   const child = spawn(
@@ -265,7 +265,7 @@ export async function startRsyncTransport(input: {
       sourceIp: input.sourcePodIp,
       log: input.log,
     });
-    return { child, transport };
+    return { child, transport, publicPort: transport.publicPort ?? input.publicPort };
   } catch (error) {
     await stopRsyncDaemon(child).catch(() => undefined);
     await fs.rm(input.tmpDir, { recursive: true, force: true }).catch(() => undefined);

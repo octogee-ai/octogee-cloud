@@ -84,11 +84,11 @@ async function run() {
     return;
   }
   const { configPath } = await writeRsyncDaemonConfig({ dir: tmpDir, stageDir: root, transferUser: "fixture", transferKey: "fixture" });
-  const { child, transport } = await startRsyncTransport({
+  const { child, transport, publicPort } = await startRsyncTransport({
     deps: {} as Parameters<typeof startRsyncTransport>[0]["deps"], publicPort: 0, tmpDir, configPath, sourcePodIp: host, log: () => {},
   });
   try {
-    console.log(JSON.stringify({ port: transport.publicPort, cert: transport.certificatePem }));
+    console.log(JSON.stringify({ port: publicPort, cert: transport.certificatePem }));
     process.stdin.resume();
     await once(process.stdin, "end");
   } finally {
