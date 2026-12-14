@@ -679,8 +679,6 @@ func projectCheckoutIdentity(root string, create bool) (string, error) {
 }
 
 func ReadProjectRestoreState(root, slug, project string) (string, error) {
-	// The isolated supervisor writes the checkout ID and restore receipt
-	// during PrepareAssets. A missing ID is pending, a malformed one is an error.
 	identity, err := projectCheckoutIdentity(root, false)
 	if err != nil && !os.IsNotExist(err) {
 		return "", err
