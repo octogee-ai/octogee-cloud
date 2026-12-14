@@ -51,6 +51,15 @@ func TestImportApprovalMatchesTypeScript(t *testing.T) {
 	if err != nil || hash != preview["approvalHash"] {
 		t.Fatalf("approval hash: got %s want %v err %v", hash, preview["approvalHash"], err)
 	}
+	alternative := strings.NewReplacer("<", "\\u003c", "&", "\\u0026", "768", "768.00").Replace(string(golden.Request))
+	alternateBody, err := readImportGithubBody(httptest.NewRequest("POST", "/", strings.NewReader(alternative)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan["artifacts"] = alternateBody["artifacts"]
+	if alternate, err := importApprovalHash(plan, workspace, workspace); err != nil || alternate != hash {
+		t.Fatalf("wire encoding affected digest: %v %v", alternate, err)
+	}
 	changed := planImportConfig(original, importMap{"outcome": "failed"}, policy)
 	if changed["effectiveOutcome"] != "safe_baseline" || len(importObj(changed["runtimePatch"])) > 0 {
 		t.Fatal("Doctor failure applied runtime preferences")

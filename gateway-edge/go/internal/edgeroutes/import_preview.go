@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/workspace"
 )
 
 type preparedImportSource struct {
@@ -47,21 +49,22 @@ func (rt *defaultAgentImportRuntime) githubSource(ctx context.Context, owner, re
 	cleanup := func() { _ = os.RemoveAll(tmpRoot) }
 	repoDir := filepath.Join(tmpRoot, "source")
 	credHelper := `credential.https://github.com.helper=!f() { test "$1" = get || exit 0; printf '%s\n' username=x-access-token password="$OCTOGEE_GITHUB_TOKEN"; }; f`
-	cmd := exec.CommandContext(ctx, "git", gitHardeningPins...)
+	cloneCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cloneCtx, "/usr/bin/git", workspace.WorkspaceGitHardeningPins()...)
 	cmd.Args = append(cmd.Args, "-c", credHelper, "clone", "--quiet", "--single-branch", "--no-checkout", "--no-tags", "--branch="+branch, "--", fmt.Sprintf("https://github.com/%s/%s.git", owner, repo), repoDir)
 	cmd.Dir = tmpRoot
-	cmd.Env = append([]string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=" + tmpRoot, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0"}, "OCTOGEE_GITHUB_TOKEN="+tok)
-
+	cmd.Env = workspace.WorkspaceGitEnv(map[string]string{"HOME": tmpRoot, "OCTOGEE_GITHUB_TOKEN": tok}, tmpRoot)
 	if err := cmd.Run(); err != nil {
 		cleanup()
 		return nil, importError("github_clone_failed", "GitHub repository could not be cloned")
 	}
-	head, err := runGitSimple(ctx, repoDir, "rev-parse", "HEAD")
-	if err != nil || !gitSHARe.MatchString(strings.TrimSpace(head)) {
+	head, err := (importGit{dir: repoDir}).head(ctx)
+	if err != nil {
 		cleanup()
 		return nil, importError("git_source_invalid", "GitHub source has no commit")
 	}
-	head, err = sanitizeImportHistory(ctx, repoDir, strings.TrimSpace(head))
+	head, err = sanitizeImportHistory(ctx, repoDir, head)
 	if err != nil {
 		cleanup()
 		return nil, err
