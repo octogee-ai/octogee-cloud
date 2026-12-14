@@ -30,11 +30,15 @@ func metadataFile(name string, limit int64) (string, bool) {
 	return string(raw), err == nil
 }
 
-func customerCheckout(dir string) (managedRepo, bool) {
-	root := os.Getenv("CUSTOMERS_DIR")
-	if root == "" {
-		root = "/home/node/.openclaw/customers"
+func customersRoot() string {
+	if root := os.Getenv("CUSTOMERS_DIR"); root != "" {
+		return root
 	}
+	return "/home/node/.openclaw/customers"
+}
+
+func customerCheckout(dir string) (managedRepo, bool) {
+	root := customersRoot()
 	rel, err := filepath.Rel(root, dir)
 	if err != nil {
 		return managedRepo{}, false
