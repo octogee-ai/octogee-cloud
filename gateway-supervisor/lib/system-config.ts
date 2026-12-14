@@ -785,6 +785,19 @@ function retainedSeedFilesMatch(
   }
 }
 
+function verifiedPrelaunchSeed(
+  slug: string, repoDir: string, templatePath: string, seed: string, env: NodeJS.ProcessEnv,
+): boolean {
+  const root = path.dirname(repoDir);
+  const execGit = systemConfigGitRunner(slug);
+  if (!isIsolatedGatewayClassValue(env.GATEWAY_CLASS) || userClaimSlug(env) !== slug ||
+      !isSystemConfigRuntimeProjection(root, slug) || readProjectedConfigState(root, slug) ||
+      execGit(repoDir, ["diff", "--cached", "--quiet", seed, "--"], "") === null ||
+      execGit(repoDir, ["diff", "--quiet", "--", SYSTEM_CONFIG_GITIGNORE_FILENAME], "") === null) return false;
+  return retainedSeedFilesMatch(repoDir, templatePath, env,
+    file => readSystemConfigCommitBlob(repoDir, seed, file)?.toString("utf8"));
+}
+
 function retryRetainedInitialSeedPush(
   slug: string,
   repoDir: string,
@@ -800,12 +813,7 @@ function retryRetainedInitialSeedPush(
   if (status === null) return false;
   let push = ["push", "-u", "origin", "main"];
   if (status !== "") {
-    const root = path.dirname(repoDir);
-    if (!isIsolatedGatewayClassValue(env.GATEWAY_CLASS) || userClaimSlug(env) !== slug ||
-        !isSystemConfigRuntimeProjection(root, slug) || readProjectedConfigState(root, slug) ||
-        execGit(repoDir, ["diff", "--cached", "--quiet", seed, "--"], "") === null ||
-        execGit(repoDir, ["diff", "--quiet", "--", SYSTEM_CONFIG_GITIGNORE_FILENAME], "") === null ||
-        !retainedSeedFilesMatch(repoDir, templatePath, env, file => readSystemConfigCommitBlob(repoDir, seed, file)?.toString("utf8"))) return false;
+    if (!verifiedPrelaunchSeed(slug, repoDir, templatePath, seed, env)) return false;
     push = ["push", `--force-with-lease=${MAIN_REF}:`, "origin", `${seed}:${MAIN_REF}`];
   } else if (!retainedSeedFilesMatch(repoDir, templatePath, env)) return false;
   if (hasReadOnlyGiteaHttpToken(slug)) {
