@@ -312,6 +312,16 @@ func runVoiceConnection(
 		}
 	}
 
+	bindGrant := func(ctx context.Context, sessionID string) (*VoiceGrantBinding, error) {
+		bound, err := broker.BindGrant(ctx, redeemed.VoiceGrant, sessionID)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkGrantBinding(bound, redeemed, sessionID, time.Now()); err != nil {
+			return nil, err
+		}
+		return bound, nil
+	}
 	reauthorize := func(ctx context.Context) (*VoiceConversation, error) {
 		mu.Lock()
 		conv := conversation
@@ -328,7 +338,7 @@ func runVoiceConnection(
 		}
 		var current *VoiceConversation
 		if sid != "" {
-			bound, err := broker.BindGrant(ctx, redeemed.VoiceGrant, sid)
+			bound, err := bindGrant(ctx, sid)
 			if err != nil {
 				return nil, err
 			}
@@ -449,7 +459,7 @@ func runVoiceConnection(
 			return err
 		}
 		legacy := createLegacySession(sessionID)
-		if _, err := broker.BindGrant(context.Background(), redeemed.VoiceGrant, sessionID); err != nil {
+		if _, err := bindGrant(context.Background(), sessionID); err != nil {
 			legacy.Close()
 			return err
 		}
@@ -532,7 +542,7 @@ func runVoiceConnection(
 					return err
 				},
 				BindSession: func(ctx context.Context, sessionID string) (*VoiceGrantBinding, error) {
-					return broker.BindGrant(ctx, redeemed.VoiceGrant, sessionID)
+					return bindGrant(ctx, sessionID)
 				},
 				OnClose:    func() { teardown("native-session-closed") },
 				OpenSocket: cfg.OpenNativeSocket,
@@ -546,7 +556,7 @@ func runVoiceConnection(
 
 		sid := newVoiceUUID()
 		legacy := createLegacySession(sid)
-		bound, err := broker.BindGrant(context.Background(), redeemed.VoiceGrant, sid)
+		bound, err := bindGrant(context.Background(), sid)
 		if err != nil {
 			legacy.Close()
 			send(map[string]any{"type": "error", "code": "internal", "message": "This voice conversation is not available. Reconnect from your current conversation.", "recoverable": false})
@@ -691,4 +701,16 @@ func sendVoiceJSON(client *ws.Conn, ev map[string]any) {
 
 func IsAllowedVoiceOrigin(origin string, hasOrigin bool, getenv func(string) string) bool {
 	return auth.IsAllowedWSOrigin(origin, hasOrigin, getenv) || strings.HasPrefix(origin, "http://127.0.0.1")
+}
+
+func checkGrantBinding(binding *VoiceGrantBinding, ticket *RedeemedVoiceTicket, sessionID string, now time.Time) error {
+	if binding.UID != ticket.UID || binding.GatewayID != ticket.GatewayID || binding.AgentID != ticket.ExpectedAgentID ||
+		binding.ChannelID != ticket.ChannelID || binding.ThreadRootPostID != ticket.ThreadRootPostID ||
+		binding.WorkspaceSlug != ticket.WorkspaceSlug || binding.SessionKey != ticket.SessionKey {
+		return errors.New("Voice conversation does not match its grant")
+	}
+	if binding.SessionID != sessionID || binding.ExpiresAt <= now.UnixMilli() || binding.ExpiresAt > ticket.VoiceGrantExpiresAt {
+		return errors.New("Voice grant binding is invalid")
+	}
+	return nil
 }

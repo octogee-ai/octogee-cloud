@@ -21,8 +21,9 @@ const (
 
 type fallbackBroker struct {
 	mockVoiceBroker
-	mu    sync.Mutex
-	bound []string
+	mu     sync.Mutex
+	bound  []string
+	rebind func(b *VoiceGrantBinding)
 }
 
 func (b *fallbackBroker) conversation() VoiceConversation {
@@ -41,8 +42,13 @@ func (b *fallbackBroker) ResolveConversation(context.Context, string, string, st
 func (b *fallbackBroker) BindGrant(_ context.Context, _ string, sessionID string) (*VoiceGrantBinding, error) {
 	b.mu.Lock()
 	b.bound = append(b.bound, sessionID)
+	rebind := b.rebind
 	b.mu.Unlock()
-	return &VoiceGrantBinding{VoiceConversation: b.conversation(), SessionID: sessionID, ExpiresAt: time.Now().Add(time.Minute).UnixMilli()}, nil
+	binding := &VoiceGrantBinding{VoiceConversation: b.conversation(), SessionID: sessionID, ExpiresAt: time.Now().Add(30 * time.Second).UnixMilli()}
+	if rebind != nil {
+		rebind(binding)
+	}
+	return binding, nil
 }
 
 type countingRelay struct {
@@ -122,7 +128,12 @@ func isFatalError(ev map[string]any) bool {
 
 func startFallbackRun(t *testing.T, relayConfigured bool, script nativeScript, start string) *fallbackRun {
 	t.Helper()
-	run := &fallbackRun{broker: &fallbackBroker{mockVoiceBroker: mockVoiceBroker{ended: make(chan struct{}, 4)}}, relay: &countingRelay{}, native: make(chan *ws.Conn, 1)}
+	return startFallbackRunWith(t, &fallbackBroker{mockVoiceBroker: mockVoiceBroker{ended: make(chan struct{}, 4)}}, relayConfigured, script, start)
+}
+
+func startFallbackRunWith(t *testing.T, broker *fallbackBroker, relayConfigured bool, script nativeScript, start string) *fallbackRun {
+	t.Helper()
+	run := &fallbackRun{broker: broker, relay: &countingRelay{}, native: make(chan *ws.Conn, 1)}
 
 	nativeLn := ws.NewPipeListener()
 	t.Cleanup(func() { _ = nativeLn.Close() })
@@ -363,5 +374,31 @@ func TestNativeVoiceExplicitHangupClosesClientAndEndsGrant(t *testing.T) {
 	case <-run.broker.ended:
 	case <-timeout:
 		t.Fatal("voice grant was not revoked after native hangup")
+	}
+}
+
+func TestNativeVoiceFallbackRefusesABindingOutsideItsTicket(t *testing.T) {
+	for name, rebind := range map[string]func(b *VoiceGrantBinding){
+		"another user":         func(b *VoiceGrantBinding) { b.UID = "uid-2" },
+		"another gateway":      func(b *VoiceGrantBinding) { b.GatewayID = "gw-bob" },
+		"another agent":        func(b *VoiceGrantBinding) { b.AgentID = "octogee-bob-coach" },
+		"another channel":      func(b *VoiceGrantBinding) { b.ChannelID = strings.Repeat("q", 26) },
+		"another thread":       func(b *VoiceGrantBinding) { b.ThreadRootPostID = strings.Repeat("q", 26) },
+		"another workspace":    func(b *VoiceGrantBinding) { b.WorkspaceSlug = "bob" },
+		"another session key":  func(b *VoiceGrantBinding) { b.SessionKey = "sk-2" },
+		"another session":      func(b *VoiceGrantBinding) { b.SessionID = "relay-2" },
+		"expired":              func(b *VoiceGrantBinding) { b.ExpiresAt = time.Now().Add(-time.Second).UnixMilli() },
+		"outlasting its grant": func(b *VoiceGrantBinding) { b.ExpiresAt = time.Now().Add(time.Hour).UnixMilli() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			broker := &fallbackBroker{mockVoiceBroker: mockVoiceBroker{ended: make(chan struct{}, 4)}, rebind: rebind}
+			run := startFallbackRunWith(t, broker, true, func(conn *ws.Conn, reqID, method string) {
+				if method == "talk.session.create" {
+					_ = conn.WriteText(`{"type":"res","id":"` + reqID + `","ok":false,"error":{"code":"UNAVAILABLE","message":"provider unavailable"}}`)
+				}
+			}, sessionStart(""))
+			run.waitFor(t, isFatalError)
+			run.none(t, isReadyWithEngine("platform-stt"))
+		})
 	}
 }
