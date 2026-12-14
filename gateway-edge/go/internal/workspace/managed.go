@@ -132,6 +132,17 @@ func workspaceCommandEnv(ctx context.Context, dir, command string, env []string)
 	return append(env, config...), nil
 }
 
+func GuardCustomerCheckout(ctx context.Context, dir string, env []string) error {
+	if _, managed := customerCheckout(dir); !managed {
+		return nil
+	}
+	_, err := workspaceCommandEnv(ctx, dir, "", env)
+	if err != nil && ctx.Err() == nil {
+		gitRepairLogger.Warn("workspace-git: refused a workspace checkout", logging.Fields{"workTree": dir, "error": err.Error()})
+	}
+	return err
+}
+
 var gitRepairLogger = logging.NewServiceLogger("gateway-edge")
 
 func logUntrackedNestedRepositories(dir string, paths []string) {

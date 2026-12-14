@@ -42,7 +42,6 @@ var (
 	reservedUsernames      = map[string]bool{"town-square": true, "off-topic": true, "general": true, "coach": true, "admin": true, "proj": true, "community": true}
 	reservedTeamPrefixes   = []string{"admin", "api", "channel", "claim", "error", "files", "help", "landing", "login", "mfa", "oauth", "plug", "plugins", "post", "signup", "boards", "playbooks"}
 	githubProjectMetaPaths = []string{".files/manifest.json", ".octogee/avatar.svg"}
-	projectAgentWorkParts  = []string{".octogee", "project-agent"}
 )
 
 type GitErrorCode string
@@ -443,7 +442,7 @@ func WorkspaceExcludedPaths(dir string) []string {
 	if filepath.Base(filepath.Dir(dir)) == "projects" {
 		return []string{OpenClawScratchPath}
 	}
-	return []string{OpenClawScratchPath, "projects", strings.Join(projectAgentWorkParts, "/")}
+	return []string{OpenClawScratchPath, "projects", strings.Join(ProjectAgentWorkspaceParts, "/")}
 }
 
 func excludedPathspecs(dir string) []string {

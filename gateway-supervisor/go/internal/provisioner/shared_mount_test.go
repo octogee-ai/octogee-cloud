@@ -22,10 +22,11 @@ import (
 // creates a store and the namespace-specific address required to connect.
 type mountRPC struct {
 	deliveryRPC
-	profiles   func([]string) error
-	created    bool
-	automation bool
-	endpoint   string
+	profiles    func([]string) error
+	created     bool
+	automation  bool
+	endpoint    string
+	coachGroups any
 }
 
 func (r *mountRPC) BrokerProfilesMaterialize(_ context.Context, ids []string) error {
@@ -44,6 +45,7 @@ func (r *mountRPC) AgentsCreate(_ context.Context, in map[string]any) (string, e
 func (r *mountRPC) ConfigPatch(_ context.Context, patch any, base string, paths []string) (ConfigPatchResult, error) {
 	accounts := asMap(asMap(asMap(asMap(patch)["channels"])["mattermost"])["accounts"])
 	r.endpoint, _ = asMap(accounts["alice-coach"])["baseUrl"].(string)
+	r.coachGroups = asMap(accounts["alice-coach"])["groups"]
 	r.ready = r.endpoint == "${MM_URL}"
 	r.cfg = patch
 	b, err := json.Marshal(patch)
@@ -220,5 +222,8 @@ func checkSharedMount(t *testing.T, git, scenario, wantFailure string, wantCreat
 	}
 	if !rpc.ready || !rpc.created || !rpc.automation || !slices.Equal(phases, []string{"provisioning", "anchored", "profiles", "complete", "mounted", "first"}) || !slices.Equal(l.GetMountObservedSlugs(), []string{"alice"}) {
 		t.Fatalf("mount failed: endpoint=%q created=%t automation=%t phases=%v", rpc.endpoint, rpc.created, rpc.automation, phases)
+	}
+	if groups, _ := json.Marshal(rpc.coachGroups); string(groups) != `{"*":{},"bbbbbbbbbbbbbbbbbbbbbbbbbb":{"requireMention":false}}` {
+		t.Fatalf("mount wrote coach groups %s, want the mention default for the one coach channel", groups)
 	}
 }

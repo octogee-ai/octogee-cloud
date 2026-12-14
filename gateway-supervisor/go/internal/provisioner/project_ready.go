@@ -60,7 +60,7 @@ func captureProjectBaselines(ctx context.Context, rpc GatewayRPCClient, snap *Br
 	var pending []projectActivation
 	for _, p := range snap.ProjectAgents {
 		provisioning := p.Status != nil && *p.Status == "provisioning"
-		if !p.Enabled || !provisioning && !p.DeliveryPending || p.Token == nil || *p.Token == "" || p.ActivationID == nil || *p.ActivationID == "" {
+		if !p.Active() || !provisioning && !p.DeliveryPending || p.ActivationID == nil || *p.ActivationID == "" {
 			continue
 		}
 		account := snap.Slug + "-proj-" + p.ProjectID
