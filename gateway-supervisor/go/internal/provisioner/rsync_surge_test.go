@@ -76,6 +76,8 @@ func runConfiguredSurge(t *testing.T, mismatch, sourceless bool) {
 	var changed atomic.Bool
 	var staleGeneration, noLease, extraOwner, fenced, drift atomic.Bool
 	host := fleetbroker.GatewayStateAnchor{StoreID: "11833c6c-dcae-4809-9f22-9ee01d658378", Schema: "alice_state"}
+	aux := fleetbroker.AuxiliaryAnchor{Family: "workboard", StoreID: "11833c6c-dcae-4809-9f22-9ee01d658379", Schema: "alice_board"}
+	var reports atomic.Int32
 	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/internal/fleet/builder-identity":
@@ -110,6 +112,27 @@ func runConfiguredSurge(t *testing.T, mismatch, sourceless bool) {
 				state = "quiescing"
 			}
 			fmt.Fprintf(w, `{"assignments":[{"uid":"u1","epoch":%d,"state":%q}]}`, epoch, state)
+		case "/internal/fleet/assigned-users":
+			archived := `["harbor"]`
+			if unarchived.Load() {
+				archived = "[]"
+			}
+			fmt.Fprintf(w, `{"users":[{"uid":"u1","slug":"alice","gatewayId":"gw","status":"complete","persona":null,"planInputs":{},"contextTemplateKey":"fixture","archivedProjectIds":%s,"runtimeMutationFenced":%t}]}`, archived, fenced.Load())
+		case "/internal/fleet/agent-anchors/report":
+			var data fleetbroker.ReportAgentAnchorsInput
+			if json.NewDecoder(r.Body).Decode(&data) != nil || data.Slug != "alice" || data.UID != "u1" ||
+				data.AssignmentEpoch == nil || *data.AssignmentEpoch != 0 || data.AssignmentState != "serving" ||
+				data.State == nil || *data.State != host || !slices.Equal(data.Auxiliary, []fleetbroker.AuxiliaryAnchor{aux}) ||
+				!slices.Equal(data.Anchors, plan.Anchors[:1]) || !slices.Equal(data.ConfiguredAgentIDs, []string{plan.Anchors[0].AgentID}) {
+				t.Error("unexpected isolated anchor report")
+				w.WriteHeader(409)
+				return
+			}
+			if reports.Add(1) == 1 {
+				w.WriteHeader(503)
+				return
+			}
+			w.WriteHeader(204)
 		case "/internal/fleet/agent-anchors/read":
 			if drift.Load() {
 				changed.Store(true)
@@ -119,7 +142,14 @@ func runConfiguredSurge(t *testing.T, mismatch, sourceless bool) {
 				w.WriteHeader(409)
 				return
 			}
-			_ = json.NewEncoder(w).Encode(fleetbroker.AgentAnchorsResponse{Anchors: plan.Anchors, State: &host})
+			response := fleetbroker.AgentAnchorsResponse{Anchors: plan.Anchors}
+			if !sourceless || reports.Load() >= 2 {
+				response.State = &host
+				if sourceless {
+					response.Auxiliary = []fleetbroker.AuxiliaryAnchor{aux}
+				}
+			}
+			_ = json.NewEncoder(w).Encode(response)
 		default:
 			http.NotFound(w, r)
 		}
@@ -129,7 +159,7 @@ func runConfiguredSurge(t *testing.T, mismatch, sourceless bool) {
 	call := signedTransferCall(t, key)
 	fixture := filepath.Join(t.TempDir(), "fixture")
 	write(fixture, "fixture")
-	gateway := func(root, pod string) (*MigrationHTTPState, *atomic.Bool) {
+	gateway := func(t *testing.T, root, pod string) (*MigrationHTTPState, *atomic.Bool) {
 		when := int64(1700000000000)
 		claim := identity.UserClaimRecord{SchemaVersion: 1, GatewayID: "gw", OwnerUID: "u1", BuilderSlug: "alice", ClaimedAt: when, OverlayAppliedAt: &when}
 		if sourceless {
@@ -150,14 +180,50 @@ func runConfiguredSurge(t *testing.T, mismatch, sourceless bool) {
 		check(json.Unmarshal([]byte(raw), &config))
 		file := runtimerestore.LocalStateStorePath(root)
 		check(os.MkdirAll(filepath.Dir(file), 0700))
-		check(plan.Ops.WriteAnchorTempFile(ctx, file, runtimerestore.PostgresAnchor{StoreID: host.StoreID, Schema: host.Schema}))
+		if _, err := os.Stat(file); os.IsNotExist(err) {
+			check(plan.Ops.WriteAnchorTempFile(ctx, file, runtimerestore.PostgresAnchor{StoreID: host.StoreID, Schema: host.Schema}))
+		}
 		rpc := &deliveryRPC{cfg: config, root: root}
 		m := &MigrationHTTPState{GatewayID: cfg.GatewayID, OpenClawDir: root, Runtime: NewRuntimeTracker(), LookupEnv: lookup, PublicKey: pub, RPC: rpc, Log: func(string) {}, finalCandidate: &finalTransferCandidate{schemaVersion: func() (int, error) { return 16, nil }, ops: deliveryOps{plan.Ops}}}
 		m.Lifecycle = NewLifecycleService(cfg.GatewayID, "isolated", root, true, cfg.BuilderSlug, NewProvisionerBroker("gw", "rev", lookup, broker.Client()), rpc, m.Runtime, lookup, m.Log)
+		m.Lifecycle.mountAnchorOps = m.finalCandidate.ops
 		return m, transferSupervisor(t, m, pod == "src")
 	}
 	if sourceless {
-		to, target := gateway(src, "dst")
+		// Fleet transfers agent anchors only. The serving owner must record
+		// the gateway and auxiliary stores before parking on the retained PVC.
+		workspace := filepath.Join(src, "customers/alice")
+		t.Run("serving owner", func(t *testing.T) {
+			prior, _ := gateway(t, src, "src")
+			write(filepath.Join(workspace, "IDENTITY.md"), "retained")
+			meta := prior.Lifecycle.metadataPath("alice", "")
+			check(os.MkdirAll(filepath.Dir(meta), 0700))
+			git(workspace, "init", "-q", "--separate-git-dir", meta)
+			git(workspace, "remote", "add", "origin", "https://fixture.invalid/alice/workspace.git")
+			write(meta+".octogee-trusted-v3", "octogee-customer-git-v3\ngitea:workspace\n")
+
+			board, err := runtimerestore.AuxiliaryStorePath(src, aux.Family)
+			check(err)
+			check(os.MkdirAll(filepath.Dir(board), 0700))
+			check(plan.Ops.WriteAnchorTempFile(ctx, board, runtimerestore.PostgresAnchor{StoreID: aux.StoreID, Schema: aux.Schema}))
+			check(WriteMountedMarker(prior.Lifecycle.CustomersDir, "alice"))
+			for _, block := range []*atomic.Bool{&paused, &fenced, &extraOwner, &staleGeneration, &unarchived} {
+				block.Store(true)
+				check(prior.Lifecycle.ReconcileOnce(ctx))
+				block.Store(false)
+			}
+			if reports.Load() != 0 {
+				t.Fatal("reported before active ownership")
+			}
+			for range 3 {
+				check(prior.Lifecycle.ReconcileOnce(ctx))
+			}
+			if reports.Load() != 2 {
+				t.Errorf("expected first report, retry and deduplication, got %d reports", reports.Load())
+			}
+		})
+		to, target := gateway(t, src, "dst")
+		check(to.clearInheritedMount(ctx))
 		const bodyState = `{"requestId":"state","gatewayId":"gw"}`
 		r := httptest.NewRequest("POST", "/fleet-state/gw", strings.NewReader(bodyState))
 		r.Header.Set(SignatureHeader, SignFleetHTTPRequest(key, FleetHTTPRequest{Method: r.Method, Path: r.URL.Path, JobID: "state", RawBody: bodyState}, time.Now().UnixMilli()))
@@ -169,13 +235,6 @@ func runConfiguredSurge(t *testing.T, mismatch, sourceless bool) {
 		if out.Code != 200 || state["podUid"] != "dst" || builder["state"] != "claimed" || builder["generation"] != float64(1) || len(builder) != 2 || process["state"] != "held" || process["migrationId"] != nil || state["status"] != "booting" {
 			t.Fatalf("wrong retained home report %s", out.Body)
 		}
-		workspace := filepath.Join(src, "customers/alice")
-		write(filepath.Join(workspace, "IDENTITY.md"), "retained")
-		meta := to.Lifecycle.metadataPath("alice", "")
-		check(os.MkdirAll(filepath.Dir(meta), 0700))
-		git(workspace, "init", "-q", "--separate-git-dir", meta)
-		git(workspace, "remote", "add", "origin", "https://fixture.invalid/alice/workspace.git")
-		write(meta+".octogee-trusted-v3", "octogee-customer-git-v3\ngitea:workspace\n")
 		const op = "surge-gw-dst"
 		release := map[string]any{"migrationId": op, "targetPodUid": "dst"}
 		call(to, "complete-surge-handoff", release, 409)
@@ -225,8 +284,8 @@ func runConfiguredSurge(t *testing.T, mismatch, sourceless bool) {
 		}
 		return
 	}
-	from, source := gateway(src, "src")
-	to, target := gateway(dst, "dst")
+	from, source := gateway(t, src, "src")
+	to, target := gateway(t, dst, "dst")
 	defer func() {
 		if to.receiving != nil {
 			to.receiving.close()
@@ -332,7 +391,7 @@ func runConfiguredSurge(t *testing.T, mismatch, sourceless bool) {
 		podID = "retry"
 		id = "surge-gw-" + podID
 		_, dst, _ = anchorTransferFixture(t)
-		to, target = gateway(dst, podID)
+		to, target = gateway(t, dst, podID)
 		git(dst, "clone", "-q", repo, sysconfig.SystemConfigDir(dst))
 		write(filepath.Join(workspace, ".git"), "gitdir: "+to.Lifecycle.metadataPath("alice", "")+"\n")
 		to.FlushLocalState = flushFunc
