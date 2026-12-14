@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
@@ -110,6 +111,16 @@ func testStrandedSource(t *testing.T, db *platformstate.Store) {
 	if len(calls) != 0 {
 		t.Fatal("dry run issued RPC")
 	}
+	clock := time.UnixMilli(800)
+	recovery := ServerDeps{Store: db, Now: func() time.Time { return clock }, StrandedSourceRPC: srv.deps.StrandedSourceRPC}
+	tick := recovery.RetryStrandedSources(loops.NewStrandedSourceTracker())
+	if err := tick(ctx); err == nil || len(calls) != 1 {
+		t.Fatal("automatic retry failed to invoke source", calls, err)
+	}
+	check(tick(ctx))
+	if len(calls) != 1 {
+		t.Fatal("automatic retry ignored backoff", calls)
+	}
 	request("POST", restore, "{}", 502, "source-resume-failed")
 	state = "partial"
 	beforeResume = func() { check(db.Gateways.PatchAssignment(ctx, from, uid, rec{"updatedAt": 4}, nil)) }
@@ -144,6 +155,19 @@ func testStrandedSource(t *testing.T, db *platformstate.Store) {
 		t.Fatal("already restored schedules sent twice")
 	}
 
+	check(db.Gateways.PutAssignment(ctx, a))
+	clock = clock.Add(time.Minute)
+	check(tick(ctx))
+	fixed, err := db.Gateways.GetAssignment(ctx, from, uid)
+	check(err)
+	if fixed == nil || fixed.State != "serving" {
+		t.Fatal("stranded source was not restored", fixed)
+	}
+	count = len(calls)
+	check(tick(ctx))
+	if len(calls) != count {
+		t.Fatal("already settled operation retried")
+	}
 	// A draining Shared source can advance the assignment epoch only after
 	// proving no copy is mounted on the target and clearing the old move.
 	move = "failed-copy"

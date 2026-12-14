@@ -165,13 +165,23 @@ func RunAuditedMutation[T any](
 		return true, out, nil
 	}
 
+	headerKey := strings.TrimSpace(input.Req.Header.Get("Idempotency-Key"))
+	actorUID := "unknown"
+	if actor, ok := ActorFromRequest(input.Req); ok && actor.UID != "" {
+		actorUID = actor.UID
+	}
+
+	return recordMutation(ctx, auditor, input, actorUID, headerKey, action)
+}
+func recordMutation[T any](ctx context.Context, auditor *MutationAuditor, input MutationInput, actorUID, headerKey string, action func(context.Context, AuditClaim) (T, MutationClassification, error)) (bool, T, error) {
+	var out T
+	var err error
 	nowFn := time.Now
 	if auditor != nil && auditor.Now != nil {
 		nowFn = auditor.Now
 	}
 	nowMs := nowFn().UnixMilli()
 
-	headerKey := strings.TrimSpace(input.Req.Header.Get("Idempotency-Key"))
 	scopedKey := newUUIDLike()
 	if headerKey != "" {
 		scope := input.IdempotencyScope
@@ -182,11 +192,6 @@ func RunAuditedMutation[T any](
 	}
 	auditID := auditDocumentID(scopedKey)
 	claimID := newUUIDLike()
-	actorUID := "unknown"
-	if actor, ok := ActorFromRequest(input.Req); ok && actor.UID != "" {
-		actorUID = actor.UID
-	}
-
 	claim := AuditClaim{
 		AuditID:                auditID,
 		ClaimID:                claimID,

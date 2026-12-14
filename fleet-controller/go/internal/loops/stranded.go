@@ -1,6 +1,9 @@
 package loops
 
 import (
+	"cmp"
+	"maps"
+	"slices"
 	"sync"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -61,6 +64,9 @@ func NewStrandedSourceTracker() *StrandedSourceTracker {
 func (t *StrandedSourceTracker) Due(op platformstate.OperationRecord, nowMs int64) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	return t.due(op, nowMs)
+}
+func (t *StrandedSourceTracker) due(op platformstate.OperationRecord, nowMs int64) bool {
 	p, exists := t.progress[op.ID]
 	if !exists {
 		return true
@@ -107,4 +113,22 @@ func (t *StrandedSourceTracker) RecordFailure(op platformstate.OperationRecord, 
 		NextAttemptAt: nextAttemptAt,
 	}
 	return failures, nextAttemptAt, failures >= StrandedSourceRestoreAttempts
+}
+
+func (t *StrandedSourceTracker) Overdue(rows []platformstate.OperationRecord, now int64) []platformstate.OperationRecord {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	listed := make(map[string]bool, len(rows))
+	due := make([]platformstate.OperationRecord, 0, len(rows))
+	for _, row := range rows {
+		listed[row.ID] = true
+		if t.due(row, now) {
+			due = append(due, row)
+		}
+	}
+	maps.DeleteFunc(t.progress, func(id string, _ strandedProgress) bool { return !listed[id] })
+	slices.SortStableFunc(due, func(a, b platformstate.OperationRecord) int {
+		return cmp.Compare(t.progress[a.ID].NextAttemptAt, t.progress[b.ID].NextAttemptAt)
+	})
+	return due
 }

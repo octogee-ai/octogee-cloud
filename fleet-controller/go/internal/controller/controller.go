@@ -478,6 +478,8 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 				return err
 			}})
 		}
+		recovery := &adminapi.ServerDeps{Store: store, Now: nowFn, StrandedSourceRPC: deployments.strandedSourceRPC}
+		_ = runner.Register(loops.BackgroundLoopSpec{Name: "stranded-source-retry", Interval: time.Minute, Tick: recovery.RetryStrandedSources(loops.NewStrandedSourceTracker())})
 		_ = runner.Register(loops.BackgroundLoopSpec{Name: "native-return-hold-reaper", Interval: time.Minute, Tick: deployments.releaseNativeHolds})
 		_ = runner.Register(loops.BackgroundLoopSpec{Name: "journal-operations", Interval: 5 * time.Second, Tick: deployments.operationTick})
 		_ = runner.Register(loops.BackgroundLoopSpec{

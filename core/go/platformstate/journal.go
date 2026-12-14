@@ -420,6 +420,14 @@ func (r *JournalRepo) ListOperationsByStatus(ctx context.Context, statuses []str
 	return decodeOperationRows(rows), nil
 }
 
+func (r *JournalRepo) ListFailedSourceResumes(ctx context.Context) ([]OperationRecord, error) {
+	rows, err := SelectRecords(ctx, r.session, "journal.operations.listFailedSourceResumes", `SELECT * FROM $schema.operations WHERE kind='migrate-user' AND status='failed' AND steps @> '[{"name":"rollback:resume-ingress"}]'::jsonb ORDER BY completed_at,id`)
+	if err != nil {
+		return nil, err
+	}
+	return decodeOperationRows(rows), nil
+}
+
 func (r *JournalRepo) ListOperationsByGateway(ctx context.Context, gatewayID string, limit int) ([]OperationRecord, error) {
 	params := &SQLParams{}
 	gwSQL := params.Add(gatewayID, "text")
