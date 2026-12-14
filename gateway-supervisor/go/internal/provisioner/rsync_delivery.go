@@ -97,6 +97,7 @@ func (m *MigrationHTTPState) readDelivery(ctx context.Context, scope transferSco
 			return nil, errRefuseStage
 		}
 		d.builder.owner = *snap.CustomerMMUserID
+		d.builder.projectSnapshot = snap
 		if source {
 			return d, nil
 		}
@@ -345,6 +346,9 @@ func (d *sharedDelivery) apply(ctx context.Context) error {
 	}
 	projection, err := d.a.Materialize(ctx, m.OpenClawDir, m.GatewayID)
 	if err != nil {
+		return err
+	}
+	if err := d.prepareProjectWorkspaces(ctx, projection); err != nil {
 		return err
 	}
 	if m.Lifecycle.SyncProfiles != nil {
