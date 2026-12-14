@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { parseAgentId } from "@octogee/shared/types/identity";
 import { GATEWAY_UNREACHABLE_AFTER_MS, type NativeScheduleCheckpoint } from "@octogee/shared/types/fleet-controller";
 import { gatewayVmPodName } from "@octogee/shared/types/glm";
@@ -13,7 +14,7 @@ export type GatewayCheckpointRefusal =
   | "report_stale" | "gateway_missing" | "user_missing" | "assignment_missing" | "gateway_not_serving"
   | "ephemeral_writer_mismatch" | "vm_writer_mismatch" | "kubernetes_writer_unobserved"
   | "kubernetes_observation_stale" | "kubernetes_writer_mismatch" | "assignment_not_owned"
-  | "assignment_not_serving" | "user_fenced" | "foreign_schedules";
+  | "assignment_not_serving" | "user_fenced" | "foreign_schedules" | "schedule_checkpoint_missing_jobs";
 
 export type GatewayCheckpointResult = "accepted" | GatewayCheckpointRefusal;
 
@@ -84,6 +85,32 @@ function schedulesBelongTo(slug: string, snapshot: NativeScheduleCheckpoint): bo
   };
   const agentIds = new Set(snapshot.agentIds);
   return snapshot.agentIds.every(owns) && snapshot.jobs.every(job => agentIds.has(job.agentId));
+}
+
+const CARRIED_DECLARATION_PREFIXES = ["octogee:transfer:", "octogee:coach-monitor:", "octogee:owner-automation:"];
+
+function carriedDeclaration(key: unknown): key is string {
+  return typeof key === "string" && CARRIED_DECLARATION_PREFIXES.some(prefix => key.startsWith(prefix));
+}
+
+function transferDeclaration(agentId: string, jobId: string): string {
+  return "octogee:transfer:" + createHash("sha256").update(JSON.stringify([agentId, jobId])).digest("hex");
+}
+
+function keepsEveryJob(stored: NativeScheduleCheckpoint, next: NativeScheduleCheckpoint): boolean {
+  return stored.jobs.every(job => {
+    const transferred = transferDeclaration(job.agentId, job.id);
+    return next.jobs.some(candidate => candidate.agentId === job.agentId && (candidate.id === job.id ||
+      candidate.declarationKey === transferred ||
+      (carriedDeclaration(job.declarationKey) && candidate.declarationKey === job.declarationKey)));
+  });
+}
+
+function dropsRecordedJobs(stored: PlatformUserRecord["scheduleCheckpoint"], input: CheckpointRequest): boolean {
+  if (!stored || stored.gatewayId !== input.gatewayId || stored.assignmentEpoch !== input.assignmentEpoch) return false;
+  if (stored.podUid === input.pod.podUid) return false;
+  const recorded = parseScheduleCheckpoint(stored.snapshot);
+  return !!recorded && !keepsEveryJob(recorded, input.snapshot);
 }
 
 interface GatewayCheckpointScope {
@@ -175,8 +202,9 @@ export async function recordGatewayScheduleCheckpoint(input: CheckpointRequest):
     if ((await activeFences(tx, user)).length) return "user_fenced";
     if (!schedulesBelongTo(assignment.slug, snapshot)) return "foreign_schedules";
     if (alreadyCaptured(user.scheduleCheckpoint, input)) return "accepted";
+    if (dropsRecordedJobs(user.scheduleCheckpoint, input)) return "schedule_checkpoint_missing_jobs";
     await tx.users.records.patch(uid, {
-      scheduleCheckpoint: { gatewayId, assignmentEpoch, observedAt, snapshot },
+      scheduleCheckpoint: { gatewayId, assignmentEpoch, observedAt, snapshot, podUid: input.pod.podUid },
     }, { revision: user.revision, gatewayId });
     return "accepted";
   });

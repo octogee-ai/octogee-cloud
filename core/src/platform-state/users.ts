@@ -188,6 +188,7 @@ export interface UserScheduleCheckpoint {
   readonly gatewayId: string;
   readonly assignmentEpoch: number;
   readonly observedAt: number;
+  readonly podUid?: string;
 }
 
 export interface PlatformUserRecord {

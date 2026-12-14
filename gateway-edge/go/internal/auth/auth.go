@@ -419,27 +419,33 @@ func WriteJSONError(w http.ResponseWriter, status int, msg string) {
 
 func RequireAuthenticatedUID(provider UserIdentityProvider, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		authz := r.Header.Get("Authorization")
-		if !strings.HasPrefix(authz, "Bearer ") {
-			WriteJSONError(w, http.StatusUnauthorized, "Unauthenticated")
-			return
+		if authenticated, ok := authenticateBearer(provider, w, r); ok {
+			next.ServeHTTP(w, authenticated)
 		}
-		if provider == nil {
-			WriteJSONError(w, http.StatusServiceUnavailable, "Authentication unavailable")
-			return
-		}
-		tok := strings.TrimPrefix(authz, "Bearer ")
-		verified, err := provider.VerifyBearer(r.Context(), tok)
-		if err != nil {
-			if errors.Is(err, ErrUserCredentialRejected) {
-				WriteJSONError(w, http.StatusUnauthorized, "Invalid token")
-				return
-			}
-			WriteJSONError(w, http.StatusServiceUnavailable, "Authentication lookup unavailable")
-			return
-		}
-		next.ServeHTTP(w, r.WithContext(WithAuthenticatedUser(r.Context(), verified.UID, verified.AuthTime)))
 	})
+}
+
+func authenticateBearer(provider UserIdentityProvider, w http.ResponseWriter, r *http.Request) (*http.Request, bool) {
+	authz := r.Header.Get("Authorization")
+	if !strings.HasPrefix(authz, "Bearer ") {
+		WriteJSONError(w, http.StatusUnauthorized, "Unauthenticated")
+		return nil, false
+	}
+	if provider == nil {
+		WriteJSONError(w, http.StatusServiceUnavailable, "Authentication unavailable")
+		return nil, false
+	}
+	tok := strings.TrimPrefix(authz, "Bearer ")
+	verified, err := provider.VerifyBearer(r.Context(), tok)
+	if err != nil {
+		if errors.Is(err, ErrUserCredentialRejected) {
+			WriteJSONError(w, http.StatusUnauthorized, "Invalid token")
+			return nil, false
+		}
+		WriteJSONError(w, http.StatusServiceUnavailable, "Authentication lookup unavailable")
+		return nil, false
+	}
+	return r.WithContext(WithAuthenticatedUser(r.Context(), verified.UID, verified.AuthTime)), true
 }
 
 type GatewayInternalAuthMode string
@@ -1252,12 +1258,18 @@ func ClientIP(r *http.Request, trustProxyHops int) string {
 	if xff == "" {
 		return remoteHost
 	}
-	parts := strings.Split(xff, ",")
-	idx := len(parts) - trustProxyHops
+	idx := strings.Count(xff, ",") + 1 - trustProxyHops
 	if idx < 0 {
 		idx = 0
 	}
-	ip := strings.TrimSpace(parts[idx])
+	part := xff
+	for ; idx > 0; idx-- {
+		part = part[strings.IndexByte(part, ',')+1:]
+	}
+	if end := strings.IndexByte(part, ','); end >= 0 {
+		part = part[:end]
+	}
+	ip := strings.TrimSpace(part)
 	if ip == "" {
 		return remoteHost
 	}
@@ -1381,11 +1393,13 @@ type rateWindow struct {
 }
 
 type RateLimiter struct {
-	mu      sync.Mutex
-	windows map[string]*rateWindow
-	limit   int
-	window  time.Duration
-	now     func() time.Time
+	mu          sync.Mutex
+	windows     map[string]*rateWindow
+	limit       int
+	window      time.Duration
+	maxKeys     int
+	nextSweepAt time.Time
+	now         func() time.Time
 }
 
 func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
@@ -1393,6 +1407,7 @@ func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
 		windows: make(map[string]*rateWindow),
 		limit:   limit,
 		window:  window,
+		maxKeys: 10_000,
 		now:     time.Now,
 	}
 }
@@ -1401,14 +1416,18 @@ func (rl *RateLimiter) Allow(key string) bool {
 	now := rl.now()
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
+	if !now.Before(rl.nextSweepAt) {
+		for k, v := range rl.windows {
+			if !now.Before(v.resetAt) {
+				delete(rl.windows, k)
+			}
+		}
+		rl.nextSweepAt = now.Add(rl.window)
+	}
 	w := rl.windows[key]
 	if w == nil || !now.Before(w.resetAt) {
-		if len(rl.windows) > 10_000 {
-			for k, v := range rl.windows {
-				if !now.Before(v.resetAt) {
-					delete(rl.windows, k)
-				}
-			}
+		if w == nil && len(rl.windows) >= rl.maxKeys {
+			return true
 		}
 		rl.windows[key] = &rateWindow{count: 1, resetAt: now.Add(rl.window)}
 		return true
@@ -1418,6 +1437,14 @@ func (rl *RateLimiter) Allow(key string) bool {
 	}
 	w.count++
 	return true
+}
+
+func (rl *RateLimiter) Exhausted(key string) bool {
+	now := rl.now()
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	w := rl.windows[key]
+	return w != nil && now.Before(w.resetAt) && w.count >= rl.limit
 }
 
 func (rl *RateLimiter) Middleware(keyFn func(*http.Request) string, next http.Handler) http.Handler {
