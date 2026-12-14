@@ -147,7 +147,7 @@ func testAutomaticSharedExecution(t *testing.T, d *deploymentReconciler, op plat
 			fresh := map[string]any{"agentId": agent, "schema": "agent_auto_new", "storeId": "11111111-0000-0000-0000-000000000002"}
 			next := epoch + 1
 			check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: agent, GatewayID: &to, AssignmentEpoch: &next, Schema: textField(fresh, "schema"), StoreID: textField(fresh, "storeId"), RecordedAt: d.now().UnixMilli()}))
-			attempt["freshRuntimeStoreReceipt"] = map[string]any{"podUid": pods[1].UID, "anchors": []any{fresh}, "state": nil, "auxiliary": []any{}, "sourceAnchors": []any{map[string]any{"kind": "agent", "gatewayId": from, "assignmentEpoch": epoch, "recordedAt": 1, "agentId": agent, "schema": "agent_auto", "storeId": "11111111-0000-0000-0000-000000000001"}}, "roster": []string{agent}, "reservedAt": d.now().UnixMilli(), "boundAt": d.now().UnixMilli()}
+			attempt["freshRuntimeStoreReceipt"] = map[string]any{"podUid": pods[1].UID, "anchors": []any{fresh}, "state": nil, "auxiliary": []any{}, "sourceAnchors": []any{map[string]any{"kind": "agent", "gatewayId": from, "assignmentEpoch": epoch, "generation": 3, "recordedAt": 1, "agentId": agent, "schema": "agent_auto", "storeId": "11111111-0000-0000-0000-000000000001"}}, "roster": []string{agent}, "reservedAt": d.now().UnixMilli(), "boundAt": d.now().UnixMilli()}
 			check(db.Journal.PatchOperation(ctx, op.ID, map[string]any{"restoreAttempt": attempt}, opFence(*current)))
 			restored = true
 		case "verify":
@@ -174,6 +174,13 @@ func testAutomaticSharedExecution(t *testing.T, d *deploymentReconciler, op plat
 			t.Fatal("unverified config accepted")
 		}
 		if phase == "holding" {
+			// Rebuild a returning Builder with a historic isolated generation on
+			// its current Shared assignment, including a retarget before binding.
+			history, e := db.AgentStores.List(ctx, uid)
+			check(e)
+			generation := 3
+			history[0].Generation = &generation
+			check(db.AgentStores.Put(ctx, uid, history[0]))
 			delete(endpoints, from)
 		}
 		if phase == "restored" {
