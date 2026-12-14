@@ -260,6 +260,20 @@ func TestResolveGatewaySurfaceTargetPreservesDashboardLaunchAssetAndWsShape(t *t
 	}
 }
 
+func TestPublicGatewayPathShape(t *testing.T) {
+	for _, path := range []string{"openclaw/", "openclaw/assets/my%20icon.svg", "workspace/files?path=docs%2Fwelcome.md", "workspace/files?path=notes%2Etxt"} {
+		target, ok := ResolveGatewaySurfaceTarget("/g/fixture/"+path, "local", nil)
+		if !ok || target.Path != "/api/g/fixture/"+path {
+			t.Errorf("public path %q changed", path)
+		}
+	}
+	for _, component := range []string{"", "%2e", "%2E", "%2f", "%2F", "%5c", "%5C", `\`} {
+		if validGatewayTail([]string{"openclaw", "assets", component, "image.png"}) {
+			t.Errorf("accepted ambiguous asset segment %q", component)
+		}
+	}
+}
+
 func TestResolveGatewaySurfaceTargetNeverSelectsPreviewOrigin(t *testing.T) {
 	got, ok := ResolveGatewaySurfaceTarget("/g/walter-green/a1b2c3d4e5f6/", "staging", nil)
 	if !ok {
