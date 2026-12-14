@@ -485,6 +485,24 @@ func (b *ProvisionerBroker) RecordScheduleCheckpoint(ctx context.Context, uid st
 	return err
 }
 
+func (b *ProvisionerBroker) RecordedSchedules(ctx context.Context, uid string, assignmentEpoch int64) (map[string]any, error) {
+	raw, _, _, err := b.doJSON(ctx, "/internal/fleet/schedule-restore", map[string]any{
+		"gatewayId":       b.GatewayID,
+		"uid":             uid,
+		"assignmentEpoch": assignmentEpoch,
+	}, true)
+	if err != nil {
+		return nil, err
+	}
+	var doc struct {
+		Snapshot map[string]any `json:"snapshot"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil || doc.Snapshot == nil {
+		return nil, errors.New("fleet broker returned no recorded schedules")
+	}
+	return doc.Snapshot, nil
+}
+
 func (b *ProvisionerBroker) RecordSystemConfigStatus(ctx context.Context, status map[string]any) error {
 	_, _, _, err := b.doJSON(ctx, "/internal/fleet/system-config-status", map[string]any{
 		"gatewayId":  b.GatewayID,

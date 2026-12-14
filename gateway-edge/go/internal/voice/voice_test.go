@@ -227,7 +227,7 @@ func (b *mockVoiceBroker) ResolveConversation(context.Context, string, string, s
 		NativeInterrupt:  false,
 	}, nil
 }
-func (b *mockVoiceBroker) BindGrant(context.Context, string, string) (*VoiceGrantBinding, error) {
+func (b *mockVoiceBroker) BindGrant(_ context.Context, _ string, sessionID string) (*VoiceGrantBinding, error) {
 	return &VoiceGrantBinding{
 		VoiceConversation: VoiceConversation{
 			UID:              "uid-1",
@@ -239,8 +239,8 @@ func (b *mockVoiceBroker) BindGrant(context.Context, string, string) (*VoiceGran
 			SessionKey:       "sk-1",
 			CallerMMUserID:   b.chID,
 		},
-		SessionID: "sess-1",
-		ExpiresAt: time.Now().Add(time.Minute).UnixMilli(),
+		SessionID: sessionID,
+		ExpiresAt: time.Now().Add(30 * time.Second).UnixMilli(),
 	}, nil
 }
 func (b *mockVoiceBroker) EndGrant(context.Context, string, string) error {

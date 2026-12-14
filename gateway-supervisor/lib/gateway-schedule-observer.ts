@@ -7,7 +7,7 @@ import { schedulerHandoffAgentIds } from "./agent-roster-deletion.js";
 
 type CheckpointInput = {
   rpc: Pick<GatewayRpcClient, "configGet" | "schedulerMigration" | "watchScheduleInventory">;
-  broker: Pick<FleetBrokerClient, "assignmentRoster" | "assignedUsers" | "recordScheduleCheckpoint">;
+  broker: Pick<FleetBrokerClient, "assignmentRoster" | "assignedUsers" | "recordScheduleCheckpoint" | "recordedSchedules">;
   log(message: string): void;
   onConfigChange?(): void;
 };
@@ -47,7 +47,9 @@ function missingRecordedJobs(error: unknown): boolean {
 
 const SETTLED_OWNER_RECHECK_MS = 10 * 60_000;
 
-type SettledOwners = { generation: number; owners: Map<string, { generation: number; at: number }>; logged: Set<string> };
+type SettledOwners = {
+  generation: number; owners: Map<string, { generation: number; at: number }>; logged: Set<string>; resolved: Set<string>;
+};
 
 export async function checkpointGatewaySchedules(
   input: CheckpointInput,
@@ -67,23 +69,91 @@ export async function checkpointGatewaySchedules(
   }
 }
 
+function restoreOperationId(uid: string): string {
+  return `restore-${createHash("sha256").update(uid).digest("hex").slice(0, 32)}`;
+}
+
+export const SCHEDULER_MISSING_OPERATION_MESSAGE = "Cron migration requires an exact nonempty agentIds scope";
+export const SCHEDULER_ABORTED_OPERATION_MESSAGE = "Cron migration already aborted";
+
+async function activateStagedRestore(input: CheckpointInput, owner: ScheduleOwner, settled: SettledOwners): Promise<boolean> {
+  try {
+    if ((await input.rpc.schedulerMigration({ operationId: restoreOperationId(owner.uid), phase: "activate" })).drained) return true;
+    throw new Error("scheduler did not activate the staged restore");
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if ([SCHEDULER_MISSING_OPERATION_MESSAGE, SCHEDULER_ABORTED_OPERATION_MESSAGE].some(text => message.includes(text))) return true;
+    if (!settled.logged.has(`restore:${owner.uid}`)) input.log(`[gateway-schedules] staged restore unresolved for ${owner.slug}: ${message}`);
+    settled.logged.add(`restore:${owner.uid}`);
+    return false;
+  }
+}
+
+async function readyToCapture(input: CheckpointInput, owner: ScheduleOwner, settled: SettledOwners | undefined): Promise<boolean> {
+  if (!settled || settled.resolved.has(owner.uid)) return true;
+  if (!await activateStagedRestore(input, owner, settled)) return false;
+  settled.resolved.add(owner.uid);
+  settled.logged.delete(`restore:${owner.uid}`);
+  return true;
+}
+
+async function restoreRecordedSchedules(input: CheckpointInput, owner: ScheduleOwner): Promise<void> {
+  const recorded = (await input.broker.recordedSchedules({ uid: owner.uid, assignmentEpoch: owner.assignmentEpoch })).snapshot;
+  const snapshot = { ...recorded, operationId: restoreOperationId(owner.uid) };
+  const { operationId, agentIds } = snapshot;
+  const staged = await input.rpc.schedulerMigration({ operationId, phase: "stage", agentIds, snapshot });
+  if (!staged.drained) throw new Error("scheduler did not stage the recorded schedules");
+  let failure: unknown = new Error("scheduler did not activate the recorded schedules");
+  try {
+    if ((await input.rpc.schedulerMigration({ operationId, phase: "activate", agentIds })).drained) return;
+  } catch (error) {
+    failure = error;
+  }
+  await input.rpc.schedulerMigration({ operationId, phase: "abort", agentIds });
+  throw failure;
+}
+
+async function recoverRecordedSchedules(input: CheckpointInput, owner: ScheduleOwner, signal?: AbortSignal): Promise<boolean> {
+  try {
+    await restoreRecordedSchedules(input, owner);
+    input.log(`[gateway-schedules] restored recorded schedules for ${owner.slug}`);
+    return await captureScheduleOwner(input, owner, signal);
+  } catch (error) {
+    input.log(`[gateway-schedules] schedule restore failed for ${owner.slug}: ${error instanceof Error ? error.message : String(error)}`);
+    return false;
+  }
+}
+
+async function settleRefusedOwner(
+  input: CheckpointInput, owner: ScheduleOwner, signal: AbortSignal | undefined, settled: SettledOwners, firstThisGeneration: boolean,
+): Promise<boolean> {
+  settled.owners.set(owner.uid, { generation: settled.generation, at: Date.now() });
+  if (firstThisGeneration && await recoverRecordedSchedules(input, owner, signal)) {
+    settled.logged.delete(owner.uid);
+    return true;
+  }
+  if (settled.logged.has(owner.uid)) return true;
+  settled.logged.add(owner.uid);
+  return false;
+}
+
+function recentlySettled(last: { generation: number; at: number } | undefined, generation: number): boolean {
+  return last?.generation === generation && Date.now() - last.at < SETTLED_OWNER_RECHECK_MS;
+}
+
 async function auditScheduleOwner(
   input: CheckpointInput, owner: ScheduleOwner, signal?: AbortSignal, settled?: SettledOwners,
 ): Promise<void> {
   const last = settled?.owners.get(owner.uid);
   const generation = settled?.generation ?? 0;
-  if (last && last.generation === generation && Date.now() - last.at < SETTLED_OWNER_RECHECK_MS) return;
+  if (recentlySettled(last, generation) || !await readyToCapture(input, owner, settled)) return;
   try {
     if (await captureScheduleOwner(input, owner, signal)) {
       settled?.owners.set(owner.uid, { generation, at: Date.now() });
       settled?.logged.delete(owner.uid);
     }
   } catch (error) {
-    if (settled && missingRecordedJobs(error)) {
-      settled.owners.set(owner.uid, { generation, at: Date.now() });
-      if (settled.logged.has(owner.uid)) return;
-      settled.logged.add(owner.uid);
-    }
+    if (settled && missingRecordedJobs(error) && await settleRefusedOwner(input, owner, signal, settled, last?.generation !== generation)) return;
     input.log(`[gateway-schedules] checkpoint failed for ${owner.slug}: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
@@ -94,7 +164,7 @@ export function startGatewayScheduleObserver(input: CheckpointInput, auditMs = 3
   const watch = subscribeInventory.bind(input.rpc);
   const control = new AbortController();
   const { signal } = control;
-  const settled: SettledOwners = { generation: 0, owners: new Map(), logged: new Set() };
+  const settled: SettledOwners = { generation: 0, owners: new Map(), logged: new Set(), resolved: new Set() };
   let pending = false;
   let running = false;
 

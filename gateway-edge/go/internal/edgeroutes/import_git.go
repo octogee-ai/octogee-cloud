@@ -57,7 +57,7 @@ func (g importGit) run(ctx context.Context, stdin []byte, limit int, args ...str
 	if args[0] == "fetch" || args[0] == "clone" {
 		pins = append(pins, "-c", "protocol.file.allow=always")
 	}
-	cmd := exec.CommandContext(ctx, "/usr/bin/git", append(pins, args...)...)
+	cmd := exec.CommandContext(ctx, "/usr/bin/git", append(append(pins, workspace.CheckoutGitDirArgs(g.dir)...), args...)...)
 	cmd.Dir = g.dir
 	cmd.Env = workspace.WorkspaceGitEnv(map[string]string{"HOME": os.TempDir(), "LC_ALL": "C", "LANG": "C", "GIT_CEILING_DIRECTORIES": os.TempDir()}, g.dir)
 	if g.index != "" {

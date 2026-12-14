@@ -3,6 +3,7 @@ package chatproxy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -103,7 +104,10 @@ func (r *ChatDemandReporter) Report(ctx context.Context, report ChatActivityRepo
 	defer cancel()
 	result, err := r.broker.RequestChatActivityDemand(callCtx, report)
 	if err != nil {
-		r.reopen(report.ChannelID)
+		var refused *BrokerError
+		if !errors.As(err, &refused) || refused.Status != 403 && refused.Status != 409 {
+			r.reopen(report.ChannelID)
+		}
 		r.log("warn", fmt.Sprintf("[chat-activity-demand] %s %s in %s not recorded: %v", report.Kind, report.PostID, report.ChannelID, err))
 		return
 	}

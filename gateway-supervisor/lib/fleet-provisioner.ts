@@ -373,16 +373,16 @@ export async function ensureImportedCheckoutsOnly(
 }
 
 export async function settleImportedAccountVerification(
-  adapter: Pick<UserLifecycleAdapter, "mattermostAccountsAllowOnlyOwner">,
+  adapter: Pick<UserLifecycleAdapter, "mattermostAccountsMatchMount">,
   input: { uid: string; slug: string; applied: string | undefined; desired: string | undefined; log: (message: string) => void },
   hooks: Pick<ConvergenceHooks, "recordApplied">,
 ): Promise<"noop" | null> {
   const verified = accountVerifyPendingFingerprint(input.applied);
   if (verified === undefined) return null;
-  const ownerOnly = await adapter.mattermostAccountsAllowOnlyOwner?.(input.uid, input.slug) === true;
-  hooks.recordApplied(input.slug, ownerOnly ? verified : NEEDS_FULL_ATTACH_FINGERPRINT);
-  input.log(`[reconcile] ${input.slug}: Mattermost account allowlists ${ownerOnly ? "match the owner" : "differ from the owner; remounting"}`);
-  return ownerOnly && verified === input.desired ? "noop" : null;
+  const matches = await adapter.mattermostAccountsMatchMount?.(input.uid, input.slug) === true;
+  hooks.recordApplied(input.slug, matches ? verified : NEEDS_FULL_ATTACH_FINGERPRINT);
+  input.log(`[reconcile] ${input.slug}: Mattermost accounts ${matches ? "match the mount" : "differ from the mount; remounting"}`);
+  return matches && verified === input.desired ? "noop" : null;
 }
 
 export function registerByosubDeviceAuth(

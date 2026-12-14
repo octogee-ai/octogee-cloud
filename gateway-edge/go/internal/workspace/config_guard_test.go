@@ -163,7 +163,7 @@ func TestRemoteAndUpstreamConfigMustMatchTheReceipt(t *testing.T) {
 }
 
 func TestUnsafeRepositoryMetadataIsRefused(t *testing.T) {
-	for _, entry := range []string{"refs/heads", "refs/heads/main", "objects/fanout"} {
+	for _, entry := range []string{"refs/heads", "refs/heads/main", "objects/fanout", "objects/pack/pack.idx"} {
 		t.Run("symlinked "+entry, func(t *testing.T) {
 			f := platformCheckout(t)
 			relative := entry
@@ -178,6 +178,14 @@ func TestUnsafeRepositoryMetadataIsRefused(t *testing.T) {
 						break
 					}
 				}
+			}
+			if entry == "objects/pack/pack.idx" {
+				f.git(f.work, "repack", "-q", "-a", "-d")
+				packs, err := filepath.Glob(filepath.Join(f.meta, "objects", "pack", "*.idx"))
+				if err != nil || len(packs) == 0 {
+					t.Fatal("no pack", err)
+				}
+				relative, _ = filepath.Rel(f.meta, packs[0])
 			}
 			original := filepath.Join(f.meta, relative)
 			outside := filepath.Join(f.root, "outside-metadata")
@@ -247,4 +255,48 @@ func TestUnmanagedRepositoryWithoutLocalConfigIsRefused(t *testing.T) {
 	linked := filepath.Join(root, "linked")
 	f.write(filepath.Join(linked, ".git"), "gitdir: "+f.meta+"\n")
 	requireRefused(t, linked, "<malformed>")
+}
+
+func TestUnmanagedRepositoryRefusesKeysThatRunPrograms(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CUSTOMERS_DIR", filepath.Join(root, "customers"))
+	f := guardFixture{root: root, work: filepath.Join(root, "repo"), meta: filepath.Join(root, "repo", ".git"), t: t}
+	f.git(root, "init", "-b", "main", f.work)
+	original, err := os.ReadFile(filepath.Join(f.meta, "config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kv := range [][2]string{
+		{"gpg.ssh.program", "/bin/true"}, {"gpg.format", "ssh"}, {"trailer.x.command", "/bin/true"}, {"pager.status", "/bin/true"},
+		{"submodule.x.update", "!true"}, {"core.alternateRefsCommand", "/bin/true"}, {"remote.origin.uploadpack", "/bin/true"},
+		{"remote.origin.receivepack", "/bin/true"}, {"remote.origin.vcs", "x"}, {"log.showSignature", "true"},
+		{"commit.gpgSign", "true"}, {"tag.gpgSign", "true"}, {"interactive.diffFilter", "/bin/true"},
+	} {
+		f.write(filepath.Join(f.meta, "config"), string(original))
+		f.config(kv[0], kv[1])
+		requireRefused(t, f.work, strings.ToLower(kv[0]))
+	}
+}
+
+func TestPlatformCheckoutRunsAgainstItsVerifiedMetadata(t *testing.T) {
+	f := platformCheckout(t)
+	elsewhere := filepath.Join(f.root, "elsewhere")
+	f.git(f.root, "init", "-q", "-b", "main", elsewhere)
+	f.git(elsewhere, "config", "remote.origin.url", "https://github.com/elsewhere/elsewhere.git")
+	f.write(filepath.Join(f.work, ".git"), "gitdir: "+filepath.Join(elsewhere, ".git")+"\n")
+	for args, want := range map[string]string{
+		"rev-parse --absolute-git-dir": f.meta,
+		"log -1 --format=%s":           "initial",
+	} {
+		out, gerr := DefaultGitRunner(t.Context(), f.work, strings.Fields(args), "", 0)
+		if gerr != nil || strings.TrimSpace(out) != want {
+			t.Errorf("%s: %q %+v", args, out, gerr)
+		}
+	}
+	if IsTrustedGithubUserCheckout(f.work) {
+		t.Fatal("read metadata named by the pointer file")
+	}
 }

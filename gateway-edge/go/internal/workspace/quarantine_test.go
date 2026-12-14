@@ -1,90 +1,177 @@
 package workspace
 
 import (
+	"context"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 )
 
-func TestQuarantineMovesACheckoutAcrossFilesystems(t *testing.T) {
-	source := filepath.Join(t.TempDir(), "site")
-	if err := os.MkdirAll(filepath.Join(source, "src", "empty"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(source, "src", "main.go"), []byte("package main\n"), 0o640); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("../outside", filepath.Join(source, "link")); err != nil {
-		t.Fatal(err)
-	}
-	target := filepath.Join(t.TempDir(), "quarantine", "site-1")
-	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	renameCheckout = func(oldpath, newpath string) error {
-		return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EXDEV}
-	}
-	t.Cleanup(func() { renameCheckout = os.Rename })
+type quarantineFixture struct {
+	parent, dest, staging, quarantine string
+}
 
-	if err := quarantineCheckout(source, target); err != nil {
-		t.Fatalf("cross-filesystem quarantine failed: %v", err)
+func newQuarantineFixture(t *testing.T, files map[string]string) quarantineFixture {
+	t.Helper()
+	parent := t.TempDir()
+	f := quarantineFixture{
+		parent:     parent,
+		dest:       filepath.Join(parent, "site"),
+		staging:    filepath.Join(parent, ".site-staging"),
+		quarantine: filepath.Join(t.TempDir(), "site-1"),
 	}
-	if _, err := os.Lstat(source); !os.IsNotExist(err) {
-		t.Fatalf("source must be removed after the copy: %v", err)
+	files[filepath.Join(".site-staging", "fresh.txt")] = "fresh"
+	for rel, body := range files {
+		path := filepath.Join(parent, rel)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o640); err != nil {
+			t.Fatal(err)
+		}
 	}
-	data, err := os.ReadFile(filepath.Join(target, "src", "main.go"))
-	if err != nil || string(data) != "package main\n" {
-		t.Fatalf("file not copied: %q %v", data, err)
+	return f
+}
+
+func crossDeviceInto(t *testing.T, quarantine string) {
+	t.Helper()
+	renameCheckout = func(oldpath, newpath string) error {
+		if newpath == quarantine {
+			return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EXDEV}
+		}
+		return os.Rename(oldpath, newpath)
 	}
-	if st, err := os.Lstat(filepath.Join(target, "src", "main.go")); err != nil || st.Mode().Perm() != 0o640 {
-		t.Fatalf("file mode not kept: %v %v", st, err)
+	t.Cleanup(func() { renameCheckout = os.Rename; copyCheckoutFile = copyRegularCheckoutFile })
+}
+
+func retiredCheckouts(t *testing.T, parent string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if st, err := os.Lstat(filepath.Join(target, "src", "empty")); err != nil || !st.IsDir() {
-		t.Fatalf("empty directory not copied: %v", err)
+	var retired []string
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".site-retired-") {
+			retired = append(retired, filepath.Join(parent, entry.Name()))
+		}
 	}
-	if link, err := os.Readlink(filepath.Join(target, "link")); err != nil || link != "../outside" {
-		t.Fatalf("symlink must be copied verbatim: %q %v", link, err)
+	return retired
+}
+
+func assertFile(t *testing.T, path, want string) {
+	t.Helper()
+	if data, err := os.ReadFile(path); err != nil || string(data) != want {
+		t.Fatalf("%s = %q %v, want %q", path, data, err, want)
 	}
 }
 
-func TestQuarantineCopyFailureKeepsTheSource(t *testing.T) {
-	source := filepath.Join(t.TempDir(), "site")
-	if err := os.MkdirAll(source, 0o755); err != nil {
+func TestQuarantineMovesACheckoutAcrossFilesystems(t *testing.T) {
+	f := newQuarantineFixture(t, map[string]string{filepath.Join("site", "src", "main.go"): "package main\n"})
+	if err := os.MkdirAll(filepath.Join(f.dest, "src", "empty"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(source, "keep.txt"), []byte("work"), 0o600); err != nil {
+	if err := os.Symlink("../outside", filepath.Join(f.dest, "link")); err != nil {
 		t.Fatal(err)
 	}
-	target := filepath.Join(t.TempDir(), "missing-parent", "site-1")
-	renameCheckout = func(oldpath, newpath string) error {
-		return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EXDEV}
-	}
-	t.Cleanup(func() { renameCheckout = os.Rename })
+	crossDeviceInto(t, f.quarantine)
 
-	if err := quarantineCheckout(source, target); err == nil {
+	if err := replaceQuarantinedCheckout(context.Background(), f.dest, f.staging, f.quarantine); err != nil {
+		t.Fatalf("cross-filesystem quarantine failed: %v", err)
+	}
+	assertFile(t, filepath.Join(f.dest, "fresh.txt"), "fresh")
+	assertFile(t, filepath.Join(f.quarantine, "src", "main.go"), "package main\n")
+	if st, err := os.Lstat(filepath.Join(f.quarantine, "src", "main.go")); err != nil || st.Mode().Perm() != 0o640 {
+		t.Fatalf("file mode not kept: %v %v", st, err)
+	}
+	if st, err := os.Lstat(filepath.Join(f.quarantine, "src", "empty")); err != nil || !st.IsDir() {
+		t.Fatalf("empty directory not copied: %v", err)
+	}
+	if link, err := os.Readlink(filepath.Join(f.quarantine, "link")); err != nil || link != "../outside" {
+		t.Fatalf("symlink must be copied verbatim: %q %v", link, err)
+	}
+	if retired := retiredCheckouts(t, f.parent); len(retired) != 0 {
+		t.Fatalf("the retired checkout must be removed after the copy: %v", retired)
+	}
+}
+
+func TestQuarantineKeepsAFileWrittenDuringTheCopy(t *testing.T) {
+	f := newQuarantineFixture(t, map[string]string{filepath.Join("site", "a", "old.txt"): "old"})
+	crossDeviceInto(t, f.quarantine)
+	wrote := false
+	copyCheckoutFile = func(ctx context.Context, source, target string, info fs.FileInfo) error {
+		if !wrote {
+			wrote = true
+			if err := os.WriteFile(filepath.Join(filepath.Dir(source), "late.txt"), []byte("late"), 0o600); err != nil {
+				return err
+			}
+		}
+		return copyRegularCheckoutFile(ctx, source, target, info)
+	}
+
+	if err := replaceQuarantinedCheckout(context.Background(), f.dest, f.staging, f.quarantine); err != nil {
+		t.Fatalf("replace failed: %v", err)
+	}
+	assertFile(t, filepath.Join(f.quarantine, "a", "late.txt"), "late")
+	assertFile(t, filepath.Join(f.quarantine, "a", "old.txt"), "old")
+	assertFile(t, filepath.Join(f.dest, "fresh.txt"), "fresh")
+	if retired := retiredCheckouts(t, f.parent); len(retired) != 0 {
+		t.Fatalf("the retired checkout must be removed after the copy: %v", retired)
+	}
+}
+
+func TestQuarantineCopyFailureKeepsTheRetiredCheckout(t *testing.T) {
+	f := newQuarantineFixture(t, map[string]string{filepath.Join("site", "keep.txt"): "work"})
+	f.quarantine = filepath.Join(t.TempDir(), "missing-parent", "site-1")
+	crossDeviceInto(t, f.quarantine)
+
+	if err := replaceQuarantinedCheckout(context.Background(), f.dest, f.staging, f.quarantine); err == nil {
 		t.Fatal("a failed copy must fail the quarantine")
 	}
-	if data, err := os.ReadFile(filepath.Join(source, "keep.txt")); err != nil || string(data) != "work" {
-		t.Fatalf("source must survive a failed copy: %q %v", data, err)
+	retired := retiredCheckouts(t, f.parent)
+	if len(retired) != 1 {
+		t.Fatalf("the retired checkout must survive a failed copy: %v", retired)
 	}
+	assertFile(t, filepath.Join(retired[0], "keep.txt"), "work")
+	assertFile(t, filepath.Join(f.dest, "fresh.txt"), "fresh")
+}
+
+func TestQuarantineCopyStopsWhenItsContextEnds(t *testing.T) {
+	f := newQuarantineFixture(t, map[string]string{filepath.Join("site", "keep.txt"): "work"})
+	crossDeviceInto(t, f.quarantine)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if err := replaceQuarantinedCheckout(ctx, f.dest, f.staging, f.quarantine); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a cancelled copy must stop: %v", err)
+	}
+	if _, err := os.Lstat(f.quarantine); !os.IsNotExist(err) {
+		t.Fatalf("a partial quarantine must be removed: %v", err)
+	}
+	retired := retiredCheckouts(t, f.parent)
+	if len(retired) != 1 {
+		t.Fatalf("the retired checkout must survive a cancelled copy: %v", retired)
+	}
+	assertFile(t, filepath.Join(retired[0], "keep.txt"), "work")
 }
 
 func TestQuarantineDoesNotCopyOnOtherRenameErrors(t *testing.T) {
-	source := filepath.Join(t.TempDir(), "site")
-	if err := os.MkdirAll(source, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	target := filepath.Join(t.TempDir(), "site-1")
+	f := newQuarantineFixture(t, map[string]string{filepath.Join("site", "keep.txt"): "work"})
 	renameCheckout = func(oldpath, newpath string) error {
 		return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EACCES}
 	}
 	t.Cleanup(func() { renameCheckout = os.Rename })
 
-	if err := quarantineCheckout(source, target); err == nil {
+	if err := replaceQuarantinedCheckout(context.Background(), f.dest, f.staging, f.quarantine); err == nil {
 		t.Fatal("a non-cross-device rename error must be returned")
 	}
-	if _, err := os.Lstat(target); !os.IsNotExist(err) {
+	if _, err := os.Lstat(f.quarantine); !os.IsNotExist(err) {
 		t.Fatalf("target must not be created: %v", err)
 	}
+	assertFile(t, filepath.Join(f.dest, "keep.txt"), "work")
+	assertFile(t, filepath.Join(f.staging, "fresh.txt"), "fresh")
 }
