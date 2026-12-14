@@ -96,7 +96,11 @@ Every release names the [octogee-fleet](https://github.com/octogee-ai/octogee-fl
 release that the kind smokes tested it with, `OCTOGEE_FLEET_VERSION` in
 [kind-smoke.yml](../.github/workflows/kind-smoke.yml). To move to a newer
 octogee-fleet, set both `OCTOGEE_FLEET_VERSION` and `OCTOGEE_FLEET_COMMIT`
-there, merge, and release a commit whose kind smokes ran with it.
+there and use the same commit in [kind-native.yml](../.github/workflows/kind-native.yml).
+Match the Go setup in both workflows to the CLI's `go.mod`. The smokes install
+by commit, so they can run before the CLI tag exists. Before tagging Cloud,
+verify that the Fleet release tag resolves to that exact commit and that
+the Cloud commit passed its kind smokes.
 
 ## Cut a release
 
