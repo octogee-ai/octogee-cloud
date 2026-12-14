@@ -15,7 +15,7 @@ import (
 // Staged handoff is independent of runtime publication. The HTTP final route
 // stays closed until publication, verification and rollback are available.
 func (m *MigrationHTTPState) stageSharedSource(ctx context.Context, scope transferScope, stage string) (*sourcetransferstage.SharedActivation, []sourcetransferstage.TransferSource, error) {
-	if m.Lifecycle == nil || m.Lifecycle.Isolated || m.RPC == nil || scope.mode != "final" {
+	if m.Lifecycle == nil || m.Lifecycle.Isolated && m.finalCandidate == nil || m.RPC == nil || scope.mode != "final" {
 		return nil, nil, errRefuseStage
 	}
 	info, err := os.ReadDir(stage)
@@ -60,6 +60,11 @@ func (m *MigrationHTTPState) stageSharedSource(ctx context.Context, scope transf
 			if err := activation.Current(ctx); err != nil {
 				return err
 			}
+		}
+		if claim.heldFor != "" {
+			// OpenClaw was already stopped by the supervisor. Issuing an
+			// agents.detach RPC here would wait on a process that cannot reply.
+			return activation.Current(ctx)
 		}
 		if cache := m.Lifecycle.ConfigCache; cache != nil {
 			defer cache.Invalidate()

@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -48,7 +47,7 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 	if _, err := os.Stat(rsyncBin); err != nil {
 		t.Skip("requires rsync")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
 	defer cancel()
 	plan, src, _ := anchorTransferFixture(t)
 	check := func(err error) {
@@ -57,6 +56,7 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	var isolated atomic.Bool
 	var reports atomic.Int32
 	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -96,6 +96,14 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 			}
 			if (b["migrationId"] != "mig-test" && !(b["gatewayId"] == "src" && b["migrationId"] == nil && b["uid"] == "u1")) || b["slug"] != "alice" {
 				http.Error(w, "bad", 400)
+				return
+			}
+			if isolated.Load() {
+				if b["gatewayId"] == "src" {
+					_ = json.NewEncoder(w).Encode(map[string]any{"anchors": plan.Anchors})
+				} else {
+					_ = json.NewEncoder(w).Encode(map[string]any{"anchors": plan.Anchors, "assignment": map[string]any{"uid": "u1", "state": "quiescing", "epoch": 1}, "migration": map[string]any{"migrationId": "mig-test", "sourceGatewayId": "src", "sourceEpoch": 1, "claimStartedAt": 100}, "builderToShared": true})
+				}
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"anchors": plan.Anchors, "assignment": map[string]any{"uid": "u1", "state": "quiescing", "epoch": 1},
@@ -378,12 +386,7 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 			check(err)
 			_, err = sysconfiglease.DisableSystemConfigWatch(ctx, root, "alice", sysconfiglease.WatchFenceOptions{RuntimeProjection: true})
 			check(err)
-			gates := surgeopenclaw.NewGate(root, nil)
-			target.ProcessGate = gates
 			const pod = "pod-builder"
-			target.ReadinessGate = surgeopenclaw.NewReadinessGate(root, pod)
-			_, err = gates.Ensure(pod, !held)
-			check(err)
 			entries := map[string]any{SafeDefaultAgentID: map[string]any{}}
 			config := map[string]any{"agents": map[string]any{"entries": entries}, "cron": map[string]any{"enabled": false}, "channels": map[string]any{"mattermost": map[string]any{"enabled": false}}}
 			data, err := json.Marshal(config)
@@ -392,52 +395,8 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 			runtime := &deliveryRPC{cfg: config, root: root}
 			target.RPC = runtime
 			target.Lifecycle = NewLifecycleService("builder", "isolated", root, true, "alice", target.Lifecycle.Broker, runtime, target.Runtime, target.LookupEnv, nil)
-			req := surgeopenclaw.MigrationRequest{MigrationID: scope.migration, Slug: scope.slug, TargetPodUID: pod}
+			alive := transferSupervisor(t, target, !held)
 			if held {
-				sock, err := net.Listen("unix", surgeopenclaw.SocketPath(root))
-				check(err)
-				server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					var a surgeopenclaw.SupervisorRequest
-					if json.NewDecoder(r.Body).Decode(&a) != nil || a.Slug != req.Slug || a.TargetPodUID != pod || a.MigrationID != req.MigrationID {
-						w.WriteHeader(400)
-						return
-					}
-					var err error
-					switch a.Action {
-					case "hydrate":
-						_, err = gates.HydrateTarget(pod, req)
-					case "release-target":
-						err = target.ReadinessGate.Release(pod)
-						if err == nil {
-							_, err = gates.SettleTargetCompletion(pod, req)
-						}
-					case "status":
-					case "claim":
-						_, err = gates.ClaimTargetCompletion(pod, req)
-					case "permit":
-						_, err = gates.PermitTarget(pod, req)
-						if err == nil {
-							_, err = gates.MarkRunning(pod, req.MigrationID)
-						}
-					default:
-						w.WriteHeader(400)
-						return
-					}
-					if err != nil {
-						t.Error(err)
-						w.WriteHeader(409)
-						return
-					}
-					state, err := gates.Read()
-					if err != nil {
-						t.Error(err)
-						w.WriteHeader(409)
-						return
-					}
-					_ = json.NewEncoder(w).Encode(state)
-				})}
-				go server.Serve(sock)
-				defer server.Close()
 				target.finalCandidate.cli = func(ctx context.Context, args ...string) ([]byte, error) {
 					if reflect.DeepEqual(args, []string{"agents", "list", "--json"}) {
 						return []byte("[]"), nil
@@ -450,10 +409,6 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 					entries[id] = map[string]any{"workspace": workspace, "agentDir": dir}
 					return json.Marshal(map[string]string{"agentId": id, "workspace": workspace, "agentDir": dir})
 				}
-			} else {
-				check(target.ReadinessGate.Release(pod))
-				_, err = gates.MarkRunning(pod, "")
-				check(err)
 			}
 			for _, mode := range []string{"keys", "pre", "final"} {
 				phase := func(op string) map[string]any {
@@ -490,7 +445,7 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 			finalize["transferAttemptId"] = "last"
 			accepted = true
 			result := call(target, finish, finalize, 200)
-			if ready, err := target.ReadinessGate.Released(); err != nil || !ready {
+			if ready, err := target.ReadinessGate.Released(); err != nil || !ready || !alive.Load() {
 				t.Fatal("standby readiness not released")
 			}
 			receipt := asMap(result["builderHandoff"])
@@ -509,6 +464,64 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 			mm := asMap(asMap(asMap(runtime.cfg)["channels"])["mattermost"])
 			if asMap(asMap(mm["accounts"])["alice-coach"])["enabled"] != false || asMap(asMap(runtime.cfg)["cron"])["enabled"] != false {
 				t.Fatal("channels or cron live before cutover")
+			}
+		})
+	}
+
+	isolated.Store(true)
+	when := int64(1700000000000)
+	_, err = identity.WriteUserClaim(src, identity.UserClaimRecord{SchemaVersion: 1, GatewayID: "src", OwnerUID: "u1", BuilderSlug: "alice", ClaimedAt: when, OverlayAppliedAt: &when})
+	check(err)
+	from.Lifecycle.Isolated = true
+	from.Lifecycle.BuilderSlug = "alice"
+	from.Lifecycle.OpenClawDir = src
+	from.Lifecycle.GatewayID = "src"
+	running := transferSupervisor(t, from, true)
+	for _, held := range []bool{false, true} {
+		t.Run(fmt.Sprintf("isolated-source-held-%v", held), func(t *testing.T) {
+			call := signedTransferCall(t, key)
+			targetRoot := t.TempDir()
+			target := gateway("dst", targetRoot)
+			targetRPC := &deliveryRPC{root: targetRoot, ready: true}
+			target.PublicKey = pub
+			target.RPC = targetRPC
+			target.finalCandidate = &finalTransferCandidate{ops: deliveryOps{plan.Ops}, schemaVersion: schemaVersion}
+			target.Lifecycle = NewLifecycleService("dst", "shared", targetRoot, false, "", target.Lifecycle.Broker, targetRPC, target.Runtime, target.LookupEnv, nil)
+			beforeDetach, beforeReport := sourceRPC.detached, reports.Load()
+			req := surgeopenclaw.MigrationRequest{MigrationID: scope.migration, Slug: scope.slug, TargetPodUID: "pod-dst"}
+			if held {
+				if _, err := from.surgeControl(ctx, req, "hold", false, false); err != nil || running.Load() {
+					t.Fatal("source failed to hold", err)
+				}
+			}
+			prepared := call(target, prepare, body(prepare), 200)
+			request := body(push)
+			request["targetHost"], request["targetPort"], request["targetCertificatePem"] = prepared["host"], prepared["port"], prepared["certificatePem"]
+			request["includeActivationManifest"] = true
+			call(from, push, request, 200)
+			if held {
+				if running.Load() || sourceRPC.detached != beforeDetach {
+					t.Fatal("held source was restarted or detached")
+				}
+			} else if sourceRPC.detached != beforeDetach+1 {
+				t.Fatal("live source was not detached")
+			}
+			call(target, finish, body(finish), 200)
+			if reports.Load() != beforeReport+1 || !HasMountedMarker(filepath.Join(targetRoot, "customers"), scope.slug) {
+				t.Fatal("missing shared anchor receipt")
+			}
+			if held {
+				call(from, "resume", resume, 409)
+				if _, err := from.surgeControl(ctx, req, "resume", false, false); err != nil || !running.Load() {
+					t.Fatal("source failed to resume", err)
+				}
+			}
+			call(from, "resume", resume, 200)
+			if reports.Load() != beforeReport+1 {
+				t.Fatal("isolated source reported as shared")
+			}
+			if _, err := sourcetransferstage.SourceReceipt(src, scope.slug); !os.IsNotExist(err) {
+				t.Fatal("source receipt not retired", err)
 			}
 		})
 	}

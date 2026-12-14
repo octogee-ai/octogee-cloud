@@ -28,7 +28,10 @@ func (m *MigrationHTTPState) sharedCandidate(p transferRequest) bool {
 		return false
 	}
 	if m.Lifecycle.Isolated {
-		if !m.Lifecycle.IsConfiguredUser(p.slug) || p.attemptID == "" || p.body["rpcPhase"] == "push-rsync-state" || p.body["anchorOnly"] != nil || p.body["workspaceAnchorCommit"] != nil || p.body["workspaceAnchorProjectCommits"] != nil {
+		if p.body["rpcPhase"] == "push-rsync-state" {
+			return m.Lifecycle.IsConfiguredUser(p.slug) && p.body["includeActivationManifest"] == true && p.body["anchorOnly"] == nil && p.body["workspaceAnchorCommit"] == nil && p.body["workspaceAnchorProjectCommits"] == nil
+		}
+		if !m.Lifecycle.IsConfiguredUser(p.slug) || p.attemptID == "" || p.body["anchorOnly"] != nil || p.body["workspaceAnchorCommit"] != nil || p.body["workspaceAnchorProjectCommits"] != nil {
 			return false
 		}
 		return p.body["rpcPhase"] == "prepare-rsync-import" || p.body["acknowledgeBuilderHandoff"] == true

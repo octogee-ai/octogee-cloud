@@ -187,7 +187,9 @@ func activationPatch(current any, p *sourcetransferstage.SharedProjection, mmURL
 			} else if carried, ok := asMap(v)["baseUrl"]; ok {
 				account["baseUrl"] = carried
 			}
-			account["enabled"] = false
+			if !b.resumeSource {
+				account["enabled"] = false
+			}
 		} else if mmURL != "" && prior["baseUrl"] == mmURL {
 			account["baseUrl"] = mmURL
 		}
@@ -200,6 +202,9 @@ func activationPatch(current any, p *sourcetransferstage.SharedProjection, mmURL
 	if b != nil {
 		if _, set := asMap(cfg["commands"])["ownerAllowFrom"]; !set {
 			change.Patch["commands"] = map[string]any{"ownerAllowFrom": []any{"mattermost:" + b.owner}}
+		}
+		if b.resumeSource {
+			return change, nil
 		}
 		change.Patch["cron"] = map[string]any{"enabled": false}
 		channels := asMap(change.Patch["channels"])

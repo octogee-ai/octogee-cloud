@@ -370,8 +370,8 @@ func (m *MigrationHTTPState) HandlePushRsyncState(w http.ResponseWriter, r *http
 }
 
 type transferCustody struct {
-	uid, pod string
-	epoch    int64
+	uid, pod, state string
+	epoch           int64
 }
 
 var staleSource = errors.New("source assignment unavailable")
@@ -402,7 +402,7 @@ func (m *MigrationHTTPState) sourceCustody(ctx context.Context, slug string) (tr
 		if result.uid != "" || a.State != "serving" && a.State != "quiescing" || a.Epoch < 0 || a.RestorePending {
 			return result, staleSource
 		}
-		result.uid, result.epoch = uid, a.Epoch
+		result.uid, result.epoch, result.state = uid, a.Epoch, a.State
 	}
 	if result.uid == "" || result.pod == "" {
 		return result, staleSource

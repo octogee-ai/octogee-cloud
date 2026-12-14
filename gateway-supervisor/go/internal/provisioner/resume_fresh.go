@@ -131,10 +131,26 @@ func (m *MigrationHTTPState) servingFresh(ctx context.Context, req surgeopenclaw
 }
 
 func (m *MigrationHTTPState) freshCommand(ctx context.Context, req surgeopenclaw.MigrationRequest, action string) (surgeopenclaw.GateState, error) {
+	if m.LookupEnv == nil || req.TargetPodUID == "" || req.TargetPodUID != m.LookupEnv("POD_UID") {
+		return surgeopenclaw.GateState{}, errFresh
+	}
+	state, err := m.processCommand(ctx, req, action)
+	if err != nil {
+		return state, err
+	}
+	if !matchesFresh(state, req) {
+		return surgeopenclaw.GateState{}, errFresh
+	}
+	return state, nil
+}
+
+// An isolated source receives its own allocation ID separately from the
+// target pod. The supervisor owns the child and its gate as one transition.
+func (m *MigrationHTTPState) processCommand(ctx context.Context, req surgeopenclaw.MigrationRequest, action string) (surgeopenclaw.GateState, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 	var empty surgeopenclaw.GateState
-	if m.ProcessGate == nil || m.LookupEnv == nil || req.TargetPodUID == "" || req.TargetPodUID != m.LookupEnv("POD_UID") {
+	if m.ProcessGate == nil || m.LookupEnv == nil || req.TargetPodUID == "" || m.LookupEnv("POD_UID") == "" {
 		return empty, errFresh
 	}
 	body, _ := json.Marshal(surgeopenclaw.SupervisorRequest{Action: action, MigrationID: req.MigrationID, Slug: req.Slug, TargetPodUID: req.TargetPodUID})
@@ -160,7 +176,7 @@ func (m *MigrationHTTPState) freshCommand(ctx context.Context, req surgeopenclaw
 		return empty, e
 	}
 	state, e := surgeopenclaw.ParseGateState(data)
-	if e != nil || !matchesFresh(state, req) {
+	if e != nil || state.PodUID != m.LookupEnv("POD_UID") {
 		return empty, errFresh
 	}
 	return state, nil

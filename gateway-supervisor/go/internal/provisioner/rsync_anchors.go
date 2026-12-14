@@ -13,6 +13,8 @@ import (
 )
 
 type transferClaim struct {
+	heldFor          string
+	assignmentState  string
 	builderClaimedAt int64
 	custody          sourcetransferstage.IdentityCustody
 	roster           fleetbroker.AgentAnchorsResponse
@@ -57,6 +59,12 @@ func (m *MigrationHTTPState) transferClaim(ctx context.Context, scope transferSc
 		claim.custody.UID, claim.custody.Epoch = start.uid, &start.epoch
 		if claim.custody.PodUID != start.pod {
 			return claim, staleSource
+		}
+		claim.assignmentState = start.state
+		if m.Lifecycle.Isolated {
+			if err := m.bindBuilderSource(ctx, scope, &claim); err != nil {
+				return claim, err
+			}
 		}
 		input.UID = start.uid
 		if scope.mode == "keys" {
@@ -118,7 +126,7 @@ func (m *MigrationHTTPState) stillCurrent(scope transferScope, source bool, prev
 		if err != nil {
 			return err
 		}
-		if previous.builderClaimedAt != now.builderClaimedAt || !previous.custody.Equal(now.custody) || !reflect.DeepEqual(previous.roster, now.roster) {
+		if previous.heldFor != now.heldFor || previous.assignmentState != now.assignmentState || previous.builderClaimedAt != now.builderClaimedAt || !previous.custody.Equal(now.custody) || !reflect.DeepEqual(previous.roster, now.roster) {
 			return staleSource
 		}
 		return nil

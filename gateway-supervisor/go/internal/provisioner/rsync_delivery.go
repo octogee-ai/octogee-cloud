@@ -73,22 +73,32 @@ func (m *MigrationHTTPState) readDelivery(ctx context.Context, scope transferSco
 		}
 		d.specs = append(d.specs, GatewayRetainedAgentSpec{AgentID: id, Name: id, Workspace: dirs[id], StoreID: anchor.StoreID, Schema: anchor.Schema})
 	}
-	if source {
+	if source && !m.Lifecycle.Isolated {
 		if claim.roster.Assignment == nil {
 			return nil, errRefuseStage
 		}
 		return d, nil
 	}
 	if m.Lifecycle.Isolated {
-		d.builder, err = m.builderAdmission(ctx, scope, claim)
-		if err != nil {
-			return nil, err
+		if source {
+			if claim.heldFor != "" {
+				return nil, errRefuseStage
+			}
+			d.builder = &builderAdmission{resumeSource: true}
+		} else {
+			d.builder, err = m.builderAdmission(ctx, scope, claim)
+			if err != nil {
+				return nil, err
+			}
 		}
 		snap, err := m.Lifecycle.Broker.UserSnapshot(ctx, claim.custody.UID)
 		if err != nil || snap == nil || snap.UID != claim.custody.UID || snap.Slug != scope.slug || snap.CustomerMMUserID == nil || !mattermostIDRe.MatchString(*snap.CustomerMMUserID) {
 			return nil, errRefuseStage
 		}
 		d.builder.owner = *snap.CustomerMMUserID
+		if source {
+			return d, nil
+		}
 	}
 	receipt, err := sourcetransferstage.SourceReceipt(m.OpenClawDir, scope.slug)
 	migration := claim.roster.Migration
@@ -398,7 +408,7 @@ func (d *sharedDelivery) apply(ctx context.Context) error {
 	if len(accountRoutingChanges(bindings, projection.Bindings)) > 0 {
 		return errUnconfirmed
 	}
-	if d.builder != nil {
+	if d.builder != nil && !d.builder.resumeSource {
 		accounts := asMap(asMap(asMap(asMap(cfg.Config)["channels"])["mattermost"])["accounts"])
 		for id := range projection.Accounts {
 			if asMap(accounts[id])["enabled"] != false {
@@ -532,7 +542,7 @@ func (d *sharedDelivery) publish(ctx context.Context, landing string, expedited 
 // A shared source never borrows the target's identity capture. Only
 // restore agents removed by our detach, then reapply the original witness.
 func (m *MigrationHTTPState) resumeDetached(ctx context.Context, scope transferScope, ops runtimerestore.AnchorOps) error {
-	if m.Lifecycle == nil || m.Lifecycle.Isolated || m.RPC == nil {
+	if m.Lifecycle == nil || m.RPC == nil {
 		return errRefuseStage
 	}
 	d, err := m.readDelivery(ctx, scope, true, ops)

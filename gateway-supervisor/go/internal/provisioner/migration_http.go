@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
 	"net/http"
 	"os"
 	"os/exec"
@@ -22,6 +21,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/giteabroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/prestopflush"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/surgeopenclaw"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/transferarchive"
@@ -484,7 +484,7 @@ func (m *MigrationHTTPState) HandleResume(w http.ResponseWriter, r *http.Request
 		return
 	}
 	role, _ := env.Parsed["role"].(string)
-	if m.finalCandidate != nil && role == "source" && m.Lifecycle != nil && !m.Lifecycle.Isolated {
+	if m.finalCandidate != nil && role == "source" && m.Lifecycle != nil {
 		if !m.transferMu.TryLock() {
 			busyImport(w)
 			return
@@ -585,7 +585,11 @@ func (m *MigrationHTTPState) HandleSurgeProcessControl(op string, w http.Respons
 	slug, _ := parsed["slug"].(string)
 	targetPodUID, _ := parsed["targetPodUid"].(string)
 	recvPodUID, _ := parsed["receivingPodUid"].(string)
-	if migID == "" || !identity.IsValidUsername(slug) || targetPodUID == "" || recvPodUID == "" {
+	inspect, inspectOK := parsed["inspectTarget"].(bool)
+	reserve, reserveOK := parsed["reserveTarget"].(bool)
+	_, hasInspect := parsed["inspectTarget"]
+	_, hasReserve := parsed["reserveTarget"]
+	if inspect && reserve || hasInspect && !inspectOK || hasReserve && !reserveOK || migID == "" || len(migID) > 512 || !identity.IsValidUsername(slug) || targetPodUID == "" || len(targetPodUID) > 512 || recvPodUID == "" || len(recvPodUID) > 512 {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing or invalid migrationId/slug/targetPodUid/receivingPodUid"})
 		return
 	}
@@ -607,37 +611,14 @@ func (m *MigrationHTTPState) HandleSurgeProcessControl(op string, w http.Respons
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "OpenClaw process request receiving pod UID does not match this allocation"})
 		return
 	}
-	if m.ProcessGate == nil {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "configured user OpenClaw process control is unavailable"})
+	if m.ProcessGate == nil || m.Lifecycle == nil || !m.Lifecycle.IsConfiguredUser(slug) || !m.Lifecycle.ConfiguredUserOverlayPresent(slug) && !m.heldFresh(slug) {
+		writeJSON(w, 409, map[string]string{"error": "configured user OpenClaw process control is unavailable"})
 		return
 	}
-	gateReq := surgeopenclaw.MigrationRequest{
-		MigrationID:  migID,
-		Slug:         slug,
-		TargetPodUID: targetPodUID,
-	}
-	var state surgeopenclaw.GateState
-	switch op {
-	case "hold":
-		if targetPodUID == ownPodUID && m.heldFresh(slug) {
-			m.freshMu.Lock()
-			defer m.freshMu.Unlock()
-			state, err = m.freshCommand(r.Context(), gateReq, "hold")
-			if err == nil && (state.Role != "target" || state.Mode != "held" || state.Phase != "held") {
-				err = errFresh
-			}
-		} else {
-			state, err = m.ProcessGate.Hold(ownPodUID, gateReq)
-		}
-	case "resume":
-		state, err = m.ProcessGate.ResumeSource(ownPodUID, gateReq)
-	case "unreserve":
-		state, err = m.ProcessGate.UnreserveTarget(ownPodUID, gateReq)
-	default:
-		err = fmt.Errorf("unsupported process gate operation %s", op)
-	}
+	req := surgeopenclaw.MigrationRequest{MigrationID: migID, Slug: slug, TargetPodUID: targetPodUID}
+	state, err := m.surgeControl(r.Context(), req, op, inspect, reserve)
 	if err != nil {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": fmt.Sprintf("OpenClaw process %s failed", op), "message": err.Error()})
+		writeJSON(w, 409, map[string]string{"error": fmt.Sprintf("OpenClaw process %s failed", op)})
 		return
 	}
 	resp := map[string]any{
@@ -1012,4 +993,69 @@ func collectChangedPaths(before, after any, prefix string) []string {
 func dirExists(p string) bool {
 	info, err := os.Stat(p)
 	return err == nil && info.IsDir()
+}
+
+func (m *MigrationHTTPState) surgeControl(ctx context.Context, req surgeopenclaw.MigrationRequest, op string, inspect, reserve bool) (surgeopenclaw.GateState, error) {
+	var empty surgeopenclaw.GateState
+	own := m.LookupEnv("POD_UID")
+	target := own == req.TargetPodUID
+	if (inspect || reserve) && (!target || op != "hold") || op == "resume" && target || op == "unreserve" && !target || !slices.Contains([]string{"hold", "resume", "unreserve"}, op) {
+		return empty, errFresh
+	}
+	if !m.transferMu.TryLock() {
+		return empty, errRefuseStage
+	}
+	defer m.transferMu.Unlock()
+	m.freshMu.Lock()
+	defer m.freshMu.Unlock()
+	if m.receiving != nil && !inspect {
+		return empty, errRefuseStage
+	}
+	action := op
+	if inspect {
+		action = "status"
+	} else if reserve {
+		action = "hydrate"
+	}
+	s, err := m.processCommand(ctx, req, action)
+	if err != nil {
+		return empty, err
+	}
+	if op == "resume" {
+		if s.Role != "normal" || s.Mode != "permitted" || s.Phase != "running" {
+			return empty, errFresh
+		}
+		return s, nil
+	}
+	if op == "unreserve" {
+		if s.Role != "normal" || s.Mode != "held" || s.Phase != "held" {
+			return empty, errFresh
+		}
+		return s, nil
+	}
+	if !inspect && m.Runtime != nil {
+		wait, cancel := context.WithTimeout(ctx, 90*time.Second)
+		defer cancel()
+		for m.Runtime.ActiveProvisioning() != 0 {
+			select {
+			case <-wait.Done():
+				return empty, wait.Err()
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+	}
+	if target && s.Phase == "cancelling" && !reserve && !inspect {
+		s, err = m.processCommand(ctx, req, "finalize-cancellation")
+		if err != nil {
+			return empty, err
+		}
+	}
+	if s.Mode != "held" || s.Phase != "held" || target && !matchesFresh(s, req) || !target && !heldSourceFor(s, req) {
+		return empty, errFresh
+	}
+	return s, nil
+}
+
+func heldSourceFor(s surgeopenclaw.GateState, r surgeopenclaw.MigrationRequest) bool {
+	return s.Role == "source" && s.Mode == "held" && s.Phase == "held" && s.Slug == r.Slug && s.TargetPodUID == r.TargetPodUID && s.MigrationID == r.MigrationID && s.PodUID != r.TargetPodUID
 }

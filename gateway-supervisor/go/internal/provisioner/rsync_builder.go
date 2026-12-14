@@ -32,11 +32,12 @@ type builderHandoff struct {
 var commitSHA = regexp.MustCompile("^[a-f0-9]{40}$")
 
 type builderAdmission struct {
-	claim   identity.UserClaimRecord
-	req     surgeopenclaw.MigrationRequest
-	held    bool
-	owner   string
-	attempt string
+	resumeSource bool
+	claim        identity.UserClaimRecord
+	req          surgeopenclaw.MigrationRequest
+	held         bool
+	owner        string
+	attempt      string
 }
 
 func (m *MigrationHTTPState) builderAdmission(ctx context.Context, scope transferScope, c transferClaim) (*builderAdmission, error) {
@@ -214,4 +215,32 @@ func (m *MigrationHTTPState) retryBuilder(ctx context.Context, p transferRequest
 		return builderHandoff{}, err
 	}
 	return m.replayBuilderHandoff(ctx, p)
+}
+
+// An isolated authority returns a roster without a shared assignment. Bind
+// the independent source assignment, retained overlay and supervisor state
+// for every read, including rollback after the migration fence is lifted.
+func (m *MigrationHTTPState) bindBuilderSource(ctx context.Context, scope transferScope, c *transferClaim) error {
+	owner, err := m.freshClaim(scope.slug)
+	if err != nil || owner.OwnerUID != c.custody.UID || owner.OverlayAppliedAt == nil || m.Runtime == nil || m.Runtime.ActiveProvisioning() != 0 {
+		return staleSource
+	}
+	c.builderClaimedAt = owner.ClaimedAt
+	req := surgeopenclaw.MigrationRequest{MigrationID: scope.migration, Slug: scope.slug, TargetPodUID: c.custody.PodUID}
+	s, err := m.processCommand(ctx, req, "status")
+	if err != nil {
+		return err
+	}
+	if s.Role == "source" {
+		req.TargetPodUID = s.TargetPodUID
+		if !heldSourceFor(s, req) || req.TargetPodUID == "" {
+			return staleSource
+		}
+		c.heldFor = req.TargetPodUID
+		return nil
+	}
+	if s.Role != "normal" || s.Phase != "running" || s.Mode != "permitted" || scope.mode == "final" && c.assignmentState != "quiescing" {
+		return staleSource
+	}
+	return nil
 }
