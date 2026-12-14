@@ -16,11 +16,30 @@ func TestMobileDesktopTicketsRedeemOnlyForTheirEnrollmentBeforeExpiry(t *testing
 	var mu sync.Mutex
 	now := time.Unix(1_800_000_000, 0)
 	tickets := NewDesktopObserverTickets(func() time.Time { mu.Lock(); defer mu.Unlock(); return now })
+	upLn := ws.NewPipeListener()
+	defer upLn.Close()
+	dialed := make(chan string, 1)
+	upSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := ws.Accept(w, r, ws.AcceptOptions{})
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		dialed <- r.URL.RequestURI()
+		for {
+			if _, _, err := c.ReadMessage(); err != nil {
+				return
+			}
+		}
+	})}
+	go func() { _ = upSrv.Serve(upLn) }()
+	defer upSrv.Close()
 	surf, err := NewSurface(SurfaceOptions{
 		GatewayID: "gw-1", RevisionID: "gw-1", GatewayClass: "isolated",
 		AppOrigin: "https://app.example.com", APIOrigin: "https://api.example.com",
 		UpstreamBase:   &url.URL{Scheme: "http", Host: "127.0.0.1:18789"},
 		Broker:         &fakeControlBroker{},
+		DialContext:    upLn.DialContext,
 		DesktopTickets: tickets,
 		Getenv:         func(string) string { return "" },
 	})
@@ -38,7 +57,7 @@ func TestMobileDesktopTicketsRedeemOnlyForTheirEnrollmentBeforeExpiry(t *testing
 		}
 		return strings.TrimPrefix(frame["payload"].(map[string]any)["wsPath"].(string), "/g/gw-1/openclaw")
 	}
-	redeem := func(sess Session, path string) string {
+	redeem := func(sess Session, path string) (string, string) {
 		ln := ws.NewPipeListener()
 		defer ln.Close()
 		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -55,19 +74,30 @@ func TestMobileDesktopTicketsRedeemOnlyForTheirEnrollmentBeforeExpiry(t *testing
 		if err != nil {
 			t.Fatal(err)
 		}
-		return closeReason(t, c)
+		defer c.Close()
+		reasons := make(chan string, 1)
+		go func() { reasons <- closeReason(t, c) }()
+		select {
+		case upstream := <-dialed:
+			return upstream, ""
+		case reason := <-reasons:
+			return "", reason
+		}
 	}
 
 	path := grant()
-	if reason := redeem(other, path); reason != "invalid-mobile-auxiliary" {
+	if _, reason := redeem(other, path); reason != "invalid-mobile-auxiliary" {
 		t.Fatalf("another enrollment's redemption closed with %q", reason)
+	}
+	if upstream, reason := redeem(own, path); upstream != "/desktop/observe?token=native" {
+		t.Fatalf("own redemption after another enrollment's attempt reached %q, closed with %q", upstream, reason)
 	}
 
 	path = grant()
 	mu.Lock()
 	now = now.Add(31 * time.Second)
 	mu.Unlock()
-	if reason := redeem(own, path); reason != "invalid-mobile-auxiliary" {
+	if _, reason := redeem(own, path); reason != "invalid-mobile-auxiliary" {
 		t.Fatalf("expired ticket closed with %q", reason)
 	}
 }
