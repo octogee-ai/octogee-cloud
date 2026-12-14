@@ -13,7 +13,7 @@ import (
 const (
 	WorkspaceRepo    = "workspace"
 	SystemConfigRepo = "system_config"
-	ProjectAgentRepo = "project-coaches"
+	ProjectAgentRepo = "project_coaches"
 	GatewayKeyTitle  = "octogee-gateway"
 )
 
