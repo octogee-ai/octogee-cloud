@@ -47,26 +47,49 @@ func (d *deploymentReconciler) publishVMRoutes(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	return d.writeVMRoutes(ctx, name, string(data))
+}
+
+func (d *deploymentReconciler) writeVMRoutes(ctx context.Context, name, data string) error {
 	current, exists, err := d.k8s.GetResource(ctx, "v1", "ConfigMap", d.namespace, name)
 	if err != nil {
 		return err
 	}
-	stored, _ := current["data"].(map[string]any)
-	if exists && stored["routes.json"] == string(data) {
-		return nil
-	}
-	path, err := kube.ResourcePath("v1", "ConfigMap", d.namespace, name)
-	if err != nil {
-		return err
-	}
-	manifest := map[string]any{
-		"apiVersion": "v1", "kind": "ConfigMap",
-		"metadata": map[string]any{"name": name, "namespace": d.namespace, "labels": map[string]string{"app.kubernetes.io/managed-by": "glm-controller", "octogee.ai/controller": "cowboy"}},
-		"data":     map[string]string{"routes.json": string(data)},
-	}
 	var out kube.K8sObject
-	if err := d.k8s.ServerSideApply(ctx, path, manifest, "glm-controller", false, &out); err != nil {
-		return err
+	if exists {
+		// The TypeScript controller used kubectl apply. Update only our
+		// route key at the observed version, even when kubectl owns it.
+		meta := nestedMap(current, "metadata")
+		labels := nestedMap(meta, "labels")
+		version := textField(meta, "resourceVersion")
+		if meta["name"] != name || meta["namespace"] != d.namespace || version == "" || meta["deletionTimestamp"] != nil ||
+			labels["app.kubernetes.io/managed-by"] != "glm-controller" || labels["octogee.ai/controller"] != "cowboy" {
+			return errors.New("VM route ConfigMap ownership changed")
+		}
+		if nestedMap(current, "data")["routes.json"] == data {
+			return nil
+		}
+		path, err := kube.ResourcePath("v1", "ConfigMap", d.namespace, name)
+		if err != nil {
+			return err
+		}
+		patch := map[string]any{"metadata": map[string]string{"resourceVersion": version}, "data": map[string]string{"routes.json": data}}
+		if err := d.k8s.PatchJSONMerge(ctx, path, patch, &out); err != nil {
+			return err
+		}
+	} else {
+		path, err := kube.ResourcePath("v1", "ConfigMap", d.namespace, "")
+		if err != nil {
+			return err
+		}
+		manifest := map[string]any{
+			"apiVersion": "v1", "kind": "ConfigMap",
+			"metadata": map[string]any{"name": name, "namespace": d.namespace, "labels": map[string]string{"app.kubernetes.io/managed-by": "glm-controller", "octogee.ai/controller": "cowboy"}},
+			"data":     map[string]string{"routes.json": data},
+		}
+		if err := d.k8s.Create(ctx, path, manifest, &out); err != nil {
+			return err
+		}
 	}
 	if out.Metadata.ResourceVersion == "" {
 		return nil
