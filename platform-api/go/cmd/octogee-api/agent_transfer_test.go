@@ -170,7 +170,8 @@ func TestPostgresAgentTransfer(t *testing.T) {
 			r.Header.Set("Content-Type", "application/octet-stream")
 		}
 		w := httptest.NewRecorder()
-		h.ServeHTTP(w, r)
+		var deadline time.Time
+		h.ServeHTTP(deadlineResponse{w, &deadline, &deadline}, r)
 		if w.Code != code || !strings.Contains(w.Body.String(), want) {
 			t.Fatalf("%s %s: want %d %s got %d %s", method, path, code, want, w.Code, w.Body.String())
 		}
