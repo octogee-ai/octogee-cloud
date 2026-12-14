@@ -263,7 +263,7 @@ func TestChangedProjectSourceFailsOnlyThatProject(t *testing.T) {
 	if f.git(filepath.Join(f.workspace, "projects", "docs"), "status", "--porcelain") != "" {
 		t.Fatal("other project did not mount")
 	}
-	if len(f.logs) != 1 || !strings.Contains(f.logs[0], "[add:alice/app] ✖ project clone failed: checkout source changed") {
+	if len(f.logs) != 1 || !strings.HasPrefix(f.logs[0], "[restore:alice/app] ⚠ project clone failed (non-fatal): ") || !strings.Contains(f.logs[0], "checkout source changed") {
 		t.Fatalf("changed project not reported: %q", f.logs)
 	}
 }

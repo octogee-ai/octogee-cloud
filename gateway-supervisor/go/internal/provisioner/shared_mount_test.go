@@ -78,6 +78,7 @@ func TestSharedMountFirstAssignment(t *testing.T) {
 		{"different-store", "anchor-read failed", false},
 		{"stale-epoch", "anchor-report http-403", true},
 		{"profile-deferred", "profiles failed", true},
+		{"project-clone-failed", "", true},
 	} {
 		t.Run(test.name, func(t *testing.T) { checkSharedMount(t, git.URL, test.name, test.diagnostic, test.created) })
 	}
@@ -88,10 +89,14 @@ func checkSharedMount(t *testing.T, git, scenario, wantFailure string, wantCreat
 	if err != nil {
 		t.Fatal(err)
 	}
-	const snapshot = `{"uid":"u1","slug":"alice","gatewayId":"gw","status":"pending","provisionedBy":"service","planInputs":{},"contextTemplateKey":"fixture","persona":null,"customerMmUserId":"aaaaaaaaaaaaaaaaaaaaaaaaaa","coachToken":"fixture","channels":[{"scope":"workspace","kind":"coach-dm","channelId":"bbbbbbbbbbbbbbbbbbbbbbbbbb"}]}`
+	projects := ""
+	if scenario == "project-clone-failed" {
+		projects = `,"projectCheckoutScope":"workspace-and-projects","projects":[{"projectSlug":"broken","giteaRepoName":"missing"}]`
+	}
+	snapshot := `{"uid":"u1","slug":"alice","gatewayId":"gw","status":"pending","provisionedBy":"service","planInputs":{},"contextTemplateKey":"fixture","persona":null,"customerMmUserId":"aaaaaaaaaaaaaaaaaaaaaaaaaa","coachToken":"fixture","channels":[{"scope":"workspace","kind":"coach-dm","channelId":"bbbbbbbbbbbbbbbbbbbbbbbbbb"}]` + projects + `}`
 	const assignment = `{"uid":"u1","state":"serving","epoch":4}`
 	var mu sync.Mutex
-	var phases []string
+	var phases, reconcileErrors []string
 	ops := &storeFixture{agent: fleetbroker.AgentAnchor{AgentID: freshCoach, StoreID: "22222222-2222-4222-8222-222222222222", Schema: "new_agent"}}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
@@ -154,7 +159,8 @@ func checkSharedMount(t *testing.T, git, scenario, wantFailure string, wantCreat
 				phases = append(phases, "first")
 			}
 		case "/internal/fleet/reconcile-error":
-			if wantFailure == "" {
+			reconcileErrors = append(reconcileErrors, fmt.Sprint(in["message"]))
+			if wantFailure == "" && scenario != "project-clone-failed" {
 				t.Errorf("reconciliation failed: %v", in["message"])
 			}
 		default:
@@ -225,5 +231,20 @@ func checkSharedMount(t *testing.T, git, scenario, wantFailure string, wantCreat
 	}
 	if groups, _ := json.Marshal(rpc.coachGroups); string(groups) != `{"*":{},"bbbbbbbbbbbbbbbbbbbbbbbbbb":{"requireMention":false}}` {
 		t.Fatalf("mount wrote coach groups %s, want the mention default for the one coach channel", groups)
+	}
+	if scenario != "project-clone-failed" {
+		if len(reconcileErrors) != 0 {
+			t.Fatalf("unexpected reconcile errors: %v", reconcileErrors)
+		}
+		return
+	}
+	if !HasMountedMarker(l.CustomersDir, "alice") || !slices.Equal(reconcileErrors, []string{"project checkout still absent after 1 converge(s): broken"}) {
+		t.Fatalf("pending clone did not settle as mounted and erroring: marker=%t errors=%v", HasMountedMarker(l.CustomersDir, "alice"), reconcileErrors)
+	}
+	l.mu.Lock()
+	applied, retry := l.appliedFP["alice"], l.cloneRetry["alice"]
+	l.mu.Unlock()
+	if !strings.HasPrefix(applied, pendingCloneFingerprintPrefix) || retry == nil || retry.Attempts != 1 || retry.NextAtMs <= time.Now().UnixMilli() {
+		t.Fatalf("pending clone must record its marker and back off: applied=%q retry=%+v", applied, retry)
 	}
 }

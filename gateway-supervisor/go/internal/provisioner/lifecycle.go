@@ -1269,6 +1269,9 @@ func (l *LifecycleService) ensureSlug(ctx context.Context, slug string) {
 		return
 	}
 	err = l.MountOrConvergeUser(ctx, du.UID, slug, du.Fingerprint)
+	if pending, ok := errors.AsType[*pendingProjectClonesError](err); ok {
+		err = l.settlePendingProjectClones(slug, du.Fingerprint, pending)
+	}
 	if err != nil {
 		l.Log(fmt.Sprintf("[reconcile] %s: ensure failed for %s: %v", l.GatewayID, slug, err))
 		if IsPermanentConfigPatchFailure(err) {
@@ -1464,7 +1467,8 @@ func (l *LifecycleService) MountOrConvergeUser(ctx context.Context, uid, slug, d
 			return fmt.Errorf("[add:%s] git HTTP auth failed: %w", slug, err)
 		}
 	}
-	if err := l.ensureWorkspaceRepo(ctx, snap); err != nil {
+	pendingClones, err := l.ensureWorkspaceCheckouts(ctx, snap)
+	if err != nil {
 		return err
 	}
 	stage = "membership"
@@ -1546,6 +1550,11 @@ func (l *LifecycleService) MountOrConvergeUser(ctx context.Context, uid, slug, d
 		return err
 	}
 	l.Runtime.MarkMounted(slug)
+	if len(pendingClones) > 0 {
+		stage = ""
+		l.replaceApplied(slug, PendingCloneAppliedFingerprint(SnapshotConfigFingerprint(snap)))
+		return &pendingProjectClonesError{projects: pendingClones}
+	}
 	l.recordApplied(slug, SnapshotConfigFingerprint(snap))
 	return nil
 }
