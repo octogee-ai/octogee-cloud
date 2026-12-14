@@ -1637,6 +1637,20 @@ func (l *LifecycleService) evictSlug(ctx context.Context, slug string, current f
 	if err := check(); err != nil {
 		return err
 	}
+	if err := l.removeSlugConfig(ctx, slug); err != nil {
+		return err
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	if err := RemoveDepartedUserFileState(l.OpenClawDir, slug, l.Log); err != nil {
+		return err
+	}
+	l.forgetEvicted(slug)
+	return nil
+}
+
+func (l *LifecycleService) removeSlugConfig(ctx context.Context, slug string) error {
 	_, err := ApplyConfigPatch(ctx, ApplyConfigPatchArgs{
 		LogPrefix: fmt.Sprintf("[remove:%s] ", slug),
 		BuildPatch: func(current any) (any, error) {
@@ -1648,15 +1662,10 @@ func (l *LifecycleService) evictSlug(ctx context.Context, slug string, current f
 			return UserConfigReplacePaths(current, slug)
 		},
 	}, ApplyConfigPatchOptions{RPC: l.RPC, Cache: l.ConfigCache, Log: l.Log})
-	if err != nil {
-		return err
-	}
-	if err := check(); err != nil {
-		return err
-	}
-	if err := RemoveDepartedUserFileState(l.OpenClawDir, slug, l.Log); err != nil {
-		return err
-	}
+	return err
+}
+
+func (l *LifecycleService) forgetEvicted(slug string) {
 	ClearMountedMarker(l.CustomersDir, slug)
 	l.Runtime.UnmarkMounted(slug)
 	l.mu.Lock()
@@ -1666,7 +1675,6 @@ func (l *LifecycleService) evictSlug(ctx context.Context, slug string, current f
 	delete(l.permanentConfigPatchRetry, slug)
 	l.mu.Unlock()
 	l.Log(fmt.Sprintf("[reconcile] %s: evicted %s", l.GatewayID, slug))
-	return nil
 }
 
 func (l *LifecycleService) StartReconcileLoop(ctx context.Context, readinessGate *surgeopenclaw.ReadinessGate, subscribe bool) func() {

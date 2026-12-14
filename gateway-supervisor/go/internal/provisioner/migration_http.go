@@ -446,12 +446,20 @@ func (m *MigrationHTTPState) HandleUnmount(w http.ResponseWriter, r *http.Reques
 	}
 	// Account erasure and target cleanup have different admission and
 	// receipt requirements. Neither may fall through to source retirement.
-	if _, erasing := env.Parsed["agentStoreErasure"]; erasing || m.finalCandidate == nil || !m.transferMu.TryLock() {
+	if !m.transferMu.TryLock() {
 		busyImport(w)
 		return
 	}
 	defer m.transferMu.Unlock()
 	if m.receiving != nil {
+		busyImport(w)
+		return
+	}
+	if _, erasing := env.Parsed["agentStoreErasure"]; erasing {
+		m.handleErasure(w, r, env)
+		return
+	}
+	if m.finalCandidate == nil {
 		busyImport(w)
 		return
 	}
