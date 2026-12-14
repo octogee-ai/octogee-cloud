@@ -65,8 +65,14 @@ func loadHomeScope(w http.ResponseWriter, r *http.Request, d FleetDeps, download
 		if !valid || at <= 0 || !sameInt(rt.VMHome["checkpointRequestedAt"], at) || rt.VM["status"] != "RUNNING" || rt.VMInstance["ownerUid"] != str(root.OwnerUID) || rt.VMInstance["builderSlug"] != slug || rt.VMHome["durableRebuildCandidate"] != nil {
 			return fail(403, "forbidden")
 		}
-		if r.URL.Path == "/internal/fleet/computer-home/commit" && !sameInt(body["requestedAt"], at) {
-			return fail(409, "checkpoint_request_changed")
+		switch r.URL.Path {
+		case "/computer-home/checkpoint-url":
+		case "/computer-home/commit":
+			if !sameInt(body["requestedAt"], at) {
+				return fail(409, "checkpoint_request_changed")
+			}
+		default:
+			return fail(403, "forbidden")
 		}
 	}
 	s = vmHomeScope{bound: b, owner: str(root.OwnerUID), slug: slug, now: time.Now()}
