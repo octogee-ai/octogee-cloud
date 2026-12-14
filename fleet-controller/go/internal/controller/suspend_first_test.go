@@ -134,9 +134,9 @@ func testSuspendHeldGuest(t *testing.T, db *platformstate.Store) {
 		}
 	}
 	const uid, slug, from, id = "fixtureHeld", "holdalice", "gw-held", "gw-held"
-	home := map[string]any{"name": "home", "projectId": "project", "id": "1234", "sizeGb": 30, "zone": "zone", "source": "projects/project/zones/zone/disks/home"}
+	home := map[string]any{"name": "home-held", "projectId": "project", "id": "1237", "sizeGb": 30, "zone": "zone", "source": "projects/project/zones/zone/disks/home-held"}
 	m := &warmVM{disks: compute.GuestDisks{Home: home, BootDiskID: "55", BootImageID: "77"}}
-	m.state = compute.VmDescription{ID: "785459", Name: "holdalice", Zone: "zone", Status: "RUNNING", ProvisioningModel: compute.ProvisioningSpot, Metadata: map[string]string{"gateway-id": id, "octogee-owner-uid": uid}, Labels: map[string]string{"octogee-owner-uid": strings.ToLower(uid)}}
+	m.state = compute.VmDescription{ID: "785471", Name: "holdalice", Zone: "zone", Status: "RUNNING", ProvisioningModel: compute.ProvisioningSpot, Metadata: map[string]string{"gateway-id": id, "octogee-owner-uid": uid}, Labels: map[string]string{"octogee-owner-uid": strings.ToLower(uid)}}
 	transport := &retiringGateway{gateway: id, attempts: 1}
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	d := deploymentReconciler{store: db, vm: m, now: time.Now, namespace: "fixture", runner: transport, k8s: kube.NewClient("fixture", transport), env: map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": dsn, "OPENCLAW_AGENT_STORE_DSN": dsn, "GKE_WORKLOAD_IDENTITY_PROJECT": "none"}}
@@ -149,11 +149,11 @@ func testSuspendHeldGuest(t *testing.T, db *platformstate.Store) {
 	fields := initialRegistry(id, 1)
 	fields["runtime"] = "gce-vm"
 	fields["vmSpec"] = map[string]any{"provisioningModel": "SPOT"}
-	fields["vm"] = map[string]any{"instanceId": "785459", "instanceName": "holdalice", "zone": "zone", "status": "RUNNING", "startedAt": 100, "updatedAt": 100, "provisioningModel": "SPOT", "internalIp": "10.1.1.4"}
+	fields["vm"] = map[string]any{"instanceId": "785471", "instanceName": "holdalice", "zone": "zone", "status": "RUNNING", "startedAt": 100, "updatedAt": 100, "provisioningModel": "SPOT", "internalIp": "10.1.1.4"}
 	fields["vmInstance"] = map[string]any{"replicas": 1, "gatewayId": id, "ownerUid": uid, "builderSlug": slug}
 	fields["lifecycle"] = "serving"
 	fields["release"] = 1
-	fields["vmBootRecovery"] = map[string]any{"observedAt": 350, "instanceId": "785459", "ready": false, "freeBytes": int64(3 << 30), "retainedPoints": 1, "currentPointId": "boot-" + strings.Repeat("a", 32), "bundleVersion": "unavailable"}
+	fields["vmBootRecovery"] = map[string]any{"observedAt": 350, "instanceId": "785471", "ready": false, "freeBytes": int64(3 << 30), "retainedPoints": 1, "currentPointId": "boot-" + strings.Repeat("a", 32), "bundleVersion": "unavailable"}
 	vmHome := map[string]any{"parkRequestedAt": 200, "checkpointRequestedAt": 200}
 	fields["vmHome"] = vmHome
 	check(db.FleetRegistry.Create(ctx, fields))
@@ -191,7 +191,7 @@ func testSuspendHeldGuest(t *testing.T, db *platformstate.Store) {
 		t.Fatal("suspended without ACK")
 	}
 	vmHome["checkpointAcknowledgedAt"] = 200
-	vmHome["lastCheckpoint"] = map[string]any{"completedAt": 300, "instanceId": "785459"}
+	vmHome["lastCheckpoint"] = map[string]any{"completedAt": 300, "instanceId": "785471"}
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmHome": vmHome}, nil))
 	check(db.Gateways.CreateAssignment(ctx, assignment))
 	if finish() == nil || len(m.events) != 0 {
