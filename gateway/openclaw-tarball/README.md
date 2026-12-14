@@ -39,7 +39,7 @@ build-info for core, Codex, Parallel and Mattermost alike.
 - The gateway base image build (`gateway/Dockerfile.base`) installs the staged
   archives and fails unless the bundled Codex and Parallel plugins install from
   the staged OpenClaw package and carry its version.
-- The `core` check qualifies `core/src/agent-store-routines.json` against
+- The `core` check qualifies `core/src/agent-store-routines.json` and `core/src/builder-state-routines.json` against
   `sourceSha` (`scripts/ci/core-postgres.mjs`) and fails on drift, and
   `scripts/__tests__/openclaw-browser-resources-provenance.spec.ts` fails when
   gateway-edge's Browser resources name a different source.
@@ -233,17 +233,17 @@ directly from `gs://octogee-openclaw-fork` and verifies the SHA-256 hashes from
   missing nested npm fails the build), then builds the real Linux
   `openclaw-full-plugin-installer` target of `gateway/Dockerfile.base`.
 - **postgres** starts PostgreSQL 16 with pgvector 0.8.7 and the restricted
-  `gateway_user` role, qualifies `core/src/agent-store-routines.json` from the
+  `gateway_user` role, qualifies `core/src/agent-store-routines.json` and `core/src/builder-state-routines.json` from the
   native DDL that `core/qualify-agent-store-routines.mjs --emit-ddl` extracts
   from the checkout, which must be clean at `--source-sha`, and then runs the
   state pin roll. The oldest retained
   pin is the root object of the oldest pin that created any state store still
   retained in the fleet (for the November 28 roll to `5850b4f4`, that was
   `e9c9cd30`, `openclaw-fork-ff0f8c62.tgz#1794261747834210`). The build uploads
-  the qualified catalog as an artifact under
+  both qualified catalogs as artifacts under
   `gs://octogee-ci-source/openclaw-refresh/<sha12>/postgres-artifacts/`.
-  Commit the qualified catalog and rebuild `core/` to sync the generated
-  catalog, including when only `sourceSha` changes.
+  Commit both catalogs even when only `sourceSha` changes. Rebuild `core/` and the Fleet controller.
+  The state catalog covers first-use tables and applies only to the Builder global store.
 
 The pin roll installs the old and new builds in their own npm prefixes and runs
 `tests/specs/openclaw-state-pin-roll.spec.ts` against the disposable database,
