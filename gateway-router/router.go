@@ -188,14 +188,11 @@ func validGatewayTail(parts []string) bool {
 		if i == 0 && (part == "internal" || strings.Contains(part, "%")) {
 			return false
 		}
-		if strings.Contains(part, `\`) {
+		// Validate segment boundaries on the decoded value, but forward
+		// the original spelling of filenames such as v1%2E2.json.
+		decoded, err := url.PathUnescape(part)
+		if err != nil || decoded == "." || decoded == ".." || strings.ContainsAny(decoded, `/\`) {
 			return false
-		}
-		if strings.Contains(part, "%") {
-			lower := strings.ToLower(part)
-			if strings.Contains(lower, "%2e") || strings.Contains(lower, "%2f") || strings.Contains(lower, "%5c") {
-				return false
-			}
 		}
 	}
 	return true

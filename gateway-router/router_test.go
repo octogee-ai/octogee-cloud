@@ -447,6 +447,30 @@ func TestRouterProxiesApiHttpRequestsWithInternalApiGPrefix(t *testing.T) {
 	}
 }
 
+func TestRouterPreservesEscapedFilenameDots(t *testing.T) {
+	netSim := newPipeNetwork(t)
+	upstream := netSim.serve("assets:3001", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.RequestURI)
+	}))
+	router := NewRouter(RouterOptions{
+		Namespace: "fixture", TargetOriginForGateway: func(string, string) string { return "http://" + upstream },
+		DialContext: netSim.dialContext,
+	})
+	host := netSim.serve("router:3001", router)
+	client := netSim.httpClient()
+	for _, asset := range []string{"reports/v1%2E2.json", "openclaw/assets/icon%2esvg?ref=assets%2Fmain"} {
+		res, err := client.Get("http://" + host + "/g/fixture/" + asset)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(res.Body)
+		res.Body.Close()
+		if err != nil || res.StatusCode != 200 || string(body) != "/api/g/fixture/"+asset {
+			t.Fatalf("asset %q: status %d, upstream URI %q, error %v", asset, res.StatusCode, body, err)
+		}
+	}
+}
+
 func TestRouterStreamsResponseWithoutBufferingAndPreservesMultiValueHeaders(t *testing.T) {
 	netSim := newPipeNetwork(t)
 	secondChunkGate := make(chan struct{})
