@@ -24,11 +24,13 @@ import (
 )
 
 const (
-	ControlUICommandTrigger = "ui"
-	ControlUICommandName    = "control-ui"
-	maxCommandBodyBytes     = 16 * 1024
-	maxCommandTokenLength   = 128
-	commandProofWindowMs    = 30_000
+	ControlUICommandTrigger               = "ui"
+	ControlUICommandName                  = "control-ui"
+	maxCommandBodyBytes                   = 16 * 1024
+	maxCommandTokenLength                 = 128
+	commandProofWindowMs                  = 30_000
+	maxUnsignedCommandsPerClientPerMinute = 300
+	maxCommandsPerUserPerMinute           = 6
 )
 
 var (
@@ -47,8 +49,6 @@ type MattermostCommandsDeps struct {
 	RouterPublicKey     string
 	CommandTokenMatches func(ctx context.Context, teamID, trigger, token string) (bool, error)
 	APIPublicURL        string
-	UnsignedLimiter     *middleware.RateLimiter
-	PerUserLimiter      *middleware.RateLimiter
 	Logger              *servicelogger.Logger
 	Now                 func() time.Time
 }
@@ -127,6 +127,8 @@ func NewMattermostCommandsHandler(deps MattermostCommandsDeps) http.Handler {
 		}
 	}
 
+	unsignedPerClient := middleware.NewRateLimiter(maxUnsignedCommandsPerClientPerMinute, time.Minute, nil, deps.Logger)
+	perUser := middleware.NewRateLimiter(maxCommandsPerUserPerMinute, time.Minute, nil, deps.Logger)
 	mux.HandleFunc("POST /control-ui", func(w http.ResponseWriter, r *http.Request) {
 		raw, err := io.ReadAll(io.LimitReader(r.Body, maxCommandBodyBytes+1))
 		if err != nil {
@@ -146,12 +148,9 @@ func NewMattermostCommandsHandler(deps MattermostCommandsDeps) http.Handler {
 			nowFn().UnixMilli(),
 		)
 		if !signed {
-			if deps.UnsignedLimiter != nil {
-				allowed, _, _, _ := deps.UnsignedLimiter.Allow(r.RemoteAddr)
-				if !allowed {
-					server.WriteError(w, http.StatusTooManyRequests, "rate-limited")
-					return
-				}
+			if allowed, _, _, _ := unsignedPerClient.Allow(middleware.ClientAddressKey(r)); !allowed {
+				server.WriteError(w, http.StatusTooManyRequests, "rate-limited")
+				return
 			}
 			if deps.Logger != nil {
 				deps.Logger.Warn("[mattermost-commands] rejected a /ui command without a valid router proof")
@@ -178,15 +177,12 @@ func NewMattermostCommandsHandler(deps MattermostCommandsDeps) http.Handler {
 			server.WriteError(w, http.StatusBadRequest, "invalid-command")
 			return
 		}
-		if deps.PerUserLimiter != nil {
-			allowed, _, _, _ := deps.PerUserLimiter.Allow(userID)
-			if !allowed {
-				server.WriteJSON(w, http.StatusOK, map[string]any{
-					"response_type": "ephemeral",
-					"text":          "Too many /" + ControlUICommandTrigger + " requests. Try again in a minute.",
-				})
-				return
-			}
+		if allowed, _, _, _ := perUser.Allow(userID); !allowed {
+			server.WriteJSON(w, http.StatusOK, map[string]any{
+				"response_type": "ephemeral",
+				"text":          "Too many /" + ControlUICommandTrigger + " requests. Try again in a minute.",
+			})
+			return
 		}
 		if deps.CommandTokenMatches == nil {
 			server.WriteError(w, http.StatusForbidden, "forbidden")

@@ -50,7 +50,6 @@ type UserGatewaysDeps struct {
 	ReadSizingKey func(ctx context.Context, uid string) (string, error)
 	APIPublicURL  string
 	ListLimiter   *middleware.RateLimiter
-	TicketLimiter *middleware.RateLimiter
 	Now           func() time.Time
 }
 
@@ -396,7 +395,8 @@ func NewUserGatewaysHandler(deps UserGatewaysDeps) http.Handler {
 
 	mux.Handle("GET /gateways/me", wrap(deps.ListLimiter, "user", meHandler))
 	mux.Handle("GET /workspaces/gateway-status", wrap(deps.ListLimiter, "user", statusHandler))
-	mux.Handle("POST /gateways/{gatewayId}/openclaw-ticket", wrap(deps.TicketLimiter, "user", ticketHandler))
+	ticketLimiter := middleware.NewRateLimiter(6, time.Minute, map[string]any{"error": "ticket-rate-limited", "retryable": true}, nil)
+	mux.Handle("POST /gateways/{gatewayId}/openclaw-ticket", wrap(ticketLimiter, "user-gateway", ticketHandler))
 	return mux
 }
 
