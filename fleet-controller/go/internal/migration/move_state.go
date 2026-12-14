@@ -11,6 +11,10 @@ import (
 )
 
 type MoveState struct {
+	// Set only for the final check following an acknowledged cluster source
+	// unmount. Never persisted or inferred from an in-progress cleanup step.
+	UnmountedSourcePodUID string
+
 	QueuedRetry    bool
 	Request        HandoffRequest
 	User           platformstate.PlatformUserRecord

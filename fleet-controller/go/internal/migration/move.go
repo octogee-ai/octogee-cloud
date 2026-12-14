@@ -436,6 +436,9 @@ func (m *moveSession) do(ctx context.Context) error {
 		if err = client.Unmount(ctx, src.Pod, in.From, in.MigrationID, in.Slug); err != nil {
 			return err
 		}
+		if in.ReturnLease != "" && in.ReturnInstance == "" {
+			m.UnmountedSourcePodUID = src.Pod.UID
+		}
 	case revertStep:
 		if m.Operation.CutoverCommittedAt != nil || m.Operation.SchedulerHandoff["forwardRecovery"] != nil {
 			return errors.New("cannot reverse committed migration")
