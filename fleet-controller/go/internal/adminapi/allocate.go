@@ -68,7 +68,7 @@ func (q allocationRequest) apply(ctx context.Context, deps *ServerDeps, dry bool
 			if current == nil || current.Revision != u.Revision {
 				return errSizingChanged
 			}
-			result, err = q.allocate(ctx, tx, current, *key, deps.Now().UnixMilli(), dry)
+			result, err = q.allocate(ctx, tx, deps, current, *key, deps.Now().UnixMilli(), dry)
 			return err
 		})
 		if !errors.Is(err, errSizingChanged) {
@@ -78,7 +78,7 @@ func (q allocationRequest) apply(ctx context.Context, deps *ServerDeps, dry bool
 	return nil, leaseConflict(errSizingChanged.Error())
 }
 
-func (q allocationRequest) allocate(ctx context.Context, tx *platformstate.Store, u *platformstate.PlatformUserRecord, key string, now int64, dry bool) (map[string]any, error) {
+func (q allocationRequest) allocate(ctx context.Context, tx *platformstate.Store, deps *ServerDeps, u *platformstate.PlatformUserRecord, key string, now int64, dry bool) (map[string]any, error) {
 	conflict := func(msg string) (map[string]any, error) { return nil, leaseConflict(msg) }
 	result := func(outcome string, id any) map[string]any {
 		return map[string]any{"uid": q.uid, "gatewayId": id, "outcome": outcome}
@@ -213,7 +213,7 @@ func (q allocationRequest) allocate(ctx context.Context, tx *platformstate.Store
 	if err != nil {
 		return nil, err
 	}
-	plan, err := planIsolated(ctx, tx, q.uid, key, q.artifact, false)
+	plan, err := deps.planIsolated(ctx, tx, q.uid, key, q.artifact, false)
 	if err != nil {
 		return nil, err
 	}

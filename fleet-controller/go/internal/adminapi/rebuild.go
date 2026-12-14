@@ -269,14 +269,11 @@ func (q rebuildPreparation) prepare(ctx context.Context, tx *platformstate.Store
 	if root.GatewayClass == "isolated" {
 		profile = ptrStringValue(root.SizingProfile)
 	}
-	tier, err := isolatedTier(ctx, tx, profile)
+	policy, err := isolatedProfile(ctx, tx, profile)
 	if err != nil {
 		return nil, err
 	}
-	policy, err := tx.Config.GetSizingProfile(ctx, profile)
-	if err != nil {
-		return nil, err
-	}
+	tier := asString(policy["sizingTier"])
 	computer, _ := policy["computer"].(map[string]any)
 	if computer["runtime"] != "gce-vm" {
 		return nil, rebuildConflict("No supported destination sizing profile is available")

@@ -31,10 +31,10 @@ func isolatedID(slug, tier, lease string, generation int) (string, error) {
 	fmt.Fprintf(hash, "%s:%d:%s", slug, generation, lease)
 	return fmt.Sprintf("%s-%s-%08x", strings.TrimRight(slug[:min(len(slug), 20)], "-"), tier, hash.Sum32()), nil
 }
-func isolatedTier(ctx context.Context, tx *platformstate.Store, name string) (string, error) {
+func isolatedProfile(ctx context.Context, tx *platformstate.Store, name string) (map[string]any, error) {
 	cfg, err := tx.Config.GetOrchestrator(ctx)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	profiles := map[string]any{}
 	if cfg != nil {
@@ -47,8 +47,8 @@ func isolatedTier(ctx context.Context, tx *platformstate.Store, name string) (st
 		}
 	}
 	slices.Sort(valid)
-	refuse := func(code, msg string) (string, error) {
-		return "", &HTTPRefusalError{Status: 400, Body: map[string]any{"code": code, "error": msg, "sizingProfiles": valid}}
+	refuse := func(code, msg string) (map[string]any, error) {
+		return nil, &HTTPRefusalError{Status: 400, Body: map[string]any{"code": code, "error": msg, "sizingProfiles": valid}}
 	}
 	if name == "" {
 		return refuse("sizing-profile-invalid", "sizingProfile must name an isolated sizing profile")
@@ -64,7 +64,7 @@ func isolatedTier(ctx context.Context, tx *platformstate.Store, name string) (st
 	if computer["runtime"] != "cluster" && (computer["machineType"] == nil || computer["provisioningModel"] == nil || computer["bootDisk"] == nil) {
 		return refuse("sizing-profile-no-vm", "sizing profile "+name+" has no VM machine type, provisioning model or boot disk")
 	}
-	return asString(p["sizingTier"]), nil
+	return p, nil
 }
 
 func (p *isolatedPlan) reuseReturnedGuest(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, u *platformstate.PlatformUserRecord) (bool, error) {
@@ -109,13 +109,13 @@ func (p *isolatedPlan) reuseReturnedGuest(ctx context.Context, tx *platformstate
 	return true, nil
 }
 
-func planIsolated(ctx context.Context, tx *platformstate.Store, uid, profile string, override map[string]any, operator bool) (isolatedPlan, error) {
+func (deps *ServerDeps) planIsolated(ctx context.Context, tx *platformstate.Store, uid, profile string, override map[string]any, operator bool) (isolatedPlan, error) {
 	plan := isolatedPlan{uid: uid, profile: profile}
-	tier, err := isolatedTier(ctx, tx, profile)
+	policy, err := isolatedProfile(ctx, tx, profile)
 	if err != nil {
 		return plan, err
 	}
-	plan.tier = tier
+	plan.tier = asString(policy["sizingTier"])
 	u, err := tx.Users.Get(ctx, uid)
 	if err != nil {
 		return plan, err
@@ -223,6 +223,13 @@ func planIsolated(ctx context.Context, tx *platformstate.Store, uid, profile str
 	profiles, _ := plan.payload["profileImages"].(map[string]any)
 	if profiles["isolated"] == nil && profiles["builder"] == nil {
 		return refuse("source-release-unreadable", "isolated image missing from release", id)
+	}
+	computer, _ := policy["computer"].(map[string]any)
+	h := u.Home
+	if deps.CheckFreshBuilderRelease != nil && computer["runtime"] == "gce-vm" && plan.retainedID == "" && h.HomeDisk == nil && h.HomeArchive == nil && h.Computer == nil && h.HomeCheckpoint == nil {
+		if err := deps.CheckFreshBuilderRelease(plan.payload); err != nil {
+			return refuse("fresh-builder-image-mismatch", err.Error(), id)
+		}
 	}
 	if plan.retainedID != "" {
 		active, err := tx.Journal.ListOperationsForUID(ctx, uid, "", []string{"pending", "running"})
@@ -338,7 +345,7 @@ func handleOperatorIsolated(deps *ServerDeps) http.HandlerFunc {
 			override = resolved.Artifact
 			mutation["sourceSha"] = sha
 		}
-		plan, err := planIsolated(ctx, deps.Store, uid, profile, override, true)
+		plan, err := deps.planIsolated(ctx, deps.Store, uid, profile, override, true)
 		if err != nil {
 			if !RespondAuditOrRefusalError(w, err) {
 				writeClientError(w, 500, errInternalError, err.Error())
@@ -352,7 +359,7 @@ func handleOperatorIsolated(deps *ServerDeps) http.HandlerFunc {
 		respondMutationOutcome(w, r, deps.Auditor, in, 202, nil, func(_ AuditClaim) (map[string]any, MutationClassification, error) {
 			var result map[string]any
 			err := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.fleet.giveIsolatedGateway"}, func(tx *platformstate.Store) error {
-				current, err := planIsolated(ctx, tx, uid, profile, override, true)
+				current, err := deps.planIsolated(ctx, tx, uid, profile, override, true)
 				if err != nil {
 					return err
 				}

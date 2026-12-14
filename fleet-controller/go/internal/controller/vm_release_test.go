@@ -353,6 +353,17 @@ func verifyFirstBoot(t *testing.T, d *deploymentReconciler, payload map[string]a
 		lease["sourceAssignmentEpoch"] = 1
 		check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{Statuses: []string{"provisioning"}}))
 	}
+	if machine.retained || spot {
+		// A mismatched release pin cannot interfere with retained disk custody.
+		d.env["OCTOGEE_FRESH_BUILDER_IMAGE"] = testBuilderPin("sha256:"+strings.Repeat("2", 64), "sha256:"+strings.Repeat("1", 64))
+		defer delete(d.env, "OCTOGEE_FRESH_BUILDER_IMAGE")
+		if spot {
+			if err := d.observeVM(ctx, *root, rt); err == nil || !strings.Contains(err.Error(), "fresh Builder image") || machine.writes != 0 {
+				t.Fatalf("unexpected fresh VM selection: %v, writes=%d", err, machine.writes)
+			}
+			delete(d.env, "OCTOGEE_FRESH_BUILDER_IMAGE")
+		}
+	}
 	if machine.retained {
 		machine.changed = true
 		if err := d.observeVM(ctx, *root, rt); err == nil || machine.writes != 0 {
