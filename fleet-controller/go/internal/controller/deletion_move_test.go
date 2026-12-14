@@ -12,6 +12,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
@@ -132,7 +133,18 @@ func testDeletionWithQueuedMove(t *testing.T, db *platformstate.Store) {
 			t.Fatal(err)
 		}
 	}
-	from, to := "shared-a", "shared-b"
+	from, to := "shared-a", "shared-queued"
+	now := time.Now()
+	artifact := map[string]any{"imageRepository": "reg/octogee-gateway", "imageTag": "build"}
+	check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": to, "createdAt": 100, "createdBy": "fixture", "updatedAt": 100, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
+	check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: to, Release: 1, CreatedAt: 100, CreatedBy: "fixture", Payload: artifact, PayloadHash: helm.CanonicalFingerprint(artifact)}))
+	root, err := db.Gateways.GetRoot(ctx, to)
+	check(err)
+	replicas := 1
+	opts := helm.UpsertInstanceOpts{GatewayID: to, ImageTag: "build", ImageRepository: "reg/octogee-gateway", Replicas: &replicas}
+	deployed := deploymentReconciler{store: db, now: func() time.Time { return now }}
+	check(deployed.recordDeployment(ctx, *root, opts, false))
+	check(deployed.recordDeployment(ctx, *root, opts, true))
 	for i, path := range []string{"operator", "placement", "activation", "rebuild"} {
 		t.Run(path, func(t *testing.T) {
 			slug := "queued-deletion-" + path
