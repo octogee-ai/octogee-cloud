@@ -99,6 +99,42 @@ describe("pre-boot config entrypoint", () => {
     expect(result.stdout).not.toContain("Firebase");
     expect(JSON.parse(fs.readFileSync(configPath, "utf8")).agents.defaults.typingMode).toBe("instant");
   });
+
+  it("starts a shared gateway after removing agent entry and account fields outside the allowlist, one unrepairable account disabled", () => {
+    const openclawDir = fs.mkdtempSync(path.join(os.tmpdir(), "octogee-preboot-allowlist-"));
+    temporaryDirectories.push(openclawDir);
+    const configPath = path.join(openclawDir, "openclaw.json");
+    const account = (allowFrom: string[]) => ({
+      botToken: { source: "exec", provider: "gcp-secret-manager", id: "mm-bot" },
+      baseUrl: "http://mattermost:8065", dmPolicy: "disabled", groupPolicy: "open",
+      threadSessionScope: "channel", commands: { native: false }, allowFrom, groupAllowFrom: allowFrom,
+    });
+    fs.writeFileSync(configPath, JSON.stringify({
+      agents: { entries: {
+        "octogee-alice-coach": { workspace: "/root/customers/alice", sharedUserDir: "/root/customers/bob", runtime: { type: "acp" }, tools: { deny: ["exec"] } },
+        "octogee-carol-coach": { workspace: "/root/customers/carol", tools: { deny: ["exec"] } },
+      } },
+      channels: { mattermost: { accounts: {
+        "alice-coach": { ...account(["a".repeat(26)]), network: { dangerouslyAllowPrivateNetwork: true } },
+        "bob-coach": account(["*"]),
+        "carol-coach": account(["c".repeat(26)]),
+      } } },
+    }), "utf8");
+
+    const result = spawnSync(tsx, [entrypoint], {
+      encoding: "utf8",
+      env: { ...process.env, GATEWAY_CLASS: "shared", HOME: openclawDir, OPENCLAW_CONFIG_PATH: configPath, OPENCLAW_DIR: openclawDir },
+    });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).not.toContain("/root/customers/bob");
+    const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    expect(config.agents.entries["octogee-alice-coach"]).toEqual({ workspace: "/root/customers/alice", tools: { deny: ["exec"] } });
+    expect(config.agents.entries["octogee-carol-coach"]).toEqual({ workspace: "/root/customers/carol", tools: { deny: ["exec"] } });
+    expect(config.channels.mattermost.accounts["alice-coach"]).not.toHaveProperty("network");
+    expect(config.channels.mattermost.accounts["bob-coach"]).toMatchObject({ dmPolicy: "disabled", groupPolicy: "disabled" });
+    expect(config.channels.mattermost.accounts["carol-coach"]).toEqual(account(["c".repeat(26)]));
+  });
 });
 
 

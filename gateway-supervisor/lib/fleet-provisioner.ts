@@ -217,7 +217,7 @@ export interface ConvergenceHooks {
 // ONLY the checkout. Restart-safe on durable disks because the marker persists with the
 // applied-fingerprint store.
 export { NEEDS_FULL_ATTACH_FINGERPRINT, pendingCloneAppliedFingerprint, pendingCloneOnlyStale, pendingImportOnlyStale } from "./pending-clone-fingerprint.js";
-import { NEEDS_FULL_ATTACH_FINGERPRINT, pendingCloneAppliedFingerprint, pendingCloneOnlyStale, pendingImportOnlyStale } from "./pending-clone-fingerprint.js";
+import { NEEDS_FULL_ATTACH_FINGERPRINT, accountVerifyPendingFingerprint, pendingCloneAppliedFingerprint, pendingCloneOnlyStale, pendingImportOnlyStale } from "./pending-clone-fingerprint.js";
 import { markUserClaimOverlayApplied, readUserClaim, userClaimSlug } from "@octogee/shared/server/user-claim";
 import { configuredUserReport } from "./user-claim.js";
 import { isSystemConfigRuntimeProjection } from "./system-config-watch-state.js";
@@ -370,6 +370,19 @@ export async function ensureImportedCheckoutsOnly(
     writeMountMarker: adapter.writeMountMarker,
   });
   return "noop";
+}
+
+export async function settleImportedAccountVerification(
+  adapter: Pick<UserLifecycleAdapter, "mattermostAccountsAllowOnlyOwner">,
+  input: { uid: string; slug: string; applied: string | undefined; desired: string | undefined; log: (message: string) => void },
+  hooks: Pick<ConvergenceHooks, "recordApplied">,
+): Promise<"noop" | null> {
+  const verified = accountVerifyPendingFingerprint(input.applied);
+  if (verified === undefined) return null;
+  const ownerOnly = await adapter.mattermostAccountsAllowOnlyOwner?.(input.uid, input.slug) === true;
+  hooks.recordApplied(input.slug, ownerOnly ? verified : NEEDS_FULL_ATTACH_FINGERPRINT);
+  input.log(`[reconcile] ${input.slug}: Mattermost account allowlists ${ownerOnly ? "match the owner" : "differ from the owner; remounting"}`);
+  return ownerOnly && verified === input.desired ? "noop" : null;
 }
 
 export function registerByosubDeviceAuth(
@@ -1740,6 +1753,9 @@ function createReconcileEnsureSlug(params: {
           log: opts.log,
         });
       }
+      if (await settleImportedAccountVerification(wrappedAdapter, {
+        uid, slug, applied: appliedFp.get(slug), desired: desiredFp.get(slug), log: opts.log,
+      }, convergenceHooks) === "noop") return "noop";
       if (pendingCloneOnlyStale(appliedFp.get(slug), desiredFp.get(slug))) {
         return ensureUserCheckoutsOnly(
           wrappedAdapter,
