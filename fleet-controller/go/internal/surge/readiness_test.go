@@ -36,8 +36,8 @@ func TestReadinessRequiresScopedRosterAndProof(t *testing.T) {
 		expected int
 	}{{"quiescing", 0}, {"serving", 1}} {
 		a.State = tt.state
-		err := client.ReleaseSharedIfSettled(context.Background(), "shared", pod, nil, "build@sha256:abc", func(context.Context) ([]platformstate.GatewayAssignment, error) {
-			return []platformstate.GatewayAssignment{a}, nil
+		err := client.ReleaseSharedIfSettled(context.Background(), "shared", pod, nil, "build@sha256:abc", func(context.Context) ([]platformstate.GatewayAssignment, int64, error) {
+			return []platformstate.GatewayAssignment{a}, 0, nil
 		})
 		if calls != tt.expected || (err == nil) != (tt.expected == 1) {
 			t.Fatalf("unexpected release %d %v", calls, err)

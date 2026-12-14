@@ -31,6 +31,7 @@ type SurgePodSnapshot struct {
 
 type SurgePodHealth struct {
 	boundToPod               bool
+	StartedAt                int64    `json:"-"`
 	HeldGeneration           int      `json:"-"`
 	HeldMigrationID          string   `json:"-"`
 	AttemptFencing           bool     `json:"rsyncAttemptFencing,omitempty"`

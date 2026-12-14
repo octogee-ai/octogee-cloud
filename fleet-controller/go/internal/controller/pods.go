@@ -68,6 +68,19 @@ func observeSurgePods(id string, pods []kube.K8sObject) ([]surge.SurgePod, error
 	return out, nil
 }
 
+func expiredServingSharedHeartbeat(root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, now int64) int64 {
+	if root.GatewayClass != "shared" || (root.DesiredStatus != "running" && root.DesiredStatus != "draining") ||
+		root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || rt == nil ||
+		rt.GatewayID != root.GatewayID || rt.Release != root.DesiredRelease || rt.Lifecycle != "serving" {
+		return 0
+	}
+	at := number(rt.Heartbeat["lastHeartbeatAt"])
+	if at <= 0 || now-at <= surge.GatewayUnreachableAfterMs {
+		return 0
+	}
+	return at
+}
+
 func (d *deploymentReconciler) sharedReadiness(ctx context.Context, root platformstate.GatewayRoot, payload map[string]any) error {
 	id := root.GatewayID
 	pods := d.cache.ListGatewayPods(id)
@@ -114,13 +127,10 @@ func (d *deploymentReconciler) sharedReadiness(ctx context.Context, root platfor
 			return d.assignedSurge(ctx, &sharedSession{db: d.store, root: root, rows: rows, target: target.UID, now: d.now}, payload, observed, *source, *target)
 		}
 	}
-	check := func(ctx context.Context) ([]platformstate.GatewayAssignment, error) {
-		_, err := d.freshPods(ctx, id, observed)
-		if err != nil {
-			return nil, err
-		}
+	check := func(ctx context.Context) ([]platformstate.GatewayAssignment, int64, error) {
+		var expiredAt int64
 		var assignments []platformstate.GatewayAssignment
-		err = d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "surge.verify-shared-roster", ReadOnly: true}, func(tx *platformstate.Store) error {
+		err := d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "surge.verify-shared-roster", ReadOnly: true}, func(tx *platformstate.Store) error {
 			current, err := tx.Gateways.GetRoot(ctx, id)
 			if err != nil {
 				return err
@@ -131,6 +141,13 @@ func (d *deploymentReconciler) sharedReadiness(ctx context.Context, root platfor
 			assignments, err = tx.Gateways.ListAssignments(ctx, id, 0)
 			if err != nil {
 				return err
+			}
+			if source == nil && len(assignments) > 0 {
+				rt, err := tx.FleetRegistry.Get(ctx, id)
+				if err != nil {
+					return err
+				}
+				expiredAt = expiredServingSharedHeartbeat(*current, rt, d.now().UnixMilli())
 			}
 			for _, row := range assignments {
 				u, err := tx.Users.Get(ctx, row.UID)
@@ -143,7 +160,10 @@ func (d *deploymentReconciler) sharedReadiness(ctx context.Context, root platfor
 			}
 			return nil
 		})
-		return assignments, err
+		if err == nil {
+			_, err = d.freshPods(ctx, id, observed)
+		}
+		return assignments, expiredAt, err
 	}
 	return d.surge.ReleaseSharedIfSettled(ctx, id, *target, source, tag, check)
 }
