@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
@@ -54,6 +55,11 @@ var auxiliaryFamilies = []string{"workboard", "logbook", "team-reports"}
 var errAnchorConflict = errors.New("agent anchor conflict")
 var errAnchorDenied = errors.New("agent anchor authorization changed")
 var errInvalidAnchor = errors.New("invalid agent anchor")
+
+type denyAnchor string
+
+func (reason denyAnchor) Error() string { return errAnchorDenied.Error() }
+func (reason denyAnchor) Unwrap() error { return errAnchorDenied }
 
 func ownsAgent(slug, id string) bool {
 	if id == "octogee-"+slug+"-coach" {
@@ -188,47 +194,47 @@ func (s *anchorSession) load(ctx context.Context, tx anchorStore) error {
 		return err
 	}
 	if root == nil || root.RetirementClaim != nil || root.RuntimeRestartFence != nil || root.DesiredStatus != "running" && !(root.GatewayClass == "shared" && root.DesiredStatus == "draining") {
-		return errAnchorDenied
+		return denyAnchor("gateway")
 	}
 	s.root = root
 	if s.uid == "" && root.GatewayClass == "isolated" {
 		s.uid = str(root.OwnerUID)
 	}
 	if !isSafeDocID(s.uid) || !isValidSlug(s.slug) || b.PodUID == "" || !gatewayPod(b) {
-		return errAnchorDenied
+		return denyAnchor("caller")
 	}
 	switch root.GatewayClass {
 	case "shared":
 		if b.OwnerUID != "" || root.OwnerUID != nil || root.BuilderSlug != nil {
-			return errAnchorDenied
+			return denyAnchor("shared-owner")
 		}
 	case "isolated":
 		if str(root.OwnerUID) != s.uid || str(root.BuilderSlug) != s.slug || b.OwnerUID != "" && b.OwnerUID != s.uid {
-			return errAnchorDenied
+			return denyAnchor("builder-owner")
 		}
 	default:
-		return errAnchorDenied
+		return denyAnchor("class")
 	}
 	s.user, err = tx.GetUser(ctx, s.uid)
 	if err != nil {
 		return err
 	}
 	if s.user == nil || str(s.user.Slug) != s.slug {
-		return errAnchorDenied
+		return denyAnchor("profile")
 	}
 	s.assignment, err = tx.GetAssignment(ctx, b.GatewayID, s.uid)
 	if err != nil {
 		return err
 	}
 	if s.assignment != nil && s.assignment.Slug != s.slug {
-		return errAnchorDenied
+		return denyAnchor("assignment-slug")
 	}
 	s.runtime, err = tx.GetFleetRegistry(ctx, b.GatewayID)
 	if err != nil {
 		return err
 	}
 	if s.runtime == nil {
-		return errAnchorDenied
+		return denyAnchor("registry")
 	}
 	s.rows, err = tx.anchors(ctx, s.uid)
 	return err
@@ -369,6 +375,10 @@ func handleAgentAnchors(w http.ResponseWriter, r *http.Request, d FleetDeps, rep
 	})
 	switch {
 	case errors.Is(err, errAnchorDenied):
+		var stage denyAnchor
+		if d.Logger != nil && errors.As(err, &stage) {
+			d.Logger.Warn("Agent anchor check failed", servicelogger.Fields{"stage": string(stage)})
+		}
 		server.WriteError(w, 403, "forbidden")
 	case errors.Is(err, errInvalidAnchor):
 		server.WriteError(w, 400, "invalid_agent_anchors")

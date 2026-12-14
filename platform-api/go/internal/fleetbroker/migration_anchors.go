@@ -28,12 +28,12 @@ func (s *anchorSession) run(ctx context.Context, tx anchorStore, fresh bool) (re
 	m := anchorMigration{implicit: !hasID && !hasEnvelope}
 	if !m.implicit {
 		if fresh || !isValidSlug(s.slug) || s.report && !hasEnvelope {
-			return nil, errAnchorDenied
+			return nil, denyAnchor("request")
 		}
 		if hasEnvelope {
 			m.id = stringField(asObject(envelope), "migrationId")
 			if hasID && raw != m.id {
-				return nil, errAnchorDenied
+				return nil, denyAnchor("envelope")
 			}
 		} else {
 			m.id, _ = raw.(string)
@@ -63,11 +63,11 @@ func (s *anchorSession) run(ctx context.Context, tx anchorStore, fresh bool) (re
 	}
 	if s.report && s.root.GatewayClass != "shared" || s.user.Fences.RestoreFence != nil ||
 		s.user.Fences.SourceTransferFence != nil || s.user.Gateway == nil {
-		return nil, errAnchorDenied
+		return nil, denyAnchor("user-fence")
 	}
 	if m.op == nil {
 		if !m.surge(s, hasEnvelope) {
-			return nil, errAnchorDenied
+			return nil, denyAnchor("surge")
 		}
 	} else if err := m.crossGateway(ctx, tx, s); err != nil {
 		return nil, err
@@ -81,11 +81,11 @@ func (s *anchorSession) run(ctx context.Context, tx anchorStore, fresh bool) (re
 		expected := asObject(envelope)
 		if len(expected) != len(authority) || expected["migrationId"] != m.id || expected["sourceGatewayId"] != a.GatewayID ||
 			!sameInt(expected["sourceEpoch"], int64(a.Epoch)) || !sameInt(expected["claimStartedAt"], m.started) {
-			return nil, errAnchorDenied
+			return nil, denyAnchor("authority")
 		}
 	}
 	if s.report && (!sameInt(s.body["assignmentEpoch"], int64(a.Epoch)) || s.body["assignmentState"] != "quiescing") {
-		return nil, errAnchorDenied
+		return nil, denyAnchor("report")
 	}
 	return m.apply(ctx, tx, s, authority)
 }
@@ -100,7 +100,7 @@ func (m *anchorMigration) resolve(ctx context.Context, tx anchorStore, s *anchor
 			return err
 		}
 		if op == nil || op.ID != id || op.Kind != "migrate-user" {
-			return errAnchorDenied
+			return denyAnchor("journal")
 		}
 		uid = stringField(op.Input, "uid")
 		m.op = op
@@ -110,17 +110,17 @@ func (m *anchorMigration) resolve(ctx context.Context, tx anchorStore, s *anchor
 			return err
 		}
 		if a == nil {
-			return errAnchorDenied
+			return denyAnchor("surge-assignment")
 		}
 		uid = a.UID
 	default:
-		return errAnchorDenied
+		return denyAnchor("operation-format")
 	}
 	if requested, ok := s.body["uid"]; ok && requested != uid {
-		return errAnchorDenied
+		return denyAnchor("operation-user")
 	}
 	if !isSafeDocID(uid) || s.uid != "" && s.uid != uid {
-		return errAnchorDenied
+		return denyAnchor("user")
 	}
 	s.uid = uid
 	return nil
@@ -159,7 +159,7 @@ func (m *anchorMigration) crossGateway(ctx context.Context, tx anchorStore, s *a
 	sourceRequest := s.bound.GatewayID == from
 	if !isSafeDocID(from) || !isSafeDocID(to) || from == to || (!sourceRequest && s.bound.GatewayID != to) ||
 		s.user.Gateway.GatewayID != from || s.user.Fences.Migration["operationId"] != op.ID {
-		return errAnchorDenied
+		return denyAnchor("gateway-claim")
 	}
 	source, err := tx.GetGatewayRoot(ctx, from)
 	if err != nil {
@@ -179,7 +179,7 @@ func (m *anchorMigration) crossGateway(ctx context.Context, tx anchorStore, s *a
 	}
 	if source == nil || source.RetirementClaim != nil || next != nil || a == nil || a.UID != s.uid || a.Slug != s.slug ||
 		a.GatewayID != from || a.Epoch < 0 {
-		return errAnchorDenied
+		return denyAnchor("assignment")
 	}
 	m.source = a
 	if op.StartedAt != nil {
@@ -195,7 +195,7 @@ func (m *anchorMigration) crossGateway(ctx context.Context, tx anchorStore, s *a
 			return err
 		}
 		if held {
-			return errAnchorDenied
+			return denyAnchor("import-held")
 		}
 	}
 	released := op.SchedulerHandoffReleased != nil && *op.SchedulerHandoffReleased
@@ -205,22 +205,22 @@ func (m *anchorMigration) crossGateway(ctx context.Context, tx anchorStore, s *a
 	}
 	if a.State != "quiescing" || m.started <= 0 || m.started >= 1<<53 || op.Status != "running" && !stranded ||
 		op.CutoverCommittedAt != nil || !m.claimCurrent(s, to) {
-		return errAnchorDenied
+		return denyAnchor("cutover")
 	}
 	if sourceRequest {
 		if source.GatewayClass != "shared" || released || str(a.UpdatedByOperationID) != op.ID || !m.recoveryIntent(s) {
-			return errAnchorDenied
+			return denyAnchor("shared-export")
 		}
 	} else {
 		if target == nil || target.DesiredStatus != "running" || target.RetirementClaim != nil {
-			return errAnchorDenied
+			return denyAnchor("target")
 		}
 		m.sharedToShared = source.GatewayClass == "shared" && target.GatewayClass == "shared"
 		m.builderToShared = source.GatewayClass == "isolated" && target.GatewayClass == "shared" &&
 			str(source.OwnerUID) == s.uid && str(source.BuilderSlug) == s.slug && str(a.UpdatedByOperationID) == op.ID
 	}
 	if !m.targetAllowed(s, target, sourceRequest) {
-		return errAnchorDenied
+		return denyAnchor("import")
 	}
 	return nil
 }
@@ -303,24 +303,27 @@ func (m *anchorMigration) recoveryIntent(s *anchorSession) bool {
 
 func (m *anchorMigration) isolated(ctx context.Context, tx anchorStore, s *anchorSession, target *platformstate.GatewayRoot) error {
 	op, a, root, rt := m.op, m.source, s.root, s.runtime
-	if s.report || s.body["migration"] != nil ||
-		!middleware.ConfiguredBootstrapAllowed(root, s.bound.GatewayID, s.bound.PodName, s.slug) ||
-		op.Status != "running" || op.CompletedAt != nil || op.CancellationRequestedAt != nil || op.CutoverCommittedAt != nil ||
-		m.started <= 0 || m.started > s.now ||
-		s.user.Fences.Migration["state"] != "moving" || s.user.AccountLifecycle != nil && s.user.AccountLifecycle.Status != "active" ||
+	if s.report || s.body["migration"] != nil || !middleware.ConfiguredBootstrapAllowed(root, s.bound.GatewayID, s.bound.PodName, s.slug) {
+		return denyAnchor("builder-identity")
+	}
+	if op.Status != "running" || op.CompletedAt != nil || op.CancellationRequestedAt != nil || op.CutoverCommittedAt != nil ||
+		m.started <= 0 || m.started > s.now {
+		return denyAnchor("operation-lifetime")
+	}
+	if s.user.Fences.Migration["state"] != "moving" || s.user.AccountLifecycle != nil && s.user.AccountLifecycle.Status != "active" ||
 		target == nil || target.GatewayClass != "shared" || target.DesiredStatus != "running" || target.RetirementClaim != nil ||
 		a.State != "serving" && (a.State != "quiescing" || str(a.UpdatedByOperationID) != op.ID) {
-		return errAnchorDenied
+		return denyAnchor("builder-handoff")
 	}
 	if slug, ok := op.Input["userSlug"]; ok && slug != s.slug {
-		return errAnchorDenied
+		return denyAnchor("owner-slug")
 	}
 	if epoch, ok := s.body["assignmentEpoch"]; ok && !sameInt(epoch, int64(a.Epoch)) {
-		return errAnchorDenied
+		return denyAnchor("epoch")
 	}
 	if alloc := root.Allocation; alloc != nil {
 		if alloc.ClaimedByUID != s.uid || alloc.Generation < 1 || alloc.LeaseID == "" {
-			return errAnchorDenied
+			return denyAnchor("allocation")
 		}
 		return nil
 	}
@@ -328,11 +331,13 @@ func (m *anchorMigration) isolated(ctx context.Context, tx anchorStore, s *ancho
 	observed, ok := integer(k["observedAt"])
 	pods, _ := k["pods"].([]any)
 	if root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || rt.Lifecycle != "serving" ||
-		str(rt.Runtime) != "cluster" || rt.Release != root.DesiredRelease || rt.GatewayID != root.GatewayID ||
-		k["status"] != "ready" && k["status"] != "not-ready" || !ok || observed > s.now || s.now-observed > 180000 ||
+		str(rt.Runtime) != "cluster" || rt.Release != root.DesiredRelease || rt.GatewayID != root.GatewayID {
+		return denyAnchor("builder-release")
+	}
+	if k["status"] != "ready" && k["status"] != "not-ready" || !ok || observed > s.now || s.now-observed > 180000 ||
 		!sameInt(k["totalPods"], 1) || len(pods) != 1 || asObject(pods[0])["uid"] != s.bound.PodUID ||
 		asObject(pods[0])["name"] != s.bound.PodName {
-		return errAnchorDenied
+		return denyAnchor("observation")
 	}
 	all, err := tx.allAssignments(ctx, s.uid)
 	if err != nil {
@@ -340,7 +345,7 @@ func (m *anchorMigration) isolated(ctx context.Context, tx anchorStore, s *ancho
 	}
 	if len(all) != 1 || all[0].UID != s.uid || all[0].GatewayID != a.GatewayID || all[0].Slug != s.slug ||
 		all[0].Epoch != a.Epoch || all[0].State != a.State || str(all[0].UpdatedByOperationID) != str(a.UpdatedByOperationID) {
-		return errAnchorDenied
+		return denyAnchor("sole-assignment")
 	}
 	return nil
 }
