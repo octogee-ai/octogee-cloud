@@ -111,6 +111,7 @@ type cachedReviewEntry struct {
 
 func newTokenReviewClient(caPEM string) *http.Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
 	if caPEM != "" {
 		pool := x509.NewCertPool()
 		if pool.AppendCertsFromPEM([]byte(caPEM)) {

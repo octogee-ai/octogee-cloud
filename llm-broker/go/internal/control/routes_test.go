@@ -366,10 +366,13 @@ func TestInClusterServiceAccountReviewerReusesConnectionsUntilTheCAChanges(t *te
 	}
 }
 
-func TestTokenReviewClientExpiresIdleConnections(t *testing.T) {
+func TestTokenReviewClientExpiresIdleConnectionsAndBypassesProxies(t *testing.T) {
 	tr, ok := newTokenReviewClient("").Transport.(*http.Transport)
 	if !ok || tr.IdleConnTimeout <= 0 || tr.IdleConnTimeout > 90*time.Second {
 		t.Fatalf("expected a bounded idle connection timeout, got %+v", tr)
+	}
+	if tr.Proxy != nil {
+		t.Fatal("expected TokenReview requests to bypass environment proxies")
 	}
 }
 
