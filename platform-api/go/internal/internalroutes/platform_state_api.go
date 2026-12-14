@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
@@ -491,46 +490,7 @@ func registerPlatformWorkspaceAndProjectRoutes(mux *http.ServeMux, deps Platform
 
 func registerPlatformHostAndLedgerRoutes(mux *http.ServeMux, deps PlatformStateAPIDeps) {
 	registerProductHostRoutes(mux, deps)
-	for _, col := range []string{"teams", "users", "bots", "channels", "commands"} {
-		collection := col
-		mux.HandleFunc("POST /mattermost/"+collection+"/ensure", func(w http.ResponseWriter, r *http.Request) {
-			if deps.ChatHost == nil {
-				server.WriteError(w, http.StatusServiceUnavailable, "mattermost_unavailable")
-				return
-			}
-			body, err := server.ReadJSONMap(r)
-			if err != nil {
-				server.WriteError(w, http.StatusBadRequest, "invalid_request")
-				return
-			}
-			switch collection {
-			case "teams":
-				name, _ := body["name"].(string)
-				display, _ := body["displayName"].(string)
-				typ, _ := body["type"].(string)
-				out, err := deps.ChatHost.EnsureTeam(r.Context(), hosts.ChannelTeamSpec{Name: name, DisplayName: display, InviteOnly: typ != "O"})
-				if err != nil {
-					server.WriteError(w, http.StatusBadGateway, "mattermost_failed")
-					return
-				}
-				server.WriteJSON(w, http.StatusOK, out)
-			case "channels":
-				teamID, _ := body["teamId"].(string)
-				name, _ := body["name"].(string)
-				display, _ := body["displayName"].(string)
-				typ, _ := body["type"].(string)
-				out, err := deps.ChatHost.EnsureChannel(r.Context(), hosts.ChannelSpec{TeamID: teamID, Name: name, DisplayName: display, Private: typ == "P"})
-				if err != nil {
-					server.WriteError(w, http.StatusBadGateway, "mattermost_failed")
-					return
-				}
-				server.WriteJSON(w, http.StatusOK, out)
-			default:
-				server.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
-			}
-		})
-	}
-
+	registerMattermostEnsure(mux, deps)
 	mux.HandleFunc("POST /conversations/authorize", func(w http.ResponseWriter, r *http.Request) { authorizeConversation(w, r, deps) })
 	registerProductLedger(mux, deps)
 }

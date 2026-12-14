@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"slices"
 	"sort"
@@ -61,13 +62,25 @@ func (d WorkspaceSessions) Handler() http.Handler {
 	mux.HandleFunc("GET /api/channels/archived", func(w http.ResponseWriter, r *http.Request) { d.session(w, r, "list") })
 	mux.HandleFunc("GET /api/project-home", d.home)
 	mux.HandleFunc("GET /api/project-home/{$}", d.home)
-	return middleware.RequireAuthenticatedUser(d.VerifyToken, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	authenticated := middleware.RequireAuthenticatedUser(d.VerifyToken, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/channels/proj/") {
 			projects.ServeHTTP(w, r)
 			return
 		}
 		mux.ServeHTTP(w, r)
 	}))
+	home := middleware.LimitAuthenticationFailures(authenticated)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if (r.URL.Path == "/api/project-home" || r.URL.Path == "/api/project-home/") && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+			if os.Getenv("PROJECT_HOME_ENABLED") != "true" {
+				server.WriteError(w, http.StatusNotFound, "not-found")
+				return
+			}
+			home.ServeHTTP(w, r)
+			return
+		}
+		authenticated.ServeHTTP(w, r)
+	})
 }
 func sessionValue(p *string) string {
 	if p == nil {

@@ -113,6 +113,12 @@ func newResourceFixture(t *testing.T) *resourceFixture {
 				close(f.block)
 			case <-time.After(5 * time.Second):
 			}
+		case "/plugins/upload":
+			if _, err := io.ReadAll(r.Body); err != nil {
+				close(f.block)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
 		case "/plugins/slow/stream":
 			w.WriteHeader(http.StatusOK)
 			w.(http.Flusher).Flush()
@@ -349,5 +355,29 @@ func TestResourceGivesUpOnAStalledResponse(t *testing.T) {
 	}
 	if _, err := io.ReadAll(resp.Body); err == nil {
 		t.Fatal("client response completed normally after the stall")
+	}
+}
+
+func TestResourceGivesUpOnAStalledUpload(t *testing.T) {
+	f := newResourceFixture(t)
+	srv := httptest.NewServer(f.handler)
+	defer srv.Close()
+	body, stall := io.Pipe()
+	defer stall.Close()
+	go func() { _, _ = stall.Write([]byte("first chunk")) }()
+	req, err := http.NewRequest(http.MethodPost, srv.URL+mobileBase+"/plugins/upload", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+operatorToken)
+	go func() {
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			resp.Body.Close()
+		}
+	}()
+	select {
+	case <-f.block:
+	case <-time.After(3 * time.Second):
+		t.Fatal("stalled upload kept its request open")
 	}
 }

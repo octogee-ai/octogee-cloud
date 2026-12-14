@@ -292,7 +292,7 @@ func NewPublicVoiceHandler(deps VoiceRoutesDeps) http.Handler {
 		if lim != nil {
 			h = lim.Middleware("user", h)
 		}
-		return middleware.RequireAuthenticatedUser(deps.VerifyToken, h)
+		return middleware.LimitAuthenticationFailures(middleware.RequireAuthenticatedUser(deps.VerifyToken, h))
 	}
 	mux.Handle("GET /context/{channelId}", wrap(nil, contextHandler))
 	mux.Handle("POST /ticket", wrap(deps.TicketLimiter, ticketHandler))

@@ -164,6 +164,64 @@ func TestMobileSocketBridgesTheDesktopObserverItWasGranted(t *testing.T) {
 	}
 }
 
+func TestMobileSocketRecordsARotationThatAnswersAfterItsRequestTimedOut(t *testing.T) {
+	f := newPairingFixtureWith(t, 100*time.Millisecond)
+	f.rotation = make(chan struct{})
+	c := f.operator()
+	f.send(c, map[string]any{"type": "req", "id": "r1", "method": "device.token.rotate", "params": map[string]any{"deviceId": f.key.deviceID, "role": "operator"}})
+	<-f.requests
+	if reply := readFrame(t, c); reply["ok"] != false {
+		t.Fatalf("phone received %v before the rotation answered", reply)
+	}
+	close(f.rotation)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		f.broker.mu.Lock()
+		tokens := f.broker.binding.HTTPTokens
+		f.broker.mu.Unlock()
+		if len(tokens) == 1 && tokens[0].Hash == Digest("rotated-operator") {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("a rotation that answered late was never recorded")
+}
+
+func (f *pairingFixture) brokerOps(op string) int {
+	f.broker.mu.Lock()
+	defer f.broker.mu.Unlock()
+	n := 0
+	for _, o := range f.broker.ops {
+		if o == op {
+			n++
+		}
+	}
+	return n
+}
+
+func TestMobileSocketLooksUpTheDefaultConversationOncePerCheck(t *testing.T) {
+	f := newPairingFixtureChecking(t, 400*time.Millisecond)
+	c := f.operator()
+	history := func(id string) {
+		f.send(c, map[string]any{"type": "req", "id": id, "method": "chat.history", "params": map[string]any{"sessionKey": "main"}})
+		<-f.requests
+		if reply := readFrame(t, c); reply["payload"].(map[string]any)["sessionKey"] != "main" {
+			t.Fatalf("phone received %v", reply)
+		}
+	}
+	for _, id := range []string{"h1", "h2", "h3"} {
+		history(id)
+	}
+	if n := f.brokerOps("session"); n != 1 {
+		t.Fatalf("%d session lookups for three requests before a check", n)
+	}
+	time.Sleep(600 * time.Millisecond)
+	history("h4")
+	if n := f.brokerOps("session"); n != 2 {
+		t.Fatalf("%d session lookups after a check", n)
+	}
+}
+
 func TestMobileTransportFinishesARotationWhoseRequestIdIsReused(t *testing.T) {
 	enroll := NewEnrollments()
 	tr := newTransport(&Binding{ID: enrollmentID, DeviceID: "device"}, &pairingBroker{fields: map[string]map[string]any{}}, nil, enroll, time.Now, "https://api.example.test", "/base", func(string) {})
