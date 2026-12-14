@@ -123,7 +123,9 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 			}
 			fields["schedulerHandoff"] = m.handoff()
 			fields["schedulerHandoffReleased"] = false
-			if err := tx.Users.SetFence(ctx, in.UID, "migration", map[string]any{"operationId": op.ID, "state": "preparing", "startedAt": now}, m.ExpectedPreparation()); err != nil {
+			// The broker allows the serving source to converge its activation
+			// manifest during preparation and drain only. Quiescence closes it.
+			if err := tx.Users.SetFence(ctx, in.UID, "migration", map[string]any{"operationId": op.ID, "state": "preparing", "phase": "preparing", "startedAt": now}, m.ExpectedPreparation()); err != nil {
 				return err
 			}
 		} else {
@@ -146,12 +148,19 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 				return err
 			}
 		}
+		if next == drainStep {
+			marker := maps.Clone(m.User.Fences.Migration)
+			marker["phase"] = "waiting"
+			if err := tx.Users.SetFence(ctx, in.UID, "migration", marker, m.User.Fences.Migration); err != nil {
+				return err
+			}
+		}
 		if next == stopStep || next == "" && m.phase == revertStep {
 			marker := any(platformstate.Clear)
 			state := "serving"
 			if next == stopStep {
 				state = "quiescing"
-				marker = map[string]any{"state": "moving", "operationId": op.ID, "startedAt": in.ClaimStartedAt}
+				marker = map[string]any{"state": "moving", "phase": "transferring", "operationId": op.ID, "startedAt": in.ClaimStartedAt}
 			}
 			if err := tx.Users.SetFence(ctx, in.UID, "migration", marker, m.User.Fences.Migration); err != nil {
 				return err
