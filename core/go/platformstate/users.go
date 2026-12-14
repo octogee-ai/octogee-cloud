@@ -1289,6 +1289,11 @@ func (r *AgentStoresRepo) List(ctx context.Context, uid string) ([]AgentStoreRec
 	return out, nil
 }
 
+func (r *AgentStoresRepo) NamesStore(ctx context.Context, schema, storeID string) (bool, error) {
+	rows, err := SelectRecords(ctx, r.session, "builders.agentStores.namesStore", "SELECT uid FROM $schema.agent_stores WHERE schema = $1::text OR store_id = $2::text LIMIT 1", schema, storeID)
+	return len(rows) > 0, err
+}
+
 func (r *AgentStoresRepo) Put(ctx context.Context, uid string, rec AgentStoreRecord) error {
 	storeKey, err := AgentStoreKeyOf(rec)
 	if err != nil {
