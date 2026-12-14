@@ -335,7 +335,10 @@ func New(cfg Config) (*Server, error) {
 	authenticated := func(limits ...auth.UserRequestLimit) func(http.Handler) http.Handler {
 		perUser := auth.NewUserRequestLimits(limits...)
 		return func(next http.Handler) http.Handler {
-			return authFailures.Wrap(requireUID, perUser.Middleware(next))
+			if idProvider == nil {
+				return requireUID(next)
+			}
+			return authFailures.RequireAuthenticatedUID(idProvider, perUser.Middleware(next))
 		}
 	}
 	adminResolver := vmroutes.DefaultAdminAccessResolver(vmroutes.NativeAdminAccessOptions{Getenv: getenv})

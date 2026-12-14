@@ -1,13 +1,10 @@
 package auth
 
 import (
-	"context"
 	"net/http"
 	"strings"
 	"time"
 )
-
-type authSucceededKey struct{}
 
 type AuthenticationFailureLimit struct {
 	failures  *RateLimiter
@@ -18,24 +15,19 @@ func NewAuthenticationFailureLimit(limit int, window time.Duration, trustHops in
 	return &AuthenticationFailureLimit{failures: NewRateLimiter(limit, window), trustHops: trustHops}
 }
 
-func (l *AuthenticationFailureLimit) Wrap(authenticate func(http.Handler) http.Handler, next http.Handler) http.Handler {
-	authenticated := authenticate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if succeeded, ok := r.Context().Value(authSucceededKey{}).(*bool); ok {
-			*succeeded = true
-		}
-		next.ServeHTTP(w, r)
-	}))
+func (l *AuthenticationFailureLimit) RequireAuthenticatedUID(provider UserIdentityProvider, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		client := ClientIP(r, l.trustHops)
 		if l.failures.Exhausted(client) {
 			WriteJSONError(w, http.StatusTooManyRequests, "Too many authentication attempts, please try again later.")
 			return
 		}
-		succeeded := false
-		authenticated.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), authSucceededKey{}, &succeeded)))
-		if !succeeded {
+		authenticated, ok := authenticateBearer(provider, w, r)
+		if !ok {
 			l.failures.Allow(client)
+			return
 		}
+		next.ServeHTTP(w, authenticated)
 	})
 }
 
@@ -83,16 +75,21 @@ func (rule userRequestRule) matches(r *http.Request) bool {
 	if rule.segments == nil {
 		return true
 	}
-	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-	if len(parts) != len(rule.segments) {
-		return false
-	}
+	rest := strings.Trim(r.URL.Path, "/")
 	for i, segment := range rule.segments {
-		if segment != "*" && segment != parts[i] {
+		part := rest
+		if end := strings.IndexByte(rest, '/'); end >= 0 {
+			part, rest = rest[:end], rest[end+1:]
+		} else if i < len(rule.segments)-1 {
+			return false
+		} else {
+			rest = ""
+		}
+		if segment != "*" && segment != part {
 			return false
 		}
 	}
-	return true
+	return rest == ""
 }
 
 func (l *UserRequestLimits) Middleware(next http.Handler) http.Handler {
