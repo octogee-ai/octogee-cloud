@@ -106,10 +106,11 @@ type Server struct {
 	rosterGate     *rollroster.UpgradeGate
 	handler        http.Handler
 
-	mu            sync.Mutex
-	stopFns       []func()
-	egressStarted bool
-	cdpStarted    bool
+	mu                sync.Mutex
+	stopFns           []func()
+	egressStarted     bool
+	cdpStarted        bool
+	chatDemandStarted bool
 }
 
 func gatewayIDFromContext(r *http.Request) string {
@@ -945,6 +946,21 @@ func (s *Server) StartBackground(ctx context.Context) {
 					s.logger.Error("[computer-egress] SOCKS5 listener failed to start; the VM's Chromium has no egress", map[string]any{"err": err.Error()})
 				}
 			}()
+		}
+		s.mu.Unlock()
+	}
+	if brokerURL := strings.TrimSpace(s.getenv("OPENCLAW_RUNTIME_BROKER_URL")); brokerURL != "" && s.gatewayID != "" {
+		s.mu.Lock()
+		if !s.chatDemandStarted {
+			s.chatDemandStarted = true
+			broker := chatproxy.NewHTTPRuntimeBroker(brokerURL, s.gatewayID, nil, "", s.getenv)
+			s.stopFns = append(s.stopFns, chatproxy.StartChatActivityDemand(ctx, broker, s.getenv, func(level, message string) {
+				if level == "info" {
+					s.logger.Info(message)
+					return
+				}
+				s.logger.Warn(message)
+			}))
 		}
 		s.mu.Unlock()
 	}
