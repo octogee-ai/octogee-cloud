@@ -477,33 +477,50 @@ func (g *GiteaGitHost) EnsureOwner(ctx context.Context, workspaceSlug string) er
 		return giteaFail("add-member", memberResp)
 	}
 
+	if _, err := g.createGatewayUserIfMissing(ctx, workspaceSlug); err != nil {
+		return err
+	}
+	return g.addGatewayUserToTeam(ctx, teamID, GiteaGatewayUsername(workspaceSlug))
+}
+
+type gatewayUserEnsured struct {
+	existing *giteaResponse
+	conflict bool
+}
+
+func (g *GiteaGitHost) createGatewayUserIfMissing(ctx context.Context, workspaceSlug string) (gatewayUserEnsured, error) {
 	gwUser := GiteaGatewayUsername(workspaceSlug)
 	gwCheck, err := g.send(ctx, http.MethodGet, "/users/"+url.PathEscape(gwUser), nil, nil)
 	if err != nil {
-		return err
+		return gatewayUserEnsured{}, err
 	}
-	if gwCheck.status == http.StatusNotFound {
-		email, err := PlaceholderEmail(gwUser)
-		if err != nil {
-			return err
-		}
-		createGW, err := g.send(ctx, http.MethodPost, "/admin/users", map[string]any{
-			"username":             gwUser,
-			"email":                email,
-			"password":             randomHex(32),
-			"must_change_password": false,
-			"visibility":           "private",
-		}, nil)
-		if err != nil {
-			return err
-		}
-		if !isStatusOK(createGW.status, http.StatusConflict, http.StatusUnprocessableEntity) {
-			return giteaFail("create-gateway-user", createGW)
-		}
-	} else if !isStatusOK(gwCheck.status) {
-		return giteaFail("check-gateway-user", gwCheck)
+	if isStatusOK(gwCheck.status) {
+		return gatewayUserEnsured{existing: gwCheck}, nil
 	}
+	if gwCheck.status != http.StatusNotFound {
+		return gatewayUserEnsured{}, giteaFail("check-gateway-user", gwCheck)
+	}
+	email, err := PlaceholderEmail(gwUser)
+	if err != nil {
+		return gatewayUserEnsured{}, err
+	}
+	createGW, err := g.send(ctx, http.MethodPost, "/admin/users", map[string]any{
+		"username":             gwUser,
+		"email":                email,
+		"password":             randomHex(32),
+		"must_change_password": false,
+		"visibility":           "private",
+	}, nil)
+	if err != nil {
+		return gatewayUserEnsured{}, err
+	}
+	if !isStatusOK(createGW.status, http.StatusConflict, http.StatusUnprocessableEntity) {
+		return gatewayUserEnsured{}, giteaFail("create-gateway-user", createGW)
+	}
+	return gatewayUserEnsured{conflict: !isStatusOK(createGW.status)}, nil
+}
 
+func (g *GiteaGitHost) addGatewayUserToTeam(ctx context.Context, teamID int64, gwUser string) error {
 	gwMemberResp, err := g.send(ctx, http.MethodPut, fmt.Sprintf("/teams/%d/members/%s", teamID, url.PathEscape(gwUser)), nil, nil)
 	if err != nil {
 		return err
@@ -512,6 +529,92 @@ func (g *GiteaGitHost) EnsureOwner(ctx context.Context, workspaceSlug string) er
 		return giteaFail("add-gateway-member", gwMemberResp)
 	}
 	return nil
+}
+
+func (g *GiteaGitHost) findOrEnsureBuildersTeam(ctx context.Context, slug string) (int64, error) {
+	listResp, err := g.send(ctx, http.MethodGet, "/orgs/"+url.PathEscape(slug)+"/teams", nil, nil)
+	if err != nil {
+		return 0, err
+	}
+	if !isStatusOK(listResp.status) {
+		return 0, giteaFail("list-teams", listResp)
+	}
+	var teams []struct {
+		ID   int64  `json:"id"`
+		Name string `json:"name"`
+	}
+	if json.Unmarshal(listResp.raw, &teams) == nil {
+		for _, t := range teams {
+			if t.Name == giteaBuildersTeam {
+				return t.ID, nil
+			}
+		}
+	}
+	return g.ensureBuildersTeam(ctx, slug)
+}
+
+func (g *GiteaGitHost) ensureGatewayUserInBuildersTeam(ctx context.Context, workspaceSlug, gwUser string) error {
+	teamID, err := g.findOrEnsureBuildersTeam(ctx, workspaceSlug)
+	if err != nil {
+		return err
+	}
+	return g.addGatewayUserToTeam(ctx, teamID, gwUser)
+}
+
+func signInProhibited(user *giteaResponse) bool {
+	record, _ := user.json.(map[string]any)
+	return record["prohibit_login"] == true
+}
+
+func refuseProhibitedHTTPTokenUser(username string) error {
+	return fmt.Errorf("gitea-admin issue-http-token refused: user %s is prohibited from signing in", username)
+}
+
+func (g *GiteaGitHost) assertUserEligibleForHTTPToken(ctx context.Context, username string) error {
+	userResp, err := g.send(ctx, http.MethodGet, "/users/"+url.PathEscape(username), nil, nil)
+	if err != nil {
+		return err
+	}
+	if !isStatusOK(userResp.status) {
+		return giteaFail("check-http-token-user", userResp)
+	}
+	if signInProhibited(userResp) {
+		return refuseProhibitedHTTPTokenUser(username)
+	}
+	return nil
+}
+
+func (g *GiteaGitHost) ensureGatewayUserEligibleForHTTPToken(ctx context.Context, workspaceSlug string) (string, error) {
+	if err := g.assertUserEligibleForHTTPToken(ctx, GiteaUsername(workspaceSlug)); err != nil {
+		return "", err
+	}
+	gwUser := GiteaGatewayUsername(workspaceSlug)
+	ensured, err := g.createGatewayUserIfMissing(ctx, workspaceSlug)
+	if err != nil {
+		return "", err
+	}
+	if ensured.existing != nil {
+		if signInProhibited(ensured.existing) {
+			return "", refuseProhibitedHTTPTokenUser(gwUser)
+		}
+		memberCheck, err := g.send(ctx, http.MethodGet, "/orgs/"+url.PathEscape(workspaceSlug)+"/members/"+url.PathEscape(gwUser), nil, nil)
+		if err != nil {
+			return "", err
+		}
+		if memberCheck.status == http.StatusNotFound {
+			return gwUser, g.ensureGatewayUserInBuildersTeam(ctx, workspaceSlug, gwUser)
+		}
+		if !isStatusOK(memberCheck.status, http.StatusNoContent) {
+			return "", giteaFail("check-gateway-member", memberCheck)
+		}
+		return gwUser, nil
+	}
+	if ensured.conflict {
+		if err := g.assertUserEligibleForHTTPToken(ctx, gwUser); err != nil {
+			return "", err
+		}
+	}
+	return gwUser, g.ensureGatewayUserInBuildersTeam(ctx, workspaceSlug, gwUser)
 }
 
 func (g *GiteaGitHost) EnsureRepo(ctx context.Context, workspaceSlug string, role GitRepoRole) error {
@@ -672,7 +775,10 @@ func (g *GiteaGitHost) IssueHTTPToken(ctx context.Context, workspaceSlug string,
 		scopes = []string{"write:repository"}
 	}
 
-	username := GiteaGatewayUsername(workspaceSlug)
+	username, err := g.ensureGatewayUserEligibleForHTTPToken(ctx, workspaceSlug)
+	if err != nil {
+		return nil, err
+	}
 	for page := 1; page <= maxHTTPTokenPages; page++ {
 		listed, err := g.send(ctx, http.MethodGet, fmt.Sprintf("/users/%s/tokens?limit=%d&page=%d", url.PathEscape(username), giteaPageSize, page), nil, basicHeader)
 		if err != nil {
