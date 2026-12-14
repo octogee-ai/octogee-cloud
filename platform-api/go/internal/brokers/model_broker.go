@@ -382,16 +382,7 @@ func (s *PlatformStateTokenStore) RevokeGatewayToken(ctx context.Context, gatewa
 }
 
 func (s *PlatformStateTokenStore) RevokeOwnerGatewayTokens(ctx context.Context, ownerUID, excludeGatewayID string, nowMs int64) error {
-	toks, err := s.Store.Access.ListModelBrokerTokensForOwner(ctx, ownerUID, true)
-	if err != nil {
-		return err
-	}
-	for _, tok := range toks {
-		if tok.GatewayID != excludeGatewayID {
-			_ = s.Store.Access.RevokeModelBrokerToken(ctx, tok.TokenHash, nowMs)
-		}
-	}
-	return nil
+	return s.Store.Access.RevokeOwnerModelBrokerTokensOutsideGateway(ctx, ownerUID, excludeGatewayID, nowMs)
 }
 
 type ModelKeyIssuerDeps struct {

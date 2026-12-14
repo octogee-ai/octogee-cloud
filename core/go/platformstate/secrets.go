@@ -509,20 +509,13 @@ func (r *AccessRepo) GetModelBrokerToken(ctx context.Context, tokenHash string) 
 	return &t, nil
 }
 
-func (r *AccessRepo) ListModelBrokerTokensForOwner(ctx context.Context, ownerUID string, omitRevoked bool) ([]ModelBrokerToken, error) {
-	sqlText := "SELECT * FROM $schema.model_broker_tokens WHERE owner_uid = $1::text ORDER BY token_hash"
-	if omitRevoked {
-		sqlText = "SELECT * FROM $schema.model_broker_tokens WHERE owner_uid = $1::text AND NOT revoked ORDER BY token_hash"
-	}
-	rows, err := SelectRecords(ctx, r.session, "access.modelBrokerTokens.listForOwner", sqlText, ownerUID)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]ModelBrokerToken, 0, len(rows))
-	for _, row := range rows {
-		out = append(out, decodeModelBrokerTokenRow(row))
-	}
-	return out, nil
+func (r *AccessRepo) RevokeOwnerModelBrokerTokensOutsideGateway(ctx context.Context, ownerUID, gatewayID string, nowMs int64) error {
+	_, err := r.session.Exec(ctx, "access.modelBrokerTokens.revokeOwnerOutsideGateway", RecordKey{Aggregate: "model-broker-token", Key: ownerUID},
+		`UPDATE $schema.model_broker_tokens SET revoked = true, revoked_at = $3::bigint
+		 WHERE owner_uid = $1::text AND gateway_id <> $2::text AND NOT revoked
+		   AND (expires_at IS NULL OR expires_at > $3::bigint)`,
+		ownerUID, gatewayID, nowMs)
+	return err
 }
 
 func (r *AccessRepo) CreateModelBrokerToken(ctx context.Context, token ModelBrokerToken) error {

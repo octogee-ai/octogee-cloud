@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -63,14 +64,22 @@ type ByokBrokerDeps struct {
 	Now          func() time.Time
 }
 
+const (
+	agentTokenResponseCacheTTL = 60 * time.Second
+	agentTokenExpirySkew       = time.Second
+)
+
 type tokenIssueFlight struct {
-	done   chan struct{}
-	result map[string]any
-	err    error
+	done       chan struct{}
+	result     map[string]any
+	err        error
+	settled    bool
+	cacheUntil time.Time
 }
 
 type agentTokenCoordinator struct {
 	mu      sync.Mutex
+	now     func() time.Time
 	flights map[string]*tokenIssueFlight
 }
 
@@ -78,6 +87,12 @@ func (c *agentTokenCoordinator) run(key string, fn func() (map[string]any, error
 	c.mu.Lock()
 	if c.flights == nil {
 		c.flights = make(map[string]*tokenIssueFlight)
+	}
+	requestedAt := c.now()
+	for k, f := range c.flights {
+		if f.settled && !requestedAt.Before(f.cacheUntil) {
+			delete(c.flights, k)
+		}
 	}
 	if f, ok := c.flights[key]; ok {
 		c.mu.Unlock()
@@ -89,11 +104,22 @@ func (c *agentTokenCoordinator) run(key string, fn func() (map[string]any, error
 	c.mu.Unlock()
 
 	f.result, f.err = fn()
-	close(f.done)
 
 	c.mu.Lock()
-	delete(c.flights, key)
+	settledAt := c.now()
+	f.cacheUntil = settledAt.Add(agentTokenResponseCacheTTL)
+	if exp, ok := f.result["expiresAt"].(*int64); ok && exp != nil {
+		if expiry := time.UnixMilli(*exp).Add(-agentTokenExpirySkew); expiry.Before(f.cacheUntil) {
+			f.cacheUntil = expiry
+		}
+	}
+	if f.err != nil || !f.cacheUntil.After(settledAt) {
+		delete(c.flights, key)
+	} else {
+		f.settled = true
+	}
 	c.mu.Unlock()
+	close(f.done)
 	return f.result, f.err
 }
 
@@ -150,11 +176,11 @@ func userAllowsInteractive(u *platformstate.PlatformUserRecord) bool {
 
 func NewByokBrokerHandler(deps ByokBrokerDeps) http.Handler {
 	mux := http.NewServeMux()
-	coord := &agentTokenCoordinator{}
 	nowFn := deps.Now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	coord := &agentTokenCoordinator{now: nowFn}
 
 	for _, path := range []string{"/api-key", "/byosub-cred", "/byosub-cred-syncback"} {
 		mux.HandleFunc("POST "+path, deps.credentialRoute)
@@ -336,6 +362,9 @@ func NewByokBrokerHandler(deps ByokBrokerDeps) http.Handler {
 		issueKey := bound.GatewayID + ":" + bound.PodName + ":" + agentID + ":" + provider + ":" + purpose + ":" + user.UID
 		if outbound {
 			issueKey += ":outbound"
+		}
+		if user.Gateway != nil && user.Gateway.GatewayAssignedAt != nil {
+			issueKey += ":" + strconv.FormatInt(*user.Gateway.GatewayAssignedAt, 10)
 		}
 		res, err := coord.run(issueKey, func() (map[string]any, error) {
 			nowMs := nowFn().UnixMilli()
