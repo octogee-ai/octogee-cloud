@@ -267,3 +267,97 @@ func TestChangedProjectSourceFailsOnlyThatProject(t *testing.T) {
 		t.Fatalf("changed project not reported: %q", f.logs)
 	}
 }
+
+func (f *healFixture) projectFixture(t *testing.T, id *int64) string {
+	t.Helper()
+	f.snap.ProjectCheckoutScope = "workspace-and-projects"
+	f.snap.Projects = []BrokerProjectRestore{{ProjectSlug: "app", GiteaRepoName: "workspace", GiteaRepoID: id}}
+	f.mount(t)
+	return filepath.Join(f.workspace, "projects", "app")
+}
+
+func (f *healFixture) setAside(t *testing.T) []string {
+	t.Helper()
+	root := filepath.Join(f.l.OpenClawDir, "git-worktree-quarantine", "alice")
+	entries, err := os.ReadDir(root)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	var contents []string
+	for _, e := range entries {
+		data, _ := os.ReadFile(filepath.Join(root, e.Name(), "content"))
+		contents = append(contents, string(data))
+	}
+	return contents
+}
+
+func (f *healFixture) assertFreshProject(t *testing.T, app string) {
+	t.Helper()
+	if data, _ := os.ReadFile(filepath.Join(app, "content")); string(data) != "test" {
+		t.Fatalf("project kept the old tree: %q", data)
+	}
+	if f.git(app, "status", "--porcelain") != "" {
+		t.Fatal("project differs from its source")
+	}
+	meta := f.l.metadataPath("alice", "app")
+	before, err := os.Lstat(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mount(t)
+	if after, err := os.Lstat(meta); err != nil || !os.SameFile(before, after) || len(f.setAside(t)) != 1 {
+		t.Fatal("second mount after setting the checkout aside was not a no-op")
+	}
+}
+
+func TestProjectWithRepositoryIDAndMissingMetadataIsSetAside(t *testing.T) {
+	f := newHealFixture(t)
+	id := int64(7)
+	app := f.projectFixture(t, &id)
+	if err := os.RemoveAll(f.l.metadataPath("alice", "app")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(app, "content"), "old repository work")
+	f.mount(t)
+	if got := f.setAside(t); len(got) != 1 || got[0] != "old repository work" {
+		t.Fatalf("old tree not set aside: %q", got)
+	}
+	if len(f.logs) != 1 || !strings.Contains(f.logs[0], "PROJECT_REPOSITORY_REPLACED alice/app") {
+		t.Fatalf("replacement not reported: %q", f.logs)
+	}
+	f.assertFreshProject(t, app)
+}
+
+func TestProjectWithForeignRemoteAndNoReceiptIsSetAside(t *testing.T) {
+	f := newHealFixture(t)
+	app := f.projectFixture(t, nil)
+	meta := f.l.metadataPath("alice", "app")
+	if err := os.Remove(meta + ".octogee-trusted-v3"); err != nil {
+		t.Fatal(err)
+	}
+	f.git(app, "config", "--file", filepath.Join(meta, "config"), "remote.origin.url", "https://example.invalid/other.git")
+	writeFile(t, filepath.Join(app, "content"), "other repository work")
+	f.mount(t)
+	if got := f.setAside(t); len(got) != 1 || got[0] != "other repository work" {
+		t.Fatalf("foreign tree not set aside: %q", got)
+	}
+	f.assertFreshProject(t, app)
+}
+
+func TestProjectWithCanonicalRemoteAndGarbledReceiptKeepsTree(t *testing.T) {
+	f := newHealFixture(t)
+	app := f.projectFixture(t, nil)
+	receipt := f.l.metadataPath("alice", "app") + ".octogee-trusted-v3"
+	if err := os.Chmod(receipt, 0600); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, receipt, "garbled\n")
+	writeFile(t, filepath.Join(app, "content"), "unsaved")
+	f.mount(t)
+	if data, _ := os.ReadFile(filepath.Join(app, "content")); string(data) != "unsaved" {
+		t.Fatal("repair replaced user work")
+	}
+	if len(f.setAside(t)) != 0 || readCheckoutFile(receipt) != "octogee-customer-git-v3\ngitea:workspace\n" {
+		t.Fatal("canonical checkout was not repaired in place")
+	}
+}

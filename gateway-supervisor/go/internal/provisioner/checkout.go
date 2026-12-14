@@ -150,12 +150,22 @@ func (l *LifecycleService) canonicalCheckout(ctx context.Context, slug, project,
 	if err != nil || string(data) != "octogee-customer-git-v3\n"+source+"\n" {
 		return false
 	}
+	return originURL(ctx, config) == want
+}
+
+func originURL(ctx context.Context, config string) string {
+	if info, err := os.Lstat(config); err != nil || !info.Mode().IsRegular() || info.Size() > 65536 {
+		return ""
+	}
 	bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(bounded, "git", "config", "--file", config, "--no-includes", "--get-all", "remote.origin.url")
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0"}
 	out, err := cmd.Output()
-	return err == nil && strings.TrimSpace(string(out)) == want
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }
 
 func (l *LifecycleService) ensureWorkspaceRepo(ctx context.Context, snap *BrokerUserSnapshot) error {
@@ -256,6 +266,28 @@ func (l *LifecycleService) quarantineGitEntry(slug, target, path string) error {
 	})
 }
 
+func (l *LifecycleService) setCheckoutAside(slug, project, dir, reason string) error {
+	if _, err := os.Lstat(dir); os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	root := filepath.Join(l.OpenClawDir, "git-worktree-quarantine")
+	for _, d := range []string{root, filepath.Join(root, slug)} {
+		if err := checkoutDirectory(d); err != nil {
+			return err
+		}
+	}
+	dest := filepath.Join(root, slug, project+"-"+rand.Text())
+	if err := os.Rename(dir, dest); err != nil {
+		return err
+	}
+	if l.Log != nil {
+		l.Log(fmt.Sprintf("⚠ [git] %s; set aside at %s", reason, dest))
+	}
+	return nil
+}
+
 func (l *LifecycleService) ensureCheckout(ctx context.Context, slug, dir string, p BrokerProjectRestore) error {
 	target := l.metadataPath(slug, p.ProjectSlug)
 	repo := p.GiteaRepoName
@@ -308,6 +340,7 @@ func (l *LifecycleService) ensureCheckout(ctx context.Context, slug, dir string,
 		if !l.Isolated || l.BuilderSlug != slug {
 			return errors.New("GitHub checkout requires the configured owner")
 		}
+		remote = "https://github.com/" + p.RepoSource.Owner + "/" + p.RepoSource.Repo + ".git"
 	} else {
 		if checkpoint == nil && !checkoutName.MatchString(repo) {
 			return errors.New("invalid Gitea repository")
@@ -339,6 +372,21 @@ func (l *LifecycleService) ensureCheckout(ctx context.Context, slug, dir string,
 			heal = true
 		} else if !os.IsNotExist(err) {
 			return err
+		}
+	}
+	if heal && p.ProjectSlug != "" {
+		reason := ""
+		if info, err := os.Lstat(target); err == nil && info.IsDir() {
+			if originURL(ctx, filepath.Join(target, "config")) != remote {
+				reason = fmt.Sprintf("%s/%s: checkout metadata does not name its canonical source", slug, p.ProjectSlug)
+			}
+		} else if p.GiteaRepoID != nil {
+			reason = fmt.Sprintf("PROJECT_REPOSITORY_REPLACED %s/%s: checkout metadata is missing, project repository is %d", slug, p.ProjectSlug, *p.GiteaRepoID)
+		}
+		if reason != "" {
+			if err := l.setCheckoutAside(slug, p.ProjectSlug, dir, reason); err != nil {
+				return err
+			}
 		}
 	}
 	if heal {
