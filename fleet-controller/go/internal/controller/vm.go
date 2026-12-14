@@ -181,8 +181,15 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 		}
 		return nil
 	}
-	if root.LiveRelease == nil && rt.Release == 0 && rt.Lifecycle == "provisioning" && vm.Status == "TERMINATED" && root.Allocation != nil && strings.HasPrefix(root.Allocation.LeaseID, "operator-") {
-		return d.restartFirstSpot(ctx, root, rt, vm)
+	if root.LiveRelease == nil && rt.Release == 0 && rt.Lifecycle == "provisioning" && root.Allocation != nil && strings.HasPrefix(root.Allocation.LeaseID, "operator-") {
+		// A paused or detached first boot cannot authorize a start. Persist the
+		// actual provider observation independently of restart eligibility.
+		if root.DesiredStatus == "paused" || vm.Status == "TERMINATED" && rt.VM["status"] != vm.Status {
+			return d.recordVM(ctx, root, vm, "observe")
+		}
+		if vm.Status == "TERMINATED" {
+			return d.restartFirstSpot(ctx, root, rt, vm)
+		}
 	}
 	if root.Allocation != nil && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && rt.Release == root.DesiredRelease && rt.VMHome["returnOperationId"] == nil && number(rt.VMInstance["replicas"]) == 1 && (root.DesiredStatus == "paused" || root.DesiredStatus == "running" && rt.VMHome["parkRequestedAt"] != nil) {
 		return d.parkAssignedVM(ctx, root, rt, vm)

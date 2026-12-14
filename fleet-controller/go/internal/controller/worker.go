@@ -138,6 +138,16 @@ func selectOperations(ops []platformstate.OperationRecord, now int64) []platform
 		}
 		return a.ID < b.ID
 	})
+	// Suspension atomically cancels an untouched inbound move after deletion
+	// has detached its source. Do not let the older move starve that claim.
+	suspensions := make(map[string]platformstate.OperationRecord)
+	for _, op := range ops {
+		uid := value(op.InputUID)
+		if op.Kind == "suspend-user" && op.Status == "pending" && op.CancellationRequestedAt == nil && op.StallPark == nil &&
+			(op.NextAttemptAt == nil || *op.NextAttemptAt <= now) && uid != "" && op.Input["uid"] == uid && textField(op.Input, "deletionId") != "" && len(resources(op)) == 1 {
+			suspensions[uid] = op
+		}
+	}
 	busy := map[string]bool{}
 	var selected []platformstate.OperationRecord
 	for _, op := range ops {
@@ -170,6 +180,11 @@ func selectOperations(ops []platformstate.OperationRecord, now int64) []platform
 				continue
 			}
 		case "migrate-user":
+			if suspension, ok := suspensions[value(op.InputUID)]; ok && suspension.CreatedAt >= op.CreatedAt && untouchedOperatorMove(op) {
+				// Reserve the same resources until the transaction commits.
+				op = suspension
+				break
+			}
 			// Older controllers retain their own forward-recovery state after cutover.
 			if op.SchedulerHandoff["forwardRecovery"] != nil && op.Output["sharedMoveVersion"] != "1" {
 				continue
@@ -281,6 +296,9 @@ func (d *deploymentReconciler) advanceOperation(ctx context.Context, op platform
 			root, err := d.store.Gateways.GetRoot(ctx, textField(op.Input, "toGatewayId"))
 			if err != nil {
 				return err
+			}
+			if root != nil && root.DesiredStatus == "paused" && originalMoveTarget(root, op) {
+				return nil
 			}
 			if root != nil && root.GatewayClass == "isolated" && root.DesiredStatus == "running" && root.RetirementClaim == nil && (root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease) {
 				return nil

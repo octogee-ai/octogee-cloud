@@ -17,6 +17,7 @@ func TestSuspendBeforeImmediateErasure(t *testing.T) {
 }
 
 func testAccountErasure(t *testing.T, db *platformstate.Store) {
+	t.Run("first-boot", func(t *testing.T) { testSuspendFirstBoot(t, db) })
 	ctx := t.Context()
 	now := time.Now().Add(-time.Minute)
 	d := deploymentReconciler{store: db, now: func() time.Time { return now }}
