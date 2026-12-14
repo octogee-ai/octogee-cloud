@@ -133,6 +133,12 @@ func (rl *RateLimiter) keyForRequest(r *http.Request, scope string) (string, boo
 			return "platform:" + bound.Actor + ":user:" + user.UID, false
 		}
 		return "user:" + user.UID, false
+	case "user-gateway":
+		user, ok := AuthUserFromContext(r.Context())
+		if !ok || user.UID == "" {
+			return "", true
+		}
+		return "user:" + user.UID + ":gateway:" + r.PathValue("gatewayId"), false
 	case "ip":
 		host, _, err := net.SplitHostPort(r.RemoteAddr)
 		if err != nil || host == "" {
