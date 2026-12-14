@@ -314,9 +314,8 @@ func NewInternalUpstreamProxyMiddleware(opts InternalUpstreamProxyOptions, next 
 			if _, hop := hopByHopHeaders[strings.ToLower(k)]; hop {
 				continue
 			}
-			for _, v := range vals {
-				w.Header().Add(k, v)
-			}
+			// Replace middleware defaults, retaining each upstream value (e.g. Set-Cookie).
+			w.Header()[http.CanonicalHeaderKey(k)] = slices.Clone(vals)
 		}
 		w.WriteHeader(resp.StatusCode)
 		_, _ = io.Copy(w, resp.Body)
