@@ -233,7 +233,7 @@ func (m *MigrationHTTPState) newPublication(ctx context.Context, scope transferS
 		if err != nil {
 			return nil, err
 		}
-		if i > 0 && after.Inode == 0 || i > 1 && before.Inode != 0 {
+		if i > 0 && after.Inode == 0 || i > 1 && before.Inode != 0 && m.bootstrapAgent(ctx, claim, rel) != nil {
 			return nil, errRefuseStage
 		}
 		tx.Moves = append(tx.Moves, publishMove{rel, before, after})
@@ -398,7 +398,7 @@ func (m *MigrationHTTPState) pendingPublication(ctx context.Context, scope trans
 		return nil, errRefuseStage
 	}
 	for i, d := range dirs {
-		if tx.Moves[i].Relative != d || i > 0 && tx.Moves[i].After.Inode == 0 || i > 1 && tx.Moves[i].Before.Inode != 0 {
+		if tx.Moves[i].Relative != d || i > 0 && tx.Moves[i].After.Inode == 0 || i > 1 && tx.Moves[i].Before.Inode != 0 && !claim.sameGateway {
 			return nil, errRefuseStage
 		}
 	}

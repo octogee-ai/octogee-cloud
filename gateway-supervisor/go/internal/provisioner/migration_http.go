@@ -204,7 +204,27 @@ func (m *MigrationHTTPState) HandleFlush(w http.ResponseWriter, r *http.Request,
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "unexpected expectedSystemConfigCommit"})
 		return
 	}
+	var surge *configuredSurge
+	if reason == "migration-converge" && m.finalCandidate != nil && m.Lifecycle != nil && m.Lifecycle.IsConfiguredUser(env.Slug) {
+		if !m.transferMu.TryLock() {
+			busyImport(w)
+			return
+		}
+		defer m.transferMu.Unlock()
+		var err error
+		surge, err = m.surgeAuthority(r.Context(), transferScope{env.MigrationID, env.Slug, "converge"}, false, true)
+		if err != nil || m.receiving != nil {
+			busyImport(w)
+			return
+		}
+	}
 	res, err := m.FlushLocalState(r.Context(), env.Slug, reason, expectedCommit)
+	if surge != nil && err == nil && res["ok"] == true {
+		if res["systemConfigCommit"] != expectedCommit || surge.acceptCommit(r.Context(), expectedCommit) != nil {
+			busyImport(w)
+			return
+		}
+	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "flush failed", "message": err.Error()})
 		return
@@ -687,7 +707,19 @@ func (m *MigrationHTTPState) HandleCompleteSurgeHandoff(w http.ResponseWriter, r
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "surge readiness release failed", "message": "target pod UID mismatch"})
 		return
 	}
-	if err := m.ReadinessGate.Release(parsed.TargetPodUID); err != nil {
+	if m.finalCandidate != nil && m.Lifecycle != nil && m.Lifecycle.Isolated {
+		if !m.transferMu.TryLock() {
+			busyImport(w)
+			return
+		}
+		defer m.transferMu.Unlock()
+		m.freshMu.Lock()
+		defer m.freshMu.Unlock()
+		if m.receiving != nil || m.completeConfiguredSurge(r.Context(), parsed.MigrationID, parsed.TargetPodUID) != nil {
+			busyImport(w)
+			return
+		}
+	} else if err := m.ReadinessGate.Release(parsed.TargetPodUID); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "surge readiness release failed", "message": err.Error()})
 		return
 	}
@@ -1026,6 +1058,11 @@ func (m *MigrationHTTPState) surgeControl(ctx context.Context, req surgeopenclaw
 	if m.receiving != nil && !inspect {
 		return empty, errRefuseStage
 	}
+	if m.finalCandidate != nil && op == "unreserve" {
+		if err := m.undoConfiguredSurge(ctx, req); err != nil {
+			return empty, err
+		}
+	}
 	action := op
 	if inspect {
 		action = "status"
@@ -1065,7 +1102,7 @@ func (m *MigrationHTTPState) surgeControl(ctx context.Context, req surgeopenclaw
 			return empty, err
 		}
 	}
-	if s.Mode != "held" || s.Phase != "held" || target && !matchesFresh(s, req) || !target && !heldSourceFor(s, req) {
+	if s.Mode != "held" || s.Phase != "held" || target && (s.Role != "target" || !matchesFresh(s, req)) || !target && !heldSourceFor(s, req) {
 		return empty, errFresh
 	}
 	return s, nil

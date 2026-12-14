@@ -27,6 +27,7 @@ type rsyncImportSession struct {
 	attemptID, dir, stage string
 	listener              *transferListener
 	finalClaim            *transferClaim
+	surge                 *configuredSurge
 	cleanup               *time.Timer
 }
 
@@ -161,9 +162,19 @@ func (m *MigrationHTTPState) HandlePrepareRsyncImport(w http.ResponseWriter, r *
 		m.receiving = nil
 	}
 	var final *transferClaim
+	var surge *configuredSurge
 	if p.mode == "final" || m.Lifecycle.Isolated {
-		claim, err := m.transferClaim(r.Context(), p.transferScope, false)
-		if err == nil && m.Lifecycle.Isolated {
+		var claim transferClaim
+		var err error
+		if m.configuredSurgeRequest(p) {
+			surge, err = m.surgeAuthority(r.Context(), p.transferScope, false, true)
+			if err == nil {
+				claim = surge.claim
+			}
+		} else {
+			claim, err = m.transferClaim(r.Context(), p.transferScope, false)
+		}
+		if err == nil && m.Lifecycle.Isolated && surge == nil {
 			_, err = m.checkBuilder(r.Context(), p.transferScope, claim, true)
 		}
 		if err != nil || !m.Lifecycle.Isolated && !m.targetTransferAllowed(r.Context(), p.transferScope, claim) {
@@ -182,6 +193,7 @@ func (m *MigrationHTTPState) HandlePrepareRsyncImport(w http.ResponseWriter, r *
 		return
 	}
 	m.receiving.finalClaim = final
+	m.receiving.surge = surge
 	l := m.receiving.listener
 	writeJSON(w, 200, map[string]any{"migrationId": p.migration, "slug": p.slug, "imported": true, "module": "state", "certificatePem": l.cert, "host": l.addr.Addr().String(), "port": l.addr.Port()})
 }
@@ -258,7 +270,7 @@ func (m *MigrationHTTPState) HandleFinishRsyncImport(w http.ResponseWriter, r *h
 	}
 	defer m.transferMu.Unlock()
 	s := m.receiving
-	if s == nil && p.mode == "final" && m.Lifecycle.Isolated {
+	if s == nil && p.mode == "final" && m.Lifecycle.Isolated && !m.configuredSurgeRequest(p) {
 		ack, e := m.retryBuilder(r.Context(), p)
 		if e != nil {
 			busyImport(w)
@@ -271,7 +283,7 @@ func (m *MigrationHTTPState) HandleFinishRsyncImport(w http.ResponseWriter, r *h
 		writeJSON(w, 404, map[string]string{"error": "rsync import session not found"})
 		return
 	}
-	if s.attemptID != p.attemptID {
+	if s.attemptID != p.attemptID || (s.surge != nil) != m.configuredSurgeRequest(p) {
 		busyImport(w)
 		return
 	}
@@ -285,6 +297,23 @@ func (m *MigrationHTTPState) HandleFinishRsyncImport(w http.ResponseWriter, r *h
 			// The retained-source transfer is only legal on a target that
 			// finished normal startup. No live files or roster are touched.
 			busyImport(w)
+			return
+		}
+	}
+	// With optional SSH keys, fleet also finishes a signed transfer when
+	// the source has no keys at all. Cancel an untouched listener and join
+	// it before checking for a concurrent client or unexpected staged data.
+	if p.mode == "keys" && !s.listener.contacted.Load() {
+		s.listener.stop()
+		if !s.listener.contacted.Load() {
+			m.receiving = nil
+			defer s.close()
+			entries, err := os.ReadDir(s.stage)
+			if err != nil || len(entries) != 0 || !m.untouchedTarget(r.Context(), p.slug) || !m.sessionCurrent(r.Context(), s) {
+				busyImport(w)
+				return
+			}
+			p.reply(w, true)
 			return
 		}
 	}
@@ -306,13 +335,19 @@ func (m *MigrationHTTPState) HandleFinishRsyncImport(w http.ResponseWriter, r *h
 		busyImport(w)
 		return
 	}
-	if m.Lifecycle.Isolated {
-		if s.finalClaim == nil || !m.targetTransferAllowed(r.Context(), p.transferScope, *s.finalClaim) || m.stillCurrent(p.transferScope, false, *s.finalClaim)(r.Context()) != nil {
-			busyImport(w)
-			return
-		}
+	if !m.sessionCurrent(r.Context(), s) {
+		busyImport(w)
+		return
 	}
 	if p.mode == "final" {
+		if s.surge != nil {
+			if err := m.finishConfiguredSurge(r.Context(), s); err != nil {
+				busyImport(w)
+				return
+			}
+			p.reply(w, true)
+			return
+		}
 		if err := m.finishShared(r.Context(), p, s); err != nil {
 			busyImport(w)
 			return
@@ -359,7 +394,16 @@ func (m *MigrationHTTPState) HandlePushRsyncState(w http.ResponseWriter, r *http
 			return
 		}
 		defer m.transferMu.Unlock()
-		if m.receiving != nil || p.body["includeActivationManifest"] != true || m.pushShared(r.Context(), p, d) != nil {
+		if m.receiving != nil {
+			busyImport(w)
+			return
+		}
+		if m.configuredSurgeRequest(p) {
+			if m.pushConfiguredSurge(r.Context(), p, d) != nil {
+				busyImport(w)
+				return
+			}
+		} else if p.body["includeActivationManifest"] != true || m.pushShared(r.Context(), p, d) != nil {
 			busyImport(w)
 			return
 		}
@@ -369,6 +413,10 @@ func (m *MigrationHTTPState) HandlePushRsyncState(w http.ResponseWriter, r *http
 	sources, err := m.exportSources(r.Context(), p)
 	if err != nil {
 		writeJSON(w, 409, map[string]string{"error": "source ownership or inventory unavailable"})
+		return
+	}
+	if len(sources) == 0 && p.mode == "keys" {
+		p.reply(w, true)
 		return
 	}
 	if len(sources) == 0 {
@@ -461,4 +509,14 @@ func (m *MigrationHTTPState) transferPaths(p transferScope, claim transferClaim)
 	}
 
 	return sources, nil
+}
+
+func (m *MigrationHTTPState) sessionCurrent(ctx context.Context, s *rsyncImportSession) bool {
+	if !m.Lifecycle.Isolated {
+		return true
+	}
+	if s.surge != nil {
+		return s.surge.current(ctx) == nil
+	}
+	return s.finalClaim != nil && m.targetTransferAllowed(ctx, s.transferScope, *s.finalClaim) && m.stillCurrent(s.transferScope, false, *s.finalClaim)(ctx) == nil
 }

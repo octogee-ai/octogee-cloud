@@ -121,7 +121,7 @@ func (m *MigrationHTTPState) installReceived(ctx context.Context, s *rsyncImport
 	if !m.untouchedTarget(ctx, s.slug) {
 		return errRefuseStage
 	}
-	if m.Lifecycle.Isolated && (s.finalClaim == nil || m.stillCurrent(s.transferScope, false, *s.finalClaim)(ctx) != nil || !m.targetTransferAllowed(ctx, s.transferScope, *s.finalClaim)) {
+	if !m.sessionCurrent(ctx, s) {
 		return errRefuseStage
 	}
 	if s.mode == "pre" {

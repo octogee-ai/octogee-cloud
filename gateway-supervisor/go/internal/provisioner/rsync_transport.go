@@ -20,6 +20,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -39,11 +40,12 @@ func (c transferCredentials) valid() bool {
 }
 
 type transferListener struct {
-	cert   string
-	addr   netip.AddrPort
-	done   chan struct{}
-	cancel context.CancelFunc
-	err    error // published by closing done
+	cert      string
+	addr      netip.AddrPort
+	done      chan struct{}
+	contacted atomic.Bool
+	cancel    context.CancelFunc
+	err       error // published by closing done
 }
 
 func (l *transferListener) stop() {
@@ -109,12 +111,12 @@ func openTransfer(tmp, stage string, bind netip.AddrPort, source netip.Addr, cre
 		defer cancel()
 		defer server.Close()
 		configTLS := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13}
-		l.err = receiveTransfer(ctx, server, configTLS, source, config)
+		l.err = l.receiveTransfer(ctx, server, configTLS, source, config)
 	}()
 	return l, nil
 }
 
-func receiveTransfer(ctx context.Context, listener *net.TCPListener, configTLS *tls.Config, source netip.Addr, config string) error {
+func (l *transferListener) receiveTransfer(ctx context.Context, listener *net.TCPListener, configTLS *tls.Config, source netip.Addr, config string) error {
 	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
 	defer stop()
 	for {
@@ -126,6 +128,7 @@ func receiveTransfer(ctx context.Context, listener *net.TCPListener, configTLS *
 			_ = raw.Close()
 			continue
 		}
+		l.contacted.Store(true)
 		conn := tls.Server(raw, configTLS)
 		handshake, cancel := context.WithTimeout(ctx, 8*time.Second)
 		err = conn.HandshakeContext(handshake)

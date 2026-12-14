@@ -22,7 +22,7 @@ func (m *MigrationHTTPState) sharedCandidate(p transferRequest) bool {
 		return false
 	}
 	if v, ok := p.body["configTransferMode"]; ok && v != ActivationManifestTransfer {
-		return false
+		return m.configuredSurgeRequest(p)
 	}
 	if v, ok := p.body["loadStrategy"]; ok && v != "standard" && v != "expedited" {
 		return false

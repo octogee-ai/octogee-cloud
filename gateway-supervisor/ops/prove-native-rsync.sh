@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Run on a non-root Linux fixture with Go, Node 24, /usr/bin/rsync 3.x and OpenSSL.
+# Run on a non-root Linux fixture with Go, Git, Node 24, /usr/bin/rsync 3.x and OpenSSL.
 # The transfer cases use only disposable directories and loopback sockets.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [[ "$(uname -s)" != Linux || "$EUID" == 0 || ! -x /usr/bin/rsync || ! -x /usr/bin/openssl ]]; then
-  echo 'Use a non-root Linux fixture with rsync and OpenSSL installed.' >&2
+if [[ "$(uname -s)" != Linux || "$EUID" == 0 || ! -x /usr/bin/rsync || ! -x /usr/bin/openssl ]] || ! command -v git >/dev/null; then
+  echo 'Use a non-root Linux fixture with Git, rsync and OpenSSL installed.' >&2
   exit 1
 fi
 peer_dir="$(mktemp -d)"

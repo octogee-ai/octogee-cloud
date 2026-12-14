@@ -145,22 +145,9 @@ func (d *sharedDelivery) verifyAnchors(ctx context.Context, root string, report 
 	if err := d.current(ctx); err != nil {
 		return err
 	}
-	anchors := slices.Clone(d.claim.roster.Anchors)
-	slices.SortFunc(anchors, func(a, b fleetbroker.AgentAnchor) int { return strings.Compare(a.AgentID, b.AgentID) })
-	var ids []string
-	for _, anchor := range anchors {
-		file := runtimerestore.AgentStorePath(root, anchor.AgentID)
-		if err := runtimerestore.AssertUserStorePath(root, file); err != nil {
-			return err
-		}
-		got, err := d.ops.ReadPostgresAgentAnchor(ctx, file)
-		if err != nil || got == nil || got.Schema != anchor.Schema || got.StoreID != anchor.StoreID {
-			return errRefuseStage
-		}
-		if err := runtimerestore.VerifyAgentSchema(ctx, d.ops, *got, anchor.AgentID, d.version, true); err != nil {
-			return err
-		}
-		ids = append(ids, anchor.AgentID)
+	anchors, ids, err := verifyTransferRoster(ctx, root, d.claim.roster.Anchors, d.ops, d.version)
+	if err != nil {
+		return err
 	}
 	if err := d.current(ctx); err != nil {
 		return err
@@ -594,4 +581,25 @@ func (m *MigrationHTTPState) resumeDetached(ctx context.Context, scope transferS
 		return err
 	}
 	return d.a.Complete(ctx)
+}
+
+func verifyTransferRoster(ctx context.Context, root string, roster []fleetbroker.AgentAnchor, ops runtimerestore.AnchorOps, version int) ([]fleetbroker.AgentAnchor, []string, error) {
+	anchors := slices.Clone(roster)
+	slices.SortFunc(anchors, func(a, b fleetbroker.AgentAnchor) int { return strings.Compare(a.AgentID, b.AgentID) })
+	var ids []string
+	for _, anchor := range anchors {
+		file := runtimerestore.AgentStorePath(root, anchor.AgentID)
+		if err := runtimerestore.AssertUserStorePath(root, file); err != nil {
+			return nil, nil, err
+		}
+		got, err := ops.ReadPostgresAgentAnchor(ctx, file)
+		if err != nil || got == nil || got.Schema != anchor.Schema || got.StoreID != anchor.StoreID {
+			return nil, nil, errRefuseStage
+		}
+		if err := runtimerestore.VerifyAgentSchema(ctx, ops, *got, anchor.AgentID, version, true); err != nil {
+			return nil, nil, err
+		}
+		ids = append(ids, anchor.AgentID)
+	}
+	return anchors, ids, nil
 }

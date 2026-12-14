@@ -36,6 +36,13 @@ func (m *MigrationHTTPState) stageSharedSource(ctx context.Context, scope transf
 		return nil, nil, err
 	}
 	handoff.Current = activation.Current
+	if err := m.stageSourceFiles(ctx, claim, stage, sources, handoff); err != nil {
+		return nil, nil, err
+	}
+	return activation, append(sources, activation.TransferSource(stage)), nil
+}
+
+func (m *MigrationHTTPState) stageSourceFiles(ctx context.Context, claim transferClaim, stage string, sources []sourcetransferstage.TransferSource, handoff sourcetransferstage.PostgresHandoff) error {
 	detach := func(ctx context.Context, ids []string) error {
 		if m.finalCandidate != nil {
 			// The source must also be able to resume this exact roster.
@@ -49,7 +56,7 @@ func (m *MigrationHTTPState) stageSharedSource(ctx context.Context, scope transf
 				ops = m.finalCandidate.ops
 			}
 			for _, a := range handoff.Anchors {
-				if err := activation.Current(ctx); err != nil {
+				if err := handoff.Current(ctx); err != nil {
 					return err
 				}
 				target := runtimerestore.PostgresAnchor{StoreID: a.StoreID, Schema: a.Schema}
@@ -57,14 +64,14 @@ func (m *MigrationHTTPState) stageSharedSource(ctx context.Context, scope transf
 					return err
 				}
 			}
-			if err := activation.Current(ctx); err != nil {
+			if err := handoff.Current(ctx); err != nil {
 				return err
 			}
 		}
 		if claim.heldFor != "" {
 			// OpenClaw was already stopped by the supervisor. Issuing an
 			// agents.detach RPC here would wait on a process that cannot reply.
-			return activation.Current(ctx)
+			return handoff.Current(ctx)
 		}
 		if cache := m.Lifecycle.ConfigCache; cache != nil {
 			defer cache.Invalidate()
@@ -73,7 +80,7 @@ func (m *MigrationHTTPState) stageSharedSource(ctx context.Context, scope transf
 			return m.RPC.AgentsDetach(ctx, ids[0])
 		}
 		for batch := range slices.Chunk(ids, 5) {
-			if err := activation.Current(ctx); err != nil {
+			if err := handoff.Current(ctx); err != nil {
 				return err
 			}
 			if err := m.RPC.AgentsDetachMany(ctx, batch); err != nil {
@@ -83,21 +90,21 @@ func (m *MigrationHTTPState) stageSharedSource(ctx context.Context, scope transf
 		return nil
 	}
 	if _, err := handoff.Export(ctx, m.OpenClawDir, stage, sources, detach); err != nil {
-		return nil, nil, err
+		return err
 	}
 	if err := copySharedSources(ctx, stage, sources); err != nil {
-		return nil, nil, err
+		return err
 	}
 	if err := sourcetransferstage.ExportPortableCodex(ctx, sources, stage, m.Log); err != nil {
-		return nil, nil, err
+		return err
 	}
-	if err := activation.Current(ctx); err != nil {
-		return nil, nil, err
+	if err := handoff.Current(ctx); err != nil {
+		return err
 	}
 	for i := range sources {
 		sources[i].Cwd = stage
 	}
-	return activation, append(sources, activation.TransferSource(stage)), nil
+	return nil
 }
 
 // Overlay regular files on the detached snapshot tree without deleting it.
@@ -144,13 +151,21 @@ func (m *MigrationHTTPState) stageSharedTarget(ctx context.Context, scope transf
 		return nil, staleSource
 	}
 	handoff, workspace := m.handoff(scope, claim, stage)
+	if err := m.stageTargetFiles(ctx, scope, stage, landing, handoff); err != nil {
+		return nil, err
+	}
+	// Keep the activation envelope in staging, outside the portable files.
+	return sourcetransferstage.CaptureSharedTarget(ctx, workspace, m.OpenClawDir, source)
+}
+
+func (m *MigrationHTTPState) stageTargetFiles(ctx context.Context, scope transferScope, stage, landing string, handoff sourcetransferstage.PostgresHandoff) error {
 	resolved, err := filepath.EvalSymlinks(landing)
 	if err != nil || resolved != landing || landing == m.OpenClawDir {
-		return nil, errRefuseStage
+		return errRefuseStage
 	}
 	entries, err := os.ReadDir(landing)
 	if err != nil || len(entries) > 0 {
-		return nil, errRefuseStage
+		return errRefuseStage
 	}
 	var sources []sourcetransferstage.TransferSource
 	for _, a := range handoff.Anchors {
@@ -161,23 +176,22 @@ func (m *MigrationHTTPState) stageSharedTarget(ctx context.Context, scope transf
 	if _, err := os.Lstat(filepath.Join(stage, gitDir)); err == nil {
 		sources = append(sources, sourcetransferstage.TransferSource{Cwd: stage, Path: gitDir})
 	} else if !os.IsNotExist(err) {
-		return nil, err
+		return err
 	}
 	if _, _, err := sourcetransferstage.AdmitSourceTree(stage, scope.slug, sources); err != nil {
-		return nil, err
+		return err
 	}
 	if err := handoff.Prepare(ctx, stage, landing); err != nil {
-		return nil, err
+		return err
 	}
 	if err := copySharedSources(ctx, landing, sources); err != nil {
-		return nil, err
+		return err
 	}
 	if err := handoff.PreparePortableCodex(ctx, stage, landing, m.Log); err != nil {
-		return nil, err
+		return err
 	}
 	if !m.untouchedTarget(ctx, scope.slug) {
-		return nil, errRefuseStage
+		return errRefuseStage
 	}
-	// Keep the activation envelope in staging, outside the portable files.
-	return sourcetransferstage.CaptureSharedTarget(ctx, workspace, m.OpenClawDir, source)
+	return nil
 }

@@ -13,6 +13,7 @@ import (
 )
 
 type transferClaim struct {
+	sameGateway      bool
 	heldFor          string
 	assignmentState  string
 	builderClaimedAt int64
