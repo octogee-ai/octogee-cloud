@@ -48,8 +48,8 @@ const (
 	DefaultMutationLimit      = 30
 	DefaultMutationWindow     = 60 * time.Second
 	DashboardErrorEvent       = "octogee-openclaw-dashboard-error"
-	CapabilityHeartbeatFile   = "openclaw-dashboard-bridge.json"
-	CapabilityProtocol        = "octogee-openclaw-dashboard-bridge"
+	CapabilityHeartbeatFile   = "dashboard_bridge.capability.json"
+	CapabilityProtocol        = "openclaw-dashboard-bridge"
 	CapabilityProtocolVersion = 1
 )
 
@@ -2044,7 +2044,7 @@ func StartCapabilityHeartbeat(getenv func(string) string, interval time.Duration
 			"openclawVersion": strings.TrimSpace(st.OpenClawVersion),
 			"openclawForkSha": strings.TrimSpace(st.OpenClawForkSHA),
 			"instanceId":      instID,
-			"observedAt":      time.Now().UTC().Format(time.RFC3339Nano),
+			"observedAt":      time.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
 		})
 		if err := os.WriteFile(tmp, append(payload, '\n'), 0o600); err != nil {
 			return err

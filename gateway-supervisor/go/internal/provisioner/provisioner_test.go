@@ -333,19 +333,24 @@ func TestDashboardObserveAndSnapshotFingerprint(t *testing.T) {
 		t.Fatalf("expected missing dashboard state, got %+v err=%v", obs, err)
 	}
 	capDoc := map[string]any{
-		"protocol":   DashboardBridgeProtocol,
-		"version":    DashboardBridgeProtocolVersion,
+		"protocol":   "openclaw-dashboard-bridge",
+		"version":    1,
 		"revisionId": "gw-1",
 		"instanceId": "inst-12345678",
 		"observedAt": now.Format("2006-01-02T15:04:05.000Z"),
 	}
 	raw, _ := json.Marshal(capDoc)
-	if err := os.WriteFile(filepath.Join(tmp, DashboardBridgeCapabilityFile), raw, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(tmp, "dashboard_bridge.capability.json"), raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	obs2, err := ObserveDashboardControl(tmp, "gw-1", now.UnixMilli()+1000)
 	if err != nil || obs2.DashboardControlState != "ready" {
 		t.Fatalf("expected ready dashboard state, got %+v err=%v", obs2, err)
+	}
+
+	expired, err := ObserveDashboardControl(tmp, "gw-1", now.UnixMilli()+15001)
+	if err != nil || expired.DashboardControlState != "stale" {
+		t.Fatalf("expired capability accepted: %+v err=%v", expired, err)
 	}
 
 	snap1 := &BrokerUserSnapshot{
