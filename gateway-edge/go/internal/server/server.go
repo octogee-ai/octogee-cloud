@@ -686,7 +686,7 @@ func New(cfg Config) (*Server, error) {
 	if mobileBroker == nil {
 		mobileBroker = mobilegateway.NewHTTPBroker(gatewayID, getenv)
 	}
-	mobileSetupH := requireUID(mobilegateway.NewSetupHandler(mobilegateway.Options{
+	mobileSetupH := authenticated(auth.UserRequestLimit{Method: http.MethodPost, Limit: 30})(mobilegateway.NewSetupHandler(mobilegateway.Options{
 		GatewayID: gatewayID,
 		Getenv:    getenv,
 		Broker:    mobileBroker,
