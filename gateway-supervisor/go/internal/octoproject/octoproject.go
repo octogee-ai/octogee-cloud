@@ -22,8 +22,8 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
-	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfiglease"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/workspacegit"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/workspacelease"
 )
 
 const (
@@ -31,7 +31,6 @@ const (
 	manifestObjectSuffix   = ".files/manifest.json"
 	projectManifestFile    = "manifest.json"
 	projectStateDirectory  = ".octogee-state"
-	workspaceMutationLock  = "octogee.workspace-mutation.lock"
 	projectAssetOwnerError = "project asset materialization owner differs"
 	blobDeadline           = 5 * time.Minute
 	manifestMaxBytes       = 10 * 1024 * 1024
@@ -429,44 +428,18 @@ func withMaterializedProjectAssets(root, prefix string, use func(files Manifest)
 	return nil
 }
 
-func projectMutationLeaseGitDir(workspaceDir, usersRoot string) (string, bool, error) {
-	rel, err := filepath.Rel(filepath.Clean(usersRoot), filepath.Clean(workspaceDir))
-	if err != nil {
-		return "", false, nil
-	}
-	parts := strings.Split(rel, string(filepath.Separator))
-	if len(parts) != 3 || parts[1] != "projects" || !slugOrProjectRe.MatchString(parts[0]) || !slugOrProjectRe.MatchString(parts[2]) {
-		return "", false, nil
-	}
-	lockDir := filepath.Join(filepath.Dir(filepath.Clean(usersRoot)), "git-source-switch-locks", parts[0], parts[2]+".git")
-	if err := os.MkdirAll(lockDir, 0o700); err != nil {
-		return "", false, err
-	}
-	return lockDir, true, nil
-}
-
-func acquireWorkspaceMutationLease(workspaceDir, usersRoot string) (*sysconfiglease.SyncLease, error) {
-	gitDir, ok, err := projectMutationLeaseGitDir(workspaceDir, usersRoot)
+func acquireWorkspaceMutationLease(workspaceDir, usersRoot string) (*workspacelease.Lease, error) {
+	lockDir, ok, err := workspacelease.ProjectLockDir(workspaceDir, usersRoot)
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
-		gitDir = filepath.Join(workspaceDir, ".git")
-		info, err := os.Stat(gitDir)
+		lockDir, err = workspacelease.LockDir(workspaceDir, "")
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil, errors.New("workspace git metadata is missing")
-			}
 			return nil, err
 		}
-		if !info.IsDir() {
-			return nil, errors.New("workspace git metadata is not a directory")
-		}
 	}
-	lease, err := sysconfiglease.AcquireSyncLease(sysconfiglease.SyncLeaseOptions{
-		OpenClawDir: gitDir,
-		LockName:    workspaceMutationLock,
-	})
+	lease, err := workspacelease.AcquireAt(lockDir)
 	if err != nil {
 		return nil, err
 	}
@@ -989,15 +962,15 @@ func Run(args []string) int {
 	return RunWithIO(context.Background(), args, Options{})
 }
 
-func AcquireRestoreLease(dir, root, metadata string) (*sysconfiglease.SyncLease, error) {
-	lock, ok, err := projectMutationLeaseGitDir(dir, root)
+func AcquireRestoreLease(dir, root, metadata string) (*workspacelease.Lease, error) {
+	lock, ok, err := workspacelease.ProjectLockDir(dir, root)
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
 		lock = metadata
 	}
-	lease, err := sysconfiglease.AcquireSyncLease(sysconfiglease.SyncLeaseOptions{OpenClawDir: lock, LockName: workspaceMutationLock})
+	lease, err := workspacelease.AcquireAt(lock)
 	if err == nil && lease == nil {
 		return nil, errors.New("workspace restore checkout is already in use")
 	}

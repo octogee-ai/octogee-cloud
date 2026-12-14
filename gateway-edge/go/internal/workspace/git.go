@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/workspacelease"
 )
 
 const (
@@ -41,8 +43,6 @@ var (
 	reservedTeamPrefixes   = []string{"admin", "api", "channel", "claim", "error", "files", "help", "landing", "login", "mfa", "oauth", "plug", "plugins", "post", "signup", "boards", "playbooks"}
 	githubProjectMetaPaths = []string{".files/manifest.json", ".octogee/avatar.svg"}
 	projectAgentWorkParts  = []string{".octogee", "project-agent"}
-	mutationLockMu         sync.Mutex
-	inProcessMutationLocks = map[string]bool{}
 )
 
 type GitErrorCode string
@@ -667,66 +667,21 @@ func RequireCheckoutRepository(dir string, repo CheckoutRepository) *GitError {
 	return nil
 }
 
-func WorkspaceMutationLeaseGitDir(dir string) string {
-	gitPath := filepath.Join(dir, ".git")
-	st, err := os.Lstat(gitPath)
-	if err != nil {
-		return gitPath
-	}
-	if st.Mode().IsRegular() {
-		if raw, err := os.ReadFile(gitPath); err == nil {
-			txt := strings.TrimSpace(string(raw))
-			if strings.HasPrefix(txt, "gitdir: ") {
-				target := strings.TrimSpace(strings.TrimPrefix(txt, "gitdir: "))
-				if !filepath.IsAbs(target) {
-					target = filepath.Join(dir, target)
-				}
-				return target
-			}
-		}
-	}
-	return gitPath
+func AcquireWorkspaceMutationLease(dir string) (func(), bool) {
+	return acquireWorkspaceMutationLease(dir, customersRoot())
 }
 
-func AcquireWorkspaceMutationLease(dir string) (func(), bool) {
+func acquireWorkspaceMutationLease(dir, root string) (func(), bool) {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
-		abs = dir
-	}
-	mutationLockMu.Lock()
-	if inProcessMutationLocks[abs] {
-		mutationLockMu.Unlock()
 		return nil, false
 	}
-	inProcessMutationLocks[abs] = true
-	mutationLockMu.Unlock()
-
-	gitDir := WorkspaceMutationLeaseGitDir(abs)
-	lockPath := filepath.Join(gitDir, "octogee-workspace-mutation.lock")
-	var fileCreated bool
-	if st, err := os.Stat(gitDir); err == nil && st.IsDir() {
-		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err != nil {
-			mutationLockMu.Lock()
-			delete(inProcessMutationLocks, abs)
-			mutationLockMu.Unlock()
-			return nil, false
-		}
-		_ = f.Close()
-		fileCreated = true
+	lease, err := workspacelease.Acquire(abs, root)
+	if err != nil || lease == nil {
+		return nil, false
 	}
-
 	var once sync.Once
-	return func() {
-		once.Do(func() {
-			if fileCreated {
-				_ = os.Remove(lockPath)
-			}
-			mutationLockMu.Lock()
-			delete(inProcessMutationLocks, abs)
-			mutationLockMu.Unlock()
-		})
-	}, true
+	return func() { once.Do(func() { _ = lease.Release() }) }, true
 }
 
 func GitCommit(ctx context.Context, runner GitRunner, dir, message string, author CommitAuthor, excludePaths []string, repo CheckoutRepository) (CommitResult, *GitError) {
@@ -1200,7 +1155,9 @@ func CloneGithubProjectCheckout(ctx context.Context, usersRoot, builderSlug, pro
 		return "", err
 	}
 
-	release, ok := AcquireWorkspaceMutationLease(dest)
+	// The first publication has no checkout metadata. Use the same root
+	// that resolved dest to lock the supervisor's project source switch.
+	release, ok := acquireWorkspaceMutationLease(dest, root)
 	if !ok {
 		return "", errors.New("workspace mutation lease unavailable")
 	}
