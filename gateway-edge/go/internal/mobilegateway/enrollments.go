@@ -13,7 +13,7 @@ type Enrollments struct {
 	sockets    map[string]map[*ws.Conn]string
 	rotations  map[string]int
 	settled    map[string]chan struct{}
-	watchers   map[string]context.CancelFunc
+	watchers   map[string]*watcher
 	latest     map[string]*Binding
 	closing    map[*ws.Conn]bool
 	checkEvery time.Duration
@@ -21,7 +21,11 @@ type Enrollments struct {
 
 func NewEnrollments() *Enrollments {
 	return &Enrollments{sockets: map[string]map[*ws.Conn]string{}, rotations: map[string]int{}, settled: map[string]chan struct{}{},
-		watchers: map[string]context.CancelFunc{}, latest: map[string]*Binding{}, closing: map[*ws.Conn]bool{}, checkEvery: 10 * time.Second}
+		watchers: map[string]*watcher{}, latest: map[string]*Binding{}, closing: map[*ws.Conn]bool{}, checkEvery: 10 * time.Second}
+}
+
+type watcher struct {
+	cancel context.CancelFunc
 }
 
 func (e *Enrollments) register(id string, conn *ws.Conn, broker Broker, rpc RPC) (func(role string), func()) {
@@ -29,9 +33,12 @@ func (e *Enrollments) register(id string, conn *ws.Conn, broker Broker, rpc RPC)
 	defer e.mu.Unlock()
 	if e.sockets[id] == nil {
 		e.sockets[id] = map[*ws.Conn]string{}
+	}
+	if e.watchers[id] == nil {
 		ctx, cancel := context.WithCancel(context.Background())
-		e.watchers[id] = cancel
-		go e.watch(ctx, id, broker, rpc)
+		w := &watcher{cancel: cancel}
+		e.watchers[id] = w
+		go e.watch(ctx, id, w, broker, rpc)
 	}
 	e.sockets[id][conn] = ""
 	setRole := func(role string) {
@@ -49,14 +56,16 @@ func (e *Enrollments) register(id string, conn *ws.Conn, broker Broker, rpc RPC)
 		if len(e.sockets[id]) == 0 {
 			delete(e.sockets, id)
 			delete(e.latest, id)
-			e.watchers[id]()
-			delete(e.watchers, id)
+			if w := e.watchers[id]; w != nil {
+				w.cancel()
+				delete(e.watchers, id)
+			}
 		}
 	}
 	return setRole, release
 }
 
-func (e *Enrollments) watch(ctx context.Context, id string, broker Broker, rpc RPC) {
+func (e *Enrollments) watch(ctx context.Context, id string, w *watcher, broker Broker, rpc RPC) {
 	ticker := time.NewTicker(e.checkEvery)
 	defer ticker.Stop()
 	for {
@@ -65,6 +74,12 @@ func (e *Enrollments) watch(ctx context.Context, id string, broker Broker, rpc R
 			return
 		case <-ticker.C:
 			if err := e.check(ctx, id, broker, rpc); err != nil && ctx.Err() == nil {
+				e.mu.Lock()
+				if e.watchers[id] == w {
+					delete(e.watchers, id)
+				}
+				e.mu.Unlock()
+				w.cancel()
 				e.closeAll(id, "capability-revoked")
 				return
 			}
