@@ -602,7 +602,7 @@ func TestTenantBindingMapsReviewedIdentitiesToTenants(t *testing.T) {
 	wrongAudience := saReview("octogee-cron", false)
 	wrongAudience.Audiences = []string{"some-other-audience"}
 	otherNamespace := saReview("octogee-gw-walter", true)
-	otherNamespace.Namespace = "octogee-test"
+	otherNamespace.Namespace = "another-namespace"
 
 	for _, tc := range []struct {
 		name   string
