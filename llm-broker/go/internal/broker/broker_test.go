@@ -29,8 +29,9 @@ func (pipeAddr) Network() string { return "pipe" }
 func (pipeAddr) String() string  { return "pipe" }
 
 type pipeListener struct {
-	conns  chan net.Conn
-	closed chan struct{}
+	conns     chan net.Conn
+	closed    chan struct{}
+	closeOnce sync.Once
 }
 
 func newPipeListener() *pipeListener {
@@ -47,11 +48,7 @@ func (l *pipeListener) Accept() (net.Conn, error) {
 }
 
 func (l *pipeListener) Close() error {
-	select {
-	case <-l.closed:
-	default:
-		close(l.closed)
-	}
+	l.closeOnce.Do(func() { close(l.closed) })
 	return nil
 }
 
@@ -85,7 +82,6 @@ func newPipeServer(handler http.Handler) (*http.Client, func()) {
 	}
 	return cli, func() {
 		_ = srv.Close()
-		_ = ln.Close()
 	}
 }
 
