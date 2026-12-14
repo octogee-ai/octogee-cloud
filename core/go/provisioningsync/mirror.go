@@ -193,8 +193,12 @@ func (s *Sync) project(ctx context.Context, db *platformstate.Store, u *platform
 	if err != nil {
 		return err
 	}
-	if ws != nil && (ws.OwnerUID != uid || ws.MattermostTeamID != nil && *ws.MattermostTeamID != c.TeamID) {
-		return errConflict
+	// A reserved workspace has an owner but an empty team ID until its first mirror.
+	if ws != nil {
+		team := str(ws.MattermostTeamID)
+		if ws.OwnerUID != uid || team != "" && team != c.TeamID {
+			return errConflict
+		}
 	}
 	member, identity, err := db.Workspaces.MirrorIdentity(ctx, uid, slug)
 	if err != nil {
