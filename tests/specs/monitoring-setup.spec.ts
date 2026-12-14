@@ -102,7 +102,7 @@ describe("monitoring setup", () => {
     expect(chart("Chart.lock")).toContain("grafana");
     expect(readFileSync(resolve(root, "charts/monitoring/charts/grafana-13.0.1.tgz")).length).toBeGreaterThan(0);
 
-    expect(setupMonitoring).toContain('helm upgrade --install grafana "$REPO_DIR/charts/monitoring"');
+    expect(setupMonitoring).toContain('helm upgrade --install grafana "$MONITORING_CHART"');
     expect(setupMonitoring).toContain("--take-ownership");
     expect(setupMonitoring).not.toContain("kubectl apply -f");
     expect(setupMonitoring).not.toContain("kubectl create configmap");
@@ -113,7 +113,7 @@ describe("monitoring setup", () => {
 
   it("recreates Grafana when the as-code dashboard set changes so deletions converge", () => {
     expect(setupMonitoring).toContain("DASHBOARD_CHECKSUM=");
-    expect(setupMonitoring).toContain("charts/monitoring/dashboards");
+    expect(setupMonitoring).toContain('"$MONITORING_CHART/dashboards"');
     expect(setupMonitoring).toContain(
       'grafana.podAnnotations.octogee\\\\.ai/dashboard-checksum=$DASHBOARD_CHECKSUM',
     );
@@ -328,7 +328,7 @@ describe("monitoring setup", () => {
 
   it("waits for the managed rule evaluator after Helm renders ClusterRules", () => {
     const release = setupMonitoring.indexOf(
-      'helm upgrade --install grafana "$REPO_DIR/charts/monitoring"',
+      'helm upgrade --install grafana "$MONITORING_CHART"',
     );
     const evaluatorWait = setupMonitoring.indexOf(
       "deployment/rule-evaluator",
@@ -361,9 +361,8 @@ describe("monitoring setup", () => {
     expect(verifyMonitoring).toContain("networking\\.gke\\.io/managed-certificates");
     expect(verifyMonitoring).toContain("compute backend-services describe");
     expect(verifyMonitoring).toContain(
-      "terraform/environments/control-plane/variables.tf",
+      "control-plane-config.mjs\" monitoring_iap_operator_principal",
     );
-    expect(verifyMonitoring).toContain("monitoring_iap_operator_principal");
     expect(verifyMonitoring).toContain("iap_policy_grants_principal");
     expect(verifyMonitoring).toContain("is_expected_iap_redirect");
   });

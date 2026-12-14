@@ -56,12 +56,12 @@ function deployed(name: string, alerts: Rule[]) {
 
 const MATCHING = [deployed("base-alerts", BASE_RULES), deployed("extra-alerts", EXTRA_RULES), deployed("someone-elses", [])];
 
-function verifyMonitoring(unowned = "", provisioning: Provisioning = { deployed: false }, missing = "", rulesOnCluster: object[] = MATCHING) {
+function verifyMonitoring(unowned = "", provisioning: Provisioning = { deployed: false }, missing = "", rulesOnCluster: object[] = MATCHING, namedChart = false, controlPlaneVariables = "") {
   const root = mkdtempSync(join(tmpdir(), "octogee-verify-monitoring-"));
   roots.push(root);
   const scripts = join(root, "scripts");
   const bin = join(root, "bin");
-  const monitoring = join(root, "charts", "monitoring");
+  const monitoring = namedChart ? join(root, "product", "monitoring") : join(root, "charts", "monitoring");
   mkdirSync(join(scripts, "lib"), { recursive: true });
   mkdirSync(join(monitoring, "dashboards"), { recursive: true });
   mkdirSync(join(monitoring, "files"));
@@ -70,6 +70,7 @@ function verifyMonitoring(unowned = "", provisioning: Provisioning = { deployed:
   copyFileSync(join(repoRoot, "scripts/verify-monitoring.sh"), join(scripts, "verify-monitoring.sh"));
   copyFileSync(join(repoRoot, "scripts/lib/monitoring-collection-filter.mjs"), join(scripts, "lib/monitoring-collection-filter.mjs"));
   copyFileSync(join(repoRoot, "scripts/lib/monitoring-rules.mjs"), join(scripts, "lib/monitoring-rules.mjs"));
+  copyFileSync(join(repoRoot, "scripts/lib/control-plane-config.mjs"), join(scripts, "lib/control-plane-config.mjs"));
   symlinkSync(join(repoRoot, "scripts/node_modules"), join(scripts, "node_modules"));
   writeFileSync(join(monitoring, "dashboards", "smoke.json"), "{}\n");
   writeFileSync(join(monitoring, "files", "gmp-rules.yaml"), rules("base-alerts", BASE_RULES));
@@ -81,7 +82,12 @@ function verifyMonitoring(unowned = "", provisioning: Provisioning = { deployed:
 }
 octogee_deployment_target_field() { printf 'octogee-ns'; }
 `);
-  writeFileSync(join(scripts, "lib/iap-endpoint-health.sh"), "");
+  writeFileSync(join(scripts, "lib/iap-endpoint-health.sh"), `iap_backend_from_ingress_annotation() { printf 'grafana-backend'; }
+is_iap_enabled_backend_json() { :; }
+iap_policy_grants_principal() { printf 'principal %s\\n' "$2" >>"$KUBECTL_LOG"; }
+is_iap_protected_admin_host() { :; }
+is_expected_iap_redirect() { :; }
+`);
   writeFileSync(join(scripts, "lib/grafana-health.sh"), "octogee_verify_grafana_health() { :; }\n");
   for (const command of ["gcloud", "helm", "curl"]) executable(join(bin, command), "#!/usr/bin/env bash\nexit 0\n");
   executable(join(bin, "kubectl"), `#!/usr/bin/env node
@@ -111,16 +117,19 @@ if (args[1] === "clusterrules" && args.includes("json")) { process.stdout.write(
 if (args[1] === "operatorconfig") { process.stdout.write(readFileSync(process.env.FILTER, "utf8")); process.exit(0); }
 if (process.env.UNOWNED === args[2]) process.exit(0);
 const query = args.find((arg) => arg.startsWith("jsonpath="));
+if (query.includes("managed-certificates")) { process.stdout.write("grafana-cert"); process.exit(0); }
 process.stdout.write(query.includes("release-namespace") ? "monitoring" : query.includes("release-name") ? "grafana" : "Helm");
 `);
   const log = join(root, "kubectl.log");
   writeFileSync(log, "");
-  const result = spawnSync("bash", [join(scripts, "verify-monitoring.sh"), "--env=test"], {
+  const result = spawnSync("bash", [join(scripts, "verify-monitoring.sh"), "--env=test", ...(controlPlaneVariables ? ["--iap"] : [])], {
     encoding: "utf8",
     env: {
       ...process.env,
       PATH: `${bin}:${process.env.PATH}`,
       KUBECTL_LOG: log,
+      ...(namedChart ? { OCTOGEE_MONITORING_CHART: monitoring } : {}),
+      ...(controlPlaneVariables ? { OCTOGEE_CONTROL_PLANE_VARIABLES: controlPlaneVariables } : {}),
       FILTER: join(monitoring, "gmp-collection-filter.json"),
       UNOWNED: unowned,
       MISSING: missing,
@@ -142,6 +151,36 @@ describe("verify-monitoring", () => {
     expect(status, output).toBe(0);
     expect(calls).toContain("get clusterrules base-alerts");
     expect(calls).toContain("get clusterrules extra-alerts");
+  });
+
+  it("verifies the chart named by OCTOGEE_MONITORING_CHART", () => {
+    const { status, output, calls } = verifyMonitoring("", { deployed: false }, "", MATCHING, true);
+
+    expect(status, output).toBe(0);
+    expect(calls).toContain("get clusterrules extra-alerts");
+  });
+
+  it("checks the IAP grant for the operator principal declared in the named control-plane variables", () => {
+    const product = mkdtempSync(join(tmpdir(), "octogee-verify-monitoring-product-"));
+    roots.push(product);
+    const variables = join(product, "variables.tf");
+    writeFileSync(variables, `variable "monitoring_iap_operator_principal" {\n  type    = string\n  default = "group:operators@example.test"\n}\n`);
+
+    const { status, output, calls } = verifyMonitoring("", { deployed: false }, "", MATCHING, false, variables);
+
+    expect(status, output).toBe(0);
+    expect(calls).toContain("principal group:operators@example.test\n");
+  });
+
+  it("fails IAP verification when the named control-plane variables are absent", () => {
+    const absent = join(tmpdir(), `octogee-absent-${Date.now()}`, "variables.tf");
+
+    const { status, output, calls } = verifyMonitoring("", { deployed: false }, "", MATCHING, false, absent);
+
+    expect(status).toBe(1);
+    expect(output).toContain("set OCTOGEE_CONTROL_PLANE_VARIABLES");
+    expect(output).toContain("Could not resolve the declared monitoring IAP principal");
+    expect(calls).not.toContain("principal ");
   });
 
   it("fails when a ClusterRules object from an added rule file is not owned by the release", () => {

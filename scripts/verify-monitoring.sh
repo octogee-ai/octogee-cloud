@@ -3,6 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_DIR="$(dirname "$SCRIPT_DIR")"
+MONITORING_CHART="${OCTOGEE_MONITORING_CHART:-$REPO_DIR/charts/monitoring}"
 source "$SCRIPT_DIR/lib/deployment-target.sh"
 source "$SCRIPT_DIR/lib/iap-endpoint-health.sh"
 source "$SCRIPT_DIR/lib/grafana-health.sh"
@@ -129,12 +130,12 @@ while IFS= read -r rules_file; do
   [[ -n "$rules_name" ]] || { echo "No ClusterRules name in $rules_file" >&2; exit 1; }
   assert_release_ownership clusterrules "$rules_name"
   rules_count=$((rules_count + 1))
-done < <(find "$REPO_DIR/charts/monitoring" -path "$REPO_DIR/charts/monitoring/templates" -prune -o -type f -name gmp-rules.yaml -print | sort)
+done < <(find "$MONITORING_CHART" -path "$MONITORING_CHART/templates" -prune -o -type f -name gmp-rules.yaml -print | sort)
 [[ "$rules_count" -gt 0 ]] || { echo "No alert rule sources found" >&2; exit 1; }
 prod_namespace="$(octogee_deployment_target_field --environment=prod namespace)"
 test_namespace="$(octogee_deployment_target_field --environment=test namespace)"
 kubectl get clusterrules --context "$TARGET_KUBE_CONTEXT" -o json |
-  node "$SCRIPT_DIR/lib/monitoring-rules.mjs" "$REPO_DIR/charts/monitoring" "$prod_namespace|$test_namespace"
+  node "$SCRIPT_DIR/lib/monitoring-rules.mjs" "$MONITORING_CHART" "$prod_namespace|$test_namespace"
 for namespace in "$prod_namespace" "$test_namespace"; do
   assert_release_ownership networkpolicy allow-gateway-edge-monitoring-scrape "$namespace"
 done
@@ -171,15 +172,7 @@ if $IAP_ENABLED; then
     echo "IAP is not enabled on Grafana backend service $backend_service" >&2
     exit 1
   }
-  iap_principal="$(node -e '
-const fs = require("node:fs");
-const source = fs.readFileSync(process.argv[1], "utf8");
-const declaration = source.match(/variable\s+"monitoring_iap_operator_principal"\s*\{([\s\S]*?)\n\}/);
-if (!declaration) process.exit(1);
-const matches = [...declaration[1].matchAll(/^\s*default\s*=\s*"([^"]+)"\s*$/gm)];
-if (matches.length !== 1) process.exit(1);
-process.stdout.write(matches[0][1]);
-' "$REPO_DIR/terraform/environments/control-plane/variables.tf")" || {
+  iap_principal="$(node "$SCRIPT_DIR/lib/control-plane-config.mjs" monitoring_iap_operator_principal)" || {
     echo "Could not resolve the declared monitoring IAP principal" >&2
     exit 1
   }
@@ -215,7 +208,7 @@ while IFS= read -r json; do
   name="grafana-dash-$(basename "$json" .json | tr '[:upper:]_' '[:lower:]-')"
   assert_release_ownership configmap "$name" monitoring
   dashboard_count=$((dashboard_count + 1))
-done < <(find "$REPO_DIR/charts/monitoring/dashboards" -type f -name '*.json' -print | sort)
+done < <(find "$MONITORING_CHART/dashboards" -type f -name '*.json' -print | sort)
 [[ "$dashboard_count" -gt 0 ]] || { echo "No Grafana dashboard sources found" >&2; exit 1; }
 
 all_configmaps="$(kubectl get configmap --namespace monitoring --context "$TARGET_KUBE_CONTEXT" \
@@ -229,6 +222,6 @@ while IFS= read -r dashboard; do
 done <<<"$all_configmaps"
 
 actual_filter="$(kubectl get operatorconfig config --namespace gmp-public --context "$TARGET_KUBE_CONTEXT" -o json)"
-node "$SCRIPT_DIR/lib/monitoring-collection-filter.mjs" "$REPO_DIR/charts/monitoring" --verify <<<"$actual_filter"
+node "$SCRIPT_DIR/lib/monitoring-collection-filter.mjs" "$MONITORING_CHART" --verify <<<"$actual_filter"
 
 echo "Monitoring release and gmp-public/config collection filter are healthy for $TARGET_ID"

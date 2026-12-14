@@ -34,10 +34,18 @@ read one field. The file also provides `read_env_file_value`,
 `github_oauth_env_file_for_target` and `github_oauth_verify_redirect`.
 `octogee_deployment_command` forwards arguments to a named installer command.
 Supported names are `package-umbrella-chart`, `verify-secrets`, `verify-env`,
-`teardown-env`, `setup-cloud-sql`, `setup-secrets`, `setup-mattermost`, `setup-gitea` and
+`teardown-env`, `setup-cloud-sql`, `setup-secrets`, `setup-mattermost`, `setup-gitea`,
+`setup-monitoring`, `setup-monitoring-iap`, `verify-monitoring` and
 `reconcile-pvc-snapshot-schedules`. Teardown, setup, reconciliation and repair flags
 can change live resources. Use the [installation guide](../../docs/gke.md)
 and the selected command's help before running them.
+
+Commands that read control-plane settings take the Terraform variables file
+named by `OCTOGEE_CONTROL_PLANE_VARIABLES`. The monitoring commands install and
+verify the chart directory named by `OCTOGEE_MONITORING_CHART`, which defaults to
+this checkout's `charts/monitoring`. A product that adds rules, dashboards or
+collection filters stages a copy of that chart with its own files and names
+the copy. Helm removes from the release any object the named chart does not render.
 
 For an existing installation that predates separate product release manifests,
 run `tsx scripts/distribution/render-release-helm-values.ts <40-character-source-sha>`

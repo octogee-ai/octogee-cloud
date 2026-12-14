@@ -46,6 +46,7 @@ function createHarness({ productFilters = ["{job=\"hosted-controller\"}", "{job=
   const monitoring = join(root, "charts", "monitoring");
   const dashboards = join(monitoring, "dashboards");
   mkdirSync(dashboards, { recursive: true });
+  writeFileSync(join(monitoring, "Chart.yaml"), "name: monitoring\n");
   writeFileSync(join(dashboards, "smoke.json"), "{}\n");
   writeFileSync(join(monitoring, "gmp-collection-filter.json"), JSON.stringify({
     collection: { filter: { matchOneOf: ["{job=\"platform\"}"] } },
@@ -284,6 +285,71 @@ describe("monitoring setup", () => {
       "--set-string grafana.serviceAccount.annotations.iam\\.gke\\.io/gcp-service-account=monitoring-grafana@acme-central.iam.gserviceaccount.com",
     );
     expect(helmCall).not.toContain("iap.domain");
+  });
+
+  it("rolls back a failed upgrade with the Helm 4 flag", () => {
+    const helmCall = runHarness().calls.find((call) => call.startsWith("helm:upgrade")) ?? "";
+
+    expect(helmCall).toContain("--rollback-on-failure");
+    expect(helmCall).not.toContain("--atomic");
+  });
+
+  it("installs the chart and control-plane settings a product names outside the platform tree", () => {
+    const harness = createHarness();
+    rmSync(join(harness.root, "terraform"), { recursive: true });
+    const product = mkdtempSync(join(tmpdir(), "octogee-monitoring-product-"));
+    temporaryDirectories.push(product);
+    const chart = join(product, "monitoring");
+    mkdirSync(join(chart, "dashboards"), { recursive: true });
+    mkdirSync(join(chart, "gmp-collection-filters"));
+    writeFileSync(join(chart, "Chart.yaml"), "name: monitoring\n");
+    writeFileSync(join(chart, "dashboards/product.json"), "{}\n");
+    writeFileSync(join(chart, "gmp-collection-filter.json"), JSON.stringify({
+      collection: { filter: { matchOneOf: ["{job=\"platform\"}"] } },
+    }));
+    writeFileSync(join(chart, "gmp-collection-filters/product.json"), JSON.stringify(["{job=\"product\"}"]));
+    const variables = join(product, "variables.tf");
+    writeFileSync(variables, `variable "project_id" {\n  default = "product-central"\n}\n`);
+
+    const result = spawnSync("bash", [harness.script, "--target=test-west"], {
+      env: {
+        ...process.env,
+        OCTOGEE_MONITORING_CHART: chart,
+        OCTOGEE_CONTROL_PLANE_VARIABLES: variables,
+        OCTOGEE_MONITORING_TEST_LOG: harness.log,
+        OCTOGEE_OPERATOR_CONFIG: harness.operatorConfig,
+        PATH: `${join(harness.root, "bin")}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+      },
+      encoding: "utf8",
+    });
+    const calls = readFileSync(harness.log, "utf8").trim().split("\n");
+    const helmCall = calls.find((call) => call.startsWith("helm:upgrade")) ?? "";
+    const applied = calls.find((call) => call.startsWith("filter:")) ?? "filter:{}";
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(helmCall).toContain(`helm:upgrade --install grafana ${chart} `);
+    expect(helmCall).toContain("monitoring-grafana@product-central.iam.gserviceaccount.com");
+    expect(JSON.parse(applied.slice("filter:".length)).collection.filter.matchOneOf)
+      .toEqual(["{job=\"platform\"}", "{job=\"product\"}"]);
+  });
+
+  it("refuses a named monitoring chart that is not a chart before touching secrets or Helm", () => {
+    const harness = createHarness();
+    const missing = join(harness.root, "absent-chart");
+    const result = spawnSync("bash", [harness.script, "--target=test-west"], {
+      env: {
+        ...process.env,
+        OCTOGEE_MONITORING_CHART: missing,
+        OCTOGEE_MONITORING_TEST_LOG: harness.log,
+        OCTOGEE_OPERATOR_CONFIG: harness.operatorConfig,
+        PATH: `${join(harness.root, "bin")}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+      },
+      encoding: "utf8",
+    });
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain(`No monitoring chart at ${missing} (set OCTOGEE_MONITORING_CHART`);
+    expect(readFileSync(harness.log, { encoding: "utf8", flag: "a+" })).toBe("");
   });
 
   it("passes no compute class to the monitoring Helm release", () => {
