@@ -54,7 +54,7 @@ type PlatformStateAPIStore interface {
 	PutPlatformConfig(ctx context.Context, key string, value map[string]any, updatedBy string, updatedAt any) error
 	GetSizingProfile(ctx context.Context, key string) (map[string]any, error)
 	GetWorkspace(ctx context.Context, slug string) (*platformstate.WorkspaceRecord, error)
-	PutWorkspace(ctx context.Context, rec map[string]any) error
+	ReserveWorkspace(ctx context.Context, rec map[string]any) error
 	DeleteWorkspace(ctx context.Context, slug string) error
 	ListWorkspaceMembers(ctx context.Context, slug string) ([]platformstate.WorkspaceMember, error)
 	PutWorkspaceMember(ctx context.Context, member map[string]any) error
@@ -227,8 +227,8 @@ func (a *FullPlatformStateAdapter) GetWorkspace(ctx context.Context, slug string
 	return a.Store.Workspaces.Get(ctx, slug)
 }
 
-func (a *FullPlatformStateAdapter) PutWorkspace(ctx context.Context, rec map[string]any) error {
-	return a.Store.Workspaces.Put(ctx, rec)
+func (a *FullPlatformStateAdapter) ReserveWorkspace(ctx context.Context, rec map[string]any) error {
+	return a.Store.Workspaces.ReserveWorkspace(ctx, rec)
 }
 
 func (a *FullPlatformStateAdapter) DeleteWorkspace(ctx context.Context, slug string) error {

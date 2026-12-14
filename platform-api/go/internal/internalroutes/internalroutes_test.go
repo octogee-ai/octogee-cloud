@@ -138,7 +138,7 @@ func (m *mockPlatformStore) GetSizingProfile(_ context.Context, key string) (map
 func (m *mockPlatformStore) GetWorkspace(_ context.Context, slug string) (*platformstate.WorkspaceRecord, error) {
 	return m.ws[slug], nil
 }
-func (m *mockPlatformStore) PutWorkspace(_ context.Context, rec map[string]any) error {
+func (m *mockPlatformStore) ReserveWorkspace(_ context.Context, rec map[string]any) error {
 	slug, _ := rec["slug"].(string)
 	owner, _ := rec["ownerUid"].(string)
 	m.ws[slug] = &platformstate.WorkspaceRecord{Slug: slug, OwnerUID: owner}
