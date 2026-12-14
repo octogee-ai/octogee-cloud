@@ -1,0 +1,357 @@
+package provisioner
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
+)
+
+type freshAnchorBroker interface {
+	ReadAgentAnchors(context.Context, fleetbroker.ReadAgentAnchorsInput) (fleetbroker.AgentAnchorsResponse, error)
+	ReportAgentAnchors(context.Context, fleetbroker.ReportAgentAnchorsInput) error
+}
+type freshAnchorOps interface {
+	runtimerestore.AnchorOps
+	TransferTranscripts(context.Context, fleetbroker.AgentAnchor, fleetbroker.AgentAnchor) error
+	QueryWithValues(context.Context, runtimerestore.PostgresAnchor, string, ...string) ([]map[string]any, error)
+}
+type freshStores struct {
+	root      string
+	authority RestoreAuthority
+	ids       []string
+	isolated  bool
+	broker    freshAnchorBroker
+	ops       freshAnchorOps
+	current   func() error
+	sources   []fleetbroker.AgentAnchor
+	previous  map[string]bool
+	bound     bool
+	initial   []fleetbroker.AgentAnchor
+	state     *fleetbroker.GatewayStateAnchor
+	aux       []fleetbroker.AuxiliaryAnchor
+}
+
+var errFreshStore = errors.New("fresh restore cannot establish exclusive target store custody")
+var archiveName = regexp.MustCompile(`^[\w.-]+\.jsonl\.(reset|deleted)\.[\w.:-]+$`)
+
+func (s *freshStores) marker() string {
+	return filepath.Join(s.root, ".fresh-runtime-restore", fmt.Sprintf("%x", sha256.Sum256([]byte(s.authority.MigrationID))))
+}
+func (s *freshStores) retainMarker(create bool) error {
+	a := s.authority
+	path := s.marker()
+	if err := runtimerestore.AssertUserStorePath(s.root, path); err != nil {
+		return err
+	}
+	expected := map[string]any{"attemptId": a.AttemptID, "uid": a.UID, "assignmentEpoch": a.AssignmentEpoch, "agents": s.ids}
+	raw, err := json.Marshal(expected)
+	if err != nil {
+		return err
+	}
+	if create {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			return err
+		}
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err == nil {
+			defer f.Close()
+			if _, err = f.Write(raw); err != nil {
+				return err
+			}
+			return f.Sync()
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return err
+		}
+	}
+	found, err := os.ReadFile(path)
+	var stored map[string]json.RawMessage
+	if err != nil || json.Unmarshal(found, &stored) != nil {
+		return errFreshStore
+	}
+	canonical, err := json.Marshal(stored)
+	if err != nil || !bytes.Equal(canonical, raw) {
+		return errFreshStore
+	}
+	return nil
+}
+
+func (s *freshStores) local(ctx context.Context) ([]fleetbroker.AgentAnchor, error) {
+	count := 0
+	for _, id := range s.ids {
+		path := runtimerestore.AgentStorePath(s.root, id)
+		if err := runtimerestore.AssertUserStorePath(s.root, path); err != nil {
+			return nil, err
+		}
+		for _, ext := range []string{"-wal", "-shm", "-journal"} {
+			if _, err := os.Lstat(path + ext); !errors.Is(err, os.ErrNotExist) {
+				return nil, errFreshStore
+			}
+		}
+		if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
+			count++
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, errFreshStore
+		}
+	}
+	rows, err := runtimerestore.ReadLocalAgentAnchors(ctx, s.ops, s.root, s.ids)
+	if err != nil || len(rows) != count {
+		return nil, errFreshStore
+	}
+	return rows, nil
+}
+
+func fingerprints(id, schema string) []string {
+	return []string{fmt.Sprintf("%x", sha256.Sum256([]byte("id:"+id))), fmt.Sprintf("%x", sha256.Sum256([]byte("schema:"+schema)))}
+}
+
+func (s *freshStores) verify(ctx context.Context, agents []fleetbroker.AgentAnchor, final bool) error {
+	seen := map[string]bool{}
+	owned := func(id, schema string) error {
+		for _, fp := range fingerprints(id, schema) {
+			if seen[fp] || s.previous[fp] {
+				return errFreshStore
+			}
+			seen[fp] = true
+		}
+		rows, err := s.ops.QueryWithValues(ctx, runtimerestore.PostgresAnchor{StoreID: id, Schema: schema}, "SELECT current_user = pg_get_userbyid(nspowner) AS own FROM pg_namespace WHERE nspname = $1", schema)
+		if err != nil || len(rows) != 1 || rows[0]["own"] != true {
+			return errFreshStore
+		}
+		return nil
+	}
+	for _, a := range agents {
+		if !runtimerestore.IsAgentAnchorValid(a) || owned(a.StoreID, a.Schema) != nil {
+			return errFreshStore
+		}
+		if err := runtimerestore.VerifyAgentAnchorInPostgres(ctx, s.ops, a); err != nil {
+			return err
+		}
+	}
+	if !s.isolated {
+		return nil
+	}
+	if err := runtimerestore.AssertUserStorePath(s.root, runtimerestore.LocalStateStorePath(s.root)); err != nil {
+		return err
+	}
+	state, err := runtimerestore.ReadLocalGatewayStateAnchor(ctx, s.ops, s.root)
+	if err != nil || state == nil || owned(state.StoreID, state.Schema) != nil || final && (s.state == nil || *state != *s.state) {
+		return errFreshStore
+	}
+	if err := runtimerestore.VerifyGatewayStateAnchorInPostgres(ctx, s.ops, *state); err != nil {
+		return err
+	}
+	aux, err := runtimerestore.ReadLocalAuxiliaryAnchors(ctx, s.ops, s.root)
+	if err != nil {
+		return err
+	}
+	for _, a := range aux {
+		if err := owned(a.StoreID, a.Schema); err != nil {
+			return err
+		}
+		if err := runtimerestore.VerifyAuxiliaryAnchorInPostgres(ctx, s.ops, a); err != nil {
+			return err
+		}
+	}
+	if final {
+		for _, a := range s.aux {
+			if !slices.Contains(aux, a) {
+				return errFreshStore
+			}
+		}
+	}
+	s.state, s.aux = state, aux
+	return nil
+}
+
+func (s *freshStores) scope() *fleetbroker.FreshRuntimeStoreRestore {
+	a := s.authority
+	return &fleetbroker.FreshRuntimeStoreRestore{MigrationID: a.MigrationID, AssignmentEpoch: a.AssignmentEpoch, AttemptID: a.AttemptID}
+}
+
+func (s *freshStores) prepare(ctx context.Context) error {
+	a := s.authority
+	s.ids = slices.Clone(s.ids)
+	slices.Sort(s.ids)
+	if !a.FreshRuntimeStores || a.UID == "" || a.AttemptID == "" || a.MigrationID == "" || a.AssignmentEpoch < 1 || !slices.Contains(s.ids, "octogee-"+a.Slug+"-coach") {
+		return errFreshStore
+	}
+	for i, id := range s.ids {
+		if !sysconfig.AgentIDBelongsToSlug(id, a.Slug) || i > 0 && s.ids[i-1] == id {
+			return errFreshStore
+		}
+	}
+	if err := s.current(); err != nil {
+		return err
+	}
+	local, err := s.local(ctx)
+	if err != nil {
+		return err
+	}
+	if err := s.retainMarker(len(local) == 0); err != nil {
+		return err
+	}
+	observed, err := s.broker.ReadAgentAnchors(ctx, fleetbroker.ReadAgentAnchorsInput{UID: a.UID, Slug: a.Slug, ConfiguredAgentIDs: s.ids, FreshRuntimeStoreRestore: s.scope()})
+	if err != nil {
+		return err
+	}
+	if observed.SourceAnchorFingerprints == nil || observed.Anchors == nil {
+		return errFreshStore
+	}
+	if observed.FreshRuntimeStoreState == "bound" {
+		s.bound = true
+		slices.SortFunc(observed.Anchors, func(a, b fleetbroker.AgentAnchor) int { return strings.Compare(a.AgentID, b.AgentID) })
+		if len(local) != len(s.ids) || !slices.Equal(local, observed.Anchors) {
+			return errFreshStore
+		}
+	} else if observed.FreshRuntimeStoreState != "staging" && (observed.FreshRuntimeStoreState != "new" || len(local) != 0) || len(observed.Anchors) != 0 || observed.TranscriptSources == nil {
+		return errFreshStore
+	}
+	s.previous = map[string]bool{}
+	for _, v := range observed.SourceAnchorFingerprints {
+		s.previous[v] = true
+	}
+	s.sources = observed.TranscriptSources
+	if len(s.sources) > 0 {
+		if len(s.sources) != len(s.ids) {
+			return errFreshStore
+		}
+		slices.SortFunc(s.sources, func(a, b fleetbroker.AgentAnchor) int { return strings.Compare(a.AgentID, b.AgentID) })
+		for i, row := range s.sources {
+			if row.AgentID != s.ids[i] || !runtimerestore.IsAgentAnchorValid(row) {
+				return errFreshStore
+			}
+			for _, fp := range fingerprints(row.StoreID, row.Schema) {
+				if !s.previous[fp] {
+					return errFreshStore
+				}
+			}
+		}
+	}
+	s.initial = local
+	if err := s.verify(ctx, local, false); err != nil {
+		return err
+	}
+	return s.current()
+}
+
+func (s *freshStores) report(ctx context.Context) error {
+	if err := s.current(); err != nil {
+		return err
+	}
+	if err := s.retainMarker(false); err != nil {
+		return err
+	}
+	agents, err := s.local(ctx)
+	if err != nil || len(agents) != len(s.ids) {
+		return errFreshStore
+	}
+	for _, old := range s.initial {
+		if !slices.Contains(agents, old) {
+			return errFreshStore
+		}
+	}
+	if err := s.verify(ctx, agents, true); err != nil {
+		return err
+	}
+	// Complete history and archive transfer before changing the broker inventory.
+	for i, src := range s.sources {
+		dst := agents[i]
+		if dst.AgentID != src.AgentID {
+			return errFreshStore
+		}
+		if err := s.current(); err != nil {
+			return err
+		}
+		if err := s.ops.TransferTranscripts(ctx, src, dst); err != nil {
+			return err
+		}
+		if err := s.publishArchives(ctx, dst); err != nil {
+			return err
+		}
+	}
+	if err := s.current(); err != nil {
+		return err
+	}
+	latest, err := s.local(ctx)
+	if err != nil || !slices.Equal(latest, agents) {
+		return errFreshStore
+	}
+	if err := s.verify(ctx, agents, true); err != nil {
+		return err
+	}
+	if err := s.current(); err != nil {
+		return err
+	}
+	return s.broker.ReportAgentAnchors(ctx, fleetbroker.ReportAgentAnchorsInput{UID: s.authority.UID, Slug: s.authority.Slug, FreshRuntimeStoreRestore: s.scope(), ConfiguredAgentIDs: s.ids, Anchors: agents, State: s.state, Auxiliary: s.aux})
+}
+
+func (s *freshStores) publishArchives(ctx context.Context, dst fleetbroker.AgentAnchor) error {
+	anchor := runtimerestore.PostgresAnchor{StoreID: dst.StoreID, Schema: dst.Schema}
+	rows, err := s.ops.QueryPostgresStore(ctx, anchor, "SELECT archive_name, archive_sha256 FROM $schema.session_transcript_archives")
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		name, _ := row["archive_name"].(string)
+		if !archiveName.MatchString(name) {
+			return errFreshStore
+		}
+		path := filepath.Join(s.root, "agents", dst.AgentID, "sessions", name)
+		if err := runtimerestore.AssertUserStorePath(s.root, path); err != nil {
+			return err
+		}
+		blob, err := s.ops.QueryWithValues(ctx, anchor, "SELECT encode(archive_blob,'base64') AS data FROM $schema.session_transcript_archives WHERE archive_name = $1", name)
+		if err != nil || len(blob) != 1 {
+			return errFreshStore
+		}
+		encoded, ok := blob[0]["data"].(string)
+		data, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil || !ok || fmt.Sprintf("%x", sha256.Sum256(data)) != row["archive_sha256"] {
+			return errFreshStore
+		}
+		if err := publishArchive(path, data); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func publishArchive(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	stage, err := os.CreateTemp(dir, ".restore-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(stage.Name())
+	_, err = stage.Write(data)
+	if err := errors.Join(err, stage.Close()); err != nil {
+		return err
+	}
+	if err := os.Link(stage.Name(), path); err != nil {
+		if !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		current, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(current, data) {
+			return errFreshStore
+		}
+	}
+	return nil
+}

@@ -425,6 +425,7 @@ describe("product tripwire", () => {
     for (const imageDirectory of [
       "octogee-api/dist/octogee-api/src/project-home",
       "workspace/platform-api/dist/octogee-api/src/project-home",
+      "workspace/platform-api/project-home",
     ]) {
       const unexpectedAsset = `${imageDirectory}/unexpected.css`;
       expect(productFindings([

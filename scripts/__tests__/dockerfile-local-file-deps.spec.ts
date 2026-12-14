@@ -44,7 +44,7 @@ describe("platform image Dockerfiles (pnpm workspaces)", () => {
       expect(source).toContain(`RUN pnpm install --frozen-lockfile --ignore-scripts --filter @octogee/${serviceDir}...`);
       expect(source).toContain(`RUN pnpm install --frozen-lockfile --prod --ignore-scripts --filter @octogee/${serviceDir}...`);
       expect(source).toContain("pnpm --filter @octogee/shared build");
-      expect(source).toContain(`pnpm --filter @octogee/${serviceDir} build`);
+      if (serviceDir !== "platform-api") expect(source).toContain(`pnpm --filter @octogee/${serviceDir} build`);
 
       expect(source).toContain("COPY core/package.json ./core/");
       expect(source).toContain("pnpm --filter @octogee/core build");
@@ -57,15 +57,18 @@ describe("platform image Dockerfiles (pnpm workspaces)", () => {
     },
   );
 
-  it("builds core-testing before platform-api in platform-api/Dockerfile", () => {
+  it("ships the Go platform API with Project Home and only the required Node adapters", () => {
     const source = fs.readFileSync(path.join(root, "platform-api/Dockerfile"), "utf8");
-    const builder = source.split(/^FROM /mu).find((part) => part.split("\n", 1)[0].endsWith(" AS builder")) ?? "";
-    expect(builder).toContain("COPY core-testing/package.json ./core-testing/");
-    expect(builder).toContain("COPY core-testing/tsconfig.json ./core-testing/");
-    expect(builder).toContain("COPY core-testing/src/ ./core-testing/src/");
-    expect(builder).toContain("pnpm --filter @octogee/core-testing build");
-    expect(builder.indexOf("pnpm --filter @octogee/core-testing build"))
-      .toBeLessThan(builder.indexOf("pnpm --filter @octogee/platform-api build"));
+    const runtime = source.split(/^FROM /mu).at(-1)!;
+    expect(source).not.toContain("COPY core-testing/src/");
+    expect(source).not.toContain("pnpm --filter @octogee/core-testing build");
+    expect(source).not.toContain("pnpm --filter @octogee/platform-api build");
+    expect(source).not.toContain("/workspace/platform-api/dist");
+    expect(runtime).toContain("COPY --from=go-builder /out/octogee-api /usr/local/bin/octogee-api");
+    expect(runtime).toContain("COPY platform-api/src/project-home/ ./project-home/");
+    expect(runtime).toContain('import {getConnector} from "@octogee/core/connectors"');
+    expect(runtime).toContain("test -r node_modules/obsidian-headless/cli.js");
+    expect(runtime).toContain('CMD ["/usr/local/bin/octogee-api"]');
   });
 
   it("builds gateway/Dockerfile from pnpm workspace sources without committed dist, package-lock.json, or runtime sources", () => {

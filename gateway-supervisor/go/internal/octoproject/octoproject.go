@@ -658,12 +658,12 @@ func generationHeaderName(storage string) string {
 	return "x-goog-generation"
 }
 
-func readVerifiedBlob(ctx context.Context, client HydrationClient, httpClient *http.Client, slug, blobPath, gcsPath string, size int64, sha256Expected string, consume func([]byte) error) (string, error) {
+func readVerifiedBlob(ctx context.Context, client HydrationClient, httpClient *http.Client, slug, blobPath, gcsPath string, size int64, sha256Expected string, workspace bool, consume func([]byte) error) (string, error) {
 	signed, err := client.BlobMaterializationReadURL(ctx, fleetbroker.BlobMaterializationReadInput{
 		Slug:   slug,
 		Path:   blobPath,
 		Size:   size,
-		SHA256: sha256Expected,
+		SHA256: sha256Expected, Workspace: workspace,
 	})
 	if err != nil {
 		return "", err
@@ -734,7 +734,7 @@ func downloadBlob(ctx context.Context, client HydrationClient, httpClient *http.
 	if err != nil {
 		return err
 	}
-	sha, dlErr := readVerifiedBlob(ctx, client, httpClient, slug, "projects/"+project+"/"+relative, entry.GCSPath, entry.Size, entry.SHA256, func(chunk []byte) error {
+	sha, dlErr := readVerifiedBlob(ctx, client, httpClient, slug, "projects/"+project+"/"+relative, entry.GCSPath, entry.Size, entry.SHA256, false, func(chunk []byte) error {
 		_, werr := f.Write(chunk)
 		return werr
 	})
@@ -1025,4 +1025,47 @@ func RunWithIO(ctx context.Context, args []string, opts Options) int {
 
 func Run(args []string) int {
 	return RunWithIO(context.Background(), args, Options{})
+}
+
+func AcquireRestoreLease(dir, root, metadata string) (*sysconfiglease.SyncLease, error) {
+	lock, ok, err := projectMutationLeaseGitDir(dir, root)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		lock = metadata
+	}
+	lease, err := sysconfiglease.AcquireSyncLease(sysconfiglease.SyncLeaseOptions{OpenClawDir: lock, LockName: workspaceMutationLock})
+	if err == nil && lease == nil {
+		return nil, errors.New("workspace restore checkout is already in use")
+	}
+	return lease, err
+}
+
+func VerifyPinnedBlobs(ctx context.Context, client HydrationClient, httpClient *http.Client, slug, project, contents string) error {
+	if !identity.IsValidUsername(slug) || project != "" && !identity.IsValidProjectID(project) || len(contents) > manifestMaxBytes {
+		return errors.New("invalid pinned workspace manifest scope")
+	}
+	prefix := ""
+	if project != "" {
+		prefix = "projects/" + project + "/"
+	}
+	entries, err := parseManifest(manifestObjectPath(strings.TrimSuffix("customers/"+slug+"/"+prefix, "/")), contents)
+	if err != nil {
+		return err
+	}
+	if len(entries) > maxManifestEntries {
+		return errors.New("pinned workspace manifest exceeds quota")
+	}
+	ctx, cancel := context.WithTimeout(ctx, blobDeadline)
+	defer cancel()
+	for rel, entry := range entries {
+		if client == nil || entry.Size > maxExistingBlobBytes {
+			return errors.New("pinned workspace blob cannot be verified")
+		}
+		if _, err := readVerifiedBlob(ctx, client, httpClient, slug, prefix+rel, entry.GCSPath, entry.Size, entry.SHA256, project == "", nil); err != nil {
+			return err
+		}
+	}
+	return nil
 }

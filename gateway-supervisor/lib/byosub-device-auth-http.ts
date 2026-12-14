@@ -23,7 +23,7 @@ function internalKeyEquals(presented: string, key: string): boolean {
   }
 }
 
-function denied(
+export function denyByosubRequest(
   req: Request,
   res: Response,
   key: string,
@@ -45,7 +45,7 @@ export function createDeviceAuthStartHandler(
 ): RequestHandler {
   const log = deps.log ?? (() => {});
   return async (req, res) => {
-    if (denied(req, res, deps.internalServiceKey)) return;
+    if (denyByosubRequest(req, res, deps.internalServiceKey)) return;
     const agentId = (req.body as { agentId?: unknown } | undefined)?.agentId;
     if (typeof agentId !== "string" || !agentId) {
       res.status(400).json({ error: "agentId required" });
@@ -69,7 +69,7 @@ export function createDeviceAuthStatusHandler(
   deps: DeviceAuthHttpDeps,
 ): RequestHandler {
   return (req, res) => {
-    if (denied(req, res, deps.internalServiceKey)) return;
+    if (denyByosubRequest(req, res, deps.internalServiceKey)) return;
     const out = deps.manager.status(req.params.flowId as string);
     if (!out) {
       res.status(404).json({ error: "flow not found" });

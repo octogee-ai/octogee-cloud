@@ -823,6 +823,7 @@ func (r *RuntimeTracker) UnmarkMounted(slug string) {
 }
 
 type LifecycleService struct {
+	SyncProfiles   profileSyncFunc
 	GatewayID      string
 	GatewayClass   string
 	OpenClawDir    string
@@ -1403,6 +1404,15 @@ func (l *LifecycleService) awaitServiceProvisioning(ctx context.Context, uid, sl
 }
 
 func (l *LifecycleService) applyUserMountConfigPatch(ctx context.Context, snap *BrokerUserSnapshot) error {
+	return l.applyRuntimeMountConfigPatch(ctx, snap, nil)
+}
+
+func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, snap *BrokerUserSnapshot, heldCurrent func() error) error {
+	if heldCurrent != nil {
+		if err := heldCurrent(); err != nil {
+			return err
+		}
+	}
 	agentID := "octogee-" + snap.Slug + "-coach"
 	accountID := snap.Slug + "-coach"
 	_ = os.MkdirAll(filepath.Join(l.AgentsDir, agentID, "agent"), 0o755)
@@ -1479,10 +1489,23 @@ func (l *LifecycleService) applyUserMountConfigPatch(ctx context.Context, snap *
 		return err
 	}
 	bindings := BuildUserBindings(snap.Slug, snap.Channels, snap.ProjectAgents)
+	if heldCurrent != nil {
+		for _, v := range mmAccounts {
+			asMap(v)["enabled"] = false
+		}
+		if err := l.createHeldAgents(ctx, snap.Slug, ownerEntries, heldCurrent); err != nil {
+			return err
+		}
+	}
 
 	_, err = ApplyConfigPatch(ctx, ApplyConfigPatchArgs{
 		LogPrefix: fmt.Sprintf("[add:%s] ", snap.Slug),
 		BuildPatch: func(current any) (any, error) {
+			if heldCurrent != nil {
+				if err := heldCurrent(); err != nil {
+					return nil, err
+				}
+			}
 			preserved := PreserveMountedAgentModels(current, ownerEntries)
 			selection.Mount(preserved)
 			nextAgents := ReplaceUserAgentsInFullAgentList(current, snap.Slug, preserved)
@@ -1540,6 +1563,14 @@ func (l *LifecycleService) applyUserMountConfigPatch(ctx context.Context, snap *
 	})
 	if err != nil {
 		return err
+	}
+	if selection.SubscriptionProvider() != "" && l.SyncProfiles != nil {
+		// A disconnected or expired subscription must not prevent the owner from
+		// mounting the workspace and signing in again. Pushes require a match.
+		if err := l.SyncProfiles(ctx, snap.Slug, ""); err != nil {
+			return err
+		}
+		secretsChanged = true
 	}
 	if secretsChanged {
 		if _, err := l.RPC.SecretsReload(ctx); err != nil {

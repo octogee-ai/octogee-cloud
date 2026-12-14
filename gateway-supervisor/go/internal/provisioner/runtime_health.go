@@ -23,9 +23,9 @@ import (
 )
 
 const (
-	DashboardBridgeCapabilityFile  = "openclaw-dashboard-bridge.json"
-	DashboardBridgeCapabilityTTLMs = 30_000
-	DashboardBridgeProtocol        = "octogee-openclaw-dashboard-bridge"
+	DashboardBridgeCapabilityFile  = "dashboard_bridge.capability.json"
+	DashboardBridgeCapabilityTTLMs = 15_000
+	DashboardBridgeProtocol        = "openclaw-dashboard-bridge"
 	DashboardBridgeProtocolVersion = 1
 	SystemConfigStatusPublishHBMs  = 10_000
 	DashboardClockSkewMs           = 5_000

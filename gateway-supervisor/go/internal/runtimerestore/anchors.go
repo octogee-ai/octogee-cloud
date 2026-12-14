@@ -98,6 +98,10 @@ if (op === 'readAnchor') {
     db.close();
   }
   process.stdout.write('{}');
+} else if (op === 'schedulerOwners') {
+  const db = new DatabaseSync(process.argv[2], { readOnly: true });
+  try { process.stdout.write(JSON.stringify(db.prepare('SELECT DISTINCT agent_id FROM cron_jobs').all())); }
+  finally { db.close(); }
 } else if (op === 'sqliteJournal') {
   const dbPath = process.argv[2];
   const db = new DatabaseSync(dbPath, { readOnly: true });
@@ -107,12 +111,22 @@ if (op === 'readAnchor') {
   } finally {
     db.close();
   }
+} else if (op === 'transferTranscripts') {
+  const req = createRequire(process.env.OCTOGEE_CORE_RESOLVE_FROM || '/octogee/scripts/package.json');
+  const {writeAgentStore, closeAgentStorePools} = req('@octogee/core/agent-postgres');
+  const {transferAgentTranscripts} = req('@octogee/core/agent-transcripts');
+  const [source,destination] = process.argv.slice(2).map(value => JSON.parse(value));
+  try {
+    await writeAgentStore(destination, client => transferAgentTranscripts(client, source, destination));
+  } finally {
+    await closeAgentStorePools();
+  }
 } else if (op === 'queryPg') {
-  const [, storeId, schema, sql] = process.argv.slice(1);
+  const [, storeId, schema, sql, ...values] = process.argv.slice(1);
   const req = createRequire(process.env.OCTOGEE_CORE_RESOLVE_FROM || '/octogee/scripts/package.json');
   const mod = req('@octogee/core/agent-postgres');
   try {
-    const rows = await mod.queryAgentStore({ storeId, schema }, sql);
+    const rows = await mod.queryAgentStore({ storeId, schema }, sql, values);
     process.stdout.write(JSON.stringify({ rows }));
   } catch (err) {
     process.stdout.write(JSON.stringify({ errorCode: err?.code ?? '', errorMessage: err instanceof Error ? err.message : String(err) }));
@@ -222,7 +236,27 @@ func (n NodeAnchorOps) SQLiteHasJournalTable(ctx context.Context, dbPath string)
 }
 
 func (n NodeAnchorOps) QueryPostgresStore(ctx context.Context, anchor PostgresAnchor, sql string) ([]map[string]any, error) {
-	raw, err := n.runNode(ctx, "queryPg", anchor.StoreID, anchor.Schema, sql)
+	return n.QueryWithValues(ctx, anchor, sql)
+}
+
+func (n NodeAnchorOps) TransferTranscripts(ctx context.Context, from, to fleetbroker.AgentAnchor) error {
+	if !IsAgentAnchorValid(from) || !IsAgentAnchorValid(to) || from.AgentID != to.AgentID || from.Schema == to.Schema || from.StoreID == to.StoreID {
+		return errors.New("invalid transcript transfer scope")
+	}
+	src, err := json.Marshal(from)
+	if err != nil {
+		return err
+	}
+	dst, err := json.Marshal(to)
+	if err != nil {
+		return err
+	}
+	_, err = n.runNode(ctx, "transferTranscripts", string(src), string(dst))
+	return err
+}
+
+func (n NodeAnchorOps) QueryWithValues(ctx context.Context, anchor PostgresAnchor, sql string, values ...string) ([]map[string]any, error) {
+	raw, err := n.runNode(ctx, append([]string{"queryPg", anchor.StoreID, anchor.Schema, sql}, values...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -708,4 +742,14 @@ func AgentIDsFromConfig(config map[string]any) []string {
 		}
 	}
 	return ids
+}
+
+func (n NodeAnchorOps) SchedulerOwners(ctx context.Context, file string) ([]map[string]any, error) {
+	raw, err := n.runNode(ctx, "schedulerOwners", file)
+	if err != nil {
+		return nil, err
+	}
+	var rows []map[string]any
+	err = json.Unmarshal(raw, &rows)
+	return rows, err
 }

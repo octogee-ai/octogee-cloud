@@ -280,6 +280,12 @@ func WorkspaceGitHardeningPins() []string {
 		"-c", "core.symlinks=false",
 		"-c", "core.fsmonitor=false",
 		"-c", "gc.auto=0",
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "credential.helper=",
+		"-c", "http.followRedirects=false",
+		"-c", "protocol.allow=never",
+		"-c", "protocol.http.allow=always",
+		"-c", "protocol.https.allow=always",
 	}
 }
 
@@ -344,7 +350,11 @@ func DefaultGitRunner(ctx context.Context, cwd string, args []string, stdin stri
 	cmd := exec.CommandContext(runCtx, "git", WorkspaceGitHardeningPins()...)
 	cmd.Args = append(cmd.Args, args...)
 	cmd.Dir = cwd
-	cmd.Env = WorkspaceGitEnv(envSliceFromOS(), cwd)
+	env, accessErr := workspaceRemoteEnv(runCtx, cwd, args[0], WorkspaceGitEnv(envSliceFromOS(), cwd))
+	if accessErr != nil {
+		return "", &GitError{Code: ErrInternal, Cwd: cwd, Message: accessErr.Error()}
+	}
+	cmd.Env = env
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
@@ -572,6 +582,9 @@ func readGitMetadataText(dir, rel string) (string, bool) {
 }
 
 func checkpointBranchFromDir(dir string) string {
+	if m, managed := customerCheckout(dir); managed && m.bind(dir) {
+		return GithubCheckpointBranch(m.repo)
+	}
 	raw, ok := readGitMetadataText(dir, "octogee-checkpoint-branch")
 	if !ok {
 		return ""
@@ -602,6 +615,9 @@ func IsTrustedGithubUserCheckout(dir string) bool {
 }
 
 func IsTrustedGiteaUserCheckout(dir, repo string) bool {
+	if m, managed := customerCheckout(dir); managed {
+		return m.bind(dir) && m.repo == repo
+	}
 	cfg, ok := readGitMetadataText(dir, "config")
 	if !ok {
 		return false
@@ -623,6 +639,12 @@ func IsTrustedGiteaUserCheckout(dir, repo string) bool {
 
 func RequireCheckoutRepository(dir string, repo CheckoutRepository) *GitError {
 	if repo.Kind == "" {
+		return nil
+	}
+	if m, managed := customerCheckout(dir); managed && repo.Kind == "gitea-project" {
+		if !m.bind(dir) || (repo.ID == nil) != (m.id == nil) || (repo.ID != nil && *repo.ID != *m.id) {
+			return &GitError{Code: ErrRepoMismatch, Cwd: dir, Expected: repo.ID, Recorded: m.id}
+		}
 		return nil
 	}
 	if repo.Kind == "gitea-project" && repo.ID != nil {

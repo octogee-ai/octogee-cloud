@@ -602,47 +602,61 @@ func nativeValidationIssues(exitCode int, stdout []byte) ([]string, error) {
 }
 
 func AssertPrivateRuntimeConfig(openclawDir string, config map[string]any, lookup func(string) string) error {
+	issues, err := privateValidation(context.Background(), openclawDir, config, lookup, false)
+	if err != nil {
+		return err
+	}
+	if len(issues) > 0 {
+		return errors.New("Native rejected the edited runtime config")
+	}
+	return nil
+}
+func privateValidation(ctx context.Context, openclawDir string, config map[string]any, lookup func(string) string, preflight bool) ([]string, error) {
 	if lookup == nil {
 		lookup = os.Getenv
 	}
 	home, err := os.MkdirTemp("", "octogee-durable-config-")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() { _ = os.RemoveAll(home) }()
 	state := filepath.Join(home, ".openclaw")
 	if err := os.MkdirAll(state, 0o700); err != nil {
-		return err
+		return nil, err
 	}
 	for _, runtimeDir := range []string{"extensions", "npm"} {
 		target := filepath.Join(openclawDir, runtimeDir)
 		resolved, err := filepath.EvalSymlinks(target)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if err := os.Symlink(resolved, filepath.Join(state, runtimeDir)); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	configPath := filepath.Join(state, OpenClawConfigFilename)
 	raw, err := json.Marshal(config)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := os.WriteFile(configPath, raw, 0o600); err != nil {
-		return err
+		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, resolveOpenClawBinary(lookup), "config", "validate", "--json")
 	cmd.Dir = state
-	cmd.Env = overrideEnv(map[string]string{
+	env := map[string]string{
 		"HOME":                 home,
 		"OPENCLAW_HOME":        home,
 		"OPENCLAW_OFFLINE":     "1",
 		"OPENCLAW_STATE_DIR":   state,
 		"OPENCLAW_CONFIG_PATH": configPath,
-	})
+	}
+	if preflight {
+		env["OPENCLAW_AGENT_STORE_DSN"] = "postgresql://preflight:preflight@127.0.0.1:1/preflight"
+	}
+	cmd.Env = overrideEnv(env)
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	err = cmd.Run()
@@ -650,17 +664,12 @@ func AssertPrivateRuntimeConfig(openclawDir string, config map[string]any, looku
 	if err != nil {
 		var exitErr *exec.ExitError
 		if !errors.As(err, &exitErr) {
-			return errors.New("Native rejected the edited runtime config")
+			return nil, errors.New("Native rejected the edited runtime config")
 		}
 		code = exitErr.ExitCode()
 	}
-	issues, vErr := nativeValidationIssues(code, stdout.Bytes())
-	if vErr != nil || len(issues) > 0 {
-		return errors.New("Native rejected the edited runtime config")
-	}
-	return nil
+	return nativeValidationIssues(code, stdout.Bytes())
 }
-
 func resolveOpenClawBinary(lookup func(string) string) string {
 	if lookup != nil {
 		if explicit := strings.TrimSpace(lookup("OPENCLAW_BIN")); explicit != "" {

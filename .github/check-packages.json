@@ -78,6 +78,7 @@
       "installs": "shared llm-broker platform-api",
       "builds": "llm-broker",
       "gateway-npm": true,
+      "go": true,
       "run": "cd platform-api\npnpm run typecheck\npnpm test\n"
     },
     {

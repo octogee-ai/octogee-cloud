@@ -9,7 +9,12 @@ const dockerfileOrderingTargets = [
   {
     file: "platform-api/Dockerfile",
     depsMarker: "RUN pnpm install --frozen-lockfile --ignore-scripts --filter @octogee/platform-api...",
-    sourceMarker: "COPY platform-api/src/ ./platform-api/src/",
+    sourceMarker: "COPY core/src/ ./core/src/",
+  },
+  {
+    file: "platform-api/Dockerfile",
+    depsMarker: "RUN cd platform-api/go && go mod download",
+    sourceMarker: "COPY platform-api/go/ ./platform-api/go/",
   },
   {
     file: "fleet-controller/Dockerfile",

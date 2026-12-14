@@ -51,6 +51,7 @@ import {
 import {
   authorityBelongsToUser,
   authorizedAgentSources,
+  finalSourceAnchorReader,
   retainedSourceExport,
   maybeMaterializeActivationManifest,
 } from "./retained-source.js";
@@ -361,8 +362,8 @@ async function sharedSourceExportPaths(deps: MigrationHandlerDeps, body: PushRsy
   return [...files, ...agents];
 }
 
-async function isolatedSourceExportPaths(deps: MigrationHandlerDeps, body: PushRsyncStateRequestBody) {
-  const readAnchors = deps.adapter.sourceMigrationAgentAnchors;
+async function isolatedSourceExportPaths(deps: MigrationHandlerDeps, body: PushRsyncStateRequestBody, sourceHeld: boolean) {
+  const readAnchors = finalSourceAnchorReader(deps, body, sourceHeld);
   if (!readAnchors) throw new Error("Isolated source export requires current migration anchor authority");
   const listed = await deps.adapter.listExportPaths(body.slug);
   const authority = await readAnchors(body.slug, body.migrationId);
@@ -393,10 +394,10 @@ async function assertSourceHoldsAuthorizedAgents(deps: MigrationHandlerDeps, bod
   }
 }
 
-function finalSourceExportPaths(deps: MigrationHandlerDeps, body: PushRsyncStateRequestBody) {
+function finalSourceExportPaths(deps: MigrationHandlerDeps, body: PushRsyncStateRequestBody, sourceHeld: boolean) {
   const isolated = deps.adapter.isIsolatedGateway?.();
   if (isolated === false) return sharedSourceExportPaths(deps, body);
-  if (isolated === true) return isolatedSourceExportPaths(deps, body);
+  if (isolated === true) return isolatedSourceExportPaths(deps, body, sourceHeld);
   return deps.adapter.listExportPaths(body.slug);
 }
 
@@ -409,7 +410,7 @@ async function sourceExportInventory(deps: MigrationHandlerDeps, body: PushRsync
   }) : null;
   const retained = retainedManifest?.sourceWorkspaceIdentities ? await retainedSourceExport(deps, body, signal, sourceHeld) : null;
   const allSources = retained?.sources ?? (mode === "final"
-    ? await finalSourceExportPaths(deps, body)
+    ? await finalSourceExportPaths(deps, body, sourceHeld)
     : await deps.adapter.listExportPaths(body.slug));
   const sources = sourcesForPushMode(allSources, body.slug, mode);
   const postgres = mode === "final" ? retained?.postgres ?? await planPostgresAgentExport(sources, signal) : [];

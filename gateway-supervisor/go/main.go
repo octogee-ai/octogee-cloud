@@ -71,10 +71,10 @@ var subcommands = map[string]runnerFn{
 	"prestop-flush":                             prestopflush.RunCommand,
 	"gateway-boot":                              gatewayboot.Run,
 	"surge-openclaw-supervisor":                 surgeopenclaw.Run,
+	"sync-subscription-profiles":                provisioner.RunProfileSync,
 	"held-native-offline-maintenance":           heldnativeoffline.Run,
 	"prepare-openclaw-sqlite-journals":          sqlitejournals.Run,
 	"pre-boot-config":                           prebootconfig.Run,
-	"provisioner":                               provisioner.Run,
 }
 
 func resolveDispatch(argv []string) (runnerFn, []string, int, bool) {
