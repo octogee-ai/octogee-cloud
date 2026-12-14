@@ -17,10 +17,13 @@ import (
 func TestProjectSaveWaitsForItsRestore(t *testing.T) {
 	const checkout = "0b7f2d4e-1c3a-4f5b-8d6e-9a0b1c2d3e4f"
 	for _, tc := range []struct {
-		name     string
-		receipt  bool
-		wantSave bool
+		name                                   string
+		receipt, missingID, corruptID, changed bool
+		wantSave                               bool
 	}{
+		{name: "missing checkout identity", receipt: true, missingID: true},
+		{name: "invalid checkout identity", receipt: true, corruptID: true},
+		{name: "changed manifest after restore", receipt: true, changed: true, wantSave: true},
 		{name: "restore pending", receipt: false, wantSave: false},
 		{name: "restore ready", receipt: true, wantSave: true},
 	} {
@@ -32,8 +35,21 @@ func TestProjectSaveWaitsForItsRestore(t *testing.T) {
 				t.Fatal(err)
 			}
 			identity, _ := json.Marshal(map[string]any{"version": 1, "id": checkout})
-			if err := os.WriteFile(filepath.Join(dir, ".git", "octogee-checkout.json"), identity, 0o600); err != nil {
-				t.Fatal(err)
+			if tc.corruptID {
+				identity = []byte("{}")
+			}
+			if !tc.missingID {
+				if err := os.WriteFile(filepath.Join(dir, ".git", "octogee-checkout.json"), identity, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.changed {
+				if err := os.MkdirAll(filepath.Join(dir, ".files"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, ".files", "manifest.json"), []byte("{}"), 0o600); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if tc.receipt {
 				version, _ := json.Marshal([]any{checkout, nil})
@@ -62,6 +78,12 @@ func TestProjectSaveWaitsForItsRestore(t *testing.T) {
 				},
 			})
 			_, err := svc.PersistUserProjects(context.Background(), root, "alice")
+			if tc.corruptID {
+				if err == nil || !strings.Contains(err.Error(), "invalid project checkout identity") || commits.Load() != 0 {
+					t.Fatalf("corrupt identity lost its cause: err=%v commits=%d", err, commits.Load())
+				}
+				return
+			}
 			if tc.wantSave {
 				if err != nil || commits.Load() != 1 {
 					t.Fatalf("a restored project must save: err=%v commits=%d", err, commits.Load())
