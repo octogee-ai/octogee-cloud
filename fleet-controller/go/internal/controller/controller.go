@@ -474,7 +474,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			observer := newDisruptionObserver(deployments, metrics, clusterName, logFn)
 			_ = runner.Register(loops.BackgroundLoopSpec{Name: "disruption-observer", Interval: parsePositiveDurationMs(env, "DISRUPTION_OBSERVER_MS", 15*time.Second), Tick: observer.tick})
 		}
-		placement := &adminapi.ServerDeps{ReleaseEnvironment: releaseEnv, TestHomeArchiveGrant: env["GATEWAY_TEST_HOME_ARCHIVE_GRANT"], Store: store, ReadSizingKey: readSizingKey, VerifyHome: deployments.verifyHome, Now: nowFn}
+		placement := &adminapi.ServerDeps{Metrics: metrics, ReleaseEnvironment: releaseEnv, TestHomeArchiveGrant: env["GATEWAY_TEST_HOME_ARCHIVE_GRANT"], Store: store, ReadSizingKey: readSizingKey, VerifyHome: deployments.verifyHome, Now: nowFn}
 		_ = runner.Register(loops.BackgroundLoopSpec{Name: "activation-placement", Interval: 5 * time.Second, Tick: placement.ReconcilePlacement})
 		if provisioning != nil {
 			if k8sClient != nil {
@@ -807,6 +807,26 @@ func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heart
 	}
 }
 
+// vmDiskSample accepts only the observation belonging to the current VM.
+// Preserve its observation time so stale reports still trigger the alert.
+func vmDiskSample(rt platformstate.FleetRegistryRecord) (adminapi.VMDiskUsageSample, bool) {
+	var sample adminapi.VMDiskUsageSample
+	id, _ := rt.VM["instanceId"].(string)
+	if rt.Runtime == nil || *rt.Runtime != "gce-vm" || rt.VM["status"] != "RUNNING" || id == "" || rt.VMDisk["instanceId"] != id {
+		return sample, false
+	}
+	// The registry decodes JSONB numbers as float64. Missing free space
+	// must never be interpreted as a full disk.
+	size, hasSize := rt.VMDisk["sizeBytes"].(float64)
+	free, hasFree := rt.VMDisk["freeBytes"].(float64)
+	observed, hasTime := rt.VMDisk["observedAt"].(float64)
+	if !hasSize || !hasFree || !hasTime || size <= 0 || size > 1<<53-1 || free < 0 || free > size ||
+		size != float64(int64(size)) || free != float64(int64(free)) || observed != float64(int64(observed)) {
+		return sample, false
+	}
+	return adminapi.VMDiskUsageSample{GatewayID: rt.GatewayID, SizeBytes: int64(size), FreeBytes: int64(free), ObservedAt: int64(observed)}, true
+}
+
 func runConvergenceHealthTick(ctx context.Context, store *platformstate.Store, metrics *adminapi.MetricsRegistry, nowFn func() time.Time) error {
 	roots, err := store.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{})
 	if err != nil {
@@ -817,9 +837,15 @@ func runConvergenceHealthTick(ctx context.Context, store *platformstate.Store, m
 		return err
 	}
 	rtByID := map[string]platformstate.FleetRegistryRecord{}
+	var disks []adminapi.VMDiskUsageSample
 	for _, rt := range runtimes {
 		rtByID[rt.GatewayID] = rt
+		if sample, ok := vmDiskSample(rt); ok {
+			disks = append(disks, sample)
+		}
 	}
+	// Replace the entire series set, including when the last VM stops.
+	metrics.RecordVMDiskUsage(disks)
 	var samples []adminapi.GatewayHealthSample
 	for _, root := range roots {
 		if root.DesiredStatus != "running" {
