@@ -123,6 +123,7 @@ type NativeUserSocketOptions struct {
 	Getenv      func(string) string
 	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 	Timeout     time.Duration
+	Caps        []string
 }
 
 func OpenNativeUserSocket(ctx context.Context, opts NativeUserSocketOptions) (*NativeUserSocket, error) {
@@ -182,6 +183,7 @@ func OpenNativeUserSocket(ctx context.Context, opts NativeUserSocketOptions) (*N
 		Identity:     devID,
 		Timeout:      timeout,
 		DialContext:  opts.DialContext,
+		Caps:         opts.Caps,
 	})
 	if err != nil {
 		return nil, err
