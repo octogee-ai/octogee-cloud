@@ -1,7 +1,6 @@
 package edgeroutes
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -580,9 +579,40 @@ func writeExportSnapshot(w io.Writer, c *exportCapture) error {
 	if err := writeExportFiles(w, c.files); err != nil {
 		return err
 	}
+	_, err := io.WriteString(w, exportSnapshotTail(c))
+	return err
+}
+
+func exportSnapshotTail(c *exportCapture) string {
 	digest, _ := json.Marshal(c.digest)
 	asset, _ := json.Marshal(c.assetIdentity)
-	_, err := io.WriteString(w, `,"digest":`+string(digest)+`,"assetIdentity":`+string(asset)+`}`)
+	return `,"digest":` + string(digest) + `,"assetIdentity":` + string(asset) + `}`
+}
+
+func exportSnapshotLength(c *exportCapture) int64 {
+	n := int64(len(`{"files":[]`) + len(exportSnapshotTail(c)))
+	for i, f := range c.files {
+		if i > 0 {
+			n++
+		}
+		n += int64(len(exportEntryPrefix)+base64.StdEncoding.EncodedLen(f.Size)) + int64(len(exportEntrySuffix(f)))
+	}
+	return n
+}
+
+var errSnapshotUploadEnded = errors.New("authored export snapshot upload ended")
+
+func (rt *defaultAgentExportRuntime) putSnapshot(ctx context.Context, id string, c *exportCapture) error {
+	body, w := io.Pipe()
+	written := make(chan struct{})
+	go func() {
+		defer close(written)
+		w.CloseWithError(writeExportSnapshot(w, c))
+	}()
+	resp, err := rt.store.send(ctx, http.MethodPut, "/exports/snapshots/"+id, map[string]string{"content-type": "application/octet-stream"}, body, exportSnapshotLength(c))
+	body.CloseWithError(errSnapshotUploadEnded)
+	<-written
+	_, err = brokerJSON(resp, err)
 	return err
 }
 
@@ -743,11 +773,7 @@ func (rt *defaultAgentExportRuntime) Preview(ctx context.Context, agentID, owner
 	if _, err := rt.store.ExportRequest(ctx, http.MethodPut, "/exports/records/"+id, map[string]string{"content-type": "application/json"}, recBytes); err != nil {
 		return nil, err
 	}
-	var snapBytes bytes.Buffer
-	if err := writeExportSnapshot(&snapBytes, snap); err != nil {
-		return nil, err
-	}
-	if _, err := rt.store.ExportRequest(ctx, http.MethodPut, "/exports/snapshots/"+id, map[string]string{"content-type": "application/octet-stream"}, snapBytes.Bytes()); err != nil {
+	if err := rt.putSnapshot(ctx, id, snap); err != nil {
 		return nil, err
 	}
 	return record, nil

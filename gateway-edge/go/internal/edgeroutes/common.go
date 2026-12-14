@@ -130,16 +130,34 @@ func doInternalRequest(
 	requireProjectedToken bool,
 	getenv func(string) string,
 ) (*http.Response, error) {
-	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
-	}
 	var bodyReader io.Reader
 	if body != nil {
 		bodyReader = bytes.NewReader(body)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, targetURL, bodyReader)
+	return doInternalStream(ctx, client, method, targetURL, headers, bodyReader, int64(len(body)), tokenPath, requireProjectedToken, getenv)
+}
+
+func doInternalStream(
+	ctx context.Context,
+	client *http.Client,
+	method string,
+	targetURL string,
+	headers map[string]string,
+	body io.Reader,
+	size int64,
+	tokenPath string,
+	requireProjectedToken bool,
+	getenv func(string) string,
+) (*http.Response, error) {
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+	}
+	req, err := http.NewRequestWithContext(ctx, method, targetURL, body)
 	if err != nil {
 		return nil, err
+	}
+	if body != nil {
+		req.ContentLength = size
 	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
