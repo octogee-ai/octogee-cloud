@@ -83,6 +83,16 @@ func TestSourceExportReceiptScope(t *testing.T) {
 	}
 }
 
+// The target can be restarting after its config was applied.
+type retryingBuilderRPC struct{ *deliveryRPC }
+
+func (r retryingBuilderRPC) ConfigGet(ctx context.Context) (ConfigGetResult, error) {
+	if r.patches > 0 {
+		return ConfigGetResult{}, errUnconfirmed
+	}
+	return r.deliveryRPC.ConfigGet(ctx)
+}
+
 func TestNativeRsyncSharedStaging(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("requires Linux rsync 3")
@@ -666,7 +676,35 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 				delete(finalize, "preserveSource")
 				delete(finalize, "loadStrategy")
 			}
-			call(target, finish, finalize, 409)
+			if !held {
+				target.RPC = retryingBuilderRPC{runtime}
+				if response := call(target, finish, finalize, 409); response["error"] != "builder handoff pending" || runtime.patches != 1 || HasMountedMarker(filepath.Join(root, "customers"), "alice") {
+					t.Fatal("unconfirmed verification was not resumable", response)
+				}
+				finalize["readBuilderHandoffOnly"] = true
+				call(target, finish, finalize, 404)
+				delete(finalize, "readBuilderHandoffOnly")
+				reassigned.Store(true)
+				if response := call(target, finish, finalize, 409); response["error"] == "builder handoff pending" {
+					t.Fatal("reassigned target resumable")
+				}
+				reassigned.Store(false)
+				previous := target.rsyncAttempts[scope]
+				target.rsyncAttempts[scope] = rsyncAttempt{Attempt: 2, ID: "new"}
+				finalize["readBuilderHandoffOnly"] = true
+				if response := call(target, finish, finalize, 404); response["error"] != "superseded transfer attempt" {
+					t.Fatal("superseded ACK read treated as pending")
+				}
+				delete(finalize, "readBuilderHandoffOnly")
+				if response := call(target, finish, finalize, 409); response["error"] == "builder handoff pending" {
+					t.Fatal("superseded attempt resumable")
+				}
+				target.rsyncAttempts[scope] = previous
+				target.RPC = runtime
+			}
+			if response := call(target, finish, finalize, 409); !held && response["error"] != "builder handoff pending" {
+				t.Fatal("missing Git acknowledgment was not resumable", response)
+			}
 			if !reflect.DeepEqual(runtime.profiled, []string{"octogee-alice-coach"}) || runtime.patches != 1 {
 				t.Fatal("runtime patch not committed before Git failure")
 			}

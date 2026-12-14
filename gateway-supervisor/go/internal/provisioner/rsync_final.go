@@ -150,7 +150,7 @@ func (m *MigrationHTTPState) finishShared(ctx context.Context, p transferRequest
 		return errRefuseStage
 	}
 	phase = ""
-	return d.publish(ctx, landing, p.body["loadStrategy"] == "expedited")
+	return d.publishImport(ctx, landing, p.body["loadStrategy"] == "expedited")
 }
 
 func (m *MigrationHTTPState) targetTransferAllowed(ctx context.Context, scope transferScope, claim transferClaim) bool {
