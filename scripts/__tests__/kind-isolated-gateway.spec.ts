@@ -45,6 +45,7 @@ interface Scenario {
   kubernetes?: { pods?: unknown[]; events?: Array<{ involvedObject: { name: string } }>; networkPolicies?: unknown[] };
   migrationToIsolated?: Migration;
   migrationBack?: Migration;
+  retirement?: Migration;
   missingProjectStore?: string;
   archivedAgentNeverDetached?: boolean;
   staleReturn?: string;
@@ -189,7 +190,8 @@ function cluster(scenario: Scenario = {}) {
         }
         pods = 0;
         claim = null;
-        return { dryRun: false, response: {} };
+        startMigration("retirement", scenario.retirement, 2_000);
+        return { dryRun: false, response: { operationId: "retirement" } };
       }
       throw new Error(`unexpected fleet call ${args.join(" ")}`);
     },
@@ -400,6 +402,7 @@ describe("kind isolated gateway smoke", () => {
     expect(lastInspect(MIGRATION_TO_ISOLATED)).toBeLessThan(events.indexOf(`gateway park ${ISOLATED}`));
     expect(lastInspect(MIGRATION_BACK)).toBeGreaterThan(events.indexOf("user migrate lin"));
     expect(lastInspect(MIGRATION_BACK)).toBeLessThan(events.indexOf(`gateway retire ${ISOLATED}`));
+    expect(lastInspect("retirement")).toBeGreaterThan(events.indexOf(`gateway retire ${ISOLATED}`));
   });
 
   it.each([
@@ -453,6 +456,12 @@ describe("kind isolated gateway smoke", () => {
     expect(failure).not.toContain("unrelated log line");
     expect(events).toContain("gateway log shared-a since 1970-01-01T00:00:00.000Z");
     expect(deps.clock.now()).toBeLessThan(600_000);
+  });
+
+  it("requires successful retirement even when the pod and PVC disappeared", async () => {
+    const ends = { status: "failed", steps: [], error: "gateway store retirement failed: fixture details" };
+    const { deps } = cluster({ retirement: { ends } });
+    await expect(run(deps, options)).rejects.toThrow(/^Gateway retirement failed during store cleanup$/mu);
   });
 
   it("does not retire the isolated gateway when the return to the shared gateway fails", async () => {

@@ -443,6 +443,21 @@ func profileOptions(root string, lookup func(string) string, logFn func(string),
 	}
 }
 
+func (s *BrokerProfileSweeper) retry(ctx context.Context, isolated bool, whenReady <-chan struct{}) BrokerProfileReadiness {
+	// Isolated launch and the auxiliary runners start in parallel. The
+	// configured coach can still be a temporary seed, and a sweep writes
+	// catalogs before the gateway can refuse an unrostered agent. Leave
+	// initial materialization and retries to waitGatewayReady after healthz.
+	if isolated {
+		select {
+		case <-whenReady:
+		default:
+			return BrokerProfileReadiness{Skipped: true}
+		}
+	}
+	return s.SweepOnce(ctx)
+}
+
 func (s *BrokerProfileSweeper) SweepOnce(ctx context.Context) BrokerProfileReadiness {
 	cfgPath := strings.TrimSpace(s.lookupEnv("OPENCLAW_CONFIG_PATH"))
 	if cfgPath == "" {

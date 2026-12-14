@@ -26,7 +26,8 @@ func (m *MigrationHTTPState) syncFailure(stage string, err error) {
 	switch stage {
 	case "prepare", "source-authority", "manifest", "detach", "send", "receive",
 		"anchor-export", "source-schema", "anchor-snapshot", "copy", "portable-export",
-		"stage", "admission", "publish", "publish-agent", "publish-precopy",
+		"stage", "admission", "publish", "publish-precopy",
+		"publish-agent-claim", "publish-agent-layout", "publish-agent-anchor", "publish-agent-catalog",
 		"publish-install", "restore", "projects", "profiles",
 		"apply", "verify", "commit", "ack":
 		m.Log("[native-sync] " + stage + " failed")
@@ -69,7 +70,8 @@ func (m *MigrationHTTPState) pushShared(ctx context.Context, p transferRequest, 
 		return err
 	}
 	defer os.RemoveAll(stage)
-	a, sources, err := m.stageSharedSource(ctx, p.transferScope, stage)
+	var receipt sourceExportReceipt
+	a, sources, err := m.stageSharedSource(ctx, p.transferScope, stage, &receipt)
 	if err != nil {
 		return err
 	}
@@ -80,7 +82,18 @@ func (m *MigrationHTTPState) pushShared(ctx context.Context, p transferRequest, 
 	if err := d.push(ctx, "final", sources); err != nil {
 		return err
 	}
-	return a.Current(ctx)
+	if err := a.Current(ctx); err != nil {
+		return err
+	}
+	// Fleet can transfer ownership only after this final push succeeds. A
+	// staged export, failed detach or interrupted send is not a receipt.
+	if receipt.version > 0 {
+		if m.verifiedExports == nil {
+			m.verifiedExports = make(map[string]sourceExportReceipt)
+		}
+		m.verifiedExports[p.slug] = receipt
+	}
+	return nil
 }
 
 func (m *MigrationHTTPState) finishShared(ctx context.Context, p transferRequest, s *rsyncImportSession) (result error) {

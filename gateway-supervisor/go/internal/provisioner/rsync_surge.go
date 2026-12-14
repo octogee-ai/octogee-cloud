@@ -321,7 +321,7 @@ func (m *MigrationHTTPState) pushConfiguredSurge(ctx context.Context, p transfer
 	defer os.RemoveAll(stage)
 	handoff, _ := m.handoff(p.transferScope, d.claim, m.OpenClawDir)
 	handoff.Current = d.current
-	if err := m.stageSourceFiles(ctx, d.claim, stage, sources, handoff); err != nil {
+	if err := m.stageSourceFiles(ctx, d.claim, stage, sources, handoff, nil); err != nil {
 		return err
 	}
 	if err := d.verifyStores(ctx, m.OpenClawDir); err != nil {

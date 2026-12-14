@@ -31,7 +31,7 @@ const IDENTITY_READY = "/home/node/.openclaw/workspace-identity-ready";
 export const HOME_MARKER = "/home/node/kind-isolated-gateway-marker";
 const BOOT_TIMEOUT_MS = 900_000;
 const MIGRATION_TIMEOUT_MS = 600_000;
-const MIGRATION_IN_FLIGHT = new Set(["pending", "running"]);
+const OPERATION_IN_FLIGHT = new Set(["pending", "running"]);
 const MARKER_READ_FAILURE_LIMIT = 3;
 const LOG_TAIL_LINES = 40;
 const EVENT_LIMIT = 20;
@@ -237,7 +237,7 @@ export async function waitForMigration(deps, operationId, gatewayId, sourceGatew
     await waitFor(() => {
       operation = deps.fleet(["ops", "inspect", operationId]).operation;
       if (typeof operation?.status !== "string") throw new Error(`ops inspect ${operationId} answered without an operation status`);
-      return !MIGRATION_IN_FLIGHT.has(operation.status);
+      return !OPERATION_IN_FLIGHT.has(operation.status);
     }, { timeoutMs: MIGRATION_TIMEOUT_MS, intervalMs: 5_000, label: `${migration} to finish` }, deps.clock);
   } catch (error) {
     const message = operation ? `${error.message}; it is ${migrationState(operation)}` : error.message;
@@ -485,9 +485,25 @@ async function serveParkResumeAndRetire(deps, options, { gatewayId, operationId 
     const gateway = (deps.fleet(["gateway", "ls"]).gateways ?? []).find(entry => entry.gatewayId === gatewayId);
     return Array.isArray(gateway?.mountedUsers) && gateway.mountedUsers.length === 0;
   }, { timeoutMs: 300_000, intervalMs: 10_000, label: `${gatewayId}'s heartbeat to report no mounted users after the return` }, clock);
-  deps.fleet(["gateway", "retire", gatewayId, "--apply"]);
-  await waitFor(() => deps.gatewayPodCount(gatewayId) === 0 && deps.homeClaimPhase(gatewayId) === null,
-    { timeoutMs: 600_000, intervalMs: 5_000, label: `${gatewayId}'s pod and home claim to be deleted after retire` }, clock);
+  const retirement = migrationOperationId(deps.fleet(["gateway", "retire", gatewayId, "--apply"]).response, "gateway retire");
+  await waitFor(() => {
+    const { operation } = deps.fleet(["ops", "inspect", retirement]);
+    if (OPERATION_IN_FLIGHT.has(operation?.status)) return false;
+    if (operation?.status !== "succeeded") {
+      // Infrastructure errors may contain execution details. Only surface the failing stage.
+      const error = fieldText(operation?.error ?? "");
+      const stage = [
+        ["gateway store retirement", "store cleanup"],
+        ["helm uninstall", "Helm uninstall"],
+        ["gateway pods remain", "pod termination"],
+        ["home ownership", "home ownership check"],
+        ["retirement authority", "retirement ownership check"],
+        ["service account", "service account cleanup"],
+      ].find(([marker]) => error.includes(marker))?.[1] ?? "controller cleanup";
+      throw new Error(`Gateway retirement failed during ${stage}`);
+    }
+    return deps.gatewayPodCount(gatewayId) === 0 && deps.homeClaimPhase(gatewayId) === null;
+  }, { timeoutMs: 600_000, intervalMs: 5_000, label: `${gatewayId}'s retirement and pod and home claim deletion` }, clock);
   log(`Returned ${options.user} to ${options.gateway} with archived project agent ${project.agentId} and retired ${gatewayId}; its home claim is gone`);
   return roundTrip;
 }

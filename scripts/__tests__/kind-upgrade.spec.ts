@@ -130,6 +130,18 @@ describe("the kind upgrade smoke", () => {
     expect(replies).toEqual({ lin: [expect.any(Number), expect.any(Number)], ada: [expect.any(Number), expect.any(Number), expect.any(Number)] });
   });
 
+  it("parks the vacated guest after the retained replies when another pair needs the runner", async () => {
+    const { deps, mutations, replies, roll } = cluster();
+    await seed(deps, options);
+    roll();
+    const verifyArgs = parseUpgradeArgs(["verify", "--park-returned", "--state=/s", `--previous=${PREVIOUS}`, `--candidate=${CANDIDATE}`]);
+    await verify(deps, verifyArgs);
+    expect(mutations.slice(-2)).toEqual(["user migrate ada --to=shared-a", `gateway park ${ISOLATED}`]);
+    expect(replies.ada).toHaveLength(3);
+    expect(deps.gatewayPodCount()).toBe(0);
+    expect(deps.homeClaimPhase()).toBe("Bound");
+  });
+
   it("fails the upgrade if the returned coach still references the prior Builder", async () => {
     const { deps, roll } = cluster({ staleReturn: true });
     await seed(deps, options);

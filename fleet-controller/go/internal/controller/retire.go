@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"reflect"
 	"strings"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
@@ -220,9 +221,13 @@ func (d *deploymentReconciler) retirementVM(ctx context.Context, r retirement) (
 
 func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformstate.OperationRecord) error {
 	now := func() int64 { return d.now().UnixMilli() }
+	stage := "authority"
 	finish := func(err error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if d.emit != nil {
+			d.emit("[retire-gateway] " + stage + " failed")
 		}
 		return d.store.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "failed", "error": err.Error(), "completedAt": now(), "lastProgressAt": now()}, opFence(op))
 	}
@@ -243,34 +248,31 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 	source := *r.root
 	source.DesiredStatus = textField(source.RetirementClaim, "previousDesiredStatus")
 	source.RetirementClaim = nil
+	stage = "store-scope"
 	scoped, err := resolveStore(source, r.user, d.env)
 	if err != nil {
 		return finish(err)
 	}
-	noPods := func() error {
-		obs, err := d.k8s.ObserveGatewayPods(ctx, id)
-		if err != nil {
-			return err
-		}
-		if obs.TotalPods != 0 || obs.Status != kube.PodStatusMissing {
-			return errors.New("gateway pods remain during retirement")
-		}
-		return nil
+	noPods := func(wait bool) error {
+		stage = "pod-observation"
+		return d.awaitRetirementPods(ctx, id, wait, check)
 	}
 	if source.DesiredStatus == "paused" {
-		if err := noPods(); err != nil {
+		if err := noPods(false); err != nil {
 			return finish(err)
 		}
 	}
 	if err := check(); err != nil {
 		return finish(err)
 	}
+	stage = "helm-uninstall"
 	if err := d.runner.RemoveInstance(ctx, d.namespace, id); err != nil {
 		return finish(fmt.Errorf("helm uninstall failed: %w", err))
 	}
-	if err := noPods(); err != nil {
+	if err := noPods(true); err != nil {
 		return finish(err)
 	}
+	stage = "store-revocation"
 	if err := scoped.retire(ctx, check); err != nil {
 		return finish(fmt.Errorf("gateway store retirement failed: %w", err))
 	}
@@ -278,17 +280,21 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 	if op.Input["retainData"] != true {
 		resources = append(resources, [2]string{"PersistentVolumeClaim", "octogee-gateway-" + id + "-data"})
 	}
+	stage = "resources"
 	var errs []error
 	for _, resource := range resources {
 		if err := check(); err != nil {
 			return finish(err)
 		}
 		if resource[0] == "PersistentVolumeClaim" && source.GatewayClass == "isolated" {
-			if err := noPods(); err != nil {
+			if err := noPods(false); err != nil {
 				return finish(err)
 			}
+			stage = "home-delete"
 			if err := d.k8s.DeleteOwnedPodHome(ctx, d.namespace, id); err != nil {
 				errs = append(errs, err)
+			} else {
+				stage = "resources"
 			}
 			continue
 		}
@@ -331,6 +337,46 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 		}
 		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "succeeded", "completedAt": at, "lastProgressAt": at, "output": map[string]any{"gatewayId": id, "retirementClaimVersion": op.Input["retirementClaimVersion"], "ownerUid": value(r.root.OwnerUID), "parked": parked}}, opFence(op))
 	})
+}
+
+// A foreground Helm uninstall can return while a terminating pod is
+// still visible. Recheck custody on each poll. Never wait out an active
+// or replacement workload, and never infer absence from a partial list.
+func (d *deploymentReconciler) awaitRetirementPods(ctx context.Context, id string, wait bool, check func() error) error {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	var terminating map[string]bool
+	for {
+		obs, err := d.k8s.ObserveGatewayPods(ctx, id)
+		if err != nil {
+			return err
+		}
+		if obs.TotalPods == 0 && obs.Status == kube.PodStatusMissing {
+			return nil
+		}
+		if !wait || obs.Status != kube.PodStatusNotReady || len(obs.Pods) == 0 || len(obs.Pods) != obs.TotalPods {
+			return errors.New("gateway pods remain during retirement")
+		}
+		seen := map[string]bool{}
+		for _, pod := range obs.Pods {
+			uid := value(pod.UID)
+			if uid == "" || !pod.Deleting || seen[uid] || terminating != nil && !terminating[uid] {
+				return errors.New("unexpected gateway pod during retirement")
+			}
+			seen[uid] = true
+		}
+		if terminating != nil {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Second):
+			}
+		}
+		terminating = seen
+		if err := check(); err != nil {
+			return err
+		}
+	}
 }
 
 func (d *deploymentReconciler) teardownGSA(ctx context.Context, id string, check func() error) error {

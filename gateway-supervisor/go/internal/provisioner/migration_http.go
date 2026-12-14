@@ -61,7 +61,9 @@ type MigrationHTTPState struct {
 	transferMu     sync.Mutex
 	receiving      *rsyncImportSession
 	rsyncAttempts  map[transferScope]rsyncAttempt
-	activeRelease  *activeSurgeRelease
+	// Accessed only under transferMu, one successful outgoing proof per slug.
+	verifiedExports map[string]sourceExportReceipt
+	activeRelease   *activeSurgeRelease
 }
 
 type rsyncAttempt struct {
@@ -455,6 +457,7 @@ func (m *MigrationHTTPState) HandleUnmount(w http.ResponseWriter, r *http.Reques
 		busyImport(w)
 		return
 	}
+	delete(m.verifiedExports, env.Slug)
 	if _, erasing := env.Parsed["agentStoreErasure"]; erasing {
 		m.handleErasure(w, r, env)
 		return
@@ -534,6 +537,7 @@ func (m *MigrationHTTPState) HandleResume(w http.ResponseWriter, r *http.Request
 		busyImport(w)
 		return
 	}
+	delete(m.verifiedExports, env.Slug)
 	if m.Lifecycle.Gitea != nil {
 		if _, err := m.Lifecycle.Gitea.EnsureHTTPToken(r.Context(), env.Slug, giteabroker.EnsureTokenOptions{ForceRefresh: true}); err != nil {
 			writeJSON(w, 500, map[string]string{"error": "source control unavailable"})
