@@ -86,7 +86,11 @@ func (s *stagedScheduler) SchedulerMigration(ctx context.Context, b map[string]a
 	case "activate":
 		if row == nil && !scoped {
 			s.mu.Unlock()
-			return nil, errors.New("Cron migration requires an exact nonempty agentIds scope")
+			return nil, errors.New(schedulerMissingOperationMessage)
+		}
+		if row != nil && row.status == "aborted" {
+			s.mu.Unlock()
+			return nil, fmt.Errorf("gateway rpc cron.migration failed: %s", schedulerAbortedOperationMessage)
 		}
 		if s.crash {
 			s.mu.Unlock()
@@ -217,7 +221,7 @@ func TestScheduleObserverActivatesStagedRestoreBeforeReporting(t *testing.T) {
 			t.Fatal(held, rpc.touched)
 		}
 	})
-	t.Run("reports nothing for an owner while a staged restore does not activate", func(t *testing.T) {
+	t.Run("reports nothing for an owner while a staged restore does not activate, and reports once it is aborted", func(t *testing.T) {
 		rpc := &stagedScheduler{busy: true, rows: map[string]*migrationRow{}}
 		sum := restoreOperationID("u1")
 		rpc.rows[sum] = &migrationRow{status: "staged", agentIDs: []any{"octogee-alice-coach"}, jobs: []any{recorded}}
@@ -236,7 +240,8 @@ func TestScheduleObserverActivatesStagedRestoreBeforeReporting(t *testing.T) {
 			t.Fatal(accepted, lines)
 		}
 		rpc.mu.Lock()
-		rpc.busy = false
+		rpc.rows[sum].status = "aborted"
+		rpc.live = []any{recorded}
 		rpc.mu.Unlock()
 		waitFor(t, "an accepted report", func() bool { _, accepted, _, _ := state(); return accepted > 0 })
 	})

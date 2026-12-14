@@ -73,7 +73,8 @@ function restoreOperationId(uid: string): string {
   return `restore-${createHash("sha256").update(uid).digest("hex").slice(0, 32)}`;
 }
 
-const NO_STAGED_RESTORE = /exact nonempty agentIds scope|already aborted/u;
+export const SCHEDULER_MISSING_OPERATION_MESSAGE = "Cron migration requires an exact nonempty agentIds scope";
+export const SCHEDULER_ABORTED_OPERATION_MESSAGE = "Cron migration already aborted";
 
 async function activateStagedRestore(input: CheckpointInput, owner: ScheduleOwner, settled: SettledOwners): Promise<boolean> {
   try {
@@ -81,7 +82,7 @@ async function activateStagedRestore(input: CheckpointInput, owner: ScheduleOwne
     throw new Error("scheduler did not activate the staged restore");
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    if (NO_STAGED_RESTORE.test(message)) return true;
+    if ([SCHEDULER_MISSING_OPERATION_MESSAGE, SCHEDULER_ABORTED_OPERATION_MESSAGE].some(text => message.includes(text))) return true;
     if (!settled.logged.has(`restore:${owner.uid}`)) input.log(`[gateway-schedules] staged restore unresolved for ${owner.slug}: ${message}`);
     settled.logged.add(`restore:${owner.uid}`);
     return false;

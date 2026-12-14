@@ -30,7 +30,7 @@ func (*restoreScheduler) ConfigGet(context.Context) (ConfigGetResult, error) {
 func (s *restoreScheduler) SchedulerMigration(_ context.Context, b map[string]any) (map[string]any, error) {
 	phase := b["phase"].(string)
 	if _, scoped := b["agentIds"]; phase == "activate" && !scoped {
-		return nil, errors.New("Cron migration requires an exact nonempty agentIds scope")
+		return nil, errors.New(schedulerMissingOperationMessage)
 	}
 	s.phases = append(s.phases, phase)
 	switch phase {

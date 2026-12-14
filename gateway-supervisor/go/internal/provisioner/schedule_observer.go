@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -156,11 +155,18 @@ func restoreOperationID(uid string) string {
 	return "restore-" + hex.EncodeToString(sum[:])[:32]
 }
 
-var noStagedRestore = regexp.MustCompile(`exact nonempty agentIds scope|already aborted`)
+const (
+	schedulerMissingOperationMessage = "Cron migration requires an exact nonempty agentIds scope"
+	schedulerAbortedOperationMessage = "Cron migration already aborted"
+)
+
+func noStagedRestore(err error) bool {
+	return strings.Contains(err.Error(), schedulerMissingOperationMessage) || strings.Contains(err.Error(), schedulerAbortedOperationMessage)
+}
 
 func activateStagedRestore(ctx context.Context, deps ScheduleObserverDeps, owner scheduleOwner, settled *settledOwners) bool {
 	res, err := deps.RPC.SchedulerMigration(ctx, map[string]any{"operationId": restoreOperationID(owner.UID), "phase": "activate"})
-	if drained, _ := res["drained"].(bool); err == nil && drained || err != nil && noStagedRestore.MatchString(err.Error()) {
+	if drained, _ := res["drained"].(bool); err == nil && drained || err != nil && noStagedRestore(err) {
 		delete(settled.logged, "restore:"+owner.UID)
 		return true
 	}

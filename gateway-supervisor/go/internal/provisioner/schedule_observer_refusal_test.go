@@ -33,7 +33,7 @@ func (*refusalScheduler) ConfigGet(context.Context) (ConfigGetResult, error) {
 
 func (s *refusalScheduler) SchedulerMigration(_ context.Context, b map[string]any) (map[string]any, error) {
 	if _, scoped := b["agentIds"]; b["phase"] == "activate" && !scoped {
-		return nil, errors.New("Cron migration requires an exact nonempty agentIds scope")
+		return nil, errors.New(schedulerMissingOperationMessage)
 	}
 	s.calls.Add(1)
 	return map[string]any{"drained": true, "snapshot": map[string]any{"version": 1, "operationId": b["operationId"], "agentIds": b["agentIds"], "jobs": []any{}, "scratch": []any{}}}, nil

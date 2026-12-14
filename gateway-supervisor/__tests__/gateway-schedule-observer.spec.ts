@@ -3,11 +3,13 @@ import { workspaceDefaultAgentId } from "@octogee/shared/types/identity";
 import { expect, it, vi } from "vitest";
 import type { GatewayInventoryEvent } from "../lib/gateway-rpc.js";
 import { FleetBrokerHttpError } from "../lib/fleet-broker-client.js";
-import { startGatewayScheduleObserver } from "../lib/gateway-schedule-observer.js";
+import {
+  SCHEDULER_ABORTED_OPERATION_MESSAGE, SCHEDULER_MISSING_OPERATION_MESSAGE, startGatewayScheduleObserver,
+} from "../lib/gateway-schedule-observer.js";
 
 function withNoStagedRestore<R>(scheduler: (request: SchedulerMigrationRequest) => Promise<R>) {
   return async (request: SchedulerMigrationRequest): Promise<R> => {
-    if (request.phase === "activate" && !request.agentIds) throw new Error("Cron migration requires an exact nonempty agentIds scope");
+    if (request.phase === "activate" && !request.agentIds) throw new Error(SCHEDULER_MISSING_OPERATION_MESSAGE);
     return scheduler(request);
   };
 }
@@ -356,13 +358,16 @@ it("activates a restore left staged by a stopped observer before reporting, and 
   }
 });
 
-it("reports nothing for an owner while a staged restore does not activate", async () => {
+it("reports nothing for an owner while a staged restore does not activate, and reports once it is aborted", async () => {
   const alice = workspaceDefaultAgentId("alice");
-  let busy = true;
-  const schedulerMigration = vi.fn(async ({ phase, operationId, agentIds = [alice] }: SchedulerMigrationRequest) => ({
-    operationId, phase, agentIds, drained: phase !== "activate" || !busy,
-    snapshot: { version: 1, operationId, agentIds, jobs: [{ id: "job-daily", agentId: alice }], scratch: [] },
-  }));
+  let aborted = false;
+  const schedulerMigration = vi.fn(async ({ phase, operationId, agentIds = [alice] }: SchedulerMigrationRequest) => {
+    if (phase === "activate" && aborted) throw new Error(`gateway rpc cron.migration failed: ${SCHEDULER_ABORTED_OPERATION_MESSAGE}`);
+    return {
+      operationId, phase, agentIds, drained: phase !== "activate",
+      snapshot: { version: 1, operationId, agentIds, jobs: [{ id: "job-daily", agentId: alice }], scratch: [] },
+    };
+  });
   const recordScheduleCheckpoint = vi.fn(async () => {});
   const log = vi.fn();
   const observer = startGatewayScheduleObserver({
@@ -387,7 +392,7 @@ it("reports nothing for an owner while a staged restore does not activate", asyn
     expect(schedulerMigration.mock.calls.every(([request]) => request.phase === "activate")).toBe(true);
     expect(recordScheduleCheckpoint).not.toHaveBeenCalled();
     expect(log.mock.calls.filter(([line]) => String(line).includes("staged restore unresolved for alice"))).toHaveLength(1);
-    busy = false;
+    aborted = true;
     await vi.waitFor(() => expect(recordScheduleCheckpoint).toHaveBeenCalledTimes(1));
   } finally {
     observer.close();
