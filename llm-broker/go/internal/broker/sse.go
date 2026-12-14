@@ -23,18 +23,20 @@ type PayloadExtraction struct {
 	ReportedCostUsd    *float64
 }
 
+// Match the original case-sensitive map lookups. An unrelated provider field
+// such as "Usage" must never create a charge or clear a valid usage record.
 type usagePayload struct {
-	Model    any             `json:"model"`
-	ID       any             `json:"id"`
-	Usage    any             `json:"usage"`
-	Message  json.RawMessage `json:"message"`
-	Response json.RawMessage `json:"response"`
+	Model    any             `json:"model,case:strict"`
+	ID       any             `json:"id,case:strict"`
+	Usage    any             `json:"usage,case:strict"`
+	Message  json.RawMessage `json:"message,case:strict"`
+	Response json.RawMessage `json:"response,case:strict"`
 }
 
 type sseEventPayload struct {
 	usagePayload
-	Delta   any `json:"delta"`
-	Choices any `json:"choices"`
+	Delta   any `json:"delta,case:strict"`
+	Choices any `json:"choices,case:strict"`
 }
 
 func nestedUsagePayload(raw json.RawMessage) *usagePayload {

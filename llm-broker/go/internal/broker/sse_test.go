@@ -164,6 +164,29 @@ func TestSSEUsageCollectorReadsEveryProviderUsageShape(t *testing.T) {
 			},
 		},
 		{
+			name:     "case variants do not create usage, identity or fallback output",
+			provider: model.ProviderAnthropic,
+			path:     "/v1/messages",
+			events: []string{
+				`{"Message":{"usage":{"input_tokens":8}},"Delta":{"text":"x"},"Choices":[{"delta":{"content":"y"}}]}`,
+				`{"message":{"ID":"other","Model":"other","Usage":{"input_tokens":9}}}`,
+			},
+			want: want{},
+		},
+		{
+			name:     "case variants cannot clear or replace canonical response metering",
+			provider: model.ProviderOpenAI,
+			path:     "/v1/responses",
+			events: []string{
+				`{"response":{"id":"good","ID":"other","model":"gpt-5","Model":"other","usage":{"input_tokens":5},"Usage":null},"Response":null}`,
+			},
+			want: want{
+				usage:     &model.AnthropicTokenUsage{InputTokens: 5},
+				model:     "gpt-5",
+				messageID: "good",
+			},
+		},
+		{
 			name:     "payloads that are not JSON objects are ignored",
 			provider: model.ProviderOpenRouter,
 			path:     chatCompletionsPath,

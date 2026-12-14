@@ -372,6 +372,40 @@ func TestStreamingSSEFlushUsageAndDisconnectOverPipe(t *testing.T) {
 	}
 }
 
+func TestBufferedMeteringRequiresExactKeys(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		events     int
+	}{
+		{"missing", `{"usage":{}}`, 0},
+		{"unrelated field", `{"Usage":{"input_tokens":42}}`, 0},
+		{"unrelated null", `{"id":"good","ID":"other","usage":{"input_tokens":5},"Usage":null}`, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, ledger, _, cleanup := testBrokerEnv(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, tc.body)
+			}), nil)
+			defer cleanup()
+			req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-haiku-4-5"}`))
+			req.Header.Set("Authorization", "Bearer ogk_gw1_tok")
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK || rec.Body.String() != tc.body {
+				t.Fatalf("buffered passthrough changed, status %d", rec.Code)
+			}
+			page, err := ledger.ListUsageEvents(t.Context(), model.ListUsageEventsInput{Limit: 2})
+			if err != nil || len(page.Events) != tc.events {
+				t.Fatalf("got %d usage events, want %d, err=%v", len(page.Events), tc.events, err)
+			}
+			if tc.events == 1 && (page.Events[0].Event["upstreamId"] != "good" || page.Events[0].Event["totalTokens"] != float64(5)) {
+				t.Fatalf("wrong buffered attribution: %+v", page.Events)
+			}
+		})
+	}
+}
+
 func TestBufferedBodyCapTimeoutAndUpstreamErrorRedaction(t *testing.T) {
 	var logMu sync.Mutex
 	var logs []string
