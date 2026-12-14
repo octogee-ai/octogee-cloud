@@ -80,12 +80,11 @@ export function agentReply(postList, { botUserId, after, prompt }) {
     .sort((a, b) => a.create_at - b.create_at)[0] ?? null;
 }
 
-// The PWA consumes live OpenClaw frames. Keep only correlation fields, never
-// transcript text, and require a fresh run in this specific Coach conversation.
 export function observeActivity(socket, key) {
   let ready = false, closed = false, challenge;
   const runs = new Map();
-  let userMessages = 0, identified = 0;
+  const prompted = new Set();
+  let userMessages = 0;
   socket.onclose = socket.onerror = () => { closed = true; };
   socket.onmessage = ({ data }) => {
     let frame;
@@ -95,26 +94,24 @@ export function observeActivity(socket, key) {
     if (frame.event === "activity.ready" && p.sessionKey === key) ready = true;
     if (!challenge || typeof p.sessionKey !== "string") return;
     if (p.sessionKey !== key && !p.sessionKey.startsWith(key + ":thread:")) return;
-    const user = frame.event === "session.message" && p.message?.role === "user";
-    if (!user && (frame.event !== "agent" || p.stream !== "lifecycle" || !Number.isSafeInteger(p.seq))) return;
-    // OpenClaw can annotate a persisted user turn without a run ID on the envelope.
-    // As in the native client, the transcript identity takes precedence.
-    if (user) userMessages++;
-    const runId = user ? (p.message.__openclaw?.runId ?? p.runId) : p.runId;
-    if (typeof runId !== "string" || !runId) return;
-    if (user) identified++;
-    const id = JSON.stringify([p.sessionKey, runId]);
+    if (frame.event === "session.message" && p.message?.role === "user") {
+      userMessages++;
+      if (typeof p.message.content === "string" && p.message.content.includes(challenge)) prompted.add(p.sessionKey);
+      return;
+    }
+    if (frame.event !== "agent" || p.stream !== "lifecycle" || !Number.isSafeInteger(p.seq)) return;
+    if (typeof p.runId !== "string" || !p.runId) return;
+    const id = JSON.stringify([p.sessionKey, p.runId]);
     if (!runs.has(id) && runs.size >= 32) return;
     const run = runs.get(id) ?? { key: p.sessionKey };
     runs.set(id, run);
-    if (user) {
-      if (typeof p.message.content === "string" && p.message.content.includes(challenge)) run.matched = true;
-      return;
-    }
     const d = p.data;
     if (d?.phase === "start") run.start ??= p.seq;
     if (d?.phase === "error" || d?.aborted || d?.isError || d?.error || d?.stopReason === "error") run.failed = true;
-    if (d?.phase === "end" && p.seq > run.start) run.done = true;
+    if (d?.phase === "end" && p.seq > run.start) {
+      run.done = true;
+      if (prompted.has(run.key)) run.prompted = true;
+    }
   };
   const ensureOpen = () => { if (closed) throw new Error("Activity socket disconnected"); };
   return {
@@ -123,12 +120,12 @@ export function observeActivity(socket, key) {
     completed(prompt) {
       ensureOpen();
       return [...runs.values()].some(run => run.done && !run.failed &&
-        run.matched && (run.key === key || run.key === key + ":thread:" + prompt));
+        run.prompted && (run.key === key || run.key === key + ":thread:" + prompt));
     },
     summary() {
       const seen = [...runs.values()];
-      return "userMessages=" + userMessages + " identified=" + identified + " " +
-        ["start", "matched", "done", "failed"].map(k => k + "=" + seen.filter(r => r[k] !== undefined).length).join(" ");
+      return "userMessages=" + userMessages + " promptedKeys=" + prompted.size + " " +
+        ["start", "done", "prompted", "failed"].map(k => k + "=" + seen.filter(r => r[k] !== undefined).length).join(" ");
     },
     close() { socket.close(); },
   };

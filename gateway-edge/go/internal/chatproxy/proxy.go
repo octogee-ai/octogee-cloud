@@ -764,7 +764,7 @@ func activityFrameDecision(parsed map[string]any, expectedKey string) FrameDecis
 		return FrameDecision{Forward: false, Reason: "identity-mismatch"}
 	}
 	if event == "session.message" {
-		if _, ok := payload["message"].(map[string]any); ok {
+		if activityConversationMessage(payload["message"]) != nil {
 			return FrameDecision{Forward: true, Reason: "matched-identity"}
 		}
 		return FrameDecision{Forward: false, Reason: "invalid-payload"}
@@ -791,7 +791,7 @@ func SanitizeActivityFrame(raw string) string {
 	if frame.Event == "session.message" {
 		outPayload := map[string]any{
 			"sessionKey": frame.Payload["sessionKey"],
-			"message":    frame.Payload["message"],
+			"message":    activityConversationMessage(frame.Payload["message"]),
 		}
 		for _, k := range []string{"runId", "messageId", "idempotencyKey", "clientRunId"} {
 			if v, ok := frame.Payload[k].(string); ok && len(v) <= 512 {
