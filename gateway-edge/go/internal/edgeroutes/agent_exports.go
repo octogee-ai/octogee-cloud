@@ -64,7 +64,10 @@ var exportPreviewUnavailableErrors = map[string]bool{
 	"Authored export supports at most 100 files":                                                              true,
 	"authored export contains secret findings":                                                                true,
 	"workspace mutation is in progress":                                                                       true,
+	errExportBusy.Error():                                                                                     true,
 }
+
+var errExportBusy = errors.New("another export is in progress")
 
 type AgentExportRuntime interface {
 	Agents(ctx context.Context) (any, error)
@@ -928,6 +931,16 @@ func NewAgentExportsHandler(cfg AgentExportsConfig) http.Handler {
 		}
 	}
 
+	slot := make(chan struct{}, 1)
+	acquire := func() bool {
+		select {
+		case slot <- struct{}{}:
+			return true
+		default:
+			return false
+		}
+	}
+
 	core := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gwID := GatewayIDFromContext(r)
 		authHeader := r.Header.Get("Authorization")
@@ -975,6 +988,11 @@ func NewAgentExportsHandler(cfg AgentExportsConfig) http.Handler {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_export"})
 				return
 			}
+			if !acquire() {
+				writeExportError(w, errExportBusy)
+				return
+			}
+			defer func() { <-slot }()
 			res, err := rt.Preview(r.Context(), agentID, owner, repo)
 			if err != nil {
 				writeExportError(w, err)
@@ -995,6 +1013,11 @@ func NewAgentExportsHandler(cfg AgentExportsConfig) http.Handler {
 					writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_export_approval"})
 					return
 				}
+				if !acquire() {
+					writeExportError(w, errExportBusy)
+					return
+				}
+				defer func() { <-slot }()
 				res, err := rt.Apply(r.Context(), id, ah)
 				if err != nil {
 					writeExportError(w, err)
