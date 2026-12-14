@@ -591,6 +591,7 @@ func postTokenReview(ctx context.Context, client *http.Client, req TokenReviewHT
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+req.BearerToken)
 	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header["Idempotency-Key"] = nil
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		return TokenReviewHTTPResponse{}, err

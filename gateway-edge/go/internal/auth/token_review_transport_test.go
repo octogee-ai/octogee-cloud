@@ -136,3 +136,45 @@ func TestKubernetesTokenReviewerTrustsRotatedCAOnNextReview(t *testing.T) {
 		t.Fatal("review against a server the rotated CA does not sign succeeded")
 	}
 }
+
+func newLocalTokenReviewer(t *testing.T, srv *tokenReviewServer) Reviewer {
+	t.Helper()
+	dir := t.TempDir()
+	tokenPath := filepath.Join(dir, "token")
+	caPath := filepath.Join(dir, "ca.crt")
+	if err := os.WriteFile(tokenPath, []byte("reviewer"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(caPath, srv.caPEM(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return NewKubernetesTokenReviewer(K8sReviewerOptions{
+		APIHost: "127.0.0.1", APIPort: srv.port(t), ReviewerTokenPath: tokenPath, CAPath: caPath,
+	})
+}
+
+func TestKubernetesTokenReviewerRetriesAReviewDroppedOnAReusedConnection(t *testing.T) {
+	srv := startTokenReviewServer(t)
+	var requests atomic.Int64
+	answer := srv.server.Config.Handler
+	srv.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 2 {
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Errorf("hijack: %v", err)
+				return
+			}
+			_ = conn.Close()
+			return
+		}
+		answer.ServeHTTP(w, r)
+	})
+	reviewer := newLocalTokenReviewer(t, srv)
+	if _, err := reviewer(context.Background(), distinctServiceAccountJWT(0)); err != nil {
+		t.Fatalf("first review: %v", err)
+	}
+	res, err := reviewer(context.Background(), distinctServiceAccountJWT(1))
+	if err != nil || !res.Authenticated {
+		t.Fatalf("review whose reused connection dropped it: %+v %v", res, err)
+	}
+}
