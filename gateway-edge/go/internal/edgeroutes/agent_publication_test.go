@@ -258,7 +258,7 @@ func TestExportProjectDeletedMaterializedAsset(t *testing.T) {
 	if err != nil || len(assets.Deleted) != 1 || assets.Deleted[0] != "photo.png" {
 		t.Fatal(err, assets)
 	}
-	files, err := mergeExportAssets(t.Context(), nil, "alice", "demo", nil, assets)
+	files, err := mergeExportAssets(t.Context(), nil, "alice", "demo", t.TempDir(), nil, assets)
 	if err != nil || len(files) != 0 {
 		t.Fatal(err, files)
 	}
