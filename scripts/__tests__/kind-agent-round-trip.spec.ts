@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   agentReply,
   fleetJson,
+  gatewayReady,
   ledgerEvidence,
   parseArgs,
   run,
@@ -33,7 +34,7 @@ function cluster(overrides: { gateways?: unknown[]; users?: unknown[]; replies?:
       calls.fleet.push(args);
       const [noun, verb] = args;
       if (noun === "gateway" && verb === "ls") return { gateways };
-      if (noun === "gateway" && verb === "add") { gateways = [{ gatewayId: "shared-a", status: "ready" }]; return {}; }
+      if (noun === "gateway" && verb === "add") { gateways = [{ gatewayId: "shared-a", status: "ready", desiredRelease: 1, liveRelease: 1 }]; return {}; }
       if (noun === "user" && verb === "ls") return { users };
       if (noun === "user" && verb === "add") { users = [{ id: "uid-1", name: "lin", assignedGatewayId: null }]; return {}; }
       if (noun === "user" && verb === "assign") { users = [{ id: "uid-1", name: "lin", assignedGatewayId: "shared-a" }]; return {}; }
@@ -78,6 +79,15 @@ const options = { fleet: "octogee-fleet", gateway: "shared-a", user: "lin", mode
 const reply: Post = { id: "reply", user_id: BOT, create_at: SENT_AT + 20_000, message: "I can hear you." };
 const ledgerRow = { provider: "openrouter", model: "meta/muse-ember", upstreamStatus: 200, totalTokens: 1200, costUsd: 0.0002 };
 
+it("waits for Fleet to mark the requested release live even after the heartbeat is ready", () => {
+  const ready = (liveRelease: number | null) => gatewayReady({
+    gateways: [{ gatewayId: "shared-a", status: "ready", desiredRelease: 2, liveRelease }],
+  }, "shared-a");
+  expect(ready(null)).toBe(false);
+  expect(ready(1)).toBe(false);
+  expect(ready(2)).toBe(true);
+});
+
 describe("kind agent round trip", () => {
   it("pins the model, places the user, and passes on a reply that the broker recorded", async () => {
     const { deps, calls, lines } = cluster({ replies: [reply], ledger: [ledgerRow] });
@@ -102,7 +112,7 @@ describe("kind agent round trip", () => {
 
   it("reuses a ready gateway and a user already placed on it", async () => {
     const { deps, calls } = cluster({
-      gateways: [{ gatewayId: "shared-a", status: "ready" }],
+      gateways: [{ gatewayId: "shared-a", status: "ready", desiredRelease: 1, liveRelease: 1 }],
       users: [{ id: "uid-1", name: "lin", assignedGatewayId: "shared-a" }],
       replies: [reply],
       ledger: [ledgerRow],

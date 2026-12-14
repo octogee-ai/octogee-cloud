@@ -86,7 +86,7 @@ function fakeCluster() {
     log: vi.fn(),
     clock: { now: () => 0, sleep: () => { throw new Error("should not need to poll"); } },
     fleet: (args: string[]) => {
-      if (args[0] === "gateway" && args[1] === "ls") return { gateways: [{ gatewayId: "shared-a", status: "ready" }] };
+      if (args[0] === "gateway" && args[1] === "ls") return { gateways: [{ gatewayId: "shared-a", status: "ready", desiredRelease: 1, liveRelease: 1 }] };
       if (args[0] === "user" && args[1] === "ls") return { users: [{ name: "ada", assignedGatewayId: "shared-a" }] };
       if (args[0] === "user" && args[1] === "inspect") return { user: { id: "ada-uid", provisioningStatus: "complete", mountedGatewayId: "shared-a" } };
       if (args[0] === "user" && args[1] === "issue-passwords") {

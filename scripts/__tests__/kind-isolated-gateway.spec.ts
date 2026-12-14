@@ -132,7 +132,7 @@ function cluster(scenario: Scenario = {}) {
       if (noun === "gateway" && verb === "ls") {
         if (staleHeartbeats > 0 && --staleHeartbeats === 0) isolatedMounted = [];
         return { gateways: [
-          { gatewayId: "shared-a", status: "ready", mountedUsers: mounted === "shared-a" ? ["lin"] : [] },
+          { gatewayId: "shared-a", status: "ready", desiredRelease: 1, liveRelease: 1, mountedUsers: mounted === "shared-a" ? ["lin"] : [] },
           ...(claim === null && boots > 0 ? [] : [{
             gatewayId: ISOLATED, status: "starting", mountedUsers: isolatedMounted,
             lastError: { message: scenario.lastError ?? null, at: null },

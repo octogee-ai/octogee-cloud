@@ -55,7 +55,12 @@ export function upstreamModel(ref) {
 }
 
 export function gatewayReady(listing, id) {
-  return (listing?.gateways ?? []).some(gateway => gateway.gatewayId === id && gateway.status === "ready");
+  // A heartbeat can arrive before Fleet records the live release. Wait for
+  // both before placing users or asking Shared to begin a migration.
+  return (listing?.gateways ?? []).some(gateway =>
+    gateway.gatewayId === id && gateway.status === "ready" &&
+    Number.isSafeInteger(gateway.desiredRelease) && gateway.desiredRelease > 0 &&
+    gateway.liveRelease === gateway.desiredRelease);
 }
 
 export function findUser(listing, name) {
