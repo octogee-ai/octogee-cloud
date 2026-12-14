@@ -279,7 +279,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 
 	namespace := namespaceFor(env)
-	releaseEnv, authority, err := deploymentAuthority(env, namespace)
+	releaseEnv, clusterName, authority, err := deploymentAuthority(env, namespace)
 	if err != nil {
 		return nil, err
 	}
@@ -458,6 +458,10 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		})
 
 		runner := loops.NewBackgroundLoopRunner(logger)
+		if k8sClient != nil && informerCache != nil {
+			observer := newDisruptionObserver(deployments, metrics, clusterName, logFn)
+			_ = runner.Register(loops.BackgroundLoopSpec{Name: "disruption-observer", Interval: parsePositiveDurationMs(env, "DISRUPTION_OBSERVER_MS", 15*time.Second), Tick: observer.tick})
+		}
 		placement := &adminapi.ServerDeps{Store: store, ReadSizingKey: readSizingKey, VerifyHome: deployments.verifyHome, Now: nowFn}
 		_ = runner.Register(loops.BackgroundLoopSpec{Name: "activation-placement", Interval: 5 * time.Second, Tick: placement.ReconcilePlacement})
 		if provisioning != nil {

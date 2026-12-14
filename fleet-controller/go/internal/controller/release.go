@@ -45,39 +45,39 @@ type registryAuthority struct {
 	client *http.Client
 }
 
-func deploymentAuthority(env map[string]string, namespace string) (string, adminapi.ReleaseAuthority, error) {
+func deploymentAuthority(env map[string]string, namespace string) (string, string, adminapi.ReleaseAuthority, error) {
 	file := strings.TrimSpace(env["OCTOGEE_DEPLOYMENT_TARGETS"])
 	id := env["DEPLOYMENT_TARGET_ID"]
 	if file == "" {
-		return id, nil, nil
+		return id, "", nil, nil
 	}
 	raw, err := os.ReadFile(file)
 	if err != nil {
-		return "", nil, err
+		return "", "", nil, err
 	}
 	var doc struct {
 		Targets map[string]struct {
-			Environment, Namespace string
-			ArtifactRegistry       registryConfig
+			Environment, Namespace, ClusterName string
+			ArtifactRegistry                    registryConfig
 		}
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
-		return "", nil, err
+		return "", "", nil, err
 	}
 	target, ok := doc.Targets[id]
 	if !ok || target.Namespace != namespace {
-		return "", nil, fmt.Errorf("deployment %q does not match namespace %q", id, namespace)
+		return "", "", nil, fmt.Errorf("deployment %q does not match namespace %q", id, namespace)
 	}
 	if target.Environment != "prod" && target.Environment != "test" {
-		return target.Environment, nil, nil
+		return target.Environment, target.ClusterName, nil, nil
 	}
 	cfg := target.ArtifactRegistry
 	for _, v := range []string{cfg.ProjectID, cfg.Location, cfg.Repository} {
 		if !registryPart.MatchString(v) {
-			return "", nil, errors.New("invalid artifact registry coordinates")
+			return "", "", nil, errors.New("invalid artifact registry coordinates")
 		}
 	}
-	return target.Environment, &registryAuthority{cfg: cfg, tokens: &compute.MetadataTokenProvider{}, client: &http.Client{Timeout: 30 * time.Second}}, nil
+	return target.Environment, target.ClusterName, &registryAuthority{cfg: cfg, tokens: &compute.MetadataTokenProvider{}, client: &http.Client{Timeout: 30 * time.Second}}, nil
 }
 func contentDigest(data []byte) string { return fmt.Sprintf("sha256:%x", sha256.Sum256(data)) }
 func (a *registryAuthority) read(ctx context.Context, url, token, digest string) ([]byte, error) {

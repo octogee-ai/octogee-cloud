@@ -37,3 +37,21 @@ func (c *Client) ObserveGatewayPods(ctx context.Context, id string) (GatewayPodD
 	}
 	return BuildGatewayPodDiagnostics(pods, nil, nil, time.Now().UnixMilli()), nil
 }
+
+// GatewayTopology returns the node and pod identities from one completed informer snapshot.
+func (f *FleetInformerCache) GatewayTopology() ([]K8sObject, []K8sObject, bool) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if !f.synced {
+		return nil, nil, false
+	}
+	nodes := make([]K8sObject, 0, len(f.nodes))
+	pods := make([]K8sObject, 0, len(f.pods))
+	for _, n := range f.nodes {
+		nodes = append(nodes, n)
+	}
+	for _, p := range f.pods {
+		pods = append(pods, p)
+	}
+	return nodes, pods, true
+}
