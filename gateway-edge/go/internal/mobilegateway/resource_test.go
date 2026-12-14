@@ -22,9 +22,10 @@ const (
 )
 
 type resourceBroker struct {
-	mu      sync.Mutex
-	binding Binding
-	calls   []string
+	mu        sync.Mutex
+	binding   Binding
+	calls     []string
+	staleHash bool
 }
 
 func (b *resourceBroker) Call(_ context.Context, op, id string, fields map[string]any) (*Binding, error) {
@@ -38,6 +39,11 @@ func (b *resourceBroker) Call(_ context.Context, op, id string, fields map[strin
 	case "revoke":
 		b.binding.State = "revoked"
 	case "http":
+		if b.staleHash {
+			out := b.binding
+			out.HTTPTokens = []HTTPToken{{Hash: Digest("rotated-token"), Scopes: []string{"operator.read"}, IssuedAtMs: 1}}
+			return &out, nil
+		}
 		known := false
 		for _, t := range b.binding.HTTPTokens {
 			known = known || t.Hash == fields["tokenHash"]
@@ -98,6 +104,15 @@ func newResourceFixture(t *testing.T) *resourceFixture {
 			w.Header().Add("Set-Cookie", "__openclaw_plugin_tab_auth_ab12_tab-1=v; Path=/plugins/tab; HttpOnly")
 			w.Header().Add("Set-Cookie", "other=v; Path=/")
 			_, _ = io.WriteString(w, `<html><head lang="en"><base href="/elsewhere/"><script src="/g/walter/openclaw/assets/app.js"></script></head><body data-openclaw-control-ui-base-path="/g/walter/openclaw"><link href="/favicon.svg"></body></html>`)
+		case "/g/walter/openclaw/assets/stall.js":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("//"))
+			w.(http.Flusher).Flush()
+			select {
+			case <-r.Context().Done():
+				close(f.block)
+			case <-time.After(5 * time.Second):
+			}
 		case "/plugins/slow/stream":
 			w.WriteHeader(http.StatusOK)
 			w.(http.Flusher).Flush()
@@ -130,6 +145,7 @@ func newResourceFixture(t *testing.T) *resourceFixture {
 			return json.Marshal(map[string]any{"paired": []any{f.paired}})
 		},
 		AuthorizationInterval: 20 * time.Millisecond,
+		IdleTimeout:           100 * time.Millisecond,
 	})
 	return f
 }
@@ -220,21 +236,26 @@ func TestResourceRefusals(t *testing.T) {
 		status               int
 		revoked              bool
 	}{
-		"no credential":            {path: mobileBase + "/plugins/tab/page", status: 401},
-		"unknown bearer":           {path: mobileBase + "/chat", bearer: "someone-elses-token", status: 401},
-		"enrollment not active":    {path: mobileBase + "/plugins/tab/page", bearer: operatorToken, mutate: func(f *resourceFixture) { f.broker.binding.State = "awaiting-operator" }, status: 401},
-		"revoked enrollment":       {path: mobileBase + "/chat", bearer: operatorToken, mutate: func(f *resourceFixture) { f.broker.binding.State = "revoked" }, status: 401},
-		"write without bearer":     {method: http.MethodPost, path: mobileBase + "/assets/app.js", status: 401},
-		"native device replaced":   {path: mobileBase + "/plugins/tab/page", bearer: operatorToken, mutate: func(f *resourceFixture) { f.paired["publicKey"] = "another-key" }, status: 401, revoked: true},
-		"native token rotated":     {path: mobileBase + "/plugins/tab/page", bearer: operatorToken, mutate: func(f *resourceFixture) { f.paired["tokens"].([]any)[1].(map[string]any)["rotatedAtMs"] = float64(2) }, status: 401, revoked: true},
-		"native operator revoked":  {path: mobileBase + "/plugins/tab/page", bearer: operatorToken, mutate: func(f *resourceFixture) { f.paired["roles"] = []any{"node"} }, status: 401, revoked: true},
-		"another gateway":          {path: "/api/g/other/openclaw/mobile/" + enrollmentID + "/chat", bearer: operatorToken, status: 404},
-		"unlisted resource":        {path: mobileBase + "/api/sessions", bearer: operatorToken, status: 404},
-		"sensitive query":          {path: mobileBase + "/chat?token=x", bearer: operatorToken, status: 404},
-		"unsupported method":       {method: http.MethodDelete, path: mobileBase + "/chat", bearer: operatorToken, status: 404},
-		"shared gateway":           {path: mobileBase + "/chat", bearer: operatorToken, mutate: func(f *resourceFixture) { f.env["GATEWAY_CLASS"] = "shared" }, status: 404},
-		"websocket upgrade":        {path: mobileBase + "/", bearer: operatorToken, status: 404},
-		"media with unknown query": {path: mobileBase + "/__openclaw__/assistant-media?source=a&extra=1", bearer: operatorToken, status: 404},
+		"no credential":                   {path: mobileBase + "/plugins/tab/page", status: 401},
+		"unknown bearer":                  {path: mobileBase + "/chat", bearer: "someone-elses-token", status: 401},
+		"enrollment not active":           {path: mobileBase + "/plugins/tab/page", bearer: operatorToken, mutate: func(f *resourceFixture) { f.broker.binding.State = "awaiting-operator" }, status: 401},
+		"revoked enrollment":              {path: mobileBase + "/chat", bearer: operatorToken, mutate: func(f *resourceFixture) { f.broker.binding.State = "revoked" }, status: 401},
+		"write without bearer":            {method: http.MethodPost, path: mobileBase + "/assets/app.js", status: 401},
+		"native device replaced":          {path: mobileBase + "/plugins/tab/page", bearer: operatorToken, mutate: func(f *resourceFixture) { f.paired["publicKey"] = "another-key" }, status: 401, revoked: true},
+		"native token rotated":            {path: mobileBase + "/plugins/tab/page", bearer: operatorToken, mutate: func(f *resourceFixture) { f.paired["tokens"].([]any)[1].(map[string]any)["rotatedAtMs"] = float64(2) }, status: 401, revoked: true},
+		"native operator revoked":         {path: mobileBase + "/plugins/tab/page", bearer: operatorToken, mutate: func(f *resourceFixture) { f.paired["roles"] = []any{"node"} }, status: 401, revoked: true},
+		"another gateway":                 {path: "/api/g/other/openclaw/mobile/" + enrollmentID + "/chat", bearer: operatorToken, status: 404},
+		"unlisted resource":               {path: mobileBase + "/api/sessions", bearer: operatorToken, status: 404},
+		"sensitive query":                 {path: mobileBase + "/chat?token=x", bearer: operatorToken, status: 404},
+		"unsupported method":              {method: http.MethodDelete, path: mobileBase + "/chat", bearer: operatorToken, status: 404},
+		"shared gateway":                  {path: mobileBase + "/chat", bearer: operatorToken, mutate: func(f *resourceFixture) { f.env["GATEWAY_CLASS"] = "shared" }, status: 404},
+		"websocket upgrade":               {path: mobileBase + "/", bearer: operatorToken, status: 404},
+		"media with unknown query":        {path: mobileBase + "/__openclaw__/assistant-media?source=a&extra=1", bearer: operatorToken, status: 404},
+		"media query with a semicolon":    {path: mobileBase + "/__openclaw__/assistant-media?source=a&mediaTicket=v1.abc;token=x", bearer: operatorToken, status: 404},
+		"page query with a semicolon":     {path: mobileBase + "/chat?view=a;token=x", bearer: operatorToken, status: 404},
+		"malformed query":                 {path: mobileBase + "/chat?view=%zz", bearer: operatorToken, status: 404},
+		"read ticket while not active":    {path: mobileBase + "/__openclaw__/assistant-media?source=a&mediaTicket=v1.abc", mutate: func(f *resourceFixture) { f.broker.binding.State = "awaiting-operator" }, status: 401},
+		"bearer without a recorded scope": {path: mobileBase + "/plugins/tab/page", bearer: operatorToken, mutate: func(f *resourceFixture) { f.broker.staleHash = true }, status: 401},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newResourceFixture(t)
@@ -309,5 +330,24 @@ func TestResourceStopsALiveResponseWhenTheEnrollmentIsRevoked(t *testing.T) {
 	}
 	if _, err := io.ReadAll(resp.Body); err == nil {
 		t.Fatal("client response completed normally after revocation")
+	}
+}
+
+func TestResourceGivesUpOnAStalledResponse(t *testing.T) {
+	f := newResourceFixture(t)
+	srv := httptest.NewServer(f.handler)
+	defer srv.Close()
+	resp, err := http.Get(srv.URL + mobileBase + "/assets/stall.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	select {
+	case <-f.block:
+	case <-time.After(3 * time.Second):
+		t.Fatal("stalled upstream response kept its request open")
+	}
+	if _, err := io.ReadAll(resp.Body); err == nil {
+		t.Fatal("client response completed normally after the stall")
 	}
 }
