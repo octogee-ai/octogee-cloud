@@ -85,13 +85,14 @@ func TestRollRosterFailClosedAndQuiescing(t *testing.T) {
 }
 
 type fakeFleetBroker struct {
-	t           *testing.T
-	roster      atomic.Value
-	rosterHits  atomic.Int32
-	watchOpens  atomic.Int32
-	frames      chan string
-	initial     string
-	closeStream chan struct{}
+	t            *testing.T
+	roster       atomic.Value
+	rosterHits   atomic.Int32
+	watchOpens   atomic.Int32
+	streamsEnded atomic.Int32
+	frames       chan string
+	initial      string
+	closeStream  chan struct{}
 }
 
 func newFakeFleetBroker(t *testing.T, assignments string) (*fakeFleetBroker, BrokerOptions) {
@@ -132,6 +133,7 @@ func (b *fakeFleetBroker) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		b.watchOpens.Add(1)
+		defer b.streamsEnded.Add(1)
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, b.initial)
@@ -201,21 +203,48 @@ func TestBrokerSubscriptionReadsOnceWhenTheWatchOpensWithAChangeFrame(t *testing
 	}
 }
 
-func TestBrokerSubscriptionResubscribesWhenTheWatchEndsAndStaysLoaded(t *testing.T) {
+func TestBrokerSubscriptionLoadsWithoutAChangeFrame(t *testing.T) {
+	broker, opts := newFakeFleetBroker(t, `[{"uid":"u1","state":"quiescing","epoch":1}]`)
+	store := NewStore(StoreOptions{Subscribe: CreateBrokerSubscription(opts)})
+	defer store.Stop()
+	broker.frames <- ": keepalive\n\n"
+	waitFor(t, time.Second, func() bool {
+		e, ok := store.Get("u1")
+		return store.Loaded() && ok && e.State == StateQuiescing
+	})
+}
+
+func TestBrokerSubscriptionSeesAChangeMadeBetweenStreams(t *testing.T) {
+	broker, opts := newFakeFleetBroker(t, `[{"uid":"u1","state":"serving","epoch":1}]`)
+	opts.ReconnectDelay = 200 * time.Millisecond
+	store := NewStore(StoreOptions{Subscribe: CreateBrokerSubscription(opts)})
+	defer store.Stop()
+	waitFor(t, time.Second, store.Loaded)
+
+	broker.closeStream <- struct{}{}
+	waitFor(t, time.Second, func() bool { return broker.streamsEnded.Load() == 1 })
+	broker.roster.Store(`[{"uid":"u1","state":"migrating","epoch":3}]`)
+	waitFor(t, time.Second, func() bool {
+		e, ok := store.Get("u1")
+		return ok && e.State == StateMigrating && e.Epoch == 3
+	})
+	if !store.Loaded() || broker.watchOpens.Load() != 2 {
+		t.Fatalf("loaded = %v, watch opens = %d, want loaded after one resubscribe", store.Loaded(), broker.watchOpens.Load())
+	}
+}
+
+func TestBrokerSubscriptionRereadsAfterEachServerClose(t *testing.T) {
 	broker, opts := newFakeFleetBroker(t, `[{"uid":"u1","state":"serving","epoch":1}]`)
 	opts.ReconnectDelay = 10 * time.Millisecond
 	store := NewStore(StoreOptions{Subscribe: CreateBrokerSubscription(opts)})
 	defer store.Stop()
 	waitFor(t, time.Second, store.Loaded)
-
-	broker.roster.Store(`[{"uid":"u1","state":"migrating","epoch":3}]`)
-	broker.closeStream <- struct{}{}
-	waitFor(t, time.Second, func() bool {
-		e, ok := store.Get("u1")
-		return ok && e.State == StateMigrating
-	})
-	if !store.Loaded() || broker.watchOpens.Load() != 2 {
-		t.Fatalf("loaded = %v, watch opens = %d, want loaded after one resubscribe", store.Loaded(), broker.watchOpens.Load())
+	for i := int32(2); i <= 3; i++ {
+		broker.closeStream <- struct{}{}
+		waitFor(t, time.Second, func() bool { return broker.watchOpens.Load() == i && broker.rosterHits.Load() == i })
+	}
+	if !store.Loaded() {
+		t.Fatal("roster detached across server-side closes")
 	}
 }
 
