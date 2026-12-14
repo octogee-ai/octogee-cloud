@@ -30,29 +30,68 @@ var (
 // Only public signing keys are shared. The VM binding and time window are
 // checked on every request, including when a projected identity rotates.
 type signingKeys struct {
-	client  *http.Client
-	now     func() time.Time
-	mu      sync.Mutex
-	keys    map[string]*rsa.PublicKey
-	fetched time.Time
+	client     *http.Client
+	now        func() time.Time
+	mu         sync.Mutex
+	keys       map[string]*rsa.PublicKey
+	fetched    time.Time
+	retryAfter time.Time
+	refresh    chan struct{}
 }
 
 func (s *signingKeys) publicKey(ctx context.Context, kid string) (*rsa.PublicKey, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return nil, errSigningKeysUnavailable
-	}
-	// Allow key rotation without a fresh network request per unknown key ID.
-	age := s.now().Sub(s.fetched)
-	if age < 5*time.Minute {
-		if key := s.keys[kid]; key != nil {
-			return key, nil
+	for {
+		if ctx.Err() != nil {
+			return nil, errSigningKeysUnavailable
 		}
-		if age < 30*time.Second {
-			return nil, errUnverifiedToken
+		s.mu.Lock()
+		now := s.now()
+		if age := now.Sub(s.fetched); age < 5*time.Minute {
+			if key := s.keys[kid]; key != nil {
+				s.mu.Unlock()
+				return key, nil
+			}
+			if age < 30*time.Second {
+				s.mu.Unlock()
+				return nil, errUnverifiedToken
+			}
+		}
+		if now.Before(s.retryAfter) {
+			s.mu.Unlock()
+			return nil, errSigningKeysUnavailable
+		}
+		if ready := s.refresh; ready != nil {
+			s.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return nil, errSigningKeysUnavailable
+			case <-ready:
+				continue
+			}
+		}
+		// One lookup per refresh. Other requests can use valid cached keys
+		// or leave immediately if their own deadline expires.
+		s.refresh = make(chan struct{})
+		s.mu.Unlock()
+		keys, err := s.fetch(ctx)
+		s.mu.Lock()
+		if err == nil {
+			s.keys = keys
+			s.fetched = s.now()
+			s.retryAfter = time.Time{}
+		} else if ctx.Err() == nil {
+			s.retryAfter = s.now().Add(5 * time.Second)
+		}
+		close(s.refresh)
+		s.refresh = nil
+		s.mu.Unlock()
+		if err != nil {
+			return nil, err
 		}
 	}
+}
+
+func (s *signingKeys) fetch(ctx context.Context) (map[string]*rsa.PublicKey, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, googlePublicKeysURL, nil)
 	if err != nil {
 		return nil, errSigningKeysUnavailable
@@ -94,12 +133,7 @@ func (s *signingKeys) publicKey(ctx context.Context, kid string) (*rsa.PublicKey
 	if len(keys) == 0 {
 		return nil, errSigningKeysUnavailable
 	}
-	s.keys = keys
-	s.fetched = s.now()
-	if key := keys[kid]; key != nil {
-		return key, nil
-	}
-	return nil, errUnverifiedToken
+	return keys, nil
 }
 
 func (s *signingKeys) verify(ctx context.Context, token, audience string) (map[string]any, error) {

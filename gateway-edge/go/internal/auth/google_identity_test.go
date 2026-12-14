@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -147,6 +148,8 @@ func TestGatewayInternalAuthProjectedVM(t *testing.T) {
 	response = nil
 	check(t, rotated, 503)
 	response = jwks("next")
+	check(t, rotated, 503)
+	now = now.Add(5 * time.Second)
 	check(t, rotated, 204)
 	now = now.Add(time.Hour)
 	check(t, rotated, 401)
@@ -193,5 +196,44 @@ func TestGatewayInternalKubernetesReviewerScope(t *testing.T) {
 	check(true)
 	if calls != 5 {
 		t.Fatalf("expected all pod identities to use Kubernetes TokenReview, got %d", calls)
+	}
+}
+
+func TestSigningKeyOutage(t *testing.T) {
+	var calls atomic.Int32
+	started, release := make(chan struct{}), make(chan struct{})
+	now := time.Now()
+	keys := &signingKeys{now: func() time.Time { return now }, client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		if calls.Add(1) == 1 {
+			close(started)
+		}
+		<-release
+		return &http.Response{StatusCode: 503, Body: http.NoBody}, nil
+	})}}
+	results := make(chan error, 12)
+	for range cap(results) {
+		go func() { _, err := keys.publicKey(t.Context(), "new"); results <- err }()
+	}
+	<-started
+	ctx, cancel := context.WithCancel(t.Context())
+	result := make(chan error, 1)
+	go func() { _, err := keys.publicKey(ctx, "other"); result <- err }()
+	cancel()
+	select {
+	case err := <-result:
+		if err != errSigningKeysUnavailable {
+			t.Errorf("cancelled lookup: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Error("cancelled caller blocked on refresh")
+	}
+	close(release)
+	for range cap(results) {
+		if err := <-results; err != errSigningKeysUnavailable {
+			t.Errorf("lookup: %v", err)
+		}
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("one unavailable lookup expected, got %d", got)
 	}
 }
