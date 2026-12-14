@@ -72,6 +72,7 @@ type pairingFixture struct {
 	paired      []any
 	omitHandoff bool
 	connects    chan map[string]any
+	pairLists   int
 	requests    chan map[string]any
 	withhold    bool
 	rotation    chan struct{}
@@ -79,6 +80,12 @@ type pairingFixture struct {
 }
 
 func newPairingFixture(t *testing.T) *pairingFixture {
+	return newPairingFixtureFresh(t, 0)
+}
+
+func newPairingFixtureFresh(t *testing.T, fresh time.Duration) *pairingFixture {
+	enrollments := NewEnrollments()
+	enrollments.freshFor = fresh
 	f := &pairingFixture{
 		t:   t,
 		key: newPhoneKey(t),
@@ -111,10 +118,11 @@ func newPairingFixture(t *testing.T) *pairingFixture {
 	}
 	router := ws.NewUpgradeRouter()
 	AttachSocket(router, SocketOptions{
-		GatewayID: "walter", Getenv: func(k string) string { return env[k] }, Broker: f.broker, Surface: surface,
+		GatewayID: "walter", Getenv: func(k string) string { return env[k] }, Broker: f.broker, Surface: surface, Enrollments: enrollments,
 		RPC: func(_ context.Context, method string, _ map[string]any) (json.RawMessage, error) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
+			f.pairLists++
 			return json.Marshal(map[string]any{"paired": f.paired})
 		},
 	})

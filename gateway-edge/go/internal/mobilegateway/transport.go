@@ -198,7 +198,7 @@ func (t *transport) Authorize(ctx context.Context) error {
 	t.mu.Lock()
 	id, proof, connected := t.binding.ID, t.proof, t.connected
 	t.mu.Unlock()
-	binding, err := t.broker.Call(ctx, "authorize", id, nil)
+	binding, paired, err := t.enroll.current(ctx, t.broker, t.rpc, id)
 	if err != nil {
 		return err
 	}
@@ -206,7 +206,7 @@ func (t *transport) Authorize(ctx context.Context) error {
 	t.binding = binding
 	t.mu.Unlock()
 	if proof != nil && connected {
-		return checkNative(ctx, t.broker, t.rpc, t.enroll, binding, proof.Role)
+		return checkNativeFrom(ctx, t.broker, t.rpc, t.enroll, binding, paired, proof.Role)
 	}
 	return nil
 }

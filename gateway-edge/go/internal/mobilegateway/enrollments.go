@@ -2,6 +2,7 @@ package mobilegateway
 
 import (
 	"context"
+	"encoding/json"
 	"sync"
 	"time"
 
@@ -13,10 +14,51 @@ type Enrollments struct {
 	sockets   map[string]map[*ws.Conn]struct{}
 	rotations map[string]int
 	settled   map[string]chan struct{}
+	checks    map[string]*enrollmentCheck
+	freshFor  time.Duration
+}
+
+type enrollmentCheck struct {
+	mu      sync.Mutex
+	binding *Binding
+	paired  json.RawMessage
+	at      time.Time
 }
 
 func NewEnrollments() *Enrollments {
-	return &Enrollments{sockets: map[string]map[*ws.Conn]struct{}{}, rotations: map[string]int{}, settled: map[string]chan struct{}{}}
+	return &Enrollments{sockets: map[string]map[*ws.Conn]struct{}{}, rotations: map[string]int{}, settled: map[string]chan struct{}{},
+		checks: map[string]*enrollmentCheck{}, freshFor: 5 * time.Second}
+}
+
+func (e *Enrollments) current(ctx context.Context, broker Broker, rpc RPC, id string) (*Binding, json.RawMessage, error) {
+	e.mu.Lock()
+	check := e.checks[id]
+	if check == nil {
+		check = &enrollmentCheck{}
+		if len(e.sockets[id]) > 0 {
+			e.checks[id] = check
+		}
+	}
+	e.mu.Unlock()
+	check.mu.Lock()
+	defer check.mu.Unlock()
+	if check.binding != nil && time.Since(check.at) < e.freshFor {
+		return check.binding, check.paired, nil
+	}
+	check.binding = nil
+	if err := e.settle(ctx, id); err != nil {
+		return nil, nil, err
+	}
+	binding, err := broker.Call(ctx, "authorize", id, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	paired, err := rpc(ctx, "device.pair.list", map[string]any{})
+	if err != nil {
+		return nil, nil, err
+	}
+	check.binding, check.paired, check.at = binding, paired, time.Now()
+	return binding, paired, nil
 }
 
 func (e *Enrollments) register(id string, conn *ws.Conn) func() {
@@ -32,6 +74,7 @@ func (e *Enrollments) register(id string, conn *ws.Conn) func() {
 		delete(e.sockets[id], conn)
 		if len(e.sockets[id]) == 0 {
 			delete(e.sockets, id)
+			delete(e.checks, id)
 		}
 	}
 }

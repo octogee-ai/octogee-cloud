@@ -121,8 +121,8 @@ func AttachSocket(router *ws.UpgradeRouter, opts SocketOptions) {
 			if strings.HasPrefix(path, "/desktop/observe?") {
 				defer opts.Enrollments.register(b.ID, conn)()
 				opts.Surface.BridgeMobileDesktop(conn, sess, path, func(ctx context.Context) bool {
-					current, err := opts.Broker.Call(ctx, "authorize", b.ID, nil)
-					return err == nil && checkNative(ctx, opts.Broker, opts.RPC, opts.Enrollments, current, "operator") == nil
+					current, paired, err := opts.Enrollments.current(ctx, opts.Broker, opts.RPC, b.ID)
+					return err == nil && checkNativeFrom(ctx, opts.Broker, opts.RPC, opts.Enrollments, current, paired, "operator") == nil
 				})
 				return
 			}

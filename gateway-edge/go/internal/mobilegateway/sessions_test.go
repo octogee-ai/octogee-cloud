@@ -160,3 +160,31 @@ func TestMobileSocketBridgesTheDesktopObserverItWasGranted(t *testing.T) {
 		break
 	}
 }
+
+func TestMobileSocketsOfOneEnrollmentShareTheirPeriodicCheck(t *testing.T) {
+	f := newPairingFixtureFresh(t, time.Second)
+	f.operator()
+	time.Sleep(50 * time.Millisecond)
+	count := func() (int, int) {
+		f.broker.mu.Lock()
+		authorizes := 0
+		for _, op := range f.broker.ops {
+			if op == "authorize" {
+				authorizes++
+			}
+		}
+		f.broker.mu.Unlock()
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return authorizes, f.pairLists
+	}
+	authorizes, lists := count()
+	time.Sleep(300 * time.Millisecond)
+	moreAuthorizes, moreLists := count()
+	if moreAuthorizes-authorizes > 1 || moreLists-lists > 1 {
+		t.Fatalf("two sockets made %d authorize calls and %d device lists in 300ms of 20ms checks", moreAuthorizes-authorizes, moreLists-lists)
+	}
+	if state := f.state(); state != "active" {
+		t.Fatalf("enrollment %s", state)
+	}
+}
