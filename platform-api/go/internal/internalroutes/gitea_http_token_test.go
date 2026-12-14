@@ -129,7 +129,11 @@ func newGitTokenFixture(t *testing.T, now func() time.Time) *gitTokenFixture {
 }
 
 func (f *gitTokenFixture) request(gatewayID, body string) *httptest.ResponseRecorder {
-	ctx := middleware.WithBoundTenant(context.Background(), middleware.BoundTenant{
+	return f.requestWithin(context.Background(), gatewayID, body)
+}
+
+func (f *gitTokenFixture) requestWithin(parent context.Context, gatewayID, body string) *httptest.ResponseRecorder {
+	ctx := middleware.WithBoundTenant(parent, middleware.BoundTenant{
 		Kind: "gateway", GatewayID: gatewayID, PodName: "octogee-gateway-" + gatewayID + "-abc",
 	})
 	out := httptest.NewRecorder()
@@ -276,6 +280,32 @@ func TestConcurrentGitHTTPTokenCallsShareOneMint(t *testing.T) {
 		if token.Token != tokens[0].Token {
 			t.Fatalf("caller %d received %q, want %q", i, token.Token, tokens[0].Token)
 		}
+	}
+}
+
+func TestGitHTTPTokenMintOutlivesTheFirstCallerLeaving(t *testing.T) {
+	fixture := newGitTokenFixture(t, nil)
+	hold := make(chan struct{})
+	fixture.host.hold = hold
+
+	leaving, leave := context.WithCancel(context.Background())
+	var first *httptest.ResponseRecorder
+	var done sync.WaitGroup
+	done.Go(func() { first = fixture.requestWithin(leaving, "gw1", `{"slug":"alice"}`) })
+	deadline := time.Now().Add(10 * time.Second)
+	for fixture.host.mintCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	var second *httptest.ResponseRecorder
+	done.Go(func() { second = fixture.request("gw1", `{"slug":"alice"}`) })
+	time.Sleep(50 * time.Millisecond)
+	leave()
+	time.Sleep(50 * time.Millisecond)
+	close(hold)
+	done.Wait()
+
+	if second.Code != http.StatusOK || fixture.host.mintCount() != 1 {
+		t.Fatalf("waiting caller answered %d %s after %d mints (first caller %d), want the shared token", second.Code, second.Body.String(), fixture.host.mintCount(), first.Code)
 	}
 }
 

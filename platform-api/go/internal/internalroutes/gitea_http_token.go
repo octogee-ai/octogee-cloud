@@ -87,7 +87,7 @@ func (c *scopedGitTokenCache) issue(ctx context.Context, gatewayID, slug, scope 
 		if token := c.cached(key, now); token != nil {
 			return token, nil
 		}
-		token, err := c.host.IssueHTTPToken(ctx, slug, hosts.IssueGiteaHTTPTokenOptions{
+		token, err := c.host.IssueHTTPToken(context.WithoutCancel(ctx), slug, hosts.IssueGiteaHTTPTokenOptions{
 			GatewayID: gatewayID,
 			Scopes:    []string{scope},
 			TTL:       giteaHTTPTokenTTL,
