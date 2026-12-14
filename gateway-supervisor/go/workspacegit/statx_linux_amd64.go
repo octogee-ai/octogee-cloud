@@ -1,3 +1,3 @@
-package octoproject
+package workspacegit
 
 const sysStatx = 332

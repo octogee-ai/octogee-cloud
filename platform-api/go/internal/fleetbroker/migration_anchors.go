@@ -220,6 +220,19 @@ func (m *anchorMigration) crossGateway(ctx context.Context, tx anchorStore, s *a
 		m.builderToShared = source.GatewayClass == "isolated" && target.GatewayClass == "shared" &&
 			str(source.OwnerUID) == s.uid && str(source.BuilderSlug) == s.slug && str(a.UpdatedByOperationID) == op.ID
 	}
+	// A return uses the same placement source as activation, but the
+	// allocation belongs to the departing Builder. The receiving Shared
+	// gateway has no allocation. Recheck this on read and again on report.
+	if m.builderToShared && op.Input["source"] == "builder-activation-lease" {
+		alloc, lease := source.Allocation, s.user.ActivationLease
+		if alloc == nil || alloc.Kind != "disposable-builder" || alloc.ClaimedByUID != s.uid || alloc.Generation < 1 || alloc.LeaseID == "" ||
+			op.ID != fmt.Sprintf("builder-return-%s-g%d", from, alloc.Generation) || op.Input["userSlug"] != s.slug ||
+			lease["targetGatewayId"] != from || lease["leaseId"] != alloc.LeaseID || !sameInt(lease["generation"], int64(alloc.Generation)) ||
+			lease["status"] != "returning" || lease["returnOperationId"] != op.ID {
+			return errAnchorDenied
+		}
+		return nil
+	}
 	if !m.targetAllowed(s, target, sourceRequest) {
 		return errAnchorDenied
 	}
