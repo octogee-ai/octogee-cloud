@@ -273,6 +273,9 @@ func populatedGitlink(index, workTree string, hashLength int) (string, error) {
 			}
 			start += 2
 		}
+		if start > end {
+			return "", malformed
+		}
 		var name string
 		if version == 4 {
 			strip, width := indexVarint(raw[start:end])
