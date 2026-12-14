@@ -251,36 +251,23 @@ func main() {
 		_, err := fleetbroker.RestoreAuthority(ctx, fleetStore, b, uid, slug, time.Now().UnixMilli())
 		return err == nil
 	}}
-	k8sReviewer := middleware.NewKubernetesReviewerAdapter(k8sauth.NewKubernetesTokenReviewer(k8sauth.KubernetesTokenReviewerOptions{
-		ReviewerTokenPath: k8sauth.InClusterIdentityTokenPath,
-		CAPath:            k8sauth.InClusterIdentityCAPath,
-		Audience:          k8sauth.TenantBindingAudience,
-	}))
-	var gceReviewer middleware.Reviewer
-	if vmCfg, verr := middleware.ParseGatewayVMIdentity(os.Getenv); verr == nil && vmCfg != nil {
-		gceReviewer = middleware.NewGCEIdentityReviewer(middleware.GCEIdentityReviewerOptions{
-			Audience:            k8sauth.TenantBindingAudience,
-			ProjectID:           vmCfg.ProjectID,
-			ServiceAccountEmail: vmCfg.ServiceAccountEmail,
-			Namespace:           namespace,
-		})
+	vmConfig, err := middleware.ParseGatewayVMIdentity(os.Getenv)
+	if err != nil {
+		logger.Error("Invalid gateway VM identity configuration", servicelogger.Fields{"error": err.Error()})
+		os.Exit(1)
 	}
-	reviewer := middleware.NewIssuerDispatchingReviewer(k8sReviewer, gceReviewer)
-
-	gwCredReviewer := middleware.NewKubernetesReviewerAdapter(k8sauth.NewKubernetesTokenReviewer(k8sauth.KubernetesTokenReviewerOptions{
+	var vm *middleware.GCEIdentityReviewerOptions
+	if vmConfig != nil {
+		vm = &middleware.GCEIdentityReviewerOptions{ProjectID: vmConfig.ProjectID, ServiceAccountEmail: vmConfig.ServiceAccountEmail, Namespace: namespace}
+	}
+	reviewers := middleware.NewGatewayIdentityReviewers(k8sauth.KubernetesTokenReviewerOptions{
 		ReviewerTokenPath: k8sauth.InClusterIdentityTokenPath,
 		CAPath:            k8sauth.InClusterIdentityCAPath,
-		Audience:          k8sauth.GatewayCredentialTokenAudience,
-	}))
-	sidecarReviewer := middleware.NewKubernetesReviewerAdapter(k8sauth.NewKubernetesTokenReviewer(k8sauth.KubernetesTokenReviewerOptions{
-		ReviewerTokenPath: k8sauth.InClusterIdentityTokenPath,
-		CAPath:            k8sauth.InClusterIdentityCAPath,
-		Audience:          k8sauth.SidecarBrokerTokenAudience,
-	}))
+	}, vm)
 
 	healthState := middleware.NewTenantBindingHealthState()
 	middleware.StartTenantBindingSelfCheck(ctx, healthState, middleware.TenantBindingSelfCheckOptions{
-		Reviewer: reviewer,
+		Reviewer: reviewers.Tenant,
 		Logger:   logger,
 	})
 
@@ -727,7 +714,7 @@ func main() {
 		next: routesMux,
 		gatewayCredMW: func(next http.Handler) http.Handler {
 			return middleware.NewGatewayCredentialAuthMiddleware(middleware.GatewayCredentialAuthOptions{
-				Reviewer:    gwCredReviewer,
+				Reviewer:    reviewers.Gateway,
 				Store:       tenantAdapter,
 				TokenHeader: k8sauth.GatewayCredentialTokenHeader,
 				Audience:    k8sauth.GatewayCredentialTokenAudience,
@@ -737,7 +724,7 @@ func main() {
 		},
 		sidecarMW: func(next http.Handler) http.Handler {
 			return middleware.NewGatewayCredentialAuthMiddleware(middleware.GatewayCredentialAuthOptions{
-				Reviewer:    sidecarReviewer,
+				Reviewer:    reviewers.Sidecar,
 				Store:       tenantAdapter,
 				TokenHeader: k8sauth.SidecarBrokerTokenHeader,
 				Audience:    k8sauth.SidecarBrokerTokenAudience,
@@ -801,7 +788,7 @@ func main() {
 	}
 
 	bound := middleware.NewTenantBindingMiddleware(middleware.TenantBindingMiddlewareOptions{
-		Reviewer:  reviewer,
+		Reviewer:  reviewers.Tenant,
 		Store:     tenantAdapter,
 		Namespace: namespace,
 		Metrics:   metrics,

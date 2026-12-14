@@ -292,7 +292,7 @@ func NewTenantBindingMiddleware(opts TenantBindingMiddlewareOptions, next http.H
 		if !review.Authenticated {
 			opts.Metrics.ObserveTenantBindingAttempt("invalid", "none")
 			if opts.Logger != nil {
-				opts.Logger.WarnContext(r.Context(), "[tenant-binding] service account token rejected", servicelogger.Fields{"route": r.URL.Path})
+				opts.Logger.Warn("[tenant-binding] service account token rejected", servicelogger.Fields{"category": review.rejection})
 			}
 			next.ServeHTTP(w, r)
 			return
@@ -835,12 +835,19 @@ func NewGatewayCredentialAuthMiddleware(opts GatewayCredentialAuthOptions, next 
 		review, err := opts.Reviewer(r.Context(), token)
 		if err != nil {
 			if opts.Logger != nil {
-				opts.Logger.WarnContext(r.Context(), "[gateway-credential-auth] credential TokenReview failed", servicelogger.Fields{"error": err.Error()})
+				opts.Logger.Warn("[gateway-credential-auth] credential TokenReview failed")
 			}
 			server.WriteError(w, http.StatusForbidden, "forbidden")
 			return
 		}
 		if !review.Authenticated || !slices.Contains(review.Audiences, audience) || review.Namespace != namespace || !exactPodMatch(bound, review) {
+			if opts.Logger != nil {
+				reason := review.rejection
+				if review.Authenticated {
+					reason = "identity-mismatch"
+				}
+				opts.Logger.Warn("[gateway-credential-auth] credential rejected", servicelogger.Fields{"category": reason})
+			}
 			server.WriteError(w, http.StatusForbidden, "forbidden")
 			return
 		}
@@ -871,35 +878,21 @@ func (a *PlatformStateTenantAdapter) GetFleetRegistry(ctx context.Context, gatew
 }
 
 func (a *PlatformStateTenantAdapter) FindVMRuntimeByInstanceID(ctx context.Context, instanceID string) (string, map[string]any, error) {
-	u, err := a.Store.Users.FindByVMInstanceID(ctx, instanceID)
+	// A builder's computer record can outlive its VM assignment. Only the
+	// current indexed fleet record is authoritative for this instance ID.
+	row, err := a.Store.FleetRegistry.FindByVMInstanceID(ctx, instanceID)
 	if err != nil {
 		return "", nil, err
 	}
-	if u != nil && u.Gateway != nil {
-		fr, err := a.Store.FleetRegistry.Get(ctx, u.Gateway.GatewayID)
-		if err != nil {
-			return "", nil, err
-		}
-		if fr != nil {
-			return fr.GatewayID, fr.VMHome, nil
-		}
+	gw, home := vmTenantRuntime(row, instanceID)
+	return gw, home, nil
+}
+
+func vmTenantRuntime(row *platformstate.FleetRegistryRecord, instanceID string) (string, map[string]any) {
+	if row == nil || row.Runtime == nil || *row.Runtime != "gce-vm" || instanceID == "" || row.VM["instanceId"] != instanceID {
+		return "", nil
 	}
-	roots, err := a.Store.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{})
-	if err != nil {
-		return "", nil, err
-	}
-	for _, root := range roots {
-		fr, err := a.Store.FleetRegistry.Get(ctx, root.GatewayID)
-		if err != nil {
-			return "", nil, err
-		}
-		if fr != nil && fr.VM != nil {
-			if id, _ := fr.VM["instanceId"].(string); id == instanceID {
-				return fr.GatewayID, fr.VMHome, nil
-			}
-		}
-	}
-	return "", nil, nil
+	return row.GatewayID, row.VMHome
 }
 
 func (a *PlatformStateTenantAdapter) GetUser(ctx context.Context, uid string) (*platformstate.PlatformUserRecord, error) {
