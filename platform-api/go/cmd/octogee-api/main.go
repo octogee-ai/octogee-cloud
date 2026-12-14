@@ -3,9 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"net/http"
 	"os"
@@ -117,11 +115,22 @@ func (m *wsUpgradeMux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		m.openAILive.ServeHTTP(w, r)
 		return
 	}
-	if voice.MatchesVoiceRelayUpgradePath(p) && m.voiceRelay != nil {
+	if p == voice.VoiceRelaySTTPath && m.voiceRelay != nil {
 		m.voiceRelay.ServeHTTP(w, r)
 		return
 	}
 	server.WriteError(w, http.StatusNotFound, "websocket_route_not_found")
+}
+
+func authorizeVoiceUpgrade(r *http.Request) (voice.VoiceUpgradeAuthResult, error) {
+	bound, ok := middleware.BoundTenantFromContext(r.Context())
+	if !ok || bound.Kind != "gateway" {
+		return voice.VoiceUpgradeAuthResult{OK: false, Status: http.StatusForbidden}, nil
+	}
+	if claimed := r.URL.Query().Get("gatewayId"); claimed != "" && claimed != bound.GatewayID {
+		return voice.VoiceUpgradeAuthResult{OK: false, Status: http.StatusForbidden}, nil
+	}
+	return voice.VoiceUpgradeAuthResult{OK: true, GatewayID: bound.GatewayID}, nil
 }
 
 func main() {
@@ -749,24 +758,6 @@ func main() {
 	if err != nil {
 		logger.Error("Failed to initialize internal upstream proxy", servicelogger.Fields{"error": err.Error()})
 		os.Exit(1)
-	}
-
-	authorizeVoiceUpgrade := func(r *http.Request) (voice.VoiceUpgradeAuthResult, error) {
-		if bound, ok := middleware.BoundTenantFromContext(r.Context()); ok && bound.Kind == "gateway" {
-			claimed := strings.TrimSpace(r.URL.Query().Get("gatewayId"))
-			if claimed != "" && claimed != bound.GatewayID {
-				return voice.VoiceUpgradeAuthResult{OK: false, Status: http.StatusForbidden}, nil
-			}
-			return voice.VoiceUpgradeAuthResult{OK: true, GatewayID: bound.GatewayID}, nil
-		}
-		if ticketStr := strings.TrimSpace(r.URL.Query().Get("ticket")); ticketStr != "" {
-			sum := sha256.Sum256([]byte(ticketStr))
-			ticket, terr := store.Access.GetGatewayTicket(r.Context(), hex.EncodeToString(sum[:]))
-			if terr == nil && ticket != nil && ticket.ExpiresAt > time.Now().UnixMilli() {
-				return voice.VoiceUpgradeAuthResult{OK: true, GatewayID: ticket.GatewayID}, nil
-			}
-		}
-		return voice.VoiceUpgradeAuthResult{OK: false, Status: http.StatusForbidden}, nil
 	}
 
 	voiceRelayUpgradeHandler := voice.NewVoiceRelayUpgradeHandler(voice.VoiceRelayUpgradeDeps{
