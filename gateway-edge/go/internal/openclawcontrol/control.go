@@ -1440,6 +1440,10 @@ func (s *Surface) handleAssetProxy(w http.ResponseWriter, r *http.Request, gwID 
 	}
 	w.WriteHeader(upResp.StatusCode)
 	if err := streamScrubbed(w, upResp.Body, gwToken, func() { idle.Reset(s.opts.HTTPTimeout) }); err != nil {
+		outcome = "upstream_unavailable"
+		if errors.Is(context.Cause(reqCtx), errUpstreamIdle) {
+			outcome = "upstream_timeout"
+		}
 		panic(http.ErrAbortHandler)
 	}
 }
