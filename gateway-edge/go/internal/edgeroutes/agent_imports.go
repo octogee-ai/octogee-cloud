@@ -303,9 +303,15 @@ func (s *httpAgentImportStore) request(ctx context.Context, method, pathname str
 	for k, v := range headers {
 		hdr[k] = v
 	}
-	ctxT, cancel := context.WithTimeout(ctx, 120*time.Second)
-	defer cancel()
-	return doInternalRequest(ctxT, s.httpClient, method, s.baseURL+"/internal/agent-imports"+pathname, hdr, body, s.tokenPath, true, s.getenv)
+	// Keep the request alive until the caller consumes the response body.
+	client := http.Client{Timeout: 120 * time.Second}
+	if s.httpClient != nil {
+		client = *s.httpClient
+		if client.Timeout == 0 || client.Timeout > 120*time.Second {
+			client.Timeout = 120 * time.Second
+		}
+	}
+	return doInternalRequest(ctx, &client, method, s.baseURL+"/internal/agent-imports"+pathname, hdr, body, s.tokenPath, true, s.getenv)
 }
 
 func (s *httpAgentImportStore) jsonRequest(ctx context.Context, method, pathname string, headers map[string]string, body []byte) (any, error) {
@@ -1077,16 +1083,31 @@ func (rt *defaultAgentImportRuntime) Abandon(ctx context.Context, importID, uid 
 	if err != nil {
 		return nil, err
 	}
-	rec, _ := toMap(recRaw)
-	_, _ = rt.store.jsonRequest(ctx, http.MethodDelete, "/staging/"+importID, nil, nil)
-	_, _ = rt.store.jsonRequest(ctx, http.MethodDelete, "/blobs/"+importID, nil, nil)
-	b, _ := json.Marshal(rec)
-	_, err = rt.store.jsonRequest(ctx, http.MethodPost, "/records/"+importID+"/abandon", map[string]string{"content-type": "application/json"}, b)
+	rec, ok := toMap(recRaw)
+	if !ok || rec["id"] != importID || rec["uid"] != uid || rec["slug"] == nil || strings.HasPrefix(importID, "export-") {
+		return nil, &AgentImportError{Code: "invalid_import_state", Message: "agent import identity changed"}
+	}
+	request := map[string]any{"id": importID, "uid": uid, "slug": rec["slug"], "status": "abandoned", "updatedAt": time.Now().UTC().Format(time.RFC3339Nano)}
+	b, err := json.Marshal(request)
 	if err != nil {
 		return nil, err
 	}
-	rec["status"] = "abandoned"
-	return rec, nil
+	// The broker arbitrates abandon against apply. Only its durable response
+	// permits cleanup. A retry replays the acknowledgement and both deletes.
+	raw, err := rt.store.jsonRequest(ctx, http.MethodPost, "/records/"+importID+"/abandon", map[string]string{"content-type": "application/json"}, b)
+	if err != nil {
+		return nil, err
+	}
+	receipt, ok := toMap(raw)
+	if !ok || receipt["uid"] != uid || receipt["slug"] != rec["slug"] || receipt["id"] != importID || receipt["status"] != "abandoned" || receipt["importCommit"] != nil {
+		return nil, &AgentImportError{Code: "invalid_import_state", Message: "abandon receipt missing"}
+	}
+	for _, prefix := range []string{"/staging/", "/blobs/"} {
+		if _, err = rt.store.jsonRequest(ctx, http.MethodDelete, prefix+importID, nil, nil); err != nil {
+			return nil, err
+		}
+	}
+	return receipt, nil
 }
 
 func readMultipartArchive(r *http.Request) ([]byte, error) {
