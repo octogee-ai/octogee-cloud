@@ -17,7 +17,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -231,11 +230,16 @@ func (c *exportCapture) Close() error {
 
 const exportEntryPrefix = `{"content":"`
 
+type exportEntryFields struct {
+	Mode   string `json:"mode"`
+	Path   string `json:"path"`
+	SHA256 string `json:"sha256"`
+	Size   int    `json:"size"`
+}
+
 func exportEntrySuffix(f exportFile) []byte {
-	mode, _ := json.Marshal(f.Mode)
-	path, _ := json.Marshal(f.Path)
-	sum, _ := json.Marshal(f.SHA256)
-	return []byte(`","mode":` + string(mode) + `,"path":` + string(path) + `,"sha256":` + string(sum) + `,"size":` + strconv.Itoa(f.Size) + `}`)
+	fields, _ := json.Marshal(exportEntryFields{Mode: f.Mode, Path: f.Path, SHA256: f.SHA256, Size: f.Size})
+	return append([]byte(`",`), fields[1:]...)
 }
 
 func writeExportFiles(w io.Writer, files []exportFile) error {
@@ -580,9 +584,12 @@ func writeExportSnapshot(w io.Writer, c *exportCapture) error {
 	if err := writeExportFiles(w, c.files); err != nil {
 		return err
 	}
-	digest, _ := json.Marshal(c.digest)
-	asset, _ := json.Marshal(c.assetIdentity)
-	_, err := io.WriteString(w, `,"digest":`+string(digest)+`,"assetIdentity":`+string(asset)+`}`)
+	tail, _ := json.Marshal(struct {
+		Digest        string `json:"digest"`
+		AssetIdentity string `json:"assetIdentity"`
+	}{c.digest, c.assetIdentity})
+	tail[0] = ','
+	_, err := w.Write(tail)
 	return err
 }
 
