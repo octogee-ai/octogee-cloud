@@ -584,7 +584,7 @@ func (s *PersistenceService) PersistSharedUserFiles(ctx context.Context, root, s
 	if s.deps.PersistManagedOverride != nil {
 		return s.deps.PersistManagedOverride(ctx, root, slug, autosave)
 	}
-	return s.serialize(ctx, root, slug, func() (PersistResult, error) {
+	return s.serialize(ctx, root, slug, func() (_ PersistResult, err error) {
 		user, err := s.deps.ReadUser(ctx, slug)
 		if err != nil {
 			return PersistResult{}, err
@@ -592,9 +592,8 @@ func (s *PersistenceService) PersistSharedUserFiles(ctx context.Context, root, s
 		if autosave && user.CheckpointState != "serving" {
 			return PersistResult{Projects: 0, Deferred: true}, nil
 		}
-		if err := s.saveGithubProjectAgents(ctx, root, slug, user); err != nil {
-			return PersistResult{}, err
-		}
+		agentErr := s.saveGithubProjectAgents(ctx, root, slug, user)
+		defer func() { err = errors.Join(err, agentErr) }()
 		projects, err := sharedGiteaProjects(user)
 		if err != nil {
 			return PersistResult{}, err
@@ -840,7 +839,7 @@ func (s *PersistenceService) persistProjectsOnceStrict(ctx context.Context, root
 	return s.runProjectSave(ctx, root, slug, true, true)
 }
 
-func (s *PersistenceService) runProjectSave(ctx context.Context, root, slug string, withCheckpoint, requireCheckpoint bool) (PersistenceUser, int, error) {
+func (s *PersistenceService) runProjectSave(ctx context.Context, root, slug string, withCheckpoint, requireCheckpoint bool) (_ PersistenceUser, _ int, err error) {
 	user, err := s.deps.ReadUser(ctx, slug)
 	if err != nil {
 		return PersistenceUser{}, 0, err
@@ -848,9 +847,8 @@ func (s *PersistenceService) runProjectSave(ctx context.Context, root, slug stri
 	if user.Slug != slug {
 		return PersistenceUser{}, 0, errors.New("Project persistence owner differs")
 	}
-	if err := s.saveGithubProjectAgents(ctx, root, slug, user); err != nil {
-		return PersistenceUser{}, 0, err
-	}
+	agentErr := s.saveGithubProjectAgents(ctx, root, slug, user)
+	defer func() { err = errors.Join(err, agentErr) }()
 	projects, err := userProjectCheckouts(user)
 	if err != nil {
 		return PersistenceUser{}, 0, err
