@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 )
 
 var errDeletionChanged = errors.New("account deletion authority changed")
@@ -71,6 +72,63 @@ func checkDeletionClaim(ctx context.Context, tx *platformstate.Store, op platfor
 	return j, nil
 }
 
+func untouchedOperatorMove(op platformstate.OperationRecord) bool {
+	return op.Kind == "migrate-user" && op.Status == "pending" && op.Input["source"] == "operator-isolated-gateway" &&
+		len(op.Input) == 5 && value(op.InputUID) != "" && op.Input["uid"] == value(op.InputUID) &&
+		value(op.GatewayID) != "" && op.Input["toGatewayId"] == value(op.GatewayID) &&
+		strings.HasPrefix(textField(op.Input, "fromGatewayId"), "shared-") && textField(op.Input, "userSlug") != "" &&
+		op.StartedAt == nil && op.FirstStartedAt == nil && op.CompletedAt == nil && op.LastResumedAt == nil &&
+		(op.Attempts == nil || *op.Attempts == 0) && (op.ResumeCount == nil || *op.ResumeCount == 0) &&
+		len(op.Steps) == 0 && len(op.AttemptHistory) == 0 && len(op.Progress) == 0 && len(op.Output) == 0 &&
+		op.CancellationRequestedAt == nil && op.CancelledByDeletionID == nil && op.RetryRequestedAt == nil &&
+		op.SupersededBy == nil && op.StallPark == nil && op.UserMigrationV2 == nil && op.SourceTransferExecution == nil &&
+		op.SchedulerHandoff == nil && op.SchedulerHandoffLost == nil && op.CutoverCommittedAt == nil &&
+		op.RestoreAttempt == nil && op.RestoreRuntimeRecovery == nil && op.SourceRuntimeRecovery == nil && !op.MigrationCancellationDeferred()
+}
+
+func originalMoveTarget(root *platformstate.GatewayRoot, op platformstate.OperationRecord) bool {
+	return root != nil && untouchedOperatorMove(op) && root.GatewayID == value(op.GatewayID) &&
+		root.CreatedAt == op.CreatedAt && root.CreatedBy == value(op.CreatedBy) && root.GatewayClass == "isolated" &&
+		root.LiveRelease == nil && root.LatestRelease == 1 && root.DesiredRelease == 1 &&
+		root.RuntimeRestartFence == nil && root.RetirementClaim == nil && value(root.OwnerUID) == value(op.InputUID) &&
+		value(root.BuilderSlug) == op.Input["userSlug"] && root.Allocation != nil && root.Allocation.Generation == 1 &&
+		root.Allocation.ClaimedByUID == value(op.InputUID) && strings.HasPrefix(root.Allocation.LeaseID, "operator-")
+}
+
+// Run inside the suspension transaction, after the deletion, user, fences and
+// detached source have been proved and before cancelling any journal entry.
+func checkFirstBootCancellation(ctx context.Context, tx *platformstate.Store, j *platformstate.UserDeletionJob) error {
+	moves, err := tx.Journal.ListOperationsForUID(ctx, *j.UID, "migrate-user", []string{"pending", "running"})
+	if err != nil {
+		return err
+	}
+	for _, move := range moves {
+		if move.Input["source"] != "operator-isolated-gateway" || move.Input["awaitGuestRelease"] != nil {
+			continue
+		}
+		root, err := tx.Gateways.GetRoot(ctx, value(move.GatewayID))
+		if err != nil {
+			return err
+		}
+		if len(moves) != 1 || move.CreatedAt > j.RequestedAt || move.Input["fromGatewayId"] != value(j.CurrentGatewayID) ||
+			move.Input["userSlug"] != value(j.Slug) || !originalMoveTarget(root, move) ||
+			root.DesiredStatus != "paused" && root.DesiredStatus != "running" {
+			return errDeletionChanged
+		}
+		u, err := tx.Users.Get(ctx, *j.UID)
+		if err != nil {
+			return err
+		}
+		if u == nil || u.OpenClaw.ManagedBy != "operator" {
+			return errDeletionChanged
+		}
+		if err := adminapi.RetirementUnoccupied(ctx, tx, root.GatewayID, move.ID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func deletionFence(j *platformstate.UserDeletionJob) *platformstate.UserDeletionJobFence {
 	return &platformstate.UserDeletionJobFence{Revision: j.Revision, Statuses: []string{j.Status}}
 }
@@ -84,6 +142,9 @@ func (d *deploymentReconciler) userErasure(ctx context.Context, op platformstate
 				return err
 			}
 			if op.Kind == "suspend-user" {
+				if err := checkFirstBootCancellation(ctx, tx, j); err != nil {
+					return err
+				}
 				if err := tx.SuspendPlatformAccess(ctx, *j.UID, j.DeletionID, now); err != nil {
 					return err
 				}

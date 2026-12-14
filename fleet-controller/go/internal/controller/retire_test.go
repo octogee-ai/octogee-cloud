@@ -23,6 +23,7 @@ type retiringGateway struct {
 	mockKubeTransport
 	helm.LoggingRunner
 	upsert            func()
+	gateway           string
 	attempts, removed int
 }
 
@@ -32,7 +33,7 @@ func (r *retiringGateway) UpsertInstance(context.Context, helm.UpsertInstanceOpt
 }
 
 func (r *retiringGateway) RemoveInstance(_ context.Context, ns, id string) error {
-	if ns != "fixture" || id != "shared-retire" {
+	if ns != "fixture" || id != valueOr(r.gateway, "shared-retire") {
 		return errors.New("incorrect retirement scope")
 	}
 	r.attempts++
@@ -45,10 +46,14 @@ func (r *retiringGateway) Request(_ context.Context, req kube.HTTPRequest) (*kub
 	if strings.Contains(req.Path, "/pods") {
 		return &kube.HTTPResponse{Status: 200, Body: []byte(`{"metadata":{"resourceVersion":"11"},"items":[]}`)}, nil
 	}
-	if !strings.Contains(req.Path, "shared-retire") {
+	if !strings.Contains(req.Path, valueOr(r.gateway, "shared-retire")) {
 		return nil, errors.New("resource scope changed")
 	}
 	if req.Method == http.MethodGet {
+		if r.gateway != "" && strings.Contains(req.Path, "/persistentvolumeclaims/") {
+			// VM homes are attached disks, never Kubernetes PVCs.
+			return &kube.HTTPResponse{Status: http.StatusNotFound}, nil
+		}
 		return &kube.HTTPResponse{Status: 200, Body: []byte(`{"metadata":{"uid":"test","resourceVersion":"11"}}`)}, nil
 	}
 	var body struct {
