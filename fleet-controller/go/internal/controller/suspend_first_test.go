@@ -124,3 +124,112 @@ func testSuspendFirstBoot(t *testing.T, db *platformstate.Store) {
 		check(db.Journal.PatchOperation(ctx, opID, map[string]any{"status": "failed", "completedAt": d.now().UnixMilli(), "error": "end of fixture"}, nil))
 	}
 }
+
+func testSuspendHeldGuest(t *testing.T, db *platformstate.Store) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	const uid, slug, from, id = "fixtureHeld", "holdalice", "gw-held", "gw-held"
+	home := map[string]any{"name": "home-held", "projectId": "project", "id": "1237", "sizeGb": 30, "zone": "zone", "source": "projects/project/zones/zone/disks/home-held"}
+	m := &warmVM{disks: compute.GuestDisks{Home: home, BootDiskID: "55", BootImageID: "77"}}
+	m.state = compute.VmDescription{ID: "785471", Name: "holdalice", Zone: "zone", Status: "RUNNING", ProvisioningModel: compute.ProvisioningSpot, Metadata: map[string]string{"gateway-id": id, "octogee-owner-uid": uid}, Labels: map[string]string{"octogee-owner-uid": strings.ToLower(uid)}}
+	transport := &retiringGateway{gateway: id, attempts: 1}
+	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
+	d := deploymentReconciler{store: db, vm: m, now: time.Now, namespace: "fixture", runner: transport, k8s: kube.NewClient("fixture", transport), env: map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": dsn, "OPENCLAW_AGENT_STORE_DSN": dsn, "GKE_WORKLOAD_IDENTITY_PROJECT": "none"}}
+	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: 1}))
+	check(db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: slug, Persona: map[string]any{"name": "Echo"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
+	check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": id, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "desiredStatus": "paused", "liveRelease": 1, "configSchemaVersion": 1, "gatewayClass": "isolated", "imageProfile": "isolated", "ownerUid": uid, "builderSlug": slug, "sizingTier": "s", "sizingProfile": "small", "allocation": map[string]any{"leaseId": "operator-boot", "generation": 1, "claimedByUid": uid}}))
+	assignment := platformstate.GatewayAssignment{GatewayID: from, UID: uid, Slug: slug, Source: "onboarding", State: "serving", Epoch: 1, CreatedAt: 1, UpdatedAt: 1}
+	check(db.Gateways.CreateAssignment(ctx, assignment))
+	check(db.Users.Patch(ctx, uid, map[string]any{"gateway": map[string]any{"gatewayId": from, "gatewayAssignedAt": 1}, "openclaw": map[string]any{"managedBy": "operator"}, "home": map[string]any{"homeDisk": home}}, nil))
+	fields := initialRegistry(id, 1)
+	fields["runtime"] = "gce-vm"
+	fields["vmSpec"] = map[string]any{"provisioningModel": "SPOT"}
+	fields["vm"] = map[string]any{"instanceId": "785471", "instanceName": "holdalice", "zone": "zone", "status": "RUNNING", "startedAt": 100, "updatedAt": 100, "provisioningModel": "SPOT", "internalIp": "10.1.1.4"}
+	fields["vmInstance"] = map[string]any{"replicas": 1, "gatewayId": id, "ownerUid": uid, "builderSlug": slug}
+	fields["lifecycle"] = "serving"
+	fields["release"] = 1
+	fields["vmBootRecovery"] = map[string]any{"observedAt": 350, "instanceId": "785471", "ready": false, "freeBytes": int64(3 << 30), "retainedPoints": 1, "currentPointId": "boot-" + strings.Repeat("a", 32), "bundleVersion": "unavailable"}
+	vmHome := map[string]any{"parkRequestedAt": 200, "checkpointRequestedAt": 200}
+	fields["vmHome"] = vmHome
+	check(db.FleetRegistry.Create(ctx, fields))
+	get := func(opID string) platformstate.OperationRecord {
+		t.Helper()
+		op, err := db.Journal.GetOperation(ctx, opID)
+		check(err)
+		if op == nil {
+			t.Fatalf("missing op %s", opID)
+		}
+		return *op
+	}
+	root := func() *platformstate.GatewayRoot { r, e := db.Gateways.GetRoot(ctx, id); check(e); return r }
+	guest := func() *platformstate.FleetRegistryRecord { r, e := db.FleetRegistry.Get(ctx, id); check(e); return r }
+	plan, err := db.ScheduleCustomerDeletion(ctx, platformstate.DeletionRequest{UID: uid, Actor: "fixture", Now: d.now().UnixMilli(), EraseNow: true})
+	check(err)
+	job := func() *platformstate.UserDeletionJob {
+		j, e := db.Jobs.GetDeletion(ctx, plan.DeletionID)
+		check(e)
+		return j
+	}
+
+	check(d.userErasure(ctx, get(plan.SuspensionOperationID)))
+	susp := get(plan.SuspensionOperationID)
+	check(db.Jobs.PatchDeletion(ctx, plan.DeletionID, map[string]any{"cleanupContext": map[string]any{"uid": uid, "slug": slug, "currentGatewayId": id}}, deletionFence(job())))
+	finish := func() error {
+		handled, err := d.finishDeletingPark(ctx, susp, job())
+		if !handled {
+			t.Fatal("missed checkpoint hold")
+		}
+		return err
+	}
+	check(finish())
+	if len(m.events) != 0 {
+		t.Fatal("suspended without ACK")
+	}
+	vmHome["checkpointAcknowledgedAt"] = 200
+	vmHome["lastCheckpoint"] = map[string]any{"completedAt": 300, "instanceId": "785471"}
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmHome": vmHome}, nil))
+	check(db.Gateways.CreateAssignment(ctx, assignment))
+	if finish() == nil || len(m.events) != 0 {
+		t.Fatal("lost assignment fence")
+	}
+	check(db.Gateways.DeleteAssignment(ctx, id, uid, nil))
+	heartbeat := func(mount, incoming []string) {
+		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"mountedCustomers": mount, "migratingIn": incoming}}, nil))
+	}
+	for _, mount := range [][]string{{"other"}, {slug, "other"}, {slug, slug}} {
+		heartbeat(mount, []string{})
+		if finish() == nil || len(m.events) != 0 {
+			t.Fatal("unsafe mount")
+		}
+	}
+	heartbeat([]string{slug}, []string{slug})
+	if finish() == nil || len(m.events) != 0 {
+		t.Fatal("transfer still active")
+	}
+	heartbeat([]string{slug}, []string{})
+	check(finish())
+	_, err = d.retireAccountGateways(ctx, get(susp.ID), job())
+	check(err)
+	if strings.Join(m.events, ",") != "suspend" || !hasSuspendedWriter(get(susp.ID).Steps, id) || guest().VM["status"] != "SUSPENDED" || root().DesiredStatus != "retired" {
+		t.Fatal("missing retirement or exclusion")
+	}
+	child := get(textField(root().RetirementClaim, "operationId"))
+	check(d.advanceOperation(ctx, child))
+	if op := get(child.ID); op.Status != "succeeded" {
+		t.Fatalf("retirement %s: %s", op.Status, value(op.Error))
+	}
+	_, err = d.retireAccountGateways(ctx, get(susp.ID), job())
+	check(err)
+	if job().RetiredGatewayProofs[id]["runtime"] != "gce-vm" || guest() != nil {
+		t.Fatal("no final proof")
+	}
+
+	for _, opID := range []string{susp.ID, plan.ErasureOperationID} {
+		check(db.Journal.PatchOperation(ctx, opID, map[string]any{"status": "failed", "completedAt": d.now().UnixMilli(), "error": "end of fixture"}, nil))
+	}
+}

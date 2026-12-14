@@ -225,7 +225,7 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 				if err != nil {
 					return err
 				}
-				if live == nil || live.VM["instanceId"] != vm.ID || live.VMInstance == nil || live.VMStopOnPark != nil || vmhealth.BootRecoveryBlocked(live) || live.VMHome["durableRebuildRetiredHome"] != nil || live.VMHome["durableRebuildCandidate"] != nil || live.VMHome["returnOperationId"] != nil || live.VMHome["parkRequestedAt"] != nil {
+				if live == nil || live.VM["instanceId"] != vm.ID || live.VMInstance == nil || live.VMStopOnPark != nil || (!idle && vmhealth.BootRecoveryBlocked(live) || idle && vmhealth.SuspendedCheckpointBlocked(live)) || live.VMHome["durableRebuildRetiredHome"] != nil || live.VMHome["durableRebuildCandidate"] != nil || live.VMHome["returnOperationId"] != nil || live.VMHome["parkRequestedAt"] != nil {
 					return errors.New("VM no longer eligible for restart")
 				}
 				if restart {

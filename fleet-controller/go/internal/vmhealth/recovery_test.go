@@ -41,3 +41,34 @@ func TestBootRecoveryBlocked(t *testing.T) {
 		t.Fatal("accepted a VM sample on a pod")
 	}
 }
+
+func TestFrozenCheckpointRecovery(t *testing.T) {
+	kind := "gce-vm"
+	sample := map[string]any{"ready": false, "observedAt": 150, "instanceId": "42", "bundleVersion": "unavailable", "freeBytes": int64(3 << 30), "currentPointId": "boot-" + strings.Repeat("a", 32), "retainedPoints": 1}
+	for name, change := range map[string]map[string]any{
+		"held": {}, "active": {"operationId": "repair"}, "previous boot": {"observedAt": 49}, "other guest": {"instanceId": "41"},
+		"absent point": {"currentPointId": nil, "retainedPoints": 0}, "wrong bundle": {"bundleVersion": "other"}, "extra point": {"retainedPoints": 2}, "low space": {"freeBytes": 1}, "before hold": {"observedAt": 99},
+	} {
+		r := &platformstate.FleetRegistryRecord{Runtime: &kind, VM: map[string]any{"status": "RUNNING", "instanceId": "42", "startedAt": 50}, VMHome: map[string]any{"parkRequestedAt": 100, "checkpointRequestedAt": 100}, VMBootRecovery: maps.Clone(sample)}
+		maps.Copy(r.VMBootRecovery, change)
+		blocked := name != "held"
+		if !BootRecoveryBlocked(r) || ParkCheckpointBlocked(r) != blocked || !SuspendedCheckpointBlocked(r) {
+			t.Errorf("%s: unsafe hold", name)
+		}
+		r.VM["status"], r.VM["stopReason"] = "SUSPENDED", "idle"
+		r.VMInstance = map[string]any{"replicas": 0}
+		last := map[string]any{"completedAt": 120, "instanceId": "42"}
+		r.VMHome = map[string]any{"lastCheckpoint": last}
+		if !SuspendedCheckpointBlocked(r) {
+			t.Fatal("missing ACK")
+		}
+		r.VMHome["checkpointAcknowledgedAt"] = 100
+		if SuspendedCheckpointBlocked(r) != blocked || !ParkCheckpointBlocked(r) {
+			t.Errorf("%s: unsafe wake", name)
+		}
+		last["instanceId"] = "41"
+		if !SuspendedCheckpointBlocked(r) {
+			t.Fatal("different guest checkpoint")
+		}
+	}
+}
