@@ -163,7 +163,7 @@ func TestRemoteAndUpstreamConfigMustMatchTheReceipt(t *testing.T) {
 }
 
 func TestUnsafeRepositoryMetadataIsRefused(t *testing.T) {
-	for _, entry := range []string{"refs/heads", "refs/heads/main", "objects/fanout"} {
+	for _, entry := range []string{"refs/heads", "refs/heads/main", "objects/fanout", "objects/pack/pack.idx"} {
 		t.Run("symlinked "+entry, func(t *testing.T) {
 			f := platformCheckout(t)
 			relative := entry
@@ -178,6 +178,14 @@ func TestUnsafeRepositoryMetadataIsRefused(t *testing.T) {
 						break
 					}
 				}
+			}
+			if entry == "objects/pack/pack.idx" {
+				f.git(f.work, "repack", "-q", "-a", "-d")
+				packs, err := filepath.Glob(filepath.Join(f.meta, "objects", "pack", "*.idx"))
+				if err != nil || len(packs) == 0 {
+					t.Fatal("no pack", err)
+				}
+				relative, _ = filepath.Rel(f.meta, packs[0])
 			}
 			original := filepath.Join(f.meta, relative)
 			outside := filepath.Join(f.root, "outside-metadata")
