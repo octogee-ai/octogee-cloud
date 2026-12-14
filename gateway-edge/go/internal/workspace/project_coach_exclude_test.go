@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -23,5 +24,24 @@ func TestWorkspaceSaveLeavesProjectCoachWorkspacesOut(t *testing.T) {
 	}
 	if tree := f.git(f.work, "ls-tree", "-r", "--name-only", "HEAD"); tree != "notes.md" {
 		t.Fatalf("saved %q", tree)
+	}
+}
+
+func TestWorkspaceSaveUntracksProjectCoachFilesAnEarlierSaveRecorded(t *testing.T) {
+	f := platformCheckout(t)
+	coach := filepath.Join(f.work, ".system", "project-coaches", "site", "IDENTITY.md")
+	f.write(coach, "coach\n")
+	f.git(f.work, "add", "--", coach)
+	f.git(f.work, "commit", "-q", "-m", "recorded coach")
+	f.write(coach, "coach, later\n")
+	res, gerr := GitCommit(t.Context(), nil, f.work, "save", CommitAuthor{Name: "a", Email: "a@example.invalid"}, nil, CheckoutRepository{Kind: "workspace"})
+	if gerr != nil || res.SHA == "" {
+		t.Fatalf("commit %+v %+v", res, gerr)
+	}
+	if tree := f.git(f.work, "ls-tree", "-r", "--name-only", "HEAD"); tree != "notes.md" {
+		t.Fatalf("saved %q", tree)
+	}
+	if raw, err := os.ReadFile(coach); err != nil || string(raw) != "coach, later\n" {
+		t.Fatalf("coach file on disk %q %v", raw, err)
 	}
 }
