@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -23,8 +24,11 @@ func (d *deploymentReconciler) resumeOwnedPod(ctx context.Context, root platform
 	if err != nil {
 		return err
 	}
-	if pod.Ready || pod.Image != opts.ImageRepository+":"+opts.ImageTag || pod.EdgeImage != opts.GatewayEdgeImageRepository+":"+opts.GatewayEdgeImageTag {
-		return errResumeChanged
+	if pod.Ready {
+		return fmt.Errorf("%w: pod already ready", errResumeChanged)
+	}
+	if pod.Image != opts.ImageRepository+":"+opts.ImageTag || pod.EdgeImage != opts.GatewayEdgeImageRepository+":"+opts.GatewayEdgeImageTag {
+		return fmt.Errorf("%w: pod image pair", errResumeChanged)
 	}
 	confirmPod := func() error {
 		current, err := d.readMovePod(ctx, id, true)
@@ -32,7 +36,7 @@ func (d *deploymentReconciler) resumeOwnedPod(ctx context.Context, root platform
 			return err
 		}
 		if current != pod {
-			return errResumeChanged
+			return fmt.Errorf("%w: pod identity after observation", errResumeChanged)
 		}
 		return nil
 	}
@@ -62,10 +66,17 @@ func (d *deploymentReconciler) resumeOwnedEndpoint(ctx context.Context, root pla
 		// Inbound activation and recovery own their own process gates.
 		return nil
 	}
-	if h.HeldGeneration != root.Allocation.Generation || h.HeldGeneration < 1 || h.Version != tag && h.Version != version ||
-		h.PrelaunchState == "hydrated" && h.HeldMigrationID != mig ||
-		h.TerminalTarget != nil || len(h.MigratingIn) != 0 || len(h.MountedCustomers) > 1 || len(h.MountedCustomers) == 1 && h.MountedCustomers[0] != slug {
-		return errResumeChanged
+	switch {
+	case h.HeldGeneration != root.Allocation.Generation || h.HeldGeneration < 1:
+		return fmt.Errorf("%w: claimed process generation", errResumeChanged)
+	case h.Version != tag && h.Version != version:
+		return fmt.Errorf("%w: process version", errResumeChanged)
+	case h.PrelaunchState == "hydrated" && h.HeldMigrationID != mig || h.TerminalTarget != nil:
+		return fmt.Errorf("%w: handoff state", errResumeChanged)
+	case !h.OnlyOwnerImportPin(slug):
+		return fmt.Errorf("%w: foreign or duplicate import pin", errResumeChanged)
+	case len(h.MountedCustomers) > 1 || len(h.MountedCustomers) == 1 && h.MountedCustomers[0] != slug:
+		return fmt.Errorf("%w: mounted roster", errResumeChanged)
 	}
 	var assignment *platformstate.GatewayAssignment
 	verify := func() error {
@@ -75,10 +86,10 @@ func (d *deploymentReconciler) resumeOwnedEndpoint(ctx context.Context, root pla
 		return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "controller.confirm-owned-pod", ReadOnly: true}, func(tx *platformstate.Store) error {
 			owner, e := ownedPodAssignment(ctx, tx, root, rel, confirmRegistry)
 			if e != nil {
-				return e
+				return fmt.Errorf("verify serving owner: %w", e)
 			}
 			if assignment != nil && (assignment.Revision != owner.Revision || assignment.Epoch != owner.Epoch || assignment.UID != owner.UID) {
-				return errResumeChanged
+				return fmt.Errorf("%w: serving assignment changed after reservation", errResumeChanged)
 			}
 			assignment = owner
 			return nil
@@ -156,7 +167,7 @@ func ownedPodAssignment(ctx context.Context, tx *platformstate.Store, observed p
 		return nil, err
 	}
 	for _, task := range tasks {
-		if task.SourceGatewayID == id || task.TargetGatewayID == id {
+		if task.SourceGatewayID == id || task.TargetGatewayID == id || task.Slug == rows[0].Slug {
 			return nil, errResumeChanged
 		}
 	}

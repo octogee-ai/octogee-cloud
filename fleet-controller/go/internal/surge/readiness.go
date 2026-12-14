@@ -147,6 +147,13 @@ func (c *SurgeRuntimeClient) ReleaseSharedIfSettled(ctx context.Context, id stri
 	return nil
 }
 
+// OnlyOwnerImportPin permits a single evict-protection marker left in the
+// owner's home after import. It is not transfer authority. Callers must
+// separately prove a sole committed owner and exclude any active transfer.
+func (h *SurgePodHealth) OnlyOwnerImportPin(slug string) bool {
+	return slug != "" && (len(h.MigratingIn) == 0 || len(h.MigratingIn) == 1 && h.MigratingIn[0] == slug)
+}
+
 // ResumeOwnedPod performs the same reservation and release as a sourceless
 // isolated handoff. The reservation drains in-flight provisioning, so the
 // controller must observe the exact pod and assignment again afterwards.
@@ -178,7 +185,7 @@ func (c *SurgeRuntimeClient) ResumeOwnedPod(ctx context.Context, at MoveEndpoint
 	if _, err := client.signedPost(ctx, pod, id, "/complete-surge-handoff/"+id, mig, map[string]any{"migrationId": mig, "targetPodUid": pod.UID}, &ack); err != nil {
 		// A released marker by itself may be left over from rollback.
 		health, readErr := c.ReadPodHealth(ctx, pod, id)
-		if readErr == nil && health.HandoffReleased && health.Status == "ready" && health.PrelaunchState == "serving" && slices.Equal(health.MountedCustomers, []string{at.Slug}) && len(health.MigratingIn) == 0 && verify() == nil {
+		if readErr == nil && health.HandoffReleased && health.Status == "ready" && health.PrelaunchState == "serving" && slices.Equal(health.MountedCustomers, []string{at.Slug}) && health.OnlyOwnerImportPin(at.Slug) && verify() == nil {
 			return nil
 		}
 		return err
