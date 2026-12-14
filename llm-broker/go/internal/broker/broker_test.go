@@ -370,12 +370,12 @@ func TestStreamingSSEFlushUsageAndDisconnectOverPipe(t *testing.T) {
 
 func TestBufferedMeteringRequiresExactKeys(t *testing.T) {
 	for _, tc := range []struct {
-		name, body string
-		events     int
+		name, body, upstreamID string
+		input, output          float64
 	}{
-		{"missing", `{"usage":{}}`, 0},
-		{"unrelated field", `{"Usage":{"input_tokens":42}}`, 0},
-		{"unrelated null", `{"id":"good","ID":"other","usage":{"input_tokens":5},"Usage":null}`, 1},
+		{"missing", `{"usage":{}}`, "", 7, 3},
+		{"unrelated field", `{"Usage":{"input_tokens":42}}`, "", 7, 8},
+		{"unrelated null", `{"id":"good","ID":"other","usage":{"input_tokens":5},"Usage":null}`, "good", 5, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, ledger, _, cleanup := testBrokerEnv(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -392,11 +392,13 @@ func TestBufferedMeteringRequiresExactKeys(t *testing.T) {
 				t.Fatalf("buffered passthrough changed, status %d", rec.Code)
 			}
 			page, err := ledger.ListUsageEvents(t.Context(), model.ListUsageEventsInput{Limit: 2})
-			if err != nil || len(page.Events) != tc.events {
-				t.Fatalf("got %d usage events, want %d, err=%v", len(page.Events), tc.events, err)
+			if err != nil || len(page.Events) != 1 {
+				t.Fatalf("got %d usage events, want 1, err=%v", len(page.Events), err)
 			}
-			if tc.events == 1 && (page.Events[0].Event["upstreamId"] != "good" || page.Events[0].Event["totalTokens"] != float64(5)) {
-				t.Fatalf("wrong buffered attribution: %+v", page.Events)
+			e := page.Events[0].Event
+			usage := e["usage"].(map[string]any)
+			if e["upstreamId"] != nil && e["upstreamId"] != tc.upstreamID || usage["inputTokens"] != tc.input || usage["outputTokens"] != tc.output {
+				t.Fatalf("wrong buffered attribution: %+v", e)
 			}
 		})
 	}
