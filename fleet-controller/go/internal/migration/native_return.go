@@ -1,9 +1,9 @@
 package migration
 
 import (
-	"context"
 	"errors"
 	"fmt"
+
 	"slices"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -80,30 +80,4 @@ func VerifyNativeReturnSourceRecoveryProof(receipt NativeSchedulerRetirementRece
 		return errors.New("native return proof missing coach agent")
 	}
 	return nil
-}
-
-func SettleNativeSchedulerRetirement(ctx context.Context, store *platformstate.Store, uid string, receipt NativeSchedulerRetirementReceipt) error {
-	if store == nil {
-		return errors.New("store is required")
-	}
-	return store.Transaction(ctx, platformstate.TransactionOptions{Label: "native-scheduler-retirement.settle"}, func(tx *platformstate.Store) error {
-		user, err := tx.Users.Get(ctx, uid)
-		if err != nil {
-			return err
-		}
-		if user == nil {
-			return fmt.Errorf("user %s not found", uid)
-		}
-		slug := ""
-		if user.Slug != nil {
-			slug = *user.Slug
-		}
-		if err := VerifyNativeReturnSourceRecoveryProof(receipt, receipt.OperationID, receipt.GatewayID, slug); err != nil {
-			return err
-		}
-		if user.Fences.PendingNativeSchedulerRetirement != nil {
-			return tx.Users.SetFence(ctx, uid, "pendingNativeSchedulerRetirement", platformstate.Clear, user.Fences.PendingNativeSchedulerRetirement)
-		}
-		return nil
-	})
 }
