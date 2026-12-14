@@ -498,6 +498,7 @@ type UpstreamParams struct {
 	ProxyHeaders   http.Header
 	Identity       DeviceIdentity
 	Scopes         []string
+	Caps           []string
 	Timeout        time.Duration
 	DialContext    func(ctx context.Context, network, addr string) (net.Conn, error)
 	OnDeviceToken  func(deviceToken, role string, scopes []string) error
@@ -640,6 +641,9 @@ func OpenUpstream(ctx context.Context, p UpstreamParams) (*ws.Conn, json.RawMess
 		if authObj != nil {
 			params["auth"] = authObj
 		}
+	}
+	if len(p.Caps) > 0 {
+		params["caps"] = p.Caps
 	}
 
 	reqID := newUUID()
