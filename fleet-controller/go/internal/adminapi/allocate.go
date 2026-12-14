@@ -9,6 +9,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
 
 type allocationRequest struct {
@@ -350,7 +351,7 @@ func (q allocationRequest) priorComputer(ctx context.Context, tx *platformstate.
 		}
 		return parked, nil
 	}
-	if live == nil || shared == nil || rt == nil || rt.VMBootRecovery != nil || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != q.uid || rt.VMInstance["builderSlug"] != ptrStringValue(u.Slug) || !GuestInstalled(*parked, rt, live.Payload, now) {
+	if live == nil || shared == nil || rt == nil || vmhealth.BootRecoveryBlocked(rt) || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != q.uid || rt.VMInstance["builderSlug"] != ptrStringValue(u.Slug) || !GuestInstalled(*parked, rt, live.Payload, now) {
 		return nil, leaseConflict("parked guest has not verified its installed release")
 	}
 	required := shared.Payload

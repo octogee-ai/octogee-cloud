@@ -11,6 +11,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
 
 func operateVM(ctx context.Context, client compute.VmClient, root platformstate.GatewayRoot, rt platformstate.FleetRegistryRecord, action string, check func(context.Context) error) (*compute.VmDescription, error) {
@@ -213,7 +214,7 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 				if err != nil {
 					return err
 				}
-				if live == nil || live.VM["instanceId"] != vm.ID || live.VMInstance == nil || live.VMStopOnPark != nil || live.VMBootRecovery != nil || live.VMHome["durableRebuildRetiredHome"] != nil || live.VMHome["durableRebuildCandidate"] != nil || live.VMHome["returnOperationId"] != nil || live.VMHome["parkRequestedAt"] != nil {
+				if live == nil || live.VM["instanceId"] != vm.ID || live.VMInstance == nil || live.VMStopOnPark != nil || vmhealth.BootRecoveryBlocked(live) || live.VMHome["durableRebuildRetiredHome"] != nil || live.VMHome["durableRebuildCandidate"] != nil || live.VMHome["returnOperationId"] != nil || live.VMHome["parkRequestedAt"] != nil {
 					return errors.New("VM no longer eligible for restart")
 				}
 				if restart {

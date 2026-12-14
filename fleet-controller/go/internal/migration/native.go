@@ -7,6 +7,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
 
 const (
@@ -21,7 +22,7 @@ func requestCheckpoint(ctx context.Context, tx *platformstate.Store, in HandoffR
 	if err != nil {
 		return err
 	}
-	if rt == nil || rt.Runtime == nil || *rt.Runtime != "gce-vm" || rt.VM["instanceId"] != in.ReturnInstance || rt.VM["status"] != "RUNNING" || rt.VMHome["returnOperationId"] != nil || rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || rt.VMBootRecovery != nil || rt.VMStopOnPark != nil {
+	if rt == nil || rt.Runtime == nil || *rt.Runtime != "gce-vm" || rt.VM["instanceId"] != in.ReturnInstance || rt.VM["status"] != "RUNNING" || rt.VMHome["returnOperationId"] != nil || rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || vmhealth.BootRecoveryBlocked(rt) || rt.VMStopOnPark != nil {
 		return errors.New("native checkpoint already held or guest changed")
 	}
 	home := map[string]any{}

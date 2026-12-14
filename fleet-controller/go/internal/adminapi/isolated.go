@@ -11,6 +11,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
 
 type isolatedPlan struct {
@@ -99,7 +100,7 @@ func (p *isolatedPlan) reuseReturnedGuest(ctx context.Context, tx *platformstate
 	}
 	if rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || rt.Release != root.DesiredRelease || rt.VM["status"] != "SUSPENDED" ||
 		rt.VM["stopReason"] != "idle" || rt.VMInstance["ownerUid"] != p.uid || rt.VMHome["returnOperationId"] != nil ||
-		rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || rt.VMStopOnPark != nil || rt.VMBootRecovery != nil ||
+		rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || rt.VMStopOnPark != nil || vmhealth.BootRecoveryBlocked(rt) ||
 		asString(rt.VM["instanceId"]) == "" {
 		return false, nil
 	}

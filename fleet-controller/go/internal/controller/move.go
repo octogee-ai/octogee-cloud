@@ -10,6 +10,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 	"net"
 	"reflect"
 	"regexp"
@@ -486,7 +487,7 @@ func (d *deploymentReconciler) isolatedEndpoint(ctx context.Context, root platfo
 		return empty, err
 	}
 	ip, instance := textField(rt.VM, "internalIp"), textField(rt.VM, "instanceId")
-	if rel == nil || !guestID.MatchString(instance) || !net.ParseIP(ip).IsPrivate() || rt.Release != root.DesiredRelease || rt.VMBootRecovery != nil || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != value(root.OwnerUID) || rt.VMInstance["builderSlug"] != value(root.BuilderSlug) || number(rt.VMInstance["replicas"]) != 1 || !guestReady(root, rt, rel, bundle, d.now().UnixMilli()) && !(migrationID != "" && heldGuest(root, rt, rel, bundle, d.now().UnixMilli(), migrationID)) {
+	if rel == nil || !guestID.MatchString(instance) || !net.ParseIP(ip).IsPrivate() || rt.Release != root.DesiredRelease || vmhealth.BootRecoveryBlocked(rt) || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != value(root.OwnerUID) || rt.VMInstance["builderSlug"] != value(root.BuilderSlug) || number(rt.VMInstance["replicas"]) != 1 || !guestReady(root, rt, rel, bundle, d.now().UnixMilli()) && !(migrationID != "" && heldGuest(root, rt, rel, bundle, d.now().UnixMilli(), migrationID)) {
 		return empty, invalid
 	}
 	if provider {

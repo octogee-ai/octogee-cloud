@@ -5,6 +5,7 @@ import (
 	"errors"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 	"maps"
 )
 
@@ -16,7 +17,7 @@ func (d *deploymentReconciler) parkAssignedVM(ctx context.Context, root platform
 	}
 	home := rt.VMHome
 	requested := number(home["parkRequestedAt"])
-	if home["returnOperationId"] != nil || home["checkpointRequestedAt"] != home["parkRequestedAt"] || rt.VMStopOnPark != nil || rt.VMBootRecovery != nil || rt.VMInstance["ownerUid"] != uid || rt.VMInstance["builderSlug"] != value(root.BuilderSlug) {
+	if home["returnOperationId"] != nil || home["checkpointRequestedAt"] != home["parkRequestedAt"] || rt.VMStopOnPark != nil || vmhealth.BootRecoveryBlocked(rt) || rt.VMInstance["ownerUid"] != uid || rt.VMInstance["builderSlug"] != value(root.BuilderSlug) {
 		return invalid
 	}
 	cancel := root.DesiredStatus == "running"
@@ -43,7 +44,7 @@ func (d *deploymentReconciler) parkAssignedVM(ctx context.Context, root platform
 			if err != nil {
 				return err
 			}
-			if current == nil || current.Revision != root.Revision || live == nil || live.VM["instanceId"] != vm.ID || live.VMHome["returnOperationId"] != nil || live.VMHome["checkpointRequestedAt"] != home["checkpointRequestedAt"] || live.VMHome["parkRequestedAt"] != home["parkRequestedAt"] || live.VMBootRecovery != nil || live.VMStopOnPark != nil || !leaseCurrent(root, user) || checkVMStorage(root, user) != nil || assigned == nil || assigned.Slug != value(root.BuilderSlug) || assigned.State != "serving" || len(ops) != 0 {
+			if current == nil || current.Revision != root.Revision || live == nil || live.VM["instanceId"] != vm.ID || live.VMHome["returnOperationId"] != nil || live.VMHome["checkpointRequestedAt"] != home["checkpointRequestedAt"] || live.VMHome["parkRequestedAt"] != home["parkRequestedAt"] || vmhealth.BootRecoveryBlocked(live) || live.VMStopOnPark != nil || !leaseCurrent(root, user) || checkVMStorage(root, user) != nil || assigned == nil || assigned.Slug != value(root.BuilderSlug) || assigned.State != "serving" || len(ops) != 0 {
 				return invalid
 			}
 			if !cancel && !request {
