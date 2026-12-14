@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -212,10 +213,33 @@ func TestPostgresExternalCleanup(t *testing.T) {
 	var mu sync.Mutex
 	var calls []string
 	var provisionConflict, userStillPresent bool
+	// Retry after a partial cleanup. Only the reserved repo provisioned for the
+	// project-coaches role remains. A missing repository is an idempotent 404.
+	coachesRemain := true
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		calls = append(calls, r.Method+" "+r.URL.Path)
+		if r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/v1/repos/") {
+			switch r.URL.Path {
+			case "/api/v1/repos/alice/project_coaches":
+				if coachesRemain {
+					coachesRemain = false
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+			case "/api/v1/repos/alice/workspace", "/api/v1/repos/alice/system_config", "/api/v1/repos/alice/custom":
+			default:
+				t.Errorf("unexpected repository deletion: %s", r.URL.Path)
+			}
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.Method == http.MethodDelete && r.URL.Path == "/api/v1/orgs/alice" && coachesRemain {
+			w.WriteHeader(http.StatusInternalServerError)
+			fmt.Fprint(w, `{"message":"user still has ownership of repositories"}`)
+			return
+		}
 		if r.URL.Path == "/v1/users/u1/provisioning" || r.URL.Path == "/v1/users/signup/provisioning" {
 			var input struct {
 				SourceRevision string `json:"sourceRevision"`
@@ -335,7 +359,22 @@ func TestPostgresExternalCleanup(t *testing.T) {
 		t.Fatal("cleanup continued after provisioning conflict")
 	}
 	provisionConflict = false
+	before = len(calls)
 	mu.Unlock()
+	wrongOwner := job
+	wrongOwner.UID = new("u2")
+	wrongOwner.CleanupContext = maps.Clone(job.CleanupContext)
+	wrongOwner.CleanupContext["uid"] = "u2"
+	wrongOwner.CleanupContext["projectAgentCredentialDocPaths"] = []any{}
+	if err := d.eraseUserExternal(ctx, wrongOwner); err == nil {
+		t.Fatal("changed workspace owner accepted")
+	}
+	mu.Lock()
+	if len(calls) != before {
+		t.Fatal("external actions on a reassigned workspace")
+	}
+	mu.Unlock()
+	check(d.eraseUserExternal(ctx, job))
 	check(d.eraseUserExternal(ctx, job))
 	mu.Lock()
 	userStillPresent = true
@@ -387,7 +426,7 @@ func TestPostgresExternalCleanup(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	for _, want := range []string{"DELETE /v1/users/signup/provisioning", "PUT /api/v4/users/owner/active", "POST /api/v4/users/owner/sessions/revoke/all", "PATCH /api/v1/admin/users/ws-alice", "PATCH /api/v1/admin/users/gw-alice",
-		"DELETE /api/v1/repos/alice/custom", "DELETE /api/v1/repos/alice/project-coaches", "DELETE /api/v1/orgs/alice", "DELETE /api/v4/users/coach", "DELETE /api/v4/users/agent",
+		"DELETE /api/v1/repos/alice/custom", "DELETE /api/v1/repos/alice/project_coaches", "DELETE /api/v1/orgs/alice", "DELETE /api/v4/users/coach", "DELETE /api/v4/users/agent",
 		"DELETE /api/v4/channels/admin-channel", "DELETE /api/v4/channels/public", "DELETE /api/v4/teams/team", "GET /api/v4/users/owner"} {
 		if !slices.Contains(calls, want) {
 			t.Errorf("missing call %s", want)
