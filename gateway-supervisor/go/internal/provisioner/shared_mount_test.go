@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
-	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/prebootconfig"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 )
 
@@ -23,9 +22,14 @@ import (
 // creates a store and the namespace-specific address required to connect.
 type mountRPC struct {
 	deliveryRPC
+	profiles   func([]string) error
 	created    bool
 	automation bool
 	endpoint   string
+}
+
+func (r *mountRPC) BrokerProfilesMaterialize(_ context.Context, ids []string) error {
+	return r.profiles(ids)
 }
 
 func (r *mountRPC) AgentsCreate(_ context.Context, in map[string]any) (string, error) {
@@ -174,11 +178,14 @@ func checkSharedMount(t *testing.T, git, scenario, wantFailure string, wantCreat
 	})
 	l.mountAnchorOps = ops
 	l.mountProfiles.ReadAuthStore = func(context.Context, string) (map[string]any, error) { return nil, nil }
-	l.mountProfiles.SecretsApply = func(_ context.Context, plan prebootconfig.OpenClawSecretsPlan) error {
+	if l.mountProfiles.SecretsApply == nil {
+		t.Fatal("native mount lacks runtime broker profile RPC")
+	}
+	rpc.profiles = func(ids []string) error {
 		if scenario == "profile-deferred" {
 			return errRefuseStage
 		}
-		if len(plan.Targets) == 0 || !rpc.created || rpc.ready {
+		if !slices.Equal(ids, []string{freshCoach}) || !rpc.created || rpc.ready {
 			return errRefuseStage
 		}
 		mu.Lock()

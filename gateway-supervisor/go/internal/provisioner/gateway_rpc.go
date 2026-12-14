@@ -756,6 +756,7 @@ type GatewayRPCClient interface {
 	ChannelsStop(ctx context.Context, channel, accountID string) error
 	ChannelsStart(ctx context.Context, channel, accountID string) (bool, error)
 	SecretsReload(ctx context.Context) (SecretsReloadResult, error)
+	BrokerProfilesMaterialize(ctx context.Context, agentIDs []string) error
 	DegradedSecretsStatus(ctx context.Context) ([]DegradedSecretOwner, error)
 	GatewayRestartRequest(ctx context.Context, reason string, skipDeferral bool) (map[string]any, error)
 	SessionsList(ctx context.Context, agentID string, includeGlobal, includeUnknown bool) (GatewaySessionsListResult, error)
@@ -1336,6 +1337,17 @@ func (w *wsGatewayRPCClient) ChannelsStart(ctx context.Context, channel, account
 		return false, &OpenclawWireError{Code: "invalid-response", Message: "channels.start payload missing boolean started"}
 	}
 	return started, nil
+}
+
+func (w *wsGatewayRPCClient) BrokerProfilesMaterialize(ctx context.Context, agentIDs []string) error {
+	payload, err := w.call(ctx, "octogee.brokerProfiles.materialize", map[string]any{"agentIds": agentIDs}, 0)
+	if err != nil {
+		return err
+	}
+	if asMap(payload)["ok"] != true {
+		return &OpenclawWireError{Code: "invalid-response", Message: "broker profile materialization was not acknowledged"}
+	}
+	return nil
 }
 
 func (w *wsGatewayRPCClient) SecretsReload(ctx context.Context) (SecretsReloadResult, error) {
