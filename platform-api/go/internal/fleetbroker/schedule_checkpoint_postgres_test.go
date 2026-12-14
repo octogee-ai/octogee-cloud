@@ -7,11 +7,22 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 )
 
-func TestPostgresUnchangedScheduleReportWritesNothing(t *testing.T) {
+type postgresScheduleFixture struct {
+	db     *platformstate.Store
+	deps   FleetDeps
+	clock  *int64
+	schema string
+	pool   *pgxpool.Pool
+}
+
+func newPostgresScheduleFixture(t *testing.T) postgresScheduleFixture {
+	t.Helper()
 	if os.Getenv("OCTOGEE_TEST_POSTGRES_DSN") == "" {
 		t.Skip("requires disposable PostgreSQL")
 	}
@@ -35,10 +46,7 @@ func TestPostgresUnchangedScheduleReportWritesNothing(t *testing.T) {
 	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: "u1", CreatedAt: int64(1)}))
 	check(db.Users.Admit(ctx, "u1", platformstate.AdmitUserInput{Slug: "alice", Persona: map[string]any{}, CreatedAt: int64(1), ProvisioningStartedAt: int64(2)}))
 	check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": "shared-a", "createdAt": int64(1), "createdBy": "op", "updatedAt": int64(1), "updatedBy": "op", "latestRelease": 1, "desiredRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
-	observation := func(at int64) map[string]any {
-		return map[string]any{"observedAt": at, "status": "ready", "totalPods": 1, "readyPods": 1, "pods": []any{map[string]any{"name": "octogee-gateway-shared-a-0", "uid": "p1"}}}
-	}
-	check(db.FleetRegistry.Create(ctx, map[string]any{"gatewayId": "shared-a", "release": 1, "lifecycle": "serving", "createdAt": int64(1), "runtime": "cluster", "helm": map[string]any{}, "heartbeat": map[string]any{}, "lastError": map[string]any{}, "kubernetes": observation(1000000)}))
+	check(db.FleetRegistry.Create(ctx, map[string]any{"gatewayId": "shared-a", "release": 1, "lifecycle": "serving", "createdAt": int64(1), "runtime": "cluster", "helm": map[string]any{}, "heartbeat": map[string]any{}, "lastError": map[string]any{}, "kubernetes": podObservation(1000000, "p1")}))
 	check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "fixture"}, func(tx *platformstate.Store) error {
 		if err := tx.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: "shared-a", UID: "u1", Slug: "alice", Epoch: 2, State: "serving", Source: "onboarding", CreatedAt: 1, UpdatedAt: 1}); err != nil {
 			return err
@@ -46,17 +54,38 @@ func TestPostgresUnchangedScheduleReportWritesNothing(t *testing.T) {
 		return tx.Users.SetGatewayMirror(ctx, "u1", map[string]any{"gatewayId": "shared-a", "gatewayAssignedAt": int64(3)}, nil)
 	}))
 	clock := int64(1000000)
-	deps := FleetDeps{Store: &PlatformStateFleetStore{Store: db}, Now: func() time.Time { return time.UnixMilli(clock) }}
-	bound := middleware.BoundTenant{Kind: "gateway", GatewayID: "shared-a", PodName: "octogee-gateway-shared-a-0", PodUID: "p1"}
+	return postgresScheduleFixture{db: db, deps: FleetDeps{Store: &PlatformStateFleetStore{Store: db}, Now: func() time.Time { return time.UnixMilli(clock) }}, clock: &clock, schema: schema, pool: pool}
+}
+
+func podObservation(at int64, pod string) map[string]any {
+	return map[string]any{"observedAt": at, "status": "ready", "totalPods": 1, "readyPods": 1, "pods": []any{map[string]any{"name": "octogee-gateway-shared-a-" + pod, "uid": pod}}}
+}
+
+func (f postgresScheduleFixture) observe(t *testing.T, at int64, pod string) middleware.BoundTenant {
+	t.Helper()
+	*f.clock = at
+	if err := f.db.FleetRegistry.Patch(t.Context(), "shared-a", map[string]any{"kubernetes": podObservation(at, pod)}, nil); err != nil {
+		t.Fatal(err)
+	}
+	return middleware.BoundTenant{Kind: "gateway", GatewayID: "shared-a", PodName: "octogee-gateway-shared-a-" + pod, PodUID: pod}
+}
+
+func TestPostgresUnchangedScheduleReportWritesNothing(t *testing.T) {
+	f := newPostgresScheduleFixture(t)
+	ctx, db, deps, schema, pool := t.Context(), f.db, f.deps, f.schema, f.pool
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	writes := func() int {
 		var n int
 		check(pool.QueryRow(ctx, "SELECT count(*) FROM "+schema+".change_log WHERE aggregate = 'builders'").Scan(&n))
 		return n
 	}
 	report := func(at int64, jobs ...map[string]any) {
-		clock = at
-		check(db.FleetRegistry.Patch(ctx, "shared-a", map[string]any{"kubernetes": observation(at)}, nil))
-		postFleet(t, deps, bound, "/schedule-checkpoint", scheduleReport(at, 2, jobs...), 204)
+		postFleet(t, deps, f.observe(t, at, "p1"), "/schedule-checkpoint", scheduleReport(at, 2, jobs...), 204)
 	}
 	daily := map[string]any{"id": "job-daily", "agentId": writerAgent, "enabled": true, "state": map[string]any{"nextRunAtMs": 1762500000000}}
 	report(1000000, daily)
@@ -75,5 +104,36 @@ func TestPostgresUnchangedScheduleReportWritesNothing(t *testing.T) {
 	check(err)
 	if ids := len(u.ScheduleCheckpoint["snapshot"].(map[string]any)["jobs"].([]any)); ids != 2 {
 		t.Fatal(u.ScheduleCheckpoint)
+	}
+}
+
+func TestPostgresScheduleRestoreForReplacementPod(t *testing.T) {
+	f := newPostgresScheduleFixture(t)
+	daily := map[string]any{"id": "job-daily", "agentId": writerAgent, "enabled": true, "state": map[string]any{"nextRunAtMs": 999000}}
+	postFleet(t, f.deps, f.observe(t, 1000000, "p1"), "/schedule-checkpoint", scheduleReport(1000000, 2, daily), 204)
+	replacement := f.observe(t, 1060000, "p2")
+	postFleet(t, f.deps, replacement, "/schedule-checkpoint", scheduleReport(1060000, 2), 409)
+	restore := `{"uid":"u1","assignmentEpoch":2}`
+	if err := f.db.ScheduleTransfers.Create(t.Context(), platformstate.ScheduleTransfer{UID: "u1", MigrationID: "m1", Slug: "alice", SourceGatewayID: "shared-a", TargetGatewayID: "shared-b", Records: []any{}, Skipped: []any{}, SnapshotAt: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if doc := postFleet(t, f.deps, replacement, "/schedule-restore", restore, 409); doc["reason"] != "schedule_transfer_unresolved" {
+		t.Fatal(doc)
+	}
+	transfer, err := f.db.ScheduleTransfers.Get(t.Context(), "u1", "m1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.ScheduleTransfers.Patch(t.Context(), "u1", "m1", map[string]any{"restoredTo": "shared-a", "restoredAt": int64(2)}, transfer.Revision); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := postFleet(t, f.deps, replacement, "/schedule-restore", restore, 200)["snapshot"].(map[string]any)
+	job := snapshot["jobs"].([]any)[0].(map[string]any)
+	if job["id"] != "job-daily" || job["state"].(map[string]any)["nextRunAtMs"] != float64(999000) {
+		t.Fatal(snapshot)
+	}
+	postFleet(t, f.deps, f.observe(t, 1070000, "p2"), "/schedule-checkpoint", scheduleReport(1070000, 2, daily), 204)
+	if doc := postFleet(t, f.deps, replacement, "/schedule-restore", restore, 409); doc["reason"] != "nothing_to_restore" {
+		t.Fatal(doc)
 	}
 }

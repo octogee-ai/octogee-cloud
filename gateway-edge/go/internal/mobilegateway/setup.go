@@ -82,11 +82,13 @@ func (b *HTTPBroker) Call(ctx context.Context, operation, id string, fields map[
 	return &out, nil
 }
 
+type RPC func(ctx context.Context, method string, params map[string]any) (json.RawMessage, error)
+
 type Options struct {
 	GatewayID string
 	Getenv    func(string) string
 	Broker    Broker
-	RPC       func(ctx context.Context, method string, params map[string]any) (json.RawMessage, error)
+	RPC       RPC
 	Now       func() time.Time
 	Log       func(message string, fields map[string]any)
 }
@@ -130,10 +132,12 @@ func NewSetupHandler(opts Options) http.Handler {
 		}
 		setup, status, err := issueSetup(r.Context(), opts, uid, id)
 		if err != nil {
+			message := err.Error()
 			if status >= 500 {
-				opts.Log("Mobile setup failed", map[string]any{"enrollmentId": id, "error": err.Error()})
+				opts.Log("Mobile setup failed", map[string]any{"enrollmentId": id, "error": message})
+				message = "mobile-setup-failed"
 			}
-			writeJSON(w, status, map[string]string{"error": err.Error()})
+			writeJSON(w, status, map[string]string{"error": message})
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")

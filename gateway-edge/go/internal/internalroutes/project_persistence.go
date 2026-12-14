@@ -584,7 +584,7 @@ func (s *PersistenceService) PersistSharedUserFiles(ctx context.Context, root, s
 	if s.deps.PersistManagedOverride != nil {
 		return s.deps.PersistManagedOverride(ctx, root, slug, autosave)
 	}
-	return s.serialize(ctx, root, slug, func() (PersistResult, error) {
+	return s.serialize(ctx, root, slug, func() (_ PersistResult, err error) {
 		user, err := s.deps.ReadUser(ctx, slug)
 		if err != nil {
 			return PersistResult{}, err
@@ -592,9 +592,8 @@ func (s *PersistenceService) PersistSharedUserFiles(ctx context.Context, root, s
 		if autosave && user.CheckpointState != "serving" {
 			return PersistResult{Projects: 0, Deferred: true}, nil
 		}
-		if err := s.saveGithubProjectAgents(ctx, root, slug, user); err != nil {
-			return PersistResult{}, err
-		}
+		agentErr := s.saveGithubProjectAgents(ctx, root, slug, user)
+		defer func() { err = errors.Join(err, agentErr) }()
 		projects, err := sharedGiteaProjects(user)
 		if err != nil {
 			return PersistResult{}, err
@@ -683,12 +682,9 @@ func (s *PersistenceService) PersistSharedUserFiles(ctx context.Context, root, s
 						if err := assertCurrent(); err != nil {
 							return workspace.CommitPreparation{Err: &workspace.GitError{Code: workspace.ErrInternal, Message: err.Error()}}
 						}
-						var excludes []string
 						gcsPrefix := "customers/" + slug
 						var projPtr *string
-						if tgt.project == "" {
-							excludes = []string{"projects", ".octogee/project-agent"}
-						} else {
+						if tgt.project != "" {
 							p := tgt.project
 							projPtr = &p
 							gcsPrefix = fmt.Sprintf("customers/%s/projects/%s", slug, tgt.project)
@@ -697,7 +693,7 @@ func (s *PersistenceService) PersistSharedUserFiles(ctx context.Context, root, s
 							Slug:        slug,
 							ProjectSlug: projPtr,
 							GCSPrefix:   gcsPrefix,
-						}, tgt.project != "", excludes)
+						}, tgt.project != "", nil)
 						if len(div.Failures) > 0 {
 							return workspace.CommitPreparation{Err: &workspace.GitError{
 								Code:  workspace.ErrBlobDiversion,
@@ -705,7 +701,7 @@ func (s *PersistenceService) PersistSharedUserFiles(ctx context.Context, root, s
 								Paths: div.FailedPaths,
 							}}
 						}
-						ex := append([]string{}, excludes...)
+						var ex []string
 						for _, b := range div.Diverted {
 							ex = append(ex, b.Path)
 						}
@@ -840,7 +836,7 @@ func (s *PersistenceService) persistProjectsOnceStrict(ctx context.Context, root
 	return s.runProjectSave(ctx, root, slug, true, true)
 }
 
-func (s *PersistenceService) runProjectSave(ctx context.Context, root, slug string, withCheckpoint, requireCheckpoint bool) (PersistenceUser, int, error) {
+func (s *PersistenceService) runProjectSave(ctx context.Context, root, slug string, withCheckpoint, requireCheckpoint bool) (_ PersistenceUser, _ int, err error) {
 	user, err := s.deps.ReadUser(ctx, slug)
 	if err != nil {
 		return PersistenceUser{}, 0, err
@@ -848,9 +844,8 @@ func (s *PersistenceService) runProjectSave(ctx context.Context, root, slug stri
 	if user.Slug != slug {
 		return PersistenceUser{}, 0, errors.New("Project persistence owner differs")
 	}
-	if err := s.saveGithubProjectAgents(ctx, root, slug, user); err != nil {
-		return PersistenceUser{}, 0, err
-	}
+	agentErr := s.saveGithubProjectAgents(ctx, root, slug, user)
+	defer func() { err = errors.Join(err, agentErr) }()
 	projects, err := userProjectCheckouts(user)
 	if err != nil {
 		return PersistenceUser{}, 0, err
@@ -893,6 +888,15 @@ func (s *PersistenceService) runProjectSave(ctx context.Context, root, slug stri
 			return PersistenceUser{}, 0, fmt.Errorf("project repository unavailable: %s", project)
 		}
 		isCP := workspace.GithubCheckpointBranch(repo.repo) != ""
+		if !isCP {
+			state, err := workspace.ReadProjectRestoreState(dir, slug, project)
+			if err != nil {
+				return PersistenceUser{}, 0, err
+			}
+			if state == "unrestored" {
+				return PersistenceUser{}, 0, fmt.Errorf("project restore is incomplete: %s", project)
+			}
+		}
 		res, gerr := s.deps.CommitAndPush(ctx, dir, workspace.CommitAndPushOptions{
 			Message:       "autosave: project changes",
 			Author:        workspace.CommitAuthor{Name: "Octogee autosave", Email: slug + "@octogee.com"},

@@ -58,6 +58,7 @@ type VoiceRouteConfig struct {
 	Getenv             func(string) string
 	HTTPClient         *http.Client
 	TokenPath          string
+	OpenNativeSocket   func(ctx context.Context, opts openclawrpc.NativeUserSocketOptions) (*openclawrpc.NativeUserSocket, error)
 }
 
 func RegisterVoiceWSRoute(router *ws.UpgradeRouter, cfg VoiceRouteConfig) {
@@ -279,6 +280,9 @@ func runVoiceConnection(
 	var conversation *VoiceConversation
 	var session VoiceClientSession
 	var bindingStarted bool
+	var startupRaw string
+	var pendingSettings string
+	var platformFallback bool
 	var admitted bool
 	var closed bool
 
@@ -310,6 +314,16 @@ func runVoiceConnection(
 		}
 	}
 
+	bindGrant := func(ctx context.Context, sessionID string) (*VoiceGrantBinding, error) {
+		bound, err := broker.BindGrant(ctx, redeemed.VoiceGrant, sessionID)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkGrantBinding(bound, redeemed, sessionID, time.Now()); err != nil {
+			return nil, err
+		}
+		return bound, nil
+	}
 	reauthorize := func(ctx context.Context) (*VoiceConversation, error) {
 		mu.Lock()
 		conv := conversation
@@ -326,7 +340,7 @@ func runVoiceConnection(
 		}
 		var current *VoiceConversation
 		if sid != "" {
-			bound, err := broker.BindGrant(ctx, redeemed.VoiceGrant, sid)
+			bound, err := bindGrant(ctx, sid)
 			if err != nil {
 				return nil, err
 			}
@@ -334,6 +348,9 @@ func runVoiceConnection(
 		} else {
 			resolved, err := broker.ResolveConversation(ctx, redeemed.UID, redeemed.GatewayID, redeemed.ChannelID, redeemed.ThreadRootPostID, redeemed.ExpectedAgentID)
 			if err != nil {
+				return nil, err
+			}
+			if err := checkConversationScope(resolved, redeemed); err != nil {
 				return nil, err
 			}
 			current = resolved
@@ -435,6 +452,71 @@ func runVoiceConnection(
 		})
 	}
 
+	startPlatformVoice := func(sessionID, start string) error {
+		vad = cfg.CreateVAD()
+		mu.Lock()
+		isClosed := closed
+		mu.Unlock()
+		if isClosed {
+			return nil
+		}
+		if _, err := reauthorize(context.Background()); err != nil {
+			return err
+		}
+		legacy := createLegacySession(sessionID)
+		if _, err := bindGrant(context.Background(), sessionID); err != nil {
+			legacy.Close()
+			return err
+		}
+		mu.Lock()
+		if closed {
+			mu.Unlock()
+			legacy.Close()
+			return nil
+		}
+		session = legacy
+		mu.Unlock()
+		msg, ok := ParseTalkClientMessage(start)
+		if !ok || msg.Type != "session.start" {
+			return errors.New("Voice fallback startup is unavailable")
+		}
+		if err := legacy.HandleText(platformVoiceFrame(start, msg, true)); err != nil {
+			return err
+		}
+		for {
+			mu.Lock()
+			pending := pendingSettings
+			pendingSettings = ""
+			if pending == "" {
+				admitted = true
+				mu.Unlock()
+				return nil
+			}
+			mu.Unlock()
+			update, _ := ParseTalkClientMessage(pending)
+			if err := legacy.HandleText(platformVoiceFrame(pending, update, true)); err != nil {
+				return err
+			}
+		}
+	}
+
+	fallbackToPlatformVoice := func(sessionID, reason string) {
+		mu.Lock()
+		session = nil
+		admitted = false
+		platformFallback = true
+		start := startupRaw
+		mu.Unlock()
+		cfg.Log("OpenAI voice startup failed; using original voice", map[string]any{"uid": redeemed.UID, "gatewayId": redeemed.GatewayID, "reason": reason})
+		go func() {
+			if err := startPlatformVoice(sessionID, start); err != nil {
+				cfg.Log("original voice fallback failed", map[string]any{"uid": redeemed.UID, "gatewayId": redeemed.GatewayID, "error": strings.ReplaceAll(err.Error(), redeemed.VoiceGrant, "[redacted]")})
+				send(map[string]any{"type": "error", "code": "internal", "message": "The voice engine could not start.", "recoverable": false})
+				teardown("fallback-failed")
+			}
+		}()
+	}
+
 	bindConversation := func(channelID, threadRootPostID string) bool {
 		mu.Lock()
 		bindingStarted = true
@@ -445,6 +527,9 @@ func runVoiceConnection(
 			return false
 		}
 		resolved, err := broker.ResolveConversation(context.Background(), redeemed.UID, redeemed.GatewayID, channelID, threadRootPostID, redeemed.ExpectedAgentID)
+		if err == nil {
+			err = checkConversationScope(resolved, redeemed)
+		}
 		if err != nil {
 			send(map[string]any{"type": "error", "code": "internal", "message": "This voice conversation is not available. Reconnect from your current conversation.", "recoverable": false})
 			teardown("conversation-refused")
@@ -464,22 +549,35 @@ func runVoiceConnection(
 			if useOpenAIVoice {
 				prov = "octogee-openai"
 			}
+			var onUnavailable func(sessionID, reason string)
+			if useOpenAIVoice && status.Configured {
+				onUnavailable = fallbackToPlatformVoice
+			}
 			nts := NewNativeTalkSession(NativeTalkOptions{
-				Provider:     prov,
-				VoiceGrant:   redeemed.VoiceGrant,
-				Conversation: *resolved,
-				Send:         send,
-				SendAudio:    sendAudio,
-				Getenv:       getenv,
-				Log:          cfg.Log,
+				Provider:      prov,
+				OnUnavailable: onUnavailable,
+				VoiceGrant:    redeemed.VoiceGrant,
+				Conversation:  *resolved,
+				Send:          send,
+				SendAudio:     sendAudio,
+				Getenv:        getenv,
+				Log:           cfg.Log,
 				Reauthorize: func(ctx context.Context) error {
 					_, err := reauthorize(ctx)
 					return err
 				},
 				BindSession: func(ctx context.Context, sessionID string) (*VoiceGrantBinding, error) {
-					return broker.BindGrant(ctx, redeemed.VoiceGrant, sessionID)
+					bound, err := bindGrant(ctx, sessionID)
+					if err != nil {
+						return nil, err
+					}
+					if !bound.NativeInterrupt || bound.CallerMMUserID != resolved.CallerMMUserID {
+						return nil, errors.New("Native voice conversation changed")
+					}
+					return bound, nil
 				},
-				OnClose: func() { teardown("native-session-closed") },
+				OnClose:    func() { teardown("native-session-closed") },
+				OpenSocket: cfg.OpenNativeSocket,
 			})
 			mu.Lock()
 			session = nts
@@ -490,7 +588,7 @@ func runVoiceConnection(
 
 		sid := newVoiceUUID()
 		legacy := createLegacySession(sid)
-		bound, err := broker.BindGrant(context.Background(), redeemed.VoiceGrant, sid)
+		bound, err := bindGrant(context.Background(), sid)
 		if err != nil {
 			legacy.Close()
 			send(map[string]any{"type": "error", "code": "internal", "message": "This voice conversation is not available. Reconnect from your current conversation.", "recoverable": false})
@@ -539,12 +637,22 @@ func runVoiceConnection(
 		mu.Lock()
 		started := bindingStarted
 		isAdmitted := admitted
+		fallingBack := platformFallback
 		mu.Unlock()
 		if ok && msg.Type == "session.start" && !started {
+			mu.Lock()
+			startupRaw = raw
+			mu.Unlock()
 			if !bindConversation(msg.ChannelID, msg.ThreadRootPostID) {
 				return
 			}
 		} else if !isAdmitted {
+			if fallingBack && ok && msg.Type == "settings.update" {
+				mu.Lock()
+				pendingSettings = raw
+				mu.Unlock()
+				continue
+			}
 			if ok && msg.Type == "session.end" {
 				teardown("session-ended")
 				return
@@ -555,19 +663,47 @@ func runVoiceConnection(
 
 		mu.Lock()
 		sess := session
+		fellBack := platformFallback
 		mu.Unlock()
 		if sess != nil {
+			if _, legacy := sess.(*TalkSession); legacy {
+				raw = platformVoiceFrame(raw, msg, fellBack)
+			}
 			if err := sess.HandleText(raw); err != nil {
 				send(map[string]any{"type": "error", "code": "internal", "message": "the voice engine hit an error; please reconnect", "recoverable": false})
 				teardown("session-error")
 				return
 			}
-			if sess.CurrentState() == "closed" {
+			mu.Lock()
+			current := session
+			mu.Unlock()
+			if current == sess && sess.CurrentState() == "closed" {
 				teardown("session-ended")
 				return
 			}
 		}
 	}
+}
+
+func platformVoiceFrame(raw string, msg *TalkClientMessage, openAIConfigured bool) string {
+	if !openAIConfigured || msg == nil || (msg.Type != "session.start" && msg.Type != "settings.update") {
+		return raw
+	}
+	var frame map[string]any
+	if err := json.Unmarshal([]byte(raw), &frame); err != nil {
+		return raw
+	}
+	settings, _ := frame["settings"].(map[string]any)
+	if settings == nil {
+		settings = map[string]any{}
+	}
+	settings["voice"] = ""
+	frame["settings"] = settings
+	out, err := json.Marshal(frame)
+	if err != nil {
+		return raw
+	}
+	return string(out)
 }
 
 type voicePostAdapter struct {
@@ -605,4 +741,23 @@ func sendVoiceJSON(client *ws.Conn, ev map[string]any) {
 
 func IsAllowedVoiceOrigin(origin string, hasOrigin bool, getenv func(string) string) bool {
 	return auth.IsAllowedWSOrigin(origin, hasOrigin, getenv) || strings.HasPrefix(origin, "http://127.0.0.1")
+}
+
+func checkConversationScope(conv *VoiceConversation, ticket *RedeemedVoiceTicket) error {
+	if conv.UID != ticket.UID || conv.GatewayID != ticket.GatewayID || conv.AgentID != ticket.ExpectedAgentID ||
+		conv.ChannelID != ticket.ChannelID || conv.ThreadRootPostID != ticket.ThreadRootPostID ||
+		conv.WorkspaceSlug != ticket.WorkspaceSlug || conv.SessionKey != ticket.SessionKey {
+		return errors.New("Voice conversation does not match its grant")
+	}
+	return nil
+}
+
+func checkGrantBinding(binding *VoiceGrantBinding, ticket *RedeemedVoiceTicket, sessionID string, now time.Time) error {
+	if err := checkConversationScope(&binding.VoiceConversation, ticket); err != nil {
+		return err
+	}
+	if binding.SessionID != sessionID || binding.ExpiresAt <= now.UnixMilli() || binding.ExpiresAt > ticket.VoiceGrantExpiresAt {
+		return errors.New("Voice grant binding is invalid")
+	}
+	return nil
 }

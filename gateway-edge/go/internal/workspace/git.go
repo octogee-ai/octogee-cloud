@@ -43,7 +43,6 @@ var (
 	reservedUsernames      = map[string]bool{"town-square": true, "off-topic": true, "general": true, "coach": true, "admin": true, "proj": true, "community": true}
 	reservedTeamPrefixes   = []string{"admin", "api", "channel", "claim", "error", "files", "help", "landing", "login", "mfa", "oauth", "plug", "plugins", "post", "signup", "boards", "playbooks"}
 	githubProjectMetaPaths = []string{".files/manifest.json", ".octogee/avatar.svg"}
-	projectAgentWorkParts  = []string{".octogee", "project-agent"}
 )
 
 type GitErrorCode string
@@ -354,7 +353,7 @@ func DefaultGitRunner(ctx context.Context, cwd string, args []string, stdin stri
 	default:
 		return "", &GitError{Code: ErrInternal, Message: "unsupported workspace git command"}
 	}
-	cmd := exec.CommandContext(runCtx, "git", WorkspaceGitHardeningPins()...)
+	cmd := exec.CommandContext(runCtx, "git", append(WorkspaceGitHardeningPins(), CheckoutGitDirArgs(cwd)...)...)
 	cmd.Args = append(cmd.Args, args...)
 	cmd.Dir = cwd
 	env, accessErr := workspaceCommandEnv(runCtx, cwd, args[0], WorkspaceGitEnv(envSliceFromOS(), cwd))
@@ -440,6 +439,21 @@ func ParsePorcelain(stdout string) []StatusEntry {
 	return entries
 }
 
+func WorkspaceExcludedPaths(dir string) []string {
+	if filepath.Base(filepath.Dir(dir)) == "projects" {
+		return []string{OpenClawScratchPath}
+	}
+	return []string{OpenClawScratchPath, "projects", strings.Join(ProjectAgentWorkspaceParts, "/")}
+}
+
+func excludedPathspecs(dir string) []string {
+	var specs []string
+	for _, p := range WorkspaceExcludedPaths(dir) {
+		specs = append(specs, ":(exclude,literal)"+p)
+	}
+	return specs
+}
+
 func GitStatus(ctx context.Context, runner GitRunner, dir string, untrackedAll bool) ([]StatusEntry, *GitError) {
 	if runner == nil {
 		runner = DefaultGitRunner
@@ -448,6 +462,7 @@ func GitStatus(ctx context.Context, runner GitRunner, dir string, untrackedAll b
 	if untrackedAll {
 		args = append(args, "-uall")
 	}
+	args = append(append(args, "--"), excludedPathspecs(dir)...)
 	out, gerr := runner(ctx, dir, args, "", DefaultGitTimeout)
 	if gerr != nil {
 		return nil, gerr
@@ -566,7 +581,9 @@ func readGitMetadataText(dir, rel string) (string, bool) {
 		return "", false
 	}
 	gitDir := gitPath
-	if st.Mode().IsRegular() {
+	if m, managed := customerCheckout(dir); managed {
+		gitDir = m.metadata
+	} else if st.Mode().IsRegular() {
 		raw, err := os.ReadFile(gitPath)
 		if err != nil {
 			return "", false
@@ -708,14 +725,11 @@ func GitCommit(ctx context.Context, runner GitRunner, dir, message string, autho
 		}
 	}
 
-	excludedSet := map[string]bool{OpenClawScratchPath: true}
-	for _, p := range excludePaths {
+	excludedSet := map[string]bool{}
+	for _, p := range append(WorkspaceExcludedPaths(dir), excludePaths...) {
 		if p != "" {
 			excludedSet[p] = true
 		}
-	}
-	if filepath.Base(filepath.Dir(dir)) != "projects" {
-		excludedSet[strings.Join(projectAgentWorkParts, "/")] = true
 	}
 	excluded := make([]string, 0, len(excludedSet))
 	for k := range excludedSet {
@@ -740,7 +754,7 @@ func GitCommit(ctx context.Context, runner GitRunner, dir, message string, autho
 	seen := map[string]bool{}
 	var paths []string
 	for _, p := range strings.Split(changesOut, "\x00") {
-		if p != "" && !seen[p] {
+		if p != "" && !strings.HasSuffix(p, "/") && !seen[p] {
 			seen[p] = true
 			paths = append(paths, p)
 		}
@@ -876,7 +890,7 @@ func CheckCleanAndSyncedWithOrigin(ctx context.Context, runner GitRunner, dir st
 	if IsTrustedGithubUserCheckout(dir) {
 		return false, "", nil
 	}
-	out, gerr := runner(ctx, dir, []string{"status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"}, "", DefaultGitTimeout)
+	out, gerr := runner(ctx, dir, append([]string{"status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--"}, excludedPathspecs(dir)...), "", DefaultGitTimeout)
 	if gerr != nil {
 		return false, "", gerr
 	}

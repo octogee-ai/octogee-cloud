@@ -54,6 +54,7 @@ type FleetBrokerStore interface {
 	GetAssignment(ctx context.Context, gatewayID, uid string) (*platformstate.GatewayAssignment, error)
 	FindAssignmentBySlug(ctx context.Context, gatewayID, slug string) (*platformstate.GatewayAssignment, error)
 	GetFleetRegistry(ctx context.Context, gatewayID string) (*platformstate.FleetRegistryRecord, error)
+	ListUnrestoredScheduleTransfers(ctx context.Context) ([]platformstate.ScheduleTransfer, error)
 	PatchFleetRegistry(ctx context.Context, gatewayID string, patch map[string]any, revision string) error
 	GetWorkspace(ctx context.Context, slug string) (*platformstate.WorkspaceRecord, error)
 	PutWorkspace(ctx context.Context, rec map[string]any) error
@@ -196,6 +197,10 @@ func (p *PlatformStateFleetStore) FindAssignmentBySlug(ctx context.Context, gate
 
 func (p *PlatformStateFleetStore) GetFleetRegistry(ctx context.Context, gatewayID string) (*platformstate.FleetRegistryRecord, error) {
 	return p.Store.FleetRegistry.Get(ctx, gatewayID)
+}
+
+func (p *PlatformStateFleetStore) ListUnrestoredScheduleTransfers(ctx context.Context) ([]platformstate.ScheduleTransfer, error) {
+	return p.Store.ScheduleTransfers.ListUnrestored(ctx)
 }
 
 func (p *PlatformStateFleetStore) PatchFleetRegistry(ctx context.Context, gatewayID string, patch map[string]any, revision string) error {
