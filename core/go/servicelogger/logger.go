@@ -275,7 +275,7 @@ func (l *Logger) emit(ctx context.Context, level Level, message string, fields F
 	if ctx != nil {
 		contextFields, _ = ctx.Value(contextKey{}).(Fields)
 	}
-	record := make(Fields, len(l.bindings)+len(contextFields)+len(fields)+5)
+	record := Fields{}
 	if gatewayID := l.cfg.getenv("GATEWAY_ID"); gatewayID != "" {
 		record["gatewayId"] = gatewayID
 	}

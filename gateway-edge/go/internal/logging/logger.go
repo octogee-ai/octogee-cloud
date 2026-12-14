@@ -393,7 +393,7 @@ func (l *Logger) emit(ctx context.Context, level Level, message string, fields F
 		return
 	}
 	contextFields := ContextFields(ctx)
-	record := make(map[string]any, len(l.fields)+len(contextFields)+len(fields)+5)
+	record := map[string]any{}
 	if l.gatewayID != "" {
 		record["gatewayId"] = l.gatewayID
 	}
