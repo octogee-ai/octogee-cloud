@@ -736,6 +736,7 @@ func GitCommit(ctx context.Context, runner GitRunner, dir, message string, autho
 	if gerr := RequireCheckoutRepository(dir, repo); gerr != nil {
 		return CommitResult{}, gerr
 	}
+	ctx = repo.localContext(ctx, dir)
 	msg := strings.TrimSpace(message)
 	if msg == "" || len(msg) > 5000 {
 		return CommitResult{}, &GitError{Code: ErrInternal, Message: "commit message empty or too long"}
@@ -860,7 +861,7 @@ func GitPush(ctx context.Context, runner GitRunner, dir, branch string, setUpstr
 	if gerr := RequireCheckoutRepository(dir, repo); gerr != nil {
 		return gerr
 	}
-	if IsTrustedGithubUserCheckout(dir) {
+	if repo.Kind == "github-checkout" || IsTrustedGithubUserCheckout(dir) {
 		return &GitError{Code: ErrInternal, Message: githubPublishRequiredMsg}
 	}
 	if cp := checkpointBranchFromDir(dir); cp != "" {
@@ -917,7 +918,7 @@ func CheckCleanAndSyncedWithOrigin(ctx context.Context, runner GitRunner, dir st
 	if gerr := RequireCheckoutRepository(dir, repo); gerr != nil {
 		return false, "", gerr
 	}
-	if IsTrustedGithubUserCheckout(dir) {
+	if repo.Kind == "github-checkout" || IsTrustedGithubUserCheckout(dir) {
 		return false, "", nil
 	}
 	out, gerr := runner(ctx, dir, []string{"status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"}, "", DefaultGitTimeout)
@@ -1076,7 +1077,7 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 		return CommitAndPushResult{}, gerr
 	}
 	committed := !commitRes.Empty
-	if IsTrustedGithubUserCheckout(dir) {
+	if opts.Repository.Kind == "github-checkout" || IsTrustedGithubUserCheckout(dir) {
 		return CommitAndPushResult{
 			Committed:       committed,
 			Pushed:          false,

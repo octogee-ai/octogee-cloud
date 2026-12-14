@@ -3,10 +3,12 @@ package workspacegit
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -36,9 +38,11 @@ var unsafeConfigKeys = map[string]bool{
 	"extensions.worktreeconfig": true, "gpg.program": true, "sequence.editor": true, "ssh.variant": true,
 }
 
-var gitIndirections = map[string]bool{
-	"commondir": true, "objects/info/alternates": true, "objects/info/http-alternates": true,
-	"info/grafts": true, "refs/replace": true, "worktrees": true, "modules": true,
+var gitIndirections = map[string]map[string]bool{
+	"":             {"commondir": true, "worktrees": true, "modules": true},
+	"objects/info": {"alternates": true, "http-alternates": true},
+	"info":         {"grafts": true},
+	"refs":         {"replace": true},
 }
 
 var canonicalLocalKeys = map[string]bool{
@@ -54,7 +58,21 @@ type Checkout struct {
 }
 
 func (c Checkout) Verify(ctx context.Context, env []string) error {
-	entry, err := unsafeMetadataEntry(c.MetadataRoot, c.GitDir)
+	return c.verify(ctx, env, false)
+}
+
+// VerifyGitHubLocal applies the same metadata and config checks to a GitHub
+// clone, whose default branch is chosen by its upstream. A separate Git
+// directory must also match the project receipt supplied in Remote.
+func (c Checkout) VerifyGitHubLocal(ctx context.Context, env []string) error {
+	return c.verify(ctx, env, true)
+}
+
+var githubOrigin = regexp.MustCompile(`^https://github[.]com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}[.]git$`)
+var githubBranch = regexp.MustCompile(`^[A-Za-z0-9._/][A-Za-z0-9._/-]{0,249}$`)
+
+func (c Checkout) verify(ctx context.Context, env []string, githubLocal bool) error {
+	entry, err := unsafeMetadataEntry(ctx, c.MetadataRoot, c.GitDir)
 	if err != nil {
 		return &UnsafeRepositoryError{Entry: UntrustedMetadata}
 	}
@@ -64,6 +82,24 @@ func (c Checkout) Verify(ctx context.Context, env []string) error {
 	entries, found, err := configEntries(ctx, filepath.Join(c.GitDir, "config"), env)
 	if err != nil || !found {
 		return &UnsafeRepositoryError{Entry: malformedRepo}
+	}
+	if githubLocal {
+		for _, entry := range entries {
+			key, value, _ := strings.Cut(entry, "\n")
+			if key == "remote.origin.url" && c.Remote == "" {
+				c.Remote = value
+			}
+			if strings.HasPrefix(key, "branch.") && strings.HasSuffix(key, ".merge") {
+				branch := strings.TrimPrefix(value, "refs/heads/")
+				if !githubBranch.MatchString(branch) {
+					return &UnsafeRepositoryError{Entry: "branch"}
+				}
+				c.Branch = branch
+			}
+		}
+		if !githubOrigin.MatchString(c.Remote) {
+			return &UnsafeRepositoryError{Entry: "remote.origin.url"}
+		}
 	}
 	return unsafeConfig(entries, &c)
 }
@@ -151,7 +187,7 @@ func configEntries(ctx context.Context, file string, env []string) ([]string, bo
 	return strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00"), true, nil
 }
 
-func unsafeMetadataEntry(root, gitDir string) (string, error) {
+func unsafeMetadataEntry(ctx context.Context, root, gitDir string) (string, error) {
 	rel, err := filepath.Rel(root, gitDir)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return "", errors.New("repository metadata is outside its root")
@@ -174,23 +210,45 @@ func unsafeMetadataEntry(root, gitDir string) (string, error) {
 	for len(pending) > 0 {
 		dir := pending[len(pending)-1]
 		pending = pending[:len(pending)-1]
-		entries, err := os.ReadDir(filepath.Join(gitDir, dir))
-		if err != nil {
-			return "", err
-		}
-		for _, entry := range entries {
-			child := path.Join(dir, entry.Name())
-			mode := entry.Type()
-			if gitIndirections[child] || !mode.IsRegular() && !mode.IsDir() {
-				return child, nil
-			}
-			if mode.IsDir() {
-				pending = append(pending, child)
-			}
+		entry, err := inspectMetadataDir(ctx, gitDir, dir, &pending)
+		if err != nil || entry != "" {
+			return entry, err
 		}
 	}
 	if info, err := os.Lstat(filepath.Join(gitDir, "objects")); err != nil || !info.IsDir() {
 		return "objects", nil
 	}
 	return "", nil
+}
+
+// Inspection is per command. Keep batches bounded and avoid sorting or
+// constructing a full path for each ordinary loose object.
+func inspectMetadataDir(ctx context.Context, gitDir, dir string, pending *[]string) (string, error) {
+	f, err := os.Open(filepath.Join(gitDir, dir))
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	blocked := gitIndirections[dir]
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		entries, err := f.ReadDir(256)
+		if err != nil && err != io.EOF {
+			return "", err
+		}
+		for _, entry := range entries {
+			mode := entry.Type()
+			if blocked[entry.Name()] || !mode.IsRegular() && !mode.IsDir() {
+				return path.Join(dir, entry.Name()), nil
+			}
+			if mode.IsDir() {
+				*pending = append(*pending, path.Join(dir, entry.Name()))
+			}
+		}
+		if err == io.EOF {
+			return "", nil
+		}
+	}
 }

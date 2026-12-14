@@ -409,7 +409,7 @@ func NewWorkspaceGitHandler(deps GitHandlerDeps, gatewayIDFromCtx func(*http.Req
 					writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Working tree temporarily unavailable; retry in a few seconds.", "code": ErrCustomerDirMissing})
 					return
 				}
-				entries, gerr := GitStatus(r.Context(), runner, dir, false)
+				entries, gerr := GitStatus(target.Repository.localContext(r.Context(), dir), runner, dir, false)
 				if gerr != nil {
 					respondGitError(w, gerr)
 					return
@@ -437,7 +437,7 @@ func NewWorkspaceGitHandler(deps GitHandlerDeps, gatewayIDFromCtx func(*http.Req
 					writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Working tree temporarily unavailable; retry in a few seconds.", "code": ErrCustomerDirMissing})
 					return
 				}
-				diff, gerr := GitDiff(r.Context(), runner, dir, filePath, ref)
+				diff, gerr := GitDiff(target.Repository.localContext(r.Context(), dir), runner, dir, filePath, ref)
 				if gerr != nil {
 					respondGitError(w, gerr)
 					return
@@ -462,7 +462,7 @@ func NewWorkspaceGitHandler(deps GitHandlerDeps, gatewayIDFromCtx func(*http.Req
 					writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Working tree temporarily unavailable; retry in a few seconds.", "code": ErrCustomerDirMissing})
 					return
 				}
-				diff, gerr := GitCommitDiff(r.Context(), runner, dir, commit)
+				diff, gerr := GitCommitDiff(target.Repository.localContext(r.Context(), dir), runner, dir, commit)
 				if gerr != nil {
 					respondGitError(w, gerr)
 					return
@@ -491,7 +491,7 @@ func NewWorkspaceGitHandler(deps GitHandlerDeps, gatewayIDFromCtx func(*http.Req
 					writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Working tree temporarily unavailable; retry in a few seconds.", "code": ErrCustomerDirMissing})
 					return
 				}
-				entries, gerr := GitLog(r.Context(), runner, dir, limit, branch)
+				entries, gerr := GitLog(target.Repository.localContext(r.Context(), dir), runner, dir, limit, branch)
 				if gerr != nil {
 					respondGitError(w, gerr)
 					return
@@ -509,7 +509,7 @@ func NewWorkspaceGitHandler(deps GitHandlerDeps, gatewayIDFromCtx func(*http.Req
 					writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Working tree temporarily unavailable; retry in a few seconds.", "code": ErrCustomerDirMissing})
 					return
 				}
-				entries, gerr := GitBranches(r.Context(), runner, dir)
+				entries, gerr := GitBranches(target.Repository.localContext(r.Context(), dir), runner, dir)
 				if gerr != nil {
 					respondGitError(w, gerr)
 					return
@@ -565,7 +565,7 @@ func NewWorkspaceGitHandler(deps GitHandlerDeps, gatewayIDFromCtx func(*http.Req
 			if !ok {
 				return
 			}
-			if target.GithubToken != nil {
+			if target.GithubToken != nil || target.Repository.Kind == "github-checkout" {
 				writeJSON(w, http.StatusConflict, map[string]any{"error": githubPublishRequiredMsg})
 				return
 			}
@@ -620,7 +620,7 @@ func NewWorkspaceGitHandler(deps GitHandlerDeps, gatewayIDFromCtx func(*http.Req
 					return
 				}
 				defer release()
-				if gerr := GitCheckout(r.Context(), runner, dir, branch, create); gerr != nil {
+				if gerr := GitCheckout(target.Repository.localContext(r.Context(), dir), runner, dir, branch, create); gerr != nil {
 					respondGitError(w, gerr)
 					return
 				}
