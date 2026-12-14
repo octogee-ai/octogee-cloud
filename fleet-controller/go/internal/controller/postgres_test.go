@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 	"net/http"
 	"net/http/httptest"
@@ -105,6 +106,19 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	check(err)
 	if op == nil || op.Status != "running" {
 		t.Fatalf("missing heartbeat accepted: %+v", op)
+	}
+	// Leadership changed while waiting for a heartbeat. The journal worker
+	// resumes the original claim, including its resource locks.
+	oldClaim := *op.StartedAt
+	leaderAt := oldClaim + 1
+	_, err = loops.ResumeOrphanedOperations(ctx, loops.ResumeOrphanedDeps{Store: db, ControllerStartedAt: leaderAt})
+	check(err)
+	_, err = loops.RunStuckOpReaperTick(ctx, loops.ReaperDeps{Store: db, Now: func() time.Time { return time.UnixMilli(leaderAt).Add(time.Hour) }})
+	check(err)
+	op, err = db.Journal.GetOperation(ctx, opID)
+	check(err)
+	if op.Status != "running" || op.StartedAt == nil || *op.StartedAt != oldClaim {
+		t.Fatal("lost add-gateway claim on takeover")
 	}
 	check(db.FleetRegistry.RecordHeartbeat(ctx, to, map[string]any{"version": "build", "status": "ready"}))
 	now = time.Now().Add(time.Second)

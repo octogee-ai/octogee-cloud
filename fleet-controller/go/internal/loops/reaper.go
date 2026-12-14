@@ -39,14 +39,37 @@ func retainsJournalClaim(op platformstate.OperationRecord) bool {
 		}
 		step, _ := op.Steps[0].(map[string]any)
 		return op.Kind == "suspend-user" && len(op.Steps) == 1 && step["name"] == "unmount-gateway" && step["status"] == "done"
+	case "add-gateway", "rollout", "retire-gateway":
+		// The worker polls running rows directly. Preserve the original claim
+		// and resource locks through leadership changes, including retirement
+		// between Helm uninstall and the final ownership check.
+		return true
+	case "gateway-vm":
+		switch op.Input["action"] {
+		case "start", "stop", "replace", "archive", "release-home-backup":
+			return true
+		}
 	case "prewarm-gateway":
-		return op.Output["retainedVersion"] == "1"
+		return !canRearmPrewarm(op)
 	case "migrate-user":
-		return op.Output["sharedMoveVersion"] == "1" && op.SchedulerHandoff != nil || op.Input["durableRebuild"] == true && (op.Output["rebuildVersion"] == "1" || op.Output["sharedRebuildVersion"] == "1")
+		// A started move may already have held a scheduler or detached a
+		// store. Never fail/requeue it without the matching recovery protocol.
+		// The worker only dispatches journal versions it understands.
+		return true
 	case "restart-gateway":
 		return op.Input["sourceRecovery"] != nil || op.Input["restoreRecovery"] != nil
 	}
 	return false
+}
+
+// The only prewarm that can re-enter the initial claim is a retained
+// guest request without any side effect receipt. The pending worker also
+// requires the original parked owner, suspended VM and disk proofs.
+func canRearmPrewarm(op platformstate.OperationRecord) bool {
+	return op.Kind == "prewarm-gateway" && op.Input["mode"] == "guest-release" &&
+		(op.Input["sourceSha"] != nil || op.Input["operatorMove"] != nil) &&
+		op.Output == nil && len(op.Steps) == 0 && op.SupersededBy == nil &&
+		op.CancellationRequestedAt == nil && op.CancelledByDeletionID == nil && op.CompletedAt == nil && op.StallPark == nil
 }
 
 func OperationNeedsDurableRestartResume(op platformstate.OperationRecord) bool {
@@ -56,13 +79,7 @@ func OperationNeedsDurableRestartResume(op platformstate.OperationRecord) bool {
 	if retainsJournalClaim(op) {
 		return true
 	}
-	if op.Kind == "migrate-user" && (op.Output["rebuildVersion"] == "1" || op.UserMigrationV2 != nil) {
-		return true
-	}
-	if op.SourceTransferExecution != nil {
-		return true
-	}
-	return false
+	return canRearmPrewarm(op) || op.SourceTransferExecution != nil
 }
 
 func OperationStalenessBudget(op platformstate.OperationRecord, baseStalenessMs int64) int64 {

@@ -29,7 +29,10 @@ func ClassifyOrphanedOperation(op platformstate.OperationRecord, controllerStart
 		return OrphanActionSkipStr
 	}
 	if OperationNeedsDurableRestartResume(op) {
-		return OrphanActionResumeStr
+		if canRearmPrewarm(op) && op.StartedAt != nil && *op.StartedAt < controllerStartedAtMs {
+			return OrphanActionResumeStr
+		}
+		return OrphanActionSkipStr
 	}
 	if op.StartedAt != nil && controllerStartedAtMs > 0 && *op.StartedAt < controllerStartedAtMs {
 		return OrphanActionFailStr
@@ -70,6 +73,7 @@ func ResumeOrphanedOperations(ctx context.Context, deps ResumeOrphanedDeps) (Res
 		case OrphanActionResumeStr:
 			err := deps.Store.Journal.PatchOperation(ctx, op.ID, map[string]any{
 				"status":        "pending",
+				"startedAt":     platformstate.Clear,
 				"lastResumedAt": nowMs,
 			}, &platformstate.OperationFence{
 				Revision:     op.Revision,
