@@ -73,6 +73,7 @@ func TestSourceExportReceiptScope(t *testing.T) {
 		"migration": func(p *sourceExportReceipt) { p.custody.MigrationID = "mig-new" },
 		"manifest":  func(p *sourceExportReceipt) { p.manifest[0]++ },
 		"roster":    func(p *sourceExportReceipt) { p.roster[0]++ },
+		"held":      func(p *sourceExportReceipt) { p.heldFor = "other" },
 		"schema":    func(p *sourceExportReceipt) { p.version++ },
 	} {
 		changed := proof
@@ -841,6 +842,20 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 				}
 			} else if sourceRPC.detached != beforeDetach+1 {
 				t.Fatal("live source was not detached")
+			}
+			// A lost response can require a second send after SQL authority moved.
+			listener, err := openTransfer(t.TempDir(), t.TempDir(), bind, bind.Addr(), cred)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.stop()
+			request["targetHost"], request["targetPort"], request["targetCertificatePem"] = bind.Addr().String(), int(listener.addr.Port()), listener.cert
+			queries := probe.queries
+			probe.denied = true
+			call(from, push, request, 200)
+			probe.denied = false
+			if probe.queries != queries {
+				t.Fatal("Builder retry queried transferred store")
 			}
 			call(target, finish, body(finish), 200)
 			if reports.Load() != beforeReport+1 || !HasMountedMarker(filepath.Join(targetRoot, "customers"), scope.slug) {

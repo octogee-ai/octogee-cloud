@@ -109,7 +109,28 @@ func (m *MigrationHTTPState) unmountSource(ctx context.Context, slug, migration 
 	if err := current(); err != nil {
 		return false, err
 	}
-	if err := writeReceipt(file, source); err != nil {
+	retired := retirement{IdentityCustody: source}
+	if receipt := m.verifiedExports[slug]; !l.Isolated && receipt.custody.Equal(source) {
+		retired.Agents = receipt.exported
+		for id, agent := range retired.Agents {
+			path := filepath.Join(m.OpenClawDir, "agents", id)
+			key, err := dirKey(m.OpenClawDir, path)
+			if err != nil || key != agent.Key {
+				delete(retired.Agents, id)
+				continue
+			}
+			agent.Digest, err = treeDigest(ctx, m.OpenClawDir, path)
+			if err != nil {
+				delete(retired.Agents, id)
+				continue
+			}
+			retired.Agents[id] = agent
+		}
+	}
+	if err := current(); err != nil {
+		return false, err
+	}
+	if err := writeReceipt(file, retired); err != nil {
 		return false, err
 	}
 	return true, sourcetransferstage.RetireSource(m.OpenClawDir, slug, source)

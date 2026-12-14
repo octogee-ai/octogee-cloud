@@ -177,6 +177,47 @@ func rosterDigest(claim transferClaim) [sha256.Size]byte {
 	return sha256.Sum256(data)
 }
 
+// Detached Shared agents can outlive a move to a Builder. Only the
+// exact retired tree can re-enter the publication rollback journal.
+type retiredAgent struct {
+	Key                   directoryKey
+	Store, Schema, Digest string
+}
+
+type retirement struct {
+	sourcetransferstage.IdentityCustody
+	Agents map[string]retiredAgent
+}
+
+func (tx *publication) returningAgent(claim transferClaim, rel string, before directoryKey) bool {
+	mig := claim.roster.Migration
+	if !claim.roster.BuilderToShared || claim.sameGateway || claim.builderClaimedAt != 0 || mig == nil || mig.SourceGatewayID == tx.Custody.GatewayID {
+		return false
+	}
+	file, err := publicationFile(tx.root, tx.Slug, "retired.json")
+	var retired retirement
+	if err != nil || readReceipt(file, &retired) != nil || !retired.Valid() || retired.UID != tx.Custody.UID || retired.Epoch == nil ||
+		*retired.Epoch >= mig.SourceEpoch || retired.PodUID != tx.Custody.PodUID || retired.GatewayID != tx.Custody.GatewayID ||
+		retired.MigrationID == tx.Custody.MigrationID {
+		return false
+	}
+	id := filepath.Base(rel)
+	old, ok := retired.Agents[id]
+	if !ok || old.Key != before || old.Digest == "" {
+		return false
+	}
+	for _, a := range claim.roster.Anchors {
+		if a.AgentID == id && a.StoreID == old.Store && a.Schema == old.Schema {
+			if tx.retired == nil {
+				tx.retired = map[string]string{}
+			}
+			tx.retired[rel] = old.Digest
+			return true
+		}
+	}
+	return false
+}
+
 type stageReceipt struct {
 	Routing     map[string]routingStart `json:"routing,omitempty"`
 	Preserve    bool
@@ -194,6 +235,7 @@ type publication struct {
 	root, dir string
 	current   func(context.Context) error
 	prelaunch bool
+	retired   map[string]string
 }
 
 // The isolated boot sequence initializes the configured roster's agent
@@ -236,7 +278,13 @@ func (tx *publication) agentConflict(path string, want directoryKey) string {
 	return conflict
 }
 
-func (tx *publication) checkPreviousAgents() error {
+func (tx *publication) checkPreviousAgents(ctx context.Context) error {
+	for rel, digest := range tx.retired {
+		actual, err := treeDigest(ctx, tx.root, filepath.Join(tx.dir, "previous", rel))
+		if err != nil || actual != digest {
+			return errRefuseStage
+		}
+	}
 	if tx.prelaunch {
 		for i, move := range tx.Moves {
 			if i >= 2 && move.Before.Inode != 0 && tx.agentConflict(filepath.Join(tx.dir, "previous", move.Relative), move.Before) != "" {
@@ -293,11 +341,15 @@ func (m *MigrationHTTPState) newPublication(ctx context.Context, scope transferS
 			return nil, errRefuseStage
 		}
 		if i > 1 && before.Inode != 0 && m.bootstrapAgent(ctx, claim, rel) != nil {
-			if !tx.prelaunch {
+			if !HasMountedMarker(filepath.Join(root, "customers"), scope.slug) && tx.returningAgent(claim, rel, before) {
+				sum, err := treeDigest(ctx, root, filepath.Join(root, rel))
+				if err != nil || sum != tx.retired[rel] {
+					return nil, errRefuseStage
+				}
+			} else if !tx.prelaunch {
 				phase = "publish-agent-claim"
 				return nil, errRefuseStage
-			}
-			if reason := tx.agentConflict(filepath.Join(root, rel), before); reason != "" {
+			} else if reason := tx.agentConflict(filepath.Join(root, rel), before); reason != "" {
 				phase = reason
 				return nil, errRefuseStage
 			}
@@ -386,7 +438,7 @@ func (tx *publication) install(ctx context.Context) error {
 			return err
 		}
 	}
-	if err := tx.checkPreviousAgents(); err != nil {
+	if err := tx.checkPreviousAgents(ctx); err != nil {
 		return err
 	}
 	return tx.current(ctx)
@@ -470,13 +522,13 @@ func (m *MigrationHTTPState) pendingPublication(ctx context.Context, scope trans
 		return nil, errRefuseStage
 	}
 	for i, d := range dirs {
-		if tx.Moves[i].Relative != d || i > 0 && tx.Moves[i].After.Inode == 0 || i > 1 && tx.Moves[i].Before.Inode != 0 && !claim.sameGateway && !tx.prelaunch {
+		if tx.Moves[i].Relative != d || i > 0 && tx.Moves[i].After.Inode == 0 || i > 1 && tx.Moves[i].Before.Inode != 0 && !claim.sameGateway && !tx.prelaunch && !tx.returningAgent(claim, d, tx.Moves[i].Before) {
 			return nil, errRefuseStage
 		}
 	}
 	// An interrupted files phase may still need to move the original back.
 	if tx.Phase != "files" {
-		if err := tx.checkPreviousAgents(); err != nil {
+		if err := tx.checkPreviousAgents(ctx); err != nil {
 			return nil, err
 		}
 	}

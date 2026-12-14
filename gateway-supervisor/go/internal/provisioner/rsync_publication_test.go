@@ -129,7 +129,7 @@ func TestIsolatedPublicationAfterPrelaunch(t *testing.T) {
 }
 
 func TestSharedPublicationRecovery(t *testing.T) {
-	for _, scenario := range []string{"fresh", "pre-copy", "drift", "interruption", "replacement", "claimed", "uncertain"} {
+	for _, scenario := range []string{"fresh", "pre-copy", "return", "drift", "interruption", "replacement", "claimed", "uncertain"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
 			check := func(err error) {
@@ -189,6 +189,51 @@ func TestSharedPublicationRecovery(t *testing.T) {
 					return staleSource
 				}
 				return ctx.Err()
+			}
+			priorStore := ""
+			if scenario == "return" {
+				priorStore = "retired"
+				write(root, store, priorStore)
+				id := "octogee-alice-coach"
+				dir := filepath.Join(root, "agents", id)
+				key, err := dirKey(root, dir)
+				check(err)
+				sum, err := treeDigest(ctx, root, dir)
+				check(err)
+				file, err := publicationFile(root, scope.slug, "retired.json")
+				check(err)
+				epoch := int64(2)
+				prior := retirement{IdentityCustody: sourcetransferstage.IdentityCustody{MigrationID: "outbound", GatewayID: "dst", UID: "u", PodUID: "p", Epoch: &epoch}, Agents: map[string]retiredAgent{id: {Key: key, Digest: sum, Store: "store", Schema: "schema"}}}
+				claim.roster.Anchors[0].StoreID = "store"
+				claim.roster.Anchors[0].Schema = "schema"
+				claim.roster.BuilderToShared = true
+				claim.roster.Migration = &fleetbroker.AgentAnchorMigration{MigrationID: "mig", SourceGatewayID: "builder", SourceEpoch: 3, ClaimStartedAt: 10}
+				refuse := func() {
+					t.Helper()
+					if _, err := m.newPublication(ctx, scope, claim, landing, current); err == nil {
+						t.Fatal("accepted unproven retired agent")
+					}
+				}
+				refuse()
+				for _, change := range []func(*retirement){
+					func(r *retirement) { r.UID = "other" },
+					func(r *retirement) { r.PodUID = "old" },
+					func(r *retirement) { r.GatewayID = "other" },
+					func(r *retirement) { n := int64(3); r.Epoch = &n },
+					func(r *retirement) { r.MigrationID = "mig" },
+				} {
+					wrong := prior
+					change(&wrong)
+					check(writeReceipt(file, wrong))
+					refuse()
+				}
+				check(writeReceipt(file, prior))
+				claim.roster.Anchors[0].StoreID = "other"
+				refuse()
+				claim.roster.Anchors[0].StoreID = "store"
+				write(root, store, "edited")
+				refuse()
+				write(root, store, priorStore)
 			}
 			tx, err := m.newPublication(ctx, scope, claim, landing, current)
 			if scenario == "drift" {
@@ -253,7 +298,7 @@ func TestSharedPublicationRecovery(t *testing.T) {
 			check(resumed.rollback(ctx))
 			assert(work, before)
 			assert(metadata, before)
-			assert(store, "")
+			assert(store, priorStore)
 			assert("customers/bob/data", "preserved")
 			if pending, err := m.pendingPublication(ctx, scope, claim, current); err != nil || pending != nil {
 				t.Fatal(pending, err)

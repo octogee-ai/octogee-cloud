@@ -558,7 +558,7 @@ func (d *sharedDelivery) finish(ctx context.Context, expedited bool) error {
 			return err
 		}
 	}
-	if err := d.tx.checkPreviousAgents(); err != nil {
+	if err := d.tx.checkPreviousAgents(ctx); err != nil {
 		return err
 	}
 	if err := WriteMountedMarker(users, slug); err != nil {
@@ -583,7 +583,7 @@ func (d *sharedDelivery) finish(ctx context.Context, expedited bool) error {
 			return err
 		}
 	}
-	if err := d.tx.checkPreviousAgents(); err != nil {
+	if err := d.tx.checkPreviousAgents(ctx); err != nil {
 		return err
 	}
 	if err := os.RemoveAll(d.tx.dir); err != nil {
