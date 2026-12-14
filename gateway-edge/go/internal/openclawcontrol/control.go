@@ -1023,27 +1023,28 @@ func writeDashboardFailure(w http.ResponseWriter, r *http.Request, frameAncestor
 }
 
 type SurfaceOptions struct {
-	GatewayID        string
-	RevisionID       string
-	GatewayClass     string
-	AppOrigin        string
-	APIOrigin        string
-	UpstreamBase     *url.URL
-	Sessions         *SessionManager
-	Broker           Broker
-	AuthCache        *AuthorizationCache
-	Limiter          *ResourceLimiter
-	DesktopTickets   *DesktopObserverTickets
-	WorkspaceServing WorkspaceServingResolver
-	LoadGatewayToken func(ctx context.Context, gatewayID string) (string, error)
-	HTTPTimeout      time.Duration
-	RPCTimeout       time.Duration
-	AuthInterval     time.Duration
-	Metrics          *metrics.EdgeMetrics
-	Logger           *logging.Logger
-	Client           *http.Client
-	DialContext      func(ctx context.Context, network, addr string) (net.Conn, error)
-	Getenv           func(string) string
+	GatewayID          string
+	RevisionID         string
+	GatewayClass       string
+	AppOrigin          string
+	APIOrigin          string
+	UpstreamBase       *url.URL
+	Sessions           *SessionManager
+	Broker             Broker
+	AuthCache          *AuthorizationCache
+	Limiter            *ResourceLimiter
+	DesktopTickets     *DesktopObserverTickets
+	WorkspaceServing   WorkspaceServingResolver
+	LoadGatewayToken   func(ctx context.Context, gatewayID string) (string, error)
+	HTTPTimeout        time.Duration
+	RPCTimeout         time.Duration
+	MobileWriteTimeout time.Duration
+	AuthInterval       time.Duration
+	Metrics            *metrics.EdgeMetrics
+	Logger             *logging.Logger
+	Client             *http.Client
+	DialContext        func(ctx context.Context, network, addr string) (net.Conn, error)
+	Getenv             func(string) string
 }
 
 type Surface struct {
@@ -1094,6 +1095,9 @@ func NewSurface(opts SurfaceOptions) (*Surface, error) {
 	}
 	if opts.HTTPTimeout <= 0 {
 		opts.HTTPTimeout = DefaultHTTPTimeout
+	}
+	if opts.MobileWriteTimeout <= 0 {
+		opts.MobileWriteTimeout = 10 * time.Second
 	}
 	if opts.RPCTimeout <= 0 {
 		opts.RPCTimeout = DefaultRPCTimeout
@@ -1943,10 +1947,12 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 					outFrame = mobileDesktopPath(s.projectDesktopObserver(id, outFrame, sess), "/g/"+sess.GatewayID+"/openclaw", mobile.BasePath())
 				}
 				raw, _ := json.Marshal(mobile.ProjectFrame(outFrame))
+				_ = browser.SetWriteDeadline(time.Now().Add(s.opts.MobileWriteTimeout))
 				if err := browser.WriteText(string(raw)); err != nil {
-					closeBoth("browser-closed")
+					closeBoth("mobile-buffer-limited")
 					return
 				}
+				_ = browser.SetWriteDeadline(time.Time{})
 				continue
 			}
 			if req != nil && req.method == "desktop.observe" {
