@@ -116,4 +116,5 @@ func testPodHome(t *testing.T, db *platformstate.Store) {
 		t.Fatal("owned claim remained", err)
 	}
 	run(true, 2, 1)
+	testPodBlockers(t, db)
 }
