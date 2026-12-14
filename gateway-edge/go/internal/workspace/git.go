@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/logging"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/workspacelease"
 )
@@ -710,7 +711,7 @@ func GitCommit(ctx context.Context, runner GitRunner, dir, message string, autho
 		return CommitResult{}, gerr
 	}
 	msg := strings.TrimSpace(message)
-	if msg == "" || len(msg) > 5000 {
+	if msg == "" || jstext.Length(msg) > 5000 {
 		return CommitResult{}, &GitError{Code: ErrInternal, Message: "commit message empty or too long"}
 	}
 

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/logging"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/workspace"
 )
@@ -170,7 +171,7 @@ func NewWorkspaceCommitHandler(deps WorkspaceCommitDeps) http.Handler {
 		}
 		rawMsg, _ := body["message"].(string)
 		msg := strings.TrimSpace(rawMsg)
-		if len(msg) > maxCommitMessageLen {
+		if jstext.Length(msg) > maxCommitMessageLen {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Commit message too long", "code": "MESSAGE_TOO_LONG"})
 			return
 		}

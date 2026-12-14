@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/jstext"
 )
 
 const (
@@ -241,10 +242,7 @@ func (c *Client) postJSON(ctx context.Context, routePath string, body any, timeo
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		snippet := string(raw)
-		if len(snippet) > 300 {
-			snippet = snippet[:300]
-		}
+		snippet := jstext.Truncate(string(raw), 300)
 		return nil, fmt.Errorf("gitea-broker POST %s → %d %s", routePath, resp.StatusCode, snippet)
 	}
 	return raw, nil

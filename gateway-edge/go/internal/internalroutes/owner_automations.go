@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/logging"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawrpc"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/workspace"
@@ -460,7 +461,7 @@ func NewInternalOwnerAutomationsHandler(deps OwnerAutomationDeps) http.Handler {
 			pr, _ := params["prompt"].(string)
 			nm = strings.TrimSpace(nm)
 			pr = strings.TrimSpace(pr)
-			if !ownerAutomationKeyRe.MatchString(k) || nm == "" || len(nm) > 100 || pr == "" || len(pr) > 4000 {
+			if !ownerAutomationKeyRe.MatchString(k) || nm == "" || jstext.Length(nm) > 100 || pr == "" || jstext.Length(pr) > 4000 {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_owner_automation"})
 				return
 			}

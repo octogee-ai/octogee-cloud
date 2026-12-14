@@ -244,10 +244,7 @@ func runShellChecked(deps *HomeCheckpointDeps, command string, args []string) (s
 		if len(args) > 0 {
 			firstArg = args[0]
 		}
-		stderr := strings.TrimSpace(res.Stderr)
-		if len(stderr) > 300 {
-			stderr = stderr[len(stderr)-300:]
-		}
+		stderr := lastText(strings.TrimSpace(res.Stderr), 300)
 		return "", fmt.Errorf("%s %s exited %d: %s", command, firstArg, res.Code, stderr)
 	}
 	return res.Stdout, nil

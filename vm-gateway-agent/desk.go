@@ -169,10 +169,7 @@ func deskControlRequest(ctx context.Context, deps DeskDeps, method, path string,
 
 func deskControlFailure(label string, resp *http.Response) error {
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	text := string(raw)
-	if len(text) > 200 {
-		text = text[:200]
-	}
+	text := truncateText(string(raw), 200)
 	return fmt.Errorf("%s: HTTP %d %s", label, resp.StatusCode, text)
 }
 

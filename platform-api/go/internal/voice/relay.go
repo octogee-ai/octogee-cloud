@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/ws"
@@ -140,7 +141,7 @@ func NewVoiceRelayRoutesHandler(deps VoiceRelayDeps) http.Handler {
 			server.WriteError(w, http.StatusBadRequest, "text required")
 			return
 		}
-		if len(text) > TTSMaxInputChars {
+		if jstext.Length(text) > TTSMaxInputChars {
 			server.WriteError(w, http.StatusRequestEntityTooLarge, "text exceeds character limit")
 			return
 		}

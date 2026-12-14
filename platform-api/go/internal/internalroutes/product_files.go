@@ -12,6 +12,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
 
@@ -138,7 +139,7 @@ func validateFilePath(path string, write bool) string {
 		return "Path is required"
 	case trimmed == "":
 		return "Path is empty"
-	case len(trimmed) > 500:
+	case jstext.Length(trimmed) > 500:
 		return "Path too long (max 500 chars)"
 	case strings.HasPrefix(trimmed, "/"):
 		return "Absolute paths not allowed"
