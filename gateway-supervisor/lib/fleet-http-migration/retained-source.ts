@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { MigrationRequestBody } from "@octogee/shared/types/fleet-controller";
+import type { MigrationRequestBody, PushRsyncStateRequestBody } from "@octogee/shared/types/fleet-controller";
 import type { FleetBrokerAgentAnchor } from "@octogee/shared/types/fleet-broker";
 import { parseAgentId } from "@octogee/shared/types/identity";
 import { planPostgresAgentExport, type PostgresAgentExport } from "../agent-store-snapshot.js";
@@ -20,7 +20,7 @@ import {
   type ConfiguredUserPortableStatePlan,
 } from "../local-default-agent-wired.js";
 import { isSafeDefaultAgentPortableStatePath } from "../openclaw-config-users.js";
-import { type MigrationHandlerDeps, resolveOpenClawStateDir } from "./shared.js";
+import { type MigrationHandlerDeps, resolveOpenClawStateDir, USER_SYSTEM_CONFIG_TRANSFER } from "./shared.js";
 
 export function authorityBelongsToUser(authority: readonly FleetBrokerAgentAnchor[], slug: string): boolean {
   return new Set(authority.map(anchor => anchor.agentId)).size === authority.length &&
@@ -68,9 +68,30 @@ function assertRetainedSourceAnchors(stores: readonly PostgresAgentExport[], aut
   }
 }
 
-export async function retainedSourceExport(deps: MigrationHandlerDeps, body: MigrationRequestBody, signal: AbortSignal, sourceHeld: boolean) {
+// A rolling Builder upgrade retains its gateway assignment. A surge ID
+// names the replacement Pod and has no cross-gateway migration journal.
+export function finalSourceAnchorReader(deps: MigrationHandlerDeps, body: PushRsyncStateRequestBody, sourceHeld: boolean) {
+  const prefix = `surge-${deps.gatewayId}-`;
+  if (body.configTransferMode !== USER_SYSTEM_CONFIG_TRANSFER || deps.adapter.isIsolatedGateway?.() !== true ||
+      !body.migrationId.startsWith(prefix)) return deps.adapter.sourceMigrationAgentAnchors;
+  const target = body.migrationId.slice(prefix.length);
+  if (!sourceHeld || !target || !process.env.POD_UID || target === process.env.POD_UID) {
+    throw new Error("Configured Builder surge requires a held source and a distinct target");
+  }
+  const assigned = deps.adapter.sourceAssignedAgentAnchors;
+  if (!assigned) throw new Error("Configured Builder surge requires assigned anchors");
+  return async (slug: string, migrationId: string) => {
+    const anchors = await assigned(slug, migrationId);
+    if (await deps.surgeSourceOpenClawHeld?.({ slug, migrationId }) !== true) {
+      throw new Error("Configured Builder source lost its hold during anchor lookup");
+    }
+    return anchors;
+  };
+}
+
+export async function retainedSourceExport(deps: MigrationHandlerDeps, body: PushRsyncStateRequestBody, signal: AbortSignal, sourceHeld: boolean) {
   const readCustody = deps.adapter.sourceMigrationIdentityCustody;
-  const readAnchors = deps.adapter.sourceMigrationAgentAnchors;
+  const readAnchors = finalSourceAnchorReader(deps, body, sourceHeld);
   if (!readCustody || !readAnchors) throw new Error("Retained source requires current migration anchor authority");
   const manifest = await readActivationManifest(OPENCLAW_DIR, body.slug);
   const custody = await readCustody(body.slug, body.migrationId);
