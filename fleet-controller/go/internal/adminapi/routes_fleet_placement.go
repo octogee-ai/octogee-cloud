@@ -155,6 +155,10 @@ func handleGetUserDistribution(deps *ServerDeps) http.HandlerFunc {
 }
 
 func placementOwnership(cfg *platformstate.OrchestratorConfig) map[string]any {
+	s := placementState(cfg)
+	return map[string]any{"owner": s.Owner, "phase": s.Phase, "yieldedAt": s.YieldedAt}
+}
+func placementState(cfg *platformstate.OrchestratorConfig) PlacementAutomationMetricSample {
 	owner := "fleet-controller"
 	var yielded *int64
 	if cfg != nil {
@@ -167,7 +171,7 @@ func placementOwnership(cfg *platformstate.OrchestratorConfig) map[string]any {
 	if owner == "client" && yielded == nil {
 		phase = "handoff-pending"
 	}
-	return map[string]any{"owner": owner, "phase": phase, "yieldedAt": yielded}
+	return PlacementAutomationMetricSample{Owner: owner, Phase: phase, YieldedAt: yielded}
 }
 func handleGetPlacementAutomation(deps *ServerDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

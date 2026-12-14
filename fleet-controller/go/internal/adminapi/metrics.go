@@ -232,6 +232,12 @@ func (m *MetricsRegistry) RecordPlacementAutomation(sample *PlacementAutomationM
 		return
 	}
 	copied := *sample
+	if copied.Phase == "handoff-pending" && copied.PendingObservations == 0 {
+		copied.PendingObservations = 1
+		if m.placementAutomation != nil && m.placementAutomation.Phase == copied.Phase {
+			copied.PendingObservations += m.placementAutomation.PendingObservations
+		}
+	}
 	if sample.YieldedAt != nil {
 		v := *sample.YieldedAt
 		copied.YieldedAt = &v

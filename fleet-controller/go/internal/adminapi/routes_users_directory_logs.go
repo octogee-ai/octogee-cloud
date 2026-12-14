@@ -2,7 +2,6 @@ package adminapi
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -708,51 +707,5 @@ func handleProvisioningList(deps *ServerDeps) http.HandlerFunc {
 			listed["mirrorRefusals"] = []any{}
 		}
 		writeJSON(w, http.StatusOK, listed)
-	}
-}
-
-func handleAdminLogs(deps *ServerDeps) http.HandlerFunc {
-	validParams := map[string]bool{
-		"level": true, "service": true, "user": true, "migration": true,
-		"gateway": true, "since": true, "follow": true,
-	}
-	return func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		for k := range q {
-			if !validParams[k] {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("unknown log parameter: %s", k)})
-				return
-			}
-		}
-		if deps.LogsSource == nil {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "logs are not configured for this environment"})
-			return
-		}
-		ns := deps.Namespace
-		if ns == "" {
-			ns = "default"
-		}
-		filter := fmt.Sprintf(`resource.type="k8s_container" AND resource.labels.namespace_name=%q`, ns)
-		if gwID := q.Get("gateway"); gwID != "" {
-			filter += fmt.Sprintf(` AND jsonPayload.gatewayId=%q`, gwID)
-		}
-		entries, _, err := deps.LogsSource.List(r.Context(), filter, "timestamp asc", 200, "")
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": errInternalError, "message": err.Error()})
-			return
-		}
-		w.Header().Set("Content-Type", "application/x-ndjson")
-		w.WriteHeader(http.StatusOK)
-		flusher, hasFlusher := w.(http.Flusher)
-		for _, entry := range entries {
-			raw, mErr := json.Marshal(entry)
-			if mErr != nil {
-				continue
-			}
-			_, _ = w.Write(append(raw, '\n'))
-		}
-		if hasFlusher {
-			flusher.Flush()
-		}
 	}
 }
