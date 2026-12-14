@@ -41,6 +41,8 @@ type mockTenantStore struct {
 	inboundMig map[string]bool
 	denials    []string
 	heldAccess string
+	saErr      error
+	slugErr    error
 }
 
 func (m *mockTenantStore) GetGatewayRoot(_ context.Context, gwID string) (*platformstate.GatewayRoot, error) {
@@ -48,7 +50,7 @@ func (m *mockTenantStore) GetGatewayRoot(_ context.Context, gwID string) (*platf
 }
 
 func (m *mockTenantStore) FindGatewayRootByServiceAccountName(_ context.Context, sa string) (*platformstate.GatewayRoot, error) {
-	return m.saToRoot[sa], nil
+	return m.saToRoot[sa], m.saErr
 }
 
 func (m *mockTenantStore) GetFleetRegistry(_ context.Context, gwID string) (*platformstate.FleetRegistryRecord, error) {
@@ -72,7 +74,7 @@ func (m *mockTenantStore) GetUser(_ context.Context, uid string) (*platformstate
 }
 
 func (m *mockTenantStore) FindUserBySlug(_ context.Context, slug string) (*platformstate.PlatformUserRecord, error) {
-	return m.slugUsers[slug], nil
+	return m.slugUsers[slug], m.slugErr
 }
 
 func (m *mockTenantStore) ListUsersByGateway(_ context.Context, gwID string) ([]platformstate.PlatformUserRecord, error) {

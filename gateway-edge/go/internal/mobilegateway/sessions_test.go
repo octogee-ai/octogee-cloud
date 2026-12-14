@@ -164,6 +164,79 @@ func TestMobileSocketBridgesTheDesktopObserverItWasGranted(t *testing.T) {
 	}
 }
 
+func (f *pairingFixture) checks() (int, int) {
+	f.broker.mu.Lock()
+	authorizes := 0
+	for _, op := range f.broker.ops {
+		if op == "authorize" {
+			authorizes++
+		}
+	}
+	f.broker.mu.Unlock()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return authorizes, f.pairLists
+}
+
+func TestMobileSocketsOfOneEnrollmentShareOnePeriodicCheck(t *testing.T) {
+	f := newPairingFixtureChecking(t, 50*time.Millisecond)
+	f.operator()
+	time.Sleep(60 * time.Millisecond)
+	authorizes, lists := f.checks()
+	time.Sleep(500 * time.Millisecond)
+	moreAuthorizes, moreLists := f.checks()
+	if moreAuthorizes-authorizes > 11 || moreLists-lists > 11 {
+		t.Fatalf("two sockets made %d authorize calls and %d device lists over ten checks", moreAuthorizes-authorizes, moreLists-lists)
+	}
+	if state := f.state(); state != "active" {
+		t.Fatalf("enrollment %s", state)
+	}
+}
+
+func TestMobileEnrollmentCheckContinuesAfterItsFirstSocketCloses(t *testing.T) {
+	f := newPairingFixtureChecking(t, 50*time.Millisecond)
+	node, _ := f.connect(phoneConnect(f.key, "node", nativeNonce, "bootstrapToken", "bootstrap"))
+	operator, hello := f.connect(phoneConnect(f.key, "operator", nativeNonce, "deviceToken", "operator-token"))
+	if hello["ok"] != true {
+		t.Fatalf("operator hello %v", hello)
+	}
+	_ = node.Close()
+	time.Sleep(60 * time.Millisecond)
+	f.broker.mu.Lock()
+	f.broker.binding.State = "revoked"
+	f.broker.mu.Unlock()
+	start := time.Now()
+	if reason := closedWith(t, operator); reason != "capability-revoked" {
+		t.Fatalf("close %q", reason)
+	}
+	if waited := time.Since(start); waited > 150*time.Millisecond {
+		t.Fatalf("remaining socket closed %v after revocation, interval 50ms", waited)
+	}
+}
+
+func TestMobileSocketRecordsARotationThatAnswersAfterItsRequestTimedOut(t *testing.T) {
+	f := newPairingFixtureWith(t, 100*time.Millisecond)
+	f.rotation = make(chan struct{})
+	c := f.operator()
+	f.send(c, map[string]any{"type": "req", "id": "r1", "method": "device.token.rotate", "params": map[string]any{"deviceId": f.key.deviceID, "role": "operator"}})
+	<-f.requests
+	if reply := readFrame(t, c); reply["ok"] != false {
+		t.Fatalf("phone received %v before the rotation answered", reply)
+	}
+	close(f.rotation)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		f.broker.mu.Lock()
+		tokens := f.broker.binding.HTTPTokens
+		f.broker.mu.Unlock()
+		if len(tokens) == 1 && tokens[0].Hash == Digest("rotated-operator") {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("a rotation that answered late was never recorded")
+}
+
 func (f *pairingFixture) brokerOps(op string) int {
 	f.broker.mu.Lock()
 	defer f.broker.mu.Unlock()

@@ -16,14 +16,16 @@ import (
 )
 
 type fakeMobileTransport struct {
-	mu          sync.Mutex
-	role        string
-	nonce       string
-	rejectAuth  bool
-	rejectHello bool
-	connectErr  error
-	observed    []string
-	notServing  bool
+	mu           sync.Mutex
+	role         string
+	nonce        string
+	rejectAuth   bool
+	rejectHello  bool
+	replaceHello bool
+	writeTimeout time.Duration
+	connectErr   error
+	observed     []string
+	notServing   bool
 }
 
 func (f *fakeMobileTransport) Role() string { return f.role }
@@ -43,6 +45,9 @@ func (f *fakeMobileTransport) PrepareConnect(_ context.Context, frame map[string
 func (f *fakeMobileTransport) AcceptFrame(_ context.Context, frame map[string]any) (map[string]any, error) {
 	if f.rejectHello {
 		return nil, errors.New("rejected")
+	}
+	if f.replaceHello && frame["type"] == "res" {
+		return map[string]any{"type": "res", "id": frame["id"], "ok": false, "error": map[string]any{"code": "UNAVAILABLE"}}, nil
 	}
 	frame["accepted"] = true
 	return frame, nil
@@ -87,12 +92,13 @@ func (f *fakeMobileTransport) Authorize(context.Context) error {
 }
 
 type mobileBridgeFixture struct {
+	upstreamClosed chan struct{}
 	upstreamFrames chan string
 	browser        *ws.Conn
 }
 
 func newMobileBridgeFixture(t *testing.T, transport *fakeMobileTransport) *mobileBridgeFixture {
-	f := &mobileBridgeFixture{upstreamFrames: make(chan string, 16)}
+	f := &mobileBridgeFixture{upstreamFrames: make(chan string, 16), upstreamClosed: make(chan struct{})}
 	upLn := ws.NewPipeListener()
 	t.Cleanup(func() { _ = upLn.Close() })
 	upSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -100,6 +106,7 @@ func newMobileBridgeFixture(t *testing.T, transport *fakeMobileTransport) *mobil
 		if err != nil {
 			return
 		}
+		defer close(f.upstreamClosed)
 		defer c.Close()
 		_ = c.WriteText(`{"type":"event","event":"connect.challenge","payload":{"nonce":"n1"}}`)
 		_ = c.WriteText(`{"type":"event","event":"private-before-auth","payload":{"secret":"must-not-leak"}}`)
@@ -117,6 +124,9 @@ func newMobileBridgeFixture(t *testing.T, transport *fakeMobileTransport) *mobil
 			switch req.Method {
 			case "connect":
 				_ = c.WriteText(`{"type":"res","id":"` + req.ID + `","ok":true,"payload":{"type":"hello-ok","auth":{"role":"operator","scopes":["operator.admin"],"deviceToken":"native-device-token"},"features":{"methods":["status","desktop.observe"]}}}`)
+				if transport.replaceHello {
+					_ = c.WriteText(`{"type":"event","event":"after-hello","payload":{"secret":"raw"}}`)
+				}
 			case "desktop.observe":
 				_ = c.WriteText(`{"type":"res","id":"` + req.ID + `","ok":true,"payload":{"transport":"rfb","wsPath":"/desktop/observe?token=native","expiresAtMs":4102444800000}}`)
 			default:
@@ -138,7 +148,7 @@ func newMobileBridgeFixture(t *testing.T, transport *fakeMobileTransport) *mobil
 		AppOrigin: "https://app.example.com", APIOrigin: "https://api.example.com",
 		UpstreamBase: &url.URL{Scheme: "http", Host: "127.0.0.1:18789"},
 		Broker:       &fakeControlBroker{}, DialContext: upLn.DialContext,
-		AuthInterval: 20 * time.Millisecond,
+		AuthInterval: 20 * time.Millisecond, MobileWriteTimeout: transport.writeTimeout,
 		WorkspaceServing: func() WorkspaceServingState {
 			if transport.notServing {
 				return ServingStateNotServing
@@ -313,6 +323,31 @@ func TestMobileBridgeMapsThePhonesSessionKeysBothWays(t *testing.T) {
 	defer transport.mu.Unlock()
 	if strings.Join(transport.observed, ",") != "chat.history" {
 		t.Fatalf("observed %v", transport.observed)
+	}
+}
+
+func TestMobileBridgeInstallsOnlyTheHelloTheTransportAccepted(t *testing.T) {
+	transport := &fakeMobileTransport{role: "operator", replaceHello: true}
+	f := newMobileBridgeFixture(t, transport)
+	reply := f.connect(t)
+	if reply["ok"] != false {
+		t.Fatalf("phone received %v", reply)
+	}
+	_ = f.browser.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	if _, data, err := f.browser.ReadMessage(); err == nil {
+		t.Fatalf("phone received %s after a replaced hello", data)
+	}
+}
+
+func TestMobileBridgeClosesAPhoneThatStopsReading(t *testing.T) {
+	transport := &fakeMobileTransport{role: "operator", writeTimeout: 100 * time.Millisecond}
+	f := newMobileBridgeFixture(t, transport)
+	f.connect(t)
+	_ = f.browser.WriteText(`{"type":"req","id":"d1","method":"desktop.observe","params":{}}`)
+	select {
+	case <-f.upstreamClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("a phone that stopped reading kept its gateway connection open")
 	}
 }
 

@@ -82,6 +82,7 @@ type pairingFixture struct {
 	paired      []any
 	omitHandoff bool
 	connects    chan map[string]any
+	pairLists   int
 	requests    chan map[string]any
 	withhold    bool
 	unanswered  atomic.Bool
@@ -90,10 +91,20 @@ type pairingFixture struct {
 }
 
 func newPairingFixture(t *testing.T) *pairingFixture {
-	return newPairingFixtureChecking(t, 20*time.Millisecond)
+	return newPairingFixtureTimed(t, 20*time.Millisecond, 0)
 }
 
-func newPairingFixtureChecking(t *testing.T, authInterval time.Duration) *pairingFixture {
+func newPairingFixtureChecking(t *testing.T, every time.Duration) *pairingFixture {
+	return newPairingFixtureTimed(t, every, 0)
+}
+
+func newPairingFixtureWith(t *testing.T, rpcTimeout time.Duration) *pairingFixture {
+	return newPairingFixtureTimed(t, 20*time.Millisecond, rpcTimeout)
+}
+
+func newPairingFixtureTimed(t *testing.T, every, rpcTimeout time.Duration) *pairingFixture {
+	enrollments := NewEnrollments()
+	enrollments.checkEvery = every
 	f := &pairingFixture{
 		t:   t,
 		key: newPhoneKey(t),
@@ -118,7 +129,7 @@ func newPairingFixtureChecking(t *testing.T, authInterval time.Duration) *pairin
 		GatewayID: "walter", RevisionID: "walter", GatewayClass: "isolated",
 		AppOrigin: "https://app.example.test", APIOrigin: "https://api.example.test",
 		UpstreamBase: &url.URL{Scheme: "http", Host: "127.0.0.1:18789"},
-		DialContext:  native.DialContext, AuthInterval: authInterval,
+		DialContext:  native.DialContext, AuthInterval: every, RPCTimeout: rpcTimeout,
 		Getenv: func(k string) string { return env[k] },
 	})
 	if err != nil {
@@ -126,10 +137,11 @@ func newPairingFixtureChecking(t *testing.T, authInterval time.Duration) *pairin
 	}
 	router := ws.NewUpgradeRouter()
 	AttachSocket(router, SocketOptions{
-		GatewayID: "walter", Getenv: func(k string) string { return env[k] }, Broker: f.broker, Surface: surface,
+		GatewayID: "walter", Getenv: func(k string) string { return env[k] }, Broker: f.broker, Surface: surface, Enrollments: enrollments,
 		RPC: func(_ context.Context, method string, _ map[string]any) (json.RawMessage, error) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
+			f.pairLists++
 			return json.Marshal(map[string]any{"paired": f.paired})
 		},
 	})

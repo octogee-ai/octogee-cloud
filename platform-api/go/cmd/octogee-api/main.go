@@ -59,6 +59,10 @@ func stripMount(prefix string, h http.Handler) http.Handler {
 	return http.StripPrefix(prefix, h)
 }
 
+func authenticatedUserBroker(prefix string, verify middleware.TokenVerifier, h http.Handler) http.Handler {
+	return stripMount(prefix, middleware.LimitAuthenticationFailures(middleware.RequireAuthenticatedUser(verify, h)))
+}
+
 func firstNonEmptyEnv(keys ...string) string {
 	for _, k := range keys {
 		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
@@ -695,10 +699,10 @@ func main() {
 		AutomationLimiter:  middleware.NewRateLimiter(240, time.Minute, nil, logger),
 	}
 	routesMux.Handle("/internal/workspace-commit/", stripMount("/internal/workspace-commit", brokers.NewWorkspaceCommitProofBrokerHandler(authDeps)))
-	routesMux.Handle("/internal/workspace-git/", stripMount("/internal/workspace-git", middleware.RequireAuthenticatedUser(userVerifier, brokers.NewWorkspaceGitAuthorizationBrokerHandler(authDeps))))
-	routesMux.Handle("/internal/automations/", stripMount("/internal/automations", middleware.RequireAuthenticatedUser(userVerifier, brokers.NewAutomationAuthorizationBrokerHandler(authDeps))))
+	routesMux.Handle("/internal/workspace-git/", authenticatedUserBroker("/internal/workspace-git", userVerifier, brokers.NewWorkspaceGitAuthorizationBrokerHandler(authDeps)))
+	routesMux.Handle("/internal/automations/", authenticatedUserBroker("/internal/automations", userVerifier, brokers.NewAutomationAuthorizationBrokerHandler(authDeps)))
 	routesMux.Handle("/internal/owner-automations/", stripMount("/internal/owner-automations", brokers.NewOwnerAutomationAuthorizationBrokerHandler(authDeps)))
-	routesMux.Handle("/internal/channel-agent-readiness/", stripMount("/internal/channel-agent-readiness", middleware.RequireAuthenticatedUser(userVerifier, brokers.NewChannelReadinessAuthorizationBrokerHandler(authDeps))))
+	routesMux.Handle("/internal/channel-agent-readiness/", authenticatedUserBroker("/internal/channel-agent-readiness", userVerifier, brokers.NewChannelReadinessAuthorizationBrokerHandler(authDeps)))
 
 	imports := brokers.AgentImportDeps{Store: &agentImportStoreAdapter{store: store}, DB: store, Blobs: blobs, Features: featurePolicy}
 	imports.BindProduct(productModelAccess, chatHost)
@@ -715,7 +719,7 @@ func main() {
 		}
 		return int64(size), nil
 	}
-	routesMux.Handle("/internal/agent-imports/", stripMount("/internal/agent-imports", middleware.RequireAuthenticatedUser(userVerifier, brokers.NewAgentImportBrokerHandler(imports))))
+	routesMux.Handle("/internal/agent-imports/", authenticatedUserBroker("/internal/agent-imports", userVerifier, brokers.NewAgentImportBrokerHandler(imports)))
 
 	credProtected := &gatewayAndSidecarMux{
 		next: routesMux,

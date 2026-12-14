@@ -1,13 +1,12 @@
 package mobilegateway
 
 import (
-	"context"
-	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawcontrol"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/ws"
 )
@@ -139,22 +138,23 @@ func AttachSocket(router *ws.UpgradeRouter, opts SocketOptions) {
 			b := grant.binding
 			sess := openclawcontrol.Session{SessionID: b.ID, UID: b.UID, GatewayID: b.GatewayID, RevisionID: b.GatewayID, WorkspaceSlug: b.WorkspaceSlug}
 			if strings.HasPrefix(path, "/desktop/observe?") {
-				defer opts.Enrollments.register(b.ID, conn)()
-				opts.Surface.BridgeMobileDesktop(conn, sess, path, func(ctx context.Context) bool {
-					current, err := opts.Broker.Call(ctx, "authorize", b.ID, nil)
-					return err == nil && checkNative(ctx, opts.Broker, opts.RPC, opts.Enrollments, current, "operator") == nil
-				})
+				setRole, release := opts.Enrollments.register(b.ID, conn, opts.Broker, opts.RPC)
+				defer release()
+				setRole("operator")
+				opts.Surface.BridgeMobileDesktop(conn, sess, path, nil)
 				return
 			}
 			if path != "/" || err != nil {
 				_ = conn.WriteClose(ws.ClosePolicyViolation, "invalid-mobile-path")
 				return
 			}
-			defer opts.Enrollments.register(b.ID, conn)()
+			setRole, release := opts.Enrollments.register(b.ID, conn, opts.Broker, opts.RPC)
+			defer release()
 			t := newTransport(b, opts.Broker, opts.RPC, opts.Enrollments, opts.Now, origin, "/g/"+opts.GatewayID+"/openclaw/mobile/"+b.ID, func(reason string) {
 				_ = conn.WriteClose(ws.ClosePolicyViolation, reason)
 				conn.Terminate()
 			})
+			t.onConnected = setRole
 			defer t.stop()
 			opts.Surface.BridgeMobileSocket(conn, r, sess, t)
 		},

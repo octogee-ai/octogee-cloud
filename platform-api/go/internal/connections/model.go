@@ -22,6 +22,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 )
 
 const modelCredentials = "/api/model-credentials"
@@ -29,7 +30,7 @@ const subscriptionPath = modelCredentials + "/subscription/"
 
 func (d Deps) mountModels(mux *http.ServeMux) {
 	for _, method := range []string{"POST", "DELETE"} {
-		h := d.user(30, d.modelKey)
+		h := middleware.LimitAuthenticationFailures(d.user(30, d.modelKey))
 		mux.Handle(method+" "+modelCredentials, h)
 		mux.Handle(method+" "+modelCredentials+"/{$}", h)
 	}
