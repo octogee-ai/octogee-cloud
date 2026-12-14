@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/internal/jstext"
 )
 
 const (
@@ -203,10 +205,7 @@ func giteaFail(op string, resp *giteaResponse) error {
 			msg = s
 		}
 	}
-	if len(msg) > 200 {
-		msg = msg[:200]
-	}
-	return fmt.Errorf("gitea-admin %s failed: %d %s", op, resp.status, msg)
+	return fmt.Errorf("gitea-admin %s failed: %d %s", op, resp.status, jstext.Truncate(msg, 200))
 }
 
 type giteaPublicKey struct {
