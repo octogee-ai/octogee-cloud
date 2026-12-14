@@ -51,7 +51,7 @@ COPY charts/octogee-gateway /charts/octogee-gateway
 COPY --from=product /charts/octogee/ /charts/octogee/
 COPY --from=product /charts/octogee-gateway/ /charts/octogee-gateway/
 WORKDIR /app/fleet-controller
-COPY core/src/agent-store-routines.json ./agent-store-routines.json
+COPY core/src/agent-store-routines.json core/src/builder-state-routines.json ./
 USER 1000:1000
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/octogee-fleet-controller"]

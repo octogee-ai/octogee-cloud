@@ -320,17 +320,18 @@ func (s *PersistenceService) defaultRecordCheckpoint(ctx context.Context, input 
 	return nil
 }
 
-func (s *PersistenceService) publishWorkspaceCheckpoint(ctx context.Context, input CheckpointRecordInput) error {
+func (s *PersistenceService) publishWorkspaceCheckpoint(ctx context.Context, input CheckpointRecordInput) (bool, error) {
 	err := s.deps.RecordCheckpoint(ctx, input)
 	if err != nil {
 		if s.getenv("GATEWAY_EPHEMERAL_HOME") == "true" {
-			return err
+			return false, err
 		}
 		if s.deps.Logger != nil {
 			s.deps.Logger.Warn("Git revisions were saved but the Fleet checkpoint was not acknowledged", map[string]any{"error": err.Error()})
 		}
+		return false, nil
 	}
-	return nil
+	return true, nil
 }
 
 func (s *PersistenceService) IsIdle(root, slug string) bool {
@@ -720,17 +721,22 @@ func (s *PersistenceService) PersistSharedUserFiles(ctx context.Context, root, s
 				}
 			}
 		}
-		if err := s.publishWorkspaceCheckpoint(ctx, CheckpointRecordInput{
+		acknowledged, err := s.publishWorkspaceCheckpoint(ctx, CheckpointRecordInput{
 			UID:             user.UID,
 			GatewayID:       user.GatewayID,
 			AssignmentEpoch: user.CheckpointEpoch,
 			Commits:         commits,
-		}); err != nil {
+		})
+		s.sigMu.Lock()
+		if acknowledged {
+			s.lastAutosaveSig[sigKey] = sig
+		} else {
+			delete(s.lastAutosaveSig, sigKey)
+		}
+		s.sigMu.Unlock()
+		if err != nil {
 			return PersistResult{}, err
 		}
-		s.sigMu.Lock()
-		s.lastAutosaveSig[sigKey] = sig
-		s.sigMu.Unlock()
 		return PersistResult{Projects: len(projects)}, nil
 	})
 }
@@ -824,6 +830,15 @@ func (s *PersistenceService) runProjectSave(ctx context.Context, root, slug stri
 			return PersistenceUser{}, 0, fmt.Errorf("project repository unavailable: %s", project)
 		}
 		isCP := workspace.GithubCheckpointBranch(repo.repo) != ""
+		if !isCP {
+			state, err := workspace.ReadProjectRestoreState(dir, slug, project)
+			if err != nil {
+				return PersistenceUser{}, 0, err
+			}
+			if state == "unrestored" {
+				return PersistenceUser{}, 0, fmt.Errorf("project restore is incomplete: %s", project)
+			}
+		}
 		res, gerr := s.deps.CommitAndPush(ctx, dir, workspace.CommitAndPushOptions{
 			Message:       "autosave: project changes",
 			Author:        workspace.CommitAuthor{Name: "Octogee autosave", Email: slug + "@octogee.com"},

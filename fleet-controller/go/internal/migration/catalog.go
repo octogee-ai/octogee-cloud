@@ -17,17 +17,26 @@ import (
 )
 
 type TrustedCatalog struct {
+	Family                          string `json:"family,omitempty"`
 	SourceSHA                       string `json:"sourceSha"`
 	Routines, Triggers, Expressions map[string][]string
 }
 
 func LoadCatalog(file string) (TrustedCatalog, error) {
+	return loadCatalog(file, "", "")
+}
+
+// State schemas contain no approved routines or triggers. They are qualified
+// separately and can never supply a fallback for an agent expression.
+func loadCatalog(file, family, pin string) (TrustedCatalog, error) {
 	var out TrustedCatalog
 	raw, err := os.ReadFile(file)
 	if err != nil {
 		return out, err
 	}
-	if json.Unmarshal(raw, &out) != nil || !commitSHA.MatchString(out.SourceSHA) || len(out.Routines) == 0 || len(out.Triggers) == 0 || len(out.Expressions) == 0 {
+	if json.Unmarshal(raw, &out) != nil || !commitSHA.MatchString(out.SourceSHA) || out.Family != family || len(out.Expressions) == 0 ||
+		family == "" && (len(out.Routines) == 0 || len(out.Triggers) == 0) ||
+		family == "state" && (pin != out.SourceSHA || out.Routines == nil || out.Triggers == nil || len(out.Routines) > 0 || len(out.Triggers) > 0) {
 		return TrustedCatalog{}, errors.New("missing native schema catalog")
 	}
 	return out, nil

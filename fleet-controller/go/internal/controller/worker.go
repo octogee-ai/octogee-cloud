@@ -161,8 +161,14 @@ func selectOperations(ops []platformstate.OperationRecord, now int64) []platform
 				busy[k] = true
 			}
 		}
-		if parked || blocked || op.CancellationRequestedAt != nil || op.NextAttemptAt != nil && *op.NextAttemptAt > now || op.Status != "running" && op.Status != "pending" {
+		if parked || blocked || op.CancellationRequestedAt != nil || op.Status != "running" && op.Status != "pending" {
 			continue
+		}
+		if op.NextAttemptAt != nil && *op.NextAttemptAt > now {
+			if !legacyReadinessDue(op, now) {
+				continue
+			}
+			op.NextAttemptAt = &now
 		}
 		switch op.Kind {
 		case "suspend-user", "erase-user":

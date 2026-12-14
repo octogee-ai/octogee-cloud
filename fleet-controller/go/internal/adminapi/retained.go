@@ -166,9 +166,12 @@ func guestReleaseMatches(root platformstate.GatewayRoot, rt *platformstate.Fleet
 	return guestImageProof(rt, payload)
 }
 func guestImageProof(rt *platformstate.FleetRegistryRecord, payload map[string]any) bool {
+	return guestImageState(rt, payload, true)
+}
+func guestImageState(rt *platformstate.FleetRegistryRecord, payload map[string]any, running bool) bool {
 	var containers []struct {
 		Name           string
-		Running        bool
+		Running        *bool
 		ImageReference string
 		Digests        []string
 	}
@@ -187,7 +190,7 @@ func guestImageProof(rt *platformstate.FleetRegistryRecord, payload map[string]a
 		if i := strings.LastIndex(ref, ":"); i > strings.LastIndex(ref, "/") {
 			ref = ref[:i]
 		}
-		if !c.Running || repo == "" || !digestPattern.MatchString(digest) || repo != ref || got != digest || len(c.Digests) > 16 || !slices.Contains(c.Digests, repo+"@"+digest) {
+		if c.Running == nil || *c.Running != running || repo == "" || !digestPattern.MatchString(digest) || repo != ref || got != digest || len(c.Digests) > 16 || !slices.Contains(c.Digests, repo+"@"+digest) {
 			return false
 		}
 	}

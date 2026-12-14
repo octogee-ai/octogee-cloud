@@ -3,6 +3,7 @@ package provisioner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -14,6 +15,8 @@ import (
 )
 
 var errRefuseStage = errors.New("unsupported or unsafe staged import")
+
+var errSharedAccountAllowlist = fmt.Errorf("%w: Mattermost account has no valid user allowlist", errRefuseStage)
 
 // A pre-copy must never expose agent databases or announce mount completion.
 // Leave existing user directories and live agent stores untouched.

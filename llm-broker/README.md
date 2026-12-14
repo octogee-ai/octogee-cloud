@@ -6,27 +6,26 @@ gets per-gateway broker tokens from the API, and the broker exchanges a valid
 token for an upstream model call. The broker verifies the token (including live
 gateway assignment for shared agent tokens), checks the owner's access and
 30-second LRU-cached model grant, reserves per-owner in-flight capacity and spend
-headroom before forwarding, and meters usage in a `finally` block (aborting the
+headroom before forwarding, and meters usage when the stream ends (aborting the
 upstream fetch immediately if the client disconnects mid-stream).
 
 ## How it runs
 
-`src/main.ts` is the operator composition root. It reads the platform state
-store and the usage ledger from PostgreSQL, registers the operator rail, and
-listens on `PORT` (default `3010`). The release runs it from the `llm-broker`
-image, built by `llm-broker/Dockerfile` on `docker/octogee-node-base/Dockerfile`
-from the `pnpm@12.23.0` workspace (`llm-broker`, `core` and `shared`):
+The release image runs the Go binary `/llm-broker`. The service reads platform
+state and the usage ledger from PostgreSQL and listens on `PORT` (default
+`3010`). The Docker build uses only `go/` and its module dependencies.
+
+Run the local checks and build from this directory.
 
 ```sh
-node dist/main.js
+cd go
+go vet ./...
+go test -race -timeout 60s ./...
+CGO_ENABLED=0 go build -trimpath -o ../dist/llm-broker .
 ```
 
-```sh
-pnpm install --frozen-lockfile
-pnpm run build:libs
-pnpm --filter @octogee/llm-broker build
-pnpm --filter @octogee/llm-broker test
-```
+The private workspace package delegates to those Go commands. The shared
+PostgreSQL CI job also exercises the durable usage ledger.
 
 ## HTTP surface
 
@@ -63,20 +62,10 @@ other upstream failures get 502.
 ## Rails
 
 A rail decides how a call is gated, metered and charged. The operator rail
-(`operatorRailRegistry()` in `src/rails.ts`) admits every owner within the
-spend limits and charges at cost. To add policy, build a registry with
-`createModelBrokerRailRegistry({ rails, defaultRailId, ... })` and pass it to
-`createLlmBrokerApp` from `@octogee/llm-broker/app` in your own composition
-root. A rail implements `ModelBrokerRail`: `requiresGate`, `gate`,
-`budgetExhausted`, `meter`, `allowance`, `throttle` and `logFields`. The
-registry can also resolve an owner's rail profile, describe a funded budget and
-name a balance ledger.
-
-## Package interface
-
-The `exports` map in `package.json` lists every public module. The API imports
-the token store, rails, limits, budget and usage types from it, so the API and
-the broker share one implementation.
+admits calls within spend limits and charges at cost. The composition root in
+`go/main.go` selects `PlatformRailRegistry`. The registry and the
+`ModelBrokerRail` interface live in `go/internal/broker/rails.go`.
+The platform API communicates with the broker through its HTTP control routes.
 
 ## Model discovery
 `GET /v1/catalog` accepts an issued model credential through `x-api-key` or

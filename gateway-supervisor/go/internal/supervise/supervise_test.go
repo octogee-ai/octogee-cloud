@@ -1,41 +1,17 @@
 package supervise
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/heartbeat"
 )
-
-func TestParseArgs(t *testing.T) {
-	p1, ok := ParseArgs([]string{"provisioner", "tsx", "entrypoints/provisioner.ts"})
-	if !ok || p1.Name != "provisioner" || p1.Command != "tsx" || len(p1.Args) != 1 || p1.Args[0] != "entrypoints/provisioner.ts" || p1.RestartDelayMs != nil {
-		t.Fatalf("unexpected p1: %+v ok=%v", p1, ok)
-	}
-
-	p2, ok := ParseArgs([]string{"site-build", "--restart-delay-ms=250", "node", "server.js"})
-	if !ok || p2.Name != "site-build" || p2.Command != "node" || len(p2.Args) != 1 || p2.Args[0] != "server.js" || p2.RestartDelayMs == nil || *p2.RestartDelayMs != 250 {
-		t.Fatalf("unexpected p2: %+v ok=%v", p2, ok)
-	}
-
-	for _, bad := range [][]string{
-		{"site-build"},
-		{"site-build", "--restart-delay-ms=-1", "node"},
-		{"site-build", "--restart-delay-ms=nan", "node"},
-		{"site-build", "--restart-delay-ms=", "node"},
-		{"", "node"},
-	} {
-		if _, ok := ParseArgs(bad); ok {
-			t.Fatalf("expected invalid args for %v", bad)
-		}
-	}
-}
 
 type fakeChild struct {
 	ch chan int
@@ -59,7 +35,7 @@ func TestRunLoopLifecycleAndHeartbeat(t *testing.T) {
 	c1.ch <- 0
 	c2.ch <- 1
 
-	code, err := RunLoop(context.Background(), Options{
+	code := RunLoop(context.Background(), Options{
 		Name:              "provisioner",
 		HeartbeatDir:      hbDir,
 		RestartDelay:      1234 * time.Millisecond,
@@ -94,9 +70,6 @@ func TestRunLoopLifecycleAndHeartbeat(t *testing.T) {
 			return spawnCount >= 2
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	if code != 1 {
 		t.Fatalf("code = %d, want 1", code)
 	}
@@ -127,71 +100,69 @@ func TestRunLoopLifecycleAndHeartbeat(t *testing.T) {
 	}
 }
 
-func TestRunInvalidArgsReturns2(t *testing.T) {
-	var stderr bytes.Buffer
-	if code := Run([]string{"only-name"}, &stderr); code != 2 {
-		t.Fatalf("code = %d, want 2", code)
-	}
-	if !bytes.Contains(stderr.Bytes(), []byte("usage: supervise-runner")) {
-		t.Fatalf("missing usage: %s", stderr.String())
-	}
-}
-
-func TestOSChildSignalForwarding(t *testing.T) {
+func TestRunLoopKeepsSupervisingAndCountingWhenAHeartbeatWriteFails(t *testing.T) {
 	hbDir := t.TempDir()
-	ctx, cancel := context.WithCancel(context.Background())
-	var child *osChild
 	var mu sync.Mutex
-	var sleeps int
+	var writes []heartbeat.RunnerHeartbeat
+	var logs []string
+	children := []*fakeChild{{ch: make(chan int, 1)}, {ch: make(chan int, 1)}}
+	children[0].ch <- 2
+	children[1].ch <- 0
+	spawnCount := 0
+	failed := false
 
-	done := make(chan int, 1)
-	go func() {
-		code, _ := RunLoop(ctx, Options{
-			Name:         "sig-test",
-			HeartbeatDir: hbDir,
-			RestartDelay: 30 * time.Second,
-			Sleep: func(_ context.Context, _ time.Duration) {
-				mu.Lock()
-				sleeps++
-				mu.Unlock()
-			},
-			Log: func(string) {},
-			Spawn: func() SupervisedChild {
-				c := spawnOSChild("/bin/sh", []string{"-c", "trap 'exit 0' TERM; while true; do sleep 1; done"})
-				mu.Lock()
-				child = c
-				mu.Unlock()
-				return c
-			},
-		})
-		done <- code
-	}()
+	RunLoop(context.Background(), Options{
+		Name:         "byosub-syncback",
+		HeartbeatDir: hbDir,
+		Sleep:        func(context.Context, time.Duration) {},
+		WriteHB: func(dir string, hb heartbeat.RunnerHeartbeat) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if !hb.Running && !failed {
+				failed = true
+				return os.ErrPermission
+			}
+			writes = append(writes, hb)
+			return heartbeat.WriteHeartbeat(dir, hb)
+		},
+		Log: func(line string) {
+			mu.Lock()
+			logs = append(logs, line)
+			mu.Unlock()
+		},
+		Spawn: func() SupervisedChild {
+			mu.Lock()
+			defer mu.Unlock()
+			c := children[spawnCount]
+			spawnCount++
+			return c
+		},
+		ShouldStop: func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return spawnCount >= 2 && len(children[1].ch) == 0
+		},
+	})
 
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		c := child
-		mu.Unlock()
-		if c != nil && c.cmd.Process != nil {
-			break
+	if spawnCount != 2 {
+		t.Fatalf("spawned %d runners after a failed heartbeat write, want 2", spawnCount)
+	}
+	var restarted *heartbeat.RunnerHeartbeat
+	for i := range writes {
+		if writes[i].Running && writes[i].Restarts == 1 {
+			restarted = &writes[i]
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
-	time.Sleep(50 * time.Millisecond)
-	cancel()
-	mu.Lock()
-	c := child
-	mu.Unlock()
-	if c != nil {
-		c.Kill()
+	if restarted == nil {
+		t.Fatalf("no running heartbeat with Restarts=1 after the failed write: %+v", writes)
 	}
-
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for RunLoop shutdown")
+	foundFailure := false
+	for _, l := range logs {
+		if strings.Contains(l, "heartbeat") && strings.Contains(l, os.ErrPermission.Error()) {
+			foundFailure = true
+		}
 	}
-	if sleeps != 0 {
-		t.Fatalf("expected 0 restart sleeps after stop, got %d", sleeps)
+	if !foundFailure {
+		t.Fatalf("heartbeat write failure not logged: %v", logs)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawrpc"
@@ -396,13 +397,9 @@ func NewChannelAgentReadinessHandler(cfg ChannelAgentReadinessConfig) http.Handl
 		}
 		ready, err := readReady(r.Context(), *outcome.Authorization)
 		if err != nil {
-			reason := "gateway-unavailable"
-			if strings.Contains(err.Error(), "timed out") {
-				reason = "gateway-timeout"
-			}
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
 				"error":  "Agent readiness unavailable",
-				"reason": reason,
+				"reason": readinessFailureReason(err),
 			})
 			return
 		}
@@ -413,6 +410,20 @@ func NewChannelAgentReadinessHandler(cfg ChannelAgentReadinessConfig) http.Handl
 			"ready":         ready,
 		})
 	})
+}
+
+var readinessRepairRe = regexp.MustCompile(`(?i)doctor --fix|publication was superseded|Sessions remain unavailable|agent database`)
+var readinessStartingRe = regexp.MustCompile(`(?i)ECONNREFUSED|ECONNRESET|timed out|timeout|not initialized|starting`)
+
+func readinessFailureReason(err error) string {
+	message := err.Error()
+	if readinessRepairRe.MatchString(message) {
+		return "agent-repair-required"
+	}
+	if readinessStartingRe.MatchString(message) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, context.DeadlineExceeded) {
+		return "agent-starting"
+	}
+	return "unavailable"
 }
 
 type ChannelRunAccess struct {
@@ -694,7 +705,11 @@ func NewChatModelHandler(cfg ChatModelConfig) http.Handler {
 			sk, _ := scope["sessionKey"].(string)
 			aid, _ := scope["expectedAgentId"].(string)
 			access := &ChatModelAccess{SessionKey: sk, AgentID: aid}
-			if rawLocked, has := scope["lockedModel"]; has && rawLocked != nil {
+			rawLocked, has := scope["lockedModel"]
+			if !has {
+				return nil, errors.New("Conversation model allowance unavailable")
+			}
+			if rawLocked != nil {
 				lm, ok := toMap(rawLocked)
 				if !ok {
 					return nil, errors.New("Conversation model allowance unavailable")

@@ -680,6 +680,9 @@ func projectCheckoutIdentity(root string, create bool) (string, error) {
 
 func ReadProjectRestoreState(root, slug, project string) (string, error) {
 	identity, err := projectCheckoutIdentity(root, false)
+	if err != nil && !os.IsNotExist(err) {
+		return "", err
+	}
 	if err != nil || identity == "" {
 		return "unrestored", nil
 	}

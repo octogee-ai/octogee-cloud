@@ -45,9 +45,7 @@ const (
 
 var BootEntrypoints = struct {
 	SharedMaintenanceStartup         string
-	HobbyCheckpointGate              string
 	PrestopFlush                     string
-	SuperviseRunner                  string
 	UserIdentity                     string
 	CleanUserProjectPlaceholders     string
 	ClaimEphemeralWriter             string
@@ -67,12 +65,9 @@ var BootEntrypoints = struct {
 	IsolatedToolchainHydrator        string
 	ByosubSyncbackRunner             string
 	SystemConfigWatch                string
-	RunnerMetricsExporter            string
 }{
 	SharedMaintenanceStartup:         "/octogee/scripts/entrypoints/shared-maintenance-startup.ts",
-	HobbyCheckpointGate:              "/octogee/scripts/entrypoints/hobby-checkpoint-gate.mjs",
 	PrestopFlush:                     "/octogee/scripts/entrypoints/prestop-flush.ts",
-	SuperviseRunner:                  "/octogee/scripts/entrypoints/supervise-runner.ts",
 	UserIdentity:                     "/octogee/scripts/entrypoints/user-identity.ts",
 	CleanUserProjectPlaceholders:     "/octogee/scripts/entrypoints/clean-user-project-placeholders.ts",
 	ClaimEphemeralWriter:             "/octogee/scripts/entrypoints/claim-ephemeral-writer.ts",
@@ -92,7 +87,6 @@ var BootEntrypoints = struct {
 	IsolatedToolchainHydrator:        "/octogee/scripts/entrypoints/isolated-toolchain-hydrator.ts",
 	ByosubSyncbackRunner:             "/octogee/scripts/entrypoints/byosub-syncback-runner.ts",
 	SystemConfigWatch:                "/octogee/scripts/entrypoints/system-config-watch.ts",
-	RunnerMetricsExporter:            "/octogee/scripts/entrypoints/runner-metrics-exporter.ts",
 }
 
 type BootExitError struct {
@@ -114,7 +108,6 @@ type BootPaths struct {
 	ApplyClassPolicy        string
 	PublishGatewayToken     string
 	QuarantineUserCronJobs  string
-	StampClaudeFirstRun     string
 	ImageExtensionsDir      string
 	RuntimeDepsNpmDir       string
 	ScriptsEntrypointsDir   string
@@ -252,7 +245,6 @@ func NewDefaultBootPaths(env map[string]string) BootPaths {
 		ApplyClassPolicy:        "/octogee/gateway/apply-gateway-class-policy.mjs",
 		PublishGatewayToken:     "/octogee/scripts/publish-gateway-token.mjs",
 		QuarantineUserCronJobs:  "/octogee/gateway/quarantine-user-cron-jobs.mjs",
-		StampClaudeFirstRun:     "/octogee/gateway/stamp-claude-first-run.mjs",
 		ImageExtensionsDir:      "/octogee/extensions",
 		RuntimeDepsNpmDir:       "/opt/openclaw-runtime-deps/npm",
 		ScriptsEntrypointsDir:   DefaultScriptsEntrypointsDir,

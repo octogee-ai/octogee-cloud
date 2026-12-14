@@ -8,8 +8,6 @@ import (
 
 func TestResolveDispatch(t *testing.T) {
 	supported := []string{
-		"supervise-runner",
-		"runner-metrics-exporter",
 		"secret-resolver",
 		"clean-user-project-placeholders",
 		"claim-ephemeral-writer",
@@ -23,8 +21,6 @@ func TestResolveDispatch(t *testing.T) {
 		"gitea-broker-probe",
 		"openclaw-boot-sentinel",
 		"source-transfer-stage",
-		"hobby-recovery-home",
-		"hobby-recovery-verify",
 		"ensure-configured-agent-runtime-dirs",
 		"isolated-toolchain-command",
 		"octo-desk",

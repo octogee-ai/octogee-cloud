@@ -11,10 +11,12 @@ import (
 	"slices"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
 type SharedMove struct {
+	VM               compute.VmClient
 	ProveReplacement func(context.Context, MoveState, surge.SurgePod) error
 	Park             func(context.Context, MoveState, func(context.Context) error) error
 	Worker           TransferWorker
@@ -25,21 +27,23 @@ type SharedMove struct {
 type moveSession struct {
 	SharedMove
 	MoveState
-	phase string
+	phase   string
+	retired bool
 }
 
 const (
-	keysStep    = "keys-sync-state"
-	preStep     = "pre-sync-state"
-	drainStep   = "wait-for-active-work"
-	resumeStep  = "resume-busy-source"
-	stopStep    = "quiesce-source"
-	removeStep  = "remove-schedules"
-	flushStep   = "flush-source"
-	finalStep   = "final-sync-state"
-	restoreStep = "restore-schedules"
-	cleanupStep = "unmount-source"
-	revertStep  = "rollback:unmount-target"
+	keysStep        = "keys-sync-state"
+	preStep         = "pre-sync-state"
+	drainStep       = "wait-for-active-work"
+	resumeStep      = "resume-busy-source"
+	stopStep        = "quiesce-source"
+	removeStep      = "remove-schedules"
+	flushStep       = "flush-source"
+	finalStep       = "final-sync-state"
+	retirePriorStep = "retire-prior-native-scheduler"
+	restoreStep     = "restore-schedules"
+	cleanupStep     = "unmount-source"
+	revertStep      = "rollback:unmount-target"
 )
 
 func (m *moveSession) identity() string {
@@ -75,7 +79,7 @@ func (m *moveSession) read(ctx context.Context, tx *platformstate.Store) error {
 	if err != nil {
 		return err
 	}
-	if !reflect.DeepEqual(s.Request, m.Request) || s.Assignment.Revision != m.Assignment.Revision || s.Source.Revision != m.MoveState.Source.Revision || s.Target.Revision != m.MoveState.Target.Revision || !reflect.DeepEqual(s.Transfer, m.Transfer) {
+	if !reflect.DeepEqual(s.retirement, m.retirement) || !reflect.DeepEqual(s.Request, m.Request) || s.Assignment.Revision != m.Assignment.Revision || s.Source.Revision != m.MoveState.Source.Revision || s.Target.Revision != m.MoveState.Target.Revision || !reflect.DeepEqual(s.Transfer, m.Transfer) {
 		return errors.New("migration state changed")
 	}
 	if m.phase == drainStep || m.phase == stopStep || m.phase == resumeStep {
@@ -167,22 +171,26 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 			in.ClaimStartedAt = now
 			m.Request = in
 			fields["startedAt"] = now
+			// The fenced claim consumes any pending readiness backoff.
+			fields["nextAttemptAt"] = platformstate.Clear
 			if op.FirstStartedAt == nil {
 				fields["firstStartedAt"] = now
 			}
 			if m.QueuedRetry {
 				fields["schedulerHandoffReleasedAt"] = platformstate.Clear
 				fields["error"] = platformstate.Clear
-				fields["nextAttemptAt"] = platformstate.Clear
 			}
 			fields["status"] = "running"
-			fields["output"] = map[string]any{"sharedMoveVersion": "1", "identity": m.identity(), "targetEndpoint": m.SharedMove.Target}
+			fields["output"] = map[string]any{"sharedMoveVersion": "1", "identity": m.identity(), "targetEndpoint": m.SharedMove.Target, "sourcePodUid": m.SharedMove.Source.UID}
 			if in.ReturnInstance != "" {
 				fields["output"].(map[string]any)["returnInstance"] = in.ReturnInstance
 				fields["output"].(map[string]any)["sourceEndpoint"] = m.SharedMove.Source
 			}
 			if in.BuilderLease != "" {
 				fields["output"].(map[string]any)["targetPodUid"] = m.SharedMove.Target.UID
+				if m.retirement != nil {
+					fields["output"].(map[string]any)["priorSchedulerDigest"] = m.retirement.digest()
+				}
 			}
 			fields["schedulerHandoff"] = m.handoff()
 			fields["schedulerHandoffReleased"] = false
@@ -278,7 +286,20 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 				return err
 			}
 		}
-		if next == cleanupStep || next == "" && m.phase == revertStep && m.Transfer != nil {
+		if next == restoreStep && m.retirement != nil {
+			if m.phase != retirePriorStep || !m.retired || op.CutoverCommittedAt == nil || m.User.Gateway.GatewayID != in.To {
+				return errRetirement
+			}
+			if err := tx.Users.SetFence(ctx, in.UID, "pendingNativeSchedulerRetirement", platformstate.Clear, m.retirement.Receipt); err != nil {
+				return err
+			}
+			output := maps.Clone(op.Output)
+			delete(output, "priorSchedulerDigest")
+			output["retiredSchedulerMigrationId"] = m.retirement.Receipt["migrationId"]
+			fields["output"] = output
+		}
+		schedulesPending := m.phase == revertStep && m.sourceReplaced() && m.Transfer != nil && len(m.Transfer.Records) > 0
+		if next == cleanupStep || next == "" && m.phase == revertStep && m.Transfer != nil && !schedulesPending {
 			at := in.To
 			if m.phase == revertStep {
 				at = in.From
@@ -300,6 +321,9 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 				fields["rolledBack"] = true
 				fields["status"] = "failed"
 				fields["error"] = "shared migration failed before final sync; source retained"
+				if schedulesPending {
+					fields["error"] = "shared migration failed before final sync; source retained on a replaced pod; schedules await restore from the schedule transfer"
+				}
 			}
 		} else {
 			steps = append(steps, map[string]any{"name": next, "status": "running", "startedAt": now})
@@ -326,6 +350,20 @@ func (m *moveSession) do(ctx context.Context) error {
 	dst := surge.MoveEndpoint{Pod: m.SharedMove.Target, GatewayID: in.To, MigrationID: in.MigrationID, Slug: in.Slug}
 	if err := m.check(ctx); err != nil {
 		return err
+	}
+	if m.retirement != nil {
+		// Verify physical custody before admission and again before cutover. The
+		// retirement RPC needs the committed target's running OpenClaw process.
+		if m.phase == "" || m.phase == finalStep {
+			if err := m.retirement.verify(ctx, m.VM, dst.Pod); err != nil {
+				return err
+			}
+			if err := m.check(ctx); err != nil {
+				return err
+			}
+		} else if m.Operation.CutoverCommittedAt != nil && m.phase != retirePriorStep {
+			return errRetirement
+		}
 	}
 	if m.phase == resumeStep {
 		if err := client.Resume(ctx, src, false); err != nil {
@@ -435,6 +473,13 @@ func (m *moveSession) do(ctx context.Context) error {
 			if in.BuilderLease != "" && m.Operation.SchedulerHandoff["builderAcknowledgment"] == nil {
 				return nil
 			}
+			// The final transfer can outlive an image proof. Recheck the physical
+			// replacement and current claim just before committing ownership.
+			if m.retirement != nil && m.retirement.ImageID != "" {
+				if err = m.retirement.verify(ctx, m.VM, dst.Pod); err != nil {
+					return err
+				}
+			}
 			if err = m.check(ctx); err != nil {
 				return err
 			}
@@ -444,7 +489,19 @@ func (m *moveSession) do(ctx context.Context) error {
 			if err = client.Resume(ctx, dst, true); err != nil {
 				return err
 			}
+			if m.retirement != nil {
+				return m.advance(ctx, retirePriorStep, nil)
+			}
 		}
+		next = restoreStep
+	case retirePriorStep:
+		if m.retirement == nil || m.Operation.CutoverCommittedAt == nil || m.Transfer == nil || m.Transfer.RestoredTo != "" {
+			return errRetirement
+		}
+		if err = m.retirement.retire(ctx, m.VM, dst.Pod, m.check, client.CallSchedulerMigration); err != nil {
+			return err
+		}
+		m.retired = true
 		next = restoreStep
 	case restoreStep:
 		if m.Operation.CutoverCommittedAt == nil || m.Transfer == nil {
@@ -485,7 +542,7 @@ func (m *moveSession) do(ctx context.Context) error {
 			prior, _ := m.Operation.Steps[n-2].(map[string]any)
 			priorDrainFailed = prior["name"] == drainStep && prior["status"] == "failed"
 		}
-		if m.Assignment.State == "quiescing" || priorDrainFailed {
+		if (m.Assignment.State == "quiescing" || priorDrainFailed) && !m.sourceReplaced() {
 			if err = m.check(ctx); err != nil {
 				return err
 			}
@@ -535,7 +592,11 @@ func (sm SharedMove) Run(ctx context.Context, op platformstate.OperationRecord) 
 			}
 		}
 		if op.Status == "running" && op.Output["identity"] != m.identity() {
-			if err := m.rebindDestination(ctx); err != nil {
+			rebind := m.rebindDestination
+			if m.reversible() {
+				rebind = m.reverse
+			}
+			if err := rebind(ctx); err != nil {
 				return err
 			}
 		} else if err := m.do(ctx); err != nil {
@@ -565,6 +626,44 @@ func (m *moveSession) failedTransfer(ctx context.Context, mode string, cause err
 		return errors.Join(err, cause)
 	}
 	return errors.Join(cause, m.advance(ctx, revertStep, nil))
+}
+
+func (m *moveSession) sourceReplaced() bool {
+	uid, _ := m.Operation.Output["sourcePodUid"].(string)
+	return uid != "" && uid != m.SharedMove.Source.UID
+}
+
+func (m *moveSession) reversible() bool {
+	in, op := m.Request, m.Operation
+	uid, _ := op.Output["sourcePodUid"].(string)
+	return uid != "" && op.CutoverCommittedAt == nil && op.SchedulerHandoff["forwardRecovery"] == nil && in.BuilderLease == "" && in.ReturnLease == "" && in.ReturnInstance == "" &&
+		m.MoveState.Source.GatewayClass == "shared" && m.MoveState.Target.GatewayClass == "shared"
+}
+
+func (m *moveSession) reverse(ctx context.Context) error {
+	if err := m.CheckPair(ctx, m.MoveState); err != nil {
+		return err
+	}
+	return m.Worker.DB.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.reverse-replaced-pod"}, func(tx *platformstate.Store) error {
+		if err := m.read(ctx, tx); err != nil {
+			return err
+		}
+		op := m.Operation
+		now := m.Worker.Now().UnixMilli()
+		output := maps.Clone(op.Output)
+		output["identity"], output["targetEndpoint"] = m.identity(), m.SharedMove.Target
+		fields := map[string]any{"output": output, "lastProgressAt": now}
+		if op.WaitingOn != nil && *op.WaitingOn == "builder-idle" {
+			fields["waitingOn"], fields["nextAttemptAt"] = platformstate.Clear, platformstate.Clear
+		}
+		if m.phase != revertStep {
+			steps := slices.Clone(op.Steps)
+			last := steps[len(steps)-1].(map[string]any)
+			steps[len(steps)-1] = map[string]any{"name": m.phase, "status": "failed", "startedAt": last["startedAt"], "completedAt": now, "error": "gateway pod replaced"}
+			fields["steps"] = append(steps, map[string]any{"name": revertStep, "status": "running", "startedAt": now})
+		}
+		return tx.Journal.PatchOperation(ctx, op.ID, fields, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{"running"}, HasStartedAt: true, StartedAt: op.StartedAt})
+	})
 }
 
 func (m *moveSession) rebindDestination(ctx context.Context) error {

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -20,10 +19,6 @@ import (
 type mockKubeTransport struct {
 	mu    sync.Mutex
 	lease *leader.Lease
-}
-
-func (m *mockKubeTransport) OpenStream(_ context.Context, _ kube.HTTPRequest) (io.ReadCloser, error) {
-	return nil, context.Canceled
 }
 
 func (m *mockKubeTransport) Request(_ context.Context, req kube.HTTPRequest) (*kube.HTTPResponse, error) {

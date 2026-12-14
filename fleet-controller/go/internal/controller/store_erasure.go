@@ -454,9 +454,11 @@ func (e *storeErasure) erase(ctx context.Context, catalog migration.TrustedCatal
 		}
 		defer conn.Close(ctx)
 		scope := conn.Config().Database
-		custody := migration.ErasureCustody{UID: e.uid, Slug: e.slug, Owner: storeRole("builder", scope+":"+e.uid), AssertCurrent: check, AssertStopped: func(targets []migration.ErasureTarget) ([]string, error) { return e.stopped(ctx, scope, targets) }, Bind: func(targets []migration.ErasureTarget) ([]migration.ErasureTarget, error) {
-			return e.bind(ctx, targets)
-		}}
+		custody := migration.ErasureCustody{
+			BuilderStateCatalogPath: "/app/fleet-controller/builder-state-routines.json",
+			UID:                     e.uid, Slug: e.slug, Owner: storeRole("builder", scope+":"+e.uid), AssertCurrent: check, AssertStopped: func(targets []migration.ErasureTarget) ([]string, error) { return e.stopped(ctx, scope, targets) }, Bind: func(targets []migration.ErasureTarget) ([]migration.ErasureTarget, error) {
+				return e.bind(ctx, targets)
+			}}
 		return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
 			if erase {
 				return catalog.EraseBoundSchemas(ctx, tx, custody)

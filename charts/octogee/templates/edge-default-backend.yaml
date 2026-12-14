@@ -55,6 +55,9 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: [ALL]
+          {{- $resources := dict "requests" (dict "cpu" "10m" "memory" "32Mi") "limits" (dict "cpu" "100m" "memory" "64Mi") }}
+          env:
+            {{- include "octogee.goMemoryLimitEnv" $resources | nindent 12 }}
           ports:
             - name: http
               containerPort: 8080
@@ -69,12 +72,7 @@ spec:
               port: http
             periodSeconds: 30
           resources:
-            requests:
-              cpu: 10m
-              memory: 32Mi
-            limits:
-              cpu: 100m
-              memory: 64Mi
+            {{- toYaml $resources | nindent 12 }}
 ---
 apiVersion: v1
 kind: Service

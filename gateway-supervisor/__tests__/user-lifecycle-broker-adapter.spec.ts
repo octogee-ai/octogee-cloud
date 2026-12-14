@@ -34,12 +34,13 @@ import {
 import { applyAgentModelOverrides, userOauthRuntimeConfigPatch, platformModelAllowlistPatch } from "@octogee/core/byot-sync-runtime";
 import { canonicalUserModelDefinition } from "@octogee/shared/types/agent-models";
 import { DEFAULT_USER_AGENT_MODEL_REF } from "@octogee/shared/types/platform-config";
-import { _resetBrokerProfileLogStateForTests, createReconcileConvergenceHooks, finalizeConvergedMount, materializeDeferredBrokerProfiles } from "../lib/fleet-provisioner.js";
+import { NEEDS_FULL_ATTACH_FINGERPRINT, _resetBrokerProfileLogStateForTests, createReconcileConvergenceHooks, finalizeConvergedMount, materializeDeferredBrokerProfiles, settleImportedAccountVerification } from "../lib/fleet-provisioner.js";
 import { saveAppliedFingerprints } from "../lib/applied-fingerprint-store.js";
 import { openClawRuntimeUpdateGuard } from "../lib/openclaw-runtime-update-guard.js";
 import { clearUserClaim, stubUserClaim, withUserClaim } from "./helpers/user-claim.js";
 import { houseOnlyUserEntitlements, installUserEntitlementsForTest } from "./helpers/user-entitlements.js";
 import { mattermostAccountSecretRef } from "../lib/mattermost-account-secrets.js";
+import { reconcileSharedGatewayAgentEntry, reconcileSharedGatewayMattermostAccount } from "@octogee/core/system-config-invariants";
 import { readProjectRestoreReady } from "@octogee/core/project-asset-state";
 import { recordIsolatedNativeInitialState } from "../lib/isolated-native-initial-state.js";
 import { activationManifestTarPath, captureTargetWorkspaceIdentities, restoreTargetWorkspaceIdentities, captureSourceWorkspaceIdentities, writeActivationManifest, readActivationManifest as realReadActivationManifest } from "@octogee/core/migration-activation-manifest";
@@ -6161,6 +6162,83 @@ describe("buildBrokeredLifecycleAdapter add config patch", () => {
       .rejects.toThrow("target identity authority changed");
     expect(beforeRuntimePublish).toHaveBeenCalledOnce();
     expect(applyConfigPatch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a clean shared-to-shared move", {}, "noop"],
+    ["a clean return keeping the owner's channel policy", { "alice-coach": { chatmode: "onmessage", groups: { "*": {} } } }, "noop"],
+    ["a return with an extra id", { "alice-coach": { allowFrom: [ALICE_OWNER_MM_ID, "bbbbbbbbbbbbbbbbbbbbbbbbbb"] } }, "mount"],
+    ["a return with the owner replaced by another single id", { "alice-proj-orbit": { allowFrom: ["bbbbbbbbbbbbbbbbbbbbbbbbbb"], groupAllowFrom: ["bbbbbbbbbbbbbbbbbbbbbbbbbb"] } }, "mount"],
+    ["a return missing a project account", { "alice-proj-orbit": null }, "mount"],
+  ] as const)("verifies the Mattermost allowlists after %s against the broker owner at the first reconcile", async (_case, changes, expected) => {
+    const owner = { allowFrom: [ALICE_OWNER_MM_ID], groupAllowFrom: [ALICE_OWNER_MM_ID], dmPolicy: "disabled" };
+    const accounts: Record<string, unknown> = { "alice-coach": owner, "alice-proj-orbit": owner, "bob-coach": { allowFrom: ["*"] } };
+    for (const [id, change] of Object.entries(changes)) {
+      if (change === null) delete accounts[id];
+      else accounts[id] = { ...owner, ...change };
+    }
+    const snapshot = aliceSnapshot({
+      projectAgents: [{ projectId: "orbit", enabled: true, mmUserId: "bot-orbit", token: "orbit-pat", status: "ready" }],
+    });
+    const configGet = vi.fn(async () => configSnapshot({ channels: { mattermost: { accounts } } }));
+    const configPatch = vi.fn();
+    const rpc = mkGatewayRpc({ configGet, configPatch, configPatchAndWaitForChange: configPatch });
+    const adapter = buildBrokeredLifecycleAdapter({
+      client: mkClient({ userSnapshot: vi.fn(async () => snapshot) }), rpc, log: vi.fn(), isIsolatedGateway: () => false,
+    });
+    const recordApplied = vi.fn();
+
+    const outcome = await settleImportedAccountVerification(adapter, {
+      uid: "uid-alice", slug: "alice", applied: "0123456789abcdef!accounts-verify-pending", desired: "0123456789abcdef", log: vi.fn(),
+    }, { recordApplied });
+
+    expect(outcome).toBe(expected === "noop" ? "noop" : null);
+    expect(recordApplied).toHaveBeenCalledExactlyOnceWith("alice", expected === "noop" ? "0123456789abcdef" : NEEDS_FULL_ATTACH_FINGERPRINT);
+    expect(patchMocks.applyConfigPatch).not.toHaveBeenCalled();
+    expect(configPatch).not.toHaveBeenCalled();
+  });
+
+  it.each([["house", true, false], ["catalog", false, false], ["owner channel policy", false, true]] as const)("passes a Shared mount's own agent entries and Mattermost accounts through the shared activation reconcile (%s)", async (_case, houseOnly, ownerPolicy) => {
+    if (houseOnly) installUserEntitlementsForTest(houseOnlyUserEntitlements);
+    vi.stubEnv("GATEWAY_CLASS", "shared");
+    const coachChannel = "abcdefghijklmnopqrstuvwxyz";
+    const snapshot = aliceSnapshot({
+      coachIdentity: { name: "Ada", emoji: "🦉" },
+      channels: [{ scope: "workspace", kind: "coach-dm", channelId: coachChannel }],
+      projectAgents: [{ projectId: "orbit", enabled: true, mmUserId: "bot-orbit", token: "orbit-pat", status: "ready", identity: { name: "Orbit", emoji: "🛰️" } }],
+    });
+    const adapter = buildBrokeredLifecycleAdapter({ client: mkClient({ userSnapshot: vi.fn(async () => snapshot) }), rpc: mkGatewayRpc(), log: vi.fn(), isIsolatedGateway: () => false });
+
+    await adapter.applyAddUserConfigPatch(snapshot, { _coachPersonalToken: "pat-1" });
+
+    const args = vi.mocked(applyConfigPatch).mock.calls.at(-1)![0] as { buildPatch: (current: unknown) => object };
+    const ownerAccount = { chatmode: "onmessage", requireMention: true, groups: { [coachChannel]: { requireMention: true } } };
+    const current = {
+      agents: { entries: { "octogee-alice-coach": { thinkingDefault: "high", bootstrapMaxChars: 4000, persona: "calm" } } },
+      channels: { mattermost: { accounts: ownerPolicy ? { "alice-coach": ownerAccount } : {} } },
+      bindings: [],
+    };
+    const mounted = mergePatch(current, args.buildPatch(current)) as {
+      agents: { entries: Record<string, Record<string, unknown>> };
+      channels: { mattermost: { accounts: Record<string, Record<string, unknown>> } };
+    };
+    const entries = Object.entries(mounted.agents.entries).filter(([id]) => id.startsWith("octogee-alice-"));
+    const accounts = Object.entries(mounted.channels.mattermost.accounts);
+    expect(entries.map(([id]) => id).sort()).toEqual(["octogee-alice-coach", "octogee-alice-proj-orbit-coach"]);
+    expect(accounts.map(([id]) => id).sort()).toEqual(["alice-coach", "alice-proj-orbit"]);
+    const policyOwnedTools = ["profile", "alsoAllow", "allow", "deny", "toolsBySender"];
+    for (const [id, entry] of entries) {
+      const { memory: _memory, tools, ...fields } = entry;
+      const { tools: reconciledTools, id: _id, ...reconciled } = reconcileSharedGatewayAgentEntry(id, { ...entry, id });
+      expect(reconciled).toEqual(fields);
+      expect(Object.fromEntries(Object.entries(reconciledTools as object).filter(([key]) => !policyOwnedTools.includes(key))))
+        .toEqual(Object.fromEntries(Object.entries(tools as object).filter(([key]) => !policyOwnedTools.includes(key))));
+    }
+    for (const [, account] of accounts) {
+      expect(reconcileSharedGatewayMattermostAccount(account)).toEqual({ account, repairable: true });
+    }
+    if (ownerPolicy) expect(mounted.channels.mattermost.accounts["alice-coach"]).toMatchObject(ownerAccount);
+    else expect(mounted.channels.mattermost.accounts["alice-coach"].groups).toEqual({ "*": {}, [coachChannel]: { requireMention: false } });
   });
 
   it("preserves unrelated agents while explicitly confirming the full agent list replacement", async () => {

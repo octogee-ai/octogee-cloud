@@ -73,7 +73,61 @@ func repeatedFailures(op platformstate.OperationRecord) operationStall {
 			s.reason, s.stalled = "repeated-failure", number(bound["completedAt"])
 		}
 	}
+	if len(h) == retryHistoryLimit && s.streak == len(h) {
+		last, _ := h[len(h)-1].(map[string]any)
+		first, third := number(last["stuckSince"]), number(last["stalledSince"])
+		if first > 0 && first >= since && first <= s.stuck && third >= first && third <= s.stalled {
+			s.stuck, s.stalled = first, third
+		}
+	}
 	return s
+}
+
+func failureMessage(kind string, cause error) string {
+	digest := sha256.Sum256([]byte(cause.Error()))
+	return fmt.Sprintf("%s failed (%x)", kind, digest[:8])
+}
+
+// Re-evaluate only the automatic backoff produced before the readiness cap.
+// This changes a selected copy, never a persisted deadline. A new poll still
+// has to pass every migration, ownership, roster and endpoint check.
+func legacyReadinessDue(op platformstate.OperationRecord, now int64) bool {
+	if op.NextAttemptAt == nil || op.Attempts == nil || *op.Attempts < 2 || len(op.AttemptHistory) != min(*op.Attempts, retryHistoryLimit) ||
+		op.Kind != "migrate-user" || op.Status != "pending" || op.StartedAt != nil || op.FirstStartedAt != nil || len(op.Steps) != 0 || op.Output != nil ||
+		op.Input["durableRebuild"] != nil || op.StallPark != nil || op.WaitingOn != nil || op.LastProgressAt != nil || op.LastResumedAt != nil ||
+		op.SchedulerHandoff != nil || op.SchedulerHandoffReleased != nil || op.CutoverCommittedAt != nil || op.UserMigrationV2 != nil ||
+		op.SourceTransferExecution != nil || op.RestoreAttempt != nil || op.SourceRuntimeRecovery != nil || op.CancelledByDeletionID != nil ||
+		op.RetryRequestedAt != nil || op.RetryRequestedBy != nil || op.CancellationRequestedAt != nil || op.SupersededBy != nil || op.CompletedAt != nil {
+		return false
+	}
+	streak := repeatedFailures(op)
+	if streak.streak < 2 || streak.cause != failureMessage(op.Kind, errMovePodNotReady) && streak.cause != failureMessage(op.Kind, errMoveRosterMounting) {
+		return false
+	}
+	var last int64
+	for i, raw := range op.AttemptHistory {
+		a, _ := raw.(map[string]any)
+		steps, ok := a["steps"].([]any)
+		start, end := number(a["startedAt"]), number(a["completedAt"])
+		if len(a) != 6 || !ok || len(steps) != 0 || a["classification"] != "transient" || number(a["attempt"]) != int64(*op.Attempts-len(op.AttemptHistory)+i+1) || start < op.CreatedAt || start < last || end < start || end > now {
+			return false
+		}
+		last = end
+	}
+	delay := int64(120000)
+	if streak.streak >= 3 {
+		delay = 480000
+	}
+	return now-last >= 30000 && *op.NextAttemptAt-last == delay
+}
+
+func quickReadinessPoll(op platformstate.OperationRecord, cause error) bool {
+	if op.Kind == "prewarm-gateway" {
+		return op.Output["prewarmState"] == "booting"
+	}
+	return op.Kind == "migrate-user" && op.Status == "pending" && len(op.Steps) == 0 && op.StartedAt == nil && op.FirstStartedAt == nil &&
+		op.SchedulerHandoff == nil && op.CutoverCommittedAt == nil && op.Input["durableRebuild"] != true &&
+		(errors.Is(cause, errMovePodNotReady) || errors.Is(cause, errMoveRosterMounting))
 }
 
 func (d *deploymentReconciler) recordFailure(ctx context.Context, op platformstate.OperationRecord, start int64, cause error) error {
@@ -84,8 +138,7 @@ func (d *deploymentReconciler) recordFailure(ctx context.Context, op platformsta
 	attempts, h := retryHistory(op)
 	attempts++
 	// Never persist provider response bodies or customer details in diagnostics.
-	digest := sha256.Sum256([]byte(cause.Error()))
-	message := fmt.Sprintf("%s failed (%x)", op.Kind, digest[:8])
+	message := failureMessage(op.Kind, cause)
 	terminal := errors.Is(cause, errGatewayConflict) && op.Status == "pending"
 	classification := "transient"
 	if terminal {
@@ -93,7 +146,16 @@ func (d *deploymentReconciler) recordFailure(ctx context.Context, op platformsta
 		message = errGatewayConflict.Error()
 	}
 	a := map[string]any{"attempt": attempts, "startedAt": start, "completedAt": now, "error": message, "classification": classification, "steps": []any{}}
+	fast := quickReadinessPoll(op, cause)
 	history := append(slices.Clone(h), a)
+	// At 30s per poll, a sliding window of 20 loses the first three
+	// failures before the 30-minute park deadline. Preserve their timestamps
+	// on the newest attempt only while the entire window is one streak.
+	if fast && len(history) > retryHistoryLimit {
+		if prior := repeatedFailures(op); prior.streak == len(h) && prior.cause == message {
+			a["stuckSince"], a["stalledSince"] = prior.stuck, prior.stalled
+		}
+	}
 	history = history[max(0, len(history)-retryHistoryLimit):]
 	patch := map[string]any{}
 	if op.Kind == "migrate-user" && op.Status == "running" {
@@ -112,9 +174,7 @@ func (d *deploymentReconciler) recordFailure(ctx context.Context, op platformsta
 		patch["status"], patch["error"], patch["completedAt"], patch["nextAttemptAt"] = "failed", message, now, platformstate.Clear
 	} else {
 		delay := []int64{30000, 120000, 480000}[min(2, max(0, streak-1))]
-		// Resuming guests may legitimately need several minutes before
-		// /vm-runtime reports a healthy boot. Keep sampling without a hot loop.
-		if op.Kind == "prewarm-gateway" && op.Output["prewarmState"] == "booting" {
+		if fast {
 			delay = 30000
 		}
 		patch["nextAttemptAt"] = now + delay

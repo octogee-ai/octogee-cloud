@@ -68,6 +68,11 @@ type FleetBrokerStore interface {
 	ReadSizingProfile(ctx context.Context, sizingKey string) (map[string]any, error)
 }
 
+type WorkspaceAccessBroker interface {
+	http.Handler
+	WorkspaceSlug(ctx context.Context, gatewayID string) (string, bool, error)
+}
+
 type RuntimePolicy = usersnapshot.RuntimePolicy
 
 type FleetDeps struct {
@@ -78,6 +83,8 @@ type FleetDeps struct {
 	OnProjectReady       func(context.Context, string, string, string) error
 	watches              *assignmentWatches
 	vmWatches            *assignmentWatches
+	workspaceWatches     *assignmentWatches
+	WorkspaceAccess      WorkspaceAccessBroker
 	ReadRuntimePolicies  func(context.Context, []string) (map[string]RuntimePolicy, error)
 	ProvisioningService  *ProvisioningService
 	Store                FleetBrokerStore

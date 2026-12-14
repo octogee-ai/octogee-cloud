@@ -20,6 +20,9 @@ import (
 const (
 	maxEnvelope   = 256 << 10
 	maxAttachment = 100 << 20
+
+	attachmentChunk = 256 << 10
+	attachmentCarry = 8192
 )
 
 type activityDetail struct {
@@ -42,37 +45,39 @@ func (d *activityDetail) read(part io.Reader) error {
 	}
 	d.File = f
 	hash := sha256.New()
-	buf := make([]byte, 256<<10)
-	tail := ""
+	buf := make([]byte, attachmentCarry+utf8.UTFMax+attachmentChunk)
+	held := 0
 	for {
-		n, err := part.Read(buf)
+		n, err := part.Read(buf[held : held+attachmentChunk])
 		if n > 0 {
 			d.length += int64(n)
 			if d.length > maxAttachment {
 				return activityProblem{413, "attachment_too_large"}
 			}
-			hash.Write(buf[:n])
-			if _, writeErr := f.Write(buf[:n]); writeErr != nil {
+			chunk := buf[held : held+n]
+			hash.Write(chunk)
+			if _, writeErr := f.Write(chunk); writeErr != nil {
 				return writeErr
 			}
-			tail += string(buf[:n])
+			tail := buf[:held+n]
 			end := len(tail)
-			for end > len(tail)-4 && end > 0 && !utf8.ValidString(tail[:end]) {
+			for end > len(tail)-4 && end > 0 && !utf8.Valid(tail[:end]) {
 				end--
 			}
-			if !utf8.ValidString(tail[:end]) {
+			if !utf8.Valid(tail[:end]) {
 				return invalid("invalid_attachment_encoding")
 			}
-			window := tail[:end]
-			if strings.Contains(window, "PRIVATE KEY-----") || redactActivity(window) != window {
-				d.sensitive = true
+			if !d.sensitive {
+				window := string(tail[:end])
+				d.sensitive = strings.Contains(window, "PRIVATE KEY-----") || redactActivity(window) != window
 			}
-			if end > 8192 {
-				offset := end - 8192
+			held = len(tail)
+			if end > attachmentCarry {
+				offset := end - attachmentCarry
 				for !utf8.RuneStart(tail[offset]) {
 					offset++
 				}
-				tail = tail[offset:]
+				held = copy(buf, tail[offset:])
 			}
 		}
 		if err == io.EOF {
@@ -82,7 +87,7 @@ func (d *activityDetail) read(part io.Reader) error {
 			return err
 		}
 	}
-	if !utf8.ValidString(tail) {
+	if !utf8.Valid(buf[:held]) {
 		return invalid("invalid_attachment_encoding")
 	}
 	d.digest = fmt.Sprintf("%x", hash.Sum(nil))

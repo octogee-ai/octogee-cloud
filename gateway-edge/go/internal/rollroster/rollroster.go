@@ -1,6 +1,7 @@
 package rollroster
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -412,7 +413,8 @@ type BrokerOptions struct {
 	BrokerURL      string
 	GatewayID      string
 	RevisionID     string
-	PollInterval   time.Duration
+	IdleTimeout    time.Duration
+	ReconnectDelay time.Duration
 	RequestTimeout time.Duration
 	Client         *http.Client
 	TokenPath      string
@@ -514,16 +516,94 @@ func ReadBrokerRollRoster(ctx context.Context, opts BrokerOptions) ([]RosterEntr
 	return entries, nil
 }
 
+const (
+	defaultWatchIdleTimeout    = 45 * time.Second
+	defaultWatchReconnectDelay = time.Second
+	watchStreamTimeout         = 24 * time.Hour
+	watchFrameLimit            = 4096
+)
+
+var errWatchSilent = errors.New("fleet broker assignment watch went silent")
+
+func watchBrokerRollRoster(ctx context.Context, opts BrokerOptions, onDocs func([]RosterEntry)) error {
+	brokerURL, err := TrustedRosterBrokerURL(opts.BrokerURL)
+	if err != nil {
+		return err
+	}
+	hdr, err := auth.GatewayCredentialHeaders("", opts.Getenv)
+	if err != nil {
+		return err
+	}
+	hdr.Set("Content-Type", "application/json")
+	bodyBytes, _ := json.Marshal(map[string]string{
+		"gatewayId":  opts.GatewayID,
+		"revisionId": opts.RevisionID,
+	})
+	idleTimeout := opts.IdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = defaultWatchIdleTimeout
+	}
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	idle := time.AfterFunc(idleTimeout, cancel)
+	defer idle.Stop()
+	streamErr := func(err error) error {
+		if ctx.Err() == nil && streamCtx.Err() != nil {
+			return errWatchSilent
+		}
+		return err
+	}
+
+	resp, err := auth.InternalFetch(streamCtx, http.MethodPost, brokerURL+"/internal/fleet/assignment-watch", hdr, bodyBytes, auth.InternalFetchOptions{
+		Client:    opts.Client,
+		TokenPath: opts.TokenPath,
+		Timeout:   watchStreamTimeout,
+		Getenv:    opts.Getenv,
+	})
+	if err != nil {
+		return streamErr(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("fleet broker assignment watch returned %d", resp.StatusCode)
+	}
+	read := func() error {
+		docs, err := ReadBrokerRollRoster(ctx, opts)
+		if err != nil {
+			return err
+		}
+		onDocs(docs)
+		return nil
+	}
+	if err := read(); err != nil {
+		return err
+	}
+	lines := bufio.NewScanner(resp.Body)
+	lines.Buffer(make([]byte, 0, 512), watchFrameLimit)
+	for lines.Scan() {
+		if lines.Text() == "data: changed" {
+			if err := read(); err != nil {
+				return err
+			}
+		}
+		idle.Reset(idleTimeout)
+	}
+	if err := lines.Err(); err != nil {
+		return streamErr(err)
+	}
+	return nil
+}
+
 func CreateBrokerSubscription(opts BrokerOptions) SubscribeFunc {
-	interval := opts.PollInterval
-	if interval <= 0 {
-		interval = time.Second
+	reconnectDelay := opts.ReconnectDelay
+	if reconnectDelay <= 0 {
+		reconnectDelay = defaultWatchReconnectDelay
 	}
 	return func(onDocs func([]RosterEntry), onError func(error)) func() {
 		ctx, cancel := context.WithCancel(context.Background())
 		go func() {
 			for {
-				docs, err := ReadBrokerRollRoster(ctx, opts)
+				err := watchBrokerRollRoster(ctx, opts, onDocs)
 				if ctx.Err() != nil {
 					return
 				}
@@ -531,11 +611,10 @@ func CreateBrokerSubscription(opts BrokerOptions) SubscribeFunc {
 					onError(err)
 					return
 				}
-				onDocs(docs)
 				select {
 				case <-ctx.Done():
 					return
-				case <-time.After(interval):
+				case <-time.After(reconnectDelay):
 				}
 			}
 		}()

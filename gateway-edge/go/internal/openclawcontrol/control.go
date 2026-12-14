@@ -1610,6 +1610,7 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 		bufferedConnect map[string]any
 		connectSent     bool
 		installed       map[string]bool
+		nativeAdmin     bool
 		currentConfig   *ConfigSnapshot
 		pending         = make(map[string]*pendingControlRPC)
 		timedOut        = make(map[string]*MutationLease)
@@ -1788,6 +1789,12 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 				installed = methods
 				mu.Unlock()
 			}
+			if req != nil && req.method == "connect" {
+				admin := NativeAdminFromConnectResponse(frame)
+				mu.Lock()
+				nativeAdmin = admin
+				mu.Unlock()
+			}
 			if req != nil {
 				if snap := ConfigSnapshotFromGetResponse(frame, req.method); snap != nil {
 					mu.Lock()
@@ -1863,6 +1870,7 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 			_, isPending := pending[id]
 			n := nonce
 			inst := installed
+			admin := nativeAdmin
 			curCfg := currentConfig
 			cSent := connectSent
 			hasBuf := bufferedConnect != nil
@@ -1913,20 +1921,12 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 					_, err := os.Stat(filepath.Join(openclawDir, "system_config.freeze.json"))
 					frozen = err == nil
 				}
-				invCtx := InvariantContext{
-					GatewayClass:    s.opts.GatewayClass,
-					GatewayID:       sess.GatewayID,
-					APIOrigin:       s.opts.APIOrigin,
-					ControlIdentity: s.opts.Getenv("OPENCLAW_CONTROL_IDENTITY"),
-					OwnerUID:        sess.UID,
-					WorkspaceSlug:   sess.WorkspaceSlug,
-				}
 				dec = EvaluateOpenClawControlRPC(frame, RpcPolicyContext{
 					InstalledMethods: inst,
-					InvariantContext: invCtx,
+					InvariantEnv:     s.opts.Getenv,
 					CurrentConfig:    curCfg,
 					ConfigFrozen:     frozen,
-				}, true)
+				}, !perUser || admin)
 			}
 			if !dec.Allowed {
 				_ = browser.WriteText(PolicyErrorJSON(id, dec.Reason))

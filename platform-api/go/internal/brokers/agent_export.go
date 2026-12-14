@@ -10,9 +10,12 @@ import (
 	"maps"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
 
@@ -144,6 +147,8 @@ func storeExport(ctx context.Context, tx *platformstate.Store, o *AgentImportOwn
 	}
 	return tx.Jobs.PutAgentImportPointer(ctx, o.UID, "export-latest", platformstate.AgentImportPointer{ImportID: key})
 }
+
+const exportTransferLimit = 5 * time.Minute
 
 func exportError(w http.ResponseWriter, err error) {
 	if errors.Is(err, errExportUnavailable) {
@@ -280,27 +285,46 @@ func mountExports(mux *http.ServeMux, d AgentImportDeps) {
 			exportError(w, errExportUnavailable)
 			return
 		}
+		blobs, ok := d.Blobs.(fleetbroker.BlobStreamStore)
+		if !ok {
+			server.WriteError(w, 503, "export_store_unavailable")
+			return
+		}
 		path := "agent-imports/" + o.UID + "/" + id + "/export.json"
+		deadline := time.Now().Add(exportTransferLimit)
+		ctl := http.NewResponseController(w)
+		if ctl.SetReadDeadline(deadline) != nil || ctl.SetWriteDeadline(deadline) != nil {
+			server.WriteError(w, 503, "export_store_unavailable")
+			return
+		}
+		ctx, cancel := context.WithDeadline(r.Context(), deadline)
+		defer cancel()
 		if r.Method == "PUT" {
-			if rec.Status != "previewed" || !strings.HasPrefix(r.Header.Get("Content-Type"), "application/octet-stream") {
+			size := r.ContentLength
+			if rec.Status != "previewed" || !strings.HasPrefix(r.Header.Get("Content-Type"), "application/octet-stream") || size <= 0 || size > server.HugeExportBodyBytes {
 				exportError(w, errExportUnavailable)
 				return
 			}
-			raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 180<<20))
-			if err != nil || len(raw) == 0 || d.Blobs.Save(r.Context(), path, raw, "application/json", "0") != nil {
+			if blobs.SaveStream(ctx, path, http.MaxBytesReader(w, r.Body, size), size, "application/json", "0") != nil {
 				exportError(w, errExportUnavailable)
 				return
 			}
 			w.WriteHeader(204)
 			return
 		}
-		obj, err := d.Blobs.Download(r.Context(), path)
-		if err != nil || obj == nil {
+		body, size, err := blobs.OpenStream(ctx, path)
+		if err != nil {
 			server.WriteError(w, 404, "not_found")
 			return
 		}
+		defer body.Close()
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(obj.Bytes)
+		if size >= 0 {
+			w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+		}
+		if _, err := io.Copy(w, body); err != nil {
+			panic(http.ErrAbortHandler)
+		}
 	}
 	mount("GET /exports/snapshots/{id}", snapshot)
 	mount("PUT /exports/snapshots/{id}", snapshot)
