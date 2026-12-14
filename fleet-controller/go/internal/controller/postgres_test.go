@@ -320,6 +320,7 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	check(db.Journal.PatchOperation(ctx, moveID, map[string]any{"status": "succeeded", "completedAt": 105}, &platformstate.OperationFence{Revision: moveOp.Revision}))
 	t.Run("lease transitions", func(t *testing.T) { verifyPostgresLeases(t, &d, uid) })
 	t.Run("shared-moves", func(t *testing.T) { testSharedMoves(t, db) })
+	t.Run("deletion-during-move", func(t *testing.T) { testDeletionDuringMove(t, db) })
 	check(db.Config.PatchOrchestrator(ctx, map[string]any{"sharedGatewayAutoscaling": map[string]any{"enabled": true, "buildersPerGateway": 8}}, ""))
 	t.Run("shared-scaler", func(t *testing.T) { testSharedScaler(t, db) })
 	t.Run("shared-admin", func(t *testing.T) { testSharedAdmin(t, db) })

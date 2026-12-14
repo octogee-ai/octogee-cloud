@@ -86,7 +86,7 @@ func (s *Store) ScheduleCustomerDeletion(ctx context.Context, q DeletionRequest)
 			return err
 		}
 		for _, op := range ops {
-			if op.Kind == "suspend-user" || op.Kind == "erase-user" || op.Kind == "deprovision-user" || op.MigrationCancellationDeferred() {
+			if op.Kind == "suspend-user" || op.Kind == "erase-user" || op.Kind == "deprovision-user" || op.MigrationBlocksDeletion() {
 				return ErrDeletionConflict
 			}
 		}

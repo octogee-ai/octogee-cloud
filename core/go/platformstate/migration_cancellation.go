@@ -53,6 +53,10 @@ func schedulerClaim(operationID string, id any) bool {
 	return true
 }
 
+func (op OperationRecord) MigrationBlocksDeletion() bool {
+	return op.Kind == "migrate-user" && op.Status == "running" || op.MigrationCancellationDeferred()
+}
+
 func (op OperationRecord) MigrationCancellationDeferred() bool {
 	if op.Kind != "migrate-user" {
 		return false
