@@ -414,6 +414,7 @@ func SnapshotConfigFingerprint(snap *BrokerUserSnapshot) string {
 			"mmUserId":     p.MMUserID,
 			"token":        p.Token,
 			"activationId": p.ActivationID,
+			"active":       p.Active(),
 		}
 		if p.Identity != nil {
 			m["identity"] = map[string]any{
@@ -424,7 +425,6 @@ func SnapshotConfigFingerprint(snap *BrokerUserSnapshot) string {
 		}
 		if p.GithubBacked {
 			m["githubBacked"] = true
-			m["active"] = p.Active()
 		}
 		if p.DeliveryPending {
 			m["deliveryPending"] = true

@@ -162,25 +162,27 @@ func TestAProjectAgentInErrorIsLeftOutOfEveryMountSelection(t *testing.T) {
 	}
 }
 
-func TestAGithubProjectAgentEnteringOrLeavingErrorMakesAMountedUserStale(t *testing.T) {
+func TestAProjectAgentEnteringOrLeavingErrorMakesAMountedUserStale(t *testing.T) {
 	token, member := "fixture", "bbbbbbbbbbbbbbbbbbbbbbbbbb"
-	snapshot := func(status string) *BrokerUserSnapshot {
-		return &BrokerUserSnapshot{UID: "u1", Slug: "alice", CoachToken: "tok", ProjectAgents: []BrokerProjectAgent{
-			{ProjectID: "app1", Enabled: true, Token: &token, MMUserID: &member, GithubBacked: true, Status: &status},
-		}}
-	}
-	ready := SnapshotConfigFingerprint(snapshot("ready"))
-	if SnapshotConfigFingerprint(snapshot("provisioning")) != ready {
-		t.Fatal("a status change that keeps the agent active must not re-patch the user")
-	}
-	failed := SnapshotConfigFingerprint(snapshot("error"))
-	for _, step := range []struct{ applied, desired string }{{ready, failed}, {failed, ready}} {
-		applied := map[string]string{"alice": step.applied}
-		pending := map[string]string{}
-		desired := map[string]string{"alice": step.desired}
-		SelectStableContentStale([]string{"alice"}, desired, applied, pending)
-		if stale := SelectStableContentStale([]string{"alice"}, desired, applied, pending); !slices.Equal(stale, []string{"alice"}) {
-			t.Fatalf("a mounted user must be re-patched when its agent enters or leaves error: %v", stale)
+	for _, githubBacked := range []bool{true, false} {
+		snapshot := func(status string) *BrokerUserSnapshot {
+			return &BrokerUserSnapshot{UID: "u1", Slug: "alice", CoachToken: "tok", ProjectAgents: []BrokerProjectAgent{
+				{ProjectID: "app1", Enabled: true, Token: &token, MMUserID: &member, GithubBacked: githubBacked, Status: &status},
+			}}
+		}
+		ready := SnapshotConfigFingerprint(snapshot("ready"))
+		if SnapshotConfigFingerprint(snapshot("provisioning")) != ready {
+			t.Fatalf("githubBacked=%v: a status change that keeps the agent active must not re-patch the user", githubBacked)
+		}
+		failed := SnapshotConfigFingerprint(snapshot("error"))
+		for _, step := range []struct{ applied, desired string }{{ready, failed}, {failed, ready}} {
+			applied := map[string]string{"alice": step.applied}
+			pending := map[string]string{}
+			desired := map[string]string{"alice": step.desired}
+			SelectStableContentStale([]string{"alice"}, desired, applied, pending)
+			if stale := SelectStableContentStale([]string{"alice"}, desired, applied, pending); !slices.Equal(stale, []string{"alice"}) {
+				t.Fatalf("githubBacked=%v: a mounted user must be re-patched when its agent enters or leaves error: %v", githubBacked, stale)
+			}
 		}
 	}
 }
