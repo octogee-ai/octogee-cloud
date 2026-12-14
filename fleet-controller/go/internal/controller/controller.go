@@ -597,6 +597,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		signInGit, _ := deployments.cleanupGit()
 		rt.server = adminapi.NewServer(adminapi.ServerDeps{
 			CreateUserAccount:              operatorAccounts{store: store, cells: cells, now: nowFn}.create,
+			SelectAdmissionCell:            cells.selectCell,
 			SignIn:                         adminapi.SignInHosts{Chat: signInChat, Git: signInGit},
 			ProvisioningClient:             provisioningClient,
 			GatewayGitKeys:                 releaseKeys,

@@ -49,6 +49,7 @@ type ServerDeps struct {
 	ProvisioningClient             UserProvisioningClient
 	LogsSource                     LogEntriesSource
 	CreateUserAccount              func(ctx context.Context, uid, name, email string) error
+	SelectAdmissionCell            func(context.Context, *platformstate.Store) (*string, error)
 	Log                            func(string)
 	Now                            func() time.Time
 
@@ -124,7 +125,7 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("GET /state-changes", handleStateChanges(deps.StateFeed))
 	adminMux.HandleFunc("GET /users/{uid}/deletions/{deletionId}", handleGetUserDeletion(deps.Store))
 	adminMux.HandleFunc("GET /users/{uid}/account", handleGetUserAccount(deps.Store, deps.AccountMeta))
-	adminMux.HandleFunc("PUT /users/{uid}/account", handlePutUserAccount(deps.Store, deps.AccountMeta, deps.Now))
+	adminMux.HandleFunc("PUT /users/{uid}/account", handlePutUserAccount(&deps))
 	adminMux.HandleFunc("GET /users/{uid}/desired-placement", handleGetDesiredPlacement(deps.Store, deps.Now))
 	adminMux.HandleFunc("PUT /users/{uid}/desired-placement", handlePutDesiredPlacement(deps.Store, deps.Now))
 	adminMux.HandleFunc("POST /users/{uid}/revert-to-shared", handleRevertToShared(deps.Store, deps.Now))
