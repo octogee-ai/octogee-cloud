@@ -36,7 +36,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 	raw, err := x509.MarshalPKCS8PrivateKey(key)
 	check(err)
 	priv := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: raw}))
-	for i, which := range []string{"wrong-job", "preflight", "interrupted", "reclaim", "preempted", "restore", "ok", "builder", "stale-builder"} {
+	for i, which := range []string{"wrong-job", "preflight", "interrupted", "reclaim", "preempted", "restore", "ok", "builder", "stale-builder", "flush-builder", "failed-flush"} {
 		slug := "move-" + which
 		uid := "user-" + slug
 		from, to := "shared-a", "shared-b"
@@ -161,7 +161,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 				}
 				rsp["resumed"] = true
 			case "flush":
-				rsp["ok"] = true
+				rsp["ok"] = which != "failed-flush" && (which != "flush-builder" || sends[action] >= 2)
 			case "quiesce":
 				rsp["drained"] = true
 			case "schedules":
@@ -246,6 +246,22 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 		first := load()
 		err = sm.Run(ctx, first)
 		op := load()
+		if which == "flush-builder" || which == "failed-flush" {
+			for attempt := 1; attempt <= 2; attempt++ {
+				if err == nil || op.Status != "running" || op.StartedAt == nil || op.CutoverCommittedAt != nil || sends["remove"] != 1 || sends["flush"] != attempt || sends["prepare-rsync-import-pre"] != 1 || sends["prepare-rsync-import-final"] != 0 || sends["unmount-"+to] != 0 || sends["resume"] != 0 || sends["restore"] != 0 {
+					t.Fatalf("source flush retry released target: %v %v", sends, err)
+				}
+				claim := *op.StartedAt
+				err = sm.Run(ctx, op)
+				op = load()
+				if *op.StartedAt != claim {
+					t.Fatal("flush retry acquired another claim")
+				}
+			}
+			if sends["flush"] != 3 || sends["remove"] != 1 || sends["prepare-rsync-import-pre"] != 1 {
+				t.Fatalf("replayed transfer or schedules: %v", sends)
+			}
+		}
 		if which == "stale-builder" {
 			if err == nil || op.CutoverCommittedAt != nil || sends["resume"] != 0 || sends["finish-rsync-import-final"] != 1 {
 				t.Fatal("stale target not rejected", err, sends)
@@ -302,7 +318,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 		if which == "reclaim" || which == "preempted" {
 			attempts = 2
 		}
-		rollback := which == "wrong-job" || which == "preflight"
+		rollback := which == "wrong-job" || which == "preflight" || which == "failed-flush"
 		if rollback {
 			if op.Status != "failed" || op.RolledBack == nil || !*op.RolledBack || op.CutoverCommittedAt != nil || sends["resume"] != 1 || sends["unmount-"+to] != 1 || sends["prepare-rsync-import-final"] != 0 || which == "wrong-job" && sends["remove"] != 0 {
 				t.Fatalf("%s rollback failed: %v %+v", which, sends, op)

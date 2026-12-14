@@ -33,6 +33,7 @@ const (
 	preStep     = "pre-sync-state"
 	drainStep   = "wait-for-active-work"
 	stopStep    = "quiesce-source"
+	removeStep  = "remove-schedules"
 	flushStep   = "flush-source"
 	finalStep   = "final-sync-state"
 	restoreStep = "restore-schedules"
@@ -111,13 +112,17 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 		} else {
 			last := steps[len(steps)-1].(map[string]any)
 			status := "done"
-			if next == revertStep {
+			if next == revertStep || m.phase == flushStep && next == flushStep {
 				status = "failed"
 			}
 			steps[len(steps)-1] = map[string]any{"name": m.phase, "status": status, "startedAt": last["startedAt"], "completedAt": now}
 		}
 		if snapshot != nil {
-			if m.phase != stopStep || next != flushStep || m.Transfer != nil {
+			expected := removeStep
+			if in.ReturnLease != "" {
+				expected = flushStep
+			}
+			if m.phase != stopStep || next != expected || m.Transfer != nil {
 				return errors.New("schedule snapshot already present")
 			}
 			if err := tx.ScheduleTransfers.Create(ctx, *snapshot); err != nil {
@@ -230,8 +235,8 @@ func (m *moveSession) do(ctx context.Context) error {
 			}
 			snapshot = &platformstate.ScheduleTransfer{MigrationID: in.MigrationID, UID: in.UID, Slug: in.Slug, SourceGatewayID: in.From, TargetGatewayID: in.To, SnapshotAt: m.Worker.Now().UnixMilli(), Records: records, Skipped: []any{}}
 		}
-		next = flushStep
-	case flushStep:
+		next = removeStep
+	case removeStep:
 		if m.Transfer == nil || m.Transfer.RestoredTo != "" {
 			return errors.New("missing schedule snapshot")
 		}
@@ -239,14 +244,31 @@ func (m *moveSession) do(ctx context.Context) error {
 		if e != nil {
 			return e
 		}
-		if err = client.RemoveJobs(ctx, src, ids); err == nil {
-			if err = m.check(ctx); err != nil {
-				return err
-			}
-			err = client.Flush(ctx, src)
+		err = client.RemoveJobs(ctx, src, ids)
+		next = flushStep
+	case flushStep:
+		if m.Transfer == nil || m.Transfer.RestoredTo != "" || m.Operation.CutoverCommittedAt != nil || m.Assignment.State != "quiescing" {
+			return errors.New("source flush lost migration authority")
 		}
-		if err == nil {
+		attempts := 0
+		removed := false
+		for _, raw := range m.Operation.Steps {
+			st, _ := raw.(map[string]any)
+			if st["name"] == removeStep && st["status"] == "done" {
+				removed = true
+			}
+			if st["name"] == flushStep {
+				attempts++
+			}
+		}
+		if !removed {
+			return errors.New("source schedule removal not checkpointed")
+		}
+		if err = client.Flush(ctx, src); err == nil {
 			err = m.Preflight(ctx, in, m.check)
+		} else if attempts < 3 {
+			// Keep the existing target gate and schedule snapshot through a transient flush failure.
+			return errors.Join(err, m.advance(ctx, flushStep, nil))
 		}
 		next = finalStep
 	case finalStep:
