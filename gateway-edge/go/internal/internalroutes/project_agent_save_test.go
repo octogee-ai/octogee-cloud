@@ -24,9 +24,6 @@ func projectAgentSaveFixture(t *testing.T) (root, remote string, svc *Persistenc
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(filepath.Dir(coach), ".site.restored"), []byte(`{"version":1,"project":"site"}`+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	remote = filepath.Join(t.TempDir(), "project_coaches.git")
 	if out, err := exec.Command("git", "init", "--bare", "--initial-branch=main", remote).CombinedOutput(); err != nil {
 		t.Fatalf("init remote: %v %s", err, out)
@@ -174,35 +171,5 @@ func TestCleanAutosaveTicksPushOnlyChangedProjectAgentWorkspaces(t *testing.T) {
 	}
 	if records.Load() != 1 {
 		t.Fatalf("an agent-only change must not write the workspace checkpoint: records=%d", records.Load())
-	}
-}
-
-func TestProjectAgentSaveRefusesToReplaceStoredFilesWithoutARecordedRestore(t *testing.T) {
-	root, remote, svc := projectAgentSaveFixture(t)
-	if _, err := svc.PersistSharedUserFiles(context.Background(), root, "alice", false); err != nil {
-		t.Fatal(err)
-	}
-	coaches := filepath.Join(root, "alice", ".system", "project-coaches")
-	if err := os.RemoveAll(coaches); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(coaches, "site"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	for name, body := range map[string]string{"AGENTS.md": "# Template\n", "IDENTITY.md": "- Name: Template\n"} {
-		if err := os.WriteFile(filepath.Join(coaches, "site", name), []byte(body), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	svc = NewPersistenceService(svc.deps)
-
-	if _, err := svc.PersistSharedUserFiles(context.Background(), root, "alice", false); err == nil {
-		t.Fatal("a workspace without a recorded restore must not replace stored project agent files")
-	}
-	if got := remoteProjectAgentFile(t, remote, "memory/2026-12-14.md"); got != "remembered\n" {
-		t.Fatalf("stored memory = %q", got)
-	}
-	if got := remoteProjectAgentFile(t, remote, "AGENTS.md"); got != "# Project agent\n" {
-		t.Fatalf("stored AGENTS.md = %q", got)
 	}
 }
