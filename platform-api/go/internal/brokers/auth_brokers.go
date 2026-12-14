@@ -476,12 +476,12 @@ func NewChannelReadinessAuthorizationBrokerHandler(deps AuthBrokersDeps) http.Ha
 			return
 		}
 		if deps.VerifyChannelReady == nil {
-			server.WriteError(w, http.StatusServiceUnavailable, "channel_readiness_unavailable")
+			server.WriteJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "channel_readiness_unavailable", "retryable": true})
 			return
 		}
 		meta, err := deps.VerifyChannelReady(r.Context(), authUser.UID, chID, gwID)
 		if err != nil {
-			server.WriteError(w, http.StatusServiceUnavailable, "channel_readiness_unavailable")
+			server.WriteJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "channel_readiness_unavailable", "retryable": true})
 			return
 		}
 		if meta == nil {
@@ -490,5 +490,5 @@ func NewChannelReadinessAuthorizationBrokerHandler(deps AuthBrokersDeps) http.Ha
 		}
 		server.WriteJSON(w, http.StatusOK, meta)
 	})
-	return mux
+	return middleware.NewRateLimiter(240, time.Minute, nil, nil).Middleware("user", mux)
 }

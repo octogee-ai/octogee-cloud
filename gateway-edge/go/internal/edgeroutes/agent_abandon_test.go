@@ -54,7 +54,8 @@ func TestAbandonAfterDurableAck(t *testing.T) {
 			if err := os.WriteFile(path, []byte("fixture"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			rt := &defaultAgentImportRuntime{store: &httpAgentImportStore{httpClient: h.Client(), baseURL: h.URL, tokenPath: path}}
+			root, _ := importTestWorkspace(t)
+			rt := &defaultAgentImportRuntime{getenv: func(string) string { return root }, store: &httpAgentImportStore{httpClient: h.Client(), baseURL: h.URL, tokenPath: path}}
 			raw, err := rt.Abandon(t.Context(), "test", "u1")
 			receipt, _ := toMap(raw)
 			if (err != nil) != tc.wantErr || strings.Join(calls, ",") != tc.sequence || !tc.wantErr && receipt["receipt"] != true {
