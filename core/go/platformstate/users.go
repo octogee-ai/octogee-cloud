@@ -446,6 +446,23 @@ func (r *UsersRepo) ListByGateway(ctx context.Context, gatewayID string, filter 
 	return decodeUserRows(rows)
 }
 
+func (r *UsersRepo) ListSlugsByGateway(ctx context.Context, gatewayIDs []string) (map[string][]string, error) {
+	out := make(map[string][]string, len(gatewayIDs))
+	if len(gatewayIDs) == 0 {
+		return out, nil
+	}
+	rows, err := SelectRecords(ctx, r.session, "builders.records.listSlugsByGateway", "SELECT gateway_id, slug FROM $schema.users WHERE gateway_id = ANY($1::text[]) AND slug IS NOT NULL ORDER BY gateway_id, uid", gatewayIDs)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		gatewayID, _ := rowString(row, "gateway_id")
+		slug, _ := rowString(row, "slug")
+		out[gatewayID] = append(out[gatewayID], slug)
+	}
+	return out, nil
+}
+
 func (r *UsersRepo) ListPendingPlacement(ctx context.Context) ([]PlatformUserRecord, error) {
 	rows, err := SelectRecords(ctx, r.session, "builders.records.listPendingPlacement", selectUsersSQL+" WHERE b.admitted AND (b.activation_lease->>'status' IN ('requested','provisioning','activating','returning') OR (b.activation_lease->>'status'='active' AND b.activation_lease->>'returnRequestedAt' IS NOT NULL)) ORDER BY b.uid")
 	if err != nil {
