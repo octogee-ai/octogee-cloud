@@ -93,6 +93,10 @@ ensure_registry() {
     docker rm -f "$REGISTRY" >/dev/null 2>&1 || true
     docker run -d --restart=always --name "$REGISTRY" -p "127.0.0.1:$REGISTRY_PORT:5000" "$REGISTRY_IMAGE" >/dev/null
   fi
+  docker network inspect kind >/dev/null 2>&1 || docker network create kind >/dev/null
+  if [[ "$(docker inspect -f '{{json .NetworkSettings.Networks.kind}}' "$REGISTRY")" == null ]]; then
+    docker network connect kind "$REGISTRY"
+  fi
 }
 
 ensure_cluster() {
@@ -130,9 +134,6 @@ EOF
     docker exec "$node" mkdir -p "/etc/containerd/certs.d/localhost:$REGISTRY_PORT"
     printf '[host."http://%s:5000"]\n' "$REGISTRY" | docker exec -i "$node" tee "/etc/containerd/certs.d/localhost:$REGISTRY_PORT/hosts.toml" >/dev/null
   done
-  if [[ "$(docker inspect -f '{{json .NetworkSettings.Networks.kind}}' "$REGISTRY")" == null ]]; then
-    docker network connect kind "$REGISTRY"
-  fi
   kubectl --kubeconfig="$KUBECONFIG_FILE" --context="$KUBE_CONTEXT" create namespace "$NAMESPACE" --dry-run=client -o yaml \
     | kubectl --kubeconfig="$KUBECONFIG_FILE" --context="$KUBE_CONTEXT" apply -f - >/dev/null
 }

@@ -755,7 +755,7 @@ func DivertWorktreeBinaries(
 	for k := range manifest {
 		candidateSet[k] = true
 	}
-	allExcludes := append([]string{OpenClawScratchPath}, excludePaths...)
+	allExcludes := append(WorkspaceExcludedPaths(customerDir), excludePaths...)
 
 	for name := range candidateSet {
 		skip := false
