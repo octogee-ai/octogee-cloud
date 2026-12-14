@@ -159,6 +159,9 @@ type Elector struct {
 	collectionPath       string
 	objectPath           string
 
+	// tickMu serializes claim, renew and step-down, including manual RunOnce
+	// calls. mu must stay available for Status and cancellation during I/O.
+	tickMu              sync.Mutex
 	mu                  sync.Mutex
 	started             bool
 	stopped             bool
@@ -167,6 +170,10 @@ type Elector struct {
 	holderIdentity      string
 	transitions         int
 	currentLease        *Lease
+	lastWritten         *Lease
+	startupDone         chan struct{}
+	stopDone            chan struct{}
+	stopErr             error
 	lastRenewedAt       time.Time
 	observedFingerprint string
 	observedAt          time.Time
@@ -206,6 +213,7 @@ func NewElector(deps ElectorDeps) *Elector {
 		collectionPath:       leaseCollectionPath(deps.Namespace),
 		objectPath:           leaseObjectPath(deps.Namespace, deps.LeaseName),
 		stopCh:               make(chan struct{}),
+		stopDone:             make(chan struct{}),
 		doneCh:               make(chan struct{}),
 	}
 }
@@ -214,7 +222,7 @@ func (e *Elector) Status() Status {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return Status{
-		IsLeader:       e.isLeader,
+		IsLeader:       e.isLeader && !e.stopped,
 		Identity:       e.deps.Identity,
 		HolderIdentity: e.holderIdentity,
 		LeaseName:      e.deps.LeaseName,
@@ -233,41 +241,62 @@ func (e *Elector) Start(ctx context.Context) {
 	go e.run(ctx)
 }
 
+// Stop initiates a single drain. Each caller may independently stop waiting,
+// but no caller can cancel the drain or observe success before release.
 func (e *Elector) Stop(ctx context.Context) error {
 	e.mu.Lock()
-	if e.stopped {
-		done := e.doneCh
-		e.mu.Unlock()
-		<-done
-		return nil
+	if !e.stopped {
+		e.stopped = true
+		close(e.stopCh)
+		if e.leadershipCancel != nil {
+			e.leadershipCancel()
+		}
+		go e.finishStop(e.started)
 	}
-	e.stopped = true
-	close(e.stopCh)
-	wasLeader := e.isLeader
 	e.mu.Unlock()
-
-	if wasLeader {
-		e.stepDown("controller shutting down")
-	}
 	select {
-	case <-e.doneCh:
+	case <-e.stopDone:
+		return e.stopErr
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
 
-	e.mu.Lock()
-	lease := e.currentLease
-	e.mu.Unlock()
-	if lease != nil && lease.Spec.HolderIdentity == e.deps.Identity && e.deps.Client != nil {
-		microNow := formatMicroTime(e.now())
-		released := e.buildLeasePayload(microNow, lease.Metadata.ResourceVersion, lease.Spec.AcquireTime, lease.Spec.LeaseTransitions, "")
-		released.Spec.LeaseDurationSeconds = 1
-		released.Spec.HolderIdentity = ""
-		releaseCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		defer cancel()
-		var ignored Lease
-		_ = e.deps.Client.Replace(releaseCtx, e.objectPath, released, &ignored)
+func (e *Elector) finishStop(started bool) {
+	if started {
+		<-e.doneCh
 	}
+	e.tickMu.Lock()
+	e.stepDown("controller shutting down")
+	lease := e.lastWritten
+	e.tickMu.Unlock()
+
+	// Only release a version we successfully wrote. A GET (even with
+	// the same holder identity) does not establish ownership.
+	if lease != nil && lease.Spec.HolderIdentity == e.deps.Identity {
+		e.stopErr = e.release(lease)
+		if e.stopErr != nil {
+			e.deps.Log(fmt.Sprintf("[leader-election] lease release failed lease=%s: %v", e.deps.LeaseName, e.stopErr))
+		}
+	}
+	close(e.stopDone)
+}
+
+func (e *Elector) release(lease *Lease) error {
+	if lease.Metadata.ResourceVersion == "" {
+		return fmt.Errorf("cannot release lease without resourceVersion")
+	}
+	released := e.buildLeasePayload(formatMicroTime(e.now()), lease.Metadata.ResourceVersion, lease.Spec.AcquireTime, lease.Spec.LeaseTransitions, "")
+	released.Spec.LeaseDurationSeconds = 1
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var saved Lease
+	if err := e.deps.Client.Replace(ctx, e.objectPath, released, &saved); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	e.holderIdentity = saved.Spec.HolderIdentity
+	e.mu.Unlock()
 	return nil
 }
 
@@ -295,12 +324,16 @@ func (e *Elector) buildLeasePayload(microNow, resourceVersion, acquireTime strin
 
 func (e *Elector) run(ctx context.Context) {
 	defer close(e.doneCh)
+	defer func() {
+		e.tickMu.Lock()
+		defer e.tickMu.Unlock()
+		e.stepDown("controller context closed")
+	}()
 	for {
 		e.mu.Lock()
 		stopped := e.stopped
 		e.mu.Unlock()
 		if stopped || ctx.Err() != nil {
-			e.stepDown("controller context closed")
 			return
 		}
 		e.RunOnce(ctx)
@@ -311,7 +344,6 @@ func (e *Elector) run(ctx context.Context) {
 			return
 		case <-ctx.Done():
 			timer.Stop()
-			e.stepDown("controller context closed")
 			return
 		case <-timer.C:
 			e.checkDeadline()
@@ -320,6 +352,8 @@ func (e *Elector) run(ctx context.Context) {
 }
 
 func (e *Elector) checkDeadline() {
+	e.tickMu.Lock()
+	defer e.tickMu.Unlock()
 	e.mu.Lock()
 	expired := e.isLeader && !e.stopped && !e.now().Before(e.lastRenewedAt.Add(time.Duration(e.renewDeadlineSeconds)*time.Second))
 	e.mu.Unlock()
@@ -329,6 +363,8 @@ func (e *Elector) checkDeadline() {
 }
 
 func (e *Elector) RunOnce(ctx context.Context) {
+	e.tickMu.Lock()
+	defer e.tickMu.Unlock()
 	e.mu.Lock()
 	if e.stopped {
 		e.mu.Unlock()
@@ -393,7 +429,8 @@ func (e *Elector) tryAcquire(ctx context.Context) error {
 			}
 			return err
 		}
-		e.enterLeadership(&created, now)
+		e.lastWritten = &created
+		e.enterLeadership(ctx, &created, now)
 		return nil
 	}
 
@@ -413,7 +450,8 @@ func (e *Elector) tryAcquire(ctx context.Context) error {
 		}
 		return err
 	}
-	e.enterLeadership(&saved, now)
+	e.lastWritten = &saved
+	e.enterLeadership(ctx, &saved, now)
 	return nil
 }
 
@@ -472,6 +510,8 @@ func (e *Elector) tryRenew(ctx context.Context) error {
 	if err := e.deps.Client.Replace(renewCtx, e.objectPath, payload, &saved); err != nil {
 		return e.handleRenewError(ctx, term, deadlineAt, err)
 	}
+	// Stop may have canceled leadership while Kubernetes committed the PUT.
+	e.lastWritten = &saved
 	if !e.sameLeaderTerm(term) {
 		return nil
 	}
@@ -479,7 +519,7 @@ func (e *Elector) tryRenew(ctx context.Context) error {
 		e.stepDown(fmt.Sprintf("lease renewal deadline (%ds) exceeded", e.renewDeadlineSeconds))
 		return nil
 	}
-	e.enterLeadership(&saved, now)
+	e.enterLeadership(ctx, &saved, now)
 	return nil
 }
 
@@ -501,6 +541,7 @@ func (e *Elector) handleRenewError(ctx context.Context, term int, deadlineAt tim
 				e.mu.Lock()
 				e.holderIdentity = holder
 				e.currentLease = nextLease
+				e.lastWritten = nil
 				e.mu.Unlock()
 				label := holder
 				if label == "" {
@@ -529,6 +570,9 @@ func (e *Elector) sameLeaderTerm(term int) bool {
 
 func (e *Elector) recordObservationLocked(lease Lease, observedNow time.Time) {
 	e.currentLease = &lease
+	if lease.Spec.HolderIdentity != e.deps.Identity {
+		e.lastWritten = nil
+	}
 	e.holderIdentity = lease.Spec.HolderIdentity
 	e.transitions = lease.Spec.LeaseTransitions
 	fp := fmt.Sprintf("%s|%s|%d", lease.Spec.HolderIdentity, lease.Spec.RenewTime, lease.Spec.LeaseTransitions)
@@ -559,9 +603,9 @@ func (e *Elector) isLeaseExpiredLocked(lease Lease, now time.Time) bool {
 	return false
 }
 
-func (e *Elector) enterLeadership(lease *Lease, acquiredAt time.Time) {
+func (e *Elector) enterLeadership(ctx context.Context, lease *Lease, acquiredAt time.Time) {
 	e.mu.Lock()
-	if e.stopped {
+	if e.stopped || ctx.Err() != nil {
 		e.mu.Unlock()
 		return
 	}
@@ -588,7 +632,12 @@ func (e *Elector) enterLeadership(lease *Lease, acquiredAt time.Time) {
 	if becameLeader {
 		e.deps.Log(fmt.Sprintf("[leader-election] acquired lease=%s identity=%s transitions=%d", e.deps.LeaseName, e.deps.Identity, transitions))
 		if e.deps.OnStartedLeading != nil {
-			go e.deps.OnStartedLeading(leaderCtx)
+			done := make(chan struct{})
+			e.startupDone = done
+			go func() {
+				defer close(done)
+				e.deps.OnStartedLeading(leaderCtx)
+			}()
 		}
 	}
 }
@@ -607,6 +656,12 @@ func (e *Elector) stepDown(reason string) {
 
 	if cancel != nil {
 		cancel()
+	}
+	// Registration can still install a runner after cancellation. Join it
+	// before draining writers, otherwise the stop callback can miss it.
+	if e.startupDone != nil {
+		<-e.startupDone
+		e.startupDone = nil
 	}
 	e.deps.Log(fmt.Sprintf("[leader-election] stepped down lease=%s identity=%s: %s", e.deps.LeaseName, e.deps.Identity, reason))
 	if e.deps.OnStoppedLeading != nil {

@@ -260,6 +260,8 @@ func NewServer(deps ServerDeps) *Server {
 	return &Server{
 		deps:    &deps,
 		handler: handler,
+		// Shutdown may win the race against the HTTP startup goroutine.
+		httpServer: &http.Server{Handler: handler, ReadHeaderTimeout: 15 * time.Second},
 	}
 }
 
@@ -268,14 +270,9 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) ListenAndServe(addr string) error {
-	srv := &http.Server{
-		Addr:              addr,
-		Handler:           s.handler,
-		ReadHeaderTimeout: 15 * time.Second,
-	}
-	s.httpServer = srv
+	s.httpServer.Addr = addr
 	s.deps.Log(fmt.Sprintf("[glm-controller] http server listening on %s", addr))
-	err := srv.ListenAndServe()
+	err := s.httpServer.ListenAndServe()
 	if err == http.ErrServerClosed {
 		return nil
 	}
@@ -283,12 +280,7 @@ func (s *Server) ListenAndServe(addr string) error {
 }
 
 func (s *Server) Serve(ln net.Listener) error {
-	srv := &http.Server{
-		Handler:           s.handler,
-		ReadHeaderTimeout: 15 * time.Second,
-	}
-	s.httpServer = srv
-	err := srv.Serve(ln)
+	err := s.httpServer.Serve(ln)
 	if err == http.ErrServerClosed {
 		return nil
 	}
