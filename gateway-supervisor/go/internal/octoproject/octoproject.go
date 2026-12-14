@@ -23,6 +23,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfiglease"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/workspacegit"
 )
 
 const (
@@ -47,7 +48,6 @@ var (
 	gcsVersionRe            = regexp.MustCompile(`^[1-9]\d{0,19}$`)
 	slugOrProjectRe         = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`)
 	ownerProjectRe          = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
-	gitPointerRe            = regexp.MustCompile(`^gitdir: [^\n]+\n?$`)
 	uuidCheckRe             = regexp.MustCompile(`^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$`)
 	reservedManifestSegment = map[string]bool{
 		"runtime-state": true,
@@ -313,44 +313,6 @@ func writeProjectFile(root, dirName, fileName, contents string, createDir, exclu
 	return pubErr
 }
 
-func projectGitfileIdentity(root string) (string, bool, error) {
-	loc := filepath.Join(root, ".git")
-	f, err := os.OpenFile(loc, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return "", false, nil
-		}
-		return "", false, err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return "", false, err
-	}
-	if info.IsDir() {
-		return "", false, nil
-	}
-	if !info.Mode().IsRegular() || info.Size() > 8192 {
-		return "", false, errors.New("invalid project Git pointer identity")
-	}
-	btimeNs, err := fileBirthtimeNs(f)
-	if err != nil || btimeNs <= 0 {
-		return "", false, errors.New("invalid project Git pointer identity")
-	}
-	raw, err := io.ReadAll(io.LimitReader(f, 8193))
-	if err != nil {
-		return "", false, err
-	}
-	pointer := string(raw)
-	if !gitPointerRe.MatchString(pointer) {
-		return "", false, errors.New("invalid project Git pointer")
-	}
-	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "%d:", btimeNs)
-	_, _ = io.WriteString(h, pointer)
-	return hex.EncodeToString(h.Sum(nil)), true, nil
-}
-
 func projectCheckoutIdentity(root string, create bool) (string, error) {
 	info, err := os.Lstat(root)
 	if err != nil {
@@ -359,7 +321,7 @@ func projectCheckoutIdentity(root string, create bool) (string, error) {
 	if !info.IsDir() {
 		return "", errors.New("project working set is not a directory")
 	}
-	if id, ok, err := projectGitfileIdentity(root); err != nil {
+	if id, ok, err := workspacegit.ProjectGitfileIdentity(root); err != nil {
 		return "", err
 	} else if ok {
 		return id, nil
@@ -521,7 +483,7 @@ func sameBlobStat(a, b os.FileInfo) bool {
 		return a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 	}
 	return sa.Dev == sb.Dev && sa.Ino == sb.Ino && a.Size() == b.Size() &&
-		a.ModTime().Equal(b.ModTime()) && statCtimeEqual(sa, sb)
+		a.ModTime().Equal(b.ModTime()) && workspacegit.ChangeTime(sa) == workspacegit.ChangeTime(sb)
 }
 
 func existingBlobSnapshot(destination string) (string, os.FileInfo, error) {

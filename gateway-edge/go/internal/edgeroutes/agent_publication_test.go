@@ -251,7 +251,9 @@ func TestExportProjectDeletedMaterializedAsset(t *testing.T) {
 		}
 	}
 	write(filepath.Join(dir, ".files", "manifest.json"), manifest)
-	write(filepath.Join(base, ".octogee-state", "demo.assets.json"), map[string]any{"files": manifest, "prefix": prefix, "version": 1})
+	const checkout = "84dd0a39-935d-4ca2-a9b8-29441ccd3930"
+	write(filepath.Join(dir, ".git", "octogee-checkout.json"), map[string]any{"version": 1, "id": checkout})
+	write(filepath.Join(base, ".octogee-state", "demo.assets.json"), map[string]any{"files": manifest, "prefix": prefix, "version": 1, "identity": checkout})
 	assets, err := readExportAssets(t.Context(), nil, dir, "alice", "demo")
 	if err != nil || len(assets.Deleted) != 1 || assets.Deleted[0] != "photo.png" {
 		t.Fatal(err, assets)
@@ -259,6 +261,10 @@ func TestExportProjectDeletedMaterializedAsset(t *testing.T) {
 	files, err := mergeExportAssets(t.Context(), nil, "alice", "demo", nil, assets)
 	if err != nil || len(files) != 0 {
 		t.Fatal(err, files)
+	}
+	write(filepath.Join(dir, ".git", "octogee-checkout.json"), map[string]any{"version": 1, "id": "4f2bf46c-378b-400d-80f7-aba463bb8c9d"})
+	if assets, err := readExportAssets(t.Context(), nil, dir, "alice", "demo"); err != nil || len(assets.Deleted) != 0 {
+		t.Fatal("new checkout inherited stale deletions", assets, err)
 	}
 }
 
