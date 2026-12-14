@@ -254,15 +254,17 @@ func RunMigratePlatformState(ctx context.Context, env map[string]string) (platfo
 }
 
 type Runtime struct {
-	server     *adminapi.Server
-	elector    *leader.Elector
-	store      *platformstate.Store
-	ownsStore  bool
-	loopsMu    sync.Mutex
-	loopCancel context.CancelFunc
-	loopRunner *loops.BackgroundLoopRunner
-	log        func(string)
-	doneCh     chan struct{}
+	server       *adminapi.Server
+	elector      *leader.Elector
+	store        *platformstate.Store
+	ownsStore    bool
+	loopsMu      sync.Mutex
+	loopCancel   context.CancelFunc
+	loopRunner   *loops.BackgroundLoopRunner
+	log          func(string)
+	doneCh       chan struct{}
+	shutdownOnce sync.Once
+	shutdownErr  error
 }
 
 func Start(ctx context.Context, opts Options) (*Runtime, error) {
@@ -660,7 +662,9 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		<-ctx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_ = rt.Shutdown(shutCtx)
+		if err := rt.Shutdown(shutCtx); err != nil {
+			logFn("[glm-controller] shutdown: " + err.Error())
+		}
 	}()
 
 	return rt, nil
@@ -689,23 +693,31 @@ func (rt *Runtime) stopLeaderLoops() {
 	}
 }
 
+// Shutdown starts one drain. A caller timing out must not close the store
+// under live writers, publish completion, or prevent another caller waiting.
 func (rt *Runtime) Shutdown(ctx context.Context) error {
+	rt.shutdownOnce.Do(func() { go rt.drain() })
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-rt.doneCh:
+		return rt.shutdownErr
+	}
+}
+
+func (rt *Runtime) drain() {
+	defer close(rt.doneCh)
 	if rt.server != nil {
-		_ = rt.server.Shutdown(ctx)
+		rt.shutdownErr = rt.server.Shutdown(context.Background())
 	}
 	if rt.elector != nil {
-		_ = rt.elector.Stop(ctx)
+		rt.shutdownErr = errors.Join(rt.shutdownErr, rt.elector.Stop(context.Background()))
+	} else {
+		rt.stopLeaderLoops()
 	}
-	rt.stopLeaderLoops()
 	if rt.ownsStore && rt.store != nil {
 		rt.store.Close()
 	}
-	select {
-	case <-rt.doneCh:
-	default:
-		close(rt.doneCh)
-	}
-	return nil
 }
 
 func buildHeartbeatPoller(store *platformstate.Store, env map[string]string, logger *servicelogger.Logger, nowFn func() time.Time) *heartbeat.Poller {
