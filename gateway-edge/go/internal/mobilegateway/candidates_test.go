@@ -86,3 +86,18 @@ func TestMobileSocketReleasesTheSlotOfAnUpgradeThatFails(t *testing.T) {
 		t.Fatal("six failed upgrades held the enrollment's whole cap")
 	}
 }
+
+func TestMobileSocketAdmitsEstablishedSocketsFromOneAddressAcrossEnrollments(t *testing.T) {
+	f := newPairingFixture(t)
+	f.broker.mu.Lock()
+	f.broker.anyEnrollment = true
+	f.broker.mu.Unlock()
+	for i := 0; i < 13; i++ {
+		c, resp, err := f.open("/api/g/walter/openclaw/mobile/"+candidateID(i), nil)
+		if err != nil {
+			t.Fatalf("socket %d from one address refused: %v %v", i+1, err, resp.Header.Get("x-octogee-ws-error"))
+		}
+		defer c.Close()
+		readFrame(t, c)
+	}
+}
