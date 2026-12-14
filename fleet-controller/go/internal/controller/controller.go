@@ -583,6 +583,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			AdminRateLimitMax:              rateMax,
 			Namespace:                      namespace,
 			ReleaseEnvironment:             releaseEnv,
+			TestHomeArchiveGrant:           env["GATEWAY_TEST_HOME_ARCHIVE_GRANT"],
 			ReleaseAuthority:               authority,
 			GatewayServiceAccount:          strings.TrimSpace(env["GATEWAY_SERVICE_ACCOUNT"]),
 			ControllerStartedAt:            startedAtMs,

@@ -14,6 +14,7 @@ import (
 )
 
 type ServerDeps struct {
+	TestHomeArchiveGrant           string
 	SignIn                         SignInHosts
 	ObserveGatewayPods             func(context.Context, string) (kube.GatewayPodDiagnostics, error)
 	StrandedSourceRPC              StrandedRPC
@@ -211,9 +212,9 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("GET /users/{uid}/schedule-restore", handleStrandedSource(&deps, "read"))
 	adminMux.HandleFunc("POST /users/{uid}/schedule-restore/retry", handleStrandedSource(&deps, "retry"))
 	adminMux.HandleFunc("POST /users/{uid}/schedule-restore/release", handleStrandedSource(&deps, "release"))
-	adminMux.HandleFunc("POST /users/{uid}/vm/archive", handleEnqueueUserAction(&deps, "archive-computer-home", http.StatusAccepted))
-	adminMux.HandleFunc("POST /users/{uid}/vm/replace", handleEnqueueUserAction(&deps, "replace-computer", http.StatusAccepted))
-	adminMux.HandleFunc("POST /gateways/{id}/vm/replace", handleEnqueueGatewayAction(&deps, "replace-computer"))
+	adminMux.HandleFunc("POST /users/{uid}/vm/archive", handleComputer(&deps, true))
+	adminMux.HandleFunc("POST /users/{uid}/vm/replace", handleComputer(&deps, false))
+	adminMux.HandleFunc("POST /gateways/{id}/vm/replace", handleComputer(&deps, false))
 
 	adminMux.HandleFunc("GET /operations", handleListOperations(&deps))
 	adminMux.HandleFunc("GET /operations/parked", handleListParkedOperations(&deps))
