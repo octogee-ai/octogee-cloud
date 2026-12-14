@@ -134,6 +134,7 @@ type mockFleetStore struct {
 	fleet       map[string]*platformstate.FleetRegistryRecord
 	projects    map[string][]platformstate.WorkspaceProject
 	secrets     map[string]platformstate.UserSecret
+	transfers   []platformstate.ScheduleTransfer
 }
 
 func (s *mockFleetStore) GetUser(_ context.Context, uid string) (*platformstate.PlatformUserRecord, error) {
@@ -243,6 +244,10 @@ func (s *mockFleetStore) FindAssignmentBySlug(_ context.Context, gwID, slug stri
 
 func (s *mockFleetStore) GetFleetRegistry(_ context.Context, gwID string) (*platformstate.FleetRegistryRecord, error) {
 	return s.fleet[gwID], nil
+}
+
+func (s *mockFleetStore) ListUnrestoredScheduleTransfers(context.Context) ([]platformstate.ScheduleTransfer, error) {
+	return s.transfers, nil
 }
 
 func (s *mockFleetStore) PatchFleetRegistry(_ context.Context, gwID string, patch map[string]any, _ string) error {

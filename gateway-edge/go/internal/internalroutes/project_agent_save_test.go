@@ -2,6 +2,7 @@ package internalroutes
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -117,6 +118,50 @@ func TestProjectAgentWorkspaceWithoutFilesFailsTheSave(t *testing.T) {
 	}
 	if _, err := svc.PersistSharedUserFiles(context.Background(), root, "alice", false); err == nil {
 		t.Fatal("a configured project agent without durable files must fail the save")
+	}
+}
+
+func TestAFailedProjectAgentSaveStillWritesTheWorkspaceCheckpoint(t *testing.T) {
+	saves := map[string]func(*PersistenceService, string) error{
+		"shared flush": func(svc *PersistenceService, root string) error {
+			_, err := svc.PersistSharedUserFiles(context.Background(), root, "alice", false)
+			return err
+		},
+		"builder checkpoint": func(svc *PersistenceService, root string) error {
+			_, err := svc.ObserveBuilderWorkspaceCheckpoint(context.Background(), root, "alice")
+			return err
+		},
+	}
+	failures := map[string]func(t *testing.T, root string, svc *PersistenceService){
+		"refused": func(t *testing.T, root string, _ *PersistenceService) {
+			if err := os.RemoveAll(filepath.Join(root, "alice", ".system")); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"failing": func(_ *testing.T, _ string, svc *PersistenceService) {
+			svc.deps.ProjectAgentTransport = func(context.Context, string, bool) (string, []string, error) {
+				return "", nil, errors.New("project agent transport unavailable")
+			}
+		},
+	}
+	for saveName, save := range saves {
+		for failureName, fail := range failures {
+			t.Run(saveName+" "+failureName, func(t *testing.T) {
+				root, _, svc := projectAgentSaveFixture(t)
+				fail(t, root, svc)
+				var records atomic.Int32
+				svc.deps.RecordCheckpoint = func(context.Context, CheckpointRecordInput) error {
+					records.Add(1)
+					return nil
+				}
+				if err := save(svc, root); err == nil {
+					t.Fatal("the project agent failure must still be returned")
+				}
+				if records.Load() != 1 {
+					t.Fatalf("the workspace checkpoint must be written despite the project agent failure: records=%d", records.Load())
+				}
+			})
+		}
 	}
 }
 

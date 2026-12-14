@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/logging"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/workspacegit"
 )
 
@@ -65,11 +66,14 @@ func (m *managedRepo) bind(dir string) bool {
 			return false
 		}
 	}
-	pointer, ok := metadataFile(filepath.Join(dir, ".git"), 4096)
-	if !ok || pointer != "gitdir: "+m.metadata+"\n" {
-		return false
-	}
 	return m.readReceipt()
+}
+
+func CheckoutGitDirArgs(dir string) []string {
+	if m, managed := customerCheckout(dir); managed {
+		return []string{"--git-dir=" + m.metadata, "--work-tree=" + dir}
+	}
+	return nil
 }
 
 func (m *managedRepo) readReceipt() bool {
@@ -95,7 +99,9 @@ func (m *managedRepo) readReceipt() bool {
 func workspaceCommandEnv(ctx context.Context, dir, command string, env []string) ([]string, error) {
 	m, managed := customerCheckout(dir)
 	if !managed {
-		if err := workspacegit.VerifyLocalConfig(ctx, filepath.Join(dir, ".git"), env); err != nil {
+		untracked, err := workspacegit.VerifyLocalConfigAndRepairIndex(ctx, dir, env)
+		logUntrackedNestedRepositories(dir, untracked)
+		if err != nil {
 			return nil, err
 		}
 		return env, nil
@@ -111,7 +117,9 @@ func workspaceCommandEnv(ctx context.Context, dir, command string, env []string)
 	if branch == "" {
 		branch = "main"
 	}
-	if err := (workspacegit.Checkout{MetadataRoot: m.metadataRoot, GitDir: m.metadata, Remote: remote, Branch: branch}).Verify(ctx, env); err != nil {
+	untracked, err := (workspacegit.Checkout{MetadataRoot: m.metadataRoot, GitDir: m.metadata, WorkTree: dir, Remote: remote, Branch: branch}).VerifyAndRepairIndex(ctx, env)
+	logUntrackedNestedRepositories(dir, untracked)
+	if err != nil {
 		return nil, err
 	}
 	if command != "ls-remote" && command != "push" && command != "fetch" {
@@ -122,4 +130,12 @@ func workspaceCommandEnv(ctx context.Context, dir, command string, env []string)
 		return nil, err
 	}
 	return append(env, config...), nil
+}
+
+var gitRepairLogger = logging.NewServiceLogger("gateway-edge")
+
+func logUntrackedNestedRepositories(dir string, paths []string) {
+	for _, path := range paths {
+		gitRepairLogger.Warn("workspace-git: removed a nested repository from the index", logging.Fields{"workTree": dir, "path": path})
+	}
 }

@@ -109,10 +109,11 @@ type Server struct {
 	rosterGate     *rollroster.UpgradeGate
 	handler        http.Handler
 
-	mu            sync.Mutex
-	stopFns       []func()
-	egressStarted bool
-	cdpStarted    bool
+	mu                sync.Mutex
+	stopFns           []func()
+	egressStarted     bool
+	cdpStarted        bool
+	chatDemandStarted bool
 }
 
 func gatewayIDFromContext(r *http.Request) string {
@@ -686,15 +687,23 @@ func New(cfg Config) (*Server, error) {
 	if mobileBroker == nil {
 		mobileBroker = mobilegateway.NewHTTPBroker(gatewayID, getenv)
 	}
+	mobileRPC := func(ctx context.Context, method string, params map[string]any) (json.RawMessage, error) {
+		return openclawrpc.InvokeLocalOpenClaw(ctx, gatewayID, getenv, nil, 15*time.Second, method, params)
+	}
 	mobileSetupH := authenticated(auth.UserRequestLimit{Method: http.MethodPost, Limit: 30})(mobilegateway.NewSetupHandler(mobilegateway.Options{
 		GatewayID: gatewayID,
 		Getenv:    getenv,
 		Broker:    mobileBroker,
-		RPC: func(ctx context.Context, method string, params map[string]any) (json.RawMessage, error) {
-			return openclawrpc.InvokeLocalOpenClaw(ctx, gatewayID, getenv, nil, 15*time.Second, method, params)
-		},
-		Log: func(message string, fields map[string]any) { logger.Warn(message, fields) },
+		RPC:       mobileRPC,
+		Log:       func(message string, fields map[string]any) { logger.Warn(message, fields) },
 	}))
+	mobileResourceH := mobilegateway.NewResourceHandler(mobilegateway.ResourceOptions{
+		GatewayID: gatewayID,
+		Getenv:    getenv,
+		Broker:    mobileBroker,
+		RPC:       mobileRPC,
+		Log:       func(message string, fields map[string]any) { logger.Warn(message, fields) },
+	})
 
 	assetLimiter := auth.NewDashboardAssetLimiter(trustHops)
 
@@ -752,9 +761,12 @@ func New(cfg Config) (*Server, error) {
 				return
 			}
 
-			if gwID, sub, ok := matchOpenClawControlPath(p); ok && strings.HasPrefix(sub, "/openclaw/mobile/") && strings.HasSuffix(sub, "/setup") {
-				_ = gwID
-				mobileSetupH.ServeHTTP(w, r)
+			if _, sub, ok := matchOpenClawControlPath(p); ok && strings.HasPrefix(sub, "/openclaw/mobile/") {
+				if r.Method == http.MethodPost && strings.HasSuffix(sub, "/setup") && strings.Count(sub, "/") == 4 {
+					mobileSetupH.ServeHTTP(w, r)
+				} else {
+					mobileResourceH.ServeHTTP(w, r)
+				}
 				return
 			}
 
@@ -994,6 +1006,21 @@ func (s *Server) StartBackground(ctx context.Context) {
 		})
 		s.mu.Lock()
 		s.stopFns = append(s.stopFns, stopPairing)
+		s.mu.Unlock()
+	}
+	if brokerURL := strings.TrimSpace(s.getenv("OPENCLAW_RUNTIME_BROKER_URL")); brokerURL != "" && s.gatewayID != "" {
+		s.mu.Lock()
+		if !s.chatDemandStarted {
+			s.chatDemandStarted = true
+			broker := chatproxy.NewHTTPRuntimeBroker(brokerURL, s.gatewayID, nil, "", s.getenv)
+			s.stopFns = append(s.stopFns, chatproxy.StartChatActivityDemand(ctx, broker, s.getenv, func(level, message string) {
+				if level == "info" {
+					s.logger.Info(message)
+					return
+				}
+				s.logger.Warn(message)
+			}))
+		}
 		s.mu.Unlock()
 	}
 	if s.getenv("OPENCLAW_DASHBOARD_BRIDGE_ENABLED") == "true" {

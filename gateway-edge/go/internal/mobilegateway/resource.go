@@ -1,0 +1,304 @@
+package mobilegateway
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawcontrol"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawrpc"
+)
+
+var (
+	bearerRe        = regexp.MustCompile(`^Bearer ([A-Za-z0-9_.~-]+)$`)
+	pluginCookieRe  = regexp.MustCompile(`^__openclaw_plugin_tab_auth_[a-f0-9]+_[A-Za-z0-9_-]+=`)
+	cookiePathRe    = regexp.MustCompile(`(?i)Path=([^;]*)`)
+	nonDocumentRe   = regexp.MustCompile(`^/(?:__openclaw__|api|avatar)(?:/|$)`)
+	publicAssetRe   = regexp.MustCompile(`^/(?:assets|fonts|themes|provider-icons)/[A-Za-z0-9@+._/-]+$`)
+	nativeOnlyRe    = regexp.MustCompile(`^/(?:api/artifacts/download|plugins|__openclaw__/(?:browser|computer|board))/`)
+	artifactRe      = regexp.MustCompile(`^/api/artifacts/download/[A-Za-z0-9_-]+$`)
+	mediaTicketRe   = regexp.MustCompile(`^v1\.[A-Za-z0-9_.-]+$`)
+	requestHeaders  = []string{"Accept", "Content-Type", "Content-Length", "Range", "If-None-Match"}
+	responseHeaders = []string{"Content-Type", "Content-Length", "Content-Disposition", "Content-Range", "Accept-Ranges", "Etag"}
+)
+
+var (
+	errNoCredential = errors.New("mobile-credential-required")
+	errInactive     = errors.New("Mobile enrollment inactive")
+)
+
+type ResourceOptions struct {
+	GatewayID             string
+	Getenv                func(string) string
+	Broker                Broker
+	RPC                   RPC
+	Limiter               *openclawcontrol.ResourceLimiter
+	Client                *http.Client
+	AuthorizationInterval time.Duration
+	Log                   func(message string, fields map[string]any)
+}
+
+type resource struct {
+	url                                        *url.URL
+	navigation, publicAsset, allowed, readable bool
+	upstreamPath                               string
+}
+
+func classify(path, gatewayID string) resource {
+	u, err := url.ParseRequestURI(path)
+	if err != nil {
+		return resource{}
+	}
+	media := isMediaResource(u)
+	if _, err := openclawcontrol.OpenClawControlUpstreamPath("/openclaw"+path, gatewayID); err != nil && !media {
+		return resource{}
+	}
+	control := openclawcontrol.IsOpenClawControlHTTPResource("/openclaw"+path, gatewayID)
+	r := resource{url: u}
+	r.navigation = (control || u.Path == "/settings") && !nonDocumentRe.MatchString(u.Path)
+	r.publicAsset = r.navigation || u.Path == "/" || u.Path == "/control-ui-config.json" || publicAssetRe.MatchString(u.Path)
+	r.allowed = r.navigation || control || media || nativeOnlyRe.MatchString(u.Path)
+	r.readable = artifactRe.MatchString(u.Path) || u.Path == "/__openclaw__/assistant-media" && mediaTicketRe.MatchString(u.Query().Get("mediaTicket")) && len(u.Query().Get("mediaTicket")) <= 4099
+	r.upstreamPath = u.RequestURI()
+	if r.publicAsset || control || media || strings.HasPrefix(u.Path, "/plugins/assets/") {
+		r.upstreamPath = "/g/" + gatewayID + "/openclaw" + r.upstreamPath
+	}
+	return r
+}
+
+func NewResourceHandler(opts ResourceOptions) http.Handler {
+	if opts.Limiter == nil {
+		opts.Limiter = openclawcontrol.NewResourceLimiter()
+	}
+	if opts.Client == nil {
+		opts.Client = &http.Client{Transport: &http.Transport{ResponseHeaderTimeout: 30 * time.Second}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	}
+	if opts.AuthorizationInterval == 0 {
+		opts.AuthorizationInterval = 10 * time.Second
+	}
+	if opts.Log == nil {
+		opts.Log = func(string, map[string]any) {}
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id, path, ok := Route(r.RequestURI, opts.GatewayID)
+		res := classify(path, opts.GatewayID)
+		if !ok || !Enabled(opts.Getenv) || !res.allowed || r.Header.Get("Upgrade") != "" ||
+			(r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodPost && r.Method != http.MethodPut) {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var cookies []string
+		for _, c := range strings.Split(r.Header.Get("Cookie"), ";") {
+			if c = strings.TrimSpace(c); pluginCookieRe.MatchString(c) {
+				cookies = append(cookies, c)
+			}
+		}
+		token := ""
+		if m := bearerRe.FindStringSubmatch(r.Header.Get("Authorization")); m != nil && len(m[1]) <= 4096 {
+			token = m[1]
+		}
+		binding, err := access(r.Context(), opts, id, token, res, len(cookies) > 0)
+		if err != nil || (token == "" && r.Method != http.MethodGet && r.Method != http.MethodHead) {
+			if err != nil {
+				opts.Log("Mobile HTTP access refused", map[string]any{"enrollmentId": id, "error": err.Error()})
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		release, ok := opts.Limiter.AcquireRequest(openclawcontrol.ResourceIdentity{UID: binding.UID, GatewayID: opts.GatewayID, SessionID: binding.ID})
+		if !ok {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		defer release()
+		proxy(w, r, opts, binding, token, cookies, res)
+	})
+}
+
+func access(ctx context.Context, opts ResourceOptions, id, token string, res resource, hasPluginCookie bool) (*Binding, error) {
+	op, fields := "inspect", map[string]any(nil)
+	if token != "" {
+		op, fields = "http", map[string]any{"tokenHash": Digest(token)}
+	} else if !res.publicAsset && !res.readable && !(hasPluginCookie && strings.HasPrefix(res.url.Path, "/plugins/")) {
+		return nil, errNoCredential
+	}
+	binding, err := opts.Broker.Call(ctx, op, id, fields)
+	if err != nil || res.publicAsset {
+		return binding, err
+	}
+	if binding.State != "active" {
+		return nil, errInactive
+	}
+	if err := checkNative(ctx, opts.Broker, opts.RPC, binding, "operator"); err != nil {
+		return nil, err
+	}
+	if token != "" {
+		return opts.Broker.Call(ctx, "http", id, fields)
+	}
+	return binding, nil
+}
+
+func reauthorize(ctx context.Context, opts ResourceOptions, binding *Binding, token string) error {
+	op, fields := "authorize", map[string]any(nil)
+	if token != "" {
+		op, fields = "http", map[string]any{"tokenHash": Digest(token)}
+	}
+	current, err := opts.Broker.Call(ctx, op, binding.ID, fields)
+	if err != nil {
+		return err
+	}
+	if current.State != "active" {
+		return errInactive
+	}
+	return checkNative(ctx, opts.Broker, opts.RPC, current, "operator")
+}
+
+func proxy(w http.ResponseWriter, r *http.Request, opts ResourceOptions, binding *Binding, token string, cookies []string, res resource) {
+	base, err := openclawcontrol.OpenClawControlUpstreamBase(opts.Getenv)
+	if err != nil {
+		opts.Log("Mobile HTTP upstream unavailable", map[string]any{"error": err.Error()})
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	revoked := make(chan struct{})
+	if !res.publicAsset {
+		go func() {
+			ticker := time.NewTicker(opts.AuthorizationInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if err := reauthorize(ctx, opts, binding, token); err != nil && ctx.Err() == nil {
+						close(revoked)
+						cancel()
+						return
+					}
+				}
+			}
+		}()
+	}
+	upReq, err := http.NewRequestWithContext(ctx, r.Method, base.Scheme+"://"+base.Host+res.upstreamPath, r.Body)
+	if err != nil {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	upReq.ContentLength = r.ContentLength
+	for _, name := range requestHeaders {
+		if v := r.Header.Get(name); v != "" {
+			upReq.Header.Set(name, v)
+		}
+	}
+	if token != "" {
+		identity, err := openclawrpc.OpenClawProxyIdentityHeaders(binding.UID, auth.ClientIP(r, 2), "https", "")
+		origin, originErr := openclawrpc.OpenClawProxyOrigin(opts.Getenv)
+		if err != nil || originErr != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		for k := range identity {
+			upReq.Header.Set(k, identity.Get(k))
+		}
+		upReq.Header.Set("Origin", origin)
+		upReq.Header.Set("Authorization", "Bearer "+token)
+		for _, t := range binding.HTTPTokens {
+			if t.Hash == Digest(token) {
+				upReq.Header.Set("X-Openclaw-Scopes", strings.Join(t.Scopes, ","))
+			}
+		}
+	}
+	if len(cookies) > 0 {
+		upReq.Header.Set("Cookie", strings.Join(cookies, "; "))
+	}
+	resp, err := opts.Client.Do(upReq)
+	if err != nil {
+		opts.Log("Mobile HTTP upstream failed", map[string]any{"error": err.Error()})
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	relay(w, r, resp, res, "/g/"+opts.GatewayID+"/openclaw", "/g/"+opts.GatewayID+"/openclaw/mobile/"+binding.ID, opts.Log)
+	select {
+	case <-revoked:
+		panic(http.ErrAbortHandler)
+	default:
+	}
+}
+
+func relay(w http.ResponseWriter, r *http.Request, resp *http.Response, res resource, controlBase, basePath string, log func(string, map[string]any)) {
+	h := w.Header()
+	for _, name := range responseHeaders {
+		if v, ok := resp.Header[name]; ok {
+			h[name] = v
+		}
+	}
+	for _, c := range resp.Header.Values("Set-Cookie") {
+		if pluginCookieRe.MatchString(c) {
+			h.Add("Set-Cookie", cookiePathRe.ReplaceAllStringFunc(c, func(m string) string { return "Path=" + basePath + m[len("Path="):] }))
+		}
+	}
+	h.Set("Cache-Control", "no-store")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("X-Content-Type-Options", "nosniff")
+	config := res.url.Path == "/control-ui-config.json"
+	if r.Method == http.MethodHead || !config && !(res.navigation && strings.Contains(resp.Header.Get("Content-Type"), "text/html")) {
+		w.WriteHeader(resp.StatusCode)
+		if r.Method != http.MethodHead {
+			stream(w, resp.Body)
+		}
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20+1))
+	var out []byte
+	if err == nil && len(raw) <= 1<<20 {
+		if config {
+			var doc map[string]any
+			if err = json.Unmarshal(raw, &doc); err == nil && doc != nil {
+				doc["basePath"] = basePath
+				out, err = json.Marshal(doc)
+			}
+		} else {
+			var html string
+			html, err = projectDocument(string(raw), basePath, controlBase)
+			out = []byte(html)
+		}
+	}
+	if err != nil || out == nil {
+		log("Mobile Control UI metadata rejected", nil)
+		panic(http.ErrAbortHandler)
+	}
+	h.Del("Content-Length")
+	w.WriteHeader(resp.StatusCode)
+	_, _ = w.Write(out)
+}
+
+func stream(w http.ResponseWriter, body io.Reader) {
+	flusher := http.NewResponseController(w)
+	_ = flusher.Flush()
+	buf := make([]byte, 32<<10)
+	for {
+		n, err := body.Read(buf)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				panic(http.ErrAbortHandler)
+			}
+			_ = flusher.Flush()
+		}
+		if err == io.EOF {
+			return
+		}
+		if err != nil {
+			panic(http.ErrAbortHandler)
+		}
+	}
+}
