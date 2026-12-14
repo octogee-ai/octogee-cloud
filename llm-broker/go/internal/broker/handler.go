@@ -14,7 +14,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -48,38 +48,15 @@ const (
 var (
 	tokenGatewayPrefixRe = regexp.MustCompile(`^ogk_([a-zA-Z0-9-]+)_`)
 
-	allowedAnthropicEndpoints = map[string]struct{}{
-		"GET /v1/models":                 {},
-		"POST /v1/messages":              {},
-		"POST /v1/messages/count_tokens": {},
+	// The catalog exposes route order. Keep the declarations in wire order.
+	allowedEndpointsByProvider = map[model.ModelBrokerProvider][]string{
+		model.ProviderAnthropic:  {"GET /v1/models", "POST /v1/messages", "POST /v1/messages/count_tokens"},
+		model.ProviderOpenRouter: {"GET /v1/models", "POST " + chatCompletionsPath},
+		model.ProviderVertex:     {"GET /v1/models", "POST /v1/messages", "POST " + chatCompletionsPath},
+		model.ProviderOpenAI:     {"GET /v1/models", "POST " + chatCompletionsPath, "POST /v1/responses"},
+		model.ProviderMeta:       {"POST /v1/responses"},
 	}
-	allowedOpenRouterEndpoints = map[string]struct{}{
-		"GET /v1/models":              {},
-		"POST " + chatCompletionsPath: {},
-	}
-	allowedVertexEndpoints = map[string]struct{}{
-		"GET /v1/models":              {},
-		"POST /v1/messages":           {},
-		"POST " + chatCompletionsPath: {},
-	}
-	allowedOpenAIModelEndpoints = map[string]struct{}{
-		"GET /v1/models":              {},
-		"POST " + chatCompletionsPath: {},
-		"POST /v1/responses":          {},
-	}
-	allowedOpenAIEmbeddingEndpoints = map[string]struct{}{
-		"POST /v1/embeddings": {},
-	}
-	allowedMetaEndpoints = map[string]struct{}{
-		"POST /v1/responses": {},
-	}
-	allowedEndpointsByProvider = map[model.ModelBrokerProvider]map[string]struct{}{
-		model.ProviderAnthropic:  allowedAnthropicEndpoints,
-		model.ProviderOpenRouter: allowedOpenRouterEndpoints,
-		model.ProviderVertex:     allowedVertexEndpoints,
-		model.ProviderOpenAI:     allowedOpenAIModelEndpoints,
-		model.ProviderMeta:       allowedMetaEndpoints,
-	}
+	allowedOpenAIEmbeddingEndpoints = []string{"POST /v1/embeddings"}
 
 	forbiddenResponseHeaders = map[string]struct{}{
 		"connection":          {},
@@ -373,26 +350,19 @@ func extractBrokerAuthToken(r *http.Request) string {
 func isAllowedEndpoint(method, pathname string) bool {
 	key := strings.ToUpper(method) + " " + pathname
 	for _, set := range allowedEndpointsByProvider {
-		if _, ok := set[key]; ok {
+		if slices.Contains(set, key) {
 			return true
 		}
 	}
-	_, ok := allowedOpenAIEmbeddingEndpoints[key]
-	return ok
+	return slices.Contains(allowedOpenAIEmbeddingEndpoints, key)
 }
 
 func isProviderAllowedEndpoint(record model.ModelBrokerTokenRecord, method, pathname string) bool {
 	key := strings.ToUpper(method) + " " + pathname
 	if record.Purpose == model.PurposeEmbeddings {
-		_, ok := allowedOpenAIEmbeddingEndpoints[key]
-		return record.Provider == model.ProviderOpenAI && ok
+		return record.Provider == model.ProviderOpenAI && slices.Contains(allowedOpenAIEmbeddingEndpoints, key)
 	}
-	set, ok := allowedEndpointsByProvider[record.Provider]
-	if !ok {
-		return false
-	}
-	_, allowed := set[key]
-	return allowed
+	return slices.Contains(allowedEndpointsByProvider[record.Provider], key)
 }
 
 func (h *BrokerHandler) providerConfigured(p model.ModelBrokerProvider) bool {
@@ -641,18 +611,12 @@ func (h *BrokerHandler) handleCatalog(w http.ResponseWriter, r *http.Request) {
 	}
 	routeSet := allowedEndpointsByProvider[record.Provider]
 	routes := make([]catalogRoute, 0, len(routeSet))
-	for route := range routeSet {
+	for _, route := range routeSet {
 		parts := strings.SplitN(route, " ", 2)
 		if len(parts) == 2 {
 			routes = append(routes, catalogRoute{Method: parts[0], Path: parts[1]})
 		}
 	}
-	sort.Slice(routes, func(i, j int) bool {
-		if routes[i].Method != routes[j].Method {
-			return routes[i].Method < routes[j].Method
-		}
-		return routes[i].Path < routes[j].Path
-	})
 	var agentID any
 	if record.Trace != nil && record.Trace.AgentID != nil {
 		agentID = *record.Trace.AgentID
