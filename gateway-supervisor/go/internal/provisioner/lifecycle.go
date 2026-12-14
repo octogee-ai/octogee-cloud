@@ -33,8 +33,8 @@ const (
 	NeedsFullAttachFingerprint        = "__octogee_needs_full_attach__"
 	pendingCloneFingerprintPrefix     = "__octogee_pending_clone__:"
 	pendingImportFingerprintPrefix    = "__octogee_pending_import__:"
-	MountedMarkerFile                 = ".mounted"
-	MigratingInPinFile                = ".migrating-in.json"
+	MountedMarkerFile                 = ".system/.mounted"
+	MigratingInPinFile                = ".system/.migrating-in"
 	MigratingInPinTTLMs               = 10 * 60 * 1000
 	BrokerProfileRetryInterval        = 20 * time.Second
 	BrokerTokenRefreshSkew            = 5 * time.Minute
@@ -128,11 +128,21 @@ func WriteMountedMarker(customersDir, slug string) error {
 	if !identity.IsValidUsername(slug) {
 		return errors.New("invalid slug")
 	}
-	dir := filepath.Join(customersDir, slug)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	return writeMigrationMarker(customersDir, slug, MountedMarkerFile, time.Now())
+}
+
+func writeMigrationMarker(customersDir, slug, rel string, now time.Time) error {
+	path := filepath.Join(customersDir, slug, rel)
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err
 	}
-	return atomicfile.WriteFileStrictAtomically(filepath.Join(dir, MountedMarkerFile), []byte("1\n"), 0o600)
+	if fi, err := os.Lstat(filepath.Dir(path)); err != nil || !fi.IsDir() {
+		return errors.New("invalid marker directory")
+	}
+	if err := atomicfile.WriteFileStrictAtomically(path, nil, 0600); err != nil {
+		return err
+	}
+	return os.Chtimes(path, now, now)
 }
 
 func ClearMountedMarker(customersDir, slug string) {
@@ -146,29 +156,15 @@ func IsMigratingInPinned(customersDir, slug string, ttlMs int64, nowMs int64) bo
 	if !identity.IsValidUsername(slug) {
 		return false
 	}
-	raw, err := os.ReadFile(filepath.Join(customersDir, slug, MigratingInPinFile))
-	if err != nil {
-		return false
-	}
-	var rec struct {
-		PinnedAt int64 `json:"pinnedAt"`
-	}
-	if json.Unmarshal(raw, &rec) != nil || rec.PinnedAt <= 0 {
-		return false
-	}
-	return nowMs-rec.PinnedAt <= ttlMs
+	stat, err := os.Lstat(filepath.Join(customersDir, slug, MigratingInPinFile))
+	return err == nil && stat.Mode().IsRegular() && nowMs-stat.ModTime().UnixMilli() < ttlMs
 }
 
 func WriteMigratingInPin(customersDir, slug string, nowMs int64) error {
 	if !identity.IsValidUsername(slug) {
 		return errors.New("invalid slug")
 	}
-	dir := filepath.Join(customersDir, slug)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	b, _ := json.Marshal(map[string]int64{"pinnedAt": nowMs})
-	return atomicfile.WriteFileStrictAtomically(filepath.Join(dir, MigratingInPinFile), b, 0o600)
+	return writeMigrationMarker(customersDir, slug, MigratingInPinFile, time.UnixMilli(nowMs))
 }
 
 func clearMigratingInPin(customersDir, slug string) error {
@@ -947,16 +943,17 @@ func (l *LifecycleService) GetMountObservedSlugs() []string {
 	dirs := ListLocalUserDirs(l.CustomersDir)
 	var out []string
 	for _, slug := range dirs {
-		if l.Isolated {
-			if l.IsConfiguredUser(slug) && l.ConfiguredUserOverlayPresent(slug) &&
-				HasMountedMarker(l.CustomersDir, slug) && l.hasWorkspaceGitDir(slug) {
-				out = append(out, slug)
-			}
+		if !HasMountedMarker(l.CustomersDir, slug) {
 			continue
 		}
-		if UserDefaultAgentWiredInOpenClawConfig(l.OpenClawConfig, slug) &&
-			HasMountedMarker(l.CustomersDir, slug) &&
-			l.hasWorkspaceGitDir(slug) {
+		if l.Isolated {
+			if !l.ConfiguredUserOverlayPresent(slug) {
+				continue
+			}
+		} else if !UserDefaultAgentWiredInOpenClawConfig(l.OpenClawConfig, slug) {
+			continue
+		}
+		if l.hasCanonicalWorkspace(context.Background(), slug) {
 			out = append(out, slug)
 		}
 	}
@@ -1168,7 +1165,14 @@ func (l *LifecycleService) ReconcileOnce(ctx context.Context) error {
 		if ctx.Err() != nil {
 			break
 		}
-		l.evictSlug(ctx, slug)
+		if err := l.evictSlug(ctx, slug, func() error {
+			if IsMigratingInPinned(l.CustomersDir, slug, MigratingInPinTTLMs, time.Now().UnixMilli()) {
+				return staleSource
+			}
+			return nil
+		}); err != nil {
+			l.Log(fmt.Sprintf("[reconcile] %s: evict %s failed: %v", l.GatewayID, slug, err))
+		}
 	}
 	return nil
 }
@@ -1602,43 +1606,66 @@ func (l *LifecycleService) WaitForAccountHealthy(ctx context.Context, slug strin
 	}
 }
 
-func (l *LifecycleService) evictSlug(ctx context.Context, slug string) {
+func (l *LifecycleService) evictSlug(ctx context.Context, slug string, current func() error) error {
+	if l.Isolated || l.RPC == nil || l.Runtime == nil || !l.beginEviction(slug) {
+		return errRefuseStage
+	}
+	defer l.endEviction(slug)
+	// A shared gateway may evict only after its slug binding is gone.
+	// Recheck just this binding instead of loading every account and token.
+	check := func() error {
+		if err := current(); err != nil {
+			return err
+		}
+		uid, err := l.Broker.Base.UIDForSlug(ctx, slug)
+		if err != nil {
+			return err
+		}
+		if uid != "" {
+			return staleSource
+		}
+		return nil
+	}
 	l.Runtime.BeginProvisioning()
 	defer l.Runtime.FinishProvisioning()
-
-	if l.IsConfiguredUser(slug) {
-		ClearMountedMarker(l.CustomersDir, slug)
-		_ = clearMigratingInPin(l.CustomersDir, slug)
-		l.Runtime.UnmarkMounted(slug)
-		return
+	if err := check(); err != nil {
+		return err
 	}
-	uid, _ := l.Broker.Base.UIDForSlug(ctx, slug)
-	cfgRes, err := l.RPC.ConfigGet(ctx)
-	if err == nil {
-		for _, id := range sysconfig.AgentIDsFromConfigMap(asMap(cfgRes.Config)) {
-			if sysconfig.AgentIDBelongsToSlug(id, slug) {
-				if err := l.RPC.AgentsDelete(ctx, id, false); err != nil && !IsAgentNotFoundRPCError(err) {
-					l.Log(fmt.Sprintf("[reconcile] %s: evict failed deleting agent %s: %v", l.GatewayID, id, err))
-					return
-				}
-			}
-		}
-		_, _ = ApplyConfigPatch(ctx, ApplyConfigPatchArgs{
-			LogPrefix: fmt.Sprintf("[remove:%s] ", slug),
-			BuildPatch: func(current any) (any, error) {
-				patch := BuildRemoveUserAccountsPatch(current, []string{slug})
-				patch["bindings"] = MergeUserBindings(asMap(current)["bindings"], []string{slug}, nil)
-				return patch, nil
-			},
-			BuildReplacePaths: func(current any) []string {
-				return UserConfigReplacePaths(current, slug)
-			},
-		}, ApplyConfigPatchOptions{RPC: l.RPC, Cache: l.ConfigCache, Log: l.Log})
+	if err := l.detachDepartingAgents(ctx, slug); err != nil {
+		return err
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	if err := l.removeSlugConfig(ctx, slug); err != nil {
+		return err
+	}
+	if err := check(); err != nil {
+		return err
 	}
 	if err := RemoveDepartedUserFileState(l.OpenClawDir, slug, l.Log); err != nil {
-		l.Log(fmt.Sprintf("[reconcile] %s: remove state failed for %s: %v", l.GatewayID, slug, err))
-		return
+		return err
 	}
+	l.forgetEvicted(slug)
+	return nil
+}
+
+func (l *LifecycleService) removeSlugConfig(ctx context.Context, slug string) error {
+	_, err := ApplyConfigPatch(ctx, ApplyConfigPatchArgs{
+		LogPrefix: fmt.Sprintf("[remove:%s] ", slug),
+		BuildPatch: func(current any) (any, error) {
+			patch := BuildRemoveUserAccountsPatch(current, []string{slug})
+			patch["bindings"] = MergeUserBindings(asMap(current)["bindings"], []string{slug}, nil)
+			return patch, nil
+		},
+		BuildReplacePaths: func(current any) []string {
+			return UserConfigReplacePaths(current, slug)
+		},
+	}, ApplyConfigPatchOptions{RPC: l.RPC, Cache: l.ConfigCache, Log: l.Log})
+	return err
+}
+
+func (l *LifecycleService) forgetEvicted(slug string) {
 	ClearMountedMarker(l.CustomersDir, slug)
 	l.Runtime.UnmarkMounted(slug)
 	l.mu.Lock()
@@ -1647,9 +1674,6 @@ func (l *LifecycleService) evictSlug(ctx context.Context, slug string) {
 	delete(l.cloneRetry, slug)
 	delete(l.permanentConfigPatchRetry, slug)
 	l.mu.Unlock()
-	if uid != "" {
-		_ = l.Broker.SetMounted(ctx, uid, false)
-	}
 	l.Log(fmt.Sprintf("[reconcile] %s: evicted %s", l.GatewayID, slug))
 }
 
@@ -1714,21 +1738,19 @@ func OpenClawProcessReport(l *LifecycleService) map[string]any {
 	if err != nil || state == nil {
 		return map[string]any{"state": "unavailable", "migrationId": nil}
 	}
-	configured := l.ConfiguredUserOverlayPresent(l.BuilderSlug)
-	if !configured {
-		if state.Mode == "held" && state.Phase == "held" {
-			return map[string]any{"state": "held", "migrationId": nullableString(state.MigrationID)}
-		}
-		return nil
+	prelaunch, err := IsolatedPrelaunchState(l, state)
+	if err != nil {
+		return map[string]any{"state": "unavailable", "migrationId": nil}
 	}
-	prelaunch := "starting"
-	if state.Mode == "held" {
-		prelaunch = "held"
-		if state.Role == "target" && l.ConfiguredUserOverlayPresent(l.BuilderSlug) && HasMountedMarker(l.CustomersDir, l.BuilderSlug) {
-			prelaunch = "hydrated"
+	if prelaunch == "none" {
+		if state.Mode != "held" || state.Phase != "held" || l.LookupEnv == nil || l.LookupEnv("OCTOGEE_DURABLE_REBUILD_HELD") != "true" {
+			return nil
 		}
-	} else if state.Phase == "running" {
-		prelaunch = "serving"
+		held, err := sysconfiglease.IsSystemConfigRuntimeProjection(l.OpenClawDir, l.BuilderSlug)
+		if err != nil || !held {
+			return nil
+		}
+		prelaunch = "held"
 	}
 	return map[string]any{
 		"state":       prelaunch,
@@ -1754,12 +1776,12 @@ func IsolatedPrelaunchState(l *LifecycleService, observed *surgeopenclaw.GateSta
 		if err != nil {
 			return "", err
 		}
-		if state == nil {
-			return "none", nil
-		}
+	}
+	if state == nil || l.LookupEnv == nil || state.PodUID == "" || state.PodUID != l.LookupEnv("POD_UID") {
+		return "", errFresh
 	}
 	if state.Mode == "held" {
-		if state.Role == "target" && HasMountedMarker(l.CustomersDir, l.BuilderSlug) {
+		if state.Role == "target" && state.Slug == l.BuilderSlug && HasMountedMarker(l.CustomersDir, l.BuilderSlug) && l.hasCanonicalWorkspace(context.Background(), l.BuilderSlug) {
 			return "hydrated", nil
 		}
 		return "held", nil
@@ -1865,3 +1887,31 @@ func AssertHeldSourceNotFenced(lease *sysconfiglease.SyncLease) {
 
 var _ = runtimerestore.OpenClawStateRoot
 var _ = http.StatusOK
+
+func (m *MigrationHTTPState) clearInheritedMount(ctx context.Context) error {
+	l := m.Lifecycle
+	if l == nil || !l.ConfiguredUserOverlayPresent(l.BuilderSlug) || !HasMountedMarker(l.CustomersDir, l.BuilderSlug) {
+		return nil
+	}
+	// The volume can outlive the pod. An inherited marker does not prove
+	// the user has been attached to this held process. Never clear a marker
+	// owned by an active transfer, a running child, or an unverified gate.
+	check, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	state, err := m.processCommand(check, surgeopenclaw.MigrationRequest{Slug: l.BuilderSlug, TargetPodUID: m.LookupEnv("POD_UID")}, "status")
+	if err != nil {
+		return err
+	}
+	if state.Role != "normal" || state.Mode != "held" || state.Phase != "held" {
+		return nil
+	}
+	marker := filepath.Join(l.CustomersDir, l.BuilderSlug, MountedMarkerFile)
+	if err := runtimerestore.AssertUserStorePath(m.OpenClawDir, marker); err != nil {
+		return err
+	}
+	if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	m.Runtime.UnmarkMounted(l.BuilderSlug)
+	return nil
+}

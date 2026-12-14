@@ -1,0 +1,191 @@
+package provisioner
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/mmsecrets"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/surgeopenclaw"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfiglease"
+)
+
+type assignedRPC struct {
+	deliveryRPC
+	failChannel bool
+}
+
+func (a *assignedRPC) ConfigPatch(_ context.Context, patch any, base string, paths []string) (ConfigPatchResult, error) {
+	if base != "hash" {
+		return ConfigPatchResult{}, errRefuseStage
+	}
+	a.patches++
+	a.cfg = patch
+	return ConfigPatchResult{OK: true, Config: patch, Hash: "after"}, nil
+}
+func (a *assignedRPC) ChannelsStart(ctx context.Context, channel, id string) (bool, error) {
+	if a.failChannel {
+		return false, errRefuseStage
+	}
+	return a.deliveryRPC.ChannelsStart(ctx, channel, id)
+}
+
+func TestResumeCommittedSettingsOnlyAfterAssignment(t *testing.T) {
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	root := t.TempDir()
+	repo := sysconfig.SystemConfigDir(root)
+	check(os.MkdirAll(repo, 0700))
+	fixture := filepath.Join(root, "fixture")
+	check(os.WriteFile(fixture, []byte("fixture"), 0600))
+	when := int64(1700000000000)
+	_, err := identity.WriteUserClaim(root, identity.UserClaimRecord{SchemaVersion: 1, GatewayID: "gw", OwnerUID: "u1", BuilderSlug: "alice", ClaimedAt: when, OverlayAppliedAt: &when})
+	check(err)
+	_, err = sysconfiglease.DisableSystemConfigWatch(t.Context(), root, "alice", sysconfiglease.WatchFenceOptions{RuntimeProjection: true})
+	check(err)
+	file := filepath.Join(repo, sysconfig.OpenClawConfigFilename)
+	check(os.WriteFile(file, []byte(`{"cron":{"enabled":false},"talk":{"agentId":"octogee-alice-coach"},"channels":{"telegram":{"enabled":false},"mattermost":{"enabled":true}}}`), 0600))
+	for _, args := range [][]string{{"init", "-q"}, {"add", sysconfig.OpenClawConfigFilename}, {"-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--no-gpg-sign", "-qm", "settings"}} {
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Dir = repo
+		if out, e := cmd.CombinedOutput(); e != nil {
+			t.Fatal(e, string(out))
+		}
+	}
+	check(os.WriteFile(file, []byte(`{"cron":{"enabled":true}}`), 0600))
+	var fenced atomic.Bool
+	var provisioned, resumed atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/internal/fleet/uid-for-slug":
+			fmt.Fprint(w, `{"uid":"u1"}`)
+		case "/internal/fleet/user-snapshot":
+			fmt.Fprintf(w, `{"user":{"uid":"u1","slug":"alice","gatewayId":"gw","status":"complete","persona":null,"planInputs":{},"contextTemplateKey":"fixture","runtimeMutationFenced":%t}}`, fenced.Load())
+		case "/internal/fleet/assignment-roster":
+			fmt.Fprint(w, `{"assignments":[{"uid":"u1","epoch":1,"state":"serving"}]}`)
+		case "/internal/fleet/provisioned":
+			provisioned.Add(1)
+			w.WriteHeader(204)
+		case "/internal/openclaw/voice/v1/migration":
+			var body map[string]string
+			if json.NewDecoder(r.Body).Decode(&body) != nil || body["slug"] != "alice" || body["operationId"] != "mig-test" || body["phase"] != "resume" || r.Header.Get("Authorization") != "Bearer fixture" {
+				w.WriteHeader(400)
+				return
+			}
+			resumed.Add(1)
+			fmt.Fprint(w, `{"activeCalls":0}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	env := map[string]string{"OPENCLAW_DIR": root, "GATEWAY_CLASS": "isolated", "GATEWAY_ID": "gw", "OPENCLAW_CONTROL_IDENTITY": "per-user", "OPENCLAW_VERSION": "2026.7.2", "API_PUBLIC_URL": "https://api.example.invalid", "OPENROUTER_BASE_URL": "http://llm-broker:3010/v1", "PLATFORM_OPENAI_BASE_URL": "http://llm-broker:3010/v1", "OCTOGEE_API_SA_TOKEN_PATH": fixture, "OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH": fixture, "FLEET_BROKER_URL": srv.URL, "OCTOGEE_API_URL": srv.URL, "GATEWAY_EDGE_INTERNAL_URL": srv.URL, "OPENCLAW_GATEWAY_TOKEN": "fixture", "POD_UID": "pod"}
+	lookup := func(k string) string { return env[k] }
+	pub, key := testEd25519Pair(t)
+	rpc := &assignedRPC{}
+	rpc.cfg = map[string]any{"channels": map[string]any{"mattermost": map[string]any{"accounts": map[string]any{"alice-coach": map[string]any{"enabled": false}}}}}
+	m := &MigrationHTTPState{GatewayID: "gw", OpenClawDir: root, PublicKey: pub, LookupEnv: lookup, RPC: rpc, ProcessGate: surgeopenclaw.NewGate(root, nil), Lifecycle: &LifecycleService{GatewayID: "gw", OpenClawDir: root, Isolated: true, BuilderSlug: "alice", Broker: NewProvisionerBroker("gw", "rev", lookup, srv.Client())}}
+	call := signedTransferCall(t, key)
+	body := map[string]any{"slug": "alice", "role": "target", "migrationId": "mig-test"}
+	fenced.Store(true)
+	call(m, "resume", body, 409)
+	if rpc.patches != 0 {
+		t.Fatal("unassigned target configured")
+	}
+	fenced.Store(false)
+	if _, err = m.resumeAssigned(t.Context(), "alice", "mig-test", 2); err == nil {
+		t.Fatal("stale epoch accepted")
+	}
+	fence, err := sysconfiglease.ReadSystemConfigWatchFence(root)
+	check(err)
+	_, err = sysconfiglease.DisableSystemConfigWatch(t.Context(), root, "alice", sysconfiglease.WatchFenceOptions{})
+	check(err)
+	if err = sysconfiglease.EnableSystemConfigWatch(t.Context(), root, "alice", fence); err == nil {
+		t.Fatal("released new watch generation")
+	}
+	rpc.failChannel = true
+	call(m, "resume", body, 409)
+	if v, err := sysconfiglease.IsSystemConfigRuntimeProjection(root, "alice"); !v || err != nil || provisioned.Load() != 0 || resumed.Load() != 0 {
+		t.Fatal("channel failure released projection")
+	}
+	rpc.failChannel = false
+	call(m, "resume", body, 200)
+	if v, err := sysconfiglease.IsSystemConfigRuntimeProjection(root, "alice"); v || err != nil || provisioned.Load() != 1 || resumed.Load() != 1 {
+		t.Fatal("incomplete activation")
+	}
+	if rpc.patches != 1 || asMap(asMap(rpc.cfg)["cron"])["enabled"] != false || asMap(asMap(asMap(rpc.cfg)["channels"])["telegram"])["enabled"] != false || asMap(mattermostAccounts(rpc.cfg)["alice-coach"])["enabled"] != true {
+		t.Fatal("committed effects not honored")
+	}
+}
+
+func TestActivationPolicy(t *testing.T) {
+	const coachID = "alice-coach"
+	owner, channel := "abcdefghijklmnopqrstuvwxyz", "zyxwvutsrqponmlkjihgfedcba"
+	u := &BrokerUserSnapshot{Slug: "alice", CustomerMMUserID: &owner, Channels: []ChannelBinding{{Scope: "workspace", Kind: "coach-dm", ChannelID: channel}}}
+	ref, err := mmsecrets.SecretRef(coachID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coach := map[string]any{"botToken": ref.AsMap(), "groupAllowFrom": []any{owner}, "dmPolicy": "disabled", "groupPolicy": "open"}
+	current := map[string]any{"channels": map[string]any{"mattermost": map[string]any{"accounts": map[string]any{coachID: coach, "bob-coach": map[string]any{}}}}}
+	for _, tc := range []struct {
+		name             string
+		desired          map[string]any
+		rebuild, mention bool
+	}{
+		{"shared", nil, false, false},
+		{"accepted", map[string]any{}, false, true},
+		{"rebuild", map[string]any{"talk": map[string]any{"agentId": "other"}}, true, true},
+		{"existing", map[string]any{"channels": map[string]any{"mattermost": map[string]any{"requireMention": true}}}, false, false},
+	} {
+		patch, e := resumeEffects(current, u, tc.desired, tc.rebuild)
+		accounts := mattermostAccounts(patch)
+		groups := asMap(asMap(accounts[coachID])["groups"])
+		if e != nil || accounts["bob-coach"] != nil || tc.mention != (asMap(groups[channel])["requireMention"] == false) || tc.rebuild && patch["talk"] != nil {
+			t.Errorf("%s: unexpected policy result", tc.name)
+		}
+	}
+}
+
+func TestVoiceHandoffRefusesMissingActiveCount(t *testing.T) {
+	var valid atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]string
+		if json.NewDecoder(r.Body).Decode(&req) != nil || req["phase"] != "hold" {
+			w.WriteHeader(400)
+			return
+		}
+		if valid.Load() {
+			fmt.Fprint(w, `{"activeCalls":0}`)
+		} else {
+			fmt.Fprint(w, `{}`)
+		}
+	}))
+	defer srv.Close()
+	m := &MigrationHTTPState{LookupEnv: func(k string) string {
+		if k == "GATEWAY_EDGE_INTERNAL_URL" {
+			return srv.URL
+		}
+		return "fixture"
+	}}
+	if _, err := m.drainVoice(t.Context(), "alice", "mig-test"); err == nil {
+		t.Fatal("missing count treated as drained")
+	}
+	valid.Store(true)
+	if n, err := m.drainVoice(t.Context(), "alice", "mig-test"); err != nil || n != 0 {
+		t.Fatal(n, err)
+	}
+}

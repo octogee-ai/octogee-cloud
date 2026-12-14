@@ -14,6 +14,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/atomicfile"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 )
 
 type doctorOutput struct{ stdout, stderr []byte }
@@ -76,7 +77,7 @@ func (d *sourceDoctor) descriptor(ctx context.Context, private, id string, env [
 	}
 	found, present := report["foundVersion"]
 	v, _ := report["targetVersion"].(float64)
-	if report["schema"] != "openclaw.agent-schema-preflight.v1" || report["agentId"] != id || report["databasePath"] != file || report["status"] != "indeterminate" || !present || found != nil || report["requiresWrite"] != false || positiveVersion(v) == 0 {
+	if report["schema"] != "openclaw.agent-schema-preflight.v1" || report["agentId"] != id || report["databasePath"] != file || report["status"] != "indeterminate" || !present || found != nil || report["requiresWrite"] != false || runtimerestore.PositiveSchemaVersion(v) == 0 {
 		return 0, errors.New("OpenClaw agent descriptor does not match the installed artifact")
 	}
 	return int(v), nil

@@ -1,6 +1,10 @@
 package main
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/provisioner"
+)
 
 func TestResolveDispatch(t *testing.T) {
 	supported := []string{
@@ -42,6 +46,12 @@ func TestResolveDispatch(t *testing.T) {
 		"pre-boot-config",
 	}
 
+	unsupportedNames := []string{"unported-entrypoint", ""}
+	if provisioner.NativeRunner {
+		supported = append(supported, "provisioner")
+	} else {
+		unsupportedNames = append(unsupportedNames, "provisioner")
+	}
 	for _, name := range supported {
 		_, _, code, hasFn := resolveDispatch([]string{"/usr/local/bin/octogee-supervisor", "--supports", name})
 		if hasFn || code != 0 {
@@ -59,7 +69,7 @@ func TestResolveDispatch(t *testing.T) {
 		}
 	}
 
-	for _, unsupported := range []string{"unported-entrypoint", "provisioner", ""} {
+	for _, unsupported := range unsupportedNames {
 		_, _, code, hasFn := resolveDispatch([]string{"octogee-supervisor", "--supports", unsupported})
 		if hasFn || code != 1 {
 			t.Fatalf("--supports %q: got code=%d hasFn=%v, want code=1 hasFn=false", unsupported, code, hasFn)

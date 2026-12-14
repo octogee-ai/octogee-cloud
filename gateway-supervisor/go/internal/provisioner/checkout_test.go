@@ -87,7 +87,7 @@ func TestBrokeredCheckout(t *testing.T) {
 		}
 	}
 	project := filepath.Join(workspace, "projects", "app")
-	if !l.hasWorkspaceGitDir("alice") || git(project, "branch", "--show-current") != "octogee-"+id || git(workspace, "status", "--porcelain", "--untracked-files=no") != "" {
+	if !l.hasCanonicalWorkspace(ctx, "alice") || git(project, "branch", "--show-current") != "octogee-"+id || git(workspace, "status", "--porcelain", "--untracked-files=no") != "" {
 		t.Fatal("incorrect workspace checkout")
 	}
 	if _, err := os.Stat(filepath.Join(workspace, "projects", "pending")); !os.IsNotExist(err) {

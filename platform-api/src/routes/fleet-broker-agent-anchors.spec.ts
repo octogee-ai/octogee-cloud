@@ -56,6 +56,7 @@ const ARCHIVED = { agentId: "octogee-alice-proj-shelved-coach", storeId: "1b7e0f
 
 async function fixture(options: Options = {}) {
   const documents = new RecordingDocuments({
+    "workspaces/alice/projects/shelved": { ownerUid: UID, agent: {}, commercialLifecycle: { status: "archived" } },
     [`gateways/${GATEWAY}`]: { ...ROOT, ...(options.allocated ? { allocation: ALLOCATION } : {}), ...options.root },
     [`gateways/${TARGET}`]: { ...ROOT, gatewayId: TARGET, gatewayClass: "shared", imageProfile: "shared", ownerUid: null, builderSlug: null },
     [`users/${UID}`]: { username: "alice", provisioning: { openclaw: { gatewayId: options.mirrorGatewayId ?? GATEWAY, slug: "alice" } } },
@@ -253,6 +254,7 @@ describe("an isolated source's anchor read at pre-sync, before quiesce", () => {
     const response = await read(outbound);
     expect(response.status, JSON.stringify(response.body)).toBe(200);
     expect(response.body.anchors).toEqual([ANCHOR, ARCHIVED]);
+    expect(response.body.archivedAgentIds).toEqual([ARCHIVED.agentId]);
     await report(outbound).expect(403);
   });
 
@@ -269,6 +271,7 @@ describe("an isolated source's anchor read at pre-sync, before quiesce", () => {
     const response = await read(outbound);
     expect(response.status, JSON.stringify(response.body)).toBe(200);
     expect(response.body.anchors).toEqual([ANCHOR, ARCHIVED]);
+    expect(response.body.archivedAgentIds).toEqual([ARCHIVED.agentId]);
   });
 });
 
