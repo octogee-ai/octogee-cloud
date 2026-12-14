@@ -169,13 +169,6 @@ func uidFromRequest(r *http.Request) string {
 	return uid
 }
 
-var gitHardeningPins = []string{
-	"-c", "core.symlinks=false",
-	"-c", "core.hooksPath=/dev/null",
-	"-c", "protocol.file.allow=never",
-	"-c", "protocol.ext.allow=never",
-}
-
 func isValidGatewayID(v string) bool {
 	return auth.IsValidGatewayID(v)
 }
