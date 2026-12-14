@@ -774,7 +774,7 @@ func New(cfg Config) (*Server, error) {
 				return
 			}
 
-			if _, sub, ok := matchOpenClawControlPath(p); ok && strings.HasPrefix(sub, "/openclaw/mobile/") {
+			if _, sub, ok := matchOpenClawControlPath(p); ok && controlSurface != nil && strings.HasPrefix(sub, "/openclaw/mobile/") {
 				if r.Method == http.MethodPost && strings.HasSuffix(sub, "/setup") && strings.Count(sub, "/") == 4 {
 					mobileSetupH.ServeHTTP(w, r)
 				} else {

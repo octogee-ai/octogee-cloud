@@ -103,6 +103,11 @@ func AttachSocket(router *ws.UpgradeRouter, opts SocketOptions) {
 			})
 			return nil
 		},
+		OnAcceptFailed: func(r *http.Request) {
+			if value, ok := pending.LoadAndDelete(r); ok {
+				value.(admitted).release()
+			}
+		},
 		OnUpgrade: func(conn *ws.Conn, r *http.Request, _ string) {
 			value, ok := pending.LoadAndDelete(r)
 			if !ok {
