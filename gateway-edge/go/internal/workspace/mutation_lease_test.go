@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/workspacelease"
 )
 
 const supervisorMutationLock = "octogee.workspace-mutation.lock"
@@ -131,5 +133,58 @@ func TestWorkspaceMutationLeaseRequiresGitMetadata(t *testing.T) {
 	if release, ok := AcquireWorkspaceMutationLease(bare); ok {
 		release()
 		t.Fatal("checkout leased without a lock")
+	}
+}
+
+func TestClonePublishesWithExplicitRootLease(t *testing.T) {
+	// Stub Git entirely offline. Only create the staging checkout that clone
+	// would have made. Publication and both sides of the lease are real.
+	bin := t.TempDir()
+	const git = `#!/bin/sh
+for arg; do
+ case "$arg" in
+ clone) clone=yes ;;
+ config) exit 0 ;;
+ esac
+done
+[ "$clone" = yes ] && /bin/mkdir "$arg/.git"
+`
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(git), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	for _, state := range []string{"missing", "placeholder"} {
+		t.Run(state, func(t *testing.T) {
+			l := newLeaseLayout(t)
+			t.Setenv("CUSTOMERS_DIR", filepath.Join(t.TempDir(), "customers"))
+			if state == "missing" {
+				if err := os.Remove(l.project); err != nil {
+					t.Fatal(err)
+				}
+			}
+			clone := func() (string, error) {
+				return CloneGithubProjectCheckout(t.Context(), l.customers, "alice", "demo", "example", "demo", "fixture")
+			}
+			lease, err := workspacelease.Acquire(l.project, l.customers)
+			if err != nil || lease == nil {
+				t.Fatalf("supervisor lease: %v", err)
+			}
+			status, err := clone()
+			if releaseErr := lease.Release(); releaseErr != nil {
+				t.Fatal(releaseErr)
+			}
+			if status != "" || err == nil || err.Error() != "workspace mutation lease unavailable" || inspectCheckoutState(l.project) != state {
+				t.Fatalf("competing clone changed %s destination: %q, %v", state, status, err)
+			}
+			if status, err = clone(); err != nil || status != "cloned" || inspectCheckoutState(l.project) != "ready" {
+				t.Fatalf("idle clone failed: %q, %v", status, err)
+			}
+			if _, err := os.Stat(filepath.Join(l.projectLockDir, supervisorMutationLock)); !os.IsNotExist(err) {
+				t.Fatalf("mutation lease left behind: %v", err)
+			}
+			if status, err = clone(); err != nil || status != "exists" {
+				t.Fatalf("retry: %q, %v", status, err)
+			}
+		})
 	}
 }

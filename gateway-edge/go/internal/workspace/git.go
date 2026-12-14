@@ -668,11 +668,15 @@ func RequireCheckoutRepository(dir string, repo CheckoutRepository) *GitError {
 }
 
 func AcquireWorkspaceMutationLease(dir string) (func(), bool) {
+	return acquireWorkspaceMutationLease(dir, customersRoot())
+}
+
+func acquireWorkspaceMutationLease(dir, root string) (func(), bool) {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, false
 	}
-	lease, err := workspacelease.Acquire(abs, customersRoot())
+	lease, err := workspacelease.Acquire(abs, root)
 	if err != nil || lease == nil {
 		return nil, false
 	}
@@ -1151,7 +1155,9 @@ func CloneGithubProjectCheckout(ctx context.Context, usersRoot, builderSlug, pro
 		return "", err
 	}
 
-	release, ok := AcquireWorkspaceMutationLease(dest)
+	// The first publication has no checkout metadata. Use the same root
+	// that resolved dest to lock the supervisor's project source switch.
+	release, ok := acquireWorkspaceMutationLease(dest, root)
 	if !ok {
 		return "", errors.New("workspace mutation lease unavailable")
 	}
