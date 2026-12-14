@@ -1653,7 +1653,7 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 
 	modelRef := prebootconfig.DefaultUserAgentModelRef
 	selection := modelconfig.Input{Slug: snap.Slug, Isolated: l.Isolated, Policy: snap.ResolvedPolicy, BuilderDefault: snap.BuilderAgentDefault, House: snap.FreeTierModelRef, System: snap.SystemConfig, Active: snap.BYOTActive}
-	coachName := "Octogee"
+	coachName := "Octo"
 	coachEmoji := "🐙"
 	if snap.CoachIdentity != nil {
 		if n, _ := snap.CoachIdentity["name"].(string); n != "" {
