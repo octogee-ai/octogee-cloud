@@ -32,13 +32,15 @@ type builderHandoff struct {
 var commitSHA = regexp.MustCompile("^[a-f0-9]{40}$")
 
 type builderAdmission struct {
-	preserve     bool
-	resumeSource bool
-	claim        identity.UserClaimRecord
-	req          surgeopenclaw.MigrationRequest
-	held         bool
-	owner        string
-	attempt      string
+	projectSnapshot     *BrokerUserSnapshot
+	githubCheckoutReady map[string]string
+	preserve            bool
+	resumeSource        bool
+	claim               identity.UserClaimRecord
+	req                 surgeopenclaw.MigrationRequest
+	held                bool
+	owner               string
+	attempt             string
 }
 
 func (m *MigrationHTTPState) builderAdmission(ctx context.Context, scope transferScope, c transferClaim) (*builderAdmission, error) {

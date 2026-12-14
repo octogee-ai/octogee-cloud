@@ -118,7 +118,14 @@ func activationPatch(current any, p *sourcetransferstage.SharedProjection, mmURL
 			if prior, ok := old[id]["sandbox"]; ok && b != nil {
 				agent["sandbox"] = sysconfig.CloneValue(prior)
 			}
-			if cwd, _ := asMap(existing["defaults"])["cwd"].(string); cwd != "" {
+			defaults := asMap(existing["defaults"])
+			mode := asMap(agent["sandbox"])["mode"]
+			if mode == nil {
+				mode = asMap(defaults["sandbox"])["mode"]
+			}
+			if b != nil && b.githubCheckoutReady[id] != "" && (mode == nil || mode == "off") {
+				agent["cwd"] = b.githubCheckoutReady[id]
+			} else if cwd, _ := defaults["cwd"].(string); cwd != "" {
 				agent["cwd"] = agent["workspace"]
 			} else if keyed {
 				agent["cwd"] = nil
