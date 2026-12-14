@@ -1252,20 +1252,21 @@ func NewMattermostInteractionHandler(cfg InteractionProxyConfig) (http.HandlerFu
 }
 
 type ProxyConfig struct {
-	GatewayID            string
-	MMInternalURL        string
-	OpenClawGatewayURL   string
-	RuntimeBroker        RuntimeBroker
-	UpgradeGate          *rollroster.UpgradeGate
-	MMResolver           func(ctx context.Context, mmToken string) (string, error)
-	OpenMMUpstream       func(ctx context.Context, url string) (*ws.Conn, error)
-	OpenOCUpstream       func(ctx context.Context, gatewayID string) (*ws.Conn, bool, error)
-	MMRegistry           *MMWSRegistry
-	Metrics              *metrics.EdgeMetrics
-	Logger               *logging.Logger
-	InteractionHandler   http.HandlerFunc
-	GatewayWatchInterval time.Duration
-	Getenv               func(string) string
+	GatewayID               string
+	MMInternalURL           string
+	OpenClawGatewayURL      string
+	RuntimeBroker           RuntimeBroker
+	UpgradeGate             *rollroster.UpgradeGate
+	MMResolver              func(ctx context.Context, mmToken string) (string, error)
+	OpenMMUpstream          func(ctx context.Context, url string) (*ws.Conn, error)
+	OpenOCUpstream          func(ctx context.Context, gatewayID string) (*ws.Conn, bool, error)
+	MMRegistry              *MMWSRegistry
+	Metrics                 *metrics.EdgeMetrics
+	Logger                  *logging.Logger
+	InteractionHandler      http.HandlerFunc
+	GatewayWatchInterval    time.Duration
+	ActivityRecheckInterval time.Duration
+	Getenv                  func(string) string
 }
 
 type ChatProxy struct {
@@ -1290,6 +1291,9 @@ func NewChatProxy(cfg ProxyConfig) *ChatProxy {
 	}
 	if cfg.GatewayWatchInterval <= 0 {
 		cfg.GatewayWatchInterval = 30 * time.Second
+	}
+	if cfg.ActivityRecheckInterval <= 0 {
+		cfg.ActivityRecheckInterval = 30 * time.Second
 	}
 	if cfg.MMResolver == nil && cfg.MMInternalURL != "" {
 		cache := NewMMUserIDCache(cfg.MMInternalURL, nil)
@@ -1556,6 +1560,12 @@ func (p *ChatProxy) bridgeOpenClawWS(
 		}
 	}()
 
+	var activity *activityRPC
+	if redeemed.ActivityConversation != nil {
+		activity = newActivityRPC(upstream)
+		go p.watchActivityConversation(ctx, cancel, browser, activity, redeemed.UID, *redeemed.ActivityConversation)
+	}
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
@@ -1598,6 +1608,9 @@ func (p *ChatProxy) bridgeOpenClawWS(
 				if err := browser.WriteBinary(data); err != nil {
 					return
 				}
+				continue
+			}
+			if activity != nil && activity.deliver(data) {
 				continue
 			}
 			text := string(data)
