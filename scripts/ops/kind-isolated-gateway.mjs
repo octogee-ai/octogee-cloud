@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 
 import {
   coachRoundTrip,
+  gatewayReady,
   command,
   kindDependencies,
   kubectlArgs,
@@ -183,6 +184,24 @@ export async function waitForWorkspaceIdentities(deps, gatewayId, bootBeforePark
     throw new Error(notes.filter(Boolean).join(". "));
   }
   deps.log(`${gatewayId} marked its workspace identities ready for this boot (${runningAt - started}ms to observe a running container, ${deps.clock.now() - runningAt}ms more to observe identities)`);
+}
+
+export async function waitForResumedHome(deps, options, gatewayId, bootBeforePark, marker) {
+  await waitForWorkspaceIdentities(deps, gatewayId, bootBeforePark);
+  if (deps.readGatewayFile(gatewayId, HOME_MARKER) !== marker) {
+    throw new Error(`${gatewayId} lost its home across park and resume: ${HOME_MARKER} no longer holds what was written before park`);
+  }
+  // A retained mount can still be listed while the new process starts its
+  // channels. Require the current rollout and a new, serving Fleet report.
+  const observed = deps.clock.now();
+  await deps.waitForGatewayPod(gatewayId);
+  await waitFor(() => {
+    const listing = deps.fleet(["gateway", "ls"]);
+    const gateway = listing.gateways?.find(entry => entry.gatewayId === gatewayId);
+    return gatewayReady(listing, gatewayId) && Date.parse(gateway.lastHeartbeatAt) >= observed &&
+      Array.isArray(gateway.mountedUsers) && gateway.mountedUsers.includes(options.user);
+  }, { timeoutMs: BOOT_TIMEOUT_MS, intervalMs: 5_000, label: `${gatewayId} to report a fresh serving heartbeat for ${options.user}` }, deps.clock);
+  await waitForUserMount(deps, options, gatewayId);
 }
 
 function fieldText(value) {
@@ -463,11 +482,7 @@ async function serveParkResumeAndRetire(deps, options, { gatewayId, operationId 
   log(`Parked ${gatewayId}; its pod stopped and its home claim stayed Bound`);
 
   deps.fleet(["gateway", "resume", gatewayId, "--apply"]);
-  await waitForWorkspaceIdentities(deps, gatewayId, bootBeforePark);
-  await waitForUserMount(deps, options, gatewayId);
-  if (deps.readGatewayFile(gatewayId, HOME_MARKER) !== marker) {
-    throw new Error(`${gatewayId} lost its home across park and resume: ${HOME_MARKER} no longer holds what was written before park`);
-  }
+  await waitForResumedHome(deps, options, gatewayId, bootBeforePark, marker);
   log(`Resumed ${gatewayId} with its home intact`);
   await waitForDetachedAgent(deps, gatewayId, project.agentId);
   deps.removeGatewayFile(gatewayId, projectWorkspaceFile(options.user, active.slug, "SOUL.md"));
