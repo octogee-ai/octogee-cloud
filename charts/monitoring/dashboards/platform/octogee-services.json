@@ -306,7 +306,7 @@
     {
       "id": 6,
       "type": "row",
-      "title": "Node.js runtime",
+      "title": "Go runtime",
       "collapsed": false,
       "gridPos": {
         "h": 1,
@@ -319,7 +319,7 @@
     {
       "id": 7,
       "type": "timeseries",
-      "title": "Heap used",
+      "title": "Heap allocated",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -331,7 +331,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "nodejs_heap_size_used_bytes{namespace=\"$namespace\",job=~\"octogee-api|gateway-edge\"}",
+          "expr": "go_memstats_alloc_bytes{namespace=\"$namespace\",job=~\"octogee-api|gateway-edge\"}",
           "legendFormat": "{{job}} {{pod}}",
           "refId": "A"
         }
@@ -373,7 +373,7 @@
     {
       "id": 8,
       "type": "timeseries",
-      "title": "Event-loop lag p99",
+      "title": "Goroutines",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -385,14 +385,14 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "nodejs_eventloop_lag_p99_seconds{namespace=\"$namespace\",job=~\"octogee-api|gateway-edge\"}",
+          "expr": "go_goroutines{namespace=\"$namespace\",job=~\"octogee-api|gateway-edge\"}",
           "legendFormat": "{{job}} {{pod}}",
           "refId": "A"
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "s",
+          "unit": "short",
           "custom": {
             "drawStyle": "line",
             "fillOpacity": 10,
