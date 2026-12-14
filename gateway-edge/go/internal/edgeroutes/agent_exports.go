@@ -86,14 +86,11 @@ type AgentExportsConfig struct {
 }
 
 func AuthoredAgentPath(name string, defaultAgentWorkspace bool) bool {
-	if name == "" || strings.Contains(name, "..") || strings.HasPrefix(name, "/") || strings.ContainsRune(name, '\\') {
+	if !allowedImportWorkspacePath(name) {
 		return false
 	}
 	parts := strings.Split(name, "/")
-	if defaultAgentWorkspace && strings.ToLower(parts[0]) == "projects" {
-		return false
-	}
-	if parts[0] == ".git" {
+	if defaultAgentWorkspace && strings.EqualFold(parts[0], "projects") {
 		return false
 	}
 	for _, p := range parts {
@@ -170,6 +167,24 @@ func CanonicalExportJSON(val any) ([]byte, error) {
 }
 
 func ExportDigest(val any) (string, error) {
+	// Hash file lists one item at a time. A full capture can carry 128 MiB
+	// before base64 and must not round-trip the entire array through maps.
+	if files, ok := val.([]AgentExportFile); ok && files != nil {
+		h := sha256.New()
+		h.Write([]byte("["))
+		for i, f := range files {
+			if i > 0 {
+				h.Write([]byte(","))
+			}
+			b, err := json.Marshal(f)
+			if err != nil {
+				return "", err
+			}
+			h.Write(b)
+		}
+		h.Write([]byte("]"))
+		return hex.EncodeToString(h.Sum(nil)), nil
+	}
 	b, err := CanonicalExportJSON(val)
 	if err != nil {
 		return "", err
@@ -178,12 +193,13 @@ func ExportDigest(val any) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
+// Field order is canonical JSON order, checked by TestExportFileDigest.
 type AgentExportFile struct {
-	Path    string `json:"path"`
 	Content string `json:"content"`
+	Mode    string `json:"mode"`
+	Path    string `json:"path"`
 	SHA256  string `json:"sha256"`
 	Size    int    `json:"size"`
-	Mode    string `json:"mode"`
 }
 
 type AgentExportSnapshot struct {
@@ -193,20 +209,24 @@ type AgentExportSnapshot struct {
 }
 
 func CaptureLocalExportFiles(root string, defaultAgentWorkspace bool) ([]AgentExportFile, error) {
-	var files []AgentExportFile
+	dir, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	return capturePinnedFiles(dir, defaultAgentWorkspace)
+}
+
+func capturePinnedFiles(dir *os.Root, defaultAgentWorkspace bool) ([]AgentExportFile, error) {
+	files := []AgentExportFile{}
 	var totalBytes int
-	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	err := fs.WalkDir(dir.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if p == root {
+		if rel == "." {
 			return nil
 		}
-		rel, relErr := filepath.Rel(root, p)
-		if relErr != nil {
-			return relErr
-		}
-		rel = filepath.ToSlash(rel)
 		if !AuthoredAgentPath(rel, defaultAgentWorkspace) {
 			if d.IsDir() {
 				return filepath.SkipDir
@@ -226,12 +246,25 @@ func CaptureLocalExportFiles(root string, defaultAgentWorkspace bool) ([]AgentEx
 		if info.Size() > maxAgentExportFileBytes {
 			return errors.New("authored file exceeds export size limit")
 		}
-		b, err := os.ReadFile(p)
+		file, err := dir.Open(rel)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		before, err := file.Stat()
+		if err != nil || !before.Mode().IsRegular() || !os.SameFile(before, info) {
+			return errors.New("authored file changed during capture")
+		}
+		b, err := io.ReadAll(io.LimitReader(file, maxAgentExportFileBytes+1))
 		if err != nil {
 			return err
 		}
 		if len(b) > maxAgentExportFileBytes {
 			return errors.New("authored file exceeds export size limit")
+		}
+		after, err := file.Stat()
+		if err != nil || !os.SameFile(after, before) || before.Mode() != after.Mode() || !before.ModTime().Equal(after.ModTime()) || int64(len(b)) != before.Size() || after.Size() != before.Size() {
+			return errors.New("authored file changed during capture")
 		}
 		totalBytes += len(b)
 		if totalBytes > maxAgentExportTotalBytes || len(files) >= maxAgentExportFiles {
@@ -332,7 +365,41 @@ func (rt *defaultAgentExportRuntime) captureSnapshot(ctx context.Context, source
 	if !ok || dir == "" {
 		return nil, errors.New("agent workspace is not available on this gateway")
 	}
-	files, err := CaptureLocalExportFiles(dir, proj == "")
+	if err := rt.assertExportSource(ctx, source); err != nil {
+		return nil, err
+	}
+	pinned, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer pinned.Close()
+	rootStat, err := pinned.Stat(".")
+	if err != nil {
+		return nil, err
+	}
+	release, ok := workspace.AcquireWorkspaceMutationLease(dir)
+	if !ok {
+		return nil, errors.New("workspace mutation is in progress")
+	}
+	defer release()
+	client := &workspace.HTTPBrokerBlobClient{BaseURL: rt.store.baseURL, Client: rt.store.httpClient, Getenv: rt.getenv}
+	assets, err := readExportAssets(ctx, client, dir, slug, proj)
+	if err != nil {
+		return nil, err
+	}
+	assetID, err := ExportDigest(assets)
+	if err != nil {
+		return nil, err
+	}
+	local, err := capturePinnedFiles(pinned, proj == "")
+	if err != nil {
+		return nil, err
+	}
+	localDigest, err := ExportDigest(local)
+	if err != nil {
+		return nil, err
+	}
+	files, err := mergeExportAssets(ctx, client, slug, proj, local, assets)
 	if err != nil {
 		return nil, err
 	}
@@ -369,7 +436,29 @@ func (rt *defaultAgentExportRuntime) captureSnapshot(ctx context.Context, source
 	if err != nil {
 		return nil, err
 	}
-	assetID, _ := ExportDigest(map[string]any{"manifest": map[string]any{}, "deleted": []string{}})
+	again, err := readExportAssets(ctx, client, dir, slug, proj)
+	if err != nil {
+		return nil, err
+	}
+	fresh, err := capturePinnedFiles(pinned, proj == "")
+	if err != nil {
+		return nil, err
+	}
+	localCheck, err := ExportDigest(fresh)
+	if err != nil {
+		return nil, err
+	}
+	assetCheck, err := ExportDigest(again)
+	if err != nil || assetCheck != assetID || localCheck != localDigest {
+		return nil, errors.New("authored workspace changed during capture")
+	}
+	current, err := os.Lstat(dir)
+	if err != nil || !os.SameFile(current, rootStat) {
+		return nil, errors.New("authored workspace directory identity changed")
+	}
+	if err := rt.assertExportSource(ctx, source); err != nil {
+		return nil, err
+	}
 	return &AgentExportSnapshot{
 		Files:         files,
 		Digest:        digest,

@@ -288,3 +288,11 @@ func TestHealthReflectsTenantBinding(t *testing.T) {
 		}
 	}
 }
+
+func TestTransferPayloadBounds(t *testing.T) {
+	for path, want := range map[string]int64{"plans/imp": 10 << 20, "records/imp": 10 << 20, "records/imp/abandon": 10 << 20, "exports/records/export-x": 10 << 20, "exports/snapshots/export-x": HugeExportBodyBytes, "identity": DefaultMaxJSONBodyBytes} {
+		if got := DefaultMaxBodyBytes(httptest.NewRequest(http.MethodPut, "/internal/agent-imports/"+path, nil)); got != want {
+			t.Fatalf("%s body limit %d, want %d", path, got, want)
+		}
+	}
+}
