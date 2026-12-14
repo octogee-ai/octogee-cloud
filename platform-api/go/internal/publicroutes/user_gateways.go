@@ -391,7 +391,7 @@ func NewUserGatewaysHandler(deps UserGatewaysDeps) http.Handler {
 		if lim != nil {
 			h = lim.Middleware(scope, h)
 		}
-		return middleware.RequireAuthenticatedUser(deps.VerifyToken, h)
+		return middleware.LimitAuthenticationFailures(middleware.RequireAuthenticatedUser(deps.VerifyToken, h))
 	}
 
 	mux.Handle("GET /gateways/me", wrap(deps.ListLimiter, "user", meHandler))
