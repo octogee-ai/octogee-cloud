@@ -414,6 +414,7 @@ func SnapshotConfigFingerprint(snap *BrokerUserSnapshot) string {
 			"mmUserId":     p.MMUserID,
 			"token":        p.Token,
 			"activationId": p.ActivationID,
+			"active":       p.Active(),
 		}
 		if p.Identity != nil {
 			m["identity"] = map[string]any{

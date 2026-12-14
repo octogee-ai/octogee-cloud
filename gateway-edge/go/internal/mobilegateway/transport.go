@@ -278,6 +278,9 @@ func (t *transport) ObserveRequest(frame map[string]any) error {
 			done()
 		}
 	}
+	if previous := t.mutations[id]; previous != nil && previous.finish != nil {
+		previous.finish()
+	}
 	t.mutations[id] = m
 	return nil
 }
