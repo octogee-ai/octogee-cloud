@@ -112,6 +112,12 @@ func TestPostgresProvisionerMigrationAnchors(t *testing.T) {
 	project.StoreID = "22222222-aaaa-bbbb-cccc-dddddddddddd"
 	project.Schema = "project"
 	check(db.AgentStores.Put(ctx, "u1", project))
+	check(db.Workspaces.Put(ctx, recoveryObject{"slug": "alice", "id": "alice", "ownerUid": "u1", "updatedAt": int64(1)}))
+	check(db.Workspaces.PutProject(ctx, recoveryObject{
+		"workspaceSlug": "alice", "projectSlug": "app1", "ownerUid": "u1", "ownerActive": true, "giteaRepoName": "app1",
+		"provisioningState": "active", "visibility": "private", "checkoutEnabled": true, "status": "archived", "archived": true,
+		"agent": recoveryObject{"enabled": true}, "commercialLifecycleStatus": "archived", "updatedAt": int64(1),
+	}))
 	read := recoveryObject{"migrationId": "mig-test"}
 	result := anchorCall(t, store, dst, read, 200)
 	m := asObject(result["migration"])
@@ -121,6 +127,11 @@ func TestPostgresProvisionerMigrationAnchors(t *testing.T) {
 		t.Fatal(result)
 	}
 	current := anchorCall(t, store, src, recoveryObject{"uid": "u1"}, 200)
+	for _, receipt := range []recoveryObject{result, current} {
+		if !sameRecoveryValue(receipt["archivedAgentIds"], []string{project.AgentID}) {
+			t.Fatal(receipt)
+		}
+	}
 	if !sameRecoveryValue(current["migration"], m) || current["sharedToShared"] != nil {
 		t.Fatal(current)
 	}
@@ -220,6 +231,28 @@ func TestMigrationAnchorsIsolatedSource(t *testing.T) {
 	got = anchorCall(t, f, dst, read, 200)
 	if got["builderToShared"] != true || got["sharedToShared"] != nil {
 		t.Fatal(got)
+	}
+	project := f.rows[0]
+	project.AgentID, project.Schema, project.StoreID = "octogee-alice-proj-harbor-coach", "project", "22222222-aaaa-bbbb-cccc-dddddddddddd"
+	f.rows = append(f.rows, project)
+	archived := "archived"
+	for _, tt := range []struct {
+		owner             string
+		configured, carry bool
+	}{
+		{"u1", true, true}, {"u2", true, false}, {"u1", false, false},
+	} {
+		p := platformstate.WorkspaceProject{ProjectSlug: "harbor", OwnerUID: tt.owner, CommercialLifecycleStatus: &archived}
+		if tt.configured {
+			p.Agent = recoveryObject{}
+		}
+		f.projects = map[string][]platformstate.WorkspaceProject{"alice": {p, {ProjectSlug: "other", OwnerUID: "u1", Agent: recoveryObject{}, Status: &archived}}}
+		for _, peer := range []middleware.BoundTenant{src, dst} {
+			result := anchorCall(t, f, peer, read, 200)
+			if tt.carry && !sameRecoveryValue(result["archivedAgentIds"], []string{project.AgentID}) || !tt.carry && result["archivedAgentIds"] != nil {
+				t.Fatal(result)
+			}
+		}
 	}
 	rt.Kubernetes["observedAt"] = 800000
 	anchorCall(t, f, src, read, 403)
