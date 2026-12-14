@@ -196,6 +196,18 @@ func keepsEveryJob(stored, next map[string]any) bool {
 	return true
 }
 
+func unchangedSchedule(last map[string]any, gw string, epoch int64, podUID string, next map[string]any) bool {
+	if last == nil || last["gatewayId"] != gw || !sameInt(last["assignmentEpoch"], epoch) || last["podUid"] != podUID {
+		return false
+	}
+	stored, err := json.Marshal(last["snapshot"])
+	if err != nil {
+		return false
+	}
+	reported, err := json.Marshal(next)
+	return err == nil && string(stored) == string(reported)
+}
+
 func dropsRecordedJobs(last map[string]any, gw string, epoch int64, podUID string, next map[string]any) bool {
 	if last == nil || last["gatewayId"] != gw || !sameInt(last["assignmentEpoch"], epoch) || last["podUid"] == podUID {
 		return false
@@ -317,6 +329,9 @@ func (cp checkpointReport) record(ctx context.Context, tx FleetBrokerStore) (str
 		return "", nil
 	}
 	checkpoint := map[string]any{"gatewayId": gw, "assignmentEpoch": cp.epoch, "observedAt": cp.observedAt, cp.key: cp.data}
+	if schedule && unchangedSchedule(last, gw, cp.epoch, cp.bound.PodUID, cp.data) {
+		return "", nil
+	}
 	if schedule {
 		if dropsRecordedJobs(last, gw, cp.epoch, cp.bound.PodUID, cp.data) {
 			return "schedule_checkpoint_missing_jobs", nil

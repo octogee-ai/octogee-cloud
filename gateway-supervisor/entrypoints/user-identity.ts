@@ -6,8 +6,6 @@ import {
   writeUserClaim,
 } from "@octogee/shared/server/user-claim";
 import type { ClaimedUserIdentity, UserIdentity } from "@octogee/shared/types/user-identity";
-import { readMountedCheckpointClaim } from "@octogee/shared/server/hobby-checkpoint-gate";
-import type { FleetBrokerAssignmentRosterEntry } from "@octogee/shared/types/fleet-broker";
 import { GATEWAY_BINDING_MISMATCH_REASON } from "@octogee/shared/types/fleet-broker";
 import { createFleetBrokerClient, FleetBrokerHttpError } from "../lib/fleet-broker-client.js";
 import { disableSystemConfigWatch } from "../lib/system-config-watch-state.js";
@@ -19,17 +17,6 @@ const CONFIG_WATCH_FENCED_BOOT_MODES = new Set<ClaimedUserIdentity["bootMode"]>(
 export type UserIdentityBootResult =
   | { exitCode: 0; builderSlug: string; durableRebuildHeld?: true }
   | { exitCode: 1 | typeof USER_IDENTITY_FATAL_EXIT | typeof USER_IDENTITY_REBOUND_EXIT };
-
-export function checkCheckpointIdentity(
-  claim: NonNullable<Awaited<ReturnType<typeof readMountedCheckpointClaim>>>,
-  identity: UserIdentity,
-  roster: readonly FleetBrokerAssignmentRosterEntry[],
-): boolean {
-  return identity.state === "claimed" && identity.gatewayId === claim.gatewayId &&
-    identity.ownerUid === claim.uid && identity.builderSlug === claim.slug &&
-    roster.length === 1 && roster[0]?.uid === claim.uid &&
-    roster[0].epoch === claim.assignmentEpoch && roster[0].state === "serving";
-}
 
 export async function resolveUserIdentityBoot(input: {
   env: NodeJS.ProcessEnv;
@@ -91,11 +78,6 @@ export async function runUserIdentityEntrypoint(input: Parameters<typeof resolve
 
 export async function main(): Promise<void> {
   const gatewayId = process.env.GATEWAY_ID?.trim() ?? "";
-  const checkpointClaim = process.env.OCTOGEE_CHECKPOINT_SLOT_ID ? await readMountedCheckpointClaim() : undefined;
-  if (checkpointClaim === null || (checkpointClaim &&
-    (checkpointClaim.gatewayId !== gatewayId || checkpointClaim.podUid !== process.env.POD_UID))) {
-    throw new Error("Expected the restored pod's exact gateway checkpoint claim");
-  }
   const client = createFleetBrokerClient(gatewayId);
   const exitCode = await runUserIdentityEntrypoint({
     env: process.env,
@@ -104,11 +86,7 @@ export async function main(): Promise<void> {
       const vmBoot = runtimeKind === "gce-vm";
       const nativeBoot = vmBoot || runtimeKind === "cluster";
       const vmOptions = vmBoot ? { durableRebuildHeld: true as const } : {};
-      const identity = await client.builderIdentity(nativeBoot ? { nativeBoot: true, ...vmOptions } : undefined);
-      if (checkpointClaim && !checkCheckpointIdentity(checkpointClaim, identity, await client.assignmentRoster())) {
-        throw new FleetBrokerHttpError("checkpoint claim differs from the gateway assignment", 403, GATEWAY_BINDING_MISMATCH_REASON);
-      }
-      return identity;
+      return client.builderIdentity(nativeBoot ? { nativeBoot: true, ...vmOptions } : undefined);
     },
     now: Date.now,
     log: (message) => process.stderr.write(`${message}\n`),

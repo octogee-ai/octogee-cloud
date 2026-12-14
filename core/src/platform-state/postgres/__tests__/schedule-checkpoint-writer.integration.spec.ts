@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { recordGatewayScheduleCheckpoint } from "../../../gateway-schedule-checkpoint.js";
+import { readGatewayScheduleRestore, recordGatewayScheduleCheckpoint } from "../../../gateway-schedule-checkpoint.js";
 import type { NativeScheduleCheckpoint } from "@octogee/shared/types/fleet-controller";
 import { dsn } from "./fixtures/harness.js";
 import { NOW, useUserFixture, type UserFixture } from "./fixtures/users.js";
@@ -156,6 +156,27 @@ describe.skipIf(!dsn)("PostgreSQL schedule checkpoint writer", () => {
     expect(await stored(f)).toMatchObject({ podUid: replacement.podUid });
   });
 
+  it("writes the user record only when the recording pod's snapshot changes", async () => {
+    const f = fixture();
+    await seed(f);
+    const writes = async () => (await f.harness.query(
+      "SELECT count(*)::int AS n FROM $schema.change_log WHERE aggregate = 'builders'"))[0].n as number;
+    const ticking = { ...daily, enabled: true, state: { nextRunAtMs: NOW + 86_400_000 } };
+    await expect(report(f, first, NOW + 1_000, [ticking])).resolves.toBe("accepted");
+    const before = await writes();
+    for (let tick = 1; tick <= 20; tick++) {
+      const at = NOW + 1_000 + tick * 30_000;
+      await f.store.fleetRegistry.patch(gatewayId, { kubernetes: registry(first, at).kubernetes });
+      await expect(report(f, first, at, [ticking])).resolves.toBe("accepted");
+    }
+    expect(await writes()).toBe(before);
+    const at = NOW + 1_000 + 21 * 30_000;
+    await f.store.fleetRegistry.patch(gatewayId, { kubernetes: registry(first, at).kubernetes });
+    await expect(report(f, first, at, [ticking, weekly])).resolves.toBe("accepted");
+    expect(await writes()).toBe(before + 1);
+    expect(await stored(f)).toMatchObject({ observedAt: at, snapshot: snapshot(ticking, weekly) });
+  });
+
   it("lets any eligible pod replace a checkpoint without schedules", async () => {
     const f = fixture();
     await seed(f);
@@ -165,3 +186,46 @@ describe.skipIf(!dsn)("PostgreSQL schedule checkpoint writer", () => {
     expect(await stored(f)).toMatchObject({ podUid: replacement.podUid });
   });
 });
+
+describe.skipIf(!dsn)("PostgreSQL schedule restore for a replacement pod", () => {
+  const fixture = useUserFixture();
+  const missed = { ...daily, enabled: true, state: { nextRunAtMs: NOW - 3_600_000 } };
+  const restore = (f: UserFixture, pod: typeof first, at: number) =>
+    readGatewayScheduleRestore({ store: f.store, gatewayId, uid, assignmentEpoch: 0, pod, now: at });
+
+  async function replaced(): Promise<UserFixture> {
+    const f = fixture();
+    await seed(f);
+    await expect(report(f, first, NOW + 1_000, [missed])).resolves.toBe("accepted");
+    await replacePod(f, NOW + 2_000);
+    await expect(report(f, replacement, NOW + 2_000, [])).resolves.toBe("schedule_checkpoint_missing_jobs");
+    return f;
+  }
+
+  it("hands the replacement pod the recorded schedules with their ids and state, once", async () => {
+    const f = await replaced();
+    await expect(restore(f, first, NOW + 2_000)).resolves.toBe("kubernetes_writer_mismatch");
+    await expect(restore(f, replacement, NOW + 2_000)).resolves.toEqual({
+      snapshot: snapshot(missed),
+    });
+    await expect(report(f, replacement, NOW + 3_000, [missed])).resolves.toBe("accepted");
+    await expect(restore(f, replacement, NOW + 3_000)).resolves.toBe("nothing_to_restore");
+  });
+
+  it("refuses while a schedule transfer is unresolved", async () => {
+    const f = await replaced();
+    await f.store.users.scheduleTransfers.put(uid, {
+      migrationId: "move-1", slug: uid, sourceGatewayId: "shared-green", targetGatewayId: gatewayId, records: [], skipped: [], snapshotAt: NOW,
+    });
+    await expect(restore(f, replacement, NOW + 2_000)).resolves.toBe("schedule_transfer_unresolved");
+    await f.store.users.scheduleTransfers.patch(uid, "move-1", { restoredTo: gatewayId, restoredAt: NOW + 1 });
+    await expect(restore(f, replacement, NOW + 2_000)).resolves.toMatchObject({ snapshot: { jobs: [missed] } });
+  });
+
+  it("refuses during a planned handoff", async () => {
+    const f = await replaced();
+    await f.store.gateways.assignments.patch(gatewayId, uid, { state: "quiescing" });
+    await expect(restore(f, replacement, NOW + 2_000)).resolves.toBe("assignment_not_serving");
+  });
+});
+

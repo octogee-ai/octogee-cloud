@@ -755,10 +755,10 @@ function activationAccountsForTarget(slug: string, accounts: Record<string, unkn
   if (!sharedTarget) return accounts;
   return Object.fromEntries(Object.entries(accounts).map(([accountId, account]) => {
     const reconciled = isRecord(account) ? reconcileSharedGatewayMattermostAccount(account) : undefined;
-    if (!reconciled) {
+    if (!reconciled?.repairable) {
       throw new Error(`[migration-activation:${slug}] activation account ${accountId} has no valid Mattermost user allowlist`);
     }
-    return [accountId, reconciled];
+    return [accountId, reconciled.account];
   }));
 }
 
