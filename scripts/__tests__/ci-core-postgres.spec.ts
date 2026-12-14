@@ -101,7 +101,23 @@ describe("required core PostgreSQL CI", () => {
     expect(calls[integration].env!.OCTOGEE_TEST_NATIVE_AGENT_DDL).toBe(nativeDdlPath);
     expect(diff).toBeGreaterThan(qualifier);
     expect(integration).toBeGreaterThan(diff);
-    expect(calls[integration].args).toEqual(["test", "--", "src/agent-store-postgres.integration.spec.ts", "src/agent-store-recovery.integration.spec.ts", "src/agent-store-handoff.integration.spec.ts", "src/agent-store-credential-retirement.integration.spec.ts", "src/agent-store-reset.integration.spec.ts", "src/platform-state/postgres/__tests__/migrate.integration.spec.ts", "src/platform-state/postgres/__tests__/neutral-stored-names.integration.spec.ts", "src/platform-state/postgres/__tests__/transaction.integration.spec.ts", "src/platform-state/postgres/__tests__/records.integration.spec.ts", "src/platform-state/postgres/__tests__/journal.integration.spec.ts", "src/platform-state/postgres/__tests__/watch.integration.spec.ts", "src/platform-state/postgres/__tests__/expiry.integration.spec.ts", "src/platform-state/postgres/__tests__/users.integration.spec.ts", "src/platform-state/postgres/__tests__/user-fences.integration.spec.ts", "src/platform-state/postgres/__tests__/diskless-shared-recovery.integration.spec.ts", "src/platform-state/postgres/__tests__/user-queries.integration.spec.ts", "src/platform-state/postgres/__tests__/user-subcollections.integration.spec.ts", "src/platform-state/postgres/__tests__/user-accounts.integration.spec.ts", "src/platform-state-user-accounts.integration.spec.ts", "src/platform-user-admin.integration.spec.ts", "src/platform-state/postgres/__tests__/users-watch.integration.spec.ts", "src/platform-state/postgres/__tests__/workspaces.integration.spec.ts", "src/platform-state/postgres/__tests__/secrets.integration.spec.ts", "src/platform-state/postgres/__tests__/runtime-secret-store.integration.spec.ts", "src/model-broker-usage-ledger.integration.spec.ts", "src/platform-state/postgres/__tests__/jobs.integration.spec.ts", "src/platform-state/postgres/__tests__/gateways.integration.spec.ts", "src/platform-state/postgres/__tests__/fleet-registry.integration.spec.ts", "src/platform-state/postgres/__tests__/controller-state.integration.spec.ts", "src/platform-state/postgres/__tests__/migration-tasks.integration.spec.ts", "src/platform-state/postgres/__tests__/config.integration.spec.ts", "src/admin-placement-shared-router.integration.spec.ts", "src/isolated-gateway-lifecycle/owner-fence.integration.spec.ts", "src/admin-placement-isolated-router.integration.spec.ts", "src/placement-automation-handoff.integration.spec.ts", "src/provisioning-sync.integration.spec.ts", "--maxWorkers=1", "--no-file-parallelism"]);
+    const source = new URL("../../core/src/", import.meta.url);
+    const specs = readdirSync(source, { recursive: true })
+      .filter(file => file.endsWith(".integration.spec.ts"))
+      .map(file => "src/" + file.replaceAll("\\", "/"))
+      .sort();
+    expect(specs.length).toBeGreaterThanOrEqual(46);
+    expect(specs).toEqual(expect.arrayContaining([
+      "src/agent-store-handoff.integration.spec.ts",
+      "src/held-return-database-barrier.integration.spec.ts",
+      "src/platform-state/postgres/__tests__/migrate.integration.spec.ts",
+    ]));
+    const runs = calls.filter(call => call.command === "npm" && call.args[0] === "test");
+    expect(runs.map(run => run.args.at(-1))).toEqual(["--maxWorkers=1", "--maxWorkers=3"]);
+    expect(runs[0].args).toContain("src/held-return-database-barrier.integration.spec.ts");
+    expect(runs[0].args).toContain("src/agent-store-postgres.integration.spec.ts");
+    expect(runs.flatMap(run => run.args.slice(2, -1)).sort()).toEqual(specs);
+    expect(runs[1].env).toEqual(runs[0].env);
     const dsn = new URL(calls[integration].env!.OCTOGEE_TEST_POSTGRES_DSN!);
     expect(dsn.username).toBe("octogee_ci_admin");
     expect(dsn.searchParams.get("host")).toBe(join(directory, "socket"));
@@ -226,7 +242,9 @@ describe("required core PostgreSQL CI", () => {
     expect(startedConfiguration).toMatch(/^max_locks_per_transaction = 10$/m);
     expect(restartedConfiguration).toMatch(/^max_locks_per_transaction = 64$/m);
     expect(restartIndex).toBeGreaterThan(integrationIndex);
-    expect(pinRollDbIndex).toBeGreaterThan(restartIndex);
+    const schemaIndex = calls.findIndex(call => call.args.includes("src/platform-state/postgres/__tests__/migrate.integration.spec.ts"));
+    expect(schemaIndex).toBeGreaterThan(restartIndex);
+    expect(pinRollDbIndex).toBeGreaterThan(schemaIndex);
     expect(pinRollRunIndex).toBeGreaterThan(pinRollDbIndex);
     expect(dropDbIndex).toBeGreaterThan(pinRollRunIndex);
     expect(dropRoleIndex).toBeGreaterThan(dropDbIndex);

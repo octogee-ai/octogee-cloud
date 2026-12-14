@@ -1,11 +1,19 @@
 import { execFileSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, realpathSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, globSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
-const specifications = ["src/agent-store-postgres.integration.spec.ts", "src/agent-store-recovery.integration.spec.ts", "src/agent-store-handoff.integration.spec.ts", "src/agent-store-credential-retirement.integration.spec.ts", "src/agent-store-reset.integration.spec.ts", "src/platform-state/postgres/__tests__/migrate.integration.spec.ts", "src/platform-state/postgres/__tests__/neutral-stored-names.integration.spec.ts", "src/platform-state/postgres/__tests__/transaction.integration.spec.ts", "src/platform-state/postgres/__tests__/records.integration.spec.ts", "src/platform-state/postgres/__tests__/journal.integration.spec.ts", "src/platform-state/postgres/__tests__/watch.integration.spec.ts", "src/platform-state/postgres/__tests__/expiry.integration.spec.ts", "src/platform-state/postgres/__tests__/users.integration.spec.ts", "src/platform-state/postgres/__tests__/user-fences.integration.spec.ts", "src/platform-state/postgres/__tests__/diskless-shared-recovery.integration.spec.ts", "src/platform-state/postgres/__tests__/user-queries.integration.spec.ts", "src/platform-state/postgres/__tests__/user-subcollections.integration.spec.ts", "src/platform-state/postgres/__tests__/user-accounts.integration.spec.ts", "src/platform-state-user-accounts.integration.spec.ts", "src/platform-user-admin.integration.spec.ts", "src/platform-state/postgres/__tests__/users-watch.integration.spec.ts", "src/platform-state/postgres/__tests__/workspaces.integration.spec.ts", "src/platform-state/postgres/__tests__/secrets.integration.spec.ts", "src/platform-state/postgres/__tests__/runtime-secret-store.integration.spec.ts", "src/model-broker-usage-ledger.integration.spec.ts", "src/platform-state/postgres/__tests__/jobs.integration.spec.ts", "src/platform-state/postgres/__tests__/gateways.integration.spec.ts", "src/platform-state/postgres/__tests__/fleet-registry.integration.spec.ts", "src/platform-state/postgres/__tests__/controller-state.integration.spec.ts", "src/platform-state/postgres/__tests__/migration-tasks.integration.spec.ts", "src/platform-state/postgres/__tests__/config.integration.spec.ts", "src/admin-placement-shared-router.integration.spec.ts", "src/isolated-gateway-lifecycle/owner-fence.integration.spec.ts", "src/admin-placement-isolated-router.integration.spec.ts", "src/placement-automation-handoff.integration.spec.ts", "src/provisioning-sync.integration.spec.ts"];
+function postgresSuites() {
+  const specs = globSync("src/**/*.integration.spec.ts", { cwd: join(root, "core") })
+    .map(file => file.replaceAll("\\", "/"))
+    .sort();
+  const { serial, schemas } = Object.groupBy(specs, file =>
+    /^src\/(agent-store-|held-return-)/.test(file) || file.endsWith("/watch.integration.spec.ts") ? "serial" : "schemas");
+  if (!serial?.length || !schemas?.length) throw new Error("Missing core PostgreSQL integration suites");
+  return { serial, schemas };
+}
 
 function isValidNativeCheckout(checkout) {
   return existsSync(join(checkout, "package.json"))
@@ -47,11 +55,9 @@ function prepareNativeCheckout(directory, sourceSha, run, env) {
   }
 }
 
-function runStatePinRollCheck({ bin, connection, data, directory, socket, checkout, env, run, server }) {
+function runStatePinRollCheck({ bin, connection, directory, socket, checkout, env, run }) {
   const testsVitest = join(root, "tests/node_modules/vitest/vitest.mjs");
   const coreVitest = join(root, "core/node_modules/vitest/vitest.mjs");
-  appendFileSync(join(data, "postgresql.conf"), "\nmax_locks_per_transaction = 64\n");
-  server("pg_ctl", ["-D", data, "-l", join(directory, "server.log"), "-m", "fast", "-w", "-t", "30", "restart"]);
   let createdRole = false;
   let createdDb = false;
   try {
@@ -102,9 +108,7 @@ export function runCorePostgresChecks() {
     : run(join(bin, command), args);
   const version = run(join(bin, "postgres"), ["--version"], { encoding: "utf8", stdio: "pipe" });
   if (!/^postgres \(PostgreSQL\) 16\./.test(version)) throw new Error("Core CI requires PostgreSQL 16");
-  for (const spec of specifications) {
-    if (!existsSync(join(root, "core", spec))) throw new Error(`Missing required PostgreSQL test: ${spec}`);
-  }
+  const { serial, schemas } = postgresSuites();
   const directory = mkdtempSync(join(tmpdir(), "oc-pg-"));
   const data = join(directory, "data");
   const socket = join(directory, "socket");
@@ -143,8 +147,13 @@ export function runCorePostgresChecks() {
     run(process.execPath, [qualifier, `--ddl=${nativeDdlPath}`, `--source-sha=${sourceSha}`, "--write"], { env });
     const failures = [];
     recordStepFailure(failures, "Qualified Native catalog drift", () => run("git", ["diff", "--exit-code", "--", "core/src/agent-store-routines.json"]));
-    recordStepFailure(failures, "PostgreSQL integration failed", () => run("npm", ["test", "--", ...specifications, "--maxWorkers=1", "--no-file-parallelism"], { cwd: join(root, "core"), env }));
-    recordStepFailure(failures, "PostgreSQL state pin-roll failed", () => runStatePinRollCheck({ bin, connection, data, directory, socket, checkout, env, run, server }));
+    const integrate = (specs, workers) => recordStepFailure(failures, "PostgreSQL integration failed", () =>
+      run("npm", ["test", "--", ...specs, `--maxWorkers=${workers}`], { cwd: join(root, "core"), env }));
+    integrate(serial, 1);
+    appendFileSync(join(data, "postgresql.conf"), "\nmax_locks_per_transaction = 64\n");
+    server("pg_ctl", ["-D", data, "-l", join(directory, "server.log"), "-m", "fast", "-w", "-t", "30", "restart"]);
+    integrate(schemas, 3);
+    recordStepFailure(failures, "PostgreSQL state pin-roll failed", () => runStatePinRollCheck({ bin, connection, directory, socket, checkout, env, run }));
     recordStepFailure(failures, "Go core PostgreSQL integration failed", () => run("go", ["test", "-race", "-timeout", "120s", "-count=1", "./..."], { cwd: join(root, "core/go"), env }));
     recordStepFailure(failures, "Go broker ledger integration failed", () => run("go", ["test", "-race", "-timeout", "60s", "-count=1", "-run", "^TestPostgresUsageLedgerContracts$", "./internal/pgstore"], { cwd: join(root, "llm-broker/go"), env }));
     if (failures.length) throw new Error(failures.join("\n"));
