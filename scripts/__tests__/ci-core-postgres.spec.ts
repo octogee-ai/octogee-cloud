@@ -122,7 +122,11 @@ describe("required core PostgreSQL CI", () => {
     expect(dsn.username).toBe("octogee_ci_admin");
     const fleet = calls.filter(call => call.command === "go" && call.args.includes("./internal/controller"));
     expect(fleet).toHaveLength(1);
-    expect(fleet[0]!.args).toContain("^TestPostgres");
+    expect(fleet[0]!.args).toEqual(expect.arrayContaining(["^TestPostgres", "./internal/adminapi"]));
+    const platform = calls.filter(call => call.command === "go" && call.args.includes("./internal/fleetbroker"));
+    expect(platform).toHaveLength(1);
+    expect(platform[0]!.args).toEqual(expect.arrayContaining(["^TestPostgres", "./internal/artifacts", "./internal/connections", "./internal/internalroutes"]));
+    expect(platform[0]!.env!.OCTOGEE_TEST_POSTGRES_DSN).toBe(dsn.href);
     expect(fleet[0]!.env!.OCTOGEE_TEST_POSTGRES_DSN).toBe(dsn.href);
     expect(dsn.searchParams.get("host")).toBe(join(directory, "socket"));
     expect(startedConfiguration).toMatch(/^max_locks_per_transaction = 10$/m);
