@@ -67,7 +67,7 @@ func (d *deploymentReconciler) runStoreHandoff(ctx context.Context, in migration
 	if err != nil {
 		return nil, err
 	}
-	conn, err := pgx.Connect(ctx, admin)
+	conn, err := connectAgentStore(ctx, admin)
 	if err != nil {
 		return nil, errors.New("store administration unavailable")
 	}

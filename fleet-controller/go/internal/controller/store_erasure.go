@@ -448,7 +448,7 @@ func (e *storeErasure) erase(ctx context.Context, catalog migration.TrustedCatal
 		if !platformstate.IsValidAgentStoreShardID(cell) || cells[cell] == "" {
 			return errors.New("invalid verification cell")
 		}
-		conn, err := pgx.Connect(ctx, cells[cell])
+		conn, err := connectAgentStore(ctx, cells[cell])
 		if err != nil {
 			return errors.New("erasure store unavailable")
 		}

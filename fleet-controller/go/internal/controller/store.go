@@ -227,10 +227,51 @@ func (s gatewayStore) issue(ctx context.Context, tx pgx.Tx, token string, check 
 	return check()
 }
 
+// Node's uselibpqcompat flag selects semantics pgx already implements.
+// Forwarding it to PostgreSQL as a startup parameter breaks the connection.
+// Translate only the admin connection. OpenClaw still needs the original URL.
+func agentStoreConfig(raw string) (*pgx.ConnConfig, error) {
+	invalid := errors.New("invalid agent store connection settings")
+	if u, err := url.Parse(raw); err == nil && (u.Scheme == "postgres" || u.Scheme == "postgresql") {
+		q, err := url.ParseQuery(u.RawQuery)
+		if err != nil || len(q["sslmode"]) > 1 || len(q["uselibpqcompat"]) > 1 {
+			return nil, invalid
+		}
+		if q.Has("uselibpqcompat") {
+			if q.Get("uselibpqcompat") != "true" {
+				return nil, invalid
+			}
+			q.Del("uselibpqcompat")
+		}
+		// The GKE and EKS installers also use Node's TLS-only spelling.
+		if q.Get("sslmode") == "no-verify" {
+			if q.Has("ssl") {
+				return nil, invalid
+			}
+			q.Set("sslmode", "require")
+		}
+		u.RawQuery = q.Encode()
+		raw = u.String()
+	}
+	cfg, err := pgx.ParseConfig(raw)
+	if err != nil {
+		return nil, invalid
+	}
+	return cfg, nil
+}
+
+func connectAgentStore(ctx context.Context, raw string) (*pgx.Conn, error) {
+	cfg, err := agentStoreConfig(raw)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.ConnectConfig(ctx, cfg)
+}
+
 func (s gatewayStore) provision(ctx context.Context, token string, check func() error) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	conn, err := pgx.Connect(ctx, s.admin)
+	conn, err := connectAgentStore(ctx, s.admin)
 	if err != nil {
 		return errors.New("store administration connection failed")
 	}
@@ -426,7 +467,7 @@ func (s gatewayStore) revoke(ctx context.Context, tx pgx.Tx, check func() error)
 func (s gatewayStore) retire(ctx context.Context, check func() error) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	conn, err := pgx.Connect(ctx, s.admin)
+	conn, err := connectAgentStore(ctx, s.admin)
 	if err != nil {
 		return errors.New("store retirement connection failed")
 	}

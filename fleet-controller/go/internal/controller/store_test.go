@@ -144,3 +144,47 @@ func verifyGatewayStorePublication(t *testing.T, db *platformstate.Store, id str
 		t.Fatal("stale deployment authority accepted")
 	}
 }
+
+func TestAgentStoreTransport(t *testing.T) {
+	const endpoint = "postgresql://controller:a%40b%2Fc@db.example.test:5432/octogee_agents?application_name=fleet&sslmode="
+	for _, mode := range []string{"no-verify", "require", "verify-full", "disable"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg, err := agentStoreConfig(endpoint + mode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.User != "controller" || cfg.Password != "a@b/c" || cfg.Database != "octogee_agents" || cfg.RuntimeParams["application_name"] != "fleet" {
+				t.Fatal("store connection settings changed")
+			}
+			if (cfg.TLSConfig != nil) != (mode != "disable") || len(cfg.Fallbacks) != 0 {
+				t.Fatal("unexpected store transport or fallback")
+			}
+			if mode == "verify-full" && (cfg.TLSConfig.InsecureSkipVerify || cfg.TLSConfig.ServerName != "db.example.test") {
+				t.Fatal("lost server verification")
+			}
+		})
+	}
+	for _, mode := range []string{"no-verify&sslmode=disable", "verify-full&sslmode=no-verify", "no-verify&ssl=true", "no-verify&broken=%", "unknown"} {
+		if _, err := agentStoreConfig(endpoint + mode); err == nil || err.Error() != "invalid agent store connection settings" {
+			t.Fatal("ambiguous or invalid settings must fail without exposing the endpoint")
+		}
+	}
+}
+
+func TestCloudAgentStoreTLS(t *testing.T) {
+	const raw = "postgresql://admin@db.example.test/octogee_agents?sslmode=verify-ca&uselibpqcompat=true&sslrootcert=../../../../deploy/cloud-sql/octogee-pg-server-ca.pem"
+	// pgx otherwise sends the Node-specific flag directly to PostgreSQL.
+	cfg, err := agentStoreConfig(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cfg.RuntimeParams["uselibpqcompat"]; ok {
+		t.Fatal("unexpected Node startup parameter")
+	}
+	if cfg.TLSConfig == nil || cfg.TLSConfig.RootCAs == nil || cfg.TLSConfig.VerifyPeerCertificate == nil || len(cfg.Fallbacks) != 0 {
+		t.Fatal("instance CA verification missing")
+	}
+	if cfg.TLSConfig.VerifyPeerCertificate([][]byte{{0}}, nil) == nil {
+		t.Fatal("accepted malformed certificate")
+	}
+}

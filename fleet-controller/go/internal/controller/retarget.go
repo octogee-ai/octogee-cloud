@@ -36,7 +36,7 @@ func (d *deploymentReconciler) cleanupRetargetStores(ctx context.Context, q admi
 	if err != nil {
 		return nil, err
 	}
-	conn, err := pgx.Connect(ctx, pair[0].admin)
+	conn, err := connectAgentStore(ctx, pair[0].admin)
 	if err != nil {
 		return nil, errors.New("store administration unavailable")
 	}
