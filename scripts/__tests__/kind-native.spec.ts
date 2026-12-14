@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { parse } from "yaml";
 import { overlayGateways, proveNativeMount, requireNativeMounts, PROBE } from "../ops/kind-native-provisioner.mjs";
+import { waitForUserMount } from "../ops/kind-agent-round-trip.mjs";
 import { REPO_ROOT } from "./deploy/stub-host";
 
 const sha = "a".repeat(40);
@@ -49,6 +50,30 @@ function pod(image: string, uid: string, binary = supervisor) {
 afterEach(() => { for (const state of cleanup.splice(0)) rmSync(state, { recursive: true, force: true }); });
 
 describe("disposable native Kind check", () => {
+  it("rechecks placement while the matching native container becomes ready", async () => {
+    const { state, overlay } = fixture();
+    overlay();
+    const user = { provisioningStatus: "complete", mountedGatewayId: "shared-a" };
+    const probe = pod(shared, "a");
+    let reads = 0;
+    let ms = 0;
+    const deps = {
+      clock: { now: () => ms, sleep: async (delay: number) => { ms += delay; } },
+      fleet: () => ({ user: ++reads === 2 ? {} : user }),
+      proveNativeMount: (id: string) => proveNativeMount(state, id, "shared-a", (args: string[]) => {
+        if (ms === 0) {
+          expect(args[0]).toBe("get");
+          return probe(args).replace('"ready":true', '"ready":false');
+        }
+        return probe(args);
+      }),
+      log: () => {},
+    };
+    await expect(waitForUserMount(deps, { user: "ada" }, "shared-a", 5000)).resolves.toEqual(user);
+    expect(reads).toBe(3);
+    expect(readFileSync(join(state, "native-mounts.jsonl"), "utf8").trim().split("\n")).toHaveLength(1);
+  });
+
   it("changes both local digests and requires the real binary after a pod replacement", () => {
     const { state, file, builds, overlay } = fixture();
     overlay();

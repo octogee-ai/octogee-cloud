@@ -139,9 +139,10 @@ export function pinModel(deps, options) {
 export async function waitForUserMount(deps, options, gatewayId, timeoutMs = 600_000) {
   const user = await waitFor(() => {
     const current = deps.fleet(["user", "inspect", options.user]).user;
-    return userMounted(current, gatewayId) ? current : null;
+    if (!userMounted(current, gatewayId)) return null;
+    // Fleet can publish the roster before the next Kubernetes readiness probe.
+    return deps.proveNativeMount?.(gatewayId) === false ? null : current;
   }, { timeoutMs, intervalMs: 10_000, label: `${options.user} to be provisioned and mounted on ${gatewayId}` }, deps.clock);
-  deps.proveNativeMount?.(gatewayId);
   deps.log(`${options.user} is provisioned and mounted on ${gatewayId}`);
   return user;
 }
