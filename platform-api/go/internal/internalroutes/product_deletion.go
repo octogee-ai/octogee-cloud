@@ -97,6 +97,9 @@ func (a *FullPlatformStateAdapter) ScheduleDeletion(ctx context.Context, uid str
 				return nil
 			}
 		}
+		if err := tx.CancelQueuedMigrations(ctx, uid, id, now); err != nil {
+			return err
+		}
 		var gateway, slug any
 		if u.Slug != nil {
 			slug = *u.Slug

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
@@ -120,5 +121,95 @@ func testDeletionDuringMove(t *testing.T, db *platformstate.Store) {
 	check(err)
 	if plan.Status != "deletion_scheduled" || user.Gateway != nil || user.Fences.Migration != nil || len(rows) != 0 {
 		t.Fatalf("deletion after the move did not detach the user: %+v", plan)
+	}
+}
+
+func testDeletionWithQueuedMove(t *testing.T, db *platformstate.Store) {
+	ctx := context.Background()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	from, to := "shared-a", "shared-b"
+	for i, path := range []string{"operator", "placement", "activation", "rebuild"} {
+		t.Run(path, func(t *testing.T) {
+			slug := "queued-deletion-" + path
+			uid := "user-" + slug
+			check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: 1}))
+			check(db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: slug, Persona: map[string]any{"name": "Fixture"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
+			row := platformstate.GatewayAssignment{GatewayID: from, UID: uid, Slug: slug, Source: "onboarding", State: "serving", Epoch: 0, CreatedAt: 100, UpdatedAt: 100}
+			check(db.Gateways.CreateAssignment(ctx, row))
+			check(db.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"status": "complete"}, "gateway": map[string]any{"gatewayId": from, "gatewayAssignedAt": 100}}, nil))
+			var id string
+			switch path {
+			case "operator":
+				var err error
+				id, err = db.Journal.EnqueueOperation(ctx, map[string]any{"kind": "migrate-user", "status": "pending", "origin": "operator", "createdBy": "fixture", "createdAt": time.Now().UnixMilli(), "inputUid": uid, "gatewayId": to, "input": map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": to}, "steps": []any{}})
+				check(err)
+			case "placement":
+				id = testPlacementAdmission(t, db, row, to)
+			case "activation":
+				target := "gw-" + slug
+				check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": target, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "isolated", "imageProfile": "isolated", "ownerUid": uid, "builderSlug": slug, "sizingTier": "s", "sizingProfile": "small", "builderAccess": map[string]any{"controlUiEnabled": true}, "allocation": map[string]any{"leaseId": "lease", "generation": 1, "claimedByUid": uid}}))
+				check(db.Users.SetActivationLease(ctx, uid, map[string]any{"leaseId": "lease", "generation": 1, "sourceGatewayId": from, "sourceAssignmentEpoch": 0, "targetGatewayId": target, "status": "provisioning"}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
+				check(db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "fleet-controller", "placementAutomationYieldedAt": nil}, ""))
+				deps := adminapi.ServerDeps{Store: db, Now: time.Now}
+				for range 2 {
+					users, err := db.Users.ListPendingPlacement(ctx)
+					check(err)
+					for i := range users {
+						if users[i].UID == uid {
+							check(deps.ReconcileActivation(ctx, &users[i]))
+						}
+					}
+				}
+				id = "builder-activate-" + target + "-g1"
+			case "rebuild":
+				id = "rebuild-" + slug
+				check(db.Journal.CreateOperation(ctx, map[string]any{"id": id, "kind": "migrate-user", "status": "pending", "origin": "operator", "createdBy": "fixture", "createdAt": time.Now().UnixMilli(), "steps": []any{}, "gatewayId": "gw-" + slug, "inputUid": uid, "input": map[string]any{"source": "operator-durable-rebuild", "durableRebuild": true, "uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": "gw-" + slug, "expectedSourceEpoch": 0, "sourcePodUid": "src", "targetInstanceId": "1"}}))
+			}
+			if op, err := db.Journal.GetOperation(ctx, id); err != nil || op == nil || op.Status != "pending" {
+				t.Fatalf("no queued move: %v", err)
+			}
+			now := time.Now().Add(time.Duration(i) * time.Hour)
+			plan, err := db.ScheduleCustomerDeletion(ctx, platformstate.DeletionRequest{UID: uid, Actor: "operator", Now: now.UnixMilli()})
+			check(err)
+			d := deploymentReconciler{store: db, surge: &surge.SurgeRuntimeClient{PrivateKey: testFleetKey(t)}, now: func() time.Time { return now }}
+			get := func(id string) platformstate.OperationRecord {
+				op, err := db.Journal.GetOperation(ctx, id)
+				check(err)
+				return *op
+			}
+			if move := get(id); move.Status != "failed" || value(move.CancelledByDeletionID) != plan.DeletionID {
+				t.Fatalf("deletion left the queued move %s", move.Status)
+			}
+			for tick := 0; tick < 20 && get(plan.SuspensionOperationID).Status == "pending"; tick++ {
+				move, suspension := get(id), get(plan.SuspensionOperationID)
+				var order []string
+				for _, op := range selectOperations([]platformstate.OperationRecord{move, suspension}, now.UnixMilli()) {
+					order = append(order, op.Kind)
+				}
+				err := d.operationTick(ctx)
+				move = get(id)
+				var backoff int64
+				if move.NextAttemptAt != nil {
+					backoff = *move.NextAttemptAt - now.UnixMilli()
+				}
+				t.Logf("tick %d selected %v: move=%s backoff=%dms err=%v", tick, order, move.Status, backoff, err)
+				now = now.Add(5 * time.Second)
+			}
+			move, suspension := get(id), get(plan.SuspensionOperationID)
+			user, err := db.Users.Get(ctx, uid)
+			check(err)
+			rows, err := db.Gateways.ListAssignmentsForUID(ctx, uid)
+			check(err)
+			if suspension.Status != "running" || move.Status != "failed" || value(move.CancelledByDeletionID) != plan.DeletionID || user.Fences.Migration != nil || len(rows) != 0 {
+				t.Fatalf("queued move did not yield to the suspension: move=%s suspension=%s fence=%v assignments=%d", move.Status, suspension.Status, user.Fences.Migration, len(rows))
+			}
+			check(db.Journal.PatchOperation(ctx, suspension.ID, map[string]any{"status": "failed", "completedAt": now.UnixMilli(), "error": "end of fixture"}, nil))
+			check(db.Journal.PatchOperation(ctx, plan.ErasureOperationID, map[string]any{"status": "failed", "completedAt": now.UnixMilli(), "error": "end of fixture"}, nil))
+		})
 	}
 }
