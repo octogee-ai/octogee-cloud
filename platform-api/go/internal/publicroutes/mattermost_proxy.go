@@ -336,7 +336,10 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 		defer upResp.Body.Close()
 
 		for k, vals := range upResp.Header {
-			if hopByHopHeaders[strings.ToLower(k)] {
+			// The API owns CORS for proxied requests. Mattermost may also
+			// allow its direct clients, but browsers reject duplicate grants.
+			name := strings.ToLower(k)
+			if hopByHopHeaders[name] || strings.HasPrefix(name, "access-control-allow-") {
 				continue
 			}
 			for _, v := range vals {
