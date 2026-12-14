@@ -123,20 +123,7 @@ func (p *PlatformStateProjectsStore) CreatePrivateChannel(ctx context.Context, t
 	if p.ChatHost == nil {
 		return "", errors.New("Mattermost chat host unavailable")
 	}
-	ch, err := p.ChatHost.EnsureChannel(ctx, hosts.ChannelSpec{
-		TeamID:      teamID,
-		Name:        channelName,
-		DisplayName: displayName,
-		Private:     true,
-	})
-	if err != nil {
-		return "", err
-	}
-	id, _ := ch["id"].(string)
-	if id == "" {
-		return "", errors.New("Mattermost channel created without id")
-	}
-	return id, nil
+	return p.ChatHost.CreateFreshPrivateChannel(ctx, teamID, channelName, displayName)
 }
 
 func (p *PlatformStateProjectsStore) AddChannelMember(ctx context.Context, channelID, mmUserID string) error {
@@ -1075,8 +1062,12 @@ func newCreateProjectHandler(deps ProjectsDeps, internal bool) http.Handler {
 		mmChannelID, chErr := deps.Store.CreatePrivateChannel(r.Context(), *ws.MattermostTeamID, channelName, name)
 		if chErr != nil {
 			_ = deps.Store.DeleteWorkspaceProject(r.Context(), wsSlug, slug)
+			message := "Project provisioning failed - could not create chat channel"
+			if errors.Is(chErr, hosts.ErrChatChannelNameInUse) {
+				message = "Project provisioning failed - chat channel name is in use"
+			}
 			server.WriteJSON(w, http.StatusBadGateway, map[string]any{
-				"error":       "Project provisioning failed - could not create chat channel",
+				"error":       message,
 				"workspaceId": wsSlug,
 				"slug":        slug,
 			})
