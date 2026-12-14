@@ -52,7 +52,11 @@ func (m *moveSession) identity() string {
 }
 func (m *moveSession) handoff() map[string]any {
 	in := m.Request
-	h := map[string]any{"migrationId": fmt.Sprintf("%s:scheduler:1:claim:%d", in.MigrationID, in.ClaimStartedAt), "uid": in.UID, "slug": in.Slug, "fromGatewayId": in.From, "toGatewayId": in.To, "scheduleTransfer": true}
+	attempt := 1
+	if m.Operation.Attempts != nil {
+		attempt += *m.Operation.Attempts
+	}
+	h := map[string]any{"migrationId": fmt.Sprintf("%s:scheduler:%d:claim:%d", in.MigrationID, attempt, in.ClaimStartedAt), "uid": in.UID, "slug": in.Slug, "fromGatewayId": in.From, "toGatewayId": in.To, "scheduleTransfer": true}
 	if in.ReturnInstance != "" {
 		delete(h, "scheduleTransfer")
 	}
@@ -100,7 +104,14 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 			in.ClaimStartedAt = now
 			m.Request = in
 			fields["startedAt"] = now
-			fields["firstStartedAt"] = now
+			if op.FirstStartedAt == nil {
+				fields["firstStartedAt"] = now
+			}
+			if m.QueuedRetry {
+				fields["schedulerHandoffReleasedAt"] = platformstate.Clear
+				fields["error"] = platformstate.Clear
+				fields["nextAttemptAt"] = platformstate.Clear
+			}
 			fields["status"] = "running"
 			fields["output"] = map[string]any{"sharedMoveVersion": "1", "identity": m.identity(), "targetEndpoint": m.SharedMove.Target}
 			if in.ReturnInstance != "" {
@@ -112,7 +123,7 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 			}
 			fields["schedulerHandoff"] = m.handoff()
 			fields["schedulerHandoffReleased"] = false
-			if err := tx.Users.SetFence(ctx, in.UID, "migration", map[string]any{"operationId": op.ID, "state": "preparing", "startedAt": now}, "absent"); err != nil {
+			if err := tx.Users.SetFence(ctx, in.UID, "migration", map[string]any{"operationId": op.ID, "state": "preparing", "startedAt": now}, m.ExpectedPreparation()); err != nil {
 				return err
 			}
 		} else {

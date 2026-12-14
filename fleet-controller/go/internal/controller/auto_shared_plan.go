@@ -35,7 +35,7 @@ func automaticSharedPolicy(s migration.MoveState) bool {
 		}
 		expected = adminapi.SharedRetryID(parent)
 	}
-	return s.Source.GatewayClass == "shared" && s.Target.GatewayClass == "shared" && s.Assignment.State == "serving" && op.ID == expected && s.User.OpenClaw.ManagedBy != "operator" && s.User.Fences.Migration == nil
+	return s.Source.GatewayClass == "shared" && s.Target.GatewayClass == "shared" && s.Assignment.State == "serving" && op.ID == expected && s.User.OpenClaw.ManagedBy != "operator" && (s.User.Fences.Migration == nil || s.QueuedRetry)
 }
 
 func sharedWriterProof(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, pod surge.SurgePod, now int64) (sharedReleaseProof, error) {
@@ -156,7 +156,7 @@ func (d *deploymentReconciler) armSharedPlan(ctx context.Context, s migration.Mo
 			return errSharedSelection
 		}
 		op, a := s.Operation, s.Assignment
-		if e = tx.Users.SetFence(ctx, q.UID, "migration", map[string]any{"operationId": op.ID, "startedAt": now, "state": "preparing"}, "absent"); e != nil {
+		if e = tx.Users.SetFence(ctx, q.UID, "migration", map[string]any{"operationId": op.ID, "startedAt": now, "state": "preparing"}, s.ExpectedPreparation()); e != nil {
 			return e
 		}
 		if e = tx.Gateways.PatchAssignment(ctx, q.From, q.UID, map[string]any{"state": "quiescing", "updatedByOperationId": op.ID, "updatedAt": now}, &platformstate.GatewayAssignmentFence{Revision: a.Revision, Epoch: &a.Epoch, States: []string{"serving"}}); e != nil {
@@ -167,6 +167,15 @@ func (d *deploymentReconciler) armSharedPlan(ctx context.Context, s migration.Mo
 		input["sourcePodUid"], input["sourcePodName"] = src.UID, src.Name
 		input["sourceRelease"], input["targetRelease"] = pair[0], pair[1]
 		input["plannedSharedRestore"] = map[string]any{"targetPodUid": dst.UID, "targetPodName": dst.Name}
-		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"input": input, "status": "running", "startedAt": now, "firstStartedAt": now, "lastProgressAt": now, "output": map[string]any{"sharedRebuildVersion": "1", "phase": "quiescing"}}, opFence(op))
+		patch := map[string]any{"input": input, "status": "running", "startedAt": now, "firstStartedAt": now, "lastProgressAt": now, "output": map[string]any{"sharedRebuildVersion": "1", "phase": "quiescing"}}
+		if s.QueuedRetry {
+			if op.FirstStartedAt != nil {
+				delete(patch, "firstStartedAt")
+			}
+			for _, key := range []string{"schedulerHandoff", "schedulerHandoffReleased", "schedulerHandoffReleasedAt", "error", "nextAttemptAt"} {
+				patch[key] = platformstate.Clear
+			}
+		}
+		return tx.Journal.PatchOperation(ctx, op.ID, patch, opFence(op))
 	})
 }

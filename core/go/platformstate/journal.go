@@ -420,6 +420,13 @@ func (r *JournalRepo) ListOperationsByStatus(ctx context.Context, statuses []str
 	return decodeOperationRows(rows), nil
 }
 
+func (r *JournalRepo) ListUnreleasedSchedulerHandoffs(ctx context.Context) ([]OperationRecord, error) {
+	rows, err := SelectRecords(ctx, r.session, "journal.operations.listUnreleasedSchedulerHandoffs", `SELECT * FROM $schema.operations WHERE kind='migrate-user' AND status IN ('pending','failed') AND scheduler_handoff_released=false ORDER BY created_at,id`)
+	if err != nil {
+		return nil, err
+	}
+	return decodeOperationRows(rows), nil
+}
 func (r *JournalRepo) ListFailedSourceResumes(ctx context.Context) ([]OperationRecord, error) {
 	rows, err := SelectRecords(ctx, r.session, "journal.operations.listFailedSourceResumes", `SELECT * FROM $schema.operations WHERE kind='migrate-user' AND status='failed' AND steps @> '[{"name":"rollback:resume-ingress"}]'::jsonb ORDER BY completed_at,id`)
 	if err != nil {

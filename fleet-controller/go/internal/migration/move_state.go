@@ -11,6 +11,7 @@ import (
 )
 
 type MoveState struct {
+	QueuedRetry    bool
 	Request        HandoffRequest
 	User           platformstate.PlatformUserRecord
 	Assignment     platformstate.GatewayAssignment
@@ -26,7 +27,7 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 	if err != nil {
 		return state, err
 	}
-	if op == nil || op.Kind != "migrate-user" || op.Input == nil || op.Revision != expected.Revision || op.Status != "pending" && op.Status != "running" || op.SupersededBy != nil || op.CancellationRequestedAt != nil || op.SourceTransferExecution != nil || op.RestoreAttempt != nil || op.UserMigrationV2 != nil || op.SchedulerHandoffLost != nil || op.SchedulerHandoffReleasedAt != nil || op.SchedulerHandoffReleased != nil && *op.SchedulerHandoffReleased || op.SourceRuntimeRecovery != nil {
+	if op == nil || op.Kind != "migrate-user" || op.Input == nil || op.Revision != expected.Revision || op.Status != "pending" && op.Status != "running" || op.SupersededBy != nil || op.CancellationRequestedAt != nil || op.SourceTransferExecution != nil || op.RestoreAttempt != nil || op.UserMigrationV2 != nil || op.SchedulerHandoffLost != nil || op.SourceRuntimeRecovery != nil {
 		return state, errScope
 	}
 	state.Operation = *op
@@ -39,11 +40,12 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 		return state, errScope
 	}
 	if op.Status == "pending" {
-		if op.StartedAt != nil || op.CutoverCommittedAt != nil || op.SchedulerHandoff != nil || op.SchedulerHandoffReleased != nil || op.Output != nil || len(op.Steps) > 0 || op.FirstStartedAt != nil {
+		state.QueuedRetry = op.SchedulerHandoffReleased != nil && *op.SchedulerHandoffReleased && op.SchedulerHandoffReleasedAt != nil
+		if op.StartedAt != nil || op.CutoverCommittedAt != nil || op.Output != nil || len(op.Steps) > 0 || !state.QueuedRetry && (op.FirstStartedAt != nil || op.SchedulerHandoff != nil || op.SchedulerHandoffReleased != nil || op.SchedulerHandoffReleasedAt != nil) {
 			return state, errScope
 		}
 	} else {
-		if op.StartedAt == nil || *op.StartedAt < 1 || op.SchedulerHandoff == nil || op.Output["sharedMoveVersion"] != "1" {
+		if op.SchedulerHandoffReleasedAt != nil || op.SchedulerHandoffReleased != nil && *op.SchedulerHandoffReleased || op.StartedAt == nil || *op.StartedAt < 1 || op.SchedulerHandoff == nil || op.Output["sharedMoveVersion"] != "1" {
 			return state, errScope
 		}
 		req.ClaimStartedAt = *op.StartedAt
@@ -64,6 +66,12 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 		return state, errScope
 	}
 	state.Assignment = rows[0]
+	if state.QueuedRetry {
+		if user.Gateway.GatewayID != req.From || rows[0].State != "serving" || !queuedBeforeTransport(*op, *user, rows[0]) {
+			return state, errScope
+		}
+		user.Fences.Migration = nil
+	}
 	for _, id := range []string{req.From, req.To} {
 		root, err := tx.Gateways.GetRoot(ctx, id)
 		if err != nil {

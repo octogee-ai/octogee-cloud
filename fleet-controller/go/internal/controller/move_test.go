@@ -95,6 +95,9 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			check(err)
 			return *op
 		}
+		if which == "ok" {
+			testQueuedHandoff(t, db, load())
+		}
 		sends := map[string]int{}
 		stale := false
 		client := &surge.SurgeRuntimeClient{PrivateKey: priv, Transport: registryTransport(func(req *http.Request) (*http.Response, error) {
@@ -379,6 +382,12 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			}
 		} else if op.Status != "succeeded" || op.CutoverCommittedAt == nil || sends["verify"] != 1 || sends["unmount-"+from] != 1 || sends["resume"] != 0 || sends["prepare-rsync-import-final"] != attempts {
 			t.Fatalf("%s cutover failed: %v %+v", which, sends, op)
+		}
+		if which == "ok" && (!strings.Contains(textField(op.SchedulerHandoff, "migrationId"), ":scheduler:2:claim:") || op.FirstStartedAt == nil || *op.FirstStartedAt != 101) {
+			t.Fatal("lost queued claim history")
+		}
+		if which == "preflight" {
+			testRestoredHandoff(t, db, op, epoch)
 		}
 		if builder && !operator {
 			reconcile()
