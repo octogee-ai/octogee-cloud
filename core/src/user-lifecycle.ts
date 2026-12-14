@@ -329,7 +329,7 @@ prepareKeyImportDir: (slug: string) => Promise<string>;
     opts?: { signal?: AbortSignal; migrationId?: string; beforeRuntimePublish?: () => Promise<void>; deferRuntimeVerification?: true; sharedToSharedRoster?: true },
   ) => Promise<{ appliedFingerprint: string; verificationPending?: string }>;
   recordAppliedFingerprint?: (slug: string, fingerprint: string) => void;
-  mattermostAccountsAllowOnlyOwner?: (uid: string, slug: string) => Promise<boolean>;
+  mattermostAccountsMatchMount?: (uid: string, slug: string) => Promise<boolean>;
 
   exportOpenClawActivationManifest?: (
     slug: string,

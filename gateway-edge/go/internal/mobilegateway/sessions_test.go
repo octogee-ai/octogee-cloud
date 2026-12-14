@@ -1,13 +1,16 @@
 package mobilegateway
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawcontrol"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/ws"
 )
 
@@ -182,4 +185,62 @@ func TestMobileSocketRecordsARotationThatAnswersAfterItsRequestTimedOut(t *testi
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("a rotation that answered late was never recorded")
+}
+
+func TestMobileTransportFinishesARotationWhoseRequestIdIsReused(t *testing.T) {
+	enroll := NewEnrollments()
+	tr := newTransport(&Binding{ID: enrollmentID, DeviceID: "device"}, &pairingBroker{fields: map[string]map[string]any{}}, nil, enroll, time.Now, "https://api.example.test", "/base", func(string) {})
+	defer tr.stop()
+	rotate := map[string]any{"type": "req", "id": "r1", "method": "device.token.rotate", "params": map[string]any{"deviceId": "device", "role": "operator"}}
+	for i := 0; i < 2; i++ {
+		if err := tr.ObserveRequest(rotate); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := tr.AcceptFrame(context.Background(), map[string]any{"type": "res", "id": "r1", "ok": false}); err != nil {
+		t.Fatal(err)
+	}
+	if enroll.rotating(enrollmentID) {
+		t.Fatal("a rotation whose request id was reused stayed in progress")
+	}
+}
+
+func TestMobileSocketRevokesTheEnrollmentWhenThePhoneRevokesItsToken(t *testing.T) {
+	f := newPairingFixture(t)
+	c := f.operator()
+	f.send(c, map[string]any{"type": "req", "id": "v1", "method": "device.token.revoke", "params": map[string]any{"deviceId": f.key.deviceID, "role": "operator"}})
+	if reason := closedWith(t, c); reason != "mobile-device-revoked" && reason != "capability-revoked" {
+		t.Fatalf("close %q", reason)
+	}
+	if state := f.state(); state != "revoked" {
+		t.Fatalf("state %s", state)
+	}
+}
+
+func TestMobileSocketRefusesASessionForAnAgentThePlatformRefuses(t *testing.T) {
+	f := newPairingFixture(t)
+	c := f.operator()
+	f.send(c, map[string]any{"type": "req", "id": "h1", "method": "chat.history", "params": map[string]any{"sessionKey": "agent:octogee-bob-coach:main"}})
+	if reply := readFrame(t, c); reply["id"] != "h1" || reply["ok"] != false {
+		t.Fatalf("phone received %v", reply)
+	}
+	select {
+	case sent := <-f.requests:
+		t.Fatalf("gateway received %v", sent)
+	default:
+	}
+}
+
+func TestMobileSocketHoldsAPhoneToItsOwnInFlightLimit(t *testing.T) {
+	f := newPairingFixture(t)
+	c := f.operator()
+	f.unanswered.Store(true)
+	for i := 0; i < openclawcontrol.MobileMaxInFlight; i++ {
+		f.send(c, map[string]any{"type": "req", "id": fmt.Sprintf("h%d", i), "method": "health", "params": map[string]any{}})
+	}
+	f.send(c, map[string]any{"type": "req", "id": "over", "method": "health", "params": map[string]any{}})
+	reply := readFrame(t, c)
+	if reply["id"] != "over" || reply["ok"] != false || !strings.Contains(fmt.Sprint(reply["error"]), "inflight-limited") {
+		t.Fatalf("phone received %v", reply)
+	}
 }

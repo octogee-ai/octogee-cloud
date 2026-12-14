@@ -84,6 +84,7 @@ export function observeActivity(socket, key) {
   let ready = false, closed = false, challenge;
   const runs = new Map();
   const prompted = new Set();
+  const underway = new Set();
   let userMessages = 0;
   socket.onclose = socket.onerror = () => { closed = true; };
   socket.onmessage = ({ data }) => {
@@ -92,15 +93,19 @@ export function observeActivity(socket, key) {
     const p = frame?.payload;
     if (frame?.type !== "event" || !p) return;
     if (frame.event === "activity.ready" && p.sessionKey === key) ready = true;
-    if (!challenge || typeof p.sessionKey !== "string") return;
+    if (typeof p.sessionKey !== "string") return;
     if (p.sessionKey !== key && !p.sessionKey.startsWith(key + ":thread:")) return;
+    if (!challenge) {
+      if (frame.event === "agent" && typeof p.runId === "string" && p.runId && underway.size < 32) underway.add(p.runId);
+      return;
+    }
     if (frame.event === "session.message" && p.message?.role === "user") {
       userMessages++;
       if (typeof p.message.content === "string" && p.message.content.includes(challenge)) prompted.add(p.sessionKey);
       return;
     }
     if (frame.event !== "agent" || p.stream !== "lifecycle" || !Number.isSafeInteger(p.seq)) return;
-    if (typeof p.runId !== "string" || !p.runId) return;
+    if (typeof p.runId !== "string" || !p.runId || underway.has(p.runId)) return;
     const id = JSON.stringify([p.sessionKey, p.runId]);
     if (!runs.has(id) && runs.size >= 32) return;
     const run = runs.get(id) ?? { key: p.sessionKey };

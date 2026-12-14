@@ -100,8 +100,7 @@ type Sink = { onmessage: (message: { data: string }) => void };
 function send(socket: Sink, event: string, fields = {}) {
   socket.onmessage({ data: JSON.stringify({ type: "event", event, payload: { sessionKey: KEY, ...fields } }) });
 }
-function emitRun(socket: Sink, end = {}, input = "sent") {
-  const runId = "run";
+function emitRun(socket: Sink, end = {}, input = "sent", runId = "run") {
   send(socket, "agent", { runId, stream: "lifecycle", seq: 1, data: { phase: "start" } });
   sendPrompt(socket, "Coach prompt " + input);
   send(socket, "agent", { runId, stream: "lifecycle", seq: 3, data: { phase: "end" }, ...end });
@@ -114,11 +113,13 @@ it("requires the selected conversation and an ordered, successful run for this e
     send(socket, "activity.ready", { sessionKey: "wrong" });
     expect(proof.ready()).toBe(false);
     send(socket, "activity.ready");
-    emitRun(socket);
+    emitRun(socket, {}, "sent", "before");
     proof.arm("sent");
     expect(proof.completed("sent")).toBe(false);
     emitRun(socket, bad);
     expect(proof.completed("sent")).toBe(false);
+    emitRun(socket, {}, "sent", "after");
+    expect(proof.completed("sent")).toBe(true);
   }
 });
 
@@ -146,6 +147,23 @@ it.each([
     if (step === "other-prompt") sendPrompt(socket, "Coach prompt Reference fresh-reference", KEY + ":thread:" + "o".repeat(26));
   }
   expect(proof.completed("sent")).toBe(expected);
+});
+
+it("does not credit a run already under way when the prompt was posted, and waits for the next one", () => {
+  const socket = { onmessage: (_message: { data: string }) => {}, close() {} };
+  const proof = observeActivity(socket, KEY);
+  send(socket, "activity.ready");
+  const lifecycle = (runId: string, seq: number, phase: string) =>
+    send(socket, "agent", { runId, stream: "lifecycle", seq, data: { phase } });
+  lifecycle("earlier", 1, "start");
+  proof.arm("fresh-reference");
+  lifecycle("earlier", 4, "start");
+  sendPrompt(socket, "Coach prompt Reference fresh-reference");
+  lifecycle("earlier", 6, "end");
+  expect(proof.completed("sent")).toBe(false);
+  lifecycle("run", 1, "start");
+  lifecycle("run", 2, "end");
+  expect(proof.completed("sent")).toBe(true);
 });
 
 it("rejects a completed run for another prompt", () => {
