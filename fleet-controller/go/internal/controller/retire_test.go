@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -153,5 +154,109 @@ func testRetirement(t *testing.T, db *platformstate.Store) {
 
 	if transport.removed != 4 {
 		t.Fatalf("missing resource teardown: %d", transport.removed)
+	}
+}
+
+type retireAfterReturn struct {
+	mockKubeTransport
+	helm.LoggingRunner
+	id, scenario           string
+	checks, homes, removed int
+}
+
+func (k *retireAfterReturn) RemoveInstance(ctx context.Context, ns, id string) error {
+	if id != k.id || ns != "fixture" {
+		return errors.New("uninstall scope changed")
+	}
+	k.removed++
+	return nil
+}
+func (k *retireAfterReturn) Request(ctx context.Context, r kube.HTTPRequest) (*kube.HTTPResponse, error) {
+	respond := func(body any) (*kube.HTTPResponse, error) {
+		b, err := json.Marshal(body)
+		return &kube.HTTPResponse{Status: 200, Body: b}, err
+	}
+	if strings.HasSuffix(r.Path, "/pods") {
+		k.checks++
+		items := []any{}
+		if k.checks == 1 || k.scenario == "replaced" || k.scenario == "stuck" {
+			pod := map[string]any{"name": "terminating", "uid": "retiring-pod", "deletionTimestamp": "2026-01-01T00:00:00Z", "labels": map[string]string{"gateway-id": k.id}}
+			if k.scenario == "live" {
+				delete(pod, "deletionTimestamp")
+			}
+			if k.checks > 1 && k.scenario == "replaced" {
+				pod["uid"] = "replacement"
+			}
+			items = append(items, map[string]any{"metadata": pod})
+		}
+		return respond(map[string]any{"metadata": map[string]any{"resourceVersion": "20"}, "items": items})
+	}
+	name := "octogee-gateway-" + k.id + "-data"
+	if r.Path != "/api/v1/namespaces/fixture/persistentvolumeclaims/"+name {
+		return &kube.HTTPResponse{Status: 404, Body: []byte("{}")}, nil
+	}
+	if r.Method == http.MethodGet {
+		return respond(map[string]any{"metadata": map[string]any{"name": name, "namespace": "fixture", "uid": "home", "resourceVersion": "12", "labels": map[string]string{"octogee.ai/gateway-id": k.id}}})
+	}
+	var body map[string]any
+	if k.checks < 3 || r.Method != http.MethodDelete || json.Unmarshal(r.Body, &body) != nil || nestedMap(body, "preconditions")["uid"] != "home" || nestedMap(body, "preconditions")["resourceVersion"] != "12" {
+		return nil, errors.New("unsafe home delete")
+	}
+	k.homes++
+	return respond(map[string]any{})
+}
+
+func TestRetirementWaitIsFenced(t *testing.T) {
+	for _, scenario := range []string{"paused", "live", "claim-changed", "replaced", "stuck"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				k := &retireAfterReturn{id: "gw-test", scenario: scenario}
+				d := deploymentReconciler{k8s: kube.NewClient("fixture", k)}
+				stale := errors.New("stale claim")
+				check := func() error {
+					if scenario == "claim-changed" {
+						return stale
+					}
+					return nil
+				}
+				err := d.awaitRetirementPods(t.Context(), k.id, scenario != "paused", check)
+				if err == nil || scenario == "claim-changed" && !errors.Is(err, stale) || scenario == "stuck" && !errors.Is(err, context.DeadlineExceeded) ||
+					scenario == "replaced" && k.checks != 2 || scenario != "replaced" && scenario != "stuck" && k.checks != 1 {
+					t.Fatal("unexpected retirement wait result", err, k.checks)
+				}
+			})
+		})
+	}
+}
+
+func testRetireAfterReturn(t *testing.T, db *platformstate.Store, id string) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	k := &retireAfterReturn{id: id}
+	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
+	d := &deploymentReconciler{store: db, now: time.Now, namespace: "fixture", runner: k, k8s: kube.NewClient("fixture", k), env: map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": dsn, "OPENCLAW_AGENT_STORE_CLIENT_DSN": dsn, "GKE_WORKLOAD_IDENTITY_PROJECT": "none"}}
+	check(db.FleetRegistry.RecordHeartbeat(ctx, id, map[string]any{"version": "build", "openclawVersion": "1", "startedAt": 123, "mountedCustomers": []string{}, "migratingIn": []string{}}))
+	h := adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: d.now}).Handler()
+	req := httptest.NewRequest("DELETE", "/api/admin/gateways/"+id, nil)
+	req.Header.Set("X-Internal-Service-Key", "fixture")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 202 {
+		t.Fatalf("retirement admission %d %s", rec.Code, rec.Body)
+	}
+	var result struct{ OperationID string }
+	check(json.Unmarshal(rec.Body.Bytes(), &result))
+	op, err := db.Journal.GetOperation(ctx, result.OperationID)
+	check(err)
+	check(d.advanceOperation(ctx, *op))
+	op, err = db.Journal.GetOperation(ctx, result.OperationID)
+	check(err)
+	if op.Status != "succeeded" || k.homes != 1 || k.removed != 1 {
+		t.Fatalf("stalled retirement: %s %s (%d pod checks, %d homes deleted)", op.Status, value(op.Error), k.checks, k.homes)
 	}
 }

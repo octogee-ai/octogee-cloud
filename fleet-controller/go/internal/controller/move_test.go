@@ -698,6 +698,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 				testMoveImportPin(t, db, *next, shared)
 			})
 			t.Run("departed-owner", func(t *testing.T) { testDepartedOwner(t, db, *a, from, id) })
+			t.Run("retire-pod", func(t *testing.T) { testRetireAfterReturn(t, db, from) })
 		}
 		if which == "builder" {
 			builder = false
