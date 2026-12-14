@@ -39,7 +39,6 @@ interface PodList {
       uid?: string;
       name?: string;
       deletionTimestamp?: string;
-      labels?: Record<string, string>;
     };
     spec?: { containers?: Array<{ name?: string; image?: string }> };
     status?: {
@@ -85,7 +84,7 @@ export function parseSurgePodSnapshot(raw: string): SurgePodSnapshot {
   const observedPodUids: string[] = [];
   const pods: SurgePod[] = [];
   for (const item of parsed.items ?? []) {
-    const { uid, name, deletionTimestamp, labels } = item.metadata ?? {};
+    const { uid, name, deletionTimestamp } = item.metadata ?? {};
     const { phase, podIP, conditions, containerStatuses } = item.status ?? {};
     if (uid) observedPodUids.push(uid);
     if (phase !== "Running" || !uid || !name || !podIP) continue;
