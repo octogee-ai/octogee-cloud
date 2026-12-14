@@ -1738,21 +1738,19 @@ func OpenClawProcessReport(l *LifecycleService) map[string]any {
 	if err != nil || state == nil {
 		return map[string]any{"state": "unavailable", "migrationId": nil}
 	}
-	configured := l.ConfiguredUserOverlayPresent(l.BuilderSlug)
-	if !configured {
-		if state.Mode == "held" && state.Phase == "held" {
-			return map[string]any{"state": "held", "migrationId": nullableString(state.MigrationID)}
-		}
-		return nil
+	prelaunch, err := IsolatedPrelaunchState(l, state)
+	if err != nil {
+		return map[string]any{"state": "unavailable", "migrationId": nil}
 	}
-	prelaunch := "starting"
-	if state.Mode == "held" {
-		prelaunch = "held"
-		if state.Role == "target" && l.ConfiguredUserOverlayPresent(l.BuilderSlug) && HasMountedMarker(l.CustomersDir, l.BuilderSlug) {
-			prelaunch = "hydrated"
+	if prelaunch == "none" {
+		if state.Mode != "held" || state.Phase != "held" || l.LookupEnv == nil || l.LookupEnv("OCTOGEE_DURABLE_REBUILD_HELD") != "true" {
+			return nil
 		}
-	} else if state.Phase == "running" {
-		prelaunch = "serving"
+		held, err := sysconfiglease.IsSystemConfigRuntimeProjection(l.OpenClawDir, l.BuilderSlug)
+		if err != nil || !held {
+			return nil
+		}
+		prelaunch = "held"
 	}
 	return map[string]any{
 		"state":       prelaunch,
@@ -1778,12 +1776,12 @@ func IsolatedPrelaunchState(l *LifecycleService, observed *surgeopenclaw.GateSta
 		if err != nil {
 			return "", err
 		}
-		if state == nil {
-			return "none", nil
-		}
+	}
+	if state == nil || l.LookupEnv == nil || state.PodUID == "" || state.PodUID != l.LookupEnv("POD_UID") {
+		return "", errFresh
 	}
 	if state.Mode == "held" {
-		if state.Role == "target" && HasMountedMarker(l.CustomersDir, l.BuilderSlug) {
+		if state.Role == "target" && state.Slug == l.BuilderSlug && HasMountedMarker(l.CustomersDir, l.BuilderSlug) && l.hasCanonicalWorkspace(context.Background(), l.BuilderSlug) {
 			return "hydrated", nil
 		}
 		return "held", nil
@@ -1889,3 +1887,31 @@ func AssertHeldSourceNotFenced(lease *sysconfiglease.SyncLease) {
 
 var _ = runtimerestore.OpenClawStateRoot
 var _ = http.StatusOK
+
+func (m *MigrationHTTPState) clearInheritedMount(ctx context.Context) error {
+	l := m.Lifecycle
+	if l == nil || !l.ConfiguredUserOverlayPresent(l.BuilderSlug) || !HasMountedMarker(l.CustomersDir, l.BuilderSlug) {
+		return nil
+	}
+	// The volume can outlive the pod. An inherited marker does not prove
+	// the user has been attached to this held process. Never clear a marker
+	// owned by an active transfer, a running child, or an unverified gate.
+	check, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	state, err := m.processCommand(check, surgeopenclaw.MigrationRequest{Slug: l.BuilderSlug, TargetPodUID: m.LookupEnv("POD_UID")}, "status")
+	if err != nil {
+		return err
+	}
+	if state.Role != "normal" || state.Mode != "held" || state.Phase != "held" {
+		return nil
+	}
+	marker := filepath.Join(l.CustomersDir, l.BuilderSlug, MountedMarkerFile)
+	if err := runtimerestore.AssertUserStorePath(m.OpenClawDir, marker); err != nil {
+		return err
+	}
+	if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	m.Runtime.UnmarkMounted(l.BuilderSlug)
+	return nil
+}

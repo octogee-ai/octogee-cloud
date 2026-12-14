@@ -233,6 +233,9 @@ func RunMain(ctx context.Context, lookup func(string) string, logger *servicelog
 
 	if NativeRunner {
 		migHTTP.finalCandidate = &finalTransferCandidate{}
+		if err := migHTTP.clearInheritedMount(ctx); err != nil {
+			return fmt.Errorf("cannot verify inherited user mount: %w", err)
+		}
 	}
 
 	internalKey := lookup("OPENCLAW_GATEWAY_TOKEN")

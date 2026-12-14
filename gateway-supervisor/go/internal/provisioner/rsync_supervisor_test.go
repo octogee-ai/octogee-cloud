@@ -124,3 +124,69 @@ func TestRsyncSupervisorTransition(t *testing.T) {
 	call("unreserve", "pod", nil, 200, false)
 	call("hold", "pod", map[string]any{"inspectTarget": true}, 409, false)
 }
+
+func TestNativeRsyncInheritedMount(t *testing.T) {
+	root, err := os.MkdirTemp("/tmp", "held-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(root) })
+	users := root + "/customers"
+	when := int64(1700000000000)
+	if _, err := identity.WriteUserClaim(root, identity.UserClaimRecord{SchemaVersion: 1, GatewayID: "gw", OwnerUID: "u1", BuilderSlug: "alice", ClaimedAt: when, OverlayAppliedAt: &when}); err != nil {
+		t.Fatal(err)
+	}
+	pod := "pod"
+	lookup := func(k string) string {
+		if k == "POD_UID" {
+			return pod
+		}
+		return ""
+	}
+	l := &LifecycleService{GatewayID: "gw", OpenClawDir: root, CustomersDir: users, Isolated: true, BuilderSlug: "alice", LookupEnv: lookup}
+	m := &MigrationHTTPState{GatewayID: "gw", OpenClawDir: root, Runtime: NewRuntimeTracker(), Lifecycle: l, LookupEnv: lookup}
+	alive := transferSupervisor(t, m, false)
+	l.ProcessGate = m.ProcessGate
+	if err := WriteMountedMarker(users, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	m.Runtime.MarkMounted("alice")
+	m.Runtime.SetStatus("ready")
+	handler := NewHTTPHandler(ServerOptions{Lifecycle: l, Runtime: m.Runtime, LookupEnv: lookup, GatewayID: "gw", OpenClawDir: root, ProbeHealthz: func(context.Context) bool { return true }})
+	expect := func(path string, code int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		if w.Code != code {
+			t.Fatalf("%s status %d: %s", path, w.Code, w.Body)
+		}
+	}
+	pod = "other"
+	expect("/startup-ready", 503)
+	expect("/toolchain-ready", 503)
+	if m.clearInheritedMount(t.Context()) == nil || !HasMountedMarker(users, "alice") {
+		t.Fatal("stale process removed a marker")
+	}
+	if OpenClawProcessReport(l)["state"] != "unavailable" {
+		t.Fatal("reported a stale process")
+	}
+	pod = "pod"
+	expect("/startup-ready", 200)
+	expect("/toolchain-ready", 503)
+	if err := m.clearInheritedMount(t.Context()); err != nil || HasMountedMarker(users, "alice") || len(m.Runtime.MountedUsers()) != 0 {
+		t.Fatal("kept inherited marker", err)
+	}
+	if err := WriteMountedMarker(users, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	req := surgeopenclaw.MigrationRequest{Slug: "alice", TargetPodUID: pod, MigrationID: "move"}
+	if _, err := m.freshCommand(t.Context(), req, "hydrate"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.clearInheritedMount(t.Context()); err != nil || !HasMountedMarker(users, "alice") || alive.Load() {
+		t.Fatal("disturbed a reserved transfer", err)
+	}
+	if OpenClawProcessReport(l)["state"] != "held" {
+		t.Fatal("reported a marker without a verified workspace as hydrated")
+	}
+}

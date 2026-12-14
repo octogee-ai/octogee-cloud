@@ -134,6 +134,9 @@ func NewHTTPHandler(opts ServerOptions) http.Handler {
 		if opts.Lifecycle != nil {
 			if ps, err := IsolatedPrelaunchState(opts.Lifecycle, nil); err == nil {
 				prelaunch = ps
+			} else {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "process state is unavailable"})
+				return
 			}
 		}
 		rtStatus := "booting"
@@ -227,6 +230,9 @@ func NewHTTPHandler(opts ServerOptions) http.Handler {
 		if opts.Lifecycle != nil {
 			if ps, err := IsolatedPrelaunchState(opts.Lifecycle, nil); err == nil {
 				prelaunch = ps
+			} else {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": "process state is unavailable"})
+				return
 			}
 			slug = opts.Lifecycle.BuilderSlug
 			if slug != "" {
