@@ -92,7 +92,7 @@ func (d *deploymentReconciler) prepareArchivedHome(ctx context.Context, root pla
 	if !allowed || len(zone) < 3 {
 		return nil, errors.New("snapshot source region unavailable")
 	}
-	diskName := "home-restore-" + helm.CanonicalFingerprint([]string{uid, textField(snap, "id"), root.Allocation.LeaseID})[:32]
+	diskName := "home-restore-" + helm.CanonicalFingerprint([]string{uid, textField(snap, "id"), valueOr(textField(a, "previousLeaseId"), root.Allocation.LeaseID)})[:32]
 	if a["phase"] == "archived" {
 		a["phase"], a["targetGatewayId"], a["leaseId"], a["generation"] = "restoring", id, root.Allocation.LeaseID, root.Allocation.Generation
 		a["diskName"], a["zone"], a["targetInstanceName"] = diskName, zone, name
@@ -168,6 +168,15 @@ func (d *deploymentReconciler) prepareArchivedHome(ctx context.Context, root pla
 	}
 	if disk["zone"] != zone || disk["name"] != diskName || disk["projectId"] != snap["projectId"] || disk["source"] != "projects/"+textField(snap, "projectId")+"/zones/"+zone+"/disks/"+diskName || disk["id"] == snap["sourceDiskId"] || !guestID.MatchString(textField(disk, "id")) {
 		return nil, errComputerChanged
+	}
+	if prior := textField(a, "targetInstanceId"); prior != "" {
+		vm, e := d.vm.Get(ctx, zone, name)
+		if e != nil {
+			return nil, e
+		}
+		if vm == nil || vm.ID != prior {
+			return nil, errComputerChanged
+		}
 	}
 	if a["vmInsertRequested"] != true {
 		a["vmInsertRequested"] = true

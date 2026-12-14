@@ -14,6 +14,8 @@ type retiredGuest struct {
 	warmVM
 	gone, absent, duplicate bool
 	deletes                 int
+	snapshotDeletes         int
+	originalDisksPresent    bool
 }
 
 func (v *retiredGuest) Get(ctx context.Context, z, name string) (*compute.VmDescription, error) {
@@ -56,6 +58,19 @@ func (v *retiredGuest) EraseDetachedOwnerHome(_ context.Context, home map[string
 	return nil
 }
 
+func (v *retiredGuest) ArchiveDisksAbsent(_ context.Context, z string, n []string) (bool, error) {
+	return !v.originalDisksPresent && z == "z" && len(n) == 2 && n[0] == "home" && n[1] == "boot", nil
+}
+func (v *retiredGuest) EraseOwnedSnapshot(_ context.Context, uid string, snapshot map[string]any, check func() error) (bool, error) {
+	if e := check(); e != nil {
+		return false, e
+	}
+	if uid != "past" || snapshot["id"] != "818" || !v.absent {
+		return false, errors.New("invalid snapshot proof")
+	}
+	v.snapshotDeletes++
+	return true, nil
+}
 func testEraseRetiredVM(t *testing.T, db *platformstate.Store) {
 	ctx := t.Context()
 	check := func(err error) {
@@ -111,6 +126,29 @@ func testEraseRetiredVM(t *testing.T, db *platformstate.Store) {
 		if !done || v.deletes != 2 || !v.absent {
 			t.Fatal("guest and original home erasure not idempotent")
 		}
+	}
+	// A terminal archive has no parked VM. Its deletion must still carry
+	// the original claim, account erasure state and zero-disk proof.
+	snap := map[string]any{"projectId": "fixture", "id": "818", "name": "home-archive-archive-fixture", "sourceDiskId": "156", "sourceDisk": home["source"], "sizeGb": 10}
+	archive := map[string]any{"phase": "archived", "operationId": "archive-fixture", "snapshot": snap, "bootDisk": map[string]any{"id": "789", "source": "projects/fixture/zones/z/disks/boot"}, "gatewayId": id, "instanceId": "777"}
+	check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeArchive": archive, "computer": platformstate.Clear}}, nil))
+	check(db.Journal.PatchOperation(ctx, retiredID, map[string]any{"output": map[string]any{"ownerUid": uid}}, nil))
+	check(db.Journal.CreateOperation(ctx, map[string]any{"id": "archive-fixture", "kind": "gateway-vm", "origin": "operator", "status": "succeeded", "createdBy": "fixture", "createdAt": 100, "completedAt": 200, "gatewayId": id, "inputUid": uid, "input": map[string]any{"action": "archive", "uid": uid, "ownerUid": uid, "expectedGatewayId": id, "expectedInstanceId": "777"}, "steps": []any{}, "output": map[string]any{"snapshot": snap, "zeroProvisionedDisks": true}}))
+	d.env = map[string]string{"GATEWAY_COMPUTE_PROJECT_ID": "fixture"}
+	if done, e := d.eraseRetiredVM(ctx, *op, uid, id); e == nil || done || v.snapshotDeletes != 0 {
+		t.Fatal("erased snapshot before account erasing")
+	}
+	check(db.Users.Patch(ctx, uid, map[string]any{"accountLifecycle": map[string]any{"status": "erasing", "deletionId": deletionID, "eraseAfter": 400, "suspendedAt": 300}}, nil))
+	check(db.Jobs.PatchDeletion(ctx, deletionID, map[string]any{"archiveId": "archive-audit-fixture"}, nil))
+	v.originalDisksPresent = true
+	if done, e := d.eraseRetiredVM(ctx, *op, uid, id); e == nil || done || v.snapshotDeletes != 0 {
+		t.Fatal("erased snapshot while original disks visible")
+	}
+	v.originalDisksPresent = false
+	done, e := d.eraseRetiredVM(ctx, *op, uid, id)
+	check(e)
+	if !done || v.snapshotDeletes != 1 || v.deletes != 2 {
+		t.Fatal("snapshot erasure did not converge")
 	}
 	check(db.Journal.PatchOperation(ctx, erasureID, map[string]any{"status": "succeeded", "completedAt": now}, nil))
 }

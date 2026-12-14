@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"path"
 	"reflect"
 	"strings"
 
@@ -16,7 +17,7 @@ type retiredHomeEraser interface {
 	EraseDetachedOwnerHome(context.Context, map[string]any, string, func() error) error
 }
 type erasureCustody struct {
-	parked, home, proof map[string]any
+	parked, home, proof, archive map[string]any
 }
 
 func (d *deploymentReconciler) readErasureCustody(ctx context.Context, op platformstate.OperationRecord, uid, id string) (erasureCustody, error) {
@@ -75,7 +76,7 @@ func (d *deploymentReconciler) readErasureCustody(ctx context.Context, op platfo
 			return invalid
 		}
 		f := owner.Fences
-		if f.ComputerRecovery != nil || f.RestoreFence != nil || f.RuntimeReset != nil || f.SourceTransferFence != nil || f.PendingNativeSchedulerRetirement != nil || f.Migration != nil || owner.Home.HomeMigration != nil || len(owner.Home.HomeErasure) > 0 {
+		if f.ComputerRecovery != nil || f.RestoreFence != nil || f.RuntimeReset != nil || f.SourceTransferFence != nil || f.PendingNativeSchedulerRetirement != nil || f.Migration != nil || unsafeErasureMigration(owner.Home.HomeMigration) || len(owner.Home.HomeErasure) > 0 {
 			return invalid
 		}
 		assignments, err := tx.Gateways.ListAssignmentsForUID(ctx, uid)
@@ -89,6 +90,29 @@ func (d *deploymentReconciler) readErasureCustody(ctx context.Context, op platfo
 			return err
 		}
 		c, home := owner.Home.Computer, owner.Home.HomeDisk
+		archive := owner.Home.HomeArchive
+		if archive != nil {
+			if owner.AccountLifecycle.Status != "erasing" || value(job.ArchiveID) == "" || owner.AccountLifecycle.EraseAfter == nil || *owner.AccountLifecycle.EraseAfter != job.EraseAfter || owner.Home.HomeStorage != nil {
+				return invalid
+			}
+			if e := adminapi.ArchivedHomeProof(ctx, tx, owner); e != nil {
+				return e
+			}
+			switch archive["phase"] {
+			case "archived":
+				if archive["gatewayId"] != id || c != nil || retired.Output["parked"] != nil || retired.Output["ownerUid"] != uid {
+					return invalid
+				}
+				custody = erasureCustody{archive: archive, home: home, proof: proof}
+				return nil
+			case "restored":
+				if archive["targetGatewayId"] != id || c["instanceId"] != archive["restoredInstanceId"] {
+					return invalid
+				}
+			default:
+				return invalid
+			}
+		}
 		if c["gatewayId"] != id || textField(c, "zone") == "" || textField(c, "instanceName") == "" || !guestID.MatchString(textField(c, "instanceId")) || number(c["parkedAt"]) <= 0 || number(c["parkedAt"]) > *retired.CompletedAt || textField(home, "source") == "" || textField(home, "id") == "" || home["zone"] != c["zone"] {
 			return invalid
 		}
@@ -98,7 +122,7 @@ func (d *deploymentReconciler) readErasureCustody(ctx context.Context, op platfo
 		if p := nestedMap(retired.Output, "parked"); p != nil && (p["instanceId"] != c["instanceId"] || p["instanceName"] != c["instanceName"] || p["zone"] != c["zone"]) {
 			return invalid
 		}
-		custody = erasureCustody{parked: c, home: home, proof: proof}
+		custody = erasureCustody{parked: c, home: home, proof: proof, archive: archive}
 		return nil
 	})
 	return custody, err
@@ -125,6 +149,9 @@ func (d *deploymentReconciler) eraseRetiredVM(ctx context.Context, op platformst
 			return invalid
 		}
 		return nil
+	}
+	if expected.archive["phase"] == "archived" {
+		return d.eraseArchivedSnapshot(ctx, expected, uid, check)
 	}
 	observe := func() (*compute.VmDescription, error) {
 		owner := strings.ToLower(uid)
@@ -196,5 +223,58 @@ func (d *deploymentReconciler) eraseRetiredVM(ctx context.Context, op platformst
 	if err := provider.EraseDetachedOwnerHome(ctx, expected.home, uid, absent); err != nil {
 		return false, err
 	}
+	if expected.archive != nil {
+		return d.eraseArchivedSnapshot(ctx, expected, uid, absent)
+	}
 	return true, nil
+}
+
+func unsafeErasureMigration(m map[string]any) bool {
+	return m != nil && (m["phase"] != "complete" || m["id"] != nil || m["source"] != nil || m["target"] != nil || m["copy"] != nil)
+}
+
+// The archive operation proves the original source disposition. Check the
+// current provider state independently before releasing the final backup.
+func (d *deploymentReconciler) eraseArchivedSnapshot(ctx context.Context, expected erasureCustody, uid string, check func() error) (bool, error) {
+	provider, ok := d.vm.(interface {
+		backupReleaser
+		ArchiveDisksAbsent(context.Context, string, []string) (bool, error)
+	})
+	if !ok {
+		return false, errDeletionChanged
+	}
+	a := expected.archive
+	snapshot, boot := nestedMap(a, "snapshot"), nestedMap(a, "bootDisk")
+	disk := textField(snapshot, "sourceDisk")
+	zone := path.Base(path.Dir(path.Dir(disk)))
+	original, system := path.Base(disk), path.Base(textField(boot, "source"))
+	project := d.env["GATEWAY_COMPUTE_PROJECT_ID"]
+	base := "projects/" + project + "/zones/" + zone + "/disks/"
+	if project == "" || snapshot["projectId"] != project || disk != base+original || boot["source"] != base+system || original == system || !guestID.MatchString(textField(boot, "id")) {
+		return false, errDeletionChanged
+	}
+	verify := func() error {
+		if e := check(); e != nil {
+			return e
+		}
+		machines, e := d.vm.List(ctx, "", map[string]string{"octogee-environment": d.releaseEnvironment, "octogee-owner-uid": strings.ToLower(uid)})
+		if e != nil {
+			return e
+		}
+		if len(machines) != 0 {
+			return errDeletionChanged
+		}
+		absent, e := provider.ArchiveDisksAbsent(ctx, zone, []string{original, system})
+		if e != nil {
+			return e
+		}
+		if !absent {
+			return errDeletionChanged
+		}
+		return check()
+	}
+	if e := verify(); e != nil {
+		return false, e
+	}
+	return provider.EraseOwnedSnapshot(ctx, uid, snapshot, verify)
 }

@@ -173,7 +173,16 @@ func (q allocationRequest) allocate(ctx context.Context, tx *platformstate.Store
 		}
 		if parked != nil {
 			id := parked.GatewayID
+			rearmed, e := q.rearmRestore(ctx, tx, u, id)
+			if e != nil {
+				return nil, e
+			}
 			if !dry {
+				if rearmed != nil {
+					if err := tx.Users.Patch(ctx, q.uid, map[string]any{"home": map[string]any{"homeArchive": rearmed}}, &platformstate.UserFence{Revision: u.Revision}); err != nil {
+						return nil, err
+					}
+				}
 				allocation := map[string]any{"leaseId": q.lease, "generation": q.generation, "claimedByUid": q.uid}
 				if err := tx.Gateways.PatchRoot(ctx, id, map[string]any{"allocation": allocation, "desiredStatus": "running", "updatedAt": now, "updatedBy": "glm-controller-disposable-gateway"}, &platformstate.GatewayRootFence{Revision: parked.Revision, HasAllocGeneration: true, AllocationGeneration: &parked.Allocation.Generation}); err != nil {
 					return nil, err
@@ -199,6 +208,10 @@ func (q allocationRequest) allocate(ctx context.Context, tx *platformstate.Store
 	if len(ops) > 0 {
 		return conflict("owner VM operation is still active")
 	}
+	rearmed, err := q.rearmRestore(ctx, tx, u, id)
+	if err != nil {
+		return nil, err
+	}
 	plan, err := planIsolated(ctx, tx, q.uid, key, q.artifact, false)
 	if err != nil {
 		return nil, err
@@ -206,6 +219,11 @@ func (q allocationRequest) allocate(ctx context.Context, tx *platformstate.Store
 	if !dry {
 		if err := plan.create(ctx, tx, id, "glm-controller-disposable-gateway", q.lease, q.generation, now); err != nil {
 			return nil, err
+		}
+		if rearmed != nil {
+			if err := tx.Users.Patch(ctx, q.uid, map[string]any{"home": map[string]any{"homeArchive": rearmed}}, &platformstate.UserFence{Revision: u.Revision}); err != nil {
+				return nil, err
+			}
 		}
 		next["status"], next["targetGatewayId"], next["provisionedAt"] = "provisioning", id, now
 		if err := tx.Users.SetActivationLease(ctx, q.uid, next, fence); err != nil {
@@ -291,7 +309,7 @@ func (q allocationRequest) priorComputer(ctx context.Context, tx *platformstate.
 		return nil, nil
 	}
 	id, a := parked.GatewayID, parked.Allocation
-	archived := u.Home.HomeArchive["phase"] == "archived" && u.Home.HomeArchive["gatewayId"] == id
+	archived := (u.Home.HomeArchive["phase"] == "archived" || u.Home.HomeArchive["phase"] == "restoring") && u.Home.HomeArchive["gatewayId"] == id
 	if !ParkedCandidate(parked, u, q.uid) && !(archived && parked.RetirementClaim == nil && parked.RuntimeRestartFence == nil && a.Kind == "disposable-builder" && a.ClaimedByUID == q.uid) || !u.Admitted || ptrStringValue(parked.BuilderSlug) != ptrStringValue(u.Slug) || ptrStringValue(parked.SizingTier) != q.tier || a.EphemeralHomeGiB != nil || a.Generation < 1 || a.Generation >= q.generation || q.parkedID != "" && (id != q.parkedID || q.parkedGen != a.Generation) || parked.LiveRelease == nil || *parked.LiveRelease != parked.DesiredRelease {
 		return nil, leaseConflict("parked allocation changed")
 	}

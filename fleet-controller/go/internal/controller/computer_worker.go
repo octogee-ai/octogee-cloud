@@ -299,7 +299,7 @@ func (c *computerChange) archiveHome(ctx context.Context, vm *compute.VmDescript
 		ready := maps.Clone(c.plan)
 		ready["phase"] = "snapshot-ready"
 		ready["snapshot"] = snap
-		ready["bootDisk"] = map[string]any{"name": boot, "id": disk.BootDiskID, "zone": c.zone, "projectId": c.home["projectId"], "source": path.Dir(textField(c.home, "source")) + "/" + boot}
+		ready["bootDisk"] = map[string]any{"id": disk.BootDiskID, "source": path.Dir(textField(c.home, "source")) + "/" + boot}
 		return nil, c.guard(ctx, func(tx *platformstate.Store, u *platformstate.PlatformUserRecord, _ *platformstate.FleetRegistryRecord) error {
 			return tx.Users.Patch(ctx, u.UID, map[string]any{"home": map[string]any{"homeArchive": ready}}, &platformstate.UserFence{Revision: u.Revision})
 		})
@@ -308,7 +308,8 @@ func (c *computerChange) archiveHome(ctx context.Context, vm *compute.VmDescript
 		return nil, errComputerChanged
 	}
 	snap, boot := nestedMap(c.plan, "snapshot"), nestedMap(c.plan, "bootDisk")
-	if snap["sourceDiskId"] != c.home["id"] || snap["sourceDisk"] != c.home["source"] || snap["name"] != "home-archive-"+c.op.ID || boot["source"] != path.Dir(textField(c.home, "source"))+"/"+textField(boot, "name") {
+	bootName := path.Base(textField(boot, "source"))
+	if !imageName.MatchString(bootName) || !guestID.MatchString(textField(boot, "id")) || bootName == c.home["name"] || snap["sourceDiskId"] != c.home["id"] || snap["sourceDisk"] != c.home["source"] || snap["name"] != "home-archive-"+c.op.ID || boot["source"] != path.Dir(textField(c.home, "source"))+"/"+bootName {
 		return nil, errComputerChanged
 	}
 	verify := func() error {
@@ -326,7 +327,7 @@ func (c *computerChange) archiveHome(ctx context.Context, vm *compute.VmDescript
 	if e := provider.EraseDetachedOwnerHome(ctx, c.home, c.uid, verify); e != nil {
 		return nil, e
 	}
-	absent, e := provider.ArchiveDisksAbsent(ctx, c.zone, []string{textField(c.home, "name"), textField(boot, "name")})
+	absent, e := provider.ArchiveDisksAbsent(ctx, c.zone, []string{textField(c.home, "name"), bootName})
 	if e != nil || !absent {
 		return nil, e
 	}

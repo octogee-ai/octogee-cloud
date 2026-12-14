@@ -210,6 +210,16 @@ func testArchivedGuest(t *testing.T, d *deploymentReconciler, m *firstVMFixture)
 		t.Fatal("archive completion not atomic")
 	}
 	check(adminapi.ArchivedHomeProof(ctx, db, owner()))
+	earlier := map[string]any{"targetGatewayId": id, "leaseId": "failed-lease", "generation": 1}
+	if e := adminapi.FailedRestoreReleased(ctx, db, uid, earlier); e == nil {
+		t.Fatal("rearmed without failed activation receipt")
+	}
+	check(db.Users.CreatePlacementReceipt(ctx, uid, map[string]any{"leaseId": "failed-lease", "generation": 1, "kind": "activation-failed", "at": 490, "builderSlug": "retained", "cause": "activity", "sizingTier": "s", "entitlementTier": "small", "gatewayId": id, "sharedGatewayId": from, "requestedAt": 400, "wakeDurationMs": 90, "operationId": "failed-activation", "operatorTerminated": false}))
+	if e := adminapi.FailedRestoreReleased(ctx, db, uid, earlier); e == nil {
+		t.Fatal("rearmed before original journal was terminal")
+	}
+	check(db.Journal.CreateOperation(ctx, map[string]any{"id": "failed-activation", "kind": "migrate-user", "status": "failed", "createdAt": 410, "createdBy": placementBackupActor, "inputUid": uid, "input": map[string]any{"uid": uid, "toGatewayId": id}, "steps": []any{}}))
+	check(adminapi.FailedRestoreReleased(ctx, db, uid, earlier))
 	check(db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "running", "allocation": map[string]any{"leaseId": "lease2", "generation": 2, "claimedByUid": uid}}, nil))
 	check(db.Users.SetActivationLease(ctx, uid, map[string]any{"leaseId": "lease2", "generation": 2, "status": "provisioning", "targetGatewayId": id, "sourceGatewayId": from, "sourceAssignmentEpoch": 1}, platformstate.ActivationLeaseFence{Statuses: []string{"parked"}}))
 	check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeMigration": map[string]any{"phase": "complete", "preparedFor": map[string]any{"leaseId": "lease2", "generation": 2, "sizingKey": "small"}}}}, nil))

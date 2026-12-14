@@ -29,10 +29,27 @@ func (d *deploymentReconciler) verifyHome(ctx context.Context, u platformstate.P
 			return unavailable
 		}
 	}
-	if a := u.Home.HomeArchive; a["phase"] == "archived" {
+	if a := u.Home.HomeArchive; a["phase"] == "archived" || a["phase"] == "restoring" {
 		provider, ok := d.vm.(restoreProvider)
 		snap := nestedMap(a, "snapshot")
-		if !ok || len(machines) != 0 || snap["sourceDiskId"] != home["id"] || snap["sourceDisk"] != home["source"] {
+		if a["phase"] == "restoring" && len(machines) == 1 {
+			vm := machines[0]
+			disk := nestedMap(a, "restoredDisk")
+			verifier, ok := d.vm.(diskVerifier)
+			if !ok || a["vmInsertRequested"] != true || vm.Name != a["targetInstanceName"] || vm.Zone != a["zone"] || vm.Metadata["octogee-owner-uid"] != u.UID || a["targetInstanceId"] != nil && a["targetInstanceId"] != vm.ID {
+				return unavailable
+			}
+			proof, e := verifier.VerifiedGuestDisks(ctx, vm, u.UID, textField(a, "targetGatewayId"))
+			if e != nil {
+				return e
+			}
+			if disk["id"] == nil || disk["id"] != proof.Home["id"] || disk["source"] != proof.Home["source"] {
+				return unavailable
+			}
+		} else if len(machines) != 0 {
+			return unavailable
+		}
+		if !ok || snap["sourceDiskId"] != home["id"] || snap["sourceDisk"] != home["source"] {
 			return unavailable
 		}
 		return provider.VerifyOwnedSnapshot(ctx, u.UID, snap)

@@ -180,6 +180,21 @@ func (d *deploymentReconciler) retireAccountGateways(ctx context.Context, op pla
 		return false, errDeletionChanged
 	}
 	home := textField(owner.Home.Computer, "gatewayId")
+	if a := owner.Home.HomeArchive; a != nil {
+		switch a["phase"] {
+		case "archived":
+			if home != "" {
+				return false, errDeletionChanged
+			}
+			home = textField(a, "gatewayId")
+		case "restored":
+			if home != "" && home != a["targetGatewayId"] {
+				return false, errDeletionChanged
+			}
+		default:
+			return false, errDeletionChanged
+		}
+	}
 	proofs := j.RetiredGatewayProofs
 	if proofs == nil {
 		proofs = map[string]map[string]any{}

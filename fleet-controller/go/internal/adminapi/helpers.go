@@ -132,6 +132,8 @@ func parseJSONNumberInt64(v any) (int64, bool) {
 			return 0, false
 		}
 		return int64(n), true
+	case int32: // pgx decodes PostgreSQL integer fields including placement generations as int32.
+		return int64(n), true
 	case int:
 		return int64(n), true
 	case int64:
