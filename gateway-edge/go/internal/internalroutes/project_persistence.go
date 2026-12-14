@@ -626,12 +626,9 @@ func (s *PersistenceService) PersistSharedUserFiles(ctx context.Context, root, s
 						if err := assertCurrent(); err != nil {
 							return workspace.CommitPreparation{Err: &workspace.GitError{Code: workspace.ErrInternal, Message: err.Error()}}
 						}
-						var excludes []string
 						gcsPrefix := "customers/" + slug
 						var projPtr *string
-						if tgt.project == "" {
-							excludes = []string{"projects", ".octogee/project-agent"}
-						} else {
+						if tgt.project != "" {
 							p := tgt.project
 							projPtr = &p
 							gcsPrefix = fmt.Sprintf("customers/%s/projects/%s", slug, tgt.project)
@@ -640,7 +637,7 @@ func (s *PersistenceService) PersistSharedUserFiles(ctx context.Context, root, s
 							Slug:        slug,
 							ProjectSlug: projPtr,
 							GCSPrefix:   gcsPrefix,
-						}, tgt.project != "", excludes)
+						}, tgt.project != "", nil)
 						if len(div.Failures) > 0 {
 							return workspace.CommitPreparation{Err: &workspace.GitError{
 								Code:  workspace.ErrBlobDiversion,
@@ -648,7 +645,7 @@ func (s *PersistenceService) PersistSharedUserFiles(ctx context.Context, root, s
 								Paths: div.FailedPaths,
 							}}
 						}
-						ex := append([]string{}, excludes...)
+						var ex []string
 						for _, b := range div.Diverted {
 							ex = append(ex, b.Path)
 						}

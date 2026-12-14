@@ -257,6 +257,30 @@ func TestUnmanagedRepositoryWithoutLocalConfigIsRefused(t *testing.T) {
 	requireRefused(t, linked, "<malformed>")
 }
 
+func TestUnmanagedRepositoryRefusesKeysThatRunPrograms(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CUSTOMERS_DIR", filepath.Join(root, "customers"))
+	f := guardFixture{root: root, work: filepath.Join(root, "repo"), meta: filepath.Join(root, "repo", ".git"), t: t}
+	f.git(root, "init", "-b", "main", f.work)
+	original, err := os.ReadFile(filepath.Join(f.meta, "config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kv := range [][2]string{
+		{"gpg.ssh.program", "/bin/true"}, {"gpg.format", "ssh"}, {"trailer.x.command", "/bin/true"}, {"pager.status", "/bin/true"},
+		{"submodule.x.update", "!true"}, {"core.alternateRefsCommand", "/bin/true"}, {"remote.origin.uploadpack", "/bin/true"},
+		{"remote.origin.receivepack", "/bin/true"}, {"remote.origin.vcs", "x"}, {"log.showSignature", "true"},
+		{"commit.gpgSign", "true"}, {"tag.gpgSign", "true"}, {"interactive.diffFilter", "/bin/true"},
+	} {
+		f.write(filepath.Join(f.meta, "config"), string(original))
+		f.config(kv[0], kv[1])
+		requireRefused(t, f.work, strings.ToLower(kv[0]))
+	}
+}
+
 func TestPlatformCheckoutRunsAgainstItsVerifiedMetadata(t *testing.T) {
 	f := platformCheckout(t)
 	elsewhere := filepath.Join(f.root, "elsewhere")
