@@ -45,7 +45,6 @@ func TestWorkspaceCheckpointLeavesProjectCheckoutsToTheirOwnRepositories(t *test
 			log := captureRepairLog(t)
 			res, gerr := CommitAndPushWorkspace(t.Context(), nil, f.work, CommitAndPushOptions{
 				Author: CommitAuthor{Name: "a", Email: "a@example.invalid"}, Message: "save", Repository: CheckoutRepository{Kind: "workspace"},
-				BeforeCommit: func() CommitPreparation { return CommitPreparation{ExcludePaths: []string{".octogee/project-agent"}} },
 			})
 			if gerr != nil || !res.Committed || !res.Pushed {
 				t.Fatalf("checkpoint: %+v %+v", res, gerr)
@@ -56,9 +55,13 @@ func TestWorkspaceCheckpointLeavesProjectCheckoutsToTheirOwnRepositories(t *test
 			if got := strings.Count(log.String(), "removed a nested repository from the index"); recorded != (got == 2) || !recorded && got != 0 {
 				t.Fatalf("repair log %q", log.String())
 			}
-			out, gerr := runStatus(t, f.work)
-			if gerr != nil || out != "?? projects/\x00" {
-				t.Fatalf("workspace status %q %+v", out, gerr)
+			entries, gerr := GitStatus(t.Context(), nil, f.work, true)
+			if gerr != nil || len(entries) != 0 {
+				t.Fatalf("workspace status %+v %+v", entries, gerr)
+			}
+			clean, _, gerr := CheckCleanAndSyncedWithOrigin(t.Context(), nil, f.work, CheckoutRepository{Kind: "workspace"})
+			if gerr != nil || !clean {
+				t.Fatalf("workspace not clean and synced: %+v", gerr)
 			}
 			id := int64(71)
 			for dir, repo := range map[string]CheckoutRepository{demo: {Kind: "repository", ID: &id}, github: {Kind: "project-checkpoint"}} {
