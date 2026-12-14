@@ -200,6 +200,73 @@ func TestGatewayRPCRefusesWrongProtocol(t *testing.T) {
 	}
 }
 
+func TestBrokerProfilesWithNetPipe(t *testing.T) {
+	for _, mode := range []string{"ready", "unacknowledged", "unrostered"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			id, err := LoadOrCreateDeviceIdentity(filepath.Join(root, "device.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, "openclaw.json"), []byte(`{"agents":{"entries":{"octogee-alice-coach":{},"octogee-alice-proj-app-coach":{},"octogee-unmatched-route":{},"octogee-bob-coach":{}}}}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var mu sync.Mutex
+			var calls []string
+			rpc := NewGatewayRPCClient(GatewayRPCOptions{URL: "ws://pipe.local:18789", Identity: &id,
+				DialContext: func(context.Context, string, string) (net.Conn, error) {
+					c, s := net.Pipe()
+					go serveMockGatewayWS(s, 4, func(method string, p map[string]any) (bool, any, string) {
+						if method == "secrets.reload" {
+							return true, map[string]any{"ok": true}, ""
+						}
+						ids, ok := p["agentIds"].([]any)
+						if method != "octogee.brokerProfiles.materialize" || len(p) != 1 || !ok {
+							t.Error("unexpected broker profile wire format")
+						}
+						mu.Lock()
+						calls = append(calls, fmt.Sprint(ids))
+						mu.Unlock()
+						if mode == "unacknowledged" {
+							return true, map[string]any{"ok": "true"}, ""
+						}
+						if mode == "unrostered" && len(ids) > 0 && ids[len(ids)-1] == "octogee-alice-proj-app-coach" {
+							return false, nil, "fixture refusal detail"
+						}
+						return true, map[string]any{"ok": true}, ""
+					})
+					return c, nil
+				},
+			})
+			defer rpc.Close()
+			lookup := func(key string) string {
+				if key == "PLATFORM_OPENAI_BASE_URL" {
+					return "https://example.invalid"
+				}
+				return ""
+			}
+			sweep := NewBrokerProfileSweeper(root, WrapSystemConfigMutationGatedRPC(rpc, root), lookup, func(context.Context) ([]string, error) { return []string{"alice"}, nil }, func(msg string) {
+				if strings.Contains(msg, "fixture refusal detail") {
+					t.Error("leaked remote refusal")
+				}
+			})
+			state := sweep.SweepOnce(t.Context())
+			mu.Lock()
+			defer mu.Unlock()
+			if len(calls) == 0 || calls[0] != "[octogee-alice-coach octogee-alice-proj-app-coach]" {
+				t.Fatalf("expected one request for the two assigned IDs, got %v", calls)
+			}
+			if mode == "ready" {
+				if !state.Settled || len(calls) != 1 {
+					t.Fatal("valid response failed to settle profiles")
+				}
+			} else if state.Settled || len(calls) != 3 || mode == "unacknowledged" && len(state.Deferred) != 2 || mode == "unrostered" && (len(state.Deferred) != 1 || state.Deferred[0] != "octogee-alice-proj-app-coach") {
+				t.Fatal("batch fallback failed to preserve per-agent refusal")
+			}
+		})
+	}
+}
+
 func TestGatewayRPCWithNetPipeAndAutomation(t *testing.T) {
 	tmp := t.TempDir()
 	idPath := filepath.Join(tmp, "device.json")

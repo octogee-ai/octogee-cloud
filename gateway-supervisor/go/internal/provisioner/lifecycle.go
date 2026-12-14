@@ -408,7 +408,7 @@ func NewBrokerProfileSweeper(
 	}
 }
 
-func profileOptions(root string, lookup func(string) string, logFn func(string)) prebootconfig.BrokerProfileSweepOptions {
+func profileOptions(root string, lookup func(string) string, logFn func(string), rpc GatewayRPCClient) prebootconfig.BrokerProfileSweepOptions {
 	catOpts := prebootconfig.PlatformBrokerCatalogOpts(lookup)
 	return prebootconfig.BrokerProfileSweepOptions{
 		AgentsDir:  filepath.Join(root, "agents"),
@@ -417,6 +417,27 @@ func profileOptions(root string, lookup func(string) string, logFn func(string))
 		Meta:       catOpts.Meta,
 		Vertex:     catOpts.Vertex,
 		LogFn:      logFn,
+		// Runtime writes belong to the roster-aware gateway plugin. Send
+		// only agent IDs, once per agent even for multiple broker providers.
+		SecretsApply: func(ctx context.Context, plan prebootconfig.OpenClawSecretsPlan) error {
+			ids := make([]string, 0, len(plan.Targets))
+			seen := make(map[string]bool)
+			for _, target := range plan.Targets {
+				if !seen[target.AgentID] {
+					seen[target.AgentID] = true
+					ids = append(ids, target.AgentID)
+				}
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if rpc == nil || rpc.BrokerProfilesMaterialize(ctx, ids) != nil {
+				// Preserve per-agent fallback for a refused batch without
+				// forwarding the gateway's response text to the sweep log.
+				return &prebootconfig.OpenClawSecretsApplyError{Message: "broker profile materialization not confirmed"}
+			}
+			return nil
+		},
 	}
 }
 
@@ -450,7 +471,7 @@ func (s *BrokerProfileSweeper) SweepOnce(ctx context.Context) BrokerProfileReadi
 			targetIDs = append(targetIDs, id)
 		}
 	}
-	res := prebootconfig.MaterializeBrokerProfilesForAgents(ctx, targetIDs, profileOptions(s.openclawDir, s.lookupEnv, s.logFn))
+	res := prebootconfig.MaterializeBrokerProfilesForAgents(ctx, targetIDs, profileOptions(s.openclawDir, s.lookupEnv, s.logFn, s.rpc))
 	s.mu.Lock()
 	if res.Materialized > 0 {
 		s.logFn(fmt.Sprintf("[agent-model-token] post-boot sweep materialized %d agent(s)", res.Materialized))
@@ -903,7 +924,7 @@ func NewLifecycleService(
 		RPC:                       rpc,
 		ConfigCache:               &ConfigCache{},
 		mountAnchorOps:            runtimerestore.NodeAnchorOps{LookupEnv: lookup},
-		mountProfiles:             profileOptions(openclawDir, lookup, logFn),
+		mountProfiles:             profileOptions(openclawDir, lookup, logFn, rpc),
 		Runtime:                   rt,
 		ReadinessGate:             surgeopenclaw.NewReadinessGate(openclawDir, podUID),
 		ProcessGate:               procGate,
