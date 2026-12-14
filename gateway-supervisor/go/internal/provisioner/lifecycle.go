@@ -1664,7 +1664,7 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 		}
 	}
 	var memSearch map[string]any
-	if strings.EqualFold(l.LookupEnv("OPENAI_EMBEDDINGS_ENABLED"), "true") {
+	if prebootconfig.PlatformOpenAIEmbeddingsEnabled(l.LookupEnv) {
 		memSearch = prebootconfig.PlatformOpenAIEmbeddingMemorySearch(agentID, l.LookupEnv)
 	}
 	coachEntry := BuildUserAgentEntry(
@@ -1739,7 +1739,7 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 			if l.Isolated {
 				slugFilter = snap.Slug
 			}
-			rostered := prebootconfig.GatewayAgentRoster(rosterAny, slugFilter)
+			rostered := prebootconfig.GatewayAgentRoster(rosterAny, slugFilter, l.LookupEnv)
 			rosteredMaps := make([]map[string]any, 0, len(rostered))
 			for _, r := range rostered {
 				if m, ok := r.(map[string]any); ok {
