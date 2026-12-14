@@ -156,6 +156,27 @@ describe.skipIf(!dsn)("PostgreSQL schedule checkpoint writer", () => {
     expect(await stored(f)).toMatchObject({ podUid: replacement.podUid });
   });
 
+  it("writes the user record only when the recording pod's snapshot changes", async () => {
+    const f = fixture();
+    await seed(f);
+    const writes = async () => (await f.harness.query(
+      "SELECT count(*)::int AS n FROM $schema.change_log WHERE aggregate = 'builders'"))[0].n as number;
+    const ticking = { ...daily, enabled: true, state: { nextRunAtMs: NOW + 86_400_000 } };
+    await expect(report(f, first, NOW + 1_000, [ticking])).resolves.toBe("accepted");
+    const before = await writes();
+    for (let tick = 1; tick <= 20; tick++) {
+      const at = NOW + 1_000 + tick * 30_000;
+      await f.store.fleetRegistry.patch(gatewayId, { kubernetes: registry(first, at).kubernetes });
+      await expect(report(f, first, at, [ticking])).resolves.toBe("accepted");
+    }
+    expect(await writes()).toBe(before);
+    const at = NOW + 1_000 + 21 * 30_000;
+    await f.store.fleetRegistry.patch(gatewayId, { kubernetes: registry(first, at).kubernetes });
+    await expect(report(f, first, at, [ticking, weekly])).resolves.toBe("accepted");
+    expect(await writes()).toBe(before + 1);
+    expect(await stored(f)).toMatchObject({ observedAt: at, snapshot: snapshot(ticking, weekly) });
+  });
+
   it("lets any eligible pod replace a checkpoint without schedules", async () => {
     const f = fixture();
     await seed(f);
