@@ -703,6 +703,15 @@ func New(cfg Config) (*Server, error) {
 		RPC:       mobileRPC,
 		Log:       func(message string, fields map[string]any) { logger.Warn(message, fields) },
 	})
+	if controlSurface != nil {
+		mobilegateway.AttachSocket(wsRouter, mobilegateway.SocketOptions{
+			GatewayID: gatewayID,
+			Getenv:    getenv,
+			Broker:    mobileBroker,
+			RPC:       mobileRPC,
+			Surface:   controlSurface,
+		})
+	}
 
 	assetLimiter := auth.NewDashboardAssetLimiter(trustHops)
 
