@@ -1913,17 +1913,9 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 					_, err := os.Stat(filepath.Join(openclawDir, "system_config.freeze.json"))
 					frozen = err == nil
 				}
-				invCtx := InvariantContext{
-					GatewayClass:    s.opts.GatewayClass,
-					GatewayID:       sess.GatewayID,
-					APIOrigin:       s.opts.APIOrigin,
-					ControlIdentity: s.opts.Getenv("OPENCLAW_CONTROL_IDENTITY"),
-					OwnerUID:        sess.UID,
-					WorkspaceSlug:   sess.WorkspaceSlug,
-				}
 				dec = EvaluateOpenClawControlRPC(frame, RpcPolicyContext{
 					InstalledMethods: inst,
-					InvariantContext: invCtx,
+					InvariantEnv:     s.opts.Getenv,
 					CurrentConfig:    curCfg,
 					ConfigFrozen:     frozen,
 				}, true)
