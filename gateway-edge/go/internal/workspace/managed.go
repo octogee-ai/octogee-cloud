@@ -15,6 +15,7 @@ import (
 
 type managedRepo struct {
 	slug, repo, metadata string
+	project              bool
 	id                   *int64
 }
 
@@ -52,7 +53,7 @@ func customerCheckout(dir string) (managedRepo, bool) {
 	default:
 		return managedRepo{}, false
 	}
-	return managedRepo{slug: parts[0], metadata: meta}, true
+	return managedRepo{slug: parts[0], metadata: meta, project: len(parts) == 3}, true
 }
 
 func (m *managedRepo) bind(dir string) bool {
@@ -65,6 +66,10 @@ func (m *managedRepo) bind(dir string) bool {
 	if !ok || pointer != "gitdir: "+m.metadata+"\n" {
 		return false
 	}
+	return m.readReceipt()
+}
+
+func (m *managedRepo) readReceipt() bool {
 	receipt, ok := metadataFile(m.metadata+".octogee-trusted-v3", 1024)
 	if !ok {
 		return false

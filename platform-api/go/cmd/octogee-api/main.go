@@ -695,6 +695,7 @@ func main() {
 	})))
 
 	authDeps := brokers.AuthBrokersDeps{
+		ResolveFileTarget: brokers.NewWorkspaceFileResolver(fullPlatformAdapter),
 		VerifyOwnerTurn:   runtimeDeps.VerifyOwnerAutomation,
 		Store:             &authBrokersStoreAdapter{store: store},
 		AutomationLimiter: middleware.NewRateLimiter(240, time.Minute, nil, logger),

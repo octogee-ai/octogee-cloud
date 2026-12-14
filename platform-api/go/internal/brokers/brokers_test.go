@@ -391,7 +391,7 @@ func TestModelKeyIssuerAndByokAndConnectorsAndAuthBrokers(t *testing.T) {
 		t.Fatalf("connector access-token failed: %d %s", recConn.Code, recConn.Body.String())
 	}
 
-	wgH := NewWorkspaceGitAuthorizationBrokerHandler(AuthBrokersDeps{Store: store})
+	wgH := NewWorkspaceGitAuthorizationBrokerHandler(AuthBrokersDeps{Store: store, ResolveFileTarget: NewWorkspaceFileResolver(store)})
 	recWG := httptest.NewRecorder()
 	wgH.ServeHTTP(recWG, httptest.NewRequest(http.MethodPost, "/authorize", strings.NewReader(`{"gatewayId":"gw1","slug":"alice","projectSlug":null,"access":"write","resolveGithubToken":false}`)).WithContext(userCtx))
 	if recWG.Code != http.StatusOK || !strings.Contains(recWG.Body.String(), `"workspace"`) {
