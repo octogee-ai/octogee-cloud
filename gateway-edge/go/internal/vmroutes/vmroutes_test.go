@@ -7,6 +7,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -336,7 +338,13 @@ func TestNativeWorkspaceScopeProbe(t *testing.T) {
 	})}
 	go func() { _ = srv.Serve(ln) }()
 	defer srv.Close()
-	env := map[string]string{"GATEWAY_CLASS": "isolated", "GATEWAY_ID": "fixture", "OPENCLAW_CONTROL_IDENTITY": "per-user", "OPENCLAW_GATEWAY_TOKEN": "fixture", "API_PUBLIC_URL": "https://app.example.test/"}
+	stateDir := t.TempDir()
+	for _, marker := range []string{"workspace-identity-boot", "workspace-identity-ready"} {
+		if err := os.WriteFile(filepath.Join(stateDir, marker), []byte("fixture-boot"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env := map[string]string{"GATEWAY_CLASS": "isolated", "GATEWAY_ID": "fixture", "OPENCLAW_CONTROL_IDENTITY": "per-user", "OPENCLAW_GATEWAY_TOKEN": "fixture", "API_PUBLIC_URL": "https://app.example.test/", "OPENCLAW_DIR": stateDir}
 	getenv := func(k string) string { return env[k] }
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()

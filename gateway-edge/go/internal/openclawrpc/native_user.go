@@ -13,6 +13,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/ws"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/workspaceidentity"
 )
 
 type LocalRPCCaller func(ctx context.Context, method string, params map[string]any) (json.RawMessage, error)
@@ -135,6 +136,9 @@ func OpenNativeUserSocket(ctx context.Context, opts NativeUserSocketOptions) (*N
 	secret := strings.TrimSpace(getenv("OPENCLAW_GATEWAY_TOKEN"))
 	if secret == "" {
 		return nil, errors.New("OPENCLAW_GATEWAY_TOKEN is required")
+	}
+	if !workspaceidentity.Ready(getenv) {
+		return nil, errors.New("OpenClaw workspace identities are not initialized for this boot")
 	}
 	rawBase := ResolveOpenClawGatewayURL(getenv)
 	u, err := url.Parse(rawBase)
