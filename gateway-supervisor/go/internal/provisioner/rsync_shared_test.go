@@ -13,9 +13,11 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/mmsecrets"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
@@ -50,6 +52,7 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	var reports atomic.Int32
 	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/internal/fleet/user-snapshot":
@@ -58,6 +61,18 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 			fmt.Fprint(w, `{"uid":"u1"}`)
 		case "/internal/fleet/assignment-roster":
 			fmt.Fprint(w, `{"assignments":[{"uid":"u1","epoch":1,"state":"quiescing"}]}`)
+		case "/internal/fleet/agent-anchors/report":
+			var input fleetbroker.ReportAgentAnchorsInput
+			if json.NewDecoder(r.Body).Decode(&input) != nil || input.Migration == nil || input.Migration.MigrationID != "mig-test" || input.AssignmentState != "quiescing" || input.AssignmentEpoch == nil || *input.AssignmentEpoch != 1 || input.UID != "u1" || input.Slug != "alice" || !reflect.DeepEqual(input.Anchors, plan.Anchors) || !reflect.DeepEqual(input.ConfiguredAgentIDs, []string{"octogee-alice-coach"}) {
+				t.Error("incorrect anchor report")
+				http.Error(w, "bad report", 400)
+				return
+			}
+			if reports.Add(1) == 1 {
+				http.Error(w, "refused", 409)
+				return
+			}
+			w.WriteHeader(204)
 		case "/internal/fleet/agent-anchors/read":
 			var b map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
@@ -65,7 +80,7 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 				http.Error(w, "bad", 400)
 				return
 			}
-			if b["migrationId"] != "mig-test" || b["slug"] != "alice" {
+			if (b["migrationId"] != "mig-test" && !(b["gatewayId"] == "src" && b["migrationId"] == nil && b["uid"] == "u1")) || b["slug"] != "alice" {
 				http.Error(w, "bad", 400)
 				return
 			}
@@ -115,7 +130,9 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 	dst := t.TempDir()
 	from, to := gateway("src", src), gateway("dst", dst)
 	scope := transferScope{"mig-test", "alice", "final"}
-	stage, received, landing := t.TempDir(), t.TempDir(), t.TempDir()
+	stage, received := t.TempDir(), t.TempDir()
+	landing, err := os.MkdirTemp(dst, ".migration-landing-")
+	check(err)
 	source, sources, err := from.stageSharedSource(ctx, scope, stage)
 	check(err)
 	if rpc.detached != 1 {
@@ -223,5 +240,76 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 				t.Fatalf("TS manifest: %v %s", err, out)
 			}
 		}
+	}
+
+	// Use a real pre-copy owner record and fail the first anchor ACK. The
+	// rollback must detach the new roster and recover the previous tree.
+	write(dst, identityPath, "pre-copy")
+	proof, err := to.preCopyReceipt(ctx, dst, scope)
+	check(err)
+	receipt, err := publicationFile(dst, scope.slug, "pre.json")
+	check(err)
+	check(writeReceipt(receipt, proof))
+	live := &deliveryRPC{root: dst}
+	to.RPC = live
+	to.Lifecycle = NewLifecycleService("dst", "shared", dst, false, "", to.Lifecycle.Broker, live, to.Runtime, to.LookupEnv, nil)
+	open := func() *sharedDelivery {
+		d, err := to.openSharedDelivery(ctx, scope, deliveryOps{plan.Ops})
+		check(err)
+		return d
+	}
+	if err := open().publish(ctx, landing, false); err == nil {
+		t.Fatal("failed anchor ACK accepted")
+	}
+	raw, err := os.ReadFile(filepath.Join(dst, identityPath))
+	check(err)
+	if string(raw) != "pre-copy" || live.detached != 1 || HasMountedMarker(filepath.Join(dst, "customers"), "alice") {
+		t.Fatal("unrolled admission", string(raw), live.detached)
+	}
+	pub, key := testEd25519Pair(t)
+	from.PublicKey, to.PublicKey = pub, pub
+	call := signedTransferCall(t, key)
+	sourceRPC := &deliveryRPC{root: src, ready: true}
+	from.RPC = sourceRPC
+	from.finalCandidate = &finalTransferCandidate{ops: deliveryOps{plan.Ops}}
+	control := func() map[string]any { return map[string]any{"slug": scope.slug, "migrationId": scope.migration} }
+	resume := control()
+	resume["role"] = "source"
+	call(from, "resume", resume, 200)
+	if sourceRPC.restored != 1 || sourceRPC.patches != 1 {
+		t.Fatal("source did not resume")
+	}
+	prepare, finish, push := "prepare-rsync-import", "finish-rsync-import", "push-rsync-state"
+	body := func(phase string) map[string]any {
+		b := control()
+		b["rpcPhase"], b["mode"], b["configTransferMode"] = phase, "final", ActivationManifestTransfer
+		if phase != push {
+			b["transferAttemptId"] = "last"
+		}
+		if phase != finish {
+			b["transferUser"], b["transferKey"] = "fixture", "fixture"
+		}
+		if phase == prepare {
+			b["transferAttempt"], b["sourcePodIp"] = 1, "127.0.0.1"
+		}
+		return b
+	}
+	call(to, prepare, body(prepare), 409)
+	to.finalCandidate = &finalTransferCandidate{ops: deliveryOps{plan.Ops}}
+	prepared := call(to, prepare, body(prepare), 200)
+	send := body(push)
+	send["targetHost"], send["targetPort"], send["targetCertificatePem"] = prepared["host"], prepared["port"], prepared["certificatePem"]
+	send["includeActivationManifest"] = true
+	call(from, push, send, 200)
+	call(to, finish, body(finish), 409)
+	if live.patches != 1 || live.detached != 1 || len(to.Runtime.MountedUsers()) != 0 {
+		t.Fatal("unconfirmed runtime published or rolled back")
+	}
+	live.ready = true
+	call(to, "activate-import", control(), 200)
+	raw, err = os.ReadFile(filepath.Join(dst, identityPath))
+	check(err)
+	if string(raw) != "original" || live.patches != 1 || live.restored != 2 || reports.Load() != 3 || !HasMountedMarker(filepath.Join(dst, "customers"), "alice") || !reflect.DeepEqual(to.Runtime.MountedUsers(), []string{"alice"}) {
+		t.Fatal("interrupted activation lost identity or repeated publication", live.patches, live.restored, reports.Load(), string(raw))
 	}
 }

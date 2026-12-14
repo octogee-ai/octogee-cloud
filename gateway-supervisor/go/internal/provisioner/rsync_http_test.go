@@ -2,6 +2,7 @@ package provisioner
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -118,26 +119,7 @@ func TestNativeRsyncSigned(t *testing.T) {
 			to.receiving.close()
 		}
 	}()
-	call := func(m *MigrationHTTPState, op string, body map[string]any, status int) map[string]any {
-		t.Helper()
-		raw, err := json.Marshal(body)
-		if err != nil {
-			t.Fatal(err)
-		}
-		path := "/" + op + "/" + m.GatewayID
-		r := httptest.NewRequest("POST", path, strings.NewReader(string(raw)))
-		r.Header.Set(SignatureHeader, SignFleetHTTPRequest(key, FleetHTTPRequest{Method: "POST", Path: path, JobID: GatewayScopedJobID("mig", m.GatewayID), RawBody: string(raw)}, time.Now().UnixMilli()))
-		w := httptest.NewRecorder()
-		NewHTTPHandler(ServerOptions{GatewayID: m.GatewayID, Migration: m}).ServeHTTP(w, r)
-		if w.Code != status {
-			t.Fatalf("%s: got %d want %d: %s", op, w.Code, status, w.Body)
-		}
-		var out map[string]any
-		if err = json.Unmarshal(w.Body.Bytes(), &out); err != nil {
-			t.Fatal(err)
-		}
-		return out
-	}
+	call := signedTransferCall(t, key)
 	for _, rel := range []string{"customers/alice/data", "customers/alice/workspace/.mounted", "customers/alice/.system/.mounted", "agents/octogee-alice-coach/openclaw-agent.sqlite", "customer-keys/alice/fixture", "customers/bob/other"} {
 		p := filepath.Join(src, rel)
 		if err = os.MkdirAll(filepath.Dir(p), 0700); err != nil {
@@ -265,5 +247,28 @@ func TestRsyncTargetClaimBinding(t *testing.T) {
 	changed.Store(true)
 	if handoff.Current(ctx) == nil || workspace.Current(ctx) == nil {
 		t.Fatal("accepted a replaced migration claim")
+	}
+}
+
+func signedTransferCall(t *testing.T, key ed25519.PrivateKey) func(*MigrationHTTPState, string, map[string]any, int) map[string]any {
+	return func(m *MigrationHTTPState, op string, body map[string]any, status int) map[string]any {
+		t.Helper()
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := "/" + op + "/" + m.GatewayID
+		r := httptest.NewRequest("POST", path, strings.NewReader(string(raw)))
+		r.Header.Set(SignatureHeader, SignFleetHTTPRequest(key, FleetHTTPRequest{Method: "POST", Path: path, JobID: GatewayScopedJobID(body["migrationId"].(string), m.GatewayID), RawBody: string(raw)}, time.Now().UnixMilli()))
+		w := httptest.NewRecorder()
+		NewHTTPHandler(ServerOptions{GatewayID: m.GatewayID, Migration: m}).ServeHTTP(w, r)
+		if w.Code != status {
+			t.Fatalf("%s: got %d want %d: %s", op, w.Code, status, w.Body)
+		}
+		var out map[string]any
+		if err = json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
 	}
 }

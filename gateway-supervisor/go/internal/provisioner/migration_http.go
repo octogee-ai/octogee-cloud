@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
 	"net/http"
 	"os"
 	"os/exec"
@@ -55,10 +56,13 @@ type MigrationHTTPState struct {
 	WaitGatewayReady func(context.Context) error
 	Log              func(string)
 
-	transferMu    sync.Mutex
-	receiving     *rsyncImportSession
-	rsyncAttempts map[transferScope]rsyncAttempt
-	activeRelease *activeSurgeRelease
+	// Remains nil in production. The native final lifecycle is qualified
+	// using the signed HTTP fixture before a separate selection change.
+	finalCandidate *finalTransferCandidate
+	transferMu     sync.Mutex
+	receiving      *rsyncImportSession
+	rsyncAttempts  map[transferScope]rsyncAttempt
+	activeRelease  *activeSurgeRelease
 }
 
 type rsyncAttempt struct {
@@ -384,12 +388,31 @@ func (m *MigrationHTTPState) HandlePrepareImport(w http.ResponseWriter, r *http.
 }
 
 func (m *MigrationHTTPState) HandleActivateImport(w http.ResponseWriter, r *http.Request, pathGW string) {
-	if _, ok := m.verifyMigration(w, r, pathGW, nil, 0); !ok {
+	env, ok := m.verifyMigration(w, r, pathGW, nil, 0)
+	if !ok {
 		return
 	}
-	// MountOrConvergeUser cannot substitute for validating an imported
-	// activation manifest and publishing its stores with current ownership.
-	incompleteImport(w)
+	// An activation request can resume only an existing validated journal.
+	if m.finalCandidate == nil || m.Lifecycle == nil || m.Lifecycle.Isolated {
+		incompleteImport(w)
+		return
+	}
+	if !m.transferMu.TryLock() {
+		busyImport(w)
+		return
+	}
+	defer m.transferMu.Unlock()
+	if m.receiving != nil {
+		busyImport(w)
+		return
+	}
+	scope := transferScope{env.MigrationID, env.Slug, "final"}
+	d, err := m.openSharedDelivery(r.Context(), scope, m.finalCandidate.ops)
+	if err != nil || d.tx == nil || d.publish(r.Context(), "", d.tx.Expedited) != nil {
+		busyImport(w)
+		return
+	}
+	transferRequest{transferScope: scope}.reply(w, true)
 }
 
 func (m *MigrationHTTPState) HandleUnmount(w http.ResponseWriter, r *http.Request, pathGW string) {
@@ -397,7 +420,7 @@ func (m *MigrationHTTPState) HandleUnmount(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
-	if m.Lifecycle != nil && m.Lifecycle.Isolated && m.migrationImportBusy() {
+	if m.Lifecycle != nil && (m.Lifecycle.Isolated || m.finalCandidate != nil) && m.migrationImportBusy() {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "migration import is still in progress"})
 		return
 	}
@@ -461,6 +484,19 @@ func (m *MigrationHTTPState) HandleResume(w http.ResponseWriter, r *http.Request
 		return
 	}
 	role, _ := env.Parsed["role"].(string)
+	if m.finalCandidate != nil && role == "source" && m.Lifecycle != nil && !m.Lifecycle.Isolated {
+		if !m.transferMu.TryLock() {
+			busyImport(w)
+			return
+		}
+		defer m.transferMu.Unlock()
+		if _, err := sourcetransferstage.SourceReceipt(m.OpenClawDir, env.Slug); !errors.Is(err, os.ErrNotExist) {
+			if err != nil || m.resumeDetached(r.Context(), transferScope{env.MigrationID, env.Slug, "final"}, m.finalCandidate.ops) != nil {
+				busyImport(w)
+				return
+			}
+		}
+	}
 	if m.Lifecycle != nil && m.Lifecycle.Gitea != nil {
 		if _, err := m.Lifecycle.Gitea.EnsureHTTPToken(r.Context(), env.Slug, giteabroker.EnsureTokenOptions{ForceRefresh: true}); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "resume failed", "message": err.Error()})

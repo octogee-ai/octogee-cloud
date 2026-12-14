@@ -2,6 +2,7 @@ package sourcetransferstage
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io"
@@ -293,4 +294,80 @@ func (a *SharedActivation) TransferSource(stage string) TransferSource {
 func ExportPortableCodex(ctx context.Context, sources []TransferSource, stage string, log func(string)) error {
 	_, err := exportCodexSnapshots(ctx, sources, stage, StageOptions{Log: log})
 	return err
+}
+
+// RecoverSharedActivation resumes from an immutable identity capture. It
+// never recaptures workspace files that roster admission may have changed.
+func RecoverSharedActivation(ctx context.Context, plan WorkspacePlan) (*SharedActivation, error) {
+	if plan.Current == nil || !plan.Custody.Valid() {
+		return nil, errIdentity
+	}
+	if err := plan.Current(ctx); err != nil {
+		return nil, err
+	}
+	v, err := loadActivation(plan.Root, plan.Slug)
+	if err != nil {
+		return nil, err
+	}
+	a := &SharedActivation{workspace: plan, manifest: v}
+	if err := a.validate(); err != nil {
+		return nil, err
+	}
+	key := "targetWorkspaceIdentities"
+	if plan.Custody.Epoch != nil {
+		if _, ok := v[key]; ok {
+			return nil, errIdentity
+		}
+		key = "sourceWorkspaceIdentities"
+	}
+	if err := a.readWitness(key, plan.Custody); err != nil {
+		return nil, err
+	}
+	return a, a.Current(ctx)
+}
+
+func (a *SharedActivation) Roster(ctx context.Context) (map[string]string, error) {
+	if err := a.Current(ctx); err != nil {
+		return nil, err
+	}
+	return a.workspace.paths()
+}
+
+func (a *SharedActivation) Fingerprint(expedited bool) string {
+	fp, _ := a.manifest["appliedFingerprint"].(string)
+	if expedited {
+		return pendingImportAppliedFingerprint(fp)
+	}
+	return fp
+}
+
+func (a *SharedActivation) Complete(ctx context.Context) error {
+	if err := a.Current(ctx); err != nil {
+		return err
+	}
+	file := filepath.Join(a.workspace.Root, activationDir, a.workspace.Slug, activationFile)
+	return os.Remove(file)
+}
+
+// SourceReceipt identifies the claimed source, never the target. Callers
+// must still match the source uid, assignment epoch and migration to broker
+// authority, and validate every file against the configured agent roster.
+func SourceReceipt(stage, slug string) (IdentityCustody, error) {
+	v, err := loadActivation(stage, slug)
+	if err != nil {
+		return IdentityCustody{}, err
+	}
+	raw, err := json.Marshal(v["sourceWorkspaceIdentities"])
+	if err != nil {
+		return IdentityCustody{}, err
+	}
+	var source IdentityCustody
+	if json.Unmarshal(raw, &source) != nil || !source.Valid() || source.Epoch == nil {
+		return IdentityCustody{}, errIdentity
+	}
+	return source, nil
+}
+func (a *SharedActivation) Digest() [sha256.Size]byte {
+	data, _ := json.Marshal(a.manifest)
+	return sha256.Sum256(data)
 }

@@ -178,6 +178,8 @@ func rosterDigest(claim transferClaim) [sha256.Size]byte {
 }
 
 type stageReceipt struct {
+	Manifest    [sha256.Size]byte
+	Expedited   bool
 	Authority   [sha256.Size]byte
 	Custody     sourcetransferstage.IdentityCustody
 	Slug, Phase string

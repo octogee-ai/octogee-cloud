@@ -26,6 +26,7 @@ type rsyncImportSession struct {
 	transferScope
 	attemptID, dir, stage string
 	listener              *transferListener
+	finalClaim            *transferClaim
 	cleanup               *time.Timer
 }
 
@@ -118,7 +119,7 @@ func (m *MigrationHTTPState) HandlePrepareRsyncImport(w http.ResponseWriter, r *
 		writeJSON(w, 400, map[string]string{"error": "invalid transfer credentials"})
 		return
 	}
-	if p.mode == "final" {
+	if p.mode == "final" && !m.sharedCandidate(p) {
 		incompleteImport(w)
 		return
 	}
@@ -144,6 +145,15 @@ func (m *MigrationHTTPState) HandlePrepareRsyncImport(w http.ResponseWriter, r *
 		busyImport(w)
 		return
 	}
+	var final *transferClaim
+	if p.mode == "final" {
+		claim, err := m.transferClaim(r.Context(), p.transferScope, false)
+		if err != nil || !claim.roster.SharedToShared {
+			busyImport(w)
+			return
+		}
+		final = &claim
+	}
 	if status := m.admitAttempt(p); status != 0 {
 		writeJSON(w, status, map[string]string{"error": "invalid or superseded transfer attempt"})
 		return
@@ -161,6 +171,7 @@ func (m *MigrationHTTPState) HandlePrepareRsyncImport(w http.ResponseWriter, r *
 		writeJSON(w, 500, map[string]string{"error": "prepare-rsync-import failed"})
 		return
 	}
+	m.receiving.finalClaim = final
 	l := m.receiving.listener
 	writeJSON(w, 200, map[string]any{"migrationId": p.migration, "slug": p.slug, "imported": true, "module": "state", "certificatePem": l.cert, "host": l.addr.Addr().String(), "port": l.addr.Port()})
 }
@@ -180,7 +191,7 @@ func (m *MigrationHTTPState) startReceive(p transferRequest, bind netip.AddrPort
 		_ = os.RemoveAll(tmp)
 		return err
 	}
-	session := &rsyncImportSession{p.transferScope, p.attemptID, tmp, stage, listener, nil}
+	session := &rsyncImportSession{transferScope: p.transferScope, attemptID: p.attemptID, dir: tmp, stage: stage, listener: listener}
 	m.receiving = session
 	session.cleanup = time.AfterFunc(migrationTransferTimeout+time.Minute, func() {
 		m.transferMu.Lock()
@@ -224,7 +235,7 @@ func (m *MigrationHTTPState) HandleFinishRsyncImport(w http.ResponseWriter, r *h
 	if !ok {
 		return
 	}
-	if p.mode == "final" {
+	if p.mode == "final" && !m.sharedCandidate(p) {
 		incompleteImport(w)
 		return
 	}
@@ -260,6 +271,14 @@ func (m *MigrationHTTPState) HandleFinishRsyncImport(w http.ResponseWriter, r *h
 		busyImport(w)
 		return
 	}
+	if p.mode == "final" {
+		if err := m.finishShared(r.Context(), p, s); err != nil {
+			busyImport(w)
+			return
+		}
+		p.reply(w, true)
+		return
+	}
 	if err := m.installReceived(r.Context(), s); err != nil {
 		writeJSON(w, 409, map[string]string{"error": "staged import refused"})
 		return
@@ -280,8 +299,21 @@ func (m *MigrationHTTPState) HandlePushRsyncState(w http.ResponseWriter, r *http
 		writeJSON(w, 400, map[string]string{"error": "invalid rsync destination"})
 		return
 	}
-	if p.mode == "final" {
+	if p.mode == "final" && !m.sharedCandidate(p) {
 		incompleteImport(w)
+		return
+	}
+	if p.mode == "final" {
+		if !m.transferMu.TryLock() {
+			busyImport(w)
+			return
+		}
+		defer m.transferMu.Unlock()
+		if m.receiving != nil || p.body["includeActivationManifest"] != true || m.pushShared(r.Context(), p, d) != nil {
+			busyImport(w)
+			return
+		}
+		p.reply(w, true)
 		return
 	}
 	sources, err := m.exportSources(r.Context(), p)
