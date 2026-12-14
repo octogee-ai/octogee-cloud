@@ -477,6 +477,14 @@ func main() {
 		projectsDeps.SeedCheckout = gitHost.SeedCheckpoint
 	}
 	projectsDeps.ProvisionAgent = platformDeps.ProvisionProjectAgent
+	projectsDeps.WelcomeIssue = platformDeps.ProjectWelcomeIssue
+	if path := os.Getenv("OCTOGEE_PROJECT_SEED_CATALOG"); path != "" {
+		projectsDeps.Seeds, err = projects.LoadSeedCatalog(path)
+		if err != nil {
+			logger.Error("Invalid project seed templates", servicelogger.Fields{"error": err.Error()})
+			os.Exit(1)
+		}
+	}
 	platformDeps.ProjectCreator = projects.NewProductProjectHandler(projectsDeps)
 	projectsHandler := projects.NewProjectsHandler(projectsDeps)
 	githubWorkspaceHandler := projects.NewGithubWorkspaceRoutesHandler(projectsDeps)

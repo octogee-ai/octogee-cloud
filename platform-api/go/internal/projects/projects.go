@@ -59,7 +59,7 @@ type ProjectsStore interface {
 	CreatePrivateChannel(ctx context.Context, teamID, channelName, displayName string) (string, error)
 	AddChannelMember(ctx context.Context, channelID, mmUserID string) error
 	ArchiveChannel(ctx context.Context, channelID string) error
-	EnsureProjectRepo(ctx context.Context, wsSlug, projSlug string, starterFiles []ProjectStarterFile) (int64, bool, error)
+	EnsureProjectRepo(ctx context.Context, wsSlug, projSlug string, seed ProjectSeed) (int64, bool, error)
 	DeleteProjectRepo(ctx context.Context, wsSlug, projSlug string) error
 	WriteGiteaFile(ctx context.Context, org, repo, relPath, contentBase64, commitMsg string) error
 }
@@ -154,39 +154,6 @@ func (p *PlatformStateProjectsStore) ArchiveChannel(ctx context.Context, channel
 	return err
 }
 
-func (p *PlatformStateProjectsStore) EnsureProjectRepo(ctx context.Context, wsSlug, projSlug string, starterFiles []ProjectStarterFile) (int64, bool, error) {
-	if p.GitHost == nil {
-		return 0, false, errors.New("Gitea host unavailable")
-	}
-	role := hosts.GitRepoRole{Kind: hosts.RepoRoleProject, ProjectSlug: projSlug}
-	exists, err := p.GitHost.RepoExists(ctx, hosts.GitRepoRef{
-		Owner: hosts.WorkspaceGiteaOrg(wsSlug),
-		Repo:  hosts.RepoNameForRole(role),
-	})
-	if err != nil {
-		return 0, false, err
-	}
-	if exists {
-		return 0, false, errors.New("project repository already exists")
-	}
-	if err := p.GitHost.EnsureRepo(ctx, wsSlug, role); err != nil {
-		return 0, false, err
-	}
-	org := hosts.WorkspaceGiteaOrg(wsSlug)
-	repo := hosts.RepoNameForRole(role)
-	for _, f := range starterFiles {
-		b64 := f.Content
-		if f.Encoding != "base64" {
-			b64 = base64.StdEncoding.EncodeToString([]byte(f.Content))
-		}
-		if err := p.WriteGiteaFile(ctx, org, repo, f.Path, b64, "auto: seed "+f.Path); err != nil {
-			return 0, !exists, err
-		}
-	}
-	id, err := p.GitHost.RepositoryID(ctx, hosts.GitRepoRef{Owner: org, Repo: repo})
-	return id, !exists, err
-}
-
 func (p *PlatformStateProjectsStore) DeleteProjectRepo(ctx context.Context, wsSlug, projSlug string) error {
 	if p.GitHost == nil {
 		return nil
@@ -273,6 +240,8 @@ type AdmissionDecision struct {
 type AdmissionFunc func(ctx context.Context, req AdmissionRequest) (AdmissionDecision, error)
 
 type ProjectsDeps struct {
+	Seeds              *SeedCatalog
+	WelcomeIssue       func(context.Context, string, string, string, int64) error
 	ProjectPullRequest func(http.ResponseWriter, *http.Request, string)
 	SeedCheckout       func(context.Context, hosts.GithubCheckpointExport, string, func() error) error
 	ProvisionAgent     func(context.Context, string, string, string) error
@@ -491,6 +460,7 @@ func NewProjectsHandler(deps ProjectsDeps) http.Handler {
 	}
 	mux.Handle("POST /{$}", middleware.RequireAuthenticatedUser(deps.VerifyToken, wrapCreate))
 	mux.Handle("PATCH /{wid}/{pid}/repo-source", middleware.RequireAuthenticatedUser(deps.VerifyToken, wrapRepoSrc))
+	mountSettings(mux, deps, nowFn)
 	return mux
 }
 
@@ -1043,24 +1013,21 @@ func newCreateProjectHandler(deps ProjectsDeps, internal bool) http.Handler {
 			}
 		}
 
-		starterFiles := DefaultProjectSeeds(name, slug, projectType, recipe, nowFn().UTC().Format("2006-01-02"))
-		readme := ProjectStarterFile{
-			Path:    "README.md",
-			Content: RenderReadmeTemplate(projectType, name, tagline, wsSlug, nowFn().UTC().Format("2006-01-02")),
-		}
-		starterFiles = append([]ProjectStarterFile{readme}, starterFiles...)
-
-		if len(supplied) > 0 {
-			paths := map[string]bool{}
+		docs, starter := deps.Seeds.render(wsSlug, slug, name, tagline, projectType, recipe, nowFn().UTC().Format("2006-01-02"))
+		if supplied != nil {
 			for _, f := range supplied {
-				paths[f.Path] = true
-			}
-			for _, f := range starterFiles {
-				if !paths[f.Path] {
-					supplied = append(supplied, f)
+				for _, d := range docs {
+					if f.Path == d.Path {
+						server.WriteError(w, 400, "starter files must not include "+f.Path)
+						return
+					}
 				}
 			}
-			starterFiles = supplied
+			starter = supplied
+		}
+		seed := ProjectSeed{Docs: docs, Starter: starter, Description: tagline, Visibility: visibility}
+		if seed.Description == "" {
+			seed.Description = "Octogee project: " + name
 		}
 		nowMs := nowFn().UnixMilli()
 		agent := map[string]any{"status": "provisioning", "updatedAt": nowMs}
@@ -1141,7 +1108,7 @@ func newCreateProjectHandler(deps ProjectsDeps, internal bool) http.Handler {
 			server.WriteError(w, 503, "project_channel_failed")
 			return
 		}
-		repoID, repoCreated, repoErr := deps.Store.EnsureProjectRepo(r.Context(), wsSlug, slug, starterFiles)
+		repoID, repoCreated, repoErr := deps.Store.EnsureProjectRepo(r.Context(), wsSlug, slug, seed)
 		if repoErr != nil {
 			_ = deps.Store.ArchiveChannel(r.Context(), mmChannelID)
 			if repoCreated {
@@ -1173,6 +1140,9 @@ func newCreateProjectHandler(deps ProjectsDeps, internal bool) http.Handler {
 				return
 			}
 		}
+		if repoCreated && ghRepo == nil {
+			deps.welcome(r.Context(), wsSlug, slug, name, repoID)
+		}
 		if deps.ProvisionAgent != nil {
 			if err := deps.ProvisionAgent(r.Context(), user.UID, wsSlug, slug); err != nil {
 				server.WriteError(w, 502, "project_agent_failed")
@@ -1188,4 +1158,14 @@ func newCreateProjectHandler(deps ProjectsDeps, internal bool) http.Handler {
 		})
 	})
 
+}
+
+// Welcome is best-effort and only called once for a newly created native repo.
+func (d ProjectsDeps) welcome(ctx context.Context, wid, pid, name string, id int64) {
+	if d.WelcomeIssue == nil {
+		return
+	}
+	if err := d.WelcomeIssue(ctx, wid, pid, name, id); err != nil && d.Logger != nil {
+		d.Logger.Warn("Could not add project welcome issue", servicelogger.Fields{"workspaceSlug": wid, "projectSlug": pid})
+	}
 }
