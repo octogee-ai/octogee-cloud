@@ -353,7 +353,7 @@ func DefaultGitRunner(ctx context.Context, cwd string, args []string, stdin stri
 	default:
 		return "", &GitError{Code: ErrInternal, Message: "unsupported workspace git command"}
 	}
-	cmd := exec.CommandContext(runCtx, "git", WorkspaceGitHardeningPins()...)
+	cmd := exec.CommandContext(runCtx, "git", append(WorkspaceGitHardeningPins(), CheckoutGitDirArgs(cwd)...)...)
 	cmd.Args = append(cmd.Args, args...)
 	cmd.Dir = cwd
 	env, accessErr := workspaceCommandEnv(runCtx, cwd, args[0], WorkspaceGitEnv(envSliceFromOS(), cwd))
@@ -565,7 +565,9 @@ func readGitMetadataText(dir, rel string) (string, bool) {
 		return "", false
 	}
 	gitDir := gitPath
-	if st.Mode().IsRegular() {
+	if m, managed := customerCheckout(dir); managed {
+		gitDir = m.metadata
+	} else if st.Mode().IsRegular() {
 		raw, err := os.ReadFile(gitPath)
 		if err != nil {
 			return "", false

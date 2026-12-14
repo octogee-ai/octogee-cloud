@@ -65,11 +65,14 @@ func (m *managedRepo) bind(dir string) bool {
 			return false
 		}
 	}
-	pointer, ok := metadataFile(filepath.Join(dir, ".git"), 4096)
-	if !ok || pointer != "gitdir: "+m.metadata+"\n" {
-		return false
-	}
 	return m.readReceipt()
+}
+
+func CheckoutGitDirArgs(dir string) []string {
+	if m, managed := customerCheckout(dir); managed {
+		return []string{"--git-dir=" + m.metadata, "--work-tree=" + dir}
+	}
+	return nil
 }
 
 func (m *managedRepo) readReceipt() bool {
