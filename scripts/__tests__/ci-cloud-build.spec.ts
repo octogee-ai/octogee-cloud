@@ -412,6 +412,11 @@ describe("product tripwire", () => {
     ], exists)).toEqual([]);
   });
 
+  it("allows the broker binary and reports leftover broker JavaScript", () => {
+    const oldPaths = ["app/llm-broker/dist/main.js", "app/llm-broker/src/main.ts"];
+    expect(productFindings(["llm-broker", ...oldPaths], exists)).toEqual(oldPaths);
+  });
+
   it("traces the provisioning service's compiled modules back to its own source", () => {
     const withService = (path: string) => exists(path) || path === "provisioning-service/src/main.ts";
     expect(productFindings([
