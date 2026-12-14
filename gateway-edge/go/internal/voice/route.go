@@ -314,6 +314,16 @@ func runVoiceConnection(
 		}
 	}
 
+	bindGrant := func(ctx context.Context, sessionID string) (*VoiceGrantBinding, error) {
+		bound, err := broker.BindGrant(ctx, redeemed.VoiceGrant, sessionID)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkGrantBinding(bound, redeemed, sessionID, time.Now()); err != nil {
+			return nil, err
+		}
+		return bound, nil
+	}
 	reauthorize := func(ctx context.Context) (*VoiceConversation, error) {
 		mu.Lock()
 		conv := conversation
@@ -330,7 +340,7 @@ func runVoiceConnection(
 		}
 		var current *VoiceConversation
 		if sid != "" {
-			bound, err := broker.BindGrant(ctx, redeemed.VoiceGrant, sid)
+			bound, err := bindGrant(ctx, sid)
 			if err != nil {
 				return nil, err
 			}
@@ -338,6 +348,9 @@ func runVoiceConnection(
 		} else {
 			resolved, err := broker.ResolveConversation(ctx, redeemed.UID, redeemed.GatewayID, redeemed.ChannelID, redeemed.ThreadRootPostID, redeemed.ExpectedAgentID)
 			if err != nil {
+				return nil, err
+			}
+			if err := checkConversationScope(resolved, redeemed); err != nil {
 				return nil, err
 			}
 			current = resolved
@@ -451,7 +464,7 @@ func runVoiceConnection(
 			return err
 		}
 		legacy := createLegacySession(sessionID)
-		if _, err := broker.BindGrant(context.Background(), redeemed.VoiceGrant, sessionID); err != nil {
+		if _, err := bindGrant(context.Background(), sessionID); err != nil {
 			legacy.Close()
 			return err
 		}
@@ -514,6 +527,9 @@ func runVoiceConnection(
 			return false
 		}
 		resolved, err := broker.ResolveConversation(context.Background(), redeemed.UID, redeemed.GatewayID, channelID, threadRootPostID, redeemed.ExpectedAgentID)
+		if err == nil {
+			err = checkConversationScope(resolved, redeemed)
+		}
 		if err != nil {
 			send(map[string]any{"type": "error", "code": "internal", "message": "This voice conversation is not available. Reconnect from your current conversation.", "recoverable": false})
 			teardown("conversation-refused")
@@ -551,7 +567,14 @@ func runVoiceConnection(
 					return err
 				},
 				BindSession: func(ctx context.Context, sessionID string) (*VoiceGrantBinding, error) {
-					return broker.BindGrant(ctx, redeemed.VoiceGrant, sessionID)
+					bound, err := bindGrant(ctx, sessionID)
+					if err != nil {
+						return nil, err
+					}
+					if !bound.NativeInterrupt || bound.CallerMMUserID != resolved.CallerMMUserID {
+						return nil, errors.New("Native voice conversation changed")
+					}
+					return bound, nil
 				},
 				OnClose:    func() { teardown("native-session-closed") },
 				OpenSocket: cfg.OpenNativeSocket,
@@ -565,7 +588,7 @@ func runVoiceConnection(
 
 		sid := newVoiceUUID()
 		legacy := createLegacySession(sid)
-		bound, err := broker.BindGrant(context.Background(), redeemed.VoiceGrant, sid)
+		bound, err := bindGrant(context.Background(), sid)
 		if err != nil {
 			legacy.Close()
 			send(map[string]any{"type": "error", "code": "internal", "message": "This voice conversation is not available. Reconnect from your current conversation.", "recoverable": false})
@@ -718,4 +741,23 @@ func sendVoiceJSON(client *ws.Conn, ev map[string]any) {
 
 func IsAllowedVoiceOrigin(origin string, hasOrigin bool, getenv func(string) string) bool {
 	return auth.IsAllowedWSOrigin(origin, hasOrigin, getenv) || strings.HasPrefix(origin, "http://127.0.0.1")
+}
+
+func checkConversationScope(conv *VoiceConversation, ticket *RedeemedVoiceTicket) error {
+	if conv.UID != ticket.UID || conv.GatewayID != ticket.GatewayID || conv.AgentID != ticket.ExpectedAgentID ||
+		conv.ChannelID != ticket.ChannelID || conv.ThreadRootPostID != ticket.ThreadRootPostID ||
+		conv.WorkspaceSlug != ticket.WorkspaceSlug || conv.SessionKey != ticket.SessionKey {
+		return errors.New("Voice conversation does not match its grant")
+	}
+	return nil
+}
+
+func checkGrantBinding(binding *VoiceGrantBinding, ticket *RedeemedVoiceTicket, sessionID string, now time.Time) error {
+	if err := checkConversationScope(&binding.VoiceConversation, ticket); err != nil {
+		return err
+	}
+	if binding.SessionID != sessionID || binding.ExpiresAt <= now.UnixMilli() || binding.ExpiresAt > ticket.VoiceGrantExpiresAt {
+		return errors.New("Voice grant binding is invalid")
+	}
+	return nil
 }

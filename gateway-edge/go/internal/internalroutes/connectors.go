@@ -183,7 +183,9 @@ func NewInternalConnectorsHandler(deps ConnectorsDeps) http.Handler {
 	}
 	cloneFn := deps.CloneGithub
 	if cloneFn == nil {
-		cloneFn = workspace.CloneGithubProjectCheckout
+		cloneFn = func(ctx context.Context, usersRoot, builderSlug, projectSlug, owner, repo, token string) (string, error) {
+			return workspace.CloneGithubProjectCheckout(ctx, deps.Logger, usersRoot, builderSlug, projectSlug, owner, repo, token)
+		}
 	}
 
 	materializeLimit := auth.NewRateLimiter(600, time.Minute)

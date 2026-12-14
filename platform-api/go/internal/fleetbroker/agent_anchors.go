@@ -250,7 +250,7 @@ func (s *anchorSession) ordinary(ctx context.Context, tx anchorStore) (recoveryO
 		}
 		epoch = &a.Epoch
 	} else if alloc := root.Allocation; alloc != nil {
-		if alloc.ClaimedByUID != s.uid || alloc.Generation < 1 || alloc.LeaseID == "" || !middleware.ConfiguredBootstrapAllowed(root, b.GatewayID, b.PodName, s.slug) {
+		if alloc.ClaimedByUID != s.uid || alloc.Generation < 1 || alloc.LeaseID == "" || !middleware.ConfiguredCredentialBootstrapAllowed(root, b.GatewayID, b.PodName, s.slug, s.uid) {
 			return nil, errAnchorDenied
 		}
 		gen = &alloc.Generation

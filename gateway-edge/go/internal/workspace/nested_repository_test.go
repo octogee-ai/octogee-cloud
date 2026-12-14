@@ -274,3 +274,17 @@ func TestGitlinkThatCannotBeRemovedIsRefused(t *testing.T) {
 	}
 	requireNotRun(t, marker)
 }
+
+func TestGuardFailureIsLoggedWithItsCause(t *testing.T) {
+	f := platformCheckout(t)
+	f.nestedRepository("nested")
+	f.stageGitlink("nested")
+	f.write(filepath.Join(f.meta, "index.lock"), "")
+	out := captureRepairLog(t)
+	if err := GuardCustomerCheckout(t.Context(), f.work, WorkspaceGitEnv(map[string]string{"PATH": os.Getenv("PATH")}, f.work)); err == nil {
+		t.Fatal("guard accepted a checkout whose index cannot be repaired")
+	}
+	if !strings.Contains(out.String(), "workspace-git: refused a workspace checkout") || !strings.Contains(out.String(), "untrack nested repository nested") {
+		t.Fatalf("guard failure log %q", out.String())
+	}
+}

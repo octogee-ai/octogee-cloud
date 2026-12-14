@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -23,6 +24,7 @@ type fakeMobileTransport struct {
 	replaceHello bool
 	connectErr   error
 	observed     []string
+	notServing   bool
 }
 
 func (f *fakeMobileTransport) Role() string { return f.role }
@@ -144,7 +146,13 @@ func newMobileBridgeFixture(t *testing.T, transport *fakeMobileTransport) *mobil
 		UpstreamBase: &url.URL{Scheme: "http", Host: "127.0.0.1:18789"},
 		Broker:       &fakeControlBroker{}, DialContext: upLn.DialContext,
 		AuthInterval: 20 * time.Millisecond,
-		Getenv:       func(k string) string { return env[k] },
+		WorkspaceServing: func() WorkspaceServingState {
+			if transport.notServing {
+				return ServingStateNotServing
+			}
+			return ServingStateServing
+		},
+		Getenv: func(k string) string { return env[k] },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -325,5 +333,33 @@ func TestMobileBridgeInstallsOnlyTheHelloTheTransportAccepted(t *testing.T) {
 	_ = f.browser.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
 	if _, data, err := f.browser.ReadMessage(); err == nil {
 		t.Fatalf("phone received %s after a replaced hello", data)
+	}
+}
+
+func TestMobileBridgeRefusesAPhonesWritesWhileTheWorkspaceIsNotServing(t *testing.T) {
+	transport := &fakeMobileTransport{role: "operator", notServing: true}
+	f := newMobileBridgeFixture(t, transport)
+	f.connect(t)
+	f.upstream(t)
+	_ = f.browser.WriteText(`{"type":"req","id":"w1","method":"chat.send","params":{"sessionKey":"main","message":"hi"}}`)
+	reply := f.read(t)
+	if reply["id"] != "w1" || reply["ok"] != false || !strings.Contains(fmt.Sprint(reply["error"]), "workspace-not-serving") {
+		t.Fatalf("write while not serving: %v", reply)
+	}
+	_ = f.browser.WriteText(`{"type":"req","id":"r1","method":"status","params":{}}`)
+	if sent := f.upstream(t); !strings.Contains(sent, `"id":"r1"`) {
+		t.Fatalf("gateway received %s, want the read", sent)
+	}
+}
+
+func TestMobileBridgeHoldsAnOperatorPhoneToTheBrowserFrameLimit(t *testing.T) {
+	transport := &fakeMobileTransport{role: "operator"}
+	f := newMobileBridgeFixture(t, transport)
+	f.connect(t)
+	f.upstream(t)
+	pad := strings.Repeat("x", MaxBrowserWSFrameBytes)
+	_ = f.browser.WriteText(`{"type":"req","id":"big","method":"status","params":{"pad":"` + pad + `"}}`)
+	if reason := closeReason(t, f.browser); reason != "invalid-dashboard-frame" {
+		t.Fatalf("close %q", reason)
 	}
 }
