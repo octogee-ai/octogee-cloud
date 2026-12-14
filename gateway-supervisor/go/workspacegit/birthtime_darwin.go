@@ -1,4 +1,4 @@
-package octoproject
+package workspacegit
 
 import (
 	"os"
@@ -13,6 +13,6 @@ func fileBirthtimeNs(f *os.File) (int64, error) {
 	return st.Birthtimespec.Sec*1_000_000_000 + st.Birthtimespec.Nsec, nil
 }
 
-func statCtimeEqual(a, b *syscall.Stat_t) bool {
-	return a.Ctimespec == b.Ctimespec
+func ChangeTime(st *syscall.Stat_t) syscall.Timespec {
+	return st.Ctimespec
 }

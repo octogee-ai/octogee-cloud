@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/workspacegit"
 )
 
 const (
@@ -474,19 +475,25 @@ func MimeTypeForPath(relPath string) string {
 }
 
 type fileSnap struct {
-	size    int64
-	modTime int64
+	size     int64
+	modTime  int64
+	dev, ino uint64
+	changed  syscall.Timespec
 }
 
 func snapFromInfo(fi os.FileInfo) fileSnap {
-	return fileSnap{size: fi.Size(), modTime: fi.ModTime().UnixNano()}
+	s := fileSnap{size: fi.Size(), modTime: fi.ModTime().UnixNano()}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		s.dev, s.ino, s.changed = uint64(st.Dev), st.Ino, workspacegit.ChangeTime(st)
+	}
+	return s
 }
 
 var (
 	retainedMu    sync.Mutex
 	retainedCache = map[string]struct {
 		snap     fileSnap
-		manifest string
+		manifest ManifestEntry
 	}{}
 )
 
@@ -588,6 +595,17 @@ func ReadProjectAssetManifest(root, gcsPrefix string) (Manifest, bool, error) {
 }
 
 func ReadMaterializedProjectAssets(root, gcsPrefix string) (Manifest, error) {
+	id, err := projectCheckoutIdentity(root, false)
+	if os.IsNotExist(err) {
+		return Manifest{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return readMaterializedAssets(root, gcsPrefix, id)
+}
+
+func readMaterializedAssets(root, gcsPrefix, id string) (Manifest, error) {
 	assetsPath := filepath.Join(filepath.Dir(root), ProjectStateDirectory, filepath.Base(root)+".assets.json")
 	raw, err := os.ReadFile(assetsPath)
 	if err != nil {
@@ -597,18 +615,18 @@ func ReadMaterializedProjectAssets(root, gcsPrefix string) (Manifest, error) {
 		return nil, err
 	}
 	var state struct {
-		Version  int      `json:"version"`
-		Prefix   string   `json:"prefix"`
-		Identity string   `json:"identity"`
-		Files    Manifest `json:"files"`
+		Version  int             `json:"version"`
+		Prefix   string          `json:"prefix"`
+		Identity string          `json:"identity"`
+		Files    json.RawMessage `json:"files"`
 	}
 	if err := json.Unmarshal(raw, &state); err != nil || state.Version != 1 || state.Prefix != gcsPrefix {
 		return Manifest{}, errors.New("project asset materialization owner differs")
 	}
-	if state.Files == nil {
+	if state.Identity != id {
 		return Manifest{}, nil
 	}
-	return state.Files, nil
+	return ParseManifest(gcsPrefix+"/"+ManifestObjectSuffix, string(state.Files))
 }
 
 func writeMaterializedProjectAssets(root, gcsPrefix, identity string, files Manifest) error {
@@ -627,14 +645,11 @@ func writeMaterializedProjectAssets(root, gcsPrefix, identity string, files Mani
 
 func projectCheckoutIdentity(root string, create bool) (string, error) {
 	gitPath := filepath.Join(root, ".git")
-	st, err := os.Lstat(gitPath)
-	if err == nil && st.Mode().IsRegular() {
-		raw, err := os.ReadFile(gitPath)
-		if err != nil {
-			return "", err
-		}
-		h := sha256.Sum256(raw)
-		return hex.EncodeToString(h[:]), nil
+	if id, ok, err := workspacegit.ProjectGitfileIdentity(root); ok || err != nil {
+		return id, err
+	}
+	if _, err := os.Lstat(gitPath); err != nil {
+		return "", err
 	}
 	idPath := filepath.Join(gitPath, "octogee-checkout.json")
 	raw, err := os.ReadFile(idPath)
@@ -676,13 +691,7 @@ func ReadProjectRestoreState(root, slug, project string) (string, error) {
 		}
 		return "", err
 	}
-	var state struct {
-		Version  int    `json:"version"`
-		Slug     string `json:"slug"`
-		Project  string `json:"project"`
-		Checkout string `json:"checkout"`
-		Identity string `json:"identity"`
-	}
+	var state projectRestoreReceipt
 	if err := json.Unmarshal(raw, &state); err != nil {
 		return "", err
 	}
@@ -724,17 +733,15 @@ func DivertWorktreeBinaries(
 		return DivertResult{Failures: []string{"git status failed: " + string(gerr.Code)}}
 	}
 	var res DivertResult
-	assetPaths := map[string]bool{}
-	materializedManifests := map[string]string{}
+	var assets *projectAssetEdit
+	var manifest Manifest
 	if retainLocalFiles {
-		manifest, ok, err := ReadProjectAssetManifest(customerDir, target.GCSPrefix)
-		if err == nil && ok {
-			for k, v := range manifest {
-				assetPaths[k] = true
-				raw, _ := json.Marshal(v)
-				materializedManifests[k] = string(raw)
-			}
+		var err error
+		assets, err = beginProjectAssets(customerDir, target.GCSPrefix)
+		if err != nil {
+			return DivertResult{Failures: []string{err.Error()}, FailedPaths: []string{ManifestObjectSuffix}}
 		}
+		manifest = assets.manifest
 	}
 	candidateSet := map[string]bool{}
 	for _, e := range entries {
@@ -742,7 +749,7 @@ func DivertWorktreeBinaries(
 			candidateSet[e.Path] = true
 		}
 	}
-	for k := range assetPaths {
+	for k := range manifest {
 		candidateSet[k] = true
 	}
 	allExcludes := append([]string{OpenClawScratchPath}, excludePaths...)
@@ -758,9 +765,10 @@ func DivertWorktreeBinaries(
 		if skip || !IsDivertablePath(name) {
 			continue
 		}
-		blob, err := divertSingleBinary(ctx, store, customerDir, name, target, retainLocalFiles, assetPaths[name], materializedManifests[name])
+		_, known := manifest[name]
+		blob, err := divertSingleBinary(ctx, store, customerDir, name, target, assets, known)
 		if err != nil {
-			if assetPaths[name] && os.IsNotExist(err) {
+			if known && os.IsNotExist(err) {
 				continue
 			}
 			res.Failures = append(res.Failures, fmt.Sprintf("%s: %v", name, err))
@@ -771,6 +779,12 @@ func DivertWorktreeBinaries(
 			res.Diverted = append(res.Diverted, *blob)
 		}
 	}
+	if assets != nil && len(res.Failures) == 0 {
+		if err := assets.save(); err != nil {
+			res.Failures = append(res.Failures, err.Error())
+			res.FailedPaths = append(res.FailedPaths, ManifestObjectSuffix)
+		}
+	}
 	return res
 }
 
@@ -779,8 +793,8 @@ func divertSingleBinary(
 	store BlobStoreFunc,
 	customerDir, relPath string,
 	target BlobTarget,
-	retainLocal, knownAsset bool,
-	materializedManifest string,
+	assets *projectAssetEdit,
+	knownAsset bool,
 ) (*DivertedBlob, error) {
 	f, fullPath, beforeStat, err := openConfinedRegularFile(customerDir, relPath)
 	if err != nil {
@@ -795,11 +809,11 @@ func divertSingleBinary(
 	}
 	cacheKey := customerDir + "\x00" + target.GCSPrefix + "\x00" + relPath
 	snap := snapFromInfo(beforeStat)
-	if retainLocal {
+	if assets != nil && knownAsset {
 		retainedMu.Lock()
 		cached, ok := retainedCache[cacheKey]
 		retainedMu.Unlock()
-		if ok && cached.manifest == materializedManifest && cached.snap == snap {
+		if ok && cached.snap == snap && sameAsset(cached.manifest, assets.manifest[relPath]) && sameAsset(cached.manifest, assets.local[relPath]) {
 			return &DivertedBlob{Path: relPath, Size: beforeStat.Size()}, nil
 		}
 	}
@@ -823,23 +837,20 @@ func divertSingleBinary(
 	}
 	mimeType := MimeTypeForPath(relPath)
 
-	if retainLocal {
+	if assets != nil {
 		sum256 := sha256.Sum256(contents)
 		shaHex := hex.EncodeToString(sum256[:])
-		manifest, ok, err := ReadProjectAssetManifest(customerDir, target.GCSPrefix)
-		if err != nil {
-			return nil, err
-		}
-		if !ok || manifest == nil {
-			manifest = Manifest{}
-		}
-		entry, exists := manifest[relPath]
+		entry, exists := assets.manifest[relPath]
 		if !exists || entry.SHA256 != shaHex {
 			stored, err := store(ctx, target, relPath, contents, mimeType, true)
 			if err != nil {
 				return nil, err
 			}
-			if stored.SHA256 != shaHex || stored.Size != int64(len(contents)) {
+			latest, err := os.Lstat(fullPath)
+			if err != nil || !os.SameFile(latest, afterStat) || snapFromInfo(latest) != snap {
+				return nil, errors.New("file changed during remote save")
+			}
+			if stored.SHA256 != shaHex || stored.Size != int64(len(contents)) || stored.GCSPath != target.GCSPrefix+"/.objects/"+shaHex {
 				return nil, errors.New("project asset upload identity mismatch")
 			}
 			entry = ManifestEntry{
@@ -850,24 +861,9 @@ func divertSingleBinary(
 				MimeType:   mimeType,
 				UploadedAt: time.Now().UTC().Format(time.RFC3339Nano),
 			}
-			manifest[relPath] = entry
-			serialized, err := SerializeManifest(manifest)
-			if err != nil {
-				return nil, err
-			}
-			if err := atomicWriteFile(filepath.Join(customerDir, ".files", "manifest.json"), []byte(serialized), 0o600); err != nil {
-				return nil, err
-			}
+			assets.manifest[relPath] = entry
 		}
-		if identity, idErr := projectCheckoutIdentity(customerDir, true); idErr == nil {
-			assets, _ := ReadMaterializedProjectAssets(customerDir, target.GCSPrefix)
-			if assets == nil {
-				assets = Manifest{}
-			}
-			assets[relPath] = entry
-			_ = writeMaterializedProjectAssets(customerDir, target.GCSPrefix, identity, assets)
-		}
-		rawEntry, _ := json.Marshal(entry)
+		assets.local[relPath] = entry
 		retainedMu.Lock()
 		if len(retainedCache) >= retainedSnapshotMax {
 			for k := range retainedCache {
@@ -877,8 +873,8 @@ func divertSingleBinary(
 		}
 		retainedCache[cacheKey] = struct {
 			snap     fileSnap
-			manifest string
-		}{snap: snap, manifest: string(rawEntry)}
+			manifest ManifestEntry
+		}{snap: snap, manifest: entry}
 		retainedMu.Unlock()
 		return &DivertedBlob{Path: relPath, Size: beforeStat.Size()}, nil
 	}
@@ -893,7 +889,8 @@ func divertSingleBinary(
 		return nil, err
 	}
 	stagedStat, err := os.Lstat(stagedPath)
-	if err != nil || !stagedStat.Mode().IsRegular() || snapFromInfo(stagedStat) != snap {
+	// Moving to the staging directory itself advances ctime.
+	if err != nil || !stagedStat.Mode().IsRegular() || !os.SameFile(stagedStat, afterStat) || stagedStat.Size() != snap.size || stagedStat.ModTime().UnixNano() != snap.modTime {
 		_ = os.Link(stagedPath, fullPath)
 		return nil, errors.New("file changed before diversion")
 	}
