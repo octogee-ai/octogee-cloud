@@ -26,7 +26,7 @@ func (l *LifecycleService) heldPatch(ctx context.Context, current func() error, 
 
 // Register each owner with OpenClaw before publishing the final roster. Only
 // Native creates a fresh PostgreSQL agent store and its identity metadata.
-func (l *LifecycleService) createHeldAgents(ctx context.Context, slug string, entries []map[string]any, current func() error) error {
+func (l *LifecycleService) registerMountAgents(ctx context.Context, slug string, entries []map[string]any, current func() error) error {
 	if l.Isolated {
 		if err := l.heldPatch(ctx, current, func() (map[string]any, error) {
 			return map[string]any{"agents": map[string]any{"defaults": map[string]any{"skipBootstrap": true}}}, nil

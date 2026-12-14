@@ -131,4 +131,10 @@ jobs:
           config="$RUNNER_TEMP/kind-state/octogee/kubeconfig"
           if [[ -s "$config" ]]; then
             kubectl --kubeconfig="$config" --context=kind-octogee -n octogee-local get pods,events
+            # Do not send raw container logs to Actions. Only aggregate known
+            # native failure stages and bounded result codes.
+            kubectl --kubeconfig="$config" --context=kind-octogee -n octogee-local logs \
+              -l gateway-instance -c gateway --tail=1500 --max-log-requests=10 \
+              | grep -Eo '\[native-mount\] (assignment|snapshot|admission|service|workspace|membership|roster|anchor-read|agent-create|anchor-report|profiles|config|secrets|channel|automation|publish) (failed|timeout|http-[45][0-9]{2}|invalid-patch|hash-mismatch|invalid-response|rpc-error)' \
+              | sort | uniq -c || true
           fi

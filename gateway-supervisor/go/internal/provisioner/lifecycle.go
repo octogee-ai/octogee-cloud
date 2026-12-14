@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -407,6 +408,18 @@ func NewBrokerProfileSweeper(
 	}
 }
 
+func profileOptions(root string, lookup func(string) string, logFn func(string)) prebootconfig.BrokerProfileSweepOptions {
+	catOpts := prebootconfig.PlatformBrokerCatalogOpts(lookup)
+	return prebootconfig.BrokerProfileSweepOptions{
+		AgentsDir:  filepath.Join(root, "agents"),
+		OpenRouter: catOpts.OpenRouter,
+		OpenAI:     catOpts.OpenAI,
+		Meta:       catOpts.Meta,
+		Vertex:     catOpts.Vertex,
+		LogFn:      logFn,
+	}
+}
+
 func (s *BrokerProfileSweeper) SweepOnce(ctx context.Context) BrokerProfileReadiness {
 	cfgPath := strings.TrimSpace(s.lookupEnv("OPENCLAW_CONFIG_PATH"))
 	if cfgPath == "" {
@@ -437,15 +450,7 @@ func (s *BrokerProfileSweeper) SweepOnce(ctx context.Context) BrokerProfileReadi
 			targetIDs = append(targetIDs, id)
 		}
 	}
-	catOpts := prebootconfig.PlatformBrokerCatalogOpts(s.lookupEnv)
-	res := prebootconfig.MaterializeBrokerProfilesForAgents(ctx, targetIDs, prebootconfig.BrokerProfileSweepOptions{
-		AgentsDir:  filepath.Join(s.openclawDir, "agents"),
-		OpenRouter: catOpts.OpenRouter,
-		OpenAI:     catOpts.OpenAI,
-		Meta:       catOpts.Meta,
-		Vertex:     catOpts.Vertex,
-		LogFn:      s.logFn,
-	})
+	res := prebootconfig.MaterializeBrokerProfilesForAgents(ctx, targetIDs, profileOptions(s.openclawDir, s.lookupEnv, s.logFn))
 	s.mu.Lock()
 	if res.Materialized > 0 {
 		s.logFn(fmt.Sprintf("[agent-model-token] post-boot sweep materialized %d agent(s)", res.Materialized))
@@ -820,6 +825,8 @@ func (r *RuntimeTracker) UnmarkMounted(slug string) {
 
 type LifecycleService struct {
 	SyncProfiles   profileSyncFunc
+	mountAnchorOps runtimerestore.AnchorOps
+	mountProfiles  prebootconfig.BrokerProfileSweepOptions
 	GatewayID      string
 	GatewayClass   string
 	OpenClawDir    string
@@ -895,6 +902,8 @@ func NewLifecycleService(
 		Gitea:                     giteabroker.NewClient(giteabroker.ClientOptions{LookupEnv: lookup}),
 		RPC:                       rpc,
 		ConfigCache:               &ConfigCache{},
+		mountAnchorOps:            runtimerestore.NodeAnchorOps{LookupEnv: lookup},
+		mountProfiles:             profileOptions(openclawDir, lookup, logFn),
 		Runtime:                   rt,
 		ReadinessGate:             surgeopenclaw.NewReadinessGate(openclawDir, podUID),
 		ProcessGate:               procGate,
@@ -1240,7 +1249,9 @@ func (l *LifecycleService) ConsumeRecoveredRuntimeReset(ctx context.Context, uid
 	return nil
 }
 
-func (l *LifecycleService) MountOrConvergeUser(ctx context.Context, uid, slug, desiredFP string) error {
+func (l *LifecycleService) MountOrConvergeUser(ctx context.Context, uid, slug, desiredFP string) (result error) {
+	stage := "snapshot"
+	defer func() { l.mountFailure(stage, result) }()
 	l.mu.Lock()
 	if l.inFlightUIDs[uid] {
 		l.mu.Unlock()
@@ -1265,6 +1276,7 @@ func (l *LifecycleService) MountOrConvergeUser(ctx context.Context, uid, slug, d
 
 	newUser := snap.Status != "complete"
 	if newUser {
+		stage = "admission"
 		if err := l.Broker.SetProvisioningStatus(ctx, uid, "provisioning"); err != nil {
 			return err
 		}
@@ -1274,6 +1286,7 @@ func (l *LifecycleService) MountOrConvergeUser(ctx context.Context, uid, slug, d
 	}
 
 	if snap.ProvisionedBy == "service" {
+		stage = "service"
 		if err := l.awaitServiceProvisioning(ctx, uid, slug); err != nil {
 			return err
 		}
@@ -1288,6 +1301,7 @@ func (l *LifecycleService) MountOrConvergeUser(ctx context.Context, uid, slug, d
 		l.SeedSnapshot(snap)
 	}
 
+	stage = "workspace"
 	if l.Gitea != nil {
 		if _, err := l.Gitea.EnsureHTTPToken(ctx, slug, giteabroker.EnsureTokenOptions{}); err != nil {
 			return fmt.Errorf("[add:%s] git HTTP auth failed: %w", slug, err)
@@ -1296,6 +1310,7 @@ func (l *LifecycleService) MountOrConvergeUser(ctx context.Context, uid, slug, d
 	if err := l.ensureWorkspaceRepo(ctx, snap); err != nil {
 		return err
 	}
+	stage = "membership"
 	if snap.MMUserIDMissing() && snap.ProvisionedBy != "service" {
 		if mmUpdate, err := l.Broker.Base.ProvisionMattermost(ctx, uid); err == nil {
 			if err := l.Broker.Base.SetMattermostFields(ctx, uid, mmUpdate); err != nil {
@@ -1325,8 +1340,10 @@ func (l *LifecycleService) MountOrConvergeUser(ctx context.Context, uid, slug, d
 	}
 
 	if err := l.applyUserMountConfigPatch(ctx, snap); err != nil {
+		stage = ""
 		return err
 	}
+	stage = "channel"
 	if err := settleProjects(ctx, l.RPC, pending, l.Broker.ReportProjectAgentReadiness); err != nil {
 		return err
 	}
@@ -1338,6 +1355,7 @@ func (l *LifecycleService) MountOrConvergeUser(ctx context.Context, uid, slug, d
 	if !healthy {
 		return fmt.Errorf("[add:%s] channel did not reach running+connected within timeout", slug)
 	}
+	stage = "automation"
 	if newUser || len(snap.AgentIDs) == 0 {
 		if newUser {
 			coachChan := ""
@@ -1360,6 +1378,7 @@ func (l *LifecycleService) MountOrConvergeUser(ctx context.Context, uid, slug, d
 			return err
 		}
 	}
+	stage = "publish"
 	if err := WriteMountedMarker(l.CustomersDir, slug); err != nil {
 		return err
 	}
@@ -1411,7 +1430,9 @@ func (l *LifecycleService) applyUserMountConfigPatch(ctx context.Context, snap *
 	return l.applyRuntimeMountConfigPatch(ctx, snap, nil)
 }
 
-func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, snap *BrokerUserSnapshot, heldCurrent func() error) error {
+func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, snap *BrokerUserSnapshot, heldCurrent func() error) (result error) {
+	stage := "roster"
+	defer func() { l.mountFailure(stage, result) }()
 	if heldCurrent != nil {
 		if err := heldCurrent(); err != nil {
 			return err
@@ -1497,11 +1518,33 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 		for _, v := range mmAccounts {
 			asMap(v)["enabled"] = false
 		}
-		if err := l.createHeldAgents(ctx, snap.Slug, ownerEntries, heldCurrent); err != nil {
+		if err := l.registerMountAgents(ctx, snap.Slug, ownerEntries, heldCurrent); err != nil {
 			return err
 		}
+	} else if !l.Isolated {
+		ids := make([]string, 0, len(ownerEntries))
+		for _, entry := range ownerEntries {
+			id, _ := entry["id"].(string)
+			if !sysconfig.AgentIDBelongsToSlug(id, snap.Slug) || slices.Contains(ids, id) {
+				return errSharedMount
+			}
+			ids = append(ids, id)
+		}
+		slices.Sort(ids)
+		if err := l.registerSharedAgents(ctx, snap, ownerEntries, ids); err != nil {
+			stage = ""
+			return err
+		}
+		stage = "profiles"
+		profiles := prebootconfig.MaterializeBrokerProfilesForAgents(ctx, ids, l.mountProfiles)
+		if len(profiles.Deferred) > 0 {
+			return errors.New("shared agent profiles unavailable")
+		}
+		secretsChanged = secretsChanged || profiles.Materialized > 0
+		l.ConfigCache.Invalidate()
 	}
 
+	stage = "config"
 	_, err = ApplyConfigPatch(ctx, ApplyConfigPatchArgs{
 		LogPrefix: fmt.Sprintf("[add:%s] ", snap.Slug),
 		BuildPatch: func(current any) (any, error) {
@@ -1568,6 +1611,7 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 	if err != nil {
 		return err
 	}
+	stage = "secrets"
 	if selection.SubscriptionProvider() != "" && l.SyncProfiles != nil {
 		// A disconnected or expired subscription must not prevent the owner from
 		// mounting the workspace and signing in again. Pushes require a match.
@@ -1711,6 +1755,7 @@ func (l *LifecycleService) StartReconcileLoop(ctx context.Context, readinessGate
 		defer ticker.Stop()
 		for {
 			if err := l.ReconcileOnce(runCtx); err != nil && runCtx.Err() == nil {
+				l.mountFailure("assignment", err)
 				l.Log(fmt.Sprintf("[reconcile] %s: tick failed: %v", l.GatewayID, err))
 			}
 			select {
