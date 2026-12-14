@@ -14,6 +14,7 @@ import (
 )
 
 type ServerDeps struct {
+	SignIn                         SignInHosts
 	ObserveGatewayPods             func(context.Context, string) (kube.GatewayPodDiagnostics, error)
 	StrandedSourceRPC              StrandedRPC
 	CleanupRetargetStores          func(context.Context, RetargetStores, func() error) (map[string]any, error)
@@ -140,7 +141,7 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("GET /user-archives", handleListUserArchives(&deps))
 	adminMux.HandleFunc("GET /user-by-slug/{slug}", handleUserBySlug(&deps))
 	adminMux.HandleFunc("POST /users/{uid}/delete", handleDeleteUser(&deps))
-	adminMux.HandleFunc("POST /users/{uid}/one-time-passwords", handleEnqueueUserAction(&deps, "one-time-password", http.StatusOK))
+	adminMux.HandleFunc("POST /users/{uid}/one-time-passwords", handleUserSignIn(&deps))
 
 	adminMux.HandleFunc("POST /users/{uid}/first-placement", handlePlacementWrite(&deps, true))
 	adminMux.HandleFunc("POST /users/{uid}/assign", handlePlacementWrite(&deps, false))
@@ -188,7 +189,7 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("POST /isolated-gateways/{id}/retirement/rearm", handleIsolatedRetirementAction(&deps, "rearm-gateway-retirement"))
 	adminMux.HandleFunc("POST /isolated-gateways/{id}/delete-retired", handleIsolatedRetirementAction(&deps, "delete-retired-gateway"))
 	adminMux.HandleFunc("POST /isolated-gateways/{id}/prewarm-guest-release", handlePrewarm(&deps))
-	adminMux.HandleFunc("POST /isolated-gateways/{id}/retire-owned", handleEnqueueGatewayAction(&deps, "retire-owned-isolated-gateway"))
+	adminMux.HandleFunc("POST /isolated-gateways/{id}/retire-owned", handleRetireOwned(&deps))
 	adminMux.HandleFunc("POST /isolated-gateways/{id}/recover-unreachable", handleIsolatedRepair(&deps, "recover"))
 
 	adminMux.HandleFunc("POST /users/{uid}/activation-lease/advance", handleLeaseCommand(&deps, "advance"))

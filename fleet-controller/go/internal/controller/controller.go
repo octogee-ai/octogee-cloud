@@ -563,7 +563,11 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		rt.server = opts.AdminServer
 	} else {
 		rateMax := parsePositiveIntEnv(env, "ADMIN_RATE_LIMIT_MAX", adminapi.DefaultAdminRateLimitMax)
+		// Sign-in is optional when either managed host is not configured.
+		signInChat, _ := deployments.cleanupChat()
+		signInGit, _ := deployments.cleanupGit()
 		rt.server = adminapi.NewServer(adminapi.ServerDeps{
+			SignIn:                         adminapi.SignInHosts{Chat: signInChat, Git: signInGit},
 			ProvisioningClient:             provisioningClient,
 			RebuildPreflight:               deployments.surge.RebuildPreflight,
 			StrandedSourceRPC:              deployments.strandedSourceRPC,
