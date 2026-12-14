@@ -68,6 +68,7 @@ describe("glm-controller chart", () => {
     const deployment = findDoc(out, "Deployment", "glm-controller");
     const migration = findDoc(out, "Job", "platform-state-migrate");
 
+    expect(parse(deployment ?? "").metadata.annotations["octogee.com/desktop-publication-runtime"]).toBe("go");
     expect(deployment).toContain("name: PLATFORM_DB_HOST");
     expect(deployment).toContain("key: runtime-user");
     expect(deployment).not.toContain("key: migration-user");

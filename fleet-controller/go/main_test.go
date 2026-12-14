@@ -31,6 +31,7 @@ func TestResolveCommand(t *testing.T) {
 			args: []string{"/usr/local/bin/octogee-fleet-controller", "migrate-platform-state"},
 			want: cmdMigrate,
 		},
+		{name: "desktop publication", args: []string{"controller", "desktop-postgres"}, want: cmdDesktopPostgres},
 		{name: "qualification", args: []string{"controller", "qualify-legacy-shared-recovery"}, want: cmdQualifyLegacy},
 		{name: "reject extra arguments", args: []string{"controller", "sweep-expired", "extra"}, want: cmdUnknown},
 		{name: "reject script paths", args: []string{"controller", "dist/fleet-controller/src/main.js"}, want: cmdUnknown},
