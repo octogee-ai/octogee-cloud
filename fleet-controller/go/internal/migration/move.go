@@ -111,6 +111,7 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 				fields["output"].(map[string]any)["targetPodUid"] = m.SharedMove.Target.UID
 			}
 			fields["schedulerHandoff"] = m.handoff()
+			fields["schedulerHandoffReleased"] = false
 			if err := tx.Users.SetFence(ctx, in.UID, "migration", map[string]any{"operationId": op.ID, "state": "preparing", "startedAt": now}, "absent"); err != nil {
 				return err
 			}
@@ -153,6 +154,7 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 		if next == finalStep {
 			m.phase = next
 			fields["schedulerHandoff"] = m.handoff()
+			fields["schedulerHandoffReleased"] = false
 		}
 		if in.ReturnInstance != "" {
 			if err := m.nativeTransition(ctx, tx, next, fields, now); err != nil {
@@ -173,6 +175,8 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 		}
 		if next == "" {
 			fields["completedAt"] = now
+			fields["schedulerHandoffReleased"] = true
+			fields["schedulerHandoffReleasedAt"] = now
 			fields["status"] = "succeeded"
 			fields["rolledBack"] = false
 			if m.phase == revertStep {
@@ -249,7 +253,9 @@ func (m *moveSession) do(ctx context.Context) error {
 		if e != nil {
 			return e
 		}
-		err = client.RemoveJobs(ctx, src, ids)
+		if err = client.RemoveJobs(ctx, src, ids); err == nil {
+			err = m.Preflight(ctx, in, m.check)
+		}
 		next = flushStep
 	case flushStep:
 		if m.Transfer == nil || m.Transfer.RestoredTo != "" || m.Operation.CutoverCommittedAt != nil || m.Assignment.State != "quiescing" {
@@ -269,11 +275,13 @@ func (m *moveSession) do(ctx context.Context) error {
 		if !removed {
 			return errors.New("source schedule removal not checkpointed")
 		}
-		if err = client.Flush(ctx, src); err == nil {
-			err = m.Preflight(ctx, in, m.check)
-		} else if attempts < 3 {
-			// Keep the existing target gate and schedule snapshot through a transient flush failure.
-			return errors.Join(err, m.advance(ctx, flushStep, nil))
+		if err = client.Flush(ctx, src); err != nil {
+			if !errors.Is(err, surge.ErrFlushRejected) {
+				return err
+			}
+			if attempts < 3 {
+				return errors.Join(err, m.advance(ctx, flushStep, nil))
+			}
 		}
 		next = finalStep
 	case finalStep:

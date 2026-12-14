@@ -20,14 +20,26 @@ func IsReapedOperationError(msg string) bool {
 	return strings.HasPrefix(msg, ReapedOperationErrorPrefix)
 }
 
+func retainsJournalClaim(op platformstate.OperationRecord) bool {
+	switch op.Kind {
+	case "prewarm-gateway":
+		return op.Output["retainedVersion"] == "1"
+	case "migrate-user":
+		return op.Output["sharedMoveVersion"] == "1" && op.SchedulerHandoff != nil || op.Input["durableRebuild"] == true && (op.Output["rebuildVersion"] == "1" || op.Output["sharedRebuildVersion"] == "1")
+	case "restart-gateway":
+		return op.Input["sourceRecovery"] != nil || op.Input["restoreRecovery"] != nil
+	}
+	return false
+}
+
 func OperationNeedsDurableRestartResume(op platformstate.OperationRecord) bool {
 	if op.Status != "running" {
 		return false
 	}
-	if op.Kind == "prewarm-gateway" && op.Output["retainedVersion"] == "1" {
+	if retainsJournalClaim(op) {
 		return true
 	}
-	if op.Kind == "migrate-user" && (op.Output["rebuildVersion"] == "1" || op.UserMigrationV2 != nil || op.Output["sharedMoveVersion"] == "1" && op.SchedulerHandoff != nil) {
+	if op.Kind == "migrate-user" && (op.Output["rebuildVersion"] == "1" || op.UserMigrationV2 != nil) {
 		return true
 	}
 	if op.SourceTransferExecution != nil {

@@ -229,7 +229,7 @@ func (s *sharedRetarget) apply(ctx context.Context, tx *platformstate.Store, act
 	i["toGatewayId"], i["targetRelease"], i["plannedSharedRestore"] = s.to, s.plan["targetRelease"], s.plan["plannedSharedRestore"]
 	park := maps.Clone(op.StallPark)
 	park["resumedAt"], park["resumedBy"], park["resumeReason"], park["resumeAuditId"] = now, actor, reason, audit
-	patch := map[string]any{"gatewayId": s.to, "input": i, "restoreAttempt": platformstate.Clear, "schedulerHandoff": platformstate.Clear, "sourceRuntimeRecovery": saved, "output": map[string]any{"sharedRebuildVersion": "1", "phase": "saved"}, "lastProgressAt": now, "stallPark": park, "waitingOn": platformstate.Clear, "nextAttemptAt": now}
+	patch := map[string]any{"gatewayId": s.to, "input": i, "restoreAttempt": platformstate.Clear, "schedulerHandoff": platformstate.Clear, "schedulerHandoffReleased": platformstate.Clear, "sourceRuntimeRecovery": saved, "output": map[string]any{"sharedRebuildVersion": "1", "phase": "saved"}, "lastProgressAt": now, "stallPark": park, "waitingOn": platformstate.Clear, "nextAttemptAt": now}
 	if err := tx.Journal.PatchOperation(ctx, op.ID, patch, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{"pending"}, HasStartedAt: true}); err != nil {
 		return nil, err
 	}

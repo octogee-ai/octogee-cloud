@@ -139,3 +139,22 @@ func TestDefaultReaperBudgetPreservesFreshProgress(t *testing.T) {
 		}
 	}
 }
+
+func TestRecoverableJobsKeepOriginalClaim(t *testing.T) {
+	started := int64(100)
+	for _, op := range []platformstate.OperationRecord{
+		{Kind: "migrate-user", Input: map[string]any{"durableRebuild": true}, Output: map[string]any{"rebuildVersion": "1"}},
+		{Kind: "migrate-user", Input: map[string]any{"durableRebuild": true}, Output: map[string]any{"sharedRebuildVersion": "1"}},
+		{Kind: "migrate-user", SchedulerHandoff: map[string]any{"slug": "ann"}, Output: map[string]any{"sharedMoveVersion": "1"}},
+		{Kind: "prewarm-gateway", Output: map[string]any{"retainedVersion": "1"}},
+		{Kind: "restart-gateway", Input: map[string]any{"sourceRecovery": map[string]any{}}},
+		{Kind: "restart-gateway", Input: map[string]any{"restoreRecovery": map[string]any{}}},
+	} {
+		op.Status = "running"
+		op.StartedAt = &started
+		stale, _ := ShouldReapOperation(op, 999999999, 10)
+		if stale || ClassifyOrphanedOperation(op, started+1) != OrphanActionSkipStr {
+			t.Fatal(op.Kind, op.Output)
+		}
+	}
+}

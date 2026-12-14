@@ -172,6 +172,18 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 				}
 				rsp["resumed"] = true
 			case "flush":
+				if which == "interrupted" {
+					switch sends[action] {
+					case 0, 2:
+						sends[action]++
+						return nil, context.DeadlineExceeded
+					case 1:
+						delete(rsp, "ok")
+					default:
+						rsp["ok"] = true
+					}
+					break
+				}
 				rsp["ok"] = which != "failed-flush" && (!operator || !builder || sends[action] >= 2)
 			case "quiesce":
 				rsp["drained"] = true
@@ -204,6 +216,9 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			}
 			sends[action]++
 			rec := httptest.NewRecorder()
+			if action == "flush" && rsp["ok"] == false {
+				rec.WriteHeader(500)
+			}
 			check(json.NewEncoder(rec).Encode(rsp))
 			return rec.Result(), nil
 		})}
@@ -233,6 +248,9 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			},
 			Preflight: func(ctx context.Context, in migration.HandoffRequest, verify func(context.Context) error) error {
 				if which == "preflight" {
+					if sends["flush"] != 0 {
+						t.Fatal("preflight must precede flush")
+					}
 					return errors.New("unsupported catalog")
 				}
 				return verify(ctx)
@@ -262,6 +280,9 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 				if err == nil || op.Status != "running" || op.StartedAt == nil || op.CutoverCommittedAt != nil || sends["remove"] != 1 || sends["flush"] != attempt || sends["prepare-rsync-import-pre"] != 1 || sends["prepare-rsync-import-final"] != 0 || sends["unmount-"+to] != 0 || sends["resume"] != 0 || sends["restore"] != 0 {
 					t.Fatalf("source flush retry released target: %v %v", sends, err)
 				}
+				if op.SchedulerHandoffReleased == nil || *op.SchedulerHandoffReleased || op.SchedulerHandoffReleasedAt != nil {
+					t.Fatal("missing active scheduler handoff")
+				}
 				claim := *op.StartedAt
 				err = sm.Run(ctx, op)
 				op = load()
@@ -271,6 +292,21 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			}
 			if sends["flush"] != 3 || sends["remove"] != 1 || sends["prepare-rsync-import-pre"] != 1 {
 				t.Fatalf("replayed transfer or schedules: %v", sends)
+			}
+		}
+		if which == "interrupted" {
+			for n := 1; n <= 3; n++ {
+				if err == nil || op.Status != "running" || op.CutoverCommittedAt != nil || sends["flush"] != n || sends["resume"] != 0 || sends["unmount-"+to] != 0 || sends["restore"] != 0 || sends["remove"] != 1 || sends["prepare-rsync-import-final"] != 0 {
+					t.Fatal("uncertain flush lost custody", n, err, sends)
+				}
+				err = sm.Run(ctx, op)
+				if n == 3 {
+					op = load()
+					break
+				}
+				if op.Revision != load().Revision {
+					t.Fatal("lost acknowledgement changed claim")
+				}
 			}
 		}
 		if which == "stale-builder" {
@@ -328,6 +364,9 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 		attempts := 1
 		if which == "reclaim" || which == "preempted" {
 			attempts = 2
+		}
+		if op.SchedulerHandoffReleased == nil || !*op.SchedulerHandoffReleased || op.SchedulerHandoffReleasedAt == nil || op.CompletedAt == nil || *op.SchedulerHandoffReleasedAt != *op.CompletedAt {
+			t.Fatal("scheduler release did not follow completion", which)
 		}
 		rollback := which == "wrong-job" || which == "preflight" || which == "failed-flush"
 		if rollback {

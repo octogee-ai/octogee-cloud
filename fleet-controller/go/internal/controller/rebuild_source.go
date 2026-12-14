@@ -304,6 +304,6 @@ func (r *rebuildRun) exclude(ctx context.Context) error {
 		if err := tx.Users.SetFence(ctx, r.uid, "restoreFence", dispatch, "absent"); err != nil {
 			return err
 		}
-		return r.patch(ctx, tx, "holding", map[string]any{"sourceRuntimeRecovery": saved, "schedulerHandoff": handoff, "restoreAttempt": dispatch})
+		return r.patch(ctx, tx, "holding", map[string]any{"sourceRuntimeRecovery": saved, "schedulerHandoff": handoff, "schedulerHandoffReleased": false, "restoreAttempt": dispatch})
 	})
 }

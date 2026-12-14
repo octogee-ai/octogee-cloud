@@ -12,7 +12,8 @@ type MoveEndpoint struct {
 }
 type moveAck struct {
 	MigrationID, Slug, Op      string
-	Drained, Resumed, OK       bool
+	Drained, Resumed           bool
+	OK                         *bool
 	Records, Skipped, Failed   []any
 	Removed, Created, Existing *int
 }
@@ -47,12 +48,21 @@ func (c *SurgeRuntimeClient) Drain(ctx context.Context, at MoveEndpoint, pre boo
 	}
 	return err
 }
+
+var ErrFlushRejected = errors.New("source flush failed")
+
 func (c *SurgeRuntimeClient) Flush(ctx context.Context, at MoveEndpoint) error {
 	ack, err := c.move(ctx, at, "flush", map[string]any{"reason": "migration-final"})
-	if err == nil && !ack.OK {
-		return errors.New("source flush failed")
+	if err != nil {
+		return err
 	}
-	return err
+	if ack.OK == nil {
+		return errors.New("missing source flush acknowledgement")
+	}
+	if !*ack.OK {
+		return ErrFlushRejected
+	}
+	return nil
 }
 func (c *SurgeRuntimeClient) Resume(ctx context.Context, at MoveEndpoint, target bool) error {
 	body := map[string]any{}

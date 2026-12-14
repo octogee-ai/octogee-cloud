@@ -26,7 +26,7 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 	if err != nil {
 		return state, err
 	}
-	if op == nil || op.Kind != "migrate-user" || op.Input == nil || op.Revision != expected.Revision || op.Status != "pending" && op.Status != "running" || op.SupersededBy != nil || op.CancellationRequestedAt != nil || op.SourceTransferExecution != nil || op.RestoreAttempt != nil || op.UserMigrationV2 != nil || op.SchedulerHandoffLost != nil || op.SchedulerHandoffReleased != nil || op.SourceRuntimeRecovery != nil {
+	if op == nil || op.Kind != "migrate-user" || op.Input == nil || op.Revision != expected.Revision || op.Status != "pending" && op.Status != "running" || op.SupersededBy != nil || op.CancellationRequestedAt != nil || op.SourceTransferExecution != nil || op.RestoreAttempt != nil || op.UserMigrationV2 != nil || op.SchedulerHandoffLost != nil || op.SchedulerHandoffReleasedAt != nil || op.SchedulerHandoffReleased != nil && *op.SchedulerHandoffReleased || op.SourceRuntimeRecovery != nil {
 		return state, errScope
 	}
 	state.Operation = *op
@@ -39,7 +39,7 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 		return state, errScope
 	}
 	if op.Status == "pending" {
-		if op.StartedAt != nil || op.CutoverCommittedAt != nil || op.SchedulerHandoff != nil || op.Output != nil || len(op.Steps) > 0 || op.FirstStartedAt != nil {
+		if op.StartedAt != nil || op.CutoverCommittedAt != nil || op.SchedulerHandoff != nil || op.SchedulerHandoffReleased != nil || op.Output != nil || len(op.Steps) > 0 || op.FirstStartedAt != nil {
 			return state, errScope
 		}
 	} else {

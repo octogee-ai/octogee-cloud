@@ -85,9 +85,6 @@ func (m *moveSession) nativeTransition(ctx context.Context, tx *platformstate.St
 		if m.MoveState.Source.DesiredStatus != "paused" || m.MoveState.Source.UpdatedBy != in.OperationID || rt.VM["status"] != "SUSPENDED" {
 			return refuse
 		}
-		if next == "" {
-			fields["schedulerHandoffReleased"] = true
-		}
 	}
 	return nil
 }

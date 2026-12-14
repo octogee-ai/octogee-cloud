@@ -87,6 +87,13 @@ func (c *SurgeRuntimeClient) signedPost(ctx context.Context, pod SurgePod, gatew
 		return 0, err
 	}
 	if res.status < 200 || res.status >= 300 {
+		if res.status == http.StatusInternalServerError && routePath == "/flush/"+gatewayID {
+			request, _ := body.(map[string]any)
+			var ack moveAck
+			if json.Unmarshal(res.body, &ack) == nil && ack.OK != nil && !*ack.OK && ack.MigrationID == opID && ack.Slug != "" && ack.Slug == request["slug"] {
+				return res.status, ErrFlushRejected
+			}
+		}
 		var errBody struct {
 			Error   string `json:"error"`
 			Message string `json:"message"`

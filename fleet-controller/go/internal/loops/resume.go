@@ -25,10 +25,7 @@ func ClassifyOrphanedOperation(op platformstate.OperationRecord, controllerStart
 	if op.Status != "running" {
 		return OrphanActionSkipStr
 	}
-	if op.Kind == "prewarm-gateway" && op.Output["retainedVersion"] == "1" {
-		return OrphanActionSkipStr
-	}
-	if op.Kind == "migrate-user" && op.Output["sharedMoveVersion"] == "1" && op.SchedulerHandoff != nil {
+	if retainsJournalClaim(op) {
 		return OrphanActionSkipStr
 	}
 	if OperationNeedsDurableRestartResume(op) {

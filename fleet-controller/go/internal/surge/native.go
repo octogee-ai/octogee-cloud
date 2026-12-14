@@ -20,7 +20,7 @@ func (c *SurgeRuntimeClient) NativeFlush(ctx context.Context, src MoveEndpoint, 
 	if err != nil {
 		return err
 	}
-	if !ack.OK {
+	if ack.OK == nil || !*ack.OK {
 		return errors.New("native writer flush failed")
 	}
 	if err := check(ctx); err != nil {

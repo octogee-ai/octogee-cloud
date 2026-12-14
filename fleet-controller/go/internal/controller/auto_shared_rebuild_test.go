@@ -11,6 +11,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
@@ -165,6 +166,17 @@ func testAutomaticSharedExecution(t *testing.T, d *deploymentReconciler, op plat
 			delete(endpoints, from)
 		}
 		if phase == "restored" {
+			if op.SchedulerHandoffReleased == nil || *op.SchedulerHandoffReleased || op.SchedulerHandoffReleasedAt != nil {
+				t.Fatal("missing held scheduler")
+			}
+			before := op.Revision
+			_, err := loops.ResumeOrphanedOperations(ctx, loops.ResumeOrphanedDeps{Store: db, ControllerStartedAt: d.now().UnixMilli() + 1, Now: d.now})
+			check(err)
+			recovered, err := db.Journal.GetOperation(ctx, op.ID)
+			check(err)
+			if recovered == nil || recovered.Revision != before {
+				t.Fatal("leader takeover changed dispatched restore")
+			}
 			other := pods[1]
 			other.UID = "replacement"
 			endpoints[to] = other
