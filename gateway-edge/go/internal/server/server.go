@@ -1046,6 +1046,55 @@ func (sr *statusRecorder) WriteHeader(code int) {
 	sr.ResponseWriter.WriteHeader(code)
 }
 
+// Request labels live for the life of the process. Use only known mounts,
+// never gateway IDs, workspace paths, post IDs or arbitrary method names.
+func metricRoute(path string) string {
+	switch path {
+	case "/health", "/api/health":
+		return path
+	}
+	if strings.HasPrefix(path, "/internal/") {
+		mount, _, _ := strings.Cut(strings.TrimPrefix(path, "/internal/"), "/")
+		switch mount {
+		case "workspace", "owner-automations", "projects", "connectors", "computer":
+			return "/internal/" + mount
+		}
+		return "unmatched"
+	}
+	tail := chatproxy.StripGatewayPrefix(path)
+	if strings.HasPrefix(tail, "/api/v4/") {
+		return "/api/v4"
+	}
+	prefix := "/api"
+	gateway := tail != path
+	if gateway {
+		prefix = "/api/g/:gatewayId"
+	} else if strings.HasPrefix(path, "/api/") {
+		tail = strings.TrimPrefix(path, "/api")
+	} else {
+		return "unmatched"
+	}
+	mount, _, _ := strings.Cut(strings.TrimPrefix(tail, "/"), "/")
+	switch mount {
+	case "internal", "openclaw", "chat-run", "chat-model":
+		if gateway {
+			return prefix + "/" + mount
+		}
+	case "channel-agent-readiness", "workspace", "byosub", "automations", "agent-imports", "agent-exports", "workspace-roles", "terminal", "tools", "computer":
+		return prefix + "/" + mount
+	}
+	return "unmatched"
+}
+
+func metricMethod(method string) string {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodConnect, http.MethodOptions, http.MethodTrace:
+		return method
+	default:
+		return "OTHER"
+	}
+}
+
 func metricsMiddleware(m *metrics.EdgeMetrics, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/metrics" {
@@ -1056,8 +1105,8 @@ func metricsMiddleware(m *metrics.EdgeMetrics, next http.Handler) http.Handler {
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
 		labels := map[string]string{
-			"method": r.Method,
-			"route":  r.URL.Path,
+			"method": metricMethod(r.Method),
+			"route":  metricRoute(r.URL.Path),
 			"status": fmt.Sprintf("%d", rec.status),
 		}
 		m.HTTPRequestDuration.Observe(labels, time.Since(started).Seconds())
