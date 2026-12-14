@@ -1878,6 +1878,12 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 					if ml != nil {
 						_ = ml.Release()
 					}
+					if mobile != nil {
+						if _, err := mobile.AcceptFrame(ctx, frame); err != nil {
+							closeBoth("transport-rejected")
+							return
+						}
+					}
 					continue
 				}
 				req = pending[id]

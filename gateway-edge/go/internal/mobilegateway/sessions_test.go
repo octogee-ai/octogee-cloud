@@ -160,3 +160,26 @@ func TestMobileSocketBridgesTheDesktopObserverItWasGranted(t *testing.T) {
 		break
 	}
 }
+
+func TestMobileSocketRecordsARotationThatAnswersAfterItsRequestTimedOut(t *testing.T) {
+	f := newPairingFixtureWith(t, 100*time.Millisecond)
+	f.rotation = make(chan struct{})
+	c := f.operator()
+	f.send(c, map[string]any{"type": "req", "id": "r1", "method": "device.token.rotate", "params": map[string]any{"deviceId": f.key.deviceID, "role": "operator"}})
+	<-f.requests
+	if reply := readFrame(t, c); reply["ok"] != false {
+		t.Fatalf("phone received %v before the rotation answered", reply)
+	}
+	close(f.rotation)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		f.broker.mu.Lock()
+		tokens := f.broker.binding.HTTPTokens
+		f.broker.mu.Unlock()
+		if len(tokens) == 1 && tokens[0].Hash == Digest("rotated-operator") {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("a rotation that answered late was never recorded")
+}
