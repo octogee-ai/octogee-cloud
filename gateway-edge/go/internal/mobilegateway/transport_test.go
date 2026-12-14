@@ -90,6 +90,10 @@ type pairingFixture struct {
 }
 
 func newPairingFixture(t *testing.T) *pairingFixture {
+	return newPairingFixtureChecking(t, 20*time.Millisecond)
+}
+
+func newPairingFixtureChecking(t *testing.T, authInterval time.Duration) *pairingFixture {
 	f := &pairingFixture{
 		t:   t,
 		key: newPhoneKey(t),
@@ -114,7 +118,7 @@ func newPairingFixture(t *testing.T) *pairingFixture {
 		GatewayID: "walter", RevisionID: "walter", GatewayClass: "isolated",
 		AppOrigin: "https://app.example.test", APIOrigin: "https://api.example.test",
 		UpstreamBase: &url.URL{Scheme: "http", Host: "127.0.0.1:18789"},
-		DialContext:  native.DialContext, AuthInterval: 20 * time.Millisecond,
+		DialContext:  native.DialContext, AuthInterval: authInterval,
 		Getenv: func(k string) string { return env[k] },
 	})
 	if err != nil {
