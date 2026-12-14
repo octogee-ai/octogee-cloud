@@ -78,7 +78,7 @@ func TestExportCaptureDigestMatchesCanonicalListing(t *testing.T) {
 		t.Fatal(err)
 	}
 	sum := func(s string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) }
-	raw, err := CanonicalExportJSON([]AgentExportFile{
+	raw, err := CanonicalExportJSON([]wireExportFile{
 		{Content: "YWJj", Mode: "100755", Path: "a&b", SHA256: sum("abc"), Size: 3},
 		{Content: "ZGVm", Mode: "100644", Path: "b", SHA256: sum("def"), Size: 3},
 	})

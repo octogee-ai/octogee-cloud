@@ -16,11 +16,25 @@ import (
 	"testing"
 )
 
-func stagedExportFiles(t *testing.T, contents map[string][]byte) ([]exportFile, []AgentExportFile) {
+type wireExportFile struct {
+	Content string `json:"content"`
+	Mode    string `json:"mode"`
+	Path    string `json:"path"`
+	SHA256  string `json:"sha256"`
+	Size    int    `json:"size"`
+}
+
+type wireExportSnapshot struct {
+	Files         []wireExportFile `json:"files"`
+	Digest        string           `json:"digest"`
+	AssetIdentity string           `json:"assetIdentity"`
+}
+
+func stagedExportFiles(t *testing.T, contents map[string][]byte) ([]exportFile, []wireExportFile) {
 	t.Helper()
 	dir := t.TempDir()
 	var staged []exportFile
-	var wire []AgentExportFile
+	var wire []wireExportFile
 	names := make([]string, 0, len(contents))
 	for name := range contents {
 		names = append(names, name)
@@ -37,7 +51,7 @@ func stagedExportFiles(t *testing.T, contents map[string][]byte) ([]exportFile, 
 			mode = "100755"
 		}
 		staged = append(staged, exportFile{Path: name, Mode: mode, SHA256: sum, Size: len(contents[name]), staged: path})
-		wire = append(wire, AgentExportFile{Content: base64.StdEncoding.EncodeToString(contents[name]), Mode: mode, Path: name, SHA256: sum, Size: len(contents[name])})
+		wire = append(wire, wireExportFile{Content: base64.StdEncoding.EncodeToString(contents[name]), Mode: mode, Path: name, SHA256: sum, Size: len(contents[name])})
 	}
 	return staged, wire
 }
@@ -71,7 +85,7 @@ func TestStreamedExportEncodingMatchesCanonicalEncoder(t *testing.T) {
 	if err := writeExportSnapshot(&streamed, capture); err != nil {
 		t.Fatal(err)
 	}
-	marshaled, err := json.Marshal(AgentExportSnapshot{Files: wire, Digest: digest, AssetIdentity: "assets"})
+	marshaled, err := json.Marshal(wireExportSnapshot{Files: wire, Digest: digest, AssetIdentity: "assets"})
 	if err != nil || !bytes.Equal(streamed.Bytes(), marshaled) {
 		t.Fatalf("streamed snapshot differs from the marshaled snapshot:\n%s\n%s", streamed.String(), marshaled)
 	}
@@ -85,8 +99,16 @@ func TestStreamedExportEncodingMatchesCanonicalEncoder(t *testing.T) {
 	if err != nil {
 		t.Fatal("streamed snapshot rejected by apply", err)
 	}
-	if len(saved.Files) != len(wire) || saved.Files[0].Path != wire[0].Path {
-		t.Fatal("round trip changed the files")
+	defer saved.Close()
+	if len(saved.files) != len(files) {
+		t.Fatal("round trip changed the file count")
+	}
+	for i, f := range saved.files {
+		content, err := os.ReadFile(f.staged)
+		original, _ := os.ReadFile(files[i].staged)
+		if err != nil || f.Path != files[i].Path || f.Mode != files[i].Mode || f.SHA256 != files[i].SHA256 || f.Size != files[i].Size || !bytes.Equal(content, original) {
+			t.Fatal("round trip changed", files[i].Path, err)
+		}
 	}
 }
 

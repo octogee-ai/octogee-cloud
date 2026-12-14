@@ -92,7 +92,7 @@ func TestExportPublication(t *testing.T) {
 	const agent = "octogee-alice-coach"
 	src := map[string]any{"uid": "u", "slug": "alice", "gatewayId": "shared-a", "epoch": 1, "agentId": agent, "project": nil}
 	var record map[string]any
-	var snap AgentExportSnapshot
+	var snap wireExportSnapshot
 	var id string
 	var events []string
 	var stale, corrupt, block, skipPatch, changed bool
@@ -265,18 +265,5 @@ func TestExportProjectDeletedMaterializedAsset(t *testing.T) {
 	write(filepath.Join(dir, ".git", "octogee-checkout.json"), map[string]any{"version": 1, "id": "4f2bf46c-378b-400d-80f7-aba463bb8c9d"})
 	if assets, err := readExportAssets(t.Context(), nil, dir, "alice", "demo"); err != nil || len(assets.Deleted) != 0 {
 		t.Fatal("new checkout inherited stale deletions", assets, err)
-	}
-}
-
-func TestExportFileDigest(t *testing.T) {
-	for _, files := range [][]AgentExportFile{nil, {}, {{Content: "YWJj", Mode: "100755", Path: "a&b", SHA256: "sha", Size: 3}, {Content: "ZGVm", Mode: "100644", Path: "b", SHA256: "sha2", Size: 3}}} {
-		raw, err := CanonicalExportJSON(files)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got, err := ExportDigest(files)
-		if err != nil || got != fmt.Sprintf("%x", sha256.Sum256(raw)) {
-			t.Fatal(err, got, string(raw))
-		}
 	}
 }
