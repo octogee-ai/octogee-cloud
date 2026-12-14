@@ -86,6 +86,19 @@ func TestRepeatedAuthenticationFailuresAreThrottledPerClient(t *testing.T) {
 	}
 }
 
+func TestIdentityLookupOutagesDoNotThrottleTheClient(t *testing.T) {
+	h := newLimitTestServer(t)
+	path := "/api/g/gw-limits/chat-model?channelId=" + strings.Repeat("c", 26)
+	for i := 0; i < 1201; i++ {
+		if code := limitRequest(h, http.MethodGet, path, "lookup-unavailable-tok", "10.0.0.6"); code != http.StatusServiceUnavailable {
+			t.Fatalf("lookup %d during outage: %d, want 503", i+1, code)
+		}
+	}
+	if code := limitRequest(h, http.MethodGet, path, "good-tok", "10.0.0.6"); code == http.StatusTooManyRequests {
+		t.Fatal("valid credential throttled after an identity lookup outage")
+	}
+}
+
 func TestChannelReadinessIsLimitedPerClient(t *testing.T) {
 	h := newLimitTestServer(t)
 	path := "/api/g/gw-limits/channel-agent-readiness/" + strings.Repeat("c", 26)

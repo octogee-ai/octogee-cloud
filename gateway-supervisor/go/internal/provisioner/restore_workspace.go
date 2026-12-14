@@ -16,6 +16,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/giteabroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/octoproject"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/workspacegit"
 )
 
 var errRestoreScope = errors.New("workspace restore requires a canonical acknowledged checkout")
@@ -134,12 +135,20 @@ func (l *LifecycleService) restoreCheckout(ctx context.Context, slug, project, r
 	if parts := checkpointRepo.FindStringSubmatch(repo); parts != nil {
 		branch = "octogee-" + parts[1]
 	}
+	env := []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "GIT_NO_REPLACE_OBJECTS=1"}
+	guard := workspacegit.Checkout{MetadataRoot: filepath.Join(l.OpenClawDir, "git-metadata"), GitDir: metadata, Remote: remote, Branch: branch}
+	if err := guard.Verify(ctx, env); err != nil {
+		return err
+	}
 	run := func(args ...string) (string, error) {
 		bounded, cancel := context.WithTimeout(ctx, time.Minute)
 		defer cancel()
-		cmd := exec.CommandContext(bounded, "git", append([]string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.symlinks=false"}, args...)...)
+		if err := guard.Verify(bounded, env); err != nil {
+			return "", err
+		}
+		cmd := exec.CommandContext(bounded, "git", append([]string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.symlinks=false", "--git-dir=" + metadata, "--work-tree=" + dir}, args...)...)
 		cmd.Dir = dir
-		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "GIT_NO_REPLACE_OBJECTS=1"}
+		cmd.Env = env
 		out, err := cmd.Output()
 		return strings.TrimSpace(string(out)), err
 	}
