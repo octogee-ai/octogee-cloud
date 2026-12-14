@@ -220,6 +220,41 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 			t.Fatal(rec.Code, rec.Body.String())
 		}
 	}
+	// The agent samples images while both writers are frozen. A fast
+	// scheduler retirement can suspend it before the next healthy report.
+	freeze := func() {
+		returned, err := db.FleetRegistry.Get(ctx, id)
+		check(err)
+		returned.VM["status"], returned.VM["stopReason"] = "SUSPENDED", "idle"
+		returned.VMInstance["replicas"] = 0
+		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vm": returned.VM, "vmInstance": returned.VMInstance}, nil))
+		recovery := maps.Clone(sample)
+		recovery["observedAt"], recovery["ready"], recovery["bundleVersion"] = now-50, false, "unavailable"
+		gw, edge := container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")
+		gw["running"], edge["running"] = false, false
+		home := map[string]any{"checkpointAcknowledgedAt": now - 70, "lastCheckpoint": map[string]any{"instanceId": "123", "completedAt": now - 60}}
+		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmHome": home, "vmBootRecovery": recovery, "vmImages": map[string]any{"instanceId": "123", "observedAt": now - 50, "containers": []any{gw, edge}}}, nil))
+	}
+	freeze()
+	prior := "builder-return-" + id + "-g3"
+	check(db.Gateways.PatchRoot(ctx, id, map[string]any{"updatedBy": prior}, nil))
+	homeReq("", 409)
+	check(db.Journal.CreateOperation(ctx, map[string]any{"id": prior, "kind": "migrate-user", "origin": "automatic", "status": "succeeded", "createdAt": now - 90, "startedAt": now - 80, "cutoverCommittedAt": now - 70, "completedAt": now - 40, "schedulerHandoffReleased": true, "createdBy": "fixture", "inputUid": uid, "input": map[string]any{"uid": uid, "userSlug": "alice", "source": "builder-activation-lease", "fromGatewayId": id, "toGatewayId": source}, "output": map[string]any{"returnInstance": "123", "nativeSourcePark": map[string]any{"parked": "suspended"}}, "steps": []any{}}))
+	frozen, err := db.FleetRegistry.Get(ctx, id)
+	check(err)
+	rows := frozen.VMImages["containers"].([]any)
+	edge := rows[1].(map[string]any)
+	save := edge["digests"]
+	for _, bad := range []any{nil, []any{"other@" + digest}} {
+		edge["digests"] = bad
+		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmImages": frozen.VMImages}, nil))
+		homeReq("", 409)
+	}
+	edge["digests"] = save
+	delete(edge, "running")
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmImages": frozen.VMImages}, nil))
+	homeReq("", 409)
+	freeze()
 	homeReq("?dryRun=true", 200)
 	owner, err := db.Users.Get(ctx, uid)
 	check(err)
@@ -268,6 +303,10 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	}
 
 	now += 100
+	if _, err := d.isolatedMovePod(ctx, *root, true); err == nil {
+		t.Fatal("stale checkpoint admitted a live migration")
+	}
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmBootRecovery": sample}, nil))
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": now}, "vmImages": map[string]any{"instanceId": "123", "observedAt": now, "containers": []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}}}, nil))
 	pod, err := d.isolatedMovePod(ctx, *root, true)
 	check(err)
@@ -314,8 +353,9 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 		}
 		return textField(result, "operationId")
 	}
+	freeze()
 	give(409)
-	check(db.Journal.CreateOperation(ctx, map[string]any{"id": "return-proof", "kind": "migrate-user", "origin": "operator", "status": "succeeded", "createdAt": now - 90, "startedAt": now - 80, "cutoverCommittedAt": now - 70, "completedAt": now - 40, "schedulerHandoffReleased": true, "createdBy": "fixture", "inputUid": uid, "input": map[string]any{"uid": uid, "fromGatewayId": id, "toGatewayId": source}, "output": map[string]any{"nativeSourcePark": map[string]any{"parked": "suspended"}}, "steps": []any{}}))
+	check(db.Journal.CreateOperation(ctx, map[string]any{"id": "return-proof", "kind": "migrate-user", "origin": "operator", "status": "succeeded", "createdAt": now - 90, "startedAt": now - 80, "cutoverCommittedAt": now - 70, "completedAt": now - 40, "schedulerHandoffReleased": true, "createdBy": "fixture", "inputUid": uid, "input": map[string]any{"uid": uid, "userSlug": "alice", "fromGatewayId": id, "toGatewayId": source}, "output": map[string]any{"returnInstance": "123", "nativeSourcePark": map[string]any{"parked": "suspended"}}, "steps": []any{}}))
 	giveID := give(202)
 	give(409)
 	move, err := db.Journal.GetOperation(ctx, giveID)
@@ -332,6 +372,7 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 		t.Fatal("operator did not resume original guest")
 	}
 	now += 100
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmBootRecovery": sample}, nil))
 	digest = "sha256:" + strings.Repeat("1", 64)
 	gen, podUID, migration := 5, "octogee-gateway-"+id+"-vm-123", ""
 	d.surge = prelaunchClient(t, id, testFleetKey(t), podUID, "aaaaaaa-oc2026.12.13", &gen, &podUID, &migration)

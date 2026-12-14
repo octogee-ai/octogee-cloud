@@ -720,7 +720,12 @@ workflow and select **Run workflow** on `main`. This check uses the existing
 agent-round-trip environment and its model calls. Release checks remain on
 `kind-smoke.yml`.
 
-The two amd64 jobs compile the opt-in supervisor target from the same revision
+The shared and Builder gateway images select the Go provisioner at build time.
+The manual check uses the same default and fails if the executable cannot
+dispatch the provisioner. Keep the previous image digest for rollback.
+A rebuild with `KIND_NATIVE_PROVISIONER=false` selects the bundled listener.
+
+The two amd64 jobs compile the supervisor target from the same revision
 and replace that executable in the disposable registry's shared and Builder
 images. The installer records their new digests locally. The isolated job
 exercises the full project lifecycle with a teammate. The upgrade job first
