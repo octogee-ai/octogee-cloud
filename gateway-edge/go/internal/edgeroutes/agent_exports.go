@@ -392,9 +392,10 @@ type defaultAgentExportRuntime struct {
 	getenv         func(string) string
 	gitleaksBin    string
 	gitleaksConfig string
+	limiter        *exportLimiter
 }
 
-func newDefaultAgentExportRuntime(gatewayID, authorization string, cfg AgentExportsConfig) AgentExportRuntime {
+func newDefaultAgentExportRuntime(gatewayID, authorization string, cfg AgentExportsConfig, limiter *exportLimiter) AgentExportRuntime {
 	getenv := getenvOrDefault(cfg.Getenv)
 	rawBase := strings.TrimSpace(getenv("AGENT_IMPORT_BROKER_URL"))
 	if rawBase == "" {
@@ -413,6 +414,7 @@ func newDefaultAgentExportRuntime(gatewayID, authorization string, cfg AgentExpo
 		getenv:         getenv,
 		gitleaksBin:    cfg.GitleaksBin,
 		gitleaksConfig: cfg.GitleaksConfig,
+		limiter:        limiter,
 	}
 }
 
@@ -712,6 +714,15 @@ func (rt *defaultAgentExportRuntime) Preview(ctx context.Context, agentID, owner
 	if err != nil {
 		return nil, err
 	}
+	uid, _ := src["uid"].(string)
+	if uid == "" {
+		return nil, errors.New("authored export source authority invalid")
+	}
+	release, err := rt.limiter.acquire(ctx, uid)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	snap, err := rt.captureSnapshot(ctx, src)
 	if err != nil {
 		return nil, err
@@ -953,6 +964,15 @@ func (rt *defaultAgentExportRuntime) Apply(ctx context.Context, id, approvalHash
 	if rec["status"] == "complete" {
 		return rec, nil
 	}
+	uid, _ := rec["uid"].(string)
+	if uid == "" {
+		return nil, invalid
+	}
+	release, err := rt.limiter.acquire(ctx, uid)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	src, _ := toMap(rec["source"])
 	dest, _ := toMap(rec["destination"])
 	expected, _ := rec["expectedCommit"].(string)
@@ -1103,6 +1123,12 @@ func writeExportError(w http.ResponseWriter, err error) {
 				"message": "Export requires the active workspace owner and a serving, unchanged agent workspace.",
 			})
 			return
+		case "export_busy":
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{
+				"error":   "export_busy",
+				"message": impErr.Message,
+			})
+			return
 		case "export_unconfirmed":
 			writeJSON(w, http.StatusGatewayTimeout, map[string]string{
 				"error":   "export_unconfirmed",
@@ -1125,8 +1151,9 @@ func NewAgentExportsHandler(cfg AgentExportsConfig) http.Handler {
 	}
 	createRuntime := cfg.CreateRuntime
 	if createRuntime == nil {
+		limiter := newExportLimiter(2, 15*time.Second)
 		createRuntime = func(gatewayID, authorization string) AgentExportRuntime {
-			return newDefaultAgentExportRuntime(gatewayID, authorization, cfg)
+			return newDefaultAgentExportRuntime(gatewayID, authorization, cfg, limiter)
 		}
 	}
 

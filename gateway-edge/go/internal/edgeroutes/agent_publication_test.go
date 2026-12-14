@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 type exportTransport func(*http.Request) (*http.Response, error)
@@ -42,7 +43,7 @@ func exportFixture(t *testing.T, root string, fn exportTransport) *defaultAgentE
 		}
 		return ""
 	}
-	return &defaultAgentExportRuntime{getenv: getenv, store: &httpAgentImportStore{httpClient: &http.Client{Transport: fn}, baseURL: "https://broker.invalid", tokenPath: token, getenv: getenv, gatewayID: "shared-a"}}
+	return &defaultAgentExportRuntime{getenv: getenv, limiter: newExportLimiter(2, time.Second), store: &httpAgentImportStore{httpClient: &http.Client{Transport: fn}, baseURL: "https://broker.invalid", tokenPath: token, getenv: getenv, gatewayID: "shared-a"}}
 }
 func TestExportReconcileLostReply(t *testing.T) {
 	expected := strings.Repeat("f", 40)
