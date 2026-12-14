@@ -9,11 +9,13 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/usageledger"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/convergence"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/leader"
 )
 
 type ServerDeps struct {
+	GatewayGitKeys                 convergence.GatewayGitKeyReleaser
 	TestHomeArchiveGrant           string
 	SignIn                         SignInHosts
 	ObserveGatewayPods             func(context.Context, string) (kube.GatewayPodDiagnostics, error)

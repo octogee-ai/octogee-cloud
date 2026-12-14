@@ -99,9 +99,11 @@ func SweepRetiredSharedGateways(ctx context.Context, deps RetirementSweepDeps) (
 			continue
 		}
 		var claimOpID string
-		var retirementVersion *int
+		var revision string
 		var verdict retiredSlotVerdict
-		err := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "shared-pool-scaler.retired-slot"}, func(tx *platformstate.Store) error {
+		assess := func(tx *platformstate.Store, commit bool) error {
+			verdict = verdictSkip
+			claimOpID = ""
 			root, getErr := tx.Gateways.GetRoot(ctx, candidate.GatewayID)
 			if getErr != nil || root == nil {
 				verdict = verdictSkip
@@ -110,7 +112,10 @@ func SweepRetiredSharedGateways(ctx context.Context, deps RetirementSweepDeps) (
 			if root.RetirementClaim != nil {
 				claimOpID, _ = root.RetirementClaim["operationId"].(string)
 			}
-			retirementVersion = root.RetirementVersion
+			if root.RetirementVersion == nil || *root.RetirementVersion < 1 || fmt.Sprint(root.RetirementClaim["version"]) != fmt.Sprint(*root.RetirementVersion) || commit && root.Revision != revision {
+				return nil
+			}
+			revision = root.Revision
 			if claimOpID == "" {
 				verdict = verdictSkip
 				return nil
@@ -118,6 +123,9 @@ func SweepRetiredSharedGateways(ctx context.Context, deps RetirementSweepDeps) (
 			op, opErr := tx.Journal.GetOperation(ctx, claimOpID)
 			if opErr != nil {
 				return opErr
+			}
+			if op == nil || op.Input["gatewayId"] != candidate.GatewayID {
+				return nil
 			}
 			rt, rtErr := tx.FleetRegistry.Get(ctx, candidate.GatewayID)
 			if rtErr != nil {
@@ -140,14 +148,18 @@ func SweepRetiredSharedGateways(ctx context.Context, deps RetirementSweepDeps) (
 				deps.IsReapedError,
 				deps.IsDrainError,
 			)
+			if commit {
+				if verdict != verdictDelete {
+					return nil
+				}
+				return tx.Gateways.DeleteRoot(ctx, candidate.GatewayID, &platformstate.GatewayRootFence{Revision: root.Revision, DesiredStatuses: []string{"retired"}, HasRetirementVersion: true, RetirementVersion: root.RetirementVersion})
+			}
 			if verdict == verdictRearm {
-				return tx.Journal.PatchOperation(ctx, claimOpID, map[string]any{
-					"status": "pending",
-					"error":  platformstate.Clear,
-				}, &platformstate.OperationFence{Statuses: []string{"failed"}})
+				return tx.Journal.PatchOperation(ctx, claimOpID, RearmRetirementPatch(), &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{"failed"}})
 			}
 			return nil
-		})
+		}
+		err := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "shared-pool-scaler.retired-slot"}, func(tx *platformstate.Store) error { return assess(tx, false) })
 		if err != nil {
 			return deleted, rearmed, err
 		}
@@ -159,28 +171,24 @@ func SweepRetiredSharedGateways(ctx context.Context, deps RetirementSweepDeps) (
 			continue
 		}
 		if deps.GitKeys != nil {
-			var kept string
-			var gkErr error
-			_, kept, gkErr = deps.GitKeys.ReleaseGatewayGitKeys(ctx, candidate.GatewayID)
-			if gkErr != nil || kept != "" {
+			proof, kept, gkErr := deps.GitKeys.ReleaseGatewayGitKeys(ctx, candidate.GatewayID)
+			if gkErr != nil || kept != "" || proof["gatewayId"] != candidate.GatewayID {
 				if deps.Logger != nil {
 					deps.Logger.Warn("kept retired shared slot", servicelogger.Fields{"gatewayId": candidate.GatewayID, "reason": kept})
 				}
 				continue
 			}
 		}
-		delErr := deps.Store.Gateways.DeleteRoot(ctx, candidate.GatewayID, &platformstate.GatewayRootFence{
-			DesiredStatuses:      []string{"retired"},
-			HasRetirementVersion: retirementVersion != nil,
-			RetirementVersion:    retirementVersion,
-		})
+		delErr := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "shared-pool-scaler.delete-slot"}, func(tx *platformstate.Store) error { return assess(tx, true) })
 		if delErr != nil {
 			if strings.Contains(strings.ToLower(delErr.Error()), "fence") {
 				continue
 			}
 			return deleted, rearmed, delErr
 		}
-		deleted = append(deleted, candidate.GatewayID)
+		if verdict == verdictDelete {
+			deleted = append(deleted, candidate.GatewayID)
+		}
 	}
 	return deleted, rearmed, nil
 }
@@ -190,4 +198,13 @@ func RetireRebuildSourceGateway(ctx context.Context, runner helm.Runner, namespa
 		return errors.New("helm runner is required")
 	}
 	return runner.RemoveInstance(ctx, namespace, sourceGatewayID)
+}
+
+func IsRetirementDrain(msg, id string) bool {
+	return msg == "gateway store retirement failed: gateway sessions still active" ||
+		id != "" && msg == "agent-store credential retirement failed (records preserved for retry): Agent-store Gateway "+id+" still has database sessions"
+}
+
+func RearmRetirementPatch() map[string]any {
+	return map[string]any{"status": "pending", "startedAt": platformstate.Clear, "completedAt": platformstate.Clear, "steps": []any{}, "error": platformstate.Clear, "lastProgressAt": platformstate.Clear, "expireAt": platformstate.Clear}
 }

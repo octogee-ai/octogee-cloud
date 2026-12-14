@@ -115,7 +115,7 @@ func (q ownedRetirement) apply(ctx context.Context, tx *platformstate.Store, now
 	if root == nil || ptrStringValue(root.OwnerUID) != q.uid || ptrStringValue(root.BuilderSlug) != q.slug || root.GatewayClass != "isolated" || root.Allocation == nil || root.Allocation.Kind != "disposable-builder" || root.Allocation.ClaimedByUID != q.uid || root.Allocation.Generation != q.generation || q.id != "" && root.Allocation.LeaseID != q.id {
 		return block(fmt.Sprintf("gateway %s no longer matches isolated allocation for %s", q.target, q.uid))
 	}
-	id := fmt.Sprintf("placement-retire-%s-%s-g%d", q.uid, q.target, q.generation)
+	id := q.retirementID()
 	result := map[string]any{"gatewayId": q.target, "operationId": id, "retired": true}
 	prior, e := tx.Journal.GetOperation(ctx, id)
 	if e != nil {

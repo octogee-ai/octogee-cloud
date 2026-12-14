@@ -357,8 +357,10 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		return nil, err
 	}
 	var provisioningClient adminapi.UserProvisioningClient
+	var releaseKeys convergence.GatewayGitKeyReleaser
 	if provisioning != nil {
 		provisioningClient = provisioning
+		releaseKeys = provisioning
 	}
 	readSizingKey, err := productpolicy.SizingKeysFromEnv(env)
 	if err != nil {
@@ -462,7 +464,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			observer := newDisruptionObserver(deployments, metrics, clusterName, logFn)
 			_ = runner.Register(loops.BackgroundLoopSpec{Name: "disruption-observer", Interval: parsePositiveDurationMs(env, "DISRUPTION_OBSERVER_MS", 15*time.Second), Tick: observer.tick})
 		}
-		placement := &adminapi.ServerDeps{Store: store, ReadSizingKey: readSizingKey, VerifyHome: deployments.verifyHome, Now: nowFn}
+		placement := &adminapi.ServerDeps{ReleaseEnvironment: releaseEnv, TestHomeArchiveGrant: env["GATEWAY_TEST_HOME_ARCHIVE_GRANT"], Store: store, ReadSizingKey: readSizingKey, VerifyHome: deployments.verifyHome, Now: nowFn}
 		_ = runner.Register(loops.BackgroundLoopSpec{Name: "activation-placement", Interval: 5 * time.Second, Tick: placement.ReconcilePlacement})
 		if provisioning != nil {
 			_ = runner.Register(loops.BackgroundLoopSpec{Name: "provisioning-sync", Interval: 5 * time.Second, Tick: func(ctx context.Context) error {
@@ -509,6 +511,8 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 				_, _, sErr := convergence.SweepRetiredSharedGateways(tCtx, convergence.RetirementSweepDeps{
 					Store:         store,
 					IsReapedError: loops.IsReapedOperationError,
+					IsDrainError:  convergence.IsRetirementDrain,
+					GitKeys:       releaseKeys,
 					Logger:        logger,
 				})
 				return sErr
@@ -573,6 +577,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		rt.server = adminapi.NewServer(adminapi.ServerDeps{
 			SignIn:                         adminapi.SignInHosts{Chat: signInChat, Git: signInGit},
 			ProvisioningClient:             provisioningClient,
+			GatewayGitKeys:                 releaseKeys,
 			RebuildPreflight:               deployments.surge.RebuildPreflight,
 			StrandedSourceRPC:              deployments.strandedSourceRPC,
 			CleanupRetargetStores:          deployments.cleanupRetargetStores,

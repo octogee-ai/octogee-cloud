@@ -193,3 +193,22 @@ func (s *Sync) InitializeSharedSystemConfig(ctx context.Context, uid, slug strin
 	}
 	return commit, nil
 }
+
+func (s *Sync) ReleaseGatewayGitKeys(ctx context.Context, gatewayID string) (map[string]any, string, error) {
+	if gatewayID == "" || strings.ContainsAny(gatewayID, "./") {
+		return nil, "", errResponse
+	}
+	var result struct {
+		Remaining *int `json:"remaining"`
+	}
+	if err := s.request(ctx, http.MethodDelete, "/v1/gateways/"+url.PathEscape(gatewayID)+"/git-keys", nil, nil, "", &result); err != nil {
+		return nil, "", err
+	}
+	if result.Remaining == nil || *result.Remaining < 0 {
+		return nil, "", errResponse
+	}
+	if *result.Remaining > 0 {
+		return nil, "provisioning still holds gateway Git keys", nil
+	}
+	return map[string]any{"gatewayId": gatewayID}, "", nil
+}

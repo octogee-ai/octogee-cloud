@@ -216,3 +216,24 @@ func TestInitializeSharedSystemConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestGatewayGitKeysReleaseRequiresZeroRemaining(t *testing.T) {
+	token := t.TempDir() + "/token"
+	if err := os.WriteFile(token, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, reply := range []string{`{}`, `{"remaining":null}`, `{"remaining":-1}`, `{"remaining":1}`, `{"remaining":0}`} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != "DELETE" || r.URL.Path != "/v1/gateways/gw-park/git-keys" || r.Header.Get("Authorization") != "Bearer fixture" {
+				t.Error("unexpected release scope")
+			}
+			fmt.Fprint(w, reply)
+		}))
+		s := Sync{client: srv.Client(), tokenPath: token, base: srv.URL}
+		proof, kept, err := s.ReleaseGatewayGitKeys(t.Context(), "gw-park")
+		srv.Close()
+		if (err == nil && kept == "" && proof["gatewayId"] == "gw-park") != (reply == `{"remaining":0}`) {
+			t.Fatalf("invalid release proof for %s", reply)
+		}
+	}
+}

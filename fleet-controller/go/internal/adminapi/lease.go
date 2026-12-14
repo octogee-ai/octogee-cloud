@@ -50,7 +50,7 @@ func (q leaseCommand) canonical(kind string) string {
 	return fmt.Sprintf("builder-%s-%s-g%d", kind, q.target, q.generation)
 }
 func (q leaseCommand) checkOperation(ctx context.Context, tx *platformstate.Store) error {
-	if q.operation == "" || slices.Contains([]string{q.canonical("activate"), q.canonical("return"), q.canonical("recover"), "builder-authorization-ended-" + q.target, fmt.Sprintf("placement-retire-%s-%s-g%d", q.uid, q.target, q.generation)}, q.operation) {
+	if q.operation == "" || slices.Contains([]string{q.canonical("activate"), q.canonical("return"), q.canonical("recover"), "builder-authorization-ended-" + q.target, q.retirementID()}, q.operation) {
 		return nil
 	}
 	op, err := tx.Journal.GetOperation(ctx, q.operation)
@@ -85,7 +85,7 @@ func (q leaseCommand) receipt(lease platformstate.UserActivationLease, shared st
 		}
 		return max(int64(0), now-at)
 	}
-	retire := fmt.Sprintf("placement-retire-%s-%s-g%d", q.uid, q.target, q.generation)
+	retire := q.retirementID()
 	switch q.to {
 	case "active":
 		receipt["kind"], receipt["operationId"], receipt["wakeDurationMs"] = "activated", lease["activationOperationId"], duration("requestedAt")

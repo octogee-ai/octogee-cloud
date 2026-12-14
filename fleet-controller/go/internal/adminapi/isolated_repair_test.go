@@ -38,7 +38,8 @@ func testIsolatedRepairs(t *testing.T, db *platformstate.Store) {
 	var diag kube.GatewayPodDiagnostics
 	var calls int
 	var onObservation func()
-	srv := NewServer(ServerDeps{Store: db, Now: func() time.Time { return time.UnixMilli(200) }, ReadSizingKey: func(context.Context, string) (string, error) { return "small", nil },
+	keys := &observedKeys{}
+	srv := NewServer(ServerDeps{Store: db, GatewayGitKeys: keys, Now: func() time.Time { return time.UnixMilli(200) }, ReadSizingKey: func(context.Context, string) (string, error) { return "small", nil },
 		Identity: IdentityProviderFunc{Fn: func(context.Context, string) (VerifiedIdentity, error) {
 			return VerifiedIdentity{OwnerID: "operator", Operator: true, OperatorOnly: true}, nil
 		}},
@@ -208,6 +209,55 @@ func testIsolatedRepairs(t *testing.T, db *platformstate.Store) {
 	if claimed == nil || claimed.Kind != "retire-gateway" || claimed.Status != "pending" || claimed.Input["uid"] != uid || claimed.Input["userSlug"] != slug || claimed.Input["reason"] != "activation-failed" || ptrStringValue(claimed.Origin) != "automatic" {
 		t.Fatal("missing retirement authority")
 	}
+	const rearm = "/isolated-gateways/gw-park/retirement/rearm"
+	const cleanup = "/isolated-gateways/gw-park/delete-retired"
+	target := rec{"ownerUid": uid, "allocationGeneration": 1}
+	request(cleanup, rec{"ownerUid": uid, "allocationGeneration": 2}, 409, "retired allocation")
+	request(rearm, target, 409, "not failed retryably")
+	check(db.Journal.PatchOperation(ctx, retirementID, rec{"status": "failed", "startedAt": 201, "completedAt": 203, "error": "bad identity"}, nil))
+	request(rearm, target, 409, "not failed retryably")
+	check(db.Journal.PatchOperation(ctx, retirementID, rec{"error": "reaped: controller restarted"}, nil))
+	list := httptest.NewRequest("GET", "/api/admin/isolated-gateways/retired", nil)
+	list.Header.Set("Authorization", "Bearer operator")
+	out := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(out, list)
+	for _, fragment := range []string{`"failedRetryably":true`, `"allocationGeneration":1`, `"ownerGatewayId":"shared-park"`, `"placementRetirement":true`, `"activationLeases":[`} {
+		if out.Code != 200 || !strings.Contains(out.Body.String(), fragment) {
+			t.Fatal("retired listing omitted", fragment, out.Body.String())
+		}
+	}
+	request(rearm, target, 200, retirementID)
+	claimed, err = db.Journal.GetOperation(ctx, retirementID)
+	check(err)
+	if claimed.StartedAt != nil || claimed.CompletedAt != nil || claimed.Status != "pending" || claimed.Error != nil {
+		t.Fatal("stale retirement state retained")
+	}
+	check(db.Journal.PatchOperation(ctx, retirementID, rec{"status": "succeeded", "startedAt": 204, "completedAt": 205}, nil))
+	request(cleanup, target, 409, "runtime still present")
+	check(db.FleetRegistry.Delete(ctx, id))
+	check(db.Journal.PatchOperation(ctx, opID, rec{"schedulerHandoffReleased": false}, nil))
+	request(cleanup, target, 409, "handoff incomplete")
+	check(db.Journal.PatchOperation(ctx, opID, rec{"schedulerHandoffReleased": true}, nil))
+	request(cleanup+"?dryRun=true", target, 200, "dryRun")
+	if keys.calls != 0 {
+		t.Fatal("released keys before validating retirement")
+	}
+	request(cleanup, target, 412, "Git keys not released")
+	status("retired")
+	keys.release = true
+	keys.before = func() { check(db.Gateways.PatchRoot(ctx, id, rec{"updatedAt": 222}, nil)) }
+	request(cleanup, target, 409, "retired allocation")
+	status("retired")
+	keys.before = nil
+	request(cleanup, target, 200, `"deleted":true`)
+	absent, err := db.Gateways.GetRoot(ctx, id)
+	check(err)
+	proof, err = db.Journal.GetRecoveryReceipt(ctx, "builder-recover-gw-park-g1")
+	check(err)
+	if absent != nil || proof != nil || keys.calls != 3 {
+		t.Fatal("retired cleanup not committed")
+	}
+
 }
 
 func TestVerifiedEphemeralReturn(t *testing.T) {
@@ -231,4 +281,21 @@ func TestVerifiedEphemeralReturn(t *testing.T) {
 	if !verifiedEphemeralReturn(op, 2) {
 		t.Fatal("carried recovery proof not honored")
 	}
+}
+
+type observedKeys struct {
+	calls   int
+	release bool
+	before  func()
+}
+
+func (s *observedKeys) ReleaseGatewayGitKeys(_ context.Context, id string) (map[string]any, string, error) {
+	s.calls++
+	if !s.release {
+		return nil, "keys present", nil
+	}
+	if s.before != nil {
+		s.before()
+	}
+	return map[string]any{"gatewayId": id}, "", nil
 }
