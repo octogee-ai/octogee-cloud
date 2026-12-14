@@ -99,6 +99,7 @@ type ProjectPersistenceDeps struct {
 	PersistManagedOverride  func(ctx context.Context, root, slug string, autosave bool) (PersistResult, error)
 	ObserveBuilderOverride  func(ctx context.Context, root, slug string) (PersistResult, error)
 	CheckpointOverride      func(ctx context.Context, root, slug string) (PersistResult, error)
+	ProjectAgentTransport   func(ctx context.Context, slug string, write bool) (remote string, env []string, err error)
 }
 
 type PersistenceService struct {
@@ -110,6 +111,9 @@ type PersistenceService struct {
 
 	sigMu           sync.Mutex
 	lastAutosaveSig map[string]string
+
+	agentMu          sync.Mutex
+	agentFingerprint map[string]string
 }
 
 func NewPersistenceService(deps ProjectPersistenceDeps) *PersistenceService {
@@ -118,10 +122,11 @@ func NewPersistenceService(deps ProjectPersistenceDeps) *PersistenceService {
 		getenv = os.Getenv
 	}
 	s := &PersistenceService{
-		deps:            deps,
-		getenv:          getenv,
-		tails:           make(map[string]chan struct{}),
-		lastAutosaveSig: make(map[string]string),
+		deps:             deps,
+		getenv:           getenv,
+		tails:            make(map[string]chan struct{}),
+		lastAutosaveSig:  make(map[string]string),
+		agentFingerprint: make(map[string]string),
 	}
 	if s.deps.Runner == nil {
 		s.deps.Runner = workspace.DefaultGitRunner
@@ -156,6 +161,9 @@ func NewPersistenceService(deps ProjectPersistenceDeps) *PersistenceService {
 		s.deps.VerifyProjectHead = func(ctx context.Context, dir, repo, commit string) bool {
 			return workspace.WorkspaceCommitIsRemoteHead(ctx, s.deps.Runner, dir, repo, commit)
 		}
+	}
+	if s.deps.ProjectAgentTransport == nil {
+		s.deps.ProjectAgentTransport = workspace.DefaultProjectAgentTransport
 	}
 	if s.deps.VerifyPinnedBlobs == nil {
 		s.deps.VerifyPinnedBlobs = s.defaultVerifyPinnedBlobs
@@ -526,11 +534,57 @@ func checkpointSignature(uid, gatewayID string, epoch int64, commits map[string]
 	return hex.EncodeToString(sum[:])
 }
 
+func githubAgentProjects(user PersistenceUser) []string {
+	var projects []string
+	for _, a := range user.ProjectAgents {
+		if a.GithubBacked && a.Enabled && a.Status != "error" && a.Token != "" {
+			projects = append(projects, a.ProjectID)
+		}
+	}
+	sort.Strings(projects)
+	return projects
+}
+
+func (s *PersistenceService) saveGithubProjectAgents(ctx context.Context, root, slug string, user PersistenceUser) error {
+	projects := githubAgentProjects(user)
+	key := filepath.Clean(filepath.Join(root, slug))
+	s.agentMu.Lock()
+	previous := s.agentFingerprint[key]
+	s.agentMu.Unlock()
+	fingerprint, err := workspace.SaveProjectAgentWorkspaces(ctx, workspace.ProjectAgentSave{
+		CustomerDir:     filepath.Join(root, slug),
+		Slug:            slug,
+		Projects:        projects,
+		CheckpointEpoch: user.CheckpointEpoch,
+		Transport:       s.deps.ProjectAgentTransport,
+		AssertCurrent: func() error {
+			cur, err := s.deps.ReadUser(ctx, slug)
+			if err != nil {
+				return err
+			}
+			if cur.UID != user.UID || cur.GatewayID != user.GatewayID || cur.CheckpointEpoch != user.CheckpointEpoch ||
+				strings.Join(githubAgentProjects(cur), "\x00") != strings.Join(projects, "\x00") {
+				return errors.New("Project agent checkpoint authority changed")
+			}
+			return nil
+		},
+	}, previous)
+	if err != nil {
+		return err
+	}
+	if len(projects) > 0 {
+		s.agentMu.Lock()
+		s.agentFingerprint[key] = fingerprint
+		s.agentMu.Unlock()
+	}
+	return nil
+}
+
 func (s *PersistenceService) PersistSharedUserFiles(ctx context.Context, root, slug string, autosave bool) (PersistResult, error) {
 	if s.deps.PersistManagedOverride != nil {
 		return s.deps.PersistManagedOverride(ctx, root, slug, autosave)
 	}
-	return s.serialize(ctx, root, slug, func() (PersistResult, error) {
+	return s.serialize(ctx, root, slug, func() (_ PersistResult, err error) {
 		user, err := s.deps.ReadUser(ctx, slug)
 		if err != nil {
 			return PersistResult{}, err
@@ -538,6 +592,8 @@ func (s *PersistenceService) PersistSharedUserFiles(ctx context.Context, root, s
 		if autosave && user.CheckpointState != "serving" {
 			return PersistResult{Projects: 0, Deferred: true}, nil
 		}
+		agentErr := s.saveGithubProjectAgents(ctx, root, slug, user)
+		defer func() { err = errors.Join(err, agentErr) }()
 		projects, err := sharedGiteaProjects(user)
 		if err != nil {
 			return PersistResult{}, err
@@ -780,7 +836,7 @@ func (s *PersistenceService) persistProjectsOnceStrict(ctx context.Context, root
 	return s.runProjectSave(ctx, root, slug, true, true)
 }
 
-func (s *PersistenceService) runProjectSave(ctx context.Context, root, slug string, withCheckpoint, requireCheckpoint bool) (PersistenceUser, int, error) {
+func (s *PersistenceService) runProjectSave(ctx context.Context, root, slug string, withCheckpoint, requireCheckpoint bool) (_ PersistenceUser, _ int, err error) {
 	user, err := s.deps.ReadUser(ctx, slug)
 	if err != nil {
 		return PersistenceUser{}, 0, err
@@ -788,6 +844,8 @@ func (s *PersistenceService) runProjectSave(ctx context.Context, root, slug stri
 	if user.Slug != slug {
 		return PersistenceUser{}, 0, errors.New("Project persistence owner differs")
 	}
+	agentErr := s.saveGithubProjectAgents(ctx, root, slug, user)
+	defer func() { err = errors.Join(err, agentErr) }()
 	projects, err := userProjectCheckouts(user)
 	if err != nil {
 		return PersistenceUser{}, 0, err

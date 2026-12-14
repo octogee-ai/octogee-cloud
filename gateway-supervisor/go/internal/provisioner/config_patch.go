@@ -779,7 +779,7 @@ func BuildProjectAgentEntries(
 	}
 	var out []map[string]any
 	for _, p := range projectAgents {
-		if !p.Enabled || (p.MMUserID == nil || *p.MMUserID == "") || (p.Token == nil || *p.Token == "") {
+		if !p.Active() {
 			continue
 		}
 		agentID := fmt.Sprintf("octogee-%s-proj-%s-coach", slug, p.ProjectID)
@@ -795,7 +795,7 @@ func BuildProjectAgentEntries(
 		}
 		workspace := filepath.Join(customerDir, "projects", p.ProjectID)
 		if p.GithubBacked {
-			workspace = filepath.Join(customerDir, ".octogee", "project-agents", p.ProjectID)
+			workspace = filepath.Join(customerDir, ".system", "project-coaches", p.ProjectID)
 		}
 		entry := map[string]any{
 			"id":        agentID,
@@ -851,7 +851,7 @@ func BuildMattermostAccountsMap(slug string, ownerMMUserID *string, coachToken s
 		"commands":           map[string]any{"native": false},
 	}
 	for _, p := range projectAgents {
-		if !p.Enabled || p.Token == nil || *p.Token == "" {
+		if !p.Active() {
 			continue
 		}
 		projAcctID := fmt.Sprintf("%s-proj-%s", slug, p.ProjectID)
@@ -879,7 +879,7 @@ func BuildUserBindings(slug string, channels []ChannelBinding, projectAgents []B
 	activeProjects := make(map[string]bool)
 	var activeList []string
 	for _, p := range projectAgents {
-		if p.Enabled && p.MMUserID != nil && *p.MMUserID != "" && p.Token != nil && *p.Token != "" {
+		if p.Active() {
 			activeProjects[p.ProjectID] = true
 			activeList = append(activeList, p.ProjectID)
 		}

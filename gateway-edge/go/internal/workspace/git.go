@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/logging"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/workspacelease"
 )
 
@@ -42,7 +43,6 @@ var (
 	reservedUsernames      = map[string]bool{"town-square": true, "off-topic": true, "general": true, "coach": true, "admin": true, "proj": true, "community": true}
 	reservedTeamPrefixes   = []string{"admin", "api", "channel", "claim", "error", "files", "help", "landing", "login", "mfa", "oauth", "plug", "plugins", "post", "signup", "boards", "playbooks"}
 	githubProjectMetaPaths = []string{".files/manifest.json", ".octogee/avatar.svg"}
-	projectAgentWorkParts  = []string{".octogee", "project-agent"}
 )
 
 type GitErrorCode string
@@ -443,7 +443,7 @@ func WorkspaceExcludedPaths(dir string) []string {
 	if filepath.Base(filepath.Dir(dir)) == "projects" {
 		return []string{OpenClawScratchPath}
 	}
-	return []string{OpenClawScratchPath, "projects", strings.Join(projectAgentWorkParts, "/")}
+	return []string{OpenClawScratchPath, "projects", strings.Join(ProjectAgentWorkspaceParts, "/")}
 }
 
 func excludedPathspecs(dir string) []string {
@@ -1126,7 +1126,7 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 	}, nil
 }
 
-func CloneGithubProjectCheckout(ctx context.Context, usersRoot, builderSlug, projectSlug, owner, repo, accessToken string) (string, error) {
+func CloneGithubProjectCheckout(ctx context.Context, logger *logging.Logger, usersRoot, builderSlug, projectSlug, owner, repo, accessToken string) (string, error) {
 	if !IsSafeSlug(builderSlug) || !IsSafeSlug(projectSlug) || !githubOwnerRe.MatchString(owner) || !githubRepoRe.MatchString(repo) || accessToken == "" {
 		return "", errors.New("invalid GitHub project clone request")
 	}
@@ -1143,7 +1143,14 @@ func CloneGithubProjectCheckout(ctx context.Context, usersRoot, builderSlug, pro
 		return "", err
 	}
 	dest := filepath.Join(parent, projectSlug)
+	quarantineDir := filepath.Join(filepath.Dir(root), "git-worktree-quarantine", builderSlug)
 	if state := inspectCheckoutState(dest); state == "ready" {
+		if len(retiredCheckouts(dest)) > 0 {
+			if release, ok := acquireWorkspaceMutationLease(dest, root); ok {
+				settleRetiredCheckouts(ctx, logger, dest, quarantineDir)
+				release()
+			}
+		}
 		return "exists", nil
 	}
 	staging, err := os.MkdirTemp(parent, "."+projectSlug+"-clone-")
@@ -1177,6 +1184,7 @@ func CloneGithubProjectCheckout(ctx context.Context, usersRoot, builderSlug, pro
 		return "", errors.New("workspace mutation lease unavailable")
 	}
 	defer release()
+	settleRetiredCheckouts(ctx, logger, dest, quarantineDir)
 	switch inspectCheckoutState(dest) {
 	case "ready":
 		return "exists", nil
@@ -1187,17 +1195,13 @@ func CloneGithubProjectCheckout(ctx context.Context, usersRoot, builderSlug, pro
 		cleanup = false
 		return "cloned", nil
 	default:
-		quarantineRoot := filepath.Join(filepath.Dir(root), "git-worktree-quarantine")
 		var b [8]byte
 		_, _ = rand.Read(b[:])
-		quarantine := filepath.Join(quarantineRoot, builderSlug, projectSlug+"-"+hex.EncodeToString(b[:]))
-		if err := os.MkdirAll(filepath.Dir(quarantine), 0o700); err != nil {
+		quarantine := filepath.Join(quarantineDir, projectSlug+"-"+hex.EncodeToString(b[:]))
+		if err := os.MkdirAll(quarantineDir, 0o700); err != nil {
 			return "", err
 		}
-		if err := quarantineCheckout(dest, quarantine); err != nil {
-			return "", err
-		}
-		if err := os.Rename(staging, dest); err != nil {
+		if err := replaceQuarantinedCheckout(ctx, logger, dest, staging, quarantine); err != nil {
 			return "", err
 		}
 		cleanup = false
