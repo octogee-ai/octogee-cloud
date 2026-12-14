@@ -125,138 +125,6 @@
     },
     {
       "id": 3,
-      "type": "timeseries",
-      "title": "Integrity and delivery violations",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "description": "",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum(rate(octogee_activity_orphan_total{namespace=\"$namespace\"}[5m])) or vector(0)",
-          "legendFormat": "orphan",
-          "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum(rate(octogee_activity_routine_normal_delivery_total{namespace=\"$namespace\"}[5m])) or vector(0)",
-          "legendFormat": "routine-not-silent",
-          "refId": "B"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "ops",
-          "custom": {
-            "drawStyle": "line",
-            "fillOpacity": 10,
-            "showPoints": "never",
-            "lineWidth": 1,
-            "stacking": {
-              "mode": "none",
-              "group": "A"
-            }
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "calcs": [
-            "lastNotNull",
-            "max"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 1
-      }
-    },
-    {
-      "id": 4,
-      "type": "timeseries",
-      "title": "Terminal and attachment failures",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "description": "",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum(rate(octogee_activity_missing_final_total{namespace=\"$namespace\"}[5m])) or vector(0)",
-          "legendFormat": "missing-final",
-          "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum(rate(octogee_activity_attachment_unknown_total{namespace=\"$namespace\"}[5m])) or vector(0)",
-          "legendFormat": "attachment-unknown",
-          "refId": "B"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "ops",
-          "custom": {
-            "drawStyle": "line",
-            "fillOpacity": 10,
-            "showPoints": "never",
-            "lineWidth": 1,
-            "stacking": {
-              "mode": "none",
-              "group": "A"
-            }
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "calcs": [
-            "lastNotNull",
-            "max"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 9
-      }
-    },
-    {
-      "id": 5,
       "type": "stat",
       "title": "Projection boot status",
       "datasource": {
@@ -309,11 +177,11 @@
         "h": 4,
         "w": 6,
         "x": 12,
-        "y": 9
+        "y": 1
       }
     },
     {
-      "id": 6,
+      "id": 4,
       "type": "row",
       "title": "OpenClaw WS proxy (folded chat-proxy)",
       "collapsed": false,
@@ -321,12 +189,12 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 17
+        "y": 9
       },
       "panels": []
     },
     {
-      "id": 7,
+      "id": 5,
       "type": "timeseries",
       "title": "Active WS connections",
       "datasource": {
@@ -376,11 +244,11 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 18
+        "y": 10
       }
     },
     {
-      "id": 8,
+      "id": 6,
       "type": "timeseries",
       "title": "WS handshakes / rotations recovered",
       "datasource": {
@@ -442,7 +310,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 18
+        "y": 10
       }
     }
   ]

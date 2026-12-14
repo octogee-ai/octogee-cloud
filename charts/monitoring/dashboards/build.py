@@ -573,12 +573,6 @@ def d_bridge():
         row("Activity publisher (OpenClaw plugin → Mattermost)"),
         ts("Durable intake outcomes", [
             (f'sum(rate(octogee_activity_intake_total{{namespace="{NS}"}}[5m])) by (outcome) or vector(0)', "{{outcome}}")], unit="ops", legend=True),
-        ts("Integrity and delivery violations", [
-            (f'sum(rate(octogee_activity_orphan_total{{namespace="{NS}"}}[5m])) or vector(0)', "orphan"),
-            (f'sum(rate(octogee_activity_routine_normal_delivery_total{{namespace="{NS}"}}[5m])) or vector(0)', "routine-not-silent")], unit="ops", legend=True),
-        ts("Terminal and attachment failures", [
-            (f'sum(rate(octogee_activity_missing_final_total{{namespace="{NS}"}}[5m])) or vector(0)', "missing-final"),
-            (f'sum(rate(octogee_activity_attachment_unknown_total{{namespace="{NS}"}}[5m])) or vector(0)', "attachment-unknown")], unit="ops", legend=True),
         stat("Projection boot status", [f'max(octogee_activity_projection_boot_status{{namespace="{NS}"}}) or vector(0)']),
         row("OpenClaw WS proxy (folded chat-proxy)"),
         ts("Active WS connections", [(f'sum(chat_proxy_openclaw_ws_connections_active{{namespace="{NS}"}}) or vector(0)', "active")]),

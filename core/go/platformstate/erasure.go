@@ -86,9 +86,12 @@ func (s *Store) ScheduleCustomerDeletion(ctx context.Context, q DeletionRequest)
 			return err
 		}
 		for _, op := range ops {
-			if op.Kind == "suspend-user" || op.Kind == "erase-user" || op.Kind == "deprovision-user" || op.MigrationCancellationDeferred() {
+			if op.Kind == "suspend-user" || op.Kind == "erase-user" || op.Kind == "deprovision-user" || op.MigrationBlocksDeletion() {
 				return ErrDeletionConflict
 			}
+		}
+		if err := tx.CancelQueuedMigrations(ctx, q.UID, id, q.Now); err != nil {
+			return err
 		}
 		after := q.Now
 		if !q.EraseNow {
@@ -173,17 +176,8 @@ func (s *Store) SuspendPlatformAccess(ctx context.Context, uid, deletionID strin
 	if u == nil || u.Gateway != nil || u.AccountLifecycle == nil || u.AccountLifecycle.Status != "deletion_scheduled" || u.AccountLifecycle.DeletionID != deletionID || u.Fences.RestoreFence != nil {
 		return ErrDeletionConflict
 	}
-	ops, err := s.Journal.ListOperationsForUID(ctx, uid, "migrate-user", []string{"running", "pending"})
-	if err != nil {
+	if err := s.CancelQueuedMigrations(ctx, uid, deletionID, now); err != nil {
 		return err
-	}
-	for _, op := range ops {
-		if op.Status != "pending" || op.Kind != "migrate-user" || op.MigrationCancellationDeferred() {
-			return ErrDeletionConflict
-		}
-		if err := s.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "failed", "completedAt": now, "error": "cancelled for account deletion", "cancelledByDeletionId": deletionID}, &OperationFence{Revision: op.Revision}); err != nil {
-			return err
-		}
 	}
 	for _, q := range []string{
 		"UPDATE $schema.workspaces SET owner_active=false WHERE owner_uid=$1 AND owner_active",
@@ -204,4 +198,20 @@ func (s *Store) ArtifactWorkersDrained(ctx context.Context, uid string) (bool, e
  SELECT 1 FROM $schema.chat_artifact_jobs WHERE owner_uid=$1 AND status='processing' AND
  (lease_expires_at IS NULL OR lease_expires_at::timestamptz > current_timestamp))`, uid).Scan(&ok)
 	return ok, err
+}
+
+func (s *Store) CancelQueuedMigrations(ctx context.Context, uid, deletionID string, now int64) error {
+	ops, err := s.Journal.ListOperationsForUID(ctx, uid, "migrate-user", []string{"running", "pending"})
+	if err != nil {
+		return err
+	}
+	for _, op := range ops {
+		if op.Status != "pending" || op.Kind != "migrate-user" || op.MigrationCancellationDeferred() {
+			return ErrDeletionConflict
+		}
+		if err := s.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "failed", "completedAt": now, "error": "cancelled for account deletion", "cancelledByDeletionId": deletionID}, &OperationFence{Revision: op.Revision}); err != nil {
+			return err
+		}
+	}
+	return nil
 }

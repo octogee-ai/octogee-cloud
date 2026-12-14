@@ -66,9 +66,8 @@ func testSuspendFirstBoot(t *testing.T, db *platformstate.Store) {
 	check(db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "paused"}, nil))
 	check(d.observeVM(ctx, *root(), guest()))
 	move := get("first-move")
-	check(d.advanceOperation(ctx, move))
-	if get(move.ID).Revision != move.Revision || m.writes != 0 {
-		t.Fatal("paused guest was attempted")
+	if move.Status != "failed" || value(move.CancelledByDeletionID) != plan.DeletionID || m.writes != 0 {
+		t.Fatalf("queued move outlived the deletion claim: %s", move.Status)
 	}
 	susp := get(plan.SuspensionOperationID)
 	check(db.Gateways.CreateAssignment(ctx, assignment))
@@ -89,6 +88,7 @@ func testSuspendFirstBoot(t *testing.T, db *platformstate.Store) {
 		},
 	} {
 		prior := move
+		prior.Status, prior.CompletedAt, prior.CancelledByDeletionID = "pending", nil, nil
 		mutate(&prior)
 		selected := selectOperations([]platformstate.OperationRecord{susp, prior}, d.now().UnixMilli())
 		if len(selected) != 1 || selected[0].ID != move.ID {
