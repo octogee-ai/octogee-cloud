@@ -11,10 +11,12 @@ import (
 	"slices"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
 type SharedMove struct {
+	VM               compute.VmClient
 	ProveReplacement func(context.Context, MoveState, surge.SurgePod) error
 	Park             func(context.Context, MoveState, func(context.Context) error) error
 	Worker           TransferWorker
@@ -25,21 +27,23 @@ type SharedMove struct {
 type moveSession struct {
 	SharedMove
 	MoveState
-	phase string
+	phase   string
+	retired bool
 }
 
 const (
-	keysStep    = "keys-sync-state"
-	preStep     = "pre-sync-state"
-	drainStep   = "wait-for-active-work"
-	resumeStep  = "resume-busy-source"
-	stopStep    = "quiesce-source"
-	removeStep  = "remove-schedules"
-	flushStep   = "flush-source"
-	finalStep   = "final-sync-state"
-	restoreStep = "restore-schedules"
-	cleanupStep = "unmount-source"
-	revertStep  = "rollback:unmount-target"
+	keysStep        = "keys-sync-state"
+	preStep         = "pre-sync-state"
+	drainStep       = "wait-for-active-work"
+	resumeStep      = "resume-busy-source"
+	stopStep        = "quiesce-source"
+	removeStep      = "remove-schedules"
+	flushStep       = "flush-source"
+	finalStep       = "final-sync-state"
+	retirePriorStep = "retire-prior-native-scheduler"
+	restoreStep     = "restore-schedules"
+	cleanupStep     = "unmount-source"
+	revertStep      = "rollback:unmount-target"
 )
 
 func (m *moveSession) identity() string {
@@ -75,7 +79,7 @@ func (m *moveSession) read(ctx context.Context, tx *platformstate.Store) error {
 	if err != nil {
 		return err
 	}
-	if !reflect.DeepEqual(s.Request, m.Request) || s.Assignment.Revision != m.Assignment.Revision || s.Source.Revision != m.MoveState.Source.Revision || s.Target.Revision != m.MoveState.Target.Revision || !reflect.DeepEqual(s.Transfer, m.Transfer) {
+	if !reflect.DeepEqual(s.retirement, m.retirement) || !reflect.DeepEqual(s.Request, m.Request) || s.Assignment.Revision != m.Assignment.Revision || s.Source.Revision != m.MoveState.Source.Revision || s.Target.Revision != m.MoveState.Target.Revision || !reflect.DeepEqual(s.Transfer, m.Transfer) {
 		return errors.New("migration state changed")
 	}
 	if m.phase == drainStep || m.phase == stopStep || m.phase == resumeStep {
@@ -184,6 +188,9 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 			}
 			if in.BuilderLease != "" {
 				fields["output"].(map[string]any)["targetPodUid"] = m.SharedMove.Target.UID
+				if m.retirement != nil {
+					fields["output"].(map[string]any)["priorSchedulerDigest"] = m.retirement.digest()
+				}
 			}
 			fields["schedulerHandoff"] = m.handoff()
 			fields["schedulerHandoffReleased"] = false
@@ -279,6 +286,18 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 				return err
 			}
 		}
+		if next == restoreStep && m.retirement != nil {
+			if m.phase != retirePriorStep || !m.retired || op.CutoverCommittedAt == nil || m.User.Gateway.GatewayID != in.To {
+				return errRetirement
+			}
+			if err := tx.Users.SetFence(ctx, in.UID, "pendingNativeSchedulerRetirement", platformstate.Clear, m.retirement.Receipt); err != nil {
+				return err
+			}
+			output := maps.Clone(op.Output)
+			delete(output, "priorSchedulerDigest")
+			output["retiredSchedulerMigrationId"] = m.retirement.Receipt["migrationId"]
+			fields["output"] = output
+		}
 		if next == cleanupStep || next == "" && m.phase == revertStep && m.Transfer != nil {
 			at := in.To
 			if m.phase == revertStep {
@@ -327,6 +346,20 @@ func (m *moveSession) do(ctx context.Context) error {
 	dst := surge.MoveEndpoint{Pod: m.SharedMove.Target, GatewayID: in.To, MigrationID: in.MigrationID, Slug: in.Slug}
 	if err := m.check(ctx); err != nil {
 		return err
+	}
+	if m.retirement != nil {
+		// Verify physical custody before admission and again before cutover. The
+		// retirement RPC needs the committed target's running OpenClaw process.
+		if m.phase == "" || m.phase == finalStep {
+			if err := m.retirement.verify(ctx, m.VM, dst.Pod); err != nil {
+				return err
+			}
+			if err := m.check(ctx); err != nil {
+				return err
+			}
+		} else if m.Operation.CutoverCommittedAt != nil && m.phase != retirePriorStep {
+			return errRetirement
+		}
 	}
 	if m.phase == resumeStep {
 		if err := client.Resume(ctx, src, false); err != nil {
@@ -445,7 +478,19 @@ func (m *moveSession) do(ctx context.Context) error {
 			if err = client.Resume(ctx, dst, true); err != nil {
 				return err
 			}
+			if m.retirement != nil {
+				return m.advance(ctx, retirePriorStep, nil)
+			}
 		}
+		next = restoreStep
+	case retirePriorStep:
+		if m.retirement == nil || m.Operation.CutoverCommittedAt == nil || m.Transfer == nil || m.Transfer.RestoredTo != "" {
+			return errRetirement
+		}
+		if err = m.retirement.retire(ctx, m.VM, dst.Pod, m.check, client.CallSchedulerMigration); err != nil {
+			return err
+		}
+		m.retired = true
 		next = restoreStep
 	case restoreStep:
 		if m.Operation.CutoverCommittedAt == nil || m.Transfer == nil {

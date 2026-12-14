@@ -72,6 +72,11 @@ type BlobStore interface {
 	SignedURL(ctx context.Context, input BlobSignedURLInput, expiresAt time.Time) (*BlobSignedURL, error)
 }
 
+type BlobStreamStore interface {
+	SaveStream(ctx context.Context, key string, body io.Reader, size int64, contentType string, ifGenerationMatch string) error
+	OpenStream(ctx context.Context, key string) (io.ReadCloser, int64, error)
+}
+
 var (
 	ErrBlobNotFound           = errors.New("blob not found")
 	ErrBlobPreconditionFailed = errors.New("blob precondition failed")
@@ -551,6 +556,10 @@ func (g *GCSBlobStore) Metadata(ctx context.Context, key string) (*BlobMetadata,
 }
 
 func (g *GCSBlobStore) Save(ctx context.Context, key string, data []byte, contentType string, ifGenerationMatch string) error {
+	return g.SaveStream(ctx, key, bytes.NewReader(data), int64(len(data)), contentType, ifGenerationMatch)
+}
+
+func (g *GCSBlobStore) SaveStream(ctx context.Context, key string, body io.Reader, size int64, contentType string, ifGenerationMatch string) error {
 	tok, err := g.accessToken(ctx)
 	if err != nil {
 		return err
@@ -562,10 +571,11 @@ func (g *GCSBlobStore) Save(ctx context.Context, key string, data []byte, conten
 		q.Set("ifGenerationMatch", ifGenerationMatch)
 	}
 	endpoint := g.uploadAPIBaseURL + "/b/" + url.PathEscape(g.bucket) + "/o?" + q.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, body)
 	if err != nil {
 		return err
 	}
+	req.ContentLength = size
 	req.Header.Set("Authorization", "Bearer "+tok)
 	if contentType == "" {
 		contentType = "application/octet-stream"
@@ -583,6 +593,34 @@ func (g *GCSBlobStore) Save(ctx context.Context, key string, data []byte, conten
 		return fmt.Errorf("gcs save status %d", resp.StatusCode)
 	}
 	return nil
+}
+
+func (g *GCSBlobStore) OpenStream(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	tok, err := g.accessToken(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	endpoint := g.storageAPIBaseURL + "/b/" + url.PathEscape(g.bucket) + "/o/" + url.PathEscape(key) + "?alt=media"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	return openBlobResponse(g.httpClient.Do(req))
+}
+
+func openBlobResponse(resp *http.Response, err error) (io.ReadCloser, int64, error) {
+	if err != nil {
+		return nil, 0, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusNotFound {
+			return nil, 0, ErrBlobNotFound
+		}
+		return nil, 0, fmt.Errorf("blob open status %d", resp.StatusCode)
+	}
+	return resp.Body, resp.ContentLength, nil
 }
 
 func (g *GCSBlobStore) Download(ctx context.Context, key string) (*BlobObject, error) {
@@ -933,24 +971,36 @@ func (s *S3BlobStore) SignedURL(_ context.Context, input BlobSignedURLInput, exp
 }
 
 func (s *S3BlobStore) Save(ctx context.Context, key string, data []byte, contentType string, ifGenerationMatch string) error {
+	sum := md5.Sum(data)
+	payload := sha256.Sum256(data)
+	return s.put(ctx, key, bytes.NewReader(data), int64(len(data)), contentType, ifGenerationMatch, base64.StdEncoding.EncodeToString(sum[:]), hex.EncodeToString(payload[:]))
+}
+
+func (s *S3BlobStore) SaveStream(ctx context.Context, key string, body io.Reader, size int64, contentType string, ifGenerationMatch string) error {
+	return s.put(ctx, key, body, size, contentType, ifGenerationMatch, "", "UNSIGNED-PAYLOAD")
+}
+
+func (s *S3BlobStore) put(ctx context.Context, key string, body io.Reader, size int64, contentType, ifGenerationMatch, contentMD5, payloadHash string) error {
 	bucket := s.bucketFor(key)
 	endpoint := s.endpoint + "/" + bucket + "/" + gcsEncodePathSegment(strings.TrimLeft(key, "/"))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint, bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint, body)
 	if err != nil {
 		return err
 	}
+	req.ContentLength = size
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
 	req.Header.Set("Content-Type", contentType)
-	sum := md5.Sum(data)
-	req.Header.Set("Content-MD5", base64.StdEncoding.EncodeToString(sum[:]))
+	if contentMD5 != "" {
+		req.Header.Set("Content-MD5", contentMD5)
+	}
 	if ifGenerationMatch == "0" {
 		req.Header.Set("If-None-Match", "*")
 	} else if ifGenerationMatch != "" {
 		req.Header.Set("If-Match", ifGenerationMatch)
 	}
-	s.signRequestHeaders(req, data)
+	s.signRequestPayload(req, payloadHash)
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
 		return err
@@ -963,6 +1013,16 @@ func (s *S3BlobStore) Save(ctx context.Context, key string, data []byte, content
 		return fmt.Errorf("s3 save status %d", resp.StatusCode)
 	}
 	return nil
+}
+
+func (s *S3BlobStore) OpenStream(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	endpoint := s.endpoint + "/" + s.bucketFor(key) + "/" + gcsEncodePathSegment(strings.TrimLeft(key, "/"))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	s.signRequestHeaders(req, nil)
+	return openBlobResponse(s.httpClient.Do(req))
 }
 
 func (s *S3BlobStore) Download(ctx context.Context, key string) (*BlobObject, error) {
@@ -1133,9 +1193,12 @@ func (s *S3BlobStore) DeletePrefix(ctx context.Context, prefix string) error {
 }
 
 func (s *S3BlobStore) signRequestHeaders(req *http.Request, body []byte) {
-	now := s.now().UTC()
 	payloadHash := sha256.Sum256(body)
-	payloadHex := hex.EncodeToString(payloadHash[:])
+	s.signRequestPayload(req, hex.EncodeToString(payloadHash[:]))
+}
+
+func (s *S3BlobStore) signRequestPayload(req *http.Request, payloadHex string) {
+	now := s.now().UTC()
 	timestamp := now.Format("20060102T150405Z")
 	dateStamp := now.Format("20060102")
 	req.Header.Set("x-amz-date", timestamp)

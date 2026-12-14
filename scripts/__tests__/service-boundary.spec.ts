@@ -108,9 +108,9 @@ describe("dockerfileReferences", () => {
   it("allows the service, the libraries, tooling and stage copies", () => {
     expect(dockerfileReferences("llm-broker", [
       "COPY core/dist /core/dist",
-      "COPY llm-broker/src/ ./src/",
+      "COPY llm-broker/go/ ./",
       "COPY scripts/ops/sync-local-file-deps.mjs /scripts/ops/",
-      "COPY --from=builder /llm-broker/dist ./dist",
+      "COPY --from=builder /out/llm-broker /llm-broker",
     ].join("\n"))).toEqual([]);
   });
 

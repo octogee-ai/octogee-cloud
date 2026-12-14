@@ -66,6 +66,9 @@ func (m *MigrationHTTPState) unmountSource(ctx context.Context, slug, migration 
 			return false, staleSource
 		}
 		err = readReceipt(file, &source)
+		if errors.Is(err, os.ErrNotExist) {
+			return false, m.holdsNothingFor(slug)
+		}
 	}
 	if err != nil || !source.Valid() || source.Epoch == nil || source.GatewayID != m.GatewayID || source.MigrationID != migration || source.PodUID != m.LookupEnv("POD_UID") {
 		return false, staleSource
@@ -134,6 +137,23 @@ func (m *MigrationHTTPState) unmountSource(ctx context.Context, slug, migration 
 		return false, err
 	}
 	return true, sourcetransferstage.RetireSource(m.OpenClawDir, slug, source)
+}
+
+func (m *MigrationHTTPState) holdsNothingFor(slug string) error {
+	paths := []string{filepath.Join(m.Lifecycle.CustomersDir, slug)}
+	for _, name := range []string{"incoming.json", "pre.json", "cancelled.json", "publishing"} {
+		file, err := publicationFile(m.OpenClawDir, slug, name)
+		if err != nil {
+			return err
+		}
+		paths = append(paths, file)
+	}
+	for _, path := range paths {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			return staleSource
+		}
+	}
+	return nil
 }
 
 func (m *MigrationHTTPState) unmountBuilderSource(ctx context.Context, slug string, source sourcetransferstage.IdentityCustody, current func() error) error {

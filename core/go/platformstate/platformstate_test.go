@@ -88,6 +88,39 @@ func TestSettingsFromEnvTCPAndUnixSocket(t *testing.T) {
 	}
 }
 
+func TestSettingsFromEnvPoolMax(t *testing.T) {
+	env := map[string]string{
+		"PLATFORM_DB_HOST":    "/tmp",
+		"PLATFORM_DB_NAME":    "octogee",
+		"PLATFORM_DB_USER":    "app",
+		"PLATFORM_DB_SSLMODE": "disable",
+	}
+	for raw, want := range map[string]int32{"": 10, "1": 1, "1000": 1000} {
+		env["PLATFORM_DB_POOL_MAX"] = raw
+		settings, err := SettingsFromEnv(env)
+		if err != nil {
+			t.Fatalf("pool maximum %q: %v", raw, err)
+		}
+		cfg, err := settings.PoolConfig("go-test")
+		if err != nil {
+			t.Fatalf("pool maximum %q: %v", raw, err)
+		}
+		if cfg.MaxConns != want {
+			t.Errorf("pool maximum %q: got %d, want %d", raw, cfg.MaxConns, want)
+		}
+	}
+	for _, raw := range []string{"-1", "0", "1001", "2147483648", "4294967297", "9223372036854775808"} {
+		env["PLATFORM_DB_POOL_MAX"] = raw
+		if _, err := SettingsFromEnv(env); err == nil {
+			t.Errorf("accepted invalid PLATFORM_DB_POOL_MAX %q", raw)
+		}
+	}
+	settings := DatabaseSettings{Host: "/tmp", PoolMax: 1001}
+	if _, err := settings.PoolConfig("go-test"); err == nil {
+		t.Error("accepted an oversized pool from programmatic settings")
+	}
+}
+
 func TestTranslateWriteErrorAndContention(t *testing.T) {
 	pkErr := &pgconn.PgError{Code: "23505", ConstraintName: "users_pkey", TableName: "users"}
 	translated := TranslateWriteError(pkErr, RecordKey{Aggregate: "builder", Key: "u1"})

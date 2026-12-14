@@ -21,10 +21,11 @@ type ErasureTarget struct {
 	AgentID string `json:"agentId"`
 }
 type ErasureCustody struct {
-	UID, Slug, Owner string
-	AssertCurrent    func() error
-	AssertStopped    func([]ErasureTarget) ([]string, error)
-	Bind             func([]ErasureTarget) ([]ErasureTarget, error)
+	BuilderStateCatalogPath string
+	UID, Slug, Owner        string
+	AssertCurrent           func() error
+	AssertStopped           func([]ErasureTarget) ([]string, error)
+	Bind                    func([]ErasureTarget) ([]ErasureTarget, error)
 }
 
 var sharedOwner = regexp.MustCompile("^octogee_shared_[0-9a-f]{24}$")
@@ -142,7 +143,7 @@ func (e ErasureCustody) NoRemainingSchemas(ctx context.Context, tx pgx.Tx) error
 }
 
 func (c TrustedCatalog) EraseBoundSchemas(ctx context.Context, tx pgx.Tx, e ErasureCustody) error {
-	if !builderOwner.MatchString(e.Owner) || !namePattern.MatchString(e.Slug) || e.UID == "" || e.AssertCurrent == nil || e.Bind == nil || e.AssertStopped == nil || !commitSHA.MatchString(c.SourceSHA) || len(c.Expressions) == 0 {
+	if c.Family != "" || !builderOwner.MatchString(e.Owner) || !namePattern.MatchString(e.Slug) || e.UID == "" || e.AssertCurrent == nil || e.Bind == nil || e.AssertStopped == nil || !commitSHA.MatchString(c.SourceSHA) || len(c.Expressions) == 0 {
 		return errors.New("missing agent store erasure custody")
 	}
 	if _, err := tx.Exec(ctx, "SET LOCAL search_path=pg_catalog; SET LOCAL row_security=off; SET LOCAL lock_timeout='30s'; SET LOCAL statement_timeout='60s'"); err != nil {
@@ -213,7 +214,20 @@ func (c TrustedCatalog) EraseBoundSchemas(ctx context.Context, tx pgx.Tx, e Eras
 		if !t.owned(e.Slug) {
 			return errors.New("foreign agent store in erasure admission")
 		}
-		if err := c.dropBoundSchema(ctx, tx, t, e.Slug, slices.Contains(discovered, t), check); err != nil {
+		trusted := c
+		// Only a verified, directly builder-owned global store can use the
+		// state catalog. Never retry a failed agent lookup with wider trust.
+		if t.Family == "state" {
+			if t.Owner != e.Owner || t.Role != "global" || t.AgentID != "" {
+				return errors.New("invalid builder state erasure owner")
+			}
+			var err error
+			trusted, err = loadCatalog(e.BuilderStateCatalogPath, "state", c.SourceSHA)
+			if err != nil {
+				return err
+			}
+		}
+		if err := trusted.dropBoundSchema(ctx, tx, t, e.Slug, slices.Contains(discovered, t), check); err != nil {
 			return err
 		}
 	}

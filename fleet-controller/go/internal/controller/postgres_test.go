@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
@@ -289,6 +290,49 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	if calls != 10 || prepared != 1 {
 		t.Fatalf("calls=%d prepared=%d", calls, prepared)
 	}
+	t.Run("transfer leadership loss", func(t *testing.T) {
+		check := func(err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		handoverID, err := db.Journal.EnqueueOperation(ctx, map[string]any{"kind": "migrate-user", "status": "running", "createdAt": 100, "startedAt": 101, "createdBy": "fixture", "input": map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": to}, "steps": []any{}})
+		check(err)
+		handover := move
+		handover.OperationID, handover.MigrationID = handoverID, "mig-"+handoverID
+		leader, stepDown := context.WithCancel(ctx)
+		former := worker
+		former.Client = &surge.SurgeRuntimeClient{PrivateKey: worker.Client.PrivateKey, Transport: registryTransport(func(*http.Request) (*http.Response, error) {
+			stepDown()
+			return nil, leader.Err()
+		})}
+		if err := former.Run(leader, handover, source, target, "keys"); err == nil {
+			t.Fatal("transfer survived step-down")
+		}
+		next := worker
+		next.Pod = platformstate.MigrationTransferLeasePod{Name: "controller-2", UID: "controller-2-uid"}
+		next.Client = &surge.SurgeRuntimeClient{PrivateKey: worker.Client.PrivateKey, Transport: registryTransport(func(*http.Request) (*http.Response, error) {
+			r := httptest.NewRecorder()
+			check(json.NewEncoder(r).Encode(map[string]any{"migrationId": handover.MigrationID, "slug": slug, "imported": true, "port": 4321, "certificatePem": "fixture"}))
+			return r.Result(), nil
+		})}
+		next.Recover = func(_ context.Context, prior platformstate.MigrationTransferTask, _ surge.SurgePod) error {
+			if prior.Status == "running" {
+				return errors.New("previous controller still owns transfer")
+			}
+			return nil
+		}
+		check(next.Run(ctx, handover, source, target, "keys"))
+		task, err := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(handover.MigrationID, "keys"))
+		check(err)
+		if task.Attempt != 2 || task.Status != "succeeded" || task.LeaseOwner != nil {
+			t.Fatalf("transfer not reclaimed: %+v", task)
+		}
+		op, err := db.Journal.GetOperation(ctx, handoverID)
+		check(err)
+		check(db.Journal.PatchOperation(ctx, handoverID, map[string]any{"status": "succeeded", "completedAt": 105}, &platformstate.OperationFence{Revision: op.Revision}))
+	})
 	pending, err := db.ScheduleTransfers.ListUnrestored(ctx)
 	check(err)
 	if len(pending) != 1 || len(pending[0].Records) != 1 {
@@ -319,7 +363,8 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	}
 	check(db.Journal.PatchOperation(ctx, moveID, map[string]any{"status": "succeeded", "completedAt": 105}, &platformstate.OperationFence{Revision: moveOp.Revision}))
 	t.Run("lease transitions", func(t *testing.T) { verifyPostgresLeases(t, &d, uid) })
-	t.Run("shared-moves", func(t *testing.T) { testSharedMoves(t, db) })
+	t.Run("shared-moves", func(t *testing.T) { testSharedMoves(t, db, false) })
+	t.Run("legacy-builder", func(t *testing.T) { testSharedMoves(t, db, true) })
 	t.Run("deletion-during-move", func(t *testing.T) { testDeletionDuringMove(t, db) })
 	t.Run("deletion-with-queued-move", func(t *testing.T) { testDeletionWithQueuedMove(t, db) })
 	check(db.Config.PatchOrchestrator(ctx, map[string]any{"sharedGatewayAutoscaling": map[string]any{"enabled": true, "buildersPerGateway": 8}}, ""))

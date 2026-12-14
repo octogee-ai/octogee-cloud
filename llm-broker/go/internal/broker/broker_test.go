@@ -29,8 +29,9 @@ func (pipeAddr) Network() string { return "pipe" }
 func (pipeAddr) String() string  { return "pipe" }
 
 type pipeListener struct {
-	conns  chan net.Conn
-	closed chan struct{}
+	conns     chan net.Conn
+	closed    chan struct{}
+	closeOnce sync.Once
 }
 
 func newPipeListener() *pipeListener {
@@ -47,11 +48,7 @@ func (l *pipeListener) Accept() (net.Conn, error) {
 }
 
 func (l *pipeListener) Close() error {
-	select {
-	case <-l.closed:
-	default:
-		close(l.closed)
-	}
+	l.closeOnce.Do(func() { close(l.closed) })
 	return nil
 }
 
@@ -85,7 +82,6 @@ func newPipeServer(handler http.Handler) (*http.Client, func()) {
 	}
 	return cli, func() {
 		_ = srv.Close()
-		_ = ln.Close()
 	}
 }
 
@@ -372,6 +368,40 @@ func TestStreamingSSEFlushUsageAndDisconnectOverPipe(t *testing.T) {
 	}
 }
 
+func TestBufferedMeteringRequiresExactKeys(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		events     int
+	}{
+		{"missing", `{"usage":{}}`, 0},
+		{"unrelated field", `{"Usage":{"input_tokens":42}}`, 0},
+		{"unrelated null", `{"id":"good","ID":"other","usage":{"input_tokens":5},"Usage":null}`, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, ledger, _, cleanup := testBrokerEnv(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, tc.body)
+			}), nil)
+			defer cleanup()
+			req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-haiku-4-5"}`))
+			req.Header.Set("Authorization", "Bearer ogk_gw1_tok")
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK || rec.Body.String() != tc.body {
+				t.Fatalf("buffered passthrough changed, status %d", rec.Code)
+			}
+			page, err := ledger.ListUsageEvents(t.Context(), model.ListUsageEventsInput{Limit: 2})
+			if err != nil || len(page.Events) != tc.events {
+				t.Fatalf("got %d usage events, want %d, err=%v", len(page.Events), tc.events, err)
+			}
+			if tc.events == 1 && (page.Events[0].Event["upstreamId"] != "good" || page.Events[0].Event["totalTokens"] != float64(5)) {
+				t.Fatalf("wrong buffered attribution: %+v", page.Events)
+			}
+		})
+	}
+}
+
 func TestBufferedBodyCapTimeoutAndUpstreamErrorRedaction(t *testing.T) {
 	var logMu sync.Mutex
 	var logs []string
@@ -487,7 +517,7 @@ func TestHouseModelRoutingVertexMetaAndEmbeddings(t *testing.T) {
 		case r.URL.Path == "/v1/embeddings":
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, `{"object":"list","model":"text-embedding-3-small","data":[],"usage":{"prompt_tokens":16,"total_tokens":16}}`)
+			_, _ = io.WriteString(w, embeddingsUpstreamBody)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -651,7 +681,20 @@ func TestHouseModelRoutingVertexMetaAndEmbeddings(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 OpenAI embedding call, got %d (%s)", rec.Code, rec.Body.String())
 	}
+	if rec.Body.String() != embeddingsUpstreamBody {
+		t.Fatalf("embeddings response was not forwarded unchanged: %s", rec.Body.String())
+	}
+	evPage, _ := ledger.ListUsageEvents(context.Background(), model.ListUsageEventsInput{AfterSeq: 0, Limit: 100})
+	embeddingEvent := evPage.Events[len(evPage.Events)-1].Event
+	embeddingUsage, _ := embeddingEvent["usage"].(map[string]any)
+	if embeddingEvent["provider"] != "openai" || embeddingEvent["model"] != "text-embedding-3-small" ||
+		embeddingEvent["totalTokens"] != float64(24) || embeddingUsage["inputTokens"] != float64(24) || embeddingUsage["outputTokens"] != float64(0) ||
+		embeddingEvent["costUsd"] != 4.800000000000001e-07 || embeddingEvent["usageKind"] != "embedding" {
+		t.Fatalf("unexpected embeddings usage event: %+v", embeddingEvent)
+	}
 }
+
+const embeddingsUpstreamBody = `{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.0023064255,-0.009327292,0.015797347]},{"object":"embedding","index":1,"embedding":[-0.0069746673,0.0076122168,-0.010382852]}],"model":"text-embedding-3-small","usage":{"prompt_tokens":24,"total_tokens":24}}`
 
 func TestOwnerAccessBYOKDoubleCheckAndConcurrencyRails(t *testing.T) {
 	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
