@@ -210,8 +210,6 @@ jobs:
               fi
             done
             kubectl --kubeconfig="$kubeconfig" -n octogee-local logs deployment/glm-controller --tail=300 || true
-            kubectl --kubeconfig="$kubeconfig" -n octogee-local logs deployment/octogee-api --tail=500 \
-              | jq -Rr 'fromjson? | select(.message == "Agent anchor check failed") | .stage | select(type == "string" and test("^[a-z-]+$")) | "Anchor check failed at " + .' || true
           fi
           df -h /
 
@@ -320,7 +318,5 @@ jobs:
               fi
             done
             kubectl --kubeconfig="$kubeconfig" -n octogee-local logs deployment/glm-controller --tail=300 || true
-            kubectl --kubeconfig="$kubeconfig" -n octogee-local logs deployment/octogee-api --tail=500 \
-              | jq -Rr 'fromjson? | select(.message == "Agent anchor check failed") | .stage | select(type == "string" and test("^[a-z-]+$")) | "Anchor check failed at " + .' || true
           fi
           df -h /

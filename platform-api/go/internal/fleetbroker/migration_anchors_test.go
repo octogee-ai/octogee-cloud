@@ -296,3 +296,30 @@ func TestMigrationAnchorsSurge(t *testing.T) {
 	f.rows[0].AssignmentEpoch = nil
 	anchorCall(t, f, src, recoveryObject{"uid": "u1"}, 409)
 }
+
+func TestBuilderReturnPreSync(t *testing.T) {
+	f, src, dst := migrationFixture()
+	user, root := f.users["u1"], f.roots[src.GatewayID]
+	root.GatewayClass, root.OwnerUID, root.BuilderSlug, root.LiveRelease = "isolated", &user.UID, user.Slug, &root.DesiredRelease
+	root.Allocation = &platformstate.IsolatedGatewayAllocation{Kind: "disposable-builder", LeaseID: "lease", Generation: 2, ClaimedByUID: user.UID}
+	marker := user.Fences.Migration
+	a := &f.assignments[src.GatewayID][0]
+	a.State = "serving"
+	a.UpdatedByOperationID = nil
+	marker["state"], marker["phase"] = "preparing", "preparing"
+	read := recoveryObject{"migrationId": "mig-test", "uid": user.UID}
+	anchorCall(t, f, src, read, 200)
+	anchorCall(t, f, dst, read, 403)
+	marker["phase"] = "transferring"
+	anchorCall(t, f, src, read, 403)
+	delete(marker, "phase")
+	anchorCall(t, f, src, read, 200)
+	marker["operationId"] = "other"
+	anchorCall(t, f, src, read, 403)
+	marker["operationId"] = "test"
+	a.State = "quiescing"
+	a.UpdatedByOperationID = &f.operation.ID
+	anchorCall(t, f, src, read, 403)
+	marker["state"] = "moving"
+	anchorCall(t, f, src, read, 200)
+}
