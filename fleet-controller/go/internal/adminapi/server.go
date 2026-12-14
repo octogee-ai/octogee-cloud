@@ -181,7 +181,7 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("POST /shared-gateways/{id}/retire", handleSharedPoolRetire(&deps))
 	adminMux.HandleFunc("POST /shared-gateways/replacements/{sourceGatewayId}/finish", handleFinishSharedReplacement(&deps))
 	adminMux.HandleFunc("POST /shared-gateways/{id}/add-operations/{operationId}/complete", handleCompleteSharedAdd(&deps))
-	adminMux.HandleFunc("POST /shared-gateways/{id}/users/{uid}/recover", handleEnqueueUserAction(&deps, "recover-shared-user", http.StatusAccepted))
+	adminMux.HandleFunc("POST /shared-gateways/{id}/users/{uid}/recover", handleMissingShared(&deps))
 	adminMux.HandleFunc("POST /shared-gateways/{id}/roll-recovery", handleEnqueueGatewayAction(&deps, "supersede-rolling-shared-gateway"))
 
 	adminMux.HandleFunc("GET /isolated-gateways/retired", handleListRetiredIsolatedGateways(&deps))
@@ -202,7 +202,7 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("POST /users/{uid}/isolated-gateway/repark", handleIsolatedRepair(&deps, "repark"))
 	adminMux.HandleFunc("POST /users/{uid}/home/prepare", handlePrepareHome(&deps))
 
-	adminMux.HandleFunc("POST /users/{uid}/runtime-reset", handleEnqueueUserAction(&deps, "runtime-reset", http.StatusAccepted))
+	adminMux.HandleFunc("POST /users/{uid}/runtime-reset", handleRecoveredRuntimeReset(&deps))
 	adminMux.HandleFunc("POST /users/{uid}/placement-migrations", handlePlacementMove(&deps))
 	adminMux.HandleFunc("POST /placement-migrations/{operationId}/supersede", handleSupersedeDrain(&deps))
 	adminMux.HandleFunc("GET /users/{uid}/retained-release", handleRetainedRelease(&deps))

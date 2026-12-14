@@ -130,6 +130,10 @@ func (p placementRequest) checkSignup(ctx context.Context, tx *platformstate.Sto
 	return false, nil
 }
 func (p placementRequest) checkLoad(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, now int64) error {
+	return p.checkLoadExcluding(ctx, tx, root, now, "")
+}
+
+func (p placementRequest) checkLoadExcluding(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, now int64, exclude string) error {
 	rt, err := tx.FleetRegistry.Get(ctx, p.id)
 	if err != nil {
 		return err
@@ -168,6 +172,9 @@ func (p placementRequest) checkLoad(ctx context.Context, tx *platformstate.Store
 			}
 			users[key] = true
 		}
+	}
+	if exclude != "" {
+		delete(users, exclude)
 	}
 	if len(users) >= limit {
 		return p.refuse("gateway-at-capacity", "gateway "+p.id+" reached its assignment limit")
