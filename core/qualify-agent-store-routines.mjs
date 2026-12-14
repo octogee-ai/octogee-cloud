@@ -8,6 +8,7 @@ import { agentStoreRoutineFingerprint, agentStoreRoutinesQuery, agentStoreTrigge
 const require = createRequire(new URL("./package.json", import.meta.url));
 const pinFile = new URL("../gateway/openclaw-tarball/current.json", import.meta.url);
 const catalogFile = new URL("./src/agent-store-routines.json", import.meta.url);
+const stateFile = new URL("./src/builder-state-routines.json", import.meta.url);
 const USAGE = [
   "Usage:",
   "  OCTOGEE_TEST_POSTGRES_DSN=<disposable database> node core/qualify-agent-store-routines.mjs <clean OpenClaw checkout at the pinned sourceSha>",
@@ -28,6 +29,7 @@ export function checkEmittedSource(pin, sourceSha) {
 export function extractNativeDdl(checkout) {
   return JSON.parse(execFileSync(process.execPath, ["--import", "./scripts/tsx.mjs", "--input-type=module", "-e", `
   import { postgresSchemaMetadataSql, postgresSchemaSql } from "./src/infra/database-engine/postgres-schema.ts";
+  import { stateEngineSchema } from "./src/state/openclaw-state-db-engine.ts";
   import { agentEngineSchema } from "./src/state/openclaw-agent-db-engine.ts";
   import { memoryVectorSearchSchema, memoryTextSearchSchema, memoryStandingIntentSearchSchema } from "./packages/memory-host-sdk/src/host/memory-search-schema.ts";
   const searchExtensions = {
@@ -38,9 +40,28 @@ export function extractNativeDdl(checkout) {
   const schemas = [agentEngineSchema, ...(agentEngineSchema.postgresMigrations ?? []).flatMap(step =>
     [step.fromSchema, step.schema].map(definition => ({ id: "agent", version: step.version, sqlite: "",
       search: agentEngineSchema.search, ...definition })))];
+  // Include first-use tables as well as eager and version-additive tables.
+  // The native emitter orders fragment dependencies.
+  const tables = stateEngineSchema.postgresFragments.flatMap(({ tables }) =>
+    tables.map(table => ({kind: "table", table})));
   process.stdout.write(JSON.stringify({ metadata: postgresSchemaMetadataSql,
+    state: postgresSchemaSql(stateEngineSchema, ${JSON.stringify(SCHEMA_PLACEHOLDER)}, tables),
     agents: [...new Set(schemas.map(definition => postgresSchemaSql({ ...definition, searchExtensions }, ${JSON.stringify(SCHEMA_PLACEHOLDER)})))] }));
 `], { cwd: checkout, encoding: "utf8", maxBuffer: 4 * 1024 * 1024 }));
+}
+
+// A Builder has a global state store in addition to its agent stores.
+// Never admit an expression from one family using the other's catalog.
+export async function qualifyStoreCatalogs(ddl, options) {
+  if (typeof ddl.state !== "string" || !ddl.state.trim() || !ddl.agents?.length) {
+    throw new Error("Expected pinned state and agent DDL");
+  }
+  const agent = await qualifyNativeDdl(ddl, options);
+  const state = await qualifyNativeDdl({ metadata: ddl.metadata, agents: [ddl.state] }, options);
+  if (!Object.keys(agent.expressions).length || !Object.keys(state.expressions).length) {
+    throw new Error("Expected expressions in both pinned catalogs");
+  }
+  return { agent, state: { family: "state", ...state } };
 }
 
 function collect(target, entries) {
@@ -120,21 +141,21 @@ async function main(argv) {
   await client.connect();
   let next;
   try {
-    next = await qualifyNativeDdl(nativeDdl, { client, escapeIdentifier: pg.escapeIdentifier, schema });
+    next = await qualifyStoreCatalogs(nativeDdl, { client, escapeIdentifier: pg.escapeIdentifier, schema });
   } finally {
     await client.end();
   }
-  const catalog = { sourceSha: pin.sourceSha, ...next };
-  const existing = JSON.parse(readFileSync(catalogFile, "utf8"));
-  const unchanged = definitionsUnchanged(existing, next);
-  const counts = `${Object.keys(next.routines).length} routines, ${Object.keys(next.triggers).length} triggers, ${Object.keys(next.expressions).length} expressions`;
-  if (typeof flags.ddl !== "string" || flags.write === true) {
-    writeFileSync(catalogFile, `${JSON.stringify(catalog, null, 2)}\n`);
-    console.log(`Qualified ${counts} from ${pin.sourceSha} into ${fileURLToPath(catalogFile)}; definitionsUnchanged=${unchanged}`);
-  } else {
-    console.log(`Qualified ${counts} from ${pin.sourceSha}; definitionsUnchanged=${unchanged}`);
+  for (const [file, definitions] of [[catalogFile, next.agent], [stateFile, next.state]]) {
+    const catalog = { sourceSha: pin.sourceSha, ...definitions };
+    const existing = JSON.parse(readFileSync(file, "utf8"));
+    const unchanged = definitionsUnchanged(existing, definitions);
+    const counts = `${Object.keys(definitions.routines).length} routines, ${Object.keys(definitions.triggers).length} triggers, ${Object.keys(definitions.expressions).length} expressions`;
+    if (typeof flags.ddl !== "string" || flags.write === true) {
+      writeFileSync(file, `${JSON.stringify(catalog, null, 2)}\n`);
+    }
+    console.log(`Qualified ${fileURLToPath(file)} (${counts}) from ${pin.sourceSha}, definitionsUnchanged=${unchanged}`);
+    if (!unchanged) console.log("Commit the regenerated catalog and rebuild core/dist.");
   }
-  if (!unchanged) console.log(`Routine definitions changed; commit the regenerated catalog and rebuild core/dist.`);
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {

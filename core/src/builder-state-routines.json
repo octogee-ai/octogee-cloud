@@ -1,0 +1,2549 @@
+{
+  "sourceSha": "68b54a63821a23ca712253be479452b0a2ca0b60",
+  "family": "state",
+  "routines": {},
+  "triggers": {},
+  "expressions": {
+    "constraint:acp_replay_events:acp_replay_events_pkey": [
+      "3ce16c949e0e7542beb8265fcb1937e16ec05f79973fd3ed05d7d6156ebbe236"
+    ],
+    "constraint:acp_replay_events:acp_replay_events_session_id_fkey": [
+      "f95ebfc72e12e2fe720c073054e893ec644414a39db733583e3579f057bd1aee"
+    ],
+    "constraint:acp_replay_sessions:acp_replay_sessions_pkey": [
+      "65677af6164259a145805edcbf5b814648b1fe328161238d295e652ba8c1fe2b"
+    ],
+    "constraint:acp_sessions:acp_sessions_pkey": [
+      "c2c2b48974626801230bcf558f27e8735eea533235b7c440f8455bfa0699c57f"
+    ],
+    "constraint:agent_database_leases:agent_database_leases_pkey": [
+      "86032770a8e8b0251b44b4e8e9513bdd0a4d6a0354da57821f92afefb1140312"
+    ],
+    "constraint:agent_databases:agent_databases_pkey": [
+      "1aedaa1bebc78beb8eb43135268dd0b57002b3f8c0a02d3530858aa63bb3bed3"
+    ],
+    "constraint:agent_deletion_journal:agent_deletion_journal_pkey": [
+      "8de6b109ff946f2a6278dd9b42d992f145aca92c2e404971d5d2c5eb53397491"
+    ],
+    "constraint:agent_provenance:agent_provenance_created_via_check": [
+      "5e4a5d7b7068cd7a292e1bff7c3f7c8c3f1e142ad555af50e7d2528880e15b8a"
+    ],
+    "constraint:agent_provenance:agent_provenance_pkey": [
+      "6c2fac21bdc2bd994826dcb48b244eb2ee87a5b9f27cb4772df2dc7738a6874d"
+    ],
+    "constraint:apns_registration_tombstones:apns_registration_tombstones_pkey": [
+      "ed5e75b7f7015fecf9e870393276048cd854e9d4ec50c848292a577ebc073740"
+    ],
+    "constraint:apns_registrations:apns_registrations_pkey": [
+      "6ab335a21b92fbc377b4e26c262ac45957671533114c10216862219734ac45f2"
+    ],
+    "constraint:audit_events:audit_events_event_id_key": [
+      "c656cd184b0df03ab847a4b24da37bed3ceca97efc6897911cc486825ab6a403"
+    ],
+    "constraint:audit_events:audit_events_pkey": [
+      "7154c669c985f74272454d0fdc5879fddf1ae67042e8f571ba0d5d09b840702f"
+    ],
+    "constraint:audit_events:audit_events_source_id_key": [
+      "1b9f06e15655aabb3c4246febf5f923fdd84b84d4585a6905b21b921618ec861"
+    ],
+    "constraint:audit_identity_keys:audit_identity_keys_id_check": [
+      "0972d096c643ec983610912b247b39a1d3f48087f0d96ad31e16fc0d56388888"
+    ],
+    "constraint:audit_identity_keys:audit_identity_keys_pkey": [
+      "c1bc1ae3c6cac8edd5176365300c32a230c671f2ed25b74f7e27b8ea5bf19014"
+    ],
+    "constraint:backup_runs:backup_runs_pkey": [
+      "eb6e41d5f56734bc8e1bcddf8c1c01e74cedc11590235776c4e7773dfba47afb"
+    ],
+    "constraint:capture_blobs:capture_blobs_pkey": [
+      "311e7654eebe4ca893759b4a4ca72575f018f5b7a1f7b964d86588ae2bc20200"
+    ],
+    "constraint:capture_events:capture_events_data_blob_id_fkey": [
+      "7215e1fb47b6737859674d99c1d3ceb572b01747c58d54a501fe951384635924"
+    ],
+    "constraint:capture_events:capture_events_pkey": [
+      "c91aa7f2a2fe8bd94d05ce39760e33063b6d6ca12f31a49de55218cc2ea1c0c3"
+    ],
+    "constraint:capture_events:capture_events_session_id_fkey": [
+      "0ad24eefa052d4804831c87829f607f0bbd2c55acfcac00d180002586a352efc"
+    ],
+    "constraint:capture_sessions:capture_sessions_pkey": [
+      "213ef07ced12b477d481b658124885ec343f4e37dcaf50289116ee8e8e260931"
+    ],
+    "constraint:channel_ingress_events:channel_ingress_events_pkey": [
+      "217c64178b86b7a0dc0ff611482656d0ccd30fd372f2bb78ed85950f95c2885d"
+    ],
+    "constraint:channel_pairing_allow_entries:channel_pairing_allow_entries_pkey": [
+      "972ef73f81d98e363de358a6b9d241cc20042332e3466fd3d0bc16821c72f2c6"
+    ],
+    "constraint:channel_pairing_requests:channel_pairing_requests_pkey": [
+      "151ff10954d196242440a4532ab12b00bb135f27daa9f268af277c61124cf607"
+    ],
+    "constraint:clawhub_promotion_claims:clawhub_promotion_claims_pkey": [
+      "c7e063a022b54755f38d185e9aff6cce480f3be6c084fc0a992b03bbe1f2c97d"
+    ],
+    "constraint:config_health_entries:config_health_entries_pkey": [
+      "839a13e2c6f85808580a699dd839ad747d20b99e3fd5f2685f2a4ce43f3ecf8f"
+    ],
+    "constraint:config_machine_state:config_machine_state_pkey": [
+      "4f2784364d62ba947618aee0b33fd0a437973bff784554ca15bcdd8401b31cb9"
+    ],
+    "constraint:config_revision_keys:config_revision_keys_hmac_key_check": [
+      "fdb9a53e058b283d4db15e47aacc7ab1e0365b283ae837a3e683c71e9f8d54d0"
+    ],
+    "constraint:config_revision_keys:config_revision_keys_id_check": [
+      "8cffee7d2d19522389f5d36ed8313ed68f836e5bb4db4efb70fe4883a238760e"
+    ],
+    "constraint:config_revision_keys:config_revision_keys_pkey": [
+      "d91adf7b17e0d2baa171d420ae44d87405e5e70a1758302d733eed075aefdbfb"
+    ],
+    "constraint:cron_job_runtime_authorities:cron_job_runtime_authorities_check": [
+      "c78deb803d6e4aebda698871306c77ba61ded2a3ca34b402cf0b4fa21ada2d5b"
+    ],
+    "constraint:cron_job_runtime_authorities:cron_job_runtime_authorities_pkey": [
+      "819dcff634830d894358606a2822e21f2ac6ec52b1f884c4d4a817776957229b"
+    ],
+    "constraint:cron_job_runtime_authorities:cron_job_runtime_authorities_recovery_required_check": [
+      "2ece39a05d0221458d97b7f7ac31255fc970da88fd10d71f47ace14dc0831d67"
+    ],
+    "constraint:cron_job_runtime_authorities:cron_job_runtime_authorities_store_key_job_id_fkey": [
+      "c82758b2748e63ea80f6eb5b08b969d8a4a72396970fb04731596d939ba2b42f"
+    ],
+    "constraint:cron_job_scratch:cron_job_scratch_content_check": [
+      "bfd3361f68a6747eba0b4d5e625ecedf52279844e560752c2aac60c2f090ace2"
+    ],
+    "constraint:cron_job_scratch:cron_job_scratch_pkey": [
+      "aa98a7ba651335874939e38f3ad09bc6c9119f06cc9697c342885ff8f63f3ad1"
+    ],
+    "constraint:cron_job_scratch:cron_job_scratch_revision_check": [
+      "4620179c98f3111972184df2e19d26d0edc04e6e87bf71a8f6808acce2a8ec59"
+    ],
+    "constraint:cron_jobs:cron_jobs_pkey": [
+      "d137073fce78e6ac3309043456f1b6b6e074e585252f74183e8eac794fd69b0b"
+    ],
+    "constraint:cron_run_receipts:cron_run_receipts_check": [
+      "e8d00f486140448244c748db9f29e6292a85a059a285da6a043263371b85e1ca"
+    ],
+    "constraint:cron_run_receipts:cron_run_receipts_delivery_attempt_state_check": [
+      "58cf27253287575e95c3a028ec573cf989b491f34d2ce6efd1e5ab0791d5947e"
+    ],
+    "constraint:cron_run_receipts:cron_run_receipts_pkey": [
+      "ed4bd3d06bb9d8064b2c950913fe38d54b4828e78700bbac05d374330199424f"
+    ],
+    "constraint:cron_run_receipts:cron_run_receipts_status_check": [
+      "fdd1e420e11e7f0358d9da01718663a88fc390f82153ee8c8efffbe7ba107917"
+    ],
+    "constraint:cron_run_trigger_state_retirements:cron_run_trigger_state_retirements_pkey": [
+      "817ac612f44c8e07a057d9c694bc2170fed6a3640cf771fb30501040b435b7dd"
+    ],
+    "constraint:cron_run_trigger_state_retirements:cron_run_trigger_state_retirements_receipt_id_fkey": [
+      "41056dde8476e5bdf114121bc8cfcb731b149b153f163f71ec7d78601546081f"
+    ],
+    "constraint:current_conversation_bindings:current_conversation_bindings_pkey": [
+      "8c3520cc096e7e9c80be8df36919407fa817a5a61153951c377b76f8fcccf1f3"
+    ],
+    "constraint:delivery_queue_entries:delivery_queue_entries_pkey": [
+      "66fa2bf51bb954b05893b91461522c0c2e7333af1e1a7d580bf9734720fd5ccf"
+    ],
+    "constraint:device_bootstrap_tokens:device_bootstrap_tokens_pkey": [
+      "d401bfa90baaa932b2001d74b3d10e1dea4f5099f707f9dff8ab44886242978f"
+    ],
+    "constraint:device_pair_setup_completions:device_pair_setup_completions_delivery_state_check": [
+      "6b4a905a3c1700a109ef45771f8f5f38a3dbcc1abdc0f80288316aee5a7c485b"
+    ],
+    "constraint:device_pair_setup_completions:device_pair_setup_completions_pkey": [
+      "8fecfa43281111178279e2ff5df20e747cb49194b0b116f84900bc49049682d8"
+    ],
+    "constraint:device_pairing_browser_requests:device_pairing_browser_requests_code_key": [
+      "291ed794c9d1297194877a9b61fb4d474a0f11e45ebea452bb0895f160807b20"
+    ],
+    "constraint:device_pairing_browser_requests:device_pairing_browser_requests_device_id_key": [
+      "679cc510b3004a28542e5a0b7f2af7b6cc28ed021700b74aebe00f0e216e0cc3"
+    ],
+    "constraint:device_pairing_browser_requests:device_pairing_browser_requests_pkey": [
+      "ffe1649b172444af2ae57156a76d5687c06513057faf24c9cf4c751b0d52fbd3"
+    ],
+    "constraint:device_pairing_browser_requests:device_pairing_browser_requests_status_check": [
+      "5161b99bb2eda8e380ef0581d2da78b39ff2ae500a2d095f7817d99d1026f730"
+    ],
+    "constraint:device_pairing_paired:device_pairing_paired_pkey": [
+      "b5b881cb1844a7e8038e4386562fb829e82c695de738d89ad75d9c715b1e458b"
+    ],
+    "constraint:device_pairing_pending:device_pairing_pending_pkey": [
+      "ae1d0b248e95eb26083a2344a1fe0eaf70f6b57c2562238c7265c6ff0408a9a7"
+    ],
+    "constraint:diagnostic_events:diagnostic_events_pkey": [
+      "026d773860a48cc72d65ba39bd55c06cb26128619bc9e2be316a3c1752624898"
+    ],
+    "constraint:durable_background_processes:durable_background_processes_pkey": [
+      "d73d25d3c13147260396decbc38316b283fe6238784d5e9d0003b9335c98d298"
+    ],
+    "constraint:exec_approvals_config:exec_approvals_config_pkey": [
+      "4fde8ef3765747253417dd0d7184f56c0141d7d665f322657381d9ff89fe4d4d"
+    ],
+    "constraint:execution_decision_facts:execution_decision_facts_action_family_check": [
+      "70c27963b0c0a91a877f7e2ce32c43153483419a04ca6988b621d15d175454cc"
+    ],
+    "constraint:execution_decision_facts:execution_decision_facts_action_id_check": [
+      "73cb6e880e6f831fae3cb617ad1f0ccef467b7197394e293837412b550adef99"
+    ],
+    "constraint:execution_decision_facts:execution_decision_facts_context_id_check": [
+      "708d811dff488e30d867510675df2db69f7786dedf6849774fb38988c095b916"
+    ],
+    "constraint:execution_decision_facts:execution_decision_facts_coverage_state_check": [
+      "bbec4e8c99ece88800ab5e90c3ffe41c66162790c0f47f3685ff336888c4eba4"
+    ],
+    "constraint:execution_decision_facts:execution_decision_facts_decision_outcome_check": [
+      "5a8c4d4389a59c0a624c098d70de7ca94348e4a1a8cdb89262b61dcbd4a4ee35"
+    ],
+    "constraint:execution_decision_facts:execution_decision_facts_execution_id_check": [
+      "dd37b6977c709bfc2cd558a1df10cfe2304f831131b397fcd1cc11de1d3859ac"
+    ],
+    "constraint:execution_decision_facts:execution_decision_facts_occurred_at_check": [
+      "2ea3a4e74d7ebab0f2f0d29659300153094c56ef8e77c31552700d73884135a5"
+    ],
+    "constraint:execution_decision_facts:execution_decision_facts_occurred_at_receipt_id_key": [
+      "1e4dc9cd96ae52b3da4c44a8e1d04f623f51f364d26ea2c258377f80f7f6de9d"
+    ],
+    "constraint:execution_decision_facts:execution_decision_facts_owner_check": [
+      "b612a04cab415d62e3403e547114c419a3c1056b4c4b4707688e9eeeaa133a8b"
+    ],
+    "constraint:execution_decision_facts:execution_decision_facts_pkey": [
+      "096816e09d61b709602bfd4e93eaaaea17faad6b6f8aefe5d28af135da5967fb"
+    ],
+    "constraint:execution_decision_facts:execution_decision_facts_reason_code_check": [
+      "e912b186c33871b97a7c4e1aecbbd0b92d6e44f3315f7ad4ef8f0463443281e7"
+    ],
+    "constraint:execution_decision_facts:execution_decision_facts_receipt_bytes_check": [
+      "c28754e01024bd0cc7245f68e6a624a2fe8e7ff453b2edced5355f2078f544dd"
+    ],
+    "constraint:execution_decision_facts:execution_decision_facts_receipt_id_check": [
+      "c40c24a8e4b184b9a7993a50d8041c551710dc98d8e8b04916104dec4730e3bf"
+    ],
+    "constraint:execution_decision_facts:execution_decision_facts_receipt_json_check": [
+      "1cb3f5c7556ad86595b19e1e40f42a6350b85872a74d8d86c2ff7408372e309c"
+    ],
+    "constraint:execution_decision_facts:execution_decision_facts_run_id_check": [
+      "8e95553b81c30e46aa3ea94b88af4b1e8bf9d2aa419f6f3189cd1e461b91ea7b"
+    ],
+    "constraint:execution_decision_facts:execution_decision_facts_source_ref_check": [
+      "08d48a96c5e3bd0ac817d871d5af8078911630e85102dfbfff43b342ecab0ba3"
+    ],
+    "constraint:execution_identity_contexts:execution_identity_contexts_context_bytes_check": [
+      "462d106c5d42325765f94af4471b970af3d9cfd310c27b8133d79acbc7105841"
+    ],
+    "constraint:execution_identity_contexts:execution_identity_contexts_context_id_check": [
+      "a68c4f9603e60da4b50b97d957b7d80f833416a5876e940cb4d63d7b414e2820"
+    ],
+    "constraint:execution_identity_contexts:execution_identity_contexts_context_json_check": [
+      "15ac6411443d56c3af1a06e1b6ff479e0300bdf9c3c951c2ed94fca7c9b4ac98"
+    ],
+    "constraint:execution_identity_contexts:execution_identity_contexts_coverage_state_check": [
+      "fa8b55b6181b603594d02e9a6c09d7ac63e7d59819e9124601ef1333b8cbac51"
+    ],
+    "constraint:execution_identity_contexts:execution_identity_contexts_created_at_check": [
+      "e796b56bdf67c30e0eb852473ca656a116aa0d40ceba049561d0b87ef77a10b5"
+    ],
+    "constraint:execution_identity_contexts:execution_identity_contexts_created_at_context_id_key": [
+      "954f6dfa697bbe6b0be007cfeeb5af423bcb4aa973e65b63e150fbe6c0514865"
+    ],
+    "constraint:execution_identity_contexts:execution_identity_contexts_execution_id_check": [
+      "dd12245547e6e7d6a270ccee8698ec7079b431612871f1fae731f9a8325bfd07"
+    ],
+    "constraint:execution_identity_contexts:execution_identity_contexts_execution_id_key": [
+      "9e799be089cf5c9aea73065fce7c87c0ec5521cd56a401a26620efb73846df2d"
+    ],
+    "constraint:execution_identity_contexts:execution_identity_contexts_pkey": [
+      "fd1279c217a6f78627a14982d1943b23ffa80d80fac4c4abe2389bca8af3de83"
+    ],
+    "constraint:execution_identity_contexts:execution_identity_contexts_run_id_check": [
+      "a277ed08ab94fa9d7002d4699e9c81d65d6b703ca23929c586ae4f7c772157c1"
+    ],
+    "constraint:execution_owner_lifecycle_bindings:execution_owner_lifecycle_bindings_pkey": [
+      "46b33b06443ccb06ef10c4df677e3a368bbc6d353642f8c1bb287dc78a390ff1"
+    ],
+    "constraint:flow_runs:flow_runs_pkey": [
+      "79773a4b1ccbb29dc1fbc244f4ff74d0e5f95dac8da80b027b4a106b975505ed"
+    ],
+    "constraint:gateway_boot_lifecycle:gateway_boot_lifecycle_pkey": [
+      "0e49c3ed64ab5ee6869a8d045b6c64e0ba01cf7a00142c24db427c8dcb672d11"
+    ],
+    "constraint:gateway_restart_handoff:gateway_restart_handoff_pkey": [
+      "f4cda03a1a6b7f3683d8dd1ef127d5df18d8ae15b5dc931ec246ea609f09a982"
+    ],
+    "constraint:gateway_restart_intent:gateway_restart_intent_pkey": [
+      "730c1b10a8677df4ed94e8b9b2e51b6f54c5fa541cd1780ef82af1b5a059ec70"
+    ],
+    "constraint:gateway_restart_sentinel:gateway_restart_sentinel_pkey": [
+      "15dd3c0841c57e61a0a1f0a90fcba43500d7473ccb1ef5e9415768b4576c24a3"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_r_owner_profile_id_session_id_i_key": [
+      "44bc5d9ecfabb0c435f0fe45b1a5af846f1890e2b79b84fc4651331ae4357469"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_reques_repository_fingerprint_check": [
+      "bb741a3c09c56737cf6fb485853024c635a549a5c2d5543e4e95aa08581b8446"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_request_connection_generation_check": [
+      "5879e7959fca5f6866a21e991d0811176065a731915049bbab7baf1ef2ab654a"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_agent_id_check": [
+      "8de95bd409817755004b1ac70fadbab4b18b88ae313b8278171a4b8b29d36ba7"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_base_branch_check": [
+      "487d50b73c19f1c42ee6eca1aa9ac9bc07da9329cb55afc0ed02fb203a31f40a"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_body_check": [
+      "5f938bb75eded42cf701fde5c8c3c2db5cdd026dfd1188a7f78f2dd36c1a566d"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_branch_check": [
+      "0cd2157f7b5fdf34ea821ca16422d60a5cb05bf412a71eee3b5ecd9dcc03f3e9"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_check": [
+      "9ddd48d24791bcb5315caf7ae45d847d16f07f6e42c18ab0769ad31abfe2bb17"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_check1": [
+      "46f3b0ea958a71155cb3ae3c9a55ddc9fff16ff0402db9d760af718bb96e8c31"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_check2": [
+      "231de6b77ccfa8a348a9c54e50e4da9861c4a79aef88e43968b2b44c04b8c399"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_check3": [
+      "29c25e77d777a40924a41fa30f7fb3120c42357b9bee9f9dcd375d760b4308a3"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_created_at_ms_check": [
+      "d4425908c3cdb4d54258c5d133500061285033463b2aa1f94c26d4a39cf9b70b"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_effect_state_check": [
+      "03b346339b243f702ee18db9f621219439675a5c5d8b23bf0c53e2779369525e"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_error_code_check": [
+      "1d45a7936742e2d6930056574396931f43f11d692a45c6ba6af869e52d5b5d6a"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_execution_id_check": [
+      "7a45fcd8129bf7acd85af6786ab441c24025cbc7ee8d3666edf7e1d2a533bebb"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_gateway_instance_id_check": [
+      "e8ed0a7b9603021615c7581bf48f34c0b3a3d1d0e8fbfc28f2048134eeaadc66"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_head_commit_check": [
+      "13de4076da0b05a1aa0ec937be17c8af61d2673e36b4770e5be67bbc84237b26"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_idempotency_key_check": [
+      "d058ea80972a4426eed11374ee2483ed2a248050be19e76dbedca25e2b4663e9"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_identity_account_id_check": [
+      "0a218a8236db308d25ccfae436d4cf9fc9a6b07502b8dd3a051eee955d7f6467"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_identity_login_check": [
+      "dcd7e0b05daee72607adaac4adece9a61c64b26ade097abbf3c6607440fc13e7"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_identity_profile_id_check": [
+      "4ae81918ba5e5dd2040e54c54162fa53a503268742c6f8e29e0fc7f49b41cab9"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_identity_source_check": [
+      "29fc770a4e682ffc55adcebe6700beb49aa0697253c3a92e5e9854cecc482ebe"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_last_effect_check": [
+      "52d4898122ff8032b03f5440e805f5635203621cff7b6e51f12836d727aa87fa"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_next_action_check": [
+      "bf44fa8aae9568dfd20528031429d1cbd650920c43058a53702c1dea566b38d3"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_owner_profile_id_check": [
+      "9201a5bb1147016ae70dcb66e6ecf008477b83679f1804300a1d935757d8a618"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_pkey": [
+      "1536874da8e501067cfe3106d3ffd4911e2977901061e947f5c3f4e54a051073"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_pull_request_url_check": [
+      "7f46af91818cd31ef7b97807824c4e5aab269ec3df8dc851801f756480510896"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_push_repository_check": [
+      "5a43c3a4994be66cfdcae19f4eb0d88e7cc3191ae20a459890e906736b5f084e"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_repository_check": [
+      "ae4833fb49f61d52a3acedbdb82e35d49076a688a79b2c1668a6b570d187f404"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_request_digest_check": [
+      "06585d5f14163eae6307b10a101acdd3015a89134ef615a99f5f32f28dac296a"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_request_id_check": [
+      "2480348df25beb0263a32b6dec347162ce6272752fd2f24103de7b545e404d3d"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_session_id_check": [
+      "8dbf8c0c092bdb8b0ca48ba7a93263ec557fb2b81b9dabdfd809e6526134b147"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_session_key_check": [
+      "3c16fafcaec6223571b3ca0c0af73f5a4fa4566686ddc27f9bfd959a6630d4e8"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_source_head_commit_check": [
+      "daef22fa365834de9817d41bd90f51ec116e5debfb871d0a1c6e31bb12d5d236"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_source_index_tree_check": [
+      "49dc1e35d132c9c2d879424a1ee2e71c3f415110f1ff593cfcb1bb4cf9e77986"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_status_check": [
+      "80d36c67e3a28487b8fbec450c0a472ba2df07b988ba6ac16ec52a1a2accc253"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_title_check": [
+      "090e6cc5f53063fc093327909ec5de8ff9a38b21fb279bceb684bcc2bfc27fb9"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_workspace_tree_check": [
+      "81ed93b4d2fc0dabca51fad591451c9fc1b2e0442bf5dce452de8e8ef2fbda18"
+    ],
+    "constraint:github_personal_publication_requests:github_personal_publication_requests_worktree_id_check": [
+      "13e9fba1a4e59b0bf93ad3ad35d7b063561587419d57d12388e258f952bd8771"
+    ],
+    "constraint:github_publication_requests:github_publication_requests_check": [
+      "b1f92f50df5dfb2db61d0daac0651813c62d47c86892380928e1348fd7065f88"
+    ],
+    "constraint:github_publication_requests:github_publication_requests_check1": [
+      "d14ba017e041627682de5499c001e3b1094850c1715ebf1b6c73b497c38348f7"
+    ],
+    "constraint:github_publication_requests:github_publication_requests_check2": [
+      "8f35fc8bc9cbad23650d48066d5916e778f8fa2a998d285f53729ea8d3324346"
+    ],
+    "constraint:github_publication_requests:github_publication_requests_check3": [
+      "1913a32a2abfe90d56c5823e762642c1c6238788d5d79aa1181eec2b907ed470"
+    ],
+    "constraint:github_publication_requests:github_publication_requests_identity_account_id_check": [
+      "4a72fc5d827eded5e5f2a0181c188a93e3499c8d6e96292cf78724f914464a30"
+    ],
+    "constraint:github_publication_requests:github_publication_requests_identity_source_check": [
+      "bc8f36c14103f41315f77bc97384361ad42687260c267151fdcd7fc2b5abdc70"
+    ],
+    "constraint:github_publication_requests:github_publication_requests_owner_epoch_check": [
+      "2c434995fe6ec81047042d9162773dfdc2462496f3ac0490f978c7c4364f5709"
+    ],
+    "constraint:github_publication_requests:github_publication_requests_pkey": [
+      "7ccd37e5e331543241acca35afb61673a701eb6c960345db9b19c5d1f1b2ec31"
+    ],
+    "constraint:github_publication_requests:github_publication_requests_placement_generation_check": [
+      "92ea842eb84d331627727fc77590277dbcfd75b85df95433b66dfeb52cd36271"
+    ],
+    "constraint:github_publication_requests:github_publication_requests_session_id_idempotency_key_key": [
+      "75aa6748ebb1a516cc8faeb8f5d716ca2d3ab5c14bc8ad8c19701e6c806b39c5"
+    ],
+    "constraint:github_publication_requests:github_publication_requests_status_check": [
+      "fb55cfc5861139de8d9abb1723ce6ef78bdb37ece7fe0f809a01ca8c6fdc0ba0"
+    ],
+    "constraint:github_publication_session_lifecycles:github_publication_session_lifecycles_pkey": [
+      "26ea683099159f50b5f1cb9bfcab9e35e2f5c2a0bd2de4866ed8b1f5ac20d802"
+    ],
+    "constraint:github_publication_session_lifecycles:github_publication_session_lifecycles_publication_kind_check": [
+      "81c6484514097b7a50970856a914d765bbad75cdcb1c4e02919546c37e469a1e"
+    ],
+    "constraint:github_repository_publication_requests:github_repository_publication_requests_check": [
+      "c765137eb2ab30d32ab4c441145505b788c9b394879eeee6cdf170f6e7c2b430"
+    ],
+    "constraint:github_repository_publication_requests:github_repository_publication_requests_check1": [
+      "814762685eea3e0bb8babf2dd819f787ae09022c9f1b226f10e53f349139e0da"
+    ],
+    "constraint:github_repository_publication_requests:github_repository_publication_requests_check2": [
+      "e8bf0aa87d698fe8c16bb3d46446bc45262f43e15dfcab67c878d131832147f5"
+    ],
+    "constraint:github_repository_publication_requests:github_repository_publication_requests_effect_state_check": [
+      "d0e316f198a870dfdfc8a68d851c49e7ea5f2f2257065897f7006626988d2a25"
+    ],
+    "constraint:github_repository_publication_requests:github_repository_publication_requests_identity_source_check": [
+      "7151a9ce654144db14faeb582275fb3e5dacd1099b2e3a427ad6202ba3bddec3"
+    ],
+    "constraint:github_repository_publication_requests:github_repository_publication_requests_last_effect_check": [
+      "d0237792e41358636af5df10aee2122bde6de07244518cca9774f82081b74ef0"
+    ],
+    "constraint:github_repository_publication_requests:github_repository_publication_requests_pkey": [
+      "12cdbc7f2cab76e9cb4e16feea36c913cee35bb460a6b98e48785b1657a2ef72"
+    ],
+    "constraint:github_repository_publication_requests:github_repository_publication_requests_status_check": [
+      "8ae2b6f39a3713f7808839271c42aeb0dc18078ab3ed4b26e7b5853733ce4ce7"
+    ],
+    "constraint:local_workspace_manifest_nodes:local_workspace_manifest_nodes_pkey": [
+      "9b2042fd925c8e6265b31c5f5b33456a8a7358b673128529e908cf4afa5dfc74"
+    ],
+    "constraint:local_workspace_manifest_nodes:local_workspace_manifest_nodes_worktree_id_fkey": [
+      "2cc1b5f78e17fd218a553a3023ac8d803a4344e95ca83c32692cb3397ff6abdd"
+    ],
+    "constraint:local_workspace_projections:local_workspace_projections_check": [
+      "511cbf32090c3adcac4a91596aadba1ffd204536ef03b5ae646bb18e2478c234"
+    ],
+    "constraint:local_workspace_projections:local_workspace_projections_check1": [
+      "f2603f95f7607c971908fb5ff5604951f23ff9ce2bb106190596d18305673202"
+    ],
+    "constraint:local_workspace_projections:local_workspace_projections_journal_pack_check": [
+      "ad009d9a947799a97e85766934c6f2486d2a566d05c3f452134c6ae83e0eaa7a"
+    ],
+    "constraint:local_workspace_projections:local_workspace_projections_pending_target_check": [
+      "d3f71b7e2e134cc3bb4c222cab0eb814108e89cafcac2a9fe1f5651976105f2f"
+    ],
+    "constraint:local_workspace_projections:local_workspace_projections_pkey": [
+      "fbe6ad843ec94ad3bf619f1bfb3f7fead6831a742ef2a147077510a6ff7d07db"
+    ],
+    "constraint:local_workspace_projections:local_workspace_projections_projection_path_key": [
+      "68665ebdfba4374d38993fa484b283c78cc5a163f488f30dbd7a6ba7ddbbf1ce"
+    ],
+    "constraint:local_workspace_projections:local_workspace_projections_revision_check": [
+      "483a1d970e0045112eeffc08bac8a1b812c198d072209261fecbec839911170b"
+    ],
+    "constraint:local_workspace_source_path_sets:local_workspace_source_path_sets_path_digest_check": [
+      "c5d842a07a8116203b6755bdfcf2ff82dfc31f88c5ff221dafbef360d985e458"
+    ],
+    "constraint:local_workspace_source_path_sets:local_workspace_source_path_sets_pkey": [
+      "91351c0a8ff2b3f32a2adfa21354b4c4dd9df56532799020295d9980889f7beb"
+    ],
+    "constraint:local_workspace_tree_packs:local_workspace_tree_packs_pkey": [
+      "ee9b7a47d4b34b931aa3d2049e910d61e0c44e06d09c5ea2ecdf6a77c2a8d5a6"
+    ],
+    "constraint:local_workspace_tree_packs:local_workspace_tree_packs_tree_digest_check": [
+      "2a9186e275e7b4f7ad54d6fba8d3814c3d6a16789d391e49e90a58203185d5ed"
+    ],
+    "constraint:macos_port_guardian_records:macos_port_guardian_records_pkey": [
+      "0afcfe2abe44c2ff3b513cfe7efb7d4fb6a73d4d93fbb9fc4778aaa2a8f766a2"
+    ],
+    "constraint:managed_outgoing_image_records:managed_outgoing_image_records_cleanup_pending_check": [
+      "9c929cee7278c806712b20affe0d7cff7dafbb2c8f332c28a99346609e42ab9b"
+    ],
+    "constraint:managed_outgoing_image_records:managed_outgoing_image_records_pkey": [
+      "bd45737bb2869de57e6c59d19c1086ad4195e5f61fa8d338e581c7acbf3973a2"
+    ],
+    "constraint:mcp_oauth_pending_authorizations:mcp_oauth_pending_authorizations_pkey": [
+      "69fa373dfd5f6ce317cc1ba207f587b8287b6d1b9fdff00c2510f7aa811632f5"
+    ],
+    "constraint:mcp_oauth_stores:mcp_oauth_stores_format_version_check": [
+      "0b6d89edeaed6e18b0dbdd88ab3b5377125e086d46d13115ac0141149a990c48"
+    ],
+    "constraint:mcp_oauth_stores:mcp_oauth_stores_pkey": [
+      "fb4f407ba7c9024c25d0d200d2f68c60d7a0084b805eb8dce5d0d12d3bf3fb85"
+    ],
+    "constraint:meeting_transcript_sessions:meeting_transcript_sessions_created_at_ms_check": [
+      "0433478e8e5c470bc08aafff14cae43b776858a6a9c673fe0ca9470b6b47eb75"
+    ],
+    "constraint:meeting_transcript_sessions:meeting_transcript_sessions_next_utterance_seq_check": [
+      "1e33923d34ac5e616d229a34a7938b719d0c7a137c4c3ed4d985a301e458659a"
+    ],
+    "constraint:meeting_transcript_sessions:meeting_transcript_sessions_pkey": [
+      "b0d952362349e7d0882cb20a926af454acbabfb2f03f9b211e99b13781737dac"
+    ],
+    "constraint:meeting_transcript_sessions:meeting_transcript_sessions_selector_key": [
+      "96962a99e70fdcce9f255d251917fb72fa9123d84bfa91e54a4ed761d3d375ea"
+    ],
+    "constraint:meeting_transcript_sessions:meeting_transcript_sessions_updated_at_ms_check": [
+      "91d2c4140e4b6b96ab4ce57d846e5b89e20485e06c8752df288e5c7fb99e1ff9"
+    ],
+    "constraint:meeting_transcript_summaries:meeting_transcript_summaries_check": [
+      "e85a34cf6ddf90bb827f95902f67321b4335ada9def0ca9fb57ffb86624cc9a6"
+    ],
+    "constraint:meeting_transcript_summaries:meeting_transcript_summaries_pkey": [
+      "b1f46197e2db9c95460ab69b34e2903ce894f3543f23456211e1239207da6cf8"
+    ],
+    "constraint:meeting_transcript_summaries:meeting_transcript_summaries_session_id_session_started_at_fkey": [
+      "d37912dca0b181c7cf74edb397a60105d29771842310d138e4dfd82b5217db13"
+    ],
+    "constraint:meeting_transcript_summaries:meeting_transcript_summaries_utterance_count_check": [
+      "b2f6f44028f40289c2f85c48ce7ef48fe79c22eddcdb6877666172c3bb18f03c"
+    ],
+    "constraint:meeting_transcript_utterances:meeting_transcript_utterances_final_check": [
+      "fb57da87e283d11ee01cfe67516f9a7e0cf88c7338991a2a0007547678e204c3"
+    ],
+    "constraint:meeting_transcript_utterances:meeting_transcript_utterances_pkey": [
+      "18e963955c20548c59b01bb21b2e663931b17afac1e321979c3f1cb12ec1def6"
+    ],
+    "constraint:meeting_transcript_utterances:meeting_transcript_utterances_sequence_check": [
+      "cde3529a539672966b575ed8ba4885a790e4c2e4d399d051fdbab4589c9f937a"
+    ],
+    "constraint:meeting_transcript_utterances:meeting_transcript_utterances_session_id_session_started_a_fkey": [
+      "20ed434b7a01ae0d7399577c2eb3018daf99539c7d2f86e6a314f7b1dffab66f"
+    ],
+    "constraint:migration_runs:migration_runs_pkey": [
+      "15d3a483bc9fccaeddba79af25eb384edd4125dd8582893c7d0e251b26577ffa"
+    ],
+    "constraint:migration_sources:migration_sources_last_run_id_fkey": [
+      "86d85106b4b785cb9df3ffbca4c5c19ce2dd8f84cc5b302935122d69891ecace"
+    ],
+    "constraint:migration_sources:migration_sources_pkey": [
+      "3869576295871446c3597aa8593aa31792e09aeff47988d8fbbaf194392b9175"
+    ],
+    "constraint:native_hook_relay_bridges:native_hook_relay_bridges_pkey": [
+      "e116831a82ebe4acefa58c0225b0f4709c077b2a9ccb3241d427ae35c29648d6"
+    ],
+    "constraint:node_worker_launch_boots:node_worker_launch_boots_boot_id_check": [
+      "c299199e0cd19de188a897f14556ad886e44ee91d751122a66b96e615c597996"
+    ],
+    "constraint:node_worker_launch_boots:node_worker_launch_boots_launch_id_fkey": [
+      "89fc7e1553c61ee01ff81c6ed81724db576ce9e0e7ec5380d3c977368b16ae65"
+    ],
+    "constraint:node_worker_launch_boots:node_worker_launch_boots_pkey": [
+      "dfd4a5b928edebccc6d36375642ad3d11b816f5c1a09c6680b5e29e56ddd22e5"
+    ],
+    "constraint:node_worker_launch_cleanup:node_worker_launch_cleanup_cleanup_mode_check": [
+      "f5d95fa3c4f8ed3daf6b10d64e19ce71afc78de32601ee29d54f47bb2524038c"
+    ],
+    "constraint:node_worker_launch_cleanup:node_worker_launch_cleanup_launch_id_fkey": [
+      "b925f2f909ffb726556c1ddb54747e417a6916304dcafb043277ddd35bf7684f"
+    ],
+    "constraint:node_worker_launch_cleanup:node_worker_launch_cleanup_lineage_settled_check": [
+      "3b91e88d3733aa008c6ec7f34fc9c0995d486e8415fb8db8527425e1beaf0fd5"
+    ],
+    "constraint:node_worker_launch_cleanup:node_worker_launch_cleanup_pkey": [
+      "8ba348bfb9bf2b5104806ccefd3b6f8db7ab1560168209fe2c7c61e85835139a"
+    ],
+    "constraint:node_worker_launch_containers:node_worker_launch_containers_pkey": [
+      "9da188c5fe411df8ef8a547f75d1ffcd5c2dea85d568ef64591ce0ad4f306a86"
+    ],
+    "constraint:node_worker_launch_process_scopes:node_worker_launch_process_scopes_descendants_reaped_check": [
+      "b6c0aa3cc70b4194f3f008f62dbcd811ae384efbcc9588d7a6fed3e4144c9bfa"
+    ],
+    "constraint:node_worker_launch_process_scopes:node_worker_launch_process_scopes_launch_id_fkey": [
+      "50c4f27e6c1bf90f398d2c040f5b9548961a558579dca3b12718c1c347ca9ea2"
+    ],
+    "constraint:node_worker_launch_process_scopes:node_worker_launch_process_scopes_pkey": [
+      "57d5aaeb6e299792a5906138a63e53ed7fd72415e544270175f4328b50e293d7"
+    ],
+    "constraint:node_worker_launch_process_scopes:node_worker_launch_process_scopes_scope_kind_check": [
+      "3aad4f88587391193d3dc7de641f94cf0a376f84cf57960e381ce8ebb5600855"
+    ],
+    "constraint:node_worker_launches:node_worker_launches_check": [
+      "dc2c4ae16c790240aa89caaec137bd65c779d43604a5ff31b7e10f368df2ee38"
+    ],
+    "constraint:node_worker_launches:node_worker_launches_check1": [
+      "8b50f66c2de0a4bbf48b9a53dd4bcf85b467ae78a2c9b8198ae4cb7581459444"
+    ],
+    "constraint:node_worker_launches:node_worker_launches_check2": [
+      "e5bdbba44cdde60f17f820ed291796b3c5aab592d0c829e1a88009f8025a27d5"
+    ],
+    "constraint:node_worker_launches:node_worker_launches_completed_at_ms_check": [
+      "e357f450d40190514b69649673756d0b85eabd5fd9fca3d179831f18a3954cb1"
+    ],
+    "constraint:node_worker_launches:node_worker_launches_created_at_ms_check": [
+      "262e4af07433cbb9bd8908a960ab2f7aaff8332e90bc46363303579db2108270"
+    ],
+    "constraint:node_worker_launches:node_worker_launches_environment_id_check": [
+      "0971b0049c1af232ee1e062b3424ee6cf56d12a869874bfeb05680dc7c94ef16"
+    ],
+    "constraint:node_worker_launches:node_worker_launches_error_text_check": [
+      "841c068ee29b18fad56e25075f6d48608924e5b98dd968553576420fc97e2fa6"
+    ],
+    "constraint:node_worker_launches:node_worker_launches_gateway_namespace_check": [
+      "b90ebb88716773a3347b9fb3da092fd17f2dd3ad4ce1708d612c11fe5151c1de"
+    ],
+    "constraint:node_worker_launches:node_worker_launches_launch_id_check": [
+      "7817543a30138e1b47c1b75acfb6df17fc7b643939c49a0f22b1313109d27aa8"
+    ],
+    "constraint:node_worker_launches:node_worker_launches_owner_epoch_check": [
+      "d1502ddc9564bd4d199dd0e5243945625ec606a764ea26c487d6f57c73347e3e"
+    ],
+    "constraint:node_worker_launches:node_worker_launches_pkey": [
+      "7fd92a042af2fc83fdf240177609281a044ca2cced1fa04afc1838b3a2a39f0e"
+    ],
+    "constraint:node_worker_launches:node_worker_launches_placement_generation_check": [
+      "aa8b8aa8087360cb90dbd72a74b300228667b9ced23baad67dec82537feeb773"
+    ],
+    "constraint:node_worker_launches:node_worker_launches_plan_hash_check": [
+      "67b23e223d2c86326bb341dbe4e7262e959d0e0f9dd70e656bb94eae77aa7b98"
+    ],
+    "constraint:node_worker_launches:node_worker_launches_result_json_check": [
+      "e0f1681a18209d5014b2e6db387a34ee63ab6d792c5d4af8b90829268fd261e7"
+    ],
+    "constraint:node_worker_launches:node_worker_launches_run_id_check": [
+      "08adf490a92f52314856be27a4bff02de469ad0a4317f10eda9bda397f15d9e0"
+    ],
+    "constraint:node_worker_launches:node_worker_launches_session_id_check": [
+      "4b07a66d4895659e7397cc5b1bbe3cc3bbeacbb6060acab6082acf81a3f5d7b4"
+    ],
+    "constraint:node_worker_launches:node_worker_launches_state_check": [
+      "c35c796f7c568024b5c9e266fdc17ce83b47aecb066187c2ff70ed67a17a9420"
+    ],
+    "constraint:node_worker_launches:node_worker_launches_supervisor_pid_check": [
+      "a6c5324142cffb8a16fa09d7f31121c2ac36f6c4b0ac7de76743bcece756a202"
+    ],
+    "constraint:node_worker_launches:node_worker_launches_supervisor_start_time_check": [
+      "1094e381d3e2f1d2b9ee7dcc862069c0fb777110a648d4eb4646deec459530ab"
+    ],
+    "constraint:node_worker_launches:node_worker_launches_worker_pid_check": [
+      "e59b888e4081c1b152012322cbc0b896ece6cdb910bcff70a5e73b2e7eb51684"
+    ],
+    "constraint:node_worker_launches:node_worker_launches_worker_start_time_check": [
+      "3501c79c26c98c822d6576c371895ec2c336fa11c0f55e5d16145deb7eb06241"
+    ],
+    "constraint:node_worker_prepared_workspaces:node_worker_prepared_workspaces_cache_key_check": [
+      "1e6e8682852bce60b08e34448363a07e7bbe986f3338e5c6141054bfcd87aaa7"
+    ],
+    "constraint:node_worker_prepared_workspaces:node_worker_prepared_workspaces_check": [
+      "1603b7f02707b2879ed1375eb896a7210f86494eceac6e97e197e43954d72d50"
+    ],
+    "constraint:node_worker_prepared_workspaces:node_worker_prepared_workspaces_check1": [
+      "0c6cd8c2a63bff7bcd4a0a9ccc6d92cd5a56f42d2e77770a40f19aefb48e44f8"
+    ],
+    "constraint:node_worker_prepared_workspaces:node_worker_prepared_workspaces_check2": [
+      "8b0b684a54d4b18933e33f6ae52ef73973902ad22c16737d15b4937fe8d06a9e"
+    ],
+    "constraint:node_worker_prepared_workspaces:node_worker_prepared_workspaces_check3": [
+      "811b6900016c88176c04afadf2413b71ba34ebab90a805518f61f76f70caed13"
+    ],
+    "constraint:node_worker_prepared_workspaces:node_worker_prepared_workspaces_created_at_ms_check": [
+      "d61c54c1511db2e24eeb1e2cbe489332494e14f4c502c0df8667a64176765155"
+    ],
+    "constraint:node_worker_prepared_workspaces:node_worker_prepared_workspaces_environment_id_check": [
+      "82ef5d6800ebfcef0c33a94ef778c436b13eb9b5ef4b782210f876ae741d6bb1"
+    ],
+    "constraint:node_worker_prepared_workspaces:node_worker_prepared_workspaces_gateway_namespace_check": [
+      "9f021f6b0972cb9bdef45abe5643eabf6016e7115ed619886c8cab88f9255a78"
+    ],
+    "constraint:node_worker_prepared_workspaces:node_worker_prepared_workspaces_home_dir_check": [
+      "675908b0ebc3e411b52938ca11166dd642086ab568e35cd876d4c0ee09449d67"
+    ],
+    "constraint:node_worker_prepared_workspaces:node_worker_prepared_workspaces_owner_epoch_check": [
+      "ab1002ca2a6e278b1b9e44c2566b8cc9cf65f4c2c16c98587f2ca47493829eee"
+    ],
+    "constraint:node_worker_prepared_workspaces:node_worker_prepared_workspaces_pkey": [
+      "1a143fa0f4cea9da62114997122f3ae90ea2bce64f36c4447406a5879a115ca6"
+    ],
+    "constraint:node_worker_prepared_workspaces:node_worker_prepared_workspaces_preparation_key_check": [
+      "9d73792ae8f9ec2f352cbd815d948034858bbfc42f752591df7fd415dd7b637c"
+    ],
+    "constraint:node_worker_prepared_workspaces:node_worker_prepared_workspaces_prepared_manifest_ref_check": [
+      "0ee1c4ceb5c849c6b0f168c4f52e00a1aacd67a140f02d617577b76b40f60e32"
+    ],
+    "constraint:node_worker_prepared_workspaces:node_worker_prepared_workspaces_source_manifest_ref_check": [
+      "c47441f0312b861b408480b549fd9ae04bf33fbf6216823a625e5d58224f51c8"
+    ],
+    "constraint:node_worker_prepared_workspaces:node_worker_prepared_workspaces_state_check": [
+      "147f08d2fb487aaf92be6fccd1b2293e53d6ab709798d79ad2c3517b39fbe11e"
+    ],
+    "constraint:node_worker_prepared_workspaces:node_worker_prepared_workspaces_workspace_dir_check": [
+      "d513568bf75d68f78f5f04b755c2ba54268fe0111931b78add74ce9e947d667c"
+    ],
+    "constraint:node_worker_prepared_workspaces:node_worker_prepared_workspaces_workspace_dir_key": [
+      "4e4a1740f465696ba6006b1e7998af3f706b4d1b6781f891ed8861d0494ab5bb"
+    ],
+    "constraint:node_worker_turns:node_worker_turns_check": [
+      "3e91c1916fbf248611afe3a1a670fe782d8910c89e9b11cec69c2a6bcbcb9b6b"
+    ],
+    "constraint:node_worker_turns:node_worker_turns_check1": [
+      "133e52c9105079644309a569cd6c6748b6e5cbc132ff82226dc2d93aee25e3d5"
+    ],
+    "constraint:node_worker_turns:node_worker_turns_completed_at_ms_check": [
+      "8498c252b8e1062303274e6e569c8ed15526eab5aaa1b859a1b4ea5baafa3483"
+    ],
+    "constraint:node_worker_turns:node_worker_turns_created_at_ms_check": [
+      "fe2e993985ec6c523b7220397c8b09abb08b834254fdf8b8e2ac8daf1106f6f6"
+    ],
+    "constraint:node_worker_turns:node_worker_turns_error_text_check": [
+      "4ce05fddcea48bedf576456f70cc5b8ed9d2d50807fb75d7cc441d0fc004f081"
+    ],
+    "constraint:node_worker_turns:node_worker_turns_owner_launch_id_fkey": [
+      "c0e304f818233c5184bdcdf3f0d1067dc3896edf9d46cb067db3e3a0f03f069c"
+    ],
+    "constraint:node_worker_turns:node_worker_turns_pkey": [
+      "72482c9aeb71e8194f9e510d4c57a3726786790ab7d31182612d7e1524a2d296"
+    ],
+    "constraint:node_worker_turns:node_worker_turns_plan_hash_check": [
+      "d3bb89bda89073d093f2d6ffc8117804172f55a1e89da55ed497cdedd471085d"
+    ],
+    "constraint:node_worker_turns:node_worker_turns_result_json_check": [
+      "7dd6b9f3caa29d1362fad6f794ac8a8f86bfac6c3b298b79ea782d5fad1fa31b"
+    ],
+    "constraint:node_worker_turns:node_worker_turns_run_id_check": [
+      "83df428ffc4cf83992bfdf388b976b71c7fc640734423956f179c93b4e120b35"
+    ],
+    "constraint:node_worker_turns:node_worker_turns_state_check": [
+      "0a8adb52da4ac7dd5374d70eb333ff268790bfe1ec43053549f97977e10f0056"
+    ],
+    "constraint:node_worker_turns:node_worker_turns_turn_id_check": [
+      "86da470e343fcdc238e70bdf1c669619091b43ea4e2aa4bf6e2e0d625779cb01"
+    ],
+    "constraint:official_external_plugin_catalog_snapshots:official_external_plugin_catalog_snapshots_pkey": [
+      "0ac15b7eccfc9917cad8cfda4ca2dbf05856c8c3508f44d21fcb6905fcba72b2"
+    ],
+    "constraint:openclaw_schema_meta:openclaw_schema_meta_pkey": [
+      "6c389fe2e364bb4fee1b7149392a8382ea533fac3ca77378f64454b9b1f277c3"
+    ],
+    "constraint:operator_approval_execution_identities:operator_approval_execution_identitie_source_execution_id_check": [
+      "9a4eb4446d84493f797e4b5b3165192967bebc073d845871faae71baf7029b2a"
+    ],
+    "constraint:operator_approval_execution_identities:operator_approval_execution_identities_approval_id_fkey": [
+      "0dacf65442d8bbed6213573c89ced6da2662e96e9871d95b34ad651b53a57c28"
+    ],
+    "constraint:operator_approval_execution_identities:operator_approval_execution_identities_pkey": [
+      "0e2a9434504fe44c9a177446ec6f60716a0d6b5f3b84f04892b5eab3e95d0fd3"
+    ],
+    "constraint:operator_approval_execution_identities:operator_approval_execution_identities_source_context_id_check": [
+      "893c84819ba62949a957339ee3f42008a3815b743684cef7d6d5822be0c94108"
+    ],
+    "constraint:operator_approval_standing_grant_generations:operator_approval_standing_gran_job_definition_generation_check": [
+      "52630ddf2e3ba72476a3d3966e8e129335ca24a08c010fb8d5d656ba80d37250"
+    ],
+    "constraint:operator_approval_standing_grant_generations:operator_approval_standing_grant_generations_grant_id_fkey": [
+      "abfbd13e8e7d682805923c8d95174ec0383fda6e262084d543a810dcb9abd546"
+    ],
+    "constraint:operator_approval_standing_grant_generations:operator_approval_standing_grant_generations_pkey": [
+      "11d0fb325813f6c21535de54c91c7047b6e8ceda4063d9db20f53a25d00da9b8"
+    ],
+    "constraint:operator_approval_standing_grants:operator_approval_standing_grants_agent_id_check": [
+      "68a041e64ff2997fa1eb3825b8a2d3c3826b4480ca39d41ea75eff5af92a6c7f"
+    ],
+    "constraint:operator_approval_standing_grants:operator_approval_standing_grants_check": [
+      "5bc61a7ec380c935c72d96e83d1b070ec959960630c0be3a05a2dba0d0807610"
+    ],
+    "constraint:operator_approval_standing_grants:operator_approval_standing_grants_cron_job_id_check": [
+      "655ab371328a06f494ad0cf4f0234375f64e7831ada2804a73148f45dceab944"
+    ],
+    "constraint:operator_approval_standing_grants:operator_approval_standing_grants_grant_id_check": [
+      "d0b3768c521a2392f9ee3aebdee2d91f00fc029ea3e4ddb333f6f8038b6e7403"
+    ],
+    "constraint:operator_approval_standing_grants:operator_approval_standing_grants_job_config_revision_check": [
+      "b7cc74abe0ce68da0d9d309a90cfbb0f5010bb42965ae492032572f456717dc5"
+    ],
+    "constraint:operator_approval_standing_grants:operator_approval_standing_grants_minted_by_approval_id_fkey": [
+      "c8fa20761f51c12234af2db3f239fc8713c8cbada3b6774febf06b3e4f92c623"
+    ],
+    "constraint:operator_approval_standing_grants:operator_approval_standing_grants_operation_binding_check": [
+      "dc15f9d5aeacbc6b543a3704b22f6e52b8a7cd9c3d40d769cbe9f6a750c73ef3"
+    ],
+    "constraint:operator_approval_standing_grants:operator_approval_standing_grants_pkey": [
+      "138a53c2c461fb20f058e97ca7a8490b6ecd253a560325879a67986f382333b7"
+    ],
+    "constraint:operator_approvals:operator_approvals_approval_id_check": [
+      "38c385ad40124e1d2adda50d8d761f74778e1fe0a918658822a7ea3de7297889"
+    ],
+    "constraint:operator_approvals:operator_approvals_check": [
+      "c1071958986f1abb0db3fb4b0db8bfbd86af89584d7c5a3f25025208fa35c3ca"
+    ],
+    "constraint:operator_approvals:operator_approvals_check1": [
+      "015910c374a6358755be3d1e275b9e25ce4fa8d12e0ca8d2eb822a39e989f441"
+    ],
+    "constraint:operator_approvals:operator_approvals_check2": [
+      "65da90b3b01f83129d14ff05838b9c2da39e064ca4d313f0c492f681db566fac"
+    ],
+    "constraint:operator_approvals:operator_approvals_check3": [
+      "5905adc82482a216e6e199c14e79c75120e9b5921732a263e9a6106df4e175c5"
+    ],
+    "constraint:operator_approvals:operator_approvals_check4": [
+      "98438dfdb8b9ca248d1e892462ec78d9025cdfa7295c9f5889a8571f9f7def20"
+    ],
+    "constraint:operator_approvals:operator_approvals_check5": [
+      "599c871f0d15bd700050e94f434ca901c335571380c01617889ca43caa15caac"
+    ],
+    "constraint:operator_approvals:operator_approvals_check6": [
+      "9a7a961996da030196bdf4a9a89241f51c6bfb0880b257416e6fc927816ec4ec"
+    ],
+    "constraint:operator_approvals:operator_approvals_check7": [
+      "21761555bc01b6c93331246e65bdd5945d06d901aa9ed9152d0682b16b204e18"
+    ],
+    "constraint:operator_approvals:operator_approvals_decision_check": [
+      "5ee14b3ccee98e6469b7785105f59f48d23b68324990ebdb70f3e1faabb819f3"
+    ],
+    "constraint:operator_approvals:operator_approvals_kind_check": [
+      "174fc2189636bcfe7e5e793fc1f33ece5e6708bb2c54fc1dd1763b9b515e6ac8"
+    ],
+    "constraint:operator_approvals:operator_approvals_pkey": [
+      "f9be5d451937a955aaf252b82cd28f359b1b4ef2d9e9ebc992a65cd436cf3f11"
+    ],
+    "constraint:operator_approvals:operator_approvals_requested_by_device_token_auth_check": [
+      "1d25581ce5586a6b26be8d4294de7555e6e0f24da4f00f4c9628c5b7442c3992"
+    ],
+    "constraint:operator_approvals:operator_approvals_resolution_ref_check": [
+      "2436d59b4b5ac070eece1adc90a6d08a875d366730cb523b5e4f35b585547af9"
+    ],
+    "constraint:operator_approvals:operator_approvals_resolver_kind_check": [
+      "c682acfde5a9e99b87c904eab535a1d00edf434b3cf637fdfc9ec4efd1368678"
+    ],
+    "constraint:operator_approvals:operator_approvals_status_check": [
+      "13f7017fcbb209a23e079a0432fddda04d07101978ef61ea3f2fcc9c6455aa8c"
+    ],
+    "constraint:operator_approvals:operator_approvals_terminal_reason_check": [
+      "1aa50329727980dbd47e4b934ae3bca9aeec3093dbcb50d764f4ae493dd029df"
+    ],
+    "constraint:outbound_media_provenance:outbound_media_provenance_pkey": [
+      "23369e035041b1b0a90824b7914508ce2ee47c54047e198701b9fb0904b7835a"
+    ],
+    "constraint:outbound_message_execution_bindings:outbound_message_execution_bindings_context_id_check": [
+      "76ecc05f49db522cf92c57fafa68028a5980b3a430afe2b05b25d697fe2b507b"
+    ],
+    "constraint:outbound_message_execution_bindings:outbound_message_execution_bindings_event_id_fkey": [
+      "070eb342bae62a16512566fb84943b5802b75c90fbf167db935136efb46f4a46"
+    ],
+    "constraint:outbound_message_execution_bindings:outbound_message_execution_bindings_execution_id_check": [
+      "0037602480a4bbc89fd603886450bcd51b40d6a4e4b1d4143f2756de1ad11bf3"
+    ],
+    "constraint:outbound_message_execution_bindings:outbound_message_execution_bindings_pkey": [
+      "763871b5df3db59d619a01e509e62dfc5a844cbe483b8ceafc3a0ed79d268a55"
+    ],
+    "constraint:outbound_message_execution_bindings:outbound_message_execution_bindings_run_id_check": [
+      "c5b1c8632994744e75c314b3937b35c7b27aa7cba4c0e2af8a5257f3f91c3080"
+    ],
+    "constraint:outbound_message_progress:outbound_message_progress_action_check": [
+      "d56980fe7945292cc36bf6501804d99a77e6c01ee8b6732ab9302ca4d47e4715"
+    ],
+    "constraint:outbound_message_progress:outbound_message_progress_actor_id_check": [
+      "64fab30cca51fd089bc00ad87baa91080082eeadf73cc0c08c5649e341dc43d4"
+    ],
+    "constraint:outbound_message_progress:outbound_message_progress_actor_type_check": [
+      "b33852203ec07b5d77cc605835a9c817ccf5efcc9d6c18b4a92d7d47fc989cc3"
+    ],
+    "constraint:outbound_message_progress:outbound_message_progress_agent_id_check": [
+      "562273cccb414e3eec2b8ce9291c55253b36fed8466a2fde579f1462aca5879c"
+    ],
+    "constraint:outbound_message_progress:outbound_message_progress_channel_check": [
+      "cc3575fdb4928c5dc8aa3a5909eceb2017e24fb1c9a1a10c252eb3cd2565eeb9"
+    ],
+    "constraint:outbound_message_progress:outbound_message_progress_conversation_kind_check": [
+      "53313c4cd9f3f884a9dbf789e263c2f6c5ea759011dab433f16158be15447b88"
+    ],
+    "constraint:outbound_message_progress:outbound_message_progress_duration_ms_check": [
+      "749efe94c405c790c6a2fe5078e46fc379f45b15442673607dbf71d6605228eb"
+    ],
+    "constraint:outbound_message_progress:outbound_message_progress_occurred_at_check": [
+      "093e4ea3c4060ee987364cfcb39cd66b7017c5f3dfb740e8c902b62a2c931fff"
+    ],
+    "constraint:outbound_message_progress:outbound_message_progress_occurred_at_progress_id_key": [
+      "dd0d0369cd2ca1b6f50e6373a64c7662e728d3850624c7c681ed5f86269c073c"
+    ],
+    "constraint:outbound_message_progress:outbound_message_progress_outcome_check": [
+      "e1b57630b38df02bb98ba4bdccc2b51fd56c7d34dc694e751fd44065a74c112f"
+    ],
+    "constraint:outbound_message_progress:outbound_message_progress_pkey": [
+      "460031fbc5ddf9fcd5f4a885a7198a1ff2d9937ad6a5b3a2d32ae6377e56d492"
+    ],
+    "constraint:outbound_message_progress:outbound_message_progress_progress_id_check": [
+      "2f79ecc0cd1eda59913db7ff72e182064408ff0a9605a75830003a2b38e85ac8"
+    ],
+    "constraint:outbound_message_progress:outbound_message_progress_progress_id_key": [
+      "0a7084ed4dfef1f92dbbf769381f3d6d0b01d632baf1760a5df88a19cb08373b"
+    ],
+    "constraint:outbound_message_progress:outbound_message_progress_run_id_check": [
+      "45c67f5b2267b3e881c0b0330cc4d90a9bfd1f10e65082752187ceeae5a3581f"
+    ],
+    "constraint:outbound_message_progress:outbound_message_progress_schema_version_check": [
+      "016e6fe264f02d13522f1cb043f3df738fd71960841c762bc958bc8e0ad22e5d"
+    ],
+    "constraint:outbound_message_progress:outbound_message_progress_source_id_check": [
+      "84bcf26bfae6a690f81beffb76fbfd40e27db4c4bc5b2f89cf147f2338e7d87e"
+    ],
+    "constraint:outbound_message_progress:outbound_message_progress_source_id_key": [
+      "33ae7970df84e5f3681078cefc4d44c264aca5d278ed8678f881689d67b8b565"
+    ],
+    "constraint:outbound_message_progress:outbound_message_progress_source_sequence_check": [
+      "66e07c3a1569dcebde317f5006d09b4a4642e49804b430dff24d33052deffd69"
+    ],
+    "constraint:plugin_binding_approvals:plugin_binding_approvals_pkey": [
+      "0a4e3de2a0cfb79ee0f5fea9118aeaee0570ab253e4736f1c4792d895a92a812"
+    ],
+    "constraint:plugin_blob_entries:plugin_blob_entries_pkey": [
+      "8f3df7ec289782470ed2b09181638e2f7afa98d38a673ba54205d4f543201ffc"
+    ],
+    "constraint:plugin_state_entries:plugin_state_entries_pkey": [
+      "411e7561924880ec048ea3fbb725d629e5b2f9282c617ae44c85d7a3deea6c40"
+    ],
+    "constraint:projects:projects_pkey": [
+      "3f0e62efc658c3687a62687f987e5052de11f8a59890d2200bdcf290669f070d"
+    ],
+    "constraint:projects:projects_source_check": [
+      "13397f87cefeda2baa1b9ae4bd0aeda964cf62ff42aa4e1b894700ff958a17bf"
+    ],
+    "constraint:sandbox_persistent_execs:sandbox_persistent_execs_attempt_id_key": [
+      "779b01d066ce5f2e2ba47506e78629fff743c370399a137ef7a8c8da4625ea78"
+    ],
+    "constraint:sandbox_persistent_execs:sandbox_persistent_execs_backend_id_check": [
+      "ddf079165f4e3eac5a4b883884ee4dbc91728c0de9e2cb61b6789af7bd5ad431"
+    ],
+    "constraint:sandbox_persistent_execs:sandbox_persistent_execs_check": [
+      "43f3585cb175638223410e843aa502793925c53c857dc50938141709d31e672e"
+    ],
+    "constraint:sandbox_persistent_execs:sandbox_persistent_execs_phase_check": [
+      "0be1a0e7fda3de4b05dc06ee6a57ad3457c6384726568e2eb9baae432ec13389"
+    ],
+    "constraint:sandbox_persistent_execs:sandbox_persistent_execs_pkey": [
+      "1719101b6521d3891a9e9730445d96bbb61d0dedc1f16e6d1098428d9fb9dbc2"
+    ],
+    "constraint:sandbox_persistent_execs:sandbox_persistent_execs_revision_check": [
+      "67b4f7120764e08dfc4a35420b6a0308a53b72c17743c99f4cd6f17568b0fecc"
+    ],
+    "constraint:sandbox_registry_entries:sandbox_registry_entries_pkey": [
+      "0f4538047d5ab97b8a97c060cc11878dcff52da47db855d5b6680e915337f9e1"
+    ],
+    "constraint:schema_meta:schema_meta_pkey": [
+      "1fd332b010670c92bd16c09de09c391cc0a50ae726db2d33ca9a95d9abdef756"
+    ],
+    "constraint:secret_store_entries:secret_store_entries_check": [
+      "43b69d6ff0b4c8b92601388850f50e7578371587628139375be4910f7f22cb1a"
+    ],
+    "constraint:secret_store_entries:secret_store_entries_created_at_ms_check": [
+      "4c2ea7dc1c61c054a51909fbbc7eaf00cddfc6faeb71d7f41072758fb39837aa"
+    ],
+    "constraint:secret_store_entries:secret_store_entries_kind_check": [
+      "607dba77595858477af9dc218c8499d6b25439e2c817a815ed4e4473d73e17d9"
+    ],
+    "constraint:secret_store_entries:secret_store_entries_pkey": [
+      "463ca4ee1dca7b00ad65cfcfaa5950f77dfd6b8aa987b922aafbcddf8e612b44"
+    ],
+    "constraint:secret_store_entries:secret_store_entries_scope_kind_check": [
+      "bffcef578c831aad70dc8b742151916bbe5a449014079bfcbd32fcf2db8584df"
+    ],
+    "constraint:secret_store_entries:secret_store_entries_updated_at_ms_check": [
+      "5525a79df6ce6396fb7bfce00fedac6310ea165356457f514694eda35ac4e6ef"
+    ],
+    "constraint:session_groups:session_groups_pkey": [
+      "f7213176d3c07665ebd2c135c9b13769b9eb9b62aa45e22beb6edd4c72982daf"
+    ],
+    "constraint:session_inbox:session_inbox_idempotency_key_key": [
+      "331f2b095027dc693fd09ca86c80b91f2aae09629b8873dbb6168210f7981ec5"
+    ],
+    "constraint:session_inbox:session_inbox_kind_check": [
+      "795eeb363ab98e7562f914f00bce5770513d816d4663afe7179e6891e01d6a9a"
+    ],
+    "constraint:session_inbox:session_inbox_pkey": [
+      "ef9f0876d3e5b396d51514230c8172176689190abd52b118991af2ff30270547"
+    ],
+    "constraint:session_inbox:session_inbox_state_check": [
+      "99d928a2798504b7c321d0b5a9a1a4b2aaf12109ec0f5057088a9fc574026834"
+    ],
+    "constraint:session_repository_workspaces:session_repository_workspaces_agent_id_check": [
+      "a87a9e52b3f116ac76a62d707586503258a089fd67fec93cd1aab837d4ab1347"
+    ],
+    "constraint:session_repository_workspaces:session_repository_workspaces_agent_id_session_key_key": [
+      "b5d0f1af8ad0df22474e5f8c53a044bf4a8b2c177c0be12c2b4f16a20c9869f3"
+    ],
+    "constraint:session_repository_workspaces:session_repository_workspaces_base_commit_check": [
+      "ff9cc8e2b365e2b8b54fdb078d577cd45fe8e1759e9a8f853c466f7b66fd5230"
+    ],
+    "constraint:session_repository_workspaces:session_repository_workspaces_branch_check": [
+      "ac15dec8decb754d10b04d235f1ba01cb2a6ef52f1907165edfc2ba06a1c32ac"
+    ],
+    "constraint:session_repository_workspaces:session_repository_workspaces_check": [
+      "d4aa2fdf1f7d75b5fe550bce2e5cc53a86be1349d102ce680f51b43566474c98"
+    ],
+    "constraint:session_repository_workspaces:session_repository_workspaces_check1": [
+      "f67dfa0e8fb28d89ca6f25a5ff31e8ae774f4283bc24896658e987c68206820b"
+    ],
+    "constraint:session_repository_workspaces:session_repository_workspaces_pkey": [
+      "b2e0de0da1f2937e582bf9ab744d2e6fc209bb6943d941c2eeee1a211df21af1"
+    ],
+    "constraint:session_repository_workspaces:session_repository_workspaces_requested_ref_check": [
+      "e5549079e6d428bf10489d96514853db8890ae7a4423add6fa9aa94da0898bb5"
+    ],
+    "constraint:session_repository_workspaces:session_repository_workspaces_revision_check": [
+      "aaa8b2d5f51120c6e9a0daf95b714da9bc3ee06ebff1ef4256adc14de45fc922"
+    ],
+    "constraint:session_repository_workspaces:session_repository_workspaces_run_setup_script_check": [
+      "c07107927cd53d472c239a103e887107160b81dbcfe2c49dab4963daf19f1d39"
+    ],
+    "constraint:session_repository_workspaces:session_repository_workspaces_session_key_check": [
+      "552bccda507326a2d4fcf33b676437fab6502ca332bc08fcf558d287aab8d2ba"
+    ],
+    "constraint:session_repository_workspaces:session_repository_workspaces_url_check": [
+      "90a0c330ff041b1c0ca86677bd320236b4c967204083b189513e298845edfd7e"
+    ],
+    "constraint:session_repository_workspaces:session_repository_workspaces_workspace_id_check": [
+      "67dfd6e1b5b341f0a6c2ac0366f48574f3b150e3642664f196b901329799f200"
+    ],
+    "constraint:session_state_events:session_state_events_dedupe_key_key": [
+      "8c9861e4d34e2c5c8bc651c02f203298f351875c035241bc3dee995c8b29d89d"
+    ],
+    "constraint:session_state_events:session_state_events_pkey": [
+      "8e9395e2d2a1262cf3b38daad4bd088c72100be151fb601d8e9f3e8666160f92"
+    ],
+    "constraint:session_state_heads:session_state_heads_pkey": [
+      "4d0d45d3db4d03cc589242547e16c4383f9ece681a466c6ed58d399e79f4ba41"
+    ],
+    "constraint:session_upstream_links:session_upstream_links_pkey": [
+      "cb738fc6949346fcd2319ce4520e6e5a96cc808a0e1bddfe1945531a244586bd"
+    ],
+    "constraint:session_watch_cursors:session_watch_cursors_pkey": [
+      "b9f0beb11126f4c6bea5a84ee5b6e6e73cc0fc4b04fafab1e80968ceb4503d69"
+    ],
+    "constraint:session_watch_cursors:session_watch_cursors_provenance_check": [
+      "984c4c4c1fe561d83143d34c41b1734417c9ec0145a5d9d635ab4645b54f4e26"
+    ],
+    "constraint:skill_library_entries:skill_library_entries_pkey": [
+      "d4b17e1a9ed6f0de17ca3a55e885b558bbe8d0eac9506f9ada5b412df0bacf68"
+    ],
+    "constraint:skill_library_events:skill_library_events_pkey": [
+      "88a0f6d2483f3e88fd39dc60c8ab6a8f84c8764ca833457c6fdc9f7b125f6726"
+    ],
+    "constraint:skill_library_revisions:skill_library_revisions_pkey": [
+      "372637c48a001cb7b04b80e2f936b871306d874ee3077600ef4a407846f87f45"
+    ],
+    "constraint:skill_library_uploads:skill_library_uploads_pkey": [
+      "ac8ba741d21587ca1f2a6f9545b598bfe49c662559eb3fc6c1eb2446fec1e307"
+    ],
+    "constraint:skill_upload_chunks:skill_upload_chunks_byte_offset_check": [
+      "5216fb16a4b2ec76234059f44365c5ccc9fe59ef21cdb0e78e371d83056afc25"
+    ],
+    "constraint:skill_upload_chunks:skill_upload_chunks_check": [
+      "dc8a3937b3197c308bed7b1f677b9b743fac2a7ad0fd769ca25b345226cf6ab1"
+    ],
+    "constraint:skill_upload_chunks:skill_upload_chunks_pkey": [
+      "30b52ae7b33c3dda91b465adf5a69d0e33edde28f5665b2aa4cc4fe0a63dceb8"
+    ],
+    "constraint:skill_upload_chunks:skill_upload_chunks_size_bytes_check": [
+      "6f9252544e84e303ed674ed7a630a0f1813cdd79e052b649cbd99d8b9610af4d"
+    ],
+    "constraint:skill_upload_chunks:skill_upload_chunks_upload_id_fkey": [
+      "7784fc92dbd8667f14340d07aa8b8b923a413fa9dbe7e2a605e89416a209a370"
+    ],
+    "constraint:skill_uploads:skill_uploads_idempotency_key_hash_key": [
+      "21ddceb5c32e98ba738a660882b9fd6be9bfbe2ef8dc8ff2e6a10f950a615262"
+    ],
+    "constraint:skill_uploads:skill_uploads_pkey": [
+      "714185ffaa457a48860dd48257ca6c29157aedb6e12d917a2882246531ecc131"
+    ],
+    "constraint:skill_usage:skill_usage_pkey": [
+      "d90ec12a526980422c0f3ad2c743efc91b4cbb082ec5ce94b4fe8bda696cd04f"
+    ],
+    "constraint:skill_workshop_activity:skill_workshop_activity_pkey": [
+      "346d39aee7fa5321c9b518ad45b1bc5f9b21591d251b0ddd66c33863dca7e0ff"
+    ],
+    "constraint:skill_workshop_changes:skill_workshop_changes_action_check": [
+      "8f1f4410ce085a1c8dd9d1117c54f2e4ac9f7cbfd1370d383f7392a3992d9f70"
+    ],
+    "constraint:skill_workshop_changes:skill_workshop_changes_actor_check": [
+      "667d883cc3e377f8a135faec58ae443d2915c7d13ea50b514b8ab280e895d11c"
+    ],
+    "constraint:skill_workshop_changes:skill_workshop_changes_pkey": [
+      "58a294554f410f7911b4bd8cde0ff25d861e8d82ea91b4a9586d2d033b50e509"
+    ],
+    "constraint:state_leases:state_leases_pkey": [
+      "b8d6865a7d0dfe0195ac48d120fec38426d6a5ddf588b3bf9db1f47cf3174b92"
+    ],
+    "constraint:subagent_runs:subagent_runs_pkey": [
+      "e4fddbbc06282ab516a4b09e91bd078a662e786c97f3203daef15ef0b5cef613"
+    ],
+    "constraint:task_delivery_state:task_delivery_state_pkey": [
+      "de4ff7dcb57f560edee1c8b6ae0671dfe6c7af527bad5b0cee911d63bc4acf84"
+    ],
+    "constraint:task_delivery_state:task_delivery_state_task_id_fkey": [
+      "d2f3328911028e8fc6e185cd3daec3c137b4f147aeec1ab35cfa81cf0c59ca6e"
+    ],
+    "constraint:task_runs:task_runs_pkey": [
+      "8a6b2ddf3efc453047a3cf39198e4d8ce21b152ebee98c8ccce67439fb291071"
+    ],
+    "constraint:template_cron_refs:template_cron_refs_declaration_key_key": [
+      "339663e9ddb08e8ce2619335736e8276d067f41be877c460f461614df941695a"
+    ],
+    "constraint:template_cron_refs:template_cron_refs_pkey": [
+      "bcf020735c7346228e687c52011894a24eb2da69276175c946cb03482c30d158"
+    ],
+    "constraint:template_cron_refs:template_cron_refs_scheduler_job_id_key": [
+      "758286e557292bc6727709981ea417e1eec88f67d6e5b29b6c9279e79aa29cb4"
+    ],
+    "constraint:template_installs:template_installs_pkey": [
+      "f50d27d3d85c014299f77e77f9b73fc0352ae3b84764d4579d343d97547777c0"
+    ],
+    "constraint:template_installs:template_installs_status_check": [
+      "edbe6875b146ada0d79fc53a6466eb0ea5968194a62a9c13a758f9c6e2b67b84"
+    ],
+    "constraint:template_installs:template_installs_workspace_key": [
+      "d50b9fbd25ac7d08d9169fd02a8b23f5a3b2ba10440d73f4d494852123f3727f"
+    ],
+    "constraint:template_mcp_server_refs:template_mcp_server_refs_independent_owner_check": [
+      "e73737f5c03fdb18b9c9bad87a4e8765e84d0adc6c922fd8992d95af83c666a1"
+    ],
+    "constraint:template_mcp_server_refs:template_mcp_server_refs_origin_check": [
+      "d5921a51496d27f43d7b4783d8e7c2cd7238bdc885981084800bc861e0a13dba"
+    ],
+    "constraint:template_mcp_server_refs:template_mcp_server_refs_pkey": [
+      "300ba1ad074659ab899852617830ce182873450f23edb8c63b7425c7bd0322ea"
+    ],
+    "constraint:template_mcp_server_refs:template_mcp_server_refs_relationship_check": [
+      "13de5869c03e17123496f0cd806ccebbbc42587c2699158ebf0525433336a43c"
+    ],
+    "constraint:template_package_refs:template_package_refs_independent_owner_check": [
+      "ced2317d883281e12c1ba06e5c8d26b651f1b860d7f4f98516e0848f28bcdb33"
+    ],
+    "constraint:template_package_refs:template_package_refs_origin_check": [
+      "04cded9801f14d14b8e620fadf7d7312e3a23e0c447adbfd1cf92e682f16487c"
+    ],
+    "constraint:template_package_refs:template_package_refs_pkey": [
+      "75e6cf88a382c9403437fcee828748d2d36c1d437a1581e826331baad5d50c7a"
+    ],
+    "constraint:template_package_refs:template_package_refs_relationship_check": [
+      "e0bed999306feb0725fec8340a9e13ff43573343f3e2a4d616af93e50c8be212"
+    ],
+    "constraint:template_workspace_files:template_workspace_files_pkey": [
+      "bebe97e28380b768bda2227ddbccc2062129055cbf5729e0096de9a76e5ca017"
+    ],
+    "constraint:update_runs:update_runs_after_json_check": [
+      "a681c21bea6439cd0a5401e3ca5e5ea8790ab8b6201718c04a0e3b55e60535c1"
+    ],
+    "constraint:update_runs:update_runs_before_json_check": [
+      "7a05b66cda824acfe5a2c89c980e0992b82509abe660b7cd537650930971b720"
+    ],
+    "constraint:update_runs:update_runs_check": [
+      "85260e77bcd031fe8672702f11d985860ba251410bd390ef9af08c2fe657dcd3"
+    ],
+    "constraint:update_runs:update_runs_origin_json_check": [
+      "6dd84487f5ba97cabce330cac3fd0a30779ce294c11072e0cedb6a86d4e27bd2"
+    ],
+    "constraint:update_runs:update_runs_phase_check": [
+      "b194023300025b17846da5abc2f2992e8853444c308303601bd33da00d15ada7"
+    ],
+    "constraint:update_runs:update_runs_pkey": [
+      "08de451bcc58610e69caa71121d2d5b035594d84ed4fa16d282f7d30d4cb0c77"
+    ],
+    "constraint:update_runs:update_runs_repair_json_check": [
+      "a12bfe41209d5bb41a5ce8aec4926bdf7329769907d7f940c189fde30237e792"
+    ],
+    "constraint:update_runs:update_runs_status_check": [
+      "462c6362bcb5e6fcca28e508a8408f1b1d151a7277c94764604553c64dc6cc54"
+    ],
+    "constraint:update_runs:update_runs_steps_json_check": [
+      "8aff5a294e19b7509ac2c036ea7b91300ec7ef9d91d7453c0edaaeb123117a80"
+    ],
+    "constraint:update_runs:update_runs_target_json_check": [
+      "f802a3b9ca50040d1a0221b56f3b44ed7fe17cff8807291d71e3d494beef1d13"
+    ],
+    "constraint:update_runs:update_runs_trigger_check": [
+      "4b65197da9c1369ddf7555239661724b45bdb149e2d5b99559a2152746c15150"
+    ],
+    "constraint:update_runs:update_runs_verification_json_check": [
+      "36e999554be5d1b67865ea2573e845e37c1d14f0ed3c3821cb682e8568dcd72e"
+    ],
+    "constraint:user_background_images:user_background_images_asset_id_key": [
+      "c84799d58faae01df7ef8cf977c9978b51d0a74ee2f66b197b4c3878946a0e2e"
+    ],
+    "constraint:user_background_images:user_background_images_height_check": [
+      "16adf8daff76bb2fb43eeb520dcf2a7a654f8ab3dc6e11177cd4fb2727121fb4"
+    ],
+    "constraint:user_background_images:user_background_images_image_check": [
+      "b1a31295709a83496eab00b25eae920f0ba63bcd96190680cad348e49b8925ae"
+    ],
+    "constraint:user_background_images:user_background_images_pkey": [
+      "1d47bcf9e9ba8245f6ae64bec585eb59548aa840ed99e7a719d3d1412b95674a"
+    ],
+    "constraint:user_background_images:user_background_images_profile_id_fkey": [
+      "b9798d769ef8f258afe5f51ce4f97d4f40b0a3485fcfa93d6daceaa4b8830f5a"
+    ],
+    "constraint:user_background_images:user_background_images_width_check": [
+      "3a22a7c3b17157f585482ed9c1092ece666d41b8b5c8f3286e2346c75d2f5220"
+    ],
+    "constraint:user_preferences:user_preferences_pkey": [
+      "7dc4690de93863788fc69f8dca5491c03e61e96d0c3c4a823d0f2911af377179"
+    ],
+    "constraint:user_profile_emails:user_profile_emails_pkey": [
+      "ca5f41a3070588b5a776ad1058c2fc77b205f58f68e2b5d0471b77e503024e9f"
+    ],
+    "constraint:user_profile_identities:user_profile_identities_pkey": [
+      "2f0ca8ff928857bd9ed37357a5a29720de187a2b07373b083ad0767a5b756957"
+    ],
+    "constraint:user_profiles:user_profiles_pkey": [
+      "ba1cbf2a32dc933a9351aecd30a226d9d48bec0b5bbd691be24bc041b79c6362"
+    ],
+    "constraint:web_push_approval_deliveries:web_push_approval_deliveries_approval_id_fkey": [
+      "4085f3bc12878f9b699bcbf93e8959c41ab2b4c3bd7339775684ffea51c68881"
+    ],
+    "constraint:web_push_approval_deliveries:web_push_approval_deliveries_pkey": [
+      "eac38f26e0c49e9819fc5f1ae77f84d7ae98ece72443e4e2b264c960ae42f9d3"
+    ],
+    "constraint:web_push_approval_deliveries:web_push_approval_deliveries_subscription_id_fkey": [
+      "021f06c2e5c2cd97df01467aac955e4a8fd8db910e1853ea76b0b5dffebfaf9e"
+    ],
+    "constraint:web_push_subscriptions:web_push_subscriptions_pkey": [
+      "c81528932b99f38253ba89e3edbfba6e2a19dd534e6eacc717cee6ddffd30138"
+    ],
+    "constraint:web_push_subscriptions:web_push_subscriptions_subscription_id_key": [
+      "26dd1f48e26e4a5c245d75e5327d986c161e9da347652ceb5c0eb698263e75ce"
+    ],
+    "constraint:worker_environment_credentials:worker_environment_credentials_credential_hash_key": [
+      "9d54e96ef2390df1d451e95b104337b53cc97b048ca6815f4e0b497250e901a2"
+    ],
+    "constraint:worker_environment_credentials:worker_environment_credentials_delivered_at_ms_check": [
+      "7fd10cb080fa5754475342e04e690693d864242c6792622d5666ec4e8613e8ba"
+    ],
+    "constraint:worker_environment_credentials:worker_environment_credentials_environment_id_fkey": [
+      "bf24fe7380d27366c3c990b7ed0b7dbf3df8383061bdf56e86aec440e37aca23"
+    ],
+    "constraint:worker_environment_credentials:worker_environment_credentials_expires_at_ms_check": [
+      "cd477d42e60e6f202ad52827d407c6eaffa54b068bdd72ebf7481416fd1a2519"
+    ],
+    "constraint:worker_environment_credentials:worker_environment_credentials_owner_epoch_check": [
+      "f07e442a8389cb4e8b2580d282d00c8197db388453887e4035f13a9368abf725"
+    ],
+    "constraint:worker_environment_credentials:worker_environment_credentials_pkey": [
+      "0145e0d29cfe0a9eee85f0bc1455c390c300fed1775db18488a649735be3a250"
+    ],
+    "constraint:worker_environment_credentials:worker_environment_credentials_rpc_set_version_check": [
+      "c615d3a3f862bee12e59434d9093c0b893c767a77b072ee3d6f2b9b86838ce8e"
+    ],
+    "constraint:worker_environment_session_attachments:worker_environment_session_attachments_environment_id_fkey": [
+      "67af6c4cfcd7e83d6f0d0ef4742f4bd33ef18df4a3fe31d2add425b7e2f0fd6c"
+    ],
+    "constraint:worker_environment_session_attachments:worker_environment_session_attachments_environment_id_key": [
+      "fd66b0e6fef166cde6275b3ff4c6e75a4cf616085f3f4acc0f3c703b3c2c4580"
+    ],
+    "constraint:worker_environment_session_attachments:worker_environment_session_attachments_generation_check": [
+      "2356168f0ed292e23d747070ac1de63de28d84bda61e774d20e6a1e31b068228"
+    ],
+    "constraint:worker_environment_session_attachments:worker_environment_session_attachments_pkey": [
+      "d4081e44a0ef4ad2a8172ca5904433c074d20f533ce837fdf0e7a8599a4228bc"
+    ],
+    "constraint:worker_environment_ssh_fallback_ports:worker_environment_ssh_fallback_ports_environment_id_fkey": [
+      "576460e8bd2c67129c827d72e94693dfc6c5b4551d005041d840ffb51a9c022a"
+    ],
+    "constraint:worker_environment_ssh_fallback_ports:worker_environment_ssh_fallback_ports_environment_id_port_key": [
+      "f2ec9e3b317c6c2cd4dc48a286339bbd9776e6e210a1c4d6dcae4a83190f061a"
+    ],
+    "constraint:worker_environment_ssh_fallback_ports:worker_environment_ssh_fallback_ports_pkey": [
+      "2d06109e8df7dff39d918ed96f2bac7eb49dac0ab853b70aa0592a1ee67fe3d0"
+    ],
+    "constraint:worker_environment_ssh_fallback_ports:worker_environment_ssh_fallback_ports_port_check": [
+      "c950a672908da34bae46c4ceab22a097c46bca031581960278932c3a4cb6c829"
+    ],
+    "constraint:worker_environment_ssh_fallback_ports:worker_environment_ssh_fallback_ports_position_check": [
+      "8a7b1c8ecab8d4ce91c996519aea778940fae956df7c5ec1836be2f56bbae5f3"
+    ],
+    "constraint:worker_environments:worker_environments_check": [
+      "edf2be129bac47bf6f6dc08e1c7b8445291ef53f0f8479a472add110b5610373"
+    ],
+    "constraint:worker_environments:worker_environments_owner_epoch_check": [
+      "2be6786bd418f8082276c9cd1fdae5f9b9314f7c606ab38adf71c6932032546e"
+    ],
+    "constraint:worker_environments:worker_environments_pkey": [
+      "39ae3ed73b865c6bd6f16e69c723c1c5b29334aac8894ac2900cf50fac37b372"
+    ],
+    "constraint:worker_environments:worker_environments_provision_operation_id_key": [
+      "c2efa4c204d50072aa96f5c3d0c466d0e0493666b32f6144d4a784e0fd507276"
+    ],
+    "constraint:worker_environments:worker_environments_ssh_port_check": [
+      "7e24df0d54be5a4d3fa52e0a6de5d195279822e66227c0bf5f2a23fcdbc7bbf2"
+    ],
+    "constraint:worker_environments:worker_environments_state_check": [
+      "3efd0fbea15f87b3df070b0069732d4b14610f04576b31d68000a0dbde513275"
+    ],
+    "constraint:worker_environments:worker_environments_teardown_terminal_state_check": [
+      "a9f8660f119e8bc6a1c6a20a274bfa28f5375835661400a69c1412af768f8f2a"
+    ],
+    "constraint:worker_inference_turns:worker_inference_turns_check": [
+      "d43d3884a9e260224d2b3a99e3a63e216326a489b0674946ebd2dc22a46bf766"
+    ],
+    "constraint:worker_inference_turns:worker_inference_turns_created_at_ms_check": [
+      "9baefff14e01369d5a0a0d5da3c438bb6f67eb89d3e0a1f37731613d6483f090"
+    ],
+    "constraint:worker_inference_turns:worker_inference_turns_environment_id_fkey": [
+      "5a8eb33dfdac058402bdf871568f5d5ab43387be2dc746b8871194629afc44b5"
+    ],
+    "constraint:worker_inference_turns:worker_inference_turns_pkey": [
+      "9dfcaa493d587a307e3800af9a60133e24286eab2fcee2e6e1c96cb9ee310b32"
+    ],
+    "constraint:worker_inference_turns:worker_inference_turns_run_epoch_check": [
+      "7a547d3ae18854b64f1b42f077a4d4dca63980fdf23f1d18aff82ca12e509687"
+    ],
+    "constraint:worker_inference_turns:worker_inference_turns_state_check": [
+      "86875bf3591d4e5e26f85bc7403c17e94883628bb17891d2bc7ac53657e17894"
+    ],
+    "constraint:worker_inference_turns:worker_inference_turns_updated_at_ms_check": [
+      "c576dc3d550e8155426badeeee5b7cd5a46023abdd7d410a3581d73d554974e0"
+    ],
+    "constraint:worker_session_placement_moves:worker_session_placement_moves_check": [
+      "d26550fe40c2ab5dbd286d3a25ebd8441682300c689e42540020f9510881c228"
+    ],
+    "constraint:worker_session_placement_moves:worker_session_placement_moves_pkey": [
+      "3529b298abae4cdd3a90111a79f8dc60b60e27bf683a3b0bc00da322459b79db"
+    ],
+    "constraint:worker_session_placement_moves:worker_session_placement_moves_session_id_fkey": [
+      "9c38b2c5d610a97d3c3d5edd49e5046ab2ff271f64e6aaf69c1afff11c454a6b"
+    ],
+    "constraint:worker_session_placement_moves:worker_session_placement_moves_session_id_key": [
+      "b351c6b051c5b423d9ab88c6a6694f31a87f73f45c0ee0888be27a4f9c319df8"
+    ],
+    "constraint:worker_session_placement_moves:worker_session_placement_moves_source_environment_id_check": [
+      "84f9091e6388acad27fe757b2b225aa98ac35c1ac5dffcf2d66b9b6950f9448b"
+    ],
+    "constraint:worker_session_placement_moves:worker_session_placement_moves_source_generation_check": [
+      "6b99e8d5cba24c0451ebe176e8ece7431bafac65efde9a7ea529e364b2862ab6"
+    ],
+    "constraint:worker_session_placement_moves:worker_session_placement_moves_source_owner_epoch_check": [
+      "97fc5a6e594ff08477171106d8ede97afa2b0bb140e27ebcee7767cbc5906959"
+    ],
+    "constraint:worker_session_placement_moves:worker_session_placement_moves_target_kind_check": [
+      "7d9af01b05c04b340c586fefa43d1e4df8b52ff4de009ce8947d5af76f57125d"
+    ],
+    "constraint:worker_session_placements:worker_session_placements_active_owner_epoch_check": [
+      "405c3269fcaf9580c8473c4157b88cc0322a6c0c2fbfd504e3379e58611ec4f3"
+    ],
+    "constraint:worker_session_placements:worker_session_placements_check": [
+      "ef8d723d7b6c028804cf8c7f7783299c161c74e320803ee2bea8ca28c77db3d3"
+    ],
+    "constraint:worker_session_placements:worker_session_placements_check1": [
+      "4f4c7dd8102c9ed4332863ccc6cb9cc3467d2f796ee5e35bbe61aa916b942f13"
+    ],
+    "constraint:worker_session_placements:worker_session_placements_check2": [
+      "e9c3ed2ff50b282befb2e3d720019771f96daeaa895bdb74c87a9a176dc63364"
+    ],
+    "constraint:worker_session_placements:worker_session_placements_execution_mode_check": [
+      "25243f09e54173aa0ab71c6074944fcc9bf4768c4a326c1a01f2f80ee2582d1d"
+    ],
+    "constraint:worker_session_placements:worker_session_placements_last_live_event_ack_cursor_check": [
+      "6a3bca34f7c7eb8ffda0f20787593476392256111b9713d0e9cb000aac643abc"
+    ],
+    "constraint:worker_session_placements:worker_session_placements_last_transcript_ack_cursor_check": [
+      "d621aeec0cc0ad526e7970c7debcbf5cdda57e202a8b0f74b05f801d07d16e4c"
+    ],
+    "constraint:worker_session_placements:worker_session_placements_pkey": [
+      "e7072b313c3cf07b95850284026359204f578a1e2f238d233f46fd968ee9bdbd"
+    ],
+    "constraint:worker_session_placements:worker_session_placements_state_check": [
+      "c4c34213ed91d22d71bb8346ec6969a148137d247e1701feb62d035b7b07e9df"
+    ],
+    "constraint:worker_session_placements:worker_session_placements_transition_generation_check": [
+      "82987d91240f2ab2ce117e72f1bcdc5ec1697d21e0b772975a99576803da4c76"
+    ],
+    "constraint:worker_session_placements:worker_session_placements_turn_claim_generation_check": [
+      "824a08374299685457ddc69e76696b2f497faea989dc2bac8096759d58796d59"
+    ],
+    "constraint:worker_session_placements:worker_session_placements_turn_claim_owner_check": [
+      "8c96278bccb26a87d884cd05c9602f657a60d9db347a91c88091848ad6fa1dd8"
+    ],
+    "constraint:worker_session_placements:worker_session_placements_turn_claim_owner_epoch_check": [
+      "8730ca6f96af1ebd4ba257ac809d0a78b0ca119e2d66ba71b919728c8a718cd1"
+    ],
+    "constraint:worker_session_tool_operations:worker_session_tool_operations_pkey": [
+      "8890f8bf7675091136a824e8b69f80ff14349381ea511f80552437e7fb3ae7ef"
+    ],
+    "constraint:worker_session_tool_operations:worker_session_tool_operations_source_session_id_fkey": [
+      "656ddb1227e3bd10e2600de96609e3bfcec8348940fe9b735809f5a02898c59b"
+    ],
+    "constraint:worker_session_tool_operations:worker_session_tool_operations_status_check": [
+      "734f3a1369e6dcf3482f441cec2f8ff4e0fac86cec447e3f9acee27a64fff535"
+    ],
+    "constraint:worker_session_tool_operations:worker_session_tool_operations_tool_name_check": [
+      "ff0037ac179f7b3db65d7d6f2cea65807f2ac39d4f196b24e8d78dea7fbda53f"
+    ],
+    "constraint:worker_transcript_commit_heads:worker_transcript_commit_heads_next_seq_check": [
+      "203faf78117cdd579c23206ac6eece5ee8e12810ea3bc9376e703a13949a91dd"
+    ],
+    "constraint:worker_transcript_commit_heads:worker_transcript_commit_heads_pkey": [
+      "1046f6856383e0b1f02b5db488bfd90797d72855a6e3bf41f50f014ad80160af"
+    ],
+    "constraint:worker_transcript_commit_heads:worker_transcript_commit_heads_run_epoch_check": [
+      "e1496593d35b2ac8de9866f44c05205d3f3bfe4a6f03941029751340d7c84113"
+    ],
+    "constraint:worker_transcript_commit_heads:worker_transcript_commit_heads_updated_at_ms_check": [
+      "2a6986fe4292ea4b87a7984ad1d34e77622102594d41bf350e6568af0b50e675"
+    ],
+    "constraint:worker_transcript_commits:worker_transcript_commits_check": [
+      "c44c772987d0cd28e3c1fd69602dc0e4f4e74f3e5ffd14f0c032838ba1e0885d"
+    ],
+    "constraint:worker_transcript_commits:worker_transcript_commits_created_at_ms_check": [
+      "8212cb2cfe00b3d7451869bf31d778e25e908ca13c72d63dfdf8b6daa123c51f"
+    ],
+    "constraint:worker_transcript_commits:worker_transcript_commits_pkey": [
+      "18ba6ca1ea68611ae42d3f4886850050999471821b0cf37cf8a8dcfcbd5b5084"
+    ],
+    "constraint:worker_transcript_commits:worker_transcript_commits_run_epoch_check": [
+      "4d7e752f1b74f9d1c672031b57953175a5b0cc4f0a5994b73ecb10a94005ef63"
+    ],
+    "constraint:worker_transcript_commits:worker_transcript_commits_seq_check": [
+      "f23081d045ec15ca2f09a7e506acc32ea29dee122d52cada34fa1817f201ee64"
+    ],
+    "constraint:worker_transcript_commits:worker_transcript_commits_session_id_run_epoch_fkey": [
+      "0702199a99190e0b83fd39030ffdb14f1720463b3aaea6d390970586279ab3a5"
+    ],
+    "constraint:worker_transcript_commits:worker_transcript_commits_state_check": [
+      "6affeb377ee40b9af2cd6234e79bd2d4fee7cc951ddec7036899366817019894"
+    ],
+    "constraint:worker_transcript_commits:worker_transcript_commits_updated_at_ms_check": [
+      "b27ef01c9d353e09d73a95bb0c0a00e9406f15f12993b1ab4bc7bd8677649234"
+    ],
+    "constraint:worker_turn_tool_authorities:worker_turn_tool_authorities_owner_epoch_check": [
+      "de014123fbf988b68ed070a2181562de1b691069cf3f47c17dba9a30d652366b"
+    ],
+    "constraint:worker_turn_tool_authorities:worker_turn_tool_authorities_pkey": [
+      "636ebf91b85ddd3f8577caa8e4c4e0ee4346eae2fb097d185b554c53228199f3"
+    ],
+    "constraint:worker_turn_tool_authorities:worker_turn_tool_authorities_placement_generation_check": [
+      "93d89c30c8e14f44120989517fba5c3dd5c48e3cda675c32a363a14dbeed2261"
+    ],
+    "constraint:worker_turn_tool_authorities:worker_turn_tool_authorities_session_id_fkey": [
+      "3020bbfc1b9d81948690482e472cb52f2e2fc5045c311446706549dd207b3e24"
+    ],
+    "constraint:worker_workspace_pending_results:worker_workspace_pending_results_owner_epoch_check": [
+      "2d8f5dafebad75173cd4b7cfd55f54b409c17e41d757834f5d3e46797952a10f"
+    ],
+    "constraint:worker_workspace_pending_results:worker_workspace_pending_results_pkey": [
+      "e371deaf26bdcc011f49c59235223f2b3559cb05646ae81b345915d05274e805"
+    ],
+    "constraint:worker_workspace_pending_results:worker_workspace_pending_results_placement_generation_check": [
+      "e2793ad3ecc3dd3d26918f1bf0a05421cf8e8b8bfede1af41cbf32945fc720f8"
+    ],
+    "constraint:worker_workspace_pending_results:worker_workspace_pending_results_session_id_fkey": [
+      "d140b41f5070e4d292dc7deac2129c178c59f776192ef5a53a9b9b5baab88e6c"
+    ],
+    "constraint:worker_workspace_reconciliations:worker_workspace_reconciliations_base_pack_check": [
+      "e3c36a96cdcaeaebfb946a92cecdb6a0bfb29baff2ef8417edd5fbbf2df1fd04"
+    ],
+    "constraint:worker_workspace_reconciliations:worker_workspace_reconciliations_owner_epoch_check": [
+      "b6d77236ae34ab208d7ac95160ea8981ca5d837275efb5036bd10fe8f338b9b9"
+    ],
+    "constraint:worker_workspace_reconciliations:worker_workspace_reconciliations_pkey": [
+      "017066436383a2904f7edd140cb95b2d06a645faf5df1d0595aa0c020defac97"
+    ],
+    "constraint:worker_workspace_reconciliations:worker_workspace_reconciliations_placement_generation_check": [
+      "7bb00717f839fbaea901cac34cb5cc28202e27e814a97f35d847635b85962d6b"
+    ],
+    "constraint:worker_workspace_reconciliations:worker_workspace_reconciliations_session_id_fkey": [
+      "44ded9d10e1b6d7098c1fdd87f267a00ad4f7e177f296cb162106da8a11222cf"
+    ],
+    "constraint:workspace_generated_bootstrap_hashes:workspace_generated_bootstrap_hashes_pkey": [
+      "fa571a38ff0f1774ae74a243ef30d404d9020aa040cd2f3e270dc5a5c8fdd19b"
+    ],
+    "constraint:workspace_generated_bootstrap_hashes:workspace_generated_bootstrap_hashes_workspace_key_fkey": [
+      "6686de87ecd9a4739c33c2c54812f0e1a23079dd65150113e6a8edafd9c54c6d"
+    ],
+    "constraint:workspace_path_aliases:workspace_path_aliases_pkey": [
+      "974aaf7da404fba27adc2399b2ce65cafc9b805166e48c9bebbd54222c46cd46"
+    ],
+    "constraint:workspace_setup_state:workspace_setup_state_check": [
+      "7d60648ce060a4d99ae52e980d372010a02570e4f4780964863ac0381873ef76"
+    ],
+    "constraint:workspace_setup_state:workspace_setup_state_pkey": [
+      "9a9e024a66ad84f3bafaaa3291fa6fb439721f9a3bec6498ec70fb3ae36a72b8"
+    ],
+    "constraint:worktree_provisioned_file_chunks:worktree_provisioned_file_chunks_chunk_index_check": [
+      "f48f26d60e48940f8bc0a08d168a5a1d43ece68cbd34404bb478524d9d0e6173"
+    ],
+    "constraint:worktree_provisioned_file_chunks:worktree_provisioned_file_chunks_pkey": [
+      "c324e23b1150e462635f0b86021c9893ef2f16865815e16bab6b074bc197382d"
+    ],
+    "constraint:worktree_templates:worktree_templates_id_key": [
+      "e267013f46670462fbdcf3c3efea34e5cdca0e8a22193830c8097d745fd5a610"
+    ],
+    "constraint:worktree_templates:worktree_templates_pkey": [
+      "efc1f38af6c0438b3cb0f9c242af4587a504880c87175e6cd8314640b2078764"
+    ],
+    "constraint:worktree_templates:worktree_templates_status_check": [
+      "a4140e16f13bd3612d5cd82146ed2e8c1cc439ff6dcfce6e8bf3d91ffd061667"
+    ],
+    "constraint:worktrees:worktrees_owner_kind_check": [
+      "db5f46fd472d78c567b7c8b489d302badf0bc03560c04bfec9ac662a053b7935"
+    ],
+    "constraint:worktrees:worktrees_pkey": [
+      "b3fd341faa900c8df5d7293e19823701d70214219503aa03849ae27beaebaaac"
+    ],
+    "default:acp_replay_events:estimated_bytes": [
+      "766cc67ef9f07b32111300504bb97ca0c413eea326f51df4fffec1baf2d924e9"
+    ],
+    "default:acp_replay_sessions:estimated_bytes": [
+      "52cb6f296bc00a231c9c0539b19b64bc3bcec7c50b40f082c38f1540f82ad672"
+    ],
+    "default:agent_deletion_journal:cleanup_completed": [
+      "bf6880f42152d71cd0d928daa7d1eacd911733f6d5a25a7c17f2cf79fe333950"
+    ],
+    "default:agent_deletion_journal:cleanup_paths_json": [
+      "80d58c32f123b4c0fb86c1b381ad2f50e70a84ed0b923dfce0b0869ced4dfae6"
+    ],
+    "default:agent_deletion_journal:database_paths_json": [
+      "82931886fbc1398ba6a04e674e81883f8d7334b1f3ccf66c5d387b1e275e1f0c"
+    ],
+    "default:agent_deletion_journal:delete_files": [
+      "c356bd50d0a12e6224f4336e421ba405a560789182b84bc4a7dfaa3a53ba1f9a"
+    ],
+    "default:agent_deletion_journal:operation_id": [
+      "2b494a87dd326bc736997049eb337a271ac2d3dc90d88ca0ea5f1981e2fd2e32"
+    ],
+    "default:audit_events:schema_version": [
+      "b39afbf3f7edfa3f27e609ff6990103f9efeb43184c7456c8b09377548f5514a"
+    ],
+    "default:channel_ingress_events:attempts": [
+      "7782a4e4f8306f6ae1ae7640b19887132548d928cc1fcb7210e367fd93db421e"
+    ],
+    "default:cron_jobs:sort_order": [
+      "f17fb80187e2fbc52dc81ad001e74531ba70e701bc06b5a37f982030a2100a11"
+    ],
+    "default:cron_jobs:state_json": [
+      "8e2db105cb06bcc2a1b9f8b2c15509f6b933e4ead24e0a28f34f922b52fed18e"
+    ],
+    "default:cron_run_receipts:delivery_attempt_state": [
+      "65d7578c8ab348b951ce3d8517aac48db13ee4059cf85b253b912b5544fdb5b1"
+    ],
+    "default:delivery_queue_entries:retry_count": [
+      "04c5be366124cb82afecd9d2b0192e41c3c5db57f41e3d93cd5b20b7b8804db9"
+    ],
+    "default:diagnostic_events:sequence": [
+      "31b763d9e62df1e09f15360144eaaac058435eaa99e62b8ac1a93edf54b01832"
+    ],
+    "default:flow_runs:revision": [
+      "e9fdc525cac5be8b6ab02ed08334c374f4d46da063989da1141bc09e95779b7e"
+    ],
+    "default:flow_runs:sync_mode": [
+      "db7f8d1557e822e040890cf05abfc4f19e2f36566a7064e88b0c4b001ab68565"
+    ],
+    "default:local_workspace_projections:revision": [
+      "30b4df99e7b697d601f0a353b8a6dfc150843f84d4920adf378d960181a46bd5"
+    ],
+    "default:managed_outgoing_image_records:cleanup_pending": [
+      "ecd0c47139ce725e8abc9e6b721860866de56894cee5b696dbd8ae9c06e3efd9"
+    ],
+    "default:meeting_transcript_sessions:export_manifest_json": [
+      "f993af3d672eb522abb4a00415820f671d062cd247bf7ae50a4ff15a0206ec15"
+    ],
+    "default:meeting_transcript_sessions:export_pending_json": [
+      "a1bbc59308c7a8ba12e40ea54600c4eccfc19e15fd3e0dd522602a021b8f9e79"
+    ],
+    "default:meeting_transcript_sessions:next_utterance_seq": [
+      "315743221a89b8966af551edd8e89f8b04f08668021f1d65461e76920ca4cb6f"
+    ],
+    "default:migration_sources:removed_source": [
+      "8211cee466c446a5271bcf9811d97476760b5e63871846df7d41ccaa7aa3ca7c"
+    ],
+    "default:operator_approval_standing_grants:use_count": [
+      "f2a110ff5e3db5afb3c838608aa8d9a6d5fbe8b48fe7d389fee655629fb4cfa7"
+    ],
+    "default:operator_approvals:requested_by_device_token_auth": [
+      "3ee0cec0044bd336772bb0e83d94e43e974a4932869ab685e1254e70445af831"
+    ],
+    "default:session_inbox:attempts": [
+      "0271c45639b3fc8cbc6630e80c374b6cde6a18acb1032fcf62daafa6f2edfa52"
+    ],
+    "default:session_repository_workspaces:run_setup_script": [
+      "3b30480eeccd966822c1af96932195d2d8ae1b436e05d5168dce31ab1f31b461"
+    ],
+    "default:session_state_heads:pruned_max_sequence": [
+      "5bdb66840a8e38b99f6619befe1f0202ba0a402860823eaf58e84fc8956d4750"
+    ],
+    "default:session_watch_cursors:last_seen_sequence": [
+      "98387146fc4a9e4750ffcfbb88d64b3230eb74e29514a23c347c75c71786eb82"
+    ],
+    "default:session_watch_cursors:material_sequence": [
+      "6fee91f2fd932016a1124daa0dfca9ab99bf8523bf6ef7c2d746ab697e3759f0"
+    ],
+    "default:session_watch_cursors:notified_sequence": [
+      "ffe17ebbb67bf125a69e5278438338a9f19edebdd06636d26b5a5c5200392612"
+    ],
+    "default:session_watch_cursors:provenance": [
+      "6adb4e1bc4a1a81470ac15390e4e2a99d4fe506981af9baeb14ea5a21a0e777f"
+    ],
+    "default:subagent_runs:payload_json": [
+      "65bf70f458774023a88aea5f61528ded3cebef8e56b4ec9820805c6a710b6d9c"
+    ],
+    "default:template_mcp_server_refs:independent_owner": [
+      "2311b93b98fd7848a630bd1d1f1a835744788a56cc331955959d309221129204"
+    ],
+    "default:worker_environments:attached_session_ids_json": [
+      "a7234dfa4e1db991a8174f610aaa66ba68d394238950c021258294657ee40cf4"
+    ],
+    "default:worker_environments:owner_epoch": [
+      "1efa930fa9f44e70f1405c3479877d4503ad1dae09aacd2d134cebee29990b2d"
+    ],
+    "default:worker_session_placements:transition_generation": [
+      "164bf6c05ace1cb72c6fc29d34fa27ee6dcf0164bdcb893e54340439812f6f69"
+    ],
+    "index:acp_replay_events:acp_replay_events_pkey": [
+      "685ba412c0c24f01820143d75c24dde97a10fba9d0ea0ce65331ce0cfef18aab"
+    ],
+    "index:acp_replay_sessions:acp_replay_sessions_pkey": [
+      "96f69a109f47603c06a56a3a56f596662fcf65e9ef29d6a6848b0bf070e64052"
+    ],
+    "index:acp_replay_sessions:idx_acp_replay_sessions_key_updated": [
+      "744b773f7c4356dd5ed975f9f283e9ad4dc1c4fcd16b38deb819a815ac9e0efd"
+    ],
+    "index:acp_replay_sessions:idx_acp_replay_sessions_updated": [
+      "6e94f1dc8dbb4598293d456b15585ab0fda62da6b0e0801405aa7a59d668fe3f"
+    ],
+    "index:acp_sessions:acp_sessions_pkey": [
+      "19dd26af17b1db67c1ac1c58517f8ac461e62c6bd89f8555a94de327fada5899"
+    ],
+    "index:acp_sessions:idx_acp_sessions_agent_activity": [
+      "6e7082a55189ba9b765565bc2d46e2862ab0ebbd6c61998677e5efcaa17a7050"
+    ],
+    "index:acp_sessions:idx_acp_sessions_resume_acpx": [
+      "3b9e95847e57109a2c5bca5f5c7b661f2b4316aa11ac5f8530dadcd49d86b34f"
+    ],
+    "index:acp_sessions:idx_acp_sessions_resume_agent": [
+      "199ecdc3cdc6debc9a57ccb8b87217f1f2a90ce7f586251b0e66e76c53f4db7c"
+    ],
+    "index:acp_sessions:idx_acp_sessions_state_activity": [
+      "faf18c25420c207cdd2cbf3c9a6847b6ff058959e2c9f695ae5d4afff0966b23"
+    ],
+    "index:agent_database_leases:agent_database_leases_pkey": [
+      "cb446f927be8276522f980c9fa038d31c90db799c0e8aec3540b5389240bd8f0"
+    ],
+    "index:agent_databases:agent_databases_pkey": [
+      "cee73aa6f8dc1703e9abaa2b1bdd6c45084021e7163ba4a47245cc29922e3ffd"
+    ],
+    "index:agent_deletion_journal:agent_deletion_journal_pkey": [
+      "1291175a82a48a36054f33974072d8393454b24d1e0f0b30522d54f9d083bd6c"
+    ],
+    "index:agent_provenance:agent_provenance_pkey": [
+      "d30aa4bc8f0841c7909c156775cb4e339d594d14d34e775283f4f83574208c0b"
+    ],
+    "index:apns_registration_tombstones:apns_registration_tombstones_pkey": [
+      "85519f9b242ca65d7fc2adfdc688e79ddecadd67874f68ba5fc70d87bcd2875b"
+    ],
+    "index:apns_registrations:apns_registrations_pkey": [
+      "f86740c758f83f145bdf16f3517dcbf46d19d592baa0366e3ecc2b17bb2fff14"
+    ],
+    "index:apns_registrations:idx_apns_registrations_updated": [
+      "cfb117514f70668cb56d4ef6a14f4f51839c6eef87f1508d68d321b2f94b0f47"
+    ],
+    "index:audit_events:audit_events_event_id_key": [
+      "0cb87aa544b366c8f993a1def518c0455fe5d4d4c023a965e4d5711386c21878"
+    ],
+    "index:audit_events:audit_events_pkey": [
+      "39e2d67c3413cde1e22dd98a8077194752b6ea18e31033cb5f0105d82b36c81b"
+    ],
+    "index:audit_events:audit_events_source_id_key": [
+      "0c4c225a34d7dea12c5120d05ebd23e7298ad921dd4155fb526d1ec557b826a2"
+    ],
+    "index:audit_events:idx_audit_events_agent_sequence": [
+      "b4b72bcae32c1919b5654065462d0ef1f2c30e07600aac5cc595be31ff8390d6"
+    ],
+    "index:audit_events:idx_audit_events_channel_sequence": [
+      "20dce76567781a8fab083ccc3a5514efdeeb975e63b00a8ac3de7b1965bba815"
+    ],
+    "index:audit_events:idx_audit_events_direction_sequence": [
+      "0228dbca251a015bcfac449e7aa1f90d8a9aa64d9d4a032a6c5e1e496c724af0"
+    ],
+    "index:audit_events:idx_audit_events_kind_sequence": [
+      "6ba0f2a5a46c891662db7589778382ec9523210465c6e9c85b446d2ebaa9a73d"
+    ],
+    "index:audit_events:idx_audit_events_run_sequence": [
+      "55cc44f1d70facf2604f6e29371269628302b6e4f6516e0fa67e094d4fb3a85b"
+    ],
+    "index:audit_events:idx_audit_events_session_sequence": [
+      "d7ee2f64a7760edef16a7de2608965fd508fbe43ff22b2dfccbcc2e1d594e8f4"
+    ],
+    "index:audit_events:idx_audit_events_status_sequence": [
+      "434e84df6e0aed5f245212ecf43f8a14fecb123a79e5b5ac717ba3cccf1e6fc5"
+    ],
+    "index:audit_events:idx_audit_events_time": [
+      "8d2c90879b69031201bb77406cc88b05c9912d365d3347715fba34107a60cbe5"
+    ],
+    "index:audit_identity_keys:audit_identity_keys_pkey": [
+      "9586b086f16189f2a64ba130144f28bab28bb103cdae71bdd4ea7069e59bf145"
+    ],
+    "index:backup_runs:backup_runs_pkey": [
+      "a094fa6377ea15c70c900f53a2d9879ff7f54e6ca5759a384ff5f00b275d8fbe"
+    ],
+    "index:backup_runs:idx_backup_runs_created": [
+      "1790f243bd89374c892ff9b4755feb8d3b18a5170e53f3bf1c16b1191ea5bc1e"
+    ],
+    "index:capture_blobs:capture_blobs_pkey": [
+      "e9ea97f95cb41aabe4805b6a79b7fd51df99346aa53b2414184b3d02b78926a6"
+    ],
+    "index:capture_events:capture_events_flow_idx": [
+      "0b56c41456a129061659fc76d1002c15ef6c24c35c27e5c28a6715ab8a15fb0f"
+    ],
+    "index:capture_events:capture_events_pkey": [
+      "c1141fcde8fc33cfce22940d761681f7061be0a5709da4337d94e0787600a2bb"
+    ],
+    "index:capture_events:capture_events_session_ts_idx": [
+      "c198bcfeca29e6f809bf3084bff45fadd86f03bf9a46ddaa2c4f5423fae92a10"
+    ],
+    "index:capture_sessions:capture_sessions_pkey": [
+      "33de7ea12075c91012910ae60bac7e9580a3c52268820e4ae3956390f650184f"
+    ],
+    "index:channel_ingress_events:channel_ingress_events_pkey": [
+      "0600ff43dc547002cfdb7f6df36f3798cdb18b000ddf9e5f3b1952f81d514429"
+    ],
+    "index:channel_ingress_events:idx_channel_ingress_claims": [
+      "0a483f47e062885dcfddcde71eedca0ac4189fa290f99e3423c0f767b926e6d4"
+    ],
+    "index:channel_ingress_events:idx_channel_ingress_lane": [
+      "b6cbe5e3aa2d2a40029041031a5f42f7dd1b5ba43c276006f0f6ddcdd7f65328"
+    ],
+    "index:channel_ingress_events:idx_channel_ingress_pending": [
+      "4d4799a639261be27dcc4cd96c8d2bca22e8f56c48fa5407be78c60a2d7355e5"
+    ],
+    "index:channel_pairing_allow_entries:channel_pairing_allow_entries_pkey": [
+      "2d575e1c7ff3d600d5706343976d81a2263b24a269c5027e0c6af5d019a35497"
+    ],
+    "index:channel_pairing_allow_entries:idx_channel_pairing_allow_account": [
+      "58f591c2cfbec484e666ec53d8c1847b96e2f4a48962c781aef333c8e77ff594"
+    ],
+    "index:channel_pairing_requests:channel_pairing_requests_pkey": [
+      "35e7129eb5d427eb3f02fd54324d83e7fba68673ad474f412bacc832b20ff815"
+    ],
+    "index:channel_pairing_requests:idx_channel_pairing_requests_code": [
+      "381d1d0f8987a18d7a338368ea58d5451e450a7828ba7188fe4433b7c4a777fa"
+    ],
+    "index:channel_pairing_requests:idx_channel_pairing_requests_created": [
+      "3c7aea4f5fe6e525b9a2cd175d9249485d2ee3eea7f903e2d5acca30d97f8138"
+    ],
+    "index:clawhub_promotion_claims:clawhub_promotion_claims_pkey": [
+      "86113132fbea948fc3ec8320141b3b5aa588666c3965792d513a1065b1bfdf45"
+    ],
+    "index:config_health_entries:config_health_entries_pkey": [
+      "5eee2af61c9b9fb3ade4cab3e853873bd99968d9bd544592ab96bf76adb88fb8"
+    ],
+    "index:config_machine_state:config_machine_state_pkey": [
+      "325a0274e731b1a5f535118ecf21778daa12d9382f9e729da6d6bb68712eada0"
+    ],
+    "index:config_revision_keys:config_revision_keys_pkey": [
+      "7f53419e75f8fe17e7c4911c0dc922acc5d286d13544fc7bcf1dfe512aeb43f1"
+    ],
+    "index:cron_job_runtime_authorities:cron_job_runtime_authorities_pkey": [
+      "4b14a783ffad81e43d151e7453c789ce89be83ac5c28b7fc08fa9b905aaaefd3"
+    ],
+    "index:cron_job_scratch:cron_job_scratch_pkey": [
+      "b6a1391f51d9784b3b3de52cf5bee1f778001d20b8d8788fc9c321e21ad826ee"
+    ],
+    "index:cron_job_scratch:idx_cron_job_scratch_store_updated": [
+      "9cdc31a2e1c63862b231710f3289138d0557780fd2ab24c12e552f2cf8ad1b90"
+    ],
+    "index:cron_jobs:cron_jobs_pkey": [
+      "af7281055c7b8d92a002fb472bbff0bd957ddb6d0c63e8821ea2cc508b3ea71d"
+    ],
+    "index:cron_jobs:idx_cron_jobs_store_order": [
+      "97f9c769efce5af260a857f4e2fbace0a95190143f067aecb9185815c9ce99d0"
+    ],
+    "index:cron_run_receipts:cron_run_receipts_cursor_id_idx": [
+      "b4cb7cd78a387e24e4def0fdbc82ad7a191f469df56e7c13ee0c0fc0c2b7cfba"
+    ],
+    "index:cron_run_receipts:cron_run_receipts_pkey": [
+      "2b7e1797caf4378be3208842b4e241b80920aa60cba8e4431ae98f2416ef52bd"
+    ],
+    "index:cron_run_receipts:idx_cron_run_receipts_active_job": [
+      "bbf1836131aff05df73dbb4bf54b2bc7c0914970f8c3e1cf618624fe6e2f3b91"
+    ],
+    "index:cron_run_receipts:idx_cron_run_receipts_job_history": [
+      "c47de42c2579357880f3bf0efbb8c60fe158fef69e7317c63af6c10fca7e8378"
+    ],
+    "index:cron_run_trigger_state_retirements:cron_run_trigger_state_retirements_pkey": [
+      "8e5ef42c55a2c335c79c0730a233d26fdb623d3f5ba88a1f78492f1d593987f4"
+    ],
+    "index:current_conversation_bindings:current_conversation_bindings_pkey": [
+      "0e91b058f3cae38c376823314e47e35332b1b9c389ddc1bc94e37757ba00b46c"
+    ],
+    "index:current_conversation_bindings:idx_current_conversation_bindings_conversation": [
+      "e135639038829c911d1ad1dbd376751b9220c0bb862b3a7484f9e3dd0e3f8d73"
+    ],
+    "index:current_conversation_bindings:idx_current_conversation_bindings_expires": [
+      "38ebedcf023eebafe0d2ee28cda1441759ea5bf032468e67eb9da21ac6120f83"
+    ],
+    "index:current_conversation_bindings:idx_current_conversation_bindings_target": [
+      "28d4f954f7a760febd4a2f2a820630c1356140e9e6b114b4a7f62d5518febcfd"
+    ],
+    "index:delivery_queue_entries:delivery_queue_entries_pkey": [
+      "7f22fac9bfbb598d636ae4a67375b7c08d6dd91bb1b073ddcc7fc714d302a29a"
+    ],
+    "index:delivery_queue_entries:idx_delivery_queue_bounded_retention": [
+      "b848f158d8b434fb244e80a11f7003e143bb431f0733c75965512d704a5dd274"
+    ],
+    "index:delivery_queue_entries:idx_delivery_queue_failed": [
+      "106adb9aa8b9ac8e6e76f9a930fc8f072a0110aa867b51fa5573e7262093079a"
+    ],
+    "index:delivery_queue_entries:idx_delivery_queue_pending": [
+      "00b793aa6e56dca04232d611d22a4c9e17a1c85496c38ee72e97418c852356f2"
+    ],
+    "index:delivery_queue_entries:idx_delivery_queue_session": [
+      "107e27f48a5727a9a51095d5933d52a7fa4367dae0c6194b4a858b2e4b0e8271"
+    ],
+    "index:delivery_queue_entries:idx_delivery_queue_target": [
+      "9d1007cdbb173fe3e5c4fb9e27b26a4e3260fd23633c0ff2e27a8ef0810a82cb"
+    ],
+    "index:device_bootstrap_tokens:device_bootstrap_tokens_pkey": [
+      "acac7db6784ce1ef5d0124bb2794422df6e81b50c1e37c7390b5fda11ec9ab78"
+    ],
+    "index:device_bootstrap_tokens:idx_device_bootstrap_tokens_ts": [
+      "32569988bbb8f9ebca410613eab6de6caa6f194d47983ecc2a2fc1133642bf58"
+    ],
+    "index:device_pair_setup_completions:device_pair_setup_completions_pkey": [
+      "77a1d942765265dae2ce0705bff8b6435e48bb93b4f082f94f65d0324a9ed8ab"
+    ],
+    "index:device_pairing_browser_requests:device_pairing_browser_requests_code_key": [
+      "db92b1217eb5fb28552ecf437267f8e00ee2aee491543a7e371d8b4157501595"
+    ],
+    "index:device_pairing_browser_requests:device_pairing_browser_requests_device_id_key": [
+      "9ca8ca03235ea5ce572098b6f83118e0e46233549febf3cb3fe66fa24640ddae"
+    ],
+    "index:device_pairing_browser_requests:device_pairing_browser_requests_pkey": [
+      "7c965371428258d7ed3125197796407f4ef5d71da655d514a67a5138f3585b49"
+    ],
+    "index:device_pairing_paired:device_pairing_paired_pkey": [
+      "61f210efe61736b50c1f87b90d160c3b0a9f134eefaec3d8b6fda0f3cfa46e0d"
+    ],
+    "index:device_pairing_paired:idx_device_pairing_paired_approved": [
+      "1f0df5a454c36cf1ec96ddc5c41d19f3213782f0a34ecd7d361bfff22a448513"
+    ],
+    "index:device_pairing_pending:device_pairing_pending_pkey": [
+      "e881212955fe23001e4ca35c3fcc9a29e779bf21904865cedb40eb944bde3c30"
+    ],
+    "index:device_pairing_pending:idx_device_pairing_pending_device": [
+      "705a9ef9c2424900e00bc006764861ce91ba6208d8181d774b38d7dade4735e5"
+    ],
+    "index:diagnostic_events:diagnostic_events_pkey": [
+      "9c8d9f774adf0c9e7d4a50d786c86e489a31d818380d832599334b9952b56509"
+    ],
+    "index:diagnostic_events:idx_diagnostic_events_scope_sequence": [
+      "4447b3d09ed82c281a4347ca2ee61cdc33519477422c38849bb2b46794245107"
+    ],
+    "index:durable_background_processes:durable_background_processes_pkey": [
+      "9a17b8634e0011fa35b3aa26f16267db29c2741d0b38530f795c717fa6001f4b"
+    ],
+    "index:exec_approvals_config:exec_approvals_config_pkey": [
+      "c1cdc6b60307a3ad534619f73f9ac17816b2e8d67bb51b9802b7f68a187c96a5"
+    ],
+    "index:execution_decision_facts:execution_decision_facts_context_occurred_idx": [
+      "cf54d217ed30954286d9b7c5053dd199243e3ab10451036464f945a28a2413a5"
+    ],
+    "index:execution_decision_facts:execution_decision_facts_cursor_id_idx": [
+      "5f0a89a5761a61f795342aca652769f80fa3417037605757ae50923b8945f4a3"
+    ],
+    "index:execution_decision_facts:execution_decision_facts_occurred_at_receipt_id_key": [
+      "63b2b73e945512cfeff9cb3cfcb61b7e3529fab13f88b38ab16048d7c46f5515"
+    ],
+    "index:execution_decision_facts:execution_decision_facts_pkey": [
+      "425aa611c49eed32e220149ef2200120ed868d7ffd672b1e01748708f57c20d5"
+    ],
+    "index:execution_decision_facts:execution_decision_facts_run_occurred_idx": [
+      "c275316e849e15e0fdcb20b74303ae5093872f2331f3da0ba0162b1959baf7df"
+    ],
+    "index:execution_identity_contexts:execution_identity_contexts_created_at_context_id_key": [
+      "b4787c10083e0104f554a0ce7765ca80951132a269ff00e7bab2352c4a07028b"
+    ],
+    "index:execution_identity_contexts:execution_identity_contexts_execution_id_key": [
+      "2b15d789e5f696f57f518cfdc510cd4f3bc9dd938aa640a4cb72ee462b12c49d"
+    ],
+    "index:execution_identity_contexts:execution_identity_contexts_pkey": [
+      "dd2f27f830cc3b957589edb530e14d5b508a761e2a48e37f207d4d3956afcee6"
+    ],
+    "index:execution_identity_contexts:execution_identity_contexts_run_created_idx": [
+      "4b2daadd929c31e876d1bd229aef4b3b92c30ad482ad1ec024a5ded0f68a33e0"
+    ],
+    "index:execution_owner_lifecycle_bindings:execution_owner_lifecycle_bindings_pkey": [
+      "f4ea6981bb9145637672001f069d2cea47cb7fe47e10f38350b745d7fc95fbdc"
+    ],
+    "index:flow_runs:flow_runs_pkey": [
+      "f3e7e0390b4c9470f21da26e6de53f5aded4533059ad034bfc6eba87937b9352"
+    ],
+    "index:flow_runs:idx_flow_runs_owner_key": [
+      "70a3229ff2f4a6a3df9acdb5ae70b69ded6910ce8e8a2f9d612b417cb884520f"
+    ],
+    "index:flow_runs:idx_flow_runs_status": [
+      "f149a3b99adeba48622e6424dff1b988017bf272e1b96493b982117cd0b47a50"
+    ],
+    "index:flow_runs:idx_flow_runs_updated_at": [
+      "b419fc5886a193ae774864c82fd0be859bf33766058778a447d886f555b1ea7f"
+    ],
+    "index:gateway_boot_lifecycle:gateway_boot_lifecycle_pkey": [
+      "21bd271c11c87af85f9a9dd2755f316b65f513ebb333540b6516b0b3a6305c9f"
+    ],
+    "index:gateway_boot_lifecycle:idx_gateway_boot_lifecycle_started": [
+      "f01366305c4ed70c1e2a9fd998ce53cd851202f913bf57e6675bb2c0da5c7cfd"
+    ],
+    "index:gateway_restart_handoff:gateway_restart_handoff_pkey": [
+      "0d0131e9dd202d1b871a6c6a80a77228c3d545ea60e0d52c7561d89c2ad76424"
+    ],
+    "index:gateway_restart_handoff:idx_gateway_restart_handoff_expiry": [
+      "992b47dbd6030e96ef895acbb3d08d7645435d2e5bafde64a4d3234d38af6541"
+    ],
+    "index:gateway_restart_intent:gateway_restart_intent_pkey": [
+      "b9a183bc6228a94d56b81426b397be86be032331fd88fd19302861977643a240"
+    ],
+    "index:gateway_restart_sentinel:gateway_restart_sentinel_pkey": [
+      "a99565751dc4a798d90d42a1b2da817b3e030d4c65fc29105c06dfc09e31b336"
+    ],
+    "index:gateway_restart_sentinel:idx_gateway_restart_sentinel_ts": [
+      "eb2cfd9ed33564d79b583998ef725efaab25063461026c6209ceaffa0cc972e5"
+    ],
+    "index:github_personal_publication_requests:github_personal_publication_r_owner_profile_id_session_id_i_key": [
+      "6d446c15c6a748c6dc9fa7992522d5bb4aa7d4089d02deb6590e4f05f15a0be9"
+    ],
+    "index:github_personal_publication_requests:github_personal_publication_requests_pkey": [
+      "6c93d4ec45a112aa773075f87213a012a132c80ceb64e22e14038d672f89c19a"
+    ],
+    "index:github_personal_publication_requests:idx_github_personal_publication_owner_session": [
+      "6950eb631f5fe73081a8c5240c7e08191a4f8f659d98558e31a1a24b600091ae"
+    ],
+    "index:github_personal_publication_requests:idx_github_personal_publication_pending": [
+      "10e3e3ff039380d6437309a3d824d03a188957ed2cc5e94818e5e2daf5068fc4"
+    ],
+    "index:github_publication_requests:github_publication_requests_pkey": [
+      "9e0f205f4d7a6df9a8ac7cea0566aa89ab0e9975c3c2dc684561588ab514a256"
+    ],
+    "index:github_publication_requests:github_publication_requests_session_id_idempotency_key_key": [
+      "3339f572bedbdd7ed143a6470ad596d4b74b047a7cfe032dc1d74c4becdce28b"
+    ],
+    "index:github_publication_requests:idx_github_publication_requests_pending": [
+      "e08348ff39e97828279b62f63af319e0c62257c92bc6b587081b26bb91efe829"
+    ],
+    "index:github_publication_session_lifecycles:github_publication_session_lifecycles_pkey": [
+      "d063f7f93698ec6b75383ae325fcb9a2b336e67d8b4a42cb210b2a07cc23c43e"
+    ],
+    "index:github_repository_publication_requests:github_repository_publication_requests_pkey": [
+      "7b158f8c8d7fb87d5f4131225906d0fa3a77a8b510bce19bb98f1a0b0404cdcf"
+    ],
+    "index:github_repository_publication_requests:idx_github_repository_publication_personal_request": [
+      "5b6f18afcf89d3afefee439185c2f63b00989c0e8b488ec1860b14ff84eae70e"
+    ],
+    "index:github_repository_publication_requests:idx_github_repository_publication_shared_request": [
+      "d837f16f77bd668268692118481a056af8d0f75c246e27a8cc79b03f74bf66f1"
+    ],
+    "index:local_workspace_manifest_nodes:local_workspace_manifest_nodes_pkey": [
+      "55e5f83244b7c7ecd61deca98df541bf017d004e3f1ae834261a4f12b46fc910"
+    ],
+    "index:local_workspace_projections:local_workspace_projections_pkey": [
+      "09d64185682c3e0d0d7d6d96efe48997b2f2816f34fa3f8dc92bebab881670dc"
+    ],
+    "index:local_workspace_projections:local_workspace_projections_projection_path_key": [
+      "07fe5e59d7b684dbf6a891f6a8f3d81a42048e1272a1eba91d7662e8a678a5ce"
+    ],
+    "index:local_workspace_source_path_sets:local_workspace_source_path_sets_pkey": [
+      "a53a28348e8fafba7f48d28f102c4b3c26f8e1aec4a744a593c36c6185022646"
+    ],
+    "index:local_workspace_tree_packs:local_workspace_tree_packs_pkey": [
+      "bf9f14839697a13ea5d44aac108778113e9fcab84277aec5e1b0abd1e7da1672"
+    ],
+    "index:macos_port_guardian_records:idx_macos_port_guardian_records_port": [
+      "622196b5db6348cf2c45400ae43f193e6a57939acd6cfb65610aede0abb5d7f1"
+    ],
+    "index:macos_port_guardian_records:macos_port_guardian_records_pkey": [
+      "e4ee9df0b92e62b758038495e0c92e26fc9c07ac5ea4afa973d865fbd7d3b73f"
+    ],
+    "index:managed_outgoing_image_records:idx_managed_outgoing_images_agent_message": [
+      "dbc3f30a5458fdc868f92e85c7757524f462252e6baf493f34dec3f64817f997"
+    ],
+    "index:managed_outgoing_image_records:idx_managed_outgoing_images_agent_session": [
+      "d79941d7e3bebbd7f2413f839ffa713f3d3bda0ad9dcaeeec104951ba7793557"
+    ],
+    "index:managed_outgoing_image_records:idx_managed_outgoing_images_message": [
+      "e0f9aaf8a60900fd75ce073cf3c5662c892a058640714315578dc4e46e5f74d6"
+    ],
+    "index:managed_outgoing_image_records:idx_managed_outgoing_images_session": [
+      "eb55e78e31884bed682c1839cbda34bf6d9ab218b7fede077deb884c6ad4d2e1"
+    ],
+    "index:managed_outgoing_image_records:managed_outgoing_image_records_pkey": [
+      "91385f007c1c7430ded741a1c9d627b3d291c3933666df1302dba5f4797bf661"
+    ],
+    "index:mcp_oauth_pending_authorizations:mcp_oauth_pending_authorizations_pkey": [
+      "c47d73c9021831c72242188d018edb626a83ea5a690016848b15f0c1815e9392"
+    ],
+    "index:mcp_oauth_stores:mcp_oauth_stores_pkey": [
+      "fa965d4c9d7d6127be15fc354507c88e7d6d7bc367e07ac82a00f6302e5b03ee"
+    ],
+    "index:meeting_transcript_sessions:idx_meeting_transcript_sessions_account": [
+      "b5b3c81a3e64196cd1062f99efb9dcfe5fa3fbbddd560e2e37ac1a468d1578cf"
+    ],
+    "index:meeting_transcript_sessions:idx_meeting_transcript_sessions_agent": [
+      "bc9a0295cabe4e9baba72e821e1d655e9e71b5d0c252c375fdd8c083df8d3c61"
+    ],
+    "index:meeting_transcript_sessions:idx_meeting_transcript_sessions_chronology": [
+      "580acf99f0b8dff6bd0a7f138979f16a7162d2fee048028391bb7efd8b3b3c80"
+    ],
+    "index:meeting_transcript_sessions:idx_meeting_transcript_sessions_export_key": [
+      "b219863f1784af2e18d3ede7498da96a46ad855c9aff56321176cdd760408a0d"
+    ],
+    "index:meeting_transcript_sessions:idx_meeting_transcript_sessions_id": [
+      "d3ddf17145e4af51099cc3fb45e8eaad859c9ac741756f0e8a719ce6cabf9e29"
+    ],
+    "index:meeting_transcript_sessions:idx_meeting_transcript_sessions_slug": [
+      "3e2a1c73d6a3bae1b77316dcaf173726f48c24ee0befb690027ca173744094db"
+    ],
+    "index:meeting_transcript_sessions:idx_meeting_transcript_sessions_source": [
+      "c0d648f842cdc635955b006c436bcdea520d4fec8753696da351fe17c920f505"
+    ],
+    "index:meeting_transcript_sessions:idx_meeting_transcript_sessions_started": [
+      "fa7eb6a8111da3055bdf2a9429de6799342b559f05a011213cd1ff46113e1082"
+    ],
+    "index:meeting_transcript_sessions:meeting_transcript_sessions_pkey": [
+      "40332ed16d5fddcf12c89c9cd87d73aa3e88427e49b19c1499c3cae5c3b089e6"
+    ],
+    "index:meeting_transcript_sessions:meeting_transcript_sessions_selector_key": [
+      "010d600b4b82466a5c016047fe2bc468159508678aa75b43d201e1e10754e986"
+    ],
+    "index:meeting_transcript_summaries:meeting_transcript_summaries_pkey": [
+      "f351146e2a038d2d72ddca3b0a77ce80e4997cb2271fa815e569ad0df9e28ba2"
+    ],
+    "index:meeting_transcript_utterances:idx_meeting_transcript_utterances_id": [
+      "b3838ac0dd0ff2fd2f1d7e1e12aefc81f5fad96a5ea5cb7c787bcb16351db880"
+    ],
+    "index:meeting_transcript_utterances:meeting_transcript_utterances_pkey": [
+      "5ae1f35d94a2f681b4735ea6c7175a483529580215f0eede06cc48d6f5b2d005"
+    ],
+    "index:migration_runs:idx_migration_runs_started": [
+      "73665ba2a0fe76ddca372417bbd4f9148fb77601baacb67afa868a22235112f3"
+    ],
+    "index:migration_runs:migration_runs_pkey": [
+      "1b8d3c0ad13b90da04a8b848a8b08962efaa5ad8ab548c82c3c6eefbb0ea715e"
+    ],
+    "index:migration_sources:idx_migration_sources_path": [
+      "dab202b8a49dcbe5b51e7b98644c439a11f7245a8d753634e62ec8d5bbdb52af"
+    ],
+    "index:migration_sources:idx_migration_sources_run": [
+      "4360837aaa22a6807c9d406385a1ed44dc55415e7f8d64c2c9c95c31bbe42752"
+    ],
+    "index:migration_sources:migration_sources_pkey": [
+      "ae97a49fd67be7cb6df4f001fb0a3d74dcb104b2039de824e006196b68735844"
+    ],
+    "index:native_hook_relay_bridges:idx_native_hook_relay_bridges_expires": [
+      "85afcdef77befa8846a2c6cf4b4f405327ea8c8a65b31f97d3771ee606d7af85"
+    ],
+    "index:native_hook_relay_bridges:native_hook_relay_bridges_pkey": [
+      "1f59ac3df879090467d7524bd891de162c67e5be02e2e66ab93bcb975f10e5fc"
+    ],
+    "index:node_worker_launch_boots:node_worker_launch_boots_pkey": [
+      "48ee17a47a230c4073ee3826e18d7280286661f66031147fa0bdbaad162e300d"
+    ],
+    "index:node_worker_launch_cleanup:node_worker_launch_cleanup_pkey": [
+      "51b2f8c8501ca676c0a4e6c30ccb637121c79d4f5ad35bf903b94176c184ecba"
+    ],
+    "index:node_worker_launch_containers:node_worker_launch_containers_pkey": [
+      "944df80ea81363c5ec94525709c6f4dfc58ced0326338fe78fd678ce48f30e47"
+    ],
+    "index:node_worker_launch_process_scopes:node_worker_launch_process_scopes_pkey": [
+      "85a15d78f57fdf2b8d5a4a618ad059c7d761c3d9d5b988850e99e710c060a604"
+    ],
+    "index:node_worker_launches:idx_node_worker_launches_terminal_completed": [
+      "a43c0bc474d294ecd2b686f4a6e5a9a7774d20c5ea72d6120b1750b6f302b60c"
+    ],
+    "index:node_worker_launches:node_worker_launches_pkey": [
+      "a5c1b91944523a67c77fc0f93aa1f8f9c2e81a8dea3d52e39a63a75665888f7c"
+    ],
+    "index:node_worker_prepared_workspaces:node_worker_prepared_workspaces_pkey": [
+      "d78b56bad2e3865fc53690e67b8574a6eac911c02fd2f5f9eff6da9dae91d458"
+    ],
+    "index:node_worker_prepared_workspaces:node_worker_prepared_workspaces_workspace_dir_key": [
+      "bd1fe3581d009289c28b07e2a8f382f163c17d234149f73fe709b2c9313b86bb"
+    ],
+    "index:node_worker_turns:idx_node_worker_turns_active_owner": [
+      "b1f6aa6263fb40d322a8b1d89d1b16d01be14fd94cd06ab2cf149b35bdf501c4"
+    ],
+    "index:node_worker_turns:idx_node_worker_turns_terminal_completed": [
+      "8c424fed55ced1db4a3b407da4f9f94f344fab9080d8951cb1dbaee29ae40b0c"
+    ],
+    "index:node_worker_turns:node_worker_turns_pkey": [
+      "77b371ee3e89fc11fcc9f8efc6840ca2751d9a544c053cf9567ca6ce6dab2e0c"
+    ],
+    "index:official_external_plugin_catalog_snapshots:idx_official_external_plugin_catalog_snapshots_updated": [
+      "01874611be76cfccdac48cb4eadb3745086c3c44ab52aecb8ad1420cb419b47c"
+    ],
+    "index:official_external_plugin_catalog_snapshots:official_external_plugin_catalog_snapshots_pkey": [
+      "81fb7e7c63b5d8c1011aaefb55218972f0654e5e07fae8581b0583a85ec0bdab"
+    ],
+    "index:openclaw_schema_meta:openclaw_schema_meta_pkey": [
+      "44af00e689c9842f161531268aa03f4921429cdeeafb3ef099a8b0c7d581e783"
+    ],
+    "index:operator_approval_execution_identities:operator_approval_execution_identities_pkey": [
+      "a72405ab94c5a1c6d113cfc58d1da0f303d4b53449448a975ba86ff70ced2c60"
+    ],
+    "index:operator_approval_standing_grant_generations:operator_approval_standing_grant_generations_pkey": [
+      "3c4db87b22e1835cb40b2bafddbc79f3ecd295ac0a8c9d1299a3dc28dd78e68e"
+    ],
+    "index:operator_approval_standing_grants:idx_operator_approval_standing_grants_binding": [
+      "6cebb96d7361029ea0f741b40225be46e616b6c4875cd2b35d6f6059ed487ec1"
+    ],
+    "index:operator_approval_standing_grants:operator_approval_standing_grants_pkey": [
+      "07648826d9891f34900e6f5cb6ba069a291df7aff3e16216adac60cb872d3ea3"
+    ],
+    "index:operator_approvals:idx_operator_approvals_cursor_id": [
+      "be3be6f3b6bfca719736e4cd74830d66c923c3f90fc4d0aa928df59e66b41b67"
+    ],
+    "index:operator_approvals:idx_operator_approvals_resolution_ref": [
+      "0b100787d6f310d62fd3196092497a9d253d157cc906edb422b50f4249ecf239"
+    ],
+    "index:operator_approvals:idx_operator_approvals_resolved": [
+      "09c699e8e1947edd894c89fc1b4b22155e0b9ca0e1f018bebad94398a0ebf73d"
+    ],
+    "index:operator_approvals:idx_operator_approvals_runtime_pending": [
+      "b04bbd60290f9367595fb68d26fa3c756dc251b98c909200aabfebe5cb50e1c9"
+    ],
+    "index:operator_approvals:idx_operator_approvals_source_run_resolved": [
+      "f26143c09e5e26ddb4cca60a0cf405781ddb0f9ab0f8067359acb20247179a29"
+    ],
+    "index:operator_approvals:idx_operator_approvals_source_session_created": [
+      "b59c5d7a54ca66d9c67a4fab1b6ba87892b3c225ff54cad75f901a2539560cb4"
+    ],
+    "index:operator_approvals:idx_operator_approvals_status_expiry": [
+      "624ef54b961650b553e1fabd85daa6f6794117f40c2549affa65de25a7ed8fad"
+    ],
+    "index:operator_approvals:operator_approvals_pkey": [
+      "e1e16999562501f8971867897202ceec5e3b41340845d72c40b9bc8ab320d13d"
+    ],
+    "index:outbound_media_provenance:outbound_media_provenance_pkey": [
+      "002df0d94e3dd85c7edc9191a6b96d6adf6b4be294d936bb489e26c0acc93227"
+    ],
+    "index:outbound_message_execution_bindings:outbound_message_execution_bindings_execution_event_idx": [
+      "d8ce8dac16499cbd109cee5f2978d7369966d97032fd37009dbd148e457e6653"
+    ],
+    "index:outbound_message_execution_bindings:outbound_message_execution_bindings_pkey": [
+      "e335df95358f81c3616504c27618c4cb461d6f6dd11d853b316dd4dfc27cdaeb"
+    ],
+    "index:outbound_message_progress:outbound_message_progress_occurred_at_progress_id_key": [
+      "36fde65c9c017996bd5db5481ec3654416190579652ae1c5142aa63005575c91"
+    ],
+    "index:outbound_message_progress:outbound_message_progress_occurred_idx": [
+      "e0207712222e6edafe5032637c3a0f8e3128dfc593836b07197ae11adc8e5e99"
+    ],
+    "index:outbound_message_progress:outbound_message_progress_pkey": [
+      "66a9ec1ac2c05b9f34300420a49268dca715d599ea054cf6287a6a71741cdb43"
+    ],
+    "index:outbound_message_progress:outbound_message_progress_progress_id_key": [
+      "a9ce590f3cf10e715e110b6d8973b3fea251b94515e568da68dcd5153bdb64f1"
+    ],
+    "index:outbound_message_progress:outbound_message_progress_run_occurred_idx": [
+      "826e39421359aed022709925527eb7ca99c1b6f5e2ebfdbe32d44d2059ecd058"
+    ],
+    "index:outbound_message_progress:outbound_message_progress_source_id_key": [
+      "4dd5ebd1789b305f0c0366c7c83ed4b668b90b6ccd1164103bca3ff5cd2a0c12"
+    ],
+    "index:plugin_binding_approvals:idx_plugin_binding_approvals_plugin": [
+      "4bb37e472ce7353dbaaf9a49d6441739548c868909c1d7316e812be0eb3f6f1d"
+    ],
+    "index:plugin_binding_approvals:plugin_binding_approvals_pkey": [
+      "52ae1974cb740cacc5ba095f4790f72e1e10ac7bd79edeaf34909181c9fce904"
+    ],
+    "index:plugin_blob_entries:idx_plugin_blob_expiry": [
+      "6836281a1cd79482af955c4357f8dad3603d4758d96fa795c651b3ff0c272fa1"
+    ],
+    "index:plugin_blob_entries:idx_plugin_blob_listing": [
+      "f10c68a8f63ef15661c12fcc5966984df8d76b49d6a4685db281dff8ce5f7add"
+    ],
+    "index:plugin_blob_entries:plugin_blob_entries_pkey": [
+      "8256bf8ac05d6f8223ca1831b4a3a1addbf055111a2d9c0d0b3669af57eaabbd"
+    ],
+    "index:plugin_state_entries:idx_plugin_state_expiry": [
+      "1eaf10f423368e61d61dbad81001dd213874e28da0e78ed45bd47ac114106fd2"
+    ],
+    "index:plugin_state_entries:idx_plugin_state_listing": [
+      "3bf90d511bfe9d3585937d86f98ea7e05a7a61edd6b3fc4e1016ae3688405e2b"
+    ],
+    "index:plugin_state_entries:plugin_state_entries_pkey": [
+      "598b98e9e8f0641781e926659df90d30838e8c867c84724cfbd7b56c0b28142b"
+    ],
+    "index:projects:projects_pkey": [
+      "b0ec57c32646a4a4f44eb6ba56aeee247207354334d0adf38412129b5b86f42e"
+    ],
+    "index:sandbox_persistent_execs:idx_sandbox_persistent_execs_container": [
+      "081f6c45a8857bd55f5574d9946f0a2a61dcf6ff77e66016c26d9521a73c65fa"
+    ],
+    "index:sandbox_persistent_execs:idx_sandbox_persistent_execs_container_name": [
+      "99f7a473517ebeef336d0a64b51f6a34f8e56c21936dc521b75174b1b0b35f3a"
+    ],
+    "index:sandbox_persistent_execs:idx_sandbox_persistent_execs_source": [
+      "328b85cd2632563901e9635564c4a5254399bc397fe98067f8311c05c6608f72"
+    ],
+    "index:sandbox_persistent_execs:sandbox_persistent_execs_attempt_id_key": [
+      "5dd66ba5df18c0df30cc17e46932f8df7cacf402c2313f78c115e950e8b2520d"
+    ],
+    "index:sandbox_persistent_execs:sandbox_persistent_execs_pkey": [
+      "e60d995f6b930fdb5b7af6785892fe6f764cdc52aa540342a57da2afb9ea643c"
+    ],
+    "index:sandbox_registry_entries:idx_sandbox_registry_last_used": [
+      "d2818864b826148d672cff4c1c577930e3e1528714a0a22a0836b9b5cd6d4c44"
+    ],
+    "index:sandbox_registry_entries:idx_sandbox_registry_session": [
+      "f8e3f535bf37edce75a6dffbf89d5e664e92311b7757573451db6457844390d8"
+    ],
+    "index:sandbox_registry_entries:idx_sandbox_registry_updated": [
+      "2c594b695d2de4dbf12ff412827c997faf7781b8b0ddd270791d5a2e658b143a"
+    ],
+    "index:sandbox_registry_entries:sandbox_registry_entries_pkey": [
+      "c43f13b67a095cfbd0e37cddaf606d11f1c1577700b8502d1ef588af92c4f857"
+    ],
+    "index:schema_meta:schema_meta_pkey": [
+      "377d1f5eb3493911929f484c1a0f84e009c512ef658cb60664aa209abdf9cea8"
+    ],
+    "index:secret_store_entries:secret_store_entries_live_idx": [
+      "09340a0082335d2ae68f78440f3851a6ba4632ad70275349207f8a6321023970"
+    ],
+    "index:secret_store_entries:secret_store_entries_pkey": [
+      "ade73e2c8a37963d9e2bf093848f4aac637817057c79c88fcc0a8bac45a90c35"
+    ],
+    "index:session_groups:session_groups_pkey": [
+      "27ab14c6cbf8ad8826a7ab99162f61ac4faa470ce1c01d1931525e3f105787e5"
+    ],
+    "index:session_inbox:idx_session_inbox_open": [
+      "ec5f3380959d8af5401d6e232778379769e42dc163a0ca04523d8ec60978c528"
+    ],
+    "index:session_inbox:session_inbox_idempotency_key_key": [
+      "89560a17f257ff322652f5410eef0b544ba34be474e9955d94b71213b2166c8c"
+    ],
+    "index:session_inbox:session_inbox_pkey": [
+      "805e65659997765df7c6bdb0715ff3695ab9f67e60e55b35def837caecf613cf"
+    ],
+    "index:session_repository_workspaces:session_repository_workspaces_agent_id_session_key_key": [
+      "2cf520e54a6450c68bd2331d79909eab584d755b864a4e8258d50301897dbc1b"
+    ],
+    "index:session_repository_workspaces:session_repository_workspaces_pkey": [
+      "a590cd43f8c0229ff873548c1f1ba7fdc9491a4c106a815627ae775194089b8c"
+    ],
+    "index:session_state_events:idx_session_state_events_session_sequence": [
+      "86ba4f9a83795c6aabca535729f9dc41a4d3c9a50aeac8831d06d73c066a6c14"
+    ],
+    "index:session_state_events:idx_session_state_events_time": [
+      "4c8fc4abfa97830640ba8972e86625a6cae58ac9d6ff89f69c1c277278956108"
+    ],
+    "index:session_state_events:session_state_events_dedupe_key_key": [
+      "268845b7a911aaf2edf7cae56bdd7b4ec1db0203ca0e23a1418305a34c2706a6"
+    ],
+    "index:session_state_events:session_state_events_pkey": [
+      "cec11b3d781e0c718c7c8e6343fa1681c705c9ef52370c5802ef1add65658fcd"
+    ],
+    "index:session_state_heads:session_state_heads_pkey": [
+      "1bfe4e28912544499efbdfd3b69f77de7727e36e95c7d4e92d5e598b149b8901"
+    ],
+    "index:session_upstream_links:idx_session_upstream_links_catalog_id": [
+      "db5c4f6674dcc9ab5fd81895b44979069c0c209ec2d9627e206a9908f67566c8"
+    ],
+    "index:session_upstream_links:session_upstream_links_pkey": [
+      "3e8de36c4d46e07fbffcc78c245de1151c08936b80463062aee3aa3a9b985411"
+    ],
+    "index:session_watch_cursors:idx_session_watch_cursors_target": [
+      "8c4a96217d6883a24b5b81fa8689fa4c934cb16fdfe83ef230ab5939aab0d457"
+    ],
+    "index:session_watch_cursors:session_watch_cursors_pkey": [
+      "662a4105b93604e734d266bd619faecb0eb7e88635a97267692ab68f5ecb4f83"
+    ],
+    "index:skill_library_entries:skill_library_entries_pkey": [
+      "2e172267501972f2febf38f5858941fcba96eac97d755b8cf1f3073ecd117542"
+    ],
+    "index:skill_library_events:skill_library_events_pkey": [
+      "b91e8e9fb0a6d327557c6fbe4b4e8a0f2995865c34a21c874bb8b6f53f8a1ec8"
+    ],
+    "index:skill_library_revisions:skill_library_revisions_pkey": [
+      "f80facffadf3ea2c748a9139cc375768cb615a8c89b14656f9c349f0ce73bb50"
+    ],
+    "index:skill_library_uploads:skill_library_uploads_pkey": [
+      "9a1a570609bc91cbbdc197c98e9d9d6fee71bca55cf221174c66317d7339ef67"
+    ],
+    "index:skill_upload_chunks:skill_upload_chunks_pkey": [
+      "ef66fc34ae1bacc6638f9743985252e1bb22b619e30e23f3c640f9401293edf2"
+    ],
+    "index:skill_uploads:idx_skill_uploads_expiry": [
+      "560f81939670ce9ed66ee6c81a1562e16abe535c756d7cbe04fd8ff29ed2e55b"
+    ],
+    "index:skill_uploads:idx_skill_uploads_idempotency": [
+      "9cfcfa04919b0668b7284405881820a009bf54116d2affb17cd74adc1bf48e9a"
+    ],
+    "index:skill_uploads:skill_uploads_idempotency_key_hash_key": [
+      "6a7e79f9831ea2fa4d64a650198f741e36fd93bcca23d7b3260fff794ed8f18a"
+    ],
+    "index:skill_uploads:skill_uploads_pkey": [
+      "79680b8d81137f3d89547e62f9490edf797995d01d963c89c72c2506d5c0aaa2"
+    ],
+    "index:skill_usage:skill_usage_pkey": [
+      "90d5d7396945b13f49ae00274e3e741b17557a5a2b08c1383017582a846ac5ab"
+    ],
+    "index:skill_workshop_activity:skill_workshop_activity_pkey": [
+      "508c39893eec58c7baccfe099f68db86bb22ed59f77d41b44a790b08193484e5"
+    ],
+    "index:skill_workshop_changes:idx_skill_workshop_changes_agent_time": [
+      "a2feb98ad92de67082d90b767ed828c166ce2385afb51ab9732b812b026ce3fa"
+    ],
+    "index:skill_workshop_changes:skill_workshop_changes_cursor_id_idx": [
+      "3b70e82402243c53860ffe06a8e5a507d0a21ba2808956b06ae1805b2b47eb20"
+    ],
+    "index:skill_workshop_changes:skill_workshop_changes_pkey": [
+      "59906db3ed9741d09a625cfb46793184063889d46edce2268c50ec6f4334b817"
+    ],
+    "index:state_leases:idx_state_leases_expiry": [
+      "933a62ab82236237070b8558672f1043a830b7af64357afcb5009601329bf286"
+    ],
+    "index:state_leases:idx_state_leases_owner": [
+      "ef938c61c0a0a0a12bf0a63fb7229f6068ef49a37f62a0a356a9a978cd7c7d35"
+    ],
+    "index:state_leases:state_leases_pkey": [
+      "841ee04a310d56fce0b470c91c8aa0c7fd49999d8529be88d2d42be18f52c80d"
+    ],
+    "index:subagent_runs:idx_subagent_runs_child_session_key": [
+      "cb67b79661cffe25368fa78678c55a7892a8e70068c484f49ab7fa72fd97e3ab"
+    ],
+    "index:subagent_runs:idx_subagent_runs_controller_session_key": [
+      "d116a1e5364309a73f65375c85a316c479c21463f2c2953ea8e1c20861c08c52"
+    ],
+    "index:subagent_runs:idx_subagent_runs_requester_session_key": [
+      "658e419025b32e0205f41afc2d9a102bbaa7e3a6958c40eb90c1f66c8b18fdf8"
+    ],
+    "index:subagent_runs:subagent_runs_pkey": [
+      "5db5e3d7f586e9fd32c5dbc71d15d1ca81879a6b8a01f009582a83980660449e"
+    ],
+    "index:task_delivery_state:task_delivery_state_pkey": [
+      "cc75ee008480cf7ddb2e2484ab1fa30a16c4374af52a4d9ac1bd4f5983167384"
+    ],
+    "index:task_runs:idx_task_runs_cron_runtime_order": [
+      "9577e5b80231eff07c29336004edd9e5be908888251848daf08e2c45a8b57b12"
+    ],
+    "index:task_runs:idx_task_runs_cron_source_order": [
+      "d0348e5b805d7b873ffa068b931218fd79ff558d1d070f26df1fa6372243763f"
+    ],
+    "index:task_runs:idx_task_runs_runtime_run": [
+      "58d99f8d3aae970cb44f1f8e57bd371eb641697ea6d6b41b1c85b94810a7076a"
+    ],
+    "index:task_runs:task_runs_pkey": [
+      "ea0be8d0efd3580af71b6e04d5af8900ce2452cdd3b2b2184edeca12eead6479"
+    ],
+    "index:template_cron_refs:template_cron_refs_declaration_key_key": [
+      "1868de5b8d719d50ff7fb96986e81b5c6cd2e3b9b24ae4dd14db061b6624b3f5"
+    ],
+    "index:template_cron_refs:template_cron_refs_pkey": [
+      "87f9b6bb5c49ac211345b3fa6db5d7ec39127c5d6f84458347b69179bde66f5b"
+    ],
+    "index:template_cron_refs:template_cron_refs_scheduler_job_id_key": [
+      "63b5fcfe4d87b3251d5711226e8c8d0798ec4ad4c33eb8cfc27e7c1fd21f51d8"
+    ],
+    "index:template_installs:template_installs_pkey": [
+      "a9c96b3cb3263886296fac3942d07388f3abb3970a732e72a8fa25f599becfbe"
+    ],
+    "index:template_installs:template_installs_workspace_key": [
+      "956de364f44556b46708b678e9d8c5ca01877bb73c8624f92c5f9e8c3c8e9c62"
+    ],
+    "index:template_mcp_server_refs:template_mcp_server_refs_pkey": [
+      "1d7fafa230df1937a9571c83f163c3fb3d2cd1b4b232bae0a1a15052edb08094"
+    ],
+    "index:template_package_refs:template_package_refs_pkey": [
+      "6f8c169aaf0755aa2673968cfbfc1807f3b5f9254ced29b86a52902d54bd9c27"
+    ],
+    "index:template_workspace_files:template_workspace_files_pkey": [
+      "55d3076499f6183a51266a99d212d12e433f297524c7e06541a4f79a28d98e65"
+    ],
+    "index:update_runs:idx_update_runs_active": [
+      "cff75bd509496d336283518d68d8be57a0c2a4473fac7c0be9edfa07351b8a47"
+    ],
+    "index:update_runs:idx_update_runs_created": [
+      "8235cc983ee439a8babf94af38e4a7b304ea43eb3b2a2bcc6b8763be3f0b9b31"
+    ],
+    "index:update_runs:update_runs_pkey": [
+      "97d8ce29f3d37dc6a18e19136c573453421b253ae94d4473eae2f4f32e05049e"
+    ],
+    "index:user_background_images:user_background_images_asset_id_key": [
+      "7b3b541a2d5ca3d496dc1336a2e40589b732479513304c105631a4e1a79f4c9c"
+    ],
+    "index:user_background_images:user_background_images_pkey": [
+      "3aef3385f04b6a1213edf74050a4dc43e1786b8469c8ecace315bf6e1fefbaa5"
+    ],
+    "index:user_preferences:user_preferences_pkey": [
+      "dfffe5c2b34c77a81b7325b3497b32382717891ae886411316dd7651b04bf5a3"
+    ],
+    "index:user_profile_emails:idx_user_profile_emails_profile_id": [
+      "817b3307442f28e42f7f78ce895669959ab7b01e81df592e585070f2d1e8e0bf"
+    ],
+    "index:user_profile_emails:user_profile_emails_pkey": [
+      "22b91df756a67e47559313a171e06a4d8b07c9a57ac07e2b050409ca596fa506"
+    ],
+    "index:user_profile_identities:idx_user_profile_identities_authorization": [
+      "295a39cc30bf5b3ea36b4758d28cfdd7396691404ce81b51e05c242800e4cc0e"
+    ],
+    "index:user_profile_identities:idx_user_profile_identities_profile_id": [
+      "a4854abb2312000dd0d49a5f40de5d6c4a815642d0dcb814d8ebf30ab8f85f24"
+    ],
+    "index:user_profile_identities:user_profile_identities_pkey": [
+      "ad53a7889267645c8549e71ebe4cbdcafcf43fe0eb7b8c31b47cef1ccdefc248"
+    ],
+    "index:user_profiles:user_profiles_pkey": [
+      "e85fdde7c871aaca6944fc1922d8075dca476b50440915f80d4e0308dab69e36"
+    ],
+    "index:web_push_approval_deliveries:idx_web_push_approval_deliveries_subscription": [
+      "66dc2970a092a9c251c36647cf438e84ffbdc9d75a3010d07df25cf674922257"
+    ],
+    "index:web_push_approval_deliveries:web_push_approval_deliveries_pkey": [
+      "8d11f5ea76fa93a7b1c906f712582ea449b017fa740f3e9e80ee4bb850c52e84"
+    ],
+    "index:web_push_subscriptions:idx_web_push_subscriptions_updated": [
+      "ef8e98465641d4674fe45446e9b659ff478d89edbec435cae9528daae7c0605b"
+    ],
+    "index:web_push_subscriptions:web_push_subscriptions_pkey": [
+      "5395a8bb217ccd66b86ce299c4df1f1b85dde901ef9121a1d542d0c507c5e610"
+    ],
+    "index:web_push_subscriptions:web_push_subscriptions_subscription_id_key": [
+      "59f8d7a1560d497892d18be4bb45df5fd78ed9c639a1351e1129726c4f493c50"
+    ],
+    "index:worker_environment_credentials:worker_environment_credentials_credential_hash_key": [
+      "d1a7c7b4ea6418210c4eabc26159266b0bbbf9cac5cc238911660699637cf457"
+    ],
+    "index:worker_environment_credentials:worker_environment_credentials_pkey": [
+      "e0dc694ace18add47fc187675a92611590da42661762e4f539adfe05b95f01f8"
+    ],
+    "index:worker_environment_session_attachments:worker_environment_session_attachments_environment_id_key": [
+      "88577e1f9eb8be31dc02f8b72c2ee468ab14dbf54119d457c24fc6dfde47f451"
+    ],
+    "index:worker_environment_session_attachments:worker_environment_session_attachments_pkey": [
+      "d2384c892055a8185b6d6b5a26b699a07bda484ccc46ccf3f16625477137aa8f"
+    ],
+    "index:worker_environment_session_attachments:worker_environment_session_attachments_session_key": [
+      "3093a806b64a3a79fceab1dd7a1270ca29782b05524646670426b0c9bd1388e2"
+    ],
+    "index:worker_environment_ssh_fallback_ports:worker_environment_ssh_fallback_ports_environment_id_port_key": [
+      "67326118ee562f7a09101994480365755fec626e6dfeb49597fade29322c5931"
+    ],
+    "index:worker_environment_ssh_fallback_ports:worker_environment_ssh_fallback_ports_pkey": [
+      "cb017e09f93276c08076341fc17ab9d39739df56835ee0d2b0bff34d37449f28"
+    ],
+    "index:worker_environments:idx_worker_environments_provider_lease": [
+      "d0034f0458cae8b8e34df93cb22a976b66a46e4910ed3469c755a1068b215710"
+    ],
+    "index:worker_environments:idx_worker_environments_terminal_changed": [
+      "e53cc3844c3a0b9129fd4239e2662d6d423b8b03dfb56e78ddf4ab94a1aa06fe"
+    ],
+    "index:worker_environments:worker_environments_pkey": [
+      "3ff6c14d4d3479e93ea061e43d83eb8ab18ff93154b76a4fbc599a4cc81b3c6b"
+    ],
+    "index:worker_environments:worker_environments_provision_operation_id_key": [
+      "476a8539188a16e5b35cf6e50d38d10c0e0e91e80042f033a0090f780a8cb5cc"
+    ],
+    "index:worker_inference_turns:idx_worker_inference_turns_pending_run": [
+      "f81cf96646a010244af5e7ead22639ee059fb73e1d0271c4b5f7689f1ceccd4f"
+    ],
+    "index:worker_inference_turns:worker_inference_turns_pkey": [
+      "3f15cd2293f4b66963669a1e82411381d16f965e5905f8e060280216351ef4a0"
+    ],
+    "index:worker_session_placement_moves:worker_session_placement_moves_pkey": [
+      "9604cd58daee015a199891bfddb0473651ef15e8231d35f81828a8693d5c1769"
+    ],
+    "index:worker_session_placement_moves:worker_session_placement_moves_session_id_key": [
+      "049fe7f4b0f61509d52a19775450d173e518e2cdc2e2b18e9c5fd834b6d7157e"
+    ],
+    "index:worker_session_placements:idx_worker_session_placements_environment": [
+      "3dc58bcfd942f4e6d78af7c5a0cc8de1035d5dfa7ba192e1193dfb72f6af9a66"
+    ],
+    "index:worker_session_placements:idx_worker_session_placements_reconcile": [
+      "959c4bcee4323e013e2e6111ae11c14a9776386462194d548b63e8b74271a8e1"
+    ],
+    "index:worker_session_placements:idx_worker_session_placements_session_key": [
+      "2160656344ac8a310b51612096d55be801a7e64ac2dad5dfdb791e51e7d6c20c"
+    ],
+    "index:worker_session_placements:worker_session_placements_pkey": [
+      "d335ad6302049db8c58ca1c83d3a1817493c1936c0739f9f67942a9f94e6a356"
+    ],
+    "index:worker_session_tool_operations:worker_session_tool_operations_pkey": [
+      "57f91f679be6dfa8ce150c12217a62d90e55a55b265827df54565cc116a21381"
+    ],
+    "index:worker_transcript_commit_heads:worker_transcript_commit_heads_pkey": [
+      "4ddf355aa8c30a8fc7c35ebe53bd5496b4255bb45f8cdb35c425f3641d077d87"
+    ],
+    "index:worker_transcript_commits:worker_transcript_commits_pkey": [
+      "d3eeec7a8b97b778e0bc94a3cce6814fddf779614d0d3c5d056b8a0185b33c91"
+    ],
+    "index:worker_turn_tool_authorities:worker_turn_tool_authorities_pkey": [
+      "b6eeedaaaa616dad477a4928ccbae9944d89b8f07d902ab60bbe647f88040e2b"
+    ],
+    "index:worker_workspace_pending_results:worker_workspace_pending_results_pkey": [
+      "50d06f6dbf3997e9d4433a688618245b2e1676de0c9909297293213a0210ef18"
+    ],
+    "index:worker_workspace_reconciliations:worker_workspace_reconciliations_pkey": [
+      "9122431e939e5baccbb732a272a6593345cc4bfe82c2a182935d9b89bc9c8a9c"
+    ],
+    "index:workspace_generated_bootstrap_hashes:workspace_generated_bootstrap_hashes_pkey": [
+      "ad77324e896298b76a69b3eb3ed584d0e4dc8950d976f3f841d71017face6351"
+    ],
+    "index:workspace_path_aliases:idx_workspace_path_aliases_workspace": [
+      "da4bbfbaf958022bab65d3ecfa09c2bbc36b0750a81c98c68a04c1589e4d71b9"
+    ],
+    "index:workspace_path_aliases:workspace_path_aliases_pkey": [
+      "de4ca307091ec08ec7d997adb5090be4cd6a4b6187413ab0abc7d637e8b523a0"
+    ],
+    "index:workspace_setup_state:idx_workspace_setup_state_path": [
+      "965bd74766344e2d895beb24aa501f778699870e2304aeffd3887ea6646692a0"
+    ],
+    "index:workspace_setup_state:workspace_setup_state_pkey": [
+      "e6430a420426b1b53698c5f475ccfb92bea0cddb3207a31a3f8cd2150abb5813"
+    ],
+    "index:worktree_provisioned_file_chunks:worktree_provisioned_file_chunks_pkey": [
+      "5b05c29540f27d53084dd718621468c26dcae906fe8eccea34d879b9b9bcf7c9"
+    ],
+    "index:worktree_templates:worktree_templates_id_key": [
+      "d90f3db23d2c139be8cc7720a625a002ffbd5f7a6d4a98a7a8b5f85554c3ae03"
+    ],
+    "index:worktree_templates:worktree_templates_pkey": [
+      "c27c595e386aac568e466eb24143be937de0b78cca0d618bb403fbe156ba6c81"
+    ],
+    "index:worktrees:idx_worktrees_removed_at": [
+      "fc2dc469867a2709997efadf169e943694e41a55e738a51766bcc0692dfbfa90"
+    ],
+    "index:worktrees:idx_worktrees_repo_fingerprint": [
+      "c550392664bb29ccd92629f14bba58f0e8d084b902340972e7de07f8e9250d07"
+    ],
+    "index:worktrees:worktrees_pkey": [
+      "736135aba1e902eb73f4986277da10ba20a3164c97d6591b482200a00eff07c2"
+    ]
+  }
+}
