@@ -24,6 +24,7 @@ import { rebindPlatformEmbeddingRefs } from "./platform-embedding-refs.js";
 import {
   reconcileIsolatedGatewayAgentEntry,
   reconcileSharedGatewayAgentEntry,
+  reconcileSharedGatewayMattermostAccount,
   type GatewayConfigClass,
 } from "./system-config-invariants.js";
 
@@ -774,6 +775,7 @@ export async function applyOpenClawActivationManifest(
     };
     ownerCommandsPatch?: OwnerCommandsPatch;
     projectCheckoutCwd?: (agent: Record<string, unknown>, current: unknown) => string | undefined;
+    platformMemorySearch?: (agentId: string) => Record<string, unknown> | undefined;
   },
 ): Promise<{
   elapsedMs: number;
@@ -784,9 +786,10 @@ export async function applyOpenClawActivationManifest(
 }> {
   const privateProjects = privateProjectWorkspaceAgentIds(manifest);
   const authInheritanceAnchor = opts.authInheritanceAnchor;
-  const reconcileAgent = opts.gatewayClass === "isolated"
-    ? reconcileIsolatedGatewayAgentEntry
-    : reconcileSharedGatewayAgentEntry;
+  const sharedTarget = opts.gatewayClass !== "isolated";
+  const reconcileAgent = sharedTarget
+    ? reconcileSharedGatewayAgentEntry
+    : reconcileIsolatedGatewayAgentEntry;
   if (
     authInheritanceAnchor &&
     rosterAgentId(authInheritanceAnchor.agent) !== authInheritanceAnchor.agentId
@@ -822,13 +825,19 @@ export async function applyOpenClawActivationManifest(
         const activationAgents = manifestAgents(manifest).map(entry => {
           const existing = currentActivationAgent(current, entry.agentId);
           let agent = entry.agent;
+          if (sharedTarget) {
+            agent = reconcileSharedGatewayAgentEntry(entry.agentId, agent);
+            const memorySearch = opts.platformMemorySearch?.(entry.agentId);
+            if (memorySearch) agent.memory = { search: memorySearch };
+          }
           if (privateProjects.has(entry.agentId)) {
             if (opts.gatewayClass === "isolated" && existing?.sandbox !== undefined) agent = { ...agent, sandbox: existing.sandbox };
             const defaults = isRecord(agents?.defaults) ? agents.defaults : undefined;
             const cwd = opts.projectCheckoutCwd?.(agent, current) ?? (defaults?.cwd && typeof agent.workspace === "string" ? agent.workspace : undefined);
             agent = privateProjectAgentForImport(agent, targetUsesKeyedEntries, cwd);
           }
-          return { ...entry, agent: reconcileAgent(entry.agentId, activationAgentForTarget(agent, existing, targetUsesKeyedEntries)) };
+          const targetAgent = activationAgentForTarget(agent, existing, targetUsesKeyedEntries);
+          return { ...entry, agent: sharedTarget ? targetAgent : reconcileIsolatedGatewayAgentEntry(entry.agentId, targetAgent) };
         });
         const currentAccounts = (current as {
           channels?: { mattermost?: { accounts?: Record<string, unknown> } };
@@ -874,9 +883,18 @@ export async function applyOpenClawActivationManifest(
           manifest.slug,
           activationAgents.map((entry) => entry.accountId),
         );
-        const nextAccounts = mattermostAccountEndpointsForTarget(current, Object.fromEntries(
+        const targetAccounts = mattermostAccountEndpointsForTarget(current, Object.fromEntries(
           activationAgents.map((entry) => [entry.accountId, entry.mattermostAccount]),
-        ), opts.gatewayClass !== "isolated");
+        ), sharedTarget);
+        const nextAccounts = sharedTarget
+          ? Object.fromEntries(Object.entries(targetAccounts).map(([accountId, account]) => {
+            const reconciled = isRecord(account) ? reconcileSharedGatewayMattermostAccount(account) : undefined;
+            if (!reconciled) {
+              throw new Error(`[migration-activation:${manifest.slug}] activation account ${accountId} has no valid Mattermost user allowlist`);
+            }
+            return [accountId, reconciled];
+          }))
+          : targetAccounts;
         secretContractChanged = accountsSecretContractChanged(currentAccounts, staleAccounts, nextAccounts);
         return {
           ...ownerCommandsSection(opts.ownerCommandsPatch, current),

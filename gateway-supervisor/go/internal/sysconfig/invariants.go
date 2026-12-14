@@ -950,12 +950,19 @@ func enforcePlatformAgentAccountPolicy(account map[string]any, platformOwned boo
 	}
 }
 
-func ReconcileSharedGatewayMattermostAccount(account map[string]any) map[string]any {
+func ReconcileSharedGatewayMattermostAccount(account map[string]any) (map[string]any, bool) {
 	out := map[string]any{
 		"dmPolicy":           "disabled",
 		"groupPolicy":        "open",
 		"threadSessionScope": "channel",
 		"commands":           map[string]any{"native": false},
+	}
+	for _, key := range []string{"allowFrom", "groupAllowFrom"} {
+		ids := mattermostUserIDs(account[key])
+		if len(ids) == 0 {
+			return nil, false
+		}
+		out[key] = ids
 	}
 	for _, key := range []string{"botToken", "baseUrl"} {
 		if val, ok := account[key]; ok {
@@ -965,25 +972,18 @@ func ReconcileSharedGatewayMattermostAccount(account map[string]any) map[string]
 	if enabled, ok := account["enabled"].(bool); ok {
 		out["enabled"] = enabled
 	}
-	for _, key := range []string{"allowFrom", "groupAllowFrom"} {
-		if ids, ok := mattermostUserIDList(account[key]); ok {
-			out[key] = ids
-		}
-	}
-	return out
+	return out, true
 }
 
-func mattermostUserIDList(val any) ([]any, bool) {
-	list, ok := val.([]any)
-	if !ok || len(list) == 0 {
-		return nil, false
-	}
+func mattermostUserIDs(val any) []any {
+	list, _ := val.([]any)
+	ids := []any{}
 	for _, item := range list {
-		if s, ok := item.(string); !ok || !mattermostIDRe.MatchString(s) {
-			return nil, false
+		if s, ok := item.(string); ok && mattermostIDRe.MatchString(s) && !slices.Contains(ids, any(s)) {
+			ids = append(ids, s)
 		}
 	}
-	return cloneSlice(list), true
+	return ids
 }
 
 func secretRefMatches(value any, accountID string) bool {

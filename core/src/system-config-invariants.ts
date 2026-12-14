@@ -817,14 +817,79 @@ function forceAgentToolPolicy(config: JsonObject, agent: JsonObject, agentId: st
   tools.toolsBySender = userToolsBySenderPolicy(config, agentId);
 }
 
+const SHARED_GATEWAY_AGENT_ENTRY_FIELDS: readonly (readonly string[])[] = [
+  ["id"],
+  ["workspace"],
+  ["agentDir"],
+  ["model"],
+  ["bootstrapMaxChars"],
+  ["bootstrapTotalMaxChars"],
+  ["thinkingDefault"],
+  ["verboseDefault"],
+  ["timeoutSeconds"],
+  ["name"],
+  ["persona"],
+  ["identity", "name"],
+  ["identity", "emoji"],
+];
+
+const MATTERMOST_USER_ID = /^[a-z0-9]{26}$/u;
+
+function copyField(source: JsonObject, target: JsonObject, field: readonly string[]): void {
+  let value: unknown = source;
+  for (const key of field) {
+    const object = asObject(value);
+    if (!object || !Object.prototype.hasOwnProperty.call(object, key)) return;
+    value = object[key];
+  }
+  let parent = target;
+  for (const key of field.slice(0, -1)) {
+    const child = asObject(parent[key]) ?? {};
+    parent[key] = child;
+    parent = child;
+  }
+  parent[field[field.length - 1]!] = structuredClone(value);
+}
+
 export function reconcileSharedGatewayAgentEntry(
   agentId: string,
   entry: Record<string, unknown>,
 ): Record<string, unknown> {
-  const agent = structuredClone(entry);
+  const agent: JsonObject = {};
+  for (const field of SHARED_GATEWAY_AGENT_ENTRY_FIELDS) copyField(entry, agent, field);
+  const sourceTools = asObject(entry.tools);
+  agent.tools = sourceTools && Object.prototype.hasOwnProperty.call(sourceTools, "deny")
+    ? { deny: structuredClone(sourceTools.deny) }
+    : {};
   forceAgentWorkspaceOnly(agent);
   forceAgentToolPolicy({}, agent, agentId);
   return agent;
+}
+
+export function reconcileSharedGatewayMattermostAccount(
+  account: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  const out: JsonObject = {
+    dmPolicy: "disabled",
+    groupPolicy: "open",
+    threadSessionScope: "channel",
+    commands: { native: false },
+  };
+  for (const key of ["allowFrom", "groupAllowFrom"]) {
+    const ids = mattermostUserIds(account[key]);
+    if (ids.length === 0) return undefined;
+    out[key] = ids;
+  }
+  for (const key of ["botToken", "baseUrl"]) {
+    if (Object.prototype.hasOwnProperty.call(account, key)) out[key] = structuredClone(account[key]);
+  }
+  if (typeof account.enabled === "boolean") out.enabled = account.enabled;
+  return out;
+}
+
+function mattermostUserIds(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return [...new Set(value.filter((id): id is string => typeof id === "string" && MATTERMOST_USER_ID.test(id)))];
 }
 
 export function reconcileIsolatedGatewayAgentEntry(

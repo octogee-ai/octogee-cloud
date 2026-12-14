@@ -27,7 +27,7 @@ func TestSharedActivationRoster(t *testing.T) {
 		}
 		return ""
 	}
-	p := &sourcetransferstage.SharedProjection{Slug: "alice", Agents: []map[string]any{owner, private}, Private: map[string]bool{project: true}, Bindings: []map[string]any{direct}, Accounts: map[string]any{account: map[string]any{"botToken": map[string]any{"source": "file"}, "baseUrl": "old"}}}
+	p := &sourcetransferstage.SharedProjection{Slug: "alice", Agents: []map[string]any{owner, private}, Private: map[string]bool{project: true}, Bindings: []map[string]any{direct}, Accounts: map[string]any{account: map[string]any{"botToken": map[string]any{"source": "file"}, "baseUrl": "old", "allowFrom": []any{strings.Repeat("a", 26)}, "groupAllowFrom": []any{strings.Repeat("a", 26)}}}}
 	for _, kind := range []string{"list", "entries"} {
 		t.Run(kind, func(t *testing.T) {
 			old := map[string]any{"model": "keep", "tools": map[string]any{"profile": "minimal", "alsoAllow": []any{"old"}}}
@@ -153,8 +153,8 @@ func TestSharedActivationKeepsOnlyManagedAgentFields(t *testing.T) {
 			"baseUrl":        "https://source.invalid",
 			"enabled":        true,
 			"dmPolicy":       "open",
-			"allowFrom":      []any{"*"},
-			"groupAllowFrom": []any{owner},
+			"allowFrom":      []any{owner, "*", owner},
+			"groupAllowFrom": []any{"not-a-user-id", owner},
 			"groupPolicy":    "allowlist",
 			"chatmode":       "onmessage",
 			"network":        map[string]any{"dangerouslyAllowPrivateNetwork": true},
@@ -204,6 +204,7 @@ func TestSharedActivationKeepsOnlyManagedAgentFields(t *testing.T) {
 				"baseUrl":            "${MM_URL}",
 				"enabled":            true,
 				"dmPolicy":           "disabled",
+				"allowFrom":          []any{owner},
 				"groupAllowFrom":     []any{owner},
 				"groupPolicy":        "open",
 				"threadSessionScope": "channel",
@@ -214,5 +215,19 @@ func TestSharedActivationKeepsOnlyManagedAgentFields(t *testing.T) {
 				t.Fatalf("activated account\n got: %v\nwant: %v", gotAccount, wantAccount)
 			}
 		})
+	}
+	source := asMap(p.Accounts[account])
+	for _, key := range []string{"allowFrom", "groupAllowFrom"} {
+		valid := source[key]
+		for _, ids := range []any{nil, []any{}, []any{"*"}, []any{"not-a-user-id"}, "abcdefghijklmnopqrstuvwxyz"} {
+			source[key] = ids
+			if ids == nil {
+				delete(source, key)
+			}
+			if _, err := activationPatch(map[string]any{}, p, "", nil, lookup); err != errRefuseStage {
+				t.Fatalf("activated an account with %s %v: %v", key, ids, err)
+			}
+		}
+		source[key] = valid
 	}
 }

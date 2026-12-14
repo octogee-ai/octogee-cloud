@@ -206,7 +206,11 @@ func activationPatch(current any, p *sourcetransferstage.SharedProjection, mmURL
 			if mmURL != "" && prior["baseUrl"] == mmURL {
 				account["baseUrl"] = mmURL
 			}
-			account = sysconfig.ReconcileSharedGatewayMattermostAccount(account)
+			reconciled, ok := sysconfig.ReconcileSharedGatewayMattermostAccount(account)
+			if !ok {
+				return nil, errRefuseStage
+			}
+			account = reconciled
 		}
 		accounts[id] = account
 		if !reflect.DeepEqual(prior["botToken"], account["botToken"]) {
