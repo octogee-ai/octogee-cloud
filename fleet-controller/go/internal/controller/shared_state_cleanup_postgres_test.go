@@ -52,18 +52,14 @@ func TestPostgresSharedStateCleanup(t *testing.T) {
 		check(err)
 		check(json.Unmarshal(raw, &ddl))
 	}
-	gatewayA, gatewayB, isolated := "shared-a-"+suffix, "shared-b-"+suffix, "isolated-"+suffix
+	gatewayA, gatewayB, isolated := "shared-a"+suffix, "shared-b"+suffix, "isolated-"+suffix
 	artifact := map[string]any{"imageRepository": "reg/octogee-gateway", "imageTag": "build"}
-	d := deploymentReconciler{store: db, now: time.Now}
 	for _, id := range []string{gatewayA, gatewayB} {
 		check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": id, "createdAt": 100, "createdBy": "fixture", "updatedAt": 100, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
 		check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: id, Release: 1, CreatedAt: 100, CreatedBy: "fixture", Payload: artifact, PayloadHash: helm.CanonicalFingerprint(artifact)}))
 		root, err := db.Gateways.GetRoot(ctx, id)
 		check(err)
-		replicas := 1
-		opts := helm.UpsertInstanceOpts{GatewayID: id, ImageTag: "build", ImageRepository: "reg/octogee-gateway", Replicas: &replicas}
-		check(d.recordDeployment(ctx, *root, opts, false))
-		check(d.recordDeployment(ctx, *root, opts, true))
+		check(db.Gateways.PatchRoot(ctx, id, map[string]any{"liveRelease": 1}, &platformstate.GatewayRootFence{Revision: root.Revision}))
 	}
 
 	stores := map[string]gatewayStore{
@@ -119,10 +115,10 @@ func TestPostgresSharedStateCleanup(t *testing.T) {
 					return err
 				}
 			}
-			if _, err := tx.Exec(ctx, "INSERT INTO schema_meta(meta_key,role,schema_version,agent_id,created_at,updated_at) VALUES ('primary',$1,42,$2,$3,$3)", role, agent, createdAt); err != nil {
+			if _, err := tx.Exec(ctx, "INSERT INTO schema_meta(meta_key,role,schema_version,agent_id,created_at,updated_at) VALUES ('primary',$1,$2,$3,$4,$4)", role, 42, agent, createdAt); err != nil {
 				return err
 			}
-			if _, err := tx.Exec(ctx, "INSERT INTO openclaw_schema_meta(store,version,store_id) VALUES ($1,42,$2)", store, storeID); err != nil {
+			if _, err := tx.Exec(ctx, "INSERT INTO openclaw_schema_meta(store,version,store_id) VALUES ($1,$2,$3)", store, 42, storeID); err != nil {
 				return err
 			}
 			if pending {
