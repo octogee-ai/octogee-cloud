@@ -316,6 +316,16 @@ func (s gatewayStore) revoke(ctx context.Context, tx pgx.Tx, check func() error)
 	if err := exec("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "octogee-agent-store-credentials:gateway:"+s.id); err != nil {
 		return err
 	}
+	if s.uid != "" {
+		// Serialize removal of the per-gateway grant with issuance and
+		// handoff for the same user, in gateway then user lock order.
+		if s.owner != "builder:"+s.uid {
+			return errors.New("retirement owner changed")
+		}
+		if err := exec("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "octogee-agent-store-credentials:user:"+s.uid); err != nil {
+			return err
+		}
+	}
 	if err := check(); err != nil {
 		return err
 	}
@@ -373,6 +383,28 @@ func (s gatewayStore) revoke(ctx context.Context, tx pgx.Tx, check func() error)
 			}
 			if err := exec("SELECT pg_sleep(0.1)"); err != nil {
 				return err
+			}
+		}
+		if s.uid != "" {
+			// The owner survives the home. Only this retired gateway's login
+			// must leave it before the next home can prove sole membership.
+			owner := s.binding().Owner
+			var granted bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (
+				SELECT FROM pg_auth_members m JOIN pg_roles r ON r.oid=m.roleid
+				WHERE m.member=$1 AND r.rolname=$2)`, oid, owner).Scan(&granted); err != nil {
+				return err
+			}
+			if granted {
+				if err := exec("REVOKE " + pgx.Identifier{owner}.Sanitize() + " FROM " + login); err != nil {
+					return err
+				}
+				if err := tx.QueryRow(ctx, "SELECT pg_has_role($1::oid, $2::name, 'MEMBER')", oid, owner).Scan(&granted); err != nil {
+					return err
+				}
+				if granted {
+					return errors.New("retired gateway still has builder membership")
+				}
 			}
 		}
 	}
