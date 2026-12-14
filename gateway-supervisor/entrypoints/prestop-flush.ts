@@ -163,7 +163,7 @@ export function createEphemeralRuntimeCheckpoint(input: {
   ephemeralHome: boolean;
   slug: string;
   gatewayId: string;
-  broker: Pick<FleetBrokerClient, "reportAgentAnchors" | "readAgentAnchors" | "recordScheduleCheckpoint" | "assignmentRoster" | "assignedUsers">;
+  broker: Pick<FleetBrokerClient, "reportAgentAnchors" | "readAgentAnchors" | "recordScheduleCheckpoint" | "recordedSchedules" | "assignmentRoster" | "assignedUsers">;
 }): (() => Promise<void>) | undefined {
   if (!input.ephemeralHome) return undefined;
   return async () => {

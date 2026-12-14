@@ -24,7 +24,7 @@ import {
   type MigrationTargetIdentityCustody,
   readActivationManifest,
 } from "../migration-activation-manifest.js";
-import { NEEDS_FULL_ATTACH_FINGERPRINT, importReconciliationPending, pendingCloneAppliedFingerprint, pendingImportAppliedFingerprint } from "../pending-clone-fingerprint.js";
+import { NEEDS_FULL_ATTACH_FINGERPRINT, accountVerifyAppliedFingerprint, importReconciliationPending, pendingCloneAppliedFingerprint, pendingImportAppliedFingerprint } from "../pending-clone-fingerprint.js";
 import {
   USER_SYSTEM_CONFIG_TRANSFER,
   ACTIVATION_MANIFEST_TRANSFER,
@@ -154,7 +154,7 @@ export async function activateImportedUserForMigration(input: {
   return activation.verificationPending;
 }
 
-function recordImportedActivationFingerprint(
+export function recordImportedActivationFingerprint(
   deps: MigrationHandlerDeps,
   slug: string,
   activation: Awaited<ReturnType<UserLifecycleAdapter["activateImportedUser"]>>,
@@ -162,14 +162,16 @@ function recordImportedActivationFingerprint(
   deferredCheckouts: boolean,
 ): void {
   const { appliedFingerprint, verificationPending } = activation;
+  const record = (fingerprint: string): void => {
+    const verify = fingerprint !== NEEDS_FULL_ATTACH_FINGERPRINT && deps.adapter.isIsolatedGateway?.() === false;
+    deps.adapter.recordAppliedFingerprint?.(slug, verify ? accountVerifyAppliedFingerprint(fingerprint) : fingerprint);
+  };
   if (loadStrategy === "expedited" || importReconciliationPending(appliedFingerprint)) {
     const receipt = verificationPending === undefined ? pendingImportAppliedFingerprint(appliedFingerprint) : undefined;
-    deps.adapter.recordAppliedFingerprint?.(slug, receipt ?? NEEDS_FULL_ATTACH_FINGERPRINT);
+    record(receipt ?? NEEDS_FULL_ATTACH_FINGERPRINT);
     return;
   }
-  deps.adapter.recordAppliedFingerprint?.(
-    slug, deferredCheckouts ? pendingCloneAppliedFingerprint(appliedFingerprint) : appliedFingerprint,
-  );
+  record(deferredCheckouts ? pendingCloneAppliedFingerprint(appliedFingerprint) : appliedFingerprint);
 }
 
 export type UserImportTarget = { migrationId: string; slug: string; targetPodUid: string };

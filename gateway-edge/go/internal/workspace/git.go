@@ -356,7 +356,7 @@ func DefaultGitRunner(ctx context.Context, cwd string, args []string, stdin stri
 	cmd := exec.CommandContext(runCtx, "git", WorkspaceGitHardeningPins()...)
 	cmd.Args = append(cmd.Args, args...)
 	cmd.Dir = cwd
-	env, accessErr := workspaceRemoteEnv(runCtx, cwd, args[0], WorkspaceGitEnv(envSliceFromOS(), cwd))
+	env, accessErr := workspaceCommandEnv(runCtx, cwd, args[0], WorkspaceGitEnv(envSliceFromOS(), cwd))
 	if accessErr != nil {
 		return "", &GitError{Code: ErrInternal, Cwd: cwd, Message: accessErr.Error()}
 	}
@@ -1179,7 +1179,7 @@ func CloneGithubProjectCheckout(ctx context.Context, usersRoot, builderSlug, pro
 		if err := os.MkdirAll(filepath.Dir(quarantine), 0o700); err != nil {
 			return "", err
 		}
-		if err := os.Rename(dest, quarantine); err != nil {
+		if err := quarantineCheckout(dest, quarantine); err != nil {
 			return "", err
 		}
 		if err := os.Rename(staging, dest); err != nil {

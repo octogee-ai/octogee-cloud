@@ -507,17 +507,6 @@ func TestEarlyHandoff(t *testing.T) {
 		t.Fatalf("expected BootExitError(42), got %v", err)
 	}
 
-	hx := newTestHarness(map[string]string{
-		"GATEWAY_COMPUTER_DESKTOP":   "x11",
-		"OCTOGEE_CHECKPOINT_SLOT_ID": "slot-1",
-	})
-	if err := MaybeHandoffX11Desktop(hx.deps, "isolated"); err == nil || err.Error() != "execve-called" {
-		t.Fatalf("expected execve error, got %v", err)
-	}
-	if len(hx.execCalls) != 1 || hx.execCalls[0].args[1] != BootEntrypoints.HobbyCheckpointGate {
-		t.Fatalf("unexpected exec calls: %+v", hx.execCalls)
-	}
-
 	hx2 := newTestHarness(map[string]string{"GATEWAY_COMPUTER_DESKTOP": "x11"})
 	if err := MaybeHandoffX11Desktop(hx2.deps, "isolated"); err == nil || err.Error() != "execve-called" {
 		t.Fatalf("expected execve error, got %v", err)

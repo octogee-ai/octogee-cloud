@@ -186,7 +186,7 @@ func (d *deploymentReconciler) reconcilePod(ctx context.Context, root platformst
 	case convergence.ActionHoldMissingRelease, convergence.ActionHoldUnreleasedChart:
 		return errors.New(action.Error)
 	case convergence.ActionUpsert:
-		if root.GatewayClass == "isolated" && replicas > 0 && opts.EphemeralHomeGiB == nil && opts.HobbyCheckpoint == nil {
+		if root.GatewayClass == "isolated" && replicas > 0 && opts.EphemeralHomeGiB == nil {
 			if err := d.ensurePodHome(ctx, root); err != nil {
 				return err
 			}
