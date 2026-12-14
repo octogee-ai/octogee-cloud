@@ -866,6 +866,24 @@ func testMoveImportPin(t *testing.T, db *platformstate.Store, op platformstate.O
 			t.Fatal("accepted ambiguous source marker")
 		}
 	}
+	gate.terminal = completedResume(id, slug, pod.UID)
+	refuse(nil)
+	if state.Source.GatewayClass == "isolated" {
+		for key, bad := range map[string]any{"slug": "other", "migrationId": "mig-old", "targetPodUid": "old", "completionStarted": false, "processHeld": true} {
+			gate.terminal[key] = bad
+			refuse(&state)
+			delete(gate.terminal, key)
+			refuse(&state)
+			gate.terminal = completedResume(id, slug, pod.UID)
+		}
+		gate.generation = 2
+		refuse(&state)
+		gate.generation = 1
+		check(d.checkMoveRoster(ctx, id, pod, &state))
+	} else {
+		refuse(&state)
+		gate.terminal = nil
+	}
 	for _, pins := range [][]string{{"other"}, {slug, slug}, {slug, "other"}} {
 		gate.pins = pins
 		refuse(&state)

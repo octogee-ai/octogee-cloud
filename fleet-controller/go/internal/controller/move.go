@@ -127,7 +127,13 @@ func (d *deploymentReconciler) checkMoveRoster(ctx context.Context, id string, p
 	if err != nil {
 		return err
 	}
-	h, err := d.surge.ReadPodHealth(ctx, pod, id)
+	var h *surge.SurgePodHealth
+	if source != nil && source.Request.From == id && source.Request.ReturnLease != "" && source.Source.Allocation != nil {
+		at := surge.MoveEndpoint{Pod: pod, GatewayID: id, Slug: source.Request.Slug, MigrationID: "surge-" + id + "-" + pod.UID}
+		h, err = d.surge.ReadReleasedOwnerHealth(ctx, at, source.Source.Allocation.Generation)
+	} else {
+		h, err = d.surge.ReadPodHealth(ctx, pod, id)
+	}
 	if err != nil {
 		return err
 	}
@@ -136,13 +142,14 @@ func (d *deploymentReconciler) checkMoveRoster(ctx context.Context, id string, p
 	if h.Status != "ready" || !h.HandoffReleased || h.Version != tag && !strings.HasSuffix(pod.Image, ":"+h.Version) || !(&sharedSession{rows: rows}).exactRoster(h.MountedCustomers) || slices.ContainsFunc(rows, func(a platformstate.GatewayAssignment) bool { return a.State != "serving" }) {
 		return errors.New("shared migration roster not settled")
 	}
-	if len(h.MigratingIn) == 0 {
+	if len(h.MigratingIn) == 0 && h.TerminalTarget == nil {
 		return nil
 	}
-	// A successful import leaves a timed eviction guard on the destination.
-	// Only that exact serving owner can carry it into an isolated return or
+	// A successful import leaves a timed eviction guard, and an isolated
+	// resume retains a completed receipt. Only the serving owner can
+	// carry this evidence into an isolated return or
 	// the next move out of Shared. Targets and Shared rolls stay strict.
-	unsettled := errors.New("migration source has an unverified import pin")
+	unsettled := errors.New("migration source has unverified handoff evidence")
 	if source == nil || source.Request.From != id || source.Operation.Status != "pending" ||
 		!h.OnlyOwnerImportPin(source.Request.Slug) || !pod.Ready || source.Assignment.Revision == "" {
 		return unsettled

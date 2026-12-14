@@ -17,6 +17,20 @@ import (
 )
 
 func (c *SurgeRuntimeClient) ReadPodHealth(ctx context.Context, pod SurgePod, gatewayID string) (*SurgePodHealth, error) {
+	return c.readPodHealth(ctx, MoveEndpoint{Pod: pod, GatewayID: gatewayID}, 0)
+}
+
+// ReadReleasedOwnerHealth allows the completed receipt left by the exact
+// isolated handoff. Ordinary readiness and prelaunch still reject terminals.
+func (c *SurgeRuntimeClient) ReadReleasedOwnerHealth(ctx context.Context, at MoveEndpoint, generation int) (*SurgePodHealth, error) {
+	if at.GatewayID == "" || at.Slug == "" || generation < 1 || at.MigrationID == "" {
+		return nil, errors.New("missing isolated release authority")
+	}
+	return c.readPodHealth(ctx, at, generation)
+}
+
+func (c *SurgeRuntimeClient) readPodHealth(ctx context.Context, at MoveEndpoint, generation int) (*SurgePodHealth, error) {
+	pod, gatewayID := at.Pod, at.GatewayID
 	if net.ParseIP(pod.PodIP) == nil || pod.UID == "" || pod.Terminating || pod.CrashLooping || !pod.GatewayContainerRunning {
 		return nil, errors.New("pod identity unavailable")
 	}
@@ -52,7 +66,7 @@ func (c *SurgeRuntimeClient) ReadPodHealth(ctx context.Context, pod SurgePod, ga
 	var ready struct {
 		HandoffReleased, OpenclawUp *bool
 		PrelaunchState              string
-		TerminalTarget              any
+		TerminalTarget              json.RawMessage
 	}
 	if err := get("/surge-ready", &ready); err != nil {
 		return nil, err
@@ -60,7 +74,7 @@ func (c *SurgeRuntimeClient) ReadPodHealth(ctx context.Context, pod SurgePod, ga
 	if ready.PrelaunchState == "" {
 		ready.PrelaunchState = "none"
 	}
-	if ready.OpenclawUp == nil || ready.HandoffReleased == nil || ready.TerminalTarget != nil || !slices.Contains([]string{"none", "held", "hydrated", "starting", "serving"}, ready.PrelaunchState) {
+	if ready.OpenclawUp == nil || ready.HandoffReleased == nil || ready.TerminalTarget != nil && generation == 0 || !slices.Contains([]string{"none", "held", "hydrated", "starting", "serving"}, ready.PrelaunchState) {
 		return nil, errors.New("target readiness unavailable")
 	}
 	reader := heartbeat.FleetStateClient{PrivateKey: c.PrivateKey, Now: c.Now, Transport: c.Transport}
@@ -80,6 +94,23 @@ func (c *SurgeRuntimeClient) ReadPodHealth(ctx context.Context, pod SurgePod, ga
 	}
 	result := &SurgePodHealth{AttemptFencing: health.RsyncAttemptFencing, Status: "booting", Version: state.Version, FleetSignatureCapability: "gateway-scoped", HandoffReleased: *ready.HandoffReleased, PrelaunchState: ready.PrelaunchState, MountedCustomers: state.Users, MigratingIn: state.MigratingIn}
 	result.boundToPod = raw.GatewayID == gatewayID && raw.PodUID == pod.UID && health.PodUID == pod.UID && raw.MigratingIn != nil && state.StartedAt != nil && *state.StartedAt > 0 && (state.Status == "booting" || state.Status == "ready")
+	if ready.TerminalTarget != nil {
+		var receipt struct {
+			MigrationID, Slug, TargetPodUID string
+			CompletionStarted, ProcessHeld  *bool
+		}
+		if json.Unmarshal(ready.TerminalTarget, &receipt) != nil || receipt.MigrationID != at.MigrationID || receipt.Slug != at.Slug || receipt.TargetPodUID != pod.UID ||
+			receipt.ProcessHeld == nil || *receipt.ProcessHeld || receipt.CompletionStarted == nil || !*receipt.CompletionStarted {
+			return nil, errors.New("isolated terminal receipt does not match the released handoff")
+		}
+		if !result.boundToPod || !*ready.OpenclawUp || !result.HandoffReleased || result.PrelaunchState != "serving" ||
+			state.ConfiguredUser == nil || state.ConfiguredUser.Generation == nil || *state.ConfiguredUser.Generation != generation ||
+			state.OpenClawProcess == nil || state.OpenClawProcess.State != "serving" || state.OpenClawProcess.MigrationID != nil ||
+			!slices.Equal(result.MountedCustomers, []string{at.Slug}) || !result.OnlyOwnerImportPin(at.Slug) {
+			return nil, errors.New("isolated terminal receipt lacks current serving owner proof")
+		}
+		result.TerminalTarget = &receipt.MigrationID
+	}
 	if result.boundToPod && !*ready.OpenclawUp && (ready.PrelaunchState == "held" || ready.PrelaunchState == "hydrated") && state.OpenClawProcess != nil && state.OpenClawProcess.State == ready.PrelaunchState && state.ConfiguredUser != nil && state.ConfiguredUser.Generation != nil {
 		result.HeldGeneration = *state.ConfiguredUser.Generation
 		if state.OpenClawProcess.MigrationID != nil {
@@ -158,9 +189,9 @@ func (h *SurgePodHealth) OnlyOwnerImportPin(slug string) bool {
 // ResumeOwnedPod performs the same reservation and release as a sourceless
 // isolated handoff. The reservation drains in-flight provisioning, so the
 // controller must observe the exact pod and assignment again afterwards.
-func (c *SurgeRuntimeClient) ResumeOwnedPod(ctx context.Context, at MoveEndpoint, verify func() error) error {
+func (c *SurgeRuntimeClient) ResumeOwnedPod(ctx context.Context, at MoveEndpoint, generation int, verify func() error) error {
 	pod, id, mig := at.Pod, at.GatewayID, at.MigrationID
-	if verify == nil || id == "" || at.Slug == "" || pod.UID == "" || mig != "surge-"+id+"-"+pod.UID {
+	if verify == nil || generation < 1 || id == "" || at.Slug == "" || pod.UID == "" || mig != "surge-"+id+"-"+pod.UID {
 		return errors.New("invalid isolated resume scope")
 	}
 	client := *c
@@ -185,7 +216,7 @@ func (c *SurgeRuntimeClient) ResumeOwnedPod(ctx context.Context, at MoveEndpoint
 	}
 	if _, err := client.signedPost(ctx, pod, id, "/complete-surge-handoff/"+id, mig, map[string]any{"migrationId": mig, "targetPodUid": pod.UID}, &ack); err != nil {
 		// A released marker by itself may be left over from rollback.
-		health, readErr := c.ReadPodHealth(ctx, pod, id)
+		health, readErr := c.ReadReleasedOwnerHealth(ctx, at, generation)
 		if readErr == nil && health.HandoffReleased && health.Status == "ready" && health.PrelaunchState == "serving" && slices.Equal(health.MountedCustomers, []string{at.Slug}) && health.OnlyOwnerImportPin(at.Slug) && verify() == nil {
 			return nil
 		}
