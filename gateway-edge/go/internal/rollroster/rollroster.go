@@ -567,18 +567,24 @@ func watchBrokerRollRoster(ctx context.Context, opts BrokerOptions, onDocs func(
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("fleet broker assignment watch returned %d", resp.StatusCode)
 	}
+	read := func() error {
+		docs, err := ReadBrokerRollRoster(ctx, opts)
+		if err != nil {
+			return err
+		}
+		onDocs(docs)
+		return nil
+	}
+	if err := read(); err != nil {
+		return err
+	}
 	lines := bufio.NewScanner(resp.Body)
 	lines.Buffer(make([]byte, 0, 512), watchFrameLimit)
 	for lines.Scan() {
-		if !idle.Stop() {
-			return errWatchSilent
-		}
 		if lines.Text() == "data: changed" {
-			docs, err := ReadBrokerRollRoster(ctx, opts)
-			if err != nil {
+			if err := read(); err != nil {
 				return err
 			}
-			onDocs(docs)
 		}
 		idle.Reset(idleTimeout)
 	}
