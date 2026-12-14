@@ -854,7 +854,7 @@ func (h *BrokerHandler) preflightGate(ctx context.Context, method, pathname stri
 	if !requiresPreflightGate(method, pathname, record, grant, rail, source) {
 		return GateDecision{Allowed: true}
 	}
-	if held, err := h.meteringHolds.release(ctx, model.WindowOwnerKey(record.GatewayID, record.OwnerUID), h.deps.UsageStore); held {
+	if held, err := h.meteringHolds.release(ctx, model.WindowOwnerKey(record.GatewayID, record.OwnerUID), h.deps.UsageStore, h.reportError); held {
 		h.reportError(err)
 		return GateDecision{Allowed: false, Status: 503, Error: "model broker metering unavailable"}
 	}
@@ -1360,7 +1360,7 @@ func (m *meteringHolds) hold(ownerKey string, input ModelBrokerUsageRecordInput)
 	m.pending[ownerKey] = append(m.pending[ownerKey], input)
 }
 
-func (m *meteringHolds) release(ctx context.Context, ownerKey string, store UsageStore) (bool, error) {
+func (m *meteringHolds) release(ctx context.Context, ownerKey string, store UsageStore, report func(error)) (bool, error) {
 	m.mu.Lock()
 	inputs := slices.Clone(m.pending[ownerKey])
 	m.mu.Unlock()
@@ -1374,7 +1374,9 @@ func (m *meteringHolds) release(ctx context.Context, ownerKey string, store Usag
 			firstErr = errors.New("model broker usage store unavailable")
 			break
 		}
-		if err := store.RecordUsage(ctx, input); err != nil {
+		if err := recordUsageWithoutStaleFundedBudget(&input, report, func(in ModelBrokerUsageRecordInput) error {
+			return store.RecordUsage(ctx, in)
+		}); err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -1403,11 +1405,17 @@ var usageWriteRetryDelays = []time.Duration{100 * time.Millisecond, 500 * time.M
 func (ctx *meteringContext) writeUsage(input *ModelBrokerUsageRecordInput) error {
 	recCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	err := ctx.writeUsageWithRetry(recCtx, *input)
+	return recordUsageWithoutStaleFundedBudget(input, ctx.OnMeteringError, func(in ModelBrokerUsageRecordInput) error {
+		return ctx.writeUsageWithRetry(recCtx, in)
+	})
+}
+
+func recordUsageWithoutStaleFundedBudget(input *ModelBrokerUsageRecordInput, report func(error), write func(ModelBrokerUsageRecordInput) error) error {
+	err := write(*input)
 	if errors.Is(err, pgstore.ErrFundedLedgerMismatch) && input.FundedBudget != nil {
-		ctx.OnMeteringError(err)
+		report(err)
 		input.FundedBudget = nil
-		err = ctx.writeUsageWithRetry(recCtx, *input)
+		err = write(*input)
 	}
 	return err
 }

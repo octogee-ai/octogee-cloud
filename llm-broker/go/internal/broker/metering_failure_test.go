@@ -314,3 +314,34 @@ func TestInterruptedBufferedResponseRecordsEstimate(t *testing.T) {
 		})
 	}
 }
+
+func TestHeldFundedUsageRecordsAtCostOnceLedgerIsGone(t *testing.T) {
+	binding := map[string]any{"grantId": "fixture"}
+	grant := model.OwnerModelBrokerGrant{Rail: FundedBudgetRailID, FundedBudget: &model.FundedBudget{OwnerUID: "u1", LedgerKey: "funded", LedgerBinding: binding, LedgerRetentionMs: 600000, CapUsd: 10, HardCapUsd: 10, ExpiresAtMs: 1700000000000 + 600000}}
+	env := newMeteringFailureEnv(t, model.ProviderAnthropic, grant, anthropicReply)
+	defer env.cleanup()
+	if _, err := env.ledger.UpsertFundedBudget(t.Context(), model.UpsertFundedBudgetInput{OwnerUID: "u1", LedgerKey: "funded", Binding: binding, ExpiresAtMs: env.h.now() + 600000, NowMs: env.h.now()}); err != nil {
+		t.Fatal(err)
+	}
+	env.store.fail(-1)
+	if w := brokerCall(env.h, "/v1/messages", testToken, messageFixture); w.Code != 200 || len(env.events(t)) != 0 {
+		t.Fatalf("status %d, events %d", w.Code, len(env.events(t)))
+	}
+	env.store.fail(0)
+	env.store.purgeFundedLedger(true)
+	if _, err := env.ledger.PutOwnerGrant(t.Context(), "u1", spendWindowGrant, env.h.now()); err != nil {
+		t.Fatal(err)
+	}
+	env.h.deps.GrantResolver.InvalidateOwner("u1")
+	if w := brokerCall(env.h, "/v1/messages", testToken, messageFixture); w.Code != 200 || env.calls.Load() != 2 {
+		t.Fatalf("status %d, upstream calls %d", w.Code, env.calls.Load())
+	}
+	events := env.events(t)
+	if len(events) != 2 || events[0].Event["fundedBudgetKey"] != nil || events[0].Event["costUsd"].(float64) <= 0 {
+		t.Fatalf("events %v", events)
+	}
+	errs := env.meteringErrors()
+	if !errors.Is(errs[len(errs)-1], pgstore.ErrFundedLedgerMismatch) {
+		t.Fatalf("metering errors %v", errs)
+	}
+}
