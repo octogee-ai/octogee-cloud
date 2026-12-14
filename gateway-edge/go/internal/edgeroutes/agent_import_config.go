@@ -28,8 +28,11 @@ func (rt *defaultAgentImportRuntime) configWriter(slug string) importConfigWrite
 	if dir == "" {
 		dir = "/home/node/.openclaw"
 	}
+	if rt.invokeConfig != nil {
+		return importConfigWriter{dir: dir, coach: "octogee-" + slug + "-coach", invoke: rt.invokeConfig}
+	}
 	return importConfigWriter{dir: dir, coach: "octogee-" + slug + "-coach", invoke: func(ctx context.Context, method string, params importObject) (json.RawMessage, error) {
-		return openclawrpc.InvokeLocalOpenClaw(ctx, rt.store.gatewayID, rt.getenv, nil, 10*time.Second, method, params)
+		return openclawrpc.InvokeLocalOpenClaw(ctx, rt.store.gatewayID, rt.getenv, nil, 30*time.Second, method, params)
 	}}
 }
 
@@ -126,7 +129,7 @@ func (w importConfigWriter) healthy(ctx context.Context) error {
 func (w importConfigWriter) matches(before, after *importRoster, expected importObject) bool {
 	members := maps.Clone(before.members)
 	members[w.coach] = expected
-	return before.keyed == after.keyed && reflect.DeepEqual(before.order, after.order) && reflect.DeepEqual(members, after.members)
+	return before.keyed == after.keyed && reflect.DeepEqual(before.order, after.order) && sameImportJSON(members, after.members)
 }
 
 type configPurpose int
@@ -187,7 +190,7 @@ func (w importConfigWriter) patch(ctx context.Context, delta importObject, purpo
 	if writeErr == nil && w.healthy(ctx) == nil {
 		return "applied", nil
 	}
-	if !reflect.DeepEqual(expected, agent) {
+	if !sameImportJSON(expected, agent) {
 		// Re-read before reversing the failed optional patch. Never revert an
 		// unrelated write that occurred while the health check was running.
 		current, err := w.read(ctx)
