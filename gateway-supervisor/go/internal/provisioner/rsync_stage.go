@@ -122,6 +122,19 @@ func (m *MigrationHTTPState) installReceived(ctx context.Context, s *rsyncImport
 	if !m.untouchedTarget(ctx, s.slug) {
 		return errRefuseStage
 	}
+	if s.mode == "pre" {
+		proof, err := m.preCopyReceipt(ctx, scratch, s.transferScope)
+		if err != nil {
+			return err
+		}
+		file, err := publicationFile(m.OpenClawDir, s.slug, "pre.json")
+		if err != nil {
+			return err
+		}
+		if err := writeReceipt(file, proof); err != nil {
+			return err
+		}
+	}
 	if s.mode == "keys" && m.Lifecycle.Gitea != nil {
 		m.Lifecycle.Gitea.ClearCachedHTTPToken(s.slug)
 	}
