@@ -268,6 +268,22 @@ func SharedUnknownAgentAllowedTools() []string {
 	return out
 }
 
+func UserWorkflowTools() []string {
+	return slices.Clone(userWorkflowTools)
+}
+
+func ProductivityToolNames() []string {
+	return productivityToolNames()
+}
+
+func ProjectAgentAllowedTools() []string {
+	return slices.Clone(projectAgentAllowedTools)
+}
+
+func ProjectAgentDeniedTools() []string {
+	return projectAgentDeniedTools()
+}
+
 func CloneValue(v any) any {
 	return cloneValue(v)
 }
