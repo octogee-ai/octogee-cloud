@@ -22,6 +22,23 @@ func IsReapedOperationError(msg string) bool {
 
 func retainsJournalClaim(op platformstate.OperationRecord) bool {
 	switch op.Kind {
+	case "suspend-user", "erase-user":
+		// The Go worker keeps its claim across ticks. Requeueing would change
+		// startedAt, which is also part of the shared store cleanup receipt.
+		// The worker revalidates the deletion job and owner on every attempt.
+		uid, _ := op.Input["uid"].(string)
+		deletionID, _ := op.Input["deletionId"].(string)
+		if op.StartedAt == nil || *op.StartedAt <= 0 || op.FirstStartedAt == nil || *op.FirstStartedAt != *op.StartedAt ||
+			op.LastProgressAt == nil || *op.LastProgressAt < *op.StartedAt || op.CompletedAt != nil ||
+			strings.TrimSpace(uid) == "" || op.InputUID == nil || *op.InputUID != uid || strings.TrimSpace(deletionID) == "" ||
+			op.CancellationRequestedAt != nil || op.CancelledByDeletionID != nil || op.SupersededBy != nil || op.StallPark != nil {
+			return false
+		}
+		if len(op.Steps) == 0 {
+			return true
+		}
+		step, _ := op.Steps[0].(map[string]any)
+		return op.Kind == "suspend-user" && len(op.Steps) == 1 && step["name"] == "unmount-gateway" && step["status"] == "done"
 	case "prewarm-gateway":
 		return op.Output["retainedVersion"] == "1"
 	case "migrate-user":
