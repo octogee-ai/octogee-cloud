@@ -35,6 +35,7 @@ type Binding struct {
 	PublicKey           string      `json:"publicKey,omitempty"`
 	NodeTokenIssuedAtMs int64       `json:"nodeTokenIssuedAtMs,omitempty"`
 	HTTPTokens          []HTTPToken `json:"httpTokens"`
+	ResolvedSessionKey  string      `json:"resolvedSessionKey,omitempty"`
 }
 
 type Broker interface {

@@ -78,7 +78,10 @@ func currentTokens(binding *Binding, d *nativeDevice) bool {
 	return false
 }
 
-func checkNative(ctx context.Context, broker Broker, rpc RPC, binding *Binding, role string) error {
+func checkNative(ctx context.Context, broker Broker, rpc RPC, enrollments *Enrollments, binding *Binding, role string) error {
+	if err := enrollments.settle(ctx, binding.ID); err != nil {
+		return err
+	}
 	raw, err := rpc(ctx, "device.pair.list", map[string]any{})
 	if err != nil {
 		return err
@@ -90,6 +93,9 @@ func checkNative(ctx context.Context, broker Broker, rpc RPC, binding *Binding, 
 	if paired != nil && currentTokens(binding, paired) {
 		return nil
 	}
+	if err := enrollments.settle(ctx, binding.ID); err != nil {
+		return err
+	}
 	current, err := broker.Call(ctx, "authorize", binding.ID, nil)
 	if err != nil {
 		return err
@@ -100,10 +106,13 @@ func checkNative(ctx context.Context, broker Broker, rpc RPC, binding *Binding, 
 	if paired, err = pairedDevice(raw, current, role); err != nil {
 		return err
 	}
+	if enrollments.rotating(binding.ID) {
+		return checkNative(ctx, broker, rpc, enrollments, current, role)
+	}
 	if paired != nil && currentTokens(current, paired) {
 		return nil
 	}
-	if _, err := broker.Call(ctx, "revoke", binding.ID, nil); err != nil {
+	if err := enrollments.revoke(ctx, broker, binding.ID, 0); err != nil {
 		return err
 	}
 	return errors.New("Native mobile credentials no longer match the enrollment")
