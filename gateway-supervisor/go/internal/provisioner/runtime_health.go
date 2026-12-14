@@ -424,6 +424,7 @@ func SnapshotConfigFingerprint(snap *BrokerUserSnapshot) string {
 		}
 		if p.GithubBacked {
 			m["githubBacked"] = true
+			m["active"] = p.Active()
 		}
 		if p.DeliveryPending {
 			m["deliveryPending"] = true
