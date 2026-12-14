@@ -35,6 +35,13 @@ func (m *MigrationHTTPState) stageSharedSource(ctx context.Context, scope transf
 	if err != nil {
 		return nil, nil, err
 	}
+	dirs, err := activation.Roster(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err = claim.activeRoster(dirs); err != nil {
+		return nil, nil, err
+	}
 	handoff.Current = activation.Current
 	if err := m.stageSourceFiles(ctx, claim, stage, sources, handoff); err != nil {
 		return nil, nil, err
@@ -76,6 +83,7 @@ func (m *MigrationHTTPState) stageSourceFiles(ctx context.Context, claim transfe
 		if cache := m.Lifecycle.ConfigCache; cache != nil {
 			defer cache.Invalidate()
 		}
+		ids = slices.DeleteFunc(ids, claim.archived)
 		if len(ids) == 1 {
 			return m.RPC.AgentsDetach(ctx, ids[0])
 		}

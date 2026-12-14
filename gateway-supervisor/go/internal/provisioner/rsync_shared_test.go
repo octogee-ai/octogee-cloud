@@ -56,6 +56,9 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	archived := fleetbroker.AgentAnchor{AgentID: "octogee-alice-proj-harbor-coach", StoreID: "a0556906-dcae-4809-9f22-9ee01d658379", Schema: "alice_harbor"}
+	active := fleetbroker.AgentAnchor{AgentID: "octogee-alice-proj-tide-coach", StoreID: "a0556906-dcae-4809-9f22-9ee01d658380", Schema: "alice_tide"}
+	carried := []fleetbroker.AgentAnchor{plan.Anchors[0], archived, active}
 	var isolated atomic.Bool
 	var reports atomic.Int32
 	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -78,8 +81,13 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 			}
 			fmt.Fprint(w, `{"assignments":[{"uid":"u1","epoch":1,"state":"quiescing"}]}`)
 		case "/internal/fleet/agent-anchors/report":
+			want, ids := plan.Anchors, []string{"octogee-alice-coach"}
+			if isolated.Load() {
+				want = []fleetbroker.AgentAnchor{plan.Anchors[0], active}
+				ids = append(ids, active.AgentID)
+			}
 			var input fleetbroker.ReportAgentAnchorsInput
-			if json.NewDecoder(r.Body).Decode(&input) != nil || input.Migration == nil || input.Migration.MigrationID != "mig-test" || input.AssignmentState != "quiescing" || input.AssignmentEpoch == nil || *input.AssignmentEpoch != 1 || input.UID != "u1" || input.Slug != "alice" || !reflect.DeepEqual(input.Anchors, plan.Anchors) || !reflect.DeepEqual(input.ConfiguredAgentIDs, []string{"octogee-alice-coach"}) {
+			if json.NewDecoder(r.Body).Decode(&input) != nil || input.Migration == nil || input.Migration.MigrationID != "mig-test" || input.AssignmentState != "quiescing" || input.AssignmentEpoch == nil || *input.AssignmentEpoch != 1 || input.UID != "u1" || input.Slug != "alice" || !reflect.DeepEqual(input.Anchors, want) || !reflect.DeepEqual(input.ConfiguredAgentIDs, ids) {
 				t.Error("incorrect anchor report")
 				http.Error(w, "bad report", 400)
 				return
@@ -102,9 +110,9 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 			}
 			if isolated.Load() {
 				if b["gatewayId"] == "src" {
-					_ = json.NewEncoder(w).Encode(map[string]any{"anchors": plan.Anchors})
+					_ = json.NewEncoder(w).Encode(map[string]any{"anchors": carried, "archivedAgentIds": []string{archived.AgentID}})
 				} else {
-					_ = json.NewEncoder(w).Encode(map[string]any{"anchors": plan.Anchors, "assignment": map[string]any{"uid": "u1", "state": "quiescing", "epoch": 1}, "migration": map[string]any{"migrationId": "mig-test", "sourceGatewayId": "src", "sourceEpoch": 1, "claimStartedAt": 100}, "builderToShared": true})
+					_ = json.NewEncoder(w).Encode(map[string]any{"anchors": carried, "archivedAgentIds": []string{archived.AgentID}, "assignment": map[string]any{"uid": "u1", "state": "quiescing", "epoch": 1}, "migration": map[string]any{"migrationId": "mig-test", "sourceGatewayId": "src", "sourceEpoch": 1, "claimStartedAt": 100}, "builderToShared": true})
 				}
 				return
 			}
@@ -480,6 +488,25 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 		})
 	}
 
+	// Retire the preceding source receipt before simulating the new assignment.
+	call(from, "resume", resume, 200)
+	// Returning from Builder after Harbor was archived. Its store still
+	// travels to Shared, but neither runtime may re-register it.
+	for _, anchor := range carried[1:] {
+		path := runtimerestore.AgentStorePath(src, anchor.AgentID)
+		check(os.MkdirAll(filepath.Dir(path), 0700))
+		check(plan.Ops.WriteAnchorTempFile(ctx, path, runtimerestore.PostgresAnchor{StoreID: anchor.StoreID, Schema: anchor.Schema}))
+	}
+	const tide = "customers/alice/projects/tide"
+	write(src, tide+"/IDENTITY.md", "Tide")
+	write(src, "secrets/mattermost-accounts.json", `{"alice-coach":"fixture","alice-proj-tide":"fixture-tide"}`)
+	write(src, "openclaw.json", fmt.Sprintf(`{
+		"agents":{"entries":{"octogee-alice-coach":{"workspace":%q},"octogee-alice-proj-tide-coach":{"workspace":%q}}},
+		"channels":{"mattermost":{"accounts":{"alice-coach":{},"alice-proj-tide":{}}}},
+		"bindings":[{"agentId":"octogee-alice-coach","match":{"channel":"mattermost","accountId":"alice-coach"}},
+		{"agentId":"octogee-alice-proj-tide-coach","match":{"channel":"mattermost","accountId":"alice-proj-tide"}}]
+	}`, filepath.Join(src, "customers/alice"), filepath.Join(src, tide)))
+	sourceRPC.tide = true
 	isolated.Store(true)
 	when := int64(1700000000000)
 	_, err = identity.WriteUserClaim(src, identity.UserClaimRecord{SchemaVersion: 1, GatewayID: "src", OwnerUID: "u1", BuilderSlug: "alice", ClaimedAt: when, OverlayAppliedAt: &when})
@@ -494,7 +521,7 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 			call := signedTransferCall(t, key)
 			targetRoot := t.TempDir()
 			target := gateway("dst", targetRoot)
-			targetRPC := &deliveryRPC{root: targetRoot, ready: true}
+			targetRPC := &deliveryRPC{root: targetRoot, ready: true, tide: true}
 			target.PublicKey = pub
 			target.RPC = targetRPC
 			target.finalCandidate = &finalTransferCandidate{ops: deliveryOps{plan.Ops}, schemaVersion: schemaVersion}
@@ -521,6 +548,13 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 			call(target, finish, body(finish), 200)
 			if reports.Load() != beforeReport+1 || !HasMountedMarker(filepath.Join(targetRoot, "customers"), scope.slug) {
 				t.Fatal("missing shared anchor receipt")
+			}
+			if raw, err := os.ReadFile(filepath.Join(targetRoot, tide, "IDENTITY.md")); err != nil || string(raw) != "Tide" {
+				t.Fatal("active project identity changed", err)
+			}
+			retained, err := plan.Ops.ReadPostgresAgentAnchor(ctx, runtimerestore.AgentStorePath(targetRoot, archived.AgentID))
+			if err != nil || retained == nil || retained.StoreID != archived.StoreID || retained.Schema != archived.Schema {
+				t.Fatal("archived store was not carried intact", err)
 			}
 			if held {
 				call(from, "resume", resume, 409)

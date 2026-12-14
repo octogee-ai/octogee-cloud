@@ -297,3 +297,36 @@ func TestNativeRsyncCodexPreservesExistingAndOmitsCorrupt(t *testing.T) {
 		t.Fatal("verified sibling lost", file, err)
 	}
 }
+
+func TestRsyncActiveRoster(t *testing.T) {
+	const coach = "octogee-alice-coach"
+	const project = "octogee-alice-proj-harbor-coach"
+	for _, tt := range []struct {
+		name     string
+		archived bool
+		dirs     map[string]string
+		ok       bool
+	}{
+		{"active", false, map[string]string{coach: "home", project: "project"}, true},
+		{"active omitted", false, map[string]string{coach: "home"}, false},
+		{"archived retained", true, map[string]string{coach: "home"}, true},
+		{"archived resurrected", true, map[string]string{coach: "home", project: "project"}, false},
+		{"different project", false, map[string]string{coach: "home", "octogee-alice-proj-tide-coach": "project"}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var claim transferClaim
+			claim.roster.Anchors = []fleetbroker.AgentAnchor{{AgentID: coach}, {AgentID: project}}
+			before := rosterDigest(claim)
+			if tt.archived {
+				claim.roster.ArchivedAgentIDs = []string{project}
+			}
+			if tt.archived && rosterDigest(claim) == before {
+				t.Fatal("archive transition did not invalidate retry")
+			}
+			anchors, err := claim.activeRoster(tt.dirs)
+			if (err == nil) != tt.ok || err == nil && len(anchors) != len(tt.dirs) {
+				t.Fatalf("active=%v, err=%v", anchors, err)
+			}
+		})
+	}
+}

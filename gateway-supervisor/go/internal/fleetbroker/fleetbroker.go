@@ -962,6 +962,7 @@ type AgentAnchorMigration struct {
 }
 
 type AgentAnchorsResponse struct {
+	ArchivedAgentIDs         []string               `json:"archivedAgentIds,omitempty"`
 	FreshRuntimeStoreState   string                 `json:"freshRuntimeStoreState,omitempty"`
 	SourceAnchorFingerprints []string               `json:"sourceAnchorFingerprints,omitempty"`
 	TranscriptSources        []AgentAnchor          `json:"transcriptSources,omitempty"`

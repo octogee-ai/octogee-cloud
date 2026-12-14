@@ -58,7 +58,11 @@ func (m *MigrationHTTPState) readDelivery(ctx context.Context, scope transferSco
 		return nil, err
 	}
 	dirs, err := a.Roster(ctx)
-	if err != nil || len(dirs) != len(claim.roster.Anchors) {
+	if err != nil {
+		return nil, err
+	}
+	active, err := claim.activeRoster(dirs)
+	if err != nil {
 		return nil, errRefuseStage
 	}
 	version, err := m.imageSchema()
@@ -66,11 +70,8 @@ func (m *MigrationHTTPState) readDelivery(ctx context.Context, scope transferSco
 		return nil, errRefuseStage
 	}
 	d := &sharedDelivery{version: version, m: m, scope: scope, claim: claim, a: a, ops: ops}
-	for _, anchor := range claim.roster.Anchors {
+	for _, anchor := range active {
 		id := anchor.AgentID
-		if dirs[id] == "" {
-			return nil, errRefuseStage
-		}
 		d.specs = append(d.specs, GatewayRetainedAgentSpec{AgentID: id, Name: id, Workspace: dirs[id], StoreID: anchor.StoreID, Schema: anchor.Schema})
 	}
 	if source && !m.Lifecycle.Isolated {
@@ -159,6 +160,8 @@ func (d *sharedDelivery) verifyAnchors(ctx context.Context, root string, report 
 	if as == nil {
 		return errRefuseStage
 	}
+	ids = slices.DeleteFunc(ids, d.claim.archived)
+	anchors = slices.DeleteFunc(anchors, func(a fleetbroker.AgentAnchor) bool { return d.claim.archived(a.AgentID) })
 	if err := d.m.Lifecycle.Broker.Base.ReportAgentAnchors(ctx, fleetbroker.ReportAgentAnchorsInput{
 		UID: d.claim.custody.UID, Slug: d.scope.slug, Migration: d.claim.roster.Migration, AssignmentState: as.State, AssignmentEpoch: &as.Epoch, Anchors: anchors, ConfiguredAgentIDs: ids,
 	}); err != nil {

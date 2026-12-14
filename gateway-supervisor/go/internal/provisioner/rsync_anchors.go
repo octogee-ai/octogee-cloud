@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
@@ -92,6 +93,12 @@ func (m *MigrationHTTPState) transferClaim(ctx context.Context, scope transferSc
 		seen[a.AgentID] = true
 		claim.roster.Anchors = append(claim.roster.Anchors, a)
 	}
+	for _, id := range roster.ArchivedAgentIDs {
+		if !seen[id] || identity.ParseAgentID(id).Kind != identity.AgentKindProject {
+			return claim, staleSource
+		}
+		delete(seen, id)
+	}
 	assignment, migration := roster.Assignment, roster.Migration
 	if source {
 		if scope.mode == "final" && !m.Lifecycle.Isolated && (assignment == nil || assignment.State != "quiescing" ||
@@ -147,4 +154,26 @@ func (m *MigrationHTTPState) handoff(scope transferScope, claim transferClaim, r
 		workspace.Agents = append(workspace.Agents, a.AgentID)
 	}
 	return handoff, workspace
+}
+
+// An archived store travels under the same custody and schema checks as
+// a live one. Only the broker can authorize its omission from OpenClaw.
+func (c transferClaim) archived(id string) bool {
+	return slices.Contains(c.roster.ArchivedAgentIDs, id)
+}
+func (c transferClaim) activeRoster(dirs map[string]string) ([]fleetbroker.AgentAnchor, error) {
+	var active []fleetbroker.AgentAnchor
+	for _, a := range c.roster.Anchors {
+		if c.archived(a.AgentID) {
+			continue
+		}
+		if dirs[a.AgentID] == "" {
+			return nil, errRefuseStage
+		}
+		active = append(active, a)
+	}
+	if len(active) == 0 || len(active) != len(dirs) {
+		return nil, errRefuseStage
+	}
+	return active, nil
 }

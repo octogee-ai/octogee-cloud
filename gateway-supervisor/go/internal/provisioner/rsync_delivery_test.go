@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
@@ -12,13 +13,21 @@ import (
 type deliveryOps struct{ runtimerestore.AnchorOps }
 
 func (o deliveryOps) QueryPostgresStore(_ context.Context, a runtimerestore.PostgresAnchor, sql string) ([]map[string]any, error) {
-	if strings.Contains(sql, "openclaw_schema_meta") {
-		return []map[string]any{{"store_id": a.StoreID, "role": "agent", "agent_id": "octogee-alice-coach", "schema_version": "16", "version": float64(16)}}, nil
+	id := "octogee-alice-coach"
+	if a.Schema == "alice_tide" {
+		id = "octogee-alice-proj-tide-coach"
 	}
-	return []map[string]any{{"agent_id": "octogee-alice-coach"}}, nil
+	if a.Schema == "alice_harbor" {
+		id = "octogee-alice-proj-harbor-coach"
+	}
+	if strings.Contains(sql, "openclaw_schema_meta") {
+		return []map[string]any{{"store_id": a.StoreID, "role": "agent", "agent_id": id, "schema_version": "16", "version": float64(16)}}, nil
+	}
+	return []map[string]any{{"agent_id": id}}, nil
 }
 
 type deliveryRPC struct {
+	tide bool
 	GatewayRPCClient
 	root                        string
 	cfg                         any
@@ -34,16 +43,31 @@ func (r *deliveryRPC) ConfigGet(ctx context.Context) (ConfigGetResult, error) {
 }
 
 func (r *deliveryRPC) AgentsRestoreMany(ctx context.Context, specs []GatewayRetainedAgentSpec) ([]map[string]any, error) {
-	if len(specs) != 1 || specs[0].AgentID != "octogee-alice-coach" || specs[0].Workspace != filepath.Join(r.root, "customers", "alice") || specs[0].Schema != "alice_coach" {
+	type match struct{ dir, schema string }
+	expected := map[string]match{"octogee-alice-coach": {"customers/alice", "alice_coach"}}
+	if r.tide {
+		expected["octogee-alice-proj-tide-coach"] = match{"customers/alice/projects/tide", "alice_tide"}
+	}
+	if len(specs) != len(expected) {
 		return nil, errRefuseStage
 	}
-	spec := specs[0]
-	if err := os.WriteFile(filepath.Join(spec.Workspace, "IDENTITY.md"), []byte("default"), 0600); err != nil {
-		return nil, err
+	entries := map[string]any{}
+	var restored []map[string]any
+	for _, spec := range specs {
+		want, ok := expected[spec.AgentID]
+		if !ok || spec.Workspace != filepath.Join(r.root, want.dir) || spec.Schema != want.schema {
+			return nil, errRefuseStage
+		}
+		delete(expected, spec.AgentID)
+		if err := os.WriteFile(filepath.Join(spec.Workspace, "IDENTITY.md"), []byte("default"), 0600); err != nil {
+			return nil, err
+		}
+		entries[spec.AgentID] = map[string]any{"workspace": spec.Workspace}
+		restored = append(restored, map[string]any{"agentId": spec.AgentID})
 	}
-	r.cfg = map[string]any{"agents": map[string]any{"entries": map[string]any{spec.AgentID: map[string]any{"workspace": spec.Workspace}}}}
+	r.cfg = map[string]any{"agents": map[string]any{"entries": entries}}
 	r.restored++
-	return []map[string]any{{"agentId": spec.AgentID}}, nil
+	return restored, nil
 }
 
 func (r *deliveryRPC) AgentsDetach(ctx context.Context, id string) error {
@@ -66,11 +90,24 @@ func (r *deliveryRPC) SecretsReload(context.Context) (SecretsReloadResult, error
 	return SecretsReloadResult{OK: true}, nil
 }
 func (r *deliveryRPC) ChannelsStatus(context.Context) (any, error) {
-	return map[string]any{"channelAccounts": map[string]any{"mattermost": []any{map[string]any{"accountId": "alice-coach", "running": r.ready, "connected": r.ready}}}}, nil
+	channels := []any{map[string]any{"accountId": "alice-coach", "running": r.ready, "connected": r.ready}}
+	if r.tide {
+		channels = append(channels, map[string]any{"accountId": "alice-proj-tide", "running": r.ready, "connected": r.ready})
+	}
+	return map[string]any{"channelAccounts": map[string]any{"mattermost": channels}}, nil
 }
 func (r *deliveryRPC) ChannelsStart(_ context.Context, channel, account string) (bool, error) {
-	if channel != "mattermost" || account != "alice-coach" {
+	if channel != "mattermost" || account != "alice-coach" && !(r.tide && account == "alice-proj-tide") {
 		return false, errRefuseStage
 	}
 	return true, nil
+}
+
+func (r *deliveryRPC) AgentsDetachMany(ctx context.Context, ids []string) error {
+	if !r.tide || !slices.Equal(ids, []string{"octogee-alice-coach", "octogee-alice-proj-tide-coach"}) {
+		return errRefuseStage
+	}
+	r.detached++
+	r.cfg = nil
+	return nil
 }
