@@ -1720,6 +1720,7 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 	}
 
 	stage = "config"
+	projectsModelRuntime := projectsUserModelRuntime(l.Isolated, snap)
 	_, err = ApplyConfigPatch(ctx, ApplyConfigPatchArgs{
 		LogPrefix: fmt.Sprintf("[add:%s] ", snap.Slug),
 		BuildPatch: func(current any) (any, error) {
@@ -1764,10 +1765,11 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 			}
 			curBindings := asMap(current)["bindings"]
 			mergedBindings := MergeUserBindings(curBindings, []string{snap.Slug}, bindings)
-			return map[string]any{
+			mountEntries, _ := UserAgentRosterPatch(current, snap.Slug, rosteredMaps)["entries"].(map[string]any)
+			patch := map[string]any{
 				"agents": map[string]any{
 					"ownership": "explicit",
-					"entries":   UserAgentRosterPatch(current, snap.Slug, rosteredMaps)["entries"],
+					"entries":   mountEntries,
 				},
 				"bindings": mergedBindings,
 				"channels": map[string]any{
@@ -1775,10 +1777,18 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 						"accounts": accountsPatch,
 					},
 				},
-			}, nil
+			}
+			if projectsModelRuntime {
+				mergePatchInto(patch, userModelRuntimePatch(current, snap.Slug, selection.SafeModelRef(), sharedUserOAuthCredential(snap), l.LookupEnv, mountEntries))
+			}
+			return patch, nil
 		},
 		BuildReplacePaths: func(current any) []string {
-			return UserConfigAgentRosterReplacePaths(current, snap.Slug, []string{SafeDefaultAgentID})
+			paths := UserConfigAgentRosterReplacePaths(current, snap.Slug, []string{SafeDefaultAgentID})
+			if projectsModelRuntime {
+				paths = append(paths, "agents.defaults.model.fallbacks")
+			}
+			return paths
 		},
 	}, ApplyConfigPatchOptions{
 		RPC:           l.RPC,

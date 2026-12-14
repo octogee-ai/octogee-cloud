@@ -160,6 +160,38 @@ func (in Input) forAgent(id string) (map[string]any, bool) {
 	return selection(prebootconfig.DefaultUserAgentModelRef), false
 }
 
+// SafeModelRef returns the catalog model a shared mount pins an owned agent's
+// unusable model selection to.
+func (in Input) SafeModelRef() string {
+	if asObject(in.Policy)["modelAccess"] == "house_only" {
+		if catalog[in.House] {
+			return in.House
+		}
+		return defaultHouse
+	}
+	if primary := text(asObject(asObject(in.System["agentModels"])["octogee-"+in.Slug+"-coach"])["primary"]); catalog[primary] {
+		return primary
+	}
+	if catalogSelection(in.BuilderDefault) {
+		return text(in.BuilderDefault["primary"])
+	}
+	return defaultHouse
+}
+
+func catalogSelection(raw any) bool {
+	m := asObject(raw)
+	if !catalog[text(m["primary"])] {
+		return false
+	}
+	switch fallbacks := m["fallbacks"].(type) {
+	case []string:
+		return !slices.ContainsFunc(fallbacks, func(ref string) bool { return !catalog[ref] })
+	case []any:
+		return !slices.ContainsFunc(fallbacks, func(ref any) bool { return !catalog[text(ref)] })
+	}
+	return false
+}
+
 func (in Input) owns(id string) bool {
 	parsed := identity.ParseAgentID(id)
 	return parsed.Kind != identity.AgentKindUnknown && parsed.Username == in.Slug
