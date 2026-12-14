@@ -4,7 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
-	"errors"
+
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -31,7 +31,7 @@ type transferBlobs struct {
 
 func (b *transferBlobs) Save(_ context.Context, path string, data []byte, _ string, match string) error {
 	if match == "0" && b.data[path] != nil {
-		return errors.New("exists")
+		return fleetbroker.ErrBlobPreconditionFailed
 	}
 	b.data[path] = data
 	return nil
@@ -131,7 +131,10 @@ func TestPostgresAgentTransfer(t *testing.T) {
 		check(err)
 		r := httptest.NewRequest(method, path, strings.NewReader(string(data))).WithContext(bound)
 		r.Header.Set("Content-Type", "application/json")
-		if strings.Contains(path, "/snapshots/") {
+		if strings.Contains(path, "/blobs/") {
+			r.Header.Set("x-agent-import-mime", "image/png")
+		}
+		if strings.Contains(path, "/snapshots/") || strings.Contains(path, "/blobs/") {
 			r.Header.Set("Content-Type", "application/octet-stream")
 		}
 		w := httptest.NewRecorder()
@@ -155,6 +158,32 @@ func TestPostgresAgentTransfer(t *testing.T) {
 		call("POST", "/authorize", map[string]any{"gatewayId": gateway, "intent": intent}, 200, `"preserveConvergedContextFiles":true`)
 	}
 	h = enabled
+	// A restored workspace accepts only direct or content-addressed manifest objects.
+	for _, invalid := range []string{"a/.secret", "images//poster", "runtime-state/a", "%00", "a%5Cb", "images/constructor", "/abs", "a/../bad", strings.Repeat("a", 1025)} {
+		call("PUT", "/blobs/imp?path="+invalid, "demo", 400, "invalid_import_blob")
+	}
+	data, _ := json.Marshal("demo")
+	digest := fmt.Sprintf("%x", sha256.Sum256(data))
+	key := "customers/alice/.objects/" + digest
+	for _, id := range []string{"imp", "applied"} {
+		response := call("PUT", "/blobs/"+id+"?path=images/demo.png", "demo", 201, key)
+		var got map[string]any
+		check(json.Unmarshal([]byte(response), &got))
+		if got["sha256"] != digest || got["mimeType"] != "image/png" || got["type"] != "blob" || got["size"] != float64(len(data)) {
+			t.Fatal(got)
+		}
+	}
+	if len(blobs.data) != 1 {
+		t.Fatal("duplicate or invalid uploads saved")
+	}
+	blobs.data[key] = []byte("mismatch")
+	call("PUT", "/blobs/imp?path=images/demo.png", "demo", 503, "blob_save_failed")
+	blobs.data[key] = data
+	call("DELETE", "/blobs/imp", nil, 204, "")
+	if string(blobs.data[key]) != string(data) {
+		t.Fatal("abandon removed shared content")
+	}
+	blobs.deleted = nil
 	call("GET", "/identity", nil, 200, "Kit")
 	call("PATCH", "/identity", map[string]any{"persona": "new"}, 204, "")
 	call("PUT", "/identity", map[string]any{"name": "Kit", "persona": nil, "emoji": nil}, 204, "")
@@ -223,6 +252,9 @@ func TestPostgresAgentTransfer(t *testing.T) {
 	call("GET", "/records/latest", nil, 200, "complete")
 	now = now.Add(8 * 24 * time.Hour)
 	clean("/api/agent-import-reaper/", 1)
+	if string(blobs.data[key]) != string(data) {
+		t.Fatal("expiry removed shared content")
+	}
 	if len(blobs.deleted) != 4 || blobs.deleted[3] != "agent-imports/u1/applied/" {
 		t.Fatal(blobs.deleted)
 	}

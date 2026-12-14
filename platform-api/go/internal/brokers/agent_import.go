@@ -1,8 +1,12 @@
 package brokers
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"regexp"
@@ -22,6 +26,23 @@ var (
 	githubOwnerRe = regexp.MustCompile(`^[A-Za-z0-9-]{1,39}$`)
 	githubRepoRe  = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
 )
+
+// Same grammar as workspace manifests used by the edge and restore supervisor.
+func importManifestPath(name string) bool {
+	if name == "" || len(name) > 1024 || strings.ContainsAny(name, "\\\x00") {
+		return false
+	}
+	for _, part := range strings.Split(name, "/") {
+		if strings.HasPrefix(part, ".") {
+			return false
+		}
+		switch part {
+		case "", "runtime-state", "__proto__", "constructor", "prototype":
+			return false
+		}
+	}
+	return true
+}
 
 type AgentImportStore interface {
 	GetUser(ctx context.Context, uid string) (*platformstate.PlatformUserRecord, error)
@@ -373,7 +394,7 @@ func NewAgentImportBrokerHandler(deps AgentImportDeps) http.Handler {
 		}
 		filePath := r.URL.Query().Get("path")
 		mime := r.Header.Get("x-agent-import-mime")
-		if filePath == "" || strings.Contains(filePath, "..") || mime == "" || len(mime) > 200 {
+		if !importManifestPath(filePath) || mime == "" || len(mime) > 200 {
 			server.WriteError(w, http.StatusBadRequest, "invalid_import_blob")
 			return
 		}
@@ -382,18 +403,29 @@ func NewAgentImportBrokerHandler(deps AgentImportDeps) http.Handler {
 			server.WriteError(w, http.StatusBadRequest, "invalid_import_blob")
 			return
 		}
-		objectPath := "customers/" + owner.Slug + "/agent-imports/" + id + "/" + filePath
+		// The import-specific staging tree can be reaped independently of workspace data.
+		sum := sha256.Sum256(raw)
+		digest := hex.EncodeToString(sum[:])
+		objectPath := "customers/" + owner.Slug + "/.objects/" + digest
 		if deps.Blobs == nil {
 			server.WriteError(w, 503, "blob_store_unavailable")
 			return
 		}
-		if err := deps.Blobs.Save(r.Context(), objectPath, raw, mime, ""); err != nil {
+		err = deps.Blobs.Save(r.Context(), objectPath, raw, mime, "0")
+		if errors.Is(err, fleetbroker.ErrBlobPreconditionFailed) {
+			existing, readErr := deps.Blobs.Download(r.Context(), objectPath)
+			if readErr == nil && existing != nil && bytes.Equal(existing.Bytes, raw) {
+				err = nil
+			}
+		}
+		if err != nil {
 			server.WriteError(w, http.StatusServiceUnavailable, "blob_save_failed")
 			return
 		}
 		server.WriteJSON(w, http.StatusCreated, map[string]any{
 			"type":       "blob",
 			"gcsPath":    objectPath,
+			"sha256":     digest,
 			"size":       len(raw),
 			"mimeType":   mime,
 			"uploadedAt": nowFn().UTC().Format(time.RFC3339),
