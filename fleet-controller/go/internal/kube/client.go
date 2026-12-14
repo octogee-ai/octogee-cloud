@@ -575,13 +575,27 @@ type helmReleaseEntry struct {
 	encoded string
 }
 
+type UnreadableHelmReleaseError struct {
+	Release  string
+	Revision string
+}
+
+func (e *UnreadableHelmReleaseError) Error() string {
+	return fmt.Sprintf("helm release %s revision %s cannot be decoded", e.Release, e.Revision)
+}
+
+type helmReleaseState struct {
+	release *DecodedHelmRelease
+	err     error
+}
+
 type FleetInformerCache struct {
 	client    *Client
 	namespace string
 	now       func() time.Time
 
 	mu          sync.RWMutex
-	helmSecrets map[string]*DecodedHelmRelease
+	helmSecrets map[string]helmReleaseState
 	deployments map[string]K8sObject
 	replicaSets map[string]K8sObject
 	pods        map[string]K8sObject
@@ -601,7 +615,7 @@ func NewFleetInformerCache(client *Client, now func() time.Time) *FleetInformerC
 		client:      client,
 		namespace:   ns,
 		now:         now,
-		helmSecrets: map[string]*DecodedHelmRelease{},
+		helmSecrets: map[string]helmReleaseState{},
 		deployments: map[string]K8sObject{},
 		replicaSets: map[string]K8sObject{},
 		pods:        map[string]K8sObject{},
@@ -662,12 +676,13 @@ func (f *FleetInformerCache) SyncOnce(ctx context.Context) error {
 	return nil
 }
 
-func (f *FleetInformerCache) listGatewayReleases(ctx context.Context) (map[string]*DecodedHelmRelease, error) {
+func (f *FleetInformerCache) listGatewayReleases(ctx context.Context) (map[string]helmReleaseState, error) {
 	path, err := ResourcePath("v1", "Secret", f.namespace, "")
 	if err != nil {
 		return nil, err
 	}
 	newest := map[string]helmReleaseEntry{}
+	unordered := map[string]string{}
 	query := map[string]string{"labelSelector": "owner=helm,status!=superseded", "limit": strconv.Itoa(helmReleaseListPageSize)}
 	for {
 		var page K8sList[K8sObject]
@@ -681,6 +696,7 @@ func (f *FleetInformerCache) listGatewayReleases(ctx context.Context) (map[strin
 			}
 			version, err := strconv.Atoi(obj.Metadata.Labels["version"])
 			if err != nil {
+				unordered[name] = obj.Metadata.Labels["version"]
 				continue
 			}
 			if prev, ok := newest[name]; !ok || version > prev.version {
@@ -693,13 +709,16 @@ func (f *FleetInformerCache) listGatewayReleases(ctx context.Context) (map[strin
 		}
 		query["continue"] = page.Metadata.Continue
 	}
-	out := make(map[string]*DecodedHelmRelease, len(newest))
+	out := make(map[string]helmReleaseState, len(newest)+len(unordered))
 	for name, entry := range newest {
-		decoded, err := DecodeHelmReleaseSecret(entry.encoded)
-		if err != nil {
-			continue
+		if decoded, err := DecodeHelmReleaseSecret(entry.encoded); err != nil {
+			out[name] = helmReleaseState{err: &UnreadableHelmReleaseError{Release: name, Revision: strconv.Itoa(entry.version)}}
+		} else {
+			out[name] = helmReleaseState{release: decoded}
 		}
-		out[name] = decoded
+	}
+	for name, revision := range unordered {
+		out[name] = helmReleaseState{err: &UnreadableHelmReleaseError{Release: name, Revision: strconv.Quote(revision)}}
 	}
 	return out, nil
 }
@@ -737,14 +756,14 @@ func (f *FleetInformerCache) ApplyWatchEvent(kind string, evt WatchEvent[K8sObje
 	}
 }
 
-func (f *FleetInformerCache) ReadHelmRelease(releaseName string) (*DecodedHelmRelease, bool) {
+func (f *FleetInformerCache) ReadHelmRelease(releaseName string) (*DecodedHelmRelease, bool, error) {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 	if !f.synced {
-		return nil, false
+		return nil, false, nil
 	}
-	release, ok := f.helmSecrets[releaseName]
-	return release, ok
+	state, ok := f.helmSecrets[releaseName]
+	return state.release, ok, state.err
 }
 
 func (f *FleetInformerCache) HasSynced() bool {
@@ -770,8 +789,10 @@ func (f *FleetInformerCache) ListHelmReleases() []DecodedHelmRelease {
 		return nil
 	}
 	out := make([]DecodedHelmRelease, 0, len(f.helmSecrets))
-	for _, release := range f.helmSecrets {
-		out = append(out, *release)
+	for _, state := range f.helmSecrets {
+		if state.err == nil {
+			out = append(out, *state.release)
+		}
 	}
 	slices.SortFunc(out, func(a, b DecodedHelmRelease) int {
 		return strings.Compare(a.Name, b.Name)

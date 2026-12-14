@@ -704,7 +704,10 @@ func (r *SubprocessRunner) observeRelease(ctx context.Context, namespace, releas
 func (r *SubprocessRunner) ReadDeployedInstance(ctx context.Context, namespace, gatewayID string) (*HelmInstance, error) {
 	release := ReleaseNameForGateway(gatewayID)
 	if cache := r.syncedCache(namespace); cache != nil {
-		rel, ok := cache.ReadHelmRelease(release)
+		rel, ok, err := cache.ReadHelmRelease(release)
+		if err != nil {
+			return nil, err
+		}
 		if !ok || rel.Status == "uninstalled" {
 			return nil, nil
 		}
@@ -753,7 +756,10 @@ func (r *SubprocessRunner) recoverStuckRelease(ctx context.Context, namespace, r
 		return "", fmt.Errorf("helm %s no longer pending", release)
 	}
 	if cache := r.syncedCache(namespace); cache != nil {
-		observed, ok := cache.ReadHelmRelease(release)
+		observed, ok, err := cache.ReadHelmRelease(release)
+		if err != nil {
+			return "", err
+		}
 		if !ok || observed == nil || observed.Version != latest || observed.Status != latestStatus {
 			return "", fmt.Errorf("helm %s pending revision changed", release)
 		}
@@ -1039,7 +1045,10 @@ func (r *SubprocessRunner) ReadSharedInstallation(ctx context.Context, namespace
 	var depRev int
 	var manifest string
 	if cache := r.syncedCache(namespace); cache != nil {
-		rel, ok := cache.ReadHelmRelease(release)
+		rel, ok, err := cache.ReadHelmRelease(release)
+		if err != nil {
+			return nil, err
+		}
 		if !ok || rel.Status != "deployed" || rel.Version <= 0 {
 			return nil, nil
 		}
@@ -1156,7 +1165,10 @@ func (r *SubprocessRunner) MatchesDeployedManifest(ctx context.Context, opts Ups
 	var deployedManifest string
 	deployedRev := 0
 	if cache := r.syncedCache(opts.Namespace); cache != nil {
-		rel, ok := cache.ReadHelmRelease(release)
+		rel, ok, err := cache.ReadHelmRelease(release)
+		if err != nil {
+			return false, err
+		}
 		if ok && rel.Status == "deployed" {
 			deployedRev = rel.Version
 			deployedManifest = rel.Manifest

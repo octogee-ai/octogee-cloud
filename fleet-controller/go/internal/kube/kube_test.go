@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -240,8 +241,8 @@ func TestFleetInformerCacheAndDiagnostics(t *testing.T) {
 	if err := cache.SyncOnce(context.Background()); err != nil {
 		t.Fatalf("SyncOnce failed: %v", err)
 	}
-	rel, ok := cache.ReadHelmRelease("octogee-gw-1")
-	if !ok || rel.Version != 4 || rel.Status != "deployed" {
+	rel, ok, err := cache.ReadHelmRelease("octogee-gw-1")
+	if err != nil || !ok || rel.Version != 4 || rel.Status != "deployed" {
 		t.Fatalf("unexpected helm release: ok=%v rel=%+v", ok, rel)
 	}
 	desired, available, ready, ok := cache.ReadDeploymentReplicas("octogee-gateway-gw-1")
@@ -462,7 +463,10 @@ func TestSyncOnceReadsOnlyTheNewestRevisionOfEachGatewayRelease(t *testing.T) {
 	}
 
 	for name, statuses := range histories {
-		rel, ok := cache.ReadHelmRelease(name)
+		rel, ok, err := cache.ReadHelmRelease(name)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if !strings.HasPrefix(name, GatewayReleasePrefix) {
 			if ok {
 				t.Fatalf("%s is not a gateway release but was read: %+v", name, rel)
@@ -483,5 +487,35 @@ func TestSyncOnceReadsOnlyTheNewestRevisionOfEachGatewayRelease(t *testing.T) {
 	}
 	if server.pages < 2 {
 		t.Fatalf("release secrets were listed in %d page(s)", server.pages)
+	}
+}
+
+func TestSyncOnceMarksAGatewayReleaseUnreadableWithoutFallingBack(t *testing.T) {
+	server := &helmSecretServer{secrets: []K8sObject{
+		helmRevisionSecret(t, "octogee-gw-a", 1, "deployed"),
+		helmRevisionSecret(t, "octogee-gw-a", 2, "failed"),
+		helmRevisionSecret(t, "octogee-gw-b", 3, "deployed"),
+		helmRevisionSecret(t, "octogee-gw-c", 1, "deployed"),
+		helmRevisionSecret(t, "octogee-gw-c", 2, "failed"),
+	}}
+	server.secrets[1].Data["release"] = "corrupt-payload"
+	server.secrets[4].Metadata.Labels["version"] = "two"
+	tr, _ := NewRoundTripperTransport(testK8sBaseURL(), "tok", server, nil)
+	cache := NewFleetInformerCache(NewClient("octogee", tr), nil)
+	if err := cache.SyncOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for name, revision := range map[string]string{"octogee-gw-a": "2", "octogee-gw-c": `"two"`} {
+		rel, ok, err := cache.ReadHelmRelease(name)
+		var unreadable *UnreadableHelmReleaseError
+		if rel != nil || !ok || !errors.As(err, &unreadable) || unreadable.Release != name || unreadable.Revision != revision || strings.Contains(err.Error(), "corrupt-payload") {
+			t.Fatalf("%s: got %+v %v %v", name, rel, ok, err)
+		}
+	}
+	if rel, ok, err := cache.ReadHelmRelease("octogee-gw-b"); err != nil || !ok || rel.Version != 3 {
+		t.Fatalf("healthy release lost: %+v %v %v", rel, ok, err)
+	}
+	if got := cache.ListHelmReleases(); len(got) != 1 || got[0].Name != "octogee-gw-b" {
+		t.Fatalf("listed %+v", got)
 	}
 }
