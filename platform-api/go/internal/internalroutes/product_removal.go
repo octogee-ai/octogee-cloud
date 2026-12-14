@@ -1,0 +1,237 @@
+package internalroutes
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
+)
+
+type projectLifecycleStore interface {
+	ArchiveProject(context.Context, *platformstate.WorkspaceProject, []platformstate.WorkspaceChannel, map[string]any) error
+	PrepareRemoval(context.Context, *platformstate.WorkspaceProject, func(platformstate.ProjectGrant) error) error
+	FinalizeRemoval(context.Context, *platformstate.WorkspaceProject, []platformstate.WorkspaceChannel) error
+}
+
+func (a *FullPlatformStateAdapter) ArchiveProject(ctx context.Context, p *platformstate.WorkspaceProject, channels []platformstate.WorkspaceChannel, patch map[string]any) error {
+	return a.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.archive"}, func(tx *platformstate.Store) error {
+		scope := platformstate.WorkspaceChannelScope{WorkspaceSlug: p.WorkspaceSlug, ProjectSlug: &p.ProjectSlug}
+		for _, channel := range channels {
+			if err := tx.Workspaces.PatchProjectChannelArchive(ctx, scope, channel, patch["archivedAt"]); err != nil {
+				return err
+			}
+		}
+		return tx.Workspaces.PatchProject(ctx, p.WorkspaceSlug, p.ProjectSlug, patch, p.Revision)
+	})
+}
+
+func (a *FullPlatformStateAdapter) PrepareRemoval(ctx context.Context, p *platformstate.WorkspaceProject, revoke func(platformstate.ProjectGrant) error) error {
+	if err := a.Store.Workspaces.PatchProject(ctx, p.WorkspaceSlug, p.ProjectSlug, map[string]any{"pendingDeletion": true}, p.Revision); err != nil {
+		return err
+	}
+	return a.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.prepareRemoval", MaxAttempts: 1}, func(tx *platformstate.Store) error {
+		current, err := tx.Workspaces.GetProject(ctx, p.WorkspaceSlug, p.ProjectSlug)
+		if err != nil {
+			return err
+		}
+		if current == nil || current.OwnerUID != p.OwnerUID || current.PendingDeletion == nil || !*current.PendingDeletion {
+			return errors.New("project changed")
+		}
+		return tx.Workspaces.RevokeProjectGrants(ctx, p, revoke)
+	})
+}
+
+func (a *FullPlatformStateAdapter) FinalizeRemoval(ctx context.Context, p *platformstate.WorkspaceProject, channels []platformstate.WorkspaceChannel) error {
+	return a.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.delete"}, func(tx *platformstate.Store) error {
+		scope := platformstate.WorkspaceChannelScope{WorkspaceSlug: p.WorkspaceSlug, ProjectSlug: &p.ProjectSlug}
+		current, err := tx.Workspaces.ListChannels(ctx, scope)
+		if err != nil {
+			return err
+		}
+		if len(current) != len(channels) {
+			return errors.New("project channels changed")
+		}
+		revisions := map[string]string{}
+		for _, channel := range channels {
+			revisions[channel.ChannelID] = channel.Revision
+		}
+		members, err := tx.Workspaces.ListProjectMembers(ctx, p.WorkspaceSlug, p.ProjectSlug, "")
+		if err != nil {
+			return err
+		}
+		for _, channel := range current {
+			if revisions[channel.ChannelID] != channel.Revision {
+				return errors.New("project channel changed")
+			}
+			if err := tx.Workspaces.DeleteChannel(ctx, scope, channel.ChannelID); err != nil {
+				return err
+			}
+		}
+		for _, member := range members {
+			if err := tx.Workspaces.DeleteProjectMember(ctx, p.WorkspaceSlug, p.ProjectSlug, member.UID); err != nil {
+				return err
+			}
+		}
+		id := "octogee-" + projectAgentName(p.WorkspaceSlug, p.ProjectSlug)
+		if err := tx.Users.RemoveAgents(ctx, p.OwnerUID, []string{id}); err != nil {
+			return err
+		}
+		if err := tx.AgentStores.Delete(ctx, p.OwnerUID, id); err != nil {
+			return err
+		}
+		if err := tx.Secrets.Delete(ctx, p.OwnerUID, platformstate.ProjectAgentSecretPrefix+p.ProjectSlug); err != nil {
+			return err
+		}
+		return tx.Workspaces.DeleteProjectRevision(ctx, p)
+	})
+}
+
+func (d PlatformStateAPIDeps) projectChannels(ctx context.Context, p *platformstate.WorkspaceProject, archive, retire bool) ([]platformstate.WorkspaceChannel, error) {
+	scope := platformstate.WorkspaceChannelScope{WorkspaceSlug: p.WorkspaceSlug, ProjectSlug: &p.ProjectSlug}
+	channels, err := d.Store.ListWorkspaceChannels(ctx, scope)
+	if err != nil {
+		return nil, err
+	}
+	var team string
+	for _, c := range channels {
+		if c.MattermostChannelID == nil || *c.MattermostChannelID == "" {
+			continue
+		}
+		if d.ChatHost == nil {
+			return nil, errors.New("chat unavailable")
+		}
+		if team == "" {
+			workspace, err := d.Store.GetWorkspace(ctx, p.WorkspaceSlug)
+			if err != nil {
+				return nil, err
+			}
+			if workspace == nil || workspace.MattermostTeamID == nil || *workspace.MattermostTeamID == "" {
+				return nil, errors.New("missing workspace team")
+			}
+			team = *workspace.MattermostTeamID
+		}
+		name := p.WorkspaceSlug + "-proj-" + p.ProjectSlug + "-" + c.ChannelID
+		if err := d.ChatHost.SetProjectChannelArchived(ctx, *c.MattermostChannelID, team, name, archive, retire, d.millis()); err != nil {
+			return nil, err
+		}
+	}
+	return channels, nil
+}
+
+func archiveProductProject(w http.ResponseWriter, r *http.Request, d PlatformStateAPIDeps, archive bool) {
+	p := repositoryProject(w, r, d)
+	if p == nil {
+		return
+	}
+	store, ok := d.Store.(projectLifecycleStore)
+	if !ok || d.GitHost == nil {
+		server.WriteError(w, 503, "project_repo_unavailable")
+		return
+	}
+	ctx := r.Context()
+	repo := nativeProjectRepo(p)
+	now := d.millis()
+	patch := map[string]any{"archived": archive, "archivedAt": nil, "commercialLifecycleStatus": "active", "updatedAt": now}
+	var err error
+	if archive {
+		patch["archivedAt"] = now
+		patch["commercialLifecycleStatus"] = "archived"
+		err = d.GitHost.ArchiveRepo(ctx, repo)
+	} else {
+		err = d.GitHost.RestoreRepo(ctx, repo)
+	}
+	if err != nil {
+		server.WriteError(w, 502, "project_repo_failed")
+		return
+	}
+	channels, err := d.projectChannels(ctx, p, archive, false)
+	if err != nil {
+		server.WriteError(w, 502, "project_channel_failed")
+		return
+	}
+	if err := store.ArchiveProject(ctx, p, channels, patch); err != nil {
+		server.WriteError(w, 409, "archive_conflict")
+		return
+	}
+	writeProductProject(w, r, d, p.ProjectSlug, 200)
+}
+
+func (d PlatformStateAPIDeps) revokeProjectGrant(ctx context.Context, p *platformstate.WorkspaceProject, g platformstate.ProjectGrant) error {
+	bounded, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if g.ManageGit {
+		ref := hosts.GitRepoRef{Owner: hosts.WorkspaceGiteaOrg(p.WorkspaceSlug), Repo: g.Repo}
+		if err := d.GitHost.RevokeManagedRead(bounded, ref, g.RepoID, g.GitUsername); err != nil {
+			return err
+		}
+	}
+	if g.ManageChat || g.RemoveTeam {
+		if d.ChatHost == nil {
+			return errors.New("chat unavailable")
+		}
+		return d.ChatHost.RevokeProjectMember(bounded, g.ChannelID, g.TeamID, p.WorkspaceSlug+"-proj-"+p.ProjectSlug+"-general", g.ChatUserID, g.ManageChat, g.RemoveTeam)
+	}
+	return nil
+}
+
+func removeProductProject(w http.ResponseWriter, r *http.Request, d PlatformStateAPIDeps) {
+	p := repositoryProject(w, r, d)
+	if p == nil {
+		return
+	}
+	store, ok := d.Store.(projectLifecycleStore)
+	if !ok || d.GitHost == nil {
+		server.WriteError(w, 503, "project_repo_unavailable")
+		return
+	}
+	ctx := r.Context()
+	if err := store.PrepareRemoval(ctx, p, func(g platformstate.ProjectGrant) error { return d.revokeProjectGrant(ctx, p, g) }); err != nil {
+		server.WriteError(w, 409, "project_access_changed")
+		return
+	}
+	current, err := d.Store.GetWorkspaceProject(ctx, p.WorkspaceSlug, p.ProjectSlug)
+	if err != nil || current == nil || current.OwnerUID != p.OwnerUID || current.PendingDeletion == nil || !*current.PendingDeletion {
+		server.WriteError(w, 409, "project_changed")
+		return
+	}
+	secret, err := d.Store.GetUserSecret(ctx, p.OwnerUID, platformstate.ProjectAgentSecretPrefix+p.ProjectSlug)
+	if err != nil {
+		server.WriteError(w, 503, "store_unavailable")
+		return
+	}
+	if secret != nil && secret.MattermostUserID != nil && *secret.MattermostUserID != "" {
+		if d.ChatHost == nil || d.ChatHost.RetireProjectAgent(ctx, *secret.MattermostUserID) != nil {
+			server.WriteError(w, 502, "project_agent_failed")
+			return
+		}
+	}
+	channels, err := d.projectChannels(ctx, p, true, true)
+	if err != nil {
+		server.WriteError(w, 502, "project_channel_failed")
+		return
+	}
+	refs := []hosts.GitRepoRef{{Owner: hosts.WorkspaceGiteaOrg(p.WorkspaceSlug), Repo: hosts.ProjectRepoName(p.ProjectSlug)}}
+	if copy, ok := p.RepoSource["workingCopy"].(map[string]any); ok {
+		id := bodyString(copy, "id")
+		if !checkpointID.MatchString(id) {
+			server.WriteError(w, 409, "checkpoint_changed")
+			return
+		}
+		refs = append(refs, hosts.GitRepoRef{Owner: refs[0].Owner, Repo: "github_checkpoint_" + id})
+	}
+	for _, ref := range refs {
+		if err := d.GitHost.DeleteVerifiedRepo(ctx, ref); err != nil {
+			server.WriteError(w, 502, "project_repo_failed")
+			return
+		}
+	}
+	if err := store.FinalizeRemoval(ctx, current, channels); err != nil {
+		server.WriteError(w, 503, "project_delete_failed")
+		return
+	}
+	w.WriteHeader(204)
+}

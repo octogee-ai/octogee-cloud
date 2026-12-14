@@ -38,6 +38,22 @@ const BASE_EDGE_VALUES = [
   "    preview: preview.example.com",
 ];
 
+function assertFleetPaths(paths: IngressPath[], gke: boolean) {
+  const catchAll = paths.findIndex((entry) => entry.path === (gke ? "/api/*" : "/api"));
+  expect(catchAll).toBeGreaterThan(0);
+  for (const suffix of [
+    "users", "users/*", "gateways", "gateways/*", "sizing-profiles/*",
+    "fleet/state", "placement-automation", "placement-automation/owner",
+    "shared-gateways", "shared-gateways/*", "gateway-releases/*",
+  ]) {
+    const path = "/api/admin/" + (gke ? suffix : suffix.replace(/\/\*$/, ""));
+    const pathType = gke ? "ImplementationSpecific" : suffix.endsWith("/*") ? "Prefix" : "Exact";
+    expect(paths.slice(0, catchAll)).toContainEqual({
+      path, pathType, backend: { service: { name: "glm-controller", port: { name: "http" } } },
+    });
+  }
+}
+
 describe("octogee edgeIngress.extraApiRoutes", () => {
   it("renders identical base routes when extraApiRoutes is empty or omitted", () => {
     const omitted = edgeRoutes(BASE_EDGE_VALUES.join("\n"));
@@ -62,6 +78,7 @@ describe("octogee edgeIngress.extraApiRoutes", () => {
     const apiRule = rules.find((rule) => rule.host === "api.example.com");
     expect(apiRule).toBeDefined();
     const paths = apiRule!.http.paths;
+    assertFleetPaths(paths, true);
     const linkPreviewIdx = paths.findIndex((entry) => entry.path === "/api/link-preview");
     const webhooksIdx = paths.findIndex((entry) => entry.path === "/api/webhooks/*");
     const apiCatchAllIdx = paths.findIndex((entry) => entry.path === "/api/*");
@@ -103,6 +120,7 @@ describe("octogee edgeIngress.extraApiRoutes", () => {
     const apiRule = rules.find((rule) => rule.host === "api.example.com");
     const paths = apiRule!.http.paths;
     const apiCatchAllIdx = paths.findIndex((entry) => entry.path === "/api");
+    assertFleetPaths(paths, false);
     const extraSlice = paths.slice(apiCatchAllIdx - 3, apiCatchAllIdx);
 
     expect(extraSlice).toEqual([

@@ -1,0 +1,290 @@
+package internalroutes
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"maps"
+	"net/http"
+	"reflect"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/projects"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
+)
+
+func (d PlatformStateAPIDeps) millis() int64 {
+	if d.Now != nil {
+		return d.Now().UnixMilli()
+	}
+	return time.Now().UnixMilli()
+}
+func agentObject(value any) map[string]any {
+	out := map[string]any{}
+	if v, ok := value.(map[string]any); ok {
+		maps.Copy(out, v)
+	}
+	return out
+}
+func agentNumber(value any) int64 {
+	switch n := value.(type) {
+	case json.Number:
+		v, _ := n.Int64()
+		return v
+	case float64:
+		return int64(n)
+	case int64:
+		return n
+	case int:
+		return int64(n)
+	}
+	return 0
+}
+func projectAgentName(slug, pid string) string { return slug + "-proj-" + pid + "-coach" }
+func (d PlatformStateAPIDeps) updateAgent(ctx context.Context, p *platformstate.WorkspaceProject, a map[string]any) error {
+	now := d.millis()
+	a["updatedAt"] = now
+	return d.Store.PatchWorkspaceProject(ctx, p.WorkspaceSlug, p.ProjectSlug, map[string]any{"agent": a, "updatedAt": now}, p.Revision)
+}
+func registerProductLifecycle(mux *http.ServeMux, d PlatformStateAPIDeps) {
+	mux.HandleFunc("POST /workspaces/{slug}/projects/provision", func(w http.ResponseWriter, r *http.Request) {
+		if d.ProjectCreator == nil {
+			server.WriteError(w, 503, "project_creator_unavailable")
+			return
+		}
+		d.ProjectCreator.ServeHTTP(w, r)
+	})
+	for _, action := range []string{"sync", "handoff"} {
+		mux.HandleFunc("POST /workspaces/{slug}/projects/{pid}/agent/"+action, func(w http.ResponseWriter, r *http.Request) {
+			b, err := server.ReadJSONMap(r)
+			if err != nil {
+				server.WriteError(w, 400, "invalid_request")
+				return
+			}
+			p := projectForRequest(w, r, d)
+			if p == nil {
+				return
+			}
+			if actor, exists := b["actorUid"]; exists && actor != p.OwnerUID {
+				server.WriteError(w, 403, "owner_required")
+				return
+			}
+			if p.CommercialLifecycleStatus != nil && *p.CommercialLifecycleStatus == "archived" {
+				server.WriteError(w, 409, "project_archived")
+				return
+			}
+			result := map[string]any{"ok": true, "workspaceSlug": p.WorkspaceSlug, "projectSlug": p.ProjectSlug}
+			if action == "handoff" {
+				handoff := map[string]any{}
+				for key, maxLen := range map[string]int{"name": 80, "emoji": 32, "persona": 2000, "message": 12000} {
+					v := strings.TrimSpace(bodyString(b, key))
+					if v == "" || utf8.RuneCountInString(v) > maxLen {
+						server.WriteError(w, 400, "invalid_handoff_input")
+						return
+					}
+					handoff[key] = v
+				}
+				if err := d.queueHandoff(r.Context(), p, handoff); err != nil {
+					server.WriteError(w, 409, "handoff_not_available")
+					return
+				}
+				result["handoff"] = handoff
+			} else if !d.syncAgent(w, r, p, b, result) {
+				return
+			}
+			deliver := b["deliver"] == true
+			if deliver {
+				if err := d.DeliverProjectAgent(r.Context(), p.OwnerUID, p.WorkspaceSlug, p.ProjectSlug); err != nil {
+					server.WriteError(w, 502, "delivery_failed")
+					return
+				}
+			}
+			result["delivered"] = deliver
+			server.WriteJSON(w, 200, result)
+		})
+	}
+}
+
+func (d PlatformStateAPIDeps) syncAgent(w http.ResponseWriter, r *http.Request, p *platformstate.WorkspaceProject, b, result map[string]any) bool {
+	agent := agentObject(p.Agent)
+	identity := agentObject(agent["identity"])
+	updated := false
+	for key, maxLen := range map[string]int{"name": 80, "emoji": 32, "persona": 2000, "voice": 80} {
+		if raw, exists := b[key]; exists {
+			s, valid := raw.(string)
+			s = strings.TrimSpace(s)
+			if !valid || s == "" && key != "persona" || utf8.RuneCountInString(s) > maxLen {
+				server.WriteError(w, 400, "invalid_agent_sync_input")
+				return false
+			}
+			if key == "voice" {
+				agent[key] = s
+			} else {
+				identity[key] = s
+			}
+			updated = true
+		}
+	}
+	var avatar []byte
+	if b["avatarBase64"] != nil {
+		var err error
+		avatar, err = base64.StdEncoding.DecodeString(bodyString(b, "avatarBase64"))
+		if err != nil || len(avatar) == 0 || len(avatar) > 5<<20 {
+			server.WriteError(w, 400, "invalid_avatar")
+			return false
+		}
+		updated = true
+	}
+	ctx := r.Context()
+	if updated {
+		agent["identity"] = identity
+		if err := d.updateAgent(ctx, p, agent); err != nil {
+			server.WriteError(w, 409, "project_patch_conflict")
+			return false
+		}
+		secret, err := d.Store.GetUserSecret(ctx, p.OwnerUID, platformstate.ProjectAgentSecretPrefix+p.ProjectSlug)
+		if err != nil {
+			server.WriteError(w, 503, "store_unavailable")
+			return false
+		}
+		if secret != nil && secret.MattermostUserID != nil && secret.Kind == "project-agent-mattermost" {
+			if d.ChatHost == nil {
+				server.WriteError(w, 503, "mattermost_unavailable")
+				return false
+			}
+			if b["name"] != nil && chatFailed(w, d.ChatHost.RenameBot(ctx, *secret.MattermostUserID, bodyString(identity, "name"))) {
+				return false
+			}
+			if avatar != nil && chatFailed(w, d.ChatHost.UploadAvatar(ctx, *secret.MattermostUserID, avatar)) {
+				return false
+			}
+		}
+	}
+	provision := b["provision"] == true || (!updated && b["deliver"] != true)
+	if provision {
+		if err := d.ProvisionProjectAgent(ctx, p.OwnerUID, p.WorkspaceSlug, p.ProjectSlug); err != nil {
+			server.WriteError(w, 502, "project_agent_failed")
+			return false
+		}
+		result["provision"] = map[string]any{"success": true, "provisioned": true, "status": "provisioning"}
+	}
+	result["identityUpdated"], result["provisioned"] = updated, provision
+	return true
+}
+
+var errProjectAgent = errors.New("project agent not available")
+
+func (d PlatformStateAPIDeps) ProvisionProjectAgent(ctx context.Context, uid, slug, pid string) error {
+	p, err := d.Store.GetWorkspaceProject(ctx, slug, pid)
+	if err != nil || p == nil || p.OwnerUID != uid || p.CommercialLifecycleStatus != nil && *p.CommercialLifecycleStatus == "archived" {
+		return errProjectAgent
+	}
+	agent := agentObject(p.Agent)
+	agent["status"], agent["lastError"], agent["activationId"] = "provisioning", nil, nil
+	if err := d.updateAgent(ctx, p, agent); err != nil {
+		return err
+	}
+	p, err = d.Store.GetWorkspaceProject(ctx, slug, pid)
+	if err != nil || p == nil || p.OwnerUID != uid {
+		return errProjectAgent
+	}
+	agent = agentObject(p.Agent)
+	if err := d.prepareAgentChat(ctx, uid, slug, pid, agent); err != nil {
+		agent["status"], agent["lastError"] = "error", "project_agent_failed"
+		_ = d.updateAgent(ctx, p, agent)
+		return err
+	}
+	agent["activationId"] = randomPlatformID("activation-")
+	return d.updateAgent(ctx, p, agent)
+}
+
+func (d PlatformStateAPIDeps) prepareAgentChat(ctx context.Context, uid, slug, pid string, agent map[string]any) error {
+	name := projectAgentName(slug, pid)
+	if err := d.Store.AddAgents(ctx, uid, []string{"octogee-" + name}); err != nil {
+		return err
+	}
+	ws, err := d.Store.GetWorkspace(ctx, slug)
+	if err != nil || ws == nil || ws.MattermostTeamID == nil || ws.OwnerUID != uid || d.ChatHost == nil {
+		return errProjectAgent
+	}
+	channels, err := d.Store.ListWorkspaceChannels(ctx, platformstate.WorkspaceChannelScope{WorkspaceSlug: slug, ProjectSlug: &pid})
+	if err != nil || len(channels) == 0 {
+		return errProjectAgent
+	}
+	label := bodyString(agentObject(agent["identity"]), "name")
+	if label == "" {
+		label = pid
+	}
+	bot, err := d.ChatHost.EnsureBot(ctx, hosts.ChannelBotSpec{Username: name, DisplayName: label, Description: "Project agent"})
+	id := bodyString(bot, "id", "user_id")
+	if err != nil || !mmID.MatchString(id) {
+		return errProjectAgent
+	}
+	if _, _, err := d.ChatHost.Join(ctx, true, *ws.MattermostTeamID, id); err != nil {
+		return err
+	}
+	for _, channel := range channels {
+		if channel.MattermostChannelID != nil {
+			if _, _, err := d.ChatHost.Join(ctx, false, *channel.MattermostChannelID, id); err != nil {
+				return err
+			}
+		}
+	}
+	key := platformstate.ProjectAgentSecretPrefix + pid
+	existing, err := d.Store.GetUserSecret(ctx, uid, key)
+	if err != nil {
+		return err
+	}
+	if existing != nil && existing.MattermostUserID != nil && *existing.MattermostUserID == id && existing.PersonalToken != "" {
+		return nil
+	}
+	token, err := d.ChatHost.IssueToken(ctx, id, "Octogee project agent")
+	if err != nil || token == "" {
+		return errProjectAgent
+	}
+	now := d.millis()
+	return d.Store.PutUserSecret(ctx, uid, platformstate.UserSecret{SecretID: key, Kind: "project-agent-mattermost", ProjectID: &pid, MattermostUserID: &id, PersonalToken: token, CreatedAt: &now})
+}
+
+func (d PlatformStateAPIDeps) queueHandoff(ctx context.Context, p *platformstate.WorkspaceProject, input map[string]any) error {
+	if d.Intents == nil || p.Agent == nil || p.ProvisioningState == nil || *p.ProvisioningState != "active" {
+		return errProjectAgent
+	}
+	slug, pid := p.WorkspaceSlug, p.ProjectSlug
+	a := agentObject(p.Agent)
+	if agentNumber(a["deliveryLeaseUntil"]) > d.millis() {
+		return errProjectAgent
+	}
+	previous, err := d.Intents.ReadHandoff(ctx, slug, pid)
+	if err != nil {
+		return err
+	}
+	generation := int(agentNumber(agentObject(a["handoff"])["generation"]))
+	identity := map[string]any{"name": input["name"], "emoji": input["emoji"], "persona": input["persona"]}
+	if n := bodyString(a, "requestedName"); n != "" {
+		identity["name"] = n
+	}
+	msg := bodyString(input, "message")
+	if previous != nil && previous.Generation == generation && previous.Message == msg && reflect.DeepEqual(previous.Identity, identity) {
+		return nil
+	}
+	for _, kind := range []string{"kickoff", "handoff"} {
+		intent, err := d.Intents.ReadIntent(ctx, slug, pid, kind)
+		if err != nil || intent != nil && intent.PostAttempted || agentObject(a[kind])["status"] == "sent" {
+			return errProjectAgent
+		}
+	}
+	generation++
+	delete(a, "kickoff")
+	a["identity"] = identity
+	a["handoff"] = map[string]any{"status": "pending", "generation": generation}
+	if err := d.updateAgent(ctx, p, a); err != nil {
+		return err
+	}
+	return d.Intents.WriteHandoff(ctx, projects.ProjectHandoff{WorkspaceSlug: slug, ProjectSlug: pid, Generation: generation, Message: msg, Identity: identity})
+}

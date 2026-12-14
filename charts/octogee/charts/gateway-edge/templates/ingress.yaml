@@ -85,6 +85,15 @@ spec:
                 name: {{ $glm }}
                 port:
                   name: http
+          {{- range $path := list "/api/admin/fleet/state" "/api/admin/placement-automation" "/api/admin/placement-automation/owner" "/api/admin/shared-gateways/*" "/api/admin/shared-gateways" "/api/admin/gateway-releases/*" }}
+          - path: {{ ternary $path (trimSuffix "/*" $path) $gke }}
+            pathType: {{ ternary "ImplementationSpecific" (ternary "Prefix" "Exact" (hasSuffix "/*" $path)) $gke }}
+            backend:
+              service:
+                name: {{ $glm }}
+                port:
+                  name: http
+          {{- end }}
           - path: {{ ternary "/api/admin/operations/*" "/api/admin/operations" $gke }}
             pathType: {{ ternary "ImplementationSpecific" "Prefix" $gke }}
             backend:
