@@ -29,6 +29,7 @@ import {
   requireBoundHome,
   requireReturnedAgentStores,
   waitForMigration,
+  waitForResumedHome,
   waitForWorkspaceIdentities,
 } from "./kind-isolated-gateway.mjs";
 
@@ -165,11 +166,7 @@ export async function verify(deps, options) {
   });
 
   await step(deps, options, `parked isolated gateway ${gatewayId} resumes with its home and replies`, () => withDiagnostics(deps, gatewayId, async () => {
-    await waitForWorkspaceIdentities(deps, gatewayId, bootBeforePark);
-    await waitForUserMount(deps, isolated, gatewayId);
-    if (deps.readGatewayFile(gatewayId, HOME_MARKER) !== marker) {
-      throw new Error(`${gatewayId} lost its home: ${HOME_MARKER} no longer holds what was written before park`);
-    }
+    await waitForResumedHome(deps, isolated, gatewayId, bootBeforePark, marker);
     logGatewayBuild(deps, gatewayId);
     await coachRoundTrip(deps, isolated, gatewayLedger(gatewayId));
   }));

@@ -12,7 +12,7 @@ const options = {
   model: null, replyTimeoutMs: 300_000, previous: PREVIOUS, candidate: CANDIDATE,
 };
 
-function cluster(scenario: { homeLostOnResume?: boolean; staleReturn?: boolean } = {}) {
+function cluster(scenario: { homeLostOnResume?: boolean; staleReturn?: boolean; staleHeartbeat?: boolean } = {}) {
   let now = 1_000;
   let platform = PREVIOUS;
   let saved: unknown = null;
@@ -21,7 +21,7 @@ function cluster(scenario: { homeLostOnResume?: boolean; staleReturn?: boolean }
   const home = new Map<string, string>();
   const mounted: Record<string, string | null> = { lin: null, ada: null };
   const users: Array<{ id: string; name: string; assignedGatewayId: string | null }> = [];
-  const gateways: Array<{ gatewayId: string; status: string; imageTag: string }> = [];
+  const gateways: Array<{ gatewayId: string; status: string; desiredRelease: number; liveRelease: number; imageTag: string }> = [];
   const mutations: string[] = [];
   const replies: Record<string, number[]> = { lin: [], ada: [] };
   const boot = () => {
@@ -42,9 +42,12 @@ function cluster(scenario: { homeLostOnResume?: boolean; staleReturn?: boolean }
     fleet: (args: string[]) => {
       const [noun, verb, subject] = args;
       if (args.includes("--apply") && verb !== "issue-passwords") mutations.push(args.filter(arg => arg !== "--apply").join(" "));
-      if (noun === "gateway" && verb === "ls") return { gateways };
+      if (noun === "gateway" && verb === "ls") return { gateways: [...gateways, ...(pods ? [{
+        gatewayId: ISOLATED, status: "ready", desiredRelease: 1, liveRelease: 1, mountedUsers: ["ada"],
+        lastHeartbeatAt: new Date(scenario.staleHeartbeat ? 0 : now).toISOString(),
+      }] : [])] };
       if (noun === "gateway" && verb === "add") {
-        gateways.push({ gatewayId: "shared-a", status: "ready", imageTag: `${platform.slice(0, 7)}@sha256:1` });
+        gateways.push({ gatewayId: "shared-a", status: "ready", desiredRelease: 1, liveRelease: 1, imageTag: `${platform.slice(0, 7)}@sha256:1` });
         return {};
       }
       if (noun === "gateway" && verb === "park") { pods = 0; return {}; }
@@ -140,6 +143,14 @@ describe("the kind upgrade smoke", () => {
     expect(replies.ada).toHaveLength(3);
     expect(deps.gatewayPodCount()).toBe(0);
     expect(deps.homeClaimPhase()).toBe("Bound");
+  });
+
+  it("never posts to a resumed coach based on the previous heartbeat", async () => {
+    const { deps, roll, replies } = cluster({ staleHeartbeat: true });
+    await seed(deps, options);
+    roll();
+    await expect(verify(deps, { ...options, phase: "verify" })).rejects.toThrow("fresh serving heartbeat");
+    expect(replies.ada).toHaveLength(1);
   });
 
   it("fails the upgrade if the returned coach still references the prior Builder", async () => {
