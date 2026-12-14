@@ -1,7 +1,7 @@
 // Render the canonical project templates once, before packaging the Go API.
 // Values are substituted in one pass by Go when a project is provisioned.
-import { renderReadmeTemplate } from "../core/src/templates/project-readmes/index.ts";
-import { notesWelcomeSeed, projectPlaybookSeeds, projectRecipeStarterSeeds } from "../core/src/templates/project-seeds/index.ts";
+import { renderReadmeTemplate } from "@octogee/core/templates/project-readmes";
+import { notesWelcomeSeed, projectPlaybookSeeds, projectRecipeStarterSeeds } from "@octogee/core/templates/project-seeds";
 
 const types = ["default", "game", "trip", "social", "planner", "research", "event"];
 const recipes = ["static-site", "vite-static", "astro-static"];
