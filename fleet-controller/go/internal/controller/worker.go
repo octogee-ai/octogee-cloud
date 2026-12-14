@@ -225,6 +225,9 @@ func selectOperations(ops []platformstate.OperationRecord, now int64) []platform
 func opFence(op platformstate.OperationRecord) *platformstate.OperationFence {
 	return &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{op.Status}, HasStartedAt: true, StartedAt: op.StartedAt}
 }
+
+var errGatewayMutationBusy = errors.New("gateway convergence in progress")
+
 func (d *deploymentReconciler) operationTick(ctx context.Context) error {
 	d.operationsMu.Lock()
 	defer d.operationsMu.Unlock()
@@ -248,6 +251,10 @@ func (d *deploymentReconciler) operationTick(ctx context.Context) error {
 		}
 		started := d.now().UnixMilli()
 		if err := d.advanceOperation(ctx, op); err != nil {
+			if errors.Is(err, errGatewayMutationBusy) {
+				// Contention is neither progress nor a failed attempt.
+				continue
+			}
 			if op.Input["durableRebuild"] == true {
 				if op.Output["sharedRebuildVersion"] == "1" && op.Output["phase"] != "holding" && !errors.Is(err, errRebuildDrain) {
 					if rollbackErr := d.compensateAutomatic(ctx, op); rollbackErr != nil {
@@ -325,6 +332,17 @@ func (d *deploymentReconciler) advanceOperation(ctx context.Context, op platform
 	}
 	if op.GatewayID != nil && *op.GatewayID != id {
 		return errGatewayConflict
+	}
+	if op.Kind == "retire-gateway" {
+		// Leave the operation unclaimed while convergence is writing.
+		releaseMutation := d.tryGatewayMutation(id)
+		if releaseMutation == nil {
+			return errGatewayMutationBusy
+		}
+		defer releaseMutation()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 	if op.Status == "pending" {
 		now := d.now().UnixMilli()
