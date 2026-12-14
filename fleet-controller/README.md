@@ -26,14 +26,16 @@ It is not responsible for:
 
 ## Go rollout and Git key cleanup
 
-The Go controller releases gateway Git key holders during retirement. The
-TypeScript controller also sweeps stale Gitea deployment keys and abandoned
-holders periodically. The Go controller does not run that periodic sweep,
-even when the chart sets `GITEA_GATEWAY_KEY_GC_MODE=enforce`. A crashed or
-replaced pod can therefore leave a stale deployment key or a holder record.
-During TEST, compare the holder inventory with live pods and VM instance IDs
-before and after a replacement. Review residual entries and the cleanup
-policy before promotion to production.
+The leader checks the provisioning registry against live gateway pods and VM
+instance IDs every minute. Missing or incomplete observations stop cleanup.
+A holder must be absent on two complete checks at least ten minutes apart.
+The provisioning service retains any registrations newer than its snapshot.
+
+The Gitea pass checks managed gateway keys on workspace accounts. It protects
+keys still assigned to a holder, aliases of live keys and keys younger than
+ten minutes. The existing `GITEA_GATEWAY_KEY_GC_MODE` setting applies to both
+passes. In `dry-run` mode the controller reports eligible counts only.
+In TEST, compare those counts with gateway replacements before promotion.
 
 ## Compare gateway images
 

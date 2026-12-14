@@ -472,6 +472,10 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		placement := &adminapi.ServerDeps{ReleaseEnvironment: releaseEnv, TestHomeArchiveGrant: env["GATEWAY_TEST_HOME_ARCHIVE_GRANT"], Store: store, ReadSizingKey: readSizingKey, VerifyHome: deployments.verifyHome, Now: nowFn}
 		_ = runner.Register(loops.BackgroundLoopSpec{Name: "activation-placement", Interval: 5 * time.Second, Tick: placement.ReconcilePlacement})
 		if provisioning != nil {
+			if k8sClient != nil {
+				sweep := &gitHolderSweep{host: deployments.cleanupGit, service: provisioning, live: deployments.liveGitHolders, mode: env["GITEA_GATEWAY_KEY_GC_MODE"], now: nowFn, log: logFn}
+				_ = runner.Register(loops.BackgroundLoopSpec{Name: "git-key-holders", Interval: time.Minute, Tick: sweep.tick})
+			}
 			_ = runner.Register(loops.BackgroundLoopSpec{Name: "provisioning-sync", Interval: 5 * time.Second, Tick: func(ctx context.Context) error {
 				err := provisioning.Run(ctx)
 				if err != nil && ctx.Err() == nil {

@@ -237,3 +237,39 @@ func TestGatewayGitKeysReleaseRequiresZeroRemaining(t *testing.T) {
 		}
 	}
 }
+
+func TestAbsentHolderReleaseFencedToServiceClock(t *testing.T) {
+	const stamp = "2026-01-12T03:04:05.123Z"
+	token := t.TempDir() + "/token"
+	if err := os.WriteFile(token, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.EscapedPath() {
+		case "GET /v1/git-key-holders":
+			fmt.Fprint(w, `{"asOf":"`+stamp+`","holders":[{"holder":"gw/pod","gatewayId":"gw"}]}`)
+		case "DELETE /v1/git-key-holders/gw%2Fpod":
+			var body map[string]string
+			if json.NewDecoder(r.Body).Decode(&body) != nil || len(body) != 1 || body["putBefore"] != stamp {
+				t.Error("missing service timestamp", body)
+			}
+			w.WriteHeader(http.StatusAccepted)
+			fmt.Fprint(w, `{"remaining":1}`)
+		default:
+			t.Error("unexpected endpoint")
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+	s := Sync{client: srv.Client(), tokenPath: token, base: srv.URL}
+	rows, err := s.GitHolders(t.Context())
+	if err != nil || len(rows.Holders) != 1 {
+		t.Fatal(err)
+	}
+	if err := s.ReleaseAbsentHolder(t.Context(), rows.Holders[0].Holder, rows.AsOf); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReleaseAbsentHolder(t.Context(), "gw/pod", time.Time{}); err == nil {
+		t.Fatal("unfenced release")
+	}
+}
