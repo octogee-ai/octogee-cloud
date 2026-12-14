@@ -798,9 +798,10 @@ func RequestClientIP(r *http.Request) string {
 type actorContextKey struct{}
 
 type ActorInfo struct {
-	UID     string
-	Email   string
-	IsAdmin bool
+	verifiedBearer bool
+	UID            string
+	Email          string
+	IsAdmin        bool
 }
 
 func ActorFromRequest(r *http.Request) (ActorInfo, bool) {
@@ -899,7 +900,7 @@ func NewRequireAdminMiddleware(deps AuthMiddlewareDeps, preAuthLimiter, actorLim
 				return
 			}
 
-			actor := ActorInfo{UID: ident.OwnerID, Email: ident.Email, IsAdmin: ident.Operator}
+			actor := ActorInfo{UID: ident.OwnerID, Email: ident.Email, IsAdmin: ident.Operator, verifiedBearer: true}
 			if !ident.Operator {
 				if ident.OperatorOnly || lookup == nil {
 					writeJSON(w, http.StatusForbidden, map[string]any{"error": "Admin access required"})
