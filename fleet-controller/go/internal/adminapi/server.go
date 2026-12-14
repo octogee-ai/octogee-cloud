@@ -40,7 +40,7 @@ type ServerDeps struct {
 	GatewayServiceAccount          string
 	ControllerStartedAt            int64
 	PlatformArtifact               map[string]any
-	InstalledSharedRelease         func(context.Context, platformstate.GatewayRoot, platformstate.GatewayRelease) bool
+	InstalledSharedRelease         func(context.Context, platformstate.GatewayRoot, platformstate.GatewayRelease) SharedInstallationStatus
 	ReleaseAuthority               ReleaseAuthority
 	ListGatewayBuilds              func(ctx context.Context, service string, limit int) ([]GatewayBuildSummary, error)
 	ProvisionGatewayAuthSecret     func(ctx context.Context, gatewayID, gatewayServiceAccount string) error

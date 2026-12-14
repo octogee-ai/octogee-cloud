@@ -456,15 +456,3 @@ func (d *deploymentReconciler) recordPodPlacements(ctx context.Context, rt *plat
 	}
 	return nil
 }
-
-func (d *deploymentReconciler) installedSharedRelease(ctx context.Context, root platformstate.GatewayRoot, release platformstate.GatewayRelease) bool {
-	if d.runner == nil || root.GatewayClass != "shared" || root.LiveRelease == nil || *root.LiveRelease != release.Release {
-		return false
-	}
-	opts, _, err := d.releaseOptions(ctx, root, &release)
-	if err != nil {
-		return false
-	}
-	selection, matched, err := convergence.VerifySharedReleaseSelection(ctx, d.runner, d.namespace, root.GatewayID, opts, true)
-	return err == nil && matched && selection != nil && selection.Payload.ImageRepository == opts.ImageRepository && selection.Payload.ImageTag == opts.ImageTag
-}
