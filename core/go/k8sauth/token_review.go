@@ -320,6 +320,7 @@ func (r *KubernetesTokenReviewer) defaultTransport(ctx context.Context, req Toke
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+req.BearerToken)
 	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header["Idempotency-Key"] = nil
 
 	httpResp, err := client.Do(httpReq)
 	if err != nil {
@@ -365,7 +366,7 @@ func (r *KubernetesTokenReviewer) clientForCA(caPEM string) *http.Client {
 	}
 	r.clientCAPEM = caPEM
 	r.caClient = &http.Client{
-		Transport: &http.Transport{TLSClientConfig: tlsConfig},
+		Transport: &http.Transport{TLSClientConfig: tlsConfig, IdleConnTimeout: 90 * time.Second},
 		Timeout:   defaultReviewTimeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
