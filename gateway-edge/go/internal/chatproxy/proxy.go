@@ -996,6 +996,8 @@ func (e *BrokerError) Error() string {
 	return fmt.Sprintf("broker HTTP %d: %s", e.Status, e.Message)
 }
 
+const agentIdentityBrokerPath = "/internal/openclaw/activity/agent-identity"
+
 type HTTPRuntimeBroker struct {
 	baseURL   string
 	gatewayID string
@@ -1025,6 +1027,13 @@ func (b *HTTPRuntimeBroker) post(ctx context.Context, path string, body map[stri
 	}
 	raw, _ := json.Marshal(payloadMap)
 	hdr := make(http.Header)
+	if path == agentIdentityBrokerPath {
+		credential, err := auth.SidecarBrokerHeaders("", b.getenv)
+		if err != nil {
+			return 0, nil, err
+		}
+		hdr = credential
+	}
 	hdr.Set("Content-Type", "application/json")
 	resp, err := auth.InternalFetch(ctx, http.MethodPost, b.baseURL+path, hdr, raw, auth.InternalFetchOptions{
 		Client:    b.client,
@@ -1243,20 +1252,21 @@ func NewMattermostInteractionHandler(cfg InteractionProxyConfig) (http.HandlerFu
 }
 
 type ProxyConfig struct {
-	GatewayID            string
-	MMInternalURL        string
-	OpenClawGatewayURL   string
-	RuntimeBroker        RuntimeBroker
-	UpgradeGate          *rollroster.UpgradeGate
-	MMResolver           func(ctx context.Context, mmToken string) (string, error)
-	OpenMMUpstream       func(ctx context.Context, url string) (*ws.Conn, error)
-	OpenOCUpstream       func(ctx context.Context, gatewayID string) (*ws.Conn, bool, error)
-	MMRegistry           *MMWSRegistry
-	Metrics              *metrics.EdgeMetrics
-	Logger               *logging.Logger
-	InteractionHandler   http.HandlerFunc
-	GatewayWatchInterval time.Duration
-	Getenv               func(string) string
+	GatewayID               string
+	MMInternalURL           string
+	OpenClawGatewayURL      string
+	RuntimeBroker           RuntimeBroker
+	UpgradeGate             *rollroster.UpgradeGate
+	MMResolver              func(ctx context.Context, mmToken string) (string, error)
+	OpenMMUpstream          func(ctx context.Context, url string) (*ws.Conn, error)
+	OpenOCUpstream          func(ctx context.Context, gatewayID string) (*ws.Conn, bool, error)
+	MMRegistry              *MMWSRegistry
+	Metrics                 *metrics.EdgeMetrics
+	Logger                  *logging.Logger
+	InteractionHandler      http.HandlerFunc
+	GatewayWatchInterval    time.Duration
+	ActivityRecheckInterval time.Duration
+	Getenv                  func(string) string
 }
 
 type ChatProxy struct {
@@ -1281,6 +1291,9 @@ func NewChatProxy(cfg ProxyConfig) *ChatProxy {
 	}
 	if cfg.GatewayWatchInterval <= 0 {
 		cfg.GatewayWatchInterval = 30 * time.Second
+	}
+	if cfg.ActivityRecheckInterval <= 0 {
+		cfg.ActivityRecheckInterval = 30 * time.Second
 	}
 	if cfg.MMResolver == nil && cfg.MMInternalURL != "" {
 		cache := NewMMUserIDCache(cfg.MMInternalURL, nil)
@@ -1469,10 +1482,11 @@ func (p *ChatProxy) handleOpenClawWSUpgrade(w http.ResponseWriter, r *http.Reque
 			gwURL = "http://127.0.0.1:18789"
 		}
 		upstream, err = openclawrpc.OpenAuthenticatedUpstream(r.Context(), openclawrpc.AuthenticatedUpstreamOptions{
-			GatewayID: redeemed.GatewayID,
-			URL:       gwURL,
-			Identity:  id,
-			Getenv:    p.cfg.Getenv,
+			GatewayID:       redeemed.GatewayID,
+			URL:             gwURL,
+			Identity:        id,
+			ServiceClientIP: openclawrpc.PodClientAddress(),
+			Getenv:          p.cfg.Getenv,
 		})
 	}
 	if err != nil {
@@ -1547,6 +1561,12 @@ func (p *ChatProxy) bridgeOpenClawWS(
 		}
 	}()
 
+	var activity *activityRPC
+	if redeemed.ActivityConversation != nil {
+		activity = newActivityRPC(upstream)
+		go p.watchActivityConversation(ctx, cancel, browser, activity, redeemed.UID, *redeemed.ActivityConversation)
+	}
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
@@ -1589,6 +1609,9 @@ func (p *ChatProxy) bridgeOpenClawWS(
 				if err := browser.WriteBinary(data); err != nil {
 					return
 				}
+				continue
+			}
+			if activity != nil && activity.deliver(data) {
 				continue
 			}
 			text := string(data)

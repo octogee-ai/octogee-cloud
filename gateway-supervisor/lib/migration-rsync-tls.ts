@@ -11,6 +11,7 @@ const CERTIFICATE_PEM_MAX_LENGTH = 8_192;
 const OPENSSL_TIMEOUT_MS = 30_000;
 
 export interface MigrationTlsEndpoint {
+  publicPort?: number;
   certificatePem: string;
   close: () => Promise<void>;
 }
@@ -64,7 +65,7 @@ export function startMigrationTlsTerminator(input: {
   upstreamPort: number;
   sourceIp?: string;
   log?: (message: string) => void;
-}): Promise<{ close: () => Promise<void> }> {
+}): Promise<{ publicPort: number; close: () => Promise<void> }> {
   const sockets = new Set<net.Socket>();
   const server = tls.createServer(
     { key: input.key, cert: input.cert, minVersion: "TLSv1.3" },
@@ -100,9 +101,18 @@ export function startMigrationTlsTerminator(input: {
   };
   return new Promise((resolve, reject) => {
     server.once("error", reject);
-    server.listen(input.publicPort, () => {
+    // Test peers request an ephemeral loopback listener. Bind once and
+    // advertise that same socket instead of probing and releasing a port.
+    const host = input.publicPort === 0 ? "127.0.0.1" : undefined;
+    server.listen({ port: input.publicPort, host }, () => {
       server.off("error", reject);
-      resolve({ close });
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        server.close();
+        reject(new Error("expected a TCP listener for migration TLS"));
+        return;
+      }
+      resolve({ publicPort: address.port, close });
     });
   });
 }
@@ -121,7 +131,7 @@ export const openMigrationTlsEndpoint: OpenMigrationTlsEndpoint = async (input) 
     sourceIp: input.sourceIp,
     log: input.log,
   });
-  return { certificatePem, close: terminator.close };
+  return { certificatePem, publicPort: terminator.publicPort, close: terminator.close };
 };
 
 export function rsyncTlsConnectProgram(input: { certificatePath: string; host: string; port: number }): string {

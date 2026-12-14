@@ -34,6 +34,7 @@ import {
   PROJECT_AGENT_DENIED_TOOLS,
   platformInvariantViolations,
   reconcilePlatformInvariants,
+  reconcileSharedGatewayAgentEntry,
 } from "./system-config-invariants.js";
 
 const tmpDirs: string[] = [];
@@ -49,6 +50,22 @@ afterEach(async () => {
   await Promise.all(tmpDirs.splice(0).map((dir) => fs.rm(dir, { recursive: true, force: true })));
 });
 
+const OWNER_MM_USER_ID = "abcdefghijklmnopqrstuvwxyz";
+const OWNER_ALLOWLIST = { allowFrom: [OWNER_MM_USER_ID], groupAllowFrom: [OWNER_MM_USER_ID] };
+
+function sharedAccount(botToken: unknown): Record<string, unknown> {
+  return {
+    botToken,
+    baseUrl: "${MM_URL}",
+    dmPolicy: "disabled",
+    allowFrom: [OWNER_MM_USER_ID],
+    groupAllowFrom: [OWNER_MM_USER_ID],
+    groupPolicy: "open",
+    threadSessionScope: "channel",
+    commands: { native: false },
+  };
+}
+
 function manifest(): MigrationActivationManifest {
   return {
     version: 2,
@@ -57,7 +74,7 @@ function manifest(): MigrationActivationManifest {
     agentId: "octogee-alice-coach",
     accountId: "alice-coach",
     agent: { id: "octogee-alice-coach", model: "custom-model" },
-    mattermostAccount: { botToken: "default-agent-pat", groupAllowFrom: ["mm-user"] },
+    mattermostAccount: { ...OWNER_ALLOWLIST, botToken: "default-agent-pat" },
     bindings: [{ agentId: "octogee-alice-coach", match: { channel: "mattermost", accountId: "alice-coach" } }],
     projectAgents: [],
   };
@@ -283,7 +300,7 @@ describe("migration activation manifest", () => {
     });
     await expect(readActivationManifest(dir, "alice")).resolves.toMatchObject({
       slug: "alice",
-      mattermostAccount: { botToken: "default-agent-pat" },
+      mattermostAccount: { ...OWNER_ALLOWLIST, botToken: "default-agent-pat" },
     });
   });
 
@@ -316,7 +333,7 @@ describe("migration activation manifest", () => {
     source.projectAgents = ["orbit", "scout"].map((projectId) => ({
       agentId: `octogee-alice-proj-${projectId}-coach`, accountId: `alice-proj-${projectId}`,
       agent: { id: `octogee-alice-proj-${projectId}-coach` },
-      mattermostAccount: { botToken: `${projectId}-pat`, ...(projectId === "orbit" ? { baseUrl: "${MM_URL}" } : {}) },
+      mattermostAccount: { ...OWNER_ALLOWLIST, botToken: `${projectId}-pat`, ...(projectId === "orbit" ? { baseUrl: "${MM_URL}" } : {}) },
       bindings: [{ agentId: `octogee-alice-proj-${projectId}-coach`, match: { channel: "mattermost", accountId: `alice-proj-${projectId}` } }],
     }));
     const configPatch = vi.fn(async (patch: unknown) => ({ hash: "h2", config: patch }));
@@ -1064,14 +1081,14 @@ describe("migration activation manifest", () => {
           agentId: "octogee-alice-proj-orbit-coach",
           accountId: "alice-proj-orbit",
           agent: { id: "octogee-alice-proj-orbit-coach", model: "orbit-source" },
-          mattermostAccount: { botToken: "orbit-pat" },
+          mattermostAccount: { ...OWNER_ALLOWLIST, botToken: "orbit-pat" },
           bindings: [{ agentId: "octogee-alice-proj-orbit-coach", match: { peer: "orbit" } }],
         },
         {
           agentId: "octogee-alice-proj-scout-coach",
           accountId: "alice-proj-scout",
           agent: { id: "octogee-alice-proj-scout-coach", model: "scout-source" },
-          mattermostAccount: { botToken: "scout-pat" },
+          mattermostAccount: { ...OWNER_ALLOWLIST, botToken: "scout-pat" },
           bindings: [{ agentId: "octogee-alice-proj-scout-coach", match: { peer: "scout" } }],
         },
       ],
@@ -1097,10 +1114,92 @@ describe("migration activation manifest", () => {
     ]);
     expect(patch.channels.mattermost.accounts).toEqual({
       "alice-proj-old": null,
-      "alice-coach": { ...projectManifest.mattermostAccount, baseUrl: "${MM_URL}" },
-      "alice-proj-orbit": { ...projectManifest.projectAgents[0]!.mattermostAccount, baseUrl: "${MM_URL}" },
-      "alice-proj-scout": { ...projectManifest.projectAgents[1]!.mattermostAccount, baseUrl: "${MM_URL}" },
+      "alice-coach": sharedAccount(projectManifest.mattermostAccount.botToken),
+      "alice-proj-orbit": sharedAccount(projectManifest.projectAgents[0]!.mattermostAccount.botToken),
+      "alice-proj-scout": sharedAccount(projectManifest.projectAgents[1]!.mattermostAccount.botToken),
     });
+  });
+
+  it("activates only platform-managed agent and account fields on a shared gateway", async () => {
+    const configPatch = vi.fn(async (patch: unknown) => ({ hash: "h2", config: patch }));
+    const rpc = {
+      configGet: vi.fn(async () => ({ hash: "h1", config: { agents: { entries: {} }, channels: { mattermost: { accounts: {} } }, bindings: [] } })),
+      configPatch,
+      close: vi.fn(async () => undefined),
+    };
+    const source = manifest();
+    await applyOpenClawActivationManifest({
+      ...source,
+      agent: {
+        id: "octogee-alice-coach",
+        workspace: "/customers/alice",
+        model: "platform-openai/gpt-6.1-terra",
+        identity: { name: "Ada", emoji: "🦉", avatar: "/elsewhere/avatar.png" },
+        thinkingDefault: "high",
+        bootstrapMaxChars: 4000,
+        sharedUserDir: "/elsewhere",
+        cwd: "/elsewhere",
+        newSessionPermissionMode: "full",
+        runtime: { type: "acp", acp: { cwd: "/" } },
+        subagents: { allowAgents: ["*"] },
+        memory: { search: { extraPaths: ["/elsewhere"] } },
+        tools: { allow: ["exec"], deny: ["web_fetch"], elevated: { enabled: true }, fs: { workspaceOnly: false, extra: true } },
+      },
+      mattermostAccount: {
+        ...source.mattermostAccount,
+        enabled: true,
+        dmPolicy: "open",
+        allowFrom: [OWNER_MM_USER_ID, "*", OWNER_MM_USER_ID],
+        groupAllowFrom: ["not-a-user-id", OWNER_MM_USER_ID],
+        groupPolicy: "allowlist",
+        chatmode: "onmessage",
+        requireMention: true,
+        groups: {
+          "*": { allowBots: true },
+          "not-a-channel": { requireMention: false },
+          zyxwvutsrqponmlkjihgfedcba: { requireMention: false, requireMentionInBotThreads: true, allowBots: true },
+        },
+        network: { dangerouslyAllowPrivateNetwork: true },
+      },
+    }, { rpc: rpc as never, log: vi.fn() });
+
+    const patch = configPatch.mock.calls[0]![0] as {
+      agents: { entries: Record<string, Record<string, unknown>> };
+      channels: { mattermost: { accounts: Record<string, unknown> } };
+    };
+    expect(patch.agents.entries["octogee-alice-coach"]).toEqual({
+      workspace: "/customers/alice",
+      model: "platform-openai/gpt-6.1-terra",
+      identity: { name: "Ada", emoji: "🦉" },
+      thinkingDefault: "high",
+      bootstrapMaxChars: 4000,
+      tools: reconcileSharedGatewayAgentEntry("octogee-alice-coach", { tools: { deny: ["web_fetch"] } }).tools,
+    });
+    expect(patch.channels.mattermost.accounts["alice-coach"]).toEqual({
+      ...sharedAccount(source.mattermostAccount.botToken),
+      enabled: true,
+      chatmode: "onmessage",
+      requireMention: true,
+      groups: { "*": {}, zyxwvutsrqponmlkjihgfedcba: { requireMention: false, requireMentionInBotThreads: true } },
+    });
+  });
+
+  it.each(["allowFrom", "groupAllowFrom"].flatMap(key =>
+    [undefined, [], ["*"], ["not-a-user-id"], OWNER_MM_USER_ID].map(ids => [key, ids] as const),
+  ))("refuses a shared activation whose account %s has no valid Mattermost user id: %j", async (key, ids) => {
+    const configPatch = vi.fn();
+    const rpc = {
+      configGet: vi.fn(async () => ({ hash: "h1", config: { agents: { entries: {} }, channels: { mattermost: { accounts: {} } }, bindings: [] } })),
+      configPatch,
+      close: vi.fn(async () => undefined),
+    };
+    const source = manifest();
+    const { [key]: _valid, ...account } = source.mattermostAccount;
+    await expect(applyOpenClawActivationManifest({
+      ...source,
+      mattermostAccount: ids === undefined ? account : { ...account, [key]: ids },
+    }, { rpc: rpc as never, log: vi.fn() })).rejects.toThrow(/has no valid Mattermost user allowlist/);
+    expect(configPatch).not.toHaveBeenCalled();
   });
 
   it("replays the finish-rsync activation manifest into beta keyed entries without sending agents.list", async () => {
@@ -1131,9 +1230,13 @@ describe("migration activation manifest", () => {
       agent: {
         id: "octogee-alice-coach",
         model: "custom-model",
-        memorySearch: { provider: "openai-compatible" },
+        memorySearch: { provider: "source-provider", extraPaths: ["/elsewhere"] },
       },
-    }, { rpc: rpc as never, log: vi.fn() });
+    }, {
+      rpc: rpc as never,
+      log: vi.fn(),
+      platformMemorySearch: () => ({ provider: "openai-compatible" }),
+    });
 
     const patch = configPatch.mock.calls[0][0] as {
       agents: { entries: Record<string, Record<string, unknown>> };
@@ -1172,7 +1275,7 @@ describe("migration activation manifest", () => {
           memory: { search: { provider: "openai-compatible", model: "text-embedding-3-small" } },
         }],
       },
-      channels: { mattermost: { accounts: { "alice-coach": { botToken: "default-agent-pat" } } } },
+      channels: { mattermost: { accounts: { "alice-coach": { ...OWNER_ALLOWLIST, botToken: "default-agent-pat" } } } },
       bindings: [{ agentId: "octogee-alice-coach", match: { channel: "mattermost", accountId: "alice-coach" } }],
     }));
     const configPatch = vi.fn(async (patch: unknown, _hash: string, _options?: { replacePaths?: readonly string[] }) => ({
@@ -1195,7 +1298,11 @@ describe("migration activation manifest", () => {
     const betaManifest = await extractOpenClawActivationManifest(sourceConfigPath, "alice", {
       appliedFingerprint: APPLIED_FINGERPRINT,
     });
-    await applyOpenClawActivationManifest(betaManifest, { rpc: rpc as never, log: vi.fn() });
+    await applyOpenClawActivationManifest(betaManifest, {
+      rpc: rpc as never,
+      log: vi.fn(),
+      platformMemorySearch: () => ({ provider: "openai-compatible", model: "text-embedding-3-small" }),
+    });
 
     const patch = configPatch.mock.calls[0][0] as {
       agents: { list: Array<Record<string, unknown>> };
@@ -1241,7 +1348,7 @@ describe("migration activation manifest", () => {
           consolidation: { enabled: true },
         },
       },
-    }, { rpc: rpc as never, log: vi.fn() })).rejects.toThrow(
+    }, { rpc: rpc as never, log: vi.fn(), gatewayClass: "isolated" })).rejects.toThrow(
       /stable target cannot represent beta agent memory fields: consolidation/,
     );
     expect(configPatch).not.toHaveBeenCalled();
@@ -1405,7 +1512,7 @@ describe.skipIf(process.platform !== "linux")("source rollback workspace identit
     value.agent.workspace = workspace;
     const projectId = "octogee-alice-proj-orbit-coach";
     value.projectAgents = [{ agentId: projectId, accountId: "alice-proj-orbit", agent: { id: projectId, workspace: project },
-      mattermostAccount: { botToken: "project-pat" }, bindings: [{ agentId: projectId, match: { channel: "mattermost", accountId: "alice-proj-orbit" } }] }];
+      mattermostAccount: { ...OWNER_ALLOWLIST, botToken: "project-pat" }, bindings: [{ agentId: projectId, match: { channel: "mattermost", accountId: "alice-proj-orbit" } }] }];
     return { root, workspace, project, value };
   }
 

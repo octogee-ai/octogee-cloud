@@ -3,7 +3,7 @@ import { relative, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 
 const platformRoot = resolve(import.meta.dirname, "../..");
-const EXPORTING_PACKAGES = ["gateway-edge", "llm-broker", "platform-api"];
+const EXPORTING_PACKAGES = ["gateway-edge", "platform-api"];
 
 interface ExportTarget {
   types?: string;
@@ -51,5 +51,29 @@ describe.each(EXPORTING_PACKAGES)("%s package interface", (name) => {
 
   it("packs the built output", () => {
     expect(files).toContain("dist");
+  });
+});
+
+describe("llm-broker command interface", () => {
+  const broker = manifest("llm-broker");
+
+  it("keeps the pnpm adapter private and free of JavaScript exports", () => {
+    expect(broker).toMatchObject({ private: true, files: ["dist"] });
+    expect(broker.exports).toBeUndefined();
+    expect(broker).not.toHaveProperty("main");
+    expect(broker).not.toHaveProperty("types");
+  });
+
+  it("builds and starts the Go executable", () => {
+    expect(existsSync(resolve(platformRoot, "llm-broker/go/main.go"))).toBe(true);
+    expect(broker).toMatchObject({
+      scripts: { build: expect.stringMatching(/go build .* -o \.\.\/dist\/llm-broker \.$/), start: "./dist/llm-broker" },
+    });
+  });
+
+  it("keeps the pinned product check commands backed by Go", () => {
+    expect(broker).toMatchObject({
+      scripts: { test: expect.stringContaining("go test -race"), typecheck: expect.stringContaining("go vet ./...") },
+    });
   });
 });

@@ -241,3 +241,19 @@ func TestNativeRsyncList(t *testing.T) {
 		}
 	}
 }
+
+func TestActivationExportRefusesUnconvergedAppliedFingerprints(t *testing.T) {
+	for _, fp := range []string{"", "!import-reconcile-pending", "0123456789abcdef!accounts-verify-pending"} {
+		root := t.TempDir()
+		if fp != "" {
+			raw, _ := json.Marshal(map[string]string{"alice": fp})
+			if err := os.WriteFile(filepath.Join(root, "applied-fingerprints.json"), raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, err := exportActivationManifestWithSecret(filepath.Join(root, "openclaw.json"), root, "alice")
+		if err == nil || !strings.Contains(err.Error(), "converge it before migration") {
+			t.Fatalf("%q: %v", fp, err)
+		}
+	}
+}

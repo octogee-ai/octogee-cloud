@@ -109,6 +109,18 @@ type cachedReviewEntry struct {
 	atMs   int64
 }
 
+func newTokenReviewClient(caPEM string) *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
+	if caPEM != "" {
+		pool := x509.NewCertPool()
+		if pool.AppendCertsFromPEM([]byte(caPEM)) {
+			tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+		}
+	}
+	return &http.Client{Transport: tr, Timeout: 10 * time.Second}
+}
+
 func NewInClusterServiceAccountReviewer(
 	getenv func(string) string,
 	audience string,
@@ -118,6 +130,23 @@ func NewInClusterServiceAccountReviewer(
 	var mu sync.Mutex
 	cache := make(map[string]cachedReviewEntry)
 	order := make([]string, 0)
+	var inClusterClient *http.Client
+	var inClusterClientCAPEM string
+	reviewClient := func(caPEM string) *http.Client {
+		if httpClient != nil {
+			return httpClient
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if inClusterClient == nil || caPEM != inClusterClientCAPEM {
+			if inClusterClient != nil {
+				inClusterClient.CloseIdleConnections()
+			}
+			inClusterClient = newTokenReviewClient(caPEM)
+			inClusterClientCAPEM = caPEM
+		}
+		return inClusterClient
+	}
 
 	return func(ctx context.Context, token string) (ServiceAccountReview, error) {
 		sum := sha256.Sum256([]byte(token))
@@ -150,17 +179,7 @@ func NewInClusterServiceAccountReviewer(
 		}
 		caPEM := readFirstAvailableFile([]string{caPath, fallbackSACAPath})
 
-		cli := httpClient
-		if cli == nil {
-			tr := &http.Transport{}
-			if caPEM != "" {
-				pool := x509.NewCertPool()
-				if pool.AppendCertsFromPEM([]byte(caPEM)) {
-					tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
-				}
-			}
-			cli = &http.Client{Transport: tr, Timeout: 10 * time.Second}
-		}
+		cli := reviewClient(caPEM)
 
 		reqPayload := map[string]any{
 			"apiVersion": "authentication.k8s.io/v1",
@@ -178,6 +197,7 @@ func NewInClusterServiceAccountReviewer(
 		}
 		req.Header.Set("Authorization", "Bearer "+reviewerToken)
 		req.Header.Set("Content-Type", "application/json")
+		req.Header["Idempotency-Key"] = nil
 		resp, err := cli.Do(req)
 		if err != nil {
 			return ServiceAccountReview{}, err

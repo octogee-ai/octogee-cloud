@@ -300,6 +300,82 @@ func TestInClusterServiceAccountReviewerOverPipeAndCache(t *testing.T) {
 	}
 }
 
+func TestInClusterServiceAccountReviewerReusesConnectionsUntilTheCAChanges(t *testing.T) {
+	var newConns atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": map[string]any{
+				"authenticated": true,
+				"user":          map[string]any{"username": "system:serviceaccount:octogee:octogee-api"},
+			},
+		})
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	tmpDir := t.TempDir()
+	tokPath := filepath.Join(tmpDir, "token")
+	caPath := filepath.Join(tmpDir, "ca.crt")
+	if err := os.WriteFile(tokPath, []byte("reviewer-sa-jwt"), 0o600); err != nil {
+		t.Fatalf("write token file: %v", err)
+	}
+	serverCA := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	if err := os.WriteFile(caPath, serverCA, 0o600); err != nil {
+		t.Fatalf("write CA file: %v", err)
+	}
+	host, port, _ := net.SplitHostPort(srv.Listener.Addr().String())
+	env := map[string]string{
+		"KUBERNETES_SERVICE_HOST": host,
+		"KUBERNETES_SERVICE_PORT": port,
+		"K8S_REVIEWER_TOKEN_PATH": tokPath,
+		"K8S_REVIEWER_CA_PATH":    caPath,
+	}
+	reviewer := NewInClusterServiceAccountReviewer(func(k string) string { return env[k] }, "octogee-api", func() int64 { return 1000 }, nil)
+
+	for _, token := range []string{"a.b.c", "d.e.f", "g.h.i"} {
+		if res, err := reviewer(context.Background(), token); err != nil || !res.Authenticated {
+			t.Fatalf("review %s: %+v, err=%v", token, res, err)
+		}
+	}
+	if got := newConns.Load(); got != 1 {
+		t.Fatalf("expected one connection across reviews, got %d", got)
+	}
+
+	if err := os.WriteFile(caPath, append(append([]byte{}, serverCA...), serverCA...), 0o600); err != nil {
+		t.Fatalf("rewrite CA file: %v", err)
+	}
+	if res, err := reviewer(context.Background(), "j.k.l"); err != nil || !res.Authenticated {
+		t.Fatalf("review after CA change: %+v, err=%v", res, err)
+	}
+	if got := newConns.Load(); got != 2 {
+		t.Fatalf("expected a new connection after the CA changed, got %d", got)
+	}
+
+	srv.CloseClientConnections()
+	if res, err := reviewer(context.Background(), "m.n.o"); err != nil || !res.Authenticated {
+		t.Fatalf("review after the server closed the idle connection: %+v, err=%v", res, err)
+	}
+	if got := newConns.Load(); got != 3 {
+		t.Fatalf("expected a new connection after the server closed the idle one, got %d", got)
+	}
+}
+
+func TestTokenReviewClientExpiresIdleConnectionsAndBypassesProxies(t *testing.T) {
+	tr, ok := newTokenReviewClient("").Transport.(*http.Transport)
+	if !ok || tr.IdleConnTimeout <= 0 || tr.IdleConnTimeout > 90*time.Second {
+		t.Fatalf("expected a bounded idle connection timeout, got %+v", tr)
+	}
+	if tr.Proxy != nil {
+		t.Fatal("expected TokenReview requests to bypass environment proxies")
+	}
+}
+
 func TestControlRoutesGrantsBudgetsBalanceAndUsage(t *testing.T) {
 	ledger := pgstore.NewInMemoryUsageLedger()
 	nowMs := int64(1700000000000)

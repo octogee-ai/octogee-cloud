@@ -28,19 +28,13 @@ func (d *deploymentReconciler) readErasureCustody(ctx context.Context, op platfo
 		return custody, invalid
 	}
 	err := d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "controller.retired-vm-erasure", ReadOnly: true}, func(tx *platformstate.Store) error {
-		current, err := tx.Journal.GetOperation(ctx, op.ID)
-		if err != nil {
-			return err
-		}
-		if current == nil || current.Revision != op.Revision || current.Kind != op.Kind || current.Input["deletionId"] != deletionID || current.Input["uid"] != uid || current.Status != "running" || current.CancellationRequestedAt != nil {
-			return invalid
-		}
-		job, err := tx.Jobs.GetDeletion(ctx, deletionID)
-		if err != nil {
-			return err
-		}
 		now := d.now().UnixMilli()
-		if job == nil || job.Version != 1 || job.Status != "hibernating" || job.EraseAfter <= 0 || job.EraseAfter > now || value(job.UID) != uid || value(job.ErasureOperationID) != op.ID {
+		claim, err := readDeletionClaim(ctx, tx, op, now)
+		if err != nil {
+			return err
+		}
+		job, owner := claim.job, claim.owner
+		if job.EraseAfter <= 0 || unsafeErasureMigration(owner.Home.HomeMigration) || len(owner.Home.HomeErasure) > 0 {
 			return invalid
 		}
 		proof := job.RetiredGatewayProofs[id]
@@ -66,24 +60,6 @@ func (d *deploymentReconciler) readErasureCustody(ctx context.Context, op platfo
 			return err
 		}
 		if rt != nil {
-			return invalid
-		}
-		owner, err := tx.Users.Get(ctx, uid)
-		if err != nil {
-			return err
-		}
-		if owner == nil || owner.Gateway != nil || owner.AccountLifecycle == nil || owner.AccountLifecycle.DeletionID != deletionID || owner.AccountLifecycle.Status != "erasing" && owner.AccountLifecycle.Status != "deletion_scheduled" {
-			return invalid
-		}
-		f := owner.Fences
-		if f.ComputerRecovery != nil || f.RestoreFence != nil || f.RuntimeReset != nil || f.SourceTransferFence != nil || f.PendingNativeSchedulerRetirement != nil || f.Migration != nil || unsafeErasureMigration(owner.Home.HomeMigration) || len(owner.Home.HomeErasure) > 0 {
-			return invalid
-		}
-		assignments, err := tx.Gateways.ListAssignmentsForUID(ctx, uid)
-		if err != nil {
-			return err
-		}
-		if len(assignments) != 0 {
 			return invalid
 		}
 		if err := adminapi.RetirementUnoccupied(ctx, tx, id, op.ID); err != nil {

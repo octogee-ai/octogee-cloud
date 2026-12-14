@@ -278,6 +278,23 @@ function brokerProjectAgents(
   return agents.filter((p) => !excluded.has(p.projectId));
 }
 
+async function mattermostAccountsAllowOnlyOwner(ctx: BrokerCtx, uid: string, slug: string): Promise<boolean> {
+  const snapshot = await snapshotForUid(ctx, uid);
+  if (!snapshot || snapshot.uid !== uid || snapshot.slug !== slug) throw new Error(`User snapshot unavailable for ${slug}`);
+  const owner = snapshot.customerMmUserId;
+  if (typeof owner !== "string" || !/^[a-z0-9]{26}$/u.test(owner)) return false;
+  const accountIds = [`${slug}-coach`, ...Object.keys(buildProjectAgentAccounts(slug, brokerProjectAgents(snapshot), owner))];
+  const config = (await ctx.rpc.configGet()).config as { channels?: { mattermost?: { accounts?: Record<string, unknown> } } };
+  const accounts = config.channels?.mattermost?.accounts ?? {};
+  return accountIds.every((accountId) => {
+    const account = accounts[accountId] as Record<string, unknown> | undefined;
+    return ["allowFrom", "groupAllowFrom"].every((key) => {
+      const ids = account?.[key];
+      return Array.isArray(ids) && ids.length === 1 && ids[0] === owner;
+    });
+  });
+}
+
 function brokerUserMattermostUserId(
   brokerSnapshot: FleetBrokerUserSnapshot | null,
   snapshot: UserSnapshot,
@@ -2814,6 +2831,7 @@ async function activateImportedUser(
     signal: opts.signal,
     log: ctx.log,
     gatewayClass: ctx.isIsolatedGateway() ? "isolated" : "shared",
+    platformMemorySearch: (agentId) => platformOpenAiEmbeddingsEnabled() ? platformOpenAiEmbeddingMemorySearch(agentId) : undefined,
     ...isolatedActivationPatchOptions({ configuredBuilder, slug, ownerMmUserId, projectSnapshot }),
     onRoutingActivationRequired: (accountIds) => {
       markMattermostRoutingActivationPending(
@@ -3400,6 +3418,7 @@ export function buildBrokeredLifecycleAdapter(
     clearUserMigratingIn: (slug) => clearMigratingInPin(CUSTOMERS_DIR, slug),
     listMigratingInSlugs: () => listMigratingInSlugs(CUSTOMERS_DIR, MIGRATING_IN_PIN_TTL_MS),
 
+    mattermostAccountsAllowOnlyOwner: (uid, slug) => mattermostAccountsAllowOnlyOwner(ctx, uid, slug),
     loadUserSnapshot: async (uid, options) => {
       if (options?.refresh) invalidateSnapshot(ctx, uid);
       const snapshot = await snapshotForUid(ctx, uid);

@@ -88,7 +88,7 @@ func (a *FullPlatformStateAdapter) ScheduleDeletion(ctx context.Context, uid str
 			return err
 		}
 		for _, op := range ops {
-			if op.MigrationCancellationDeferred() {
+			if op.MigrationBlocksDeletion() {
 				out = deletionResult{code: 409, reason: "workspace_busy"}
 				return nil
 			}
@@ -96,6 +96,9 @@ func (a *FullPlatformStateAdapter) ScheduleDeletion(ctx context.Context, uid str
 				out = deletionResult{code: 409, reason: "conflict"}
 				return nil
 			}
+		}
+		if err := tx.CancelQueuedMigrations(ctx, uid, id, now); err != nil {
+			return err
 		}
 		var gateway, slug any
 		if u.Slug != nil {

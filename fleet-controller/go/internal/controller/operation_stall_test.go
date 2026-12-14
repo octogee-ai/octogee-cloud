@@ -102,6 +102,66 @@ func testStallObserver(t *testing.T, db *platformstate.Store) {
 		t.Fatal("stale attempt overwrote a resumed claim")
 	}
 
+	t.Run("readiness", func(t *testing.T) {
+		const id = "waiting-roster"
+		check(db.Journal.CreateOperation(ctx, rec{"id": id, "kind": "migrate-user", "status": "pending", "createdAt": now, "createdBy": "fixture", "steps": []any{}, "input": rec{"source": "operator-isolated-gateway", "fromGatewayId": "shared-a", "toGatewayId": "gw-iso"}}))
+		defer func() { check(db.Journal.DeleteOperation(ctx, id)) }()
+		read := func() platformstate.OperationRecord {
+			o, e := db.Journal.GetOperation(ctx, id)
+			check(e)
+			return *o
+		}
+		// Reproduce an older controller: the same error text without
+		// typed readiness sentinels received the regular failure schedule.
+		for i, cause := range []error{errMovePodNotReady, errMovePodNotReady, errMoveRosterMounting, errMoveRosterMounting, errMoveRosterMounting} {
+			check(d.recordFailure(ctx, read(), now, errors.New(cause.Error())))
+			o := read()
+			wait := []int64{30000, 120000, 30000, 120000, 480000}[i]
+			if *o.NextAttemptAt-now != wait {
+				t.Fatal("unexpected automatic delay", i)
+			}
+			if i < 4 {
+				now += wait
+			}
+		}
+		o := read()
+		if !legacyReadinessDue(o, now+30000) || legacyReadinessDue(o, now+29999) {
+			t.Fatal("legacy deadline")
+		}
+		due := selectOperations([]platformstate.OperationRecord{o}, now+30000)
+		if len(due) != 1 || *due[0].NextAttemptAt != now+30000 || *read().NextAttemptAt != now+480000 {
+			t.Fatal("did not select a copy")
+		}
+		manual := now + 480001
+		for _, change := range []func(*platformstate.OperationRecord){
+			func(op *platformstate.OperationRecord) { op.NextAttemptAt = &manual },
+			func(op *platformstate.OperationRecord) { op.RetryRequestedAt = &now },
+			func(op *platformstate.OperationRecord) { op.Steps = []any{rec{}} },
+			func(op *platformstate.OperationRecord) { op.Status = "running" },
+			func(op *platformstate.OperationRecord) { op.WaitingOn = &op.ID },
+			func(op *platformstate.OperationRecord) { op.SchedulerHandoff = rec{} },
+			func(op *platformstate.OperationRecord) { op.AttemptHistory[4].(rec)["error"] = "unknown" },
+		} {
+			v := read()
+			change(&v)
+			if legacyReadinessDue(v, now+30000) {
+				t.Fatal("changed wait admitted")
+			}
+		}
+		onset := now
+		for i := 0; i < 60; i++ {
+			now += 30000
+			check(d.recordFailure(ctx, read(), now, errMoveRosterMounting))
+			op := read()
+			if *op.NextAttemptAt != now+30000 || repeatedFailures(op).stalled != onset || len(op.AttemptHistory) > 20 {
+				t.Fatalf("lost stall onset or cap at %d", i)
+			}
+		}
+		check(d.observeStalls(ctx, metrics))
+		if number(read().StallPark["stalledSince"]) != onset {
+			t.Fatal("permanent readiness failure never parked")
+		}
+	})
 	const move = "held-move"
 	check(db.Journal.CreateOperation(ctx, rec{"id": move, "kind": "migrate-user", "status": "running", "startedAt": now, "createdAt": now, "createdBy": "fixture", "steps": []any{}, "attempts": 2, "schedulerHandoff": rec{"migrationId": "original"}, "output": rec{"sharedMoveVersion": "1", "identity": "original"}}))
 	defer func() { check(db.Journal.DeleteOperation(ctx, move)) }()
@@ -122,5 +182,23 @@ func testStallObserver(t *testing.T, db *platformstate.Store) {
 			t.Fatal("invalid backoff")
 		}
 		now = *x.NextAttemptAt
+	}
+}
+
+func TestReadinessPollingScope(t *testing.T) {
+	op := platformstate.OperationRecord{Kind: "migrate-user", Status: "pending"}
+	for _, cause := range []error{errMovePodNotReady, errMoveRosterMounting} {
+		if !quickReadinessPoll(op, cause) || quickReadinessPoll(op, errors.New(cause.Error())) {
+			t.Fatal("expected sentinel classification")
+		}
+		started := op
+		started.Steps = []any{"work"}
+		if quickReadinessPoll(started, cause) {
+			t.Fatal("started poll")
+		}
+	}
+	rows := []platformstate.GatewayAssignment{{State: "serving", Slug: "a"}, {State: "serving", Slug: "b"}, {State: "serving", Slug: "c"}}
+	if !remountingRoster(rows, []string{"b"}) || remountingRoster(rows, []string{"x"}) || remountingRoster(rows, []string{"a", "a"}) || remountingRoster(rows, nil) {
+		t.Fatal("unexpected roster accepted")
 	}
 }

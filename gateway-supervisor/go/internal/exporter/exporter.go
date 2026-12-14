@@ -1,19 +1,11 @@
 package exporter
 
 import (
-	"context"
-	"errors"
-	"fmt"
-	"net"
 	"net/http"
 	"os"
-	"os/signal"
-	"strconv"
-	"syscall"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/heartbeat"
-	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
 )
 
@@ -85,54 +77,4 @@ func NewHandler(opts Options) http.Handler {
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte("not found"))
 	})
-}
-
-func Run(_ []string) int {
-	port := 9092
-	if raw, ok := os.LookupEnv("OCTOGEE_RUNNER_METRICS_PORT"); ok {
-		parsed, err := strconv.Atoi(raw)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "[runner-metrics-exporter] invalid port %q: %v\n", raw, err)
-			return 1
-		}
-		port = parsed
-	}
-	dir := heartbeat.DefaultHeartbeatDir(os.LookupEnv)
-	logger := servicelogger.New("runner-metrics-exporter")
-
-	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "[runner-metrics-exporter] listen failed: %v\n", err)
-		return 1
-	}
-
-	logger.Warn(fmt.Sprintf("[runner-metrics-exporter] listening on :%d (heartbeats: %s)", port, dir))
-
-	srv := &http.Server{
-		Handler:           NewHandler(Options{Dir: dir}),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
-	defer signal.Stop(sigCh)
-
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- srv.Serve(ln)
-	}()
-
-	select {
-	case <-sigCh:
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(ctx)
-		return 0
-	case err := <-errCh:
-		if errors.Is(err, http.ErrServerClosed) {
-			return 0
-		}
-		fmt.Fprintf(os.Stderr, "[runner-metrics-exporter] server error: %v\n", err)
-		return 1
-	}
 }
