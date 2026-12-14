@@ -6,10 +6,12 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -103,26 +105,14 @@ func TestParseRenderedManifests(t *testing.T) {
 	}
 }
 
-func TestClientCRUDSSAAndWatch(t *testing.T) {
+func TestClientServerSideApply(t *testing.T) {
 	var seenPaths []string
 	var seenMethods []string
-	watchPayload := strings.Join([]string{
-		`{"type":"ADDED","object":{"apiVersion":"v1","kind":"Pod","metadata":{"name":"gw-pod-1","labels":{"octogee.io/gateway-id":"gw-1"},"uid":"pod-uid-1"}}}`,
-		`{"type":"MODIFIED","object":{"apiVersion":"v1","kind":"Pod","metadata":{"name":"gw-pod-1","labels":{"octogee.io/gateway-id":"gw-1"},"uid":"pod-uid-1"},"status":{"phase":"Running"}}}`,
-	}, "\n") + "\n"
-
 	rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		seenMethods = append(seenMethods, req.Method)
 		seenPaths = append(seenPaths, req.URL.Path+"?"+req.URL.RawQuery)
 		if req.Header.Get("Authorization") != "Bearer test-token" {
 			return makeJSONResponse(401, map[string]string{"reason": "Unauthorized"}), nil
-		}
-		if req.URL.Query().Get("watch") == "true" {
-			return &http.Response{
-				StatusCode: 200,
-				Header:     http.Header{"Content-Type": []string{"application/json"}},
-				Body:       io.NopCloser(strings.NewReader(watchPayload)),
-			}, nil
 		}
 		if req.Method == http.MethodPatch {
 			return makeJSONResponse(200, map[string]any{"kind": "Deployment"}), nil
@@ -151,29 +141,13 @@ spec:
 	if applied != 1 {
 		t.Fatalf("expected 1 manifest applied, got %d", applied)
 	}
-
-	var events []WatchEvent[K8sObject]
-	podPath, err := ResourcePath("v1", "Pod", "octogee", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = client.Watch(context.Background(), podPath, map[string]string{"resourceVersion": "42"}, func(evt WatchEvent[K8sObject]) error {
-		events = append(events, evt)
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("Watch failed: %v", err)
-	}
-	if len(events) != 2 || events[1].Object.Status["phase"] != "Running" {
-		t.Fatalf("unexpected watch events: %+v", events)
-	}
-	if len(seenMethods) != 2 || seenMethods[0] != http.MethodPatch {
+	if len(seenMethods) != 1 || seenMethods[0] != http.MethodPatch {
 		t.Fatalf("unexpected methods: %v paths=%v", seenMethods, seenPaths)
 	}
 }
 
 func TestFleetInformerCacheAndDiagnostics(t *testing.T) {
-	helmSecretB64 := encodeHelmSecretPayload(t, "octogee-gateway-gw-1", 4, "deployed", "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: octogee-gateway-gw-1\n")
+	helmSecretB64 := encodeHelmSecretPayload(t, "octogee-gw-1", 4, "deployed", "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: octogee-gateway-gw-1\n")
 	rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		switch {
 		case strings.Contains(req.URL.Path, "/secrets"):
@@ -181,8 +155,8 @@ func TestFleetInformerCacheAndDiagnostics(t *testing.T) {
 				Items: []K8sObject{
 					{
 						Metadata: ObjectMeta{
-							Name:   "sh.helm.release.v1.octogee-gateway-gw-1.v4",
-							Labels: map[string]string{"owner": "helm", "name": "octogee-gateway-gw-1", "version": "4"},
+							Name:   "sh.helm.release.v1.octogee-gw-1.v4",
+							Labels: map[string]string{"owner": "helm", "name": "octogee-gw-1", "status": "deployed", "version": "4"},
 						},
 						Data: map[string]any{"release": helmSecretB64},
 					},
@@ -266,7 +240,7 @@ func TestFleetInformerCacheAndDiagnostics(t *testing.T) {
 	if err := cache.SyncOnce(context.Background()); err != nil {
 		t.Fatalf("SyncOnce failed: %v", err)
 	}
-	rel, ok := cache.ReadHelmRelease("octogee-gateway-gw-1")
+	rel, ok := cache.ReadHelmRelease("octogee-gw-1")
 	if !ok || rel.Version != 4 || rel.Status != "deployed" {
 		t.Fatalf("unexpected helm release: ok=%v rel=%+v", ok, rel)
 	}
@@ -404,4 +378,110 @@ func TestEnsurersAndStorageHelpers(t *testing.T) {
 
 func strPtr(s string) *string {
 	return &s
+}
+
+type helmSecretServer struct {
+	secrets []K8sObject
+	served  []K8sObject
+	pages   int
+}
+
+func (s *helmSecretServer) matches(obj K8sObject, selector string) bool {
+	for term := range strings.SplitSeq(selector, ",") {
+		if k, v, ok := strings.Cut(term, "!="); ok {
+			if obj.Metadata.Labels[k] == v {
+				return false
+			}
+		} else if k, v, ok := strings.Cut(term, "="); ok && obj.Metadata.Labels[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *helmSecretServer) RoundTrip(req *http.Request) (*http.Response, error) {
+	if !strings.HasSuffix(req.URL.Path, "/secrets") {
+		return makeJSONResponse(200, K8sList[K8sObject]{}), nil
+	}
+	q := req.URL.Query()
+	var matched []K8sObject
+	for _, obj := range s.secrets {
+		if s.matches(obj, q.Get("labelSelector")) {
+			matched = append(matched, obj)
+		}
+	}
+	start, _ := strconv.Atoi(q.Get("continue"))
+	end := len(matched)
+	if limit, _ := strconv.Atoi(q.Get("limit")); limit > 0 && start+limit < end {
+		end = start + limit
+	}
+	page := K8sList[K8sObject]{Items: matched[start:end]}
+	if end < len(matched) {
+		page.Metadata.Continue = strconv.Itoa(end)
+	}
+	s.pages++
+	s.served = append(s.served, page.Items...)
+	return makeJSONResponse(200, page), nil
+}
+
+func helmRevisionSecret(t *testing.T, name string, version int, status string) K8sObject {
+	t.Helper()
+	return K8sObject{
+		Metadata: ObjectMeta{
+			Name:   "sh.helm.release.v1." + name + ".v" + strconv.Itoa(version),
+			Labels: map[string]string{"owner": "helm", "name": name, "status": status, "version": strconv.Itoa(version)},
+		},
+		Data: map[string]any{"release": encodeHelmSecretPayload(t, name, version, status, "kind: Deployment\n")},
+	}
+}
+
+func TestSyncOnceReadsOnlyTheNewestRevisionOfEachGatewayRelease(t *testing.T) {
+	histories := map[string][]string{
+		"octogee-gw-a": {"superseded", "superseded", "superseded", "superseded", "superseded", "superseded", "superseded", "superseded", "deployed", "failed"},
+		"octogee-gw-b": {"superseded", "deployed", "pending-upgrade"},
+		"octogee-gw-c": {"superseded", "superseded", "superseded", "deployed"},
+		"octogee-gw-d": {"failed", "failed"},
+		"octogee-gw-e": {"superseded", "superseded", "uninstalled"},
+		"octogee":      {"superseded", "superseded", "superseded", "deployed"},
+	}
+	server := &helmSecretServer{}
+	for i := range 95 {
+		server.secrets = append(server.secrets, helmRevisionSecret(t, "octogee-gw-filler-"+strconv.Itoa(i), 1, "deployed"))
+	}
+	for revision := 1; revision <= 10; revision++ {
+		for _, name := range slices.Sorted(maps.Keys(histories)) {
+			if statuses := histories[name]; revision <= len(statuses) {
+				server.secrets = append(server.secrets, helmRevisionSecret(t, name, revision, statuses[revision-1]))
+			}
+		}
+	}
+	tr, _ := NewRoundTripperTransport(testK8sBaseURL(), "tok", server, nil)
+	cache := NewFleetInformerCache(NewClient("octogee", tr), nil)
+	if err := cache.SyncOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, statuses := range histories {
+		rel, ok := cache.ReadHelmRelease(name)
+		if !strings.HasPrefix(name, GatewayReleasePrefix) {
+			if ok {
+				t.Fatalf("%s is not a gateway release but was read: %+v", name, rel)
+			}
+			continue
+		}
+		if !ok || rel.Version != len(statuses) || rel.Status != statuses[len(statuses)-1] {
+			t.Fatalf("%s: want revision %d %s, got %+v", name, len(statuses), statuses[len(statuses)-1], rel)
+		}
+	}
+	if got := len(cache.ListHelmReleases()); got != 100 {
+		t.Fatalf("want 100 gateway releases, got %d", got)
+	}
+	for _, obj := range server.served {
+		if obj.Metadata.Labels["status"] == "superseded" {
+			t.Fatalf("superseded revision %s was transferred", obj.Metadata.Name)
+		}
+	}
+	if server.pages < 2 {
+		t.Fatalf("release secrets were listed in %d page(s)", server.pages)
+	}
 }

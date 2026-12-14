@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	ReleasePrefix    = "octogee-gw-"
+	ReleasePrefix    = kube.GatewayReleasePrefix
 	SharedPlatformSA = "octogee-gateway"
 )
 
@@ -578,7 +578,7 @@ func (r *SubprocessRunner) instanceFromConfig(v map[string]any, releaseName stri
 func (r *SubprocessRunner) ReadDeployedInstances(ctx context.Context, namespace string) (map[string]HelmInstance, error) {
 	if cache := r.syncedCache(namespace); cache != nil {
 		out := map[string]HelmInstance{}
-		for _, rel := range cache.ListHelmReleases(ReleasePrefix) {
+		for _, rel := range cache.ListHelmReleases() {
 			if rel.Status == "uninstalled" {
 				continue
 			}
@@ -995,7 +995,7 @@ func (r *SubprocessRunner) listRemainingWorkloads(ctx context.Context, namespace
 func (r *SubprocessRunner) ListPendingReleases(ctx context.Context, namespace string) ([]string, error) {
 	if cache := r.syncedCache(namespace); cache != nil {
 		var out []string
-		for _, rel := range cache.ListHelmReleases(ReleasePrefix) {
+		for _, rel := range cache.ListHelmReleases() {
 			if pendingStatuses[rel.Status] {
 				if id, ok := GatewayIDFromRelease(rel.Name); ok {
 					out = append(out, id)
