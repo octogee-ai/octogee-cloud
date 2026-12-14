@@ -63,6 +63,37 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 		check(d.recordDeployment(ctx, *root, opts, false))
 		check(d.recordDeployment(ctx, *root, opts, true))
 	}
+	t.Run("pod-loss", func(t *testing.T) {
+		var emitted []string
+		observer := deploymentReconciler{store: db, now: d.now, emit: func(body string) { emitted = append(emitted, body) }}
+		get := func() *platformstate.FleetRegistryRecord {
+			rt, err := db.FleetRegistry.Get(ctx, from)
+			if err != nil || rt == nil {
+				t.Fatal(err)
+			}
+			return rt
+		}
+		rs, uid, instance := "live", "lost", "111"
+		diag := kube.GatewayPodDiagnostics{Pods: []kube.GatewayPodDiagnostic{{Name: "spot", UID: &uid, ReplicaSetUID: &rs, InstanceID: &instance}}, TotalPods: 1, ReplicaSets: []kube.GatewayReplicaSetSummary{{UID: rs, DesiredReplicas: 1, ObservedReplicas: 1}}}
+		check(observer.recordPodPlacements(ctx, get(), "ready", 1, diag))
+		diag.Pods = nil
+		diag.TotalPods = 0
+		check(observer.recordPodPlacements(ctx, get(), "missing", 0, diag))
+		stale := get()
+		if len(emitted) != 0 || stale.PodReplacements != nil {
+			t.Fatal("premature replacement")
+		}
+		diag.ReplicaSets[0].ObservedReplicas = 0
+		check(observer.recordPodPlacements(ctx, stale, "missing", 0, diag))
+		if err := observer.recordPodPlacements(ctx, stale, "missing", 0, diag); err == nil {
+			t.Fatal("stale observation overwrote newer placement")
+		}
+		rt := get()
+		check(observer.recordPodPlacements(ctx, rt, "missing", 0, diag))
+		if rt.PodReplacements["lastVacatedInstanceId"] != instance || number(rt.PodReplacements["total"]) != 1 || len(emitted) != 1 || !strings.Contains(emitted[0], `"vacatedPodUid":"lost"`) || rt.Revision != get().Revision {
+			t.Fatalf("loss evidence %+v %v", rt.PodReplacements, emitted)
+		}
+	})
 	t.Run("pending-helm", func(t *testing.T) { testPendingRecovery(t, db, to) })
 	t.Run("store-publication", func(t *testing.T) { verifyGatewayStorePublication(t, db, to) })
 	opID, err := db.Journal.EnqueueOperation(ctx, map[string]any{"kind": "add-gateway", "status": "pending", "createdBy": "fixture", "createdAt": 100, "gatewayId": to, "input": map[string]any{"gatewayId": to, "imageTag": "build"}, "steps": []any{}})

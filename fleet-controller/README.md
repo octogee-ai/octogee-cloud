@@ -24,6 +24,17 @@ It is not responsible for:
 
 [Architecture](../docs/architecture.md) shows where it sits.
 
+## Go rollout and Git key cleanup
+
+The Go controller releases gateway Git key holders during retirement. The
+TypeScript controller also sweeps stale Gitea deployment keys and abandoned
+holders periodically. The Go controller does not run that periodic sweep,
+even when the chart sets `GITEA_GATEWAY_KEY_GC_MODE=enforce`. A crashed or
+replaced pod can therefore leave a stale deployment key or a holder record.
+During TEST, compare the holder inventory with live pods and VM instance IDs
+before and after a replacement. Review residual entries and the cleanup
+policy before promotion to production.
+
 ## Compare gateway images
 
 Release tooling in a pinned Cloud checkout can use the same OpenClaw runtime

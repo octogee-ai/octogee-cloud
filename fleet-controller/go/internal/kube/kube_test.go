@@ -395,20 +395,6 @@ func TestEnsurersAndStorageHelpers(t *testing.T) {
 		t.Fatal("expected error for empty isolated storage size")
 	}
 
-	tracker := NewPodReplacementTracker(time.Hour)
-	prevPlace, prevHist, changed := tracker.Reconcile(nil, nil, GatewayPodDiagnostics{
-		Pods: []GatewayPodDiagnostic{{Name: "pod-a", UID: strPtr("uid-a"), ReplicaSetUID: strPtr("rs-1"), Phase: "Running", ReadyContainers: 1}},
-	}, 1000)
-	if !changed || prevPlace.UID != "uid-a" || prevHist != nil {
-		t.Fatalf("unexpected initial placement: place=%+v hist=%+v changed=%v", prevPlace, prevHist, changed)
-	}
-	nextPlace, nextHist, changed := tracker.Reconcile(prevPlace, prevHist, GatewayPodDiagnostics{
-		Pods: []GatewayPodDiagnostic{{Name: "pod-b", UID: strPtr("uid-b"), ReplicaSetUID: strPtr("rs-1"), Phase: "Running", ReadyContainers: 1}},
-	}, 2000)
-	if !changed || nextPlace.UID != "uid-b" || nextHist == nil || nextHist.Total != 1 {
-		t.Fatalf("expected replacement tracking event, got place=%+v hist=%+v changed=%v", nextPlace, nextHist, changed)
-	}
-
 	resolver := NewCachedAPIServerEgressResolver(client, time.Minute, nil)
 	cidrs, err := resolver.Resolve(context.Background())
 	if err != nil || len(cidrs) != 2 || cidrs[0] != "10.0.0.10/32" || cidrs[1] != "10.0.0.11/32" {

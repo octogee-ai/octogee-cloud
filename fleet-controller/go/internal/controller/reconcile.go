@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"reflect"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -58,6 +57,7 @@ func sameHeartbeat(stored, next map[string]any, now int64) bool {
 }
 
 type deploymentReconciler struct {
+	emit                      func(string)
 	apiEgress                 func(context.Context) ([]string, error)
 	initializeSharedConfig    func(context.Context, string, string, int64, int64) (string, error)
 	registry                  *registryAuthority
@@ -381,9 +381,9 @@ func (d *deploymentReconciler) recordClusterObservation(ctx context.Context, rt 
 	}
 	status := "missing"
 	ready := 0
-	roster := make([]any, 0, len(pods))
+
 	for _, pod := range pods {
-		roster = append(roster, map[string]any{"name": pod.Metadata.Name, "uid": pod.Metadata.UID})
+
 		if podConditionReady(pod) {
 			ready++
 		}
@@ -394,16 +394,54 @@ func (d *deploymentReconciler) recordClusterObservation(ctx context.Context, rt 
 	if ready > 0 {
 		status = "ready"
 	}
-	slices.SortFunc(roster, func(a, b any) int {
-		return strings.Compare(textField(a.(map[string]any), "uid"), textField(b.(map[string]any), "uid"))
-	})
+	diag := kube.GatewayPodDiagnostics{}
+	if d.cache != nil {
+		snapshot, ok := d.cache.ReadGatewayPodDiagnostics(rt.GatewayID)
+		if !ok {
+			return nil
+		}
+		diag = *snapshot
+	} else {
+		diag = kube.BuildGatewayPodDiagnostics(pods, nil, nil, d.now().UnixMilli())
+		diag.ReplicaSets = nil
+	}
+	return d.recordPodPlacements(ctx, rt, status, ready, diag)
+}
+
+func (d *deploymentReconciler) recordPodPlacements(ctx context.Context, rt *platformstate.FleetRegistryRecord, status string, ready int, diag kube.GatewayPodDiagnostics) error {
 	prev := rt.Kubernetes
 	now := d.now().UnixMilli()
 	at := number(prev["observedAt"])
-	if reflect.DeepEqual(prev["pods"], roster) && prev["status"] == status && number(prev["readyPods"]) == int64(ready) && number(prev["totalPods"]) == int64(len(pods)) && at <= now && now-at < 120000 {
+	var previous []kube.GatewayPodPlacement
+	var history *kube.GatewayPodReplacements
+	if data, err := json.Marshal(prev["pods"]); err == nil && json.Unmarshal(data, &previous) != nil {
+		previous = nil
+	}
+	if data, err := json.Marshal(rt.PodReplacements); err == nil && json.Unmarshal(data, &history) != nil {
+		history = nil
+	}
+	placements, next, losses := kube.NewPodReplacementTracker(0).Reconcile(previous, history, diag, now)
+	if reflect.DeepEqual(placements, previous) && reflect.DeepEqual(history, next) && prev["status"] == status && number(prev["readyPods"]) == int64(ready) && number(prev["totalPods"]) == int64(diag.TotalPods) && at <= now && now-at < 120000 {
 		return nil
 	}
-	return d.store.FleetRegistry.Patch(ctx, rt.GatewayID, map[string]any{"kubernetes": map[string]any{"status": status, "readyPods": ready, "totalPods": len(pods), "observedAt": now, "pods": roster}}, &platformstate.FleetRegistryFence{Revision: rt.Revision})
+	observation := map[string]any{"status": status, "readyPods": ready, "totalPods": diag.TotalPods, "observedAt": now}
+	if placements != nil {
+		observation["pods"] = placements
+	}
+	patch := map[string]any{"kubernetes": observation}
+	if next != nil && !reflect.DeepEqual(history, next) {
+		patch["podReplacements"] = next
+	}
+	if err := d.store.FleetRegistry.Patch(ctx, rt.GatewayID, patch, &platformstate.FleetRegistryFence{Revision: rt.Revision}); err != nil {
+		return err
+	}
+	if d.emit != nil {
+		for _, lost := range losses {
+			raw, _ := json.Marshal(map[string]any{"schema": "octogee.gateway-pod-replacement.v1", "recordType": "gateway_pod_replacement", "gatewayId": rt.GatewayID, "observedAt": time.UnixMilli(now).UTC().Format(time.RFC3339Nano), "namespace": d.namespace, "podName": lost.Name, "vacatedPodUid": lost.UID, "replicaSetUid": value(lost.ReplicaSetUID), "nodeName": valueOr(value(lost.NodeName), "unknown"), "instanceId": valueOr(value(lost.InstanceID), "unknown"), "nodePool": valueOr(value(lost.NodePool), "unknown"), "total": next.Total})
+			d.emit(string(raw))
+		}
+	}
+	return nil
 }
 
 func (d *deploymentReconciler) installedSharedRelease(ctx context.Context, root platformstate.GatewayRoot, release platformstate.GatewayRelease) bool {

@@ -166,7 +166,7 @@ func ParseK8sQuantityBytes(raw string) (int64, error) {
 	return v, nil
 }
 
-const MaxRecentPodReplacements = 20
+const MaxRecentPodReplacements = 64
 
 type PodReplacementTracker struct {
 	WindowMs int64
@@ -174,95 +174,85 @@ type PodReplacementTracker struct {
 
 func NewPodReplacementTracker(window time.Duration) *PodReplacementTracker {
 	if window <= 0 {
-		window = 24 * time.Hour
+		window = 7 * 24 * time.Hour
 	}
 	return &PodReplacementTracker{WindowMs: window.Milliseconds()}
 }
 
 func (t *PodReplacementTracker) Reconcile(
-	prevPlacement *GatewayPodPlacement,
-	prevHistory *GatewayPodReplacements,
+	previous []GatewayPodPlacement,
+	history *GatewayPodReplacements,
 	diag GatewayPodDiagnostics,
-	nowMs int64,
-) (*GatewayPodPlacement, *GatewayPodReplacements, bool) {
-	var current *GatewayPodPlacement
+	now int64,
+) ([]GatewayPodPlacement, *GatewayPodReplacements, []GatewayPodPlacement) {
+	if diag.Error != "" || diag.Status == PodStatusUnknown || len(diag.Pods) != diag.TotalPods {
+		return previous, history, nil
+	}
+	seen := make(map[string]bool, len(diag.Pods))
+	owned := map[string]int{}
+	placements := make([]GatewayPodPlacement, 0, len(diag.Pods))
 	for _, p := range diag.Pods {
-		if p.Deleting || p.UID == nil || *p.UID == "" {
+		if p.UID == nil || *p.UID == "" || seen[*p.UID] {
+			return previous, history, nil
+		}
+		seen[*p.UID] = true
+		if p.ReplicaSetUID != nil {
+			owned[*p.ReplicaSetUID]++
+		}
+		placements = append(placements, GatewayPodPlacement{UID: *p.UID, Name: p.Name, ReplicaSetUID: p.ReplicaSetUID, NodeName: p.NodeName, ProviderID: p.ProviderID, InstanceID: p.InstanceID, NodePool: p.NodePool})
+	}
+	var losses []GatewayPodPlacement
+	for _, p := range previous {
+		if p.UID == "" || seen[p.UID] {
 			continue
 		}
-		if p.Phase != "Running" || p.ReadyContainers == 0 {
+		seen[p.UID] = true
+		if diag.ReplicaSets == nil {
+			placements = append(placements, p)
 			continue
 		}
-		current = &GatewayPodPlacement{
-			UID:           *p.UID,
-			Name:          p.Name,
-			ReplicaSetUID: p.ReplicaSetUID,
-			NodeName:      p.NodeName,
-			ProviderID:    p.ProviderID,
-			InstanceID:    p.InstanceID,
-			NodePool:      p.NodePool,
+		if p.ReplicaSetUID == nil {
+			continue
 		}
-		break
-	}
-	if current == nil {
-		return prevPlacement, prevHistory, false
-	}
-	if prevPlacement == nil {
-		return current, prevHistory, true
-	}
-	if prevPlacement.UID == current.UID {
-		if ptrStrEqual(prevPlacement.NodeName, current.NodeName) &&
-			ptrStrEqual(prevPlacement.InstanceID, current.InstanceID) &&
-			ptrStrEqual(prevPlacement.NodePool, current.NodePool) &&
-			ptrStrEqual(prevPlacement.ReplicaSetUID, current.ReplicaSetUID) {
-			return prevPlacement, prevHistory, false
+		for _, rs := range diag.ReplicaSets {
+			if rs.UID != *p.ReplicaSetUID || rs.DesiredReplicas == 0 {
+				continue
+			}
+			if owned[rs.UID] < rs.ObservedReplicas {
+				placements = append(placements, p)
+			} else {
+				losses = append(losses, p)
+			}
+			break
 		}
-		return current, prevHistory, true
 	}
-
-	if prevPlacement.ReplicaSetUID != nil && current.ReplicaSetUID != nil &&
-		*prevPlacement.ReplicaSetUID != *current.ReplicaSetUID {
-		return current, prevHistory, true
+	slices.SortFunc(placements, func(a, b GatewayPodPlacement) int { return strings.Compare(a.UID, b.UID) })
+	if history == nil && len(losses) == 0 {
+		return placements, nil, nil
 	}
-
-	recent := make([]int64, 0, MaxRecentPodReplacements)
-	total := 0
-	if prevHistory != nil {
-		cutoff := nowMs - t.WindowMs
-		for _, ts := range prevHistory.RecentAt {
-			if ts >= cutoff {
-				recent = append(recent, ts)
+	next := GatewayPodReplacements{RecentAt: []int64{}}
+	if history != nil {
+		next = *history
+		next.RecentAt = make([]int64, 0, len(history.RecentAt)+len(losses))
+		for _, ts := range history.RecentAt {
+			if ts > now-t.WindowMs {
+				next.RecentAt = append(next.RecentAt, ts)
 			}
 		}
-		total = prevHistory.Total
 	}
-	recent = append(recent, nowMs)
-	if len(recent) > MaxRecentPodReplacements {
-		recent = recent[len(recent)-MaxRecentPodReplacements:]
+	for _, lost := range losses {
+		next.Total++
+		next.RecentAt = append(next.RecentAt, now)
+		next.LastAt = &now
+		next.LastVacatedPodUID = &lost.UID
+		next.LastVacatedNodeName = lost.NodeName
+		next.LastVacatedInstanceID = lost.InstanceID
+		next.LastVacatedNodePool = lost.NodePool
 	}
-	total++
-	lastAt := nowMs
-	uidCopy := prevPlacement.UID
-	nextHistory := &GatewayPodReplacements{
-		RecentAt:              recent,
-		LastAt:                &lastAt,
-		LastVacatedPodUID:     &uidCopy,
-		LastVacatedNodeName:   prevPlacement.NodeName,
-		LastVacatedInstanceID: prevPlacement.InstanceID,
-		LastVacatedNodePool:   prevPlacement.NodePool,
-		Total:                 total,
+	if len(next.RecentAt) > MaxRecentPodReplacements {
+		next.RecentAt = next.RecentAt[len(next.RecentAt)-MaxRecentPodReplacements:]
 	}
-	return current, nextHistory, true
-}
-
-func ptrStrEqual(a, b *string) bool {
-	if a == nil && b == nil {
-		return true
-	}
-	if a == nil || b == nil {
-		return false
-	}
-	return *a == *b
+	return placements, &next, losses
 }
 
 func ResolveAPIServerEgressCIDRs(ctx context.Context, client *Client) ([]string, error) {
