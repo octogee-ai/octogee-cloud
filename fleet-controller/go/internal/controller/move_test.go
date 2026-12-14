@@ -451,6 +451,21 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			return err
 		}
 		first := load()
+		if operator {
+			// An upgraded controller can select a pending automatic wait
+			// before the prior deadline, which must not delay the next step.
+			now := time.Now().Add(-4 * time.Minute).UnixMilli()
+			d := deploymentReconciler{store: db, now: func() time.Time { return time.UnixMilli(now) }}
+			for _, delay := range []int64{30000, 120000, 0} {
+				check(d.recordFailure(ctx, load(), now, errors.New(errMoveRosterMounting.Error())))
+				now += delay
+			}
+			selected := selectOperations([]platformstate.OperationRecord{load()}, time.Now().UnixMilli())
+			if len(selected) != 1 || *load().NextAttemptAt <= time.Now().UnixMilli() {
+				t.Fatal("legacy readiness wait not selected")
+			}
+			first = selected[0]
+		}
 		err = sm.Run(ctx, first)
 		if operator {
 			if err == nil || sends["resume-source"] != 1 || load().NextAttemptAt != nil {
