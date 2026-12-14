@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/metrics"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/rollroster"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/ws"
 )
@@ -309,4 +311,38 @@ func TestIsolatedFlushUsesCurrentFleetClaim(t *testing.T) {
 	flush("stale", 403)
 	state.Store(`{"state":"claimed","gatewayId":"lin-s-other","builderSlug":"lin","ownerUid":"owner","leaseId":null,"generation":null}`)
 	flush("lin", 403)
+}
+
+func TestEdgeMetricCardinality(t *testing.T) {
+	m := metrics.NewEdgeMetrics()
+	h := metricsMiddleware(m, http.NotFoundHandler())
+	for i := range 100 {
+		for _, path := range []string{
+			"/api/g/gw-%d/workspace/files/fixture-%[1]d",
+			"/api/workspace/files/fixture-%d",
+			"/api/g/gw-%d/api/v4/posts/fixture-%[1]d",
+			"/api/v4/posts/fixture-%d",
+			"/internal/projects/fixture-%d",
+			"/api/workspace-fixture-%d",
+		} {
+			h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, fmt.Sprintf(path, i), nil))
+		}
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(fmt.Sprintf("METHOD%d", i), "/fixture", nil))
+	}
+	out := m.Registry.Render()
+	if strings.Contains(out, "fixture") || strings.Contains(out, "gw-") || strings.Count(out, "http_requests_total{") != 6 || strings.Count(out, "http_request_duration_seconds_count{") != 6 {
+		t.Fatal("raw identifiers or extra series in request metrics")
+	}
+	for _, want := range []string{
+		`route="/api/g/:gatewayId/workspace",status="404"} 100`,
+		`route="/api/workspace",status="404"} 100`,
+		`route="/api/v4",status="404"} 200`,
+		`route="/internal/projects",status="404"} 100`,
+		`method="GET",route="unmatched",status="404"} 100`,
+		`method="OTHER",route="unmatched",status="404"} 100`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %s", want)
+		}
+	}
 }

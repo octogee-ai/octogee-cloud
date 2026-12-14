@@ -16,6 +16,7 @@ interface RouterContainer {
   name: string;
   image: string;
   command?: string[];
+  lifecycle: { preStop: unknown };
   env: Array<{ name: string; value?: string }>;
 }
 
@@ -33,6 +34,7 @@ describe("the gateway router", () => {
     expect(container.name).toBe("gateway-router");
     expect(container.image).toBe(`registry.example/gateway-router:bbbbbbb@${DIGEST}`);
     expect(container.command).toBeUndefined();
+    expect(container.lifecycle.preStop).toEqual({ sleep: { seconds: 15 } });
     expect(container.env.map((entry) => entry.name)).not.toContain("GATEWAY_EDGE_MODE");
   });
 

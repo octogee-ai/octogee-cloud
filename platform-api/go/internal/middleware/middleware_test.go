@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -232,8 +233,13 @@ func TestInternalUpstreamProxyStripsAndSignsVerifiedTenant(t *testing.T) {
 			strippedExtra = r.Header.Get("x-octogee-verified-tenant-spoof") == "" && r.Header.Get(k8sauth.K8sSATokenHeader) == ""
 			return &http.Response{
 				StatusCode: http.StatusCreated,
-				Header:     http.Header{"Content-Type": []string{"application/json"}},
-				Body:       io.NopCloser(strings.NewReader(`{"proxied":true}`)),
+				Header: http.Header{
+					"Content-Type":                {"application/json"},
+					"Access-Control-Allow-Origin": {"https://client.example"},
+					"Set-Cookie":                  {"first=1", "second=2"},
+					"Connection":                  {"close"},
+				},
+				Body: io.NopCloser(strings.NewReader(`{"proxied":true}`)),
 			}, nil
 		}),
 	}, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -249,7 +255,15 @@ func TestInternalUpstreamProxyStripsAndSignsVerifiedTenant(t *testing.T) {
 	req.Header.Set(k8sauth.K8sSATokenHeader, "secret-jwt")
 	ctx := WithBoundTenant(req.Context(), BoundTenant{Kind: "gateway", GatewayID: "gw1", OwnerUID: "u1"})
 	rec := httptest.NewRecorder()
+	rec.Header().Set("Access-Control-Allow-Origin", "https://client.example")
+	rec.Header().Set("Set-Cookie", "previous=1")
+	rec.Header().Set("X-Content-Type-Options", "nosniff")
 	proxyMW.ServeHTTP(rec, req.WithContext(ctx))
+	if !slices.Equal(rec.Header().Values("Access-Control-Allow-Origin"), []string{"https://client.example"}) ||
+		!slices.Equal(rec.Header().Values("Set-Cookie"), []string{"first=1", "second=2"}) ||
+		rec.Header().Get("Connection") != "" || rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatal("upstream response did not replace only its own end-to-end headers")
+	}
 
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("expected 201 from upstream, got %d: %s", rec.Code, rec.Body.String())

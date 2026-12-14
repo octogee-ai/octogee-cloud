@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"net/http"
+	runtimemetrics "runtime/metrics"
 	"sort"
 	"strconv"
 	"strings"
@@ -313,6 +314,14 @@ func Handler(registries ...*Registry) http.HandlerFunc {
 				out.WriteString(reg.Render())
 			}
 		}
+		// Sample once per scrape, even when combining registries. Use the same
+		// gauge names and units as the Go platform API.
+		samples := []runtimemetrics.Sample{{Name: "/sched/goroutines:goroutines"}, {Name: "/memory/classes/heap/objects:bytes"}}
+		runtimemetrics.Read(samples)
+		out.WriteString("# HELP go_goroutines Number of goroutines that currently exist\n# TYPE go_goroutines gauge\n")
+		fmt.Fprintf(&out, "go_goroutines %d\n", samples[0].Value.Uint64())
+		out.WriteString("# HELP go_memstats_alloc_bytes Number of bytes allocated and still in use\n# TYPE go_memstats_alloc_bytes gauge\n")
+		fmt.Fprintf(&out, "go_memstats_alloc_bytes %d\n", samples[1].Value.Uint64())
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
 		_, _ = ioWriteString(w, out.String())

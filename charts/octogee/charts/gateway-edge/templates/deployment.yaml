@@ -60,8 +60,8 @@ spec:
               drop: [ALL]
           lifecycle:
             preStop:
-              exec:
-                command: ["sh", "-c", "sleep 15"]
+              sleep:
+                seconds: 15
           ports:
             - name: http
               containerPort: {{ $router.port | default .Values.port }}

@@ -21,6 +21,11 @@ func TestEdgeMetricsRenderAndHandler(t *testing.T) {
 		t.Fatalf("expected 200, got %d", rec.Code)
 	}
 	body := rec.Body.String()
+	for _, series := range []string{"go_goroutines", "go_memstats_alloc_bytes"} {
+		if !strings.Contains(body, "# TYPE "+series+" gauge\n") || strings.Count(body, "\n"+series+" ") != 1 || strings.Contains(body, "\n"+series+" 0\n") {
+			t.Fatalf("missing live runtime gauge %s", series)
+		}
+	}
 	for _, want := range []string{
 		`http_requests_total{method="GET",route="/health",status="200"} 1`,
 		`http_request_duration_seconds_bucket{method="GET",route="/health",status="200",le="0.05"} 1`,
