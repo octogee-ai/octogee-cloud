@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"reflect"
@@ -57,6 +58,7 @@ func sameHeartbeat(stored, next map[string]any, now int64) bool {
 }
 
 type deploymentReconciler struct {
+	apiEgress                 func(context.Context) ([]string, error)
 	initializeSharedConfig    func(context.Context, string, string, int64, int64) (string, error)
 	registry                  *registryAuthority
 	releaseEnvironment        string
@@ -80,7 +82,7 @@ func value(p *string) string {
 	}
 	return *p
 }
-func (d *deploymentReconciler) releaseOptions(root platformstate.GatewayRoot, rel *platformstate.GatewayRelease) (helm.UpsertInstanceOpts, convergence.ReleasePayload, error) {
+func (d *deploymentReconciler) releaseOptions(ctx context.Context, root platformstate.GatewayRoot, rel *platformstate.GatewayRelease) (helm.UpsertInstanceOpts, convergence.ReleasePayload, error) {
 	if rel == nil || rel.Release != root.DesiredRelease || rel.GatewayID != root.GatewayID || helm.CanonicalFingerprint(rel.Payload) != rel.PayloadHash {
 		return helm.UpsertInstanceOpts{}, convergence.ReleasePayload{}, errors.New("invalid release evidence")
 	}
@@ -109,6 +111,19 @@ func (d *deploymentReconciler) releaseOptions(root platformstate.GatewayRoot, re
 	opts := helm.UpsertInstanceOpts{Namespace: d.namespace, GatewayID: root.GatewayID, ImageRepository: img.ImageRepository, ImageTag: img.ImageTag, GatewayEdgeImageRepository: edgeRepo, GatewayEdgeImageTag: edgeTag, ServiceAccountName: helm.EffectiveGatewayServiceAccountName(root.GatewayID, value(root.ServiceAccountName)), GatewayContainerSecurityContext: root.GatewayContainerSecurityContext, UserAccess: root.BuilderAccess, ChartPath: d.chart, ValuesFile: d.env["GATEWAY_VALUES_FILE"], ChartFingerprint: d.chartFP, Profile: value(root.Profile), GatewayClass: root.GatewayClass, ImageProfile: convergence.ResolveGatewayImageProfile(root), SizingTier: value(root.SizingTier), Replicas: &replicas, GCPProject: value(root.GCPProject), KMSKeyName: d.env["OCTOGEE_KMS_KEY_NAME"], DeploymentTargetID: d.env["DEPLOYMENT_TARGET_ID"], DeploymentProjectID: d.env["GCP_PROJECT_ID"], GatewayServiceAccount: d.env["GATEWAY_SERVICE_ACCOUNT"], RollStrategy: "surge", WaitForReady: &wait}
 	if root.GatewayClass == "isolated" {
 		opts.RollStrategy = "recreate"
+		if d.apiEgress != nil {
+			cidrs, resolveErr := d.apiEgress(ctx)
+			if len(cidrs) > 0 {
+				opts.UserAccess = make(map[string]any, len(root.BuilderAccess)+1)
+				maps.Copy(opts.UserAccess, root.BuilderAccess)
+				opts.UserAccess["kubeApiServerEgressCidrs"] = cidrs
+			} else {
+				fallback := reflect.ValueOf(root.BuilderAccess["kubeApiServerEgressCidrs"])
+				if fallback.Kind() != reflect.Slice || fallback.Len() == 0 {
+					return helm.UpsertInstanceOpts{}, convergence.ReleasePayload{}, errors.Join(fmt.Errorf("isolated gateway %s has no API-server egress CIDRs", root.GatewayID), resolveErr)
+				}
+			}
+		}
 	}
 	if root.ServiceAccount != nil {
 		var spec kube.GatewayServiceAccountSpec
@@ -134,7 +149,7 @@ func (d *deploymentReconciler) reconcilePod(ctx context.Context, root platformst
 	if root.DesiredStatus != "running" && root.DesiredStatus != "paused" && root.DesiredStatus != "draining" {
 		return errors.New("invalid gateway desired status")
 	}
-	opts, payload, err := d.releaseOptions(root, rel)
+	opts, payload, err := d.releaseOptions(ctx, root, rel)
 	if err != nil {
 		return err
 	}
@@ -378,7 +393,7 @@ func (d *deploymentReconciler) installedSharedRelease(ctx context.Context, root 
 	if d.runner == nil || root.GatewayClass != "shared" || root.LiveRelease == nil || *root.LiveRelease != release.Release {
 		return false
 	}
-	opts, _, err := d.releaseOptions(root, &release)
+	opts, _, err := d.releaseOptions(ctx, root, &release)
 	if err != nil {
 		return false
 	}

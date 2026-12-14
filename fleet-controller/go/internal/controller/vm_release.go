@@ -124,7 +124,7 @@ func (d *deploymentReconciler) convergeVMRelease(ctx context.Context, root platf
 	if err != nil {
 		return err
 	}
-	opts, _, err := d.releaseOptions(root, rel)
+	opts, _, err := d.releaseOptions(ctx, root, rel)
 	if err != nil {
 		return err
 	}

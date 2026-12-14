@@ -339,10 +339,14 @@ func TestEnsurersAndStorageHelpers(t *testing.T) {
 			}), nil
 		case strings.HasSuffix(req.URL.Path, "/jobs"):
 			return makeJSONResponse(200, K8sList[K8sObject]{}), nil
+		case req.URL.Path == "/api/v1/namespaces/default/services/kubernetes":
+			return makeJSONResponse(200, map[string]any{"spec": map[string]any{"clusterIP": "10.0.0.11"}}), nil
+		case req.URL.Path == "/api/v1/namespaces/default/endpoints/kubernetes":
+			return makeJSONResponse(200, map[string]any{"subsets": []any{map[string]any{"addresses": []any{map[string]any{"ip": "10.0.0.10"}, map[string]any{"ip": "fd00::1"}, map[string]any{"ip": "169.254.1.1"}}}}}), nil
 		case strings.Contains(req.URL.Path, "/endpointslices"):
 			return makeJSONResponse(200, map[string]any{
 				"items": []map[string]any{
-					{"endpoints": []map[string]any{{"addresses": []string{"10.0.0.10", "10.0.0.11"}}}},
+					{"endpoints": []map[string]any{{"addresses": []string{"10.0.0.10", "10.0.0.12"}}}},
 				},
 			}), nil
 		}
@@ -407,7 +411,7 @@ func TestEnsurersAndStorageHelpers(t *testing.T) {
 
 	resolver := NewCachedAPIServerEgressResolver(client, time.Minute, nil)
 	cidrs, err := resolver.Resolve(context.Background())
-	if err != nil || len(cidrs) != 2 || cidrs[0] != "10.0.0.10/32" {
+	if err != nil || len(cidrs) != 2 || cidrs[0] != "10.0.0.10/32" || cidrs[1] != "10.0.0.11/32" {
 		t.Fatalf("unexpected apiserver egress CIDRs: %v err=%v", cidrs, err)
 	}
 }

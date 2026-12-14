@@ -216,7 +216,7 @@ func (d *deploymentReconciler) startGuest(ctx context.Context, s parkedGuest, op
 		root.DesiredRelease = root.LatestRelease + 1
 	}
 	rel := &platformstate.GatewayRelease{GatewayID: id, Release: root.DesiredRelease, Payload: payload, PayloadHash: hash}
-	opts, _, err := d.releaseOptions(root, rel)
+	opts, _, err := d.releaseOptions(ctx, root, rel)
 	if err != nil {
 		return err
 	}

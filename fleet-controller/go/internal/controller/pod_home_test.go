@@ -73,7 +73,19 @@ func testPodHome(t *testing.T, db *platformstate.Store) {
 		t.Fatal(err)
 	}
 	root = *current
+	d.apiEgress = func(context.Context) ([]string, error) { return nil, nil }
+	run(true, 0, 0)
+	root.BuilderAccess = map[string]any{"kubeApiServerEgressCidrs": []any{"10.0.0.12/32"}}
+	fallback, _, err := d.releaseOptions(t.Context(), root, rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.apiEgress = func(context.Context) ([]string, error) { return []string{"10.0.0.10/32", "10.0.0.11/32"}, nil }
 	run(false, 1, 1)
+	if fallback.DeploymentIntentFingerprint == runner.writes[0].DeploymentIntentFingerprint || root.BuilderAccess["kubeApiServerEgressCidrs"].([]any)[0] != "10.0.0.12/32" {
+		t.Fatal("runtime egress drift missed or mutated root")
+	}
+
 	if runner.writes[0].RollStrategy != "recreate" || nestedMap(nestedMap(nestedMap(k.claim, "spec"), "resources"), "requests")["storage"] != "2Gi" {
 		t.Fatal(runner.writes[0], k.claim)
 	}
@@ -84,7 +96,7 @@ func testPodHome(t *testing.T, db *platformstate.Store) {
 		}
 		args = append(args, "--set", "gatewayEdge.enabled=true", "--set-string", "gatewayEdge.publicAppOrigins[0]=https://app.example.com")
 		out, err := exec.CommandContext(t.Context(), "helm", args...).CombinedOutput()
-		if err != nil || !strings.Contains(string(out), "claimName: octogee-gateway-gw-pod-data") || !strings.Contains(string(out), "type: Recreate") {
+		if err != nil || !strings.Contains(string(out), "claimName: octogee-gateway-gw-pod-data") || !strings.Contains(string(out), "type: Recreate") || !strings.Contains(string(out), "10.0.0.10/32") || !strings.Contains(string(out), "10.0.0.11/32") {
 			t.Fatalf("pod chart %v %.400s", err, out)
 		}
 	}

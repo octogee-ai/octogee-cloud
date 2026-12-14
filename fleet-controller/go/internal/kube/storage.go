@@ -270,47 +270,52 @@ func ResolveAPIServerEgressCIDRs(ctx context.Context, client *Client) ([]string,
 		return nil, errors.New("Kubernetes client is required")
 	}
 	cidrs := map[string]struct{}{}
-	slicePath, pathErr := ResourcePath("discovery.k8s.io/v1", "EndpointSlice", "default", "")
-	if pathErr == nil {
-		var sliceList struct {
-			Items []struct {
-				Endpoints []struct {
-					Addresses []string `json:"addresses"`
-				} `json:"endpoints"`
-			} `json:"items"`
+	add := func(raw any) {
+		ip, _ := raw.(string)
+		if cidr, ok := hostIPToCIDR(ip); ok {
+			cidrs[cidr] = struct{}{}
 		}
-		if err := client.List(ctx, slicePath, map[string]string{"labelSelector": "kubernetes.io/service-name=kubernetes"}, &sliceList); err == nil {
-			for _, slice := range sliceList.Items {
-				for _, ep := range slice.Endpoints {
-					for _, ipStr := range ep.Addresses {
-						if cidr, cidrOK := hostIPToCIDR(ipStr); cidrOK {
-							cidrs[cidr] = struct{}{}
+	}
+	ep, found, epErr := client.GetResource(ctx, "v1", "Endpoints", "default", "kubernetes")
+	if found {
+		subsets, _ := ep["subsets"].([]any)
+		for _, row := range subsets {
+			sub, _ := row.(map[string]any)
+			addresses, _ := sub["addresses"].([]any)
+			for _, addr := range addresses {
+				obj, _ := addr.(map[string]any)
+				add(obj["ip"])
+			}
+		}
+	}
+	if len(cidrs) == 0 {
+		slicePath, pathErr := ResourcePath("discovery.k8s.io/v1", "EndpointSlice", "default", "")
+		if pathErr == nil {
+			var sliceList struct {
+				Items []struct {
+					Endpoints []struct {
+						Addresses []string `json:"addresses"`
+					} `json:"endpoints"`
+				} `json:"items"`
+			}
+			if err := client.List(ctx, slicePath, map[string]string{"labelSelector": "kubernetes.io/service-name=kubernetes"}, &sliceList); err == nil {
+				for _, slice := range sliceList.Items {
+					for _, ep := range slice.Endpoints {
+						for _, ipStr := range ep.Addresses {
+							add(ipStr)
 						}
 					}
 				}
 			}
 		}
 	}
+	svc, found, svcErr := client.GetResource(ctx, "v1", "Service", "default", "kubernetes")
+	if found {
+		spec, _ := svc["spec"].(map[string]any)
+		add(spec["clusterIP"])
+	}
 	if len(cidrs) == 0 {
-		ep, ok, epErr := client.GetResource(ctx, "v1", "Endpoints", "default", "kubernetes")
-		if epErr != nil {
-			return nil, epErr
-		}
-		if ok {
-			subsets, _ := ep["subsets"].([]any)
-			for _, sub := range subsets {
-				sm, _ := sub.(map[string]any)
-				addrs, _ := sm["addresses"].([]any)
-				for _, a := range addrs {
-					am, _ := a.(map[string]any)
-					if ipStr, _ := am["ip"].(string); ipStr != "" {
-						if cidr, cidrOK := hostIPToCIDR(ipStr); cidrOK {
-							cidrs[cidr] = struct{}{}
-						}
-					}
-				}
-			}
-		}
+		return nil, errors.Join(epErr, svcErr)
 	}
 	out := make([]string, 0, len(cidrs))
 	for c := range cidrs {
@@ -325,11 +330,8 @@ func hostIPToCIDR(raw string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	if addr.Is4() {
+	if addr.Is4() && addr.IsGlobalUnicast() {
 		return addr.String() + "/32", true
-	}
-	if addr.Is6() {
-		return addr.String() + "/128", true
 	}
 	return "", false
 }
@@ -360,20 +362,16 @@ func NewCachedAPIServerEgressResolver(client *Client, ttl time.Duration, now fun
 
 func (r *CachedAPIServerEgressResolver) Resolve(ctx context.Context) ([]string, error) {
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	if len(r.cidrs) > 0 && r.now().Sub(r.fetchedAt) < r.ttl {
 		out := slices.Clone(r.cidrs)
-		r.mu.Unlock()
 		return out, nil
 	}
-	r.mu.Unlock()
-
 	cidrs, err := ResolveAPIServerEgressCIDRs(ctx, r.client)
 	if err != nil {
 		return nil, err
 	}
-	r.mu.Lock()
 	r.cidrs = slices.Clone(cidrs)
 	r.fetchedAt = r.now()
-	r.mu.Unlock()
 	return cidrs, nil
 }

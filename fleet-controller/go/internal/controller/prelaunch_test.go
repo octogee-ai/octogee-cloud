@@ -50,7 +50,7 @@ func testOperatorPrelaunch(t *testing.T, db *platformstate.Store, id, key string
 	obs.Metadata.Name = "target"
 	obs.Metadata.UID = "dst"
 	obs.Metadata.Labels = map[string]string{"gateway-id": id}
-	opts, _, err := d.releaseOptions(*root, rel)
+	opts, _, err := d.releaseOptions(t.Context(), *root, rel)
 	check(err)
 	check(d.recordDeployment(ctx, *root, opts, false))
 	gw, edge := opts.ImageRepository+":"+tag, opts.GatewayEdgeImageRepository+":"+tag

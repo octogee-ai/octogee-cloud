@@ -419,6 +419,9 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 	deployments.registry, _ = authority.(*registryAuthority)
 	deployments.k8s = k8sClient
+	if k8sClient != nil {
+		deployments.apiEgress = kube.NewCachedAPIServerEgressResolver(k8sClient, 5*time.Minute, nowFn).Resolve
+	}
 	deployments.surge = &surge.SurgeRuntimeClient{PrivateKey: env["FLEET_CONTROLLER_PRIVATE_KEY"], Port: valueOr(env["FLEET_CONTROLLER_PORT"], "3003"), Now: nowFn}
 	deployments.beforeWrite = deployments.prepareGateway
 	deployments.record = deployments.recordDeployment
