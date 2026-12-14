@@ -796,6 +796,7 @@ type wsGatewayRPCClient struct {
 	token          string
 	deviceToken    string
 	proxyIdentity  map[string]string
+	proxyErr       error
 	connectTimeout time.Duration
 	callTimeout    time.Duration
 	scopes         []string
@@ -865,7 +866,47 @@ func readTokenFromOpenClawJson(configPath string, lookup func(string) string) st
 	return tok
 }
 
+// Match shared/types/openclaw-proxy-identity.ts. The WebSocket still
+// connects locally. Isolated gateways admit only the public API origin.
+func provisionerProxyHeaders(lookup func(string) string, address func() (string, error)) (map[string]string, error) {
+	invalid := errors.New("per-user proxy authentication requires API_PUBLIC_URL to be an HTTP(S) origin")
+	raw := strings.TrimSpace(lookup("API_PUBLIC_URL"))
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Hostname() == "" ||
+		(u.EscapedPath() != "" && u.EscapedPath() != "/") || u.RawQuery != "" || u.ForceQuery || strings.Contains(raw, "#") {
+		return nil, invalid
+	}
+	host := strings.ToLower(u.Hostname())
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil {
+			return nil, invalid
+		}
+		if !(u.Scheme == "https" && n == 443 || u.Scheme == "http" && n == 80) {
+			host += ":" + strconv.FormatUint(n, 10)
+		}
+	}
+	ip, err := address()
+	if err != nil {
+		return nil, err
+	}
+	return map[string]string{
+		OpenClawProxyUserHeader:        OpenClawProvisionerServiceIdentity,
+		OpenClawProxyAttestationHeader: OpenClawProxyAttestationValue,
+		"x-forwarded-for":              ip,
+		"x-forwarded-proto":            "https",
+		"origin":                       u.Scheme + "://" + host,
+	}, nil
+}
+
 func NewGatewayRPCClient(opts GatewayRPCOptions) GatewayRPCClient {
+	return newGatewayRPCClient(opts, inPodProxyClientAddress)
+}
+
+func newGatewayRPCClient(opts GatewayRPCOptions, address func() (string, error)) GatewayRPCClient {
 	lookup := opts.LookupEnv
 	if lookup == nil {
 		lookup = os.Getenv
@@ -899,33 +940,14 @@ func NewGatewayRPCClient(opts GatewayRPCOptions) GatewayRPCClient {
 	}
 	var token, deviceToken string
 	var proxyIdentity map[string]string
+	var proxyErr error
 	if opts.DeviceToken != "" {
 		deviceToken = opts.DeviceToken
 	} else if opts.Token != "" {
 		token = opts.Token
 	} else if opts.AllowLegacyGatewayTokenFallback {
 		if strings.TrimSpace(lookup("OPENCLAW_CONTROL_IDENTITY")) == "per-user" {
-			port := strings.TrimSpace(lookup("OPENCLAW_GATEWAY_PORT"))
-			if port == "" {
-				port = strings.TrimSpace(lookup("GATEWAY_PORT"))
-			}
-			if port == "" {
-				port = DefaultGatewayPort
-			}
-			origin := strings.TrimSpace(lookup("OPENCLAW_CONTROL_ORIGIN"))
-			if origin == "" {
-				origin = "http://127.0.0.1:" + port
-			}
-			ip, _ := inPodProxyClientAddress()
-			if ip == "" {
-				ip = "127.0.0.1"
-			}
-			proxyIdentity = map[string]string{
-				OpenClawProxyUserHeader:        OpenClawProvisionerServiceIdentity,
-				OpenClawProxyAttestationHeader: OpenClawProxyAttestationValue,
-				"x-forwarded-for":              ip,
-				"origin":                       origin,
-			}
+			proxyIdentity, proxyErr = provisionerProxyHeaders(lookup, address)
 		} else {
 			if envTok := lookup("OPENCLAW_GATEWAY_TOKEN"); envTok != "" {
 				token = envTok
@@ -939,6 +961,7 @@ func NewGatewayRPCClient(opts GatewayRPCOptions) GatewayRPCClient {
 		token:          token,
 		deviceToken:    deviceToken,
 		proxyIdentity:  proxyIdentity,
+		proxyErr:       proxyErr,
 		connectTimeout: connectTimeout,
 		callTimeout:    callTimeout,
 		scopes:         scopes,
@@ -964,6 +987,9 @@ func (w *wsGatewayRPCClient) resolveIdentity() (DeviceIdentity, error) {
 }
 
 func (w *wsGatewayRPCClient) openAndConnect(ctx context.Context) (*wsClientConn, error) {
+	if w.proxyErr != nil {
+		return nil, &OpenclawWireError{Code: "connect-failed", Message: w.proxyErr.Error()}
+	}
 	if w.proxyIdentity != nil {
 		if err := assertWorkspaceIdentityReady(w.lookupEnv); err != nil {
 			return nil, &OpenclawWireError{Code: "connect-failed", Message: err.Error()}
@@ -1043,18 +1069,11 @@ func (w *wsGatewayRPCClient) openAndConnect(ctx context.Context) (*wsClientConn,
 }
 
 func assertWorkspaceIdentityReady(lookup func(string) string) error {
-	envMap := map[string]string{
-		"OPENCLAW_CONTROL_IDENTITY": lookup("OPENCLAW_CONTROL_IDENTITY"),
-		"OPENCLAW_DIR":              lookup("OPENCLAW_DIR"),
-		"OPENCLAW_STATE_DIR":        lookup("OPENCLAW_STATE_DIR"),
-		"HOME":                      lookup("HOME"),
-		"GATEWAY_ID":                lookup("GATEWAY_ID"),
+	if !identity.WorkspaceIdentityReady(lookup) {
+		return errors.New("OpenClaw workspace identities are not initialized for this boot")
 	}
-	if strings.TrimSpace(envMap["OPENCLAW_CONTROL_IDENTITY"]) != "per-user" {
-		return nil
-	}
-	openclawDir := sysconfig.OpenClawDir(func(k string) string { return envMap[k] })
-	gatewayID := strings.TrimSpace(envMap["GATEWAY_ID"])
+	openclawDir := sysconfig.OpenClawDir(lookup)
+	gatewayID := strings.TrimSpace(lookup("GATEWAY_ID"))
 	claim, err := identity.ReadUserClaim(openclawDir, gatewayID)
 	if err != nil || claim == nil || !identity.IsUserOwnerUID(claim.OwnerUID) {
 		return errors.New("per-user workspace identity is unavailable")

@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/surgeopenclaw"
 )
 
@@ -125,12 +126,15 @@ func writeServerWSFrame(w io.Writer, opcode byte, payload []byte) error {
 	return nil
 }
 
-func serveMockGatewayWS(conn net.Conn, protocol int, onReq func(method string, params map[string]any) (bool, any, string)) {
+func serveMockGatewayWS(conn net.Conn, protocol int, onReq func(method string, params map[string]any) (bool, any, string), inspect ...func(http.Header)) {
 	defer func() { _ = conn.Close() }()
 	br := bufio.NewReader(conn)
 	httpReq, err := http.ReadRequest(br)
 	if err != nil {
 		return
+	}
+	for _, check := range inspect {
+		check(httpReq.Header)
 	}
 	wsKey := httpReq.Header.Get("Sec-WebSocket-Key")
 	h := sha1.Sum([]byte(wsKey + wsRFC6455GUID))
@@ -197,6 +201,76 @@ func TestGatewayRPCRefusesWrongProtocol(t *testing.T) {
 	defer func() { _ = rpc.Close() }()
 	if _, err = rpc.ConfigGet(t.Context()); err == nil || !strings.Contains(err.Error(), "unexpected gateway protocol") {
 		t.Fatalf("expected incompatible server hello, got %v", err)
+	}
+}
+
+func TestIsolatedPrelaunchRPC(t *testing.T) {
+	root := t.TempDir()
+	env := map[string]string{
+		"GATEWAY_CLASS": "isolated", "GATEWAY_ID": "gw", "OPENCLAW_DIR": root,
+		"OPENCLAW_CONTROL_IDENTITY": "per-user", "API_PUBLIC_URL": "http://localhost:3001/",
+		"OPENCLAW_CONTROL_ORIGIN": "https://ignored.invalid",
+	}
+	_, err := identity.WriteUserClaim(root, identity.UserClaimRecord{SchemaVersion: 1, GatewayID: "gw", BuilderSlug: "alice", OwnerUID: "u1", ClaimedAt: 1700000000000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"workspace-identity-boot", "workspace-identity-ready"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte("this-boot"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	headers := make(chan http.Header, 1)
+	opts := GatewayRPCOptions{LookupEnv: func(k string) string { return env[k] }, AllowLegacyGatewayTokenFallback: true,
+		DialContext: func(_ context.Context, _, address string) (net.Conn, error) {
+			if address != "127.0.0.1:18789" {
+				t.Fatal("RPC destination changed")
+			}
+			c, s := net.Pipe()
+			go serveMockGatewayWS(s, 4, func(method string, p map[string]any) (bool, any, string) {
+				return method == "octogee.brokerProfiles.materialize", map[string]any{"ok": true}, "unexpected RPC"
+			}, func(h http.Header) { headers <- h })
+			return c, nil
+		}}
+	address := func() (string, error) { return "192.0.2.10", nil }
+	rpc := newGatewayRPCClient(opts, address)
+	defer rpc.Close()
+	if err := rpc.BrokerProfilesMaterialize(t.Context(), []string{"octogee-alice-coach"}); err != nil {
+		t.Fatal(err)
+	}
+	h := <-headers
+	if h.Get("Origin") != "http://localhost:3001" || h.Get("X-Forwarded-Proto") != "https" || h.Get("X-Forwarded-For") != "192.0.2.10" || h.Get(OpenClawProxyUserHeader) != OpenClawProvisionerServiceIdentity || h.Get(OpenClawProxyAttestationHeader) != OpenClawProxyAttestationValue {
+		t.Fatal("isolated startup RPC headers disagree with the configured public origin and service identity")
+	}
+	opts.DialContext = func(context.Context, string, string) (net.Conn, error) {
+		t.Fatal("dialed without valid public origin or current boot identity")
+		return nil, io.ErrClosedPipe
+	}
+	for _, raw := range []string{"", "localhost:3001", "ws://localhost", "http://:3001", "https://user@example.invalid", "https://example.invalid/path", "https://example.invalid/?query", "https://example.invalid/#frag", "https://example.invalid:99999"} {
+		env["API_PUBLIC_URL"] = raw
+		c := NewGatewayRPCClient(opts)
+		err := c.BrokerProfilesMaterialize(t.Context(), []string{"octogee-alice-coach"})
+		c.Close()
+		if err == nil || !strings.Contains(err.Error(), "API_PUBLIC_URL") {
+			t.Fatal("missing rejection of invalid public origin")
+		}
+	}
+	env["API_PUBLIC_URL"] = "https://API.example.invalid:443"
+	if got, err := provisionerProxyHeaders(opts.LookupEnv, address); err != nil || got["origin"] != "https://api.example.invalid" {
+		t.Fatal("HTTPS origin not canonicalized")
+	}
+	noAddress := newGatewayRPCClient(opts, func() (string, error) { return "", io.ErrClosedPipe })
+	defer noAddress.Close()
+	if err := noAddress.BrokerProfilesMaterialize(t.Context(), []string{"octogee-alice-coach"}); err == nil {
+		t.Fatal("accepted missing pod address")
+	}
+	if err := os.WriteFile(filepath.Join(root, "workspace-identity-ready"), []byte("prior-boot"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c := newGatewayRPCClient(opts, address)
+	defer c.Close()
+	if err := c.BrokerProfilesMaterialize(t.Context(), []string{"octogee-alice-coach"}); err == nil {
+		t.Fatal("accepted prior boot")
 	}
 }
 
