@@ -784,7 +784,7 @@ func GitCommit(ctx context.Context, runner GitRunner, dir, message string, autho
 	seen := map[string]bool{}
 	var paths []string
 	for _, p := range strings.Split(changesOut, "\x00") {
-		if p != "" && !seen[p] {
+		if p != "" && !strings.HasSuffix(p, "/") && !seen[p] {
 			seen[p] = true
 			paths = append(paths, p)
 		}

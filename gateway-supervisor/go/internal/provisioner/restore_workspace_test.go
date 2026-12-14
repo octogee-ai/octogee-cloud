@@ -54,3 +54,50 @@ func TestRestoreRefusesUnsafeRepositoryConfig(t *testing.T) {
 		t.Fatalf("expected refusal, got %v", err)
 	}
 }
+
+func TestRestoreRefusesANestedRepositoryInTheIndex(t *testing.T) {
+	srv, git, fixture, _ := checkoutFixture(t)
+	lookup := func(k string) string {
+		if k == "GITEA_URL" {
+			return srv.URL
+		}
+		return ""
+	}
+	ctx := context.Background()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := &LifecycleService{OpenClawDir: dir, CustomersDir: filepath.Join(dir, "customers"), LookupEnv: lookup, Gitea: giteabroker.NewClient(giteabroker.ClientOptions{LookupEnv: lookup}), GatewayID: "gw-fixture", Runtime: NewRuntimeTracker()}
+	l.Gitea.SeedHTTPToken("alice", &giteabroker.HTTPToken{AuthorizationHeader: "Basic fixture", RemoteBaseURL: srv.URL, ExpiresAt: float64(time.Now().Add(time.Hour).UnixMilli())})
+	fenced := true
+	snap := &BrokerUserSnapshot{Slug: "alice", UID: "uid", GatewayID: l.GatewayID, RepoURL: srv.URL, RuntimeMutationFenced: &fenced, ProjectCheckoutScope: "workspace-only"}
+	snap.RestoreAuthority = &RestoreAuthority{UID: snap.UID, GatewayID: l.GatewayID, Slug: "alice", MigrationID: "migration", FreshRuntimeStores: true, Phase: "dispatched"}
+	if err := l.ensureWorkspaceRepo(ctx, snap); err != nil {
+		t.Fatal(err)
+	}
+	l.Runtime.MarkMounted("alice")
+	workspace := filepath.Join(l.CustomersDir, "alice")
+	nested := filepath.Join(workspace, "nested")
+	git(workspace, "init", "-q", "-b", "main", nested)
+	for name, data := range map[string]string{".gitattributes": "* filter=probe\n", "a.txt": "aaaa\n"} {
+		if err := os.WriteFile(filepath.Join(nested, name), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git(nested, "add", ".")
+	git(nested, "-c", "user.email=n@example.invalid", "-c", "user.name=n", "commit", "-qm", "nested")
+	git(workspace, "add", "nested")
+	marker := filepath.Join(dir, "filter-ran")
+	git(nested, "config", "filter.probe.clean", "touch "+marker+"; cat")
+	if err := os.WriteFile(filepath.Join(nested, "a.txt"), []byte("bbbb\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	err = l.restoreCommittedWorkspace(ctx, snap, map[string]string{"workspace": git(fixture, "rev-parse", "HEAD")}, func() error { return nil })
+	if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+		t.Fatalf("nested repository filter ran; restore returned %v", err)
+	}
+	if err == nil || !strings.Contains(err.Error(), "<gitlink:nested>") {
+		t.Fatalf("expected refusal, got %v", err)
+	}
+}

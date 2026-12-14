@@ -136,7 +136,7 @@ func (l *LifecycleService) restoreCheckout(ctx context.Context, slug, project, r
 		branch = "octogee-" + parts[1]
 	}
 	env := []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "GIT_NO_REPLACE_OBJECTS=1"}
-	guard := workspacegit.Checkout{MetadataRoot: filepath.Join(l.OpenClawDir, "git-metadata"), GitDir: metadata, Remote: remote, Branch: branch}
+	guard := workspacegit.Checkout{MetadataRoot: filepath.Join(l.OpenClawDir, "git-metadata"), GitDir: metadata, WorkTree: dir, Remote: remote, Branch: branch}
 	if err := guard.Verify(ctx, env); err != nil {
 		return err
 	}

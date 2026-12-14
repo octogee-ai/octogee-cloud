@@ -91,7 +91,7 @@ func (m *managedRepo) readReceipt() bool {
 func workspaceCommandEnv(ctx context.Context, dir, command string, env []string) ([]string, error) {
 	m, managed := customerCheckout(dir)
 	if !managed {
-		if err := workspacegit.VerifyLocalConfig(ctx, filepath.Join(dir, ".git"), env); err != nil {
+		if err := workspacegit.VerifyLocalConfig(ctx, dir, env); err != nil {
 			return nil, err
 		}
 		return env, nil
@@ -107,7 +107,7 @@ func workspaceCommandEnv(ctx context.Context, dir, command string, env []string)
 	if branch == "" {
 		branch = "main"
 	}
-	if err := (workspacegit.Checkout{MetadataRoot: m.metadataRoot, GitDir: m.metadata, Remote: remote, Branch: branch}).Verify(ctx, env); err != nil {
+	if err := (workspacegit.Checkout{MetadataRoot: m.metadataRoot, GitDir: m.metadata, WorkTree: dir, Remote: remote, Branch: branch}).Verify(ctx, env); err != nil {
 		return nil, err
 	}
 	if command != "ls-remote" && command != "push" && command != "fetch" {
