@@ -31,12 +31,14 @@ import (
 )
 
 const (
-	NeedsFullAttachFingerprint        = "__octogee_needs_full_attach__"
-	pendingCloneFingerprintPrefix     = "__octogee_pending_clone__:"
-	pendingImportFingerprintPrefix    = "__octogee_pending_import__:"
-	MountedMarkerFile                 = ".system/.mounted"
-	MigratingInPinFile                = ".system/.migrating-in"
-	MigratingInPinTTLMs               = 10 * 60 * 1000
+	NeedsFullAttachFingerprint     = "__octogee_needs_full_attach__"
+	pendingCloneFingerprintPrefix  = "__octogee_pending_clone__:"
+	pendingImportFingerprintPrefix = "__octogee_pending_import__:"
+	MountedMarkerFile              = ".system/.mounted"
+	MigratingInPinFile             = ".system/.migrating-in"
+	// Match MIGRATING_IN_PIN_TTL_MS in shared/types/fleet-controller.ts.
+	// Cover import, activation and verification even across a gateway restart.
+	MigratingInPinTTLMs               = int64((54*time.Minute + 30*time.Second) / time.Millisecond)
 	BrokerProfileRetryInterval        = 20 * time.Second
 	BrokerTokenRefreshSkew            = 5 * time.Minute
 	BrokerTokenRefreshFallback        = 23 * time.Hour

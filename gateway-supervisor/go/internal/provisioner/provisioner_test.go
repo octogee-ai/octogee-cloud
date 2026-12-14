@@ -704,3 +704,18 @@ func TestProjectAgentBindingIdentity(t *testing.T) {
 		}
 	}
 }
+
+func TestSharedImportEvictionWindow(t *testing.T) {
+	l := LifecycleService{CustomersDir: t.TempDir()}
+	now := time.Now()
+	// A slow transfer may legitimately still be waiting for cutover after
+	// 50 minutes. An abandoned pin must eventually stop protecting the home.
+	for slug, age := range map[string]time.Duration{"current": 50 * time.Minute, "expired": 55 * time.Minute} {
+		if err := WriteMigratingInPin(l.CustomersDir, slug, now.Add(-age).UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := l.GetEvictObservedSlugs(); len(got) != 1 || got[0] != "expired" {
+		t.Fatalf("eviction candidates = %v, want only expired", got)
+	}
+}
