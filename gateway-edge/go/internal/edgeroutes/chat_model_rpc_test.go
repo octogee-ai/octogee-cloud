@@ -19,7 +19,7 @@ func chatModelFixture() ChatModelConfig {
 		LocalGatewayID: func() string { return "gw-test" },
 		AuthMW:         func(next http.Handler) http.Handler { return withAuthUID("uid", next) },
 		LookupConversation: func(_ context.Context, gatewayID, uid, channelID, threadRootPostID string) (*ChatModelAccess, error) {
-			return &ChatModelAccess{AgentID: "octogee-test-coach", SessionKey: "agent:octogee-test-coach:mattermost:group:" + channelID}, nil
+			return &ChatModelAccess{AgentID: "octogee-alice-coach", SessionKey: "agent:octogee-alice-coach:mattermost:group:" + channelID}, nil
 		},
 	}
 }
