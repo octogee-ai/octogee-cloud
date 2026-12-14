@@ -10,9 +10,10 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/octogee-ai/octogee-cloud/core/go/modelcatalog"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/usersnapshot"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
-	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/modelcatalog"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
 
@@ -157,27 +158,13 @@ func (p ModelPicker) agent(w http.ResponseWriter, r *http.Request) {
 		if cfg != nil {
 			values = cfg.Value
 		}
-		ref := func(k, fallback string) string {
-			v := strField(values, k)
-			if modelcatalog.Labels[v] == "" {
-				return fallback
-			}
-			return v
-		}
-		primary := ref("builderAgentModelRef", "platform-openai/gpt-6.1-terra")
-		fallbacks := []string{}
-		if v, present := values["builderAgentFallbackModelRef"]; !present || v != nil {
-			if f := ref("builderAgentFallbackModelRef", "platform-openrouter/z-ai/glm-5.2"); f != primary {
-				fallbacks = append(fallbacks, f)
-			}
-		}
-		out := record{"modelAccess": access, "builderTools": true, "byosub": subscription, "subscriptionProviders": providers, "catalog": offerings(providers), "selections": selections, "platformDefault": record{"primary": primary, "fallbacks": fallbacks}}
+		house, builder := usersnapshot.ModelDials(values)
+		out := record{"modelAccess": access, "builderTools": true, "byosub": subscription, "subscriptionProviders": providers, "catalog": offerings(providers), "selections": selections, "platformDefault": builder}
 		if slug != "" {
 			out["coachAgentId"] = "octogee-" + slug + "-coach"
 		}
 		if access == "house_only" {
-			model := ref("freeTierModelRef", "platform-openai/gpt-6-luna")
-			out["lockedModel"] = record{"ref": model, "label": modelcatalog.Labels[model]}
+			out["lockedModel"] = record{"ref": house, "label": modelcatalog.Labels[house]}
 		}
 		server.WriteJSON(w, 200, out)
 		return

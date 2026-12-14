@@ -55,7 +55,7 @@ describe("gateway/openclaw.template.json — platform default model", () => {
 });
 
 it("keeps the Go platform picker and administrator model references aligned with the shared catalog", () => {
-  const catalog = JSON.parse(readFileSync(path.join(repoRoot, "platform-api/go/internal/modelcatalog/catalog.json"), "utf8")) as Record<string, unknown>[];
+  const catalog = JSON.parse(readFileSync(path.join(repoRoot, "core/go/modelcatalog/catalog.json"), "utf8")) as Record<string, unknown>[];
   expect(catalog.map(({ ref, provider, label, id, hidden }) => ({ ref, provider, label, id, hidden: hidden === true }))).toEqual(
     [...MODEL_CATALOG, ...VERTEX_MODEL_CATALOG].map((entry, index) => ({
       ref: modelRefForCatalogEntry(entry), provider: entry.provider, label: entry.label, id: entry.id,
