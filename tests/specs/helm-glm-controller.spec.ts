@@ -68,6 +68,7 @@ describe("glm-controller chart", () => {
     const deployment = findDoc(out, "Deployment", "glm-controller");
     const migration = findDoc(out, "Job", "platform-state-migrate");
 
+    expect(parse(deployment ?? "").metadata.annotations["octogee.com/desktop-publication-runtime"]).toBe("go");
     expect(deployment).toContain("name: PLATFORM_DB_HOST");
     expect(deployment).toContain("key: runtime-user");
     expect(deployment).not.toContain("key: migration-user");
@@ -94,15 +95,16 @@ describe("glm-controller chart", () => {
     });
   });
 
-  it("runs the migration from the directory the image and the package's start script build into", () => {
-    const migration = findDoc(helmTemplate({}), "Job", "platform-state-migrate");
+  it("runs migration and expiry through the native controller", () => {
+    const rendered = helmTemplate({ "global.platformState.expirySweepEnabled": "true" });
+    const migration = parse(findDoc(rendered, "Job", "platform-state-migrate") ?? "");
+    const expiry = parse(findDoc(rendered, "CronJob", "platform-state-expiry") ?? "");
+    const binary = "/usr/local/bin/octogee-fleet-controller";
+    expect(migration.spec.template.spec.containers[0].command).toEqual([binary, "migrate-platform-state"]);
+    expect(expiry.spec.jobTemplate.spec.template.spec.containers[0].command).toEqual([binary, "sweep-expired"]);
     const dockerfile = fs.readFileSync(path.join(REPO_ROOT, "fleet-controller/Dockerfile"), "utf8");
-    const start = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "fleet-controller/package.json"), "utf8")).scripts.start;
-
-    expect(start).toBe("node dist/fleet-controller/src/main.js");
-    expect(dockerfile).toContain("WORKDIR /app/fleet-controller\n");
-    expect(dockerfile).toContain('"node", "dist/fleet-controller/src/main.js"]');
-    expect(migration).toContain("dist/fleet-controller/src/platform-state-migrate.js");
+    expect(dockerfile).toContain('ENTRYPOINT ["/usr/local/bin/octogee-fleet-controller"]');
+    expect(dockerfile).not.toContain("ln -s " + binary);
   });
 
   it("keeps GCE disposal off independently of runtime selection and renders the reviewed contract", () => {

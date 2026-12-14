@@ -74,6 +74,23 @@ func TestDoctorRechecksCustodyAndAcknowledgesExactlyOnce(t *testing.T) {
 	step("doctor-current", "conflict", false)
 	b.UID = "uid"
 	step("doctor-current", "", false)
+	started, completed := int64(9), int64(25)
+	reason := "source repair is not ready; outcome remains fenced"
+	prior := &platformstate.OperationRecord{ID: "op", Status: "failed", Kind: "restart-gateway", StartedAt: &started, CompletedAt: &completed, Error: &reason, Input: Object{"gatewayId": gw, "sourceRecovery": input}}
+	assertPrior := func(want bool) {
+		t.Helper()
+		_, err := a.Predecessor(prior, fence, func(any) string { return "checksum" })
+		if (err == nil) != want {
+			t.Fatalf("predecessor acceptance want %v, got %v", want, err)
+		}
+	}
+	assertPrior(true)
+	completed = 19
+	assertPrior(false)
+	completed = 25
+	proof["gatewayImageId"] = "reg/gateway@sha256:" + strings.Repeat("c", 64)
+	assertPrior(false)
+	proof["gatewayImageId"] = "reg/gateway@" + digest
 	b.Verified = []any{"octogee-bob-coach"}
 	step("doctor-complete", "conflict", false)
 	b.Verified = []any{"octogee-alice-coach"}
@@ -81,6 +98,9 @@ func TestDoctorRechecksCustodyAndAcknowledgesExactlyOnce(t *testing.T) {
 	step("doctor-complete", "", false)
 	step("claim", "start", false)
 	step("healthy", "", false)
+	assertPrior(true)
+	prior.CancellationRequestedAt = &completed
+	assertPrior(false)
 	b.Release = "different"
 	step("healthy", "conflict", false)
 }

@@ -11,11 +11,11 @@ const workspaceYaml = read("pnpm-workspace.yaml");
 const scriptsPackageJson = readJson("gateway-supervisor/package.json");
 
 const serviceImagesWithIgnoredScripts = [
-  "fleet-controller/Dockerfile",
   "platform-api/Dockerfile",
 ];
 
 const goServiceImages = [
+  "fleet-controller/Dockerfile",
   "llm-broker/Dockerfile",
   "gateway-edge/Dockerfile",
 ];

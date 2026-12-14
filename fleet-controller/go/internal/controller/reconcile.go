@@ -1,0 +1,457 @@
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"net"
+	"net/http"
+	"reflect"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/convergence"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/heartbeat"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
+)
+
+func fleetURL(rt platformstate.FleetRegistryRecord, ns, port string) string {
+	host := "octogee-gateway-" + rt.GatewayID + "." + ns + ".svc.cluster.local"
+	if rt.Runtime != nil && *rt.Runtime == "gce-vm" && textField(rt.VM, "instanceName") != "" {
+		if ip := net.ParseIP(textField(rt.VM, "internalIp")); ip != nil {
+			host = ip.String()
+		}
+	}
+	return "http://" + net.JoinHostPort(host, port)
+}
+func textField(m map[string]any, key string) string { v, _ := m[key].(string); return v }
+func heartbeatReport(id, ns string, rec heartbeat.GatewayHeartbeatRecord) map[string]any {
+	if rec.MountedCustomers == nil {
+		rec.MountedCustomers = []string{}
+	}
+	raw, _ := json.Marshal(rec)
+	var report map[string]any
+	_ = json.Unmarshal(raw, &report)
+	report["internalUrl"] = "http://octogee-gateway-" + id + "." + ns + ".svc.cluster.local:18789"
+	return report
+}
+func sameHeartbeat(stored, next map[string]any, now int64) bool {
+	at, ok := stored["lastHeartbeatAt"].(float64)
+	if !ok || now < int64(at) || now-int64(at) >= 45000 {
+		return false
+	}
+	for key, val := range next {
+		v, ok := stored[key]
+		if !ok || !reflect.DeepEqual(v, val) {
+			return false
+		}
+	}
+	return true
+}
+
+type deploymentReconciler struct {
+	emit                      func(string)
+	apiEgress                 func(context.Context) ([]string, error)
+	initializeSharedConfig    func(context.Context, string, string, int64, int64) (string, error)
+	registry                  *registryAuthority
+	releaseEnvironment        string
+	routesMu                  sync.Mutex
+	k8s                       *kube.Client
+	surge                     *surge.SurgeRuntimeClient
+	vm                        compute.VmClient
+	runner                    helm.Runner
+	namespace, chart, chartFP string
+	env                       map[string]string
+	beforeWrite               func(context.Context, platformstate.GatewayRoot) error
+	record                    func(context.Context, platformstate.GatewayRoot, helm.UpsertInstanceOpts, bool) error
+	cache                     *kube.FleetInformerCache
+	store                     *platformstate.Store
+	now                       func() time.Time
+}
+
+func value(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+func (d *deploymentReconciler) releaseOptions(ctx context.Context, root platformstate.GatewayRoot, rel *platformstate.GatewayRelease) (helm.UpsertInstanceOpts, convergence.ReleasePayload, error) {
+	if rel == nil || rel.Release != root.DesiredRelease || rel.GatewayID != root.GatewayID || helm.CanonicalFingerprint(rel.Payload) != rel.PayloadHash {
+		return helm.UpsertInstanceOpts{}, convergence.ReleasePayload{}, errors.New("invalid release evidence")
+	}
+	var payload convergence.ReleasePayload
+	b, err := json.Marshal(rel.Payload)
+	if err != nil {
+		return helm.UpsertInstanceOpts{}, convergence.ReleasePayload{}, err
+	}
+	if err = json.Unmarshal(b, &payload); err != nil {
+		return helm.UpsertInstanceOpts{}, convergence.ReleasePayload{}, err
+	}
+	if p, ok := payload.ProfileImages["builder"]; ok && len(payload.ProfileImages) == 1 {
+		payload.ProfileImages["isolated"] = p
+	}
+	img, err := convergence.GatewayImageFor(root, payload)
+	if err != nil {
+		return helm.UpsertInstanceOpts{}, convergence.ReleasePayload{}, err
+	}
+	edge, _ := rel.Payload["gatewayEdgeImage"].(map[string]any)
+	edgeRepo, edgeTag := textField(edge, "imageRepository"), textField(edge, "imageTag")
+	if !imageTagPattern.MatchString(img.ImageTag) || !imageTagPattern.MatchString(edgeTag) || !strings.HasSuffix(payload.ImageRepository, "/octogee-gateway") || edgeRepo != strings.TrimSuffix(payload.ImageRepository, "/octogee-gateway")+"/gateway-edge" {
+		return helm.UpsertInstanceOpts{}, convergence.ReleasePayload{}, errors.New("invalid paired release images")
+	}
+	replicas := convergence.DesiredReplicas(root)
+	wait := false
+	opts := helm.UpsertInstanceOpts{Namespace: d.namespace, GatewayID: root.GatewayID, ImageRepository: img.ImageRepository, ImageTag: img.ImageTag, GatewayEdgeImageRepository: edgeRepo, GatewayEdgeImageTag: edgeTag, ServiceAccountName: helm.EffectiveGatewayServiceAccountName(root.GatewayID, value(root.ServiceAccountName)), GatewayContainerSecurityContext: root.GatewayContainerSecurityContext, UserAccess: root.BuilderAccess, ChartPath: d.chart, ValuesFile: d.env["GATEWAY_VALUES_FILE"], ChartFingerprint: d.chartFP, Profile: value(root.Profile), GatewayClass: root.GatewayClass, ImageProfile: convergence.ResolveGatewayImageProfile(root), SizingTier: value(root.SizingTier), Replicas: &replicas, GCPProject: value(root.GCPProject), KMSKeyName: d.env["OCTOGEE_KMS_KEY_NAME"], DeploymentTargetID: d.env["DEPLOYMENT_TARGET_ID"], DeploymentProjectID: d.env["GCP_PROJECT_ID"], GatewayServiceAccount: d.env["GATEWAY_SERVICE_ACCOUNT"], RollStrategy: "surge", WaitForReady: &wait}
+	if root.GatewayClass == "isolated" {
+		opts.RollStrategy = "recreate"
+		if d.apiEgress != nil {
+			cidrs, resolveErr := d.apiEgress(ctx)
+			if len(cidrs) > 0 {
+				opts.UserAccess = make(map[string]any, len(root.BuilderAccess)+1)
+				maps.Copy(opts.UserAccess, root.BuilderAccess)
+				opts.UserAccess["kubeApiServerEgressCidrs"] = cidrs
+			} else {
+				fallback := reflect.ValueOf(root.BuilderAccess["kubeApiServerEgressCidrs"])
+				if fallback.Kind() != reflect.Slice || fallback.Len() == 0 {
+					return helm.UpsertInstanceOpts{}, convergence.ReleasePayload{}, errors.Join(fmt.Errorf("isolated gateway %s has no API-server egress CIDRs", root.GatewayID), resolveErr)
+				}
+			}
+		}
+	}
+	if root.ServiceAccount != nil {
+		var spec kube.GatewayServiceAccountSpec
+		raw, err := json.Marshal(root.ServiceAccount)
+		if err != nil {
+			return helm.UpsertInstanceOpts{}, convergence.ReleasePayload{}, err
+		}
+		if err := json.Unmarshal(raw, &spec); err != nil {
+			return helm.UpsertInstanceOpts{}, convergence.ReleasePayload{}, err
+		}
+		opts.ServiceAccount = kube.WithoutGatewayWorkloadIdentity(&spec)
+	}
+	if root.Allocation != nil {
+		opts.EphemeralHomeGiB = root.Allocation.EphemeralHomeGiB
+	}
+	opts.DeploymentIntentFingerprint = convergence.GatewayDeploymentIntentFingerprint(opts)
+	return opts, payload, nil
+}
+func (d *deploymentReconciler) reconcilePod(ctx context.Context, root platformstate.GatewayRoot, rel *platformstate.GatewayRelease, current *helm.HelmInstance, rt *platformstate.FleetRegistryRecord, ready bool) error {
+	if root.RetirementClaim != nil || root.RuntimeRestartFence != nil || root.DesiredStatus == "retired" {
+		return nil
+	}
+	if root.DesiredStatus != "running" && root.DesiredStatus != "paused" && root.DesiredStatus != "draining" {
+		return errors.New("invalid gateway desired status")
+	}
+	opts, payload, err := d.releaseOptions(ctx, root, rel)
+	if err != nil {
+		return err
+	}
+	edgeRepo, edgeTag := opts.GatewayEdgeImageRepository, opts.GatewayEdgeImageTag
+	replicas := *opts.Replicas
+	var observed *convergence.ObservedHelmInstance
+	if current != nil {
+		observed = &convergence.ObservedHelmInstance{ImageRepository: current.Image.Repository, ImageTag: current.Image.Tag, Replicas: current.Replicas, ChartFingerprint: current.ChartFingerprint, DeploymentIntentFingerprint: current.DeploymentIntentFingerprint}
+		if current.GatewayEdgeImage != nil && (current.GatewayEdgeImage.ImageRepository != edgeRepo || current.GatewayEdgeImage.ImageTag != edgeTag) {
+			observed.ImageTag = ""
+		}
+	}
+	desiredFingerprint := opts.DeploymentIntentFingerprint
+	if observed != nil && !convergence.GatewayReleaseAuthorizesChartDrift(root) && observed.ChartFingerprint != "" {
+		comparison := opts
+		comparison.ChartFingerprint = observed.ChartFingerprint
+		desiredFingerprint = convergence.GatewayDeploymentIntentFingerprint(comparison)
+	}
+	action, err := convergence.PlanGatewayConvergence(convergence.GatewayConvergencePlanInput{Gateway: root, Artifact: &payload, Helm: observed, DesiredChartFingerprint: d.chartFP, DesiredDeploymentIntentFingerprint: desiredFingerprint, DeploymentReady: ready})
+	if err != nil {
+		return err
+	}
+	if ready && root.GatewayClass == "shared" && d.store != nil && (action.Kind == convergence.ActionMarkLive || action.Kind == convergence.ActionSteady) {
+		if err := d.activateShared(ctx, root); err != nil {
+			return err
+		}
+	}
+	switch action.Kind {
+	case convergence.ActionHoldMissingRelease, convergence.ActionHoldUnreleasedChart:
+		return errors.New(action.Error)
+	case convergence.ActionUpsert:
+		if root.GatewayClass == "isolated" && replicas > 0 && opts.EphemeralHomeGiB == nil && opts.HobbyCheckpoint == nil {
+			if err := d.ensurePodHome(ctx, root); err != nil {
+				return err
+			}
+		}
+		if root.GatewayClass == "shared" && d.store != nil {
+			if err := d.checkSharedWrite(ctx, root.GatewayID); err != nil {
+				return err
+			}
+		}
+		if err := d.beforeWrite(ctx, root); err != nil {
+			return err
+		}
+		if err := d.runner.UpsertInstance(ctx, opts); err != nil {
+			return err
+		}
+		return d.record(ctx, root, opts, false)
+	case convergence.ActionMarkLive:
+		return d.record(ctx, root, opts, true)
+	case convergence.ActionSteady:
+		if !ready && replicas > 0 && root.GatewayClass == "isolated" {
+			return d.admitHeldPod(ctx, root, rt, rel, opts)
+		}
+		if !ready && replicas > 0 && root.GatewayClass == "shared" {
+			return d.sharedReadiness(ctx, root, rel.Payload)
+		}
+		if ready && replicas > 0 && (rt == nil || rt.Lifecycle != "serving" || rt.Release != root.DesiredRelease) {
+			return d.record(ctx, root, opts, true)
+		}
+		return nil
+	default:
+		return fmt.Errorf("no verified deployment action for %q", action.Kind)
+	}
+}
+func (d *deploymentReconciler) checkWrite(ctx context.Context, root platformstate.GatewayRoot) error {
+	current, err := d.store.Gateways.GetRoot(ctx, root.GatewayID)
+	if err != nil {
+		return err
+	}
+	if current == nil || current.Revision != root.Revision || current.DesiredRelease != root.DesiredRelease {
+		return errors.New("gateway changed during observation")
+	}
+	return ctx.Err()
+}
+func (d *deploymentReconciler) recordDeployment(ctx context.Context, root platformstate.GatewayRoot, opts helm.UpsertInstanceOpts, live bool) error {
+	return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "controller.record-deployment"}, func(tx *platformstate.Store) error {
+		id := root.GatewayID
+		current, err := tx.Gateways.GetRoot(ctx, id)
+		if err != nil {
+			return err
+		}
+		if current == nil || current.Revision != root.Revision || !convergence.FleetControllerMayMarkGatewayLive(current, root.DesiredRelease) {
+			return errors.New("superseded release")
+		}
+		now := d.now().UnixMilli()
+		if live {
+			if err := tx.Gateways.PatchRoot(ctx, id, map[string]any{"liveRelease": root.DesiredRelease}, &platformstate.GatewayRootFence{Revision: root.Revision}); err != nil {
+				return err
+			}
+		}
+		available := 0
+		lifecycle := "provisioning"
+		if live && root.DesiredStatus != "paused" {
+			available = 1
+			lifecycle = "serving"
+		}
+		spec := map[string]any{"releaseName": helm.ReleaseNameForGateway(id), "deploymentName": "octogee-gateway-" + id, "gatewayServiceName": "octogee-gateway-" + id, "gatewayEdgeServiceName": "gateway-edge-" + id, "serviceAccountName": opts.ServiceAccountName, "imageRepository": opts.ImageRepository, "imageTag": opts.ImageTag, "replicas": *opts.Replicas, "availableReplicas": available, "lastAppliedAt": now}
+		base := initialRegistry(id, now)
+		base["release"], base["lifecycle"], base["helm"], base["runtime"] = root.DesiredRelease, lifecycle, spec, "cluster"
+		patch := map[string]any{"release": root.DesiredRelease, "helm": spec}
+		if live && root.DesiredStatus != "paused" {
+			patch["lifecycle"] = lifecycle
+		}
+		return tx.FleetRegistry.Upsert(ctx, id, base, patch)
+	})
+}
+func podReady(id string, pod kube.K8sObject, release map[string]any) bool {
+	observed, err := observeSurgePods(id, []kube.K8sObject{pod})
+	if err != nil || !observed[0].Ready {
+		return false
+	}
+	edge, _ := release["gatewayEdgeImage"].(map[string]any)
+	return observed[0].Image == textField(release, "imageRepository")+":"+textField(release, "imageTag") &&
+		observed[0].EdgeImage == textField(edge, "imageRepository")+":"+textField(edge, "imageTag")
+}
+func (d *deploymentReconciler) tick(ctx context.Context, pending pendingReleases) error {
+	if d.cache == nil {
+		return errors.New("gateway convergence needs Kubernetes observation")
+	}
+	if err := d.cache.SyncOnce(ctx); err != nil {
+		clear(pending)
+		return err
+	}
+	roots, err := d.store.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{})
+	if err != nil {
+		return err
+	}
+	current, err := d.runner.ReadDeployedInstances(ctx, d.namespace)
+	if err != nil {
+		return err
+	}
+	var keys *kube.ModelKeySecretEnsurer
+	if d.env["SECRET_STORE_BACKEND"] != "" || d.env["GATEWAY_MODEL_KEY_ISSUER_URL"] != "" {
+		source, err := d.credentialStore()
+		if err != nil {
+			return err
+		}
+		keys = &kube.ModelKeySecretEnsurer{Client: d.k8s, Source: source, IssueURL: d.env["GATEWAY_MODEL_KEY_ISSUER_URL"], RevokeURL: d.env["GATEWAY_MODEL_KEY_REVOKE_URL"], Bearer: d.env["GATEWAY_MODEL_KEY_ISSUER_BEARER_TOKEN"], HTTP: &http.Client{Timeout: parsePositiveDurationMs(d.env, "GATEWAY_MODEL_KEY_ISSUER_TIMEOUT_MS", 10*time.Second), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	}
+	var errs []error
+	for _, root := range convergence.OrderGatewaysForConvergence(roots) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		release, _ := d.cache.ReadHelmRelease(helm.ReleaseNameForGateway(root.GatewayID))
+		if hold, err := d.holdPending(ctx, root, release, pending); hold {
+			if err != nil {
+				errs = append(errs, fmt.Errorf("%s pending Helm recovery: %w", root.GatewayID, err))
+			}
+			continue
+		}
+		if inst, ok := current[root.GatewayID]; ok && release != nil && release.Status == "failed" {
+			inst.Image.Tag = ""
+			current[root.GatewayID] = inst
+		}
+		if root.DesiredStatus == "retired" || root.RuntimeRestartFence != nil || root.RetirementClaim != nil {
+			continue
+		}
+		if keys != nil {
+			if _, err := keys.Sync(ctx, d.namespace, root.GatewayID, value(root.OwnerUID), root.GatewayClass == "isolated", func() error { return d.checkWrite(ctx, root) }); err != nil {
+				errs = append(errs, fmt.Errorf("%s model projection: %w", root.GatewayID, err))
+				continue
+			}
+		}
+		if err := d.reconcile(ctx, root, current); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", root.GatewayID, err))
+		}
+	}
+	if err := d.syncEdgeIngress(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("fleet ingress: %w", err))
+	}
+	if err := d.publishVMRoutes(ctx); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+func (d *deploymentReconciler) reconcile(ctx context.Context, root platformstate.GatewayRoot, current map[string]helm.HelmInstance) error {
+	id := root.GatewayID
+	_, installed := current[id]
+	pods := d.cache.ListGatewayPods(id)
+	rt, err := d.stampRuntime(ctx, root, installed || len(pods) > 0)
+	if err != nil {
+		return err
+	}
+	if rt == nil || rt.Runtime == nil {
+		return errors.New("gateway runtime stamp lost")
+	}
+	if *rt.Runtime == "gce-vm" {
+		return d.observeVM(ctx, root, rt)
+	}
+	rel, err := d.store.Gateways.GetRelease(ctx, id, root.DesiredRelease)
+	if err != nil {
+		return err
+	}
+	if rel == nil {
+		return convergence.ErrMissingReleasePayload
+	}
+	var observed *helm.HelmInstance
+	if item, ok := current[id]; ok {
+		observed = &item
+	}
+	if err := d.recordClusterObservation(ctx, rt, pods); err != nil {
+		return err
+	}
+	desired, available, ready, ok := d.cache.ReadDeploymentReplicas("octogee-gateway-" + id)
+	if root.DesiredStatus == "paused" && observed != nil && observed.Replicas != nil && *observed.Replicas == 0 && (!ok || desired != 0 || available != 0 || len(pods) != 0) {
+		return errors.New("waiting for paused deployment to drain")
+	}
+	proof := rel.Payload
+	if convergence.ResolveGatewayImageProfile(root) == "isolated" {
+		if p, ok := proof["profileImages"].(map[string]any); ok {
+			iso, ok := p["isolated"].(map[string]any)
+			if !ok {
+				iso, ok = p["builder"].(map[string]any)
+			}
+			if ok {
+				proof = map[string]any{"imageRepository": iso["imageRepository"], "imageTag": iso["imageTag"], "gatewayEdgeImage": rel.Payload["gatewayEdgeImage"]}
+			}
+		}
+	}
+	ready = ready && ok && len(pods) == 1 && podReady(id, pods[0], proof)
+	return d.reconcilePod(ctx, root, rel, observed, rt, ready)
+}
+
+func (d *deploymentReconciler) recordClusterObservation(ctx context.Context, rt *platformstate.FleetRegistryRecord, pods []kube.K8sObject) error {
+	if rt == nil || value(rt.Runtime) == "gce-vm" {
+		return nil
+	}
+	status := "missing"
+	ready := 0
+
+	for _, pod := range pods {
+
+		if podConditionReady(pod) {
+			ready++
+		}
+	}
+	if len(pods) > 0 {
+		status = "not-ready"
+	}
+	if ready > 0 {
+		status = "ready"
+	}
+	diag := kube.GatewayPodDiagnostics{}
+	if d.cache != nil {
+		snapshot, ok := d.cache.ReadGatewayPodDiagnostics(rt.GatewayID)
+		if !ok {
+			return nil
+		}
+		diag = *snapshot
+	} else {
+		diag = kube.BuildGatewayPodDiagnostics(pods, nil, nil, d.now().UnixMilli())
+		diag.ReplicaSets = nil
+	}
+	return d.recordPodPlacements(ctx, rt, status, ready, diag)
+}
+
+func (d *deploymentReconciler) recordPodPlacements(ctx context.Context, rt *platformstate.FleetRegistryRecord, status string, ready int, diag kube.GatewayPodDiagnostics) error {
+	prev := rt.Kubernetes
+	now := d.now().UnixMilli()
+	at := number(prev["observedAt"])
+	var previous []kube.GatewayPodPlacement
+	var history *kube.GatewayPodReplacements
+	if data, err := json.Marshal(prev["pods"]); err == nil && json.Unmarshal(data, &previous) != nil {
+		previous = nil
+	}
+	if data, err := json.Marshal(rt.PodReplacements); err == nil && json.Unmarshal(data, &history) != nil {
+		history = nil
+	}
+	placements, next, losses := kube.NewPodReplacementTracker(0).Reconcile(previous, history, diag, now)
+	if reflect.DeepEqual(placements, previous) && reflect.DeepEqual(history, next) && prev["status"] == status && number(prev["readyPods"]) == int64(ready) && number(prev["totalPods"]) == int64(diag.TotalPods) && at <= now && now-at < 120000 {
+		return nil
+	}
+	observation := map[string]any{"status": status, "readyPods": ready, "totalPods": diag.TotalPods, "observedAt": now}
+	if placements != nil {
+		observation["pods"] = placements
+	}
+	patch := map[string]any{"kubernetes": observation}
+	if next != nil && !reflect.DeepEqual(history, next) {
+		patch["podReplacements"] = next
+	}
+	if err := d.store.FleetRegistry.Patch(ctx, rt.GatewayID, patch, &platformstate.FleetRegistryFence{Revision: rt.Revision}); err != nil {
+		return err
+	}
+	if d.emit != nil {
+		for _, lost := range losses {
+			raw, _ := json.Marshal(map[string]any{"schema": "octogee.gateway-pod-replacement.v1", "recordType": "gateway_pod_replacement", "gatewayId": rt.GatewayID, "observedAt": time.UnixMilli(now).UTC().Format(time.RFC3339Nano), "namespace": d.namespace, "podName": lost.Name, "vacatedPodUid": lost.UID, "replicaSetUid": value(lost.ReplicaSetUID), "nodeName": valueOr(value(lost.NodeName), "unknown"), "instanceId": valueOr(value(lost.InstanceID), "unknown"), "nodePool": valueOr(value(lost.NodePool), "unknown"), "total": next.Total})
+			d.emit(string(raw))
+		}
+	}
+	return nil
+}
+
+func (d *deploymentReconciler) installedSharedRelease(ctx context.Context, root platformstate.GatewayRoot, release platformstate.GatewayRelease) bool {
+	if d.runner == nil || root.GatewayClass != "shared" || root.LiveRelease == nil || *root.LiveRelease != release.Release {
+		return false
+	}
+	opts, _, err := d.releaseOptions(ctx, root, &release)
+	if err != nil {
+		return false
+	}
+	selection, matched, err := convergence.VerifySharedReleaseSelection(ctx, d.runner, d.namespace, root.GatewayID, opts, true)
+	return err == nil && matched && selection != nil && selection.Payload.ImageRepository == opts.ImageRepository && selection.Payload.ImageTag == opts.ImageTag
+}

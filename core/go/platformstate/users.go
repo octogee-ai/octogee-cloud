@@ -446,6 +446,14 @@ func (r *UsersRepo) ListByGateway(ctx context.Context, gatewayID string, filter 
 	return decodeUserRows(rows)
 }
 
+func (r *UsersRepo) ListPendingPlacement(ctx context.Context) ([]PlatformUserRecord, error) {
+	rows, err := SelectRecords(ctx, r.session, "builders.records.listPendingPlacement", selectUsersSQL+" WHERE b.admitted AND (b.activation_lease->>'status' IN ('requested','provisioning','activating','returning') OR (b.activation_lease->>'status'='active' AND b.activation_lease->>'returnRequestedAt' IS NOT NULL)) ORDER BY b.uid")
+	if err != nil {
+		return nil, err
+	}
+	return decodeUserRows(rows)
+}
+
 func (r *UsersRepo) ListAdmitted(ctx context.Context) ([]PlatformUserRecord, error) {
 	rows, err := SelectRecords(ctx, r.session, "builders.records.listAdmitted", selectUsersSQL+" WHERE b.admitted ORDER BY b.uid")
 	if err != nil {

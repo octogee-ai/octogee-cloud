@@ -1,0 +1,227 @@
+package adminapi
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"reflect"
+	"slices"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+)
+
+const (
+	placementSource = "continuous-placement-policy"
+	leaseSource     = "builder-activation-lease"
+	placementActor  = "glm-controller-placement-policy"
+)
+
+type PlacementMove struct {
+	UID, Slug, From, To, ID, Source string
+	Expected                        int64
+	Drain                           bool
+	Pair                            string
+}
+
+func SharedDrainMove(a platformstate.GatewayAssignment, to string, limit int64) PlacementMove {
+	id := "placement-" + helm.CanonicalFingerprint([]any{a.UID, a.Slug, a.GatewayID, to, a.Epoch})[:32]
+	return PlacementMove{UID: a.UID, Slug: a.Slug, From: a.GatewayID, To: to, ID: id, Source: placementSource, Expected: limit, Drain: true, Pair: to}
+}
+func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now int64, dry, client bool) (string, error) {
+	p := placementRequest{uid: m.UID, slug: m.Slug, id: m.To, first: true, expected: m.Expected}
+	refuse := func(msg string) (string, error) { return "", p.refuse("assignment-changed", msg) }
+	if client {
+		if err := checkClientPlacement(ctx, tx); err != nil {
+			return "", err
+		}
+	} else {
+		cfg, err := tx.Config.GetOrchestrator(ctx)
+		if err != nil {
+			return "", err
+		}
+		if placementOwnership(cfg)["phase"] != "fleet-controller" {
+			return refuse("placement owner changed")
+		}
+	}
+	u, err := tx.Users.Get(ctx, m.UID)
+	if err != nil {
+		return "", err
+	}
+	if u == nil || ptrStringValue(u.Slug) != m.Slug || u.OpenClaw.ManagedBy == "operator" {
+		return refuse("placement owner or slug changed")
+	}
+	source, err := tx.Gateways.GetRoot(ctx, m.From)
+	if err != nil {
+		return "", err
+	}
+	target, err := tx.Gateways.GetRoot(ctx, m.To)
+	if err != nil {
+		return "", err
+	}
+	if source == nil || target == nil || source.RetirementClaim != nil || target.RetirementClaim != nil || source.RuntimeRestartFence != nil || target.RuntimeRestartFence != nil || effectiveShard(source.AgentStoreShardID) != effectiveShard(u.AgentStoreShardID) || effectiveShard(target.AgentStoreShardID) != effectiveShard(u.AgentStoreShardID) {
+		return refuse("migration gateway or store cell changed")
+	}
+	if m.Drain {
+		scaler, err := tx.ControllerState.GetSharedPoolScaler(ctx)
+		if err != nil {
+			return "", err
+		}
+		paired := ""
+		if scaler != nil {
+			for _, r := range scaler.Replacements {
+				if r["sourceGatewayId"] == m.From {
+					if paired != "" || asString(r["targetGatewayId"]) == "" {
+						return refuse("invalid drain pairing")
+					}
+					paired = asString(r["targetGatewayId"])
+				}
+			}
+		}
+		if source.DesiredStatus != "draining" || target.DesiredStatus != "running" || paired != m.Pair || paired != "" && paired != m.To {
+			return refuse("shared drain replacement changed")
+		}
+	}
+	input := map[string]any{"uid": m.UID, "userSlug": m.Slug, "fromGatewayId": m.From, "toGatewayId": m.To, "source": m.Source}
+	prior, err := tx.Journal.GetOperation(ctx, m.ID)
+	if err != nil {
+		return "", err
+	}
+	if prior != nil {
+		if prior.Kind != "migrate-user" || ptrStringValue(prior.CreatedBy) != placementActor || ptrStringValue(prior.Origin) != "automatic" || ptrStringValue(prior.GatewayID) != m.To || ptrStringValue(prior.InputUID) != m.UID || !reflect.DeepEqual(input, prior.Input) || prior.CancellationRequestedAt != nil || prior.SupersededBy != nil || !slices.Contains([]string{"pending", "running", "succeeded"}, prior.Status) {
+			return refuse("existing migration requires recovery")
+		}
+		return "already-enqueued", nil
+	}
+	if err := p.eligible(u); err != nil {
+		return "", err
+	}
+	if u.Gateway == nil || u.Gateway.GatewayID != m.From || u.OpenClaw.Status != "complete" || source.LiveRelease == nil || *source.LiveRelease != source.DesiredRelease || target.LiveRelease == nil || *target.LiveRelease != target.DesiredRelease || target.DesiredStatus != "running" {
+		return refuse("migration endpoints not settled")
+	}
+	if u.Fences.PendingNativeSchedulerRetirement != nil {
+		if m.Source != placementSource || source.GatewayClass != "shared" || target.GatewayClass != "shared" {
+			return refuse("scheduler retirement pending")
+		}
+		confirmed, err := ConfirmedSchedulerRetirement(ctx, tx, *u)
+		if err != nil {
+			return "", err
+		}
+		if !confirmed {
+			return refuse("scheduler retirement unconfirmed")
+		}
+	}
+	rows, err := tx.Gateways.ListAssignmentsForUID(ctx, m.UID)
+	if err != nil {
+		return "", err
+	}
+	if len(rows) != 1 || rows[0].GatewayID != m.From || rows[0].Slug != m.Slug || rows[0].State != "serving" || rows[0].Epoch < 0 {
+		return refuse("source assignment changed")
+	}
+	ops, err := tx.Journal.ListOperationsForUID(ctx, m.UID, "", []string{"pending", "running"})
+	if err != nil {
+		return "", err
+	}
+	if len(ops) > 0 {
+		return refuse("another owner operation is active")
+	}
+	l := u.ActivationLease
+	switch m.Source {
+	case placementSource:
+		if source.GatewayClass != "shared" || target.GatewayClass != "shared" || !slices.Contains([]string{"running", "draining"}, source.DesiredStatus) || len(l) > 0 && (l["status"] != "parked" || l["pendingDemand"] != nil) || m.ID != SharedDrainMove(rows[0], m.To, 0).ID {
+			return refuse("continuous placement requires the current shared assignment")
+		}
+	case leaseSource:
+		gen, ok := parseJSONNumberInt64(l["generation"])
+		if !ok || gen < 1 || asString(l["leaseId"]) == "" {
+			return refuse("lease identity unavailable")
+		}
+		isolated := target
+		if source.GatewayClass == "isolated" && target.GatewayClass == "shared" {
+			isolated = source
+			if l["status"] != "returning" || m.ID != fmt.Sprintf("builder-return-%s-g%d", m.From, gen) || l["returnOperationId"] != m.ID {
+				return refuse("lease return changed")
+			}
+		} else if source.GatewayClass == "shared" && target.GatewayClass == "isolated" {
+			epoch, ok := parseJSONNumberInt64(l["sourceAssignmentEpoch"])
+			if !ok || epoch != int64(rows[0].Epoch) || l["sourceGatewayId"] != m.From || !slices.Contains([]string{"provisioning", "activating"}, asString(l["status"])) || m.ID != fmt.Sprintf("builder-activate-%s-g%d", m.To, gen) || l["activationOperationId"] != nil && l["activationOperationId"] != m.ID {
+				return refuse("lease activation changed")
+			}
+			occupants, err := tx.Gateways.ListAssignments(ctx, m.To, 0)
+			if err != nil {
+				return "", err
+			}
+			if len(occupants) > 0 {
+				return refuse("isolated gateway is occupied")
+			}
+		} else {
+			return refuse("lease migration must transfer shared and isolated")
+		}
+		a := isolated.Allocation
+		if l["targetGatewayId"] != isolated.GatewayID || ptrStringValue(isolated.OwnerUID) != m.UID || ptrStringValue(isolated.BuilderSlug) != m.Slug || a == nil || int64(a.Generation) != gen || a.LeaseID != l["leaseId"] || a.ClaimedByUID != m.UID {
+			return refuse("isolated owner changed")
+		}
+	default:
+		return refuse("unknown placement source")
+	}
+	if target.GatewayClass == "shared" {
+		if m.Drain {
+			if err := checkHeldDrainMove(ctx, tx, m, rows[0], now); err != nil {
+				return "", err
+			}
+		}
+		if exclusion, err := tx.Journal.GetAudit(ctx, auditDocumentID(exclusionKind+":"+u.UID)); err != nil {
+			return "", err
+		} else if exclusion != nil && (exclusion["status"] != "completed" || rebuildMap(exclusion["target"])["targetGatewayId"] == m.To) {
+			return refuse("owner is held for Native target recovery")
+		}
+		if err := p.checkLoad(ctx, tx, target, now); err != nil {
+			return "", err
+		}
+	}
+	if !dry {
+		if err := tx.Journal.CreateOperation(ctx, map[string]any{"id": m.ID, "kind": "migrate-user", "status": "pending", "origin": "automatic", "createdBy": placementActor, "createdAt": now, "input": input, "steps": []any{}, "gatewayId": m.To, "inputUid": m.UID}); err != nil {
+			return "", err
+		}
+	}
+	return "created", nil
+}
+func (m PlacementMove) Enqueue(ctx context.Context, db *platformstate.Store, now int64, dry, client bool) (map[string]any, error) {
+	var outcome string
+	err := db.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.placement.enqueue-migration", ReadOnly: dry}, func(tx *platformstate.Store) error {
+		var err error
+		outcome, err = m.apply(ctx, tx, now, dry, client)
+		return err
+	})
+	return map[string]any{"operationId": m.ID, "outcome": outcome}, err
+}
+func handlePlacementMove(deps *ServerDeps) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		body, err := decodeJSONObjectBody(r)
+		expected, ok := parseJSONNumberInt64(body["expectedTargetUsersAtMost"])
+		m := PlacementMove{UID: r.PathValue("uid"), Slug: asString(body["slug"]), From: asString(body["fromGatewayId"]), To: asString(body["toGatewayId"]), Source: asString(body["source"]), ID: asString(body["operationId"]), Expected: expected}
+		if err != nil || !ok || expected < 0 || expected > 9007199254740991 || !slices.Contains([]string{placementSource, leaseSource}, m.Source) || !isValidGatewayID(m.From) || !isValidGatewayID(m.To) || m.From == m.To || !isValidSlug(m.Slug) || !isValidAddressableID(m.ID) || body["durableRecovery"] != nil {
+			writeJSON(w, 400, map[string]any{"error": "invalid placement migration request"})
+			return
+		}
+		change := map[string]any{"kind": "enqueue-placement-migration", "uid": m.UID, "builderSlug": m.Slug, "fromGatewayId": m.From, "toGatewayId": m.To, "operationId": m.ID, "source": m.Source, "expectedTargetUsersAtMost": expected}
+		if raw, ok := body["sharedDrain"]; ok {
+			drain, _ := raw.(map[string]any)
+			pair, present := drain["pairedTargetGatewayId"]
+			if m.Source != placementSource || !present || pair != nil && !isValidGatewayID(asString(pair)) {
+				writeJSON(w, 400, map[string]any{"error": "invalid drain pairing"})
+				return
+			}
+			m.Drain, m.Pair = true, asString(pair)
+			change["sharedDrain"] = drain
+		}
+		input := MutationInput{Req: r, What: "enqueue placement migration", Why: "placement automation (" + m.Source + ")", Target: map[string]any{"gatewayId": m.To, "uid": m.UID}, PreActionStatus: map[string]any{"fromGatewayId": m.From, "expectedTargetUsersAtMost": expected}, Mutation: change}
+		respondMutationOutcome(w, r, deps.Auditor, input, 200, func() (bool, int, any, error) {
+			_, err := m.Enqueue(r.Context(), deps.Store, deps.Now().UnixMilli(), true, true)
+			return false, 0, nil, err
+		}, func(_ AuditClaim) (map[string]any, MutationClassification, error) {
+			out, err := m.Enqueue(r.Context(), deps.Store, deps.Now().UnixMilli(), false, true)
+			return out, MutationClassification{}, err
+		})
+	}
+}

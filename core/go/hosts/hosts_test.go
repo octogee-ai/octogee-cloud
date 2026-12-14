@@ -173,3 +173,55 @@ func TestGiteaGitHostIssueHTTPTokenAndKeys(t *testing.T) {
 		t.Fatalf("HoldsKey: held=%v err=%v", held, err)
 	}
 }
+
+func TestGatewaySweepProtectsLiveLegacyAndUnmanagedKeys(t *testing.T) {
+	now := time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC)
+	public := func() string {
+		pub, _, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		key, err := ssh.NewPublicKey(pub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key)))
+	}
+	live, expired := public(), public()
+	old := now.Add(-time.Hour).Format(time.RFC3339)
+	keys := []giteaPublicKey{
+		{ID: 1, Title: BuildGatewayKeyTitle("gw/pod"), Key: live, CreatedAt: old},
+		{ID: 2, Title: GatewayKeyTitle, Key: live + " alias", CreatedAt: old},
+		{ID: 3, Title: BuildGatewayKeyTitle("gw/gone"), Key: expired, CreatedAt: old},
+		{ID: 4, Title: "personal", Key: expired, CreatedAt: old},
+		{ID: 5, Title: GatewayKeyTitle, Key: expired, CreatedAt: now.Format(time.RFC3339)},
+		{ID: 6, Title: GatewayKeyTitle, Key: expired},
+	}
+	var retired []string
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /admin/users":
+			io.WriteString(w, `[{"login":"operator"},{"login":"ws-alice"}]`)
+		case "GET /users/ws-alice/keys":
+			_ = json.NewEncoder(w).Encode(keys)
+		case "DELETE /admin/users/ws-alice/keys/3":
+			retired = append(retired, r.URL.Path)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Error("unexpected request", r.Method, r.URL.Path)
+			w.WriteHeader(400)
+		}
+	}))
+	defer api.Close()
+	host, err := NewGiteaGitHost(GitHostConfig{APIBaseURL: api.URL, Token: func() string { return "fixture" }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cursor GatewaySweep
+	for i, mode := range []string{"dry-run", "enforce"} {
+		n, err := host.SweepGatewayKeys(t.Context(), &cursor, map[string]bool{"gw/pod": true}, now.Add(-10*time.Minute), mode)
+		if err != nil || n != 1 || len(retired) != i {
+			t.Fatalf("%s: %v %d %v", mode, err, n, retired)
+		}
+	}
+}

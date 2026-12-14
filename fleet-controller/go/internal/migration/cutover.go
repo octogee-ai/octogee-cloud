@@ -1,0 +1,207 @@
+package migration
+
+import (
+	"context"
+	"errors"
+	"reflect"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+)
+
+type CutoverState struct {
+	Source, Target   platformstate.GatewayRoot
+	User             platformstate.PlatformUserRecord
+	Op               platformstate.OperationRecord
+	SourceAssignment platformstate.GatewayAssignment
+	TargetAssignment *platformstate.GatewayAssignment
+	Stores           []platformstate.AgentStoreRecord
+	Projects         []platformstate.WorkspaceProject
+	Transfer         platformstate.ScheduleTransfer
+}
+
+func PlanSharedCutover(in HandoffRequest, s CutoverState, now int64) (platformstate.GatewayAssignment, []platformstate.AgentStoreRecord, error) {
+	var empty platformstate.GatewayAssignment
+	a, u, op := s.SourceAssignment, s.User, s.Op
+	if now <= 0 || in.From == in.To || in.Epoch < 0 || in.UID == "" || in.OperationID == "" || in.MigrationID == "" || len(in.Anchors) == 0 || in.ClaimStartedAt < 1 || in.ClaimStartedAt > now || op.ID != in.OperationID || op.Status != "running" || op.Kind != "migrate-user" || op.StartedAt == nil || *op.StartedAt != in.ClaimStartedAt || op.CancellationRequestedAt != nil || op.CutoverCommittedAt != nil || op.UserMigrationV2 != nil || op.Input["uid"] != in.UID || op.Input["userSlug"] != in.Slug || op.Input["fromGatewayId"] != in.From || op.Input["toGatewayId"] != in.To {
+		return empty, nil, errors.New("migration claim changed")
+	}
+	for _, r := range []platformstate.GatewayRoot{s.Source, s.Target} {
+		if !moveGateway(r, in) || r.RetirementClaim != nil || r.RuntimeRestartFence != nil || r.LiveRelease == nil || *r.LiveRelease != r.DesiredRelease || r.DesiredRelease < 1 || !reflect.DeepEqual(r.AgentStoreShardID, u.AgentStoreShardID) {
+			return empty, nil, errors.New("shared release or shard changed")
+		}
+	}
+	if s.Source.GatewayID != in.From || s.Source.DesiredStatus != "draining" && s.Source.DesiredStatus != "running" || s.Target.GatewayID != in.To || s.Target.DesiredStatus != "running" || s.Source.DesiredRelease != in.FromRelease || s.Target.DesiredRelease != in.ToRelease {
+		return empty, nil, errors.New("gateway unavailable for cutover")
+	}
+	if a.State != "quiescing" || a.UID != in.UID || a.Slug != in.Slug || a.Epoch != in.Epoch || a.GatewayID != in.From || a.UpdatedByOperationID == nil || *a.UpdatedByOperationID != in.OperationID || s.TargetAssignment != nil {
+		return empty, nil, errors.New("assignment custody changed")
+	}
+	if u.UID != in.UID || u.Slug == nil || *u.Slug != in.Slug || u.Gateway == nil || u.Gateway.GatewayID != in.From || u.OpenClaw.Status != "complete" || u.Fences.SourceTransferFence != nil || u.Fences.RestoreFence != nil || u.Fences.Migration["operationId"] != op.ID || u.Fences.Migration["state"] != "moving" || !validMoveOwner(in, s.Source, s.Target, u, op) {
+		return empty, nil, errors.New("user migration ownership changed")
+	}
+	tr := s.Transfer
+	if tr.UID != in.UID || tr.MigrationID != in.MigrationID || tr.SourceGatewayID != in.From || tr.TargetGatewayID != in.To || tr.Slug != in.Slug || tr.RestoredTo != "" || tr.SnapshotAt < 1 || tr.Records == nil || tr.Skipped == nil || len(tr.Skipped) != 0 || (tr.NativeExport != nil) != (in.ReturnInstance != "") || in.ReturnInstance != "" && tr.NativeExport["operationId"] != op.SchedulerHandoff["migrationId"] {
+		return empty, nil, errors.New("durable scheduler snapshot required")
+	}
+	anchors := map[string]SourceAnchor{}
+	for _, ref := range in.Anchors {
+		if ref.UID != in.UID || ref.Slug != in.Slug || ref.Epoch != in.Epoch || ref.StoreID == "" || ref.Schema == "" || anchors[ref.AgentID].AgentID != "" {
+			return empty, nil, errors.New("invalid PostgreSQL anchor")
+		}
+		anchors[ref.AgentID] = ref
+	}
+	epoch := a.Epoch + 1
+	var stores []platformstate.AgentStoreRecord
+	for _, v := range s.Stores {
+		if gatewayLocalStore(v) {
+			continue
+		}
+		ref, ok := anchors[v.AgentID]
+		if !ok || ref.StoreID != v.StoreID || ref.Schema != v.Schema || !sourceStoreCurrent(s.Source, u, a, s.Projects, v) {
+			return empty, nil, errors.New("PostgreSQL anchor custody changed")
+		}
+		delete(anchors, v.AgentID)
+		v.GatewayID = &in.To
+		v.AssignmentEpoch = &epoch
+		if alloc := s.Target.Allocation; alloc != nil {
+			v.Generation = &alloc.Generation
+			v.AssignmentEpoch = nil
+		}
+		v.Revision = ""
+		stores = append(stores, v)
+	}
+	if len(anchors) > 0 {
+		return empty, nil, errors.New("PostgreSQL anchor missing")
+	}
+	return platformstate.GatewayAssignment{UID: in.UID, Slug: in.Slug, GatewayID: in.To, Source: "migrate-user", Epoch: epoch, State: "serving", CreatedAt: now, UpdatedAt: now}, stores, nil
+}
+
+func ReadSharedCutover(ctx context.Context, tx *platformstate.Store, in HandoffRequest) (CutoverState, error) {
+	op, err := tx.Journal.GetOperation(ctx, in.OperationID)
+	if err != nil {
+		return CutoverState{}, err
+	}
+	user, err := tx.Users.Get(ctx, in.UID)
+	if err != nil {
+		return CutoverState{}, err
+	}
+	source, err := tx.Gateways.GetRoot(ctx, in.From)
+	if err != nil {
+		return CutoverState{}, err
+	}
+	target, err := tx.Gateways.GetRoot(ctx, in.To)
+	if err != nil {
+		return CutoverState{}, err
+	}
+	prior, err := tx.Gateways.GetAssignment(ctx, in.From, in.UID)
+	if err != nil {
+		return CutoverState{}, err
+	}
+	dst, err := tx.Gateways.GetAssignment(ctx, in.To, in.UID)
+	if err != nil {
+		return CutoverState{}, err
+	}
+	stores, err := tx.AgentStores.List(ctx, in.UID)
+	if err != nil {
+		return CutoverState{}, err
+	}
+	transfer, err := tx.ScheduleTransfers.Get(ctx, in.UID, in.MigrationID)
+	if err != nil {
+		return CutoverState{}, err
+	}
+	if op == nil || user == nil || source == nil || target == nil || prior == nil || transfer == nil {
+		return CutoverState{}, errors.New("incomplete cutover state")
+	}
+	var projects []platformstate.WorkspaceProject
+	if source.Allocation != nil {
+		projects, err = tx.Workspaces.ListProjects(ctx, in.Slug)
+		if err != nil {
+			return CutoverState{}, err
+		}
+	}
+	return CutoverState{Source: *source, Target: *target, User: *user, Op: *op, SourceAssignment: *prior, TargetAssignment: dst, Stores: stores, Projects: projects, Transfer: *transfer}, nil
+}
+
+func completedTask(task *platformstate.MigrationTransferTask, in HandoffRequest, mode string) bool {
+	return !(task == nil || task.Kind != "gateway-rsync-transfer" || task.Status != "succeeded" || task.Mode != mode || task.MigrationID != in.MigrationID || task.Slug != in.Slug || task.SourceGatewayID != in.From || task.TargetGatewayID != in.To || task.CompletedAt == nil || task.StartedAt < in.ClaimStartedAt || *task.CompletedAt < task.StartedAt || task.Error != nil)
+}
+func CommitSharedCutover(ctx context.Context, db *platformstate.Store, in HandoffRequest, now int64) error {
+	return commitSharedCutover(ctx, db, in, now, "")
+}
+func commitSharedCutover(ctx context.Context, db *platformstate.Store, in HandoffRequest, now int64, revision string) error {
+	return db.Transaction(ctx, platformstate.TransactionOptions{Label: "fleet-state.commitCutoverAtomic"}, func(tx *platformstate.Store) error {
+		state, err := ReadSharedCutover(ctx, tx, in)
+		if err != nil {
+			return err
+		}
+		user, prior, op := state.User, state.SourceAssignment, state.Op
+		if revision != "" && revision != op.Revision {
+			return errors.New("migration checkpoint changed")
+		}
+		for _, mode := range []string{"keys", "pre", "final"} {
+			if in.ReturnInstance != "" && mode == "pre" {
+				continue
+			}
+			task, err := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, mode))
+			if err != nil {
+				return err
+			}
+			if in.BuilderLease != "" && mode == "final" {
+				ack, _ := op.SchedulerHandoff["builderAcknowledgment"].(map[string]any)
+				pod, _ := op.Output["targetPodUid"].(string)
+				if task == nil || !validBuilderAck(ack, in, pod, task.AttemptID) {
+					return errors.New("builder handoff acknowledgment missing")
+				}
+			}
+			if !completedTask(task, in, mode) {
+				return errors.New("missing completed transfer proof")
+			}
+		}
+		next, rebound, err := PlanSharedCutover(in, state, now)
+		if err != nil {
+			return err
+		}
+		if in.ReturnLease != "" {
+			if err := checkTargetCapacity(ctx, tx, in); err != nil {
+				return err
+			}
+			if in.ReturnInstance == "" {
+				rt, err := tx.FleetRegistry.Get(ctx, in.From)
+				if err != nil {
+					return err
+				}
+				if !currentPodSource(rt, in, op) {
+					return errors.New("isolated pod return identity changed")
+				}
+			} else if err := requestCheckpoint(ctx, tx, in, now); err != nil {
+				return err
+			}
+		}
+		mirror := map[string]any{"gatewayId": in.To, "gatewayAssignedAt": now, "gatewayProfile": "standard", "controlUiEnabled": false}
+		if in.BuilderLease != "" {
+			mirror["gatewayProfile"] = "isolated"
+			mirror["controlUiEnabled"] = state.Target.BuilderAccess["controlUiEnabled"] == true
+			if err := checkTargetCapacity(ctx, tx, in); err != nil {
+				return err
+			}
+		}
+		if err := tx.Users.Patch(ctx, in.UID, map[string]any{"gateway": mirror}, &platformstate.UserFence{Revision: user.Revision, HasGatewayID: true, GatewayID: &in.From}); err != nil {
+			return err
+		}
+		if err := tx.Users.SetFence(ctx, in.UID, "migration", platformstate.Clear, user.Fences.Migration); err != nil {
+			return err
+		}
+		if err := tx.Gateways.CreateAssignment(ctx, next); err != nil {
+			return err
+		}
+		if err := tx.Gateways.DeleteAssignment(ctx, in.From, in.UID, &platformstate.GatewayAssignmentFence{Revision: prior.Revision, Epoch: &prior.Epoch, States: []string{"quiescing"}}); err != nil {
+			return err
+		}
+		for _, v := range rebound {
+			if err := tx.AgentStores.Put(ctx, in.UID, v); err != nil {
+				return err
+			}
+		}
+		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"cutoverCommittedAt": now, "lastProgressAt": now}, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{"running"}, HasStartedAt: true, StartedAt: op.StartedAt})
+	})
+}

@@ -181,6 +181,14 @@ func (r *FleetRegistryRepo) List(ctx context.Context, runtimeFilter string) ([]F
 	} else {
 		rows, err = SelectRecords(ctx, r.session, "fleetRegistry.list", "SELECT * FROM $schema.fleet_registry WHERE runtime = $1::text ORDER BY gateway_id", runtimeFilter)
 	}
+	return decodeFleetRows(rows, err)
+}
+
+func (r *FleetRegistryRepo) ListNativeReturnHolds(ctx context.Context) ([]FleetRegistryRecord, error) {
+	return decodeFleetRows(SelectRecords(ctx, r.session, "fleetRegistry.listNativeReturnHolds", "SELECT * FROM $schema.fleet_registry WHERE runtime='gce-vm' AND vm_home->>'returnOperationId' <> '' ORDER BY gateway_id"))
+}
+
+func decodeFleetRows(rows []map[string]any, err error) ([]FleetRegistryRecord, error) {
 	if err != nil {
 		return nil, err
 	}

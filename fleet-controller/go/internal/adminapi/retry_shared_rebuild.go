@@ -1,0 +1,283 @@
+package adminapi
+
+import (
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"net/http"
+	"reflect"
+	"slices"
+	"strings"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+)
+
+const retryMutation = "retry-rolled-back-shared-rebuild"
+const rollbackComplete = "automatic Shared rebuild restored its original source"
+
+func SharedRetryID(id string) string {
+	sum := sha256.Sum256([]byte("shared-rebuild-retry\x00" + id))
+	return fmt.Sprintf("placement-%x", sum[:16])
+}
+
+func retryStep(steps []any, name, status string) int64 {
+	at := int64(-1)
+	for _, raw := range steps {
+		step := rebuildMap(raw)
+		if step["name"] != name {
+			continue
+		}
+		if step["status"] != status || at != -1 {
+			return -1
+		}
+		at = rollbackNumber(step["completedAt"])
+		if at < 0 {
+			return -1
+		}
+	}
+	return at
+}
+
+func validRetryParent(op platformstate.OperationRecord) bool {
+	if op.Status != "failed" || op.RolledBack == nil || !*op.RolledBack || ptrStringValue(op.Error) != rollbackComplete || op.StartedAt == nil || op.CompletedAt == nil || op.Attempts == nil || len(op.AttemptHistory) == 0 {
+		return false
+	}
+	if op.RestoreAttempt != nil || op.RestoreRuntimeRecovery != nil || op.CutoverCommittedAt != nil || op.SchedulerHandoff != nil || op.SchedulerHandoffReleased != nil || op.SchedulerHandoffLost != nil || op.UserMigrationV2 != nil || op.SourceTransferExecution != nil || op.CancellationRequestedAt != nil || op.SupersededBy != nil || len(op.Progress) != 0 {
+		return false
+	}
+	i, rec := op.Input, op.SourceRuntimeRecovery
+	if op.Kind != "migrate-user" || ptrStringValue(op.Origin) != "automatic" || ptrStringValue(op.CreatedBy) != placementActor || i["source"] != placementSource || i["durableRebuild"] != true || i["durableRecovery"] != nil || rec["sharedSourceRollback"] != "complete" || rec["sharedSourceExclusionStarted"] != nil || rec["sharedSourceExclusionConfirmed"] != nil {
+		return false
+	}
+	last := rebuildMap(op.AttemptHistory[len(op.AttemptHistory)-1])
+	if last["classification"] != "terminal" || last["error"] != rollbackComplete || rollbackNumber(last["startedAt"]) != *op.StartedAt || rollbackNumber(last["completedAt"]) != *op.CompletedAt || rollbackNumber(last["attempt"]) != int64(*op.Attempts) {
+		return false
+	}
+	steps, _ := last["steps"].([]any)
+	for _, raw := range steps {
+		name := rebuildMap(raw)["name"]
+		if name == "exclude-source" || name == "restore-target" {
+			return false
+		}
+	}
+	scheduler, ingress := retryStep(steps, "resume-source-scheduler", "done"), retryStep(steps, "resume-source-ingress", "done")
+	if *op.StartedAt <= 0 || scheduler < *op.StartedAt || ingress < scheduler || ingress > *op.CompletedAt {
+		return false
+	}
+	a := platformstate.GatewayAssignment{UID: asString(i["uid"]), Slug: asString(i["userSlug"]), GatewayID: asString(i["fromGatewayId"]), Epoch: int(rollbackNumber(i["expectedSourceEpoch"]))}
+	to := asString(i["toGatewayId"])
+	target := rebuildMap(i["plannedSharedRestore"])
+	if a.UID == "" || a.Slug == "" || a.GatewayID == "" || a.Epoch < 0 || to == "" || to == a.GatewayID || ptrStringValue(op.InputUID) != a.UID || ptrStringValue(op.GatewayID) != to || asString(i["sourcePodUid"]) == "" || asString(target["targetPodUid"]) == "" || target["targetPodUid"] == i["sourcePodUid"] {
+		return false
+	}
+	if i["sharedRebuildRetryOf"] != nil {
+		prior := asString(i["sharedRebuildRetryOf"])
+		return prior != "" && op.ID == SharedRetryID(prior)
+	}
+	return op.ID == SharedDrainMove(a, to, 0).ID
+}
+
+func rollbackSchedule(op platformstate.OperationRecord, t *platformstate.ScheduleTransfer) bool {
+	saved, i := op.SourceRuntimeRecovery, op.Input
+	if t == nil {
+		return len(saved) == 1 && saved["sharedSourceRollback"] == "complete"
+	}
+	if t.MigrationID != "mig-"+op.ID || t.Slug != i["userSlug"] || t.SourceGatewayID != i["fromGatewayId"] || t.TargetGatewayID != i["toGatewayId"] || t.Records == nil || t.Skipped == nil || len(t.Records)+len(t.Skipped) > 0 || t.RestoreAttemptedTo != "" || t.RestoredTo != "" || t.RestoreAttemptedAt != 0 || t.RestoredAt != 0 || t.RestoreFailures != nil {
+		return false
+	}
+	p := RebuildPlan{Snapshot: rebuildMap(t.NativeExport["snapshot"])}
+	if p.Snapshot["operationId"] != t.MigrationID || !reflect.DeepEqual(t.NativeExport["agentIds"], p.Snapshot["agentIds"]) || !p.parseSchedule(t.Slug, "", "") {
+		return false
+	}
+	if saved["kind"] != "durable-rebuild" || rollbackNumber(saved["sourceEpoch"]) != rollbackNumber(i["expectedSourceEpoch"]) || saved["targetPreflight"] != nil || !configRevisionPattern.MatchString(asString(saved["expectedSystemConfigCommit"])) || !validWorkspace(rebuildMap(saved["workspaceCommits"])) {
+		return false
+	}
+	steps, _ := rebuildMap(op.AttemptHistory[len(op.AttemptHistory)-1])["steps"].([]any)
+	first, flush, second := retryStep(steps, "save-schedules", "done"), rollbackNumber(saved["flushStartedAt"]), retryStep(steps, "save-source", "done")
+	at, failed := rollbackNumber(saved["savedAt"]), retryStep(steps, "preflight-target", "failed")
+	return at == t.SnapshotAt && *op.StartedAt <= first && first <= flush && flush <= second && second <= at && at <= failed && failed <= retryStep(steps, "resume-source-scheduler", "done")
+}
+
+func IsSharedRetryParent(ctx context.Context, tx *platformstate.Store, child, parent platformstate.OperationRecord) (bool, error) {
+	i := child.Input
+	id := asString(i["sharedRebuildRetryAuditId"])
+	if !validRetryParent(parent) || id == "" || child.Kind != "migrate-user" || ptrStringValue(child.Origin) != "automatic" || ptrStringValue(child.CreatedBy) != placementActor || child.ID != SharedRetryID(parent.ID) || i["sharedRebuildRetryOf"] != parent.ID || ptrStringValue(child.InputUID) != parent.Input["uid"] || ptrStringValue(child.GatewayID) != parent.Input["toGatewayId"] {
+		return false, nil
+	}
+	for _, key := range []string{"source", "uid", "userSlug", "fromGatewayId", "toGatewayId"} {
+		if i[key] != parent.Input[key] {
+			return false, nil
+		}
+	}
+	audit, err := tx.Journal.GetAudit(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	target := rebuildMap(audit["target"])
+	ok := rebuildMap(audit["mutation"])["kind"] == retryMutation && target["operationId"] == parent.ID && target["retryOperationId"] == child.ID && asString(audit["actor"]) != "" && audit["forced"] == false && asString(audit["action_claim_id"]) != ""
+	return ok && (audit["status"] == "in-progress" && audit["lifecycle_stage"] == "action-started" || audit["status"] == "completed" && audit["outcome"] == "completed"), nil
+}
+
+// Re-read both writers and the restored source immediately before arming the new migration.
+func VerifySharedRetry(ctx context.Context, tx *platformstate.Store, child platformstate.OperationRecord, now int64) error {
+	op, e := tx.Journal.GetOperation(ctx, asString(child.Input["sharedRebuildRetryOf"]))
+	if e != nil {
+		return e
+	}
+	if op == nil {
+		return rebuildConflict("missing retry parent")
+	}
+	ok, e := IsSharedRetryParent(ctx, tx, child, *op)
+	if e != nil {
+		return e
+	}
+	if !ok {
+		return rebuildConflict("retry does not match the audited original")
+	}
+	return sharedRetryAuthority(ctx, tx, *op, child.ID, now)
+}
+
+func sharedRetryAuthority(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord, child string, now int64) error {
+	if err := checkClientPlacement(ctx, tx); err != nil {
+		return err
+	}
+	conflict := rebuildConflict("Shared rollback no longer has its original sole source and empty destination")
+	i := op.Input
+	uid, slug, from, to := asString(i["uid"]), asString(i["userSlug"]), asString(i["fromGatewayId"]), asString(i["toGatewayId"])
+	u, e := tx.Users.Get(ctx, uid)
+	if e != nil {
+		return e
+	}
+	if u == nil || !u.Admitted || !AccountAllowsInteractiveAccess(u) || ptrStringValue(u.Slug) != slug || u.Gateway == nil || u.Gateway.GatewayID != from || u.OpenClaw.ManagedBy == "operator" || u.OpenClaw.Status != "complete" || u.Fences.Migration != nil || u.Fences.RestoreFence != nil || u.Fences.SourceTransferFence != nil || u.Fences.ComputerRecovery != nil || u.Fences.RuntimeReset != nil || u.Fences.PendingNativeSchedulerRetirement != nil || u.ActivationLease["status"] != nil && u.ActivationLease["status"] != "parked" {
+		return conflict
+	}
+	ok, e := ConfirmedSchedulerRetirement(ctx, tx, *u)
+	if e != nil {
+		return e
+	}
+	if !ok {
+		return conflict
+	}
+	rows, e := tx.Gateways.ListAssignmentsForUID(ctx, uid)
+	if e != nil {
+		return e
+	}
+	if len(rows) != 1 {
+		return conflict
+	}
+	a := rows[0]
+	if a.GatewayID != from || a.Slug != slug || a.State != "serving" || int64(a.Epoch) != rollbackNumber(i["expectedSourceEpoch"]) || ptrStringValue(a.UpdatedByOperationID) != op.ID || a.SharedSurgeForwardRecovery != nil {
+		return conflict
+	}
+	active, e := tx.Journal.ListOperationsForUID(ctx, uid, "", []string{"pending", "running"})
+	if e != nil {
+		return e
+	}
+	for _, other := range active {
+		if other.ID != child {
+			return conflict
+		}
+	}
+	t, e := tx.ScheduleTransfers.Get(ctx, uid, "mig-"+op.ID)
+	if e != nil {
+		return e
+	}
+	if !rollbackSchedule(op, t) {
+		return conflict
+	}
+	plan := rebuildMap(i["plannedSharedRestore"])
+	for _, source := range []bool{true, false} {
+		id, pod, name, pin := to, plan["targetPodUid"], plan["targetPodName"], i["targetRelease"]
+		if source {
+			id, pod, name, pin = from, i["sourcePodUid"], i["sourcePodName"], i["sourceRelease"]
+		}
+		root, rt, _, e := ReadSharedWriter(ctx, tx, id, asString(pod), asString(name), rebuildMap(pin), source, now)
+		if e != nil {
+			return e
+		}
+		h := rt.Heartbeat
+		mounted, ok := h["mountedCustomers"].([]any)
+		incoming, valid := h["migratingIn"].([]any)
+		seen := rollbackNumber(h["lastHeartbeatAt"])
+		if root.DesiredRelease != rt.Release || !ok || seen <= 0 || seen > now+15000 || now-seen > 180000 || slices.Contains(mounted, any(slug)) != source || !source && (h["migratingIn"] != nil && !valid || slices.Contains(incoming, any(slug))) {
+			return conflict
+		}
+	}
+	return nil
+}
+
+func handleRetrySharedRebuild(deps *ServerDeps) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx, id := r.Context(), r.PathValue("id")
+		body, e := decodeJSONObjectBody(r)
+		reason := strings.TrimSpace(asString(body["reason"]))
+		if e != nil || reason == "" {
+			writeJSON(w, 400, map[string]any{"error": "a reason is required to retry a Shared rebuild"})
+			return
+		}
+		if actor, ok := ActorFromRequest(r); !ok || actor.UID == "" {
+			writeJSON(w, 403, map[string]any{"error": "operator identity required"})
+			return
+		}
+		next := SharedRetryID(id)
+		plan := map[string]any{"operationId": id, "retryOperationId": next}
+		existing := false
+		run := func(audit string) error {
+			return deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.retry-shared-rebuild", ReadOnly: audit == ""}, func(tx *platformstate.Store) error {
+				op, e := tx.Journal.GetOperation(ctx, id)
+				if e != nil {
+					return e
+				}
+				if op == nil {
+					return rebuildRefusal(404, "operation does not exist")
+				}
+				if !validRetryParent(*op) {
+					return rebuildConflict("operation has no verified completed Shared source rollback")
+				}
+				prior, e := tx.Journal.GetOperation(ctx, next)
+				if e != nil {
+					return e
+				}
+				if prior != nil {
+					ok, e := IsSharedRetryParent(ctx, tx, *prior, *op)
+					if e != nil {
+						return e
+					}
+					if !ok {
+						return rebuildConflict("Shared retry identity is already in use")
+					}
+					existing = true
+					return nil
+				}
+				now := deps.Now().UnixMilli()
+				if audit == "" {
+					return sharedRetryAuthority(ctx, tx, *op, "", now)
+				}
+				i := map[string]any{"sharedRebuildRetryOf": id, "sharedRebuildRetryAuditId": audit}
+				for _, k := range []string{"uid", "userSlug", "fromGatewayId", "toGatewayId", "source"} {
+					i[k] = op.Input[k]
+				}
+				actor, origin := placementActor, "automatic"
+				child := platformstate.OperationRecord{ID: next, Kind: "migrate-user", CreatedBy: &actor, Origin: &origin, Input: i, GatewayID: op.GatewayID, InputUID: op.InputUID}
+				if err := VerifySharedRetry(ctx, tx, child, now); err != nil {
+					return err
+				}
+				return tx.Journal.CreateOperation(ctx, map[string]any{"id": next, "kind": child.Kind, "origin": origin, "createdBy": actor, "inputUid": i["uid"], "gatewayId": i["toGatewayId"], "createdAt": now, "status": "pending", "steps": []any{}, "input": i})
+			})
+		}
+		if e = run(""); e != nil {
+			if !RespondAuditOrRefusalError(w, e) {
+				writeJSON(w, 500, map[string]any{"error": errInternalError})
+			}
+			return
+		}
+		if existing && !IsDryRunRequest(r) {
+			writeJSON(w, 202, plan)
+			return
+		}
+		input := MutationInput{Req: r, What: "retry a rolled back automatic Shared rebuild", Why: reason, Target: plan, PreActionStatus: map[string]any{"sourceRollback": "complete"}, Mutation: map[string]any{"kind": retryMutation, "operationId": id, "retryOperationId": next}, IdempotencyScope: retryMutation + ":" + id}
+		respondMutationOutcome(w, r, deps.Auditor, input, 202, nil, func(claim AuditClaim) (map[string]any, MutationClassification, error) {
+			return plan, MutationClassification{}, run(claim.AuditID)
+		})
+	}
+}

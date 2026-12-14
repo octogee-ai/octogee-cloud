@@ -1,0 +1,708 @@
+package controller
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+func testSharedMoves(t *testing.T, db *platformstate.Store) {
+	ctx := context.Background()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	priv := testFleetKey(t)
+	var err error
+	for i, which := range []string{"wrong-job", "preflight", "failed-flush", "interrupted", "reclaim", "preempted", "restore", "ok", "builder", "stale-builder", "flush-builder"} {
+		slug := "move-" + which
+		uid := "user-" + slug
+		from, to := "shared-a", "shared-b"
+		epoch := i
+		builder := strings.HasSuffix(which, "builder")
+		operator := which == "flush-builder"
+		lease := "lease"
+		if operator {
+			lease = "operator-pod"
+		}
+		if builder {
+			to = "gw-" + slug
+			var live any = 1
+			if operator {
+				live = nil
+			}
+			check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": to, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": live, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "isolated", "imageProfile": "isolated", "ownerUid": uid, "builderSlug": slug, "sizingTier": "s", "sizingProfile": "small", "builderAccess": map[string]any{"controlUiEnabled": true}, "allocation": map[string]any{"leaseId": lease, "generation": 1, "claimedByUid": uid}}))
+		}
+		agent := "octogee-" + slug + "-coach"
+		check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: 1}))
+		check(db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: slug, Persona: map[string]any{"name": "Fixture"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
+		check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: from, UID: uid, Slug: slug, Source: "onboarding", State: "serving", Epoch: epoch, CreatedAt: 100, UpdatedAt: 100}))
+		check(db.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"status": "complete"}, "gateway": map[string]any{"gatewayId": from, "gatewayAssignedAt": 100}}, nil))
+		check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: agent, GatewayID: &from, AssignmentEpoch: &epoch, StoreID: fmt.Sprintf("12345678-1234-1234-1234-%012d", i), Schema: fmt.Sprintf("agent_fixture_%d", i), RecordedAt: 100}))
+		if which == "builder" {
+			check(db.Workspaces.Put(ctx, map[string]any{"slug": slug, "id": slug, "ownerUid": uid, "updatedAt": int64(1)}))
+			check(db.Workspaces.PutProject(ctx, map[string]any{"workspaceSlug": slug, "projectSlug": "app1", "ownerUid": uid, "ownerActive": true, "giteaRepoName": "app1", "provisioningState": "active", "visibility": "private", "checkoutEnabled": true, "status": "archived", "archived": true, "agent": map[string]any{"enabled": true}, "commercialLifecycleStatus": "archived", "updatedAt": int64(1)}))
+			check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-" + slug + "-proj-app1-coach", GatewayID: &from, AssignmentEpoch: &epoch, StoreID: "22222222-aaaa-bbbb-cccc-dddddddddddd", Schema: "project", RecordedAt: 100}))
+		}
+		var id string
+		deps := adminapi.ServerDeps{Store: db, Now: time.Now}
+		reconcile := func() {
+			users, err := db.Users.ListPendingPlacement(ctx)
+			check(err)
+			for i := range users {
+				if users[i].UID == uid {
+					check(deps.ReconcileActivation(ctx, &users[i]))
+					return
+				}
+			}
+			t.Fatal("missing pending placement")
+		}
+		if operator {
+			check(db.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"managedBy": "operator"}}, nil))
+			id, err = db.Journal.EnqueueOperation(ctx, map[string]any{"kind": "migrate-user", "status": "pending", "createdAt": 100, "createdBy": "fixture", "inputUid": uid, "gatewayId": to, "input": map[string]any{"source": "operator-isolated-gateway", "uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": to}, "steps": []any{}})
+			check(err)
+			testOperatorPrelaunch(t, db, to, priv)
+		} else if builder {
+			id = "builder-activate-" + to + "-g1"
+			check(db.Users.SetActivationLease(ctx, uid, map[string]any{"leaseId": "lease", "generation": 1, "sourceGatewayId": from, "sourceAssignmentEpoch": epoch, "targetGatewayId": to, "status": "provisioning"}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
+			check(db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "fleet-controller", "placementAutomationYieldedAt": nil}, ""))
+			reconcile()
+			reconcile()
+		} else if which == "ok" {
+			a, err := db.Gateways.GetAssignment(ctx, from, uid)
+			check(err)
+			id = testPlacementAdmission(t, db, *a, to)
+		} else {
+			id, err = db.Journal.EnqueueOperation(ctx, map[string]any{"kind": "migrate-user", "status": "pending", "createdAt": 100, "createdBy": "fixture", "inputUid": uid, "gatewayId": to, "input": map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": to}, "steps": []any{}})
+			check(err)
+		}
+		load := func() platformstate.OperationRecord {
+			op, err := db.Journal.GetOperation(ctx, id)
+			check(err)
+			return *op
+		}
+		if which == "ok" {
+			testQueuedHandoff(t, db, load())
+		}
+		sends := map[string]int{}
+		stale := false
+		client := &surge.SurgeRuntimeClient{PrivateKey: priv, Transport: registryTransport(func(req *http.Request) (*http.Response, error) {
+			var body map[string]any
+			check(json.NewDecoder(req.Body).Decode(&body))
+			if body["migrationId"] != "mig-"+id && !strings.HasPrefix(textField(body, "migrationId"), "mig-"+id+":scheduler:") || body["slug"] != slug {
+				t.Fatal("wrong request scope")
+			}
+			action := strings.Split(req.URL.Path, "/")[1]
+			rsp := map[string]any{"slug": slug, "migrationId": "mig-" + id}
+			switch action {
+			case "prepare-rsync-import", "push-rsync-state", "finish-rsync-import":
+				rsp["imported"] = true
+				rsp["certificatePem"] = "fixture"
+				rsp["port"] = 4321
+				action += "-" + body["mode"].(string)
+				if !builder && which == "builder" && action == "finish-rsync-import-final" {
+					// The receiving Shared broker acknowledges configured agents while
+					// custody still belongs to the quiescing Builder. Archived agents are
+					// carried in the roster, and do not appear in this report.
+					a, err := db.Gateways.GetAssignment(ctx, from, uid)
+					check(err)
+					if a == nil || a.State != "quiescing" || a.Epoch != epoch+1 || a.UpdatedByOperationID == nil || *a.UpdatedByOperationID != id {
+						t.Fatal("missing source assignment at target report", a)
+					}
+					rows, err := db.AgentStores.List(ctx, uid)
+					check(err)
+					for _, row := range rows {
+						if row.AgentID == agent {
+							row.AssignmentEpoch = &a.Epoch
+							check(db.AgentStores.Put(ctx, uid, row))
+						}
+					}
+				}
+				if builder && action == "finish-rsync-import-final" {
+					if body["acknowledgeBuilderHandoff"] != true || body["preserveSource"] != true || body["loadStrategy"] != "expedited" {
+						t.Fatal("did not hold builder activation")
+					}
+					op := load()
+					pod := "dst"
+					if which == "stale-builder" {
+						pod = "old"
+					}
+					rsp["builderHandoff"] = map[string]any{"uid": uid, "slug": slug, "migrationId": "mig-" + id, "sourceGatewayId": from, "gatewayId": to, "sourceEpoch": epoch, "claimStartedAt": *op.StartedAt, "targetPodUid": pod, "systemConfigCommit": strings.Repeat("a", 40), "transferAttemptId": body["transferAttemptId"]}
+				}
+				if which == "preempted" && action == "finish-rsync-import-final" && sends[action] == 0 {
+					stale = true
+					sends[action]++
+					return nil, errors.New("destination preempted")
+				}
+				if which == "reclaim" && action == "prepare-rsync-import-final" {
+					if sends[action] == 0 {
+						rsp["migrationId"] = "expired"
+					} else if body["transferAttempt"] != float64(2) {
+						t.Fatal("reused prior attempt")
+					}
+				}
+			case "abort-rsync-import":
+				rsp["imported"] = false
+			case "source-activation-ready":
+				rsp["exportable"] = true
+			case "scheduler":
+				action = textField(body, "phase")
+				rsp["operationId"], rsp["phase"], rsp["drained"], rsp["agentIds"] = body["migrationId"], action, true, []string{agent}
+				switch action {
+				case "stage-requester":
+					rsp["stageRequesterProfileId"] = "fixture"
+					rsp["agentIds"] = []string{}
+				case "export":
+					if body["retainNonportable"] != true || body["targetRequesterProfileId"] != "fixture" {
+						t.Fatal("requester scope lost")
+					}
+					rsp["snapshot"] = map[string]any{"version": 1, "operationId": body["migrationId"], "agentIds": []string{agent}, "jobs": []any{}, "scratch": []any{}, "retainedJobIds": []string{"retained"}}
+				case "stage":
+					if nestedMap(body, "snapshot")["retainedJobIds"] == nil {
+						t.Fatal("dropped nonportable scope")
+					}
+				case "retire", "activate":
+					if load().CutoverCommittedAt == nil {
+						t.Fatal("scheduler released before commit")
+					}
+				default:
+					t.Fatal(action)
+				}
+			case "verify":
+				rsp["ready"] = true
+			case "unmount":
+				rsp["unmounted"] = true
+				action += "-" + strings.Split(req.URL.Path, "/")[2]
+			case "resume":
+				if builder && (body["role"] != "target" || load().CutoverCommittedAt == nil) {
+					t.Fatal("builder resumed before commit")
+				}
+				rsp["resumed"] = true
+			case "flush":
+				if which == "interrupted" {
+					switch sends[action] {
+					case 0, 2:
+						sends[action]++
+						return nil, context.DeadlineExceeded
+					case 1:
+						delete(rsp, "ok")
+					default:
+						rsp["ok"] = true
+					}
+					break
+				}
+				rsp["ok"] = which != "failed-flush" && (!operator || !builder || sends[action] >= 2)
+			case "quiesce":
+				rsp["drained"] = true
+			case "schedules":
+				rsp["op"] = body["op"]
+				action = body["op"].(string)
+				switch action {
+				case "snapshot":
+					a := agent
+					if which == "wrong-job" {
+						a = "other-agent"
+					}
+					rsp["records"] = []any{map[string]any{"agentId": a, "job": map[string]any{"name": "test"}, "sourceJobId": "j"}}
+					rsp["skipped"] = []any{}
+				case "remove":
+					rsp["removed"] = 1
+					rsp["failed"] = []any{}
+				case "restore":
+					rsp["created"] = 1
+					rsp["existing"] = 0
+					rsp["failed"] = []any{}
+					if which == "restore" && sends[action] == 0 {
+						rsp["migrationId"] = "stale"
+					}
+				default:
+					t.Fatal("unexpected schedule call")
+				}
+			default:
+				t.Fatal(action)
+			}
+			sends[action]++
+			rec := httptest.NewRecorder()
+			if action == "flush" && rsp["ok"] == false {
+				rec.WriteHeader(500)
+			}
+			check(json.NewEncoder(rec).Encode(rsp))
+			return rec.Result(), nil
+		})}
+		sm := migration.SharedMove{
+			Worker: migration.TransferWorker{DB: db, Recover: func(_ context.Context, task platformstate.MigrationTransferTask, _ surge.SurgePod) error {
+				if which != "reclaim" && which != "preempted" || task.Status != "failed" || task.Attempt != 1 {
+					return errors.New("unverified attempt")
+				}
+				return nil
+			}, Client: client, Now: time.Now, Pod: platformstate.MigrationTransferLeasePod{Name: "fleet", UID: "pod-fleet"}, PrepareStores: func(ctx context.Context, in migration.HandoffRequest, verify func(context.Context) error) ([]migration.SourceAnchor, error) {
+				return in.Anchors, verify(ctx)
+			}},
+			Source: surge.SurgePod{UID: "src", PodIP: "10.0.0.1"}, Target: surge.SurgePod{UID: "dst", PodIP: "10.0.0.2"},
+			CheckPair: func(_ context.Context, s migration.MoveState) error {
+				if which == "preempted" && stale {
+					return errors.New("waiting for verified destination")
+				}
+				if which == "interrupted" && !stale && sends["verify"] == 1 {
+					task, err := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID("mig-"+id, "final"))
+					check(err)
+					if task.Status == "succeeded" {
+						stale = true
+						return errors.New("lost observation")
+					}
+				}
+				return nil
+			},
+			Preflight: func(ctx context.Context, in migration.HandoffRequest, verify func(context.Context) error) error {
+				if which == "preflight" {
+					if sends["flush"] != 0 {
+						t.Fatal("preflight must precede flush")
+					}
+					return errors.New("unsupported catalog")
+				}
+				return verify(ctx)
+			},
+		}
+		if which == "preempted" {
+			target := &sm.Target
+			target.Name = "pod-old"
+			target.Ready = true
+			target.GatewayContainerRunning = true
+			target.GatewayContainerID = "old-gw"
+			target.EdgeContainerID = "old-edge"
+			target.ObservedGatewayImage = "reg/gw@sha256:" + strings.Repeat("1", 64)
+			target.ObservedEdgeImage = "reg/edge@sha256:" + strings.Repeat("2", 64)
+			sm.ProveReplacement = func(_ context.Context, state migration.MoveState, previous surge.SurgePod) error {
+				if previous.UID != "dst" || state.Assignment.State != "quiescing" || state.Operation.CutoverCommittedAt != nil || state.Transfer == nil || state.Transfer.RestoredTo != "" {
+					t.Fatal("replacement without retained source")
+				}
+				return nil
+			}
+		}
+		first := load()
+		err = sm.Run(ctx, first)
+		op := load()
+		if which == "flush-builder" || which == "failed-flush" {
+			for attempt := 1; attempt <= 2; attempt++ {
+				if err == nil || op.Status != "running" || op.StartedAt == nil || op.CutoverCommittedAt != nil || sends["remove"] != 1 || sends["flush"] != attempt || sends["prepare-rsync-import-pre"] != 1 || sends["prepare-rsync-import-final"] != 0 || sends["unmount-"+to] != 0 || sends["resume"] != 0 || sends["restore"] != 0 {
+					t.Fatalf("source flush retry released target: %v %v", sends, err)
+				}
+				if op.SchedulerHandoffReleased == nil || *op.SchedulerHandoffReleased || op.SchedulerHandoffReleasedAt != nil {
+					t.Fatal("missing active scheduler handoff")
+				}
+				claim := *op.StartedAt
+				err = sm.Run(ctx, op)
+				op = load()
+				if *op.StartedAt != claim {
+					t.Fatal("flush retry acquired another claim")
+				}
+			}
+			if sends["flush"] != 3 || sends["remove"] != 1 || sends["prepare-rsync-import-pre"] != 1 {
+				t.Fatalf("replayed transfer or schedules: %v", sends)
+			}
+		}
+		if which == "interrupted" {
+			for n := 1; n <= 3; n++ {
+				if err == nil || op.Status != "running" || op.CutoverCommittedAt != nil || sends["flush"] != n || sends["resume"] != 0 || sends["unmount-"+to] != 0 || sends["restore"] != 0 || sends["remove"] != 1 || sends["prepare-rsync-import-final"] != 0 {
+					t.Fatal("uncertain flush lost custody", n, err, sends)
+				}
+				err = sm.Run(ctx, op)
+				if n == 3 {
+					op = load()
+					break
+				}
+				if op.Revision != load().Revision {
+					t.Fatal("lost acknowledgement changed claim")
+				}
+			}
+		}
+		if which == "stale-builder" {
+			if err == nil || op.CutoverCommittedAt != nil || sends["resume"] != 0 || sends["finish-rsync-import-final"] != 1 {
+				t.Fatal("stale target not rejected", err, sends)
+			}
+			continue
+		}
+		if which != "ok" && !builder {
+			if err == nil || op.Status != "running" {
+				t.Fatalf("%s expected resumable interruption, got %v %+v", which, err, op)
+			}
+			if loops.ClassifyOrphanedOperation(op, time.Now().Add(time.Minute).UnixMilli()) != "skip" || !loops.OperationNeedsDurableRestartResume(op) {
+				t.Fatal("interruption breaks move custody")
+			}
+			if which == "interrupted" {
+				changed := sm
+				changed.Target.UID = "unexpected"
+				if err := changed.Run(ctx, op); err == nil {
+					t.Fatal("replayed against another pod")
+				}
+			}
+			if which == "preempted" {
+				sm.Target.UID = "new"
+				sm.Target.Name = "pod-new"
+				sm.Target.PodIP = "10.0.0.3"
+				sm.Target.GatewayContainerID = "new-gw"
+				sm.Target.EdgeContainerID = "new-edge"
+				for _, reason := range []string{"warming", "changed-release", "changed-source", "unproven"} {
+					blocked := sm
+					switch reason {
+					case "changed-release":
+						blocked.Target.ObservedGatewayImage = "reg/gw@sha256:" + strings.Repeat("3", 64)
+					case "changed-source":
+						blocked.Source.UID = "new-source"
+					case "unproven":
+						blocked.ProveReplacement = func(context.Context, migration.MoveState, surge.SurgePod) error {
+							return errors.New("old pod still present")
+						}
+					}
+					if err := blocked.Run(ctx, op); err == nil || load().Revision != op.Revision || sends["resume"] != 0 || sends["restore"] != 0 || sends["unmount-"+from] != 0 || sends["prepare-rsync-import-final"] != 1 {
+						t.Fatalf("%s advanced without proof (%v)", reason, err)
+					}
+					stale = false
+				}
+			}
+			check(sm.Run(ctx, op))
+			op = load()
+		} else if err != nil {
+			t.Fatalf("%s: %v %+v", which, err, op)
+		}
+		if err := sm.Run(ctx, first); err == nil {
+			t.Fatal("replayed stale claim")
+		}
+		attempts := 1
+		if which == "reclaim" || which == "preempted" {
+			attempts = 2
+		}
+		if op.SchedulerHandoffReleased == nil || !*op.SchedulerHandoffReleased || op.SchedulerHandoffReleasedAt == nil || op.CompletedAt == nil || *op.SchedulerHandoffReleasedAt != *op.CompletedAt {
+			t.Fatal("scheduler release did not follow completion", which)
+		}
+		rollback := which == "wrong-job" || which == "preflight" || which == "failed-flush"
+		if rollback {
+			if op.Status != "failed" || op.RolledBack == nil || !*op.RolledBack || op.CutoverCommittedAt != nil || sends["resume"] != 1 || sends["unmount-"+to] != 1 || sends["prepare-rsync-import-final"] != 0 || which == "wrong-job" && sends["remove"] != 0 {
+				t.Fatalf("%s rollback failed: %v %+v", which, sends, op)
+			}
+		} else if builder {
+			if op.Status != "succeeded" || op.CutoverCommittedAt == nil || sends["verify"] != 0 || sends["resume"] != 1 || nestedMap(op.SchedulerHandoff, "builderAcknowledgment")["targetPodUid"] != "dst" || sends["unmount-"+from] != 1 {
+				t.Fatal("builder handoff failed", op.Status, sends)
+			}
+		} else if op.Status != "succeeded" || op.CutoverCommittedAt == nil || sends["verify"] != 1 || sends["unmount-"+from] != 1 || sends["resume"] != 0 || sends["prepare-rsync-import-final"] != attempts {
+			t.Fatalf("%s cutover failed: %v %+v", which, sends, op)
+		}
+		if which == "ok" && (!strings.Contains(textField(op.SchedulerHandoff, "migrationId"), ":scheduler:2:claim:") || op.FirstStartedAt == nil || *op.FirstStartedAt != 101) {
+			t.Fatal("lost queued claim history")
+		}
+		if which == "preflight" {
+			testRestoredHandoff(t, db, op, epoch)
+		}
+		if builder && !operator {
+			reconcile()
+		}
+		u, err := db.Users.Get(ctx, uid)
+		check(err)
+		if builder && !operator && u.ActivationLease["status"] != "active" {
+			t.Fatal("activation not complete", u.ActivationLease)
+		}
+		owner := to
+		if rollback {
+			owner = from
+		}
+		if builder && (u.Gateway.GatewayProfile != "isolated" || u.Gateway.ControlUIEnabled == nil || !*u.Gateway.ControlUIEnabled) {
+			t.Fatal("wrong builder mirror", u.Gateway)
+		}
+		if u.Fences.Migration != nil || u.Gateway.GatewayID != owner {
+			t.Fatal("wrong final authority")
+		}
+		tr, err := db.ScheduleTransfers.Get(ctx, uid, "mig-"+id)
+		check(err)
+		if which != "wrong-job" && (tr == nil || tr.RestoredTo != owner) {
+			t.Fatal("missing recovery receipt")
+		}
+		if builder {
+			rows, err := db.AgentStores.List(ctx, uid)
+			check(err)
+			want := 1
+			if !operator {
+				want = 2
+			}
+			if len(rows) != want {
+				t.Fatalf("activation lost anchors: %+v", rows)
+			}
+			for _, row := range rows {
+				if row.GatewayID == nil || *row.GatewayID != to || row.Generation == nil || *row.Generation != 1 || row.AssignmentEpoch != nil {
+					t.Fatalf("isolated broker cannot read activated anchor: %+v", row)
+				}
+				// Simulate an older deployment that retained the prior shared binding for a dormant project.
+				if row.Schema == "project" {
+					row.GatewayID = &from
+					row.AssignmentEpoch = &epoch
+					row.Generation = nil
+					check(db.AgentStores.Put(ctx, uid, row))
+				}
+			}
+			generation := 1
+			for j, row := range []platformstate.AgentStoreRecord{{Kind: "gateway-state"}, {Kind: "auxiliary", Family: "workboard"}, {Kind: "agent", AgentID: "octogee-unmatched-route"}} {
+				row.GatewayID, row.Generation = &to, &generation
+				row.StoreID = fmt.Sprintf("33333333-aaaa-bbbb-cccc-%012d", i*10+j)
+				row.Schema = fmt.Sprintf("retained_%d_%d", i, j)
+				row.RecordedAt = 101
+				check(db.AgentStores.Put(ctx, uid, row))
+			}
+		}
+		if operator {
+			builder = false
+			from, to = to, "shared-pod"
+			check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": to, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
+			check(db.FleetRegistry.Create(ctx, map[string]any{"gatewayId": to, "release": 1, "lastError": map[string]any{}, "runtime": "cluster", "createdAt": 1, "lifecycle": "serving", "helm": map[string]any{}, "heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": time.Now().UnixMilli()}}))
+			id, err = db.Journal.EnqueueOperation(ctx, map[string]any{"kind": "migrate-user", "status": "pending", "origin": "operator", "createdAt": 101, "createdBy": "fixture", "inputUid": uid, "gatewayId": to, "input": map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": to}, "steps": []any{}})
+			check(err)
+			sm.Source, sm.Target = sm.Target, sm.Source
+			sends = map[string]int{}
+			check(sm.Run(ctx, load()))
+			tr, err := db.ScheduleTransfers.Get(ctx, uid, "mig-"+id)
+			check(err)
+			a, err := db.Gateways.GetAssignment(ctx, to, uid)
+			check(err)
+			if load().Status != "succeeded" || a == nil || a.Epoch != epoch+2 || tr == nil || tr.NativeExport != nil || tr.RestoredTo != to || sends["verify"] != 1 || sends["prepare-rsync-import-pre"] != 1 || sends["unmount-"+from] != 1 || sends["retire"] != 0 {
+				t.Fatal("cluster return incomplete", sends, tr, a)
+			}
+		}
+		if which == "builder" {
+			builder = false
+			from, to = to, "shared-b"
+			id = "builder-return-" + from + "-g1"
+			sends = map[string]int{}
+			vm := map[string]any{"instanceId": "98765", "zone": "zone", "instanceName": "fixture", "internalIp": "10.0.0.2", "status": "RUNNING"}
+			check(db.FleetRegistry.Create(ctx, map[string]any{"gatewayId": from, "release": 1, "lastError": map[string]any{}, "runtime": "gce-vm", "createdAt": 1, "lifecycle": "serving", "helm": map[string]any{}, "heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": time.Now().UnixMilli()}, "vm": vm, "vmInstance": map[string]any{"ownerUid": uid, "builderSlug": slug, "replicas": 1}}))
+			req := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/migrate?dryRun=true", strings.NewReader(`{"to":"shared-b"}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Internal-Service-Key", "fixture")
+			rec := httptest.NewRecorder()
+			adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: time.Now}).Handler().ServeHTTP(rec, req)
+			if rec.Code != 409 {
+				t.Fatal("operator bypassed active lease", rec.Code, rec.Body.String())
+			}
+			next := u.ActivationLease
+			next["returnRequestedAt"] = time.Now().UnixMilli()
+			check(db.Users.SetActivationLease(ctx, uid, next, platformstate.ActivationLeaseFence{Statuses: []string{"active"}}))
+			reconcile()
+			reconcile()
+			sm.Source, sm.Target = sm.Target, sm.Source
+			sm.Source.UID = "octogee-gateway-" + from + "-vm-98765"
+			sm.Source.Name = sm.Source.UID
+			disk := map[string]any{"id": "88", "source": "projects/project/zones/zone/disks/home"}
+			check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeDisk": disk}}, nil))
+			guest := &warmVM{testVM: testVM{state: compute.VmDescription{ID: "98765", Name: "fixture", Zone: "zone", Status: "RUNNING", InternalIP: "10.0.0.2", Metadata: map[string]string{"gateway-id": from, "octogee-owner-uid": uid}}}, disks: compute.GuestDisks{Home: disk, BootImageID: "21", BootDiskID: "22"}}
+			d := deploymentReconciler{store: db, vm: guest, now: time.Now}
+			parked := false
+			sm.Park = func(ctx context.Context, s migration.MoveState, check func(context.Context) error) error {
+				if s.Operation.CutoverCommittedAt == nil || sends["retire"] != 1 || sends["unmount-"+from] != 1 || sends["activate"] != 0 {
+					t.Fatal("misordered parking", sends)
+				}
+				if err := d.parkReturnedVM(ctx, s, check); err != nil {
+					return err
+				}
+				parked = guest.state.Status == "SUSPENDED"
+				return nil
+			}
+			rows, err := db.AgentStores.List(ctx, uid)
+			check(err)
+			if len(rows) != 5 {
+				t.Fatal(rows)
+			}
+			for _, row := range rows {
+				if row.AgentID == agent {
+					stale := 2
+					row.Generation = &stale
+					check(db.AgentStores.Put(ctx, uid, row))
+					if err = sm.Run(ctx, load()); err == nil || load().Status != "pending" || len(sends) != 0 {
+						t.Fatal("stale allocation permitted", err, sends)
+					}
+					current := 1
+					row.Generation = &current
+					check(db.AgentStores.Put(ctx, uid, row))
+				}
+			}
+			check(sm.Run(ctx, load()))
+			rows, err = db.AgentStores.List(ctx, uid)
+			check(err)
+			if len(rows) != 5 {
+				t.Fatal(rows)
+			}
+			for _, row := range rows {
+				if row.AgentID == agent || row.Schema == "project" {
+					if row.GatewayID == nil || *row.GatewayID != to || row.AssignmentEpoch == nil || *row.AssignmentEpoch != epoch+2 {
+						t.Fatal("Shared broker lost user anchor", row)
+					}
+				} else if row.GatewayID == nil || *row.GatewayID != from || row.Generation == nil || *row.Generation != 1 || row.AssignmentEpoch != nil {
+					t.Fatal("gateway-local store moved", row)
+				}
+			}
+			op := load()
+			rt, err := db.FleetRegistry.Get(ctx, from)
+			check(err)
+			at := number(rt.VMHome["checkpointRequestedAt"])
+			if op.Status != "running" || op.CutoverCommittedAt == nil || at <= 0 || rt.VMHome["returnOperationId"] != id || parked || sends["verify"] != 0 {
+				t.Fatal("checkpoint not held", op.Status, sends, rt.VMHome)
+			}
+			check(d.releaseNativeHold(ctx, *rt))
+			still, err := db.FleetRegistry.Get(ctx, from)
+			check(err)
+			if still.Revision != rt.Revision {
+				t.Fatal("live hold was released")
+			}
+			for _, instance := range []string{"124", "98765"} {
+				rt.VMHome["checkpointAcknowledgedAt"] = at
+				rt.VMHome["lastCheckpoint"] = map[string]any{"completedAt": at, "instanceId": instance}
+				check(db.FleetRegistry.Patch(ctx, from, map[string]any{"vmHome": rt.VMHome}, nil))
+				check(sm.Run(ctx, load()))
+				if parked != (instance == "98765") {
+					t.Fatal("checkpoint accepted wrong instance")
+				}
+			}
+
+			reconcile()
+			u, err = db.Users.Get(ctx, uid)
+			check(err)
+			rt, err = db.FleetRegistry.Get(ctx, from)
+			check(err)
+			if load().Status != "succeeded" || u.Gateway.GatewayID != to || u.ActivationLease["status"] != "parked" || rt.VMHome["checkpointRequestedAt"] != nil || rt.VM["status"] != "SUSPENDED" || sends["activate"] != 1 || sends["verify"] != 1 || sends["finish-rsync-import-final"] != 1 {
+				t.Fatal("native return incomplete", load().Status, sends, u.ActivationLease, rt.VMHome)
+			}
+			rt.VMHome["returnOperationId"] = id
+			rt.VMHome["checkpointRequestedAt"] = at
+			rt.VMHome["parkRequestedAt"] = at
+			check(db.FleetRegistry.Patch(ctx, from, map[string]any{"vmHome": rt.VMHome}, nil))
+			held, err := db.FleetRegistry.Get(ctx, from)
+			check(err)
+			guest.state.Status = "RUNNING"
+			if d.releaseNativeHold(ctx, *held) == nil {
+				t.Fatal("running VM released")
+			}
+			guest.state.Status, guest.state.ID = "SUSPENDED", "12345"
+			if d.releaseNativeHold(ctx, *held) == nil {
+				t.Fatal("replacement VM released")
+			}
+			guest.state.ID = "98765"
+			check(d.releaseNativeHolds(ctx))
+			check(d.releaseNativeHold(ctx, *held))
+			released, err := db.FleetRegistry.Get(ctx, from)
+			check(err)
+			journal, err := db.Journal.GetOperation(ctx, "native-return-hold-release-"+from+"-"+id)
+			check(err)
+			if released.VMHome["returnOperationId"] != nil || released.VMHome["parkRequestedAt"] != nil || released.VMHome["checkpointRequestedAt"] != nil || released.VMHome["lastCheckpoint"] == nil || journal == nil || journal.Status != "succeeded" || journal.ExpireAt == nil || journal.Input["returnOperationStatus"] != "succeeded" {
+				t.Fatal("incomplete hold release", released.VMHome, journal)
+			}
+		}
+
+	}
+}
+
+type controllerPodObservation struct {
+	mockKubeTransport
+	status  int
+	uid     string
+	restart int
+}
+
+func (p *controllerPodObservation) Request(ctx context.Context, req kube.HTTPRequest) (*kube.HTTPResponse, error) {
+	if req.Path != "/api/v1/namespaces/ns/pods/fleet" || req.Method != "GET" {
+		return nil, errors.New("wrong pod observation")
+	}
+	body := fmt.Sprintf(`{"metadata":{"name":"fleet","uid":%q},"status":{"phase":"Running","containerStatuses":[{"name":"glm-controller","restartCount":%d,"state":{"running":{}}}]}}`, p.uid, p.restart)
+	return &kube.HTTPResponse{Status: p.status, Body: []byte(body)}, nil
+}
+func TestTransferReclaimProof(t *testing.T) {
+	ctx := t.Context()
+	pod := &controllerPodObservation{status: 200, uid: "live", restart: 1}
+	d := deploymentReconciler{namespace: "ns", env: map[string]string{"POD_NAME": "fleet", "POD_UID": "live"}, surge: &surge.SurgeRuntimeClient{PrivateKey: "fixture"}, k8s: kube.NewClient("ns", pod)}
+	w, err := d.migrationWorker(ctx)
+	if err != nil || w.RestartCount != 1 || w.Pod.Name != "fleet" {
+		t.Fatalf("observation: %+v %v", w, err)
+	}
+	task := platformstate.MigrationTransferTask{LeasePod: &w.Pod, LeaseRestartCount: &w.RestartCount}
+	for _, tc := range []struct {
+		status  int
+		uid     string
+		restart int
+		gone    bool
+	}{{200, "live", 1, false}, {200, "live", 0, false}, {200, "live", 2, true}, {200, "new", 0, true}, {404, "", 0, true}, {403, "", 0, false}} {
+		pod.status, pod.uid, pod.restart = tc.status, tc.uid, tc.restart
+		gone, err := d.priorControllerGone(ctx, task)
+		if gone != tc.gone || err != nil && tc.status != 403 {
+			t.Fatalf("%+v: %v %v", tc, gone, err)
+		}
+	}
+}
+func testPlacementAdmission(t *testing.T, db *platformstate.Store, row platformstate.GatewayAssignment, target string) string {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now()
+	check(db.FleetRegistry.Patch(ctx, target, map[string]any{"heartbeat": map[string]any{"lastHeartbeatAt": now.UnixMilli(), "status": "ready"}, "kubernetes": map[string]any{"status": "ready", "observedAt": now.UnixMilli(), "totalPods": 1, "readyPods": 1}}, nil))
+	check(db.Users.SetActivationLease(ctx, row.UID, map[string]any{"targetGatewayId": "gw-parked", "status": "parked", "leaseId": "parked", "generation": 9}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
+	check(db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "client", "placementAutomationYieldedAt": now.UnixMilli()}, ""))
+	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: func() time.Time { return now }}).Handler()
+	move := adminapi.SharedDrainMove(row, target, 7)
+	api := func(id string, pair any, dry bool, status int) string {
+		t.Helper()
+		body, err := json.Marshal(map[string]any{"operationId": id, "slug": row.Slug, "fromGatewayId": row.GatewayID, "toGatewayId": target, "expectedTargetUsersAtMost": 7, "source": move.Source, "sharedDrain": map[string]any{"pairedTargetGatewayId": pair}})
+		check(err)
+		url := "/api/admin/users/" + row.UID + "/placement-migrations"
+		if dry {
+			url += "?dryRun=true"
+		}
+		req := httptest.NewRequest("POST", url, strings.NewReader(string(body)))
+		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != status {
+			t.Fatalf("placement admission %d: %s", rec.Code, rec.Body.String())
+		}
+		var result map[string]any
+		check(json.Unmarshal(rec.Body.Bytes(), &result))
+		return textField(result, "outcome")
+	}
+	api(move.ID, target, false, 409)
+	api("stale", nil, false, 409)
+	api(move.ID, nil, true, 200)
+	if api(move.ID, nil, false, 200) != "created" || api(move.ID, nil, false, 200) != "already-enqueued" {
+		t.Fatal("unsafe placement replay")
+	}
+	return move.ID
+}
+
+func testFleetKey(t *testing.T) string {
+	t.Helper()
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: raw}))
+}

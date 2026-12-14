@@ -1,0 +1,314 @@
+package controller
+
+import (
+	"context"
+	"encoding/base64"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
+)
+
+type vmChartTransport struct{ mockKubeTransport }
+
+func (m *vmChartTransport) Request(_ context.Context, req kube.HTTPRequest) (*kube.HTTPResponse, error) {
+	if req.Method != "GET" {
+		return nil, context.Canceled
+	}
+	if strings.Contains(req.Path, "/services/") {
+		return &kube.HTTPResponse{Status: 200, Body: []byte(`{"status":{"loadBalancer":{"ingress":[{"ip":"10.0.0.1"}]}}}`)}, nil
+	}
+	if strings.Contains(req.Path, "/secrets/") {
+		encoded := base64.StdEncoding.EncodeToString([]byte("fixture"))
+		return &kube.HTTPResponse{Status: 200, Body: []byte(`{"data":{"token":"` + encoded + `","agent-store-dsn":"` + encoded + `","public-key":"` + encoded + `"}}`)}, nil
+	}
+	return nil, context.Canceled
+}
+
+func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("requires Helm")
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := t.Context()
+	dir := t.TempDir()
+	ca, values := filepath.Join(dir, "ca"), filepath.Join(dir, "values.yaml")
+	check(os.WriteFile(ca, []byte("fixture"), 0600))
+	check(os.WriteFile(values, []byte("gatewayEdge:\n  enabled: true\n  publicAppOrigins: [https://app.example.com]\n"), 0600))
+	id, uid, slug := "gw-alice", "u-alice", "alice"
+	a := map[string]any{"leaseId": "lease", "generation": 3, "claimedByUid": uid}
+	check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": id, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 2, "desiredRelease": 2, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "isolated", "profile": "isolated", "imageProfile": "isolated", "sizingTier": "s", "sizingProfile": "retained", "ownerUid": uid, "builderSlug": slug, "allocation": a}))
+	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: int64(1)}))
+	check(db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: slug, Persona: map[string]any{"name": "Alice"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
+	check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "seed"}, func(tx *platformstate.Store) error {
+		if err := tx.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: id, UID: uid, Slug: slug, Source: "onboarding", State: "serving", Epoch: 1, CreatedAt: 1, UpdatedAt: 1}); err != nil {
+			return err
+		}
+		return tx.Users.Patch(ctx, uid, map[string]any{"gateway": map[string]any{"gatewayId": id, "gatewayAssignedAt": 1}}, nil)
+	}))
+	check(db.Users.SetActivationLease(ctx, uid, map[string]any{"leaseId": "lease", "generation": 3, "targetGatewayId": id, "status": "active"}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
+	digest := "sha256:" + strings.Repeat("1", 64)
+	tag := "aaaaaaa-oc2026.12.13@" + digest
+	build := strings.Repeat("e", 40)
+	image := func(name string) map[string]any {
+		return map[string]any{"imageRepository": "registry/" + name, "imageTag": tag}
+	}
+	payload := image("octogee-gateway")
+	payload["profileImages"] = map[string]any{"isolated": image("octogee-gateway-builder")}
+	payload["gatewayEdgeImage"] = image("gateway-edge")
+	payload["openclawSourceSha"] = build
+	check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: id, Release: 2, CreatedAt: 1, CreatedBy: "fixture", Payload: payload, PayloadHash: helm.CanonicalFingerprint(payload)}))
+	check(db.Gateways.PutVMRuntime(ctx, id, map[string]any{"gatewayId": id, "builderIdentity": map[string]any{"ownerUid": uid, "builderSlug": slug, "leaseId": "lease", "generation": 3}}))
+	vm := testVM{state: compute.VmDescription{ID: "123", Name: "name", Zone: "zone", InternalIP: "10.1.1.2", Status: "RUNNING", Metadata: map[string]string{"gateway-id": id, "octogee-owner-uid": uid}}}
+	check(db.FleetRegistry.Create(ctx, map[string]any{"gatewayId": id, "runtime": "gce-vm", "createdAt": 1, "release": 1, "lifecycle": "serving", "helm": map[string]any{}, "lastError": map[string]any{}, "heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": 100}, "vm": map[string]any{"instanceName": "name", "zone": "zone", "instanceId": "123", "internalIp": "10.1.1.2", "status": "RUNNING", "startedAt": 10}, "vmInstance": map[string]any{"replicas": 1, "ownerUid": uid, "builderSlug": slug}}))
+	d := deploymentReconciler{store: db, k8s: kube.NewClient("fixture", &vmChartTransport{}), vm: &vm, chart: "../../../../charts/octogee-gateway", chartFP: strings.Repeat("1", 64), namespace: "fixture", now: func() time.Time { return time.UnixMilli(200) }, env: map[string]string{"GATEWAY_VALUES_FILE": values, "GATEWAY_VM_KUBERNETES_CA_PATH": ca, "GATEWAY_VM_KUBERNETES_API_HOST": "10.0.0.2", "GATEWAY_COMPUTE_PROJECT_ID": "project", "GATEWAY_VM_SPEC_JSON": `{"desktop":"omarchy","serviceAccountEmail":"fixture"}`}}
+	root, err := db.Gateways.GetRoot(ctx, id)
+	check(err)
+	check(d.convergeVMRelease(ctx, *root, &vm.state))
+	bundle, revision, err := db.Gateways.GetVMRuntime(ctx, id)
+	check(err)
+	if bundle["imageTag"] != tag {
+		t.Fatal("bundle not published")
+	}
+	if err := d.convergeVMRelease(ctx, *root, &vm.state); err == nil {
+		t.Fatal("guest evidence missing")
+	}
+	_, again, err := db.Gateways.GetVMRuntime(ctx, id)
+	check(err)
+	if again != revision {
+		t.Fatal("bundle repeatedly rewritten")
+	}
+	container := func(name, repo string) map[string]any {
+		return map[string]any{"name": name, "running": true, "imageReference": "registry/" + repo + ":" + tag, "digests": []any{"registry/" + repo + "@" + digest}}
+	}
+	checks := []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmImages": map[string]any{"instanceId": "123", "observedAt": 200, "containers": checks}, "openclawHealthyBuild": build}, nil))
+	if err := d.convergeVMRelease(ctx, *root, &vm.state); err == nil {
+		t.Fatal("stale heartbeat accepted")
+	}
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": 200}}, nil))
+	check(d.convergeVMRelease(ctx, *root, &vm.state))
+	after, err := db.Gateways.GetRoot(ctx, id)
+	check(err)
+	rt, err := db.FleetRegistry.Get(ctx, id)
+	check(err)
+	if after.LiveRelease == nil || *after.LiveRelease != 2 || rt.Release != 2 {
+		t.Fatal("release did not advance")
+	}
+	t.Run("preemption", func(t *testing.T) {
+		check := func(err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		guest := vm
+		d.vm = &guest
+		defer func() { d.vm = &vm }()
+		guest.state.Status = "TERMINATED"
+		check(db.Journal.CreateOperation(ctx, map[string]any{"id": "pending-stop", "status": "pending", "kind": "gateway-vm", "createdAt": 150, "gatewayId": id, "input": map[string]any{"gatewayId": id, "action": "stop"}, "steps": []any{}}))
+		if err := d.observeVM(ctx, *after, rt); err == nil || guest.writes != 0 {
+			t.Fatal("operator stop superseded")
+		}
+		check(db.Journal.PatchOperation(ctx, "pending-stop", map[string]any{"status": "failed", "completedAt": 160}, nil))
+		check(db.Gateways.PatchAssignment(ctx, id, uid, map[string]any{"state": "quiescing"}, nil))
+		if err := d.observeVM(ctx, *after, rt); err == nil || guest.writes != 0 {
+			t.Fatal("restart during migration")
+		}
+		check(db.Gateways.PatchAssignment(ctx, id, uid, map[string]any{"state": "serving"}, nil))
+		check(d.observeVM(ctx, *after, rt))
+		live, err := db.FleetRegistry.Get(ctx, id)
+		check(err)
+		if guest.writes != 1 || live.VM["status"] != "RUNNING" || live.VM["stopReason"] != nil {
+			t.Fatal("failed to restart current VM")
+		}
+		check(d.observeVM(ctx, *after, live))
+		if guest.writes != 1 {
+			t.Fatal("repeated restart")
+		}
+	})
+	t.Run("rebuild", func(t *testing.T) { testRebuild(t, &d, payload, checks) })
+	t.Run("park-and-resume", func(t *testing.T) {
+		guest := &warmVM{testVM: vm}
+		d.vm = guest
+		defer func() { d.vm = &vm }()
+		observe := func() *platformstate.FleetRegistryRecord {
+			current, err := db.Gateways.GetRoot(ctx, id)
+			check(err)
+			live, err := db.FleetRegistry.Get(ctx, id)
+			check(err)
+			check(d.observeVM(ctx, *current, live))
+			live, err = db.FleetRegistry.Get(ctx, id)
+			check(err)
+			return live
+		}
+		check(db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "paused"}, nil))
+		observe()
+		held := observe()
+		at := number(held.VMHome["parkRequestedAt"])
+		if at <= 0 || len(guest.events) > 0 {
+			t.Fatal("parked before checkpoint")
+		}
+		held.VMHome["checkpointAcknowledgedAt"] = at
+		held.VMHome["lastCheckpoint"] = map[string]any{"completedAt": at, "instanceId": "123"}
+		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmHome": held.VMHome}, nil))
+		paused := observe()
+		if paused.VM["status"] != "SUSPENDED" || number(paused.VMInstance["replicas"]) != 0 || paused.VMHome["parkRequestedAt"] != nil {
+			t.Fatal("VM parking incomplete")
+		}
+		check(db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "running"}, nil))
+		awake := observe()
+		if awake.VM["status"] != "RUNNING" || number(awake.VMInstance["replicas"]) != 1 || strings.Join(guest.events, ",") != "suspend,resume" {
+			t.Fatal("VM not resumed", guest.events)
+		}
+	})
+	t.Run("prewarm", func(t *testing.T) { testRetainedGuest(t, &d, payload, rt.VM) })
+	for _, slug := range []string{"echo", "retained"} {
+		t.Run(slug, func(t *testing.T) { verifyFirstBoot(t, &d, payload, checks, slug) })
+	}
+}
+
+type firstVMFixture struct {
+	testVM
+	home              map[string]any
+	retained, changed bool
+	verified          int
+}
+
+func (v *firstVMFixture) ReadFamilyImage(_ context.Context, project, family string) (*compute.BootImageConfig, error) {
+	return &compute.BootImageConfig{Project: project, Family: family, Image: "sample", Status: "READY", ID: "101", HomeAdmission: true}, nil
+}
+func (v *firstVMFixture) VerifyDetachedOwnerHome(_ context.Context, home map[string]any, uid string) error {
+	if !v.retained || home["id"] != v.home["id"] || uid != "u-retained" {
+		return context.Canceled
+	}
+	v.verified++
+	return nil
+}
+func (v *firstVMFixture) ReadImage(ctx context.Context, project, name string) (*compute.BootImageConfig, error) {
+	image, err := v.ReadFamilyImage(ctx, project, "family")
+	if v.changed {
+		image.ID = "unexpected"
+	}
+	return image, err
+}
+func (v *firstVMFixture) List(context.Context, string, map[string]string) ([]compute.VmDescription, error) {
+	if v.writes != 0 {
+		return []compute.VmDescription{v.state}, nil
+	}
+	return nil, nil
+}
+func (v *firstVMFixture) VerifiedGuestDisks(context.Context, compute.VmDescription, string, string) (compute.GuestDisks, error) {
+	return compute.GuestDisks{Home: v.home, BootImageID: "101"}, nil
+}
+func (v *firstVMFixture) PlaceAcrossZones(_ context.Context, zones []string, opts compute.VmCreateOpts, allow bool) (*compute.VmDescription, error) {
+	if v.retained {
+		if opts.HomeDiskSizeGiB != 0 || opts.HomeDiskSource != v.home["source"] || v.verified < 2 {
+			return nil, context.Canceled
+		}
+	} else if opts.HomeDiskSizeGiB != 30 {
+		return nil, context.Canceled
+	}
+	if allow || len(zones) != 1 || opts.BootImage != "projects/project/global/images/sample" || opts.Subnetwork != "fixture" || opts.Name != "octogee-computer-test-"+opts.Metadata["octogee-owner-uid"] || opts.Metadata["gateway-id"] != "gw-"+strings.TrimPrefix(opts.Metadata["octogee-owner-uid"], "u-") {
+		return nil, context.Canceled
+	}
+	v.writes++
+	at := time.UnixMilli(10).UTC().Format(time.RFC3339Nano)
+	v.state = compute.VmDescription{ID: map[bool]string{true: "457", false: "456"}[v.retained], Name: opts.Name, Zone: zones[0], InternalIP: "10.1.1.3", Status: "RUNNING", LastStartTimestamp: at, CreationTimestamp: at, Metadata: opts.Metadata, Labels: opts.Labels, MachineType: opts.MachineType, ProvisioningModel: opts.ProvisioningModel, ServiceAccounts: []compute.ServiceAccount{{Email: opts.ServiceAccount, Scopes: []string{"https://www.googleapis.com/auth/cloud-platform", "https://www.googleapis.com/auth/userinfo.email"}}}}
+	return &v.state, nil
+}
+func verifyFirstBoot(t *testing.T, d *deploymentReconciler, payload map[string]any, checks []any, slug string) {
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, db := t.Context(), d.store
+	id, uid, from := "gw-"+slug, "u-"+slug, "shared-"+slug
+	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: int64(1)}))
+	check(db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: slug, Persona: map[string]any{"name": "Echo"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
+	check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": from, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
+	check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: from, UID: uid, Slug: slug, Source: "onboarding", State: "serving", Epoch: 1, CreatedAt: 1, UpdatedAt: 1}))
+	check(db.Users.Patch(ctx, uid, map[string]any{"gateway": map[string]any{"gatewayId": from, "gatewayAssignedAt": 1}}, nil))
+	lease := map[string]any{"leaseId": "lease", "generation": 1, "sourceGatewayId": from, "sourceAssignmentEpoch": 0, "targetGatewayId": id, "status": "provisioning"}
+	check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{HasLeaseID: true}))
+	check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": id, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "isolated", "imageProfile": "isolated", "ownerUid": uid, "builderSlug": slug, "sizingTier": "s", "sizingProfile": "small", "allocation": map[string]any{"leaseId": "lease", "generation": 1, "claimedByUid": uid}}))
+	check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: id, Release: 1, CreatedAt: 1, CreatedBy: "fixture", Payload: payload, PayloadHash: helm.CanonicalFingerprint(payload)}))
+	fields := initialRegistry(id, 1)
+	fields["runtime"] = "gce-vm"
+	fields["vmSpec"] = map[string]any{"zones": []string{"zone"}, "machineType": "e2-standard-4", "provisioningModel": "STANDARD", "diskSizeGb": 40, "bootDiskType": "pd-balanced", "homeDiskSizeGb": 30, "subnetwork": "fixture", "imageFamily": "family", "desktop": "x11", "serviceAccountEmail": "fixture"}
+	check(db.FleetRegistry.Create(ctx, fields))
+	root, err := db.Gateways.GetRoot(ctx, id)
+	check(err)
+	rt, err := db.FleetRegistry.Get(ctx, id)
+	check(err)
+	machine := &firstVMFixture{home: map[string]any{"name": "octogee-computer-test-u-echo-home", "id": "11", "source": "projects/project/zones/zone/disks/octogee-computer-test-u-echo-home", "sizeGb": 30}}
+	if slug == "retained" {
+		machine.retained = true
+		machine.home = map[string]any{"id": "11", "projectId": "project", "zone": "zone", "name": "original", "source": "projects/project/zones/zone/disks/original", "sizeGb": float64(30)}
+		check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeDisk": machine.home, "homeMigration": map[string]any{"phase": "complete", "preparedFor": map[string]any{"leaseId": "lease", "generation": 1, "sizingKey": "small"}}}}, nil))
+	}
+	d.vm = machine
+	d.releaseEnvironment = "test"
+	d.beforeWrite = d.checkWrite
+	if err := d.observeVM(ctx, *root, rt); err == nil || machine.writes != 0 {
+		t.Fatal("created a VM with stale source assignment")
+	}
+	lease["sourceAssignmentEpoch"] = 1
+	check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{Statuses: []string{"provisioning"}}))
+	if machine.retained {
+		machine.changed = true
+		if err := d.observeVM(ctx, *root, rt); err == nil || machine.writes != 0 {
+			t.Fatal("changed boot image selected")
+		}
+		machine.changed = false
+	}
+	check(d.observeVM(ctx, *root, rt))
+	staged, err := db.FleetRegistry.Get(ctx, id)
+	check(err)
+	user, err := db.Users.Get(ctx, uid)
+	check(err)
+	if user.Home.HomeDisk["id"] != "11" || staged.VM["instanceId"] != machine.state.ID || machine.retained && user.Home.HomeDisk["bootImage"] == nil || staged.Lifecycle != "provisioning" || staged.VMInstance["ownerUid"] != uid {
+		t.Fatal("first boot did not persist the protected home and VM binding")
+	}
+	if err := d.observeVM(ctx, *root, staged); err == nil {
+		t.Fatal("admitted VM before healthy boot")
+	}
+	if err := d.firstBoot(ctx, *root, rt); err == nil || machine.writes != 1 {
+		t.Fatal("recreated a retained computer")
+	}
+	if !machine.retained {
+		for _, generation := range []int{2, 1} {
+			check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmImages": map[string]any{"instanceId": machine.state.ID, "observedAt": 200, "containers": checks}, "heartbeat": map[string]any{"status": "booting", "lastHeartbeatAt": 200, "startedAt": 200, "mountedCustomers": []string{}, "openclawProcess": map[string]any{"state": "held"}, "configuredBuilder": map[string]any{"state": "claimed", "generation": generation}}}, nil))
+			if generation == 2 && d.observeVM(ctx, *root, staged) == nil {
+				t.Fatal("held guest admitted under a different allocation")
+			}
+		}
+	} else {
+		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmImages": map[string]any{"instanceId": machine.state.ID, "observedAt": 200, "containers": checks}, "openclawHealthyBuild": payload["openclawSourceSha"], "heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": 200}}, nil))
+	}
+	check(d.observeVM(ctx, *root, staged))
+	live, err := db.Gateways.GetRoot(ctx, id)
+	check(err)
+	running, err := db.FleetRegistry.Get(ctx, id)
+	check(err)
+	if live.LiveRelease == nil || *live.LiveRelease != 1 || running.Release != 1 || running.Lifecycle != "serving" || machine.writes != 1 {
+		t.Fatal("VM never admitted")
+	}
+	if machine.retained {
+		t.Run("archive", func(t *testing.T) { testArchivedGuest(t, d, machine) })
+	}
+}

@@ -37,26 +37,7 @@ spec:
           containers:
             - name: platform-state-expiry
               image: "{{ required "glm-controller.image.repository is required" .Values.image.repository }}:{{ required "glm-controller.image.tag is required" .Values.image.tag }}@{{ required "glm-controller.image.digest is required" .Values.image.digest }}"
-              command:
-                - /usr/bin/tini
-                - --
-                - node
-                - --input-type=module
-                - --eval
-                - |
-                  import { platformStateStoreForDeploymentTarget } from '@octogee/core/platform-state';
-
-                  const store = await platformStateStoreForDeploymentTarget({
-                    deploymentTargetId: process.env.DEPLOYMENT_TARGET_ID,
-                    applicationName: 'platform-state-expiry',
-                    logger: console,
-                  });
-                  try {
-                    const expired = await store.sweepExpired(Date.now(), 500);
-                    console.info(JSON.stringify(expired));
-                  } finally {
-                    await store.close();
-                  }
+              command: ["/usr/local/bin/octogee-fleet-controller", "sweep-expired"]
               securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true

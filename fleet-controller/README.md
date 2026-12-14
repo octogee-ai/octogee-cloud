@@ -24,6 +24,19 @@ It is not responsible for:
 
 [Architecture](../docs/architecture.md) shows where it sits.
 
+## Go rollout and Git key cleanup
+
+The leader checks the provisioning registry against live gateway pods and VM
+instance IDs every minute. Missing or incomplete observations stop cleanup.
+A holder must be absent on two complete checks at least ten minutes apart.
+The provisioning service retains any registrations newer than its snapshot.
+
+The Gitea pass checks managed gateway keys on workspace accounts. It protects
+keys still assigned to a holder, aliases of live keys and keys younger than
+ten minutes. The existing `GITEA_GATEWAY_KEY_GC_MODE` setting applies to both
+passes. In `dry-run` mode the controller reports eligible counts only.
+In TEST, compare those counts with gateway replacements before promotion.
+
 ## Compare gateway images
 
 Release tooling in a pinned Cloud checkout can use the same OpenClaw runtime

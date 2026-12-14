@@ -72,7 +72,7 @@ describe("umbrella chart security hardening", () => {
     ]);
   });
 
-  it("routes unmatched edge Ingress traffic to a zero-privilege 404 backend with tini/SIGTERM handling and gated NetworkPolicy", () => {
+  it("routes unmatched edge Ingress traffic to a zero-privilege 404 backend with a native command and gated NetworkPolicy", () => {
     const traefikDocs = parseAll(chart.helmTemplate({ sets: EDGE_INGRESS_ENABLED }));
     const ingress = findParsed(traefikDocs, "Ingress", "octogee-edge-ingress");
     expect(ingress).toBeDefined();
@@ -96,8 +96,7 @@ describe("umbrella chart security hardening", () => {
       readOnlyRootFilesystem: true,
       capabilities: { drop: ["ALL"] },
     });
-    expect(container.command.slice(0, 3)).toEqual(["/usr/bin/tini", "--", "node"]);
-    expect(container.command.join(" ")).toContain("SIGTERM");
+    expect(container.command).toEqual(["/usr/local/bin/octogee-fleet-controller", "edge-default-backend"]);
 
     expect(findParsed(traefikDocs, "NetworkPolicy", "octogee-edge-default-backend")).toBeUndefined();
 

@@ -49,26 +49,7 @@ spec:
         - name: default-backend
           image: "{{ required "glm-controller.image.repository is required" $image.repository }}:{{ required "glm-controller.image.tag is required" $image.tag }}@{{ required "glm-controller.image.digest is required" $image.digest }}"
           imagePullPolicy: IfNotPresent
-          command:
-            - /usr/bin/tini
-            - --
-            - node
-            - -e
-            - |
-              const http = require("node:http");
-              const server = http.createServer((req, res) => {
-                if (req.url === "/healthz") {
-                  res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
-                  res.end("ok\n");
-                  return;
-                }
-                res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
-                res.end("404 not found\n");
-              });
-              const shutdown = () => server.close(() => process.exit(0));
-              process.on("SIGTERM", shutdown);
-              process.on("SIGINT", shutdown);
-              server.listen(8080, "0.0.0.0");
+          command: ["/usr/local/bin/octogee-fleet-controller", "edge-default-backend"]
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

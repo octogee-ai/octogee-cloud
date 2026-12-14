@@ -1,0 +1,304 @@
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
+)
+
+type warmVM struct {
+	testVM
+	disks  compute.GuestDisks
+	events []string
+}
+
+func (v *warmVM) List(context.Context, string, map[string]string) ([]compute.VmDescription, error) {
+	return []compute.VmDescription{v.state}, nil
+}
+func (v *warmVM) VerifiedGuestDisks(context.Context, compute.VmDescription, string, string) (compute.GuestDisks, error) {
+	return v.disks, nil
+}
+func (v *warmVM) Resume(context.Context, string, string) error {
+	v.events = append(v.events, "resume")
+	v.state.Status = "RUNNING"
+	return nil
+}
+func (v *warmVM) Suspend(context.Context, string, string) error {
+	v.events = append(v.events, "suspend")
+	v.state.Status = "SUSPENDED"
+	return nil
+}
+func (v *warmVM) PublishGuestImage(_ context.Context, expected compute.VmDescription, gateway, owner, image string) error {
+	if expected.ID != v.state.ID || gateway != "gw-alice" || owner != "u-alice" {
+		return context.Canceled
+	}
+	v.events = append(v.events, "publish")
+	v.state.Metadata["gateway-image"] = image
+	return nil
+}
+
+type fixtureAuthority struct {
+	release adminapi.ResolvedGatewayRelease
+}
+
+func (a fixtureAuthority) ResolveBySourceSHA(context.Context, string) (*adminapi.ResolvedGatewayRelease, error) {
+	return &a.release, nil
+}
+func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string]any) {
+	previousNow, previousVM, previousSurge := d.now, d.vm, d.surge
+	t.Cleanup(func() { d.now, d.vm, d.surge = previousNow, previousVM, previousSurge })
+	ctx, db := t.Context(), d.store
+	check := func(e error) {
+		t.Helper()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	id, uid, source := "gw-alice", "u-alice", "shared-warm"
+	check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": source, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
+	home := map[string]any{"id": "33", "sizeGb": 30, "source": "projects/project/zones/zone/disks/home"}
+	check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "parked-fixture"}, func(tx *platformstate.Store) error {
+		check(tx.Gateways.DeleteAssignment(ctx, id, uid, nil))
+		check(tx.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: source, UID: uid, Slug: "alice", State: "serving", Epoch: 2, Source: "migrate-user", CreatedAt: 200, UpdatedAt: 200}))
+		return tx.Users.Patch(ctx, uid, map[string]any{"gateway": map[string]any{"gatewayId": source, "gatewayAssignedAt": 200}, "home": map[string]any{"homeDisk": home}}, nil)
+	}))
+	check(db.Users.SetActivationLease(ctx, uid, map[string]any{"leaseId": "lease", "generation": 3, "targetGatewayId": id, "status": "parked"}, platformstate.ActivationLeaseFence{Statuses: []string{"active"}}))
+	check(db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "paused"}, nil))
+	rt["status"] = "SUSPENDED"
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vm": rt}, nil))
+	guest := &warmVM{testVM: *d.vm.(*testVM), disks: compute.GuestDisks{Home: home, BootImageID: "77", BootDiskID: "55"}}
+	guest.state.Status = "SUSPENDED"
+	d.vm = guest
+	d.surge = &surge.SurgeRuntimeClient{Transport: registryTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path != "/surge-ready" {
+			t.Fatal("unexpected VM call")
+		}
+		return httptest.NewRecorder().Result(), nil
+	})}
+	now := int64(300)
+	d.now = func() time.Time { return time.UnixMilli(now) }
+	data, _ := json.Marshal(old)
+	digest := "sha256:" + strings.Repeat("2", 64)
+	var payload map[string]any
+	check(json.Unmarshal([]byte(strings.ReplaceAll(string(data), strings.Repeat("1", 64), strings.Repeat("2", 64))), &payload))
+	sha := strings.Repeat("a", 40)
+	release := adminapi.ResolvedGatewayRelease{Payload: payload, Artifact: payload, PayloadHash: helm.CanonicalFingerprint(payload), SourceSHA: sha, ManifestDigest: digest}
+	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, ReleaseAuthority: fixtureAuthority{release}, InternalServiceKey: "fixture", Now: d.now}).Handler()
+	enqueue := func(suffix string, want int) string {
+		req := httptest.NewRequest("POST", "/api/admin/isolated-gateways/"+id+"/prewarm-guest-release"+suffix, strings.NewReader(`{"uid":"u-alice","environmentRollout":true,"sourceSha":"`+sha+`"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Internal-Service-Key", "fixture")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("%s %d: %s", suffix, rec.Code, rec.Body.String())
+		}
+		var reply map[string]any
+		check(json.Unmarshal(rec.Body.Bytes(), &reply))
+		return textField(reply, "operationId")
+	}
+	enqueue("?dryRun=true", 200)
+	ops, err := db.Journal.ListOperationsForUID(ctx, uid, "prewarm-gateway", nil)
+	check(err)
+	if len(ops) != 0 {
+		t.Fatal("dry run wrote to journal")
+	}
+	operation := enqueue("", 202)
+	if operation == "" || enqueue("", 202) != operation {
+		t.Fatal("duplicate prewarm")
+	}
+	load := func() platformstate.OperationRecord {
+		op, err := db.Journal.GetOperation(ctx, operation)
+		check(err)
+		return *op
+	}
+	check(d.operationTick(ctx))
+	if load().Output["prewarmState"] != "booting" {
+		t.Fatal("not claimed")
+	}
+	guest.disks.BootDiskID = "99"
+	if err := d.operationTick(ctx); err == nil || len(guest.events) > 0 {
+		t.Fatal("replaced disk woke")
+	}
+	guest.disks.BootDiskID = "55"
+	for range 3 {
+		check(d.operationTick(ctx))
+	}
+	if strings.Join(guest.events, ",") != "resume" {
+		t.Fatal("published before new healthy evidence", guest.events)
+	}
+	now = 400
+	container := func(name, repo string) map[string]any {
+		return map[string]any{"name": name, "running": true, "imageReference": "registry/" + repo + "@" + digest, "digests": []any{"registry/" + repo + "@" + digest}}
+	}
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": now}, "vmImages": map[string]any{"instanceId": "123", "observedAt": now, "containers": []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}}}, nil))
+	for range 5 {
+		check(d.operationTick(ctx))
+	}
+	op := load()
+	if op.Status != "succeeded" || op.Output["prewarmState"] != "parked" || op.Output["homeDiskId"] != "33" || op.Output["bootDiskId"] != "55" || op.Output["instanceId"] != "123" || number(op.Output["guestVerifiedAt"]) != now || number(op.Output["release"]) != 3 || strings.Join(guest.events, ",") != "resume,publish,suspend" {
+		t.Fatalf("incomplete proof %v %+v", guest.events, op)
+	}
+	if enqueue("", 200) != "" {
+		t.Fatal("already-current requeued")
+	}
+	check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: source, Release: 1, CreatedAt: 1, CreatedBy: "fixture", Payload: payload, PayloadHash: helm.CanonicalFingerprint(payload)}))
+	check(db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "client", "placementAutomationYieldedAt": now, "sizingProfiles": map[string]any{"retained": map[string]any{"isolation": "isolated", "sizingTier": "s", "computer": map[string]any{"runtime": "gce-vm", "homeSizeGiB": 40, "machineType": "e2-standard-4", "provisioningModel": "STANDARD", "bootDisk": map[string]any{"type": "pd-balanced", "sizeGb": 40}}}}}, ""))
+	defer func() {
+		check(db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "fleet-controller", "placementAutomationYieldedAt": nil}, ""))
+	}()
+	lease := map[string]any{"status": "requested", "leaseId": "wake", "generation": 4, "sourceGatewayId": source, "sourceAssignmentEpoch": 2, "entitlementTier": "retained", "sizingTier": "s", "builderSlug": "alice"}
+	check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{Statuses: []string{"parked"}}))
+	d.releaseEnvironment = "test"
+	handler = adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: d.now, ReadSizingKey: func(context.Context, string) (string, error) { return "retained", nil }, VerifyHome: d.verifyHome}).Handler()
+	homeReq := func(suffix string, code int) {
+		t.Helper()
+		req := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/home/prepare"+suffix, strings.NewReader(`{"leaseId":"wake","generation":4,"sourceGatewayId":"shared-warm","sourceAssignmentEpoch":2,"sizingKey":"retained","sizingTier":"s"}`))
+		req.Header.Set("X-Internal-Service-Key", "fixture")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != code {
+			t.Fatal(rec.Code, rec.Body.String())
+		}
+	}
+	homeReq("?dryRun=true", 200)
+	owner, err := db.Users.Get(ctx, uid)
+	check(err)
+	if owner.Home.HomeMigration != nil {
+		t.Fatal("dry preparation wrote state")
+	}
+	guest.disks.Home = map[string]any{"id": "77", "sizeGb": 30, "source": home["source"]}
+	homeReq("", 409)
+	guest.disks.Home = home
+	homeReq("", 200)
+	allocate := func(p string, code int) {
+		t.Helper()
+		req := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/isolated-gateway/allocate", strings.NewReader(`{"leaseId":"wake","generation":4,"sourceGatewayId":"shared-warm","sourceAssignmentEpoch":2,"sizingKey":"retained","sizingTier":"s"`+p+"}"))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Internal-Service-Key", "fixture")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != code || code == 200 && (!strings.Contains(rec.Body.String(), `"outcome":"resumed"`) || !strings.Contains(rec.Body.String(), `"gatewayId":"gw-alice"`)) {
+			t.Fatal(rec.Code, rec.Body.String())
+		}
+	}
+	allocate(`,"parkedGateway":{"gatewayId":"gw-alice","generation":2}`, 409)
+	allocate("", 200)
+	homeReq("", 200)
+	allocate(`,"parkedGateway":{"gatewayId":"gw-alice","generation":3}`, 200)
+	root, err := db.Gateways.GetRoot(ctx, id)
+	check(err)
+	status, err := db.FleetRegistry.Get(ctx, id)
+	check(err)
+	guest.disks.Home = map[string]any{"id": "34", "source": home["source"]}
+	if err := d.observeVM(ctx, *root, status); err == nil || len(guest.events) != 3 {
+		t.Fatal("changed home disk resumed")
+	}
+	guest.disks.Home = home
+	guest.disks.BootDiskID = "56"
+	if err := d.observeVM(ctx, *root, status); err == nil || len(guest.events) != 3 {
+		t.Fatal("resumed with a replaced boot disk")
+	}
+	guest.disks.BootDiskID = "55"
+	check(d.observeVM(ctx, *root, status))
+	bundle, _, err := db.Gateways.GetVMRuntime(ctx, id)
+	check(err)
+	identity := nestedMap(bundle, "builderIdentity")
+	if strings.Join(guest.events, ",") != "resume,publish,suspend,resume" || identity["leaseId"] != "wake" || number(identity["generation"]) != 4 {
+		t.Fatal("wrong retained generation", identity, guest.events)
+	}
+
+	now = 500
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": now}, "vmImages": map[string]any{"instanceId": "123", "observedAt": now, "containers": []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}}}, nil))
+	pod, err := d.isolatedMovePod(ctx, *root, true)
+	check(err)
+	if pod.UID != "octogee-gateway-gw-alice-vm-123" || pod.PodIP != guest.state.InternalIP || !pod.Ready {
+		t.Fatal("invalid guest transfer endpoint", pod)
+	}
+	build, err := d.moveBuild(ctx, *root, pod)
+	check(err)
+	if build != payload["openclawSourceSha"] {
+		t.Fatal("builder build missing")
+	}
+	guest.state.ID = "124"
+	if _, err := d.isolatedMovePod(ctx, *root, true); err == nil {
+		t.Fatal("accepted replaced VM")
+	}
+	guest.state.ID = "123"
+	now = 600
+	check(db.Users.SetActivationLease(ctx, uid, platformstate.Clear, platformstate.ActivationLeaseFence{Statuses: []string{"provisioning"}}))
+	check(db.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"managedBy": "operator"}}, nil))
+	check(db.Gateways.PatchRoot(ctx, id, map[string]any{"allocation": map[string]any{"leaseId": "operator-prior", "claimedByUid": uid, "generation": 4}, "desiredStatus": "paused", "updatedBy": "return-proof"}, nil))
+	returned, err := db.FleetRegistry.Get(ctx, id)
+	check(err)
+	returned.VM["status"], returned.VM["stopReason"] = "SUSPENDED", "idle"
+	returned.VMInstance["replicas"] = 0
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vm": returned.VM, "vmInstance": returned.VMInstance}, nil))
+	guest.state.Status = "SUSPENDED"
+	release.Artifact = old
+	release.PayloadHash = helm.CanonicalFingerprint(old)
+	handler = adminapi.NewServer(adminapi.ServerDeps{Store: db, ReleaseAuthority: fixtureAuthority{release}, InternalServiceKey: "fixture", Now: d.now}).Handler()
+	give := func(code int) string {
+		t.Helper()
+		req := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/isolated-gateway", strings.NewReader(`{"sourceSha":"`+sha+`","sizingProfile":"retained"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Internal-Service-Key", "fixture")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != code {
+			t.Fatal(rec.Code, rec.Body.String())
+		}
+		var result map[string]any
+		check(json.Unmarshal(rec.Body.Bytes(), &result))
+		if code == 202 && result["gatewayId"] != id {
+			t.Fatal("operator created a duplicate computer")
+		}
+		return textField(result, "operationId")
+	}
+	give(409)
+	check(db.Journal.CreateOperation(ctx, map[string]any{"id": "return-proof", "kind": "migrate-user", "origin": "operator", "status": "succeeded", "createdAt": 510, "startedAt": 520, "cutoverCommittedAt": 530, "completedAt": 560, "schedulerHandoffReleased": true, "createdBy": "fixture", "inputUid": uid, "input": map[string]any{"uid": uid, "fromGatewayId": id, "toGatewayId": source}, "output": map[string]any{"nativeSourcePark": map[string]any{"parked": "suspended"}}, "steps": []any{}}))
+	giveID := give(202)
+	give(409)
+	move, err := db.Journal.GetOperation(ctx, giveID)
+	check(err)
+	warmID := textField(move.Input, "awaitGuestRelease")
+	if warmID == "" {
+		t.Fatal("migration not linked to verified guest deployment")
+	}
+	check(d.advanceOperation(ctx, *move))
+	for range 3 {
+		check(d.operationTick(ctx))
+	}
+	if guest.state.Status != "RUNNING" {
+		t.Fatal("operator did not resume original guest")
+	}
+	now = 700
+	digest = "sha256:" + strings.Repeat("1", 64)
+	gen, podUID, migration := 5, "octogee-gateway-"+id+"-vm-123", ""
+	d.surge = prelaunchClient(t, id, testFleetKey(t), podUID, "aaaaaaa-oc2026.12.13", &gen, &podUID, &migration)
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "booting", "startedAt": now, "lastHeartbeatAt": now, "mountedCustomers": []string{}, "openclawProcess": map[string]any{"state": "held"}, "configuredBuilder": map[string]any{"state": "claimed", "generation": gen}}, "vmImages": map[string]any{"instanceId": "123", "observedAt": now, "containers": []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}}}, nil))
+	for range 2 {
+		check(d.operationTick(ctx))
+	}
+	warmer, err := db.Journal.GetOperation(ctx, warmID)
+	check(err)
+	move, err = db.Journal.GetOperation(ctx, giveID)
+	check(err)
+	root, err = db.Gateways.GetRoot(ctx, id)
+	check(err)
+	if root.Allocation.Generation != 5 || !strings.HasPrefix(root.Allocation.LeaseID, "operator-") || root.DesiredStatus != "running" || root.LiveRelease == nil || *root.LiveRelease != 4 || warmer.Status != "succeeded" || warmer.Output["prewarmState"] != "activation-ready" || move.Status != "pending" || strings.Join(guest.events, ",") != "resume,publish,suspend,resume,resume,publish" {
+		t.Fatalf("repeated operator activation failed %v %+v %+v", guest.events, root, warmer)
+	}
+	check(db.Journal.PatchOperation(ctx, giveID, map[string]any{"status": "failed", "completedAt": now, "error": "fixture end"}, nil))
+}

@@ -14,16 +14,15 @@ import {
 const repoRoot = dirname(realpathSync(resolve(import.meta.dirname, "../../docker")));
 
 const SERVICE_DOCKERFILES = [
-  "fleet-controller/Dockerfile",
   "platform-api/Dockerfile",
 ] as const;
 
 const SERVICE_IMAGES = [
-  "glm-controller",
   "octogee-api",
 ] as const;
 
 const GO_SERVICE_IMAGES = [
+  "glm-controller",
   "llm-broker",
   "gateway-router",
   "mattermost-callback-router",
@@ -169,7 +168,7 @@ describe("centralized octogee-node-base Dockerfile", () => {
   });
 
   it.each(GO_SERVICE_IMAGES)("%s builds a static Go binary onto distroless without Node or octogee-node-base", (image) => {
-    const source = read(`${image}/Dockerfile`);
+    const source = read(`${image === "glm-controller" ? "fleet-controller" : image}/Dockerfile`);
     expect(source).toMatch(/^FROM golang:1\.27\.4-alpine@sha256:[a-f0-9]{64}\s+AS\s+builder$/m);
     expect(source).toContain("CGO_ENABLED=0");
     expect(source).toContain("go build");

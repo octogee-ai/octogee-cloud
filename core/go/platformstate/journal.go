@@ -243,8 +243,7 @@ func normalizeOperationInputForStore(input map[string]any) map[string]any {
 		return nil
 	}
 	if slug, ok := input["userSlug"].(string); ok {
-		out := make(map[string]any, len(input)+1)
-		maps.Copy(out, input)
+		out := maps.Clone(input)
 		out["builderSlug"] = slug
 		return out
 	}
@@ -415,6 +414,21 @@ func (r *JournalRepo) ListOperationsByStatus(ctx context.Context, statuses []str
 		return []OperationRecord{}, nil
 	}
 	rows, err := SelectRecords(ctx, r.session, "journal.operations.listByStatus", "SELECT * FROM $schema.operations WHERE status = ANY($1::text[]) ORDER BY id", statuses)
+	if err != nil {
+		return nil, err
+	}
+	return decodeOperationRows(rows), nil
+}
+
+func (r *JournalRepo) ListUnreleasedSchedulerHandoffs(ctx context.Context) ([]OperationRecord, error) {
+	rows, err := SelectRecords(ctx, r.session, "journal.operations.listUnreleasedSchedulerHandoffs", `SELECT * FROM $schema.operations WHERE kind='migrate-user' AND status IN ('pending','failed') AND scheduler_handoff_released=false ORDER BY created_at,id`)
+	if err != nil {
+		return nil, err
+	}
+	return decodeOperationRows(rows), nil
+}
+func (r *JournalRepo) ListFailedSourceResumes(ctx context.Context) ([]OperationRecord, error) {
+	rows, err := SelectRecords(ctx, r.session, "journal.operations.listFailedSourceResumes", `SELECT * FROM $schema.operations WHERE kind='migrate-user' AND status='failed' AND steps @> '[{"name":"rollback:resume-ingress"}]'::jsonb ORDER BY completed_at,id`)
 	if err != nil {
 		return nil, err
 	}
@@ -593,4 +607,46 @@ func (r *JournalRepo) PatchRecoveryReceipt(ctx context.Context, receiptID string
 
 func (r *JournalRepo) DeleteRecoveryReceipt(ctx context.Context, receiptID string) error {
 	return DeleteRecord(ctx, r.session, "journal.recoveryReceipts.delete", RecordTarget{Table: gatewayRecoveryReceiptsTable, Key: []any{receiptID}}, nil)
+}
+
+// RecentHistory reads only the requested window of the two journal tables.
+// Rows share a stable (created_at, id) ordering, including tied timestamps.
+func (r *JournalRepo) RecentHistory(ctx context.Context, status string, limit int) ([]OperationRecord, []map[string]any, error) {
+	rows, err := SelectRecords(ctx, r.session, "journal.history.operations",
+		"SELECT * FROM $schema.operations WHERE ($1::text='' OR status=$1) ORDER BY created_at DESC,id DESC LIMIT $2", status, limit)
+	if err != nil {
+		return nil, nil, err
+	}
+	audits, err := SelectRecords(ctx, r.session, "journal.history.audits",
+		"SELECT * FROM $schema.operation_audits WHERE ($1::text='' OR status=$1) ORDER BY created_at DESC,id DESC LIMIT $2", status, limit)
+	if err != nil {
+		return nil, nil, err
+	}
+	for i, raw := range audits {
+		audit := map[string]any{"recordType": "audit"}
+		for _, c := range operationAuditsTable.Columns {
+			if value := raw[c.Column]; value != nil || c.NullAsNull {
+				audit[c.Field] = value
+			}
+		}
+		audits[i] = audit
+	}
+	return decodeOperationRows(rows), audits, nil
+}
+
+// UnresolvedOperations also returns failed migrations still referenced by
+// current placements, even when the active-operation window is full.
+func (r *JournalRepo) UnresolvedOperations(ctx context.Context, limit int) ([]OperationRecord, error) {
+	rows, err := SelectRecords(ctx, r.session, "journal.history.unresolved", `
+  (SELECT * FROM $schema.operations WHERE status IN ('pending','running')
+   ORDER BY created_at DESC,id DESC LIMIT $1)
+  UNION ALL
+  SELECT * FROM $schema.operations o WHERE o.kind='migrate-user'
+   AND o.status IN ('failed','rolled-back')
+   AND EXISTS (SELECT 1 FROM $schema.gateway_assignments a WHERE a.updated_by_operation_id=o.id)
+  ORDER BY created_at DESC,id DESC`, limit)
+	if err != nil {
+		return nil, err
+	}
+	return decodeOperationRows(rows), nil
 }

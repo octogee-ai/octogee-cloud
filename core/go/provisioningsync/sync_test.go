@@ -1,0 +1,275 @@
+package provisioningsync
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
+	"github.com/octogee-ai/octogee-cloud/core/go/usersnapshot"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestEndpointScope(t *testing.T) {
+	env := map[string]string{"PROVISIONING_SERVICE_TOKEN_PATH": "/fixture", "K8S_NAMESPACE": "fixture"}
+	for _, endpoint := range []string{"https://example.com", "http://provisioning-service.other.svc.cluster.local:8080", "http://provisioning-service:8080/elsewhere"} {
+		env["PROVISIONING_SERVICE_URL"] = endpoint
+		if _, err := New(nil, env); err == nil {
+			t.Fatal(endpoint)
+		}
+	}
+}
+func TestPostgresUserProjection(t *testing.T) {
+	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("requires disposable PostgreSQL")
+	}
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
+	check(err)
+	pool, err := platformstate.NewPool(ctx, settings, "projection-fixture")
+	check(err)
+	defer pool.Close()
+	schema := fmt.Sprintf("projection_test_%d", time.Now().UnixNano())
+	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
+	check(err)
+	defer func() { _, e := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(e) }()
+	enc, err := secretstore.NewRootKeyEncryptor("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
+	check(err)
+	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema, Encryptor: enc})
+	account := platformstate.UserAccountRecord{UID: "u1", Name: "alice", Email: "alice@example.test", CreatedAt: 1000}
+	check(db.Users.Admit(ctx, "u1", platformstate.AdmitUserInput{Slug: "alice", CreatedAt: int64(1000), ProvisioningStartedAt: int64(1000)}))
+	check(db.UserAccounts.Create(ctx, account))
+	token := t.TempDir() + "/token"
+	check(os.WriteFile(token, []byte("test"), 0600))
+	s, err := New(db, map[string]string{"PROVISIONING_SERVICE_URL": "http://provisioning-service.fixture.svc.cluster.local:8080", "PROVISIONING_SERVICE_TOKEN_PATH": token, "K8S_NAMESPACE": "fixture", "OPENCLAW_DIR": "/state"})
+	check(err)
+	ready := object{"uid": "u1", "generation": 1, "sourceRevision": "1", "resourceVersion": "2", "spec": desired(&account, "", nil), "status": object{"observedGeneration": 1, "conditions": []object{{"type": "ChatReady", "status": "True"}, {"type": "CredentialsIssued", "status": "True"}}, "outputs": object{"chat": object{"userId": "caller", "teamId": "team", "agentBotUserId": "coach", "channels": object{"general": "general", "agent": "agent"}}}}}
+	var resourceReady resource
+	raw, err := json.Marshal(ready)
+	check(err)
+	check(json.Unmarshal(raw, &resourceReady))
+	var writes, reads atomic.Int32
+	put := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test" {
+			w.WriteHeader(403)
+			return
+		}
+		switch r.Method + " " + r.URL.Path {
+		case "GET /v1/provisionings":
+			if !r.URL.Query().Has("watch") {
+				fmt.Fprint(w, `{"resourceVersion":"0","items":[]}`)
+				return
+			}
+			if r.URL.Query().Get("resourceVersion") == "0" {
+				select {
+				case <-r.Context().Done():
+					return
+				case <-put:
+				}
+				json.NewEncoder(w).Encode(object{"resourceVersion": "2", "items": []any{ready}})
+				return
+			}
+			<-r.Context().Done()
+		case "PUT /v1/users/u1/provisioning":
+			var doc object
+			if json.NewDecoder(r.Body).Decode(&doc) != nil || doc["sourceRevision"] == nil || doc["spec"].(object)["email"] != account.Email {
+				t.Error("bad provisioning request")
+				w.WriteHeader(400)
+				return
+			}
+			writes.Add(1)
+			select {
+			case put <- struct{}{}:
+			default:
+			}
+			json.NewEncoder(w).Encode(object{"uid": "u1", "resourceVersion": "1", "spec": doc["spec"], "generation": 1})
+		case "GET /v1/users/u1/credentials/user-chat-token", "GET /v1/users/u1/credentials/agent-chat-token":
+			reads.Add(1)
+			name := strings.TrimPrefix(r.URL.Path, "/v1/users/u1/credentials/")
+			json.NewEncoder(w).Encode(object{"name": name, "value": "fixture-" + name, "version": 1})
+		default:
+			t.Error(r.Method, r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+	s.base = srv.URL
+	run, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- s.Run(run) }()
+	for {
+		u, err := db.Users.Get(ctx, "u1")
+		check(err)
+		if u.OpenClaw.ProvisionedAt != nil {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("sync exited %v, writes=%d reads=%d failures=%v", err, writes.Load(), reads.Load(), s.failures)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	cancel()
+	check(<-done)
+	u, err := db.Users.Get(ctx, "u1")
+	check(err)
+	if str(u.WorkspaceID) != "alice" || u.OpenClaw.CustomerDir != "/state/customers/alice" || str(u.Role) != "user" || str(u.MattermostUserID) != "caller" || len(u.Agents.AgentIDs) != 1 || u.Agents.AgentIDs[0] != "octogee-alice-coach" {
+		t.Fatalf("incomplete mirror")
+	}
+	member, id, err := db.Workspaces.MirrorIdentity(ctx, "u1", "alice")
+	check(err)
+	if !member || id != "coach" {
+		t.Fatal(member, id)
+	}
+	for key, want := range map[string]string{"coach-dm": "agent", "general": "general"} {
+		row, err := db.Workspaces.GetChannel(ctx, platformstate.WorkspaceChannelScope{WorkspaceSlug: "alice"}, key)
+		check(err)
+		if row == nil || str(row.MattermostChannelID) != want {
+			t.Fatal(key)
+		}
+	}
+	for _, id := range []string{"mattermost", "coachMattermost"} {
+		sec, err := db.Secrets.Get(ctx, "u1", id)
+		check(err)
+		if sec == nil || !strings.HasPrefix(sec.PersonalToken, "fixture-") {
+			t.Fatal("missing chat identity")
+		}
+	}
+	check(db.Gateways.CreateRoot(ctx, object{"gatewayId": "shared-a", "createdAt": int64(1000), "createdBy": "op", "updatedAt": int64(1000), "updatedBy": "op", "latestRelease": 1, "desiredRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
+	check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "check-fleet-snapshot"}, func(tx *platformstate.Store) error {
+		snapshot, err := usersnapshot.Load(ctx, tx, "u1", "shared-a")
+		if err != nil {
+			return err
+		}
+		data, err := json.Marshal(snapshot)
+		if err != nil {
+			return err
+		}
+		var guest struct {
+			Slug, CustomerMmUserID, CoachMmUserID, CoachToken, OwnerName string
+			Channels                                                     []object
+			AgentIDs                                                     []string
+		}
+		if err := json.Unmarshal(data, &guest); err != nil {
+			return err
+		}
+		if guest.Slug != "alice" || guest.OwnerName != "alice" || guest.CustomerMmUserID != "caller" || guest.CoachMmUserID != "coach" || guest.CoachToken != "fixture-agent-chat-token" || len(guest.Channels) != 2 || len(guest.AgentIDs) != 1 {
+			return fmt.Errorf("incomplete recovery snapshot, channels=%d agents=%d", len(guest.Channels), len(guest.AgentIDs))
+		}
+		return nil
+	}))
+	check(s.reconcile(ctx, "u1", &resourceReady))
+	unchanged, err := db.Users.Get(ctx, "u1")
+	check(err)
+	if unchanged.Revision != u.Revision || writes.Load() != 1 || reads.Load() != 2 {
+		t.Fatalf("repeated writes or reads, puts %d reads %d", writes.Load(), reads.Load())
+	}
+	resourceReady.Status.Outputs.Chat.AgentBotUserID = "other"
+	if err := s.reconcile(ctx, "u1", &resourceReady); err != errConflict {
+		t.Fatal("foreign identity accepted", err)
+	}
+	resourceReady.Spec["slug"] = "bob"
+	if err := s.reconcile(ctx, "u1", &resourceReady); err != errSlug {
+		t.Fatal("foreign slug accepted", err)
+	}
+}
+
+func TestInitializeSharedSystemConfig(t *testing.T) {
+	token := t.TempDir() + "/token"
+	if err := os.WriteFile(token, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sha := strings.Repeat("a", 40)
+	for _, tc := range []struct {
+		reply, want string
+		ok          bool
+	}{
+		{`{"commit":"` + sha + `"}`, sha, true}, {`{"commit":null}`, "", true}, {`{}`, "", false}, {`{"commit":"invalid"}`, "", false},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body object
+			if r.Method != "POST" || r.URL.Path != "/v1/users/user1/provisioning/initial-shared-system-config" || r.Header.Get("Authorization") != "Bearer fixture" || json.NewDecoder(r.Body).Decode(&body) != nil || len(body) != 3 || body["slug"] != "alice" || body["startedAt"] != float64(10) || body["gitCreatedAt"] != float64(20) {
+				t.Error("unexpected initialization request")
+			}
+			fmt.Fprint(w, tc.reply)
+		}))
+		s := &Sync{client: srv.Client(), tokenPath: token, base: srv.URL}
+		got, err := s.InitializeSharedSystemConfig(t.Context(), "user1", "alice", 10, 20)
+		srv.Close()
+		if got != tc.want || (err == nil) != tc.ok {
+			t.Errorf("response %s got %s err %v", tc.reply, got, err)
+		}
+	}
+}
+
+func TestGatewayGitKeysReleaseRequiresZeroRemaining(t *testing.T) {
+	token := t.TempDir() + "/token"
+	if err := os.WriteFile(token, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, reply := range []string{`{}`, `{"remaining":null}`, `{"remaining":-1}`, `{"remaining":1}`, `{"remaining":0}`} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != "DELETE" || r.URL.Path != "/v1/gateways/gw-park/git-keys" || r.Header.Get("Authorization") != "Bearer fixture" {
+				t.Error("unexpected release scope")
+			}
+			fmt.Fprint(w, reply)
+		}))
+		s := Sync{client: srv.Client(), tokenPath: token, base: srv.URL}
+		proof, kept, err := s.ReleaseGatewayGitKeys(t.Context(), "gw-park")
+		srv.Close()
+		if (err == nil && kept == "" && proof["gatewayId"] == "gw-park") != (reply == `{"remaining":0}`) {
+			t.Fatalf("invalid release proof for %s", reply)
+		}
+	}
+}
+
+func TestAbsentHolderReleaseFencedToServiceClock(t *testing.T) {
+	const stamp = "2026-01-12T03:04:05.123Z"
+	token := t.TempDir() + "/token"
+	if err := os.WriteFile(token, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.EscapedPath() {
+		case "GET /v1/git-key-holders":
+			fmt.Fprint(w, `{"asOf":"`+stamp+`","holders":[{"holder":"gw/pod","gatewayId":"gw"}]}`)
+		case "DELETE /v1/git-key-holders/gw%2Fpod":
+			var body map[string]string
+			if json.NewDecoder(r.Body).Decode(&body) != nil || len(body) != 1 || body["putBefore"] != stamp {
+				t.Error("missing service timestamp", body)
+			}
+			w.WriteHeader(http.StatusAccepted)
+			fmt.Fprint(w, `{"remaining":1}`)
+		default:
+			t.Error("unexpected endpoint")
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+	s := Sync{client: srv.Client(), tokenPath: token, base: srv.URL}
+	rows, err := s.GitHolders(t.Context())
+	if err != nil || len(rows.Holders) != 1 {
+		t.Fatal(err)
+	}
+	if err := s.ReleaseAbsentHolder(t.Context(), rows.Holders[0].Holder, rows.AsOf); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReleaseAbsentHolder(t.Context(), "gw/pod", time.Time{}); err == nil {
+		t.Fatal("unfenced release")
+	}
+}

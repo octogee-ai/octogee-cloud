@@ -1,0 +1,399 @@
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
+)
+
+type erasureTestTransport func(*http.Request) (*http.Response, error)
+
+func (f erasureTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+func cleanupReply(code int, body string) *http.Response {
+	return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}}
+}
+
+func TestExternalCleanupGCS(t *testing.T) {
+	ctx := t.Context()
+	id := strings.Repeat("a", 64)
+	p, err := cleanupPrefixes(userCleanup{UID: "u1", Slug: "alice", Artifacts: []string{id}}, "gcs")
+	if err != nil || !slices.Equal(p, []string{"agent-imports/u1/", "customers/alice/", "avatars/u1/", "post-covers/u1/", "chat-artifacts/" + id + "/"}) {
+		t.Fatalf("scope %v %v", p, err)
+	}
+	for _, c := range []userCleanup{{UID: "../"}, {UID: "u1", Slug: "../bob"}, {UID: "u1", Artifacts: []string{"bad"}}} {
+		if _, err := cleanupPrefixes(c, "gcs"); err == nil {
+			t.Fatal("accepted invalid scope")
+		}
+	}
+	const prefix = "avatars/u1/"
+	const one = `{"items":[{"name":"avatars/u1/a","generation":"1"}]}`
+	for _, tc := range []struct {
+		name, page string
+		verify, ok bool
+	}{
+		{"empty", "{}", true, true}, {"residual", one, true, false}, {"missing body", "null", false, false},
+		{"bad items", `{"items":null}`, false, false}, {"bad generation", `{"items":[{"name":"avatars/u1/a","generation":"0"}]}`, false, false},
+		{"outside prefix", `{"items":[{"name":"avatars/u10/a","generation":"1"}]}`, false, false},
+		{"repeated token", `{"nextPageToken":"same"}`, false, false}, {"empty token", `{"nextPageToken":""}`, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			count := 0
+			client := &http.Client{Transport: erasureTestTransport(func(r *http.Request) (*http.Response, error) {
+				count++
+				if count > 2 || r.Method != "GET" {
+					t.Fatalf("unexpected cleanup call %s", r.Method)
+				}
+				return cleanupReply(200, tc.page), nil
+			})}
+			g := cleanupGoogle{client, compute.StaticTokenProvider{Token: "fixture"}}
+			if err := g.gcsPrefix(ctx, "test", prefix, tc.verify); (err == nil) != tc.ok {
+				t.Fatalf("got %v", err)
+			}
+		})
+	}
+	var calls []string
+	client := &http.Client{Transport: erasureTestTransport(func(r *http.Request) (*http.Response, error) {
+		q := r.URL.Query()
+		if r.Header.Get("Authorization") != "Bearer fixture" {
+			t.Fatal("unauthorized GCS request")
+		}
+		calls = append(calls, r.Method+q.Get("generation"))
+		if r.Method == "GET" {
+			if q.Get("prefix") != prefix || q.Get("versions") != "true" {
+				t.Fatal("unscoped listing")
+			}
+			if q.Get("pageToken") == "" {
+				return cleanupReply(200, `{"items":[{"name":"avatars/u1/a","generation":"2"}],"nextPageToken":"two"}`), nil
+			}
+			return cleanupReply(200, one), nil
+		}
+		if q.Get("generation") == "" || q.Get("ifGenerationMatch") != q.Get("generation") || !strings.HasSuffix(r.URL.EscapedPath(), "/avatars%2Fu1%2Fa") {
+			t.Fatal("unfenced deletion")
+		}
+		return cleanupReply(404, ""), nil
+	})}
+	g := cleanupGoogle{client, compute.StaticTokenProvider{Token: "fixture"}}
+	if err := g.gcsPrefix(ctx, "test", prefix, false); err != nil || !slices.Equal(calls, []string{"GET", "GET", "DELETE2", "DELETE1"}) {
+		t.Fatalf("cleanup %v %v", calls, err)
+	}
+}
+
+func cleanupTestEnv(endpoint string) map[string]string {
+	return map[string]string{
+		"AWS_ACCESS_KEY_ID": "fixture", "AWS_SECRET_ACCESS_KEY": "fixture", "BLOB_STORE_BACKEND": "s3",
+		"BLOB_S3_ENDPOINT": endpoint, "BLOB_S3_BUCKET": "assets", "BLOB_S3_WORKSPACE_BUCKET": "workspace",
+		"MM_URL": endpoint, "MM_ADMIN_TOKEN": "fixture", "GIT_API_URL": endpoint + "/api/v1", "GIT_API_TOKEN": "fixture",
+		"SECRET_STORE_ROOT_KEY": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+	}
+}
+
+func TestExternalCleanupS3(t *testing.T) {
+	for _, mode := range []string{"ok", "residual", "foreign", "invalid", "empty-truncated", "partial-failure", "stuck"} {
+		t.Run(mode, func(t *testing.T) {
+			var mu sync.Mutex
+			deletes := map[string]bool{}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				prefix := r.URL.Query().Get("prefix")
+				w.Header().Set("Content-Type", "application/xml")
+				if r.Method == "GET" {
+					if !r.URL.Query().Has("versions") {
+						t.Error("expected version listing")
+					}
+					if deletes[r.URL.Path] && mode != "stuck" {
+						fmt.Fprint(w, "<ListVersionsResult/>")
+						return
+					}
+					if mode == "empty-truncated" {
+						fmt.Fprint(w, "<ListVersionsResult><IsTruncated>true</IsTruncated></ListVersionsResult>")
+						return
+					}
+					key, version := prefix+"object", "v1"
+					if mode == "foreign" {
+						key = "agent-imports/u10/object"
+					}
+					if mode == "invalid" {
+						version = ""
+					}
+					fmt.Fprintf(w, "<ListVersionsResult><Version><Key>%s</Key><VersionId>%s</VersionId></Version><DeleteMarker><Key>%s</Key><VersionId>gone</VersionId></DeleteMarker></ListVersionsResult>", key, version, key)
+					return
+				}
+				if mode == "residual" || mode == "foreign" || mode == "invalid" || mode == "empty-truncated" {
+					t.Error("unexpected delete")
+				}
+				b, _ := io.ReadAll(r.Body)
+				if r.Method != "POST" || !r.URL.Query().Has("delete") || !strings.Contains(string(b), "<VersionId>gone</VersionId>") || !strings.Contains(string(b), "<VersionId>v1</VersionId>") {
+					t.Error("missing S3 version or delete marker")
+				}
+				deletes[r.URL.Path] = true
+				if mode == "partial-failure" {
+					fmt.Fprint(w, "<DeleteResult><Error><Code>Denied</Code></Error></DeleteResult>")
+					return
+				}
+				fmt.Fprint(w, "<DeleteResult/>")
+			}))
+			defer srv.Close()
+			d := deploymentReconciler{env: cleanupTestEnv(srv.URL)}
+			err := d.cleanupStorage(t.Context(), userCleanup{UID: "u1"}, mode == "residual")
+			if (err == nil) != (mode == "ok") {
+				t.Fatalf("got %v", err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if mode == "ok" && len(deletes) != 2 {
+				t.Fatalf("deleted buckets %v", deletes)
+			}
+		})
+	}
+}
+
+func TestExternalCleanupConnector(t *testing.T) {
+	ctx := t.Context()
+	key := cleanupTestEnv("")["SECRET_STORE_ROOT_KEY"]
+	enc, err := secretstore.NewRootKeyEncryptor(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := enc.Encrypt(ctx, "synthetic & test", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := decryptGrant(ctx, map[string]string{"ENCRYPTION_ROOT_KEY": key}, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Transport: erasureTestTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.String() != "https://oauth2.googleapis.com/revoke" || r.Method != "POST" || r.FormValue("token") != "synthetic & test" {
+			t.Fatal("unexpected revocation request")
+		}
+		return cleanupReply(200, ""), nil
+	})}
+	if err := revokeGoogleGrant(ctx, client, token); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPostgresExternalCleanup(t *testing.T) {
+	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("requires disposable PostgreSQL")
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := context.Background()
+	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
+	check(err)
+	pool, err := platformstate.NewPool(ctx, settings, "external-erasure-fixture")
+	check(err)
+	defer pool.Close()
+	schema := fmt.Sprintf("cleanup_%d", time.Now().UnixNano())
+	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
+	check(err)
+	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
+	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	var mu sync.Mutex
+	var calls []string
+	var provisionConflict, userStillPresent bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		calls = append(calls, r.Method+" "+r.URL.Path)
+		if r.URL.Path == "/v1/users/u1/provisioning" || r.URL.Path == "/v1/users/signup/provisioning" {
+			var input struct {
+				SourceRevision string `json:"sourceRevision"`
+			}
+			if r.Method != "DELETE" || r.Header.Get("Authorization") != "Bearer fixture" || json.NewDecoder(r.Body).Decode(&input) != nil || input.SourceRevision == "" || input.SourceRevision == "0" {
+				t.Error("missing revision or authorization")
+			}
+			if provisionConflict {
+				w.WriteHeader(409)
+				return
+			}
+			w.WriteHeader(404)
+			return
+		}
+		if r.URL.Query().Has("versions") {
+			fmt.Fprint(w, "<ListVersionsResult/>")
+			return
+		}
+		if r.Method == "GET" {
+			if strings.HasSuffix(r.URL.Path, "/channels") {
+				fmt.Fprint(w, `[{"id":"public","type":"O"},{"id":"direct","type":"D"}]`)
+				return
+			}
+			if userStillPresent {
+				w.WriteHeader(200)
+				return
+			}
+			w.WriteHeader(404)
+			return
+		}
+		w.WriteHeader(204)
+	}))
+	defer srv.Close()
+	d := deploymentReconciler{store: db, env: cleanupTestEnv(srv.URL)}
+	d.env["PROVISIONING_SERVICE_URL"] = srv.URL
+	d.env["PROVISIONING_SERVICE_TOKEN_PATH"] = t.TempDir() + "/token"
+	check(os.WriteFile(d.env["PROVISIONING_SERVICE_TOKEN_PATH"], []byte("fixture\n"), 0600))
+	exec := func(sql string) { t.Helper(); _, err := pool.Exec(ctx, d.cleanupSQL(sql)); check(err) }
+	exec(`
+ INSERT INTO $schema.users(uid,slug,lifecycle_status,lifecycle_deletion_id,agent_store_shard_id)
+ VALUES ('u1','alice','deletion_scheduled','d1','agent_store_01'),('u2',null,'deletion_scheduled','d2',null);
+ INSERT INTO $schema.user_accounts(uid,name,email,created_at) VALUES ('u1','alice','alice@example.test',1);
+ INSERT INTO $schema.user_deletion_jobs(deletion_id,version,uid,slug,status,requested_by,requested_at,erase_after,erasure_operation_id,suspension_operation_id,current_gateway_id)
+ VALUES ('d1',1,'u1','alice','suspending','operator',1,2,'erase','suspend','shared-old'),
+ ('d2',1,'u2',null,'suspending','operator',1,2,'erase2','suspend2',null);
+ INSERT INTO $schema.workspaces(slug,id,owner_uid,channel_host_team_id) VALUES ('alice','ws','u1','team');
+ INSERT INTO $schema.workspace_projects(workspace_slug,project_slug,owner_uid,git_repo) VALUES ('alice','sample','u1','custom');
+ INSERT INTO $schema.workspace_channels(workspace_slug,channel_id,kind,channel_host_channel_id) VALUES ('alice','admin','O','admin-channel');
+ INSERT INTO $schema.user_agent_identities(uid) VALUES ('u1');
+ INSERT INTO $schema.channel_identities(channel_provider,channel_installation,external_user_id,owner_kind,owner_id)
+ VALUES ('managed','default','coach','agent','u1'),('managed','default','owner','user','u1');
+ INSERT INTO $schema.user_secrets(uid,secret_id,channel_host_user_id,personal_token) VALUES ('u1','projectAgentMattermost-sample','agent','synthetic');
+ INSERT INTO $schema.runtime_secrets(name) VALUES ('byok-alice-openai'),('byosub-u1-google'),('byosub-u2-google');
+ INSERT INTO $schema.agent_imports(uid,import_id,kind,status,created_at,updated_at,record) VALUES ('u1','imp','import','done',1,1,'{}');
+ `)
+	load := func(id string) platformstate.UserDeletionJob {
+		t.Helper()
+		job, err := db.Jobs.GetDeletion(ctx, id)
+		check(err)
+		return *job
+	}
+	unclaimed, err := d.userCleanupContext(ctx, load("d2"))
+	check(err)
+	if unclaimed["slug"] != "" || unclaimed["email"] != nil {
+		t.Fatal("wrong unclaimed context")
+	}
+	job := load("d1")
+	data, err := d.userCleanupContext(ctx, job)
+	check(err)
+	if data["email"] != "alice@example.test" || data["currentGatewayId"] != "shared-old" || data["agentStoreShardId"] != "agent_store_01" || data["mmCoachUserId"] != "coach" || data["mmUserId"] != "owner" {
+		t.Fatalf("missing cleanup ids: %v", data)
+	}
+	if ids := data["agentImportIds"].([]any); len(ids) != 1 || ids[0] != "imp" {
+		t.Errorf("missing imports: %v", ids)
+	}
+	check(db.Jobs.PatchDeletion(ctx, job.DeletionID, map[string]any{"cleanupContext": data}, nil))
+	job = load("d1")
+	check(d.blockUserSignIn(ctx, job))
+	check(d.revokeUserCredentials(ctx, job))
+	check(d.revokeUserCredentials(ctx, job))
+	var names []string
+	check(pool.QueryRow(ctx, d.cleanupSQL(`SELECT ARRAY(SELECT name FROM $schema.runtime_secrets)`)).Scan(&names))
+	if !slices.Equal(names, []string{"byosub-u2-google"}) {
+		t.Fatalf("unexpected secret names %v", names)
+	}
+	agent, err := db.Secrets.Get(ctx, "u1", "projectAgentMattermost-sample")
+	check(err)
+	if agent != nil {
+		t.Fatal("agent credentials remain")
+	}
+	exec(`
+ UPDATE $schema.users SET lifecycle_status='erasing' WHERE uid='u1';
+ UPDATE $schema.user_deletion_jobs SET status='hibernating' WHERE uid='u1';
+ INSERT INTO $schema.chat_artifact_jobs(artifact_id,owner_uid,workspace_slug,workspace_owner_uid,status,attempt,job,created_at,updated_at)
+ VALUES(repeat('a',64),'u1','alice','u1','ready',0,'{}','1','2');
+ `)
+	if err := d.eraseUserExternal(ctx, job); err == nil {
+		t.Fatal("stale job accepted")
+	}
+	job = load("d1")
+	if err := d.eraseUserExternal(ctx, job); err == nil {
+		t.Fatal("new artifact was not reserved")
+	}
+	data, err = d.userCleanupContext(ctx, job)
+	check(err)
+	check(db.Jobs.PatchDeletion(ctx, "d1", map[string]any{"cleanupContext": data}, nil))
+	job = load("d1")
+	mu.Lock()
+	provisionConflict = true
+	before := len(calls)
+	mu.Unlock()
+	if err := d.eraseUserExternal(ctx, job); err == nil {
+		t.Fatal("provisioning conflict ignored")
+	}
+	mu.Lock()
+	if len(calls) != before+1 {
+		t.Fatal("cleanup continued after provisioning conflict")
+	}
+	provisionConflict = false
+	mu.Unlock()
+	check(d.eraseUserExternal(ctx, job))
+	mu.Lock()
+	userStillPresent = true
+	mu.Unlock()
+	if err := d.verifyUserExternal(ctx, job); err == nil {
+		t.Fatal("remaining chat user accepted")
+	}
+	mu.Lock()
+	userStillPresent = false
+	mu.Unlock()
+	check(d.verifyUserExternal(ctx, job))
+	t.Run("unclaimed signup through worker", func(t *testing.T) {
+		now := time.Now().Add(-time.Minute)
+		d.now = func() time.Time { return now }
+		const uid = "signup"
+		if err := db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: 1}); err != nil {
+			t.Fatal(err)
+		}
+		plan, err := db.ScheduleCustomerDeletion(ctx, platformstate.DeletionRequest{UID: uid, Actor: "operator", Now: now.UnixMilli(), EraseNow: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 7 {
+			if err := d.operationTick(ctx); err != nil {
+				t.Fatal(err)
+			}
+			receipt, err := db.Jobs.GetDeletion(ctx, plan.DeletionID)
+			if err != nil || receipt == nil {
+				t.Fatalf("missing job: %v", err)
+			}
+			if receipt.ReceiptFor(uid) == "verified" {
+				if receipt.CleanupContext != nil || receipt.UID != nil {
+					t.Fatal("receipt kept private scope")
+				}
+				if user, err := db.Users.Get(ctx, uid); err != nil || user != nil {
+					t.Fatalf("user remains: %v", err)
+				}
+				if suspend, err := db.Journal.GetOperation(ctx, plan.SuspensionOperationID); err != nil || suspend != nil {
+					t.Fatalf("suspension remains: %v", err)
+				}
+				if erase, err := db.Journal.GetOperation(ctx, plan.ErasureOperationID); err != nil || erase == nil || erase.Status != "succeeded" || len(erase.Input) > 0 {
+					t.Fatalf("erase not finalized: %v", err)
+				}
+				return
+			}
+		}
+		t.Fatal("account erasure did not converge")
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	for _, want := range []string{"DELETE /v1/users/signup/provisioning", "PUT /api/v4/users/owner/active", "POST /api/v4/users/owner/sessions/revoke/all", "PATCH /api/v1/admin/users/ws-alice", "PATCH /api/v1/admin/users/gw-alice",
+		"DELETE /api/v1/repos/alice/custom", "DELETE /api/v1/repos/alice/project-coaches", "DELETE /api/v1/orgs/alice", "DELETE /api/v4/users/coach", "DELETE /api/v4/users/agent",
+		"DELETE /api/v4/channels/admin-channel", "DELETE /api/v4/channels/public", "DELETE /api/v4/teams/team", "GET /api/v4/users/owner"} {
+		if !slices.Contains(calls, want) {
+			t.Errorf("missing call %s", want)
+		}
+	}
+	if slices.Contains(calls, "DELETE /api/v4/channels/direct") {
+		t.Error("direct channel deleted")
+	}
+}
