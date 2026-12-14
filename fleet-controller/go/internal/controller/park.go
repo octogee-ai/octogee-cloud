@@ -10,6 +10,10 @@ import (
 )
 
 func (d *deploymentReconciler) parkAssignedVM(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, vm *compute.VmDescription) error {
+	return d.parkCurrentVM(ctx, root, rt, vm, nil)
+}
+
+func (d *deploymentReconciler) parkCurrentVM(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, vm *compute.VmDescription, deletion *platformstate.OperationRecord) error {
 	id, uid := root.GatewayID, value(root.OwnerUID)
 	invalid := errors.New("assigned VM parking authority changed")
 	if vm.Status != "RUNNING" && vm.Status != "SUSPENDED" {
@@ -17,11 +21,15 @@ func (d *deploymentReconciler) parkAssignedVM(ctx context.Context, root platform
 	}
 	home := rt.VMHome
 	requested := number(home["parkRequestedAt"])
-	if home["returnOperationId"] != nil || home["checkpointRequestedAt"] != home["parkRequestedAt"] || rt.VMStopOnPark != nil || vmhealth.BootRecoveryBlocked(rt) || rt.VMInstance["ownerUid"] != uid || rt.VMInstance["builderSlug"] != value(root.BuilderSlug) {
+	if home["returnOperationId"] != nil || home["checkpointRequestedAt"] != home["parkRequestedAt"] || rt.VMStopOnPark != nil || vmhealth.ParkCheckpointBlocked(rt) || rt.VMInstance["ownerUid"] != uid || rt.VMInstance["builderSlug"] != value(root.BuilderSlug) {
 		return invalid
 	}
 	cancel := root.DesiredStatus == "running"
 	request := requested <= 0 && !cancel
+	if deletion != nil && (cancel || request || root.DesiredStatus != "paused" || root.RetireAfter != nil || root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || root.Allocation == nil || root.Allocation.ClaimedByUID != uid) {
+		return errDeletionChanged
+	}
+	var proof compute.GuestDisks
 	check := func(commit bool) error {
 		return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "gateway-runtime.park-assigned", ReadOnly: !commit}, func(tx *platformstate.Store) error {
 			current, err := tx.Gateways.GetRoot(ctx, id)
@@ -44,10 +52,20 @@ func (d *deploymentReconciler) parkAssignedVM(ctx context.Context, root platform
 			if err != nil {
 				return err
 			}
-			if current == nil || current.Revision != root.Revision || live == nil || live.VM["instanceId"] != vm.ID || live.VMHome["returnOperationId"] != nil || live.VMHome["checkpointRequestedAt"] != home["checkpointRequestedAt"] || live.VMHome["parkRequestedAt"] != home["parkRequestedAt"] || vmhealth.BootRecoveryBlocked(live) || live.VMStopOnPark != nil || !leaseCurrent(root, user) || checkVMStorage(root, user) != nil || assigned == nil || assigned.Slug != value(root.BuilderSlug) || assigned.State != "serving" || len(ops) != 0 {
+			if current == nil || current.Revision != root.Revision || live == nil || live.Release != root.DesiredRelease || live.VM["instanceId"] != vm.ID || live.VM["zone"] != vm.Zone || live.VM["instanceName"] != vm.Name || live.VMInstance["ownerUid"] != uid || live.VMInstance["builderSlug"] != value(root.BuilderSlug) || number(live.VMInstance["replicas"]) != 1 || live.VMHome["returnOperationId"] != nil || live.VMHome["checkpointRequestedAt"] != home["checkpointRequestedAt"] || live.VMHome["parkRequestedAt"] != home["parkRequestedAt"] || vmhealth.ParkCheckpointBlocked(live) || live.VMStopOnPark != nil || checkVMStorage(root, user) != nil {
+				return invalid
+			}
+			if deletion != nil {
+				if err := checkDeletingPark(ctx, tx, *deletion, root, live, ops, requested, d.now().UnixMilli()); err != nil {
+					return err
+				}
+			} else if !leaseCurrent(root, user) || assigned == nil || assigned.Slug != value(root.BuilderSlug) || assigned.State != "serving" || len(ops) != 0 {
 				return invalid
 			}
 			if !cancel && !request {
+				if user.Home.HomeDisk["id"] != proof.Home["id"] || user.Home.HomeDisk["source"] != proof.Home["source"] {
+					return invalid
+				}
 				last := nestedMap(live.VMHome, "lastCheckpoint")
 				if last["instanceId"] != vm.ID || number(last["completedAt"]) < requested || number(live.VMHome["checkpointAcknowledgedAt"]) != requested || number(live.VM["startedAt"]) > requested {
 					return invalid
@@ -65,8 +83,11 @@ func (d *deploymentReconciler) parkAssignedVM(ctx context.Context, root platform
 			} else {
 				delete(next, "checkpointRequestedAt")
 				delete(next, "parkRequestedAt")
-				delete(next, "checkpointAcknowledgedAt")
-				if vm.Status == "SUSPENDED" {
+				// The ACK identifies the hold while the guest is suspended.
+				// Without a request the guest thaws on its next poll.
+				if vm.Status != "SUSPENDED" {
+					delete(next, "checkpointAcknowledgedAt")
+				} else {
 					instance := maps.Clone(live.VMInstance)
 					instance["replicas"] = 0
 					state := maps.Clone(live.VM)
@@ -74,7 +95,18 @@ func (d *deploymentReconciler) parkAssignedVM(ctx context.Context, root platform
 					patch["vm"], patch["vmInstance"] = state, instance
 				}
 			}
-			return tx.FleetRegistry.Patch(ctx, id, patch, &platformstate.FleetRegistryFence{Revision: live.Revision, HasVMInstID: true, VMInstanceID: &vm.ID})
+			if err := tx.FleetRegistry.Patch(ctx, id, patch, &platformstate.FleetRegistryFence{Revision: live.Revision, HasVMInstID: true, VMInstanceID: &vm.ID}); err != nil {
+				return err
+			}
+			if deletion == nil {
+				return nil
+			}
+			if vm.Status != "SUSPENDED" {
+				return errDeletionChanged
+			}
+			// The deletion fence already forbids wake. Retirement checks
+			// the provider again before confirming writer exclusion.
+			return tx.Journal.PatchOperation(ctx, deletion.ID, map[string]any{"steps": []any{map[string]any{"name": suspendedWriterStep, "status": "done", "gatewayId": id, "instanceId": vm.ID, "requestedAt": requested}}, "lastProgressAt": now}, opFence(*deletion))
 		})
 	}
 	if request || cancel {
@@ -82,6 +114,18 @@ func (d *deploymentReconciler) parkAssignedVM(ctx context.Context, root platform
 	}
 	if number(home["checkpointAcknowledgedAt"]) != requested {
 		return nil
+	}
+	verifier, ok := d.vm.(diskVerifier)
+	if !ok {
+		return invalid
+	}
+	var err error
+	proof, err = verifier.VerifiedGuestDisks(ctx, *vm, uid, id)
+	if err != nil {
+		return err
+	}
+	if !guestID.MatchString(proof.BootDiskID) || !guestID.MatchString(proof.BootImageID) || !guestID.MatchString(textField(proof.Home, "id")) || textField(proof.Home, "source") == "" {
+		return invalid
 	}
 	if err := check(false); err != nil {
 		return err

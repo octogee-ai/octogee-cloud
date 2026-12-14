@@ -67,7 +67,7 @@ func TestRunIsolatedToolchainCommandReadyAndExec(t *testing.T) {
 	if err := os.WriteFile(codexBin, []byte("#!/bin/sh\nprintf 'ok:%s' \"$1\"\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte("#!/bin/sh\nif [ \"$1\" = --version ]; then echo \"2.1.123 (fixture)\"; else echo invoked; fi\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(chromeDir, "index.js"), []byte("export default {};\n"), 0o644); err != nil {
@@ -111,6 +111,21 @@ func TestRunIsolatedToolchainCommandReadyAndExec(t *testing.T) {
 	})
 	if code != 0 || stdout.String() != "ok:hello" {
 		t.Fatalf("codex exec failed: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, ".credentials.json"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("CLAUDE_CONFIG_DIR", home)
+	t.Setenv("OCTOGEE_BUILDER_TOOLCHAIN_ROOT", root)
+	t.Setenv("OCTOGEE_CLAUDE_FIRST_RUN_STAMPER", "")
+	stdout.Reset()
+	code = RunIsolatedToolchainCommand(t.Context(), []string{"claude", "hello"}, CommandOptions{Stdout: &stdout, Stderr: &stderr})
+	cfg, err := os.ReadFile(filepath.Join(home, ".claude.json"))
+	if code != 0 || stdout.String() != "invoked\n" || err != nil || !strings.Contains(string(cfg), `"lastOnboardingVersion": "2.1.123"`) {
+		t.Fatalf("resolved Claude command did not stamp its own version: code=%d, err=%v", code, err)
 	}
 
 	stderr.Reset()

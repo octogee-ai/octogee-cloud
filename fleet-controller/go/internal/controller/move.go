@@ -18,6 +18,11 @@ import (
 	"strings"
 )
 
+var (
+	errMovePodNotReady    = errors.New("waiting for a unique ready gateway pod")
+	errMoveRosterMounting = errors.New("shared migration roster not settled")
+)
+
 var healthyBuildRE = regexp.MustCompile("^[0-9a-f]{40}$")
 
 func (d *deploymentReconciler) migrationWorker(ctx context.Context) (migration.TransferWorker, error) {
@@ -59,8 +64,14 @@ func (d *deploymentReconciler) readMovePod(ctx context.Context, id string, allow
 	if err != nil {
 		return surge.SurgePod{}, err
 	}
-	if len(pods) != 1 || !allowHeld && !pods[0].Ready || pods[0].GatewayContainerID == "" || pods[0].EdgeContainerID == "" || !net.ParseIP(pods[0].PodIP).IsPrivate() {
-		return surge.SurgePod{}, errors.New("waiting for a unique ready gateway pod")
+	if len(pods) == 0 {
+		return surge.SurgePod{}, errMovePodNotReady
+	}
+	if len(pods) != 1 || pods[0].GatewayContainerID == "" || pods[0].EdgeContainerID == "" || !net.ParseIP(pods[0].PodIP).IsPrivate() {
+		return surge.SurgePod{}, errors.New("ambiguous gateway pod identity")
+	}
+	if !allowHeld && !pods[0].Ready {
+		return surge.SurgePod{}, errMovePodNotReady
 	}
 	return pods[0], nil
 }
@@ -127,6 +138,28 @@ func (d *deploymentReconciler) checkMoveRoster(ctx context.Context, id string, p
 	return d.checkMoveEndpoint(ctx, id, pod, source, nil)
 }
 
+// A remount may be missing serving assignments. An unexpected or duplicate
+// mount is a different failure and keeps the normal retry backoff.
+func remountingRoster(rows []platformstate.GatewayAssignment, mounted []string) bool {
+	if mounted == nil || len(mounted) >= len(rows) {
+		return false
+	}
+	waiting := make(map[string]bool, len(rows))
+	for _, a := range rows {
+		if a.Slug == "" || waiting[a.Slug] || a.State != "serving" {
+			return false
+		}
+		waiting[a.Slug] = true
+	}
+	for _, slug := range mounted {
+		if !waiting[slug] {
+			return false
+		}
+		delete(waiting, slug)
+	}
+	return true
+}
+
 func (d *deploymentReconciler) checkMoveEndpoint(ctx context.Context, id string, pod surge.SurgePod, source, incoming *migration.MoveState) error {
 	rows, err := d.store.Gateways.ListAssignments(ctx, id, 0)
 	if err != nil {
@@ -143,8 +176,14 @@ func (d *deploymentReconciler) checkMoveEndpoint(ctx context.Context, id string,
 	}
 	tag, _, _ := strings.Cut(pod.Image, "@")
 	tag = tag[strings.LastIndex(tag, ":")+1:]
-	if h.Status != "ready" || !h.HandoffReleased || h.Version != tag && !strings.HasSuffix(pod.Image, ":"+h.Version) || !(&sharedSession{rows: rows}).exactRoster(h.MountedCustomers) || slices.ContainsFunc(rows, func(a platformstate.GatewayAssignment) bool { return a.State != "serving" }) {
-		return errors.New("shared migration roster not settled")
+	if h.Status != "ready" || !h.HandoffReleased || h.Version != tag && !strings.HasSuffix(pod.Image, ":"+h.Version) || slices.ContainsFunc(rows, func(a platformstate.GatewayAssignment) bool { return a.State != "serving" }) {
+		return errors.New("shared migration endpoint not settled")
+	}
+	if !(&sharedSession{rows: rows}).exactRoster(h.MountedCustomers) {
+		if strings.HasPrefix(id, "shared-") && len(h.MigratingIn) == 0 && h.TerminalTarget == nil && remountingRoster(rows, h.MountedCustomers) {
+			return errMoveRosterMounting
+		}
+		return errors.New("shared migration roster mismatch")
 	}
 	if len(h.MigratingIn) == 0 && h.TerminalTarget == nil {
 		return nil

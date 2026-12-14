@@ -141,7 +141,9 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store) {
 	})
 	t.Run("rebuild", func(t *testing.T) { testRebuild(t, &d, payload, checks) })
 	t.Run("park-and-resume", func(t *testing.T) {
-		guest := &warmVM{testVM: vm}
+		disk := map[string]any{"id": "33", "source": "projects/project/zones/zone/disks/home", "sizeGb": 30}
+		check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeDisk": disk}}, nil))
+		guest := &warmVM{testVM: vm, disks: compute.GuestDisks{Home: disk, BootDiskID: "55", BootImageID: "77"}}
 		d.vm = guest
 		defer func() { d.vm = &vm }()
 		observe := func() *platformstate.FleetRegistryRecord {
@@ -161,9 +163,26 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store) {
 		if at <= 0 || len(guest.events) > 0 {
 			t.Fatal("parked before checkpoint")
 		}
+		// The VM agent holds both writers from the requested checkpoint
+		// until the request disappears. The gateway cannot answer surge-ready.
+		recovery := map[string]any{"observedAt": at + 1, "instanceId": "123", "ready": false, "freeBytes": int64(3 << 30), "retainedPoints": 1, "currentPointId": "boot-" + strings.Repeat("a", 32), "bundleVersion": "unavailable"}
+		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmBootRecovery": recovery}, nil))
+		observe()
+		if len(guest.events) != 0 {
+			t.Fatal("held guest suspended without ACK")
+		}
 		held.VMHome["checkpointAcknowledgedAt"] = at
 		held.VMHome["lastCheckpoint"] = map[string]any{"completedAt": at, "instanceId": "123"}
 		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmHome": held.VMHome}, nil))
+		guest.disks.Home = map[string]any{"id": "34", "source": disk["source"]}
+		blocked, err := db.FleetRegistry.Get(ctx, id)
+		check(err)
+		pausing, err := db.Gateways.GetRoot(ctx, id)
+		check(err)
+		if err := d.observeVM(ctx, *pausing, blocked); err == nil || len(guest.events) != 0 {
+			t.Fatal("suspended with a replaced home")
+		}
+		guest.disks.Home = disk
 		paused := observe()
 		if paused.VM["status"] != "SUSPENDED" || number(paused.VMInstance["replicas"]) != 0 || paused.VMHome["parkRequestedAt"] != nil {
 			t.Fatal("VM parking incomplete")
@@ -173,6 +192,8 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store) {
 		if awake.VM["status"] != "RUNNING" || number(awake.VMInstance["replicas"]) != 1 || strings.Join(guest.events, ",") != "suspend,resume" {
 			t.Fatal("VM not resumed", guest.events)
 		}
+		recovery["ready"], recovery["bundleVersion"] = true, "installed"
+		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmBootRecovery": recovery}, nil))
 		// A cold restart can lose the process marker even though the same
 		// owner is already serving. No activation migration will release it.
 		check(db.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"status": "complete"}}, nil))

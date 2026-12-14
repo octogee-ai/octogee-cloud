@@ -804,3 +804,29 @@ func TestRunGatewayBootIsolatedAndDurableRebuildHeld(t *testing.T) {
 		}
 	}
 }
+
+func TestFirstRunOnlyOnIsolatedBoot(t *testing.T) {
+	for _, class := range []GatewayClass{GatewayClassShared, GatewayClassIsolated} {
+		t.Run(string(class), func(t *testing.T) {
+			home := t.TempDir()
+			if err := os.WriteFile(filepath.Join(home, ".credentials.json"), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			h := newTestHarness(map[string]string{"HOME": home, "CLAUDE_CONFIG_DIR": home, "CLAUDE_BIN": filepath.Join(home, "absent")})
+			child := newFakeBgChild(100)
+			h.spawn.spawnBgFn = func(string, []string, map[string]string) BackgroundChildHandle { return child }
+			sup := NewProcessSupervisor(h.deps)
+			defer func() { sup.Dispose(); child.exit(0); sup.wg.Wait() }()
+			if err := StartAuxiliaryRunners(h.deps, sup, class); err != nil {
+				t.Fatal(err)
+			}
+			_, err := os.Stat(filepath.Join(home, ".claude.json"))
+			if class == GatewayClassIsolated && err != nil || class == GatewayClassShared && !os.IsNotExist(err) {
+				t.Fatalf("unexpected first-run config: %v", err)
+			}
+			if calls := h.spawn.ranScripts(); len(calls) != 0 {
+				t.Fatalf("unexpected startup helper: %v", calls)
+			}
+		})
+	}
+}

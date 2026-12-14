@@ -451,6 +451,21 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			return err
 		}
 		first := load()
+		if operator {
+			// An upgraded controller can select a pending automatic wait
+			// before the prior deadline, which must not delay the next step.
+			now := time.Now().Add(-4 * time.Minute).UnixMilli()
+			d := deploymentReconciler{store: db, now: func() time.Time { return time.UnixMilli(now) }}
+			for _, delay := range []int64{30000, 120000, 0} {
+				check(d.recordFailure(ctx, load(), now, errors.New(errMoveRosterMounting.Error())))
+				now += delay
+			}
+			selected := selectOperations([]platformstate.OperationRecord{load()}, time.Now().UnixMilli())
+			if len(selected) != 1 || *load().NextAttemptAt <= time.Now().UnixMilli() {
+				t.Fatal("legacy readiness wait not selected")
+			}
+			first = selected[0]
+		}
 		err = sm.Run(ctx, first)
 		if operator {
 			if err == nil || sends["resume-source"] != 1 || load().NextAttemptAt != nil {
@@ -738,7 +753,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			from, to = to, "shared-b"
 			id = "builder-return-" + from + "-g1"
 			sends = map[string]int{}
-			vm := map[string]any{"instanceId": "98765", "zone": "zone", "instanceName": "fixture", "internalIp": "10.0.0.2", "status": "RUNNING"}
+			vm := map[string]any{"startedAt": 1, "instanceId": "98765", "zone": "zone", "instanceName": "fixture", "internalIp": "10.0.0.2", "status": "RUNNING"}
 			check(db.FleetRegistry.Create(ctx, map[string]any{"gatewayId": from, "release": 1, "lastError": map[string]any{}, "runtime": "gce-vm", "createdAt": 1, "lifecycle": "serving", "helm": map[string]any{}, "heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": time.Now().UnixMilli()}, "vm": vm, "vmInstance": map[string]any{"ownerUid": uid, "builderSlug": slug, "replicas": 1}}))
 			req := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/migrate?dryRun=true", strings.NewReader(`{"to":"shared-b"}`))
 			req.Header.Set("Content-Type", "application/json")
@@ -821,6 +836,14 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			check(err)
 			if still.Revision != rt.Revision {
 				t.Fatal("live hold was released")
+			}
+			// After cutover the agent intentionally freezes its native writers.
+			// The gateway cannot answer readiness until its request is cleared.
+			frozen := map[string]any{"instanceId": "98765", "ready": false, "bundleVersion": "unavailable", "observedAt": at + 1, "freeBytes": int64(3 << 30), "retainedPoints": 1, "currentPointId": "boot-" + strings.Repeat("d", 32)}
+			check(db.FleetRegistry.Patch(ctx, from, map[string]any{"vmBootRecovery": frozen}, nil))
+			check(sm.Run(ctx, load()))
+			if sends["retire"] != 0 || parked {
+				t.Fatal("source released before ACK")
 			}
 			for _, instance := range []string{"124", "98765"} {
 				rt.VMHome["checkpointAcknowledgedAt"] = at

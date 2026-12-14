@@ -14,6 +14,10 @@ var bootPointID = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}-[a-f0-9]{32}$`)
 // indefinitely. It must still belong to this instance and boot, and it never
 // substitutes for fresh proof when authorizing a repair or a replacement.
 func BootRecoveryBlocked(r *platformstate.FleetRegistryRecord) bool {
+	return recoveryBlocked(r, 0)
+}
+
+func recoveryBlocked(r *platformstate.FleetRegistryRecord, heldAt int64) bool {
 	if r == nil {
 		return true
 	}
@@ -24,29 +28,8 @@ func BootRecoveryBlocked(r *platformstate.FleetRegistryRecord) bool {
 	instance, _ := r.VM["instanceId"].(string)
 	version, _ := sample["bundleVersion"].(string)
 	if r.Runtime == nil || *r.Runtime != "gce-vm" || instance == "" || len(sample) != 7 || sample["instanceId"] != instance ||
-		sample["ready"] != true || strings.TrimSpace(version) == "" {
+		strings.TrimSpace(version) == "" {
 		return true
-	}
-	integer := func(record map[string]any, key string) int64 {
-		const maxSafe = 1<<53 - 1
-		var n int64
-		switch v := record[key].(type) {
-		case int:
-			n = int64(v)
-		case int64:
-			n = v
-		case float64:
-			if !(v >= 0 && v <= maxSafe) || float64(int64(v)) != v {
-				return -1
-			}
-			n = int64(v)
-		default:
-			return -1
-		}
-		if n < 0 || n > maxSafe {
-			return -1
-		}
-		return n
 	}
 	observed := integer(sample, "observedAt")
 	if observed <= 0 || integer(sample, "freeBytes") < 2<<30 {
@@ -55,6 +38,14 @@ func BootRecoveryBlocked(r *platformstate.FleetRegistryRecord) bool {
 	if r.VM["startedAt"] != nil {
 		start := integer(r.VM, "startedAt")
 		if start < 0 || observed < start {
+			return true
+		}
+	}
+	if sample["ready"] != true {
+		// A requested checkpoint freezes both writers, including the
+		// gateway that would otherwise answer the boot readiness probe.
+		if sample["ready"] != false || heldAt <= 0 || observed < heldAt || version != "unavailable" ||
+			integer(r.VM, "startedAt") <= 0 || integer(r.VM, "startedAt") > heldAt || integer(sample, "retainedPoints") != 1 {
 			return true
 		}
 	}
@@ -71,4 +62,91 @@ func BootRecoveryBlocked(r *platformstate.FleetRegistryRecord) bool {
 	default:
 		return true
 	}
+}
+
+func integer(record map[string]any, key string) int64 {
+	const maxSafe = 1<<53 - 1
+	var n int64
+	switch v := record[key].(type) {
+	case int:
+		n = int64(v)
+	case int64:
+		n = v
+	case float64:
+		if !(v >= 0 && v <= maxSafe) || float64(int64(v)) != v {
+			return -1
+		}
+		n = int64(v)
+	default:
+		return -1
+	}
+	if n < 0 || n > maxSafe {
+		return -1
+	}
+	return n
+}
+
+// ParkCheckpointBlocked permits an unavailable probe only for a current
+// checkpoint hold. This does not attest completion or authorize power changes.
+func ParkCheckpointBlocked(r *platformstate.FleetRegistryRecord) bool {
+	if r == nil {
+		return true
+	}
+	requested := integer(r.VMHome, "parkRequestedAt")
+	if requested <= 0 || integer(r.VMHome, "checkpointRequestedAt") != requested {
+		return BootRecoveryBlocked(r)
+	}
+	return recoveryBlocked(r, requested)
+}
+
+// SuspendedCheckpointBlocked is only used to wake an idle, suspended guest.
+// Its writers remain frozen until the guest next polls the cleared request.
+func SuspendedCheckpointBlocked(r *platformstate.FleetRegistryRecord) bool {
+	if !BootRecoveryBlocked(r) {
+		return false
+	}
+	if r == nil || r.VM["status"] != "SUSPENDED" || r.VM["stopReason"] != "idle" || integer(r.VMInstance, "replicas") != 0 ||
+		r.VMHome["checkpointRequestedAt"] != nil || r.VMHome["parkRequestedAt"] != nil || r.VMHome["returnOperationId"] != nil {
+		return true
+	}
+	at := integer(r.VMHome, "checkpointAcknowledgedAt")
+	last, _ := r.VMHome["lastCheckpoint"].(map[string]any)
+	return at <= 0 || last["instanceId"] != r.VM["instanceId"] || integer(last, "completedAt") < at || recoveryBlocked(r, at)
+}
+
+// ReturnCheckpointBlocked applies only after a native return cutover.
+// The committing transaction stamps the exact guest and request. After
+// release the agent can still report the last held sample during thaw.
+// The scheduler and power stages always require the independent ACK.
+func ReturnCheckpointBlocked(r *platformstate.FleetRegistryRecord, op *platformstate.OperationRecord) bool {
+	if !BootRecoveryBlocked(r) {
+		return false
+	}
+	if r == nil || op == nil || op.Kind != "migrate-user" || op.ID == "" || (op.Status != "running" && op.Status != "succeeded") ||
+		op.CutoverCommittedAt == nil || *op.CutoverCommittedAt <= 0 || op.Input["fromGatewayId"] != r.GatewayID ||
+		op.Output["returnInstance"] != r.VM["instanceId"] || op.Input["uid"] != r.VMInstance["ownerUid"] || op.Input["userSlug"] != r.VMInstance["builderSlug"] ||
+		op.CancellationRequestedAt != nil {
+		return true
+	}
+	// The caller still verifies the lease generation, assigned owner
+	// and authorized route against the current user and gateway roots.
+	manual := op.Origin != nil && *op.Origin == "operator" && op.Input["source"] == nil
+	if !manual && op.Input["source"] != "builder-activation-lease" {
+		return true
+	}
+	at := *op.CutoverCommittedAt
+	home := r.VMHome
+	if home["returnOperationId"] != nil || home["parkRequestedAt"] != nil || home["checkpointRequestedAt"] != nil {
+		return op.Status != "running" || r.VM["status"] != "RUNNING" || integer(r.VMInstance, "replicas") != 1 ||
+			home["returnOperationId"] != op.ID || integer(home, "parkRequestedAt") != at || integer(home, "checkpointRequestedAt") != at || recoveryBlocked(r, at)
+	}
+	if integer(home, "checkpointAcknowledgedAt") != at {
+		return true
+	}
+	if r.VM["status"] == "SUSPENDED" {
+		return SuspendedCheckpointBlocked(r)
+	}
+	last, _ := home["lastCheckpoint"].(map[string]any)
+	return op.Status != "running" || r.VM["status"] != "RUNNING" || integer(r.VMInstance, "replicas") != 1 ||
+		last["instanceId"] != r.VM["instanceId"] || integer(last, "completedAt") < at || recoveryBlocked(r, at)
 }
