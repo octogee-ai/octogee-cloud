@@ -173,9 +173,13 @@ func keepsEveryJob(stored, next map[string]any) bool {
 	storedJobs, _ := stored["jobs"].([]any)
 	for _, raw := range storedJobs {
 		job, _ := raw.(map[string]any)
-		agent, id := job["agentId"], job["id"]
+		agent, agentOK := job["agentId"].(string)
+		id, idOK := job["id"].(string)
+		if !agentOK || !idOK {
+			return true
+		}
 		key, _ := job["declarationKey"].(string)
-		transferred := transferDeclaration(agent.(string), id.(string))
+		transferred := transferDeclaration(agent, id)
 		kept := false
 		for _, candidateRaw := range nextJobs {
 			candidate, _ := candidateRaw.(map[string]any)

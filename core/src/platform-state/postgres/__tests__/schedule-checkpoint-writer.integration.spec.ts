@@ -144,6 +144,18 @@ describe.skipIf(!dsn)("PostgreSQL schedule checkpoint writer", () => {
     expect(await stored(f)).toMatchObject({ podUid: first.podUid, snapshot: snapshot() });
   });
 
+  it("treats a malformed stored checkpoint as nothing recorded", async () => {
+    const f = fixture();
+    await seed(f);
+    await f.harness.query(
+      `UPDATE $schema.users SET schedule_checkpoint = $2::jsonb WHERE uid = $1`,
+      [uid, JSON.stringify({ gatewayId, assignmentEpoch: 0, observedAt: NOW, podUid: first.podUid, snapshot: { ...snapshot(), jobs: [{ id: 7, agentId }] } })],
+    );
+    await replacePod(f, NOW + 2_000);
+    await expect(report(f, replacement, NOW + 2_000, [])).resolves.toBe("accepted");
+    expect(await stored(f)).toMatchObject({ podUid: replacement.podUid });
+  });
+
   it("lets any eligible pod replace a checkpoint without schedules", async () => {
     const f = fixture();
     await seed(f);

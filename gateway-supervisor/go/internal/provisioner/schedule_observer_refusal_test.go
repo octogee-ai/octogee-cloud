@@ -8,23 +8,34 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type refusalScheduler struct {
 	GatewayRPCClient
+	calls  atomic.Int64
+	events chan func(string)
 }
 
-func (refusalScheduler) ConfigGet(context.Context) (ConfigGetResult, error) {
+func (s *refusalScheduler) WatchScheduleInventory(ctx context.Context, onChange func(string)) error {
+	s.events <- onChange
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (*refusalScheduler) ConfigGet(context.Context) (ConfigGetResult, error) {
 	return ConfigGetResult{Config: map[string]any{"agents": map[string]any{"list": []any{map[string]any{"id": "octogee-alice-coach"}}}}}, nil
 }
 
-func (refusalScheduler) SchedulerMigration(_ context.Context, b map[string]any) (map[string]any, error) {
+func (s *refusalScheduler) SchedulerMigration(_ context.Context, b map[string]any) (map[string]any, error) {
+	s.calls.Add(1)
 	return map[string]any{"drained": true, "snapshot": map[string]any{"version": 1, "operationId": b["operationId"], "agentIds": b["agentIds"], "jobs": []any{}, "scratch": []any{}}}, nil
 }
 
-func TestScheduleObserverLogsMissingJobsRefusalOncePerOwner(t *testing.T) {
+func TestScheduleObserverRetriesMissingJobsRefusalOnlyOnInventoryChange(t *testing.T) {
 	var refuse atomic.Bool
 	var reports atomic.Int64
 	refuse.Store(true)
@@ -63,16 +74,17 @@ func TestScheduleObserverLogsMissingJobsRefusalOncePerOwner(t *testing.T) {
 		}
 		return ""
 	}
+	var mu sync.Mutex
 	var lines []string
-	deps := ScheduleObserverDeps{RPC: refusalScheduler{}, Broker: NewProvisionerBroker("gw", "gw", env, broker.Client()), Log: func(line string) { lines = append(lines, line) }}
-	refused := map[string]bool{}
-	ctx := context.Background()
-	audit := func() {
-		if err := checkpointGatewaySchedules(ctx, deps, "", refused); err != nil {
-			t.Fatal(err)
-		}
-	}
+	rpc := &refusalScheduler{events: make(chan func(string), 4)}
+	deps := ScheduleObserverDeps{RPC: rpc, Broker: NewProvisionerBroker("gw", "gw", env, broker.Client()), Log: func(line string) {
+		mu.Lock()
+		defer mu.Unlock()
+		lines = append(lines, line)
+	}}
 	count := func() int {
+		mu.Lock()
+		defer mu.Unlock()
 		n := 0
 		for _, line := range lines {
 			if strings.Contains(line, "schedule_checkpoint_missing_jobs") {
@@ -81,17 +93,33 @@ func TestScheduleObserverLogsMissingJobsRefusalOncePerOwner(t *testing.T) {
 		}
 		return n
 	}
-	audit()
-	audit()
-	audit()
-	if reports.Load() != 3 || count() != 1 {
-		t.Fatal(reports.Load(), lines)
+	waitFor := func(what string, ok func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for !ok() {
+			if time.Now().After(deadline) {
+				t.Fatal("timed out waiting for", what, rpc.calls.Load(), reports.Load(), count())
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
 	}
-	refuse.Store(false)
-	audit()
-	refuse.Store(true)
-	audit()
-	if count() != 2 {
+	obs := StartGatewayScheduleObserver(context.Background(), deps, 5*time.Millisecond)
+	defer obs.Close()
+	onChange := <-rpc.events
+	onChange("connected")
+	waitFor("first refusal", func() bool { return reports.Load() >= 1 && count() == 1 })
+	time.Sleep(100 * time.Millisecond)
+	if rpc.calls.Load() != 1 || reports.Load() != 1 {
+		t.Fatal("audit ticks retried a refused owner", rpc.calls.Load(), reports.Load())
+	}
+	onChange("cron.inventory.changed")
+	waitFor("retry on inventory change", func() bool { return reports.Load() == 2 })
+	if count() != 1 {
 		t.Fatal(lines)
 	}
+	refuse.Store(false)
+	obs.Wake()
+	waitFor("accepted report", func() bool { return reports.Load() >= 3 })
+	refuse.Store(true)
+	waitFor("second refusal logged", func() bool { return count() == 2 })
 }

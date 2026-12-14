@@ -147,6 +147,21 @@ func TestScheduleCheckpointReplacementPod(t *testing.T) {
 			t.Fatal(s.users["u1"].ScheduleCheckpoint)
 		}
 	})
+	t.Run("treats a malformed stored checkpoint as nothing recorded", func(t *testing.T) {
+		for _, stored := range []any{
+			"not a snapshot",
+			map[string]any{"version": 1, "operationId": "op", "agentIds": []any{writerAgent}, "jobs": []any{"job-daily"}, "scratch": []any{}},
+			map[string]any{"version": 1, "operationId": "op", "agentIds": []any{writerAgent}, "jobs": []any{map[string]any{"id": 7, "agentId": writerAgent}}, "scratch": []any{}},
+			map[string]any{"version": 1, "operationId": "op", "agentIds": []any{writerAgent}, "jobs": []any{map[string]any{"id": "job-daily"}}, "scratch": []any{}},
+		} {
+			s, post := setup(t)
+			s.users["u1"].ScheduleCheckpoint = map[string]any{"gatewayId": "gw1", "assignmentEpoch": 2, "observedAt": 1000000, "podUid": "p1", "snapshot": stored}
+			accepted(t, post(1001000, 2, "p2"))
+			if s.users["u1"].ScheduleCheckpoint["podUid"] != "p2" {
+				t.Fatal(s.users["u1"].ScheduleCheckpoint)
+			}
+		}
+	})
 	t.Run("lets any eligible pod replace a checkpoint without schedules", func(t *testing.T) {
 		s, post := setup(t)
 		accepted(t, post(1001000, 2, "p1"))
