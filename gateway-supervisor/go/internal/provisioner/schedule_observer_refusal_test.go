@@ -35,7 +35,7 @@ func (s *refusalScheduler) SchedulerMigration(_ context.Context, b map[string]an
 	return map[string]any{"drained": true, "snapshot": map[string]any{"version": 1, "operationId": b["operationId"], "agentIds": b["agentIds"], "jobs": []any{}, "scratch": []any{}}}, nil
 }
 
-func TestScheduleObserverRetriesMissingJobsRefusalOnlyOnInventoryChange(t *testing.T) {
+func TestScheduleObserverCapturesOnlyAfterSchedulerEvents(t *testing.T) {
 	var refuse atomic.Bool
 	var reports atomic.Int64
 	refuse.Store(true)
@@ -119,7 +119,12 @@ func TestScheduleObserverRetriesMissingJobsRefusalOnlyOnInventoryChange(t *testi
 	}
 	refuse.Store(false)
 	obs.Wake()
-	waitFor("accepted report", func() bool { return reports.Load() >= 3 })
+	waitFor("accepted report", func() bool { return reports.Load() == 3 })
+	time.Sleep(50 * time.Millisecond)
+	if accepted := reports.Load(); accepted != 3 || rpc.calls.Load() != 3 {
+		t.Fatal("audit ticks re-captured an unchanged owner", accepted, rpc.calls.Load())
+	}
 	refuse.Store(true)
+	onChange("cron.inventory.changed")
 	waitFor("second refusal logged", func() bool { return count() == 2 })
 }

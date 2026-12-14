@@ -150,14 +150,20 @@ func missingRecordedJobs(err error) bool {
 	return errors.As(err, &httpErr) && httpErr.Status == http.StatusConflict && strings.Contains(httpErr.Message, "schedule_checkpoint_missing_jobs")
 }
 
-const refusedOwnerRetry = 10 * time.Minute
+const settledOwnerRecheck = 10 * time.Minute
 
-type refusedOwners struct {
-	at    map[string]time.Time
-	retry bool
+type settledCapture struct {
+	generation uint64
+	at         time.Time
 }
 
-func checkpointGatewaySchedules(ctx context.Context, deps ScheduleObserverDeps, requireSlug string, refused *refusedOwners) error {
+type settledOwners struct {
+	generation uint64
+	owners     map[string]settledCapture
+	logged     map[string]bool
+}
+
+func checkpointGatewaySchedules(ctx context.Context, deps ScheduleObserverDeps, requireSlug string, settled *settledOwners) error {
 	owners, err := scheduleOwners(ctx, deps)
 	if err != nil {
 		return err
@@ -181,26 +187,26 @@ func checkpointGatewaySchedules(ctx context.Context, deps ScheduleObserverDeps, 
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		var refusedAt time.Time
-		wasRefused := false
-		if refused != nil {
-			refusedAt, wasRefused = refused.at[owner.UID]
-			if wasRefused && !refused.retry && time.Since(refusedAt) < refusedOwnerRetry {
+		if settled != nil {
+			last, ok := settled.owners[owner.UID]
+			if ok && last.generation == settled.generation && time.Since(last.at) < settledOwnerRecheck {
 				continue
 			}
 		}
 		done, err := captureScheduleOwner(ctx, deps, owner)
 		if err == nil {
-			if done && refused != nil {
-				delete(refused.at, owner.UID)
+			if done && settled != nil {
+				settled.owners[owner.UID] = settledCapture{settled.generation, time.Now()}
+				delete(settled.logged, owner.UID)
 			}
 			continue
 		}
-		if refused != nil && missingRecordedJobs(err) {
-			refused.at[owner.UID] = time.Now()
-			if wasRefused {
+		if settled != nil && missingRecordedJobs(err) {
+			settled.owners[owner.UID] = settledCapture{settled.generation, time.Now()}
+			if settled.logged[owner.UID] {
 				continue
 			}
+			settled.logged[owner.UID] = true
 		}
 		if deps.Log != nil {
 			deps.Log(fmt.Sprintf("[gateway-schedules] checkpoint failed for %s: %v", owner.Slug, err))
@@ -217,7 +223,7 @@ type ScheduleObserver struct {
 	pending bool
 	running bool
 	wg      sync.WaitGroup
-	refused refusedOwners
+	settled settledOwners
 }
 
 func StartGatewayScheduleObserver(ctx context.Context, deps ScheduleObserverDeps, auditInterval time.Duration) *ScheduleObserver {
@@ -232,7 +238,7 @@ func StartGatewayScheduleObserver(ctx context.Context, deps ScheduleObserverDeps
 		deps:    deps,
 		ctx:     obsCtx,
 		cancel:  cancel,
-		refused: refusedOwners{at: map[string]time.Time{}},
+		settled: settledOwners{owners: map[string]settledCapture{}, logged: map[string]bool{}},
 	}
 	obs.wg.Add(2)
 	go obs.runAuditLoop(auditInterval)
@@ -249,7 +255,7 @@ func (o *ScheduleObserver) notify(event string) {
 	}
 	o.mu.Lock()
 	if event != "" {
-		o.refused.retry = true
+		o.settled.generation++
 	}
 	o.pending = true
 	shouldStart := !o.running
@@ -277,11 +283,10 @@ func (o *ScheduleObserver) refresh() {
 			return
 		}
 		o.pending = false
-		retry := o.refused.retry
-		o.refused.retry = false
+		settled := o.settled
 		o.mu.Unlock()
 
-		if err := checkpointGatewaySchedules(o.ctx, o.deps, "", &refusedOwners{at: o.refused.at, retry: retry}); err != nil && o.ctx.Err() == nil {
+		if err := checkpointGatewaySchedules(o.ctx, o.deps, "", &settled); err != nil && o.ctx.Err() == nil {
 			o.deps.Log(fmt.Sprintf("[gateway-schedules] checkpoint failed: %v", err))
 		}
 	}

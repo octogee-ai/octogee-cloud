@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { parseAgentId } from "@octogee/shared/types/identity";
 import { GATEWAY_UNREACHABLE_AFTER_MS, type NativeScheduleCheckpoint } from "@octogee/shared/types/fleet-controller";
 import { gatewayVmPodName } from "@octogee/shared/types/glm";
@@ -106,6 +107,11 @@ function keepsEveryJob(stored: NativeScheduleCheckpoint, next: NativeScheduleChe
   });
 }
 
+function unchangedReport(stored: PlatformUserRecord["scheduleCheckpoint"], input: CheckpointRequest): boolean {
+  return !!stored && stored.gatewayId === input.gatewayId && stored.assignmentEpoch === input.assignmentEpoch &&
+    stored.podUid === input.pod.podUid && isDeepStrictEqual(stored.snapshot, input.snapshot);
+}
+
 function dropsRecordedJobs(stored: PlatformUserRecord["scheduleCheckpoint"], input: CheckpointRequest): boolean {
   if (!stored || stored.gatewayId !== input.gatewayId || stored.assignmentEpoch !== input.assignmentEpoch) return false;
   if (stored.podUid === input.pod.podUid) return false;
@@ -201,7 +207,7 @@ export async function recordGatewayScheduleCheckpoint(input: CheckpointRequest):
     if (assignment.state !== "serving") return "assignment_not_serving";
     if ((await activeFences(tx, user)).length) return "user_fenced";
     if (!schedulesBelongTo(assignment.slug, snapshot)) return "foreign_schedules";
-    if (alreadyCaptured(user.scheduleCheckpoint, input)) return "accepted";
+    if (alreadyCaptured(user.scheduleCheckpoint, input) || unchangedReport(user.scheduleCheckpoint, input)) return "accepted";
     if (dropsRecordedJobs(user.scheduleCheckpoint, input)) return "schedule_checkpoint_missing_jobs";
     await tx.users.records.patch(uid, {
       scheduleCheckpoint: { gatewayId, assignmentEpoch, observedAt, snapshot, podUid: input.pod.podUid },
