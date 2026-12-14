@@ -152,6 +152,9 @@ func SaveProjectAgentWorkspaces(ctx context.Context, in ProjectAgentSave, previo
 		if err := assert(); err != nil {
 			return "", err
 		}
+		if err := requireRecordedRestore(local, checkout, p); err != nil {
+			return "", err
+		}
 		if err := replaceProjectAgentFiles(checkout, p, snapshots[p]); err != nil {
 			return "", err
 		}
@@ -178,6 +181,29 @@ func SaveProjectAgentWorkspaces(ctx context.Context, in ProjectAgentSave, previo
 		}
 	}
 	return fingerprint, nil
+}
+
+func requireRecordedRestore(local, checkout *os.Root, project string) error {
+	stored, err := readProjectAgentFiles(checkout, []string{project})
+	if err != nil || len(stored) == 0 {
+		return err
+	}
+	dir, err := projectAgentDirectory(local, ProjectAgentWorkspaceParts, false)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	marker, err := readProjectAgentFile(dir, "."+project+".restored")
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("Project agent workspace was not restored before saving: %s", project)
+	}
+	if err != nil {
+		return err
+	}
+	if string(marker) != fmt.Sprintf("{\"version\":1,\"project\":%q}\n", project) {
+		return fmt.Errorf("Project agent workspace restore record is invalid: %s", project)
+	}
+	return nil
 }
 
 func sortedNames(files map[string][]byte) []string {
