@@ -447,7 +447,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			disk := map[string]any{"id": "88", "source": "projects/project/zones/zone/disks/home"}
 			check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeDisk": disk}}, nil))
 			guest := &warmVM{testVM: testVM{state: compute.VmDescription{ID: "98765", Name: "fixture", Zone: "zone", Status: "RUNNING", InternalIP: "10.0.0.2", Metadata: map[string]string{"gateway-id": from, "octogee-owner-uid": uid}}}, disks: compute.GuestDisks{Home: disk, BootImageID: "21", BootDiskID: "22"}}
-			d := deploymentReconciler{store: db, vm: guest}
+			d := deploymentReconciler{store: db, vm: guest, now: time.Now}
 			parked := false
 			sm.Park = func(ctx context.Context, s migration.MoveState, check func(context.Context) error) error {
 				if s.Operation.CutoverCommittedAt == nil || sends["retire"] != 1 || sends["unmount-"+from] != 1 || sends["activate"] != 0 {
@@ -467,6 +467,12 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			if op.Status != "running" || op.CutoverCommittedAt == nil || at <= 0 || rt.VMHome["returnOperationId"] != id || parked || sends["verify"] != 0 {
 				t.Fatal("checkpoint not held", op.Status, sends, rt.VMHome)
 			}
+			check(d.releaseNativeHold(ctx, *rt))
+			still, err := db.FleetRegistry.Get(ctx, from)
+			check(err)
+			if still.Revision != rt.Revision {
+				t.Fatal("live hold was released")
+			}
 			for _, instance := range []string{"124", "98765"} {
 				rt.VMHome["checkpointAcknowledgedAt"] = at
 				rt.VMHome["lastCheckpoint"] = map[string]any{"completedAt": at, "instanceId": instance}
@@ -484,6 +490,30 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			check(err)
 			if load().Status != "succeeded" || u.Gateway.GatewayID != to || u.ActivationLease["status"] != "parked" || rt.VMHome["checkpointRequestedAt"] != nil || rt.VM["status"] != "SUSPENDED" || sends["activate"] != 1 || sends["verify"] != 1 || sends["finish-rsync-import-final"] != 1 {
 				t.Fatal("native return incomplete", load().Status, sends, u.ActivationLease, rt.VMHome)
+			}
+			rt.VMHome["returnOperationId"] = id
+			rt.VMHome["checkpointRequestedAt"] = at
+			rt.VMHome["parkRequestedAt"] = at
+			check(db.FleetRegistry.Patch(ctx, from, map[string]any{"vmHome": rt.VMHome}, nil))
+			held, err := db.FleetRegistry.Get(ctx, from)
+			check(err)
+			guest.state.Status = "RUNNING"
+			if d.releaseNativeHold(ctx, *held) == nil {
+				t.Fatal("running VM released")
+			}
+			guest.state.Status, guest.state.ID = "SUSPENDED", "12345"
+			if d.releaseNativeHold(ctx, *held) == nil {
+				t.Fatal("replacement VM released")
+			}
+			guest.state.ID = "98765"
+			check(d.releaseNativeHolds(ctx))
+			check(d.releaseNativeHold(ctx, *held))
+			released, err := db.FleetRegistry.Get(ctx, from)
+			check(err)
+			journal, err := db.Journal.GetOperation(ctx, "native-return-hold-release-"+from+"-"+id)
+			check(err)
+			if released.VMHome["returnOperationId"] != nil || released.VMHome["parkRequestedAt"] != nil || released.VMHome["checkpointRequestedAt"] != nil || released.VMHome["lastCheckpoint"] == nil || journal == nil || journal.Status != "succeeded" || journal.ExpireAt == nil || journal.Input["returnOperationStatus"] != "succeeded" {
+				t.Fatal("incomplete hold release", released.VMHome, journal)
 			}
 		}
 

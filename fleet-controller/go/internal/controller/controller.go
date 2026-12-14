@@ -478,6 +478,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 				return err
 			}})
 		}
+		_ = runner.Register(loops.BackgroundLoopSpec{Name: "native-return-hold-reaper", Interval: time.Minute, Tick: deployments.releaseNativeHolds})
 		_ = runner.Register(loops.BackgroundLoopSpec{Name: "journal-operations", Interval: 5 * time.Second, Tick: deployments.operationTick})
 		_ = runner.Register(loops.BackgroundLoopSpec{
 			Name:     "heartbeat-poller",
