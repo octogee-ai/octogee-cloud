@@ -36,6 +36,14 @@ func newFakeGitTokenHost(t *testing.T) *fakeGitTokenHost {
 	t.Helper()
 	fake := &fakeGitTokenHost{}
 	fake.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/orgs/") && strings.Contains(r.URL.Path, "/members/") {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if user, ok := strings.CutPrefix(r.URL.Path, "/api/v1/users/"); ok && r.Method == http.MethodGet && !strings.Contains(user, "/") {
+			fmt.Fprint(w, `{"prohibit_login":false}`)
+			return
+		}
 		username, found := strings.CutPrefix(r.URL.Path, "/api/v1/users/")
 		username, isTokens := strings.CutSuffix(username, "/tokens")
 		if !found || !isTokens {
