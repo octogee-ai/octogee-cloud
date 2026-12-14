@@ -277,6 +277,17 @@ func NewResourceLimiter() *ResourceLimiter {
 	}
 }
 
+func NewMobileResourceLimiter() *ResourceLimiter {
+	l := NewResourceLimiter()
+	l.maxSockets = MobileMaxSockets
+	l.maxInFlight = MobileMaxInFlight
+	return l
+}
+
+func (s *Surface) MobileLimiter() *ResourceLimiter {
+	return s.mobileLimiter
+}
+
 func (l *ResourceLimiter) key(id ResourceIdentity) string {
 	return id.UID + "\x00" + id.GatewayID + "\x00" + id.SessionID
 }
@@ -1033,6 +1044,7 @@ type SurfaceOptions struct {
 	Broker           Broker
 	AuthCache        *AuthorizationCache
 	Limiter          *ResourceLimiter
+	MobileLimiter    *ResourceLimiter
 	DesktopTickets   *DesktopObserverTickets
 	WorkspaceServing WorkspaceServingResolver
 	LoadGatewayToken func(ctx context.Context, gatewayID string) (string, error)
@@ -1115,12 +1127,12 @@ func NewSurface(opts SurfaceOptions) (*Surface, error) {
 			})
 		}
 	}
-	mobileLimiter := NewResourceLimiter()
-	mobileLimiter.maxSockets = MobileMaxSockets
-	mobileLimiter.maxInFlight = MobileMaxInFlight
+	if opts.MobileLimiter == nil {
+		opts.MobileLimiter = NewMobileResourceLimiter()
+	}
 	return &Surface{
 		opts:          opts,
-		mobileLimiter: mobileLimiter,
+		mobileLimiter: opts.MobileLimiter,
 		metricID: map[string]string{
 			"gateway_id":    opts.GatewayID,
 			"revision_id":   opts.RevisionID,
