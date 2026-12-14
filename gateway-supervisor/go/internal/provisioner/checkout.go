@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -158,49 +159,73 @@ func (l *LifecycleService) canonicalCheckout(ctx context.Context, slug, project,
 }
 
 func (l *LifecycleService) ensureWorkspaceRepo(ctx context.Context, snap *BrokerUserSnapshot) error {
+	_, err := l.ensureWorkspaceCheckouts(ctx, snap)
+	return err
+}
+
+func (l *LifecycleService) attachConfiguredUserCheckouts(ctx context.Context, snap *BrokerUserSnapshot) error {
+	pending, err := l.ensureWorkspaceCheckouts(ctx, snap)
+	if err != nil || len(pending) == 0 {
+		return err
+	}
+	if l.LookupEnv != nil && l.LookupEnv("OCTOGEE_PROJECTS_MOUNT") != "" {
+		return fmt.Errorf("User project restoration is incomplete: %s", strings.Join(pending, ", "))
+	}
+	l.Log(fmt.Sprintf("[surge-handoff] configured user project checkouts still pending for %s; the reconcile loop converges them: %s", snap.Slug, strings.Join(pending, ", ")))
+	return nil
+}
+
+func (l *LifecycleService) ensureWorkspaceCheckouts(ctx context.Context, snap *BrokerUserSnapshot) ([]string, error) {
 	slug := snap.Slug
 	if !identity.IsValidUsername(slug) {
-		return errors.New("invalid workspace slug")
+		return nil, errors.New("invalid workspace slug")
 	}
 	if err := checkoutDirectory(l.CustomersDir); err != nil {
-		return err
+		return nil, err
 	}
 	dir := filepath.Join(l.CustomersDir, slug)
 	if err := checkoutDirectory(dir); err != nil {
-		return err
+		return nil, err
 	}
 	if err := l.ensureCheckout(ctx, slug, dir, BrokerProjectRestore{GiteaRepoName: giteabroker.WorkspaceRepo}); err != nil {
-		return fmt.Errorf("workspace checkout: %w", err)
+		return nil, fmt.Errorf("workspace checkout: %w", err)
 	}
 	for _, sub := range []string{"projects", "ideas", ".system"} {
 		if err := checkoutDirectory(filepath.Join(dir, sub)); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	if snap.ProjectCheckoutScope == "workspace-only" {
-		return nil
+	if snap.ProjectCheckoutScope != "workspace-and-projects" {
+		return nil, nil
 	}
+	var pending []string
 	for _, p := range snap.Projects {
-		if p.CheckoutEnabled != nil && !*p.CheckoutEnabled || p.ProvisioningState != "" && p.ProvisioningState != "active" || p.GiteaRepoName == "" && (p.RepoSource == nil || p.RepoSource.Provider != "github") {
+		if p.CheckoutEnabled != nil && !*p.CheckoutEnabled || p.ProvisioningState != "" && p.ProvisioningState != "active" {
+			continue
+		}
+		if p.GiteaRepoName == "" && (p.RepoSource == nil || p.RepoSource.Provider != "github") {
+			l.Log(fmt.Sprintf("[restore:%s/%s] ✖ project checkout skipped — no Gitea repo and no GitHub repoSource", slug, p.ProjectSlug))
+			pending = append(pending, p.ProjectSlug)
 			continue
 		}
 		if !identity.IsValidProjectID(p.ProjectSlug) {
-			return errors.New("invalid project slug")
+			return nil, errors.New("invalid project slug")
 		}
 		dest := filepath.Join(dir, "projects", p.ProjectSlug)
 		if err := l.ensureCheckout(ctx, slug, dest, p); err != nil {
-			return fmt.Errorf("project %s checkout: %w", p.ProjectSlug, err)
+			return nil, fmt.Errorf("project %s checkout: %w", p.ProjectSlug, err)
 		}
 		if l.Isolated {
 			if l.Broker == nil {
-				return errors.New("project assets broker unavailable")
+				return nil, errors.New("project assets broker unavailable")
 			}
 			if err := octoproject.PrepareAssets(ctx, l.Broker.Base, l.Broker.HTTPClient, l.CustomersDir, slug, p.ProjectSlug, checkpointRepo.MatchString(p.GiteaRepoName)); err != nil {
-				return fmt.Errorf("project %s assets: %w", p.ProjectSlug, err)
+				return nil, fmt.Errorf("project %s assets: %w", p.ProjectSlug, err)
 			}
 		}
 	}
-	return nil
+	slices.Sort(pending)
+	return pending, nil
 }
 
 func (l *LifecycleService) ensureCheckout(ctx context.Context, slug, dir string, p BrokerProjectRestore) error {
