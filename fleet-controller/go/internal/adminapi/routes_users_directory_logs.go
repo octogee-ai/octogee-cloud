@@ -700,6 +700,23 @@ func handlePatchUserPlacement(deps *ServerDeps) http.HandlerFunc {
 	}
 }
 
+// CheckNewAccountName is also called inside the admission transaction, since
+// another operator may reserve the workspace after the CLI preview.
+func CheckNewAccountName(ctx context.Context, store *platformstate.Store, name string) error {
+	ws, err := store.Workspaces.Get(ctx, name)
+	if err != nil {
+		return err
+	}
+	user, err := store.Users.FindBySlug(ctx, name)
+	if err != nil {
+		return err
+	}
+	if ws != nil || user != nil {
+		return &HTTPRefusalError{Status: http.StatusConflict, Body: map[string]any{"error": "the name " + name + " is already taken"}}
+	}
+	return nil
+}
+
 func handleCreateUserAccount(deps *ServerDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		body, err := decodeJSONObjectBody(r)
@@ -710,7 +727,7 @@ func handleCreateUserAccount(deps *ServerDeps) http.HandlerFunc {
 		name, _ := body["name"].(string)
 		email, _ := body["email"].(string)
 		email = strings.ToLower(strings.TrimSpace(email))
-		if !isValidSlug(name) {
+		if !platformstate.ValidUsername(name) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid name"})
 			return
 		}
@@ -719,24 +736,30 @@ func handleCreateUserAccount(deps *ServerDeps) http.HandlerFunc {
 			return
 		}
 		if deps.CreateUserAccount == nil {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "this platform has no user account backend configured"})
+			writeJSON(w, http.StatusNotImplemented, map[string]any{"error": "this platform has no user account backend configured"})
+			return
+		}
+		if err := CheckNewAccountName(r.Context(), deps.Store, name); err != nil {
+			if !RespondAuditOrRefusalError(w, err) {
+				writeJSON(w, 500, map[string]any{"error": errInternalError})
+			}
 			return
 		}
 		input := MutationInput{
 			Req:             r,
-			What:            "create user account",
-			Why:             adminFleetRequestReason,
+			What:            "add user",
+			Why:             "operator added a user",
 			Target:          map[string]any{"name": name},
 			PreActionStatus: map[string]any{},
-			Mutation:        map[string]any{"kind": "create-user-account", "name": name, "email": email},
+			Mutation:        map[string]any{"kind": "add-user", "name": name},
 		}
-		respondMutationOutcome(w, r, deps.Auditor, input, http.StatusCreated, nil, func(_ AuditClaim) (map[string]any, MutationClassification, error) {
+		respondMutationOutcome(w, r, deps.Auditor, input, http.StatusCreated, nil, func(claim AuditClaim) (map[string]any, MutationClassification, error) {
 			uid := randomBytesHex(14)
 			err := deps.CreateUserAccount(r.Context(), uid, name, email)
 			if err != nil {
 				return nil, MutationClassification{Outcome: "failed", Error: err.Error()}, err
 			}
-			return map[string]any{"userId": uid, "name": name, "email": email}, MutationClassification{Outcome: "completed"}, nil
+			return map[string]any{"userId": uid, "operationId": claim.AuditID}, MutationClassification{Outcome: "completed"}, nil
 		})
 	}
 }

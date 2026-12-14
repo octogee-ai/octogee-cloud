@@ -286,6 +286,10 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
+	cells, err := operatorCells(env)
+	if err != nil {
+		return nil, err
+	}
 	var platformArtifact map[string]any
 	if env["PLATFORM_GATEWAY_IMAGE_REPOSITORY"] != "" || opts.Store == nil {
 		platformArtifact, err = artifact(env["PLATFORM_GATEWAY_IMAGE_REPOSITORY"], env["PLATFORM_GATEWAY_IMAGE_TAG"], env["PLATFORM_GATEWAY_BUILDER_IMAGE_TAG"], env["PLATFORM_GATEWAY_EDGE_IMAGE_REPOSITORY"], env["PLATFORM_GATEWAY_EDGE_IMAGE_TAG"], env["OPENCLAW_FORK_SHA"])
@@ -591,6 +595,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		signInChat, _ := deployments.cleanupChat()
 		signInGit, _ := deployments.cleanupGit()
 		rt.server = adminapi.NewServer(adminapi.ServerDeps{
+			CreateUserAccount:              operatorAccounts{store: store, cells: cells, now: nowFn}.create,
 			SignIn:                         adminapi.SignInHosts{Chat: signInChat, Git: signInGit},
 			ProvisioningClient:             provisioningClient,
 			GatewayGitKeys:                 releaseKeys,
