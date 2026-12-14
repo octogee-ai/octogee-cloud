@@ -15,7 +15,8 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/octoproject"
 )
 
-func TestBrokeredCheckout(t *testing.T) {
+func checkoutFixture(t *testing.T) (*httptest.Server, func(string, ...string) string, string, string) {
+	t.Helper()
 	root := t.TempDir()
 	git := func(dir string, args ...string) string {
 		t.Helper()
@@ -50,7 +51,12 @@ func TestBrokeredCheckout(t *testing.T) {
 		}
 		http.FileServer(http.Dir(root)).ServeHTTP(w, r)
 	}))
-	defer srv.Close()
+	t.Cleanup(srv.Close)
+	return srv, git, fixture, id
+}
+
+func TestBrokeredCheckout(t *testing.T) {
+	srv, git, fixture, id := checkoutFixture(t)
 	lookup := func(k string) string {
 		if k == "GITEA_URL" {
 			return srv.URL

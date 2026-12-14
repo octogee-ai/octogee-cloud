@@ -61,6 +61,7 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 	carried := []fleetbroker.AgentAnchor{plan.Anchors[0], archived, active}
 	var isolated, cutOver, reassigned, preparing atomic.Bool
 	var reports, preparedReads atomic.Int32
+	var rejectNextReport atomic.Bool
 	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/internal/openclaw/voice/v1/migration":
@@ -105,7 +106,7 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 				http.Error(w, "bad report", 400)
 				return
 			}
-			if reports.Add(1) == 1 {
+			if reports.Add(1) == 1 || rejectNextReport.Swap(false) {
 				http.Error(w, "refused", 409)
 				return
 			}
@@ -183,19 +184,23 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 		check(os.WriteFile(file, []byte(val), 0600))
 	}
 	const identityPath = "customers/alice/IDENTITY.md"
-	write(src, identityPath, "original")
-	write(src, "customer-keys/alice/fixture", "fixture")
 	const home = "agents/octogee-alice-coach/agent/codex-home/"
-	write(src, home+"state.sqlite", "")
-	write(src, home+"tmp/ignored", "ignored")
-	write(src, "customers/alice/.system/.mounted", "ignored")
-	write(src, "git-metadata/alice/workspace.git/HEAD", "ref: refs/heads/main")
-	if out, err := exec.CommandContext(ctx, "node", "-e", "const {DatabaseSync} =require('node:sqlite'); const db=new DatabaseSync(process.argv[1]); db.exec('CREATE TABLE data(i); INSERT INTO data VALUES(42)');db.close()", filepath.Join(src, home, "state.sqlite")).CombinedOutput(); err != nil {
-		t.Fatalf("seed Codex database: %v %s", err, out)
+	seed := func(t *testing.T, src string) {
+		t.Helper()
+		write(src, identityPath, "original")
+		write(src, "customer-keys/alice/fixture", "fixture")
+		write(src, home+"state.sqlite", "")
+		write(src, home+"tmp/ignored", "ignored")
+		write(src, "customers/alice/.system/.mounted", "ignored")
+		write(src, "git-metadata/alice/workspace.git/HEAD", "ref: refs/heads/main")
+		if out, err := exec.CommandContext(ctx, "node", "-e", "const {DatabaseSync} =require('node:sqlite'); const db=new DatabaseSync(process.argv[1]); db.exec('CREATE TABLE data(i); INSERT INTO data VALUES(42)');db.close()", filepath.Join(src, home, "state.sqlite")).CombinedOutput(); err != nil {
+			t.Fatalf("seed Codex database: %v %s", err, out)
+		}
+		write(src, "applied-fingerprints.json", `{"alice":"abcdefabcdef0123"}`)
+		write(src, "secrets/mattermost-accounts.json", `{"alice-coach":"fixture"}`)
+		write(src, "openclaw.json", fmt.Sprintf(`{"agents":{"entries":{"octogee-alice-coach":{"workspace":%q}}},"channels":{"mattermost":{"accounts":{"alice-coach":{}}}},"bindings":[{"agentId":"octogee-alice-coach","match":{"channel":"mattermost","accountId":"alice-coach"}}]}`, filepath.Join(src, "customers/alice")))
 	}
-	write(src, "applied-fingerprints.json", `{"alice":"abcdefabcdef0123"}`)
-	write(src, "secrets/mattermost-accounts.json", `{"alice-coach":"fixture"}`)
-	write(src, "openclaw.json", fmt.Sprintf(`{"agents":{"entries":{"octogee-alice-coach":{"workspace":%q}}},"channels":{"mattermost":{"accounts":{"alice-coach":{}}}},"bindings":[{"agentId":"octogee-alice-coach","match":{"channel":"mattermost","accountId":"alice-coach"}}]}`, filepath.Join(src, "customers/alice")))
+	seed(t, src)
 	dst := t.TempDir()
 	from, to := gateway("src", src), gateway("dst", dst)
 	scope := transferScope{"mig-test", "alice", "final"}
@@ -575,6 +580,35 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 				t.Fatal("channels or cron live before cutover")
 			}
 		})
+	}
+
+	// Exercise a rolling change and rollback with the real bundled
+	// handlers. A pre-copy cannot publish, the final copy supersedes it,
+	// and a delayed completion cannot publish a second time.
+	if os.Getenv("OCTOGEE_RSYNC_TS_PEER") != "" {
+		for _, bundledSource := range []bool{true, false} {
+			name := "native-to-bundled"
+			if bundledSource {
+				name = "bundled-to-native"
+			}
+			t.Run(name, func(t *testing.T) {
+				plan, src, _ := anchorTransferFixture(t)
+				seed(t, src)
+				dst := t.TempDir()
+				source, target := gateway("src", src), gateway("dst", dst)
+				for _, g := range []*MigrationHTTPState{source, target} {
+					g.PublicKey = pub
+					g.RPC = &deliveryRPC{root: g.OpenClawDir, ready: true}
+					g.Lifecycle = NewLifecycleService(g.GatewayID, "shared", g.OpenClawDir, false, "", g.Lifecycle.Broker, g.RPC, g.Runtime, g.LookupEnv, nil)
+					g.finalCandidate = &finalTransferCandidate{schemaVersion: schemaVersion, ops: deliveryOps{plan.Ops}}
+				}
+				write(src, "customers/alice/work.txt", "draft")
+				write(src, "customers/bob/proof", "foreign")
+				write(dst, "customers/bob/proof", "keep")
+				exerciseMixedHandoff(t, source, target, key, plan, bundledSource, &rejectNextReport, &reports)
+
+			})
+		}
 	}
 
 	// Retire the preceding source receipt before simulating the new assignment.

@@ -10,6 +10,10 @@ import { startRsyncTransport, stopRsyncDaemon, writeRsyncDaemonConfig } from "..
 
 async function run() {
   const [, , operation, tmpDir, root, port] = process.argv;
+  if (operation === "gateway") {
+    const { runGateway } = await import("./mixed-rsync-gateway.js");
+    return runGateway(root, tmpDir);
+  }
   const host = "127.0.0.1";
   if (operation === "capture-identity" || operation === "restore-identity") {
     const { captureTargetWorkspaceIdentities, restoreTargetWorkspaceIdentities } = await import("../../lib/migration-activation-manifest.js");

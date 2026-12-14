@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	PlatformMattermostBaseURL    = "http://mattermost.octogee.svc.cluster.local:8065"
+	PlatformMattermostBaseURL    = "${MM_URL}"
 	SafeDefaultAgentID           = "octogee-unmatched-route"
 	PlatformModelPolicyAllowPath = "agents.defaults.modelPolicy"
 )
