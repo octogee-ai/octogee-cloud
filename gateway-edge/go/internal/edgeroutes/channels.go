@@ -637,6 +637,7 @@ type ChatModelAccess struct {
 }
 
 type ChatModelConfig struct {
+	openRPC            func(context.Context, string) (*openclawrpc.MultiplexClient, error)
 	LookupConversation func(ctx context.Context, gatewayID, uid, channelID, threadRootPostID string) (*ChatModelAccess, error)
 	Invoke             AutomationInvokeFunc
 	AuthMW             func(http.Handler) http.Handler
@@ -710,27 +711,12 @@ func NewChatModelHandler(cfg ChatModelConfig) http.Handler {
 			return access, nil
 		}
 	}
-	invoke := cfg.Invoke
-	if invoke == nil {
-		invoke = func(ctx context.Context, method string, params map[string]any) (any, error) {
-			gwID := localGW()
-			ctxT, cancel := context.WithTimeout(ctx, 5*time.Second)
+	open := cfg.openRPC
+	if open == nil {
+		open = func(ctx context.Context, gatewayID string) (*openclawrpc.MultiplexClient, error) {
+			ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
-			raw, err := openclawrpc.InvokeLocalOpenClaw(ctxT, gwID, getenv, nil, 5*time.Second, method, params)
-			if err != nil {
-				var rpcErr *openclawrpc.WireError
-				if errors.As(err, &rpcErr) {
-					return nil, &NativeAutomationError{Code: string(rpcErr.Code), Message: rpcErr.Message, Details: rpcErr.Details}
-				}
-				return nil, err
-			}
-			var out any
-			dec := json.NewDecoder(bytes.NewReader(raw))
-			dec.UseNumber()
-			if err := dec.Decode(&out); err != nil {
-				return nil, err
-			}
-			return out, nil
+			return openclawrpc.OpenLocalRPC(ctx, gatewayID, getenv, nil, 5*time.Second)
 		}
 	}
 
@@ -780,7 +766,7 @@ func NewChatModelHandler(cfg ChatModelConfig) http.Handler {
 		return out
 	}
 
-	describeSession := func(ctx context.Context, sessionKey, agentID string) (bool, map[string]any, error) {
+	describeSession := func(invoke AutomationInvokeFunc, ctx context.Context, sessionKey, agentID string) (bool, map[string]any, error) {
 		raw, err := invoke(ctx, "sessions.describe", map[string]any{"key": sessionKey, "agentId": agentID})
 		if err != nil {
 			return false, nil, err
@@ -870,6 +856,33 @@ func NewChatModelHandler(cfg ChatModelConfig) http.Handler {
 			return
 		}
 
+		// Bind all reads and any post-patch confirmation to the same authenticated
+		// connection. A gateway handoff must not silently switch the backing session.
+		invoke := cfg.Invoke
+		if invoke == nil {
+			rpc, err := open(r.Context(), gwID)
+			if err != nil {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Could not load models. Open the picker to try again."})
+				return
+			}
+			defer rpc.Close()
+			invoke = func(ctx context.Context, method string, params map[string]any) (any, error) {
+				response := rpc.CallRaw(ctx, method, params)
+				if !response.OK {
+					if response.Error != nil {
+						return nil, &NativeAutomationError{Code: response.Error.Code, Message: response.Error.Message}
+					}
+					return nil, errors.New(response.Reason)
+				}
+				var out any
+				dec := json.NewDecoder(bytes.NewReader(response.Result))
+				dec.UseNumber()
+				if err := dec.Decode(&out); err != nil {
+					return nil, err
+				}
+				return out, nil
+			}
+		}
 		if switching {
 			reqParams := map[string]any{"key": access.SessionKey, "agentId": access.AgentID}
 			for k, v := range patch {
@@ -885,7 +898,7 @@ func NewChatModelHandler(cfg ChatModelConfig) http.Handler {
 				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Could not confirm the change. Reopen the dial to check the current settings."})
 				return
 			}
-			_, st, err := describeSession(r.Context(), access.SessionKey, access.AgentID)
+			_, st, err := describeSession(invoke, r.Context(), access.SessionKey, access.AgentID)
 			if err != nil {
 				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Could not confirm the change. Reopen the dial to check the current settings."})
 				return
@@ -895,7 +908,7 @@ func NewChatModelHandler(cfg ChatModelConfig) http.Handler {
 		}
 
 		if access.HasLocked {
-			hasSess, st, err := describeSession(r.Context(), access.SessionKey, access.AgentID)
+			hasSess, st, err := describeSession(invoke, r.Context(), access.SessionKey, access.AgentID)
 			if err != nil {
 				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Could not load models. Open the picker to try again."})
 				return
@@ -909,7 +922,7 @@ func NewChatModelHandler(cfg ChatModelConfig) http.Handler {
 					writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Could not load models. Open the picker to try again."})
 					return
 				}
-				_, st, err = describeSession(r.Context(), access.SessionKey, access.AgentID)
+				_, st, err = describeSession(invoke, r.Context(), access.SessionKey, access.AgentID)
 				if err != nil || st["model"] != access.LockedRef {
 					writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Could not load models. Open the picker to try again."})
 					return
@@ -924,17 +937,28 @@ func NewChatModelHandler(cfg ChatModelConfig) http.Handler {
 			return
 		}
 
-		catRaw, err := invoke(r.Context(), "models.list", map[string]any{
-			"view":       "configured",
-			"agentId":    access.AgentID,
-			"sessionKey": access.SessionKey,
-		})
+		// Match Promise.all in the TypeScript handler. The multiplexed client
+		// correlates out-of-order replies by RPC ID.
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		var catRaw any
+		var catErr error
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			catRaw, catErr = invoke(ctx, "models.list", map[string]any{
+				"view": "configured", "agentId": access.AgentID, "sessionKey": access.SessionKey,
+			})
+			if catErr != nil {
+				cancel()
+			}
+		}()
+		_, st, err := describeSession(invoke, ctx, access.SessionKey, access.AgentID)
 		if err != nil {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Could not load models. Open the picker to try again."})
-			return
+			cancel()
 		}
-		_, st, err := describeSession(r.Context(), access.SessionKey, access.AgentID)
-		if err != nil {
+		<-done
+		if catErr != nil || err != nil {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Could not load models. Open the picker to try again."})
 			return
 		}
