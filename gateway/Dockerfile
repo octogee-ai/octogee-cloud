@@ -64,15 +64,15 @@ WORKDIR /src
 COPY gateway-supervisor/go/go.mod gateway-supervisor/go/go.sum /src/
 RUN go mod download
 COPY gateway-supervisor/go/ /src/
-# Only disposable Kind qualification images may select the Go provisioner.
-ARG KIND_NATIVE_PROVISIONER=false
+# Match the native Kind check. Use false for a bundled provisioner rebuild.
+ARG KIND_NATIVE_PROVISIONER=true
 RUN case "$KIND_NATIVE_PROVISIONER" in \
       false) tags='' ;; \
       true) tags=kind_native_provisioner ;; \
       *) echo "Expected true or false for KIND_NATIVE_PROVISIONER" >&2; exit 2 ;; \
     esac && CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -tags "$tags" -trimpath -ldflags="-s -w" -o /out/octogee-supervisor .
 
-# Export only the tagged binary for the manual, local-registry Kind check.
+# The manual check compares this binary with the process at every new mount.
 FROM scratch AS kind-native-binary
 COPY --from=octogee-supervisor-builder /out/octogee-supervisor /octogee-supervisor
 

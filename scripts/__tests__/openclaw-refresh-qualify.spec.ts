@@ -7,7 +7,7 @@ import {
   submitArgs, waitForBuilds, writeNativeDdl,
 } from "../../gateway/openclaw-tarball/qualify.mjs";
 import {
-  SCHEMA_PLACEHOLDER, checkEmittedSource, checkPinnedSource, definitionsUnchanged, qualifyNativeDdl,
+  SCHEMA_PLACEHOLDER, checkEmittedSource, checkPinnedSource, definitionsUnchanged, qualifyNativeDdl, qualifyStoreCatalogs,
 } from "../../core/qualify-agent-store-routines.mjs";
 
 const sha = (fill: string) => fill.repeat(40);
@@ -194,6 +194,25 @@ describe("routine catalog source checks", () => {
     expect(queries).toContain("CREATE FUNCTION qual_live.f() RETURNS void");
     expect(queries.some(sql => sql.includes(SCHEMA_PLACEHOLDER))).toBe(false);
     expect(result).toEqual({ routines: {}, triggers: {}, expressions: {} });
+  });
+
+  it("keeps first-use state constraints out of the agent catalog", async () => {
+    let family = "";
+    const client = { query: async (sql: string) => {
+      if (sql === "agent" || sql === "state") family = sql;
+      const rows = sql.includes("pg_get_constraintdef")
+        ? [{ kind: "constraint", relname: family, name: "pkey", definition: "PRIMARY KEY (id)" }]
+        : [];
+      return { rows };
+    } };
+    const options = { client, escapeIdentifier: JSON.stringify, schema: "qual_live" };
+    const ddl = { metadata: "metadata", agents: ["agent"] };
+    await expect(qualifyStoreCatalogs(ddl, options)).rejects.toThrow("state and agent DDL");
+    const { agent, state } = await qualifyStoreCatalogs({ ...ddl, state: "state" }, options);
+    expect(Object.keys(agent.expressions)).toEqual(["constraint:agent:pkey"]);
+    expect(Object.keys(state.expressions)).toEqual(["constraint:state:pkey"]);
+    expect(state.family).toBe("state");
+    expect(agent).not.toHaveProperty("family");
   });
 
   it("reports unchanged definitions regardless of the recorded source", () => {

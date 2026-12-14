@@ -344,6 +344,16 @@ func exerciseSelfDeletion(t *testing.T, db *platformstate.Store) {
 		revoked.Add(1)
 		return nil
 	}})
+	move := map[string]any{"id": "move-u1", "kind": "migrate-user", "status": "running", "createdBy": "fixture", "createdAt": 1000, "startedAt": 1000, "inputUid": "u1", "gatewayId": "gw2", "input": map[string]any{"uid": "u1", "fromGatewayId": "gw1", "toGatewayId": "gw2"}, "steps": []any{}}
+	must(db.Journal.CreateOperation(ctx, move))
+	if r := productCall(h, "POST", "/users/u1/self-deletion", `{}`); r.Code != 409 || !strings.Contains(r.Body.String(), "workspace_busy") {
+		t.Fatalf("deletion admitted during a running move: %d %s", r.Code, r.Body.String())
+	}
+	running, err := db.Journal.GetOperation(ctx, "move-u1")
+	must(err)
+	must(db.Journal.PatchOperation(ctx, running.ID, map[string]any{"status": "succeeded", "completedAt": 1500}, &platformstate.OperationFence{Revision: running.Revision}))
+	queued := map[string]any{"id": "queued-u1", "kind": "migrate-user", "status": "pending", "createdBy": "fixture", "createdAt": 1600, "inputUid": "u1", "gatewayId": "gw2", "input": map[string]any{"uid": "u1", "fromGatewayId": "gw1", "toGatewayId": "gw2"}, "steps": []any{}}
+	must(db.Journal.CreateOperation(ctx, queued))
 	results := make(chan *httptest.ResponseRecorder, 2)
 	for range 2 {
 		go func() {
@@ -382,6 +392,9 @@ func exerciseSelfDeletion(t *testing.T, db *platformstate.Store) {
 	must(err)
 	if job == nil || job.ProductContext["test"] != true || job.EraseAfter != 2000+retentionMs || job.Status != "suspension_pending" || job.CurrentGatewayID == nil || *job.CurrentGatewayID != "gw1" {
 		t.Fatalf("bad job %+v", job)
+	}
+	if move, err := db.Journal.GetOperation(ctx, "queued-u1"); err != nil || move.Status != "failed" || move.CancelledByDeletionID == nil || *move.CancelledByDeletionID != job.DeletionID {
+		t.Fatalf("deletion left the queued move: %v", err)
 	}
 	audit, err := db.Journal.GetAuditByIdempotencyKey(ctx, "self-deletion:"+job.DeletionID)
 	must(err)

@@ -9,7 +9,6 @@ import {
   isMigrationCertificatePem,
   MIGRATION_TLS_SERVER_NAME,
   openMigrationTlsEndpoint,
-  reserveLoopbackPort,
   rsyncTlsConnectProgram,
   type MigrationTlsEndpoint,
 } from "../lib/migration-rsync-tls.js";
@@ -30,15 +29,15 @@ async function echoUpstream(): Promise<number> {
 async function endpoint(sourceIp?: string): Promise<{ endpoint: MigrationTlsEndpoint; port: number; dir: string }> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "migration-tls-"));
   cleanups.push(() => fs.rm(dir, { recursive: true, force: true }));
-  const port = await reserveLoopbackPort();
   const opened = await openMigrationTlsEndpoint({
     dir,
-    publicPort: port,
+    publicPort: 0,
     upstreamPort: await echoUpstream(),
     sourceIp,
   });
   cleanups.push(opened.close);
-  return { endpoint: opened, port, dir };
+  if (!opened.publicPort) throw new Error("TLS endpoint did not report its assigned port");
+  return { endpoint: opened, port: opened.publicPort, dir };
 }
 
 function exchange(port: number, ca: string, message: string): Promise<string> {

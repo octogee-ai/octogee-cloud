@@ -185,7 +185,7 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 		}
 	}
 	if rt != nil && value(rt.Runtime) == "gce-vm" {
-		if owner == nil || root.GatewayClass != "isolated" || claim["previousDesiredStatus"] != "paused" || rt.VMHome["returnOperationId"] != nil || rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || vmhealth.BootRecoveryBlocked(rt) || rt.VMStopOnPark != nil || rt.VMInstance != nil && rt.VMInstance["ownerUid"] != owner.UID {
+		if owner == nil || root.GatewayClass != "isolated" || claim["previousDesiredStatus"] != "paused" || rt.VMHome["returnOperationId"] != nil || rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || (vmhealth.BootRecoveryBlocked(rt) && (vmhealth.SuspendedCheckpointBlocked(rt) || !onlyParkOwner(rt, value(root.BuilderSlug)))) || rt.VMStopOnPark != nil || rt.VMInstance != nil && rt.VMInstance["ownerUid"] != owner.UID {
 			return invalid("guest")
 		}
 		if rt.VM == nil {

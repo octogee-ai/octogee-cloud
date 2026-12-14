@@ -110,15 +110,12 @@ it("refuses to prepare foreign local or newly recorded state after interruption"
   expect(prepare).toHaveBeenCalledOnce();
 });
 
-it("uses native journal preparation for fresh owned isolated cluster pods and refuses foreign checkpoint slots", async () => {
+it("uses native journal preparation for fresh owned isolated cluster pods", async () => {
   const options = await fixture();
   const cluster = { ...options, env: { ...options.env, GATEWAY_RUNTIME_KIND: "cluster", GATEWAY_ID: "gw-s-slot" } };
   const prepare = vi.fn();
   expect(await prepareFreshIsolatedPostgresState({
     ...cluster, env: { ...cluster.env, GATEWAY_ID: "" },
-  }, prepare)).toBe(false);
-  expect(await prepareFreshIsolatedPostgresState({
-    ...cluster, env: { ...cluster.env, OCTOGEE_CHECKPOINT_SLOT_ID: "gw-s-another" },
   }, prepare)).toBe(false);
   expect(await prepareFreshIsolatedPostgresState({ ...cluster, noRecordedAnchors: false }, prepare)).toBe(false);
   expect(await prepareFreshIsolatedPostgresState({
@@ -131,10 +128,10 @@ it("uses native journal preparation for fresh owned isolated cluster pods and re
   expect(readPostgresAgentAnchor(path.join(cluster.stateDir, "state", "openclaw.sqlite"))).toEqual(prepare.mock.calls[0]?.[1]);
 });
 
-it("prepares a fresh isolated VM or checkpoint slot when only agent anchors exist on Shared", async () => {
+it("prepares a fresh isolated VM or cluster pod when only agent anchors exist on Shared", async () => {
   for (const extraEnv of [
     { GATEWAY_RUNTIME_KIND: "gce-vm" },
-    { GATEWAY_RUNTIME_KIND: "cluster", GATEWAY_ID: "gw-s-slot", OCTOGEE_CHECKPOINT_SLOT_ID: "gw-s-slot" },
+    { GATEWAY_RUNTIME_KIND: "cluster", GATEWAY_ID: "gw-s-slot" },
   ]) {
     const options = await fixture();
     const prepare = vi.fn();

@@ -24,6 +24,7 @@ import { rebindPlatformEmbeddingRefs } from "./platform-embedding-refs.js";
 import {
   reconcileIsolatedGatewayAgentEntry,
   reconcileSharedGatewayAgentEntry,
+  reconcileSharedGatewayMattermostAccount,
   type GatewayConfigClass,
 } from "./system-config-invariants.js";
 
@@ -739,6 +740,28 @@ function ownerCommandsSection(
   return commands ? { commands } : {};
 }
 
+function sharedActivationAgent(
+  agentId: string,
+  agent: Record<string, unknown>,
+  platformMemorySearch: ((agentId: string) => Record<string, unknown> | undefined) | undefined,
+): Record<string, unknown> {
+  const reconciled = reconcileSharedGatewayAgentEntry(agentId, agent);
+  const memorySearch = platformMemorySearch?.(agentId);
+  if (memorySearch) reconciled.memory = { search: memorySearch };
+  return reconciled;
+}
+
+function activationAccountsForTarget(slug: string, accounts: Record<string, unknown>, sharedTarget: boolean): Record<string, unknown> {
+  if (!sharedTarget) return accounts;
+  return Object.fromEntries(Object.entries(accounts).map(([accountId, account]) => {
+    const reconciled = isRecord(account) ? reconcileSharedGatewayMattermostAccount(account) : undefined;
+    if (!reconciled?.repairable) {
+      throw new Error(`[migration-activation:${slug}] activation account ${accountId} has no valid Mattermost user allowlist`);
+    }
+    return [accountId, reconciled.account];
+  }));
+}
+
 function privateProjectAgentForImport(agent: Record<string, unknown>, keyed: boolean, cwd?: string): Record<string, unknown> {
   if (cwd !== undefined) return { ...agent, cwd };
   const entry = { ...agent };
@@ -774,6 +797,7 @@ export async function applyOpenClawActivationManifest(
     };
     ownerCommandsPatch?: OwnerCommandsPatch;
     projectCheckoutCwd?: (agent: Record<string, unknown>, current: unknown) => string | undefined;
+    platformMemorySearch?: (agentId: string) => Record<string, unknown> | undefined;
   },
 ): Promise<{
   elapsedMs: number;
@@ -784,9 +808,10 @@ export async function applyOpenClawActivationManifest(
 }> {
   const privateProjects = privateProjectWorkspaceAgentIds(manifest);
   const authInheritanceAnchor = opts.authInheritanceAnchor;
-  const reconcileAgent = opts.gatewayClass === "isolated"
-    ? reconcileIsolatedGatewayAgentEntry
-    : reconcileSharedGatewayAgentEntry;
+  const sharedTarget = opts.gatewayClass !== "isolated";
+  const reconcileAgent = sharedTarget
+    ? reconcileSharedGatewayAgentEntry
+    : reconcileIsolatedGatewayAgentEntry;
   if (
     authInheritanceAnchor &&
     rosterAgentId(authInheritanceAnchor.agent) !== authInheritanceAnchor.agentId
@@ -821,14 +846,15 @@ export async function applyOpenClawActivationManifest(
         const targetUsesKeyedEntries = isRecord(agents?.entries);
         const activationAgents = manifestAgents(manifest).map(entry => {
           const existing = currentActivationAgent(current, entry.agentId);
-          let agent = entry.agent;
+          let agent = sharedTarget ? sharedActivationAgent(entry.agentId, entry.agent, opts.platformMemorySearch) : entry.agent;
           if (privateProjects.has(entry.agentId)) {
             if (opts.gatewayClass === "isolated" && existing?.sandbox !== undefined) agent = { ...agent, sandbox: existing.sandbox };
             const defaults = isRecord(agents?.defaults) ? agents.defaults : undefined;
             const cwd = opts.projectCheckoutCwd?.(agent, current) ?? (defaults?.cwd && typeof agent.workspace === "string" ? agent.workspace : undefined);
             agent = privateProjectAgentForImport(agent, targetUsesKeyedEntries, cwd);
           }
-          return { ...entry, agent: reconcileAgent(entry.agentId, activationAgentForTarget(agent, existing, targetUsesKeyedEntries)) };
+          const targetAgent = activationAgentForTarget(agent, existing, targetUsesKeyedEntries);
+          return { ...entry, agent: sharedTarget ? targetAgent : reconcileIsolatedGatewayAgentEntry(entry.agentId, targetAgent) };
         });
         const currentAccounts = (current as {
           channels?: { mattermost?: { accounts?: Record<string, unknown> } };
@@ -874,9 +900,10 @@ export async function applyOpenClawActivationManifest(
           manifest.slug,
           activationAgents.map((entry) => entry.accountId),
         );
-        const nextAccounts = mattermostAccountEndpointsForTarget(current, Object.fromEntries(
+        const targetAccounts = mattermostAccountEndpointsForTarget(current, Object.fromEntries(
           activationAgents.map((entry) => [entry.accountId, entry.mattermostAccount]),
-        ), opts.gatewayClass !== "isolated");
+        ), sharedTarget);
+        const nextAccounts = activationAccountsForTarget(manifest.slug, targetAccounts, sharedTarget);
         secretContractChanged = accountsSecretContractChanged(currentAccounts, staleAccounts, nextAccounts);
         return {
           ...ownerCommandsSection(opts.ownerCommandsPatch, current),

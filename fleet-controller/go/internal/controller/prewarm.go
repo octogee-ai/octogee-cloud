@@ -35,7 +35,7 @@ type parkedGuest struct {
 
 var guestID = regexp.MustCompile("^[1-9][0-9]{0,19}$")
 
-func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord) (parkedGuest, error) {
+func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord, now int64) (parkedGuest, error) {
 	var s parkedGuest
 	id, uid := textField(op.Input, "gatewayId"), textField(op.Input, "uid")
 	invalid := errors.New("retained guest or operation authority changed")
@@ -143,8 +143,20 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 	if err != nil {
 		return s, err
 	}
-	if rt == nil || operator != "" && rt.VM["instanceId"] != op.Input["instanceId"] || value(rt.Runtime) != "gce-vm" || vmhealth.BootRecoveryBlocked(rt) || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != uid || rt.VMInstance["builderSlug"] != *root.BuilderSlug || !guestID.MatchString(textField(rt.VM, "instanceId")) || rt.Release != *root.LiveRelease {
+	if rt == nil || operator != "" && rt.VM["instanceId"] != op.Input["instanceId"] || value(rt.Runtime) != "gce-vm" || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != uid || rt.VMInstance["builderSlug"] != *root.BuilderSlug || !guestID.MatchString(textField(rt.VM, "instanceId")) || rt.Release != *root.LiveRelease {
 		return s, invalid
+	}
+	if vmhealth.BootRecoveryBlocked(rt) {
+		if op.Status != "pending" && op.Output["prewarmState"] != "booting" {
+			return s, invalid
+		}
+		valid, e := adminapi.FrozenReturn(ctx, tx, root, rt, owner, now)
+		if e != nil {
+			return s, e
+		}
+		if !valid {
+			return s, invalid
+		}
 	}
 	s.bundle, s.revision, err = tx.Gateways.GetVMRuntime(ctx, id)
 	if err != nil {
@@ -187,7 +199,7 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 }
 func (d *deploymentReconciler) guestAuthority(ctx context.Context, op platformstate.OperationRecord, expect *parkedGuest, apply func(*platformstate.Store, parkedGuest) error) error {
 	return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "isolated-gateway.prewarm", ReadOnly: apply == nil}, func(tx *platformstate.Store) error {
-		s, err := readParkedGuest(ctx, tx, op)
+		s, err := readParkedGuest(ctx, tx, op, d.now().UnixMilli())
 		if err != nil {
 			return err
 		}
@@ -259,6 +271,10 @@ func (d *deploymentReconciler) startGuest(ctx context.Context, s parkedGuest, op
 		}
 		instance := maps.Clone(live.runtime.VMInstance)
 		maps.Copy(instance, deploymentInstance(opts, root))
+		// A frozen return remains suspended until recordVM confirms resume.
+		if vmhealth.BootRecoveryBlocked(&live.runtime) {
+			instance["replicas"] = 0
+		}
 		if err := tx.FleetRegistry.Patch(ctx, id, map[string]any{"vmInstance": instance}, &platformstate.FleetRegistryFence{Revision: live.runtime.Revision}); err != nil {
 			return err
 		}

@@ -8,6 +8,7 @@ import (
 )
 
 type CutoverState struct {
+	retirement       *retirementPlan
 	Source, Target   platformstate.GatewayRoot
 	User             platformstate.PlatformUserRecord
 	Op               platformstate.OperationRecord
@@ -35,7 +36,7 @@ func PlanSharedCutover(in HandoffRequest, s CutoverState, now int64) (platformst
 	if a.State != "quiescing" || a.UID != in.UID || a.Slug != in.Slug || a.Epoch != in.Epoch || a.GatewayID != in.From || a.UpdatedByOperationID == nil || *a.UpdatedByOperationID != in.OperationID || s.TargetAssignment != nil {
 		return empty, nil, errors.New("assignment custody changed")
 	}
-	if u.UID != in.UID || u.Slug == nil || *u.Slug != in.Slug || u.Gateway == nil || u.Gateway.GatewayID != in.From || u.OpenClaw.Status != "complete" || u.Fences.SourceTransferFence != nil || u.Fences.RestoreFence != nil || u.Fences.Migration["operationId"] != op.ID || u.Fences.Migration["state"] != "moving" || !validMoveOwner(in, s.Source, s.Target, u, op) {
+	if u.UID != in.UID || u.Slug == nil || *u.Slug != in.Slug || u.Gateway == nil || u.Gateway.GatewayID != in.From || u.OpenClaw.Status != "complete" || u.Fences.SourceTransferFence != nil || u.Fences.RestoreFence != nil || u.Fences.Migration["operationId"] != op.ID || u.Fences.Migration["state"] != "moving" || !validMoveOwner(in, s.Source, s.Target, u, op, s.retirement) {
 		return empty, nil, errors.New("user migration ownership changed")
 	}
 	tr := s.Transfer
@@ -126,7 +127,11 @@ func ReadSharedCutover(ctx context.Context, tx *platformstate.Store, in HandoffR
 			return CutoverState{}, err
 		}
 	}
-	return CutoverState{Source: *source, Target: *target, User: *user, Op: *op, SourceAssignment: *prior, TargetAssignment: dst, Stores: stores, Projects: projects, Transfer: *transfer}, nil
+	proof, err := checkedRetirement(ctx, tx, *user, *op, in)
+	if err != nil {
+		return CutoverState{}, err
+	}
+	return CutoverState{retirement: proof, Source: *source, Target: *target, User: *user, Op: *op, SourceAssignment: *prior, TargetAssignment: dst, Stores: stores, Projects: projects, Transfer: *transfer}, nil
 }
 
 func completedTask(task *platformstate.MigrationTransferTask, in HandoffRequest, mode string) bool {

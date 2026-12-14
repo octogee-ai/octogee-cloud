@@ -56,7 +56,7 @@ type ServerDeps struct {
 
 	Auditor       *MutationAuditor
 	AccountMeta   *ResolvedUserAccountStore
-	VerifyHome    func(context.Context, platformstate.PlatformUserRecord, int64) error
+	VerifyHome    func(context.Context, platformstate.PlatformUserRecord, map[string]any) error
 	ReadSizingKey func(context.Context, string) (string, error)
 	StateFeed     *StateChangeFeed
 	FleetEvents   *FleetEventHub

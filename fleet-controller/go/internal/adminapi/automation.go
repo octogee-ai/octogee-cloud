@@ -208,7 +208,7 @@ func (deps *ServerDeps) reconcileReturn(ctx context.Context, u *platformstate.Pl
 	if err != nil {
 		return err
 	}
-	if rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || rt.VMInstance["ownerUid"] != u.UID || rt.VMInstance["builderSlug"] != *u.Slug || rt.VMStopOnPark != nil || vmhealth.BootRecoveryBlocked(rt) {
+	if rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || rt.VMInstance["ownerUid"] != u.UID || rt.VMInstance["builderSlug"] != *u.Slug || rt.VMStopOnPark != nil || cmd.from == "active" && vmhealth.BootRecoveryBlocked(rt) {
 		return leaseConflict("native return requires a verified VM")
 	}
 	cmd.operation = cmd.canonical("return")
@@ -226,6 +226,9 @@ func (deps *ServerDeps) reconcileReturn(ctx context.Context, u *platformstate.Pl
 	op, err := db.Journal.GetOperation(ctx, cmd.operation)
 	if err != nil {
 		return err
+	}
+	if vmhealth.ReturnCheckpointBlocked(rt, op) {
+		return leaseConflict("native return requires a verified VM")
 	}
 	if op != nil {
 		if op.Kind != "migrate-user" || op.Input["uid"] != u.UID || op.Input["source"] != leaseSource || op.Input["fromGatewayId"] != cmd.target {

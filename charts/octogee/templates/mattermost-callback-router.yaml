@@ -51,7 +51,9 @@ spec:
           ports:
             - name: http
               containerPort: 3001
+          {{- $resources := dict "requests" (dict "cpu" "50m" "memory" "192Mi") "limits" (dict "cpu" "250m" "memory" "256Mi") }}
           env:
+            {{- include "octogee.goMemoryLimitEnv" $resources | nindent 12 }}
             - name: LOG_LEVEL
               value: {{ (.Values.global).logLevel | default "info" | quote }}
             - name: PORT
@@ -100,12 +102,7 @@ spec:
               drop:
                 - ALL
           resources:
-            requests:
-              cpu: 50m
-              memory: 192Mi
-            limits:
-              cpu: 250m
-              memory: 256Mi
+            {{- toYaml $resources | nindent 12 }}
       {{- if $computer.enabled }}
       volumes:
         - name: vm-routes

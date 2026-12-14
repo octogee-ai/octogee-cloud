@@ -1,7 +1,6 @@
 package kube
 
 import (
-	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -12,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -28,11 +26,12 @@ const (
 	DefaultServiceAccountDir = "/var/run/secrets/kubernetes.io/serviceaccount"
 	HelmReleaseSecretType    = "helm.sh/release.v1"
 	DefaultHelmFieldManager  = "octogee-fleet-controller"
+	GatewayReleasePrefix     = "octogee-gw-"
+	helmReleaseListPageSize  = 100
 )
 
 type HTTPTransport interface {
 	Request(ctx context.Context, req HTTPRequest) (*HTTPResponse, error)
-	OpenStream(ctx context.Context, req HTTPRequest) (io.ReadCloser, error)
 }
 
 type InClusterConfig struct {
@@ -175,28 +174,6 @@ func (t *RoundTripperTransport) Request(ctx context.Context, req HTTPRequest) (*
 		Headers: resp.Header.Clone(),
 		Body:    body,
 	}, nil
-}
-
-func (t *RoundTripperTransport) OpenStream(ctx context.Context, req HTTPRequest) (io.ReadCloser, error) {
-	httpReq, err := t.buildHTTPRequest(ctx, req)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := t.Client.Do(httpReq)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-		return nil, &APIError{
-			StatusCode: resp.StatusCode,
-			Path:       req.Path,
-			Body:       string(body),
-			Reason:     parseAPIErrorReason(body),
-		}
-	}
-	return resp.Body, nil
 }
 
 type Client struct {
@@ -515,47 +492,6 @@ func (c *Client) Delete(ctx context.Context, path string, query map[string]strin
 	return true, nil
 }
 
-func (c *Client) Watch(ctx context.Context, path string, query map[string]string, onEvent func(WatchEvent[K8sObject]) error) error {
-	if c == nil || c.Transport == nil {
-		return errors.New("Kubernetes client transport is not configured")
-	}
-	q := maps.Clone(query)
-	if q == nil {
-		q = map[string]string{}
-	}
-	q["watch"] = "true"
-	q["allowWatchBookmarks"] = "true"
-	stream, err := c.Transport.OpenStream(ctx, HTTPRequest{
-		Method:  http.MethodGet,
-		Path:    path,
-		Query:   q,
-		Headers: map[string]string{"Accept": "application/json"},
-	})
-	if err != nil {
-		return err
-	}
-	defer stream.Close()
-
-	scanner := bufio.NewScanner(stream)
-	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		var evt WatchEvent[K8sObject]
-		if err := json.Unmarshal([]byte(line), &evt); err != nil {
-			return fmt.Errorf("decode watch event on %s: %w", path, err)
-		}
-		if onEvent != nil {
-			if err := onEvent(evt); err != nil {
-				return err
-			}
-		}
-	}
-	return scanner.Err()
-}
-
 func (c *Client) ApplyManifestsServerSide(ctx context.Context, renderedYAML string, fieldManager string) (int, error) {
 	manifests := ParseRenderedManifests(renderedYAML)
 	if len(manifests) == 0 {
@@ -636,7 +572,21 @@ func DecodeHelmReleaseSecret(encodedRelease string) (*DecodedHelmRelease, error)
 
 type helmReleaseEntry struct {
 	version int
+	encoded string
+}
+
+type UnreadableHelmReleaseError struct {
+	Release  string
+	Revision string
+}
+
+func (e *UnreadableHelmReleaseError) Error() string {
+	return fmt.Sprintf("helm release %s revision %s cannot be decoded", e.Release, e.Revision)
+}
+
+type helmReleaseState struct {
 	release *DecodedHelmRelease
+	err     error
 }
 
 type FleetInformerCache struct {
@@ -645,7 +595,7 @@ type FleetInformerCache struct {
 	now       func() time.Time
 
 	mu          sync.RWMutex
-	helmSecrets map[string]helmReleaseEntry
+	helmSecrets map[string]helmReleaseState
 	deployments map[string]K8sObject
 	replicaSets map[string]K8sObject
 	pods        map[string]K8sObject
@@ -665,7 +615,7 @@ func NewFleetInformerCache(client *Client, now func() time.Time) *FleetInformerC
 		client:      client,
 		namespace:   ns,
 		now:         now,
-		helmSecrets: map[string]helmReleaseEntry{},
+		helmSecrets: map[string]helmReleaseState{},
 		deployments: map[string]K8sObject{},
 		replicaSets: map[string]K8sObject{},
 		pods:        map[string]K8sObject{},
@@ -677,7 +627,7 @@ func (f *FleetInformerCache) SyncOnce(ctx context.Context) error {
 	if f == nil || f.client == nil {
 		return errors.New("informer cache requires a Kubernetes client")
 	}
-	secrets, err := f.client.ListResources(ctx, "v1", "Secret", f.namespace, "owner=helm")
+	nextHelm, err := f.listGatewayReleases(ctx)
 	if err != nil {
 		return err
 	}
@@ -698,10 +648,6 @@ func (f *FleetInformerCache) SyncOnce(ctx context.Context) error {
 		return err
 	}
 
-	nextHelm := map[string]helmReleaseEntry{}
-	for _, s := range secrets.Items {
-		f.applySecretObjectToMap(nextHelm, s)
-	}
 	nextDeps := map[string]K8sObject{}
 	for _, d := range deps.Items {
 		nextDeps[d.Metadata.Name] = d
@@ -730,28 +676,51 @@ func (f *FleetInformerCache) SyncOnce(ctx context.Context) error {
 	return nil
 }
 
-func (f *FleetInformerCache) applySecretObjectToMap(target map[string]helmReleaseEntry, obj K8sObject) {
-	if obj.Metadata.Labels["owner"] != "helm" {
-		return
-	}
-	releaseName := obj.Metadata.Labels["name"]
-	if releaseName == "" {
-		return
-	}
-	versionStr := obj.Metadata.Labels["version"]
-	version, _ := strconv.Atoi(versionStr)
-	rawRelease, _ := obj.Data["release"].(string)
-	decoded, err := DecodeHelmReleaseSecret(rawRelease)
+func (f *FleetInformerCache) listGatewayReleases(ctx context.Context) (map[string]helmReleaseState, error) {
+	path, err := ResourcePath("v1", "Secret", f.namespace, "")
 	if err != nil {
-		return
+		return nil, err
 	}
-	if decoded.Version > version {
-		version = decoded.Version
+	newest := map[string]helmReleaseEntry{}
+	unordered := map[string]string{}
+	query := map[string]string{"labelSelector": "owner=helm,status!=superseded", "limit": strconv.Itoa(helmReleaseListPageSize)}
+	for {
+		var page K8sList[K8sObject]
+		if err := f.client.List(ctx, path, query, &page); err != nil {
+			return nil, err
+		}
+		for _, obj := range page.Items {
+			name := obj.Metadata.Labels["name"]
+			if !strings.HasPrefix(name, GatewayReleasePrefix) {
+				continue
+			}
+			version, err := strconv.Atoi(obj.Metadata.Labels["version"])
+			if err != nil {
+				unordered[name] = obj.Metadata.Labels["version"]
+				continue
+			}
+			if prev, ok := newest[name]; !ok || version > prev.version {
+				raw, _ := obj.Data["release"].(string)
+				newest[name] = helmReleaseEntry{version: version, encoded: raw}
+			}
+		}
+		if page.Metadata.Continue == "" {
+			break
+		}
+		query["continue"] = page.Metadata.Continue
 	}
-	prev, exists := target[releaseName]
-	if !exists || version >= prev.version {
-		target[releaseName] = helmReleaseEntry{version: version, release: decoded}
+	out := make(map[string]helmReleaseState, len(newest)+len(unordered))
+	for name, entry := range newest {
+		if decoded, err := DecodeHelmReleaseSecret(entry.encoded); err != nil {
+			out[name] = helmReleaseState{err: &UnreadableHelmReleaseError{Release: name, Revision: strconv.Itoa(entry.version)}}
+		} else {
+			out[name] = helmReleaseState{release: decoded}
+		}
 	}
+	for name, revision := range unordered {
+		out[name] = helmReleaseState{err: &UnreadableHelmReleaseError{Release: name, Revision: strconv.Quote(revision)}}
+	}
+	return out, nil
 }
 
 func (f *FleetInformerCache) ApplyWatchEvent(kind string, evt WatchEvent[K8sObject]) {
@@ -760,15 +729,6 @@ func (f *FleetInformerCache) ApplyWatchEvent(kind string, evt WatchEvent[K8sObje
 	f.synced = true
 	obj := evt.Object
 	switch kind {
-	case "Secret":
-		if evt.Type == "DELETED" {
-			releaseName := obj.Metadata.Labels["name"]
-			if releaseName != "" {
-				delete(f.helmSecrets, releaseName)
-			}
-		} else {
-			f.applySecretObjectToMap(f.helmSecrets, obj)
-		}
 	case "Deployment":
 		if evt.Type == "DELETED" {
 			delete(f.deployments, obj.Metadata.Name)
@@ -796,17 +756,14 @@ func (f *FleetInformerCache) ApplyWatchEvent(kind string, evt WatchEvent[K8sObje
 	}
 }
 
-func (f *FleetInformerCache) ReadHelmRelease(releaseName string) (*DecodedHelmRelease, bool) {
+func (f *FleetInformerCache) ReadHelmRelease(releaseName string) (*DecodedHelmRelease, bool, error) {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 	if !f.synced {
-		return nil, false
+		return nil, false, nil
 	}
-	entry, ok := f.helmSecrets[releaseName]
-	if !ok {
-		return nil, false
-	}
-	return entry.release, true
+	state, ok := f.helmSecrets[releaseName]
+	return state.release, ok, state.err
 }
 
 func (f *FleetInformerCache) HasSynced() bool {
@@ -825,19 +782,16 @@ func (f *FleetInformerCache) NamespaceName() string {
 	return f.namespace
 }
 
-func (f *FleetInformerCache) ListHelmReleases(prefix string) []DecodedHelmRelease {
+func (f *FleetInformerCache) ListHelmReleases() []DecodedHelmRelease {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 	if !f.synced {
 		return nil
 	}
 	out := make([]DecodedHelmRelease, 0, len(f.helmSecrets))
-	for name, entry := range f.helmSecrets {
-		if prefix != "" && !strings.HasPrefix(name, prefix) {
-			continue
-		}
-		if entry.release != nil {
-			out = append(out, *entry.release)
+	for _, state := range f.helmSecrets {
+		if state.err == nil {
+			out = append(out, *state.release)
 		}
 	}
 	slices.SortFunc(out, func(a, b DecodedHelmRelease) int {
