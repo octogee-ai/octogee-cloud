@@ -15,6 +15,8 @@ import (
 	"testing"
 	"testing/iotest"
 	"time"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/metrics"
 )
 
 const (
@@ -217,12 +219,16 @@ func TestAssetProxyAllowsABodyThatTricklesPastTheIdleTimeout(t *testing.T) {
 
 func TestAssetProxyCutsABodyThatStalls(t *testing.T) {
 	first := bytes.Repeat([]byte("x"), 4096)
+	edgeMetrics := metrics.NewEdgeMetrics()
 	h := startAssetProxy(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "video/mp4")
 		_, _ = w.Write(first)
 		_ = http.NewResponseController(w).Flush()
 		<-r.Context().Done()
-	}, func(opts *SurfaceOptions) { opts.HTTPTimeout = 300 * time.Millisecond })
+	}, func(opts *SurfaceOptions) {
+		opts.HTTPTimeout = 300 * time.Millisecond
+		opts.Metrics = edgeMetrics
+	})
 
 	started := time.Now()
 	resp := h.get()
@@ -238,6 +244,10 @@ func TestAssetProxyCutsABodyThatStalls(t *testing.T) {
 	}
 	if elapsed := time.Since(started); elapsed > 10*time.Second {
 		t.Fatalf("stalled body was cut after %s", elapsed)
+	}
+	rendered := edgeMetrics.Registry.Render()
+	if !strings.Contains(rendered, `kind="asset",outcome="upstream_timeout"} 1`) || strings.Contains(rendered, `kind="asset",outcome="ok"`) {
+		t.Fatalf("asset outcome not recorded as upstream_timeout:\n%s", rendered)
 	}
 }
 
