@@ -1513,6 +1513,13 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 			}
 		}
 	}
+	// An isolated retained config can still reference an archived coach's
+	// secret. Unroute and stop it before removing its credential.
+	var retiredSecrets []string
+	reconcileArchives := heldCurrent == nil && l.IsConfiguredUser(snap.Slug) && len(snap.ArchivedProjectIDs) != 0
+	if reconcileArchives {
+		retiredSecrets, removeSecrets = removeSecrets, nil
+	}
 	secretsChanged, err := mmsecrets.UpdateMattermostAccountSecrets(ctx, l.OpenClawDir, mmsecrets.SecretChange{
 		Set:    setSecrets,
 		Remove: removeSecrets,
@@ -1660,7 +1667,19 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 	if err != nil {
 		return err
 	}
+	if reconcileArchives {
+		if err := l.detachArchivedProjects(ctx, snap); err != nil {
+			return err
+		}
+	}
 	stage = "secrets"
+	if len(retiredSecrets) > 0 {
+		removed, err := mmsecrets.UpdateMattermostAccountSecrets(ctx, l.OpenClawDir, mmsecrets.SecretChange{Remove: retiredSecrets})
+		if err != nil {
+			return err
+		}
+		secretsChanged = secretsChanged || removed
+	}
 	if selection.SubscriptionProvider() != "" && l.SyncProfiles != nil {
 		// A disconnected or expired subscription must not prevent the owner from
 		// mounting the workspace and signing in again. Pushes require a match.

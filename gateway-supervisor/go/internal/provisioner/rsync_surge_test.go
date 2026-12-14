@@ -42,6 +42,46 @@ func TestSourcelessResume(t *testing.T) {
 	runConfiguredSurge(t, false, true)
 }
 
+// OpenClaw merges keyed entries. Only agents.detach can remove a coach
+// while preserving its store for the subsequent transfer back to Shared.
+type retainedArchiveRPC struct {
+	*deliveryRPC
+	stopped, detached []string
+	onStop            func()
+}
+
+func (r *retainedArchiveRPC) ConfigPatch(_ context.Context, patch any, _ string, _ []string) (ConfigPatchResult, error) {
+	entries := asMap(asMap(asMap(r.cfg)["agents"])["entries"])
+	for key, value := range asMap(asMap(asMap(patch)["agents"])["entries"]) {
+		if value == nil {
+			return ConfigPatchResult{}, errRefuseStage
+		}
+		entries[key] = value
+	}
+	r.patches++
+	return ConfigPatchResult{OK: true, Config: r.cfg, Hash: "new"}, nil
+}
+
+func (r *retainedArchiveRPC) ChannelsStop(_ context.Context, channel, account string) error {
+	if channel != "mattermost" || r.patches == 0 {
+		return errRefuseStage
+	}
+	r.stopped = append(r.stopped, account)
+	if r.onStop != nil {
+		r.onStop()
+	}
+	return nil
+}
+
+func (r *retainedArchiveRPC) AgentsDetach(_ context.Context, id string) error {
+	if len(r.stopped) == 0 {
+		return errRefuseStage
+	}
+	r.detached = append(r.detached, id)
+	delete(asMap(asMap(asMap(r.cfg)["agents"])["entries"]), id)
+	return nil
+}
+
 func runConfiguredSurge(t *testing.T, mismatch, sourceless bool) {
 	ctx := t.Context()
 	check := func(err error) {
@@ -282,6 +322,41 @@ func runConfiguredSurge(t *testing.T, mismatch, sourceless bool) {
 		if string(body) != "retained" || to.Lifecycle.appliedFP["alice"] != "" {
 			t.Fatal("retained workspace changed or runtime reconciliation not scheduled")
 		}
+		rpc := &retainedArchiveRPC{deliveryRPC: to.RPC.(*deliveryRPC)}
+		l := to.Lifecycle
+		l.RPC = rpc
+		snap, err := l.Broker.UserSnapshot(ctx, "u1")
+		check(err)
+		customer := "aaaaaaaaaaaaaaaaaaaaaaaaaa"
+		snap.CustomerMMUserID, snap.CoachToken = &customer, "fixture"
+		snap.ProjectAgents = []BrokerProjectAgent{{ProjectID: "harbor", Enabled: false}}
+		for _, block := range []*atomic.Bool{&extraOwner, &fenced, &noLease, &staleGeneration, &paused, &unarchived} {
+			block.Store(true)
+			if err := l.applyUserMountConfigPatch(ctx, snap); err != staleSource {
+				t.Fatalf("accepted stale archive authority: %v", err)
+			}
+			block.Store(false)
+		}
+		if len(rpc.stopped) != 0 || len(rpc.detached) != 0 {
+			t.Fatal("changed roster under stale authority")
+		}
+		rpc.onStop = func() { changed.Store(true) }
+		if err := l.applyUserMountConfigPatch(ctx, snap); err != staleSource || len(rpc.detached) != 0 {
+			t.Fatal("detached under a different assignment epoch", err)
+		}
+		changed.Store(false)
+		rpc.stopped, rpc.onStop = nil, nil
+		entries["octogee-alice-proj-tide-coach"] = map[string]any{}
+		entries["octogee-bob-proj-harbor-coach"] = map[string]any{}
+		for range 2 {
+			check(l.applyUserMountConfigPatch(ctx, snap))
+		}
+		if !slices.Equal(rpc.detached, []string{archive.AgentID}) || !slices.Equal(rpc.stopped, []string{"alice-proj-harbor"}) ||
+			entries[archive.AgentID] != nil || entries[SafeDefaultAgentID] == nil || entries["octogee-alice-coach"] == nil {
+			t.Fatalf("wrong retained roster after reconcile: detached %v stopped %v", rpc.detached, rpc.stopped)
+		}
+		_, err = os.Stat(archivePath)
+		check(err)
 		return
 	}
 	from, source := gateway(t, src, "src")
