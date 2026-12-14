@@ -281,6 +281,8 @@ func runVoiceConnection(
 	var session VoiceClientSession
 	var bindingStarted bool
 	var startupRaw string
+	var pendingSettings string
+	var platformFallback bool
 	var admitted bool
 	var closed bool
 
@@ -460,19 +462,36 @@ func runVoiceConnection(
 			return nil
 		}
 		session = legacy
-		admitted = true
 		mu.Unlock()
 		msg, ok := ParseTalkClientMessage(start)
 		if !ok || msg.Type != "session.start" {
 			return errors.New("Voice fallback startup is unavailable")
 		}
-		return legacy.HandleText(platformVoiceFrame(start, msg, true))
+		if err := legacy.HandleText(platformVoiceFrame(start, msg, true)); err != nil {
+			return err
+		}
+		for {
+			mu.Lock()
+			pending := pendingSettings
+			pendingSettings = ""
+			if pending == "" {
+				admitted = true
+				mu.Unlock()
+				return nil
+			}
+			mu.Unlock()
+			update, _ := ParseTalkClientMessage(pending)
+			if err := legacy.HandleText(platformVoiceFrame(pending, update, true)); err != nil {
+				return err
+			}
+		}
 	}
 
 	fallbackToPlatformVoice := func(sessionID, reason string) {
 		mu.Lock()
 		session = nil
 		admitted = false
+		platformFallback = true
 		start := startupRaw
 		mu.Unlock()
 		cfg.Log("OpenAI voice startup failed; using original voice", map[string]any{"uid": redeemed.UID, "gatewayId": redeemed.GatewayID, "reason": reason})
@@ -595,6 +614,7 @@ func runVoiceConnection(
 		mu.Lock()
 		started := bindingStarted
 		isAdmitted := admitted
+		fallingBack := platformFallback
 		mu.Unlock()
 		if ok && msg.Type == "session.start" && !started {
 			mu.Lock()
@@ -604,6 +624,12 @@ func runVoiceConnection(
 				return
 			}
 		} else if !isAdmitted {
+			if fallingBack && ok && msg.Type == "settings.update" {
+				mu.Lock()
+				pendingSettings = raw
+				mu.Unlock()
+				continue
+			}
 			if ok && msg.Type == "session.end" {
 				teardown("session-ended")
 				return
@@ -614,10 +640,11 @@ func runVoiceConnection(
 
 		mu.Lock()
 		sess := session
+		fellBack := platformFallback
 		mu.Unlock()
 		if sess != nil {
 			if _, legacy := sess.(*TalkSession); legacy {
-				raw = platformVoiceFrame(raw, msg, status.NativeOpenAI)
+				raw = platformVoiceFrame(raw, msg, fellBack)
 			}
 			if err := sess.HandleText(raw); err != nil {
 				send(map[string]any{"type": "error", "code": "internal", "message": "the voice engine hit an error; please reconnect", "recoverable": false})
