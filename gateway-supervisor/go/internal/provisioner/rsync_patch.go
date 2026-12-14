@@ -91,8 +91,8 @@ func rebindEmbedding(agent map[string]any) {
 
 // Recompute on every hash retry so a concurrent model selection, unrelated
 // account, or non-Mattermost binding cannot be reverted by a stale patch.
-func sharedPatchForTarget(current any, p *sourcetransferstage.SharedProjection, mmURL string) (*sharedConfigChange, error) {
-	return activationPatch(current, p, mmURL, nil, nil)
+func sharedPatchForTarget(current any, p *sourcetransferstage.SharedProjection, mmURL string, lookup func(string) string) (*sharedConfigChange, error) {
+	return activationPatch(current, p, mmURL, nil, lookup)
 }
 
 func activationPatch(current any, p *sourcetransferstage.SharedProjection, mmURL string, b *builderAdmission, lookup func(string) string) (*sharedConfigChange, error) {
@@ -109,6 +109,12 @@ func activationPatch(current any, p *sourcetransferstage.SharedProjection, mmURL
 		id, _ := agent["id"].(string)
 		if !sysconfig.AgentIDBelongsToConfigOwner(id, p.Slug) {
 			return nil, errRefuseStage
+		}
+		if b == nil {
+			agent = sysconfig.ReconcileSharedGatewayAgentEntry(id, agent)
+			if prebootconfig.PlatformOpenAIEmbeddingsEnabled(lookup) {
+				agent["memory"] = map[string]any{"search": prebootconfig.PlatformOpenAIEmbeddingMemorySearch(id, lookup)}
+			}
 		}
 		delete(agent, "default")
 		if old[id]["default"] == true {
@@ -142,10 +148,9 @@ func activationPatch(current any, p *sourcetransferstage.SharedProjection, mmURL
 			delete(agent, "memory")
 		}
 		if b != nil {
-			entries[i] = sysconfig.ReconcileIsolatedGatewayAgentEntry(id, agent)
-		} else {
-			entries[i] = sysconfig.ReconcileSharedGatewayAgentEntry(id, agent)
+			agent = sysconfig.ReconcileIsolatedGatewayAgentEntry(id, agent)
 		}
+		entries[i] = agent
 	}
 	if b != nil {
 		if !mattermostIDRe.MatchString(b.owner) {
@@ -197,8 +202,11 @@ func activationPatch(current any, p *sourcetransferstage.SharedProjection, mmURL
 			if !b.resumeSource {
 				account["enabled"] = false
 			}
-		} else if mmURL != "" && prior["baseUrl"] == mmURL {
-			account["baseUrl"] = mmURL
+		} else {
+			if mmURL != "" && prior["baseUrl"] == mmURL {
+				account["baseUrl"] = mmURL
+			}
+			account = sysconfig.ReconcileSharedGatewayMattermostAccount(account)
 		}
 		accounts[id] = account
 		if !reflect.DeepEqual(prior["botToken"], account["botToken"]) {
@@ -241,7 +249,7 @@ func (m *MigrationHTTPState) prepareSharedPatch(ctx context.Context, a *sourcetr
 	if err != nil {
 		return nil, err
 	}
-	change, err := sharedPatchForTarget(current, p, m.LookupEnv("MM_URL"))
+	change, err := sharedPatchForTarget(current, p, m.LookupEnv("MM_URL"), m.LookupEnv)
 	if err != nil {
 		return nil, err
 	}

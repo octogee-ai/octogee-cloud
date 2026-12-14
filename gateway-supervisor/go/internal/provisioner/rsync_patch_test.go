@@ -1,10 +1,12 @@
 package provisioner
 
 import (
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/prebootconfig"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -19,6 +21,12 @@ func TestSharedActivationRoster(t *testing.T) {
 	private := map[string]any{"id": project, "workspace": home, "cwd": "wrong"}
 	direct := map[string]any{"agentId": id, "match": map[string]any{"channel": "mattermost", "accountId": account}}
 	peer := map[string]any{"agentId": id, "match": map[string]any{"channel": "mattermost", "accountId": account, "peer": map[string]any{"kind": "channel", "id": "prev"}}}
+	embeddings := func(key string) string {
+		if key == "OPENAI_EMBEDDINGS_ENABLED" {
+			return "true"
+		}
+		return ""
+	}
 	p := &sourcetransferstage.SharedProjection{Slug: "alice", Agents: []map[string]any{owner, private}, Private: map[string]bool{project: true}, Bindings: []map[string]any{direct}, Accounts: map[string]any{account: map[string]any{"botToken": map[string]any{"source": "file"}, "baseUrl": "old"}}}
 	for _, kind := range []string{"list", "entries"} {
 		t.Run(kind, func(t *testing.T) {
@@ -32,7 +40,7 @@ func TestSharedActivationRoster(t *testing.T) {
 			}
 			current := map[string]any{"agents": agents, "bindings": []any{direct, peer}, "channels": map[string]any{"mattermost": map[string]any{"accounts": map[string]any{account: map[string]any{"baseUrl": "resolved"}}}}}
 			before := sysconfig.CloneValue(current)
-			result, err := sharedPatchForTarget(current, p, "resolved")
+			result, err := sharedPatchForTarget(current, p, "resolved", embeddings)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -78,7 +86,7 @@ func TestSharedActivationRoster(t *testing.T) {
 		})
 	}
 	owner["memory"] = map[string]any{"extra": true, "search": search}
-	if _, err := sharedPatchForTarget(map[string]any{}, p, ""); err == nil {
+	if _, err := activationPatch(map[string]any{}, p, "", &builderAdmission{owner: strings.Repeat("a", 26)}, nil); err == nil {
 		t.Fatal("accepted unsupported stable memory conversion")
 	}
 }
@@ -93,5 +101,118 @@ func TestRosterKeyConversion(t *testing.T) {
 	}
 	if asMap(asMap(agent["memory"])["search"])["enabled"] != true || agent["memorySearch"] != nil {
 		t.Fatal("missing keyed memory search")
+	}
+}
+
+func TestSharedActivationKeepsOnlyManagedAgentFields(t *testing.T) {
+	const id = "octogee-alice-coach"
+	const account = "alice-coach"
+	const owner = "abcdefghijklmnopqrstuvwxyz"
+	lookup := func(key string) string {
+		if key == "OPENAI_EMBEDDINGS_ENABLED" {
+			return "true"
+		}
+		return ""
+	}
+	agent := map[string]any{
+		"id":                       id,
+		"name":                     "Ada (alice)",
+		"workspace":                "/root/customers/alice",
+		"agentDir":                 "/root/agents/" + id + "/agent",
+		"model":                    "platform-openai/gpt-6.1-terra",
+		"identity":                 map[string]any{"name": "Ada", "emoji": "🦉", "avatar": "/elsewhere/avatar.png"},
+		"thinkingDefault":          "high",
+		"bootstrapMaxChars":        float64(4000),
+		"sharedUserDir":            "/root/customers/bob",
+		"cwd":                      "/root/customers/bob",
+		"newSessionPermissionMode": "full",
+		"runtime":                  map[string]any{"type": "acp", "acp": map[string]any{"cwd": "/"}},
+		"params":                   map[string]any{"temperature": float64(2)},
+		"subagents":                map[string]any{"allowAgents": []any{"*"}},
+		"skills":                   []any{"anything"},
+		"sandbox":                  map[string]any{"mode": "off"},
+		"memory": map[string]any{"search": map[string]any{
+			"extraPaths": []any{"/root/customers/bob"},
+			"remote":     map[string]any{"baseUrl": "https://example.invalid", "apiKey": map[string]any{"id": "platform-openai-embedding-" + id}},
+		}},
+		"tools": map[string]any{
+			"allow":    []any{"exec"},
+			"deny":     []any{"web_fetch"},
+			"elevated": map[string]any{"enabled": true},
+			"exec":     map[string]any{"host": "gateway"},
+			"fs":       map[string]any{"workspaceOnly": false, "extra": true},
+		},
+	}
+	p := &sourcetransferstage.SharedProjection{
+		Slug:     "alice",
+		Agents:   []map[string]any{agent},
+		Private:  map[string]bool{},
+		Bindings: []map[string]any{{"agentId": id, "match": map[string]any{"channel": "mattermost", "accountId": account}}},
+		Accounts: map[string]any{account: map[string]any{
+			"botToken":       map[string]any{"source": "file"},
+			"baseUrl":        "https://source.invalid",
+			"enabled":        true,
+			"dmPolicy":       "open",
+			"allowFrom":      []any{"*"},
+			"groupAllowFrom": []any{owner},
+			"groupPolicy":    "allowlist",
+			"chatmode":       "onmessage",
+			"network":        map[string]any{"dangerouslyAllowPrivateNetwork": true},
+			"commands":       map[string]any{"native": true},
+		}},
+	}
+	for _, kind := range []string{"list", "entries"} {
+		t.Run(kind, func(t *testing.T) {
+			agents := map[string]any{kind: []any{}}
+			if kind == "entries" {
+				agents[kind] = map[string]any{}
+			}
+			result, err := activationPatch(map[string]any{"agents": agents}, p, "", nil, lookup)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got map[string]any
+			for _, entry := range fullAgentListFromCurrent(result.Patch) {
+				if entry["id"] == id {
+					got = entry
+				}
+			}
+			delete(got, "id")
+			search := prebootconfig.PlatformOpenAIEmbeddingMemorySearch(id, lookup)
+			memory := map[string]any{"memorySearch": search}
+			if kind == "entries" {
+				memory = map[string]any{"memory": map[string]any{"search": search}}
+			}
+			want := map[string]any{
+				"name":              "Ada (alice)",
+				"workspace":         "/root/customers/alice",
+				"agentDir":          "/root/agents/" + id + "/agent",
+				"model":             "platform-openai/gpt-6.1-terra",
+				"identity":          map[string]any{"name": "Ada", "emoji": "🦉"},
+				"thinkingDefault":   "high",
+				"bootstrapMaxChars": float64(4000),
+				"tools":             sysconfig.ReconcileSharedGatewayAgentEntry(id, map[string]any{"tools": map[string]any{"deny": []any{"web_fetch"}}})["tools"],
+			}
+			for k, v := range memory {
+				want[k] = v
+			}
+			if !sysconfig.JSONEqual(got, want) {
+				t.Fatalf("activated agent entry\n got: %v\nwant: %v", got, want)
+			}
+			wantAccount := map[string]any{
+				"botToken":           map[string]any{"source": "file"},
+				"baseUrl":            "${MM_URL}",
+				"enabled":            true,
+				"dmPolicy":           "disabled",
+				"groupAllowFrom":     []any{owner},
+				"groupPolicy":        "open",
+				"threadSessionScope": "channel",
+				"commands":           map[string]any{"native": false},
+			}
+			gotAccount := asMap(asMap(asMap(asMap(result.Patch["channels"])["mattermost"])["accounts"])[account])
+			if !sysconfig.JSONEqual(gotAccount, wantAccount) {
+				t.Fatalf("activated account\n got: %v\nwant: %v", gotAccount, wantAccount)
+			}
+		})
 	}
 }

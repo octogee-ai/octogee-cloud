@@ -7,6 +7,7 @@ import (
 	"os"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -134,7 +135,8 @@ var (
 		{"platform-vertex", "PLATFORM_VERTEX_BASE_URL"},
 		{"platform-meta", "PLATFORM_META_BASE_URL"},
 	}
-	platformOwnedConnectionKeys = []string{"network", "interactions", "callbackBaseUrl"}
+	platformOwnedConnectionKeys   = []string{"network", "interactions", "callbackBaseUrl"}
+	sharedGatewayAgentEntryFields = [][]string{{"id"}, {"workspace"}, {"agentDir"}, {"model"}}
 )
 
 type PlatformInvariantPolicyError struct {
@@ -948,6 +950,42 @@ func enforcePlatformAgentAccountPolicy(account map[string]any, platformOwned boo
 	}
 }
 
+func ReconcileSharedGatewayMattermostAccount(account map[string]any) map[string]any {
+	out := map[string]any{
+		"dmPolicy":           "disabled",
+		"groupPolicy":        "open",
+		"threadSessionScope": "channel",
+		"commands":           map[string]any{"native": false},
+	}
+	for _, key := range []string{"botToken", "baseUrl"} {
+		if val, ok := account[key]; ok {
+			out[key] = cloneValue(val)
+		}
+	}
+	if enabled, ok := account["enabled"].(bool); ok {
+		out["enabled"] = enabled
+	}
+	for _, key := range []string{"allowFrom", "groupAllowFrom"} {
+		if ids, ok := mattermostUserIDList(account[key]); ok {
+			out[key] = ids
+		}
+	}
+	return out
+}
+
+func mattermostUserIDList(val any) ([]any, bool) {
+	list, ok := val.([]any)
+	if !ok || len(list) == 0 {
+		return nil, false
+	}
+	for _, item := range list {
+		if s, ok := item.(string); !ok || !mattermostIDRe.MatchString(s) {
+			return nil, false
+		}
+	}
+	return cloneSlice(list), true
+}
+
 func secretRefMatches(value any, accountID string) bool {
 	ref, ok := value.(map[string]any)
 	if !ok || ref == nil {
@@ -1102,7 +1140,17 @@ func forceAgentWorkspaceOnly(rec map[string]any) {
 }
 
 func ReconcileSharedGatewayAgentEntry(id string, entry map[string]any) map[string]any {
-	agent := cloneValue(entry).(map[string]any)
+	agent := map[string]any{}
+	for _, field := range append(slices.Clone(sharedGatewayAgentEntryFields), agentProjectionFields...) {
+		if val, ok := readField(entry, field); ok {
+			writeField(agent, field, val, true)
+		}
+	}
+	tools := map[string]any{}
+	if deny, ok := readField(entry, []string{"tools", "deny"}); ok {
+		tools["deny"] = cloneValue(deny)
+	}
+	agent["tools"] = tools
 	forceAgentWorkspaceOnly(agent)
 	forceAgentToolPolicy(agent, id)
 	return agent
