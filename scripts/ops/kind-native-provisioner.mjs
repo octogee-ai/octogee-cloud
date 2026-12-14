@@ -61,15 +61,16 @@ export function proveNativeMount(state, gatewayId, sharedId, kubectl) {
   const { items } = JSON.parse(kubectl(["get", "pods", "-l", `gateway-instance=${gatewayId}`, "-o", "json"]));
   const pods = items.filter(p => !p.metadata.deletionTimestamp &&
     p.spec.containers.some(c => c.name === "gateway" && c.image.startsWith(`localhost:5001/octogee/${image}:`)
-      && c.image.endsWith(`@${digest}`)) &&
-    p.status.containerStatuses?.some(c => c.name === "gateway" && c.ready));
+      && c.image.endsWith(`@${digest}`)));
   if (pods.length !== 1 || !pods[0].metadata.uid) throw new Error(`Expected one ready native ${kind} gateway on ${gatewayId}`);
+  if (!pods[0].status?.containerStatuses?.some(c => c.name === "gateway" && c.ready)) return false;
   const { name, uid } = pods[0].metadata;
   const actual = kubectl(["exec", name, "-c", "gateway", "--", "/bin/sh", "-ec", PROBE]).trim();
   if (actual !== supervisor) throw new Error(`Missing or mismatched native provisioner on ${name}`);
   const receipt = { kind, gatewayId, uid, digest, supervisor };
   appendFileSync(join(state, RECEIPTS), JSON.stringify(receipt) + "\n");
   console.log(`Verified native ${kind} provisioner on ${name} (${uid}), image ${digest}, binary ${supervisor}`);
+  return true;
 }
 
 export function requireNativeMounts(state) {
