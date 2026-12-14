@@ -35,7 +35,7 @@ func (r *retiringGateway) RemoveInstance(_ context.Context, ns, id string) error
 }
 func (r *retiringGateway) Request(_ context.Context, req kube.HTTPRequest) (*kube.HTTPResponse, error) {
 	if strings.Contains(req.Path, "/pods") {
-		return &kube.HTTPResponse{Status: 200, Body: []byte(`{"items":[]}`)}, nil
+		return &kube.HTTPResponse{Status: 200, Body: []byte(`{"metadata":{"resourceVersion":"11"},"items":[]}`)}, nil
 	}
 	if !strings.Contains(req.Path, "shared-retire") {
 		return nil, errors.New("resource scope changed")
@@ -67,7 +67,7 @@ func testRetirement(t *testing.T, db *platformstate.Store) {
 	check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: id, Release: 1, CreatedAt: 100, CreatedBy: "fixture", Payload: map[string]any{"imageTag": "test"}, PayloadHash: helm.CanonicalFingerprint(map[string]any{"imageTag": "test"})}))
 	transport := &retiringGateway{}
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
-	d := deploymentReconciler{store: db, now: time.Now, namespace: "fixture", runner: transport, k8s: &kube.Client{Transport: transport}, env: map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": dsn, "OPENCLAW_AGENT_STORE_DSN": dsn, "GKE_WORKLOAD_IDENTITY_PROJECT": "none"}}
+	d := deploymentReconciler{store: db, now: time.Now, namespace: "fixture", runner: transport, k8s: kube.NewClient("fixture", transport), env: map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": dsn, "OPENCLAW_AGENT_STORE_DSN": dsn, "GKE_WORKLOAD_IDENTITY_PROJECT": "none"}}
 	root, err := db.Gateways.GetRoot(ctx, id)
 	check(err)
 	replicas := 1

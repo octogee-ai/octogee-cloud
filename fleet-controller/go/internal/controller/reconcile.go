@@ -107,6 +107,9 @@ func (d *deploymentReconciler) releaseOptions(root platformstate.GatewayRoot, re
 	replicas := convergence.DesiredReplicas(root)
 	wait := false
 	opts := helm.UpsertInstanceOpts{Namespace: d.namespace, GatewayID: root.GatewayID, ImageRepository: img.ImageRepository, ImageTag: img.ImageTag, GatewayEdgeImageRepository: edgeRepo, GatewayEdgeImageTag: edgeTag, ServiceAccountName: helm.EffectiveGatewayServiceAccountName(root.GatewayID, value(root.ServiceAccountName)), GatewayContainerSecurityContext: root.GatewayContainerSecurityContext, UserAccess: root.BuilderAccess, ChartPath: d.chart, ValuesFile: d.env["GATEWAY_VALUES_FILE"], ChartFingerprint: d.chartFP, Profile: value(root.Profile), GatewayClass: root.GatewayClass, ImageProfile: convergence.ResolveGatewayImageProfile(root), SizingTier: value(root.SizingTier), Replicas: &replicas, GCPProject: value(root.GCPProject), KMSKeyName: d.env["OCTOGEE_KMS_KEY_NAME"], DeploymentTargetID: d.env["DEPLOYMENT_TARGET_ID"], DeploymentProjectID: d.env["GCP_PROJECT_ID"], GatewayServiceAccount: d.env["GATEWAY_SERVICE_ACCOUNT"], RollStrategy: "surge", WaitForReady: &wait}
+	if root.GatewayClass == "isolated" {
+		opts.RollStrategy = "recreate"
+	}
 	if root.ServiceAccount != nil {
 		var spec kube.GatewayServiceAccountSpec
 		raw, err := json.Marshal(root.ServiceAccount)
@@ -163,6 +166,11 @@ func (d *deploymentReconciler) reconcilePod(ctx context.Context, root platformst
 	case convergence.ActionHoldMissingRelease, convergence.ActionHoldUnreleasedChart:
 		return errors.New(action.Error)
 	case convergence.ActionUpsert:
+		if root.GatewayClass == "isolated" && replicas > 0 && opts.EphemeralHomeGiB == nil && opts.HobbyCheckpoint == nil {
+			if err := d.ensurePodHome(ctx, root); err != nil {
+				return err
+			}
+		}
 		if err := d.beforeWrite(ctx, root); err != nil {
 			return err
 		}

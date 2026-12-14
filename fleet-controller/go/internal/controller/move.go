@@ -119,7 +119,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 	returning := initial.Request.ReturnLease != ""
 	var src surge.SurgePod
 	if returning {
-		if op.CutoverCommittedAt != nil {
+		if initial.Request.ReturnInstance != "" && op.CutoverCommittedAt != nil {
 			raw, _ := json.Marshal(op.Output["sourceEndpoint"])
 			if json.Unmarshal(raw, &src) != nil || src.UID != "octogee-gateway-"+from+"-vm-"+initial.Request.ReturnInstance {
 				return errors.New("committed guest identity unavailable")
@@ -156,7 +156,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 			root platformstate.GatewayRoot
 			pod  surge.SurgePod
 		}{{s.Source, src}, {s.Target, dst}} {
-			if returning && pair.root.GatewayID == from && s.Operation.CutoverCommittedAt != nil {
+			if s.Request.ReturnInstance != "" && pair.root.GatewayID == from && s.Operation.CutoverCommittedAt != nil {
 				rt, err := d.store.FleetRegistry.Get(ctx, from)
 				if err != nil {
 					return err

@@ -42,9 +42,14 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 		from, to := "shared-a", "shared-b"
 		epoch := i
 		builder := strings.HasSuffix(which, "builder")
+		operator := which == "flush-builder"
+		lease := "lease"
+		if operator {
+			lease = "operator-pod"
+		}
 		if builder {
 			to = "gw-" + slug
-			check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": to, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "isolated", "imageProfile": "isolated", "ownerUid": uid, "builderSlug": slug, "sizingTier": "s", "sizingProfile": "small", "builderAccess": map[string]any{"controlUiEnabled": true}, "allocation": map[string]any{"leaseId": "lease", "generation": 1, "claimedByUid": uid}}))
+			check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": to, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "isolated", "imageProfile": "isolated", "ownerUid": uid, "builderSlug": slug, "sizingTier": "s", "sizingProfile": "small", "builderAccess": map[string]any{"controlUiEnabled": true}, "allocation": map[string]any{"leaseId": lease, "generation": 1, "claimedByUid": uid}}))
 		}
 		agent := "octogee-" + slug + "-coach"
 		check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: 1}))
@@ -65,7 +70,11 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			}
 			t.Fatal("missing pending placement")
 		}
-		if builder {
+		if operator {
+			check(db.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"managedBy": "operator"}}, nil))
+			id, err = db.Journal.EnqueueOperation(ctx, map[string]any{"kind": "migrate-user", "status": "pending", "createdAt": 100, "createdBy": "fixture", "inputUid": uid, "gatewayId": to, "input": map[string]any{"source": "operator-isolated-gateway", "uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": to}, "steps": []any{}})
+			check(err)
+		} else if builder {
 			id = "builder-activate-" + to + "-g1"
 			check(db.Users.SetActivationLease(ctx, uid, map[string]any{"leaseId": "lease", "generation": 1, "sourceGatewayId": from, "sourceAssignmentEpoch": epoch, "targetGatewayId": to, "status": "provisioning"}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
 			check(db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "fleet-controller", "placementAutomationYieldedAt": nil}, ""))
@@ -161,7 +170,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 				}
 				rsp["resumed"] = true
 			case "flush":
-				rsp["ok"] = which != "failed-flush" && (which != "flush-builder" || sends[action] >= 2)
+				rsp["ok"] = which != "failed-flush" && (!operator || !builder || sends[action] >= 2)
 			case "quiesce":
 				rsp["drained"] = true
 			case "schedules":
@@ -330,12 +339,12 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 		} else if op.Status != "succeeded" || op.CutoverCommittedAt == nil || sends["verify"] != 1 || sends["unmount-"+from] != 1 || sends["resume"] != 0 || sends["prepare-rsync-import-final"] != attempts {
 			t.Fatalf("%s cutover failed: %v %+v", which, sends, op)
 		}
-		if builder {
+		if builder && !operator {
 			reconcile()
 		}
 		u, err := db.Users.Get(ctx, uid)
 		check(err)
-		if builder && u.ActivationLease["status"] != "active" {
+		if builder && !operator && u.ActivationLease["status"] != "active" {
 			t.Fatal("activation not complete", u.ActivationLease)
 		}
 		owner := to
@@ -352,6 +361,26 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 		check(err)
 		if which != "wrong-job" && (tr == nil || tr.RestoredTo != owner) {
 			t.Fatal("missing recovery receipt")
+		}
+		if operator {
+			builder = false
+			from, to = to, "shared-pod"
+			check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": to, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
+			for _, g := range []string{from, to} {
+				check(db.FleetRegistry.Create(ctx, map[string]any{"gatewayId": g, "release": 1, "lastError": map[string]any{}, "runtime": "cluster", "createdAt": 1, "lifecycle": "serving", "helm": map[string]any{}, "heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": time.Now().UnixMilli()}}))
+			}
+			id, err = db.Journal.EnqueueOperation(ctx, map[string]any{"kind": "migrate-user", "status": "pending", "origin": "operator", "createdAt": 101, "createdBy": "fixture", "inputUid": uid, "gatewayId": to, "input": map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": to}, "steps": []any{}})
+			check(err)
+			sm.Source, sm.Target = sm.Target, sm.Source
+			sends = map[string]int{}
+			check(sm.Run(ctx, load()))
+			tr, err := db.ScheduleTransfers.Get(ctx, uid, "mig-"+id)
+			check(err)
+			a, err := db.Gateways.GetAssignment(ctx, to, uid)
+			check(err)
+			if load().Status != "succeeded" || a == nil || a.Epoch != epoch+2 || tr == nil || tr.NativeExport != nil || tr.RestoredTo != to || sends["verify"] != 1 || sends["prepare-rsync-import-pre"] != 1 || sends["unmount-"+from] != 1 || sends["retire"] != 0 {
+				t.Fatal("cluster return incomplete", sends, tr, a)
+			}
 		}
 		if which == "builder" {
 			builder = false

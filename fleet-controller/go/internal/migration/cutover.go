@@ -39,7 +39,7 @@ func PlanSharedCutover(in HandoffRequest, s CutoverState, now int64) (platformst
 		return empty, nil, errors.New("user migration ownership changed")
 	}
 	tr := s.Transfer
-	if tr.UID != in.UID || tr.MigrationID != in.MigrationID || tr.SourceGatewayID != in.From || tr.TargetGatewayID != in.To || tr.Slug != in.Slug || tr.RestoredTo != "" || tr.SnapshotAt < 1 || tr.Records == nil || tr.Skipped == nil || len(tr.Skipped) != 0 || (tr.NativeExport != nil) != (in.ReturnLease != "") || in.ReturnLease != "" && tr.NativeExport["operationId"] != op.SchedulerHandoff["migrationId"] {
+	if tr.UID != in.UID || tr.MigrationID != in.MigrationID || tr.SourceGatewayID != in.From || tr.TargetGatewayID != in.To || tr.Slug != in.Slug || tr.RestoredTo != "" || tr.SnapshotAt < 1 || tr.Records == nil || tr.Skipped == nil || len(tr.Skipped) != 0 || (tr.NativeExport != nil) != (in.ReturnInstance != "") || in.ReturnInstance != "" && tr.NativeExport["operationId"] != op.SchedulerHandoff["migrationId"] {
 		return empty, nil, errors.New("durable scheduler snapshot required")
 	}
 	anchors := map[string]SourceAnchor{}
@@ -128,7 +128,7 @@ func commitSharedCutover(ctx context.Context, db *platformstate.Store, in Handof
 			return errors.New("migration checkpoint changed")
 		}
 		for _, mode := range []string{"keys", "pre", "final"} {
-			if in.ReturnLease != "" && mode == "pre" {
+			if in.ReturnInstance != "" && mode == "pre" {
 				continue
 			}
 			task, err := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, mode))
@@ -154,7 +154,15 @@ func commitSharedCutover(ctx context.Context, db *platformstate.Store, in Handof
 			if err := checkTargetCapacity(ctx, tx, in); err != nil {
 				return err
 			}
-			if err := requestCheckpoint(ctx, tx, in, now); err != nil {
+			if in.ReturnInstance == "" {
+				rt, err := tx.FleetRegistry.Get(ctx, in.From)
+				if err != nil {
+					return err
+				}
+				if !currentPodSource(rt, in, op) {
+					return errors.New("isolated pod return identity changed")
+				}
+			} else if err := requestCheckpoint(ctx, tx, in, now); err != nil {
 				return err
 			}
 		}

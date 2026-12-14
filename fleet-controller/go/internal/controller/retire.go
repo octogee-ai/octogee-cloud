@@ -248,11 +248,11 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 		return finish(err)
 	}
 	noPods := func() error {
-		list, err := d.k8s.ListResources(ctx, "v1", "Pod", d.namespace, "app=octogee-gateway,gateway-id="+id)
+		obs, err := d.k8s.ObserveGatewayPods(ctx, id)
 		if err != nil {
 			return err
 		}
-		if len(list.Items) > 0 {
+		if obs.TotalPods != 0 || obs.Status != kube.PodStatusMissing {
 			return errors.New("gateway pods remain during retirement")
 		}
 		return nil
@@ -282,6 +282,15 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 	for _, resource := range resources {
 		if err := check(); err != nil {
 			return finish(err)
+		}
+		if resource[0] == "PersistentVolumeClaim" && source.GatewayClass == "isolated" {
+			if err := noPods(); err != nil {
+				return finish(err)
+			}
+			if err := d.k8s.DeleteOwnedPodHome(ctx, d.namespace, id); err != nil {
+				errs = append(errs, err)
+			}
+			continue
 		}
 		if err := d.k8s.DeleteObservedResource(ctx, resource[0], d.namespace, resource[1]); err != nil {
 			errs = append(errs, err)

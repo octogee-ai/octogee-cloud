@@ -48,7 +48,7 @@ func (m *moveSession) identity() string {
 func (m *moveSession) handoff() map[string]any {
 	in := m.Request
 	h := map[string]any{"migrationId": fmt.Sprintf("%s:scheduler:1:claim:%d", in.MigrationID, in.ClaimStartedAt), "uid": in.UID, "slug": in.Slug, "fromGatewayId": in.From, "toGatewayId": in.To, "scheduleTransfer": true}
-	if in.ReturnLease != "" {
+	if in.ReturnInstance != "" {
 		delete(h, "scheduleTransfer")
 	}
 	if in.BuilderLease != "" {
@@ -98,7 +98,7 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 			fields["firstStartedAt"] = now
 			fields["status"] = "running"
 			fields["output"] = map[string]any{"sharedMoveVersion": "1", "identity": m.identity(), "targetEndpoint": m.SharedMove.Target}
-			if in.ReturnLease != "" {
+			if in.ReturnInstance != "" {
 				fields["output"].(map[string]any)["returnInstance"] = in.ReturnInstance
 				fields["output"].(map[string]any)["sourceEndpoint"] = m.SharedMove.Source
 			}
@@ -119,7 +119,7 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 		}
 		if snapshot != nil {
 			expected := removeStep
-			if in.ReturnLease != "" {
+			if in.ReturnInstance != "" {
 				expected = flushStep
 			}
 			if m.phase != stopStep || next != expected || m.Transfer != nil {
@@ -149,7 +149,7 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 			m.phase = next
 			fields["schedulerHandoff"] = m.handoff()
 		}
-		if in.ReturnLease != "" {
+		if in.ReturnInstance != "" {
 			if err := m.nativeTransition(ctx, tx, next, fields, now); err != nil {
 				return err
 			}
@@ -201,7 +201,7 @@ func (m *moveSession) do(ctx context.Context) error {
 	if err := m.check(ctx); err != nil {
 		return err
 	}
-	if in.ReturnLease != "" {
+	if in.ReturnInstance != "" {
 		return m.native(ctx, src, dst)
 	}
 	var err error
@@ -403,7 +403,7 @@ func (m *moveSession) failedTransfer(ctx context.Context, mode string, cause err
 func (m *moveSession) rebindDestination(ctx context.Context) error {
 	op, in := m.Operation, m.Request
 	blocked := errors.New("migration checkpoint mismatch")
-	if m.ProveReplacement == nil || m.phase != finalStep || in.BuilderLease != "" || in.ReturnLease != "" || op.CutoverCommittedAt != nil || m.Assignment.State != "quiescing" || m.Transfer == nil || m.Transfer.RestoredTo != "" || op.SchedulerHandoff["forwardRecovery"] == nil {
+	if m.ProveReplacement == nil || m.phase != finalStep || in.BuilderLease != "" || in.ReturnInstance != "" || op.CutoverCommittedAt != nil || m.Assignment.State != "quiescing" || m.Transfer == nil || m.Transfer.RestoredTo != "" || op.SchedulerHandoff["forwardRecovery"] == nil {
 		return blocked
 	}
 	var old surge.SurgePod

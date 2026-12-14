@@ -966,6 +966,17 @@ func readIntField(m map[string]any, key string, fallback int) int {
 }
 
 func (c *Client) DeleteObservedResource(ctx context.Context, kind, ns, name string) error {
+	return c.deleteObserved(ctx, kind, ns, name, "")
+}
+
+func (c *Client) DeleteOwnedPodHome(ctx context.Context, ns, id string) error {
+	if id == "" {
+		return errors.New("gateway identity missing")
+	}
+	return c.deleteObserved(ctx, "PersistentVolumeClaim", ns, "octogee-gateway-"+id+"-data", id)
+}
+
+func (c *Client) deleteObserved(ctx context.Context, kind, ns, name, owner string) error {
 	if ns == "" || name == "" {
 		return errors.New("resource namespace and name required")
 	}
@@ -974,6 +985,12 @@ func (c *Client) DeleteObservedResource(ctx context.Context, kind, ns, name stri
 		return err
 	}
 	meta, _ := obj["metadata"].(map[string]any)
+	if owner != "" {
+		labels, _ := meta["labels"].(map[string]any)
+		if labels["octogee.ai/gateway-id"] != owner || meta["name"] != name || meta["namespace"] != ns {
+			return errors.New("isolated gateway home ownership changed")
+		}
+	}
 	uid, _ := meta["uid"].(string)
 	rev, _ := meta["resourceVersion"].(string)
 	if uid == "" || rev == "" {

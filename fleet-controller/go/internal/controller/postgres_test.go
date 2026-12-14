@@ -80,7 +80,8 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	if op.Status != "succeeded" || op.CompletedAt == nil || len(op.Steps) != 1 {
 		t.Fatalf("missing terminal result: %+v", op)
 	}
-	check(db.Config.PatchOrchestrator(ctx, map[string]any{"sharedGatewayAutoscaling": map[string]any{"enabled": true, "buildersPerGateway": 8}, "sizingProfiles": map[string]any{"small": map[string]any{"isolation": "isolated", "sizingTier": "s", "computer": map[string]any{"runtime": "cluster"}}}}, ""))
+	check(db.Config.PatchOrchestrator(ctx, map[string]any{"sharedGatewayAutoscaling": map[string]any{"enabled": true, "buildersPerGateway": 8}, "sizingProfiles": map[string]any{"small": map[string]any{"isolation": "isolated", "sizingTier": "s", "computer": map[string]any{"runtime": "cluster", "homeSizeGiB": 2}}}}, ""))
+	t.Run("pod-home", func(t *testing.T) { testPodHome(t, db) })
 	t.Run("assignment", func(t *testing.T) {
 		user := "new-user"
 		check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: user, CreatedAt: int64(1)}))

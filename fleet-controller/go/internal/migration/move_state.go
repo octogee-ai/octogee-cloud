@@ -89,15 +89,27 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 		if e != nil {
 			return state, e
 		}
-		if rt == nil || rt.Runtime == nil || *rt.Runtime != "gce-vm" || rt.VMInstance["ownerUid"] != req.UID || rt.VMInstance["builderSlug"] != req.Slug || rt.VMBootRecovery != nil || rt.VMStopOnPark != nil {
+		if rt == nil || rt.Runtime == nil || rt.VMBootRecovery != nil || rt.VMStopOnPark != nil {
 			return state, errScope
 		}
-		req.ReturnInstance, _ = rt.VM["instanceId"].(string)
-		if req.ReturnInstance == "" || op.Status == "running" && op.Output["returnInstance"] != req.ReturnInstance {
+		switch *rt.Runtime {
+		case "cluster":
+			if !currentPodSource(rt, req, *op) {
+				return state, errScope
+			}
+		case "gce-vm":
+			if rt.VMInstance["ownerUid"] != req.UID || rt.VMInstance["builderSlug"] != req.Slug {
+				return state, errScope
+			}
+			req.ReturnInstance, _ = rt.VM["instanceId"].(string)
+			if req.ReturnInstance == "" || op.Status == "running" && op.Output["returnInstance"] != req.ReturnInstance {
+				return state, errScope
+			}
+		default:
 			return state, errScope
 		}
 	}
-	parked := req.ReturnLease != "" && op.CutoverCommittedAt != nil && state.Source.DesiredStatus == "paused" && state.Source.UpdatedBy == op.ID
+	parked := req.ReturnInstance != "" && op.CutoverCommittedAt != nil && state.Source.DesiredStatus == "paused" && state.Source.UpdatedBy == op.ID
 	if !parked && state.Source.DesiredStatus != "draining" && state.Source.DesiredStatus != "running" || state.Target.DesiredStatus != "running" {
 		return state, errScope
 	}
@@ -160,7 +172,7 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 		return state, err
 	}
 	if tr != nil {
-		if op.Status == "pending" || tr.UID != req.UID || tr.SourceGatewayID != req.From || tr.TargetGatewayID != req.To || tr.Slug != req.Slug || tr.MigrationID != req.MigrationID || tr.SnapshotAt < req.ClaimStartedAt || tr.Skipped == nil || len(tr.Skipped) != 0 || (tr.NativeExport != nil) != (req.ReturnLease != "") || req.ReturnLease != "" && tr.NativeExport["operationId"] != op.SchedulerHandoff["migrationId"] || tr.RestoredTo != "" && tr.RestoredTo != owner.GatewayID {
+		if op.Status == "pending" || tr.UID != req.UID || tr.SourceGatewayID != req.From || tr.TargetGatewayID != req.To || tr.Slug != req.Slug || tr.MigrationID != req.MigrationID || tr.SnapshotAt < req.ClaimStartedAt || tr.Skipped == nil || len(tr.Skipped) != 0 || (tr.NativeExport != nil) != (req.ReturnInstance != "") || req.ReturnInstance != "" && tr.NativeExport["operationId"] != op.SchedulerHandoff["migrationId"] || tr.RestoredTo != "" && tr.RestoredTo != owner.GatewayID {
 			return state, errScope
 		}
 		if _, err := JobIDs(req, tr.Records); err != nil {
@@ -171,6 +183,9 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 	}
 	state.Transfer = tr
 	return state, nil
+}
+func currentPodSource(rt *platformstate.FleetRegistryRecord, in HandoffRequest, op platformstate.OperationRecord) bool {
+	return rt != nil && rt.Runtime != nil && *rt.Runtime == "cluster" && rt.Release == in.FromRelease && rt.VM == nil && rt.VMInstance == nil && rt.VMHome == nil && rt.VMBootRecovery == nil && rt.VMStopOnPark == nil && op.Output["returnInstance"] == nil
 }
 func sharedLeaseAvailable(l platformstate.UserActivationLease) bool {
 	return len(l) == 0 || l["status"] == "parked" && l["pendingDemand"] == nil
@@ -236,6 +251,9 @@ func moveGateway(r platformstate.GatewayRoot, in HandoffRequest) bool {
 func validMoveOwner(in HandoffRequest, source, target platformstate.GatewayRoot, u platformstate.PlatformUserRecord, op platformstate.OperationRecord) bool {
 	l := u.ActivationLease
 	manual := op.Origin != nil && *op.Origin == "operator" && op.Input["source"] == nil && u.OpenClaw.ManagedBy == "operator" && sharedLeaseAvailable(l) && u.Admitted && u.Fences.PendingNativeSchedulerRetirement == nil
+	if in.ReturnInstance != "" && in.ReturnLease == "" {
+		return false
+	}
 	if in.ReturnLease != "" {
 		a := source.Allocation
 		if manual {

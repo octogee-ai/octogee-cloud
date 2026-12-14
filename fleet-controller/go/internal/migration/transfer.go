@@ -91,7 +91,7 @@ func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, targ
 		}
 		if mode != "keys" {
 			previous := "keys"
-			if mode == "final" && in.ReturnLease == "" {
+			if mode == "final" && in.ReturnInstance == "" {
 				previous = "pre"
 			}
 			keys, err := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, previous))
@@ -152,13 +152,13 @@ func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, targ
 		}
 	}
 	err = w.Client.TransferAcross(ctx, request, mode, attempt, check)
-	if err == nil && mode == "final" && in.BuilderLease == "" && in.ReturnLease == "" {
+	if err == nil && mode == "final" && in.BuilderLease == "" && in.ReturnInstance == "" {
 		if err = check(ctx); err == nil {
 			err = w.Client.VerifyTarget(ctx, request)
 		}
 	}
 	if lost := check(ctx); lost != nil {
-		if mode == "final" && in.BuilderLease == "" && in.ReturnLease == "" && ctx.Err() == nil {
+		if mode == "final" && in.BuilderLease == "" && in.ReturnInstance == "" && ctx.Err() == nil {
 			reason := "final transfer lost runtime proof"
 			return errors.Join(err, lost, w.DB.MigrationTasks.Finish(ctx, task.ID, claim, w.Now().UnixMilli(), &reason))
 		}
