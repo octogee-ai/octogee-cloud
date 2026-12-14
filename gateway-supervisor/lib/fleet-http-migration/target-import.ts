@@ -237,7 +237,7 @@ export function createPrepareRsyncImportHandler(deps: MigrationHandlerDeps): Req
         transferUser,
         transferKey,
       });
-      const { child, transport } = await startRsyncTransport({
+      const { child, transport, publicPort } = await startRsyncTransport({
         deps,
         tmpDir,
         configPath,
@@ -266,12 +266,12 @@ export function createPrepareRsyncImportHandler(deps: MigrationHandlerDeps): Req
         if (session.transportClosing) return;
         session.transportClosing = true;
         log(
-          `[migration-rsync] 🔴 rsync daemon exited before its import finished code=${code} signal=${signal} migrationId=${body.migrationId} slug=${body.slug}; closing import port ${port}`,
+          `[migration-rsync] 🔴 rsync daemon exited before its import finished code=${code} signal=${signal} migrationId=${body.migrationId} slug=${body.slug}; closing import port ${publicPort}`,
           { status: "failed" },
         );
         session.transport.close().catch((error: unknown) => {
           log(
-            `[migration-rsync] 🔴 import port ${port} did not close migrationId=${body.migrationId} slug=${body.slug}: ${error instanceof Error ? error.message : String(error)}`,
+            `[migration-rsync] 🔴 import port ${publicPort} did not close migrationId=${body.migrationId} slug=${body.slug}: ${error instanceof Error ? error.message : String(error)}`,
             { status: "failed" },
           );
         });
@@ -286,12 +286,12 @@ export function createPrepareRsyncImportHandler(deps: MigrationHandlerDeps): Req
         slug: body.slug,
         imported: true,
         host: requestLocalAddress(req),
-        port,
+        port: publicPort,
         module: RSYNC_IMPORT_MODULE,
         certificatePem: transport.certificatePem,
       };
       log(
-        `🟡 [migration-rsync] prepare-import mode=${mode} migrationId=${body.migrationId} slug=${body.slug} port=${port}`,
+        `🟡 [migration-rsync] prepare-import mode=${mode} migrationId=${body.migrationId} slug=${body.slug} port=${publicPort}`,
       );
       res.status(200).json(response);
     } catch (err) {
