@@ -1,0 +1,55 @@
+package publicroutes
+
+import (
+	"encoding/json"
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
+	"net/http/httptest"
+	"testing"
+	"time"
+)
+
+func TestWorkspaceGatewayStatusWire(t *testing.T) {
+	s := newFakePublicStore()
+	slug, id := "alice", "shared-test"
+	u := &platformstate.PlatformUserRecord{UID: "owner", Slug: &slug, Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: id}}
+	s.users["owner"] = u
+	s.workspaces[slug] = &platformstate.WorkspaceRecord{Slug: slug, OwnerUID: u.UID}
+	s.workspaces["other"] = &platformstate.WorkspaceRecord{Slug: "other", OwnerUID: "another"}
+	s.gateways[id] = &platformstate.GatewayRoot{GatewayID: id, GatewayClass: "shared"}
+	const now int64 = 1000000
+	h := NewUserGatewaysHandler(UserGatewaysDeps{Store: s, VerifyToken: testVerifier(map[string]middleware.AuthUser{"fixture": {UID: u.UID}}), Now: func() time.Time { return time.UnixMilli(now) }})
+	for _, c := range []struct {
+		phase, heartbeat, lifecycle string
+		delta                       int64
+		target                      any
+		expected, activation        string
+	}{
+		{"requested", "ready", "serving", 0, nil, "ready", `{"status":"requested","targetGatewayId":null}`},
+		{"active", "ready", "serving", -180001, "gw-a", "unreachable", `{"status":"active","targetGatewayId":"gw-a"}`},
+		{"parked", "nonsense", "serving", 0, nil, "unknown", "null"},
+		{"failed", "booting", "serving", 5001, nil, "unreachable", "null"},
+		{"", "ready", "failed", 0, nil, "error", "null"},
+		{"", "ready", "provisioning", 0, nil, "booting", "null"},
+	} {
+		u.ActivationLease = map[string]any{"status": c.phase, "targetGatewayId": c.target}
+		s.registry[id] = platformstate.FleetRegistryRecord{GatewayID: id, Lifecycle: c.lifecycle, Heartbeat: map[string]any{"status": c.heartbeat, "lastHeartbeatAt": now + c.delta}}
+		req := httptest.NewRequest("GET", "/workspaces/gateway-status?slugs=alice,other,alice", nil)
+		req.Header.Set("Authorization", "Bearer fixture")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		var body struct {
+			Workspaces []struct {
+				WorkspaceSlug, GatewayID, GatewayClass, RuntimeStatus string
+				Activation                                            json.RawMessage
+			}
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &body) != nil || len(body.Workspaces) != 1 {
+			t.Fatal(w.Code, w.Body.String())
+		}
+		got := body.Workspaces[0]
+		if got.WorkspaceSlug != slug || got.GatewayID != id || got.GatewayClass != "shared" || got.RuntimeStatus != c.expected || string(got.Activation) != c.activation {
+			t.Errorf("%s: %s", c.phase, w.Body.String())
+		}
+	}
+}
