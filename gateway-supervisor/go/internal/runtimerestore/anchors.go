@@ -405,6 +405,10 @@ func InspectLocalStateStoreKind(ctx context.Context, ops AnchorOps, file string)
 	return StateStoreSQLite, nil
 }
 
+func IsPostgresAnchorValid(anchor PostgresAnchor) bool {
+	return storeIDShapeRe.MatchString(anchor.StoreID) && schemaShapeRe.MatchString(anchor.Schema)
+}
+
 func IsAgentAnchorValid(anchor fleetbroker.AgentAnchor) bool {
 	return agentIDShapeRe.MatchString(anchor.AgentID) &&
 		storeIDShapeRe.MatchString(anchor.StoreID) &&

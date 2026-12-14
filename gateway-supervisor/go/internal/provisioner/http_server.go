@@ -14,6 +14,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/prebootconfig"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 )
 
 const (
@@ -36,6 +37,7 @@ type ServerOptions struct {
 	Migration          *MigrationHTTPState
 	ProbeHealthz       func(context.Context) bool
 	BrokerSettledFn    func() bool
+	StateStore         func() *runtimerestore.PostgresAnchor
 	Log                func(string)
 }
 
@@ -121,12 +123,18 @@ func NewHTTPHandler(opts ServerOptions) http.Handler {
 		if p := lookup("POD_UID"); p != "" {
 			podUID = p
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
+		body := map[string]any{
 			"status":              status,
 			"podUid":              podUID,
 			"startedAt":           startedAt,
 			"rsyncAttemptFencing": true,
-		})
+		}
+		if opts.StateStore != nil {
+			if anchor := opts.StateStore(); anchor != nil {
+				body["stateStore"] = anchor
+			}
+		}
+		writeJSON(w, http.StatusOK, body)
 	})
 
 	mux.HandleFunc("GET /startup-ready", func(w http.ResponseWriter, r *http.Request) {
