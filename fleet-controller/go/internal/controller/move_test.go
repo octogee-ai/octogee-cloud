@@ -561,6 +561,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			}
 		}
 		if operator {
+			t.Run("resume-owned-home", func(t *testing.T) { testOwnedPodResume(t, db, to, operatorPod.pod) })
 			builder = false
 			from, to = to, "shared-pod"
 			check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": to, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))

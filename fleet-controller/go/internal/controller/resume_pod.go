@@ -1,0 +1,142 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"strings"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
+)
+
+var errResumeChanged = errors.New("isolated pod resume authority changed")
+
+// A resumed home already owns its serving assignment. Unlike first boot,
+// no inbound migration will reserve and release this pod's process gate.
+func (d *deploymentReconciler) resumeOwnedPod(ctx context.Context, root platformstate.GatewayRoot, rel *platformstate.GatewayRelease, opts helm.UpsertInstanceOpts) error {
+	id, slug := root.GatewayID, value(root.BuilderSlug)
+	if slug == "" || root.Allocation.Kind != "disposable-builder" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil || root.EphemeralWriter != nil {
+		return nil
+	}
+	pod, err := d.readMovePod(ctx, id, true)
+	if err != nil {
+		return err
+	}
+	if pod.Ready || pod.Image != opts.ImageRepository+":"+opts.ImageTag || pod.EdgeImage != opts.GatewayEdgeImageRepository+":"+opts.GatewayEdgeImageTag {
+		return errResumeChanged
+	}
+	mig := "surge-" + id + "-" + pod.UID
+	h, err := d.surge.ReadPodHealth(ctx, pod, id)
+	if err != nil {
+		return err
+	}
+	if h.Status != "booting" || (h.PrelaunchState != "held" && h.PrelaunchState != "hydrated") {
+		return nil
+	}
+	version, _, _ := strings.Cut(opts.ImageTag, "@")
+	if h.HeldMigrationID != "" && h.HeldMigrationID != mig {
+		// Inbound activation and recovery own their own process gates.
+		return nil
+	}
+	if h.HeldGeneration != root.Allocation.Generation || h.HeldGeneration < 1 || h.Version != opts.ImageTag && h.Version != version ||
+		h.PrelaunchState == "hydrated" && h.HeldMigrationID != mig ||
+		h.TerminalTarget != nil || len(h.MigratingIn) != 0 || len(h.MountedCustomers) > 1 || len(h.MountedCustomers) == 1 && h.MountedCustomers[0] != slug {
+		return errResumeChanged
+	}
+	var assignment *platformstate.GatewayAssignment
+	verify := func() error {
+		current, err := d.readMovePod(ctx, id, true)
+		if err != nil {
+			return err
+		}
+		if current != pod {
+			return errResumeChanged
+		}
+		return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "controller.confirm-owned-pod", ReadOnly: true}, func(tx *platformstate.Store) error {
+			owner, e := ownedPodAssignment(ctx, tx, root, rel)
+			if e != nil {
+				return e
+			}
+			if assignment != nil && (assignment.Revision != owner.Revision || assignment.Epoch != owner.Epoch || assignment.UID != owner.UID) {
+				return errResumeChanged
+			}
+			assignment = owner
+			return nil
+		})
+	}
+	if err := verify(); err != nil {
+		// Initial prelaunch has a live release before it has a serving
+		// assignment. Its pending migration will drive activation.
+		if errors.Is(err, errResumeChanged) {
+			return nil
+		}
+		return err
+	}
+	return d.surge.ResumeOwnedPod(ctx, surge.MoveEndpoint{Pod: pod, GatewayID: id, MigrationID: mig, Slug: slug}, verify)
+}
+
+func ownedPodAssignment(ctx context.Context, tx *platformstate.Store, observed platformstate.GatewayRoot, rel *platformstate.GatewayRelease) (*platformstate.GatewayAssignment, error) {
+	id, uid := observed.GatewayID, value(observed.OwnerUID)
+	root, err := tx.Gateways.GetRoot(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if root == nil || root.Revision != observed.Revision || root.GatewayClass != "isolated" || root.DesiredStatus != "running" || root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || root.RuntimeRestartFence != nil || root.RetirementClaim != nil {
+		return nil, errResumeChanged
+	}
+	release, err := tx.Gateways.GetRelease(ctx, id, root.DesiredRelease)
+	if err != nil {
+		return nil, err
+	}
+	if release == nil || release.PayloadHash != rel.PayloadHash {
+		return nil, errResumeChanged
+	}
+	rt, err := tx.FleetRegistry.Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if rt == nil || value(rt.Runtime) != "cluster" || rt.Release != root.DesiredRelease || rt.VM != nil || rt.VMInstance != nil || rt.VMHome != nil || rt.VMBootRecovery != nil || rt.VMStopOnPark != nil {
+		return nil, errResumeChanged
+	}
+	rows, err := tx.Gateways.ListAssignments(ctx, id, 2)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) != 1 || rows[0].UID != uid || rows[0].Slug != value(root.BuilderSlug) || rows[0].State != "serving" || rows[0].Epoch < 1 || rows[0].SharedSurgeForwardRecovery != nil {
+		return nil, errResumeChanged
+	}
+	assigned, err := tx.Gateways.ListAssignmentsForUID(ctx, uid)
+	if err != nil {
+		return nil, err
+	}
+	if len(assigned) != 1 || assigned[0].GatewayID != id || assigned[0].Revision != rows[0].Revision {
+		return nil, errResumeChanged
+	}
+	user, err := tx.Users.Get(ctx, uid)
+	if err != nil {
+		return nil, err
+	}
+	if !leaseCurrent(*root, user) || !user.Admitted || user.OpenClaw.Status != "complete" || user.Fences.PendingNativeSchedulerRetirement != nil {
+		return nil, errResumeChanged
+	}
+	ops, err := tx.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
+	if err != nil {
+		return nil, err
+	}
+	for _, op := range ops {
+		if value(op.GatewayID) == id || value(op.InputUID) == uid || op.Input["gatewayId"] == id || op.Input["fromGatewayId"] == id || op.Input["toGatewayId"] == id || op.Input["uid"] == uid {
+			return nil, errResumeChanged
+		}
+	}
+	tasks, err := tx.MigrationTasks.ListByStatus(ctx, []string{"pending", "running"})
+	if err != nil {
+		return nil, err
+	}
+	for _, task := range tasks {
+		if task.SourceGatewayID == id || task.TargetGatewayID == id {
+			return nil, errResumeChanged
+		}
+	}
+	return &rows[0], nil
+}
