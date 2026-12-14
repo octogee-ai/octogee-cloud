@@ -131,8 +131,13 @@ func copyCheckoutUntilStable(ctx context.Context, source, target string) ([]stri
 
 func copyCheckoutPass(ctx context.Context, source, target string, copied map[string]copiedEntry, skipped map[string]bool) (bool, error) {
 	changed := false
+	seen := make(map[string]bool, len(copied))
 	err := filepath.WalkDir(source, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
+			if path != source && errors.Is(err, fs.ErrNotExist) {
+				changed = true
+				return nil
+			}
 			return err
 		}
 		if err := ctx.Err(); err != nil {
@@ -142,39 +147,68 @@ func copyCheckoutPass(ctx context.Context, source, target string, copied map[str
 		if err != nil || rel == "." {
 			return err
 		}
+		vanished := func(err error) error {
+			if errors.Is(err, fs.ErrNotExist) {
+				changed = true
+				return nil
+			}
+			return err
+		}
 		info, err := entry.Info()
 		if err != nil {
-			return err
+			return vanished(err)
 		}
 		current := copiedEntry{mode: info.Mode()}
 		if info.Mode()&fs.ModeSymlink != 0 {
 			if current.link, err = os.Readlink(path); err != nil {
-				return err
+				return vanished(err)
 			}
 		} else if info.Mode().IsRegular() {
 			current.size, current.modTime = info.Size(), info.ModTime()
 		}
-		if previous, ok := copied[rel]; ok && previous.mode == current.mode && previous.size == current.size &&
+		seen[rel] = true
+		previous, ok := copied[rel]
+		if ok && previous.mode == current.mode && previous.size == current.size &&
 			previous.modTime.Equal(current.modTime) && previous.link == current.link {
 			return nil
 		}
 		dest := filepath.Join(target, rel)
-		if _, ok := copied[rel]; ok && !info.IsDir() && !skipped[rel] {
-			if err := os.Remove(dest); err != nil {
+		if ok && (!info.IsDir() || previous.mode.Type() != current.mode.Type()) {
+			if err := os.RemoveAll(dest); err != nil {
 				return err
+			}
+			for name := range copied {
+				if name == rel || strings.HasPrefix(name, rel+string(filepath.Separator)) {
+					delete(copied, name)
+					delete(skipped, name)
+				}
 			}
 		}
 		delete(skipped, rel)
 		if info.Mode()&(fs.ModeSocket|fs.ModeNamedPipe) != 0 {
 			skipped[rel] = true
 		} else if err := copyCheckoutEntry(ctx, path, dest, rel, info, current.link, copied); err != nil {
-			return err
+			return vanished(err)
 		}
 		copied[rel] = current
 		changed = true
 		return nil
 	})
-	return changed, err
+	if err != nil {
+		return changed, err
+	}
+	for rel := range copied {
+		if seen[rel] {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(target, rel)); err != nil {
+			return changed, err
+		}
+		delete(copied, rel)
+		delete(skipped, rel)
+		changed = true
+	}
+	return changed, nil
 }
 
 func copyCheckoutEntry(ctx context.Context, path, dest, rel string, info fs.FileInfo, link string, copied map[string]copiedEntry) error {

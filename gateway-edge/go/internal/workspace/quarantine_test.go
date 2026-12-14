@@ -125,6 +125,49 @@ func TestQuarantineKeepsAFileWrittenDuringTheCopy(t *testing.T) {
 	}
 }
 
+func TestQuarantineFollowsTypeChangesAndDeletionsDuringTheCopy(t *testing.T) {
+	f := newQuarantineFixture(t, map[string]string{
+		filepath.Join("site", "a", "old.txt"): "old",
+		filepath.Join("site", "b.txt"):        "file",
+		filepath.Join("site", "d.txt"):        "deleted",
+		filepath.Join("site", "z.txt"):        "last",
+	})
+	crossDeviceInto(t, f.quarantine)
+	changed := false
+	copyCheckoutFile = func(ctx context.Context, source, target string, info fs.FileInfo) error {
+		if !changed && filepath.Base(source) == "z.txt" {
+			changed = true
+			retired := filepath.Dir(source)
+			for _, step := range []error{
+				os.RemoveAll(filepath.Join(retired, "a")),
+				os.WriteFile(filepath.Join(retired, "a"), []byte("now a file"), 0o600),
+				os.Remove(filepath.Join(retired, "b.txt")),
+				os.MkdirAll(filepath.Join(retired, "b.txt"), 0o700),
+				os.WriteFile(filepath.Join(retired, "b.txt", "inner.txt"), []byte("inner"), 0o600),
+				os.Remove(filepath.Join(retired, "d.txt")),
+			} {
+				if step != nil {
+					return step
+				}
+			}
+		}
+		return copyRegularCheckoutFile(ctx, source, target, info)
+	}
+
+	if err := replaceQuarantinedCheckout(context.Background(), nil, f.dest, f.staging, f.quarantine); err != nil {
+		t.Fatalf("replace failed: %v", err)
+	}
+	assertFile(t, filepath.Join(f.quarantine, "a"), "now a file")
+	assertFile(t, filepath.Join(f.quarantine, "b.txt", "inner.txt"), "inner")
+	assertFile(t, filepath.Join(f.quarantine, "z.txt"), "last")
+	if _, err := os.Lstat(filepath.Join(f.quarantine, "d.txt")); !os.IsNotExist(err) {
+		t.Fatalf("a file deleted during the copy must not stay in quarantine: %v", err)
+	}
+	if retired := retiredSiblings(t, f.parent); len(retired) != 0 {
+		t.Fatalf("the previous checkout must be removed after the copy: %v", retired)
+	}
+}
+
 func TestACopyFailureAfterTheSwapSucceedsAndKeepsThePreviousCheckout(t *testing.T) {
 	f := newQuarantineFixture(t, map[string]string{filepath.Join("site", "keep.txt"): "work"})
 	crossDeviceInto(t, f.quarantine)
