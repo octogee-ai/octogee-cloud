@@ -104,6 +104,9 @@ func (c *SurgeRuntimeClient) readPodHealth(ctx context.Context, at MoveEndpoint,
 	}
 	result := &SurgePodHealth{AttemptFencing: health.RsyncAttemptFencing, Status: "booting", Version: state.Version, FleetSignatureCapability: "gateway-scoped", HandoffReleased: *ready.HandoffReleased, PrelaunchState: ready.PrelaunchState, MountedCustomers: state.Users, MigratingIn: state.MigratingIn}
 	result.boundToPod = raw.GatewayID == gatewayID && raw.PodUID == pod.UID && health.PodUID == pod.UID && raw.MigratingIn != nil && state.StartedAt != nil && *state.StartedAt > 0 && (state.Status == "booting" || state.Status == "ready")
+	if result.boundToPod && raw.Customers != nil && state.Status == "ready" && health.Status == "ready" {
+		result.StartedAt = *state.StartedAt
+	}
 	if ready.TerminalTarget != nil {
 		var receipt struct {
 			MigrationID, Slug, TargetPodUID string
@@ -140,7 +143,24 @@ func (c *SurgeRuntimeClient) readPodHealth(ctx context.Context, at MoveEndpoint,
 	return result, nil
 }
 
-func (c *SurgeRuntimeClient) ReleaseSharedIfSettled(ctx context.Context, id string, target SurgePod, source *SurgePod, tag string, check func(context.Context) ([]platformstate.GatewayAssignment, error)) error {
+// A replacement Shared pod has an emptyDir. Its local reconcile loop only
+// restores the assigned checkouts after handoff release. Never use this path
+// to finish a partially mounted roster or supersede an active writer.
+func canRebuildShared(h *SurgePodHealth, after int64, assignments []platformstate.GatewayAssignment) bool {
+	if h == nil || !h.boundToPod || after <= 0 || h.StartedAt <= after || h.Status != "ready" ||
+		h.PrelaunchState != "none" || h.TerminalTarget != nil || h.HandoffReleased ||
+		len(h.MountedCustomers) != 0 || len(h.MigratingIn) != 0 {
+		return false
+	}
+	for _, a := range assignments {
+		if a.State != "serving" || a.SharedSurgeForwardRecovery != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *SurgeRuntimeClient) ReleaseSharedIfSettled(ctx context.Context, id string, target SurgePod, source *SurgePod, tag string, check func(context.Context) ([]platformstate.GatewayAssignment, int64, error)) error {
 	th, err := c.ReadPodHealth(ctx, target, id)
 	if err != nil {
 		return err
@@ -164,7 +184,7 @@ func (c *SurgeRuntimeClient) ReleaseSharedIfSettled(ctx context.Context, id stri
 			return errors.New("source requires assigned migration")
 		}
 	}
-	assignments, err := check(ctx)
+	assignments, expiredAt, err := check(ctx)
 	if err != nil {
 		return err
 	}
@@ -178,8 +198,9 @@ func (c *SurgeRuntimeClient) ReleaseSharedIfSettled(ctx context.Context, id stri
 		}
 		mounted[slug] = true
 	}
+	rebuild := source == nil && canRebuildShared(th, expiredAt, assignments)
 	for _, a := range assignments {
-		if a.GatewayID != id || a.UID == "" || a.State != "serving" || a.SharedSurgeForwardRecovery != nil || !mounted[a.Slug] {
+		if a.GatewayID != id || a.UID == "" || a.State != "serving" || a.SharedSurgeForwardRecovery != nil || a.Slug == "" || (!rebuild && !mounted[a.Slug]) {
 			return errors.New("standby missing assigned users")
 		}
 		delete(mounted, a.Slug)
