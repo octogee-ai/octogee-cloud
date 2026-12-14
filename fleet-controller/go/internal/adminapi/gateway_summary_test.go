@@ -71,9 +71,9 @@ func TestGatewaySummaryPricing(t *testing.T) {
 		{"spot", "SPOT", "e2-standard-2", "", "running", "vm", "spot", 80, false, 29, 19, 48},
 		{"retained", "STANDARD", "e2-standard-2", "", "running", "vm", "on-demand", 80, true, 49, 31, 80},
 		{"paused", "STANDARD", "e2-standard-2", "", "paused", "vm", "on-demand", 80, false, 0, 19, 19},
-		{"unsupported", "SPOT", "n2-standard-2", "", "running", "size", "spot", 80, false, 29, 0, 30},
-		{"region", "STANDARD", "e2-standard-2", "europe-west1-b", "running", "size", "on-demand", 80, false, 98, 0, 98},
-		{"invalid", "STANDARD", "e2-standard-2", "", "running", "size", "on-demand", math.NaN(), false, 98, 0, 98},
+		{"unsupported", "SPOT", "n2-standard-2", "", "running", "size", "spot", 80, false, 29, 0, 29},
+		{"region", "STANDARD", "e2-standard-2", "europe-west1-b", "running", "size", "on-demand", 80, false, 97, 0, 97},
+		{"invalid", "STANDARD", "e2-standard-2", "", "running", "size", "on-demand", math.NaN(), false, 97, 0, 97},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := platformstate.GatewayRoot{GatewayID: "builder", GatewayClass: "isolated", OwnerUID: new("owner"), SizingTier: new("m"), DesiredStatus: tc.status}
@@ -102,7 +102,7 @@ func TestGatewaySummaryFleetStats(t *testing.T) {
 		desired, class        string
 		spot, onDemand, total int
 	}{
-		{"running", "shared", 0, 0, 98}, {"running", "shared", 1, 0, 30}, {"running", "isolated", 1, 1, 51}, {"paused", "isolated", 0, 0, 0}, {"retired", "shared", 0, 0, 98},
+		{"running", "shared", 0, 0, 97}, {"running", "shared", 1, 0, 29}, {"running", "isolated", 1, 1, 51}, {"paused", "isolated", 0, 0, 0}, {"retired", "shared", 0, 0, 97},
 	} {
 		entry := map[string]any{"podDiagnostics": kube.GatewayPodDiagnostics{SpotPods: tc.spot, OnDemandPods: tc.onDemand}}
 		enrichGatewaySummary(entry, platformstate.GatewayRoot{GatewayID: "g", GatewayClass: tc.class, DesiredStatus: tc.desired}, platformstate.FleetRegistryRecord{Heartbeat: map[string]any{"status": "ready", "mountedCustomers": []any{"mounted"}}}, nil, nil, 0)
@@ -113,7 +113,7 @@ func TestGatewaySummaryFleetStats(t *testing.T) {
 	}
 	stats := rollupFleetStats(gateways)
 	cost := stats["fleetCost"].(map[string]any)
-	if stats["usersMounted"] != 4 || cost["monthlyUsd"] != 179 || cost["onDemandMonthlyUsd"] != 247 || cost["savingsUsd"] != 68 || !reflect.DeepEqual(stats["gateways"], map[string]any{"total": 4, "ready": 3, "paused": 1, "unreachable": 0}) || !reflect.DeepEqual(cost["byTier"].(map[string]any)["m"], map[string]any{"count": 2, "subtotalUsd": 128, "onDemandSubtotalUsd": 196, "spotCount": 1, "onDemandCount": 1}) {
+	if stats["usersMounted"] != 4 || cost["monthlyUsd"] != 177 || cost["onDemandMonthlyUsd"] != 245 || cost["savingsUsd"] != 68 || !reflect.DeepEqual(stats["gateways"], map[string]any{"total": 4, "ready": 3, "paused": 1, "unreachable": 0}) || !reflect.DeepEqual(cost["byTier"].(map[string]any)["m"], map[string]any{"count": 2, "subtotalUsd": 126, "onDemandSubtotalUsd": 194, "spotCount": 1, "onDemandCount": 1}) {
 		t.Fatalf("stats %v", stats)
 	}
 }

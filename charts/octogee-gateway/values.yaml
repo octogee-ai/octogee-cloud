@@ -317,7 +317,7 @@ gatewayEdge:
   resources:
     requests:
       cpu: 100m
-      memory: 256Mi
+      memory: 64Mi
       ephemeral-storage: 1Gi
     limits:
       cpu: 500m
