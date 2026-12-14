@@ -96,7 +96,7 @@ type fakeFleetBroker struct {
 
 func newFakeFleetBroker(t *testing.T, assignments string) (*fakeFleetBroker, BrokerOptions) {
 	t.Helper()
-	b := &fakeFleetBroker{t: t, frames: make(chan string, 8), initial: "data: changed\n\n", closeStream: make(chan struct{}, 1)}
+	b := &fakeFleetBroker{t: t, frames: make(chan string, 8), closeStream: make(chan struct{}, 1)}
 	b.roster.Store(assignments)
 	srv := httptest.NewServer(http.HandlerFunc(b.serve))
 	t.Cleanup(srv.Close)
@@ -186,6 +186,18 @@ func TestBrokerSubscriptionReadsRosterOnlyWhenTheWatchSignalsAChange(t *testing.
 	})
 	if hits, opens := broker.rosterHits.Load(), broker.watchOpens.Load(); hits != 2 || opens != 1 {
 		t.Fatalf("roster reads = %d, watch opens = %d, want 2 and 1", hits, opens)
+	}
+}
+
+func TestBrokerSubscriptionReadsOnceWhenTheWatchOpensWithAChangeFrame(t *testing.T) {
+	broker, opts := newFakeFleetBroker(t, `[{"uid":"u1","state":"serving","epoch":1}]`)
+	broker.initial = "data: changed\n\n"
+	store := NewStore(StoreOptions{Subscribe: CreateBrokerSubscription(opts)})
+	defer store.Stop()
+	waitFor(t, time.Second, func() bool { return broker.rosterHits.Load() == 2 })
+	time.Sleep(1200 * time.Millisecond)
+	if hits := broker.rosterHits.Load(); hits != 2 || !store.Loaded() {
+		t.Fatalf("roster reads = %d, loaded = %v, want 2 reads and loaded", hits, store.Loaded())
 	}
 }
 
