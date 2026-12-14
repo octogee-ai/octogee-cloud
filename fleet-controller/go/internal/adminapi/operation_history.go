@@ -67,7 +67,7 @@ func listOperationHistory(ctx context.Context, repo *platformstate.JournalRepo, 
 	if err != nil {
 		return nil, err
 	}
-	result := make([]any, 0, limit)
+	result := make([]any, 0, min(len(ops)+len(audits), 100))
 	for len(result) < limit && (len(ops) > 0 || len(audits) > 0) {
 		if len(audits) > 0 {
 			at, _ := audits[0]["createdAt"].(int64)
