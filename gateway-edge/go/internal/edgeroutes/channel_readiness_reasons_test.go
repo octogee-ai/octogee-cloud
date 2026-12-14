@@ -11,8 +11,10 @@ import (
 	"os"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawrpc"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/ws"
 )
 
 const readinessReasonChannel = "abcdefghijklmnopqrstuvwxyz"
@@ -83,5 +85,67 @@ func TestChannelReadinessNamesWhyTheAgentIsUnavailable(t *testing.T) {
 				t.Fatalf("body %v, want reason %q", body, tc.want)
 			}
 		})
+	}
+}
+
+func TestChannelReadinessUpstreamDialErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cause error
+		want  string
+	}{
+		{"refused", syscall.ECONNREFUSED, "agent-starting"},
+		{"reset", syscall.ECONNRESET, "agent-starting"},
+		{"deadline", context.DeadlineExceeded, "agent-starting"},
+		{"cancelled", context.Canceled, "unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dialErr := &net.OpError{Op: "dial", Net: "tcp", Err: tc.cause}
+			_, _, err := openclawrpc.OpenUpstream(t.Context(), openclawrpc.UpstreamParams{
+				URL:         "ws://gateway.invalid",
+				DialContext: func(context.Context, string, string) (net.Conn, error) { return nil, dialErr },
+			})
+			if got := readinessFailure(t, readinessReasonHandler(nil, err))["reason"]; got != tc.want {
+				t.Errorf("reason = %s, want %s", got, tc.want)
+			}
+			if !errors.Is(err, tc.cause) {
+				t.Errorf("connection cause lost: %v", err)
+			}
+			want := &openclawrpc.WireError{Code: openclawrpc.ErrCodeConnectFailed, Message: dialErr.Error()}
+			before, _ := json.Marshal(want)
+			after, marshalErr := json.Marshal(err)
+			if marshalErr != nil || string(after) != string(before) || err.Error() != want.Error() {
+				t.Fatalf("wire error changed: %v %s", err, after)
+			}
+		})
+	}
+}
+
+type readinessResetConn struct{ net.Conn }
+
+func (c readinessResetConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if err != nil {
+		return n, syscall.ECONNRESET
+	}
+	return n, nil
+}
+
+func TestChannelReadinessResetDuringRPC(t *testing.T) {
+	client, peer := net.Pipe()
+	defer client.Close()
+	defer peer.Close()
+	rpc := openclawrpc.AttachUpstreamRPCClient(ws.NewConn(readinessResetConn{client}, false, 0), 2*time.Second)
+	defer rpc.Close()
+	go func() {
+		_, _, _ = ws.NewConn(peer, true, 0).ReadMessage()
+		_ = peer.Close()
+	}()
+	_, err := rpc.Call(t.Context(), "config.get", map[string]any{})
+	if !errors.Is(err, syscall.ECONNRESET) || err.Error() != "connect-failed: upstream-ws-closed" {
+		t.Fatalf("reset during read: %v", err)
+	}
+	if got := readinessFailure(t, readinessReasonHandler(nil, err))["reason"]; got != "agent-starting" {
+		t.Errorf("reason = %s", got)
 	}
 }
