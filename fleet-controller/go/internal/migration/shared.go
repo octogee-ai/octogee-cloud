@@ -43,6 +43,54 @@ func (a SourceAuthority) Anchors() ([]SourceAnchor, error) {
 	}
 	return a.assignmentAnchors()
 }
+
+// The migration broker returns only user agents. Gateway state, auxiliary
+// families and the fallback route remain with the original runtime.
+func gatewayLocalStore(row platformstate.AgentStoreRecord) bool {
+	return row.Kind == "gateway-state" || row.Kind == "auxiliary" || row.Kind == "agent" && row.AgentID == "octogee-unmatched-route"
+}
+
+// The ordinary isolated reporter stamps the allocation generation. A
+// quiescing Shared receiver can additionally record the same source epoch
+// when acknowledging the exact store before cutover.
+func sourceStoreCurrent(root platformstate.GatewayRoot, user platformstate.PlatformUserRecord, a platformstate.GatewayAssignment, projects []platformstate.WorkspaceProject, row platformstate.AgentStoreRecord) bool {
+	if row.GatewayID == nil || row.Kind != "agent" || root.GatewayID != a.GatewayID || user.UID != a.UID {
+		return false
+	}
+	alloc := root.Allocation
+	if root.GatewayClass == "shared" && alloc == nil {
+		return *row.GatewayID == a.GatewayID && row.AssignmentEpoch != nil && *row.AssignmentEpoch == a.Epoch
+	}
+	if root.GatewayClass != "isolated" || alloc == nil || alloc.Kind != "disposable-builder" ||
+		alloc.Generation < 1 || alloc.ClaimedByUID != a.UID || alloc.LeaseID == "" ||
+		root.OwnerUID == nil || *root.OwnerUID != a.UID || root.BuilderSlug == nil || *root.BuilderSlug != a.Slug {
+		return false
+	}
+	if *row.GatewayID == a.GatewayID {
+		return row.Generation != nil && *row.Generation == alloc.Generation && (row.AssignmentEpoch == nil || *row.AssignmentEpoch == a.Epoch)
+	}
+	// An archived project may have slept through a prior Shared-to-Builder
+	// activation. Require the immediately preceding assignment pinned by that
+	// same lease, plus the broker's owner/configuration and archive checks.
+	lease := user.ActivationLease
+	if row.AssignmentEpoch == nil || *row.AssignmentEpoch < 0 || *row.AssignmentEpoch != a.Epoch-1 || !strings.HasPrefix(*row.GatewayID, "shared-") ||
+		lease["sourceGatewayId"] != *row.GatewayID || lease["sourceAssignmentEpoch"] != float64(*row.AssignmentEpoch) ||
+		lease["targetGatewayId"] != a.GatewayID || lease["generation"] != float64(alloc.Generation) || lease["leaseId"] != alloc.LeaseID || lease["status"] != "returning" {
+		return false
+	}
+	for _, project := range projects {
+		if project.OwnerUID == a.UID && project.WorkspaceSlug == a.Slug && project.Agent != nil &&
+			row.AgentID == "octogee-"+a.Slug+"-proj-"+project.ProjectSlug+"-coach" && archivedProject(project) {
+			return true
+		}
+	}
+	return false
+}
+
+func archivedProject(p platformstate.WorkspaceProject) bool {
+	return p.Status != nil && *p.Status == "archived" || p.CommercialLifecycleStatus != nil && *p.CommercialLifecycleStatus == "archived"
+}
+
 func (a SourceAuthority) assignmentAnchors() ([]SourceAnchor, error) {
 	r := a.Root
 	seenAgent, seenSchema, seenStore := map[string]bool{}, map[string]bool{}, map[string]bool{}
@@ -59,16 +107,16 @@ func (a SourceAuthority) assignmentAnchors() ([]SourceAnchor, error) {
 			return nil, errors.New("project roster unavailable")
 		}
 		for _, p := range projects {
-			if p.Agent != nil && (p.Status == nil || *p.Status != "archived") && (p.CommercialLifecycleStatus == nil || *p.CommercialLifecycleStatus != "archived") {
+			if p.Agent != nil && !archivedProject(p) {
 				required[base+"-proj-"+p.ProjectSlug+"-coach"] = true
 			}
 		}
 		for _, s := range a.Stores[row.UID] {
-			if s.Kind == "gateway-state" || s.Kind == "agent" && s.AgentID == "octogee-unmatched-route" {
+			if gatewayLocalStore(s) {
 				continue
 			}
 			owned := s.AgentID == base+"-coach" || strings.HasPrefix(s.AgentID, base+"-proj-") && strings.HasSuffix(s.AgentID, "-coach") && namePattern.MatchString(s.AgentID)
-			if s.Kind != "agent" || !owned || s.GatewayID == nil || *s.GatewayID != r.GatewayID || s.AssignmentEpoch == nil || *s.AssignmentEpoch != row.Epoch || !storeKey.MatchString(s.StoreID) || !schemaName.MatchString(s.Schema) {
+			if !owned || !sourceStoreCurrent(r, u, row, projects, s) || !storeKey.MatchString(s.StoreID) || !schemaName.MatchString(s.Schema) {
 				return nil, errors.New("source recovery PostgreSQL anchor custody changed")
 			}
 			if seenAgent[s.AgentID] || seenSchema[s.Schema] || seenStore[s.StoreID] {

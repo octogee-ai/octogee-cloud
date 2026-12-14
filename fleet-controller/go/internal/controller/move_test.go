@@ -58,6 +58,11 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 		check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: from, UID: uid, Slug: slug, Source: "onboarding", State: "serving", Epoch: epoch, CreatedAt: 100, UpdatedAt: 100}))
 		check(db.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"status": "complete"}, "gateway": map[string]any{"gatewayId": from, "gatewayAssignedAt": 100}}, nil))
 		check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: agent, GatewayID: &from, AssignmentEpoch: &epoch, StoreID: fmt.Sprintf("12345678-1234-1234-1234-%012d", i), Schema: fmt.Sprintf("agent_fixture_%d", i), RecordedAt: 100}))
+		if which == "builder" {
+			check(db.Workspaces.Put(ctx, map[string]any{"slug": slug, "id": slug, "ownerUid": uid, "updatedAt": int64(1)}))
+			check(db.Workspaces.PutProject(ctx, map[string]any{"workspaceSlug": slug, "projectSlug": "app1", "ownerUid": uid, "ownerActive": true, "giteaRepoName": "app1", "provisioningState": "active", "visibility": "private", "checkoutEnabled": true, "status": "archived", "archived": true, "agent": map[string]any{"enabled": true}, "commercialLifecycleStatus": "archived", "updatedAt": int64(1)}))
+			check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-" + slug + "-proj-app1-coach", GatewayID: &from, AssignmentEpoch: &epoch, StoreID: "22222222-aaaa-bbbb-cccc-dddddddddddd", Schema: "project", RecordedAt: 100}))
+		}
 		var id string
 		deps := adminapi.ServerDeps{Store: db, Now: time.Now}
 		reconcile := func() {
@@ -114,6 +119,24 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 				rsp["certificatePem"] = "fixture"
 				rsp["port"] = 4321
 				action += "-" + body["mode"].(string)
+				if !builder && which == "builder" && action == "finish-rsync-import-final" {
+					// The receiving Shared broker acknowledges configured agents while
+					// custody still belongs to the quiescing Builder. Archived agents are
+					// carried in the roster, and do not appear in this report.
+					a, err := db.Gateways.GetAssignment(ctx, from, uid)
+					check(err)
+					if a == nil || a.State != "quiescing" || a.Epoch != epoch+1 || a.UpdatedByOperationID == nil || *a.UpdatedByOperationID != id {
+						t.Fatal("missing source assignment at target report", a)
+					}
+					rows, err := db.AgentStores.List(ctx, uid)
+					check(err)
+					for _, row := range rows {
+						if row.AgentID == agent {
+							row.AssignmentEpoch = &a.Epoch
+							check(db.AgentStores.Put(ctx, uid, row))
+						}
+					}
+				}
 				if builder && action == "finish-rsync-import-final" {
 					if body["acknowledgeBuilderHandoff"] != true || body["preserveSource"] != true || body["loadStrategy"] != "expedited" {
 						t.Fatal("did not hold builder activation")
@@ -412,6 +435,37 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 		if which != "wrong-job" && (tr == nil || tr.RestoredTo != owner) {
 			t.Fatal("missing recovery receipt")
 		}
+		if builder {
+			rows, err := db.AgentStores.List(ctx, uid)
+			check(err)
+			want := 1
+			if !operator {
+				want = 2
+			}
+			if len(rows) != want {
+				t.Fatalf("activation lost anchors: %+v", rows)
+			}
+			for _, row := range rows {
+				if row.GatewayID == nil || *row.GatewayID != to || row.Generation == nil || *row.Generation != 1 || row.AssignmentEpoch != nil {
+					t.Fatalf("isolated broker cannot read activated anchor: %+v", row)
+				}
+				// Simulate an older deployment that retained the prior shared binding for a dormant project.
+				if row.Schema == "project" {
+					row.GatewayID = &from
+					row.AssignmentEpoch = &epoch
+					row.Generation = nil
+					check(db.AgentStores.Put(ctx, uid, row))
+				}
+			}
+			generation := 1
+			for j, row := range []platformstate.AgentStoreRecord{{Kind: "gateway-state"}, {Kind: "auxiliary", Family: "workboard"}, {Kind: "agent", AgentID: "octogee-unmatched-route"}} {
+				row.GatewayID, row.Generation = &to, &generation
+				row.StoreID = fmt.Sprintf("33333333-aaaa-bbbb-cccc-%012d", i*10+j)
+				row.Schema = fmt.Sprintf("retained_%d_%d", i, j)
+				row.RecordedAt = 101
+				check(db.AgentStores.Put(ctx, uid, row))
+			}
+		}
 		if operator {
 			builder = false
 			from, to = to, "shared-pod"
@@ -468,7 +522,39 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 				parked = guest.state.Status == "SUSPENDED"
 				return nil
 			}
+			rows, err := db.AgentStores.List(ctx, uid)
+			check(err)
+			if len(rows) != 5 {
+				t.Fatal(rows)
+			}
+			for _, row := range rows {
+				if row.AgentID == agent {
+					stale := 2
+					row.Generation = &stale
+					check(db.AgentStores.Put(ctx, uid, row))
+					if err = sm.Run(ctx, load()); err == nil || load().Status != "pending" || len(sends) != 0 {
+						t.Fatal("stale allocation permitted", err, sends)
+					}
+					current := 1
+					row.Generation = &current
+					check(db.AgentStores.Put(ctx, uid, row))
+				}
+			}
 			check(sm.Run(ctx, load()))
+			rows, err = db.AgentStores.List(ctx, uid)
+			check(err)
+			if len(rows) != 5 {
+				t.Fatal(rows)
+			}
+			for _, row := range rows {
+				if row.AgentID == agent || row.Schema == "project" {
+					if row.GatewayID == nil || *row.GatewayID != to || row.AssignmentEpoch == nil || *row.AssignmentEpoch != epoch+2 {
+						t.Fatal("Shared broker lost user anchor", row)
+					}
+				} else if row.GatewayID == nil || *row.GatewayID != from || row.Generation == nil || *row.Generation != 1 || row.AssignmentEpoch != nil {
+					t.Fatal("gateway-local store moved", row)
+				}
+			}
 			op := load()
 			rt, err := db.FleetRegistry.Get(ctx, from)
 			check(err)
