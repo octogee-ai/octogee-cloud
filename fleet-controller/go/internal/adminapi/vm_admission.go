@@ -1,7 +1,12 @@
 package adminapi
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"reflect"
@@ -13,13 +18,20 @@ import (
 type computerRequest struct {
 	gateway, owner, actor string
 	force, archive        bool
+	returned              platformstate.UserActivationLease
+	releasedBackup        string
 }
 
 func handleComputer(deps *ServerDeps, archive bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		a, _ := ActorFromRequest(r)
 		q := computerRequest{gateway: r.PathValue("id"), owner: r.PathValue("uid"), actor: a.UID, archive: archive}
-		b, e := decodeJSONObjectBody(r)
+		raw, e := io.ReadAll(io.LimitReader(r.Body, 4097))
+		b := map[string]any{}
+		if len(bytes.TrimSpace(raw)) > 0 && (len(raw) > 4096 || json.Unmarshal(raw, &b) != nil || b == nil) {
+			writeJSON(w, 400, map[string]any{"error": "invalid VM replacement request"})
+			return
+		}
 		q.force = q.owner != "" && !archive && len(b) == 2 && b["force"] == true && b["acceptBootDataLoss"] == true
 		if e != nil || len(b) > 0 && !q.force || q.gateway != "" && !isValidGatewayID(q.gateway) || q.gateway == "" && (!isValidAddressableID(q.owner) || len(q.owner) > 256) {
 			writeJSON(w, 400, map[string]any{"error": "invalid VM request or missing boot data loss confirmation"})
@@ -119,6 +131,14 @@ func (q computerRequest) admit(ctx context.Context, tx *platformstate.Store, dep
 	if u == nil {
 		return "", &HTTPRefusalError{Status: 404, Body: map[string]any{"error": "owner not found"}}
 	}
+	origin := "operator"
+	if q.returned != nil {
+		origin = "automatic"
+		u.ActivationLease = q.returned
+		if q.releasedBackup != "" {
+			u.Home.HomeArchive = nil
+		}
+	}
 	input["uid"] = q.owner
 	old := u.Fences.ComputerRecovery
 	if q.gateway != "" {
@@ -186,13 +206,31 @@ func (q computerRequest) admit(ctx context.Context, tx *platformstate.Store, dep
 					return "", e
 				}
 				instance = asString(archive["instanceId"])
+				if q.releasedBackup != "" {
+					original, err := tx.Users.Get(ctx, q.owner)
+					if err != nil {
+						return "", err
+					}
+					if original == nil || original.Home.HomeArchive["restoredInstanceId"] != instance {
+						return "", computerConflict("Restored guest identity changed")
+					}
+				}
 			}
 			if instance == "" || old != nil && instance != old["instanceId"] {
 				return "", computerConflict("VM recovery requires the parked VM identity")
 			}
 			input["expectedGatewayId"], input["expectedInstanceId"] = q.gateway, instance
-			if prior != nil && (prior.Status != "failed" || prior.Kind != "gateway-vm" || ptrStringValue(prior.Origin) != "operator" || !reflect.DeepEqual(prior.Input, input)) {
-				return "", computerConflict("VM recovery is already in progress or cannot be retried")
+			if q.archive && old != nil && prior == nil {
+				return "", computerConflict("Home archive journal is missing")
+			}
+			if prior != nil {
+				authorized := ptrStringValue(prior.Origin) == "operator" || q.archive && ptrStringValue(prior.Origin) == "automatic" && ptrStringValue(prior.CreatedBy) == returnedArchiveActor
+				if q.archive && authorized && prior.Kind == "gateway-vm" && reflect.DeepEqual(prior.Input, input) && (prior.Status == "pending" || prior.Status == "running") {
+					return opID, nil
+				}
+				if prior.Status != "failed" || prior.Kind != "gateway-vm" || !authorized || !reflect.DeepEqual(prior.Input, input) {
+					return "", computerConflict("VM recovery is already in progress or cannot be retried")
+				}
 			}
 			fence = map[string]any{"operationId": opID, "gatewayId": q.gateway, "instanceId": instance, "sharedGatewayId": a.GatewayID, "assignmentEpoch": a.Epoch}
 		}
@@ -203,6 +241,9 @@ func (q computerRequest) admit(ctx context.Context, tx *platformstate.Store, dep
 	}
 	for _, op := range active {
 		i := op.Input
+		if q.releasedBackup != "" && op.ID == q.releasedBackup && op.Status == "running" {
+			continue
+		}
 		if old != nil && q.force && op.Status == "pending" && (i["uid"] == q.owner || i["uid"] == nil && i["ownerUid"] == q.owner) {
 			continue
 		}
@@ -230,5 +271,32 @@ func (q computerRequest) admit(ctx context.Context, tx *platformstate.Store, dep
 	if prior != nil {
 		return opID, tx.Journal.PatchOperation(ctx, opID, map[string]any{"status": "pending", "startedAt": nil, "completedAt": nil, "steps": []any{}, "error": platformstate.Clear, "expireAt": platformstate.Clear, "nextAttemptAt": platformstate.Clear}, &platformstate.OperationFence{Revision: prior.Revision, Statuses: []string{"failed"}})
 	}
-	return opID, tx.Journal.CreateOperation(ctx, map[string]any{"id": opID, "kind": "gateway-vm", "status": "pending", "createdBy": q.actor, "origin": "operator", "createdAt": deps.Now().UnixMilli(), "startedAt": nil, "completedAt": nil, "steps": []any{}, "gatewayId": q.gateway, "inputUid": q.owner, "input": input})
+	return opID, tx.Journal.CreateOperation(ctx, map[string]any{"id": opID, "kind": "gateway-vm", "status": "pending", "createdBy": q.actor, "origin": origin, "createdAt": deps.Now().UnixMilli(), "startedAt": nil, "completedAt": nil, "steps": []any{}, "gatewayId": q.gateway, "inputUid": q.owner, "input": input})
+}
+
+const returnedArchiveActor = "glm-controller-return-home-archive"
+
+// MaybeArchiveReturnedHome runs before any writes in a return transaction.
+// A declined archive keeps the guest intact without blocking the return.
+// A store failure must roll the entire transition back.
+func MaybeArchiveReturnedHome(ctx context.Context, tx *platformstate.Store, deps *ServerDeps, u *platformstate.PlatformUserRecord, next platformstate.UserActivationLease, releasedBackup string) (bool, error) {
+	if u == nil || next["status"] != "parked" || next["pendingDemand"] != nil || asString(next["targetGatewayId"]) == "" || u.Fences.ComputerRecovery != nil {
+		return false, nil
+	}
+	if a := u.Home.HomeArchive; a != nil {
+		generation, _ := parseJSONNumberInt64(a["generation"])
+		expected, _ := parseJSONNumberInt64(next["generation"])
+		if releasedBackup == "" || a["phase"] != "restored" || releasedBackup != "release-home-backup-"+asString(a["operationId"]) || a["releaseProvenForActivation"] == nil || a["releaseProvenForActivation"] != next["activationOperationId"] || a["targetGatewayId"] != next["targetGatewayId"] || a["leaseId"] != next["leaseId"] || generation != expected || next["returnOperationId"] != fmt.Sprintf("builder-return-%s-g%d", a["targetGatewayId"], generation) {
+			return false, nil
+		}
+	} else if releasedBackup != "" {
+		return false, nil
+	}
+	q := computerRequest{owner: u.UID, actor: returnedArchiveActor, archive: true, returned: next, releasedBackup: releasedBackup}
+	_, err := q.admit(ctx, tx, deps, false)
+	var refusal *HTTPRefusalError
+	if errors.As(err, &refusal) {
+		return false, nil
+	}
+	return err == nil, err
 }

@@ -29,6 +29,14 @@ func (d *deploymentReconciler) verifyHome(ctx context.Context, u platformstate.P
 			return unavailable
 		}
 	}
+	if a := u.Home.HomeArchive; a["phase"] == "archived" {
+		provider, ok := d.vm.(restoreProvider)
+		snap := nestedMap(a, "snapshot")
+		if !ok || len(machines) != 0 || snap["sourceDiskId"] != home["id"] || snap["sourceDisk"] != home["source"] {
+			return unavailable
+		}
+		return provider.VerifyOwnedSnapshot(ctx, u.UID, snap)
+	}
 	switch len(machines) {
 	case 0:
 		verifier, ok := d.vm.(retainedHomeVerifier)

@@ -65,7 +65,8 @@ func freshTarget(ctx context.Context, tx *platformstate.Store, root platformstat
 		owner.Home = platformstate.UserHomeState{}
 		return owner, nil
 	}
-	if rt == nil || rt.GatewayID != id || value(rt.Runtime) != "gce-vm" || rt.Lifecycle != "provisioning" || rt.Release != 0 || rt.VM != nil || rt.VMInstance != nil || rt.VMHome != nil || rt.VMStopOnPark != nil || rt.VMBootRecovery != nil || rt.VMSpec == nil || uid == "" || root.GatewayClass != "isolated" || root.DesiredStatus != "running" || root.LiveRelease != nil || root.DesiredRelease != 1 || root.RuntimeRestartFence != nil || root.RetirementClaim != nil {
+	reusing := rt != nil && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && rt.Release == root.DesiredRelease
+	if rt == nil || rt.GatewayID != id || value(rt.Runtime) != "gce-vm" || !reusing && (rt.Lifecycle != "provisioning" || rt.Release != 0 || root.LiveRelease != nil || root.DesiredRelease != 1) || rt.VM != nil || rt.VMInstance != nil || rt.VMHome != nil || rt.VMStopOnPark != nil || rt.VMBootRecovery != nil || rt.VMSpec == nil || uid == "" || root.GatewayClass != "isolated" || root.DesiredStatus != "running" || root.RuntimeRestartFence != nil || root.RetirementClaim != nil {
 		return nil, refuse
 	}
 	a := root.Allocation
@@ -76,8 +77,26 @@ func freshTarget(ctx context.Context, tx *platformstate.Store, root platformstat
 	if err != nil {
 		return nil, err
 	}
-	if checkVMStorage(root, user) != nil || user.Gateway == nil || user.Gateway.GatewayID == id || user.AccountLifecycle != nil && user.AccountLifecycle.Status != "active" {
+	if checkVMStorage(root, user) != nil || user.Gateway == nil || user.AccountLifecycle != nil && user.AccountLifecycle.Status != "active" {
 		return nil, refuse
+	}
+	if reusing {
+		if err := verifiedDisposal(ctx, tx, root, user); err != nil {
+			return nil, err
+		}
+	}
+	if user.Gateway.GatewayID == id {
+		if !reusing || !leaseCurrent(root, user) || user.Home.HomeArchive != nil || len(user.Home.HomeErasure) > 0 {
+			return nil, refuse
+		}
+		assigned, err := tx.Gateways.GetAssignment(ctx, id, uid)
+		if err != nil {
+			return nil, err
+		}
+		if assigned == nil || assigned.State != "serving" || assigned.Slug != value(user.Slug) {
+			return nil, refuse
+		}
+		return user, nil
 	}
 	h, f := user.Home, user.Fences
 	retained := h.HomeDisk != nil
@@ -90,14 +109,14 @@ func freshTarget(ctx context.Context, tx *platformstate.Store, root platformstat
 			return nil, refuse
 		}
 	}
-	if h.Computer != nil || h.HomeArchive != nil || h.HomeCheckpoint != nil || len(h.HomeErasure) > 0 || !retained && h.ProjectStorageNativeBoot != nil && *h.ProjectStorageNativeBoot || f.ComputerRecovery != nil || f.RestoreFence != nil || f.SourceTransferFence != nil || f.Migration != nil || f.RuntimeReset != nil {
+	if h.Computer != nil || (h.HomeArchive != nil || h.HomeCheckpoint != nil) && !storedRestoreTarget(root, rt, user) || len(h.HomeErasure) > 0 || !retained && h.ProjectStorageNativeBoot != nil && *h.ProjectStorageNativeBoot || f.ComputerRecovery != nil || f.RestoreFence != nil || f.SourceTransferFence != nil || f.Migration != nil || f.RuntimeReset != nil {
 		return nil, refuse
 	}
 	prior, revision, err := tx.Gateways.GetVMRuntime(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	if prior != nil || revision != "" {
+	if !reusing && (prior != nil || revision != "") {
 		return nil, refuse
 	}
 	return user, firstSource(ctx, tx, root, user)
@@ -169,6 +188,9 @@ type retainedHomeVerifier interface {
 
 func (d *deploymentReconciler) bootForHome(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, u *platformstate.PlatformUserRecord, opts helm.UpsertInstanceOpts) (*compute.BootImageConfig, error) {
 	disk := u.Home.HomeDisk
+	if u.Home.HomeArchive != nil {
+		return d.prepareArchivedHome(ctx, root, rt, u, opts)
+	}
 	if disk == nil {
 		return d.firstImage(ctx, rt.VMSpec, opts)
 	}
@@ -419,9 +441,19 @@ func (d *deploymentReconciler) firstBoot(ctx context.Context, root platformstate
 			}
 			state := map[string]any{"instanceName": vm.Name, "zone": vm.Zone, "instanceId": vm.ID, "internalIp": vm.InternalIP, "status": vm.Status, "startedAt": started.UnixMilli(), "provisioningModel": vm.ProvisioningModel, "updatedAt": d.now().UnixMilli(), "stopReason": nil}
 			anchored := map[string]any{}
-			maps.Copy(anchored, owner.Home.HomeDisk)
+			if owner.Home.HomeArchive == nil {
+				maps.Copy(anchored, owner.Home.HomeDisk)
+			}
 			maps.Copy(anchored, disks.Home)
 			home := map[string]any{"homeDisk": anchored}
+			if a := owner.Home.HomeArchive; a != nil {
+				restored, e := restoredArchive(a, vm, anchored)
+				if e != nil {
+					return e
+				}
+				home["homeArchive"] = restored
+				home["homeCheckpoint"] = platformstate.Clear
+			}
 			volumes, _ := bundle["volumes"].([]any)
 			for _, item := range volumes {
 				v, _ := item.(map[string]any)

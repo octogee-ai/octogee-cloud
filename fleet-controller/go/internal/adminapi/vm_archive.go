@@ -94,3 +94,10 @@ func archivePlan(ctx context.Context, tx *platformstate.Store, deps *ServerDeps,
 	}
 	return plan, nil
 }
+
+// RecheckArchiveGrant validates the exact deployment grant at each side
+// effect. An operator request does not permanently authorize disposal.
+func RecheckArchiveGrant(ctx context.Context, tx *platformstate.Store, env, grant string, u *platformstate.PlatformUserRecord, root *platformstate.GatewayRoot, a *platformstate.GatewayAssignment, id string) error {
+	_, err := archivePlan(ctx, tx, &ServerDeps{ReleaseEnvironment: env, TestHomeArchiveGrant: grant}, u, root, a, id)
+	return err
+}

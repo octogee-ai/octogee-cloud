@@ -299,4 +299,7 @@ func verifyFirstBoot(t *testing.T, d *deploymentReconciler, payload map[string]a
 	if live.LiveRelease == nil || *live.LiveRelease != 1 || running.Release != 1 || running.Lifecycle != "serving" || machine.writes != 1 {
 		t.Fatal("VM never admitted")
 	}
+	if machine.retained {
+		t.Run("archive", func(t *testing.T) { testArchivedGuest(t, d, machine) })
+	}
 }

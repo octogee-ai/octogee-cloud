@@ -308,6 +308,11 @@ func (q leaseCommand) transition(ctx context.Context, deps *ServerDeps, dry bool
 		if dry {
 			return nil
 		}
+		if q.to == "parked" {
+			if _, err := MaybeArchiveReturnedHome(ctx, tx, deps, u, next, ""); err != nil {
+				return err
+			}
+		}
 		if receipt != nil {
 			if err := tx.Users.CreatePlacementReceipt(ctx, q.uid, receipt); err != nil {
 				return err

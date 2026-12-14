@@ -177,13 +177,15 @@ func selectOperations(ops []platformstate.OperationRecord, now int64) []platform
 				continue
 			}
 		case "gateway-vm":
-			if op.Input["action"] != "start" && op.Input["action"] != "stop" {
+			switch op.Input["action"] {
+			case "start", "stop", "replace", "archive", "release-home-backup":
+			default:
 				continue
 			}
 		default:
 			continue
 		}
-		if op.Kind != "suspend-user" && op.Kind != "erase-user" && op.Kind != "migrate-user" && textField(op.Input, "gatewayId") == "" {
+		if op.Kind != "suspend-user" && op.Kind != "erase-user" && op.Kind != "migrate-user" && textField(op.Input, "gatewayId") == "" && !(op.Kind == "gateway-vm" && value(op.GatewayID) != "" && textField(op.Input, "ownerUid") != "") {
 			continue
 		}
 		for _, k := range keys {
@@ -274,6 +276,9 @@ func (d *deploymentReconciler) advanceOperation(ctx context.Context, op platform
 		return d.sharedMove(ctx, op)
 	}
 	id := textField(op.Input, "gatewayId")
+	if op.Kind == "gateway-vm" && id == "" && textField(op.Input, "ownerUid") != "" {
+		id = value(op.GatewayID)
+	}
 	if op.GatewayID != nil && *op.GatewayID != id {
 		return errors.New("conflicting operation gateway IDs")
 	}
@@ -314,7 +319,18 @@ func (d *deploymentReconciler) advanceOperation(ctx context.Context, op platform
 	var vmResult operationResult
 	if op.Kind == "gateway-vm" {
 		step = "vm-" + textField(op.Input, "action")
-		vmResult = d.handleVMOperation(ctx, op)
+		switch op.Input["action"] {
+		case "release-home-backup":
+			vmResult = d.releaseBackup(ctx, op)
+		case "replace", "archive":
+			vmResult = d.changeComputer(ctx, op)
+			// Computer success is recorded atomically with the owner and runtime changes.
+			if vmResult.done && vmResult.failure == "" {
+				return nil
+			}
+		default:
+			vmResult = d.handleVMOperation(ctx, op)
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}

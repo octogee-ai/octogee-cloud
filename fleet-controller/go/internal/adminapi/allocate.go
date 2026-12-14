@@ -291,7 +291,8 @@ func (q allocationRequest) priorComputer(ctx context.Context, tx *platformstate.
 		return nil, nil
 	}
 	id, a := parked.GatewayID, parked.Allocation
-	if !ParkedCandidate(parked, u, q.uid) || !u.Admitted || ptrStringValue(parked.BuilderSlug) != ptrStringValue(u.Slug) || ptrStringValue(parked.SizingTier) != q.tier || a.EphemeralHomeGiB != nil || a.Generation < 1 || a.Generation >= q.generation || q.parkedID != "" && (id != q.parkedID || q.parkedGen != a.Generation) || parked.LiveRelease == nil || *parked.LiveRelease != parked.DesiredRelease {
+	archived := u.Home.HomeArchive["phase"] == "archived" && u.Home.HomeArchive["gatewayId"] == id
+	if !ParkedCandidate(parked, u, q.uid) && !(archived && parked.RetirementClaim == nil && parked.RuntimeRestartFence == nil && a.Kind == "disposable-builder" && a.ClaimedByUID == q.uid) || !u.Admitted || ptrStringValue(parked.BuilderSlug) != ptrStringValue(u.Slug) || ptrStringValue(parked.SizingTier) != q.tier || a.EphemeralHomeGiB != nil || a.Generation < 1 || a.Generation >= q.generation || q.parkedID != "" && (id != q.parkedID || q.parkedGen != a.Generation) || parked.LiveRelease == nil || *parked.LiveRelease != parked.DesiredRelease {
 		return nil, leaseConflict("parked allocation changed")
 	}
 	f := u.Fences
@@ -320,6 +321,16 @@ func (q allocationRequest) priorComputer(ctx context.Context, tx *platformstate.
 	shared, err := tx.Gateways.GetRelease(ctx, q.source, *source.LiveRelease)
 	if err != nil {
 		return nil, err
+	}
+	if archived && live != nil && rt != nil && ptrStringValue(rt.Runtime) == "gce-vm" && rt.VM == nil && rt.VMInstance == nil && rt.VMSpec["desktop"] == u.Home.HomeArchive["desktop"] {
+		op, err := tx.Journal.GetOperation(ctx, asString(u.Home.HomeArchive["operationId"]))
+		if err != nil {
+			return nil, err
+		}
+		if op == nil || op.Kind != "gateway-vm" || op.Status != "succeeded" || op.Input["action"] != "archive" || op.Input["uid"] != q.uid || op.Output["zeroProvisionedDisks"] != true {
+			return nil, leaseConflict("archive disposal unconfirmed")
+		}
+		return parked, nil
 	}
 	if live == nil || shared == nil || rt == nil || rt.VMBootRecovery != nil || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != q.uid || rt.VMInstance["builderSlug"] != ptrStringValue(u.Slug) || !GuestInstalled(*parked, rt, live.Payload, now) {
 		return nil, leaseConflict("parked guest has not verified its installed release")
