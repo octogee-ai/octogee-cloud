@@ -11,6 +11,8 @@ import (
 	"time"
 )
 
+const chatActivityIdleTimeout = 3 * time.Minute
+
 var mountedSlugRe = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 
 type ChatActivityAgents interface {
@@ -156,7 +158,7 @@ func StartChatActivityDemand(ctx context.Context, broker *HTTPRuntimeBroker, get
 		mmURL = "https://mm-test.invalid"
 	}
 	listeners := NewChatActivityListeners(ChatActivityListenerConfig{
-		Dial:       MattermostChatActivityDialer(mmURL),
+		Dial:       MattermostChatActivityDialer(mmURL, chatActivityIdleTimeout),
 		OnActivity: func(report ChatActivityReport) { go reporter.Report(ctx, report) },
 		Log:        log,
 	})

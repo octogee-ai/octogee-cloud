@@ -113,7 +113,7 @@ func TestChatActivityReconcileMakesNoBrokerCallsForAHealthyIdleUser(t *testing.T
 		r.Reconcile(context.Background())
 	}
 	if !reflect.DeepEqual(resolved, []string{"octogee-alice-coach", "octogee-bob-coach"}) || len(agents.adds) != 2 || len(agents.gone) != 0 {
-		t.Fatalf("resolved %d identities, added %d agents, removed %v", len(resolved), len(agents.adds), agents.gone)
+		t.Fatalf("a healthy idle user must cost no lookups after the first; liveness comes from the socket deadline, not the broker: resolved %d identities, added %d agents, removed %v", len(resolved), len(agents.adds), agents.gone)
 	}
 
 	agents.needs["mm-octogee-bob-coach"] = true
@@ -269,5 +269,104 @@ func TestStartChatActivityDemandReportsAMountedUsersChat(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("no chat demand reported")
+	}
+}
+
+type silentMattermost struct {
+	server      *httptest.Server
+	mu          sync.Mutex
+	logins      int
+	pingEvery   time.Duration
+	connections []*ws.Conn
+}
+
+func newSilentMattermost(t *testing.T, pingEvery time.Duration) *silentMattermost {
+	m := &silentMattermost{pingEvery: pingEvery}
+	m.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := ws.Accept(w, r, ws.AcceptOptions{})
+		if err != nil {
+			return
+		}
+		if _, _, err := c.ReadMessage(); err != nil {
+			return
+		}
+		m.mu.Lock()
+		m.logins++
+		m.connections = append(m.connections, c)
+		m.mu.Unlock()
+		_ = c.WriteText(`{"status":"OK","seq_reply":1}`)
+		if m.pingEvery > 0 {
+			go func() {
+				for !c.IsClosed() {
+					time.Sleep(m.pingEvery)
+					_ = c.WritePing(nil)
+				}
+			}()
+		}
+		<-r.Context().Done()
+	}))
+	t.Cleanup(func() {
+		m.mu.Lock()
+		for _, c := range m.connections {
+			c.Terminate()
+		}
+		m.mu.Unlock()
+		m.server.Close()
+	})
+	return m
+}
+
+func (m *silentMattermost) loginCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.logins
+}
+
+func livenessReconciler(t *testing.T, m *silentMattermost, idle time.Duration) (*ChatActivityReconciler, *ChatActivityListeners, *int) {
+	users, path := writeMounted(t, wiredConfig("alice"), "alice")
+	listeners := NewChatActivityListeners(ChatActivityListenerConfig{
+		Dial:       MattermostChatActivityDialer(m.server.URL, idle),
+		OnActivity: func(ChatActivityReport) {},
+		Log:        func(string, string) {},
+		Backoff:    []time.Duration{time.Hour},
+	})
+	t.Cleanup(listeners.Stop)
+	lookups := new(int)
+	return &ChatActivityReconciler{
+		UsersDir: users, ConfigPath: path, Agents: listeners, Log: func(string, string) {},
+		Resolve: func(context.Context, string) (ChatActivityIdentity, bool, error) {
+			*lookups++
+			return ChatActivityIdentity{MMUserID: "coach-1", Token: "pat-" + string(rune('0'+*lookups))}, true, nil
+		},
+	}, listeners, lookups
+}
+
+func TestChatActivitySocketThatGoesSilentIsResolvedAndReconnected(t *testing.T) {
+	m := newSilentMattermost(t, 0)
+	r, listeners, lookups := livenessReconciler(t, m, 200*time.Millisecond)
+	r.Reconcile(context.Background())
+	waitFor(t, func() bool { return m.loginCount() == 1 })
+	waitFor(t, func() bool { return listeners.NeedsIdentity("coach-1") })
+	r.Reconcile(context.Background())
+	if *lookups != 2 {
+		t.Fatalf("lookups %d after a silent socket, want 2", *lookups)
+	}
+	waitFor(t, func() bool { return m.loginCount() == 2 })
+}
+
+func TestChatActivityPingedSocketStaysHealthyWithoutBrokerCalls(t *testing.T) {
+	m := newSilentMattermost(t, 40*time.Millisecond)
+	r, listeners, lookups := livenessReconciler(t, m, 200*time.Millisecond)
+	r.Reconcile(context.Background())
+	waitFor(t, func() bool { return m.loginCount() == 1 && !listeners.NeedsIdentity("coach-1") })
+	for range 10 {
+		time.Sleep(60 * time.Millisecond)
+		if listeners.NeedsIdentity("coach-1") {
+			t.Fatal("a socket receiving server pings was marked lost")
+		}
+		r.Reconcile(context.Background())
+	}
+	if *lookups != 1 || m.loginCount() != 1 {
+		t.Fatalf("healthy pinged socket: %d lookups, %d logins; want 1 and 1", *lookups, m.loginCount())
 	}
 }
