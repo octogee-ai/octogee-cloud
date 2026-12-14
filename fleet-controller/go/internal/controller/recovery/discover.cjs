@@ -8,11 +8,30 @@ const regularFile = file => {
   if (!stat.isFile() || stat.nlink !== 1 || fs.realpathSync(file) !== file) fail('noncanonical file ' + file);
   return stat;
 };
+function readConfig(file) {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const opened = fs.fstatSync(fd, { bigint: true });
+    const current = fs.lstatSync(file, { bigint: true });
+    if (!opened.isFile() || opened.nlink !== 1n || opened.dev !== current.dev || opened.ino !== current.ino ||
+        fs.realpathSync(file) !== file) fail('noncanonical serving config');
+    if (opened.size > 4n * 1024n * 1024n) fail('config exceeds discovery bound');
+    const bytes = Buffer.alloc(Number(opened.size) + 1);
+    let count = 0;
+    while (count < bytes.length) {
+      const read = fs.readSync(fd, bytes, count, bytes.length - count, null);
+      if (!read) break;
+      count += read;
+    }
+    if (BigInt(count) !== opened.size) fail('serving config changed during discovery');
+    return bytes.subarray(0, count);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
 function configuration(root) {
   const configPath = path.resolve(process.env.OPENCLAW_CONFIG_PATH || path.join(root, 'openclaw.json'));
-  regularFile(configPath);
-  if (fs.statSync(configPath).size > 4 * 1024 * 1024) fail('config exceeds discovery bound');
-  const configBytes = fs.readFileSync(configPath), config = JSON.parse(configBytes.toString('utf8'));
+  const configBytes = readConfig(configPath), config = JSON.parse(configBytes.toString('utf8'));
   if (config.agents?.ownership !== 'explicit' || !config.agents.entries || typeof config.agents.entries !== 'object' ||
       Array.isArray(config.agents.entries) || config.agents.list !== undefined) fail('canonical explicit agent entries required');
   if (config.session?.store !== undefined) fail('custom session discovery root requires operator review');
@@ -76,7 +95,7 @@ module.exports = function discover(input) {
     return { agentId, expected, file };
   });
   const identities = readIdentities(files);
-  if (!fs.readFileSync(configPath).equals(configBytes)) fail('serving config changed during discovery');
+  if (!readConfig(configPath).equals(configBytes)) fail('serving config changed during discovery');
   directory(agentsRoot);
   if (JSON.stringify(fs.readdirSync(agentsRoot).sort()) !== JSON.stringify(entries.map(entry => entry.name).sort())) fail('agent discovery roster changed');
   return { version: 1, podUid: input.podUid, agentIds: identities.map(identity => identity.agentId).sort() };

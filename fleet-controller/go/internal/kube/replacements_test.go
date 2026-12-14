@@ -45,3 +45,16 @@ func TestReplacementAtLoss(t *testing.T) {
 		})
 	}
 }
+
+func TestReplacementWindowKeepsNewestAndBoundsStorage(t *testing.T) {
+	old := &GatewayPodReplacements{RecentAt: make([]int64, 4096)}
+	for i := range old.RecentAt {
+		old.RecentAt[i] = int64(i)
+	}
+	previous := []GatewayPodPlacement{{UID: "first", ReplicaSetUID: strPtr("rs")}, {UID: "last", ReplicaSetUID: strPtr("rs")}}
+	diag := GatewayPodDiagnostics{ReplicaSets: []GatewayReplicaSetSummary{{UID: "rs", DesiredReplicas: 2}}}
+	_, next, _ := NewPodReplacementTracker(0).Reconcile(previous, old, diag, 5000)
+	if cap(next.RecentAt) > MaxRecentPodReplacements || len(next.RecentAt) != MaxRecentPodReplacements || next.RecentAt[0] != 4096-MaxRecentPodReplacements+2 || next.RecentAt[MaxRecentPodReplacements-1] != 5000 || next.Total != 2 || *next.LastVacatedPodUID != "last" || old.RecentAt[4095] != 4095 {
+		t.Fatalf("unexpected replacement history %+v", next)
+	}
+}

@@ -230,27 +230,31 @@ func (t *PodReplacementTracker) Reconcile(
 	if history == nil && len(losses) == 0 {
 		return placements, nil, nil
 	}
-	next := GatewayPodReplacements{RecentAt: []int64{}}
+	next := GatewayPodReplacements{}
+	// Fill the fixed window newest-first. Never copy the entire persisted
+	// history or allocate a second entry for losses outside the window.
+	recent := make([]int64, 0, MaxRecentPodReplacements)
+	for range min(len(losses), MaxRecentPodReplacements) {
+		recent = append(recent, now)
+	}
 	if history != nil {
 		next = *history
-		next.RecentAt = make([]int64, 0, len(history.RecentAt)+len(losses))
-		for _, ts := range history.RecentAt {
-			if ts > now-t.WindowMs {
-				next.RecentAt = append(next.RecentAt, ts)
+		for i := len(history.RecentAt) - 1; i >= 0 && len(recent) < MaxRecentPodReplacements; i-- {
+			if ts := history.RecentAt[i]; ts > now-t.WindowMs {
+				recent = append(recent, ts)
 			}
 		}
 	}
-	for _, lost := range losses {
-		next.Total++
-		next.RecentAt = append(next.RecentAt, now)
+	slices.Reverse(recent)
+	next.RecentAt = recent
+	if len(losses) > 0 {
+		lost := &losses[len(losses)-1]
+		next.Total += len(losses)
 		next.LastAt = &now
 		next.LastVacatedPodUID = &lost.UID
 		next.LastVacatedNodeName = lost.NodeName
 		next.LastVacatedInstanceID = lost.InstanceID
 		next.LastVacatedNodePool = lost.NodePool
-	}
-	if len(next.RecentAt) > MaxRecentPodReplacements {
-		next.RecentAt = next.RecentAt[len(next.RecentAt)-MaxRecentPodReplacements:]
 	}
 	return placements, &next, losses
 }

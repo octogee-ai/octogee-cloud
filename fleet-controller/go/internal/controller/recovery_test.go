@@ -4,6 +4,9 @@ import (
 	"encoding/json"
 	"maps"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -171,5 +174,43 @@ func testSourceRecovery(t *testing.T, db *platformstate.Store) {
 	check(e)
 	if root.RuntimeRestartFence != nil || root.DesiredRelease != 2 || *root.LiveRelease != 1 || number(nestedMap(cur.SourceRuntimeRecovery, "release")["release"]) != 2 {
 		t.Fatal("recovery receipt or release missing")
+	}
+}
+
+// The retained gateway runs this embedded driver against OpenClaw's own
+// SQLite anchor. Use the bundled format, including the read-only reopen.
+func TestRecoveryConfiguration(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("Node is required for the OpenClaw recovery fixture")
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), node, "-")
+	cmd.Env = append(os.Environ(), "OPENCLAW_STATE_DIR="+root, "OPENCLAW_CONFIG_PATH=", "POD_UID=pod")
+	cmd.Stdin = strings.NewReader(discoveryDriver + "\n" + `
+const assert = require('node:assert/strict');
+const root=process.env.OPENCLAW_STATE_DIR, agentId='octogee-alice-coach';
+const storeId='11111111-aaaa-bbbb-cccc-dddddddddddd';
+const dir=path.join(root,'agents',agentId,'agent');
+fs.mkdirSync(dir,{recursive:true});
+const db=new (require('node:sqlite').DatabaseSync)(path.join(dir,'openclaw-agent.sqlite'));
+db.exec("CREATE TABLE openclaw_engine_anchor(store_id TEXT,engine TEXT,schema TEXT)");
+db.prepare("INSERT INTO openclaw_engine_anchor VALUES(?, 'postgres', 'coach')").run(storeId);
+db.close();
+const file=path.join(root,'openclaw.json');
+fs.writeFileSync(file,JSON.stringify({agents:{ownership:'explicit',entries:{[agentId]:{}}}}));
+const read=()=>module.exports({podUid:'pod',stores:[{agentId,storeId,schema:'coach'}]});
+assert.deepEqual(read().agentIds,[agentId]);
+fs.truncateSync(file,4*1024*1024+1);
+assert.throws(read,/exceeds discovery bound/);
+fs.renameSync(file,file+'.old');
+fs.symlinkSync(file+'.old',file);
+assert.throws(read,/ELOOP|noncanonical/);
+`)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
 	}
 }
