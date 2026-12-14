@@ -344,6 +344,9 @@ func CORSMiddleware(allowedOrigins []string, next http.Handler) http.Handler {
 func DefaultMaxBodyBytes(r *http.Request) int64 {
 	path := r.URL.Path
 	switch {
+	case strings.HasPrefix(path, "/internal/agent-imports/plans/"), strings.HasPrefix(path, "/internal/agent-imports/records/"), strings.HasPrefix(path, "/internal/agent-imports/exports/records/"):
+		// Transfer previews include file inventories and Doctor diagnostics.
+		return 10 << 20
 	case strings.HasPrefix(path, "/internal/agent-imports/exports/snapshots/"):
 		return HugeExportBodyBytes
 	case strings.HasPrefix(path, "/internal/agent-imports/archives/"),

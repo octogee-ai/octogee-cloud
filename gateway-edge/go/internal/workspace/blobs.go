@@ -176,7 +176,7 @@ func isBlobObjectVersion(generation, storage string) bool {
 	return true
 }
 
-func (c *HTTPBrokerBlobClient) isUploadDestination(upload SignedBlobURL, u *url.URL) bool {
+func (c *HTTPBrokerBlobClient) isBlobDestination(upload SignedBlobURL, u *url.URL) bool {
 	if u.User != nil {
 		return false
 	}
@@ -203,7 +203,7 @@ func (c *HTTPBrokerBlobClient) assertUploadCapability(upload SignedBlobURL, gcsP
 	if upload.Storage == "s3" {
 		writeOnce = upload.RequiredHeaders["if-none-match"] == "*"
 	}
-	if upload.GCSPath != gcsPath || upload.Method != http.MethodPut || !c.isUploadDestination(upload, u) || !writeOnce ||
+	if upload.GCSPath != gcsPath || upload.Method != http.MethodPut || !c.isBlobDestination(upload, u) || !writeOnce ||
 		upload.RequiredHeaders["content-md5"] != md5Hash || upload.RequiredHeaders["content-length"] != strconv.FormatInt(size, 10) {
 		return errors.New("project asset upload identity mismatch")
 	}
@@ -346,7 +346,11 @@ func (c *HTTPBrokerBlobClient) ManifestReadURL(ctx context.Context, slug, projec
 		body["projectSlug"] = projectSlug
 	}
 	var out SignedBlobURL
-	err = c.brokerPost(ctx, "materialization/manifest/read-url", body, hdrs, &out)
+	route := "manifest/read-url"
+	if projectSlug != "" {
+		route = "materialization/" + route
+	}
+	err = c.brokerPost(ctx, route, body, hdrs, &out)
 	return out, err
 }
 
@@ -920,57 +924,112 @@ func VerifyPinnedWorkspaceBlobs(ctx context.Context, client BrokerBlobClient, ht
 		httpClient = http.DefaultClient
 	}
 	for relPath, entry := range manifest {
-		if entry.Size > MaxMaterializedBytes {
-			return errors.New("pinned workspace blob exceeds object size limit")
-		}
-		reqPath := relPath
-		workspace := true
-		if project != "" {
-			reqPath = "projects/" + project + "/" + relPath
-			workspace = false
-		}
-		signed, err := client.MaterializationReadURL(ctx, slug, reqPath, entry.Size, entry.SHA256, workspace)
-		if err != nil {
+		if err := readPinnedBlob(ctx, client, httpClient, slug, project, relPath, entry, io.Discard); err != nil {
 			return err
-		}
-		if signed.Download.GCSPath != entry.GCSPath || signed.Download.Method != http.MethodGet ||
-			signed.Size != entry.Size || !isBlobObjectVersion(signed.Generation, signed.Download.Storage) ||
-			!base64MD5Re.MatchString(signed.MD5Hash) {
-			return errors.New("project blob broker identity mismatch")
-		}
-		dlReq, err := http.NewRequestWithContext(ctx, http.MethodGet, signed.Download.URL, nil)
-		if err != nil {
-			return err
-		}
-		dlResp, err := httpClient.Do(dlReq)
-		if err != nil {
-			return err
-		}
-		genHdr := "x-goog-generation"
-		if signed.Download.Storage == "s3" {
-			genHdr = "x-amz-version-id"
-		}
-		if dlResp.StatusCode < 200 || dlResp.StatusCode >= 300 {
-			_ = dlResp.Body.Close()
-			return fmt.Errorf("project blob download failed: %d", dlResp.StatusCode)
-		}
-		if dlResp.Header.Get(genHdr) != signed.Generation {
-			_ = dlResp.Body.Close()
-			return errors.New("project blob generation changed")
-		}
-		hMD5 := md5.New()
-		h256 := sha256.New()
-		n, err := io.Copy(io.MultiWriter(hMD5, h256), io.LimitReader(dlResp.Body, signed.Size+1))
-		_ = dlResp.Body.Close()
-		if err != nil {
-			return err
-		}
-		if n != signed.Size || base64.StdEncoding.EncodeToString(hMD5.Sum(nil)) != signed.MD5Hash {
-			return errors.New("project blob size or checksum mismatch")
-		}
-		if entry.SHA256 != "" && hex.EncodeToString(h256.Sum(nil)) != entry.SHA256 {
-			return errors.New("project blob content hash mismatch")
 		}
 	}
 	return nil
+}
+
+// Export and restore verify the same object version and checksums before using its contents.
+func (c *HTTPBrokerBlobClient) ReadPinnedBlob(ctx context.Context, slug, project, name string, entry ManifestEntry) ([]byte, error) {
+	var b bytes.Buffer
+	if err := readPinnedBlob(ctx, c, c.httpClient(), slug, project, name, entry, &b); err != nil {
+		return nil, err
+	}
+	return b.Bytes(), nil
+}
+
+func readPinnedBlob(ctx context.Context, client BrokerBlobClient, httpClient *http.Client, slug, project, relPath string, entry ManifestEntry, output io.Writer) error {
+	if entry.Size > MaxMaterializedBytes {
+		return errors.New("pinned workspace blob exceeds object size limit")
+	}
+	reqPath := relPath
+	workspace := true
+	if project != "" {
+		reqPath = "projects/" + project + "/" + relPath
+		workspace = false
+	}
+	signed, err := client.MaterializationReadURL(ctx, slug, reqPath, entry.Size, entry.SHA256, workspace)
+	if err != nil {
+		return err
+	}
+	if signed.Download.GCSPath != entry.GCSPath || signed.Download.Method != http.MethodGet ||
+		signed.Size != entry.Size || !isBlobObjectVersion(signed.Generation, signed.Download.Storage) ||
+		!base64MD5Re.MatchString(signed.MD5Hash) {
+		return errors.New("project blob broker identity mismatch")
+	}
+	dlReq, err := http.NewRequestWithContext(ctx, http.MethodGet, signed.Download.URL, nil)
+	if err != nil {
+		return err
+	}
+	if c, ok := client.(*HTTPBrokerBlobClient); ok && !c.isBlobDestination(signed.Download, dlReq.URL) {
+		return errors.New("workspace blob destination mismatch")
+	}
+	noRedirect := *httpClient
+	noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	dlResp, err := noRedirect.Do(dlReq)
+	if err != nil {
+		return err
+	}
+	genHdr := "x-goog-generation"
+	if signed.Download.Storage == "s3" {
+		genHdr = "x-amz-version-id"
+	}
+	if dlResp.StatusCode < 200 || dlResp.StatusCode >= 300 {
+		_ = dlResp.Body.Close()
+		return fmt.Errorf("project blob download failed: %d", dlResp.StatusCode)
+	}
+	if dlResp.Header.Get(genHdr) != signed.Generation {
+		_ = dlResp.Body.Close()
+		return errors.New("project blob generation changed")
+	}
+	hMD5 := md5.New()
+	h256 := sha256.New()
+	n, err := io.Copy(io.MultiWriter(hMD5, h256, output), io.LimitReader(dlResp.Body, signed.Size+1))
+	_ = dlResp.Body.Close()
+	if err != nil {
+		return err
+	}
+	if n != signed.Size || base64.StdEncoding.EncodeToString(hMD5.Sum(nil)) != signed.MD5Hash {
+		return errors.New("project blob size or checksum mismatch")
+	}
+	if entry.SHA256 != "" && hex.EncodeToString(h256.Sum(nil)) != entry.SHA256 {
+		return errors.New("project blob content hash mismatch")
+	}
+	return nil
+}
+
+func (c *HTTPBrokerBlobClient) ReadExportManifest(ctx context.Context, slug, project string) (Manifest, error) {
+	key := "customers/" + slug + "/"
+	if project != "" {
+		key += "projects/" + project + "/"
+	}
+	key += ManifestObjectSuffix
+	signed, err := c.ManifestReadURL(ctx, slug, project)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, signed.URL, nil)
+	if err != nil || signed.Method != http.MethodGet || signed.GCSPath != key || !c.isBlobDestination(signed, req.URL) {
+		return nil, errors.New("workspace manifest destination mismatch")
+	}
+	client := *c.httpClient()
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return Manifest{}, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("workspace manifest read failed: %d", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, MaxManifestBytes+1))
+	if err != nil || len(raw) > MaxManifestBytes {
+		return nil, errors.New("invalid workspace manifest")
+	}
+	return ParseManifest(key, string(raw))
 }

@@ -12,6 +12,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 )
 
@@ -324,6 +325,10 @@ func (m *mockReleaseStore) GetPlatformReleaseImageTag(_ context.Context) (string
 	return "", nil
 }
 
+type mockReaperBlobs struct{ fleetbroker.BlobStore }
+
+func (mockReaperBlobs) DeletePrefix(context.Context, string) error { return nil }
+
 type mockReaperStore struct {
 	recs    []platformstate.AgentImportRecord
 	deleted []string
@@ -367,15 +372,21 @@ func TestOpenClawReleaseAndAgentImportReaper(t *testing.T) {
 	reapStore := &mockReaperStore{
 		recs: []platformstate.AgentImportRecord{{UID: "u1", ImportID: "imp1", Kind: "import", Slug: &slug}},
 	}
-	reapHandler := NewAgentImportReaperHandler(AgentImportReaperDeps{
+	reapDeps := AgentImportReaperDeps{
 		Store:       reapStore,
 		BearerToken: "reap-secret",
 		Now:         func() time.Time { return time.Unix(1700000000, 0) },
-	})
+	}
 	reqReap := httptest.NewRequest(http.MethodPost, "/", nil)
 	reqReap.Header.Set("Authorization", "Bearer reap-secret")
 	recReap := httptest.NewRecorder()
-	reapHandler.ServeHTTP(recReap, reqReap)
+	NewAgentImportReaperHandler(reapDeps).ServeHTTP(recReap, reqReap)
+	if recReap.Code != 503 || len(reapStore.deleted) != 0 {
+		t.Fatal("lost receipt with unavailable blob storage")
+	}
+	reapDeps.Blobs = mockReaperBlobs{}
+	recReap = httptest.NewRecorder()
+	NewAgentImportReaperHandler(reapDeps).ServeHTTP(recReap, reqReap)
 	if recReap.Code != http.StatusOK || len(reapStore.deleted) != 1 {
 		t.Fatalf("agent-import-reaper failed: %d body=%s deleted=%v", recReap.Code, recReap.Body.String(), reapStore.deleted)
 	}

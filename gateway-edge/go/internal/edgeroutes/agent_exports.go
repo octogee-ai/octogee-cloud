@@ -54,7 +54,8 @@ var exportChangedPreviewErrors = map[string]bool{
 }
 
 var exportPreviewUnavailableErrors = map[string]bool{
-	"Choose an existing writable GitHub repository":                                                           true,
+	"destination path conflict":                     true,
+	"Choose an existing writable GitHub repository": true,
 	"Choose an existing repository with a commit on its default branch; empty repositories are not supported": true,
 	"repository is too large for a complete conflict preview":                                                 true,
 	"authored export exceeds capture limit":                                                                   true,
@@ -85,14 +86,11 @@ type AgentExportsConfig struct {
 }
 
 func AuthoredAgentPath(name string, defaultAgentWorkspace bool) bool {
-	if name == "" || strings.Contains(name, "..") || strings.HasPrefix(name, "/") || strings.ContainsRune(name, '\\') {
+	if !allowedImportWorkspacePath(name) {
 		return false
 	}
 	parts := strings.Split(name, "/")
-	if defaultAgentWorkspace && strings.ToLower(parts[0]) == "projects" {
-		return false
-	}
-	if parts[0] == ".git" {
+	if defaultAgentWorkspace && strings.EqualFold(parts[0], "projects") {
 		return false
 	}
 	for _, p := range parts {
@@ -169,6 +167,24 @@ func CanonicalExportJSON(val any) ([]byte, error) {
 }
 
 func ExportDigest(val any) (string, error) {
+	// Hash file lists one item at a time. A full capture can carry 128 MiB
+	// before base64 and must not round-trip the entire array through maps.
+	if files, ok := val.([]AgentExportFile); ok && files != nil {
+		h := sha256.New()
+		h.Write([]byte("["))
+		for i, f := range files {
+			if i > 0 {
+				h.Write([]byte(","))
+			}
+			b, err := json.Marshal(f)
+			if err != nil {
+				return "", err
+			}
+			h.Write(b)
+		}
+		h.Write([]byte("]"))
+		return hex.EncodeToString(h.Sum(nil)), nil
+	}
 	b, err := CanonicalExportJSON(val)
 	if err != nil {
 		return "", err
@@ -177,12 +193,13 @@ func ExportDigest(val any) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
+// Field order is canonical JSON order, checked by TestExportFileDigest.
 type AgentExportFile struct {
-	Path    string `json:"path"`
 	Content string `json:"content"`
+	Mode    string `json:"mode"`
+	Path    string `json:"path"`
 	SHA256  string `json:"sha256"`
 	Size    int    `json:"size"`
-	Mode    string `json:"mode"`
 }
 
 type AgentExportSnapshot struct {
@@ -192,20 +209,24 @@ type AgentExportSnapshot struct {
 }
 
 func CaptureLocalExportFiles(root string, defaultAgentWorkspace bool) ([]AgentExportFile, error) {
-	var files []AgentExportFile
+	dir, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	return capturePinnedFiles(dir, defaultAgentWorkspace)
+}
+
+func capturePinnedFiles(dir *os.Root, defaultAgentWorkspace bool) ([]AgentExportFile, error) {
+	files := []AgentExportFile{}
 	var totalBytes int
-	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	err := fs.WalkDir(dir.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if p == root {
+		if rel == "." {
 			return nil
 		}
-		rel, relErr := filepath.Rel(root, p)
-		if relErr != nil {
-			return relErr
-		}
-		rel = filepath.ToSlash(rel)
 		if !AuthoredAgentPath(rel, defaultAgentWorkspace) {
 			if d.IsDir() {
 				return filepath.SkipDir
@@ -225,12 +246,25 @@ func CaptureLocalExportFiles(root string, defaultAgentWorkspace bool) ([]AgentEx
 		if info.Size() > maxAgentExportFileBytes {
 			return errors.New("authored file exceeds export size limit")
 		}
-		b, err := os.ReadFile(p)
+		file, err := dir.Open(rel)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		before, err := file.Stat()
+		if err != nil || !before.Mode().IsRegular() || !os.SameFile(before, info) {
+			return errors.New("authored file changed during capture")
+		}
+		b, err := io.ReadAll(io.LimitReader(file, maxAgentExportFileBytes+1))
 		if err != nil {
 			return err
 		}
 		if len(b) > maxAgentExportFileBytes {
 			return errors.New("authored file exceeds export size limit")
+		}
+		after, err := file.Stat()
+		if err != nil || !os.SameFile(after, before) || before.Mode() != after.Mode() || !before.ModTime().Equal(after.ModTime()) || int64(len(b)) != before.Size() || after.Size() != before.Size() {
+			return errors.New("authored file changed during capture")
 		}
 		totalBytes += len(b)
 		if totalBytes > maxAgentExportTotalBytes || len(files) >= maxAgentExportFiles {
@@ -331,7 +365,41 @@ func (rt *defaultAgentExportRuntime) captureSnapshot(ctx context.Context, source
 	if !ok || dir == "" {
 		return nil, errors.New("agent workspace is not available on this gateway")
 	}
-	files, err := CaptureLocalExportFiles(dir, proj == "")
+	if err := rt.assertExportSource(ctx, source); err != nil {
+		return nil, err
+	}
+	pinned, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer pinned.Close()
+	rootStat, err := pinned.Stat(".")
+	if err != nil {
+		return nil, err
+	}
+	release, ok := workspace.AcquireWorkspaceMutationLease(dir)
+	if !ok {
+		return nil, errors.New("workspace mutation is in progress")
+	}
+	defer release()
+	client := &workspace.HTTPBrokerBlobClient{BaseURL: rt.store.baseURL, Client: rt.store.httpClient, Getenv: rt.getenv}
+	assets, err := readExportAssets(ctx, client, dir, slug, proj)
+	if err != nil {
+		return nil, err
+	}
+	assetID, err := ExportDigest(assets)
+	if err != nil {
+		return nil, err
+	}
+	local, err := capturePinnedFiles(pinned, proj == "")
+	if err != nil {
+		return nil, err
+	}
+	localDigest, err := ExportDigest(local)
+	if err != nil {
+		return nil, err
+	}
+	files, err := mergeExportAssets(ctx, client, slug, proj, local, assets)
 	if err != nil {
 		return nil, err
 	}
@@ -368,7 +436,29 @@ func (rt *defaultAgentExportRuntime) captureSnapshot(ctx context.Context, source
 	if err != nil {
 		return nil, err
 	}
-	assetID, _ := ExportDigest(map[string]any{"manifest": map[string]any{}, "deleted": []string{}})
+	again, err := readExportAssets(ctx, client, dir, slug, proj)
+	if err != nil {
+		return nil, err
+	}
+	fresh, err := capturePinnedFiles(pinned, proj == "")
+	if err != nil {
+		return nil, err
+	}
+	localCheck, err := ExportDigest(fresh)
+	if err != nil {
+		return nil, err
+	}
+	assetCheck, err := ExportDigest(again)
+	if err != nil || assetCheck != assetID || localCheck != localDigest {
+		return nil, errors.New("authored workspace changed during capture")
+	}
+	current, err := os.Lstat(dir)
+	if err != nil || !os.SameFile(current, rootStat) {
+		return nil, errors.New("authored workspace directory identity changed")
+	}
+	if err := rt.assertExportSource(ctx, source); err != nil {
+		return nil, err
+	}
 	return &AgentExportSnapshot{
 		Files:         files,
 		Digest:        digest,
@@ -396,14 +486,19 @@ func (rt *defaultAgentExportRuntime) githubJSON(ctx context.Context, method, raw
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
 	}
-	resp, err := client.Do(req)
+	noRedirect := *client
+	noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := noRedirect.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	if err != nil {
+		return nil, err
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("GitHub API %d: %s", resp.StatusCode, string(raw))
+		return nil, fmt.Errorf("GitHub API %d", resp.StatusCode)
 	}
 	var out map[string]any
 	if len(raw) > 0 {
@@ -458,26 +553,32 @@ func (rt *defaultAgentExportRuntime) Preview(ctx context.Context, agentID, owner
 	}
 	treeObj, _ := toMap(commitData["tree"])
 	treeSHA, _ := treeObj["sha"].(string)
+	if !gitSHARe.MatchString(treeSHA) {
+		return nil, errors.New("GitHub returned invalid object identity")
+	}
 	treeList, err := rt.githubJSON(ctx, http.MethodGet, repoBase+"/git/trees/"+treeSHA+"?recursive=1", tok, nil)
 	if err != nil {
 		return nil, err
 	}
-	if treeList["truncated"] == true {
+	destFilesRaw, ok := treeList["tree"].([]any)
+	if treeList["truncated"] == true || !ok {
 		return nil, errors.New("repository is too large for a complete conflict preview")
 	}
-	destFilesRaw, _ := treeList["tree"].([]any)
-	destByPath := make(map[string]bool)
-	for _, df := range destFilesRaw {
-		dm, _ := toMap(df)
-		if dp, ok := dm["path"].(string); ok {
-			destByPath[dp] = true
-		}
+	if err := rt.assertExportSource(ctx, src); err != nil {
+		return nil, err
 	}
 	changes := make([]map[string]any, 0, len(snap.Files))
 	for _, f := range snap.Files {
 		act := "add"
-		if destByPath[f.Path] {
-			act = "overwrite"
+		for _, df := range destFilesRaw {
+			dm, _ := toMap(df)
+			path, _ := dm["path"].(string)
+			if path == "" || strings.HasPrefix(path, f.Path+"/") || strings.HasPrefix(f.Path, path+"/") && dm["type"] != "tree" || path == f.Path && (dm["type"] != "blob" || dm["mode"] != "100644" && dm["mode"] != "100755") {
+				return nil, errors.New("destination path conflict")
+			}
+			if path == f.Path {
+				act = "overwrite"
+			}
 		}
 		changes = append(changes, map[string]any{"path": f.Path, "action": act, "size": f.Size})
 	}
@@ -528,40 +629,39 @@ func (rt *defaultAgentExportRuntime) Preview(ctx context.Context, agentID, owner
 	return record, nil
 }
 
-func (rt *defaultAgentExportRuntime) Apply(ctx context.Context, id, approvalHash string) (any, error) {
-	rawRec, err := rt.store.ExportRequest(ctx, http.MethodGet, "/exports/records/"+url.PathEscape(id), nil, nil)
+func (rt *defaultAgentExportRuntime) assertExportSource(ctx context.Context, source map[string]any) error {
+	id, _ := source["agentId"].(string)
+	current, err := rt.authorizeExportSource(ctx, id)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	rec, ok := toMap(rawRec)
-	if !ok || rec["kind"] != "authored-agent-export" || rec["id"] != id || rec["approvalHash"] != approvalHash {
-		return nil, errors.New("invalid authored export approval")
+	currentHash, err := ExportDigest(current)
+	originalHash, origErr := ExportDigest(source)
+	if err != nil || origErr != nil || currentHash != originalHash || source["gatewayId"] != rt.store.gatewayID {
+		return errors.New("authored export source authority changed")
 	}
-	if rec["status"] == "complete" {
-		return rec, nil
-	}
-	src, _ := toMap(rec["source"])
-	dest, _ := toMap(rec["destination"])
-	agentID, _ := src["agentId"].(string)
-	if _, err := rt.authorizeExportSource(ctx, agentID); err != nil {
-		return nil, err
-	}
-	curSnap, err := rt.captureSnapshot(ctx, src)
-	if err != nil {
-		return nil, err
-	}
-	if curSnap.Digest != rec["sourceDigest"] || curSnap.AssetIdentity != rec["assetIdentity"] {
-		return nil, errors.New("authored export source content changed; preview again")
-	}
-	tok, err := rt.store.ReadGithubToken(ctx)
-	if err != nil || tok == "" {
-		return nil, &AgentImportError{Code: "github_not_connected", Message: "Connect GitHub in Connections, then choose your repository."}
-	}
-	owner, _ := dest["owner"].(string)
-	repo, _ := dest["repo"].(string)
-	branch, _ := dest["branch"].(string)
-	repoBase := fmt.Sprintf("https://api.github.com/repos/%s/%s", url.PathEscape(owner), url.PathEscape(repo))
+	return nil
+}
 
+func (rt *defaultAgentExportRuntime) savedExport(ctx context.Context, id string, rec map[string]any) (*AgentExportSnapshot, error) {
+	resp, err := rt.store.request(ctx, http.MethodGet, "/exports/snapshots/"+id, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var snap AgentExportSnapshot
+	dec := json.NewDecoder(io.LimitReader(resp.Body, 180<<20))
+	if resp.StatusCode != 200 || dec.Decode(&snap) != nil || dec.Decode(new(any)) != io.EOF || len(snap.Files) > maxAgentExportFiles || snap.Digest != rec["sourceDigest"] || snap.AssetIdentity != rec["assetIdentity"] {
+		return nil, errors.New("authored export snapshot changed")
+	}
+	digest, err := ExportDigest(snap.Files)
+	if err != nil || digest != snap.Digest {
+		return nil, errors.New("authored export snapshot changed")
+	}
+	return &snap, nil
+}
+
+func (rt *defaultAgentExportRuntime) prepareExport(ctx context.Context, repoBase, tok, id string, rec, dest map[string]any, curSnap *AgentExportSnapshot) (string, error) {
 	treeItems := make([]map[string]any, 0, len(curSnap.Files))
 	for _, f := range curSnap.Files {
 		blobResp, err := rt.githubJSON(ctx, http.MethodPost, repoBase+"/git/blobs", tok, map[string]any{
@@ -569,7 +669,10 @@ func (rt *defaultAgentExportRuntime) Apply(ctx context.Context, id, approvalHash
 			"encoding": "base64",
 		})
 		if err != nil {
-			return nil, err
+			return "", err
+		}
+		if sha, _ := blobResp["sha"].(string); !gitSHARe.MatchString(sha) {
+			return "", errors.New("invalid export blob identity")
 		}
 		treeItems = append(treeItems, map[string]any{
 			"path": f.Path,
@@ -583,7 +686,10 @@ func (rt *defaultAgentExportRuntime) Apply(ctx context.Context, id, approvalHash
 		"tree":      treeItems,
 	})
 	if err != nil {
-		return nil, err
+		return "", err
+	}
+	if sha, _ := treeResp["sha"].(string); !gitSHARe.MatchString(sha) {
+		return "", errors.New("invalid export tree identity")
 	}
 	author := map[string]any{"name": "Octogee", "email": "exports@octogee.com", "date": rec["createdAt"]}
 	commitResp, err := rt.githubJSON(ctx, http.MethodPost, repoBase+"/git/commits", tok, map[string]any{
@@ -594,27 +700,173 @@ func (rt *defaultAgentExportRuntime) Apply(ctx context.Context, id, approvalHash
 		"committer": author,
 	})
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	commitSHA, _ := commitResp["sha"].(string)
-	if _, err := rt.githubJSON(ctx, http.MethodPatch, repoBase+"/git/refs/heads/"+url.PathEscape(branch), tok, map[string]any{
-		"sha":   commitSHA,
-		"force": false,
-	}); err != nil {
+
+	if !gitSHARe.MatchString(commitSHA) {
+		return "", errors.New("invalid export commit identity")
+	}
+	return commitSHA, nil
+}
+
+func (rt *defaultAgentExportRuntime) readExportHead(ctx context.Context, repoBase, tok, branch string) (string, error) {
+	meta, err := rt.githubJSON(ctx, http.MethodGet, repoBase, tok, nil)
+	if err != nil {
+		return "", err
+	}
+	perms, _ := toMap(meta["permissions"])
+	if meta["default_branch"] != branch || meta["archived"] == true || meta["disabled"] == true || perms["push"] != true {
+		return "", errors.New("export repository permission or default branch changed")
+	}
+	ref, err := rt.githubJSON(ctx, http.MethodGet, repoBase+"/git/ref/heads/"+url.PathEscape(branch), tok, nil)
+	if err != nil {
+		return "", err
+	}
+	obj, _ := toMap(ref["object"])
+	sha, _ := obj["sha"].(string)
+	if !gitSHARe.MatchString(sha) {
+		return "", errors.New("GitHub returned invalid object identity")
+	}
+	return sha, nil
+}
+
+func (rt *defaultAgentExportRuntime) Apply(ctx context.Context, id, approvalHash string) (any, error) {
+	invalid := errors.New("invalid authored export approval")
+	if !exportIDRe.MatchString(id) || !exportApprovalHashRe.MatchString(approvalHash) {
+		return nil, invalid
+	}
+	path := "/exports/records/" + id
+	raw, err := rt.store.ExportRequest(ctx, http.MethodGet, path, nil, nil)
+	if err != nil {
 		return nil, err
 	}
-	rec["expectedCommit"] = commitSHA
-	rec["status"] = "complete"
-	rec["updatedAt"] = time.Now().UTC().Format(time.RFC3339Nano)
-	rec["commitUrl"] = fmt.Sprintf("https://github.com/%s/%s/commit/%s", owner, repo, commitSHA)
-	recBytes, _ := json.Marshal(rec)
-	if _, err := rt.store.ExportRequest(ctx, http.MethodPut, "/exports/records/"+id, map[string]string{"content-type": "application/json"}, recBytes); err != nil {
+	rec, ok := toMap(raw)
+	if !ok || rec["kind"] != "authored-agent-export" || rec["id"] != id || rec["approvalHash"] != approvalHash {
+		return nil, invalid
+	}
+	payload := map[string]any{}
+	for _, k := range []string{"kind", "id", "uid", "slug", "gatewayId", "source", "destination", "changes", "sourceDigest", "assetIdentity", "createdAt"} {
+		payload[k] = rec[k]
+	}
+	if hash, err := ExportDigest(payload); err != nil || hash != approvalHash {
+		return nil, invalid
+	}
+	if rec["status"] == "complete" {
+		return rec, nil
+	}
+	src, _ := toMap(rec["source"])
+	dest, _ := toMap(rec["destination"])
+	expected, _ := rec["expectedCommit"].(string)
+	owner, _ := dest["owner"].(string)
+	repo, _ := dest["repo"].(string)
+	branch, _ := dest["branch"].(string)
+	tree, _ := dest["tree"].(string)
+	parent, _ := dest["head"].(string)
+	if !ghOwnerRe.MatchString(owner) || !ghRepoRe.MatchString(repo) || repo == "." || repo == ".." || branch == "" || !gitSHARe.MatchString(tree) || !gitSHARe.MatchString(parent) {
+		return nil, invalid
+	}
+	if !(rec["status"] == "previewed" && rec["expectedCommit"] == nil || rec["status"] == "publishing" && gitSHARe.MatchString(expected)) {
+		return nil, invalid
+	}
+	repoBase := "https://api.github.com/repos/" + owner + "/" + repo
+	tok, err := rt.store.ReadGithubToken(ctx)
+	if err != nil {
 		return nil, err
 	}
-	return rec, nil
+	if tok == "" {
+		return nil, &AgentImportError{Code: "github_not_connected", Message: "Connect GitHub in Connections, then choose your repository."}
+	}
+	complete := func() (any, error) {
+		rec["status"], rec["updatedAt"] = "complete", time.Now().UTC().Format(time.RFC3339Nano)
+		rec["commitUrl"] = "https://github.com/" + owner + "/" + repo + "/commit/" + expected
+		if err := rt.store.jsonPut(ctx, path, rec); err != nil {
+			return nil, err
+		}
+		return rec, nil
+	}
+	// A lost acknowledgement may outlive the preview or the original assignment.
+	if expected != "" {
+		head, err := rt.readExportHead(ctx, repoBase, tok, branch)
+		if err != nil {
+			return nil, err
+		}
+		if head == expected {
+			return complete()
+		}
+	}
+	created, _ := rec["createdAt"].(string)
+	at, err := time.Parse(time.RFC3339Nano, created)
+	if err != nil || !at.Add(24*time.Hour).After(time.Now()) {
+		return nil, errors.New("authored export preview expired")
+	}
+	if err := rt.assertExportSource(ctx, src); err != nil {
+		return nil, err
+	}
+	current, err := rt.captureSnapshot(ctx, src)
+	if err != nil {
+		return nil, err
+	}
+	if current.Digest != rec["sourceDigest"] || current.AssetIdentity != rec["assetIdentity"] {
+		return nil, errors.New("authored export source content changed; preview again")
+	}
+	snap, err := rt.savedExport(ctx, id, rec)
+	if err != nil {
+		return nil, err
+	}
+	head, err := rt.readExportHead(ctx, repoBase, tok, branch)
+	if err != nil {
+		return nil, err
+	}
+	if head != parent {
+		return nil, errors.New("destination changed; preview again")
+	}
+	if err := rt.assertExportSource(ctx, src); err != nil {
+		return nil, err
+	}
+	if expected == "" {
+		expected, err = rt.prepareExport(ctx, repoBase, tok, id, rec, dest, snap)
+		if err != nil {
+			return nil, err
+		}
+		rec["status"], rec["expectedCommit"], rec["updatedAt"] = "publishing", expected, time.Now().UTC().Format(time.RFC3339Nano)
+		if err := rt.store.jsonPut(ctx, path, rec); err != nil {
+			return nil, err
+		}
+	}
+	tok, err = rt.store.ReadGithubToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if tok == "" {
+		return nil, &AgentImportError{Code: "github_not_connected", Message: "Reconnect GitHub before exporting"}
+	}
+	head, err = rt.readExportHead(ctx, repoBase, tok, branch)
+	if err != nil {
+		return nil, err
+	}
+	if head != parent {
+		return nil, errors.New("destination changed before publication; preview again")
+	}
+	if err := rt.assertExportSource(ctx, src); err != nil {
+		return nil, err
+	}
+	// The observed branch is authoritative even when the write response is lost.
+	_, publishErr := rt.githubJSON(ctx, http.MethodPatch, repoBase+"/git/refs/heads/"+url.PathEscape(branch), tok, map[string]any{"sha": expected, "force": false})
+	head, err = rt.readExportHead(ctx, repoBase, tok, branch)
+	if err != nil || head != expected {
+		if publishErr != nil {
+			return nil, publishErr
+		}
+		return nil, &AgentImportError{Code: "export_unconfirmed", Message: "Export publication is not confirmed"}
+	}
+	return complete()
 }
 
 func writeExportError(w http.ResponseWriter, err error) {
+	if errors.Is(err, context.DeadlineExceeded) {
+		err = &AgentImportError{Code: "export_unconfirmed", Message: "Export deadline reached"}
+	}
 	msg := err.Error()
 	if exportChangedPreviewErrors[msg] {
 		writeJSON(w, http.StatusConflict, map[string]string{
@@ -683,6 +935,9 @@ func NewAgentExportsHandler(cfg AgentExportsConfig) http.Handler {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
 			return
 		}
+		ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+		defer cancel()
+		r = r.WithContext(ctx)
 		rt := createRuntime(gwID, authHeader)
 		p := r.URL.Path
 		switch {

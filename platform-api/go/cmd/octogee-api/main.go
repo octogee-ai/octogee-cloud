@@ -661,12 +661,10 @@ func main() {
 		Logger: logger,
 	})))
 
-	routesMux.Handle("/api/agent-import-reaper/", stripMount("/api/agent-import-reaper", internalroutes.NewAgentImportReaperHandler(internalroutes.AgentImportReaperDeps{
-		Store:       &reaperStoreAdapter{store: store},
-		Blobs:       blobs,
-		BearerToken: strings.TrimSpace(os.Getenv("AGENT_IMPORT_REAPER_BEARER_TOKEN")),
-		Logger:      logger,
-	})))
+	mountImportReaper(routesMux, internalroutes.AgentImportReaperDeps{
+		Store: &reaperStoreAdapter{store: store}, Blobs: blobs, Logger: logger,
+		BearerToken: firstNonEmptyEnv("AGENT_IMPORT_REAPER_BEARER_TOKEN", "SOCIAL_NOTIFICATION_BEARER_TOKEN"),
+	})
 
 	routesMux.Handle("/internal/model-keys/", stripMount("/internal/model-keys", brokers.NewModelKeyIssuerHandler(brokers.ModelKeyIssuerDeps{
 		Tokens:      tokenStore,
@@ -707,10 +705,22 @@ func main() {
 	routesMux.Handle("/internal/owner-automations/", stripMount("/internal/owner-automations", brokers.NewOwnerAutomationAuthorizationBrokerHandler(authDeps)))
 	routesMux.Handle("/internal/channel-agent-readiness/", stripMount("/internal/channel-agent-readiness", middleware.RequireAuthenticatedUser(userVerifier, brokers.NewChannelReadinessAuthorizationBrokerHandler(authDeps))))
 
-	routesMux.Handle("/internal/agent-imports/", stripMount("/internal/agent-imports", middleware.RequireAuthenticatedUser(userVerifier, brokers.NewAgentImportBrokerHandler(brokers.AgentImportDeps{
-		Store: &agentImportStoreAdapter{store: store},
-		Blobs: blobs,
-	}))))
+	imports := brokers.AgentImportDeps{Store: &agentImportStoreAdapter{store: store}, DB: store, Blobs: blobs, Features: featurePolicy}
+	imports.BindProduct(productModelAccess, chatHost)
+	imports.ReadGithubToken = func(ctx context.Context, uid string) (string, error) {
+		token, _, err := connectorReader.ReadFreshToken(ctx, uid, "github")
+		return token, err
+	}
+	imports.ListGithubRepos = platformDeps.ListGithubSources
+	imports.ReadGithubSize = func(ctx context.Context, owner, repo, token string) (int64, error) {
+		body, status, err := platformDeps.Github.GetRepo(ctx, owner, repo, token)
+		size, ok := body["size"].(float64)
+		if err != nil || status != 200 || !ok || size < 0 || size >= 1<<53 || size != float64(int64(size)) {
+			return 0, errors.New("GitHub repository size unavailable")
+		}
+		return int64(size), nil
+	}
+	routesMux.Handle("/internal/agent-imports/", stripMount("/internal/agent-imports", middleware.RequireAuthenticatedUser(userVerifier, brokers.NewAgentImportBrokerHandler(imports))))
 
 	credProtected := &gatewayAndSidecarMux{
 		next: routesMux,
@@ -947,8 +957,8 @@ type reaperStoreAdapter struct {
 	store *platformstate.Store
 }
 
-func (a *reaperStoreAdapter) ListExpiredAgentImports(_ context.Context, _ int64, _ int) ([]platformstate.AgentImportRecord, error) {
-	return nil, nil
+func (a *reaperStoreAdapter) ListExpiredAgentImports(ctx context.Context, now int64, limit int) ([]platformstate.AgentImportRecord, error) {
+	return a.store.Jobs.ListExpiredAgentImports(ctx, now, limit)
 }
 
 func (a *reaperStoreAdapter) DeleteAgentImport(ctx context.Context, uid, importID string) error {
@@ -1012,3 +1022,9 @@ func (a *agentImportStoreAdapter) PutAgentImportPointer(ctx context.Context, uid
 }
 
 var _ = bytes.Buffer{}
+
+func mountImportReaper(mux *http.ServeMux, deps internalroutes.AgentImportReaperDeps) {
+	handler := internalroutes.NewAgentImportReaperHandler(deps)
+	mux.Handle("/api/agent-import-reaper", handler)
+	mux.Handle("/api/agent-import-reaper/{$}", handler)
+}

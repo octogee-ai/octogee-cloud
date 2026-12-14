@@ -86,7 +86,11 @@ func NewAgentImportReaperHandler(deps AgentImportReaperDeps) http.Handler {
 					return
 				}
 			}
-			if ownsUserBlobs(rec) && deps.Blobs != nil {
+			if deps.Blobs == nil && (rec.Kind != "export" || deps.DeleteExportBlob == nil) {
+				server.WriteError(w, 503, "blob_store_unavailable")
+				return
+			}
+			if ownsUserBlobs(rec) {
 				if err := deps.Blobs.DeletePrefix(r.Context(), "customers/"+*rec.Slug+"/agent-imports/"+rec.ImportID+"/"); err != nil {
 					server.WriteError(w, http.StatusServiceUnavailable, "user_blob_delete_failed")
 					return
