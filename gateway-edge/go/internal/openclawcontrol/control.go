@@ -1977,7 +1977,7 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 			limit := MaxBrowserWSFrameBytes
 			if mobile != nil {
 				mu.Lock()
-				if installed != nil {
+				if installed != nil && mobile.Role() == "node" {
 					limit = MaxUpstreamWSFrameBytes
 				}
 				mu.Unlock()
@@ -2046,7 +2046,7 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 				continue
 			}
 			cat := RpcCategoryOf(method)
-			if mobile == nil && cat != CategoryRead && cat != CategoryApprovalRead {
+			if cat != CategoryRead && cat != CategoryApprovalRead {
 				if denial := WorkspaceServingDenial(s.opts.WorkspaceServing()); denial != "" {
 					_ = browser.WriteText(PolicyErrorJSON(id, denial))
 					s.recordPolicy(denial)

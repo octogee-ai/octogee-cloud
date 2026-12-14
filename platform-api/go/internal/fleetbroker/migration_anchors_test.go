@@ -402,3 +402,40 @@ func TestPostgresLeasedBuilderReturn(t *testing.T) {
 		anchorCall(t, store, dst, report, 403)
 	}
 }
+
+func TestAllocatedBuilderAnchorsFollowCredentialBootstrapGate(t *testing.T) {
+	at, other := int64(2), "u2"
+	for _, tc := range []struct {
+		name   string
+		change func(*platformstate.GatewayRoot, *middleware.BoundTenant)
+		status int
+	}{
+		{"running allocated gateway", func(*platformstate.GatewayRoot, *middleware.BoundTenant) {}, 200},
+		{"retire after set", func(r *platformstate.GatewayRoot, _ *middleware.BoundTenant) { r.RetireAfter = &at }, 403},
+		{"retirement claim set", func(r *platformstate.GatewayRoot, _ *middleware.BoundTenant) {
+			r.RetirementClaim = recoveryObject{"operationId": "retire-1", "version": 1}
+		}, 403},
+		{"paused", func(r *platformstate.GatewayRoot, _ *middleware.BoundTenant) { r.DesiredStatus = "paused" }, 403},
+		{"no pod name", func(_ *platformstate.GatewayRoot, b *middleware.BoundTenant) { b.PodName = "" }, 403},
+		{"pod suffix ending in a dash", func(_ *platformstate.GatewayRoot, b *middleware.BoundTenant) { b.PodName += "-" }, 403},
+		{"another owner", func(r *platformstate.GatewayRoot, _ *middleware.BoundTenant) { r.OwnerUID = &other }, 403},
+	} {
+		for route, migrationID := range map[string]string{"own anchors": "", "source migration": "mig-test"} {
+			t.Run(tc.name+"/"+route, func(t *testing.T) {
+				f, src, _ := migrationFixture()
+				user, root := f.users["u1"], f.roots[src.GatewayID]
+				root.GatewayClass, root.OwnerUID, root.BuilderSlug, root.LiveRelease = "isolated", &user.UID, user.Slug, &root.DesiredRelease
+				root.Allocation = &platformstate.IsolatedGatewayAllocation{Kind: "disposable-builder", LeaseID: "lease", Generation: 2, ClaimedByUID: user.UID}
+				a := &f.assignments[src.GatewayID][0]
+				a.State, a.UpdatedByOperationID = "serving", nil
+				user.Fences.Migration["state"] = "preparing"
+				tc.change(root, &src)
+				read := recoveryObject{"uid": user.UID}
+				if migrationID != "" {
+					read["migrationId"] = migrationID
+				}
+				anchorCall(t, f, src, read, tc.status)
+			})
+		}
+	}
+}
