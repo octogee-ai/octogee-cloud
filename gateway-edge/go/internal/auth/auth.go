@@ -1420,6 +1420,14 @@ func (rl *RateLimiter) Allow(key string) bool {
 	return true
 }
 
+func (rl *RateLimiter) Exhausted(key string) bool {
+	now := rl.now()
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	w := rl.windows[key]
+	return w != nil && now.Before(w.resetAt) && w.count >= rl.limit
+}
+
 func (rl *RateLimiter) Middleware(keyFn func(*http.Request) string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !rl.Allow(keyFn(r)) {
