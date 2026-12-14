@@ -71,11 +71,36 @@ export function userMounted(user, gatewayId) {
   return user?.provisioningStatus === "complete" && user?.mountedGatewayId === gatewayId;
 }
 
-export function agentReply(postList, { botUserId, after }) {
+export function agentReply(postList, { botUserId, after, prompt }) {
   return Object.values(postList?.posts ?? {})
-    .filter(post => post.user_id === botUserId && post.create_at > after && !post.type && !post.delete_at)
+    .filter(post => post.user_id === botUserId && post.create_at > after && !post.type && !post.delete_at && !post.props?.octogee?.kind)
+    .filter(post => !prompt || post.root_id === prompt)
     .filter(post => typeof post.message === "string" && post.message.trim() !== "")
     .sort((a, b) => a.create_at - b.create_at)[0] ?? null;
+}
+
+// Use the user's persisted thread. A Coach reply and a ledger charge can
+// both succeed while the edge rejects every Activity event.
+export function completedActivity(thread, { channel, prompt, bot, reply }) {
+  const events = Object.values(thread?.posts ?? {}).filter(post => {
+    const ref = post.props?.octogee;
+    return !post.delete_at && post.channel_id === channel && post.user_id === bot && post.root_id === prompt
+      && ref?.schemaVersion === 3 && ref.projectionKind === "run" && ref.origin === "human"
+      && ref.mainChannelId === channel && ref.mainRootPostId === prompt && ref.inputPostId === prompt
+      && ref.turnId === prompt && ref.runId && ref.agentId && Number.isInteger(ref.ordinal);
+  });
+  for (const root of events) {
+    const start = root.props.octogee;
+    if (start.kind !== "activity.run-root" || !root.id) continue;
+    const linked = events.map(post => post.props.octogee).filter(ref =>
+      ref.activityRootPostId === root.id && ref.runId === start.runId && ref.agentId === start.agentId);
+    const commit = linked.find(ref => ref.kind === "agent.answer-commit" && ref.ordinal > start.ordinal
+      && ref.answer?.terminalOutcome === "completed" && ref.answer.deliveryOutcome === "delivered"
+      && Array.isArray(ref.answer.postIds) && ref.answer.postIds.includes(reply));
+    if (commit && linked.some(ref => ref.kind === "activity.run-complete"
+      && ref.status === "completed" && ref.ordinal > commit.ordinal)) return true;
+  }
+  return false;
 }
 
 export function ledgerEvidence(rows, expected, caller = "the user") {
@@ -189,7 +214,7 @@ export async function coachRoundTrip(deps, options, ledger, existingChat) {
   log(`Posted to ${options.user}-coach; waiting up to ${Math.round(options.replyTimeoutMs / 1000)}s for ${bot.username}`);
   const reply = await waitFor(async () => agentReply(
     await chat.get(`/api/v4/channels/${channel.id}/posts?since=${sent.create_at}`),
-    { botUserId: bot.id, after: sent.create_at },
+    { botUserId: bot.id, after: sent.create_at, prompt: options.requireActivity ? sent.id : undefined },
   ), { timeoutMs: options.replyTimeoutMs, intervalMs: 5_000, label: `a reply from ${bot.username}` }, clock)
     .catch(error => {
       throw new Error(`${error.message}. ${FIRST_TURN_BUG}`);
@@ -209,13 +234,19 @@ export async function coachRoundTrip(deps, options, ledger, existingChat) {
     }
   }, { timeoutMs: 60_000, intervalMs: 5_000, label: "the broker's usage ledger" }, clock);
   log(`Ledger: ${evidence.calls} call(s) to ${evidence.provider}/${evidence.model}, ${evidence.totalTokens} tokens, $${evidence.costUsd.toFixed(6)}`);
+  if (options.requireActivity) {
+    const query = { channel: channel.id, prompt: sent.id, bot: bot.id, reply: reply.id };
+    await waitFor(async () => completedActivity(await chat.get(`/api/v4/posts/${sent.id}/thread`), query),
+      { timeoutMs: 60_000, intervalMs: 3_000, label: "Activity start, answer and completion for the Coach reply" }, clock);
+    log("Verified Activity start, answer and completion on the same Coach turn");
+  }
   return { reply, evidence };
 }
 
 export async function run(deps, options) {
   pinModel(deps, options);
   const user = await placeOnSharedGateway(deps, options);
-  return coachRoundTrip(deps, options, { sql: LEDGER_SQL, variables: { owner: user.id }, caller: "the user" });
+  return coachRoundTrip(deps, { ...options, requireActivity: true }, { sql: LEDGER_SQL, variables: { owner: user.id }, caller: "the user" });
 }
 
 function portForward(kubectl, service, remotePort) {

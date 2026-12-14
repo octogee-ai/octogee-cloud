@@ -509,7 +509,10 @@ It adds the shared gateway `shared-a` and the user `lin` if they are missing,
 issues `lin` new passwords, signs in to Mattermost as `lin`, sends one message in
 `lin-coach` and waits up to five minutes for the agent's reply. It then checks
 that the broker recorded a successful model call for `lin` in the platform
-database. It starts its own port-forwards, so it needs none of yours:
+database. The signed-in user must also see the Activity run start, an answer
+commit referencing that reply, and a successful completion in the same thread.
+The check reuses the original prompt and allows a minute for delivery.
+It starts its own port-forwards, so it needs none of yours:
 
 ```bash
 node scripts/ops/kind-agent-round-trip.mjs --state="$STATE" \

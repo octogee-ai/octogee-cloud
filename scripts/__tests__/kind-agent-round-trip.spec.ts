@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   agentReply,
+  completedActivity,
   fleetJson,
   gatewayReady,
   ledgerEvidence,
@@ -15,13 +16,13 @@ const PASSWORD = "one-time-chat-password";
 const BOT = "bot-user-id";
 const SENT_AT = 1_000_000;
 
-interface Post { id: string; user_id: string; create_at: number; message: string; type?: string; delete_at?: number }
+interface Post { id: string; user_id: string; create_at: number; message: string; root_id?: string; type?: string; delete_at?: number }
 
 function postList(...posts: Post[]) {
   return { order: posts.map(post => post.id), posts: Object.fromEntries(posts.map(post => [post.id, post])) };
 }
 
-function cluster(overrides: { gateways?: unknown[]; users?: unknown[]; replies?: Post[]; ledger?: unknown[] } = {}) {
+function cluster(overrides: { gateways?: unknown[]; users?: unknown[]; replies?: Post[]; ledger?: unknown[]; activity?: Post[] } = {}) {
   let now = SENT_AT - 60_000;
   const calls = { fleet: [] as string[][], sql: [] as Array<{ sql: string; variables: Record<string, string> }>, posts: [] as unknown[], signIn: [] as string[][] };
   const lines: string[] = [];
@@ -59,6 +60,7 @@ function cluster(overrides: { gateways?: unknown[]; users?: unknown[]; replies?:
           if (path === "/api/v4/users/username/lin-coach") return { id: BOT, username: "lin-coach" };
           if (path === "/api/v4/users/me/teams") return [{ id: "team-1" }];
           if (path === "/api/v4/teams/team-1/channels/name/lin-coach") return { id: "channel-1" };
+          if (path === "/api/v4/posts/sent/thread") return postList(...(overrides.activity ?? activity()));
           if (path.startsWith("/api/v4/channels/channel-1/posts?since=")) {
             return postList(...(overrides.replies ?? []).filter(post => post.create_at <= now));
           }
@@ -76,7 +78,36 @@ function cluster(overrides: { gateways?: unknown[]; users?: unknown[]; replies?:
 }
 
 const options = { fleet: "octogee-fleet", gateway: "shared-a", user: "lin", model: MODEL, replyTimeoutMs: 300_000, state: "/state/roundtrip" };
-const reply: Post = { id: "reply", user_id: BOT, create_at: SENT_AT + 20_000, message: "I can hear you." };
+const reply: Post = { id: "reply", root_id: "sent", user_id: BOT, create_at: SENT_AT + 20_000, message: "I can hear you." };
+const query = { channel: "channel-1", prompt: "sent", bot: BOT, reply: reply.id };
+function activity() {
+  const event = (id: string, kind: string, ordinal: number, extra = {}) => ({
+    ...reply, channel_id: query.channel, id, message: kind,
+    props: { octogee: { kind, ordinal, schemaVersion: 3, projectionKind: "run", origin: "human", runId: "run",
+      turnId: "sent", agentId: "lin-coach", mainChannelId: query.channel, mainRootPostId: "sent", inputPostId: "sent",
+      activityRootPostId: "root", ...extra } },
+  });
+  return [
+    event("root", "activity.run-root", 0),
+    event("answer", "agent.answer-commit", 2, { answer: { terminalOutcome: "completed", deliveryOutcome: "delivered", postIds: [reply.id] } }),
+    event("end", "activity.run-complete", 3, { status: "completed" }),
+  ];
+}
+
+it("requires one ordered run linked to this bot, prompt and delivered answer", () => {
+  const events = activity();
+  expect(completedActivity(postList(...events.reverse()), query)).toBe(true);
+  for (const key of Object.keys(query)) {
+    expect(completedActivity(postList(...events), { ...query, [key]: "another" })).toBe(false);
+  }
+  for (const bad of [{runId:"other"}, {activityRootPostId:"other"}, {ordinal:4}, {kind:"activity.text"}]) {
+    const [root, commit, end] = activity();
+    Object.assign(commit.props.octogee, bad);
+    expect(completedActivity(postList(root, commit, end), query)).toBe(false);
+  }
+  expect(agentReply(postList(...events), { botUserId: BOT, after: SENT_AT })).toBeNull();
+});
+
 const ledgerRow = { provider: "openrouter", model: "meta/muse-ember", upstreamStatus: 200, totalTokens: 1200, costUsd: 0.0002 };
 
 it("waits for Fleet to mark the requested release live even after the heartbeat is ready", () => {
@@ -123,6 +154,12 @@ describe("kind agent round trip", () => {
     expect(calls.fleet.map(args => args.slice(0, 2).join(" "))).not.toContain("gateway add");
     expect(calls.fleet.map(args => args.slice(0, 2).join(" "))).not.toContain("user add");
     expect(calls.fleet.map(args => args.slice(0, 2).join(" "))).not.toContain("user assign");
+  });
+
+  it("fails when Coach and billing work but Activity intake does not", async () => {
+    const { deps, calls } = cluster({ replies: [reply], ledger: [ledgerRow], activity: [] });
+    await expect(run(deps, options)).rejects.toThrow("Activity start, answer and completion");
+    expect(calls.posts).toHaveLength(1);
   });
 
   it("fails when the agent does not reply before the timeout", async () => {
