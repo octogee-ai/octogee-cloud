@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -46,15 +47,49 @@ type chatActivityAgent struct {
 
 var defaultChatActivityBackoff = []time.Duration{time.Second, 5 * time.Second, 15 * time.Second, 30 * time.Second}
 
-func MattermostChatActivityDialer(mmInternalURL string) func(ctx context.Context) (ChatActivitySocket, error) {
+func MattermostChatActivityDialer(mmInternalURL string, idle time.Duration) func(ctx context.Context) (ChatActivitySocket, error) {
 	wsURL := strings.Replace(strings.TrimRight(mmInternalURL, "/"), "http", "ws", 1) + "/api/v4/websocket"
 	return func(ctx context.Context) (ChatActivitySocket, error) {
-		conn, _, err := ws.Dial(ctx, wsURL, ws.DialOptions{HandshakeTimeout: 10 * time.Second})
+		dialer := net.Dialer{}
+		dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := dialer.DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return idleDeadlineConn{Conn: conn, idle: idle, explicit: new(atomic.Int64)}, nil
+		}
+		conn, _, err := ws.Dial(ctx, wsURL, ws.DialOptions{HandshakeTimeout: 10 * time.Second, DialContext: dial})
 		if err != nil {
 			return nil, err
 		}
 		return conn, nil
 	}
+}
+
+type idleDeadlineConn struct {
+	net.Conn
+	idle     time.Duration
+	explicit *atomic.Int64
+}
+
+func (c idleDeadlineConn) SetDeadline(t time.Time) error {
+	var at int64
+	if !t.IsZero() {
+		at = t.UnixNano()
+	}
+	c.explicit.Store(at)
+	return c.Conn.SetDeadline(t)
+}
+
+func (c idleDeadlineConn) Read(p []byte) (int, error) {
+	deadline := time.Now().Add(c.idle)
+	if explicit := c.explicit.Load(); explicit > 0 && explicit < deadline.UnixNano() {
+		deadline = time.Unix(0, explicit)
+	}
+	if err := c.Conn.SetReadDeadline(deadline); err != nil {
+		return 0, err
+	}
+	return c.Conn.Read(p)
 }
 
 func NewChatActivityListeners(cfg ChatActivityListenerConfig) *ChatActivityListeners {

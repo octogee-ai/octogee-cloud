@@ -502,3 +502,28 @@ func TestChatDemandBrokerWire(t *testing.T) {
 		t.Fatalf("bodies %v", bodies[:2])
 	}
 }
+
+func TestChatDemandKeepsTheWindowClosedAfterADefinitiveRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		err    error
+		closed bool
+	}{
+		{&BrokerError{Status: 403, Message: "broker HTTP 403"}, true},
+		{&BrokerError{Status: 409, Message: "broker HTTP 409"}, true},
+		{&BrokerError{Status: 503, Message: "broker HTTP 503"}, false},
+		{&BrokerError{Status: 500, Message: "broker HTTP 500"}, false},
+		{errors.New("connection reset"), false},
+	} {
+		r, calls, logs, _ := newTestReporter([]any{tc.err, tc.err, tc.err})
+		for range 3 {
+			r.Report(context.Background(), reactionReport)
+		}
+		want := 3
+		if tc.closed {
+			want = 1
+		}
+		if len(*calls) != want || len(*logs) != want {
+			t.Fatalf("%v: %d calls and %d warnings, want %d", tc.err, len(*calls), len(*logs), want)
+		}
+	}
+}
