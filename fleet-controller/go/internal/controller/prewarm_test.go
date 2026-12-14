@@ -285,7 +285,9 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	}
 	now = 700
 	digest = "sha256:" + strings.Repeat("1", 64)
-	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": now}, "vmImages": map[string]any{"instanceId": "123", "observedAt": now, "containers": []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}}}, nil))
+	gen, podUID, migration := 5, "octogee-gateway-"+id+"-vm-123", ""
+	d.surge = prelaunchClient(t, id, testFleetKey(t), podUID, "aaaaaaa-oc2026.12.13", &gen, &podUID, &migration)
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "booting", "startedAt": now, "lastHeartbeatAt": now, "mountedCustomers": []string{}, "openclawProcess": map[string]any{"state": "held"}, "configuredBuilder": map[string]any{"state": "claimed", "generation": gen}}, "vmImages": map[string]any{"instanceId": "123", "observedAt": now, "containers": []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}}}, nil))
 	for range 2 {
 		check(d.operationTick(ctx))
 	}

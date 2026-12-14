@@ -548,7 +548,12 @@ func HeldRebuildGuest(root platformstate.GatewayRoot, rt *platformstate.FleetReg
 	return ReservedRebuildGuest(root, rt, payload, now, "")
 }
 func ReservedRebuildGuest(root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, payload map[string]any, now int64, migration string) bool {
-	if rt == nil || root.Allocation == nil || rt.VM["status"] != "RUNNING" || ptrStringValue(rt.Runtime) != "gce-vm" || rt.Release != root.DesiredRelease {
+	return rt != nil && rt.Release == root.DesiredRelease && PrelaunchGuest(root, rt, payload, now, migration)
+}
+
+// PrelaunchGuest verifies the guest observation. The caller owns the release and source assignment check.
+func PrelaunchGuest(root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, payload map[string]any, now int64, migration string) bool {
+	if rt == nil || root.Allocation == nil || rt.VM["status"] != "RUNNING" || ptrStringValue(rt.Runtime) != "gce-vm" {
 		return false
 	}
 	configured, _ := rt.Heartbeat["configuredBuilder"].(map[string]any)

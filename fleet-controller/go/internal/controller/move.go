@@ -46,6 +46,9 @@ func (d *deploymentReconciler) migrationWorker(ctx context.Context) (migration.T
 	return w, errors.New("controller incarnation unavailable")
 }
 func (d *deploymentReconciler) movePod(ctx context.Context, id string) (surge.SurgePod, error) {
+	return d.readMovePod(ctx, id, false)
+}
+func (d *deploymentReconciler) readMovePod(ctx context.Context, id string, allowHeld bool) (surge.SurgePod, error) {
 	list, err := d.k8s.ListResources(ctx, "v1", "Pod", d.namespace, "app=octogee-gateway,gateway-id="+id)
 	if err != nil {
 		return surge.SurgePod{}, err
@@ -54,12 +57,15 @@ func (d *deploymentReconciler) movePod(ctx context.Context, id string) (surge.Su
 	if err != nil {
 		return surge.SurgePod{}, err
 	}
-	if len(pods) != 1 || !pods[0].Ready || pods[0].GatewayContainerID == "" || pods[0].EdgeContainerID == "" || !net.ParseIP(pods[0].PodIP).IsPrivate() {
+	if len(pods) != 1 || !allowHeld && !pods[0].Ready || pods[0].GatewayContainerID == "" || pods[0].EdgeContainerID == "" || !net.ParseIP(pods[0].PodIP).IsPrivate() {
 		return surge.SurgePod{}, errors.New("waiting for a unique ready gateway pod")
 	}
 	return pods[0], nil
 }
 func (d *deploymentReconciler) moveBuild(ctx context.Context, root platformstate.GatewayRoot, pod surge.SurgePod) (string, error) {
+	return d.moveBuildFor(ctx, root, pod, false)
+}
+func (d *deploymentReconciler) moveBuildFor(ctx context.Context, root platformstate.GatewayRoot, pod surge.SurgePod, held bool) (string, error) {
 	rel, err := d.store.Gateways.GetRelease(ctx, root.GatewayID, root.DesiredRelease)
 	if err != nil {
 		return "", err
@@ -79,6 +85,9 @@ func (d *deploymentReconciler) moveBuild(ctx context.Context, root platformstate
 	gateway := rel.Payload
 	if root.GatewayClass == "isolated" {
 		gateway = isolatedReleaseImage(rel.Payload)
+		if held {
+			build = textField(rel.Payload, "openclawSourceSha")
+		}
 	}
 	if !healthyBuildRE.MatchString(build) || rel.Payload["openclawSourceSha"] != build || image(gateway) == "" || image(edge) == "" || image(gateway) != surge.ImmutableImage(pod.ObservedGatewayImage) || image(edge) != surge.ImmutableImage(pod.ObservedEdgeImage) {
 		return "", errors.New("installed shared release not verified")
@@ -136,7 +145,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 	var dst surge.SurgePod
 	building := initial.Request.BuilderLease != ""
 	if building {
-		dst, err = d.isolatedMovePod(ctx, initial.Target, true)
+		dst, err = d.isolatedEndpoint(ctx, initial.Target, true, initial.Request.MigrationID)
 	} else {
 		dst, err = d.movePod(ctx, to)
 	}
@@ -148,6 +157,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 	}
 	measured := false
 	lastVMRevision := ""
+	held := false
 	check := func(ctx context.Context, s migration.MoveState) error {
 		var family string
 		different := surge.ImmutableImage(src.ObservedGatewayImage) != surge.ImmutableImage(dst.ObservedGatewayImage)
@@ -168,18 +178,40 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 					return errors.New("native return writer still running")
 				}
 			} else if pair.root.GatewayClass == "isolated" {
-				active, e := d.isolatedMovePod(ctx, pair.root, lastVMRevision != s.Operation.Revision)
+				migrationID := ""
+				if building {
+					migrationID = s.Request.MigrationID
+				}
+				active, e := d.isolatedEndpoint(ctx, pair.root, lastVMRevision != s.Operation.Revision, migrationID)
 				if e != nil {
 					return e
 				}
+				ready := active.Ready
+				if building {
+					active.Ready = pair.pod.Ready
+				}
 				if !reflect.DeepEqual(active, pair.pod) {
 					return errors.New("isolated migration endpoint changed")
+				}
+				if building && lastVMRevision != s.Operation.Revision {
+					h, e := d.surge.ReadPodHealth(ctx, active, to)
+					if e != nil {
+						return e
+					}
+					scope := migrationID
+					if s.Operation.Status == "pending" {
+						scope = ""
+					}
+					held = validPrelaunch(pair.root, active, h, scope)
+					if !held && (h.Status != "ready" || !h.HandoffReleased || !ready) {
+						return errors.New("waiting for isolated activation authority")
+					}
 				}
 				lastVMRevision = s.Operation.Revision
 			} else if _, err := d.freshPods(ctx, pair.root.GatewayID, []surge.SurgePod{pair.pod}); err != nil {
 				return err
 			}
-			build, err := d.moveBuild(ctx, pair.root, pair.pod)
+			build, err := d.moveBuildFor(ctx, pair.root, pair.pod, held && building && pair.root.GatewayID == to)
 			if err != nil {
 				return err
 			}
@@ -263,8 +295,10 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 		if err := d.checkMoveRoster(ctx, from, src); err != nil {
 			return err
 		}
-		if err := d.checkMoveRoster(ctx, to, dst); err != nil {
-			return err
+		if !held {
+			if err := d.checkMoveRoster(ctx, to, dst); err != nil {
+				return err
+			}
 		}
 	}
 	sm := migration.SharedMove{ProveReplacement: func(ctx context.Context, state migration.MoveState, prior surge.SurgePod) error {
@@ -348,6 +382,9 @@ func isolatedReleaseImage(payload map[string]any) map[string]any {
 }
 
 func (d *deploymentReconciler) isolatedMovePod(ctx context.Context, root platformstate.GatewayRoot, provider bool) (surge.SurgePod, error) {
+	return d.isolatedEndpoint(ctx, root, provider, "")
+}
+func (d *deploymentReconciler) isolatedEndpoint(ctx context.Context, root platformstate.GatewayRoot, provider bool, migrationID string) (surge.SurgePod, error) {
 	var empty surge.SurgePod
 	id := root.GatewayID
 	rt, err := d.store.FleetRegistry.Get(ctx, id)
@@ -357,8 +394,11 @@ func (d *deploymentReconciler) isolatedMovePod(ctx context.Context, root platfor
 	if rt == nil {
 		return empty, errors.New("isolated migration target not deployed")
 	}
+	if value(rt.Runtime) == "cluster" && rt.VM == nil && rt.VMInstance == nil {
+		return d.readMovePod(ctx, id, migrationID != "")
+	}
 	if value(rt.Runtime) != "gce-vm" {
-		return d.movePod(ctx, id)
+		return empty, errors.New("isolated runtime changed")
 	}
 	invalid := errors.New("isolated migration guest not current")
 	rel, err := d.store.Gateways.GetRelease(ctx, id, root.DesiredRelease)
@@ -370,7 +410,7 @@ func (d *deploymentReconciler) isolatedMovePod(ctx context.Context, root platfor
 		return empty, err
 	}
 	ip, instance := textField(rt.VM, "internalIp"), textField(rt.VM, "instanceId")
-	if rel == nil || !guestID.MatchString(instance) || !net.ParseIP(ip).IsPrivate() || rt.Release != root.DesiredRelease || rt.VMBootRecovery != nil || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != value(root.OwnerUID) || rt.VMInstance["builderSlug"] != value(root.BuilderSlug) || number(rt.VMInstance["replicas"]) != 1 || !guestReady(root, rt, rel, bundle, d.now().UnixMilli()) {
+	if rel == nil || !guestID.MatchString(instance) || !net.ParseIP(ip).IsPrivate() || rt.Release != root.DesiredRelease || rt.VMBootRecovery != nil || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != value(root.OwnerUID) || rt.VMInstance["builderSlug"] != value(root.BuilderSlug) || number(rt.VMInstance["replicas"]) != 1 || !guestReady(root, rt, rel, bundle, d.now().UnixMilli()) && !(migrationID != "" && heldGuest(root, rt, rel, bundle, d.now().UnixMilli(), migrationID)) {
 		return empty, invalid
 	}
 	if provider {

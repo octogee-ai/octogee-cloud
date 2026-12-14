@@ -38,6 +38,7 @@ func (c *SurgeRuntimeClient) ReadPodHealth(ctx context.Context, pod SurgePod, ga
 		return json.NewDecoder(io.LimitReader(resp.Body, 128<<10)).Decode(dst)
 	}
 	var health struct {
+		PodUID              string
 		RsyncAttemptFencing bool
 		Status              string
 		Customers           []string
@@ -68,6 +69,7 @@ func (c *SurgeRuntimeClient) ReadPodHealth(ctx context.Context, pod SurgePod, ga
 		return nil, err
 	}
 	var raw struct {
+		PodUID      string
 		GatewayID   string
 		Customers   []string
 		MigratingIn []string
@@ -77,6 +79,12 @@ func (c *SurgeRuntimeClient) ReadPodHealth(ctx context.Context, pod SurgePod, ga
 		return nil, errors.New("pod roster unavailable")
 	}
 	result := &SurgePodHealth{AttemptFencing: health.RsyncAttemptFencing, Status: "booting", Version: state.Version, FleetSignatureCapability: "gateway-scoped", HandoffReleased: *ready.HandoffReleased, PrelaunchState: ready.PrelaunchState, MountedCustomers: state.Users, MigratingIn: state.MigratingIn}
+	if !*ready.OpenclawUp && (ready.PrelaunchState == "held" || ready.PrelaunchState == "hydrated") && raw.GatewayID == gatewayID && raw.PodUID == pod.UID && health.PodUID == pod.UID && state.OpenClawProcess != nil && state.OpenClawProcess.State == ready.PrelaunchState && state.ConfiguredUser != nil && state.ConfiguredUser.Generation != nil && raw.MigratingIn != nil && state.StartedAt != nil && *state.StartedAt > 0 && (state.Status == "booting" || state.Status == "ready") {
+		result.HeldGeneration = *state.ConfiguredUser.Generation
+		if state.OpenClawProcess.MigrationID != nil {
+			result.HeldMigrationID = *state.OpenClawProcess.MigrationID
+		}
+	}
 	if *ready.OpenclawUp {
 		result.Status = "ready"
 	}

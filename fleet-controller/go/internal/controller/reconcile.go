@@ -181,6 +181,9 @@ func (d *deploymentReconciler) reconcilePod(ctx context.Context, root platformst
 	case convergence.ActionMarkLive:
 		return d.record(ctx, root, opts, true)
 	case convergence.ActionSteady:
+		if !ready && replicas > 0 && root.GatewayClass == "isolated" {
+			return d.admitHeldPod(ctx, root, rt, rel, opts)
+		}
 		if !ready && replicas > 0 && root.GatewayClass == "shared" {
 			return d.sharedReadiness(ctx, root, rel.Payload)
 		}

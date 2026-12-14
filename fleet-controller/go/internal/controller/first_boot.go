@@ -554,7 +554,7 @@ func (d *deploymentReconciler) admitFirstVM(ctx context.Context, root platformst
 			}
 			return tx.Gateways.PatchRoot(ctx, id, map[string]any{"liveRelease": root.DesiredRelease}, &platformstate.GatewayRootFence{Revision: root.Revision})
 		}
-		if !guestReady(root, rt, rel, bundle, d.now().UnixMilli()) {
+		if !guestReady(root, rt, rel, bundle, d.now().UnixMilli()) && !heldGuest(root, rt, rel, bundle, d.now().UnixMilli(), "") {
 			return errors.New("waiting for first guest boot proof")
 		}
 		if err := tx.Gateways.PatchRoot(ctx, id, map[string]any{"liveRelease": root.DesiredRelease}, &platformstate.GatewayRootFence{Revision: root.Revision}); err != nil {

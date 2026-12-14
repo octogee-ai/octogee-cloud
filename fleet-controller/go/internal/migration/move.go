@@ -42,7 +42,12 @@ const (
 )
 
 func (m *moveSession) identity() string {
-	raw, _ := json.Marshal([]any{m.Request, m.SharedMove.Source, m.SharedMove.Target})
+	target := m.SharedMove.Target
+	if m.Request.BuilderLease != "" {
+		// The same target becomes ready when the committed import releases its OpenClaw process.
+		target.Ready = true
+	}
+	raw, _ := json.Marshal([]any{m.Request, m.SharedMove.Source, target})
 	return fmt.Sprintf("%x", sha256.Sum256(raw))
 }
 func (m *moveSession) handoff() map[string]any {

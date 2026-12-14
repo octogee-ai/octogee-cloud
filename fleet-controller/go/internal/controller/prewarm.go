@@ -263,8 +263,15 @@ func (d *deploymentReconciler) verifyGuest(ctx context.Context, s parkedGuest, o
 	payload := nestedMap(op.Input, "payload")
 	now := d.now().UnixMilli()
 	rel := platformstate.GatewayRelease{Payload: payload}
+	held := textField(op.Input, "operatorMove") != "" && heldGuest(s.root, &s.runtime, &rel, s.bundle, now, "")
 	ready := func(live parkedGuest) bool {
-		return eligibleVM(live.root, &live.runtime, vm) && guestReady(live.root, &live.runtime, &rel, live.bundle, now) && number(live.runtime.VMImages["observedAt"]) >= *op.StartedAt
+		if !eligibleVM(live.root, &live.runtime, vm) || number(live.runtime.VMImages["observedAt"]) < *op.StartedAt {
+			return false
+		}
+		if held {
+			return heldGuest(live.root, &live.runtime, &rel, live.bundle, now, "")
+		}
+		return guestReady(live.root, &live.runtime, &rel, live.bundle, now)
 	}
 	if !ready(s) {
 		return nil
@@ -272,21 +279,36 @@ func (d *deploymentReconciler) verifyGuest(ctx context.Context, s parkedGuest, o
 	if !net.ParseIP(vm.InternalIP).IsPrivate() {
 		return errors.New("invalid guest endpoint")
 	}
-	client := &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	if d.surge != nil {
-		client.Transport = d.surge.Transport
-	}
-	req, err := http.NewRequestWithContext(ctx, "GET", "http://"+net.JoinHostPort(vm.InternalIP, valueOr(d.env["FLEET_CONTROLLER_PORT"], "3003"))+"/surge-ready", nil)
-	if err != nil {
-		return err
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil
+	if held {
+		if d.surge == nil {
+			return errors.New("operator prelaunch client unavailable")
+		}
+		img := isolatedReleaseImage(payload)
+		pod := surge.SurgePod{UID: "octogee-gateway-" + id + "-vm-" + vm.ID, PodIP: vm.InternalIP, GatewayContainerRunning: true, Image: textField(img, "imageRepository") + ":" + textField(img, "imageTag")}
+		h, err := d.surge.ReadPodHealth(ctx, pod, id)
+		if err != nil {
+			return err
+		}
+		if !validPrelaunch(s.root, pod, h, "") {
+			return errors.New("held guest does not match the operator reservation")
+		}
+	} else {
+		client := &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		if d.surge != nil {
+			client.Transport = d.surge.Transport
+		}
+		req, err := http.NewRequestWithContext(ctx, "GET", "http://"+net.JoinHostPort(vm.InternalIP, valueOr(d.env["FLEET_CONTROLLER_PORT"], "3003"))+"/surge-ready", nil)
+		if err != nil {
+			return err
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return err
+		}
+		resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil
+		}
 	}
 	desired, _ := adminapi.GuestImageRefs(payload)
 	if surge.ImmutableImage(vm.Metadata["gateway-image"]) != desired {

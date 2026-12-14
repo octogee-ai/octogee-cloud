@@ -290,7 +290,16 @@ func verifyFirstBoot(t *testing.T, d *deploymentReconciler, payload map[string]a
 	if err := d.firstBoot(ctx, *root, rt); err == nil || machine.writes != 1 {
 		t.Fatal("recreated a retained computer")
 	}
-	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmImages": map[string]any{"instanceId": machine.state.ID, "observedAt": 200, "containers": checks}, "openclawHealthyBuild": payload["openclawSourceSha"], "heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": 200}}, nil))
+	if !machine.retained {
+		for _, generation := range []int{2, 1} {
+			check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmImages": map[string]any{"instanceId": machine.state.ID, "observedAt": 200, "containers": checks}, "heartbeat": map[string]any{"status": "booting", "lastHeartbeatAt": 200, "startedAt": 200, "mountedCustomers": []string{}, "openclawProcess": map[string]any{"state": "held"}, "configuredBuilder": map[string]any{"state": "claimed", "generation": generation}}}, nil))
+			if generation == 2 && d.observeVM(ctx, *root, staged) == nil {
+				t.Fatal("held guest admitted under a different allocation")
+			}
+		}
+	} else {
+		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmImages": map[string]any{"instanceId": machine.state.ID, "observedAt": 200, "containers": checks}, "openclawHealthyBuild": payload["openclawSourceSha"], "heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": 200}}, nil))
+	}
 	check(d.observeVM(ctx, *root, staged))
 	live, err := db.Gateways.GetRoot(ctx, id)
 	check(err)
