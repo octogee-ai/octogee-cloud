@@ -283,10 +283,11 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 
 	namespace := namespaceFor(env)
-	releaseEnv, clusterName, authority, err := deploymentAuthority(env, namespace)
+	target, authority, err := deploymentAuthority(env, namespace)
 	if err != nil {
 		return nil, err
 	}
+	releaseEnv, clusterName := target.Environment, target.ClusterName
 	cells, err := operatorCells(env)
 	if err != nil {
 		return nil, err
@@ -600,6 +601,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			SelectAdmissionCell:            cells.selectCell,
 			SignIn:                         adminapi.SignInHosts{Chat: signInChat, Git: signInGit},
 			ProvisioningClient:             provisioningClient,
+			LogsSource:                     newCloudLogs(target),
 			GatewayGitKeys:                 releaseKeys,
 			RebuildPreflight:               deployments.surge.RebuildPreflight,
 			StrandedSourceRPC:              deployments.strandedSourceRPC,

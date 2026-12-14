@@ -120,7 +120,7 @@ type fakeLogsSource struct{}
 
 func (fakeLogsSource) List(_ context.Context, filter, _ string, _ int, _ string) ([]any, string, error) {
 	return []any{
-		map[string]any{"timestamp": "2026-12-13T12:00:00Z", "severity": "INFO", "filter": filter, "message": "booted"},
+		map[string]any{"timestamp": "2026-12-13T12:00:00Z", "severity": "INFO", "jsonPayload": map[string]any{"message": "booted", "service": "glm-controller"}},
 	}, "", nil
 }
 
@@ -329,11 +329,23 @@ func TestHealthMetricsCORSAuthAndRateLimit(t *testing.T) {
 		}
 	}
 
-	req = httptest.NewRequest(http.MethodGet, "/api/admin/logs?gateway=gw-1", nil)
+	for _, tc := range []struct {
+		token string
+		code  int
+	}{{adminJWT, 200}, {normalJWT, 403}, {suspJWT, 403}} {
+		req = httptest.NewRequest(http.MethodGet, "/api/admin/logs?follow=false", nil)
+		req.Header.Set("Authorization", "Bearer "+tc.token)
+		rec = httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != tc.code {
+			t.Fatalf("logs access status %d, want %d", rec.Code, tc.code)
+		}
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/admin/logs?gateway=gw-1&follow=false", nil)
 	req.Header.Set("Authorization", "Bearer "+opToken)
 	rec = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"message":"booted"`) {
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"message":"booted"`) || !strings.Contains(rec.Body.String(), `"service":"cowboy"`) {
 		t.Fatalf("unexpected /logs response: %d %s", rec.Code, rec.Body.String())
 	}
 }
@@ -565,6 +577,13 @@ func TestBuilderOwnerRebuildAndValidation(t *testing.T) {
 		t.Fatalf("expected 400 invalid aggregate, got %d", rec.Code)
 	}
 
+	req = httptest.NewRequest(http.MethodGet, "/api/admin/logs?follow=false", nil)
+	req.Header.Set("X-Internal-Service-Key", "k")
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != 403 {
+		t.Fatalf("internal credential must not grant log access, got %d", rec.Code)
+	}
 	req = httptest.NewRequest(http.MethodGet, "/api/admin/logs?unknown=1", nil)
 	req.Header.Set("X-Internal-Service-Key", "k")
 	rec = httptest.NewRecorder()
