@@ -14,6 +14,7 @@ import (
 )
 
 type ServerDeps struct {
+	StrandedSourceRPC              StrandedRPC
 	CleanupRetargetStores          func(context.Context, RetargetStores, func() error) (map[string]any, error)
 	RebuildPreflight               func(context.Context, string, string, map[string]any) (map[string]any, error)
 	Store                          *platformstate.Store
@@ -204,10 +205,10 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("POST /users/{uid}/placement-migrations", handlePlacementMove(&deps))
 	adminMux.HandleFunc("POST /placement-migrations/{operationId}/supersede", handleSupersedeDrain(&deps))
 	adminMux.HandleFunc("GET /users/{uid}/retained-release", handleRetainedRelease(&deps))
-	adminMux.HandleFunc("POST /users/{uid}/restore-serving", handleEnqueueUserAction(&deps, "restore-serving", http.StatusOK))
-	adminMux.HandleFunc("GET /users/{uid}/schedule-restore", handleScheduleRestore(&deps))
-	adminMux.HandleFunc("POST /users/{uid}/schedule-restore/retry", handleEnqueueUserAction(&deps, "retry-schedule-restore", http.StatusAccepted))
-	adminMux.HandleFunc("POST /users/{uid}/schedule-restore/release", handleEnqueueUserAction(&deps, "release-schedule-restore", http.StatusAccepted))
+	adminMux.HandleFunc("POST /users/{uid}/restore-serving", handleStrandedSource(&deps, "restore"))
+	adminMux.HandleFunc("GET /users/{uid}/schedule-restore", handleStrandedSource(&deps, "read"))
+	adminMux.HandleFunc("POST /users/{uid}/schedule-restore/retry", handleStrandedSource(&deps, "retry"))
+	adminMux.HandleFunc("POST /users/{uid}/schedule-restore/release", handleStrandedSource(&deps, "release"))
 	adminMux.HandleFunc("POST /users/{uid}/vm/archive", handleEnqueueUserAction(&deps, "archive-computer-home", http.StatusAccepted))
 	adminMux.HandleFunc("POST /users/{uid}/vm/replace", handleEnqueueUserAction(&deps, "replace-computer", http.StatusAccepted))
 	adminMux.HandleFunc("POST /gateways/{id}/vm/replace", handleEnqueueGatewayAction(&deps, "replace-computer"))

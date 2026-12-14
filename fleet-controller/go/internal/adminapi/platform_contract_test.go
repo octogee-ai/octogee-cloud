@@ -102,4 +102,5 @@ func TestPostgresPlatformAdminContract(t *testing.T) {
 	request("operator", "PUT", "/sizing-profiles/builder-1", `{"isolation":"isolated","sizingTier":"standard","computer":{"runtime":"cluster","homeSizeGiB":4},"fallbackStorageGb":null}`, 200, "")
 	request("operator", "GET", "/sizing-profiles/builder-1", "", 200, `"sizingTier":"standard"`)
 	t.Run("isolated-repairs", func(t *testing.T) { testIsolatedRepairs(t, db) })
+	t.Run("stranded-source", func(t *testing.T) { testStrandedSource(t, db) })
 }

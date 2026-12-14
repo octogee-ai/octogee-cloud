@@ -851,32 +851,6 @@ func handleEnqueueUserAction(deps *ServerDeps, kind string, successStatus int) h
 	}
 }
 
-func handleScheduleRestore(deps *ServerDeps) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		ctx := r.Context()
-		uid := r.PathValue("uid")
-		if uid == "" {
-			if actor, ok := ActorFromRequest(r); ok {
-				uid = actor.UID
-			}
-		}
-		user, err := deps.Store.Users.Get(ctx, uid)
-		if err != nil {
-			writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
-			return
-		}
-		if user == nil {
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": errUserNotFound, "uid": uid})
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"uid":                uid,
-			"scheduleCheckpoint": user.ScheduleCheckpoint,
-			"fences":             user.Fences,
-		})
-	}
-}
-
 func handleEnqueueGatewayAction(deps *ServerDeps, kind string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		gwID := r.PathValue("id")

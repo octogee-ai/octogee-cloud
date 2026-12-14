@@ -566,6 +566,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		rt.server = adminapi.NewServer(adminapi.ServerDeps{
 			ProvisioningClient:             provisioningClient,
 			RebuildPreflight:               deployments.surge.RebuildPreflight,
+			StrandedSourceRPC:              deployments.strandedSourceRPC,
 			CleanupRetargetStores:          deployments.cleanupRetargetStores,
 			Store:                          store,
 			UsageLedger:                    usage,
