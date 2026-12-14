@@ -346,6 +346,20 @@ func (d *deploymentReconciler) advanceOperation(ctx context.Context, op platform
 				return err
 			}
 			result = evaluateRelease(op, root, rel, rt, now)
+			if op.Kind == "rollout" && root != nil && root.LatestRelease > root.DesiredRelease {
+				staged, err := adminapi.StagedSharedRecovery(ctx, tx, root)
+				if err != nil {
+					return err
+				}
+				if staged != nil {
+					switch {
+					case staged.ID == op.ID && staged.Revision == current.Revision:
+						return tx.Gateways.PatchRoot(ctx, id, map[string]any{"desiredRelease": root.LatestRelease, "updatedAt": now, "updatedBy": op.ID}, &platformstate.GatewayRootFence{Revision: root.Revision})
+					case number(op.Input["targetRelease"]) == int64(root.DesiredRelease):
+						result = failed("release superseded by " + staged.ID)
+					}
+				}
+			}
 		}
 		if !result.done {
 			if op.LastProgressAt != nil && now-*op.LastProgressAt < time.Minute.Milliseconds() {

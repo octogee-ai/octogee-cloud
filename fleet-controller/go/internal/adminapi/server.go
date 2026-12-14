@@ -182,7 +182,7 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("POST /shared-gateways/replacements/{sourceGatewayId}/finish", handleFinishSharedReplacement(&deps))
 	adminMux.HandleFunc("POST /shared-gateways/{id}/add-operations/{operationId}/complete", handleCompleteSharedAdd(&deps))
 	adminMux.HandleFunc("POST /shared-gateways/{id}/users/{uid}/recover", handleMissingShared(&deps))
-	adminMux.HandleFunc("POST /shared-gateways/{id}/roll-recovery", handleEnqueueGatewayAction(&deps, "supersede-rolling-shared-gateway"))
+	adminMux.HandleFunc("POST /shared-gateways/{id}/roll-recovery", handleSharedRollRecovery(&deps))
 
 	adminMux.HandleFunc("GET /isolated-gateways/retired", handleListRetiredIsolatedGateways(&deps))
 	adminMux.HandleFunc("POST /isolated-gateways/{id}/retirement/rearm", handleIsolatedRetirementAction(&deps, "rearm-gateway-retirement"))

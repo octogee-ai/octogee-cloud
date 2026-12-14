@@ -3,7 +3,6 @@ package controller
 import (
 	"context"
 	"encoding/json"
-	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -11,6 +10,8 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 )
 
 func testSharedAdmin(t *testing.T, db *platformstate.Store) {
@@ -38,22 +39,7 @@ func testSharedAdmin(t *testing.T, db *platformstate.Store) {
 		return kube.GatewayPodDiagnostics{Status: "not-ready", TotalPods: 1}, nil
 	}, InternalServiceKey: "fixture", Now: func() time.Time { return now }})
 	defer srv.Shutdown(ctx)
-	request := func(path string, body recoveryMap, want int) recoveryMap {
-		t.Helper()
-		data, e := json.Marshal(body)
-		check(e)
-		req := httptest.NewRequest("POST", "/api/admin"+path, strings.NewReader(string(data)))
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Internal-Service-Key", "fixture")
-		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, req)
-		if rec.Code != want {
-			t.Fatalf("want %d got %d %s", want, rec.Code, rec.Body.String())
-		}
-		var result recoveryMap
-		check(json.Unmarshal(rec.Body.Bytes(), &result))
-		return result
-	}
+	request := sharedAdminRequest(t, srv, check)
 	check(db.Gateways.CreateRoot(ctx, recoveryMap{"gatewayId": from, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "draining", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
 	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: 1}))
 	check(db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: slug, Persona: recoveryMap{"name": "Test"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
@@ -131,5 +117,112 @@ func testSharedAdmin(t *testing.T, db *platformstate.Store) {
 	mounted, _ := src.Heartbeat["mountedCustomers"].([]any)
 	if a != nil || dest == nil || dest.Epoch != 5 || dest.Source != "repair" || u.Gateway.GatewayID != to || len(mounted) != 1 || mounted[0] != "neighbor" {
 		t.Fatal("incomplete recovery")
+	}
+}
+
+func sharedAdminRequest(t *testing.T, srv *adminapi.Server, check func(error)) func(string, recoveryMap, int) recoveryMap {
+	return func(path string, body recoveryMap, want int) recoveryMap {
+		t.Helper()
+		data, e := json.Marshal(body)
+		check(e)
+		req := httptest.NewRequest("POST", "/api/admin"+path, strings.NewReader(string(data)))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Internal-Service-Key", "fixture")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("want %d got %d %s", want, rec.Code, rec.Body.String())
+		}
+		var result recoveryMap
+		check(json.Unmarshal(rec.Body.Bytes(), &result))
+		return result
+	}
+}
+
+func testSharedRoll(t *testing.T, db *platformstate.Store) {
+	ctx := t.Context()
+	check := func(e error) {
+		t.Helper()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	const from, to = "shared-lost", "shared-peer"
+	now := time.Now()
+	at := now.UnixMilli()
+	check(db.Config.PatchOrchestrator(ctx, recoveryMap{"placementAutomationOwner": "client", "placementAutomationYieldedAt": at}, ""))
+	defer func() {
+		check(db.Config.PatchOrchestrator(ctx, recoveryMap{"placementAutomationOwner": "fleet-controller", "placementAutomationYieldedAt": nil}, ""))
+	}()
+	diag := kube.GatewayPodDiagnostics{Status: kube.PodStatusUnknown}
+	srv := adminapi.NewServer(adminapi.ServerDeps{Store: db, ObserveGatewayPods: func(_ context.Context, id string) (kube.GatewayPodDiagnostics, error) {
+		if id != from {
+			t.Fatalf("wrong gateway %s", id)
+		}
+		return diag, nil
+	}, InternalServiceKey: "fixture", Now: func() time.Time { return now }})
+	defer srv.Shutdown(ctx)
+	request := sharedAdminRequest(t, srv, check)
+	for _, gw := range []string{from, to} {
+		check(db.Gateways.CreateRoot(ctx, recoveryMap{"gatewayId": gw, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
+		check(db.FleetRegistry.Create(ctx, recoveryMap{"gatewayId": gw, "createdAt": 1, "runtime": "cluster", "release": 1, "lifecycle": "serving", "heartbeat": recoveryMap{"status": "ready", "lastHeartbeatAt": at, "mountedCustomers": []any{}}, "kubernetes": recoveryMap{"status": "ready", "readyPods": 1, "totalPods": 1, "observedAt": at}, "helm": recoveryMap{}, "lastError": recoveryMap{}}))
+	}
+	live := recoveryMap{"imageTag": "live", "imageRepository": "repo"}
+	bad := recoveryMap{"imageTag": "broken", "imageRepository": "repo"}
+	check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: to, Release: 1, CreatedAt: 1, CreatedBy: "fixture", Payload: live, PayloadHash: helm.CanonicalFingerprint(live)}))
+	_, err := db.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{GatewayID: to, ExpectedLatestRelease: 1, CreatedAt: 2, CreatedBy: "fixture", UpdatedBy: "fixture", Activate: true, Payload: bad, PayloadHash: helm.CanonicalFingerprint(bad)})
+	check(err)
+	check(db.Journal.CreateOperation(ctx, recoveryMap{"id": "roll-original", "kind": "rollout", "status": "running", "createdAt": 2, "startedAt": 3, "gatewayId": to, "input": recoveryMap{"gatewayId": to, "targetRelease": 2}, "steps": []any{}}))
+	path := "/shared-gateways/" + from + "/roll-recovery"
+	b := recoveryMap{"targetGatewayId": to, "expectedLiveRelease": 1, "expectedDesiredRelease": 2}
+	if request(path, b, 409)["code"] != "observation-unknown" {
+		t.Fatal("unknown observation lost")
+	}
+	diag = kube.GatewayPodDiagnostics{Status: kube.PodStatusNotReady, TotalPods: 1}
+	request(path, b, 409)
+	diag = kube.GatewayPodDiagnostics{Status: kube.PodStatusMissing}
+	check(db.Journal.CreateOperation(ctx, recoveryMap{"id": "roll-busy", "kind": "migrate-user", "status": "pending", "createdAt": 3, "gatewayId": to, "input": recoveryMap{"fromGatewayId": to}, "steps": []any{}}))
+	if request(path, b, 409)["reasonCode"] != "roll-not-eligible" {
+		t.Fatal("migration not detected")
+	}
+	check(db.Journal.PatchOperation(ctx, "roll-busy", recoveryMap{"status": "failed", "completedAt": 4}, nil))
+	request(path+"?dryRun=true", b, 200)
+	stage := func(latest, desired int) {
+		t.Helper()
+		r, e := db.Gateways.GetRoot(ctx, to)
+		check(e)
+		if r.LatestRelease != latest || r.DesiredRelease != desired || r.LiveRelease == nil || *r.LiveRelease != 1 {
+			t.Fatalf("unexpected root %+v", r)
+		}
+	}
+	stage(2, 2)
+	first := request(path, b, 200)
+	diag.Status = kube.PodStatusUnknown
+	replay := request(path, b, 200)
+	if first["kind"] != "scheduled" || replay["kind"] != "already-scheduled" || first["operationId"] != replay["operationId"] {
+		t.Fatalf("recovery replay mismatch %+v %+v", first, replay)
+	}
+	stage(3, 2)
+	get := func(id string) platformstate.OperationRecord {
+		row, e := db.Journal.GetOperation(ctx, id)
+		check(e)
+		return *row
+	}
+	op := get(first["operationId"].(string))
+	d := deploymentReconciler{store: db, now: func() time.Time { return now }}
+	check(d.advanceOperation(ctx, get("roll-original")))
+	if get("roll-original").Status != "failed" {
+		t.Fatal("original rollout still blocks recovery")
+	}
+	check(d.advanceOperation(ctx, op))
+	stage(3, 3)
+	check(d.advanceOperation(ctx, get(op.ID)))
+	if get(op.ID).Status != "running" {
+		t.Fatal("marked complete before heartbeat")
+	}
+	release, e := db.Gateways.GetRelease(ctx, to, 3)
+	check(e)
+	if release.PayloadHash != helm.CanonicalFingerprint(live) || release.SourceRelease == nil || *release.SourceRelease != 1 {
+		t.Fatal("replacement payload mismatch")
 	}
 }

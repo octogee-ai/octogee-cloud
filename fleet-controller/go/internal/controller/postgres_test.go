@@ -269,6 +269,7 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	t.Run("shared-moves", func(t *testing.T) { testSharedMoves(t, db) })
 	t.Run("shared-scaler", func(t *testing.T) { testSharedScaler(t, db) })
 	t.Run("shared-admin", func(t *testing.T) { testSharedAdmin(t, db) })
+	t.Run("shared-roll", func(t *testing.T) { testSharedRoll(t, db) })
 	t.Run("restore-recovery", func(t *testing.T) { testRestoreRecovery(t, db) })
 	t.Run("source-recovery", func(t *testing.T) { testSourceRecovery(t, db) })
 	t.Run("automatic-shared", func(t *testing.T) { testAutomaticShared(t, db) })
