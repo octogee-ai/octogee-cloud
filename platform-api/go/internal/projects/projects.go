@@ -273,18 +273,20 @@ type AdmissionDecision struct {
 type AdmissionFunc func(ctx context.Context, req AdmissionRequest) (AdmissionDecision, error)
 
 type ProjectsDeps struct {
-	ProvisionAgent  func(context.Context, string, string, string) error
-	Store           ProjectsStore
-	Github          *GithubClient
-	Blobs           fleetbroker.BlobStore
-	DeliveryIntents DeliveryIntentsStore
-	FeaturePolicy   *publicroutes.FeaturePolicy
-	VerifyToken     middleware.TokenVerifier
-	AdmitCreate     AdmissionFunc
-	MaxProjectsFn   func(user *platformstate.PlatformUserRecord) int
-	CreateLimiter   *middleware.RateLimiter
-	Logger          *servicelogger.Logger
-	Now             func() time.Time
+	ProjectPullRequest func(http.ResponseWriter, *http.Request, string)
+	SeedCheckout       func(context.Context, hosts.GithubCheckpointExport, string, func() error) error
+	ProvisionAgent     func(context.Context, string, string, string) error
+	Store              ProjectsStore
+	Github             *GithubClient
+	Blobs              fleetbroker.BlobStore
+	DeliveryIntents    DeliveryIntentsStore
+	FeaturePolicy      *publicroutes.FeaturePolicy
+	VerifyToken        middleware.TokenVerifier
+	AdmitCreate        AdmissionFunc
+	MaxProjectsFn      func(user *platformstate.PlatformUserRecord) int
+	CreateLimiter      *middleware.RateLimiter
+	Logger             *servicelogger.Logger
+	Now                func() time.Time
 }
 
 func callerWorkspaceSlug(user middleware.AuthUser, rec *platformstate.PlatformUserRecord) string {
@@ -464,6 +466,22 @@ func NewProjectsHandler(deps ProjectsDeps) http.Handler {
 		})
 	})
 
+	var pull http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, ok := middleware.AuthUserFromContext(r.Context())
+		if !ok || user.UID == "" {
+			server.WriteError(w, 401, "unauthorized")
+			return
+		}
+		if deps.ProjectPullRequest == nil {
+			server.WriteError(w, 503, "project_repo_unavailable")
+			return
+		}
+		deps.ProjectPullRequest(w, r, user.UID)
+	})
+	if deps.CreateLimiter != nil {
+		pull = deps.CreateLimiter.Middleware("user", pull)
+	}
+	mux.Handle("POST /{wid}/{pid}/github-pull-request", middleware.RequireAuthenticatedUser(deps.VerifyToken, pull))
 	wrapCreate := http.Handler(createHandler)
 	wrapRepoSrc := http.Handler(repoSourceHandler)
 	if deps.CreateLimiter != nil {

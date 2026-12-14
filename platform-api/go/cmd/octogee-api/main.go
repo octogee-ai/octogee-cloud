@@ -472,6 +472,10 @@ func main() {
 		readRuntimePolicies = productModelAccess.ReadRuntimePolicies
 		platformDeps.ReadRuntimePolicies = readRuntimePolicies
 	}
+	projectsDeps.ProjectPullRequest = platformDeps.ProjectPullRequest
+	if gitHost != nil {
+		projectsDeps.SeedCheckout = gitHost.SeedCheckpoint
+	}
 	projectsDeps.ProvisionAgent = platformDeps.ProvisionProjectAgent
 	platformDeps.ProjectCreator = projects.NewProductProjectHandler(projectsDeps)
 	projectsHandler := projects.NewProjectsHandler(projectsDeps)
