@@ -1,6 +1,7 @@
 package provisioner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -10,10 +11,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"testing"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/mmsecrets"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
 )
@@ -156,6 +159,53 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 	}
 	if dirExists(filepath.Join(dst, "agents")) || len(to.Runtime.MountedUsers()) != 0 {
 		t.Fatal("staging published an unverified target")
+	}
+	if _, err := from.prepareSharedPatch(ctx, target, nil); err == nil {
+		t.Fatal("accepted a different gateway target")
+	}
+	write(dst, "secrets/mattermost-accounts.json", `{"alice-proj-old":"obsolete","other-coach":"keep"}`)
+	targetPatch, err := to.prepareSharedPatch(ctx, target, map[string]any{"agents": map[string]any{"entries": map[string]any{}}})
+	check(err)
+	values, err := mmsecrets.ReadSecrets(dst)
+	check(err)
+	if len(values) != 2 || values["alice-coach"] != "fixture" || values["other-coach"] != "keep" || !targetPatch.SecretsChanged {
+		t.Fatal("wrong account rotation")
+	}
+	entry := asMap(asMap(asMap(targetPatch.Patch["agents"])["entries"])["octogee-alice-coach"])
+	if entry["workspace"] != filepath.Join(dst, "customers", "alice") {
+		t.Fatal("source workspace leaked into target")
+	}
+	if peer := os.Getenv("OCTOGEE_RSYNC_TS_PEER"); peer != "" {
+		tmp := t.TempDir()
+		const raw = `{"agents":{"entries":{"octogee-alice-coach":{"model":"local","default":true,"tools":{"profile":"minimal","alsoAllow":["known"]}},"octogee-other-coach":{"model":"other"}}},"channels":{"mattermost":{"accounts":{"alice-coach":{},"alice-proj-old":{},"other-coach":{}}}},"bindings":[{"agentId":"octogee-alice-coach","match":{"channel":"discord","accountId":"custom"}}]}`
+		var current map[string]any
+		check(json.Unmarshal([]byte(raw), &current))
+		check(os.WriteFile(filepath.Join(tmp, "current.json"), []byte(raw), 0600))
+		if out, err := exec.CommandContext(ctx, "node", peer, "patch-manifest", tmp, src).CombinedOutput(); err != nil {
+			t.Fatalf("TS patch: %v %s", err, out)
+		}
+		expected, err := os.ReadFile(filepath.Join(tmp, "expected.json"))
+		check(err)
+		var want struct {
+			Patch  map[string]any
+			Result struct {
+				RoutingActivationRequired, SecretContractChanged bool
+				RestartExistingAccountIds                        []string
+			}
+		}
+		check(json.Unmarshal(expected, &want))
+		change, err := from.prepareSharedPatch(ctx, source, current)
+		check(err)
+		rawPatch, err := json.Marshal(change.Patch)
+		check(err)
+		if bytes.Contains(rawPatch, []byte("fixture")) {
+			t.Fatal("raw fixture token in config patch")
+		}
+		var patch map[string]any
+		check(json.Unmarshal(rawPatch, &patch))
+		if !reflect.DeepEqual(patch, want.Patch) || len(change.Routing) == 0 || !want.Result.RoutingActivationRequired || !reflect.DeepEqual(change.RestartExisting, want.Result.RestartExistingAccountIds) || change.SecretContractChanged != want.Result.SecretContractChanged {
+			t.Fatalf("shared patch mismatch: %s vs %s", rawPatch, expected)
+		}
 	}
 	for _, root := range []string{src, dst} {
 		write(root, identityPath, "temporary")

@@ -1087,21 +1087,32 @@ func invariantSatisfied(config map[string]any, inv platformInvariant) bool {
 	return false
 }
 
+func forceAgentWorkspaceOnly(rec map[string]any) {
+	tools, _ := rec["tools"].(map[string]any)
+	if tools == nil {
+		tools = map[string]any{}
+		rec["tools"] = tools
+	}
+	fsCfg, _ := tools["fs"].(map[string]any)
+	if fsCfg == nil {
+		fsCfg = map[string]any{}
+		tools["fs"] = fsCfg
+	}
+	fsCfg["workspaceOnly"] = true
+}
+
+func ReconcileSharedGatewayAgentEntry(id string, entry map[string]any) map[string]any {
+	agent := cloneValue(entry).(map[string]any)
+	forceAgentWorkspaceOnly(agent)
+	forceAgentToolPolicy(agent, id)
+	return agent
+}
+
 func applyInvariant(config map[string]any, inv platformInvariant) {
 	switch inv.kind {
 	case "customer-agent-workspace":
 		for _, rec := range userAgentRecords(config, inv.path) {
-			tools, _ := rec["tools"].(map[string]any)
-			if tools == nil {
-				tools = map[string]any{}
-				rec["tools"] = tools
-			}
-			fsCfg, _ := tools["fs"].(map[string]any)
-			if fsCfg == nil {
-				fsCfg = map[string]any{}
-				tools["fs"] = fsCfg
-			}
-			fsCfg["workspaceOnly"] = true
+			forceAgentWorkspaceOnly(rec)
 		}
 		return
 	case "customer-agent-tool-policy":

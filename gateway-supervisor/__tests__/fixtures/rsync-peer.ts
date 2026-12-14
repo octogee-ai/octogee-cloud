@@ -27,6 +27,20 @@ async function run() {
     }
     return;
   }
+  if (operation === "patch-manifest") {
+    const { readActivationManifest, applyOpenClawActivationManifest } = await import("../../lib/migration-activation-manifest.js");
+    const { materializeActivationManifestSecret } = await import("../../lib/migration-activation-secrets.js");
+    const { manifest } = await materializeActivationManifestSecret(tmpDir, await readActivationManifest(root, "alice"));
+    const current = JSON.parse(await readFile(path.join(tmpDir, "current.json"), "utf8"));
+    let patch: unknown;
+    const rpc = {
+      configGet: async () => ({ hash: "fixture", config: current }),
+      configPatch: async (value: unknown) => { patch = value; return {}; },
+    } as unknown as Parameters<typeof applyOpenClawActivationManifest>[1]["rpc"];
+    const result = await applyOpenClawActivationManifest(manifest, { rpc, gatewayClass: "shared", log: () => {} });
+    await writeFile(path.join(tmpDir, "expected.json"), JSON.stringify({ patch, result }));
+    return;
+  }
   if (operation === "verify-manifest") {
     const { readActivationManifest } = await import("../../lib/migration-activation-manifest.js");
     const value = await readActivationManifest(root, "alice");
