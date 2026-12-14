@@ -186,6 +186,11 @@ func (d *deploymentReconciler) reconcilePod(ctx context.Context, root platformst
 				return err
 			}
 		}
+		if root.GatewayClass == "shared" && d.store != nil {
+			if err := d.checkSharedWrite(ctx, root.GatewayID); err != nil {
+				return err
+			}
+		}
 		if err := d.beforeWrite(ctx, root); err != nil {
 			return err
 		}
@@ -261,11 +266,12 @@ func podReady(id string, pod kube.K8sObject, release map[string]any) bool {
 	return observed[0].Image == textField(release, "imageRepository")+":"+textField(release, "imageTag") &&
 		observed[0].EdgeImage == textField(edge, "imageRepository")+":"+textField(edge, "imageTag")
 }
-func (d *deploymentReconciler) tick(ctx context.Context) error {
+func (d *deploymentReconciler) tick(ctx context.Context, pending pendingReleases) error {
 	if d.cache == nil {
 		return errors.New("gateway convergence needs Kubernetes observation")
 	}
 	if err := d.cache.SyncOnce(ctx); err != nil {
+		clear(pending)
 		return err
 	}
 	roots, err := d.store.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{})
@@ -288,6 +294,17 @@ func (d *deploymentReconciler) tick(ctx context.Context) error {
 	for _, root := range convergence.OrderGatewaysForConvergence(roots) {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		release, _ := d.cache.ReadHelmRelease(helm.ReleaseNameForGateway(root.GatewayID))
+		if hold, err := d.holdPending(ctx, root, release, pending); hold {
+			if err != nil {
+				errs = append(errs, fmt.Errorf("%s pending Helm recovery: %w", root.GatewayID, err))
+			}
+			continue
+		}
+		if inst, ok := current[root.GatewayID]; ok && release != nil && release.Status == "failed" {
+			inst.Image.Tag = ""
+			current[root.GatewayID] = inst
 		}
 		if root.DesiredStatus == "retired" || root.RuntimeRestartFence != nil || root.RetirementClaim != nil {
 			continue

@@ -160,3 +160,25 @@ func TestVMPreemptionRetriesSpotAndChecksCustodyBeforeFallback(t *testing.T) {
 		}
 	}
 }
+
+func TestReleaseConcurrency(t *testing.T) {
+	vm, cluster := "builder-vm", "cluster"
+	roll := func(id string, lane *string) platformstate.OperationRecord {
+		return platformstate.OperationRecord{Kind: "rollout", ID: id, Status: "pending", RolloutLane: lane, Input: map[string]any{"gatewayId": id}}
+	}
+	for _, tc := range []struct {
+		a, b  *string
+		count int
+	}{
+		{&vm, &cluster, 2}, {&vm, &vm, 1}, {&cluster, &cluster, 1}, {nil, &cluster, 1}, {&vm, nil, 1},
+	} {
+		if got := selectOperations([]platformstate.OperationRecord{roll("first", tc.a), roll("second", tc.b)}, 0); len(got) != tc.count {
+			t.Fatalf("bad lane count %d", len(got))
+		}
+	}
+	prior := platformstate.OperationRecord{ID: "prior", Kind: "migrate-user", Status: "running", UserMigrationV2: map[string]any{"sourceGatewayId": "source", "targetGatewayId": "target"}}
+	got := selectOperations([]platformstate.OperationRecord{prior, roll("source", &vm), roll("target", &cluster), roll("z", &cluster)}, 0)
+	if len(got) != 1 || got[0].ID != "z" {
+		t.Fatal(got)
+	}
+}

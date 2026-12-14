@@ -273,3 +273,25 @@ func TestSubprocessRunnerUninstallAndSharedInspection(t *testing.T) {
 		t.Fatalf("unexpected pending releases: %v err=%v", pending, err)
 	}
 }
+
+func TestRecoverOnlyPendingRelease(t *testing.T) {
+	for _, tc := range []struct{ history, action string }{
+		{`[{"revision":1,"status":"pending-install"}]`, "uninstall"},
+		{`[{"revision":3,"status":"pending-upgrade"},{"revision":2,"status":"superseded"}]`, "rollback"},
+		{`[{"revision":1,"status":"pending-upgrade"},{"revision":2,"status":"deployed"}]`, ""},
+		{`[]`, ""},
+	} {
+		action := ""
+		runner := NewSubprocessRunner(RunnerDeps{RunHelm: func(ctx context.Context, args []string, _ int) (SubprocessResult, error) {
+			if args[0] == "history" {
+				return SubprocessResult{Stdout: tc.history}, nil
+			}
+			action = args[0]
+			return SubprocessResult{}, nil
+		}})
+		_, err := runner.RecoverRelease(t.Context(), "fixture", "shared-test")
+		if (err == nil) != (tc.action != "") || action != tc.action {
+			t.Fatalf("%s: %s, %v", tc.history, action, err)
+		}
+	}
+}

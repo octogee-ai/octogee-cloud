@@ -486,11 +486,12 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 				return poller.PollOnce(tCtx)
 			},
 		})
+		pendingHelm := pendingReleases{}
 		_ = runner.Register(loops.BackgroundLoopSpec{
 			Name:     "convergence-reconcile",
 			Interval: parsePositiveDurationMs(env, "RECONCILE_INTERVAL_MS", defaultReconcileInterval),
 			Tick: func(tCtx context.Context) error {
-				tickErr := errors.Join(deployments.tick(tCtx), runConvergenceHealthTick(tCtx, store, metrics, nowFn))
+				tickErr := errors.Join(deployments.tick(tCtx, pendingHelm), runConvergenceHealthTick(tCtx, store, metrics, nowFn))
 				metrics.RecordReconcile(tickErr == nil, nowFn().UnixMilli())
 				return tickErr
 			},

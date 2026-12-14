@@ -93,9 +93,22 @@ func evaluateRelease(op platformstate.OperationRecord, root *platformstate.Gatew
 
 func resources(op platformstate.OperationRecord) []string {
 	var keys []string
-	for _, name := range []string{"gatewayId", "fromGatewayId", "toGatewayId"} {
+	for _, name := range []string{"gatewayId", "fromGatewayId", "toGatewayId", "sourceGatewayId", "targetGatewayId"} {
 		if v := textField(op.Input, name); v != "" {
 			keys = append(keys, "g:"+v)
+		}
+	}
+	for _, name := range []string{"sourceGatewayId", "targetGatewayId"} {
+		if v := textField(op.UserMigrationV2, name); v != "" {
+			keys = append(keys, "g:"+v)
+		}
+	}
+	if op.Kind == "rollout" {
+		switch value(op.RolloutLane) {
+		case "cluster", "builder-vm":
+			keys = append(keys, "lane:"+*op.RolloutLane)
+		default:
+			keys = append(keys, "lane:cluster", "lane:builder-vm")
 		}
 	}
 	if op.GatewayID != nil {

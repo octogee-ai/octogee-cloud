@@ -203,6 +203,8 @@ var (
 	}
 )
 
+func PendingStatus(status string) bool { return pendingStatuses[status] }
+
 func isReleaseNotFound(stderr string) bool {
 	for _, p := range notFoundPatterns {
 		if p.MatchString(stderr) {
@@ -704,10 +706,23 @@ func (r *SubprocessRunner) recoverStuckRelease(ctx context.Context, namespace, r
 	if err := json.Unmarshal([]byte(hist.Stdout), &items); err != nil {
 		return "", fmt.Errorf("parse helm history %s: %w", release, err)
 	}
+	latest, latestStatus := 0, ""
 	bestRev := 0
 	for _, h := range items {
+		if h.Revision > latest {
+			latest, latestStatus = h.Revision, h.Status
+		}
 		if goodRollbackStatuses[h.Status] && h.Revision > bestRev {
 			bestRev = h.Revision
+		}
+	}
+	if !PendingStatus(latestStatus) {
+		return "", fmt.Errorf("helm %s no longer pending", release)
+	}
+	if cache := r.syncedCache(namespace); cache != nil {
+		observed, ok := cache.ReadHelmRelease(release)
+		if !ok || observed == nil || observed.Version != latest || observed.Status != latestStatus {
+			return "", fmt.Errorf("helm %s pending revision changed", release)
 		}
 	}
 	if bestRev == 0 {
