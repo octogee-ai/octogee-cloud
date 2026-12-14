@@ -573,6 +573,9 @@ func (d *sharedDelivery) finish(ctx context.Context, expedited bool) error {
 			return err
 		}
 	}
+	if d.builder == nil {
+		fp = AccountVerifyAppliedFingerprint(fp)
+	}
 	m.Lifecycle.recordApplied(slug, fp)
 	m.Runtime.MarkMounted(slug)
 	if err := clearMigratingInPin(users, slug); err != nil {

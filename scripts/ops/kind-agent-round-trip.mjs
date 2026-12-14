@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
@@ -79,28 +80,70 @@ export function agentReply(postList, { botUserId, after, prompt }) {
     .sort((a, b) => a.create_at - b.create_at)[0] ?? null;
 }
 
-// Use the user's persisted thread. A Coach reply and a ledger charge can
-// both succeed while the edge rejects every Activity event.
-export function completedActivity(thread, { channel, prompt, bot, reply }) {
-  const events = Object.values(thread?.posts ?? {}).filter(post => {
-    const ref = post.props?.octogee;
-    return !post.delete_at && post.channel_id === channel && post.user_id === bot && post.root_id === prompt
-      && ref?.schemaVersion === 3 && ref.projectionKind === "run" && ref.origin === "human"
-      && ref.mainChannelId === channel && ref.mainRootPostId === prompt && ref.inputPostId === prompt
-      && ref.turnId === prompt && ref.runId && ref.agentId && Number.isInteger(ref.ordinal);
-  });
-  for (const root of events) {
-    const start = root.props.octogee;
-    if (start.kind !== "activity.run-root" || !root.id) continue;
-    const linked = events.map(post => post.props.octogee).filter(ref =>
-      ref.activityRootPostId === root.id && ref.runId === start.runId && ref.agentId === start.agentId);
-    const commit = linked.find(ref => ref.kind === "agent.answer-commit" && ref.ordinal > start.ordinal
-      && ref.answer?.terminalOutcome === "completed" && ref.answer.deliveryOutcome === "delivered"
-      && Array.isArray(ref.answer.postIds) && ref.answer.postIds.includes(reply));
-    if (commit && linked.some(ref => ref.kind === "activity.run-complete"
-      && ref.status === "completed" && ref.ordinal > commit.ordinal)) return true;
-  }
-  return false;
+// The PWA consumes live OpenClaw frames. Keep only correlation fields, never
+// transcript text, and require a fresh run in this specific Coach conversation.
+export function observeActivity(socket, key) {
+  let ready = false, closed = false, challenge;
+  const runs = new Map();
+  let userMessages = 0, identified = 0;
+  socket.onclose = socket.onerror = () => { closed = true; };
+  socket.onmessage = ({ data }) => {
+    let frame;
+    try { frame = JSON.parse(data); } catch { return; }
+    const p = frame?.payload;
+    if (frame?.type !== "event" || !p) return;
+    if (frame.event === "activity.ready" && p.sessionKey === key) ready = true;
+    if (!challenge || typeof p.sessionKey !== "string") return;
+    if (p.sessionKey !== key && !p.sessionKey.startsWith(key + ":thread:")) return;
+    const user = frame.event === "session.message" && p.message?.role === "user";
+    if (!user && (frame.event !== "agent" || p.stream !== "lifecycle" || !Number.isSafeInteger(p.seq))) return;
+    // OpenClaw can annotate a persisted user turn without a run ID on the envelope.
+    // As in the native client, the transcript identity takes precedence.
+    if (user) userMessages++;
+    const runId = user ? (p.message.__openclaw?.runId ?? p.runId) : p.runId;
+    if (typeof runId !== "string" || !runId) return;
+    if (user) identified++;
+    const id = JSON.stringify([p.sessionKey, runId]);
+    if (!runs.has(id) && runs.size >= 32) return;
+    const run = runs.get(id) ?? { key: p.sessionKey };
+    runs.set(id, run);
+    if (user) {
+      if (typeof p.message.content === "string" && p.message.content.includes(challenge)) run.matched = true;
+      return;
+    }
+    const d = p.data;
+    if (d?.phase === "start") run.start ??= p.seq;
+    if (d?.phase === "error" || d?.aborted || d?.isError || d?.error || d?.stopReason === "error") run.failed = true;
+    if (d?.phase === "end" && p.seq > run.start) run.done = true;
+  };
+  const ensureOpen = () => { if (closed) throw new Error("Activity socket disconnected"); };
+  return {
+    ready() { ensureOpen(); return ready; },
+    arm(value) { ensureOpen(); if (ready) challenge = value; },
+    completed(prompt) {
+      ensureOpen();
+      return [...runs.values()].some(run => run.done && !run.failed &&
+        run.matched && (run.key === key || run.key === key + ":thread:" + prompt));
+    },
+    summary() {
+      const seen = [...runs.values()];
+      return "userMessages=" + userMessages + " identified=" + identified + " " +
+        ["start", "matched", "done", "failed"].map(k => k + "=" + seen.filter(r => r[k] !== undefined).length).join(" ");
+    },
+    close() { socket.close(); },
+  };
+}
+
+async function openActivity(deps, options, chat, channelId) {
+  const api = await deps.platformApi(chat.token);
+  const router = await deps.routerOrigin();
+  const ticket = await api.post("/api/openclaw/ticket", { channelId });
+  const prefix = "agent:octogee-" + options.user + "-coach:mattermost:";
+  if (ticket.gatewayId !== options.gateway || !["group", "channel"].some(kind => ticket.sessionKey === prefix + kind + ":" + channelId)
+    || !/^[a-f0-9-]{36}$/.test(ticket.wsTicket)) throw new Error("Unexpected Activity ticket scope");
+  const url = router.replace(/^http:/, "ws:") + "/g/" + options.gateway + "/api/openclaw/ws/" + ticket.wsTicket;
+  const socket = deps.openSocket(url);
+  return observeActivity(socket, ticket.sessionKey);
 }
 
 export function ledgerEvidence(rows, expected, caller = "the user") {
@@ -197,7 +240,7 @@ export async function placeOnSharedGateway(deps, options) {
 }
 
 export async function coachRoundTrip(deps, options, ledger, existingChat) {
-  const { log, clock } = deps;
+  const { clock } = deps;
   let chat = existingChat;
   if (!chat) {
     const issued = deps.fleet(["user", "issue-passwords", options.user, "--apply"]).response;
@@ -210,10 +253,26 @@ export async function coachRoundTrip(deps, options, ledger, existingChat) {
   const channel = channels.find(Boolean);
   if (!channel) throw new Error(`${options.user} has no ${options.user}-coach channel`);
 
-  const sent = await chat.post("/api/v4/posts", { channel_id: channel.id, message: PROMPT });
+  const activity = options.requireActivity ? await openActivity(deps, options, chat, channel.id) : null;
+  try {
+    if (activity) {
+      await waitFor(activity.ready, { timeoutMs: 30_000, intervalMs: 200, label: "activity.ready for Coach" }, clock);
+    }
+    return await sendAndCheck(deps, options, ledger, { chat, channel, bot, activity });
+  } finally {
+    activity?.close();
+  }
+}
+
+async function sendAndCheck(deps, options, ledger, { chat, channel, bot, activity }) {
+  const { log, clock } = deps;
+  const challenge = activity ? randomUUID() : null;
+  activity?.arm(challenge);
+  const message = challenge ? PROMPT + " Reference " + challenge : PROMPT;
+  const sent = await chat.post("/api/v4/posts", { channel_id: channel.id, message });
   log(`Posted to ${options.user}-coach; waiting up to ${Math.round(options.replyTimeoutMs / 1000)}s for ${bot.username}`);
   const reply = await waitFor(async () => agentReply(
-    await chat.get(`/api/v4/channels/${channel.id}/posts?since=${sent.create_at}`),
+    await chat.get(activity ? `/api/v4/posts/${sent.id}/thread` : `/api/v4/channels/${channel.id}/posts?since=${sent.create_at}`),
     { botUserId: bot.id, after: sent.create_at, prompt: options.requireActivity ? sent.id : undefined },
   ), { timeoutMs: options.replyTimeoutMs, intervalMs: 5_000, label: `a reply from ${bot.username}` }, clock)
     .catch(error => {
@@ -234,11 +293,14 @@ export async function coachRoundTrip(deps, options, ledger, existingChat) {
     }
   }, { timeoutMs: 60_000, intervalMs: 5_000, label: "the broker's usage ledger" }, clock);
   log(`Ledger: ${evidence.calls} call(s) to ${evidence.provider}/${evidence.model}, ${evidence.totalTokens} tokens, $${evidence.costUsd.toFixed(6)}`);
-  if (options.requireActivity) {
-    const query = { channel: channel.id, prompt: sent.id, bot: bot.id, reply: reply.id };
-    await waitFor(async () => completedActivity(await chat.get(`/api/v4/posts/${sent.id}/thread`), query),
-      { timeoutMs: 60_000, intervalMs: 3_000, label: "Activity start, answer and completion for the Coach reply" }, clock);
-    log("Verified Activity start, answer and completion on the same Coach turn");
+  if (activity) {
+    try {
+      await waitFor(() => activity.completed(sent.id),
+        { timeoutMs: 60_000, intervalMs: 1_000, label: "native Activity start and completion for this Coach prompt" }, clock);
+    } finally {
+      log("Native Activity counts " + activity.summary());
+    }
+    log("Verified native Activity and the threaded Coach reply for the same prompt");
   }
   return { reply, evidence };
 }
@@ -369,6 +431,12 @@ export async function kindDependencies(options) {
         forwards.push(chat);
         return mattermostSession(chat.origin, username, password);
       },
+      routerOrigin: async () => {
+        const router = await portForward(kubectl, "gateway-router", 3001);
+        forwards.push(router);
+        return router.origin;
+      },
+      openSocket: url => new WebSocket(url, { headers: { origin: "http://localhost:4322" } }),
       platformApi: async token => {
         const api = await portForward(kubectl, "octogee-api", 3001);
         forwards.push(api);
