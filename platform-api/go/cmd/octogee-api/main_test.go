@@ -102,7 +102,7 @@ func TestExtraCACertsLoadingAndWSRouting(t *testing.T) {
 
 func TestDeploymentGiteaURL(t *testing.T) {
 	t.Setenv("GITEA_URL", "")
-	for _, namespace := range []string{"octogee", "octogee-test"} {
+	for _, namespace := range []string{"octogee", "fixture-blue"} {
 		if got := deploymentGiteaURL(namespace); got != "http://octogee-gitea-http."+namespace+".svc.cluster.local:3000" {
 			t.Fatalf("workspace broker origin %q", got)
 		}
