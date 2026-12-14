@@ -1681,6 +1681,12 @@ func (p *ChatProxy) bridgeOpenClawWS(
 		defer cancel()
 		var lastFilteredLog time.Time
 		filtered := map[string]int{}
+		logFiltered := func() {
+			if len(filtered) > 0 {
+				p.cfg.Logger.Info(fmt.Sprintf("[proxy] OC WS fan-out filtered frames uid=%s window=%dms counts=%s (correct per-user routing, not lost messages)", redeemed.UID, frameDropLogWindow.Milliseconds(), drainFilteredCounts(filtered)))
+			}
+		}
+		defer logFiltered()
 		for {
 			op, data, err := upstream.ReadMessage()
 			if err != nil {
@@ -1714,7 +1720,7 @@ func (p *ChatProxy) bridgeOpenClawWS(
 					lastFilteredLog = now
 				} else if now.Sub(lastFilteredLog) >= frameDropLogWindow {
 					lastFilteredLog = now
-					p.cfg.Logger.Info(fmt.Sprintf("[proxy] OC WS fan-out filtered frames uid=%s window=%dms counts=%s (correct per-user routing, not lost messages)", redeemed.UID, frameDropLogWindow.Milliseconds(), drainFilteredCounts(filtered)))
+					logFiltered()
 				}
 				continue
 			}

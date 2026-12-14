@@ -78,7 +78,20 @@ func TestOpenClawWSUpgradeLogsRefusalsBeforeTheUpstream(t *testing.T) {
 	}
 }
 
+func readUntilClosed(c *ws.Conn) {
+	for {
+		if _, _, err := c.ReadMessage(); err != nil {
+			return
+		}
+	}
+}
+
 func startOpenClawWSLoggingEdge(t *testing.T, logs *lockedBuffer) *ws.PipeListener {
+	t.Helper()
+	return startOpenClawWSLoggingEdgeWithUpstream(t, logs, readUntilClosed)
+}
+
+func startOpenClawWSLoggingEdgeWithUpstream(t *testing.T, logs *lockedBuffer, upstream func(*ws.Conn)) *ws.PipeListener {
 	t.Helper()
 	upLn := ws.NewPipeListener()
 	t.Cleanup(func() { _ = upLn.Close() })
@@ -88,11 +101,7 @@ func startOpenClawWSLoggingEdge(t *testing.T, logs *lockedBuffer) *ws.PipeListen
 			return
 		}
 		defer c.Close()
-		for {
-			if _, _, err := c.ReadMessage(); err != nil {
-				return
-			}
-		}
+		upstream(c)
 	})}
 	go func() { _ = upSrv.Serve(upLn) }()
 	t.Cleanup(func() { _ = upSrv.Close() })
@@ -160,5 +169,25 @@ func TestOpenClawWSBridgeLogsADroppedInboundFrameWithoutItsContent(t *testing.T)
 	}
 	if strings.Contains(logs.String(), "frame-content-marker") {
 		t.Fatal("proxy logs carry frame content")
+	}
+}
+
+func TestOpenClawWSBridgeLogsFilteredFramesWhenTheConnectionEnds(t *testing.T) {
+	logs := &lockedBuffer{}
+	browserLn := startOpenClawWSLoggingEdgeWithUpstream(t, logs, func(c *ws.Conn) {
+		_ = c.WriteText(`{"type":"event","event":"agent","payload":{"sessionKey":"agent:octogee-other-coach:main","runId":"r-other"}}`)
+		_ = c.WriteText(`{"type":"event","event":"agent","payload":{"sessionKey":"agent:octogee-other-coach:main","runId":"r-other"}}`)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	client, _, err := ws.Dial(ctx, "ws://pipe.local"+ocWSTestPath, DialOpts(http.Header{"Origin": []string{"https://app.example.com"}}, browserLn))
+	if err != nil {
+		t.Fatalf("dial openclaw ws: %v", err)
+	}
+	defer client.Close()
+
+	line := logs.waitFor(t, "[proxy] OC WS fan-out filtered frames uid=u-alice window=60000ms counts=")
+	if !strings.Contains(line, `"INFO"`) || !strings.Contains(line, "=2 (correct per-user routing, not lost messages)") {
+		t.Fatalf("filtered frame summary: %s", line)
 	}
 }
