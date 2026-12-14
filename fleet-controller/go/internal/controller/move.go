@@ -129,8 +129,7 @@ func (d *deploymentReconciler) checkMoveRoster(ctx context.Context, id string, p
 	}
 	var h *surge.SurgePodHealth
 	if source != nil && source.Request.From == id && source.Request.ReturnLease != "" && source.Source.Allocation != nil {
-		at := surge.MoveEndpoint{Pod: pod, GatewayID: id, Slug: source.Request.Slug, MigrationID: "surge-" + id + "-" + pod.UID}
-		h, err = d.surge.ReadReleasedOwnerHealth(ctx, at, source.Source.Allocation.Generation)
+		h, err = d.surge.ReadReturningOwnerHealth(ctx, pod, id, source.Request.Slug, source.Source.Allocation.Generation)
 	} else {
 		h, err = d.surge.ReadPodHealth(ctx, pod, id)
 	}
@@ -174,6 +173,11 @@ func (d *deploymentReconciler) checkMoveRoster(ctx context.Context, id string, p
 			live.Source.GatewayClass == "isolated" && len(rows) != 1 ||
 			!slices.ContainsFunc(rows, func(r platformstate.GatewayAssignment) bool { return r.UID == a.UID && r.Revision == a.Revision }) {
 			return unsettled
+		}
+		if h.TerminalTarget != nil && *h.TerminalTarget != "surge-"+id+"-"+pod.UID {
+			if err := migration.VerifyPreviousBuilderDelivery(ctx, tx, live, pod.UID, *h.TerminalTarget); err != nil {
+				return err
+			}
 		}
 		return excludeCompetingTransfers(ctx, tx, a, live.Operation.ID)
 	})

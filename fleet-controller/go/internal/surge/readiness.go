@@ -29,6 +29,16 @@ func (c *SurgeRuntimeClient) ReadReleasedOwnerHealth(ctx context.Context, at Mov
 	return c.readPodHealth(ctx, at, generation)
 }
 
+// ReadReturningOwnerHealth also reports an earlier activation receipt on
+// a guest that has not restarted. The caller must prove that activation
+// committed the current assignment in the return transaction.
+func (c *SurgeRuntimeClient) ReadReturningOwnerHealth(ctx context.Context, pod SurgePod, id, slug string, generation int) (*SurgePodHealth, error) {
+	if id == "" || slug == "" || generation < 1 {
+		return nil, errors.New("missing isolated return authority")
+	}
+	return c.readPodHealth(ctx, MoveEndpoint{Pod: pod, GatewayID: id, Slug: slug}, generation)
+}
+
 func (c *SurgeRuntimeClient) readPodHealth(ctx context.Context, at MoveEndpoint, generation int) (*SurgePodHealth, error) {
 	pod, gatewayID := at.Pod, at.GatewayID
 	if net.ParseIP(pod.PodIP) == nil || pod.UID == "" || pod.Terminating || pod.CrashLooping || !pod.GatewayContainerRunning {
@@ -99,9 +109,16 @@ func (c *SurgeRuntimeClient) readPodHealth(ctx context.Context, at MoveEndpoint,
 			MigrationID, Slug, TargetPodUID string
 			CompletionStarted, ProcessHeld  *bool
 		}
-		if json.Unmarshal(ready.TerminalTarget, &receipt) != nil || receipt.MigrationID != at.MigrationID || receipt.Slug != at.Slug || receipt.TargetPodUID != pod.UID ||
+		if json.Unmarshal(ready.TerminalTarget, &receipt) != nil || receipt.Slug != at.Slug || receipt.TargetPodUID != pod.UID ||
 			receipt.ProcessHeld == nil || *receipt.ProcessHeld || receipt.CompletionStarted == nil || !*receipt.CompletionStarted {
 			return nil, errors.New("isolated terminal receipt does not match the released handoff")
+		}
+		if at.MigrationID == "" {
+			if receipt.MigrationID != "surge-"+gatewayID+"-"+pod.UID && !strings.HasPrefix(receipt.MigrationID, "mig-") {
+				return nil, errors.New("unknown isolated return receipt")
+			}
+		} else if receipt.MigrationID != at.MigrationID {
+			return nil, errors.New("isolated terminal migration changed")
 		}
 		if !result.boundToPod || !*ready.OpenclawUp || !result.HandoffReleased || result.PrelaunchState != "serving" ||
 			state.ConfiguredUser == nil || state.ConfiguredUser.Generation == nil || *state.ConfiguredUser.Generation != generation ||

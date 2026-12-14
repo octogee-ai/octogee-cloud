@@ -8,6 +8,7 @@ import (
 	"maps"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -218,4 +219,42 @@ func VerifyBuilderDelivery(ctx context.Context, tx *platformstate.Store, op plat
 		return errors.New("builder final delivery is not acknowledged")
 	}
 	return nil
+}
+
+// VerifyPreviousBuilderDelivery is only for an isolated source being
+// returned directly after activation. A later move for the same user cannot
+// reuse an earlier terminal, even if it returns to the same guest.
+func VerifyPreviousBuilderDelivery(ctx context.Context, tx *platformstate.Store, s MoveState, pod, terminal string) error {
+	deny := errors.New("activation receipt does not own this serving assignment")
+	id, ok := strings.CutPrefix(terminal, "mig-")
+	a, lease := s.Assignment, s.Source.Allocation
+	if !ok || id == "" || len(id) > 200 || lease == nil || s.Request.ReturnLease == "" || lease.LeaseID != s.Request.ReturnLease ||
+		a.Source != "migrate-user" || a.State != "serving" || a.GatewayID != s.Request.From || a.Epoch < 1 || s.User.Gateway == nil ||
+		s.User.Gateway.GatewayAssignedAt == nil || *s.User.Gateway.GatewayAssignedAt != a.CreatedAt {
+		return deny
+	}
+	op, err := tx.Journal.GetOperation(ctx, id)
+	if err != nil {
+		return err
+	}
+	if op == nil || op.Kind != "migrate-user" || op.Status != "succeeded" || op.SupersededBy != nil || op.CancellationRequestedAt != nil ||
+		op.RolledBack == nil || *op.RolledBack || op.StartedAt == nil || *op.StartedAt <= 0 || *op.StartedAt > a.CreatedAt ||
+		op.CutoverCommittedAt == nil || *op.CutoverCommittedAt != a.CreatedAt || op.CompletedAt == nil || *op.CompletedAt < a.CreatedAt ||
+		op.SchedulerHandoffReleased == nil || !*op.SchedulerHandoffReleased || op.SchedulerHandoffReleasedAt == nil || *op.SchedulerHandoffReleasedAt != *op.CompletedAt ||
+		op.Input["uid"] != a.UID || op.Input["userSlug"] != a.Slug || op.Input["toGatewayId"] != a.GatewayID || op.Output["sharedMoveVersion"] != "1" {
+		return deny
+	}
+	if strings.HasPrefix(lease.LeaseID, "operator-") {
+		if op.Input["source"] != "operator-isolated-gateway" || s.User.OpenClaw.ManagedBy != "operator" {
+			return deny
+		}
+	} else if op.ID != fmt.Sprintf("builder-activate-%s-g%d", a.GatewayID, lease.Generation) || op.Input["source"] != "builder-activation-lease" {
+		return deny
+	}
+	from, _ := op.Input["fromGatewayId"].(string)
+	if from == "" || from == a.GatewayID {
+		return deny
+	}
+	prior := HandoffRequest{OperationID: id, MigrationID: terminal, From: from, To: a.GatewayID, BuilderLease: lease.LeaseID, ClaimStartedAt: *op.StartedAt, UID: a.UID, Slug: a.Slug, Epoch: a.Epoch - 1}
+	return VerifyBuilderDelivery(ctx, tx, *op, prior, pod)
 }
