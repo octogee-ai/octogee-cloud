@@ -141,7 +141,7 @@ func TestAProjectAgentInErrorIsLeftOutOfEveryMountSelection(t *testing.T) {
 	owner, member, token, failed := "aaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbb", "fixture", "error"
 	agents := []BrokerProjectAgent{
 		{ProjectID: "app1", Enabled: true, Token: &token, MMUserID: &member, GithubBacked: true, Status: &failed},
-		{ProjectID: "app2", Enabled: true, Token: &token, MMUserID: &member},
+		{ProjectID: "app2", Enabled: true, Token: &token},
 	}
 	entries := BuildProjectAgentEntries("alice", "/root/customers/alice", "/root/agents", agents, "model", true, func(string) string { return "" })
 	if len(entries) != 1 || entries[0]["id"] != "octogee-alice-proj-app2-coach" {
@@ -184,5 +184,22 @@ func TestAProjectAgentEnteringOrLeavingErrorMakesAMountedUserStale(t *testing.T)
 				t.Fatalf("githubBacked=%v: a mounted user must be re-patched when its agent enters or leaves error: %v", githubBacked, stale)
 			}
 		}
+	}
+}
+
+func TestMountRefusesToRestoreOutsideTheConfiguredCustomersDirectory(t *testing.T) {
+	lookup := projectAgentRepoServer(t, map[string]string{"app1/memory/notes.md": "remembered"}, http.StatusOK)
+	rpc := &mountProbeRPC{}
+	l, snap, workspace := githubAgentMount(t, lookup, rpc)
+	l.CustomersDir = filepath.Join(t.TempDir(), "customers")
+
+	if err := l.applyUserMountConfigPatch(t.Context(), snap); !errors.Is(err, errRefuseStage) {
+		t.Fatalf("a restore that would write outside the configured customers directory must be refused: %v", err)
+	}
+	if rpc.calls != 0 {
+		t.Fatal("the config patch must not run after a refused restore")
+	}
+	if _, err := os.Lstat(workspace); !os.IsNotExist(err) {
+		t.Fatalf("a refused restore must not write a workspace: %v", err)
 	}
 }
