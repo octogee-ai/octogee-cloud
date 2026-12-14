@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/workspace"
@@ -116,5 +117,59 @@ func TestProjectAgentWorkspaceWithoutFilesFailsTheSave(t *testing.T) {
 	}
 	if _, err := svc.PersistSharedUserFiles(context.Background(), root, "alice", false); err == nil {
 		t.Fatal("a configured project agent without durable files must fail the save")
+	}
+}
+
+func TestCleanAutosaveTicksPushOnlyChangedProjectAgentWorkspaces(t *testing.T) {
+	root, remote, svc := projectAgentSaveFixture(t)
+	transport := svc.deps.ProjectAgentTransport
+	var transports, records atomic.Int32
+	svc.deps.ProjectAgentTransport = func(ctx context.Context, slug string, write bool) (string, []string, error) {
+		transports.Add(1)
+		return transport(ctx, slug, write)
+	}
+	svc.deps.RecordCheckpoint = func(context.Context, CheckpointRecordInput) error {
+		records.Add(1)
+		return nil
+	}
+	tick := func() {
+		t.Helper()
+		if _, err := svc.PersistSharedUserFiles(context.Background(), root, "alice", true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pushes := func() string {
+		t.Helper()
+		out, err := exec.Command("git", "--git-dir", remote, "rev-list", "--count", "main").CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v %s", err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	tick()
+	if transports.Load() != 1 || records.Load() != 1 || pushes() != "1" {
+		t.Fatalf("first tick: transports=%d records=%d pushes=%s", transports.Load(), records.Load(), pushes())
+	}
+	for range 10 {
+		tick()
+	}
+	if transports.Load() != 1 || records.Load() != 1 || pushes() != "1" {
+		t.Fatalf("unchanged ticks must not reach the broker or push: transports=%d records=%d pushes=%s", transports.Load(), records.Load(), pushes())
+	}
+
+	coach := filepath.Join(root, "alice", ".system", "project-coaches", "site")
+	if err := os.WriteFile(filepath.Join(coach, "memory", "2026-12-15.md"), []byte("new note\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tick()
+	if transports.Load() != 2 || pushes() != "2" {
+		t.Fatalf("a changed agent workspace must be pushed on a clean tick: transports=%d pushes=%s", transports.Load(), pushes())
+	}
+	if got := remoteProjectAgentFile(t, remote, "memory/2026-12-15.md"); got != "new note\n" {
+		t.Fatalf("new memory = %q", got)
+	}
+	if records.Load() != 1 {
+		t.Fatalf("an agent-only change must not write the workspace checkpoint: records=%d", records.Load())
 	}
 }
