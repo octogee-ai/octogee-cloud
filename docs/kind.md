@@ -466,8 +466,7 @@ tokens it remembers keep working.
 ## Talk to the agent
 
 Open the Coach channel in Mattermost and send a message. The agent answers in
-the channel, in one post that it edits as the reply grows. To have it answer in
-a thread instead, set the gateway values `env.mmReplyToMode` (`off`, `first`,
+a thread, as it does in the hosted PWA. To change delivery, set the gateway values `env.mmReplyToMode` (`off`, `first`,
 `all` or `batched`) and `env.mmStreamingMode` (`off`, `partial`, `block` or
 `progress`), which fill OpenClaw's `channels.mattermost.replyToMode` and
 `streaming.mode` when a gateway's config does not set them.
@@ -509,9 +508,10 @@ It adds the shared gateway `shared-a` and the user `lin` if they are missing,
 issues `lin` new passwords, signs in to Mattermost as `lin`, sends one message in
 `lin-coach` and waits up to five minutes for the agent's reply. It then checks
 that the broker recorded a successful model call for `lin` in the platform
-database. The signed-in user must also see the Activity run start, an answer
-commit referencing that reply, and a successful completion in the same thread.
-The check reuses the original prompt and allows a minute for delivery.
+database. Before posting, the check opens the signed-in user’s live Coach
+Activity subscription and waits for readiness. It requires a native run start
+and successful completion for the same prompt as the threaded reply. It allows
+a minute for those events and sends no extra prompt.
 It starts its own port-forwards, so it needs none of yours:
 
 ```bash
