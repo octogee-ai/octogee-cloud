@@ -2,11 +2,14 @@ package server
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -247,4 +250,63 @@ func TestChatModelWithConfiguredBroker(t *testing.T) {
 			t.Errorf("got %d %s, want %d", rec.Code, rec.Body, want)
 		}
 	}
+}
+
+func TestIsolatedFlushUsesCurrentFleetClaim(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(dir+"/credential", []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var state atomic.Value
+	state.Store(`{"state":"unavailable","reason":"retiring","gatewayId":"lin-s-one"}`)
+	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" {
+			t.Error("expected broker POST")
+			w.WriteHeader(400)
+			return
+		}
+		var body map[string]any
+		if json.NewDecoder(r.Body).Decode(&body) != nil || body["gatewayId"] != "lin-s-one" {
+			t.Error("missing gateway binding")
+			w.WriteHeader(400)
+			return
+		}
+		switch r.URL.Path {
+		case "/internal/fleet/builder-identity":
+			io.WriteString(w, `{"identity":`+state.Load().(string)+`}`)
+		case "/internal/fleet/uid-for-slug":
+			io.WriteString(w, `{"uid":"owner"}`)
+		case "/internal/fleet/user-snapshot":
+			io.WriteString(w, `{"user":{"uid":"owner","slug":"lin","status":"complete","gatewayId":"lin-s-one","projects":[]}}`)
+		case "/internal/fleet/assignment-roster":
+			io.WriteString(w, `{"assignments":[{"uid":"owner","epoch":42,"state":"quiescing"}]}`)
+		default:
+			t.Errorf("unexpected broker path %s", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer broker.Close()
+	env := map[string]string{"GATEWAY_CLASS": "isolated", "GATEWAY_PROFILE": "isolated", "GATEWAY_ID": "lin-s-one", "GATEWAY_USER_SLUG": "stale", "CUSTOMERS_DIR": dir, "OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH": dir + "/credential", "OCTOGEE_API_SA_TOKEN_PATH": dir + "/unused", "FLEET_BROKER_URL": broker.URL, "INTERNAL_SERVICE_KEY": "fixture-internal", "PUBLIC_APP_ORIGINS": "https://example.org"}
+	srv, err := New(Config{Getenv: func(k string) string { return env[k] }, DisableBackgroundBoot: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	flush := func(slug string, want int) {
+		t.Helper()
+		req := httptest.NewRequest("POST", "/internal/projects/flush", strings.NewReader(`{"slug":"`+slug+`"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(auth.GatewayInternalKeyHeader, "fixture-internal")
+		out := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(out, req)
+		if out.Code != want {
+			t.Errorf("flush %s returned %d, want %d: %s", slug, out.Code, want, out.Body)
+		}
+	}
+	flush("lin", 403)
+	state.Store(`{"state":"claimed","gatewayId":"lin-s-one","builderSlug":"lin","ownerUid":"owner","leaseId":null,"generation":null}`)
+	flush("lin", 200)
+	flush("stale", 403)
+	state.Store(`{"state":"claimed","gatewayId":"lin-s-other","builderSlug":"lin","ownerUid":"owner","leaseId":null,"generation":null}`)
+	flush("lin", 403)
 }

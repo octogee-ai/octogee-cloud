@@ -7,12 +7,13 @@ import { dsn, newPool, newSchemaName } from "./fixtures/harness.js";
 
 function databaseEnvironment(connectionString: string): Record<string, string> {
   const url = new URL(connectionString);
+  const socket = url.searchParams.get("host");
   return {
-    PLATFORM_DB_HOST: url.hostname,
+    PLATFORM_DB_HOST: socket || url.hostname,
     PLATFORM_DB_PORT: url.port,
     PLATFORM_DB_NAME: url.pathname.slice(1),
     PLATFORM_DB_USER: decodeURIComponent(url.username),
-    PLATFORM_DB_PASSWORD: decodeURIComponent(url.password),
+    PLATFORM_DB_PASSWORD: decodeURIComponent(url.password) || (socket?.startsWith("/") ? "unused-local-socket" : ""),
     PLATFORM_DB_SSLMODE: "disable",
   };
 }
