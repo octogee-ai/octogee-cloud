@@ -209,7 +209,11 @@ func TestCloneOfAReadyCheckoutQuarantinesALeftoverPreviousCheckout(t *testing.T)
 	if _, err := os.Lstat(leftover); !os.IsNotExist(err) {
 		t.Fatalf("the leftover previous checkout must be removed: %v", err)
 	}
-	data, err := os.ReadFile(filepath.Join(l.root, "git-worktree-quarantine", "alice", "demo-0123456789abcdef", "old.txt"))
+	quarantined, err := filepath.Glob(filepath.Join(l.root, "git-worktree-quarantine", "alice", "demo-*", "old.txt"))
+	if err != nil || len(quarantined) != 1 {
+		t.Fatalf("the leftover previous checkout must be quarantined: %v %v", quarantined, err)
+	}
+	data, err := os.ReadFile(quarantined[0])
 	if err != nil || string(data) != "old" {
 		t.Fatalf("the leftover previous checkout must be quarantined: %q %v", data, err)
 	}

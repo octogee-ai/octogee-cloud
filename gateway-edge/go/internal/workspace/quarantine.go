@@ -77,11 +77,12 @@ func retiredCheckouts(dest string) []string {
 
 func settleRetiredCheckouts(ctx context.Context, logger *logging.Logger, dest, quarantineDir string) {
 	for _, retired := range retiredCheckouts(dest) {
-		quarantine := filepath.Join(quarantineDir, filepath.Base(dest)+"-"+strings.TrimPrefix(filepath.Base(retired), retiredCheckoutPrefix(dest)))
-		if err := os.RemoveAll(quarantine); err != nil {
+		var suffix [8]byte
+		if _, err := rand.Read(suffix[:]); err != nil {
 			logger.Warn("workspace-git: previous checkout left in place", logging.Fields{"path": retired, "message": err.Error()})
 			continue
 		}
+		quarantine := filepath.Join(quarantineDir, filepath.Base(dest)+"-"+hex.EncodeToString(suffix[:]))
 		finishRetiredCheckout(ctx, logger, retired, quarantine)
 	}
 }

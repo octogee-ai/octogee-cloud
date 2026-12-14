@@ -266,14 +266,27 @@ func TestALeftoverPreviousCheckoutIsQuarantinedOnTheNextAttempt(t *testing.T) {
 		filepath.Join(".site-retired-0123456789abcdef", "old.txt"): "old",
 	})
 	quarantineDir := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(quarantineDir, "site-0123456789abcdef"), 0o700); err != nil {
-		t.Fatal(err)
+	earlier := filepath.Join(quarantineDir, "site-0123456789abcdef")
+	for name, body := range map[string]string{"old.txt": "old", "removed-later.txt": "only copy"} {
+		if err := os.MkdirAll(earlier, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(earlier, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	settleRetiredCheckouts(context.Background(), nil, f.dest, quarantineDir)
-	assertFile(t, filepath.Join(quarantineDir, "site-0123456789abcdef", "old.txt"), "old")
 	if retired := retiredSiblings(t, f.parent); len(retired) != 0 {
 		t.Fatalf("the leftover previous checkout must be removed: %v", retired)
+	}
+	assertFile(t, filepath.Join(earlier, "removed-later.txt"), "only copy")
+	entries, err := os.ReadDir(quarantineDir)
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("the leftover must be quarantined beside the earlier quarantine: %v %v", entries, err)
+	}
+	for _, entry := range entries {
+		assertFile(t, filepath.Join(quarantineDir, entry.Name(), "old.txt"), "old")
 	}
 	assertFile(t, filepath.Join(f.dest, "keep.txt"), "new")
 }
