@@ -66,6 +66,8 @@ var exportPreviewUnavailableErrors = map[string]bool{
 	"workspace mutation is in progress":                                                                       true,
 }
 
+var errExportScanTimeout = &AgentImportError{Code: "export_scan_timeout", Message: "This workspace is too large to scan in time. Remove large files from the agent workspace, then try again."}
+
 type AgentExportRuntime interface {
 	Agents(ctx context.Context) (any, error)
 	Repos(ctx context.Context) (any, error)
@@ -426,6 +428,9 @@ func (rt *defaultAgentExportRuntime) captureSnapshot(ctx context.Context, source
 		ConfigPath:  rt.gitleaksConfig,
 		CurrentOnly: true,
 	})
+	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return nil, errExportScanTimeout
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -899,6 +904,12 @@ func writeExportError(w http.ResponseWriter, err error) {
 			writeJSON(w, st, map[string]string{
 				"error":   "export_not_available",
 				"message": "Export requires the active workspace owner and a serving, unchanged agent workspace.",
+			})
+			return
+		case "export_scan_timeout":
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
+				"error":   "export_scan_timeout",
+				"message": impErr.Message,
 			})
 			return
 		case "export_unconfirmed":
