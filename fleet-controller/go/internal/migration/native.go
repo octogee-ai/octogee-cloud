@@ -104,9 +104,6 @@ func (m *moveSession) native(ctx context.Context, src, dst surge.MoveEndpoint) e
 	case keysStep:
 		err = m.transfer(ctx, "keys")
 		next = drainStep
-	case drainStep:
-		err = client.Drain(ctx, src, true)
-		next = stopStep
 	case stopStep:
 		if err := client.NativeDrain(ctx, src, scheduler); err != nil {
 			return err

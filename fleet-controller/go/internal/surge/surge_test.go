@@ -7,10 +7,12 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/heartbeat"
@@ -240,5 +242,48 @@ func TestCrashLoopEvictionBudgetAndRollQualification(t *testing.T) {
 	})
 	if qual == nil || qual.Generation != 4 || qual.SourceEpoch != 2 {
 		t.Fatalf("expected roll recovery qualification, got %+v", qual)
+	}
+}
+
+func TestMoveDrainRequiresScopedIdleProof(t *testing.T) {
+	priv, pub := testKeyPair(t)
+	now := time.Now()
+	at := MoveEndpoint{GatewayID: "shared-a", MigrationID: "mig-fixture", Slug: "lin", Pod: SurgePod{UID: "pod-a", PodIP: "10.0.0.1"}}
+	for _, tc := range []struct {
+		payload  string
+		busy, ok bool
+	}{
+		{`"drained":true,"runningCount":0`, false, true},
+		{`"drained":false,"runningCount":2`, true, false},
+		{`"drained":false,"runningCount":0`, true, false},
+		{`"drained":true,"runningCount":1`, false, false},
+		{`"runningCount":0`, false, false},
+		{`"drained":false`, false, false},
+		{`"drained":false,"runningCount":-1`, false, false},
+	} {
+		for _, pre := range []bool{false, true} {
+			client := SurgeRuntimeClient{PrivateKey: priv, Now: func() time.Time { return now }, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				body, err := io.ReadAll(req.Body)
+				proof := heartbeat.FleetHTTPRequest{Method: "POST", Path: "/quiesce/shared-a", JobID: heartbeat.GatewayScopedJobID(at.MigrationID, at.GatewayID), RawBody: string(body)}
+				if err != nil || req.URL.Path != proof.Path || !heartbeat.VerifyFleetHTTPRequest(pub, proof, req.Header.Get(heartbeat.SignatureHeader), now.UnixMilli()) {
+					t.Fatal("invalid signed quiesce request")
+				}
+				want := 90 * time.Second
+				if pre {
+					want = 60 * time.Second
+				}
+				deadline, set := req.Context().Deadline()
+				if !set || time.Until(deadline) > want || time.Until(deadline) < want-time.Second {
+					t.Fatal("unbounded quiesce transport")
+				}
+				rec := httptest.NewRecorder()
+				rec.WriteString(`{"migrationId":"mig-fixture","slug":"lin",` + tc.payload + `}`)
+				return rec.Result(), nil
+			})}
+			err := client.Drain(t.Context(), at, pre)
+			if (err == nil) != tc.ok || errors.Is(err, ErrDrainPending) != tc.busy {
+				t.Fatalf("unexpected decision for %s: %v", tc.payload, err)
+			}
+		}
 	}
 }
