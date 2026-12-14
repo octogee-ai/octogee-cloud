@@ -158,3 +158,36 @@ func TestRecoverableJobsKeepOriginalClaim(t *testing.T) {
 		}
 	}
 }
+
+func TestReapersOnlyKeepSupportedDeletionClaims(t *testing.T) {
+	started := int64(500)
+	for _, kind := range []string{"erase-user", "suspend-user"} {
+		for _, tt := range []struct {
+			name    string
+			corrupt func(*platformstate.OperationRecord)
+		}{
+			{"owned", nil},
+			{"missing job", func(op *platformstate.OperationRecord) { delete(op.Input, "deletionId") }},
+			{"different owner", func(op *platformstate.OperationRecord) { op.InputUID = new("other") }},
+			{"missing claim", func(op *platformstate.OperationRecord) { op.FirstStartedAt = nil }},
+			{"cancelled", func(op *platformstate.OperationRecord) { op.CancellationRequestedAt = &started }},
+			{"parked", func(op *platformstate.OperationRecord) { op.StallPark = map[string]any{"parkedAt": started} }},
+			{"unknown steps", func(op *platformstate.OperationRecord) { op.Steps = []any{map[string]any{"name": "unknown"}} }},
+		} {
+			t.Run(kind+"/"+tt.name, func(t *testing.T) {
+				op := platformstate.OperationRecord{ID: "op", Kind: kind, Status: "running", StartedAt: &started, FirstStartedAt: &started, LastProgressAt: &started, InputUID: new("user"), Input: map[string]any{"uid": "user", "deletionId": "job"}}
+				if kind == "suspend-user" {
+					op.Steps = []any{map[string]any{"name": "unmount-gateway", "status": "done"}}
+				}
+				if tt.corrupt != nil {
+					tt.corrupt(&op)
+				}
+				reap, _ := ShouldReapOperation(op, started+time.Hour.Milliseconds(), 0)
+				action := ClassifyOrphanedOperation(op, started+1)
+				if tt.corrupt == nil && (reap || action != OrphanActionSkipStr) || tt.corrupt != nil && (!reap || action != OrphanActionFailStr) {
+					t.Fatalf("stalled=%t startup=%s", reap, action)
+				}
+			})
+		}
+	}
+}

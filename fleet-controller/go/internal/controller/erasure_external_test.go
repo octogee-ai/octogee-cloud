@@ -18,6 +18,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
 )
 
 type erasureTestTransport func(*http.Request) (*http.Response, error)
@@ -397,6 +398,7 @@ func TestPostgresExternalCleanup(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		restarted := false
 		for range 7 {
 			if err := d.operationTick(ctx); err != nil {
 				t.Fatal(err)
@@ -405,7 +407,39 @@ func TestPostgresExternalCleanup(t *testing.T) {
 			if err != nil || receipt == nil {
 				t.Fatalf("missing job: %v", err)
 			}
+			if !restarted && receipt.Status == "hibernating" {
+				op, err := db.Journal.GetOperation(ctx, plan.ErasureOperationID)
+				check(err)
+				if op.Status == "running" {
+					// Interrupt external cleanup after the irreversible local claim. The
+					// next leader must retain the original operation and its startedAt.
+					mu.Lock()
+					provisionConflict = true
+					mu.Unlock()
+					err = d.operationTick(ctx)
+					mu.Lock()
+					provisionConflict = false
+					mu.Unlock()
+					if err == nil || !strings.Contains(err.Error(), "provisioning cleanup returned HTTP 409") {
+						t.Fatalf("expected interrupted cleanup: %v", err)
+					}
+					now = now.Add(20 * time.Minute)
+					_, err = loops.ResumeOrphanedOperations(ctx, loops.ResumeOrphanedDeps{Store: db, ControllerStartedAt: now.UnixMilli(), Now: d.now})
+					check(err)
+					_, err = loops.RunStuckOpReaperTick(ctx, loops.ReaperDeps{Store: db, Now: d.now})
+					check(err)
+					retained, err := db.Journal.GetOperation(ctx, op.ID)
+					check(err)
+					if retained == nil || retained.Status != "running" || retained.Revision != op.Revision || retained.StartedAt == nil || op.StartedAt == nil || *retained.StartedAt != *op.StartedAt {
+						t.Fatal("lost the in-flight erasure claim on restart or staleness check")
+					}
+					restarted = true
+				}
+			}
 			if receipt.ReceiptFor(uid) == "verified" {
+				if !restarted {
+					t.Fatal("did not exercise running erasure restart")
+				}
 				if receipt.CleanupContext != nil || receipt.UID != nil {
 					t.Fatal("receipt kept private scope")
 				}
