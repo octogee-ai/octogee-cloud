@@ -379,6 +379,24 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 			delete(b, "configTransferMode")
 			return b
 		}
+		// An isolated boot can leave an empty agent directory. The keys and
+		// pre-copy phases must neither create nor change the agent tree.
+		agentTree := func() (directoryKey, string) {
+			dir := filepath.Join(target.OpenClawDir, "agents")
+			key, err := dirKey(target.OpenClawDir, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if key.Inode == 0 {
+				return key, ""
+			}
+			digest, err := treeDigest(ctx, target.OpenClawDir, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return key, digest
+		}
+		before, digest := agentTree()
 		prepared := call(target, prepare, phase(prepare), 200)
 		send := phase(push)
 		send["targetHost"], send["targetPort"], send["targetCertificatePem"] = prepared["host"], prepared["port"], prepared["certificatePem"]
@@ -386,7 +404,7 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 		call(from, push, send, 200)
 		if mode != "final" {
 			call(target, finish, phase(finish), 200)
-			if dirExists(filepath.Join(target.OpenClawDir, "agents")) || HasMountedMarker(filepath.Join(target.OpenClawDir, "customers"), "alice") {
+			if after, got := agentTree(); after != before || got != digest || HasMountedMarker(filepath.Join(target.OpenClawDir, "customers"), "alice") {
 				t.Fatal("pre-copy published agent or mount")
 			}
 		}
@@ -476,6 +494,9 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 			target.RPC = runtime
 			target.Lifecycle = NewLifecycleService("builder", "isolated", root, true, "alice", target.Lifecycle.Broker, runtime, target.Runtime, target.LookupEnv, nil)
 			alive := transferSupervisor(t, target, !held)
+			if !held && !tc.cancel {
+				check(os.MkdirAll(filepath.Join(root, "agents", "octogee-alice-coach", "agent"), 0700))
+			}
 			if held {
 				target.finalCandidate.cli = func(ctx context.Context, args ...string) ([]byte, error) {
 					if reflect.DeepEqual(args, []string{"agents", "list", "--json"}) {
@@ -741,4 +762,68 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 		}
 	})
 
+}
+
+type drainRPC struct {
+	GatewayRPCClient
+	first      error
+	calls      int
+	persistent bool
+}
+
+func (r *drainRPC) AgentsDetach(_ context.Context, id string) error {
+	r.calls++
+	if r.persistent || r.calls == 1 {
+		return r.first
+	}
+	return nil
+}
+func (r *drainRPC) AgentsDetachMany(ctx context.Context, ids []string) error {
+	return r.AgentsDetach(ctx, ids[0])
+}
+
+func TestTransferDetachRetry(t *testing.T) {
+	const id = "octogee-alice-coach"
+	draining := &OpenclawWireError{Code: "rpc-error", ServerCode: "UNAVAILABLE", Message: `timed out waiting for agent "octogee-alice-coach" to drain`}
+	missing := func(id string) error {
+		return &OpenclawWireError{Code: "rpc-error", Message: fmt.Sprintf("agent %q not found", id)}
+	}
+	one := []string{id}
+	t.Run("bounded", func(t *testing.T) {
+		r := &drainRPC{first: draining, persistent: true}
+		m := MigrationHTTPState{RPC: r}
+		err := m.detachTransferAgents(t.Context(), one, func(context.Context) error { return nil }, 0)
+		if err != draining || r.calls != 4 {
+			t.Fatalf("calls=%d, err=%v", r.calls, err)
+		}
+	})
+	for _, tc := range []struct {
+		name  string
+		ids   []string
+		first error
+		lost  bool
+		want  int
+		ok    bool
+	}{
+		{"peer already detached", one, missing(id), false, 1, true},
+		{"unrelated agent", one, missing("other"), false, 1, false},
+		{"draining", one, draining, false, 2, true},
+		{"draining batch", []string{id, "octogee-alice-proj-test-coach"}, draining, false, 2, true},
+		{"authority changed", one, draining, true, 1, false},
+		{"not retryable", one, errRefuseStage, false, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &drainRPC{first: tc.first}
+			m := MigrationHTTPState{RPC: r}
+			err := m.detachTransferAgents(t.Context(), tc.ids, func(context.Context) error {
+				if tc.lost && r.calls > 0 {
+					return errRefuseStage
+				}
+				return nil
+			}, 0)
+			if r.calls != tc.want || (err == nil) != tc.ok {
+				t.Fatalf("calls=%d, err=%v", r.calls, err)
+			}
+		})
+	}
 }

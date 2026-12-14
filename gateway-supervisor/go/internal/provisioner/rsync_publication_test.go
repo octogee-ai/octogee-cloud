@@ -2,14 +2,103 @@ package provisioner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/agentruntimedirs"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
 )
+
+func TestIsolatedPublicationAfterPrelaunch(t *testing.T) {
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := t.Context()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	check(err)
+	lookup := func(k string) string {
+		return map[string]string{"GATEWAY_CLASS": "isolated", "POD_UID": "pod", "OPENCLAW_DIR": root}[k]
+	}
+	// Initial system_config creates the user's roster. The prelaunch overlay
+	// then removes that coach from the runtime but leaves its empty agent dir.
+	cfg := map[string]any{"agents": map[string]any{"entries": map[string]any{}}}
+	sysconfig.EnsureUserRosterLeadsWithDefaultAgent(cfg, "alice", lookup)
+	raw, err := json.Marshal(cfg)
+	check(err)
+	file := filepath.Join(root, "openclaw.json")
+	check(os.WriteFile(file, raw, 0600))
+	_, err = agentruntimedirs.EnsureConfiguredAgentRuntimeDirs(agentruntimedirs.Options{StateDir: root, AgentsDir: filepath.Join(root, "agents"), ConfigPath: file})
+	check(err)
+	rel := "agents/octogee-alice-coach/agent"
+	dir := filepath.Join(root, rel)
+	before, err := os.Lstat(dir)
+	check(err)
+	landing, err := os.MkdirTemp(root, ".migration-landing-")
+	check(err)
+	check(os.MkdirAll(filepath.Join(landing, "customers/alice"), 0700))
+	check(os.MkdirAll(filepath.Join(landing, rel), 0700))
+	check(os.WriteFile(filepath.Join(landing, rel, "incoming"), []byte("fixture"), 0600))
+	scope := transferScope{"mig", "alice", "final"}
+	claim := transferClaim{builderClaimedAt: 42, custody: sourcetransferstage.IdentityCustody{MigrationID: "mig", GatewayID: "dst", UID: "u", PodUID: "pod"}}
+	claim.roster.Anchors = []fleetbroker.AgentAnchor{{AgentID: "octogee-alice-coach"}}
+	claim.roster.Migration = &fleetbroker.AgentAnchorMigration{MigrationID: "mig", SourceGatewayID: "src", ClaimStartedAt: 123}
+	m := &MigrationHTTPState{OpenClawDir: root, GatewayID: "dst", LookupEnv: lookup, Lifecycle: &LifecycleService{Isolated: true, BuilderSlug: "alice"}, finalCandidate: &finalTransferCandidate{}}
+	current := func(ctx context.Context) error { return ctx.Err() }
+	refuse := func() {
+		t.Helper()
+		if _, err := m.newPublication(ctx, scope, claim, landing, current); err == nil {
+			t.Fatal("unexpected permission to replace an agent directory")
+		}
+	}
+	m.Lifecycle.Isolated = false
+	refuse()
+	m.Lifecycle.Isolated = true
+	claim.builderClaimedAt = 0
+	refuse()
+	claim.builderClaimedAt = 42
+	check(os.Rename(dir, dir+"-original"))
+	check(os.Symlink(dir+"-original", dir))
+	refuse()
+	check(os.Remove(dir))
+	check(os.Rename(dir+"-original", dir))
+	work := filepath.Join(dir, "openclaw-agent.sqlite")
+	check(os.WriteFile(work, []byte("preserve"), 0600))
+	refuse()
+	if data, err := os.ReadFile(work); err != nil || string(data) != "preserve" {
+		t.Fatal("modified existing state")
+	}
+	check(os.Remove(work))
+	tx, err := m.newPublication(ctx, scope, claim, landing, current)
+	check(err)
+	check(tx.install(ctx))
+	_, err = os.Stat(filepath.Join(dir, "incoming"))
+	check(err)
+	check(tx.mark("restoring"))
+	recovered, err := m.pendingPublication(ctx, scope, claim, current)
+	check(err)
+	check(os.WriteFile(filepath.Join(tx.dir, "previous", rel, "late"), []byte("keep"), 0600))
+	if _, err := m.pendingPublication(ctx, scope, claim, current); err == nil {
+		t.Fatal("ignored a late writer in the previous directory")
+	}
+	check(recovered.mark("files"))
+	check(recovered.rollback(ctx))
+	after, err := os.Lstat(dir)
+	check(err)
+	if !os.SameFile(before, after) {
+		t.Fatal("lost original prelaunch directory on rollback")
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "late")); err != nil || string(data) != "keep" {
+		t.Fatal("lost late write on rollback")
+	}
+}
 
 func TestSharedPublicationRecovery(t *testing.T) {
 	for _, scenario := range []string{"fresh", "pre-copy", "drift", "interruption", "replacement", "claimed", "uncertain"} {

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
@@ -16,7 +17,11 @@ import (
 // detaching the live agent roster or staging any files.
 func (m *MigrationHTTPState) stageSharedSource(ctx context.Context, scope transferScope, stage string) (_ *sourcetransferstage.SharedActivation, _ []sourcetransferstage.TransferSource, result error) {
 	phase := "source-authority"
-	defer func() { m.syncFailure(phase, result) }()
+	defer func() {
+		if phase != "" {
+			m.syncFailure(phase, result)
+		}
+	}()
 	if m.Lifecycle == nil || m.Lifecycle.Isolated && m.finalCandidate == nil || m.RPC == nil || scope.mode != "final" {
 		return nil, nil, errRefuseStage
 	}
@@ -49,7 +54,7 @@ func (m *MigrationHTTPState) stageSharedSource(ctx context.Context, scope transf
 	if _, err = claim.activeRoster(dirs); err != nil {
 		return nil, nil, err
 	}
-	phase = "detach"
+	phase = "" // stageSourceFiles reports a narrower failure category.
 	handoff.Current = activation.Current
 	if err := m.stageSourceFiles(ctx, claim, stage, sources, handoff); err != nil {
 		return nil, nil, err
@@ -57,8 +62,11 @@ func (m *MigrationHTTPState) stageSharedSource(ctx context.Context, scope transf
 	return activation, append(sources, activation.TransferSource(stage)), nil
 }
 
-func (m *MigrationHTTPState) stageSourceFiles(ctx context.Context, claim transferClaim, stage string, sources []sourcetransferstage.TransferSource, handoff sourcetransferstage.PostgresHandoff) error {
+func (m *MigrationHTTPState) stageSourceFiles(ctx context.Context, claim transferClaim, stage string, sources []sourcetransferstage.TransferSource, handoff sourcetransferstage.PostgresHandoff) (result error) {
+	phase := "anchor-export"
+	defer func() { m.syncFailure(phase, result) }()
 	detach := func(ctx context.Context, ids []string) error {
+		phase = "source-schema"
 		if m.finalCandidate != nil {
 			// The source must also be able to resume this exact roster.
 			// Refuse a skewed image before detaching the first live agent.
@@ -83,6 +91,7 @@ func (m *MigrationHTTPState) stageSourceFiles(ctx context.Context, claim transfe
 				return err
 			}
 		}
+		phase = "anchor-snapshot"
 		if claim.heldFor != "" {
 			// OpenClaw was already stopped by the supervisor. Issuing an
 			// agents.detach RPC here would wait on a process that cannot reply.
@@ -92,25 +101,21 @@ func (m *MigrationHTTPState) stageSourceFiles(ctx context.Context, claim transfe
 			defer cache.Invalidate()
 		}
 		ids = slices.DeleteFunc(ids, claim.archived)
-		if len(ids) == 1 {
-			return m.RPC.AgentsDetach(ctx, ids[0])
+		phase = "detach"
+		if err := m.detachTransferAgents(ctx, ids, handoff.Current, time.Second); err != nil {
+			return err
 		}
-		for batch := range slices.Chunk(ids, 5) {
-			if err := handoff.Current(ctx); err != nil {
-				return err
-			}
-			if err := m.RPC.AgentsDetachMany(ctx, batch); err != nil {
-				return err
-			}
-		}
+		phase = "anchor-snapshot"
 		return nil
 	}
 	if _, err := handoff.Export(ctx, m.OpenClawDir, stage, sources, detach); err != nil {
 		return err
 	}
+	phase = "copy"
 	if err := copySharedSources(ctx, stage, sources); err != nil {
 		return err
 	}
+	phase = "portable-export"
 	if err := sourcetransferstage.ExportPortableCodex(ctx, sources, stage, m.Log); err != nil {
 		return err
 	}
@@ -174,7 +179,9 @@ func (m *MigrationHTTPState) stageSharedTarget(ctx context.Context, scope transf
 	return sourcetransferstage.CaptureSharedTarget(ctx, workspace, m.OpenClawDir, source)
 }
 
-func (m *MigrationHTTPState) stageTargetFiles(ctx context.Context, scope transferScope, stage, landing string, handoff sourcetransferstage.PostgresHandoff) error {
+func (m *MigrationHTTPState) stageTargetFiles(ctx context.Context, scope transferScope, stage, landing string, handoff sourcetransferstage.PostgresHandoff) (result error) {
+	phase := "anchor-export"
+	defer func() { m.syncFailure(phase, result) }()
 	resolved, err := filepath.EvalSymlinks(landing)
 	if err != nil || resolved != landing || landing == m.OpenClawDir {
 		return errRefuseStage
@@ -208,6 +215,39 @@ func (m *MigrationHTTPState) stageTargetFiles(ctx context.Context, scope transfe
 	}
 	if !m.untouchedTarget(ctx, scope.slug) {
 		return errRefuseStage
+	}
+	return nil
+}
+
+// The snapshot has already proved the broker roster, store anchors and workspace.
+// Detached agents may be absent on a retry after target publication failed.
+// Recheck custody before every RPC. Only retry an explicit drain in progress.
+func (m *MigrationHTTPState) detachTransferAgents(ctx context.Context, ids []string, current func(context.Context) error, delay time.Duration) error {
+	for batch := range slices.Chunk(ids, 5) {
+		for attempt := 1; ; attempt++ {
+			if err := current(ctx); err != nil {
+				return err
+			}
+			var err error
+			if len(batch) == 1 {
+				err = m.RPC.AgentsDetach(ctx, batch[0])
+				var wire *OpenclawWireError
+				if errors.As(err, &wire) && wire.Code == "rpc-error" && wire.Message == `agent "`+batch[0]+`" not found` {
+					break
+				}
+			} else {
+				err = m.RPC.AgentsDetachMany(ctx, batch)
+			}
+			if err == nil {
+				break
+			}
+			if attempt >= 4 || !IsAgentDeletionDrainingRPCError(err) {
+				return err
+			}
+			if err := sleepCtx(ctx, delay); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

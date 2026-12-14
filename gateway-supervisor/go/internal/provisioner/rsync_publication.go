@@ -193,9 +193,48 @@ type publication struct {
 	stageReceipt
 	root, dir string
 	current   func(context.Context) error
+	prelaunch bool
 }
 
-func (m *MigrationHTTPState) newPublication(ctx context.Context, scope transferScope, claim transferClaim, landing string, current func(context.Context) error) (*publication, error) {
+// The isolated boot sequence initializes the configured roster's agent
+// directories before shrinking the live roster to the prelaunch default.
+// Only a current inbound Builder migration can own these placeholders.
+func (m *MigrationHTTPState) prelaunchTarget(scope transferScope, c transferClaim) bool {
+	migration := c.roster.Migration
+	return m.finalCandidate != nil && m.Lifecycle != nil && m.Lifecycle.IsConfiguredUser(scope.slug) &&
+		c.builderClaimedAt > 0 && !c.sameGateway && migration != nil && migration.ClaimStartedAt > 0 &&
+		migration.MigrationID == scope.migration && migration.SourceGatewayID != "" && migration.SourceGatewayID != m.GatewayID
+}
+
+// Never replace a store, session, symlink, or even a generated file. The
+// original empty directory travels through the ordinary rollback journal.
+func (tx *publication) emptyAgentDir(path string, want directoryKey) bool {
+	key, err := dirKey(tx.root, path)
+	if err != nil || key != want || key.Inode == 0 {
+		return false
+	}
+	children, err := os.ReadDir(path)
+	if err != nil || len(children) != 1 || children[0].Name() != "agent" || !children[0].IsDir() {
+		return false
+	}
+	files, err := os.ReadDir(filepath.Join(path, "agent"))
+	return err == nil && len(files) == 0
+}
+
+func (tx *publication) checkPreviousAgents() error {
+	if tx.prelaunch {
+		for i, move := range tx.Moves {
+			if i >= 2 && move.Before.Inode != 0 && !tx.emptyAgentDir(filepath.Join(tx.dir, "previous", move.Relative), move.Before) {
+				return errRefuseStage
+			}
+		}
+	}
+	return nil
+}
+
+func (m *MigrationHTTPState) newPublication(ctx context.Context, scope transferScope, claim transferClaim, landing string, current func(context.Context) error) (_ *publication, result error) {
+	phase := "publish"
+	defer func() { m.syncFailure(phase, result) }()
 	c := claim.custody
 	if current == nil || !c.Valid() || c.Epoch != nil || c.GatewayID != m.GatewayID || c.MigrationID != scope.migration || c.PodUID != m.LookupEnv("POD_UID") || scope.mode != "final" {
 		return nil, errRefuseStage
@@ -215,6 +254,7 @@ func (m *MigrationHTTPState) newPublication(ctx context.Context, scope transferS
 		return nil, err
 	}
 	tx := &publication{stageReceipt: stageReceipt{Custody: c, Authority: rosterDigest(claim), Slug: scope.slug, Phase: "files"}, root: root, dir: slot, current: current}
+	tx.prelaunch = m.prelaunchTarget(scope, claim)
 	dirs, err := publishDirs(scope, claim)
 	if err != nil {
 		return nil, err
@@ -234,12 +274,19 @@ func (m *MigrationHTTPState) newPublication(ctx context.Context, scope transferS
 		if err != nil {
 			return nil, err
 		}
-		if i > 0 && after.Inode == 0 || i > 1 && before.Inode != 0 && m.bootstrapAgent(ctx, claim, rel) != nil {
+		if i > 0 && after.Inode == 0 {
 			return nil, errRefuseStage
+		}
+		if i > 1 && before.Inode != 0 && m.bootstrapAgent(ctx, claim, rel) != nil {
+			if !tx.prelaunch || !tx.emptyAgentDir(filepath.Join(root, rel), before) {
+				phase = "publish-agent"
+				return nil, errRefuseStage
+			}
 		}
 		tx.Moves = append(tx.Moves, publishMove{rel, before, after})
 	}
 	if tx.Moves[0].Before.Inode != 0 || tx.Moves[1].Before.Inode != 0 {
+		phase = "publish-precopy"
 		file, err := publicationFile(root, scope.slug, "pre.json")
 		if err != nil {
 			return nil, err
@@ -252,6 +299,7 @@ func (m *MigrationHTTPState) newPublication(ctx context.Context, scope transferS
 		if err != nil || actual != proof {
 			return nil, errRefuseStage
 		}
+		phase = "publish"
 	}
 	if err := current(ctx); err != nil {
 		return nil, err
@@ -318,6 +366,9 @@ func (tx *publication) install(ctx context.Context) error {
 		if err := tx.move(filepath.Join(tx.dir, "incoming", entry.Relative), active, entry.After); err != nil {
 			return err
 		}
+	}
+	if err := tx.checkPreviousAgents(); err != nil {
+		return err
 	}
 	return tx.current(ctx)
 }
@@ -391,6 +442,7 @@ func (m *MigrationHTTPState) pendingPublication(ctx context.Context, scope trans
 		return nil, err
 	}
 	tx := &publication{root: m.OpenClawDir, dir: slot, current: current}
+	tx.prelaunch = m.prelaunchTarget(scope, claim)
 	if err := readReceipt(filepath.Join(slot, "intent.json"), &tx.stageReceipt); err != nil {
 		return nil, err
 	}
@@ -399,8 +451,14 @@ func (m *MigrationHTTPState) pendingPublication(ctx context.Context, scope trans
 		return nil, errRefuseStage
 	}
 	for i, d := range dirs {
-		if tx.Moves[i].Relative != d || i > 0 && tx.Moves[i].After.Inode == 0 || i > 1 && tx.Moves[i].Before.Inode != 0 && !claim.sameGateway {
+		if tx.Moves[i].Relative != d || i > 0 && tx.Moves[i].After.Inode == 0 || i > 1 && tx.Moves[i].Before.Inode != 0 && !claim.sameGateway && !tx.prelaunch {
 			return nil, errRefuseStage
+		}
+	}
+	// An interrupted files phase may still need to move the original back.
+	if tx.Phase != "files" {
+		if err := tx.checkPreviousAgents(); err != nil {
+			return nil, err
 		}
 	}
 	return tx, nil

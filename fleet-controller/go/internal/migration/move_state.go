@@ -184,10 +184,14 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 		return state, err
 	}
 	if tr != nil {
-		if op.Status == "pending" || tr.UID != req.UID || tr.SourceGatewayID != req.From || tr.TargetGatewayID != req.To || tr.Slug != req.Slug || tr.MigrationID != req.MigrationID || tr.SnapshotAt < req.ClaimStartedAt || tr.Skipped == nil || len(tr.Skipped) != 0 || (tr.NativeExport != nil) != (req.ReturnInstance != "") || req.ReturnInstance != "" && tr.NativeExport["operationId"] != op.SchedulerHandoff["migrationId"] || tr.RestoredTo != "" && tr.RestoredTo != owner.GatewayID {
+		if op.Status == "pending" || tr.UID != req.UID || tr.SourceGatewayID != req.From || tr.TargetGatewayID != req.To || tr.Slug != req.Slug || tr.MigrationID != req.MigrationID || tr.SnapshotAt < req.ClaimStartedAt || tr.Skipped == nil || req.ReturnInstance != "" && len(tr.Skipped) != 0 || (tr.NativeExport != nil) != (req.ReturnInstance != "") || req.ReturnInstance != "" && tr.NativeExport["operationId"] != op.SchedulerHandoff["migrationId"] || tr.RestoredTo != "" && tr.RestoredTo != owner.GatewayID {
 			return state, errScope
 		}
-		if _, err := JobIDs(req, tr.Records); err != nil {
+		ids, err := JobIDs(req, tr.Records)
+		if err != nil {
+			return state, err
+		}
+		if err := scheduleSkipError(ids, tr.Skipped); err != nil && !snapshotRollback(*op) {
 			return state, err
 		}
 	} else if op.CutoverCommittedAt != nil {
@@ -243,6 +247,58 @@ func checkTargetCapacity(ctx context.Context, tx *platformstate.Store, in Handof
 	return nil
 }
 
+// A rejected snapshot can only be read by the rollback that immediately
+// follows its failed capture. It never authorizes removal or cutover.
+func snapshotRollback(op platformstate.OperationRecord) bool {
+	n := len(op.Steps)
+	if n < 2 || op.Status != "running" || op.CutoverCommittedAt != nil || op.SchedulerHandoff["forwardRecovery"] != nil {
+		return false
+	}
+	prev, _ := op.Steps[n-2].(map[string]any)
+	last, _ := op.Steps[n-1].(map[string]any)
+	return prev["name"] == stopStep && prev["status"] == "failed" && prev["completedAt"] != nil &&
+		last["name"] == revertStep && last["status"] == "running"
+}
+
+// Only declarations recreated on the target are safe to omit. Keep exact
+// diagnostics in the transfer, but never put job data or upstream errors in logs.
+func scheduleSkipError(ids []string, skipped []any) error {
+	if skipped == nil {
+		return errors.New("incomplete schedule snapshot: missing skip list")
+	}
+	if len(skipped) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(ids)+len(skipped))
+	for _, id := range ids {
+		seen[id] = true
+	}
+	for _, raw := range skipped {
+		row, _ := raw.(map[string]any)
+		id, _ := row["jobId"].(string)
+		_, named := row["name"].(string)
+		reason, _ := row["reason"].(string)
+		if strings.TrimSpace(id) == "" || !named || reason == "" || seen[id] {
+			return errors.New("incomplete schedule snapshot: invalid skip receipt")
+		}
+		seen[id] = true
+		switch reason {
+		case "declared job; the platform recreates it on the target":
+		case "plugin command job":
+			return errors.New("incomplete schedule snapshot: plugin command")
+		case "host-bound process schedule":
+			return errors.New("incomplete schedule snapshot: host-bound process")
+		case "host exec payload":
+			return errors.New("incomplete schedule snapshot: host execution")
+		case "dormant tool policy cannot be restored by this OpenClaw build":
+			return errors.New("incomplete schedule snapshot: dormant tool policy")
+		default:
+			return errors.New("incomplete schedule snapshot: capture failure")
+		}
+	}
+	return nil
+}
+
 func JobIDs(in HandoffRequest, records []any) ([]string, error) {
 	if records == nil {
 		return nil, errors.New("missing schedule records")
@@ -255,7 +311,7 @@ func JobIDs(in HandoffRequest, records []any) ([]string, error) {
 		agent, _ := m["agentId"].(string)
 		job, _ := m["job"].(map[string]any)
 		if id == "" || jobs[id] || job == nil || !slices.ContainsFunc(in.Anchors, func(a SourceAnchor) bool { return a.AgentID == agent }) || job["agentId"] != nil && job["agentId"] != agent {
-			return nil, fmt.Errorf("invalid scheduler snapshot for %s", in.Slug)
+			return nil, errors.New("invalid scheduler snapshot")
 		}
 		jobs[id] = true
 		ids = append(ids, id)

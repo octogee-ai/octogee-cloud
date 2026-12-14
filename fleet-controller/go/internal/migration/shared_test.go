@@ -93,3 +93,34 @@ func TestBoundDrainHistory(t *testing.T) {
 		t.Fatal("malformed journal trimmed")
 	}
 }
+
+func TestScheduleSkipEvidence(t *testing.T) {
+	const declared = "declared job; the platform recreates it on the target"
+	row := func(id, reason string) any {
+		return map[string]any{"jobId": id, "reason": reason, "name": "fixture schedule"}
+	}
+	valid := row("declared", declared)
+	for _, tc := range []struct {
+		name    string
+		skipped []any
+		failure string
+	}{
+		{"none", []any{}, ""},
+		{"declared", []any{valid}, ""},
+		{"missing", nil, "missing skip list"},
+		{"bad type", []any{false}, "invalid skip receipt"},
+		{"bad identity", []any{row("", declared)}, "invalid skip receipt"},
+		{"duplicate", []any{valid, valid}, "invalid skip receipt"},
+		{"already captured", []any{row("captured", declared)}, "invalid skip receipt"},
+		{"command", []any{row("other", "plugin command job")}, "plugin command"},
+		{"process", []any{row("other", "host-bound process schedule")}, "host-bound process"},
+		{"payload", []any{row("other", "host exec payload")}, "host execution"},
+		{"policy", []any{row("other", "dormant tool policy cannot be restored by this OpenClaw build")}, "dormant tool policy"},
+		{"unknown", []any{valid, row("other", declared+"; unsupported")}, "capture failure"},
+	} {
+		err := scheduleSkipError([]string{"captured"}, tc.skipped)
+		if tc.failure == "" && err != nil || tc.failure != "" && (err == nil || err.Error() != "incomplete schedule snapshot: "+tc.failure) {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+	}
+}

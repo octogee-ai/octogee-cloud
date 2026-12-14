@@ -39,7 +39,14 @@ func PlanSharedCutover(in HandoffRequest, s CutoverState, now int64) (platformst
 		return empty, nil, errors.New("user migration ownership changed")
 	}
 	tr := s.Transfer
-	if tr.UID != in.UID || tr.MigrationID != in.MigrationID || tr.SourceGatewayID != in.From || tr.TargetGatewayID != in.To || tr.Slug != in.Slug || tr.RestoredTo != "" || tr.SnapshotAt < 1 || tr.Records == nil || tr.Skipped == nil || len(tr.Skipped) != 0 || (tr.NativeExport != nil) != (in.ReturnInstance != "") || in.ReturnInstance != "" && tr.NativeExport["operationId"] != op.SchedulerHandoff["migrationId"] {
+	ids, err := JobIDs(in, tr.Records)
+	if err != nil {
+		return empty, nil, err
+	}
+	if err := scheduleSkipError(ids, tr.Skipped); err != nil {
+		return empty, nil, err
+	}
+	if tr.UID != in.UID || tr.MigrationID != in.MigrationID || tr.SourceGatewayID != in.From || tr.TargetGatewayID != in.To || tr.Slug != in.Slug || tr.RestoredTo != "" || tr.SnapshotAt < 1 || snapshotRollback(op) || in.ReturnInstance != "" && len(tr.Skipped) != 0 || (tr.NativeExport != nil) != (in.ReturnInstance != "") || in.ReturnInstance != "" && tr.NativeExport["operationId"] != op.SchedulerHandoff["migrationId"] {
 		return empty, nil, errors.New("durable scheduler snapshot required")
 	}
 	anchors := map[string]SourceAnchor{}

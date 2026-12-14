@@ -117,6 +117,17 @@ func TestSignedScheduleTransfer(t *testing.T) {
 	if len(records) != 1 || len(snapshot["skipped"].([]any)) != 1 || asMap(records[0])["scratch"] != "state" || c.jobs[1]["enabled"] != false {
 		t.Fatal(snapshot)
 	}
+	// A skipped job blocks the move before removal. Retrying rollback must
+	// lift the original fence in place without creating a second job.
+	for i := 0; i < 2; i++ {
+		restored := send("schedules", scheduleRow{"op": "restore", "records": records}, 200)
+		if restored["existing"] != float64(1) || restored["created"] != float64(0) || len(restored["failed"].([]any)) != 0 || c.jobs[1]["id"] != "job" || c.jobs[1]["enabled"] != true || c.scratch["job"] != "state" || !slices.Equal(c.writes, []string{"cron.update:job", "cron.update:job"}) {
+			t.Fatal("rollback did not resume original schedule", restored, c.writes)
+		}
+	}
+	c.writes = nil
+	snapshot = send("schedules", scheduleRow{"op": "snapshot"}, 200)
+	records = snapshot["records"].([]any)
 	result := send("schedules", scheduleRow{"op": "remove", "jobIds": []string{"foreign", "job", "gone"}}, 200)
 	if result["removed"] != float64(2) || len(result["failed"].([]any)) != 1 || c.jobs[0]["id"] != "foreign" {
 		t.Fatal(result)

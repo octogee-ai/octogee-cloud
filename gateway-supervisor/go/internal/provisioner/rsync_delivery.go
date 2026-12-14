@@ -271,7 +271,7 @@ func (d *sharedDelivery) install(ctx context.Context, landing string, expedited 
 	if err := d.verifyAnchors(ctx, landing, false); err != nil {
 		return err
 	}
-	phase = "publish"
+	phase = "" // newPublication reports its own validation stage.
 	tx, err := m.newPublication(ctx, d.scope, d.claim, landing, d.current)
 	if err != nil {
 		return err
@@ -279,6 +279,7 @@ func (d *sharedDelivery) install(ctx context.Context, landing string, expedited 
 	d.tx = tx
 	tx.Manifest = d.a.Digest()
 	tx.Expedited = expedited
+	phase = "publish-install"
 	if err := tx.install(ctx); err != nil {
 		return errors.Join(err, d.rollback(ctx))
 	}
@@ -498,6 +499,9 @@ func (d *sharedDelivery) finish(ctx context.Context, expedited bool) error {
 			return err
 		}
 	}
+	if err := d.tx.checkPreviousAgents(); err != nil {
+		return err
+	}
 	if err := WriteMountedMarker(users, slug); err != nil {
 		return err
 	}
@@ -519,6 +523,9 @@ func (d *sharedDelivery) finish(ctx context.Context, expedited bool) error {
 		if err := os.Remove(filepath.Join(filepath.Dir(d.tx.dir), file)); err != nil && !os.IsNotExist(err) {
 			return err
 		}
+	}
+	if err := d.tx.checkPreviousAgents(); err != nil {
+		return err
 	}
 	if err := os.RemoveAll(d.tx.dir); err != nil {
 		return err
