@@ -69,8 +69,8 @@ func (c Checkout) Verify(ctx context.Context, env []string) error {
 }
 
 func VerifyLocalConfig(ctx context.Context, gitDir string, env []string) error {
-	entries, _, err := configEntries(ctx, filepath.Join(gitDir, "config"), env)
-	if err != nil {
+	entries, found, err := configEntries(ctx, filepath.Join(gitDir, "config"), env)
+	if err != nil || !found {
 		return &UnsafeRepositoryError{Entry: malformedRepo}
 	}
 	return unsafeConfig(entries, nil)

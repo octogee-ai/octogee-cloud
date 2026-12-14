@@ -231,3 +231,20 @@ func TestUnmanagedRepositoryConfigIsChecked(t *testing.T) {
 		t.Fatalf("expected refusal, got %+v", gerr)
 	}
 }
+
+func TestUnmanagedRepositoryWithoutLocalConfigIsRefused(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CUSTOMERS_DIR", filepath.Join(root, "customers"))
+	f := guardFixture{root: root, work: filepath.Join(root, "repo"), meta: filepath.Join(root, "repo", ".git"), t: t}
+	f.git(root, "init", "-b", "main", f.work)
+	f.config("filter.probe.clean", "cat")
+	subdirectory := filepath.Join(f.work, "src")
+	f.write(filepath.Join(subdirectory, "notes.md"), "first\n")
+	requireRefused(t, subdirectory, "<malformed>")
+	linked := filepath.Join(root, "linked")
+	f.write(filepath.Join(linked, ".git"), "gitdir: "+f.meta+"\n")
+	requireRefused(t, linked, "<malformed>")
+}
