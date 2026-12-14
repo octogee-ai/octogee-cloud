@@ -129,7 +129,7 @@ func OpenNativeUserSocket(ctx context.Context, opts NativeUserSocketOptions) (*N
 	if getenv == nil {
 		getenv = os.Getenv
 	}
-	if !IsPerUserControlIdentity(getenv) || !auth.IsIsolatedGatewayClassValue(getenv("GATEWAY_CLASS")) || getenv("GATEWAY_ID") != opts.GatewayID {
+	if getenv("OPENCLAW_CONTROL_IDENTITY") != "per-user" || !auth.IsIsolatedGatewayClassValue(getenv("GATEWAY_CLASS")) || getenv("GATEWAY_ID") != opts.GatewayID {
 		return nil, errors.New("Native workspace permissions require the local per-user isolated gateway")
 	}
 	secret := strings.TrimSpace(getenv("OPENCLAW_GATEWAY_TOKEN"))
@@ -151,7 +151,7 @@ func OpenNativeUserSocket(ctx context.Context, opts NativeUserSocketOptions) (*N
 
 	origin, err := OpenClawProxyOrigin(getenv)
 	if err != nil {
-		origin = "http://" + u.Host
+		return nil, err
 	}
 	clientIP := PodClientAddress()
 	if clientIP == "" {

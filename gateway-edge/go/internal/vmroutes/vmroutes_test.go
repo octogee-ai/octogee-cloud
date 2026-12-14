@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -306,5 +307,61 @@ func TestInternalVMRouter(t *testing.T) {
 	h.ServeHTTP(recBad, reqBad)
 	if recBad.Code != 400 {
 		t.Fatalf("expected 400 invalid_note, got %d", recBad.Code)
+	}
+}
+
+func TestNativeWorkspaceScopeProbe(t *testing.T) {
+	ln := ws.NewPipeListener()
+	defer ln.Close()
+	srv := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Origin") != "https://app.example.test" || r.Header.Get("X-Octogee-User") != "fixture-user" || r.Header.Get("X-Octogee-Proxy") != "1" || r.Header.Get("X-Forwarded-For") == "" || r.Header.Get("X-Forwarded-Proto") != "https" {
+			http.Error(w, "missing native user context", http.StatusForbidden)
+			return
+		}
+		conn, err := ws.Accept(w, r, ws.AcceptOptions{})
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if err := conn.WriteText(`{"type":"event","event":"connect.challenge","payload":{"nonce":"fixture"}}`); err != nil {
+			return
+		}
+		_, msg, err := conn.ReadMessage()
+		var request struct{ ID, Method string }
+		if err != nil || json.Unmarshal(msg, &request) != nil || request.Method != "connect" {
+			return
+		}
+		_ = conn.WriteText(`{"type":"res","id":"` + request.ID + `","ok":true,"payload":{"type":"hello-ok","auth":{"scopes":["operator.read"]}}}`)
+		_, _, _ = conn.ReadMessage()
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+	env := map[string]string{"GATEWAY_CLASS": "isolated", "GATEWAY_ID": "fixture", "OPENCLAW_CONTROL_IDENTITY": "per-user", "OPENCLAW_GATEWAY_TOKEN": "fixture", "API_PUBLIC_URL": "https://app.example.test/"}
+	getenv := func(k string) string { return env[k] }
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	scopes, err := probeOpenClawUserScopes(ctx, "fixture-user", "fixture", getenv, ln.DialContext)
+	if err != nil || !slices.Equal(scopes, []string{"operator.read"}) {
+		t.Fatal("expected the user's exact scopes from the native socket", err)
+	}
+	for _, tc := range []struct{ k, v string }{
+		{"GATEWAY_ID", "another"},
+		{"GATEWAY_CLASS", "shared"},
+		{"API_PUBLIC_URL", "https://app.example.test/path"},
+		{"API_PUBLIC_URL", ""},
+		{"OPENCLAW_CONTROL_IDENTITY", ""},
+		{"OPENCLAW_CONTROL_IDENTITY", " per-user "},
+	} {
+		k, v := tc.k, tc.v
+		original := env[k]
+		env[k] = v
+		dial := func(context.Context, string, string) (net.Conn, error) {
+			t.Fatalf("contacted gateway with invalid %s", k)
+			return nil, net.ErrClosed
+		}
+		if _, err := probeOpenClawUserScopes(ctx, "fixture-user", "fixture", getenv, dial); err == nil {
+			t.Fatalf("missing %s guard", k)
+		}
+		env[k] = original
 	}
 }
