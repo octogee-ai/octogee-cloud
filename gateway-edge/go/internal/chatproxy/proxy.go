@@ -996,6 +996,8 @@ func (e *BrokerError) Error() string {
 	return fmt.Sprintf("broker HTTP %d: %s", e.Status, e.Message)
 }
 
+const agentIdentityBrokerPath = "/internal/openclaw/activity/agent-identity"
+
 type HTTPRuntimeBroker struct {
 	baseURL   string
 	gatewayID string
@@ -1025,6 +1027,13 @@ func (b *HTTPRuntimeBroker) post(ctx context.Context, path string, body map[stri
 	}
 	raw, _ := json.Marshal(payloadMap)
 	hdr := make(http.Header)
+	if path == agentIdentityBrokerPath {
+		credential, err := auth.SidecarBrokerHeaders("", b.getenv)
+		if err != nil {
+			return 0, nil, err
+		}
+		hdr = credential
+	}
 	hdr.Set("Content-Type", "application/json")
 	resp, err := auth.InternalFetch(ctx, http.MethodPost, b.baseURL+path, hdr, raw, auth.InternalFetchOptions{
 		Client:    b.client,

@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
 )
 
 const (
@@ -51,6 +53,10 @@ func (f *activityFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		switch path {
 		case "/internal/openclaw/activity/agent-identity":
+			if r.Header.Get(auth.SidecarBrokerTokenHeader) != "sidecar-jwt" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
 			write(fields{"identity": fields{"agentId": activityAgent, "coachMmUserId": coachID, "coachToken": "test", "workspaceSlug": "alice"}})
 		case "/internal/openclaw/activity/conversation-target":
 			write(fields{"target": fields{"primaryChannelId": ch, "expectedChannelType": "P", "channelDocPath": doc, "expectedChannelTeamId": "team", "expectedChannelName": "general"}})
@@ -153,9 +159,13 @@ func TestActivityWorkflow(t *testing.T) {
 	f := &activityFixture{t: t, receipts: fields{}, posts: fields{mainID: fields{"id": mainID, "channel_id": ch, "user_id": "user", "root_id": ""}, answerID: fields{"id": answerID, "channel_id": ch, "root_id": mainID, "user_id": coachID, "create_at": 3, "delete_at": 0, "edit_at": 0}}, order: []string{mainID}}
 	s := httptest.NewServer(f)
 	defer s.Close()
+	sidecar := sidecarBrokerTokenFile(t)
 	env := func(k string) string {
-		if k == "OPENCLAW_GATEWAY_TOKEN" {
+		switch k {
+		case "OPENCLAW_GATEWAY_TOKEN":
 			return "test-token"
+		case "OCTOGEE_SIDECAR_BROKER_TOKEN_PATH":
+			return sidecar
 		}
 		return ""
 	}
