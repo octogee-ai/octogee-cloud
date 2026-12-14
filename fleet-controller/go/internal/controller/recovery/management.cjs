@@ -11,7 +11,7 @@ const prove=async function proveManagementHealth(attemptId, deps) {
         // dispatch is bound to the boot observed before the journal fence.
         if (process.argv.length > 3) {
             const [mode, bootId, limit] = process.argv.slice(3);
-            if (mode !== 'restart' || bootId !== connection.bootId || !/^[0-9]{1,16}$/.test(limit) ||
+            if (mode !== 'restart' || bootId !== connection.bootId || !/^\d{1,16}$/.test(limit) ||
                 !Number.isSafeInteger(Number(limit)) || deps.now() > Number(limit)) {
                 throw new Error('restart boot identity or deadline changed');
             }
