@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/workspace"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/workspacegit"
 )
 
 const (
@@ -57,9 +59,23 @@ func (g importGit) run(ctx context.Context, stdin []byte, limit int, args ...str
 	if args[0] == "fetch" || args[0] == "clone" {
 		pins = append(pins, "-c", "protocol.file.allow=always")
 	}
+	if args[0] == "fetch" {
+		args = append([]string{"fetch", "--no-recurse-submodules"}, args[1:]...)
+	}
 	cmd := exec.CommandContext(ctx, "/usr/bin/git", append(append(pins, workspace.CheckoutGitDirArgs(g.dir)...), args...)...)
 	cmd.Dir = g.dir
 	cmd.Env = workspace.WorkspaceGitEnv(map[string]string{"HOME": os.TempDir(), "LC_ALL": "C", "LANG": "C", "GIT_CEILING_DIRECTORIES": os.TempDir()}, g.dir)
+	if err := workspace.GuardCustomerCheckout(ctx, g.dir, cmd.Env); err != nil {
+		var unsafe *workspacegit.UnsafeRepositoryError
+		switch {
+		case ctx.Err() != nil:
+			return nil, ctx.Err()
+		case errors.As(err, &unsafe):
+			return nil, importFailure("unsafe_workspace_repository")
+		default:
+			return nil, importFailure("git_command_failed")
+		}
+	}
 	if g.index != "" {
 		cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+g.index)
 	}

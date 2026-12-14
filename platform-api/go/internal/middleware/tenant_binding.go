@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -570,17 +571,26 @@ func uidBelongsToGateway(ctx context.Context, store TenantEnforcementStore, uid,
 		*root.OwnerUID == uid, nil
 }
 
+var gatewayPodSuffix = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$`)
+
+func podBelongsToGateway(gatewayID, podName string) bool {
+	suffix, ok := strings.CutPrefix(podName, "octogee-gateway-"+gatewayID+"-")
+	return ok && gatewayPodSuffix.MatchString(suffix)
+}
+
 func ConfiguredBootstrapAllowed(root *platformstate.GatewayRoot, gatewayID, podName, slug string) bool {
-	if root == nil || root.GatewayID != gatewayID || root.DesiredStatus == "retired" || root.GatewayClass != "isolated" {
-		return false
-	}
-	if root.BuilderSlug != nil && *root.BuilderSlug != slug {
-		return false
-	}
-	if podName != "" && !strings.HasPrefix(podName, "octogee-gateway-"+gatewayID+"-") {
-		return false
-	}
-	return root.BuilderSlug != nil && *root.BuilderSlug == slug
+	return root != nil && root.GatewayID == gatewayID &&
+		podBelongsToGateway(gatewayID, podName) &&
+		root.DesiredStatus == "running" &&
+		root.RetireAfter == nil &&
+		root.RetirementClaim == nil &&
+		root.GatewayClass == "isolated" &&
+		root.BuilderSlug != nil && *root.BuilderSlug == slug
+}
+
+func ConfiguredCredentialBootstrapAllowed(root *platformstate.GatewayRoot, gatewayID, podName, slug, uid string) bool {
+	return ConfiguredBootstrapAllowed(root, gatewayID, podName, slug) &&
+		root.OwnerUID != nil && *root.OwnerUID == uid
 }
 
 func slugAllowedForRequest(ctx context.Context, store TenantEnforcementStore, slug string, bound BoundTenant, r *http.Request) (bool, error) {
