@@ -97,9 +97,10 @@ func TestPostgresUserProjection(t *testing.T) {
 			default:
 			}
 			json.NewEncoder(w).Encode(object{"uid": "u1", "resourceVersion": "1", "spec": doc["spec"], "generation": 1})
-		case "GET /v1/users/u1/credentials/user-chat-token", "GET /v1/users/u1/credentials/agent-chat-token":
+		case "GET /v1/users/u1/credentials/user-chat-token", "GET /v1/users/u1/credentials/agent-chat-token",
+			"GET /v1/users/u2/credentials/user-chat-token", "GET /v1/users/u2/credentials/agent-chat-token":
 			reads.Add(1)
-			name := strings.TrimPrefix(r.URL.Path, "/v1/users/u1/credentials/")
+			_, name, _ := strings.Cut(r.URL.Path, "/credentials/")
 			json.NewEncoder(w).Encode(object{"name": name, "value": "fixture-" + name, "version": 1})
 		default:
 			t.Error(r.Method, r.URL.Path)
@@ -178,6 +179,40 @@ func TestPostgresUserProjection(t *testing.T) {
 	check(err)
 	if unchanged.Revision != u.Revision || writes.Load() != 1 || reads.Load() != 2 {
 		t.Fatalf("repeated writes or reads, puts %d reads %d", writes.Load(), reads.Load())
+	}
+	// Fleet user add reserves the workspace before provisioning returns a team.
+	account2 := platformstate.UserAccountRecord{UID: "u2", Name: "lin", Email: "lin@example.test", CreatedAt: 1000}
+	check(db.Workspaces.Put(ctx, object{
+		"slug": "lin", "id": "lin", "ownerUid": "u2", "ownerActive": true,
+		"mattermostTeamId": "", "giteaOrgName": "lin", "giteaRepoName": "workspace",
+		"createdAt": 1000, "updatedAt": 1000,
+	}))
+	check(db.Users.Admit(ctx, "u2", platformstate.AdmitUserInput{Slug: "lin", CreatedAt: 1000, ProvisioningStartedAt: 1000}))
+	check(db.UserAccounts.Create(ctx, account2))
+	second := resourceReady
+	second.UID = "u2"
+	second.Spec = desired(&account2, "", nil)
+	c := &second.Status.Outputs.Chat
+	c.UserID, c.AgentBotUserID, c.TeamID = "caller2", "coach2", "team2"
+	c.Channels.General, c.Channels.Agent = "general2", "agent2"
+	check(db.Workspaces.Patch(ctx, "lin", object{"ownerUid": "u1"}, ""))
+	if err := s.reconcile(ctx, "u2", &second); err != errConflict {
+		t.Fatal("claimed another owner's reserved workspace", err)
+	}
+	check(db.Workspaces.Patch(ctx, "lin", object{"ownerUid": "u2"}, ""))
+	check(s.reconcile(ctx, "u2", &second))
+	projected, err := db.Workspaces.Get(ctx, "lin")
+	check(err)
+	admitted, err := db.Users.Get(ctx, "u2")
+	check(err)
+	if projected == nil || projected.OwnerUID != "u2" || str(projected.MattermostTeamID) != "team2" ||
+		admitted == nil || str(admitted.MattermostUserID) != "caller2" ||
+		len(admitted.Agents.AgentIDs) != 1 || admitted.Agents.AgentIDs[0] != "octogee-lin-coach" {
+		t.Fatal("reserved workspace was not mirrored")
+	}
+	c.TeamID = "foreign-team"
+	if err := s.reconcile(ctx, "u2", &second); err != errConflict {
+		t.Fatal("replaced assigned team", err)
 	}
 	resourceReady.Status.Outputs.Chat.AgentBotUserID = "other"
 	if err := s.reconcile(ctx, "u1", &resourceReady); err != errConflict {
