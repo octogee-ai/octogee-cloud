@@ -159,4 +159,76 @@ func testIsolatedRepairs(t *testing.T, db *platformstate.Store) {
 	if bad != nil {
 		t.Fatal("recovery enqueued an orphan operation")
 	}
+
+	const retirement = "/isolated-gateways/gw-park/retire-owned"
+	b := rec{"ownerUid": uid, "generation": 1, "leaseId": "lease", "reason": "owned-gateway-not-kept", "expectedDesiredStatus": "paused", "expectedUpdatedAt": 200}
+	request(retirement, b, 409, "remains entitled")
+	b["reason"] = "builder-returned"
+	for _, tc := range []struct {
+		key   string
+		value any
+		want  int
+		part  string
+	}{
+		{"ownerUid", "someone", 409, "gateway-not-owned"},
+		{"generation", 2, 409, "retirement-blocked"},
+		{"leaseId", "stale", 409, "retirement-blocked"},
+		{"telemetryFenceOperationId", "not-my-operation", 400, "not an operation"},
+		{"authoritativeGatewayId", from, 409, "authoritative assignment"},
+		{"zeroWorkloadRecoveryOperationId", "other", 409, "receipt unavailable"},
+		{"telemetryFenceStatus", "succeeded", 400, "telemetry fence"},
+	} {
+		old, ok := b[tc.key]
+		b[tc.key] = tc.value
+		request(retirement+"?dryRun=true", b, tc.want, tc.part)
+		if ok {
+			b[tc.key] = old
+		} else {
+			delete(b, tc.key)
+		}
+	}
+	b["reason"] = "activation-failed"
+	b["zeroWorkloadRecoveryOperationId"] = "builder-recover-gw-park-g1"
+	b["telemetryFenceOperationId"] = opID
+	b["telemetryFenceStatus"] = "terminal-failure"
+	request(retirement, b, 409, "park the isolated computer")
+	check(db.FleetRegistry.Patch(ctx, id, rec{"vm": rec{"instanceName": "name", "zone": "zone", "instanceId": "123", "status": "SUSPENDED", "updatedAt": 190}}, nil))
+	check(db.Journal.PatchOperation(ctx, opID, rec{"schedulerHandoffReleased": false}, nil))
+	request(retirement, b, 409, "source-recovery-pending")
+	check(db.Journal.PatchOperation(ctx, opID, rec{"schedulerHandoffReleased": true}, nil))
+	request(retirement+"?dryRun=true", b, 200, `"dryRun":true`)
+	status("paused")
+	const retirementID = "placement-retire-u-park-gw-park-g1"
+	for range 2 {
+		request(retirement, b, 200, retirementID)
+	}
+	status("retired")
+	claimed, err := db.Journal.GetOperation(ctx, retirementID)
+	check(err)
+	if claimed == nil || claimed.Kind != "retire-gateway" || claimed.Status != "pending" || claimed.Input["uid"] != uid || claimed.Input["userSlug"] != slug || claimed.Input["reason"] != "activation-failed" || ptrStringValue(claimed.Origin) != "automatic" {
+		t.Fatal("missing retirement authority")
+	}
+}
+
+func TestVerifiedEphemeralReturn(t *testing.T) {
+	step := func(name string) any { return map[string]any{"name": name, "status": "done"} }
+	op := platformstate.OperationRecord{ID: "return", Input: map[string]any{"uid": "u", "userSlug": "slug", "fromGatewayId": "gw", "toGatewayId": "shared"}, Steps: []any{step("final-sync-state"), step("verify-target"), step("cutover-firestore")}}
+	if verifiedEphemeralReturn(op, 2) {
+		t.Fatal("missing source flush accepted")
+	}
+	first, started, attempt := int64(12), int64(20), 2
+	op.FirstStartedAt, op.StartedAt, op.CutoverCommittedAt, op.Attempts = &first, &started, &started, &attempt
+	op.SchedulerHandoff = map[string]any{"uid": "u", "slug": "slug", "fromGatewayId": "gw", "toGatewayId": "shared", "migrationId": "mig-return:scheduler:1:claim:12", "forwardRecovery": map[string]any{"phase": "source-flushed", "schemaVersion": 1, "sourceEpoch": 1}}
+	if !verifiedEphemeralReturn(op, 2) || verifiedEphemeralReturn(op, 3) {
+		t.Fatal("flushed source epoch not checked")
+	}
+	op.Input["durableRecovery"] = true
+	op.AttemptHistory = []any{map[string]any{"steps": []any{step("exclude-old-writer"), step("restore-target"), step("stage-durable-scheduler")}}}
+	if verifiedEphemeralReturn(op, 2) {
+		t.Fatal("scheduler activation missing")
+	}
+	op.Steps = append(op.Steps, step("activate-scheduler"))
+	if !verifiedEphemeralReturn(op, 2) {
+		t.Fatal("carried recovery proof not honored")
+	}
 }

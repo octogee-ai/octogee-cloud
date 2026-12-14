@@ -92,24 +92,9 @@ func (q isolatedRepair) repark(ctx context.Context, tx *platformstate.Store, u *
 	if err != nil || a == nil || a.State != "serving" || a.Slug != q.slug {
 		return false, err
 	}
-	old := root.Allocation.LeaseID
-	generation := rollbackNumber(lease["generation"])
-	if lease["status"] != "parked" || lease["leaseId"] != old || generation != int64(q.generation) || lease["targetGatewayId"] != q.target {
-		if lease["status"] != "requested" || generation != int64(q.generation)+1 || lease["leaseId"] == old || lease["targetGatewayId"] != nil ||
-			lease["sourceGatewayId"] != sourceID || rollbackNumber(lease["sourceAssignmentEpoch"]) != int64(a.Epoch) {
-			return false, nil
-		}
-		id := q.canonical("return")
-		receipt, err := tx.Users.GetPlacementReceipt(ctx, q.uid, old, q.generation, "returned")
-		if err != nil || receipt["gatewayId"] != q.target || receipt["builderSlug"] != q.slug || receipt["sharedGatewayId"] != sourceID ||
-			receipt["operationId"] != id || receipt["retirementOperationId"] != nil || receipt["operatorTerminated"] != false {
-			return false, err
-		}
-		op, err := tx.Journal.GetOperation(ctx, id)
-		if err != nil || op == nil || op.Kind != "migrate-user" || op.Status != "succeeded" || op.Input["uid"] != q.uid ||
-			op.Input["userSlug"] != q.slug || op.Input["fromGatewayId"] != q.target || op.Input["toGatewayId"] != sourceID {
-			return false, err
-		}
+	ok, err = q.hasParkedLease(ctx, tx, lease, root.Allocation.LeaseID, sourceID, a)
+	if err != nil || !ok {
+		return false, err
 	}
 	holders, err := tx.Users.ListGatewayFenceHolders(ctx, q.target)
 	if err != nil || len(holders.ComputerRecovery)+len(holders.SourceTransferSource)+len(holders.SourceTransferTarget) > 0 {
@@ -292,4 +277,27 @@ func (q isolatedRepair) rollback(ctx context.Context, tx *platformstate.Store, u
 	next["status"], next["failedAt"], next["lastError"] = "failed", now, map[string]any{"at": now, "code": "activation-migration-failed", "message": q.message, "operationId": q.operation}
 	err = tx.Users.SetActivationLease(ctx, q.uid, next, platformstate.ActivationLeaseFence{HasLeaseID: true, LeaseID: &q.id, HasGeneration: true, Generation: &q.generation, Statuses: []string{"activating"}})
 	return err == nil, err
+}
+
+func (q isolatedRepair) hasParkedLease(ctx context.Context, tx *platformstate.Store, lease platformstate.UserActivationLease, old, sourceID string, a *platformstate.GatewayAssignment) (bool, error) {
+
+	generation := rollbackNumber(lease["generation"])
+	if lease["status"] != "parked" || lease["leaseId"] != old || generation != int64(q.generation) || lease["targetGatewayId"] != q.target {
+		if lease["status"] != "requested" || generation != int64(q.generation)+1 || lease["leaseId"] == old || lease["targetGatewayId"] != nil ||
+			lease["sourceGatewayId"] != sourceID || a != nil && rollbackNumber(lease["sourceAssignmentEpoch"]) != int64(a.Epoch) {
+			return false, nil
+		}
+		id := q.canonical("return")
+		receipt, err := tx.Users.GetPlacementReceipt(ctx, q.uid, old, q.generation, "returned")
+		if err != nil || receipt["gatewayId"] != q.target || receipt["builderSlug"] != q.slug || receipt["sharedGatewayId"] != sourceID ||
+			receipt["operationId"] != id || receipt["retirementOperationId"] != nil || receipt["operatorTerminated"] != false {
+			return false, err
+		}
+		op, err := tx.Journal.GetOperation(ctx, id)
+		if err != nil || op == nil || op.Kind != "migrate-user" || op.Status != "succeeded" || op.Input["uid"] != q.uid ||
+			op.Input["userSlug"] != q.slug || op.Input["fromGatewayId"] != q.target || op.Input["toGatewayId"] != sourceID {
+			return false, err
+		}
+	}
+	return true, nil
 }

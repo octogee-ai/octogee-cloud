@@ -2,22 +2,26 @@ package adminapi
 
 import (
 	"context"
-	"errors"
+
 	"fmt"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
 
+type retirementRefusal string
+
+func (e retirementRefusal) Error() string { return string(e) }
+
 func RetirementUnoccupied(ctx context.Context, tx *platformstate.Store, id, opID string) error {
 	if !isValidGatewayID(id) {
-		return errors.New("invalid gateway ID")
+		return retirementRefusal("invalid gateway ID")
 	}
 	empty, err := tx.Gateways.IsEmpty(ctx, id)
 	if err != nil {
 		return err
 	}
 	if !empty {
-		return fmt.Errorf("gateway %s still has assigned users", id)
+		return retirementRefusal(fmt.Sprintf("gateway %s still has assigned users", id))
 	}
 	active, err := tx.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
 	if err != nil {
@@ -25,7 +29,7 @@ func RetirementUnoccupied(ctx context.Context, tx *platformstate.Store, id, opID
 	}
 	for _, op := range active {
 		if op.ID != opID && (op.Input["fromGatewayId"] == id || op.Input["toGatewayId"] == id || op.Input["gatewayId"] == id || ptrStringValue(op.GatewayID) == id) {
-			return errors.New("gateway operation in flight")
+			return retirementRefusal("gateway operation in flight")
 		}
 	}
 	tasks, err := tx.MigrationTasks.ListByStatus(ctx, []string{"pending", "running"})
@@ -34,7 +38,7 @@ func RetirementUnoccupied(ctx context.Context, tx *platformstate.Store, id, opID
 	}
 	for _, task := range tasks {
 		if task.SourceGatewayID == id || task.TargetGatewayID == id {
-			return errors.New("gateway transfer in flight")
+			return retirementRefusal("gateway transfer in flight")
 		}
 	}
 	return nil
@@ -42,20 +46,20 @@ func RetirementUnoccupied(ctx context.Context, tx *platformstate.Store, id, opID
 
 func RetirementHeartbeat(rt *platformstate.FleetRegistryRecord, release int, now int64) (map[string]any, error) {
 	if rt == nil || rt.Release != release {
-		return nil, errors.New("retirement release changed")
+		return nil, retirementRefusal("retirement release changed")
 	}
 	h := rt.Heartbeat
 	mounted, ok := h["mountedCustomers"].([]any)
 	if !ok || len(mounted) > 0 {
-		return nil, errors.New("gateway still mounted or telemetry unavailable")
+		return nil, retirementRefusal("gateway still mounted or telemetry unavailable")
 	}
 	if incoming, ok := h["migratingIn"].([]any); ok && len(incoming) > 0 {
-		return nil, errors.New("gateway import active")
+		return nil, retirementRefusal("gateway import active")
 	}
 	if now > 0 {
 		at, ok := parseJSONNumberInt64(h["lastHeartbeatAt"])
 		if !ok || at <= 0 || at > now+15000 || now-at > 180000 {
-			return nil, errors.New("mount telemetry expired")
+			return nil, retirementRefusal("mount telemetry expired")
 		}
 	}
 	started, ok := parseJSONNumberInt64(h["startedAt"])
@@ -66,8 +70,11 @@ func RetirementHeartbeat(rt *platformstate.FleetRegistryRecord, release int, now
 }
 
 func ClaimRetirement(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, opID, actor string, at int64, options map[string]any) error {
+	return claimRetirement(ctx, tx, root, opID, actor, at, options, false)
+}
+func claimRetirement(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, opID, actor string, at int64, options map[string]any, dry bool) error {
 	if root == nil || root.RetirementClaim != nil || root.RuntimeRestartFence != nil || (root.DesiredStatus != "paused" && root.DesiredStatus != "running" && root.DesiredStatus != "draining") {
-		return errors.New("gateway unavailable for retirement")
+		return retirementRefusal("gateway unavailable for retirement")
 	}
 	id := root.GatewayID
 	if err := RetirementUnoccupied(ctx, tx, id, opID); err != nil {
@@ -80,7 +87,7 @@ func ClaimRetirement(ctx context.Context, tx *platformstate.Store, root *platfor
 	var identity map[string]any
 	if root.DesiredStatus != "paused" && (root.LiveRelease != nil || rt != nil) {
 		if root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease {
-			return errors.New("gateway release not converged")
+			return retirementRefusal("gateway release not converged")
 		}
 		identity, err = RetirementHeartbeat(rt, root.DesiredRelease, at)
 		if err != nil {
@@ -88,15 +95,18 @@ func ClaimRetirement(ctx context.Context, tx *platformstate.Store, root *platfor
 		}
 	}
 	if rt != nil && ptrStringValue(rt.Runtime) == "gce-vm" && (root.DesiredStatus != "paused" || rt.VM["status"] != "SUSPENDED" && rt.VM["status"] != "TERMINATED" && rt.VM["status"] != "STOPPED") {
-		return errors.New("park the isolated computer before retiring it")
+		return retirementRefusal("park the isolated computer before retiring it")
 	}
 	version := ptrIntValue(root.RetirementVersion) + 1
 	if version < 1 {
-		return errors.New("invalid retirement version")
+		return retirementRefusal("invalid retirement version")
+	}
+	if dry {
+		return nil
 	}
 	claim := map[string]any{"operationId": opID, "claimedAt": at, "phase": "claimed", "version": version, "liveRelease": root.LiveRelease, "liveRuntimeIdentity": identity, "previousDesiredStatus": root.DesiredStatus}
 	origin := "operator"
-	if options["source"] != nil {
+	if options["source"] != nil || actor == placementActor {
 		origin = "automatic"
 	}
 	options["gatewayId"], options["retirementClaimVersion"] = id, version
