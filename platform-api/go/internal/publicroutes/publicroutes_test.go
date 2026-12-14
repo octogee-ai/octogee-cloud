@@ -335,7 +335,7 @@ func TestUserGatewaysAndMattermostProxy(t *testing.T) {
 		MattermostUserID: &mmID,
 		Gateway:          &platformstate.IsolatedGatewayMirror{GatewayID: gwID},
 	}
-	store.secrets["u1:mattermost"] = &platformstate.UserSecret{PersonalToken: "mm-pat-1"}
+	store.secrets["u1:mattermost"] = &platformstate.UserSecret{Kind: "builder-mattermost", PersonalToken: "mm-pat-1"}
 	store.workspaces[slug] = &platformstate.WorkspaceRecord{Slug: slug, OwnerUID: "u1"}
 	liveRel := 1
 	store.gateways[gwID] = &platformstate.GatewayRoot{
