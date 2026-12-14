@@ -72,6 +72,10 @@ RUN case "$KIND_NATIVE_PROVISIONER" in \
       *) echo "Expected true or false for KIND_NATIVE_PROVISIONER" >&2; exit 2 ;; \
     esac && CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -tags "$tags" -trimpath -ldflags="-s -w" -o /out/octogee-supervisor .
 
+# Export only the tagged binary for the manual, local-registry Kind trial.
+FROM scratch AS kind-native-binary
+COPY --from=octogee-supervisor-builder /out/octogee-supervisor /octogee-supervisor
+
 FROM ${GATEWAY_SYSTEM_IMAGE} AS gateway-build
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]

@@ -535,6 +535,11 @@ up() {
     build_images
   fi
   [[ -s "$STATE/digests.json" ]] || die "No images yet; run up without --skip-build, or with --pull"
+  if [[ -n "${OCTOGEE_KIND_NATIVE_BINARY_DIR:-}" ]]; then
+    $PULL && [[ "$PLATFORM" == linux/amd64 && -n "$MANIFEST" ]] || die "Native Kind trial requires published amd64 images"
+    ensure_builder
+    node "$ROOT/scripts/ops/kind-native-provisioner.mjs" overlay "$STATE" "$OCTOGEE_KIND_NATIVE_BINARY_DIR" "$SHA"
+  fi
   image_values
   if $fresh; then
     warm_gateway_images &

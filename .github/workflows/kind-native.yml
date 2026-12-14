@@ -1,0 +1,134 @@
+name: Native provisioner trial
+run-name: Native provisioner Kind trial at ${{ github.sha }}
+
+# Separate from kind-smoke.yml so the trial can never satisfy a release gate.
+on: workflow_dispatch
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  native:
+    name: Native Kind ${{ matrix.mode }} (amd64)
+    if: github.repository == 'octogee-ai/octogee-cloud' && github.ref == 'refs/heads/main'
+    environment: agent-round-trip
+    runs-on: ubuntu-24.04
+    timeout-minutes: 135
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [isolated, upgrade]
+    env:
+      MODE: ${{ matrix.mode }}
+      OCTOGEE_FLEET_COMMIT: 10f4f9e660387732e23ff8ad4802c16bd498e8b6
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24.22.1
+      - name: Require an existing successful Build main for this exact revision
+        id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ARCH" = X64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          run="$(gh run list -R "$GITHUB_REPOSITORY" --workflow=build-main.yml --commit="$GITHUB_SHA" \
+            --branch=main --event=push --status=success --limit=1 --json databaseId --jq '.[0].databaseId // empty')"
+          [[ "$run" =~ ^[0-9]+$ ]] || { echo "::error::Build main must complete first"; exit 1; }
+          echo "run-id=$run" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-manifest-${{ github.sha }}
+          path: ${{ runner.temp }}/build-manifest
+          run-id: ${{ steps.build.outputs.run-id }}
+          github-token: ${{ github.token }}
+      - name: Compile the candidate with the gateway Dockerfile
+        run: |
+          set -euo pipefail
+          if (( $(df -Pk / | awk 'NR == 2 {print $4}') < 64 * 1024 * 1024 )); then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          fi
+          docker buildx build --file gateway/Dockerfile --platform linux/amd64 \
+            --build-arg KIND_NATIVE_PROVISIONER=true --target kind-native-binary \
+            --output "type=local,dest=$RUNNER_TEMP/native" .
+          "$RUNNER_TEMP/native/octogee-supervisor" --supports provisioner
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Install octogee-fleet
+        run: GOBIN="$RUNNER_TEMP/bin" go install "github.com/octogee-ai/octogee-fleet@${OCTOGEE_FLEET_COMMIT}"
+      - name: Select a published ancestor for upgrade
+        if: matrix.mode == 'upgrade'
+        id: previous
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci/previous-build.mjs --repository="$GITHUB_REPOSITORY" --candidate="$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: matrix.mode == 'upgrade'
+        with:
+          ref: ${{ steps.previous.outputs.sha }}
+          path: previous-build
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.mode == 'upgrade'
+        with:
+          name: image-manifest-${{ steps.previous.outputs.sha }}
+          path: ${{ runner.temp }}/previous-manifest
+          run-id: ${{ steps.previous.outputs.run-id }}
+          github-token: ${{ github.token }}
+      - name: Install ordinary published images without the native overlay
+        if: matrix.mode == 'upgrade'
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          OCTOGEE_KIND_STATE="$RUNNER_TEMP/kind-state" OCTOGEE_KIND_FRESH_SMOKE=upgrade \
+            previous-build/scripts/ops/kind-install.sh up --pull --manifest="$RUNNER_TEMP/previous-manifest/image-manifest.json"
+      - name: Seed shared and parked isolated users on the previous build
+        if: matrix.mode == 'upgrade'
+        env:
+          PREVIOUS_SHA: ${{ steps.previous.outputs.sha }}
+        run: |
+          node scripts/ops/kind-upgrade.mjs seed --state="$RUNNER_TEMP/kind-state/octogee" --fleet="$RUNNER_TEMP/bin/octogee-fleet" \
+            --model=platform-openrouter/meta/muse-ember --previous="$PREVIOUS_SHA" --candidate="$GITHUB_SHA"
+      - name: Install both native gateway images only in the disposable registry
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          OCTOGEE_KIND_NATIVE_BINARY_DIR="$RUNNER_TEMP/native" OCTOGEE_KIND_STATE="$RUNNER_TEMP/kind-state" \
+            OCTOGEE_KIND_FRESH_SMOKE="$MODE" scripts/ops/kind-install.sh up --pull --manifest="$RUNNER_TEMP/build-manifest/image-manifest.json"
+      - name: Verify users retained on their previous gateway images
+        if: matrix.mode == 'upgrade'
+        env:
+          PREVIOUS_SHA: ${{ steps.previous.outputs.sha }}
+        run: |
+          node scripts/ops/kind-upgrade.mjs verify --state="$RUNNER_TEMP/kind-state/octogee" --fleet="$RUNNER_TEMP/bin/octogee-fleet" \
+            --model=platform-openrouter/meta/muse-ember --previous="$PREVIOUS_SHA" --candidate="$GITHUB_SHA"
+      - name: Verify executable identity at every new gateway mount
+        env:
+          OCTOGEE_EXPECT_NATIVE_PROVISIONER: "true"
+        run: |
+          set -euo pipefail
+          state="$RUNNER_TEMP/kind-state/octogee"
+          common=(--state="$state" --fleet="$RUNNER_TEMP/bin/octogee-fleet" --model=platform-openrouter/meta/muse-ember)
+          if [[ "$MODE" == isolated ]]; then
+            node scripts/ops/kind-isolated-gateway.mjs "${common[@]}" --teammate=ada
+          else
+            # Existing gateways stay pinned. Exercise a new shared and isolated
+            # pair on the upgraded control plane, without cross-build moves.
+            node scripts/ops/kind-isolated-gateway.mjs "${common[@]}" --gateway=shared-native --user=rosa
+          fi
+          node scripts/ops/kind-native-provisioner.mjs verify "$state" "$MODE"
+          cat "$state/native-mounts.jsonl" >> "$GITHUB_STEP_SUMMARY"
+      - name: Show disposable cluster status on failure
+        if: failure()
+        run: |
+          config="$RUNNER_TEMP/kind-state/octogee/kubeconfig"
+          if [[ -s "$config" ]]; then
+            kubectl --kubeconfig="$config" --context=kind-octogee -n octogee-local get pods,events
+          fi
