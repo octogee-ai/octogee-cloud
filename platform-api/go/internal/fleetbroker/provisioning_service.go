@@ -146,6 +146,21 @@ func (s *ProvisioningService) respond(ctx context.Context, w http.ResponseWriter
 		pending("ProvisioningServiceUnavailable", false)
 		return
 	}
+	// The service may have waited for a generation while the controller
+	// committed the mirror. Read the assigned user once under the same
+	// deadline before comparing its identity with the service response.
+	if path == "/provisioning-readiness" || path == "/set-mattermost-fields" {
+		current, err := store.GetUser(ctx, u.UID)
+		if err != nil || ctx.Err() != nil {
+			server.WriteError(w, 503, "store_unavailable")
+			return
+		}
+		if current == nil || current.UID != u.UID || current.Gateway == nil || u.Gateway == nil || current.Gateway.GatewayID != u.Gateway.GatewayID {
+			server.WriteError(w, 403, "forbidden")
+			return
+		}
+		u = current
+	}
 	if p.Spec.Slug != str(u.Slug) {
 		pending("SlugMismatch", true)
 		return

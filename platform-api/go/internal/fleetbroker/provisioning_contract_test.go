@@ -132,6 +132,26 @@ func (s *provisioningStore) GetWorkspaceChannel(_ context.Context, _ platformsta
 	return &platformstate.WorkspaceChannel{MattermostChannelID: &key}, nil
 }
 
+type refreshingMirrorStore struct {
+	*provisioningStore
+	initial, fresh platformstate.PlatformUserRecord
+	reads          int
+}
+
+func (s *refreshingMirrorStore) GetUser(ctx context.Context, uid string) (*platformstate.PlatformUserRecord, error) {
+	s.reads++
+	if uid != s.initial.UID {
+		return nil, nil
+	}
+	if s.reads == 1 {
+		return &s.initial, nil
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		return nil, fmt.Errorf("unbounded mirror read")
+	}
+	return &s.fresh, ctx.Err()
+}
+
 func TestServiceProvisioningAndMirror(t *testing.T) {
 	s, b := snapshotFixture()
 	u := s.users["u1"]
@@ -180,6 +200,34 @@ func TestServiceProvisioningAndMirror(t *testing.T) {
 			}
 			if test.status != 204 {
 				return
+			}
+			for _, tc := range []struct {
+				name   string
+				want   int
+				reason string
+			}{
+				{"projected", 204, ""}, {"reassigned", 403, ""}, {"deleted", 422, "UserBeingErased"}, {"mismatch", 422, "ChatAccountMismatch"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					store := &refreshingMirrorStore{provisioningStore: &provisioningStore{mockFleetStore: s}, initial: *u, fresh: *u}
+					switch tc.name {
+					case "projected":
+						store.initial.Agents.AgentIDs = nil
+					case "reassigned":
+						store.fresh.Gateway = &platformstate.IsolatedGatewayMirror{GatewayID: "other"}
+					case "deleted":
+						store.fresh.AccountLifecycle = &platformstate.AccountLifecycle{Status: "erasing"}
+					case "mismatch":
+						other := "other"
+						store.fresh.MattermostUserID = &other
+					}
+					d := deps
+					d.Store = store
+					result := postFleet(t, d, b, "/provisioning-readiness", `{"uid":"u1"}`, tc.want)
+					if store.reads != 2 || tc.reason != "" && result["reason"] != tc.reason {
+						t.Fatalf("reads=%d result=%v", store.reads, result)
+					}
+				})
 			}
 			postFleet(t, deps, b, "/set-mattermost-fields", `{"uid":"u1","mmUpdate":{"mattermost.teamId":"ignored"}}`, 204)
 			out = postFleet(t, deps, b, "/provision-mattermost", `{"uid":"u1"}`, 200)
