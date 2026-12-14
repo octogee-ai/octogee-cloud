@@ -188,8 +188,11 @@ func (d *deploymentReconciler) suspendAccount(ctx context.Context, op platformst
 	status := "skipped"
 	if gateway := value(j.CurrentGatewayID); gateway != "" {
 		status = "done"
-		if !hasUnmount(op.Steps) {
+		if !hasUnmount(op.Steps) && !hasSuspendedWriter(op.Steps, gateway) {
 			if _, err := checkDeletionClaim(ctx, d.store, op, d.now().UnixMilli()); err != nil {
+				return err
+			}
+			if handled, err := d.finishDeletingPark(ctx, op, j); handled || err != nil {
 				return err
 			}
 			if err := d.unmountUser(ctx, gateway, op.ID, value(j.Slug)); err != nil {
@@ -214,7 +217,11 @@ func (d *deploymentReconciler) suspendAccount(ctx context.Context, op platformst
 		if err := tx.Jobs.PatchDeletion(ctx, j.DeletionID, map[string]any{"status": "hibernating", "suspendedAt": now, "updatedAt": now}, deletionFence(j)); err != nil {
 			return err
 		}
-		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "succeeded", "completedAt": now, "steps": []any{map[string]any{"name": "unmount-gateway", "status": status}}}, opFence(op))
+		steps := []any{map[string]any{"name": "unmount-gateway", "status": status}}
+		if hasSuspendedWriter(op.Steps, value(j.CurrentGatewayID)) {
+			steps = op.Steps
+		}
+		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "succeeded", "completedAt": now, "steps": steps}, opFence(op))
 	})
 }
 func hasUnmount(steps []any) bool {
