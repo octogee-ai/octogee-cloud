@@ -43,7 +43,7 @@ func TestTruncatedIndexNeverPanics(t *testing.T) {
 							t.Fatalf("length %d: panic %v", length, r)
 						}
 					}()
-					populatedGitlink(index, work, sha1Length)
+					parseIndex(index, work, sha1Length)
 				}()
 			}
 		})

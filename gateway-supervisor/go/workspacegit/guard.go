@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path"
@@ -45,6 +46,8 @@ var unsafeConfigKeys = map[string]bool{
 	"ssh.variant": true, "tag.gpgsign": true,
 }
 
+var errSplitIndex = errors.New("split index")
+
 var unsafeRemoteVariables = []string{".uploadpack", ".receivepack", ".vcs"}
 
 var gitIndirections = map[string]bool{
@@ -65,34 +68,34 @@ type Checkout struct {
 	Branch       string
 }
 
-func (c Checkout) Verify(ctx context.Context, env []string) error {
+func (c Checkout) Verify(ctx context.Context, env []string) ([]string, error) {
 	entry, err := unsafeMetadataEntry(c.MetadataRoot, c.GitDir)
 	if err != nil {
-		return &UnsafeRepositoryError{Entry: UntrustedMetadata}
+		return nil, &UnsafeRepositoryError{Entry: UntrustedMetadata}
 	}
 	if entry != "" {
-		return &UnsafeRepositoryError{Entry: "<unsafe-metadata:" + entry + ">"}
+		return nil, &UnsafeRepositoryError{Entry: "<unsafe-metadata:" + entry + ">"}
 	}
 	entries, found, err := configEntries(ctx, filepath.Join(c.GitDir, "config"), env)
 	if err != nil || !found {
-		return &UnsafeRepositoryError{Entry: malformedRepo}
+		return nil, &UnsafeRepositoryError{Entry: malformedRepo}
 	}
 	if err := unsafeConfig(entries, &c); err != nil {
-		return err
+		return nil, err
 	}
-	return unsafeIndex(c.GitDir, c.WorkTree, sha1Length)
+	return untrackNestedRepositories(ctx, c.GitDir, c.WorkTree, sha1Length, env)
 }
 
-func VerifyLocalConfig(ctx context.Context, workTree string, env []string) error {
+func VerifyLocalConfig(ctx context.Context, workTree string, env []string) ([]string, error) {
 	gitDir := filepath.Join(workTree, ".git")
 	entries, found, err := configEntries(ctx, filepath.Join(gitDir, "config"), env)
 	if err != nil || !found {
-		return &UnsafeRepositoryError{Entry: malformedRepo}
+		return nil, &UnsafeRepositoryError{Entry: malformedRepo}
 	}
 	if err := unsafeConfig(entries, nil); err != nil {
-		return err
+		return nil, err
 	}
-	return unsafeIndex(gitDir, workTree, objectHashLength(entries))
+	return untrackNestedRepositories(ctx, gitDir, workTree, objectHashLength(entries), env)
 }
 
 func isUnsafeConfigEntry(key, value string) bool {
@@ -230,83 +233,108 @@ func objectHashLength(entries []string) int {
 	return sha1Length
 }
 
-func unsafeIndex(gitDir, workTree string, hashLength int) error {
-	entry, err := populatedGitlink(filepath.Join(gitDir, "index"), workTree, hashLength)
+func untrackNestedRepositories(ctx context.Context, gitDir, workTree string, hashLength int, env []string) ([]string, error) {
+	index := filepath.Join(gitDir, "index")
+	nested, err := populatedGitlinks(index, workTree, hashLength)
+	if err != nil || len(nested) == 0 {
+		return nil, err
+	}
+	cmd := exec.CommandContext(ctx, "git", "--git-dir="+gitDir, "--work-tree="+workTree,
+		"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "update-index", "--force-remove", "-z", "--stdin")
+	cmd.Dir = workTree
+	cmd.Env = env
+	cmd.Stdin = strings.NewReader(strings.Join(nested, "\x00") + "\x00")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("untrack nested repository %s: %w: %s", nested[0], err, strings.TrimSpace(string(out)))
+	}
+	remaining, err := populatedGitlinks(index, workTree, hashLength)
 	if err != nil {
-		return &UnsafeRepositoryError{Entry: "<malformed-index>"}
+		return nil, err
 	}
-	if entry != "" {
-		return &UnsafeRepositoryError{Entry: entry}
+	if len(remaining) > 0 {
+		return nil, &UnsafeRepositoryError{Entry: "<gitlink:" + remaining[0] + ">"}
 	}
-	return nil
+	return nested, nil
 }
 
-func populatedGitlink(index, workTree string, hashLength int) (string, error) {
-	raw, err := os.ReadFile(index)
-	if errors.Is(err, os.ErrNotExist) {
-		return "", nil
+func populatedGitlinks(index, workTree string, hashLength int) ([]string, error) {
+	entries, err := parseIndex(index, workTree, hashLength)
+	if errors.Is(err, errSplitIndex) {
+		return nil, &UnsafeRepositoryError{Entry: "<split-index>"}
 	}
 	if err != nil {
-		return "", err
+		return nil, &UnsafeRepositoryError{Entry: "<malformed-index>"}
+	}
+	return entries, nil
+}
+
+func parseIndex(index, workTree string, hashLength int) ([]string, error) {
+	raw, err := os.ReadFile(index)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
 	}
 	malformed := errors.New("malformed index")
 	if len(raw) < 12+hashLength || string(raw[:4]) != "DIRC" {
-		return "", malformed
+		return nil, malformed
 	}
 	version := binary.BigEndian.Uint32(raw[4:8])
 	if version < 2 || version > 4 {
-		return "", malformed
+		return nil, malformed
 	}
 	end := len(raw) - hashLength
 	fixed := 40 + hashLength + 2
 	pos, previous := 12, ""
+	var nested []string
 	for count := binary.BigEndian.Uint32(raw[8:12]); count > 0; count-- {
 		if pos+fixed > end {
-			return "", malformed
+			return nil, malformed
 		}
 		mode := binary.BigEndian.Uint32(raw[pos+24 : pos+28])
 		flags := binary.BigEndian.Uint16(raw[pos+40+hashLength:])
 		start := pos + fixed
 		if flags&0x4000 != 0 {
 			if version < 3 {
-				return "", malformed
+				return nil, malformed
 			}
 			start += 2
 		}
 		if start > end {
-			return "", malformed
+			return nil, malformed
 		}
 		var name string
 		if version == 4 {
 			strip, width := indexVarint(raw[start:end])
 			nul := bytes.IndexByte(raw[start+max(width, 0):end], 0)
 			if width <= 0 || nul < 0 || strip > uint64(len(previous)) {
-				return "", malformed
+				return nil, malformed
 			}
 			name = previous[:len(previous)-int(strip)] + string(raw[start+width:start+width+nul])
 			pos = start + width + nul + 1
 		} else {
 			nul := bytes.IndexByte(raw[start:end], 0)
 			if nul < 0 {
-				return "", malformed
+				return nil, malformed
 			}
 			name = string(raw[start : start+nul])
 			pos += (start - pos + nul + 8) &^ 7
 		}
 		if mode&fileTypeMask == gitlinkMode {
 			if _, err := os.Stat(filepath.Join(workTree, filepath.FromSlash(name), ".git")); !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
-				return "<gitlink:" + name + ">", nil
+				nested = append(nested, name)
 			}
 		}
 		previous = name
 	}
 	for pos+8 <= end {
 		if string(raw[pos:pos+4]) == "link" {
-			return "<split-index>", nil
+			return nil, errSplitIndex
 		}
 		pos += 8 + int(binary.BigEndian.Uint32(raw[pos+4:pos+8]))
 	}
-	return "", nil
+	return nested, nil
 }
 
 func indexVarint(buf []byte) (uint64, int) {

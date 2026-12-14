@@ -55,8 +55,21 @@ func TestRestoreRefusesUnsafeRepositoryConfig(t *testing.T) {
 	}
 }
 
-func TestRestoreRefusesANestedRepositoryInTheIndex(t *testing.T) {
+func TestRestoreRemovesANestedRepositoryFromTheIndex(t *testing.T) {
+	for name, recorded := range map[string]bool{"staged": false, "recorded at the restored commit": true} {
+		t.Run(name, func(t *testing.T) { restoreWithNestedRepository(t, recorded) })
+	}
+}
+
+func restoreWithNestedRepository(t *testing.T, recorded bool) {
 	srv, git, fixture, _ := checkoutFixture(t)
+	if recorded {
+		git(fixture, "update-index", "--add", "--cacheinfo", "160000,"+strings.Repeat("1", 40)+",nested")
+		git(fixture, "-c", "user.email=fixture@example.com", "-c", "user.name=Fixture", "commit", "-qm", "nested")
+		bare := filepath.Join(filepath.Dir(fixture), "alice", "workspace.git")
+		git(fixture, "push", "-q", bare, "main")
+		git(bare, "update-server-info")
+	}
 	lookup := func(k string) string {
 		if k == "GITEA_URL" {
 			return srv.URL
@@ -87,17 +100,27 @@ func TestRestoreRefusesANestedRepositoryInTheIndex(t *testing.T) {
 	}
 	git(nested, "add", ".")
 	git(nested, "-c", "user.email=n@example.invalid", "-c", "user.name=n", "commit", "-qm", "nested")
-	git(workspace, "add", "nested")
+	if !recorded {
+		git(workspace, "add", "nested")
+	}
 	marker := filepath.Join(dir, "filter-ran")
 	git(nested, "config", "filter.probe.clean", "touch "+marker+"; cat")
 	if err := os.WriteFile(filepath.Join(nested, "a.txt"), []byte("bbbb\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	var logged []string
+	l.Log = func(line string) { logged = append(logged, line) }
 	err = l.restoreCommittedWorkspace(ctx, snap, map[string]string{"workspace": git(fixture, "rev-parse", "HEAD")}, func() error { return nil })
 	if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
 		t.Fatalf("nested repository filter ran; restore returned %v", err)
 	}
-	if err == nil || !strings.Contains(err.Error(), "<gitlink:nested>") {
-		t.Fatalf("expected refusal, got %v", err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry := git(workspace, "ls-files", "-s", "--", "nested"); entry != "" {
+		t.Fatalf("gitlink still in the index: %s", entry)
+	}
+	if len(logged) != 1 || !strings.Contains(logged[0], "removed nested repository nested from the index") || strings.Contains(logged[0], "bbbb") {
+		t.Fatalf("repair log %q", logged)
 	}
 }
