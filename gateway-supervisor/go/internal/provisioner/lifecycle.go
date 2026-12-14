@@ -1595,13 +1595,17 @@ func (l *LifecycleService) applyUserMountConfigPatch(ctx context.Context, snap *
 }
 
 func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, snap *BrokerUserSnapshot, heldCurrent func() error) (result error) {
-	stage := "roster"
+	stage := "projects"
 	defer func() { l.mountFailure(stage, result) }()
 	if heldCurrent != nil {
 		if err := heldCurrent(); err != nil {
 			return err
 		}
 	}
+	if err := l.restoreMountedProjectAgents(ctx, snap, heldCurrent); err != nil {
+		return err
+	}
+	stage = "roster"
 	agentID := "octogee-" + snap.Slug + "-coach"
 	accountID := snap.Slug + "-coach"
 	_ = os.MkdirAll(filepath.Join(l.AgentsDir, agentID, "agent"), 0o755)
@@ -1613,7 +1617,7 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 	keepProjIDs := make(map[string]bool)
 	for _, pa := range snap.ProjectAgents {
 		id := fmt.Sprintf("%s-proj-%s", snap.Slug, pa.ProjectID)
-		if pa.Enabled && pa.Token != nil && *pa.Token != "" {
+		if pa.Active() {
 			setSecrets[id] = *pa.Token
 			keepProjIDs[id] = true
 			_ = os.MkdirAll(filepath.Join(l.AgentsDir, fmt.Sprintf("octogee-%s-proj-%s-coach", snap.Slug, pa.ProjectID), "agent"), 0o755)

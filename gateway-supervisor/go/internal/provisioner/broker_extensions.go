@@ -59,6 +59,10 @@ type BrokerProjectAgent struct {
 	GithubBacked    bool                        `json:"githubBacked,omitempty"`
 }
 
+func (p BrokerProjectAgent) Active() bool {
+	return p.Enabled && (p.Status == nil || *p.Status != "error") && p.Token != nil && *p.Token != ""
+}
+
 type RestoreAuthority struct {
 	FromGatewayID              string `json:"fromGatewayId"`
 	OperationID                string `json:"operationId"`
