@@ -518,6 +518,14 @@ func (r *AccessRepo) RevokeOwnerModelBrokerTokensOutsideGateway(ctx context.Cont
 	return err
 }
 
+func (r *AccessRepo) DeleteExpiredOwnerModelBrokerTokens(ctx context.Context, ownerUID string, nowMs int64) error {
+	_, err := r.session.Exec(ctx, "access.modelBrokerTokens.deleteExpiredForOwner", RecordKey{Aggregate: "model-broker-token", Key: ownerUID},
+		`DELETE FROM $schema.model_broker_tokens
+		 WHERE owner_uid = $1::text AND expires_at IS NOT NULL AND expires_at <= $2::bigint`,
+		ownerUID, nowMs)
+	return err
+}
+
 func (r *AccessRepo) CreateModelBrokerToken(ctx context.Context, token ModelBrokerToken) error {
 	m := map[string]any{
 		"tokenHash":              token.TokenHash,

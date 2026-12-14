@@ -66,7 +66,7 @@ func TestPostgresAgentModelTokenResolution(t *testing.T) {
 	seed := func(gatewayID string, issuedAt time.Time) string {
 		issued, err := tokens.IssueToken(ctx, IssueModelTokenInput{
 			GatewayID: gatewayID, OwnerUID: "u1", Provider: "anthropic", Purpose: "model",
-			SecretName: "agent-model-token-" + gatewayID, PointerKey: "agent-model-token:" + gatewayID,
+			SecretName: agentCredentialSecretName(gatewayID, "u1", "anthropic", "model"), PointerKey: "agent-model-token:" + gatewayID + ":u1:anthropic:model",
 			PreservePreviousOnReissue: true, TTLSeconds: &day, NowMs: issuedAt.UnixMilli(),
 		})
 		must(err)
@@ -74,6 +74,8 @@ func TestPostgresAgentModelTokenResolution(t *testing.T) {
 	}
 	expiredElsewhere := seed("gw2", now.Add(-48*time.Hour))
 	liveElsewhere := seed("gw2", now.Add(-time.Hour))
+	expiredHere := seed("gw1", now.Add(-25*time.Hour))
+	otherProcess := seed("gw1", now.Add(-time.Hour))
 
 	slug := "alice"
 	assignedAt := int64(1000)
@@ -110,6 +112,25 @@ func TestPostgresAgentModelTokenResolution(t *testing.T) {
 		must(pool.QueryRow(ctx, "SELECT revoked FROM "+schema+".model_broker_tokens WHERE token_hash = $1", tokenHash).Scan(&r))
 		return r
 	}
+	exists := func(tokenHash string) bool {
+		t.Helper()
+		var n int
+		must(pool.QueryRow(ctx, "SELECT count(*) FROM "+schema+".model_broker_tokens WHERE token_hash = $1", tokenHash).Scan(&n))
+		return n == 1
+	}
+	validForBroker := func(tokenHash string) bool {
+		t.Helper()
+		var n int
+		must(pool.QueryRow(ctx, "SELECT count(*) FROM "+schema+".model_broker_tokens WHERE token_hash = $1 AND NOT revoked AND (expires_at IS NULL OR expires_at > $2)", tokenHash, now.UnixMilli()).Scan(&n))
+		return n == 1
+	}
+	pointerNamesLiveToken := func() bool {
+		t.Helper()
+		var n int
+		must(pool.QueryRow(ctx, `SELECT count(*) FROM `+schema+`.model_broker_gateway_tokens p JOIN `+schema+`.model_broker_tokens t USING (token_hash)
+			WHERE p.pointer_key = 'agent-model-token:gw1:u1:anthropic:model' AND NOT t.revoked AND t.expires_at > $1`, now.UnixMilli()).Scan(&n))
+		return n == 1
+	}
 
 	first, firstStatements, firstRows := resolve()
 	t.Logf("first resolution: %d statements, %d rows read", firstStatements, firstRows)
@@ -122,22 +143,36 @@ func TestPostgresAgentModelTokenResolution(t *testing.T) {
 			t.Fatalf("resolution %d: same token %v, %d statements, %d rows read; want the cached token and no statements", i, value == first, statements, rows)
 		}
 	}
-	if n := countTokens("gw1"); n != 1 {
-		t.Fatalf("gw1 holds %d tokens after 20 resolutions, want 1", n)
+	if n := countTokens("gw1"); n != 2 {
+		t.Fatalf("gw1 holds %d tokens after 20 resolutions, want the issued one and the other process's", n)
 	}
 	if !revoked(liveElsewhere) {
 		t.Fatal("the owner's live token on gw2 was not revoked")
 	}
-	if revoked(expiredElsewhere) {
-		t.Fatal("the owner's expired token on gw2 was rewritten")
+	if exists(expiredElsewhere) || exists(expiredHere) {
+		t.Fatal("the owner's expired tokens were kept")
+	}
+	if !validForBroker(otherProcess) || !pointerNamesLiveToken() {
+		t.Fatal("issuing removed or invalidated a live token of the same owner and gateway")
 	}
 
 	now = now.Add(61 * time.Second)
 	if value, _, _ := resolve(); value == first {
 		t.Fatal("resolution after the cache window reused the first token")
 	}
-	if n := countTokens("gw1"); n != 2 {
-		t.Fatalf("gw1 holds %d tokens after the cache window, want 2", n)
+	if n := countTokens("gw1"); n != 3 {
+		t.Fatalf("gw1 holds %d tokens after the cache window, want 3", n)
+	}
+
+	for i := 1; i <= 20; i++ {
+		now = now.Add(25 * time.Hour)
+		_, statements, _ := resolve()
+		if statements != 7 {
+			t.Fatalf("issue %d ran %d statements, want 7", i, statements)
+		}
+		if n := countTokens("gw1") + countTokens("gw2"); n != 1 || !pointerNamesLiveToken() {
+			t.Fatalf("after issue %d a day apart the owner holds %d tokens (pointer live %v), want 1", i, n, pointerNamesLiveToken())
+		}
 	}
 }
 

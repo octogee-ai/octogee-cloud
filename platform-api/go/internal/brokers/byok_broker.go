@@ -416,6 +416,9 @@ func NewByokBrokerHandler(deps ByokBrokerDeps) http.Handler {
 				if err := deps.TokenStore.RevokeOwnerGatewayTokens(r.Context(), user.UID, bound.GatewayID, nowMs); err != nil {
 					return nil, err
 				}
+				if err := deps.TokenStore.DeleteExpiredOwnerTokens(r.Context(), user.UID, nowMs); err != nil {
+					return nil, err
+				}
 			}
 			return map[string]any{
 				"value":     issued.Token,
