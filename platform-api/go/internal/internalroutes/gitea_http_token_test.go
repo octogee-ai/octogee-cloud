@@ -27,6 +27,7 @@ type mintedGitToken struct {
 type fakeGitTokenHost struct {
 	server *httptest.Server
 	hold   chan struct{}
+	refuse int
 
 	mu     sync.Mutex
 	minted []mintedGitToken
@@ -65,8 +66,15 @@ func newFakeGitTokenHost(t *testing.T) *fakeGitTokenHost {
 		fake.mu.Lock()
 		fake.minted = append(fake.minted, mintedGitToken{Username: username, Name: body.Name, Scopes: body.Scopes})
 		serial := len(fake.minted)
-		hold := fake.hold
+		hold, refused := fake.hold, fake.refuse > 0
+		if refused {
+			fake.refuse--
+		}
 		fake.mu.Unlock()
+		if refused {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
 		if hold != nil {
 			<-hold
 		}
@@ -120,13 +128,18 @@ func newGitTokenFixture(t *testing.T, now func() time.Time) *gitTokenFixture {
 	}
 }
 
-func (f *gitTokenFixture) issue(gatewayID, body string) hosts.GiteaHTTPToken {
-	f.t.Helper()
+func (f *gitTokenFixture) request(gatewayID, body string) *httptest.ResponseRecorder {
 	ctx := middleware.WithBoundTenant(context.Background(), middleware.BoundTenant{
 		Kind: "gateway", GatewayID: gatewayID, PodName: "octogee-gateway-" + gatewayID + "-abc",
 	})
 	out := httptest.NewRecorder()
 	f.handler.ServeHTTP(out, httptest.NewRequest(http.MethodPost, "/http-token", strings.NewReader(body)).WithContext(ctx))
+	return out
+}
+
+func (f *gitTokenFixture) issue(gatewayID, body string) hosts.GiteaHTTPToken {
+	f.t.Helper()
+	out := f.request(gatewayID, body)
 	var token hosts.GiteaHTTPToken
 	if out.Code != http.StatusOK {
 		f.t.Fatalf("http-token for %s: status %d %s", gatewayID, out.Code, out.Body.String())
@@ -212,16 +225,28 @@ func TestGitHTTPTokenInsideTheRefreshMarginIsReplaced(t *testing.T) {
 
 	now = start.Add(4*time.Minute - time.Millisecond)
 	if kept := fixture.issue("gw1", `{"slug":"alice"}`); kept.Token != first.Token || fixture.host.mintCount() != 1 {
-		t.Fatalf("call outside the refresh margin returned %q after %d mints, want %q after 1", kept.Token, fixture.host.mintCount(), first.Token)
+		t.Fatalf("call before the last minute returned %q after %d mints, want %q after 1", kept.Token, fixture.host.mintCount(), first.Token)
 	}
 
 	now = start.Add(4 * time.Minute)
 	replaced := fixture.issue("gw1", `{"slug":"alice"}`)
 	if replaced.Token == first.Token || fixture.host.mintCount() != 2 {
-		t.Fatalf("call inside the refresh margin returned %q after %d mints, want a new token after 2", replaced.Token, fixture.host.mintCount())
+		t.Fatalf("call in the last minute returned %q after %d mints, want a new token after 2", replaced.Token, fixture.host.mintCount())
 	}
 	if replaced.ExpiresAt != now.UnixMilli()+fiveMinutesMs {
 		t.Fatalf("replacement expires at %d, want %d", replaced.ExpiresAt, now.UnixMilli()+fiveMinutesMs)
+	}
+}
+
+func TestFailedGitHTTPTokenMintIsNotCached(t *testing.T) {
+	fixture := newGitTokenFixture(t, nil)
+	fixture.host.refuse = 1
+
+	if out := fixture.request("gw1", `{"slug":"alice"}`); out.Code != http.StatusBadGateway {
+		t.Fatalf("refused mint answered %d %s", out.Code, out.Body.String())
+	}
+	if token := fixture.issue("gw1", `{"slug":"alice"}`); token.Token != "minted-2" || fixture.host.mintCount() != 2 {
+		t.Fatalf("retry after a refused mint returned %q after %d mints, want a fresh mint", token.Token, fixture.host.mintCount())
 	}
 }
 
