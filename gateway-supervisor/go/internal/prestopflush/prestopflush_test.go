@@ -89,30 +89,33 @@ func (f *fakeAnchorOps) SQLiteHasJournalTable(_ context.Context, _ string) (bool
 	return true, nil
 }
 
-func TestRunGatewayPreStopFlushGatesKeyReleaseOnFailure(t *testing.T) {
-	var released atomic.Bool
+func TestRunGatewayPreStopFlushAttemptsLaterStepsAfterAFailure(t *testing.T) {
+	var blobsSynced atomic.Bool
 	res := RunGatewayPreStopFlush(context.Background(), GatewayPreStopFlushDeps{
 		GatewayID:       "gw-1",
 		GatewayClass:    "isolated",
 		QuiesceSessions: func(context.Context) error { return nil },
 		FlushFiles:      func(context.Context) error { return errors.New("disk full") },
-		SyncBlobs:       func(context.Context) error { return nil },
+		SyncBlobs: func(context.Context) error {
+			blobsSynced.Store(true)
+			return nil
+		},
 		SyncSystemConfig: func(context.Context) (string, error) {
 			return strings.Repeat("a", 40), nil
-		},
-		ReleaseGiteaKey: func(context.Context) error {
-			released.Store(true)
-			return nil
 		},
 	})
 	if res.OK {
 		t.Fatal("expected res.OK=false when customer-files failed")
 	}
-	if released.Load() {
-		t.Fatal("gitea key release MUST be skipped when a prior durable step failed")
+	if !blobsSynced.Load() {
+		t.Fatal("blob-sync must still run after customer-files failed")
 	}
-	if res.Steps[len(res.Steps)-1].Name != "gitea-key-release" || res.Steps[len(res.Steps)-1].Status != "skipped" {
-		t.Fatalf("expected skipped gitea-key-release, got %+v", res.Steps)
+	var names []string
+	for _, step := range res.Steps {
+		names = append(names, step.Name)
+	}
+	if got := strings.Join(names, ","); got != "session-quiesce,customer-files,blob-sync,system-config,runtime-state" {
+		t.Fatalf("unexpected steps %s", got)
 	}
 }
 
@@ -193,7 +196,7 @@ func TestBlobSyncAndFullPreStopFlushEndToEnd(t *testing.T) {
 	var uploadedBlob []byte
 	var writtenManifest string
 	var manifestWrites int
-	var releasedKey string
+	var keyReleaseCalls int
 
 	stateStoreID := "11111111-1111-4111-8111-111111111111"
 	agentStoreID := "22222222-2222-4222-8222-222222222222"
@@ -238,9 +241,7 @@ func TestBlobSyncAndFullPreStopFlushEndToEnd(t *testing.T) {
 				"auxiliary": []any{},
 			}, nil), nil
 		case r.URL.Path == "/internal/fleet/git-key/release":
-			var req map[string]string
-			_ = json.Unmarshal(bodyBytes, &req)
-			releasedKey = req["publicKey"]
+			keyReleaseCalls++
 			return jsonResponse(200, map[string]any{"status": "released"}, nil), nil
 		default:
 			return jsonResponse(404, map[string]any{"error": "unexpected path " + r.URL.String()}, nil), nil
@@ -329,8 +330,8 @@ func TestBlobSyncAndFullPreStopFlushEndToEnd(t *testing.T) {
 	if !schedChecked.Load() || string(uploadedBlob) != "png-bytes" || !strings.Contains(writtenManifest, "photo.png") {
 		t.Fatalf("expected schedule checkpoint & blob upload & manifest write; sched=%v blob=%q manifest=%q", schedChecked.Load(), string(uploadedBlob), writtenManifest)
 	}
-	if releasedKey != "ssh-ed25519 AAAA alice" || len(prestopPhases) != 2 || prestopPhases[0] != "started" || prestopPhases[1] != "completed" {
-		t.Fatalf("unexpected phases/key release: phases=%v key=%q", prestopPhases, releasedKey)
+	if keyReleaseCalls != 0 || len(prestopPhases) != 2 || prestopPhases[0] != "started" || prestopPhases[1] != "completed" {
+		t.Fatalf("unexpected phases/key release: phases=%v keyReleaseCalls=%d", prestopPhases, keyReleaseCalls)
 	}
 	if len(syncedPaths) == 0 {
 		t.Fatal("expected at least one filesystem sync path")

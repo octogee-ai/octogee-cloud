@@ -84,7 +84,7 @@ func requireAdminMiddleware(verify middleware.TokenVerifier, limiter *middleware
 	if limiter != nil {
 		h = limiter.Middleware("admin", h)
 	}
-	return middleware.RequireAuthenticatedUser(verify, h)
+	return middleware.LimitAuthenticationFailures(middleware.RequireAuthenticatedUser(verify, h))
 }
 
 func NewAdminHandler(deps AdminDeps) http.Handler {

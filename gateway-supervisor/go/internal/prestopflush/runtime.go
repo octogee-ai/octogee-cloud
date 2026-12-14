@@ -155,17 +155,21 @@ func DefaultScheduleCheckpointer(lookup func(string) string) ScheduleCheckpointe
 		}
 		cmd := exec.CommandContext(ctx, tsxBin, scriptPath, slug, gatewayID)
 		if lookup != nil {
+			overrides := map[string]string{}
+			for _, k := range []string{"PATH", "HOME", "OPENCLAW_DIR", "OPENCLAW_CONFIG_PATH", "OPENCLAW_STATE_DIR", "GATEWAY_ID", "GATEWAY_CLASS", "FLEET_BROKER_URL", "OCTOGEE_API_SA_TOKEN_PATH"} {
+				if v := lookup(k); v != "" {
+					overrides[k] = v
+				}
+			}
 			var envList []string
 			for _, e := range os.Environ() {
 				k, _, ok := strings.Cut(e, "=")
-				if ok && lookup(k) == "" {
+				if _, overridden := overrides[k]; ok && !overridden {
 					envList = append(envList, e)
 				}
 			}
-			for _, k := range []string{"PATH", "HOME", "OPENCLAW_DIR", "OPENCLAW_CONFIG_PATH", "OPENCLAW_STATE_DIR", "GATEWAY_ID", "GATEWAY_CLASS", "FLEET_BROKER_URL", "OCTOGEE_API_SA_TOKEN_PATH"} {
-				if v := lookup(k); v != "" {
-					envList = append(envList, fmt.Sprintf("%s=%s", k, v))
-				}
+			for k, v := range overrides {
+				envList = append(envList, fmt.Sprintf("%s=%s", k, v))
 			}
 			cmd.Env = envList
 		}

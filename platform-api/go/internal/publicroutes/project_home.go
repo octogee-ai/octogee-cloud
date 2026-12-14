@@ -31,10 +31,6 @@ func publicResource(origin string, segments ...string) any {
 }
 
 func (d WorkspaceSessions) home(w http.ResponseWriter, r *http.Request) {
-	if os.Getenv("PROJECT_HOME_ENABLED") != "true" {
-		server.WriteError(w, 404, "not-found")
-		return
-	}
 	w.Header().Set("Cache-Control", "no-store")
 	actor, _ := middleware.AuthUserFromContext(r.Context())
 	result, err := d.homeProjects(r.Context(), actor.UID)
