@@ -195,6 +195,12 @@ func (m *MigrationHTTPState) HandlePrepareRsyncImport(w http.ResponseWriter, r *
 	}
 	m.receiving.finalClaim = final
 	m.receiving.surge = surge
+	if err := m.noteIncoming(r.Context(), m.receiving, "", nil, nil); err != nil {
+		m.receiving.close()
+		m.receiving = nil
+		busyImport(w)
+		return
+	}
 	l := m.receiving.listener
 	writeJSON(w, 200, map[string]any{"migrationId": p.migration, "slug": p.slug, "imported": true, "module": "state", "certificatePem": l.cert, "host": l.addr.Addr().String(), "port": l.addr.Port()})
 }

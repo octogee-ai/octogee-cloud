@@ -455,7 +455,11 @@ func (m *MigrationHTTPState) HandleUnmount(w http.ResponseWriter, r *http.Reques
 		busyImport(w)
 		return
 	}
-	wasMounted, err := m.unmountSource(r.Context(), env.Slug, env.MigrationID)
+	cancelled, err := m.rollbackIncoming(r.Context(), env.Slug, env.MigrationID)
+	var wasMounted bool
+	if err == nil && !cancelled {
+		wasMounted, err = m.unmountSource(r.Context(), env.Slug, env.MigrationID)
+	}
 	if err != nil {
 		busyImport(w)
 		return

@@ -485,8 +485,10 @@ func (d *sharedDelivery) finish(ctx context.Context, expedited bool) error {
 	if err := clearMigratingInPin(users, slug); err != nil {
 		return err
 	}
-	if err := os.Remove(filepath.Join(filepath.Dir(d.tx.dir), "pre.json")); err != nil && !os.IsNotExist(err) {
-		return err
+	for _, file := range []string{"pre.json", "incoming.json"} {
+		if err := os.Remove(filepath.Join(filepath.Dir(d.tx.dir), file)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 	}
 	if err := os.RemoveAll(d.tx.dir); err != nil {
 		return err

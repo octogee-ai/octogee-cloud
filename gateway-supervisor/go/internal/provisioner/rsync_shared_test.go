@@ -59,7 +59,7 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 	archived := fleetbroker.AgentAnchor{AgentID: "octogee-alice-proj-harbor-coach", StoreID: "a0556906-dcae-4809-9f22-9ee01d658379", Schema: "alice_harbor"}
 	active := fleetbroker.AgentAnchor{AgentID: "octogee-alice-proj-tide-coach", StoreID: "a0556906-dcae-4809-9f22-9ee01d658380", Schema: "alice_tide"}
 	carried := []fleetbroker.AgentAnchor{plan.Anchors[0], archived, active}
-	var isolated, cutOver atomic.Bool
+	var isolated, cutOver, reassigned atomic.Bool
 	var reports atomic.Int32
 	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -68,6 +68,15 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 		case "/internal/fleet/user-snapshot":
 			fmt.Fprint(w, `{"user":{"uid":"u1","slug":"alice","gatewayId":"src","status":"complete","persona":null,"planInputs":{},"contextTemplateKey":"fixture","customerMmUserId":"abcdefghijklmnopqrstuvwxyz"}}`)
 		case "/internal/fleet/uid-for-slug":
+			var req map[string]string
+			if json.NewDecoder(r.Body).Decode(&req) != nil {
+				w.WriteHeader(400)
+				return
+			}
+			if req["gatewayId"] == "discard" && !reassigned.Load() {
+				w.WriteHeader(404)
+				return
+			}
 			fmt.Fprint(w, `{"uid":"u1"}`)
 		case "/internal/fleet/assignment-roster":
 			var req map[string]string
@@ -75,7 +84,7 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 				w.WriteHeader(400)
 				return
 			}
-			if req["gatewayId"] == "builder" || cutOver.Load() {
+			if req["gatewayId"] == "builder" && !reassigned.Load() || cutOver.Load() {
 				fmt.Fprint(w, `{"assignments":[]}`)
 				return
 			}
@@ -375,8 +384,18 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 		t.Fatal("interrupted activation lost identity or repeated publication", live.patches, live.restored, reports.Load(), string(raw))
 	}
 
-	for _, held := range []bool{false, true} {
-		t.Run(fmt.Sprintf("builder-held-%v", held), func(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		held, cancel, shared bool
+	}{
+		{name: "builder-live"},
+		{name: "builder-held", held: true},
+		{name: "cancel-live", cancel: true},
+		{name: "cancel-held", cancel: true, held: true},
+		{name: "cancel-shared", cancel: true, shared: true},
+	} {
+		held := tc.held
+		t.Run(tc.name, func(t *testing.T) {
 			check := func(err error) {
 				t.Helper()
 				if err != nil {
@@ -430,7 +449,49 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 					return json.Marshal(map[string]string{"agentId": id, "workspace": workspace, "agentDir": dir})
 				}
 			}
+			if tc.shared {
+				target = gateway("discard", t.TempDir())
+				root = target.OpenClawDir
+				target.PublicKey = pub
+				target.finalCandidate = &finalTransferCandidate{}
+				target.Lifecycle = NewLifecycleService(target.GatewayID, "shared", root, false, "", target.Lifecycle.Broker, runtime, target.Runtime, target.LookupEnv, nil)
+			}
 			for _, mode := range []string{"keys", "pre", "final"} {
+				if mode == "final" && tc.cancel {
+					write(root, "customers/other/data", "witness")
+					call(target, "unmount", map[string]any{"slug": "alice", "migrationId": "stale"}, 409)
+					reassigned.Store(true)
+					call(target, "unmount", control(), 409)
+					reassigned.Store(false)
+					write(root, identityPath, "changed")
+					call(target, "unmount", control(), 409)
+					for _, path := range []string{"customer-keys/alice/fixture", identityPath, "git-metadata/alice/workspace.git/HEAD"} {
+						_, err := os.Stat(filepath.Join(root, path))
+						check(err)
+					}
+					write(root, identityPath, "original")
+					for i := 0; i < 2; i++ {
+						if call(target, "unmount", control(), 200)["unmounted"] != false {
+							t.Fatal("reported an uncommitted workspace as mounted")
+						}
+					}
+					for _, parent := range []string{"customer-keys", "customers", "git-metadata"} {
+						if dirExists(filepath.Join(root, parent, "alice")) {
+							t.Fatal("staged directory remained", parent)
+						}
+					}
+					if raw, err := os.ReadFile(filepath.Join(root, "customers/other/data")); err != nil || string(raw) != "witness" {
+						t.Fatal("changed another tenant")
+					}
+					if !tc.shared {
+						gate, err := target.ProcessGate.Read()
+						check(err)
+						if gate.Role != "normal" || (gate.Mode == "held") != held || alive.Load() == held {
+							t.Fatal("wrong post-rollback state")
+						}
+					}
+					return
+				}
 				phase := func(op string) map[string]any {
 					b := body(op)
 					b["mode"] = mode

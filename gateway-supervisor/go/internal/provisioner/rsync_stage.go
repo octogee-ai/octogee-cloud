@@ -124,8 +124,9 @@ func (m *MigrationHTTPState) installReceived(ctx context.Context, s *rsyncImport
 	if !m.sessionCurrent(ctx, s) {
 		return errRefuseStage
 	}
+	var proof preCopyProof
 	if s.mode == "pre" {
-		proof, err := m.preCopyReceipt(ctx, scratch, s.transferScope)
+		proof, err = m.preCopyReceipt(ctx, scratch, s.transferScope)
 		if err != nil {
 			return err
 		}
@@ -136,6 +137,12 @@ func (m *MigrationHTTPState) installReceived(ctx context.Context, s *rsyncImport
 		if err := writeReceipt(file, proof); err != nil {
 			return err
 		}
+	}
+	if err := m.noteIncoming(ctx, s, scratch, paths, &proof); err != nil {
+		return err
+	}
+	if !m.untouchedTarget(ctx, s.slug) || !m.sessionCurrent(ctx, s) {
+		return errRefuseStage
 	}
 	if s.mode == "keys" && m.Lifecycle.Gitea != nil {
 		m.Lifecycle.Gitea.ClearCachedHTTPToken(s.slug)
