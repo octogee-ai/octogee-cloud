@@ -8,10 +8,16 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
 	"syscall"
 	"time"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/logging"
 )
 
 var (
@@ -21,7 +27,7 @@ var (
 
 const maxQuarantineCopyPasses = 8
 
-func replaceQuarantinedCheckout(ctx context.Context, dest, staging, quarantine string) error {
+func replaceQuarantinedCheckout(ctx context.Context, logger *logging.Logger, dest, staging, quarantine string) error {
 	err := renameCheckout(dest, quarantine)
 	if err != nil && !errors.Is(err, syscall.EXDEV) {
 		return err
@@ -33,17 +39,66 @@ func replaceQuarantinedCheckout(ctx context.Context, dest, staging, quarantine s
 	if _, err := rand.Read(suffix[:]); err != nil {
 		return err
 	}
-	retired := filepath.Join(filepath.Dir(dest), "."+filepath.Base(dest)+"-retired-"+hex.EncodeToString(suffix[:]))
-	if err := os.Rename(dest, retired); err != nil {
+	retired := filepath.Join(filepath.Dir(dest), retiredCheckoutPrefix(dest)+hex.EncodeToString(suffix[:]))
+	if err := renameCheckout(dest, retired); err != nil {
 		return err
 	}
-	if err := os.Rename(staging, dest); err != nil {
-		return errors.Join(err, os.Rename(retired, dest))
+	if err := renameCheckout(staging, dest); err != nil {
+		if restoreErr := renameCheckout(retired, dest); restoreErr != nil {
+			return fmt.Errorf("checkout replacement failed and the previous checkout remains at %s: %w", retired, errors.Join(err, restoreErr))
+		}
+		return err
 	}
-	if err := copyCheckoutUntilStable(ctx, retired, quarantine); err != nil {
-		return errors.Join(err, os.RemoveAll(quarantine))
+	finishRetiredCheckout(ctx, logger, retired, quarantine)
+	return nil
+}
+
+func retiredCheckoutPrefix(dest string) string {
+	return "." + filepath.Base(dest) + "-retired-"
+}
+
+var retiredCheckoutSuffix = regexp.MustCompile("^[0-9a-f]{16}$")
+
+func retiredCheckouts(dest string) []string {
+	entries, err := os.ReadDir(filepath.Dir(dest))
+	if err != nil {
+		return nil
 	}
-	return os.RemoveAll(retired)
+	prefix := retiredCheckoutPrefix(dest)
+	var out []string
+	for _, entry := range entries {
+		suffix, ok := strings.CutPrefix(entry.Name(), prefix)
+		if ok && entry.IsDir() && retiredCheckoutSuffix.MatchString(suffix) {
+			out = append(out, filepath.Join(filepath.Dir(dest), entry.Name()))
+		}
+	}
+	return out
+}
+
+func settleRetiredCheckouts(ctx context.Context, logger *logging.Logger, dest, quarantineDir string) {
+	for _, retired := range retiredCheckouts(dest) {
+		quarantine := filepath.Join(quarantineDir, filepath.Base(dest)+"-"+strings.TrimPrefix(filepath.Base(retired), retiredCheckoutPrefix(dest)))
+		if err := os.RemoveAll(quarantine); err != nil {
+			logger.Warn("workspace-git: previous checkout left in place", logging.Fields{"path": retired, "message": err.Error()})
+			continue
+		}
+		finishRetiredCheckout(ctx, logger, retired, quarantine)
+	}
+}
+
+func finishRetiredCheckout(ctx context.Context, logger *logging.Logger, retired, quarantine string) {
+	skipped, err := copyCheckoutUntilStable(ctx, retired, quarantine)
+	if len(skipped) > 0 {
+		logger.Warn("workspace-git: checkout quarantine skipped sockets and pipes", logging.Fields{"path": retired, "skipped": skipped})
+	}
+	if err == nil {
+		err = os.RemoveAll(retired)
+	} else {
+		err = errors.Join(err, os.RemoveAll(quarantine))
+	}
+	if err != nil {
+		logger.Warn("workspace-git: previous checkout left in place", logging.Fields{"path": retired, "message": err.Error()})
+	}
 }
 
 type copiedEntry struct {
@@ -53,24 +108,28 @@ type copiedEntry struct {
 	link    string
 }
 
-func copyCheckoutUntilStable(ctx context.Context, source, target string) error {
+func copyCheckoutUntilStable(ctx context.Context, source, target string) ([]string, error) {
+	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+		return nil, err
+	}
 	if err := os.Mkdir(target, 0o700); err != nil {
-		return err
+		return nil, err
 	}
 	copied := make(map[string]copiedEntry)
+	skipped := make(map[string]bool)
 	for pass := 0; pass < maxQuarantineCopyPasses; pass++ {
-		changed, err := copyCheckoutPass(ctx, source, target, copied)
+		changed, err := copyCheckoutPass(ctx, source, target, copied, skipped)
 		if err != nil {
-			return err
+			return slices.Sorted(maps.Keys(skipped)), err
 		}
 		if !changed {
-			return nil
+			return slices.Sorted(maps.Keys(skipped)), nil
 		}
 	}
-	return errors.New("checkout kept changing while it was quarantined")
+	return slices.Sorted(maps.Keys(skipped)), errors.New("checkout kept changing while it was quarantined")
 }
 
-func copyCheckoutPass(ctx context.Context, source, target string, copied map[string]copiedEntry) (bool, error) {
+func copyCheckoutPass(ctx context.Context, source, target string, copied map[string]copiedEntry, skipped map[string]bool) (bool, error) {
 	changed := false
 	err := filepath.WalkDir(source, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -100,12 +159,15 @@ func copyCheckoutPass(ctx context.Context, source, target string, copied map[str
 			return nil
 		}
 		dest := filepath.Join(target, rel)
-		if _, ok := copied[rel]; ok && !info.IsDir() {
+		if _, ok := copied[rel]; ok && !info.IsDir() && !skipped[rel] {
 			if err := os.Remove(dest); err != nil {
 				return err
 			}
 		}
-		if err := copyCheckoutEntry(ctx, path, dest, rel, info, current.link, copied); err != nil {
+		delete(skipped, rel)
+		if info.Mode()&(fs.ModeSocket|fs.ModeNamedPipe) != 0 {
+			skipped[rel] = true
+		} else if err := copyCheckoutEntry(ctx, path, dest, rel, info, current.link, copied); err != nil {
 			return err
 		}
 		copied[rel] = current

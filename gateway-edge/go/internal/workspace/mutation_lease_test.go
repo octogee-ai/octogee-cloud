@@ -163,7 +163,7 @@ done
 				}
 			}
 			clone := func() (string, error) {
-				return CloneGithubProjectCheckout(t.Context(), l.customers, "alice", "demo", "example", "demo", "fixture")
+				return CloneGithubProjectCheckout(t.Context(), nil, l.customers, "alice", "demo", "example", "demo", "fixture")
 			}
 			lease, err := workspacelease.Acquire(l.project, l.customers)
 			if err != nil || lease == nil {
@@ -186,5 +186,31 @@ done
 				t.Fatalf("retry: %q, %v", status, err)
 			}
 		})
+	}
+}
+
+func TestCloneOfAReadyCheckoutQuarantinesALeftoverPreviousCheckout(t *testing.T) {
+	l := newLeaseLayout(t)
+	if err := os.MkdirAll(filepath.Join(l.project, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	leftover := filepath.Join(filepath.Dir(l.project), ".demo-retired-0123456789abcdef")
+	if err := os.MkdirAll(leftover, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(leftover, "old.txt"), []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	status, err := CloneGithubProjectCheckout(t.Context(), nil, l.customers, "alice", "demo", "example", "demo", "fixture")
+	if err != nil || status != "exists" {
+		t.Fatalf("clone = %q %v", status, err)
+	}
+	if _, err := os.Lstat(leftover); !os.IsNotExist(err) {
+		t.Fatalf("the leftover previous checkout must be removed: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(l.root, "git-worktree-quarantine", "alice", "demo-0123456789abcdef", "old.txt"))
+	if err != nil || string(data) != "old" {
+		t.Fatalf("the leftover previous checkout must be quarantined: %q %v", data, err)
 	}
 }
