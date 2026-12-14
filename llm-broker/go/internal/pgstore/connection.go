@@ -5,7 +5,9 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"net"
 	"net/netip"
+	"net/url"
 	"strconv"
 	"time"
 
@@ -20,6 +22,7 @@ const (
 	maxPort                    = 65535
 	defaultPoolMax             = 10
 	connectionTimeout          = 10 * time.Second
+	instanceCAPath             = "/etc/octogee/platform-db/ca.crt"
 )
 
 type SSLMode string
@@ -39,6 +42,7 @@ type DatabaseSettings struct {
 	SSLMode           SSLMode
 	CACertificate     string
 	TLSServerIdentity string
+	instanceCAFile    string
 	PoolMax           int32
 }
 
@@ -97,6 +101,13 @@ func DatabaseSettingsFromEnvironment(getenv func(string) string) (DatabaseSettin
 	}
 	caCert, hasCA := presentEnv(getenv, "PLATFORM_DB_CA_CERT")
 	tlsIdentity, hasIdentity := presentEnv(getenv, "PLATFORM_DB_TLS_SERVER_IDENTITY")
+	instanceCA := getenv("LLM_BROKER_PLATFORM_DB_CA_FILE")
+	if instanceCA != "" {
+		ip, parseErr := netip.ParseAddr(host)
+		if instanceCA != instanceCAPath || sslMode != SSLRequire || hasCA || hasIdentity || parseErr != nil || ip.Zone() != "" {
+			return DatabaseSettings{}, fmt.Errorf("broker instance CA requires the fixed CA mount, an IP host and sslmode=require without other TLS overrides")
+		}
+	}
 	if hasCA && sslMode != SSLVerifyFull {
 		return DatabaseSettings{}, fmt.Errorf("PLATFORM_DB_CA_CERT only applies with PLATFORM_DB_SSLMODE=verify-full, got %s", sslMode)
 	}
@@ -140,6 +151,7 @@ func DatabaseSettingsFromEnvironment(getenv func(string) string) (DatabaseSettin
 		SSLMode:           sslMode,
 		CACertificate:     caCert,
 		TLSServerIdentity: tlsIdentity,
+		instanceCAFile:    instanceCA,
 		PoolMax:           int32(poolMax),
 	}, nil
 }
@@ -176,24 +188,41 @@ func buildTLSConfig(settings DatabaseSettings) (*tls.Config, error) {
 }
 
 func NewPool(ctx context.Context, settings DatabaseSettings, applicationName string) (*pgxpool.Pool, error) {
-	tlsCfg, err := buildTLSConfig(settings)
-	if err != nil {
-		return nil, err
-	}
-	cfg, err := pgxpool.ParseConfig("")
-	if err != nil {
-		return nil, err
-	}
-	cfg.ConnConfig.Host = settings.Host
 	if settings.Port < 1 || settings.Port > maxPort {
 		return nil, fmt.Errorf("invalid database port")
 	}
+	// Some managed databases issue certificates without DNS or IP SANs.
+	// In this opt-in case the dedicated instance CA is the trust boundary.
+	// Use pgx's native chain verifier and never fall back to system roots.
+	dsn := ""
+	if settings.instanceCAFile != "" {
+		u := url.URL{Scheme: "postgresql", Host: net.JoinHostPort(settings.Host, strconv.Itoa(settings.Port)), RawQuery: url.Values{
+			"sslmode": {"verify-ca"}, "sslrootcert": {settings.instanceCAFile},
+		}.Encode()}
+		dsn = u.String()
+	}
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, err
+	}
+	if settings.instanceCAFile != "" {
+		tlsCfg := cfg.ConnConfig.TLSConfig
+		if tlsCfg == nil || tlsCfg.RootCAs == nil || len(tlsCfg.RootCAs.Subjects()) != 1 || tlsCfg.VerifyPeerCertificate == nil {
+			return nil, fmt.Errorf("broker requires a single dedicated database CA and pgx chain verification")
+		}
+		tlsCfg.MinVersion = tls.VersionTLS12
+	} else {
+		cfg.ConnConfig.TLSConfig, err = buildTLSConfig(settings)
+		if err != nil {
+			return nil, err
+		}
+	}
+	cfg.ConnConfig.Host = settings.Host
 	cfg.ConnConfig.Port = uint16(settings.Port)
 	cfg.ConnConfig.Fallbacks = nil
 	cfg.ConnConfig.Database = settings.Database
 	cfg.ConnConfig.User = settings.User
 	cfg.ConnConfig.Password = settings.Password
-	cfg.ConnConfig.TLSConfig = tlsCfg
 	cfg.ConnConfig.ConnectTimeout = connectionTimeout
 	cfg.ConnConfig.RuntimeParams["application_name"] = applicationName
 	cfg.ConnConfig.RuntimeParams["lock_timeout"] = "5000"

@@ -52,6 +52,24 @@ describe("the LLM broker on a platform-only install", () => {
     expect(container.lifecycle.preStop).toEqual({ sleep: { seconds: 15 } });
   });
 
+  it("mounts a required instance CA only on the configured broker", () => {
+    const variable = "LLM_BROKER_PLATFORM_DB_CA_FILE";
+    const name = "platform-db-ca";
+    const defaults = brokerPod();
+    expect(env(defaults.containers[0], variable)).toBeUndefined();
+    expect(defaults.volumes.some(v => v.name === name)).toBe(false);
+    const sets = { "llmBroker.platformDatabaseCAConfigMap": "fixture-instance-ca" };
+    const pod = brokerPod({ sets });
+    expect(env(pod.containers[0], variable)?.value).toBe("/etc/octogee/platform-db/ca.crt");
+    expect(pod.containers[0].volumeMounts).toContainEqual({ name, mountPath: "/etc/octogee/platform-db", readOnly: true });
+    expect(pod.volumes).toContainEqual({
+      name, configMap: { name: "fixture-instance-ca", items: [{ key: "ca.crt", path: "ca.crt" }] },
+    });
+    const api = deploymentPod("octogee-api", { sets });
+    expect(env(api.containers[0], variable)).toBeUndefined();
+    expect(api.volumes.some(v => v.name === name)).toBe(false);
+  });
+
   it.each([
     ["ANTHROPIC_API_KEY", "octogee-anthropic"],
     ["OPENROUTER_API_KEY", "octogee-openrouter"],

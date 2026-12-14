@@ -1,4 +1,5 @@
 {{- if .Values.llmBroker.enabled }}
+{{- $databaseCA := .Values.llmBroker.platformDatabaseCAConfigMap }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -66,6 +67,10 @@ spec:
           env:
             {{- with (include "octogee.platformStateEnv" .) }}{{ . | nindent 12 }}{{ end }}
             {{- include "octogee.runtimeSecretStoreEnv" . | nindent 12 }}
+            {{- if $databaseCA }}
+            - name: LLM_BROKER_PLATFORM_DB_CA_FILE
+              value: /etc/octogee/platform-db/ca.crt
+            {{- end }}
             - name: LOG_LEVEL
               value: {{ (.Values.global).logLevel | default "info" | quote }}
             - name: PORT
@@ -170,6 +175,11 @@ spec:
           resources:
             {{- toYaml .Values.llmBroker.resources | nindent 12 }}
           volumeMounts:
+            {{- if $databaseCA }}
+            - name: platform-db-ca
+              mountPath: /etc/octogee/platform-db
+              readOnly: true
+            {{- end }}
             - name: tmp
               mountPath: /tmp
             - name: octogee-api-sa-token
@@ -181,6 +191,14 @@ spec:
               readOnly: true
             {{- end }}
       volumes:
+        {{- if $databaseCA }}
+        - name: platform-db-ca
+          configMap:
+            name: {{ $databaseCA | quote }}
+            items:
+              - key: ca.crt
+                path: ca.crt
+        {{- end }}
         - name: tmp
           emptyDir: {}
         - name: octogee-api-sa-token
