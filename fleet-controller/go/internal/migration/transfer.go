@@ -202,3 +202,20 @@ func validBuilderAck(ack map[string]any, in HandoffRequest, pod, attempt string)
 	commit, _ := ack["systemConfigCommit"].(string)
 	return pod != "" && attempt != "" && ack["migrationId"] == in.MigrationID && ack["slug"] == in.Slug && ack["uid"] == in.UID && ack["gatewayId"] == in.To && ack["sourceGatewayId"] == in.From && ack["sourceEpoch"] == float64(in.Epoch) && ack["claimStartedAt"] == float64(in.ClaimStartedAt) && ack["targetPodUid"] == pod && ack["transferAttemptId"] == attempt && systemConfigCommit.MatchString(commit)
 }
+
+// VerifyBuilderDelivery binds a terminal process report to the same final
+// transfer attempt and custody receipt required at ownership cutover.
+func VerifyBuilderDelivery(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord, in HandoffRequest, pod string) error {
+	if op.ID != in.OperationID || in.MigrationID != "mig-"+op.ID || op.StartedAt == nil || *op.StartedAt != in.ClaimStartedAt || op.Output["targetPodUid"] != pod || in.BuilderLease == "" {
+		return errors.New("builder delivery scope changed")
+	}
+	task, err := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, "final"))
+	if err != nil {
+		return err
+	}
+	ack, _ := op.SchedulerHandoff["builderAcknowledgment"].(map[string]any)
+	if !completedTask(task, in, "final") || !validBuilderAck(ack, in, pod, task.AttemptID) {
+		return errors.New("builder final delivery is not acknowledged")
+	}
+	return nil
+}

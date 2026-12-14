@@ -266,7 +266,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 					return errors.New("isolated migration endpoint changed")
 				}
 				if building && lastVMRevision != s.Operation.Revision {
-					h, e := d.surge.ReadPodHealth(ctx, active, to)
+					h, e := d.readBuilderTargetHealth(ctx, active, s)
 					if e != nil {
 						return e
 					}
@@ -554,4 +554,33 @@ func (d *deploymentReconciler) parkReturnedVM(ctx context.Context, s migration.M
 		return errors.New("waiting for VM suspension")
 	}
 	return check(ctx)
+}
+
+// The native guest settles the process gate before it acknowledges the
+// final import. A running migration may use that receipt after the ACK and
+// completed transfer were persisted together. Active transfers stay strict.
+func (d *deploymentReconciler) readBuilderTargetHealth(ctx context.Context, pod surge.SurgePod, s migration.MoveState) (*surge.SurgePodHealth, error) {
+	in, op, a := s.Request, s.Operation, s.Target.Allocation
+	if op.Status != "running" || op.SchedulerHandoff["builderAcknowledgment"] == nil || a == nil || in.BuilderLease == "" || a.LeaseID != in.BuilderLease {
+		return d.surge.ReadPodHealth(ctx, pod, in.To)
+	}
+	at := surge.MoveEndpoint{Pod: pod, GatewayID: in.To, Slug: in.Slug, MigrationID: in.MigrationID}
+	h, err := d.surge.ReadReleasedOwnerHealth(ctx, at, a.Generation)
+	if err != nil || h.TerminalTarget == nil {
+		return h, err
+	}
+	err = d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.verify-terminal-receipt", ReadOnly: true}, func(tx *platformstate.Store) error {
+		current, err := migration.ReadMove(ctx, tx, op)
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(current.Request, in) || current.Target.Revision != s.Target.Revision || current.Assignment.Revision != s.Assignment.Revision || !reflect.DeepEqual(current.Operation.SchedulerHandoff, op.SchedulerHandoff) {
+			return errors.New("builder terminal handoff changed")
+		}
+		return migration.VerifyBuilderDelivery(ctx, tx, current.Operation, in, pod.UID)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return h, nil
 }

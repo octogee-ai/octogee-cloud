@@ -300,6 +300,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			check(json.NewEncoder(rec).Encode(rsp))
 			return rec.Result(), nil
 		})}
+		var sawAck, sawCutover bool
 		sm := migration.SharedMove{
 			Worker: migration.TransferWorker{DB: db, Recover: func(_ context.Context, task platformstate.MigrationTransferTask, _ surge.SurgePod) error {
 				if which != "reclaim" && which != "preempted" || task.Status != "failed" || task.Attempt != 1 {
@@ -311,6 +312,16 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			}},
 			Source: surge.SurgePod{UID: "src", PodIP: "10.0.0.1"}, Target: surge.SurgePod{UID: "dst", PodIP: "10.0.0.2"},
 			CheckPair: func(_ context.Context, s migration.MoveState) error {
+				if operator && s.Operation.SchedulerHandoff["builderAcknowledgment"] != nil {
+					if s.Operation.CutoverCommittedAt == nil && !sawAck {
+						testNativeBuilderTarget(t, db, s)
+						sawAck = true
+					}
+					if s.Operation.CutoverCommittedAt != nil && !sawCutover {
+						testNativeBuilderTarget(t, db, s)
+						sawCutover = true
+					}
+				}
 				if which == "preempted" && stale {
 					return errors.New("waiting for verified destination")
 				}
@@ -561,6 +572,9 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			}
 		}
 		if operator {
+			if !sawAck || !sawCutover {
+				t.Fatal("missing native builder handoff observations")
+			}
 			t.Run("resume-owned-home", func(t *testing.T) { testOwnedPodResume(t, db, to, operatorPod.pod) })
 			builder = false
 			from, to = to, "shared-pod"
@@ -904,4 +918,39 @@ func testMoveImportPin(t *testing.T, db *platformstate.Store, op platformstate.O
 	refuse(&state)
 	check(db.Journal.DeleteOperation(ctx, other))
 	check(d.checkMoveRoster(ctx, id, pod, &state))
+}
+
+// Native finish releases the process before returning the transfer receipt.
+// The ensuing claim revision must verify the same terminal on both sides
+// of the ownership transaction. It cannot borrow a restart receipt.
+func testNativeBuilderTarget(t *testing.T, db *platformstate.Store, s migration.MoveState) {
+	t.Helper()
+	ctx := t.Context()
+	in := s.Request
+	pod := surge.SurgePod{UID: "dst", PodIP: "10.0.0.2", GatewayContainerRunning: true}
+	gate := signedResumeGate(t, in.To, in.Slug, pod.UID, "aaaaaaa", 1)
+	gate.ready = true
+	gate.terminal = completedResume(in.To, in.Slug, pod.UID)
+	d := deploymentReconciler{store: db, surge: gate.client}
+	refuse := func(input migration.MoveState) {
+		t.Helper()
+		if _, err := d.readBuilderTargetHealth(ctx, pod, input); err == nil {
+			t.Fatal("accepted unverified builder terminal")
+		}
+	}
+	refuse(s)
+	gate.terminal["migrationId"] = in.MigrationID
+	pending := s
+	pending.Operation.SchedulerHandoff = nil
+	refuse(pending)
+	stale := s
+	stale.Request.BuilderLease = "other"
+	refuse(stale)
+	gate.generation = 2
+	refuse(s)
+	gate.generation = 1
+	h, err := d.readBuilderTargetHealth(ctx, pod, s)
+	if err != nil || h.TerminalTarget == nil || *h.TerminalTarget != in.MigrationID || h.Status != "ready" {
+		t.Fatalf("terminal rejected after builder ACK: %v", err)
+	}
 }
