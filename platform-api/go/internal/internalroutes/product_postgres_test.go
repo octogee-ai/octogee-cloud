@@ -238,6 +238,8 @@ func exerciseProjectLifecycle(t *testing.T, db *platformstate.Store) {
 				return projectResponse(404, ""), nil
 			}
 			return projectResponse(200, `{"name":"app","id":8,"owner":{"login":"alice"},"full_name":"alice/app"}`), nil
+		case "GET /api/v1/repos/alice/app/collaborators/ws-bob":
+			return projectResponse(204, ""), nil
 		case "GET /api/v1/repos/alice/app/collaborators/ws-bob/permission":
 			return projectResponse(200, `{"permission":"read"}`), nil
 		case "DELETE /api/v1/repos/alice/app/collaborators/ws-bob":

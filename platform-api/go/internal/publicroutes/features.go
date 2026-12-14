@@ -1,19 +1,17 @@
 package publicroutes
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/productpolicy"
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
@@ -109,59 +107,29 @@ func (p *StaticFeatureFlagProvider) Evaluate(_ context.Context, _ FeatureSubject
 	return out, nil
 }
 
-type RemoteFeatureFlagProvider struct {
-	Endpoint   string
-	ServiceKey string
-	Client     *http.Client
-}
+type RemoteFeatureFlagProvider struct{ lookup productpolicy.Lookup }
 
 func (p *RemoteFeatureFlagProvider) Evaluate(ctx context.Context, subject FeatureSubject, keys []FeatureFlagKey) (map[FeatureFlagKey]bool, error) {
-	client := p.Client
-	if client == nil {
-		client = http.DefaultClient
-	}
-	keyStrs := make([]string, len(keys))
-	for i, k := range keys {
-		keyStrs[i] = string(k)
-	}
-	body, err := json.Marshal(map[string]any{
-		"subject": subject,
-		"keys":    keyStrs,
-	})
+	raw, err := p.lookup(ctx, map[string]any{"subject": subject, "keys": keys})
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.Endpoint, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
+	var reply struct {
+		Flags map[FeatureFlagKey]*bool `json:"flags"`
 	}
-	req.Header.Set("Content-Type", "application/json")
-	if p.ServiceKey != "" {
-		req.Header.Set("X-Internal-Service-Key", p.ServiceKey)
+	mismatch := errors.New("product feature response does not match requested keys")
+	if json.Unmarshal(raw, &reply) != nil || len(reply.Flags) != len(keys) {
+		return nil, mismatch
 	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
+	result := make(map[FeatureFlagKey]bool, len(keys))
+	for _, key := range keys {
+		value := reply.Flags[key]
+		if value == nil {
+			return nil, mismatch
+		}
+		result[key] = *value
 	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("feature provider HTTP %d", resp.StatusCode)
-	}
-	var parsed struct {
-		Flags map[string]bool `json:"flags"`
-	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, err
-	}
-	out := make(map[FeatureFlagKey]bool, len(keys))
-	for _, k := range keys {
-		out[k] = parsed.Flags[string(k)]
-	}
-	return out, nil
+	return result, nil
 }
 
 func ConfiguredFeatureFlagProvider(getenv func(string) string) (FeatureFlagProvider, error) {
@@ -215,25 +183,22 @@ func FeaturePolicyFromEnv(getenv func(string) string, logger *servicelogger.Logg
 	if getenv == nil {
 		getenv = os.Getenv
 	}
-	timeout := 2 * time.Second
-	if remoteURL := strings.TrimSpace(getenv("PRODUCT_FEATURE_FLAGS_URL")); remoteURL != "" {
-		reqTimeout := 2 * time.Second
-		if rawMs := strings.TrimSpace(getenv("PRODUCT_FEATURE_FLAGS_REQUEST_TIMEOUT_MS")); rawMs != "" {
-			if ms, err := strconv.Atoi(rawMs); err == nil && ms > 0 {
-				reqTimeout = time.Duration(ms) * time.Millisecond
-			}
-		}
-		provider := &RemoteFeatureFlagProvider{
-			Endpoint:   remoteURL,
-			ServiceKey: strings.TrimSpace(getenv("INTERNAL_SERVICE_KEY")),
-		}
-		return NewFeaturePolicy(provider, reqTimeout+500*time.Millisecond, logger), nil
+	env := map[string]string{"PRODUCT_FEATURE_FLAGS_URL": getenv("PRODUCT_FEATURE_FLAGS_URL")}
+	if path := getenv("PRODUCT_MODEL_ACCESS_TOKEN_PATH"); path != "" {
+		env["PRODUCT_MODEL_ACCESS_TOKEN_PATH"] = path
+	}
+	lookup, err := productpolicy.FeatureFlagsFromEnv(env)
+	if err != nil {
+		return nil, err
+	}
+	if lookup != nil {
+		return NewFeaturePolicy(&RemoteFeatureFlagProvider{lookup: lookup}, productpolicy.FeatureTimeout+500*time.Millisecond, logger), nil
 	}
 	provider, err := ConfiguredFeatureFlagProvider(getenv)
 	if err != nil {
 		return nil, err
 	}
-	return NewFeaturePolicy(provider, timeout, logger), nil
+	return NewFeaturePolicy(provider, 0, logger), nil
 }
 
 func (fp *FeaturePolicy) Evaluate(ctx context.Context, key FeatureFlagKey, subject FeatureSubject, evalCtx string) FeatureDecision {

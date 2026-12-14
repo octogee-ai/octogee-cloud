@@ -111,3 +111,52 @@ func TestManagedWorkspaceCheckpoint(t *testing.T) {
 		t.Fatal("accepted inconsistent receipt")
 	}
 }
+
+func TestCheckoutRepositoryBinding(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	customers := filepath.Join(root, "customers")
+	t.Setenv("CUSTOMERS_DIR", customers)
+	dir := filepath.Join(customers, "alice", "projects", "demo")
+	meta := filepath.Join(root, "git-metadata", "alice", "projects", "demo.git")
+	for _, path := range []string{dir, filepath.Join(meta, "objects")} {
+		if err := os.MkdirAll(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".git"), []byte("gitdir: "+meta+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(meta+".octogee-trusted-v3", []byte("octogee-customer-git-v3\ngitea:demo@71\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		kind string
+		id   any
+		want GitErrorCode
+	}{
+		{"repository", float64(71), ""}, {"repository", int64(72), ErrRepoMismatch}, {"workspace", nil, ErrInternal}, {"project-checkpoint", nil, ErrRepoMismatch}, {"github-checkout", nil, ErrRepoMismatch}, {"unrecorded-project", nil, ErrRepoMismatch},
+	} {
+		descriptor := map[string]any{"kind": tc.kind}
+		if tc.id != nil {
+			descriptor["id"] = tc.id
+		}
+		repo, ok := ParseCheckoutRepository(descriptor)
+		if !ok {
+			t.Fatalf("invalid descriptor %+v", descriptor)
+		}
+		failure := RequireCheckoutRepository(dir, repo)
+		if failure == nil && tc.want != "" || failure != nil && failure.Code != tc.want {
+			t.Errorf("%+v got %+v", tc, failure)
+		}
+	}
+	for _, bad := range []map[string]any{
+		{"kind": "repository", "id": 0}, {"kind": "repository", "id": 71.5}, {"kind": "repository", "id": int64(1 << 53)}, {"kind": "workspace", "id": nil}, {"kind": "project-checkpoint", "id": 71}, {"kind": "project"}, {"kind": "gitea-project", "id": 71},
+	} {
+		if _, ok := ParseCheckoutRepository(bad); ok {
+			t.Errorf("accepted malformed %+v", bad)
+		}
+	}
+}

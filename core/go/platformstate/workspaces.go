@@ -67,6 +67,11 @@ type WorkspaceProject struct {
 	Revision                  string         `json:"revision"`
 }
 
+// Active reports whether the managed project can be used for writes.
+func (p *WorkspaceProject) Active() bool {
+	return p != nil && p.OwnerActive != nil && *p.OwnerActive && p.ProvisioningState != nil && *p.ProvisioningState == "active" && (p.Archived == nil || !*p.Archived) && (p.PendingDeletion == nil || !*p.PendingDeletion) && (p.CommercialLifecycleStatus == nil || *p.CommercialLifecycleStatus == "active")
+}
+
 type WorkspaceChannelScope struct {
 	WorkspaceSlug string  `json:"workspaceSlug"`
 	ProjectSlug   *string `json:"projectSlug"`
