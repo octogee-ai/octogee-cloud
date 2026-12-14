@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
-	"strings"
 	"unicode/utf16"
 
 	"github.com/octogee-ai/octogee-cloud/llm-broker/go/internal/model"
@@ -24,7 +23,32 @@ type PayloadExtraction struct {
 	ReportedCostUsd    *float64
 }
 
-type PayloadUsageExtractor func(payload any) PayloadExtraction
+type usagePayload struct {
+	Model    any             `json:"model"`
+	ID       any             `json:"id"`
+	Usage    any             `json:"usage"`
+	Message  json.RawMessage `json:"message"`
+	Response json.RawMessage `json:"response"`
+}
+
+type sseEventPayload struct {
+	usagePayload
+	Delta   any `json:"delta"`
+	Choices any `json:"choices"`
+}
+
+func nestedUsagePayload(raw json.RawMessage) *usagePayload {
+	if len(raw) == 0 || raw[0] != '{' {
+		return nil
+	}
+	var nested usagePayload
+	if err := json.Unmarshal(raw, &nested); err != nil {
+		return nil
+	}
+	return &nested
+}
+
+type PayloadUsageExtractor func(payload *usagePayload) PayloadExtraction
 
 type MeteredUsage struct {
 	Usage           *model.AnthropicTokenUsage
@@ -86,23 +110,19 @@ func invalidFieldsInMap(v any, fields []string) []string {
 	return invalid
 }
 
-func ExtractAnthropicPayloadUsage(payload any) PayloadExtraction {
-	data := asObjectMap(payload)
-	if data == nil {
-		return PayloadExtraction{}
-	}
-	msg := asObjectMap(data["message"])
-	modelVal := data["model"]
+func ExtractAnthropicPayloadUsage(data *usagePayload) PayloadExtraction {
+	msg := nestedUsagePayload(data.Message)
+	modelVal := data.Model
 	if modelVal == nil && msg != nil {
-		modelVal = msg["model"]
+		modelVal = msg.Model
 	}
-	idVal := data["id"]
+	idVal := data.ID
 	if idVal == nil && msg != nil {
-		idVal = msg["id"]
+		idVal = msg.ID
 	}
-	rawUsage := data["usage"]
+	rawUsage := data.Usage
 	if rawUsage == nil && msg != nil {
-		rawUsage = msg["usage"]
+		rawUsage = msg.Usage
 	}
 	return PayloadExtraction{
 		Usage:              NormalizeAnthropicUsage(asObjectMap(rawUsage)),
@@ -147,12 +167,8 @@ func normalizeOpenAIUsage(rawUsage map[string]any, includeReasoning bool) *model
 	return &u
 }
 
-func ExtractOpenRouterPayloadUsage(payload any) PayloadExtraction {
-	data := asObjectMap(payload)
-	if data == nil {
-		return PayloadExtraction{}
-	}
-	rawUsage := asObjectMap(data["usage"])
+func ExtractOpenRouterPayloadUsage(data *usagePayload) PayloadExtraction {
+	rawUsage := asObjectMap(data.Usage)
 	var reportedCost *float64
 	if rawUsage != nil {
 		if costVal, exists := rawUsage["cost"]; exists && isValidNonNegativeNumber(costVal) {
@@ -162,23 +178,19 @@ func ExtractOpenRouterPayloadUsage(payload any) PayloadExtraction {
 	}
 	return PayloadExtraction{
 		Usage:              normalizeOpenAIUsage(rawUsage, false),
-		Model:              nonEmptyString(data["model"]),
-		MessageID:          nonEmptyString(data["id"]),
+		Model:              nonEmptyString(data.Model),
+		MessageID:          nonEmptyString(data.ID),
 		InvalidUsageFields: invalidFieldsInMap(rawUsage, openAIUsageFields),
 		ReportedCostUsd:    reportedCost,
 	}
 }
 
-func ExtractOpenAIResponsesUsage(payload any) PayloadExtraction {
-	data := asObjectMap(payload)
-	if data == nil {
-		return PayloadExtraction{}
-	}
-	resp := asObjectMap(data["response"])
+func ExtractOpenAIResponsesUsage(data *usagePayload) PayloadExtraction {
+	resp := nestedUsagePayload(data.Response)
 	if resp == nil {
 		resp = data
 	}
-	rawUsage := asObjectMap(resp["usage"])
+	rawUsage := asObjectMap(resp.Usage)
 	details := asObjectMap(rawUsage["input_tokens_details"])
 	var chatUsage map[string]any
 	if rawUsage != nil {
@@ -195,18 +207,14 @@ func ExtractOpenAIResponsesUsage(payload any) PayloadExtraction {
 	}
 	return PayloadExtraction{
 		Usage:              normalizeOpenAIUsage(chatUsage, false),
-		Model:              nonEmptyString(resp["model"]),
-		MessageID:          nonEmptyString(resp["id"]),
+		Model:              nonEmptyString(resp.Model),
+		MessageID:          nonEmptyString(resp.ID),
 		InvalidUsageFields: invalid,
 	}
 }
 
-func ExtractVertexChatCompletionsUsage(payload any) PayloadExtraction {
-	data := asObjectMap(payload)
-	if data == nil {
-		return PayloadExtraction{}
-	}
-	rawUsage := asObjectMap(data["usage"])
+func ExtractVertexChatCompletionsUsage(data *usagePayload) PayloadExtraction {
+	rawUsage := asObjectMap(data.Usage)
 	promptDetails := asObjectMap(rawUsage["prompt_tokens_details"])
 	completionDetails := asObjectMap(rawUsage["completion_tokens_details"])
 	invalid := invalidFieldsInMap(rawUsage, openAIUsageFields)
@@ -218,8 +226,8 @@ func ExtractVertexChatCompletionsUsage(payload any) PayloadExtraction {
 	}
 	return PayloadExtraction{
 		Usage:              normalizeOpenAIUsage(rawUsage, true),
-		Model:              nonEmptyString(data["model"]),
-		MessageID:          nonEmptyString(data["id"]),
+		Model:              nonEmptyString(data.Model),
+		MessageID:          nonEmptyString(data.ID),
 		InvalidUsageFields: invalid,
 	}
 }
@@ -241,7 +249,11 @@ func UsageExtractorFor(provider model.ModelBrokerProvider, pathname string) Payl
 }
 
 func utf16Len(s string) int {
-	return len(utf16.Encode([]rune(s)))
+	n := 0
+	for _, r := range s {
+		n += utf16.RuneLen(r)
+	}
+	return n
 }
 
 func stringLengthSum(record map[string]any, keys []string) int {
@@ -288,18 +300,14 @@ func choiceDeltaChars(choices any) int {
 	return chars
 }
 
-func emittedDeltaCharsFromPayload(payload any) int {
-	data := asObjectMap(payload)
-	if data == nil {
-		return 0
-	}
+func emittedDeltaChars(data *sseEventPayload) int {
 	chars := 0
-	if s, ok := data["delta"].(string); ok {
+	if s, ok := data.Delta.(string); ok {
 		chars += utf16Len(s)
-	} else if delta := asObjectMap(data["delta"]); delta != nil {
+	} else if delta := asObjectMap(data.Delta); delta != nil {
 		chars += stringLengthSum(delta, []string{"text", "thinking", "partial_json"})
 	}
-	return chars + choiceDeltaChars(data["choices"])
+	return chars + choiceDeltaChars(data.Choices)
 }
 
 type SSEUsageCollector struct {
@@ -338,8 +346,7 @@ func (c *SSEUsageCollector) Finish() {
 	if c.bufferOverflowed {
 		return
 	}
-	trailing := strings.TrimSpace(string(c.buffered))
-	if trailing != "" {
+	if trailing := bytes.TrimSpace(c.buffered); len(trailing) > 0 {
 		c.processEvent(trailing)
 	}
 	c.buffered = nil
@@ -415,36 +422,54 @@ func splitSSEEventBoundary(b []byte) (idx int, sepLen int) {
 }
 
 func (c *SSEUsageCollector) processCompleteEvents() {
+	consumed := 0
 	for {
-		idx, sepLen := splitSSEEventBoundary(c.buffered)
+		idx, sepLen := splitSSEEventBoundary(c.buffered[consumed:])
 		if idx < 0 {
-			return
+			break
 		}
-		part := string(c.buffered[:idx])
-		c.buffered = c.buffered[idx+sepLen:]
-		c.processEvent(part)
+		c.processEvent(c.buffered[consumed : consumed+idx])
+		consumed += idx + sepLen
 	}
+	c.buffered = c.buffered[:copy(c.buffered, c.buffered[consumed:])]
 }
 
-func (c *SSEUsageCollector) processEvent(raw string) {
-	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
-	var dataLines []string
-	for _, line := range lines {
-		if strings.HasPrefix(line, "data:") {
-			val := strings.TrimLeft(line[len("data:"):], " \t")
-			dataLines = append(dataLines, val)
+func sseEventData(raw []byte) []byte {
+	var data []byte
+	dataLines := 0
+	for len(raw) > 0 {
+		var line []byte
+		line, raw, _ = bytes.Cut(raw, []byte{'\n'})
+		line = bytes.TrimSuffix(line, []byte{'\r'})
+		value, ok := bytes.CutPrefix(line, []byte("data:"))
+		if !ok {
+			continue
 		}
+		value = bytes.TrimLeft(value, " \t")
+		if dataLines == 0 {
+			data = value
+		} else {
+			if dataLines == 1 {
+				data = bytes.Clone(data)
+			}
+			data = append(append(data, '\n'), value...)
+		}
+		dataLines++
 	}
-	data := strings.TrimSpace(strings.Join(dataLines, "\n"))
-	if data == "" || data == "[DONE]" {
+	return bytes.TrimSpace(data)
+}
+
+func (c *SSEUsageCollector) processEvent(raw []byte) {
+	data := sseEventData(raw)
+	if len(data) == 0 || bytes.Equal(data, []byte("[DONE]")) {
 		return
 	}
-	var parsed any
-	if err := json.Unmarshal([]byte(data), &parsed); err != nil {
+	var parsed sseEventPayload
+	if err := json.Unmarshal(data, &parsed); err != nil {
 		return
 	}
-	c.EmittedOutputChars += emittedDeltaCharsFromPayload(parsed)
-	extracted := c.extract(parsed)
+	c.EmittedOutputChars += emittedDeltaChars(&parsed)
+	extracted := c.extract(&parsed.usagePayload)
 	c.Usage = MergeAnthropicUsage(c.Usage, extracted.Usage)
 	if extracted.Model != "" {
 		c.Model = extracted.Model
@@ -458,8 +483,4 @@ func (c *SSEUsageCollector) processEvent(raw string) {
 	if len(extracted.InvalidUsageFields) > 0 {
 		c.InvalidUsageFields = append(c.InvalidUsageFields, extracted.InvalidUsageFields...)
 	}
-}
-
-func copyBytes(b []byte) []byte {
-	return bytes.Clone(b)
 }

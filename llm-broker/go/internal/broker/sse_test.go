@@ -1,0 +1,220 @@
+package broker
+
+import (
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/octogee-ai/octogee-cloud/llm-broker/go/internal/model"
+)
+
+func ptrFloat(f float64) *float64 { return &f }
+
+func TestSSEUsageCollectorReadsEveryProviderUsageShape(t *testing.T) {
+	type want struct {
+		usage        *model.AnthropicTokenUsage
+		model        string
+		messageID    string
+		invalid      []string
+		reportedCost *float64
+		emitted      int
+	}
+	cases := []struct {
+		name     string
+		provider model.ModelBrokerProvider
+		path     string
+		events   []string
+		want     want
+	}{
+		{
+			name:     "anthropic message with every usage field",
+			provider: model.ProviderAnthropic,
+			path:     "/v1/messages",
+			events:   []string{`{"id":"msg_1","type":"message","model":"claude-haiku-4-5","content":[{"type":"text","text":"hello"}],"usage":{"input_tokens":12,"output_tokens":8,"cache_creation_input_tokens":3,"cache_read_input_tokens":4}}`},
+			want: want{
+				usage:     &model.AnthropicTokenUsage{InputTokens: 12, OutputTokens: 8, CacheCreationInputTokens: 3, CacheReadInputTokens: 4},
+				model:     "claude-haiku-4-5",
+				messageID: "msg_1",
+			},
+		},
+		{
+			name:     "anthropic stream reads the nested message and merges later usage",
+			provider: model.ProviderAnthropic,
+			path:     "/v1/messages",
+			events: []string{
+				`{"type":"message_start","model":null,"message":{"id":"msg_2","model":"claude-sonnet-5","content":[],"usage":{"input_tokens":100,"cache_read_input_tokens":10,"output_tokens":1}}}`,
+				`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"héllo 🦊"}}`,
+				`{"type":"content_block_delta","index":1,"delta":{"type":"thinking_delta","thinking":"abc"}}`,
+				`{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"a\":1}"}}`,
+				`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":25}}`,
+			},
+			want: want{
+				usage:     &model.AnthropicTokenUsage{InputTokens: 100, OutputTokens: 25, CacheReadInputTokens: 10},
+				model:     "claude-sonnet-5",
+				messageID: "msg_2",
+				emitted:   8 + 3 + 7,
+			},
+		},
+		{
+			name:     "anthropic reports invalid usage fields and keeps the valid ones",
+			provider: model.ProviderAnthropic,
+			path:     "/v1/messages",
+			events:   []string{`{"id":"msg_3","model":"claude-haiku-4-5","usage":{"input_tokens":"12","output_tokens":-1,"cache_creation_input_tokens":5,"cache_read_input_tokens":null}}`},
+			want: want{
+				usage:     &model.AnthropicTokenUsage{CacheCreationInputTokens: 5},
+				model:     "claude-haiku-4-5",
+				messageID: "msg_3",
+				invalid:   []string{"input_tokens", "output_tokens", "cache_read_input_tokens"},
+			},
+		},
+		{
+			name:     "anthropic does not fall back to the message when top-level fields are present but not usable",
+			provider: model.ProviderAnthropic,
+			path:     "/v1/messages",
+			events:   []string{`{"id":7,"model":"","usage":"none","message":{"id":"msg_x","model":"claude-haiku-4-5","usage":{"input_tokens":9}}}`},
+			want:     want{},
+		},
+		{
+			name:     "openrouter chat completion with cached prompt tokens and reported cost",
+			provider: model.ProviderOpenRouter,
+			path:     chatCompletionsPath,
+			events: []string{
+				`{"id":"gen-1","object":"chat.completion.chunk","model":"z-ai/glm-5.2","choices":[{"index":0,"delta":{"role":"assistant","content":"hi","reasoning":"r","reasoning_content":"rc","tool_calls":[{"index":0,"function":{"name":"f","arguments":"{\"q\":\"𝄞\"}"}}]},"finish_reason":null}]}`,
+				`{"id":"gen-1","model":"z-ai/glm-5.2","choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":200,"total_tokens":1200,"cost":0.0123,"prompt_tokens_details":{"cached_tokens":300},"completion_tokens_details":{"reasoning_tokens":50}}}`,
+			},
+			want: want{
+				usage:        &model.AnthropicTokenUsage{InputTokens: 700, OutputTokens: 200, CacheReadInputTokens: 300},
+				model:        "z-ai/glm-5.2",
+				messageID:    "gen-1",
+				reportedCost: ptrFloat(0.0123),
+				emitted:      2 + 1 + 2 + 10,
+			},
+		},
+		{
+			name:     "openrouter ignores a negative cost and reports invalid token counts",
+			provider: model.ProviderOpenRouter,
+			path:     chatCompletionsPath,
+			events:   []string{`{"id":"gen-2","model":"z-ai/glm-5.2","usage":{"prompt_tokens":10,"completion_tokens":"5","total_tokens":null,"cost":-1}}`},
+			want: want{
+				usage:     &model.AnthropicTokenUsage{InputTokens: 10},
+				model:     "z-ai/glm-5.2",
+				messageID: "gen-2",
+				invalid:   []string{"completion_tokens", "total_tokens"},
+			},
+		},
+		{
+			name:     "openai embeddings response",
+			provider: model.ProviderOpenAI,
+			path:     "/v1/embeddings",
+			events:   []string{`{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.1,-0.2,0.3]},{"object":"embedding","index":1,"embedding":[0.4,0.5,-0.6]}],"model":"text-embedding-3-small","usage":{"prompt_tokens":16,"total_tokens":16}}`},
+			want: want{
+				usage: &model.AnthropicTokenUsage{InputTokens: 16},
+				model: "text-embedding-3-small",
+			},
+		},
+		{
+			name:     "openai responses body",
+			provider: model.ProviderOpenAI,
+			path:     "/v1/responses",
+			events:   []string{`{"id":"resp_1","object":"response","model":"gpt-5.4-mini","output":[{"type":"message","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":50,"output_tokens":20,"total_tokens":70,"input_tokens_details":{"cached_tokens":10}}}`},
+			want: want{
+				usage:     &model.AnthropicTokenUsage{InputTokens: 40, OutputTokens: 20, CacheReadInputTokens: 10},
+				model:     "gpt-5.4-mini",
+				messageID: "resp_1",
+			},
+		},
+		{
+			name:     "meta responses stream reads the completed response and counts string deltas",
+			provider: model.ProviderMeta,
+			path:     "/v1/responses",
+			events: []string{
+				`{"type":"response.output_text.delta","item_id":"msg_1","delta":"abc"}`,
+				`{"type":"response.completed","response":{"id":"resp_2","model":"muse-ember-1.0","output":[{"type":"message"}],"usage":{"input_tokens":50,"output_tokens":20,"total_tokens":70,"input_tokens_details":{"cached_tokens":"x"}}}}`,
+			},
+			want: want{
+				usage:     &model.AnthropicTokenUsage{InputTokens: 50, OutputTokens: 20},
+				model:     "muse-ember-1.0",
+				messageID: "resp_2",
+				invalid:   []string{"input_tokens_details.cached_tokens"},
+				emitted:   3,
+			},
+		},
+		{
+			name:     "vertex chat completions adds reasoning tokens the completion count leaves out",
+			provider: model.ProviderVertex,
+			path:     chatCompletionsPath,
+			events:   []string{`{"id":"vtx_1","model":"google/gemini-3.1-flash-lite","choices":[{"delta":{"content":"hi"}}],"usage":{"prompt_tokens":200,"completion_tokens":10,"total_tokens":250,"prompt_tokens_details":{"cached_tokens":-3},"completion_tokens_details":{"reasoning_tokens":40}}}`},
+			want: want{
+				usage:     &model.AnthropicTokenUsage{InputTokens: 200, OutputTokens: 50},
+				model:     "google/gemini-3.1-flash-lite",
+				messageID: "vtx_1",
+				invalid:   []string{"prompt_tokens_details.cached_tokens"},
+				emitted:   2,
+			},
+		},
+		{
+			name:     "vertex chat completions keeps a completion count that already includes reasoning",
+			provider: model.ProviderVertex,
+			path:     chatCompletionsPath,
+			events:   []string{`{"id":"vtx_2","model":"google/gemini-3.1-flash-lite","usage":{"prompt_tokens":200,"completion_tokens":50,"total_tokens":250,"completion_tokens_details":{"reasoning_tokens":40}}}`},
+			want: want{
+				usage:     &model.AnthropicTokenUsage{InputTokens: 200, OutputTokens: 50},
+				model:     "google/gemini-3.1-flash-lite",
+				messageID: "vtx_2",
+			},
+		},
+		{
+			name:     "payloads that are not JSON objects are ignored",
+			provider: model.ProviderOpenRouter,
+			path:     chatCompletionsPath,
+			events:   []string{`[{"usage":{"prompt_tokens":5}}]`, `"text"`, `null`, `{"usage":`},
+			want:     want{},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			collector := NewSSEUsageCollector(UsageExtractorFor(tc.provider, tc.path))
+			var stream strings.Builder
+			for _, event := range tc.events {
+				stream.WriteString("data: " + event + "\n\n")
+			}
+			if err := collector.Push([]byte(stream.String())); err != nil {
+				t.Fatalf("push: %v", err)
+			}
+			collector.Finish()
+			got := want{
+				usage:        collector.Usage,
+				model:        collector.Model,
+				messageID:    collector.MessageID,
+				invalid:      collector.InvalidUsageFields,
+				reportedCost: collector.ReportedCostUsd,
+				emitted:      collector.EmittedOutputChars,
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("collector state\n got: %+v usage=%+v\nwant: %+v usage=%+v", got, got.usage, tc.want, tc.want.usage)
+			}
+		})
+	}
+}
+
+func TestSSEUsageCollectorFramesEventsAcrossChunks(t *testing.T) {
+	collector := NewSSEUsageCollector(UsageExtractorFor(model.ProviderAnthropic, "/v1/messages"))
+	chunks := []string{
+		"event: message_start\r\ndata: {\"type\":\"message_start\",\r\ndata:\t\"message\":{\"id\":\"msg_c\",\"model\":\"claude-haiku-4-5\",",
+		"\"usage\":{\"input_tokens\":7}}}\r\n\r\n: keep-alive\n\ndata: [DONE]\n\ndata: {\"delta\":{\"text\":\"a\\rb\"}}\r\n\r",
+		"\ndata: {\"delta\":{\"text\":\"xy\"}}\n\ndata:  {\"usage\":{\"output_tokens\":3}}  ",
+	}
+	for _, chunk := range chunks {
+		if err := collector.Push([]byte(chunk)); err != nil {
+			t.Fatalf("push: %v", err)
+		}
+	}
+	collector.Finish()
+	wantUsage := model.AnthropicTokenUsage{InputTokens: 7, OutputTokens: 3}
+	if collector.Usage == nil || *collector.Usage != wantUsage || collector.MessageID != "msg_c" || collector.Model != "claude-haiku-4-5" || collector.EmittedOutputChars != 5 {
+		t.Fatalf("unexpected collector state: %+v usage=%+v", collector, collector.Usage)
+	}
+	if collector.ReceivedBytes != len(chunks[0])+len(chunks[1])+len(chunks[2]) {
+		t.Fatalf("received bytes = %d", collector.ReceivedBytes)
+	}
+}

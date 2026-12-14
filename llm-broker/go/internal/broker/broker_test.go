@@ -487,7 +487,7 @@ func TestHouseModelRoutingVertexMetaAndEmbeddings(t *testing.T) {
 		case r.URL.Path == "/v1/embeddings":
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, `{"object":"list","model":"text-embedding-3-small","data":[],"usage":{"prompt_tokens":16,"total_tokens":16}}`)
+			_, _ = io.WriteString(w, embeddingsUpstreamBody)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -651,7 +651,20 @@ func TestHouseModelRoutingVertexMetaAndEmbeddings(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 OpenAI embedding call, got %d (%s)", rec.Code, rec.Body.String())
 	}
+	if rec.Body.String() != embeddingsUpstreamBody {
+		t.Fatalf("embeddings response was not forwarded unchanged: %s", rec.Body.String())
+	}
+	evPage, _ := ledger.ListUsageEvents(context.Background(), model.ListUsageEventsInput{AfterSeq: 0, Limit: 100})
+	embeddingEvent := evPage.Events[len(evPage.Events)-1].Event
+	embeddingUsage, _ := embeddingEvent["usage"].(map[string]any)
+	if embeddingEvent["provider"] != "openai" || embeddingEvent["model"] != "text-embedding-3-small" ||
+		embeddingEvent["totalTokens"] != float64(24) || embeddingUsage["inputTokens"] != float64(24) || embeddingUsage["outputTokens"] != float64(0) ||
+		embeddingEvent["costUsd"] != 4.800000000000001e-07 || embeddingEvent["usageKind"] != "embedding" {
+		t.Fatalf("unexpected embeddings usage event: %+v", embeddingEvent)
+	}
 }
+
+const embeddingsUpstreamBody = `{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.0023064255,-0.009327292,0.015797347]},{"object":"embedding","index":1,"embedding":[-0.0069746673,0.0076122168,-0.010382852]}],"model":"text-embedding-3-small","usage":{"prompt_tokens":24,"total_tokens":24}}`
 
 func TestOwnerAccessBYOKDoubleCheckAndConcurrencyRails(t *testing.T) {
 	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
