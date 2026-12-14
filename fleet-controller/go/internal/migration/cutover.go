@@ -15,6 +15,7 @@ type CutoverState struct {
 	SourceAssignment platformstate.GatewayAssignment
 	TargetAssignment *platformstate.GatewayAssignment
 	Stores           []platformstate.AgentStoreRecord
+	Projects         []platformstate.WorkspaceProject
 	Transfer         platformstate.ScheduleTransfer
 }
 
@@ -52,19 +53,22 @@ func PlanSharedCutover(in HandoffRequest, s CutoverState, now int64) (platformst
 	epoch := a.Epoch + 1
 	var stores []platformstate.AgentStoreRecord
 	for _, v := range s.Stores {
-		if v.Kind == "agent" && v.AgentID != "octogee-unmatched-route" {
-			ref, ok := anchors[v.AgentID]
-			if !ok || ref.StoreID != v.StoreID || ref.Schema != v.Schema || v.GatewayID == nil || *v.GatewayID != in.From || v.AssignmentEpoch == nil || *v.AssignmentEpoch != a.Epoch {
-				return empty, nil, errors.New("PostgreSQL anchor custody changed")
-			}
-			delete(anchors, v.AgentID)
+		if gatewayLocalStore(v) {
+			continue
 		}
-		if v.GatewayID != nil && *v.GatewayID == in.From && v.AssignmentEpoch != nil && *v.AssignmentEpoch == a.Epoch {
-			v.GatewayID = &in.To
-			v.AssignmentEpoch = &epoch
-			v.Revision = ""
-			stores = append(stores, v)
+		ref, ok := anchors[v.AgentID]
+		if !ok || ref.StoreID != v.StoreID || ref.Schema != v.Schema || !sourceStoreCurrent(s.Source, u, a, s.Projects, v) {
+			return empty, nil, errors.New("PostgreSQL anchor custody changed")
 		}
+		delete(anchors, v.AgentID)
+		v.GatewayID = &in.To
+		v.AssignmentEpoch = &epoch
+		if alloc := s.Target.Allocation; alloc != nil {
+			v.Generation = &alloc.Generation
+			v.AssignmentEpoch = nil
+		}
+		v.Revision = ""
+		stores = append(stores, v)
 	}
 	if len(anchors) > 0 {
 		return empty, nil, errors.New("PostgreSQL anchor missing")
@@ -108,7 +112,14 @@ func ReadSharedCutover(ctx context.Context, tx *platformstate.Store, in HandoffR
 	if op == nil || user == nil || source == nil || target == nil || prior == nil || transfer == nil {
 		return CutoverState{}, errors.New("incomplete cutover state")
 	}
-	return CutoverState{*source, *target, *user, *op, *prior, dst, stores, *transfer}, nil
+	var projects []platformstate.WorkspaceProject
+	if source.Allocation != nil {
+		projects, err = tx.Workspaces.ListProjects(ctx, in.Slug)
+		if err != nil {
+			return CutoverState{}, err
+		}
+	}
+	return CutoverState{Source: *source, Target: *target, User: *user, Op: *op, SourceAssignment: *prior, TargetAssignment: dst, Stores: stores, Projects: projects, Transfer: *transfer}, nil
 }
 
 func completedTask(task *platformstate.MigrationTransferTask, in HandoffRequest, mode string) bool {
