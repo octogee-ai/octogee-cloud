@@ -67,7 +67,7 @@ func anchorCall(t *testing.T, store FleetBrokerStore, b middleware.BoundTenant, 
 	return postFleet(t, deps, b, path, string(raw), status)
 }
 
-func postgresHandoff(t *testing.T, isolated bool) (*PlatformStateFleetStore, middleware.BoundTenant, middleware.BoundTenant, agentRow, agentRow) {
+func postgresHandoff(t *testing.T, scenario string) (*PlatformStateFleetStore, middleware.BoundTenant, middleware.BoundTenant, agentRow, agentRow) {
 	t.Helper()
 	if os.Getenv("OCTOGEE_TEST_POSTGRES_DSN") == "" {
 		t.Skip("requires disposable PostgreSQL")
@@ -94,6 +94,7 @@ func postgresHandoff(t *testing.T, isolated bool) (*PlatformStateFleetStore, mid
 	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: "u1", CreatedAt: int64(1)}))
 	check(db.Users.Admit(ctx, "u1", platformstate.AdmitUserInput{Slug: "alice", Persona: recoveryObject{}, CreatedAt: int64(1), ProvisioningStartedAt: int64(2)}))
 	a := f.assignments[src.GatewayID][0]
+	isolated := scenario != "shared"
 	if isolated {
 		src.GatewayID = "alice-s-12345678"
 		src.PodName = "octogee-gateway-" + src.GatewayID + "-6d9b7bbd6-qqq4p"
@@ -102,17 +103,27 @@ func postgresHandoff(t *testing.T, isolated bool) (*PlatformStateFleetStore, mid
 		f.operation.Input["fromGatewayId"] = src.GatewayID
 		a.GatewayID, a.State, a.UpdatedByOperationID = src.GatewayID, "serving", nil
 	}
+	if scenario == "returning" {
+		f.operation.ID = "builder-return-" + src.GatewayID + "-g3"
+		f.operation.Input["source"] = "builder-activation-lease"
+		f.users["u1"].Fences.Migration["operationId"] = f.operation.ID
+		a.State, a.UpdatedByOperationID = "quiescing", &f.operation.ID
+		check(db.Users.SetActivationLease(ctx, "u1", recoveryObject{"leaseId": "lease", "targetGatewayId": src.GatewayID, "generation": 3, "status": "returning", "returnOperationId": f.operation.ID}, platformstate.ActivationLeaseFence{}))
+	}
 	for _, gw := range []string{src.GatewayID, dst.GatewayID} {
 		root := recoveryObject{"gatewayId": gw, "createdAt": int64(1), "createdBy": "op", "updatedAt": int64(1), "updatedBy": "op", "latestRelease": 1, "desiredRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}
 		runtime := recoveryObject{"gatewayId": gw, "release": 1, "lifecycle": "serving", "createdAt": int64(1), "runtime": "cluster", "helm": recoveryObject{}, "heartbeat": recoveryObject{}, "lastError": recoveryObject{}}
 		if isolated && gw == src.GatewayID {
 			root["gatewayClass"], root["ownerUid"], root["builderSlug"], root["liveRelease"] = "isolated", src.OwnerUID, "alice", 1
+			if scenario == "returning" {
+				root["allocation"] = recoveryObject{"kind": "disposable-builder", "schemaVersion": 1, "leaseId": "lease", "generation": 3, "claimedByUid": "u1"}
+			}
 			runtime["kubernetes"] = recoveryObject{"observedAt": 990000, "status": "ready", "totalPods": 1, "pods": []any{recoveryObject{"name": src.PodName, "uid": src.PodUID}}}
 		}
 		check(db.Gateways.CreateRoot(ctx, root))
 		check(db.FleetRegistry.Create(ctx, runtime))
 	}
-	check(db.Journal.CreateOperation(ctx, recoveryObject{"id": "test", "status": "running", "kind": "migrate-user", "createdAt": int64(3), "createdBy": "fixture", "startedAt": int64(800000), "input": f.operation.Input}))
+	check(db.Journal.CreateOperation(ctx, recoveryObject{"id": f.operation.ID, "status": "running", "kind": "migrate-user", "createdAt": int64(3), "createdBy": "fixture", "startedAt": int64(800000), "input": f.operation.Input}))
 	check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "fixture"}, func(tx *platformstate.Store) error {
 		if err := tx.Gateways.CreateAssignment(ctx, a); err != nil {
 			return err
@@ -122,6 +133,10 @@ func postgresHandoff(t *testing.T, isolated bool) (*PlatformStateFleetStore, mid
 	check(db.Users.SetFence(ctx, "u1", "migration", f.users["u1"].Fences.Migration, nil))
 	row := f.rows[0]
 	row.GatewayID = &src.GatewayID
+	if scenario == "returning" {
+		gen := 3
+		row.Generation, row.AssignmentEpoch = &gen, nil
+	}
 	check(db.AgentStores.Put(ctx, "u1", row))
 	project := row
 	project.AgentID = "octogee-alice-proj-app1-coach"
@@ -131,7 +146,7 @@ func postgresHandoff(t *testing.T, isolated bool) (*PlatformStateFleetStore, mid
 	return store, src, dst, row, project
 }
 func TestPostgresBuilderReturn(t *testing.T) {
-	store, src, dst, row, project := postgresHandoff(t, true)
+	store, src, dst, row, project := postgresHandoff(t, "isolated")
 	read := recoveryObject{"migrationId": "mig-test", "uid": "u1"}
 	got := anchorCall(t, store, src, read, 200)
 	if !sameRecoveryValue(got["anchors"], []any{anchorWire(row), anchorWire(project)}) {
@@ -145,7 +160,7 @@ func TestPostgresBuilderReturn(t *testing.T) {
 // Mirrors fleet-broker-client.ts readAgentAnchors({slug,migrationId}) and
 // agent-anchor-record.ts reportAgentAnchors({uid,slug,...,migration}).
 func TestPostgresProvisionerMigrationAnchors(t *testing.T) {
-	store, src, dst, row, project := postgresHandoff(t, false)
+	store, src, dst, row, project := postgresHandoff(t, "shared")
 	db := store.Store
 	ctx := t.Context()
 	check := func(err error) {
@@ -322,4 +337,35 @@ func TestBuilderReturnPreSync(t *testing.T) {
 	anchorCall(t, f, src, read, 403)
 	marker["state"] = "moving"
 	anchorCall(t, f, src, read, 200)
+}
+
+func TestPostgresLeasedBuilderReturn(t *testing.T) {
+	store, src, dst, row, _ := postgresHandoff(t, "returning")
+	id := "builder-return-" + src.GatewayID + "-g3"
+	read := recoveryObject{"migrationId": "mig-" + id}
+	result := anchorCall(t, store, dst, read, 200)
+	if result["builderToShared"] != true || result["sharedToShared"] != nil {
+		t.Fatal("missing return roster scope")
+	}
+	migration := asObject(result["migration"])
+	report := recoveryObject{"uid": "u1", "migration": migration, "assignmentEpoch": 2, "assignmentState": "quiescing", "anchors": []any{anchorWire(row)}, "configuredAgentIds": []string{row.AgentID}}
+	anchorCall(t, store, dst, report, 204)
+	stores, err := store.Store.AgentStores.List(t.Context(), "u1")
+	if err != nil || len(stores) != 2 {
+		t.Fatal(err)
+	}
+	for _, r := range stores {
+		if str(r.GatewayID) != src.GatewayID || r.Generation == nil || *r.Generation != 3 {
+			t.Fatal("lost allocation before cutover")
+		}
+	}
+	for key, val := range map[string]any{"leaseId": "other", "generation": 4, "status": "active", "targetGatewayId": "another", "returnOperationId": "other"} {
+		lease := recoveryObject{"leaseId": "lease", "generation": 3, "status": "returning", "targetGatewayId": src.GatewayID, "returnOperationId": id}
+		lease[key] = val
+		if err := store.Store.Users.SetActivationLease(t.Context(), "u1", lease, platformstate.ActivationLeaseFence{}); err != nil {
+			t.Fatal(err)
+		}
+		anchorCall(t, store, dst, read, 403)
+		anchorCall(t, store, dst, report, 403)
+	}
 }
