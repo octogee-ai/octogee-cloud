@@ -28,7 +28,7 @@ func workspaceBrokerFixture() (*workspaceFixture, http.Handler) {
 		return map[string]any{"provider": "github", "owner": "org", "repo": "demo", "workingCopy": map[string]any{"id": strings.Repeat("a", 32), "repositoryId": float64(100), "ready": ready, "baseCommit": strings.Repeat("f", 40), "baseBranch": "main"}}
 	}
 	store := &workspaceFixture{&mockBrokerAllStore{
-		users:   map[string]*platformstate.PlatformUserRecord{"owner": {UID: "owner", Slug: strPtr("alice"), Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: "gw1"}}},
+		users:   map[string]*platformstate.PlatformUserRecord{"owner": {UID: "owner", Slug: strPtr("alice"), Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: "gw1"}}, "member": {UID: "member"}, "other": {UID: "other"}},
 		ws:      map[string]*platformstate.WorkspaceRecord{"alice": {Slug: "alice", OwnerUID: "owner"}},
 		secrets: map[string]*platformstate.UserSecret{"owner:coachMattermost": {PersonalToken: "fixture-coach"}, "owner:projectAgentMattermost-demo": {PersonalToken: "fixture-agent"}, "owner:projectAgentMattermost-blank": {PersonalToken: "fixture-agent"}},
 		projs: map[string]*platformstate.WorkspaceProject{

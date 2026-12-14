@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawcontrol"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -480,5 +481,52 @@ func TestMetricsMiddlewareLetsAStreamedResponseFlushBeforeTheHandlerReturns(t *t
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("flushed bytes did not reach the client before the handler returned")
+	}
+}
+
+func TestServerSharesThePhonesRequestLimitBetweenHTTPAndItsSockets(t *testing.T) {
+	env := map[string]string{
+		"GATEWAY_ID":                        "gw-mobile",
+		"GATEWAY_CLASS":                     "isolated",
+		"OPENCLAW_CONTROL_IDENTITY":         "per-user",
+		"API_PUBLIC_URL":                    "https://api.example.com/",
+		"PUBLIC_APP_ORIGINS":                "https://app.example.com",
+		"OPENCLAW_DASHBOARD_BRIDGE_ENABLED": "true",
+		"OPENCLAW_GATEWAY_TOKEN":            "gw-token-secret-value-1234",
+		"INTERNAL_SERVICE_KEY":              "internal-secret-value-1234",
+	}
+	getenv := func(k string) string { return env[k] }
+	limiter := openclawcontrol.NewMobileResourceLimiter()
+	surface, err := openclawcontrol.NewSurface(openclawcontrol.SurfaceOptions{
+		GatewayID: "gw-mobile", RevisionID: "gw-mobile", GatewayClass: "isolated",
+		APIOrigin: "https://api.example.com", Getenv: getenv, MobileLimiter: limiter,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(Config{
+		Getenv:                getenv,
+		IdentityProvider:      stubIDProvider{},
+		MobileBroker:          &stubMobileBroker{},
+		ControlSurface:        surface,
+		DisableBackgroundBoot: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	const enrollment = "2b7d671e-180d-4dab-a486-5224ad783155"
+	phone := openclawcontrol.ResourceIdentity{UID: "someone-else", GatewayID: "gw-mobile", SessionID: enrollment}
+	for i := 0; i < openclawcontrol.MobileMaxInFlight; i++ {
+		release, ok := limiter.AcquireRequest(phone)
+		if !ok {
+			t.Fatalf("request lease %d refused", i)
+		}
+		defer release()
+	}
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/g/gw-mobile/openclaw/mobile/"+enrollment+"/assets/app.js", nil))
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("asset with the phone's limit in use: %d", rec.Code)
 	}
 }

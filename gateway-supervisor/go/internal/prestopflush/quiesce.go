@@ -9,15 +9,20 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
 )
 
-const PreStopSessionQuiesceTimeout = 5 * time.Second
+const (
+	PreStopSessionQuiesceTimeout = 5 * time.Second
+	preStopQuiesceConcurrency    = 4
+)
 
 type AgentSession struct {
 	Key       string `json:"key"`
@@ -222,4 +227,37 @@ func QuiesceUserSessions(ctx context.Context, slug string, opts QuiesceOptions) 
 		}
 	}
 	return QuiesceResult{Drained: false, RunningCount: runningCount}, nil
+}
+
+func QuiesceUsers(ctx context.Context, slugs []string, opts QuiesceOptions) error {
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	deadline := nowFn().Add(opts.Timeout)
+	failures := make([]string, len(slugs))
+	slots := make(chan struct{}, preStopQuiesceConcurrency)
+	var wg sync.WaitGroup
+	for i, slug := range slugs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			userOpts := opts
+			userOpts.Timeout = deadline.Sub(nowFn())
+			res, err := QuiesceUserSessions(ctx, slug, userOpts)
+			if err != nil {
+				failures[i] = fmt.Sprintf("%s: %v", slug, err)
+			} else if !res.Drained {
+				failures[i] = fmt.Sprintf("%s: %d session(s) still running", slug, res.RunningCount)
+			}
+		}()
+	}
+	wg.Wait()
+	failures = slices.DeleteFunc(failures, func(f string) bool { return f == "" })
+	if len(failures) > 0 {
+		return fmt.Errorf("[prestop-flush] session quiesce incomplete: %s", strings.Join(failures, "; "))
+	}
+	return nil
 }

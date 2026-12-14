@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,10 +20,11 @@ import (
 const nativeNonce = "native-nonce"
 
 type pairingBroker struct {
-	mu      sync.Mutex
-	binding Binding
-	ops     []string
-	fields  map[string]map[string]any
+	mu            sync.Mutex
+	binding       Binding
+	ops           []string
+	fields        map[string]map[string]any
+	anyEnrollment bool
 }
 
 func (b *pairingBroker) Call(_ context.Context, op, id string, fields map[string]any) (*Binding, error) {
@@ -30,6 +32,11 @@ func (b *pairingBroker) Call(_ context.Context, op, id string, fields map[string
 	defer b.mu.Unlock()
 	b.ops = append(b.ops, op)
 	b.fields[op] = fields
+	if op == "inspect" && b.anyEnrollment {
+		out := b.binding
+		out.ID = id
+		return &out, nil
+	}
 	if id != b.binding.ID || b.binding.State == "revoked" {
 		return nil, errors.New("mobile-broker-404")
 	}
@@ -77,11 +84,16 @@ type pairingFixture struct {
 	connects    chan map[string]any
 	requests    chan map[string]any
 	withhold    bool
+	unanswered  atomic.Bool
 	rotation    chan struct{}
 	browserLn   *ws.PipeListener
 }
 
 func newPairingFixture(t *testing.T) *pairingFixture {
+	return newPairingFixtureChecking(t, 20*time.Millisecond)
+}
+
+func newPairingFixtureChecking(t *testing.T, authInterval time.Duration) *pairingFixture {
 	f := &pairingFixture{
 		t:   t,
 		key: newPhoneKey(t),
@@ -106,7 +118,7 @@ func newPairingFixture(t *testing.T) *pairingFixture {
 		GatewayID: "walter", RevisionID: "walter", GatewayClass: "isolated",
 		AppOrigin: "https://app.example.test", APIOrigin: "https://api.example.test",
 		UpstreamBase: &url.URL{Scheme: "http", Host: "127.0.0.1:18789"},
-		DialContext:  native.DialContext, AuthInterval: 20 * time.Millisecond,
+		DialContext:  native.DialContext, AuthInterval: authInterval,
 		Getenv: func(k string) string { return env[k] },
 	})
 	if err != nil {
@@ -140,6 +152,20 @@ func (f *pairingFixture) serveNative(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer c.Close()
+	if r.URL.Path == "/desktop/observe" {
+		if r.URL.RawQuery != "token=native" {
+			return
+		}
+		for {
+			op, data, err := c.ReadMessage()
+			if err != nil {
+				return
+			}
+			if op == ws.OpcodeBinary {
+				_ = c.WriteBinary(data)
+			}
+		}
+	}
 	_ = c.WriteText(`{"type":"event","event":"connect.challenge","payload":{"nonce":"` + nativeNonce + `"}}`)
 	_ = c.WriteText(`{"type":"event","event":"private-before-auth","payload":{"secret":"must-not-leak"}}`)
 	for {
@@ -150,6 +176,9 @@ func (f *pairingFixture) serveNative(w http.ResponseWriter, r *http.Request) {
 		var frame map[string]any
 		_ = json.Unmarshal(data, &frame)
 		if frame["method"] != "connect" {
+			if f.unanswered.Load() {
+				continue
+			}
 			f.answer(c, frame)
 			continue
 		}
@@ -357,7 +386,7 @@ func TestMobileSocketRefusesUpgradesOutsideAnEnrollment(t *testing.T) {
 			}
 		})
 	}
-	c, _, err := f.open("/api/g/walter/openclaw/mobile/"+enrollmentID+"/desktop/observe?token=x", nil)
+	c, _, err := f.open("/api/g/walter/openclaw/mobile/"+enrollmentID+"/status", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -371,6 +400,8 @@ func (f *pairingFixture) answer(c *ws.Conn, frame map[string]any) {
 	p, _ := frame["params"].(map[string]any)
 	payload := map[string]any{"ok": true}
 	switch frame["method"] {
+	case "desktop.observe":
+		payload = map[string]any{"transport": "rfb", "wsPath": "/desktop/observe?token=native", "expiresAtMs": 4102444800000}
 	case "chat.history":
 		payload = map[string]any{"sessionKey": p["sessionKey"], "sessions": []any{map[string]any{"key": p["sessionKey"]}}}
 	case "device.token.rotate":

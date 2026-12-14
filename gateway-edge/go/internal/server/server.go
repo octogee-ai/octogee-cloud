@@ -698,7 +698,12 @@ func New(cfg Config) (*Server, error) {
 		Log:       func(message string, fields map[string]any) { logger.Warn(message, fields) },
 	}))
 	mobileEnrollments := mobilegateway.NewEnrollments()
+	var mobileLimiter *openclawcontrol.ResourceLimiter
+	if controlSurface != nil {
+		mobileLimiter = controlSurface.MobileLimiter()
+	}
 	mobileResourceH := mobilegateway.NewResourceHandler(mobilegateway.ResourceOptions{
+		Limiter:     mobileLimiter,
 		Enrollments: mobileEnrollments,
 		GatewayID:   gatewayID,
 		Getenv:      getenv,
