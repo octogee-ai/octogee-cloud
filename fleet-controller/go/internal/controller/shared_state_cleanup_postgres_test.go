@@ -52,9 +52,9 @@ func TestPostgresSharedStateCleanup(t *testing.T) {
 		check(err)
 		check(json.Unmarshal(raw, &ddl))
 	}
-	gatewayA, gatewayB, isolated := "shared-a"+suffix, "shared-b"+suffix, "isolated-"+suffix
+	gatewayA, gatewayB, gatewayC, isolated := "shared-a"+suffix, "shared-b"+suffix, "shared-c"+suffix, "isolated-"+suffix
 	artifact := map[string]any{"imageRepository": "reg/octogee-gateway", "imageTag": "build"}
-	for _, id := range []string{gatewayA, gatewayB} {
+	for _, id := range []string{gatewayA, gatewayB, gatewayC} {
 		check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": id, "createdAt": 100, "createdBy": "fixture", "updatedAt": 100, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
 		check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: id, Release: 1, CreatedAt: 100, CreatedBy: "fixture", Payload: artifact, PayloadHash: helm.CanonicalFingerprint(artifact)}))
 		root, err := db.Gateways.GetRoot(ctx, id)
@@ -65,6 +65,7 @@ func TestPostgresSharedStateCleanup(t *testing.T) {
 	stores := map[string]gatewayStore{
 		gatewayA: {id: gatewayA, owner: "shared", scope: scope},
 		gatewayB: {id: gatewayB, owner: "shared", scope: scope},
+		gatewayC: {id: gatewayC, owner: "shared", scope: scope},
 		isolated: {id: isolated, uid: "fixture-" + suffix, owner: "builder:fixture-" + suffix, scope: scope},
 	}
 	owners := map[string]string{}
@@ -107,6 +108,9 @@ func TestPostgresSharedStateCleanup(t *testing.T) {
 				"CREATE TABLE delivery_queue_entries (queue_name text NOT NULL, id text NOT NULL, status text NOT NULL, entry_json text NOT NULL, enqueued_at bigint NOT NULL, updated_at bigint NOT NULL, PRIMARY KEY (queue_name, id))",
 				"CREATE TABLE session_inbox (target_agent_id text NOT NULL, target_session_key text NOT NULL, kind text NOT NULL, idempotency_key text NOT NULL UNIQUE, payload_json text NOT NULL, state text NOT NULL, created_at bigint NOT NULL, updated_at bigint NOT NULL)",
 			}
+			if kind == "unreadable" {
+				statements[1] = "CREATE TABLE openclaw_schema_meta (store text PRIMARY KEY, version bigint NOT NULL)"
+			}
 			if ddl.State != "" && kind == "state" {
 				statements = []string{strings.ReplaceAll(ddl.Metadata, "__SCHEMA__", schema), strings.ReplaceAll(ddl.State, "__SCHEMA__", schema)}
 			}
@@ -116,6 +120,10 @@ func TestPostgresSharedStateCleanup(t *testing.T) {
 				}
 			}
 			if _, err := tx.Exec(ctx, "INSERT INTO schema_meta(meta_key,role,schema_version,agent_id,created_at,updated_at) VALUES ('primary',$1,$2,$3,$4,$4)", role, 42, agent, createdAt); err != nil {
+				return err
+			}
+			if kind == "unreadable" {
+				_, err := tx.Exec(ctx, "INSERT INTO openclaw_schema_meta(store,version) VALUES ($1,$2)", store, 42)
 				return err
 			}
 			if _, err := tx.Exec(ctx, "INSERT INTO openclaw_schema_meta(store,version,store_id) VALUES ($1,$2,$3)", store, 42, storeID); err != nil {
@@ -142,19 +150,40 @@ func TestPostgresSharedStateCleanup(t *testing.T) {
 	anchoredA, anchoredStoreA := makeStore(gatewayA, "anchored", "state", old-3, false)
 	otherB, _ := makeStore(gatewayB, "other", "state", old-4, false)
 	isolatedState, _ := makeStore(isolated, "isolated", "state", old-5, false)
+	unreadableA, _ := makeStore(gatewayA, "unreadable", "unreadable", old-6, false)
+	secondsA, _ := makeStore(gatewayA, "seconds", "state", old/1000-7, false)
+	liveC, liveStoreC := makeStore(gatewayC, "livec", "state", old, false)
 	elsewhere := "shared-elsewhere"
 	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: "anchor-" + suffix, CreatedAt: 1}))
 	check(db.AgentStores.Put(ctx, "anchor-"+suffix, platformstate.AgentStoreRecord{Kind: "gateway-state", GatewayID: &elsewhere, StoreID: anchoredStoreA, Schema: anchoredA, RecordedAt: 100}))
 
 	pod := surge.SurgePod{UID: "pod-a", Name: gatewayA + "-0", PodIP: "10.0.0.1", Ready: true, GatewayContainerRunning: true}
-	pods := map[string][]surge.SurgePod{gatewayA: {pod}}
+	podC := surge.SurgePod{UID: "pod-c", Name: gatewayC + "-0", PodIP: "10.0.0.3", Ready: true, GatewayContainerRunning: true}
+	pods := map[string][]surge.SurgePod{gatewayA: {pod}, gatewayC: {podC}}
+	reported := map[string]surge.PodStateStore{pod.UID: {StoreID: liveStoreA, Schema: liveA}, podC.UID: {StoreID: liveStoreC, Schema: liveC}}
 	var liveErr error
+	calls := map[string]int{}
+	flipAt := 0
+	tracer := &countingTracer{}
 	c := &sharedStateCleanup{
-		store: db, now: time.Now, connect: connectAgentStore,
-		env:  map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": dsn, "OPENCLAW_AGENT_STORE_CLIENT_DSN": dsn},
-		pods: func(_ context.Context, id string) ([]surge.SurgePod, error) { return pods[id], nil },
+		store: db, now: time.Now,
+		env: map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": dsn, "OPENCLAW_AGENT_STORE_CLIENT_DSN": dsn},
+		connect: func(ctx context.Context, raw string) (*pgx.Conn, error) {
+			calls["connect"]++
+			cfg, err := agentStoreConfig(raw)
+			if err != nil {
+				return nil, err
+			}
+			cfg.Tracer = tracer
+			return pgx.ConnectConfig(ctx, cfg)
+		},
+		pods: func(_ context.Context, id string) ([]surge.SurgePod, error) { calls["pods"]++; return pods[id], nil },
 		live: func(_ context.Context, p surge.SurgePod) (surge.PodStateStore, error) {
-			return surge.PodStateStore{StoreID: liveStoreA, Schema: liveA}, liveErr
+			calls["health"]++
+			if calls["health"] == flipAt {
+				return surge.PodStateStore{StoreID: "99999999-2222-3333-4444-555555555555", Schema: liveA}, nil
+			}
+			return reported[p.UID], liveErr
 		},
 	}
 	tick := func() error {
@@ -184,7 +213,7 @@ func TestPostgresSharedStateCleanup(t *testing.T) {
 	expect := func(step string, gone ...string) {
 		t.Helper()
 		have := present()
-		for _, s := range []string{liveA, orphanA, youngA, agentA, anchoredA, otherB, isolatedState} {
+		for _, s := range []string{liveA, orphanA, youngA, agentA, anchoredA, otherB, isolatedState, unreadableA, secondsA, liveC} {
 			want := true
 			for _, g := range gone {
 				want = want && g != s
@@ -213,6 +242,21 @@ func TestPostgresSharedStateCleanup(t *testing.T) {
 		expect("stale")
 		liveErr = nil
 	})
+	audits := func() int {
+		t.Helper()
+		var n int
+		check(pool.QueryRow(ctx, "SELECT count(*) FROM "+platformSchema+".operation_audits WHERE what = 'drop an orphaned shared gateway state store'").Scan(&n))
+		return n
+	}
+	t.Run("observation changes during the pass", func(t *testing.T) {
+		flipAt = calls["health"] + 2
+		check(tick())
+		expect("changed observation")
+		if n := audits(); n != 0 {
+			t.Fatalf("a changed observation wrote %d audits", n)
+		}
+		flipAt = 0
+	})
 	t.Run("only the orphan goes", func(t *testing.T) {
 		check(tick())
 		expect("cleanup", orphanA)
@@ -238,6 +282,25 @@ func TestPostgresSharedStateCleanup(t *testing.T) {
 			t.Fatalf("unexpected evidence %+v", audits[0].Mutation)
 		}
 	})
+	t.Run("standing cost", func(t *testing.T) {
+		root, err := db.Gateways.GetRoot(ctx, gatewayC)
+		check(err)
+		for pass, want := range []map[string]int{
+			{"pods": 1, "health": 1, "connect": 1, "queries": 2},
+			{"pods": 1, "health": 0, "connect": 0, "queries": 0},
+		} {
+			clear(calls)
+			tracer.n = 0
+			check(c.gateway(ctx, *root))
+			calls["queries"] = tracer.n
+			for k, v := range want {
+				if calls[k] != v {
+					t.Fatalf("pass %d on a gateway with only its live store: %v, want %v", pass+1, calls, want)
+				}
+			}
+		}
+		expect("standing cost", orphanA)
+	})
 	if ddl.State != "" {
 		t.Run("pinned state tables", func(t *testing.T) {
 			for _, w := range sharedStateLostWork {
@@ -247,3 +310,12 @@ func TestPostgresSharedStateCleanup(t *testing.T) {
 		})
 	}
 }
+
+type countingTracer struct{ n int }
+
+func (c *countingTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+	c.n++
+	return ctx
+}
+
+func (c *countingTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}

@@ -503,7 +503,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		runner := loops.NewBackgroundLoopRunner(logger)
 		if k8sClient != nil && informerCache != nil {
 			_ = runner.Register(loops.BackgroundLoopSpec{Name: "isolated-pod-blocker", Interval: time.Minute, Tick: deployments.observePodBlockers})
-			_ = runner.Register(loops.BackgroundLoopSpec{Name: "shared-state-store-cleanup", Interval: 10 * time.Minute, Tick: deployments.sharedStateCleanup().tick})
+			_ = runner.Register(loops.BackgroundLoopSpec{Name: "shared-state-store-cleanup", Interval: 10 * time.Minute, Tick: deployments.sharedStateCleanup(logFn).tick})
 			observer := newDisruptionObserver(deployments, metrics, clusterName, logFn)
 			_ = runner.Register(loops.BackgroundLoopSpec{Name: "disruption-observer", Interval: parsePositiveDurationMs(env, "DISRUPTION_OBSERVER_MS", 15*time.Second), Tick: observer.tick})
 		}

@@ -5,16 +5,21 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
-const sharedStateMinimumAge = time.Hour
+const (
+	sharedStateMinimumAge = time.Hour
+	sharedStateEarliestMs = int64(1577836800000)
+)
 
 var sharedStateLostWork = []struct{ name, table, pending string }{
 	{"pendingDeliveries", "delivery_queue_entries", "status = 'pending'"},
@@ -23,23 +28,35 @@ var sharedStateLostWork = []struct{ name, table, pending string }{
 	{"pendingApprovals", "operator_approvals", "status = 'pending'"},
 }
 
+var errStateIdentityUnreadable = errors.New("state store identity unreadable")
+
 type sharedStateSchema struct {
 	OID, Name, StoreID string
 	CreatedAt          int64
+}
+
+type stateQuerier interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+	QueryRow(context.Context, string, ...any) pgx.Row
 }
 
 type sharedStateCleanup struct {
 	store   *platformstate.Store
 	env     map[string]string
 	now     func() time.Time
+	log     func(string)
 	pods    func(context.Context, string) ([]surge.SurgePod, error)
 	live    func(context.Context, surge.SurgePod) (surge.PodStateStore, error)
 	connect func(context.Context, string) (*pgx.Conn, error)
+
+	mu     sync.Mutex
+	logged map[string]bool
+	clean  map[string]string
 }
 
-func (d *deploymentReconciler) sharedStateCleanup() *sharedStateCleanup {
+func (d *deploymentReconciler) sharedStateCleanup(log func(string)) *sharedStateCleanup {
 	return &sharedStateCleanup{
-		store: d.store, env: d.env, now: d.now, live: d.surge.ReadPodStateStore, connect: connectAgentStore,
+		store: d.store, env: d.env, now: d.now, log: log, live: d.surge.ReadPodStateStore, connect: connectAgentStore,
 		pods: func(ctx context.Context, id string) ([]surge.SurgePod, error) {
 			list, err := d.k8s.ListResources(ctx, "v1", "Pod", d.namespace, "app=octogee-gateway,gateway-id="+id)
 			if err != nil {
@@ -64,30 +81,94 @@ func (c *sharedStateCleanup) tick(ctx context.Context) error {
 	return errors.Join(failures...)
 }
 
+func (c *sharedStateCleanup) skip(gatewayID, reason string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.logged == nil {
+		c.logged = map[string]bool{}
+	}
+	if key := gatewayID + "\x00" + reason; !c.logged[key] {
+		c.logged[key] = true
+		if c.log != nil {
+			c.log("[shared-state-cleanup] " + gatewayID + ": skipped, " + reason)
+		}
+	}
+}
+
+func (c *sharedStateCleanup) cleanPod(gatewayID string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.clean[gatewayID]
+}
+
+func (c *sharedStateCleanup) setCleanPod(gatewayID, podUID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.clean == nil {
+		c.clean = map[string]string{}
+	}
+	if podUID == "" {
+		delete(c.clean, gatewayID)
+	} else {
+		c.clean[gatewayID] = podUID
+	}
+}
+
 func sharedStateSettled(root platformstate.GatewayRoot) bool {
 	return root.GatewayClass == "shared" && root.OwnerUID == nil && root.DesiredStatus == "running" && root.RetirementClaim == nil &&
 		root.RuntimeRestartFence == nil && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease
 }
 
-func (c *sharedStateCleanup) observe(ctx context.Context, root platformstate.GatewayRoot) (surge.SurgePod, surge.PodStateStore, error) {
-	pods, err := c.pods(ctx, root.GatewayID)
+func (c *sharedStateCleanup) singlePod(ctx context.Context, gatewayID string) (surge.SurgePod, string) {
+	pods, err := c.pods(ctx, gatewayID)
+	switch {
+	case err != nil:
+		return surge.SurgePod{}, "the pod set is not stable"
+	case len(pods) == 0:
+		return surge.SurgePod{}, "no pod is running"
+	case len(pods) > 1:
+		return surge.SurgePod{}, "more than one pod is running"
+	case !pods[0].Ready:
+		return surge.SurgePod{}, "the pod is not ready"
+	}
+	return pods[0], ""
+}
+
+func (c *sharedStateCleanup) observe(ctx context.Context, gatewayID string) (surge.SurgePod, surge.PodStateStore, string) {
+	pod, reason := c.singlePod(ctx, gatewayID)
+	if reason != "" {
+		return pod, surge.PodStateStore{}, reason
+	}
+	live, err := c.live(ctx, pod)
 	if err != nil {
-		return surge.SurgePod{}, surge.PodStateStore{}, err
+		return pod, live, "the pod does not report its state store"
 	}
-	if len(pods) != 1 || !pods[0].Ready {
-		return surge.SurgePod{}, surge.PodStateStore{}, errors.New("cleanup needs exactly one ready pod")
+	return pod, live, ""
+}
+
+func (c *sharedStateCleanup) confirm(ctx context.Context, gatewayID string, pod surge.SurgePod, live surge.PodStateStore) bool {
+	again, store, reason := c.observe(ctx, gatewayID)
+	if reason != "" || again.UID != pod.UID || store != live {
+		c.skip(gatewayID, "the pod or its state store changed during the pass")
+		return false
 	}
-	live, err := c.live(ctx, pods[0])
-	return pods[0], live, err
+	return true
 }
 
 func (c *sharedStateCleanup) gateway(ctx context.Context, root platformstate.GatewayRoot) error {
 	if !sharedStateSettled(root) {
 		return nil
 	}
-	pod, live, err := c.observe(ctx, root)
-	if err != nil {
-		return err
+	if uid := c.cleanPod(root.GatewayID); uid != "" {
+		if pod, reason := c.singlePod(ctx, root.GatewayID); reason == "" && pod.UID == uid {
+			return nil
+		}
+		c.setCleanPod(root.GatewayID, "")
+	}
+	pod, live, reason := c.observe(ctx, root.GatewayID)
+	if reason != "" {
+		c.skip(root.GatewayID, reason)
+		return nil
 	}
 	assignments, err := c.store.Gateways.ListAssignments(ctx, root.GatewayID, 0)
 	if err != nil {
@@ -110,13 +191,39 @@ func (c *sharedStateCleanup) gateway(ctx context.Context, root platformstate.Gat
 		return errors.New("store administration connection failed")
 	}
 	defer conn.Close(ctx)
-	schemas, err := readSharedStateSchemas(ctx, conn, owner)
+	owned, err := ownedStateNamespaces(ctx, conn, owner)
 	if err != nil {
 		return err
 	}
-	orphan, err := c.pickOrphan(ctx, schemas, live)
-	if err != nil || orphan == nil {
+	if len(owned) == 0 {
+		c.skip(root.GatewayID, "its own store role owns no schemas")
+		return nil
+	}
+	var schemas []sharedStateSchema
+	unreadable := 0
+	for _, ns := range owned {
+		s, err := readStateIdentity(ctx, conn, ns)
+		if errors.Is(err, errStateIdentityUnreadable) {
+			unreadable++
+			c.skip(root.GatewayID, "the identity of schema "+ns.Name+" cannot be read")
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if s != nil {
+			schemas = append(schemas, *s)
+		}
+	}
+	orphan, others, err := c.pickOrphan(ctx, root.GatewayID, schemas, live)
+	if err != nil {
 		return err
+	}
+	if others == 0 && unreadable == 0 {
+		c.setCleanPod(root.GatewayID, pod.UID)
+	}
+	if orphan == nil {
+		return nil
 	}
 	tx, err := conn.Begin(ctx)
 	if err != nil {
@@ -126,10 +233,7 @@ func (c *sharedStateCleanup) gateway(ctx context.Context, root platformstate.Gat
 	return c.drop(ctx, tx, root, owner, *orphan, pod, live)
 }
 
-func readSharedStateSchemas(ctx context.Context, q interface {
-	Query(context.Context, string, ...any) (pgx.Rows, error)
-	QueryRow(context.Context, string, ...any) pgx.Row
-}, owner string) ([]sharedStateSchema, error) {
+func ownedStateNamespaces(ctx context.Context, q stateQuerier, owner string) ([]sharedStateSchema, error) {
 	rows, err := q.Query(ctx, `SELECT n.oid::text, n.nspname::text FROM pg_catalog.pg_namespace n
 		JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner
 		WHERE r.rolname = $1 AND (SELECT count(*) FROM pg_catalog.pg_class c WHERE c.relnamespace = n.oid AND c.relkind = 'r'
@@ -138,58 +242,66 @@ func readSharedStateSchemas(ctx context.Context, q interface {
 	if err != nil {
 		return nil, err
 	}
-	found, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (sharedStateSchema, error) {
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (sharedStateSchema, error) {
 		var s sharedStateSchema
 		return s, row.Scan(&s.OID, &s.Name)
 	})
-	if err != nil {
-		return nil, err
-	}
-	var out []sharedStateSchema
-	for _, s := range found {
-		ns := pgx.Identifier{s.Name}.Sanitize()
-		var stores, primaries int
-		var store, role string
-		var agent *string
-		if err := q.QueryRow(ctx, `SELECT (SELECT count(*) FROM `+ns+`.openclaw_schema_meta), (SELECT count(*) FROM `+ns+`.schema_meta WHERE meta_key = 'primary'),
-			m.store::text, m.store_id::text, p.role::text, p.agent_id::text, p.created_at::bigint
-			FROM `+ns+`.openclaw_schema_meta m CROSS JOIN `+ns+`.schema_meta p WHERE p.meta_key = 'primary' LIMIT 1`).
-			Scan(&stores, &primaries, &store, &s.StoreID, &role, &agent, &s.CreatedAt); errors.Is(err, pgx.ErrNoRows) {
-			continue
-		} else if err != nil {
-			return nil, err
-		}
-		if stores == 1 && primaries == 1 && store == "state" && role == "global" && agent == nil {
-			out = append(out, s)
-		}
-	}
-	return out, nil
 }
 
-func (c *sharedStateCleanup) pickOrphan(ctx context.Context, schemas []sharedStateSchema, live surge.PodStateStore) (*sharedStateSchema, error) {
+func readStateIdentity(ctx context.Context, q stateQuerier, ns sharedStateSchema) (*sharedStateSchema, error) {
+	schema := pgx.Identifier{ns.Name}.Sanitize()
+	var stores, primaries int
+	var store, role string
+	var agent *string
+	err := q.QueryRow(ctx, `SELECT (SELECT count(*) FROM `+schema+`.openclaw_schema_meta), (SELECT count(*) FROM `+schema+`.schema_meta WHERE meta_key = 'primary'),
+		m.store::text, m.store_id::text, p.role::text, p.agent_id::text, p.created_at::bigint
+		FROM `+schema+`.openclaw_schema_meta m CROSS JOIN `+schema+`.schema_meta p WHERE p.meta_key = 'primary' LIMIT 1`).
+		Scan(&stores, &primaries, &store, &ns.StoreID, &role, &agent, &ns.CreatedAt)
+	var pgErr *pgconn.PgError
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return nil, nil
+	case errors.As(err, &pgErr) && (pgErr.Code == "42703" || pgErr.Code == "42P01"):
+		return nil, errStateIdentityUnreadable
+	case err != nil:
+		return nil, err
+	}
+	if stores != 1 || primaries != 1 || store != "state" || role != "global" || agent != nil {
+		return nil, nil
+	}
+	return &ns, nil
+}
+
+func (c *sharedStateCleanup) pickOrphan(ctx context.Context, gatewayID string, schemas []sharedStateSchema, live surge.PodStateStore) (*sharedStateSchema, int, error) {
 	now := c.now().UnixMilli()
 	var liveFound bool
 	var pick *sharedStateSchema
+	others := 0
 	for i, s := range schemas {
 		if s.Name == live.Schema || s.StoreID == live.StoreID {
 			liveFound = s.Name == live.Schema && s.StoreID == live.StoreID
 			continue
 		}
-		if s.CreatedAt <= 0 || now-s.CreatedAt < sharedStateMinimumAge.Milliseconds() || pick != nil && s.CreatedAt >= pick.CreatedAt {
+		others++
+		if s.CreatedAt < sharedStateEarliestMs || s.CreatedAt > now {
+			c.skip(gatewayID, "schema "+s.Name+" has a creation time that is not milliseconds since 2020")
+			continue
+		}
+		if now-s.CreatedAt < sharedStateMinimumAge.Milliseconds() || pick != nil && s.CreatedAt >= pick.CreatedAt {
 			continue
 		}
 		recorded, err := c.store.AgentStores.NamesStore(ctx, s.Name, s.StoreID)
 		if err != nil {
-			return nil, err
+			return nil, others, err
 		}
 		if !recorded {
 			pick = &schemas[i]
 		}
 	}
 	if !liveFound {
-		return nil, errors.New("the reported state store is not owned by this gateway")
+		return nil, others, errors.New("the reported state store is not among the schemas this gateway's store role owns")
 	}
-	return pick, nil
+	return pick, others, nil
 }
 
 func (c *sharedStateCleanup) drop(ctx context.Context, tx pgx.Tx, root platformstate.GatewayRoot, owner string, target sharedStateSchema, pod surge.SurgePod, live surge.PodStateStore) error {
@@ -199,15 +311,18 @@ func (c *sharedStateCleanup) drop(ctx context.Context, tx pgx.Tx, root platforms
 	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "octogee-agent-store-credentials:gateway:"+root.GatewayID); err != nil {
 		return err
 	}
-	current, err := readSharedStateSchemas(ctx, tx, owner)
+	var name, currentOwner string
+	if err := tx.QueryRow(ctx, "SELECT n.nspname::text, r.rolname::text FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner WHERE n.oid = $1::text::oid", target.OID).Scan(&name, &currentOwner); err != nil {
+		return err
+	}
+	if name != target.Name || currentOwner != owner {
+		return errors.New("state store identity changed before cleanup")
+	}
+	current, err := readStateIdentity(ctx, tx, sharedStateSchema{OID: target.OID, Name: target.Name})
 	if err != nil {
 		return err
 	}
-	var still bool
-	for _, s := range current {
-		still = still || s == target
-	}
-	if !still {
+	if current == nil || *current != target {
 		return errors.New("state store identity changed before cleanup")
 	}
 	if err := migration.AssertNoExternalStoreDependency(ctx, tx, target.OID, target.Name); err != nil {
@@ -228,8 +343,8 @@ func (c *sharedStateCleanup) drop(ctx context.Context, tx pgx.Tx, root platforms
 		}
 		lost[w.name] = n
 	}
-	if _, _, err := c.observe(ctx, root); err != nil {
-		return err
+	if !c.confirm(ctx, root.GatewayID, pod, live) {
+		return nil
 	}
 	now := c.now().UnixMilli()
 	key := fmt.Sprintf("shared-state-schema-drop:%s:%s:%s:%d", root.GatewayID, target.OID, target.StoreID, now)
