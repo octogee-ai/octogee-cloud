@@ -188,8 +188,9 @@ func (d *deploymentReconciler) userErasure(ctx context.Context, op platformstate
 			patch := map[string]any{"status": "running", "startedAt": now, "firstStartedAt": now, "lastProgressAt": now, "nextAttemptAt": platformstate.Clear}
 			if op.Kind == "suspend-user" {
 				if claim.returnDigest != "" && j.Status == "suspension_pending" {
-					out := map[string]any{"nativeSchedulerRetirementDigest": claim.returnDigest}
+					out := map[string]any{}
 					maps.Copy(out, op.Output)
+					out["nativeSchedulerRetirementDigest"] = claim.returnDigest
 					patch["output"] = out
 				}
 				if err := checkFirstBootCancellation(ctx, tx, j); err != nil {
