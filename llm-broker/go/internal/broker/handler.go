@@ -1541,9 +1541,9 @@ func (h *BrokerHandler) writeBufferedUpstreamResponse(ctx context.Context, w htt
 	_, _ = w.Write(bodyBytes)
 
 	if metering != nil && strings.Contains(strings.ToLower(upstream.Header.Get("content-type")), "application/json") {
-		var parsed any
+		var parsed usagePayload
 		if err := json.Unmarshal(bodyBytes, &parsed); err == nil {
-			extracted := UsageExtractorFor(metering.Record.Provider, metering.Pathname)(parsed)
+			extracted := UsageExtractorFor(metering.Record.Provider, metering.Pathname)(&parsed)
 			if len(extracted.InvalidUsageFields) > 0 {
 				metering.OnMeteringError(fmt.Errorf("%s usage contained invalid fields: %s",
 					providerLabels[metering.Record.Provider],
@@ -1584,7 +1584,7 @@ func (h *BrokerHandler) writeStreamingUpstreamResponse(ctx context.Context, w ht
 		}
 		n, readErr := upstream.Body.Read(buf)
 		if n > 0 {
-			chunk := copyBytes(buf[:n])
+			chunk := buf[:n]
 			if collector != nil {
 				if pushErr := collector.Push(chunk); pushErr != nil && metering != nil {
 					metering.OnMeteringError(pushErr)
