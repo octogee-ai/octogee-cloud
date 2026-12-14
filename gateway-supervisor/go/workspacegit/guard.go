@@ -68,7 +68,7 @@ type Checkout struct {
 	Branch       string
 }
 
-func (c Checkout) Verify(ctx context.Context, env []string) ([]string, error) {
+func (c Checkout) VerifyAndRepairIndex(ctx context.Context, env []string) ([]string, error) {
 	entry, err := unsafeMetadataEntry(c.MetadataRoot, c.GitDir)
 	if err != nil {
 		return nil, &UnsafeRepositoryError{Entry: UntrustedMetadata}
@@ -86,7 +86,7 @@ func (c Checkout) Verify(ctx context.Context, env []string) ([]string, error) {
 	return untrackNestedRepositories(ctx, c.GitDir, c.WorkTree, sha1Length, env)
 }
 
-func VerifyLocalConfig(ctx context.Context, workTree string, env []string) ([]string, error) {
+func VerifyLocalConfigAndRepairIndex(ctx context.Context, workTree string, env []string) ([]string, error) {
 	gitDir := filepath.Join(workTree, ".git")
 	entries, found, err := configEntries(ctx, filepath.Join(gitDir, "config"), env)
 	if err != nil || !found {

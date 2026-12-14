@@ -92,7 +92,7 @@ func (m *managedRepo) readReceipt() bool {
 func workspaceCommandEnv(ctx context.Context, dir, command string, env []string) ([]string, error) {
 	m, managed := customerCheckout(dir)
 	if !managed {
-		untracked, err := workspacegit.VerifyLocalConfig(ctx, dir, env)
+		untracked, err := workspacegit.VerifyLocalConfigAndRepairIndex(ctx, dir, env)
 		logUntrackedNestedRepositories(dir, untracked)
 		if err != nil {
 			return nil, err
@@ -110,7 +110,7 @@ func workspaceCommandEnv(ctx context.Context, dir, command string, env []string)
 	if branch == "" {
 		branch = "main"
 	}
-	untracked, err := (workspacegit.Checkout{MetadataRoot: m.metadataRoot, GitDir: m.metadata, WorkTree: dir, Remote: remote, Branch: branch}).Verify(ctx, env)
+	untracked, err := (workspacegit.Checkout{MetadataRoot: m.metadataRoot, GitDir: m.metadata, WorkTree: dir, Remote: remote, Branch: branch}).VerifyAndRepairIndex(ctx, env)
 	logUntrackedNestedRepositories(dir, untracked)
 	if err != nil {
 		return nil, err
