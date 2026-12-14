@@ -28,6 +28,7 @@ type fakeOpenClawSharing struct {
 	sessions map[string][]fakeSessionMember
 	dials    []string
 	syncs    []string
+	calls    map[string]int
 }
 
 func (f *fakeOpenClawSharing) dial(_ context.Context, user string) (openClawIdentityConn, error) {
@@ -37,13 +38,13 @@ func (f *fakeOpenClawSharing) dial(_ context.Context, user string) (openClawIden
 	return &fakeSharingConn{f: f, user: user}, nil
 }
 
-func (f *fakeOpenClawSharing) take() (dials, syncs []string) {
+func (f *fakeOpenClawSharing) take() (dials, syncs []string, calls map[string]int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	dials, syncs = f.dials, f.syncs
-	f.dials, f.syncs = nil, nil
+	dials, syncs, calls = f.dials, f.syncs, f.calls
+	f.dials, f.syncs, f.calls = nil, nil, nil
 	slices.Sort(syncs)
-	return dials, syncs
+	return dials, syncs, calls
 }
 
 type fakeSharingConn struct {
@@ -56,6 +57,10 @@ func profileOf(user string) string { return "profile-" + user }
 func (c *fakeSharingConn) Request(_ context.Context, method string, params any) (any, error) {
 	c.f.mu.Lock()
 	defer c.f.mu.Unlock()
+	if c.f.calls == nil {
+		c.f.calls = map[string]int{}
+	}
+	c.f.calls[method]++
 	p, _ := params.(map[string]any)
 	switch method {
 	case "users.self":
@@ -64,11 +69,20 @@ func (c *fakeSharingConn) Request(_ context.Context, method string, params any) 
 		if c.user != OpenClawProvisionerServiceIdentity {
 			return nil, fmt.Errorf("sessions.list as %s", c.user)
 		}
-		var rows []any
+		var keys []string
 		for key := range c.f.sessions {
+			if agent, ok := p["agentId"].(string); !ok || strings.HasPrefix(key, "agent:"+agent+":") {
+				keys = append(keys, key)
+			}
+		}
+		slices.Sort(keys)
+		offset, limit := p["offset"].(int), p["limit"].(int)
+		page := keys[min(offset, len(keys)):min(offset+limit, len(keys))]
+		var rows []any
+		for _, key := range page {
 			rows = append(rows, map[string]any{"key": key})
 		}
-		return map[string]any{"sessions": rows}, nil
+		return map[string]any{"sessions": rows, "hasMore": offset+limit < len(keys)}, nil
 	case "session.members.listEvidence":
 		var members []any
 		for _, m := range c.f.sessions[p["sessionKey"].(string)] {
@@ -76,22 +90,26 @@ func (c *fakeSharingConn) Request(_ context.Context, method string, params any) 
 		}
 		return map[string]any{"members": members}, nil
 	case "sessions.channel.sync":
-		if c.user != OpenClawProvisionerServiceIdentity {
-			return nil, fmt.Errorf("sessions.channel.sync as %s", c.user)
-		}
 		key := fmt.Sprintf("agent:%s:mattermost:%s:%s", p["agentId"], p["peerKind"], p["peerId"])
 		if root, ok := p["threadRootPostId"]; ok {
 			key += ":thread:" + root.(string)
 		}
-		profile := p["profileId"].(string)
-		members := slices.DeleteFunc(slices.Clone(c.f.sessions[key]), func(m fakeSessionMember) bool { return m.IdentityID == profile })
-		verb := "remove"
+		profile, caller := p["profileId"].(string), profileOf(c.user)
+		members := c.f.sessions[key]
+		i := slices.IndexFunc(members, func(m fakeSessionMember) bool { return m.IdentityID == profile })
 		if p["member"] == true {
-			verb = "add"
-			members = append(members, fakeSessionMember{IdentityID: profile, AddedBy: profileOf(OpenClawProvisionerServiceIdentity)})
+			if i >= 0 {
+				return map[string]any{"key": key, "changed": false}, nil
+			}
+			c.f.sessions[key] = append(members, fakeSessionMember{IdentityID: profile, AddedBy: caller})
+			c.f.syncs = append(c.f.syncs, "add "+profile+" "+key)
+			return map[string]any{"key": key, "changed": true}, nil
 		}
-		c.f.sessions[key] = members
-		c.f.syncs = append(c.f.syncs, verb+" "+profile+" "+key)
+		if i < 0 || members[i].AddedBy != caller {
+			return map[string]any{"key": key, "changed": false}, nil
+		}
+		c.f.sessions[key] = slices.Delete(slices.Clone(members), i, i+1)
+		c.f.syncs = append(c.f.syncs, "remove "+profile+" "+key+" by "+c.user)
 		return map[string]any{"key": key, "changed": true}, nil
 	}
 	return nil, fmt.Errorf("unexpected method %s", method)
@@ -103,18 +121,23 @@ func mmid(c byte) string { return strings.Repeat(string(c), 26) }
 
 func TestWorkspaceAccessReconcilerChangesOnlyPlatformGrants(t *testing.T) {
 	general := "agent:octogee-alice-coach:mattermost:group:" + mmid('g')
+	publicGeneral := "agent:octogee-alice-coach:mattermost:channel:" + mmid('g')
 	task := "agent:octogee-alice-coach:mattermost:group:" + mmid('k')
 	project := "agent:octogee-alice-proj-demo-coach:mattermost:group:" + mmid('p')
 	coach := "agent:octogee-alice-coach:mattermost:group:" + mmid('c')
 	thread := general + ":thread:" + mmid('r')
-	edge, prov, owner := profileOf(OpenClawEdgeServiceIdentity), profileOf(OpenClawProvisionerServiceIdentity), profileOf("u1")
+	edgeID, provID := OpenClawEdgeServiceIdentity, OpenClawProvisionerServiceIdentity
+	edge, prov, owner := profileOf(edgeID), profileOf(provID), profileOf("u1")
 	oc := &fakeOpenClawSharing{sessions: map[string][]fakeSessionMember{
-		general:                          {{profileOf("u1"), edge}, {profileOf("u2"), edge}, {profileOf("u3"), edge}},
-		task:                             {{profileOf("u3"), owner}},
-		coach:                            {{profileOf("u2"), prov}, {profileOf("u3"), profileOf("u2")}},
-		thread:                           {{profileOf("u3"), edge}},
-		"agent:octogee-alice-coach:main": {{profileOf("u3"), edge}},
+		general:       {{profileOf("u1"), edge}, {profileOf("u2"), edge}, {profileOf("u3"), edge}, {edge, prov}, {prov, prov}},
+		publicGeneral: {{profileOf("u2"), edge}},
+		task:          {{profileOf("u3"), owner}},
+		coach:         {{profileOf("u2"), prov}, {profileOf("u3"), profileOf("u2")}},
+		thread:        {{profileOf("u3"), edge}},
 	}}
+	for i := range 1100 {
+		oc.sessions[fmt.Sprintf("agent:octogee-alice-coach:cron:%04d", i)] = nil
+	}
 	snapshot := WorkspaceAccessSnapshot{WorkspaceSlug: "alice", OwnerUID: "u1", Revision: "r1", Members: []WorkspaceAccessMember{
 		{UID: "u2", Sessions: []string{general, task}},
 		{UID: "u4", Sessions: []string{general, task, project}},
@@ -125,48 +148,68 @@ func TestWorkspaceAccessReconcilerChangesOnlyPlatformGrants(t *testing.T) {
 		dial: oc.dial,
 		log:  func(string) {},
 	}
-	if err := r.reconcile(t.Context()); err != nil {
-		t.Fatal(err)
+	expect := func(step string, want []string) (dials []string, calls map[string]int) {
+		t.Helper()
+		if err := r.reconcile(t.Context()); err != nil {
+			t.Fatalf("%s: %v", step, err)
+		}
+		dials, syncs, calls := oc.take()
+		slices.Sort(want)
+		if !slices.Equal(syncs, want) {
+			t.Fatalf("%s syncs\n%s\nwant\n%s", step, strings.Join(syncs, "\n"), strings.Join(want, "\n"))
+		}
+		return dials, calls
 	}
-	_, syncs := oc.take()
-	want := []string{
+
+	_, calls := expect("first pass", []string{
 		"add profile-u2 " + task,
 		"add profile-u4 " + general,
 		"add profile-u4 " + project,
 		"add profile-u4 " + task,
-		"remove profile-u2 " + coach,
-		"remove profile-u3 " + general,
-		"remove profile-u3 " + thread,
+		"remove profile-u2 " + coach + " by " + provID,
+		"remove profile-u3 " + general + " by " + edgeID,
+		"remove profile-u3 " + thread + " by " + edgeID,
+	})
+	if calls["sessions.list"] != 3 {
+		t.Fatalf("first pass listed %d pages", calls["sessions.list"])
 	}
-	slices.Sort(want)
-	if !slices.Equal(syncs, want) {
-		t.Fatalf("syncs\n%s\nwant\n%s", strings.Join(syncs, "\n"), strings.Join(want, "\n"))
-	}
-
-	if err := r.reconcile(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if dials, syncs := oc.take(); reads != 2 || len(dials) != 0 || len(syncs) != 0 {
-		t.Fatalf("unchanged revision: reads=%d dials=%v syncs=%v", reads, dials, syncs)
+	if got := oc.sessions[publicGeneral]; len(got) != 1 {
+		t.Fatalf("a listed member's grant on the same channel under another peer kind was revoked: %v", got)
 	}
 
+	dials, calls := expect("unchanged revision", nil)
+	if reads != 2 || len(dials) != 0 || len(calls) != 0 {
+		t.Fatalf("unchanged revision: reads=%d dials=%v calls=%v", reads, dials, calls)
+	}
+
+	newTask := "agent:octogee-alice-coach:mattermost:group:" + mmid('n')
 	snapshot = WorkspaceAccessSnapshot{WorkspaceSlug: "alice", OwnerUID: "u1", Revision: "r2", Members: []WorkspaceAccessMember{
-		{UID: "u4", Sessions: []string{general, task}},
+		{UID: "u2", Sessions: []string{general, task, newTask}},
+		{UID: "u4", Sessions: []string{general, task, project, newTask}},
 	}}
-	if err := r.reconcile(t.Context()); err != nil {
-		t.Fatal(err)
+	dials, calls = expect("new task channel", []string{"add profile-u2 " + newTask, "add profile-u4 " + newTask})
+	if len(dials) != 1 || calls["sessions.channel.sync"] != 2 || len(calls) != 1 {
+		t.Fatalf("new task channel: dials=%v calls=%v", dials, calls)
 	}
-	dials, syncs := oc.take()
-	want = []string{"remove profile-u2 " + general, "remove profile-u2 " + task, "remove profile-u4 " + project}
-	slices.Sort(want)
-	if !slices.Equal(syncs, want) {
-		t.Fatalf("removal syncs %v, want %v", syncs, want)
-	}
-	if slices.Contains(dials, "u2") {
-		t.Fatal("signed in a removed member")
+
+	snapshot = WorkspaceAccessSnapshot{WorkspaceSlug: "alice", OwnerUID: "u1", Revision: "r3", Members: []WorkspaceAccessMember{
+		{UID: "u4", Sessions: []string{general, task, newTask}},
+	}}
+	dials, calls = expect("member and project removal", []string{
+		"remove profile-u2 " + general + " by " + edgeID,
+		"remove profile-u2 " + publicGeneral + " by " + edgeID,
+		"remove profile-u2 " + task + " by " + provID,
+		"remove profile-u2 " + newTask + " by " + provID,
+		"remove profile-u4 " + project + " by " + provID,
+	})
+	if slices.Contains(dials, "u2") || calls["session.members.listEvidence"] > 8 {
+		t.Fatalf("removal: dials=%v calls=%v", dials, calls)
 	}
 	if got := oc.sessions[task]; !slices.Contains(got, fakeSessionMember{profileOf("u3"), owner}) {
 		t.Fatalf("owner's own grant was removed: %v", got)
+	}
+	if got := oc.sessions[general]; !slices.Contains(got, fakeSessionMember{edge, prov}) || !slices.Contains(got, fakeSessionMember{prov, prov}) {
+		t.Fatalf("service identities were revoked: %v", got)
 	}
 }
 
@@ -274,7 +317,7 @@ func TestWorkspaceAccessLoopRunsOnlyOnPerUserGateways(t *testing.T) {
 			mu.Lock()
 			requested := watchBodies[0]["workspaceAccess"] == true
 			mu.Unlock()
-			dials, _ := oc.take()
+			dials, _, _ := oc.take()
 			if tc.identity != "per-user" || !tc.isolated {
 				if requested || count("/internal/fleet/workspace-access") != 0 || len(dials) != 0 {
 					t.Fatalf("workspace access ran: requested=%v reads=%d dials=%v", requested, count("/internal/fleet/workspace-access"), dials)
@@ -296,7 +339,7 @@ func TestWorkspaceAccessLoopRunsOnlyOnPerUserGateways(t *testing.T) {
 			frames <- "workspace"
 			waitFor("second workspace read", func() bool { return count("/internal/fleet/workspace-access") == 2 })
 			settle()
-			if dials, _ := oc.take(); len(dials) != 0 {
+			if dials, _, _ := oc.take(); len(dials) != 0 {
 				t.Fatalf("unchanged revision dialed OpenClaw: %v", dials)
 			}
 		})
