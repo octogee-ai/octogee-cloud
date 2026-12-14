@@ -173,7 +173,7 @@ func (d PlatformStateAPIDeps) revokeProjectGrant(ctx context.Context, p *platfor
 		if d.ChatHost == nil {
 			return errors.New("chat unavailable")
 		}
-		return d.ChatHost.RevokeProjectMember(bounded, g.ChannelID, g.TeamID, p.WorkspaceSlug+"-proj-"+p.ProjectSlug+"-general", g.ChatUserID, g.ManageChat, g.RemoveTeam)
+		return d.ChatHost.RevokeProjectMember(bounded, g.ChannelID, g.TeamID, p.WorkspaceSlug+"-proj-"+p.ProjectSlug+"-general", g.ChatUserID, g.ManageChat, g.RemoveTeam, true)
 	}
 	return nil
 }

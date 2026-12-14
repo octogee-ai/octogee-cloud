@@ -96,7 +96,7 @@ func DefaultVerifyCommitProof(client *http.Client, getenv func(string) string) f
 			return workspace.CheckoutRepository{}, false, errors.New("proof broker returned invalid JSON")
 		}
 		repo, ok := workspace.ParseCheckoutRepository(body.Repository)
-		if !ok {
+		if !ok || (repo.Kind == "workspace") != (target.Project == nil) {
 			return workspace.CheckoutRepository{}, false, errors.New("proof broker returned no checkout repository")
 		}
 		return repo, true, nil

@@ -42,6 +42,8 @@ COPY core/tsconfig.json ./core/
 COPY core/src/ ./core/src/
 RUN pnpm --filter @octogee/shared build \
     && pnpm --filter @octogee/core build
+COPY platform-api/project-seeds.mjs ./platform-api/project-seeds.mjs
+RUN --network=none node platform-api/project-seeds.mjs > /tmp/project-seeds.json
 
 FROM node:26.13.0-slim@sha256:5adad64f9a1fca2d51972caa65983634c8a774eb300d72b20f7f2a0f60368072 AS adapter-libs
 RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/pnpm /usr/local/bin/pnpm /usr/local/bin/pnpx
@@ -80,6 +82,8 @@ COPY --from=adapter-libs /workspace/ /workspace/
 COPY --from=go-builder /out/octogee-api /usr/local/bin/octogee-api
 WORKDIR /workspace/platform-api
 COPY platform-api/src/project-home/ ./project-home/
+COPY --from=builder /tmp/project-seeds.json ./project-seeds.json
+ENV OCTOGEE_PROJECT_SEED_CATALOG=/workspace/platform-api/project-seeds.json
 RUN --network=none node --input-type=module -e 'import {getConnector} from "@octogee/core/connectors"; if(!getConnector("github")) process.exit(1)' \
     && test -r node_modules/obsidian-headless/cli.js && test -r project-home/index.html
 

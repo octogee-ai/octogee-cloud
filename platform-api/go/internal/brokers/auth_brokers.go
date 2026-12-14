@@ -70,7 +70,7 @@ type AuthBrokersStore interface {
 
 type AuthBrokersDeps struct {
 	Store              AuthBrokersStore
-	ResolveFileTarget  func(ctx context.Context, slug, projectSlug, callerUID, callerWS, access string) (map[string]any, int, string, string)
+	ResolveFileTarget  workspaceFileResolver
 	VerifyChannelReady func(ctx context.Context, uid, channelID, gatewayID string) (map[string]any, error)
 	VerifyOwnerTurn    func(ctx context.Context, agentID, ownerUID string, owner *platformstate.PlatformUserRecord, reqCtx any) (string, string, bool)
 	AutomationLimiter  *middleware.RateLimiter
@@ -108,7 +108,7 @@ func NewWorkspaceCommitProofBrokerHandler(deps AuthBrokersDeps) http.Handler {
 		reqAgent := stringValue(targetMap["agentId"])
 		reqSlug := stringValue(targetMap["slug"])
 		reqProj, projIsStr := targetMap["project"].(string)
-		if reqAgent == "" || reqSlug == "" || (targetMap["project"] != nil && !projIsStr) {
+		if reqAgent == "" || reqSlug == "" || (targetMap["project"] != nil && (!projIsStr || !projectIDRe.MatchString(reqProj))) {
 			server.WriteError(w, http.StatusBadRequest, "invalid_proof")
 			return
 		}
@@ -120,8 +120,8 @@ func NewWorkspaceCommitProofBrokerHandler(deps AuthBrokersDeps) http.Handler {
 		}
 		sAgent := stringValue(signedBody["agentId"])
 		sSlug := stringValue(signedBody["slug"])
-		sProj, _ := signedBody["project"].(string)
-		if sAgent != reqAgent || sSlug != reqSlug || sProj != reqProj {
+		sProj, signedProject := signedBody["project"].(string)
+		if sAgent != reqAgent || sSlug != reqSlug || sProj != reqProj || signedProject != projIsStr {
 			server.WriteError(w, http.StatusBadRequest, "invalid_proof")
 			return
 		}
@@ -130,21 +130,29 @@ func NewWorkspaceCommitProofBrokerHandler(deps AuthBrokersDeps) http.Handler {
 			return
 		}
 		parsedSlug, parsedProj, validAgent := slugFromAgentID(sAgent)
-		if !validAgent || parsedSlug != sSlug || parsedProj != sProj {
+		if !validAgent || parsedSlug != sSlug || (parsedProj != "" && parsedProj != sProj) {
 			server.WriteError(w, http.StatusForbidden, "forbidden")
 			return
 		}
 		ws, err := deps.Store.GetWorkspace(r.Context(), sSlug)
-		if err != nil || ws == nil || ws.OwnerUID == "" {
+		if err != nil {
+			server.WriteError(w, 503, "proof_unavailable")
+			return
+		}
+		if ws == nil || ws.OwnerUID == "" {
 			server.WriteError(w, http.StatusForbidden, "forbidden")
 			return
 		}
 		secID := "coachMattermost"
-		if sProj != "" {
-			secID = "projectAgentMattermost-" + sProj
+		if parsedProj != "" {
+			secID = "projectAgentMattermost-" + parsedProj
 		}
 		sec, err := deps.Store.GetUserSecret(r.Context(), ws.OwnerUID, secID)
-		if err != nil || sec == nil || sec.PersonalToken == "" {
+		if err != nil {
+			server.WriteError(w, 503, "proof_unavailable")
+			return
+		}
+		if sec == nil || sec.Kind == "connector" || sec.PersonalToken == "" {
 			server.WriteError(w, http.StatusForbidden, "forbidden")
 			return
 		}
@@ -153,18 +161,26 @@ func NewWorkspaceCommitProofBrokerHandler(deps AuthBrokersDeps) http.Handler {
 			server.WriteError(w, http.StatusForbidden, "forbidden")
 			return
 		}
-		var repoOut any = map[string]any{"kind": "workspace"}
+		var project *platformstate.WorkspaceProject
 		if sProj != "" {
-			proj, err := deps.Store.GetWorkspaceProject(r.Context(), sSlug, sProj)
-			if err != nil || proj == nil {
-				server.WriteError(w, http.StatusNotFound, "not_found")
+			project, err = deps.Store.GetWorkspaceProject(r.Context(), sSlug, sProj)
+			if err != nil {
+				server.WriteError(w, 503, "proof_unavailable")
 				return
 			}
-			repoOut = map[string]any{
-				"kind": "project",
-				"org":  hosts.WorkspaceGiteaOrg(sSlug),
-				"repo": hosts.ProjectRepoName(sProj),
+			if parsedProj != "" && (project == nil || project.Agent == nil) {
+				server.WriteError(w, 403, "forbidden")
+				return
 			}
+			if project == nil {
+				server.WriteError(w, 404, "not_found")
+				return
+			}
+		}
+		repoOut := checkoutRepository(project)
+		if repoOut == nil {
+			server.WriteError(w, 503, "proof_unavailable")
+			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		server.WriteJSON(w, http.StatusOK, map[string]any{"repository": repoOut})
@@ -185,7 +201,7 @@ func NewWorkspaceGitAuthorizationBrokerHandler(deps AuthBrokersDeps) http.Handle
 		access := strings.TrimSpace(stringValue(body["access"]))
 		resolveGH, hasResolveGH := body["resolveGithubToken"].(bool)
 		projSlug, _ := body["projectSlug"].(string)
-		if !bareGatewayIDRe.MatchString(gwID) || !workspaceSlugRe.MatchString(slug) ||
+		if _, present := body["projectSlug"]; !present || !bareGatewayIDRe.MatchString(gwID) || !platformstate.ValidUsername(slug) ||
 			(body["projectSlug"] != nil && !projectIDRe.MatchString(projSlug)) ||
 			(access != "read" && access != "write") || !hasResolveGH {
 			server.WriteError(w, http.StatusBadRequest, "invalid workspace git authorization request")
@@ -197,7 +213,7 @@ func NewWorkspaceGitAuthorizationBrokerHandler(deps AuthBrokersDeps) http.Handle
 			return
 		}
 		user, hasUser := middleware.AuthUserFromContext(r.Context())
-		if !hasUser || user.UID == "" {
+		if !hasUser || user.UID == "" || len(user.UID) > 256 || strings.Contains(user.UID, "/") {
 			server.WriteError(w, http.StatusUnauthorized, "Unauthenticated")
 			return
 		}
@@ -217,18 +233,20 @@ func NewWorkspaceGitAuthorizationBrokerHandler(deps AuthBrokersDeps) http.Handle
 			server.WriteError(w, http.StatusNotFound, "not_found")
 			return
 		}
-		var repo map[string]any = map[string]any{"kind": "workspace"}
-		var provider string
-		if deps.ResolveFileTarget != nil {
-			rMap, status, errMsg, prov := deps.ResolveFileTarget(r.Context(), slug, projSlug, user.UID, user.WorkspaceSlug, access)
-			if status != http.StatusOK {
-				server.WriteError(w, status, errMsg)
-				return
-			}
-			repo = rMap
-			provider = prov
+		if deps.ResolveFileTarget == nil {
+			server.WriteError(w, 503, "store_unavailable")
+			return
 		}
-		if resolveGH && provider == "github" {
+		repo, status, message, reason := deps.ResolveFileTarget(r.Context(), slug, projSlug, user.UID, user.WorkspaceSlug, access)
+		if status != http.StatusOK {
+			result := map[string]any{"error": message}
+			if reason != "" {
+				result["reason"] = reason
+			}
+			server.WriteJSON(w, status, result)
+			return
+		}
+		if resolveGH && repo["kind"] == "github-checkout" {
 			server.WriteJSON(w, http.StatusConflict, map[string]any{
 				"error":  "GitHub project changes must be published through a pull request",
 				"reason": "github_pull_request_required",
@@ -458,12 +476,12 @@ func NewChannelReadinessAuthorizationBrokerHandler(deps AuthBrokersDeps) http.Ha
 			return
 		}
 		if deps.VerifyChannelReady == nil {
-			server.WriteError(w, http.StatusServiceUnavailable, "channel_readiness_unavailable")
+			server.WriteJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "channel_readiness_unavailable", "retryable": true})
 			return
 		}
 		meta, err := deps.VerifyChannelReady(r.Context(), authUser.UID, chID, gwID)
 		if err != nil {
-			server.WriteError(w, http.StatusServiceUnavailable, "channel_readiness_unavailable")
+			server.WriteJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "channel_readiness_unavailable", "retryable": true})
 			return
 		}
 		if meta == nil {
@@ -472,5 +490,5 @@ func NewChannelReadinessAuthorizationBrokerHandler(deps AuthBrokersDeps) http.Ha
 		}
 		server.WriteJSON(w, http.StatusOK, meta)
 	})
-	return mux
+	return middleware.NewRateLimiter(240, time.Minute, nil, nil).Middleware("user", mux)
 }

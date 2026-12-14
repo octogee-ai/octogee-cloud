@@ -67,6 +67,11 @@ type WorkspaceProject struct {
 	Revision                  string         `json:"revision"`
 }
 
+// Active reports whether the managed project can be used for writes.
+func (p *WorkspaceProject) Active() bool {
+	return p != nil && p.OwnerActive != nil && *p.OwnerActive && p.ProvisioningState != nil && *p.ProvisioningState == "active" && (p.Archived == nil || !*p.Archived) && (p.PendingDeletion == nil || !*p.PendingDeletion) && (p.CommercialLifecycleStatus == nil || *p.CommercialLifecycleStatus == "active")
+}
+
 type WorkspaceChannelScope struct {
 	WorkspaceSlug string  `json:"workspaceSlug"`
 	ProjectSlug   *string `json:"projectSlug"`
@@ -573,6 +578,35 @@ func (r *WorkspacesRepo) PutMember(ctx context.Context, member map[string]any) e
 
 func (r *WorkspacesRepo) ListMembers(ctx context.Context, workspaceSlug string) ([]WorkspaceMember, error) {
 	rows, err := SelectRecords(ctx, r.session, "workspaces.members.list", "SELECT * FROM $schema.workspace_members WHERE workspace_slug = $1::text ORDER BY workspace_slug, uid", workspaceSlug)
+	return decodeMembers(rows, err)
+}
+
+func (r *WorkspacesRepo) MembersForUID(ctx context.Context, uid string) ([]WorkspaceMember, error) {
+	return decodeMembers(SelectRecords(ctx, r.session, "workspaces.members.forUID", "SELECT * FROM $schema.workspace_members WHERE uid =$1::text ORDER BY workspace_slug", uid))
+}
+
+func (r *WorkspacesRepo) GetMember(ctx context.Context, slug, uid string) (*WorkspaceMember, error) {
+	rows, err := decodeMembers(SelectRecords(ctx, r.session, "workspaces.members.get", "SELECT * FROM $schema.workspace_members WHERE workspace_slug=$1::text AND uid=$2::text", slug, uid))
+	if err != nil || len(rows) == 0 {
+		return nil, err
+	}
+	return &rows[0], nil
+}
+
+func (r *WorkspacesRepo) ProjectMembershipWorkspaces(ctx context.Context, uid string) ([]string, error) {
+	rows, err := SelectRecords(ctx, r.session, "workspaces.projectMembers.workspaces", "SELECT DISTINCT workspace_slug FROM $schema.workspace_project_members WHERE uid=$1::text ORDER BY workspace_slug", uid)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(rows))
+	for _, row := range rows {
+		slug, _ := rowString(row, "workspace_slug")
+		out = append(out, slug)
+	}
+	return out, nil
+}
+
+func decodeMembers(rows []map[string]any, err error) ([]WorkspaceMember, error) {
 	if err != nil {
 		return nil, err
 	}
