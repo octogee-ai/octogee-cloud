@@ -85,6 +85,8 @@ var (
 
 type MattermostProxyStore interface {
 	GetUser(ctx context.Context, uid string) (*platformstate.PlatformUserRecord, error)
+	GetUserAccount(ctx context.Context, uid string) (*platformstate.UserAccountRecord, error)
+	GetAgentIdentity(ctx context.Context, uid string) (map[string]any, error)
 	GetUserSecret(ctx context.Context, uid, secretID string) (*platformstate.UserSecret, error)
 	GetWorkspace(ctx context.Context, slug string) (*platformstate.WorkspaceRecord, error)
 	GetWorkspaceChannel(ctx context.Context, scope platformstate.WorkspaceChannelScope, channelID string) (*platformstate.WorkspaceChannel, error)
@@ -239,7 +241,7 @@ func NewMattermostMintHandler(deps MattermostProxyDeps) http.Handler {
 			mmUserID = *rec.MattermostUserID
 		}
 		var mmToken string
-		if sec != nil {
+		if sec != nil && sec.Kind == "builder-mattermost" {
 			mmToken = sec.PersonalToken
 		}
 		if mmUserID == "" || mmToken == "" {
@@ -336,7 +338,10 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 		defer upResp.Body.Close()
 
 		for k, vals := range upResp.Header {
-			if hopByHopHeaders[strings.ToLower(k)] {
+			// The API owns CORS for proxied requests. Mattermost may also
+			// allow its direct clients, but browsers reject duplicate grants.
+			name := strings.ToLower(k)
+			if hopByHopHeaders[name] || strings.HasPrefix(name, "access-control-allow-") {
 				continue
 			}
 			for _, v := range vals {
@@ -374,6 +379,16 @@ func NewMattermostRestProxyHandler(deps MattermostProxyDeps) http.Handler {
 	})
 }
 
+// The browser interpolates this ID into the gateway WebSocket path.
+var mmGatewayID = regexp.MustCompile("^[a-z0-9][a-z0-9-]{0,62}$")
+
+func mmIdentityField(agent map[string]any, key string) any {
+	if value, ok := agent[key].(string); ok && value != "" {
+		return value
+	}
+	return nil
+}
+
 func NewMattermostTokenHandler(deps MattermostProxyDeps) http.Handler {
 	mux := http.NewServeMux()
 	apiPublic := strings.TrimSpace(deps.APIPublicURL)
@@ -386,24 +401,42 @@ func NewMattermostTokenHandler(deps MattermostProxyDeps) http.Handler {
 			server.WriteError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
-		rec, err := deps.Store.GetUser(r.Context(), user.UID)
+		ctx := r.Context()
+		rec, err := deps.Store.GetUser(ctx, user.UID)
 		if err != nil {
-			server.WriteError(w, http.StatusInternalServerError, "lookup_failed")
+			server.WriteError(w, http.StatusServiceUnavailable, "lookup_failed")
 			return
 		}
-		var mmUserID, slug string
-		if rec != nil {
-			if rec.MattermostUserID != nil {
-				mmUserID = *rec.MattermostUserID
+		if !UserAllowsInteractive(rec) {
+			server.WriteError(w, http.StatusForbidden, "Account inactive")
+			return
+		}
+		account, err := deps.Store.GetUserAccount(ctx, user.UID)
+		if err != nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "lookup_failed")
+			return
+		}
+		// Match getWorkspaceMmContext for accounts whose slug mirror is pending.
+		var slug string
+		if account != nil {
+			slug = sessionValue(rec.Slug)
+			if slug == "" {
+				slug = account.Name
 			}
-			if rec.Slug != nil {
-				slug = *rec.Slug
+			if slug == "" {
+				slug = sessionValue(rec.WorkspaceID)
 			}
 		}
+		mmUserID := sessionValue(rec.MattermostUserID)
 		var dmChannelID string
 		if slug != "" {
-			if ch, cerr := deps.Store.GetWorkspaceChannel(r.Context(), platformstate.WorkspaceChannelScope{WorkspaceSlug: slug}, "coach-dm"); cerr == nil && ch != nil && ch.MattermostChannelID != nil {
-				dmChannelID = *ch.MattermostChannelID
+			ch, err := deps.Store.GetWorkspaceChannel(ctx, platformstate.WorkspaceChannelScope{WorkspaceSlug: slug}, "coach-dm")
+			if err != nil {
+				server.WriteError(w, http.StatusServiceUnavailable, "lookup_failed")
+				return
+			}
+			if ch != nil {
+				dmChannelID = sessionValue(ch.MattermostChannelID)
 			}
 		}
 		if mmUserID == "" || dmChannelID == "" {
@@ -413,16 +446,25 @@ func NewMattermostTokenHandler(deps MattermostProxyDeps) http.Handler {
 			})
 			return
 		}
-		sec, err := deps.Store.GetUserSecret(r.Context(), user.UID, "mattermost")
-		if err != nil || sec == nil || sec.PersonalToken == "" {
+		sec, err := deps.Store.GetUserSecret(ctx, user.UID, platformstate.UserMattermostSecretID)
+		if err != nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "lookup_failed")
+			return
+		}
+		if sec == nil || sec.Kind != "builder-mattermost" || sec.PersonalToken == "" {
 			server.WriteJSON(w, http.StatusAccepted, map[string]any{
 				"status":  "provisioning",
 				"message": "Chat credentials are being set up.",
 			})
 			return
 		}
+		agent, err := deps.Store.GetAgentIdentity(ctx, user.UID)
+		if err != nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "lookup_failed")
+			return
+		}
 		var gwID string
-		if rec.Gateway != nil {
+		if rec.Gateway != nil && mmGatewayID.MatchString(rec.Gateway.GatewayID) {
 			gwID = rec.Gateway.GatewayID
 		}
 		server.WriteJSON(w, http.StatusOK, map[string]any{
@@ -430,8 +472,8 @@ func NewMattermostTokenHandler(deps MattermostProxyDeps) http.Handler {
 			"dmChannelId":   dmChannelID,
 			"proxyUrl":      apiPublic,
 			"gatewayId":     gwID,
-			"coachMmUserId": nil,
-			"coachName":     nil,
+			"coachMmUserId": mmIdentityField(agent, "mattermostUserId"),
+			"coachName":     mmIdentityField(agent, "name"),
 		})
 	})
 	mux.Handle("GET /token", middleware.RequireAuthenticatedUser(deps.VerifyToken, h))

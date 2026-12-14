@@ -857,6 +857,14 @@ func (a *mmProxyStoreAdapter) GetUser(ctx context.Context, uid string) (*platfor
 	return a.store.Users.Get(ctx, uid)
 }
 
+func (a *mmProxyStoreAdapter) GetUserAccount(ctx context.Context, uid string) (*platformstate.UserAccountRecord, error) {
+	return a.store.UserAccounts.Get(ctx, uid)
+}
+
+func (a *mmProxyStoreAdapter) GetAgentIdentity(ctx context.Context, uid string) (map[string]any, error) {
+	return a.store.Workspaces.GetAgentIdentity(ctx, uid)
+}
+
 func (a *mmProxyStoreAdapter) GetUserSecret(ctx context.Context, uid, secretID string) (*platformstate.UserSecret, error) {
 	return a.store.Secrets.Get(ctx, uid, secretID)
 }

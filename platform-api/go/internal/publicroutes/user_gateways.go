@@ -20,7 +20,7 @@ import (
 
 const (
 	OpenClawControlTicketTTL = 120 * time.Second
-	maxWorkspaceStatusSlugs  = 25
+	maxWorkspaceStatusSlugs  = 50
 )
 
 var (
@@ -575,38 +575,52 @@ func workspaceGatewayStatusesFor(ctx context.Context, store UserGatewaysStore, u
 	for _, s := range projSlugs {
 		memberOf[s] = struct{}{}
 	}
-	_ = now
-
 	out := make([]map[string]any, 0, len(slugs))
 	for _, slug := range slugs {
 		ws, err := store.GetWorkspace(ctx, slug)
-		if err != nil || ws == nil || ws.OwnerUID == "" {
+		if err != nil {
+			return nil, err
+		}
+		if ws == nil || ws.OwnerUID == "" {
 			continue
 		}
 		if _, isMem := memberOf[slug]; ws.OwnerUID != uid && !isMem {
 			continue
 		}
-		owner, _ := store.GetUser(ctx, ws.OwnerUID)
+		owner, err := store.GetUser(ctx, ws.OwnerUID)
+		if err != nil {
+			return nil, err
+		}
 		var gwID *string
 		var gwClass *string
 		runtimeStatus := "unknown"
 		if owner != nil && owner.Gateway != nil && owner.Gateway.GatewayID != "" && owner.Slug != nil && *owner.Slug == slug {
 			id := owner.Gateway.GatewayID
 			gwID = &id
-			if root, rerr := store.GetGatewayRoot(ctx, id); rerr == nil && root != nil {
+			root, err := store.GetGatewayRoot(ctx, id)
+			if err != nil {
+				return nil, err
+			}
+			if root != nil && root.GatewayID == id {
 				cls := ResolveGatewayClass(root)
 				gwClass = &cls
-				if reg, ferr := store.GetFleetRegistry(ctx, id); ferr == nil && reg != nil && reg.Heartbeat != nil {
-					if st, ok := reg.Heartbeat["status"].(string); ok && st != "" {
-						runtimeStatus = st
-					}
+				reg, err := store.GetFleetRegistry(ctx, id)
+				if err != nil {
+					return nil, err
 				}
+				runtimeStatus = workspaceRuntimeStatus(reg, id, now.UnixMilli())
 			}
 		}
 		var activation any
-		if owner != nil && owner.ActivationLease != nil {
-			activation = map[string]any{
-				"status": owner.ActivationLease["status"],
+		if owner != nil {
+			lease := owner.ActivationLease
+			switch status, _ := lease["status"].(string); status {
+			case "requested", "provisioning", "activating", "active", "returning":
+				var target any
+				if id, _ := lease["targetGatewayId"].(string); id != "" {
+					target = id
+				}
+				activation = map[string]any{"status": status, "targetGatewayId": target}
 			}
 		}
 		out = append(out, map[string]any{
@@ -618,4 +632,29 @@ func workspaceGatewayStatusesFor(ctx context.Context, store UserGatewaysStore, u
 		})
 	}
 	return out, nil
+}
+
+func workspaceRuntimeStatus(reg *platformstate.FleetRegistryRecord, id string, now int64) string {
+	if reg == nil || reg.GatewayID != id {
+		return "unknown"
+	}
+	switch reg.Lifecycle {
+	case "provisioning":
+		return "booting"
+	case "failed":
+		return "error"
+	}
+	status, _ := reg.Heartbeat["status"].(string)
+	switch status {
+	case "ready", "booting":
+		at := controlMillis(reg.Heartbeat["lastHeartbeatAt"])
+		if at <= 0 || at > now+5000 || now-at > 180000 {
+			return "unreachable"
+		}
+		return status
+	case "unreachable", "error":
+		return status
+	default:
+		return "unknown"
+	}
 }
