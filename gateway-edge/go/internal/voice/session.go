@@ -1230,7 +1230,6 @@ type NativeTalkSession struct {
 	archiveTruncated    bool
 	sock                *openclawrpc.NativeUserSocket
 	unsubEvents         func()
-	finalDone           chan struct{}
 	finalOnce           sync.Once
 }
 
@@ -1251,7 +1250,6 @@ func NewNativeTalkSession(opts NativeTalkOptions) *NativeTalkSession {
 		settings:            DefaultTalkSettings(),
 		marks:               make(map[string]bool),
 		archivedTranscripts: make(map[string]bool),
-		finalDone:           make(chan struct{}),
 	}
 }
 
@@ -1786,10 +1784,10 @@ func (n *NativeTalkSession) Finalize(ctx context.Context) error {
 		if nid != "" && sock != nil {
 			_, _ = sock.RPC.Call(ctx, "talk.session.end", map[string]any{"sessionId": nid}, 5*time.Second)
 		}
-		n.Close()
-		close(n.finalDone)
 	})
-	<-n.finalDone
+	// OnClose tears down the route and may call Finalize again. Let Once
+	// finish draining before invoking that callback through idempotent Close.
+	n.Close()
 	return nil
 }
 

@@ -326,3 +326,42 @@ func TestNativeVoiceDoesNotFallBackWithoutPlatformVoice(t *testing.T) {
 	run.waitFor(t, isFatalError)
 	run.none(t, func(ev map[string]any) bool { return ev["type"] == "session.ready" })
 }
+
+func TestNativeVoiceExplicitHangupClosesClientAndEndsGrant(t *testing.T) {
+	nativeEnded := make(chan struct{})
+	run := startFallbackRun(t, true, func(conn *ws.Conn, reqID, method string) {
+		switch method {
+		case "talk.session.create":
+			createdOK(conn, reqID)
+			talkEvent(conn, `"type":"ready"`)
+		case "talk.session.end":
+			_ = conn.WriteText(`{"type":"res","id":"` + reqID + `","ok":true,"payload":{}}`)
+			close(nativeEnded)
+		}
+	}, sessionStart(""))
+	run.waitFor(t, isReadyWithEngine("openai:gpt-live-1"))
+	closed := make(chan uint16, 1)
+	run.client.OnClose(func(code uint16, _ string) { closed <- code })
+	timeout := time.After(2 * time.Second)
+	if err := run.client.WriteText(`{"type":"session.end"}`); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-nativeEnded:
+	case <-timeout:
+		t.Fatal("native hangup was not acknowledged")
+	}
+	select {
+	case code := <-closed:
+		if code != ws.CloseNormalClosure {
+			t.Fatalf("unexpected client close code %d", code)
+		}
+	case <-timeout:
+		t.Fatal("client remained open after native hangup")
+	}
+	select {
+	case <-run.broker.ended:
+	case <-timeout:
+		t.Fatal("voice grant was not revoked after native hangup")
+	}
+}
