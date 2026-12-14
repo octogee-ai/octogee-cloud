@@ -1610,6 +1610,7 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 		bufferedConnect map[string]any
 		connectSent     bool
 		installed       map[string]bool
+		nativeAdmin     bool
 		currentConfig   *ConfigSnapshot
 		pending         = make(map[string]*pendingControlRPC)
 		timedOut        = make(map[string]*MutationLease)
@@ -1788,6 +1789,12 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 				installed = methods
 				mu.Unlock()
 			}
+			if req != nil && req.method == "connect" {
+				admin := NativeAdminFromConnectResponse(frame)
+				mu.Lock()
+				nativeAdmin = admin
+				mu.Unlock()
+			}
 			if req != nil {
 				if snap := ConfigSnapshotFromGetResponse(frame, req.method); snap != nil {
 					mu.Lock()
@@ -1863,6 +1870,7 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 			_, isPending := pending[id]
 			n := nonce
 			inst := installed
+			admin := nativeAdmin
 			curCfg := currentConfig
 			cSent := connectSent
 			hasBuf := bufferedConnect != nil
@@ -1926,7 +1934,7 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 					InvariantContext: invCtx,
 					CurrentConfig:    curCfg,
 					ConfigFrozen:     frozen,
-				}, true)
+				}, !perUser || admin)
 			}
 			if !dec.Allowed {
 				_ = browser.WriteText(PolicyErrorJSON(id, dec.Reason))
