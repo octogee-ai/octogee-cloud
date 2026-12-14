@@ -101,3 +101,44 @@ func TestMigrationPermitAndCoach(t *testing.T) {
 		t.Fatal(out)
 	}
 }
+
+type restoreCoachStore struct{ *anchorFixture }
+
+func (*restoreCoachStore) ListWorkspaceProjects(context.Context, string) ([]platformstate.WorkspaceProject, error) {
+	panic("restore request reached membership reconciliation before cutover")
+}
+
+func TestFreshRebuildCoachMembership(t *testing.T) {
+	const path = "/reconcile-project-coach-membership"
+	const body = `{"gatewayId":"gw2","uid":"u1"}`
+	for _, kind := range []string{"shared", "isolated"} {
+		t.Run(kind, func(t *testing.T) {
+			f, b, d, _ := freshFixture(t, kind == "shared")
+			d.Store = &restoreCoachStore{f}
+			call := func(status int) { t.Helper(); postFleet(t, d, b, path, body, status) }
+			call(204)
+			postFleet(t, d, b, path, `{"uid":"wrong"}`, 403)
+			pod := b.PodUID
+			b.PodUID = ""
+			call(403)
+			b.PodUID = "wrong"
+			call(403)
+			b.PodUID = pod
+			f.assignments["gw2"][0].Epoch++
+			call(403)
+			f.assignments["gw2"][0].Epoch--
+			f.assignments["gw1"][0].State = "serving"
+			call(403)
+			f.assignments["gw1"][0].State = "quiescing"
+			f.operation.RestoreAttempt["attemptId"] = "wrong"
+			call(403)
+			f.operation.RestoreAttempt["attemptId"] = "a"
+			call(204)
+			f.users["u1"].Fences.RestoreFence = nil
+			call(403)
+			if f.patches != 0 {
+				t.Fatal("unexpected restore write")
+			}
+		})
+	}
+}
