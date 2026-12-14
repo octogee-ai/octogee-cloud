@@ -135,6 +135,14 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 		}
 	}
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmBootRecovery": sample}, nil))
+	sourceStatus := func(status string) {
+		check(db.Gateways.PatchRoot(ctx, source, map[string]any{"desiredStatus": status}, nil))
+	}
+	sourceStatus("draining")
+	if err := d.operationTick(ctx); err == nil || load().Status != "pending" || len(guest.events) > 0 {
+		t.Fatal("claimed a new guest on a draining source")
+	}
+	sourceStatus("running")
 	check(d.operationTick(ctx))
 	if load().Output["prewarmState"] != "booting" {
 		t.Fatal("not claimed")
@@ -150,6 +158,19 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	if strings.Join(guest.events, ",") != "resume" {
 		t.Fatal("published before new healthy evidence", guest.events)
 	}
+	// The Shared release can start draining after the original VM
+	// resumed. Only the claimed guest with the same serving epoch may finish.
+	sourceStatus("draining")
+	check(db.Gateways.PatchAssignment(ctx, source, uid, map[string]any{"epoch": 3}, nil))
+	if err := d.operationTick(ctx); err == nil || len(guest.events) != 1 {
+		t.Fatal("accepted changed assignment epoch")
+	}
+	check(db.Gateways.PatchAssignment(ctx, source, uid, map[string]any{"epoch": 2}, nil))
+	check(db.Gateways.PatchAssignment(ctx, source, uid, map[string]any{"state": "quiescing"}, nil))
+	if err := d.operationTick(ctx); err == nil || len(guest.events) != 1 {
+		t.Fatal("accepted quiescing source")
+	}
+	check(db.Gateways.PatchAssignment(ctx, source, uid, map[string]any{"state": "serving"}, nil))
 	now = 400
 	container := func(name, repo string) map[string]any {
 		return map[string]any{"name": name, "running": true, "imageReference": "registry/" + repo + "@" + digest, "digests": []any{"registry/" + repo + "@" + digest}}
@@ -162,6 +183,7 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	if op.Status != "succeeded" || op.Output["prewarmState"] != "parked" || op.Output["homeDiskId"] != "33" || op.Output["bootDiskId"] != "55" || op.Output["instanceId"] != "123" || number(op.Output["guestVerifiedAt"]) != now || number(op.Output["release"]) != 3 || strings.Join(guest.events, ",") != "resume,publish,suspend" {
 		t.Fatalf("incomplete proof %v %+v", guest.events, op)
 	}
+	sourceStatus("running")
 	if enqueue("", 200) != "" {
 		t.Fatal("already-current requeued")
 	}

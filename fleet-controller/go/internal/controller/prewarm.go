@@ -97,7 +97,14 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 	if err != nil {
 		return s, err
 	}
-	if source == nil || source.GatewayClass != "shared" || source.DesiredStatus != "running" || source.RetirementClaim != nil || source.RuntimeRestartFence != nil || source.LiveRelease == nil || source.DesiredRelease != *source.LiveRelease {
+	if source == nil || source.GatewayClass != "shared" || source.RetirementClaim != nil || source.RuntimeRestartFence != nil || source.LiveRelease == nil || source.DesiredRelease != *source.LiveRelease {
+		return s, invalid
+	}
+	// Draining removes the source from placement. Its serving owner cannot
+	// migrate until an existing background prewarm has parked the same VM.
+	// Keep the original source ID, epoch and no-conflicting-work checks below.
+	finishingRollout := source.DesiredStatus == "draining" && op.Status == "running" && op.Input["environmentRollout"] == true && op.Input["operatorMove"] == nil
+	if source.DesiredStatus != "running" && !finishingRollout {
 		return s, invalid
 	}
 	assignments, err := tx.Gateways.ListAssignmentsForUID(ctx, uid)
