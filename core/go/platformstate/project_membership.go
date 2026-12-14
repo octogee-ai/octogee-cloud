@@ -3,6 +3,8 @@ package platformstate
 import (
 	"context"
 	"errors"
+
+	"github.com/jackc/pgx/v5"
 )
 
 func decodeProjectGrant(row map[string]any) ProjectGrant {
@@ -58,7 +60,12 @@ func (r *WorkspacesRepo) CreateProjectGrant(ctx context.Context, p *WorkspacePro
 	key := RecordKey{Aggregate: "project-membership-grant", Key: g.ID}
 	_, err := r.session.Exec(ctx, "project.grant.create", key, `INSERT INTO $schema.project_membership_grants
  (workspace_slug,project_slug,uid,id,chat_user_id,team_id,channel_id,repo,repo_id,git_username,manage_chat,manage_git)
- VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`, p.WorkspaceSlug, p.ProjectSlug, g.UID, g.ID, g.ChatUserID, g.TeamID, g.ChannelID, g.Repo, g.RepoID, g.GitUsername, g.ManageChat, g.ManageGit)
+ VALUES (@workspace,@project,@uid,@id,@chatUser,@team,@channel,@repo,@repoID,@login,@manageChat,@manageGit)`, pgx.StrictNamedArgs{
+		"workspace": p.WorkspaceSlug, "project": p.ProjectSlug, "uid": g.UID, "id": g.ID,
+		"chatUser": g.ChatUserID, "team": g.TeamID, "channel": g.ChannelID,
+		"repo": g.Repo, "repoID": g.RepoID, "login": g.GitUsername,
+		"manageChat": g.ManageChat, "manageGit": g.ManageGit,
+	})
 	return err
 }
 
