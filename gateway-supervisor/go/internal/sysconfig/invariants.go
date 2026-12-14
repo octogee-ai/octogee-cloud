@@ -3,6 +3,7 @@ package sysconfig
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"reflect"
@@ -972,7 +973,41 @@ func ReconcileSharedGatewayMattermostAccount(account map[string]any) (map[string
 	if enabled, ok := account["enabled"].(bool); ok {
 		out["enabled"] = enabled
 	}
+	maps.Copy(out, mattermostChannelPolicy(account))
 	return out, true
+}
+
+var mattermostChatmodes = []string{"oncall", "onmessage", "onchar"}
+
+func mattermostChannelPolicy(account map[string]any) map[string]any {
+	policy := map[string]any{}
+	if mode, ok := account["chatmode"].(string); ok && slices.Contains(mattermostChatmodes, mode) {
+		policy["chatmode"] = mode
+	}
+	if mention, ok := account["requireMention"].(bool); ok {
+		policy["requireMention"] = mention
+	}
+	if val, ok := account["groups"]; ok && val == nil {
+		policy["groups"] = nil
+	}
+	if groups, ok := account["groups"].(map[string]any); ok {
+		out := map[string]any{}
+		for channelID, raw := range groups {
+			group, ok := raw.(map[string]any)
+			if !ok || (channelID != "*" && !mattermostIDRe.MatchString(channelID)) {
+				continue
+			}
+			entry := map[string]any{}
+			for _, key := range []string{"requireMention", "requireMentionInBotThreads"} {
+				if v, ok := group[key].(bool); ok {
+					entry[key] = v
+				}
+			}
+			out[channelID] = entry
+		}
+		policy["groups"] = out
+	}
+	return policy
 }
 
 func mattermostUserIDs(val any) []any {
@@ -1153,6 +1188,9 @@ func ReconcileSharedGatewayAgentEntry(id string, entry map[string]any) map[strin
 	agent["tools"] = tools
 	forceAgentWorkspaceOnly(agent)
 	forceAgentToolPolicy(agent, id)
+	if identity.ParseAgentID(id).Kind == identity.AgentKindProject {
+		agent["tools"].(map[string]any)["exec"] = map[string]any{"mode": "deny", "host": "node"}
+	}
 	return agent
 }
 

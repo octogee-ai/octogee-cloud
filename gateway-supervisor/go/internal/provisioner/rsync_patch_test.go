@@ -1,10 +1,12 @@
 package provisioner
 
 import (
+	"encoding/json"
 	"errors"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/prebootconfig"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -160,8 +162,13 @@ func TestSharedActivationKeepsOnlyManagedAgentFields(t *testing.T) {
 			"groupAllowFrom": []any{"not-a-user-id", owner},
 			"groupPolicy":    "allowlist",
 			"chatmode":       "onmessage",
-			"network":        map[string]any{"dangerouslyAllowPrivateNetwork": true},
-			"commands":       map[string]any{"native": true},
+			"groups": map[string]any{
+				"*":                          map[string]any{"allowBots": true},
+				"not-a-channel":              map[string]any{"requireMention": false},
+				"zyxwvutsrqponmlkjihgfedcba": map[string]any{"requireMention": false, "allowBots": true},
+			},
+			"network":  map[string]any{"dangerouslyAllowPrivateNetwork": true},
+			"commands": map[string]any{"native": true},
 		}},
 	}
 	for _, kind := range []string{"list", "entries"} {
@@ -212,6 +219,8 @@ func TestSharedActivationKeepsOnlyManagedAgentFields(t *testing.T) {
 				"groupPolicy":        "open",
 				"threadSessionScope": "channel",
 				"commands":           map[string]any{"native": false},
+				"chatmode":           "onmessage",
+				"groups":             map[string]any{"*": map[string]any{}, "zyxwvutsrqponmlkjihgfedcba": map[string]any{"requireMention": false}},
 			}
 			gotAccount := asMap(asMap(asMap(asMap(result.Patch["channels"])["mattermost"])["accounts"])[account])
 			if !sysconfig.JSONEqual(gotAccount, wantAccount) {
@@ -239,4 +248,75 @@ func TestSharedActivationKeepsOnlyManagedAgentFields(t *testing.T) {
 		}
 		source[key] = valid
 	}
+}
+
+func TestSharedActivationKeepsPlatformMountedEntriesAndAccounts(t *testing.T) {
+	const owner = "abcdefghijklmnopqrstuvwxyz"
+	const channel = "zyxwvutsrqponmlkjihgfedcba"
+	lookup := func(key string) string {
+		if key == "OPENAI_EMBEDDINGS_ENABLED" {
+			return "true"
+		}
+		return ""
+	}
+	token, mm := "orbit-pat", "orbitbotuser0000000000000"
+	projects := []BrokerProjectAgent{{ProjectID: "orbit", Enabled: true, MMUserID: &mm, Token: &token, Identity: &BrokerProjectAgentIdentity{Name: "Orbit", Emoji: "🛰️"}}}
+	coach := BuildUserAgentEntry("alice", "/root/customers/alice", "/root/agents/octogee-alice-coach/agent", "Ada", "🦉", "platform-openai/gpt-6.1-terra", false, false, prebootconfig.PlatformOpenAIEmbeddingMemorySearch("octogee-alice-coach", lookup))
+	coach["thinkingDefault"] = "high"
+	coach["bootstrapMaxChars"] = 4000
+	coach["persona"] = "calm"
+	asMap(coach["tools"])["deny"] = append(slices.Clone(asMap(coach["tools"])["deny"].([]string)), "web_fetch")
+	entries := append([]map[string]any{coach}, BuildProjectAgentEntries("alice", "/root/customers/alice", "/root/agents", projects, "platform-openai/gpt-6.1-terra", false, lookup)...)
+	if len(entries) != 2 {
+		t.Fatalf("expected coach and project agents, got %d", len(entries))
+	}
+	ownerID := owner
+	accounts, err := BuildMattermostAccountsMap("alice", &ownerID, "coach-pat", projects)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policies := []map[string]any{
+		{"groups": map[string]any{"*": map[string]any{}, channel: map[string]any{"requireMention": false}}},
+		{"chatmode": "onmessage", "requireMention": true, "groups": map[string]any{channel: map[string]any{"requireMention": true, "requireMentionInBotThreads": false}}},
+	}
+	for _, policy := range policies {
+		for _, entry := range entries {
+			agent := jsonRoundTrip(t, entry)
+			id := agent["id"].(string)
+			got := sysconfig.ReconcileSharedGatewayAgentEntry(id, agent)
+			want := sysconfig.CloneValue(agent).(map[string]any)
+			delete(want, "memory")
+			for _, m := range []map[string]any{asMap(want["tools"]), asMap(got["tools"])} {
+				for _, key := range []string{"profile", "alsoAllow", "allow", "deny", "toolsBySender"} {
+					delete(m, key)
+				}
+			}
+			if !sysconfig.JSONEqual(got, want) {
+				t.Fatalf("%s reconciled\n got: %v\nwant: %v", id, got, want)
+			}
+		}
+		for id, raw := range accounts {
+			account := jsonRoundTrip(t, raw)
+			if id == "alice-coach" {
+				maps.Copy(account, jsonRoundTrip(t, policy))
+			}
+			got, ok := sysconfig.ReconcileSharedGatewayMattermostAccount(account)
+			if !ok || !sysconfig.JSONEqual(got, account) {
+				t.Fatalf("%s reconciled\n got: %v\nwant: %v", id, got, account)
+			}
+		}
+	}
+}
+
+func jsonRoundTrip(t *testing.T, val any) map[string]any {
+	t.Helper()
+	raw, err := json.Marshal(val)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
 }

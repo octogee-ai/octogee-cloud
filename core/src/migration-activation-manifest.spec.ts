@@ -1152,6 +1152,13 @@ describe("migration activation manifest", () => {
         allowFrom: [OWNER_MM_USER_ID, "*", OWNER_MM_USER_ID],
         groupAllowFrom: ["not-a-user-id", OWNER_MM_USER_ID],
         groupPolicy: "allowlist",
+        chatmode: "onmessage",
+        requireMention: true,
+        groups: {
+          "*": { allowBots: true },
+          "not-a-channel": { requireMention: false },
+          zyxwvutsrqponmlkjihgfedcba: { requireMention: false, requireMentionInBotThreads: true, allowBots: true },
+        },
         network: { dangerouslyAllowPrivateNetwork: true },
       },
     }, { rpc: rpc as never, log: vi.fn() });
@@ -1168,7 +1175,13 @@ describe("migration activation manifest", () => {
       bootstrapMaxChars: 4000,
       tools: reconcileSharedGatewayAgentEntry("octogee-alice-coach", { tools: { deny: ["web_fetch"] } }).tools,
     });
-    expect(patch.channels.mattermost.accounts["alice-coach"]).toEqual({ ...sharedAccount(source.mattermostAccount.botToken), enabled: true });
+    expect(patch.channels.mattermost.accounts["alice-coach"]).toEqual({
+      ...sharedAccount(source.mattermostAccount.botToken),
+      enabled: true,
+      chatmode: "onmessage",
+      requireMention: true,
+      groups: { "*": {}, zyxwvutsrqponmlkjihgfedcba: { requireMention: false, requireMentionInBotThreads: true } },
+    });
   });
 
   it.each(["allowFrom", "groupAllowFrom"].flatMap(key =>

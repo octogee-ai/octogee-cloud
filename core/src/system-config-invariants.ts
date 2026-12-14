@@ -833,7 +833,7 @@ const SHARED_GATEWAY_AGENT_ENTRY_FIELDS: readonly (readonly string[])[] = [
   ["identity", "emoji"],
 ];
 
-const MATTERMOST_USER_ID = /^[a-z0-9]{26}$/u;
+const MATTERMOST_ID = /^[a-z0-9]{26}$/u;
 
 function copyField(source: JsonObject, target: JsonObject, field: readonly string[]): void {
   let value: unknown = source;
@@ -863,7 +863,28 @@ export function reconcileSharedGatewayAgentEntry(
     : {};
   forceAgentWorkspaceOnly(agent);
   forceAgentToolPolicy({}, agent, agentId);
+  if (parseAgentId(agentId).kind === "project") (agent.tools as JsonObject).exec = { mode: "deny", host: "node" };
   return agent;
+}
+
+const MATTERMOST_CHATMODES = new Set(["oncall", "onmessage", "onchar"]);
+const MATTERMOST_GROUP_MENTION_FIELDS = ["requireMention", "requireMentionInBotThreads"];
+
+function mattermostChannelPolicy(account: Record<string, unknown>): JsonObject {
+  const policy: JsonObject = {};
+  if (typeof account.chatmode === "string" && MATTERMOST_CHATMODES.has(account.chatmode)) policy.chatmode = account.chatmode;
+  if (typeof account.requireMention === "boolean") policy.requireMention = account.requireMention;
+  if (account.groups === null) policy.groups = null;
+  const groups = asObject(account.groups);
+  if (groups) {
+    policy.groups = Object.fromEntries(Object.entries(groups).flatMap(([channelId, group]) => {
+      const entry = asObject(group);
+      if (!entry || (channelId !== "*" && !MATTERMOST_ID.test(channelId))) return [];
+      return [[channelId, Object.fromEntries(MATTERMOST_GROUP_MENTION_FIELDS
+        .filter((key) => typeof entry[key] === "boolean").map((key) => [key, entry[key]]))]];
+    }));
+  }
+  return policy;
 }
 
 export function reconcileSharedGatewayMattermostAccount(
@@ -884,12 +905,12 @@ export function reconcileSharedGatewayMattermostAccount(
     if (Object.prototype.hasOwnProperty.call(account, key)) out[key] = structuredClone(account[key]);
   }
   if (typeof account.enabled === "boolean") out.enabled = account.enabled;
-  return out;
+  return { ...out, ...mattermostChannelPolicy(account) };
 }
 
 function mattermostUserIds(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
-  return [...new Set(value.filter((id): id is string => typeof id === "string" && MATTERMOST_USER_ID.test(id)))];
+  return [...new Set(value.filter((id): id is string => typeof id === "string" && MATTERMOST_ID.test(id)))];
 }
 
 export function reconcileIsolatedGatewayAgentEntry(
