@@ -43,6 +43,8 @@ const (
 	DefaultLongRunningTimeout = 60 * time.Second
 	DefaultAuthInterval       = 10 * time.Second
 	DefaultMaxSockets         = 2
+	MobileMaxSockets          = 6
+	MobileMaxInFlight         = 8
 	DefaultMaxDesktopStreams  = 8
 	DefaultMaxInFlight        = 64
 	DefaultMutationLimit      = 30
@@ -1045,9 +1047,10 @@ type SurfaceOptions struct {
 }
 
 type Surface struct {
-	opts       SurfaceOptions
-	metricID   map[string]string
-	navLimiter *auth.RateLimiter
+	opts          SurfaceOptions
+	mobileLimiter *ResourceLimiter
+	metricID      map[string]string
+	navLimiter    *auth.RateLimiter
 }
 
 func NewSurface(opts SurfaceOptions) (*Surface, error) {
@@ -1112,8 +1115,12 @@ func NewSurface(opts SurfaceOptions) (*Surface, error) {
 			})
 		}
 	}
+	mobileLimiter := NewResourceLimiter()
+	mobileLimiter.maxSockets = MobileMaxSockets
+	mobileLimiter.maxInFlight = MobileMaxInFlight
 	return &Surface{
-		opts: opts,
+		opts:          opts,
+		mobileLimiter: mobileLimiter,
 		metricID: map[string]string{
 			"gateway_id":    opts.GatewayID,
 			"revision_id":   opts.RevisionID,
@@ -1552,15 +1559,68 @@ type MobileTransport interface {
 	PrepareRequest(ctx context.Context, frame map[string]any) (map[string]any, error)
 	ObserveRequest(frame map[string]any) error
 	ProjectFrame(frame map[string]any) map[string]any
+	BasePath() string
 }
 
 func (s *Surface) BridgeMobileSocket(browser *ws.Conn, r *http.Request, sess Session, mobile MobileTransport) {
-	release, ok := s.opts.Limiter.AcquireSocket(ResourceIdentity{UID: sess.UID, GatewayID: sess.GatewayID, SessionID: sess.SessionID})
+	release, ok := s.mobileLimiter.AcquireSocket(ResourceIdentity{UID: sess.UID, GatewayID: sess.GatewayID, SessionID: sess.SessionID})
 	if !ok {
 		_ = browser.WriteClose(ws.ClosePolicyViolation, "mobile-limited")
 		return
 	}
 	s.bridgeControlSocket(browser, r, "/", sess, release, mobile)
+}
+
+func (s *Surface) projectDesktopObserver(id string, frame map[string]any, sess Session) map[string]any {
+	projected, err := s.opts.DesktopTickets.Project(frame, sess)
+	if err != nil {
+		return map[string]any{
+			"type": "res",
+			"id":   id,
+			"ok":   false,
+			"error": map[string]any{
+				"code":    "UNAVAILABLE",
+				"message": "Desktop observer could not be attached",
+			},
+		}
+	}
+	return projected
+}
+
+func mobileDesktopPath(frame map[string]any, dashboardBase, mobileBase string) map[string]any {
+	payload, _ := frame["payload"].(map[string]any)
+	path, _ := payload["wsPath"].(string)
+	if !strings.HasPrefix(path, dashboardBase+"/desktop/observe?") {
+		return frame
+	}
+	payload["wsPath"] = mobileBase + strings.TrimPrefix(path, dashboardBase)
+	return frame
+}
+
+func (s *Surface) BridgeMobileDesktop(browser *ws.Conn, sess Session, upstreamPath string, authorize func(context.Context) bool) {
+	release, ok := s.mobileLimiter.AcquireSocket(ResourceIdentity{UID: sess.UID, GatewayID: sess.GatewayID, SessionID: sess.SessionID})
+	if !ok {
+		_ = browser.WriteClose(ws.ClosePolicyViolation, "mobile-limited")
+		return
+	}
+	u, err := url.Parse(upstreamPath)
+	var path string
+	if err == nil && u.Path == "/desktop/observe" {
+		if q, qerr := url.ParseQuery(u.RawQuery); qerr == nil && len(q) == 1 && len(q["token"]) == 1 {
+			path, ok = s.opts.DesktopTickets.Redeem(q.Get("token"), sess)
+		} else {
+			ok = false
+		}
+	} else {
+		ok = false
+	}
+	if !ok {
+		release()
+		_ = browser.WriteClose(ws.ClosePolicyViolation, "invalid-mobile-auxiliary")
+		return
+	}
+	upURL := strings.Replace(s.opts.UpstreamBase.String(), "http", "ws", 1) + path
+	BridgeDesktopObserver(browser, upURL, s.opts.DialContext, authorize, nil, release, s.opts.AuthInterval)
 }
 
 type pendingControlRPC struct {
@@ -1587,6 +1647,10 @@ func rpcDeadlineFor(cat RpcCategory, method string, override time.Duration) time
 }
 
 func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, requestPath string, sess Session, socketRelease func(), mobile MobileTransport) {
+	limiter := s.opts.Limiter
+	if mobile != nil {
+		limiter = s.mobileLimiter
+	}
 	perUser := openclawrpc.IsPerUserControlIdentity(s.opts.Getenv)
 	var gwToken string
 	if !perUser {
@@ -1718,7 +1782,7 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 	}
 
 	forwardConnect := func(frame map[string]any, n string) {
-		leaseRel, ok := s.opts.Limiter.AcquireRequest(resID)
+		leaseRel, ok := limiter.AcquireRequest(resID)
 		if !ok {
 			id, _ := frame["id"].(string)
 			_ = browser.WriteText(PolicyErrorJSON(id, "inflight-limited"))
@@ -1876,7 +1940,7 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 					outFrame = accepted
 				}
 				if req != nil && req.method == "desktop.observe" {
-					outFrame = withoutDesktopPath(outFrame)
+					outFrame = mobileDesktopPath(s.projectDesktopObserver(id, outFrame, sess), "/g/"+sess.GatewayID+"/openclaw", mobile.BasePath())
 				}
 				raw, _ := json.Marshal(mobile.ProjectFrame(outFrame))
 				if err := browser.WriteText(string(raw)); err != nil {
@@ -1886,20 +1950,7 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 				continue
 			}
 			if req != nil && req.method == "desktop.observe" {
-				proj, err := s.opts.DesktopTickets.Project(frame, sess)
-				if err != nil {
-					outFrame = map[string]any{
-						"type": "res",
-						"id":   id,
-						"ok":   false,
-						"error": map[string]any{
-							"code":    "UNAVAILABLE",
-							"message": "Desktop observer could not be attached",
-						},
-					}
-				} else {
-					outFrame = proj
-				}
+				outFrame = s.projectDesktopObserver(id, frame, sess)
 			}
 			if err := browser.WriteText(SanitizeServerFrame(outFrame, []string{gwToken})); err != nil {
 				closeBoth("browser-closed")
@@ -2027,13 +2078,13 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 				}
 				dec.Outbound = prepared
 			}
-			if IsMutationCategory(dec.Category) && !s.opts.Limiter.ConsumeMutation(resID) {
+			if IsMutationCategory(dec.Category) && !limiter.ConsumeMutation(resID) {
 				_ = browser.WriteText(PolicyErrorJSON(id, "rate-limited"))
 				s.recordRPC(dec.Category, "rate_limited")
 				s.recordPolicy("rate-limited")
 				continue
 			}
-			leaseRel, ok := s.opts.Limiter.AcquireRequest(resID)
+			leaseRel, ok := limiter.AcquireRequest(resID)
 			if !ok {
 				_ = browser.WriteText(PolicyErrorJSON(id, "inflight-limited"))
 				s.recordRPC(dec.Category, "rate_limited")
@@ -2190,23 +2241,4 @@ func MobileConnectRejectedJSON(id string) string {
 		"details": map[string]any{"code": "AUTH_BOOTSTRAP_TOKEN_INVALID"},
 	}})
 	return string(raw)
-}
-
-func withoutDesktopPath(frame map[string]any) map[string]any {
-	payload, ok := frame["payload"].(map[string]any)
-	if !ok {
-		return frame
-	}
-	stripped := make(map[string]any, len(payload))
-	for k, v := range payload {
-		if k != "wsPath" {
-			stripped[k] = v
-		}
-	}
-	out := make(map[string]any, len(frame))
-	for k, v := range frame {
-		out[k] = v
-	}
-	out["payload"] = stripped
-	return out
 }

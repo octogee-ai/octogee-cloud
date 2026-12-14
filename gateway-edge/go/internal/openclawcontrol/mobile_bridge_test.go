@@ -73,6 +73,10 @@ func (f *fakeMobileTransport) ProjectFrame(frame map[string]any) map[string]any 
 	return frame
 }
 
+func (f *fakeMobileTransport) BasePath() string {
+	return "/g/gw-1/openclaw/mobile/enrollment"
+}
+
 func (f *fakeMobileTransport) Authorize(context.Context) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -229,7 +233,8 @@ func TestMobileBridgeForwardsThePhonesOwnConnectAndHello(t *testing.T) {
 
 	_ = f.browser.WriteText(`{"type":"req","id":"d1","method":"desktop.observe","params":{}}`)
 	desktop := f.read(t)
-	if payload := desktop["payload"].(map[string]any); payload["wsPath"] != nil || payload["transport"] != "rfb" {
+	path, _ := desktop["payload"].(map[string]any)["wsPath"].(string)
+	if !strings.HasPrefix(path, "/g/gw-1/openclaw/mobile/enrollment/desktop/observe?token=") || strings.Contains(path, "native") {
 		t.Fatalf("desktop observer result %v", desktop)
 	}
 
