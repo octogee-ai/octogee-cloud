@@ -110,7 +110,7 @@ type cachedReviewEntry struct {
 }
 
 func newTokenReviewClient(caPEM string) *http.Client {
-	tr := &http.Transport{}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
 	if caPEM != "" {
 		pool := x509.NewCertPool()
 		if pool.AppendCertsFromPEM([]byte(caPEM)) {
@@ -196,6 +196,7 @@ func NewInClusterServiceAccountReviewer(
 		}
 		req.Header.Set("Authorization", "Bearer "+reviewerToken)
 		req.Header.Set("Content-Type", "application/json")
+		req.Header["Idempotency-Key"] = nil
 		resp, err := cli.Do(req)
 		if err != nil {
 			return ServiceAccountReview{}, err

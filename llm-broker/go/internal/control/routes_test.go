@@ -356,6 +356,21 @@ func TestInClusterServiceAccountReviewerReusesConnectionsUntilTheCAChanges(t *te
 	if got := newConns.Load(); got != 2 {
 		t.Fatalf("expected a new connection after the CA changed, got %d", got)
 	}
+
+	srv.CloseClientConnections()
+	if res, err := reviewer(context.Background(), "m.n.o"); err != nil || !res.Authenticated {
+		t.Fatalf("review after the server closed the idle connection: %+v, err=%v", res, err)
+	}
+	if got := newConns.Load(); got != 3 {
+		t.Fatalf("expected a new connection after the server closed the idle one, got %d", got)
+	}
+}
+
+func TestTokenReviewClientExpiresIdleConnections(t *testing.T) {
+	tr, ok := newTokenReviewClient("").Transport.(*http.Transport)
+	if !ok || tr.IdleConnTimeout <= 0 || tr.IdleConnTimeout > 90*time.Second {
+		t.Fatalf("expected a bounded idle connection timeout, got %+v", tr)
+	}
 }
 
 func TestControlRoutesGrantsBudgetsBalanceAndUsage(t *testing.T) {
