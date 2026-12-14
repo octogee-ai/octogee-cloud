@@ -44,23 +44,7 @@ describe("boot-phases/early-handoff", () => {
     } satisfies Partial<BootExit>);
   });
 
-  it("execs hobby-checkpoint-gate.mjs when isolated x11 has OCTOGEE_CHECKPOINT_SLOT_ID", () => {
-    const { deps, execveMock } = createMockBootDeps({
-      env: {
-        GATEWAY_COMPUTER_DESKTOP: "x11",
-        OCTOGEE_CHECKPOINT_SLOT_ID: "slot-1",
-      },
-    });
-
-    expect(() => maybeHandoffX11Desktop(deps, "isolated")).toThrow("execve-called");
-    expect(execveMock).toHaveBeenCalledWith(
-      deps.paths.nodeBinary,
-      [deps.paths.nodeBinary, BOOT_ENTRYPOINTS.hobbyCheckpointGate],
-      deps.env,
-    );
-  });
-
-  it("execs octogee-hobby-desktop when isolated x11 has no checkpoint slot", () => {
+  it("execs octogee-hobby-desktop when isolated x11", () => {
     const { deps, execveMock } = createMockBootDeps({
       env: { GATEWAY_COMPUTER_DESKTOP: "x11" },
     });

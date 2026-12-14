@@ -45,7 +45,6 @@ const (
 
 var BootEntrypoints = struct {
 	SharedMaintenanceStartup         string
-	HobbyCheckpointGate              string
 	PrestopFlush                     string
 	UserIdentity                     string
 	CleanUserProjectPlaceholders     string
@@ -68,7 +67,6 @@ var BootEntrypoints = struct {
 	SystemConfigWatch                string
 }{
 	SharedMaintenanceStartup:         "/octogee/scripts/entrypoints/shared-maintenance-startup.ts",
-	HobbyCheckpointGate:              "/octogee/scripts/entrypoints/hobby-checkpoint-gate.mjs",
 	PrestopFlush:                     "/octogee/scripts/entrypoints/prestop-flush.ts",
 	UserIdentity:                     "/octogee/scripts/entrypoints/user-identity.ts",
 	CleanUserProjectPlaceholders:     "/octogee/scripts/entrypoints/clean-user-project-placeholders.ts",

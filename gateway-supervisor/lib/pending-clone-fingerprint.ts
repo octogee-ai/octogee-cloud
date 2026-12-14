@@ -31,6 +31,16 @@ export function pendingImportAppliedFingerprint(fingerprint: string): string | u
   return base + IMPORT_RECONCILE_PENDING_SUFFIX;
 }
 
+const ACCOUNT_VERIFY_PENDING_SUFFIX = "!accounts-verify-pending";
+
+export function accountVerifyAppliedFingerprint(fingerprint: string): string {
+  return fingerprint + ACCOUNT_VERIFY_PENDING_SUFFIX;
+}
+
+export function accountVerifyPendingFingerprint(applied: string | undefined): string | undefined {
+  return applied?.endsWith(ACCOUNT_VERIFY_PENDING_SUFFIX) ? applied.slice(0, -ACCOUNT_VERIFY_PENDING_SUFFIX.length) : undefined;
+}
+
 export function pendingImportOnlyStale(
   applied: string | undefined,
   desired: string | undefined,
