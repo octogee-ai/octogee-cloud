@@ -80,7 +80,12 @@ describe("disposable native Kind check", () => {
   it("is separate from release smokes and accepts only manual main runs with read permissions", () => {
     const workflow = (name: string) => readFileSync(join(REPO_ROOT, ".github/workflows", name + ".yml"), "utf8");
     const check = parse(workflow("kind-native"));
-    expect(check.on).toBe("workflow_dispatch");
+    expect(Object.keys(check.on)).toEqual(["workflow_dispatch"]);
+    expect(Object.keys(check.on.workflow_dispatch.inputs)).toEqual(["luna_diagnostic"]);
+    expect(check.on.workflow_dispatch.inputs.luna_diagnostic).toMatchObject({ type: "boolean", default: false });
+    expect(check.env.KIND_AGENT_MODEL).toBe("${{ inputs.luna_diagnostic && 'platform-openrouter/openai/gpt-6-luna' || 'platform-openrouter/meta/muse-ember' }}");
+    expect(check["run-name"]).toBe("Native provisioner Kind check at ${{ github.sha }}${{ inputs.luna_diagnostic && ' (Luna diagnostic)' || '' }}");
+    expect(workflow("kind-native").split('--model="$KIND_AGENT_MODEL"')).toHaveLength(4);
     expect(check.permissions).toEqual({ actions: "read", contents: "read" });
     expect(check.jobs.native.if).toContain("github.ref == 'refs/heads/main'");
     expect(check.jobs.native.strategy.matrix.mode).toEqual(["isolated", "upgrade"]);
