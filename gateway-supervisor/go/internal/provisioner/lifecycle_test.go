@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -49,20 +50,28 @@ func TestFirstReconcileVerifiesActivatedAccountsAgainstTheMount(t *testing.T) {
 		}
 		return accounts
 	}
+	const coachDM = "cccccccccccccccccccccccccc"
+	coachChannels := []any{map[string]any{"scope": "workspace", "kind": "coach-dm", "channelId": coachDM}}
+	mentionDefault := map[string]any{"*": map[string]any{}, coachDM: map[string]any{"requireMention": false}}
 	type change map[string]map[string]any
 	for _, tc := range []struct {
 		name     string
+		channels []any
 		changes  change
 		verified bool
 		applied  string
+		logged   string
 	}{
-		{"clean shared-to-shared move", change{}, true, desired},
-		{"clean return keeping the owner's channel policy", change{"alice-coach": {"chatmode": "onmessage", "groups": map[string]any{"*": map[string]any{}}}}, true, desired},
-		{"return with an extra id", change{"alice-coach": {"allowFrom": []any{owner, other}}}, false, NeedsFullAttachFingerprint},
-		{"return with the owner replaced by another single id", change{"alice-proj-orbit": {"allowFrom": []any{other}, "groupAllowFrom": []any{other}}}, false, NeedsFullAttachFingerprint},
-		{"return missing a project account", change{"alice-proj-orbit": nil}, false, NeedsFullAttachFingerprint},
-		{"return carrying a project account the snapshot does not list", change{"alice-proj-ghost": {"allowFrom": []any{other}, "groupAllowFrom": []any{other}}}, false, NeedsFullAttachFingerprint},
-		{"return with a non-default group policy on an expected account", change{"alice-coach": {"groupPolicy": "allowlist"}}, false, NeedsFullAttachFingerprint},
+		{"clean shared-to-shared move", nil, change{}, true, desired, ""},
+		{"clean return keeping the owner's channel policy", nil, change{"alice-coach": {"chatmode": "onmessage", "groups": map[string]any{"*": map[string]any{}}}}, true, desired, ""},
+		{"clean return keeping the coach mention default", coachChannels, change{"alice-coach": {"groups": mentionDefault}}, true, desired, ""},
+		{"return keeping its own groups beside a coach channel", coachChannels, change{"alice-coach": {"groups": map[string]any{other: map[string]any{"requireMention": true}}}}, true, desired, ""},
+		{"return without the coach mention default the mount adds", coachChannels, change{}, false, NeedsFullAttachFingerprint, "alice-coach.groups"},
+		{"return with an extra id", nil, change{"alice-coach": {"allowFrom": []any{owner, other}}}, false, NeedsFullAttachFingerprint, "alice-coach.allowFrom"},
+		{"return with the owner replaced by another single id", nil, change{"alice-proj-orbit": {"allowFrom": []any{other}, "groupAllowFrom": []any{other}}}, false, NeedsFullAttachFingerprint, "alice-proj-orbit.allowFrom, alice-proj-orbit.groupAllowFrom"},
+		{"return missing a project account", nil, change{"alice-proj-orbit": nil}, false, NeedsFullAttachFingerprint, "alice-proj-orbit"},
+		{"return carrying a project account the snapshot does not list", nil, change{"alice-proj-ghost": {"allowFrom": []any{other}, "groupAllowFrom": []any{other}}}, false, NeedsFullAttachFingerprint, "alice-proj-ghost"},
+		{"return with a non-default group policy on an expected account", nil, change{"alice-coach": {"groupPolicy": "allowlist"}}, false, NeedsFullAttachFingerprint, "alice-coach.groupPolicy"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -76,7 +85,7 @@ func TestFirstReconcileVerifiesActivatedAccountsAgainstTheMount(t *testing.T) {
 				}
 				_ = json.NewEncoder(w).Encode(map[string]any{"user": map[string]any{
 					"uid": "u1", "slug": "alice", "gatewayId": "gw", "status": "complete", "planInputs": map[string]any{}, "contextTemplateKey": "fixture", "persona": nil,
-					"customerMmUserId": owner, "coachToken": "coach-pat",
+					"customerMmUserId": owner, "coachToken": "coach-pat", "channels": tc.channels,
 					"projectAgents": []any{map[string]any{"projectId": "orbit", "enabled": true, "mmUserId": "orbit-bot", "token": "orbit-pat"}},
 				}})
 			}))
@@ -101,12 +110,22 @@ func TestFirstReconcileVerifiesActivatedAccountsAgainstTheMount(t *testing.T) {
 				accounts[id] = account
 			}
 			rpc := &accountVerifyRPC{cfg: map[string]any{"channels": map[string]any{"mattermost": map[string]any{"accounts": accounts}}}}
-			l := NewLifecycleService("gw", "shared", root, false, "", NewProvisionerBroker("gw", "rev", lookup, broker.Client()), rpc, NewRuntimeTracker(), lookup, nil)
+			var logs []string
+			l := NewLifecycleService("gw", "shared", root, false, "", NewProvisionerBroker("gw", "rev", lookup, broker.Client()), rpc, NewRuntimeTracker(), lookup, func(m string) { logs = append(logs, m) })
 
 			verified, err := l.settleImportedAccountVerification(t.Context(), "u1", "alice", desired)
 
 			if err != nil || verified != tc.verified || rpc.patches != 0 || l.appliedFP["alice"] != tc.applied {
 				t.Fatal(err, verified, rpc.patches, l.appliedFP["alice"])
+			}
+			joined := strings.Join(logs, "\n")
+			if tc.logged != "" && !strings.Contains(joined, "differ from the mount at "+tc.logged) {
+				t.Fatalf("logs %q lack the differing fields %q", joined, tc.logged)
+			}
+			for _, value := range []string{owner, other, "allowlist"} {
+				if strings.Contains(joined, value) {
+					t.Fatalf("logs %q carry the value %q", joined, value)
+				}
 			}
 			if persisted := LoadAppliedFingerprints(filepath.Join(root, "applied-fingerprints.json"))["alice"]; persisted != tc.applied {
 				t.Fatal("verification outcome not persisted", persisted)

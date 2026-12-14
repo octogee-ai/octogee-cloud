@@ -50,6 +50,9 @@ func (b *pairingBroker) Call(_ context.Context, op, id string, fields map[string
 			b.binding.NodeTokenIssuedAtMs = v
 		}
 	case "session":
+		if !strings.HasPrefix(fields["agentId"].(string), "octogee-"+b.binding.WorkspaceSlug+"-") {
+			return nil, errors.New("mobile-agent-forbidden")
+		}
 		out := b.binding
 		out.ResolvedSessionKey = "agent:" + fields["agentId"].(string) + ":mattermost:group:" + strings.Repeat("c", 26)
 		return &out, nil
