@@ -173,6 +173,9 @@ func (q allocationRequest) allocate(ctx context.Context, tx *platformstate.Store
 			return nil, err
 		}
 		if parked != nil {
+			if c := u.Home.Computer; c != nil && c["gatewayId"] != parked.GatewayID {
+				return conflict("retained computer has competing parked root")
+			}
 			id := parked.GatewayID
 			rearmed, e := q.rearmRestore(ctx, tx, u, id)
 			if e != nil {
@@ -212,6 +215,13 @@ func (q allocationRequest) allocate(ctx context.Context, tx *platformstate.Store
 	rearmed, err := q.rearmRestore(ctx, tx, u, id)
 	if err != nil {
 		return nil, err
+	}
+	if u.Home.Computer != nil {
+		if computer["runtime"] != "gce-vm" || DetachedComputer(ctx, tx, u) != nil {
+			return conflict("parked computer unavailable")
+		}
+		// Keep the old lease until the controller verifies the actual restored device.
+		rearmed = nil
 	}
 	plan, err := deps.planIsolated(ctx, tx, q.uid, key, q.artifact, false)
 	if err != nil {

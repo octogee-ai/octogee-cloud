@@ -58,6 +58,9 @@ func (d *deploymentReconciler) verifyHome(ctx context.Context, u platformstate.P
 	}
 	switch len(machines) {
 	case 0:
+		if u.Home.Computer != nil {
+			return unavailable
+		}
 		verifier, ok := d.vm.(retainedHomeVerifier)
 		if !ok {
 			return unavailable
@@ -77,16 +80,25 @@ func (d *deploymentReconciler) verifyHome(ctx context.Context, u platformstate.P
 		if err != nil {
 			return err
 		}
-		if r == nil || r.DesiredStatus != "paused" || r.RetirementClaim != nil || r.RuntimeRestartFence != nil || r.GatewayClass != "isolated" || checkVMStorage(*r, &u) != nil || rt == nil || value(rt.Runtime) != "gce-vm" || rt.VM["instanceId"] != vm.ID || rt.VM["status"] != vm.Status {
-			return unavailable
-		}
-		if vmhealth.BootRecoveryBlocked(rt) {
-			ok, err := adminapi.FrozenReturn(ctx, d.store, r, rt, &u, d.now().UnixMilli())
-			if err != nil {
+		if c := u.Home.Computer; c != nil && rt == nil {
+			if err := adminapi.DetachedComputer(ctx, d.store, &u); err != nil {
 				return err
 			}
-			if !ok {
+			if id != c["gatewayId"] || !recordedComputer(vm, &u, d.releaseEnvironment) {
 				return unavailable
+			}
+		} else {
+			if r == nil || r.DesiredStatus != "paused" || r.RetirementClaim != nil || r.RuntimeRestartFence != nil || r.GatewayClass != "isolated" || checkVMStorage(*r, &u) != nil || rt == nil || value(rt.Runtime) != "gce-vm" || rt.VM["instanceId"] != vm.ID || rt.VM["status"] != vm.Status {
+				return unavailable
+			}
+			if vmhealth.BootRecoveryBlocked(rt) {
+				ok, err := adminapi.FrozenReturn(ctx, d.store, r, rt, &u, d.now().UnixMilli())
+				if err != nil {
+					return err
+				}
+				if !ok {
+					return unavailable
+				}
 			}
 		}
 		verifier, ok := d.vm.(diskVerifier)

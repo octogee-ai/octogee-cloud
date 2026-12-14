@@ -111,7 +111,15 @@ func freshTarget(ctx context.Context, tx *platformstate.Store, root platformstat
 			return nil, refuse
 		}
 	}
-	if h.Computer != nil || (h.HomeArchive != nil || h.HomeCheckpoint != nil) && !storedRestoreTarget(root, rt, user) || len(h.HomeErasure) > 0 || !retained && h.ProjectStorageNativeBoot != nil && *h.ProjectStorageNativeBoot || f.ComputerRecovery != nil || f.RestoreFence != nil || f.SourceTransferFence != nil || f.Migration != nil || f.RuntimeReset != nil {
+	if h.Computer != nil {
+		if reusing || user.OpenClaw.ManagedBy == "operator" || strings.HasPrefix(a.LeaseID, "operator-") || !user.Admitted || !retained || a.Kind != "disposable-builder" || h.HomeArchive != nil && h.HomeArchive["phase"] != "restored" {
+			return nil, refuse
+		}
+		if err := detachedDemand(ctx, tx, root, user); err != nil {
+			return nil, err
+		}
+	}
+	if h.Computer == nil && (h.HomeArchive != nil || h.HomeCheckpoint != nil) && !storedRestoreTarget(root, rt, user) || len(h.HomeErasure) > 0 || !retained && h.ProjectStorageNativeBoot != nil && *h.ProjectStorageNativeBoot || f.ComputerRecovery != nil || f.RestoreFence != nil || f.SourceTransferFence != nil || f.Migration != nil || f.RuntimeReset != nil {
 		return nil, refuse
 	}
 	prior, revision, err := tx.Gateways.GetVMRuntime(ctx, id)
@@ -433,9 +441,12 @@ func (d *deploymentReconciler) firstBoot(ctx context.Context, root platformstate
 	if err != nil {
 		return err
 	}
-	image, err := d.bootForHome(ctx, root, rt, user, opts)
-	if err != nil {
-		return err
+	var image *compute.BootImageConfig
+	if user.Home.Computer == nil {
+		image, err = d.bootForHome(ctx, root, rt, user, opts)
+		if err != nil {
+			return err
+		}
 	}
 	bridge, err := d.bridgeIP(ctx)
 	if err != nil {
@@ -490,12 +501,24 @@ func (d *deploymentReconciler) firstBoot(ctx context.Context, root platformstate
 			}
 			state := map[string]any{"instanceName": vm.Name, "zone": vm.Zone, "instanceId": vm.ID, "internalIp": vm.InternalIP, "status": vm.Status, "startedAt": started.UnixMilli(), "provisioningModel": vm.ProvisioningModel, "updatedAt": d.now().UnixMilli(), "stopReason": nil}
 			anchored := map[string]any{}
-			if owner.Home.HomeArchive == nil {
+			if owner.Home.HomeArchive == nil || owner.Home.Computer != nil {
 				maps.Copy(anchored, owner.Home.HomeDisk)
 			}
 			maps.Copy(anchored, disks.Home)
 			home := map[string]any{"homeDisk": anchored}
-			if a := owner.Home.HomeArchive; a != nil {
+			if owner.Home.Computer != nil {
+				if !recordedComputer(*vm, owner, d.releaseEnvironment) || vm.Metadata["gateway-id"] != id || anchored["id"] != owner.Home.HomeDisk["id"] || anchored["source"] != owner.Home.HomeDisk["source"] {
+					return errComputerChanged
+				}
+				home["computer"] = platformstate.Clear
+				if owner.Home.HomeArchive != nil {
+					rearmed, e := adminapi.DetachedArchive(ctx, tx, owner)
+					if e != nil {
+						return e
+					}
+					home["homeArchive"] = rearmed
+				}
+			} else if a := owner.Home.HomeArchive; a != nil {
 				restored, e := restoredArchive(a, vm, anchored)
 				if e != nil {
 					return e
@@ -530,7 +553,17 @@ func (d *deploymentReconciler) firstBoot(ctx context.Context, root platformstate
 			return tx.FleetRegistry.Patch(ctx, id, patch, &platformstate.FleetRegistryFence{Revision: status.Revision, HasVMInstID: true})
 		})
 	}
-	vm, disks, err = d.createFirstVM(ctx, root, rt, opts, bridge, user, image, publish)
+	if user.Home.Computer != nil {
+		guard := func() error {
+			if err := d.beforeWrite(ctx, root); err != nil {
+				return err
+			}
+			return publish()
+		}
+		vm, disks, err = d.rebindComputer(ctx, root, rt, opts, bridge, user, guard)
+	} else {
+		vm, disks, err = d.createFirstVM(ctx, root, rt, opts, bridge, user, image, publish)
+	}
 	if err != nil {
 		return err
 	}
