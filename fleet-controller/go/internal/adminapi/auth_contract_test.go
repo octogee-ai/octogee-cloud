@@ -112,10 +112,10 @@ func TestBuilderOwnerProductReview(t *testing.T) {
 		audiences []any
 		want      bool
 	}{
-		{"product service account", "system:serviceaccount:octogee-test:octogee-product-api", []any{builderOwnerRebuildAudience}, true},
+		{"product service account", "system:serviceaccount:octogee:octogee-product-api", []any{builderOwnerRebuildAudience}, true},
 		{"other namespace", "system:serviceaccount:other:octogee-product-api", []any{builderOwnerRebuildAudience}, false},
-		{"other audience", "system:serviceaccount:octogee-test:octogee-product-api", []any{"octogee-api"}, false},
-		{"other service account", "system:serviceaccount:octogee-test:gateway", []any{builderOwnerRebuildAudience}, false},
+		{"other audience", "system:serviceaccount:octogee:octogee-product-api", []any{"octogee-api"}, false},
+		{"other service account", "system:serviceaccount:octogee:gateway", []any{builderOwnerRebuildAudience}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reviewer := k8sauth.NewKubernetesTokenReviewer(k8sauth.KubernetesTokenReviewerOptions{
@@ -127,13 +127,13 @@ func TestBuilderOwnerProductReview(t *testing.T) {
 					}}}, nil
 				},
 			})
-			got, err := NewBuilderOwnerProductReview("octogee-test", reviewer)(context.Background(), "projected")
+			got, err := NewBuilderOwnerProductReview("octogee", reviewer)(context.Background(), "projected")
 			if err != nil || got != tc.want {
 				t.Fatalf("review %t err %v, want %t", got, err, tc.want)
 			}
 		})
 	}
-	if _, err := NewBuilderOwnerProductReview("octogee-test", nil)(context.Background(), "projected"); err == nil {
+	if _, err := NewBuilderOwnerProductReview("octogee", nil)(context.Background(), "projected"); err == nil {
 		t.Fatal("missing reviewer must not trust the Product credential")
 	}
 }
