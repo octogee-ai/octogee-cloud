@@ -61,6 +61,7 @@ var AgentImportErrorStatus = map[string]int{
 	"invalid_git_head":                422,
 	"invalid_git_tree":                422,
 	"git_command_failed":              422,
+	"unsafe_workspace_repository":     422,
 	"git_source_invalid":              422,
 	"git_lfs_unsupported":             422,
 	"invalid_config_artifact":         422,
