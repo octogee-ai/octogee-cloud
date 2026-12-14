@@ -194,6 +194,10 @@ func (m *MigrationHTTPState) builderControl(w http.ResponseWriter, r *http.Reque
 		return true
 	}
 	defer m.transferMu.Unlock()
+	if prior := m.rsyncAttempts[p.transferScope]; prior.ID != "" && prior.ID != p.attemptID {
+		writeJSON(w, 404, map[string]string{"error": "superseded transfer attempt"})
+		return true
+	}
 	ack, err := m.replayBuilderHandoff(r.Context(), p)
 	if err == nil {
 		p.ack(w, ack)
@@ -207,16 +211,43 @@ func (m *MigrationHTTPState) builderControl(w http.ResponseWriter, r *http.Reque
 	return true
 }
 
+var errBuilderPending = errors.New("builder handoff pending")
+
+// A failed confirmation after the runtime commit can only be resumed
+// on the exact persisted attempt. Do not advertise ordinary refusals,
+// partial installs, or stale custody as retryable.
+func (d *sharedDelivery) publishImport(ctx context.Context, landing string, expedited bool) error {
+	err := d.publish(ctx, landing, expedited)
+	if err != nil && !errors.Is(err, errRefuseStage) && d.builder != nil && d.builder.preserve &&
+		d.tx != nil && d.tx.Preserve && d.tx.Expedited == expedited && d.tx.Attempt != "" && d.tx.Attempt == d.builder.attempt &&
+		(d.tx.Phase == "applied" && errors.Is(err, errUnconfirmed) || d.tx.Phase == "mounted") &&
+		d.current(ctx) == nil {
+		return errors.Join(errBuilderPending, err)
+	}
+	return err
+}
+
+func failedImport(w http.ResponseWriter, err error) {
+	if errors.Is(err, errBuilderPending) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": errBuilderPending.Error()})
+		return
+	}
+	busyImport(w)
+}
+
 // A signed retry may finish an interrupted admission for the exact persisted
 // attempt. Receipt-only reads above must never change process or disk state.
 func (m *MigrationHTTPState) retryBuilder(ctx context.Context, p transferRequest) (builderHandoff, error) {
+	if prior := m.rsyncAttempts[p.transferScope]; prior.ID != "" && prior.ID != p.attemptID {
+		return builderHandoff{}, errRefuseStage
+	}
 	d, err := m.openSharedDelivery(ctx, p.transferScope, m.finalCandidate.ops)
 	if err != nil || d.tx == nil || d.builder == nil || d.tx.Attempt != p.attemptID || d.tx.Preserve != (p.body["preserveSource"] == true) || d.tx.Expedited != (p.body["loadStrategy"] == "expedited") {
 		return builderHandoff{}, errRefuseStage
 	}
 	d.builder.attempt = p.attemptID
 	d.builder.preserve = d.tx.Preserve
-	if err = d.publish(ctx, "", d.tx.Expedited); err != nil {
+	if err = d.publishImport(ctx, "", d.tx.Expedited); err != nil {
 		return builderHandoff{}, err
 	}
 	return m.replayBuilderHandoff(ctx, p)

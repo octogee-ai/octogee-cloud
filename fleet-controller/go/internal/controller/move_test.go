@@ -171,6 +171,25 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 					if body["acknowledgeBuilderHandoff"] != true || body["preserveSource"] != true || body["loadStrategy"] != "expedited" {
 						t.Fatal("did not hold builder activation")
 					}
+					if operator {
+						task, e := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID("mig-"+id, "final"))
+						check(e)
+						if task == nil || task.Attempt != 1 || task.Status != "running" || task.AttemptID != body["transferAttemptId"] || (body["readBuilderHandoffOnly"] == true) != (sends[action] == 1) {
+							t.Fatal("pending confirmation changed attempt or lost claim")
+						}
+						if sends[action] < 2 {
+							rec := httptest.NewRecorder()
+							if sends[action] == 0 {
+								rec.WriteHeader(http.StatusConflict)
+								rec.WriteString(`{"error":"builder handoff pending"}`)
+							} else {
+								rec.WriteHeader(http.StatusNotFound)
+								rec.WriteString(`{"error":"Builder handoff acknowledgment unavailable"}`)
+							}
+							sends[action]++
+							return rec.Result(), nil
+						}
+					}
 					op := load()
 					pod := targetUID
 					if which == "stale-builder" {
@@ -631,7 +650,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			}
 		}
 		if operator {
-			if !sawAck || !sawCutover {
+			if !sawAck || !sawCutover || sends["finish-rsync-import-final"] != 3 || sends["push-rsync-state-final"] != 1 {
 				t.Fatal("missing native builder handoff observations")
 			}
 			t.Run("resume-owned-home", func(t *testing.T) { testOwnedPodResume(t, db, to, operatorPod.pod) })

@@ -29,7 +29,8 @@ func (m *MigrationHTTPState) syncFailure(stage string, err error) {
 		"stage", "admission", "publish", "publish-precopy",
 		"publish-agent-claim", "publish-agent-layout", "publish-agent-anchor", "publish-agent-catalog",
 		"publish-install", "restore", "projects", "profiles",
-		"apply", "verify", "commit", "ack":
+		"apply", "verify", "verify-revision", "verify-roster", "verify-bindings",
+		"verify-accounts", "verify-dormant", "verify-authority", "verify-reload", "commit", "ack":
 		m.Log("[native-sync] " + stage + " failed")
 	}
 }
@@ -149,7 +150,7 @@ func (m *MigrationHTTPState) finishShared(ctx context.Context, p transferRequest
 		return errRefuseStage
 	}
 	phase = ""
-	return d.publish(ctx, landing, p.body["loadStrategy"] == "expedited")
+	return d.publishImport(ctx, landing, p.body["loadStrategy"] == "expedited")
 }
 
 func (m *MigrationHTTPState) targetTransferAllowed(ctx context.Context, scope transferScope, claim transferClaim) bool {

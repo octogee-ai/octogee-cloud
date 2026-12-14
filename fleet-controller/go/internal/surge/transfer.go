@@ -42,6 +42,7 @@ func (c *SurgeRuntimeClient) transferMode(ctx context.Context, in SurgeUserTrans
 	if _, err := rand.Read(key); err != nil {
 		return err
 	}
+	const finishBudget = 45 * time.Minute
 	call := func(pod SurgePod, phase string, fields map[string]any, out *importReceipt) error {
 		if err := check(ctx); err != nil {
 			return err
@@ -66,7 +67,7 @@ func (c *SurgeRuntimeClient) transferMode(ctx context.Context, in SurgeUserTrans
 		client := *c
 		client.Timeout = 330 * time.Second
 		if phase == "finish-rsync-import" {
-			client.Timeout = 45 * time.Minute
+			client.Timeout = finishBudget
 		}
 		_, err := client.signedPost(ctx, pod, gatewayID, "/"+phase+"/"+gatewayID, in.MigrationID, fields, out)
 		if err != nil {
@@ -124,14 +125,43 @@ func (c *SurgeRuntimeClient) transferMode(ctx context.Context, in SurgeUserTrans
 		}
 	}
 	var receipt importReceipt
-	if err := call(in.TargetPod, "finish-rsync-import", finish, &receipt); err != nil {
+	finishBy := time.Now().Add(finishBudget)
+	for retry := 0; ; retry++ {
+		receipt = importReceipt{}
+		err := call(in.TargetPod, "finish-rsync-import", finish, &receipt)
+		if err == nil {
+			break
+		}
 		if !builder || mode != "final" {
 			return abort(err)
 		}
+		// A lost reply may already have an ACK. A native target can also
+		// have applied the config but not yet confirmed it. That durable
+		// publication belongs to this attempt, never to a fresh import.
 		finish["readBuilderHandoffOnly"] = true
 		receipt = importReceipt{}
-		if retry := call(in.TargetPod, "finish-rsync-import", finish, &receipt); retry != nil {
-			return errors.Join(err, retry)
+		readErr := call(in.TargetPod, "finish-rsync-import", finish, &receipt)
+		if readErr == nil {
+			break
+		}
+		var pending, missing *SchedulerError
+		if retry >= 5 || !errors.As(err, &pending) || pending.Status != 409 || pending.Code != "builder handoff pending" ||
+			!errors.As(readErr, &missing) || missing.Status != 404 || missing.Code != "Builder handoff acknowledgment unavailable" {
+			return errors.Join(err, readErr)
+		}
+		// Keep the original finish deadline across all confirmation
+		// retries, without changing legacy ACK-only recovery.
+		if retry == 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadline(ctx, finishBy)
+			defer cancel()
+		}
+		delete(finish, "readBuilderHandoffOnly")
+		// call rechecks the task lease and custody before each signed RPC.
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second << retry):
 		}
 	}
 	if builder && mode == "final" {

@@ -281,7 +281,7 @@ func (m *MigrationHTTPState) HandleFinishRsyncImport(w http.ResponseWriter, r *h
 	if s == nil && p.mode == "final" && m.Lifecycle.Isolated && !m.configuredSurgeRequest(p) {
 		ack, e := m.retryBuilder(r.Context(), p)
 		if e != nil {
-			busyImport(w)
+			failedImport(w, e)
 			return
 		}
 		p.ack(w, ack)
@@ -358,7 +358,7 @@ func (m *MigrationHTTPState) HandleFinishRsyncImport(w http.ResponseWriter, r *h
 			return
 		}
 		if err := m.finishShared(r.Context(), p, s); err != nil {
-			busyImport(w)
+			failedImport(w, err)
 			return
 		}
 		if m.Lifecycle.Isolated {

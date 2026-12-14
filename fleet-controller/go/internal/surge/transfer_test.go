@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 func TestTransferMaintainsForwardCustody(t *testing.T) {
@@ -135,5 +137,95 @@ func TestCrossGatewayTransfer(t *testing.T) {
 		if (err == nil) != (fail == "") || !slices.Equal(phases, expected) {
 			t.Fatalf("%s: %v %v", fail, phases, err)
 		}
+	}
+}
+
+func TestResumePendingBuilderHandoff(t *testing.T) {
+	priv, _ := testKeyPair(t)
+	for _, scenario := range []string{"resume", "lost-ack", "held", "lost-claim", "pending", "bad-read", "superseded", "deadline"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var prepares, pushes, stores, finishes, reads, acks int
+				client := SurgeRuntimeClient{PrivateKey: priv, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					body := map[string]any{}
+					if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+						t.Fatal(err)
+					}
+					w := httptest.NewRecorder()
+					ok := `{"migrationId":"mig-op","slug":"alice","imported":true,"certificatePem":"fixture","port":4321}`
+					switch body["rpcPhase"] {
+					case "prepare-rsync-import":
+						prepares++
+						w.WriteString(ok)
+					case "push-rsync-state":
+						pushes++
+						w.WriteString(ok)
+					case "finish-rsync-import":
+						if body["transferAttemptId"] != "same" || body["preserveSource"] != true || body["acknowledgeBuilderHandoff"] != true || body["loadStrategy"] != "expedited" {
+							t.Fatal("changed builder finish")
+						}
+						if body["readBuilderHandoffOnly"] == true {
+							reads++
+							if scenario != "lost-ack" {
+								if scenario == "superseded" {
+									w.WriteHeader(404)
+									w.WriteString(`{"error":"superseded transfer attempt"}`)
+									return w.Result(), nil
+								}
+								if scenario == "bad-read" {
+									w.WriteHeader(409)
+								} else {
+									w.WriteHeader(404)
+								}
+								w.WriteString(`{"error":"Builder handoff acknowledgment unavailable"}`)
+								return w.Result(), nil
+							}
+						} else {
+							finishes++
+							if scenario == "deadline" {
+								time.Sleep(45*time.Minute - 500*time.Millisecond)
+							}
+							if finishes == 1 || scenario == "pending" {
+								w.WriteHeader(409)
+								if scenario == "held" {
+									w.WriteString(`{"error":"migration import busy or held"}`)
+								} else {
+									w.WriteString(`{"error":"builder handoff pending"}`)
+								}
+								return w.Result(), nil
+							}
+						}
+						w.WriteString(`{"migrationId":"mig-op","slug":"alice","imported":true,"builderHandoff":{"transferAttemptId":"same"}}`)
+					default:
+						t.Fatal("unexpected abort or new RPC")
+					}
+					return w.Result(), nil
+				})}
+				in := SurgeUserTransferReq{GatewayID: "dest", Slug: "alice", MigrationID: "mig-op", SourcePod: SurgePod{UID: "one", PodIP: "10.0.0.1"}, TargetPod: SurgePod{UID: "two", PodIP: "10.0.0.2"}}
+				attempt := TransferAttempt{SourceGatewayID: "source", PreserveSource: true, Claim: platformstate.MigrationTransferClaim{Attempt: 1, AttemptID: "same", LeaseOwner: "control"}, PrepareStores: func(context.Context) error { stores++; return nil }, BuilderAck: func(ack map[string]any) error {
+					if ack["transferAttemptId"] != "same" {
+						t.Fatal("wrong ACK")
+					}
+					acks++
+					return nil
+				}}
+				err := client.TransferAcross(t.Context(), in, "final", attempt, func(context.Context) error {
+					if scenario == "lost-claim" && reads > 0 {
+						return errors.New("lost claim")
+					}
+					return nil
+				})
+				want, success := 1, scenario == "resume" || scenario == "lost-ack"
+				if scenario == "resume" {
+					want = 2
+				}
+				if scenario == "pending" {
+					want = 6
+				}
+				if (err == nil) != success || prepares != 1 || pushes != 1 || stores != 1 || finishes != want || reads < 1 || acks != 0 && !success || acks != 1 && success {
+					t.Fatal(err, prepares, pushes, stores, finishes, reads, acks)
+				}
+			})
+		})
 	}
 }

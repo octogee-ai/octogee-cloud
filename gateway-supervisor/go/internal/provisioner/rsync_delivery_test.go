@@ -2,14 +2,119 @@ package provisioner
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/mmsecrets"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
 )
+
+type projectionRPC struct {
+	GatewayRPCClient
+	cfg            map[string]any
+	mode           string
+	reads, reloads int
+}
+
+func (r *projectionRPC) SecretsReload(context.Context) (SecretsReloadResult, error) {
+	r.reloads++
+	// OpenClaw counts disabled Mattermost account references as warnings.
+	return SecretsReloadResult{OK: true, WarningCount: 2}, nil
+}
+
+func (r *projectionRPC) ConfigGet(context.Context) (ConfigGetResult, error) {
+	r.reads++
+	cfg := ConfigGetResult{Config: r.cfg, ConfigRevisionHash: "new", AppliedConfigHash: "new"}
+	switch r.mode {
+	case "reload":
+		if r.reads == 1 {
+			return ConfigGetResult{}, &OpenclawWireError{Code: "connect-failed"}
+		}
+		if r.reads == 2 {
+			cfg.AppliedConfigHash = "old"
+		}
+	case "superseded":
+		if r.reads == 1 {
+			cfg.ConfigRevisionHash = "pending"
+		}
+	case "timeout":
+		cfg.AppliedConfigHash = "old"
+	}
+	return cfg, nil
+}
+
+func TestBuilderProjectionVerification(t *testing.T) {
+	for _, mode := range []string{"dormant", "reload", "superseded", "timeout", "bindings", "accounts", "cron", "roster", "active"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				rpc := &projectionRPC{mode: mode}
+				builder := &builderAdmission{owner: strings.Repeat("a", 26)}
+				builder.req.Slug = "alice"
+				d := &sharedDelivery{m: &MigrationHTTPState{RPC: rpc, OpenClawDir: "/state"}, builder: builder, scope: transferScope{slug: "alice"}}
+				p := &sourcetransferstage.SharedProjection{Slug: "alice", Accounts: map[string]any{}}
+				for i, id := range []string{"octogee-alice-coach", "octogee-alice-proj-tide-coach"} {
+					ws := []string{"/state/customers/alice", "/state/customers/alice/projects/tide"}[i]
+					account := []string{"alice-coach", "alice-proj-tide"}[i]
+					ref, err := mmsecrets.SecretRef(account)
+					if err != nil {
+						t.Fatal(err)
+					}
+					d.specs = append(d.specs, GatewayRetainedAgentSpec{AgentID: id, Workspace: ws})
+					p.Agents = append(p.Agents, map[string]any{"id": id, "workspace": ws})
+					p.Accounts[account] = map[string]any{"botToken": ref.AsMap()}
+					p.Bindings = append(p.Bindings, map[string]any{"agentId": id, "match": map[string]any{"channel": "mattermost", "accountId": account}})
+				}
+				current := map[string]any{"agents": map[string]any{"entries": map[string]any{}}, "channels": map[string]any{"mattermost": map[string]any{}}}
+				change, err := activationPatch(current, p, "", builder, func(key string) string {
+					if key == "OPENCLAW_DIR" {
+						return "/state"
+					}
+					return ""
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw, err := json.Marshal(change.Patch)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = json.Unmarshal(raw, &rpc.cfg); err != nil {
+					t.Fatal(err)
+				}
+				switch mode {
+				case "bindings":
+					delete(rpc.cfg, "bindings")
+				case "accounts":
+					asMap(mattermostAccounts(rpc.cfg)["alice-proj-tide"])["enabled"] = true
+				case "cron":
+					asMap(rpc.cfg["cron"])["enabled"] = true
+				case "roster":
+					delete(asMap(asMap(rpc.cfg["agents"])["entries"]), "octogee-alice-coach")
+				case "active":
+					builder.resumeSource = true
+				}
+				err = d.verifyProjection(t.Context(), p)
+				if mode == "dormant" || mode == "reload" {
+					if err != nil {
+						t.Fatal(err)
+					}
+				} else if !errors.Is(err, errUnconfirmed) {
+					t.Fatalf("expected unconfirmed, got %v", err)
+				}
+				if mode == "active" && rpc.reloads != 1 || mode != "active" && rpc.reloads != 0 {
+					t.Fatal("unexpected reload count", rpc.reloads)
+				}
+			})
+		})
+	}
+}
 
 type deliveryOps struct{ runtimerestore.AnchorOps }
 
