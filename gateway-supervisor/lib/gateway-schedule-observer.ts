@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { parseScheduleCheckpoint } from "@octogee/core/fleet-state";
 import { setTimeout as wait } from "node:timers/promises";
-import type { FleetBrokerClient } from "./fleet-broker-client.js";
+import { FleetBrokerHttpError, type FleetBrokerClient } from "./fleet-broker-client.js";
 import type { GatewayInventoryEvent, GatewayRpcClient } from "./gateway-rpc.js";
 import { schedulerHandoffAgentIds } from "./agent-roster-deletion.js";
 
@@ -41,11 +41,19 @@ async function captureScheduleOwner(input: CheckpointInput, owner: ScheduleOwner
   return true;
 }
 
+function missingRecordedJobs(error: unknown): boolean {
+  return error instanceof FleetBrokerHttpError && error.status === 409 && error.message.includes("schedule_checkpoint_missing_jobs");
+}
+
+const SETTLED_OWNER_RECHECK_MS = 10 * 60_000;
+
+type SettledOwners = { generation: number; owners: Map<string, { generation: number; at: number }>; logged: Set<string> };
+
 export async function checkpointGatewaySchedules(
   input: CheckpointInput,
-  options: { signal?: AbortSignal; requireSlug?: string } = {},
+  options: { signal?: AbortSignal; requireSlug?: string; settled?: SettledOwners } = {},
 ): Promise<void> {
-  const { signal, requireSlug } = options;
+  const { signal, requireSlug, settled } = options;
   const owners = await scheduleOwners(input);
   if (requireSlug) {
     const owner = owners.find(user => user.slug === requireSlug);
@@ -55,11 +63,28 @@ export async function checkpointGatewaySchedules(
   }
   for (const owner of owners) {
     if (signal?.aborted) return;
-    try {
-      await captureScheduleOwner(input, owner, signal);
-    } catch (error) {
-      input.log(`[gateway-schedules] checkpoint failed for ${owner.slug}: ${error instanceof Error ? error.message : String(error)}`);
+    await auditScheduleOwner(input, owner, signal, settled);
+  }
+}
+
+async function auditScheduleOwner(
+  input: CheckpointInput, owner: ScheduleOwner, signal?: AbortSignal, settled?: SettledOwners,
+): Promise<void> {
+  const last = settled?.owners.get(owner.uid);
+  const generation = settled?.generation ?? 0;
+  if (last && last.generation === generation && Date.now() - last.at < SETTLED_OWNER_RECHECK_MS) return;
+  try {
+    if (await captureScheduleOwner(input, owner, signal)) {
+      settled?.owners.set(owner.uid, { generation, at: Date.now() });
+      settled?.logged.delete(owner.uid);
     }
+  } catch (error) {
+    if (settled && missingRecordedJobs(error)) {
+      settled.owners.set(owner.uid, { generation, at: Date.now() });
+      if (settled.logged.has(owner.uid)) return;
+      settled.logged.add(owner.uid);
+    }
+    input.log(`[gateway-schedules] checkpoint failed for ${owner.slug}: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 
@@ -69,6 +94,7 @@ export function startGatewayScheduleObserver(input: CheckpointInput, auditMs = 3
   const watch = subscribeInventory.bind(input.rpc);
   const control = new AbortController();
   const { signal } = control;
+  const settled: SettledOwners = { generation: 0, owners: new Map(), logged: new Set() };
   let pending = false;
   let running = false;
 
@@ -77,7 +103,7 @@ export function startGatewayScheduleObserver(input: CheckpointInput, auditMs = 3
     try {
       while (pending && !signal.aborted) {
         pending = false;
-        await checkpointGatewaySchedules(input, { signal });
+        await checkpointGatewaySchedules(input, { signal, settled });
       }
     } catch (error) {
       input.log(`[gateway-schedules] checkpoint failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -88,6 +114,7 @@ export function startGatewayScheduleObserver(input: CheckpointInput, auditMs = 3
 
   function notify(event?: GatewayInventoryEvent) {
     if (signal.aborted) return;
+    if (event !== undefined) settled.generation += 1;
     if (event === "config.changed" || event === "connected") input.onConfigChange?.();
     pending = true;
     if (!running) void refresh();
@@ -102,13 +129,16 @@ export function startGatewayScheduleObserver(input: CheckpointInput, auditMs = 3
     }
   }
 
-  const audit = setInterval(notify, auditMs);
+  const audit = setInterval(() => notify(), auditMs);
   audit.unref();
   void subscribe().catch(error => {
     if (!signal.aborted) input.log(`[gateway-schedules] observer stopped: ${error instanceof Error ? error.message : String(error)}`);
   });
   return {
-    wake: () => notify(),
+    wake: () => {
+      settled.generation += 1;
+      notify();
+    },
     close: () => { clearInterval(audit); control.abort(); },
   };
 }

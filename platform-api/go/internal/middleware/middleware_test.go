@@ -192,6 +192,17 @@ func TestTenantBindingAndEnforcement(t *testing.T) {
 		t.Fatalf("expected 403 for cross-gateway mismatch, got %d", recCrossGw.Code)
 	}
 
+	for body, want := range map[string]int{`{}`: http.StatusOK, `{"gatewayId":"gw2"}`: http.StatusForbidden} {
+		req := httptest.NewRequest(http.MethodPost, "/internal/fleet/workspace-access", strings.NewReader(body))
+		req.Header.Set(k8sauth.K8sSATokenHeader, gwJWT)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		boundMW.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("workspace-access %s: expected %d, got %d: %s", body, want, rec.Code, rec.Body.String())
+		}
+	}
+
 	reqForeignUID := httptest.NewRequest(http.MethodPost, "/internal/fleet/set-provisioning-status", strings.NewReader(`{"uid":"u2"}`))
 	reqForeignUID.Header.Set(k8sauth.K8sSATokenHeader, gwJWT)
 	reqForeignUID.Header.Set("Content-Type", "application/json")

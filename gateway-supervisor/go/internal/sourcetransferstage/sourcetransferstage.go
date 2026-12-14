@@ -905,7 +905,7 @@ func validateManifestAgent(agent map[string]any, account any, bindings []any, sl
 
 func exportActivationManifestWithSecret(configPath, openclawDir, slug string) (map[string]any, error) {
 	fp := loadAppliedFingerprint(filepath.Join(openclawDir, "applied-fingerprints.json"), slug)
-	if fp == "" || (strings.Contains(fp, "!import-reconcile-pending") && pendingImportAppliedFingerprint(fp) != fp) {
+	if fp == "" || strings.HasSuffix(fp, "!accounts-verify-pending") || (strings.Contains(fp, "!import-reconcile-pending") && pendingImportAppliedFingerprint(fp) != fp) {
 		return nil, fmt.Errorf("[migration-activation:%s] source has no applied fingerprint; converge it before migration", slug)
 	}
 	secrets, err := readMattermostAccountSecrets(openclawDir)

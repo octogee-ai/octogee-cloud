@@ -2,6 +2,7 @@ import type { SchedulerMigrationRequest } from "@octogee/shared/types/fleet-cont
 import { workspaceDefaultAgentId } from "@octogee/shared/types/identity";
 import { expect, it, vi } from "vitest";
 import type { GatewayInventoryEvent } from "../lib/gateway-rpc.js";
+import { FleetBrokerHttpError } from "../lib/fleet-broker-client.js";
 import { startGatewayScheduleObserver } from "../lib/gateway-schedule-observer.js";
 
 it("refreshes on connect, publishes changes and removals per owner, and never mutates live cron", async () => {
@@ -52,6 +53,115 @@ it("refreshes on connect, publishes changes and removals per owner, and never mu
     observer.wake();
     await vi.waitFor(() => expect(recordScheduleCheckpoint).toHaveBeenCalledTimes(8));
     expect(new Set(schedulerMigration.mock.calls.map(([request]) => request.phase))).toEqual(new Set(["checkpoint"]));
+  } finally {
+    observer.close();
+  }
+});
+
+it("retries an owner refused for missing recorded schedules only on an inventory event, and logs the refusal once", async () => {
+  const alice = workspaceDefaultAgentId("alice");
+  const refusal = new FleetBrokerHttpError(
+    'fleet-broker POST /internal/fleet/schedule-checkpoint → 409 {"error":"schedule_checkpoint_writer_conflict","reason":"schedule_checkpoint_missing_jobs"}',
+    409, null,
+  );
+  let refuse = true;
+  let notify: ((event: GatewayInventoryEvent) => void) | undefined;
+  const schedulerMigration = vi.fn(async ({ phase, operationId, agentIds = [] }: SchedulerMigrationRequest) => ({
+    operationId, phase, agentIds, drained: true, snapshot: { version: 1, operationId, agentIds, jobs: [], scratch: [] },
+  }));
+  const recordScheduleCheckpoint = vi.fn(async () => { if (refuse) throw refusal; });
+  const assignedUsers = vi.fn(async () => [{ uid: "u-a", slug: "alice" }] as never);
+  const log = vi.fn();
+  const observer = startGatewayScheduleObserver({
+    rpc: {
+      schedulerMigration,
+      watchScheduleInventory: async (listener: (event: GatewayInventoryEvent) => void, signal: AbortSignal) => {
+        notify = listener;
+        listener("connected");
+        await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+      },
+      configGet: async () => ({ config: { agents: { list: [{ id: alice }] } }, hash: "hash", appliedConfigHash: "hash", configRevisionHash: "hash" }),
+    },
+    broker: {
+      assignmentRoster: async () => [{ uid: "u-a", epoch: 2, state: "serving" }],
+      assignedUsers,
+      recordScheduleCheckpoint,
+    },
+    log,
+  }, 5);
+  const refusals = () => log.mock.calls.filter(([line]) => String(line).includes("schedule_checkpoint_missing_jobs")).length;
+  try {
+    await vi.waitFor(() => expect(recordScheduleCheckpoint).toHaveBeenCalledTimes(1));
+    const audits = assignedUsers.mock.calls.length;
+    await vi.waitFor(() => expect(assignedUsers.mock.calls.length).toBeGreaterThan(audits + 3));
+    expect(schedulerMigration).toHaveBeenCalledTimes(1);
+    expect(recordScheduleCheckpoint).toHaveBeenCalledTimes(1);
+    notify?.("cron.inventory.changed");
+    await vi.waitFor(() => expect(recordScheduleCheckpoint).toHaveBeenCalledTimes(2));
+    expect(refusals()).toBe(1);
+    refuse = false;
+    observer.wake();
+    await vi.waitFor(() => expect(recordScheduleCheckpoint).toHaveBeenCalledTimes(3));
+    refuse = true;
+    notify?.("cron.inventory.changed");
+    await vi.waitFor(() => expect(refusals()).toBe(2));
+  } finally {
+    observer.close();
+  }
+});
+
+it("captures an unchanged owner only after a scheduler event, and a newly assigned owner on the next audit", async () => {
+  const alice = workspaceDefaultAgentId("alice"), bob = workspaceDefaultAgentId("bob");
+  let jobs = [{ id: "a", agentId: alice, enabled: true, name: "Alice" }];
+  let users = [{ uid: "u-a", slug: "alice" }];
+  let notify: ((event: GatewayInventoryEvent) => void) | undefined;
+  const schedulerMigration = vi.fn(async ({ phase, operationId, agentIds = [] }: SchedulerMigrationRequest) => ({
+    operationId, phase, agentIds, drained: true,
+    snapshot: { version: 1, operationId, agentIds, jobs: jobs.filter(job => agentIds.includes(job.agentId)), scratch: [] },
+  }));
+  const recordScheduleCheckpoint = vi.fn(async (_report: { uid: string; snapshot: { jobs: unknown[] } }) => {});
+  const assignedUsers = vi.fn(async () => users as never);
+  const observer = startGatewayScheduleObserver({
+    rpc: {
+      schedulerMigration,
+      watchScheduleInventory: async (listener: (event: GatewayInventoryEvent) => void, signal: AbortSignal) => {
+        notify = listener;
+        listener("connected");
+        await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+      },
+      configGet: async () => ({ config: { agents: { list: [{ id: alice }, { id: bob }] } }, hash: "hash", appliedConfigHash: "hash", configRevisionHash: "hash" }),
+    },
+    broker: {
+      assignmentRoster: async () => [{ uid: "u-a", epoch: 2, state: "serving" }, { uid: "u-b", epoch: 1, state: "serving" }],
+      assignedUsers,
+      recordScheduleCheckpoint,
+    },
+    log: vi.fn(),
+  }, 5);
+  const ticks = async (n: number) => {
+    const seen = assignedUsers.mock.calls.length;
+    await vi.waitFor(() => expect(assignedUsers.mock.calls.length).toBeGreaterThan(seen + n));
+  };
+  try {
+    await vi.waitFor(() => expect(recordScheduleCheckpoint).toHaveBeenCalledTimes(1));
+    await ticks(10);
+    expect(schedulerMigration).toHaveBeenCalledTimes(1);
+    expect(recordScheduleCheckpoint).toHaveBeenCalledTimes(1);
+
+    users = [...users, { uid: "u-b", slug: "bob" }];
+    await vi.waitFor(() => expect(recordScheduleCheckpoint).toHaveBeenCalledWith(expect.objectContaining({ uid: "u-b" })));
+    await ticks(10);
+    expect(schedulerMigration).toHaveBeenCalledTimes(2);
+
+    jobs = [...jobs, { id: "b", agentId: alice, enabled: false, name: "Alice weekly" }];
+    notify?.("cron.inventory.changed");
+    await vi.waitFor(() => expect(recordScheduleCheckpoint).toHaveBeenCalledTimes(4));
+    expect(recordScheduleCheckpoint).toHaveBeenCalledWith(expect.objectContaining({ uid: "u-a", snapshot: expect.objectContaining({ jobs: jobs }) }));
+    await ticks(10);
+    expect(schedulerMigration).toHaveBeenCalledTimes(4);
+
+    observer.wake();
+    await vi.waitFor(() => expect(schedulerMigration).toHaveBeenCalledTimes(6));
   } finally {
     observer.close();
   }
