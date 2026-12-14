@@ -569,10 +569,8 @@ func main() {
 			}
 			return chatHost.CommandTokenMatches(ctx, teamID, trigger, token)
 		},
-		APIPublicURL:    apiPublicURL,
-		UnsignedLimiter: middleware.NewRateLimiter(60, time.Minute, nil, logger),
-		PerUserLimiter:  middleware.NewRateLimiter(30, time.Minute, nil, logger),
-		Logger:          logger,
+		APIPublicURL: apiPublicURL,
+		Logger:       logger,
 	})
 
 	routesMux := http.NewServeMux()
