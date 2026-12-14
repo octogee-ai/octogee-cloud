@@ -68,7 +68,7 @@ func freshRoster(snap *BrokerUserSnapshot) ([]string, error) {
 		if !identity.IsValidProjectID(p.ProjectID) {
 			return nil, errFreshDispatch
 		}
-		if !p.Enabled || p.Token == nil || *p.Token == "" || p.MMUserID == nil || *p.MMUserID == "" {
+		if !p.Active() {
 			continue
 		}
 		ids = append(ids, "octogee-"+snap.Slug+"-proj-"+p.ProjectID+"-coach")

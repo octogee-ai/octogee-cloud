@@ -714,6 +714,7 @@ func New(cfg Config) (*Server, error) {
 			RPC:         mobileRPC,
 			Surface:     controlSurface,
 			Enrollments: mobileEnrollments,
+			TrustHops:   trustHops,
 		})
 	}
 
