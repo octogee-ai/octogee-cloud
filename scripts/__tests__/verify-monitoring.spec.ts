@@ -56,12 +56,12 @@ function deployed(name: string, alerts: Rule[]) {
 
 const MATCHING = [deployed("base-alerts", BASE_RULES), deployed("extra-alerts", EXTRA_RULES), deployed("someone-elses", [])];
 
-function verifyMonitoring(unowned = "", provisioning: Provisioning = { deployed: false }, missing = "", rulesOnCluster: object[] = MATCHING) {
+function verifyMonitoring(unowned = "", provisioning: Provisioning = { deployed: false }, missing = "", rulesOnCluster: object[] = MATCHING, namedChart = false) {
   const root = mkdtempSync(join(tmpdir(), "octogee-verify-monitoring-"));
   roots.push(root);
   const scripts = join(root, "scripts");
   const bin = join(root, "bin");
-  const monitoring = join(root, "charts", "monitoring");
+  const monitoring = namedChart ? join(root, "product", "monitoring") : join(root, "charts", "monitoring");
   mkdirSync(join(scripts, "lib"), { recursive: true });
   mkdirSync(join(monitoring, "dashboards"), { recursive: true });
   mkdirSync(join(monitoring, "files"));
@@ -121,6 +121,7 @@ process.stdout.write(query.includes("release-namespace") ? "monitoring" : query.
       ...process.env,
       PATH: `${bin}:${process.env.PATH}`,
       KUBECTL_LOG: log,
+      ...(namedChart ? { OCTOGEE_MONITORING_CHART: monitoring } : {}),
       FILTER: join(monitoring, "gmp-collection-filter.json"),
       UNOWNED: unowned,
       MISSING: missing,
@@ -141,6 +142,13 @@ describe("verify-monitoring", () => {
 
     expect(status, output).toBe(0);
     expect(calls).toContain("get clusterrules base-alerts");
+    expect(calls).toContain("get clusterrules extra-alerts");
+  });
+
+  it("verifies the chart named by OCTOGEE_MONITORING_CHART", () => {
+    const { status, output, calls } = verifyMonitoring("", { deployed: false }, "", MATCHING, true);
+
+    expect(status, output).toBe(0);
     expect(calls).toContain("get clusterrules extra-alerts");
   });
 

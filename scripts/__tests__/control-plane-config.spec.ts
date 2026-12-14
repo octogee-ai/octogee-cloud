@@ -66,4 +66,25 @@ describe("control-plane config", () => {
     expect(missing.status).toBe(1);
     expect(missing.stderr).toContain('declares no variable "absent"');
   });
+
+  it("reads the variables file named by OCTOGEE_CONTROL_PLANE_VARIABLES for shell callers", () => {
+    const named = join(repo(variables.replace("acme-central", "named-central")), CONTROL_PLANE_VARIABLES);
+    const found = spawnSync(process.execPath, [module, "project_id"], {
+      encoding: "utf8",
+      env: { ...process.env, OCTOGEE_CONTROL_PLANE_VARIABLES: named },
+    });
+    expect(found.stderr).toBe("");
+    expect(found.stdout).toBe("named-central");
+  });
+
+  it("tells shell callers which setting names the variables file when it is absent", () => {
+    const absent = join(mkdtempSync(join(tmpdir(), "control-plane-config-")), "variables.tf");
+    const result = spawnSync(process.execPath, [module, "project_id"], {
+      encoding: "utf8",
+      env: { ...process.env, OCTOGEE_CONTROL_PLANE_VARIABLES: absent },
+    });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(`control-plane variables are not readable at ${absent}`);
+    expect(result.stderr).toContain("set OCTOGEE_CONTROL_PLANE_VARIABLES");
+  });
 });
