@@ -764,7 +764,18 @@ function retainedSeedFilesMatch(
   try {
     const configContents = readFile(OPENCLAW_CONFIG_FILENAME);
     const config = configContents && readTrackedConfigObject(configContents);
-    if (!config || configContents !== seedConfigContents(templatePath, env)) return false;
+    if (!config) return false;
+    const seed = seedConfigContents(templatePath, env);
+    if (configContents !== seed) {
+      // The Go prelaunch writer serializes maps in sorted key order.
+      // Only accept the same template rendered in that exact encoding.
+      const sorted = JSON.stringify(JSON.parse(seed), (_key, value: unknown) => {
+        if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+        const record = value as UnknownRecord;
+        return Object.fromEntries(Object.keys(record).sort().map(key => [key, record[key]]));
+      }, 2);
+      if (configContents !== `${sorted}\n`) return false;
+    }
     const metadata = asRecord(JSON.parse(readFile(SYSTEM_CONFIG_METADATA_FILENAME) ?? "null"));
     return metadata?.schemaVersion === CURRENT_SYSTEM_CONFIG_SCHEMA_VERSION &&
       metadata.lastMigration === "initial" &&
@@ -772,6 +783,19 @@ function retainedSeedFilesMatch(
   } catch {
     return false;
   }
+}
+
+function verifiedPrelaunchSeed(
+  slug: string, repoDir: string, templatePath: string, seed: string, env: NodeJS.ProcessEnv,
+): boolean {
+  const root = path.dirname(repoDir);
+  const execGit = systemConfigGitRunner(slug);
+  if (!isIsolatedGatewayClassValue(env.GATEWAY_CLASS) || userClaimSlug(env) !== slug ||
+      !isSystemConfigRuntimeProjection(root, slug) || readProjectedConfigState(root, slug) ||
+      execGit(repoDir, ["diff", "--cached", "--quiet", seed, "--"], "") === null ||
+      execGit(repoDir, ["diff", "--quiet", "--", SYSTEM_CONFIG_GITIGNORE_FILENAME], "") === null) return false;
+  return retainedSeedFilesMatch(repoDir, templatePath, env,
+    file => readSystemConfigCommitBlob(repoDir, seed, file)?.toString("utf8"));
 }
 
 function retryRetainedInitialSeedPush(
@@ -782,17 +806,21 @@ function retryRetainedInitialSeedPush(
   log: (msg: string) => void,
 ): boolean {
   const execGit = systemConfigGitRunner(slug);
-  if (execGit(repoDir, ["ls-remote", "origin", MAIN_REF], "") !== "" ||
-      !readInitialSystemConfigSeed(repoDir, execGit) ||
-      execGit(repoDir, ["status", "--porcelain", "--", ...SYSTEM_CONFIG_PATHSPEC_ARGS], "") !== "") {
-    return false;
-  }
-  if (!retainedSeedFilesMatch(repoDir, templatePath, env)) return false;
+  if (execGit(repoDir, ["ls-remote", "origin", MAIN_REF], "") !== "") return false;
+  const seed = readInitialSystemConfigSeed(repoDir, execGit);
+  if (!seed) return false;
+  const status = execGit(repoDir, ["status", "--porcelain", "--", ...SYSTEM_CONFIG_PATHSPEC_ARGS], "");
+  if (status === null) return false;
+  let push = ["push", "-u", "origin", "main"];
+  if (status !== "") {
+    if (!verifiedPrelaunchSeed(slug, repoDir, templatePath, seed, env)) return false;
+    push = ["push", `--force-with-lease=${MAIN_REF}:`, "origin", `${seed}:${MAIN_REF}`];
+  } else if (!retainedSeedFilesMatch(repoDir, templatePath, env)) return false;
   if (hasReadOnlyGiteaHttpToken(slug)) {
     log(`[system_config] retained initial commit for ${slug}/${systemConfigRepoName()}; deferring push until serving write access`);
     return true;
   }
-  if (execGit(repoDir, ["push", "-u", "origin", "main"]) === null) {
+  if (execGit(repoDir, push) === null) {
     if (hasReadOnlyGiteaHttpToken(slug)) {
       log(`[system_config] retained initial commit for ${slug}/${systemConfigRepoName()}; deferring push until serving write access`);
       return true;
