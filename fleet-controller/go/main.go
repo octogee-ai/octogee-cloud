@@ -7,6 +7,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/controller"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 )
@@ -91,7 +92,7 @@ func run(ctx context.Context, args []string) int {
 	case cmdController:
 		rt, err := controller.Start(ctx, controller.Options{})
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "[glm-controller] startup failed: %s\n", err.Error())
+			servicelogger.New("glm-controller").Error("startup failed", servicelogger.Fields{"error": err.Error()})
 			return 1
 		}
 		rt.Wait()
