@@ -57,7 +57,14 @@ func TestPostgresGatewayStore(t *testing.T) {
 		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
 	}
 	ctx := context.Background()
-	conn, err := pgx.Connect(ctx, dsn)
+	if u, err := url.Parse(dsn); err == nil && (u.Scheme == "postgresql" || u.Scheme == "postgres") {
+		// Exercise the published Node DSN format against real PostgreSQL.
+		q := u.Query()
+		q.Set("uselibpqcompat", "true")
+		u.RawQuery = q.Encode()
+		dsn = u.String()
+	}
+	conn, err := connectAgentStore(ctx, dsn)
 	if err != nil {
 		t.Fatal("test database unavailable")
 	}
