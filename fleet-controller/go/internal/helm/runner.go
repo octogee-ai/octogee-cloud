@@ -49,24 +49,6 @@ type RuntimeUserIdentity struct {
 	Slug string `json:"slug"`
 }
 
-type HobbyCheckpointLivePod struct {
-	PodName               string `json:"podName"`
-	PodUID                string `json:"podUid"`
-	DeploymentUID         string `json:"deploymentUid"`
-	RetainedImageRecovery bool   `json:"retainedImageRecovery,omitempty"`
-}
-
-type HobbyCheckpointPod struct {
-	SlotID          string                  `json:"slotId"`
-	Mode            string                  `json:"mode,omitempty"`
-	ColdDesktop     string                  `json:"coldDesktop,omitempty"`
-	LivePod         *HobbyCheckpointLivePod `json:"livePod,omitempty"`
-	ReleaseNumber   *int                    `json:"releaseNumber,omitempty"`
-	RestoreSnapshot string                  `json:"restoreSnapshot,omitempty"`
-	Zone            string                  `json:"zone"`
-	MachineFamily   string                  `json:"machineFamily"`
-}
-
 type HelmInstance struct {
 	Enabled                         bool                            `json:"enabled"`
 	Image                           ImageSpec                       `json:"image"`
@@ -121,7 +103,6 @@ type UpsertInstanceOpts struct {
 	GatewayServiceAccount           string
 	RollStrategy                    string
 	WaitForReady                    *bool
-	HobbyCheckpoint                 *HobbyCheckpointPod
 	EphemeralHomeGiB                *int
 	DeferVMPause                    bool
 }
@@ -192,9 +173,6 @@ var (
 	terminatingResourceErrorRe  = regexp.MustCompile(`resource \S+ still exists\. status: Terminating, message: [^;\n]*`)
 	failedUninstallReleaseRe    = regexp.MustCompile(`helm uninstall (\S+) failed`)
 	missingReleaseRecordErrorRe = regexp.MustCompile(`uninstall: Failed to purge the release: secrets "sh\.helm\.release\.v1\.(\S+?)\.v\d+" not found`)
-	hobbySlotRe                 = regexp.MustCompile(`^hobby-slot-[a-f0-9]{12}$`)
-	hobbyZoneRe                 = regexp.MustCompile(`^us-central1-[a-z]$`)
-	snapshotUUIDRe              = regexp.MustCompile(`^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$`)
 	sharedIntentRe              = regexp.MustCompile(`^v1:[a-f0-9]{64}$`)
 	pendingStatuses             = map[string]bool{
 		"pending-install":  true,
@@ -286,32 +264,28 @@ func BuildChartArgs(opts UpsertInstanceOpts, release, upgradeTimeout, sharedRunt
 	stringOpts := []struct {
 		val string
 		key string
-		hob bool
 	}{
-		{opts.ChartFingerprint, "chartFingerprint", false},
-		{opts.DeploymentIntentFingerprint, "deploymentIntentFingerprint", false},
-		{opts.Profile, "profile", false},
-		{opts.GatewayClass, "gatewayClass", false},
-		{opts.ImageProfile, "imageProfile", false},
-		{opts.SizingTier, "sizingTier", false},
-		{opts.ServiceAccountName, "serviceAccountName", false},
-		{opts.DeploymentTargetID, "gatewayEdge.env.DEPLOYMENT_TARGET_ID", false},
-		{opts.DeploymentProjectID, "env.gcloudProject", false},
-		{opts.DeploymentProjectID, "env.firebaseProjectId", false},
-		{opts.DeploymentProjectID, "gatewayEdge.env.FIREBASE_PROJECT_ID", false},
-		{opts.DeploymentProjectID, "gatewayEdge.env.GCLOUD_PROJECT", false},
-		{opts.DeploymentProjectID, "gatewayEdge.env.GCP_PROJECT_ID", false},
-		{opts.GCPProject, "gatewayEdge.env.GCP_PROJECT_ID", false},
-		{opts.KMSKeyName, "gatewayEdge.env.OCTOGEE_KMS_KEY_NAME", false},
-		{opts.GatewayServiceAccount, "gatewayEdge.env.GATEWAY_SERVICE_ACCOUNT", false},
-		{opts.GatewayEdgeImageRepository, "gatewayEdge.image.repository", false},
-		{opts.GatewayEdgeImageTag, "gatewayEdge.image.tag", false},
-		{opts.RollStrategy, "rollStrategy", true},
+		{opts.ChartFingerprint, "chartFingerprint"},
+		{opts.DeploymentIntentFingerprint, "deploymentIntentFingerprint"},
+		{opts.Profile, "profile"},
+		{opts.GatewayClass, "gatewayClass"},
+		{opts.ImageProfile, "imageProfile"},
+		{opts.SizingTier, "sizingTier"},
+		{opts.ServiceAccountName, "serviceAccountName"},
+		{opts.DeploymentTargetID, "gatewayEdge.env.DEPLOYMENT_TARGET_ID"},
+		{opts.DeploymentProjectID, "env.gcloudProject"},
+		{opts.DeploymentProjectID, "env.firebaseProjectId"},
+		{opts.DeploymentProjectID, "gatewayEdge.env.FIREBASE_PROJECT_ID"},
+		{opts.DeploymentProjectID, "gatewayEdge.env.GCLOUD_PROJECT"},
+		{opts.DeploymentProjectID, "gatewayEdge.env.GCP_PROJECT_ID"},
+		{opts.GCPProject, "gatewayEdge.env.GCP_PROJECT_ID"},
+		{opts.KMSKeyName, "gatewayEdge.env.OCTOGEE_KMS_KEY_NAME"},
+		{opts.GatewayServiceAccount, "gatewayEdge.env.GATEWAY_SERVICE_ACCOUNT"},
+		{opts.GatewayEdgeImageRepository, "gatewayEdge.image.repository"},
+		{opts.GatewayEdgeImageTag, "gatewayEdge.image.tag"},
+		{opts.RollStrategy, "rollStrategy"},
 	}
 	for _, item := range stringOpts {
-		if item.hob && opts.HobbyCheckpoint != nil {
-			continue
-		}
 		if item.val != "" {
 			args = append(args, "--set-string", item.key+"="+item.val)
 		}
@@ -340,81 +314,18 @@ func BuildChartArgs(opts UpsertInstanceOpts, release, upgradeTimeout, sharedRunt
 	if opts.ValuesFile != "" {
 		args = append(args, "-f", opts.ValuesFile)
 	}
-	if err := appendHobbyCheckpointArgs(&args, opts); err != nil {
-		return nil, err
-	}
 	if command == "upgrade" {
 		args = append(args, "--server-side=true", "--force-conflicts", "--take-ownership")
 		waitReady := true
 		if opts.WaitForReady != nil {
 			waitReady = *opts.WaitForReady
 		}
-		if waitReady && opts.HobbyCheckpoint == nil {
+		if waitReady {
 			args = append(args, "--wait")
 		}
 		args = append(args, "--timeout="+upgradeTimeout)
 	}
 	return args, nil
-}
-
-func appendHobbyCheckpointArgs(args *[]string, opts UpsertInstanceOpts) error {
-	cp := opts.HobbyCheckpoint
-	if cp == nil {
-		return nil
-	}
-	if opts.GatewayClass != "isolated" {
-		return errors.New("Hobby checkpoints require an isolated gateway")
-	}
-	if opts.GatewayID != cp.SlotID ||
-		!hobbySlotRe.MatchString(cp.SlotID) ||
-		!hobbyZoneRe.MatchString(cp.Zone) ||
-		cp.MachineFamily != "n2" ||
-		(cp.RestoreSnapshot != "" && !snapshotUUIDRe.MatchString(cp.RestoreSnapshot)) {
-		return errors.New("Invalid Hobby checkpoint slot, snapshot or node")
-	}
-	if cp.Mode == "cold" {
-		if cp.RestoreSnapshot != "" {
-			return errors.New("Cold checkpoint continuation cannot restore a snapshot")
-		}
-		if cp.ReleaseNumber == nil || *cp.ReleaseNumber < 1 {
-			return errors.New("Cold checkpoint continuation requires the exact desired release number")
-		}
-	}
-	cpJSON, _ := json.Marshal(map[string]any{
-		"slotId":          cp.SlotID,
-		"mode":            cp.Mode,
-		"restoreSnapshot": nonEmptyOrNil(cp.RestoreSnapshot),
-		"releaseNumber":   cp.ReleaseNumber,
-	})
-	nsJSON, _ := json.Marshal(map[string]string{
-		"topology.kubernetes.io/zone":                            cp.Zone,
-		"supported-cpu-platform.cloud.google.com/Intel_Ice_Lake": "true",
-	})
-	desktop := "x11"
-	if cp.Mode == "live" || (cp.Mode == "cold" && cp.ColdDesktop == "none") {
-		desktop = "none"
-	}
-	roll := "recreate"
-	if cp.Mode == "cold" {
-		roll = "surge"
-	}
-	*args = append(*args,
-		"--set-json", "hobbyCheckpoint="+string(cpJSON),
-		"--set-json", "nodeSelector="+string(nsJSON),
-		"--set-string", "runtimeKind=cluster",
-		"--set-string", "runtimeClassName=gvisor",
-		"--set-string", "computerDesktop="+desktop,
-		"--set-string", "computeClass=Balanced",
-		"--set-string", "rollStrategy="+roll,
-	)
-	return nil
-}
-
-func nonEmptyOrNil(s string) any {
-	if s == "" {
-		return nil
-	}
-	return s
 }
 
 func BuildUpgradeArgs(opts UpsertInstanceOpts, release, upgradeTimeout, sharedRuntimeIntent string) ([]string, error) {
@@ -817,10 +728,6 @@ func (r *SubprocessRunner) UpsertInstance(ctx context.Context, opts UpsertInstan
 		if _, err := r.deps.AuthEnsurer.EnsureGatewayAuthSecret(ctx, opts.Namespace, opts.GatewayID, "", ""); err != nil {
 			return err
 		}
-	}
-
-	if opts.HobbyCheckpoint != nil && opts.HobbyCheckpoint.Mode == "live" {
-		return nil
 	}
 
 	preObs, err := r.observeRelease(ctx, opts.Namespace, release, 0)

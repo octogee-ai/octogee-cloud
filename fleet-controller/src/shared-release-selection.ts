@@ -6,7 +6,7 @@ import { gatewayUpsertOptsFromRelease, type DurableGateway } from "./converge-ga
 import { sharedRuntimeIntentForValues, type HelmRunner } from "./helm-runner.js";
 
 export type GatewayDeploymentSettings = Omit<Parameters<typeof gatewayUpsertOptsFromRelease>[0],
-  "gateway" | "artifact" | "replicas" | "hobbyCheckpoint">;
+  "gateway" | "artifact" | "replicas">;
 
 export function gatewayDeploymentSettings(input: {
   namespace: string; environment: ReturnType<typeof deploymentSettingsForRuntime>;

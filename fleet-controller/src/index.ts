@@ -8,7 +8,6 @@ import type { CompensatingNativeReturnClaimGate } from "./lib/compensating-nativ
 import { gatewayRetirementUninstaller, type GatewayRetirementUninstallPolicy } from "./lib/gateway-retirement-uninstaller.js";
 import type { SharedHeldReturnMaintenanceAdmin } from "@octogee/core/fleet-state";
 import { persistOperationCompletion } from "./legacy-migration-recovery.js";
-import type { HobbyCheckpointPod } from "./helm-runner.js";
 import { installDefaultUserEntitlements, userEntitlements } from "@octogee/shared/types/user-entitlements";
 import { createUserActivationRollRecoveryOwner } from './user-activation-roll-recovery-owner.js';
 import { hasUserActivationTargetRollback, readUserActivationRollRecoveryCustody } from './user-activation-roll-recovery.js';
@@ -104,7 +103,6 @@ import { createGatewayRuntimeConfigPreparer } from "./gateway-runtime-config.js"
 import {
   projectGatewayDesiredRootForGateway,
   type GatewayRuntimeDoc,
-  hasFreshReadyKubernetesObservation,
   type ReleasePayload,
 } from "@octogee/shared/types/gateway-releases";
 import {
@@ -963,15 +961,8 @@ async function syncDurableRuntimeDependencies(
 type VmRuntimeIdentity = Pick<FleetRegistryRecord, "runtime" | "vm" | "vmImages">;
 type ConvergingGatewayRuntime = GatewayRuntimeDoc & VmRuntimeIdentity & Pick<FleetRegistryRecord, "vmHome">;
 
-type ResolveHobbyCheckpointPod = (input: {
-  store: PlatformStateStore;
-  gateway: DurableGateway;
-  artifact: ReleasePayload;
-}) => Promise<HobbyCheckpointPod | undefined>;
-
 interface GatewayConvergencePassDeps {
   store: PlatformStateStore;
-  resolveHobbyCheckpointPod?: ResolveHobbyCheckpointPod;
   requiresInitialGatewayRelease?: RequiresInitialGatewayRelease;
   retirementUninstallPolicy?: GatewayRetirementUninstallPolicy;
   assertVmPauseNotPending?: (gatewayId: string, ownerUid?: string) => void;
@@ -1060,7 +1051,6 @@ function reconcileGatewaySurgeHandoff(input: {
   pendingArtifact: ReleasePayload | null;
   helmObserved: ObservedHelmInstance | null;
   prelaunchRefresh: boolean;
-  hobbyCheckpoint?: HobbyCheckpointPod;
 }): Promise<SurgeUserHandoffResult> {
   const {
     passDeps,
@@ -1083,9 +1073,8 @@ function reconcileGatewaySurgeHandoff(input: {
     gatewayId: gateway.gatewayId,
     desiredImageTag: input.readyImageTag,
     requiresUserMigration: !input.prelaunchRefresh && requiresSurgeUserMigration(gateway),
-    isolatedGateway: isIsolatedGateway(gateway) || (gateway.gatewayClass === "isolated" && input.hobbyCheckpoint?.slotId === gateway.gatewayId),
+    isolatedGateway: isIsolatedGateway(gateway),
     ...(isResumingIsolatedPod(gateway, input.runtime) ? { resumingIsolatedPod: true } : {}),
-    ...(input.hobbyCheckpoint?.mode === "cold" ? { desiredCheckpointRelease: gateway.desiredRelease } : {}),
     ownerlessOperatorPrewarm: false,
     ...(recoverSharedPodAfter === undefined ? {} : { recoverSharedPodAfter }),
     ...(supersedingImageTag ? { supersedingImageTag } : {}),
@@ -1178,7 +1167,6 @@ type GatewayConvergenceRefinement = {
   helmObserved: ObservedHelmInstance | null;
   desiredChartFingerprint?: string;
   desiredDeploymentIntentFingerprint?: string;
-  desiredOpts?: Pick<GatewayUpsertOpts, "hobbyCheckpoint"> | null;
   action: GatewayConvergenceAction;
 };
 
@@ -1226,7 +1214,6 @@ async function refineServingGatewayConvergence(input: GatewayConvergenceRefineme
     pendingArtifact,
     helmObserved,
     prelaunchRefresh,
-    hobbyCheckpoint: input.desiredOpts?.hobbyCheckpoint,
   });
   if (prelaunchRefresh && handoff.prelaunchHeld) {
     return { kind: "mark-live", prelaunchRefresh: true };
@@ -1365,8 +1352,6 @@ async function convergeAvailableGateway(
     instance,
   });
   const desiredOpts = desiredIntent?.opts ?? null;
-  const liveAdmission = await beginLiveStandbyAdmission(passDeps, { gateway, artifact, runtime, desiredOpts });
-  if (liveAdmission === "deferred") return;
   const desiredChartFingerprint = desiredOpts?.chartFingerprint;
   const desiredDeploymentIntentFingerprint = desiredIntent?.comparisonFingerprint;
   const initialAction = planGatewayConvergence({
@@ -1387,11 +1372,10 @@ async function convergeAvailableGateway(
     helmObserved,
     desiredChartFingerprint,
     desiredDeploymentIntentFingerprint,
-    desiredOpts,
     action: initialAction,
   });
   await applyGatewayConvergenceAction(passDeps, {
-    gateway, artifact, runtime, desiredOpts, helmObserved, desiredDeploymentIntentFingerprint, liveAdmission, action,
+    gateway, artifact, runtime, desiredOpts, helmObserved, desiredDeploymentIntentFingerprint, action,
   });
 }
 
@@ -1404,11 +1388,10 @@ async function applyGatewayConvergenceAction(
     desiredOpts: GatewayUpsertOpts | null;
     helmObserved: ObservedHelmInstance | null;
     desiredDeploymentIntentFingerprint: string | undefined;
-    liveAdmission: Awaited<ReturnType<typeof beginLiveStandbyAdmission>>;
     action: GatewayConvergenceAction;
   },
 ): Promise<void> {
-  const { gateway, artifact, runtime, desiredOpts, liveAdmission, action } = input;
+  const { gateway, artifact, runtime, desiredOpts, action } = input;
   switch (action.kind) {
     case "steady":
       return;
@@ -1421,7 +1404,6 @@ async function applyGatewayConvergenceAction(
       await uninstallGateway(passDeps, gateway);
       return;
     case "upsert":
-      if (liveAdmission === "admitted") return;
       await upsertGateway(passDeps, {
         gateway,
         artifact,
@@ -1573,26 +1555,6 @@ function readPendingGatewayArtifact(store: PlatformStateStore, gateway: DurableG
     : null;
 }
 
-async function beginLiveStandbyAdmission(
-  passDeps: GatewayConvergencePassDeps,
-  input: { gateway: DurableGateway; artifact: ReleasePayload | null; runtime: ConvergingGatewayRuntime | undefined; desiredOpts: GatewayUpsertOpts | null },
-): Promise<"ordinary" | "deferred" | "admitted"> {
-  const { desiredOpts, gateway, artifact, runtime } = input;
-  if (desiredOpts?.hobbyCheckpoint?.mode !== "live") return "ordinary";
-  const retained = desiredOpts.hobbyCheckpoint.livePod;
-  if (artifact && retained?.retainedImageRecovery) {
-    if (!(await gatewayRuntimeMutationAllowed(passDeps.store, gateway.gatewayId))) return "deferred";
-    await passDeps.helm.upsertInstance({ ...desiredOpts, ...runtimeUserIdentity(gateway) });
-    if (gateway.liveRelease !== gateway.desiredRelease || runtime?.lifecycle !== "serving") {
-      await markGatewayLive(passDeps, gateway, artifact, false, { retainedPodUid: retained.podUid });
-    }
-    return "deferred";
-  }
-  if (gateway.liveRelease !== null) return "ordinary";
-  await upsertGateway(passDeps, { ...input, replicas: 1 });
-  return runtime ? "admitted" : "deferred";
-}
-
 async function uninstallGateway(
   passDeps: GatewayConvergencePassDeps,
   gateway: DurableGateway,
@@ -1611,13 +1573,10 @@ async function ensureGatewayPodHome(
 ): Promise<void> {
   const { gateway, isolatedPod, desiredOpts, replicas } = input;
   if (desiredOpts.ephemeralHomeGiB !== undefined) {
-    if (!isolatedPod || desiredOpts.hobbyCheckpoint) throw new Error(`gateway ${gateway.gatewayId}: ephemeral home requires an ordinary isolated Pod`);
+    if (!isolatedPod) throw new Error(`gateway ${gateway.gatewayId}: ephemeral home requires an ordinary isolated Pod`);
     return;
   }
-  if (desiredOpts.hobbyCheckpoint && !isolatedPod) {
-    throw new Error(`Hobby checkpoint ${gateway.gatewayId} requires an isolated cluster runtime`);
-  }
-  if (!isolatedPod || replicas === 0 || desiredOpts.hobbyCheckpoint) return;
+  if (!isolatedPod || replicas === 0) return;
   await deps.ensureIsolatedPodHome({
     gatewayId: gateway.gatewayId,
     homeSizeGiB: await isolatedPodHomeSizeGiB(deps.store, gateway),
@@ -1679,7 +1638,7 @@ async function upsertGateway(
   await ensureGatewayPodHome(passDeps, { gateway, isolatedPod, desiredOpts, replicas });
   await helm.upsertInstance({
     ...desiredOpts,
-    ...(isolatedPod && !desiredOpts.hobbyCheckpoint ? { rollStrategy: "recreate" as const } : {}),
+    ...(isolatedPod ? { rollStrategy: "recreate" as const } : {}),
     ...(runtimeKind === "gce-vm" && replicas === 0 ? { deferVmPause: true } : {}),
     ...runtimeUserIdentity(gateway),
   });
@@ -1769,22 +1728,6 @@ function canPublishVmReadiness(input: {
   return prelaunchRefresh || !requiresSignedVmReadiness(root, runtime, artifact);
 }
 
-function retainedLivePodReady(
-  root: GatewayRoot, runtime: FleetRegistryRecord | null, podUid: string, imageTag: string, now: number,
-): boolean {
-  const observation = runtime?.kubernetes;
-  if (runtime?.runtime !== "cluster" || !observation || !root.builderSlug) return false;
-  if (![hasFreshReadyKubernetesObservation(runtime, now, GATEWAY_UNREACHABLE_AFTER_MS),
-    observation.totalPods === 1, observation.readyPods === 1, observation.pods?.length === 1,
-    observation.pods?.[0]?.uid === podUid].every(Boolean)) return false;
-  const heartbeat = runtime.heartbeat;
-  const heartbeatAt = heartbeat.lastHeartbeatAt;
-  if (heartbeatAt === null) return false;
-  return [heartbeat.status === "ready", heartbeatAt <= now, now - heartbeatAt <= GATEWAY_UNREACHABLE_AFTER_MS,
-    gatewayHeartbeatMatchesImageTag(heartbeat.version, imageTag), heartbeat.configuredBuilder?.state === "claimed",
-    heartbeat.mountedCustomers.length === 1, heartbeat.mountedCustomers[0] === root.builderSlug].every(Boolean);
-}
-
 export async function markHeldRebuildInstalled(
   { store, log }: Pick<GatewayConvergencePassDeps, "store" | "log">,
   gateway: DurableGateway,
@@ -1832,10 +1775,8 @@ export async function markGatewayLive(
   gateway: DurableGateway,
   artifact: ReleasePayload,
   prelaunchRefresh = false,
-  readiness?: ReadyVmObservation | { retainedPodUid: string },
+  vmReady?: ReadyVmObservation,
 ): Promise<void> {
-  const retained = readiness && "retainedPodUid" in readiness ? readiness : undefined;
-  const vmReady = readiness && "endpoint" in readiness ? readiness : undefined;
   const { store, log } = passDeps;
   const imageTag = gatewayImageFor(gateway, artifact).imageTag;
   const now = Date.now();
@@ -1845,7 +1786,6 @@ export async function markGatewayLive(
       root.runtimeRestartFence === undefined, root.retirementClaim == null].every(Boolean)) return false;
     const runtimePatch = markLiveRuntimePatch(gateway);
     const runtime = prelaunchRefresh || runtimePatch ? await transaction.fleetRegistry.get(gateway.gatewayId) : null;
-    if (retained && !retainedLivePodReady(root, runtime, retained.retainedPodUid, imageTag, now)) return false;
     const readyImageTag = expectedReadyImageTag(root, runtime, artifact);
     if (!readyImageTag || !canPublishVmReadiness({ gateway, root, runtime, artifact, readyImageTag, prelaunchRefresh, vmReady })) {
       log(`[converge-gateway] ${gateway.gatewayId} VM readiness identity changed; deferring release`);
@@ -1886,15 +1826,6 @@ function observedHelmInstance(
   };
 }
 
-function assertProvenCheckpointContinuation(gateway: DurableGateway, hobbyCheckpoint: HobbyCheckpointPod | undefined): void {
-  if (hobbyCheckpoint?.mode === "cold" && gateway.liveRelease === null) {
-    throw new Error(`Cannot continue checkpoint ${gateway.gatewayId} before its first live release`);
-  }
-  if (hobbyCheckpoint?.mode === "live" && gateway.desiredStatus !== "running") {
-    throw new Error(`Cannot reuse paused or draining live standby ${gateway.gatewayId}`);
-  }
-}
-
 function currentGatewaySettings(chartFingerprint: string) {
   return gatewayDeploymentSettings({
     namespace: NAMESPACE, environment: ENVIRONMENT_SETTINGS,
@@ -1903,7 +1834,7 @@ function currentGatewaySettings(chartFingerprint: string) {
 }
 
 async function prepareDesiredGatewayIntent(input: {
-  passDeps: Pick<GatewayConvergencePassDeps, "prepareGatewayConfig" | "chartFingerprint" | "store" | "resolveHobbyCheckpointPod">;
+  passDeps: Pick<GatewayConvergencePassDeps, "prepareGatewayConfig" | "chartFingerprint" | "store">;
   gateway: DurableGateway;
   artifact: ReleasePayload | null;
   instance: HelmInstancesMap[string] | undefined;
@@ -1911,18 +1842,15 @@ async function prepareDesiredGatewayIntent(input: {
   const { passDeps, gateway, artifact, instance } = input;
   if (!artifact || gateway.desiredStatus === "retired") return null;
   const prepared = await passDeps.prepareGatewayConfig(gateway);
-  const hobbyCheckpoint = await passDeps.resolveHobbyCheckpointPod?.({ store: passDeps.store, gateway, artifact });
-  assertProvenCheckpointContinuation(gateway, hobbyCheckpoint);
   const opts = gatewayUpsertOptsFromRelease({
     ...currentGatewaySettings(passDeps.chartFingerprint),
     gateway: prepared,
     artifact,
-    hobbyCheckpoint,
     replicas: gateway.desiredStatus === "paused" ? 0 : 1,
   });
   return {
     opts,
-    comparisonFingerprint: hobbyCheckpoint?.mode === "live" ? undefined : deploymentIntentFingerprintForComparison({
+    comparisonFingerprint: deploymentIntentFingerprintForComparison({
       desired: opts,
       observedChartFingerprint: instance?.chartFingerprint,
       observedDeploymentIntentFingerprint: instance?.deploymentIntentFingerprint,
