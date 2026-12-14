@@ -3,16 +3,13 @@ import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 
 type Step = { name?: string; uses?: string; run?: string; with?: Record<string, string> };
-type Job = { name?: string; needs?: string; if?: string; steps?: Step[] };
+type Job = { env?: Record<string, string>; name?: string; needs?: string; if?: string; steps?: Step[] };
 const read = (file: string) => parse(readFileSync(new URL(`../../.github/workflows/${file}`, import.meta.url), "utf8"));
 const buildMain = read("build-main.yml");
 const kindSmoke = read("kind-smoke.yml");
+const native: Job = read("kind-native.yml").jobs.native;
 const smokeJobs = kindSmoke.jobs as Record<string, Job>;
 const smokes = ["kind-smoke", "kind-isolated-smoke", "kind-upgrade-smoke"].map(name => smokeJobs[name]);
-const fleetInstalls = Object.values(smokeJobs)
-  .flatMap(job => job.steps ?? [])
-  .map(step => step.run ?? "")
-  .filter(run => run.includes("octogee-fleet@"));
 
 describe("Build main", () => {
   it("builds, publishes and scans images and runs no kind smoke", () => {
@@ -62,9 +59,16 @@ describe("Kind smoke", () => {
     expect(kindSmoke.env.OCTOGEE_FLEET_COMMIT).toMatch(/^[0-9a-f]{40}$/);
   });
 
-  it("installs that octogee-fleet commit in every job that drives the fleet", () => {
-    expect(fleetInstalls.length).toBeGreaterThan(1);
-    for (const run of fleetInstalls) expect(run).toContain("octogee-fleet@${OCTOGEE_FLEET_COMMIT}");
+  it("uses the same Fleet commit and toolchain for every smoke and native Kind check", () => {
+    expect(native.env?.OCTOGEE_FLEET_COMMIT).toBe(kindSmoke.env.OCTOGEE_FLEET_COMMIT);
+    for (const job of [...Object.values(smokeJobs), native]) {
+      const installs = job.steps?.filter(step => step.run?.includes("octogee-fleet@")) ?? [];
+      if (!smokes.includes(job) && job !== native && !installs.length) continue;
+      const setup = job.steps?.find(step => step.uses?.startsWith("actions/setup-go@"));
+      expect(setup?.with?.["go-version"]).toBe("1.27.5");
+      expect(installs).toHaveLength(1);
+      expect(installs[0].run).toContain("octogee-fleet@${OCTOGEE_FLEET_COMMIT}");
+    }
   });
 });
 

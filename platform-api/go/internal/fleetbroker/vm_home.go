@@ -16,9 +16,21 @@ import (
 
 type vmHomeScope struct {
 	bound                 middleware.BoundTenant
+	parkAt                int64
 	owner, slug, promoted string
 	restore               *VmHomeCheckpoint
 	now                   time.Time
+}
+
+func requestedPark(root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord) int64 {
+	if root.DesiredStatus != "paused" || root.RetireAfter != nil || root.RetirementClaim != nil || root.RuntimeRestartFence != nil || root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease {
+		return 0
+	}
+	at, valid := integer(rt.VMHome["parkRequestedAt"])
+	if !valid || at <= 0 || !sameInt(rt.VMHome["checkpointRequestedAt"], at) || rt.VM["status"] != "RUNNING" || rt.VMInstance["ownerUid"] != str(root.OwnerUID) || rt.VMInstance["builderSlug"] != str(root.BuilderSlug) || rt.VMHome["durableRebuildCandidate"] != nil {
+		return 0
+	}
+	return at
 }
 
 func loadHomeScope(w http.ResponseWriter, r *http.Request, d FleetDeps, download bool) (vmHomeScope, map[string]any, bool) {
@@ -43,11 +55,12 @@ func loadHomeScope(w http.ResponseWriter, r *http.Request, d FleetDeps, download
 		return fail(403, "forbidden")
 	}
 	normal := root.DesiredStatus == "running" && root.RetireAfter == nil && root.RetirementClaim == nil
+	parking := !download && root.DesiredStatus == "paused"
 	if b.FinalHomeCheckpoint {
 		if download || root.DesiredStatus != "retired" {
 			return fail(403, "forbidden")
 		}
-	} else if !normal {
+	} else if !normal && !parking {
 		return fail(403, "forbidden")
 	}
 	rt, err := d.Store.GetFleetRegistry(r.Context(), b.GatewayID)
@@ -58,6 +71,30 @@ func loadHomeScope(w http.ResponseWriter, r *http.Request, d FleetDeps, download
 		return fail(403, "forbidden")
 	}
 	s = vmHomeScope{bound: b, owner: str(root.OwnerUID), slug: slug, now: time.Now()}
+	if parking {
+		// The guest stays up just long enough to acknowledge Fleet's park request.
+		s.parkAt = requestedPark(root, rt)
+		if s.parkAt == 0 {
+			return fail(403, "forbidden")
+		}
+		acked := sameInt(rt.VMHome["checkpointAcknowledgedAt"], s.parkAt)
+		switch r.URL.Path {
+		case "/computer-home/checkpoint-url":
+			if acked {
+				return fail(409, "checkpoint_already_complete")
+			}
+		case "/computer-home/commit":
+			if !sameInt(body["requestedAt"], s.parkAt) || acked && body["name"] != asObject(rt.VMHome["lastCheckpoint"])["name"] {
+				return fail(409, "checkpoint_request_changed")
+			}
+		case "/computer-home/prune":
+			if !acked {
+				return fail(403, "forbidden")
+			}
+		default:
+			return fail(403, "forbidden")
+		}
+	}
 	if d.Now != nil {
 		s.now = d.Now()
 	}
@@ -152,6 +189,9 @@ func (s vmHomeScope) record(ctx context.Context, store FleetBrokerStore, cp VmHo
 		}
 		if user == nil || root == nil || str(root.OwnerUID) != s.owner || str(root.BuilderSlug) != s.slug || rt == nil || str(rt.Runtime) != "gce-vm" || rt.VM["instanceId"] != s.bound.PodUID || candidatePreparing(rt) {
 			return errors.New("vm home owner changed")
+		}
+		if s.parkAt != 0 && requestedPark(root, rt) != s.parkAt {
+			return errors.New("park checkpoint changed")
 		}
 		previous := stringField(asObject(rt.VMHome["lastCheckpoint"]), "name")
 		current, accepted := integer(rt.VMHome["checkpointAcknowledgedAt"])
@@ -256,6 +296,12 @@ func handleComputerHomeDownloadURL(w http.ResponseWriter, r *http.Request, d Fle
 func handleComputerHomePrune(w http.ResponseWriter, r *http.Request, d FleetDeps) {
 	s, _, ok := loadHomeScope(w, r, d, false)
 	if !ok {
+		return
+	}
+	if s.parkAt != 0 {
+		// The agent asks to prune after every commit. Defer maintenance until
+		// a running checkpoint rather than deleting objects during suspension.
+		server.WriteJSON(w, 200, map[string]any{"deleted": 0})
 		return
 	}
 	cur, err := d.VmHome.ReadCurrent(r.Context(), VmHomeCurrentPath(s.slug))
