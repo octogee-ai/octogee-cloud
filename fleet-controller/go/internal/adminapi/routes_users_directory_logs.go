@@ -5,13 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
-	"github.com/octogee-ai/octogee-cloud/core/go/usageledger"
 )
 
 type UserProvisioningClient interface {
@@ -23,171 +21,6 @@ type UserProvisioningClient interface {
 
 type LogEntriesSource interface {
 	List(ctx context.Context, filter, orderBy string, pageSize int, pageToken string) (entries []any, nextToken string, err error)
-}
-
-func summarizeUser(u platformstate.PlatformUserRecord, acc *platformstate.UserAccountRecord, summary *usageledger.OwnerUsageSummary) map[string]any {
-	slug := ptrStringValue(u.Slug)
-	var email string
-	if acc != nil {
-		email = acc.Email
-	}
-	var gatewayID any
-	if u.Gateway != nil && u.Gateway.GatewayID != "" {
-		gatewayID = u.Gateway.GatewayID
-	}
-	provStatus := u.OpenClaw.Status
-	if provStatus == "" {
-		provStatus = u.Provisioning.Status
-	}
-	if provStatus == "" {
-		provStatus = "unknown"
-	}
-	var totalTokens int64
-	var reqCount int64
-	var costUSD float64
-	if summary != nil {
-		totalTokens = summary.Lifetime.TotalTokens
-		reqCount = summary.Lifetime.RequestCount
-		costUSD = summary.Lifetime.CostUsd
-	}
-	return map[string]any{
-		"uid":                 u.UID,
-		"slug":                slug,
-		"email":               email,
-		"role":                u.Role,
-		"admitted":            u.Admitted,
-		"gatewayId":           gatewayID,
-		"provisioningStatus":  provStatus,
-		"mattermostConnected": u.MattermostUserID != nil && *u.MattermostUserID != "",
-		"brokerTotalTokens":   totalTokens,
-		"requestCount":        reqCount,
-		"costUsd":             costUSD,
-		"createdAt":           u.CreatedAt,
-		"spend":               map[string]any{"needsAttention": false},
-	}
-}
-
-func handleListUsers(deps *ServerDeps) http.HandlerFunc {
-	validThrottle := map[string]bool{"all": true, "throttled": true, "ok": true, "warning": true}
-	return func(w http.ResponseWriter, r *http.Request) {
-		ctx := r.Context()
-		pageSize := parseIntQuery(r, "pageSize", 25, 1, 100)
-		cursor := r.URL.Query().Get("cursor")
-		throttle := r.URL.Query().Get("throttle")
-		if throttle == "" {
-			throttle = "all"
-		}
-		if !validThrottle[throttle] {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Unknown throttle filter"})
-			return
-		}
-		search := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("search")))
-
-		users, err := deps.Store.Users.ListAll(ctx)
-		if err != nil {
-			writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
-			return
-		}
-		accs, err := deps.Store.UserAccounts.ListAll(ctx)
-		if err != nil {
-			writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
-			return
-		}
-		accMap := make(map[string]platformstate.UserAccountRecord, len(accs))
-		for _, a := range accs {
-			accMap[a.UID] = a
-		}
-
-		sort.Slice(users, func(i, j int) bool { return users[i].UID < users[j].UID })
-		var items []map[string]any
-		pastCursor := cursor == ""
-		for _, u := range users {
-			if !pastCursor {
-				if u.UID == cursor {
-					pastCursor = true
-				}
-				continue
-			}
-			var accPtr *platformstate.UserAccountRecord
-			if a, ok := accMap[u.UID]; ok {
-				cp := a
-				accPtr = &cp
-			}
-			var sum *usageledger.OwnerUsageSummary
-			if deps.UsageLedger != nil {
-				if s, sErr := deps.UsageLedger.ReadOwnerUsageSummary(ctx, u.UID, deps.Now().UnixMilli()); sErr == nil {
-					sum = &s
-				}
-			}
-			summary := summarizeUser(u, accPtr, sum)
-			if search != "" {
-				hay := strings.ToLower(u.UID + " " + ptrStringValue(u.Slug) + " " + asString(summary["email"]))
-				if !strings.Contains(hay, search) {
-					continue
-				}
-			}
-			items = append(items, summary)
-			if len(items) > pageSize {
-				break
-			}
-		}
-		if !pastCursor && cursor != "" {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Unknown cursor"})
-			return
-		}
-		hasMore := len(items) > pageSize
-		if hasMore {
-			items = items[:pageSize]
-		}
-		var nextCursor any
-		if hasMore && len(items) > 0 {
-			nextCursor = items[len(items)-1]["uid"]
-		}
-		if items == nil {
-			items = []map[string]any{}
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"items":       items,
-			"nextCursor":  nextCursor,
-			"hasMore":     hasMore,
-			"total":       len(users),
-			"generatedAt": deps.Now().UTC().Format(time.RFC3339Nano),
-		})
-	}
-}
-
-func handleUsersStats(deps *ServerDeps) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		ctx := r.Context()
-		users, err := deps.Store.Users.ListAll(ctx)
-		if err != nil {
-			writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
-			return
-		}
-		incomplete := 0
-		var totalCost float64
-		for _, u := range users {
-			st := u.OpenClaw.Status
-			if st == "" {
-				st = u.Provisioning.Status
-			}
-			if st != "complete" {
-				incomplete++
-			}
-			if deps.UsageLedger != nil {
-				if s, sErr := deps.UsageLedger.ReadOwnerUsageSummary(ctx, u.UID, deps.Now().UnixMilli()); sErr == nil {
-					totalCost += s.Lifetime.CostUsd
-				}
-			}
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"totalUsers":             len(users),
-			"incompleteProvisioning": incomplete,
-			"totalCostUsd":           float64(int64(totalCost*100+0.5)) / 100.0,
-			"needsAttention":         0,
-			"generatedAt":            deps.Now().UTC().Format(time.RFC3339Nano),
-		})
-	}
 }
 
 func handleGetUserDetail(deps *ServerDeps) http.HandlerFunc {
@@ -207,51 +40,73 @@ func handleGetUserDetail(deps *ServerDeps) http.HandlerFunc {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "User not found"})
 			return
 		}
-		acc, _ := deps.Store.UserAccounts.Get(ctx, uid)
-		var sum *usageledger.OwnerUsageSummary
-		if deps.UsageLedger != nil {
-			if s, sErr := deps.UsageLedger.ReadOwnerUsageSummary(ctx, uid, deps.Now().UnixMilli()); sErr == nil {
-				sum = &s
+		now := deps.Now().UnixMilli()
+		summaries, err := directorySummaries(ctx, deps, []platformstate.PlatformUserRecord{*user}, now)
+		if err != nil {
+			directoryFailure(w, err)
+			return
+		}
+		summary := summaries[0]
+		cred, err := deps.Store.Secrets.GetModelCredential(ctx, uid)
+		if err != nil {
+			directoryFailure(w, err)
+			return
+		}
+		workspaces, err := deps.Store.Workspaces.ListByOwner(ctx, uid)
+		if err != nil {
+			directoryFailure(w, err)
+			return
+		}
+		history, models, err := directoryHistory(ctx, deps.Store, uid, now)
+		if err != nil {
+			directoryFailure(w, err)
+			return
+		}
+		var channelID *string
+		if user.Slug != nil {
+			channel, e := deps.Store.Workspaces.GetChannel(ctx, platformstate.WorkspaceChannelScope{WorkspaceSlug: *user.Slug}, "coach-dm")
+			if e != nil {
+				directoryFailure(w, e)
+				return
+			}
+			if channel != nil {
+				channelID = channel.MattermostChannelID
 			}
 		}
-		cred, _ := deps.Store.Secrets.GetModelCredential(ctx, uid)
-		credActive := cred != nil && cred.Active
-		workspaces, _ := deps.Store.Workspaces.ListByOwner(ctx, uid)
-		summary := summarizeUser(*user, acc, sum)
-
-		var gatewayOut any
+		var profile *string
 		if user.Gateway != nil {
-			gatewayOut = user.Gateway
+			profile = directoryString(user.Gateway.GatewayProfile)
+		}
+		managedBy := user.OpenClaw.ManagedBy
+		if managedBy == "" {
+			managedBy = "cowboy"
+		}
+		lifecycle := user.AccountLifecycle
+		if lifecycle == nil {
+			lifecycle = &platformstate.AccountLifecycle{Status: "active"}
+		}
+		status := ptrStringValue(summary.ProvisioningStatus)
+		if status == "" {
+			status = "unknown"
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"summary":          summary,
-			"accountLifecycle": user.AccountLifecycle,
+			"accountLifecycle": lifecycle,
 			"usage": map[string]any{
-				"brokerTotalTokens":        summary["brokerTotalTokens"],
-				"requestCount":             summary["requestCount"],
-				"costUsd":                  summary["costUsd"],
-				"lastActive":               nil,
-				"selfReportedTokens":       0,
-				"selfReportedInteractions": 0,
+				"brokerTotalTokens": summary.BrokerTotalTokens, "requestCount": summary.RequestCount,
+				"costUsd": summary.CostUSD, "lastActive": summary.LastActive,
+				"selfReportedTokens": nil, "selfReportedInteractions": nil,
 			},
-			"modelCredential": cred,
-			"byot":            map[string]any{"active": credActive},
+			"modelCredential": directoryCredential(cred),
+			"byot":            map[string]any{"active": summary.ByotActive},
 			"provisioning": map[string]any{
-				"status":          summary["provisioningStatus"],
-				"slug":            ptrStringValue(user.Slug),
-				"activatedAgents": user.Agents.ActivatedAgents,
-				"provisionedAt":   user.OpenClaw.ProvisionedAt,
+				"status": status, "slug": summary.Slug,
+				"activatedAgents": user.Agents.ActivatedAgents, "provisionedAt": directoryISO(user.OpenClaw.ProvisionedAt),
 			},
-			"placement": map[string]any{
-				"gateway":         gatewayOut,
-				"activationLease": user.ActivationLease,
-			},
+			"placement":  map[string]any{"managedBy": managedBy, "gatewayId": summary.GatewayID, "gatewayProfile": profile},
 			"computer":   user.Home.Computer,
-			"mattermost": map[string]any{"connected": user.MattermostUserID != nil, "userId": user.MattermostUserID},
-			"workspaces": workspaces,
-			"usageLogs":  []any{},
-			"modelCosts": map[string]any{},
-			"createdAt":  user.CreatedAt,
+			"mattermost": map[string]any{"connected": summary.MattermostConnected, "userId": user.MattermostUserID, "username": summary.MattermostUsername, "channelId": channelID},
+			"workspaces": workspaces, "usageLogs": history, "modelCosts": models, "createdAt": summary.CreatedAt,
 		})
 	}
 }
@@ -397,16 +252,6 @@ func handleGetUserBrokerDiagnostics(deps *ServerDeps) http.HandlerFunc {
 			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"windows": windows})
-	}
-}
-
-func handleListUserArchives(deps *ServerDeps) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"archives":    []any{},
-			"summary":     map[string]any{"archiveCount": 0, "totalCostUsd": 0, "totalTokens": 0, "requestCount": 0},
-			"generatedAt": deps.Now().UTC().Format(time.RFC3339Nano),
-		})
 	}
 }
 
