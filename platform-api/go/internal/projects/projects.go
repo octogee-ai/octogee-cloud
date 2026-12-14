@@ -346,6 +346,7 @@ func proveGithubRepoReachable(ctx context.Context, store ProjectsStore, gh *Gith
 
 func NewProjectsHandler(deps ProjectsDeps) http.Handler {
 	mux := http.NewServeMux()
+	mountMembers(mux, deps)
 	gh := deps.Github
 	if gh == nil {
 		gh = NewGithubClient(nil)
