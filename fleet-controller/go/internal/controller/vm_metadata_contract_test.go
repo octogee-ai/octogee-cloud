@@ -57,7 +57,7 @@ func TestFirstVMMetadataCoversGuestAgentAttributes(t *testing.T) {
 	uid := "UidA"
 	root := platformstate.GatewayRoot{GatewayID: "b-x", OwnerUID: &uid}
 	rt := &platformstate.FleetRegistryRecord{VMSpec: map[string]any{
-		"zones": []any{"us-west1-b"}, "serviceAccountEmail": "gateway@project.iam.gserviceaccount.com", "subnetwork": "subnet",
+		"zones": []any{"us-west1-b"}, "serviceAccountEmail": "fixture", "subnetwork": "subnet",
 		"desktop": "omarchy", "homeDiskSizeGb": float64(30), "bootDiskType": "pd-ssd", "diskSizeGb": float64(20),
 		"machineType": "e2-standard-4", "provisioningModel": "SPOT",
 	}}
