@@ -261,6 +261,9 @@ func (d *deploymentReconciler) tick(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("%s: %w", root.GatewayID, err))
 		}
 	}
+	if err := d.syncEdgeIngress(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("fleet ingress: %w", err))
+	}
 	if err := d.publishVMRoutes(ctx); err != nil {
 		errs = append(errs, err)
 	}

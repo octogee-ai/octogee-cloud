@@ -264,6 +264,11 @@ func ResourcePath(apiVersion, kind, namespace, name string) (string, error) {
 		if apiVersion == "" {
 			prefix = "/apis/batch/v1"
 		}
+	case "Ingress":
+		plural = "ingresses"
+		if apiVersion == "" {
+			prefix = "/apis/networking.k8s.io/v1"
+		}
 	case "NetworkPolicy":
 		plural = "networkpolicies"
 		if apiVersion == "" {
