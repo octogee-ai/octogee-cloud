@@ -231,6 +231,20 @@ func testAutomaticSharedExecution(t *testing.T, d *deploymentReconciler, op plat
 	if !activated || op.Status != "succeeded" || op.CutoverCommittedAt == nil || op.RestoreAttempt["phase"] != "acknowledged" {
 		t.Fatal("incomplete", op.Output)
 	}
+	rows, e := db.Gateways.ListAssignments(ctx, to, 0)
+	check(e)
+	pins := []string{slug}
+	check(d.checkCompletedImports(ctx, to, pods[1].UID, rows, pins, "next-user"))
+	for _, bad := range []struct {
+		pod, uid string
+		pins     []string
+	}{
+		{"replaced", "next-user", pins}, {pods[1].UID, uid, pins}, {pods[1].UID, "next-user", []string{slug, slug}}, {pods[1].UID, "next-user", []string{"unknown"}},
+	} {
+		if d.checkCompletedImports(ctx, to, bad.pod, rows, bad.pins, bad.uid) == nil {
+			t.Fatal("unverified import accepted")
+		}
+	}
 	endpoints[from] = pods[0]
 	testSharedCompensation(t, d, original, pods[0])
 }

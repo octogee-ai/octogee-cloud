@@ -244,3 +244,9 @@ func (c *SurgeRuntimeClient) ResumeOwnedPod(ctx context.Context, at MoveEndpoint
 	}
 	return nil
 }
+
+// BoundImportPins requires a matching pod identity on both health responses.
+// Callers must independently prove each receipt and assignment.
+func (h *SurgePodHealth) BoundImportPins() bool {
+	return h.boundToPod && h.Status == "ready" && h.HandoffReleased && h.TerminalTarget == nil && len(h.MigratingIn) > 0
+}
