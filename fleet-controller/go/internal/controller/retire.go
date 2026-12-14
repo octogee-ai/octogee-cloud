@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
@@ -257,7 +258,12 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 			return ctx.Err()
 		}
 		if d.emit != nil {
-			d.emit("[retire-gateway] " + stage + " failed")
+			body, _ := json.Marshal(map[string]any{
+				"schema": "octogee.retirement.v1", "severity": "ERROR", "recordType": "retirement_failed",
+				"message": "[retire-gateway] " + stage + " failed", "gatewayId": textField(op.Input, "gatewayId"),
+				"stage": stage, "operationId": op.ID,
+			})
+			d.emit(string(body))
 		}
 		return d.store.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "failed", "error": err.Error(), "completedAt": now(), "lastProgressAt": now()}, opFence(op))
 	}

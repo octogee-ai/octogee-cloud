@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 	"net/http"
 	"net/http/httptest"
@@ -47,6 +48,7 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
 	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
 	t.Run("telemetry", func(t *testing.T) { testFleetTelemetry(t, db) })
+	t.Run("stall", func(t *testing.T) { testStallObserver(t, db) })
 	t.Run("vm-git-holders", func(t *testing.T) { testLiveVMGitHolders(t, db) })
 	t.Run("account-erasure", func(t *testing.T) { testAccountErasure(t, db) })
 	t.Run("retired-vm", func(t *testing.T) { testEraseRetiredVM(t, db) })
@@ -107,6 +109,19 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	if op == nil || op.Status != "running" {
 		t.Fatalf("missing heartbeat accepted: %+v", op)
 	}
+	// Leadership changed while waiting for a heartbeat. The journal worker
+	// resumes the original claim, including its resource locks.
+	oldClaim := *op.StartedAt
+	leaderAt := oldClaim + 1
+	_, err = loops.ResumeOrphanedOperations(ctx, loops.ResumeOrphanedDeps{Store: db, ControllerStartedAt: leaderAt})
+	check(err)
+	_, err = loops.RunStuckOpReaperTick(ctx, loops.ReaperDeps{Store: db, Now: func() time.Time { return time.UnixMilli(leaderAt).Add(time.Hour) }})
+	check(err)
+	op, err = db.Journal.GetOperation(ctx, opID)
+	check(err)
+	if op.Status != "running" || op.StartedAt == nil || *op.StartedAt != oldClaim {
+		t.Fatal("lost add-gateway claim on takeover")
+	}
 	check(db.FleetRegistry.RecordHeartbeat(ctx, to, map[string]any{"version": "build", "status": "ready"}))
 	now = time.Now().Add(time.Second)
 	check(d.operationTick(ctx))
@@ -115,6 +130,7 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	if op.Status != "succeeded" || op.CompletedAt == nil || len(op.Steps) != 1 {
 		t.Fatalf("missing terminal result: %+v", op)
 	}
+	t.Run("process-restart", func(t *testing.T) { testProcessRestart(t, db, to) })
 	// Kind installs just a sizing profile before the first operator move.
 	check(db.Config.PatchOrchestrator(ctx, map[string]any{"sizingProfiles": map[string]any{"small": map[string]any{"isolation": "isolated", "sizingTier": "s", "computer": map[string]any{"runtime": "cluster", "homeSizeGiB": 2}}}}, ""))
 	t.Run("pod-home", func(t *testing.T) { testPodHome(t, db) })

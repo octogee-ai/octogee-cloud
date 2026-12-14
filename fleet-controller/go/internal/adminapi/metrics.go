@@ -23,8 +23,9 @@ type StalledOperationSample struct {
 }
 
 type GatewayHealthSample struct {
-	GatewayID         string
-	AvailableReplicas int
+	InitialProvisioning bool
+	GatewayID           string
+	AvailableReplicas   int
 }
 
 type VMDiskUsageSample struct {
@@ -70,6 +71,7 @@ type MetricsRegistry struct {
 	reconcileFail          int64
 	lastSuccessMs          *int64
 	gatewayHealth          []GatewayHealthSample
+	gatewayFailures        []string
 	vmDiskUsage            []VMDiskUsageSample
 	configRoll             map[string]int64
 	disruptionObservations map[string]int64
@@ -94,6 +96,7 @@ func (m *MetricsRegistry) Reset() {
 	m.reconcileFail = 0
 	m.lastSuccessMs = nil
 	m.gatewayHealth = nil
+	m.gatewayFailures = nil
 	m.vmDiskUsage = nil
 	m.configRoll = map[string]int64{}
 	m.disruptionObservations = map[string]int64{}
@@ -129,6 +132,26 @@ func (m *MetricsRegistry) RecordConfigRoll(sample ConfigRollSample) {
 	m.configRoll[key]++
 }
 
+// Clear the last leader snapshot without resetting process counters or
+// detaching the provisioning metrics source when a replica loses its lease.
+func (m *MetricsRegistry) ClearLeaderGauges() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lastSuccessMs = nil
+	m.gatewayHealth, m.gatewayFailures, m.vmDiskUsage = nil, nil, nil
+	m.stalledOperations, m.placementAutomation = nil, nil
+	m.disruptionLastObserved = nil
+	m.disruptionSnapshot = DisruptionSnapshotSample{}
+}
+
+func (m *MetricsRegistry) RecordGatewayFailures(ids []string) {
+	ordered := append([]string(nil), ids...)
+	sort.Strings(ordered)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.gatewayFailures = ordered
+}
+
 func (m *MetricsRegistry) RecordGatewayHealth(samples []GatewayHealthSample) {
 	copied := make([]GatewayHealthSample, len(samples))
 	for i, s := range samples {
@@ -137,8 +160,9 @@ func (m *MetricsRegistry) RecordGatewayHealth(samples []GatewayHealthSample) {
 			avail = 0
 		}
 		copied[i] = GatewayHealthSample{
-			GatewayID:         s.GatewayID,
-			AvailableReplicas: avail,
+			GatewayID:           s.GatewayID,
+			AvailableReplicas:   avail,
+			InitialProvisioning: s.InitialProvisioning,
 		}
 	}
 	m.mu.Lock()
@@ -251,6 +275,7 @@ func (m *MetricsRegistry) Render() string {
 	reconcileFail := m.reconcileFail
 	lastSuccessMs := m.lastSuccessMs
 	gatewayHealth := append([]GatewayHealthSample(nil), m.gatewayHealth...)
+	failedIDs := append([]string(nil), m.gatewayFailures...)
 	vmDiskUsage := append([]VMDiskUsageSample(nil), m.vmDiskUsage...)
 	configRoll := make(map[string]int64, len(m.configRoll))
 	for k, v := range m.configRoll {
@@ -290,6 +315,16 @@ func (m *MetricsRegistry) Render() string {
 	b.WriteString("# TYPE glm_reconcile_last_success_timestamp_seconds gauge\n")
 	fmt.Fprintf(&b, "glm_reconcile_last_success_timestamp_seconds %.3f\n", lastSuccessSec)
 
+	b.WriteString("# HELP glm_gateway_reconcile_failed Gateway failed individual reconciliation in the latest sweep.\n# TYPE glm_gateway_reconcile_failed gauge\n")
+	for _, id := range failedIDs {
+		fmt.Fprintf(&b, "glm_gateway_reconcile_failed{gateway_id=\"%s\"} 1\n", escapePromLabel(id))
+	}
+	b.WriteString("# HELP glm_gateway_initial_provisioning Desired-running cluster gateway awaiting its first live release.\n# TYPE glm_gateway_initial_provisioning gauge\n")
+	for _, s := range gatewayHealth {
+		if s.InitialProvisioning {
+			fmt.Fprintf(&b, "glm_gateway_initial_provisioning{gateway_id=\"%s\"} 1\n", escapePromLabel(s.GatewayID))
+		}
+	}
 	b.WriteString("# HELP glm_gateway_available_replicas Available Kubernetes replicas for each desired-running gateway.\n")
 	b.WriteString("# TYPE glm_gateway_available_replicas gauge\n")
 	for _, s := range gatewayHealth {

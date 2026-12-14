@@ -260,6 +260,20 @@ func TestResolveGatewaySurfaceTargetPreservesDashboardLaunchAssetAndWsShape(t *t
 	}
 }
 
+func TestPublicGatewayPathShape(t *testing.T) {
+	for _, path := range []string{"openclaw/", "openclaw/assets/my%20icon.svg", "workspace/files?path=docs%2Fwelcome.md", "workspace/files?path=notes%2Etxt"} {
+		target, ok := ResolveGatewaySurfaceTarget("/g/fixture/"+path, "local", nil)
+		if !ok || target.Path != "/api/g/fixture/"+path {
+			t.Errorf("public path %q changed", path)
+		}
+	}
+	for _, component := range []string{"", "%2e", "%2E", "%2f", "%2F", "%5c", "%5C", `\`} {
+		if validGatewayTail([]string{"openclaw", "assets", component, "image.png"}) {
+			t.Errorf("accepted ambiguous asset segment %q", component)
+		}
+	}
+}
+
 func TestResolveGatewaySurfaceTargetNeverSelectsPreviewOrigin(t *testing.T) {
 	got, ok := ResolveGatewaySurfaceTarget("/g/walter-green/a1b2c3d4e5f6/", "staging", nil)
 	if !ok {
@@ -430,6 +444,30 @@ func TestRouterProxiesApiHttpRequestsWithInternalApiGPrefix(t *testing.T) {
 	}
 	if seenMethod != "POST" || seenURL != "/api/g/walter-blue/byosub/health" || seenBody != "hello" || seenHeader != "kept" {
 		t.Fatalf("upstream saw method=%q url=%q body=%q header=%q", seenMethod, seenURL, seenBody, seenHeader)
+	}
+}
+
+func TestRouterPreservesEscapedFilenameDots(t *testing.T) {
+	netSim := newPipeNetwork(t)
+	upstream := netSim.serve("assets:3001", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.RequestURI)
+	}))
+	router := NewRouter(RouterOptions{
+		Namespace: "fixture", TargetOriginForGateway: func(string, string) string { return "http://" + upstream },
+		DialContext: netSim.dialContext,
+	})
+	host := netSim.serve("router:3001", router)
+	client := netSim.httpClient()
+	for _, asset := range []string{"reports/v1%2E2.json", "openclaw/assets/icon%2esvg?ref=assets%2Fmain"} {
+		res, err := client.Get("http://" + host + "/g/fixture/" + asset)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(res.Body)
+		res.Body.Close()
+		if err != nil || res.StatusCode != 200 || string(body) != "/api/g/fixture/"+asset {
+			t.Fatalf("asset %q: status %d, upstream URI %q, error %v", asset, res.StatusCode, body, err)
+		}
 	}
 }
 

@@ -7,6 +7,23 @@ const prove=async function proveManagementHealth(attemptId, deps) {
         if (!/^[A-Za-z0-9_-]{1,128}$/.test(connection.bootId) || !await deps.ready()) throw new Error('management health identity unavailable');
         await connection.request('health', {});
         if (!connection.alive()) throw new Error('management health connection closed');
+        // The default invocation only probes health. An explicit, time-limited
+        // dispatch is bound to the boot observed before the journal fence.
+        if (process.argv.length > 3) {
+            const [mode, bootId, limit] = process.argv.slice(3);
+            if (mode !== 'restart' || bootId !== connection.bootId || !/^\d{1,16}$/.test(limit) ||
+                !Number.isSafeInteger(Number(limit)) || deps.now() > Number(limit)) {
+                throw new Error('restart boot identity or deadline changed');
+            }
+            const response = await connection.request('gateway.restart.request', {
+                reason: 'octogee.runtime-restart', skipDeferral: true
+            });
+            if (response?.ok !== true || response.restart?.ok !== true ||
+                !['scheduled', 'deferred', 'coalesced'].includes(response.status)) {
+                throw new Error('restart acknowledgement invalid');
+            }
+            return {version: 1, attemptId, beforeBootId: bootId, requested: true};
+        }
         return {
             version: 1,
             attemptId,

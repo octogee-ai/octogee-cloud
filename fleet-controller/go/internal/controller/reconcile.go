@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/convergence"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/heartbeat"
@@ -64,6 +66,7 @@ type deploymentReconciler struct {
 	registry                  *registryAuthority
 	releaseEnvironment        string
 	routesMu                  sync.Mutex
+	operationsMu              sync.Mutex
 	k8s                       *kube.Client
 	surge                     *surge.SurgeRuntimeClient
 	vm                        compute.VmClient
@@ -280,7 +283,7 @@ func (d *deploymentReconciler) modelKeyEnsurer() (*kube.ModelKeySecretEnsurer, e
 	}, nil
 }
 
-func (d *deploymentReconciler) tick(ctx context.Context, pending pendingReleases) error {
+func (d *deploymentReconciler) tick(ctx context.Context, pending pendingReleases, metrics *adminapi.MetricsRegistry, logger *servicelogger.Logger) error {
 	if d.cache == nil {
 		return errors.New("gateway convergence needs Kubernetes observation")
 	}
@@ -303,7 +306,12 @@ func (d *deploymentReconciler) tick(ctx context.Context, pending pendingReleases
 			return err
 		}
 	}
-	var errs []error
+	// Per-gateway waits and failures must not stop the fleet sweep clock.
+	failedIDs := []string{}
+	report := func(id, stage string, e error) {
+		failedIDs = append(failedIDs, id)
+		logger.Warn("gateway convergence failed", servicelogger.Fields{"gatewayId": id, "stage": stage, "error": e.Error()})
+	}
 	for _, root := range convergence.OrderGatewaysForConvergence(roots) {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -311,7 +319,7 @@ func (d *deploymentReconciler) tick(ctx context.Context, pending pendingReleases
 		release, _ := d.cache.ReadHelmRelease(helm.ReleaseNameForGateway(root.GatewayID))
 		if hold, err := d.holdPending(ctx, root, release, pending); hold {
 			if err != nil {
-				errs = append(errs, fmt.Errorf("%s pending Helm recovery: %w", root.GatewayID, err))
+				report(root.GatewayID, "pending-helm", err)
 			}
 			continue
 		}
@@ -324,14 +332,19 @@ func (d *deploymentReconciler) tick(ctx context.Context, pending pendingReleases
 		}
 		if keys != nil {
 			if _, err := keys.Sync(ctx, d.namespace, root.GatewayID, value(root.OwnerUID), root.GatewayClass == "isolated", func() error { return d.checkWrite(ctx, root) }); err != nil {
-				errs = append(errs, fmt.Errorf("%s model projection: %w", root.GatewayID, err))
+				report(root.GatewayID, "model-projection", err)
 				continue
 			}
 		}
 		if err := d.reconcile(ctx, root, current); err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", root.GatewayID, err))
+			report(root.GatewayID, "gateway", err)
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	metrics.RecordGatewayFailures(failedIDs)
+	var errs []error
 	if err := d.syncEdgeIngress(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("fleet ingress: %w", err))
 	}
