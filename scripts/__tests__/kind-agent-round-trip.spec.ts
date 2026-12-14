@@ -103,8 +103,7 @@ function send(socket: Sink, event: string, fields = {}) {
 function emitRun(socket: Sink, end = {}, input = "sent") {
   const runId = "run";
   send(socket, "agent", { runId, stream: "lifecycle", seq: 1, data: { phase: "start" } });
-  const content = "Coach prompt " + input;
-  send(socket, "session.message", { runId, message: { role: "user", content } });
+  sendPrompt(socket, "Coach prompt " + input);
   send(socket, "agent", { runId, stream: "lifecycle", seq: 3, data: { phase: "end" }, ...end });
 }
 
@@ -123,22 +122,29 @@ it("requires the selected conversation and an ordered, successful run for this e
   }
 });
 
+function sendPrompt(socket: Sink, content: string, sessionKey = KEY) {
+  send(socket, "session.message", {
+    sessionKey, messageId: "m1", messageSeq: 1,
+    message: { role: "user", content, timestamp: SENT_AT, idempotencyKey: "channel-turn-1", __openclaw: { id: "m1", seq: 1 } },
+  });
+}
+
 it.each([
-  ["transcript only", undefined, "run", true],
-  ["different transcript", undefined, "other", false],
-  ["envelope cannot override the transcript", "run", "other", false],
-  ["no identity", undefined, undefined, false],
-] as const)("matches the persisted prompt to the lifecycle run (%s)", (_, envelope, transcript, expected) => {
+  ["a channel prompt that carries no run ID", ["start", "prompt", "end"], true],
+  ["a prompt persisted before the run starts", ["prompt", "start", "end"], true],
+  ["a run that ended before the prompt", ["start", "end", "prompt"], false],
+  ["a prompt in another conversation", ["start", "other-prompt", "end"], false],
+] as const)("credits the run that ends after this prompt in the same conversation (%s)", (_, order, expected) => {
   const socket = { onmessage: (_message: { data: string }) => {}, close() {} };
   const proof = observeActivity(socket, KEY);
   send(socket, "activity.ready");
   proof.arm("fresh-reference");
-  send(socket, "agent", { runId: "run", stream: "lifecycle", seq: 1, data: { phase: "start" } });
-  send(socket, "session.message", {
-    runId: envelope,
-    message: { role: "user", content: "Coach prompt fresh-reference", __openclaw: { id: "m1", seq: 1, runId: transcript } },
-  });
-  send(socket, "agent", { runId: "run", stream: "lifecycle", seq: 2, data: { phase: "end" } });
+  for (const step of order) {
+    if (step === "start") send(socket, "agent", { runId: "run", stream: "lifecycle", seq: 1, data: { phase: "start" } });
+    if (step === "end") send(socket, "agent", { runId: "run", stream: "lifecycle", seq: 2, data: { phase: "end" } });
+    if (step === "prompt") sendPrompt(socket, "Coach prompt Reference fresh-reference");
+    if (step === "other-prompt") sendPrompt(socket, "Coach prompt Reference fresh-reference", KEY + ":thread:" + "o".repeat(26));
+  }
   expect(proof.completed("sent")).toBe(expected);
 });
 
