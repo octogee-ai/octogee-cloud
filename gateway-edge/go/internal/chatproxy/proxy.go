@@ -1469,10 +1469,11 @@ func (p *ChatProxy) handleOpenClawWSUpgrade(w http.ResponseWriter, r *http.Reque
 			gwURL = "http://127.0.0.1:18789"
 		}
 		upstream, err = openclawrpc.OpenAuthenticatedUpstream(r.Context(), openclawrpc.AuthenticatedUpstreamOptions{
-			GatewayID: redeemed.GatewayID,
-			URL:       gwURL,
-			Identity:  id,
-			Getenv:    p.cfg.Getenv,
+			GatewayID:       redeemed.GatewayID,
+			URL:             gwURL,
+			Identity:        id,
+			ServiceClientIP: openclawrpc.PodClientAddress(),
+			Getenv:          p.cfg.Getenv,
 		})
 	}
 	if err != nil {
