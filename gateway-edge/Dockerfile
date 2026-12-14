@@ -7,6 +7,7 @@ COPY gateway-edge/go/go.mod ./gateway-edge/go/
 RUN cd gateway-edge/go && go mod download
 COPY gateway-supervisor/go/modelconfig/ ./gateway-supervisor/go/modelconfig/
 COPY gateway-supervisor/go/workspacegit/ ./gateway-supervisor/go/workspacegit/
+COPY gateway-supervisor/go/configinvariants/ ./gateway-supervisor/go/configinvariants/
 COPY gateway-supervisor/go/workspacelease/ ./gateway-supervisor/go/workspacelease/
 COPY gateway-supervisor/go/builderidentity/ ./gateway-supervisor/go/builderidentity/
 COPY gateway-supervisor/go/workspaceidentity/ ./gateway-supervisor/go/workspaceidentity/

@@ -6245,7 +6245,7 @@ describe("buildBrokeredLifecycleAdapter add config patch", () => {
         .toEqual(Object.fromEntries(Object.entries(tools as object).filter(([key]) => !policyOwnedTools.includes(key))));
     }
     for (const [, account] of accounts) {
-      expect(reconcileSharedGatewayMattermostAccount(account)).toEqual(account);
+      expect(reconcileSharedGatewayMattermostAccount(account)).toEqual({ account, repairable: true });
     }
     if (ownerPolicy) expect(mounted.channels.mattermost.accounts["alice-coach"]).toMatchObject(ownerAccount);
     else expect(mounted.channels.mattermost.accounts["alice-coach"].groups).toEqual({ "*": {}, [coachChannel]: { requireMention: false } });

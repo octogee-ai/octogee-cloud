@@ -1,5 +1,4 @@
 import type { GatewayRetirementUninstallPolicy } from "./lib/gateway-retirement-uninstaller.js";
-import type { HobbyCheckpointPod } from "./helm-runner.js";
 import type { SurgeReadyFleetState } from "./surge-user-handoff.js";
 import { createHash } from "node:crypto";
 import {
@@ -241,7 +240,6 @@ export interface GatewayUpsertOpts {
   deploymentProjectId?: string;
   gatewayServiceAccount?: string;
   rollStrategy: "surge" | "recreate";
-  hobbyCheckpoint?: HobbyCheckpointPod;
   ephemeralHomeGiB?: number;
   waitForReady: false;
   deploymentIntentFingerprint: string;
@@ -319,7 +317,6 @@ export function gatewayUpsertOptsFromRelease(input: {
   deploymentTargetId?: string;
   deploymentProjectId?: string;
   gatewayServiceAccount?: string;
-  hobbyCheckpoint?: HobbyCheckpointPod;
 }): GatewayUpsertOpts {
   const { gateway, artifact } = input;
   if (!artifact.gatewayEdgeImage) {
@@ -329,9 +326,6 @@ export function gatewayUpsertOptsFromRelease(input: {
   }
   const gatewayClass = resolveGatewayClass(classKnobs(gateway));
   const gatewayImage = gatewayImageFor(gateway, artifact);
-  const checkpoint = input.hobbyCheckpoint?.mode === "cold"
-    ? { ...input.hobbyCheckpoint, releaseNumber: gateway.desiredRelease }
-    : input.hobbyCheckpoint;
   const intent: Omit<GatewayUpsertOpts, "deploymentIntentFingerprint"> = {
     namespace: input.namespace,
     gatewayId: gateway.gatewayId,
@@ -356,8 +350,7 @@ export function gatewayUpsertOptsFromRelease(input: {
     deploymentTargetId: input.deploymentTargetId,
     deploymentProjectId: input.deploymentProjectId,
     gatewayServiceAccount: input.gatewayServiceAccount,
-    rollStrategy: checkpoint && checkpoint.mode !== "cold" ? "recreate" : "surge",
-    ...(checkpoint ? { hobbyCheckpoint: checkpoint } : {}),
+    rollStrategy: "surge",
     ...(gateway.allocation?.ephemeralHomeGiB === undefined ? {} : { ephemeralHomeGiB: gateway.allocation.ephemeralHomeGiB }),
     waitForReady: false,
   };

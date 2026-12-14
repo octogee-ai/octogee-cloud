@@ -31,9 +31,5 @@ func MaybeHandoffX11Desktop(deps *BootDeps, rawGatewayClass string) error {
 	if x11Session == "1" {
 		return nil
 	}
-	if deps.Env["OCTOGEE_CHECKPOINT_SLOT_ID"] != "" {
-		gateScript := ResolveEntrypoint(deps.Paths, BootEntrypoints.HobbyCheckpointGate)
-		return deps.Execve(deps.Paths.NodeBinary, []string{deps.Paths.NodeBinary, gateScript}, cloneEnv(deps.Env))
-	}
 	return deps.Execve(deps.Paths.HobbyDesktopBinary, []string{deps.Paths.HobbyDesktopBinary}, cloneEnv(deps.Env))
 }

@@ -238,9 +238,6 @@ func GatewayDeploymentIntentFingerprint(opts helm.UpsertInstanceOpts) string {
 	if opts.EphemeralHomeGiB != nil {
 		payload["ephemeralHomeGiB"] = *opts.EphemeralHomeGiB
 	}
-	if opts.HobbyCheckpoint != nil {
-		payload["hobbyCheckpoint"] = opts.HobbyCheckpoint
-	}
 	return helm.CanonicalFingerprint(payload)
 }
 

@@ -894,6 +894,8 @@ type LifecycleService struct {
 	ProcessGate    *surgeopenclaw.Gate
 	Log            func(string)
 
+	dialOpenClawIdentity openClawIdentityDial
+
 	mu                        sync.Mutex
 	reportedAnchors           [32]byte
 	snapshotsByUID            map[string]*BrokerUserSnapshot
@@ -1891,11 +1893,31 @@ func (l *LifecycleService) StartReconcileLoop(ctx context.Context, readinessGate
 		default:
 		}
 	}
+	var wg sync.WaitGroup
+	var workspaceWake func()
+	if subscribe && l.Broker != nil && l.Isolated && strings.TrimSpace(l.LookupEnv("OPENCLAW_CONTROL_IDENTITY")) == "per-user" {
+		dial := l.dialOpenClawIdentity
+		if dial == nil {
+			dial = perUserOpenClawIdentityDial(l.LookupEnv, l.Log)
+		}
+		reconciler := &workspaceAccessReconciler{read: l.Broker.WorkspaceAccess, dial: dial, log: l.Log}
+		workspaceCh := make(chan struct{}, 1)
+		workspaceWake = func() {
+			select {
+			case workspaceCh <- struct{}{}:
+			default:
+			}
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			reconciler.run(runCtx, readinessGate, workspaceCh)
+		}()
+	}
 	var stopWatch func()
 	if subscribe && l.Broker != nil {
-		stopWatch = l.Broker.WatchAssignments(runCtx, wake, l.Log)
+		stopWatch = l.Broker.WatchAssignments(runCtx, wake, workspaceWake, l.Log)
 	}
-	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
