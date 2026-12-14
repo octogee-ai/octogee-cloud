@@ -15,13 +15,14 @@ import (
 )
 
 type fakeMobileTransport struct {
-	mu          sync.Mutex
-	role        string
-	nonce       string
-	rejectAuth  bool
-	rejectHello bool
-	connectErr  error
-	observed    []string
+	mu           sync.Mutex
+	role         string
+	nonce        string
+	rejectAuth   bool
+	rejectHello  bool
+	replaceHello bool
+	connectErr   error
+	observed     []string
 }
 
 func (f *fakeMobileTransport) Role() string { return f.role }
@@ -41,6 +42,9 @@ func (f *fakeMobileTransport) PrepareConnect(_ context.Context, frame map[string
 func (f *fakeMobileTransport) AcceptFrame(_ context.Context, frame map[string]any) (map[string]any, error) {
 	if f.rejectHello {
 		return nil, errors.New("rejected")
+	}
+	if f.replaceHello && frame["type"] == "res" {
+		return map[string]any{"type": "res", "id": frame["id"], "ok": false, "error": map[string]any{"code": "UNAVAILABLE"}}, nil
 	}
 	frame["accepted"] = true
 	return frame, nil
@@ -115,6 +119,9 @@ func newMobileBridgeFixture(t *testing.T, transport *fakeMobileTransport) *mobil
 			switch req.Method {
 			case "connect":
 				_ = c.WriteText(`{"type":"res","id":"` + req.ID + `","ok":true,"payload":{"type":"hello-ok","auth":{"role":"operator","scopes":["operator.admin"],"deviceToken":"native-device-token"},"features":{"methods":["status","desktop.observe"]}}}`)
+				if transport.replaceHello {
+					_ = c.WriteText(`{"type":"event","event":"after-hello","payload":{"secret":"raw"}}`)
+				}
 			case "desktop.observe":
 				_ = c.WriteText(`{"type":"res","id":"` + req.ID + `","ok":true,"payload":{"transport":"rfb","wsPath":"/desktop/observe?token=native","expiresAtMs":4102444800000}}`)
 			default:
@@ -305,5 +312,18 @@ func TestMobileBridgeMapsThePhonesSessionKeysBothWays(t *testing.T) {
 	defer transport.mu.Unlock()
 	if strings.Join(transport.observed, ",") != "chat.history" {
 		t.Fatalf("observed %v", transport.observed)
+	}
+}
+
+func TestMobileBridgeInstallsOnlyTheHelloTheTransportAccepted(t *testing.T) {
+	transport := &fakeMobileTransport{role: "operator", replaceHello: true}
+	f := newMobileBridgeFixture(t, transport)
+	reply := f.connect(t)
+	if reply["ok"] != false {
+		t.Fatalf("phone received %v", reply)
+	}
+	_ = f.browser.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	if _, data, err := f.browser.ReadMessage(); err == nil {
+		t.Fatalf("phone received %s after a replaced hello", data)
 	}
 }
