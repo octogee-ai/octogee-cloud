@@ -141,7 +141,7 @@ func TestAProjectAgentInErrorIsLeftOutOfEveryMountSelection(t *testing.T) {
 	owner, member, token, failed := "aaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbb", "fixture", "error"
 	agents := []BrokerProjectAgent{
 		{ProjectID: "app1", Enabled: true, Token: &token, MMUserID: &member, GithubBacked: true, Status: &failed},
-		{ProjectID: "app2", Enabled: true, Token: &token, MMUserID: &member},
+		{ProjectID: "app2", Enabled: true, Token: &token},
 	}
 	entries := BuildProjectAgentEntries("alice", "/root/customers/alice", "/root/agents", agents, "model", true, func(string) string { return "" })
 	if len(entries) != 1 || entries[0]["id"] != "octogee-alice-proj-app2-coach" {
