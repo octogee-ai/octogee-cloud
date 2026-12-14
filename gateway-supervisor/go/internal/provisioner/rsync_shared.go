@@ -21,11 +21,13 @@ type sourceExportReceipt struct {
 	custody          sourcetransferstage.IdentityCustody
 	roster, manifest [sha256.Size]byte
 	version          int
+	heldFor          string
+	exported         map[string]retiredAgent
 }
 
 func (r sourceExportReceipt) matches(other sourceExportReceipt) bool {
 	return r.version > 0 && r.version == other.version && r.custody.Equal(other.custody) &&
-		r.roster == other.roster && r.manifest == other.manifest
+		r.heldFor == other.heldFor && r.roster == other.roster && r.manifest == other.manifest
 }
 
 // Capture the source manifest under current broker authority before
@@ -71,11 +73,25 @@ func (m *MigrationHTTPState) stageSharedSource(ctx context.Context, scope transf
 	}
 	phase = "" // stageSourceFiles reports a narrower failure category.
 	handoff.Current = activation.Current
-	// transferClaim already bound the assignment, epoch and migration to
-	// this source. Held, same-gateway and isolated exports always probe SQL.
-	if receipt != nil && !m.Lifecycle.Isolated && !claim.sameGateway && claim.heldFor == "" && claim.assignmentState == "quiescing" &&
-		claim.roster.Assignment != nil && claim.roster.Migration != nil {
-		*receipt = sourceExportReceipt{custody: claim.custody, roster: rosterDigest(claim), manifest: activation.Digest()}
+	// Builder authority has no Shared assignment envelope. transferClaim
+	// independently checks its assignment, overlay and supervisor role. Bind
+	// a stopped source to the same held target as well as the overlay timestamp.
+	authorized := claim.roster.Assignment != nil && claim.roster.Migration != nil
+	if m.Lifecycle.Isolated {
+		authorized = claim.builderClaimedAt > 0
+	}
+	if receipt != nil && authorized && !claim.sameGateway && claim.assignmentState == "quiescing" {
+		*receipt = sourceExportReceipt{custody: claim.custody, roster: rosterDigest(claim), manifest: activation.Digest(), heldFor: claim.heldFor}
+		if !m.Lifecycle.Isolated {
+			receipt.exported = make(map[string]retiredAgent)
+			for _, a := range claim.roster.Anchors {
+				key, err := dirKey(m.OpenClawDir, filepath.Join(m.OpenClawDir, "agents", a.AgentID))
+				if err != nil || key.Inode == 0 {
+					return nil, nil, errRefuseStage
+				}
+				receipt.exported[a.AgentID] = retiredAgent{Key: key, Store: a.StoreID, Schema: a.Schema}
+			}
+		}
 	} else {
 		receipt = nil
 	}

@@ -457,8 +457,8 @@ func (m *MigrationHTTPState) HandleUnmount(w http.ResponseWriter, r *http.Reques
 		busyImport(w)
 		return
 	}
-	delete(m.verifiedExports, env.Slug)
 	if _, erasing := env.Parsed["agentStoreErasure"]; erasing {
+		delete(m.verifiedExports, env.Slug)
 		m.handleErasure(w, r, env)
 		return
 	}
@@ -475,6 +475,7 @@ func (m *MigrationHTTPState) HandleUnmount(w http.ResponseWriter, r *http.Reques
 		busyImport(w)
 		return
 	}
+	delete(m.verifiedExports, env.Slug)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"migrationId": env.MigrationID,
 		"slug":        env.Slug,
