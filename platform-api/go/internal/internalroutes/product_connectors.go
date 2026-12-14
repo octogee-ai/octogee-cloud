@@ -1,6 +1,7 @@
 package internalroutes
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -357,14 +358,23 @@ func writeGithubRepos(w http.ResponseWriter, r *http.Request, d PlatformStateAPI
 		}
 		return
 	}
+	result, err := d.ListGithubSources(r.Context(), value)
+	if err != nil {
+		server.WriteError(w, 502, "github_list_failed")
+		return
+	}
+	w.Header().Set("Cache-Control", "private, no-store")
+	server.WriteJSON(w, 200, result)
+}
+
+func (d PlatformStateAPIDeps) ListGithubSources(ctx context.Context, value string) (any, error) {
 	gh := d.Github
 	if gh == nil {
 		gh = projects.NewGithubClient(nil)
 	}
-	repos, truncated, err := gh.ListRepos(r.Context(), value)
+	repos, truncated, err := gh.ListRepos(ctx, value)
 	if err != nil {
-		server.WriteError(w, 502, "github_list_failed")
-		return
+		return nil, err
 	}
 	summaries := make([]map[string]any, 0, len(repos))
 	for _, row := range repos {
@@ -372,6 +382,5 @@ func writeGithubRepos(w http.ResponseWriter, r *http.Request, d PlatformStateAPI
 			"owner": agentObject(row["owner"])["login"], "repo": row["name"], "fullName": row["full_name"], "private": row["private"], "description": row["description"], "updatedAt": row["updated_at"], "defaultBranch": row["default_branch"], "sizeKiB": row["size"],
 		})
 	}
-	w.Header().Set("Cache-Control", "private, no-store")
-	server.WriteJSON(w, 200, map[string]any{"repos": summaries, "truncated": truncated})
+	return map[string]any{"repos": summaries, "truncated": truncated}, nil
 }

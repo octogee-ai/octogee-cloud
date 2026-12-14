@@ -12,6 +12,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/publicroutes"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
 
@@ -39,6 +40,9 @@ type AgentImportOwnerContext struct {
 }
 
 type AgentImportDeps struct {
+	DB              *platformstate.Store
+	Features        *publicroutes.FeaturePolicy
+	ModelAccess     func(context.Context, string) (string, error)
 	Store           AgentImportStore
 	Blobs           fleetbroker.BlobStore
 	ReadGithubToken func(ctx context.Context, uid string) (string, error)
@@ -59,7 +63,7 @@ func resolveImportOwner(w http.ResponseWriter, r *http.Request, deps AgentImport
 		return nil, false
 	}
 	authUser, hasUser := middleware.AuthUserFromContext(r.Context())
-	if !hasUser || authUser.UID == "" || strings.Contains(authUser.UID, "/") {
+	if !hasUser || authUser.UID == "" || len(authUser.UID) > 256 || strings.Contains(authUser.UID, "/") {
 		server.WriteError(w, http.StatusUnauthorized, "Unauthenticated")
 		return nil, false
 	}
@@ -68,7 +72,7 @@ func resolveImportOwner(w http.ResponseWriter, r *http.Request, deps AgentImport
 		return nil, false
 	}
 	user, err := deps.Store.GetUser(r.Context(), authUser.UID)
-	if err != nil || user == nil || user.Slug == nil || user.Gateway == nil || user.Gateway.GatewayID != bound.GatewayID {
+	if err != nil || user == nil || user.Slug == nil || !platformstate.ValidUsername(*user.Slug) || user.Gateway == nil || user.Gateway.GatewayID != bound.GatewayID {
 		server.WriteError(w, http.StatusNotFound, "not_found")
 		return nil, false
 	}
@@ -81,13 +85,23 @@ func resolveImportOwner(w http.ResponseWriter, r *http.Request, deps AgentImport
 		server.WriteError(w, http.StatusForbidden, "forbidden")
 		return nil, false
 	}
+	if strings.HasPrefix(r.URL.Path, "/exports/") {
+		if !userAllowsInteractive(user) || ws.OwnerActive != nil && !*ws.OwnerActive {
+			server.WriteError(w, 403, "forbidden")
+			return nil, false
+		}
+	}
 	isAdmin := user.Role != nil && *user.Role == "admin"
-	return &AgentImportOwnerContext{
+	owner := &AgentImportOwnerContext{
 		UID:       authUser.UID,
 		Slug:      *user.Slug,
 		GatewayID: bound.GatewayID,
 		IsAdmin:   isAdmin,
-	}, true
+	}
+	if strings.HasPrefix(r.URL.Path, "/exports/") && !allowTransferFeature(w, r, deps, owner, true) {
+		return nil, false
+	}
+	return owner, true
 }
 
 func NewAgentImportBrokerHandler(deps AgentImportDeps) http.Handler {
@@ -116,14 +130,30 @@ func NewAgentImportBrokerHandler(deps AgentImportDeps) http.Handler {
 			return
 		}
 		intent := stringValue(body["intent"])
-		if intent != "source_listing" && intent != "preview" && intent != "apply" && intent != "recovery" {
-			server.WriteError(w, http.StatusForbidden, "forbidden")
+		switch intent {
+		case "source_listing", "preview", "apply":
+			if deps.Features != nil && !allowTransferFeature(w, r, deps, owner, false) {
+				return
+			}
+		case "status", "rollback", "abandon":
+		// Recovery must stay available when new transfers are disabled.
+		default:
+			server.WriteError(w, 403, "forbidden")
 			return
+		}
+		preserve := false
+		if deps.ModelAccess != nil {
+			access, e := deps.ModelAccess(r.Context(), owner.UID)
+			if e != nil {
+				server.WriteError(w, 503, "model_access_unavailable")
+				return
+			}
+			preserve = access == "house_only"
 		}
 		server.WriteJSON(w, http.StatusOK, map[string]any{
 			"slug":            owner.Slug,
 			"gatewayId":       owner.GatewayID,
-			"workspacePolicy": map[string]any{"preserveConvergedContextFiles": false},
+			"workspacePolicy": map[string]any{"preserveConvergedContextFiles": preserve},
 		})
 	})
 
@@ -132,9 +162,17 @@ func NewAgentImportBrokerHandler(deps AgentImportDeps) http.Handler {
 		if !ok {
 			return
 		}
+		if deps.ReadGithubToken == nil {
+			server.WriteError(w, 503, "github_unavailable")
+			return
+		}
 		tok, err := deps.ReadGithubToken(r.Context(), owner.UID)
 		if err != nil || tok == "" {
 			server.WriteError(w, http.StatusUnprocessableEntity, "github_not_connected")
+			return
+		}
+		if deps.ListGithubRepos == nil {
+			server.WriteError(w, 503, "github_unavailable")
 			return
 		}
 		repos, err := deps.ListGithubRepos(r.Context(), tok)
@@ -148,6 +186,10 @@ func NewAgentImportBrokerHandler(deps AgentImportDeps) http.Handler {
 	mux.HandleFunc("GET /github/token", func(w http.ResponseWriter, r *http.Request) {
 		owner, ok := resolveImportOwner(w, r, deps)
 		if !ok {
+			return
+		}
+		if deps.ReadGithubToken == nil {
+			server.WriteError(w, 503, "github_unavailable")
 			return
 		}
 		tok, err := deps.ReadGithubToken(r.Context(), owner.UID)
@@ -169,9 +211,17 @@ func NewAgentImportBrokerHandler(deps AgentImportDeps) http.Handler {
 			server.WriteError(w, http.StatusBadRequest, "invalid_github_source")
 			return
 		}
+		if deps.ReadGithubToken == nil {
+			server.WriteError(w, 503, "github_unavailable")
+			return
+		}
 		tok, err := deps.ReadGithubToken(r.Context(), owner.UID)
 		if err != nil || tok == "" {
 			server.WriteError(w, http.StatusUnprocessableEntity, "github_not_connected")
+			return
+		}
+		if deps.ReadGithubSize == nil {
+			server.WriteError(w, 503, "github_unavailable")
 			return
 		}
 		sz, err := deps.ReadGithubSize(r.Context(), ghOwner, ghRepo, tok)
@@ -182,78 +232,9 @@ func NewAgentImportBrokerHandler(deps AgentImportDeps) http.Handler {
 		server.WriteJSON(w, http.StatusOK, map[string]any{"sizeKiB": sz})
 	})
 
-	mux.HandleFunc("GET /records/latest", func(w http.ResponseWriter, r *http.Request) {
-		owner, ok := resolveImportOwner(w, r, deps)
-		if !ok {
-			return
-		}
-		ptr, err := deps.Store.GetAgentImportPointer(r.Context(), owner.UID, "latest")
-		if err != nil || ptr == nil || ptr.Slug == nil || *ptr.Slug != owner.Slug {
-			server.WriteJSON(w, http.StatusOK, nil)
-			return
-		}
-		rec, err := deps.Store.GetAgentImport(r.Context(), owner.UID, ptr.ImportID)
-		if err != nil || rec == nil {
-			server.WriteJSON(w, http.StatusOK, nil)
-			return
-		}
-		server.WriteJSON(w, http.StatusOK, rec.Record)
-	})
-
-	mux.HandleFunc("PUT /records/{importId}", func(w http.ResponseWriter, r *http.Request) {
-		owner, ok := resolveImportOwner(w, r, deps)
-		if !ok {
-			return
-		}
-		id := r.PathValue("importId")
-		if !importIDRe.MatchString(id) || strings.HasPrefix(id, "export-") {
-			server.WriteError(w, http.StatusNotFound, "not_found")
-			return
-		}
-		body, err := server.ReadJSONMap(r)
-		if err != nil || stringValue(body["id"]) != id || stringValue(body["uid"]) != owner.UID || stringValue(body["slug"]) != owner.Slug {
-			server.WriteError(w, http.StatusBadRequest, "invalid_import_record")
-			return
-		}
-		nowMs := nowFn().UnixMilli()
-		cleanup := nowMs + 8*24*3600*1000
-		slug := owner.Slug
-		rec := platformstate.AgentImportRecord{
-			UID:       owner.UID,
-			ImportID:  id,
-			Kind:      "import",
-			Slug:      &slug,
-			Status:    stringValue(body["status"]),
-			CleanupAt: &cleanup,
-			CreatedAt: nowMs,
-			UpdatedAt: nowMs,
-			Record:    body,
-		}
-		if err := deps.Store.PutAgentImport(r.Context(), rec); err != nil {
-			server.WriteError(w, http.StatusServiceUnavailable, "record_put_failed")
-			return
-		}
-		_ = deps.Store.PutAgentImportPointer(r.Context(), owner.UID, "latest", platformstate.AgentImportPointer{
-			ImportID:  id,
-			Slug:      &slug,
-			UpdatedAt: &nowMs,
-		})
-		w.WriteHeader(http.StatusNoContent)
-	})
-
-	mux.HandleFunc("GET /records/{importId}", func(w http.ResponseWriter, r *http.Request) {
-		owner, ok := resolveImportOwner(w, r, deps)
-		if !ok {
-			return
-		}
-		id := r.PathValue("importId")
-		rec, err := deps.Store.GetAgentImport(r.Context(), owner.UID, id)
-		if err != nil || rec == nil {
-			server.WriteError(w, http.StatusNotFound, "not_found")
-			return
-		}
-		server.WriteJSON(w, http.StatusOK, rec.Record)
-	})
+	deps.Now = nowFn
+	mountImportRecords(mux, deps)
+	mountExports(mux, deps)
 
 	mux.HandleFunc("PUT /plans/{importId}", func(w http.ResponseWriter, r *http.Request) {
 		owner, ok := resolveImportOwner(w, r, deps)
@@ -261,8 +242,12 @@ func NewAgentImportBrokerHandler(deps AgentImportDeps) http.Handler {
 			return
 		}
 		id := r.PathValue("importId")
+		if !validImportID(id) {
+			server.WriteError(w, 404, "not_found")
+			return
+		}
 		body, err := server.ReadJSONMap(r)
-		if err != nil || stringValue(body["approvalHash"]) == "" || deps.Blobs == nil {
+		if err != nil || !importOwned(body, owner) || stringValue(body["approvalHash"]) == "" || deps.Blobs == nil {
 			server.WriteError(w, http.StatusBadRequest, "invalid_import_plan")
 			return
 		}
@@ -280,6 +265,10 @@ func NewAgentImportBrokerHandler(deps AgentImportDeps) http.Handler {
 			return
 		}
 		id := r.PathValue("importId")
+		if !validImportID(id) {
+			server.WriteError(w, 404, "not_found")
+			return
+		}
 		if deps.Blobs == nil {
 			server.WriteError(w, http.StatusServiceUnavailable, "blob_store_unavailable")
 			return
@@ -290,7 +279,10 @@ func NewAgentImportBrokerHandler(deps AgentImportDeps) http.Handler {
 			return
 		}
 		var plan map[string]any
-		_ = json.Unmarshal(obj.Bytes, &plan)
+		if json.Unmarshal(obj.Bytes, &plan) != nil || !importOwned(plan, owner) || stringValue(plan["approvalHash"]) == "" {
+			server.WriteError(w, 404, "not_found")
+			return
+		}
 		server.WriteJSON(w, http.StatusOK, plan)
 	})
 
@@ -313,6 +305,14 @@ func NewAgentImportBrokerHandler(deps AgentImportDeps) http.Handler {
 			return
 		}
 		id := r.PathValue("importId")
+		if !validImportID(id) {
+			server.WriteError(w, 404, "not_found")
+			return
+		}
+		if deps.Blobs == nil {
+			server.WriteError(w, 503, "blob_store_unavailable")
+			return
+		}
 		if err := deps.Blobs.Save(r.Context(), "agent-imports/"+owner.UID+"/"+id+"/source.zip", raw, "application/zip", ""); err != nil {
 			server.WriteError(w, http.StatusServiceUnavailable, "archive_save_failed")
 			return
@@ -326,6 +326,14 @@ func NewAgentImportBrokerHandler(deps AgentImportDeps) http.Handler {
 			return
 		}
 		id := r.PathValue("importId")
+		if !validImportID(id) {
+			server.WriteError(w, 404, "not_found")
+			return
+		}
+		if deps.Blobs == nil {
+			server.WriteError(w, 503, "blob_store_unavailable")
+			return
+		}
 		obj, err := deps.Blobs.Download(r.Context(), "agent-imports/"+owner.UID+"/"+id+"/source.zip")
 		if err != nil || obj == nil {
 			server.WriteError(w, http.StatusNotFound, "not_found")
@@ -342,8 +350,13 @@ func NewAgentImportBrokerHandler(deps AgentImportDeps) http.Handler {
 			return
 		}
 		id := r.PathValue("importId")
-		if deps.Blobs != nil {
-			_ = deps.Blobs.DeletePrefix(r.Context(), "agent-imports/"+owner.UID+"/"+id+"/")
+		if !validImportID(id) {
+			server.WriteError(w, 404, "not_found")
+			return
+		}
+		if deps.Blobs == nil || deps.Blobs.DeletePrefix(r.Context(), "agent-imports/"+owner.UID+"/"+id+"/") != nil {
+			server.WriteError(w, 503, "blob_delete_failed")
+			return
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
@@ -354,6 +367,10 @@ func NewAgentImportBrokerHandler(deps AgentImportDeps) http.Handler {
 			return
 		}
 		id := r.PathValue("importId")
+		if !validImportID(id) {
+			server.WriteError(w, 404, "not_found")
+			return
+		}
 		filePath := r.URL.Query().Get("path")
 		mime := r.Header.Get("x-agent-import-mime")
 		if filePath == "" || strings.Contains(filePath, "..") || mime == "" || len(mime) > 200 {
@@ -366,6 +383,10 @@ func NewAgentImportBrokerHandler(deps AgentImportDeps) http.Handler {
 			return
 		}
 		objectPath := "customers/" + owner.Slug + "/agent-imports/" + id + "/" + filePath
+		if deps.Blobs == nil {
+			server.WriteError(w, 503, "blob_store_unavailable")
+			return
+		}
 		if err := deps.Blobs.Save(r.Context(), objectPath, raw, mime, ""); err != nil {
 			server.WriteError(w, http.StatusServiceUnavailable, "blob_save_failed")
 			return
@@ -385,8 +406,13 @@ func NewAgentImportBrokerHandler(deps AgentImportDeps) http.Handler {
 			return
 		}
 		id := r.PathValue("importId")
-		if deps.Blobs != nil {
-			_ = deps.Blobs.DeletePrefix(r.Context(), "customers/"+owner.Slug+"/agent-imports/"+id+"/")
+		if !validImportID(id) {
+			server.WriteError(w, 404, "not_found")
+			return
+		}
+		if deps.Blobs == nil || deps.Blobs.DeletePrefix(r.Context(), "customers/"+owner.Slug+"/agent-imports/"+id+"/") != nil {
+			server.WriteError(w, 503, "blob_delete_failed")
+			return
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
@@ -397,7 +423,7 @@ func NewAgentImportBrokerHandler(deps AgentImportDeps) http.Handler {
 			return
 		}
 		if deps.ReadIdentity == nil {
-			server.WriteJSON(w, http.StatusOK, map[string]any{})
+			server.WriteError(w, 503, "identity_unavailable")
 			return
 		}
 		id, err := deps.ReadIdentity(r.Context(), owner.UID)
@@ -414,15 +440,13 @@ func NewAgentImportBrokerHandler(deps AgentImportDeps) http.Handler {
 			return
 		}
 		body, err := server.ReadJSONMap(r)
-		if err != nil {
-			server.WriteError(w, http.StatusBadRequest, "invalid_identity")
+		if err != nil || !validAgentText(body, false) {
+			server.WriteError(w, 400, "invalid_identity")
 			return
 		}
-		if deps.SyncIdentity != nil {
-			if err := deps.SyncIdentity(r.Context(), owner.UID, body); err != nil {
-				server.WriteError(w, http.StatusServiceUnavailable, "identity_sync_failed")
-				return
-			}
+		if deps.SyncIdentity == nil || deps.SyncIdentity(r.Context(), owner.UID, body) != nil {
+			server.WriteError(w, 503, "identity_unavailable")
+			return
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
@@ -433,60 +457,15 @@ func NewAgentImportBrokerHandler(deps AgentImportDeps) http.Handler {
 			return
 		}
 		body, err := server.ReadJSONMap(r)
-		if err != nil {
-			server.WriteError(w, http.StatusBadRequest, "invalid_identity")
+		if err != nil || !validAgentText(body, true) {
+			server.WriteError(w, 400, "invalid_identity")
 			return
 		}
-		if deps.ReplaceIdentity != nil {
-			if err := deps.ReplaceIdentity(r.Context(), owner.UID, body); err != nil {
-				server.WriteError(w, http.StatusServiceUnavailable, "identity_replace_failed")
-				return
-			}
-		}
-		w.WriteHeader(http.StatusNoContent)
-	})
-
-	mux.HandleFunc("PUT /exports/snapshots/{id}", func(w http.ResponseWriter, r *http.Request) {
-		owner, ok := resolveImportOwner(w, r, deps)
-		if !ok {
-			return
-		}
-		key := r.PathValue("id")
-		if !exportIDRe.MatchString(key) {
-			server.WriteError(w, http.StatusConflict, "export_not_available")
-			return
-		}
-		raw, err := io.ReadAll(r.Body)
-		if err != nil || len(raw) == 0 || deps.Blobs == nil {
-			server.WriteError(w, http.StatusConflict, "export_not_available")
-			return
-		}
-		obj := "agent-imports/" + owner.UID + "/" + key + "/export.json"
-		if err := deps.Blobs.Save(r.Context(), obj, raw, "application/json", "0"); err != nil {
-			server.WriteError(w, http.StatusConflict, "export_not_available")
+		if deps.ReplaceIdentity == nil || deps.ReplaceIdentity(r.Context(), owner.UID, body) != nil {
+			server.WriteError(w, 503, "identity_unavailable")
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
-	})
-
-	mux.HandleFunc("GET /exports/snapshots/{id}", func(w http.ResponseWriter, r *http.Request) {
-		owner, ok := resolveImportOwner(w, r, deps)
-		if !ok {
-			return
-		}
-		key := r.PathValue("id")
-		if !exportIDRe.MatchString(key) || deps.Blobs == nil {
-			server.WriteError(w, http.StatusConflict, "export_not_available")
-			return
-		}
-		obj, err := deps.Blobs.Download(r.Context(), "agent-imports/"+owner.UID+"/"+key+"/export.json")
-		if err != nil || obj == nil {
-			server.WriteError(w, http.StatusNotFound, "not_found")
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(obj.Bytes)
 	})
 
 	return mux
