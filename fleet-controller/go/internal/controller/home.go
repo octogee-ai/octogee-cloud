@@ -9,7 +9,8 @@ import (
 	"strings"
 )
 
-func (d *deploymentReconciler) verifyHome(ctx context.Context, u platformstate.PlatformUserRecord, capacity int64) error {
+func (d *deploymentReconciler) verifyHome(ctx context.Context, u platformstate.PlatformUserRecord, computer map[string]any) error {
+	capacity := number(computer["homeSizeGiB"])
 	unavailable := errors.New("home inventory unavailable or requires migration")
 	if d.vm == nil || capacity <= 0 || u.UID == "" || d.releaseEnvironment != "test" && d.releaseEnvironment != "prod" {
 		return unavailable
@@ -84,7 +85,8 @@ func (d *deploymentReconciler) verifyHome(ctx context.Context, u platformstate.P
 			if err := adminapi.DetachedComputer(ctx, d.store, &u); err != nil {
 				return err
 			}
-			if id != c["gatewayId"] || !recordedComputer(vm, &u, d.releaseEnvironment) {
+			spec, err := vmSpec(d.env["GATEWAY_VM_SPEC_JSON"], nil, computer)
+			if err != nil || id != c["gatewayId"] || !recordedComputer(vm, &u, d.releaseEnvironment) || !compatibleDetached(vm, spec, home) {
 				return unavailable
 			}
 		} else {

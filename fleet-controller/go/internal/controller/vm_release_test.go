@@ -73,7 +73,7 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store) {
 	check(db.Gateways.PutVMRuntime(ctx, id, map[string]any{"gatewayId": id, "builderIdentity": map[string]any{"ownerUid": uid, "builderSlug": slug, "leaseId": "lease", "generation": 3}}))
 	vm := testVM{state: compute.VmDescription{ID: "123", Name: "name", Zone: "zone", InternalIP: "10.1.1.2", Status: "RUNNING", Metadata: map[string]string{"gateway-id": id, "octogee-owner-uid": uid}}}
 	check(db.FleetRegistry.Create(ctx, map[string]any{"gatewayId": id, "runtime": "gce-vm", "createdAt": 1, "release": 1, "lifecycle": "serving", "helm": map[string]any{}, "lastError": map[string]any{}, "heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": 100}, "vm": map[string]any{"instanceName": "name", "zone": "zone", "instanceId": "123", "internalIp": "10.1.1.2", "status": "RUNNING", "startedAt": 10}, "vmInstance": map[string]any{"replicas": 1, "ownerUid": uid, "builderSlug": slug}}))
-	d := deploymentReconciler{store: db, k8s: kube.NewClient("fixture", &vmChartTransport{}), vm: &vm, chart: "../../../../charts/octogee-gateway", chartFP: strings.Repeat("1", 64), namespace: "fixture", now: func() time.Time { return time.UnixMilli(200) }, env: map[string]string{"GATEWAY_VALUES_FILE": values, "GATEWAY_VM_KUBERNETES_CA_PATH": ca, "GATEWAY_VM_KUBERNETES_API_HOST": "10.0.0.2", "GATEWAY_COMPUTE_PROJECT_ID": "project", "GATEWAY_VM_SPEC_JSON": `{"desktop":"omarchy","serviceAccountEmail":"fixture"}`}}
+	d := deploymentReconciler{store: db, k8s: kube.NewClient("fixture", &vmChartTransport{}), vm: &vm, chart: "../../../../charts/octogee-gateway", chartFP: strings.Repeat("1", 64), namespace: "fixture", now: func() time.Time { return time.UnixMilli(200) }, env: map[string]string{"GATEWAY_VALUES_FILE": values, "GATEWAY_VM_KUBERNETES_CA_PATH": ca, "GATEWAY_VM_KUBERNETES_API_HOST": "10.0.0.2", "GATEWAY_COMPUTE_PROJECT_ID": "project", "GATEWAY_VM_SPEC_JSON": `{"desktop":"omarchy","serviceAccountEmail":"fixture","zones":["zone"],"imageFamily":"family","subnetwork":"fixture"}`}}
 	root, err := db.Gateways.GetRoot(ctx, id)
 	check(err)
 	check(d.convergeVMRelease(ctx, *root, &vm.state))
@@ -260,6 +260,7 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store) {
 		}
 
 	})
+	t.Run("admission", func(t *testing.T) { testDetachedAdmission(t, &d, payload) })
 	t.Run("prewarm", func(t *testing.T) { testRetainedGuest(t, &d, payload, rt.VM) })
 	for _, slug := range []string{"echo", "retained", "spot", "detached", "rearmed", "replaced", "interruption"} {
 		t.Run(slug, func(t *testing.T) { verifyFirstBoot(t, &d, payload, checks, slug) })

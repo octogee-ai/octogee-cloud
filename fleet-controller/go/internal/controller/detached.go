@@ -52,6 +52,17 @@ func recordedComputer(vm compute.VmDescription, u *platformstate.PlatformUserRec
 	return (env == "test" || env == "prod") && numericID.MatchString(vm.ID) && vm.ID == c["instanceId"] && vm.Name == c["instanceName"] && vm.Zone == c["zone"] && vm.Zone == u.Home.HomeDisk["zone"] && vm.ExternalIP == "" && vm.Metadata["octogee-owner-uid"] == u.UID && vm.Labels["purpose"] == "octogee-computer" && vm.Labels["octogee-environment"] == env && vm.Labels["octogee-owner-uid"] == strings.ToLower(u.UID)
 }
 
+// Rebinding keeps the original VM and disk. Until a separate resize
+// operation has converged, never promise a shape this VM cannot supply.
+func compatibleDetached(vm compute.VmDescription, spec, home map[string]any) bool {
+	zones, _ := spec["zones"].([]any)
+	size := number(spec["homeDiskSizeGb"])
+	desktop := vm.Metadata["octogee-computer-desktop"]
+	return size >= 10 && number(home["sizeGb"]) == size && slices.Contains(zones, any(vm.Zone)) &&
+		vm.HasIdentity(textField(spec, "serviceAccountEmail")) && vm.MachineType == spec["machineType"] &&
+		string(vm.ProvisioningModel) == spec["provisioningModel"] && (desktop == "" || desktop == spec["desktop"])
+}
+
 type computerBinder interface {
 	diskVerifier
 	RebindParked(context.Context, compute.VmDescription, map[string]string, func() error) error
@@ -66,8 +77,7 @@ func (d *deploymentReconciler) rebindComputer(ctx context.Context, root platform
 	spec, c, home := rt.VMSpec, u.Home.Computer, u.Home.HomeDisk
 	target, old := root.GatewayID, textField(c, "gatewayId")
 	zone, name := textField(c, "zone"), textField(c, "instanceName")
-	zones, _ := spec["zones"].([]any)
-	if !ok || !slices.Contains(zones, any(zone)) || old == target || !imageName.MatchString(name) || net.ParseIP(bridge) == nil || textField(spec, "desktop") == "" || number(spec["homeDiskSizeGb"]) < 10 {
+	if !ok || old == target || !imageName.MatchString(name) || net.ParseIP(bridge) == nil || textField(spec, "desktop") == "" {
 		return nil, empty, fail
 	}
 	labels := map[string]string{"purpose": "octogee-computer", "octogee-owner-uid": strings.ToLower(u.UID), "octogee-environment": d.releaseEnvironment}
@@ -85,7 +95,7 @@ func (d *deploymentReconciler) rebindComputer(ctx context.Context, root platform
 		if err != nil {
 			return nil, empty, err
 		}
-		if vm == nil || !recordedComputer(*vm, u, d.releaseEnvironment) || !vm.HasIdentity(textField(spec, "serviceAccountEmail")) || vm.MachineType != spec["machineType"] || string(vm.ProvisioningModel) != spec["provisioningModel"] {
+		if vm == nil || !recordedComputer(*vm, u, d.releaseEnvironment) || !compatibleDetached(*vm, spec, home) {
 			return nil, empty, fail
 		}
 		id, label := vm.Metadata["gateway-id"], vm.Labels["octogee-gateway-id"]
@@ -96,7 +106,7 @@ func (d *deploymentReconciler) rebindComputer(ctx context.Context, root platform
 		if err != nil {
 			return nil, empty, err
 		}
-		if !numericID.MatchString(disks.BootDiskID) || boot != "" && disks.BootDiskID != boot || disks.Home["id"] != home["id"] || disks.Home["source"] != home["source"] || number(disks.Home["sizeGb"]) != number(home["sizeGb"]) || number(disks.Home["sizeGb"]) < number(spec["homeDiskSizeGb"]) {
+		if !numericID.MatchString(disks.BootDiskID) || boot != "" && disks.BootDiskID != boot || disks.Home["id"] != home["id"] || disks.Home["source"] != home["source"] || number(disks.Home["sizeGb"]) != number(home["sizeGb"]) {
 			return nil, empty, fail
 		}
 		boot = disks.BootDiskID
