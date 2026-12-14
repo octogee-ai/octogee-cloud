@@ -137,6 +137,9 @@ func GuardCustomerCheckout(ctx context.Context, dir string, env []string) error 
 		return nil
 	}
 	_, err := workspaceCommandEnv(ctx, dir, "", env)
+	if err != nil && ctx.Err() == nil {
+		gitRepairLogger.Warn("workspace-git: refused a workspace checkout", logging.Fields{"workTree": dir, "error": err.Error()})
+	}
 	return err
 }
 
