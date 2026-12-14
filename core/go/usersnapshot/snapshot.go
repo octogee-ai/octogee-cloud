@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/octogee-ai/octogee-cloud/core/go/modelcatalog"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
 
@@ -60,24 +61,25 @@ func str(v *string) string {
 
 func asObject(v any) map[string]any { m, _ := v.(map[string]any); return m }
 
+// ModelDials resolves the picker and gateway defaults independently per field.
+// An explicit null disables fallback. A retired model uses the current default.
 func ModelDials(m map[string]any) (string, map[string]any) {
-	house := stringField(m, "freeTierModelRef")
-	if house == "" {
-		house = "platform-openai/gpt-6-luna"
+	ref := func(key, fallback string) string {
+		v, _ := m[key].(string)
+		if !modelcatalog.Valid(v) {
+			return fallback
+		}
+		return v
 	}
-	primary := stringField(m, "builderAgentModelRef")
-	if primary == "" {
-		primary = "platform-openai/gpt-6.1-terra"
+	house := ref("freeTierModelRef", "platform-openai/gpt-6-luna")
+	primary := ref("builderAgentModelRef", "platform-openai/gpt-6.1-terra")
+	fallbacks := []string{}
+	if v, present := m["builderAgentFallbackModelRef"]; !present || v != nil {
+		if f := ref("builderAgentFallbackModelRef", "platform-openrouter/z-ai/glm-5.2"); f != primary {
+			fallbacks = append(fallbacks, f)
+		}
 	}
-	fallback := stringField(m, "builderAgentFallbackModelRef")
-	if v, exists := m["builderAgentFallbackModelRef"]; fallback == "" && (!exists || v != nil) {
-		fallback = "platform-openrouter/z-ai/glm-5.2"
-	}
-	refs := []string{}
-	if fallback != "" && fallback != primary {
-		refs = append(refs, fallback)
-	}
-	return house, map[string]any{"primary": primary, "fallbacks": refs}
+	return house, map[string]any{"primary": primary, "fallbacks": fallbacks}
 }
 
 func projectCheckout(root *platformstate.GatewayRoot, u platformstate.PlatformUserRecord) bool {
