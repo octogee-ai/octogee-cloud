@@ -6,6 +6,7 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
@@ -16,9 +17,33 @@ func handleReconcileProjectCoachMembership(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
-	user, status, code := requireOwnedGatewayUser(r.Context(), deps, b, stringField(body, "uid"))
-	if user == nil {
-		server.WriteError(w, status, code)
+	uid := stringField(body, "uid")
+	if !isSafeDocID(uid) {
+		server.WriteError(w, 400, "uid_required")
+		return
+	}
+	user, err := deps.Store.GetUser(r.Context(), uid)
+	if err != nil {
+		server.WriteError(w, 503, "store_unavailable")
+		return
+	}
+	if user == nil || user.UID != uid || user.Gateway == nil {
+		server.WriteError(w, 403, "forbidden")
+		return
+	}
+	if user.Gateway.GatewayID != b.GatewayID {
+		// A dispatched fresh rebuild stages its roster before cutover. Only
+		// the serving gateway may actually change channel memberships.
+		now := time.Now
+		if deps.Now != nil {
+			now = deps.Now
+		}
+		authority, err := RestoreAuthority(r.Context(), deps.Store, b, uid, str(user.Slug), now().UnixMilli())
+		if err != nil || authority["uid"] != uid || authority["fromGatewayId"] != user.Gateway.GatewayID {
+			server.WriteError(w, 403, "forbidden")
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	if str(user.Slug) == "" {
