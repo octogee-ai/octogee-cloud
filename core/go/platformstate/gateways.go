@@ -854,3 +854,21 @@ func (r *GatewaysRepo) ListFleetReleases(ctx context.Context) (map[string]map[in
 	}
 	return out, nil
 }
+
+// DesiredImageTags reads the selected release even during rollback, when it
+// can differ from both the newest and the currently serving release.
+func (r *GatewaysRepo) DesiredImageTags(ctx context.Context) (map[string]string, error) {
+	rows, err := SelectRecords(ctx, r.session, "gateways.releases.desiredImageTags", `SELECT rel.gateway_id, rel.payload->>'imageTag' AS image_tag
+ FROM $schema.gateway_releases rel
+ JOIN $schema.gateways g ON g.gateway_id=rel.gateway_id AND g.desired_release=rel.release
+ WHERE jsonb_typeof(rel.payload->'imageTag')='string'`)
+	if err != nil {
+		return nil, err
+	}
+	tags := make(map[string]string, len(rows))
+	for _, row := range rows {
+		id, _ := rowString(row, "gateway_id")
+		tags[id], _ = rowString(row, "image_tag")
+	}
+	return tags, nil
+}

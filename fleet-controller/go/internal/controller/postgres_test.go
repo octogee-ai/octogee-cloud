@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -529,9 +530,9 @@ func testSharedScaler(t *testing.T, db *platformstate.Store) {
 	handler = adminapi.NewServer(adminapi.ServerDeps{Store: db, Now: time.Now, ControllerStartedAt: 100, InternalServiceKey: "fixture", PlatformArtifact: payload, ReleaseAuthority: fixtureAuthority{target}, InstalledSharedRelease: func(_ context.Context, root platformstate.GatewayRoot, release platformstate.GatewayRelease) bool {
 		return installed && root.GatewayID == slot && release.PayloadHash == target.PayloadHash
 	}}).Handler()
-	read := func(query string, status int) map[string]any {
+	readAdmin := func(query string, status int) map[string]any {
 		t.Helper()
-		req := httptest.NewRequest("GET", "/api/admin/fleet/state?"+query, nil)
+		req := httptest.NewRequest("GET", "/api/admin/"+query, nil)
 		req.Header.Set("X-Internal-Service-Key", "fixture")
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
@@ -540,6 +541,25 @@ func testSharedScaler(t *testing.T, db *platformstate.Store) {
 			t.Fatalf("fleet state %s: got %d: %.220s", query, rec.Code, rec.Body.String())
 		}
 		return out
+	}
+	read := func(query string, status int) map[string]any {
+		t.Helper()
+		return readAdmin("fleet/state?"+query, status)
+	}
+	readAdmin("release-status?targetSourceSha=bad", 400)
+	status := readAdmin("release-status", 200)
+	found := false
+	for _, gateway := range status["gateways"].([]any) {
+		row := gateway.(map[string]any)
+		if row["gatewayId"] == slot {
+			found = true
+			if row["desiredImageTag"] != "abcd1234" || row["observation"] != "converged" || row["runtimeRelease"] != float64(1) || row["heartbeatVersion"] != "abcd1234" {
+				t.Fatalf("slot release observation %+v", row)
+			}
+		}
+	}
+	if !found || nestedMap(status, "summary")["blockers"] == nil || status["defaultSelection"] != "selected" {
+		t.Fatal("incomplete fleet release summary", status)
 	}
 	read("sections=users&targetSourceSha="+target.SourceSHA, 400)
 	read("sections=unknown", 400)
@@ -553,11 +573,34 @@ func testSharedScaler(t *testing.T, db *platformstate.Store) {
 	for _, want := range []string{"blocked", "current"} {
 		installed = want == "current"
 		snap := read("sections=releases&targetSourceSha="+target.SourceSHA, 200)
+		assessment := readAdmin("release-status?targetSourceSha="+target.SourceSHA, 200)
+		if len(assessment) != 1 || !reflect.DeepEqual(assessment["gatewayReleaseAssessment"], snap["gatewayReleaseAssessment"]) {
+			t.Fatal("inconsistent release assessments", assessment)
+		}
 		got := nestedMap(nestedMap(snap, "gatewayReleases"), slot)
 		decision := nestedMap(nestedMap(nestedMap(snap, "gatewayReleaseAssessment"), "gateways"), slot)
 		if snap["gateways"] != nil || snap["users"] != nil || got["latestPayloadHash"] != target.PayloadHash || got["livePayloadHash"] != target.PayloadHash || decision["state"] != want {
 			t.Fatalf("bad release summary %+v %+v", got, decision)
 		}
+	}
+	// The desired release may be neither the latest nor the live release.
+	for i, tag := range []string{"desired", "latest"} {
+		payload := map[string]any{"imageRepository": "reg/demo", "imageTag": tag}
+		_, e := db.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{GatewayID: slot, ExpectedLatestRelease: i + 1, CreatedBy: "fixture", UpdatedBy: "fixture", CreatedAt: time.Now().UnixMilli(), Payload: payload, PayloadHash: helm.CanonicalFingerprint(payload), Activate: i == 0})
+		check(e)
+	}
+	found = false
+	for _, gateway := range readAdmin("release-status", 200)["gateways"].([]any) {
+		row := gateway.(map[string]any)
+		if row["gatewayId"] == slot {
+			found = true
+			if row["desiredImageTag"] != "desired" || row["observation"] != "rolling" || row["liveRelease"] != float64(1) || row["desiredRelease"] != float64(2) {
+				t.Fatal("incorrect rolling release", row)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("missing rolling slot")
 	}
 	all := read("", 200)
 	userRows, _ := all["users"].([]any)

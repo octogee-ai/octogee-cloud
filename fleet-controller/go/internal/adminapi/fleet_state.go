@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 
@@ -20,8 +21,7 @@ type fleetRequest struct {
 	now                int64
 }
 
-func parseFleetRequest(r *http.Request, deps *ServerDeps) (fleetRequest, error) {
-	q := r.URL.Query()
+func parseFleetRequest(r *http.Request, deps *ServerDeps, q url.Values) (fleetRequest, error) {
 	v := fleetRequest{now: deps.Now().UnixMilli(), statuses: []string{"pending", "running"}}
 	if q.Has("operationStatus") {
 		v.statuses = nil
@@ -55,7 +55,7 @@ func parseFleetRequest(r *http.Request, deps *ServerDeps) (fleetRequest, error) 
 	}
 	if q.Has("targetSourceSha") {
 		sha := q.Get("targetSourceSha")
-		if !slices.Contains(v.sections, "releases") || !sourceSHAPattern.MatchString(sha) {
+		if len(q["targetSourceSha"]) != 1 || !slices.Contains(v.sections, "releases") || !sourceSHAPattern.MatchString(sha) {
 			return v, errors.New("targetSourceSha requires a valid SHA and releases section")
 		}
 		if deps.ReleaseAuthority == nil {
@@ -79,30 +79,42 @@ func (v fleetRequest) want(section string) bool {
 
 func handleGetFleetState(deps *ServerDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		query, err := parseFleetRequest(r, deps)
-		if err != nil {
-			if !RespondAuditOrRefusalError(w, err) {
-				writeJSON(w, 400, map[string]any{"error": err.Error()})
-			}
-			return
-		}
-		var view *fleetSnapshot
-		err = deps.Store.Transaction(r.Context(), platformstate.TransactionOptions{ReadOnly: true, Label: "admin.fleet.state"}, func(tx *platformstate.Store) error {
-			view = &fleetSnapshot{fleetRequest: query, body: map[string]any{"generatedAt": query.now, "fleetControllerStartedAt": deps.ControllerStartedAt}}
-			return view.read(r.Context(), tx)
-		})
-		if err != nil {
-			writeClientError(w, 500, errInternalError, err.Error())
-			return
-		}
-		if query.want("releases") {
-			view.publishReleases(r.Context(), deps)
-		}
-		if query.target != nil {
-			w.Header().Set("Cache-Control", "no-store")
-		}
-		writeJSON(w, 200, view.body)
+		serveFleetState(w, r, deps, false)
 	}
+}
+
+func serveFleetState(w http.ResponseWriter, r *http.Request, deps *ServerDeps, assessmentOnly bool) {
+	q := r.URL.Query()
+	if assessmentOnly {
+		q = url.Values{"sections": {"releases"}, "targetSourceSha": q["targetSourceSha"]}
+	}
+	query, err := parseFleetRequest(r, deps, q)
+	if err != nil {
+		if !RespondAuditOrRefusalError(w, err) {
+			writeJSON(w, 400, map[string]any{"error": err.Error()})
+		}
+		return
+	}
+	var view *fleetSnapshot
+	err = deps.Store.Transaction(r.Context(), platformstate.TransactionOptions{ReadOnly: true, Label: "admin.fleet.state"}, func(tx *platformstate.Store) error {
+		view = &fleetSnapshot{fleetRequest: query, body: map[string]any{"generatedAt": query.now, "fleetControllerStartedAt": deps.ControllerStartedAt}}
+		return view.read(r.Context(), tx)
+	})
+	if err != nil {
+		writeClientError(w, 500, errInternalError, err.Error())
+		return
+	}
+	if query.want("releases") {
+		view.publishReleases(r.Context(), deps)
+	}
+	if query.target != nil {
+		w.Header().Set("Cache-Control", "no-store")
+	}
+	if assessmentOnly {
+		writeJSON(w, 200, map[string]any{"gatewayReleaseAssessment": view.body["gatewayReleaseAssessment"]})
+		return
+	}
+	writeJSON(w, 200, view.body)
 }
 
 type fleetSnapshot struct {
