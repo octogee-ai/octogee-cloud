@@ -4,51 +4,13 @@
   "description": "Cluster model broker — exchanges per-gateway broker tokens for metered upstream model calls",
   "private": true,
   "license": "MIT",
-  "type": "module",
   "files": [
     "dist"
   ],
-  "exports": {
-    "./app": {
-      "types": "./dist/app.d.ts",
-      "default": "./dist/app.js"
-    },
-    "./owner-access": {
-      "types": "./dist/owner-access.d.ts",
-      "default": "./dist/owner-access.js"
-    },
-    "./provider-keys": {
-      "types": "./dist/provider-keys.d.ts",
-      "default": "./dist/provider-keys.js"
-    },
-    "./vertex": {
-      "types": "./dist/vertex.d.ts",
-      "default": "./dist/vertex.js"
-    }
-  },
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.json",
-    "start": "node dist/main.js",
-    "test": "vitest run",
-    "typecheck": "tsc --noEmit"
-  },
-  "engines": {
-    "node": ">=24"
-  },
-  "dependencies": {
-    "@octogee/core": "workspace:*",
-    "@octogee/shared": "workspace:*",
-    "express": "^5.3.0",
-    "express-rate-limit": "^8.7.5",
-    "google-auth-library": "^11.0.2"
-  },
-  "devDependencies": {
-    "@octogee/core-testing": "workspace:*",
-    "@types/express": "^5.0.6",
-    "@types/node": "^26.6.6",
-    "@types/supertest": "^7.2.1",
-    "supertest": "^7.3.2",
-    "typescript": "^7.0.2",
-    "vitest": "^5.1.2"
+    "build": "cd go && CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o ../dist/llm-broker .",
+    "start": "./dist/llm-broker",
+    "test": "cd go && go test -race -timeout 60s ./...",
+    "typecheck": "cd go && test -z \"$(gofmt -l .)\" && go vet ./..."
   }
 }

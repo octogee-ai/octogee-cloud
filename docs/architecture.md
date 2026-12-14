@@ -328,7 +328,7 @@ with its additions:
 | --- | --- | --- |
 | Fleet controller | `main(product)` in `fleet-controller/src/index.ts` | `ControllerProduct`: admin routes, user lifecycle steps and optional in-process automation hooks |
 | Platform API | `createPlatformApp({ product })` in `platform-api/src/app.ts` | `ProductExtension`: routes, entitlements, notifications and the LLM broker's commercial rails |
-| LLM broker | `createLlmBrokerApp()` in `llm-broker/src/app.ts` | A rail registry: how each call is gated, metered and charged |
+| LLM broker | `buildAppDeps` in `llm-broker/go/main.go` | A rail registry: how each call is gated, metered and charged |
 | Edge | `createApp()` in `gateway-edge/src/index.ts` | Nothing; the edge serves only its own gateway's routes |
 
 `scripts/src/main.ts` exposes an extension hook (`OCTOGEE_SCRIPTS_EXTENSION_MODULE`)
