@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net"
 	"time"
 )
@@ -69,7 +70,7 @@ func (c *SurgeRuntimeClient) transferMode(ctx context.Context, in SurgeUserTrans
 		}
 		_, err := client.signedPost(ctx, pod, gatewayID, "/"+phase+"/"+gatewayID, in.MigrationID, fields, out)
 		if err != nil {
-			return err
+			return fmt.Errorf("transfer %s %s: %w", mode, phase, err)
 		}
 		if out != nil && (out.Imported == nil || *out.Imported != (phase != "abort-rsync-import") || out.MigrationID != in.MigrationID || out.Slug != in.Slug) {
 			return errors.New("invalid transfer receipt for " + phase)
@@ -111,7 +112,7 @@ func (c *SurgeRuntimeClient) transferMode(ctx context.Context, in SurgeUserTrans
 			return err
 		}
 		if err := transfer.PrepareStores(ctx); err != nil {
-			return abort(err)
+			return abort(fmt.Errorf("transfer %s prepare-stores: %w", mode, err))
 		}
 	}
 	builder := transfer != nil && transfer.PreserveSource && (mode == "pre" || mode == "final")

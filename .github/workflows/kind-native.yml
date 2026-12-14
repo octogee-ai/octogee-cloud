@@ -149,4 +149,7 @@ jobs:
               -l gateway-instance -c gateway --tail=1500 --max-log-requests=10 \
               | grep -Eo '\[native-mount\] (assignment|snapshot|admission|service|workspace|membership|roster|anchor-read|agent-create|anchor-report|profiles|config|secrets|channel|automation|publish) (failed|timeout|http-[45][0-9]{2}|invalid-patch|hash-mismatch|invalid-response|rpc-error)' \
               | sort | uniq -c || true
+            kubectl --kubeconfig="$config" --context=kind-octogee -n octogee-local logs deployment/glm-controller --tail=500 \
+              | grep -Eo 'transfer (keys|pre|final) (prepare-rsync-import|push-rsync-state|finish-rsync-import|abort-rsync-import|prepare-stores)|target readiness unavailable|waiting for isolated activation authority|builder handoff did not match the active claim|builder activation unverified|transfer lease lost|shared migration roster not settled|isolated pod resume authority changed' \
+              | sort | uniq -c || true
           fi
