@@ -269,8 +269,25 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 		return finish(err)
 	}
 	id := r.root.GatewayID
-	if d.k8s == nil || d.runner == nil || d.namespace == "" || valueOr(d.env["SECRET_STORE_BACKEND"], "postgres") != "postgres" {
+	if d.k8s == nil || d.runner == nil || d.namespace == "" {
 		return finish(errors.New("retirement services unavailable"))
+	}
+	var external *kube.ModelKeySecretEnsurer
+	switch d.env["SECRET_STORE_BACKEND"] {
+	case "", "postgres":
+		// The final transaction retires PostgreSQL sources and broker grants.
+	case "secret-manager":
+		project := d.env["GCP_PROJECT_ID"]
+		if project == "" || project != d.env["GOOGLE_CLOUD_PROJECT"] {
+			return finish(errors.New("retirement secret project unavailable"))
+		}
+		keys, err := d.modelKeyEnsurer()
+		if err != nil {
+			return finish(err)
+		}
+		external = keys
+	default:
+		return finish(errors.New("unsupported retirement secret backend"))
 	}
 	if _, err := d.retirementVM(ctx, r); err != nil {
 		return finish(err)
@@ -323,7 +340,24 @@ func (d *deploymentReconciler) retireGateway(ctx context.Context, op platformsta
 	if err := scoped.retire(ctx, check); err != nil {
 		return finish(fmt.Errorf("gateway store retirement failed: %w", err))
 	}
-	resources := [][2]string{{"Secret", kube.DefaultGatewayAuthSecretName(id)}, {"Secret", kube.DefaultModelKeySecretName(id)}, {"ServiceAccount", helm.ReleaseNameForGateway(id)}}
+	resources := [][2]string{{"Secret", kube.DefaultGatewayAuthSecretName(id)}}
+	if external != nil {
+		stage = "source-cleanup"
+		if err := check(); err != nil {
+			return finish(err)
+		}
+		if _, err := external.Source.DeleteSecret(ctx, kube.DefaultGatewayAuthSecretName(id)); err != nil {
+			return finish(errors.New("gateway auth source retirement failed"))
+		}
+		// Sync(false) revokes the issuer grant and removes the model source
+		// and Kubernetes projection, checking custody before each mutation.
+		if _, err := external.Sync(ctx, d.namespace, id, value(source.OwnerUID), false, check); err != nil {
+			return finish(err)
+		}
+	} else {
+		resources = append(resources, [2]string{"Secret", kube.DefaultModelKeySecretName(id)})
+	}
+	resources = append(resources, [2]string{"ServiceAccount", helm.ReleaseNameForGateway(id)})
 	if op.Input["retainData"] != true {
 		resources = append(resources, [2]string{"PersistentVolumeClaim", "octogee-gateway-" + id + "-data"})
 	}
