@@ -259,6 +259,25 @@ func (s *statusRecorder) Unwrap() http.ResponseWriter {
 	return s.ResponseWriter
 }
 
+// Reuse the outer request recorder without breaking streaming or upgrades.
+func TrackStatus(w http.ResponseWriter) (http.ResponseWriter, func() int) {
+	rec, ok := w.(*statusRecorder)
+	if !ok {
+		rec = &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+	}
+	return rec, func() int { return rec.status }
+}
+
+func RedactRequestPath(path string) string {
+	parts := strings.Split(path, "/")
+	for i := range parts {
+		if i >= 2 && ((parts[i-1] == "p" && len(parts[i]) == 32) || (parts[i-2] == "openclaw" && parts[i-1] == "launch")) {
+			parts[i] = "<redacted>"
+		}
+	}
+	return strings.Join(parts, "/")
+}
+
 func DefaultAllowedOrigins(getenv func(string) string) []string {
 	if getenv == nil {
 		getenv = os.Getenv
@@ -481,7 +500,7 @@ func Wrap(handler http.Handler, opts Options) http.Handler {
 				if log != nil {
 					log.ErrorContext(r.Context(), "Unhandled panic in HTTP handler", servicelogger.Fields{
 						"method": r.Method,
-						"path":   r.URL.Path,
+						"path":   RedactRequestPath(r.URL.Path),
 						"panic":  fmt.Sprintf("%v", recovered),
 					})
 				}
@@ -493,9 +512,21 @@ func Wrap(handler http.Handler, opts Options) http.Handler {
 			routeLabel := NormalizeMetricRoute(r.URL.Path)
 			metrics.ObserveHTTPRequest(r.Method, routeLabel, rec.status, elapsed)
 			if log != nil && !(opts.SkipMetricsLog && (r.URL.Path == "/metrics" || r.URL.Path == "/health" || r.URL.Path == "/readyz")) {
-				log.InfoContext(r.Context(), "http request", servicelogger.Fields{
+				writeLog := log.InfoContext
+				if rec.status >= 500 {
+					writeLog = log.ErrorContext
+				} else if rec.status >= 400 {
+					writeLog = log.WarnContext
+				} else {
+					switch r.URL.Path {
+					case "/health", "/healthz", "/ready", "/readyz", "/api/health", "/metrics", "/internal/fleet/assignment-roster", "/internal/byok/agent-model-token", "/internal/openclaw/activity/agent-identity":
+						writeLog = log.DebugContext
+					}
+				}
+				writeLog(r.Context(), "http request", servicelogger.Fields{
+					"category":   "request",
 					"method":     r.Method,
-					"path":       r.URL.Path,
+					"path":       RedactRequestPath(r.URL.Path),
 					"status":     rec.status,
 					"durationMs": float64(elapsed.Microseconds()) / 1000.0,
 					"bytes":      rec.bytes,

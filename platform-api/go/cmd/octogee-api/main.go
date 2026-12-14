@@ -734,18 +734,17 @@ func main() {
 		},
 	}
 
-	enforced := middleware.NewTenantEnforcementMiddleware(middleware.TenantEnforcementOptions{
+	enforced, err := middleware.NewTenantRouter(middleware.TenantEnforcementOptions{
 		Store:           tenantAdapter,
+		OnAccess:        middleware.TenantAccessLogger(logger),
 		ReadFlowGateway: brokers.SubscriptionFlowGatewayReader(byokStore),
 		ProductRoutes:   productRoutes,
 		Logger:          logger,
-	}, credProtected)
-
-	proxied, err := middleware.NewInternalUpstreamProxyMiddleware(middleware.InternalUpstreamProxyOptions{
+	}, middleware.InternalUpstreamProxyOptions{
 		Routes:     upstreamRoutes,
 		SigningKey: strings.TrimSpace(os.Getenv("INTERNAL_PROXY_SIGNING_KEY")),
 		Logger:     logger,
-	}, enforced)
+	}, credProtected)
 	if err != nil {
 		logger.Error("Failed to initialize internal upstream proxy", servicelogger.Fields{"error": err.Error()})
 		os.Exit(1)
@@ -781,7 +780,7 @@ func main() {
 	})
 
 	wsRouter := &wsUpgradeMux{
-		next:       proxied,
+		next:       enforced,
 		whiteboard: wbUpgradeHandler,
 		voiceRelay: voiceRelayUpgradeHandler,
 		openAILive: openAILiveUpgradeHandler,
