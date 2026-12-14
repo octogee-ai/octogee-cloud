@@ -772,13 +772,6 @@ func readDurableSystemConfigHead(openclawDir, slug string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
-type EnsureResult struct {
-	Outcome                   string
-	PendingProjectClones      []string
-	AppliedFingerprint        string
-	PermanentConfigPatchError bool
-}
-
 type RuntimeTracker struct {
 	mu                 sync.Mutex
 	activeProvisioning int
