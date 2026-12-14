@@ -563,7 +563,7 @@ func (s *httpSTTStream) run() {
 	targetURL := fmt.Sprintf("%s/internal/voice/stt?gatewayId=%s", wsBase, url.QueryEscape(s.client.GatewayID))
 	hdr := make(http.Header)
 	if tok := readVoiceSAToken(s.client.TokenPath, s.client.Getenv); tok != "" {
-		hdr.Set("x-octogee-k8s-sa-token", tok)
+		hdr.Set(auth.GatewayK8sSATokenHeader, tok)
 	}
 	dialCtx, dialCancel := context.WithTimeout(s.ctx, voiceSTTConnectTimeout)
 	conn, _, err := ws.Dial(dialCtx, targetURL, ws.DialOptions{
@@ -719,7 +719,7 @@ func (c *HTTPBrokerRelayClient) TTS(ctx context.Context, req TTSRequest, onChunk
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	if tok := readVoiceSAToken(c.TokenPath, c.Getenv); tok != "" {
-		httpReq.Header.Set("x-octogee-k8s-sa-token", tok)
+		httpReq.Header.Set(auth.GatewayK8sSATokenHeader, tok)
 	}
 	client := c.HTTPClient
 	if client == nil {
@@ -760,7 +760,7 @@ func ReadRelayStatus(ctx context.Context, baseURL, gatewayID, tokenPath string, 
 		return nil, err
 	}
 	if tok := readVoiceSAToken(tokenPath, getenv); tok != "" {
-		req.Header.Set("x-octogee-k8s-sa-token", tok)
+		req.Header.Set(auth.GatewayK8sSATokenHeader, tok)
 	}
 	if client == nil {
 		client = &http.Client{Timeout: 5 * time.Second}

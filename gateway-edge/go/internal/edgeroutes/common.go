@@ -150,7 +150,7 @@ func doInternalRequest(
 			return nil, fmt.Errorf("projected service account token unavailable: %w", tokErr)
 		}
 	} else {
-		req.Header.Set("x-octogee-k8s-sa-token", saToken)
+		req.Header.Set(auth.GatewayK8sSATokenHeader, saToken)
 	}
 	noRedirect := *client
 	noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error {
