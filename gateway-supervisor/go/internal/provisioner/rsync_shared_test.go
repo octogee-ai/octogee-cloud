@@ -548,7 +548,7 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 				delete(finalize, "loadStrategy")
 			}
 			call(target, finish, finalize, 409)
-			if runtime.patches != 1 {
+			if !reflect.DeepEqual(runtime.profiled, []string{"octogee-alice-coach"}) || runtime.patches != 1 {
 				t.Fatal("runtime patch not committed before Git failure")
 			}
 			finalize["readBuilderHandoffOnly"] = true

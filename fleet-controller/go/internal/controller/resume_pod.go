@@ -54,7 +54,8 @@ type resumeRegistryCheck func(*platformstate.Store, *platformstate.FleetRegistry
 func (d *deploymentReconciler) resumeOwnedEndpoint(ctx context.Context, root platformstate.GatewayRoot, rel *platformstate.GatewayRelease, pod surge.SurgePod, tag string, confirmEndpoint func() error, confirmRegistry resumeRegistryCheck) error {
 	id, slug := root.GatewayID, value(root.BuilderSlug)
 	mig := "surge-" + id + "-" + pod.UID
-	h, err := d.surge.ReadPodHealth(ctx, pod, id)
+	at := surge.MoveEndpoint{Pod: pod, GatewayID: id, MigrationID: mig, Slug: slug}
+	h, err := d.surge.ReadReleasedOwnerHealth(ctx, at, root.Allocation.Generation)
 	if err != nil {
 		return err
 	}
@@ -103,7 +104,7 @@ func (d *deploymentReconciler) resumeOwnedEndpoint(ctx context.Context, root pla
 		}
 		return err
 	}
-	return d.surge.ResumeOwnedPod(ctx, surge.MoveEndpoint{Pod: pod, GatewayID: id, MigrationID: mig, Slug: slug}, verify)
+	return d.surge.ResumeOwnedPod(ctx, at, root.Allocation.Generation, verify)
 }
 
 func ownedPodAssignment(ctx context.Context, tx *platformstate.Store, observed platformstate.GatewayRoot, rel *platformstate.GatewayRelease, confirmRegistry resumeRegistryCheck) (*platformstate.GatewayAssignment, error) {

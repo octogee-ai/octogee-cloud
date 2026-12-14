@@ -106,6 +106,10 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 		if which == "ok" {
 			testQueuedHandoff(t, db, load())
 		}
+		targetUID := "dst"
+		if which == "builder" {
+			targetUID = compute.GatewayVMPodName(to, "98765")
+		}
 		sends := map[string]int{}
 		stale := false
 		client := &surge.SurgeRuntimeClient{PrivateKey: priv, Transport: registryTransport(func(req *http.Request) (*http.Response, error) {
@@ -162,7 +166,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 						t.Fatal("did not hold builder activation")
 					}
 					op := load()
-					pod := "dst"
+					pod := targetUID
 					if which == "stale-builder" {
 						pod = "old"
 					}
@@ -300,6 +304,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			check(json.NewEncoder(rec).Encode(rsp))
 			return rec.Result(), nil
 		})}
+		var sawAck, sawCutover bool
 		sm := migration.SharedMove{
 			Worker: migration.TransferWorker{DB: db, Recover: func(_ context.Context, task platformstate.MigrationTransferTask, _ surge.SurgePod) error {
 				if which != "reclaim" && which != "preempted" || task.Status != "failed" || task.Attempt != 1 {
@@ -309,8 +314,18 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			}, Client: client, Now: time.Now, Pod: platformstate.MigrationTransferLeasePod{Name: "fleet", UID: "pod-fleet"}, PrepareStores: func(ctx context.Context, in migration.HandoffRequest, verify func(context.Context) error) ([]migration.SourceAnchor, error) {
 				return in.Anchors, verify(ctx)
 			}},
-			Source: surge.SurgePod{UID: "src", PodIP: "10.0.0.1"}, Target: surge.SurgePod{UID: "dst", PodIP: "10.0.0.2"},
+			Source: surge.SurgePod{UID: "src", PodIP: "10.0.0.1"}, Target: surge.SurgePod{UID: targetUID, PodIP: "10.0.0.2"},
 			CheckPair: func(_ context.Context, s migration.MoveState) error {
+				if operator && s.Operation.SchedulerHandoff["builderAcknowledgment"] != nil {
+					if s.Operation.CutoverCommittedAt == nil && !sawAck {
+						testNativeBuilderTarget(t, db, s)
+						sawAck = true
+					}
+					if s.Operation.CutoverCommittedAt != nil && !sawCutover {
+						testNativeBuilderTarget(t, db, s)
+						sawCutover = true
+					}
+				}
 				if which == "preempted" && stale {
 					return errors.New("waiting for verified destination")
 				}
@@ -494,7 +509,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 				t.Fatalf("%s rollback failed: %v %+v", which, sends, op)
 			}
 		} else if builder {
-			if op.Status != "succeeded" || op.CutoverCommittedAt == nil || sends["verify"] != 0 || sends["resume"] != 1 || nestedMap(op.SchedulerHandoff, "builderAcknowledgment")["targetPodUid"] != "dst" || sends["unmount-"+from] != 1 {
+			if op.Status != "succeeded" || op.CutoverCommittedAt == nil || sends["verify"] != 0 || sends["resume"] != 1 || nestedMap(op.SchedulerHandoff, "builderAcknowledgment")["targetPodUid"] != targetUID || sends["unmount-"+from] != 1 {
 				t.Fatal("builder handoff failed", op.Status, sends)
 			}
 		} else if op.Status != "succeeded" || op.CutoverCommittedAt == nil || sends["verify"] != 1 || sends["unmount-"+from] != 1 || sends["resume"] != 0 || sends["prepare-rsync-import-final"] != attempts {
@@ -561,6 +576,9 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			}
 		}
 		if operator {
+			if !sawAck || !sawCutover {
+				t.Fatal("missing native builder handoff observations")
+			}
 			t.Run("resume-owned-home", func(t *testing.T) { testOwnedPodResume(t, db, to, operatorPod.pod) })
 			builder = false
 			from, to = to, "shared-pod"
@@ -573,6 +591,9 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			operatorPod.pod.Status["conditions"] = []any{map[string]any{"type": "Ready", "status": "True"}}
 			sm.Source, err = probe.movePod(ctx, from)
 			check(err)
+			t.Run("return-after-activation", func(t *testing.T) {
+				testPreviousBuilderReceipt(t, db, load(), op, sm.Source)
+			})
 			t.Run("return-pins", func(t *testing.T) { testMoveImportPin(t, db, load(), sm.Source) })
 			sm.CheckPair = func(ctx context.Context, s migration.MoveState) error {
 				if sends["unmount-"+from] > 0 {
@@ -643,6 +664,11 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			sm.Source, sm.Target = sm.Target, sm.Source
 			sm.Source.UID = "octogee-gateway-" + from + "-vm-98765"
 			sm.Source.Name = sm.Source.UID
+			t.Run("vm-return-after-activation", func(t *testing.T) {
+				running := sm.Source
+				running.GatewayContainerRunning, running.Ready, running.Image = true, true, "registry/octogee-gateway-builder:aaaaaaa"
+				testPreviousBuilderReceipt(t, db, load(), op, running)
+			})
 			disk := map[string]any{"id": "88", "source": "projects/project/zones/zone/disks/home"}
 			check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeDisk": disk}}, nil))
 			guest := &warmVM{testVM: testVM{state: compute.VmDescription{ID: "98765", Name: "fixture", Zone: "zone", Status: "RUNNING", InternalIP: "10.0.0.2", Metadata: map[string]string{"gateway-id": from, "octogee-owner-uid": uid}}}, disks: compute.GuestDisks{Home: disk, BootImageID: "21", BootDiskID: "22"}}
@@ -866,6 +892,24 @@ func testMoveImportPin(t *testing.T, db *platformstate.Store, op platformstate.O
 			t.Fatal("accepted ambiguous source marker")
 		}
 	}
+	gate.terminal = completedResume(id, slug, pod.UID)
+	refuse(nil)
+	if state.Source.GatewayClass == "isolated" {
+		for key, bad := range map[string]any{"slug": "other", "migrationId": "mig-old", "targetPodUid": "old", "completionStarted": false, "processHeld": true} {
+			gate.terminal[key] = bad
+			refuse(&state)
+			delete(gate.terminal, key)
+			refuse(&state)
+			gate.terminal = completedResume(id, slug, pod.UID)
+		}
+		gate.generation = 2
+		refuse(&state)
+		gate.generation = 1
+		check(d.checkMoveRoster(ctx, id, pod, &state))
+	} else {
+		refuse(&state)
+		gate.terminal = nil
+	}
 	for _, pins := range [][]string{{"other"}, {slug, slug}, {slug, "other"}} {
 		gate.pins = pins
 		refuse(&state)
@@ -886,4 +930,84 @@ func testMoveImportPin(t *testing.T, db *platformstate.Store, op platformstate.O
 	refuse(&state)
 	check(db.Journal.DeleteOperation(ctx, other))
 	check(d.checkMoveRoster(ctx, id, pod, &state))
+}
+
+// Native finish releases the process before returning the transfer receipt.
+// The ensuing claim revision must verify the same terminal on both sides
+// of the ownership transaction. It cannot borrow a restart receipt.
+func testNativeBuilderTarget(t *testing.T, db *platformstate.Store, s migration.MoveState) {
+	t.Helper()
+	ctx := t.Context()
+	in := s.Request
+	pod := surge.SurgePod{UID: "dst", PodIP: "10.0.0.2", GatewayContainerRunning: true}
+	gate := signedResumeGate(t, in.To, in.Slug, pod.UID, "aaaaaaa", 1)
+	gate.ready = true
+	gate.terminal = completedResume(in.To, in.Slug, pod.UID)
+	d := deploymentReconciler{store: db, surge: gate.client}
+	refuse := func(input migration.MoveState) {
+		t.Helper()
+		if _, err := d.readBuilderTargetHealth(ctx, pod, input); err == nil {
+			t.Fatal("accepted unverified builder terminal")
+		}
+	}
+	refuse(s)
+	gate.terminal["migrationId"] = in.MigrationID
+	pending := s
+	pending.Operation.SchedulerHandoff = nil
+	refuse(pending)
+	stale := s
+	stale.Request.BuilderLease = "other"
+	refuse(stale)
+	gate.generation = 2
+	refuse(s)
+	gate.generation = 1
+	h, err := d.readBuilderTargetHealth(ctx, pod, s)
+	if err != nil || h.TerminalTarget == nil || *h.TerminalTarget != in.MigrationID || h.Status != "ready" {
+		t.Fatalf("terminal rejected after builder ACK: %v", err)
+	}
+}
+
+// A direct return can still see the completed activation receipt. The
+// original delivery cannot be inherited by a later pod or attempt.
+func testPreviousBuilderReceipt(t *testing.T, db *platformstate.Store, returning, activation platformstate.OperationRecord, pod surge.SurgePod) {
+	ctx := t.Context()
+	state, err := migration.ReadMove(ctx, db, returning)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, slug := state.Request.From, state.Request.Slug
+	check := func(expect bool, observed string, receipt string) {
+		t.Helper()
+		pod.UID = observed
+		gate := signedResumeGate(t, id, slug, observed, "aaaaaaa", 1)
+		gate.terminal = completedResume(id, slug, observed)
+		gate.terminal["migrationId"] = receipt
+		gate.ready = true
+		d := deploymentReconciler{store: db, surge: gate.client}
+		if err := d.checkMoveRoster(ctx, id, pod, &state); (err == nil) != expect {
+			t.Fatalf("expected return eligibility %t, got %v", expect, err)
+		}
+	}
+	previous := "mig-" + activation.ID
+	original := textField(activation.Output, "targetPodUid")
+	check(false, "replacement", previous)
+	check(false, original, "mig-"+returning.ID)
+	check(true, original, previous)
+	task, err := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(previous, "final"))
+	if err != nil || task == nil {
+		t.Fatal("missing completed activation attempt", err)
+	}
+	saved := *task
+	task.AttemptID = "58ae9041-cbb7-4fba-a7fd-b633dd956123"
+	if err := db.MigrationTasks.Claim(ctx, *task, task.Revision, false); err != nil {
+		t.Fatal(err)
+	}
+	check(false, original, previous)
+	updated, err := db.MigrationTasks.Get(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.MigrationTasks.Claim(ctx, saved, updated.Revision, false); err != nil {
+		t.Fatal(err)
+	}
 }

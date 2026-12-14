@@ -14,7 +14,9 @@ import (
 
 // Capture the source manifest under current broker authority before
 // detaching the live agent roster or staging any files.
-func (m *MigrationHTTPState) stageSharedSource(ctx context.Context, scope transferScope, stage string) (*sourcetransferstage.SharedActivation, []sourcetransferstage.TransferSource, error) {
+func (m *MigrationHTTPState) stageSharedSource(ctx context.Context, scope transferScope, stage string) (_ *sourcetransferstage.SharedActivation, _ []sourcetransferstage.TransferSource, result error) {
+	phase := "source-authority"
+	defer func() { m.syncFailure(phase, result) }()
 	if m.Lifecycle == nil || m.Lifecycle.Isolated && m.finalCandidate == nil || m.RPC == nil || scope.mode != "final" {
 		return nil, nil, errRefuseStage
 	}
@@ -35,6 +37,7 @@ func (m *MigrationHTTPState) stageSharedSource(ctx context.Context, scope transf
 	if configPath == "" {
 		configPath = filepath.Join(m.OpenClawDir, "openclaw.json")
 	}
+	phase = "manifest"
 	activation, err := sourcetransferstage.CaptureSharedSource(ctx, workspace, stage, configPath)
 	if err != nil {
 		return nil, nil, err
@@ -46,6 +49,7 @@ func (m *MigrationHTTPState) stageSharedSource(ctx context.Context, scope transf
 	if _, err = claim.activeRoster(dirs); err != nil {
 		return nil, nil, err
 	}
+	phase = "detach"
 	handoff.Current = activation.Current
 	if err := m.stageSourceFiles(ctx, claim, stage, sources, handoff); err != nil {
 		return nil, nil, err

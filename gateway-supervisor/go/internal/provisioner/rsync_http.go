@@ -179,6 +179,7 @@ func (m *MigrationHTTPState) HandlePrepareRsyncImport(w http.ResponseWriter, r *
 			_, err = m.checkBuilder(r.Context(), p.transferScope, claim, true)
 		}
 		if err != nil || !m.Lifecycle.Isolated && !m.targetTransferAllowed(r.Context(), p.transferScope, claim) {
+			m.syncFailure("prepare", errRefuseStage)
 			busyImport(w)
 			return
 		}
@@ -301,6 +302,7 @@ func (m *MigrationHTTPState) HandleFinishRsyncImport(w http.ResponseWriter, r *h
 		}
 		b, err := m.builderAdmission(r.Context(), p.transferScope, *s.finalClaim)
 		if err != nil || b.held {
+			m.syncFailure("admission", errRefuseStage)
 			// The retained-source transfer is only legal on a target that
 			// finished normal startup. No live files or roster are touched.
 			busyImport(w)
@@ -362,6 +364,7 @@ func (m *MigrationHTTPState) HandleFinishRsyncImport(w http.ResponseWriter, r *h
 		if m.Lifecycle.Isolated {
 			ack, err := m.replayBuilderHandoff(r.Context(), p)
 			if err != nil {
+				m.syncFailure("ack", err)
 				busyImport(w)
 				return
 			}

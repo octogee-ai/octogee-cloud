@@ -8,6 +8,7 @@ import (
 	"maps"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -201,4 +202,59 @@ var systemConfigCommit = regexp.MustCompile("^[0-9a-f]{40,64}$")
 func validBuilderAck(ack map[string]any, in HandoffRequest, pod, attempt string) bool {
 	commit, _ := ack["systemConfigCommit"].(string)
 	return pod != "" && attempt != "" && ack["migrationId"] == in.MigrationID && ack["slug"] == in.Slug && ack["uid"] == in.UID && ack["gatewayId"] == in.To && ack["sourceGatewayId"] == in.From && ack["sourceEpoch"] == float64(in.Epoch) && ack["claimStartedAt"] == float64(in.ClaimStartedAt) && ack["targetPodUid"] == pod && ack["transferAttemptId"] == attempt && systemConfigCommit.MatchString(commit)
+}
+
+// VerifyBuilderDelivery binds a terminal process report to the same final
+// transfer attempt and custody receipt required at ownership cutover.
+func VerifyBuilderDelivery(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord, in HandoffRequest, pod string) error {
+	if op.ID != in.OperationID || in.MigrationID != "mig-"+op.ID || op.StartedAt == nil || *op.StartedAt != in.ClaimStartedAt || op.Output["targetPodUid"] != pod || in.BuilderLease == "" {
+		return errors.New("builder delivery scope changed")
+	}
+	task, err := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, "final"))
+	if err != nil {
+		return err
+	}
+	ack, _ := op.SchedulerHandoff["builderAcknowledgment"].(map[string]any)
+	if !completedTask(task, in, "final") || !validBuilderAck(ack, in, pod, task.AttemptID) {
+		return errors.New("builder final delivery is not acknowledged")
+	}
+	return nil
+}
+
+// VerifyPreviousBuilderDelivery is only for an isolated source being
+// returned directly after activation. A later move for the same user cannot
+// reuse an earlier terminal, even if it returns to the same guest.
+func VerifyPreviousBuilderDelivery(ctx context.Context, tx *platformstate.Store, s MoveState, pod, terminal string) error {
+	deny := errors.New("activation receipt does not own this serving assignment")
+	id, ok := strings.CutPrefix(terminal, "mig-")
+	a, lease := s.Assignment, s.Source.Allocation
+	if !ok || id == "" || len(id) > 200 || lease == nil || s.Request.ReturnLease == "" || lease.LeaseID != s.Request.ReturnLease ||
+		a.Source != "migrate-user" || a.State != "serving" || a.GatewayID != s.Request.From || a.Epoch < 1 || s.User.Gateway == nil ||
+		s.User.Gateway.GatewayAssignedAt == nil || *s.User.Gateway.GatewayAssignedAt != a.CreatedAt {
+		return deny
+	}
+	op, err := tx.Journal.GetOperation(ctx, id)
+	if err != nil {
+		return err
+	}
+	if op == nil || op.Kind != "migrate-user" || op.Status != "succeeded" || op.SupersededBy != nil || op.CancellationRequestedAt != nil ||
+		op.RolledBack == nil || *op.RolledBack || op.StartedAt == nil || *op.StartedAt <= 0 || *op.StartedAt > a.CreatedAt ||
+		op.CutoverCommittedAt == nil || *op.CutoverCommittedAt != a.CreatedAt || op.CompletedAt == nil || *op.CompletedAt < a.CreatedAt ||
+		op.SchedulerHandoffReleased == nil || !*op.SchedulerHandoffReleased || op.SchedulerHandoffReleasedAt == nil || *op.SchedulerHandoffReleasedAt != *op.CompletedAt ||
+		op.Input["uid"] != a.UID || op.Input["userSlug"] != a.Slug || op.Input["toGatewayId"] != a.GatewayID || op.Output["sharedMoveVersion"] != "1" {
+		return deny
+	}
+	if strings.HasPrefix(lease.LeaseID, "operator-") {
+		if op.Input["source"] != "operator-isolated-gateway" || s.User.OpenClaw.ManagedBy != "operator" {
+			return deny
+		}
+	} else if op.ID != fmt.Sprintf("builder-activate-%s-g%d", a.GatewayID, lease.Generation) || op.Input["source"] != "builder-activation-lease" {
+		return deny
+	}
+	from, _ := op.Input["fromGatewayId"].(string)
+	if from == "" || from == a.GatewayID {
+		return deny
+	}
+	prior := HandoffRequest{OperationID: id, MigrationID: terminal, From: from, To: a.GatewayID, BuilderLease: lease.LeaseID, ClaimStartedAt: *op.StartedAt, UID: a.UID, Slug: a.Slug, Epoch: a.Epoch - 1}
+	return VerifyBuilderDelivery(ctx, tx, *op, prior, pod)
 }

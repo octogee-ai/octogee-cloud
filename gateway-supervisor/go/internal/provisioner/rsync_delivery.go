@@ -247,8 +247,10 @@ func (d *sharedDelivery) rollback(ctx context.Context) error {
 	return tx.rollback(recovery)
 }
 
-func (d *sharedDelivery) install(ctx context.Context, landing string, expedited bool) error {
+func (d *sharedDelivery) install(ctx context.Context, landing string, expedited bool) (result error) {
 	m := d.m
+	phase := "admission"
+	defer func() { m.syncFailure(phase, result) }()
 	if d.builder != nil && d.builder.preserve && d.builder.held || !m.untouchedTarget(ctx, d.scope.slug) {
 		return errRefuseStage
 	}
@@ -269,6 +271,7 @@ func (d *sharedDelivery) install(ctx context.Context, landing string, expedited 
 	if err := d.verifyAnchors(ctx, landing, false); err != nil {
 		return err
 	}
+	phase = "publish"
 	tx, err := m.newPublication(ctx, d.scope, d.claim, landing, d.current)
 	if err != nil {
 		return err
@@ -279,6 +282,7 @@ func (d *sharedDelivery) install(ctx context.Context, landing string, expedited 
 	if err := tx.install(ctx); err != nil {
 		return errors.Join(err, d.rollback(ctx))
 	}
+	phase = "restore"
 	for _, spec := range d.specs {
 		if err := runtimerestore.AssertUserStorePath(m.OpenClawDir, spec.Workspace); err != nil {
 			return errors.Join(err, d.rollback(ctx))
@@ -331,10 +335,30 @@ func (d *sharedDelivery) install(ctx context.Context, landing string, expedited 
 	return tx.mark("patching")
 }
 
+func (d *sharedDelivery) prepareProfiles(ctx context.Context) error {
+	// The transfer carries agent stores, not the source gateway's auth
+	// profiles. Ask the runtime to ensure its own references for exactly the
+	// restored agents before applying subscriptions or enabling any routes.
+	// The plugin rechecks roster ownership and refuses conflicting profiles.
+	ids := make([]string, len(d.specs))
+	for i, spec := range d.specs {
+		ids[i] = spec.AgentID
+	}
+	if err := d.m.RPC.BrokerProfilesMaterialize(ctx, ids); err != nil {
+		return err
+	}
+	if sync := d.m.Lifecycle.SyncProfiles; sync != nil {
+		return sync(ctx, d.scope.slug, "")
+	}
+	return nil
+}
+
 // A patch is the runtime commit boundary. Retry verification after an
 // uncertain response, never unmount an already admitted tenant.
-func (d *sharedDelivery) apply(ctx context.Context) error {
+func (d *sharedDelivery) apply(ctx context.Context) (result error) {
 	m := d.m
+	phase := "restore"
+	defer func() { m.syncFailure(phase, result) }()
 	if err := d.current(ctx); err != nil {
 		return err
 	}
@@ -348,14 +372,15 @@ func (d *sharedDelivery) apply(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	phase = "projects"
 	if err := d.prepareProjectWorkspaces(ctx, projection); err != nil {
 		return err
 	}
-	if m.Lifecycle.SyncProfiles != nil {
-		if err := m.Lifecycle.SyncProfiles(ctx, d.scope.slug, ""); err != nil {
-			return err
-		}
+	phase = "profiles"
+	if err := d.prepareProfiles(ctx); err != nil {
+		return err
 	}
+	phase = "apply"
 	if d.tx == nil || d.tx.Phase == "patching" {
 		_, err := ApplyConfigPatch(ctx, ApplyConfigPatchArgs{
 			LogPrefix: fmt.Sprintf("[import:%s]", d.scope.slug),
@@ -392,6 +417,7 @@ func (d *sharedDelivery) apply(ctx context.Context) error {
 	if err := d.current(ctx); err != nil {
 		return err
 	}
+	phase = "verify"
 	reload, err := m.RPC.SecretsReload(ctx)
 	if err != nil || !reload.OK || reload.WarningCount > 0 {
 		return errUnconfirmed
@@ -549,7 +575,9 @@ func (d *sharedDelivery) publish(ctx context.Context, landing string, expedited 
 	if err := d.apply(ctx); err != nil {
 		return errors.Join(errUnconfirmed, err)
 	}
-	return d.finish(ctx, expedited)
+	err := d.finish(ctx, expedited)
+	d.m.syncFailure("ack", err)
+	return err
 }
 
 // A shared source never borrows the target's identity capture. Only

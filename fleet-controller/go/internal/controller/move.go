@@ -127,7 +127,12 @@ func (d *deploymentReconciler) checkMoveRoster(ctx context.Context, id string, p
 	if err != nil {
 		return err
 	}
-	h, err := d.surge.ReadPodHealth(ctx, pod, id)
+	var h *surge.SurgePodHealth
+	if source != nil && source.Request.From == id && source.Request.ReturnLease != "" && source.Source.Allocation != nil {
+		h, err = d.surge.ReadReturningOwnerHealth(ctx, pod, id, source.Request.Slug, source.Source.Allocation.Generation)
+	} else {
+		h, err = d.surge.ReadPodHealth(ctx, pod, id)
+	}
 	if err != nil {
 		return err
 	}
@@ -136,13 +141,14 @@ func (d *deploymentReconciler) checkMoveRoster(ctx context.Context, id string, p
 	if h.Status != "ready" || !h.HandoffReleased || h.Version != tag && !strings.HasSuffix(pod.Image, ":"+h.Version) || !(&sharedSession{rows: rows}).exactRoster(h.MountedCustomers) || slices.ContainsFunc(rows, func(a platformstate.GatewayAssignment) bool { return a.State != "serving" }) {
 		return errors.New("shared migration roster not settled")
 	}
-	if len(h.MigratingIn) == 0 {
+	if len(h.MigratingIn) == 0 && h.TerminalTarget == nil {
 		return nil
 	}
-	// A successful import leaves a timed eviction guard on the destination.
-	// Only that exact serving owner can carry it into an isolated return or
+	// A successful import leaves a timed eviction guard, and an isolated
+	// resume retains a completed receipt. Only the serving owner can
+	// carry this evidence into an isolated return or
 	// the next move out of Shared. Targets and Shared rolls stay strict.
-	unsettled := errors.New("migration source has an unverified import pin")
+	unsettled := errors.New("migration source has unverified handoff evidence")
 	if source == nil || source.Request.From != id || source.Operation.Status != "pending" ||
 		!h.OnlyOwnerImportPin(source.Request.Slug) || !pod.Ready || source.Assignment.Revision == "" {
 		return unsettled
@@ -167,6 +173,11 @@ func (d *deploymentReconciler) checkMoveRoster(ctx context.Context, id string, p
 			live.Source.GatewayClass == "isolated" && len(rows) != 1 ||
 			!slices.ContainsFunc(rows, func(r platformstate.GatewayAssignment) bool { return r.UID == a.UID && r.Revision == a.Revision }) {
 			return unsettled
+		}
+		if h.TerminalTarget != nil && *h.TerminalTarget != "surge-"+id+"-"+pod.UID {
+			if err := migration.VerifyPreviousBuilderDelivery(ctx, tx, live, pod.UID, *h.TerminalTarget); err != nil {
+				return err
+			}
 		}
 		return excludeCompetingTransfers(ctx, tx, a, live.Operation.ID)
 	})
@@ -259,7 +270,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 					return errors.New("isolated migration endpoint changed")
 				}
 				if building && lastVMRevision != s.Operation.Revision {
-					h, e := d.surge.ReadPodHealth(ctx, active, to)
+					h, e := d.readBuilderTargetHealth(ctx, active, s)
 					if e != nil {
 						return e
 					}
@@ -547,4 +558,33 @@ func (d *deploymentReconciler) parkReturnedVM(ctx context.Context, s migration.M
 		return errors.New("waiting for VM suspension")
 	}
 	return check(ctx)
+}
+
+// The native guest settles the process gate before it acknowledges the
+// final import. A running migration may use that receipt after the ACK and
+// completed transfer were persisted together. Active transfers stay strict.
+func (d *deploymentReconciler) readBuilderTargetHealth(ctx context.Context, pod surge.SurgePod, s migration.MoveState) (*surge.SurgePodHealth, error) {
+	in, op, a := s.Request, s.Operation, s.Target.Allocation
+	if op.Status != "running" || op.SchedulerHandoff["builderAcknowledgment"] == nil || a == nil || in.BuilderLease == "" || a.LeaseID != in.BuilderLease {
+		return d.surge.ReadPodHealth(ctx, pod, in.To)
+	}
+	at := surge.MoveEndpoint{Pod: pod, GatewayID: in.To, Slug: in.Slug, MigrationID: in.MigrationID}
+	h, err := d.surge.ReadReleasedOwnerHealth(ctx, at, a.Generation)
+	if err != nil || h.TerminalTarget == nil {
+		return h, err
+	}
+	err = d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.verify-terminal-receipt", ReadOnly: true}, func(tx *platformstate.Store) error {
+		current, err := migration.ReadMove(ctx, tx, op)
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(current.Request, in) || current.Target.Revision != s.Target.Revision || current.Assignment.Revision != s.Assignment.Revision || !reflect.DeepEqual(current.Operation.SchedulerHandoff, op.SchedulerHandoff) {
+			return errors.New("builder terminal handoff changed")
+		}
+		return migration.VerifyBuilderDelivery(ctx, tx, current.Operation, in, pod.UID)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return h, nil
 }
