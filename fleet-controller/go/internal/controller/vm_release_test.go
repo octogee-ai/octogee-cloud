@@ -48,7 +48,7 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store) {
 	check(os.WriteFile(ca, []byte("fixture"), 0600))
 	check(os.WriteFile(values, []byte("gatewayEdge:\n  enabled: true\n  publicAppOrigins: [https://app.example.com]\n"), 0600))
 	id, uid, slug := "gw-alice", "u-alice", "alice"
-	a := map[string]any{"leaseId": "lease", "generation": 3, "claimedByUid": uid}
+	a := map[string]any{"kind": "disposable-builder", "schemaVersion": 1, "leaseId": "lease", "generation": 3, "claimedByUid": uid}
 	check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": id, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 2, "desiredRelease": 2, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "isolated", "profile": "isolated", "imageProfile": "isolated", "sizingTier": "s", "sizingProfile": "retained", "ownerUid": uid, "builderSlug": slug, "allocation": a}))
 	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: int64(1)}))
 	check(db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: slug, Persona: map[string]any{"name": "Alice"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
@@ -173,6 +173,71 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store) {
 		if awake.VM["status"] != "RUNNING" || number(awake.VMInstance["replicas"]) != 1 || strings.Join(guest.events, ",") != "suspend,resume" {
 			t.Fatal("VM not resumed", guest.events)
 		}
+		// A cold restart can lose the process marker even though the same
+		// owner is already serving. No activation migration will release it.
+		check(db.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"status": "complete"}}, nil))
+		gate := signedResumeGate(t, id, slug, "octogee-gateway-"+id+"-vm-123", "aaaaaaa-oc2026.12.13", 3)
+		d.surge = gate.client
+		defer func() { d.surge = nil }()
+		report := map[string]any{"status": "booting", "lastHeartbeatAt": 200, "startedAt": 100, "openclawProcess": map[string]any{"state": "held"}, "mountedCustomers": []string{slug}, "configuredBuilder": map[string]any{"state": "claimed", "generation": 3}}
+		evidence := func(instance string, at int, containers []any) {
+			check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": report, "vmImages": map[string]any{"instanceId": instance, "observedAt": at, "containers": containers}}, nil))
+		}
+		evidence("999", 200, checks)
+		observe()
+		evidence("123", 9, checks)
+		observe()
+		evidence("123", 200, []any{checks[0], container("gateway-edge", "other")})
+		observe()
+		evidence("123", 200, checks)
+		check(db.Gateways.PatchAssignment(ctx, id, uid, map[string]any{"state": "quiescing"}, nil))
+		observe()
+		check(db.Gateways.PatchAssignment(ctx, id, uid, map[string]any{"state": "serving"}, nil))
+		report["configuredBuilder"] = map[string]any{"state": "claimed", "generation": 2}
+		evidence("123", 200, checks)
+		observe()
+		report["configuredBuilder"] = map[string]any{"state": "claimed", "generation": 3}
+		report["openclawProcess"] = map[string]any{"state": "hydrated", "migrationId": "mig-inbound"}
+		evidence("123", 200, checks)
+		observe()
+		report["openclawProcess"] = map[string]any{"state": "held"}
+		evidence("123", 200, checks)
+		if gate.holds != 0 || gate.releases != 0 {
+			t.Fatal("accepted stale or migrating guest")
+		}
+		current, err := db.Gateways.GetRoot(ctx, id)
+		check(err)
+		reject := func(holds int) {
+			t.Helper()
+			live, err := db.FleetRegistry.Get(ctx, id)
+			check(err)
+			if err := d.observeVM(ctx, *current, live); err == nil || gate.holds != holds || gate.releases != 0 {
+				t.Fatalf("expected refusal after reservation %d, got %d/%d: %v", holds, gate.holds, gate.releases, err)
+			}
+		}
+		gate.afterHold = func() { guest.state.ID = "456" }
+		reject(1)
+		guest.state.ID = "123"
+		gate.afterHold = func() { evidence("999", 200, checks) }
+		reject(2)
+		evidence("123", 200, checks)
+		gate.afterHold = func() { check(db.Gateways.PatchAssignment(ctx, id, uid, map[string]any{"epoch": 2}, nil)) }
+		reject(3)
+		check(db.Gateways.PatchAssignment(ctx, id, uid, map[string]any{"epoch": 1}, nil))
+		fence := map[string]any{"operationId": "move-away", "gatewayId": id, "assignmentEpoch": 1}
+		gate.afterHold = func() { check(db.Users.SetFence(ctx, uid, "restoreFence", fence, "absent")) }
+		reject(4)
+		check(db.Users.SetFence(ctx, uid, "restoreFence", platformstate.Clear, fence))
+		gate.afterHold = func() { guest.state.LastStartTimestamp = "2026-12-14T00:00:00Z" }
+		reject(5)
+		guest.state.LastStartTimestamp = ""
+		gate.afterHold = nil
+		observe()
+		observe()
+		if gate.holds != 6 || gate.releases != 1 || strings.Join(guest.events, ",") != "suspend,resume" {
+			t.Fatalf("resume changed guest or repeated release: %d/%d", gate.holds, gate.releases)
+		}
+
 	})
 	t.Run("prewarm", func(t *testing.T) { testRetainedGuest(t, &d, payload, rt.VM) })
 	for _, slug := range []string{"echo", "retained"} {

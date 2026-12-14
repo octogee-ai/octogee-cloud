@@ -292,7 +292,7 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 
 		return d.convergeVMRelease(ctx, root, vm)
 	}
-	return nil
+	return d.resumeOwnedVM(ctx, root, rt, vm)
 }
 func (d *deploymentReconciler) handleVMOperation(ctx context.Context, op platformstate.OperationRecord) operationResult {
 	id, action := textField(op.Input, "gatewayId"), textField(op.Input, "action")
