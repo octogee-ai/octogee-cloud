@@ -42,6 +42,7 @@ import {
   findPathTraversalViolation,
   type MigrationHandlerDeps,
 } from "../lib/fleet-http-migration/index.js";
+import { recordImportedActivationFingerprint } from "../lib/fleet-http-migration/target-activation.js";
 import { heldNativeSourceReconcileJobId, gatewayScopedJobId, signFleetHttpRequest, sourceActivationReadinessJobId } from "../lib/fleet-signature.js";
 import { reserveLoopbackPort } from "../lib/migration-rsync-tls.js";
 import { liveImportAdmissionPath } from "../lib/migration-staging.js";
@@ -2192,6 +2193,21 @@ describe("queued-rsync migration control handlers", () => {
       expect(getStatus()).toBe(401);
     }
     expect(exportOpenClawActivationManifest).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a shared gateway", false, "standard", false, undefined, "0123456789abcdef!accounts-verify-pending"],
+    ["a shared gateway with deferred checkouts", false, "standard", true, undefined, "0123456789abcdef!clones-pending!accounts-verify-pending"],
+    ["a shared gateway with expedited hydration", false, "expedited", false, undefined, "0123456789abcdef!import-reconcile-pending!accounts-verify-pending"],
+    ["a shared gateway awaiting verification", false, "expedited", false, "pending", ""],
+    ["an isolated gateway", true, "standard", false, undefined, "0123456789abcdef"],
+  ] as const)("records an activation on %s for the first reconcile", (_case, isolated, loadStrategy, deferred, verificationPending, recorded) => {
+    const recordAppliedFingerprint = vi.fn();
+    const adapter = mkAdapter({ isIsolatedGateway: () => isolated, recordAppliedFingerprint });
+
+    recordImportedActivationFingerprint(mkDeps({ adapter }), "chris", { appliedFingerprint: "0123456789abcdef", verificationPending }, loadStrategy, deferred);
+
+    expect(recordAppliedFingerprint).toHaveBeenCalledExactlyOnceWith("chris", recorded);
   });
 
   it("createActivateImportHandler records a completed standard activation", async () => {

@@ -551,6 +551,9 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 	if string(raw) != "original" || live.patches != 1 || live.restored != 2 || reports.Load() != 3 || !HasMountedMarker(filepath.Join(dst, "customers"), "alice") || !reflect.DeepEqual(to.Runtime.MountedUsers(), []string{"alice"}) {
 		t.Fatal("interrupted activation lost identity or repeated publication", live.patches, live.restored, reports.Load(), string(raw))
 	}
+	if fp, pending := accountVerifyPendingFingerprint(to.Lifecycle.appliedFP["alice"]); !pending || fp == "" {
+		t.Fatal("shared activation did not leave its account allowlists for the first reconcile to verify", to.Lifecycle.appliedFP["alice"])
+	}
 
 	for _, tc := range []struct {
 		name                 string
