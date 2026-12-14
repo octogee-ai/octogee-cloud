@@ -18,17 +18,6 @@ func detachedDemand(ctx context.Context, tx *platformstate.Store, root platforms
 	if err := adminapi.DetachedComputer(ctx, tx, u); err != nil {
 		return err
 	}
-	projected := *u
-	if u.Home.HomeArchive != nil {
-		next, err := adminapi.DetachedArchive(ctx, tx, u)
-		if err != nil {
-			return err
-		}
-		projected.Home.HomeArchive = next
-	}
-	if err := migration.CheckParkedRetirement(ctx, tx, projected, root.GatewayID); err != nil {
-		return err
-	}
 	rows, err := tx.Gateways.ListAssignments(ctx, root.GatewayID, 0)
 	if err != nil {
 		return err
@@ -42,6 +31,22 @@ func detachedDemand(ctx context.Context, tx *platformstate.Store, root platforms
 	}
 	return nil
 }
+
+func parkedLineage(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, u *platformstate.PlatformUserRecord, now int64) (migration.ParkedRetirement, error) {
+	if u.Home.Computer == nil {
+		return migration.ParkedRetirement{}, nil
+	}
+	projected := *u
+	if u.Home.HomeArchive != nil {
+		next, err := adminapi.DetachedArchive(ctx, tx, u)
+		if err != nil {
+			return migration.ParkedRetirement{}, err
+		}
+		projected.Home.HomeArchive = next
+	}
+	return migration.ReadParkedRetirement(ctx, tx, projected, root.GatewayID, now)
+}
+
 func recordedComputer(vm compute.VmDescription, u *platformstate.PlatformUserRecord, env string) bool {
 	c := u.Home.Computer
 	return (env == "test" || env == "prod") && numericID.MatchString(vm.ID) && vm.ID == c["instanceId"] && vm.Name == c["instanceName"] && vm.Zone == c["zone"] && vm.Zone == u.Home.HomeDisk["zone"] && vm.ExternalIP == "" && vm.Metadata["octogee-owner-uid"] == u.UID && vm.Labels["purpose"] == "octogee-computer" && vm.Labels["octogee-environment"] == env && vm.Labels["octogee-owner-uid"] == strings.ToLower(u.UID)
@@ -54,7 +59,7 @@ type computerBinder interface {
 
 // Reuse only the previously parked physical machine. A retry may observe
 // either the old binding, a completed label update, or the new binding.
-func (d *deploymentReconciler) rebindComputer(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, opts helm.UpsertInstanceOpts, bridge string, u *platformstate.PlatformUserRecord, check func() error) (*compute.VmDescription, compute.GuestDisks, error) {
+func (d *deploymentReconciler) rebindComputer(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, opts helm.UpsertInstanceOpts, bridge string, u *platformstate.PlatformUserRecord, lineage migration.ParkedRetirement, check func() error) (*compute.VmDescription, compute.GuestDisks, error) {
 	empty := compute.GuestDisks{}
 	fail := errors.New("detached guest identity or allocation changed")
 	binder, ok := d.vm.(computerBinder)
@@ -97,6 +102,9 @@ func (d *deploymentReconciler) rebindComputer(ctx context.Context, root platform
 		boot = disks.BootDiskID
 		if pin := nestedMap(home, "bootImage"); pin != nil && (pin["id"] != disks.BootImageID || pin["name"] != disks.BootImageName || pin["homeId"] != home["id"] || pin["homeAdmission"] != true) {
 			return nil, empty, fail
+		}
+		if err := lineage.Verify(ctx, d.vm, *vm, disks); err != nil {
+			return nil, empty, err
 		}
 		if err := check(); err != nil {
 			return nil, empty, err

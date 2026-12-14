@@ -261,7 +261,7 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store) {
 
 	})
 	t.Run("prewarm", func(t *testing.T) { testRetainedGuest(t, &d, payload, rt.VM) })
-	for _, slug := range []string{"echo", "retained", "spot", "detached", "rearmed"} {
+	for _, slug := range []string{"echo", "retained", "spot", "detached", "rearmed", "replaced", "interruption"} {
 		t.Run(slug, func(t *testing.T) { verifyFirstBoot(t, &d, payload, checks, slug) })
 	}
 }
@@ -332,7 +332,7 @@ func verifyFirstBoot(t *testing.T, d *deploymentReconciler, payload map[string]a
 	check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": from, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
 	check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: from, UID: uid, Slug: slug, Source: "onboarding", State: "serving", Epoch: 1, CreatedAt: 1, UpdatedAt: 1}))
 	check(db.Users.Patch(ctx, uid, map[string]any{"gateway": map[string]any{"gatewayId": from, "gatewayAssignedAt": 1}}, nil))
-	detached := slug == "detached" || slug == "rearmed"
+	detached := slug == "detached" || slug == "rearmed" || slug == "replaced" || slug == "interruption"
 	generation := 1
 	if detached {
 		generation = 3

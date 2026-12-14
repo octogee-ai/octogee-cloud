@@ -3,23 +3,30 @@ package migration
 import (
 	"context"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 )
 
-// CheckParkedRetirement rejects a detached guest before rebinding if it could
-// not discharge the previous scheduler. Any replacement image needs its
-// independent upgrade proof. Actual retirement still requires the running VM.
-func CheckParkedRetirement(ctx context.Context, tx *platformstate.Store, u platformstate.PlatformUserRecord, target string) error {
-	r := u.Fences.PendingNativeSchedulerRetirement
-	if r == nil {
+// ParkedRetirement carries the same immutable proof across the physical
+// rebind and the guarded registry publication. It grants no scheduler access.
+type ParkedRetirement struct{ plan *retirementPlan }
+
+func ReadParkedRetirement(ctx context.Context, tx *platformstate.Store, u platformstate.PlatformUserRecord, target string, now int64) (ParkedRetirement, error) {
+	if u.Fences.PendingNativeSchedulerRetirement == nil {
+		return ParkedRetirement{}, nil
+	}
+	p, err := readRetirementHistory(ctx, tx, u, u.Home.Computer, target, now)
+	return ParkedRetirement{p}, err
+}
+
+// Verify checks the retained machine at rest and again after it starts.
+// The controller verifies the old and new gateway bindings and disk attachments.
+func (r ParkedRetirement) Verify(ctx context.Context, vm compute.VmClient, guest compute.VmDescription, disks compute.GuestDisks) error {
+	p := r.plan
+	if p == nil {
 		return nil
 	}
-	prior, err := tx.Journal.GetOperation(ctx, retirementText(r, "returnOperationId"))
-	if err != nil {
-		return err
-	}
-	plan, err := retirementProof(u, u.Home.Computer, target, prior, nil, 0)
-	if err != nil || plan.ImageID != "" {
+	if guest.Name != p.Name || guest.Zone != p.Zone || guest.ID != p.Instance || guest.Metadata["octogee-owner-uid"] != p.Receipt["uid"] {
 		return errRetirement
 	}
-	return nil
+	return p.verifyStorage(ctx, vm, disks)
 }

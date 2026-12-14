@@ -433,6 +433,10 @@ func (d *deploymentReconciler) firstBoot(ctx context.Context, root platformstate
 	if err != nil {
 		return err
 	}
+	lineage, err := parkedLineage(ctx, d.store, root, user, d.now().UnixMilli())
+	if err != nil {
+		return err
+	}
 	rel, err := d.store.Gateways.GetRelease(ctx, root.GatewayID, root.DesiredRelease)
 	if err != nil {
 		return err
@@ -484,6 +488,13 @@ func (d *deploymentReconciler) firstBoot(ctx context.Context, root platformstate
 			}
 			if owner.Revision != user.Revision {
 				return errors.New("VM owner changed during first boot")
+			}
+			currentLineage, err := parkedLineage(ctx, tx, *current, owner, d.now().UnixMilli())
+			if err != nil {
+				return err
+			}
+			if !reflect.DeepEqual(currentLineage, lineage) {
+				return errComputerChanged
 			}
 			live, err := tx.Gateways.GetRelease(ctx, id, root.DesiredRelease)
 			if err != nil {
@@ -560,7 +571,7 @@ func (d *deploymentReconciler) firstBoot(ctx context.Context, root platformstate
 			}
 			return publish()
 		}
-		vm, disks, err = d.rebindComputer(ctx, root, rt, opts, bridge, user, guard)
+		vm, disks, err = d.rebindComputer(ctx, root, rt, opts, bridge, user, lineage, guard)
 	} else {
 		vm, disks, err = d.createFirstVM(ctx, root, rt, opts, bridge, user, image, publish)
 	}
