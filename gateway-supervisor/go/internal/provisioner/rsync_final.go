@@ -17,6 +17,20 @@ type finalTransferCandidate struct {
 	cli           func(context.Context, ...string) ([]byte, error)
 }
 
+// Keep the wire errors opaque and never log migration arguments, subprocess
+// output, RPC messages, or user data. The Kind smoke aggregates these stages.
+func (m *MigrationHTTPState) syncFailure(stage string, err error) {
+	if err == nil || m.Log == nil {
+		return
+	}
+	switch stage {
+	case "prepare", "source-authority", "manifest", "detach", "send", "receive",
+		"stage", "admission", "publish", "restore", "projects", "profiles",
+		"apply", "verify", "commit", "ack":
+		m.Log("[native-sync] " + stage + " failed")
+	}
+}
+
 func (m *MigrationHTTPState) sharedCandidate(p transferRequest) bool {
 	if m.finalCandidate == nil || m.Lifecycle == nil || m.RPC == nil {
 		return false
@@ -47,7 +61,7 @@ func (m *MigrationHTTPState) sharedCandidate(p transferRequest) bool {
 	return true
 }
 
-func (m *MigrationHTTPState) pushShared(ctx context.Context, p transferRequest, d transferDestination) error {
+func (m *MigrationHTTPState) pushShared(ctx context.Context, p transferRequest, d transferDestination) (result error) {
 	stage, err := os.MkdirTemp("", "migration-source-")
 	if err != nil {
 		return err
@@ -57,6 +71,7 @@ func (m *MigrationHTTPState) pushShared(ctx context.Context, p transferRequest, 
 	if err != nil {
 		return err
 	}
+	defer func() { m.syncFailure("send", result) }()
 	if err := a.Current(ctx); err != nil {
 		return err
 	}
@@ -66,7 +81,9 @@ func (m *MigrationHTTPState) pushShared(ctx context.Context, p transferRequest, 
 	return a.Current(ctx)
 }
 
-func (m *MigrationHTTPState) finishShared(ctx context.Context, p transferRequest, s *rsyncImportSession) error {
+func (m *MigrationHTTPState) finishShared(ctx context.Context, p transferRequest, s *rsyncImportSession) (result error) {
+	phase := "receive"
+	defer func() { m.syncFailure(phase, result) }()
 	if s.finalClaim == nil {
 		return errRefuseStage
 	}
@@ -82,6 +99,7 @@ func (m *MigrationHTTPState) finishShared(ctx context.Context, p transferRequest
 	if err != nil {
 		return err
 	}
+	phase = "stage"
 	landing := ""
 	if _, err := os.Lstat(slot); errors.Is(err, os.ErrNotExist) {
 		landing, err = os.MkdirTemp(m.OpenClawDir, ".migration-landing-")
@@ -103,6 +121,7 @@ func (m *MigrationHTTPState) finishShared(ctx context.Context, p transferRequest
 	if err := current(ctx); err != nil {
 		return err
 	}
+	phase = "admission"
 	d, err := m.openSharedDelivery(ctx, p.transferScope, m.finalCandidate.ops)
 	if err != nil {
 		return err
@@ -114,6 +133,7 @@ func (m *MigrationHTTPState) finishShared(ctx context.Context, p transferRequest
 	if landing == "" && d.tx == nil {
 		return errRefuseStage
 	}
+	phase = ""
 	return d.publish(ctx, landing, p.body["loadStrategy"] == "expedited")
 }
 

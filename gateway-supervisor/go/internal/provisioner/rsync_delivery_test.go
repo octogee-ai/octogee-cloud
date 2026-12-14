@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 )
@@ -26,7 +27,45 @@ func (o deliveryOps) QueryPostgresStore(_ context.Context, a runtimerestore.Post
 	return []map[string]any{{"agent_id": id}}, nil
 }
 
+func TestNativeSyncDiagnosticStagesOnly(t *testing.T) {
+	var logs []string
+	m := MigrationHTTPState{Log: func(line string) { logs = append(logs, line) }}
+	m.syncFailure("profiles", nil)
+	m.syncFailure("arbitrary-workspace-name", errRefuseStage)
+	m.syncFailure("profiles", &OpenclawWireError{Message: "sensitive response text"})
+	if !slices.Equal(logs, []string{"[native-sync] profiles failed"}) {
+		t.Fatal("unexpected diagnostic count or content")
+	}
+}
+
+func TestImportPreparesRestoredRosterBeforeSubscriptions(t *testing.T) {
+	root := t.TempDir()
+	ids := []string{"octogee-alice-coach", "octogee-alice-proj-tide-coach"}
+	rpc := &deliveryRPC{root: root}
+	m := &MigrationHTTPState{RPC: rpc, Lifecycle: &LifecycleService{}}
+	d := &sharedDelivery{m: m, scope: transferScope{slug: "alice"}}
+	for _, id := range ids {
+		d.specs = append(d.specs, GatewayRetainedAgentSpec{AgentID: id})
+	}
+	subscriptions := 0
+	m.Lifecycle.SyncProfiles = func(_ context.Context, slug, provider string) error {
+		if slug != "alice" || provider != "" || !slices.Equal(rpc.profiled, ids) {
+			t.Fatal("subscription reconciliation preceded restored roster")
+		}
+		subscriptions++
+		return nil
+	}
+	if d.prepareProfiles(t.Context()) == nil || subscriptions != 0 {
+		t.Fatal("deferred agent profiles must prevent publication")
+	}
+	rpc.cfg = map[string]any{"agents": map[string]any{"entries": map[string]any{ids[0]: map[string]any{}, ids[1]: map[string]any{}}}}
+	if err := d.prepareProfiles(t.Context()); err != nil || subscriptions != 1 {
+		t.Fatal("confirmed roster did not reach subscription reconciliation", err)
+	}
+}
+
 type deliveryRPC struct {
+	profiled     []string
 	started      int
 	delayRestart bool
 	stopBlocked  bool
@@ -37,6 +76,18 @@ type deliveryRPC struct {
 	cfg                         any
 	detached, restored, patches int
 	ready                       bool
+}
+
+func (r *deliveryRPC) BrokerProfilesMaterialize(_ context.Context, ids []string) error {
+	// The plugin refuses writes before every requested agent is rostered.
+	live := fullAgentListFromCurrent(r.cfg)
+	for _, id := range ids {
+		if !slices.ContainsFunc(live, func(a map[string]any) bool { return a["id"] == id }) {
+			return errRefuseStage
+		}
+	}
+	r.profiled = slices.Clone(ids)
+	return nil
 }
 
 func (r *deliveryRPC) ConfigGet(ctx context.Context) (ConfigGetResult, error) {

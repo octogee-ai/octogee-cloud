@@ -122,6 +122,7 @@ func (m *MigrationHTTPState) recordBuilderHandoff(ctx context.Context, p transfe
 	}
 	rev, err := sysconfig.EnsureBuilderHandoffSystemConfigCommit(p.slug, sysconfig.RestoreOptions{OpenClawDir: m.OpenClawDir, LookupEnv: m.LookupEnv, Broker: m.Lifecycle.Gitea, GitExec: m.finalCandidate.git})
 	if err != nil {
+		m.syncFailure("commit", err)
 		return builderHandoff{}, err
 	}
 	ack, err := m.builderReceipt(ctx, p, c, rev)
