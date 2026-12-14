@@ -137,6 +137,20 @@ func (f *pairingFixture) serveNative(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer c.Close()
+	if r.URL.Path == "/desktop/observe" {
+		if r.URL.RawQuery != "token=native" {
+			return
+		}
+		for {
+			op, data, err := c.ReadMessage()
+			if err != nil {
+				return
+			}
+			if op == ws.OpcodeBinary {
+				_ = c.WriteBinary(data)
+			}
+		}
+	}
 	_ = c.WriteText(`{"type":"event","event":"connect.challenge","payload":{"nonce":"` + nativeNonce + `"}}`)
 	_ = c.WriteText(`{"type":"event","event":"private-before-auth","payload":{"secret":"must-not-leak"}}`)
 	for {
@@ -354,7 +368,7 @@ func TestMobileSocketRefusesUpgradesOutsideAnEnrollment(t *testing.T) {
 			}
 		})
 	}
-	c, _, err := f.open("/api/g/walter/openclaw/mobile/"+enrollmentID+"/desktop/observe?token=x", nil)
+	c, _, err := f.open("/api/g/walter/openclaw/mobile/"+enrollmentID+"/status", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -368,6 +382,8 @@ func (f *pairingFixture) answer(c *ws.Conn, frame map[string]any) {
 	p, _ := frame["params"].(map[string]any)
 	payload := map[string]any{"ok": true}
 	switch frame["method"] {
+	case "desktop.observe":
+		payload = map[string]any{"transport": "rfb", "wsPath": "/desktop/observe?token=native", "expiresAtMs": 4102444800000}
 	case "chat.history":
 		payload = map[string]any{"sessionKey": p["sessionKey"], "sessions": []any{map[string]any{"key": p["sessionKey"]}}}
 	case "device.token.rotate":

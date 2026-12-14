@@ -2,6 +2,8 @@ package mobilegateway
 
 import (
 	"encoding/json"
+	"errors"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -99,5 +101,62 @@ func TestMobileSocketRevokesTheEnrollmentWhenThePhoneRemovesItsPairing(t *testin
 	}
 	if state := f.state(); state != "revoked" {
 		t.Fatalf("state %s", state)
+	}
+}
+
+func TestMobileSocketBridgesTheDesktopObserverItWasGranted(t *testing.T) {
+	f := newPairingFixture(t)
+	c := f.operator()
+	f.send(c, map[string]any{"type": "req", "id": "d1", "method": "desktop.observe", "params": map[string]any{}})
+	<-f.requests
+	reply := readFrame(t, c)
+	path, _ := reply["payload"].(map[string]any)["wsPath"].(string)
+	prefix := "/g/walter/openclaw/mobile/" + enrollmentID + "/desktop/observe?token="
+	if !strings.HasPrefix(path, prefix) {
+		t.Fatalf("desktop observer result %v", reply)
+	}
+
+	forged, _, err := f.open("/api"+prefix+"forged", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reason := closedWith(t, forged); reason != "invalid-mobile-auxiliary" {
+		t.Fatalf("forged ticket close %q", reason)
+	}
+
+	observer, _, err := f.open("/api"+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := observer.WriteBinary([]byte("frame")); err != nil {
+		t.Fatal(err)
+	}
+	_ = observer.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, data, err := observer.ReadMessage(); err != nil || string(data) != "frame" {
+		t.Fatalf("observer echo %q %v", data, err)
+	}
+
+	again, _, err := f.open("/api"+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reason := closedWith(t, again); reason != "invalid-mobile-auxiliary" {
+		t.Fatalf("reused ticket close %q", reason)
+	}
+
+	f.broker.mu.Lock()
+	f.broker.binding.State = "revoked"
+	f.broker.mu.Unlock()
+	_ = observer.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for {
+		_, _, err := observer.ReadMessage()
+		if err == nil {
+			continue
+		}
+		var timeout net.Error
+		if errors.As(err, &timeout) && timeout.Timeout() {
+			t.Fatal("observer outlived its enrollment")
+		}
+		break
 	}
 }

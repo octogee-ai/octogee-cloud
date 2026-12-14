@@ -353,6 +353,10 @@ func (t *transport) PrepareRequest(ctx context.Context, frame map[string]any) (m
 	return out, nil
 }
 
+func (t *transport) BasePath() string {
+	return t.basePath
+}
+
 func (t *transport) ProjectFrame(frame map[string]any) map[string]any {
 	payload, _ := frame["payload"].(map[string]any)
 	t.mu.Lock()
