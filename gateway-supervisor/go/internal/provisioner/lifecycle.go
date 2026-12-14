@@ -1344,13 +1344,13 @@ func (l *LifecycleService) mattermostAccountsMatchMount(ctx context.Context, uid
 	patch := make(map[string]any, len(expected))
 	for id, raw := range expected {
 		account := maps.Clone(asMap(raw))
+		if id == slug+"-coach" {
+			account = mountedCoachAccount(cfg.Config, slug, *snap.CustomerMMUserID, snap.Channels, account)
+		}
 		delete(account, "botToken")
 		existing := asMap(accounts[id])
 		if mmURL != "" && existing["baseUrl"] == mmURL {
 			account["baseUrl"] = mmURL
-		}
-		if existing["groups"] != nil {
-			delete(account, "groups")
 		}
 		patch[id] = account
 	}
@@ -1363,7 +1363,31 @@ func (l *LifecycleService) mattermostAccountsMatchMount(ctx context.Context, uid
 	if err := json.Unmarshal(encoded, &desired); err != nil {
 		return false, err
 	}
-	return mergePatchValueAlreadyApplied(accounts, desired), nil
+	differences := mattermostAccountMountDifferences(accounts, asMap(desired))
+	if len(differences) > 0 {
+		l.Log(fmt.Sprintf("[reconcile] %s: Mattermost accounts differ from the mount at %s", slug, strings.Join(differences, ", ")))
+	}
+	return len(differences) == 0, nil
+}
+
+func mattermostAccountMountDifferences(accounts, patch map[string]any) []string {
+	var differences []string
+	for id, want := range patch {
+		have, present := accounts[id]
+		fields := asMap(want)
+		switch {
+		case want == nil && present, want != nil && !present:
+			differences = append(differences, id)
+		case fields != nil:
+			for field, value := range fields {
+				if !mergePatchValueAlreadyApplied(have, map[string]any{field: value}) {
+					differences = append(differences, id+"."+field)
+				}
+			}
+		}
+	}
+	sort.Strings(differences)
+	return differences
 }
 
 func (l *LifecycleService) ConsumeRecoveredRuntimeReset(ctx context.Context, uid, slug string) error {
@@ -1725,6 +1749,9 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 			accountsPatch := make(map[string]any, len(mmAccounts))
 			keepIDs := make([]string, 0, len(mmAccounts))
 			for k, v := range mmAccounts {
+				if k == snap.Slug+"-coach" {
+					v = mountedCoachAccount(current, snap.Slug, *snap.CustomerMMUserID, snap.Channels, asMap(v))
+				}
 				accountsPatch[k] = v
 				keepIDs = append(keepIDs, k)
 			}

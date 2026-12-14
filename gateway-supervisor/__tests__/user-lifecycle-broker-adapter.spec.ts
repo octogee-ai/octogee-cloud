@@ -6167,14 +6167,14 @@ describe("buildBrokeredLifecycleAdapter add config patch", () => {
   });
 
   it.each([
-    ["a clean shared-to-shared move", {}, "noop"],
-    ["a clean return keeping the owner's channel policy", { "alice-coach": { chatmode: "onmessage", groups: { "*": {} } } }, "noop"],
-    ["a return with an extra id", { "alice-coach": { allowFrom: [ALICE_OWNER_MM_ID, "bbbbbbbbbbbbbbbbbbbbbbbbbb"] } }, "mount"],
-    ["a return with the owner replaced by another single id", { "alice-proj-orbit": { allowFrom: ["bbbbbbbbbbbbbbbbbbbbbbbbbb"], groupAllowFrom: ["bbbbbbbbbbbbbbbbbbbbbbbbbb"] } }, "mount"],
-    ["a return missing a project account", { "alice-proj-orbit": null }, "mount"],
-    ["a return carrying a project account the snapshot does not list", { "alice-proj-ghost": { allowFrom: ["bbbbbbbbbbbbbbbbbbbbbbbbbb"], groupAllowFrom: ["bbbbbbbbbbbbbbbbbbbbbbbbbb"] } }, "mount"],
-    ["a return with a non-default group policy on an expected account", { "alice-coach": { groupPolicy: "allowlist" } }, "mount"],
-  ] as const)("verifies the Mattermost accounts after %s against the accounts the mount writes at the first reconcile", async (_case, changes, expected) => {
+    ["a clean shared-to-shared move", {}, "noop", ""],
+    ["a clean return keeping the owner's channel policy", { "alice-coach": { chatmode: "onmessage", groups: { "*": {} } } }, "noop", ""],
+    ["a return with an extra id", { "alice-coach": { allowFrom: [ALICE_OWNER_MM_ID, "bbbbbbbbbbbbbbbbbbbbbbbbbb"] } }, "mount", "alice-coach.allowFrom"],
+    ["a return with the owner replaced by another single id", { "alice-proj-orbit": { allowFrom: ["bbbbbbbbbbbbbbbbbbbbbbbbbb"], groupAllowFrom: ["bbbbbbbbbbbbbbbbbbbbbbbbbb"] } }, "mount", "alice-proj-orbit.allowFrom, alice-proj-orbit.groupAllowFrom"],
+    ["a return missing a project account", { "alice-proj-orbit": null }, "mount", "alice-proj-orbit"],
+    ["a return carrying a project account the snapshot does not list", { "alice-proj-ghost": { allowFrom: ["bbbbbbbbbbbbbbbbbbbbbbbbbb"], groupAllowFrom: ["bbbbbbbbbbbbbbbbbbbbbbbbbb"] } }, "mount", "alice-proj-ghost"],
+    ["a return with a non-default group policy on an expected account", { "alice-coach": { groupPolicy: "allowlist" } }, "mount", "alice-coach.groupPolicy"],
+  ] as const)("verifies the Mattermost accounts after %s against the accounts the mount writes at the first reconcile", async (_case, changes, expected, differing) => {
     const { groups: _groups, ...coach } = buildMattermostAccounts(
       [{ uid: "uid-alice", slug: "alice", customerMmUserId: ALICE_OWNER_MM_ID }], new Map([["uid-alice", "pat-1"]]),
     )["alice-coach"];
@@ -6193,14 +6193,19 @@ describe("buildBrokeredLifecycleAdapter add config patch", () => {
     const configGet = vi.fn(async () => configSnapshot({ channels: { mattermost: { accounts } } }));
     const configPatch = vi.fn();
     const rpc = mkGatewayRpc({ configGet, configPatch, configPatchAndWaitForChange: configPatch });
+    const log = vi.fn();
     const adapter = buildBrokeredLifecycleAdapter({
-      client: mkClient({ userSnapshot: vi.fn(async () => snapshot) }), rpc, log: vi.fn(), isIsolatedGateway: () => false,
+      client: mkClient({ userSnapshot: vi.fn(async () => snapshot) }), rpc, log, isIsolatedGateway: () => false,
     });
     const recordApplied = vi.fn();
 
     const outcome = await settleImportedAccountVerification(adapter, {
       uid: "uid-alice", slug: "alice", applied: "0123456789abcdef!accounts-verify-pending", desired: "0123456789abcdef", log: vi.fn(),
     }, { recordApplied });
+
+    const logged = log.mock.calls.map(([message]) => String(message)).join("\n");
+    if (differing) expect(logged).toContain(`differ from the mount at ${differing}`);
+    for (const value of [ALICE_OWNER_MM_ID, "bbbbbbbbbbbbbbbbbbbbbbbbbb", "allowlist"]) expect(logged).not.toContain(value);
 
     expect(outcome).toBe(expected === "noop" ? "noop" : null);
     expect(recordApplied).toHaveBeenCalledExactlyOnceWith("alice", expected === "noop" ? "0123456789abcdef" : NEEDS_FULL_ATTACH_FINGERPRINT);
