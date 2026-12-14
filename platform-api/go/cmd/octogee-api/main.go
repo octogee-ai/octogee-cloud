@@ -557,7 +557,6 @@ func main() {
 		ReadSizingKey: readSizingKey,
 		APIPublicURL:  apiPublicURL,
 		ListLimiter:   middleware.NewRateLimiter(120, time.Minute, nil, logger),
-		TicketLimiter: middleware.NewRateLimiter(60, time.Minute, nil, logger),
 	})
 
 	mmCommandsHandler := publicroutes.NewMattermostCommandsHandler(publicroutes.MattermostCommandsDeps{
