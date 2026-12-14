@@ -30,7 +30,7 @@ import {
   createFleetBrokerClient,
 } from "../lib/fleet-broker-client.js";
 import type { FleetBrokerClient } from "../lib/fleet-broker-client.js";
-import { startFleetController } from "../lib/fleet-provisioner.js";
+import { startFleetController, type StartedFleetController } from "../lib/fleet-provisioner.js";
 import { desiredUsers, type DesiredUser } from "../lib/snapshot-fingerprint.js";
 import { probeOpenClawVersion } from "../lib/probe-openclaw-version.js";
 import { startUsageEventTailer } from "../lib/usage-log-tailer.js";
@@ -254,8 +254,10 @@ export function createSharedAutosave(
   brokerClient: Pick<FleetBrokerClient, "provisionedUserSlugs">,
   persist: (slug: string) => Promise<void>,
   logFn: (message: string) => void,
+  readiness: StartedFleetController["sharedAutosave"],
 ): () => Promise<void> {
   return () => persistAssignedSharedUsers({
+    ...readiness,
     readUsers: async () => (await brokerClient.provisionedUserSlugs()).map((slug) => ({ slug })),
     persist,
     log: logFn,
@@ -454,7 +456,7 @@ async function main(): Promise<void> {
   // :18789; GATEWAY-SIMPLE-ROLL-SPEC).
   if (builderSlug) startUserServices(builderSlug);
   const sharedAutosave = GATEWAY_CLASS === "shared" ? startProjectAutosave({
-    save: createSharedAutosave(brokerClient, autosaveSharedUserFiles, log), log,
+    save: createSharedAutosave(brokerClient, autosaveSharedUserFiles, log, fleetHandle.sharedAutosave), log,
   }) : undefined;
 
   const blobSyncTimer = startBlobSyncLoop({
