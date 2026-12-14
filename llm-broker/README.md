@@ -46,6 +46,14 @@ Tokens arrive in `x-api-key` or `Authorization: Bearer`. Unknown, expired or
 revoked tokens get 401. An upstream that sends no headers in time gets 504, and
 other upstream failures get 502.
 
+The broker always requests usage for a streamed chat completion: it forwards
+OpenAI and Vertex requests with `stream_options.include_usage` set to true,
+keeping the caller's other stream options, and OpenRouter requests with
+`usage.include`. The stream therefore ends with a chunk whose `choices` list is
+empty and which carries the usage. When a successful response reports no usage,
+the broker records an estimate from the request and response sizes and logs a
+warning naming the provider and model.
+
 A successful response is metered even when it does not reach the caller: if the
 client leaves or the upstream body fails, the broker records an estimate from
 the request and the bytes received. A usage write that fails is retried twice.

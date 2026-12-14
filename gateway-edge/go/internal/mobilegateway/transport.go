@@ -24,6 +24,7 @@ type transport struct {
 	timer     *time.Timer
 	enroll    *Enrollments
 	aliases   map[string]string
+	routes    map[string]string
 	mutations map[string]*mutation
 }
 
@@ -35,7 +36,7 @@ type mutation struct {
 
 func newTransport(binding *Binding, broker Broker, rpc RPC, enroll *Enrollments, now func() time.Time, origin, basePath string, closeConn func(string)) *transport {
 	t := &transport{broker: broker, rpc: rpc, enroll: enroll, now: now, binding: binding, basePath: basePath, publicURL: origin + basePath,
-		closeConn: closeConn, aliases: map[string]string{}, mutations: map[string]*mutation{}}
+		closeConn: closeConn, aliases: map[string]string{}, routes: map[string]string{}, mutations: map[string]*mutation{}}
 	t.timer = time.AfterFunc(10*time.Second, func() { closeConn("mobile-handshake-timeout") })
 	return t
 }
@@ -204,6 +205,7 @@ func (t *transport) Authorize(ctx context.Context) error {
 	}
 	t.mu.Lock()
 	t.binding = binding
+	t.routes = map[string]string{}
 	t.mu.Unlock()
 	if proof != nil && connected {
 		return checkNative(ctx, t.broker, t.rpc, t.enroll, binding, proof.Role)
@@ -326,25 +328,32 @@ func (t *transport) PrepareRequest(ctx context.Context, frame map[string]any) (m
 		t.mu.Unlock()
 		return frame, nil
 	}
-	resolved, err := t.broker.Call(ctx, "session", binding.ID, map[string]any{"agentId": agentID})
-	if err != nil {
-		return nil, err
-	}
-	if !strings.HasPrefix(resolved.ResolvedSessionKey, "agent:"+agentID+":mattermost:") {
-		return nil, errors.New("Invalid mobile conversation route")
+	t.mu.Lock()
+	route, cached := t.routes[agentID]
+	t.mu.Unlock()
+	if !cached {
+		resolved, err := t.broker.Call(ctx, "session", binding.ID, map[string]any{"agentId": agentID})
+		if err != nil {
+			return nil, err
+		}
+		if !strings.HasPrefix(resolved.ResolvedSessionKey, "agent:"+agentID+":mattermost:") {
+			return nil, errors.New("Invalid mobile conversation route")
+		}
+		route = resolved.ResolvedSessionKey
 	}
 	t.mu.Lock()
-	if _, known := t.aliases[resolved.ResolvedSessionKey]; len(t.aliases) >= 64 && !known {
+	if _, known := t.aliases[route]; len(t.aliases) >= 64 && !known {
 		t.mu.Unlock()
 		return nil, errors.New("Mobile conversation limit exceeded")
 	}
-	t.aliases[resolved.ResolvedSessionKey] = key
+	t.aliases[route] = key
+	t.routes[agentID] = route
 	t.mu.Unlock()
 	nextParams := make(map[string]any, len(params)+1)
 	for k, v := range params {
 		nextParams[k] = v
 	}
-	nextParams[field] = resolved.ResolvedSessionKey
+	nextParams[field] = route
 	if params["agentId"] == "main" {
 		nextParams["agentId"] = agentID
 	}
@@ -354,6 +363,10 @@ func (t *transport) PrepareRequest(ctx context.Context, frame map[string]any) (m
 	}
 	out["params"] = nextParams
 	return out, nil
+}
+
+func (t *transport) BasePath() string {
+	return t.basePath
 }
 
 func (t *transport) ProjectFrame(frame map[string]any) map[string]any {

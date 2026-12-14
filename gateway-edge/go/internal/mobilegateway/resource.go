@@ -81,7 +81,7 @@ func classify(path, gatewayID string) resource {
 
 func NewResourceHandler(opts ResourceOptions) http.Handler {
 	if opts.Limiter == nil {
-		opts.Limiter = openclawcontrol.NewResourceLimiter()
+		opts.Limiter = openclawcontrol.NewMobileResourceLimiter()
 	}
 	if opts.Enrollments == nil {
 		opts.Enrollments = NewEnrollments()

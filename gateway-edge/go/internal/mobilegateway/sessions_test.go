@@ -3,10 +3,14 @@ package mobilegateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawcontrol"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/ws"
 )
 
@@ -103,6 +107,98 @@ func TestMobileSocketRevokesTheEnrollmentWhenThePhoneRemovesItsPairing(t *testin
 	}
 }
 
+func TestMobileSocketBridgesTheDesktopObserverItWasGranted(t *testing.T) {
+	f := newPairingFixture(t)
+	c := f.operator()
+	f.send(c, map[string]any{"type": "req", "id": "d1", "method": "desktop.observe", "params": map[string]any{}})
+	<-f.requests
+	reply := readFrame(t, c)
+	path, _ := reply["payload"].(map[string]any)["wsPath"].(string)
+	prefix := "/g/walter/openclaw/mobile/" + enrollmentID + "/desktop/observe?token="
+	if !strings.HasPrefix(path, prefix) {
+		t.Fatalf("desktop observer result %v", reply)
+	}
+
+	forged, _, err := f.open("/api"+prefix+"forged", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reason := closedWith(t, forged); reason != "invalid-mobile-auxiliary" {
+		t.Fatalf("forged ticket close %q", reason)
+	}
+
+	observer, _, err := f.open("/api"+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := observer.WriteBinary([]byte("frame")); err != nil {
+		t.Fatal(err)
+	}
+	_ = observer.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, data, err := observer.ReadMessage(); err != nil || string(data) != "frame" {
+		t.Fatalf("observer echo %q %v", data, err)
+	}
+
+	again, _, err := f.open("/api"+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reason := closedWith(t, again); reason != "invalid-mobile-auxiliary" {
+		t.Fatalf("reused ticket close %q", reason)
+	}
+
+	f.broker.mu.Lock()
+	f.broker.binding.State = "revoked"
+	f.broker.mu.Unlock()
+	_ = observer.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for {
+		_, _, err := observer.ReadMessage()
+		if err == nil {
+			continue
+		}
+		var timeout net.Error
+		if errors.As(err, &timeout) && timeout.Timeout() {
+			t.Fatal("observer outlived its enrollment")
+		}
+		break
+	}
+}
+
+func (f *pairingFixture) brokerOps(op string) int {
+	f.broker.mu.Lock()
+	defer f.broker.mu.Unlock()
+	n := 0
+	for _, o := range f.broker.ops {
+		if o == op {
+			n++
+		}
+	}
+	return n
+}
+
+func TestMobileSocketLooksUpTheDefaultConversationOncePerCheck(t *testing.T) {
+	f := newPairingFixtureChecking(t, 400*time.Millisecond)
+	c := f.operator()
+	history := func(id string) {
+		f.send(c, map[string]any{"type": "req", "id": id, "method": "chat.history", "params": map[string]any{"sessionKey": "main"}})
+		<-f.requests
+		if reply := readFrame(t, c); reply["payload"].(map[string]any)["sessionKey"] != "main" {
+			t.Fatalf("phone received %v", reply)
+		}
+	}
+	for _, id := range []string{"h1", "h2", "h3"} {
+		history(id)
+	}
+	if n := f.brokerOps("session"); n != 1 {
+		t.Fatalf("%d session lookups for three requests before a check", n)
+	}
+	time.Sleep(600 * time.Millisecond)
+	history("h4")
+	if n := f.brokerOps("session"); n != 2 {
+		t.Fatalf("%d session lookups after a check", n)
+	}
+}
+
 func TestMobileTransportFinishesARotationWhoseRequestIdIsReused(t *testing.T) {
 	enroll := NewEnrollments()
 	tr := newTransport(&Binding{ID: enrollmentID, DeviceID: "device"}, &pairingBroker{fields: map[string]map[string]any{}}, nil, enroll, time.Now, "https://api.example.test", "/base", func(string) {})
@@ -144,5 +240,19 @@ func TestMobileSocketRefusesASessionForAnAgentThePlatformRefuses(t *testing.T) {
 	case sent := <-f.requests:
 		t.Fatalf("gateway received %v", sent)
 	default:
+	}
+}
+
+func TestMobileSocketHoldsAPhoneToItsOwnInFlightLimit(t *testing.T) {
+	f := newPairingFixture(t)
+	c := f.operator()
+	f.unanswered.Store(true)
+	for i := 0; i < openclawcontrol.MobileMaxInFlight; i++ {
+		f.send(c, map[string]any{"type": "req", "id": fmt.Sprintf("h%d", i), "method": "health", "params": map[string]any{}})
+	}
+	f.send(c, map[string]any{"type": "req", "id": "over", "method": "health", "params": map[string]any{}})
+	reply := readFrame(t, c)
+	if reply["id"] != "over" || reply["ok"] != false || !strings.Contains(fmt.Sprint(reply["error"]), "inflight-limited") {
+		t.Fatalf("phone received %v", reply)
 	}
 }

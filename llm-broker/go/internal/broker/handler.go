@@ -119,6 +119,7 @@ type AppDeps struct {
 	RequireOwnerGrants        bool
 	OwnerResolver             *OwnerResolver
 	Log                       func(msg string, fields map[string]any)
+	Warn                      func(msg string, fields map[string]any)
 	OnBudgetInterruption      FundedBudgetInterruptionHandler
 	Rails                     ModelBrokerRailRegistry
 	ControlHandler            http.Handler
@@ -1137,25 +1138,63 @@ func vertexDialMatchesEndpoint(dial ResolvedHouseModel, pathname string) bool {
 	return api == "anthropic-messages"
 }
 
-func rewriteRequestBody(body []byte, degradeModel string, includeOpenRouterUsage bool) []byte {
-	if len(body) == 0 || (degradeModel == "" && !includeOpenRouterUsage) {
+type requestBodyRewrite struct {
+	Model              string
+	OpenRouterUsage    bool
+	StreamUsageOptions bool
+}
+
+func rewriteRequestBody(body []byte, rewrite requestBodyRewrite) []byte {
+	if len(body) == 0 || rewrite == (requestBodyRewrite{}) {
 		return nil
 	}
-	var parsed map[string]any
+	var parsed map[string]json.RawMessage
 	if err := json.Unmarshal(body, &parsed); err != nil || parsed == nil {
 		return nil
 	}
-	if degradeModel != "" {
-		parsed["model"] = degradeModel
+	changed := false
+	if rewrite.Model != "" {
+		encodedModel, err := json.Marshal(rewrite.Model)
+		if err != nil {
+			return nil
+		}
+		parsed["model"] = encodedModel
+		changed = true
 	}
-	if includeOpenRouterUsage {
-		parsed["usage"] = map[string]any{"include": true}
+	if rewrite.OpenRouterUsage {
+		parsed["usage"] = json.RawMessage(`{"include":true}`)
+		changed = true
+	}
+	if rewrite.StreamUsageOptions && requestsStream(parsed) {
+		options, err := streamOptionsWithUsage(parsed["stream_options"])
+		if err != nil {
+			return nil
+		}
+		parsed["stream_options"] = options
+		changed = true
+	}
+	if !changed {
+		return nil
 	}
 	encoded, err := json.Marshal(parsed)
 	if err != nil {
 		return nil
 	}
 	return encoded
+}
+
+func requestsStream(parsed map[string]json.RawMessage) bool {
+	var stream bool
+	return json.Unmarshal(parsed["stream"], &stream) == nil && stream
+}
+
+func streamOptionsWithUsage(raw json.RawMessage) (json.RawMessage, error) {
+	var options map[string]json.RawMessage
+	if json.Unmarshal(raw, &options) != nil || options == nil {
+		options = make(map[string]json.RawMessage, 1)
+	}
+	options["include_usage"] = json.RawMessage("true")
+	return json.Marshal(options)
 }
 
 type upstreamCall struct {
@@ -1268,8 +1307,46 @@ type meteringContext struct {
 	RailID                  string
 	RailLogFields           map[string]any
 	Log                     func(string, map[string]any)
+	Warn                    func(string, map[string]any)
 	Holds                   *meteringHolds
 	OwnerKey                string
+}
+
+func (ctx *meteringContext) usageModel(reported string) string {
+	if ctx.VertexModel != "" {
+		return ctx.VertexModel
+	}
+	if reported != "" {
+		return reported
+	}
+	if ctx.RequestModel != "" {
+		return ctx.RequestModel
+	}
+	return "unknown"
+}
+
+func (ctx *meteringContext) estimatedUsage(reported MeteredUsage, receivedBytes int) MeteredUsage {
+	estimate := SSEUsageCollector{
+		Model:           reported.Model,
+		MessageID:       reported.MessageID,
+		ReportedCostUsd: reported.ReportedCostUsd,
+		ReceivedBytes:   receivedBytes,
+	}
+	return estimate.ToMeteredUsage(true, ctx.RequestBodyBytes)
+}
+
+func (ctx *meteringContext) warnUsageMissing(reportedModel string) {
+	if ctx.Warn == nil {
+		return
+	}
+	ctx.Warn("llm-broker usage missing from provider response", map[string]any{
+		"requestId": ctx.RequestID,
+		"gatewayId": ctx.Record.GatewayID,
+		"ownerUid":  ctx.Record.OwnerUID,
+		"provider":  string(ctx.Record.Provider),
+		"path":      ctx.Pathname,
+		"model":     ctx.usageModel(reportedModel),
+	})
 }
 
 type meteringHolds struct {
@@ -1432,13 +1509,16 @@ func (h *BrokerHandler) logAndForwardAllowed(
 		return
 	}
 
-	var degradeModel string
+	bodyRewrite := requestBodyRewrite{}
 	if gate.Degrade && r.URL.Path != "/v1/embeddings" {
-		degradeModel = houseModel
+		bodyRewrite.Model = houseModel
 	}
-	includeORUsage := record.Provider == model.ProviderOpenRouter && r.Method == http.MethodPost && r.URL.Path == chatCompletionsPath
+	if r.Method == http.MethodPost && r.URL.Path == chatCompletionsPath {
+		bodyRewrite.OpenRouterUsage = record.Provider == model.ProviderOpenRouter
+		bodyRewrite.StreamUsageOptions = record.Provider == model.ProviderOpenAI
+	}
 	effectiveBody := rawBody
-	if rewritten := rewriteRequestBody(rawBody, degradeModel, includeORUsage); rewritten != nil {
+	if rewritten := rewriteRequestBody(rawBody, bodyRewrite); rewritten != nil {
 		effectiveBody = rewritten
 	}
 
@@ -1520,6 +1600,7 @@ func (h *BrokerHandler) logAndForwardAllowed(
 			RailID:                  grant.Rail,
 			RailLogFields:           rail.LogFields(grant, &gate),
 			Log:                     h.deps.Log,
+			Warn:                    h.deps.Warn,
 			OwnerKey:                model.WindowOwnerKey(record.GatewayID, record.OwnerUID),
 		}
 		if requiresPreflightGate(r.Method, r.URL.Path, record, grant, rail, providerKey.Source) {
@@ -1630,8 +1711,7 @@ func (h *BrokerHandler) writeBufferedUpstreamResponse(ctx context.Context, w htt
 			w.WriteHeader(http.StatusBadGateway)
 		}
 		if metering != nil {
-			partial := SSEUsageCollector{ReceivedBytes: len(bodyBytes)}
-			recordUsage(metering, upstream.StatusCode, partial.ToMeteredUsage(true, metering.RequestBodyBytes))
+			recordUsage(metering, upstream.StatusCode, metering.estimatedUsage(MeteredUsage{}, len(bodyBytes)))
 		}
 		return
 	}
@@ -1639,7 +1719,11 @@ func (h *BrokerHandler) writeBufferedUpstreamResponse(ctx context.Context, w htt
 	w.WriteHeader(upstream.StatusCode)
 	_, _ = w.Write(bodyBytes)
 
-	if metering != nil && strings.Contains(strings.ToLower(upstream.Header.Get("content-type")), "application/json") {
+	if metering == nil {
+		return
+	}
+	var metered MeteredUsage
+	if strings.Contains(strings.ToLower(upstream.Header.Get("content-type")), "application/json") {
 		var parsed usagePayload
 		if err := json.Unmarshal(bodyBytes, &parsed); err == nil {
 			extracted := UsageExtractorFor(metering.Record.Provider, metering.Pathname)(&parsed)
@@ -1649,14 +1733,19 @@ func (h *BrokerHandler) writeBufferedUpstreamResponse(ctx context.Context, w htt
 					strings.Join(extracted.InvalidUsageFields, ","),
 				))
 			}
-			recordUsage(metering, upstream.StatusCode, MeteredUsage{
+			metered = MeteredUsage{
 				Usage:           extracted.Usage,
 				Model:           extracted.Model,
 				MessageID:       extracted.MessageID,
 				ReportedCostUsd: extracted.ReportedCostUsd,
-			})
+			}
 		}
 	}
+	if metered.Usage == nil {
+		metering.warnUsageMissing(metered.Model)
+		metered = metering.estimatedUsage(metered, len(bodyBytes))
+	}
+	recordUsage(metering, upstream.StatusCode, metered)
 }
 
 func (h *BrokerHandler) writeStreamingUpstreamResponse(ctx context.Context, w http.ResponseWriter, upstream *http.Response, metering *meteringContext) {
@@ -1710,7 +1799,11 @@ func (h *BrokerHandler) writeStreamingUpstreamResponse(ctx context.Context, w ht
 				strings.Join(collector.InvalidUsageFields, ","),
 			))
 		}
-		recordUsage(metering, upstream.StatusCode, collector.ToMeteredUsage(!completedNormally, metering.RequestBodyBytes))
+		usageMissing := completedNormally && collector.Usage == nil
+		if usageMissing {
+			metering.warnUsageMissing(collector.Model)
+		}
+		recordUsage(metering, upstream.StatusCode, collector.ToMeteredUsage(!completedNormally || usageMissing, metering.RequestBodyBytes))
 	}
 }
 
@@ -1726,15 +1819,7 @@ func recordUsage(ctx *meteringContext, upstreamStatus int, metered MeteredUsage)
 	if ctx.UsageStore == nil || metered.Usage == nil || TotalTokens(*metered.Usage) <= 0 {
 		return
 	}
-	modelName := metered.Model
-	if ctx.VertexModel != "" {
-		modelName = ctx.VertexModel
-	} else if modelName == "" {
-		modelName = ctx.RequestModel
-	}
-	if modelName == "" {
-		modelName = "unknown"
-	}
+	modelName := ctx.usageModel(metered.Model)
 
 	var upstreamIDPtr *string
 	if metered.MessageID != "" {

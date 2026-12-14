@@ -86,7 +86,6 @@ func TestExtraCACertsLoadingAndWSRouting(t *testing.T) {
 	}{
 		{"/api/workspace/whiteboard/ws/ticket-1", "ws-wb:/api/workspace/whiteboard/ws/ticket-1"},
 		{"/internal/voice/stt", "ws-voice:/internal/voice/stt"},
-		{"/api/voice/relay", "ws-voice:/api/voice/relay"},
 		{"/internal/voice/openai/live", "ws-live:/internal/voice/openai/live"},
 	} {
 		called = ""

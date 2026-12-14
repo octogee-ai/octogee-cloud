@@ -170,7 +170,8 @@ func HomeCheckpointOutstanding(vmHome map[string]any) bool {
 	if !hasComp {
 		return true
 	}
-	return compAt < reqAt
+	ackAt, hasAck := asFloat64(vmHome["checkpointAcknowledgedAt"])
+	return compAt < reqAt || !hasAck || ackAt < reqAt
 }
 
 func asFloat64(v any) (float64, bool) {

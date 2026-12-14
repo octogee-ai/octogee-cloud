@@ -127,6 +127,7 @@ func buildAppDeps(
 		RequireOwnerGrants:        getenv("LLM_BROKER_REQUIRE_OWNER_GRANTS") == "true",
 		OwnerResolver:             ownerResolver,
 		Log:                       logFn,
+		Warn:                      logger.Warn,
 		OnBudgetInterruption:      budgetWebhook,
 		Rails:                     rails,
 		ControlHandler:            controlHandler,
