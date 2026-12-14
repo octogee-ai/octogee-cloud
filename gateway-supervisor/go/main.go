@@ -10,7 +10,6 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/configureduserbootstrap"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/deskcontrol"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/ephemeralwriter"
-	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/exporter"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/gatewayboot"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/giteabrokerprobe"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/githubcliauth"
@@ -28,7 +27,6 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/secretresolver"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sqlitejournals"
-	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/supervise"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/surgeopenclaw"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/toolchainhydrator"
@@ -39,8 +37,6 @@ import (
 type runnerFn func(args []string) int
 
 var subcommands = map[string]runnerFn{
-	"supervise-runner":                          func(args []string) int { return supervise.Run(args, os.Stderr) },
-	"runner-metrics-exporter":                   exporter.Run,
 	"secret-resolver":                           secretresolver.Run,
 	"clean-user-project-placeholders":           projectstorage.RunCleanPlaceholders,
 	"claim-ephemeral-writer":                    ephemeralwriter.Run,
