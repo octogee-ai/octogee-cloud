@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 	"strings"
 )
 
@@ -75,7 +76,7 @@ func (d *deploymentReconciler) verifyHome(ctx context.Context, u platformstate.P
 		if err != nil {
 			return err
 		}
-		if r == nil || r.DesiredStatus != "paused" || r.RetirementClaim != nil || r.RuntimeRestartFence != nil || r.GatewayClass != "isolated" || checkVMStorage(*r, &u) != nil || rt == nil || value(rt.Runtime) != "gce-vm" || rt.VM["instanceId"] != vm.ID || rt.VM["status"] != vm.Status || rt.VMBootRecovery != nil {
+		if r == nil || r.DesiredStatus != "paused" || r.RetirementClaim != nil || r.RuntimeRestartFence != nil || r.GatewayClass != "isolated" || checkVMStorage(*r, &u) != nil || rt == nil || value(rt.Runtime) != "gce-vm" || rt.VM["instanceId"] != vm.ID || rt.VM["status"] != vm.Status || vmhealth.BootRecoveryBlocked(rt) {
 			return unavailable
 		}
 		verifier, ok := d.vm.(diskVerifier)

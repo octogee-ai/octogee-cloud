@@ -9,10 +9,12 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 )
@@ -51,13 +53,38 @@ func TestGatewayStoreIdentity(t *testing.T) {
 	}
 }
 
+// Count only the owner grants, never retain role names or statements.
+type storeGrantTrace struct {
+	pgx.Tx
+	membership, database int
+}
+
+func (s *storeGrantTrace) Exec(ctx context.Context, stmt string, args ...any) (pgconn.CommandTag, error) {
+	if strings.HasPrefix(stmt, "GRANT ") {
+		if strings.Contains(stmt, " WITH INHERIT ") {
+			s.membership++
+		}
+		if strings.Contains(stmt, " ON DATABASE ") {
+			s.database++
+		}
+	}
+	return s.Tx.Exec(ctx, stmt, args...)
+}
+
 func TestPostgresGatewayStore(t *testing.T) {
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
 	}
 	ctx := context.Background()
-	conn, err := pgx.Connect(ctx, dsn)
+	if u, err := url.Parse(dsn); err == nil && (u.Scheme == "postgresql" || u.Scheme == "postgres") {
+		// Exercise the published Node DSN format against real PostgreSQL.
+		q := u.Query()
+		q.Set("uselibpqcompat", "true")
+		u.RawQuery = q.Encode()
+		dsn = u.String()
+	}
+	conn, err := connectAgentStore(ctx, dsn)
 	if err != nil {
 		t.Fatal("test database unavailable")
 	}
@@ -90,9 +117,31 @@ func TestPostgresGatewayStore(t *testing.T) {
 	if _, err := tx.Exec(ctx, "ALTER ROLE "+pgx.Identifier{s.login()}.Sanitize()+" CONNECTION LIMIT 0"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.issue(ctx, tx, "fixture-refresh", check); err != nil {
-		t.Fatal(err)
+	refresh := func(membership, database int) {
+		t.Helper()
+		trace := &storeGrantTrace{Tx: tx}
+		if err := s.issue(ctx, trace, "fixture-refresh", check); err != nil {
+			t.Fatal(err)
+		}
+		if trace.membership != membership || trace.database != database {
+			t.Fatalf("owner grant writes: membership=%d database=%d, want %d and %d", trace.membership, trace.database, membership, database)
+		}
 	}
+	refresh(0, 0)
+	qOwner, qDB := pgx.Identifier{owner}.Sanitize(), pgx.Identifier{s.scope}.Sanitize()
+	for _, privilege := range []string{"CONNECT", "CREATE"} {
+		if _, err := tx.Exec(ctx, "REVOKE "+privilege+" ON DATABASE "+qDB+" FROM "+qOwner); err != nil {
+			t.Fatal(err)
+		}
+		refresh(0, 1)
+	}
+	for _, option := range []string{"INHERIT", "SET"} {
+		if _, err := tx.Exec(ctx, "GRANT "+qOwner+" TO CURRENT_USER WITH "+option+" FALSE"); err != nil {
+			t.Fatal(err)
+		}
+		refresh(1, 0)
+	}
+	refresh(0, 0)
 	read()
 	if limit != 0 {
 		t.Fatal("issued through a migration hold")
@@ -142,5 +191,49 @@ func verifyGatewayStorePublication(t *testing.T, db *platformstate.Store, id str
 	root.Revision = "stale"
 	if err := d.prepareGateway(ctx, *root); err == nil {
 		t.Fatal("stale deployment authority accepted")
+	}
+}
+
+func TestAgentStoreTransport(t *testing.T) {
+	const endpoint = "postgresql://controller:a%40b%2Fc@db.example.test:5432/octogee_agents?application_name=fleet&sslmode="
+	for _, mode := range []string{"no-verify", "require", "verify-full", "disable"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg, err := agentStoreConfig(endpoint + mode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.User != "controller" || cfg.Password != "a@b/c" || cfg.Database != "octogee_agents" || cfg.RuntimeParams["application_name"] != "fleet" {
+				t.Fatal("store connection settings changed")
+			}
+			if (cfg.TLSConfig != nil) != (mode != "disable") || len(cfg.Fallbacks) != 0 {
+				t.Fatal("unexpected store transport or fallback")
+			}
+			if mode == "verify-full" && (cfg.TLSConfig.InsecureSkipVerify || cfg.TLSConfig.ServerName != "db.example.test") {
+				t.Fatal("lost server verification")
+			}
+		})
+	}
+	for _, mode := range []string{"no-verify&sslmode=disable", "verify-full&sslmode=no-verify", "no-verify&ssl=true", "no-verify&broken=%", "unknown"} {
+		if _, err := agentStoreConfig(endpoint + mode); err == nil || err.Error() != "invalid agent store connection settings" {
+			t.Fatal("ambiguous or invalid settings must fail without exposing the endpoint")
+		}
+	}
+}
+
+func TestCloudAgentStoreTLS(t *testing.T) {
+	const raw = "postgresql://admin@db.example.test/octogee_agents?sslmode=verify-ca&uselibpqcompat=true&sslrootcert=../../../../deploy/cloud-sql/octogee-pg-server-ca.pem"
+	// pgx otherwise sends the Node-specific flag directly to PostgreSQL.
+	cfg, err := agentStoreConfig(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cfg.RuntimeParams["uselibpqcompat"]; ok {
+		t.Fatal("unexpected Node startup parameter")
+	}
+	if cfg.TLSConfig == nil || cfg.TLSConfig.RootCAs == nil || cfg.TLSConfig.VerifyPeerCertificate == nil || len(cfg.Fallbacks) != 0 {
+		t.Fatal("instance CA verification missing")
+	}
+	if cfg.TLSConfig.VerifyPeerCertificate([][]byte{{0}}, nil) == nil {
+		t.Fatal("accepted malformed certificate")
 	}
 }

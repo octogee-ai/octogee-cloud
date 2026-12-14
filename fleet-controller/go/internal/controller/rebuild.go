@@ -13,6 +13,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
 
 var errRebuildOwner = errors.New("durable rebuild owner or VM changed")
@@ -111,7 +112,7 @@ func (r *rebuildRun) load(ctx context.Context, tx *platformstate.Store) error {
 		if !native && rt == r.sr {
 			continue
 		}
-		if value(rt.Runtime) != "gce-vm" || rt.VMInstance["ownerUid"] != r.uid || rt.VMInstance["builderSlug"] != r.slug || rt.VMBootRecovery != nil || rt.VMStopOnPark != nil || rt.VMHome["returnOperationId"] != nil || rt.VMHome["parkRequestedAt"] != nil {
+		if value(rt.Runtime) != "gce-vm" || rt.VMInstance["ownerUid"] != r.uid || rt.VMInstance["builderSlug"] != r.slug || vmhealth.BootRecoveryBlocked(rt) || rt.VMStopOnPark != nil || rt.VMHome["returnOperationId"] != nil || rt.VMHome["parkRequestedAt"] != nil {
 			return fmt.Errorf("%w (guest custody)", errRebuildOwner)
 		}
 	}

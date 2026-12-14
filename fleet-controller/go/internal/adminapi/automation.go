@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 	"slices"
 )
 
@@ -200,7 +201,7 @@ func (deps *ServerDeps) reconcileReturn(ctx context.Context, u *platformstate.Pl
 	if err != nil {
 		return err
 	}
-	if rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || rt.VMInstance["ownerUid"] != u.UID || rt.VMInstance["builderSlug"] != *u.Slug || rt.VMStopOnPark != nil || rt.VMBootRecovery != nil {
+	if rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || rt.VMInstance["ownerUid"] != u.UID || rt.VMInstance["builderSlug"] != *u.Slug || rt.VMStopOnPark != nil || vmhealth.BootRecoveryBlocked(rt) {
 		return leaseConflict("native return requires a verified VM")
 	}
 	cmd.operation = cmd.canonical("return")

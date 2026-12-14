@@ -17,6 +17,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
 
 type guestUpdater interface {
@@ -96,7 +97,14 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 	if err != nil {
 		return s, err
 	}
-	if source == nil || source.GatewayClass != "shared" || source.DesiredStatus != "running" || source.RetirementClaim != nil || source.RuntimeRestartFence != nil || source.LiveRelease == nil || source.DesiredRelease != *source.LiveRelease {
+	if source == nil || source.GatewayClass != "shared" || source.RetirementClaim != nil || source.RuntimeRestartFence != nil || source.LiveRelease == nil || source.DesiredRelease != *source.LiveRelease {
+		return s, invalid
+	}
+	// Draining removes the source from placement. Its serving owner cannot
+	// migrate until an existing background prewarm has parked the same VM.
+	// Keep the original source ID, epoch and no-conflicting-work checks below.
+	finishingRollout := source.DesiredStatus == "draining" && op.Status == "running" && op.Input["environmentRollout"] == true && op.Input["operatorMove"] == nil
+	if source.DesiredStatus != "running" && !finishingRollout {
 		return s, invalid
 	}
 	assignments, err := tx.Gateways.ListAssignmentsForUID(ctx, uid)
@@ -135,7 +143,7 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 	if err != nil {
 		return s, err
 	}
-	if rt == nil || operator != "" && rt.VM["instanceId"] != op.Input["instanceId"] || value(rt.Runtime) != "gce-vm" || rt.VMBootRecovery != nil || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != uid || rt.VMInstance["builderSlug"] != *root.BuilderSlug || !guestID.MatchString(textField(rt.VM, "instanceId")) || rt.Release != *root.LiveRelease {
+	if rt == nil || operator != "" && rt.VM["instanceId"] != op.Input["instanceId"] || value(rt.Runtime) != "gce-vm" || vmhealth.BootRecoveryBlocked(rt) || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != uid || rt.VMInstance["builderSlug"] != *root.BuilderSlug || !guestID.MatchString(textField(rt.VM, "instanceId")) || rt.Release != *root.LiveRelease {
 		return s, invalid
 	}
 	s.bundle, s.revision, err = tx.Gateways.GetVMRuntime(ctx, id)

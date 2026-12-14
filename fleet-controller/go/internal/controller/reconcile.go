@@ -57,6 +57,7 @@ func sameHeartbeat(stored, next map[string]any, now int64) bool {
 }
 
 type deploymentReconciler struct {
+	transcriptRead            func(context.Context, transcriptScope, bool, func() error) error
 	emit                      func(string)
 	apiEgress                 func(context.Context) ([]string, error)
 	initializeSharedConfig    func(context.Context, string, string, int64, int64) (string, error)

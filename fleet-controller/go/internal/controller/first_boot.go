@@ -18,6 +18,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
 
 type diskVerifier interface {
@@ -66,7 +67,7 @@ func freshTarget(ctx context.Context, tx *platformstate.Store, root platformstat
 		return owner, nil
 	}
 	reusing := rt != nil && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && rt.Release == root.DesiredRelease
-	if rt == nil || rt.GatewayID != id || value(rt.Runtime) != "gce-vm" || !reusing && (rt.Lifecycle != "provisioning" || rt.Release != 0 || root.LiveRelease != nil || root.DesiredRelease != 1) || rt.VM != nil || rt.VMInstance != nil || rt.VMHome != nil || rt.VMStopOnPark != nil || rt.VMBootRecovery != nil || rt.VMSpec == nil || uid == "" || root.GatewayClass != "isolated" || root.DesiredStatus != "running" || root.RuntimeRestartFence != nil || root.RetirementClaim != nil {
+	if rt == nil || rt.GatewayID != id || value(rt.Runtime) != "gce-vm" || !reusing && (rt.Lifecycle != "provisioning" || rt.Release != 0 || root.LiveRelease != nil || root.DesiredRelease != 1) || rt.VM != nil || rt.VMInstance != nil || rt.VMHome != nil || rt.VMStopOnPark != nil || vmhealth.BootRecoveryBlocked(rt) || rt.VMSpec == nil || uid == "" || root.GatewayClass != "isolated" || root.DesiredStatus != "running" || root.RuntimeRestartFence != nil || root.RetirementClaim != nil {
 		return nil, refuse
 	}
 	a := root.Allocation
@@ -511,7 +512,7 @@ func (d *deploymentReconciler) admitFirstVM(ctx context.Context, root platformst
 		if err != nil {
 			return err
 		}
-		if current == nil || current.Revision != root.Revision || root.DesiredStatus != "running" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil || root.LiveRelease != nil || root.DesiredRelease != 1 || rt == nil || rt.Release != 0 && rt.VMHome["durableRebuildCandidate"] == nil || rt.Lifecycle != "provisioning" || rt.VM["instanceId"] != vm.ID || rt.VM["internalIp"] != vm.InternalIP || rt.VMInstance["ownerUid"] != value(root.OwnerUID) || rt.VMInstance["builderSlug"] != value(root.BuilderSlug) || rt.VMStopOnPark != nil || rt.VMBootRecovery != nil {
+		if current == nil || current.Revision != root.Revision || root.DesiredStatus != "running" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil || root.LiveRelease != nil || root.DesiredRelease != 1 || rt == nil || rt.Release != 0 && rt.VMHome["durableRebuildCandidate"] == nil || rt.Lifecycle != "provisioning" || rt.VM["instanceId"] != vm.ID || rt.VM["internalIp"] != vm.InternalIP || rt.VMInstance["ownerUid"] != value(root.OwnerUID) || rt.VMInstance["builderSlug"] != value(root.BuilderSlug) || rt.VMStopOnPark != nil || vmhealth.BootRecoveryBlocked(rt) {
 			return errors.New("first boot superseded")
 		}
 		u, err := tx.Users.Get(ctx, value(root.OwnerUID))

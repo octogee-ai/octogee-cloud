@@ -12,6 +12,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
 
 type RollbackGuest struct {
@@ -64,7 +65,7 @@ func (s *RollbackScope) guest(ctx context.Context, tx *platformstate.Store, role
 		return out, err
 	}
 	saved := rebuildMap(s.Op.SourceRuntimeRecovery[role])
-	if rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || rt.Release != root.DesiredRelease || rt.VMBootRecovery != nil || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != u.UID || rt.VMInstance["builderSlug"] != *u.Slug || !numericDiskID.MatchString(asString(rt.VM["instanceId"])) || rt.VM["instanceId"] != s.Op.Input[role+"InstanceId"] || saved["instanceId"] != rt.VM["instanceId"] || saved["name"] != rt.VM["instanceName"] || saved["zone"] != rt.VM["zone"] {
+	if rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || rt.Release != root.DesiredRelease || vmhealth.BootRecoveryBlocked(rt) || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != u.UID || rt.VMInstance["builderSlug"] != *u.Slug || !numericDiskID.MatchString(asString(rt.VM["instanceId"])) || rt.VM["instanceId"] != s.Op.Input[role+"InstanceId"] || saved["instanceId"] != rt.VM["instanceId"] || saved["name"] != rt.VM["instanceName"] || saved["zone"] != rt.VM["zone"] {
 		return out, invalid
 	}
 	rel, err := tx.Gateways.GetRelease(ctx, id, root.DesiredRelease)

@@ -52,6 +52,17 @@ func testAutomaticSharedExecution(t *testing.T, d *deploymentReconciler, op plat
 		t.Fatal("incomplete history initialized")
 		return "", nil
 	}
+	historyOpen := false
+	d.env = map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": "postgres://fixture/agent", "OPENCLAW_AGENT_STORE_DSN": "postgres://fixture/agent"}
+	d.transcriptRead = func(_ context.Context, scope transcriptScope, allow bool, current func() error) error {
+		h := scope.handoff
+		if historyOpen == allow || h.UID != uid || h.Source.Gateway != from || h.Target.Gateway != to || h.Epoch != epoch || len(h.Anchors) != 1 || h.Anchors[0].Schema != "agent_auto" {
+			t.Fatal("wrong transcript scope")
+		}
+		check(current())
+		historyOpen = allow
+		return nil
+	}
 	excluded, restored, resumed, activated := false, false, false, false
 	badReport, missingReceipt := true, true
 	d.surge.Transport = registryTransport(func(req *http.Request) (*http.Response, error) {
@@ -74,7 +85,7 @@ func testAutomaticSharedExecution(t *testing.T, d *deploymentReconciler, op plat
 			case "export":
 				response["snapshot"] = map[string]any{"version": 1, "agentIds": []string{agent}, "operationId": mig, "jobs": []any{}, "scratch": []any{}}
 			case "abort", "stage":
-				if !restored {
+				if !restored || historyOpen {
 					t.Fatal("staging before fresh stores")
 				}
 			case "activate":
@@ -119,7 +130,7 @@ func testAutomaticSharedExecution(t *testing.T, d *deploymentReconciler, op plat
 			response = map[string]any{"gatewayId": from, "podUid": pods[0].UID, "startedAt": 1, "customers": []string{"neighbor"}, "migratingIn": []string{}, "status": "ready"}
 		case "resume-restore":
 			snapshot := nestedMap(b, "snapshot")
-			if !excluded || snapshot["gatewayId"] != to || nestedMap(snapshot, "restoreAuthority")["operationId"] != op.ID || nestedMap(b, "workspaceCommits")["workspace"] != rev {
+			if !historyOpen || !excluded || snapshot["gatewayId"] != to || nestedMap(snapshot, "restoreAuthority")["operationId"] != op.ID || nestedMap(b, "workspaceCommits")["workspace"] != rev {
 				t.Fatal("unscoped restore")
 			}
 			response["restored"] = true
@@ -136,7 +147,7 @@ func testAutomaticSharedExecution(t *testing.T, d *deploymentReconciler, op plat
 			fresh := map[string]any{"agentId": agent, "schema": "agent_auto_new", "storeId": "11111111-0000-0000-0000-000000000002"}
 			next := epoch + 1
 			check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: agent, GatewayID: &to, AssignmentEpoch: &next, Schema: textField(fresh, "schema"), StoreID: textField(fresh, "storeId"), RecordedAt: d.now().UnixMilli()}))
-			attempt["freshRuntimeStoreReceipt"] = map[string]any{"podUid": pods[1].UID, "anchors": []any{fresh}, "state": nil, "auxiliary": []any{}, "sourceAnchors": []any{map[string]any{"agentId": agent, "schema": "agent_auto", "storeId": "11111111-0000-0000-0000-000000000001"}}, "roster": []string{agent}, "reservedAt": d.now().UnixMilli(), "boundAt": d.now().UnixMilli()}
+			attempt["freshRuntimeStoreReceipt"] = map[string]any{"podUid": pods[1].UID, "anchors": []any{fresh}, "state": nil, "auxiliary": []any{}, "sourceAnchors": []any{map[string]any{"kind": "agent", "gatewayId": from, "assignmentEpoch": epoch, "recordedAt": 1, "agentId": agent, "schema": "agent_auto", "storeId": "11111111-0000-0000-0000-000000000001"}}, "roster": []string{agent}, "reservedAt": d.now().UnixMilli(), "boundAt": d.now().UnixMilli()}
 			check(db.Journal.PatchOperation(ctx, op.ID, map[string]any{"restoreAttempt": attempt}, opFence(*current)))
 			restored = true
 		case "verify":
@@ -219,6 +230,20 @@ func testAutomaticSharedExecution(t *testing.T, d *deploymentReconciler, op plat
 	}
 	if !activated || op.Status != "succeeded" || op.CutoverCommittedAt == nil || op.RestoreAttempt["phase"] != "acknowledged" {
 		t.Fatal("incomplete", op.Output)
+	}
+	rows, e := db.Gateways.ListAssignments(ctx, to, 0)
+	check(e)
+	pins := []string{slug}
+	check(d.checkCompletedImports(ctx, to, pods[1].UID, rows, pins, "next-user"))
+	for _, bad := range []struct {
+		pod, uid string
+		pins     []string
+	}{
+		{"replaced", "next-user", pins}, {pods[1].UID, uid, pins}, {pods[1].UID, "next-user", []string{slug, slug}}, {pods[1].UID, "next-user", []string{"unknown"}},
+	} {
+		if d.checkCompletedImports(ctx, to, bad.pod, rows, bad.pins, bad.uid) == nil {
+			t.Fatal("unverified import accepted")
+		}
 	}
 	endpoints[from] = pods[0]
 	testSharedCompensation(t, d, original, pods[0])

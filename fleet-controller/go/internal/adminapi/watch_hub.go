@@ -23,7 +23,7 @@ const (
 	defaultStateChangeMaxBuffer = 10000
 	defaultStateChangePrimeWait = 10 * time.Second
 	defaultFleetEventLinger     = 10 * time.Minute
-	gatewayUnreachableAfterMs   = int64(90000)
+	gatewayUnreachableAfterMs   = int64(180000)
 	gatewayHeartbeatIntervalMs  = int64(30000)
 	glmGatewaysCollectionName   = "glmGateways"
 	glmOperationsCollectionName = "glmOperations"
@@ -843,12 +843,9 @@ func (h *FleetEventHub) Close() {
 
 func (h *FleetEventHub) emit(ev FleetEvent) {
 	h.mu.Lock()
-	chans := make([]chan FleetEvent, 0, len(h.subscribers))
+	defer h.mu.Unlock()
+	// Sends never block. Hold the same lock as unsubscribe and Close.
 	for _, ch := range h.subscribers {
-		chans = append(chans, ch)
-	}
-	h.mu.Unlock()
-	for _, ch := range chans {
 		select {
 		case ch <- ev:
 		default:
@@ -911,6 +908,10 @@ func (h *FleetEventHub) Subscribe() (<-chan FleetEvent, func()) {
 
 func (h *FleetEventHub) teardownWatchers() {
 	h.mu.Lock()
+	if len(h.subscribers) != 0 {
+		h.mu.Unlock()
+		return
+	}
 	cancel := h.watchCancel
 	h.watchCancel = nil
 	subs := h.subs
@@ -931,7 +932,7 @@ func jsonFingerprint(parts ...any) string {
 
 func (h *FleetEventHub) ensureWatchers() {
 	h.mu.Lock()
-	if h.watchCancel != nil || h.closed {
+	if h.watchCancel != nil || h.closed || len(h.subscribers) == 0 {
 		h.mu.Unlock()
 		return
 	}
@@ -939,6 +940,8 @@ func (h *FleetEventHub) ensureWatchers() {
 	h.watchCancel = cancel
 	h.mu.Unlock()
 
+	// Store.Watch delivers raw SQL columns. Nested JSONB values and the
+	// config poll adapter retain their wire keys.
 	specs := []fleetWatchSpec{
 		{
 			collection: "users",
@@ -949,16 +952,13 @@ func (h *FleetEventHub) ensureWatchers() {
 				if uid == "" {
 					return "", "", false
 				}
-				lease, _ := rec["activationLease"].(map[string]any)
-				oc, _ := rec["openclaw"].(map[string]any)
-				prov, _ := rec["provisioning"].(map[string]any)
-				gw, _ := rec["gateway"].(map[string]any)
-				fences, _ := rec["fences"].(map[string]any)
-				home, _ := rec["home"].(map[string]any)
+				lease, _ := rec["activation_lease"].(map[string]any)
+				reset, _ := rec["runtime_reset"].(map[string]any)
 				return uid, jsonFingerprint(
-					rec["slug"], rec["admitted"], rec["accountLifecycle"], prov["status"],
-					oc["status"], oc["managedBy"], gw["gatewayId"], fences["runtimeReset"],
-					home["homeStorage"], home["homeDisk"],
+					rec["slug"], rec["admitted"], rec["lifecycle_status"], rec["lifecycle_deletion_id"],
+					rec["lifecycle_suspended_at"], rec["lifecycle_erase_after"], rec["provisioning_status"],
+					rec["openclaw_status"], rec["managed_by"], rec["gateway_id"], reset["status"],
+					rec["home_storage"], rec["home_disk"],
 					lease["leaseId"], lease["generation"], lease["status"], lease["targetGatewayId"],
 					lease["sourceGatewayId"], lease["sourceAssignmentEpoch"], lease["returnRequestedAt"], lease["operatorTerminateRequestedAt"],
 				), false
@@ -969,12 +969,14 @@ func (h *FleetEventHub) ensureWatchers() {
 			aggregate:  "gateways",
 			filter:     map[string]any{},
 			fingerprint: func(rec map[string]any) (string, string, bool) {
-				id := asString(rec["gatewayId"])
+				id := asString(rec["gateway_id"])
 				if id == "" {
 					return "", "", false
 				}
-				alloc, _ := rec["allocation"].(map[string]any)
-				return id, jsonFingerprint(rec["desiredStatus"], rec["desiredRelease"], rec["liveRelease"], alloc["leaseId"], alloc["generation"], rec["latestRelease"]), false
+				return id, jsonFingerprint(
+					rec["desired_status"], rec["desired_release"], rec["live_release"],
+					rec["allocation_lease_id"], rec["allocation_generation"], rec["latest_release"],
+				), false
 			},
 		},
 		{
@@ -999,12 +1001,12 @@ func (h *FleetEventHub) ensureWatchers() {
 			filter:        map[string]any{},
 			placementOnly: true,
 			fingerprint: func(rec map[string]any) (string, string, bool) {
-				gid := asString(rec["gatewayId"])
+				gid := asString(rec["gateway_id"])
 				uid := asString(rec["uid"])
-				if gid == "" && uid == "" {
+				if gid == "" || uid == "" {
 					return "", "", false
 				}
-				return gid + "/" + uid, jsonFingerprint(rec["state"], rec["epoch"], rec["updatedByOperationId"]), false
+				return gid + "/" + uid, jsonFingerprint(rec["state"], rec["epoch"], rec["updated_by_operation_id"]), false
 			},
 		},
 		{
@@ -1012,7 +1014,7 @@ func (h *FleetEventHub) ensureWatchers() {
 			aggregate:  "fleetRegistry",
 			filter:     map[string]any{},
 			fingerprint: func(rec map[string]any) (string, string, bool) {
-				id := asString(rec["gatewayId"])
+				id := asString(rec["gateway_id"])
 				if id == "" {
 					return "", "", false
 				}
@@ -1025,11 +1027,14 @@ func (h *FleetEventHub) ensureWatchers() {
 					}
 				}
 				sort.Strings(mountedStrs)
-				lastHb, _ := parseJSONNumberInt64(hb["lastHeartbeatAt"])
-				reachable := lastHb+gatewayUnreachableAfterMs+1 > h.now().UnixMilli()
+				vm, _ := rec["vm"].(map[string]any)
+				kube, _ := rec["kubernetes"].(map[string]any)
+				builder, _ := hb["configuredBuilder"].(map[string]any)
+				lastHb, ok := parseJSONNumberInt64(hb["lastHeartbeatAt"])
+				reachable := ok && lastHb+gatewayUnreachableAfterMs+1 > h.now().UnixMilli()
 				return id, jsonFingerprint(
-					rec["release"], rec["lifecycle"], rec["vm"], rec["kubernetes"],
-					hb["status"], hb["version"], hb["configuredBuilder"], mountedStrs, reachable,
+					rec["release"], rec["lifecycle"], vm["status"], vm["instanceId"], kube["status"],
+					hb["status"], hb["version"], builder["state"], builder["generation"], mountedStrs, reachable,
 				), false
 			},
 		},
@@ -1046,16 +1051,23 @@ func (h *FleetEventHub) ensureWatchers() {
 				if kind == "migrate-user" {
 					input, _ := rec["input"].(map[string]any)
 					src := asString(input["source"])
-					if src == "builder-activation-lease" || src == "continuous-placement" {
+					if src == leaseSource || src == placementSource {
+						receipts, _ := rec["native_return_source_recovery_receipts"].([]any)
 						return id, jsonFingerprint(
-							rec["status"], rec["retryRequestedAt"], rec["sourceRecoveryRequestedAt"],
-							rec["schedulerHandoffReleased"], rec["nativeReturnSourceRecoveryReceipts"],
+							rec["status"], rec["retry_requested_at"], rec["source_recovery_requested_at"],
+							rec["scheduler_handoff_released"], len(receipts),
 						), false
 					}
 					return "", "", false
 				}
-				if kind == "parked-prewarm" {
-					return id, jsonFingerprint(rec["status"], rec["output"]), true
+				if kind == "prewarm-gateway" && (rec["status"] == "running" || rec["status"] == "pending") {
+					output, _ := rec["output"].(map[string]any)
+					switch output["prewarmState"] {
+					case "handoff":
+						return id, "handoff", false
+					case "booting", "repairing", "repair-parking":
+						return id, "blocking", true
+					}
 				}
 				return "", "", false
 			},
@@ -1078,7 +1090,7 @@ func (h *FleetEventHub) ensureWatchers() {
 	}
 
 	h.mu.Lock()
-	if h.closed || h.watchCancel == nil {
+	if h.closed || h.watchCancel == nil || ctx.Err() != nil {
 		h.mu.Unlock()
 		for _, s := range started {
 			s.Close()

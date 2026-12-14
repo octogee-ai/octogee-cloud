@@ -160,7 +160,7 @@ func (r *rebuildRun) restore(ctx context.Context) error {
 			authority[k] = r.op.RestoreAttempt[k]
 		}
 		snapshot["gatewayId"], snapshot["restoreAuthority"] = r.to, authority
-		ack, err := r.call(ctx, false, "resume-restore", map[string]any{"uid": r.uid, "snapshot": snapshot, "workspaceCommits": plan.Commits, "expectedSystemConfigCommit": plan.Revision, "freshRuntimeStores": true})
+		ack, err := r.restoreWithHistory(ctx, map[string]any{"uid": r.uid, "snapshot": snapshot, "workspaceCommits": plan.Commits, "expectedSystemConfigCommit": plan.Revision, "freshRuntimeStores": true})
 		if err != nil {
 			return err
 		}

@@ -198,9 +198,36 @@ func (s gatewayStore) issue(ctx context.Context, tx pgx.Tx, token string, check 
 			return err
 		}
 	}
+	// Refresh only missing owner grants. Inherited rights and PUBLIC access
+	// are not evidence of the explicit privileges required for this role.
+	var adopted, granted bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM pg_auth_members m
+			JOIN pg_roles owner ON owner.oid = m.roleid
+			JOIN pg_roles admin ON admin.oid = m.member
+			WHERE owner.rolname = $1 AND admin.rolname = current_user
+			  AND m.inherit_option AND m.set_option
+		), (
+			SELECT count(DISTINCT a.privilege_type) = 2
+			FROM pg_database d CROSS JOIN LATERAL aclexplode(d.datacl) a
+			JOIN pg_roles owner ON owner.oid = a.grantee
+			WHERE d.datname = current_database() AND owner.rolname = $1
+			  AND a.privilege_type IN ('CONNECT', 'CREATE')
+		)`, owner).Scan(&adopted, &granted); err != nil {
+		return err
+	}
+	if !adopted {
+		if err := exec("GRANT " + ident(owner) + " TO " + ident(admin) + " WITH INHERIT TRUE, SET TRUE"); err != nil {
+			return err
+		}
+	}
+	if !granted {
+		if err := exec("GRANT CONNECT,CREATE ON DATABASE " + ident(db) + " TO " + ident(owner)); err != nil {
+			return err
+		}
+	}
 	for _, stmt := range []string{
-		"GRANT " + ident(owner) + " TO " + ident(admin) + " WITH INHERIT TRUE, SET TRUE",
-		"GRANT CONNECT,CREATE ON DATABASE " + ident(db) + " TO " + ident(owner),
 		"GRANT " + ident(owner) + " TO " + ident(login),
 		"ALTER ROLE " + ident(login) + " SET role = " + ident(owner),
 	} {
@@ -227,10 +254,51 @@ func (s gatewayStore) issue(ctx context.Context, tx pgx.Tx, token string, check 
 	return check()
 }
 
+// Node's uselibpqcompat flag selects semantics pgx already implements.
+// Forwarding it to PostgreSQL as a startup parameter breaks the connection.
+// Translate only the admin connection. OpenClaw still needs the original URL.
+func agentStoreConfig(raw string) (*pgx.ConnConfig, error) {
+	invalid := errors.New("invalid agent store connection settings")
+	if u, err := url.Parse(raw); err == nil && (u.Scheme == "postgres" || u.Scheme == "postgresql") {
+		q, err := url.ParseQuery(u.RawQuery)
+		if err != nil || len(q["sslmode"]) > 1 || len(q["uselibpqcompat"]) > 1 {
+			return nil, invalid
+		}
+		if q.Has("uselibpqcompat") {
+			if q.Get("uselibpqcompat") != "true" {
+				return nil, invalid
+			}
+			q.Del("uselibpqcompat")
+		}
+		// The GKE and EKS installers also use Node's TLS-only spelling.
+		if q.Get("sslmode") == "no-verify" {
+			if q.Has("ssl") {
+				return nil, invalid
+			}
+			q.Set("sslmode", "require")
+		}
+		u.RawQuery = q.Encode()
+		raw = u.String()
+	}
+	cfg, err := pgx.ParseConfig(raw)
+	if err != nil {
+		return nil, invalid
+	}
+	return cfg, nil
+}
+
+func connectAgentStore(ctx context.Context, raw string) (*pgx.Conn, error) {
+	cfg, err := agentStoreConfig(raw)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.ConnectConfig(ctx, cfg)
+}
+
 func (s gatewayStore) provision(ctx context.Context, token string, check func() error) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	conn, err := pgx.Connect(ctx, s.admin)
+	conn, err := connectAgentStore(ctx, s.admin)
 	if err != nil {
 		return errors.New("store administration connection failed")
 	}
@@ -426,7 +494,7 @@ func (s gatewayStore) revoke(ctx context.Context, tx pgx.Tx, check func() error)
 func (s gatewayStore) retire(ctx context.Context, check func() error) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	conn, err := pgx.Connect(ctx, s.admin)
+	conn, err := connectAgentStore(ctx, s.admin)
 	if err != nil {
 		return errors.New("store retirement connection failed")
 	}
