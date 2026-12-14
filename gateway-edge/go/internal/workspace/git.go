@@ -1179,7 +1179,7 @@ func CloneGithubProjectCheckout(ctx context.Context, usersRoot, builderSlug, pro
 		if err := os.MkdirAll(filepath.Dir(quarantine), 0o700); err != nil {
 			return "", err
 		}
-		if err := os.Rename(dest, quarantine); err != nil {
+		if err := quarantineCheckout(dest, quarantine); err != nil {
 			return "", err
 		}
 		if err := os.Rename(staging, dest); err != nil {
