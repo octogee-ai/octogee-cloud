@@ -16,24 +16,24 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
 )
 
-type accountSecrets interface {
-	DeleteSecret(context.Context, string) (bool, error)
-	SecretExists(context.Context, string) (bool, error)
-}
-
-func (d *deploymentReconciler) cleanupCredentials(ctx context.Context, c userCleanup, verify bool) error {
-	var store accountSecrets
+func (d *deploymentReconciler) credentialStore() (secretstore.SecretStore, error) {
 	switch d.env["SECRET_STORE_BACKEND"] {
 	case "", "postgres":
 		ring, err := secretstore.NewKeyRing(valueOr(d.env["SECRET_STORE_ROOT_KEY"], d.env["ENCRYPTION_ROOT_KEY"]), d.env["SECRET_STORE_PREVIOUS_ROOT_KEY"])
 		if err != nil {
-			return err
+			return nil, err
 		}
-		store = secretstore.NewPostgresSecretStore(d.store.Pool(), ring, d.store.Schema())
+		return secretstore.NewPostgresSecretStore(d.store.Pool(), ring, d.store.Schema()), nil
 	case "secret-manager":
-		store = secretstore.NewGCPSecretManagerStore(secretstore.GCPSecretManagerOptions{Getenv: func(k string) string { return d.env[k] }})
+		return secretstore.NewGCPSecretManagerStore(secretstore.GCPSecretManagerOptions{Getenv: func(k string) string { return d.env[k] }}), nil
 	default:
-		return errors.New("unsupported credential store for cleanup")
+		return nil, errors.New("unsupported credential store")
+	}
+}
+func (d *deploymentReconciler) cleanupCredentials(ctx context.Context, c userCleanup, verify bool) error {
+	store, err := d.credentialStore()
+	if err != nil {
+		return err
 	}
 	// A legacy cleanup context can also contain product-owned names. Restrict
 	// this controller to credentials derived from the validated platform scope.

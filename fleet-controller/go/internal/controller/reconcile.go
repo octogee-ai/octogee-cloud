@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"reflect"
 	"slices"
 	"strings"
@@ -249,6 +250,14 @@ func (d *deploymentReconciler) tick(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	var keys *kube.ModelKeySecretEnsurer
+	if d.env["SECRET_STORE_BACKEND"] != "" || d.env["GATEWAY_MODEL_KEY_ISSUER_URL"] != "" {
+		source, err := d.credentialStore()
+		if err != nil {
+			return err
+		}
+		keys = &kube.ModelKeySecretEnsurer{Client: d.k8s, Source: source, IssueURL: d.env["GATEWAY_MODEL_KEY_ISSUER_URL"], RevokeURL: d.env["GATEWAY_MODEL_KEY_REVOKE_URL"], Bearer: d.env["GATEWAY_MODEL_KEY_ISSUER_BEARER_TOKEN"], HTTP: &http.Client{Timeout: parsePositiveDurationMs(d.env, "GATEWAY_MODEL_KEY_ISSUER_TIMEOUT_MS", 10*time.Second), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	}
 	var errs []error
 	for _, root := range convergence.OrderGatewaysForConvergence(roots) {
 		if err := ctx.Err(); err != nil {
@@ -256,6 +265,12 @@ func (d *deploymentReconciler) tick(ctx context.Context) error {
 		}
 		if root.DesiredStatus == "retired" || root.RuntimeRestartFence != nil || root.RetirementClaim != nil {
 			continue
+		}
+		if keys != nil {
+			if _, err := keys.Sync(ctx, d.namespace, root.GatewayID, value(root.OwnerUID), root.GatewayClass == "isolated", func() error { return d.checkWrite(ctx, root) }); err != nil {
+				errs = append(errs, fmt.Errorf("%s model projection: %w", root.GatewayID, err))
+				continue
+			}
 		}
 		if err := d.reconcile(ctx, root, current); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", root.GatewayID, err))

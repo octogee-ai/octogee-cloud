@@ -129,7 +129,28 @@ func testRetirement(t *testing.T, db *platformstate.Store) {
 		t.Fatal("teardown crossed failed uninstall")
 	}
 	retire(202)
+	pointers := []string{id, "gateway-model-key:" + id + ":anthropic", "agent-model-token:" + id + ":neighbor:anthropic:model"}
+	for i, key := range pointers {
+		hash := strings.Repeat(string(rune('a'+i)), 64)
+		name := "gateway-model-key-" + id
+		if i == 2 {
+			name = "agent-model-token-neighbor"
+		}
+		check(db.Access.CreateModelBrokerToken(ctx, platformstate.ModelBrokerToken{TokenHash: hash, GatewayID: id, Provider: "anthropic", SecretName: name, Purpose: "model", CreatedAt: 1, RailPolicy: map[string]any{}}))
+		check(db.Access.PutModelBrokerGatewayToken(ctx, platformstate.ModelBrokerGatewayToken{PointerKey: key, GatewayID: id, Provider: "anthropic", SecretName: name, TokenHash: hash, UpdatedAt: 1}))
+	}
 	advance("succeeded")
+	for i, key := range pointers {
+		hash := strings.Repeat(string(rune('a'+i)), 64)
+		grant, err := db.Access.GetModelBrokerToken(ctx, hash)
+		check(err)
+		pointer, err := db.Access.GetModelBrokerGatewayToken(ctx, key)
+		check(err)
+		if grant == nil || grant.Revoked != (i < 2) || (pointer == nil) != (i < 2) {
+			t.Fatal("incorrect grant retirement", i)
+		}
+	}
+
 	if transport.removed != 4 {
 		t.Fatalf("missing resource teardown: %d", transport.removed)
 	}

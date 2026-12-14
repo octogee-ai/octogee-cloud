@@ -378,20 +378,7 @@ func TestEnsurersAndStorageHelpers(t *testing.T) {
 		t.Fatalf("unexpected service account ensure: name=%q err=%v", saName, err)
 	}
 
-	issuer := &HTTPModelKeySourceIssuer{
-		BaseURL: (&url.URL{Scheme: "http", Host: "platform-api:3001"}).String(),
-		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			return makeJSONResponse(200, ModelKeySourceResult{
-				Mode: "managed",
-				Data: map[string]string{"ANTHROPIC_API_KEY": "sk-ant-test"},
-			}), nil
-		}),
-	}
-	keyEnsurer := &ModelKeySecretEnsurer{Client: client, Issuer: issuer}
-	keySecretName, err := keyEnsurer.EnsureModelKeySecret(context.Background(), "octogee", "gw-1", "", tok, "provision", false)
-	if err != nil || keySecretName != "gateway-model-key-gw-1" {
-		t.Fatalf("unexpected model key ensure: %q err=%v", keySecretName, err)
-	}
+	verifyModelKeys(t, client, secrets)
 
 	pvcStatus, err := InspectIsolatedPodHome(context.Background(), client, "octogee", "gw-iso", "")
 	if err != nil || !pvcStatus.Exists || pvcStatus.Phase != "Bound" || len(pvcStatus.Blockers) != 1 {
