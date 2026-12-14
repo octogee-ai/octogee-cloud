@@ -705,10 +705,10 @@ missing digests, or missing reports fail the scan job. The weekly scan reuses
 the latest published Build main manifest from a push to `main` and uses current
 vulnerability data.
 
-## Manual native provisioner trial
+## Manual native provisioner check
 
-After Build main succeeds at the tip of `main`, open the **Native provisioner trial**
-workflow and select **Run workflow** on `main`. This trial uses the existing
+After Build main succeeds at the tip of `main`, open the **Native provisioner check**
+workflow and select **Run workflow** on `main`. This check uses the existing
 agent-round-trip environment and its model calls. Release checks remain on
 `kind-smoke.yml`.
 
@@ -724,5 +724,5 @@ At every native user mount, the smoke locates the running provisioner in the
 gateway container and compares its executable hash with the compiled binary.
 Both jobs require receipts for shared and isolated gateways and a new pod UID
 for the same isolated gateway after park and resume. The job summary records
-the pod UIDs and digests. A passing trial leaves the published images and
+the pod UIDs and digests. A passing check leaves the published images and
 the deployed provisioner selection unchanged.

@@ -1,7 +1,7 @@
-name: Native provisioner trial
-run-name: Native provisioner Kind trial at ${{ github.sha }}
+name: Native provisioner check
+run-name: Native provisioner Kind check at ${{ github.sha }}
 
-# Separate from kind-smoke.yml so the trial can never satisfy a release gate.
+# Separate from kind-smoke.yml so the check can never satisfy a release gate.
 on: workflow_dispatch
 
 permissions:

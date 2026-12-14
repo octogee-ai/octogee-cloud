@@ -8,7 +8,7 @@ import { pathToFileURL } from "node:url";
 
 const GATEWAYS = { shared: "octogee-gateway", isolated: "octogee-gateway-builder" };
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
-const TRIAL = "native-provisioner.json";
+const STATE_FILE = "native-provisioner.json";
 const RECEIPTS = "native-mounts.jsonl";
 const readJson = file => JSON.parse(readFileSync(file, "utf8"));
 
@@ -38,7 +38,7 @@ export function overlayGateways(state, binaryDir, sha, build = buildOverlay) {
     if (!DIGEST.test(digest) || digest === images[name]) throw new Error(`No replacement digest for ${name}`);
     replacements[name] = digest;
   }
-  writeFileSync(join(state, TRIAL), JSON.stringify({ supervisor, replacements }));
+  writeFileSync(join(state, STATE_FILE), JSON.stringify({ supervisor, replacements }));
   writeFileSync(file, JSON.stringify({ platform, sha, images: { ...images, ...replacements } }));
 }
 
@@ -53,7 +53,7 @@ for proc in /proc/[0-9]*; do
 done`;
 
 export function proveNativeMount(state, gatewayId, sharedId, kubectl) {
-  const { supervisor, replacements } = readJson(join(state, TRIAL));
+  const { supervisor, replacements } = readJson(join(state, STATE_FILE));
   const kind = gatewayId === sharedId ? "shared" : "isolated";
   const image = GATEWAYS[kind];
   const digest = replacements[image];
@@ -85,5 +85,5 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const [, , action, state, value, sha] = process.argv;
   if (action === "overlay") overlayGateways(state, value, sha);
   else if (action === "verify" && ["isolated", "upgrade"].includes(value)) requireNativeMounts(state);
-  else throw new Error("Expected overlay or verify for a native Kind trial");
+  else throw new Error("Expected overlay or verify for a native Kind check");
 }

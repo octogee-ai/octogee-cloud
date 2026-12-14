@@ -48,7 +48,7 @@ function pod(image: string, uid: string, binary = supervisor) {
 
 afterEach(() => { for (const state of cleanup.splice(0)) rmSync(state, { recursive: true, force: true }); });
 
-describe("disposable native Kind trial", () => {
+describe("disposable native Kind check", () => {
   it("changes both local digests and requires the real binary after a pod replacement", () => {
     const { state, file, builds, overlay } = fixture();
     overlay();
@@ -79,12 +79,12 @@ describe("disposable native Kind trial", () => {
 
   it("is separate from release smokes and accepts only manual main runs with read permissions", () => {
     const workflow = (name: string) => readFileSync(join(REPO_ROOT, ".github/workflows", name + ".yml"), "utf8");
-    const trial = parse(workflow("kind-native"));
-    expect(trial.on).toBe("workflow_dispatch");
-    expect(trial.permissions).toEqual({ actions: "read", contents: "read" });
-    expect(trial.jobs.native.if).toContain("github.ref == 'refs/heads/main'");
-    expect(trial.jobs.native.strategy.matrix.mode).toEqual(["isolated", "upgrade"]);
-    const steps = trial.jobs.native.steps;
+    const check = parse(workflow("kind-native"));
+    expect(check.on).toBe("workflow_dispatch");
+    expect(check.permissions).toEqual({ actions: "read", contents: "read" });
+    expect(check.jobs.native.if).toContain("github.ref == 'refs/heads/main'");
+    expect(check.jobs.native.strategy.matrix.mode).toEqual(["isolated", "upgrade"]);
+    const steps = check.jobs.native.steps;
     const retained = steps.find((s: { run?: string }) => s.run?.includes("kind-upgrade.mjs verify"));
     expect(retained.env.OCTOGEE_EXPECT_NATIVE_PROVISIONER).toBeUndefined();
     expect(workflow("kind-native")).toContain("--gateway=shared-native --user=rosa");
