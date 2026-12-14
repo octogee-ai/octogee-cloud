@@ -490,6 +490,28 @@ func AttachMMWSBridge(deps MMWSProxyDeps, browser *ws.Conn) {
 		}
 	}
 
+	logEnd := func(side string, err error) {
+		mu.Lock()
+		c := closed
+		uid := mmUserID
+		mu.Unlock()
+		if c {
+			return
+		}
+		if uid == "" {
+			uid = "unknown"
+		}
+		var ce *ws.CloseError
+		switch {
+		case errors.As(err, &ce):
+			deps.Log(fmt.Sprintf("[mm-proxy/ws] %s close code=%d reason=%s mmUserId=%s", side, ce.Code, ce.Reason, uid))
+		case errors.Is(err, io.EOF):
+			deps.Log(fmt.Sprintf("[mm-proxy/ws] %s close code=%d reason= mmUserId=%s", side, ws.CloseAbnormalClosure, uid))
+		default:
+			deps.Log(fmt.Sprintf("[mm-proxy/ws] %s error: %v", side, err), "warn")
+		}
+	}
+
 	closeWithReconnect := func(reason string) {
 		mu.Lock()
 		c := closed
@@ -520,6 +542,7 @@ func AttachMMWSBridge(deps MMWSProxyDeps, browser *ws.Conn) {
 		defer cancel()
 		up, err := deps.OpenUpstream(ctx, deps.MMInternalWSURL)
 		if err != nil {
+			deps.Log(fmt.Sprintf("[mm-proxy/ws] upstream error: %v", err), "warn")
 			closeWithReconnect("upstream_dial_failed")
 			return
 		}
@@ -544,6 +567,7 @@ func AttachMMWSBridge(deps MMWSProxyDeps, browser *ws.Conn) {
 
 		for _, f := range pending {
 			if err := up.WriteMessage(f.op, f.data); err != nil {
+				deps.Log(fmt.Sprintf("[mm-proxy/ws] flushOutbox send failed: %v", err), "warn")
 				closeAll()
 				return
 			}
@@ -554,6 +578,7 @@ func AttachMMWSBridge(deps MMWSProxyDeps, browser *ws.Conn) {
 			for {
 				op, data, err := up.ReadMessage()
 				if err != nil {
+					logEnd("upstream", err)
 					return
 				}
 				mu.Lock()
@@ -566,11 +591,14 @@ func AttachMMWSBridge(deps MMWSProxyDeps, browser *ws.Conn) {
 				if op == ws.OpcodeText {
 					if ack := BuildAckIfUserPost(data, uid, deps.Now); ack != nil {
 						if ackBytes, err := json.Marshal(ack); err == nil {
-							_ = browser.WriteText(string(ackBytes))
+							if err := browser.WriteText(string(ackBytes)); err != nil {
+								deps.Log(fmt.Sprintf("[mm-proxy/ws] ack inject failed: %v", err), "warn")
+							}
 						}
 					}
 				}
 				if err := browser.WriteMessage(op, data); err != nil {
+					deps.Log(fmt.Sprintf("[mm-proxy/ws] downstream forward failed: %v", err), "warn")
 					return
 				}
 			}
@@ -584,6 +612,9 @@ func AttachMMWSBridge(deps MMWSProxyDeps, browser *ws.Conn) {
 		var resolved string
 		if token != "" && deps.ResolveMMUserID != nil {
 			id, err := deps.ResolveMMUserID(ctx, token)
+			if err != nil {
+				deps.Log(fmt.Sprintf("[mm-proxy/ws] resolveMmUserId rejected: %v", err), "warn")
+			}
 			if err == nil && id != "" {
 				mu.Lock()
 				if mmUserID == "" {
@@ -627,6 +658,7 @@ func AttachMMWSBridge(deps MMWSProxyDeps, browser *ws.Conn) {
 	for {
 		op, data, err := browser.ReadMessage()
 		if err != nil {
+			logEnd("browser", err)
 			return
 		}
 		isAuth, tok := false, ""
@@ -1382,14 +1414,24 @@ func (p *ChatProxy) HandleWSUpgrade(w http.ResponseWriter, r *http.Request) bool
 	urlPath := ApplyGatewayPrefixStrip(r)
 	if urlPath == "/api/v4/websocket" {
 		origin := r.Header.Get("Origin")
+		logOrigin := origin
+		if logOrigin == "" {
+			logOrigin = "(none)"
+		}
 		if !auth.IsAllowedWSOrigin(origin, origin != "", p.cfg.Getenv) {
+			p.cfg.Logger.Warn("[mm-proxy/ws] rejected origin=" + logOrigin)
 			http.Error(w, "Forbidden", http.StatusForbidden)
 			return true
 		}
 		browser, err := ws.Accept(w, r, ws.AcceptOptions{})
 		if err != nil {
+			p.cfg.Logger.Warn(fmt.Sprintf("[mm-proxy/ws] upgrade failed origin=%s: %v", logOrigin, err))
+			if errors.Is(err, ws.ErrInvalidUpgrade) {
+				http.Error(w, "Bad Request", http.StatusBadRequest)
+			}
 			return true
 		}
+		p.cfg.Logger.Info("[mm-proxy/ws] upgrade accepted origin=" + logOrigin)
 		mmWSURL := strings.Replace(strings.TrimRight(p.cfg.MMInternalURL, "/"), "http", "ws", 1) + "/api/v4/websocket"
 		var rosterVerdictFn func(context.Context, string) (rollroster.Verdict, error)
 		if p.cfg.UpgradeGate != nil {
