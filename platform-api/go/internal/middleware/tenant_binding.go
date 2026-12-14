@@ -87,6 +87,7 @@ var SelfScopedInternalBrokerRoutes = map[string]struct{}{
 	"/internal/fleet/npm-registry-credentials":               {},
 	"/internal/fleet/user-snapshot":                          {},
 	"/internal/fleet/reconcile-project-coach-membership":     {},
+	"/internal/fleet/workspace-access":                       {},
 	"/internal/fleet/migration/target-import-permit":         {},
 	"/internal/fleet/builder-runtime-state/download-url":     {},
 	"/internal/fleet/builder-runtime-state/snapshot-urls":    {},
