@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/usersnapshot"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
@@ -113,6 +114,23 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 				t.Fatal("wrong request scope")
 			}
 			action := strings.Split(req.URL.Path, "/")[1]
+			// The Shared supervisor re-reads its broker snapshot before exporting
+			// an activation manifest. It must be able to converge until quiescence.
+			if operator && builder && (action == "push-rsync-state" || action == "quiesce") {
+				phase, fenced := "preparing", false
+				if action == "quiesce" && body["stopMattermost"] == false {
+					phase = "waiting"
+				} else if action == "quiesce" || body["mode"] == "final" {
+					phase, fenced = "transferring", true
+				}
+				snap, err := usersnapshot.Load(ctx, db, uid, from)
+				check(err)
+				user, err := db.Users.Get(ctx, uid)
+				check(err)
+				if snap["runtimeMutationFenced"] != fenced || snap["gatewayId"] != from || user.Fences.Migration["phase"] != phase || user.Fences.Migration["operationId"] != id {
+					t.Fatalf("%s %v: expected phase %s and mutation fence %t, got %v and %v", action, body["mode"], phase, fenced, user.Fences.Migration["phase"], snap["runtimeMutationFenced"])
+				}
+			}
 			rsp := map[string]any{"slug": slug, "migrationId": "mig-" + id}
 			switch action {
 			case "prepare-rsync-import", "push-rsync-state", "finish-rsync-import":
