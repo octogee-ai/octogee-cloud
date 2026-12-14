@@ -383,6 +383,12 @@ func exerciseSelfDeletion(t *testing.T, db *platformstate.Store) {
 	if job == nil || job.ProductContext["test"] != true || job.EraseAfter != 2000+retentionMs || job.Status != "suspension_pending" || job.CurrentGatewayID == nil || *job.CurrentGatewayID != "gw1" {
 		t.Fatalf("bad job %+v", job)
 	}
+	audit, err := db.Journal.GetAuditByIdempotencyKey(ctx, "self-deletion:"+job.DeletionID)
+	must(err)
+	if audit["action_claim_id"] != job.DeletionID || audit["action_started_at"] != job.RequestedAt ||
+		audit["action_recovery_count"] != int32(0) || audit["expire_at"] != job.RequestedAt+int64(30*24*time.Hour/time.Millisecond) {
+		t.Fatal("incomplete self deletion audit")
+	}
 	ops, err := db.Journal.ListOperationsForUID(ctx, "u1", "", []string{"pending"})
 	must(err)
 	if len(ops) != 2 {

@@ -8,7 +8,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -313,25 +312,14 @@ func Watch(ctx context.Context, pool *pgxpool.Pool, schema string, req WatchRequ
 	done := make(chan struct{})
 	wakeCh := make(chan struct{}, 1)
 
-	signalWake := func() {
-		select {
-		case wakeCh <- struct{}{}:
-		default:
-		}
-	}
-
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		listenLoop(watchCtx, pool, channel, source.Aggregate, initialRetry, maxRetry, signalWake)
-	}()
+	release := subscribeNotifications(pool, channel, source.Aggregate, wakeCh, initialRetry, maxRetry)
 
 	go func() {
 		defer close(done)
 		defer close(events)
 		defer close(errCh)
 		defer cancel()
+		defer release()
 
 		w := &postgresWatcher{
 			pool:        pool,
@@ -363,7 +351,6 @@ func Watch(ctx context.Context, pool *pgxpool.Pool, schema string, req WatchRequ
 			case <-timer.C:
 			}
 		}
-		wg.Wait()
 	}()
 
 	return &WatchSubscription{
@@ -372,45 +359,6 @@ func Watch(ctx context.Context, pool *pgxpool.Pool, schema string, req WatchRequ
 		cancel: cancel,
 		done:   done,
 	}, nil
-}
-
-func listenLoop(ctx context.Context, pool *pgxpool.Pool, channel, aggregate string, initRetry, maxRetry time.Duration, wake func()) {
-	delay := initRetry
-	for ctx.Err() == nil {
-		conn, err := pool.Acquire(ctx)
-		if err != nil {
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(delay):
-			}
-			delay = min(delay*2, maxRetry)
-			continue
-		}
-		if _, err := conn.Exec(ctx, "LISTEN "+channel); err != nil {
-			conn.Release()
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(delay):
-			}
-			delay = min(delay*2, maxRetry)
-			continue
-		}
-		delay = initRetry
-		wake()
-		for ctx.Err() == nil {
-			notif, err := conn.Conn().WaitForNotification(ctx)
-			if err != nil {
-				break
-			}
-			if notif != nil && (notif.Payload == "" || notif.Payload == aggregate) {
-				wake()
-			}
-		}
-		_, _ = conn.Exec(context.Background(), "UNLISTEN "+channel)
-		conn.Release()
-	}
 }
 
 type postgresWatcher struct {

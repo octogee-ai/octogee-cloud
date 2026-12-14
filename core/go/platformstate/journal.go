@@ -7,6 +7,7 @@ import (
 	"maps"
 	"math/big"
 	"strings"
+	"time"
 )
 
 const autoIDAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
@@ -487,9 +488,27 @@ func decodeOperationRows(rows []map[string]any) []OperationRecord {
 	return out
 }
 
+// JournalExpiry matches the TypeScript operation and audit retention windows.
+// All timestamps in the PostgreSQL journal are epoch milliseconds.
+func JournalExpiry(completedAt int64) int64 {
+	return completedAt + int64(30*24*time.Hour/time.Millisecond)
+}
+
 func prepareOperationFields(op map[string]any) map[string]any {
 	out := make(map[string]any, len(op))
 	maps.Copy(out, op)
+	switch out["status"] {
+	case "pending", "running":
+		// Clear an inherited terminal deadline on retry, retaining an
+		// explicit expiry from an import or operator override.
+		if _, explicit := out["expireAt"]; !explicit {
+			out["expireAt"] = nil
+		}
+	case "succeeded", "failed", "rolled-back":
+		if completedAt, ok := rowInt64(out, "completedAt"); ok && out["expireAt"] == nil {
+			out["expireAt"] = JournalExpiry(completedAt)
+		}
+	}
 	if inp, ok := out["input"].(map[string]any); ok {
 		out["input"] = normalizeOperationInputForStore(inp)
 	}
