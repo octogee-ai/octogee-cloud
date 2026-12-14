@@ -11,8 +11,15 @@ import (
 
 func (deps *ServerDeps) ReconcilePlacement(ctx context.Context) error {
 	cfg, err := deps.Store.Config.GetOrchestrator(ctx)
-	if err != nil || placementOwnership(cfg)["phase"] != "fleet-controller" {
+	if err != nil {
 		return err
+	}
+	state := placementState(cfg)
+	if deps.Metrics != nil {
+		deps.Metrics.RecordPlacementAutomation(&state)
+	}
+	if state.Phase != "fleet-controller" {
+		return nil
 	}
 	users, err := deps.Store.Users.ListPendingPlacement(ctx)
 	if err != nil {
