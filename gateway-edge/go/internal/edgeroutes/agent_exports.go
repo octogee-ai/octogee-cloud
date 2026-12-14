@@ -1,7 +1,6 @@
 package edgeroutes
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -18,6 +17,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/workspace"
@@ -577,16 +577,39 @@ func exportSnapshotLength(c *exportCapture) int64 {
 
 var errExportUploadEnded = errors.New("authored export upload ended")
 
-func (rt *defaultAgentExportRuntime) putSnapshot(ctx context.Context, id string, c *exportCapture) error {
-	body, w := io.Pipe()
-	written := make(chan struct{})
+type pipedBody struct {
+	write   func(io.Writer) error
+	mu      sync.Mutex
+	readers []*io.PipeReader
+	writers sync.WaitGroup
+}
+
+func (b *pipedBody) open() (io.ReadCloser, error) {
+	r, w := io.Pipe()
+	b.mu.Lock()
+	b.readers = append(b.readers, r)
+	b.mu.Unlock()
+	b.writers.Add(1)
 	go func() {
-		defer close(written)
-		w.CloseWithError(writeExportSnapshot(w, c))
+		defer b.writers.Done()
+		w.CloseWithError(b.write(w))
 	}()
-	resp, err := rt.store.send(ctx, http.MethodPut, "/exports/snapshots/"+id, map[string]string{"content-type": "application/octet-stream"}, body, exportSnapshotLength(c))
-	body.CloseWithError(errExportUploadEnded)
-	<-written
+	return r, nil
+}
+
+func (b *pipedBody) finish() {
+	b.mu.Lock()
+	for _, r := range b.readers {
+		r.CloseWithError(errExportUploadEnded)
+	}
+	b.mu.Unlock()
+	b.writers.Wait()
+}
+
+func (rt *defaultAgentExportRuntime) putSnapshot(ctx context.Context, id string, c *exportCapture) error {
+	body := &pipedBody{write: func(w io.Writer) error { return writeExportSnapshot(w, c) }}
+	resp, err := rt.store.send(ctx, http.MethodPut, "/exports/snapshots/"+id, map[string]string{"content-type": "application/octet-stream"}, body.open, exportSnapshotLength(c))
+	body.finish()
 	_, err = brokerJSON(resp, err)
 	return err
 }
@@ -596,7 +619,7 @@ func (rt *defaultAgentExportRuntime) githubJSON(ctx context.Context, method, raw
 		return rt.githubSend(ctx, method, rawURL, token, nil, 0)
 	}
 	b, _ := json.Marshal(body)
-	return rt.githubSend(ctx, method, rawURL, token, bytes.NewReader(b), int64(len(b)))
+	return rt.githubSend(ctx, method, rawURL, token, bytesBody(b), int64(len(b)))
 }
 
 const (
@@ -605,16 +628,10 @@ const (
 )
 
 func (rt *defaultAgentExportRuntime) postBlob(ctx context.Context, repoBase, token string, f exportFile) (map[string]any, error) {
-	body, w := io.Pipe()
-	written := make(chan struct{})
-	go func() {
-		defer close(written)
-		w.CloseWithError(writeExportBlob(w, f))
-	}()
+	body := &pipedBody{write: func(w io.Writer) error { return writeExportBlob(w, f) }}
 	size := int64(len(exportBlobPrefix) + base64.StdEncoding.EncodedLen(f.Size) + len(exportBlobSuffix))
-	out, err := rt.githubSend(ctx, http.MethodPost, repoBase+"/git/blobs", token, body, size)
-	body.CloseWithError(errExportUploadEnded)
-	<-written
+	out, err := rt.githubSend(ctx, http.MethodPost, repoBase+"/git/blobs", token, body.open, size)
+	body.finish()
 	return out, err
 }
 
@@ -642,12 +659,18 @@ func writeExportBlob(w io.Writer, f exportFile) error {
 	return err
 }
 
-func (rt *defaultAgentExportRuntime) githubSend(ctx context.Context, method, rawURL, token string, body io.Reader, size int64) (map[string]any, error) {
-	req, err := http.NewRequestWithContext(ctx, method, rawURL, body)
+func (rt *defaultAgentExportRuntime) githubSend(ctx context.Context, method, rawURL, token string, body func() (io.ReadCloser, error), size int64) (map[string]any, error) {
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
-	req.ContentLength = size
+	if body != nil {
+		if req.Body, err = body(); err != nil {
+			return nil, err
+		}
+		req.GetBody = body
+		req.ContentLength = size
+	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "octogee-agent-export")

@@ -130,7 +130,17 @@ func TestExportSnapshotUploadStreamsFromDisk(t *testing.T) {
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 		}
 		declared = r.ContentLength
-		received, err = io.Copy(got, r.Body)
+		if _, err := io.CopyN(io.Discard, r.Body, declared/2); err != nil {
+			return nil, err
+		}
+		if r.GetBody == nil {
+			t.Fatal("snapshot upload cannot be retried")
+		}
+		retry, err := r.GetBody()
+		if err != nil {
+			return nil, err
+		}
+		received, err = io.Copy(got, retry)
 		if err != nil {
 			return nil, err
 		}

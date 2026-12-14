@@ -96,8 +96,15 @@ func TestExportApplyStreamsSnapshotAndBlobs(t *testing.T) {
 		case "GET /internal/agent-imports/exports/snapshots/export-big":
 			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(snapshot))}, nil
 		case "POST /repos/author/sample/git/blobs":
+			if r.GetBody == nil {
+				t.Fatal("blob upload cannot be retried")
+			}
+			retry, err := r.GetBody()
+			if err != nil {
+				return nil, err
+			}
 			h := sha256.New()
-			n, err := io.Copy(h, r.Body)
+			n, err := io.Copy(h, retry)
 			if err != nil || n != r.ContentLength {
 				t.Error("blob body length", n, r.ContentLength, err)
 			}

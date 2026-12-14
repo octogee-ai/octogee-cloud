@@ -299,14 +299,10 @@ type httpAgentImportStore struct {
 }
 
 func (s *httpAgentImportStore) request(ctx context.Context, method, pathname string, headers map[string]string, body []byte) (*http.Response, error) {
-	var bodyReader io.Reader
-	if body != nil {
-		bodyReader = bytes.NewReader(body)
-	}
-	return s.send(ctx, method, pathname, headers, bodyReader, int64(len(body)))
+	return s.send(ctx, method, pathname, headers, bytesBody(body), int64(len(body)))
 }
 
-func (s *httpAgentImportStore) send(ctx context.Context, method, pathname string, headers map[string]string, body io.Reader, size int64) (*http.Response, error) {
+func (s *httpAgentImportStore) send(ctx context.Context, method, pathname string, headers map[string]string, body func() (io.ReadCloser, error), size int64) (*http.Response, error) {
 	hdr := map[string]string{"authorization": s.authorization}
 	for k, v := range headers {
 		hdr[k] = v
