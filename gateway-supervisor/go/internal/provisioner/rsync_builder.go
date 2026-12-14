@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
@@ -253,12 +254,53 @@ func (m *MigrationHTTPState) retryBuilder(ctx context.Context, p transferRequest
 	return m.replayBuilderHandoff(ctx, p)
 }
 
+type provisioningBuilder struct{ owner *identity.UserClaimRecord }
+
+func (*provisioningBuilder) Error() string { return "isolated source still provisioning" }
+
+// A resumed Builder can publish an updated project roster while its mount
+// is still verifying channels. Wait once, before collecting any export
+// paths. Subsequent checks must still fail immediately if work restarts.
+func (m *MigrationHTTPState) initialExportClaim(ctx context.Context, scope transferScope) (transferClaim, error) {
+	first, err := m.transferClaim(ctx, scope, true)
+	busy, ok := err.(*provisioningBuilder)
+	if !ok {
+		return first, err
+	}
+	wait, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if m.Log != nil {
+		m.Log("[native-sync] waiting for source provisioning")
+	}
+	for m.Runtime.ActiveProvisioning() != 0 {
+		if err := sleepCtx(wait, 50*time.Millisecond); err != nil {
+			return transferClaim{}, err
+		}
+	}
+	current, err := m.transferClaim(wait, scope, true)
+	if err != nil {
+		return transferClaim{}, err
+	}
+	owner, err := m.freshClaim(scope.slug)
+	if err != nil || !reflect.DeepEqual(owner, busy.owner) || current.builderClaimedAt != owner.ClaimedAt ||
+		!current.custody.Equal(first.custody) || current.assignmentState != first.assignmentState || wait.Err() != nil {
+		return transferClaim{}, staleSource
+	}
+	return current, nil
+}
+
 // An isolated authority returns a roster without a shared assignment. Bind
 // the independent source assignment, retained overlay and supervisor state
 // for every read, including rollback after the migration fence is lifted.
 func (m *MigrationHTTPState) bindBuilderSource(ctx context.Context, scope transferScope, c *transferClaim) error {
 	owner, err := m.freshClaim(scope.slug)
-	if err != nil || owner.OwnerUID != c.custody.UID || owner.OverlayAppliedAt == nil || m.Runtime == nil || m.Runtime.ActiveProvisioning() != 0 {
+	if err != nil || owner.OwnerUID != c.custody.UID || owner.OverlayAppliedAt == nil || m.Runtime == nil {
+		return staleSource
+	}
+	if m.Runtime.ActiveProvisioning() != 0 {
+		if scope.mode == "keys" && c.assignmentState == "serving" && c.custody.Epoch != nil {
+			return &provisioningBuilder{owner}
+		}
 		return staleSource
 	}
 	c.builderClaimedAt = owner.ClaimedAt
