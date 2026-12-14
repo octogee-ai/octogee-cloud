@@ -3,14 +3,15 @@ package adminapi
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
-	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/convergence"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 )
@@ -79,56 +80,28 @@ func handleListGateways(deps *ServerDeps) http.HandlerFunc {
 		if deps.ReadGatewayPodDiagnosticsBatch != nil {
 			ids := make([]string, 0, len(roots))
 			for _, root := range roots {
-				if root.DesiredStatus != "retired" || includeRetired {
-					ids = append(ids, root.GatewayID)
-				}
+				ids = append(ids, root.GatewayID)
 			}
 			diagByGw, _ = deps.ReadGatewayPodDiagnosticsBatch(ctx, ids)
 		}
 
-		gateways := []map[string]any{}
-		var totalRunning, totalHealthy, totalAssigned int
+		now := deps.Now()
+		gateways := make([]map[string]any, 0, len(roots))
 		for _, root := range roots {
-			if root.DesiredStatus == "retired" && !includeRetired {
-				continue
-			}
 			rt, hasRT := rtMap[root.GatewayID]
-			gwClass := convergence.ResolveGatewayImageProfile(root)
-			if root.GatewayClass != "" {
-				gwClass = root.GatewayClass
-			}
-			hbStatus, version, lastHbAt, mounted := gatewayTelemetry(root, rt, deps.Now().UnixMilli())
-			mountedCount := len(mounted)
 			gwAssign := assignByGw[root.GatewayID]
-			totalAssigned += len(gwAssign)
-			if root.DesiredStatus == "running" {
-				totalRunning++
-				if hbStatus == "ready" {
-					totalHealthy++
-				}
-			}
 			entry := map[string]any{
-				"gatewayId":         root.GatewayID,
-				"gatewayClass":      gwClass,
-				"imageProfile":      convergence.ResolveGatewayImageProfile(root),
-				"desiredStatus":     root.DesiredStatus,
 				"desiredRelease":    root.DesiredRelease,
 				"liveRelease":       root.LiveRelease,
 				"latestRelease":     root.LatestRelease,
 				"ownerUid":          root.OwnerUID,
-				"ownerId":           root.OwnerUID,
-				"imageTag":          version,
-				"openclawVersion":   rt.Heartbeat["openclawVersion"],
-				"mountedUsers":      mounted,
-				"lastError":         rt.LastError,
 				"builderSlug":       root.BuilderSlug,
 				"sizingProfile":     root.SizingProfile,
 				"agentStoreShardId": root.AgentStoreShardID,
-				"status":            hbStatus,
-				"lastHeartbeatAt":   lastHbAt,
-				"version":           version,
 				"assignedCount":     len(gwAssign),
-				"mountedCount":      mountedCount,
+				"retirementClaim":   root.RetirementClaim,
+				"sharedPoolMember": root.GatewayClass == "shared" && isValidGatewayID(root.GatewayID) &&
+					(root.DesiredStatus == "running" || root.DesiredStatus == "draining" || root.DesiredStatus == "paused"),
 			}
 			if hasRT && rt.VM != nil {
 				entry["vm"] = rt.VM
@@ -139,35 +112,40 @@ func handleListGateways(deps *ServerDeps) http.HandlerFunc {
 			if d, ok := diagByGw[root.GatewayID]; ok {
 				entry["podDiagnostics"] = d
 			}
+			enrichGatewaySummary(entry, root, rt, users, gwAssign, now.UnixMilli())
 			gateways = append(gateways, entry)
+		}
+		// Retirement receipts decide which targets still need operator
+		// attention. Project all roots before filtering the public list.
+		rows, err := deps.Store.Journal.GetOperations(ctx, disposableOperationIDs(gateways, users))
+		if err != nil {
+			writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
+			return
+		}
+		operations := slices.Collect(maps.Values(rows))
+		views, capacity := disposableFleetView(gateways, users, operations, now.UnixMilli())
+		if !includeRetired {
+			visible := disposableVisibleRetired(gateways, views, operations)
+			gateways = slices.DeleteFunc(gateways, func(g map[string]any) bool {
+				return g["desiredStatus"] == "retired" && !visible[asString(g["gatewayId"])]
+			})
+			capacity["disposableInstances"], capacity["byTier"] = disposableTiers(gateways)
+		}
+		for _, g := range gateways {
+			delete(g, "retirementClaim")
+			delete(g, "sharedPoolMember")
 		}
 		sort.Slice(gateways, func(i, j int) bool {
 			return asString(gateways[i]["gatewayId"]) < asString(gateways[j]["gatewayId"])
 		})
 
-		operatorParked := 0
-		for _, u := range users {
-			if u.OpenClaw.ManagedBy == "operator" {
-				operatorParked++
-			}
-		}
-		if gateways == nil {
-			gateways = []map[string]any{}
-		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"gateways":         gateways,
-			"isolatedRuntimes": []any{},
-			"disposableCapacity": map[string]any{
-				"operatorParkedUsers": operatorParked,
-			},
-			"stats": map[string]any{
-				"totalGateways": len(gateways),
-				"running":       totalRunning,
-				"healthy":       totalHealthy,
-				"assignedUsers": totalAssigned,
-			},
-			"namespace":   deps.Namespace,
-			"generatedAt": deps.Now().UTC().Format(time.RFC3339Nano),
+			"gateways":           gateways,
+			"isolatedRuntimes":   views,
+			"disposableCapacity": capacity,
+			"stats":              rollupFleetStats(gateways),
+			"namespace":          deps.Namespace,
+			"generatedAt":        now.UTC().Format(time.RFC3339Nano),
 		})
 	}
 }

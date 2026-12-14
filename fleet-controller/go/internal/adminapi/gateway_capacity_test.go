@@ -1,14 +1,109 @@
 package adminapi
 
 import (
+	"context"
 	"encoding/json"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 )
+
+func TestPostgresGatewayListContract(t *testing.T) {
+	ctx := t.Context()
+	db := postgresAdminFixture(t)
+	type row = map[string]any
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	server := NewServer(ServerDeps{Store: db, Now: func() time.Time { return time.UnixMilli(1000000) },
+		Identity: IdentityProviderFunc{Fn: func(context.Context, string) (VerifiedIdentity, error) {
+			return VerifiedIdentity{OwnerID: "operator", Operator: true, OperatorOnly: true}, nil
+		}},
+		ReadGatewayPodDiagnosticsBatch: func(_ context.Context, ids []string) (map[string]kube.GatewayPodDiagnostics, error) {
+			if len(ids) > 0 && !slices.Contains(ids, "gw-retiring") {
+				t.Fatal("missing retiring gateway diagnostics")
+			}
+			return map[string]kube.GatewayPodDiagnostics{"gw-retiring": {Status: "ready", TotalPods: 1}}, nil
+		},
+	})
+	defer server.Shutdown(ctx)
+	list := func(query string) row {
+		t.Helper()
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest("GET", "/api/admin/gateways"+query, nil)
+		req.Header.Set("Authorization", "Bearer operator")
+		server.Handler().ServeHTTP(w, req)
+		if w.Code != 200 {
+			t.Fatal(w.Code, w.Body.String())
+		}
+		var response row
+		check(json.Unmarshal(w.Body.Bytes(), &response))
+		return response
+	}
+	empty := list("")
+	if empty["gateways"] == nil || empty["isolatedRuntimes"] == nil || len(empty["disposableCapacity"].(row)["byLifecycle"].(row)) != 8 || empty["stats"].(row)["fleetCost"].(row)["byTier"] == nil {
+		t.Fatal(empty)
+	}
+	for _, id := range []string{"shared-pool", "gw-retiring", "gw-done"} {
+		root := row{"gatewayId": id, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "draining", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}
+		if id != "shared-pool" {
+			status := "running"
+			if id == "gw-done" {
+				status = "succeeded"
+			}
+			root["desiredStatus"], root["gatewayClass"], root["imageProfile"], root["sizingTier"] = "retired", "isolated", "isolated", "s"
+			root["ownerUid"], root["builderSlug"] = "u1", "alice"
+			root["allocation"] = row{"claimedByUid": "u1", "generation": 1, "leaseId": id}
+			root["retirementClaim"] = row{"operationId": "cleanup-" + id}
+			check(db.Journal.CreateOperation(ctx, row{"id": "cleanup-" + id, "kind": "retire-gateway", "status": status, "createdAt": 1, "createdBy": "fixture", "input": row{}, "steps": []any{row{"name": "cleanup", "status": status}}}))
+		}
+		check(db.Gateways.CreateRoot(ctx, root))
+	}
+	opID := "initial-assignment"
+	check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: "shared-pool", UID: "u1", Slug: "alice", Source: "onboarding", State: "serving", Epoch: 1, CreatedAt: 1, UpdatedAt: 1, UpdatedByOperationID: &opID}))
+	check(db.Users.Patch(ctx, "u1", row{"gateway": row{"gatewayId": "shared-pool", "gatewayAssignedAt": 1000}}, nil))
+	check(db.Users.SetActivationLease(ctx, "u1", row{"leaseId": "gw-retiring", "generation": 1, "targetGatewayId": "gw-retiring", "status": "parked", "builderSlug": "alice", "requestedAt": 1000}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
+	for _, query := range []string{"", "?all=true"} {
+		resp := list(query)
+		views := resp["isolatedRuntimes"].([]any)
+		if len(views) != 1 {
+			t.Fatal(views)
+		}
+		v := views[0].(row)
+		if v["lifecycle"] != "retiring" || v["cleanupOperationId"] != "cleanup-gw-retiring" || v["cleanupOperationStatus"] != "running" || len(v["operationSteps"].([]any)) != 1 || v["targetPodStatus"] != "ready" || v["targetPodCount"] != float64(1) {
+			t.Fatal(v)
+		}
+		capacity := resp["disposableCapacity"].(row)
+		n := 1
+		if query != "" {
+			n = 2
+		}
+		if capacity["parkedUsers"] != float64(1) || capacity["disposableInstances"] != float64(n) || capacity["byLifecycle"].(row)["retiring"] != float64(1) || capacity["byTier"].(row)["s"] != float64(n) {
+			t.Fatal(capacity)
+		}
+		if resp["stats"].(row)["gateways"].(row)["total"] != float64(1) {
+			t.Fatal(resp["stats"])
+		}
+		gateways := resp["gateways"].([]any)
+		if len(gateways) != n+1 {
+			t.Fatal(gateways)
+		}
+		for _, raw := range gateways {
+			g := raw.(row)
+			if g["gatewayId"] == "gw-done" && query == "" || g["sizing"].(row)["monthlyCostUsd"] == nil || g["reservation"] == nil || g["storage"] == nil || g["mountedUsers"] == nil || g["retirementClaim"] != nil || g["sharedPoolMember"] != nil {
+				t.Fatal(g)
+			}
+		}
+	}
+}
 
 func TestDisposableCapacityEmpty(t *testing.T) {
 	views, c := disposableFleetView(nil, nil, nil, 1000)

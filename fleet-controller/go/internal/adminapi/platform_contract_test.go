@@ -11,7 +11,8 @@ import (
 	"time"
 )
 
-func TestPostgresPlatformAdminContract(t *testing.T) {
+func postgresAdminFixture(t *testing.T) *platformstate.Store {
+	t.Helper()
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("requires disposable PostgreSQL")
@@ -27,15 +28,27 @@ func TestPostgresPlatformAdminContract(t *testing.T) {
 	check(err)
 	pool, err := platformstate.NewPool(ctx, settings, "fleet-admin-contract")
 	check(err)
-	defer pool.Close()
+	t.Cleanup(pool.Close)
 	schema := fmt.Sprintf("admin_contract_%d", time.Now().UnixNano())
 	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "admin-fixture"})
 	check(err)
-	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
+	t.Cleanup(func() { _, err := pool.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE"); check(err) })
 	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
 	check(db.Users.Admit(ctx, "u1", platformstate.AdmitUserInput{Slug: "alice", CreatedAt: int64(1000), ProvisioningStartedAt: int64(1000)}))
 	check(db.UserAccounts.Create(ctx, platformstate.UserAccountRecord{UID: "u1", Name: "alice", Email: "alice@example.test", CreatedAt: 1000}))
 	check(db.Users.Patch(ctx, "u1", map[string]any{"role": "admin"}, nil))
+	return db
+}
+
+func TestPostgresPlatformAdminContract(t *testing.T) {
+	ctx := t.Context()
+	db := postgresAdminFixture(t)
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	t.Run("history", func(t *testing.T) { testOperationHistory(t, db) })
 	t.Run("scheduler-retirement", func(t *testing.T) { testSchedulerRetirement(t, db) })
 	t.Run("held-return", func(t *testing.T) { testHeldReturn(t, db) })
