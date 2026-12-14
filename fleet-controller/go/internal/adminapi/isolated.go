@@ -100,7 +100,7 @@ func (p *isolatedPlan) reuseReturnedGuest(ctx context.Context, tx *platformstate
 	}
 	if rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || rt.Release != root.DesiredRelease || rt.VM["status"] != "SUSPENDED" ||
 		rt.VM["stopReason"] != "idle" || rt.VMInstance["ownerUid"] != p.uid || rt.VMHome["returnOperationId"] != nil ||
-		rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || rt.VMStopOnPark != nil || vmhealth.BootRecoveryBlocked(rt) ||
+		rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || rt.VMStopOnPark != nil || vmhealth.ReturnCheckpointBlocked(rt, prior) ||
 		asString(rt.VM["instanceId"]) == "" {
 		return false, nil
 	}

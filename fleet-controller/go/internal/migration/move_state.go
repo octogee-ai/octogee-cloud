@@ -102,7 +102,7 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 		if e != nil {
 			return state, e
 		}
-		if rt == nil || rt.Runtime == nil || vmhealth.BootRecoveryBlocked(rt) || rt.VMStopOnPark != nil {
+		if rt == nil || rt.Runtime == nil || vmhealth.ReturnCheckpointBlocked(rt, op) || rt.VMStopOnPark != nil {
 			return state, errScope
 		}
 		switch *rt.Runtime {
