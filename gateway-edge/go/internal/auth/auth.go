@@ -419,33 +419,41 @@ func WriteJSONError(w http.ResponseWriter, status int, msg string) {
 
 func RequireAuthenticatedUID(provider UserIdentityProvider, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if authenticated, ok := authenticateBearer(provider, w, r); ok {
+		if authenticated, outcome := authenticateBearer(provider, w, r); outcome == bearerAccepted {
 			next.ServeHTTP(w, authenticated)
 		}
 	})
 }
 
-func authenticateBearer(provider UserIdentityProvider, w http.ResponseWriter, r *http.Request) (*http.Request, bool) {
+type bearerOutcome int
+
+const (
+	bearerAccepted bearerOutcome = iota
+	bearerRejected
+	bearerUnavailable
+)
+
+func authenticateBearer(provider UserIdentityProvider, w http.ResponseWriter, r *http.Request) (*http.Request, bearerOutcome) {
 	authz := r.Header.Get("Authorization")
 	if !strings.HasPrefix(authz, "Bearer ") {
 		WriteJSONError(w, http.StatusUnauthorized, "Unauthenticated")
-		return nil, false
+		return nil, bearerRejected
 	}
 	if provider == nil {
 		WriteJSONError(w, http.StatusServiceUnavailable, "Authentication unavailable")
-		return nil, false
+		return nil, bearerUnavailable
 	}
 	tok := strings.TrimPrefix(authz, "Bearer ")
 	verified, err := provider.VerifyBearer(r.Context(), tok)
 	if err != nil {
 		if errors.Is(err, ErrUserCredentialRejected) {
 			WriteJSONError(w, http.StatusUnauthorized, "Invalid token")
-			return nil, false
+			return nil, bearerRejected
 		}
 		WriteJSONError(w, http.StatusServiceUnavailable, "Authentication lookup unavailable")
-		return nil, false
+		return nil, bearerUnavailable
 	}
-	return r.WithContext(WithAuthenticatedUser(r.Context(), verified.UID, verified.AuthTime)), true
+	return r.WithContext(WithAuthenticatedUser(r.Context(), verified.UID, verified.AuthTime)), bearerAccepted
 }
 
 type GatewayInternalAuthMode string
