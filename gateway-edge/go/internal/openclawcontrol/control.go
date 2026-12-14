@@ -277,6 +277,17 @@ func NewResourceLimiter() *ResourceLimiter {
 	}
 }
 
+func NewMobileResourceLimiter() *ResourceLimiter {
+	l := NewResourceLimiter()
+	l.maxSockets = MobileMaxSockets
+	l.maxInFlight = MobileMaxInFlight
+	return l
+}
+
+func (s *Surface) MobileLimiter() *ResourceLimiter {
+	return s.mobileLimiter
+}
+
 func (l *ResourceLimiter) key(id ResourceIdentity) string {
 	return id.UID + "\x00" + id.GatewayID + "\x00" + id.SessionID
 }
@@ -1023,27 +1034,29 @@ func writeDashboardFailure(w http.ResponseWriter, r *http.Request, frameAncestor
 }
 
 type SurfaceOptions struct {
-	GatewayID        string
-	RevisionID       string
-	GatewayClass     string
-	AppOrigin        string
-	APIOrigin        string
-	UpstreamBase     *url.URL
-	Sessions         *SessionManager
-	Broker           Broker
-	AuthCache        *AuthorizationCache
-	Limiter          *ResourceLimiter
-	DesktopTickets   *DesktopObserverTickets
-	WorkspaceServing WorkspaceServingResolver
-	LoadGatewayToken func(ctx context.Context, gatewayID string) (string, error)
-	HTTPTimeout      time.Duration
-	RPCTimeout       time.Duration
-	AuthInterval     time.Duration
-	Metrics          *metrics.EdgeMetrics
-	Logger           *logging.Logger
-	Client           *http.Client
-	DialContext      func(ctx context.Context, network, addr string) (net.Conn, error)
-	Getenv           func(string) string
+	GatewayID          string
+	RevisionID         string
+	GatewayClass       string
+	AppOrigin          string
+	APIOrigin          string
+	UpstreamBase       *url.URL
+	Sessions           *SessionManager
+	Broker             Broker
+	AuthCache          *AuthorizationCache
+	Limiter            *ResourceLimiter
+	MobileLimiter      *ResourceLimiter
+	DesktopTickets     *DesktopObserverTickets
+	WorkspaceServing   WorkspaceServingResolver
+	LoadGatewayToken   func(ctx context.Context, gatewayID string) (string, error)
+	HTTPTimeout        time.Duration
+	RPCTimeout         time.Duration
+	MobileWriteTimeout time.Duration
+	AuthInterval       time.Duration
+	Metrics            *metrics.EdgeMetrics
+	Logger             *logging.Logger
+	Client             *http.Client
+	DialContext        func(ctx context.Context, network, addr string) (net.Conn, error)
+	Getenv             func(string) string
 }
 
 type Surface struct {
@@ -1095,6 +1108,9 @@ func NewSurface(opts SurfaceOptions) (*Surface, error) {
 	if opts.HTTPTimeout <= 0 {
 		opts.HTTPTimeout = DefaultHTTPTimeout
 	}
+	if opts.MobileWriteTimeout <= 0 {
+		opts.MobileWriteTimeout = 10 * time.Second
+	}
 	if opts.RPCTimeout <= 0 {
 		opts.RPCTimeout = DefaultRPCTimeout
 	}
@@ -1102,7 +1118,7 @@ func NewSurface(opts SurfaceOptions) (*Surface, error) {
 		opts.AuthInterval = DefaultAuthInterval
 	}
 	if opts.Client == nil {
-		opts.Client = &http.Client{Timeout: opts.HTTPTimeout}
+		opts.Client = &http.Client{}
 	}
 	if opts.Logger == nil {
 		opts.Logger = logging.NewServiceLogger("gateway-edge")
@@ -1115,12 +1131,12 @@ func NewSurface(opts SurfaceOptions) (*Surface, error) {
 			})
 		}
 	}
-	mobileLimiter := NewResourceLimiter()
-	mobileLimiter.maxSockets = MobileMaxSockets
-	mobileLimiter.maxInFlight = MobileMaxInFlight
+	if opts.MobileLimiter == nil {
+		opts.MobileLimiter = NewMobileResourceLimiter()
+	}
 	return &Surface{
 		opts:          opts,
-		mobileLimiter: mobileLimiter,
+		mobileLimiter: opts.MobileLimiter,
 		metricID: map[string]string{
 			"gateway_id":    opts.GatewayID,
 			"revision_id":   opts.RevisionID,
@@ -1372,8 +1388,10 @@ func (s *Surface) handleAssetProxy(w http.ResponseWriter, r *http.Request, gwID 
 		}
 	}
 
-	reqCtx, cancel := context.WithTimeout(r.Context(), s.opts.HTTPTimeout)
-	defer cancel()
+	reqCtx, cancel := context.WithCancelCause(r.Context())
+	defer cancel(nil)
+	idle := time.AfterFunc(s.opts.HTTPTimeout, func() { cancel(errUpstreamIdle) })
+	defer idle.Stop()
 	upReq, err := http.NewRequestWithContext(reqCtx, r.Method, s.opts.UpstreamBase.String()+upPath, nil)
 	if err != nil {
 		outcome = "upstream_unavailable"
@@ -1406,7 +1424,7 @@ func (s *Surface) handleAssetProxy(w http.ResponseWriter, r *http.Request, gwID 
 
 	upResp, err := s.opts.Client.Do(upReq)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
+		if errors.Is(context.Cause(reqCtx), errUpstreamIdle) {
 			outcome = "upstream_timeout"
 			writeDashboardFailure(w, r, s.opts.AppOrigin, http.StatusGatewayTimeout, map[string]any{"error": "openclaw-upstream-timeout", "retryable": true})
 			return
@@ -1423,15 +1441,7 @@ func (s *Surface) handleAssetProxy(w http.ResponseWriter, r *http.Request, gwID 
 		return
 	}
 
-	rawBody, err := io.ReadAll(io.LimitReader(upResp.Body, 16<<20))
-	if err != nil {
-		outcome = "upstream_unavailable"
-		writeDashboardFailure(w, r, s.opts.AppOrigin, http.StatusBadGateway, map[string]any{"error": "openclaw-upstream-unavailable", "retryable": true})
-		return
-	}
-	if gwToken != "" {
-		rawBody = bytes.ReplaceAll(rawBody, []byte(gwToken), bytes.Repeat([]byte("*"), len(gwToken)))
-	}
+	idle.Reset(s.opts.HTTPTimeout)
 	for k, vals := range upResp.Header {
 		low := strings.ToLower(k)
 		if !allowedRespHeaders[low] {
@@ -1444,6 +1454,9 @@ func (s *Surface) handleAssetProxy(w http.ResponseWriter, r *http.Request, gwID 
 			w.Header().Add(k, v)
 		}
 	}
+	if _, ok := w.Header()["Content-Type"]; !ok {
+		w.Header()["Content-Type"] = nil
+	}
 	setDashboardSecurityHeaders(w, s.opts.AppOrigin, w.Header().Get("Content-Security-Policy"))
 	w.Header().Set("Set-Cookie", touchedCookie)
 	if upResp.StatusCode < 500 {
@@ -1452,7 +1465,87 @@ func (s *Surface) handleAssetProxy(w http.ResponseWriter, r *http.Request, gwID 
 		outcome = "upstream_unavailable"
 	}
 	w.WriteHeader(upResp.StatusCode)
-	_, _ = w.Write(rawBody)
+	if err := streamScrubbed(w, upResp.Body, gwToken, func() { idle.Reset(s.opts.HTTPTimeout) }); err != nil {
+		outcome = "upstream_unavailable"
+		if errors.Is(context.Cause(reqCtx), errUpstreamIdle) {
+			outcome = "upstream_timeout"
+		}
+		panic(http.ErrAbortHandler)
+	}
+}
+
+var errUpstreamIdle = errors.New("openclaw upstream idle")
+
+func streamScrubbed(w http.ResponseWriter, body io.Reader, credential string, progressed func()) error {
+	flusher := http.NewResponseController(w)
+	out := io.Writer(w)
+	var scrubber *credentialScrubber
+	if credential != "" {
+		scrubber = &credentialScrubber{w: w, needle: []byte(credential)}
+		out = scrubber
+	}
+	buf := make([]byte, 32<<10)
+	for {
+		n, readErr := body.Read(buf)
+		if n > 0 {
+			progressed()
+			if _, err := out.Write(buf[:n]); err != nil {
+				return err
+			}
+			_ = flusher.Flush()
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			return readErr
+		}
+	}
+	if scrubber != nil {
+		return scrubber.Close()
+	}
+	return nil
+}
+
+type credentialScrubber struct {
+	w       io.Writer
+	needle  []byte
+	pending []byte
+}
+
+func (c *credentialScrubber) Write(p []byte) (int, error) {
+	c.pending = append(c.pending, p...)
+	c.scrub()
+	safe := len(c.pending) - (len(c.needle) - 1)
+	if safe <= 0 {
+		return len(p), nil
+	}
+	if _, err := c.w.Write(c.pending[:safe]); err != nil {
+		return 0, err
+	}
+	c.pending = append(c.pending[:0], c.pending[safe:]...)
+	return len(p), nil
+}
+
+func (c *credentialScrubber) Close() error {
+	c.scrub()
+	_, err := c.w.Write(c.pending)
+	c.pending = c.pending[:0]
+	return err
+}
+
+func (c *credentialScrubber) scrub() {
+	for from := 0; ; {
+		i := bytes.Index(c.pending[from:], c.needle)
+		if i < 0 {
+			return
+		}
+		start := from + i
+		for j := range c.needle {
+			c.pending[start+j] = '*'
+		}
+		from = start + len(c.needle)
+	}
 }
 
 func (s *Surface) AttachWSRoutes(router *ws.UpgradeRouter) {
@@ -1878,6 +1971,12 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 					if ml != nil {
 						_ = ml.Release()
 					}
+					if mobile != nil {
+						if _, err := mobile.AcceptFrame(ctx, frame); err != nil {
+							closeBoth("transport-rejected")
+							return
+						}
+					}
 					continue
 				}
 				req = pending[id]
@@ -1948,10 +2047,12 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 					outFrame = mobileDesktopPath(s.projectDesktopObserver(id, outFrame, sess), "/g/"+sess.GatewayID+"/openclaw", mobile.BasePath())
 				}
 				raw, _ := json.Marshal(mobile.ProjectFrame(outFrame))
+				_ = browser.SetWriteDeadline(time.Now().Add(s.opts.MobileWriteTimeout))
 				if err := browser.WriteText(string(raw)); err != nil {
-					closeBoth("browser-closed")
+					closeBoth("mobile-buffer-limited")
 					return
 				}
+				_ = browser.SetWriteDeadline(time.Time{})
 				continue
 			}
 			if req != nil && req.method == "desktop.observe" {

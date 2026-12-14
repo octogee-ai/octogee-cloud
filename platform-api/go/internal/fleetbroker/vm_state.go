@@ -153,6 +153,9 @@ func (s *BlobVmHomeStore) Commit(ctx context.Context, checkpointPath, currentPat
 			return VmHomeCheckpoint{}, err
 		}
 		if existing != nil {
+			if existing.Revision == "" {
+				return VmHomeCheckpoint{}, &VmHomeCheckpointError{Code: "current_pointer_corrupt", Message: "vm-home pointer " + currentPath + " has no generation"}
+			}
 			cur, err := parseCurrentPointer(existing.Bytes, currentPath)
 			if err != nil {
 				return VmHomeCheckpoint{}, err
