@@ -46,6 +46,7 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	check(err)
 	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
 	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	t.Run("vm-git-holders", func(t *testing.T) { testLiveVMGitHolders(t, db) })
 	t.Run("account-erasure", func(t *testing.T) { testAccountErasure(t, db) })
 	t.Run("retired-vm", func(t *testing.T) { testEraseRetiredVM(t, db) })
 	t.Run("retirement", func(t *testing.T) { testRetirement(t, db) })
