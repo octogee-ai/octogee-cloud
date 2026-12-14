@@ -419,3 +419,24 @@ func DisableSystemConfigWatch(ctx context.Context, openclawDir, slug string, opt
 	}
 	return generation, nil
 }
+
+// EnableSystemConfigWatch releases only the projection the activation
+// observed. A later migration can install a new fence while RPCs are in flight.
+func EnableSystemConfigWatch(ctx context.Context, root, slug string, expected *WatchFence) error {
+	lease, err := acquireStateLock(ctx, root, WatchFenceOptions{})
+	if err != nil {
+		return err
+	}
+	defer lease.Release()
+	current, err := ReadSystemConfigWatchFence(root)
+	if err != nil {
+		return err
+	}
+	if current == nil {
+		return nil
+	}
+	if expected == nil || current.Slug != slug || *current != *expected {
+		return errors.New("system config watcher fence changed")
+	}
+	return os.Remove(SystemConfigWatchDisabledPath(root))
+}

@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/giteabroker"
@@ -94,37 +93,11 @@ func (m *MigrationHTTPState) freshProjection(req surgeopenclaw.MigrationRequest,
 }
 
 func (m *MigrationHTTPState) servingFresh(ctx context.Context, req surgeopenclaw.MigrationRequest, epoch int64) error {
-	c, e := m.freshClaim(req.Slug)
-	if e != nil || epoch <= 0 || !m.freshProjection(req, epoch) {
+	if epoch <= 0 || !m.freshProjection(req, epoch) {
 		return errFresh
 	}
-	b := m.Lifecycle.Broker
-	if b == nil || b.Base == nil {
-		return errFresh
-	}
-	uid, e := b.Base.UIDForSlug(ctx, req.Slug)
-	if e != nil || uid != c.OwnerUID {
-		return errFresh
-	}
-	u, e := b.UserSnapshot(ctx, uid)
-	if e != nil || u == nil || u.UID != uid || u.Slug != req.Slug || u.GatewayID != m.GatewayID || u.Status != "complete" || u.RuntimeMutationFenced == nil || *u.RuntimeMutationFenced || u.RestoreAuthority != nil || u.RuntimeReset != nil {
-		return errFresh
-	}
-	rows, e := b.Base.AssignmentRoster(ctx)
-	if e != nil {
-		return e
-	}
-	found := false
-	for _, r := range rows {
-		if r.UID != uid {
-			continue
-		}
-		if found || r.Epoch != epoch || r.State != "serving" || r.RestorePending {
-			return errFresh
-		}
-		found = true
-	}
-	if !found {
+	_, current, err := m.servingUser(ctx, req.Slug)
+	if err != nil || current != epoch {
 		return errFresh
 	}
 	return nil
@@ -282,7 +255,7 @@ func (m *MigrationHTTPState) resumeFresh(ctx context.Context, req surgeopenclaw.
 	if state.Mode != "permitted" {
 		return errFresh
 	}
-	cfg, e := m.readyFresh(ctx, req)
+	_, e = m.readyFresh(ctx, req)
 	if e != nil {
 		return e
 	}
@@ -300,13 +273,8 @@ func (m *MigrationHTTPState) resumeFresh(ctx context.Context, req surgeopenclaw.
 		if _, e = m.Lifecycle.Gitea.EnsureHTTPToken(ctx, req.Slug, giteabroker.EnsureTokenOptions{ForceRefresh: true}); e != nil {
 			return e
 		}
-		accounts := asMap(asMap(asMap(asMap(cfg.Config)["channels"])["mattermost"])["accounts"])
-		for id := range accounts {
-			if id == req.Slug+"-coach" || strings.HasPrefix(id, req.Slug+"-proj-") {
-				if _, e = m.RPC.ChannelsStart(ctx, "mattermost", id); e != nil {
-					return e
-				}
-			}
+		if _, e = m.resumeAssigned(ctx, req.Slug, req.MigrationID, epoch); e != nil {
+			return e
 		}
 		if e = m.servingFresh(ctx, req, epoch); e != nil {
 			return e
@@ -333,38 +301,46 @@ func (m *MigrationHTTPState) resumeFresh(ctx context.Context, req surgeopenclaw.
 }
 
 func (m *MigrationHTTPState) resumeFreshVoice(ctx context.Context, req surgeopenclaw.MigrationRequest) error {
+	_, err := m.voiceTransition(ctx, req.Slug, req.MigrationID, "resume")
+	return err
+}
+
+func (m *MigrationHTTPState) voiceTransition(ctx context.Context, slug, migration, phase string) (int, error) {
+	if m.LookupEnv == nil {
+		return 0, errFresh
+	}
 	base := m.LookupEnv("GATEWAY_EDGE_INTERNAL_URL")
 	if base == "" {
 		base = "http://127.0.0.1:3001"
 	}
 	u, e := url.Parse(base)
 	if e != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" && u.Hostname() != "::1" && u.Hostname() != "localhost" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path != "" && u.Path != "/" {
-		return errFresh
+		return 0, errFresh
 	}
 	u.Path = "/internal/openclaw/voice/v1/migration"
-	body, _ := json.Marshal(map[string]string{"slug": req.Slug, "operationId": req.MigrationID, "phase": "resume"})
+	body, _ := json.Marshal(map[string]string{"slug": slug, "operationId": migration, "phase": phase})
 	call, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	r, e := http.NewRequestWithContext(call, "POST", u.String(), bytes.NewReader(body))
 	if e != nil {
-		return e
+		return 0, e
 	}
 	token := m.LookupEnv("OPENCLAW_GATEWAY_TOKEN")
 	if token == "" {
-		return errFresh
+		return 0, errFresh
 	}
 	r.Header.Set("Authorization", "Bearer "+token)
 	r.Header.Set("Content-Type", "application/json")
 	res, e := (&http.Transport{DisableKeepAlives: true}).RoundTrip(r)
 	if e != nil {
-		return e
+		return 0, e
 	}
 	defer res.Body.Close()
 	var reply struct{ ActiveCalls *int }
 	if res.StatusCode != 200 || json.NewDecoder(io.LimitReader(res.Body, 8192)).Decode(&reply) != nil || reply.ActiveCalls == nil || *reply.ActiveCalls < 0 {
-		return errFresh
+		return 0, errFresh
 	}
-	return nil
+	return *reply.ActiveCalls, nil
 }
 
 func (m *MigrationHTTPState) HandleResumeFresh(w http.ResponseWriter, r *http.Request, id string) {
@@ -441,4 +417,19 @@ func (m *MigrationHTTPState) verifyFresh(ctx context.Context, env *SignedMigrati
 		report["terminalTarget"] = state.TerminalTarget
 	}
 	return nil
+}
+
+func (m *MigrationHTTPState) drainVoice(ctx context.Context, slug, migration string) (int, error) {
+	deadline := time.Now().Add(25 * time.Second)
+	for {
+		calls, err := m.voiceTransition(ctx, slug, migration, "hold")
+		if err != nil || calls == 0 || !time.Now().Before(deadline) {
+			return calls, err
+		}
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-time.After(min(time.Second, time.Until(deadline))):
+		}
+	}
 }

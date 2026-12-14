@@ -420,6 +420,11 @@ func (d *sharedDelivery) apply(ctx context.Context) error {
 		}
 		return d.current(ctx)
 	}
+	if d.tx == nil {
+		if err := m.setUserChannels(ctx, d.scope.slug, true, nil); err != nil {
+			return err
+		}
+	}
 	status, err := m.RPC.ChannelsStatus(ctx)
 	if err != nil {
 		return err

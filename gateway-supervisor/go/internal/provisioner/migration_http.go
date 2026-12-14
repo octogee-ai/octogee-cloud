@@ -135,6 +135,15 @@ func (m *MigrationHTTPState) HandleQuiesce(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
+	calls, err := m.drainVoice(r.Context(), env.Slug, env.MigrationID)
+	if err != nil {
+		writeJSON(w, 500, map[string]string{"error": "voice hold unavailable"})
+		return
+	}
+	if calls != 0 {
+		writeJSON(w, 200, map[string]any{"migrationId": env.MigrationID, "slug": env.Slug, "drained": false, "runningCount": calls})
+		return
+	}
 	stopMM := true
 	if v, ok := env.Parsed["stopMattermost"].(bool); ok {
 		stopMM = v
@@ -158,14 +167,10 @@ func (m *MigrationHTTPState) HandleQuiesce(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "quiesce failed", "message": err.Error()})
 		return
 	}
-	if qRes.Drained && stopMM && m.RPC != nil {
-		if cfgRes, cfgErr := m.RPC.ConfigGet(r.Context()); cfgErr == nil {
-			accounts := asMap(asMap(asMap(asMap(cfgRes.Config)["channels"])["mattermost"])["accounts"])
-			for acctID := range accounts {
-				if acctID == env.Slug+"-coach" || strings.HasPrefix(acctID, env.Slug+"-proj-") {
-					_ = m.RPC.ChannelsStop(r.Context(), "mattermost", acctID)
-				}
-			}
+	if qRes.Drained && stopMM {
+		if err := m.setUserChannels(r.Context(), env.Slug, false, nil); err != nil {
+			writeJSON(w, 500, map[string]string{"error": "channel quiescence not confirmed"})
+			return
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -484,39 +489,49 @@ func (m *MigrationHTTPState) HandleResume(w http.ResponseWriter, r *http.Request
 		return
 	}
 	role, _ := env.Parsed["role"].(string)
-	if m.finalCandidate != nil && role == "source" && m.Lifecycle != nil {
-		if !m.transferMu.TryLock() {
+	if !slices.Contains([]string{"", "source", "target"}, role) {
+		writeJSON(w, 400, map[string]string{"error": "invalid role"})
+		return
+	}
+	if !m.transferMu.TryLock() {
+		busyImport(w)
+		return
+	}
+	defer m.transferMu.Unlock()
+	if m.receiving != nil || m.Lifecycle == nil || m.RPC == nil {
+		busyImport(w)
+		return
+	}
+	if m.Lifecycle.Gitea != nil {
+		if _, err := m.Lifecycle.Gitea.EnsureHTTPToken(r.Context(), env.Slug, giteabroker.EnsureTokenOptions{ForceRefresh: true}); err != nil {
+			writeJSON(w, 500, map[string]string{"error": "source control unavailable"})
+			return
+		}
+	}
+	if role == "target" {
+		uid, err := m.resumeAssigned(r.Context(), env.Slug, env.MigrationID, 0)
+		if err != nil {
 			busyImport(w)
 			return
 		}
-		defer m.transferMu.Unlock()
+		if err = m.Lifecycle.Broker.ReportProvisioned(r.Context(), uid, false); err != nil {
+			writeJSON(w, 500, map[string]string{"error": "target readiness report failed"})
+			return
+		}
+	} else {
 		if _, err := sourcetransferstage.SourceReceipt(m.OpenClawDir, env.Slug); !errors.Is(err, os.ErrNotExist) {
-			if err != nil || m.resumeDetached(r.Context(), transferScope{env.MigrationID, env.Slug, "final"}, m.finalCandidate.ops) != nil {
+			if err != nil || m.finalCandidate == nil || m.resumeDetached(r.Context(), transferScope{env.MigrationID, env.Slug, "final"}, m.finalCandidate.ops) != nil {
 				busyImport(w)
 				return
 			}
-		}
-	}
-	if m.Lifecycle != nil && m.Lifecycle.Gitea != nil {
-		if _, err := m.Lifecycle.Gitea.EnsureHTTPToken(r.Context(), env.Slug, giteabroker.EnsureTokenOptions{ForceRefresh: true}); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "resume failed", "message": err.Error()})
+		} else if err := m.setUserChannels(r.Context(), env.Slug, true, nil); err != nil {
+			writeJSON(w, 500, map[string]string{"error": "channel resume failed"})
 			return
 		}
 	}
-	if m.RPC != nil {
-		if cfgRes, err := m.RPC.ConfigGet(r.Context()); err == nil {
-			accounts := asMap(asMap(asMap(asMap(cfgRes.Config)["channels"])["mattermost"])["accounts"])
-			for acctID := range accounts {
-				if acctID == env.Slug+"-coach" || strings.HasPrefix(acctID, env.Slug+"-proj-") {
-					_, _ = m.RPC.ChannelsStart(r.Context(), "mattermost", acctID)
-				}
-			}
-		}
-	}
-	if role == "target" && m.Lifecycle != nil {
-		if uid, err := m.Lifecycle.Broker.Base.UIDForSlug(r.Context(), env.Slug); err == nil && uid != "" {
-			_ = m.Lifecycle.Broker.ReportProvisioned(r.Context(), uid, false)
-		}
+	if _, err := m.voiceTransition(r.Context(), env.Slug, env.MigrationID, "resume"); err != nil {
+		writeJSON(w, 500, map[string]string{"error": "voice resume failed"})
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"migrationId": env.MigrationID, "slug": env.Slug, "resumed": true})
 }

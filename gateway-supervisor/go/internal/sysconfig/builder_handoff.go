@@ -63,3 +63,20 @@ func EnsureBuilderHandoffSystemConfigCommit(slug string, opts RestoreOptions) (s
 	}
 	return accepted, nil
 }
+
+// ReadAcceptedUserConfig deliberately reads the committed file. The working
+// projection keeps all side effects disabled until assignment cutover.
+func ReadAcceptedUserConfig(root string, lookup func(string) string) (map[string]any, error) {
+	data, ok := DefaultReadSystemConfigCommitBlob(SystemConfigDir(root), "HEAD", OpenClawConfigFilename)
+	if !ok {
+		return nil, errUnacceptedHead
+	}
+	config := readTrackedConfigObject(string(data))
+	if config == nil {
+		return nil, errUnacceptedHead
+	}
+	if _, err := ReconcilePlatformInvariants(config, lookup); err != nil {
+		return nil, err
+	}
+	return config, nil
+}

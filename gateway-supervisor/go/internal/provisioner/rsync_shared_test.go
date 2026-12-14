@@ -60,6 +60,8 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 	var reports atomic.Int32
 	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/internal/openclaw/voice/v1/migration":
+			fmt.Fprint(w, `{"activeCalls":0}`)
 		case "/internal/fleet/user-snapshot":
 			fmt.Fprint(w, `{"user":{"uid":"u1","slug":"alice","gatewayId":"src","status":"complete","persona":null,"planInputs":{},"contextTemplateKey":"fixture","customerMmUserId":"abcdefghijklmnopqrstuvwxyz"}}`)
 		case "/internal/fleet/uid-for-slug":
@@ -121,7 +123,9 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 			switch k {
 			case "OCTOGEE_API_SA_TOKEN_PATH", "OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH":
 				return fixture
-			case "FLEET_BROKER_URL", "OCTOGEE_API_URL":
+			case "OPENCLAW_GATEWAY_TOKEN":
+				return "fixture"
+			case "GATEWAY_EDGE_INTERNAL_URL", "FLEET_BROKER_URL", "OCTOGEE_API_URL":
 				return broker.URL
 			case "GATEWAY_ID":
 				return id
