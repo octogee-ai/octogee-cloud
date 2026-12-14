@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/workspace"
@@ -607,18 +608,41 @@ func exportSnapshotLength(c *exportCapture) int64 {
 	return n
 }
 
-var errSnapshotUploadEnded = errors.New("authored export snapshot upload ended")
+var errExportUploadEnded = errors.New("authored export upload ended")
+
+type pipedBody struct {
+	write   func(io.Writer) error
+	mu      sync.Mutex
+	readers []*io.PipeReader
+	writers sync.WaitGroup
+}
+
+func (b *pipedBody) open() (io.ReadCloser, error) {
+	r, w := io.Pipe()
+	b.mu.Lock()
+	b.readers = append(b.readers, r)
+	b.mu.Unlock()
+	b.writers.Add(1)
+	go func() {
+		defer b.writers.Done()
+		w.CloseWithError(b.write(w))
+	}()
+	return r, nil
+}
+
+func (b *pipedBody) finish() {
+	b.mu.Lock()
+	for _, r := range b.readers {
+		r.CloseWithError(errExportUploadEnded)
+	}
+	b.mu.Unlock()
+	b.writers.Wait()
+}
 
 func (rt *defaultAgentExportRuntime) putSnapshot(ctx context.Context, id string, c *exportCapture) error {
-	body, w := io.Pipe()
-	written := make(chan struct{})
-	go func() {
-		defer close(written)
-		w.CloseWithError(writeExportSnapshot(w, c))
-	}()
-	resp, err := rt.store.send(ctx, http.MethodPut, "/exports/snapshots/"+id, map[string]string{"content-type": "application/octet-stream"}, body, exportSnapshotLength(c))
-	body.CloseWithError(errSnapshotUploadEnded)
-	<-written
+	body := &pipedBody{write: func(w io.Writer) error { return writeExportSnapshot(w, c) }}
+	resp, err := rt.store.send(ctx, http.MethodPut, "/exports/snapshots/"+id, map[string]string{"content-type": "application/octet-stream"}, body.open, exportSnapshotLength(c))
+	body.finish()
 	_, err = brokerJSON(resp, err)
 	return err
 }

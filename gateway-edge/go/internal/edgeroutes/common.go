@@ -130,11 +130,14 @@ func doInternalRequest(
 	requireProjectedToken bool,
 	getenv func(string) string,
 ) (*http.Response, error) {
-	var bodyReader io.Reader
-	if body != nil {
-		bodyReader = bytes.NewReader(body)
+	return doInternalStream(ctx, client, method, targetURL, headers, bytesBody(body), int64(len(body)), tokenPath, requireProjectedToken, getenv)
+}
+
+func bytesBody(body []byte) func() (io.ReadCloser, error) {
+	if body == nil {
+		return nil
 	}
-	return doInternalStream(ctx, client, method, targetURL, headers, bodyReader, int64(len(body)), tokenPath, requireProjectedToken, getenv)
+	return func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
 }
 
 func doInternalStream(
@@ -143,7 +146,7 @@ func doInternalStream(
 	method string,
 	targetURL string,
 	headers map[string]string,
-	body io.Reader,
+	openBody func() (io.ReadCloser, error),
 	size int64,
 	tokenPath string,
 	requireProjectedToken bool,
@@ -152,12 +155,20 @@ func doInternalStream(
 	if client == nil {
 		client = &http.Client{Timeout: 15 * time.Second}
 	}
-	req, err := http.NewRequestWithContext(ctx, method, targetURL, body)
+	req, err := http.NewRequestWithContext(ctx, method, targetURL, nil)
 	if err != nil {
 		return nil, err
 	}
-	if body != nil {
+	if openBody != nil {
+		if req.Body, err = openBody(); err != nil {
+			return nil, err
+		}
+		req.GetBody = openBody
 		req.ContentLength = size
+		if size == 0 {
+			req.Body.Close()
+			req.Body, req.GetBody = http.NoBody, func() (io.ReadCloser, error) { return http.NoBody, nil }
+		}
 	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
