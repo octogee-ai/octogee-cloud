@@ -67,7 +67,7 @@ spec:
               containerPort: {{ $router.port | default .Values.port }}
           {{- $routerResources := $router.resources | default .Values.resources }}
           env:
-            {{- include "octogee.goMemoryLimitEnv" $routerResources | nindent 12 }}
+            {{- include "gateway-edge.goMemoryLimitEnv" $routerResources | nindent 12 }}
             - name: LOG_LEVEL
               value: {{ (.Values.global).logLevel | default "info" | quote }}
             - name: LOG_KEEP_LONG_IDENTIFIERS

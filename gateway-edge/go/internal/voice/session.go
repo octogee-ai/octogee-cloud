@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawrpc"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/workspace"
 )
 
 const (
@@ -1421,10 +1422,15 @@ func (n *NativeTalkSession) startSession(msg *TalkClientMessage) error {
 	if err := n.opts.Reauthorize(context.Background()); err != nil {
 		return err
 	}
+	var caps []string
+	if isCoachAgentID(n.opts.Conversation.AgentID) {
+		caps = []string{"ui-commands"}
+	}
 	sock, err := n.opts.OpenSocket(context.Background(), openclawrpc.NativeUserSocketOptions{
 		UID:       n.opts.Conversation.UID,
 		GatewayID: n.opts.Conversation.GatewayID,
 		Getenv:    n.opts.Getenv,
+		Caps:      caps,
 	})
 	if err != nil {
 		return err
@@ -1482,7 +1488,57 @@ func (n *NativeTalkSession) startSession(msg *TalkClientMessage) error {
 	return nil
 }
 
+func isCoachAgentID(agentID string) bool {
+	body, ok := strings.CutPrefix(agentID, "octogee-")
+	if !ok {
+		return false
+	}
+	body, ok = strings.CutSuffix(body, "-coach")
+	return ok && !strings.Contains(body, "-proj-") && workspace.IsValidUsername(body)
+}
+
+func (n *NativeTalkSession) forwardUICommand(rawPayload json.RawMessage) {
+	var payload map[string]any
+	if err := json.Unmarshal(rawPayload, &payload); err != nil || payload == nil {
+		n.fail(errors.New("Native voice sent a malformed frame"))
+		return
+	}
+	if !isCoachAgentID(n.opts.Conversation.AgentID) {
+		n.opts.Log("project voice cannot control workspace surfaces", nil)
+		return
+	}
+	n.mu.Lock()
+	bound := n.nativeID != "" && n.state != "closed"
+	n.mu.Unlock()
+	if !bound {
+		n.opts.Log("native voice UI command rejected before grant binding", nil)
+		return
+	}
+	command, ok := payload["command"].(map[string]any)
+	if !ok {
+		n.fail(errors.New("Native voice sent a malformed frame"))
+		return
+	}
+	target := n.opts.Conversation
+	sessionKey, hasSessionKey := payload["sessionKey"]
+	commandSessionKey, hasCommandSessionKey := command["sessionKey"]
+	agentID, hasAgentID := payload["agentId"]
+	explicitScope := sessionKey == target.SessionKey || commandSessionKey == target.SessionKey
+	boundScope := (!hasAgentID || agentID == target.AgentID) &&
+		(!hasSessionKey || sessionKey == target.SessionKey) &&
+		(!hasCommandSessionKey || commandSessionKey == target.SessionKey)
+	if !explicitScope || !boundScope {
+		n.opts.Log("native voice UI command rejected outside bound conversation", nil)
+		return
+	}
+	n.opts.Send(map[string]any{"type": "ui.command", "payload": payload})
+}
+
 func (n *NativeTalkSession) onNativeEvent(evName string, rawPayload json.RawMessage) {
+	if evName == "ui.command" {
+		n.forwardUICommand(rawPayload)
+		return
+	}
 	if evName != "talk.event" {
 		return
 	}

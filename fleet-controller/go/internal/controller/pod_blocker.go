@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
@@ -59,30 +58,10 @@ func (d *deploymentReconciler) observePodBlockers(ctx context.Context) error {
 	return errors.Join(failures...)
 }
 
-func (d *deploymentReconciler) disklessHome(id string) bool {
-	name := "octogee-gateway-" + id
-	for _, dep := range d.cache.ListGatewayDeployments(name) {
-		template := nestedMap(dep.Spec, "template")
-		labels := nestedMap(nestedMap(template, "metadata"), "labels")
-		rev, e := strconv.Atoi(textField(labels, "octogee.ai/checkpoint-release"))
-		if dep.Metadata.Name != name || labels["gateway-instance"] != id || labels["octogee-hobby-checkpoint-slot"] != id && (e != nil || rev <= 0) {
-			continue
-		}
-		vols, _ := nestedMap(template, "spec")["volumes"].([]any)
-		for _, item := range vols {
-			v, _ := item.(map[string]any)
-			if v["name"] == "data" {
-				return v["emptyDir"] != nil && v["persistentVolumeClaim"] == nil
-			}
-		}
-	}
-	return false
-}
-
 func (d *deploymentReconciler) podBlocker(ctx context.Context, root platformstate.GatewayRoot) (string, error) {
 	id := root.GatewayID
 	pending := ""
-	if (root.Allocation == nil || root.Allocation.EphemeralHomeGiB == nil) && !d.disklessHome(id) {
+	if root.Allocation == nil || root.Allocation.EphemeralHomeGiB == nil {
 		name := "octogee-gateway-" + id + "-data"
 		claim, ok, err := d.k8s.GetResource(ctx, "v1", "PersistentVolumeClaim", d.namespace, name)
 		if err != nil {

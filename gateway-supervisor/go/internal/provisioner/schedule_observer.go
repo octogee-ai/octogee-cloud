@@ -6,7 +6,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/http"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -140,6 +142,22 @@ func captureScheduleOwner(ctx context.Context, deps ScheduleObserverDeps, owner 
 }
 
 func CheckpointGatewaySchedules(ctx context.Context, deps ScheduleObserverDeps, requireSlug string) error {
+	return checkpointGatewaySchedules(ctx, deps, requireSlug, nil)
+}
+
+func missingRecordedJobs(err error) bool {
+	var httpErr *fleetbroker.HTTPError
+	return errors.As(err, &httpErr) && httpErr.Status == http.StatusConflict && strings.Contains(httpErr.Message, "schedule_checkpoint_missing_jobs")
+}
+
+const refusedOwnerRetry = 10 * time.Minute
+
+type refusedOwners struct {
+	at    map[string]time.Time
+	retry bool
+}
+
+func checkpointGatewaySchedules(ctx context.Context, deps ScheduleObserverDeps, requireSlug string, refused *refusedOwners) error {
 	owners, err := scheduleOwners(ctx, deps)
 	if err != nil {
 		return err
@@ -163,7 +181,28 @@ func CheckpointGatewaySchedules(ctx context.Context, deps ScheduleObserverDeps, 
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if _, err := captureScheduleOwner(ctx, deps, owner); err != nil && deps.Log != nil {
+		var refusedAt time.Time
+		wasRefused := false
+		if refused != nil {
+			refusedAt, wasRefused = refused.at[owner.UID]
+			if wasRefused && !refused.retry && time.Since(refusedAt) < refusedOwnerRetry {
+				continue
+			}
+		}
+		done, err := captureScheduleOwner(ctx, deps, owner)
+		if err == nil {
+			if done && refused != nil {
+				delete(refused.at, owner.UID)
+			}
+			continue
+		}
+		if refused != nil && missingRecordedJobs(err) {
+			refused.at[owner.UID] = time.Now()
+			if wasRefused {
+				continue
+			}
+		}
+		if deps.Log != nil {
 			deps.Log(fmt.Sprintf("[gateway-schedules] checkpoint failed for %s: %v", owner.Slug, err))
 		}
 	}
@@ -178,6 +217,7 @@ type ScheduleObserver struct {
 	pending bool
 	running bool
 	wg      sync.WaitGroup
+	refused refusedOwners
 }
 
 func StartGatewayScheduleObserver(ctx context.Context, deps ScheduleObserverDeps, auditInterval time.Duration) *ScheduleObserver {
@@ -189,9 +229,10 @@ func StartGatewayScheduleObserver(ctx context.Context, deps ScheduleObserverDeps
 	}
 	obsCtx, cancel := context.WithCancel(ctx)
 	obs := &ScheduleObserver{
-		deps:   deps,
-		ctx:    obsCtx,
-		cancel: cancel,
+		deps:    deps,
+		ctx:     obsCtx,
+		cancel:  cancel,
+		refused: refusedOwners{at: map[string]time.Time{}},
 	}
 	obs.wg.Add(2)
 	go obs.runAuditLoop(auditInterval)
@@ -207,6 +248,9 @@ func (o *ScheduleObserver) notify(event string) {
 		o.deps.OnConfigChange()
 	}
 	o.mu.Lock()
+	if event != "" {
+		o.refused.retry = true
+	}
 	o.pending = true
 	shouldStart := !o.running
 	if shouldStart {
@@ -220,7 +264,7 @@ func (o *ScheduleObserver) notify(event string) {
 }
 
 func (o *ScheduleObserver) Wake() {
-	o.notify("")
+	o.notify("wake")
 }
 
 func (o *ScheduleObserver) refresh() {
@@ -233,9 +277,11 @@ func (o *ScheduleObserver) refresh() {
 			return
 		}
 		o.pending = false
+		retry := o.refused.retry
+		o.refused.retry = false
 		o.mu.Unlock()
 
-		if err := CheckpointGatewaySchedules(o.ctx, o.deps, ""); err != nil && o.ctx.Err() == nil {
+		if err := checkpointGatewaySchedules(o.ctx, o.deps, "", &refusedOwners{at: o.refused.at, retry: retry}); err != nil && o.ctx.Err() == nil {
 			o.deps.Log(fmt.Sprintf("[gateway-schedules] checkpoint failed: %v", err))
 		}
 	}
@@ -250,7 +296,7 @@ func (o *ScheduleObserver) runAuditLoop(interval time.Duration) {
 		case <-o.ctx.Done():
 			return
 		case <-ticker.C:
-			o.Wake()
+			o.notify("")
 		}
 	}
 }

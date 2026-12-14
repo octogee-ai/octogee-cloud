@@ -502,6 +502,82 @@ func applySharedDefaultAgent(config map[string]any) (bool, error) {
 	return changed, nil
 }
 
+func ApplySharedGatewayAllowlistPatch(config map[string]any, lookup func(string) string, logFn func(string)) bool {
+	if lookup == nil {
+		lookup = os.Getenv
+	}
+	if logFn == nil {
+		logFn = func(string) {}
+	}
+	if identity.IsIsolatedGatewayClassValue(strings.TrimSpace(lookup("GATEWAY_CLASS"))) {
+		return false
+	}
+	changed := false
+	strip := func(id string, entry map[string]any) map[string]any {
+		var memorySearch map[string]any
+		if PlatformOpenAIEmbeddingsEnabled(lookup) {
+			memorySearch = PlatformOpenAIEmbeddingMemorySearch(id, lookup)
+		}
+		kept, dropped := sysconfig.StripSharedGatewayAgentEntry(entry, memorySearch)
+		if len(dropped) == 0 {
+			return nil
+		}
+		logFn(fmt.Sprintf("removed fields outside the shared agent entry allowlist from %s: %s", id, strings.Join(dropped, ", ")))
+		changed = true
+		return kept
+	}
+	agents := objectProperty(config, "agents")
+	if list, ok := agents["list"].([]any); ok {
+		for i, item := range list {
+			rec, ok := item.(map[string]any)
+			id, _ := rec["id"].(string)
+			if !ok || !managedAgentIDRe.MatchString(id) {
+				continue
+			}
+			if kept := strip(id, rec); kept != nil {
+				list[i] = kept
+			}
+		}
+	}
+	entries := objectProperty(agents, "entries")
+	for id, item := range entries {
+		rec, ok := item.(map[string]any)
+		if !ok || !managedAgentIDRe.MatchString(id) {
+			continue
+		}
+		if kept := strip(id, rec); kept != nil {
+			entries[id] = kept
+		}
+	}
+	accounts := objectProperty(objectProperty(objectProperty(config, "channels"), "mattermost"), "accounts")
+	for id, item := range accounts {
+		rec, ok := item.(map[string]any)
+		if !ok || managedAgentIDForMattermostAccount(id) == "" {
+			continue
+		}
+		reconciled, repairable := sysconfig.ReconcileSharedGatewayMattermostAccount(rec)
+		if sysconfig.JSONEqual(rec, reconciled) {
+			continue
+		}
+		var dropped []string
+		for key := range rec {
+			if _, kept := reconciled[key]; !kept {
+				dropped = append(dropped, key)
+			}
+		}
+		sort.Strings(dropped)
+		if len(dropped) > 0 {
+			logFn(fmt.Sprintf("removed fields outside the shared Mattermost account allowlist from %s: %s", id, strings.Join(dropped, ", ")))
+		}
+		if !repairable {
+			logFn(fmt.Sprintf("disabled Mattermost account %s: no valid Mattermost user allowlist", id))
+		}
+		accounts[id] = reconciled
+		changed = true
+	}
+	return changed
+}
+
 func ApplySharedMattermostRoutingSafetyPatch(config map[string]any, lookup func(string) string, logFn func(string)) (bool, error) {
 	if lookup == nil {
 		lookup = os.Getenv
@@ -1138,6 +1214,9 @@ func ApplyPreBootPatches(config map[string]any, lookup func(string) string, logF
 		return false, err
 	}
 	if mmChanged {
+		changed = true
+	}
+	if ApplySharedGatewayAllowlistPatch(config, lookup, logFn) {
 		changed = true
 	}
 	routingChanged, err := ApplySharedMattermostRoutingSafetyPatch(config, lookup, logFn)
