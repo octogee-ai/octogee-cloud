@@ -97,15 +97,15 @@ func (c *SurgeRuntimeClient) Resume(ctx context.Context, at MoveEndpoint, target
 	}
 	return err
 }
-func (c *SurgeRuntimeClient) SnapshotJobs(ctx context.Context, at MoveEndpoint) ([]any, error) {
+
+// SnapshotJobs returns both parts of a scoped acknowledgement. The caller
+// needs captured records even when a later skip prevents the move.
+func (c *SurgeRuntimeClient) SnapshotJobs(ctx context.Context, at MoveEndpoint) (records, skipped []any, err error) {
 	ack, err := c.move(ctx, at, "schedules", map[string]any{"op": "snapshot"})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if ack.Records == nil || ack.Skipped == nil || len(ack.Skipped) > 0 {
-		return nil, errors.New("incomplete schedule snapshot")
-	}
-	return ack.Records, nil
+	return ack.Records, ack.Skipped, nil
 }
 func (c *SurgeRuntimeClient) RemoveJobs(ctx context.Context, at MoveEndpoint, ids []string) error {
 	if len(ids) == 0 {

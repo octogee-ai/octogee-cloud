@@ -17,6 +17,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -34,7 +35,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 	}
 	priv := testFleetKey(t)
 	var err error
-	for i, which := range []string{"wrong-job", "preflight", "failed-flush", "interrupted", "reclaim", "preempted", "restore", "ok", "builder", "stale-builder", "flush-builder"} {
+	for i, which := range []string{"wrong-job", "preflight", "failed-flush", "interrupted", "reclaim", "preempted", "restore", "ok", "builder", "stale-builder", "flush-builder", "partial", "missing"} {
 		slug := "move-" + which
 		uid := "user-" + slug
 		from, to := "shared-a", "shared-b"
@@ -111,6 +112,11 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			targetUID = compute.GatewayVMPodName(to, "98765")
 		}
 		sends := map[string]int{}
+		skipped := map[string]any{"jobId": "platform", "name": "managed", "reason": "declared job; the platform recreates it on the target"}
+		partial := which == "partial" || which == "missing"
+		if which == "partial" {
+			skipped["reason"] = "fixture capture failure"
+		}
 		stale := false
 		client := &surge.SurgeRuntimeClient{PrivateKey: priv, Transport: registryTransport(func(req *http.Request) (*http.Response, error) {
 			var body map[string]any
@@ -278,12 +284,41 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 					if which == "wrong-job" {
 						a = "other-agent"
 					}
-					rsp["records"] = []any{map[string]any{"agentId": a, "job": map[string]any{"name": "test"}, "sourceJobId": "j"}}
+					rsp["records"] = []any{map[string]any{"agentId": a, "job": map[string]any{"name": "test", "enabled": true}, "sourceJobId": "j"}}
 					rsp["skipped"] = []any{}
+					switch {
+					case which == "partial" || operator && !builder:
+						rsp["skipped"] = []any{skipped}
+					case which == "missing":
+						delete(rsp, "skipped")
+					case which == "ok":
+						rsp["records"], rsp["skipped"] = []any{}, []any{skipped}
+					}
 				case "remove":
+					if ids, _ := body["jobIds"].([]any); len(ids) != 1 || ids[0] != "j" || partial {
+						t.Fatal("removed uncaptured or partially snapshotted schedules")
+					}
 					rsp["removed"] = 1
 					rsp["failed"] = []any{}
 				case "restore":
+					records, _ := body["records"].([]any)
+					if which == "ok" {
+						if records == nil || len(records) > 0 || sends["remove"] != 0 {
+							t.Fatal("declared-only snapshot transferred schedules")
+						}
+						rsp["created"], rsp["existing"], rsp["failed"] = 0, 0, []any{}
+						break
+					}
+					if len(records) != 1 || records[0].(map[string]any)["sourceJobId"] != "j" || nestedMap(records[0].(map[string]any), "job")["enabled"] != true {
+						t.Fatal("lost original enabled schedule")
+					}
+					if partial {
+						if req.URL.Path != "/schedules/"+from || sends["resume"] != 1 {
+							t.Fatal("must restore existing job to resumed source")
+						}
+						rsp["created"], rsp["existing"], rsp["failed"] = 0, 1, []any{}
+						break
+					}
 					rsp["created"] = 1
 					rsp["existing"] = 0
 					rsp["failed"] = []any{}
@@ -457,6 +492,23 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			if loops.ClassifyOrphanedOperation(op, time.Now().Add(time.Minute).UnixMilli()) != "skip" || !loops.OperationNeedsDurableRestartResume(op) {
 				t.Fatal("interruption breaks move custody")
 			}
+			if partial {
+				tr, e := db.ScheduleTransfers.Get(ctx, uid, "mig-"+id)
+				check(e)
+				if tr == nil || tr.RestoredTo != "" || len(tr.Records) != 1 || sends["snapshot"] != 1 || sends["flush"]+sends["remove"]+sends["restore"] != 0 {
+					t.Fatal("partial schedule fence missing from rollback checkpoint", err, sends)
+				}
+				category := "incomplete schedule snapshot: missing skip list"
+				if which == "partial" {
+					category = "incomplete schedule snapshot: capture failure"
+					if len(tr.Skipped) != 1 || !maps.Equal(tr.Skipped[0].(map[string]any), skipped) {
+						t.Fatal("partial snapshot lost skipped jobs")
+					}
+				}
+				if err.Error() != category || op.Steps[len(op.Steps)-2].(map[string]any)["error"] != category {
+					t.Fatal("expected sanitized schedule failure", err)
+				}
+			}
 			if which == "interrupted" {
 				changed := sm
 				changed.Target.UID = "unexpected"
@@ -503,7 +555,10 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 		if op.SchedulerHandoffReleased == nil || !*op.SchedulerHandoffReleased || op.SchedulerHandoffReleasedAt == nil || op.CompletedAt == nil || *op.SchedulerHandoffReleasedAt != *op.CompletedAt {
 			t.Fatal("scheduler release did not follow completion", which)
 		}
-		rollback := which == "wrong-job" || which == "preflight" || which == "failed-flush"
+		if partial && (sends["restore"] != 1 || sends["snapshot"] != 1 || sends["remove"]+sends["flush"] != 0) {
+			t.Fatal("partial snapshot not restored on restart", sends)
+		}
+		rollback := partial || which == "wrong-job" || which == "preflight" || which == "failed-flush"
 		if rollback {
 			if op.Status != "failed" || op.RolledBack == nil || !*op.RolledBack || op.CutoverCommittedAt != nil || sends["resume"] != 1 || sends["unmount-"+to] != 1 || sends["prepare-rsync-import-final"] != 0 || which == "wrong-job" && sends["remove"] != 0 {
 				t.Fatalf("%s rollback failed: %v %+v", which, sends, op)
@@ -627,6 +682,9 @@ func testSharedMoves(t *testing.T, db *platformstate.Store) {
 			check(err)
 			if load().Status != "succeeded" || a == nil || a.Epoch != epoch+2 || tr == nil || tr.NativeExport != nil || tr.RestoredTo != to || sends["verify"] != 1 || sends["prepare-rsync-import-pre"] != 1 || sends["unmount-"+from] != 1 || sends["retire"] != 0 {
 				t.Fatal("cluster return incomplete", sends, tr, a)
+			}
+			if len(tr.Skipped) != 1 || !maps.Equal(tr.Skipped[0].(map[string]any), skipped) || sends["remove"] != 1 || sends["restore"] != 1 {
+				t.Fatal("missing durable declaration skip audit or lost movable job", sends)
 			}
 			t.Run("repeat-pins", func(t *testing.T) {
 				repeat, err := db.Journal.EnqueueOperation(ctx, map[string]any{"kind": "migrate-user", "status": "pending", "createdAt": 102, "createdBy": "fixture", "inputUid": uid, "gatewayId": from, "input": map[string]any{"source": "operator-isolated-gateway", "uid": uid, "userSlug": slug, "fromGatewayId": to, "toGatewayId": from}, "steps": []any{}})

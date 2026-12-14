@@ -3,7 +3,6 @@ package migration
 import (
 	"context"
 	"errors"
-	"fmt"
 	"reflect"
 	"regexp"
 	"slices"
@@ -369,20 +368,15 @@ func RunSharedHandoff(ctx context.Context, in HandoffRequest, ops HandoffActions
 	if err != nil {
 		return err
 	}
-	if snap.UID != in.UID || snap.MigrationID != in.MigrationID || snap.Slug != in.Slug || snap.SourceGatewayID != in.From || snap.TargetGatewayID != in.To || snap.SnapshotAt < 1 || snap.Records == nil || snap.Skipped == nil || len(snap.Skipped) > 0 || snap.NativeExport != nil {
+	if snap.UID != in.UID || snap.MigrationID != in.MigrationID || snap.Slug != in.Slug || snap.SourceGatewayID != in.From || snap.TargetGatewayID != in.To || snap.SnapshotAt < 1 || snap.NativeExport != nil {
 		return errors.New("incomplete scheduler export")
 	}
-	var ids []string
-	jobs := map[string]bool{}
-	for _, item := range snap.Records {
-		m, _ := item.(map[string]any)
-		id, _ := m["sourceJobId"].(string)
-		agent, _ := m["agentId"].(string)
-		if id == "" || jobs[id] || !owned[agent] || m["job"] == nil {
-			return fmt.Errorf("invalid scheduler snapshot for %s", in.Slug)
-		}
-		jobs[id] = true
-		ids = append(ids, id)
+	ids, err := JobIDs(in, snap.Records)
+	if err != nil {
+		return err
+	}
+	if err := scheduleSkipError(ids, snap.Skipped); err != nil {
+		return err
 	}
 	if err := check(); err != nil {
 		return err

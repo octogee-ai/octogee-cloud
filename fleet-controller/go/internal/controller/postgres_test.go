@@ -225,7 +225,7 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	check(db.Users.SetFence(ctx, uid, "migration", map[string]any{"operationId": moveID, "state": "moving"}, "absent"))
 	check(db.Gateways.PatchAssignment(ctx, from, uid, map[string]any{"updatedByOperationId": moveID, "state": "quiescing"}, &platformstate.GatewayAssignmentFence{Epoch: &epoch}))
 	move := migration.HandoffRequest{UID: uid, Slug: slug, OperationID: moveID, MigrationID: "mig-" + moveID, From: from, To: to, Epoch: epoch, ClaimStartedAt: 101, FromRelease: 1, ToRelease: 1, Anchors: anchors}
-	snapshot := platformstate.ScheduleTransfer{UID: uid, MigrationID: move.MigrationID, Slug: slug, SourceGatewayID: from, TargetGatewayID: to, SnapshotAt: 102, Records: []any{map[string]any{"sourceJobId": "job"}}, Skipped: []any{}}
+	snapshot := platformstate.ScheduleTransfer{UID: uid, MigrationID: move.MigrationID, Slug: slug, SourceGatewayID: from, TargetGatewayID: to, SnapshotAt: 102, Records: []any{map[string]any{"sourceJobId": "job", "agentId": store.AgentID, "job": map[string]any{"name": "test"}}}, Skipped: []any{}}
 	check(db.ScheduleTransfers.Create(ctx, snapshot))
 	_, key, err := ed25519.GenerateKey(rand.Reader)
 	check(err)

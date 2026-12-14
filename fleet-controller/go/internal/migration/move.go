@@ -206,6 +206,25 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 			expected := removeStep
 			if in.ReturnInstance != "" {
 				expected = flushStep
+			} else if next == revertStep {
+				// Snapshotting fences movable jobs before the supervisor knows
+				// whether every other job can move. Save those original records
+				// and the failed step atomically for a source-only restoration.
+				expected = revertStep
+				ids, err := JobIDs(in, snapshot.Records)
+				if err != nil {
+					return err
+				}
+				blocked := scheduleSkipError(ids, snapshot.Skipped)
+				if blocked == nil {
+					return errors.New("unexpected schedule rollback")
+				}
+				steps[len(steps)-1].(map[string]any)["error"] = blocked.Error()
+				if snapshot.Skipped == nil {
+					// The journal requires an array. The missing list is recorded
+					// on the failed step and can never authorize a forward move.
+					snapshot.Skipped = []any{}
+				}
 			}
 			if m.phase != stopStep || next != expected || m.Transfer != nil {
 				return errors.New("schedule snapshot already present")
@@ -355,12 +374,18 @@ func (m *moveSession) do(ctx context.Context) error {
 			if err = m.check(ctx); err != nil {
 				return err
 			}
-			var records []any
-			records, err = client.SnapshotJobs(ctx, src)
+			var records, skipped []any
+			records, skipped, err = client.SnapshotJobs(ctx, src)
 			if err == nil {
-				_, err = JobIDs(in, records)
+				var ids []string
+				ids, err = JobIDs(in, records)
+				if err == nil {
+					snapshot = &platformstate.ScheduleTransfer{MigrationID: in.MigrationID, UID: in.UID, Slug: in.Slug, SourceGatewayID: in.From, TargetGatewayID: in.To, SnapshotAt: m.Worker.Now().UnixMilli(), Records: records, Skipped: skipped}
+					if blocked := scheduleSkipError(ids, skipped); blocked != nil {
+						return errors.Join(blocked, m.advance(ctx, revertStep, snapshot))
+					}
+				}
 			}
-			snapshot = &platformstate.ScheduleTransfer{MigrationID: in.MigrationID, UID: in.UID, Slug: in.Slug, SourceGatewayID: in.From, TargetGatewayID: in.To, SnapshotAt: m.Worker.Now().UnixMilli(), Records: records, Skipped: []any{}}
 		}
 		next = removeStep
 	case removeStep:
