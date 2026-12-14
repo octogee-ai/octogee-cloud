@@ -2,6 +2,7 @@ package provisioner
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"os"
 	"path/filepath"
@@ -13,9 +14,23 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
 )
 
+// Once a final export succeeds Fleet transfers SQL ownership before
+// publishing on the target. Retrying that exact export can reuse the
+// source's verified schema while the same supervisor holds custody.
+type sourceExportReceipt struct {
+	custody          sourcetransferstage.IdentityCustody
+	roster, manifest [sha256.Size]byte
+	version          int
+}
+
+func (r sourceExportReceipt) matches(other sourceExportReceipt) bool {
+	return r.version > 0 && r.version == other.version && r.custody.Equal(other.custody) &&
+		r.roster == other.roster && r.manifest == other.manifest
+}
+
 // Capture the source manifest under current broker authority before
 // detaching the live agent roster or staging any files.
-func (m *MigrationHTTPState) stageSharedSource(ctx context.Context, scope transferScope, stage string) (_ *sourcetransferstage.SharedActivation, _ []sourcetransferstage.TransferSource, result error) {
+func (m *MigrationHTTPState) stageSharedSource(ctx context.Context, scope transferScope, stage string, receipt *sourceExportReceipt) (_ *sourcetransferstage.SharedActivation, _ []sourcetransferstage.TransferSource, result error) {
 	phase := "source-authority"
 	defer func() {
 		if phase != "" {
@@ -56,13 +71,21 @@ func (m *MigrationHTTPState) stageSharedSource(ctx context.Context, scope transf
 	}
 	phase = "" // stageSourceFiles reports a narrower failure category.
 	handoff.Current = activation.Current
-	if err := m.stageSourceFiles(ctx, claim, stage, sources, handoff); err != nil {
+	// transferClaim already bound the assignment, epoch and migration to
+	// this source. Held, same-gateway and isolated exports always probe SQL.
+	if receipt != nil && !m.Lifecycle.Isolated && !claim.sameGateway && claim.heldFor == "" && claim.assignmentState == "quiescing" &&
+		claim.roster.Assignment != nil && claim.roster.Migration != nil {
+		*receipt = sourceExportReceipt{custody: claim.custody, roster: rosterDigest(claim), manifest: activation.Digest()}
+	} else {
+		receipt = nil
+	}
+	if err := m.stageSourceFiles(ctx, claim, stage, sources, handoff, receipt); err != nil {
 		return nil, nil, err
 	}
 	return activation, append(sources, activation.TransferSource(stage)), nil
 }
 
-func (m *MigrationHTTPState) stageSourceFiles(ctx context.Context, claim transferClaim, stage string, sources []sourcetransferstage.TransferSource, handoff sourcetransferstage.PostgresHandoff) (result error) {
+func (m *MigrationHTTPState) stageSourceFiles(ctx context.Context, claim transferClaim, stage string, sources []sourcetransferstage.TransferSource, handoff sourcetransferstage.PostgresHandoff, receipt *sourceExportReceipt) (result error) {
 	phase := "anchor-export"
 	defer func() { m.syncFailure(phase, result) }()
 	detach := func(ctx context.Context, ids []string) error {
@@ -74,6 +97,14 @@ func (m *MigrationHTTPState) stageSourceFiles(ctx context.Context, claim transfe
 			if err != nil {
 				return err
 			}
+			retry := false
+			if receipt != nil {
+				receipt.version = version
+				retry = receipt.matches(m.verifiedExports[handoff.Slug])
+				if !retry {
+					delete(m.verifiedExports, handoff.Slug)
+				}
+			}
 			ops := handoff.Ops
 			if m.finalCandidate.ops != nil {
 				ops = m.finalCandidate.ops
@@ -81,6 +112,11 @@ func (m *MigrationHTTPState) stageSourceFiles(ctx context.Context, claim transfe
 			for _, a := range handoff.Anchors {
 				if err := handoff.Current(ctx); err != nil {
 					return err
+				}
+				// Export has already verified every local SQLite anchor against
+				// the broker roster. Only the metadata read uses this proof.
+				if retry {
+					continue
 				}
 				target := runtimerestore.PostgresAnchor{StoreID: a.StoreID, Schema: a.Schema}
 				if err := runtimerestore.VerifyAgentSchema(ctx, ops, target, a.AgentID, version, true); err != nil {

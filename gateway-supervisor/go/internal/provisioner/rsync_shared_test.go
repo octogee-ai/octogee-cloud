@@ -40,6 +40,49 @@ func (d *stagedDetach) AgentsDetach(_ context.Context, id string) error {
 	return nil
 }
 
+// The source loses database access as soon as Fleet transfers ownership
+// after push, before the target finishes publishing the new runtime.
+type sourceProbe struct {
+	deliveryOps
+	queries int
+	denied  bool
+}
+
+func (p *sourceProbe) QueryPostgresStore(ctx context.Context, anchor runtimerestore.PostgresAnchor, query string) ([]map[string]any, error) {
+	p.queries++
+	if p.denied {
+		return nil, fmt.Errorf("fixture: ownership transferred")
+	}
+	return p.deliveryOps.QueryPostgresStore(ctx, anchor, query)
+}
+
+func TestSourceExportReceiptScope(t *testing.T) {
+	epoch, next := int64(1), int64(2)
+	proof := sourceExportReceipt{version: 16, custody: sourcetransferstage.IdentityCustody{
+		MigrationID: "mig-test", UID: "u1", GatewayID: "src", PodUID: "pod-src", Epoch: &epoch,
+	}}
+	proof.roster[0], proof.manifest[0] = 1, 2
+	if !proof.matches(proof) || proof.matches(sourceExportReceipt{}) {
+		t.Fatal("missing or invalid proof")
+	}
+	for name, change := range map[string]func(*sourceExportReceipt){
+		"epoch":     func(p *sourceExportReceipt) { p.custody.Epoch = &next },
+		"pod":       func(p *sourceExportReceipt) { p.custody.PodUID = "replacement" },
+		"user":      func(p *sourceExportReceipt) { p.custody.UID = "other" },
+		"gateway":   func(p *sourceExportReceipt) { p.custody.GatewayID = "other" },
+		"migration": func(p *sourceExportReceipt) { p.custody.MigrationID = "mig-new" },
+		"manifest":  func(p *sourceExportReceipt) { p.manifest[0]++ },
+		"roster":    func(p *sourceExportReceipt) { p.roster[0]++ },
+		"schema":    func(p *sourceExportReceipt) { p.version++ },
+	} {
+		changed := proof
+		change(&changed)
+		if changed.matches(proof) {
+			t.Errorf("accepted changed %s", name)
+		}
+	}
+}
+
 func TestNativeRsyncSharedStaging(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("requires Linux rsync 3")
@@ -61,6 +104,8 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 	carried := []fleetbroker.AgentAnchor{plan.Anchors[0], archived, active}
 	var isolated, cutOver, reassigned, preparing atomic.Bool
 	var reports, preparedReads atomic.Int32
+	var started atomic.Int64
+	started.Store(100)
 	var rejectNextReport atomic.Bool
 	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -138,7 +183,7 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"anchors": plan.Anchors, "assignment": map[string]any{"uid": "u1", "state": "quiescing", "epoch": 1},
-				"migration": map[string]any{"migrationId": "mig-test", "sourceGatewayId": "src", "sourceEpoch": 1, "claimStartedAt": 100}, "sharedToShared": b["gatewayId"] == "dst"})
+				"migration": map[string]any{"migrationId": "mig-test", "sourceGatewayId": "src", "sourceEpoch": 1, "claimStartedAt": started.Load()}, "sharedToShared": b["gatewayId"] == "dst"})
 		default:
 			http.NotFound(w, r)
 		}
@@ -207,7 +252,7 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 	stage, received := t.TempDir(), t.TempDir()
 	landing, err := os.MkdirTemp(dst, ".migration-landing-")
 	check(err)
-	source, sources, err := from.stageSharedSource(ctx, scope, stage)
+	source, sources, err := from.stageSharedSource(ctx, scope, stage, nil)
 	check(err)
 	if rpc.detached != 1 {
 		t.Fatal("detach not confirmed")
@@ -347,7 +392,8 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 	call := signedTransferCall(t, key)
 	sourceRPC := &deliveryRPC{root: src, ready: true}
 	from.RPC = sourceRPC
-	from.finalCandidate = &finalTransferCandidate{schemaVersion: schemaVersion, ops: deliveryOps{plan.Ops}}
+	probe := &sourceProbe{deliveryOps: deliveryOps{plan.Ops}}
+	from.finalCandidate = &finalTransferCandidate{schemaVersion: schemaVersion, ops: probe}
 	control := func() map[string]any { return map[string]any{"slug": scope.slug, "migrationId": scope.migration} }
 	resume := control()
 	resume["role"] = "source"
@@ -416,18 +462,70 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 	send := body(push)
 	send["targetHost"], send["targetPort"], send["targetCertificatePem"] = prepared["host"], prepared["port"], prepared["certificatePem"]
 	send["includeActivationManifest"] = true
+	probe.queries = 0
 	from.finalCandidate.schemaVersion = func() (int, error) { return 17, nil }
 	call(from, push, send, 409)
 	if sourceRPC.detached != 0 {
 		t.Fatal("detached source with incompatible schema")
 	}
 	from.finalCandidate.schemaVersion = schemaVersion
+	probe.denied = true
+	call(from, push, send, 409)
+	if sourceRPC.detached != 0 || probe.queries != 2 {
+		t.Fatal("failed first export authorized a retry")
+	}
+	probe.denied = false
+	// A completed detach and successful schema check cannot stand in for
+	// the final send. Close a private listener before sending to it.
+	closed, err := openTransfer(t.TempDir(), t.TempDir(), bind, bind.Addr(), cred)
+	check(err)
+	closed.stop()
+	failed := body(push)
+	failed["targetHost"], failed["targetPort"], failed["targetCertificatePem"] = bind.Addr().String(), int(closed.addr.Port()), closed.cert
+	failed["includeActivationManifest"] = true
+	call(from, push, failed, 409)
+	if sourceRPC.detached != 1 || probe.queries != 3 || len(from.verifiedExports) != 0 {
+		t.Fatal("failed push established a receipt")
+	}
 	call(from, push, send, 200)
+	if sourceRPC.detached != 2 || probe.queries != 4 {
+		t.Fatal("missing first verification")
+	}
+	probe.denied = true
 	live.delayRestart = true
 	call(to, finish, body(finish), 409)
 	if live.patches != 1 || live.detached != 1 || len(to.Runtime.MountedUsers()) != 0 {
 		t.Fatal("unconfirmed runtime published or rolled back")
 	}
+	t.Run("detached-export-retry", func(t *testing.T) {
+		call := signedTransferCall(t, key)
+		// A new receiver can be used only under the identical source proof.
+		listener, err := openTransfer(t.TempDir(), t.TempDir(), bind, bind.Addr(), cred)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.stop()
+		retry := body(push)
+		retry["targetHost"], retry["targetPort"], retry["targetCertificatePem"] = bind.Addr().String(), int(listener.addr.Port()), listener.cert
+		retry["includeActivationManifest"] = true
+		cutOver.Store(true)
+		call(from, push, retry, 409)
+		cutOver.Store(false)
+		if sourceRPC.detached != 2 || probe.queries != 4 {
+			t.Fatal("stale custody reached detach")
+		}
+		call(from, push, retry, 200)
+		if sourceRPC.detached != 3 || probe.queries != 4 {
+			t.Fatal("retry probed transferred stores or skipped detach")
+		}
+		started.Store(101)
+		call(from, push, retry, 409)
+		started.Store(100)
+		if sourceRPC.detached != 3 || probe.queries != 5 {
+			t.Fatal("new claim reused prior export")
+		}
+	})
+	probe.denied = false
 	live.ready = true
 	// A healthy account can still be on the old binding. Wait for a
 	// fresh start without restarting it a second time on verification.
@@ -634,6 +732,9 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 
 	// Retire the preceding source receipt before simulating the new assignment.
 	call(from, "resume", resume, 200)
+	if len(from.verifiedExports) != 0 {
+		t.Fatal("resumed owner retained export proof")
+	}
 	// Returning from Builder after Harbor was archived. Its store still
 	// travels to Shared, but neither runtime may re-register it.
 	for _, anchor := range carried[1:] {
@@ -734,7 +835,7 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 		from.Lifecycle = NewLifecycleService("src", "isolated", src, true, "alice", from.Lifecycle.Broker, sourceRPC, from.Runtime, from.LookupEnv, func(string) {})
 		from.Runtime.MarkMounted(scope.slug)
 		check(WriteMountedMarker(from.Lifecycle.CustomersDir, scope.slug))
-		_, _, err := from.stageSharedSource(ctx, scope, t.TempDir())
+		_, _, err := from.stageSharedSource(ctx, scope, t.TempDir(), nil)
 		check(err)
 		call(from, "unmount", control(), 409)
 		cutOver.Store(true)
