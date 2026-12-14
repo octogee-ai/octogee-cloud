@@ -22,6 +22,8 @@ import {
 } from "../lib/apply-config-patch.js";
 import {
   SAFE_DEFAULT_AGENT_ID,
+  buildMattermostAccounts,
+  buildProjectAgentAccounts,
   platformOpenAiEmbeddingMemorySearch,
   platformOpenAiEmbeddingSecretId,
 } from "../lib/openclaw-config-users.js";
@@ -6170,12 +6172,20 @@ describe("buildBrokeredLifecycleAdapter add config patch", () => {
     ["a return with an extra id", { "alice-coach": { allowFrom: [ALICE_OWNER_MM_ID, "bbbbbbbbbbbbbbbbbbbbbbbbbb"] } }, "mount"],
     ["a return with the owner replaced by another single id", { "alice-proj-orbit": { allowFrom: ["bbbbbbbbbbbbbbbbbbbbbbbbbb"], groupAllowFrom: ["bbbbbbbbbbbbbbbbbbbbbbbbbb"] } }, "mount"],
     ["a return missing a project account", { "alice-proj-orbit": null }, "mount"],
-  ] as const)("verifies the Mattermost allowlists after %s against the broker owner at the first reconcile", async (_case, changes, expected) => {
-    const owner = { allowFrom: [ALICE_OWNER_MM_ID], groupAllowFrom: [ALICE_OWNER_MM_ID], dmPolicy: "disabled" };
-    const accounts: Record<string, unknown> = { "alice-coach": owner, "alice-proj-orbit": owner, "bob-coach": { allowFrom: ["*"] } };
+    ["a return carrying a project account the snapshot does not list", { "alice-proj-ghost": { allowFrom: ["bbbbbbbbbbbbbbbbbbbbbbbbbb"], groupAllowFrom: ["bbbbbbbbbbbbbbbbbbbbbbbbbb"] } }, "mount"],
+    ["a return with a non-default group policy on an expected account", { "alice-coach": { groupPolicy: "allowlist" } }, "mount"],
+  ] as const)("verifies the Mattermost accounts after %s against the accounts the mount writes at the first reconcile", async (_case, changes, expected) => {
+    const { groups: _groups, ...coach } = buildMattermostAccounts(
+      [{ uid: "uid-alice", slug: "alice", customerMmUserId: ALICE_OWNER_MM_ID }], new Map([["uid-alice", "pat-1"]]),
+    )["alice-coach"];
+    const project = buildProjectAgentAccounts("alice", [{ projectId: "orbit", enabled: true, mmUserId: "bot-orbit", token: "orbit-pat", status: "ready" }], ALICE_OWNER_MM_ID)["alice-proj-orbit"];
+    const redacted = { source: "file", provider: "octogee-mattermost", id: "__OPENCLAW_REDACTED__" };
+    const accounts: Record<string, unknown> = {
+      "alice-coach": { ...coach, botToken: redacted }, "alice-proj-orbit": { ...project, botToken: redacted }, "bob-coach": { allowFrom: ["*"] },
+    };
     for (const [id, change] of Object.entries(changes)) {
       if (change === null) delete accounts[id];
-      else accounts[id] = { ...owner, ...change };
+      else accounts[id] = { ...(accounts[id] as object ?? project), ...change };
     }
     const snapshot = aliceSnapshot({
       projectAgents: [{ projectId: "orbit", enabled: true, mmUserId: "bot-orbit", token: "orbit-pat", status: "ready" }],

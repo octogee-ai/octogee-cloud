@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -1303,21 +1304,21 @@ func (l *LifecycleService) settleImportedAccountVerification(ctx context.Context
 	if !pending {
 		return false, nil
 	}
-	ownerOnly, err := l.mattermostAccountsAllowOnlyOwner(ctx, uid, slug)
+	matches, err := l.mattermostAccountsMatchMount(ctx, uid, slug)
 	if err != nil {
 		return false, err
 	}
-	if !ownerOnly {
+	if !matches {
 		l.replaceApplied(slug, NeedsFullAttachFingerprint)
-		l.Log(fmt.Sprintf("[reconcile] %s: Mattermost account allowlists differ from the owner; remounting", slug))
+		l.Log(fmt.Sprintf("[reconcile] %s: Mattermost accounts differ from the mount; remounting", slug))
 		return false, nil
 	}
 	l.replaceApplied(slug, inner)
-	l.Log(fmt.Sprintf("[reconcile] %s: Mattermost account allowlists match the owner", slug))
+	l.Log(fmt.Sprintf("[reconcile] %s: Mattermost accounts match the mount", slug))
 	return inner == desiredFP, nil
 }
 
-func (l *LifecycleService) mattermostAccountsAllowOnlyOwner(ctx context.Context, uid, slug string) (bool, error) {
+func (l *LifecycleService) mattermostAccountsMatchMount(ctx context.Context, uid, slug string) (bool, error) {
 	snap, err := l.Broker.UserSnapshot(ctx, uid)
 	if err != nil {
 		return false, err
@@ -1334,17 +1335,33 @@ func (l *LifecycleService) mattermostAccountsAllowOnlyOwner(ctx context.Context,
 		return false, err
 	}
 	accounts := asMap(asMap(asMap(asMap(cfg.Config)["channels"])["mattermost"])["accounts"])
-	owner := *snap.CustomerMMUserID
-	for id := range expected {
-		account := asMap(accounts[id])
-		for _, key := range []string{"allowFrom", "groupAllowFrom"} {
-			ids, _ := account[key].([]any)
-			if len(ids) != 1 || ids[0] != owner {
-				return false, nil
-			}
-		}
+	mmURL := ""
+	if l.LookupEnv != nil {
+		mmURL = l.LookupEnv("MM_URL")
 	}
-	return true, nil
+	patch := make(map[string]any, len(expected))
+	for id, raw := range expected {
+		account := maps.Clone(asMap(raw))
+		delete(account, "botToken")
+		existing := asMap(accounts[id])
+		if mmURL != "" && existing["baseUrl"] == mmURL {
+			account["baseUrl"] = mmURL
+		}
+		if existing["groups"] != nil {
+			delete(account, "groups")
+		}
+		patch[id] = account
+	}
+	maps.Copy(patch, StaleProjectAgentAccountNulls(cfg.Config, slug, slices.Collect(maps.Keys(expected))))
+	encoded, err := json.Marshal(patch)
+	if err != nil {
+		return false, err
+	}
+	var desired any
+	if err := json.Unmarshal(encoded, &desired); err != nil {
+		return false, err
+	}
+	return mergePatchValueAlreadyApplied(accounts, desired), nil
 }
 
 func (l *LifecycleService) ConsumeRecoveredRuntimeReset(ctx context.Context, uid, slug string) error {

@@ -3038,7 +3038,7 @@ const ADAPTER_REPO_TOUCHING: Record<keyof UserLifecycleAdapter, boolean> = {
     prepareKeyImportDir: false,
     activateImportedUser: false,
     recordAppliedFingerprint: false,
-    mattermostAccountsAllowOnlyOwner: false,
+    mattermostAccountsMatchMount: false,
     isIsolatedGateway: false,
     isConfiguredUser: false,
     configuredUserOverlayPresent: false,
