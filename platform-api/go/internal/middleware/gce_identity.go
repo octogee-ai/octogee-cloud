@@ -41,6 +41,8 @@ type ComputeInstanceIdentity struct {
 type ExtendedReviewResult struct {
 	k8sauth.ReviewResult
 	ComputeInstance *ComputeInstanceIdentity
+	// Internal category only. No claims, remote errors, or request data.
+	rejection string
 }
 
 type ReviewOptions = k8sauth.ReviewOptions
@@ -233,6 +235,12 @@ func (c *jwksCache) getKey(ctx context.Context, kid string) (*rsa.PublicKey, err
 	return key, nil
 }
 
+var (
+	errGoogleKeyLookup = errors.New("Google signing key unavailable")
+	errGoogleAudience  = errors.New("audience mismatch")
+	errGoogleExpired   = errors.New("token expired")
+)
+
 func defaultGoogleVerify(client *http.Client, jwksURL string, now func() time.Time) VerifyGoogleIDTokenFunc {
 	if client == nil {
 		client = &http.Client{Timeout: 5 * time.Second}
@@ -267,7 +275,7 @@ func defaultGoogleVerify(client *http.Client, jwksURL string, now func() time.Ti
 		}
 		key, err := cache.getKey(ctx, hdr.Kid)
 		if err != nil {
-			return nil, err
+			return nil, errGoogleKeyLookup
 		}
 		sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
 		if err != nil {
@@ -287,11 +295,11 @@ func defaultGoogleVerify(client *http.Client, jwksURL string, now func() time.Ti
 		}
 		aud, _ := claims["aud"].(string)
 		if aud != audience {
-			return nil, errors.New("audience mismatch")
+			return nil, errGoogleAudience
 		}
 		expFloat, ok := claims["exp"].(float64)
 		if !ok || int64(expFloat) <= now().Unix() {
-			return nil, errors.New("token expired")
+			return nil, errGoogleExpired
 		}
 		return claims, nil
 	}
@@ -323,15 +331,24 @@ func NewGCEIdentityReviewer(opts GCEIdentityReviewerOptions) Reviewer {
 	reviewUncached := func(ctx context.Context, jwt string) ExtendedReviewResult {
 		payload, err := verify(ctx, jwt, opts.Audience)
 		if err != nil || payload == nil {
-			return ExtendedReviewResult{}
+			reason := "gce-unverified"
+			switch {
+			case errors.Is(err, errGoogleKeyLookup):
+				reason = "gce-key-lookup"
+			case errors.Is(err, errGoogleAudience):
+				reason = "gce-audience"
+			case errors.Is(err, errGoogleExpired):
+				reason = "gce-expiration"
+			}
+			return ExtendedReviewResult{rejection: reason}
 		}
 		iss, _ := payload["iss"].(string)
 		if _, ok := googleTokenIssuers[iss]; !ok {
-			return ExtendedReviewResult{}
+			return ExtendedReviewResult{rejection: "gce-issuer"}
 		}
 		instance := ComputeInstanceFromPayload(payload, opts.ProjectID, opts.ServiceAccountEmail)
 		if instance == nil {
-			return ExtendedReviewResult{}
+			return ExtendedReviewResult{rejection: "gce-instance-claims"}
 		}
 		return ExtendedReviewResult{
 			ReviewResult: k8sauth.ReviewResult{
@@ -395,6 +412,9 @@ func NewKubernetesReviewerAdapter(k *k8sauth.KubernetesTokenReviewer) Reviewer {
 		if err != nil {
 			return ExtendedReviewResult{}, err
 		}
+		if !res.Authenticated {
+			return ExtendedReviewResult{rejection: "kubernetes-unverified"}, nil
+		}
 		return ExtendedReviewResult{ReviewResult: res}, nil
 	}
 }
@@ -408,5 +428,30 @@ func NewIssuerDispatchingReviewer(k8sReviewer, gceReviewer Reviewer) Reviewer {
 			return ExtendedReviewResult{}, errors.New("kubernetes token reviewer unavailable")
 		}
 		return k8sReviewer(ctx, jwt, opts...)
+	}
+}
+
+// Use the same issuer policy on every gateway audience. Each verifier and
+// its cache belong to one audience, even when the VM identity is the same.
+type GatewayIdentityReviewers struct {
+	Tenant, Gateway, Sidecar Reviewer
+}
+
+func NewGatewayIdentityReviewers(kube k8sauth.KubernetesTokenReviewerOptions, vm *GCEIdentityReviewerOptions) GatewayIdentityReviewers {
+	forAudience := func(audience string) Reviewer {
+		settings := kube
+		settings.Audience = audience
+		k := NewKubernetesReviewerAdapter(k8sauth.NewKubernetesTokenReviewer(settings))
+		if vm == nil {
+			return k
+		}
+		g := *vm
+		g.Audience = audience
+		return NewIssuerDispatchingReviewer(k, NewGCEIdentityReviewer(g))
+	}
+	return GatewayIdentityReviewers{
+		Tenant:  forAudience(k8sauth.TenantBindingAudience),
+		Gateway: forAudience(k8sauth.GatewayCredentialTokenAudience),
+		Sidecar: forAudience(k8sauth.SidecarBrokerTokenAudience),
 	}
 }

@@ -339,6 +339,8 @@ llmBroker:
   replicas: 2
   port: 3010
   serviceAccountName: llm-broker
+  # Optional ConfigMap with a single per-instance public database CA in ca.crt.
+  platformDatabaseCAConfigMap: ""
   gcpServiceAccount: ""
   budgetInterruptionWebhookUrl: ""
   controlAllowedServiceAccounts: []

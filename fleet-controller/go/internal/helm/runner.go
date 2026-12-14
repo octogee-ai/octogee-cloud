@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -429,7 +430,36 @@ type SubprocessRunner struct {
 	drainPoll        time.Duration
 }
 
+// A nonzero Helm exit is a result: status, install and uninstall distinguish
+// missing releases and recoverable conflicts using the CLI diagnostics.
+func runHelm(ctx context.Context, args []string, timeoutMs int) (SubprocessResult, error) {
+	bin := os.Getenv("HELM_BIN")
+	if bin == "" {
+		bin = "/usr/local/bin/helm"
+	}
+	if timeoutMs > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond)
+		defer cancel()
+	}
+	var runner kube.ExecCommandRunner
+	stdout, stderr, err := runner.Run(ctx, bin, args...)
+	if ctx.Err() != nil {
+		return SubprocessResult{}, ctx.Err()
+	}
+	result := SubprocessResult{Stdout: stdout, Stderr: stderr}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.Exited() {
+		result.Code = exit.ExitCode()
+		return result, nil
+	}
+	return result, err
+}
+
 func NewSubprocessRunner(deps RunnerDeps) *SubprocessRunner {
+	if deps.RunHelm == nil {
+		deps.RunHelm = runHelm
+	}
 	up := deps.UpgradeTimeout
 	if up == "" {
 		up = "10m"

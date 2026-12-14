@@ -1,6 +1,7 @@
 package fleetbroker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 )
 
@@ -221,4 +223,30 @@ func TestWriterClaimCannotReplaceActiveWriter(t *testing.T) {
 	postFleet(t, deps, b, "/ephemeral-writer/claim", "{}", 204)
 	b.PodUID = "p2"
 	postFleet(t, deps, b, "/ephemeral-writer/claim", "{}", 409)
+}
+
+func TestSnapshotPolicyWarnings(t *testing.T) {
+	for _, tc := range []struct {
+		err    error
+		phase  string
+		status any
+	}{
+		{&RuntimePolicyError{Phase: "callback", Status: 502}, "callback", float64(502)},
+		{errors.New("private-callback-detail"), "lookup", nil},
+		{nil, "validate", float64(200)},
+	} {
+		store, bound := snapshotFixture()
+		var logs bytes.Buffer
+		deps := FleetDeps{Store: store, Logger: servicelogger.New("test", servicelogger.WithWriter(&logs)), ReadRuntimePolicies: func(context.Context, []string) (map[string]RuntimePolicy, error) { return nil, tc.err }}
+		got := postFleet(t, deps, bound, "/assigned-users", "{}", 503)
+		var entry map[string]any
+		if got["error"] != "runtime_model_policy_unavailable" || json.Unmarshal(logs.Bytes(), &entry) != nil || entry["phase"] != tc.phase || entry["status"] != tc.status {
+			t.Fatalf("response=%v warning=%s", got, logs.String())
+		}
+		for _, private := range []string{"private-callback-detail", "u1", "gw1", "alice"} {
+			if strings.Contains(logs.String(), private) {
+				t.Errorf("unexpected identifier in warning: %s", logs.String())
+			}
+		}
+	}
 }

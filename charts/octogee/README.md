@@ -74,6 +74,20 @@ schema at startup under an advisory lock, so the database user must own its
 schema. An image older than the schema refuses to start: rolling back across a
 schema upgrade crash-loops by design. Roll forward instead.
 
+## Broker database CA
+
+For an IP-only database whose certificate lacks an IP SAN, set
+`llmBroker.platformDatabaseCAConfigMap` to the name of a ConfigMap in the
+release namespace. Its `ca.crt` key must contain a single public PEM CA
+dedicated to that database instance. A shared CA is unsuitable because
+pgx `verify-ca` identifies the server by its certificate chain alone.
+The broker requires an IP host and `sslmode=require` with no other CA or
+identity override for this option. The normal `verify-full` configuration
+continues to check both the name and the chain when this option is omitted.
+
+Use a new ConfigMap name when rotating the CA so that Helm restarts the
+broker and its connection pools. Keep the previous map through rollback.
+
 ## Preview gateway
 
 The preview gateway serves previews at `https://<label>.<domain>/` through a

@@ -3,7 +3,6 @@ package fleetbroker
 import (
 	"context"
 	"errors"
-	"github.com/octogee-ai/octogee-cloud/core/go/usersnapshot"
 	"net/http"
 	"slices"
 	"strings"
@@ -12,6 +11,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/hosts"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
+	"github.com/octogee-ai/octogee-cloud/core/go/usersnapshot"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 	"golang.org/x/sync/errgroup"
@@ -20,6 +20,32 @@ import (
 var (
 	errPolicyUnavailable = errors.New("runtime_model_policy_unavailable")
 )
+
+// RuntimePolicyError carries diagnostics only. Never include response content,
+// request URLs, owner identifiers or the underlying transport error.
+type RuntimePolicyError struct {
+	Phase  string
+	Status int
+}
+
+func (e *RuntimePolicyError) Error() string { return "product runtime policy unavailable" }
+
+func policyUnavailable(logger *servicelogger.Logger, err error) error {
+	if logger != nil {
+		fields := servicelogger.Fields{"phase": "lookup"}
+		if d, ok := errors.AsType[*RuntimePolicyError](err); ok {
+			switch d.Phase {
+			case "configuration", "projection", "transport", "timeout", "callback", "read", "decode", "validate":
+				fields["phase"] = d.Phase
+			}
+			if d.Status >= 100 && d.Status <= 599 {
+				fields["status"] = d.Status
+			}
+		}
+		logger.Warn("Hosted gateway runtime model policy unavailable", fields)
+	}
+	return errPolicyUnavailable
+}
 
 func str(v *string) string {
 	if v == nil {
@@ -52,11 +78,11 @@ func loadSnapshotBatch(ctx context.Context, deps FleetDeps, root *platformstate.
 		meta.Go(func() error {
 			policies, err := deps.ReadRuntimePolicies(metaCtx, uids)
 			if err != nil {
-				return errPolicyUnavailable
+				return policyUnavailable(deps.Logger, err)
 			}
 			for _, uid := range uids {
 				if pol, ok := policies[uid]; !ok || pol.ContextTemplateKey == "" || pol.ResolvedPolicy == nil || pol.ContextFilePolicy == nil {
-					return errPolicyUnavailable
+					return policyUnavailable(deps.Logger, &RuntimePolicyError{Phase: "validate", Status: http.StatusOK})
 				}
 			}
 			batch.Policies = policies

@@ -16,7 +16,8 @@ import (
 	"time"
 )
 
-func TestConfiguredUserIdentity(t *testing.T) {
+func signingFixture(t *testing.T) (*httptest.Server, *atomic.Int32, func(map[string]any) []string) {
+	t.Helper()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
@@ -31,7 +32,25 @@ func TestConfiguredUserIdentity(t *testing.T) {
 		w.Header().Set("Cache-Control", "public, max-age=60")
 		json.NewEncoder(w).Encode(map[string]any{"keys": []jwk{{Kid: "k", Kty: "RSA", Alg: "RS256", Use: "sig", N: enc(key.N.Bytes()), E: "AQAB"}}})
 	}))
-	defer srv.Close()
+	t.Cleanup(srv.Close)
+	return srv, &fetches, func(claims map[string]any) []string {
+		t.Helper()
+		header := enc([]byte(`{"alg":"RS256","kid":"k"}`))
+		body, _ := json.Marshal(claims)
+		parts := []string{header, enc(body), ""}
+		digest := sha256.Sum256([]byte(header + "." + parts[1]))
+		sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		parts[2] = enc(sig)
+
+		return parts
+	}
+}
+
+func TestConfiguredUserIdentity(t *testing.T) {
+	srv, fetches, sign := signingFixture(t)
 	v := userVerifier{client: srv.Client(), jwks: srv.URL, issuer: "issuer", audience: "audience"}
 	now := time.Now().Unix()
 	for _, tc := range []struct {
@@ -51,15 +70,7 @@ func TestConfiguredUserIdentity(t *testing.T) {
 		for k, value := range tc.changes {
 			claims[k] = value
 		}
-		header := enc([]byte(`{"alg":"RS256","kid":"k"}`))
-		body, _ := json.Marshal(claims)
-		parts := []string{header, enc(body), ""}
-		digest := sha256.Sum256([]byte(header + "." + parts[1]))
-		sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
-		if err != nil {
-			t.Fatal(err)
-		}
-		parts[2] = enc(sig)
+		parts := sign(claims)
 		user, err := v.verifyOIDC(t.Context(), parts)
 		if tc.valid != (err == nil) || tc.valid && (user.UID != "fixture" || user.Email != "" || user.IsAdmin || user.AuthTime == nil || *user.AuthTime != now) {
 			t.Fatalf("%s verification failure %v", tc.name, err)

@@ -1,10 +1,9 @@
 package middleware
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
-	"crypto/rand"
-	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -12,12 +11,15 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/k8sauth"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
 
@@ -267,94 +269,113 @@ func TestInternalUpstreamProxyStripsAndSignsVerifiedTenant(t *testing.T) {
 }
 
 func TestGatewayCredentialAuthAndGCEIssuerDispatch(t *testing.T) {
-	priv, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
+	store := &mockTenantStore{
+		roots:    map[string]*platformstate.GatewayRoot{"gw1": {GatewayID: "gw1", DesiredStatus: "running", GatewayClass: "shared"}},
+		vmLookup: map[string]string{"1234567890123456789": "gw1"},
+	}
+	srv, _, sign := signingFixture(t)
+	file := filepath.Join(t.TempDir(), "fixture")
+	if err := os.WriteFile(file, []byte("fixture"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	_ = priv
-
-	store := &mockTenantStore{
-		roots: map[string]*platformstate.GatewayRoot{
-			"gw1": {GatewayID: "gw1", DesiredStatus: "running", GatewayClass: "isolated"},
-		},
-		vmLookup: map[string]string{"12345": "gw1"},
+	const clusterIssuer = "https://container.googleapis.com/v1/projects/example/locations/region/clusters/fixture"
+	for _, issuer := range []string{"https://accounts.google.com", clusterIssuer} {
+		t.Run(issuer, func(t *testing.T) {
+			const email = "gw-vm@example.iam.gserviceaccount.com"
+			tokens := map[string]string{}
+			audiences := map[string]string{}
+			for credential, audience := range map[string]string{"tenant": k8sauth.TenantBindingAudience, "gateway": k8sauth.GatewayCredentialTokenAudience, "elsewhere": k8sauth.GatewayCredentialTokenAudience, "sidecar": k8sauth.SidecarBrokerTokenAudience} {
+				id := "1234567890123456789"
+				if credential == "elsewhere" {
+					id = "1234567890123456790"
+				}
+				claims := map[string]any{
+					"iss": issuer, "aud": audience, "exp": time.Now().Add(time.Hour).Unix(), "email": email, "email_verified": true,
+					"google": map[string]any{"compute_engine": map[string]any{"project_id": "example", "zone": "us-central1-a", "instance_id": id, "instance_name": "vm-" + id}},
+				}
+				if issuer == clusterIssuer {
+					tokens[credential] = makeWellFormedJWT(issuer) + credential
+				} else {
+					tokens[credential] = strings.Join(sign(claims), ".")
+				}
+				audiences[tokens[credential]] = audience
+			}
+			kube := k8sauth.KubernetesTokenReviewerOptions{
+				ReviewerTokenPath: file, CAPath: file, Transport: func(_ context.Context, req k8sauth.TokenReviewHTTPRequest) (k8sauth.TokenReviewHTTPResponse, error) {
+					if issuer != clusterIssuer {
+						t.Fatal("wrong issuer dispatched to Kubernetes")
+					}
+					spec := req.Body["spec"].(map[string]any)
+					token := spec["token"].(string)
+					pod, uid := "octogee-gateway-gw1-0", "pod-1"
+					if token == tokens["elsewhere"] {
+						pod, uid = "octogee-gateway-gw1-1", "pod-2"
+					}
+					user := map[string]any{"username": "system:serviceaccount:gateway-fixture:octogee-gw-gw1", "extra": map[string]any{"authentication.kubernetes.io/pod-name": []any{pod}, "authentication.kubernetes.io/pod-uid": []any{uid}}}
+					status := map[string]any{"authenticated": true, "audiences": []any{audiences[token]}, "user": user}
+					return k8sauth.TokenReviewHTTPResponse{Status: 200, Body: map[string]any{"status": status}}, nil
+				}}
+			vm := &GCEIdentityReviewerOptions{Namespace: "gateway-fixture", ProjectID: "example", ServiceAccountEmail: email, HTTPClient: srv.Client(), JWKSURL: srv.URL}
+			reviewers := NewGatewayIdentityReviewers(kube, vm)
+			for _, test := range []struct {
+				path, header, audience string
+				reviewer               Reviewer
+				credential             string
+				want                   int
+			}{
+				{"/internal/fleet/assigned-users", k8sauth.GatewayCredentialTokenHeader, k8sauth.GatewayCredentialTokenAudience, reviewers.Gateway, "gateway", 200},
+				{"/internal/fleet/assigned-users", k8sauth.GatewayCredentialTokenHeader, k8sauth.GatewayCredentialTokenAudience, reviewers.Gateway, "bad-tenant", 403},
+				{"/internal/fleet/assigned-users", k8sauth.GatewayCredentialTokenHeader, k8sauth.GatewayCredentialTokenAudience, reviewers.Gateway, "sidecar", 403},
+				{"/internal/fleet/assigned-users", k8sauth.GatewayCredentialTokenHeader, k8sauth.GatewayCredentialTokenAudience, reviewers.Gateway, "elsewhere", 403},
+				{"/internal/fleet/computer-home/commit", k8sauth.SidecarBrokerTokenHeader, k8sauth.SidecarBrokerTokenAudience, reviewers.Sidecar, "sidecar", 200},
+				{"/internal/fleet/computer-home/commit", k8sauth.SidecarBrokerTokenHeader, k8sauth.SidecarBrokerTokenAudience, reviewers.Sidecar, "gateway", 403},
+			} {
+				next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					bound, ok := BoundTenantFromContext(r.Context())
+					if !ok || bound.GatewayID != "gw1" || issuer == "https://accounts.google.com" && bound.PodName != GatewayVmPodName("gw1", "1234567890123456789") {
+						t.Fatal("lost gateway identity")
+					}
+					w.WriteHeader(200)
+				})
+				protected := NewGatewayCredentialAuthMiddleware(GatewayCredentialAuthOptions{Reviewer: test.reviewer, TokenHeader: test.header, Audience: test.audience, Store: store, Namespace: "gateway-fixture"}, next)
+				var diagnostic bytes.Buffer
+				bound := NewTenantBindingMiddleware(TenantBindingMiddlewareOptions{Logger: servicelogger.New("fixture", servicelogger.WithWriter(&diagnostic)), Reviewer: reviewers.Tenant, Store: store, Namespace: "gateway-fixture", Metrics: server.NewMetrics()}, protected)
+				req := httptest.NewRequest(http.MethodPost, test.path, nil)
+				if test.credential == "bad-tenant" {
+					req.Header.Set(k8sauth.K8sSATokenHeader, tokens["gateway"])
+				} else {
+					req.Header.Set(k8sauth.K8sSATokenHeader, tokens["tenant"])
+				}
+				req.Header.Set(test.header, tokens[test.credential])
+				rec := httptest.NewRecorder()
+				bound.ServeHTTP(rec, req)
+				if test.credential == "bad-tenant" {
+					reason := "kubernetes-unverified"
+					if issuer == "https://accounts.google.com" {
+						reason = "gce-audience"
+					}
+					msg := diagnostic.String()
+					if !strings.Contains(msg, reason) || strings.Contains(msg, req.URL.Path) || strings.Contains(msg, tokens["gateway"]) || strings.Contains(msg, email) {
+						t.Fatal("missing or unbounded identity diagnostic")
+					}
+				}
+				if rec.Code != test.want {
+					t.Fatalf("%s %s returned %d want %d", test.path, test.credential, rec.Code, test.want)
+				}
+			}
+		})
 	}
-	k8sRev := func(_ context.Context, _ string, _ ...ReviewOptions) (ExtendedReviewResult, error) {
-		return ExtendedReviewResult{
-			ReviewResult: k8sauth.ReviewResult{
-				Authenticated: true,
-				SAName:        "octogee-gw-gw1",
-				Namespace:     "octogee",
-				Audiences:     []string{k8sauth.GatewayCredentialTokenAudience},
-				PodName:       "octogee-gateway-gw1-0",
-				PodUID:        "pod-1",
-			},
-		}, nil
-	}
-	gceRev := NewGCEIdentityReviewer(GCEIdentityReviewerOptions{
-		Audience:            k8sauth.TenantBindingAudience,
-		ProjectID:           "example",
-		ServiceAccountEmail: "gw-vm@example.iam.gserviceaccount.com",
-		Namespace:           "octogee",
-		Verify: func(_ context.Context, _, _ string) (map[string]any, error) {
-			return map[string]any{
-				"iss":            "https://accounts.google.com",
-				"email":          "gw-vm@example.iam.gserviceaccount.com",
-				"email_verified": true,
-				"google": map[string]any{
-					"compute_engine": map[string]any{
-						"project_id":    "example",
-						"zone":          "us-central1-a",
-						"instance_id":   "12345",
-						"instance_name": "vm-12345",
-					},
-				},
-			}, nil
-		},
-	})
-	dispatcher := NewIssuerDispatchingReviewer(k8sRev, gceRev)
-	gceRes, err := dispatcher(context.Background(), makeWellFormedJWT("https://accounts.google.com"))
-	if err != nil || !gceRes.Authenticated || gceRes.ComputeInstance == nil || gceRes.ComputeInstance.InstanceID != "12345" {
-		t.Fatalf("expected GCE review success, got %+v err=%v", gceRes, err)
-	}
+}
 
-	credMW := NewGatewayCredentialAuthMiddleware(GatewayCredentialAuthOptions{
-		Reviewer:  k8sRev,
-		Store:     store,
-		Namespace: "octogee",
-	}, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	validTok := strings.Repeat("a", 20) + "." + strings.Repeat("b", 20) + "." + strings.Repeat("c", 20)
-	reqGood := httptest.NewRequest(http.MethodPost, "/internal/fleet/assigned-users", nil)
-	reqGood.Header.Set(k8sauth.GatewayCredentialTokenHeader, validTok)
-	ctx := WithBoundTenant(reqGood.Context(), BoundTenant{
-		Kind:      "gateway",
-		GatewayID: "gw1",
-		SAName:    "octogee-gw-gw1",
-		PodName:   "octogee-gateway-gw1-0",
-		PodUID:    "pod-1",
-	})
-	recGood := httptest.NewRecorder()
-	credMW.ServeHTTP(recGood, reqGood.WithContext(ctx))
-	if recGood.Code != http.StatusOK {
-		t.Fatalf("expected 200 on exact pod credential match, got %d", recGood.Code)
-	}
-
-	reqBadPod := httptest.NewRequest(http.MethodPost, "/internal/fleet/assigned-users", nil)
-	reqBadPod.Header.Set(k8sauth.GatewayCredentialTokenHeader, validTok)
-	ctxWrongPod := WithBoundTenant(reqBadPod.Context(), BoundTenant{
-		Kind:      "gateway",
-		GatewayID: "gw1",
-		SAName:    "octogee-gw-gw1",
-		PodName:   "octogee-gateway-gw1-99",
-		PodUID:    "pod-99",
-	})
-	recBadPod := httptest.NewRecorder()
-	credMW.ServeHTTP(recBadPod, reqBadPod.WithContext(ctxWrongPod))
-	if recBadPod.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 when pod mismatch on credential auth, got %d", recBadPod.Code)
+func TestVMTenantRuntimeUsesCurrentFleetInstance(t *testing.T) {
+	for _, test := range []struct{ runtime, instance, want string }{
+		{"gce-vm", "123", "gw1"}, {"gce-vm", "former", ""}, {"cluster", "123", ""}, {"", "123", ""},
+	} {
+		row := &platformstate.FleetRegistryRecord{GatewayID: "gw1", Runtime: &test.runtime, VM: map[string]any{"instanceId": test.instance}, VMHome: map[string]any{"checkpointRequestedAt": 1}}
+		id, home := vmTenantRuntime(row, "123")
+		if id != test.want || id != "" && !HomeCheckpointOutstanding(home) || id == "" && home != nil {
+			t.Fatalf("unexpected mapping for %q %q", test.runtime, test.instance)
+		}
 	}
 }
 
