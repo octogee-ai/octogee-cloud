@@ -16,7 +16,7 @@ var errResumeChanged = errors.New("isolated pod resume authority changed")
 // no inbound migration will reserve and release this pod's process gate.
 func (d *deploymentReconciler) resumeOwnedPod(ctx context.Context, root platformstate.GatewayRoot, rel *platformstate.GatewayRelease, opts helm.UpsertInstanceOpts) error {
 	id, slug := root.GatewayID, value(root.BuilderSlug)
-	if slug == "" || root.Allocation.Kind != "disposable-builder" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil || root.EphemeralWriter != nil {
+	if slug == "" || root.Allocation == nil || root.Allocation.Kind != "disposable-builder" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil || root.EphemeralWriter != nil {
 		return nil
 	}
 	pod, err := d.readMovePod(ctx, id, true)
@@ -26,6 +26,29 @@ func (d *deploymentReconciler) resumeOwnedPod(ctx context.Context, root platform
 	if pod.Ready || pod.Image != opts.ImageRepository+":"+opts.ImageTag || pod.EdgeImage != opts.GatewayEdgeImageRepository+":"+opts.GatewayEdgeImageTag {
 		return errResumeChanged
 	}
+	confirmPod := func() error {
+		current, err := d.readMovePod(ctx, id, true)
+		if err != nil {
+			return err
+		}
+		if current != pod {
+			return errResumeChanged
+		}
+		return nil
+	}
+	confirmCluster := func(_ *platformstate.Store, rt *platformstate.FleetRegistryRecord, _ *platformstate.PlatformUserRecord) error {
+		if value(rt.Runtime) != "cluster" || rt.VM != nil || rt.VMInstance != nil || rt.VMHome != nil || rt.VMBootRecovery != nil || rt.VMStopOnPark != nil {
+			return errResumeChanged
+		}
+		return nil
+	}
+	return d.resumeOwnedEndpoint(ctx, root, rel, pod, opts.ImageTag, confirmPod, confirmCluster)
+}
+
+type resumeRegistryCheck func(*platformstate.Store, *platformstate.FleetRegistryRecord, *platformstate.PlatformUserRecord) error
+
+func (d *deploymentReconciler) resumeOwnedEndpoint(ctx context.Context, root platformstate.GatewayRoot, rel *platformstate.GatewayRelease, pod surge.SurgePod, tag string, confirmEndpoint func() error, confirmRegistry resumeRegistryCheck) error {
+	id, slug := root.GatewayID, value(root.BuilderSlug)
 	mig := "surge-" + id + "-" + pod.UID
 	h, err := d.surge.ReadPodHealth(ctx, pod, id)
 	if err != nil {
@@ -34,27 +57,23 @@ func (d *deploymentReconciler) resumeOwnedPod(ctx context.Context, root platform
 	if h.Status != "booting" || (h.PrelaunchState != "held" && h.PrelaunchState != "hydrated") {
 		return nil
 	}
-	version, _, _ := strings.Cut(opts.ImageTag, "@")
+	version, _, _ := strings.Cut(tag, "@")
 	if h.HeldMigrationID != "" && h.HeldMigrationID != mig {
 		// Inbound activation and recovery own their own process gates.
 		return nil
 	}
-	if h.HeldGeneration != root.Allocation.Generation || h.HeldGeneration < 1 || h.Version != opts.ImageTag && h.Version != version ||
+	if h.HeldGeneration != root.Allocation.Generation || h.HeldGeneration < 1 || h.Version != tag && h.Version != version ||
 		h.PrelaunchState == "hydrated" && h.HeldMigrationID != mig ||
 		h.TerminalTarget != nil || len(h.MigratingIn) != 0 || len(h.MountedCustomers) > 1 || len(h.MountedCustomers) == 1 && h.MountedCustomers[0] != slug {
 		return errResumeChanged
 	}
 	var assignment *platformstate.GatewayAssignment
 	verify := func() error {
-		current, err := d.readMovePod(ctx, id, true)
-		if err != nil {
+		if err := confirmEndpoint(); err != nil {
 			return err
 		}
-		if current != pod {
-			return errResumeChanged
-		}
 		return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "controller.confirm-owned-pod", ReadOnly: true}, func(tx *platformstate.Store) error {
-			owner, e := ownedPodAssignment(ctx, tx, root, rel)
+			owner, e := ownedPodAssignment(ctx, tx, root, rel, confirmRegistry)
 			if e != nil {
 				return e
 			}
@@ -76,7 +95,7 @@ func (d *deploymentReconciler) resumeOwnedPod(ctx context.Context, root platform
 	return d.surge.ResumeOwnedPod(ctx, surge.MoveEndpoint{Pod: pod, GatewayID: id, MigrationID: mig, Slug: slug}, verify)
 }
 
-func ownedPodAssignment(ctx context.Context, tx *platformstate.Store, observed platformstate.GatewayRoot, rel *platformstate.GatewayRelease) (*platformstate.GatewayAssignment, error) {
+func ownedPodAssignment(ctx context.Context, tx *platformstate.Store, observed platformstate.GatewayRoot, rel *platformstate.GatewayRelease, confirmRegistry resumeRegistryCheck) (*platformstate.GatewayAssignment, error) {
 	id, uid := observed.GatewayID, value(observed.OwnerUID)
 	root, err := tx.Gateways.GetRoot(ctx, id)
 	if err != nil {
@@ -96,7 +115,7 @@ func ownedPodAssignment(ctx context.Context, tx *platformstate.Store, observed p
 	if err != nil {
 		return nil, err
 	}
-	if rt == nil || value(rt.Runtime) != "cluster" || rt.Release != root.DesiredRelease || rt.VM != nil || rt.VMInstance != nil || rt.VMHome != nil || rt.VMBootRecovery != nil || rt.VMStopOnPark != nil {
+	if rt == nil || rt.Release != root.DesiredRelease {
 		return nil, errResumeChanged
 	}
 	rows, err := tx.Gateways.ListAssignments(ctx, id, 2)
@@ -119,6 +138,9 @@ func ownedPodAssignment(ctx context.Context, tx *platformstate.Store, observed p
 	}
 	if !leaseCurrent(*root, user) || !user.Admitted || user.OpenClaw.Status != "complete" || user.Fences.PendingNativeSchedulerRetirement != nil {
 		return nil, errResumeChanged
+	}
+	if err := confirmRegistry(tx, rt, user); err != nil {
+		return nil, err
 	}
 	ops, err := tx.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
 	if err != nil {

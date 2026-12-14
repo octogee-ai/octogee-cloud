@@ -109,13 +109,16 @@ func (d *deploymentReconciler) liveGitHolders(ctx context.Context) (map[string]b
 	live := map[string]bool{}
 	for _, r := range records {
 		ids[r.GatewayID] = true
-		if raw := r.VM["instanceId"]; raw != nil {
-			instance, _ := raw.(string)
-			if _, err := strconv.ParseUint(instance, 10, 64); err != nil {
-				return nil, errors.New("incomplete gateway VM identity")
-			}
-			live[hosts.GatewayKeyOwnerID(r.GatewayID, compute.GatewayVMPodName(r.GatewayID, instance))] = true
+		// Keep suspended guests too. An incomplete serving VM identity
+		// cannot prove that a previously observed holder has disappeared.
+		if r.VM == nil && !(value(r.Runtime) == "gce-vm" && r.Lifecycle == "serving") {
+			continue
 		}
+		instance := textField(r.VM, "instanceId")
+		if _, err := strconv.ParseUint(instance, 10, 64); err != nil || !guestID.MatchString(instance) {
+			return nil, errors.New("incomplete gateway VM identity")
+		}
+		live[hosts.GatewayKeyOwnerID(r.GatewayID, compute.GatewayVMPodName(r.GatewayID, instance))] = true
 	}
 	var pods struct {
 		Metadata struct{ Continue string }

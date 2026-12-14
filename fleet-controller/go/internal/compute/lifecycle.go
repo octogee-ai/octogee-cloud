@@ -86,7 +86,7 @@ type VmPodSnapshot struct {
 }
 
 func GatewayVMPodName(gatewayID, instanceID string) string {
-	return fmt.Sprintf("octogee-gateway-%s-%s", gatewayID, instanceID)
+	return fmt.Sprintf("octogee-gateway-%s-vm-%s", gatewayID, instanceID)
 }
 
 func EndpointFromVM(gatewayID, status, instanceID, instanceName, internalIP string) *VmEndpoint {

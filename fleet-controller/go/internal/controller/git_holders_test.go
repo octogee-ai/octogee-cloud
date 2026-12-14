@@ -6,7 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/provisioningsync"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 )
 
 type fixtureHolders struct {
@@ -60,5 +62,52 @@ func TestGitHoldersRequireTwoCompleteObservations(t *testing.T) {
 	sweep.mode = "enforce"
 	if err := sweep.tick(t.Context()); err != nil || len(holders.releases) != 1 || holders.releases[0] != "gw/old" {
 		t.Fatalf("release: %v %v", holders.releases, err)
+	}
+}
+
+// The shipped TypeScript agent and current Go agent both export this POD_UID.
+// Use a literal here so a broken formatter cannot also change the expectation.
+func testLiveVMGitHolders(t *testing.T, db *platformstate.Store) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	const id = "b-x"
+	const current = "b-x/octogee-gateway-b-x-vm-4242"
+	const previous = "b-x/octogee-gateway-b-x-vm-4241"
+	check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": id, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "isolated", "profile": "isolated", "imageProfile": "isolated", "ownerUid": "fixture", "builderSlug": "fixture", "sizingTier": "s", "sizingProfile": "retained"}))
+	defer func() { check(db.Gateways.DeleteRoot(ctx, id, nil)) }()
+	check(db.FleetRegistry.Create(ctx, map[string]any{"gatewayId": id, "runtime": "gce-vm", "createdAt": 1, "release": 1, "lifecycle": "serving", "helm": map[string]any{}, "lastError": map[string]any{}, "heartbeat": map[string]any{}, "vm": map[string]any{"instanceId": "4242", "status": "RUNNING"}}))
+	defer func() { check(db.FleetRegistry.Delete(ctx, id)) }()
+	pods := &prelaunchTransport{}
+	pods.pod.Metadata.Name = "another-service"
+	d := deploymentReconciler{store: db, namespace: "ns", k8s: kube.NewClient("ns", pods)}
+	now := time.Unix(100, 0)
+	holders := &fixtureHolders{snapshot: provisioningsync.GitHolderSnapshot{AsOf: now, Holders: []struct{ Holder, GatewayID string }{{current, id}, {previous, id}}}}
+	sweep := gitHolderSweep{mode: "enforce", service: holders, now: func() time.Time { return now }, log: func(string) {}, live: d.liveGitHolders}
+	check(sweep.tick(ctx))
+	now = now.Add(gitHolderGrace)
+	check(sweep.tick(ctx))
+	if len(holders.releases) != 1 || holders.releases[0] != previous {
+		t.Fatalf("expected only previous VM released, got %v", holders.releases)
+	}
+	holders.snapshot.Holders = holders.snapshot.Holders[:1]
+	patch := func(vm map[string]any) { check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vm": vm}, nil)) }
+	patch(map[string]any{"instanceId": "4242", "status": "SUSPENDED"})
+	check(sweep.tick(ctx))
+	now = now.Add(gitHolderGrace)
+	check(sweep.tick(ctx))
+	for _, instance := range []any{nil, "not-a-vm", "0"} {
+		patch(map[string]any{"instanceId": instance, "status": "RUNNING"})
+		now = now.Add(gitHolderGrace)
+		if sweep.tick(ctx) == nil {
+			t.Fatal("accepted ambiguous VM inventory")
+		}
+	}
+	if len(holders.releases) != 1 {
+		t.Fatal("released live holder")
 	}
 }

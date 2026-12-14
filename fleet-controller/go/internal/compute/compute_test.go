@@ -240,7 +240,7 @@ func TestPlacementAndVmEndpoints(t *testing.T) {
 		return jsonResp(200, map[string]any{"ready": true}), nil
 	}), nil)
 	snap := ListVMEndpoints(context.Background(), "gw-vm-1", "RUNNING", "999", "octogee-vm-1", "10.0.0.8", probe)
-	if len(snap.Pods) != 1 || !snap.Pods[0].Ready || snap.Pods[0].UID != "octogee-gateway-gw-vm-1-999" {
+	if len(snap.Pods) != 1 || !snap.Pods[0].Ready || snap.Pods[0].UID != "octogee-gateway-gw-vm-1-vm-999" || len(snap.ObservedPodUIDs) != 1 || snap.ObservedPodUIDs[0] != snap.Pods[0].UID {
 		t.Fatalf("unexpected VM endpoint snapshot: %+v", snap)
 	}
 }

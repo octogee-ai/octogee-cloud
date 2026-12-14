@@ -6,6 +6,7 @@ import (
 	"errors"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
@@ -157,7 +158,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 	if returning {
 		if initial.Request.ReturnInstance != "" && op.CutoverCommittedAt != nil {
 			raw, _ := json.Marshal(op.Output["sourceEndpoint"])
-			if json.Unmarshal(raw, &src) != nil || src.UID != "octogee-gateway-"+from+"-vm-"+initial.Request.ReturnInstance {
+			if json.Unmarshal(raw, &src) != nil || src.UID != compute.GatewayVMPodName(from, initial.Request.ReturnInstance) {
 				return errors.New("committed guest identity unavailable")
 			}
 		} else {
@@ -460,7 +461,7 @@ func (d *deploymentReconciler) isolatedEndpoint(ctx context.Context, root platfo
 			return empty, err
 		}
 	}
-	name := "octogee-gateway-" + id + "-vm-" + instance
+	name := compute.GatewayVMPodName(id, instance)
 	gateway, edge := adminapi.GuestImageRefs(rel.Payload)
 	image := isolatedReleaseImage(rel.Payload)
 	return surge.SurgePod{UID: name, Name: name, PodIP: ip, Ready: true, GatewayContainerRunning: true, Image: textField(image, "imageRepository") + ":" + textField(image, "imageTag"), ObservedGatewayImage: gateway, ObservedEdgeImage: edge, GatewayContainerID: name + "/gateway", EdgeContainerID: name + "/gateway-edge"}, nil

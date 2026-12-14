@@ -553,14 +553,23 @@ func ReservedRebuildGuest(root platformstate.GatewayRoot, rt *platformstate.Flee
 
 // PrelaunchGuest verifies the guest observation. The caller owns the release and source assignment check.
 func PrelaunchGuest(root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, payload map[string]any, now int64, migration string) bool {
+	if rt == nil {
+		return false
+	}
+	mounted, ok := rt.Heartbeat["mountedCustomers"].([]any)
+	return ok && len(mounted) == 0 && HeldGuestObservation(root, rt, payload, now, migration)
+}
+
+// HeldGuestObservation checks the running guest and its reported process gate.
+// Callers must separately authorize the assignment and the mounted roster.
+func HeldGuestObservation(root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, payload map[string]any, now int64, migration string) bool {
 	if rt == nil || root.Allocation == nil || rt.VM["status"] != "RUNNING" || ptrStringValue(rt.Runtime) != "gce-vm" {
 		return false
 	}
 	configured, _ := rt.Heartbeat["configuredBuilder"].(map[string]any)
 	process, _ := rt.Heartbeat["openclawProcess"].(map[string]any)
-	mounted, ok := rt.Heartbeat["mountedCustomers"].([]any)
 	gen, _ := parseJSONNumberInt64(configured["generation"])
-	if !ok || len(mounted) > 0 || configured["state"] != "claimed" || gen != int64(root.Allocation.Generation) || process["state"] != "held" && (process["state"] != "hydrated" || migration == "" || process["migrationId"] != migration) || process["migrationId"] != nil && (migration == "" || process["migrationId"] != migration) {
+	if configured["state"] != "claimed" || gen != int64(root.Allocation.Generation) || process["state"] != "held" && (process["state"] != "hydrated" || migration == "" || process["migrationId"] != migration) || process["migrationId"] != nil && (migration == "" || process["migrationId"] != migration) {
 		return false
 	}
 	started, _ := parseJSONNumberInt64(rt.VM["startedAt"])
