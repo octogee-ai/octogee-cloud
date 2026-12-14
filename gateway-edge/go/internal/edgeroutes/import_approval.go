@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 )
 
@@ -182,7 +183,11 @@ func importConfigBytes(a importMap) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return orderedImportFields(importMap{"formatVersion": 1, "portableAgent": p, "configInventory": a["configInventory"], "doctorCandidate": doctor}, "formatVersion", "portableAgent", "configInventory", "doctorCandidate")
+	encoded, err := orderedImportFields(importMap{"formatVersion": 1, "portableAgent": p, "configInventory": a["configInventory"], "doctorCandidate": doctor}, "formatVersion", "portableAgent", "configInventory", "doctorCandidate")
+	if err != nil {
+		return nil, err
+	}
+	return normalizeImportTokens(encoded)
 }
 
 func importApprovalHash(plan, inspection, comparison importMap) (string, error) {
@@ -218,4 +223,43 @@ func checkImportApproval(current, plan importMap, uid, approvalHash string, poli
 		return importError("workspace_policy_changed", "workspace ownership changed after preview; preview the import again")
 	}
 	return nil
+}
+
+// Inventory and Doctor fields preserve insertion order. Re-encode scalar
+// tokens so JSON escapes and number spellings in the upload do not change
+// the digest of an otherwise identical validated config.
+func normalizeImportTokens(raw []byte) ([]byte, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	var out bytes.Buffer
+	var start int64
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			return out.Bytes(), nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		end := dec.InputOffset()
+		for start < end && (raw[start] == ',' || raw[start] == ':') {
+			out.WriteByte(raw[start])
+			start++
+		}
+		switch v := tok.(type) {
+		case json.Delim:
+			out.WriteByte(byte(v))
+		case string, float64:
+			if v == float64(0) {
+				v = 0
+			}
+			b, err := importJSON(v)
+			if err != nil {
+				return nil, err
+			}
+			out.Write(b)
+		default:
+			out.Write(raw[start:end])
+		}
+		start = end
+	}
 }

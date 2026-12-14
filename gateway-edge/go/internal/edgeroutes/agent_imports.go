@@ -570,17 +570,10 @@ func readWorkspaceStateForImport(ctx context.Context, slug string, getenv func(s
 }
 
 func runGitSimple(ctx context.Context, dir string, args ...string) (string, error) {
-	allArgs := append(append([]string{}, gitHardeningPins...), "-C", dir)
-	allArgs = append(allArgs, args...)
-	cmd := exec.CommandContext(ctx, "git", allArgs...)
-	cmd.Dir = dir
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &bytes.Buffer{}
-	if err := cmd.Run(); err != nil {
-		return "", err
-	}
-	return out.String(), nil
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	raw, err := (importGit{dir: dir}).run(ctx, nil, 16<<20, args...)
+	return string(raw), err
 }
 
 func treeMapFromGit(ctx context.Context, dir string) (map[string]string, error) {
