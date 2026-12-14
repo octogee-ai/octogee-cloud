@@ -18,7 +18,9 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/internalroutes"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/logging"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/metrics"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/mobilegateway"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawcontrol"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawrpc"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/rollroster"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/vmroutes"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/voice"
@@ -50,6 +52,7 @@ type Config struct {
 	RosterSubscription      rollroster.SubscribeFunc
 	ControlSurface          *openclawcontrol.Surface
 	ControlBroker           openclawcontrol.Broker
+	MobileBroker            mobilegateway.Broker
 	ControlAuthCache        *openclawcontrol.AuthorizationCache
 	ChatProxy               *chatproxy.ChatProxy
 	MMHTTPProxy             http.Handler
@@ -668,6 +671,20 @@ func New(cfg Config) (*Server, error) {
 		srv.stopFns = append(srv.stopFns, stopRosterSub)
 	}
 
+	mobileBroker := cfg.MobileBroker
+	if mobileBroker == nil {
+		mobileBroker = mobilegateway.NewHTTPBroker(gatewayID, getenv)
+	}
+	mobileSetupH := requireUID(mobilegateway.NewSetupHandler(mobilegateway.Options{
+		GatewayID: gatewayID,
+		Getenv:    getenv,
+		Broker:    mobileBroker,
+		RPC: func(ctx context.Context, method string, params map[string]any) (json.RawMessage, error) {
+			return openclawrpc.InvokeLocalOpenClaw(ctx, gatewayID, getenv, nil, 15*time.Second, method, params)
+		},
+		Log: func(message string, fields map[string]any) { logger.Warn(message, fields) },
+	}))
+
 	assetLimiter := auth.NewDashboardAssetLimiter(trustHops)
 
 	expressCore := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -721,6 +738,12 @@ func New(cfg Config) (*Server, error) {
 				}
 				r2.URL.Path = sub
 				byotSyncH.ServeHTTP(w, r2)
+				return
+			}
+
+			if gwID, sub, ok := matchOpenClawControlPath(p); ok && strings.HasPrefix(sub, "/openclaw/mobile/") && strings.HasSuffix(sub, "/setup") {
+				_ = gwID
+				mobileSetupH.ServeHTTP(w, r)
 				return
 			}
 

@@ -16,6 +16,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/metrics"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/mobilegateway"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/rollroster"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/ws"
 )
@@ -344,5 +345,50 @@ func TestEdgeMetricCardinality(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %s", want)
 		}
+	}
+}
+
+type stubMobileBroker struct{ calls []string }
+
+func (b *stubMobileBroker) Call(_ context.Context, op, id string, _ map[string]any) (*mobilegateway.Binding, error) {
+	b.calls = append(b.calls, op)
+	return &mobilegateway.Binding{ID: id, UID: "someone-else", GatewayID: "gw-mobile", State: "pending", HTTPTokens: []mobilegateway.HTTPToken{}}, nil
+}
+
+func TestServerRoutesMobileSetupToTheAuthenticatedMobileGateway(t *testing.T) {
+	env := map[string]string{
+		"GATEWAY_ID":                "gw-mobile",
+		"GATEWAY_CLASS":             "isolated",
+		"OPENCLAW_CONTROL_IDENTITY": "per-user",
+		"API_PUBLIC_URL":            "https://api.example.com/",
+		"PUBLIC_APP_ORIGINS":        "https://app.example.com",
+		"OPENCLAW_GATEWAY_TOKEN":    "gw-token-secret-value-1234",
+		"INTERNAL_SERVICE_KEY":      "internal-secret-value-1234",
+	}
+	broker := &stubMobileBroker{}
+	srv, err := New(Config{
+		Getenv:                func(k string) string { return env[k] },
+		IdentityProvider:      stubIDProvider{},
+		MobileBroker:          broker,
+		DisableBackgroundBoot: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	const path = "/api/g/gw-mobile/openclaw/mobile/2b7d671e-180d-4dab-a486-5224ad783155/setup"
+
+	anon := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(anon, httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`)))
+	if anon.Code != http.StatusUnauthorized || len(broker.calls) != 0 {
+		t.Fatalf("unauthenticated setup: %d %v", anon.Code, broker.calls)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`))
+	req.Header.Set("Authorization", "Bearer good-tok")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "mobile-setup-forbidden") || len(broker.calls) != 1 {
+		t.Fatalf("setup for another user's enrollment: %d %s %v", rec.Code, rec.Body, broker.calls)
 	}
 }
