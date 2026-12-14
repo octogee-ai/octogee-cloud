@@ -1152,5 +1152,5 @@ func NewProjectPersistenceHandler(svc *PersistenceService) http.Handler {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "Not found"})
 		}
 	})
-	return limiter.Middleware(func(r *http.Request) string { return auth.ClientIP(r, 0) }, authMW(inner))
+	return limiter.Middleware(func(r *http.Request) string { return auth.ClientAddressKey(r, 0) }, authMW(inner))
 }

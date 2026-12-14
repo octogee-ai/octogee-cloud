@@ -1219,7 +1219,7 @@ func (s *Surface) HTTPHandler(trustHops int) http.Handler {
 			return
 		}
 		if !auth.IsDashboardAssetRequest(r.Method, r.URL.Path) {
-			if !s.navLimiter.Allow(auth.ClientIP(r, trustHops)) {
+			if !s.navLimiter.Allow(auth.ClientAddressKey(r, trustHops)) {
 				auth.WriteJSONError(w, http.StatusTooManyRequests, "Too many requests, please try again later.")
 				return
 			}

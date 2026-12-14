@@ -17,7 +17,7 @@ func NewAuthenticationFailureLimit(limit int, window time.Duration, trustHops in
 
 func (l *AuthenticationFailureLimit) RequireAuthenticatedUID(provider UserIdentityProvider, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		client := ClientIP(r, l.trustHops)
+		client := ClientAddressKey(r, l.trustHops)
 		if l.failures.Exhausted(client) {
 			WriteJSONError(w, http.StatusTooManyRequests, "Too many authentication attempts, please try again later.")
 			return
