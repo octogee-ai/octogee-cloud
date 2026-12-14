@@ -65,6 +65,7 @@ spec:
             - name: http
               containerPort: {{ .Values.llmBroker.port }}
           env:
+            {{- include "octogee.goMemoryLimitEnv" .Values.llmBroker.resources | nindent 12 }}
             {{- with (include "octogee.platformStateEnv" .) }}{{ . | nindent 12 }}{{ end }}
             {{- include "octogee.runtimeSecretStoreEnv" . | nindent 12 }}
             {{- if $databaseCA }}

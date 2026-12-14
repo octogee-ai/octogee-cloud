@@ -65,7 +65,9 @@ spec:
           ports:
             - name: http
               containerPort: {{ $router.port | default .Values.port }}
+          {{- $routerResources := $router.resources | default .Values.resources }}
           env:
+            {{- include "octogee.goMemoryLimitEnv" $routerResources | nindent 12 }}
             - name: LOG_LEVEL
               value: {{ (.Values.global).logLevel | default "info" | quote }}
             - name: LOG_KEEP_LONG_IDENTIFIERS
@@ -115,7 +117,6 @@ spec:
             timeoutSeconds: 2
             failureThreshold: 3
           resources:
-            {{- $routerResources := $router.resources | default .Values.resources -}}
             {{- toYaml $routerResources | nindent 12 }}
       volumes:
         - name: tmp
