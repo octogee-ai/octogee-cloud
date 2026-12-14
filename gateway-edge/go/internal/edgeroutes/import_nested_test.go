@@ -97,3 +97,31 @@ func TestImportFetchNeverEntersANestedRepository(t *testing.T) {
 		t.Fatal("fetch recursed into the nested repository")
 	}
 }
+
+func TestImportRunnerRefusesAnUnsafeWorkspaceCheckout(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CUSTOMERS_DIR", filepath.Join(root, "customers"))
+	t.Setenv("GITEA_URL", "http://gitea.invalid:3000")
+	target := filepath.Join(root, "customers", "alice")
+	meta := filepath.Join(root, "git-metadata", "alice", "workspace.git")
+	if err := os.MkdirAll(filepath.Dir(meta), 0700); err != nil {
+		t.Fatal(err)
+	}
+	gitForImportTest(t, root, "init", "--quiet", "--initial-branch", "main", "--separate-git-dir="+meta, target)
+	marker := filepath.Join(root, "fsmonitor-ran")
+	if err := os.WriteFile(filepath.Join(meta, "config"), []byte("[core]\n\trepositoryformatversion = 0\n\tfsmonitor = touch "+marker+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(meta+".octogee-trusted-v3", []byte("octogee-customer-git-v3\ngitea:workspace\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = (importGit{dir: target}).git(t.Context(), "status", "--porcelain")
+	wantImportError(t, err, "unsafe_workspace_repository")
+	if strings.Contains(err.Error(), root) {
+		t.Fatalf("refusal exposes a path: %v", err)
+	}
+	importRequireNotRun(t, marker)
+}
