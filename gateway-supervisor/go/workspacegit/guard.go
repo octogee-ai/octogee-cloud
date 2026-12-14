@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -35,6 +36,8 @@ var unsafeConfigKeys = map[string]bool{
 	"core.hookspath": true, "core.pager": true, "core.sshcommand": true, "core.worktree": true,
 	"extensions.worktreeconfig": true, "gpg.program": true, "sequence.editor": true, "ssh.variant": true,
 }
+
+var looseObjectDirectory = regexp.MustCompile(`^objects/[0-9a-f]{2}$`)
 
 var gitIndirections = map[string]bool{
 	"commondir": true, "objects/info/alternates": true, "objects/info/http-alternates": true,
@@ -184,7 +187,7 @@ func unsafeMetadataEntry(root, gitDir string) (string, error) {
 			if gitIndirections[child] || !mode.IsRegular() && !mode.IsDir() {
 				return child, nil
 			}
-			if mode.IsDir() {
+			if mode.IsDir() && !looseObjectDirectory.MatchString(child) {
 				pending = append(pending, child)
 			}
 		}
