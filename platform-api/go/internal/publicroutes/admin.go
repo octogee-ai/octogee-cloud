@@ -9,10 +9,10 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/octogee-ai/octogee-cloud/core/go/modelcatalog"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
-	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/modelcatalog"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
 
