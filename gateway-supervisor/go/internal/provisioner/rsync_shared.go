@@ -12,8 +12,8 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
 )
 
-// Staged handoff is independent of runtime publication. The HTTP final route
-// stays closed until publication, verification and rollback are available.
+// Capture the source manifest under current broker authority before
+// detaching the live agent roster or staging any files.
 func (m *MigrationHTTPState) stageSharedSource(ctx context.Context, scope transferScope, stage string) (*sourcetransferstage.SharedActivation, []sourcetransferstage.TransferSource, error) {
 	if m.Lifecycle == nil || m.Lifecycle.Isolated && m.finalCandidate == nil || m.RPC == nil || scope.mode != "final" {
 		return nil, nil, errRefuseStage
@@ -31,7 +31,11 @@ func (m *MigrationHTTPState) stageSharedSource(ctx context.Context, scope transf
 	if err != nil {
 		return nil, nil, err
 	}
-	activation, err := sourcetransferstage.CaptureSharedSource(ctx, workspace, stage)
+	configPath := m.Lifecycle.OpenClawConfig
+	if configPath == "" {
+		configPath = filepath.Join(m.OpenClawDir, "openclaw.json")
+	}
+	activation, err := sourcetransferstage.CaptureSharedSource(ctx, workspace, stage, configPath)
 	if err != nil {
 		return nil, nil, err
 	}

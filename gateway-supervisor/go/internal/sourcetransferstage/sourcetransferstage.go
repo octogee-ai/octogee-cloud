@@ -556,9 +556,13 @@ func AdmitSourceTree(root, slug string, sources []TransferSource) (int64, int, e
 	return bytesCount, filesCount, nil
 }
 
-func validateSourceConfigFiles(root string) error {
-	for _, rel := range []string{"openclaw.json", "applied-fingerprints.json", filepath.Join("secrets", "mattermost-accounts.json")} {
-		filename := filepath.Join(root, rel)
+func validateSourceConfigFiles(root, configPath string) error {
+	// Only accept the chart's two runtime layouts. Never silently switch to
+	// a stale root config when a configured Builder projection is unavailable.
+	if configPath != filepath.Join(root, "openclaw.json") && configPath != filepath.Join(root, "system_config", "openclaw.json") {
+		return errors.New("unexpected source config location")
+	}
+	for _, filename := range []string{configPath, filepath.Join(root, "applied-fingerprints.json"), filepath.Join(root, "secrets", "mattermost-accounts.json")} {
 		real, err := filepath.EvalSymlinks(filename)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
@@ -1333,7 +1337,7 @@ func Prepare(ctx context.Context, phase, scratch, executionID, podUID, root stri
 	if _, _, err := AdmitSourceTree(root, req.Slug, sources); err != nil {
 		return err
 	}
-	if err := validateSourceConfigFiles(root); err != nil {
+	if err := validateSourceConfigFiles(root, filepath.Join(root, "openclaw.json")); err != nil {
 		return err
 	}
 	stores, err := findPortableAgentStores(sources)

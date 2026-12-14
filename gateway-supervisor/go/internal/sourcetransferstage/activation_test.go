@@ -34,11 +34,21 @@ func TestActivationManifestRetention(t *testing.T) {
 	src := WorkspacePlan{Root: source, Slug: "alice", Agents: []string{id}, Current: func(ctx context.Context) error { return ctx.Err() },
 		Custody: IdentityCustody{UID: "u1", GatewayID: "shared-a", PodUID: "p1", MigrationID: "mig-test", Epoch: &epoch}}
 	incoming := dir()
-	retained, err := CaptureSharedSource(ctx, src, incoming)
+	configPath := filepath.Join(source, "openclaw.json")
+	if err := validateSourceConfigFiles(source, filepath.Join(target, "openclaw.json")); err == nil {
+		t.Fatal("accepted outside config")
+	}
+	check(os.Mkdir(filepath.Join(source, "system_config"), 0700))
+	alias := filepath.Join(source, "system_config", "openclaw.json")
+	check(os.Symlink(configPath, alias))
+	if err := validateSourceConfigFiles(source, alias); err == nil {
+		t.Fatal("accepted linked config")
+	}
+	retained, err := CaptureSharedSource(ctx, src, incoming, configPath)
 	check(err)
 	write(source, identityPath, []byte("changed"))
 	retry := dir()
-	replay, err := CaptureSharedSource(ctx, src, retry)
+	replay, err := CaptureSharedSource(ctx, src, retry, configPath)
 	check(err)
 	check(replay.Restore(ctx))
 	check(retained.Current(ctx))

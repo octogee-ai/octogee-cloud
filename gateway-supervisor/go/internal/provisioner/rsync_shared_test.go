@@ -163,6 +163,10 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 				}
 			case "OPENCLAW_DIR":
 				return root
+			case "OPENCLAW_CONFIG_PATH":
+				if id == "src" && isolated.Load() {
+					return filepath.Join(root, "system_config", "openclaw.json")
+				}
 			case "GITEA_URL":
 				return "http://gitea.local:3000"
 			case "POD_UID":
@@ -585,7 +589,9 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 	const tide = "customers/alice/projects/tide"
 	write(src, tide+"/IDENTITY.md", "Tide")
 	write(src, "secrets/mattermost-accounts.json", `{"alice-coach":"fixture","alice-proj-tide":"fixture-tide"}`)
-	write(src, "openclaw.json", fmt.Sprintf(`{
+	// The chart keeps the isolated runtime under system_config. The stale
+	// Shared config at the state root must never override the live roster.
+	write(src, "system_config/openclaw.json", fmt.Sprintf(`{
 		"agents":{"entries":{"octogee-alice-coach":{"workspace":%q},"octogee-alice-proj-tide-coach":{"workspace":%q}}},
 		"channels":{"mattermost":{"accounts":{"alice-coach":{},"alice-proj-tide":{}}}},
 		"bindings":[{"agentId":"octogee-alice-coach","match":{"channel":"mattermost","accountId":"alice-coach"}},
@@ -596,6 +602,7 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 	when := int64(1700000000000)
 	_, err = identity.WriteUserClaim(src, identity.UserClaimRecord{SchemaVersion: 1, GatewayID: "src", OwnerUID: "u1", BuilderSlug: "alice", ClaimedAt: when, OverlayAppliedAt: &when})
 	check(err)
+	from.Lifecycle.OpenClawConfig = from.LookupEnv("OPENCLAW_CONFIG_PATH")
 	from.Lifecycle.Isolated = true
 	from.Lifecycle.BuilderSlug = "alice"
 	from.Lifecycle.OpenClawDir = src

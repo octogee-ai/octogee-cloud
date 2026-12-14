@@ -177,7 +177,7 @@ func (a *SharedActivation) Restore(ctx context.Context) error {
 	return p.Restore(ctx, a.identities)
 }
 
-func CaptureSharedSource(ctx context.Context, plan WorkspacePlan, stage string) (*SharedActivation, error) {
+func CaptureSharedSource(ctx context.Context, plan WorkspacePlan, stage, configPath string) (*SharedActivation, error) {
 	if plan.Custody.Epoch == nil || plan.Current == nil {
 		return nil, errIdentity
 	}
@@ -187,10 +187,10 @@ func CaptureSharedSource(ctx context.Context, plan WorkspacePlan, stage string) 
 	v, err := loadActivation(plan.Root, plan.Slug)
 	retained := !errors.Is(err, os.ErrNotExist)
 	if !retained {
-		if err := validateSourceConfigFiles(plan.Root); err != nil {
+		if err := validateSourceConfigFiles(plan.Root, configPath); err != nil {
 			return nil, err
 		}
-		exported, err := exportActivationManifestWithSecret(filepath.Join(plan.Root, "openclaw.json"), plan.Root, plan.Slug)
+		exported, err := exportActivationManifestWithSecret(configPath, plan.Root, plan.Slug)
 		if err != nil {
 			return nil, err
 		}
