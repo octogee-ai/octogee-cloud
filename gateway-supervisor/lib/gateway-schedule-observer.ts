@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { parseScheduleCheckpoint } from "@octogee/core/fleet-state";
 import { setTimeout as wait } from "node:timers/promises";
-import type { FleetBrokerClient } from "./fleet-broker-client.js";
+import { FleetBrokerHttpError, type FleetBrokerClient } from "./fleet-broker-client.js";
 import type { GatewayInventoryEvent, GatewayRpcClient } from "./gateway-rpc.js";
 import { schedulerHandoffAgentIds } from "./agent-roster-deletion.js";
 
@@ -41,11 +41,15 @@ async function captureScheduleOwner(input: CheckpointInput, owner: ScheduleOwner
   return true;
 }
 
+function missingRecordedJobs(error: unknown): boolean {
+  return error instanceof FleetBrokerHttpError && error.status === 409 && error.message.includes("schedule_checkpoint_missing_jobs");
+}
+
 export async function checkpointGatewaySchedules(
   input: CheckpointInput,
-  options: { signal?: AbortSignal; requireSlug?: string } = {},
+  options: { signal?: AbortSignal; requireSlug?: string; refusedOwners?: Set<string> } = {},
 ): Promise<void> {
-  const { signal, requireSlug } = options;
+  const { signal, requireSlug, refusedOwners } = options;
   const owners = await scheduleOwners(input);
   if (requireSlug) {
     const owner = owners.find(user => user.slug === requireSlug);
@@ -55,11 +59,21 @@ export async function checkpointGatewaySchedules(
   }
   for (const owner of owners) {
     if (signal?.aborted) return;
-    try {
-      await captureScheduleOwner(input, owner, signal);
-    } catch (error) {
-      input.log(`[gateway-schedules] checkpoint failed for ${owner.slug}: ${error instanceof Error ? error.message : String(error)}`);
+    await auditScheduleOwner(input, owner, signal, refusedOwners);
+  }
+}
+
+async function auditScheduleOwner(
+  input: CheckpointInput, owner: ScheduleOwner, signal?: AbortSignal, refusedOwners?: Set<string>,
+): Promise<void> {
+  try {
+    if (await captureScheduleOwner(input, owner, signal)) refusedOwners?.delete(owner.uid);
+  } catch (error) {
+    if (missingRecordedJobs(error)) {
+      if (refusedOwners?.has(owner.uid)) return;
+      refusedOwners?.add(owner.uid);
     }
+    input.log(`[gateway-schedules] checkpoint failed for ${owner.slug}: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 
@@ -69,6 +83,7 @@ export function startGatewayScheduleObserver(input: CheckpointInput, auditMs = 3
   const watch = subscribeInventory.bind(input.rpc);
   const control = new AbortController();
   const { signal } = control;
+  const refusedOwners = new Set<string>();
   let pending = false;
   let running = false;
 
@@ -77,7 +92,7 @@ export function startGatewayScheduleObserver(input: CheckpointInput, auditMs = 3
     try {
       while (pending && !signal.aborted) {
         pending = false;
-        await checkpointGatewaySchedules(input, { signal });
+        await checkpointGatewaySchedules(input, { signal, refusedOwners });
       }
     } catch (error) {
       input.log(`[gateway-schedules] checkpoint failed: ${error instanceof Error ? error.message : String(error)}`);
