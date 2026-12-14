@@ -106,10 +106,16 @@ func (r *ConfigRepo) GetOrchestrator(ctx context.Context) (*OrchestratorConfig, 
 		return nil, err
 	}
 	var c OrchestratorConfig
-	if enabled, ok := rowBool(row, "shared_autoscaling_enabled"); ok {
-		perGW, _ := rowInt(row, "shared_users_per_gateway")
-		c.SharedGatewayAutoscaling = &SharedGatewayAutoscalingConfig{Enabled: enabled, BuildersPerGateway: perGW}
+	// Kind can create this row by installing only a sizing profile. Match
+	// parseSharedGatewayAutoscalingConfig(undefined) for the absent pair.
+	enabled, hasEnabled := rowBool(row, "shared_autoscaling_enabled")
+	perGW, hasLimit := rowInt(row, "shared_users_per_gateway")
+	if row["shared_autoscaling_enabled"] == nil && row["shared_users_per_gateway"] == nil {
+		enabled, perGW = true, 10
+	} else if !hasEnabled || !hasLimit || perGW < 2 {
+		return nil, &MalformedRecordError{Record: RecordKey{Aggregate: orchestratorTable.Aggregate, Key: orchestratorID}, Detail: "invalid shared gateway autoscaling configuration"}
 	}
+	c.SharedGatewayAutoscaling = &SharedGatewayAutoscalingConfig{Enabled: enabled, BuildersPerGateway: perGW}
 	c.SizingProfiles, _ = row["sizing_profiles"].(map[string]any)
 	if c.SizingProfiles == nil {
 		c.SizingProfiles = map[string]any{}

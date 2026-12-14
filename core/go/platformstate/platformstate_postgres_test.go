@@ -218,14 +218,20 @@ func TestPostgresPlatformStateEndToEnd(t *testing.T) {
 		t.Fatalf("FindByMattermostTeamID: %+v err=%v", ws, err)
 	}
 
+	if err := store.Config.PatchOrchestrator(ctx, map[string]any{"sizingProfiles": map[string]any{"std": map[string]any{"cpu": 2}}}, ""); err != nil {
+		t.Fatal(err)
+	}
+	defaults, err := store.Config.GetOrchestrator(ctx)
+	if err != nil || defaults == nil || defaults.SharedGatewayAutoscaling == nil || !defaults.SharedGatewayAutoscaling.Enabled || defaults.SharedGatewayAutoscaling.BuildersPerGateway != 10 {
+		t.Fatalf("missing default shared capacity: %+v err=%v", defaults, err)
+	}
 	if err := store.Config.PatchOrchestrator(ctx, map[string]any{
-		"sharedGatewayAutoscaling": map[string]any{"enabled": true, "buildersPerGateway": 8},
-		"sizingProfiles":           map[string]any{"std": map[string]any{"cpu": 2}},
-	}, ""); err != nil {
+		"sharedGatewayAutoscaling": map[string]any{"enabled": false, "buildersPerGateway": 8},
+	}, defaults.Revision); err != nil {
 		t.Fatalf("PatchOrchestrator: %v", err)
 	}
 	orch, err := store.Config.GetOrchestrator(ctx)
-	if err != nil || orch == nil || orch.SharedGatewayAutoscaling == nil || orch.SharedGatewayAutoscaling.BuildersPerGateway != 8 {
+	if err != nil || orch == nil || orch.SharedGatewayAutoscaling == nil || orch.SharedGatewayAutoscaling.Enabled || orch.SharedGatewayAutoscaling.BuildersPerGateway != 8 || orch.SizingProfiles["std"] == nil {
 		t.Fatalf("GetOrchestrator: %+v err=%v", orch, err)
 	}
 
