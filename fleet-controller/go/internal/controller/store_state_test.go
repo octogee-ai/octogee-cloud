@@ -45,7 +45,7 @@ func TestPostgresBuilderStateErasure(t *testing.T) {
 	sql("SET LOCAL ROLE " + owner)
 	sql("CREATE SCHEMA " + schema)
 	sql("SET LOCAL search_path=" + schema)
-	if path := os.Getenv("OCTOGEE_TEST_BUILDER_DDL"); path != "" {
+	if path := os.Getenv("OCTOGEE_TEST_NATIVE_AGENT_DDL"); path != "" {
 		raw, err := os.ReadFile(path)
 		check(err)
 		var ddl struct{ Metadata, State string }
@@ -106,6 +106,9 @@ func TestPostgresBuilderStateErasure(t *testing.T) {
 			// substitute for the direct builder owner of a state database.
 			child := gateway.login()
 			sql("GRANT " + owner + " TO " + child)
+			// The non-superuser CI role must be allowed to assign this
+			// deliberately invalid owner inside the rolled-back savepoint.
+			sql("GRANT " + child + " TO CURRENT_USER WITH SET TRUE")
 			sql("ALTER SCHEMA " + schema + " OWNER TO " + child)
 			claim.AssertStopped = func([]migration.ErasureTarget) ([]string, error) { return nil, nil }
 		case "wrong-pin":
