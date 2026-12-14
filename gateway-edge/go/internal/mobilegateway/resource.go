@@ -32,6 +32,7 @@ var (
 var (
 	errNoCredential = errors.New("mobile-credential-required")
 	errInactive     = errors.New("Mobile enrollment inactive")
+	errNoScope      = errors.New("mobile-token-unrecorded")
 )
 
 type ResourceOptions struct {
@@ -42,6 +43,7 @@ type ResourceOptions struct {
 	Limiter               *openclawcontrol.ResourceLimiter
 	Client                *http.Client
 	AuthorizationInterval time.Duration
+	IdleTimeout           time.Duration
 	Log                   func(message string, fields map[string]any)
 }
 
@@ -53,7 +55,10 @@ type resource struct {
 
 func classify(path, gatewayID string) resource {
 	u, err := url.ParseRequestURI(path)
-	if err != nil {
+	if err != nil || strings.Contains(u.RawQuery, ";") {
+		return resource{}
+	}
+	if _, err := url.ParseQuery(u.RawQuery); err != nil {
 		return resource{}
 	}
 	media := isMediaResource(u)
@@ -79,6 +84,9 @@ func NewResourceHandler(opts ResourceOptions) http.Handler {
 	}
 	if opts.Client == nil {
 		opts.Client = &http.Client{Transport: &http.Transport{ResponseHeaderTimeout: 30 * time.Second}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	}
+	if opts.IdleTimeout == 0 {
+		opts.IdleTimeout = 30 * time.Second
 	}
 	if opts.AuthorizationInterval == 0 {
 		opts.AuthorizationInterval = 10 * time.Second
@@ -130,8 +138,14 @@ func access(ctx context.Context, opts ResourceOptions, id, token string, res res
 		return nil, errNoCredential
 	}
 	binding, err := opts.Broker.Call(ctx, op, id, fields)
-	if err != nil || res.publicAsset {
-		return binding, err
+	if err != nil {
+		return nil, err
+	}
+	if token != "" && tokenScopes(binding, token) == nil {
+		return nil, errNoScope
+	}
+	if res.publicAsset {
+		return binding, nil
 	}
 	if binding.State != "active" {
 		return nil, errInactive
@@ -140,9 +154,27 @@ func access(ctx context.Context, opts ResourceOptions, id, token string, res res
 		return nil, err
 	}
 	if token != "" {
-		return opts.Broker.Call(ctx, "http", id, fields)
+		if binding, err = opts.Broker.Call(ctx, "http", id, fields); err != nil {
+			return nil, err
+		}
+		if tokenScopes(binding, token) == nil {
+			return nil, errNoScope
+		}
 	}
 	return binding, nil
+}
+
+func tokenScopes(binding *Binding, token string) []string {
+	hash := Digest(token)
+	for _, t := range binding.HTTPTokens {
+		if t.Hash == hash {
+			if t.Scopes == nil {
+				return []string{}
+			}
+			return t.Scopes
+		}
+	}
+	return nil
 }
 
 func reauthorize(ctx context.Context, opts ResourceOptions, binding *Binding, token string) error {
@@ -211,11 +243,7 @@ func proxy(w http.ResponseWriter, r *http.Request, opts ResourceOptions, binding
 		}
 		upReq.Header.Set("Origin", origin)
 		upReq.Header.Set("Authorization", "Bearer "+token)
-		for _, t := range binding.HTTPTokens {
-			if t.Hash == Digest(token) {
-				upReq.Header.Set("X-Openclaw-Scopes", strings.Join(t.Scopes, ","))
-			}
-		}
+		upReq.Header.Set("X-Openclaw-Scopes", strings.Join(tokenScopes(binding, token), ","))
 	}
 	if len(cookies) > 0 {
 		upReq.Header.Set("Cookie", strings.Join(cookies, "; "))
@@ -227,6 +255,9 @@ func proxy(w http.ResponseWriter, r *http.Request, opts ResourceOptions, binding
 		return
 	}
 	defer resp.Body.Close()
+	idle := time.AfterFunc(opts.IdleTimeout, cancel)
+	defer idle.Stop()
+	resp.Body = idleBody{ReadCloser: resp.Body, timer: idle, timeout: opts.IdleTimeout}
 	relay(w, r, resp, res, "/g/"+opts.GatewayID+"/openclaw", "/g/"+opts.GatewayID+"/openclaw/mobile/"+binding.ID, opts.Log)
 	select {
 	case <-revoked:
@@ -301,4 +332,18 @@ func stream(w http.ResponseWriter, body io.Reader) {
 			panic(http.ErrAbortHandler)
 		}
 	}
+}
+
+type idleBody struct {
+	io.ReadCloser
+	timer   *time.Timer
+	timeout time.Duration
+}
+
+func (b idleBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if n > 0 {
+		b.timer.Reset(b.timeout)
+	}
+	return n, err
 }

@@ -357,13 +357,14 @@ func (b *stubMobileBroker) Call(_ context.Context, op, id string, _ map[string]a
 
 func TestServerRoutesMobileSetupAndResourcesToTheMobileGateway(t *testing.T) {
 	env := map[string]string{
-		"GATEWAY_ID":                "gw-mobile",
-		"GATEWAY_CLASS":             "isolated",
-		"OPENCLAW_CONTROL_IDENTITY": "per-user",
-		"API_PUBLIC_URL":            "https://api.example.com/",
-		"PUBLIC_APP_ORIGINS":        "https://app.example.com",
-		"OPENCLAW_GATEWAY_TOKEN":    "gw-token-secret-value-1234",
-		"INTERNAL_SERVICE_KEY":      "internal-secret-value-1234",
+		"GATEWAY_ID":                        "gw-mobile",
+		"GATEWAY_CLASS":                     "isolated",
+		"OPENCLAW_CONTROL_IDENTITY":         "per-user",
+		"API_PUBLIC_URL":                    "https://api.example.com/",
+		"PUBLIC_APP_ORIGINS":                "https://app.example.com",
+		"OPENCLAW_DASHBOARD_BRIDGE_ENABLED": "true",
+		"OPENCLAW_GATEWAY_TOKEN":            "gw-token-secret-value-1234",
+		"INTERNAL_SERVICE_KEY":              "internal-secret-value-1234",
 	}
 	broker := &stubMobileBroker{}
 	srv, err := New(Config{
@@ -409,5 +410,35 @@ func TestServerRoutesMobileSetupAndResourcesToTheMobileGateway(t *testing.T) {
 	srv.Handler().ServeHTTP(resource, httptest.NewRequest(http.MethodGet, strings.TrimSuffix(path, "/setup")+"/plugins/tab/page", nil))
 	if resource.Code != http.StatusUnauthorized || len(broker.calls) != 30 {
 		t.Fatalf("mobile resource without a credential: %d %v", resource.Code, broker.calls)
+	}
+}
+
+func TestServerLeavesMobileRoutesUnmountedWithoutTheDashboard(t *testing.T) {
+	env := map[string]string{
+		"GATEWAY_ID":                "gw-mobile",
+		"GATEWAY_CLASS":             "isolated",
+		"OPENCLAW_CONTROL_IDENTITY": "per-user",
+		"API_PUBLIC_URL":            "https://api.example.com/",
+		"PUBLIC_APP_ORIGINS":        "https://app.example.com",
+		"OPENCLAW_GATEWAY_TOKEN":    "gw-token-secret-value-1234",
+		"INTERNAL_SERVICE_KEY":      "internal-secret-value-1234",
+	}
+	broker := &stubMobileBroker{}
+	srv, err := New(Config{
+		Getenv:                func(k string) string { return env[k] },
+		IdentityProvider:      stubIDProvider{},
+		MobileBroker:          broker,
+		DisableBackgroundBoot: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	req := httptest.NewRequest(http.MethodPost, "/api/g/gw-mobile/openclaw/mobile/2b7d671e-180d-4dab-a486-5224ad783155/setup", strings.NewReader(`{}`))
+	req.Header.Set("Authorization", "Bearer good-tok")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound || len(broker.calls) != 0 {
+		t.Fatalf("setup without the dashboard: %d %v", rec.Code, broker.calls)
 	}
 }
