@@ -136,14 +136,16 @@ func TestScheduleCheckpointReplacementPod(t *testing.T) {
 			t.Fatal(s.users["u1"].ScheduleCheckpoint)
 		}
 	})
-	t.Run("protects a checkpoint with no recorded pod until a report keeps every schedule", func(t *testing.T) {
+	t.Run("accepts a report that drops a job from a checkpoint with no recorded pod, and records the reporting pod", func(t *testing.T) {
 		s, post := setup(t)
 		s.users["u1"].ScheduleCheckpoint = map[string]any{"gatewayId": "gw1", "assignmentEpoch": 2, "observedAt": 1000000,
-			"snapshot": map[string]any{"version": 1, "operationId": "op", "agentIds": []any{writerAgent}, "jobs": []any{daily}, "scratch": []any{}}}
-		refused(t, post(1001000, 2, "p1"))
-		accepted(t, post(1002000, 2, "p1", daily))
-		accepted(t, post(1003000, 2, "p1"))
-		if s.users["u1"].ScheduleCheckpoint["podUid"] != "p1" || len(storedJobIDs(t, s)) != 0 {
+			"snapshot": map[string]any{"version": 1, "operationId": "op", "agentIds": []any{writerAgent}, "jobs": []any{daily, weekly}, "scratch": []any{}}}
+		accepted(t, post(1001000, 2, "p1", daily))
+		if ids := storedJobIDs(t, s); len(ids) != 1 || ids[0] != "job-daily" || s.users["u1"].ScheduleCheckpoint["podUid"] != "p1" {
+			t.Fatal(s.users["u1"].ScheduleCheckpoint)
+		}
+		refused(t, post(1002000, 2, "p2"))
+		if ids := storedJobIDs(t, s); len(ids) != 1 || s.users["u1"].ScheduleCheckpoint["podUid"] != "p1" {
 			t.Fatal(s.users["u1"].ScheduleCheckpoint)
 		}
 	})

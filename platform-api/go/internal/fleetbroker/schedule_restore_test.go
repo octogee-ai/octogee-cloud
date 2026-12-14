@@ -76,6 +76,11 @@ func TestScheduleRestoreForReplacementPod(t *testing.T) {
 		}
 		refusedWith(t, post("/schedule-restore", "p2", restore), "nothing_to_restore")
 	})
+	t.Run("never restores a checkpoint with no recorded pod", func(t *testing.T) {
+		s, post := setup(t)
+		delete(s.users["u1"].ScheduleCheckpoint, "podUid")
+		refusedWith(t, post("/schedule-restore", "p2", restore), "nothing_to_restore")
+	})
 	t.Run("refuses an isolated gateway", func(t *testing.T) {
 		s, post := setup(t)
 		s.roots["gw1"].GatewayClass = "isolated"

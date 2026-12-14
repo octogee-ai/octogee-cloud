@@ -209,7 +209,7 @@ func unchangedSchedule(last map[string]any, gw string, epoch int64, podUID strin
 }
 
 func dropsRecordedJobs(last map[string]any, gw string, epoch int64, podUID string, next map[string]any) bool {
-	if last == nil || last["gatewayId"] != gw || !sameInt(last["assignmentEpoch"], epoch) || last["podUid"] == podUID {
+	if recordedBy, _ := last["podUid"].(string); last == nil || last["gatewayId"] != gw || !sameInt(last["assignmentEpoch"], epoch) || recordedBy == "" || recordedBy == podUID {
 		return false
 	}
 	snapshot, _ := last["snapshot"].(map[string]any)

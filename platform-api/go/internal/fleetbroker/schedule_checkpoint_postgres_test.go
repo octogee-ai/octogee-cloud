@@ -137,3 +137,27 @@ func TestPostgresScheduleRestoreForReplacementPod(t *testing.T) {
 		t.Fatal(doc)
 	}
 }
+
+func TestPostgresScheduleCheckpointWithoutRecordedPod(t *testing.T) {
+	f := newPostgresScheduleFixture(t)
+	daily := map[string]any{"id": "job-daily", "agentId": writerAgent}
+	weekly := map[string]any{"id": "job-weekly", "agentId": writerAgent}
+	legacy := map[string]any{"gatewayId": "shared-a", "assignmentEpoch": 2, "observedAt": int64(990000),
+		"snapshot": map[string]any{"version": 1, "operationId": "op", "agentIds": []any{writerAgent}, "jobs": []any{daily, weekly}, "scratch": []any{}}}
+	if err := f.db.Users.Patch(t.Context(), "u1", map[string]any{"scheduleCheckpoint": legacy}, nil); err != nil {
+		t.Fatal(err)
+	}
+	postFleet(t, f.deps, f.observe(t, 1060000, "p2"), "/schedule-restore", `{"uid":"u1","assignmentEpoch":2}`, 409)
+	postFleet(t, f.deps, f.observe(t, 1000000, "p1"), "/schedule-checkpoint", scheduleReport(1000000, 2, daily), 204)
+	u, err := f.db.Users.Get(t.Context(), "u1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if jobs := u.ScheduleCheckpoint["snapshot"].(map[string]any)["jobs"].([]any); len(jobs) != 1 || u.ScheduleCheckpoint["podUid"] != "p1" {
+		t.Fatal(u.ScheduleCheckpoint)
+	}
+	doc := postFleet(t, f.deps, f.observe(t, 1060000, "p2"), "/schedule-checkpoint", scheduleReport(1060000, 2), 409)
+	if doc["reason"] != "schedule_checkpoint_missing_jobs" {
+		t.Fatal(doc)
+	}
+}

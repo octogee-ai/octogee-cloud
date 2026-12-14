@@ -56,7 +56,8 @@ func scheduleRestore(ctx context.Context, tx FleetBrokerStore, b middleware.Boun
 	last := u.ScheduleCheckpoint
 	stored, _ := last["snapshot"].(map[string]any)
 	recorded := parseSchedule(stored)
-	if last["gatewayId"] != gw || !sameInt(last["assignmentEpoch"], epoch) || last["podUid"] == b.PodUID ||
+	recordedBy, _ := last["podUid"].(string)
+	if last["gatewayId"] != gw || !sameInt(last["assignmentEpoch"], epoch) || recordedBy == "" || recordedBy == b.PodUID ||
 		recorded == nil || len(recorded["jobs"].([]any)) == 0 || !schedulesOwnedBy(recorded, *u.Slug) {
 		return nil, "nothing_to_restore", nil
 	}

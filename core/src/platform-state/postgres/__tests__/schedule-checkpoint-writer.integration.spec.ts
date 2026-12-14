@@ -134,14 +134,15 @@ describe.skipIf(!dsn)("PostgreSQL schedule checkpoint writer", () => {
     expect(await stored(f)).toMatchObject({ gatewayId, assignmentEpoch: 1, podUid: replacement.podUid, snapshot: snapshot() });
   });
 
-  it("protects a checkpoint with no recorded pod until a report keeps every schedule", async () => {
+  it("accepts a report that drops a job from a checkpoint with no recorded pod, and records the reporting pod", async () => {
     const f = fixture();
     await seed(f);
-    await f.records.patch(uid, { scheduleCheckpoint: { gatewayId, assignmentEpoch: 0, observedAt: NOW, snapshot: snapshot(daily) } });
-    await expect(report(f, first, NOW + 1_000, [])).resolves.toBe("schedule_checkpoint_missing_jobs");
-    await expect(report(f, first, NOW + 2_000, [daily])).resolves.toBe("accepted");
-    await expect(report(f, first, NOW + 3_000, [])).resolves.toBe("accepted");
-    expect(await stored(f)).toMatchObject({ podUid: first.podUid, snapshot: snapshot() });
+    await f.records.patch(uid, { scheduleCheckpoint: { gatewayId, assignmentEpoch: 0, observedAt: NOW, snapshot: snapshot(daily, weekly) } });
+    await expect(report(f, first, NOW + 1_000, [daily])).resolves.toBe("accepted");
+    expect(await stored(f)).toMatchObject({ podUid: first.podUid, snapshot: snapshot(daily) });
+    await replacePod(f, NOW + 2_000);
+    await expect(report(f, replacement, NOW + 2_000, [])).resolves.toBe("schedule_checkpoint_missing_jobs");
+    expect(await stored(f)).toMatchObject({ podUid: first.podUid, snapshot: snapshot(daily) });
   });
 
   it("treats a malformed stored checkpoint as nothing recorded", async () => {
@@ -220,6 +221,14 @@ describe.skipIf(!dsn)("PostgreSQL schedule restore for a replacement pod", () =>
     await expect(restore(f, replacement, NOW + 2_000)).resolves.toBe("schedule_transfer_unresolved");
     await f.store.users.scheduleTransfers.patch(uid, "move-1", { restoredTo: gatewayId, restoredAt: NOW + 1 });
     await expect(restore(f, replacement, NOW + 2_000)).resolves.toMatchObject({ snapshot: { jobs: [missed] } });
+  });
+
+  it("never restores a checkpoint with no recorded pod", async () => {
+    const f = fixture();
+    await seed(f);
+    await f.records.patch(uid, { scheduleCheckpoint: { gatewayId, assignmentEpoch: 0, observedAt: NOW, snapshot: snapshot(missed) } });
+    await replacePod(f, NOW + 2_000);
+    await expect(restore(f, replacement, NOW + 2_000)).resolves.toBe("nothing_to_restore");
   });
 
   it("refuses during a planned handoff", async () => {

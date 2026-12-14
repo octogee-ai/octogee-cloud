@@ -114,7 +114,7 @@ function unchangedReport(stored: PlatformUserRecord["scheduleCheckpoint"], input
 
 function dropsRecordedJobs(stored: PlatformUserRecord["scheduleCheckpoint"], input: CheckpointRequest): boolean {
   if (!stored || stored.gatewayId !== input.gatewayId || stored.assignmentEpoch !== input.assignmentEpoch) return false;
-  if (stored.podUid === input.pod.podUid) return false;
+  if (!stored.podUid || stored.podUid === input.pod.podUid) return false;
   const recorded = parseScheduleCheckpoint(stored.snapshot);
   return !!recorded && !keepsEveryJob(recorded, input.snapshot);
 }
@@ -225,7 +225,7 @@ export type GatewayScheduleRestoreRefusal =
 export type GatewayScheduleRestore = { snapshot: NativeScheduleCheckpoint } | GatewayScheduleRestoreRefusal;
 
 export async function readGatewayScheduleRestore(input: GatewayWriterScope): Promise<GatewayScheduleRestore> {
-  const { store, gatewayId, uid, assignmentEpoch, pod } = input;
+  const { store, gatewayId, uid } = input;
   return store.transaction({ label: "gateway-schedule-checkpoint.restore" }, async (tx): Promise<GatewayScheduleRestore> => {
     const owner = await checkpointOwner(tx, input);
     if (typeof owner === "string") return owner;
@@ -234,15 +234,19 @@ export async function readGatewayScheduleRestore(input: GatewayWriterScope): Pro
     if (assignment.state !== "serving") return "assignment_not_serving";
     if ((await activeFences(tx, user)).length) return "user_fenced";
     if ((await tx.users.scheduleTransfers.listUnrestored()).some(row => row.uid === uid)) return "schedule_transfer_unresolved";
-    const stored = user.scheduleCheckpoint;
-    const recorded = stored && parseScheduleCheckpoint(stored.snapshot);
-    if (!stored || !recorded || stored.gatewayId !== gatewayId || stored.assignmentEpoch !== assignmentEpoch ||
-        stored.podUid === pod.podUid || !recorded.jobs.length || !schedulesBelongTo(assignment.slug, recorded)) {
-      return "nothing_to_restore";
-    }
+    const recorded = restorableCheckpoint(user.scheduleCheckpoint, input, assignment.slug);
+    if (!recorded) return "nothing_to_restore";
     const { retainedJobIds: _retained, ...portable } = recorded;
     return { snapshot: portable };
   });
+}
+
+function restorableCheckpoint(
+  stored: PlatformUserRecord["scheduleCheckpoint"], { gatewayId, assignmentEpoch, pod }: GatewayWriterScope, slug: string,
+): NativeScheduleCheckpoint | null {
+  if (!stored?.podUid || stored.podUid === pod.podUid || stored.gatewayId !== gatewayId || stored.assignmentEpoch !== assignmentEpoch) return null;
+  const recorded = parseScheduleCheckpoint(stored.snapshot);
+  return recorded?.jobs.length && schedulesBelongTo(slug, recorded) ? recorded : null;
 }
 
 export function parseWorkspaceCheckpoint(value: unknown): Readonly<Record<string, string>> | null {
