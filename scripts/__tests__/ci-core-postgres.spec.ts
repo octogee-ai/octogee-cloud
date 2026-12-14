@@ -123,9 +123,9 @@ describe("required core PostgreSQL CI", () => {
     const fleet = calls.filter(call => call.command === "go" && call.args.includes("./internal/controller"));
     expect(fleet).toHaveLength(1);
     expect(fleet[0]!.args).toEqual(expect.arrayContaining(["^TestPostgres", "./internal/adminapi"]));
-    const platform = calls.filter(call => call.command === "go" && call.args.includes("./internal/fleetbroker"));
+    const platform = calls.filter(call => call.command === "go" && call.args.includes("./internal/..."));
     expect(platform).toHaveLength(1);
-    expect(platform[0]!.args).toEqual(expect.arrayContaining(["^TestPostgres", "./internal/artifacts", "./internal/connections", "./internal/internalroutes"]));
+    expect(platform[0]!.args).toEqual(expect.arrayContaining(["^TestPostgres", "./internal/..."]));
     expect(platform[0]!.env!.OCTOGEE_TEST_POSTGRES_DSN).toBe(dsn.href);
     expect(fleet[0]!.env!.OCTOGEE_TEST_POSTGRES_DSN).toBe(dsn.href);
     expect(dsn.searchParams.get("host")).toBe(join(directory, "socket"));
