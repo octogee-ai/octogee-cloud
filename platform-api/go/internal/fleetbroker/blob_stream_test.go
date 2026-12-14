@@ -57,7 +57,7 @@ func TestBlobStreamsRoundTripWithoutPartialObjects(t *testing.T) {
 		objects[key] = data
 	}))
 	defer remote.Close()
-	const timeout = 400 * time.Millisecond
+	const timeout = 300 * time.Millisecond
 	client := &http.Client{Timeout: timeout, Transport: remote.Client().Transport}
 	gcs, err := NewGCSBlobStore(GCSClientOptions{Bucket: "bucket", StorageAPIBaseURL: remote.URL, UploadAPIBaseURL: remote.URL, HTTPClient: client, TokenProvider: func(context.Context) (string, error) { return "fixture", nil }})
 	if err != nil {
@@ -99,7 +99,11 @@ func TestBlobStreamsRoundTripWithoutPartialObjects(t *testing.T) {
 				t.Fatal("round trip changed the object", err, n, len(got))
 			}
 
-			slow := &pacedReader{parts: [][]byte{payload[:size/4], payload[size/4 : size/2], payload[size/2 : 3*size/4], payload[3*size/4:]}, pause: timeout / 2}
+			var parts [][]byte
+			for i := range 6 {
+				parts = append(parts, payload[int64(i)*size/6:int64(i+1)*size/6])
+			}
+			slow := &pacedReader{parts: parts, pause: timeout / 2}
 			if err := store.SaveStream(ctx, "agent-imports/u1/slow/export.json", slow, size, "application/json", "0"); err != nil {
 				t.Fatal("slow upload cut off by the client timeout", err)
 			}
@@ -110,7 +114,7 @@ func TestBlobStreamsRoundTripWithoutPartialObjects(t *testing.T) {
 			defer body.Close()
 			var read bytes.Buffer
 			for {
-				_, err := io.CopyN(&read, body, size/4)
+				_, err := io.CopyN(&read, body, size/6+1)
 				if err != nil {
 					if err != io.EOF {
 						t.Fatal("slow download cut off by the client timeout", err)
@@ -127,6 +131,8 @@ func TestBlobStreamsRoundTripWithoutPartialObjects(t *testing.T) {
 			time.AfterFunc(timeout/4, cancel)
 			if err := store.SaveStream(stalled, "agent-imports/u1/stalled/export.json", io.MultiReader(bytes.NewReader(payload[:1024]), stalledBody{stalled}), 2048, "application/json", "0"); err == nil {
 				t.Fatal("stalled upload outlived its request")
+			} else if !errors.Is(err, context.Canceled) {
+				t.Fatal("stalled upload failed for another reason", err)
 			}
 		})
 	}
