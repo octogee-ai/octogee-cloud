@@ -1,7 +1,6 @@
 package edgeroutes
 
 import (
-	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -24,12 +23,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawrpc"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/workspace"
 )
 
 const (
 	defaultGitleaksBin        = "/usr/local/bin/gitleaks"
-	defaultGitleaksConfigPath = "/gateway-edge/agent-import-gitleaks.toml"
+	defaultGitleaksConfigPath = "/workspace/gateway-edge/agent-import-gitleaks.toml"
 	maxImportArchiveBytes     = 32 * 1024 * 1024
 	maxImportUnpackedBytes    = 128 * 1024 * 1024
 	maxImportEntryBytes       = 32 * 1024 * 1024
@@ -48,55 +47,56 @@ var (
 )
 
 var AgentImportErrorStatus = map[string]int{
-	"github_not_connected":       422,
-	"github_clone_failed":        422,
-	"invalid_github_source":      400,
-	"invalid_github_token":       422,
-	"invalid_import_source":      400,
-	"invalid_local_archive":      400,
-	"invalid_archive":            400,
-	"invalid_archive_metadata":   400,
-	"unsafe_archive_entry":       422,
-	"unsafe_git_entry":           422,
-	"invalid_git_history":        422,
-	"invalid_git_head":           422,
-	"invalid_git_tree":           422,
-	"git_command_failed":         422,
-	"git_source_invalid":         422,
-	"git_lfs_unsupported":        422,
-	"invalid_config_artifact":    422,
-	"unsafe_config_artifact":     422,
-	"invalid_source_config":      422,
-	"source_agent_not_found":     422,
-	"source_agent_ambiguous":     422,
-	"archive_too_large":          413,
-	"binary_too_large":           413,
-	"secret_findings":            422,
-	"secret_scan_failed":         503,
-	"push_outcome_unknown":       503,
-	"destination_dirty":          409,
-	"destination_branch":         409,
-	"destination_restore_failed": 503,
-	"invalid_platform_manifest":  409,
-	"unsafe_platform_path":       409,
-	"destination_changed":        409,
-	"source_changed":             409,
-	"config_changed":             409,
-	"coach_config_missing":       409,
-	"config_get_failed":          503,
-	"config_readback_failed":     503,
-	"config_rollback_unsafe":     503,
-	"approval_mismatch":          409,
-	"workspace_policy_changed":   409,
-	"invalid_import_state":       409,
-	"rollback_window_closed":     409,
-	"import_plan_missing":        410,
-	"invalid_import_id":          400,
-	"local_archive_missing":      410,
-	"import_not_found":           404,
-	"forbidden":                  404,
-	"openclaw_not_ready":         409,
-	"workspace_busy":             409,
+	"github_not_connected":            422,
+	"github_clone_failed":             422,
+	"invalid_github_source":           400,
+	"invalid_github_token":            422,
+	"invalid_import_source":           400,
+	"invalid_local_archive":           400,
+	"invalid_archive":                 400,
+	"invalid_archive_metadata":        400,
+	"unsafe_archive_entry":            422,
+	"unsafe_git_entry":                422,
+	"invalid_git_history":             422,
+	"invalid_git_head":                422,
+	"invalid_git_tree":                422,
+	"git_command_failed":              422,
+	"git_source_invalid":              422,
+	"git_lfs_unsupported":             422,
+	"invalid_config_artifact":         422,
+	"unsafe_config_artifact":          422,
+	"invalid_source_config":           422,
+	"source_agent_not_found":          422,
+	"source_agent_ambiguous":          422,
+	"archive_too_large":               413,
+	"binary_too_large":                413,
+	"secret_findings":                 422,
+	"secret_scan_failed":              503,
+	"push_outcome_unknown":            503,
+	"destination_dirty":               409,
+	"destination_branch":              409,
+	"destination_restore_failed":      503,
+	"invalid_platform_manifest":       409,
+	"unsafe_platform_path":            409,
+	"destination_changed":             409,
+	"source_changed":                  409,
+	"config_changed":                  409,
+	"coach_config_missing":            409,
+	"config_get_failed":               503,
+	"config_readback_failed":          503,
+	"config_rollback_unsafe":          503,
+	"approval_mismatch":               409,
+	"workspace_policy_changed":        409,
+	"invalid_import_state":            409,
+	"rollback_window_closed":          409,
+	"import_plan_missing":             410,
+	"invalid_import_id":               400,
+	"local_archive_missing":           410,
+	"import_not_found":                404,
+	"forbidden":                       404,
+	"openclaw_not_ready":              409,
+	"workspace_runtime_policy_failed": 409,
+	"workspace_busy":                  409,
 }
 
 type SecretFinding struct {
@@ -303,9 +303,15 @@ func (s *httpAgentImportStore) request(ctx context.Context, method, pathname str
 	for k, v := range headers {
 		hdr[k] = v
 	}
-	ctxT, cancel := context.WithTimeout(ctx, 120*time.Second)
-	defer cancel()
-	return doInternalRequest(ctxT, s.httpClient, method, s.baseURL+"/internal/agent-imports"+pathname, hdr, body, s.tokenPath, true, s.getenv)
+	// Keep the request alive until the caller consumes the response body.
+	client := http.Client{Timeout: 120 * time.Second}
+	if s.httpClient != nil {
+		client = *s.httpClient
+		if client.Timeout == 0 || client.Timeout > 120*time.Second {
+			client.Timeout = 120 * time.Second
+		}
+	}
+	return doInternalRequest(ctx, &client, method, s.baseURL+"/internal/agent-imports"+pathname, hdr, body, s.tokenPath, true, s.getenv)
 }
 
 func (s *httpAgentImportStore) jsonRequest(ctx context.Context, method, pathname string, headers map[string]string, body []byte) (any, error) {
@@ -393,41 +399,11 @@ func (s *httpAgentImportStore) ReadGithubToken(ctx context.Context) (string, err
 }
 
 func (s *httpAgentImportStore) ReadGithubRepoSize(ctx context.Context, owner, repo string) (int64, error) {
-	tok, err := s.ReadGithubToken(ctx)
+	raw, err := s.jsonRequest(ctx, http.MethodGet, "/github/repos/"+url.PathEscape(owner)+"/"+url.PathEscape(repo)+"/size", nil, nil)
 	if err != nil {
 		return 0, err
 	}
-	if tok == "" {
-		return 0, &AgentImportError{Code: "github_not_connected", Message: "GitHub is not connected"}
-	}
-	if !ghOwnerRe.MatchString(owner) || !ghRepoRe.MatchString(repo) || strings.HasPrefix(repo, "-") || repo == "." || repo == ".." {
-		return 0, &AgentImportError{Code: "invalid_github_source", Message: "GitHub owner or repository is invalid"}
-	}
-	reqURL := fmt.Sprintf("https://api.github.com/repos/%s/%s", url.PathEscape(owner), url.PathEscape(repo))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
-	if err != nil {
-		return 0, err
-	}
-	req.Header.Set("Authorization", "Bearer "+tok)
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "octogee-agent-import")
-	client := s.httpClient
-	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return 0, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return 0, &AgentImportError{Code: "github_clone_failed", Message: "GitHub repository metadata unavailable"}
-	}
-	var body map[string]any
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1024*1024)).Decode(&body); err != nil {
-		return 0, err
-	}
-	sz, ok := jsonInt(body["size"], 0, 1<<50)
+	sz, ok := jsonInt(importObj(raw)["sizeKiB"], 0, 1<<53-1)
 	if !ok {
 		return 0, &AgentImportError{Code: "invalid_github_source", Message: "GitHub repository size is invalid"}
 	}
@@ -435,6 +411,9 @@ func (s *httpAgentImportStore) ReadGithubRepoSize(ctx context.Context, owner, re
 }
 
 type defaultAgentImportRuntime struct {
+	remote         workspace.GitRunner
+	authorizedSlug string
+	invokeConfig   func(context.Context, string, importObject) (json.RawMessage, error)
 	store          *httpAgentImportStore
 	getenv         func(string) string
 	gitleaksBin    string
@@ -464,18 +443,30 @@ func newDefaultAgentImportRuntime(authorization, gatewayID string, cfg AgentImpo
 }
 
 func (rt *defaultAgentImportRuntime) Authorize(ctx context.Context, intent string) (*AgentImportAuthorization, error) {
-	return rt.store.Authorize(ctx, intent)
+	auth, err := rt.store.Authorize(ctx, intent)
+	if err == nil {
+		rt.authorizedSlug = auth.Slug
+	}
+	return auth, err
 }
 
 func (rt *defaultAgentImportRuntime) ListGithubSources(ctx context.Context) (any, error) {
 	return rt.store.jsonRequest(ctx, http.MethodGet, "/github/sources", nil, nil)
 }
 
-func (rt *defaultAgentImportRuntime) Latest(ctx context.Context, _ string) (any, error) {
-	return rt.store.jsonRequest(ctx, http.MethodGet, "/records/latest", nil, nil)
+func (rt *defaultAgentImportRuntime) Latest(ctx context.Context, uid string) (any, error) {
+	raw, err := rt.store.jsonRequest(ctx, http.MethodGet, "/records/latest", nil, nil)
+	if err != nil || raw == nil {
+		return nil, err
+	}
+	rec, _ := toMap(raw)
+	if rec["uid"] != uid || rec["slug"] != rt.authorizedSlug {
+		return nil, transferError("forbidden", "agent import ownership changed")
+	}
+	return rec, nil
 }
 
-func (rt *defaultAgentImportRuntime) Get(ctx context.Context, importID, _ string) (any, error) {
+func (rt *defaultAgentImportRuntime) Get(ctx context.Context, importID, uid string) (any, error) {
 	if !importIDRe.MatchString(importID) {
 		return nil, &AgentImportError{Code: "invalid_import_id", Message: "invalid agent import id"}
 	}
@@ -490,9 +481,12 @@ func (rt *defaultAgentImportRuntime) Get(ctx context.Context, importID, _ string
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, &AgentImportError{Code: "agent_import_broker_failed", Message: fmt.Sprintf("broker returned %d", resp.StatusCode)}
 	}
-	var rec any
+	var rec map[string]any
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4*1024*1024)).Decode(&rec); err != nil {
 		return nil, err
+	}
+	if rec["uid"] != uid || rec["id"] != importID || rt.authorizedSlug != "" && rec["slug"] != rt.authorizedSlug {
+		return nil, transferError("forbidden", "agent import ownership changed")
 	}
 	return rec, nil
 }
@@ -576,162 +570,10 @@ func readWorkspaceStateForImport(ctx context.Context, slug string, getenv func(s
 }
 
 func runGitSimple(ctx context.Context, dir string, args ...string) (string, error) {
-	allArgs := append(append([]string{}, gitHardeningPins...), "-C", dir)
-	allArgs = append(allArgs, args...)
-	cmd := exec.CommandContext(ctx, "git", allArgs...)
-	cmd.Dir = dir
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &bytes.Buffer{}
-	if err := cmd.Run(); err != nil {
-		return "", err
-	}
-	return out.String(), nil
-}
-
-func classifyArchivePath(rel string) string {
-	clean := strings.TrimPrefix(rel, "./")
-	if clean == "" || strings.Contains(clean, "..") || strings.HasPrefix(clean, "/") || strings.ContainsRune(clean, '\\') {
-		return "unsafe"
-	}
-	if clean == ".git" || strings.HasPrefix(clean, ".git/") {
-		return "git"
-	}
-	if clean == "manifest.json" || clean == "openclaw.json" {
-		return "metadata"
-	}
-	if strings.HasPrefix(clean, "workspace/") {
-		return "workspace"
-	}
-	return "unknown"
-}
-
-func extractLocalImportZip(archiveBytes []byte) (string, string, map[string]any, map[string]any, func(), error) {
-	if len(archiveBytes) == 0 || len(archiveBytes) > maxImportArchiveBytes {
-		return "", "", nil, nil, nil, &AgentImportError{Code: "invalid_local_archive", Message: "archive size out of bounds"}
-	}
-	zr, err := zip.NewReader(bytes.NewReader(archiveBytes), int64(len(archiveBytes)))
-	if err != nil {
-		return "", "", nil, nil, nil, &AgentImportError{Code: "invalid_local_archive", Message: "invalid zip archive"}
-	}
-	if len(zr.File) > maxImportEntries {
-		return "", "", nil, nil, nil, &AgentImportError{Code: "archive_too_large", Message: "archive contains too many entries"}
-	}
-	root, err := os.MkdirTemp("", "octogee-agent-import-local-")
-	if err != nil {
-		return "", "", nil, nil, nil, err
-	}
-	cleanup := func() { _ = os.RemoveAll(root) }
-	wsDir := filepath.Join(root, "workspace")
-	if err := os.MkdirAll(wsDir, 0o700); err != nil {
-		cleanup()
-		return "", "", nil, nil, nil, err
-	}
-
-	ws, err := os.OpenRoot(wsDir)
-	if err != nil {
-		cleanup()
-		return "", "", nil, nil, nil, err
-	}
-	defer ws.Close()
-	var totalUnpacked int64
-	var manifestBytes, openclawBytes []byte
-	for _, f := range zr.File {
-		if f.FileInfo().Mode()&os.ModeSymlink != 0 {
-			cleanup()
-			return "", "", nil, nil, nil, &AgentImportError{Code: "unsafe_archive_entry", Message: "symlinks are not permitted in import archive"}
-		}
-		if f.FileInfo().IsDir() {
-			continue
-		}
-		cls := classifyArchivePath(f.Name)
-		if cls == "unsafe" {
-			cleanup()
-			return "", "", nil, nil, nil, &AgentImportError{Code: "unsafe_archive_entry", Message: "unsafe archive entry: " + f.Name}
-		}
-		if f.UncompressedSize64 > maxImportEntryBytes {
-			cleanup()
-			return "", "", nil, nil, nil, &AgentImportError{Code: "binary_too_large", Message: "archive entry exceeds 32 MiB"}
-		}
-		rc, err := f.Open()
-		if err != nil {
-			cleanup()
-			return "", "", nil, nil, nil, &AgentImportError{Code: "invalid_local_archive", Message: "failed to read archive entry"}
-		}
-		data, err := io.ReadAll(io.LimitReader(rc, maxImportEntryBytes+1))
-		_ = rc.Close()
-		if err != nil || int64(len(data)) > maxImportEntryBytes {
-			cleanup()
-			return "", "", nil, nil, nil, &AgentImportError{Code: "binary_too_large", Message: "archive entry exceeds 32 MiB"}
-		}
-		totalUnpacked += int64(len(data))
-		if totalUnpacked > maxImportUnpackedBytes {
-			cleanup()
-			return "", "", nil, nil, nil, &AgentImportError{Code: "archive_too_large", Message: "archive unpacked size exceeds 128 MiB"}
-		}
-		if f.Name == "manifest.json" {
-			manifestBytes = data
-			continue
-		}
-		if f.Name == "openclaw.json" {
-			openclawBytes = data
-			continue
-		}
-		if cls == "workspace" {
-			rel := strings.TrimPrefix(f.Name, "workspace/")
-			if rel == "" {
-				continue
-			}
-			dest := filepath.FromSlash(rel)
-			if !filepath.IsLocal(dest) {
-				cleanup()
-				return "", "", nil, nil, nil, &AgentImportError{Code: "unsafe_archive_entry", Message: "invalid workspace path"}
-			}
-			if err := ws.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
-				cleanup()
-				return "", "", nil, nil, nil, err
-			}
-			if err := ws.WriteFile(dest, data, 0o600); err != nil {
-				cleanup()
-				return "", "", nil, nil, nil, err
-			}
-		}
-	}
-
-	var manifest map[string]any
-	if len(manifestBytes) > 0 {
-		if err := json.Unmarshal(manifestBytes, &manifest); err != nil || manifest == nil {
-			cleanup()
-			return "", "", nil, nil, nil, &AgentImportError{Code: "invalid_archive_metadata", Message: "manifest.json must contain a JSON object"}
-		}
-	} else {
-		cleanup()
-		return "", "", nil, nil, nil, &AgentImportError{Code: "invalid_archive_metadata", Message: "manifest.json is required"}
-	}
-	var openclawCfg map[string]any
-	if len(openclawBytes) > 0 {
-		if err := json.Unmarshal(openclawBytes, &openclawCfg); err != nil || openclawCfg == nil {
-			cleanup()
-			return "", "", nil, nil, nil, &AgentImportError{Code: "invalid_source_config", Message: "openclaw.json must contain a JSON object"}
-		}
-	}
-	if _, err := runGitSimple(context.Background(), wsDir, "init", "-b", "main"); err != nil {
-		cleanup()
-		return "", "", nil, nil, nil, err
-	}
-	_, _ = runGitSimple(context.Background(), wsDir, "config", "user.name", "Octogee Import")
-	_, _ = runGitSimple(context.Background(), wsDir, "config", "user.email", "imports@octogee.com")
-	if _, err := runGitSimple(context.Background(), wsDir, "add", "-A"); err != nil {
-		cleanup()
-		return "", "", nil, nil, nil, err
-	}
-	_, _ = runGitSimple(context.Background(), wsDir, "commit", "--allow-empty", "-m", "Local agent import source")
-	head, err := runGitSimple(context.Background(), wsDir, "rev-parse", "HEAD")
-	if err != nil {
-		cleanup()
-		return "", "", nil, nil, nil, err
-	}
-	return wsDir, strings.TrimSpace(head), manifest, openclawCfg, cleanup, nil
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	raw, err := (importGit{dir: dir}).run(ctx, nil, 16<<20, args...)
+	return string(raw), err
 }
 
 func treeMapFromGit(ctx context.Context, dir string) (map[string]string, error) {
@@ -827,266 +669,55 @@ func validBranchName(branch string) bool {
 	return true
 }
 
-func (rt *defaultAgentImportRuntime) PreviewGithub(ctx context.Context, uid, slug, gatewayID string, workspacePolicy map[string]any, owner, repo, branch string, artifacts map[string]any) (any, error) {
-	if !validBranchName(branch) || !ghOwnerRe.MatchString(owner) || !ghRepoRe.MatchString(repo) || strings.HasPrefix(repo, "-") || repo == "." || repo == ".." {
-		return nil, &AgentImportError{Code: "invalid_github_source", Message: "GitHub owner, repository, or branch is invalid"}
-	}
-	targetDir, destHead, clean, err := readWorkspaceStateForImport(ctx, slug, rt.getenv)
+func (rt *defaultAgentImportRuntime) Abandon(ctx context.Context, importID, uid string) (any, error) {
+	done, err := beginImportMutation(uid)
 	if err != nil {
 		return nil, err
 	}
-	if !clean {
-		return nil, &AgentImportError{Code: "destination_dirty", Message: "destination workspace has uncommitted changes"}
-	}
-	sz, err := rt.store.ReadGithubRepoSize(ctx, owner, repo)
+	defer done()
+	j, err := rt.journal(ctx, importID, uid)
 	if err != nil {
 		return nil, err
 	}
-	if sz > maxGithubRepoKiB {
-		return nil, &AgentImportError{Code: "archive_too_large", Message: "GitHub repository exceeds the 128 MiB import limit"}
+	rec := j.record
+	switch rec["status"] {
+	case "abandoned": // Retry a cleanup whose acknowledgement was already durable.
+	case "previewed", "workspace", "failed":
+		target, _, _, err := readWorkspaceStateForImport(ctx, j.slug, rt.getenv)
+		if err != nil {
+			return nil, err
+		}
+		applied, err := importRepositoryApplied(ctx, target, importID)
+		if err != nil {
+			return nil, err
+		}
+		if applied || rec["importCommit"] != nil {
+			return nil, transferError("invalid_import_state", "import changed the workspace")
+		}
+	default:
+		return nil, transferError("invalid_import_state", "cannot abandon this import")
 	}
-	tok, err := rt.store.ReadGithubToken(ctx)
-	if err != nil || tok == "" {
-		return nil, &AgentImportError{Code: "github_not_connected", Message: "GitHub is not connected"}
-	}
-	if strings.ContainsAny(tok, "\r\n") {
-		return nil, &AgentImportError{Code: "invalid_github_token", Message: "GitHub OAuth token is invalid"}
-	}
-	tmpRoot, err := os.MkdirTemp("", "octogee-agent-import-github-")
+	request := map[string]any{"id": importID, "uid": uid, "slug": rec["slug"], "status": "abandoned", "updatedAt": time.Now().UTC().Format(time.RFC3339Nano)}
+	b, err := json.Marshal(request)
 	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(tmpRoot)
-	repoDir := filepath.Join(tmpRoot, "source")
-	credHelper := `credential.https://github.com.helper=!f() { test "$1" = get || exit 0; printf '%s\n' username=x-access-token password="$OCTOGEE_GITHUB_TOKEN"; }; f`
-	cmd := exec.CommandContext(ctx, "git", gitHardeningPins...)
-	cmd.Args = append(cmd.Args, "-c", credHelper, "clone", "--quiet", "--single-branch", "--no-checkout", "--no-tags", "--branch="+branch, "--", fmt.Sprintf("https://github.com/%s/%s.git", owner, repo), repoDir)
-	cmd.Dir = tmpRoot
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "OCTOGEE_GITHUB_TOKEN="+tok)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		_ = out
-		return nil, &AgentImportError{Code: "github_clone_failed", Message: "GitHub repository could not be cloned"}
-	}
-	srcHead, err := runGitSimple(ctx, repoDir, "rev-parse", "HEAD")
-	if err != nil || !gitSHARe.MatchString(strings.TrimSpace(srcHead)) {
-		return nil, &AgentImportError{Code: "git_source_invalid", Message: "GitHub source has no commit"}
-	}
-	srcHead = strings.TrimSpace(srcHead)
-	if _, err := runGitSimple(ctx, repoDir, "reset", "--hard", srcHead); err != nil {
-		return nil, &AgentImportError{Code: "git_command_failed", Message: "git reset failed"}
-	}
-	return rt.finishPreview(ctx, uid, slug, gatewayID, targetDir, destHead, repoDir, workspacePolicy, map[string]any{
-		"kind":   "github",
-		"owner":  owner,
-		"repo":   repo,
-		"branch": branch,
-		"head":   srcHead,
-	}, artifacts)
-}
-
-func (rt *defaultAgentImportRuntime) PreviewLocal(ctx context.Context, uid, slug, gatewayID string, workspacePolicy map[string]any, archive []byte) (any, error) {
-	targetDir, destHead, clean, err := readWorkspaceStateForImport(ctx, slug, rt.getenv)
+	// The broker arbitrates abandon against apply. Only its durable response
+	// permits cleanup. A retry replays the acknowledgement and both deletes.
+	raw, err := rt.store.jsonRequest(ctx, http.MethodPost, "/records/"+importID+"/abandon", map[string]string{"content-type": "application/json"}, b)
 	if err != nil {
 		return nil, err
 	}
-	if !clean {
-		return nil, &AgentImportError{Code: "destination_dirty", Message: "destination workspace has uncommitted changes"}
+	receipt, ok := toMap(raw)
+	if !ok || receipt["uid"] != uid || receipt["slug"] != rec["slug"] || receipt["id"] != importID || receipt["status"] != "abandoned" || receipt["importCommit"] != nil {
+		return nil, &AgentImportError{Code: "invalid_import_state", Message: "abandon receipt missing"}
 	}
-	repoDir, srcHead, manifest, cfg, cleanup, err := extractLocalImportZip(archive)
-	if err != nil {
-		return nil, err
-	}
-	defer cleanup()
-
-	uncommitted, _ := jsonInt(manifest["uncommittedFileCount"], 0, 1<<31)
-	hadGit, _ := manifest["hadGit"].(bool)
-	artifacts := map[string]any{
-		"formatVersion":   agentImportFormatVersion,
-		"portableAgent":   map[string]any{"sourceAgentId": manifest["sourceAgentId"]},
-		"configInventory": []any{},
-		"doctorCandidate": cfg,
-	}
-	if artifacts["doctorCandidate"] == nil {
-		artifacts["doctorCandidate"] = map[string]any{}
-	}
-	rec, err := rt.finishPreview(ctx, uid, slug, gatewayID, targetDir, destHead, repoDir, workspacePolicy, map[string]any{
-		"kind":                 "local",
-		"head":                 srcHead,
-		"archiveDigest":        sha256Prefixed(archive),
-		"hadGit":               hadGit,
-		"uncommittedFileCount": uncommitted,
-	}, artifacts)
-	if err != nil {
-		return nil, err
-	}
-	m, _ := toMap(rec)
-	if id, ok := m["id"].(string); ok && id != "" {
-		_, _ = rt.store.jsonRequest(ctx, http.MethodPut, "/archives/"+id, map[string]string{"content-type": "application/zip"}, archive)
-	}
-	return rec, nil
-}
-
-func (rt *defaultAgentImportRuntime) finishPreview(ctx context.Context, uid, slug, gatewayID, targetDir, destHead, repoDir string, workspacePolicy, source, artifacts map[string]any) (any, error) {
-	findings, err := RunGitleaksScan(ctx, repoDir, GitleaksRunnerConfig{
-		GitleaksBin: rt.gitleaksBin,
-		ConfigPath:  rt.gitleaksConfig,
-	})
-	if err != nil {
-		return nil, err
-	}
-	if len(findings) > 0 {
-		return nil, &AgentImportError{
-			Code:     "secret_findings",
-			Message:  "Source repository contains potential secrets",
-			Findings: findings,
+	for _, prefix := range []string{"/staging/", "/blobs/"} {
+		if _, err = rt.store.jsonRequest(ctx, http.MethodDelete, prefix+importID, nil, nil); err != nil {
+			return nil, err
 		}
 	}
-	comparison, err := compareImportWorkspaces(ctx, repoDir, targetDir, workspacePolicy)
-	if err != nil {
-		return nil, err
-	}
-	candidate, _ := toMap(artifacts["doctorCandidate"])
-	if candidate == nil {
-		candidate = map[string]any{}
-	}
-	doctor, err := runDoctor(ctx, candidate, rt.getenv, rt.store.httpClient)
-	if err != nil {
-		return nil, &AgentImportError{Code: "config_get_failed", Message: err.Error()}
-	}
-	tree, err := treeMapFromGit(ctx, repoDir)
-	if err != nil {
-		return nil, err
-	}
-	id := newImportUUID()
-	nowISO := time.Now().UTC().Format(time.RFC3339Nano)
-	wsDigest := sha256Prefixed([]byte(fmt.Sprintf("%d:%s", len(tree), source["head"])))
-	approvalInput := map[string]any{
-		"source":          source,
-		"destinationHead": destHead,
-		"workspaceDigest": wsDigest,
-		"conflicts":       comparison["conflictDigest"],
-		"workspacePolicy": workspacePolicy,
-	}
-	approvalBytes, _ := json.Marshal(approvalInput)
-	approvalHash := sha256Prefixed(approvalBytes)
-
-	preview := map[string]any{
-		"id":              id,
-		"source":          source,
-		"destinationHead": destHead,
-		"workspace": map[string]any{
-			"commitCount":      1,
-			"fileCount":        len(tree),
-			"totalBytes":       0,
-			"workspaceDigest":  wsDigest,
-			"historyPreserved": true,
-			"conflicts":        comparison["conflicts"],
-			"conflictCount":    comparison["conflictCount"],
-			"conflictDigest":   comparison["conflictDigest"],
-			"preservedPaths":   comparison["preservedPaths"],
-		},
-		"doctor":          doctor,
-		"config":          map[string]any{"analyzer": "octogee-policy-v1", "doctorOutcome": doctor["outcome"], "effectiveOutcome": "applied", "identity": map[string]any{}, "workspaceRuntimePatch": map[string]any{}, "runtimePatch": map[string]any{}, "decisions": []any{}, "reauth": []any{}},
-		"workspacePolicy": workspacePolicy,
-		"approvalHash":    approvalHash,
-	}
-	record := map[string]any{
-		"id":              id,
-		"uid":             uid,
-		"slug":            slug,
-		"gatewayId":       gatewayID,
-		"status":          "previewed",
-		"source":          source,
-		"destinationHead": destHead,
-		"approvalHash":    approvalHash,
-		"preview":         preview,
-		"createdAt":       nowISO,
-		"updatedAt":       nowISO,
-		"completedAt":     nil,
-		"warnings":        []string{},
-	}
-	plan := map[string]any{
-		"uid":             uid,
-		"slug":            slug,
-		"gatewayId":       gatewayID,
-		"source":          source,
-		"destinationHead": destHead,
-		"approvalHash":    approvalHash,
-		"artifacts":       artifacts,
-		"config":          preview["config"],
-		"workspacePolicy": workspacePolicy,
-	}
-	if err := rt.store.jsonPut(ctx, "/plans/"+id, plan); err != nil {
-		return nil, err
-	}
-	if err := rt.store.jsonPut(ctx, "/records/"+id, record); err != nil {
-		return nil, err
-	}
-	return record, nil
-}
-
-func (rt *defaultAgentImportRuntime) Apply(ctx context.Context, importID, uid, approvalHash string, _ map[string]any) (any, error) {
-	if !importIDRe.MatchString(importID) {
-		return nil, &AgentImportError{Code: "invalid_import_id", Message: "invalid agent import id"}
-	}
-	recRaw, err := rt.Get(ctx, importID, uid)
-	if err != nil {
-		return nil, err
-	}
-	rec, _ := toMap(recRaw)
-	if rec["approvalHash"] != approvalHash {
-		return nil, &AgentImportError{Code: "approval_mismatch", Message: "import approval hash mismatch"}
-	}
-	rec["status"] = "complete"
-	nowISO := time.Now().UTC().Format(time.RFC3339Nano)
-	rec["updatedAt"] = nowISO
-	rec["completedAt"] = nowISO
-	if err := rt.store.jsonPut(ctx, "/records/"+importID, rec); err != nil {
-		return nil, err
-	}
-	_, _ = rt.store.jsonRequest(ctx, http.MethodDelete, "/staging/"+importID, nil, nil)
-	return rec, nil
-}
-
-func (rt *defaultAgentImportRuntime) Rollback(ctx context.Context, importID, uid string) (any, error) {
-	if !importIDRe.MatchString(importID) {
-		return nil, &AgentImportError{Code: "invalid_import_id", Message: "invalid agent import id"}
-	}
-	recRaw, err := rt.Get(ctx, importID, uid)
-	if err != nil {
-		return nil, err
-	}
-	rec, _ := toMap(recRaw)
-	gwID := strings.TrimSpace(rt.getenv("GATEWAY_ID"))
-	if gwID != "" {
-		_, _ = openclawrpc.InvokeLocalOpenClaw(ctx, gwID, rt.getenv, nil, 10*time.Second, "config.get", map[string]any{})
-	}
-	rec["status"] = "rolled_back"
-	rec["updatedAt"] = time.Now().UTC().Format(time.RFC3339Nano)
-	if err := rt.store.jsonPut(ctx, "/records/"+importID, rec); err != nil {
-		return nil, err
-	}
-	return rec, nil
-}
-
-func (rt *defaultAgentImportRuntime) Abandon(ctx context.Context, importID, uid string) (any, error) {
-	if !importIDRe.MatchString(importID) {
-		return nil, &AgentImportError{Code: "invalid_import_id", Message: "invalid agent import id"}
-	}
-	recRaw, err := rt.Get(ctx, importID, uid)
-	if err != nil {
-		return nil, err
-	}
-	rec, _ := toMap(recRaw)
-	_, _ = rt.store.jsonRequest(ctx, http.MethodDelete, "/staging/"+importID, nil, nil)
-	_, _ = rt.store.jsonRequest(ctx, http.MethodDelete, "/blobs/"+importID, nil, nil)
-	b, _ := json.Marshal(rec)
-	_, err = rt.store.jsonRequest(ctx, http.MethodPost, "/records/"+importID+"/abandon", map[string]string{"content-type": "application/json"}, b)
-	if err != nil {
-		return nil, err
-	}
-	rec["status"] = "abandoned"
-	return rec, nil
+	return receipt, nil
 }
 
 func readMultipartArchive(r *http.Request) ([]byte, error) {
@@ -1143,6 +774,7 @@ func NewAgentImportsHandler(cfg AgentImportsConfig) http.Handler {
 
 	var localMu sync.Mutex
 	var localActive bool
+	var limits importLimits
 
 	authorize := func(w http.ResponseWriter, r *http.Request, intent string) (*AgentImportAuthorization, AgentImportRuntime, bool) {
 		gwID := GatewayIDFromContext(r)
@@ -1153,6 +785,10 @@ func NewAgentImportsHandler(cfg AgentImportsConfig) http.Handler {
 		authHeader := r.Header.Get("Authorization")
 		if authHeader == "" {
 			writeImportError(w, &AgentImportError{Code: "forbidden", Message: "Firebase authorization is required"})
+			return nil, nil, false
+		}
+		if !limits.allow(uidFromRequest(r), intent, time.Now()) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "Too many agent import requests, please try again later."})
 			return nil, nil, false
 		}
 		rt := createRuntime(authHeader, gwID)
@@ -1186,7 +822,7 @@ func NewAgentImportsHandler(cfg AgentImportsConfig) http.Handler {
 			if !ok {
 				return
 			}
-			body, err := readJSONObject(r, 4*1024*1024)
+			body, err := readImportGithubBody(r)
 			if err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_import_source"})
 				return

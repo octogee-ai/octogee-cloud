@@ -2,6 +2,7 @@ package fleetbroker
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -66,9 +67,8 @@ func anchorCall(t *testing.T, store FleetBrokerStore, b middleware.BoundTenant, 
 	return postFleet(t, deps, b, path, string(raw), status)
 }
 
-// Mirrors fleet-broker-client.ts readAgentAnchors({slug,migrationId}) and
-// agent-anchor-record.ts reportAgentAnchors({uid,slug,...,migration}).
-func TestPostgresProvisionerMigrationAnchors(t *testing.T) {
+func postgresHandoff(t *testing.T, isolated bool) (*PlatformStateFleetStore, middleware.BoundTenant, middleware.BoundTenant, agentRow, agentRow) {
+	t.Helper()
 	if os.Getenv("OCTOGEE_TEST_POSTGRES_DSN") == "" {
 		t.Skip("requires disposable PostgreSQL")
 	}
@@ -83,35 +83,77 @@ func TestPostgresProvisionerMigrationAnchors(t *testing.T) {
 	check(err)
 	pool, err := platformstate.NewPool(ctx, settings, "migration-anchor-fixture")
 	check(err)
-	defer pool.Close()
+	t.Cleanup(pool.Close)
 	schema := fmt.Sprintf("migration_anchors_test_%d", time.Now().UnixNano())
 	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fixture"})
 	check(err)
-	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
+	t.Cleanup(func() { _, err := pool.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE"); check(err) })
 	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
 	store := &PlatformStateFleetStore{Store: db}
 	f, src, dst := migrationFixture()
 	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: "u1", CreatedAt: int64(1)}))
 	check(db.Users.Admit(ctx, "u1", platformstate.AdmitUserInput{Slug: "alice", Persona: recoveryObject{}, CreatedAt: int64(1), ProvisioningStartedAt: int64(2)}))
-	for gw := range f.roots {
-		check(db.Gateways.CreateRoot(ctx, recoveryObject{"gatewayId": gw, "createdAt": int64(1), "createdBy": "op", "updatedAt": int64(1), "updatedBy": "op", "latestRelease": 1, "desiredRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
-		check(db.FleetRegistry.Create(ctx, recoveryObject{"gatewayId": gw, "release": 1, "lifecycle": "serving", "createdAt": int64(1), "runtime": "cluster", "helm": recoveryObject{}, "heartbeat": recoveryObject{}, "lastError": recoveryObject{}}))
+	a := f.assignments[src.GatewayID][0]
+	if isolated {
+		src.GatewayID = "alice-s-12345678"
+		src.PodName = "octogee-gateway-" + src.GatewayID + "-6d9b7bbd6-qqq4p"
+		src.PodUID = "335be102-0000-0000-0000-000000000000"
+		src.OwnerUID = "u1"
+		f.operation.Input["fromGatewayId"] = src.GatewayID
+		a.GatewayID, a.State, a.UpdatedByOperationID = src.GatewayID, "serving", nil
+	}
+	for _, gw := range []string{src.GatewayID, dst.GatewayID} {
+		root := recoveryObject{"gatewayId": gw, "createdAt": int64(1), "createdBy": "op", "updatedAt": int64(1), "updatedBy": "op", "latestRelease": 1, "desiredRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}
+		runtime := recoveryObject{"gatewayId": gw, "release": 1, "lifecycle": "serving", "createdAt": int64(1), "runtime": "cluster", "helm": recoveryObject{}, "heartbeat": recoveryObject{}, "lastError": recoveryObject{}}
+		if isolated && gw == src.GatewayID {
+			root["gatewayClass"], root["ownerUid"], root["builderSlug"], root["liveRelease"] = "isolated", src.OwnerUID, "alice", 1
+			runtime["kubernetes"] = recoveryObject{"observedAt": 990000, "status": "ready", "totalPods": 1, "pods": []any{recoveryObject{"name": src.PodName, "uid": src.PodUID}}}
+		}
+		check(db.Gateways.CreateRoot(ctx, root))
+		check(db.FleetRegistry.Create(ctx, runtime))
 	}
 	check(db.Journal.CreateOperation(ctx, recoveryObject{"id": "test", "status": "running", "kind": "migrate-user", "createdAt": int64(3), "createdBy": "fixture", "startedAt": int64(800000), "input": f.operation.Input}))
 	check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "fixture"}, func(tx *platformstate.Store) error {
-		if err := tx.Gateways.CreateAssignment(ctx, f.assignments["shared-a"][0]); err != nil {
+		if err := tx.Gateways.CreateAssignment(ctx, a); err != nil {
 			return err
 		}
-		return tx.Users.SetGatewayMirror(ctx, "u1", recoveryObject{"gatewayId": "shared-a", "gatewayAssignedAt": int64(3)}, nil)
+		return tx.Users.SetGatewayMirror(ctx, "u1", recoveryObject{"gatewayId": src.GatewayID, "gatewayAssignedAt": int64(3)}, nil)
 	}))
 	check(db.Users.SetFence(ctx, "u1", "migration", f.users["u1"].Fences.Migration, nil))
 	row := f.rows[0]
+	row.GatewayID = &src.GatewayID
 	check(db.AgentStores.Put(ctx, "u1", row))
 	project := row
 	project.AgentID = "octogee-alice-proj-app1-coach"
 	project.StoreID = "22222222-aaaa-bbbb-cccc-dddddddddddd"
 	project.Schema = "project"
 	check(db.AgentStores.Put(ctx, "u1", project))
+	return store, src, dst, row, project
+}
+func TestPostgresBuilderReturn(t *testing.T) {
+	store, src, dst, row, project := postgresHandoff(t, true)
+	read := recoveryObject{"migrationId": "mig-test", "uid": "u1"}
+	got := anchorCall(t, store, src, read, 200)
+	if !sameRecoveryValue(got["anchors"], []any{anchorWire(row), anchorWire(project)}) {
+		t.Fatal(got)
+	}
+	anchorCall(t, store, dst, read, 403)
+	src.PodUID = "335be102-0000-0000-0000-000000000001"
+	anchorCall(t, store, src, read, 403)
+}
+
+// Mirrors fleet-broker-client.ts readAgentAnchors({slug,migrationId}) and
+// agent-anchor-record.ts reportAgentAnchors({uid,slug,...,migration}).
+func TestPostgresProvisionerMigrationAnchors(t *testing.T) {
+	store, src, dst, row, project := postgresHandoff(t, false)
+	db := store.Store
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	read := recoveryObject{"migrationId": "mig-test"}
 	result := anchorCall(t, store, dst, read, 200)
 	m := asObject(result["migration"])
@@ -253,4 +295,31 @@ func TestMigrationAnchorsSurge(t *testing.T) {
 	anchorCall(t, f, next, read, 200)
 	f.rows[0].AssignmentEpoch = nil
 	anchorCall(t, f, src, recoveryObject{"uid": "u1"}, 409)
+}
+
+func TestBuilderReturnPreSync(t *testing.T) {
+	f, src, dst := migrationFixture()
+	user, root := f.users["u1"], f.roots[src.GatewayID]
+	root.GatewayClass, root.OwnerUID, root.BuilderSlug, root.LiveRelease = "isolated", &user.UID, user.Slug, &root.DesiredRelease
+	root.Allocation = &platformstate.IsolatedGatewayAllocation{Kind: "disposable-builder", LeaseID: "lease", Generation: 2, ClaimedByUID: user.UID}
+	marker := user.Fences.Migration
+	a := &f.assignments[src.GatewayID][0]
+	a.State = "serving"
+	a.UpdatedByOperationID = nil
+	marker["state"], marker["phase"] = "preparing", "preparing"
+	read := recoveryObject{"migrationId": "mig-test", "uid": user.UID}
+	anchorCall(t, f, src, read, 200)
+	anchorCall(t, f, dst, read, 403)
+	marker["phase"] = "transferring"
+	anchorCall(t, f, src, read, 403)
+	delete(marker, "phase")
+	anchorCall(t, f, src, read, 200)
+	marker["operationId"] = "other"
+	anchorCall(t, f, src, read, 403)
+	marker["operationId"] = "test"
+	a.State = "quiescing"
+	a.UpdatedByOperationID = &f.operation.ID
+	anchorCall(t, f, src, read, 403)
+	marker["state"] = "moving"
+	anchorCall(t, f, src, read, 200)
 }

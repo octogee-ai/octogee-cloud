@@ -229,51 +229,22 @@ func MintOwnerControlUILaunch(ctx context.Context, store UserGatewaysStore, uid,
 	if !ControlUIAccessEnabled(root) {
 		return OwnerControlUILaunchResult{Kind: "capability-disabled"}, nil
 	}
-	if !controlUIReady(ctx, store, root) {
-		return OwnerControlUILaunchResult{Kind: "not-ready"}, nil
-	}
-	ticket, expiresAt, err := MintOpenClawControlTicket(ctx, store, uid, gwID, *user.Slug, gwID, now)
+	grant, err := issueLaunch(ctx, store, GatewayWorkspaceScope{GatewayID: gwID, WorkspaceSlug: *user.Slug, OwnerUID: uid}, uid, "", now)
 	if err != nil {
 		return OwnerControlUILaunchResult{}, err
+	}
+	if grant.refusal == "not-found" {
+		grant.refusal = "not-owner"
+	}
+	if grant.refusal != "" {
+		return OwnerControlUILaunchResult{Kind: grant.refusal}, nil
 	}
 	base := strings.TrimRight(strings.TrimSpace(apiPublicURL), "/")
 	return OwnerControlUILaunchResult{
 		Kind:      "launch",
-		LaunchURL: base + "/g/" + gwID + "/openclaw/launch/" + ticket,
-		ExpiresAt: expiresAt,
+		LaunchURL: base + "/g/" + gwID + "/openclaw/launch/" + grant.ticket,
+		ExpiresAt: grant.expiresAt,
 	}, nil
-}
-
-func controlUIReady(ctx context.Context, store UserGatewaysStore, root *platformstate.GatewayRoot) bool {
-	if root == nil || root.DesiredStatus != "running" || root.LiveRelease == nil {
-		return false
-	}
-	if root.DesiredRelease != *root.LiveRelease {
-		if root.OwnerUID == nil {
-			return false
-		}
-		assign, err := store.GetGatewayAssignment(ctx, root.GatewayID, *root.OwnerUID)
-		if err != nil || assign == nil || assign.State != "serving" {
-			return false
-		}
-	}
-	rel, err := store.GetGatewayRelease(ctx, root.GatewayID, *root.LiveRelease)
-	if err != nil || rel == nil {
-		return false
-	}
-	reg, err := store.GetFleetRegistry(ctx, root.GatewayID)
-	if err != nil || reg == nil || reg.Heartbeat == nil {
-		return false
-	}
-	if oc, ok := reg.Heartbeat["openclaw"].(map[string]any); ok {
-		if ready, ok := oc["ready"].(bool); ok {
-			return ready
-		}
-	}
-	if status, _ := reg.Heartbeat["status"].(string); status == "ready" || status == "healthy" {
-		return true
-	}
-	return true
 }
 
 func NewUserGatewaysHandler(deps UserGatewaysDeps) http.Handler {
@@ -390,22 +361,29 @@ func NewUserGatewaysHandler(deps UserGatewaysDeps) http.Handler {
 				return
 			}
 		}
-		if !controlUIReady(r.Context(), deps.Store, root) {
-			server.WriteJSON(w, http.StatusConflict, map[string]any{"error": "gateway-not-ready", "retryable": true})
-			return
-		}
 		if apiOrigin == "" {
 			server.WriteError(w, http.StatusServiceUnavailable, "api_public_url_missing")
 			return
 		}
-		ticket, expiresAt, err := MintOpenClawControlTicket(r.Context(), deps.Store, user.UID, gatewayID, scope.WorkspaceSlug, gatewayID, nowFn())
+		grant, err := issueLaunch(r.Context(), deps.Store, *scope, user.UID, sizingKey, nowFn())
 		if err != nil {
 			server.WriteError(w, http.StatusInternalServerError, "ticket_mint_failed")
 			return
 		}
+		switch grant.refusal {
+		case "not-found":
+			server.WriteError(w, 404, grant.refusal)
+			return
+		case "capability-disabled":
+			server.WriteError(w, 403, grant.refusal)
+			return
+		case "not-ready":
+			server.WriteJSON(w, 409, map[string]any{"error": "gateway-not-ready", "retryable": true})
+			return
+		}
 		server.WriteJSON(w, http.StatusCreated, map[string]any{
-			"launchUrl": apiOrigin + "/g/" + gatewayID + "/openclaw/launch/" + ticket,
-			"expiresAt": expiresAt,
+			"launchUrl": apiOrigin + "/g/" + gatewayID + "/openclaw/launch/" + grant.ticket,
+			"expiresAt": grant.expiresAt,
 		})
 	})
 

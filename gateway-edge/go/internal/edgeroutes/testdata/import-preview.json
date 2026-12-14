@@ -1,0 +1,324 @@
+{
+  "request": {
+    "owner": "org",
+    "repo": "demo",
+    "branch": "main",
+    "artifacts": {
+      "formatVersion": 1,
+      "portableAgent": {
+        "sourceAgentId": "coach",
+        "sourceOpenClawVersion": "2026.12.1",
+        "name": "Ada <alpha>",
+        "persona": "Kind & concise",
+        "identity": {
+          "name": "helper",
+          "emoji": "🚲"
+        },
+        "heartbeat": {
+          "every": "1h",
+          "activeHours": {
+            "start": "09:00",
+            "end": "17:00"
+          },
+          "lightContext": false
+        },
+        "bootstrapMaxChars": 768,
+        "thinkingDefault": "low",
+        "timeoutSeconds": 20,
+        "requestedModel": {
+          "primary": "test/demo",
+          "fallbacks": [
+            "test/backup"
+          ]
+        }
+      },
+      "configInventory": [
+        {
+          "path": "agents.defaults.thinkingDefault",
+          "valueType": "string",
+          "classification": "unknown",
+          "sourceAgent": false
+        },
+        {
+          "path": "agents.defaults.timeoutSeconds",
+          "valueType": "number",
+          "classification": "unknown",
+          "sourceAgent": false
+        },
+        {
+          "path": "agents.list[0].bootstrapMaxChars",
+          "valueType": "number",
+          "classification": "customer",
+          "sourceAgent": true
+        },
+        {
+          "path": "agents.list[0].heartbeat.activeHours.end",
+          "valueType": "string",
+          "classification": "customer",
+          "sourceAgent": true
+        },
+        {
+          "path": "agents.list[0].heartbeat.activeHours.start",
+          "valueType": "string",
+          "classification": "customer",
+          "sourceAgent": true
+        },
+        {
+          "path": "agents.list[0].heartbeat.every",
+          "valueType": "string",
+          "classification": "customer",
+          "sourceAgent": true
+        },
+        {
+          "path": "agents.list[0].heartbeat.lightContext",
+          "valueType": "boolean",
+          "classification": "customer",
+          "sourceAgent": true
+        },
+        {
+          "path": "agents.list[0].id",
+          "valueType": "string",
+          "classification": "customer",
+          "sourceAgent": true
+        },
+        {
+          "path": "agents.list[0].identity.emoji",
+          "valueType": "string",
+          "classification": "customer",
+          "sourceAgent": true
+        },
+        {
+          "path": "agents.list[0].identity.name",
+          "valueType": "string",
+          "classification": "customer",
+          "sourceAgent": true
+        },
+        {
+          "path": "agents.list[0].model.fallbacks[0]",
+          "valueType": "string",
+          "classification": "customer",
+          "sourceAgent": true
+        },
+        {
+          "path": "agents.list[0].model.primary",
+          "valueType": "string",
+          "classification": "customer",
+          "sourceAgent": true
+        },
+        {
+          "path": "agents.list[0].name",
+          "valueType": "string",
+          "classification": "customer",
+          "sourceAgent": true
+        },
+        {
+          "path": "agents.list[0].persona",
+          "valueType": "string",
+          "classification": "customer",
+          "sourceAgent": true
+        },
+        {
+          "path": "channels.github.enabled",
+          "valueType": "boolean",
+          "classification": "platform",
+          "sourceAgent": false
+        },
+        {
+          "path": "meta.lastTouchedVersion",
+          "valueType": "string",
+          "classification": "unknown",
+          "sourceAgent": false
+        },
+        {
+          "path": "other",
+          "valueType": "boolean",
+          "classification": "unknown",
+          "sourceAgent": false
+        }
+      ],
+      "doctorCandidate": {
+        "meta": {
+          "lastTouchedVersion": "2026.12.1"
+        },
+        "agents": {
+          "defaults": {
+            "thinkingDefault": "low",
+            "timeoutSeconds": 20
+          },
+          "list": [
+            {
+              "id": "coach",
+              "name": "Ada <alpha>",
+              "identity": {
+                "name": "helper",
+                "emoji": "🚲"
+              },
+              "persona": "Kind & concise",
+              "heartbeat": {
+                "every": "1h",
+                "activeHours": {
+                  "start": "09:00",
+                  "end": "17:00"
+                },
+                "lightContext": false
+              },
+              "bootstrapMaxChars": 768,
+              "model": {
+                "primary": "test/demo",
+                "fallbacks": [
+                  "test/backup"
+                ]
+              }
+            }
+          ]
+        }
+      }
+    },
+    "workspacePolicy": {
+      "preserveConvergedContextFiles": true
+    }
+  },
+  "preview": {
+    "source": {
+      "kind": "github",
+      "owner": "org",
+      "repo": "demo",
+      "branch": "main",
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "destinationHead": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "workspace": {
+      "commitCount": 2,
+      "fileCount": 3,
+      "totalBytes": 400,
+      "workspaceDigest": "sha256:workspace",
+      "historyPreserved": true,
+      "conflicts": [],
+      "conflictCount": 0,
+      "conflictDigest": "sha256:conflict",
+      "preservedPaths": []
+    },
+    "doctor": {
+      "outcome": "unchanged",
+      "doctorVersion": "test",
+      "changedPaths": [],
+      "diagnostics": []
+    },
+    "config": {
+      "analyzer": "octogee-policy-v1",
+      "doctorOutcome": "unchanged",
+      "effectiveOutcome": "applied",
+      "identity": {
+        "name": "Ada <alpha>",
+        "persona": "Kind & concise",
+        "emoji": "🚲"
+      },
+      "workspaceRuntimePatch": {
+        "skipBootstrap": false
+      },
+      "runtimePatch": {
+        "bootstrapMaxChars": 768,
+        "thinkingDefault": "low",
+        "timeoutSeconds": 20
+      },
+      "decisions": [
+        {
+          "path": "identity.name",
+          "disposition": "apply",
+          "reason": "portable identity field"
+        },
+        {
+          "path": "identity.persona",
+          "disposition": "apply",
+          "reason": "portable identity field"
+        },
+        {
+          "path": "identity.emoji",
+          "disposition": "apply",
+          "reason": "portable identity field"
+        },
+        {
+          "path": "bootstrapMaxChars",
+          "disposition": "apply",
+          "reason": "validated by current OpenClaw doctor"
+        },
+        {
+          "path": "thinkingDefault",
+          "disposition": "apply",
+          "reason": "validated by current OpenClaw doctor"
+        },
+        {
+          "path": "timeoutSeconds",
+          "disposition": "apply",
+          "reason": "validated by current OpenClaw doctor"
+        },
+        {
+          "path": "heartbeat.every",
+          "disposition": "manual_review",
+          "reason": "Legacy heartbeat settings belong to native Doctor and ordinary Automations; this workspace import does not transfer schedules. Recreate the schedule through the Octogee agent."
+        },
+        {
+          "path": "heartbeat.activeHours.start",
+          "disposition": "manual_review",
+          "reason": "Legacy heartbeat settings belong to native Doctor and ordinary Automations; this workspace import does not transfer schedules. Recreate the schedule through the Octogee agent."
+        },
+        {
+          "path": "heartbeat.activeHours.end",
+          "disposition": "manual_review",
+          "reason": "Legacy heartbeat settings belong to native Doctor and ordinary Automations; this workspace import does not transfer schedules. Recreate the schedule through the Octogee agent."
+        },
+        {
+          "path": "heartbeat.lightContext",
+          "disposition": "manual_review",
+          "reason": "Legacy heartbeat settings belong to native Doctor and ordinary Automations; this workspace import does not transfer schedules. Recreate the schedule through the Octogee agent."
+        },
+        {
+          "path": "skipBootstrap",
+          "disposition": "apply",
+          "reason": "OpenClaw converges house-only context files"
+        },
+        {
+          "path": "model.primary",
+          "disposition": "reauth_then_apply",
+          "reason": "model selection requires a new Octogee credential"
+        },
+        {
+          "path": "model.fallbacks",
+          "disposition": "reauth_then_apply",
+          "reason": "fallback models require new Octogee credentials"
+        },
+        {
+          "path": "agents.defaults.thinkingDefault",
+          "disposition": "drop_unsupported",
+          "reason": "field is not in the portable allowlist"
+        },
+        {
+          "path": "agents.defaults.timeoutSeconds",
+          "disposition": "drop_unsupported",
+          "reason": "field is not in the portable allowlist"
+        },
+        {
+          "path": "channels.github.enabled",
+          "disposition": "drop_platform",
+          "reason": "field is owned by the source host or Octogee platform"
+        },
+        {
+          "path": "meta.lastTouchedVersion",
+          "disposition": "drop_unsupported",
+          "reason": "field is not in the portable allowlist"
+        },
+        {
+          "path": "other",
+          "disposition": "drop_unsupported",
+          "reason": "field is not in the portable allowlist"
+        }
+      ],
+      "reauth": [
+        "models",
+        "channels",
+        "github"
+      ]
+    },
+    "approvalHash": "sha256:e6a501ef16dfacf00fe8b4e32eabeb2a31588ae688b3a89f3418408833f6238e"
+  }
+}

@@ -144,7 +144,7 @@ func resolveWorkspaceTarget(w http.ResponseWriter, r *http.Request, d PlatformSt
 				return nil
 			}
 		}
-		if write && !activeProject(p) {
+		if write && !p.Active() {
 			server.WriteJSON(w, 409, fileObject{"error": "Project is archived", "reason": "project_archived"})
 			return nil
 		}

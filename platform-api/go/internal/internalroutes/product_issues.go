@@ -483,3 +483,38 @@ func registerProjectIssues(mux *http.ServeMux, d PlatformStateAPIDeps) {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) { projectIssue(w, r, d) })
 	}
 }
+
+// ProjectWelcomeIssue is only for a newly created native repository. A linked
+// GitHub repository is never an issue target during project provisioning.
+func (d PlatformStateAPIDeps) ProjectWelcomeIssue(ctx context.Context, wid, pid, name string, id int64) error {
+	if d.GitHost == nil || id <= 0 {
+		return errIssueProvider
+	}
+	repo := hosts.GitRepoRef{Owner: hosts.WorkspaceGiteaOrg(wid), Repo: hosts.ProjectRepoName(pid)}
+	current, err := d.GitHost.BoundProjectRepoID(ctx, repo)
+	if err != nil || current != strconv.FormatInt(id, 10) {
+		return errIssueProvider
+	}
+	target := issueTarget{request: func(ctx context.Context, method, path string, b any) (any, int, error) {
+		return d.GitHost.ProjectRequest(ctx, repo, hosts.GiteaUsername(wid), method, path, b)
+	}}
+	title := "👋 Welcome to your Board"
+	body := `This card is the first item of work in ` + name + ` — and the Board is where work lives.
+
+**How it works**
+
+- Every card is a real issue in your project's repo. Your Agent sees and manages them too.
+- Drag cards between columns as work moves: **Backlog → To do → Doing → Review → Done**.
+- Moving a card to **Done** closes it; Pulse counts it as shipped that week.
+- Tap a card to open it — edit the description, add labels, comments, and screenshots.
+- Label something **bug** and Pulse tracks it in your bug backlog until it's fixed.
+
+**Let your Agent drive**
+
+Ask in chat: "add a card for …", "move the login card to Done", "what's on the board?" — your Agent keeps the Board honest while you build.
+
+When you've had a look around, drag this card to **Done**. That's your first ship. 🚀
+`
+	_, err = target.create(ctx, issueInput{title: &title, body: &body, status: "todo"})
+	return err
+}

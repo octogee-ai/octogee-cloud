@@ -351,10 +351,7 @@ func TestUserGatewaysAndMattermostProxy(t *testing.T) {
 		BuilderAccess:  map[string]any{"controlUiEnabled": true},
 	}
 	store.releases[gwID] = []platformstate.GatewayRelease{{GatewayID: gwID, Release: 1}}
-	store.registry[gwID] = platformstate.FleetRegistryRecord{
-		GatewayID: gwID,
-		Heartbeat: map[string]any{"status": "ready"},
-	}
+	store.registry[gwID] = controlTestRegistry(gwID, time.Now().UnixMilli())
 	store.assignments[gwID+":u1"] = platformstate.GatewayAssignment{GatewayID: gwID, UID: "u1", Slug: slug, State: "serving"}
 
 	verifier := testVerifier(map[string]middleware.AuthUser{
@@ -463,10 +460,7 @@ func TestMattermostCommandsVerification(t *testing.T) {
 		BuilderAccess:  map[string]any{"controlUiEnabled": true},
 	}
 	store.releases[gwID] = []platformstate.GatewayRelease{{GatewayID: gwID, Release: 1}}
-	store.registry[gwID] = platformstate.FleetRegistryRecord{
-		GatewayID: gwID,
-		Heartbeat: map[string]any{"status": "ready"},
-	}
+	store.registry[gwID] = controlTestRegistry(gwID, 1_700_000_000_000)
 	store.assignments[gwID+":u1"] = platformstate.GatewayAssignment{GatewayID: gwID, UID: "u1", Slug: slug, State: "serving"}
 
 	nowMs := int64(1_700_000_000_000)

@@ -133,11 +133,11 @@ func (f *fakeProjectsStore) ArchiveChannel(_ context.Context, chID string) error
 	return nil
 }
 
-func (f *fakeProjectsStore) EnsureProjectRepo(_ context.Context, _, _ string, starter []ProjectStarterFile) (int64, bool, error) {
+func (f *fakeProjectsStore) EnsureProjectRepo(_ context.Context, _, _ string, seed ProjectSeed) (int64, bool, error) {
 	if f.repoErr != nil {
 		return 0, true, f.repoErr
 	}
-	for _, s := range starter {
+	for _, s := range append(seed.Docs, seed.Starter...) {
 		f.giteaWrites = append(f.giteaWrites, s.Path)
 	}
 	return 42, true, nil
@@ -201,7 +201,7 @@ func TestProjectCreateRepoSourceAndRollback(t *testing.T) {
 	})
 
 	unknown := httptest.NewRecorder()
-	h.ServeHTTP(unknown, httptest.NewRequest(http.MethodPost, "/alice/demo/retry-provisioning", nil))
+	h.ServeHTTP(unknown, httptest.NewRequest(http.MethodPost, "/alice/demo/unknown-subroute", nil))
 	if unknown.Code != http.StatusNotFound {
 		t.Fatalf("unknown subroute reached create: %d", unknown.Code)
 	}
@@ -361,6 +361,7 @@ func TestProductProvisioning(t *testing.T) {
 	}{
 		{"other", `{"name":"app","slug":"app","actorUid":"u1"}`, 403},
 		{"alice", `{"name":"app","slug":"app","actorUid":"u1","starterFiles":[{"path":"../bad","content":"unsafe"}]}`, 400},
+		{"alice", `{"name":"app","slug":"app","actorUid":"u1","starterFiles":[{"path":"README.md","content":"collision"}]}`, 400},
 		{"alice", `{"name":"app","projectSlug":"app","actorUid":"u1","source":"agent","starterFiles":[{"path":"index.html","content":"starter"}]}`, 200},
 		{"alice", `{"name":"app","slug":"app","actorUid":"u1"}`, 409},
 	} {
@@ -372,7 +373,7 @@ func TestProductProvisioning(t *testing.T) {
 			t.Fatalf("expected %d, got %d: %s", tc.code, out.Code, out.Body)
 		}
 	}
-	if provisioned != "u1/alice/app" || len(s.giteaWrites) == 0 || s.giteaWrites[0] != "index.html" {
+	if provisioned != "u1/alice/app" || strings.Join(s.giteaWrites, ",") != "README.md,PLAYBOOK.md,NOTES.md,index.html" {
 		t.Fatalf("project not provisioned with supplied starter: %q %v", provisioned, s.giteaWrites)
 	}
 }

@@ -14,7 +14,27 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/usageledger"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/publicroutes"
 )
+
+type controlGatewayFixture struct {
+	publicroutes.UserGatewaysStore
+	store *mockBrokerAllStore
+	now   int64
+}
+
+func (f controlGatewayFixture) GetGatewayRoot(ctx context.Context, id string) (*platformstate.GatewayRoot, error) {
+	return f.store.GetGatewayRoot(ctx, id)
+}
+func (f controlGatewayFixture) GetGatewayAssignment(ctx context.Context, id, uid string) (*platformstate.GatewayAssignment, error) {
+	return f.store.GetAssignment(ctx, id, uid)
+}
+func (f controlGatewayFixture) GetUser(ctx context.Context, uid string) (*platformstate.PlatformUserRecord, error) {
+	return f.store.GetUser(ctx, uid)
+}
+func (f controlGatewayFixture) GetFleetRegistry(_ context.Context, id string) (*platformstate.FleetRegistryRecord, error) {
+	return &platformstate.FleetRegistryRecord{GatewayID: id, Release: 1, Lifecycle: "serving", Heartbeat: record{"status": "ready", "lastHeartbeatAt": f.now, "configStatus": record{"runtimeReady": true, "runtimeHealth": "healthy", "runtimeHealthCheckedAt": f.now, "observedAt": f.now, "dashboardControlState": "ready", "dashboardControlObservedAt": f.now, "dashboardControlProtocol": record{"protocol": "openclaw-dashboard-bridge", "version": 1}}}}, nil
+}
 
 type mockBrokerAllStore struct {
 	users       map[string]*platformstate.PlatformUserRecord
@@ -314,23 +334,36 @@ func TestModelKeyIssuerAndByokAndConnectorsAndAuthBrokers(t *testing.T) {
 		t.Fatalf("expected 401 on replayed ticket, got %d", recReplay.Code)
 	}
 
-	ctrlH := NewOpenClawControlBrokerHandler(OpenClawControlDeps{Store: store, Now: func() time.Time { return now }})
+	live := 1
+	store.roots["gw1"].LiveRelease = &live
+	store.roots["gw1"].DesiredRelease = 1
+	store.roots["gw1"].BuilderAccess = record{"controlUiEnabled": true}
+	ctrlH := NewOpenClawControlBrokerHandler(OpenClawControlDeps{
+		Runtime: OpenClawRuntimeDeps{Now: func() time.Time { return now }},
+		transaction: func(_ context.Context, fn controlOperation) error {
+			return fn(controlGatewayFixture{store: store, now: now.UnixMilli()}, store)
+		},
+	})
 	store.ctrlTickets[sha256ControlHash("ctrl-tok")] = &platformstate.ControlTicket{
 		TicketHash: sha256ControlHash("ctrl-tok"),
 		GatewayID:  "gw1",
 		UID:        "u1",
 		ExpiresAt:  now.Add(time.Minute).UnixMilli(),
-		Grant:      map[string]any{"workspaceSlug": "alice"},
+		Grant:      map[string]any{"workspaceSlug": "alice", "revisionId": "gw1"},
 	}
 	sessID := "12345678-1234-4234-8234-123456789abc"
 	recCtrl := httptest.NewRecorder()
-	ctrlH.ServeHTTP(recCtrl, httptest.NewRequest(http.MethodPost, "/redeem", strings.NewReader(`{"gatewayId":"gw1","revisionId":"rev1","ticket":"ctrl-tok","sessionId":"`+sessID+`"}`)).WithContext(gwCtx))
-	if recCtrl.Code != http.StatusOK {
+	ctrlH.ServeHTTP(recCtrl, httptest.NewRequest(http.MethodPost, "/redeem", strings.NewReader(`{"gatewayId":"gw1","revisionId":"gw1","ticket":"ctrl-tok","sessionId":"`+sessID+`"}`)).WithContext(gwCtx))
+	var grant struct {
+		RevisionID string `json:"revisionId"`
+		ExpiresAt  int64  `json:"expiresAt"`
+	}
+	if recCtrl.Code != http.StatusOK || json.Unmarshal(recCtrl.Body.Bytes(), &grant) != nil || grant.RevisionID != "gw1" || grant.ExpiresAt != now.UnixMilli()+OpenClawControlSessionTTLMs {
 		t.Fatalf("openclaw-control/redeem failed: %d %s", recCtrl.Code, recCtrl.Body.String())
 	}
 	recCtrlAuth := httptest.NewRecorder()
-	ctrlH.ServeHTTP(recCtrlAuth, httptest.NewRequest(http.MethodPost, "/authorize", strings.NewReader(`{"gatewayId":"gw1","revisionId":"rev1","sessionId":"`+sessID+`"}`)).WithContext(gwCtx))
-	if recCtrlAuth.Code != http.StatusOK {
+	ctrlH.ServeHTTP(recCtrlAuth, httptest.NewRequest(http.MethodPost, "/authorize", strings.NewReader(`{"gatewayId":"gw1","revisionId":"gw1","sessionId":"`+sessID+`"}`)).WithContext(gwCtx))
+	if recCtrlAuth.Code != http.StatusNoContent || recCtrlAuth.Body.Len() != 0 {
 		t.Fatalf("openclaw-control/authorize failed: %d %s", recCtrlAuth.Code, recCtrlAuth.Body.String())
 	}
 
@@ -391,7 +424,7 @@ func TestModelKeyIssuerAndByokAndConnectorsAndAuthBrokers(t *testing.T) {
 		t.Fatalf("connector access-token failed: %d %s", recConn.Code, recConn.Body.String())
 	}
 
-	wgH := NewWorkspaceGitAuthorizationBrokerHandler(AuthBrokersDeps{Store: store})
+	wgH := NewWorkspaceGitAuthorizationBrokerHandler(AuthBrokersDeps{Store: store, ResolveFileTarget: NewWorkspaceFileResolver(store)})
 	recWG := httptest.NewRecorder()
 	wgH.ServeHTTP(recWG, httptest.NewRequest(http.MethodPost, "/authorize", strings.NewReader(`{"gatewayId":"gw1","slug":"alice","projectSlug":null,"access":"write","resolveGithubToken":false}`)).WithContext(userCtx))
 	if recWG.Code != http.StatusOK || !strings.Contains(recWG.Body.String(), `"workspace"`) {

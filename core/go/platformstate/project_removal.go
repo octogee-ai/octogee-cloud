@@ -6,11 +6,25 @@ import (
 )
 
 type ProjectGrant struct {
+	ID                                                            string
 	UID, TeamID, ChannelID, ChatUserID, Repo, RepoID, GitUsername string
 	ManageGit, ManageChat, RemoveTeam                             bool
 }
 
 func (r *WorkspacesRepo) RevokeProjectGrants(ctx context.Context, p *WorkspaceProject, revoke func(ProjectGrant) error) error {
+	return r.revokeProjectGrants(ctx, p, nil, revoke)
+}
+
+func (r *WorkspacesRepo) RevokeProjectGrant(ctx context.Context, p *WorkspaceProject, uid string, revoke func(ProjectGrant) error) (bool, error) {
+	found := false
+	err := r.revokeProjectGrants(ctx, p, &uid, func(g ProjectGrant) error {
+		found = true
+		return revoke(g)
+	})
+	return found, err
+}
+
+func (r *WorkspacesRepo) revokeProjectGrants(ctx context.Context, p *WorkspaceProject, uid *string, revoke func(ProjectGrant) error) error {
 	if !r.session.Transactional() {
 		return errors.New("membership removal requires a transaction")
 	}
@@ -22,15 +36,14 @@ func (r *WorkspacesRepo) RevokeProjectGrants(ctx context.Context, p *WorkspacePr
    EXISTS (SELECT 1 FROM $schema.workspace_project_members m WHERE m.workspace_slug=w.slug AND m.uid=g.uid AND (m.workspace_slug<>g.workspace_slug OR m.project_slug<>g.project_slug))
  )) AS independent
  FROM $schema.project_membership_grants g
- WHERE g.workspace_slug=$1 AND g.project_slug=$2
- ORDER BY g.team_id,g.chat_user_id FOR UPDATE OF g`, p.WorkspaceSlug, p.ProjectSlug)
+ WHERE g.workspace_slug=$1 AND g.project_slug=$2 AND ($3::text IS NULL OR g.uid=$3)
+ ORDER BY g.team_id,g.chat_user_id FOR UPDATE OF g`, p.WorkspaceSlug, p.ProjectSlug, uid)
 	if err != nil {
 		return err
 	}
 	grants := make([]ProjectGrant, len(rows))
 	for i, row := range rows {
-		field := func(k string) string { s, _ := row[k].(string); return s }
-		g := ProjectGrant{UID: field("uid"), TeamID: field("team_id"), ChannelID: field("channel_id"), ChatUserID: field("chat_user_id"), Repo: field("repo"), RepoID: field("repo_id"), GitUsername: field("git_username"), ManageChat: row["manage_chat"] == true, ManageGit: row["manage_git"] == true}
+		g := decodeProjectGrant(row)
 		var managed bool
 		err := r.session.QueryRow(ctx, "project.removal.team", "SELECT manage_team FROM $schema.project_membership_teams WHERE team_id=$1 AND chat_user_id=$2 FOR UPDATE", g.TeamID, g.ChatUserID).Scan(&managed)
 		if err != nil {
