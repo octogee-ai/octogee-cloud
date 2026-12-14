@@ -48,6 +48,7 @@ interface Options {
   migrating?: boolean;
   quiesced?: boolean;
   allocated?: boolean;
+  paired?: boolean;
 }
 
 const ALLOCATION = { kind: "disposable-builder", schemaVersion: 1, leaseId: "lease-alice", generation: 1, claimedByUid: UID };
@@ -60,8 +61,9 @@ async function fixture(options: Options = {}) {
     [`users/${UID}`]: { username: "alice", provisioning: { openclaw: { gatewayId: options.mirrorGatewayId ?? GATEWAY, slug: "alice" } } },
     [`glmGateways/${GATEWAY}`]: {
       docKind: "runtime", gatewayId: GATEWAY, release: 1, lifecycle: options.migrating ? "serving" : "provisioning", runtime: "cluster",
-      kubernetes: { status: options.migrating ? "ready" : "not-ready", totalPods: 1, readyPods: options.migrating ? 1 : 0, observedAt: options.observedAt ?? NOW - 500,
-        pods: [{ name: POD_NAME, uid: options.observedUid ?? POD_UID, nodeName: "node-a", replicaSetUid: "rs-a", instanceId: null, nodePool: null }] },
+      kubernetes: { status: options.migrating ? "ready" : "not-ready", totalPods: options.paired ? 2 : 1, readyPods: options.migrating ? 1 : 0, observedAt: options.observedAt ?? NOW - 500,
+        pods: [{ name: POD_NAME, uid: options.observedUid ?? POD_UID, nodeName: "node-a", replicaSetUid: "rs-a", instanceId: null, nodePool: null },
+          ...(options.paired ? [{ name: "octogee-gateway-isolated-a-5bc59-z1234", uid: OTHER_POD, nodeName: "node-b", replicaSetUid: "rs-b", instanceId: null, nodePool: null }] : [])] },
       heartbeat: { status: "unreachable", mountedCustomers: [] }, createdAt: NOW - 1000,
     },
   });
@@ -96,6 +98,19 @@ async function fixture(options: Options = {}) {
 }
 
 describe("agent anchors on an assignment-backed isolated Pod", () => {
+  it.each([false, true])("preserves admission during a same-gateway rolling upgrade (allocated=%s)", async allocated => {
+    const { read, report } = await fixture({ allocated, paired: true });
+    const migration = { uid: UID, migrationId: `surge-${GATEWAY}-${OTHER_POD}` };
+    await read(migration).expect(403);
+    await report(migration).expect(403);
+    if (!allocated) {
+      await read({ uid: UID }).expect(403);
+      return;
+    }
+    await report().expect(204);
+    await read({ uid: UID }).expect(200, { anchors: [ANCHOR] });
+  });
+
   it("reads and writes the observed first owner Pod before gateway readiness, without an allocation", async () => {
     const { read, report, store } = await fixture();
     await read().expect(200, { anchors: [] });

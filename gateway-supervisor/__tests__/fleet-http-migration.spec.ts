@@ -3865,6 +3865,7 @@ describe("PostgreSQL agent anchors across an rsync carry", () => {
   }
 
   function pushRsync(stateDir: string, migrationId: string, options: {
+    configTransferMode?: PushRsyncStateRequestBody["configTransferMode"];
     mode?: "pre" | "final";
     runOpenClaw?: ReturnType<typeof fakeOpenClaw>;
     log?: MigrationHandlerDeps["log"];
@@ -3884,6 +3885,7 @@ describe("PostgreSQL agent anchors across an rsync carry", () => {
       slug: "chris",
       rpcPhase: "push-rsync-state",
       mode: options.mode ?? "final",
+      ...(options.configTransferMode ? { configTransferMode: options.configTransferMode } : {}),
       targetHost: TARGET_POD_IP,
       targetPort: 30873,
       targetCertificatePem: TARGET_CERTIFICATE_PEM,
@@ -3959,6 +3961,33 @@ describe("PostgreSQL agent anchors across an rsync carry", () => {
       "--exclude=openclaw-agent.sqlite",
       "--exclude=openclaw-agent.sqlite-*",
     ]));
+  });
+
+  it.each(["held", "running", "same pod", "hold lost"] as const)("checks same-gateway Builder assignment before exporting (%s)", async state => {
+    const stateDir = await mkTempRoot();
+    await writeStore(stateDir, CARRIED_STORE, () => {});
+    stubUserClaim("chris");
+    const target = state === "same pod" ? "source-pod" : "30c87f7c-89d8-4d56-b802-a7dbfc7c5b07";
+    const migrationId = `surge-${GATEWAY_ID}-${target}`;
+    let held = state !== "running";
+    const { handler, adapter, req } = pushRsync(stateDir, migrationId, {
+      configTransferMode: "configured-builder-system-config", surgeSourceOpenClawHeld: async () => held,
+    });
+    const assigned = vi.fn(async () => {
+      if (state === "hold lost") held = false;
+      return [{ agentId: "octogee-chris-coach", storeId: "1514f000-4540-4f4e-92a1-831adeac3d5b", schema: "octogee_agent_fixture" }];
+    });
+    adapter.isIsolatedGateway = () => true;
+    adapter.sourceAssignedAgentAnchors = assigned;
+    adapter.sourceMigrationAgentAnchors = vi.fn(async () => { throw new Error("403: no cross-gateway journal"); });
+    if (state === "held") spawnMock.mockReturnValueOnce(mkFakeChild({ exitCode: 0 }));
+    const { res, getStatus, getBody } = mkResponse();
+    await handler(req, res, vi.fn());
+    expect(getStatus(), JSON.stringify(getBody())).toBe(state === "held" ? 200 : 500);
+    if (state === "held" || state === "hold lost") expect(assigned).toHaveBeenCalledExactlyOnceWith("chris", migrationId);
+    else expect(assigned).not.toHaveBeenCalled();
+    expect(adapter.sourceMigrationAgentAnchors).not.toHaveBeenCalled();
+    expect(adapter.releaseAgent).not.toHaveBeenCalled();
   });
 
   it.each([false, true])("carries a fresh held user source without a captured manifest (uncaptured=%s)", async (uncaptured) => {
