@@ -82,41 +82,45 @@ func (e sharedUnmount) checkRoster(config map[string]any, removed bool) error {
 	return nil
 }
 
-func (e sharedUnmount) checkLocal(root string, removed bool) error {
+// The signed roster limits the local inventory. Only paths found in the
+// local agents directory are candidates for removal.
+func (e sharedUnmount) localAgents(root string, removed bool) ([]string, error) {
 	agents := filepath.Join(root, "agents")
 	if err := runtimerestore.AssertUserStorePath(root, agents); err != nil {
-		return err
+		return nil, err
 	}
 	entries, err := os.ReadDir(agents)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+		return nil, err
 	}
+	var ids []string
 	for _, entry := range entries {
 		id := entry.Name()
 		if !sysconfig.AgentIDBelongsToSlug(id, e.Slug) {
 			continue
 		}
 		if !entry.IsDir() || !slices.Contains(e.Agents, id) {
-			return errUnconfirmed
+			return nil, errUnconfirmed
 		}
 		path := runtimerestore.AgentStorePath(root, id)
 		if err := runtimerestore.AssertUserStorePath(root, path); err != nil {
-			return err
+			return nil, err
 		}
+		ids = append(ids, id)
 		if removed {
 			if err := (configPreflight{dir: root}).checkStore(id); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
-	return nil
+	return ids, nil
 }
 
 func (e sharedUnmount) confirm(ctx context.Context, l *LifecycleService, root string) error {
 	if l.LookupEnv("POD_UID") != e.Pod || slices.Contains(l.Runtime.MountedUsers(), e.Slug) || HasMountedMarker(l.CustomersDir, e.Slug) {
 		return errUnconfirmed
 	}
-	if err := e.checkLocal(root, true); err != nil {
+	if _, err := e.localAgents(root, true); err != nil {
 		return err
 	}
 	data, err := os.ReadFile(l.OpenClawConfig)
@@ -216,7 +220,7 @@ func (l *LifecycleService) eraseShared(ctx context.Context, e sharedUnmount, dur
 		return false, statErr
 	}
 	wasMounted := statErr == nil || slices.Contains(l.Runtime.MountedUsers(), slug)
-	if err := e.checkLocal(root, false); err != nil {
+	if _, err := e.localAgents(root, false); err != nil {
 		return false, err
 	}
 	if err := e.checkApplied(ctx, l, false); err != nil {
@@ -237,7 +241,8 @@ func (l *LifecycleService) eraseShared(ctx context.Context, e sharedUnmount, dur
 	if err := e.checkApplied(ctx, l, true); err != nil {
 		return false, err
 	}
-	if err := e.checkLocal(root, false); err != nil {
+	localIDs, err := e.localAgents(root, false)
+	if err != nil {
 		return false, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -275,9 +280,16 @@ func (l *LifecycleService) eraseShared(ctx context.Context, e sharedUnmount, dur
 			return false, err
 		}
 	}
-	for _, id := range e.Agents {
-		if err := os.RemoveAll(filepath.Join(root, "agents", id)); err != nil {
+	if len(localIDs) > 0 {
+		agents, err := os.OpenRoot(filepath.Join(root, "agents"))
+		if err != nil {
 			return false, err
+		}
+		defer agents.Close()
+		for _, id := range localIDs {
+			if err := agents.RemoveAll(id); err != nil {
+				return false, err
+			}
 		}
 	}
 	l.forgetEvicted(slug)
