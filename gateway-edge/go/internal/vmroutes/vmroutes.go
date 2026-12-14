@@ -8,12 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -208,71 +210,16 @@ func DefaultAdminAccessResolver(opts NativeAdminAccessOptions) AdminAccessResolv
 }
 
 func probeOpenClawUserScopes(ctx context.Context, uid, gatewayID string, getenv func(string) string, dialContext func(context.Context, string, string) (net.Conn, error)) ([]string, error) {
-	cls := strings.TrimSpace(getenv("GATEWAY_CLASS"))
-	if cls == "builder" {
-		cls = "isolated"
-	}
-	if getenv("OPENCLAW_CONTROL_IDENTITY") != "per-user" || cls != "isolated" || getenv("GATEWAY_ID") != gatewayID {
-		return nil, errors.New("Native workspace permissions require the local per-user isolated gateway")
-	}
-	secret := strings.TrimSpace(getenv("OPENCLAW_GATEWAY_TOKEN"))
-	if secret == "" {
-		return nil, errors.New("OPENCLAW_GATEWAY_TOKEN is required")
-	}
-	upstreamHTTP := strings.TrimSpace(getenv("OPENCLAW_GATEWAY_URL"))
-	if upstreamHTTP == "" {
-		upstreamHTTP = fmt.Sprintf("http://127.0.0.1:%s", func() string {
-			if p := strings.TrimSpace(getenv("OPENCLAW_GATEWAY_PORT")); p != "" {
-				return p
-			}
-			return "18789"
-		}())
-	}
-	u, err := url.Parse(upstreamHTTP)
-	if err != nil {
-		return nil, err
-	}
-	if u.Scheme == "https" {
-		u.Scheme = "wss"
-	} else {
-		u.Scheme = "ws"
-	}
-	u.Path = "/"
-	u.RawQuery = ""
-
-	proxyOrigin := strings.TrimSpace(getenv("API_PUBLIC_URL"))
-	if proxyOrigin == "" {
-		proxyOrigin = u.Scheme + "://" + u.Host
-	}
-	devID, err := openclawrpc.DeriveDeviceIdentity([]byte(secret), fmt.Sprintf("octogee-user:%s:%s", gatewayID, uid))
-	if err != nil {
-		return nil, err
-	}
-	hdr := make(http.Header)
-	hdr.Set("Origin", proxyOrigin)
-	hdr.Set("X-Octogee-OpenClaw-User", uid)
-	hdr.Set("X-Forwarded-For", "127.0.0.1")
-	conn, payload, err := openclawrpc.OpenUpstream(ctx, openclawrpc.UpstreamParams{
-		URL:          u.String(),
-		Token:        secret,
-		ProxyHeaders: hdr,
-		Identity:     devID,
-		Timeout:      30 * time.Second,
-		DialContext:  dialContext,
+	// Use the same verified per-user socket as the native workspace client.
+	// Only the scopes actually granted in the handshake apply to this probe.
+	socket, err := openclawrpc.OpenNativeUserSocket(ctx, openclawrpc.NativeUserSocketOptions{
+		UID: uid, GatewayID: gatewayID, Getenv: getenv, DialContext: dialContext,
 	})
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
-	var hello struct {
-		Auth *struct {
-			Scopes []string `json:"scopes"`
-		} `json:"auth"`
-	}
-	if json.Unmarshal(payload, &hello) == nil && hello.Auth != nil {
-		return hello.Auth.Scopes, nil
-	}
-	return nil, nil
+	defer socket.Close()
+	return slices.Collect(maps.Keys(socket.Scopes)), nil
 }
 
 func accessDeniedStatus(kind string) int {
