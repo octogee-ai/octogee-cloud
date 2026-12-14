@@ -67,6 +67,8 @@ var exportPreviewUnavailableErrors = map[string]bool{
 	"workspace mutation is in progress":                                                                       true,
 }
 
+var errExportScanTimeout = &AgentImportError{Code: "export_scan_timeout", Message: "This workspace is too large to scan in time. Remove large files from the agent workspace, then try again."}
+
 type AgentExportRuntime interface {
 	Agents(ctx context.Context) (any, error)
 	Repos(ctx context.Context) (any, error)
@@ -333,8 +335,8 @@ func capturePinnedFiles(dir *os.Root, defaultAgentWorkspace bool, staging string
 	return files, hex.EncodeToString(digest.Sum(nil)), nil
 }
 
-func captureExportFile(dir *os.Root, c exportCandidate, staging string, digest io.Writer) (exportFile, error) {
-	f := exportFile{Path: c.rel, Mode: "100644"}
+func captureExportFile(dir *os.Root, c exportCandidate, staging string, digest io.Writer) (f exportFile, err error) {
+	f = exportFile{Path: c.rel, Mode: "100644"}
 	if c.info.Mode()&0o111 != 0 {
 		f.Mode = "100755"
 	}
@@ -356,7 +358,11 @@ func captureExportFile(dir *os.Root, c exportCandidate, staging string, digest i
 		if err != nil {
 			return f, err
 		}
-		defer out.Close()
+		defer func() {
+			if closeErr := out.Close(); err == nil {
+				err = closeErr
+			}
+		}()
 		sink = io.MultiWriter(sum, enc, out)
 	}
 	if _, err := io.WriteString(digest, exportEntryPrefix); err != nil {
@@ -375,11 +381,6 @@ func captureExportFile(dir *os.Root, c exportCandidate, staging string, digest i
 	after, err := file.Stat()
 	if err != nil || !os.SameFile(after, before) || before.Mode() != after.Mode() || !before.ModTime().Equal(after.ModTime()) || n != before.Size() || after.Size() != before.Size() {
 		return f, errors.New("authored file changed during capture")
-	}
-	if out != nil {
-		if err := out.Close(); err != nil {
-			return f, err
-		}
 	}
 	f.Size = int(n)
 	f.SHA256 = hex.EncodeToString(sum.Sum(nil))
@@ -513,6 +514,9 @@ func (rt *defaultAgentExportRuntime) captureSnapshot(ctx context.Context, source
 		ConfigPath:  rt.gitleaksConfig,
 		CurrentOnly: true,
 	})
+	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return nil, errExportScanTimeout
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1126,6 +1130,12 @@ func writeExportError(w http.ResponseWriter, err error) {
 		case "export_busy":
 			writeJSON(w, http.StatusTooManyRequests, map[string]string{
 				"error":   "export_busy",
+				"message": impErr.Message,
+			})
+			return
+		case "export_scan_timeout":
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
+				"error":   "export_scan_timeout",
 				"message": impErr.Message,
 			})
 			return
