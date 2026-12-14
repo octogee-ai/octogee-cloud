@@ -4,6 +4,7 @@ import * as fs from "fs";
 import * as path from "path";
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { agentIdsFromConfig } from "../lib/byosub-restore.js";
 import {
   materializeBrokerProfilesForAgents,
@@ -24,7 +25,11 @@ import {
 import { applyOpenClawComputerBrowserConfig } from "../lib/openclaw-computer-browser.js";
 import { clusterIsolatedGateway, localStateStoreKind, localStateStorePath, openclawStateRoot, type LocalStateStoreKind } from "../lib/openclaw-state-store.js";
 import { applyConnectorApprovalDelivery } from "../lib/openclaw-connector-approvals.js";
-import { projectIsolatedMattermostRootEndpoint } from "@octogee/core/system-config-invariants";
+import {
+  projectIsolatedMattermostRootEndpoint,
+  reconcileSharedGatewayMattermostAccount,
+  stripSharedGatewayAgentEntry,
+} from "@octogee/core/system-config-invariants";
 import { platformBrokerProviderDeclarations } from "../lib/system-config-invariants.js";
 import { userClaimSlug } from "@octogee/shared/server/user-claim";
 import { disableSystemConfigWatch, isSystemConfigWatchDisabled } from "../lib/system-config-watch-state.js";
@@ -432,6 +437,58 @@ function managedMattermostRoutes(
   return { routes, quarantinedAccounts };
 }
 
+export function applySharedGatewayAllowlistPatch(
+  config: OpenClawConfig,
+  env: NodeJS.ProcessEnv,
+  logFn: (msg: string) => void,
+): boolean {
+  if (isIsolatedGatewayClassValue(env.GATEWAY_CLASS?.trim())) return false;
+  const agentsChanged = stripSharedGatewayAgentEntries(config, env, logFn);
+  return reconcileSharedGatewayMattermostAccounts(config, logFn) || agentsChanged;
+}
+
+function stripSharedGatewayAgentEntries(
+  config: OpenClawConfig,
+  env: NodeJS.ProcessEnv,
+  logFn: (msg: string) => void,
+): boolean {
+  let changed = false;
+  const strip = (id: string, entry: Record<string, unknown>): Record<string, unknown> | null => {
+    const memorySearch = platformOpenAiEmbeddingsEnabled(env) ? platformOpenAiEmbeddingMemorySearch(id, env) : undefined;
+    const { entry: kept, dropped } = stripSharedGatewayAgentEntry(entry, memorySearch);
+    if (dropped.length === 0) return null;
+    logFn(`removed fields outside the shared agent entry allowlist from ${id}: ${dropped.join(", ")}`);
+    changed = true;
+    return kept;
+  };
+  const agents = objectProperty(config, "agents");
+  if (Array.isArray(agents?.list)) {
+    agents.list = agents.list.map((item: unknown) => (isManagedAgentEntry(item) ? strip(item.id, item) : null) ?? item);
+  }
+  const entries = objectProperty(agents, "entries") ?? {};
+  for (const [id, item] of Object.entries(entries)) {
+    const kept = MANAGED_AGENT_ID_RE.test(id) && isPlainObject(item) ? strip(id, item) : null;
+    if (kept) entries[id] = kept;
+  }
+  return changed;
+}
+
+function reconcileSharedGatewayMattermostAccounts(config: OpenClawConfig, logFn: (msg: string) => void): boolean {
+  let changed = false;
+  const accounts = objectProperty(objectProperty(objectProperty(config, "channels"), "mattermost"), "accounts") ?? {};
+  for (const [id, item] of Object.entries(accounts)) {
+    if (!isPlainObject(item) || managedAgentIdForMattermostAccount(id) === null) continue;
+    const { account, repairable } = reconcileSharedGatewayMattermostAccount(item);
+    if (isDeepStrictEqual(item, account)) continue;
+    const dropped = Object.keys(item).filter((key) => !Object.hasOwn(account, key)).sort();
+    if (dropped.length > 0) logFn(`removed fields outside the shared Mattermost account allowlist from ${id}: ${dropped.join(", ")}`);
+    if (!repairable) logFn(`disabled Mattermost account ${id}: no valid Mattermost user allowlist`);
+    accounts[id] = account;
+    changed = true;
+  }
+  return changed;
+}
+
 export function applySharedMattermostRoutingSafetyPatch(
   config: OpenClawConfig,
   env: NodeJS.ProcessEnv,
@@ -817,6 +874,7 @@ export function applyPreBootPatches(
     removeRetiredCompactionMode(config),
     !isolatedGateway && removeSharedToolProfile(config),
     applyMattermostPreBootPatches(config, env, logFn),
+    applySharedGatewayAllowlistPatch(config, env, logFn),
     applySharedMattermostRoutingSafetyPatch(config, env, logFn),
     applyOpenClawComputerBrowserConfig(config, env),
     applyConnectorApprovalDelivery(config),
