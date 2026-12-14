@@ -442,7 +442,7 @@ function createSingleCellCredentialProvisioner(adminDsn: string, clientDsn: stri
   const scope = decodeURIComponent(clientUrl.pathname.slice(1));
   const pool = new pg.Pool({ connectionString: adminDsn, max: 2, connectionTimeoutMillis: 10_000, allowExitOnIdle: true });
   pool.on("error", error => console.error("Agent-store credential connection failed", error.message));
-  return async (identity: AgentStoreGatewayIdentity, assertCurrent: () => Promise<void>): Promise<string> => {
+  const provision = async (identity: AgentStoreGatewayIdentity, assertCurrent: () => Promise<void>): Promise<string> => {
     if (!identity.gatewayId || !identity.token || (identity.user && (!identity.user.uid || !identity.user.slug))) {
       throw new Error("Agent-store credentials require a complete Gateway identity");
     }
@@ -484,6 +484,7 @@ function createSingleCellCredentialProvisioner(adminDsn: string, clientDsn: stri
       throw error;
     } finally { client.release(); }
   };
+  return Object.assign(provision, { close: () => pool.end() });
 }
 
 export function createAgentStoreCredentialProvisioner(
@@ -492,7 +493,7 @@ export function createAgentStoreCredentialProvisioner(
 export function createAgentStoreCredentialProvisioner(
   adminDsn: string,
   clientDsn: string,
-): (identity: AgentStoreGatewayIdentity, assertCurrent: () => Promise<void>) => Promise<string>;
+): ReturnType<typeof createSingleCellCredentialProvisioner>;
 export function createAgentStoreCredentialProvisioner(
   adminOrCells: AgentStoreAdminSource,
   clientDsn?: string,

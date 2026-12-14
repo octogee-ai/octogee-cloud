@@ -450,13 +450,13 @@ describe.skipIf(!dsn)("PostgreSQL agent store", () => {
     const id = pg.escapeIdentifier;
     const owner = roleFor("builder", `${scope}:${user.uid}`), login = roleFor("gateway", `${scope}:${gatewayId}`);
     const controller = `controller_${suffix}`;
-    const controllerUrl = new URL(dsn!); controllerUrl.username = controller; controllerUrl.password = "";
+    const controllerUrl = new URL(dsn!); controllerUrl.username = controller; controllerUrl.password = randomUUID();
     const controllerDsn = controllerUrl.toString();
     const schema = `retired_${suffix}`;
     const setup = new pg.Client({ connectionString: dsn! }); await setup.connect();
     const { rows: [{ current_user: setupLogin }] } = await setup.query("SELECT current_user");
     await createAgentStoreCredentialProvisioner(dsn!, dsn!)({ gatewayClass: "shared", gatewayId: `shared-retired-${suffix}`, token: "synthetic-shared" }, async () => {});
-    await setup.query(`CREATE ROLE ${id(controller)} LOGIN CREATEROLE`);
+    await setup.query(`CREATE ROLE ${id(controller)} LOGIN CREATEROLE PASSWORD ${pg.escapeLiteral(controllerUrl.password)}`);
     await setup.query(`GRANT ${id(controller)} TO CURRENT_USER WITH INHERIT TRUE, SET TRUE`);
     await setup.query(`GRANT ${id(roleFor("shared", `${scope}:shared-retired-${suffix}`))} TO ${id(controller)} WITH ADMIN OPTION`);
     await setup.query(`GRANT CONNECT, CREATE ON DATABASE ${id(scope)} TO ${id(controller)} WITH GRANT OPTION`);
@@ -496,6 +496,7 @@ describe.skipIf(!dsn)("PostgreSQL agent store", () => {
       await setup.query(`REVOKE CONNECT, CREATE ON DATABASE ${id(scope)} FROM ${id(controller)} CASCADE`);
       await setup.query(`REVOKE ${id(roleFor("shared", `${scope}:shared-retired-${suffix}`))} FROM ${id(controller)} CASCADE`);
       await setup.query(`REVOKE ${id(controller)} FROM CURRENT_USER`);
+      await setup.query(`ALTER ROLE ${id(controller)} NOLOGIN NOCREATEROLE PASSWORD NULL`);
       await setup.end();
     }
   });
