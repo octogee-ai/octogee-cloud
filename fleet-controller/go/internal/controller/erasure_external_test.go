@@ -423,6 +423,11 @@ func TestPostgresExternalCleanup(t *testing.T) {
 					if err == nil || !strings.Contains(err.Error(), "provisioning cleanup returned HTTP 409") {
 						t.Fatalf("expected interrupted cleanup: %v", err)
 					}
+					retried, err := db.Journal.GetOperation(ctx, op.ID)
+					check(err)
+					if retried.NextAttemptAt == nil || retried.StartedAt == nil || *retried.StartedAt != *op.StartedAt || len(retried.AttemptHistory) != 1 {
+						t.Fatal("missing fenced cleanup retry")
+					}
 					now = now.Add(20 * time.Minute)
 					_, err = loops.ResumeOrphanedOperations(ctx, loops.ResumeOrphanedDeps{Store: db, ControllerStartedAt: now.UnixMilli(), Now: d.now})
 					check(err)
@@ -430,7 +435,7 @@ func TestPostgresExternalCleanup(t *testing.T) {
 					check(err)
 					retained, err := db.Journal.GetOperation(ctx, op.ID)
 					check(err)
-					if retained == nil || retained.Status != "running" || retained.Revision != op.Revision || retained.StartedAt == nil || op.StartedAt == nil || *retained.StartedAt != *op.StartedAt {
+					if retained == nil || retained.Status != "running" || retained.Revision != retried.Revision || retained.StartedAt == nil || op.StartedAt == nil || *retained.StartedAt != *op.StartedAt {
 						t.Fatal("lost the in-flight erasure claim on restart or staleness check")
 					}
 					restarted = true

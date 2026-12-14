@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
@@ -161,7 +160,7 @@ func selectOperations(ops []platformstate.OperationRecord, now int64) []platform
 				continue
 			}
 		case "restart-gateway":
-			if (op.Input["sourceRecovery"] == nil) == (op.Input["restoreRecovery"] == nil) {
+			if op.Input["sourceRecovery"] != nil && op.Input["restoreRecovery"] != nil {
 				continue
 			}
 		case "add-gateway", "rollout", "retire-gateway":
@@ -212,6 +211,8 @@ func opFence(op platformstate.OperationRecord) *platformstate.OperationFence {
 	return &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{op.Status}, HasStartedAt: true, StartedAt: op.StartedAt}
 }
 func (d *deploymentReconciler) operationTick(ctx context.Context) error {
+	d.operationsMu.Lock()
+	defer d.operationsMu.Unlock()
 	cfg, err := d.store.Config.GetOrchestrator(ctx)
 	if err != nil {
 		return err
@@ -230,6 +231,7 @@ func (d *deploymentReconciler) operationTick(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		started := d.now().UnixMilli()
 		if err := d.advanceOperation(ctx, op); err != nil {
 			if op.Input["durableRebuild"] == true {
 				if op.Output["sharedRebuildVersion"] == "1" && op.Output["phase"] != "holding" && !errors.Is(err, errRebuildDrain) {
@@ -239,8 +241,19 @@ func (d *deploymentReconciler) operationTick(ctx context.Context) error {
 				} else if stallErr := d.trackRebuildStall(ctx, op, err); stallErr != nil {
 					err = errors.Join(err, stallErr)
 				}
+			} else if retryErr := d.recordFailure(ctx, op, started, err); retryErr != nil {
+				err = errors.Join(err, retryErr)
 			}
 			errs = append(errs, fmt.Errorf("operation %s: %w", op.ID, err))
+		} else if op.NextAttemptAt != nil && repeatedFailures(op).streak > 0 {
+			// A successful poll can still be waiting for external convergence.
+			// End the failure streak only if no new step or wait was committed.
+			patch := map[string]any{"nextAttemptAt": platformstate.Clear, "lastProgressAt": d.now().UnixMilli()}
+			err := d.store.Journal.PatchOperation(ctx, op.ID, patch, opFence(op))
+			var stale *platformstate.FenceMismatchError
+			if err != nil && !errors.As(err, &stale) {
+				errs = append(errs, err)
+			}
 		}
 	}
 	return errors.Join(errs...)
@@ -293,7 +306,7 @@ func (d *deploymentReconciler) advanceOperation(ctx context.Context, op platform
 		id = value(op.GatewayID)
 	}
 	if op.GatewayID != nil && *op.GatewayID != id {
-		return errors.New("conflicting operation gateway IDs")
+		return errGatewayConflict
 	}
 	if op.Status == "pending" {
 		now := d.now().UnixMilli()
@@ -316,11 +329,17 @@ func (d *deploymentReconciler) advanceOperation(ctx context.Context, op platform
 	if op.StartedAt == nil {
 		return errors.New("running operation has no start time")
 	}
+	if op.Kind == "restart-gateway" && op.Input["restoreRecovery"] != nil && op.Input["sourceRecovery"] != nil {
+		return errors.New("conflicting restart protocols")
+	}
 	if op.Kind == "restart-gateway" && op.Input["restoreRecovery"] != nil {
 		return d.recoverSharedRestore(ctx, op)
 	}
 	if op.Kind == "restart-gateway" && op.Input["sourceRecovery"] != nil {
 		return d.recoverSharedSource(ctx, op)
+	}
+	if op.Kind == "restart-gateway" {
+		return d.restartProcess(ctx, op)
 	}
 	if op.Kind == "retire-gateway" {
 		return d.retireGateway(ctx, op)
@@ -391,10 +410,10 @@ func (d *deploymentReconciler) advanceOperation(ctx context.Context, op platform
 			}
 		}
 		if !result.done {
-			if op.LastProgressAt != nil && now-*op.LastProgressAt < time.Minute.Milliseconds() {
+			if value(op.WaitingOn) == "gateway-convergence" {
 				return nil
 			}
-			return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"lastProgressAt": now, "waitingOn": "gateway-convergence"}, opFence(op))
+			return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"waitingOn": "gateway-convergence"}, opFence(op))
 		}
 		s := map[string]any{"name": step, "status": "done", "startedAt": *op.StartedAt, "completedAt": now}
 		change := map[string]any{"status": "succeeded", "completedAt": now, "lastProgressAt": now, "waitingOn": platformstate.Clear, "steps": append(op.Steps, s)}

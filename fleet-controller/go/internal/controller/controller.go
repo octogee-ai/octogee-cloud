@@ -462,12 +462,14 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 				return
 			}
 		}
-		_, _ = loops.ResumeOrphanedOperations(leaderCtx, loops.ResumeOrphanedDeps{
+		if _, err := loops.ResumeOrphanedOperations(leaderCtx, loops.ResumeOrphanedDeps{
 			Store:               store,
 			ControllerStartedAt: leadershipStartedAt,
 			Now:                 nowFn,
 			Logger:              logger,
-		})
+		}); err != nil {
+			logFn("[glm-controller] failed to recover orphaned operations: " + err.Error())
+		}
 
 		runner := loops.NewBackgroundLoopRunner(logger)
 		if k8sClient != nil && informerCache != nil {
@@ -513,6 +515,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 				return tickErr
 			},
 		})
+		_ = runner.Register(loops.BackgroundLoopSpec{Name: "operation-stall", Interval: time.Minute, Tick: func(ctx context.Context) error { return deployments.observeStalls(ctx, metrics) }})
 		_ = runner.Register(loops.BackgroundLoopSpec{
 			Name:     "stuck-op-reaper",
 			Interval: defaultReaperInterval,

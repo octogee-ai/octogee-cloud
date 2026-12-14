@@ -64,6 +64,7 @@ type deploymentReconciler struct {
 	registry                  *registryAuthority
 	releaseEnvironment        string
 	routesMu                  sync.Mutex
+	operationsMu              sync.Mutex
 	k8s                       *kube.Client
 	surge                     *surge.SurgeRuntimeClient
 	vm                        compute.VmClient

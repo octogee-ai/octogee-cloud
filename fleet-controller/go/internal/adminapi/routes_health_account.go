@@ -885,6 +885,9 @@ func handleRevertToShared(store *platformstate.Store, now func() time.Time) http
 		var failureOut map[string]any
 
 		txErr := store.Transaction(r.Context(), platformstate.TransactionOptions{Label: "admin.users.revert-to-shared"}, func(tx *platformstate.Store) error {
+			// Each serializable retry must report only its own committed changes.
+			retiredIDs, clearedFences = retiredIDs[:0], clearedFences[:0]
+			errCode, errMsg = "", ""
 			user, err := tx.Users.Get(r.Context(), uid)
 			if err != nil {
 				return err
@@ -920,7 +923,10 @@ func handleRevertToShared(store *platformstate.Store, now func() time.Time) http
 					continue
 				}
 				rt, hasRT := rtByID[root.GatewayID]
-				if !hasRT || rt.Lifecycle != "serving" {
+				last, valid := parseJSONNumberInt64(rt.Heartbeat["lastHeartbeatAt"])
+				if !hasRT || rt.Lifecycle != "serving" || rt.Heartbeat["status"] != "ready" ||
+					root.RuntimeRestartFence != nil || root.RetirementClaim != nil || effectiveShard(root.AgentStoreShardID) != effectiveShard(user.AgentStoreShardID) ||
+					rt.Heartbeat["lastHeartbeatAt"] != nil && (!valid || last > atMs || atMs-last > 3*time.Minute.Milliseconds()) {
 					continue
 				}
 				candidates = append(candidates, root)
@@ -944,40 +950,70 @@ func handleRevertToShared(store *platformstate.Store, now func() time.Time) http
 			if err != nil {
 				return err
 			}
+			// Complete the snapshot before the first mutation. ListAllAssignments
+			// also contains the old assignment of this user.
+			leaseID := "desired-placement"
+			var generation any
+			leaseFence := platformstate.ActivationLeaseFence{HasLeaseID: true, HasGeneration: true}
+			if lease := user.ActivationLease; lease != nil {
+				id, _ := lease["leaseId"].(string)
+				g, valid := parseJSONNumberInt64(lease["generation"])
+				status, _ := lease["status"].(string)
+				if id == "" || !valid || g < 1 || status == "" {
+					return errors.New("invalid activation lease")
+				}
+				n := int(g)
+				leaseID, generation = id, g
+				leaseFence.LeaseID, leaseFence.Generation, leaseFence.Statuses = &id, &n, []string{status}
+			}
+			desired := readDesiredPlacementFromUser(user)
+			if desired != nil {
+				generation = desired["generation"]
+			}
 			for _, iso := range owned {
 				if iso.DesiredStatus != "retired" {
-					_ = tx.Gateways.PatchRoot(r.Context(), iso.GatewayID, map[string]any{
+					if err := tx.Gateways.PatchRoot(r.Context(), iso.GatewayID, map[string]any{
 						"desiredStatus": "retired",
 						"updatedAt":     atMs,
 						"updatedBy":     actorUID,
-					}, nil)
+					}, &platformstate.GatewayRootFence{Revision: iso.Revision}); err != nil {
+						return err
+					}
 					retiredIDs = append(retiredIDs, iso.GatewayID)
 				}
 			}
 
-			userAssignments, err := tx.Gateways.ListAssignmentsForUID(r.Context(), uid)
-			if err != nil {
-				return err
-			}
+			createdAt := atMs
+			slug := ptrStringValue(user.Slug)
 			maxEpoch := 0
-			for _, a := range userAssignments {
+			for _, a := range assignments {
+				if a.UID != uid {
+					continue
+				}
+				if slug == "" {
+					slug = a.Slug
+				}
 				if a.Epoch > maxEpoch {
 					maxEpoch = a.Epoch
 				}
-				if a.GatewayID != chosenGatewayID {
-					_ = tx.Gateways.DeleteAssignment(r.Context(), a.GatewayID, uid, nil)
+				if a.GatewayID == chosenGatewayID {
+					createdAt = a.CreatedAt
+				} else if err := tx.Gateways.DeleteAssignment(r.Context(), a.GatewayID, uid, &platformstate.GatewayAssignmentFence{Revision: a.Revision}); err != nil {
+					return err
 				}
 			}
+			if slug == "" {
+				slug = uid
+			}
 			epochOut = maxEpoch + 1
-			slug := ptrStringValue(user.Slug)
 			if err := tx.Gateways.PutAssignment(r.Context(), platformstate.GatewayAssignment{
 				GatewayID: chosenGatewayID,
 				UID:       uid,
 				Slug:      slug,
-				Source:    "revert-to-shared",
+				Source:    "repair",
 				State:     "serving",
 				Epoch:     epochOut,
-				CreatedAt: atMs,
+				CreatedAt: createdAt,
 				UpdatedAt: atMs,
 			}); err != nil {
 				return err
@@ -985,38 +1021,43 @@ func handleRevertToShared(store *platformstate.Store, now func() time.Time) http
 			if err := tx.Users.SetGatewayMirror(r.Context(), uid, map[string]any{
 				"gatewayId":         chosenGatewayID,
 				"gatewayAssignedAt": atMs,
-				"gatewayProfile":    "shared",
+				"gatewayProfile":    "standard",
 				"controlUiEnabled":  false,
-			}, nil); err != nil {
+			}, &platformstate.UserFence{Revision: user.Revision}); err != nil {
 				return err
 			}
-			fenceNames := []string{"restoreFence", "sourceTransferFence", "computerRecovery", "migration", "pendingNativeSchedulerRetirement", "runtimeReset"}
-			for _, fn := range fenceNames {
-				_ = tx.Users.SetFence(r.Context(), uid, fn, nil, nil)
-				clearedFences = append(clearedFences, fn)
+			f := user.Fences
+			for _, fence := range []struct {
+				name  string
+				value map[string]any
+			}{
+				{"restoreFence", f.RestoreFence}, {"sourceTransferFence", f.SourceTransferFence}, {"computerRecovery", f.ComputerRecovery},
+				{"migration", f.Migration}, {"pendingNativeSchedulerRetirement", f.PendingNativeSchedulerRetirement}, {"runtimeReset", f.RuntimeReset},
+			} {
+				if fence.value == nil {
+					continue
+				}
+				if err := tx.Users.SetFence(r.Context(), uid, fence.name, nil, fence.value); err != nil {
+					return err
+				}
+				clearedFences = append(clearedFences, fence.name)
 			}
 			var brokenGw any
-			if user.Gateway != nil && user.Gateway.GatewayID != "" && user.Gateway.GatewayID != chosenGatewayID {
-				brokenGw = user.Gateway.GatewayID
+			if len(retiredIDs) > 0 {
+				brokenGw = retiredIDs[0]
 			}
-			failureOut = map[string]any{
-				"code":                code,
-				"message":             msg,
-				"gatewayId":           brokenGw,
-				"at":                  atMs,
-				"revertedToGatewayId": chosenGatewayID,
-				"generation":          nil,
+			failureOut = map[string]any{"code": code, "message": msg, "gatewayId": brokenGw, "at": atMs, "revertedToGatewayId": chosenGatewayID, "generation": generation}
+			if generation == nil {
+				generation = 1
 			}
 			nextLease := map[string]any{
-				"leaseId":     "desired-placement",
-				"generation":  epochOut,
-				"status":      "parked",
-				"lastFailure": failureOut,
+				"leaseId": leaseID, "generation": generation, "status": "failed", "lastFailure": failureOut,
+				"sourceGatewayId": chosenGatewayID, "targetGatewayId": nil, "sourceAssignmentEpoch": epochOut,
 			}
-			if err := tx.Users.SetActivationLease(r.Context(), uid, nextLease, platformstate.ActivationLeaseFence{}); err != nil {
-				return err
+			if desired != nil {
+				nextLease["desiredPlacement"] = desired
 			}
-			return nil
+			return tx.Users.SetActivationLease(r.Context(), uid, nextLease, leaseFence)
 		})
 		if txErr != nil {
 			writeClientError(w, http.StatusInternalServerError, errInternalError, txErr.Error())

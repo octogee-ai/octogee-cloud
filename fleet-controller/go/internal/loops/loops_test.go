@@ -15,7 +15,7 @@ func TestReaperAndOrphanClassification(t *testing.T) {
 
 	opSimple := platformstate.OperationRecord{
 		ID:             "op-1",
-		Kind:           "retire-gateway",
+		Kind:           "unknown",
 		Status:         "running",
 		CreatedAt:      500,
 		StartedAt:      &started,
@@ -35,8 +35,8 @@ func TestReaperAndOrphanClassification(t *testing.T) {
 	if reap, _ := ShouldReapOperation(opV2, 999_999_999, 1000); reap {
 		t.Fatal("expected v2 durable restart migration NOT to be reaped")
 	}
-	if cls := ClassifyOrphanedOperation(opV2, 5000); cls != OrphanActionResumeStr {
-		t.Fatalf("expected resume classification for v2 migration, got %s", cls)
+	if cls := ClassifyOrphanedOperation(opV2, 5000); cls != OrphanActionSkipStr {
+		t.Fatalf("must keep original v2 migration claim, got %s", cls)
 	}
 	if cls := ClassifyOrphanedOperation(opSimple, 5000); cls != OrphanActionFailStr {
 		t.Fatalf("expected fail classification for non-durable pre-restart op, got %s", cls)
@@ -140,12 +140,37 @@ func TestDefaultReaperBudgetPreservesFreshProgress(t *testing.T) {
 	}
 }
 
+func TestOnlyUntouchedGuestPrewarmCanRearm(t *testing.T) {
+	start := int64(123)
+	op := platformstate.OperationRecord{Status: "running", Kind: "prewarm-gateway", StartedAt: &start, Input: map[string]any{"mode": "guest-release", "sourceSha": "sha"}}
+	if ClassifyOrphanedOperation(op, start+1) != OrphanActionResumeStr || ClassifyOrphanedOperation(op, start) != OrphanActionSkipStr {
+		t.Fatal("wrong prewarm generation")
+	}
+	op.Steps = []any{map[string]any{"status": "running"}}
+	if ClassifyOrphanedOperation(op, start+1) != OrphanActionSkipStr {
+		t.Fatal("discarded prewarm progress")
+	}
+	op.Steps = nil
+	op.CancellationRequestedAt = &start
+	if ClassifyOrphanedOperation(op, start+1) != OrphanActionSkipStr {
+		t.Fatal("rearmed a cancelled prewarm")
+	}
+}
+
 func TestRecoverableJobsKeepOriginalClaim(t *testing.T) {
 	started := int64(100)
 	for _, op := range []platformstate.OperationRecord{
 		{Kind: "migrate-user", Input: map[string]any{"durableRebuild": true}, Output: map[string]any{"rebuildVersion": "1"}},
 		{Kind: "migrate-user", Input: map[string]any{"durableRebuild": true}, Output: map[string]any{"sharedRebuildVersion": "1"}},
 		{Kind: "migrate-user", SchedulerHandoff: map[string]any{"slug": "ann"}, Output: map[string]any{"sharedMoveVersion": "1"}},
+		{Kind: "retire-gateway"},
+		{Kind: "rollout"},
+		{Kind: "add-gateway"},
+		{Kind: "gateway-vm", Input: map[string]any{"action": "archive"}},
+		{Kind: "gateway-vm", Input: map[string]any{"action": "release-home-backup"}},
+		{Kind: "migrate-user", CutoverCommittedAt: &started},
+		{Kind: "migrate-user", SchedulerHandoff: map[string]any{"forwardRecovery": map[string]any{"phase": "source-flushed"}}},
+		{Kind: "migrate-user", SourceTransferExecution: map[string]any{"phase": "running"}},
 		{Kind: "prewarm-gateway", Output: map[string]any{"retainedVersion": "1"}},
 		{Kind: "restart-gateway", Input: map[string]any{"sourceRecovery": map[string]any{}}},
 		{Kind: "restart-gateway", Input: map[string]any{"restoreRecovery": map[string]any{}}},

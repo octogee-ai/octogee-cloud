@@ -126,11 +126,23 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 		check(err)
 		return *op
 	}
+	tick := func() error {
+		t.Helper()
+		if at := load().NextAttemptAt; at != nil && *at > now {
+			before := load()
+			check(d.operationTick(ctx))
+			if load().Revision != before.Revision {
+				t.Fatal("retried prewarm before backoff expired")
+			}
+			now = *at
+		}
+		return d.operationTick(ctx)
+	}
 	for _, bad := range []map[string]any{{"instanceId": "999"}, {"ready": false}, {"operationId": "repair"}} {
 		altered := maps.Clone(sample)
 		maps.Copy(altered, bad)
 		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmBootRecovery": altered}, nil))
-		if err := d.operationTick(ctx); err == nil || load().Status != "pending" || len(guest.events) != 0 {
+		if err := tick(); err == nil || load().Status != "pending" || len(guest.events) != 0 {
 			t.Fatal("accepted unsafe boot recovery")
 		}
 	}
@@ -139,21 +151,21 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 		check(db.Gateways.PatchRoot(ctx, source, map[string]any{"desiredStatus": status}, nil))
 	}
 	sourceStatus("draining")
-	if err := d.operationTick(ctx); err == nil || load().Status != "pending" || len(guest.events) > 0 {
+	if err := tick(); err == nil || load().Status != "pending" || len(guest.events) > 0 {
 		t.Fatal("claimed a new guest on a draining source")
 	}
 	sourceStatus("running")
-	check(d.operationTick(ctx))
+	check(tick())
 	if load().Output["prewarmState"] != "booting" {
 		t.Fatal("not claimed")
 	}
 	guest.disks.BootDiskID = "99"
-	if err := d.operationTick(ctx); err == nil || len(guest.events) > 0 {
+	if err := tick(); err == nil || len(guest.events) > 0 {
 		t.Fatal("replaced disk woke")
 	}
 	guest.disks.BootDiskID = "55"
 	for range 3 {
-		check(d.operationTick(ctx))
+		check(tick())
 	}
 	if strings.Join(guest.events, ",") != "resume" {
 		t.Fatal("published before new healthy evidence", guest.events)
@@ -162,22 +174,22 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	// resumed. Only the claimed guest with the same serving epoch may finish.
 	sourceStatus("draining")
 	check(db.Gateways.PatchAssignment(ctx, source, uid, map[string]any{"epoch": 3}, nil))
-	if err := d.operationTick(ctx); err == nil || len(guest.events) != 1 {
+	if err := tick(); err == nil || len(guest.events) != 1 {
 		t.Fatal("accepted changed assignment epoch")
 	}
 	check(db.Gateways.PatchAssignment(ctx, source, uid, map[string]any{"epoch": 2}, nil))
 	check(db.Gateways.PatchAssignment(ctx, source, uid, map[string]any{"state": "quiescing"}, nil))
-	if err := d.operationTick(ctx); err == nil || len(guest.events) != 1 {
+	if err := tick(); err == nil || len(guest.events) != 1 {
 		t.Fatal("accepted quiescing source")
 	}
 	check(db.Gateways.PatchAssignment(ctx, source, uid, map[string]any{"state": "serving"}, nil))
-	now = 400
+	now = *load().NextAttemptAt + 100
 	container := func(name, repo string) map[string]any {
 		return map[string]any{"name": name, "running": true, "imageReference": "registry/" + repo + "@" + digest, "digests": []any{"registry/" + repo + "@" + digest}}
 	}
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": now}, "vmImages": map[string]any{"instanceId": "123", "observedAt": now, "containers": []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}}}, nil))
 	for range 5 {
-		check(d.operationTick(ctx))
+		check(tick())
 	}
 	op := load()
 	if op.Status != "succeeded" || op.Output["prewarmState"] != "parked" || op.Output["homeDiskId"] != "33" || op.Output["bootDiskId"] != "55" || op.Output["instanceId"] != "123" || number(op.Output["guestVerifiedAt"]) != now || number(op.Output["release"]) != 3 || strings.Join(guest.events, ",") != "resume,publish,suspend" {
@@ -254,7 +266,7 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 		t.Fatal("wrong retained generation", identity, guest.events)
 	}
 
-	now = 500
+	now += 100
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": now}, "vmImages": map[string]any{"instanceId": "123", "observedAt": now, "containers": []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}}}, nil))
 	pod, err := d.isolatedMovePod(ctx, *root, true)
 	check(err)
@@ -271,7 +283,7 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 		t.Fatal("accepted replaced VM")
 	}
 	guest.state.ID = "123"
-	now = 600
+	now += 100
 	check(db.Users.SetActivationLease(ctx, uid, platformstate.Clear, platformstate.ActivationLeaseFence{Statuses: []string{"provisioning"}}))
 	check(db.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"managedBy": "operator"}}, nil))
 	check(db.Gateways.PatchRoot(ctx, id, map[string]any{"allocation": map[string]any{"leaseId": "operator-prior", "claimedByUid": uid, "generation": 4}, "desiredStatus": "paused", "updatedBy": "return-proof"}, nil))
@@ -302,7 +314,7 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 		return textField(result, "operationId")
 	}
 	give(409)
-	check(db.Journal.CreateOperation(ctx, map[string]any{"id": "return-proof", "kind": "migrate-user", "origin": "operator", "status": "succeeded", "createdAt": 510, "startedAt": 520, "cutoverCommittedAt": 530, "completedAt": 560, "schedulerHandoffReleased": true, "createdBy": "fixture", "inputUid": uid, "input": map[string]any{"uid": uid, "fromGatewayId": id, "toGatewayId": source}, "output": map[string]any{"nativeSourcePark": map[string]any{"parked": "suspended"}}, "steps": []any{}}))
+	check(db.Journal.CreateOperation(ctx, map[string]any{"id": "return-proof", "kind": "migrate-user", "origin": "operator", "status": "succeeded", "createdAt": now - 90, "startedAt": now - 80, "cutoverCommittedAt": now - 70, "completedAt": now - 40, "schedulerHandoffReleased": true, "createdBy": "fixture", "inputUid": uid, "input": map[string]any{"uid": uid, "fromGatewayId": id, "toGatewayId": source}, "output": map[string]any{"nativeSourcePark": map[string]any{"parked": "suspended"}}, "steps": []any{}}))
 	giveID := give(202)
 	give(409)
 	move, err := db.Journal.GetOperation(ctx, giveID)
@@ -318,7 +330,7 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	if guest.state.Status != "RUNNING" {
 		t.Fatal("operator did not resume original guest")
 	}
-	now = 700
+	now += 100
 	digest = "sha256:" + strings.Repeat("1", 64)
 	gen, podUID, migration := 5, "octogee-gateway-"+id+"-vm-123", ""
 	d.surge = prelaunchClient(t, id, testFleetKey(t), podUID, "aaaaaaa-oc2026.12.13", &gen, &podUID, &migration)
