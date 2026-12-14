@@ -261,6 +261,7 @@ type Runtime struct {
 	loopsMu      sync.Mutex
 	loopCancel   context.CancelFunc
 	loopRunner   *loops.BackgroundLoopRunner
+	loopPoller   *heartbeat.Poller
 	log          func(string)
 	doneCh       chan struct{}
 	shutdownOnce sync.Once
@@ -440,8 +441,6 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		doneCh:    make(chan struct{}),
 	}
 
-	poller := buildHeartbeatPoller(store, env, logger, nowFn)
-
 	registerLeaderLoops := func(leaderCtx context.Context) {
 		rt.stopLeaderLoops()
 		if leaderCtx.Err() != nil {
@@ -495,6 +494,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		_ = runner.Register(loops.BackgroundLoopSpec{Name: "scheduler-handoff-release", Interval: time.Minute, Tick: func(ctx context.Context) error { return migration.ReconcileSchedulerHolds(ctx, store, nowFn) }})
 		_ = runner.Register(loops.BackgroundLoopSpec{Name: "native-return-hold-reaper", Interval: time.Minute, Tick: deployments.releaseNativeHolds})
 		_ = runner.Register(loops.BackgroundLoopSpec{Name: "journal-operations", Interval: 5 * time.Second, Tick: deployments.operationTick})
+		poller := heartbeat.NewPoller(deployments.heartbeatDeps(logger))
 		_ = runner.Register(loops.BackgroundLoopSpec{
 			Name:     "heartbeat-poller",
 			Interval: parsePositiveDurationMs(env, "HEARTBEAT_POLL_MS", defaultHeartbeatPollInterval),
@@ -548,6 +548,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		rt.loopsMu.Lock()
 		rt.loopCancel = loopCancel
 		rt.loopRunner = runner
+		rt.loopPoller = poller
 		rt.loopsMu.Unlock()
 		logFn("[glm-controller] started leader background loops")
 	}
@@ -615,6 +616,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			ReleaseEnvironment:             releaseEnv,
 			TestHomeArchiveGrant:           env["GATEWAY_TEST_HOME_ARCHIVE_GRANT"],
 			ReleaseAuthority:               authority,
+			ListGatewayBuilds:              deployments.registry.listGatewayBuilds,
 			GatewayServiceAccount:          strings.TrimSpace(env["GATEWAY_SERVICE_ACCOUNT"]),
 			ControllerStartedAt:            startedAtMs,
 			PlatformArtifact:               platformArtifact,
@@ -687,14 +689,19 @@ func (rt *Runtime) stopLeaderLoops() {
 	rt.loopsMu.Lock()
 	cancel := rt.loopCancel
 	runner := rt.loopRunner
+	poller := rt.loopPoller
 	rt.loopCancel = nil
 	rt.loopRunner = nil
+	rt.loopPoller = nil
 	rt.loopsMu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
 	if runner != nil {
 		runner.Stop()
+	}
+	if poller != nil {
+		poller.WaitBackgroundEvictions()
 	}
 }
 
@@ -725,12 +732,13 @@ func (rt *Runtime) drain() {
 	}
 }
 
-func buildHeartbeatPoller(store *platformstate.Store, env map[string]string, logger *servicelogger.Logger, nowFn func() time.Time) *heartbeat.Poller {
-	namespace := namespaceFor(env)
-	port := valueOr(env["FLEET_CONTROLLER_PORT"], "3003")
+func (d *deploymentReconciler) heartbeatDeps(logger *servicelogger.Logger) heartbeat.PollerDeps {
+	store, namespace, nowFn := d.store, d.namespace, d.now
+	port := valueOr(d.env["FLEET_CONTROLLER_PORT"], "3003")
 	var records map[string]platformstate.FleetRegistryRecord
-	client := &heartbeat.FleetStateClient{PrivateKey: env["FLEET_CONTROLLER_PRIVATE_KEY"], ResolveBaseURL: func(id string) string { return fleetURL(records[id], namespace, port) }, Logger: logger, Now: nowFn}
-	return heartbeat.NewPoller(heartbeat.PollerDeps{
+	var isolated map[string]bool
+	client := &heartbeat.FleetStateClient{PrivateKey: d.env["FLEET_CONTROLLER_PRIVATE_KEY"], ResolveBaseURL: func(id string) string { return fleetURL(records[id], namespace, port) }, Logger: logger, Now: nowFn}
+	return heartbeat.PollerDeps{
 		ListGatewayIDs: func(ctx context.Context) ([]string, error) {
 			roots, err := store.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{})
 			if err != nil {
@@ -742,17 +750,21 @@ func buildHeartbeatPoller(store *platformstate.Store, env map[string]string, log
 				return nil, err
 			}
 			records = make(map[string]platformstate.FleetRegistryRecord, len(runtimes))
+			isolated = make(map[string]bool)
 			for _, rec := range runtimes {
 				records[rec.GatewayID] = rec
 			}
 			for _, root := range roots {
 				if rec, ok := records[root.GatewayID]; ok && rec.Lifecycle != "retired" && (root.DesiredStatus == "running" || root.DesiredStatus == "draining") {
+					isolated[root.GatewayID] = root.GatewayClass == "isolated"
 					ids = append(ids, root.GatewayID)
 				}
 			}
 			return ids, nil
 		},
 		FetchFleetState: client.FetchFleetState,
+		OwnsEviction:    func(_ context.Context, id string) (bool, error) { return isolated[id], nil },
+		EvictSlug:       d.evictDeparted,
 		ReadAssignedSlugs: func(ctx context.Context, id string) ([]string, error) {
 			users, err := store.Users.ListByGateway(ctx, id, platformstate.IsolatedGatewayFilter{})
 			if err != nil {
@@ -777,22 +789,21 @@ func buildHeartbeatPoller(store *platformstate.Store, env map[string]string, log
 			return store.FleetRegistry.RecordHeartbeat(ctx, id, report)
 		},
 		ListActiveMigrations: func(ctx context.Context) ([]heartbeat.ActiveMigrationSource, error) {
-			ops, err := store.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
+			ops, err := store.Journal.ListOperationsByKind(ctx, "migrate-user", "pending", "running")
 			if err != nil {
 				return nil, err
 			}
 			var out []heartbeat.ActiveMigrationSource
 			for _, op := range ops {
-				if op.Kind == "migrate-user" {
-					if from, ok := op.Input["fromGatewayId"].(string); ok && from != "" {
-						out = append(out, heartbeat.ActiveMigrationSource{FromGatewayID: from})
-					}
-				}
+				out = append(out, heartbeat.ActiveMigrationSource{
+					FromGatewayID: textField(op.Input, "fromGatewayId"),
+					ToGatewayID:   textField(op.Input, "toGatewayId"),
+				})
 			}
 			return out, nil
 		},
 		Logger: logger,
-	})
+	}
 }
 
 func runConvergenceHealthTick(ctx context.Context, store *platformstate.Store, metrics *adminapi.MetricsRegistry, nowFn func() time.Time) error {

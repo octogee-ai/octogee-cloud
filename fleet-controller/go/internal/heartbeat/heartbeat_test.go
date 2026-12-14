@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -97,6 +98,78 @@ func TestEd25519SigningAndLegacyFallback(t *testing.T) {
 	}
 	if len(seenSigs) != 2 || !strings.Contains(seenSigs[0], ".") || strings.Contains(seenSigs[1], ".") {
 		t.Fatalf("expected v1 then legacy signature headers, got %v", seenSigs)
+	}
+}
+
+func TestEvictionRequiresConsecutiveConfirmedObservations(t *testing.T) {
+	for _, pause := range []string{"assigned", "migrating-in", "active", "unknown-journal", "unknown-owner", "shared", "unreachable", "unknown-assignment", "write-failed", "missing", "booting"} {
+		t.Run(pause, func(t *testing.T) {
+			phase := ""
+			calls := 0
+			unavailable := errors.New("fixture unavailable")
+			p := NewPoller(PollerDeps{
+				ListGatewayIDs: func(context.Context) ([]string, error) {
+					if phase == "missing" {
+						return nil, nil
+					}
+					return []string{"gw"}, nil
+				},
+				FetchFleetState: func(context.Context, string) (*GatewayFleetState, error) {
+					if phase == "unreachable" {
+						return nil, unavailable
+					}
+					s := &GatewayFleetState{Status: "ready", Users: []string{"sam"}}
+					if phase == "migrating-in" {
+						s.MigratingIn = []string{"sam"}
+					}
+					if phase == "booting" {
+						s.Status = "booting"
+					}
+					return s, nil
+				},
+				ReadAssignedSlugs: func(context.Context, string) ([]string, error) {
+					if phase == "unknown-assignment" {
+						return nil, unavailable
+					}
+					if phase == "assigned" {
+						return []string{"sam"}, nil
+					}
+					return nil, nil
+				},
+				ListActiveMigrations: func(context.Context) ([]ActiveMigrationSource, error) {
+					if phase == "unknown-journal" {
+						return nil, unavailable
+					}
+					if phase == "active" {
+						return []ActiveMigrationSource{{FromGatewayID: "gw"}}, nil
+					}
+					return nil, nil
+				},
+				WriteHeartbeat: func(context.Context, string, GatewayHeartbeatRecord) error {
+					if phase == "write-failed" {
+						return unavailable
+					}
+					return nil
+				},
+				OwnsEviction: func(context.Context, string) (bool, error) {
+					if phase == "unknown-owner" {
+						return false, unavailable
+					}
+					return phase != "shared", nil
+				},
+				EvictSlug: func(context.Context, string, string) error { calls++; return nil },
+			})
+			for i, state := range []string{"", pause, "", ""} {
+				phase = state
+				if err := p.PollOnce(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				p.WaitBackgroundEvictions()
+				if i < 3 && calls != 0 || i == 3 && calls != 1 {
+					t.Fatalf("poll %d: evicted %d times", i+1, calls)
+				}
+			}
+		})
 	}
 }
 

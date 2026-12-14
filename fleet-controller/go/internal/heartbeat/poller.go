@@ -187,6 +187,7 @@ type PollerDeps struct {
 
 type ActiveMigrationSource struct {
 	FromGatewayID string
+	ToGatewayID   string
 }
 
 type Poller struct {
@@ -218,16 +219,28 @@ func (p *Poller) WaitBackgroundEvictions() {
 func (p *Poller) PollOnce(ctx context.Context) error {
 	gatewayIDs, err := p.deps.ListGatewayIDs(ctx)
 	if err != nil {
+		p.mu.Lock()
+		clear(p.streaks)
+		p.mu.Unlock()
 		return err
 	}
-	activeSourceGateways := map[string]bool{}
+	p.mu.Lock()
+	for id := range p.streaks {
+		if !slices.Contains(gatewayIDs, id) {
+			delete(p.streaks, id)
+		}
+	}
+	p.mu.Unlock()
+	movingGateways := map[string]bool{}
+	unknownMigrations := false
 	if p.deps.ListActiveMigrations != nil {
 		if migrations, mErr := p.deps.ListActiveMigrations(ctx); mErr == nil {
 			for _, m := range migrations {
-				if m.FromGatewayID != "" {
-					activeSourceGateways[m.FromGatewayID] = true
-				}
+				movingGateways[m.FromGatewayID] = true
+				movingGateways[m.ToGatewayID] = true
 			}
+		} else {
+			unknownMigrations = true
 		}
 	}
 
@@ -239,7 +252,7 @@ func (p *Poller) PollOnce(ctx context.Context) error {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			p.pollOneGateway(ctx, id, activeSourceGateways[id])
+			p.pollOneGateway(ctx, id, unknownMigrations || movingGateways[id])
 		}(gwID)
 	}
 	wg.Wait()
@@ -247,6 +260,15 @@ func (p *Poller) PollOnce(ctx context.Context) error {
 }
 
 func (p *Poller) pollOneGateway(ctx context.Context, gatewayID string, migrationLocked bool) {
+	// An interrupted or suppressed observation breaks the departure streak.
+	confirmed := false
+	defer func() {
+		if !confirmed {
+			p.mu.Lock()
+			delete(p.streaks, gatewayID)
+			p.mu.Unlock()
+		}
+	}()
 	state, err := p.deps.FetchFleetState(ctx, gatewayID)
 	if err != nil || state == nil {
 		if p.deps.OnUnreachable != nil {
@@ -275,9 +297,10 @@ func (p *Poller) pollOneGateway(ctx context.Context, gatewayID string, migration
 		if p.deps.Logger != nil {
 			p.deps.Logger.Error("write gateway heartbeat failed", servicelogger.Fields{"gatewayId": gatewayID, "error": err.Error()})
 		}
+		return
 	}
 
-	if migrationLocked || p.deps.EvictSlug == nil {
+	if migrationLocked || p.deps.EvictSlug == nil || state.Status != "ready" {
 		return
 	}
 	owns := true
@@ -300,6 +323,10 @@ func (p *Poller) pollOneGateway(ctx context.Context, gatewayID string, migration
 			departedSet[s] = true
 		}
 	}
+	if len(departedSet) == 0 {
+		return
+	}
+	confirmed = true
 
 	var toEvict []string
 	p.mu.Lock()
@@ -338,7 +365,9 @@ func (p *Poller) pollOneGateway(ctx context.Context, gatewayID string, migration
 				}
 				p.mu.Unlock()
 			}()
-			_ = p.deps.EvictSlug(ctx, gatewayID, s)
+			if err := p.deps.EvictSlug(ctx, gatewayID, s); err != nil && ctx.Err() == nil && p.deps.Logger != nil {
+				p.deps.Logger.Error("isolated departure cleanup deferred", servicelogger.Fields{"gatewayId": gatewayID})
+			}
 		}(slug)
 	}
 }

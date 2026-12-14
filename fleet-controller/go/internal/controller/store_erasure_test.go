@@ -19,7 +19,10 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
-type sharedCleanupPod struct{ mockKubeTransport }
+type sharedCleanupPod struct {
+	mockKubeTransport
+	gatewayID string
+}
 
 func (p *sharedCleanupPod) Request(_ context.Context, _ kube.HTTPRequest) (*kube.HTTPResponse, error) {
 	image := "reg/test@sha256:" + strings.Repeat("1", 64)
@@ -27,7 +30,7 @@ func (p *sharedCleanupPod) Request(_ context.Context, _ kube.HTTPRequest) (*kube
 	for _, name := range []string{"gateway", "gateway-edge"} {
 		containers = append(containers, map[string]any{"name": name, "image": image, "imageID": image, "containerID": name, "state": map[string]any{"running": map[string]any{}}})
 	}
-	pod := map[string]any{"metadata": map[string]any{"name": "cleanup", "uid": "pod", "labels": map[string]string{"gateway-id": "shared-cleanup"}}, "spec": map[string]any{"containers": containers}, "status": map[string]any{"phase": "Running", "podIP": "10.1.0.3", "containerStatuses": containers, "conditions": []any{map[string]string{"type": "Ready", "status": "True"}}}}
+	pod := map[string]any{"metadata": map[string]any{"name": "cleanup", "uid": "pod", "labels": map[string]string{"gateway-id": valueOr(p.gatewayID, "shared-cleanup")}}, "spec": map[string]any{"containers": containers}, "status": map[string]any{"phase": "Running", "podIP": "10.1.0.3", "containerStatuses": containers, "conditions": []any{map[string]string{"type": "Ready", "status": "True"}}}}
 	buf, err := json.Marshal(map[string]any{"items": []any{pod}})
 	return &kube.HTTPResponse{Status: 200, Body: buf}, err
 }
