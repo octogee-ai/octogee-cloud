@@ -53,7 +53,6 @@ type GatewayPreStopFlushDeps struct {
 	SyncBlobs        func(context.Context) error
 	SyncSystemConfig func(context.Context) (string, error)
 	SyncRuntimeState func(context.Context) error
-	ReleaseGiteaKey  func(context.Context) error
 	Log              func(string)
 	Now              func() int64
 }
@@ -114,22 +113,7 @@ func RunGatewayPreStopFlush(ctx context.Context, deps GatewayPreStopFlushDeps) f
 	sysCfgStep, acceptedCommit := runStep(ctx, nowFn, logFn, "system-config", deps.SyncSystemConfig)
 	rtWG.Wait()
 
-	durableSteps := []fleetbroker.PreStopFlushStep{workspaceStep, blobsStep, sysCfgStep, runtimeStep}
-	safeToRelease := quiesceStep.Status != "failed"
-	for _, st := range durableSteps {
-		if st.Status == "failed" {
-			safeToRelease = false
-			break
-		}
-	}
-	var releaseFn func(context.Context) (string, error)
-	if safeToRelease {
-		releaseFn = wrapSimpleStep(deps.ReleaseGiteaKey)
-	}
-	keyStep, _ := runStep(ctx, nowFn, logFn, "gitea-key-release", releaseFn)
-
-	steps := append([]fleetbroker.PreStopFlushStep{quiesceStep}, durableSteps...)
-	steps = append(steps, keyStep)
+	steps := []fleetbroker.PreStopFlushStep{quiesceStep, workspaceStep, blobsStep, sysCfgStep, runtimeStep}
 	dur := nowFn() - started
 	ok := true
 	for _, st := range steps {
@@ -330,31 +314,6 @@ func RunFullFlush(ctx context.Context, opts FullFlushOptions) (fleetbroker.PreSt
 		}
 	}
 
-	releaseKeyFn := func(c context.Context) error {
-		var keys []LocalUserPubKey
-		if cfg.BuilderSlug != "" {
-			if pk := ReadLocalUserPubKey(openclawDir, cfg.BuilderSlug); pk != "" {
-				keys = []LocalUserPubKey{{Slug: cfg.BuilderSlug, PubKey: pk}}
-			}
-		} else {
-			var err error
-			keys, err = ListLocalUserPubKeys(openclawDir)
-			if err != nil {
-				return err
-			}
-		}
-		var failures []string
-		for _, k := range keys {
-			if _, err := broker.ReleaseGitKey(c, k.Slug, k.PubKey); err != nil {
-				failures = append(failures, fmt.Sprintf("%s: %v", k.Slug, err))
-			}
-		}
-		if len(failures) > 0 {
-			return fmt.Errorf("[prestop-flush] Gitea key release failed: %s", strings.Join(failures, "; "))
-		}
-		return nil
-	}
-
 	result := RunGatewayPreStopFlush(ctx, GatewayPreStopFlushDeps{
 		GatewayID:        cfg.GatewayID,
 		GatewayClass:     cfg.GatewayClass,
@@ -363,7 +322,6 @@ func RunFullFlush(ctx context.Context, opts FullFlushOptions) (fleetbroker.PreSt
 		SyncBlobs:        syncBlobsFn,
 		SyncSystemConfig: syncSysCfgFn,
 		SyncRuntimeState: syncRuntimeFn,
-		ReleaseGiteaKey:  releaseKeyFn,
 		Log:              logFn,
 	})
 
