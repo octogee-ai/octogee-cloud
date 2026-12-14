@@ -476,6 +476,9 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 			target.RPC = runtime
 			target.Lifecycle = NewLifecycleService("builder", "isolated", root, true, "alice", target.Lifecycle.Broker, runtime, target.Runtime, target.LookupEnv, nil)
 			alive := transferSupervisor(t, target, !held)
+			if !held && !tc.cancel {
+				check(os.MkdirAll(filepath.Join(root, "agents", "octogee-alice-coach", "agent"), 0700))
+			}
 			if held {
 				target.finalCandidate.cli = func(ctx context.Context, args ...string) ([]byte, error) {
 					if reflect.DeepEqual(args, []string{"agents", "list", "--json"}) {

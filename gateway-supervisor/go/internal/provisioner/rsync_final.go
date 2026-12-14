@@ -26,7 +26,8 @@ func (m *MigrationHTTPState) syncFailure(stage string, err error) {
 	switch stage {
 	case "prepare", "source-authority", "manifest", "detach", "send", "receive",
 		"anchor-export", "source-schema", "anchor-snapshot", "copy", "portable-export",
-		"stage", "admission", "publish", "restore", "projects", "profiles",
+		"stage", "admission", "publish", "publish-agent", "publish-precopy",
+		"publish-install", "restore", "projects", "profiles",
 		"apply", "verify", "commit", "ack":
 		m.Log("[native-sync] " + stage + " failed")
 	}
