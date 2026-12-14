@@ -1539,9 +1539,25 @@ func (s *Surface) AttachWSRoutes(router *ws.UpgradeRouter) {
 				_ = browser.WriteClose(ws.CloseTryAgainLater, "dashboard-socket-limit")
 				return
 			}
-			s.bridgeControlSocket(browser, r, ticket, sess, release)
+			s.bridgeControlSocket(browser, r, ticket, sess, release, nil)
 		},
 	})
+}
+
+type MobileTransport interface {
+	Role() string
+	PrepareConnect(ctx context.Context, frame map[string]any, nonce string) (string, error)
+	AcceptFrame(ctx context.Context, frame map[string]any) (map[string]any, error)
+	Authorize(ctx context.Context) error
+}
+
+func (s *Surface) BridgeMobileSocket(browser *ws.Conn, r *http.Request, sess Session, mobile MobileTransport) {
+	release, ok := s.opts.Limiter.AcquireSocket(ResourceIdentity{UID: sess.UID, GatewayID: sess.GatewayID, SessionID: sess.SessionID})
+	if !ok {
+		_ = browser.WriteClose(ws.ClosePolicyViolation, "mobile-limited")
+		return
+	}
+	s.bridgeControlSocket(browser, r, "/", sess, release, mobile)
 }
 
 type pendingControlRPC struct {
@@ -1567,7 +1583,7 @@ func rpcDeadlineFor(cat RpcCategory, method string, override time.Duration) time
 	return DefaultRPCTimeout
 }
 
-func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, requestPath string, sess Session, socketRelease func()) {
+func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, requestPath string, sess Session, socketRelease func(), mobile MobileTransport) {
 	perUser := openclawrpc.IsPerUserControlIdentity(s.opts.Getenv)
 	var gwToken string
 	if !perUser {
@@ -1645,7 +1661,7 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 
 		socketRelease()
 		code := ws.CloseInternalServerErr
-		if reason == "session-expired" || reason == "capability-revoked" || reason == "invalid-dashboard-frame" || reason == "protocol-invalid" {
+		if reason == "session-expired" || reason == "capability-revoked" || reason == "invalid-dashboard-frame" || reason == "protocol-invalid" || reason == "mobile-connect-rejected" {
 			code = ws.ClosePolicyViolation
 		}
 		_ = browser.WriteClose(code, reason)
@@ -1664,6 +1680,13 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				if mobile != nil {
+					if err := mobile.Authorize(ctx); err != nil {
+						closeBoth("capability-revoked")
+						return
+					}
+					continue
+				}
 				if _, ok := s.opts.Sessions.Verify(r.Header.Get("Cookie"), sess.GatewayID, sess.RevisionID); !ok {
 					closeBoth("session-expired")
 					return
@@ -1698,7 +1721,20 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 			_ = browser.WriteText(PolicyErrorJSON(id, "inflight-limited"))
 			return
 		}
-		rewritten, ok := RewriteTrustedConnect(frame, n, connectIdent, runtime.GOOS)
+		var rewritten string
+		if mobile != nil {
+			prepared, err := mobile.PrepareConnect(ctx, frame, n)
+			if err != nil {
+				leaseRel()
+				id, _ := frame["id"].(string)
+				_ = browser.WriteText(MobileConnectRejectedJSON(id))
+				closeBoth("mobile-connect-rejected")
+				return
+			}
+			rewritten, ok = prepared, true
+		} else {
+			rewritten, ok = RewriteTrustedConnect(frame, n, connectIdent, runtime.GOOS)
+		}
 		if !ok {
 			leaseRel()
 			id, _ := frame["id"].(string)
@@ -1755,6 +1791,15 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 			if typ == "res" && id == "" {
 				closeBoth("protocol-invalid")
 				return
+			}
+			if mobile != nil && n == "" {
+				mu.Lock()
+				_, answersPending := pending[id]
+				admitted := installed != nil || (typ == "res" && answersPending)
+				mu.Unlock()
+				if !admitted {
+					continue
+				}
 			}
 
 			var req *pendingControlRPC
@@ -1818,6 +1863,25 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 			}
 
 			outFrame := frame
+			if mobile != nil {
+				if n == "" {
+					accepted, err := mobile.AcceptFrame(ctx, frame)
+					if err != nil {
+						closeBoth("transport-rejected")
+						return
+					}
+					outFrame = accepted
+				}
+				if req != nil && req.method == "desktop.observe" {
+					outFrame = withoutDesktopPath(outFrame)
+				}
+				raw, _ := json.Marshal(outFrame)
+				if err := browser.WriteText(string(raw)); err != nil {
+					closeBoth("browser-closed")
+					return
+				}
+				continue
+			}
 			if req != nil && req.method == "desktop.observe" {
 				proj, err := s.opts.DesktopTickets.Project(frame, sess)
 				if err != nil {
@@ -1850,9 +1914,27 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 				closeBoth("browser-closed")
 				return
 			}
-			if _, _, ok := s.opts.Sessions.TouchSession(sess); !ok || op == ws.OpcodeBinary || len(data) > MaxBrowserWSFrameBytes {
+			limit := MaxBrowserWSFrameBytes
+			if mobile != nil {
+				mu.Lock()
+				if installed != nil && mobile.Role() == "node" {
+					limit = MaxUpstreamWSFrameBytes
+				}
+				mu.Unlock()
+			} else if _, _, ok := s.opts.Sessions.TouchSession(sess); !ok {
 				closeBoth("invalid-dashboard-frame")
 				return
+			}
+			if op == ws.OpcodeBinary || len(data) > limit {
+				closeBoth("invalid-dashboard-frame")
+				return
+			}
+			if mobile != nil && mobile.Role() == "node" && limit == MaxUpstreamWSFrameBytes {
+				if err := upstream.WriteText(string(data)); err != nil {
+					closeBoth("upstream-unavailable")
+					return
+				}
+				continue
 			}
 			var frame map[string]any
 			if json.Unmarshal(data, &frame) != nil || frame == nil {
@@ -2083,4 +2165,31 @@ func StartCapabilityHeartbeat(getenv func(string) string, interval time.Duration
 		}
 		_ = os.Remove(tmp)
 	}, nil
+}
+
+func MobileConnectRejectedJSON(id string) string {
+	raw, _ := json.Marshal(map[string]any{"type": "res", "id": id, "ok": false, "error": map[string]any{
+		"code": "INVALID_REQUEST", "message": "Mobile connection rejected. Create a new QR if setup was interrupted.",
+		"details": map[string]any{"code": "AUTH_BOOTSTRAP_TOKEN_INVALID"},
+	}})
+	return string(raw)
+}
+
+func withoutDesktopPath(frame map[string]any) map[string]any {
+	payload, ok := frame["payload"].(map[string]any)
+	if !ok {
+		return frame
+	}
+	stripped := make(map[string]any, len(payload))
+	for k, v := range payload {
+		if k != "wsPath" {
+			stripped[k] = v
+		}
+	}
+	out := make(map[string]any, len(frame))
+	for k, v := range frame {
+		out[k] = v
+	}
+	out["payload"] = stripped
+	return out
 }
