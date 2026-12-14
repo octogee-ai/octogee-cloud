@@ -31,6 +31,13 @@ function releaseCheck(runs: unknown[], jobs: Jobs) {
 }
 
 describe("the release's kind smoke requirement", () => {
+  it("excludes successful alternate-model diagnostics from release evidence", () => {
+    const diagnostic = run(1, kindSmokeRunTitle(sha) + " (Luna diagnostic)", "success");
+    const jobs = jobsFrom({ 1: smokes("success", "success", "success"), 2: smokes("success", "success", "success") });
+    expect(() => successfulKindSmokeRun(sha, [diagnostic], jobs)).toThrow();
+    expect(successfulKindSmokeRun(sha, [diagnostic, run(2, kindSmokeRunTitle(sha), "success")], jobs)).toBe(2);
+  });
+
   it("passes with a Kind smoke run for the tagged commit where both release smokes passed, even after a failed one", () => {
     const runs = [run(3, kindSmokeRunTitle(sha), "failure"), run(2, kindSmokeRunTitle(sha), "success")];
     const jobs = { 3: smokes("failure", "success", "success"), 2: smokes("success", "success", "success") };
@@ -72,7 +79,10 @@ describe("the release's kind smoke requirement", () => {
 
   it("matches the run name the Kind smoke workflow gives each run", () => {
     const workflow = parse(readFileSync(join(root, ".github/workflows/kind-smoke.yml"), "utf8"));
-    expect(workflow["run-name"].replace("${{ github.event.workflow_run.head_sha || inputs.sha }}", sha)).toBe(kindSmokeRunTitle(sha));
+    const title = workflow["run-name"].replace("${{ github.event.workflow_run.head_sha || inputs.sha }}", sha);
+    const suffix = "${{ inputs.luna_diagnostic && ' (Luna diagnostic)' || '' }}";
+    expect(title.replace(suffix, "")).toBe(kindSmokeRunTitle(sha));
+    expect(title.replace(suffix, " (Luna diagnostic)")).toBe(kindSmokeRunTitle(sha) + " (Luna diagnostic)");
   });
 
   it("is a step of the release job, after the Build main check", () => {

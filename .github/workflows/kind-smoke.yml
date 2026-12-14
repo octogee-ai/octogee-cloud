@@ -1,5 +1,5 @@
 name: Kind smoke
-run-name: Kind smoke at ${{ github.event.workflow_run.head_sha || inputs.sha }}
+run-name: Kind smoke at ${{ github.event.workflow_run.head_sha || inputs.sha }}${{ inputs.luna_diagnostic && ' (Luna diagnostic)' || '' }}
 
 on:
   workflow_run: # zizmor: ignore[dangerous-triggers]
@@ -8,6 +8,10 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
+      luna_diagnostic:
+        description: Run synthetic fixtures with Luna for diagnosis only. Excluded from release qualification.
+        type: boolean
+        default: false
       sha:
         description: Full SHA of a main commit whose Build main published its images
         type: string
@@ -17,6 +21,7 @@ permissions:
   contents: read
 
 env:
+  KIND_AGENT_MODEL: ${{ inputs.luna_diagnostic && 'platform-openrouter/openai/gpt-6-luna' || 'platform-openrouter/meta/muse-ember' }}
   OCTOGEE_FLEET_VERSION: v0.6.0
   OCTOGEE_FLEET_COMMIT: 10f4f9e660387732e23ff8ad4802c16bd498e8b6
 
@@ -121,7 +126,7 @@ jobs:
       - name: Get a reply from a user's agent through the LLM broker
         run: |
           node scripts/ops/kind-agent-round-trip.mjs --state="$RUNNER_TEMP/kind-state/octogee" \
-            --fleet="$RUNNER_TEMP/bin/octogee-fleet" --model=platform-openrouter/meta/muse-ember
+            --fleet="$RUNNER_TEMP/bin/octogee-fleet" --model="$KIND_AGENT_MODEL"
       - name: Show cluster status on failure
         if: failure()
         run: |
@@ -197,7 +202,7 @@ jobs:
           OCTOGEE_KIND_ISOLATED_TEAMMATE: ada
         run: |
           node scripts/ops/kind-isolated-gateway.mjs --state="$RUNNER_TEMP/kind-state/octogee" \
-            --fleet="$RUNNER_TEMP/bin/octogee-fleet" --model=platform-openrouter/meta/muse-ember
+            --fleet="$RUNNER_TEMP/bin/octogee-fleet" --model="$KIND_AGENT_MODEL"
       - name: Show cluster status on failure
         if: failure()
         run: |
@@ -292,7 +297,7 @@ jobs:
           PREVIOUS_SHA: ${{ steps.previous.outputs.sha }}
         run: |
           node scripts/ops/kind-upgrade.mjs seed --state="$RUNNER_TEMP/kind-state/octogee" --fleet="$RUNNER_TEMP/bin/octogee-fleet" \
-            --model=platform-openrouter/meta/muse-ember --previous="$PREVIOUS_SHA" --candidate="$CANDIDATE_SHA"
+            --model="$KIND_AGENT_MODEL" --previous="$PREVIOUS_SHA" --candidate="$CANDIDATE_SHA"
       - name: Roll the platform to the candidate
         env:
           PREVIOUS_SHA: ${{ steps.previous.outputs.sha }}
@@ -305,7 +310,7 @@ jobs:
           PREVIOUS_SHA: ${{ steps.previous.outputs.sha }}
         run: |
           node scripts/ops/kind-upgrade.mjs verify --state="$RUNNER_TEMP/kind-state/octogee" --fleet="$RUNNER_TEMP/bin/octogee-fleet" \
-            --model=platform-openrouter/meta/muse-ember --previous="$PREVIOUS_SHA" --candidate="$CANDIDATE_SHA"
+            --model="$KIND_AGENT_MODEL" --previous="$PREVIOUS_SHA" --candidate="$CANDIDATE_SHA"
       - name: Show cluster status on failure
         if: failure()
         run: |

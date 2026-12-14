@@ -1,8 +1,17 @@
 name: Native provisioner check
-run-name: Native provisioner Kind check at ${{ github.sha }}
+run-name: Native provisioner Kind check at ${{ github.sha }}${{ inputs.luna_diagnostic && ' (Luna diagnostic)' || '' }}
 
 # Separate from kind-smoke.yml so the check can never satisfy a release gate.
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      luna_diagnostic:
+        description: Run synthetic fixtures with Luna for diagnosis only. Excluded from release qualification.
+        type: boolean
+        default: false
+
+env:
+  KIND_AGENT_MODEL: ${{ inputs.luna_diagnostic && 'platform-openrouter/openai/gpt-6-luna' || 'platform-openrouter/meta/muse-ember' }}
 
 permissions:
   actions: read
@@ -95,7 +104,7 @@ jobs:
           PREVIOUS_SHA: ${{ steps.previous.outputs.sha }}
         run: |
           node scripts/ops/kind-upgrade.mjs seed --state="$RUNNER_TEMP/kind-state/octogee" --fleet="$RUNNER_TEMP/bin/octogee-fleet" \
-            --model=platform-openrouter/meta/muse-ember --previous="$PREVIOUS_SHA" --candidate="$GITHUB_SHA"
+            --model="$KIND_AGENT_MODEL" --previous="$PREVIOUS_SHA" --candidate="$GITHUB_SHA"
       - name: Install both native gateway images only in the disposable registry
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
@@ -108,14 +117,14 @@ jobs:
           PREVIOUS_SHA: ${{ steps.previous.outputs.sha }}
         run: |
           node scripts/ops/kind-upgrade.mjs verify --state="$RUNNER_TEMP/kind-state/octogee" --fleet="$RUNNER_TEMP/bin/octogee-fleet" \
-            --model=platform-openrouter/meta/muse-ember --previous="$PREVIOUS_SHA" --candidate="$GITHUB_SHA"
+            --model="$KIND_AGENT_MODEL" --previous="$PREVIOUS_SHA" --candidate="$GITHUB_SHA"
       - name: Verify executable identity at every new gateway mount
         env:
           OCTOGEE_EXPECT_NATIVE_PROVISIONER: "true"
         run: |
           set -euo pipefail
           state="$RUNNER_TEMP/kind-state/octogee"
-          common=(--state="$state" --fleet="$RUNNER_TEMP/bin/octogee-fleet" --model=platform-openrouter/meta/muse-ember)
+          common=(--state="$state" --fleet="$RUNNER_TEMP/bin/octogee-fleet" --model="$KIND_AGENT_MODEL")
           if [[ "$MODE" == isolated ]]; then
             node scripts/ops/kind-isolated-gateway.mjs "${common[@]}" --teammate=ada
           else

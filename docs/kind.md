@@ -667,6 +667,14 @@ gateways of the new build.
 The upgrade smoke fails the Kind smoke run like the other two, but
 [a release](releasing.md) requires only the shared and isolated smokes.
 
+If Muse Ember is unavailable, use the manual `luna_diagnostic` option on
+Kind smoke or Native provisioner check to isolate provider failures. It pins
+the disposable fixtures to GPT-6 Luna through OpenRouter, including both
+sides of the upgrade. The jobs still require a real reply and a matching
+usage ledger entry. The run title ends in `(Luna diagnostic)` and the
+release check excludes it. Automatic runs and ordinary reruns keep Muse
+Ember. The option leaves the settings of hosted environments unchanged.
+
 All three jobs run in the `agent-round-trip` environment, which only `main` can use;
 the installer stores the environment's `OPENROUTER_API_KEY` secret in the
 cluster. Pull requests never run this workflow.

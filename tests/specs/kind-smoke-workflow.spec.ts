@@ -30,7 +30,15 @@ describe("Kind smoke", () => {
   });
 
   it("names each run after the commit it tests", () => {
-    expect(kindSmoke["run-name"]).toBe("Kind smoke at ${{ github.event.workflow_run.head_sha || inputs.sha }}");
+    expect(kindSmoke["run-name"]).toBe("Kind smoke at ${{ github.event.workflow_run.head_sha || inputs.sha }}${{ inputs.luna_diagnostic && ' (Luna diagnostic)' || '' }}");
+  });
+
+  it("keeps the optional diagnostic separate and pins the same model on both sides of an upgrade", () => {
+    expect(kindSmoke.on.workflow_dispatch.inputs.luna_diagnostic).toMatchObject({ type: "boolean", default: false });
+    expect(kindSmoke.env.KIND_AGENT_MODEL).toBe("${{ inputs.luna_diagnostic && 'platform-openrouter/openai/gpt-6-luna' || 'platform-openrouter/meta/muse-ember' }}");
+    const runs = smokes.flatMap(job => job.steps ?? []).map(step => step.run ?? "").filter(run => run.includes("--model="));
+    expect(runs).toHaveLength(4);
+    for (const run of runs) expect(run).toContain('--model="$KIND_AGENT_MODEL"');
   });
 
   it("keeps the smoke jobs, each testing the built commit with that Build main run's image manifest", () => {
