@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { parseScheduleCheckpoint } from "@octogee/core/fleet-state";
 import { setTimeout as wait } from "node:timers/promises";
-import type { FleetBrokerClient } from "./fleet-broker-client.js";
+import { FleetBrokerHttpError, type FleetBrokerClient } from "./fleet-broker-client.js";
 import type { GatewayInventoryEvent, GatewayRpcClient } from "./gateway-rpc.js";
 import { schedulerHandoffAgentIds } from "./agent-roster-deletion.js";
 
@@ -41,11 +41,19 @@ async function captureScheduleOwner(input: CheckpointInput, owner: ScheduleOwner
   return true;
 }
 
+function missingRecordedJobs(error: unknown): boolean {
+  return error instanceof FleetBrokerHttpError && error.status === 409 && error.message.includes("schedule_checkpoint_missing_jobs");
+}
+
+const REFUSED_OWNER_RETRY_MS = 10 * 60_000;
+
+type RefusedOwners = { owners: Map<string, number>; retry: boolean };
+
 export async function checkpointGatewaySchedules(
   input: CheckpointInput,
-  options: { signal?: AbortSignal; requireSlug?: string } = {},
+  options: { signal?: AbortSignal; requireSlug?: string; refused?: RefusedOwners } = {},
 ): Promise<void> {
-  const { signal, requireSlug } = options;
+  const { signal, requireSlug, refused } = options;
   const owners = await scheduleOwners(input);
   if (requireSlug) {
     const owner = owners.find(user => user.slug === requireSlug);
@@ -55,11 +63,23 @@ export async function checkpointGatewaySchedules(
   }
   for (const owner of owners) {
     if (signal?.aborted) return;
-    try {
-      await captureScheduleOwner(input, owner, signal);
-    } catch (error) {
-      input.log(`[gateway-schedules] checkpoint failed for ${owner.slug}: ${error instanceof Error ? error.message : String(error)}`);
+    await auditScheduleOwner(input, owner, signal, refused);
+  }
+}
+
+async function auditScheduleOwner(
+  input: CheckpointInput, owner: ScheduleOwner, signal?: AbortSignal, refused?: RefusedOwners,
+): Promise<void> {
+  const refusedAt = refused?.owners.get(owner.uid);
+  if (refusedAt !== undefined && !refused?.retry && Date.now() - refusedAt < REFUSED_OWNER_RETRY_MS) return;
+  try {
+    if (await captureScheduleOwner(input, owner, signal)) refused?.owners.delete(owner.uid);
+  } catch (error) {
+    if (refused && missingRecordedJobs(error)) {
+      refused.owners.set(owner.uid, Date.now());
+      if (refusedAt !== undefined) return;
     }
+    input.log(`[gateway-schedules] checkpoint failed for ${owner.slug}: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 
@@ -69,6 +89,8 @@ export function startGatewayScheduleObserver(input: CheckpointInput, auditMs = 3
   const watch = subscribeInventory.bind(input.rpc);
   const control = new AbortController();
   const { signal } = control;
+  const refusedOwners = new Map<string, number>();
+  let retryRefused = false;
   let pending = false;
   let running = false;
 
@@ -77,7 +99,9 @@ export function startGatewayScheduleObserver(input: CheckpointInput, auditMs = 3
     try {
       while (pending && !signal.aborted) {
         pending = false;
-        await checkpointGatewaySchedules(input, { signal });
+        const retry = retryRefused;
+        retryRefused = false;
+        await checkpointGatewaySchedules(input, { signal, refused: { owners: refusedOwners, retry } });
       }
     } catch (error) {
       input.log(`[gateway-schedules] checkpoint failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -88,6 +112,7 @@ export function startGatewayScheduleObserver(input: CheckpointInput, auditMs = 3
 
   function notify(event?: GatewayInventoryEvent) {
     if (signal.aborted) return;
+    if (event !== undefined) retryRefused = true;
     if (event === "config.changed" || event === "connected") input.onConfigChange?.();
     pending = true;
     if (!running) void refresh();
@@ -102,13 +127,16 @@ export function startGatewayScheduleObserver(input: CheckpointInput, auditMs = 3
     }
   }
 
-  const audit = setInterval(notify, auditMs);
+  const audit = setInterval(() => notify(), auditMs);
   audit.unref();
   void subscribe().catch(error => {
     if (!signal.aborted) input.log(`[gateway-schedules] observer stopped: ${error instanceof Error ? error.message : String(error)}`);
   });
   return {
-    wake: () => notify(),
+    wake: () => {
+      retryRefused = true;
+      notify();
+    },
     close: () => { clearInterval(audit); control.abort(); },
   };
 }
