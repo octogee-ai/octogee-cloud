@@ -39,12 +39,12 @@ function stubs(flushStatus: number): Record<string, string> {
     "echo flush-detail >&2",
     `exit ${flushStatus}`,
   ].join("\n") + "\n", { mode: 0o700 });
-  return { ...process.env, PATH: `${dir}:${process.env.PATH}`, OCTOGEE_SUPERVISOR_BIN: path.join(dir, "octogee-supervisor") } as Record<string, string>;
+  return { ...process.env, PATH: `${dir}:${process.env.PATH}`, OCTOGEE_SUPERVISOR_BIN: path.join(dir, "octogee-supervisor"), OCTOGEE_TEST_SHIM: shim } as Record<string, string>;
 }
 
 function localize(command: string): string {
   return command
-    .replaceAll("/octogee/gateway/bundled-entrypoint-runner.sh", shim)
+    .replaceAll("/octogee/gateway/bundled-entrypoint-runner.sh", '"$OCTOGEE_TEST_SHIM"')
     .replaceAll("/proc/1/fd/1", `${dir}/stdout`)
     .replaceAll("/proc/1/fd/2", `${dir}/stderr`)
     .replaceAll("/home/node/.openclaw/prestop-finished", `${dir}/prestop-finished`);
