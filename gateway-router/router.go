@@ -177,6 +177,27 @@ func removeDotSegments(input string) string {
 	return strings.Join(output, "")
 }
 
+// A mount is one literal segment. Public resource names can carry escaped
+// text, but path structure must be unambiguous before forwarding. Preserve
+// the trailing slash on a directory and leave the query string untouched.
+func validGatewayTail(parts []string) bool {
+	for i, part := range parts {
+		if part == "" && i < len(parts)-1 {
+			return false
+		}
+		if i == 0 && (part == "internal" || strings.Contains(part, "%")) {
+			return false
+		}
+		// Validate segment boundaries on the decoded value, but forward
+		// the original spelling of filenames such as v1%2E2.json.
+		decoded, err := url.PathUnescape(part)
+		if err != nil || decoded == "." || decoded == ".." || strings.ContainsAny(decoded, `/\`) {
+			return false
+		}
+	}
+	return true
+}
+
 func ResolveGatewaySurfaceTarget(
 	rawURL string,
 	namespace string,
@@ -204,14 +225,8 @@ func ResolveGatewaySurfaceTarget(
 		revPtr = &r
 		tail = afterGateway[2:]
 	}
-	if len(tail) > 0 {
-		if strings.Contains(tail[0], "%") {
-			return GatewaySurfaceTarget{}, false
-		}
-		firstSegment, err := url.PathUnescape(tail[0])
-		if err != nil || firstSegment == "internal" {
-			return GatewaySurfaceTarget{}, false
-		}
+	if !validGatewayTail(tail) {
+		return GatewaySurfaceTarget{}, false
 	}
 	remainder := ""
 	if len(tail) > 0 {
