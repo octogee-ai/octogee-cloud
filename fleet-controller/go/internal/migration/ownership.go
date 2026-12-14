@@ -84,12 +84,12 @@ func verifyStoreOwner(ctx context.Context, tx pgx.Tx, b OwnerBinding) error {
 	return nil
 }
 
-func (h StoreHandoff) Transfer(ctx context.Context, tx pgx.Tx, c TrustedCatalog, assertCurrent func() error) error {
+func (h StoreHandoff) lock(ctx context.Context, tx pgx.Tx, assertCurrent func() error) error {
+	if assertCurrent == nil {
+		return errors.New("missing handoff claim")
+	}
 	if err := h.Validate(); err != nil {
 		return err
-	}
-	if assertCurrent == nil || !commitSHA.MatchString(c.SourceSHA) || len(c.Expressions) == 0 {
-		return errors.New("missing handoff claim")
 	}
 	if _, err := tx.Exec(ctx, "SET LOCAL search_path=pg_catalog; SET LOCAL row_security=off; SET LOCAL lock_timeout='60s'; SET LOCAL statement_timeout='30s'"); err != nil {
 		return err
@@ -118,6 +118,16 @@ func (h StoreHandoff) Transfer(ctx context.Context, tx pgx.Tx, c TrustedCatalog,
 		return err
 	}
 	if _, err := tx.Exec(ctx, "SET LOCAL lock_timeout='2s'"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (h StoreHandoff) Transfer(ctx context.Context, tx pgx.Tx, c TrustedCatalog, assertCurrent func() error) error {
+	if !commitSHA.MatchString(c.SourceSHA) || len(c.Expressions) == 0 {
+		return errors.New("missing handoff claim")
+	}
+	if err := h.lock(ctx, tx, assertCurrent); err != nil {
 		return err
 	}
 	stores := slices.Clone(h.Anchors)

@@ -56,6 +56,27 @@ func TestPostgresStoreHandoff(t *testing.T) {
 	sql("CREATE TABLE " + schema + ".openclaw_schema_meta (store text,store_id text)")
 	sql("INSERT INTO " + schema + ".openclaw_schema_meta VALUES ('agent','11111111-2222-3333-4444-555555555555')")
 	sql("RESET ROLE")
+	{
+		sub, err := tx.Begin(ctx)
+		check(err)
+		sql("SET LOCAL ROLE " + move.Source.Owner)
+		sql("CREATE TABLE " + schema + ".conversations(id int)")
+		sql("CREATE TABLE " + schema + ".unrelated(id int)")
+		sql("RESET ROLE")
+		for _, allow := range []bool{true, true, false, false} {
+			check(move.TranscriptRead(ctx, sub, allow, func() error { return nil }))
+			var usage, read, write, other bool
+			check(sub.QueryRow(ctx, `SELECT has_schema_privilege($1::name,$2,'USAGE'),has_table_privilege($1::name,$3,'SELECT'),has_table_privilege($1::name,$3,'INSERT'),has_table_privilege($1::name,$4,'SELECT')`, move.Target.Owner, schema, schema+".conversations", schema+".unrelated").Scan(&usage, &read, &write, &other))
+			if usage != allow || read != allow || write || other {
+				t.Fatal("invalid history read access")
+			}
+		}
+		stale := errors.New("claim lost")
+		if err := move.TranscriptRead(ctx, sub, true, func() error { return stale }); !errors.Is(err, stale) {
+			t.Fatal(err)
+		}
+		check(sub.Rollback(ctx))
+	}
 	ownedBy := func(owner string) {
 		var verified bool
 		check(tx.QueryRow(ctx, "SELECT bool_and(n.nspowner=r.oid AND c.relowner=r.oid) FROM pg_namespace n JOIN pg_class c ON n.oid=c.relnamespace JOIN pg_roles r ON r.rolname=$1 WHERE n.nspname=$2", owner, schema).Scan(&verified))
