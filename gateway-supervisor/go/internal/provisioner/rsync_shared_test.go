@@ -59,7 +59,7 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 	archived := fleetbroker.AgentAnchor{AgentID: "octogee-alice-proj-harbor-coach", StoreID: "a0556906-dcae-4809-9f22-9ee01d658379", Schema: "alice_harbor"}
 	active := fleetbroker.AgentAnchor{AgentID: "octogee-alice-proj-tide-coach", StoreID: "a0556906-dcae-4809-9f22-9ee01d658380", Schema: "alice_tide"}
 	carried := []fleetbroker.AgentAnchor{plan.Anchors[0], archived, active}
-	var isolated atomic.Bool
+	var isolated, cutOver atomic.Bool
 	var reports atomic.Int32
 	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -75,7 +75,7 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 				w.WriteHeader(400)
 				return
 			}
-			if req["gatewayId"] == "builder" {
+			if req["gatewayId"] == "builder" || cutOver.Load() {
 				fmt.Fprint(w, `{"assignments":[]}`)
 				return
 			}
@@ -571,4 +571,37 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 			}
 		})
 	}
+	t.Run("retire-isolated-source", func(t *testing.T) {
+		call := signedTransferCall(t, key)
+		from.Lifecycle = NewLifecycleService("src", "isolated", src, true, "alice", from.Lifecycle.Broker, sourceRPC, from.Runtime, from.LookupEnv, func(string) {})
+		from.Runtime.MarkMounted(scope.slug)
+		check(WriteMountedMarker(from.Lifecycle.CustomersDir, scope.slug))
+		_, _, err := from.stageSharedSource(ctx, scope, t.TempDir())
+		check(err)
+		call(from, "unmount", control(), 409)
+		cutOver.Store(true)
+		call(from, "unmount", map[string]any{"slug": scope.slug, "migrationId": "mig-other"}, 409)
+		call(from, "unmount", map[string]any{"slug": scope.slug, "migrationId": scope.migration, "agentStoreErasure": map[string]any{}}, 409)
+		sourceRPC.cfg = map[string]any{"agents": map[string]any{"entries": map[string]any{}}, "channels": map[string]any{"mattermost": map[string]any{"accounts": map[string]any{"alice-coach": map[string]any{}, "alice-proj-tide": map[string]any{}}}}}
+		sourceRPC.stopBlocked = true
+		call(from, "unmount", control(), 409)
+		if !HasMountedMarker(from.Lifecycle.CustomersDir, scope.slug) {
+			t.Fatal("premature mount removal")
+		}
+		sourceRPC.stopBlocked = false
+		if call(from, "unmount", control(), 200)["unmounted"] != true || sourceRPC.stops != 2 || len(from.Runtime.MountedUsers()) != 0 || HasMountedMarker(from.Lifecycle.CustomersDir, scope.slug) {
+			t.Fatal("retirement did not stop channels and clear mount")
+		}
+		if call(from, "unmount", control(), 200)["unmounted"] != false || sourceRPC.stops != 2 {
+			t.Fatal("replayed cleanup ran twice")
+		}
+		call(from, "unmount", map[string]any{"slug": scope.slug, "migrationId": "mig-other"}, 409)
+		if _, err := sourcetransferstage.SourceReceipt(src, scope.slug); !os.IsNotExist(err) {
+			t.Fatal("stale source receipt", err)
+		}
+		if !from.Lifecycle.ConfiguredUserOverlayPresent("alice") || !dirExists(filepath.Join(src, tide)) {
+			t.Fatal("retirement damaged retained Builder home")
+		}
+	})
+
 }

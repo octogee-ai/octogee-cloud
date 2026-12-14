@@ -1165,7 +1165,14 @@ func (l *LifecycleService) ReconcileOnce(ctx context.Context) error {
 		if ctx.Err() != nil {
 			break
 		}
-		l.evictSlug(ctx, slug)
+		if err := l.evictSlug(ctx, slug, func() error {
+			if IsMigratingInPinned(l.CustomersDir, slug, MigratingInPinTTLMs, time.Now().UnixMilli()) {
+				return staleSource
+			}
+			return nil
+		}); err != nil {
+			l.Log(fmt.Sprintf("[reconcile] %s: evict %s failed: %v", l.GatewayID, slug, err))
+		}
 	}
 	return nil
 }
@@ -1599,42 +1606,56 @@ func (l *LifecycleService) WaitForAccountHealthy(ctx context.Context, slug strin
 	}
 }
 
-func (l *LifecycleService) evictSlug(ctx context.Context, slug string) {
+func (l *LifecycleService) evictSlug(ctx context.Context, slug string, current func() error) error {
+	if l.Isolated || l.RPC == nil || l.Runtime == nil || !l.beginEviction(slug) {
+		return errRefuseStage
+	}
+	defer l.endEviction(slug)
+	// A shared gateway may evict only after its slug binding is gone.
+	// Recheck just this binding instead of loading every account and token.
+	check := func() error {
+		if err := current(); err != nil {
+			return err
+		}
+		uid, err := l.Broker.Base.UIDForSlug(ctx, slug)
+		if err != nil {
+			return err
+		}
+		if uid != "" {
+			return staleSource
+		}
+		return nil
+	}
 	l.Runtime.BeginProvisioning()
 	defer l.Runtime.FinishProvisioning()
-
-	if l.IsConfiguredUser(slug) {
-		ClearMountedMarker(l.CustomersDir, slug)
-		_ = clearMigratingInPin(l.CustomersDir, slug)
-		l.Runtime.UnmarkMounted(slug)
-		return
+	if err := check(); err != nil {
+		return err
 	}
-	uid, _ := l.Broker.Base.UIDForSlug(ctx, slug)
-	cfgRes, err := l.RPC.ConfigGet(ctx)
-	if err == nil {
-		for _, id := range sysconfig.AgentIDsFromConfigMap(asMap(cfgRes.Config)) {
-			if sysconfig.AgentIDBelongsToSlug(id, slug) {
-				if err := l.RPC.AgentsDelete(ctx, id, false); err != nil && !IsAgentNotFoundRPCError(err) {
-					l.Log(fmt.Sprintf("[reconcile] %s: evict failed deleting agent %s: %v", l.GatewayID, id, err))
-					return
-				}
-			}
-		}
-		_, _ = ApplyConfigPatch(ctx, ApplyConfigPatchArgs{
-			LogPrefix: fmt.Sprintf("[remove:%s] ", slug),
-			BuildPatch: func(current any) (any, error) {
-				patch := BuildRemoveUserAccountsPatch(current, []string{slug})
-				patch["bindings"] = MergeUserBindings(asMap(current)["bindings"], []string{slug}, nil)
-				return patch, nil
-			},
-			BuildReplacePaths: func(current any) []string {
-				return UserConfigReplacePaths(current, slug)
-			},
-		}, ApplyConfigPatchOptions{RPC: l.RPC, Cache: l.ConfigCache, Log: l.Log})
+	if err := l.detachDepartingAgents(ctx, slug); err != nil {
+		return err
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	_, err := ApplyConfigPatch(ctx, ApplyConfigPatchArgs{
+		LogPrefix: fmt.Sprintf("[remove:%s] ", slug),
+		BuildPatch: func(current any) (any, error) {
+			patch := BuildRemoveUserAccountsPatch(current, []string{slug})
+			patch["bindings"] = MergeUserBindings(asMap(current)["bindings"], []string{slug}, nil)
+			return patch, nil
+		},
+		BuildReplacePaths: func(current any) []string {
+			return UserConfigReplacePaths(current, slug)
+		},
+	}, ApplyConfigPatchOptions{RPC: l.RPC, Cache: l.ConfigCache, Log: l.Log})
+	if err != nil {
+		return err
+	}
+	if err := check(); err != nil {
+		return err
 	}
 	if err := RemoveDepartedUserFileState(l.OpenClawDir, slug, l.Log); err != nil {
-		l.Log(fmt.Sprintf("[reconcile] %s: remove state failed for %s: %v", l.GatewayID, slug, err))
-		return
+		return err
 	}
 	ClearMountedMarker(l.CustomersDir, slug)
 	l.Runtime.UnmarkMounted(slug)
@@ -1644,10 +1665,8 @@ func (l *LifecycleService) evictSlug(ctx context.Context, slug string) {
 	delete(l.cloneRetry, slug)
 	delete(l.permanentConfigPatchRetry, slug)
 	l.mu.Unlock()
-	if uid != "" {
-		_ = l.Broker.SetMounted(ctx, uid, false)
-	}
 	l.Log(fmt.Sprintf("[reconcile] %s: evicted %s", l.GatewayID, slug))
+	return nil
 }
 
 func (l *LifecycleService) StartReconcileLoop(ctx context.Context, readinessGate *surgeopenclaw.ReadinessGate, subscribe bool) func() {

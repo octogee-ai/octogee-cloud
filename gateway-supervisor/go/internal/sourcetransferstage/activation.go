@@ -371,3 +371,13 @@ func (a *SharedActivation) Digest() [sha256.Size]byte {
 	data, _ := json.Marshal(a.manifest)
 	return sha256.Sum256(data)
 }
+
+// RetireSource clears only the captured source receipt for this handoff.
+// An imported activation can contain the same migration ID on another Pod.
+func RetireSource(root, slug string, want IdentityCustody) error {
+	got, err := SourceReceipt(root, slug)
+	if err != nil || !got.Equal(want) {
+		return errIdentity
+	}
+	return os.Remove(filepath.Join(root, activationDir, slug, activationFile))
+}

@@ -445,20 +445,21 @@ func (m *MigrationHTTPState) HandleUnmount(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
-	if m.Lifecycle != nil && (m.Lifecycle.Isolated || m.finalCandidate != nil) && m.migrationImportBusy() {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "migration import is still in progress"})
+	// Account erasure and target cleanup have different admission and
+	// receipt requirements. Neither may fall through to source retirement.
+	if _, erasing := env.Parsed["agentStoreErasure"]; erasing || m.finalCandidate == nil || !m.transferMu.TryLock() {
+		busyImport(w)
 		return
 	}
-	wasMounted := dirExists(filepath.Join(m.OpenClawDir, "customers", env.Slug)) ||
-		UserDefaultAgentWiredInOpenClawConfig(filepath.Join(m.OpenClawDir, "openclaw.json"), env.Slug)
-	if m.Lifecycle != nil {
-		if !m.Lifecycle.IsConfiguredUser(env.Slug) {
-			m.Lifecycle.evictSlug(r.Context(), env.Slug)
-		} else {
-			ClearMountedMarker(m.Lifecycle.CustomersDir, env.Slug)
-			_ = clearMigratingInPin(m.Lifecycle.CustomersDir, env.Slug)
-			m.Runtime.UnmarkMounted(env.Slug)
-		}
+	defer m.transferMu.Unlock()
+	if m.receiving != nil {
+		busyImport(w)
+		return
+	}
+	wasMounted, err := m.unmountSource(r.Context(), env.Slug, env.MigrationID)
+	if err != nil {
+		busyImport(w)
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"migrationId": env.MigrationID,

@@ -1,0 +1,152 @@
+package provisioner
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
+)
+
+func (l *LifecycleService) beginEviction(slug string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.inFlightSlugs == nil || l.inFlightSlugs[slug] {
+		return false
+	}
+	l.inFlightSlugs[slug] = true
+	return true
+}
+func (l *LifecycleService) endEviction(slug string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.inFlightSlugs, slug)
+}
+
+// A departing agent can already be serving on the destination. Never
+// delete its PostgreSQL store, even if its local anchor remains on disk.
+func (l *LifecycleService) detachDepartingAgents(ctx context.Context, slug string) error {
+	cfg, err := l.RPC.ConfigGet(ctx)
+	if err != nil {
+		return err
+	}
+	if cfg.ConfigRevisionHash == "" || cfg.ConfigRevisionHash != cfg.AppliedConfigHash || asMap(asMap(cfg.Config)["agents"]) == nil {
+		return errUnconfirmed
+	}
+	if l.ConfigCache != nil {
+		defer l.ConfigCache.Invalidate()
+	}
+	for _, id := range sysconfig.AgentIDsFromConfigMap(asMap(cfg.Config)) {
+		if sysconfig.AgentIDBelongsToSlug(id, slug) {
+			if err := l.RPC.AgentsDetach(ctx, id); err != nil && !IsAgentNotFoundRPCError(err) {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (m *MigrationHTTPState) unmountSource(ctx context.Context, slug, migration string) (bool, error) {
+	l := m.Lifecycle
+	if l == nil || l.Broker == nil || l.Broker.Base == nil || m.LookupEnv == nil || m.Runtime == nil || m.RPC == nil || l.RPC == nil || !identity.IsValidUsername(slug) {
+		return false, errRefuseStage
+	}
+	file, err := publicationFile(m.OpenClawDir, slug, "retired.json")
+	if err != nil {
+		return false, err
+	}
+	source, err := sourcetransferstage.SourceReceipt(m.OpenClawDir, slug)
+	replay := errors.Is(err, os.ErrNotExist)
+	if replay {
+		if HasMountedMarker(l.CustomersDir, slug) {
+			return false, staleSource
+		}
+		err = readReceipt(file, &source)
+	}
+	if err != nil || !source.Valid() || source.Epoch == nil || source.GatewayID != m.GatewayID || source.MigrationID != migration || source.PodUID != m.LookupEnv("POD_UID") {
+		return false, staleSource
+	}
+	if replay {
+		return false, nil
+	}
+	current := func() error {
+		got, err := sourcetransferstage.SourceReceipt(m.OpenClawDir, slug)
+		if err != nil || !source.Equal(got) {
+			return staleSource
+		}
+		rows, err := l.Broker.Base.AssignmentRoster(ctx)
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			if row.UID == source.UID {
+				return staleSource
+			}
+		}
+		return nil
+	}
+	if err := current(); err != nil {
+		return false, err
+	}
+	if l.Isolated {
+		if !l.beginEviction(slug) {
+			return false, errRefuseStage
+		}
+		defer l.endEviction(slug)
+		if err := m.unmountBuilderSource(ctx, slug, source, current); err != nil {
+			return false, err
+		}
+	} else if err := l.evictSlug(ctx, slug, current); err != nil {
+		return false, err
+	}
+	if _, err := m.voiceTransition(ctx, slug, migration, "resume"); err != nil {
+		return false, err
+	}
+	if err := current(); err != nil {
+		return false, err
+	}
+	if err := writeReceipt(file, source); err != nil {
+		return false, err
+	}
+	return true, sourcetransferstage.RetireSource(m.OpenClawDir, slug, source)
+}
+
+func (m *MigrationHTTPState) unmountBuilderSource(ctx context.Context, slug string, source sourcetransferstage.IdentityCustody, current func() error) error {
+	l := m.Lifecycle
+	scope := transferScope{migration: source.MigrationID, slug: slug, mode: "final"}
+	claim := transferClaim{custody: source, assignmentState: "quiescing"}
+	if err := m.bindBuilderSource(ctx, scope, &claim); err != nil {
+		return err
+	}
+	if claim.heldFor == "" {
+		if err := m.setUserChannels(ctx, slug, false, nil); err != nil {
+			return err
+		}
+		if err := l.detachDepartingAgents(ctx, slug); err != nil {
+			return err
+		}
+	}
+	if err := current(); err != nil {
+		return err
+	}
+	next := transferClaim{custody: source, assignmentState: "quiescing"}
+	if err := m.bindBuilderSource(ctx, scope, &next); err != nil || next.builderClaimedAt != claim.builderClaimedAt || next.heldFor != claim.heldFor {
+		return staleSource
+	}
+	path := filepath.Join(l.CustomersDir, slug, MountedMarkerFile)
+	if err := runtimerestore.AssertUserStorePath(l.OpenClawDir, path); err != nil {
+		return err
+	}
+	if err := clearMigratingInPin(l.CustomersDir, slug); err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	m.Runtime.UnmarkMounted(slug)
+	return nil
+}

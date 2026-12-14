@@ -27,7 +27,9 @@ func (o deliveryOps) QueryPostgresStore(_ context.Context, a runtimerestore.Post
 }
 
 type deliveryRPC struct {
-	tide bool
+	stopBlocked bool
+	stops       int
+	tide        bool
 	GatewayRPCClient
 	root                        string
 	cfg                         any
@@ -109,5 +111,13 @@ func (r *deliveryRPC) AgentsDetachMany(ctx context.Context, ids []string) error 
 	}
 	r.detached++
 	r.cfg = nil
+	return nil
+}
+
+func (r *deliveryRPC) ChannelsStop(ctx context.Context, channel, id string) error {
+	if r.stopBlocked || channel != "mattermost" || !ownedAccount(id, "alice") {
+		return errRefuseStage
+	}
+	r.stops++
 	return nil
 }

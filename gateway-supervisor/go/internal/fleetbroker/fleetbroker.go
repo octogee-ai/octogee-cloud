@@ -502,6 +502,9 @@ func (c *Client) UIDForSlug(ctx context.Context, slug string) (string, error) {
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return "", err
 	}
+	if doc.UID == "" {
+		return "", errors.New("fleet-broker missing slug owner")
+	}
 	return doc.UID, nil
 }
 
