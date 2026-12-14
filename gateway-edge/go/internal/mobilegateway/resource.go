@@ -224,7 +224,13 @@ func proxy(w http.ResponseWriter, r *http.Request, opts ResourceOptions, binding
 			}
 		}()
 	}
-	upReq, err := http.NewRequestWithContext(ctx, r.Method, base.Scheme+"://"+base.Host+res.upstreamPath, r.Body)
+	idle := time.AfterFunc(opts.IdleTimeout, cancel)
+	defer idle.Stop()
+	body := r.Body
+	if r.ContentLength != 0 {
+		body = idleBody{ReadCloser: r.Body, timer: idle, timeout: opts.IdleTimeout}
+	}
+	upReq, err := http.NewRequestWithContext(ctx, r.Method, base.Scheme+"://"+base.Host+res.upstreamPath, body)
 	if err != nil {
 		w.WriteHeader(http.StatusNotFound)
 		return
@@ -259,8 +265,7 @@ func proxy(w http.ResponseWriter, r *http.Request, opts ResourceOptions, binding
 		return
 	}
 	defer resp.Body.Close()
-	idle := time.AfterFunc(opts.IdleTimeout, cancel)
-	defer idle.Stop()
+	idle.Reset(opts.IdleTimeout)
 	resp.Body = idleBody{ReadCloser: resp.Body, timer: idle, timeout: opts.IdleTimeout}
 	relay(w, r, resp, res, "/g/"+opts.GatewayID+"/openclaw", "/g/"+opts.GatewayID+"/openclaw/mobile/"+binding.ID, opts.Log)
 	select {
