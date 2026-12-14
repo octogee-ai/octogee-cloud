@@ -41,4 +41,4 @@ steps:
 artifacts:
   objects:
     location: '${_ARTIFACTS}'
-    paths: ['core/src/agent-store-routines.json']
+    paths: ['core/src/agent-store-routines.json', 'core/src/builder-state-routines.json']
