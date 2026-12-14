@@ -113,3 +113,40 @@ func SuspendedCheckpointBlocked(r *platformstate.FleetRegistryRecord) bool {
 	last, _ := r.VMHome["lastCheckpoint"].(map[string]any)
 	return at <= 0 || last["instanceId"] != r.VM["instanceId"] || integer(last, "completedAt") < at || recoveryBlocked(r, at)
 }
+
+// ReturnCheckpointBlocked applies only after a native return cutover.
+// The committing transaction stamps the exact guest and request. After
+// release the agent can still report the last held sample during thaw.
+// The scheduler and power stages always require the independent ACK.
+func ReturnCheckpointBlocked(r *platformstate.FleetRegistryRecord, op *platformstate.OperationRecord) bool {
+	if !BootRecoveryBlocked(r) {
+		return false
+	}
+	if r == nil || op == nil || op.Kind != "migrate-user" || op.ID == "" || (op.Status != "running" && op.Status != "succeeded") ||
+		op.CutoverCommittedAt == nil || *op.CutoverCommittedAt <= 0 || op.Input["fromGatewayId"] != r.GatewayID ||
+		op.Output["returnInstance"] != r.VM["instanceId"] || op.Input["uid"] != r.VMInstance["ownerUid"] || op.Input["userSlug"] != r.VMInstance["builderSlug"] ||
+		op.CancellationRequestedAt != nil {
+		return true
+	}
+	// The caller still verifies the lease generation, assigned owner
+	// and authorized route against the current user and gateway roots.
+	manual := op.Origin != nil && *op.Origin == "operator" && op.Input["source"] == nil
+	if !manual && op.Input["source"] != "builder-activation-lease" {
+		return true
+	}
+	at := *op.CutoverCommittedAt
+	home := r.VMHome
+	if home["returnOperationId"] != nil || home["parkRequestedAt"] != nil || home["checkpointRequestedAt"] != nil {
+		return op.Status != "running" || r.VM["status"] != "RUNNING" || integer(r.VMInstance, "replicas") != 1 ||
+			home["returnOperationId"] != op.ID || integer(home, "parkRequestedAt") != at || integer(home, "checkpointRequestedAt") != at || recoveryBlocked(r, at)
+	}
+	if integer(home, "checkpointAcknowledgedAt") != at {
+		return true
+	}
+	if r.VM["status"] == "SUSPENDED" {
+		return SuspendedCheckpointBlocked(r)
+	}
+	last, _ := home["lastCheckpoint"].(map[string]any)
+	return op.Status != "running" || r.VM["status"] != "RUNNING" || integer(r.VMInstance, "replicas") != 1 ||
+		last["instanceId"] != r.VM["instanceId"] || integer(last, "completedAt") < at || recoveryBlocked(r, at)
+}

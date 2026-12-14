@@ -146,7 +146,7 @@ export function runCorePostgresChecks() {
     env.OCTOGEE_TEST_NATIVE_AGENT_DDL = nativeDdlPath;
     run(process.execPath, [qualifier, `--ddl=${nativeDdlPath}`, `--source-sha=${sourceSha}`, "--write"], { env });
     const failures = [];
-    recordStepFailure(failures, "Qualified Native catalog drift", () => run("git", ["diff", "--exit-code", "--", "core/src/agent-store-routines.json"]));
+    recordStepFailure(failures, "Qualified Native catalog drift", () => run("git", ["diff", "--exit-code", "--", "core/src/agent-store-routines.json", "core/src/builder-state-routines.json"]));
     const integrate = (specs, workers) => recordStepFailure(failures, "PostgreSQL integration failed", () =>
       run("npm", ["test", "--", ...specs, `--maxWorkers=${workers}`], { cwd: join(root, "core"), env }));
     integrate(serial, 1);

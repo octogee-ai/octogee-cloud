@@ -546,25 +546,52 @@ func parseTokenReviewBody(body map[string]any) ReviewResult {
 	}
 }
 
-func defaultTokenReviewTransport(ctx context.Context, req TokenReviewHTTPRequest) (TokenReviewHTTPResponse, error) {
+type caBoundClient struct {
+	mu     sync.Mutex
+	ca     string
+	client *http.Client
+}
+
+func (c *caBoundClient) forCA(ca string) *http.Client {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.client != nil && c.ca == ca {
+		return c.client
+	}
+	if c.client != nil {
+		c.client.CloseIdleConnections()
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	if ca != "" {
+		pool := x509.NewCertPool()
+		if pool.AppendCertsFromPEM([]byte(ca)) {
+			tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+		}
+	}
+	c.ca = ca
+	c.client = &http.Client{Transport: tr, Timeout: 10 * time.Second}
+	return c.client
+}
+
+func newDefaultTokenReviewTransport() TokenReviewTransport {
+	clients := &caBoundClient{}
+	return func(ctx context.Context, req TokenReviewHTTPRequest) (TokenReviewHTTPResponse, error) {
+		return postTokenReview(ctx, clients.forCA(req.CA), req)
+	}
+}
+
+func postTokenReview(ctx context.Context, client *http.Client, req TokenReviewHTTPRequest) (TokenReviewHTTPResponse, error) {
 	payload, err := json.Marshal(req.Body)
 	if err != nil {
 		return TokenReviewHTTPResponse{}, err
 	}
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	if req.CA != "" {
-		pool := x509.NewCertPool()
-		if pool.AppendCertsFromPEM([]byte(req.CA)) {
-			tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
-		}
-	}
-	client := &http.Client{Transport: tr, Timeout: 10 * time.Second}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, req.URL, bytes.NewReader(payload))
 	if err != nil {
 		return TokenReviewHTTPResponse{}, err
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+req.BearerToken)
 	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header["Idempotency-Key"] = nil
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		return TokenReviewHTTPResponse{}, err
@@ -584,7 +611,7 @@ func defaultTokenReviewTransport(ctx context.Context, req TokenReviewHTTPRequest
 func NewKubernetesTokenReviewer(opts K8sReviewerOptions) Reviewer {
 	transport := opts.Transport
 	if transport == nil {
-		transport = defaultTokenReviewTransport
+		transport = newDefaultTokenReviewTransport()
 	}
 	now := opts.Now
 	if now == nil {
@@ -770,7 +797,10 @@ func NewGceIdentityReviewer(opts GceIdentityReviewerOptions) Reviewer {
 		}
 		payload, err := opts.Verify(ctx, jwt, opts.Audience)
 		if err != nil {
-			return reject("token verification failed: " + err.Error()), nil
+			if errors.Is(err, errSigningKeysUnavailable) {
+				return ReviewResult{}, err
+			}
+			return reject("token verification failed"), nil
 		}
 		if payload == nil {
 			return reject("token verification returned no payload"), nil
@@ -885,6 +915,23 @@ func ResolveGatewayInternalAuthSecret(opts InternalAuthOptions) *GatewayInternal
 	return nil
 }
 
+func gatewayInternalReviewer(getenv func(string) string, kube Reviewer) (Reviewer, error) {
+	vm, err := ParseGatewayVMIdentity(getenv)
+	if err != nil {
+		return nil, err
+	}
+	if vm == nil {
+		return kube, nil
+	}
+	gce := NewGceIdentityReviewer(GceIdentityReviewerOptions{
+		Config:    *vm,
+		Namespace: expectedNamespace(getenv),
+		Audience:  TokenReviewAudience,
+		Verify:    googleSigningKeys.verify,
+	})
+	return NewIssuerDispatchingReviewer(kube, gce), nil
+}
+
 func IsValidGatewayInternalAuth(ctx context.Context, provided string, opts InternalAuthOptions) (bool, error) {
 	if provided == "" {
 		return false, nil
@@ -902,7 +949,11 @@ func IsValidGatewayInternalAuth(ctx context.Context, provided string, opts Inter
 	}
 	reviewer := opts.Reviewer
 	if reviewer == nil {
-		reviewer = NewKubernetesTokenReviewer(K8sReviewerOptions{Getenv: getenv})
+		var err error
+		reviewer, err = gatewayInternalReviewer(getenv, NewKubernetesTokenReviewer(K8sReviewerOptions{Getenv: getenv}))
+		if err != nil {
+			return false, err
+		}
 	}
 	res, err := reviewer(ctx, provided)
 	if err != nil {

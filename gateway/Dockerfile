@@ -64,8 +64,8 @@ WORKDIR /src
 COPY gateway-supervisor/go/go.mod gateway-supervisor/go/go.sum /src/
 RUN go mod download
 COPY gateway-supervisor/go/ /src/
-# Only disposable Kind qualification images may select the Go provisioner.
-ARG KIND_NATIVE_PROVISIONER=false
+# Match the native Kind check. Use false for a bundled provisioner rebuild.
+ARG KIND_NATIVE_PROVISIONER=true
 RUN case "$KIND_NATIVE_PROVISIONER" in \
       false) tags='' ;; \
       true) tags=kind_native_provisioner ;; \

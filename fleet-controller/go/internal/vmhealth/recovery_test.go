@@ -72,3 +72,62 @@ func TestFrozenCheckpointRecovery(t *testing.T) {
 		}
 	}
 }
+
+func TestNativeReturnHeldOnlyForCommittedInstance(t *testing.T) {
+	kind := "gce-vm"
+	at := int64(200)
+	rt := &platformstate.FleetRegistryRecord{
+		Runtime: &kind, GatewayID: "gw",
+		VM:             map[string]any{"startedAt": 100, "instanceId": "42", "status": "RUNNING"},
+		VMInstance:     map[string]any{"replicas": 1, "ownerUid": "u", "builderSlug": "alice"},
+		VMBootRecovery: map[string]any{"instanceId": "42", "ready": false, "observedAt": 201, "bundleVersion": "unavailable", "retainedPoints": 1, "freeBytes": int64(3 << 30), "currentPointId": "boot-" + strings.Repeat("d", 32)},
+	}
+	op := &platformstate.OperationRecord{ID: "op", Kind: "migrate-user", Status: "running", Input: map[string]any{"fromGatewayId": "gw", "source": "builder-activation-lease", "uid": "u", "userSlug": "alice"}, Output: map[string]any{"returnInstance": "42"}}
+	rt.VMHome = map[string]any{"returnOperationId": "op", "checkpointRequestedAt": at, "parkRequestedAt": at}
+	if !ReturnCheckpointBlocked(rt, op) {
+		t.Fatal("pre-cutover guest accepted")
+	}
+	op.CutoverCommittedAt = &at
+	if ReturnCheckpointBlocked(rt, op) {
+		t.Fatal("matching checkpoint hold not readable")
+	}
+	for _, change := range []map[string]any{{"returnOperationId": "other"}, {"checkpointRequestedAt": 199}, {"parkRequestedAt": 201}} {
+		guest := *rt
+		guest.VMHome = maps.Clone(rt.VMHome)
+		maps.Copy(guest.VMHome, change)
+		if !ReturnCheckpointBlocked(&guest, op) {
+			t.Fatal("foreign hold accepted")
+		}
+	}
+	delete(op.Input, "source")
+	if !ReturnCheckpointBlocked(rt, op) {
+		t.Fatal("absent authority accepted")
+	}
+	operator := "operator"
+	op.Origin = &operator
+	if ReturnCheckpointBlocked(rt, op) {
+		t.Fatal("authorized operator move blocked")
+	}
+	op.Output["returnInstance"] = "43"
+	if !ReturnCheckpointBlocked(rt, op) {
+		t.Fatal("replacement accepted")
+	}
+	op.Output["returnInstance"] = "42"
+	rt.VMHome = map[string]any{"checkpointAcknowledgedAt": at}
+	if !ReturnCheckpointBlocked(rt, op) {
+		t.Fatal("missing checkpoint")
+	}
+	rt.VMHome["lastCheckpoint"] = map[string]any{"instanceId": "42", "completedAt": 202}
+	if ReturnCheckpointBlocked(rt, op) {
+		t.Fatal("held sample during thaw rejected")
+	}
+	op.Status = "succeeded"
+	if !ReturnCheckpointBlocked(rt, op) {
+		t.Fatal("successful return without suspension")
+	}
+	rt.VMInstance["replicas"] = 0
+	rt.VM["status"], rt.VM["stopReason"] = "SUSPENDED", "idle"
+	if ReturnCheckpointBlocked(rt, op) {
+		t.Fatal("committed return rejected")
+	}
+}

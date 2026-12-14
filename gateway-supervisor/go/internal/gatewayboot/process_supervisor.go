@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/claudefirstrun"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/exporter"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/heartbeat"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/supervise"
@@ -468,16 +469,12 @@ func StartAuxiliaryRunners(deps *BootDeps, supervisor *ProcessSupervisor, gatewa
 
 	supervisor.StartMetricsExporter()
 
-	if gatewayClass == GatewayClassIsolated && deps.FS.IsFile(deps.Paths.StampClaudeFirstRun) {
-		stampResult, err := deps.Spawn.Run(deps.Paths.NodeBinary, []string{deps.Paths.StampClaudeFirstRun}, SpawnRunOptions{
-			Env: cloneEnv(deps.Env),
-			Ctx: supervisor.ShutdownContext(),
-		})
+	if gatewayClass == GatewayClassIsolated {
+		status, err := claudefirstrun.Stamp(supervisor.ShutdownContext(), deps.Paths.HomeDir, deps.Env["CLAUDE_CONFIG_DIR"], deps.Env["CLAUDE_BIN"])
 		if err != nil {
-			return err
-		}
-		if stampResult.Status != 0 {
 			deps.Log("stamp-claude-first-run: non-fatal failure")
+		} else {
+			deps.Log("[stamp-claude-first-run] " + status)
 		}
 	}
 	return nil

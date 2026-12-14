@@ -6,10 +6,10 @@
     "platform/gateway-edge/src/main.ts",
     "platform/fleet-controller/src/index.ts",
     "platform/fleet-controller/src/main.ts",
-    "platform/llm-broker/src/app.ts",
-    "platform/llm-broker/src/main.ts"
+    "platform/llm-broker/go/main.go"
   ],
   "platformRoots": [
+    "platform/llm-broker/go/",
     "platform/desktop/",
     "platform/gateway/",
     "platform/vm-bridge/",

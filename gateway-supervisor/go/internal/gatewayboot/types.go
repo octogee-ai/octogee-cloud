@@ -110,7 +110,6 @@ type BootPaths struct {
 	ApplyClassPolicy        string
 	PublishGatewayToken     string
 	QuarantineUserCronJobs  string
-	StampClaudeFirstRun     string
 	ImageExtensionsDir      string
 	RuntimeDepsNpmDir       string
 	ScriptsEntrypointsDir   string
@@ -248,7 +247,6 @@ func NewDefaultBootPaths(env map[string]string) BootPaths {
 		ApplyClassPolicy:        "/octogee/gateway/apply-gateway-class-policy.mjs",
 		PublishGatewayToken:     "/octogee/scripts/publish-gateway-token.mjs",
 		QuarantineUserCronJobs:  "/octogee/gateway/quarantine-user-cron-jobs.mjs",
-		StampClaudeFirstRun:     "/octogee/gateway/stamp-claude-first-run.mjs",
 		ImageExtensionsDir:      "/octogee/extensions",
 		RuntimeDepsNpmDir:       "/opt/openclaw-runtime-deps/npm",
 		ScriptsEntrypointsDir:   DefaultScriptsEntrypointsDir,
