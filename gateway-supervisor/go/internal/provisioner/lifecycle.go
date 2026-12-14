@@ -884,6 +884,7 @@ type LifecycleService struct {
 	Log            func(string)
 
 	mu                        sync.Mutex
+	reportedAnchors           [32]byte
 	snapshotsByUID            map[string]*BrokerUserSnapshot
 	snapshotsBySlug           map[string]*BrokerUserSnapshot
 	appliedFP                 map[string]string
@@ -1182,6 +1183,12 @@ func (l *LifecycleService) ReconcileOnce(ctx context.Context) error {
 	l.mu.Unlock()
 
 	toMount := append(createMounts, moveMounts...)
+	// Fleet moves customer agents at cutover, but only the running isolated
+	// owner can publish this home's gateway state and auxiliary stores.
+	// Reconcile on assignment notification even if the user is already mounted.
+	if l.Isolated && desiredSet[l.BuilderSlug] && mountedSet[l.BuilderSlug] {
+		defer func() { l.mountFailure("isolated-anchor-report", l.reportServingAnchors(ctx)) }()
+	}
 	if len(toMount) == 0 && len(toEvict) == 0 {
 		return nil
 	}
