@@ -5,7 +5,6 @@ import express from "express";
 import { once } from "node:events";
 import { existsSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { reserveLoopbackPort } from "../../lib/migration-rsync-tls.js";
 import { createPushRsyncStateHandler } from "../../lib/fleet-http-migration/source-export.js";
 import {
   createAbortRsyncImportHandler, createFinishRsyncImportHandler, createPrepareRsyncImportHandler,
@@ -23,7 +22,7 @@ export async function runGateway(root: string, gatewayId: string) {
   const custody = { migrationId: "mig-test", uid: "u1", gatewayId, podUid };
   const proof = (name: string) => writeFileSync(path.join(root, name), "alice", { flag: "wx" });
   const deps: MigrationHandlerDeps = {
-    publicKey: pub, gatewayId, migrationRsyncPort: await reserveLoopbackPort(),
+    publicKey: pub, gatewayId, migrationRsyncPort: 0,
     log: () => {},
     liveRosterAgentIds: async () => new Set(),
     upgradeImportedAgents: async ({ assertCurrent }) => { await assertCurrent(); },

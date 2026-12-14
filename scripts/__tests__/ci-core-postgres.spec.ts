@@ -16,6 +16,13 @@ let startedConfiguration = "";
 let restartedConfiguration = "";
 let pinRollFails = false;
 const calls: { command: string; args: string[]; env?: NodeJS.ProcessEnv }[] = [];
+let abortedSource = "`Cron migration already ${row.status}`";
+
+function writeSchedulerSources(checkout: string): void {
+  mkdirSync(join(checkout, "src/cron/store"), { recursive: true });
+  writeFileSync(join(checkout, "src/cron/migration-scope.ts"), 'throw new Error("Cron migration requires an exact nonempty agentIds scope");\n');
+  writeFileSync(join(checkout, "src/cron/store/migration.kernel.ts"), `throw new Error(${abortedSource});\nconst next = phase === "retire" ? "retired" : "aborted";\n`);
+}
 
 beforeEach(() => {
   vi.spyOn(process, "getuid").mockReturnValue(501);
@@ -27,8 +34,10 @@ beforeEach(() => {
   preparationFails = false;
   startedConfiguration = "";
   restartedConfiguration = "";
-  exec.mockReset().mockImplementation((command: string, args: string[], options: { env?: NodeJS.ProcessEnv }) => {
+  abortedSource = "`Cron migration already ${row.status}`";
+  exec.mockReset().mockImplementation((command: string, args: string[], options: { cwd?: string; env?: NodeJS.ProcessEnv }) => {
     calls.push({ command: basename(command), args, env: options.env });
+    if (command === "corepack" && options.cwd) writeSchedulerSources(options.cwd);
     if (basename(command) === "postgres") return "postgres (PostgreSQL) 16.15\n";
     if (basename(command) === "initdb") {
       const data = args[args.indexOf("-D") + 1];
@@ -55,6 +64,12 @@ afterEach(() => {
 });
 
 describe("required core PostgreSQL CI", () => {
+  it("fails when the pinned OpenClaw scheduler no longer produces a message the schedule observer reads", () => {
+    abortedSource = "`Cron migration is ${row.status}`";
+    expect(() => runCorePostgresChecks()).toThrow(/Pinned scheduler messages: The pinned OpenClaw scheduler no longer produces/u);
+    expect(calls.some(call => call.command === "npm")).toBe(true);
+  });
+
   it("starts and cleans the root-owned fixture when PATH excludes system administration binaries", () => {
     vi.spyOn(process, "getuid").mockReturnValue(0);
     const execute = exec.getMockImplementation()!;
@@ -171,6 +186,7 @@ describe("required core PostgreSQL CI", () => {
       mkdirSync(join(cached, "node_modules"), { recursive: true });
       writeFileSync(join(cached, "package.json"), "{}");
       writeFileSync(join(cached, "node_modules/.modules.yaml"), "hoistedDependencies: {}\n");
+      writeSchedulerSources(cached);
       vi.stubEnv("OCTOGEE_CI_NATIVE_CACHE_DIR", cacheDir);
 
       runCorePostgresChecks();

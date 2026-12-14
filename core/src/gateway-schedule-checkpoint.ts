@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { parseAgentId } from "@octogee/shared/types/identity";
 import { GATEWAY_UNREACHABLE_AFTER_MS, type NativeScheduleCheckpoint } from "@octogee/shared/types/fleet-controller";
 import { gatewayVmPodName } from "@octogee/shared/types/glm";
@@ -13,7 +15,7 @@ export type GatewayCheckpointRefusal =
   | "report_stale" | "gateway_missing" | "user_missing" | "assignment_missing" | "gateway_not_serving"
   | "ephemeral_writer_mismatch" | "vm_writer_mismatch" | "kubernetes_writer_unobserved"
   | "kubernetes_observation_stale" | "kubernetes_writer_mismatch" | "assignment_not_owned"
-  | "assignment_not_serving" | "user_fenced" | "foreign_schedules";
+  | "assignment_not_serving" | "user_fenced" | "foreign_schedules" | "schedule_checkpoint_missing_jobs";
 
 export type GatewayCheckpointResult = "accepted" | GatewayCheckpointRefusal;
 
@@ -86,6 +88,37 @@ function schedulesBelongTo(slug: string, snapshot: NativeScheduleCheckpoint): bo
   return snapshot.agentIds.every(owns) && snapshot.jobs.every(job => agentIds.has(job.agentId));
 }
 
+const CARRIED_DECLARATION_PREFIXES = ["octogee:transfer:", "octogee:coach-monitor:", "octogee:owner-automation:"];
+
+function carriedDeclaration(key: unknown): key is string {
+  return typeof key === "string" && CARRIED_DECLARATION_PREFIXES.some(prefix => key.startsWith(prefix));
+}
+
+function transferDeclaration(agentId: string, jobId: string): string {
+  return "octogee:transfer:" + createHash("sha256").update(JSON.stringify([agentId, jobId])).digest("hex");
+}
+
+function keepsEveryJob(stored: NativeScheduleCheckpoint, next: NativeScheduleCheckpoint): boolean {
+  return stored.jobs.every(job => {
+    const transferred = transferDeclaration(job.agentId, job.id);
+    return next.jobs.some(candidate => candidate.agentId === job.agentId && (candidate.id === job.id ||
+      candidate.declarationKey === transferred ||
+      (carriedDeclaration(job.declarationKey) && candidate.declarationKey === job.declarationKey)));
+  });
+}
+
+function unchangedReport(stored: PlatformUserRecord["scheduleCheckpoint"], input: CheckpointRequest): boolean {
+  return !!stored && stored.gatewayId === input.gatewayId && stored.assignmentEpoch === input.assignmentEpoch &&
+    stored.podUid === input.pod.podUid && isDeepStrictEqual(stored.snapshot, input.snapshot);
+}
+
+function dropsRecordedJobs(stored: PlatformUserRecord["scheduleCheckpoint"], input: CheckpointRequest): boolean {
+  if (!stored || stored.gatewayId !== input.gatewayId || stored.assignmentEpoch !== input.assignmentEpoch) return false;
+  if (stored.podUid === input.pod.podUid) return false;
+  const recorded = parseScheduleCheckpoint(stored.snapshot);
+  return !!recorded && !keepsEveryJob(recorded, input.snapshot);
+}
+
 interface GatewayCheckpointScope {
   store: PlatformStateStore;
   gatewayId: string;
@@ -100,7 +133,9 @@ interface CheckpointRequest extends GatewayCheckpointScope {
   snapshot: NativeScheduleCheckpoint;
 }
 
-function ownsAssignment(user: PlatformUserRecord, assignment: GatewayAssignment, input: GatewayCheckpointScope): boolean {
+type GatewayWriterScope = Omit<GatewayCheckpointScope, "observedAt">;
+
+function ownsAssignment(user: PlatformUserRecord, assignment: GatewayAssignment, input: GatewayWriterScope): boolean {
   return !!user.slug && user.gateway?.gatewayId === input.gatewayId &&
     assignment.slug === user.slug && assignment.epoch === input.assignmentEpoch;
 }
@@ -137,7 +172,7 @@ async function activeFences(tx: PlatformStateTransaction, user: PlatformUserReco
 type CheckpointOwner = { user: Stored<PlatformUserRecord>; assignment: GatewayAssignment };
 
 async function checkpointOwner(
-  tx: PlatformStateTransaction, input: GatewayCheckpointScope,
+  tx: PlatformStateTransaction, input: GatewayWriterScope,
 ): Promise<CheckpointOwner | GatewayCheckpointRefusal> {
   const { gatewayId, uid } = input;
   const [root, runtime, user, assignment] = await Promise.all([
@@ -174,14 +209,41 @@ export async function recordGatewayScheduleCheckpoint(input: CheckpointRequest):
     if (assignment.state !== "serving") return "assignment_not_serving";
     if ((await activeFences(tx, user)).length) return "user_fenced";
     if (!schedulesBelongTo(assignment.slug, snapshot)) return "foreign_schedules";
-    if (alreadyCaptured(user.scheduleCheckpoint, input)) return "accepted";
+    if (alreadyCaptured(user.scheduleCheckpoint, input) || unchangedReport(user.scheduleCheckpoint, input)) return "accepted";
+    if (dropsRecordedJobs(user.scheduleCheckpoint, input)) return "schedule_checkpoint_missing_jobs";
     await tx.users.records.patch(uid, {
-      scheduleCheckpoint: { gatewayId, assignmentEpoch, observedAt, snapshot },
+      scheduleCheckpoint: { gatewayId, assignmentEpoch, observedAt, snapshot, podUid: input.pod.podUid },
     }, { revision: user.revision, gatewayId });
     return "accepted";
   });
 }
 
+
+export type GatewayScheduleRestoreRefusal =
+  GatewayCheckpointRefusal | "gateway_not_shared" | "schedule_transfer_unresolved" | "nothing_to_restore";
+
+export type GatewayScheduleRestore = { snapshot: NativeScheduleCheckpoint } | GatewayScheduleRestoreRefusal;
+
+export async function readGatewayScheduleRestore(input: GatewayWriterScope): Promise<GatewayScheduleRestore> {
+  const { store, gatewayId, uid, assignmentEpoch, pod } = input;
+  return store.transaction({ label: "gateway-schedule-checkpoint.restore" }, async (tx): Promise<GatewayScheduleRestore> => {
+    const owner = await checkpointOwner(tx, input);
+    if (typeof owner === "string") return owner;
+    const { user, assignment } = owner;
+    if ((await tx.gateways.roots.get(gatewayId))?.gatewayClass !== "shared") return "gateway_not_shared";
+    if (assignment.state !== "serving") return "assignment_not_serving";
+    if ((await activeFences(tx, user)).length) return "user_fenced";
+    if ((await tx.users.scheduleTransfers.listUnrestored()).some(row => row.uid === uid)) return "schedule_transfer_unresolved";
+    const stored = user.scheduleCheckpoint;
+    const recorded = stored && parseScheduleCheckpoint(stored.snapshot);
+    if (!stored || !recorded || stored.gatewayId !== gatewayId || stored.assignmentEpoch !== assignmentEpoch ||
+        stored.podUid === pod.podUid || !recorded.jobs.length || !schedulesBelongTo(assignment.slug, recorded)) {
+      return "nothing_to_restore";
+    }
+    const { retainedJobIds: _retained, ...portable } = recorded;
+    return { snapshot: portable };
+  });
+}
 
 export function parseWorkspaceCheckpoint(value: unknown): Readonly<Record<string, string>> | null {
   if (!isRecord(value) || typeof value.workspace !== "string") return null;

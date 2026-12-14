@@ -168,6 +168,7 @@ export interface FleetBrokerClient {
   }): Promise<void>;
   claimEphemeralWriter(): Promise<void>;
   recordScheduleCheckpoint(input: { snapshot: NativeScheduleCheckpoint; uid: string; assignmentEpoch: number; observedAt: number }): Promise<void>;
+  recordedSchedules(input: { uid: string; assignmentEpoch: number }): Promise<{ snapshot: NativeScheduleCheckpoint }>;
   recordPreStopFlush(input: FleetBrokerPreStopFlushEvent, signal?: AbortSignal): Promise<void>;
   recordSystemConfigStatus(input: SystemConfigObservedStatus): Promise<void>;
   blobDownloadUrl(input: {
@@ -630,6 +631,9 @@ export function createFleetBrokerClient(
     },
     async recordScheduleCheckpoint(schedules) {
       return postNoContent("/internal/fleet/schedule-checkpoint", { gatewayId, ...schedules }, await gatewayCredentialHeaders());
+    },
+    async recordedSchedules(owner) {
+      return postJson<{ snapshot: NativeScheduleCheckpoint }>("/internal/fleet/schedule-restore", { gatewayId, ...owner }, await gatewayCredentialHeaders());
     },
     recordPreStopFlush(input, signal) {
       return postNoContent("/internal/fleet/prestop-flush", { gatewayId, ...input }, undefined, signal);

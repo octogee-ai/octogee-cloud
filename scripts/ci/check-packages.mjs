@@ -21,6 +21,8 @@ export function checkPackages(paths, full = false) {
     if (/(?:^|\/)(?:package(?:-lock)?\.json|pnpm-(?:lock|workspace)\.yaml)$/.test(path)) return matrix;
     if (services.has(component)) {
       changed.add(component);
+      // The platform API consumes the broker HTTP contract.
+      if (component === "llm-broker") changed.add("platform-api");
       if (path.startsWith("fleet-controller/go/")) changed.add("core");
       continue;
     }

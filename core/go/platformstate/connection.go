@@ -21,6 +21,7 @@ const (
 	DefaultPort              = 5432
 	MaxPort                  = 65535
 	DefaultPoolMax           = 10
+	maxPoolConnections       = 1000
 	connectTimeout           = 10 * time.Second
 	lockTimeoutMs            = "5000"
 	statementTimeoutMs       = "60000"
@@ -116,8 +117,8 @@ func SettingsFromEnv(env map[string]string) (DatabaseSettings, error) {
 	poolMax := DefaultPoolMax
 	if maxRaw := getenv("PLATFORM_DB_POOL_MAX"); maxRaw != "" {
 		m, err := strconv.Atoi(maxRaw)
-		if err != nil || m < 1 {
-			return DatabaseSettings{}, fmt.Errorf("PLATFORM_DB_POOL_MAX must be a positive integer, got %q", maxRaw)
+		if err != nil || m < 1 || m > maxPoolConnections {
+			return DatabaseSettings{}, fmt.Errorf("PLATFORM_DB_POOL_MAX must be an integer from 1 to %d, got %q", maxPoolConnections, maxRaw)
 		}
 		poolMax = m
 	}
@@ -287,6 +288,9 @@ func (s DatabaseSettings) PoolConfig(applicationName string) (*pgxpool.Config, e
 		cfg.ConnConfig.TLSConfig = tlsCfg
 	}
 
+	if s.PoolMax > maxPoolConnections {
+		return nil, fmt.Errorf("pool maximum must not exceed %d, got %d", maxPoolConnections, s.PoolMax)
+	}
 	if s.PoolMax > 0 {
 		cfg.MaxConns = int32(s.PoolMax)
 	}

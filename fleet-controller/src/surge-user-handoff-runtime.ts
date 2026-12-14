@@ -39,7 +39,6 @@ interface PodList {
       uid?: string;
       name?: string;
       deletionTimestamp?: string;
-      labels?: Record<string, string>;
     };
     spec?: { containers?: Array<{ name?: string; image?: string }> };
     status?: {
@@ -73,13 +72,6 @@ function surgePodImage(item: NonNullable<PodList['items']>[number]): { image?: s
   return image ? { image } : {};
 }
 
-function surgePodCheckpointRelease(label: string | undefined): { checkpointRelease?: number } {
-  const checkpointRelease = Number(label);
-  return Number.isSafeInteger(checkpointRelease) && checkpointRelease > 0 && String(checkpointRelease) === label
-    ? { checkpointRelease }
-    : {};
-}
-
 function runningSurgeGateway(status: NonNullable<PodList["items"]>[number]["status"]): Pick<SurgePod, "gatewayContainerRunning" | "observedGatewayImage" | "gatewayContainerId"> {
   const gateway = status?.containerStatuses?.find(container => container.name === "gateway" && container.state?.running);
   if (!gateway) return {};
@@ -92,7 +84,7 @@ export function parseSurgePodSnapshot(raw: string): SurgePodSnapshot {
   const observedPodUids: string[] = [];
   const pods: SurgePod[] = [];
   for (const item of parsed.items ?? []) {
-    const { uid, name, deletionTimestamp, labels } = item.metadata ?? {};
+    const { uid, name, deletionTimestamp } = item.metadata ?? {};
     const { phase, podIP, conditions, containerStatuses } = item.status ?? {};
     if (uid) observedPodUids.push(uid);
     if (phase !== "Running" || !uid || !name || !podIP) continue;
@@ -102,7 +94,6 @@ export function parseSurgePodSnapshot(raw: string): SurgePodSnapshot {
       podIP,
       ...surgePodImage(item),
       ...runningSurgeGateway(item.status),
-      ...surgePodCheckpointRelease(labels?.["octogee.ai/checkpoint-release"]),
       ready: (conditions ?? []).some((condition) =>
         condition.type === "Ready" && condition.status === "True"),
       terminating: Boolean(deletionTimestamp),

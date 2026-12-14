@@ -2907,4 +2907,4 @@ export {
 
 export { NATIVE_RETURN_TARGET_EXCLUSION, nativeReturnTargetExclusionId, nativeReturnTargetDenied, nativeReturnSharedStoreHandoffDenied, readNativeOldTargetRetirement, readNativeReturnTargetDrain, type NativeOldTargetRetirement } from "./native-return-target-deny.js";
 
-export { parseScheduleCheckpoint, parseWorkspaceCheckpoint, recordGatewayScheduleCheckpoint, recordGatewayWorkspaceCheckpoint, unsettledUserFences } from "./gateway-schedule-checkpoint.js";
+export { parseScheduleCheckpoint, parseWorkspaceCheckpoint, readGatewayScheduleRestore, recordGatewayScheduleCheckpoint, recordGatewayWorkspaceCheckpoint, unsettledUserFences } from "./gateway-schedule-checkpoint.js";

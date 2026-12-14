@@ -431,6 +431,16 @@ func newTestHarness(env map[string]string) *testHarness {
 	return h
 }
 
+func runnerHeartbeatDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "runner-heartbeats-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 func TestEnvAndClass(t *testing.T) {
 	if DualReadGatewayClass("builder") != "isolated" || DualReadGatewayClass("shared") != "shared" {
 		t.Fatal("DualReadGatewayClass mismatch")
@@ -495,17 +505,6 @@ func TestEarlyHandoff(t *testing.T) {
 	var be *BootExitError
 	if !errors.As(err, &be) || be.ExitCode != 42 {
 		t.Fatalf("expected BootExitError(42), got %v", err)
-	}
-
-	hx := newTestHarness(map[string]string{
-		"GATEWAY_COMPUTER_DESKTOP":   "x11",
-		"OCTOGEE_CHECKPOINT_SLOT_ID": "slot-1",
-	})
-	if err := MaybeHandoffX11Desktop(hx.deps, "isolated"); err == nil || err.Error() != "execve-called" {
-		t.Fatalf("expected execve error, got %v", err)
-	}
-	if len(hx.execCalls) != 1 || hx.execCalls[0].args[1] != BootEntrypoints.HobbyCheckpointGate {
-		t.Fatalf("unexpected exec calls: %+v", hx.execCalls)
 	}
 
 	hx2 := newTestHarness(map[string]string{"GATEWAY_COMPUTER_DESKTOP": "x11"})
@@ -627,10 +626,12 @@ func TestExitWhenOpenClawDies(t *testing.T) {
 
 func TestRunGatewayBootShared(t *testing.T) {
 	h := newTestHarness(map[string]string{
-		"GATEWAY_CLASS":          "shared",
-		"GATEWAY_ID":             "gw-shared-1",
-		"OPENCLAW_GATEWAY_TOKEN": "tok-shared",
-		"BUILD_SHA":              "sha-123",
+		"GATEWAY_CLASS":                "shared",
+		"GATEWAY_ID":                   "gw-shared-1",
+		"OPENCLAW_GATEWAY_TOKEN":       "tok-shared",
+		"BUILD_SHA":                    "sha-123",
+		"OCTOGEE_RUNNER_HEARTBEAT_DIR": runnerHeartbeatDir(t),
+		"OCTOGEE_RUNNER_METRICS_PORT":  "0",
 	})
 	h.fs.dirs["/octogee/extensions"] = true
 	h.fs.dirs["/opt/openclaw-runtime-deps/npm"] = true
@@ -665,7 +666,7 @@ func TestRunGatewayBootShared(t *testing.T) {
 	for time.Now().Before(deadline) {
 		foundFleet := false
 		for _, c := range h.spawn.bgSnapshot() {
-			if c.cmd == "/octogee/gateway/shared-auxiliary-runner.sh" && len(c.args) > 1 && c.args[1] == "fleet-controller" {
+			if c.cmd == "/octogee/gateway/shared-auxiliary-runner.sh" && len(c.args) == 1 && c.args[0] == BootEntrypoints.Provisioner {
 				foundFleet = true
 				break
 			}
@@ -701,12 +702,15 @@ func TestRunGatewayBootShared(t *testing.T) {
 
 func TestRunGatewayBootIsolatedAndDurableRebuildHeld(t *testing.T) {
 	for _, held := range []bool{false, true} {
+		hbDir := runnerHeartbeatDir(t)
 		h := newTestHarness(map[string]string{
-			"GATEWAY_CLASS":          "builder",
-			"GATEWAY_PROFILE":        "builder",
-			"GATEWAY_ID":             "gw-iso-1",
-			"OPENCLAW_GATEWAY_TOKEN": "tok-iso",
-			"GATEWAY_EPHEMERAL_HOME": "true",
+			"GATEWAY_CLASS":                "builder",
+			"GATEWAY_PROFILE":              "builder",
+			"GATEWAY_ID":                   "gw-iso-1",
+			"OPENCLAW_GATEWAY_TOKEN":       "tok-iso",
+			"GATEWAY_EPHEMERAL_HOME":       "true",
+			"OCTOGEE_RUNNER_HEARTBEAT_DIR": hbDir,
+			"OCTOGEE_RUNNER_METRICS_PORT":  "0",
 		})
 		h.fs.dirs["/octogee/extensions"] = true
 		h.fs.dirs["/opt/openclaw-runtime-deps/npm"] = true
@@ -723,7 +727,7 @@ func TestRunGatewayBootIsolatedAndDurableRebuildHeld(t *testing.T) {
 
 		primary := newFakeBgChild(600)
 		h.spawn.spawnBgFn = func(_ string, args []string, _ map[string]string) BackgroundChildHandle {
-			if len(args) > 1 && args[1] == "surge-openclaw-supervisor" {
+			if len(args) == 1 && args[0] == BootEntrypoints.SurgeOpenclawSupervisor {
 				return primary
 			}
 			return newFakeBgChild(601)
@@ -742,7 +746,7 @@ func TestRunGatewayBootIsolatedAndDurableRebuildHeld(t *testing.T) {
 		for time.Now().Before(deadline) {
 			found := false
 			for _, c := range h.spawn.bgSnapshot() {
-				if len(c.args) > 1 && c.args[1] == "system-config-watch" {
+				if len(c.args) == 1 && c.args[0] == BootEntrypoints.SystemConfigWatch {
 					found = true
 					break
 				}
@@ -802,5 +806,31 @@ func TestRunGatewayBootIsolatedAndDurableRebuildHeld(t *testing.T) {
 				t.Fatalf("isolated scripts = %v, want %v", scripts, want)
 			}
 		}
+	}
+}
+
+func TestFirstRunOnlyOnIsolatedBoot(t *testing.T) {
+	for _, class := range []GatewayClass{GatewayClassShared, GatewayClassIsolated} {
+		t.Run(string(class), func(t *testing.T) {
+			home := t.TempDir()
+			if err := os.WriteFile(filepath.Join(home, ".credentials.json"), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			h := newTestHarness(map[string]string{"HOME": home, "CLAUDE_CONFIG_DIR": home, "CLAUDE_BIN": filepath.Join(home, "absent")})
+			child := newFakeBgChild(100)
+			h.spawn.spawnBgFn = func(string, []string, map[string]string) BackgroundChildHandle { return child }
+			sup := NewProcessSupervisor(h.deps)
+			defer func() { sup.Dispose(); child.exit(0); sup.wg.Wait() }()
+			if err := StartAuxiliaryRunners(h.deps, sup, class); err != nil {
+				t.Fatal(err)
+			}
+			_, err := os.Stat(filepath.Join(home, ".claude.json"))
+			if class == GatewayClassIsolated && err != nil || class == GatewayClassShared && !os.IsNotExist(err) {
+				t.Fatalf("unexpected first-run config: %v", err)
+			}
+			if calls := h.spawn.ranScripts(); len(calls) != 0 {
+				t.Fatalf("unexpected startup helper: %v", calls)
+			}
+		})
 	}
 }

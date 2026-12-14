@@ -64,7 +64,8 @@
       "name": "llm-broker",
       "installs": "llm-broker",
       "go": true,
-      "run": "cd llm-broker\npnpm run typecheck\npnpm test\n(cd go && test -z \"$(gofmt -l .)\" && go vet ./... && go test -race -timeout 60s ./...)\n"
+      "run": "cd llm-broker/go\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race -timeout 60s ./...\n",
+      "goOnly": true
     },
     {
       "name": "npm-cache-proxy",
@@ -75,8 +76,7 @@
     },
     {
       "name": "platform-api",
-      "installs": "shared llm-broker platform-api",
-      "builds": "llm-broker",
+      "installs": "shared platform-api",
       "gateway-npm": true,
       "go": true,
       "run": "cd platform-api\npnpm run typecheck\npnpm test\n"

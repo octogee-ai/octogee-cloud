@@ -300,6 +300,10 @@ type httpAgentImportStore struct {
 }
 
 func (s *httpAgentImportStore) request(ctx context.Context, method, pathname string, headers map[string]string, body []byte) (*http.Response, error) {
+	return s.send(ctx, method, pathname, headers, bytesBody(body), int64(len(body)))
+}
+
+func (s *httpAgentImportStore) send(ctx context.Context, method, pathname string, headers map[string]string, body func() (io.ReadCloser, error), size int64) (*http.Response, error) {
 	hdr := map[string]string{"authorization": s.authorization}
 	for k, v := range headers {
 		hdr[k] = v
@@ -312,11 +316,14 @@ func (s *httpAgentImportStore) request(ctx context.Context, method, pathname str
 			client.Timeout = 120 * time.Second
 		}
 	}
-	return doInternalRequest(ctx, &client, method, s.baseURL+"/internal/agent-imports"+pathname, hdr, body, s.tokenPath, true, s.getenv)
+	return doInternalStream(ctx, &client, method, s.baseURL+"/internal/agent-imports"+pathname, hdr, body, size, s.tokenPath, true, s.getenv)
 }
 
 func (s *httpAgentImportStore) jsonRequest(ctx context.Context, method, pathname string, headers map[string]string, body []byte) (any, error) {
-	resp, err := s.request(ctx, method, pathname, headers, body)
+	return brokerJSON(s.request(ctx, method, pathname, headers, body))
+}
+
+func brokerJSON(resp *http.Response, err error) (any, error) {
 	if err != nil {
 		return nil, err
 	}

@@ -419,27 +419,41 @@ func WriteJSONError(w http.ResponseWriter, status int, msg string) {
 
 func RequireAuthenticatedUID(provider UserIdentityProvider, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		authz := r.Header.Get("Authorization")
-		if !strings.HasPrefix(authz, "Bearer ") {
-			WriteJSONError(w, http.StatusUnauthorized, "Unauthenticated")
-			return
+		if authenticated, outcome := authenticateBearer(provider, w, r); outcome == bearerAccepted {
+			next.ServeHTTP(w, authenticated)
 		}
-		if provider == nil {
-			WriteJSONError(w, http.StatusServiceUnavailable, "Authentication unavailable")
-			return
-		}
-		tok := strings.TrimPrefix(authz, "Bearer ")
-		verified, err := provider.VerifyBearer(r.Context(), tok)
-		if err != nil {
-			if errors.Is(err, ErrUserCredentialRejected) {
-				WriteJSONError(w, http.StatusUnauthorized, "Invalid token")
-				return
-			}
-			WriteJSONError(w, http.StatusServiceUnavailable, "Authentication lookup unavailable")
-			return
-		}
-		next.ServeHTTP(w, r.WithContext(WithAuthenticatedUser(r.Context(), verified.UID, verified.AuthTime)))
 	})
+}
+
+type bearerOutcome int
+
+const (
+	bearerAccepted bearerOutcome = iota
+	bearerRejected
+	bearerUnavailable
+)
+
+func authenticateBearer(provider UserIdentityProvider, w http.ResponseWriter, r *http.Request) (*http.Request, bearerOutcome) {
+	authz := r.Header.Get("Authorization")
+	if !strings.HasPrefix(authz, "Bearer ") {
+		WriteJSONError(w, http.StatusUnauthorized, "Unauthenticated")
+		return nil, bearerRejected
+	}
+	if provider == nil {
+		WriteJSONError(w, http.StatusServiceUnavailable, "Authentication unavailable")
+		return nil, bearerUnavailable
+	}
+	tok := strings.TrimPrefix(authz, "Bearer ")
+	verified, err := provider.VerifyBearer(r.Context(), tok)
+	if err != nil {
+		if errors.Is(err, ErrUserCredentialRejected) {
+			WriteJSONError(w, http.StatusUnauthorized, "Invalid token")
+			return nil, bearerRejected
+		}
+		WriteJSONError(w, http.StatusServiceUnavailable, "Authentication lookup unavailable")
+		return nil, bearerUnavailable
+	}
+	return r.WithContext(WithAuthenticatedUser(r.Context(), verified.UID, verified.AuthTime)), bearerAccepted
 }
 
 type GatewayInternalAuthMode string
@@ -546,25 +560,52 @@ func parseTokenReviewBody(body map[string]any) ReviewResult {
 	}
 }
 
-func defaultTokenReviewTransport(ctx context.Context, req TokenReviewHTTPRequest) (TokenReviewHTTPResponse, error) {
+type caBoundClient struct {
+	mu     sync.Mutex
+	ca     string
+	client *http.Client
+}
+
+func (c *caBoundClient) forCA(ca string) *http.Client {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.client != nil && c.ca == ca {
+		return c.client
+	}
+	if c.client != nil {
+		c.client.CloseIdleConnections()
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	if ca != "" {
+		pool := x509.NewCertPool()
+		if pool.AppendCertsFromPEM([]byte(ca)) {
+			tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+		}
+	}
+	c.ca = ca
+	c.client = &http.Client{Transport: tr, Timeout: 10 * time.Second}
+	return c.client
+}
+
+func newDefaultTokenReviewTransport() TokenReviewTransport {
+	clients := &caBoundClient{}
+	return func(ctx context.Context, req TokenReviewHTTPRequest) (TokenReviewHTTPResponse, error) {
+		return postTokenReview(ctx, clients.forCA(req.CA), req)
+	}
+}
+
+func postTokenReview(ctx context.Context, client *http.Client, req TokenReviewHTTPRequest) (TokenReviewHTTPResponse, error) {
 	payload, err := json.Marshal(req.Body)
 	if err != nil {
 		return TokenReviewHTTPResponse{}, err
 	}
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	if req.CA != "" {
-		pool := x509.NewCertPool()
-		if pool.AppendCertsFromPEM([]byte(req.CA)) {
-			tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
-		}
-	}
-	client := &http.Client{Transport: tr, Timeout: 10 * time.Second}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, req.URL, bytes.NewReader(payload))
 	if err != nil {
 		return TokenReviewHTTPResponse{}, err
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+req.BearerToken)
 	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header["Idempotency-Key"] = nil
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		return TokenReviewHTTPResponse{}, err
@@ -584,7 +625,7 @@ func defaultTokenReviewTransport(ctx context.Context, req TokenReviewHTTPRequest
 func NewKubernetesTokenReviewer(opts K8sReviewerOptions) Reviewer {
 	transport := opts.Transport
 	if transport == nil {
-		transport = defaultTokenReviewTransport
+		transport = newDefaultTokenReviewTransport()
 	}
 	now := opts.Now
 	if now == nil {
@@ -770,7 +811,10 @@ func NewGceIdentityReviewer(opts GceIdentityReviewerOptions) Reviewer {
 		}
 		payload, err := opts.Verify(ctx, jwt, opts.Audience)
 		if err != nil {
-			return reject("token verification failed: " + err.Error()), nil
+			if errors.Is(err, errSigningKeysUnavailable) {
+				return ReviewResult{}, err
+			}
+			return reject("token verification failed"), nil
 		}
 		if payload == nil {
 			return reject("token verification returned no payload"), nil
@@ -885,6 +929,23 @@ func ResolveGatewayInternalAuthSecret(opts InternalAuthOptions) *GatewayInternal
 	return nil
 }
 
+func gatewayInternalReviewer(getenv func(string) string, kube Reviewer) (Reviewer, error) {
+	vm, err := ParseGatewayVMIdentity(getenv)
+	if err != nil {
+		return nil, err
+	}
+	if vm == nil {
+		return kube, nil
+	}
+	gce := NewGceIdentityReviewer(GceIdentityReviewerOptions{
+		Config:    *vm,
+		Namespace: expectedNamespace(getenv),
+		Audience:  TokenReviewAudience,
+		Verify:    googleSigningKeys.verify,
+	})
+	return NewIssuerDispatchingReviewer(kube, gce), nil
+}
+
 func IsValidGatewayInternalAuth(ctx context.Context, provided string, opts InternalAuthOptions) (bool, error) {
 	if provided == "" {
 		return false, nil
@@ -902,7 +963,11 @@ func IsValidGatewayInternalAuth(ctx context.Context, provided string, opts Inter
 	}
 	reviewer := opts.Reviewer
 	if reviewer == nil {
-		reviewer = NewKubernetesTokenReviewer(K8sReviewerOptions{Getenv: getenv})
+		var err error
+		reviewer, err = gatewayInternalReviewer(getenv, NewKubernetesTokenReviewer(K8sReviewerOptions{Getenv: getenv}))
+		if err != nil {
+			return false, err
+		}
 	}
 	res, err := reviewer(ctx, provided)
 	if err != nil {
@@ -1201,12 +1266,18 @@ func ClientIP(r *http.Request, trustProxyHops int) string {
 	if xff == "" {
 		return remoteHost
 	}
-	parts := strings.Split(xff, ",")
-	idx := len(parts) - trustProxyHops
+	idx := strings.Count(xff, ",") + 1 - trustProxyHops
 	if idx < 0 {
 		idx = 0
 	}
-	ip := strings.TrimSpace(parts[idx])
+	part := xff
+	for ; idx > 0; idx-- {
+		part = part[strings.IndexByte(part, ',')+1:]
+	}
+	if end := strings.IndexByte(part, ','); end >= 0 {
+		part = part[:end]
+	}
+	ip := strings.TrimSpace(part)
 	if ip == "" {
 		return remoteHost
 	}
@@ -1330,11 +1401,13 @@ type rateWindow struct {
 }
 
 type RateLimiter struct {
-	mu      sync.Mutex
-	windows map[string]*rateWindow
-	limit   int
-	window  time.Duration
-	now     func() time.Time
+	mu          sync.Mutex
+	windows     map[string]*rateWindow
+	limit       int
+	window      time.Duration
+	maxKeys     int
+	nextSweepAt time.Time
+	now         func() time.Time
 }
 
 func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
@@ -1342,6 +1415,7 @@ func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
 		windows: make(map[string]*rateWindow),
 		limit:   limit,
 		window:  window,
+		maxKeys: 10_000,
 		now:     time.Now,
 	}
 }
@@ -1350,14 +1424,18 @@ func (rl *RateLimiter) Allow(key string) bool {
 	now := rl.now()
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
+	if !now.Before(rl.nextSweepAt) {
+		for k, v := range rl.windows {
+			if !now.Before(v.resetAt) {
+				delete(rl.windows, k)
+			}
+		}
+		rl.nextSweepAt = now.Add(rl.window)
+	}
 	w := rl.windows[key]
 	if w == nil || !now.Before(w.resetAt) {
-		if len(rl.windows) > 10_000 {
-			for k, v := range rl.windows {
-				if !now.Before(v.resetAt) {
-					delete(rl.windows, k)
-				}
-			}
+		if w == nil && len(rl.windows) >= rl.maxKeys {
+			return true
 		}
 		rl.windows[key] = &rateWindow{count: 1, resetAt: now.Add(rl.window)}
 		return true
@@ -1367,6 +1445,14 @@ func (rl *RateLimiter) Allow(key string) bool {
 	}
 	w.count++
 	return true
+}
+
+func (rl *RateLimiter) Exhausted(key string) bool {
+	now := rl.now()
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	w := rl.windows[key]
+	return w != nil && now.Before(w.resetAt) && w.count >= rl.limit
 }
 
 func (rl *RateLimiter) Middleware(keyFn func(*http.Request) string, next http.Handler) http.Handler {

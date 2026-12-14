@@ -11,7 +11,7 @@ const always = ["scripts", "tests", "release-artifacts"];
 describe("package checks selected before runner allocation", () => {
   it("executes only a named repository command, never a command supplied through the matrix", () => {
     expect(packageCommand("llm-broker")).toBe(
-      "cd llm-broker\npnpm run typecheck\npnpm test\n(cd go && test -z \"$(gofmt -l .)\" && go vet ./... && go test -race -timeout 60s ./...)\n",
+      "cd llm-broker/go\ntest -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test -race -timeout 60s ./...\n",
     );
     expect(() => packageCommand("llm-broker; touch /tmp/injected")).toThrow("Unknown package check");
   });
@@ -27,7 +27,7 @@ describe("package checks selected before runner allocation", () => {
   });
 
   it("includes build consumers and combines changed components", () => {
-    expect(names(["llm-broker/src/index.ts", "fleet-controller/src/index.ts"])).toEqual([
+    expect(names(["llm-broker/go/main.go", "fleet-controller/src/index.ts"])).toEqual([
       "scripts", "llm-broker", "platform-api", "tests", "release-artifacts", "libraries",
     ]);
   });

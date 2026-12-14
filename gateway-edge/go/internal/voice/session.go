@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawrpc"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/workspace"
 )
 
 const (
@@ -1230,7 +1231,6 @@ type NativeTalkSession struct {
 	archiveTruncated    bool
 	sock                *openclawrpc.NativeUserSocket
 	unsubEvents         func()
-	finalDone           chan struct{}
 	finalOnce           sync.Once
 }
 
@@ -1251,7 +1251,6 @@ func NewNativeTalkSession(opts NativeTalkOptions) *NativeTalkSession {
 		settings:            DefaultTalkSettings(),
 		marks:               make(map[string]bool),
 		archivedTranscripts: make(map[string]bool),
-		finalDone:           make(chan struct{}),
 	}
 }
 
@@ -1421,10 +1420,15 @@ func (n *NativeTalkSession) startSession(msg *TalkClientMessage) error {
 	if err := n.opts.Reauthorize(context.Background()); err != nil {
 		return err
 	}
+	var caps []string
+	if isCoachAgentID(n.opts.Conversation.AgentID) {
+		caps = []string{"ui-commands"}
+	}
 	sock, err := n.opts.OpenSocket(context.Background(), openclawrpc.NativeUserSocketOptions{
 		UID:       n.opts.Conversation.UID,
 		GatewayID: n.opts.Conversation.GatewayID,
 		Getenv:    n.opts.Getenv,
+		Caps:      caps,
 	})
 	if err != nil {
 		return err
@@ -1452,9 +1456,12 @@ func (n *NativeTalkSession) startSession(msg *TalkClientMessage) error {
 	}, 15*time.Second)
 	if err != nil {
 		var we *openclawrpc.WireError
-		if errors.As(err, &we) && string(we.Code) == "UNAVAILABLE" && n.opts.Provider == "octogee-openai" && n.opts.OnUnavailable != nil {
-			n.Close()
-			n.opts.OnUnavailable(n.sessionID, n.safeError(err))
+		serverCode := ""
+		if errors.As(err, &we) && we.Code == openclawrpc.ErrCodeRPCError {
+			serverCode, _ = we.Details["serverCode"].(string)
+		}
+		if serverCode == "UNAVAILABLE" && n.opts.Provider == "octogee-openai" && n.opts.OnUnavailable != nil {
+			n.handleUnavailable(n.safeError(err))
 			return nil
 		}
 		return err
@@ -1482,7 +1489,57 @@ func (n *NativeTalkSession) startSession(msg *TalkClientMessage) error {
 	return nil
 }
 
+func isCoachAgentID(agentID string) bool {
+	body, ok := strings.CutPrefix(agentID, "octogee-")
+	if !ok {
+		return false
+	}
+	body, ok = strings.CutSuffix(body, "-coach")
+	return ok && !strings.Contains(body, "-proj-") && workspace.IsValidUsername(body)
+}
+
+func (n *NativeTalkSession) forwardUICommand(rawPayload json.RawMessage) {
+	var payload map[string]any
+	if err := json.Unmarshal(rawPayload, &payload); err != nil || payload == nil {
+		n.fail(errors.New("Native voice sent a malformed frame"))
+		return
+	}
+	if !isCoachAgentID(n.opts.Conversation.AgentID) {
+		n.opts.Log("project voice cannot control workspace surfaces", nil)
+		return
+	}
+	n.mu.Lock()
+	bound := n.nativeID != "" && n.state != "closed"
+	n.mu.Unlock()
+	if !bound {
+		n.opts.Log("native voice UI command rejected before grant binding", nil)
+		return
+	}
+	command, ok := payload["command"].(map[string]any)
+	if !ok {
+		n.fail(errors.New("Native voice sent a malformed frame"))
+		return
+	}
+	target := n.opts.Conversation
+	sessionKey, hasSessionKey := payload["sessionKey"]
+	commandSessionKey, hasCommandSessionKey := command["sessionKey"]
+	agentID, hasAgentID := payload["agentId"]
+	explicitScope := sessionKey == target.SessionKey || commandSessionKey == target.SessionKey
+	boundScope := (!hasAgentID || agentID == target.AgentID) &&
+		(!hasSessionKey || sessionKey == target.SessionKey) &&
+		(!hasCommandSessionKey || commandSessionKey == target.SessionKey)
+	if !explicitScope || !boundScope {
+		n.opts.Log("native voice UI command rejected outside bound conversation", nil)
+		return
+	}
+	n.opts.Send(map[string]any{"type": "ui.command", "payload": payload})
+}
+
 func (n *NativeTalkSession) onNativeEvent(evName string, rawPayload json.RawMessage) {
+	if evName == "ui.command" {
+		n.forwardUICommand(rawPayload)
+		return
+	}
 	if evName != "talk.event" {
 		return
 	}
@@ -1659,8 +1716,24 @@ func (n *NativeTalkSession) handleTalkEvent(ev map[string]any) {
 		if msg == "" {
 			msg = "Native voice session ended"
 		}
-		n.fail(errors.New(msg))
+		n.handleUnavailable(n.safeError(errors.New(msg)))
 	}
+}
+
+func (n *NativeTalkSession) handleUnavailable(reason string) {
+	n.mu.Lock()
+	fallback := n.state != "closed" && n.opts.Provider == "octogee-openai" && !n.ready && n.opts.OnUnavailable != nil
+	sessionID := n.nativeID
+	if sessionID == "" {
+		sessionID = n.sessionID
+	}
+	n.mu.Unlock()
+	if !fallback {
+		n.fail(errors.New(reason))
+		return
+	}
+	n.close(false)
+	n.opts.OnUnavailable(sessionID, reason)
 }
 
 func (n *NativeTalkSession) recordFinalSpeechLocked(ev map[string]any) {
@@ -1767,14 +1840,18 @@ func (n *NativeTalkSession) Finalize(ctx context.Context) error {
 		if nid != "" && sock != nil {
 			_, _ = sock.RPC.Call(ctx, "talk.session.end", map[string]any{"sessionId": nid}, 5*time.Second)
 		}
-		n.Close()
-		close(n.finalDone)
 	})
-	<-n.finalDone
+	// OnClose tears down the route and may call Finalize again. Let Once
+	// finish draining before invoking that callback through idempotent Close.
+	n.Close()
 	return nil
 }
 
 func (n *NativeTalkSession) Close() {
+	n.close(true)
+}
+
+func (n *NativeTalkSession) close(notify bool) {
 	n.mu.Lock()
 	if n.state == "closed" && n.sock == nil {
 		n.mu.Unlock()
@@ -1792,7 +1869,7 @@ func (n *NativeTalkSession) Close() {
 	if sock != nil {
 		sock.Close()
 	}
-	if n.opts.OnClose != nil {
+	if notify && n.opts.OnClose != nil {
 		n.opts.OnClose()
 	}
 }

@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -42,6 +44,19 @@ func (b *transferBlobs) Download(_ context.Context, path string) (*fleetbroker.B
 	}
 	return &fleetbroker.BlobObject{Bytes: b.data[path]}, nil
 }
+func (b *transferBlobs) SaveStream(ctx context.Context, path string, body io.Reader, _ int64, contentType string, match string) error {
+	data, err := io.ReadAll(body)
+	if err != nil {
+		return err
+	}
+	return b.Save(ctx, path, data, contentType, match)
+}
+func (b *transferBlobs) OpenStream(_ context.Context, path string) (io.ReadCloser, int64, error) {
+	if b.data[path] == nil {
+		return nil, 0, fleetbroker.ErrBlobNotFound
+	}
+	return io.NopCloser(bytes.NewReader(b.data[path])), int64(len(b.data[path])), nil
+}
 func (b *transferBlobs) DeletePrefix(_ context.Context, prefix string) error {
 	b.deleted = append(b.deleted, prefix)
 	for k := range b.data {
@@ -52,7 +67,10 @@ func (b *transferBlobs) DeletePrefix(_ context.Context, prefix string) error {
 	return nil
 }
 
-func TestPostgresAgentTransfer(t *testing.T) {
+const transferUID, transferGateway, transferSlug, transferAgent = "u1", "gw1", "alice", "octogee-alice-coach"
+
+func newTransferStore(t *testing.T) *platformstate.Store {
+	t.Helper()
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("set OCTOGEE_TEST_POSTGRES_DSN")
@@ -68,16 +86,16 @@ func TestPostgresAgentTransfer(t *testing.T) {
 	check(err)
 	pool, err := platformstate.NewPool(ctx, settings, "agent-transfer")
 	check(err)
-	defer pool.Close()
+	t.Cleanup(pool.Close)
 	schema := fmt.Sprintf("transfer_fixture_%d", time.Now().UnixNano())
 	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "transfer"})
 	check(err)
-	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
+	t.Cleanup(func() { _, err := pool.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE"); check(err) })
 	s := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
-	const uid, gateway, slug, agent = "u1", "gw1", "alice", "octogee-alice-coach"
+	const uid, gateway, slug = transferUID, transferGateway, transferSlug
 	check(s.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: 1}))
 	check(s.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: slug, Persona: map[string]any{}, CreatedAt: 1, ProvisioningStartedAt: 2}))
-	check(s.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"status": "complete", "agentId": agent}}, nil))
+	check(s.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"status": "complete", "agentId": transferAgent}}, nil))
 	check(s.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": gateway, "createdAt": 1, "createdBy": "op", "updatedAt": 1, "updatedBy": "op", "latestRelease": 1, "desiredRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "isolated", "imageProfile": "standard", "ownerUid": uid, "builderSlug": slug}))
 	check(s.Transaction(ctx, platformstate.TransactionOptions{Label: "fixture"}, func(tx *platformstate.Store) error {
 		if err := tx.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: gateway, UID: uid, Slug: slug, Source: "onboarding", State: "serving", Epoch: 1, CreatedAt: 3, UpdatedAt: 3}); err != nil {
@@ -91,6 +109,20 @@ func TestPostgresAgentTransfer(t *testing.T) {
 	for _, pid := range []string{"demo", "archived"} {
 		check(s.Workspaces.ReserveProject(ctx, map[string]any{"workspaceSlug": slug, "projectSlug": pid, "ownerUid": uid, "provisioningState": "active", "archived": pid == "archived"}))
 	}
+	return s
+}
+
+func TestPostgresAgentTransfer(t *testing.T) {
+	s := newTransferStore(t)
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	const uid, gateway, slug, agent = transferUID, transferGateway, transferSlug, transferAgent
+	empty := map[string]any{}
 	now := time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 	blobs := &transferBlobs{data: map[string][]byte{}}
@@ -138,7 +170,8 @@ func TestPostgresAgentTransfer(t *testing.T) {
 			r.Header.Set("Content-Type", "application/octet-stream")
 		}
 		w := httptest.NewRecorder()
-		h.ServeHTTP(w, r)
+		var deadline time.Time
+		h.ServeHTTP(deadlineResponse{w, &deadline, &deadline}, r)
 		if w.Code != code || !strings.Contains(w.Body.String(), want) {
 			t.Fatalf("%s %s: want %d %s got %d %s", method, path, code, want, w.Code, w.Body.String())
 		}

@@ -58,6 +58,7 @@ spec:
             capabilities:
               drop: [ALL]
           env:
+            {{- include "octogee.goMemoryLimitEnv" .Values.resources | nindent 12 }}
             - name: POD_NAME
               valueFrom:
                 fieldRef:
