@@ -16,12 +16,9 @@ import (
 )
 
 type GatewayBuildSummary struct {
-	Service        string `json:"service"`
-	ImageTag       string `json:"imageTag"`
-	Digest         string `json:"digest,omitempty"`
-	SourceSHA      string `json:"sourceSha,omitempty"`
-	ManifestDigest string `json:"manifestDigest,omitempty"`
-	CreatedAt      string `json:"createdAt,omitempty"`
+	Tag      string `json:"tag"`
+	PushedAt string `json:"pushedAt"`
+	Digest   string `json:"digest"`
 }
 
 type ReleaseAuthority interface {

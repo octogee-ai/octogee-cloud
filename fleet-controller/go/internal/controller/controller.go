@@ -615,6 +615,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			ReleaseEnvironment:             releaseEnv,
 			TestHomeArchiveGrant:           env["GATEWAY_TEST_HOME_ARCHIVE_GRANT"],
 			ReleaseAuthority:               authority,
+			ListGatewayBuilds:              deployments.registry.listGatewayBuilds,
 			GatewayServiceAccount:          strings.TrimSpace(env["GATEWAY_SERVICE_ACCOUNT"]),
 			ControllerStartedAt:            startedAtMs,
 			PlatformArtifact:               platformArtifact,
