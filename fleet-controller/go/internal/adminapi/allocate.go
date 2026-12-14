@@ -351,8 +351,17 @@ func (q allocationRequest) priorComputer(ctx context.Context, tx *platformstate.
 		}
 		return parked, nil
 	}
-	if live == nil || shared == nil || rt == nil || vmhealth.BootRecoveryBlocked(rt) || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != q.uid || rt.VMInstance["builderSlug"] != ptrStringValue(u.Slug) || !GuestInstalled(*parked, rt, live.Payload, now) {
+	if live == nil || shared == nil || rt == nil || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != q.uid || rt.VMInstance["builderSlug"] != ptrStringValue(u.Slug) {
 		return nil, leaseConflict("parked guest has not verified its installed release")
+	}
+	if vmhealth.BootRecoveryBlocked(rt) || !GuestInstalled(*parked, rt, live.Payload, now) {
+		ok, err := FrozenReturn(ctx, tx, parked, rt, u, now)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, leaseConflict("parked guest has not verified its installed release")
+		}
 	}
 	required := shared.Payload
 	if q.artifact != nil {
