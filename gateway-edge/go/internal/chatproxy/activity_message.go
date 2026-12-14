@@ -3,11 +3,12 @@ package chatproxy
 import (
 	"strings"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/logging"
 )
 
 const (
-	activityMessageMaxRunes   = 4000
+	activityMessageMaxChars   = 4000
 	activityIdentityMaxLength = 512
 	maxSafeInteger            = 1<<53 - 1
 )
@@ -101,10 +102,7 @@ func activityConversationMessage(value any) map[string]any {
 		return nil
 	}
 	content = logging.RedactSecrets(content, logging.RedactOptions{})
-	if runes := []rune(content); len(runes) > activityMessageMaxRunes {
-		content = string(runes[:activityMessageMaxRunes])
-	}
-	out := map[string]any{"role": role, "content": content, "timestamp": timestamp, "__openclaw": activityIdentityFields(metadata)}
+	out := map[string]any{"role": role, "content": jstext.Truncate(content, activityMessageMaxChars), "timestamp": timestamp, "__openclaw": activityIdentityFields(metadata)}
 	for key, v := range activityIdentityFields(map[string]any{"idempotencyKey": message["idempotencyKey"]}) {
 		out[key] = v
 	}

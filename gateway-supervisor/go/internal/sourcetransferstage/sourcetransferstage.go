@@ -21,6 +21,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/atomicfile"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/jstext"
 )
 
 const (
@@ -1282,10 +1283,7 @@ func exportCodexSnapshots(ctx context.Context, sources []TransferSource, exportR
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
-				msg := strings.SplitN(err.Error(), "\n", 2)[0]
-				if len(msg) > 240 {
-					msg = msg[:240]
-				}
+				msg := jstext.Truncate(strings.SplitN(err.Error(), "\n", 2)[0], 240)
 				logFn(fmt.Sprintf("[codex-store-snapshot] omitted optional database %s: %s", relPosix, msg))
 				continue
 			}

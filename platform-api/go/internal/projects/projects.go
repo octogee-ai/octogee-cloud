@@ -24,6 +24,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/connectors"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/fleetbroker"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/publicroutes"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
@@ -671,7 +672,7 @@ func NewProjectHomeUIHandler(deps ProjectHomeUIDeps) http.Handler {
 		login, _ := body["login"].(string)
 		password, _ := body["password"].(string)
 		mfaCode, _ := body["mfaCode"].(string)
-		if login == "" || len(login) > 320 || password == "" || len(password) > 1024 {
+		if login == "" || jstext.Length(login) > 320 || password == "" || jstext.Length(password) > 1024 {
 			server.WriteError(w, http.StatusBadRequest, "Enter your Mattermost login and password.")
 			return
 		}
@@ -883,7 +884,7 @@ func newCreateProjectHandler(deps ProjectsDeps, internal bool) http.Handler {
 		}
 		if agentNameRaw, hasAgent := body["agentName"]; hasAgent && agentNameRaw != nil {
 			s, ok := agentNameRaw.(string)
-			if !ok || len(strings.TrimSpace(s)) > 80 {
+			if !ok || jstext.Length(strings.TrimSpace(s)) > 80 {
 				server.WriteError(w, http.StatusBadRequest, "Agent name must be text with 80 characters or fewer")
 				return
 			}
