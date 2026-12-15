@@ -184,6 +184,15 @@ func (deps *ServerDeps) ReconcileActivation(ctx context.Context, u *platformstat
 			}
 			cmd.to = "active"
 		case "pending", "running":
+		case "failed":
+			if status == "activating" {
+				cmd.to = "failed"
+				parked, err := (isolatedRepair{leaseCommand: cmd}).park(ctx, deps, false)
+				if err != nil || parked {
+					return err
+				}
+			}
+			return leaseConflict("activation requires recovery")
 		default:
 			return leaseConflict("activation requires recovery")
 		}

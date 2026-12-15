@@ -1,0 +1,105 @@
+package migration
+
+import (
+	"context"
+	"fmt"
+	"slices"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
+)
+
+// Only the pre-copy failed. Neither source quiescence nor schedule movement
+// began. A later failure needs its own proof of resuming the serving writer.
+func earlyRollback(op *platformstate.OperationRecord, in HandoffRequest, instance string) bool {
+	if op == nil || op.ID != in.OperationID || op.Kind != "migrate-user" || op.Status != "failed" || op.RolledBack == nil || !*op.RolledBack || op.StartedAt == nil ||
+		*op.StartedAt <= 0 || op.CompletedAt == nil || op.CutoverCommittedAt != nil || op.SchedulerHandoffReleased == nil || !*op.SchedulerHandoffReleased ||
+		op.SchedulerHandoffReleasedAt == nil || op.SchedulerHandoffLost != nil || op.SupersededBy != nil || op.UserMigrationV2 != nil || op.SourceTransferExecution != nil ||
+		op.CancellationRequestedAt != nil || op.SourceRuntimeRecovery != nil || op.RestoreAttempt != nil || op.InputUID == nil || *op.InputUID != in.UID ||
+		op.GatewayID == nil || *op.GatewayID != in.To || len(op.Input) != 5 || op.Input["source"] != "builder-activation-lease" || op.Input["userSlug"] != in.Slug ||
+		op.Output["sharedMoveVersion"] != "1" || op.Output["targetPodUid"] != compute.GatewayVMPodName(in.To, instance) || len(op.Steps) != 3 {
+		return false
+	}
+	h := op.SchedulerHandoff
+	attempt := 1
+	if op.Attempts != nil {
+		attempt += *op.Attempts
+	}
+	if attempt <= 0 || h["migrationId"] != fmt.Sprintf("%s:scheduler:%d:claim:%d", in.MigrationID, attempt, *op.StartedAt) || h["slug"] != in.Slug || h["scheduleTransfer"] != true || len(h) != 6 {
+		return false
+	}
+	for _, v := range []map[string]any{h, op.Input} {
+		if v["uid"] != in.UID || v["fromGatewayId"] != in.From || v["toGatewayId"] != in.To {
+			return false
+		}
+	}
+	at := *op.StartedAt
+	for i, want := range []struct{ name, status string }{{keysStep, "done"}, {preStep, "failed"}, {revertStep, "done"}} {
+		step, _ := op.Steps[i].(map[string]any)
+		end := retirementTime(step, "completedAt")
+		if step["name"] != want.name || step["status"] != want.status || retirementTime(step, "startedAt") != at || end < at {
+			return false
+		}
+		at = end
+	}
+	return at == *op.CompletedAt && at == *op.SchedulerHandoffReleasedAt
+}
+
+// VerifyRolledBackActivation checks the original return witness. Never consume it
+// here. Only a successful cutover may retire the prior native scheduler.
+func VerifyRolledBackActivation(ctx context.Context, tx *platformstate.Store, u platformstate.PlatformUserRecord, target, instance string, now int64) error {
+	l := u.ActivationLease
+	id := fmt.Sprintf("builder-activate-%s-g%d", target, retirementTime(l, "generation"))
+	in := HandoffRequest{OperationID: id, MigrationID: "mig-" + id, UID: u.UID, Slug: retirementText(l, "builderSlug"), From: retirementText(l, "sourceGatewayId"), To: target}
+	op, err := tx.Journal.GetOperation(ctx, id)
+	if err != nil {
+		return err
+	}
+	if !earlyRollback(op, in, instance) || *op.CompletedAt > now || l["activationOperationId"] != id {
+		return errRetirement
+	}
+	in.ClaimStartedAt = *op.StartedAt
+	p, err := ReadSchedulerRetirement(ctx, tx, u, target, now)
+	if err != nil {
+		return err
+	}
+	if p == nil || p.Instance != instance || p.Receipt["instanceId"] != instance || p.Receipt["sourceGatewayId"] != target || p.Receipt["homeDiskId"] != p.HomeID || p.Receipt["homeDiskSource"] != p.HomeSource || op.Output["priorSchedulerDigest"] != p.digest() {
+		return errRetirement
+	}
+	transfer, err := tx.ScheduleTransfers.Get(ctx, u.UID, in.MigrationID)
+	if err != nil {
+		return err
+	}
+	if transfer != nil {
+		return errRetirement
+	}
+	for i, mode := range []string{"keys", "pre", "final"} {
+		task, e := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, mode))
+		if e != nil {
+			return e
+		}
+		if mode == "final" {
+			if task != nil {
+				return errRetirement
+			}
+			continue
+		}
+		step := op.Steps[i].(map[string]any)
+		if task == nil || task.Kind != "gateway-rsync-transfer" || task.Slug != in.Slug || task.MigrationID != in.MigrationID || task.Mode != mode ||
+			task.SourceGatewayID != in.From || task.TargetGatewayID != in.To || task.StartedAt < retirementTime(step, "startedAt") || task.CompletedAt == nil ||
+			*task.CompletedAt < task.StartedAt || *task.CompletedAt > retirementTime(step, "completedAt") || task.AttemptID == "" || task.Attempt != 1 || task.LeaseOwner != nil || task.LeaseExpiresAt != nil || task.LeasePod != nil || task.LeaseRestartCount != nil ||
+			mode == "keys" && !completedTask(task, in, mode) || mode == "pre" && (task.Status != "failed" || task.Error == nil) {
+			return errRetirement
+		}
+	}
+	tasks, err := tx.MigrationTasks.ListByStatus(ctx, []string{"running", "pending"})
+	if err != nil {
+		return err
+	}
+	if slices.ContainsFunc(tasks, func(t platformstate.MigrationTransferTask) bool {
+		return t.Slug == in.Slug || t.TargetGatewayID == target || t.SourceGatewayID == target
+	}) {
+		return errRetirement
+	}
+	return nil
+}

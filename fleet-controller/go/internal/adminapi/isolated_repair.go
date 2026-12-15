@@ -158,6 +158,14 @@ func (q isolatedRepair) park(ctx context.Context, deps *ServerDeps, dry bool) (b
 			}
 			now := deps.Now().UnixMilli()
 			if key == nil {
+				op, readErr := tx.Journal.GetOperation(ctx, q.operation)
+				if readErr != nil {
+					return readErr
+				}
+				if q.controller || op != nil && op.Output["sharedMoveVersion"] == "1" {
+					parked, err = q.requestRollbackPark(ctx, tx, owner, root, now, dry)
+					return err
+				}
 				parked, err = q.rollback(ctx, tx, owner, root, now, dry)
 			} else {
 				parked, err = q.repark(ctx, tx, owner, root, *key, now)
