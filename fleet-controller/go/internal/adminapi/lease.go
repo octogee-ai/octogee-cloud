@@ -293,7 +293,7 @@ func (q leaseCommand) transition(ctx context.Context, deps *ServerDeps, dry bool
 				return err
 			}
 			if activation != nil && (activation.Status == "pending" || activation.Status == "running" || activation.SchedulerHandoff != nil && (activation.SchedulerHandoffReleased == nil || !*activation.SchedulerHandoffReleased) || activation.SourceTransferExecution != nil || activation.SourceRuntimeRecovery != nil) {
-				return leaseConflict("source recovery is pending")
+				return ownedRefusal("source-recovery-pending", "source recovery is pending")
 			}
 			next["failedAt"], next["lastError"] = now, map[string]any{"at": now, "code": "activation-migration-failed", "message": q.message, "operationId": cmd.operation}
 			receipt = cmd.receipt(snapshot, "", now)
