@@ -54,7 +54,6 @@ type stoppedGuestMove struct {
 	returning bool
 	guest     *testVM
 	d         *deploymentReconciler
-	placement adminapi.ServerDeps
 }
 
 func (m *stoppedGuestMove) check(err error) {
@@ -152,7 +151,7 @@ func newStoppedGuestMove(t *testing.T, returning bool) *stoppedGuestMove {
 		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
 	}
 	ctx := t.Context()
-	clock := time.UnixMilli(1_800_000_000_000)
+	clock := time.UnixMilli(time.Now().UnixMilli())
 	m := &stoppedGuestMove{t: t, ctx: ctx, clock: &clock, iso: "gw-ann", shared: "shared-b", uid: "u-ann", returning: returning}
 	settings, err := platformstate.SettingsFromEnv(map[string]string{"OCTOGEE_TEST_POSTGRES_DSN": dsn})
 	m.check(err)
@@ -228,11 +227,12 @@ func newStoppedGuestMove(t *testing.T, returning bool) *stoppedGuestMove {
 	m.check(db.AgentStores.Put(ctx, uid, store))
 	m.check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{HasLeaseID: true}))
 
-	m.placement = adminapi.ServerDeps{Store: db, Now: now}
-	for range 2 {
-		u, err := db.Users.Get(ctx, uid)
-		m.check(err)
-		m.check(m.placement.ReconcileActivation(ctx, u))
+	if returning {
+		m.check(db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "client", "placementAutomationYieldedAt": at}, ""))
+		testPlacementVerb(t, db, uid, "activation-lease/advance", `{"leaseId":"lease","generation":1,"fromStatus":"active","toStatus":"returning"}`)
+		testPlacementVerb(t, db, uid, "placement-migrations", fmt.Sprintf(`{"operationId":%q,"slug":%q,"fromGatewayId":%q,"toGatewayId":%q,"expectedTargetUsersAtMost":0,"source":"builder-activation-lease"}`, m.opID, slug, iso, shared))
+	} else if queued := testQueueActivation(t, db, uid, slug, shared, iso, 1); queued != m.opID {
+		t.Fatalf("activation queued as %s", queued)
 	}
 	if op := m.load(); op.Status != "pending" || op.Input["toGatewayId"] != map[bool]string{true: shared, false: iso}[returning] {
 		t.Fatalf("move not queued: %+v", op)
@@ -295,7 +295,6 @@ func TestPostgresMoveFromStoppedGuestDoesNotStrandTheUser(t *testing.T) {
 		_, err := loops.RunStuckOpReaperTick(ctx, loops.ReaperDeps{Store: db, Now: func() time.Time { return *m.clock }})
 		m.check(err)
 		_ = m.d.releaseNativeHolds(ctx)
-		_ = m.placement.ReconcilePlacement(ctx)
 		if ticks%12 == 0 {
 			_, err = loops.ResumeOrphanedOperations(ctx, loops.ResumeOrphanedDeps{Store: db, ControllerStartedAt: m.clock.UnixMilli(), Now: func() time.Time { return *m.clock }})
 			m.check(err)
