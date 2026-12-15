@@ -132,3 +132,44 @@ func TestOnlyPristineOrCapabilityBlockedPairedDrainCanWait(t *testing.T) {
 		t.Fatal("different failure")
 	}
 }
+
+func TestPairedDrainGoPreflightHistory(t *testing.T) {
+	row := platformstate.GatewayAssignment{UID: "u", Slug: "alice", GatewayID: "shared-a", Epoch: 8}
+	target, origin, actor := "shared-b", "automatic", "glm-controller-placement-policy"
+	fixture := func() platformstate.OperationRecord {
+		attempts, next := 2, int64(150030)
+		return platformstate.OperationRecord{
+			ID: placementID(row, target), Kind: "migrate-user", Status: "pending", Origin: &origin, CreatedBy: &actor,
+			CreatedAt: 1, InputUID: &row.UID, GatewayID: &target, Attempts: &attempts, NextAttemptAt: &next,
+			Input: Object{"source": "continuous-placement-policy", "fromGatewayId": row.GatewayID, "toGatewayId": target, "uid": row.UID, "userSlug": row.Slug},
+			AttemptHistory: []any{
+				Object{"attempt": 1, "startedAt": 10, "completedAt": 20, "steps": []any{}, "classification": "transient", "error": rejectedConfigPreflight},
+				Object{"attempt": 2, "startedAt": 30021, "completedAt": 30030, "steps": []any{}, "classification": "transient", "error": rejectedConfigPreflight},
+			},
+		}
+	}
+	if !recoverable(fixture(), row, target) {
+		t.Fatal("complete Go history refused")
+	}
+	for field, change := range map[string]func(*platformstate.OperationRecord){
+		"owner":     func(o *platformstate.OperationRecord) { o.InputUID = nil },
+		"target":    func(o *platformstate.OperationRecord) { o.GatewayID = &row.GatewayID },
+		"mixed":     func(o *platformstate.OperationRecord) { object(o.AttemptHistory[0])["error"] = "interrupted" },
+		"truncated": func(o *platformstate.OperationRecord) { o.AttemptHistory = o.AttemptHistory[1:] },
+		"early":     func(o *platformstate.OperationRecord) { object(o.AttemptHistory[1])["startedAt"] = 30019 },
+		"deadline":  func(o *platformstate.OperationRecord) { o.NextAttemptAt = nil },
+		"step":      func(o *platformstate.OperationRecord) { object(o.AttemptHistory[0])["steps"] = []any{"claimed"} },
+		"unknown":   func(o *platformstate.OperationRecord) { object(o.AttemptHistory[0])["receipt"] = true },
+		"parked":    func(o *platformstate.OperationRecord) { o.StallPark = Object{} },
+		"started":   func(o *platformstate.OperationRecord) { o.FirstStartedAt = &o.CreatedAt },
+		"handoff":   func(o *platformstate.OperationRecord) { o.SchedulerHandoff = Object{} },
+		"transfer":  func(o *platformstate.OperationRecord) { o.SourceTransferExecution = Object{} },
+		"cutover":   func(o *platformstate.OperationRecord) { o.CutoverCommittedAt = &o.CreatedAt },
+	} {
+		o := fixture()
+		change(&o)
+		if recoverable(o, row, target) {
+			t.Errorf("accepted changed %s", field)
+		}
+	}
+}
