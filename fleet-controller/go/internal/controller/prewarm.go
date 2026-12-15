@@ -39,6 +39,20 @@ var guestID = regexp.MustCompile("^[1-9][0-9]{0,19}$")
 
 const guestResumeReportBound = 20 * time.Minute
 
+var errOperatorPrewarm = errors.New("environment prewarm is ineligible for an operator allocation")
+
+// Older controllers could queue an environment update after Product released
+// an operator hold on Shared. A paired operator move owns guest updates for
+// that allocation. Never turn an in-progress update into an admission failure.
+func untouchedEnvironmentPrewarm(op platformstate.OperationRecord) bool {
+	return op.Kind == "prewarm-gateway" && op.Status == "pending" && op.Input["mode"] == "guest-release" &&
+		op.Input["environmentRollout"] == true && op.Input["operatorMove"] == nil && op.Input["leaseId"] == nil &&
+		op.Input["operatorReturn"] == nil && op.StartedAt == nil && op.FirstStartedAt == nil &&
+		op.CompletedAt == nil && op.CutoverCommittedAt == nil && op.SupersededBy == nil &&
+		op.CancellationRequestedAt == nil && op.SchedulerHandoff == nil && op.RolledBack == nil &&
+		len(op.Steps) == 0 && len(op.Output) == 0 && len(op.Progress) == 0
+}
+
 var errGuestReportOverdue = fmt.Errorf("retained guest or operation authority changed: resumed guest published no boot recovery within %s", guestResumeReportBound)
 
 func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord, now int64) (parkedGuest, error) {
@@ -85,6 +99,10 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 	f := owner.Fences
 	if f.Migration != nil || f.ComputerRecovery != nil || f.RuntimeResetPending() || f.RestoreFence != nil {
 		return s, refuse("owner holds a migration, recovery, reset, restore or source transfer fence")
+	}
+	if untouchedEnvironmentPrewarm(op) && strings.HasPrefix(root.Allocation.LeaseID, "operator-") &&
+		root.DesiredStatus == "paused" && root.DesiredRelease == *root.LiveRelease {
+		return s, errOperatorPrewarm
 	}
 	if op.Input["environmentRollout"] == true {
 		selected, err := adminapi.HasDurableSelection(ctx, tx, uid)
@@ -624,6 +642,39 @@ func (d *deploymentReconciler) prewarmGuest(ctx context.Context, op platformstat
 	var s parkedGuest
 	if err := d.guestAuthority(ctx, op, &s, nil); errors.Is(err, errGuestReportOverdue) {
 		return d.rollBackGuest(ctx, op)
+	} else if errors.Is(err, errOperatorPrewarm) {
+		// Keep the failed request and retry history. Check the same operation
+		// revision under the gateway lock before making just the journal write.
+		return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "isolated-gateway.refuse-operator-prewarm"}, func(tx *platformstate.Store) error {
+			root, e := tx.Gateways.GetRootForUpdate(ctx, value(op.GatewayID))
+			if e != nil {
+				return e
+			}
+			if root == nil || root.UpdatedBy == "" {
+				return errors.New("missing operator return")
+			}
+			prior, e := tx.Journal.GetOperation(ctx, root.UpdatedBy)
+			if e != nil {
+				return e
+			}
+			if prior == nil || prior.Kind != "migrate-user" || value(prior.Origin) != "operator" || prior.Status != "succeeded" ||
+				prior.CompletedAt == nil || *prior.CompletedAt > op.CreatedAt || prior.CutoverCommittedAt == nil ||
+				prior.SchedulerHandoffReleased == nil || !*prior.SchedulerHandoffReleased || prior.Input["uid"] != value(op.InputUID) ||
+				prior.Input["fromGatewayId"] != root.GatewayID || nestedMap(prior.Output, "nativeSourcePark")["parked"] != "suspended" {
+				return errors.New("operator return changed before refusing stale prewarm")
+			}
+			now := d.now().UnixMilli()
+			if _, e := readParkedGuest(ctx, tx, op, now); !errors.Is(e, errOperatorPrewarm) {
+				if e != nil {
+					return e
+				}
+				return errors.New("prewarm eligibility changed")
+			}
+			return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{
+				"status": "failed", "error": errOperatorPrewarm.Error(), "completedAt": now, "lastProgressAt": now,
+				"output": map[string]any{"prewarmState": "ineligible", "returnOperationId": prior.ID}, "nextAttemptAt": platformstate.Clear,
+			}, opFence(op))
+		})
 	} else if err != nil {
 		return err
 	}

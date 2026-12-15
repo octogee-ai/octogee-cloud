@@ -761,7 +761,7 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	returned.VMInstance["replicas"] = 0
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vm": returned.VM, "vmInstance": returned.VMInstance}, nil))
 	guest.state.Status = "SUSPENDED"
-	release.Artifact = old
+	release.Payload, release.Artifact = old, old
 	release.PayloadHash = helm.CanonicalFingerprint(old)
 	handler = adminapi.NewServer(adminapi.ServerDeps{Store: db, ReleaseAuthority: fixtureAuthority{release}, InternalServiceKey: "fixture", Now: d.now}).Handler()
 	give := func(code int) string {
@@ -809,6 +809,24 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 		}
 	}
 	releaseHold(200)
+	// Simulate a queued environment request from the previous release. It
+	// cannot perform a lease prewarm, but would reserve the owner forever.
+	check(db.Journal.CreateOperation(ctx, record{
+		"id": "old-env-update", "kind": "prewarm-gateway", "status": "pending", "createdAt": now - 1, "createdBy": "fixture", "gatewayId": id, "inputUid": uid, "steps": []any{},
+		"input": record{"mode": "guest-release", "environmentRollout": true, "uid": uid, "gatewayId": id, "generation": 4, "sourceSha": sha, "payload": old},
+	}))
+	stale, e := db.Journal.GetOperation(ctx, "old-env-update")
+	check(e)
+	events := len(guest.events)
+	check(d.advanceOperation(ctx, *stale))
+	if e := d.advanceOperation(ctx, *stale); e == nil {
+		t.Fatal("replayed stale prewarm")
+	}
+	settled, e := db.Journal.GetOperation(ctx, stale.ID)
+	check(e)
+	if settled.Status != "failed" || settled.StartedAt != nil || settled.CompletedAt == nil || settled.Output["prewarmState"] != "ineligible" || settled.Output["returnOperationId"] != "return-proof" || len(guest.events) != events {
+		t.Fatal("obsolete prewarm was not refused before guest work")
+	}
 	assertManagement := func(want string) {
 		t.Helper()
 		owner, err := db.Users.Get(ctx, uid)
@@ -818,6 +836,9 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 		}
 	}
 	assertManagement("cowboy")
+	// Releasing placement on Shared does not release the operator allocation.
+	enqueue("?dryRun=true", 409)
+	enqueue("", 409)
 	check(db.Journal.PatchOperation(ctx, "return-proof", map[string]any{"output": map[string]any{"returnInstance": "456"}}, nil))
 	give(409)
 	assertManagement("cowboy")
@@ -914,4 +935,26 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 		t.Fatal("accepted failed return")
 	}
 	check(db.Journal.PatchOperation(ctx, giveID, map[string]any{"status": "failed", "completedAt": now, "error": "fixture end"}, nil))
+}
+
+func TestOnlyUnstartedEnvironmentPrewarmCanBeRefused(t *testing.T) {
+	base := platformstate.OperationRecord{Kind: "prewarm-gateway", Status: "pending", Input: map[string]any{"mode": "guest-release", "environmentRollout": true}}
+	if !untouchedEnvironmentPrewarm(base) {
+		t.Fatal("missing legacy environment prewarm")
+	}
+	for _, mutate := range []func(*platformstate.OperationRecord){
+		func(o *platformstate.OperationRecord) { o.Status = "running" },
+		func(o *platformstate.OperationRecord) { o.FirstStartedAt = new(int64) },
+		func(o *platformstate.OperationRecord) { o.Steps = []any{"booting"} },
+		func(o *platformstate.OperationRecord) { o.Output = map[string]any{"prewarmState": "booting"} },
+		func(o *platformstate.OperationRecord) { o.Input["operatorMove"] = "reserved" },
+		func(o *platformstate.OperationRecord) { delete(o.Input, "environmentRollout") },
+	} {
+		op := base
+		op.Input = maps.Clone(base.Input)
+		mutate(&op)
+		if untouchedEnvironmentPrewarm(op) {
+			t.Fatal("started, paired or explicit prewarm misclassified")
+		}
+	}
 }
