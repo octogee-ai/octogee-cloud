@@ -130,9 +130,16 @@ func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, targ
 		}
 		return ctx.Err()
 	}
+	release := func(cause error) error {
+		if ctx.Err() != nil || mode == "final" && (in.BuilderLease != "" || in.ReturnInstance != "") {
+			return cause
+		}
+		reason := "transfer lost migration authority"
+		return errors.Join(cause, w.DB.MigrationTasks.Finish(ctx, task.ID, claim, w.Now().UnixMilli(), &reason))
+	}
 	if prior != nil {
 		if err := check(ctx); err != nil {
-			return err
+			return release(err)
 		}
 		if err := w.Recover(ctx, *prior, target); err != nil {
 			failure := "target import scope changed"
@@ -168,11 +175,7 @@ func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, targ
 		}
 	}
 	if lost := check(ctx); lost != nil {
-		if mode == "final" && in.BuilderLease == "" && in.ReturnInstance == "" && ctx.Err() == nil {
-			reason := "final transfer lost runtime proof"
-			return errors.Join(err, lost, w.DB.MigrationTasks.Finish(ctx, task.ID, claim, w.Now().UnixMilli(), &reason))
-		}
-		return errors.Join(err, lost)
+		return release(errors.Join(err, lost))
 	}
 	if err == nil && ack != nil {
 		return w.DB.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.builder-ack"}, func(tx *platformstate.Store) error {
