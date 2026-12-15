@@ -198,7 +198,7 @@ func (tx *publication) finishFiles(ctx context.Context) error {
 // A TypeScript warm return detached the agent but left the local PostgreSQL
 // identity, catalog and sessions behind. They must all survive rollback, and
 // successful mounts must keep them in the same archive as the old checkout.
-func (m *MigrationHTTPState) retainedAgentDigest(ctx context.Context, tx *publication, claim transferClaim, rel string) (string, error) {
+func (m *MigrationHTTPState) retainedAgentDigest(ctx context.Context, tx *publication, claim transferClaim, rel, landing string) (string, error) {
 	if tx.Retained == nil || !tx.prelaunch || m.finalCandidate == nil {
 		return "", errRefuseStage
 	}
@@ -208,7 +208,7 @@ func (m *MigrationHTTPState) retainedAgentDigest(ctx context.Context, tx *public
 	}
 	handoff := sourcetransferstage.PostgresHandoff{Slug: tx.Slug, Anchors: claim.roster.Anchors, Current: tx.current, Ops: ops}
 	digest, err := treeDigest(ctx, tx.root, filepath.Join(tx.root, rel))
-	if err != nil || handoff.VerifyRetainedAgent(ctx, tx.root, filepath.Base(rel)) != nil {
+	if err != nil || handoff.VerifyRetainedAgent(ctx, tx.root, landing, filepath.Base(rel)) != nil {
 		return "", errRefuseStage
 	}
 	return digest, nil

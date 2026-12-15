@@ -464,6 +464,18 @@ func (r *JournalRepo) ListOperationsByKind(ctx context.Context, kind string, sta
 	return decodeOperationRows(rows), nil
 }
 
+// ListLegacyBuilderRetirements reads the indexed original UID. The legacy
+// retirement writer left input_uid empty, even when input.uid was present.
+func (r *JournalRepo) ListLegacyBuilderRetirements(ctx context.Context, uid string) ([]OperationRecord, error) {
+	rows, err := SelectRecords(ctx, r.session, "journal.operations.legacyBuilderRetirements", `SELECT * FROM $schema.operations
+ WHERE input_uid_raw = $1::text AND (input_uid IS NULL OR input_uid = $1::text)
+ AND kind = 'retire-gateway' AND status = 'succeeded' ORDER BY id`, uid)
+	if err != nil {
+		return nil, err
+	}
+	return decodeOperationRows(rows), nil
+}
+
 func (r *JournalRepo) ListOperationsForUID(ctx context.Context, uid, kind string, statuses []string) ([]OperationRecord, error) {
 	params := &SQLParams{}
 	conds := []string{"input_uid = " + params.Add(uid, "text")}
