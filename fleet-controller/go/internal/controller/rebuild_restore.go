@@ -16,19 +16,26 @@ import (
 var errRebuildStores = errors.New("missing or changed fresh store evidence")
 
 func (r *rebuildRun) freshStores(ctx context.Context, tx *platformstate.Store) error {
-	receipt := nestedMap(r.op.RestoreAttempt, "freshRuntimeStoreReceipt")
+	var generation *int
+	pod := r.dr.VM["instanceId"]
+	if r.automatic {
+		pod = nestedMap(r.op.Input, "plannedSharedRestore")["targetPodUid"]
+	} else {
+		generation = &r.dst.Allocation.Generation
+	}
+	return checkFreshStores(ctx, tx, r.op, r.uid, r.slug, r.to, r.epoch+1, pod, generation)
+}
+
+func checkFreshStores(ctx context.Context, tx *platformstate.Store, op *platformstate.OperationRecord, uid, slug, to string, epoch int, pod any, generation *int) error {
+	receipt := nestedMap(op.RestoreAttempt, "freshRuntimeStoreReceipt")
 	roster, ok := receipt["roster"].([]any)
 	anchors, anchored := receipt["anchors"].([]any)
 	aux, hasAux := receipt["auxiliary"].([]any)
 	archived, hasSource := receipt["sourceAnchors"].([]any)
-	pod := r.dr.VM["instanceId"]
-	if r.automatic {
-		pod = nestedMap(r.op.Input, "plannedSharedRestore")["targetPodUid"]
-	}
-	if !ok || !anchored || !hasAux || !hasSource || receipt["podUid"] != pod || len(anchors) != len(roster) || !slices.Contains(roster, any("octogee-"+r.slug+"-coach")) || number(receipt["reservedAt"]) < number(r.op.RestoreAttempt["dispatchedAt"]) || number(receipt["boundAt"]) < number(receipt["reservedAt"]) {
+	if !ok || !anchored || !hasAux || !hasSource || receipt["podUid"] != pod || len(anchors) != len(roster) || !slices.Contains(roster, any("octogee-"+slug+"-coach")) || number(receipt["reservedAt"]) < number(op.RestoreAttempt["dispatchedAt"]) || number(receipt["boundAt"]) < number(receipt["reservedAt"]) {
 		return errRebuildStores
 	}
-	rows, err := tx.AgentStores.List(ctx, r.uid)
+	rows, err := tx.AgentStores.List(ctx, uid)
 	if err != nil {
 		return err
 	}
@@ -40,7 +47,7 @@ func (r *rebuildRun) freshStores(ctx context.Context, tx *platformstate.Store) e
 		used[textField(a, "schema")] = true
 	}
 	for _, a := range rows {
-		if value(a.GatewayID) != r.to || r.automatic && a.Generation != nil || !r.automatic && (a.Generation == nil || *a.Generation != r.dst.Allocation.Generation) || a.AssignmentEpoch == nil || *a.AssignmentEpoch != r.epoch+1 || a.StoreID == "" || a.Schema == "" || used[a.StoreID] || used[a.Schema] {
+		if value(a.GatewayID) != to || !reflect.DeepEqual(a.Generation, generation) || a.AssignmentEpoch == nil || *a.AssignmentEpoch != epoch || a.StoreID == "" || a.Schema == "" || used[a.StoreID] || used[a.Schema] {
 			return errRebuildStores
 		}
 		used[a.StoreID], used[a.Schema] = true, true
@@ -57,7 +64,7 @@ func (r *rebuildRun) freshStores(ctx context.Context, tx *platformstate.Store) e
 	}
 	for i, v := range anchors {
 		a, _ := v.(map[string]any)
-		if a["agentId"] != roster[i] || !migration.AgentForSlug(textField(a, "agentId"), r.slug) || !verify(a, "agent") {
+		if a["agentId"] != roster[i] || !migration.AgentForSlug(textField(a, "agentId"), slug) || !verify(a, "agent") {
 			return errRebuildStores
 		}
 	}
@@ -66,7 +73,7 @@ func (r *rebuildRun) freshStores(ctx context.Context, tx *platformstate.Store) e
 			return errRebuildStores
 		}
 	}
-	if (!r.automatic || receipt["state"] != nil) && !verify(receipt["state"], "gateway-state") || len(byID) != 0 {
+	if (generation != nil || receipt["state"] != nil) && !verify(receipt["state"], "gateway-state") || len(byID) != 0 {
 		return errRebuildStores
 	}
 	return nil

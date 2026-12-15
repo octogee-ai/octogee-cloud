@@ -44,7 +44,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 	}
 	priv := testFleetKey(t)
 	var err error
-	for i, which := range []string{"wrong-job", "preflight", "failed-flush", "interrupted", "reclaim", "preempted", "restore", "ok", "builder", "stale-builder", "flush-builder", "partial", "missing", "legacy-builder", "upgrade-builder", "expired-builder", "expired-upgrade-builder", "stop-builder", "starter-builder"} {
+	for i, which := range []string{"wrong-job", "preflight", "failed-flush", "interrupted", "reclaim", "preempted", "restore", "ok", "builder", "stale-builder", "flush-builder", "partial", "missing", "legacy-builder", "upgrade-builder", "expired-builder", "expired-upgrade-builder", "stop-builder", "starter-builder", "lost-starter-builder"} {
 		expired := strings.HasPrefix(which, "expired-")
 		upgraded := strings.HasSuffix(which, "upgrade-builder")
 		legacy := which == "legacy-builder" || upgraded || expired
@@ -57,7 +57,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 		epoch := i
 		builder := strings.HasSuffix(which, "builder")
 		fallback := which == "stop-builder"
-		starter := which == "starter-builder"
+		starter := strings.HasSuffix(which, "starter-builder")
 		returnID := fmt.Sprint(98765 + i)
 		instance := "99891"
 		if upgraded {
@@ -563,6 +563,34 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 			changed.Target.Name = "replacement"
 			if changed.Run(ctx, held) == nil || sends["verify"] != 1 || load().Revision != held.Revision {
 				t.Fatal("replacement accepted during verification")
+			}
+			if which == "lost-starter-builder" {
+				d := deploymentReconciler{store: db, now: time.Now}
+				for _, tc := range []struct {
+					uid, method string
+					at          int64
+				}{
+					{"replacement", "terminal-pod", *held.CutoverCommittedAt},
+					{"dst", "terminal-pod", *held.CutoverCommittedAt - 1},
+					{"dst", "compute-instance-gone", *held.CutoverCommittedAt},
+					{"dst", "heartbeat-missing", *held.CutoverCommittedAt},
+				} {
+					check(db.Gateways.PatchRoot(ctx, to, map[string]any{"ephemeralWriter": map[string]any{"podUid": tc.uid, "podName": "pod-starter", "exclusion": map[string]any{"at": tc.at, "method": tc.method}}}, nil))
+					if d.sharedMove(ctx, held) == nil || load().Revision != held.Revision {
+						t.Fatal("unproven activation loss accepted", tc)
+					}
+				}
+				check(db.Gateways.PatchRoot(ctx, to, map[string]any{"ephemeralWriter": map[string]any{"podUid": "dst", "podName": "pod-starter", "exclusion": map[string]any{"at": time.Now().UnixMilli(), "method": "terminal-pod"}}}, nil))
+				check(d.sharedMove(ctx, held))
+				failed := load()
+				a, e := db.Gateways.GetAssignment(ctx, to, uid)
+				check(e)
+				tr, e := db.ScheduleTransfers.Get(ctx, uid, "mig-"+id)
+				check(e)
+				if failed.Status != "failed" || value(failed.Error) != adminapi.DisklessActivationExcluded || failed.RolledBack == nil || *failed.RolledBack || failed.SchedulerHandoffReleased == nil || !*failed.SchedulerHandoffReleased || failed.SchedulerHandoffReleasedAt == nil || failed.CompletedAt == nil || *failed.SchedulerHandoffReleasedAt != *failed.CompletedAt || a == nil || a.State != "serving" || a.Epoch != epoch+1 || tr == nil || tr.RestoredTo != "" || sends["restore"] != 0 {
+					t.Fatal("invalid terminal writer receipt")
+				}
+				continue
 			}
 			// The node may be identified only once Kubernetes reports placement.
 			check(db.Gateways.PatchRoot(ctx, to, map[string]any{"ephemeralWriter": map[string]any{"podUid": "dst", "podName": "pod-starter", "node": map[string]any{"providerId": "gce://project/zone/node", "instanceId": "123"}}}, nil))

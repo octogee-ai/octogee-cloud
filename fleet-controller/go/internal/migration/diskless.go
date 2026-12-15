@@ -115,3 +115,21 @@ func verifiedDisklessCutover(op platformstate.OperationRecord) bool {
 	}
 	return true
 }
+
+// CheckExcludedActivation matches the pre-exclusion identity and the original
+// delivery receipt. It is only for a terminal failure, never for a live move.
+func CheckExcludedActivation(ctx context.Context, tx *platformstate.Store, r platformstate.GatewayRoot, op platformstate.OperationRecord, in HandoffRequest) error {
+	if r.EphemeralWriter["exclusion"] == nil || r.GatewayID != in.To || in.BuilderLease == "" || op.CutoverCommittedAt == nil {
+		return errDisklessWriter
+	}
+	r.EphemeralWriter = maps.Clone(r.EphemeralWriter)
+	delete(r.EphemeralWriter, "exclusion")
+	if !validDisklessMove(platformstate.GatewayRoot{}, r, op, in) {
+		return errDisklessWriter
+	}
+	m := moveSession{MoveState: MoveState{Operation: op, Request: in}}
+	if !reflect.DeepEqual(m.handoff(), op.SchedulerHandoff) {
+		return errDisklessWriter
+	}
+	return VerifyBuilderDelivery(ctx, tx, op, in, retirementText(r.EphemeralWriter, "podUid"))
+}
