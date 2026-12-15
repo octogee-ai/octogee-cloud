@@ -478,8 +478,8 @@ func TestPostgresSharedCutover(t *testing.T) {
 		{"refuses a user with a restore fence", ownerChanged, func(t *testing.T, m *sharedCutoverMove) {
 			setFence(t, *m, "restoreFence", map[string]any{"operationId": "other-op"})
 		}},
-		{"refuses an activation lease requested while the move runs", ownerChanged, func(t *testing.T, m *sharedCutoverMove) {
-			sharedCutoverCheck(t, db.Users.SetActivationLease(ctx, m.in.UID, map[string]any{"leaseId": "5b0c7f0e-3c1d-4f7a-9d55-1f6c2b9a7e01", "generation": 1, "status": "requested", "lastActiveAt": 103}, platformstate.ActivationLeaseFence{}))
+		{"refuses an activation lease already provisioning", ownerChanged, func(t *testing.T, m *sharedCutoverMove) {
+			sharedCutoverCheck(t, db.Users.SetActivationLease(ctx, m.in.UID, map[string]any{"leaseId": "5b0c7f0e-3c1d-4f7a-9d55-1f6c2b9a7e01", "generation": 1, "status": "provisioning", "lastActiveAt": 103}, platformstate.ActivationLeaseFence{}))
 		}},
 		{"refuses a user whose slug changed", ownerChanged, func(t *testing.T, m *sharedCutoverMove) {
 			sharedCutoverCheck(t, db.Users.Patch(ctx, m.in.UID, map[string]any{"slug": m.otherSlug}, nil))
