@@ -661,7 +661,7 @@ change. Both return paths check the Coach store against the serving assignment
 epoch. Isolated also checks the active project store.
 
 A failure names the step and both commits. The gateways stay on the previous
-build. A shared gateway is never rolled in place, and kind has no build
+build. The smoke never rolls a shared gateway in place, and kind has no build
 manifest service, which `octogee-fleet gateway deploy` and moves between
 gateways on different builds need. So the upgrade smoke tests users already
 on gateways of the previous build under the new platform, not a move onto

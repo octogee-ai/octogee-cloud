@@ -739,10 +739,6 @@ func handleDeployGateway(deps *ServerDeps) http.HandlerFunc {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "cannot deploy to a retired gateway", "gatewayId": id})
 			return
 		}
-		if root.GatewayClass == "shared" {
-			writeJSON(w, http.StatusConflict, map[string]any{"error": "shared gateways cannot be deployed in place", "gatewayId": id})
-			return
-		}
 		if deps.ReleaseAuthority == nil {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "immutable build manifests are unavailable"})
 			return
@@ -771,6 +767,9 @@ func handleDeployGateway(deps *ServerDeps) http.HandlerFunc {
 			var rel int
 			var opID string
 			txErr := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.fleet.deploy"}, func(tx *platformstate.Store) error {
+				if err := refuseSharedReleaseDuringMove(ctx, tx, root); err != nil {
+					return err
+				}
 				newRel, err := tx.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{
 					GatewayID:             id,
 					ExpectedLatestRelease: root.LatestRelease,
