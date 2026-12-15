@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/workspace"
 )
 
@@ -430,4 +432,89 @@ func waitForQueuedBehind(t *testing.T, svc *PersistenceService, root, slug strin
 	}
 	t.Fatal("the save never queued")
 	return nil
+}
+
+type brokerRoundTrip func(*http.Request) (*http.Response, error)
+
+func (f brokerRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestProjectFlushAdmitsOnlyTheCanonicallyAssignedReadyOwner(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		uid      string
+		snapshot func(*PersistenceUser)
+		roster   func(read int) []map[string]any
+		code     int
+	}{
+		{name: "the canonical serving owner", code: 200},
+		{name: "a quiescing owner", roster: func(int) []map[string]any {
+			return []map[string]any{{"uid": "u-builder", "epoch": 4, "state": "quiescing"}}
+		}, code: 200},
+		{name: "an owner without a user record", uid: "-", code: 503},
+		{name: "a snapshot of another user", snapshot: func(u *PersistenceUser) { u.UID = "u-other" }, code: 503},
+		{name: "a snapshot on another gateway", snapshot: func(u *PersistenceUser) { u.GatewayID = "gw-2" }, code: 503},
+		{name: "a user still provisioning", snapshot: func(u *PersistenceUser) { u.Status = "provisioning" }, code: 503},
+		{name: "a missing assignment", roster: func(int) []map[string]any { return nil }, code: 503},
+		{name: "a migrating assignment", roster: func(int) []map[string]any {
+			return []map[string]any{{"uid": "u-builder", "epoch": 4, "state": "migrating"}}
+		}, code: 503},
+		{name: "two assignments", roster: func(int) []map[string]any {
+			return []map[string]any{{"uid": "u-builder", "epoch": 4, "state": "serving"}, {"uid": "u-builder", "epoch": 5, "state": "serving"}}
+		}, code: 503},
+		{name: "an epoch that moves during the save", roster: func(read int) []map[string]any {
+			return []map[string]any{{"uid": "u-builder", "epoch": 4 + read/2, "state": "serving"}}
+		}, code: 503},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newPersistenceHarness(t, isolatedBuilderEnv())
+			token := filepath.Join(t.TempDir(), "credential")
+			if err := os.WriteFile(token, []byte("gateway-credential"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			p.env["FLEET_BROKER_URL"] = "http://octogee-api.octogee.svc.cluster.local:3001"
+			p.env["OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH"] = token
+			var rosterReads int
+			p.svc.deps.ReadUser = p.svc.defaultReadUser
+			p.svc.deps.Client = &http.Client{Transport: brokerRoundTrip(func(r *http.Request) (*http.Response, error) {
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				if body["gatewayId"] != "gw-1" || r.Header.Get(auth.GatewayCredentialTokenHeader) != "gateway-credential" {
+					t.Errorf("%s without the gateway's identity: %v", r.URL.Path, body)
+				}
+				var out any
+				switch r.URL.Path {
+				case "/internal/fleet/uid-for-slug":
+					if tc.uid == "-" {
+						return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+					}
+					out = map[string]any{"uid": "u-builder"}
+				case "/internal/fleet/user-snapshot":
+					u := PersistenceUser{UID: "u-builder", Slug: "builder", GatewayID: "gw-1", Status: "complete", Projects: []PersistenceProject{siteProject(true)}}
+					if tc.snapshot != nil {
+						tc.snapshot(&u)
+					}
+					out = map[string]any{"user": u}
+				case "/internal/fleet/assignment-roster":
+					rosterReads++
+					rows := []map[string]any{{"uid": "u-builder", "epoch": 4, "state": "serving"}}
+					if tc.roster != nil {
+						rows = tc.roster(rosterReads)
+					}
+					out = map[string]any{"assignments": rows}
+				default:
+					t.Errorf("unexpected broker call %s", r.URL.Path)
+				}
+				raw, _ := json.Marshal(out)
+				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(string(raw)))}, nil
+			})}
+			rec := p.post(t.Context(), "/flush", `{"slug":"builder"}`)
+			wantSaved := 0
+			if tc.code == 200 {
+				wantSaved = 1
+			}
+			if rec.Code != tc.code || p.savedCount() != wantSaved {
+				t.Fatalf("%d %s saved=%d", rec.Code, rec.Body, p.savedCount())
+			}
+		})
+	}
 }
