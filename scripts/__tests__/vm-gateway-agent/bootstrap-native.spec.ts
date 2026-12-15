@@ -13,8 +13,12 @@ root=pathlib.Path(os.environ['BOOTSTRAP_FIXTURE'])
 command=pathlib.Path(sys.argv[0]).name
 args=sys.argv[1:]
 if command == 'curl':
+    if (root/'metadata-down').exists(): sys.exit(7)
     key=args[-1].split('/')[-1]
-    print({'id':'4242','token':'{"access_token":"fixture-token"}'}.get(key, (root/key).read_text() if (root/key).exists() else ''))
+    known={'id':'4242','token':'{"access_token":"fixture-token"}'}
+    value=known.get(key, (root/key).read_text() if (root/key).exists() else '')
+    if '-w' in args: sys.stdout.write(value+'\\n'+('200' if key in known or (root/key).exists() else '404'))
+    else: print(value)
 elif command == 'df':
     print('Filesystem 1024-blocks Used Available Capacity Mounted')
     print('fixture 0 0 33554432 0% /')
@@ -29,8 +33,40 @@ elif command == 'docker':
     if args[:2] == ['image', 'prune']: print('Total reclaimed space: 38.2GB')
     if args[0] == 'run':
         while not (root/'stopped').exists(): time.sleep(0.02)
-    if args[0] == 'stop': (root/'stopped').touch()
+    if args[0] == 'stop':
+        while (root/'stop-hangs').exists(): time.sleep(0.02)
+        (root/'stopped').touch()
 `;
+
+async function bootAssigned(prefix: string, env: Record<string, string> = {}) {
+  const root = await mkdtemp(`${tmpdir()}/${prefix}`);
+  roots.push(root);
+  await mkdir(`${root}/bin`);
+  for (const name of ["curl", "df", "docker", "iptables", "ufw"]) await writeFile(`${root}/bin/${name}`, mock, { mode: 0o755 });
+  const binaries = resolve(import.meta.dirname, "../../../desktop/image/rootfs/usr/local/bin");
+  await writeFile(`${root}/bin/octo-gateway-firewall`, await readFile(`${binaries}/octo-gateway-firewall`), { mode: 0o755 });
+  await writeFile(`${root}/bin/octo-desktop-control-secret`, await readFile(`${binaries}/octo-desktop-control-secret`), { mode: 0o755 });
+  await writeFile(
+    `${root}/bootstrap`,
+    (await readFile(`${binaries}/octo-gateway-agent`, "utf8"))
+      .replace("/usr/local/bin/octo-gateway-firewall", `${root}/bin/octo-gateway-firewall`)
+      .replace("/usr/local/bin/octo-desktop-control-secret", `OCTO_CONTROL_SECRET_DIR="${root}/control-secret" ${root}/bin/octo-desktop-control-secret`),
+  );
+  for (const [key, value] of Object.entries({ "gateway-id": "b-fixture", "gateway-image": "registry.invalid/gateway@sha256:old", "octogee-api-url": "https://api.invalid" })) {
+    await writeFile(`${root}/${key}`, value);
+  }
+  const child = spawn("bash", [`${root}/bootstrap`], {
+    env: { ...process.env, PATH: `${root}/bin:${process.env.PATH}`, BOOTSTRAP_FIXTURE: root, OCTO_VM_STATE_ROOT: `${root}/state`, OCTO_ASSIGNMENT_POLL_SECONDS: "0.05", ...env },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const output = { text: "" };
+  child.stdout.on("data", (chunk) => { output.text += chunk; });
+  child.stderr.on("data", (chunk) => { output.text += chunk; });
+  const done = new Promise<number | null>((accept, reject) => { child.once("close", accept); child.once("error", reject); });
+  const events = async () => (await readFile(`${root}/events`, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as string[]);
+  await expect.poll(async () => (await events()).some((args) => args[0] === "run"), { timeout: 5_000 }).toBe(true);
+  return { root, child, output, done, events };
+}
 
 describe("native VM bootstrap supervision", () => {
   it.each(["gateway-image", "gateway-id", "octogee-api-url"])("stops the old registration agent when %s changes without stopping runtime containers", async (attribute) => {
@@ -94,6 +130,43 @@ describe("native VM bootstrap supervision", () => {
       await done;
     }
   });
+});
+
+it("keeps the bound agent while metadata is unreachable and restarts once metadata answers with a removed binding", async () => {
+  const { root, child, output, done, events } = await bootAssigned("octogee-bootstrap-unreachable-");
+  try {
+    await writeFile(`${root}/metadata-down`, "");
+    await new Promise((r) => setTimeout(r, 600));
+    expect(child.exitCode, output.text).toBeNull();
+    expect((await events()).filter((args) => args[0] === "stop")).toEqual([]);
+    expect(output.text).not.toContain("bootstrap metadata changed");
+    expect(output.text.match(/metadata server unreachable; keeping the bound agent/g)).toHaveLength(1);
+    await rm(`${root}/metadata-down`);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(child.exitCode, output.text).toBeNull();
+    await rm(`${root}/gateway-id`);
+    expect(await done, output.text).toBe(0);
+    expect(output.text).toContain("bootstrap metadata changed; restarting the agent");
+    expect((await events()).filter((args) => args[0] === "stop")).toEqual([["stop", "--time", "20", "octo-gateway-agent"]]);
+  } finally {
+    if (child.exitCode === null) child.kill("SIGTERM");
+    await done;
+  }
+});
+
+it("bounds the agent stop when Docker does not answer", async () => {
+  const { root, child, output, done } = await bootAssigned("octogee-bootstrap-stop-hang-", { OCTO_AGENT_STOP_TIMEOUT_SECONDS: "1" });
+  try {
+    await writeFile(`${root}/stop-hangs`, "");
+    await writeFile(`${root}/gateway-id`, "b-fixture-updated");
+    const exited = await Promise.race([done, new Promise((r) => setTimeout(() => r("still stopping"), 6_000))]);
+    expect(exited, output.text).toBe(0);
+    expect(output.text).toContain("docker stop did not finish within 1s; killing the agent client");
+  } finally {
+    await rm(`${root}/stop-hangs`, { force: true });
+    if (child.exitCode === null) child.kill("SIGTERM");
+    await done;
+  }
 });
 
 it.each(["omarchy", "x11"])("gives the %s agent the home disk's desktop-home, never the boot disk's login home", async (desktop) => {
