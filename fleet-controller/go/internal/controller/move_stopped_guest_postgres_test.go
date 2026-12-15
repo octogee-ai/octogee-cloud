@@ -283,6 +283,7 @@ func newStoppedGuestMove(t *testing.T, returning bool) *stoppedGuestMove {
 }
 
 func TestPostgresMoveFromStoppedGuestDoesNotStrandTheUser(t *testing.T) {
+	t.Parallel()
 	m := newStoppedGuestMove(t, true)
 	ctx, db := m.ctx, m.db
 	m.guest.state.Status = "TERMINATED"
@@ -376,6 +377,7 @@ func TestPostgresQuiescedGuestRestartsInPlaceForItsMove(t *testing.T) {
 }
 
 func TestPostgresStoppedGuestRestartFailureParksItsMove(t *testing.T) {
+	t.Parallel()
 	m := newStoppedGuestMove(t, true)
 	m.quiesce()
 	failing := &failingStartVM{testVM: *m.guest}
