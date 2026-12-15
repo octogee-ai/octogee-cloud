@@ -193,6 +193,16 @@ func testRollbackRecreatesSource(t *testing.T, d *deploymentReconciler, machine 
 	}
 	machine.changed = false
 
+	// An intent is not permission to create on an occupied home or name.
+	machine.homeAttached = true
+	if err := step(); err == nil || machine.attempts != 0 {
+		t.Fatal("attempted creation with an attached home", err)
+	}
+	machine.homeAttached, machine.impostor = false, true
+	if err := step(); !errors.Is(err, errSourceNameHeld) || machine.attempts != 0 {
+		t.Fatal("attempted creation while the old name was occupied", err)
+	}
+	machine.impostor = false
 	machine.createErr = errors.New("quota exhausted")
 	start := *at
 	for range 60 {
@@ -212,6 +222,44 @@ func testRollbackRecreatesSource(t *testing.T, d *deploymentReconciler, machine 
 	}
 	if err := step(); err == nil || machine.recreations != 1 || registry(source).VM["instanceId"] != original {
 		t.Fatal("recreation recorded despite the failed write", err)
+	}
+	// The home is now attached. The provider inventory, disk evidence and
+	// the original name must all still agree before recording the guest.
+	replacement := machine.recreated
+	unchanged := func(label string, want error) {
+		t.Helper()
+		err := step()
+		if !errors.Is(err, want) || machine.attempts != 1 || registry(source).VM["instanceId"] != original ||
+			nestedMap(receipt(), "sourceRecreation")["phase"] != "creating" {
+			t.Fatalf("%s allowed adoption or another creation: %v", label, err)
+		}
+	}
+	machine.impostor = true
+	unchanged("occupied legacy name", errSourceNameHeld)
+	machine.impostor = false
+	machine.recreatedDisks.BootImageID = "999"
+	unchanged("different boot image", errSourceCreate)
+	machine.recreatedDisks.BootImageID = "101"
+	machine.recreatedDisks.Home["id"] = "999"
+	unchanged("different home", errSourceCreate)
+	machine.recreatedDisks.Home["id"] = machine.sourceHome["id"]
+	machine.recreatedDisks.BootDiskID = "457"
+	unchanged("reused boot disk", errSourceUnrecorded)
+	machine.recreatedDisks.BootDiskID = "458"
+	createdAt := replacement.CreationTimestamp
+	replacement.CreationTimestamp = time.UnixMilli(number(plan["requestedAt"]) - 1).UTC().Format(time.RFC3339Nano)
+	unchanged("VM predating this intent", errSourceUnrecorded)
+	replacement.CreationTimestamp = createdAt
+	// Modern homes reuse the original computer name. Only the verified
+	// instance is allowed to occupy it, even on a second provider read.
+	run := rollbackRun{d: d, op: *read()}
+	check(run.current(ctx))
+	run.Source.Runtime.VM["instanceName"] = replacement.Name
+	check(run.checkSourceName(ctx, replacement))
+	other := *replacement
+	other.ID = "999"
+	if !errors.Is(run.checkSourceName(ctx, &other), errSourceNameHeld) {
+		t.Fatal("accepted another guest under the replacement name")
 	}
 	check(step())
 	created := nestedMap(receipt(), "sourceRecreation")
