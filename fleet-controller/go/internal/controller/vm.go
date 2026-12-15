@@ -234,21 +234,29 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 				if err != nil {
 					return err
 				}
-				if live == nil || live.VM["instanceId"] != vm.ID || live.VMInstance == nil || live.VMStopOnPark != nil || (!idle && vmhealth.BootRecoveryBlocked(live) || idle && vmhealth.SuspendedCheckpointBlocked(live)) || live.VMHome["durableRebuildRetiredHome"] != nil || live.VMHome["durableRebuildCandidate"] != nil || live.VMHome["returnOperationId"] != nil || live.VMHome["parkRequestedAt"] != nil {
+				if live == nil || live.VM["instanceId"] != vm.ID || live.VMInstance == nil || live.VMStopOnPark != nil || idle && vmhealth.SuspendedCheckpointBlocked(live) || live.VMHome["durableRebuildRetiredHome"] != nil || live.VMHome["durableRebuildCandidate"] != nil {
 					return errors.New("VM no longer eligible for restart")
 				}
+				var move *migration.MoveState
 				if restart {
 					if !activeVMStopped(root, live, stoppedVM) {
 						return errors.New("active VM changed during restart")
 					}
-					moving, err := uncommittedMoveOwnsVM(ctx, tx, root)
-					if err != nil {
+					if move, err = moveOwningStoppedVM(ctx, tx, root, live); err != nil {
 						return err
 					}
-					if moving {
-						return d.checkPinnedVM(ctx, tx, root, bridge)
+				}
+				if move != nil && awaitingReturnCheckpoint(*move, live) {
+					if vmhealth.ParkCheckpointBlocked(live) {
+						return errors.New("VM no longer eligible for restart")
 					}
-				} else if live.VM["stopReason"] != "idle" || number(live.VMInstance["replicas"]) != 0 {
+				} else if vmhealth.BootRecoveryBlocked(live) && !idle || live.VMHome["returnOperationId"] != nil || live.VMHome["parkRequestedAt"] != nil {
+					return errors.New("VM no longer eligible for restart")
+				}
+				if move != nil {
+					return d.checkPinnedVM(ctx, tx, root, bridge)
+				}
+				if !restart && (live.VM["stopReason"] != "idle" || number(live.VMInstance["replicas"]) != 0) {
 					return errors.New("VM no longer parked")
 				}
 				user, err := tx.Users.Get(ctx, value(root.OwnerUID))
@@ -416,29 +424,43 @@ func leaseCurrent(root platformstate.GatewayRoot, u *platformstate.PlatformUserR
 	return l["status"] == "active" && l["leaseId"] == a.LeaseID && number(l["generation"]) == int64(a.Generation) && l["targetGatewayId"] == root.GatewayID
 }
 
-func uncommittedMoveOwnsVM(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot) (bool, error) {
+func moveOwningStoppedVM(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, live *platformstate.FleetRegistryRecord) (*migration.MoveState, error) {
 	active, err := tx.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	moving := false
+	var owner *migration.MoveState
 	for _, op := range active {
 		if op.Input["gatewayId"] != root.GatewayID && value(op.GatewayID) != root.GatewayID && op.Input["fromGatewayId"] != root.GatewayID && op.Input["toGatewayId"] != root.GatewayID {
 			continue
 		}
-		if op.Kind != "migrate-user" || op.CutoverCommittedAt != nil || op.Input["uid"] != value(root.OwnerUID) {
-			return false, errors.New("active gateway operation owns VM")
+		if op.Kind != "migrate-user" || op.Input["uid"] != value(root.OwnerUID) || owner != nil {
+			return nil, errors.New("active gateway operation owns VM")
 		}
 		state, err := migration.ReadMove(ctx, tx, op)
 		if err != nil {
-			return false, fmt.Errorf("active gateway operation owns VM: %w", err)
+			return nil, fmt.Errorf("active gateway operation owns VM: %w", err)
 		}
-		if state.Operation.CutoverCommittedAt != nil || state.Request.From != root.GatewayID && state.Request.To != root.GatewayID {
-			return false, errors.New("active gateway operation owns VM")
+		committed := state.Operation.CutoverCommittedAt != nil
+		switch {
+		case !committed && (state.Request.From == root.GatewayID || state.Request.To == root.GatewayID):
+		case committed && state.Request.To == root.GatewayID && state.Assignment.GatewayID == root.GatewayID && state.Assignment.State == "serving":
+		case committed && state.Request.From == root.GatewayID && awaitingReturnCheckpoint(state, live):
+		default:
+			return nil, errors.New("active gateway operation owns VM")
 		}
-		moving = true
+		owner = &state
 	}
-	return moving, nil
+	return owner, nil
+}
+
+func awaitingReturnCheckpoint(s migration.MoveState, live *platformstate.FleetRegistryRecord) bool {
+	at := s.Operation.CutoverCommittedAt
+	if at == nil || s.Request.ReturnInstance == "" || s.Request.ReturnInstance != live.VM["instanceId"] || s.Request.From != live.GatewayID {
+		return false
+	}
+	home := live.VMHome
+	return home["returnOperationId"] == s.Operation.ID && number(home["checkpointRequestedAt"]) == *at && number(home["parkRequestedAt"]) == *at && number(home["checkpointAcknowledgedAt"]) != *at
 }
 
 func activeVMStopped(root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, vm *compute.VmDescription) bool {
