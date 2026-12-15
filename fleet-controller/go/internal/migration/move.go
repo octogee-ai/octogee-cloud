@@ -207,10 +207,9 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 			for i, anchor := range in.Anchors {
 				agents[i] = anchor.AgentID
 			}
-			fields["output"] = map[string]any{"sharedMoveVersion": "1", "transferAgentIds": agents, "identity": m.identity(), "targetEndpoint": m.SharedMove.Target, "sourcePodUid": m.SharedMove.Source.UID}
+			fields["output"] = map[string]any{"sharedMoveVersion": "1", "transferAgentIds": agents, "identity": m.identity(), "targetEndpoint": m.SharedMove.Target, "sourceEndpoint": m.SharedMove.Source, "sourcePodUid": m.SharedMove.Source.UID}
 			if in.ReturnInstance != "" {
 				fields["output"].(map[string]any)["returnInstance"] = in.ReturnInstance
-				fields["output"].(map[string]any)["sourceEndpoint"] = m.SharedMove.Source
 			}
 			if in.BuilderLease != "" {
 				fields["output"].(map[string]any)["targetPodUid"] = m.SharedMove.Target.UID
@@ -725,7 +724,7 @@ func (m *moveSession) reverse(ctx context.Context) error {
 
 func (m *moveSession) rebindAcknowledgedSource(ctx context.Context, blocked error) error {
 	op, in := m.Operation, m.Request
-	if !m.TargetPodBacked || m.phase != finalStep || in.ReturnLease != "" || in.ReturnInstance != "" || op.CutoverCommittedAt != nil || m.Assignment.State != "quiescing" || m.Transfer == nil || m.Transfer.RestoredTo != "" || !m.sourceReplaced() {
+	if !m.TargetPodBacked || m.phase != finalStep || in.ReturnLease != "" || in.ReturnInstance != "" || op.CutoverCommittedAt != nil || m.Assignment.State != "quiescing" || m.Transfer == nil || m.Transfer.RestoredTo != "" || !m.sourceReplaced() || !m.onlySourceReplaced() {
 		return blocked
 	}
 	prior, err := recordedPod(op.Output["targetEndpoint"])
@@ -760,10 +759,42 @@ func (m *moveSession) rebindAcknowledgedSource(ctx context.Context, blocked erro
 		if err := acknowledged(tx); err != nil {
 			return err
 		}
-		output := maps.Clone(op.Output)
-		output["identity"], output["reboundSourcePodUid"] = m.identity(), m.SharedMove.Source.UID
-		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"output": output, "lastProgressAt": m.Worker.Now().UnixMilli()}, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{"running"}, HasStartedAt: true, StartedAt: op.StartedAt})
+		return m.recordReboundSource(ctx, tx)
 	})
+}
+
+func (m *moveSession) onlySourceReplaced() bool {
+	op := m.Operation
+	prior, err := recordedPod(op.Output["sourceEndpoint"])
+	if err != nil || prior.UID == "" || prior.UID == m.SharedMove.Source.UID {
+		return false
+	}
+	before := *m
+	before.SharedMove.Source = prior
+	return op.Output["identity"] == before.identity()
+}
+
+func (m *moveSession) rebindCommittedSource(ctx context.Context, blocked error) error {
+	in := m.Request
+	if in.ReturnLease != "" || in.ReturnInstance != "" || m.MoveState.Source.GatewayClass != "shared" || !m.onlySourceReplaced() {
+		return blocked
+	}
+	if err := m.CheckPair(ctx, m.MoveState); err != nil {
+		return err
+	}
+	return m.Worker.DB.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.rebind-committed-source"}, func(tx *platformstate.Store) error {
+		if err := m.read(ctx, tx); err != nil {
+			return err
+		}
+		return m.recordReboundSource(ctx, tx)
+	})
+}
+
+func (m *moveSession) recordReboundSource(ctx context.Context, tx *platformstate.Store) error {
+	op := m.Operation
+	output := maps.Clone(op.Output)
+	output["identity"], output["sourceEndpoint"], output["reboundSourcePodUid"] = m.identity(), m.SharedMove.Source, m.SharedMove.Source.UID
+	return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"output": output, "lastProgressAt": m.Worker.Now().UnixMilli()}, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{"running"}, HasStartedAt: true, StartedAt: op.StartedAt})
 }
 
 func recordedPod(v any) (surge.SurgePod, error) {
@@ -778,6 +809,9 @@ func recordedPod(v any) (surge.SurgePod, error) {
 func (m *moveSession) rebindDestination(ctx context.Context) error {
 	op, in := m.Operation, m.Request
 	blocked := errors.New("migration checkpoint mismatch")
+	if op.CutoverCommittedAt != nil {
+		return m.rebindCommittedSource(ctx, blocked)
+	}
 	if in.BuilderLease != "" {
 		return m.rebindAcknowledgedSource(ctx, blocked)
 	}
