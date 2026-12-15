@@ -553,6 +553,8 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			Name:     "stuck-op-reaper",
 			Interval: defaultReaperInterval,
 			Tick: func(tCtx context.Context) error {
+				deployments.operationsMu.Lock()
+				defer deployments.operationsMu.Unlock()
 				_, rErr := loops.RunStuckOpReaperTick(tCtx, loops.ReaperDeps{
 					Store:  store,
 					Now:    nowFn,
