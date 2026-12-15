@@ -1266,3 +1266,64 @@ func TestBuildTargetURLPreservesEscapedSegmentsAndQuery(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestRouterRetiresPooledUpstreamConnectionsBeforeTheEdgeIdleClose(t *testing.T) {
+	const edgeKeepAlive = 5 * time.Second
+	netSim := newPipeNetwork(t)
+	ln := netSim.listen("upstream:3001")
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				br := bufio.NewReader(conn)
+				var lastResponse time.Time
+				for {
+					req, err := http.ReadRequest(br)
+					if err != nil {
+						return
+					}
+					if !lastResponse.IsZero() && time.Since(lastResponse) >= edgeKeepAlive {
+						return
+					}
+					_, _ = io.Copy(io.Discard, req.Body)
+					if _, err := io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"); err != nil {
+						return
+					}
+					lastResponse = time.Now()
+				}
+			}()
+		}
+	}()
+
+	router := NewRouter(RouterOptions{
+		Namespace:              "octogee",
+		TargetOriginForGateway: func(string, string) string { return "http://upstream:3001" },
+		DialContext:            netSim.dialContext,
+	})
+	t.Cleanup(router.CloseIdleConnections)
+	routerAddr := netSim.serve("router:3001", router)
+	client := netSim.httpClient()
+	post := func() int {
+		req, _ := http.NewRequest(http.MethodPost, "http://"+routerAddr+"/g/walter-blue/byosub/health", strings.NewReader("hello"))
+		req.Host = "api.example.com"
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, res.Body)
+		res.Body.Close()
+		return res.StatusCode
+	}
+
+	if code := post(); code != http.StatusOK {
+		t.Fatalf("first POST = %d, want 200", code)
+	}
+	time.Sleep(edgeKeepAlive + 100*time.Millisecond)
+	if code := post(); code != http.StatusOK {
+		t.Fatalf("POST after the edge keep-alive = %d, want 200: the router reused a connection the edge had closed", code)
+	}
+}
