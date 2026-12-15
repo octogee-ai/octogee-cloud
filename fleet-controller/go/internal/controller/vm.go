@@ -12,6 +12,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
 
@@ -240,14 +241,12 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 					if !activeVMStopped(root, live, stoppedVM) {
 						return errors.New("active VM changed during restart")
 					}
-					active, err := tx.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
+					moving, err := uncommittedMoveOwnsVM(ctx, tx, root)
 					if err != nil {
 						return err
 					}
-					for _, op := range active {
-						if op.Input["gatewayId"] == root.GatewayID || value(op.GatewayID) == root.GatewayID || op.Input["fromGatewayId"] == root.GatewayID || op.Input["toGatewayId"] == root.GatewayID {
-							return errors.New("active gateway operation owns VM")
-						}
+					if moving {
+						return d.checkPinnedVM(ctx, tx, root, bridge)
 					}
 				} else if live.VM["stopReason"] != "idle" || number(live.VMInstance["replicas"]) != 0 {
 					return errors.New("VM no longer parked")
@@ -271,6 +270,9 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 		}
 		if restart {
 			if err := check(ctx); err != nil {
+				if recordErr := d.recordVM(ctx, root, vm, "observe"); recordErr != nil {
+					return errors.Join(err, recordErr)
+				}
 				return err
 			}
 			if err := d.recordVM(ctx, root, vm, "preempted"); err != nil {
@@ -412,6 +414,31 @@ func leaseCurrent(root platformstate.GatewayRoot, u *platformstate.PlatformUserR
 		return len(l) == 0 || l["status"] == "parked" && l["pendingDemand"] == nil
 	}
 	return l["status"] == "active" && l["leaseId"] == a.LeaseID && number(l["generation"]) == int64(a.Generation) && l["targetGatewayId"] == root.GatewayID
+}
+
+func uncommittedMoveOwnsVM(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot) (bool, error) {
+	active, err := tx.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
+	if err != nil {
+		return false, err
+	}
+	moving := false
+	for _, op := range active {
+		if op.Input["gatewayId"] != root.GatewayID && value(op.GatewayID) != root.GatewayID && op.Input["fromGatewayId"] != root.GatewayID && op.Input["toGatewayId"] != root.GatewayID {
+			continue
+		}
+		if op.Kind != "migrate-user" || op.CutoverCommittedAt != nil || op.Input["uid"] != value(root.OwnerUID) {
+			return false, errors.New("active gateway operation owns VM")
+		}
+		state, err := migration.ReadMove(ctx, tx, op)
+		if err != nil {
+			return false, fmt.Errorf("active gateway operation owns VM: %w", err)
+		}
+		if state.Operation.CutoverCommittedAt != nil || state.Request.From != root.GatewayID && state.Request.To != root.GatewayID {
+			return false, errors.New("active gateway operation owns VM")
+		}
+		moving = true
+	}
+	return moving, nil
 }
 
 func activeVMStopped(root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, vm *compute.VmDescription) bool {

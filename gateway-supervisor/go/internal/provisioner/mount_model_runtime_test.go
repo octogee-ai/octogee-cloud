@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/prebootconfig"
 )
@@ -36,6 +37,15 @@ func (r *sharedMountPatchRPC) SecretsReload(context.Context) (SecretsReloadResul
 
 func sharedMountPatch(t *testing.T, snap *BrokerUserSnapshot, current map[string]any) map[string]any {
 	t.Helper()
+	rpc := &sharedMountPatchRPC{current: current}
+	if err := runSharedMountPatch(t, t.Context(), snap, current, rpc); err != nil {
+		t.Fatal(err)
+	}
+	return asMap(rpc.patch)
+}
+
+func runSharedMountPatch(t *testing.T, ctx context.Context, snap *BrokerUserSnapshot, current map[string]any, rpc GatewayRPCClient) error {
+	t.Helper()
 	state, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -50,7 +60,6 @@ func sharedMountPatch(t *testing.T, snap *BrokerUserSnapshot, current map[string
 		t.Fatal(err)
 	}
 	env := map[string]string{"ANTHROPIC_BASE_URL": "http://llm-broker:3010", "PLATFORM_OPENAI_BASE_URL": "http://llm-broker:3010/v1"}
-	rpc := &sharedMountPatchRPC{current: current}
 	l := &LifecycleService{
 		OpenClawDir:    state,
 		OpenClawConfig: configPath,
@@ -68,10 +77,7 @@ func sharedMountPatch(t *testing.T, snap *BrokerUserSnapshot, current map[string
 	}
 	owner := "oooooooooooooooooooooooooo"
 	snap.Slug, snap.CustomerMMUserID, snap.CoachToken = "alice", &owner, "tok-coach"
-	if err := l.applyUserMountConfigPatch(t.Context(), snap); err != nil {
-		t.Fatal(err)
-	}
-	return asMap(rpc.patch)
+	return l.applyUserMountConfigPatch(ctx, snap)
 }
 
 func userModelResidueConfig() map[string]any {
@@ -149,5 +155,70 @@ func TestSharedMountKeepsTheRuntimeOfAnActiveUserKey(t *testing.T) {
 	}
 	if _, touched := asMap(asMap(patch["agents"])["entries"])["octogee-alice-proj-old-coach"]; touched {
 		t.Errorf("stale project agent was patched for an active user key")
+	}
+}
+
+type remountReloadRPC struct {
+	*sharedMountPatchRPC
+	mode           string
+	cancel         context.CancelFunc
+	reads, reloads int
+}
+
+func (r *remountReloadRPC) SecretsReload(context.Context) (SecretsReloadResult, error) {
+	r.reloads++
+	if r.mode == "nack" {
+		return SecretsReloadResult{}, nil
+	}
+	if r.mode == "invalid" {
+		return SecretsReloadResult{}, &OpenclawWireError{Code: "rpc-error", ServerCode: "INVALID_REQUEST"}
+	}
+	if r.reloads == 1 || r.mode == "twice" {
+		return SecretsReloadResult{}, &OpenclawWireError{Code: "rpc-error", ServerCode: "UNAVAILABLE"}
+	}
+	return SecretsReloadResult{OK: true, WarningCount: 1}, nil
+}
+
+func (r *remountReloadRPC) ConfigGet(ctx context.Context) (ConfigGetResult, error) {
+	if r.reloads == 0 {
+		return r.sharedMountPatchRPC.ConfigGet(ctx)
+	}
+	r.reads++
+	if r.mode == "cancel" {
+		r.cancel()
+	}
+	if r.mode == "missing" {
+		return ConfigGetResult{}, nil
+	}
+	if r.reads == 1 {
+		return ConfigGetResult{}, &OpenclawWireError{Code: "connect-failed"}
+	}
+	if r.reads == 2 || r.mode == "timeout" {
+		return ConfigGetResult{ConfigRevisionHash: "a", AppliedConfigHash: "old"}, nil
+	}
+	return ConfigGetResult{ConfigRevisionHash: "b", AppliedConfigHash: "b"}, nil
+}
+
+func TestSharedRemountSecretsReload(t *testing.T) {
+	for _, tc := range []struct {
+		mode    string
+		reloads int
+		ok      bool
+	}{
+		{"superseded", 2, true}, {"twice", 2, false}, {"invalid", 1, false}, {"nack", 1, false},
+		{"cancel", 1, false}, {"missing", 1, false}, {"timeout", 1, false},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				cfg := userModelResidueConfig()
+				rpc := &remountReloadRPC{sharedMountPatchRPC: &sharedMountPatchRPC{current: cfg}, mode: tc.mode, cancel: cancel}
+				err := runSharedMountPatch(t, ctx, &BrokerUserSnapshot{}, cfg, rpc)
+				if (err == nil) != tc.ok || rpc.reloads != tc.reloads || tc.reloads == 2 && rpc.reads != 3 || (tc.mode == "nack" || tc.mode == "invalid") && rpc.reads != 0 {
+					t.Fatalf("reloads=%d reads=%d err=%v", rpc.reloads, rpc.reads, err)
+				}
+			})
+		})
 	}
 }
