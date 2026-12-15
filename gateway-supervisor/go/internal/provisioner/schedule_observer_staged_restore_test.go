@@ -24,12 +24,12 @@ type migrationRow struct {
 
 type stagedScheduler struct {
 	GatewayRPCClient
-	mu      sync.Mutex
-	crash   bool
-	busy    bool
-	rows    map[string]*migrationRow
-	live    []any
-	touched []string
+	mu                       sync.Mutex
+	crash, loseStageResponse bool
+	busy                     bool
+	rows                     map[string]*migrationRow
+	live                     []any
+	touched                  []string
 }
 
 func (*stagedScheduler) WatchScheduleInventory(ctx context.Context, onChange func(string)) error {
@@ -90,6 +90,10 @@ func (s *stagedScheduler) SchedulerMigration(ctx context.Context, b map[string]a
 	case "stage":
 		snapshot := b["snapshot"].(map[string]any)
 		s.rows[op] = &migrationRow{status: "staged", agentIDs: agentIDs, jobs: snapshot["jobs"].([]any)}
+		if s.loseStageResponse {
+			s.mu.Unlock()
+			return nil, context.DeadlineExceeded
+		}
 	case "activate":
 		if row == nil && !scoped {
 			s.mu.Unlock()
@@ -202,6 +206,20 @@ func TestScheduleObserverActivatesStagedRestoreBeforeReporting(t *testing.T) {
 		}
 		return out
 	}
+	t.Run("lost stage response activates existing jobs without restaging", func(t *testing.T) {
+		rpc := &stagedScheduler{loseStageResponse: true, rows: map[string]*migrationRow{}}
+		deps, state := setup(t, rpc)
+		settled := newSettledOwners()
+		for range 3 {
+			if err := checkpointGatewaySchedules(t.Context(), deps, "", &settled); err != nil {
+				t.Fatal(err)
+			}
+		}
+		restores, accepted, held, _ := state()
+		if restores != 1 || accepted != 1 || held != 0 || len(rpc.live) != 1 || len(touched(rpc, "stage:")) != 1 {
+			t.Fatal(rpc.touched, rpc.live, restores, accepted, held)
+		}
+	})
 	t.Run("recovers a legacy abort and resumes its busy successor after restart", func(t *testing.T) {
 		old := restoreOperationID("u1")
 		rpc := &stagedScheduler{busy: true, rows: map[string]*migrationRow{old: {status: "aborted"}}}

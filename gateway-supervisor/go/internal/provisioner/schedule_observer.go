@@ -186,8 +186,11 @@ func activateStagedRestore(ctx context.Context, deps ScheduleObserverDeps, owner
 	if err == nil && drained || err != nil && strings.Contains(err.Error(), schedulerMissingOperationMessage) {
 		attempt.resolved = true
 		settled.restores[owner.UID] = attempt
-		if err == nil {
-			delete(settled.owners, owner.UID)
+		if last, ok := settled.owners[owner.UID]; err == nil && ok && last.generation == settled.generation {
+			// Recheck immediately, but never stage twice after a confirmed
+			// activation in the same generation. OpenClaw can also return
+			// success here for an older, already activated operation.
+			settled.owners[owner.UID] = settledCapture{generation: settled.generation}
 		}
 		delete(settled.logged, "restore:"+owner.UID)
 		return true
@@ -231,7 +234,7 @@ func restoreRecordedSchedules(ctx context.Context, deps ScheduleObserverDeps, ow
 	return nil
 }
 
-func recoverRecordedSchedules(ctx context.Context, deps ScheduleObserverDeps, owner scheduleOwner, settled *settledOwners) bool {
+func recoverRecordedSchedules(ctx context.Context, deps ScheduleObserverDeps, owner scheduleOwner, settled *settledOwners, retries int) bool {
 	err := restoreRecordedSchedules(ctx, deps, owner, settled)
 	if err == nil {
 		deps.Log("[gateway-schedules] restored recorded schedules for " + owner.Slug)
@@ -239,6 +242,10 @@ func recoverRecordedSchedules(ctx context.Context, deps ScheduleObserverDeps, ow
 		if done, err = captureScheduleOwner(ctx, deps, owner); err == nil {
 			return done
 		}
+	} else if retries < len(restoreBackoff) && retryableScheduleRestore(err) {
+		// The next audit probes an uncertain stage first. Only a missing
+		// operation and a fresh missing-jobs checkpoint permit restaging.
+		settled.owners[owner.UID] = settledCapture{generation: settled.generation, at: time.Now(), retry: retries + 1}
 	}
 	deps.Log(fmt.Sprintf("[gateway-schedules] schedule restore failed for %s: %v", owner.Slug, err))
 	return false
@@ -246,9 +253,20 @@ func recoverRecordedSchedules(ctx context.Context, deps ScheduleObserverDeps, ow
 
 const settledOwnerRecheck = 10 * time.Minute
 
+var restoreBackoff = [...]time.Duration{30 * time.Second, time.Minute, 2 * time.Minute}
+
+func retryableScheduleRestore(err error) bool {
+	var brokerErr *fleetbroker.HTTPError
+	if errors.As(err, &brokerErr) {
+		return brokerErr.Status >= 500 || brokerErr.Status == http.StatusTooManyRequests || brokerErr.Status == http.StatusRequestTimeout
+	}
+	return !strings.Contains(err.Error(), "Cron migration target job conflict")
+}
+
 type settledCapture struct {
 	generation uint64
 	at         time.Time
+	retry      int // one-based index into restoreBackoff, zero after settlement or exhaustion
 }
 
 func newSettledOwners() settledOwners {
@@ -286,28 +304,35 @@ func checkpointGatewaySchedules(ctx context.Context, deps ScheduleObserverDeps, 
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		firstThisGeneration := true
+		restoreDue, retries := true, 0
 		if settled != nil {
 			if !activateStagedRestore(ctx, deps, owner, settled) {
 				continue
 			}
 			last, ok := settled.owners[owner.UID]
-			if ok && last.generation == settled.generation && time.Since(last.at) < settledOwnerRecheck {
-				continue
+			if ok && last.generation == settled.generation {
+				retries = last.retry
+				restoreDue = retries > 0
+				wait := settledOwnerRecheck
+				if restoreDue {
+					wait = restoreBackoff[retries-1]
+				}
+				if time.Since(last.at) < wait {
+					continue
+				}
 			}
-			firstThisGeneration = !ok || last.generation != settled.generation
 		}
 		done, err := captureScheduleOwner(ctx, deps, owner)
 		if err == nil {
 			if done && settled != nil {
-				settled.owners[owner.UID] = settledCapture{settled.generation, time.Now()}
+				settled.owners[owner.UID] = settledCapture{generation: settled.generation, at: time.Now()}
 				delete(settled.logged, owner.UID)
 			}
 			continue
 		}
 		if settled != nil && missingRecordedJobs(err) {
-			settled.owners[owner.UID] = settledCapture{settled.generation, time.Now()}
-			if firstThisGeneration && recoverRecordedSchedules(ctx, deps, owner, settled) {
+			settled.owners[owner.UID] = settledCapture{generation: settled.generation, at: time.Now()}
+			if restoreDue && recoverRecordedSchedules(ctx, deps, owner, settled, retries) {
 				delete(settled.logged, owner.UID)
 				continue
 			}
