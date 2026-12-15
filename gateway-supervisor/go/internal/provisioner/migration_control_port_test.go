@@ -383,7 +383,7 @@ func TestVerifyReadsReadinessFromTheMountAlone(t *testing.T) {
 
 func TestRestoreRefusesASnapshotThatDoesNotMatchTheSignedBody(t *testing.T) {
 	snapshot := func(overrides map[string]any) map[string]any {
-		s := map[string]any{"uid": "uid-chris", "slug": "chris", "contextTemplateKey": "default", "planInputs": map[string]any{"tier": "trial"}, "persona": map[string]any{"vibe": "garage"}, "gatewayId": "gw-a", "status": "complete"}
+		s := map[string]any{"uid": "uid-chris", "slug": "chris", "contextTemplateKey": "default", "planInputs": map[string]any{"tier": "basic"}, "persona": map[string]any{"vibe": "garage"}, "gatewayId": "gw-a", "status": "complete"}
 		for k, v := range overrides {
 			s[k] = v
 		}
