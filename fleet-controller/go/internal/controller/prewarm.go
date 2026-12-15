@@ -35,17 +35,26 @@ type parkedGuest struct {
 
 var guestID = regexp.MustCompile("^[1-9][0-9]{0,19}$")
 
+const guestResumeReportBound = 20 * time.Minute
+
 func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord, now int64) (parkedGuest, error) {
 	var s parkedGuest
 	id, uid := textField(op.Input, "gatewayId"), textField(op.Input, "uid")
-	invalid := errors.New("retained guest or operation authority changed")
+	refuse := func(check string) error { return errors.New("retained guest or operation authority changed: " + check) }
 	current, err := tx.Journal.GetOperation(ctx, op.ID)
 	if err != nil {
 		return s, err
 	}
 	payload := nestedMap(op.Input, "payload")
-	if current == nil || current.Revision != op.Revision || id == "" || uid == "" || value(op.InputUID) != uid || value(op.GatewayID) != id || op.CancellationRequestedAt != nil || op.SupersededBy != nil || op.Kind != "prewarm-gateway" || op.Input["mode"] != "guest-release" || !adminapi.SameGuestImages(payload, payload) {
-		return s, invalid
+	switch {
+	case current == nil || current.Revision != op.Revision:
+		return s, refuse("operation revision changed")
+	case id == "" || uid == "" || value(op.InputUID) != uid || value(op.GatewayID) != id:
+		return s, refuse("operation identity is incomplete")
+	case op.CancellationRequestedAt != nil || op.SupersededBy != nil:
+		return s, refuse("operation was cancelled or superseded")
+	case op.Kind != "prewarm-gateway" || op.Input["mode"] != "guest-release" || !adminapi.SameGuestImages(payload, payload):
+		return s, refuse("operation is not a guest release prewarm")
 	}
 	root, err := tx.Gateways.GetRoot(ctx, id)
 	if err != nil {
@@ -55,12 +64,23 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 	if err != nil {
 		return s, err
 	}
-	if !adminapi.ParkedCandidate(root, owner, uid) || root.LiveRelease == nil || root.BuilderSlug == nil || value(owner.Slug) != *root.BuilderSlug || root.Allocation.Generation < 1 || int64(root.Allocation.Generation) != number(op.Input["generation"]) || root.Allocation.EphemeralHomeGiB != nil || owner.Gateway == nil || !owner.Admitted || owner.AccountLifecycle != nil && owner.AccountLifecycle.Status != "active" || owner.Home.HomeDisk == nil || len(owner.Home.HomeErasure) > 0 {
-		return s, invalid
+	switch {
+	case !adminapi.ParkedCandidate(root, owner, uid):
+		return s, refuse("gateway is not the owner's parked computer")
+	case root.LiveRelease == nil || root.BuilderSlug == nil || value(owner.Slug) != *root.BuilderSlug:
+		return s, refuse("gateway release or slug does not match the owner")
+	case root.Allocation.Generation < 1 || int64(root.Allocation.Generation) != number(op.Input["generation"]):
+		return s, refuse("allocation generation changed")
+	case root.Allocation.EphemeralHomeGiB != nil:
+		return s, refuse("allocation has an ephemeral home")
+	case owner.Gateway == nil || !owner.Admitted || owner.AccountLifecycle != nil && owner.AccountLifecycle.Status != "active":
+		return s, refuse("owner is not an admitted active user on a gateway")
+	case owner.Home.HomeDisk == nil || len(owner.Home.HomeErasure) > 0:
+		return s, refuse("owner home disk is missing or being erased")
 	}
 	f := owner.Fences
 	if f.Migration != nil || f.ComputerRecovery != nil || f.RuntimeReset != nil || f.RestoreFence != nil || f.SourceTransferFence != nil {
-		return s, invalid
+		return s, refuse("owner holds a migration, recovery, reset, restore or source transfer fence")
 	}
 	if op.Input["environmentRollout"] == true {
 		selected, err := adminapi.HasDurableSelection(ctx, tx, uid)
@@ -74,45 +94,57 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 	l := owner.ActivationLease
 	operator := textField(op.Input, "operatorMove")
 	if operator != "" {
-		if checkVMStorage(*root, owner) != nil || !strings.HasPrefix(root.Allocation.LeaseID, "operator-") ||
-			op.Input["leaseId"] != root.Allocation.LeaseID || owner.OpenClaw.ManagedBy != "operator" || owner.Fences.PendingNativeSchedulerRetirement != nil ||
-			len(l) > 0 && (l["status"] != "parked" || l["pendingDemand"] != nil) || op.Input["fromGatewayId"] != owner.Gateway.GatewayID {
-			return s, invalid
+		switch {
+		case checkVMStorage(*root, owner) != nil:
+			return s, refuse("operator move storage check failed")
+		case !strings.HasPrefix(root.Allocation.LeaseID, "operator-") || op.Input["leaseId"] != root.Allocation.LeaseID || owner.OpenClaw.ManagedBy != "operator":
+			return s, refuse("operator move lease changed")
+		case owner.Fences.PendingNativeSchedulerRetirement != nil:
+			return s, refuse("owner has a pending native scheduler retirement")
+		case len(l) > 0 && (l["status"] != "parked" || l["pendingDemand"] != nil):
+			return s, refuse("operator move activation lease is not parked")
+		case op.Input["fromGatewayId"] != owner.Gateway.GatewayID:
+			return s, refuse("operator move source changed")
 		}
 	} else {
 		switch l["status"] {
 		case "parked":
 			if l["targetGatewayId"] != id || number(l["generation"]) != int64(root.Allocation.Generation) || l["leaseId"] != root.Allocation.LeaseID {
-				return s, invalid
+				return s, refuse("parked activation lease does not match the allocation")
 			}
 		case "requested":
 			if number(l["generation"]) != int64(root.Allocation.Generation+1) || l["targetGatewayId"] != nil || l["sourceGatewayId"] != owner.Gateway.GatewayID {
-				return s, invalid
+				return s, refuse("requested activation lease does not follow the allocation")
 			}
 		default:
-			return s, invalid
+			return s, refuse(fmt.Sprintf("activation lease status is %v", l["status"]))
 		}
 	}
 	source, err := tx.Gateways.GetRoot(ctx, owner.Gateway.GatewayID)
 	if err != nil {
 		return s, err
 	}
-	if source == nil || source.GatewayClass != "shared" || source.RetirementClaim != nil || source.RuntimeRestartFence != nil || source.LiveRelease == nil || source.DesiredRelease != *source.LiveRelease {
-		return s, invalid
+	switch {
+	case source == nil || source.GatewayClass != "shared":
+		return s, refuse("owner source is not a shared gateway")
+	case source.RetirementClaim != nil || source.RuntimeRestartFence != nil:
+		return s, refuse("owner source is retiring or restarting")
+	case source.LiveRelease == nil || source.DesiredRelease != *source.LiveRelease:
+		return s, refuse("owner source release is rolling")
 	}
 	// Draining removes the source from placement. Its serving owner cannot
 	// migrate until an existing background prewarm has parked the same VM.
 	// Keep the original source ID, epoch and no-conflicting-work checks below.
 	finishingRollout := source.DesiredStatus == "draining" && op.Status == "running" && op.Input["environmentRollout"] == true && op.Input["operatorMove"] == nil
 	if source.DesiredStatus != "running" && !finishingRollout {
-		return s, invalid
+		return s, refuse("owner source is " + source.DesiredStatus)
 	}
 	assignments, err := tx.Gateways.ListAssignmentsForUID(ctx, uid)
 	if err != nil {
 		return s, err
 	}
 	if len(assignments) != 1 || assignments[0].GatewayID != source.GatewayID || assignments[0].State != "serving" || assignments[0].Slug != *root.BuilderSlug {
-		return s, invalid
+		return s, refuse("owner is not served by exactly its source assignment")
 	}
 	s.assignment = assignments[0]
 	occupants, err := tx.Gateways.ListAssignments(ctx, id, 0)
@@ -127,7 +159,7 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 		return s, err
 	}
 	if operator != "" && len(ops) != 2 {
-		return s, invalid
+		return s, refuse("operator move does not hold exactly its migration")
 	}
 	for _, other := range ops {
 		if operator != "" && other.ID == operator && other.Kind == "migrate-user" && other.Status == "pending" && other.CancellationRequestedAt == nil &&
@@ -143,19 +175,31 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 	if err != nil {
 		return s, err
 	}
-	if rt == nil || operator != "" && rt.VM["instanceId"] != op.Input["instanceId"] || value(rt.Runtime) != "gce-vm" || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != uid || rt.VMInstance["builderSlug"] != *root.BuilderSlug || !guestID.MatchString(textField(rt.VM, "instanceId")) || rt.Release != *root.LiveRelease {
-		return s, invalid
+	switch {
+	case rt == nil || value(rt.Runtime) != "gce-vm":
+		return s, refuse("gateway runtime is not a computer")
+	case operator != "" && rt.VM["instanceId"] != op.Input["instanceId"] || !guestID.MatchString(textField(rt.VM, "instanceId")):
+		return s, refuse("computer instance changed")
+	case rt.VMStopOnPark != nil:
+		return s, refuse("computer is marked to stop on park")
+	case rt.VMInstance["ownerUid"] != uid || rt.VMInstance["builderSlug"] != *root.BuilderSlug:
+		return s, refuse("computer owner changed")
+	case rt.Release != *root.LiveRelease:
+		return s, refuse("computer release differs from the live release")
 	}
-	if vmhealth.BootRecoveryBlocked(rt) {
+	if vmhealth.BootRecoveryBlocked(rt) && !awaitingResumedGuestReport(op, rt, now) {
+		if now-number(rt.VM["startedAt"]) >= guestResumeReportBound.Milliseconds() && resumedByOperation(op, rt) {
+			return s, refuse(fmt.Sprintf("resumed guest published no boot recovery within %s", guestResumeReportBound))
+		}
 		if op.Status != "pending" && op.Output["prewarmState"] != "booting" {
-			return s, invalid
+			return s, refuse("boot recovery is blocked")
 		}
 		valid, e := adminapi.FrozenReturn(ctx, tx, root, rt, owner, now)
 		if e != nil {
 			return s, e
 		}
 		if !valid {
-			return s, invalid
+			return s, refuse("boot recovery is blocked and the guest is not a frozen return")
 		}
 	}
 	s.bundle, s.revision, err = tx.Gateways.GetVMRuntime(ctx, id)
@@ -163,39 +207,66 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 		return s, err
 	}
 	if s.bundle == nil || s.revision == "" || s.bundle["homeRestoreCheckpoint"] != nil || s.bundle["gatewayId"] != id || nestedMap(s.bundle, "builderIdentity")["ownerUid"] != uid {
-		return s, invalid
+		return s, refuse("computer runtime bundle does not belong to the owner")
 	}
 	if op.Status == "pending" {
-		if root.DesiredStatus != "paused" || root.DesiredRelease != *root.LiveRelease || rt.VM["status"] != "SUSPENDED" || op.StartedAt != nil || op.Output != nil {
-			return s, invalid
+		switch {
+		case root.DesiredStatus != "paused" || root.DesiredRelease != *root.LiveRelease:
+			return s, refuse("parked computer is not paused at its live release")
+		case rt.VM["status"] != "SUSPENDED":
+			return s, refuse("parked computer is not suspended")
+		case op.StartedAt != nil || op.Output != nil:
+			return s, refuse("pending operation already started")
 		}
 	} else {
 		o := op.Output
-		if op.Status != "running" || op.StartedAt == nil || o["retainedVersion"] != "1" || o["previousInstanceId"] != rt.VM["instanceId"] || o["sourceGatewayId"] != source.GatewayID || number(o["sourceAssignmentEpoch"]) != int64(s.assignment.Epoch) || number(o["release"]) != int64(root.DesiredRelease) || root.UpdatedBy != op.ID {
-			return s, invalid
+		switch {
+		case op.Status != "running" || op.StartedAt == nil || o["retainedVersion"] != "1":
+			return s, refuse("operation is not a running retained prewarm")
+		case o["previousInstanceId"] != rt.VM["instanceId"]:
+			return s, refuse("computer instance changed since the prewarm started")
+		case o["sourceGatewayId"] != source.GatewayID || number(o["sourceAssignmentEpoch"]) != int64(s.assignment.Epoch):
+			return s, refuse("owner source assignment changed since the prewarm started")
+		case number(o["release"]) != int64(root.DesiredRelease) || root.UpdatedBy != op.ID:
+			return s, refuse("gateway desired release is no longer this prewarm's")
 		}
 		rel, err := tx.Gateways.GetRelease(ctx, id, root.DesiredRelease)
 		if err != nil {
 			return s, err
 		}
-		if rel == nil || rel.PayloadHash != helm.CanonicalFingerprint(payload) || rel.PayloadHash != helm.CanonicalFingerprint(rel.Payload) || o["bundleHash"] != helm.CanonicalFingerprint(s.bundle) {
-			return s, invalid
+		switch {
+		case rel == nil || rel.PayloadHash != helm.CanonicalFingerprint(payload) || rel.PayloadHash != helm.CanonicalFingerprint(rel.Payload):
+			return s, refuse("desired release payload differs from the prewarm payload")
+		case o["bundleHash"] != helm.CanonicalFingerprint(s.bundle):
+			return s, refuse("computer runtime bundle changed since the prewarm started")
 		}
 		switch o["prewarmState"] {
 		case "booting":
 			if root.DesiredStatus != "running" || int64(*root.LiveRelease) != number(o["previousRelease"]) {
-				return s, invalid
+				return s, refuse("booting computer is not running its previous release")
 			}
 		case "parking":
 			if root.DesiredStatus != "paused" || root.DesiredRelease != *root.LiveRelease || number(o["guestVerifiedAt"]) < *op.StartedAt {
-				return s, invalid
+				return s, refuse("parking computer is not paused at its verified release")
 			}
 		default:
-			return s, invalid
+			return s, refuse(fmt.Sprintf("prewarm state is %v", o["prewarmState"]))
 		}
 	}
 	s.root, s.runtime, s.owner = *root, *rt, *owner
 	return s, nil
+}
+
+func resumedByOperation(op platformstate.OperationRecord, rt *platformstate.FleetRegistryRecord) bool {
+	sample := rt.VMBootRecovery
+	started := number(rt.VM["startedAt"])
+	return op.Status == "running" && op.StartedAt != nil && op.Output["prewarmState"] == "booting" && rt.VM["status"] == "RUNNING" &&
+		sample["ready"] == true && sample["instanceId"] == rt.VM["instanceId"] && op.Output["previousInstanceId"] == rt.VM["instanceId"] &&
+		started >= *op.StartedAt && number(sample["observedAt"]) < started
+}
+
+func awaitingResumedGuestReport(op platformstate.OperationRecord, rt *platformstate.FleetRegistryRecord, now int64) bool {
+	return resumedByOperation(op, rt) && now-number(rt.VM["startedAt"]) < guestResumeReportBound.Milliseconds()
 }
 func (d *deploymentReconciler) guestAuthority(ctx context.Context, op platformstate.OperationRecord, expect *parkedGuest, apply func(*platformstate.Store, parkedGuest) error) error {
 	return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "isolated-gateway.prewarm", ReadOnly: apply == nil}, func(tx *platformstate.Store) error {

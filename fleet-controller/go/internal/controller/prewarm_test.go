@@ -19,8 +19,9 @@ import (
 
 type warmVM struct {
 	testVM
-	disks  compute.GuestDisks
-	events []string
+	disks     compute.GuestDisks
+	events    []string
+	resumedAt func() time.Time
 }
 
 func (v *warmVM) List(context.Context, string, map[string]string) ([]compute.VmDescription, error) {
@@ -32,6 +33,9 @@ func (v *warmVM) VerifiedGuestDisks(context.Context, compute.VmDescription, stri
 func (v *warmVM) Resume(context.Context, string, string) error {
 	v.events = append(v.events, "resume")
 	v.state.Status = "RUNNING"
+	if v.resumedAt != nil {
+		v.state.LastStartTimestamp = v.resumedAt().UTC().Format(time.RFC3339Nano)
+	}
 	return nil
 }
 func (v *warmVM) Suspend(context.Context, string, string) error {
@@ -91,6 +95,7 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	})}
 	now := int64(300)
 	d.now = func() time.Time { return time.UnixMilli(now) }
+	guest.resumedAt = d.now
 	data, _ := json.Marshal(old)
 	digest := "sha256:" + strings.Repeat("2", 64)
 	var payload map[string]any
@@ -151,8 +156,8 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 		check(db.Gateways.PatchRoot(ctx, source, map[string]any{"desiredStatus": status}, nil))
 	}
 	sourceStatus("draining")
-	if err := tick(); err == nil || load().Status != "pending" || len(guest.events) > 0 {
-		t.Fatal("claimed a new guest on a draining source")
+	if err := tick(); err == nil || !strings.Contains(err.Error(), "authority changed: owner source is draining") || load().Status != "pending" || len(guest.events) > 0 {
+		t.Fatal("claimed a new guest on a draining source", err)
 	}
 	sourceStatus("running")
 	check(tick())
@@ -170,17 +175,30 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	if strings.Join(guest.events, ",") != "resume" {
 		t.Fatal("published before new healthy evidence", guest.events)
 	}
+	resumed, err := db.FleetRegistry.Get(ctx, id)
+	check(err)
+	if number(resumed.VM["startedAt"]) <= number(sample["observedAt"]) {
+		t.Fatal("resume did not start a new boot")
+	}
+	waited := now
+	now = number(resumed.VM["startedAt"]) + (20 * time.Minute).Milliseconds()
+	if err := tick(); err == nil || !strings.Contains(err.Error(), "authority changed: resumed guest published no boot recovery within 20m0s") {
+		t.Fatal("waited past the resume report bound", err)
+	}
+	now = waited
+	sample["observedAt"] = number(resumed.VM["startedAt"])
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmBootRecovery": sample}, nil))
 	// The Shared release can start draining after the original VM
 	// resumed. Only the claimed guest with the same serving epoch may finish.
 	sourceStatus("draining")
 	check(db.Gateways.PatchAssignment(ctx, source, uid, map[string]any{"epoch": 3}, nil))
-	if err := tick(); err == nil || len(guest.events) != 1 {
-		t.Fatal("accepted changed assignment epoch")
+	if err := tick(); err == nil || !strings.Contains(err.Error(), "authority changed: owner source assignment changed since the prewarm started") || len(guest.events) != 1 {
+		t.Fatal("accepted changed assignment epoch", err)
 	}
 	check(db.Gateways.PatchAssignment(ctx, source, uid, map[string]any{"epoch": 2}, nil))
 	check(db.Gateways.PatchAssignment(ctx, source, uid, map[string]any{"state": "quiescing"}, nil))
-	if err := tick(); err == nil || len(guest.events) != 1 {
-		t.Fatal("accepted quiescing source")
+	if err := tick(); err == nil || !strings.Contains(err.Error(), "authority changed: owner is not served by exactly its source assignment") || len(guest.events) != 1 {
+		t.Fatal("accepted quiescing source", err)
 	}
 	check(db.Gateways.PatchAssignment(ctx, source, uid, map[string]any{"state": "serving"}, nil))
 	now = *load().NextAttemptAt + 100
@@ -306,6 +324,7 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	if _, err := d.isolatedMovePod(ctx, *root, true); err == nil {
 		t.Fatal("stale checkpoint admitted a live migration")
 	}
+	sample["observedAt"] = now
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmBootRecovery": sample}, nil))
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": now}, "vmImages": map[string]any{"instanceId": "123", "observedAt": now, "containers": []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}}}, nil))
 	pod, err := d.isolatedMovePod(ctx, *root, true)
@@ -372,6 +391,7 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 		t.Fatal("operator did not resume original guest")
 	}
 	now += 100
+	sample["observedAt"] = now
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmBootRecovery": sample}, nil))
 	digest = "sha256:" + strings.Repeat("1", 64)
 	gen, podUID, migration := 5, "octogee-gateway-"+id+"-vm-123", ""
