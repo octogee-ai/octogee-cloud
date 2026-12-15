@@ -13,7 +13,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 )
 
-func TestRebuildColdTranscriptCheckpoint(t *testing.T) {
+func TestPostgresRebuildColdTranscriptCheckpoint(t *testing.T) {
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("set OCTOGEE_TEST_POSTGRES_DSN to run against disposable PostgreSQL")
@@ -27,20 +27,20 @@ func TestRebuildColdTranscriptCheckpoint(t *testing.T) {
 	schema := fmt.Sprintf("cold_checkpoint_%d", db.PgConn().PID())
 	exec := func(sql string, args ...any) {
 		t.Helper()
-		if _, err := db.Exec(ctx, strings.ReplaceAll(sql, "@schema", schema), args...); err != nil {
+		if _, err := db.Exec(ctx, strings.ReplaceAll(sql, "$schema", schema), args...); err != nil {
 			t.Fatal(err)
 		}
 	}
-	exec("CREATE SCHEMA @schema")
-	defer exec("DROP SCHEMA @schema CASCADE")
+	exec("CREATE SCHEMA $schema")
+	defer exec("DROP SCHEMA $schema CASCADE")
 	const agent = "octogee-alice-coach"
 	const store = "59beaa71-6bed-42ae-8124-b6dcabdaf399"
-	exec(`CREATE TABLE @schema.openclaw_schema_meta(store text,store_id text);
- CREATE TABLE @schema.schema_meta(meta_key text,agent_id text);
- CREATE TABLE @schema.session_transcript_cold_archives(session_id text PRIMARY KEY,storage text,archive_name text,archive_bytes bigint,archive_sha256 text,archive_blob bytea);
- CREATE TABLE @schema.session_transcript_cold_archive_chunks(session_id text,chunk_index integer,archive_name text,archive_bytes bigint,archive_sha256 text,archive_blob bytea,PRIMARY KEY(session_id,chunk_index))`)
-	exec("INSERT INTO @schema.openclaw_schema_meta VALUES('agent',$1)", store)
-	exec("INSERT INTO @schema.schema_meta VALUES('primary',$1)", agent)
+	exec(`CREATE TABLE $schema.openclaw_schema_meta(store text,store_id text);
+ CREATE TABLE $schema.schema_meta(meta_key text,agent_id text);
+ CREATE TABLE $schema.session_transcript_cold_archives(session_id text PRIMARY KEY,storage text,archive_name text,archive_bytes bigint,archive_sha256 text,archive_blob bytea);
+ CREATE TABLE $schema.session_transcript_cold_archive_chunks(session_id text,chunk_index integer,archive_name text,archive_bytes bigint,archive_sha256 text,archive_blob bytea,PRIMARY KEY(session_id,chunk_index))`)
+	exec("INSERT INTO $schema.openclaw_schema_meta VALUES('agent',$1)", store)
+	exec("INSERT INTO $schema.schema_meta VALUES('primary',$1)", agent)
 	root := t.TempDir()
 	lookup := func(key string) string {
 		return map[string]string{"OPENCLAW_AGENT_STORE_DSN": dsn, "OPENCLAW_STATE_DIR": root}[key]
@@ -66,8 +66,8 @@ func TestRebuildColdTranscriptCheckpoint(t *testing.T) {
 	if err := os.WriteFile(archive, contents, 0600); err != nil {
 		t.Fatal(err)
 	}
-	exec("INSERT INTO @schema.session_transcript_cold_archives VALUES('a','file',$1,$2,$3,NULL),('b','file',$1,$2,$3,NULL)", filename, len(contents), hash)
-	exec("INSERT INTO @schema.session_transcript_cold_archive_chunks VALUES('b',0,$1,$2,'invalid',NULL)", filename, len(contents))
+	exec("INSERT INTO $schema.session_transcript_cold_archives VALUES('a','file',$1,$2,$3,NULL),('b','file',$1,$2,$3,NULL)", filename, len(contents), hash)
+	exec("INSERT INTO $schema.session_transcript_cold_archive_chunks VALUES('b',0,$1,$2,'invalid',NULL)", filename, len(contents))
 	pub, key := testEd25519Pair(t)
 	calls := 0
 	m := &MigrationHTTPState{PublicKey: pub, GatewayID: "shared-a", Lifecycle: lifecycle, OpenClawDir: root, LookupEnv: lookup,
@@ -90,19 +90,19 @@ func TestRebuildColdTranscriptCheckpoint(t *testing.T) {
 	send("migration-final", 200)
 	send("shared-durable-rebuild", 500)
 	verify(0) // bad chunk rolls back the earlier single-file update
-	exec("UPDATE @schema.session_transcript_cold_archive_chunks SET archive_sha256=$1", hash)
-	exec("UPDATE @schema.schema_meta SET agent_id='octogee-bob-coach'")
+	exec("UPDATE $schema.session_transcript_cold_archive_chunks SET archive_sha256=$1", hash)
+	exec("UPDATE $schema.schema_meta SET agent_id='octogee-bob-coach'")
 	send("shared-durable-rebuild", 500)
 	verify(0)
-	exec("UPDATE @schema.schema_meta SET agent_id=$1", agent)
-	exec("UPDATE @schema.openclaw_schema_meta SET store_id='other'")
+	exec("UPDATE $schema.schema_meta SET agent_id=$1", agent)
+	exec("UPDATE $schema.openclaw_schema_meta SET store_id='other'")
 	send("shared-durable-rebuild", 500)
 	verify(0)
-	exec("UPDATE @schema.openclaw_schema_meta SET store_id=$1", store)
+	exec("UPDATE $schema.openclaw_schema_meta SET store_id=$1", store)
 	send("shared-durable-rebuild", 200)
 	verify(2)
 	var ok bool
-	sql := strings.ReplaceAll(`SELECT a.archive_blob=$1 AND octet_length(b.archive_blob)=0 AND c.archive_blob=$1 FROM @schema.session_transcript_cold_archives a, @schema.session_transcript_cold_archives b, @schema.session_transcript_cold_archive_chunks c WHERE a.session_id='a' AND b.session_id='b'`, "@schema", schema)
+	sql := strings.ReplaceAll(`SELECT a.archive_blob=$1 AND octet_length(b.archive_blob)=0 AND c.archive_blob=$1 FROM $schema.session_transcript_cold_archives a, $schema.session_transcript_cold_archives b, $schema.session_transcript_cold_archive_chunks c WHERE a.session_id='a' AND b.session_id='b'`, "$schema", schema)
 	if err := db.QueryRow(ctx, sql, contents).Scan(&ok); err != nil || !ok {
 		t.Fatalf("blob mismatch: %v", err)
 	}
@@ -112,8 +112,8 @@ func TestRebuildColdTranscriptCheckpoint(t *testing.T) {
 	send("shared-durable-rebuild", 200)
 	// Builder rebases use the same checkpoint, including stores which
 	// predate the separate chunk table.
-	exec("DROP TABLE @schema.session_transcript_cold_archive_chunks")
-	exec("UPDATE @schema.session_transcript_cold_archives SET storage='file',archive_blob=NULL WHERE session_id='a'")
+	exec("DROP TABLE $schema.session_transcript_cold_archive_chunks")
+	exec("UPDATE $schema.session_transcript_cold_archives SET storage='file',archive_blob=NULL WHERE session_id='a'")
 	lifecycle.Isolated = true
 	lifecycle.BuilderSlug = "alice"
 	lifecycle.GatewayClass = "isolated"
