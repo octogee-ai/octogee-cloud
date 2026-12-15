@@ -188,7 +188,18 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor bool) {
 			verifyAgent(root)
 			continue
 		}
+		tx.Attempt = "last"
 		check(tx.mark("mounted"))
+		req := transferRequest{transferScope: scope, attemptID: "last"}
+		// Simulate termination after writing the ACK but before archiving.
+		if err := m.checkBuilderArchive(ctx, req, claim, current); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("ACK replay before archive: %v", err)
+		}
+		stale := req
+		stale.attemptID = "other"
+		if err := m.checkBuilderArchive(ctx, stale, claim, current); !errors.Is(err, errRefuseStage) {
+			t.Fatalf("unrelated attempt may retry: %v", err)
+		}
 		if withAnchor {
 			previous := filepath.Join(tx.dir, "previous")
 			write(previous, session, "changed")
@@ -200,6 +211,7 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor bool) {
 		tx, err = m.pendingPublication(ctx, scope, claim, current)
 		check(err)
 		check(tx.finishFiles(ctx))
+		check(m.checkBuilderArchive(ctx, req, claim, current))
 		verify(root, "final")
 		if _, err := os.Lstat(tx.dir); !errors.Is(err, os.ErrNotExist) {
 			t.Fatal("pending import remained")

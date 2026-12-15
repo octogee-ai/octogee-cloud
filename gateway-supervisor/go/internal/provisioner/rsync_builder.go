@@ -170,7 +170,28 @@ func (m *MigrationHTTPState) replayBuilderHandoff(ctx context.Context, p transfe
 	if !reflect.DeepEqual(expected, ack) {
 		return builderHandoff{}, os.ErrNotExist
 	}
+	if err := m.checkBuilderArchive(ctx, p, c, m.stillCurrent(p.transferScope, false, c)); err != nil {
+		return builderHandoff{}, err
+	}
 	return ack, nil
+}
+
+// The Builder ACK is persisted before the final archive rename. A crash
+// between the two leaves a valid receipt but an incomplete handoff. Do not
+// publish it or change files on a read. A signed retry of the same attempt
+// can finish the mount and archive the detached data.
+func (m *MigrationHTTPState) checkBuilderArchive(ctx context.Context, p transferRequest, c transferClaim, current func(context.Context) error) error {
+	tx, err := m.pendingPublication(ctx, p.transferScope, c, current)
+	if err != nil {
+		return err
+	}
+	if tx == nil || tx.Retained == nil {
+		return nil
+	}
+	if tx.Phase != "mounted" || tx.Attempt == "" || tx.Attempt != p.attemptID || tx.checkRetained(ctx, filepath.Join(tx.dir, "previous")) != nil {
+		return errRefuseStage
+	}
+	return os.ErrNotExist
 }
 
 func (p transferRequest) ack(w http.ResponseWriter, a builderHandoff) {
