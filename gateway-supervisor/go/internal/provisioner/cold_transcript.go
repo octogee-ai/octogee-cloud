@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -59,6 +60,40 @@ func (f coldFile) read(root, agent string) ([]byte, error) {
 		return nil, errColdTranscript
 	}
 	return data, nil
+}
+
+// OpenClaw and this supervisor share the Node driver's URL. pgx already
+// follows libpq TLS semantics and would send uselibpqcompat to PostgreSQL.
+// Match fleet-controller's agentStoreConfig without changing the URL used
+// by Node or touching certificate verification settings.
+func coldTranscriptStoreConfig(raw string) (*pgx.ConnConfig, error) {
+	invalid := errColdTranscript
+	if u, err := url.Parse(raw); err == nil && (u.Scheme == "postgres" || u.Scheme == "postgresql") {
+		q, err := url.ParseQuery(u.RawQuery)
+		if err != nil || len(q["sslmode"]) > 1 || len(q["uselibpqcompat"]) > 1 {
+			return nil, invalid
+		}
+		if q.Has("uselibpqcompat") {
+			if q.Get("uselibpqcompat") != "true" {
+				return nil, invalid
+			}
+			q.Del("uselibpqcompat")
+		}
+		// The GKE and EKS installers also use Node's TLS-only spelling.
+		if q.Get("sslmode") == "no-verify" {
+			if q.Has("ssl") {
+				return nil, invalid
+			}
+			q.Set("sslmode", "require")
+		}
+		u.RawQuery = q.Encode()
+		raw = u.String()
+	}
+	cfg, err := pgx.ParseConfig(raw)
+	if err != nil {
+		return nil, invalid
+	}
+	return cfg, nil
 }
 
 // Embed verified files before the source can be unmounted. Keep the originals
@@ -117,7 +152,11 @@ func (m *MigrationHTTPState) checkpointColdTranscripts(ctx context.Context, slug
 	if dsn == "" {
 		return errColdTranscript
 	}
-	conn, err := pgx.Connect(ctx, dsn)
+	cfg, err := coldTranscriptStoreConfig(dsn)
+	if err != nil {
+		return err
+	}
+	conn, err := pgx.ConnectConfig(ctx, cfg)
 	if err != nil {
 		return errColdTranscript
 	}

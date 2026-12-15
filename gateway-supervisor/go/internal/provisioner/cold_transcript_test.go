@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -42,8 +43,17 @@ func TestPostgresRebuildColdTranscriptCheckpoint(t *testing.T) {
 	exec("INSERT INTO $schema.openclaw_schema_meta VALUES('agent',$1)", store)
 	exec("INSERT INTO $schema.schema_meta VALUES('primary',$1)", agent)
 	root := t.TempDir()
+	// The deployed URL is also consumed by OpenClaw's Node PostgreSQL driver.
+	// Its libpq flag must never reach PostgreSQL as a startup parameter.
+	clientDSN := dsn
+	if u, err := url.Parse(dsn); err == nil && (u.Scheme == "postgres" || u.Scheme == "postgresql") {
+		q := u.Query()
+		q.Set("uselibpqcompat", "true")
+		u.RawQuery = q.Encode()
+		clientDSN = u.String()
+	}
 	lookup := func(key string) string {
-		return map[string]string{"OPENCLAW_AGENT_STORE_DSN": dsn, "OPENCLAW_STATE_DIR": root}[key]
+		return map[string]string{"OPENCLAW_AGENT_STORE_DSN": clientDSN, "OPENCLAW_STATE_DIR": root}[key]
 	}
 	lifecycle := NewLifecycleService("shared-a", "shared", root, false, "", nil, nil, NewRuntimeTracker(), lookup, nil)
 	if err := os.WriteFile(lifecycle.OpenClawConfig, []byte(`{"agents":{"entries":{"octogee-alice-coach":{},"octogee-bob-coach":{}}}}`), 0600); err != nil {
@@ -169,5 +179,29 @@ func TestColdFileValidation(t *testing.T) {
 	}
 	if _, err := valid.read(root, agent); err == nil {
 		t.Fatal("accepted symlink")
+	}
+}
+
+func TestColdTranscriptStoreConfig(t *testing.T) {
+	const base = "postgresql://store@db.example.test/agents?application_name=supervisor&sslmode="
+	for _, mode := range []string{"verify-full&uselibpqcompat=true", "no-verify", "disable"} {
+		cfg, err := coldTranscriptStoreConfig(base + mode)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, leaked := cfg.RuntimeParams["uselibpqcompat"]; leaked || cfg.RuntimeParams["application_name"] != "supervisor" {
+			t.Fatal("unexpected PostgreSQL startup parameters")
+		}
+		if (cfg.TLSConfig != nil) != (mode != "disable") || len(cfg.Fallbacks) != 0 {
+			t.Fatal("unexpected connection fallback")
+		}
+		if strings.HasPrefix(mode, "verify-full") && (cfg.TLSConfig.InsecureSkipVerify || cfg.TLSConfig.ServerName != "db.example.test") {
+			t.Fatal("lost certificate verification")
+		}
+	}
+	for _, mode := range []string{"verify-ca&uselibpqcompat=false", "verify-ca&uselibpqcompat=true&uselibpqcompat=true", "verify-ca&sslmode=disable", "no-verify&ssl=true", "require&broken=%"} {
+		if _, err := coldTranscriptStoreConfig(base + mode); err != errColdTranscript {
+			t.Fatal("expected a sanitized error on ambiguous or invalid settings")
+		}
 	}
 }
