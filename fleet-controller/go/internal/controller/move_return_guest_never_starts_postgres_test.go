@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -100,5 +101,38 @@ func TestPostgresStoppedReturnParkRefusesAGuestThatCameUp(t *testing.T) {
 	_ = c.observe()
 	if lastStep(c.load()) != "stop-native-computer" || c.vm.writes != writes || c.vm.state.Status != "TERMINATED" {
 		t.Fatalf("recovery restarted a guest whose return chose the stopped park: step %v, %d writes, %s", lastStep(c.load()), c.vm.writes-writes, c.vm.state.Status)
+	}
+}
+
+type onceRefusedVM struct {
+	*warmVM
+	refused bool
+}
+
+func (v *onceRefusedVM) Start(ctx context.Context, zone, name string) error {
+	if !v.refused {
+		v.refused = true
+		return errors.New("ZONE_RESOURCE_POOL_EXHAUSTED")
+	}
+	return v.warmVM.Start(ctx, zone, name)
+}
+
+func TestPostgresCommittedReturnFinishesWhenARefusedStartSucceedsOnRetry(t *testing.T) {
+	c := newCommittedGuestMove(t, true)
+	sm := c.commitThenStop(t)
+	c.d.vm = &onceRefusedVM{warmVM: c.vm}
+	if err := c.observe(); err == nil {
+		t.Fatal("the first start was not refused")
+	}
+	rt, err := c.db.FleetRegistry.Get(c.ctx, c.iso)
+	c.check(err)
+	if rt.VM["stopReason"] != startRefused {
+		t.Fatalf("refused start not recorded: %v", rt.VM)
+	}
+	*c.clock = c.clock.Add(time.Minute)
+	c.check(c.observe())
+	end := c.drive(sm, 6*time.Hour)
+	if end.op.Status != "succeeded" || c.vm.state.Status != "SUSPENDED" || end.op.Output["nativeSourcePark"].(map[string]any)["parked"] != "suspended" {
+		t.Fatalf("a guest that started on retry did not finish its return normally: %s at %v, guest %s, park %v", end.op.Status, lastStep(end.op), c.vm.state.Status, end.op.Output["nativeSourcePark"])
 	}
 }

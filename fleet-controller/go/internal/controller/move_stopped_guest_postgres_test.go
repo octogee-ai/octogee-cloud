@@ -404,7 +404,7 @@ func TestPostgresStoppedGuestRestartFailureParksItsMove(t *testing.T) {
 	if parkedAfter == 0 || parkedAfter > time.Hour || op.Status != "running" || value(op.WaitingOn) == "" {
 		t.Fatalf("move with an unstartable guest was not parked within an hour: parked after %s, %+v", parkedAfter, op)
 	}
-	if rt.VM["status"] != "TERMINATED" || rt.VM["stopReason"] != "preempted" {
+	if rt.VM["status"] != "TERMINATED" || rt.VM["stopReason"] != startRefused {
 		t.Fatalf("registry hides the stopped guest: %v", rt.VM)
 	}
 	t.Logf("parked after %s; %d start attempts in %s", parkedAfter, failing.starts, m.clock.Sub(started))

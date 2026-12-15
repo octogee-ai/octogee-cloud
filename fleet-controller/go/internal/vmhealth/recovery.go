@@ -161,6 +161,8 @@ func ReturnCheckpointBlocked(r *platformstate.FleetRegistryRecord, op *platforms
 		last["instanceId"] != r.VM["instanceId"] || integer(last, "completedAt") < at || recoveryBlocked(r, at)
 }
 
+const StartRefused = "start-refused"
+
 // ReturnCheckpointMissed recognizes a committed return whose stopped guest
 // recovery refuses to restart before it acknowledges the commit's checkpoint,
 // both before and after its stopped park.
@@ -176,7 +178,7 @@ func ReturnCheckpointMissed(rt *platformstate.FleetRegistryRecord, op *platforms
 	}
 	park, _ := op.Output["nativeSourcePark"].(map[string]any)
 	if park == nil {
-		return home["returnOperationId"] == op.ID && integer(home, "checkpointRequestedAt") == at && integer(home, "parkRequestedAt") == at && ParkCheckpointBlocked(rt)
+		return home["returnOperationId"] == op.ID && integer(home, "checkpointRequestedAt") == at && integer(home, "parkRequestedAt") == at && (rt.VM["stopReason"] == StartRefused || ParkCheckpointBlocked(rt))
 	}
 	return park["parked"] == "stopped" && home["returnOperationId"] == nil && home["checkpointRequestedAt"] == nil && home["parkRequestedAt"] == nil
 }

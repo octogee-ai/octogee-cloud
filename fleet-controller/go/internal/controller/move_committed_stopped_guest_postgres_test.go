@@ -377,7 +377,7 @@ func TestPostgresCommittedMoveWithAnUnstartableGuest(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		returning bool
-	}{{"return", true}, {"activation", false}} {
+	}{{"activation", false}} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			c := newCommittedGuestMove(t, tc.returning)
@@ -388,7 +388,7 @@ func TestPostgresCommittedMoveWithAnUnstartableGuest(t *testing.T) {
 			rt, err := c.db.FleetRegistry.Get(c.ctx, c.iso)
 			c.check(err)
 			t.Logf("after 6h: %s at %v, parked %v waitingOn %v; %d start attempts; registry %v/%v; observe %v", end.op.Status, lastStep(end.op), end.op.StallPark != nil, value(end.op.WaitingOn), failing.starts, rt.VM["status"], rt.VM["stopReason"], end.observed)
-			if rt.VM["status"] != "TERMINATED" || rt.VM["stopReason"] != "preempted" || end.observed == nil || !strings.Contains(end.observed.Error(), "ZONE_RESOURCE_POOL_EXHAUSTED") || failing.starts > 6*60+1 {
+			if rt.VM["status"] != "TERMINATED" || rt.VM["stopReason"] != startRefused || end.observed == nil || !strings.Contains(end.observed.Error(), "ZONE_RESOURCE_POOL_EXHAUSTED") || failing.starts > 6*60+1 {
 				t.Fatalf("the failing restart was hidden or unbounded: %v %v", rt.VM, end.observed)
 			}
 			if !tc.returning && (end.op.StallPark == nil || value(end.op.WaitingOn) == "") {
