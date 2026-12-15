@@ -506,8 +506,6 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			observer := newDisruptionObserver(deployments, metrics, clusterName, logFn)
 			_ = runner.Register(loops.BackgroundLoopSpec{Name: "disruption-observer", Interval: parsePositiveDurationMs(env, "DISRUPTION_OBSERVER_MS", 15*time.Second), Tick: observer.tick})
 		}
-		placement := &adminapi.ServerDeps{CheckFreshBuilderRelease: deployments.checkFreshBuilderRelease, Metrics: metrics, ReleaseEnvironment: releaseEnv, TestHomeArchiveGrant: env["GATEWAY_TEST_HOME_ARCHIVE_GRANT"], Store: store, ReadSizingKey: readSizingKey, VerifyHome: deployments.verifyHome, Now: nowFn}
-		_ = runner.Register(loops.BackgroundLoopSpec{Name: "activation-placement", Interval: 5 * time.Second, Tick: placement.ReconcilePlacement})
 		sweep := &gitHolderSweep{host: deployments.cleanupGit, live: deployments.liveGitHolders, mode: env["GITEA_GATEWAY_KEY_GC_MODE"], now: nowFn, log: logFn}
 		if provisioning != nil {
 			sweep.service = provisioning

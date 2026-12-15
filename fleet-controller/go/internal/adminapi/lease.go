@@ -13,7 +13,6 @@ import (
 )
 
 type leaseCommand struct {
-	controller                                            bool
 	uid, id, from, to, target, operation, message, sizing string
 	generation                                            int
 	parked                                                bool
@@ -23,20 +22,11 @@ func leaseConflict(msg string) error {
 	return &HTTPRefusalError{Status: 409, Body: map[string]any{"code": "precondition-failed", "reasonCode": "isolated-fence", "reason": msg, "error": msg}}
 }
 func checkClientPlacement(ctx context.Context, tx *platformstate.Store) error {
-	return checkPlacementOwner(ctx, tx, false)
-}
-func checkPlacementOwner(ctx context.Context, tx *platformstate.Store, controller bool) error {
 	cfg, err := tx.Config.GetOrchestrator(ctx)
 	if err != nil {
 		return err
 	}
 	state := placementOwnership(cfg)
-	if controller {
-		if state["phase"] == "fleet-controller" {
-			return nil
-		}
-		return leaseConflict("fleet controller yielded placement")
-	}
 	if state["phase"] == "client" {
 		return nil
 	}
@@ -209,7 +199,7 @@ func (q leaseCommand) apply(ctx context.Context, deps *ServerDeps, dry bool) (ma
 func (q leaseCommand) transition(ctx context.Context, deps *ServerDeps, dry bool, revision string, key *string) (map[string]any, error) {
 	var response map[string]any
 	err := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "disposable-gateway.lease-" + q.to, ReadOnly: dry}, func(tx *platformstate.Store) error {
-		if err := checkPlacementOwner(ctx, tx, q.controller); err != nil {
+		if err := checkClientPlacement(ctx, tx); err != nil {
 			return err
 		}
 		u, err := tx.Users.Get(ctx, q.uid)

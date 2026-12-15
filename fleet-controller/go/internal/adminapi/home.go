@@ -64,7 +64,7 @@ func (q allocationRequest) prepare(ctx context.Context, deps *ServerDeps, dry bo
 			}
 		}
 		err = deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "builder-home-migration.prepared", ReadOnly: dry}, func(tx *platformstate.Store) error {
-			if err := checkPlacementOwner(ctx, tx, q.controller); err != nil {
+			if err := checkClientPlacement(ctx, tx); err != nil {
 				return err
 			}
 			current, err := tx.Users.Get(ctx, q.uid)
