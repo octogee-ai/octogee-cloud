@@ -888,7 +888,7 @@ var je = [
   "installed",
   "official",
   "kind"
-], Ts = /* @__PURE__ */ new Set([...je, "pluginId"]), Is = /* @__PURE__ */ new Set([...je, "registry", "skillRef"]);
+], Ts = /* @__PURE__ */ new Set([...je, "pluginId", "loadOn"]), Is = /* @__PURE__ */ new Set([...je, "registry", "skillRef"]);
 
 // openclaw/src/shared/plugin-inline-view.ts
 var Ms = 16 * 1024;
@@ -1207,6 +1207,7 @@ var Gn = {
     page: {},
     error: "Couldn\u2019t update OpenClaw. {error}",
     checkError: "Couldn\u2019t check for updates. {error}",
+    runStatusReadError: "Couldn\u2019t check the update status. {error}",
     status: "Update {status}: {reason}. {guidance}",
     outcomeUnknown: "Couldn\u2019t confirm the update outcome. Run `openclaw triage` on the computer running OpenClaw and inspect the result before retrying.",
     triage: {
@@ -2673,7 +2674,7 @@ var Ke = {
         subagentsPending: "Subagent launches",
         subagentsPendingContinuation: "subagent launches",
         failedSummary: "Some actions failed",
-        blockedSummary: "Blocked",
+        blockedSummary: "Has blocked activity",
         skippedSummary: "Skipped actions",
         unknownSummary: "Outcome unknown",
         titleOne: "1 operation",
