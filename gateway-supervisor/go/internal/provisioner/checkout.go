@@ -252,17 +252,41 @@ func (l *LifecycleService) quarantineGitEntry(slug, target, path string) error {
 	if err := os.Rename(path, dest); err != nil {
 		return err
 	}
-	return filepath.WalkDir(dest, func(path string, entry fs.DirEntry, err error) error {
-		switch {
-		case err != nil:
+	info, err := os.Lstat(dest)
+	switch {
+	case err != nil:
+		return err
+	case info.Mode()&fs.ModeSymlink != 0:
+		return nil
+	case !info.IsDir():
+		return os.Chmod(dest, 0600)
+	}
+	if err := os.Chmod(dest, 0700); err != nil {
+		return err
+	}
+	tree, err := os.OpenRoot(dest)
+	if err != nil {
+		return err
+	}
+	defer tree.Close()
+	return fs.WalkDir(tree.FS(), ".", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
 			return err
-		case entry.Type()&fs.ModeSymlink != 0:
-			return nil
-		case entry.IsDir():
-			return os.Chmod(path, 0700)
-		default:
-			return os.Chmod(path, 0600)
 		}
+		if entry.Type()&fs.ModeSymlink != 0 {
+			return nil
+		}
+		mode := os.FileMode(0600)
+		if entry.IsDir() {
+			mode = 0700
+		}
+		if err := tree.Chmod(path, mode); err != nil {
+			if now, lerr := tree.Lstat(path); errors.Is(lerr, fs.ErrNotExist) || lerr == nil && now.Mode()&fs.ModeSymlink != 0 {
+				return nil
+			}
+			return err
+		}
+		return nil
 	})
 }
 
