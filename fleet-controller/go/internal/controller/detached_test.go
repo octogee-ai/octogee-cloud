@@ -64,6 +64,17 @@ func (v *detachedFixture) Start(context.Context, string, string) error {
 	v.state.Status = "RUNNING"
 	return nil
 }
+func detachedRecovery(instance string, ready bool, point any) map[string]any {
+	count := 0
+	if point != nil {
+		count = 1
+	}
+	return map[string]any{
+		"instanceId": instance, "ready": ready, "retainedPoints": count, "currentPointId": point,
+		"bundleVersion": "unavailable", "observedAt": 6500, "freeBytes": int64(4 << 30),
+	}
+}
+
 func testDetachedBoot(t *testing.T, d *deploymentReconciler, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, m *firstVMFixture) {
 	ctx, db := t.Context(), d.store
 	check := func(err error) {
@@ -146,6 +157,23 @@ func testDetachedBoot(t *testing.T, d *deploymentReconciler, root platformstate.
 	u, err := db.Users.Get(ctx, uid)
 	check(err)
 	profile := row{"runtime": "gce-vm", "desktop": "x11", "machineType": "e2-standard-4", "provisioningModel": "STANDARD", "homeSizeGiB": 30, "bootDisk": row{"type": "pd-balanced", "sizeGb": 40}}
+	if slug == "replaced" {
+		setSample := func(ready bool, point any) {
+			t.Helper()
+			computer["bootRecovery"] = detachedRecovery(instance, ready, point)
+			check(db.Users.Patch(ctx, uid, row{"home": row{"computer": computer}}, nil))
+			u, err = db.Users.Get(ctx, uid)
+			check(err)
+		}
+		for _, point := range []any{nil, "boot-" + strings.Repeat("a", 32)} {
+			setSample(false, point)
+			if d.verifyHome(ctx, *u, profile) == nil || d.firstBoot(ctx, root, rt) == nil || v.starts+v.stops+v.bindings+v.writes != 0 {
+				t.Fatalf("unready detached replacement accepted with currentPointId=%v", point)
+			}
+		}
+		// A ready sample with zero retained points can proceed through rebind.
+		setSample(true, nil)
+	}
 	check(d.verifyHome(ctx, *u, profile))
 	if restored {
 		if d.firstBoot(ctx, root, rt) == nil || v.bindings+v.stops+v.starts != 0 {
