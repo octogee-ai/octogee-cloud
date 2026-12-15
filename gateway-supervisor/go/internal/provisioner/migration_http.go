@@ -609,7 +609,7 @@ func (m *MigrationHTTPState) HandleRestore(w http.ResponseWriter, r *http.Reques
 	}
 	if m.Lifecycle != nil {
 		m.Lifecycle.SeedSnapshot(snap)
-		if err := m.Lifecycle.MountOrConvergeUser(r.Context(), uid, env.Slug, ""); err != nil {
+		if err := m.Lifecycle.MountOrConvergeUser(r.Context(), uid, env.Slug, ""); err != nil && !errors.Is(err, errProjectClonesPending) {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "restore failed", "message": err.Error()})
 			return
 		}

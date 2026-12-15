@@ -43,7 +43,7 @@ func TestEnsureWorkspaceRepoClonesProjectsOnlyForWorkspaceAndProjectsScope(t *te
 	l, workspace, repo, _ := pendingCloneLifecycle(t, "")
 	snap := &BrokerUserSnapshot{Slug: "alice", Projects: []BrokerProjectRestore{{ProjectSlug: "app", GiteaRepoName: repo}}}
 
-	if err := l.ensureWorkspaceRepo(context.Background(), snap); err != nil {
+	if _, err := l.ensureWorkspaceCheckouts(context.Background(), snap); err != nil {
 		t.Fatal(err)
 	}
 	if !l.hasCanonicalWorkspace(context.Background(), "alice") {
@@ -81,6 +81,50 @@ func TestConfiguredUserAttachMarksAProjectWithoutCloneSourcePending(t *testing.T
 		err := l.attachConfiguredUserCheckouts(context.Background(), snapshot(repo))
 		if err == nil || err.Error() != "User project restoration is incomplete: draft" {
 			t.Fatalf("expected incomplete restoration, got %v", err)
+		}
+	})
+}
+
+func TestProjectCloneFailureIsPendingAndTheAttachCarriesOn(t *testing.T) {
+	snap := func(repo string) *BrokerUserSnapshot {
+		return &BrokerUserSnapshot{Slug: "alice", ProjectCheckoutScope: "workspace-and-projects", Projects: []BrokerProjectRestore{
+			{ProjectSlug: "app", GiteaRepoName: repo},
+			{ProjectSlug: "broken", GiteaRepoName: "missing"},
+		}}
+	}
+
+	t.Run("the clone failure is logged and the other project is cloned", func(t *testing.T) {
+		l, workspace, repo, logs := pendingCloneLifecycle(t, "")
+		if err := l.attachConfiguredUserCheckouts(context.Background(), snap(repo)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(workspace, "projects", "app", ".git")); err != nil {
+			t.Fatal("the project with a working clone was not cloned")
+		}
+		log := strings.Join(*logs, "\n")
+		if !strings.Contains(log, "[restore:alice/broken] ⚠ project clone failed (non-fatal): ") || !strings.Contains(log, "converges them: broken") {
+			t.Fatalf("clone failure not reported pending: %q", *logs)
+		}
+	})
+
+	t.Run("with a projects mount the attach fails", func(t *testing.T) {
+		l, _, repo, _ := pendingCloneLifecycle(t, "/work/materialized")
+		err := l.attachConfiguredUserCheckouts(context.Background(), snap(repo))
+		if err == nil || err.Error() != "User project restoration is incomplete: broken" {
+			t.Fatalf("expected incomplete restoration, got %v", err)
+		}
+	})
+
+	t.Run("a cancelled attach is not reported pending", func(t *testing.T) {
+		l, _, repo, _ := pendingCloneLifecycle(t, "")
+		if _, err := l.ensureWorkspaceCheckouts(context.Background(), &BrokerUserSnapshot{Slug: "alice"}); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		pending, err := l.ensureWorkspaceCheckouts(ctx, snap(repo))
+		if err == nil || pending != nil {
+			t.Fatalf("expected cancellation, got pending=%v err=%v", pending, err)
 		}
 	})
 }

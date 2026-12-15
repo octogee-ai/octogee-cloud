@@ -170,11 +170,6 @@ func originURL(ctx context.Context, config string) string {
 	return strings.TrimSpace(string(out))
 }
 
-func (l *LifecycleService) ensureWorkspaceRepo(ctx context.Context, snap *BrokerUserSnapshot) error {
-	_, err := l.ensureWorkspaceCheckouts(ctx, snap)
-	return err
-}
-
 func (l *LifecycleService) attachConfiguredUserCheckouts(ctx context.Context, snap *BrokerUserSnapshot) error {
 	pending, err := l.ensureWorkspaceCheckouts(ctx, snap)
 	if err != nil || len(pending) == 0 {
@@ -220,30 +215,64 @@ func (l *LifecycleService) ensureWorkspaceCheckouts(ctx context.Context, snap *B
 			pending = append(pending, p.ProjectSlug)
 			continue
 		}
-		if !identity.IsValidProjectID(p.ProjectSlug) {
-			return nil, errors.New("invalid project slug")
-		}
-		dest := filepath.Join(dir, "projects", p.ProjectSlug)
-		if err := l.ensureCheckout(ctx, slug, dest, p); errors.Is(err, errCheckoutSourceChanged) {
-			if l.Log != nil {
-				l.Log(fmt.Sprintf("[add:%s/%s] ✖ project clone failed: %v", slug, p.ProjectSlug, err))
+		if err := l.ensureProjectCheckout(ctx, slug, dir, p); err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
+			l.Log(fmt.Sprintf("[restore:%s/%s] ⚠ project clone failed (non-fatal): %v", slug, p.ProjectSlug, err))
 			pending = append(pending, p.ProjectSlug)
-			continue
-		} else if err != nil {
-			return nil, fmt.Errorf("project %s checkout: %w", p.ProjectSlug, err)
-		}
-		if l.Isolated {
-			if l.Broker == nil {
-				return nil, errors.New("project assets broker unavailable")
-			}
-			if err := octoproject.PrepareAssets(ctx, l.Broker.Base, l.Broker.HTTPClient, l.CustomersDir, slug, p.ProjectSlug, checkpointRepo.MatchString(p.GiteaRepoName)); err != nil {
-				return nil, fmt.Errorf("project %s assets: %w", p.ProjectSlug, err)
-			}
 		}
 	}
 	slices.Sort(pending)
 	return pending, nil
+}
+
+func (l *LifecycleService) ensureProjectCheckout(ctx context.Context, slug, dir string, p BrokerProjectRestore) error {
+	if !identity.IsValidProjectID(p.ProjectSlug) {
+		return errors.New("invalid project slug")
+	}
+	if err := l.ensureCheckout(ctx, slug, filepath.Join(dir, "projects", p.ProjectSlug), p); err != nil {
+		return fmt.Errorf("checkout: %w", err)
+	}
+	if !l.Isolated {
+		return nil
+	}
+	if l.Broker == nil {
+		return errors.New("project assets broker unavailable")
+	}
+	if err := octoproject.PrepareAssets(ctx, l.Broker.Base, l.Broker.HTTPClient, l.CustomersDir, slug, p.ProjectSlug, checkpointRepo.MatchString(p.GiteaRepoName)); err != nil {
+		return fmt.Errorf("assets: %w", err)
+	}
+	return nil
+}
+
+var errProjectClonesPending = errors.New("project checkouts pending")
+
+type pendingProjectClonesError struct {
+	projects []string
+}
+
+func (e *pendingProjectClonesError) Error() string {
+	return errProjectClonesPending.Error() + ": " + strings.Join(e.projects, ", ")
+}
+
+func (e *pendingProjectClonesError) Unwrap() error {
+	return errProjectClonesPending
+}
+
+func (l *LifecycleService) settlePendingProjectClones(slug, desiredFP string, pending *pendingProjectClonesError) error {
+	l.mu.Lock()
+	attempts := 1
+	if prior := l.cloneRetry[slug]; prior != nil {
+		attempts = prior.Attempts + 1
+	}
+	l.cloneRetry[slug] = &CloneRetryState{
+		Attempts:    attempts,
+		NextAtMs:    time.Now().Add(CloneRetryDelay(attempts)).UnixMilli(),
+		Fingerprint: desiredFP,
+	}
+	l.mu.Unlock()
+	return fmt.Errorf("project checkout still absent after %d converge(s): %s", attempts, strings.Join(pending.projects, ", "))
 }
 
 const (
