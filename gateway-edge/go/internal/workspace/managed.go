@@ -18,7 +18,7 @@ type managedRepo struct {
 	id                                 *int64
 }
 
-var receiptPattern = regexp.MustCompile("^octogee-customer-git-v3\\ngitea:([^@\\n]+)(?:@([1-9][0-9]{0,15}))?\\n$")
+var receiptPattern = regexp.MustCompile("^octogee-customer-git-v3\\n(?:gitea:([^@\\n]+)(?:@([1-9][0-9]{0,15}))?|(github:[A-Za-z0-9][A-Za-z0-9._-]{0,62}/[A-Za-z0-9][A-Za-z0-9._-]{0,62}))\\n$")
 
 func metadataFile(name string, limit int64) (string, bool) {
 	info, err := os.Lstat(name)
@@ -82,6 +82,10 @@ func (m *managedRepo) readReceipt() bool {
 		return false
 	}
 	match := receiptPattern.FindStringSubmatch(receipt)
+	if match != nil && match[3] != "" {
+		m.repo = match[3]
+		return true
+	}
 	if match == nil || !IsSafeSlug(match[1]) {
 		return false
 	}
@@ -122,7 +126,7 @@ func workspaceCommandEnv(ctx context.Context, dir, command string, env []string)
 	if err != nil {
 		return nil, err
 	}
-	if command != "ls-remote" && command != "push" && command != "fetch" {
+	if command != "ls-remote" && command != "push" && command != "fetch" || strings.HasPrefix(m.repo, "github:") {
 		return env, nil
 	}
 	config, err := workspacegit.RequestEnvironment(ctx, m.slug, m.repo, command == "push")
