@@ -29,6 +29,9 @@ type fallbackBroker struct {
 	hold     chan struct{}
 	resolve  func(c *VoiceConversation, call int)
 	resolves int
+	registry *VoiceMigrationRegistry
+	grantTTL time.Duration
+	archTime time.Time
 	check    time.Duration
 	journal  []string
 	archived []VoiceArchiveEntry
@@ -159,6 +162,10 @@ func startFallbackRun(t *testing.T, relayConfigured bool, script nativeScript, s
 func startFallbackRunWith(t *testing.T, broker *fallbackBroker, native, relayConfigured bool, script nativeScript, start string) *fallbackRun {
 	t.Helper()
 	run := &fallbackRun{broker: broker, relay: &countingRelay{}, native: make(chan *ws.Conn, 1)}
+	grantTTL := broker.grantTTL
+	if grantTTL == 0 {
+		grantTTL = time.Minute
+	}
 
 	nativeLn := ws.NewPipeListener()
 	t.Cleanup(func() { _ = nativeLn.Close() })
@@ -200,7 +207,7 @@ func startFallbackRunWith(t *testing.T, broker *fallbackBroker, native, relayCon
 			return &RedeemedVoiceTicket{
 				UID: "uid-1", GatewayID: "gw-alice", ExpectedAgentID: "octogee-alice-coach", OwnerUID: "uid-1",
 				WorkspaceSlug: "alice", ChannelID: fallbackChannelID, ThreadRootPostID: fallbackThreadID, SessionKey: "sk-1",
-				VoiceGrant: strings.Repeat("a", 43), VoiceGrantExpiresAt: time.Now().Add(time.Minute).UnixMilli(),
+				VoiceGrant: strings.Repeat("a", 43), VoiceGrantExpiresAt: time.Now().Add(grantTTL).UnixMilli(),
 			}, http.StatusOK, nil
 		},
 		EventSourceFor:     func(agentID string) AgentEventSource { return events.Source(agentID) },
@@ -210,6 +217,7 @@ func startFallbackRunWith(t *testing.T, broker *fallbackBroker, native, relayCon
 		CreateRelayClient:  func(string) VoiceRelayClient { return run.relay },
 		CreateVAD:          func() SpeechProbabilityModel { return NewSpectralVad() },
 		BrokerClient:       run.broker,
+		MigrationRegistry:  broker.registry,
 		ConversationCheck:  broker.check,
 		NativeVoiceEnabled: &native,
 		OpenNativeSocket: func(ctx context.Context, _ openclawrpc.NativeUserSocketOptions) (*openclawrpc.NativeUserSocket, error) {
