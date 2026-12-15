@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawrpc"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/workspace"
 )
@@ -676,10 +677,7 @@ func (s *TalkSession) endUtteranceLocked() SttStream {
 func (s *TalkSession) onTranscriptFinal(turn *talkTurn, rawText string) {
 	s.mu.Lock()
 	s.stt = nil
-	text := strings.TrimSpace(rawText)
-	if len(text) > TalkMaxTranscriptChars {
-		text = text[:TalkMaxTranscriptChars]
-	}
+	text := jstext.Truncate(strings.TrimSpace(rawText), TalkMaxTranscriptChars)
 	turn.transcript = text
 	now := s.now()
 	turn.finalAt = &now
@@ -1761,9 +1759,8 @@ func (n *NativeTalkSession) recordFinalSpeechLocked(ev map[string]any) {
 		n.archiveTruncated = true
 		return
 	}
-	compact := text
-	if len(compact) > avail {
-		compact = compact[:avail]
+	compact := jstext.Truncate(text, avail)
+	if compact != text {
 		n.archiveTruncated = true
 	}
 	if strings.TrimSpace(compact) == "" {
@@ -1775,7 +1772,7 @@ func (n *NativeTalkSession) recordFinalSpeechLocked(ev map[string]any) {
 		Role:         role,
 		Text:         compact,
 	})
-	n.archiveChars += len(compact)
+	n.archiveChars += jstext.Length(compact)
 }
 
 func (n *NativeTalkSession) interruptAgent(requestID string) {

@@ -1139,6 +1139,10 @@ func (sr *statusRecorder) WriteHeader(code int) {
 	sr.ResponseWriter.WriteHeader(code)
 }
 
+func (sr *statusRecorder) Unwrap() http.ResponseWriter {
+	return sr.ResponseWriter
+}
+
 // Request labels live for the life of the process. Use only known mounts,
 // never gateway IDs, workspace paths, post IDs or arbitrary method names.
 func metricRoute(path string) string {

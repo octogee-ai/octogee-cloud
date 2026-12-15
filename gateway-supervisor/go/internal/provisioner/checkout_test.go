@@ -147,8 +147,10 @@ func TestBrokeredCheckout(t *testing.T) {
 		t.Fatal("restore changed uncommitted work")
 	}
 	snap.Projects[0].GiteaRepoName = "other"
-	if err := l.ensureWorkspaceRepo(ctx, snap); err == nil {
-		t.Fatal("did not detect changed source")
+	var logged []string
+	l.Log = func(s string) { logged = append(logged, s) }
+	if err := l.ensureWorkspaceRepo(ctx, snap); err != nil || len(logged) != 1 || !strings.Contains(logged[0], "checkout source changed") {
+		t.Fatalf("did not report changed source: %v %q", err, logged)
 	}
 }
 

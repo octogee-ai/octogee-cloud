@@ -23,6 +23,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/chatproxy"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/egress"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawrpc"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/webauthn"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/ws"
@@ -994,10 +995,10 @@ func parseCookieEntry(raw any, domains map[string]bool) (*CdpCookie, *RejectedCo
 	path, pathOK := m["path"].(string)
 	secure, secOK := m["secure"].(bool)
 	httpOnly, httpOK := m["httpOnly"].(bool)
-	if len(name) < 1 || len(name) > maxFieldLen ||
-		!valOK || len(val) > maxFieldLen ||
-		len(host) < 1 || len(host) > 253 ||
-		!pathOK || len(path) < 1 || len(path) > maxPathLen || !strings.HasPrefix(path, "/") ||
+	if len(name) < 1 || jstext.Length(name) > maxFieldLen ||
+		!valOK || jstext.Length(val) > maxFieldLen ||
+		len(host) < 1 || jstext.Length(host) > 253 ||
+		!pathOK || len(path) < 1 || jstext.Length(path) > maxPathLen || !strings.HasPrefix(path, "/") ||
 		!secOK || !httpOK {
 		return reject("invalid_fields")
 	}
@@ -1060,7 +1061,7 @@ func parseCookieEntry(raw any, domains map[string]bool) (*CdpCookie, *RejectedCo
 		}
 		topLevel, tlOK := pkMap["topLevelSite"].(string)
 		crossSite, csOK := pkMap["hasCrossSiteAncestor"].(bool)
-		if !tlOK || len(topLevel) > 253 || !csOK {
+		if !tlOK || jstext.Length(topLevel) > 253 || !csOK {
 			return reject("invalid_fields")
 		}
 		origin, err := url.Parse(topLevel)
@@ -1274,7 +1275,7 @@ func ParseNoteRequest(body map[string]any) (string, bool) {
 		return "", false
 	}
 	note := strings.TrimSpace(raw)
-	if len(note) == 0 || len(note) > noteMaxLen {
+	if len(note) == 0 || jstext.Length(note) > noteMaxLen {
 		return "", false
 	}
 	return note, true
@@ -1326,11 +1327,7 @@ func NewInternalVMHandler(deps InternalVMRouterDeps) http.Handler {
 		textBytes, _ := io.ReadAll(resp.Body)
 		var answer any
 		if json.Unmarshal(textBytes, &answer) != nil {
-			msg := string(textBytes)
-			if len(msg) > 200 {
-				msg = msg[:200]
-			}
-			answer = map[string]string{"error": msg}
+			answer = map[string]string{"error": jstext.Truncate(string(textBytes), 200)}
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			deps.Log("desktop control API refused a request", map[string]any{"path": path, "status": resp.StatusCode, "answer": answer})

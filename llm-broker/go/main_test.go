@@ -3,11 +3,13 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/octogee-ai/octogee-cloud/llm-broker/go/internal/broker"
 	"github.com/octogee-ai/octogee-cloud/llm-broker/go/internal/model"
 	"github.com/octogee-ai/octogee-cloud/llm-broker/go/internal/pgstore"
 )
@@ -88,4 +90,26 @@ func TestBuildAppDepsHealthzAndVertexValidation(t *testing.T) {
 		t.Fatalf("control handler expected 401 without auth, got %d", rec.Code)
 	}
 	_ = model.ProviderAnthropic
+}
+
+func TestMeteringErrorLoggerCarriesUnrecordedUsage(t *testing.T) {
+	var buf bytes.Buffer
+	l, err := NewLogger("llm-broker", func(string) string { return "" }, &buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := "u1"
+	meteringErrorLogger(l)(&broker.UsageNotRecordedError{
+		Input: broker.ModelBrokerUsageRecordInput{EventID: "event-1", RequestID: "request-1", GatewayID: "gw1", OwnerUID: &owner, Provider: model.ProviderMeta, Model: "muse-ember-9", Path: "/v1/responses", UpstreamStatus: 200, Now: 42, Usage: model.AnthropicTokenUsage{InputTokens: 50, OutputTokens: 20}},
+		Err:   errors.New("No Meta pricing for muse-ember-9"),
+	})
+	var entry map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &entry); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]any{"severity": "ERROR", "eventId": "event-1", "requestId": "request-1", "ownerUid": "u1", "provider": "meta", "model": "muse-ember-9", "inputTokens": float64(50), "outputTokens": float64(20)} {
+		if entry[key] != want {
+			t.Errorf("%s = %v", key, entry[key])
+		}
+	}
 }

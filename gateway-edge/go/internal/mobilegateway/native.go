@@ -86,6 +86,10 @@ func checkNative(ctx context.Context, broker Broker, rpc RPC, enrollments *Enrol
 	if err != nil {
 		return err
 	}
+	return checkNativeFrom(ctx, broker, rpc, enrollments, binding, raw, role)
+}
+
+func checkNativeFrom(ctx context.Context, broker Broker, rpc RPC, enrollments *Enrollments, binding *Binding, raw json.RawMessage, role string) error {
 	paired, err := pairedDevice(raw, binding, role)
 	if err != nil {
 		return err

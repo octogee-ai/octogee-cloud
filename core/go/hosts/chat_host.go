@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -247,16 +248,24 @@ func generateRandomPassword() string {
 	return b.String()
 }
 
-func (c *MattermostChatHost) EnsureTeam(ctx context.Context, spec ChannelTeamSpec) (map[string]any, error) {
+func (c *MattermostChatHost) FindTeamByName(ctx context.Context, name string) (map[string]any, error) {
+	return c.find(ctx, "/teams/name/"+url.PathEscape(name))
+}
+
+func (c *MattermostChatHost) CreateTeam(ctx context.Context, spec ChannelTeamSpec) (map[string]any, error) {
 	teamType := "O"
 	if spec.InviteOnly {
 		teamType = "I"
 	}
-	team, err := c.callJSON(ctx, http.MethodPost, "/teams", map[string]any{
+	return c.callJSON(ctx, http.MethodPost, "/teams", map[string]any{
 		"name":         spec.Name,
 		"display_name": spec.DisplayName,
 		"type":         teamType,
 	})
+}
+
+func (c *MattermostChatHost) EnsureTeam(ctx context.Context, spec ChannelTeamSpec) (map[string]any, error) {
+	team, err := c.CreateTeam(ctx, spec)
 	if err != nil {
 		team, err = c.existing(ctx, err, "/teams/name/"+url.PathEscape(spec.Name))
 	}
@@ -301,36 +310,129 @@ func (c *MattermostChatHost) EnsureUser(ctx context.Context, spec ChannelUserSpe
 }
 
 func (c *MattermostChatHost) EnsureBot(ctx context.Context, spec ChannelBotSpec) (map[string]any, error) {
-	created, err := c.callJSON(ctx, http.MethodPost, "/bots", map[string]any{
+	created, createErr := c.callJSON(ctx, http.MethodPost, "/bots", map[string]any{
 		"username":     spec.Username,
 		"display_name": spec.DisplayName,
 		"description":  spec.Description,
 	})
-	path := "/users/username/" + url.PathEscape(spec.Username)
-	if err != nil {
-		bot, err := c.existing(ctx, err, path)
-		return identified("bot", bot, err)
-	}
-	if userID, _ := created["user_id"].(string); userID != "" {
+	if userID, _ := created["user_id"].(string); createErr == nil && userID != "" {
 		created["id"] = userID
 		return created, nil
 	}
-	bot, err := c.find(ctx, path)
-	return identified("bot", bot, err)
+	existing, err := c.callJSON(ctx, http.MethodGet, "/users/username/"+url.PathEscape(spec.Username), nil)
+	if err != nil {
+		return nil, err
+	}
+	id, _ := existing["id"].(string)
+	if id == "" {
+		if createErr == nil {
+			createErr = errors.New("no user_id returned")
+		}
+		return nil, fmt.Errorf("mm cannot create or adopt bot %s: %w", spec.Username, createErr)
+	}
+	if existing["is_bot"] != true {
+		return nil, fmt.Errorf("mm username %s is taken by a user that is not a bot - refusing to adopt", spec.Username)
+	}
+	if deleteAt, _ := existing["delete_at"].(float64); deleteAt > 0 {
+		if _, err := c.callJSON(ctx, http.MethodPut, "/users/"+url.PathEscape(id)+"/active", map[string]any{"active": true}); err != nil {
+			return nil, err
+		}
+	}
+	return existing, nil
 }
 
-func (c *MattermostChatHost) EnsureChannel(ctx context.Context, spec ChannelSpec) (map[string]any, error) {
+var ErrChatChannelNameInUse = errors.New("mattermost channel name is in use")
+
+func retiredChannelName(name string, nowMs int64) string {
+	suffix := "-x" + strconv.FormatInt(nowMs/1000, 36)
+	return name[:min(len(name), 64-len(suffix))] + suffix
+}
+
+func (c *MattermostChatHost) createPrivateChannel(ctx context.Context, teamID, name, displayName string) (string, error) {
+	ch, err := c.callJSON(ctx, http.MethodPost, "/channels", map[string]any{
+		"team_id":      teamID,
+		"name":         name,
+		"display_name": displayName,
+		"type":         "P",
+	})
+	if err != nil {
+		return "", err
+	}
+	id, _ := ch["id"].(string)
+	if id == "" {
+		return "", errors.New("mm returned no channel id")
+	}
+	return id, nil
+}
+
+func isChannelNameTaken(err error) bool {
+	var refused *ChatHostError
+	return errors.As(err, &refused) && refused.Status == http.StatusBadRequest && strings.Contains(refused.Detail, "save_channel.exists")
+}
+
+func (c *MattermostChatHost) releaseArchivedChannelName(ctx context.Context, teamID, name string, nowMs int64) (string, error) {
+	existing, err := c.find(ctx, "/teams/"+url.PathEscape(teamID)+"/channels/name/"+url.PathEscape(name)+"?include_deleted=true")
+	if err != nil {
+		return "", err
+	}
+	if existing == nil {
+		return "absent", nil
+	}
+	if deleteAt, _ := existing["delete_at"].(float64); deleteAt <= 0 {
+		return "live", nil
+	}
+	id, _ := existing["id"].(string)
+	path := "/channels/" + url.PathEscape(id)
+	if _, err := c.callJSON(ctx, http.MethodPost, path+"/restore", nil); err != nil {
+		return "", err
+	}
+	if _, err := c.callJSON(ctx, http.MethodPut, path+"/patch", map[string]any{"name": retiredChannelName(name, nowMs)}); err != nil {
+		_, _ = c.callJSON(ctx, http.MethodDelete, path, nil)
+		return "", err
+	}
+	if _, err := c.callJSON(ctx, http.MethodDelete, path, nil); err != nil {
+		return "", err
+	}
+	return "released", nil
+}
+
+func (c *MattermostChatHost) CreateFreshPrivateChannel(ctx context.Context, teamID, name, displayName string) (string, error) {
+	id, err := c.createPrivateChannel(ctx, teamID, name, displayName)
+	if err == nil || !isChannelNameTaken(err) {
+		return id, err
+	}
+	release, releaseErr := c.releaseArchivedChannelName(ctx, teamID, name, time.Now().UnixMilli())
+	switch {
+	case releaseErr != nil:
+		return "", releaseErr
+	case release == "live":
+		return "", fmt.Errorf("%w: mattermost channel %s is already in use on team %s", ErrChatChannelNameInUse, name, teamID)
+	case release == "absent":
+		return "", err
+	}
+	return c.createPrivateChannel(ctx, teamID, name, displayName)
+}
+
+func (c *MattermostChatHost) FindChannelByName(ctx context.Context, teamID, name string) (map[string]any, error) {
+	return c.find(ctx, "/teams/"+url.PathEscape(teamID)+"/channels/name/"+url.PathEscape(name))
+}
+
+func (c *MattermostChatHost) CreateChannel(ctx context.Context, spec ChannelSpec) (map[string]any, error) {
 	chType := "O"
 	if spec.Private {
 		chType = "P"
 	}
-	ch, err := c.callJSON(ctx, http.MethodPost, "/channels", map[string]any{
+	return c.callJSON(ctx, http.MethodPost, "/channels", map[string]any{
 		"team_id":      spec.TeamID,
 		"name":         spec.Name,
 		"display_name": spec.DisplayName,
 		"type":         chType,
 		"purpose":      spec.Purpose,
 	})
+}
+
+func (c *MattermostChatHost) EnsureChannel(ctx context.Context, spec ChannelSpec) (map[string]any, error) {
+	ch, err := c.CreateChannel(ctx, spec)
 	if err == nil {
 		return identified("channel", ch, nil)
 	}
