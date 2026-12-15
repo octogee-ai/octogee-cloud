@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/logging"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/metrics"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawrpc"
@@ -972,7 +973,7 @@ func IsOpenClawControlHTTPResource(originalURL, gatewayID string) bool {
 	if u.Path[len(inboundBase):] == "/__openclaw__/assistant-media" {
 		q := u.Query()
 		sources := q["source"]
-		return len(q) == 1 && len(sources) == 1 && len(sources[0]) > 0 && len(sources[0]) <= 8192
+		return len(q) == 1 && len(sources) == 1 && len(sources[0]) > 0 && jstext.Length(sources[0]) <= 8192
 	}
 	return false
 }
