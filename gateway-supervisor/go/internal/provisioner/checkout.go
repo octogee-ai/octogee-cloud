@@ -1,6 +1,7 @@
 package provisioner
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -23,6 +24,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/octoproject"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/workspacegit"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/workspacelease"
 )
 
@@ -200,7 +202,7 @@ func (l *LifecycleService) ensureWorkspaceRepo(ctx context.Context, snap *Broker
 			return errors.New("invalid project slug")
 		}
 		dest := filepath.Join(dir, "projects", p.ProjectSlug)
-		if err := l.ensureCheckout(ctx, slug, dest, p); errors.Is(err, errCheckoutSourceChanged) {
+		if err := l.ensureCheckout(ctx, slug, dest, p); errors.Is(err, errCheckoutSourceChanged) || errors.Is(err, errCheckoutNotAdopted) {
 			if l.Log != nil {
 				l.Log(fmt.Sprintf("[add:%s/%s] ✖ project clone failed: %v", slug, p.ProjectSlug, err))
 			}
@@ -226,6 +228,10 @@ const (
 )
 
 var errCheckoutSourceChanged = errors.New("checkout source changed")
+
+var errCheckoutNotAdopted = errors.New("GitHub checkout not adopted")
+
+var errUnadoptable = errors.New("checkout metadata cannot be adopted")
 var trustReceipt = regexp.MustCompile(`^octogee-customer-git-v3\n(?:gitea|github):[^\n]+\n$`)
 
 func readCheckoutFile(path string) string {
@@ -363,10 +369,11 @@ func (l *LifecycleService) ensureCheckout(ctx context.Context, slug, dir string,
 		if switchFrom != "" {
 			reason = fmt.Sprintf("%s/%s: checkout source changed from %s", slug, p.ProjectSlug, switchFrom)
 		} else if info, err := os.Lstat(pointer); err == nil && info.IsDir() {
-			if cloneOrigin(filepath.Join(pointer, "config")) == remote {
-				return l.adoptGithubCheckout(slug, dir, target, remote, []byte(receipt))
+			err := l.adoptGithubCheckout(slug, dir, target, remote, []byte(receipt))
+			if !errors.Is(err, errUnadoptable) {
+				return err
 			}
-			reason = fmt.Sprintf("%s/%s: checkout carries its own .git for another origin", slug, p.ProjectSlug)
+			reason = fmt.Sprintf("%s/%s: %v", slug, p.ProjectSlug, err)
 		}
 		if reason != "" {
 			if err := l.switchGithubCheckout(ctx, slug, p.ProjectSlug, dir, target, remote, []byte(receipt), reason); err != nil {
@@ -454,13 +461,8 @@ func (l *LifecycleService) ensureCheckout(ctx context.Context, slug, dir string,
 		}
 	}
 	if github && checkpoint == nil {
-		if err := l.cloneGithub(ctx, slug, p.ProjectSlug, dir); err != nil {
+		if err := l.cloneAndAdoptGithub(ctx, slug, p.ProjectSlug, dir, target, remote, []byte(receipt)); err != nil {
 			return err
-		}
-		if info, err := os.Lstat(pointer); err == nil && info.IsDir() {
-			if err := l.adoptGithubCheckout(slug, dir, target, remote, []byte(receipt)); err != nil {
-				return err
-			}
 		}
 	} else if err := l.cloneGitea(ctx, slug, dir, target, remote, []byte(receipt), checkpoint, token, heal); err != nil {
 		return err
@@ -512,10 +514,39 @@ func cloneOrigin(config string) string {
 	return url
 }
 
+func (l *LifecycleService) checkoutSizeLimit() int64 {
+	if max, err := strconv.ParseInt(l.LookupEnv("OCTOGEE_WORKSPACE_REPO_MAX_BYTES"), 10, 64); err == nil && max > 0 {
+		return max
+	}
+	return 256 << 20
+}
+
 func (l *LifecycleService) adoptGithubCheckout(slug, dir, target, remote string, receipt []byte) error {
+	lease, err := workspacelease.Acquire(dir, l.CustomersDir)
+	if err != nil {
+		return fmt.Errorf("%w: %v", errCheckoutNotAdopted, err)
+	}
+	if lease == nil {
+		return fmt.Errorf("%w: project checkout is in use", errCheckoutNotAdopted)
+	}
+	defer lease.Release()
+	err = l.adoptGithubCheckoutLeased(slug, dir, target, remote, receipt)
+	if err != nil && !errors.Is(err, errUnadoptable) {
+		return fmt.Errorf("%w: %v", errCheckoutNotAdopted, err)
+	}
+	return err
+}
+
+func (l *LifecycleService) adoptGithubCheckoutLeased(slug, dir, target, remote string, receipt []byte) error {
 	local := filepath.Join(dir, ".git")
 	if cloneOrigin(filepath.Join(local, "config")) != remote {
-		return fmt.Errorf("GitHub checkout origin is not %s", remote)
+		return fmt.Errorf("%w: its .git does not name %s", errUnadoptable, remote)
+	}
+	if entry, err := workspacegit.UnsafeMetadataEntry(dir, local); err != nil || entry != "" {
+		return fmt.Errorf("%w: its .git carries %s", errUnadoptable, cmp.Or(entry, "unreadable metadata"))
+	}
+	if err := checkCheckoutSize(l.checkoutSizeLimit(), dir); err != nil {
+		return fmt.Errorf("%w: %v", errUnadoptable, err)
 	}
 	if err := l.metadataDirectories(slug, target); err != nil {
 		return err
@@ -560,10 +591,25 @@ func (l *LifecycleService) switchGithubCheckout(ctx context.Context, slug, proje
 	if err != nil {
 		return err
 	}
+	return l.cloneAndAdoptGithub(ctx, slug, project, dir, target, remote, receipt)
+}
+
+func (l *LifecycleService) cloneAndAdoptGithub(ctx context.Context, slug, project, dir, target, remote string, receipt []byte) error {
 	if err := l.cloneGithub(ctx, slug, project, dir); err != nil {
 		return err
 	}
-	return l.adoptGithubCheckout(slug, dir, target, remote, receipt)
+	if info, err := os.Lstat(filepath.Join(dir, ".git")); err != nil || !info.IsDir() {
+		return nil
+	}
+	err := l.adoptGithubCheckout(slug, dir, target, remote, receipt)
+	if errors.Is(err, errUnadoptable) {
+		reason := fmt.Sprintf("%s/%s: brokered clone %v", slug, project, err)
+		if aside := l.setCheckoutAside(slug, project, dir, reason); aside != nil {
+			return errors.Join(fmt.Errorf("%w: %v", errCheckoutNotAdopted, err), aside)
+		}
+		return fmt.Errorf("%w: %v", errCheckoutNotAdopted, err)
+	}
+	return err
 }
 
 func (l *LifecycleService) switchCheckout(ctx context.Context, slug, project, dir, target, remote string, receipt []byte, checkpoint []string, token *giteabroker.HTTPToken) (err error) {
@@ -659,11 +705,7 @@ func (l *LifecycleService) cloneGitea(ctx context.Context, slug, dir, target, re
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("clone failed: %w", err)
 	}
-	limit := int64(256 << 20)
-	if max, err := strconv.ParseInt(l.LookupEnv("OCTOGEE_WORKSPACE_REPO_MAX_BYTES"), 10, 64); err == nil && max > 0 {
-		limit = max
-	}
-	if err := checkCheckoutSize(limit, stage, meta); err != nil {
+	if err := checkCheckoutSize(l.checkoutSizeLimit(), stage, meta); err != nil {
 		return err
 	}
 	if err := atomicfile.ReplaceFileAtomically(filepath.Join(meta, "config"), checkoutConfig(slug, remote, branch), 0600); err != nil {

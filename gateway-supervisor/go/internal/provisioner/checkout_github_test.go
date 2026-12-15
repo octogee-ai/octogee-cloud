@@ -6,14 +6,18 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/workspacelease"
 )
 
 type githubFixture struct {
 	*healFixture
 	app   string
 	calls atomic.Int32
+	fail  atomic.Bool
 }
 
 func newGithubFixture(t *testing.T) *githubFixture {
@@ -22,6 +26,10 @@ func newGithubFixture(t *testing.T) *githubFixture {
 	g.app = filepath.Join(g.workspace, "projects", "app")
 	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		g.calls.Add(1)
+		if g.fail.Load() {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
 		var body map[string]string
 		if r.URL.Path != "/internal/connectors/github/clone" || json.NewDecoder(r.Body).Decode(&body) != nil || body["builderSlug"] != "alice" || body["projectSlug"] != "app" {
 			w.WriteHeader(http.StatusForbidden)
@@ -155,4 +163,128 @@ func TestChangedGithubSourceSwitchesThroughTheBroker(t *testing.T) {
 		t.Fatalf("broker calls: %d", g.calls.Load())
 	}
 	g.assertCanonical(t, "other")
+}
+
+func (g *githubFixture) localClone(t *testing.T, origin string) {
+	t.Helper()
+	g.mountWorkspace(t)
+	g.git(filepath.Dir(g.app), "clone", "-q", g.fixture, g.app)
+	g.git(g.app, "remote", "set-url", "origin", origin)
+	writeFile(t, filepath.Join(g.app, "local"), "local work")
+}
+
+func (g *githubFixture) assertUnadopted(t *testing.T) {
+	t.Helper()
+	if _, err := os.Lstat(g.l.metadataPath("alice", "app")); !os.IsNotExist(err) {
+		t.Fatal("checkout metadata was adopted")
+	}
+	if data, _ := os.ReadFile(filepath.Join(g.app, "local")); string(data) != "local work" {
+		t.Fatal("checkout was not left in place")
+	}
+}
+
+func (g *githubFixture) assertProjectFailed(t *testing.T, want string) {
+	t.Helper()
+	for _, line := range g.logs {
+		if strings.Contains(line, "project clone failed") && strings.Contains(line, want) {
+			return
+		}
+	}
+	t.Fatalf("no project failure naming %q: %v", want, g.logs)
+}
+
+func TestGithubCheckoutWithIndirectMetadataIsSetAsideNotAdopted(t *testing.T) {
+	for name, plant := range map[string]func(t *testing.T, git string){
+		"alternates": func(t *testing.T, git string) {
+			writeFile(t, filepath.Join(git, "objects", "info", "alternates"), "/elsewhere/objects\n")
+		},
+		"symlink": func(t *testing.T, git string) {
+			if err := os.Symlink("/elsewhere", filepath.Join(git, "refs", "elsewhere")); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := newGithubFixture(t)
+			g.localClone(t, "https://github.com/Octo-Org/app.git")
+			plant(t, filepath.Join(g.app, ".git"))
+			g.checkout(t)
+			if aside := g.setAside(t); len(aside) != 1 {
+				t.Fatalf("checkout with indirect metadata not set aside: %v", aside)
+			}
+			g.assertCanonical(t, "app")
+		})
+	}
+}
+
+func TestOversizedGithubCheckoutIsNotAdopted(t *testing.T) {
+	g := newGithubFixture(t)
+	g.mountWorkspace(t)
+	lookup := g.l.LookupEnv
+	g.l.LookupEnv = func(k string) string {
+		if k == "OCTOGEE_WORKSPACE_REPO_MAX_BYTES" {
+			return "64"
+		}
+		return lookup(k)
+	}
+	if err := g.l.ensureCheckout(t.Context(), "alice", g.app, g.snap.Projects[0]); err == nil {
+		t.Fatal("oversized checkout adopted")
+	}
+	if _, err := os.Lstat(g.l.metadataPath("alice", "app")); !os.IsNotExist(err) {
+		t.Fatal("oversized checkout metadata adopted")
+	}
+}
+
+func TestGithubCheckoutInUseIsNotAdopted(t *testing.T) {
+	g := newGithubFixture(t)
+	g.localClone(t, "https://github.com/Octo-Org/app.git")
+	lease, err := workspacelease.Acquire(g.app, g.l.CustomersDir)
+	if err != nil || lease == nil {
+		t.Fatal("lease", err)
+	}
+	g.mount(t)
+	g.assertProjectFailed(t, "in use")
+	g.assertUnadopted(t)
+	lease.Release()
+	g.checkout(t)
+	g.assertCanonical(t, "app")
+}
+
+func TestGithubSwitchFailuresStayWithTheProject(t *testing.T) {
+	t.Run("checkout in use", func(t *testing.T) {
+		g := newGithubFixture(t)
+		g.localClone(t, "https://github.com/Octo-Org/elsewhere.git")
+		lease, err := workspacelease.Acquire(g.app, g.l.CustomersDir)
+		if err != nil || lease == nil {
+			t.Fatal("lease", err)
+		}
+		defer lease.Release()
+		g.mount(t)
+		g.assertProjectFailed(t, "in use")
+		g.assertUnadopted(t)
+	})
+	t.Run("not the configured owner", func(t *testing.T) {
+		g := newGithubFixture(t)
+		g.localClone(t, "https://github.com/Octo-Org/elsewhere.git")
+		g.l.BuilderSlug = "bob"
+		g.mount(t)
+		g.assertProjectFailed(t, "configured owner")
+		g.assertUnadopted(t)
+	})
+	t.Run("broker fails after the tree is set aside", func(t *testing.T) {
+		g := newGithubFixture(t)
+		g.localClone(t, "https://github.com/Octo-Org/elsewhere.git")
+		g.fail.Store(true)
+		g.mount(t)
+		g.assertProjectFailed(t, "GitHub clone broker returned 502")
+		if _, err := os.Lstat(g.app); !os.IsNotExist(err) {
+			t.Fatal("project directory present after a failed clone")
+		}
+		g.fail.Store(false)
+		g.checkout(t)
+		g.assertCanonical(t, "app")
+		if aside := g.setAside(t); len(aside) != 1 {
+			t.Fatalf("set-aside trees: %v", aside)
+		}
+	})
 }
