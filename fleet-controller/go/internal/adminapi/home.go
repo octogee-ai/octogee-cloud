@@ -53,7 +53,9 @@ func (q allocationRequest) prepare(ctx context.Context, deps *ServerDeps, dry bo
 		if !valid || capacity <= 0 || computer["runtime"] != "gce-vm" || profile["sizingTier"] != q.tier || profile["isolation"] != "isolated" {
 			return conflict()
 		}
-		if !dry && !prepared {
+		// A pending scheduler retirement ties the home to a specific guest.
+		// Planning must run the same read-only custody check as preparation.
+		if !prepared && (!dry || u.Fences.PendingNativeSchedulerRetirement != nil) {
 			if deps.VerifyHome == nil {
 				return nil, leaseConflict("home inventory unavailable")
 			}

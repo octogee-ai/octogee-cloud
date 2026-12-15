@@ -56,7 +56,11 @@ func FrozenReturn(ctx context.Context, tx *platformstate.Store, root *platformst
 	found := false
 	for i := range ops {
 		op := &ops[i]
-		if op.CutoverCommittedAt == nil || *op.CutoverCommittedAt != ack || op.Input["fromGatewayId"] != root.GatewayID {
+		if op.CutoverCommittedAt == nil || op.Input["fromGatewayId"] != root.GatewayID {
+			continue
+		}
+		legacy := !stopped && *op.CutoverCommittedAt > ack && owner.Fences.PendingNativeSchedulerRetirement["returnOperationId"] == op.ID
+		if *op.CutoverCommittedAt != ack && !legacy {
 			continue
 		}
 		if stopped {
@@ -78,10 +82,15 @@ func FrozenReturn(ctx context.Context, tx *platformstate.Store, root *platformst
 				return false, err
 			}
 		}
-		if found || op.StartedAt == nil || *op.StartedAt > ack || op.CompletedAt == nil || *op.CompletedAt < done || *op.CompletedAt > now || op.SchedulerHandoffReleased == nil || !*op.SchedulerHandoffReleased || !vmhealth.ReturnParkMatches(rt, op, owner) {
+		if found || op.StartedAt == nil || *op.StartedAt > ack || op.CompletedAt == nil || *op.CompletedAt < done || *op.CompletedAt > now || !legacy && (op.SchedulerHandoffReleased == nil || !*op.SchedulerHandoffReleased) || !vmhealth.ReturnParkMatches(rt, op, owner) {
 			return false, nil
 		}
-		if vmhealth.ReturnCheckpointBlocked(rt, op) {
+		if legacy {
+			valid, err := legacySuspendedReturn(ctx, tx, root, rt, owner, op, ack, done, now)
+			if err != nil || !valid {
+				return false, err
+			}
+		} else if vmhealth.ReturnCheckpointBlocked(rt, op) {
 			if !stopped {
 				return false, nil
 			}
