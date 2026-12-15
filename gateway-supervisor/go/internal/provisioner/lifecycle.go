@@ -1851,10 +1851,27 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 		}
 		secretsChanged = true
 	}
-	if secretsChanged {
-		if _, err := l.RPC.SecretsReload(ctx); err != nil {
+	if !secretsChanged {
+		return nil
+	}
+	reload, err := l.RPC.SecretsReload(ctx)
+	// Concurrent Shared mounts can supersede a reload with another config.patch.
+	// Follow the latest applied revision once, never during a fenced restore.
+	var wire *OpenclawWireError
+	if !l.Isolated && heldCurrent == nil && errors.As(err, &wire) && wire.Code == "rpc-error" && wire.ServerCode == "UNAVAILABLE" {
+		if _, err = waitAppliedConfig(ctx, l.RPC, true); err != nil {
 			return err
 		}
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		reload, err = l.RPC.SecretsReload(ctx)
+	}
+	if err != nil {
+		return err
+	}
+	if !reload.OK {
+		return errors.New("secrets.reload did not acknowledge success")
 	}
 	return nil
 }

@@ -126,10 +126,25 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store, cold bool) {
 		if err := d.observeVM(ctx, *after, rt); err == nil || guest.writes != 0 {
 			t.Fatal("operator stop superseded")
 		}
+		if stopped, err := db.FleetRegistry.Get(ctx, id); err != nil || stopped.VM["status"] != "TERMINATED" || stopped.VM["stopReason"] != nil {
+			t.Fatal("refused restart hid the stopped guest", err, stopped.VM)
+		}
 		check(db.Journal.PatchOperation(ctx, "pending-stop", map[string]any{"status": "failed", "completedAt": 160}, nil))
+		move := map[string]any{"id": "committed-move", "status": "running", "kind": "migrate-user", "createdAt": 150, "startedAt": 150, "cutoverCommittedAt": 155, "gatewayId": "shared-x", "inputUid": uid, "input": map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": id, "toGatewayId": "shared-x"}, "steps": []any{}}
+		check(db.Journal.CreateOperation(ctx, move))
+		if err := d.observeVM(ctx, *after, rt); err == nil || guest.writes != 0 {
+			t.Fatal("restarted a guest whose move already committed")
+		}
+		check(db.Journal.PatchOperation(ctx, "committed-move", map[string]any{"status": "failed", "completedAt": 160}, nil))
+		move["id"], move["cutoverCommittedAt"] = "unreadable-move", nil
+		check(db.Journal.CreateOperation(ctx, move))
+		if err := d.observeVM(ctx, *after, rt); err == nil || guest.writes != 0 {
+			t.Fatal("restarted a guest for a move whose state does not hold")
+		}
+		check(db.Journal.PatchOperation(ctx, "unreadable-move", map[string]any{"status": "failed", "completedAt": 160}, nil))
 		check(db.Gateways.PatchAssignment(ctx, id, uid, map[string]any{"state": "quiescing"}, nil))
 		if err := d.observeVM(ctx, *after, rt); err == nil || guest.writes != 0 {
-			t.Fatal("restart during migration")
+			t.Fatal("restarted a quiescing owner with no move")
 		}
 		check(db.Gateways.PatchAssignment(ctx, id, uid, map[string]any{"state": "serving"}, nil))
 		check(d.observeVM(ctx, *after, rt))
