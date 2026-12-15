@@ -62,11 +62,12 @@ func fixtureRegistry(t *testing.T, sha string) *registryAuthority {
 // models the pod being rescheduled (node preemption, eviction): the
 // Deployment starts a new pod from its unchanged template.
 type sharedGatewayWorkload struct {
-	mu        sync.Mutex
-	gw        string
-	podUID    string
-	images    recoveryMap
-	mutations int
+	mu                             sync.Mutex
+	gw                             string
+	podUID                         string
+	images                         recoveryMap
+	rsImages, depImages, podImages recoveryMap
+	mutations                      int
 	// Transient observations of the same pod.
 	notReady, listFails, surging, terminating, paused bool
 }
@@ -85,13 +86,25 @@ func (w *sharedGatewayWorkload) Request(_ context.Context, req kube.HTTPRequest)
 		return &kube.HTTPResponse{Status: 405, Body: []byte(`{}`)}, nil
 	}
 	yes := true
-	containers := []any{}
 	statuses := []any{}
-	for _, name := range []string{"gateway", "gateway-edge"} {
-		containers = append(containers, recoveryMap{"name": name, "image": w.images[name], "volumeMounts": []any{recoveryMap{"name": "data", "mountPath": "/home/node"}}})
-		statuses = append(statuses, recoveryMap{"name": name, "imageID": w.images[name], "ready": !w.notReady})
+	specOf := func(images recoveryMap) recoveryMap {
+		if images == nil {
+			images = w.images
+		}
+		containers := []any{}
+		for _, name := range []string{"gateway", "gateway-edge"} {
+			containers = append(containers, recoveryMap{"name": name, "image": images[name], "volumeMounts": []any{recoveryMap{"name": "data", "mountPath": "/home/node"}}})
+		}
+		return recoveryMap{"volumes": []any{recoveryMap{"name": "data", "emptyDir": recoveryMap{}}}, "containers": containers}
 	}
-	spec := recoveryMap{"volumes": []any{recoveryMap{"name": "data", "emptyDir": recoveryMap{}}}, "containers": containers}
+	podImages := w.podImages
+	if podImages == nil {
+		podImages = w.images
+	}
+	for _, name := range []string{"gateway", "gateway-edge"} {
+		statuses = append(statuses, recoveryMap{"name": name, "imageID": podImages[name], "ready": !w.notReady, "containerID": "containerd://" + name, "state": recoveryMap{"running": recoveryMap{}}})
+	}
+	spec := specOf(w.podImages)
 	rs := "octogee-gateway-" + w.gw + "-rs"
 	var body any
 	switch {
@@ -100,7 +113,7 @@ func (w *sharedGatewayWorkload) Request(_ context.Context, req kube.HTTPRequest)
 			return &kube.HTTPResponse{Status: 503, Body: []byte(`{"reason":"ServiceUnavailable"}`)}, nil
 		}
 		pod := func(uid string) kube.K8sObject {
-			return kube.K8sObject{Metadata: kube.ObjectMeta{Name: "pod-" + uid, Namespace: "fixture", UID: uid, ResourceVersion: "1", Labels: map[string]string{"gateway-id": w.gw, "gateway-instance": w.gw}, OwnerReferences: []kube.OwnerReference{{Kind: "ReplicaSet", Name: rs, UID: "rs-uid", Controller: &yes}}}, Spec: spec, Status: recoveryMap{"phase": "Running", "containerStatuses": statuses, "conditions": []any{recoveryMap{"type": "Ready", "status": "True"}}}}
+			return kube.K8sObject{Metadata: kube.ObjectMeta{Name: "pod-" + uid, Namespace: "fixture", UID: uid, ResourceVersion: "1", Labels: map[string]string{"gateway-id": w.gw, "gateway-instance": w.gw}, OwnerReferences: []kube.OwnerReference{{Kind: "ReplicaSet", Name: rs, UID: "rs-uid", Controller: &yes}}}, Spec: spec, Status: recoveryMap{"phase": "Running", "podIP": "10.0.0.9", "containerStatuses": statuses, "conditions": []any{recoveryMap{"type": "Ready", "status": "True"}}}}
 		}
 		current := pod(w.podUID)
 		if w.terminating {
@@ -112,9 +125,9 @@ func (w *sharedGatewayWorkload) Request(_ context.Context, req kube.HTTPRequest)
 		}
 		body = recoveryMap{"metadata": recoveryMap{"resourceVersion": "1"}, "items": items}
 	case strings.Contains(req.Path, "/replicasets/"):
-		body = kube.K8sObject{Metadata: kube.ObjectMeta{Name: rs, Namespace: "fixture", UID: "rs-uid", ResourceVersion: "1", OwnerReferences: []kube.OwnerReference{{Kind: "Deployment", Name: "octogee-gateway-" + w.gw, UID: "dep-uid", Controller: &yes}}}, Spec: recoveryMap{"replicas": 1, "template": recoveryMap{"spec": spec}}}
+		body = kube.K8sObject{Metadata: kube.ObjectMeta{Name: rs, Namespace: "fixture", UID: "rs-uid", ResourceVersion: "1", OwnerReferences: []kube.OwnerReference{{Kind: "Deployment", Name: "octogee-gateway-" + w.gw, UID: "dep-uid", Controller: &yes}}}, Spec: recoveryMap{"replicas": 1, "template": recoveryMap{"spec": specOf(w.rsImages)}}}
 	case strings.Contains(req.Path, "/deployments/"):
-		body = kube.K8sObject{Metadata: kube.ObjectMeta{Name: "octogee-gateway-" + w.gw, Namespace: "fixture", UID: "dep-uid", ResourceVersion: "1"}, Spec: recoveryMap{"replicas": 1, "paused": w.paused, "strategy": recoveryMap{"type": "RollingUpdate", "rollingUpdate": recoveryMap{"maxSurge": 1, "maxUnavailable": 0}}, "template": recoveryMap{"spec": spec}}}
+		body = kube.K8sObject{Metadata: kube.ObjectMeta{Name: "octogee-gateway-" + w.gw, Namespace: "fixture", UID: "dep-uid", ResourceVersion: "1"}, Spec: recoveryMap{"replicas": 1, "paused": w.paused, "strategy": recoveryMap{"type": "RollingUpdate", "rollingUpdate": recoveryMap{"maxSurge": 1, "maxUnavailable": 0}}, "template": recoveryMap{"spec": specOf(w.depImages)}}}
 	default:
 		return &kube.HTTPResponse{Status: 404, Body: []byte(`{"reason":"NotFound"}`)}, nil
 	}
