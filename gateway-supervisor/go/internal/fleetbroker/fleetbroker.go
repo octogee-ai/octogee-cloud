@@ -354,8 +354,9 @@ func (c *Client) postNoContent(ctx context.Context, routePath string, body any, 
 }
 
 type BuilderIdentityOptions struct {
-	NativeBoot         bool
-	DurableRebuildHeld bool
+	CompletedTargetMigrationID string
+	NativeBoot                 bool
+	DurableRebuildHeld         bool
 }
 
 func (c *Client) BuilderIdentity(ctx context.Context, opts BuilderIdentityOptions) (*identity.UserIdentity, error) {
@@ -366,6 +367,9 @@ func (c *Client) BuilderIdentity(ctx context.Context, opts BuilderIdentityOption
 	reqBody := map[string]any{"gatewayId": c.gatewayID}
 	if opts.NativeBoot {
 		reqBody["nativeBoot"] = true
+		if opts.CompletedTargetMigrationID != "" {
+			reqBody["completedTargetMigrationId"] = opts.CompletedTargetMigrationID
+		}
 	}
 	if opts.DurableRebuildHeld {
 		reqBody["durableRebuildHeld"] = true
