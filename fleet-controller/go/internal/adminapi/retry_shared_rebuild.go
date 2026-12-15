@@ -151,7 +151,12 @@ func sharedRetryAuthority(ctx context.Context, tx *platformstate.Store, op platf
 	if e != nil {
 		return e
 	}
-	if u == nil || !u.Admitted || !AccountAllowsInteractiveAccess(u) || ptrStringValue(u.Slug) != slug || u.Gateway == nil || u.Gateway.GatewayID != from || u.OpenClaw.ManagedBy == "operator" || u.OpenClaw.Status != "complete" || u.Fences.Migration != nil || u.Fences.RestoreFence != nil || u.Fences.SourceTransferFence != nil || u.Fences.ComputerRecovery != nil || u.Fences.RuntimeReset != nil || u.Fences.PendingNativeSchedulerRetirement != nil || u.ActivationLease["status"] != nil && u.ActivationLease["status"] != "parked" {
+	if u == nil || !u.Admitted || !AccountAllowsInteractiveAccess(u) || ptrStringValue(u.Slug) != slug || u.Gateway == nil || u.Gateway.GatewayID != from || u.OpenClaw.ManagedBy == "operator" || u.OpenClaw.Status != "complete" || u.Fences.Migration != nil || u.Fences.RestoreFence != nil || u.Fences.SourceTransferFence != nil || u.Fences.ComputerRecovery != nil || u.Fences.RuntimeReset != nil || u.ActivationLease["status"] != nil && u.ActivationLease["status"] != "parked" {
+		return conflict
+	}
+	// Only the repaired same-build path can preserve a parked Builder's
+	// receipt through live handoff. Durable retries still require no receipt.
+	if u.Fences.PendingNativeSchedulerRetirement != nil && (repairID == "" || u.ActivationLease["status"] != "parked" || u.ActivationLease["pendingDemand"] != nil) {
 		return conflict
 	}
 	ok, e := ConfirmedSchedulerRetirement(ctx, tx, *u)

@@ -35,6 +35,12 @@ func testRepairedSharedRetry(t *testing.T, d *deploymentReconciler, parent platf
 		return *op
 	}
 	gw, to := textField(parent.Input, "fromGatewayId"), textField(parent.Input, "toGatewayId")
+	uid, slug := textField(parent.Input, "uid"), textField(parent.Input, "userSlug")
+	check(db.Users.SetActivationLease(ctx, uid, recoveryMap{"status": "parked", "generation": 1, "leaseId": "repaired-lease", "targetGatewayId": "gw-parked-" + slug}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
+	before := seedParkedReplacement(t, db, adminapi.PlacementMove{UID: uid, Slug: slug, From: gw}, func() {
+		retry("?dryRun=true", 409)
+	})
+	retry("?dryRun=true", 409) // An ordinary cross-build retry still refuses a receipt.
 	src, dst := pods[0], pods[1]
 	src.ObservedGatewayImage, src.ObservedEdgeImage = dst.ObservedGatewayImage, dst.ObservedEdgeImage
 	scaler, e := db.ControllerState.GetSharedPoolScaler(ctx)
@@ -100,7 +106,7 @@ func testRepairedSharedRetry(t *testing.T, d *deploymentReconciler, parent platf
 		t.Fatal("old source image or replacement destination accepted")
 	}
 	probe := errors.New("rollback negative fixture")
-	for _, field := range []string{"receipt", "assignment", "transfer"} {
+	for _, field := range []string{"receipt", "assignment", "transfer", "pending demand", "missing lease"} {
 		err := db.Transaction(ctx, platformstate.TransactionOptions{Label: "test.retry-proof"}, func(tx *platformstate.Store) error {
 			switch field {
 			case "assignment":
@@ -108,7 +114,11 @@ func testRepairedSharedRetry(t *testing.T, d *deploymentReconciler, parent platf
 			case "transfer":
 				check(tx.ScheduleTransfers.Create(ctx, platformstate.ScheduleTransfer{UID: s.Request.UID, MigrationID: s.Request.MigrationID, Slug: s.Request.Slug, SourceGatewayID: gw, TargetGatewayID: to, SnapshotAt: at, Records: []any{}, Skipped: []any{}}))
 			case "receipt":
-				check(tx.Users.SetFence(ctx, s.Request.UID, "pendingNativeSchedulerRetirement", recoveryMap{"uid": s.Request.UID}, "absent"))
+				check(tx.Users.SetFence(ctx, s.Request.UID, "pendingNativeSchedulerRetirement", recoveryMap{"uid": s.Request.UID}, before.Fences.PendingNativeSchedulerRetirement))
+			case "pending demand":
+				check(tx.Users.SetActivationLease(ctx, uid, recoveryMap{"status": "parked", "generation": 1, "leaseId": "repaired-lease", "targetGatewayId": "gw-parked-" + slug, "pendingDemand": recoveryMap{"requestedAt": at}}, platformstate.ActivationLeaseFence{}))
+			case "missing lease":
+				check(tx.Users.SetActivationLease(ctx, uid, platformstate.Clear, platformstate.ActivationLeaseFence{}))
 			}
 			if err := verifyRepairedRetry(ctx, tx, s, src, dst, at); err == nil {
 				t.Fatalf("accepted changed %s", field)
@@ -143,6 +153,11 @@ func testRepairedSharedRetry(t *testing.T, d *deploymentReconciler, parent platf
 	check(db.Journal.PatchOperation(ctx, id, recoveryMap{"sourceRuntimeRecovery": receipt}, opFence(read(id))))
 	if err := sm.Run(ctx, child); !errors.Is(err, stop) {
 		t.Fatalf("handoff not claimed: %v", err)
+	}
+	after, e := db.Users.Get(ctx, uid)
+	check(e)
+	if !reflect.DeepEqual(after.Fences.PendingNativeSchedulerRetirement, before.Fences.PendingNativeSchedulerRetirement) || !reflect.DeepEqual(before.ActivationLease, after.ActivationLease) {
+		t.Fatal("changed parked Builder custody")
 	}
 	if read(child.ID).Output["sharedMoveVersion"] != "1" || !reflect.DeepEqual(parent, read(parent.ID)) {
 		t.Fatal("handoff replaced prior history")
