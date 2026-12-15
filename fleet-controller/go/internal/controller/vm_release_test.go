@@ -32,7 +32,7 @@ func (m *vmChartTransport) Request(_ context.Context, req kube.HTTPRequest) (*ku
 	return nil, context.Canceled
 }
 
-func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store) {
+func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store, cold bool) {
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("requires Helm")
 	}
@@ -106,6 +106,10 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store) {
 	check(err)
 	if after.LiveRelease == nil || *after.LiveRelease != 2 || rt.Release != 2 {
 		t.Fatal("release did not advance")
+	}
+	if cold {
+		testRetainedGuest(t, &d, payload, rt.VM, true)
+		return
 	}
 	t.Run("preemption", func(t *testing.T) {
 		check := func(err error) {
@@ -261,7 +265,7 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store) {
 
 	})
 	t.Run("admission", func(t *testing.T) { testDetachedAdmission(t, &d, payload) })
-	t.Run("prewarm", func(t *testing.T) { testRetainedGuest(t, &d, payload, rt.VM) })
+	t.Run("prewarm", func(t *testing.T) { testRetainedGuest(t, &d, payload, rt.VM, false) })
 	for _, slug := range []string{"echo", "retained", "spot", "detached", "rearmed", "replaced", "interruption", "expired", "expiredimage"} {
 		t.Run(slug, func(t *testing.T) { verifyFirstBoot(t, &d, payload, checks, slug) })
 	}

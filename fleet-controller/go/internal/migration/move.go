@@ -18,7 +18,7 @@ import (
 type SharedMove struct {
 	VM               compute.VmClient
 	ProveReplacement func(context.Context, MoveState, surge.SurgePod) error
-	Park             func(context.Context, MoveState, bool, func(context.Context) error) error
+	Park             func(context.Context, MoveState, *compute.GuestDisks, func(context.Context) error) error
 	Worker           TransferWorker
 	Source, Target   surge.SurgePod
 	CheckPair        func(context.Context, MoveState) error
@@ -29,6 +29,7 @@ type moveSession struct {
 	MoveState
 	phase   string
 	retired bool
+	stopped *compute.GuestDisks
 }
 
 const (

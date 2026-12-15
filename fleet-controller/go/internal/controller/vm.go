@@ -199,7 +199,8 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 		if err != nil {
 			return err
 		}
-		if owner != nil && owner.ActivationLease["status"] == "provisioning" && owner.ActivationLease["targetGatewayId"] == root.GatewayID {
+		if owner != nil && (rt.VM["status"] == "SUSPENDED" || owner.Fences.PendingNativeSchedulerRetirement != nil) &&
+			owner.ActivationLease["status"] == "provisioning" && owner.ActivationLease["targetGatewayId"] == root.GatewayID {
 			return d.wakeRetained(ctx, root, rt, vm, owner)
 		}
 	}

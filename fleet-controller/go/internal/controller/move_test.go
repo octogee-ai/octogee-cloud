@@ -878,7 +878,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 			guest := &returnVM{warmVM{testVM: testVM{state: compute.VmDescription{ID: returnID, Name: "fixture", Zone: "zone", Status: "RUNNING", InternalIP: "10.0.0.2", Metadata: map[string]string{"gateway-id": from, "octogee-owner-uid": uid}}}, disks: compute.GuestDisks{Home: disk, BootImageID: "21", BootDiskID: "22"}}}
 			d := deploymentReconciler{store: db, vm: guest, now: time.Now}
 			parked := false
-			sm.Park = func(ctx context.Context, s migration.MoveState, stop bool, check func(context.Context) error) error {
+			sm.Park = func(ctx context.Context, s migration.MoveState, stop *compute.GuestDisks, check func(context.Context) error) error {
 				if s.Operation.CutoverCommittedAt == nil || sends["activate"] != 0 ||
 					!fallback && (sends["retire"] != 1 || sends["unmount-"+from] != 1) ||
 					fallback && (sends["retire"] != 2 || sends["unmount-"+from] != 0) {

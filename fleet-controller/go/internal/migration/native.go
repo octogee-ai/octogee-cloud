@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
@@ -96,7 +98,11 @@ func (m *moveSession) nativeTransition(ctx context.Context, tx *platformstate.St
 		park := map[string]any{"parked": "suspended"}
 		if m.phase == stopNativeStep {
 			vm["status"] = "TERMINATED"
+			if m.stopped == nil || !instanceNumber.MatchString(m.stopped.BootDiskID) || !instanceNumber.MatchString(m.stopped.BootImageID) {
+				return refuse
+			}
 			park = nativeSourceIdentity(rt, &m.User)
+			park["bootDiskId"], park["bootImageId"] = m.stopped.BootDiskID, m.stopped.BootImageID
 			park["parked"], park["stopReason"] = "stopped", "live source cleanup failed after retry"
 		}
 		if err := tx.Gateways.PatchRoot(ctx, in.From, map[string]any{"desiredStatus": "paused", "updatedAt": now, "updatedBy": in.OperationID}, &platformstate.GatewayRootFence{Revision: m.MoveState.Source.Revision}); err != nil {
@@ -129,6 +135,15 @@ func (m *moveSession) nativeTransition(ctx context.Context, tx *platformstate.St
 		}
 	}
 	return nil
+}
+
+// Operator-managed computers have a different reuse contract. They cannot
+// settle a deferred scheduler retirement through a Builder activation.
+func (m *moveSession) canStopReturn() bool {
+	return m.Operation.Input["source"] == "builder-activation-lease" &&
+		m.User.OpenClaw.ManagedBy != "operator" && m.Request.ReturnLease != "" &&
+		!strings.HasPrefix(m.Request.ReturnLease, "operator-") && m.User.ActivationLease["status"] == "returning" &&
+		m.User.ActivationLease["returnOperationId"] == m.Operation.ID
 }
 
 func (m *moveSession) native(ctx context.Context, src, dst surge.MoveEndpoint) error {
@@ -186,6 +201,9 @@ func (m *moveSession) native(ctx context.Context, src, dst surge.MoveEndpoint) e
 		}
 		next = parkNativeStep
 		if err != nil {
+			if !m.canStopReturn() {
+				return err
+			}
 			if err := m.check(ctx); err != nil {
 				return err
 			}
@@ -197,10 +215,13 @@ func (m *moveSession) native(ctx context.Context, src, dst surge.MoveEndpoint) e
 			return m.advance(ctx, stopNativeStep, nil)
 		}
 	case parkNativeStep, stopNativeStep:
-		if m.phase == stopNativeStep && !confirmedStop(m.Operation) {
+		if m.phase == stopNativeStep && (!m.canStopReturn() || !confirmedStop(m.Operation)) {
 			return errors.New("missing repeated native cleanup failure")
 		}
-		err = m.Park(ctx, m.MoveState, m.phase == stopNativeStep, m.check)
+		if m.phase == stopNativeStep {
+			m.stopped = &compute.GuestDisks{}
+		}
+		err = m.Park(ctx, m.MoveState, m.stopped, m.check)
 		next = restoreStep
 	case restoreStep:
 		if m.MoveState.Source.DesiredStatus != "paused" || m.Operation.CutoverCommittedAt == nil {

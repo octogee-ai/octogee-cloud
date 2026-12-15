@@ -12,6 +12,24 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
 
+// Include the boot disk in the return proof even when there was no previous
+// prewarm, and keep the same pin across failed installations and retries.
+func (d *deploymentReconciler) verifyStoppedDisks(ctx context.Context, owner *platformstate.PlatformUserRecord, proof compute.GuestDisks) error {
+	id := textField(owner.Fences.PendingNativeSchedulerRetirement, "returnOperationId")
+	op, err := d.store.Journal.GetOperation(ctx, id)
+	if err != nil {
+		return err
+	}
+	if op != nil && value(op.InputUID) == owner.UID && op.Status == "succeeded" {
+		park := nestedMap(op.Output, "nativeSourcePark")
+		if park["parked"] == "stopped" && park["bootDiskId"] == proof.BootDiskID && park["bootImageId"] == proof.BootImageID &&
+			park["homeDiskId"] == proof.Home["id"] && park["homeDiskSource"] == proof.Home["source"] {
+			return nil
+		}
+	}
+	return errors.New("stopped return disks changed")
+}
+
 func (d *deploymentReconciler) wakeRetained(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, vm *compute.VmDescription, owner *platformstate.PlatformUserRecord) error {
 	id, uid := root.GatewayID, value(root.OwnerUID)
 	refuse := errors.New("retained guest custody changed before resumption")
@@ -45,6 +63,11 @@ func (d *deploymentReconciler) wakeRetained(ctx context.Context, root platformst
 	}
 	if !guestID.MatchString(proof.BootDiskID) || !guestID.MatchString(proof.BootImageID) || !guestID.MatchString(textField(proof.Home, "id")) || proof.Home["id"] != owner.Home.HomeDisk["id"] || proof.Home["source"] != owner.Home.HomeDisk["source"] {
 		return refuse
+	}
+	if stopped {
+		if err := d.verifyStoppedDisks(ctx, owner, proof); err != nil {
+			return err
+		}
 	}
 	history, err := d.store.Journal.ListOperationsForUID(ctx, uid, "prewarm-gateway", []string{"succeeded"})
 	if err != nil {

@@ -117,13 +117,13 @@ func (s *fleetSnapshot) publishReleases(ctx context.Context, deps *ServerDeps) {
 }
 
 type releaseWork struct {
-	byGateway, byOwner          map[string]platformstate.OperationRecord
-	serving                     map[string][]platformstate.GatewayAssignment
-	assigned, shared, replacing map[string]bool
+	byGateway, byOwner                   map[string]platformstate.OperationRecord
+	serving                              map[string][]platformstate.GatewayAssignment
+	assigned, shared, replacing, stopped map[string]bool
 }
 
 func (s *fleetSnapshot) assess(ctx context.Context, tx *platformstate.Store) error {
-	w := releaseWork{byGateway: map[string]platformstate.OperationRecord{}, byOwner: map[string]platformstate.OperationRecord{}, serving: map[string][]platformstate.GatewayAssignment{}, assigned: map[string]bool{}, shared: map[string]bool{}, replacing: map[string]bool{}}
+	w := releaseWork{stopped: map[string]bool{}, byGateway: map[string]platformstate.OperationRecord{}, byOwner: map[string]platformstate.OperationRecord{}, serving: map[string][]platformstate.GatewayAssignment{}, assigned: map[string]bool{}, shared: map[string]bool{}, replacing: map[string]bool{}}
 	for _, op := range s.operations {
 		for _, id := range []string{ptrStringValue(op.GatewayID), asString(op.Input["gatewayId"]), asString(op.Input["fromGatewayId"]), asString(op.Input["toGatewayId"]), asString(op.Input["expectedGatewayId"])} {
 			if id != "" {
@@ -156,6 +156,14 @@ func (s *fleetSnapshot) assess(ctx context.Context, tx *platformstate.Store) err
 			continue
 		}
 		id := root.GatewayID
+		if rt := s.runtimes[id]; root.DesiredStatus == "paused" && rt != nil && rt.VM["status"] == "TERMINATED" {
+			owner := s.users[ptrStringValue(root.OwnerUID)]
+			ok, err := FrozenReturn(ctx, tx, &root, rt, &owner, s.now)
+			if err != nil {
+				return err
+			}
+			w.stopped[id] = ok
+		}
 		d := s.assessment(root, w)
 		if d.Action != "none" {
 			owner := s.users[ptrStringValue(root.OwnerUID)]
@@ -278,12 +286,12 @@ func (s *fleetSnapshot) assessment(root platformstate.GatewayRoot, w releaseWork
 	if ptrStringValue(rt.Runtime) != "gce-vm" || root.DesiredStatus != "running" && root.DesiredStatus != "paused" {
 		return observe("deferred", "Waiting for a stable guest")
 	}
-	if root.DesiredStatus == "paused" && rt.VM["status"] != "SUSPENDED" {
+	if root.DesiredStatus == "paused" && rt.VM["status"] != "SUSPENDED" && !w.stopped[id] {
 		return blocked("Retained VM is not suspended")
 	}
 	observed, _ := parseJSONNumberInt64(rt.VMImages["observedAt"])
 	started, _ := parseJSONNumberInt64(rt.VM["startedAt"])
-	if observed > 0 && rt.VMImages["instanceId"] == rt.VM["instanceId"] && (observed > s.now || observed < started) {
+	if observed > 0 && rt.VMImages["instanceId"] == rt.VM["instanceId"] && (observed > s.now || observed < started && !w.stopped[id]) {
 		return blocked("Guest image receipt is outside the current boot")
 	}
 	installed := GuestInstalled(root, rt, live.Payload, s.now)

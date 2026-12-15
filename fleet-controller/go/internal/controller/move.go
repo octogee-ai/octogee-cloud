@@ -558,7 +558,7 @@ func (d *deploymentReconciler) isolatedEndpoint(ctx context.Context, root platfo
 	return surge.SurgePod{UID: name, Name: name, PodIP: ip, Ready: true, GatewayContainerRunning: true, Image: textField(image, "imageRepository") + ":" + textField(image, "imageTag"), ObservedGatewayImage: gateway, ObservedEdgeImage: edge, GatewayContainerID: name + "/gateway", EdgeContainerID: name + "/gateway-edge"}, nil
 }
 
-func (d *deploymentReconciler) parkReturnedVM(ctx context.Context, s migration.MoveState, stop bool, check func(context.Context) error) error {
+func (d *deploymentReconciler) parkReturnedVM(ctx context.Context, s migration.MoveState, stop *compute.GuestDisks, check func(context.Context) error) error {
 	in := s.Request
 	refuse := errors.New("native return guest authority changed")
 	if in.ReturnLease == "" || in.ReturnInstance == "" || s.Operation.CutoverCommittedAt == nil || s.Source.DesiredStatus != "running" || s.Assignment.State != "serving" || s.Assignment.GatewayID != in.To || check == nil {
@@ -578,7 +578,7 @@ func (d *deploymentReconciler) parkReturnedVM(ctx context.Context, s migration.M
 	if rt.VMInstance["ownerUid"] != in.UID || rt.VMInstance["builderSlug"] != in.Slug || number(rt.VMInstance["replicas"]) != 1 || rt.VMStopOnPark != nil || rt.VMHome["durableRebuildCandidate"] != nil || rt.VMHome["durableRebuildRetiredHome"] != nil {
 		return refuse
 	}
-	if vm.Status != "SUSPENDED" && vm.Status != "RUNNING" && !(stop && vm.Status == "TERMINATED") {
+	if vm.Status != "SUSPENDED" && vm.Status != "RUNNING" && !(stop != nil && vm.Status == "TERMINATED") {
 		return refuse
 	}
 	verifier, ok := d.vm.(diskVerifier)
@@ -595,7 +595,7 @@ func (d *deploymentReconciler) parkReturnedVM(ctx context.Context, s migration.M
 	if err := check(ctx); err != nil {
 		return err
 	}
-	if stop {
+	if stop != nil {
 		if !guestID.MatchString(proof.BootDiskID) || !guestID.MatchString(proof.BootImageID) {
 			return refuse
 		}
@@ -613,7 +613,7 @@ func (d *deploymentReconciler) parkReturnedVM(ctx context.Context, s migration.M
 	if err != nil {
 		return err
 	}
-	if stop {
+	if stop != nil {
 		if vm.Status != "TERMINATED" {
 			return errors.New("waiting for VM stop")
 		}
@@ -624,6 +624,7 @@ func (d *deploymentReconciler) parkReturnedVM(ctx context.Context, s migration.M
 		if !reflect.DeepEqual(after, proof) {
 			return refuse
 		}
+		*stop = after
 	} else if vm.Status != "SUSPENDED" {
 		return errors.New("waiting for VM suspension")
 	}
