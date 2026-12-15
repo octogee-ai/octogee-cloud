@@ -14,6 +14,7 @@ import (
 )
 
 type transferClaim struct {
+	operatorRebind   operatorRebind
 	preSource        string
 	sameGateway      bool
 	heldFor          string

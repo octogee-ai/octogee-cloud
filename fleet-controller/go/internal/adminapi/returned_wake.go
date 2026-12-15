@@ -12,6 +12,12 @@ import (
 // FrozenReturn permits wake checks only. The VM agent reports both paused
 // containers as not running. The last frozen sample never attests readiness.
 func FrozenReturn(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord, now int64) (bool, error) {
+	return FrozenPrewarmReturn(ctx, tx, root, rt, owner, now, "")
+}
+
+// FrozenPrewarmReturn also accepts one proven Shared drain after a suspended
+// operator return. Only the paired prewarm carries the original return ID.
+func FrozenPrewarmReturn(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, owner *platformstate.PlatformUserRecord, now int64, operatorReturn string) (bool, error) {
 	if root == nil || rt == nil || owner == nil || owner.Gateway == nil || owner.UID == "" || ptrStringValue(owner.Slug) == "" ||
 		root.GatewayID != rt.GatewayID || root.GatewayClass != "isolated" || root.RetirementClaim != nil || root.RuntimeRestartFence != nil ||
 		root.LiveRelease == nil || *root.LiveRelease != rt.Release || root.Allocation == nil || root.Allocation.ClaimedByUID != owner.UID ||
@@ -85,10 +91,12 @@ func FrozenReturn(ctx context.Context, tx *platformstate.Store, root *platformst
 			}
 		}
 		if op.Input["toGatewayId"] != owner.Gateway.GatewayID {
-			if !stopped {
+			if !stopped && (legacy || operatorReturn == "" || op.ID != operatorReturn || ptrStringValue(op.Origin) != "operator" ||
+				op.Input["source"] != nil || op.SupersededBy != nil || owner.OpenClaw.ManagedBy != "operator" ||
+				owner.Fences.PendingNativeSchedulerRetirement != nil || root.Allocation.Generation < 2 || !strings.HasPrefix(root.Allocation.LeaseID, "operator-")) {
 				return false, nil
 			}
-			valid, err := movedAfterReturn(ctx, tx, owner, op)
+			valid, err := movedAfterReturn(ctx, tx, owner, op, !stopped)
 			if err != nil || !valid {
 				return false, err
 			}
@@ -120,7 +128,7 @@ func FrozenReturn(ctx context.Context, tx *platformstate.Store, root *platformst
 
 // A paired Shared drain may have moved the owner since the return. Require
 // the current serving assignment to name that completed, direct relocation.
-func movedAfterReturn(ctx context.Context, tx *platformstate.Store, u *platformstate.PlatformUserRecord, prior *platformstate.OperationRecord) (bool, error) {
+func movedAfterReturn(ctx context.Context, tx *platformstate.Store, u *platformstate.PlatformUserRecord, prior *platformstate.OperationRecord, operatorPrewarm bool) (bool, error) {
 	rows, err := tx.Gateways.ListAssignmentsForUID(ctx, u.UID)
 	if err != nil || len(rows) != 1 {
 		return false, err
@@ -132,6 +140,28 @@ func movedAfterReturn(ctx context.Context, tx *platformstate.Store, u *platforms
 	move, err := tx.Journal.GetOperation(ctx, *a.UpdatedByOperationID)
 	if err != nil || move == nil {
 		return false, err
+	}
+	if operatorPrewarm {
+		// The return and the drain must account for exactly two epochs.
+		previous := rebuildMap(prior.SchedulerHandoff["forwardRecovery"])
+		if a.Epoch < 2 || previous["phase"] != "source-flushed" || previous["sourceEpoch"] != float64(a.Epoch-2) ||
+			ptrStringValue(move.Origin) != "automatic" || ptrStringValue(move.CreatedBy) != placementActor || ptrStringValue(move.GatewayID) != a.GatewayID ||
+			move.SupersededBy != nil || move.CancellationRequestedAt != nil || move.CompletedAt == nil || move.CutoverCommittedAt == nil || *move.CutoverCommittedAt != a.UpdatedAt {
+			return false, nil
+		}
+		switch {
+		case move.Output["sharedMoveVersion"] == "1" && move.Input["durableRebuild"] == nil:
+			f := rebuildMap(move.SchedulerHandoff["forwardRecovery"])
+			if f["phase"] != "source-flushed" || f["sourceEpoch"] != float64(a.Epoch-1) {
+				return false, nil
+			}
+		case move.Output["sharedRebuildVersion"] == "1" && move.Input["durableRebuild"] == true:
+			if move.Output["phase"] != "complete" || move.Input["plannedSharedRestore"] == nil || move.Input["expectedSourceEpoch"] != float64(a.Epoch-1) {
+				return false, nil
+			}
+		default:
+			return false, nil
+		}
 	}
 	return move.Kind == "migrate-user" && move.Status == "succeeded" && move.Input["source"] == placementSource &&
 		ptrStringValue(move.InputUID) == u.UID && move.Input["uid"] == u.UID && move.Input["userSlug"] == a.Slug &&

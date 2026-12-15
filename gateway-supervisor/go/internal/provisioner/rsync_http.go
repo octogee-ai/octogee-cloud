@@ -301,13 +301,15 @@ func (m *MigrationHTTPState) HandleFinishRsyncImport(w http.ResponseWriter, r *h
 			return
 		}
 		b, err := m.builderAdmission(r.Context(), p.transferScope, *s.finalClaim)
-		if err != nil || b.held {
+		rebind, rebindErr := p.rebind()
+		if err != nil || b.held || rebindErr != nil {
 			m.syncFailure("admission", errRefuseStage)
 			// The retained-source transfer is only legal on a target that
 			// finished normal startup. No live files or roster are touched.
 			busyImport(w)
 			return
 		}
+		s.finalClaim.operatorRebind = rebind
 	}
 	// With optional SSH keys, fleet also finishes a signed transfer when
 	// the source has no keys at all. Cancel an untouched listener and join

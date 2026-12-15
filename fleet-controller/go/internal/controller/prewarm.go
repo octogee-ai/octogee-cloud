@@ -239,7 +239,11 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 		if op.Status != "pending" && op.Output["prewarmState"] != "booting" {
 			return s, refuse("boot recovery is blocked")
 		}
-		valid, e := adminapi.FrozenReturn(ctx, tx, root, rt, owner, now)
+		returnID := ""
+		if operator != "" {
+			returnID = textField(op.Input, "operatorReturn")
+		}
+		valid, e := adminapi.FrozenPrewarmReturn(ctx, tx, root, rt, owner, now, returnID)
 		if e != nil {
 			return s, e
 		}

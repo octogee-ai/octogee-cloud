@@ -19,6 +19,9 @@ import (
 var errRetirement = errors.New("native scheduler retirement authority changed")
 
 type retirementPlan struct {
+	// Operator preparation is separate from the prior return receipt. Keep
+	// its physical disk check out of the existing scheduler journal digest.
+	operatorBootDiskID                               string
 	Receipt                                          retirementRecord
 	Target, Instance, Name, Zone, HomeID, HomeSource string
 	ImageID, ImageName, Project, ImageOperation      string
@@ -197,6 +200,9 @@ func (p *retirementPlan) verifyStorage(ctx context.Context, vm compute.VmClient,
 		if !ok {
 			return errRetirement
 		}
+	}
+	if p.operatorBootDiskID != "" && p.operatorBootDiskID != disks.BootDiskID {
+		return errRetirement
 	}
 	if disks.Home["id"] != p.HomeID || disks.Home["source"] != p.HomeSource {
 		return errRetirement

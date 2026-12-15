@@ -9,7 +9,21 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
 
+// OperatorRebind identifies an existing home attached to a new allocation.
+// Fleet signs it only for the receiving VM after checking the retirement plan.
+type OperatorRebind struct {
+	Generation        int    `json:"generation,omitempty"`
+	ReturnMigrationID string `json:"returnMigrationId,omitempty"`
+	UID               string `json:"uid"`
+	LeaseID           string `json:"leaseId"`
+	SourceGatewayID   string `json:"sourceGatewayId"`
+	SourceEpoch       int    `json:"sourceEpoch"`
+	TargetPodUID      string `json:"targetPodUid"`
+	ClaimStartedAt    int64  `json:"claimStartedAt"`
+}
+
 type TransferAttempt struct {
+	OperatorRebind  *OperatorRebind
 	PreserveSource  bool
 	BuilderAck      func(map[string]any) error
 	SourceGatewayID string

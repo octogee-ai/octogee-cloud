@@ -14,6 +14,7 @@ import (
 
 type MoveState struct {
 	retirement *retirementPlan
+	warm       *operatorGuest
 	// Set only for the final check following an acknowledged cluster source
 	// unmount. Never persisted or inferred from an in-progress cleanup step.
 	UnmountedSourcePodUID string
@@ -186,6 +187,19 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 	}
 	if !validMoveOwner(req, state.Source, state.Target, *user, *op, state.retirement) {
 		return state, errScope
+	}
+	if state.retirement != nil && op.Input["source"] == "operator-isolated-gateway" {
+		boot := retirementText(retirementObject(user.Home.HomeMigration, "preparedFor"), "bootDiskId")
+		if !instanceNumber.MatchString(boot) {
+			return state, errRetirement
+		}
+		state.retirement.operatorBootDiskID = boot
+	}
+	if op.CutoverCommittedAt == nil && op.Input["source"] == "operator-isolated-gateway" && op.Input["awaitGuestRelease"] != nil {
+		state.warm, err = readOperatorGuest(ctx, tx, *op, req, state.Target, *user)
+		if err != nil {
+			return state, err
+		}
 	}
 	if req.BuilderLease != "" && user.ActivationLease["status"] == "active" {
 		// This assignment must still be the one created by this committed transfer.

@@ -145,6 +145,7 @@ func (m *MigrationHTTPState) finishShared(ctx context.Context, p transferRequest
 		return err
 	}
 	if d.builder != nil {
+		d.claim.operatorRebind = s.finalClaim.operatorRebind
 		d.builder.attempt = p.attemptID
 		d.builder.preserve = p.body["preserveSource"] == true
 	}

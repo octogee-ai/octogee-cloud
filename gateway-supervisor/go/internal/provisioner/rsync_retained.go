@@ -22,12 +22,80 @@ type retainedCheckout struct {
 	Source         string
 	Generation     int64
 	Workspace, Git incomingTree
+	Rebind         operatorRebind `json:",omitzero"`
 }
 
-func retainedActivation(owner *identity.UserClaimRecord, in incomingReceipt, source string) bool {
-	return owner != nil && owner.Generation != nil && *owner.Generation > 1 && owner.LeaseID != nil && *owner.LeaseID != "" && !strings.HasPrefix(*owner.LeaseID, "operator-") &&
-		owner.OverlayAppliedAt != nil && owner.ClaimedAt == in.ClaimedAt && owner.OwnerUID == in.Owner && owner.GatewayID == in.Gateway && owner.BuilderSlug == in.Slug &&
-		strings.HasPrefix(source, "shared-") && source != in.Gateway && in.Migration == fmt.Sprintf("mig-builder-activate-%s-g%d", in.Gateway, *owner.Generation)
+// An operator can attach a returned disk to a new generation-one VM
+// allocation. The claim alone cannot distinguish it from a fresh VM.
+// Only Fleet's signed finish requests carry the checked rebind. Require
+// identical proof at pre-copy and publication, plus the live broker claim.
+type operatorRebind struct {
+	Generation                                  int64
+	ReturnMigrationID                           string
+	UID, LeaseID, SourceGatewayID, TargetPodUID string
+	SourceEpoch, ClaimStartedAt                 int64
+}
+
+func (p transferRequest) rebind() (operatorRebind, error) {
+	var proof operatorRebind
+	raw, exists := p.body["operatorRebind"]
+	if !exists {
+		return proof, nil
+	}
+	v, ok := raw.(map[string]any)
+	if !ok || len(v) != 6 && len(v) != 8 || p.body["preserveSource"] != true || p.attemptID == "" || p.mode != "pre" && p.mode != "final" {
+		return proof, errRefuseStage
+	}
+	if len(v) == 8 {
+		generation, valid := jsonNumberFloat(v["generation"])
+		prior, _ := v["returnMigrationId"].(string)
+		if !valid || generation < 2 || generation > 9007199254740991 || float64(int64(generation)) != generation || !strings.HasPrefix(prior, "mig-") || len(prior) <= 4 {
+			return proof, errRefuseStage
+		}
+		proof.Generation, proof.ReturnMigrationID = int64(generation), prior
+	}
+	proof.UID, _ = v["uid"].(string)
+	proof.LeaseID, _ = v["leaseId"].(string)
+	proof.SourceGatewayID, _ = v["sourceGatewayId"].(string)
+	proof.TargetPodUID, _ = v["targetPodUid"].(string)
+	epoch, e := jsonNumberFloat(v["sourceEpoch"])
+	started, t := jsonNumberFloat(v["claimStartedAt"])
+	if !e || !t || epoch < 0 || started < 1 || epoch > 9007199254740991 || started > 9007199254740991 ||
+		float64(int64(epoch)) != epoch || float64(int64(started)) != started ||
+		proof.UID == "" || !strings.HasPrefix(proof.LeaseID, "operator-") || proof.SourceGatewayID == "" || proof.TargetPodUID == "" {
+		return proof, errRefuseStage
+	}
+	proof.SourceEpoch, proof.ClaimStartedAt = int64(epoch), int64(started)
+	return proof, nil
+}
+
+func (m *MigrationHTTPState) retainedActivation(owner *identity.UserClaimRecord, in incomingReceipt, source string, rebind operatorRebind) bool {
+	if owner == nil || owner.Generation == nil || owner.LeaseID == nil || *owner.LeaseID == "" ||
+		owner.OverlayAppliedAt == nil || owner.ClaimedAt != in.ClaimedAt || owner.OwnerUID != in.Owner || owner.GatewayID != in.Gateway || owner.BuilderSlug != in.Slug ||
+		!strings.HasPrefix(source, "shared-") || source == in.Gateway {
+		return false
+	}
+	if strings.HasPrefix(*owner.LeaseID, "operator-") {
+		if *owner.Generation != 1 {
+			// A reused allocation must still hold the exact release receipt
+			// written by this VM when it unmounted the returning owner.
+			file, err := publicationFile(m.OpenClawDir, in.Slug, "retired.json")
+			var retired retirement
+			if *owner.Generation < 2 || rebind.Generation != *owner.Generation || err != nil ||
+				readReceipt(file, &retired) != nil || !retired.Valid() || retired.UID != in.Owner ||
+				retired.GatewayID != in.Gateway || retired.PodUID != in.Pod || retired.MigrationID != rebind.ReturnMigrationID ||
+				retired.MigrationID == in.Migration || retired.Epoch == nil || *retired.Epoch >= rebind.SourceEpoch {
+				return false
+			}
+		} else if rebind.Generation != 0 || rebind.ReturnMigrationID != "" {
+			return false
+		}
+		return rebind.UID == in.Owner && rebind.LeaseID == *owner.LeaseID &&
+			rebind.SourceGatewayID == source && rebind.TargetPodUID == in.Pod && rebind.ClaimStartedAt > 0 &&
+			strings.HasPrefix(in.Migration, "mig-") && len(in.Migration) > len("mig-")
+	}
+	return rebind == (operatorRebind{}) && *owner.Generation > 1 &&
+		in.Migration == fmt.Sprintf("mig-builder-activate-%s-g%d", in.Gateway, *owner.Generation)
 }
 
 func checkoutTrees(ctx context.Context, root, base, slug string) (retainedCheckout, error) {
@@ -55,6 +123,13 @@ func checkoutTrees(ctx context.Context, root, base, slug string) (retainedChecko
 		*dst = incomingTree{key, digest}
 	}
 	return out, nil
+}
+
+func (m *MigrationHTTPState) retainedIdentity(ctx context.Context, owner *identity.UserClaimRecord, in incomingReceipt) bool {
+	live, err := m.Lifecycle.Broker.Base.BuilderIdentity(ctx, fleetbroker.BuilderIdentityOptions{})
+	return err == nil && live != nil && live.State == "claimed" && live.GatewayID == in.Gateway &&
+		live.BuilderSlug == in.Slug && live.OwnerUID == in.Owner && live.Generation != nil && *live.Generation == *owner.Generation &&
+		live.LeaseID != nil && *live.LeaseID == *owner.LeaseID
 }
 
 func (m *MigrationHTTPState) retainCheckout(ctx context.Context, s *rsyncImportSession, phase *string) (bool, error) {
@@ -109,21 +184,20 @@ func (m *MigrationHTTPState) retainCheckout(ctx context.Context, s *rsyncImportS
 	}
 	*phase = "precopy-claim"
 	owner, err := m.freshClaim(s.slug)
-	if err != nil || !retainedActivation(owner, in, s.finalClaim.preSource) {
+	if err != nil || !m.retainedActivation(owner, in, s.finalClaim.preSource, s.finalClaim.operatorRebind) {
 		return false, errRefuseStage
 	}
 	*phase = "precopy-identity"
-	broker := m.Lifecycle.Broker.Base
-	live, err := broker.BuilderIdentity(ctx, fleetbroker.BuilderIdentityOptions{})
-	if err != nil || live == nil || live.State != "claimed" || live.GatewayID != in.Gateway || live.BuilderSlug != in.Slug || live.OwnerUID != in.Owner || live.Generation == nil || *live.Generation != *owner.Generation || live.LeaseID == nil || *live.LeaseID != *owner.LeaseID {
+	if !m.retainedIdentity(ctx, owner, in) {
 		return false, errRefuseStage
 	}
 	*phase = "precopy-owner"
-	rows, err := broker.AssignmentRoster(ctx)
+	rows, err := m.Lifecycle.Broker.Base.AssignmentRoster(ctx)
 	if err != nil || len(rows) != 0 || !m.untouchedTarget(ctx, s.slug) || !m.sessionCurrent(ctx, s) {
 		return false, errRefuseStage
 	}
 	*phase = "precopy-baseline"
+	old.Rebind = s.finalClaim.operatorRebind
 	old.Source, old.Generation = s.finalClaim.preSource, *owner.Generation
 	if in.Retained != nil && *in.Retained != old {
 		return false, errRefuseStage
@@ -153,9 +227,19 @@ func (m *MigrationHTTPState) bindRetained(ctx context.Context, tx *publication, 
 	if err != nil || !in.matches(expected) || claim.roster.Migration.SourceGatewayID != in.Retained.Source || m.LookupEnv("GATEWAY_RUNTIME_KIND") != "gce-vm" {
 		return errRefuseStage
 	}
-	owner, err := m.freshClaim(scope.slug)
-	if err != nil || !retainedActivation(owner, in, in.Retained.Source) || *owner.Generation != in.Retained.Generation {
+	proof := claim.operatorRebind
+	if proof != in.Retained.Rebind || proof != (operatorRebind{}) && (proof.SourceEpoch != claim.roster.Migration.SourceEpoch || proof.ClaimStartedAt != claim.roster.Migration.ClaimStartedAt) {
 		return errRefuseStage
+	}
+	owner, err := m.freshClaim(scope.slug)
+	if err != nil || !m.retainedActivation(owner, in, in.Retained.Source, proof) || *owner.Generation != in.Retained.Generation {
+		return errRefuseStage
+	}
+	if proof != (operatorRebind{}) {
+		rows, err := m.Lifecycle.Broker.Base.AssignmentRoster(ctx)
+		if err != nil || len(rows) != 0 || !m.retainedIdentity(ctx, owner, in) {
+			return errRefuseStage
+		}
 	}
 	tx.Retained = in.Retained
 	return tx.checkRetained(ctx, tx.root)

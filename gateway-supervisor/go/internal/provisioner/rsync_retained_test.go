@@ -19,13 +19,21 @@ import (
 )
 
 func TestRetainedBuilderPreCopy(t *testing.T) {
-	testRetainedBuilderPreCopy(t, false, false)
+	testRetainedBuilderPreCopy(t, false, false, 0)
 }
 func TestRetainedBuilderAgent(t *testing.T) {
-	testRetainedBuilderPreCopy(t, true, false)
+	testRetainedBuilderPreCopy(t, true, false, 0)
 }
 func TestRetainedBuilderAgentHeld(t *testing.T) {
-	testRetainedBuilderPreCopy(t, true, true)
+	testRetainedBuilderPreCopy(t, true, true, 0)
+}
+
+func TestRetainedOperatorRebind(t *testing.T) {
+	testRetainedBuilderPreCopy(t, true, true, 1)
+}
+
+func TestRetainedOperatorReactivation(t *testing.T) {
+	testRetainedBuilderPreCopy(t, true, true, 2)
 }
 
 func TestRetainedBuilderGeneratedOnly(t *testing.T) {
@@ -87,7 +95,8 @@ func TestRetainedBuilderGeneratedOnly(t *testing.T) {
 	}
 }
 
-func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool) {
+func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool, operatorGeneration int64) {
+	operator := operatorGeneration > 0
 	ctx := t.Context()
 	check := func(err error) {
 		t.Helper()
@@ -103,11 +112,16 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool) {
 		check(os.MkdirAll(filepath.Dir(path), 0700))
 		check(os.WriteFile(path, []byte(body), 0600))
 	}
+	at, gen, lease := int64(1700000000000), int64(18), "lease"
+	migration := "mig-builder-activate-builder-g18"
+	if operator {
+		gen, lease, migration = operatorGeneration, "operator-lease", "mig-operation"
+	}
 	var assigned atomic.Bool
 	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/internal/fleet/builder-identity":
-			fmt.Fprint(w, `{"identity":{"gatewayId":"builder","state":"claimed","ownerUid":"u1","builderSlug":"alice","leaseId":"lease","generation":18}}`)
+			fmt.Fprintf(w, `{"identity":{"gatewayId":"builder","state":"claimed","ownerUid":"u1","builderSlug":"alice","leaseId":%q,"generation":%d}}`, lease, gen)
 		case "/internal/fleet/assignment-roster":
 			if assigned.Load() {
 				fmt.Fprint(w, `{"assignments":[{"uid":"other","epoch":0,"state":"serving"}]}`)
@@ -133,13 +147,12 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool) {
 	check(err)
 	_, err = m.ProcessGate.MarkRunning("pod", "")
 	check(err)
-	at, gen, lease := int64(1700000000000), int64(18), "lease"
 	owner := identity.UserClaimRecord{SchemaVersion: 1, GatewayID: "builder", OwnerUID: "u1", BuilderSlug: "alice", ClaimedAt: at, OverlayAppliedAt: &at, Generation: &gen, LeaseID: &lease}
 	_, err = identity.WriteUserClaim(root, owner)
 	check(err)
 	_, err = sysconfiglease.DisableSystemConfigWatch(ctx, root, "alice", sysconfiglease.WatchFenceOptions{RuntimeProjection: true})
 	check(err)
-	scope := transferScope{"mig-builder-activate-builder-g18", "alice", "pre"}
+	scope := transferScope{migration, "alice", "pre"}
 	claim, err := m.transferClaim(ctx, scope, false)
 	check(err)
 	s := &rsyncImportSession{transferScope: scope, stage: t.TempDir(), finalClaim: &claim}
@@ -149,6 +162,49 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool) {
 	for _, path := range []string{note, git} {
 		write(root, path, "original")
 		write(s.stage, path, "incoming")
+	}
+	if operator {
+		wire := map[string]any{"uid": "u1", "leaseId": lease, "targetPodUid": "pod", "sourceGatewayId": "shared-a", "sourceEpoch": float64(9), "claimStartedAt": float64(123)}
+		req := transferRequest{transferScope: scope, attemptID: "pre", body: map[string]any{"preserveSource": true, "operatorRebind": wire}}
+		refuse := func() {
+			t.Helper()
+			if err := m.installReceived(ctx, s); err == nil || diag != "[native-sync] precopy-claim failed" {
+				t.Fatalf("operator checkout admitted without matching rebind %v: %v %q", claim.operatorRebind, err, diag)
+			}
+		}
+		refuse()
+		if gen > 1 {
+			claim.operatorRebind, err = req.rebind()
+			check(err)
+			refuse()
+			wire["generation"], wire["returnMigrationId"] = float64(gen), "mig-prior"
+			claim.operatorRebind, err = req.rebind()
+			check(err)
+			refuse()
+			path, e := publicationFile(root, "alice", "retired.json")
+			check(e)
+			previous := map[string]any{"gatewayId": "builder", "podUid": "pod", "migrationId": "mig-prior", "uid": "u1", "epoch": 8}
+			for k, v := range map[string]any{"gatewayId": "other", "podUid": "other", "migrationId": "mig-other", "uid": "other", "epoch": 9} {
+				old := previous[k]
+				previous[k] = v
+				check(writeReceipt(path, previous))
+				refuse()
+				previous[k] = old
+			}
+			check(writeReceipt(path, previous))
+			claim.operatorRebind.Generation++
+			refuse()
+		}
+		for k, v := range map[string]any{"uid": "u2", "leaseId": "operator-other", "sourceGatewayId": "shared-other", "targetPodUid": "old", "sourceEpoch": -1, "claimStartedAt": 0} {
+			old := wire[k]
+			wire[k] = v
+			if claim.operatorRebind, err = req.rebind(); err == nil {
+				refuse()
+			}
+			wire[k] = old
+		}
+		claim.operatorRebind, err = req.rebind()
+		check(err)
 	}
 	assigned.Store(true)
 	if err := m.installReceived(ctx, s); err == nil || diag != "[native-sync] precopy-owner failed" {
@@ -180,7 +236,7 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool) {
 	write(root, note, "original")
 	scope.mode = "final"
 	claim.roster.Anchors = []fleetbroker.AgentAnchor{{AgentID: "octogee-alice-coach"}}
-	claim.roster.Migration = &fleetbroker.AgentAnchorMigration{MigrationID: scope.migration, SourceGatewayID: "shared-a", ClaimStartedAt: 123}
+	claim.roster.Migration = &fleetbroker.AgentAnchorMigration{MigrationID: scope.migration, SourceGatewayID: "shared-a", ClaimStartedAt: 123, SourceEpoch: 9}
 	current := func(ctx context.Context) error { return ctx.Err() }
 	const catalog = "agents/octogee-alice-coach/agent/models.json"
 	const session = "agents/octogee-alice-coach/sessions/history.jsonl"
@@ -235,6 +291,27 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool) {
 		write(landing, note, "final")
 		write(landing, git, "final")
 		write(landing, "agents/octogee-alice-coach/agent/incoming", "final")
+		if operator {
+			refuse := func() {
+				t.Helper()
+				if _, err := m.newPublication(ctx, scope, claim, landing, current); err == nil || diag != "[native-sync] publish-retained failed" {
+					t.Fatalf("changed authority reached publication: %v %q", err, diag)
+				}
+			}
+			assigned.Store(true)
+			refuse()
+			assigned.Store(false)
+			saved := claim.operatorRebind
+			claim.operatorRebind = operatorRebind{}
+			refuse()
+			claim.operatorRebind = saved
+			claim.roster.Migration.SourceEpoch++
+			refuse()
+			claim.roster.Migration.SourceEpoch--
+			claim.roster.Migration.ClaimStartedAt++
+			refuse()
+			claim.roster.Migration.ClaimStartedAt--
+		}
 		claim.roster.Migration.SourceGatewayID = "shared-other"
 		if _, err := m.newPublication(ctx, scope, claim, landing, current); err == nil {
 			t.Fatal("allowed changed source")
