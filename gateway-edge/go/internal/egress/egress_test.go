@@ -305,15 +305,32 @@ func TestBrowserModeSyncAndControlPoster(t *testing.T) {
 	}
 }
 
-func TestBrowserModeSyncStopsRetryingMissingControlSecret(t *testing.T) {
+func TestBrowserModeSyncQuietlyRetriesMissingControlSecretAndDeliversWhenAvailable(t *testing.T) {
+	pipeLn := ws.NewPipeListener()
+	defer pipeLn.Close()
 	var (
-		mu       sync.Mutex
-		attempts int
-		warns    int
-		errLogs  []string
-		secret   string
+		mu        sync.Mutex
+		attempts  int
+		warns     int
+		errLogs   []string
+		secret    string
+		delivered Mode
 	)
-	poster := ControlAPIModePoster("http://127.0.0.1:1", nil, func() string {
+	apiSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Mode Mode `json:"mode"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		delivered = body.Mode
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	})}
+	go apiSrv.Serve(pipeLn)
+	defer apiSrv.Close()
+
+	client := &http.Client{Transport: &http.Transport{DialContext: pipeLn.DialContext}}
+	poster := ControlAPIModePoster("http://pipe.local", client, func() string {
 		mu.Lock()
 		defer mu.Unlock()
 		attempts++
@@ -338,14 +355,13 @@ func TestBrowserModeSyncStopsRetryingMissingControlSecret(t *testing.T) {
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
 		mu.Lock()
-		done := len(errLogs) > 0
+		done := attempts >= 6
 		mu.Unlock()
 		if done {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	time.Sleep(40 * time.Millisecond)
 
 	mu.Lock()
 	gotAttempts := attempts
@@ -353,37 +369,39 @@ func TestBrowserModeSyncStopsRetryingMissingControlSecret(t *testing.T) {
 	gotErrs := append([]string(nil), errLogs...)
 	mu.Unlock()
 
+	if gotAttempts < 6 {
+		t.Fatalf("expected quiet retries to continue past delay table, got attempts=%d", gotAttempts)
+	}
 	if len(gotErrs) != 1 || !strings.Contains(gotErrs[0], "desktop control secret is unavailable") {
-		t.Fatalf("expected single terminal error log for missing control secret, got %v (attempts=%d warns=%d)", gotErrs, gotAttempts, gotWarns)
+		t.Fatalf("expected single error log across quiet missing-secret retries, got %v (attempts=%d warns=%d)", gotErrs, gotAttempts, gotWarns)
 	}
-	if gotAttempts != 3 || gotWarns != 2 {
-		t.Fatalf("expected 3 attempts (initial + 2 retries) and 2 warns before stopping, got attempts=%d warns=%d", gotAttempts, gotWarns)
+	if gotWarns != 2 {
+		t.Fatalf("expected 2 initial warning logs before quiet retries, got warns=%d", gotWarns)
 	}
-
-	pipeLn := ws.NewPipeListener()
-	defer pipeLn.Close()
-	var delivered Mode
-	apiSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			Mode Mode `json:"mode"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		mu.Lock()
-		delivered = body.Mode
-		mu.Unlock()
-		w.WriteHeader(http.StatusOK)
-	})}
-	go apiSrv.Serve(pipeLn)
-	defer apiSrv.Close()
 
 	mu.Lock()
 	secret = "secret-value-1234567890"
-	attempts = 0
+	mu.Unlock()
+
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		ok := delivered == ModeCloud
+		mu.Unlock()
+		if ok {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	mu.Lock()
+	if delivered != ModeCloud {
+		mu.Unlock()
+		t.Fatalf("expected late-arriving secret to deliver ModeCloud, got %q", delivered)
+	}
 	mu.Unlock()
 
 	var startupCalls int
-	startupClient := &http.Client{Transport: &http.Transport{DialContext: pipeLn.DialContext}}
-	startupPoster := ControlAPIModePoster("http://pipe.local", startupClient, func() string {
+	startupPoster := ControlAPIModePoster("http://pipe.local", client, func() string {
 		mu.Lock()
 		defer mu.Unlock()
 		startupCalls++
