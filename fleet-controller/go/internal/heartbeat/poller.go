@@ -175,7 +175,6 @@ type PollerDeps struct {
 	FetchFleetState      func(ctx context.Context, gatewayID string) (*GatewayFleetState, error)
 	ReadAssignedSlugs    func(ctx context.Context, gatewayIDs []string) (map[string][]string, error)
 	WriteHeartbeat       func(ctx context.Context, gatewayID string, rec GatewayHeartbeatRecord) error
-	OnUnreachable        func(ctx context.Context, gatewayID string)
 	OwnsEviction         func(ctx context.Context, gatewayID string) (bool, error)
 	EvictSlug            func(ctx context.Context, gatewayID, slug string) error
 	ListActiveMigrations func(ctx context.Context) ([]ActiveMigrationSource, error)
@@ -248,9 +247,6 @@ func (p *Poller) PollOnce(ctx context.Context) error {
 	p.forEach(gatewayIDs, func(i int, id string) {
 		state, err := p.deps.FetchFleetState(ctx, id)
 		if err != nil || state == nil {
-			if p.deps.OnUnreachable != nil {
-				p.deps.OnUnreachable(ctx, id)
-			}
 			return
 		}
 		states[i] = state
