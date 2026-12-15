@@ -20,6 +20,23 @@ func mountedCoachAccount(current any, slug, owner string, channels []ChannelBind
 	return out
 }
 
+func mountedAccountBaseURL(current any, accountID string, mounting map[string]any, platformOwned bool, mmURL string) any {
+	existing := asMap(asMap(asMap(asMap(asMap(current)["channels"])["mattermost"])["accounts"])[accountID])
+	if platformOwned {
+		if mmURL != "" && existing["baseUrl"] == mmURL {
+			return mmURL
+		}
+		return PlatformMattermostBaseURL
+	}
+	if baseURL, set := existing["baseUrl"]; set {
+		return baseURL
+	}
+	if baseURL, set := mounting["baseUrl"]; set {
+		return baseURL
+	}
+	return PlatformMattermostBaseURL
+}
+
 func coachMentionGroups(root, account map[string]any, slug, owner string, channels []ChannelBinding, mounting map[string]any) map[string]any {
 	if !mattermostIDRe.MatchString(owner) || !managedCoachAccount(mounting, slug+"-coach", owner) || hasMentionPolicy(root) || hasMentionPolicy(account) {
 		return nil

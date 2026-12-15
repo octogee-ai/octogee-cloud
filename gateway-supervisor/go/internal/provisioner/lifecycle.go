@@ -772,13 +772,6 @@ func readDurableSystemConfigHead(openclawDir, slug string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
-type EnsureResult struct {
-	Outcome                   string
-	PendingProjectClones      []string
-	AppliedFingerprint        string
-	PermanentConfigPatchError bool
-}
-
 type RuntimeTracker struct {
 	mu                 sync.Mutex
 	activeProvisioning int
@@ -1348,10 +1341,7 @@ func (l *LifecycleService) mattermostAccountsMatchMount(ctx context.Context, uid
 			account = mountedCoachAccount(cfg.Config, slug, *snap.CustomerMMUserID, snap.Channels, account)
 		}
 		delete(account, "botToken")
-		existing := asMap(accounts[id])
-		if mmURL != "" && existing["baseUrl"] == mmURL {
-			account["baseUrl"] = mmURL
-		}
+		account["baseUrl"] = mountedAccountBaseURL(cfg.Config, id, account, !l.Isolated, mmURL)
 		patch[id] = account
 	}
 	maps.Copy(patch, StaleProjectAgentAccountNulls(cfg.Config, slug, slices.Collect(maps.Keys(expected))))
@@ -1653,7 +1643,7 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 
 	modelRef := prebootconfig.DefaultUserAgentModelRef
 	selection := modelconfig.Input{Slug: snap.Slug, Isolated: l.Isolated, Policy: snap.ResolvedPolicy, BuilderDefault: snap.BuilderAgentDefault, House: snap.FreeTierModelRef, System: snap.SystemConfig, Active: snap.BYOTActive}
-	coachName := "Octogee"
+	coachName := "Octo"
 	coachEmoji := "🐙"
 	if snap.CoachIdentity != nil {
 		if n, _ := snap.CoachIdentity["name"].(string); n != "" {
@@ -1664,7 +1654,7 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 		}
 	}
 	var memSearch map[string]any
-	if strings.EqualFold(l.LookupEnv("OPENAI_EMBEDDINGS_ENABLED"), "true") {
+	if prebootconfig.PlatformOpenAIEmbeddingsEnabled(l.LookupEnv) {
 		memSearch = prebootconfig.PlatformOpenAIEmbeddingMemorySearch(agentID, l.LookupEnv)
 	}
 	coachEntry := BuildUserAgentEntry(
@@ -1721,6 +1711,17 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 
 	stage = "config"
 	projectsModelRuntime := projectsUserModelRuntime(l.Isolated, snap)
+	githubAgents := map[string]string{}
+	for _, pa := range snap.ProjectAgents {
+		if !l.Isolated || !pa.GithubBacked || !pa.Active() {
+			continue
+		}
+		checkout := ""
+		if l.githubCheckoutReady(ctx, snap, pa.ProjectID) {
+			checkout = filepath.Join(l.CustomersDir, snap.Slug, "projects", pa.ProjectID)
+		}
+		githubAgents[fmt.Sprintf("octogee-%s-proj-%s-coach", snap.Slug, pa.ProjectID)] = checkout
+	}
 	_, err = ApplyConfigPatch(ctx, ApplyConfigPatchArgs{
 		LogPrefix: fmt.Sprintf("[add:%s] ", snap.Slug),
 		BuildPatch: func(current any) (any, error) {
@@ -1730,6 +1731,7 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 				}
 			}
 			preserved := PreserveMountedAgentModels(current, ownerEntries)
+			placeGithubProjectAgents(current, preserved, githubAgents)
 			selection.Mount(preserved)
 			nextAgents := ReplaceUserAgentsInFullAgentList(current, snap.Slug, preserved)
 			var rosterAny []any
@@ -1740,7 +1742,7 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 			if l.Isolated {
 				slugFilter = snap.Slug
 			}
-			rostered := prebootconfig.GatewayAgentRoster(rosterAny, slugFilter)
+			rostered := prebootconfig.GatewayAgentRoster(rosterAny, slugFilter, l.LookupEnv)
 			rosteredMaps := make([]map[string]any, 0, len(rostered))
 			for _, r := range rostered {
 				if m, ok := r.(map[string]any); ok {
@@ -1754,10 +1756,12 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 			accountsPatch := make(map[string]any, len(mmAccounts))
 			keepIDs := make([]string, 0, len(mmAccounts))
 			for k, v := range mmAccounts {
+				account := maps.Clone(asMap(v))
 				if k == snap.Slug+"-coach" {
-					v = mountedCoachAccount(current, snap.Slug, *snap.CustomerMMUserID, snap.Channels, asMap(v))
+					account = mountedCoachAccount(current, snap.Slug, *snap.CustomerMMUserID, snap.Channels, account)
 				}
-				accountsPatch[k] = v
+				account["baseUrl"] = mountedAccountBaseURL(current, k, account, !l.Isolated, l.LookupEnv("MM_URL"))
+				accountsPatch[k] = account
 				keepIDs = append(keepIDs, k)
 			}
 			for k, v := range StaleProjectAgentAccountNulls(current, snap.Slug, keepIDs) {
@@ -1765,11 +1769,9 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 			}
 			curBindings := asMap(current)["bindings"]
 			mergedBindings := MergeUserBindings(curBindings, []string{snap.Slug}, bindings)
-			mountEntries, _ := UserAgentRosterPatch(current, snap.Slug, rosteredMaps)["entries"].(map[string]any)
-			agentsPatch := map[string]any{
-				"ownership": "explicit",
-				"entries":   mountEntries,
-			}
+			agentsPatch := UserAgentRosterPatch(current, snap.Slug, rosteredMaps)
+			agentsPatch["ownership"] = "explicit"
+			mountEntries, _ := agentsPatch["entries"].(map[string]any)
 			mattermostPatch := map[string]any{"accounts": accountsPatch}
 			patch := map[string]any{
 				"agents":   agentsPatch,

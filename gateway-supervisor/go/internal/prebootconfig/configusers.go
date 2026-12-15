@@ -458,7 +458,7 @@ func prepareGatewayAgentEntry(agent any) any {
 	return entry
 }
 
-func GatewayAgentRoster(agents []any, builderSlug string) []any {
+func GatewayAgentRoster(agents []any, builderSlug string, lookup func(string) string) []any {
 	withoutDefault := make([]any, 0, len(agents))
 	for _, agent := range agents {
 		if rec, ok := agent.(map[string]any); ok && rec != nil {
@@ -469,7 +469,7 @@ func GatewayAgentRoster(agents []any, builderSlug string) []any {
 		withoutDefault = append(withoutDefault, prepareGatewayAgentEntry(agent))
 	}
 	if builderSlug == "" {
-		out := []any{BuildSafeDefaultAgent(nil)}
+		out := []any{BuildSafeDefaultAgent(lookup)}
 		out = append(out, withoutDefault...)
 		return out
 	}
