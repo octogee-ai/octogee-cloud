@@ -16,7 +16,7 @@ func (m *MigrationHTTPState) sourceActivationReady(w http.ResponseWriter, r *htt
 	if !ok {
 		return
 	}
-	writeJSON(w, 200, map[string]any{"migrationId": env.MigrationID, "slug": env.Slug, "exportable": sourcetransferstage.CanExportActivationManifest(m.OpenClawDir, env.Slug)})
+	writeJSON(w, 200, map[string]any{"migrationId": env.MigrationID, "slug": env.Slug, "exportable": sourcetransferstage.CanExportActivationManifest(m.OpenClawDir, env.Slug, m.sourceActivationConfigPath())})
 }
 
 var heldNonce = regexp.MustCompile("^[a-f0-9]{64}$")
