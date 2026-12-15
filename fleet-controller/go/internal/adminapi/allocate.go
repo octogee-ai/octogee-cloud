@@ -366,7 +366,7 @@ func (q allocationRequest) priorComputer(ctx context.Context, tx *platformstate.
 		}
 		return parked, nil
 	}
-	if live == nil || shared == nil || rt == nil || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != q.uid || rt.VMInstance["builderSlug"] != ptrStringValue(u.Slug) {
+	if live == nil || shared == nil || !CurrentBuilderHome(parked, rt, u) || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != q.uid || rt.VMInstance["builderSlug"] != ptrStringValue(u.Slug) {
 		return nil, leaseConflict("parked guest has not verified its installed release")
 	}
 	if vmhealth.BootRecoveryBlocked(rt) || !GuestInstalled(*parked, rt, live.Payload, now) {

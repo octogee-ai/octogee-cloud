@@ -660,7 +660,7 @@ func (d *deploymentReconciler) parkReturnedVM(ctx context.Context, s migration.M
 	if err != nil {
 		return err
 	}
-	if rt.VMInstance["ownerUid"] != in.UID || rt.VMInstance["builderSlug"] != in.Slug || number(rt.VMInstance["replicas"]) != 1 || rt.VMStopOnPark != nil || rt.VMHome["durableRebuildCandidate"] != nil || rt.VMHome["durableRebuildRetiredHome"] != nil {
+	if rt.VMInstance["ownerUid"] != in.UID || rt.VMInstance["builderSlug"] != in.Slug || number(rt.VMInstance["replicas"]) != 1 || rt.VMStopOnPark != nil || !adminapi.CurrentBuilderHome(&s.Source, rt, &s.User) || !d.promotedInstance(rt, vm) {
 		return refuse
 	}
 	if vm.Status != "SUSPENDED" && vm.Status != "RUNNING" && !(stop != nil && vm.Status == "TERMINATED") {

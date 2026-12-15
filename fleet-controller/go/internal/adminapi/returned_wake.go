@@ -17,7 +17,7 @@ func FrozenReturn(ctx context.Context, tx *platformstate.Store, root *platformst
 		root.LiveRelease == nil || *root.LiveRelease != rt.Release || root.Allocation == nil || root.Allocation.ClaimedByUID != owner.UID ||
 		ptrStringValue(root.OwnerUID) != owner.UID || ptrStringValue(root.BuilderSlug) != *owner.Slug ||
 		rt.VMInstance["ownerUid"] != owner.UID || rt.VMInstance["builderSlug"] != *owner.Slug ||
-		rt.VMStopOnPark != nil || rt.VMHome["durableRebuildCandidate"] != nil || rt.VMHome["durableRebuildRetiredHome"] != nil ||
+		rt.VMStopOnPark != nil || !CurrentBuilderHome(root, rt, owner) ||
 		rt.VMImages["instanceId"] != rt.VM["instanceId"] {
 		return false, nil
 	}
