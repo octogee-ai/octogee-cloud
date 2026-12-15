@@ -164,7 +164,28 @@ func (d *deploymentReconciler) assignRolloutLanes(ctx context.Context, ops []pla
 	return nil
 }
 
+func (d *deploymentReconciler) runnableOperations(ctx context.Context, ops []platformstate.OperationRecord) ([]platformstate.OperationRecord, error) {
+	if err := d.assignRolloutLanes(ctx, ops); err != nil {
+		return nil, err
+	}
+	var targets []string
+	for _, op := range ops {
+		if untouchedOperatorMove(op) && op.NextAttemptAt == nil && op.Input["fromGatewayId"] != op.Input["toGatewayId"] {
+			targets = append(targets, *op.GatewayID)
+		}
+	}
+	roots, err := d.store.Gateways.GetRoots(ctx, targets)
+	if err != nil {
+		return nil, err
+	}
+	return selectWithTargets(ops, d.now().UnixMilli(), roots), nil
+}
+
 func selectOperations(ops []platformstate.OperationRecord, now int64) []platformstate.OperationRecord {
+	return selectWithTargets(ops, now, nil)
+}
+
+func selectWithTargets(ops []platformstate.OperationRecord, now int64, targets map[string]platformstate.GatewayRoot) []platformstate.OperationRecord {
 	sort.Slice(ops, func(i, j int) bool {
 		a, b := ops[i], ops[j]
 		if a.Status != b.Status {
@@ -184,7 +205,13 @@ func selectOperations(ops []platformstate.OperationRecord, now int64) []platform
 	// Suspension atomically cancels an untouched inbound move after deletion
 	// has detached its source. Do not let the older move starve that claim.
 	suspensions := make(map[string]platformstate.OperationRecord)
+	parkedKeys := map[string]bool{}
 	for _, op := range ops {
+		if len(targets) > 0 && op.StallPark != nil && op.StallPark["resumedAt"] == nil {
+			for _, k := range resources(op) {
+				parkedKeys[k] = true
+			}
+		}
 		uid := value(op.InputUID)
 		if op.Kind == "suspend-user" && op.Status == "pending" && op.CancellationRequestedAt == nil && op.StallPark == nil &&
 			(op.NextAttemptAt == nil || *op.NextAttemptAt <= now) && uid != "" && op.Input["uid"] == uid && textField(op.Input, "deletionId") != "" && len(resources(op)) == 1 {
@@ -233,6 +260,19 @@ func selectOperations(ops []platformstate.OperationRecord, now int64) []platform
 				// Reserve the same resources until the transaction commits.
 				op = suspension
 				break
+			}
+			// Fleet cannot claim an untouched operator move until the first
+			// release goes live. Reserve the owner and destination, but let
+			// another move use Shared. Never dispatch a skipped move later
+			// in this tick, even if the VM finishes booting in the meantime.
+			if root, ok := targets[value(op.GatewayID)]; ok && op.NextAttemptAt == nil && root.DesiredStatus == "running" && root.GatewayID != op.Input["fromGatewayId"] && originalMoveTarget(&root, op) {
+				source := "g:" + textField(op.Input, "fromGatewayId")
+				for _, key := range keys {
+					if key != source || parkedKeys[key] {
+						busy[key] = true
+					}
+				}
+				continue
 			}
 			if op.Input["durableRecovery"] == true {
 				if op.Status == "running" && op.Output["disklessReturnVersion"] != "1" {
@@ -307,11 +347,12 @@ func (d *deploymentReconciler) operationTick(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := d.assignRolloutLanes(ctx, ops); err != nil {
+	selected, err := d.runnableOperations(ctx, ops)
+	if err != nil {
 		return err
 	}
 	var errs []error
-	for _, op := range selectOperations(ops, d.now().UnixMilli()) {
+	for _, op := range selected {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
