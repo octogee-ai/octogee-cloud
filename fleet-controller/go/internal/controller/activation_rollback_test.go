@@ -53,7 +53,6 @@ func testActivationRollback(t *testing.T, d *deploymentReconciler, guest *warmVM
 	returnID := fmt.Sprintf("mig-%s:scheduler:1:claim:%d", prior, *prev.StartedAt)
 	scheduler := rec{"uid": uid, "slug": "alice", "fromGatewayId": id, "toGatewayId": source, "migrationId": returnID}
 	receipt := rec{"uid": uid, "slug": "alice", "sourceGatewayId": id, "sharedGatewayId": source, "returnOperationId": prior, "migrationId": returnID, "instanceId": "123", "instanceName": "name", "zone": "zone", "homeDiskId": "33", "homeDiskSource": guest.disks.Home["source"], "cutoverCommittedAt": *prev.CutoverCommittedAt, "completedAt": *prev.CompletedAt}
-	check(db.Config.PatchOrchestrator(ctx, rec{"placementAutomationOwner": "client", "placementAutomationYieldedAt": now}, ""))
 	check(db.Journal.PatchOperation(ctx, prior, rec{"schedulerHandoff": scheduler}, nil))
 	check(db.Users.SetFence(ctx, uid, "pendingNativeSchedulerRetirement", receipt, "absent"))
 	defer func() {
@@ -62,7 +61,6 @@ func testActivationRollback(t *testing.T, d *deploymentReconciler, guest *warmVM
 		check(db.Users.SetFence(ctx, uid, "pendingNativeSchedulerRetirement", platformstate.Clear, receipt))
 		check(db.Users.SetActivationLease(ctx, uid, old.ActivationLease, platformstate.ActivationLeaseFence{}))
 		check(db.Journal.PatchOperation(ctx, prior, rec{"schedulerHandoff": platformstate.Clear}, nil))
-		check(db.Config.PatchOrchestrator(ctx, rec{"placementAutomationOwner": "client", "placementAutomationYieldedAt": now}, ""))
 		check(db.Gateways.PatchRoot(ctx, id, rec{"desiredStatus": "running", "updatedBy": "fixture"}, nil))
 		check(db.FleetRegistry.Patch(ctx, id, rec{"vm": before.VM, "vmInstance": before.VMInstance, "heartbeat": before.Heartbeat}, nil))
 	}()

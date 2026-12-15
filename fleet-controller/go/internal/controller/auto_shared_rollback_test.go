@@ -114,10 +114,6 @@ func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platfor
 		check(json.Unmarshal(rec.Body.Bytes(), &reply))
 		return textField(reply, "retryOperationId")
 	}
-	check(db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "client", "placementAutomationYieldedAt": now}, ""))
-	defer func() {
-		check(db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "fleet-controller", "placementAutomationYieldedAt": nil}, ""))
-	}()
 	heartbeat := func(id string, mounted ...string) {
 		check(db.FleetRegistry.RecordHeartbeat(ctx, id, map[string]any{"status": "ready", "lastHeartbeatAt": now, "mountedCustomers": mounted}))
 	}

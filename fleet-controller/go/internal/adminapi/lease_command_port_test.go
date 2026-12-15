@@ -39,7 +39,7 @@ func newLeaseCommandPort(t *testing.T, onShared bool, overrides placementRow) *l
 
 func (p *leaseCommandPort) profile(profile placementRow) {
 	p.t.Helper()
-	p.check(p.db.Config.PatchOrchestrator(p.t.Context(), placementRow{"placementAutomationOwner": "client", "placementAutomationYieldedAt": int64(1), "sizingProfiles": placementRow{"default": profile}}, ""))
+	p.check(p.db.Config.PatchOrchestrator(p.t.Context(), placementRow{"sizingProfiles": placementRow{"default": profile}}, ""))
 }
 
 func (p *leaseCommandPort) call(verb, query string, body placementRow, headers ...string) (int, map[string]any) {
@@ -80,7 +80,7 @@ func (p *leaseCommandPort) receipts() int {
 
 var advanceBody = placementRow{"leaseId": "lease-one", "generation": 1, "fromStatus": "activating", "toStatus": "active"}
 
-func TestPostgresLeaseCommandsWaitForTheClientToOwnPlacement(t *testing.T) {
+func TestPostgresLeaseCommandsActWhateverPlacementOwnerIsStored(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		owner placementRow
@@ -92,14 +92,31 @@ func TestPostgresLeaseCommandsWaitForTheClientToOwnPlacement(t *testing.T) {
 			p := newLeaseCommandPort(t, false, nil)
 			p.check(p.db.Config.PatchOrchestrator(t.Context(), tc.owner, ""))
 			for _, query := range []string{"?dryRun=true", ""} {
-				if status, body := p.call("advance", query, advanceBody); status != 409 || body["code"] != "placement-owner" {
+				if status, body := p.call("advance", query, advanceBody); status != 200 {
 					t.Fatalf("%q: %d %v", query, status, body)
 				}
 			}
-			if p.stored()["status"] != "activating" || p.receipts() != 0 {
-				t.Fatalf("refused advance wrote %v", p.stored())
+			if p.stored()["status"] != "active" {
+				t.Fatalf("advance did not commit: %v", p.stored())
 			}
 		})
+	}
+}
+
+func TestPostgresFleetStateReportsTheClientOwnsPlacement(t *testing.T) {
+	p := newLeaseCommandPort(t, false, nil)
+	p.check(p.db.Config.PatchOrchestrator(t.Context(), placementRow{"placementAutomationOwner": "fleet-controller", "placementAutomationYieldedAt": nil}, ""))
+	server := NewServer(ServerDeps{Store: p.db, InternalServiceKey: "fixture", Now: func() time.Time { return time.UnixMilli(p.now) }})
+	defer server.Shutdown(context.Background())
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/api/admin/fleet/state?sections=placementAutomation", nil)
+	req.Header.Set("X-Internal-Service-Key", "fixture")
+	server.Handler().ServeHTTP(w, req)
+	var out map[string]any
+	p.check(json.Unmarshal(w.Body.Bytes(), &out))
+	state, _ := out["placementAutomation"].(map[string]any)
+	if w.Code != 200 || state["owner"] != "client" || state["phase"] != "client" {
+		t.Fatalf("%d %v", w.Code, out)
 	}
 }
 

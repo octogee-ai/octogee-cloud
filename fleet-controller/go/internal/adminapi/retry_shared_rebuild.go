@@ -141,9 +141,6 @@ func VerifySharedRetry(ctx context.Context, tx *platformstate.Store, child platf
 }
 
 func sharedRetryAuthority(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord, child, repairID string, now int64) error {
-	if err := checkClientPlacement(ctx, tx); err != nil {
-		return err
-	}
 	conflict := rebuildConflict("Shared rollback no longer has its original sole source and empty destination")
 	i := op.Input
 	uid, slug, from, to := asString(i["uid"]), asString(i["userSlug"]), asString(i["fromGatewayId"]), asString(i["toGatewayId"])

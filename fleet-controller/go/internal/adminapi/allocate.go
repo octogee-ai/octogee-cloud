@@ -72,9 +72,6 @@ func (q allocationRequest) apply(ctx context.Context, deps *ServerDeps, dry bool
 		}
 		var result map[string]any
 		err = deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "disposable-gateway.allocate", ReadOnly: dry}, func(tx *platformstate.Store) error {
-			if err := checkClientPlacement(ctx, tx); err != nil {
-				return err
-			}
 			current, err := tx.Users.Get(ctx, q.uid)
 			if err != nil {
 				return err
@@ -277,12 +274,6 @@ func handleAllocate(deps *ServerDeps) http.HandlerFunc {
 		}
 		if err != nil || !validGen || generation < 1 || generation > 9007199254740991 || !validEpoch || epoch < 0 || epoch > 9007199254740991 || q.source == "" || q.lease == "" || q.key == "" || !slices.Contains([]string{"s", "m", "l"}, q.tier) || body["refreshOnly"] != nil && !q.refresh {
 			writeJSON(w, 400, map[string]any{"error": "Expected leaseId, generation, sourceGatewayId, sourceAssignmentEpoch, sizingKey and sizingTier"})
-			return
-		}
-		if err := checkClientPlacement(r.Context(), deps.Store); err != nil {
-			if !RespondAuditOrRefusalError(w, err) {
-				writeClientError(w, 500, errInternalError, err.Error())
-			}
 			return
 		}
 		mutation := map[string]any{"kind": "allocate-isolated-gateway", "sizingKey": q.key, "sizingTier": q.tier, "sourceGatewayId": q.source, "sourceAssignmentEpoch": q.epoch, "refreshOnly": q.refresh}

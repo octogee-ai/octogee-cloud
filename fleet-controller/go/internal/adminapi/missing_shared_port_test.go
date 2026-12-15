@@ -36,11 +36,6 @@ func newMissingSharedPort(t *testing.T) *missingSharedPort {
 	return p
 }
 
-func (p *missingSharedPort) yield() {
-	p.t.Helper()
-	p.check(p.db.Config.PatchOrchestrator(p.t.Context(), placementRow{"placementAutomationOwner": "client", "placementAutomationYieldedAt": int64(1)}, ""))
-}
-
 func (p *missingSharedPort) recover(query, body string, headers ...string) (int, map[string]any) {
 	p.t.Helper()
 	server := NewServer(ServerDeps{Store: p.db, Now: func() time.Time { return time.UnixMilli(p.now) },
@@ -91,23 +86,6 @@ func (p *missingSharedPort) unmoved() {
 	}
 }
 
-func TestPostgresMissingSharedRecoveryWaitsForTheClientToOwnPlacement(t *testing.T) {
-	p := newMissingSharedPort(t)
-	status, body := p.recover("", missingSharedBody(nil))
-	if status != 409 || body["code"] != "placement-owner" {
-		t.Fatalf("default owner: %d %v", status, body)
-	}
-	p.check(p.db.Config.PatchOrchestrator(t.Context(), placementRow{"placementAutomationOwner": "client"}, ""))
-	status, body = p.recover("", missingSharedBody(nil))
-	if status != 409 || body["code"] != "placement-owner" {
-		t.Fatalf("not yet yielded: %d %v", status, body)
-	}
-	if p.observations != 0 {
-		t.Fatalf("read Kubernetes %d times before placement was yielded", p.observations)
-	}
-	p.unmoved()
-}
-
 func TestPostgresMissingSharedRecoveryRefusesUnlessTheSourceIsProvenGone(t *testing.T) {
 	for _, tc := range []struct {
 		name, code string
@@ -135,7 +113,6 @@ func TestPostgresMissingSharedRecoveryRefusesUnlessTheSourceIsProvenGone(t *test
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newMissingSharedPort(t)
-			p.yield()
 			tc.setup(p)
 			for _, query := range []string{"?dryRun=true", ""} {
 				status, body := p.recover(query, missingSharedBody(tc.body))
@@ -148,7 +125,6 @@ func TestPostgresMissingSharedRecoveryRefusesUnlessTheSourceIsProvenGone(t *test
 	}
 	t.Run("malformed request", func(t *testing.T) {
 		p := newMissingSharedPort(t)
-		p.yield()
 		for _, body := range []string{`[]`, missingSharedBody(placementRow{"slug": ""}), missingSharedBody(placementRow{"toGatewayId": "shared-src"}), missingSharedBody(placementRow{"expectedSourceEpoch": -1})} {
 			if status, out := p.recover("", body); status != 400 {
 				t.Fatalf("%s: %d %v", body, status, out)
@@ -160,7 +136,6 @@ func TestPostgresMissingSharedRecoveryRefusesUnlessTheSourceIsProvenGone(t *test
 
 func TestPostgresMissingSharedRecoveryMovesTheUserOnceUnderItsOperationID(t *testing.T) {
 	p := newMissingSharedPort(t)
-	p.yield()
 	status, body := p.recover("?dryRun=true", missingSharedBody(nil))
 	plans, _ := body["plans"].([]any)
 	if status != 200 || body["dryRun"] != true || len(plans) != 1 || plans[0].(map[string]any)["kind"] != "recover-shared-user" {

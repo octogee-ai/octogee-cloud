@@ -29,22 +29,9 @@ func SharedDrainMove(a platformstate.GatewayAssignment, to string, limit int64) 
 	id := "placement-" + helm.CanonicalFingerprint([]any{a.UID, a.Slug, a.GatewayID, to, a.Epoch})[:32]
 	return PlacementMove{UID: a.UID, Slug: a.Slug, From: a.GatewayID, To: to, ID: id, Source: placementSource, Expected: limit, Drain: true, Pair: to}
 }
-func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now int64, dry, client bool) (string, error) {
+func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now int64, dry bool) (string, error) {
 	p := placementRequest{uid: m.UID, slug: m.Slug, id: m.To, first: true, expected: m.Expected}
 	refuse := func(msg string) (string, error) { return "", p.refuse("assignment-changed", msg) }
-	if client {
-		if err := checkClientPlacement(ctx, tx); err != nil {
-			return "", err
-		}
-	} else {
-		cfg, err := tx.Config.GetOrchestrator(ctx)
-		if err != nil {
-			return "", err
-		}
-		if placementOwnership(cfg)["phase"] != "fleet-controller" {
-			return refuse("placement owner changed")
-		}
-	}
 	u, err := tx.Users.Get(ctx, m.UID)
 	if err != nil {
 		return "", err
@@ -191,11 +178,11 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 	}
 	return "created", nil
 }
-func (m PlacementMove) Enqueue(ctx context.Context, db *platformstate.Store, now int64, dry, client bool) (map[string]any, error) {
+func (m PlacementMove) Enqueue(ctx context.Context, db *platformstate.Store, now int64, dry bool) (map[string]any, error) {
 	var outcome string
 	err := db.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.placement.enqueue-migration", ReadOnly: dry}, func(tx *platformstate.Store) error {
 		var err error
-		outcome, err = m.apply(ctx, tx, now, dry, client)
+		outcome, err = m.apply(ctx, tx, now, dry)
 		return err
 	})
 	return map[string]any{"operationId": m.ID, "outcome": outcome}, err
@@ -222,10 +209,10 @@ func handlePlacementMove(deps *ServerDeps) http.HandlerFunc {
 		}
 		input := MutationInput{Req: r, What: "enqueue placement migration", Why: "placement automation (" + m.Source + ")", Target: map[string]any{"gatewayId": m.To, "uid": m.UID}, PreActionStatus: map[string]any{"fromGatewayId": m.From, "expectedTargetUsersAtMost": expected}, Mutation: change}
 		respondMutationOutcome(w, r, deps.Auditor, input, 200, func() (bool, int, any, error) {
-			_, err := m.Enqueue(r.Context(), deps.Store, deps.Now().UnixMilli(), true, true)
+			_, err := m.Enqueue(r.Context(), deps.Store, deps.Now().UnixMilli(), true)
 			return false, 0, nil, err
 		}, func(_ AuditClaim) (map[string]any, MutationClassification, error) {
-			out, err := m.Enqueue(r.Context(), deps.Store, deps.Now().UnixMilli(), false, true)
+			out, err := m.Enqueue(r.Context(), deps.Store, deps.Now().UnixMilli(), false)
 			return out, MutationClassification{}, err
 		})
 	}
