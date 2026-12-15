@@ -65,6 +65,9 @@ func (m *MigrationHTTPState) stageSharedSource(ctx context.Context, scope transf
 		return nil, nil, err
 	}
 	phase = "manifest"
+	if _, workspace.ClosedAccounts, err = m.quiescedAccounts(scope.slug); err != nil {
+		return nil, nil, err
+	}
 	activation, err := sourcetransferstage.CaptureSharedSource(ctx, workspace, stage, m.sourceActivationConfigPath())
 	if err != nil {
 		return nil, nil, err

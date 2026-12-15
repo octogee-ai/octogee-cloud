@@ -904,7 +904,7 @@ func validateManifestAgent(agent map[string]any, account any, bindings []any, sl
 	}, nil
 }
 
-func exportActivationManifestWithSecret(configPath, openclawDir, slug string) (map[string]any, error) {
+func exportActivationManifestWithSecret(configPath, openclawDir, slug string, closed map[string]any) (map[string]any, error) {
 	fp := loadAppliedFingerprint(filepath.Join(openclawDir, "applied-fingerprints.json"), slug)
 	if fp == "" || strings.HasSuffix(fp, "!accounts-verify-pending") || (strings.Contains(fp, "!import-reconcile-pending") && pendingImportAppliedFingerprint(fp) != fp) {
 		return nil, fmt.Errorf("[migration-activation:%s] source has no applied fingerprint; converge it before migration", slug)
@@ -976,6 +976,11 @@ func exportActivationManifestWithSecret(configPath, openclawDir, slug string) (m
 				copied["botToken"] = tok
 			} else {
 				delete(copied, "botToken")
+			}
+			if prior, ok := closed[accountID]; ok && prior == nil {
+				delete(copied, "enabled")
+			} else if ok {
+				copied["enabled"] = prior
 			}
 			srcAccount = copied
 		}
@@ -1355,7 +1360,7 @@ func Prepare(ctx context.Context, phase, scratch, executionID, podUID, root stri
 			return errors.New("PostgreSQL agent handoff requires a live source Gateway with agents.detach; retained-pod SQLite recovery cannot move it")
 		}
 	}
-	manifest, err := exportActivationManifestWithSecret(filepath.Join(root, "openclaw.json"), root, req.Slug)
+	manifest, err := exportActivationManifestWithSecret(filepath.Join(root, "openclaw.json"), root, req.Slug, nil)
 	if err != nil {
 		return err
 	}
@@ -1500,6 +1505,6 @@ func CanExportActivationManifest(root, slug, configPath string) bool {
 	if root == "" || validateSourceConfigFiles(root, configPath) != nil {
 		return false
 	}
-	_, err := exportActivationManifestWithSecret(configPath, root, slug)
+	_, err := exportActivationManifestWithSecret(configPath, root, slug, nil)
 	return err == nil
 }

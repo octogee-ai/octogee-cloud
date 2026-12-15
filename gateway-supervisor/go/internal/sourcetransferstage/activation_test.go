@@ -85,3 +85,60 @@ func TestActivationManifestRetention(t *testing.T) {
 		t.Fatal("accepted manifest drift")
 	}
 }
+
+func TestAQuiescedSourceExportsTheAccountsAsTheUserLeftThem(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(rel, data string) {
+		file := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("customers/alice/IDENTITY.md", "identity")
+	write("customers/alice/projects/web/AGENTS.md", "web")
+	write("customers/alice/projects/api/AGENTS.md", "api")
+	write("applied-fingerprints.json", `{"alice":"abcdefabcdef0123"}`)
+	write("secrets/mattermost-accounts.json", `{"alice-coach":"fixture","alice-proj-web":"fixture","alice-proj-api":"fixture"}`)
+	workspace, _ := json.Marshal(filepath.Join(root, "customers/alice"))
+	project := func(name string) string {
+		dir, _ := json.Marshal(filepath.Join(root, "customers/alice/projects", name))
+		return `"octogee-alice-proj-` + name + `-coach":{"workspace":` + string(dir) + `}`
+	}
+	binding := func(agent, account string) string {
+		return `{"agentId":"` + agent + `","match":{"channel":"mattermost","accountId":"` + account + `"}}`
+	}
+	write("openclaw.json", `{"agents":{"entries":{"octogee-alice-coach":{"workspace":`+string(workspace)+`},`+project("web")+`,`+project("api")+`}},`+
+		`"channels":{"mattermost":{"accounts":{"alice-coach":{"enabled":false},"alice-proj-web":{"enabled":false},"alice-proj-api":{"enabled":false}}}},`+
+		`"bindings":[`+binding("octogee-alice-coach", "alice-coach")+`,`+binding("octogee-alice-proj-web-coach", "alice-proj-web")+`,`+binding("octogee-alice-proj-api-coach", "alice-proj-api")+`]}`)
+	epoch := int64(1)
+	plan := WorkspacePlan{Root: root, Slug: "alice", Agents: []string{"octogee-alice-coach", "octogee-alice-proj-web-coach", "octogee-alice-proj-api-coach"},
+		ClosedAccounts: map[string]any{"alice-coach": nil, "alice-proj-web": true},
+		Current:        func(ctx context.Context) error { return ctx.Err() },
+		Custody:        IdentityCustody{UID: "u1", GatewayID: "shared-a", PodUID: "p1", MigrationID: "mig-test", Epoch: &epoch}}
+	activation, err := CaptureSharedSource(t.Context(), plan, t.TempDir(), filepath.Join(root, "openclaw.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	exported := map[string]any{}
+	sections, _ := activation.manifest["projectAgents"].([]any)
+	for _, raw := range append(sections, any(activation.manifest)) {
+		section, _ := raw.(map[string]any)
+		id, _ := section["accountId"].(string)
+		exported[id] = section["mattermostAccount"]
+	}
+	for id, want := range map[string]any{"alice-coach": "unset", "alice-proj-web": true, "alice-proj-api": false} {
+		got, set := exported[id].(map[string]any)["enabled"]
+		if !set {
+			got = "unset"
+		}
+		if got != want {
+			t.Errorf("%s exported enabled=%v, want %v", id, got, want)
+		}
+	}
+}

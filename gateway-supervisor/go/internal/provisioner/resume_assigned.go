@@ -2,6 +2,8 @@ package provisioner
 
 import (
 	"context"
+	"errors"
+	"os"
 	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/mmsecrets"
@@ -38,6 +40,82 @@ func (m *MigrationHTTPState) servingUser(ctx context.Context, slug string) (*Bro
 		}
 	}
 	return nil, 0, errFresh
+}
+
+const quiescedAccountsFile = "quiesced-accounts.json"
+
+func (m *MigrationHTTPState) closeUserChannels(ctx context.Context, slug string) error {
+	if m.RPC == nil {
+		return errFresh
+	}
+	file, closed, err := m.quiescedAccounts(slug)
+	if err != nil {
+		return err
+	}
+	if closed == nil {
+		closed = map[string]any{}
+	}
+	cfg, err := m.RPC.ConfigGet(ctx)
+	if err != nil {
+		return err
+	}
+	for id, raw := range mattermostAccounts(cfg.Config) {
+		_, recorded := closed[id]
+		if enabled, set := asMap(raw)["enabled"]; ownedAccount(id, slug) && !recorded && (!set || enabled != false) {
+			closed[id] = enabled
+		}
+	}
+	if err := writeReceipt(file, closed); err != nil {
+		return err
+	}
+	if err := m.patchUserAccounts(ctx, slug, closed, func(any) any { return false }); err != nil {
+		return err
+	}
+	return m.setUserChannels(ctx, slug, false, nil)
+}
+
+func (m *MigrationHTTPState) quiescedAccounts(slug string) (string, map[string]any, error) {
+	file, err := publicationFile(m.OpenClawDir, slug, quiescedAccountsFile)
+	if err != nil {
+		return "", nil, err
+	}
+	var closed map[string]any
+	if err := readReceipt(file, &closed); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", nil, err
+	}
+	return file, closed, nil
+}
+
+func (m *MigrationHTTPState) reopenUserChannels(ctx context.Context, slug string) error {
+	file, closed, err := m.quiescedAccounts(slug)
+	if err != nil || closed == nil {
+		return err
+	}
+	if err := m.patchUserAccounts(ctx, slug, closed, func(prior any) any { return prior }); err != nil {
+		return err
+	}
+	return os.Remove(file)
+}
+
+func (m *MigrationHTTPState) patchUserAccounts(ctx context.Context, slug string, ids map[string]any, enabled func(any) any) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	if m.Lifecycle != nil && m.Lifecycle.ConfigCache != nil {
+		m.Lifecycle.ConfigCache.Invalidate()
+		defer m.Lifecycle.ConfigCache.Invalidate()
+	}
+	_, err := ApplyConfigPatch(ctx, ApplyConfigPatchArgs{SkipIfAlreadyApplied: true, LogPrefix: "[channels:" + slug + "]", BuildPatch: func(raw any) (any, error) {
+		present := mattermostAccounts(raw)
+		accounts := map[string]any{}
+		for id, prior := range ids {
+			if _, ok := present[id]; ok {
+				accounts[id] = map[string]any{"enabled": enabled(prior)}
+			}
+		}
+		return map[string]any{"channels": map[string]any{"mattermost": map[string]any{"accounts": accounts}}}, nil
+	}}, ApplyConfigPatchOptions{RPC: m.RPC, Log: m.Log, TotalDeadline: ConfigPatchDeadline})
+	return err
 }
 
 func ownedAccount(id, slug string) bool {
