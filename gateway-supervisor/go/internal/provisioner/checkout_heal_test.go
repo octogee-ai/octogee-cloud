@@ -46,7 +46,7 @@ func newHealFixture(t *testing.T) *healFixture {
 
 func (f *healFixture) mount(t *testing.T) {
 	t.Helper()
-	if err := f.l.ensureWorkspaceRepo(context.Background(), f.snap); err != nil {
+	if _, err := f.l.ensureWorkspaceCheckouts(context.Background(), f.snap); err != nil {
 		t.Fatal(err)
 	}
 }

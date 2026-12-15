@@ -169,11 +169,6 @@ func originURL(ctx context.Context, config string) string {
 	return strings.TrimSpace(string(out))
 }
 
-func (l *LifecycleService) ensureWorkspaceRepo(ctx context.Context, snap *BrokerUserSnapshot) error {
-	_, err := l.ensureWorkspaceCheckouts(ctx, snap)
-	return err
-}
-
 func (l *LifecycleService) attachConfiguredUserCheckouts(ctx context.Context, snap *BrokerUserSnapshot) error {
 	pending, err := l.ensureWorkspaceCheckouts(ctx, snap)
 	if err != nil || len(pending) == 0 {

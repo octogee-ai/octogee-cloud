@@ -29,7 +29,7 @@ func TestRestoreRefusesUnsafeRepositoryConfig(t *testing.T) {
 	fenced := true
 	snap := &BrokerUserSnapshot{Slug: "alice", UID: "uid", GatewayID: l.GatewayID, RepoURL: srv.URL, RuntimeMutationFenced: &fenced, ProjectCheckoutScope: "workspace-only"}
 	snap.RestoreAuthority = &RestoreAuthority{UID: snap.UID, GatewayID: l.GatewayID, Slug: "alice", MigrationID: "migration", FreshRuntimeStores: true, Phase: "dispatched"}
-	if err := l.ensureWorkspaceRepo(ctx, snap); err != nil {
+	if _, err := l.ensureWorkspaceCheckouts(ctx, snap); err != nil {
 		t.Fatal(err)
 	}
 	commits := map[string]string{"workspace": git(fixture, "rev-parse", "HEAD")}
@@ -92,7 +92,7 @@ func restoreWithNestedRepository(t *testing.T, recorded, projectShaped bool) {
 	fenced := true
 	snap := &BrokerUserSnapshot{Slug: "alice", UID: "uid", GatewayID: l.GatewayID, RepoURL: srv.URL, RuntimeMutationFenced: &fenced, ProjectCheckoutScope: "workspace-only"}
 	snap.RestoreAuthority = &RestoreAuthority{UID: snap.UID, GatewayID: l.GatewayID, Slug: "alice", MigrationID: "migration", FreshRuntimeStores: true, Phase: "dispatched"}
-	if err := l.ensureWorkspaceRepo(ctx, snap); err != nil {
+	if _, err := l.ensureWorkspaceCheckouts(ctx, snap); err != nil {
 		t.Fatal(err)
 	}
 	l.Runtime.MarkMounted("alice")
@@ -160,7 +160,7 @@ func TestRestoreRunsGitAgainstTheVerifiedMetadata(t *testing.T) {
 	fenced := true
 	snap := &BrokerUserSnapshot{Slug: "alice", UID: "uid", GatewayID: l.GatewayID, RepoURL: srv.URL, RuntimeMutationFenced: &fenced, ProjectCheckoutScope: "workspace-only"}
 	snap.RestoreAuthority = &RestoreAuthority{UID: snap.UID, GatewayID: l.GatewayID, Slug: "alice", MigrationID: "migration", FreshRuntimeStores: true, Phase: "dispatched"}
-	if err := l.ensureWorkspaceRepo(ctx, snap); err != nil {
+	if _, err := l.ensureWorkspaceCheckouts(ctx, snap); err != nil {
 		t.Fatal(err)
 	}
 	workspace := filepath.Join(l.CustomersDir, "alice")

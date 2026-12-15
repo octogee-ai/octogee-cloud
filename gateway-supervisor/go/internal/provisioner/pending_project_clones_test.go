@@ -43,7 +43,7 @@ func TestEnsureWorkspaceRepoClonesProjectsOnlyForWorkspaceAndProjectsScope(t *te
 	l, workspace, repo, _ := pendingCloneLifecycle(t, "")
 	snap := &BrokerUserSnapshot{Slug: "alice", Projects: []BrokerProjectRestore{{ProjectSlug: "app", GiteaRepoName: repo}}}
 
-	if err := l.ensureWorkspaceRepo(context.Background(), snap); err != nil {
+	if _, err := l.ensureWorkspaceCheckouts(context.Background(), snap); err != nil {
 		t.Fatal(err)
 	}
 	if !l.hasCanonicalWorkspace(context.Background(), "alice") {
@@ -117,7 +117,7 @@ func TestProjectCloneFailureIsPendingAndTheAttachCarriesOn(t *testing.T) {
 
 	t.Run("a cancelled attach is not reported pending", func(t *testing.T) {
 		l, _, repo, _ := pendingCloneLifecycle(t, "")
-		if err := l.ensureWorkspaceRepo(context.Background(), &BrokerUserSnapshot{Slug: "alice"}); err != nil {
+		if _, err := l.ensureWorkspaceCheckouts(context.Background(), &BrokerUserSnapshot{Slug: "alice"}); err != nil {
 			t.Fatal(err)
 		}
 		ctx, cancel := context.WithCancel(context.Background())
