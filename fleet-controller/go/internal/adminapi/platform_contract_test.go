@@ -110,6 +110,12 @@ func TestPostgresPlatformAdminContract(t *testing.T) {
 		t.Fatal("missing gateway")
 	}
 	request("operator", "POST", "/gateways", create, 409, "already exists")
+	for _, body := range []string{`{"gatewayId":"isolated-contract","gatewayClass":"isolated"}`, `{"gatewayId":"isolated-contract","gatewayClass":"isolated","imageProfile":"isolated"}`} {
+		request("operator", "POST", "/gateways", body, 400, "created by activation")
+	}
+	if root, err := db.Gateways.GetRoot(ctx, "isolated-contract"); err != nil || root != nil || prepares != 1 {
+		t.Fatalf("refused isolated create left state: root %v err %v", root, err)
+	}
 	if prepares != 1 {
 		t.Fatal("duplicate touched gateway credentials")
 	}
