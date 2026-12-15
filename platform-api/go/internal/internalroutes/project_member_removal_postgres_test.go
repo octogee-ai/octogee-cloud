@@ -51,6 +51,7 @@ func TestPostgresRawProjectMemberDeletionRevokesTrackedAccess(t *testing.T) {
 	var mu sync.Mutex
 	access := map[string]bool{"git": true, "channel": true, "team": true}
 	var calls []string
+	failChannelRemoval := true
 	transport := rtFunc(func(r *http.Request) (*http.Response, error) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -79,6 +80,10 @@ func TestPostgresRawProjectMemberDeletionRevokesTrackedAccess(t *testing.T) {
 		case "GET /api/v4/channels/channel1/members/user1":
 			return present("channel", `{"channel_id":"channel1","user_id":"user1"}`)
 		case "DELETE /api/v4/channels/channel1/members/user1":
+			if failChannelRemoval {
+				failChannelRemoval = false
+				return projectResponse(500, "{}"), nil
+			}
 			access["channel"] = false
 		case "GET /api/v4/teams/team1/members/user1":
 			return present("team", `{"team_id":"team1","user_id":"user1","roles":"team_user","delete_at":0}`)
@@ -98,11 +103,9 @@ func TestPostgresRawProjectMemberDeletionRevokesTrackedAccess(t *testing.T) {
 	client := &http.Client{Transport: transport}
 	git, err := hosts.NewGiteaGitHost(hosts.GitHostConfig{APIBaseURL: "https://gitea.test/api/v1", HTTPClient: client, Token: func() string { return "fixture" }})
 	must(err)
-	h := NewPlatformStateAPIHandler(PlatformStateAPIDeps{
-		Store:    &FullPlatformStateAdapter{Store: db},
-		GitHost:  git,
-		ChatHost: hosts.NewMattermostChatHost(hosts.ChatHostConfig{BaseURL: "https://chat.test", AdminToken: "fixture", HTTPClient: client}),
-	})
+	chat := hosts.NewMattermostChatHost(hosts.ChatHostConfig{BaseURL: "https://chat.test", AdminToken: "fixture", HTTPClient: client})
+	h := NewPlatformStateAPIHandler(PlatformStateAPIDeps{Store: &FullPlatformStateAdapter{Store: db}, GitHost: git, ChatHost: chat})
+	withoutGit := NewPlatformStateAPIHandler(PlatformStateAPIDeps{Store: &FullPlatformStateAdapter{Store: db}, ChatHost: chat})
 	member := func(uid string) bool {
 		t.Helper()
 		members, err := db.Workspaces.ListProjectMembers(ctx, "alice", "app", "")
@@ -128,8 +131,22 @@ func TestPostgresRawProjectMemberDeletionRevokesTrackedAccess(t *testing.T) {
 		t.Fatalf("untracked member left behind or host touched: member=%t calls=%v", member("u3"), calls)
 	}
 
+	if r := productCall(withoutGit, "DELETE", "/workspaces/alice/projects/app/members/u2", ""); r.Code != 502 || len(calls) != 0 {
+		t.Fatalf("revoke without a git host returned %d %s calls=%v", r.Code, r.Body, calls)
+	}
+	if !member("u2") || count("project_membership_grants") != 1 {
+		t.Fatalf("records dropped without a git host: member=%t grants=%d", member("u2"), count("project_membership_grants"))
+	}
+
+	if r := productCall(h, "DELETE", "/workspaces/alice/projects/app/members/u2", ""); r.Code != 502 {
+		t.Fatalf("failed channel revoke returned %d %s", r.Code, r.Body)
+	}
+	if !access["channel"] || !access["team"] || !member("u2") || count("project_membership_grants") != 1 || count("project_membership_teams") != 1 {
+		t.Fatalf("partial revoke dropped records: access=%v member=%t grants=%d teams=%d", access, member("u2"), count("project_membership_grants"), count("project_membership_teams"))
+	}
+
 	if r := productCall(h, "DELETE", "/workspaces/alice/projects/app/members/u2", ""); r.Code != 204 {
-		t.Fatalf("tracked member delete returned %d %s", r.Code, r.Body)
+		t.Fatalf("tracked member delete retry returned %d %s", r.Code, r.Body)
 	}
 	if access["git"] || access["channel"] || access["team"] {
 		t.Fatalf("tracked access survived the member deletion: %v after %v", access, calls)
