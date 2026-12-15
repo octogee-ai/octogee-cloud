@@ -70,10 +70,10 @@ func TestPostgresSharedMoveReplacedPod(t *testing.T) {
 		{"target replaced before the final copy", "flush-source", source, surge.SurgePod{UID: "dst-2", PodIP: "10.0.0.4", GatewayContainerID: "dst-2-gw", Ready: true, GatewayContainerRunning: true}, true, true, false, false},
 		{"source replaced after the source flush", "final-sync-state", surge.SurgePod{UID: "src-2", PodIP: "10.0.0.3", GatewayContainerID: "src-2-gw"}, target, false, false, false, false},
 		{"source replaced after the commit", "restore-schedules", surge.SurgePod{UID: "src-2", PodIP: "10.0.0.3", GatewayContainerID: "src-2-gw"}, target, false, false, true, false},
-		{"source gateway restarted after the source flush", "final-sync-state", surge.SurgePod{UID: "src", PodIP: "10.0.0.1", GatewayContainerID: "src-gw-2"}, target, false, false, true, false},
+		{"source gateway restarted after the source flush", "final-sync-state", surge.SurgePod{UID: "src", PodIP: "10.0.0.1", GatewayContainerID: "src-gw-2"}, target, false, false, false, false},
 		{"source gateway restarted after the commit", "restore-schedules", surge.SurgePod{UID: "src", PodIP: "10.0.0.1", GatewayContainerID: "src-gw-2"}, target, false, false, true, false},
 		{"target replaced after the commit", "restore-schedules", source, surge.SurgePod{UID: "dst-2", PodIP: "10.0.0.4", GatewayContainerID: "dst-2-gw", Ready: true, GatewayContainerRunning: true}, false, false, false, false},
-		{"source edge restarted after the source flush", "final-sync-state", surge.SurgePod{UID: "src", PodIP: "10.0.0.1", GatewayContainerID: "src-gw", EdgeContainerID: "src-edge-2"}, target, false, false, true, false},
+		{"source edge restarted after the source flush", "final-sync-state", surge.SurgePod{UID: "src", PodIP: "10.0.0.1", GatewayContainerID: "src-gw", EdgeContainerID: "src-edge-2"}, target, false, false, false, false},
 		{"source replaced after the final copy", "final-copied", surge.SurgePod{UID: "src-2", PodIP: "10.0.0.3", GatewayContainerID: "src-2-gw"}, target, false, false, true, false},
 		{"source gateway restarted after the final copy", "final-copied", surge.SurgePod{UID: "src", PodIP: "10.0.0.1", GatewayContainerID: "src-gw-2"}, target, false, false, true, false},
 		{"target replaced after the final copy", "final-copied", source, surge.SurgePod{UID: "dst-2", PodIP: "10.0.0.4", GatewayContainerID: "dst-2-gw", Ready: true, GatewayContainerRunning: true}, false, false, false, false},
@@ -190,15 +190,10 @@ func TestPostgresSharedMoveReplacedPod(t *testing.T) {
 				if op.Status != "succeeded" || op.CutoverCommittedAt == nil || op.RolledBack == nil || *op.RolledBack || user.Fences.Migration != nil || a != nil || b == nil || b.State != "serving" || transfer == nil || transfer.RestoredTo != to || sends["restore@"+target.PodIP] != 1 {
 					t.Fatal("a committed move did not finish after its source pod was replaced", op.Status, sends, transfer)
 				}
-				copied := tc.stopAt != "final-sync-state"
 				for call := range sends {
-					onSource := strings.HasSuffix(call, "@"+source.PodIP) || strings.HasSuffix(call, "@"+tc.source.PodIP)
-					if onSource && call != "unmount@"+tc.source.PodIP && (copied || strings.HasPrefix(call, "resume@") || strings.HasPrefix(call, "restore@")) {
-						t.Fatal("the move expected more from the changed source than it still holds", sends)
+					if (strings.HasSuffix(call, "@"+source.PodIP) || strings.HasSuffix(call, "@"+tc.source.PodIP)) && call != "unmount@"+tc.source.PodIP {
+						t.Fatal("the move expected more from the changed source than a rebuilt pod answers", sends)
 					}
-				}
-				if !copied && sends["finish-rsync-import@"+target.PodIP] != 1 {
-					t.Fatal("the restarted source did not send its final copy", sends)
 				}
 				if sends["unmount@"+tc.source.PodIP] != 1 {
 					t.Fatal("the rebuilt source was not asked to release the user", sends)

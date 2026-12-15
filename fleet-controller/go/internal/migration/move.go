@@ -806,7 +806,7 @@ func (m *moveSession) rebindFlushedSource(ctx context.Context, blocked error) er
 			if !completedTask(task, in) || !validBuilderAck(ack, in, prior.UID, task.AttemptID) {
 				return blocked
 			}
-		} else if m.sourceReplaced() && !completedTask(task, in) {
+		} else if !completedTask(task, in) {
 			return blocked
 		}
 		return nil
