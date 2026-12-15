@@ -261,9 +261,36 @@ func (d *deploymentReconciler) recoverSharedRestore(ctx context.Context, op plat
 	if err != nil {
 		return err
 	}
+	if released, err := r.releaseReplacedPod(ctx, w.pod); released || err != nil {
+		return err
+	}
 	patch, err := r.restoreTransition(ctx, w.pod)
 	if err != nil || len(patch) == 0 {
 		return err
 	}
 	return r.patchObject(ctx, "pod", w.pod, patch)
 }
+
+func (r *restoreRepair) releaseReplacedPod(ctx context.Context, pod kube.K8sObject) (bool, error) {
+	released := false
+	err := r.d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "restore-recovery.release"}, func(tx *platformstate.Store) error {
+		root, err := tx.Gateways.GetRoot(ctx, r.gw)
+		if err != nil || root == nil {
+			return err
+		}
+		f := root.RuntimeRestartFence
+		target := nestedMap(f, "target")
+		if root.GatewayClass != "shared" || f["kind"] != "restore-recovery" || f["attemptId"] != r.op.ID || f["gatewayId"] != r.gw || textField(target, "podUid") == "" || target["podUid"] == pod.Metadata.UID {
+			return nil
+		}
+		if err := tx.Gateways.CompareAndSetRuntimeRestartFence(ctx, r.gw, f, nil); err != nil {
+			return err
+		}
+		now := r.d.now().UnixMilli()
+		released = true
+		return tx.Journal.PatchOperation(ctx, r.op.ID, recoveryMap{"status": "failed", "completedAt": now, "lastProgressAt": now, "nextAttemptAt": platformstate.Clear, "error": errRestorePodReplaced}, opFence(r.op))
+	})
+	return released, err
+}
+
+const errRestorePodReplaced = "restore recovery pod was replaced; its restored home is gone"
