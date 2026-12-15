@@ -170,6 +170,31 @@ func TestPostgresGatewayPatchChangesOnlyDurableDesiredState(t *testing.T) {
 	}
 }
 
+func TestPostgresGatewayPatchWaitsOnlyForARuntimeRestartInFlight(t *testing.T) {
+	for _, tc := range []struct {
+		status string
+		want   int
+	}{{"pending", 409}, {"running", 409}, {"failed", 202}, {"succeeded", 202}} {
+		t.Run(tc.status, func(t *testing.T) {
+			h := newGatewayPortHarness(t)
+			h.root("shared-canary", placementRow{"runtimeRestartFence": placementRow{"gatewayId": "shared-canary", "kind": "process", "attemptId": "restart-1", "phase": "dispatched"}})
+			h.release("shared-canary", 1, "abc1234")
+			h.check(h.db.Journal.CreateOperation(t.Context(), placementRow{"id": "restart-1", "kind": "restart-gateway", "status": tc.status, "createdBy": "fixture", "createdAt": 1, "gatewayId": "shared-canary", "input": placementRow{"gatewayId": "shared-canary"}, "steps": []any{}}))
+			status, out := h.call("PATCH", "/gateways/shared-canary", `{"desiredStatus":"paused"}`)
+			if status != tc.want {
+				t.Fatalf("%d %v", status, out)
+			}
+			root := h.gateway("shared-canary")
+			if tc.want == 409 && (out["code"] != "precondition-failed" || out["reasonCode"] != "runtime-restart-in-flight" || root.DesiredStatus != "running" || root.UpdatedBy != "fixture") {
+				t.Fatalf("refused patch: %v, wrote %+v", out, root)
+			}
+			if tc.want == 202 && root.DesiredStatus != "paused" {
+				t.Fatalf("patch after the restart settled left %s", root.DesiredStatus)
+			}
+		})
+	}
+}
+
 func TestPostgresGatewayRetirementClaimsTheGatewayAndItsOperationTogether(t *testing.T) {
 	h := newGatewayPortHarness(t)
 	for _, tc := range []struct {
