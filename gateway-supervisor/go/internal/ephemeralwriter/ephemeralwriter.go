@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/servicelogger"
 )
 
@@ -113,10 +114,7 @@ func Claim(ctx context.Context, lookup func(string) string, client *http.Client)
 		return nil
 	}
 	rawBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	snippet := string(rawBody)
-	if len(snippet) > 300 {
-		snippet = snippet[:300]
-	}
+	snippet := jstext.Truncate(string(rawBody), 300)
 	return fmt.Errorf("fleet-broker POST %s → %d %s", routePath, resp.StatusCode, snippet)
 }
 

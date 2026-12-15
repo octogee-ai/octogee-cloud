@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/ws"
 )
 
@@ -952,7 +953,7 @@ func (c *HTTPVoiceBrokerClient) EndGrant(ctx context.Context, voiceGrant, sessio
 }
 
 func (c *HTTPVoiceBrokerClient) PostTurn(ctx context.Context, voiceGrant, sessionID, turnID, text string) (*VoiceTurnPost, error) {
-	if !voiceGrantRe.MatchString(voiceGrant) || sessionID == "" || !voiceTurnIDRe.MatchString(turnID) || strings.TrimSpace(text) == "" || len(text) > voiceTurnTextMax {
+	if !voiceGrantRe.MatchString(voiceGrant) || sessionID == "" || !voiceTurnIDRe.MatchString(turnID) || strings.TrimSpace(text) == "" || jstext.Length(text) > voiceTurnTextMax {
 		return nil, errors.New("Voice turn request is malformed")
 	}
 	var out VoiceTurnPost

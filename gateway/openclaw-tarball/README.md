@@ -339,6 +339,55 @@ once the workflow qualifies it.
 
 ## Current Gateway overlay
 
+### December 14 refresh
+
+OpenClaw `2026.12.10` was frozen at `9ccc78f82260f1d1a11063f8c471f1b297eb8ba6`.
+[Exact-tip CI](https://github.com/openclaw/openclaw/actions/runs/49407947979)
+passed only `security-fast` and skipped 41 jobs. The last green
+[scheduled full CI](https://github.com/openclaw/openclaw/actions/runs/49172538837)
+at `8937ecff593c412e57c64a740e9a54b8e8cfb629` passed 152 jobs and skipped 12.
+
+The [overlay](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261214)
+ends at `ecabfb0438ecd4061572bcb52f64422134ca88d0`. Range-diff pairs all
+13 signed-off commits, six unchanged and seven adapted. Native
+[#222580](https://github.com/openclaw/openclaw/pull/222580) now owns async
+inbound registry loading and lender retention. Native cancellation, reload
+cleanup, session activity invalidation and Mattermost fixture cleanup remain.
+The overlay still joins strict stops, settles superseded reloads and checks
+channel membership on retained session partitions. The retained boundaries
+and removal conditions below still apply.
+
+Node 24.22.2 and pnpm 12.15.0 built the clean overlay. The catalog check
+used OpenClaw’s historical mappings locally, matching its schema generator.
+All 11 files matched byte-for-byte on native and overlay under SQLite 3.53.4
+and under Node 26.12.1 with SQLite 3.54.0. Production types, `pnpm check`,
+channel metadata, config docs and all 17 isolated reload tests passed.
+The native comparison passed 741 tests and the focused overlay run passed
+2,541, each with two expected failures. All five PostgreSQL-only skips passed
+separately. One local Doctor migration transaction aborted with the default
+container settings. All 13 agent database tests passed on a fresh instance
+with upstream’s lock and shared memory settings.
+
+The three plugin contracts, broker runtime, root package inventory and import
+graph and 25 staged npm tests passed. SDK declarations are unchanged.
+Browser resources gained four strings. Both objects and the
+[prerelease mirror](https://github.com/ceckert/openclaw/releases/tag/gateway-ecabfb0438ec-20261214)
+passed SHA-256 verification.
+
+| Object | Generation | SHA-256 |
+| --- | --- | --- |
+| `openclaw-fork-244ad599.tgz` | `1797289950497302` | `244ad599e18f2c0fcc1d4983c6bca7cb6dbf0d90cd4404f49b4e6a1eb2d8a09f` |
+| `openclaw-mattermost-c74d9cb7.tgz` | `1797289879731641` | `c74d9cb7103a2f92fc4d15bc80548140b6f65bbd5f251a96a6c6e1dc2cfc6f70` |
+
+[Installer](https://console.cloud.google.com/cloud-build/builds;region=us-central1/424e742b-f2ff-48a8-89d2-ecfe69ddbe7c?project=octogee)
+passed the installed pair, nested npm controls and Linux full-plugin installer.
+[PostgreSQL 16](https://console.cloud.google.com/cloud-build/builds;region=us-central1/646145d5-9967-4815-be3a-3b9e709f0a6f?project=octogee)
+passed the restricted-role roll from `e9c9cd30` and Builder memory restore
+and retry. Both builds passed on the first attempt. Only `sourceSha` changed
+in agent catalog generation `1797290412565515` and Builder state generation
+`1797290412650290`. Cloud lint, the scripts gate, scripts and Gateway Edge
+type checks and 69 focused package, SDK, image and Browser tests passed.
+
 ### December 13 refresh
 
 OpenClaw `2026.12.10` was frozen at `b5c4dae632a201c6ab8f52576f2aa7255896a773`.

@@ -91,7 +91,7 @@ func TestChatHostEnsureReusesWhatAlreadyExists(t *testing.T) {
 	existing := map[string]string{
 		"/api/v4/teams/name/example-team":            `{"id":"team-1","name":"example-team"}`,
 		"/api/v4/users/username/alice":               `{"id":"user-1","username":"alice"}`,
-		"/api/v4/users/username/helper":              `{"id":"bot-1","username":"helper"}`,
+		"/api/v4/users/username/helper":              `{"id":"bot-1","username":"helper","is_bot":true}`,
 		"/api/v4/teams/team-1/channels/name/general": `{"id":"channel-1","name":"general"}`,
 	}
 	mm := chatHostAnswering(t, func(w http.ResponseWriter, r *http.Request) {

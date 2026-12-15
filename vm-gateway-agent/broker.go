@@ -120,9 +120,6 @@ func BrokerPost(ctx context.Context, deps BrokerClientDeps, path string, body ma
 
 func BrokerFailure(label string, resp *http.Response) error {
 	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	text := string(bodyBytes)
-	if len(text) > 200 {
-		text = text[:200]
-	}
+	text := truncateText(string(bodyBytes), 200)
 	return fmt.Errorf("%s: HTTP %d %s", label, resp.StatusCode, text)
 }

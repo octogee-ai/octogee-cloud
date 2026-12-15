@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 type Opcode byte
@@ -438,7 +439,11 @@ func (c *Conn) WriteClose(code uint16, reason string) error {
 		return c.writeFrame(OpcodeClose, true, nil)
 	}
 	if len(reason) > 123 {
-		reason = reason[:123]
+		cut := 123
+		for !utf8.RuneStart(reason[cut]) {
+			cut--
+		}
+		reason = reason[:cut]
 	}
 	buf := make([]byte, 2+len(reason))
 	binary.BigEndian.PutUint16(buf[:2], code)

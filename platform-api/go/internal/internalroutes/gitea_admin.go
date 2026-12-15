@@ -2,7 +2,6 @@ package internalroutes
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"regexp"
 	"strings"
@@ -33,6 +32,7 @@ type GiteaAdminDeps struct {
 	ProvisioningService *fleetbroker.ProvisioningService
 	GitHost             *hosts.GiteaGitHost
 	Store               GiteaAdminStore
+	Now                 func() time.Time
 }
 
 func requireBoundOrgMatches(w http.ResponseWriter, r *http.Request, org string, deps GiteaAdminDeps) bool {
@@ -143,6 +143,7 @@ func gitUserBody(w http.ResponseWriter, r *http.Request, deps GiteaAdminDeps) (*
 
 func NewGiteaAdminHandler(deps GiteaAdminDeps) http.Handler {
 	mux := http.NewServeMux()
+	httpTokens := newScopedGitTokenCache(deps.GitHost, deps.Now)
 	for endpoint, role := range map[string]string{"ensure-org": "", "ensure-workspace-repo": "workspace", "ensure-system-config-repo": "system-config", "ensure-project-coach-repo": "project-coaches"} {
 		mux.HandleFunc("POST /"+endpoint, func(w http.ResponseWriter, r *http.Request) {
 			u, _, _ := gitUserBody(w, r, deps)
@@ -153,7 +154,7 @@ func NewGiteaAdminHandler(deps GiteaAdminDeps) http.Handler {
 		})
 	}
 	mux.HandleFunc("POST /http-token", func(w http.ResponseWriter, r *http.Request) {
-		u, scope, body := gitUserBody(w, r, deps)
+		u, scope, _ := gitUserBody(w, r, deps)
 		if u == nil {
 			return
 		}
@@ -163,16 +164,7 @@ func NewGiteaAdminHandler(deps GiteaAdminDeps) http.Handler {
 			return
 		}
 		bound, _ := middleware.BoundTenantFromContext(r.Context())
-		var ttlSec int64 = 900
-		if num, ok := body["ttlSeconds"].(json.Number); ok {
-			if n, err := num.Int64(); err == nil && n > 0 && n <= 3600 {
-				ttlSec = n
-			}
-		}
-		tok, err := deps.GitHost.IssueHTTPToken(r.Context(), org, hosts.IssueGiteaHTTPTokenOptions{
-			GatewayID: bound.GatewayID, Scopes: []string{scope},
-			TTL: time.Duration(ttlSec) * time.Second,
-		})
+		tok, err := httpTokens.issue(r.Context(), bound.GatewayID, org, scope)
 		if err != nil {
 			server.WriteError(w, http.StatusBadGateway, "gitea_token_issue_failed")
 			return

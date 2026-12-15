@@ -102,7 +102,7 @@ func TestActivityRedactsAndBoundsTranscriptText(t *testing.T) {
 	payload := sanitizedActivityPayload(t, raw)
 	message := payload["message"].(map[string]any)
 	content := message["content"].(string)
-	if utf8.RuneCountInString(content) != activityMessageMaxRunes || !utf8.ValidString(content) {
+	if utf8.RuneCountInString(content) != activityMessageMaxChars || !utf8.ValidString(content) {
 		t.Fatalf("content runes = %d", utf8.RuneCountInString(content))
 	}
 	if meta := message["__openclaw"].(map[string]any); meta["runId"] != "run-1" || meta["id"] != "m" || meta["seq"] != float64(2) {
@@ -141,5 +141,16 @@ func TestActivityDropsMalformedIdentity(t *testing.T) {
 	}
 	if out := SanitizeActivityFrame(raw); strings.Contains(out, "private") || strings.Contains(out, "xxx") {
 		t.Fatal("sanitized frame kept private transcript data")
+	}
+}
+
+func TestActivityCutsTranscriptTextAtFourThousandUTF16Units(t *testing.T) {
+	raw := activityMessageFrame(t, map[string]any{
+		"runId": "run-1", "messageId": "m", "messageSeq": 2,
+		"message": map[string]any{"role": "assistant", "timestamp": 1000, "content": strings.Repeat("👍", 2001), "__openclaw": map[string]any{"runId": "run-1", "id": "m", "seq": 2}},
+	})
+	content := sanitizedActivityPayload(t, raw)["message"].(map[string]any)["content"].(string)
+	if content != strings.Repeat("👍", 2000) {
+		t.Fatalf("content has %d runes, want 2000", utf8.RuneCountInString(content))
 	}
 }

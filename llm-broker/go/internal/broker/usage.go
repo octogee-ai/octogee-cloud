@@ -626,3 +626,33 @@ func (s *LedgerUsageStore) ReadFundedBudgetLedger(ctx context.Context, ref model
 	}
 	return ParseFundedBudgetLedger(stored, &ref), nil
 }
+
+type UsageNotRecordedError struct {
+	Input ModelBrokerUsageRecordInput
+	Err   error
+}
+
+func (e *UsageNotRecordedError) Error() string {
+	return "model broker usage not recorded: " + e.Err.Error()
+}
+
+func (e *UsageNotRecordedError) Unwrap() error { return e.Err }
+
+func (e *UsageNotRecordedError) LogFields() map[string]any {
+	return map[string]any{
+		"eventId":                  e.Input.EventID,
+		"requestId":                e.Input.RequestID,
+		"gatewayId":                e.Input.GatewayID,
+		"ownerUid":                 e.Input.OwnerUID,
+		"provider":                 string(e.Input.Provider),
+		"model":                    e.Input.Model,
+		"path":                     e.Input.Path,
+		"upstreamStatus":           e.Input.UpstreamStatus,
+		"createdAt":                e.Input.Now,
+		"inputTokens":              e.Input.Usage.InputTokens,
+		"outputTokens":             e.Input.Usage.OutputTokens,
+		"cacheReadInputTokens":     e.Input.Usage.CacheReadInputTokens,
+		"cacheCreationInputTokens": e.Input.Usage.CacheCreationInputTokens,
+		"cacheWriteTtl":            string(e.Input.CacheWriteTTL),
+	}
+}

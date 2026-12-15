@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/jstext"
 )
 
 const MaxPDFBytes = 64 * 1024 * 1024
@@ -155,7 +157,7 @@ func ParseArtifactRequestMap(raw map[string]any) (ArtifactRequest, error) {
 		return ArtifactRequest{}, err
 	}
 	filename, ok := raw["filename"].(string)
-	if !ok || len(filename) == 0 || len(filename) > 512 {
+	if !ok || len(filename) == 0 || jstext.Length(filename) > 512 {
 		return ArtifactRequest{}, &ContractError{Message: "invalid artifact filename"}
 	}
 	var runID string
