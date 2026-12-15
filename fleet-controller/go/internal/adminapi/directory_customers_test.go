@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -170,7 +171,11 @@ func TestPostgresAdminDirectory(t *testing.T) {
 	_, err = ledger.UpsertFundedBudgetLedger(ctx, usageledger.UpsertFundedBudgetInput{OwnerUID: "alice", LedgerKey: "award", Binding: binding, NowMs: now, ExpiresAtMs: now + 10000})
 	check(err)
 	_, err = ledger.Record(ctx, usageledger.UsageLedgerEntry{EventID: "two", OwnerKey: "alice", CreatedAt: now, ExpiresAt: now + 86400000,
-		Event: obj{"totalTokens": 10, "costUsd": 0.25, "chargeUsd": 0.45, "model": "synthetic"}, TotalTokens: 10, CostUsd: 0.25, ChargeUsd: 0.45,
+		Event: obj{"totalTokens": 10, "costUsd": 0.25, "chargeUsd": 0.45, "model": "synthetic",
+			"countsTowardSpendWindow": false, "degraded": true, "brokerTokenSecretName": "agent-model-token-canary",
+			"providerKeySecretName": "private-reference", "brokerTokenHash": "private-reference",
+			"usage":         obj{"inputTokens": 1, "outputTokens": 2, "cacheReadInputTokens": 3, "cacheCreationInputTokens": 4},
+			"costBreakdown": obj{"input": 0.03125, "output": 0.0625, "cacheRead": 0.03125, "cacheWrite": 0.125}}, TotalTokens: 10, CostUsd: 0.25, ChargeUsd: 0.45,
 		FundedBudget: &usageledger.FundedBudgetCharge{LedgerKey: "award", OwnerUID: "alice", Binding: binding, ExpiresAtMs: now + 10000}})
 	check(err)
 	for _, tc := range []struct{ campaign, kind string }{{"other", "funded_budget_unavailable"}, {"one", "funded_budget"}} {
@@ -181,5 +186,54 @@ func TestPostgresAdminDirectory(t *testing.T) {
 		if got["kind"] != tc.kind || tc.campaign == "one" && got["usedUsd"] != 0.45 {
 			t.Fatal(got)
 		}
+	}
+
+	// The PWA maps all three arrays directly, including for owners with no traffic.
+	const path = "/alice/broker-diagnostics"
+	empty := get("/bob/broker-diagnostics", 200)
+	if !reflect.DeepEqual(empty, obj{
+		"windows": []any{}, "days": []any{}, "recentCalls": []any{},
+		"decomposition": obj{"input": 0.0, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0},
+	}) {
+		t.Fatal(empty)
+	}
+
+	// The previous spend window stays visible even with a one-day event lookback.
+	start := usageledger.UsageWindowStartMs(now)
+	for i, hours := range []int64{28, 48, 31 * 24} {
+		at := start - hours*time.Hour.Milliseconds()
+		_, err := ledger.Record(ctx, usageledger.UsageLedgerEntry{EventID: fmt.Sprintf("past-%d", i), OwnerKey: "alice", CreatedAt: at, ExpiresAt: now + 86400000,
+			Event: obj{"model": "older", "totalTokens": 7, "costUsd": 0.5}, TotalTokens: 7, CostUsd: 0.5})
+		check(err)
+	}
+	data := get(path+"?days=1", 200)
+	if !reflect.DeepEqual(data["windows"], []any{
+		obj{"windowStartMs": float64(start), "requestCount": 1.0, "totalTokens": 81.0, "costUsd": 1.25},
+		obj{"windowStartMs": float64(start - 28*time.Hour.Milliseconds()), "requestCount": 1.0, "totalTokens": 7.0, "costUsd": 0.5},
+	}) {
+		t.Fatal(data["windows"])
+	}
+	if !reflect.DeepEqual(data["days"], []any{obj{
+		"date": time.UnixMilli(now).UTC().Format(time.DateOnly), "model": "synthetic", "requestCount": 2.0,
+		"totalTokens": 91.0, "costUsd": 1.5, "cacheWriteUsd": 0.125,
+	}}) || !reflect.DeepEqual(data["decomposition"], obj{"input": 0.03125, "output": 0.0625, "cacheRead": 0.03125, "cacheWrite": 0.125}) {
+		t.Fatal(data)
+	}
+	calls := get(path+"?days=14", 200)["recentCalls"].([]any)
+	if len(calls) != 4 || calls[2].(obj)["model"] != "older" || calls[1].(obj)["cacheReadTokens"] != 0.0 || calls[1].(obj)["brokerTokenSecretName"] != nil {
+		t.Fatal(calls)
+	}
+	if !reflect.DeepEqual(calls[0], obj{
+		"at": float64(now), "model": "synthetic", "costUsd": 0.25, "brokerTokenSecretName": "agent-model-token-canary",
+		"degraded": true, "inputTokens": 1.0, "outputTokens": 2.0, "cacheReadTokens": 3.0, "cacheWriteTokens": 4.0,
+	}) {
+		t.Fatal(calls[0])
+	}
+	_, err = pool.Exec(ctx, "INSERT INTO "+schema+`.model_broker_usage_events(event_id,owner_key,created_at,expires_at,event)
+		SELECT 'older-'||i,'alice',$1::bigint-i,$1::bigint+86400000,'{}'::jsonb FROM generate_series(1,26) i`, now)
+	check(err)
+	calls = get(path, 200)["recentCalls"].([]any)
+	if len(calls) != 25 || calls[24].(obj)["at"] != float64(now-23) || calls[24].(obj)["model"] != "unknown" {
+		t.Fatal(calls)
 	}
 }

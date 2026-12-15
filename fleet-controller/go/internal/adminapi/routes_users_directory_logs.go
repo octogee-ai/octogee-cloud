@@ -2,13 +2,16 @@ package adminapi
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/usageledger"
 )
 
 type UserProvisioningClient interface {
@@ -239,18 +242,66 @@ func handleGetUserAudit(deps *ServerDeps) http.HandlerFunc {
 	}
 }
 
+// Spend periods retain only the current bucket. Rebuild the last twelve from
+// counted events independently of the requested day range and event limit.
+// The daily and recent projections include calls outside the spend window.
 func handleGetUserBrokerDiagnostics(deps *ServerDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		uid := r.PathValue("uid")
 		days := parseIntQuery(r, "days", 14, 1, 30)
-		windows := []any{}
-		if deps.UsageLedger != nil {
-			sinceMs := deps.Now().AddDate(0, 0, -days).UnixMilli()
-			if sum, err := deps.UsageLedger.ReadOwnerUsageSummary(r.Context(), uid, sinceMs); err == nil {
-				windows = append(windows, sum)
-			}
+		now := deps.Now().UnixMilli()
+		since := now - (time.Duration(days) * 24 * time.Hour).Milliseconds()
+		const window = usageledger.ModelBrokerUsageWindowMs
+		first := usageledger.UsageWindowStartMs(now) - 11*window
+		table := pgx.Identifier{deps.Store.Schema(), "model_broker_usage_events"}.Sanitize()
+		var result json.RawMessage
+		err := deps.Store.Pool().QueryRow(r.Context(), `WITH windows AS (
+ SELECT created_at / $5::bigint * $5 AS "windowStartMs", count(*) AS "requestCount",
+        coalesce(sum((event->>'totalTokens')::bigint),0) AS "totalTokens",
+        coalesce(sum((event->>'costUsd')::numeric),0) AS "costUsd"
+ FROM `+table+`
+ WHERE owner_key=$1 AND created_at BETWEEN $4 AND $2
+   AND event->'countsTowardSpendWindow' IS DISTINCT FROM 'false'::jsonb
+ GROUP BY 1
+), events AS (
+ SELECT created_at, seq, coalesce(event->>'model','unknown') AS model,
+        coalesce((event->>'totalTokens')::bigint,0) AS tokens,
+        coalesce((event->>'costUsd')::numeric,0) AS cost,
+        event->'costBreakdown' AS breakdown, event->'usage' AS usage,
+        event->'degraded' = 'true'::jsonb AS degraded,
+        CASE WHEN jsonb_typeof(event->'brokerTokenSecretName')='string'
+             THEN event->>'brokerTokenSecretName' END AS "brokerTokenSecretName"
+ FROM `+table+`
+ WHERE owner_key=$1 AND created_at BETWEEN $3 AND $2
+ ORDER BY created_at DESC,seq DESC LIMIT 20000
+), days AS (
+ SELECT to_char(to_timestamp(created_at/1000.0) AT TIME ZONE 'UTC','YYYY-MM-DD') AS date,
+        model, count(*) AS "requestCount", sum(tokens) AS "totalTokens", sum(cost) AS "costUsd",
+        coalesce(sum((breakdown->>'cacheWrite')::numeric),0) AS "cacheWriteUsd"
+ FROM events GROUP BY 1,2
+), recent AS (
+ SELECT created_at AS at, model, cost AS "costUsd", coalesce(degraded,false) AS degraded,
+        "brokerTokenSecretName",
+        coalesce((usage->>'inputTokens')::bigint,0) AS "inputTokens",
+        coalesce((usage->>'outputTokens')::bigint,0) AS "outputTokens",
+        coalesce((usage->>'cacheCreationInputTokens')::bigint,0) AS "cacheWriteTokens",
+        coalesce((usage->>'cacheReadInputTokens')::bigint,0) AS "cacheReadTokens"
+ FROM events ORDER BY created_at DESC,seq DESC LIMIT 25
+)
+SELECT json_build_object(
+ 'windows', coalesce((SELECT json_agg(w ORDER BY "windowStartMs" DESC) FROM windows w),'[]'),
+ 'days', coalesce((SELECT json_agg(d ORDER BY date,model) FROM days d),'[]'),
+ 'decomposition', json_build_object(
+    'input', coalesce(sum((breakdown->>'input')::numeric),0),
+    'output', coalesce(sum((breakdown->>'output')::numeric),0),
+    'cacheRead', coalesce(sum((breakdown->>'cacheRead')::numeric),0),
+    'cacheWrite', coalesce(sum((breakdown->>'cacheWrite')::numeric),0)),
+ 'recentCalls', coalesce((SELECT json_agg(c) FROM recent c),'[]'))
+FROM events`, r.PathValue("uid"), now, since, first, window).Scan(&result)
+		if err != nil {
+			directoryFailure(w, err)
+			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"windows": windows})
+		writeJSON(w, http.StatusOK, result)
 	}
 }
 
