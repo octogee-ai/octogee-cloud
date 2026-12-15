@@ -30,6 +30,10 @@ type fallbackBroker struct {
 	resolve  func(c *VoiceConversation, call int)
 	resolves int
 	check    time.Duration
+	journal  []string
+	archived []VoiceArchiveEntry
+	ready    func() bool
+	poll     time.Duration
 }
 
 func (b *fallbackBroker) conversation() VoiceConversation {
@@ -200,7 +204,8 @@ func startFallbackRunWith(t *testing.T, broker *fallbackBroker, native, relayCon
 			}, http.StatusOK, nil
 		},
 		EventSourceFor:     func(agentID string) AgentEventSource { return events.Source(agentID) },
-		IsAgentReady:       func(string) bool { return true },
+		IsAgentReady:       func(string) bool { return broker.ready == nil || broker.ready() },
+		AgentReadinessPoll: broker.poll,
 		ReadRelayStatus:    func(context.Context, string) (*RelayStatus, error) { return status, nil },
 		CreateRelayClient:  func(string) VoiceRelayClient { return run.relay },
 		CreateVAD:          func() SpeechProbabilityModel { return NewSpectralVad() },
