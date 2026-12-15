@@ -419,45 +419,47 @@ func StartOpenClawRuntime(deps *BootDeps, supervisor *ProcessSupervisor, gateway
 	return nil
 }
 
-func StartAuxiliaryRunners(deps *BootDeps, supervisor *ProcessSupervisor, gatewayClass GatewayClass) error {
+func auxiliaryRunners(deps *BootDeps, gatewayClass GatewayClass) []SupervisedRunnerSpec {
 	runnerCommand := deps.Paths.BundledRunner
 	if gatewayClass == GatewayClassShared {
 		runnerCommand = deps.Paths.SharedAuxiliaryRunner
 	}
-
-	supervisor.SuperviseRunner(SupervisedRunnerSpec{
+	runners := []SupervisedRunnerSpec{{
 		Name:           "fleet-controller",
 		RestartDelayMs: 5000,
 		RunnerCommand:  runnerCommand,
 		EntrypointPath: ResolveEntrypoint(deps.Paths, BootEntrypoints.Provisioner),
-	})
-
-	if gatewayClass == GatewayClassIsolated {
-		supervisor.SuperviseRunner(SupervisedRunnerSpec{
+	}}
+	if gatewayClass != GatewayClassIsolated {
+		return runners
+	}
+	return append(runners,
+		SupervisedRunnerSpec{
 			Name:           "isolated-toolchain-hydrator",
 			RestartDelayMs: 30000,
 			RunnerCommand:  runnerCommand,
 			EntrypointPath: ResolveEntrypoint(deps.Paths, BootEntrypoints.IsolatedToolchainHydrator),
-		})
-	}
-
-	deps.Log("In-gateway project code runners disabled: previews and publishing use the isolated build service")
-	deps.Log("site-build-api disabled: site publishing runs through trusted CI/CD, not the gateway pod")
-
-	supervisor.SuperviseRunner(SupervisedRunnerSpec{
-		Name:           "byosub-syncback",
-		RestartDelayMs: 30000,
-		RunnerCommand:  runnerCommand,
-		EntrypointPath: ResolveEntrypoint(deps.Paths, BootEntrypoints.ByosubSyncbackRunner),
-	})
-
-	if gatewayClass == GatewayClassIsolated {
-		supervisor.SuperviseRunner(SupervisedRunnerSpec{
+		},
+		SupervisedRunnerSpec{
+			Name:           "byosub-syncback",
+			RestartDelayMs: 30000,
+			RunnerCommand:  runnerCommand,
+			EntrypointPath: ResolveEntrypoint(deps.Paths, BootEntrypoints.ByosubSyncbackRunner),
+		},
+		SupervisedRunnerSpec{
 			Name:           "system-config-watch",
 			RestartDelayMs: 5000,
 			RunnerCommand:  runnerCommand,
 			EntrypointPath: ResolveEntrypoint(deps.Paths, BootEntrypoints.SystemConfigWatch),
-		})
+		},
+	)
+}
+
+func StartAuxiliaryRunners(deps *BootDeps, supervisor *ProcessSupervisor, gatewayClass GatewayClass) error {
+	deps.Log("In-gateway project code runners disabled: previews and publishing use the isolated build service")
+	deps.Log("site-build-api disabled: site publishing runs through trusted CI/CD, not the gateway pod")
+	for _, runner := range auxiliaryRunners(deps, gatewayClass) {
+		supervisor.SuperviseRunner(runner)
 	}
 
 	supervisor.StartMetricsExporter()
