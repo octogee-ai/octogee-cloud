@@ -68,7 +68,7 @@ func (m *MigrationHTTPState) configPreflight(env *SignedMigrationEnvelope) (conf
 	p.uid, _ = body["uid"].(string)
 	p.revision, _ = body["expectedSystemConfigCommit"].(string)
 	p.build, _ = body["targetOpenClawSourceSha"].(string)
-	if !identity.IsValidUsername(p.slug) || body["gatewayId"] != m.GatewayID || p.uid == "" || len(p.uid) > 128 || strings.Contains(p.uid, "/") || !preflightSHA.MatchString(p.build) || m.LookupEnv == nil {
+	if !identity.IsValidUsername(p.slug) || body["gatewayId"] != m.GatewayID || p.uid == "" || len(p.uid) > 128 || strings.Contains(p.uid, "/") || m.LookupEnv == nil {
 		return p, errPreflight
 	}
 	p.pod = m.LookupEnv("POD_UID")
@@ -76,10 +76,16 @@ func (m *MigrationHTTPState) configPreflight(env *SignedMigrationEnvelope) (conf
 	if p.dir == "" {
 		p.dir = m.OpenClawDir
 	}
-	if !filepath.IsAbs(p.dir) || !filepath.IsAbs(m.OpenClawDir) || body["sharedSource"] != nil {
+	if !filepath.IsAbs(p.dir) || !filepath.IsAbs(m.OpenClawDir) {
 		return p, errPreflight
 	}
-	for key, kind := range map[string]string{"isolatedCandidate": "isolatedConfigPreflight", "plannedShared": "plannedSharedConfigPreflight", "disklessShared": "disklessConfigPreflight", "sharedEligibility": "sharedEligibility"} {
+	for key, kind := range map[string]string{
+		"isolatedCandidate": "isolatedConfigPreflight",
+		"plannedShared":     "plannedSharedConfigPreflight",
+		"disklessShared":    "disklessConfigPreflight",
+		"sharedEligibility": "sharedEligibility",
+		"sharedSource":      "sharedSource",
+	} {
 		val, present := body[key]
 		if !present {
 			continue
@@ -90,7 +96,16 @@ func (m *MigrationHTTPState) configPreflight(env *SignedMigrationEnvelope) (conf
 		p.kind = kind
 		p.input = maps.Clone(preflightObject(val))
 	}
-	if p.kind == "" {
+	if p.kind == "sharedSource" {
+		_, hasTarget := body["targetOpenClawSourceSha"]
+		_, hasConfig := body["expectedSystemConfigCommit"]
+		p.build, _ = p.input["sourceOpenClawSourceSha"].(string)
+		if hasTarget || hasConfig || !preflightSHA.MatchString(p.build) {
+			return p, errPreflight
+		}
+		return p, nil
+	}
+	if p.kind == "" || !preflightSHA.MatchString(p.build) {
 		return p, errPreflight
 	}
 	if p.kind == "sharedEligibility" || p.kind == "plannedSharedConfigPreflight" {
@@ -293,6 +308,9 @@ func (p configPreflight) baseline(raw []byte, ids []string) (map[string]any, err
 	return b, nil
 }
 func (p configPreflight) run(ctx context.Context) (map[string]any, error) {
+	if p.kind == "sharedSource" {
+		return p.attestSharedSource()
+	}
 	if err := p.check(); err != nil {
 		return nil, err
 	}
