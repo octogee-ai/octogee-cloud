@@ -257,6 +257,8 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 		write(src, "openclaw.json", fmt.Sprintf(`{"agents":{"entries":{"octogee-alice-coach":{"workspace":%q}}},"channels":{"mattermost":{"accounts":{"alice-coach":{"allowFrom":["abcdefghijklmnopqrstuvwxyz"],"groupAllowFrom":["abcdefghijklmnopqrstuvwxyz"]}}}},"bindings":[{"agentId":"octogee-alice-coach","match":{"channel":"mattermost","accountId":"alice-coach"}}]}`, filepath.Join(src, "customers/alice")))
 	}
 	seed(t, src)
+	write(src, "openclaw.json", fmt.Sprintf(`{"agents":{"entries":{"octogee-alice-coach":{"workspace":%q}}},"channels":{"mattermost":{"accounts":{"alice-coach":{"enabled":false,"allowFrom":["abcdefghijklmnopqrstuvwxyz"],"groupAllowFrom":["abcdefghijklmnopqrstuvwxyz"]}}}},"bindings":[{"agentId":"octogee-alice-coach","match":{"channel":"mattermost","accountId":"alice-coach"}}]}`, filepath.Join(src, "customers/alice")))
+	write(src, filepath.Join(publicationRoot, "alice", quiescedAccountsFile), `{"alice-coach":null}`)
 	dst := t.TempDir()
 	from, to := gateway("src", src), gateway("dst", dst)
 	scope := transferScope{"mig-test", "alice", "final"}
@@ -317,6 +319,9 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 	check(err)
 	if len(values) != 2 || values["alice-coach"] != "fixture" || values["other-coach"] != "keep" || !targetPatch.SecretsChanged {
 		t.Fatal("wrong account rotation")
+	}
+	if enabled, set := asMap(mattermostAccounts(targetPatch.Patch)["alice-coach"])["enabled"]; set {
+		t.Fatalf("the target imports the source's quiesce as enabled=%v", enabled)
 	}
 	entry := asMap(asMap(asMap(targetPatch.Patch["agents"])["entries"])["octogee-alice-coach"])
 	if entry["workspace"] != filepath.Join(dst, "customers", "alice") {
@@ -411,6 +416,12 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 	call(from, "resume", resume, 200)
 	if sourceRPC.restored != 1 || sourceRPC.patches != 1 {
 		t.Fatal("source did not resume")
+	}
+	if _, set := asMap(mattermostAccounts(sourceRPC.cfg)["alice-coach"])["enabled"]; set {
+		t.Fatal("the resumed source kept its quiesce")
+	}
+	if _, err := os.Stat(filepath.Join(src, publicationRoot, "alice", quiescedAccountsFile)); !os.IsNotExist(err) {
+		t.Fatal("the resumed source kept its quiesce record")
 	}
 	prepare, finish, push := "prepare-rsync-import", "finish-rsync-import", "push-rsync-state"
 	body := func(phase string) map[string]any {

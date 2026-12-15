@@ -48,13 +48,12 @@ func (m *MigrationHTTPState) closeUserChannels(ctx context.Context, slug string)
 	if m.RPC == nil {
 		return errFresh
 	}
-	file, err := publicationFile(m.OpenClawDir, slug, quiescedAccountsFile)
+	file, closed, err := m.quiescedAccounts(slug)
 	if err != nil {
 		return err
 	}
-	closed := map[string]any{}
-	if err := readReceipt(file, &closed); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	if closed == nil {
+		closed = map[string]any{}
 	}
 	cfg, err := m.RPC.ConfigGet(ctx)
 	if err != nil {
@@ -75,15 +74,21 @@ func (m *MigrationHTTPState) closeUserChannels(ctx context.Context, slug string)
 	return m.setUserChannels(ctx, slug, false, nil)
 }
 
-func (m *MigrationHTTPState) reopenUserChannels(ctx context.Context, slug string) error {
+func (m *MigrationHTTPState) quiescedAccounts(slug string) (string, map[string]any, error) {
 	file, err := publicationFile(m.OpenClawDir, slug, quiescedAccountsFile)
 	if err != nil {
-		return err
+		return "", nil, err
 	}
-	closed := map[string]any{}
-	if err := readReceipt(file, &closed); errors.Is(err, os.ErrNotExist) {
-		return nil
-	} else if err != nil {
+	var closed map[string]any
+	if err := readReceipt(file, &closed); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", nil, err
+	}
+	return file, closed, nil
+}
+
+func (m *MigrationHTTPState) reopenUserChannels(ctx context.Context, slug string) error {
+	file, closed, err := m.quiescedAccounts(slug)
+	if err != nil || closed == nil {
 		return err
 	}
 	if err := m.patchUserAccounts(ctx, slug, closed, func(prior any) any { return prior }); err != nil {
