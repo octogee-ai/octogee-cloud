@@ -40,6 +40,10 @@ func TestDashboardAllowlistJudgesAndForwardsTheEncodedPath(t *testing.T) {
 		"/api/users/profile%2Fa%20b/avatar?v=hash%2Fimage",
 		"/approve/approval%3A%F0%9F%A6%9E%2Fpercent%25",
 		"/chat/octogee-a-coach/" + strings.Repeat("%252e%252e/", 6) + "hooks",
+		"/chat/agent%3Amain",
+		"/dashboard/agent%3Amain",
+		"/settings/agents/agent%3Aone/files",
+		"/workboard/city%20scout",
 	}
 	for _, suffix := range forwarded {
 		t.Run("forwards "+suffix, func(t *testing.T) {
@@ -58,6 +62,15 @@ func TestDashboardAllowlistJudgesAndForwardsTheEncodedPath(t *testing.T) {
 		"/chat/octogee-a-coach/x%3Ftoken=leak",
 		"/chat/octogee-a-coach/%00",
 		"/approve/approval%3Aok/extra",
+		"/chat/a%00",
+		"/chat/a%0d%0a",
+		"/chat/a%3Ftoken=x",
+		"/workboard/a%23x",
+		"/dashboard/a%3Fb",
+		"/settings/agents/a/b%0a",
+		"/chat/octogee-a-coach/a%23b",
+		"/avatar/a%00",
+		"/approve/a%0a",
 	}
 	for _, suffix := range refused {
 		t.Run("refuses "+suffix, func(t *testing.T) {

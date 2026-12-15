@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -806,9 +807,9 @@ var (
 	themeRe            = regexp.MustCompile(`^/themes/[A-Za-z0-9_-]+\.css$`)
 	controlResPathRe   = regexp.MustCompile(`^/(?:avatar|__openclaw__/(?:catalog-icon|channel-avatar|link-favicon|plugin-icon|workspace-icon))/([^/]+)$`)
 	userAvatarPathRe   = regexp.MustCompile(`^/api/users/([^/]+)/avatar$`)
-	dynamicChatDashRe  = regexp.MustCompile(`(?i)^/(?:chat|dashboard)/[A-Za-z0-9][A-Za-z0-9._~:%-]{0,511}$`)
-	dynamicAgentSetRe  = regexp.MustCompile(`(?i)^/settings/agents/[A-Za-z0-9][A-Za-z0-9._~:%-]{0,511}(?:/[A-Za-z0-9][A-Za-z0-9._~:%-]{0,511})?$`)
-	dynamicWorkboardRe = regexp.MustCompile(`(?i)^/workboard/[A-Za-z0-9][A-Za-z0-9._~:%-]{0,511}$`)
+	dynamicChatDashRe  = regexp.MustCompile(`(?i)^/(?:chat|dashboard)/([A-Za-z0-9][A-Za-z0-9._~:%-]{0,511})$`)
+	dynamicAgentSetRe  = regexp.MustCompile(`(?i)^/settings/agents/([A-Za-z0-9][A-Za-z0-9._~:%-]{0,511})(?:/([A-Za-z0-9][A-Za-z0-9._~:%-]{0,511}))?$`)
+	dynamicWorkboardRe = regexp.MustCompile(`(?i)^/workboard/([A-Za-z0-9][A-Za-z0-9._~:%-]{0,511})$`)
 	dynamicMemoryRe    = regexp.MustCompile(`(?i)^/settings/memory/(?:memories|dreams|settings)$`)
 	sessionRouteRe     = regexp.MustCompile(`^/(?:chat|dashboard)/([A-Za-z0-9][A-Za-z0-9._~-]{0,511})/(.+)$`)
 	sessionSegmentRe   = regexp.MustCompile(`^[A-Za-z0-9._~:%-]{1,512}$`)
@@ -882,24 +883,37 @@ func isControlResourceOrApproval(suffix string) bool {
 		suffix = "/"
 	}
 	if m := controlResPathRe.FindStringSubmatch(suffix); len(m) == 2 {
-		if dec, err := url.PathUnescape(m[1]); err == nil && dec != "" {
+		if dec, err := url.PathUnescape(m[1]); err == nil && dec != "" && !strings.ContainsFunc(dec, unicode.IsControl) {
 			return true
 		}
 	}
 	if m := userAvatarPathRe.FindStringSubmatch(suffix); len(m) == 2 {
-		if dec, err := url.PathUnescape(m[1]); err == nil && dec != "" {
+		if dec, err := url.PathUnescape(m[1]); err == nil && dec != "" && !strings.ContainsFunc(dec, unicode.IsControl) {
 			return true
 		}
 	}
 	if strings.HasPrefix(suffix, "/approve/") {
 		enc := suffix[len("/approve/"):]
 		if enc != "" && !strings.Contains(enc, "/") && len(enc) <= 4096 {
-			if dec, err := url.PathUnescape(enc); err == nil && dec != "" && dec != "." && dec != ".." {
+			if dec, err := url.PathUnescape(enc); err == nil && dec != "" && dec != "." && dec != ".." && !strings.ContainsFunc(dec, unicode.IsControl) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+func safeRouteSegments(segs []string) bool {
+	for _, seg := range segs {
+		if !sessionSegmentRe.MatchString(seg) {
+			return false
+		}
+		dec, err := url.PathUnescape(seg)
+		if err != nil || strings.ContainsAny(dec, "/\\?#") || strings.ContainsFunc(dec, unicode.IsControl) {
+			return false
+		}
+	}
+	return true
 }
 
 func IsDashboardBundledAsset(route string) bool {
@@ -946,7 +960,12 @@ func IsOpenClawControlHTTPResource(originalURL, gatewayID string) bool {
 	if route == "/" || route == "/control-ui-config.json" || dashboardRoutes[strings.ToLower(route)] {
 		return true
 	}
-	if dynamicChatDashRe.MatchString(route) || dynamicAgentSetRe.MatchString(route) || dynamicWorkboardRe.MatchString(route) || dynamicMemoryRe.MatchString(route) || strings.ToLower(route) == "/settings/plugins/discover" {
+	for _, re := range []*regexp.Regexp{dynamicChatDashRe, dynamicAgentSetRe, dynamicWorkboardRe} {
+		if m := re.FindStringSubmatch(route); m != nil {
+			return safeRouteSegments(slices.DeleteFunc(m[1:], func(seg string) bool { return seg == "" }))
+		}
+	}
+	if dynamicMemoryRe.MatchString(route) || strings.ToLower(route) == "/settings/plugins/discover" {
 		return true
 	}
 	if m := sessionRouteRe.FindStringSubmatch(route); len(m) == 3 {
@@ -954,21 +973,8 @@ func IsOpenClawControlHTTPResource(originalURL, gatewayID string) bool {
 		if len(segs) > 0 && segs[0] == "~key" {
 			segs = segs[1:]
 		}
-		if len(segs) > 0 {
-			ok := true
-			for _, seg := range segs {
-				if !sessionSegmentRe.MatchString(seg) {
-					ok = false
-					break
-				}
-				if dec, err := url.PathUnescape(seg); err != nil || strings.ContainsAny(dec, "/\\") || strings.ContainsFunc(dec, unicode.IsControl) {
-					ok = false
-					break
-				}
-			}
-			if ok {
-				return true
-			}
+		if len(segs) > 0 && safeRouteSegments(segs) {
+			return true
 		}
 	}
 	if IsDashboardBundledAsset(route) || isControlResourceOrApproval(route) {
