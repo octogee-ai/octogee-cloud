@@ -30,9 +30,12 @@ func (a *FullPlatformStateAdapter) ArchiveProject(ctx context.Context, p *platfo
 	})
 }
 
-var errOwnerMoving = errors.New("project owner is moving between gateways")
+var (
+	errOwnerMoving      = errors.New("project owner is moving between gateways")
+	errGatewayRepairing = errors.New("project owner's gateway is under source repair")
+)
 
-func ownerMoving(ctx context.Context, s *platformstate.Store, uid string, statuses ...string) error {
+func ownerBusy(ctx context.Context, s *platformstate.Store, uid string, statuses ...string) error {
 	moves, err := s.Journal.ListOperationsForUID(ctx, uid, "migrate-user", statuses)
 	if err != nil {
 		return err
@@ -40,11 +43,24 @@ func ownerMoving(ctx context.Context, s *platformstate.Store, uid string, status
 	if len(moves) > 0 {
 		return errOwnerMoving
 	}
+	repairs, err := s.Journal.ListOperationsByKind(ctx, "restart-gateway", "pending", "running")
+	if err != nil {
+		return err
+	}
+	for _, op := range repairs {
+		recovery, _ := op.Input["sourceRecovery"].(map[string]any)
+		pinned, _ := recovery["assignments"].([]any)
+		for _, row := range pinned {
+			if a, _ := row.(map[string]any); a["uid"] == uid {
+				return errGatewayRepairing
+			}
+		}
+	}
 	return nil
 }
 
 func (a *FullPlatformStateAdapter) PrepareRemoval(ctx context.Context, p *platformstate.WorkspaceProject, revoke func(platformstate.ProjectGrant) error) error {
-	if err := ownerMoving(ctx, a.Store, p.OwnerUID, "pending", "running"); err != nil {
+	if err := ownerBusy(ctx, a.Store, p.OwnerUID, "pending", "running"); err != nil {
 		return err
 	}
 	if err := a.Store.Workspaces.PatchProject(ctx, p.WorkspaceSlug, p.ProjectSlug, map[string]any{"pendingDeletion": true}, p.Revision); err != nil {
@@ -74,7 +90,7 @@ func (a *FullPlatformStateAdapter) RevokeProjectMember(ctx context.Context, p *p
 
 func (a *FullPlatformStateAdapter) FinalizeRemoval(ctx context.Context, p *platformstate.WorkspaceProject, channels []platformstate.WorkspaceChannel) error {
 	return a.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.delete"}, func(tx *platformstate.Store) error {
-		if err := ownerMoving(ctx, tx, p.OwnerUID, "running"); err != nil {
+		if err := ownerBusy(ctx, tx, p.OwnerUID, "running"); err != nil {
 			return err
 		}
 		scope := platformstate.WorkspaceChannelScope{WorkspaceSlug: p.WorkspaceSlug, ProjectSlug: &p.ProjectSlug}
@@ -244,6 +260,18 @@ func removeProductProjectMember(w http.ResponseWriter, r *http.Request, d Platfo
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func writeOwnerBusy(w http.ResponseWriter, err error) bool {
+	switch {
+	case errors.Is(err, errOwnerMoving):
+		server.WriteError(w, 409, "owner_moving")
+	case errors.Is(err, errGatewayRepairing):
+		server.WriteError(w, 409, "gateway_repairing")
+	default:
+		return false
+	}
+	return true
+}
+
 func removeProductProject(w http.ResponseWriter, r *http.Request, d PlatformStateAPIDeps) {
 	p := repositoryProject(w, r, d)
 	if p == nil {
@@ -255,8 +283,7 @@ func removeProductProject(w http.ResponseWriter, r *http.Request, d PlatformStat
 		return
 	}
 	ctx := r.Context()
-	if err := store.PrepareRemoval(ctx, p, func(g platformstate.ProjectGrant) error { return d.revokeProjectGrant(ctx, p, g) }); errors.Is(err, errOwnerMoving) {
-		server.WriteError(w, 409, "owner_moving")
+	if err := store.PrepareRemoval(ctx, p, func(g platformstate.ProjectGrant) error { return d.revokeProjectGrant(ctx, p, g) }); writeOwnerBusy(w, err) {
 		return
 	} else if err != nil {
 		server.WriteError(w, 409, "project_access_changed")
@@ -298,8 +325,7 @@ func removeProductProject(w http.ResponseWriter, r *http.Request, d PlatformStat
 			return
 		}
 	}
-	if err := store.FinalizeRemoval(ctx, current, channels); errors.Is(err, errOwnerMoving) {
-		server.WriteError(w, 409, "owner_moving")
+	if err := store.FinalizeRemoval(ctx, current, channels); writeOwnerBusy(w, err) {
 		return
 	} else if err != nil {
 		server.WriteError(w, 503, "project_delete_failed")
