@@ -119,7 +119,7 @@ func freshTarget(ctx context.Context, tx *platformstate.Store, root platformstat
 			return nil, err
 		}
 	}
-	if h.Computer == nil && (h.HomeArchive != nil || h.HomeCheckpoint != nil) && !storedRestoreTarget(root, rt, user) || len(h.HomeErasure) > 0 || !retained && h.ProjectStorageNativeBoot != nil && *h.ProjectStorageNativeBoot || f.ComputerRecovery != nil || f.RestoreFence != nil || f.SourceTransferFence != nil || f.Migration != nil || f.RuntimeResetPending() {
+	if h.Computer == nil && (h.HomeArchive != nil || h.HomeCheckpoint != nil) && !storedRestoreTarget(root, rt, user) || len(h.HomeErasure) > 0 || !retained && h.ProjectStorageNativeBoot != nil && *h.ProjectStorageNativeBoot || f.ComputerRecovery != nil || f.RestoreFence != nil || f.Migration != nil || f.RuntimeResetPending() {
 		return nil, refuse
 	}
 	prior, revision, err := tx.Gateways.GetVMRuntime(ctx, id)

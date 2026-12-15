@@ -62,8 +62,7 @@ func (s *anchorSession) run(ctx context.Context, tx anchorStore, fresh bool) (re
 			return nil, err
 		}
 	}
-	if s.report && s.root.GatewayClass != "shared" || s.user.Fences.RestoreFence != nil ||
-		s.user.Fences.SourceTransferFence != nil || s.user.Gateway == nil {
+	if s.report && s.root.GatewayClass != "shared" || s.user.Fences.RestoreFence != nil || s.user.Gateway == nil {
 		return nil, errAnchorDenied
 	}
 	if m.op == nil {

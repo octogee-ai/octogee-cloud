@@ -61,7 +61,7 @@ func (s *anchorSession) restoreOperation(ctx context.Context, tx anchorStore) (*
 	b, root, rt, a, u := s.bound, s.root, s.runtime, s.assignment, s.user
 	fence := u.Fences.RestoreFence
 	id := stringField(fence, "operationId")
-	if !recoveryMigration.MatchString("mig-"+id) || root.DesiredStatus != "running" || u.Gateway == nil || u.Fences.SourceTransferFence != nil || a == nil || a.UID != s.uid || a.GatewayID != b.GatewayID || str(a.UpdatedByOperationID) != id || u.OpenClaw.Status != "complete" || u.AccountLifecycle != nil && u.AccountLifecycle.Status != "active" {
+	if !recoveryMigration.MatchString("mig-"+id) || root.DesiredStatus != "running" || u.Gateway == nil || a == nil || a.UID != s.uid || a.GatewayID != b.GatewayID || str(a.UpdatedByOperationID) != id || u.OpenClaw.Status != "complete" || u.AccountLifecycle != nil && u.AccountLifecycle.Status != "active" {
 		return nil, errAnchorDenied
 	}
 	op, err := tx.GetOperation(ctx, id)

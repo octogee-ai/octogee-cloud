@@ -49,7 +49,7 @@ func authorizeExport(ctx context.Context, tx *platformstate.Store, o *AgentImpor
 	if err != nil {
 		return nil, err
 	}
-	if !userAllowsInteractive(u) || u.Gateway == nil || u.Gateway.GatewayID != o.GatewayID || u.Slug == nil || *u.Slug != o.Slug || u.OpenClaw.Status != "complete" || u.Fences.RestoreFence != nil || u.Fences.SourceTransferFence != nil || u.Fences.Migration != nil || u.Fences.ComputerRecovery != nil {
+	if !userAllowsInteractive(u) || u.Gateway == nil || u.Gateway.GatewayID != o.GatewayID || u.Slug == nil || *u.Slug != o.Slug || u.OpenClaw.Status != "complete" || u.Fences.RestoreFence != nil || u.Fences.Migration != nil || u.Fences.ComputerRecovery != nil {
 		return nil, errExportUnavailable
 	}
 	ws, err := tx.Workspaces.Get(ctx, o.Slug)

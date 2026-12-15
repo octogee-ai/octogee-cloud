@@ -82,14 +82,8 @@ func (r *restoreRepair) authorityForRestore(ctx context.Context, tx *platformsta
 	if e != nil {
 		return nil, nil, e
 	}
-	if len(holders.SourceTransferSource)+len(holders.SourceTransferTarget) != 0 {
-		return nil, nil, bad
-	}
 	found := false
 	for _, user := range holders.Assigned {
-		if user.Fences.SourceTransferFence != nil {
-			return nil, nil, bad
-		}
 		if user.UID == uid {
 			found = user.OpenClaw.Status == "complete" && sourcerecovery.Same(user.Fences.RestoreFence, receipt)
 		} else if user.Fences.RestoreFence != nil {

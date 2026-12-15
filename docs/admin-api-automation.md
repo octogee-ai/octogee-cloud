@@ -105,8 +105,8 @@ repeated `sections` parameter, answers `400`.
     `targetGatewayId`, `sourceGatewayId`, `sourceAssignmentEpoch`,
     `lastActiveAt`), or `null`
   - `fences`: every fence the user holds (`restoreFence`,
-    `sourceTransferFence`, `computerRecovery`, `migration`,
-    `pendingNativeSchedulerRetirement`, `runtimeReset`)
+    `computerRecovery`, `migration`, `pendingNativeSchedulerRetirement`,
+    `runtimeReset`)
   - `home`: the user's home record (`computer`, `homeCheckpoint`, `homeDisk`,
     `homeStorage`, `homeMigration`, `homeErasure`, `homeCapacity`,
     `projectStorageNativeBoot`), each present only when stored

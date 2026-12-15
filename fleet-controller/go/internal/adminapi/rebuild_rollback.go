@@ -175,7 +175,7 @@ func ReadRollback(ctx context.Context, tx *platformstate.Store, id string, activ
 		return nil, invalid
 	}
 	f := u.Fences
-	if f.Migration["operationId"] != id || f.ComputerRecovery["operationId"] != id || f.ComputerRecovery["gatewayId"] != from || f.ComputerRecovery["instanceId"] != i["sourceInstanceId"] || rollbackNumber(f.ComputerRecovery["assignmentEpoch"]) != epoch || f.SourceTransferFence != nil || f.RuntimeResetPending() || f.PendingNativeSchedulerRetirement != nil || active && f.RestoreFence != nil || !active && !reflect.DeepEqual(f.RestoreFence, dispatch) {
+	if f.Migration["operationId"] != id || f.ComputerRecovery["operationId"] != id || f.ComputerRecovery["gatewayId"] != from || f.ComputerRecovery["instanceId"] != i["sourceInstanceId"] || rollbackNumber(f.ComputerRecovery["assignmentEpoch"]) != epoch || f.RuntimeResetPending() || f.PendingNativeSchedulerRetirement != nil || active && f.RestoreFence != nil || !active && !reflect.DeepEqual(f.RestoreFence, dispatch) {
 		return nil, invalid
 	}
 	if l := u.ActivationLease; l != nil {
