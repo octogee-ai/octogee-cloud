@@ -37,6 +37,19 @@ func (s *RollbackScope) RestartFence(id string) map[string]any {
 	}
 	return map[string]any{"gatewayId": id, "kind": "parked-durable-rebuild-rollback", "attemptId": s.Op.ID, "auditId": s.Receipt["auditId"], "startedAt": s.Receipt["startedAt"], "phase": "owned"}
 }
+func (s *RollbackScope) Recreated() map[string]any {
+	c := rebuildMap(s.Receipt["sourceRecreation"])
+	if c["phase"] != "created" {
+		return nil
+	}
+	return c
+}
+func (s *RollbackScope) BootDiskID(role string) any {
+	if c := s.Recreated(); role == "source" && c != nil {
+		return c["bootDiskId"]
+	}
+	return s.Disks[role+"BootDiskId"]
+}
 func rollbackNumber(v any) int64 {
 	n, ok := parseJSONNumberInt64(v)
 	if !ok || n < 0 || n > 9007199254740991 {
@@ -66,7 +79,11 @@ func (s *RollbackScope) guest(ctx context.Context, tx *platformstate.Store, role
 		return out, err
 	}
 	saved := rebuildMap(s.Op.SourceRuntimeRecovery[role])
-	if rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || rt.Release != root.DesiredRelease || vmhealth.BootRecoveryBlocked(rt) || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != u.UID || rt.VMInstance["builderSlug"] != *u.Slug || !numericDiskID.MatchString(asString(rt.VM["instanceId"])) || rt.VM["instanceId"] != s.Op.Input[role+"InstanceId"] || saved["instanceId"] != rt.VM["instanceId"] || saved["name"] != rt.VM["instanceName"] || saved["zone"] != rt.VM["zone"] {
+	guest := map[string]any{"instanceId": saved["instanceId"], "instanceName": saved["name"], "zone": saved["zone"]}
+	if c := s.Recreated(); role == "source" && c != nil {
+		guest = map[string]any{"instanceId": c["instanceId"], "instanceName": c["instanceName"], "zone": c["zone"]}
+	}
+	if rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || rt.Release != root.DesiredRelease || vmhealth.BootRecoveryBlocked(rt) || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != u.UID || rt.VMInstance["builderSlug"] != *u.Slug || !numericDiskID.MatchString(asString(rt.VM["instanceId"])) || saved["instanceId"] != s.Op.Input[role+"InstanceId"] || rt.VM["instanceId"] != guest["instanceId"] || rt.VM["instanceName"] != guest["instanceName"] || rt.VM["zone"] != guest["zone"] {
 		return out, invalid
 	}
 	rel, err := tx.Gateways.GetRelease(ctx, id, root.DesiredRelease)
@@ -233,6 +250,9 @@ func (s *RollbackScope) validateDisks(before bool) error {
 	}
 	if r := s.Receipt; r != nil {
 		if r["sourceStoreInventoryHash"] != s.inventory || r["sourcePayloadHash"] != source.PayloadHash || r["sourceOpenClawBuild"] != source.Payload["openclawSourceSha"] || rollbackNumber(r["sourceRelease"]) != int64(source.Release) {
+			return invalid
+		}
+		if c := rebuildMap(r["sourceRecreation"]); c != nil && (before || c["homeDiskId"] != s.Disks["sourceHomeDiskId"] || c["phase"] == "created" && (!numericDiskID.MatchString(asString(c["instanceId"])) || c["instanceId"] == p["sourceInstanceId"] || !numericDiskID.MatchString(asString(c["bootDiskId"])) || ids[asString(c["bootDiskId"])])) {
 			return invalid
 		}
 		x := rebuildMap(r["targetExclusion"])

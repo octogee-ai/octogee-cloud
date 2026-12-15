@@ -24,12 +24,12 @@ import (
 )
 
 func testRebuild(t *testing.T, d *deploymentReconciler, payload map[string]any, checks []any) {
-	for _, name := range []string{"native", "wake", "rollback"} {
+	for _, name := range []string{"native", "wake", "rollback", "recreate"} {
 		t.Run(name, func(t *testing.T) { testRebuildSource(t, d, payload, checks, name) })
 	}
 }
 func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string]any, checks []any, mode string) {
-	shared, rollback := mode == "wake", mode == "rollback"
+	shared, rollback, recreate := mode == "wake", mode == "rollback" || mode == "recreate", mode == "recreate"
 	ctx, db := t.Context(), d.store
 	check := func(err error) {
 		t.Helper()
@@ -43,6 +43,9 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 	vmID, home := "71211", "71212"
 	if rollback {
 		uid, slug, id, srcID, vmID, home = "u-undo", "undo", "gw-undo", "767655", "71411", "71412"
+	}
+	if recreate {
+		uid, slug, id, srcID, vmID, home = "u-redo", "redo", "gw-redo", "767656", "71511", "71512"
 	}
 	if shared {
 		uid, slug, id, homeID, vmID, home = "u-wake", "wake", "shared-wake", nil, "71311", "71312"
@@ -260,6 +263,9 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		machine.sourceHome = map[string]any{"projectId": "project", "zone": "zone", "name": "original-home", "id": "456", "source": "projects/project/zones/zone/disks/original-home", "diskType": "pd-balanced", "sizeGb": 30}
 		check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeDisk": machine.sourceHome}}, nil))
 		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vm": map[string]any{"status": "RUNNING", "instanceId": srcID, "startedAt": 100, "instanceName": "original", "zone": "zone", "internalIp": "10.1.2.6"}, "vmInstance": map[string]any{"ownerUid": uid, "builderSlug": slug, "replicas": 1}}, nil))
+		if recreate {
+			check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmSpec": rt.VMSpec}, nil))
+		}
 	}
 	_, key, err := ed25519.GenerateKey(rand.Reader)
 	check(err)
@@ -317,6 +323,9 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 				t.Fatal("duplicate scheduler hold")
 			}
 			response["operationId"], response["phase"], response["drained"], response["agentIds"] = b["migrationId"], b["phase"], true, []any{agent}
+			if b["phase"] == "resume" {
+				machine.schedulerResumes++
+			}
 			if b["phase"] == "export" {
 				response["snapshot"] = map[string]any{"version": 1, "operationId": mig, "agentIds": []any{agent}, "jobs": []any{map[string]any{"id": "held", "agentId": agent}}, "scratch": []any{}}
 			}
@@ -439,7 +448,7 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		journal, err = db.Journal.GetOperation(ctx, opID)
 		check(err)
 		if rollback && phase == "holding" {
-			testRebuildRollback(t, d, handler, machine, journal, checks, &at)
+			testRebuildRollback(t, d, handler, machine, journal, checks, &at, recreate)
 			return
 		}
 		if shared && phase == "holding" {
@@ -478,12 +487,30 @@ type candidateMachine struct {
 	vmID, homeID string
 	boot         time.Time
 	firstVMFixture
-	source     compute.VmDescription
-	sourceHome map[string]any
-	sourceGone bool
+	source                                  compute.VmDescription
+	sourceHome                              map[string]any
+	sourceGone, impostor, homeAttached      bool
+	getErr, createErr                       error
+	clock                                   *time.Time
+	recreated                               *compute.VmDescription
+	recreatedHome                           string
+	recreations, attempts, schedulerResumes int
+	afterCreate                             func()
 }
 
 func (m *candidateMachine) Get(ctx context.Context, zone, name string) (*compute.VmDescription, error) {
+	if name == "original" && m.getErr != nil {
+		return nil, m.getErr
+	}
+	if name == "original" && m.impostor {
+		vm := m.source
+		vm.ID, vm.CreationTimestamp = "999", m.clock.UTC().Format(time.RFC3339Nano)
+		return &vm, nil
+	}
+	if name == "original" && m.sourceGone && m.recreated != nil {
+		vm := *m.recreated
+		return &vm, nil
+	}
 	if name == "original" && m.sourceGone {
 		return nil, nil
 	}
@@ -491,7 +518,26 @@ func (m *candidateMachine) Get(ctx context.Context, zone, name string) (*compute
 		vm := m.source
 		return &vm, nil
 	}
+	if m.recreated != nil && name == m.recreated.Name {
+		vm := *m.recreated
+		return &vm, nil
+	}
 	return m.firstVMFixture.Get(ctx, zone, name)
+}
+func (m *candidateMachine) List(ctx context.Context, zone string, labels map[string]string) ([]compute.VmDescription, error) {
+	if labels["purpose"] != "octogee-computer" {
+		return m.firstVMFixture.List(ctx, zone, labels)
+	}
+	if m.recreated == nil {
+		return nil, nil
+	}
+	return []compute.VmDescription{*m.recreated}, nil
+}
+func (m *candidateMachine) VerifyDetachedOwnerHome(_ context.Context, home map[string]any, uid string) error {
+	if m.homeAttached || home["id"] != m.sourceHome["id"] || home["source"] != m.sourceHome["source"] || uid != m.source.Metadata["octogee-owner-uid"] {
+		return context.Canceled
+	}
+	return nil
 }
 func (m *candidateMachine) Stop(_ context.Context, zone, name string) error {
 	if zone == "zone" && name == m.state.Name && m.source.Status == "TERMINATED" {
@@ -515,10 +561,32 @@ func (m *candidateMachine) VerifiedGuestDisks(_ context.Context, vm compute.VmDe
 	if vm.Name == "original" {
 		return compute.GuestDisks{Home: m.sourceHome, BootImageID: "101", BootDiskID: "457"}, nil
 	}
+	if m.recreated != nil && vm.Name == m.recreated.Name {
+		return compute.GuestDisks{Home: m.sourceHome, BootImageID: "101", BootDiskID: "458"}, nil
+	}
 	return compute.GuestDisks{Home: m.home, BootImageID: "101", BootDiskID: "71213"}, nil
 }
 
 func (m *candidateMachine) PlaceAcrossZones(_ context.Context, zones []string, opts compute.VmCreateOpts, allow bool) (*compute.VmDescription, error) {
+	if opts.HomeDiskSource != "" {
+		m.attempts++
+		if m.createErr != nil {
+			return nil, m.createErr
+		}
+		if allow || len(zones) != 1 || zones[0] != "zone" || opts.HomeDiskSource != m.sourceHome["source"] || opts.HomeDiskSizeGiB != 0 || opts.Labels["purpose"] != "octogee-computer" || opts.BootImage != "projects/project/global/images/sample" || opts.Metadata["gateway-id"] != m.source.Metadata["gateway-id"] {
+			return nil, context.Canceled
+		}
+		m.recreations++
+		at := m.clock.UTC().Format(time.RFC3339Nano)
+		m.recreatedHome = opts.HomeDiskSource
+		m.recreated = &compute.VmDescription{ID: "71599", Name: opts.Name, Zone: zones[0], InternalIP: "10.1.2.9", Status: "RUNNING", LastStartTimestamp: at, CreationTimestamp: at, Metadata: opts.Metadata, Labels: opts.Labels, MachineType: opts.MachineType, ProvisioningModel: opts.ProvisioningModel, ServiceAccounts: []compute.ServiceAccount{{Email: opts.ServiceAccount, Scopes: []string{"https://www.googleapis.com/auth/cloud-platform", "https://www.googleapis.com/auth/userinfo.email"}}}}
+		if hook := m.afterCreate; hook != nil {
+			m.afterCreate = nil
+			hook()
+		}
+		vm := *m.recreated
+		return &vm, nil
+	}
 	if allow || opts.Labels["purpose"] != "octogee-rebuild-candidate" || opts.HomeDiskSource != "" || opts.HomeDiskSizeGiB != 30 || opts.Metadata["gateway-id"] == "gw-rebuild" || !strings.HasPrefix(opts.Name, "octogee-computer-test-rebuild-") {
 		return nil, context.Canceled
 	}
