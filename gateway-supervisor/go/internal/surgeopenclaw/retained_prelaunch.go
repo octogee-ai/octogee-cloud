@@ -11,6 +11,21 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 )
 
+// Activation completes a target. The legacy warm return instead reserves
+// the target for unmount cleanup, then unreserves it without starting
+// completion. An absent completion flag proves neither transition.
+func (t TerminalTarget) retainedPrefix() string {
+	if t.CompletionStarted != nil {
+		if *t.CompletionStarted && strings.HasPrefix(t.MigrationID, "mig-builder-activate-") {
+			return "mig-builder-activate-"
+		}
+		if !*t.CompletionStarted && strings.HasPrefix(t.MigrationID, "mig-builder-return-") {
+			return "mig-builder-return-"
+		}
+	}
+	return ""
+}
+
 // A retained VM keeps its pod UID across allocations. Only the broker can
 // establish that the previous activation and its return to Shared committed.
 func (b BootMode) retirementVerifier(read func(context.Context, fleetbroker.BuilderIdentityOptions) (*identity.UserIdentity, error)) func(context.Context, TerminalTarget) (bool, error) {
@@ -19,9 +34,10 @@ func (b BootMode) retirementVerifier(read func(context.Context, fleetbroker.Buil
 		return nil
 	}
 	return func(ctx context.Context, receipt TerminalTarget) (bool, error) {
-		suffix, ok := strings.CutPrefix(receipt.MigrationID, "mig-builder-activate-"+owner.GatewayID+"-g")
+		prefix := receipt.retainedPrefix()
+		suffix, ok := strings.CutPrefix(receipt.MigrationID, prefix+owner.GatewayID+"-g")
 		prior, err := strconv.ParseInt(suffix, 10, 64)
-		if !ok || err != nil || suffix != strconv.FormatInt(prior, 10) || prior < 1 || prior >= *owner.Generation || receipt.Slug != owner.BuilderSlug {
+		if prefix == "" || !ok || err != nil || suffix != strconv.FormatInt(prior, 10) || prior < 1 || prior >= *owner.Generation || receipt.Slug != owner.BuilderSlug {
 			return false, nil
 		}
 		current, err := read(ctx, fleetbroker.BuilderIdentityOptions{NativeBoot: true, DurableRebuildHeld: true, CompletedTargetMigrationID: receipt.MigrationID})
@@ -36,12 +52,12 @@ func (b BootMode) retirementVerifier(read func(context.Context, fleetbroker.Buil
 }
 
 // Called under the supervisor command lock after guarded config preparation.
-// Retire an exact, completed receipt in the same atomic write that permits
+// Retire an exact, confirmed receipt in the same atomic write that permits
 // normal startup. With no attestation the receipt still fences future imports.
 func (s *Supervisor) permitPrelaunch(held GateState) (GateState, error) {
 	verify := s.opts.ConfirmRetiredTarget
 	target := held.TerminalTarget
-	if verify == nil || target == nil || target.TargetPodUID != s.opts.PodUID || target.CompletionStarted == nil || !*target.CompletionStarted {
+	if verify == nil || target == nil || target.TargetPodUID != s.opts.PodUID || target.retainedPrefix() == "" {
 		return s.gate.PermitNormal(s.opts.PodUID)
 	}
 	check := func() error {
