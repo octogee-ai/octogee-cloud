@@ -1496,10 +1496,10 @@ func Run(args []string) int {
 }
 
 // CanExportActivationManifest checks the full export without revealing any account secrets.
-func CanExportActivationManifest(root, slug string) bool {
-	if root == "" {
+func CanExportActivationManifest(root, slug, configPath string) bool {
+	if root == "" || validateSourceConfigFiles(root, configPath) != nil {
 		return false
 	}
-	_, err := exportActivationManifestWithSecret(filepath.Join(root, "openclaw.json"), root, slug)
+	_, err := exportActivationManifestWithSecret(configPath, root, slug)
 	return err == nil
 }
