@@ -96,3 +96,17 @@ func TestRetainedPrewarmLatestAttemptWins(t *testing.T) {
 		t.Fatal("stale prewarm")
 	}
 }
+
+func TestRetainedCustomerOptionalManager(t *testing.T) {
+	for _, manager := range []string{"", "cowboy", "operator", "unexpected"} {
+		user := &platformstate.PlatformUserRecord{UID: "fixture"}
+		user.OpenClaw.ManagedBy = manager
+		for _, pinned := range []bool{true, false} {
+			got := retainedCustomer(user, pinned)
+			value, present := got["managedBy"]
+			if present != (manager != "") || present && value != manager || got["durableSelection"] != pinned {
+				t.Errorf("manager %q, pinned %t: got manager %v (present %t), pinned %v", manager, pinned, value, present, got["durableSelection"])
+			}
+		}
+	}
+}
