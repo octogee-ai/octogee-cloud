@@ -346,10 +346,14 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 			if m.phase == revertStep {
 				fields["rolledBack"] = true
 				fields["status"] = "failed"
-				fields["error"] = "shared migration failed before final sync; source retained"
+				reason := "shared migration failed before final sync"
+				if cancelledRevert(op.Steps) {
+					reason = cancelledRolledBack
+				}
+				fields["error"] = reason + "; source retained"
 				if schedulesPending {
-					fields["error"] = "shared migration failed before final sync; source retained on a replaced pod; schedules await restore from the schedule transfer"
-				} else if m.discardsReplacedTarget() {
+					fields["error"] = reason + "; source retained on a replaced pod; schedules await restore from the schedule transfer"
+				} else if reason != cancelledRolledBack && m.discardsReplacedTarget() {
 					fields["error"] = "isolated target pod replaced before cutover; source retained"
 				}
 			}
@@ -621,7 +625,7 @@ func (sm SharedMove) Run(ctx context.Context, op platformstate.OperationRecord) 
 		}
 		if op.Status == "running" && op.Output["identity"] != m.identity() {
 			rebind := m.rebindDestination
-			if m.reversible() {
+			if m.reversible() || cancelledRevert(m.Operation.Steps) {
 				rebind = m.reverse
 			}
 			if err := rebind(ctx); err != nil {
