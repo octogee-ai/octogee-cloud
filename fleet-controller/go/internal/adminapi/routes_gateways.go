@@ -712,6 +712,22 @@ func handleRestartGateway(deps *ServerDeps) http.HandlerFunc {
 	}
 }
 
+// A restart or retirement can claim the gateway while the build is being
+// resolved. Neither changes latestRelease, the fence used by AppendRelease.
+func checkGatewayReleaseAppend(ctx context.Context, tx *platformstate.Store, id string) error {
+	root, err := tx.Gateways.GetRoot(ctx, id)
+	if err != nil {
+		return err
+	}
+	if root == nil || root.DesiredStatus == "retired" || root.RetirementClaim != nil {
+		return sharedRefusal("gateway-retired", "gateway is retired or missing")
+	}
+	if err := refuseDuringRuntimeRestart(ctx, tx, root); err != nil {
+		return err
+	}
+	return refuseSharedReleaseDuringMove(ctx, tx, root)
+}
+
 func handleDeployGateway(deps *ServerDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
@@ -767,7 +783,7 @@ func handleDeployGateway(deps *ServerDeps) http.HandlerFunc {
 			var rel int
 			var opID string
 			txErr := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.fleet.deploy"}, func(tx *platformstate.Store) error {
-				if err := refuseSharedReleaseDuringMove(ctx, tx, root); err != nil {
+				if err := checkGatewayReleaseAppend(ctx, tx, id); err != nil {
 					return err
 				}
 				newRel, err := tx.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{
@@ -899,7 +915,7 @@ func handleRollbackGatewayRelease(deps *ServerDeps) http.HandlerFunc {
 			var appended int
 			var opID string
 			txErr := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.fleet.rollback"}, func(tx *platformstate.Store) error {
-				if err := refuseSharedReleaseDuringMove(ctx, tx, root); err != nil {
+				if err := checkGatewayReleaseAppend(ctx, tx, id); err != nil {
 					return err
 				}
 				newRel, err := tx.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{

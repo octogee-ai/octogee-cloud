@@ -11,16 +11,19 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
 
-type gatewayReleasePort struct{ *placementFixture }
+type gatewayReleasePort struct {
+	*placementFixture
+	authority ReleaseAuthority
+}
 
 func newGatewayReleasePort(t *testing.T) *gatewayReleasePort {
 	t.Helper()
-	return &gatewayReleasePort{&placementFixture{t: t, db: postgresAdminFixture(t), now: 9_000_000}}
+	return &gatewayReleasePort{placementFixture: &placementFixture{t: t, db: postgresAdminFixture(t), now: 9_000_000}}
 }
 
 func (p *gatewayReleasePort) call(method, path, body string) (int, map[string]any) {
 	p.t.Helper()
-	server := NewServer(ServerDeps{Store: p.db, Now: func() time.Time { return time.UnixMilli(p.now) },
+	server := NewServer(ServerDeps{Store: p.db, ReleaseAuthority: p.authority, Now: func() time.Time { return time.UnixMilli(p.now) },
 		Identity: IdentityProviderFunc{Fn: func(context.Context, string) (VerifiedIdentity, error) {
 			return VerifiedIdentity{OwnerID: "operator", Operator: true, OperatorOnly: true}, nil
 		}},
@@ -133,5 +136,52 @@ func TestPostgresRetirementWaitsForTheDesiredReleaseToGoLive(t *testing.T) {
 		if op.Kind == "retire-gateway" {
 			t.Fatalf("refused retirement queued %s", op.ID)
 		}
+	}
+}
+
+type duringBuildResolution func()
+
+func (f duringBuildResolution) ResolveBySourceSHA(ctx context.Context, sha string) (*ResolvedGatewayRelease, error) {
+	f()
+	return fixedBuild{"imageRepository": "reg/octogee-gateway", "imageTag": "next"}.ResolveBySourceSHA(ctx, sha)
+}
+
+func TestPostgresGatewayReleaseRechecksRestartAndRetirement(t *testing.T) {
+	const id = "shared-canary"
+	for _, reason := range []string{"runtime-restart-in-flight", "gateway-retired"} {
+		t.Run(reason, func(t *testing.T) {
+			p := newGatewayReleasePort(t)
+			p.root(id, nil)
+			p.runtime(id, p.ready(), nil)
+			p.release(id, 1, "abc1234")
+			// Both changes leave latestRelease untouched, after deploy read the root.
+			p.authority = duringBuildResolution(func() {
+				if reason == "gateway-retired" {
+					if status, body := p.call("DELETE", "/gateways/"+id, ""); status != 202 {
+						t.Fatalf("retire: %d %v", status, body)
+					}
+					return
+				}
+				p.check(p.db.Journal.CreateOperation(t.Context(), placementRow{
+					"id": "restart-1", "kind": "restart-gateway", "status": "running", "createdBy": "fixture", "createdAt": 1, "startedAt": 2,
+					"gatewayId": id, "input": placementRow{"gatewayId": id, "release": 1}, "steps": []any{},
+				}))
+				p.check(p.db.Gateways.CompareAndSetRuntimeRestartFence(t.Context(), id, nil, placementRow{
+					"gatewayId": id, "kind": "process", "attemptId": "restart-1", "phase": "dispatched",
+				}))
+			})
+			for _, request := range []struct{ path, body string }{
+				{"/deploy", `{"sourceSha":"` + strings.Repeat("a", 40) + `"}`},
+				{"/releases/1/rollback", "{}"},
+			} {
+				status, body := p.call("POST", "/gateways/"+id+request.path, request.body)
+				if status != 409 || body["code"] != "precondition-failed" || body["reasonCode"] != reason {
+					t.Errorf("%s: %d %v", request.path, status, body)
+				}
+				if root := p.gateway(id); root.LatestRelease != 1 || root.DesiredRelease != 1 || p.rollouts(id) != 0 {
+					t.Errorf("%s changed release: latest %d desired %d rollouts %d", request.path, root.LatestRelease, root.DesiredRelease, p.rollouts(id))
+				}
+			}
+		})
 	}
 }
