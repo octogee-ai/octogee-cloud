@@ -500,15 +500,23 @@ func (d *deploymentReconciler) priorControllerGone(ctx context.Context, task pla
 	}
 	return false, nil
 }
+func (d *deploymentReconciler) reclaimableTransfer(ctx context.Context, task platformstate.MigrationTransferTask) error {
+	if task.Status != "running" {
+		return nil
+	}
+	gone, err := d.priorControllerGone(ctx, task)
+	if err != nil {
+		return err
+	}
+	if !gone {
+		return errors.New("previous controller still owns transfer")
+	}
+	return nil
+}
+
 func (d *deploymentReconciler) recoverTransfer(ctx context.Context, task platformstate.MigrationTransferTask, pod surge.SurgePod) error {
-	if task.Status == "running" {
-		gone, err := d.priorControllerGone(ctx, task)
-		if err != nil {
-			return err
-		}
-		if !gone {
-			return errors.New("previous controller still owns transfer")
-		}
+	if err := d.reclaimableTransfer(ctx, task); err != nil {
+		return err
 	}
 	h, err := d.surge.ReadPodHealth(ctx, pod, task.TargetGatewayID)
 	if err != nil {
