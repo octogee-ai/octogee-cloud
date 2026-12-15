@@ -56,7 +56,7 @@ func (l *LifecycleService) restoreCommittedWorkspace(ctx context.Context, snap *
 		return err
 	}
 	a := snap.RestoreAuthority
-	if a == nil || a.UID == "" || a.UID != snap.UID || a.Slug != snap.Slug || a.GatewayID != l.GatewayID || a.GatewayID != snap.GatewayID || a.MigrationID == "" || a.Phase != "dispatched" || !a.FreshRuntimeStores || snap.RuntimeMutationFenced == nil || !*snap.RuntimeMutationFenced || assertCurrent == nil || l.Runtime == nil || l.Gitea == nil || l.Isolated && !l.IsConfiguredUser(snap.Slug) {
+	if a == nil || a.UID == "" || a.UID != snap.UID || a.Slug != snap.Slug || a.GatewayID != l.GatewayID || a.GatewayID != snap.GatewayID || a.MigrationID == "" || a.Phase != "dispatched" || !a.FreshRuntimeStores && (l.Isolated || !disklessScope(snap, commits)) || snap.RuntimeMutationFenced == nil || !*snap.RuntimeMutationFenced || assertCurrent == nil || l.Runtime == nil || l.Gitea == nil || l.Isolated && !l.IsConfiguredUser(snap.Slug) {
 		return errRestoreScope
 	}
 	mounted := slices.Contains(l.Runtime.MountedUsers(), snap.Slug)

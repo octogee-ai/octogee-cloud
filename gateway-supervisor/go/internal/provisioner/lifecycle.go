@@ -1701,7 +1701,7 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 	)
 	ownerEntries := append([]map[string]any{coachEntry}, projEntries...)
 	bindings := BuildUserBindings(snap.Slug, snap.Channels, snap.ProjectAgents)
-	if heldCurrent != nil {
+	if heldCurrent != nil && (l.Isolated || !disklessScope(snap, snap.RestoreWorkspaceCommits)) {
 		for _, v := range mmAccounts {
 			asMap(v)["enabled"] = false
 		}
@@ -1718,7 +1718,7 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 			ids = append(ids, id)
 		}
 		slices.Sort(ids)
-		if err := l.registerSharedAgents(ctx, snap, ownerEntries, ids); err != nil {
+		if err := l.registerSharedAgents(ctx, snap, ownerEntries, ids, heldCurrent); err != nil {
 			stage = ""
 			return err
 		}
