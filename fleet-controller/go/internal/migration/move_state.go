@@ -177,6 +177,16 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 	if !validMoveOwner(req, state.Source, state.Target, *user, *op, state.retirement) {
 		return state, errScope
 	}
+	if req.BuilderLease != "" && user.ActivationLease["status"] == "active" {
+		// This assignment must still be the one created by this committed transfer.
+		if op.CutoverCommittedAt == nil || a.CreatedAt != *op.CutoverCommittedAt || user.Gateway.GatewayAssignedAt == nil || *user.Gateway.GatewayAssignedAt != a.CreatedAt {
+			return state, errScope
+		}
+		pod, _ := op.Output["targetPodUid"].(string)
+		if err := VerifyBuilderDelivery(ctx, tx, *op, req, pod); err != nil {
+			return state, err
+		}
+	}
 	projects, err := tx.Workspaces.ListProjects(ctx, req.Slug)
 	if err != nil {
 		return state, err
@@ -397,7 +407,11 @@ func validMoveOwner(in HandoffRequest, source, target platformstate.GatewayRoot,
 	if op.Input["source"] == "operator-isolated-gateway" {
 		return u.OpenClaw.ManagedBy == "operator" && sharedLeaseAvailable(l)
 	}
+	// A lost target resume reply can leave the lease active while the move
+	// still owns retirement, schedule restoration and source cleanup.
+	activeResume := l["status"] == "active" && op.Status == "running" && op.CutoverCommittedAt != nil && *op.CutoverCommittedAt >= in.ClaimStartedAt &&
+		retirementTime(l, "activeAt") >= *op.CutoverCommittedAt && u.Gateway != nil && u.Gateway.GatewayID == in.To && l["activationOperationId"] == op.ID && l["returnOperationId"] == nil
 	return op.Input["source"] == "builder-activation-lease" && u.OpenClaw.ManagedBy != "operator" &&
 		op.ID == fmt.Sprintf("builder-activate-%s-g%d", in.To, a.Generation) && l["leaseId"] == in.BuilderLease && l["generation"] == float64(a.Generation) &&
-		(l["status"] == "activating" || l["status"] == "provisioning") && (l["activationOperationId"] == nil || l["activationOperationId"] == op.ID) && l["sourceGatewayId"] == in.From && l["sourceAssignmentEpoch"] == float64(in.Epoch) && l["targetGatewayId"] == in.To
+		(activeResume || l["status"] == "activating" || l["status"] == "provisioning") && (l["activationOperationId"] == nil || l["activationOperationId"] == op.ID) && l["sourceGatewayId"] == in.From && l["sourceAssignmentEpoch"] == float64(in.Epoch) && l["targetGatewayId"] == in.To
 }
