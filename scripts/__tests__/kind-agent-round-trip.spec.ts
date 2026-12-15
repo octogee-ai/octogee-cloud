@@ -102,7 +102,7 @@ function send(socket: Sink, event: string, fields = {}) {
 }
 function emitRun(socket: Sink, end = {}, input = "sent", runId = "run") {
   send(socket, "agent", { runId, stream: "lifecycle", seq: 1, data: { phase: "start" } });
-  sendPrompt(socket, "Coach prompt " + input);
+  send(socket, "session.message", { message: { role: "user", content: "Coach prompt " + input, __openclaw: { runId } } });
   send(socket, "agent", { runId, stream: "lifecycle", seq: 3, data: { phase: "end" }, ...end });
 }
 
@@ -146,6 +146,32 @@ it.each([
     if (step === "prompt") sendPrompt(socket, "Coach prompt Reference fresh-reference");
     if (step === "other-prompt") sendPrompt(socket, "Coach prompt Reference fresh-reference", KEY + ":thread:" + "o".repeat(26));
   }
+  expect(proof.completed("sent")).toBe(expected);
+});
+
+it.each([
+  ["failed identified turn", "target", "error", false],
+  ["failed ID-less turn", undefined, "error", false],
+  ["overlapping ID-less turns", undefined, "open", false],
+  ["different identified turn", "other", "open", false],
+  ["identified successful turn during overlap", "second", "open", true],
+] as const)("does not transfer a prompt across runs (%s)", (_, id, phase, expected) => {
+  const socket = { onmessage: (_message: { data: string }) => {}, close() {} };
+  const proof = observeActivity(socket, KEY);
+  send(socket, "activity.ready");
+  proof.arm("fresh-reference");
+  const lifecycle = (runId: string, phase: string, seq: number) =>
+    send(socket, "agent", { runId, stream: "lifecycle", seq, data: { phase } });
+  lifecycle("target", "start", 1);
+  if (phase === "open") lifecycle("second", "start", 1);
+  send(socket, "session.message", {
+    message: { role: "user", content: "Coach prompt fresh-reference", __openclaw: { runId: id } },
+  });
+  if (phase === "error") {
+    lifecycle("target", "error", 2);
+    lifecycle("second", "start", 1);
+  }
+  lifecycle("second", "end", 3);
   expect(proof.completed("sent")).toBe(expected);
 });
 
