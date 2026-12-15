@@ -8,9 +8,31 @@ REGISTRY_CREDENTIALS_FILE="${OCTOGEE_REGISTRY_CREDENTIALS_FILE:-/etc/octogee-reg
 GATEWAY_FIREWALL_BIN="${OCTO_GATEWAY_FIREWALL_BIN:-/usr/local/bin/octo-gateway-firewall}"
 HOME_DISK_BIN="${OCTO_HOME_DISK_BIN:-/usr/local/bin/octo-home-disk}"
 HOME_DEVICE="${OCTO_HOME_DEVICE:-/dev/disk/by-id/scsi-0Google_PersistentDisk_octogee-home}"
+AGENT_STOP_TIMEOUT_SECONDS="${OCTO_AGENT_STOP_TIMEOUT_SECONDS:-40}"
 
 meta() { curl -fsS --connect-timeout 2 --max-time 5 -H 'Metadata-Flavor: Google' "$META/$1"; }
 attr() { curl -fsS --connect-timeout 2 --max-time 5 -H 'Metadata-Flavor: Google' "$META/instance/attributes/$1" 2>/dev/null || true; }
+answered_attr() {
+  local out
+  out="$(curl -sS --connect-timeout 2 --max-time 5 -H 'Metadata-Flavor: Google' -w '\n%{http_code}' "$META/instance/attributes/$1" 2>/dev/null)" || return 1
+  case "${out##*$'\n'}" in
+    200) printf '%s' "${out%$'\n'*}" ;;
+    404) ;;
+    *) return 1 ;;
+  esac
+}
+check_binding() {
+  local key bound value
+  for key in gateway-image gateway-id octogee-api-url; do
+    case "$key" in
+      gateway-image) bound="$GATEWAY_IMAGE" ;;
+      gateway-id) bound="$GATEWAY_ID" ;;
+      octogee-api-url) bound="$OCTOGEE_API_URL" ;;
+    esac
+    value="$(answered_attr "$key")" || return 2
+    [ "$value" = "$bound" ] || return 1
+  done
+}
 meta_etag() {
   curl -fsS -D - -o /dev/null --connect-timeout 2 --max-time 5 -H 'Metadata-Flavor: Google' "$META/instance/attributes/?recursive=true" 2>/dev/null \
     | awk 'tolower($1)=="etag:" { gsub(/\r/, "", $2); print $2; exit }' || true
@@ -128,16 +150,31 @@ docker run --rm --name octo-gateway-agent \
   "$GATEWAY_IMAGE" -c 'if [ -x /usr/local/bin/octogee-vm-gateway-agent ]; then exec /usr/local/bin/octogee-vm-gateway-agent; fi; exec /octogee/scripts/node_modules/.bin/tsx /octogee/scripts/entrypoints/vm-gateway-agent.ts' &
 agent_pid=$!
 stop_agent() {
-  docker stop --time 20 octo-gateway-agent >/dev/null || true
+  local status=0
+  timeout -k 5 "$AGENT_STOP_TIMEOUT_SECONDS" docker stop --time 20 octo-gateway-agent >/dev/null || status=$?
+  if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+    echo "octo-gateway-agent: docker stop did not finish within ${AGENT_STOP_TIMEOUT_SECONDS}s; killing the agent client" >&2
+    kill -KILL "$agent_pid" 2>/dev/null || true
+  fi
   wait "$agent_pid" || true
 }
 trap stop_agent EXIT
 trap 'exit 0' TERM INT
+unreachable=0
 while kill -0 "$agent_pid" 2>/dev/null; do
   sleep "$ASSIGNMENT_POLL_SECONDS"
-  if [[ "$(attr gateway-image)" != "$GATEWAY_IMAGE" || "$(attr gateway-id)" != "$GATEWAY_ID" || "$(attr octogee-api-url)" != "$OCTOGEE_API_URL" ]]; then
-    echo "octo-gateway-agent: bootstrap metadata changed; restarting the agent"
-    exit 0
-  fi
+  binding=0
+  check_binding || binding=$?
+  case "$binding" in
+    1)
+      echo "octo-gateway-agent: bootstrap metadata changed; restarting the agent"
+      exit 0
+      ;;
+    2)
+      [ "$unreachable" -eq 1 ] || echo "octo-gateway-agent: metadata server unreachable; keeping the bound agent and retrying" >&2
+      unreachable=1
+      ;;
+    *) unreachable=0 ;;
+  esac
 done
 wait "$agent_pid"
