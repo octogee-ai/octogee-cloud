@@ -66,9 +66,12 @@ func TestVMRuntimeBundleFromGatewayChart(t *testing.T) {
 		}
 	}
 }
+func fixtureManifest(in RuntimeBundleInput) string {
+	return "kind: Deployment\nspec:\n  template:\n    spec:\n      containers:\n      - name: gateway\n        image: registry/octogee-gateway:" + in.Options.ImageTag + "\n        env:\n        - name: OPENCLAW_GATEWAY_TOKEN\n          value: fixture\n      - name: gateway-edge\n        image: registry/gateway-edge:" + in.Options.GatewayEdgeImageTag + "\n"
+}
 func TestRuntimeBundleBoundToLease(t *testing.T) {
 	in := bundleFixture(t)
-	manifest := "kind: Deployment\nspec:\n  template:\n    spec:\n      containers:\n      - name: gateway\n        image: registry/octogee-gateway:" + in.Options.ImageTag + "\n        env:\n        - name: OPENCLAW_GATEWAY_TOKEN\n          value: fixture\n      - name: gateway-edge\n        image: registry/gateway-edge:" + in.Options.GatewayEdgeImageTag + "\n"
+	manifest := fixtureManifest(in)
 	bundle, err := RenderRuntimeBundle(t.Context(), in, manifest)
 	if err != nil {
 		t.Fatal(err)
@@ -80,5 +83,61 @@ func TestRuntimeBundleBoundToLease(t *testing.T) {
 	in.OwnerUID = "different"
 	if _, err = RenderRuntimeBundle(t.Context(), in, manifest); err == nil {
 		t.Fatal("prior owner accepted")
+	}
+}
+
+func TestRetainedBootFingerprint(t *testing.T) {
+	in := bundleFixture(t)
+	render := func() map[string]any {
+		t.Helper()
+		in.RenderedAt++
+		bundle, err := RenderRuntimeBundle(t.Context(), in, fixtureManifest(in))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range bundle["containers"].([]any)[1:] {
+			if row.(map[string]any)["env"].(map[string]any)[bootFingerprintEnv] != nil {
+				t.Fatal("boot fingerprint leaked into another service")
+			}
+		}
+		return bundle
+	}
+	gateway := func(b map[string]any) map[string]any {
+		return b["containers"].([]any)[0].(map[string]any)
+	}
+	stamp := func(b map[string]any) any {
+		return gateway(b)["env"].(map[string]any)[bootFingerprintEnv]
+	}
+	first := render()
+	in.Previous = first
+	if stamp(first) == nil || render()["version"] != first["version"] {
+		t.Fatal("boot fingerprint missing or unstable on rerender")
+	}
+	in.Generation++
+	next := render()
+	if stamp(next) == stamp(first) {
+		t.Fatal("generation-only wake would retain the old gateway label")
+	}
+	in.LeaseID = "next"
+	if stamp(render()) == stamp(next) {
+		t.Fatal("lease-only wake would retain the old gateway label")
+	}
+	in.Options.ImageTag = strings.Replace(in.Options.ImageTag, "tag@", "retagged@", 1)
+	leased := render()
+	if gateway(leased)["image"] != gateway(first)["image"] {
+		t.Fatal("lost the original immutable image pin")
+	}
+	in.Previous = leased
+	in.Options.GatewayEdgeImageTag = "new@sha256:" + strings.Repeat("d", 64)
+	if stamp(render()) == stamp(leased) {
+		t.Fatal("edge-only prewarm would retain the old gateway label")
+	}
+	in.Serving = true
+	if stamp(render()) != stamp(leased) {
+		t.Fatal("edge-only release would restart a serving gateway")
+	}
+	delete(gateway(leased)["env"].(map[string]any), bootFingerprintEnv)
+	if stamp(render()) != nil {
+		t.Fatal("edge-only release would restart a legacy serving gateway")
 	}
 }

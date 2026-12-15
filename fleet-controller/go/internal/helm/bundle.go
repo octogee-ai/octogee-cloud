@@ -19,6 +19,7 @@ type RuntimeBundleInput struct {
 	HomeStorageID, BridgeIP, Desktop, ServiceAccountEmail, ProjectID string
 	APIHost, APIPort, CACert                                         string
 	Previous                                                         map[string]any
+	Serving                                                          bool
 	ReadSecret                                                       func(context.Context, string, string) (string, error)
 	RenderedAt                                                       int64
 }
@@ -88,6 +89,7 @@ func decodeGatewayDeployment(rendered string) (vmPod, error) {
 var runtimeSlug = regexp.MustCompile("^[a-z0-9]+(-[a-z0-9]+)*$")
 var storageNumber = regexp.MustCompile("^[0-9]+$")
 
+const bootFingerprintEnv = "OCTOGEE_VM_BOOT_FINGERPRINT"
 const desktopDir = "/run/octogee/desktop-node-identity"
 const desktopPath = desktopDir + "/identity.json"
 
@@ -273,7 +275,7 @@ func RenderRuntimeBundle(ctx context.Context, in RuntimeBundleInput, rendered st
 	}
 	containers := []map[string]any{}
 	required := map[string]bool{"gateway": true, "gateway-edge": true}
-	token := ""
+	var gatewayEnv map[string]string
 	for _, c := range pod.Containers {
 		if !required[c.Name] {
 			return nil, errors.New("unexpected VM container")
@@ -284,11 +286,15 @@ func RenderRuntimeBundle(ctx context.Context, in RuntimeBundleInput, rendered st
 			return nil, err
 		}
 		if c.Name == "gateway" {
-			token = item["env"].(map[string]string)["OPENCLAW_GATEWAY_TOKEN"]
+			gatewayEnv = item["env"].(map[string]string)
+			if _, ok := gatewayEnv[bootFingerprintEnv]; ok {
+				return nil, errors.New("reserved VM boot fingerprint")
+			}
 		}
 		containers = append(containers, item)
 	}
 	if in.Desktop == "omarchy" {
+		token := gatewayEnv["OPENCLAW_GATEWAY_TOKEN"]
 		if token == "" || names["desktop-node-state"] || names["desktop-node-identity"] {
 			return nil, errors.New("invalid desktop runtime")
 		}
@@ -310,6 +316,22 @@ func RenderRuntimeBundle(ctx context.Context, in RuntimeBundleInput, rendered st
 	bundle := map[string]any{"gatewayId": o.GatewayID, "namespace": o.Namespace, "imageRepository": o.ImageRepository, "imageTag": o.ImageTag, "desktop": in.Desktop,
 		"builderIdentity": map[string]any{"ownerUid": in.OwnerUID, "builderSlug": in.BuilderSlug, "leaseId": in.LeaseID, "generation": in.Generation},
 		"init":            init, "containers": containers, "volumes": volumes, "hostAliases": aliases, "kubernetes": map[string]string{"apiHost": in.APIHost, "apiPort": in.APIPort, "caCert": in.CACert}}
+	// The VM agent hashes each service spec independently. Its recovery
+	// probe reads the bundle label on the gateway, which would otherwise
+	// stay stale on reallocation or an edge-only prewarm. Bind just the
+	// gateway to the pinned boot inputs, before adding version or time.
+	var stamp string
+	if in.Serving {
+		// Keep an active gateway (including legacy guests with no stamp)
+		// running through unrelated service updates.
+		before, _ := previous["gateway"]["env"].(map[string]any)
+		stamp, _ = before[bootFingerprintEnv].(string)
+	} else {
+		stamp = CanonicalFingerprint(bundle)
+	}
+	if stamp != "" {
+		gatewayEnv[bootFingerprintEnv] = stamp
+	}
 	raw, err := json.Marshal(bundle)
 	if err != nil {
 		return nil, err

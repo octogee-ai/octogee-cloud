@@ -277,12 +277,28 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	if load().Output["prewarmState"] != "booting" || strings.Join(guest.events, ",") != powerOn {
 		t.Fatal("retry did not resume the guest", guest.events)
 	}
+	bootStamp := func(bundle map[string]any) string {
+		t.Helper()
+		for _, item := range bundle["containers"].([]any) {
+			c := item.(map[string]any)
+			if c["name"] == "gateway" {
+				return textField(nestedMap(c, "env"), "OCTOGEE_VM_BOOT_FINGERPRINT")
+			}
+		}
+		t.Fatal("missing gateway")
+		return ""
+	}
+	prewarmed, _, err := db.Gateways.GetVMRuntime(ctx, id)
+	check(err)
+	if bootStamp(prewarmed) == "" {
+		t.Fatal("prewarm did not bind gateway boot to the parked allocation")
+	}
 	testUnavailableRetryReport(t, db, load(), resumed, now)
 	check(tick())
 	if len(guest.events) != 1 || load().Output["prewarmState"] != "booting" {
 		t.Fatal("published on a negative boot report")
 	}
-	sample["observedAt"] = number(resumed.VM["startedAt"])
+	sample["observedAt"], sample["bundleVersion"] = number(resumed.VM["startedAt"]), prewarmed["version"]
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmBootRecovery": sample}, nil))
 	// The Shared release can start draining after the original VM
 	// resumed. Only the claimed guest with the same serving epoch may finish.
@@ -605,12 +621,15 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	if strings.Join(guest.events, ",") != "resume,publish,suspend,resume" || identity["leaseId"] != "wake" || number(identity["generation"]) != 4 {
 		t.Fatal("wrong retained generation", identity, guest.events)
 	}
+	if bootStamp(bundle) == "" || bootStamp(bundle) == bootStamp(prewarmed) || bundle["version"] == prewarmed["version"] {
+		t.Fatal("waking a new allocation reused the prior gateway boot label")
+	}
 
 	now += 100
 	if _, err := d.isolatedMovePod(ctx, *root, true); err == nil {
 		t.Fatal("stale checkpoint admitted a live migration")
 	}
-	sample["observedAt"] = now
+	sample["observedAt"], sample["bundleVersion"] = now, bundle["version"]
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmBootRecovery": sample}, nil))
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": now}, "vmImages": map[string]any{"instanceId": "123", "observedAt": now, "containers": []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}}}, nil))
 	pod, err := d.isolatedMovePod(ctx, *root, true)
@@ -677,7 +696,9 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 		t.Fatal("operator did not resume original guest")
 	}
 	now += 100
-	sample["observedAt"] = now
+	operatorBundle, _, err := db.Gateways.GetVMRuntime(ctx, id)
+	check(err)
+	sample["observedAt"], sample["bundleVersion"] = now, operatorBundle["version"]
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmBootRecovery": sample}, nil))
 	digest = "sha256:" + strings.Repeat("1", 64)
 	gen, podUID, migration := 5, "octogee-gateway-"+id+"-vm-123", ""
