@@ -32,6 +32,9 @@ func (d *deploymentReconciler) checkSharedWrite(ctx context.Context, id string) 
 		if sharedRebuildUses(op, id) {
 			return errors.New("shared rebuild owns deployment")
 		}
+		if op.Status == "running" && slices.Contains(resources(op), "g:"+id) {
+			return errors.New("user move owns deployment")
+		}
 	}
 	return ctx.Err()
 }
