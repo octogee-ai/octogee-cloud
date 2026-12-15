@@ -1341,10 +1341,7 @@ func (l *LifecycleService) mattermostAccountsMatchMount(ctx context.Context, uid
 			account = mountedCoachAccount(cfg.Config, slug, *snap.CustomerMMUserID, snap.Channels, account)
 		}
 		delete(account, "botToken")
-		existing := asMap(accounts[id])
-		if mmURL != "" && existing["baseUrl"] == mmURL {
-			account["baseUrl"] = mmURL
-		}
+		account["baseUrl"] = mountedAccountBaseURL(cfg.Config, id, account, !l.Isolated, mmURL)
 		patch[id] = account
 	}
 	maps.Copy(patch, StaleProjectAgentAccountNulls(cfg.Config, slug, slices.Collect(maps.Keys(expected))))
@@ -1746,10 +1743,12 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 			accountsPatch := make(map[string]any, len(mmAccounts))
 			keepIDs := make([]string, 0, len(mmAccounts))
 			for k, v := range mmAccounts {
+				account := maps.Clone(asMap(v))
 				if k == snap.Slug+"-coach" {
-					v = mountedCoachAccount(current, snap.Slug, *snap.CustomerMMUserID, snap.Channels, asMap(v))
+					account = mountedCoachAccount(current, snap.Slug, *snap.CustomerMMUserID, snap.Channels, account)
 				}
-				accountsPatch[k] = v
+				account["baseUrl"] = mountedAccountBaseURL(current, k, account, !l.Isolated, l.LookupEnv("MM_URL"))
+				accountsPatch[k] = account
 				keepIDs = append(keepIDs, k)
 			}
 			for k, v := range StaleProjectAgentAccountNulls(current, snap.Slug, keepIDs) {
