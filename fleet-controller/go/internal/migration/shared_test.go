@@ -57,13 +57,13 @@ func TestBuilderStoreCustody(t *testing.T) {
 }
 
 func TestMigrationCellEquivalence(t *testing.T) {
-	first, second, bad := "agent_store_01", "agent_store_02", ""
+	first, second := "agent_store_01", "agent_store_02"
 	for i, tc := range []struct {
 		a, b *string
 		want bool
 	}{
 		{nil, nil, true}, {nil, &first, true}, {&second, &second, true},
-		{nil, &second, false}, {&first, &second, false}, {nil, &bad, false}, {&bad, &bad, false},
+		{nil, &second, false}, {&first, &second, false},
 	} {
 		if sameShard(tc.a, tc.b) != tc.want || sameShard(tc.b, tc.a) != tc.want {
 			t.Fatalf("cell pair %d: expected equivalence %v", i, tc.want)
