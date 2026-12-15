@@ -384,10 +384,14 @@ func (h PostgresHandoff) verifyDetachedAgent(ctx context.Context, root string, e
 			return errHandoff
 		}
 		inSessions := strings.HasPrefix(path, sessions+string(filepath.Separator))
+		// Prelaunch creates an empty sessions directory even with only
+		// generated files. Any child, including an empty subdirectory,
+		// still requires an unambiguous held identity.
+		if inSessions {
+			hasSessions = true
+		}
 		if entry.IsDir() {
-			if path == sessions {
-				hasSessions = true
-			} else if path != dir && path != agent && !inSessions {
+			if path != dir && path != agent && path != sessions && !inSessions {
 				return errHandoff
 			}
 			return nil
