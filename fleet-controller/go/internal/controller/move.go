@@ -76,6 +76,27 @@ func (d *deploymentReconciler) readMovePod(ctx context.Context, id string, allow
 	return pods[0], nil
 }
 
+func (d *deploymentReconciler) podsHoldNothing(ctx context.Context, id string) (bool, error) {
+	list, err := d.k8s.ListResources(ctx, "v1", "Pod", d.namespace, "app=octogee-gateway,gateway-id="+id)
+	if err != nil {
+		return false, err
+	}
+	if list.Items == nil || list.Metadata.Continue != "" {
+		return false, errors.New("incomplete gateway pod observation")
+	}
+	for _, p := range list.Items {
+		if p.Metadata.Labels["gateway-id"] != id {
+			return false, errors.New("ambiguous gateway pod identity")
+		}
+		switch p.Status["phase"] {
+		case "Pending", "Failed", "Succeeded":
+		default:
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 func (d *deploymentReconciler) checkReturningPod(ctx context.Context, s migration.MoveState, expected surge.SurgePod) error {
 	// A cluster source restarts prelaunch OpenClaw without waiting for
 	// readiness on unmount. The acknowledged pod must still be running
@@ -275,6 +296,16 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 	} else {
 		dst, err = d.movePod(ctx, to)
 	}
+	targetGone := false
+	if err != nil && !returning && migration.RollingBack(op) && (initial.Target.GatewayClass == "shared" || initial.TargetPodBacked) {
+		gone, e := d.podsHoldNothing(ctx, to)
+		if e != nil {
+			return errors.Join(err, e)
+		}
+		if gone {
+			dst, err, targetGone = surge.SurgePod{}, nil, true
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -286,6 +317,22 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 	lastVMRevision := ""
 	held := false
 	check := func(ctx context.Context, s migration.MoveState) error {
+		if targetGone {
+			if !migration.RollingBack(s.Operation) {
+				return errors.New("target gateway has no pod outside a rollback")
+			}
+			if _, err := d.freshPods(ctx, from, []surge.SurgePod{src}); err != nil {
+				return err
+			}
+			gone, err := d.podsHoldNothing(ctx, to)
+			if err != nil {
+				return err
+			}
+			if !gone {
+				return errors.New("target gateway pod returned during rollback")
+			}
+			return nil
+		}
 		var family string
 		different := surge.ImmutableImage(src.ObservedGatewayImage) != surge.ImmutableImage(dst.ObservedGatewayImage)
 		var sha string
@@ -443,8 +490,10 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 			}
 		}
 	}
-	if err := d.privateCoachCompatibility(ctx, initial, src, dst); err != nil {
-		return err
+	if !targetGone {
+		if err := d.privateCoachCompatibility(ctx, initial, src, dst); err != nil {
+			return err
+		}
 	}
 	sm := migration.SharedMove{VM: d.vm, VerifyRetry: func(ctx context.Context, tx *platformstate.Store, s migration.MoveState, now int64) error {
 		return verifyRepairedRetry(ctx, tx, s, src, dst, now)
@@ -464,7 +513,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 			}
 		}
 		return d.checkMoveRoster(ctx, to, dst, nil)
-	}, Worker: w, Park: d.parkReturnedVM, Source: src, Target: dst, CheckPair: check, Preflight: func(ctx context.Context, in migration.HandoffRequest, verify func(context.Context) error) error {
+	}, Worker: w, Park: d.parkReturnedVM, Source: src, Target: dst, TargetGone: targetGone, CheckPair: check, Preflight: func(ctx context.Context, in migration.HandoffRequest, verify func(context.Context) error) error {
 		_, err := d.runStoreHandoff(ctx, in, verify, true)
 		return err
 	}}
@@ -518,6 +567,9 @@ func (d *deploymentReconciler) reclaimableTransfer(ctx context.Context, task pla
 func (d *deploymentReconciler) recoverTransfer(ctx context.Context, task platformstate.MigrationTransferTask, pod surge.SurgePod) error {
 	if err := d.reclaimableTransfer(ctx, task); err != nil {
 		return err
+	}
+	if pod == (surge.SurgePod{}) {
+		return nil
 	}
 	h, err := d.surge.ReadPodHealth(ctx, pod, task.TargetGatewayID)
 	if err != nil {

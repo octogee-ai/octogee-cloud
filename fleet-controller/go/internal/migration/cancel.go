@@ -25,7 +25,6 @@ type CancelPlan struct {
 	Started      bool
 	Quiesced     bool
 	SourcePodUID string
-	TargetPod    bool
 }
 
 func refuseCancel(code, reason string) (CancelPlan, error) {
@@ -40,6 +39,14 @@ func Cancelled(op platformstate.OperationRecord) bool {
 		return *op.Error == cancelledBeforeStart || strings.HasPrefix(*op.Error, cancelledRolledBack)
 	}
 	return op.Status == "running" && cancelledRevert(op.Steps)
+}
+
+func RollingBack(op platformstate.OperationRecord) bool {
+	if op.Kind != "migrate-user" || op.Status != "running" || op.CutoverCommittedAt != nil || op.SchedulerHandoff["forwardRecovery"] != nil || len(op.Steps) == 0 {
+		return false
+	}
+	last, _ := op.Steps[len(op.Steps)-1].(map[string]any)
+	return last["name"] == revertStep && last["status"] == "running"
 }
 
 func cancelledRevert(steps []any) bool {
@@ -131,14 +138,6 @@ func PlanCancel(ctx context.Context, tx *platformstate.Store, op platformstate.O
 	plan.SourcePodUID, _ = op.Output["sourcePodUid"].(string)
 	if plan.SourcePodUID == "" {
 		return refuseCancel("move-not-cancellable", "the move recorded no source pod")
-	}
-	plan.TargetPod = target.GatewayClass == "shared"
-	if target.GatewayClass == "isolated" {
-		rt, err := tx.FleetRegistry.Get(ctx, plan.To)
-		if err != nil {
-			return plan, err
-		}
-		plan.TargetPod = currentPodTarget(rt)
 	}
 	return plan, nil
 }

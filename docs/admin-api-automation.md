@@ -270,7 +270,10 @@ with no gateway call. A claimed move from a shared gateway, stopped before its
 final copy, is handed to the move's own rollback: the next tick releases the
 target's copy, resumes the source and restores its schedules if it was
 quiesced, clears the migration fence and ends the operation `failed` and
-rolled back. A parked move is resumed for the rollback. The answer is `202`
+rolled back. When the target is a pod-backed gateway whose pods have all
+failed, never started or are gone, the rollback releases nothing on the target
+and still finishes; a target pod still running, even while terminating, is
+released first. A parked move is resumed for the rollback. The answer is `202`
 with `{operationId, cancelled: true}`, and the same answer, with no change,
 for a move already cancelled.
 
@@ -287,11 +290,9 @@ these `reasonCode` values; nothing changes:
   complete copy of the home.
 - `source-replaced-after-quiesce`: the source pod observed now is not the one
   the move quiesced.
-- `target-pod-missing`: the target has no pod to release the copy. Cancel
-  again once its pod is back.
 - `rollback-in-progress`, `source-resume-pending`, `transfer-in-flight`:
   the move is in a step that ends by itself. Cancel again after it.
-- `pods-unobserved`: the gateway pods could not be observed.
+- `pods-unobserved`: the source gateway's pods could not be observed.
 - `operation-changed`: the move advanced while the cancel was recorded. Read
   it again; a move that committed meanwhile is refused.
 
