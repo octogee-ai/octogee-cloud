@@ -12,7 +12,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 )
 
-func TestPostgresSharedGatewayRollWaitsForRunningMove(t *testing.T) {
+func TestPostgresSharedGatewayDriftWaitsForRunningMove(t *testing.T) {
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
@@ -65,37 +65,48 @@ func TestPostgresSharedGatewayRollWaitsForRunningMove(t *testing.T) {
 	check(db.Journal.CreateOperation(ctx, map[string]any{"id": "move-queued", "kind": "migrate-user", "status": "pending", "origin": "operator", "createdBy": "operator", "createdAt": started, "gatewayId": "shared-dst", "inputUid": "user-2", "input": queued, "steps": []any{}}))
 
 	one, zero := 1, 0
-	roll := func(id string, replicas *int) error {
+	roll := func(id string, replicas *int, live int) error {
 		t.Helper()
 		root, err := db.Gateways.GetRoot(ctx, id)
 		check(err)
-		if root.DesiredRelease != 2 || root.LiveRelease == nil || *root.LiveRelease != 1 {
-			t.Fatalf("fixture %s: desired %d live %v", id, root.DesiredRelease, root.LiveRelease)
+		if root.LiveRelease == nil || *root.LiveRelease != live {
+			check(db.Gateways.PatchRoot(ctx, id, map[string]any{"liveRelease": live}, &platformstate.GatewayRootFence{Revision: root.Revision}))
+			root, err = db.Gateways.GetRoot(ctx, id)
+			check(err)
+		}
+		if root.DesiredRelease != 2 {
+			t.Fatalf("fixture %s: desired %d", id, root.DesiredRelease)
 		}
 		installed := &helm.HelmInstance{GatewayID: id, Image: helm.ImageSpec{Repository: "reg/octogee-gateway", Tag: tags["build-1"]}, Replicas: replicas}
 		return d.reconcilePod(ctx, *root, rolled[id], installed, nil, false)
 	}
+	writes := func(want int, id string) bool {
+		return len(runner.writes) == want && (id == "" || runner.writes[want-1].GatewayID == id)
+	}
+	if err := roll("shared-src", &one, 1); err != nil || !writes(1, "shared-src") {
+		t.Fatalf("gateway mid-roll was held by a running move: %v, %+v", err, runner.writes)
+	}
 	for _, id := range []string{"shared-src", "shared-dst"} {
-		if err := roll(id, &one); err == nil || len(runner.writes) != 0 {
-			t.Fatalf("%s rolled during a running move: %v, %d writes", id, err, len(runner.writes))
+		if err := roll(id, &one, 2); err == nil || !writes(1, "") {
+			t.Fatalf("%s drift replaced its pod during a running move: %v, %d writes", id, err, len(runner.writes))
 		}
 	}
-	if err := roll("shared-src", nil); err == nil || len(runner.writes) != 0 {
+	if err := roll("shared-src", nil, 2); err == nil || !writes(1, "") {
 		t.Fatalf("gateway with an unreported replica count rolled during a running move: %v", err)
 	}
-	if err := roll("shared-dst", &zero); err != nil || len(runner.writes) != 1 || runner.writes[0].GatewayID != "shared-dst" {
+	if err := roll("shared-dst", &zero, 2); err != nil || !writes(2, "shared-dst") {
 		t.Fatalf("scaled-to-zero gateway named by a running move was not brought back: %v, %+v", err, runner.writes)
 	}
-	if err := roll("shared-other", &one); err != nil || len(runner.writes) != 2 || runner.writes[1].GatewayID != "shared-other" {
+	if err := roll("shared-other", &one, 2); err != nil || !writes(3, "shared-other") {
 		t.Fatalf("gateway named only by a queued move did not roll: %v, %+v", err, runner.writes)
 	}
 	check(db.Journal.PatchOperation(ctx, "move-running", map[string]any{"stallPark": map[string]any{"parkedAt": started, "reason": "fixture"}}, nil))
-	if err := roll("shared-src", &one); err == nil || len(runner.writes) != 2 {
-		t.Fatalf("source rolled during a parked move: %v", err)
+	if err := roll("shared-src", &one, 2); err == nil || !writes(3, "") {
+		t.Fatalf("source drift rolled during a parked move: %v", err)
 	}
 	check(db.Journal.PatchOperation(ctx, "move-running", map[string]any{"status": "succeeded", "completedAt": started + 1}, nil))
 	for i, id := range []string{"shared-src", "shared-dst"} {
-		if err := roll(id, &one); err != nil || len(runner.writes) != 3+i || runner.writes[2+i].GatewayID != id || runner.writes[2+i].ImageTag != tags["build-2"] {
+		if err := roll(id, &one, 2); err != nil || !writes(4+i, id) || runner.writes[3+i].ImageTag != tags["build-2"] {
 			t.Fatalf("%s did not roll after the move ended: %v, %+v", id, err, runner.writes)
 		}
 	}
