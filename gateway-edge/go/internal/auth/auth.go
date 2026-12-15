@@ -17,6 +17,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
@@ -1284,6 +1285,19 @@ func ClientIP(r *http.Request, trustProxyHops int) string {
 	return ip
 }
 
+func ClientAddressKey(r *http.Request, trustProxyHops int) string {
+	addr := ClientIP(r, trustProxyHops)
+	ip, err := netip.ParseAddr(addr)
+	if err != nil {
+		return addr
+	}
+	if ip.Is6() && !ip.Is4In6() {
+		prefix, _ := ip.WithZone("").Prefix(56)
+		return prefix.String()
+	}
+	return ip.Unmap().String()
+}
+
 var (
 	dashboardAssetPathRe = regexp.MustCompile(`^/api/g/[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?/openclaw/assets/(?:[A-Za-z0-9@+_-][A-Za-z0-9@+._-]*/)*[A-Za-z0-9@+_-][A-Za-z0-9@+._-]*[.]([a-z]+)$`)
 	dashboardAssetExts   = map[string]bool{
@@ -1334,7 +1348,7 @@ func (l *DashboardAssetLimiter) Middleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		ip := ClientIP(r, l.trustHops)
+		ip := ClientAddressKey(r, l.trustHops)
 		now := l.now()
 		l.mu.Lock()
 		if !now.Before(l.nextSweepAt) {

@@ -528,7 +528,7 @@ func New(cfg Config) (*Server, error) {
 			Getenv: getenv,
 		})
 	}
-	chReadinessH = auth.NewRateLimiter(600, time.Minute).Middleware(func(r *http.Request) string { return auth.ClientIP(r, trustHops) }, chReadinessH)
+	chReadinessH = auth.NewRateLimiter(600, time.Minute).Middleware(func(r *http.Request) string { return auth.ClientAddressKey(r, trustHops) }, chReadinessH)
 	var chRunH http.Handler = cfg.ChannelRunHandler
 	if chRunH == nil && gatewayID != "" && strings.TrimSpace(getenv("OPENCLAW_RUNTIME_BROKER_URL")) != "" {
 		chRunH = edgeroutes.NewChannelRunControlsHandler(edgeroutes.ChannelRunControlsConfig{
