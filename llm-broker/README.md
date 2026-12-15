@@ -54,6 +54,19 @@ empty and which carries the usage. When a successful response reports no usage,
 the broker records an estimate from the request and response sizes and logs a
 warning naming the provider and model.
 
+A successful response is metered even when it does not reach the caller: if the
+client leaves or the upstream body fails, the broker records an estimate from
+the request and the bytes received. A usage write that fails is retried twice.
+If it still fails, or the model cannot be priced, the broker logs the usage
+record at error level and holds it in memory. While a record is held, the
+owner's gated calls get 503, and each refused call tries the write again. A
+hold after a failed write clears once the ledger accepts the record. A hold for
+an unpriced model clears only when a release that prices the model restarts
+the broker. The held record does not survive a restart, so the error log line
+is the record to reconcile from. Each broker replica keeps its own holds. A
+write refused because the funded budget ledger is missing or no longer matches
+its binding is recorded at cost without the funded budget charge.
+
 ## Configuration
 
 | Variable | Meaning |

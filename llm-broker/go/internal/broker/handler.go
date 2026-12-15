@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/llm-broker/go/internal/model"
@@ -200,6 +201,7 @@ type BrokerHandler struct {
 	upstreamHeaderTimeoutMs int64
 	bodyLimitBytes          int64
 	reservations            *InFlightSpendReservationTracker
+	meteringHolds           *meteringHolds
 	v1RateLimiter           *FixedWindowRateLimiter
 	catalogUnauthLimiter    *FixedWindowRateLimiter
 	catalogAuthLimiter      *FixedWindowRateLimiter
@@ -297,6 +299,7 @@ func NewBrokerHandler(deps AppDeps) (*BrokerHandler, error) {
 		upstreamHeaderTimeoutMs: upstreamHeaderTimeoutMs,
 		bodyLimitBytes:          bodyLimit,
 		reservations:            reservations,
+		meteringHolds:           &meteringHolds{pending: make(map[string][]ModelBrokerUsageRecordInput)},
 		v1RateLimiter:           NewFixedWindowRateLimiter(60_000, 60_000, now),
 		catalogUnauthLimiter:    NewFixedWindowRateLimiter(60_000, 2_400, now),
 		catalogAuthLimiter:      NewFixedWindowRateLimiter(60_000, 120, now),
@@ -851,6 +854,10 @@ func (h *BrokerHandler) preflightGate(ctx context.Context, method, pathname stri
 	if !requiresPreflightGate(method, pathname, record, grant, rail, source) {
 		return GateDecision{Allowed: true}
 	}
+	if held, err := h.meteringHolds.release(ctx, model.WindowOwnerKey(record.GatewayID, record.OwnerUID), h.deps.UsageStore, h.reportError); held {
+		h.reportError(err)
+		return GateDecision{Allowed: false, Status: 503, Error: "model broker metering unavailable"}
+	}
 	gateCtx := RailGateContext{
 		Ctx:        ctx,
 		Grant:      grant,
@@ -1301,6 +1308,8 @@ type meteringContext struct {
 	RailLogFields           map[string]any
 	Log                     func(string, map[string]any)
 	Warn                    func(string, map[string]any)
+	Holds                   *meteringHolds
+	OwnerKey                string
 }
 
 func (ctx *meteringContext) usageModel(reported string) string {
@@ -1316,6 +1325,16 @@ func (ctx *meteringContext) usageModel(reported string) string {
 	return "unknown"
 }
 
+func (ctx *meteringContext) estimatedUsage(reported MeteredUsage, receivedBytes int) MeteredUsage {
+	estimate := SSEUsageCollector{
+		Model:           reported.Model,
+		MessageID:       reported.MessageID,
+		ReportedCostUsd: reported.ReportedCostUsd,
+		ReceivedBytes:   receivedBytes,
+	}
+	return estimate.ToMeteredUsage(true, ctx.RequestBodyBytes)
+}
+
 func (ctx *meteringContext) warnUsageMissing(reportedModel string) {
 	if ctx.Warn == nil {
 		return
@@ -1328,6 +1347,99 @@ func (ctx *meteringContext) warnUsageMissing(reportedModel string) {
 		"path":      ctx.Pathname,
 		"model":     ctx.usageModel(reportedModel),
 	})
+}
+
+type meteringHolds struct {
+	mu      sync.Mutex
+	pending map[string][]ModelBrokerUsageRecordInput
+}
+
+func (m *meteringHolds) hold(ownerKey string, input ModelBrokerUsageRecordInput) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pending[ownerKey] = append(m.pending[ownerKey], input)
+}
+
+func (m *meteringHolds) release(ctx context.Context, ownerKey string, store UsageStore, report func(error)) (bool, error) {
+	m.mu.Lock()
+	inputs := slices.Clone(m.pending[ownerKey])
+	m.mu.Unlock()
+	if len(inputs) == 0 {
+		return false, nil
+	}
+	recorded := make(map[string]bool, len(inputs))
+	var firstErr error
+	for _, input := range inputs {
+		if store == nil {
+			firstErr = errors.New("model broker usage store unavailable")
+			break
+		}
+		if err := recordUsageWithoutStaleFundedBudget(&input, report, func(in ModelBrokerUsageRecordInput) error {
+			return store.RecordUsage(ctx, in)
+		}); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		recorded[input.EventID] = true
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	remaining := make([]ModelBrokerUsageRecordInput, 0, len(m.pending[ownerKey]))
+	for _, input := range m.pending[ownerKey] {
+		if !recorded[input.EventID] {
+			remaining = append(remaining, input)
+		}
+	}
+	if len(remaining) == 0 {
+		delete(m.pending, ownerKey)
+		return false, nil
+	}
+	m.pending[ownerKey] = remaining
+	return true, firstErr
+}
+
+var usageWriteRetryDelays = []time.Duration{100 * time.Millisecond, 500 * time.Millisecond}
+
+func (ctx *meteringContext) writeUsage(input *ModelBrokerUsageRecordInput) error {
+	recCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return recordUsageWithoutStaleFundedBudget(input, ctx.OnMeteringError, func(in ModelBrokerUsageRecordInput) error {
+		return ctx.writeUsageWithRetry(recCtx, in)
+	})
+}
+
+func recordUsageWithoutStaleFundedBudget(input *ModelBrokerUsageRecordInput, report func(error), write func(ModelBrokerUsageRecordInput) error) error {
+	err := write(*input)
+	if errors.Is(err, pgstore.ErrFundedLedgerMismatch) && input.FundedBudget != nil {
+		report(err)
+		input.FundedBudget = nil
+		err = write(*input)
+	}
+	return err
+}
+
+func (ctx *meteringContext) writeUsageWithRetry(recCtx context.Context, input ModelBrokerUsageRecordInput) error {
+	for attempt := 0; ; attempt++ {
+		err := ctx.UsageStore.RecordUsage(recCtx, input)
+		if err == nil || errors.Is(err, pgstore.ErrFundedLedgerMismatch) || attempt == len(usageWriteRetryDelays) {
+			return err
+		}
+		ctx.OnMeteringError(err)
+		select {
+		case <-time.After(usageWriteRetryDelays[attempt]):
+		case <-recCtx.Done():
+			return err
+		}
+	}
+}
+
+func (ctx *meteringContext) usageNotRecorded(input ModelBrokerUsageRecordInput, err error) {
+	ctx.OnMeteringError(&UsageNotRecordedError{Input: input, Err: err})
+	if ctx.Holds != nil {
+		ctx.Holds.hold(ctx.OwnerKey, input)
+	}
 }
 
 func shouldMeter(provider model.ModelBrokerProvider, method, pathname string, statusCode int) bool {
@@ -1497,6 +1609,10 @@ func (h *BrokerHandler) logAndForwardAllowed(
 			RailLogFields:           rail.LogFields(grant, &gate),
 			Log:                     h.deps.Log,
 			Warn:                    h.deps.Warn,
+			OwnerKey:                model.WindowOwnerKey(record.GatewayID, record.OwnerUID),
+		}
+		if requiresPreflightGate(r.Method, r.URL.Path, record, grant, rail, providerKey.Source) {
+			metering.Holds = h.meteringHolds
 		}
 	}
 
@@ -1596,18 +1712,18 @@ func copyUpstreamHeaders(upstream *http.Response, w http.ResponseWriter) {
 }
 
 func (h *BrokerHandler) writeBufferedUpstreamResponse(ctx context.Context, w http.ResponseWriter, upstream *http.Response, metering *meteringContext) {
-	if ctx.Err() != nil {
+	bodyBytes, err := io.ReadAll(upstream.Body)
+	if err != nil {
+		if ctx.Err() == nil {
+			copyUpstreamHeaders(upstream, w)
+			w.WriteHeader(http.StatusBadGateway)
+		}
+		if metering != nil {
+			recordUsage(metering, upstream.StatusCode, metering.estimatedUsage(MeteredUsage{}, len(bodyBytes)))
+		}
 		return
 	}
 	copyUpstreamHeaders(upstream, w)
-	bodyBytes, err := io.ReadAll(upstream.Body)
-	if err != nil {
-		if ctx.Err() != nil {
-			return
-		}
-		w.WriteHeader(http.StatusBadGateway)
-		return
-	}
 	w.WriteHeader(upstream.StatusCode)
 	_, _ = w.Write(bodyBytes)
 
@@ -1635,21 +1751,12 @@ func (h *BrokerHandler) writeBufferedUpstreamResponse(ctx context.Context, w htt
 	}
 	if metered.Usage == nil {
 		metering.warnUsageMissing(metered.Model)
-		estimate := SSEUsageCollector{
-			Model:           metered.Model,
-			MessageID:       metered.MessageID,
-			ReportedCostUsd: metered.ReportedCostUsd,
-			ReceivedBytes:   len(bodyBytes),
-		}
-		metered = estimate.ToMeteredUsage(true, metering.RequestBodyBytes)
+		metered = metering.estimatedUsage(metered, len(bodyBytes))
 	}
 	recordUsage(metering, upstream.StatusCode, metered)
 }
 
 func (h *BrokerHandler) writeStreamingUpstreamResponse(ctx context.Context, w http.ResponseWriter, upstream *http.Response, metering *meteringContext) {
-	if ctx.Err() != nil {
-		return
-	}
 	copyUpstreamHeaders(upstream, w)
 	w.WriteHeader(upstream.StatusCode)
 	flusher, canFlush := w.(http.Flusher)
@@ -1722,26 +1829,6 @@ func recordUsage(ctx *meteringContext, upstreamStatus int, metered MeteredUsage)
 	}
 	modelName := ctx.usageModel(metered.Model)
 
-	reportedCostUsd := metered.ReportedCostUsd
-	if ctx.VertexPricing != nil {
-		vc, err := ComputeVertexCost(*ctx.VertexPricing, modelName, *metered.Usage, ctx.CacheWriteTTL)
-		if err != nil {
-			ctx.OnMeteringError(err)
-			return
-		}
-		reportedCostUsd = &vc.Total
-	}
-
-	cost, err := EstimateModelBrokerCost(ctx.Record.Provider, modelName, *metered.Usage, ctx.CacheWriteTTL)
-	if err != nil {
-		ctx.OnMeteringError(err)
-		return
-	}
-	if IsUnknownPricingModel(ctx.Record.Provider, cost.PricingModel) && reportedCostUsd == nil {
-		ctx.OnMeteringError(fmt.Errorf("llm-broker used fallback pricing for unknown %s model: %s",
-			providerLabels[ctx.Record.Provider], modelName))
-	}
-
 	var upstreamIDPtr *string
 	if metered.MessageID != "" {
 		u := metered.MessageID
@@ -1788,14 +1875,30 @@ func recordUsage(ctx *meteringContext, upstreamStatus int, metered MeteredUsage)
 		PriceMultiplier:         ctx.Charge.PriceMultiplier,
 		BalanceDebit:            ctx.Charge.BalanceDebit,
 		FundedBudget:            ctx.FundedBudget,
-		ReportedCostUsd:         reportedCostUsd,
+		ReportedCostUsd:         metered.ReportedCostUsd,
 		UsageKind:               usageKind,
 	}
 
-	recCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	if err := ctx.UsageStore.RecordUsage(recCtx, input); err != nil {
-		ctx.OnMeteringError(err)
+	if ctx.VertexPricing != nil {
+		vc, err := ComputeVertexCost(*ctx.VertexPricing, modelName, *metered.Usage, ctx.CacheWriteTTL)
+		if err != nil {
+			ctx.usageNotRecorded(input, err)
+			return
+		}
+		input.ReportedCostUsd = &vc.Total
+	}
+	cost, err := EstimateModelBrokerCost(ctx.Record.Provider, modelName, *metered.Usage, ctx.CacheWriteTTL)
+	if err != nil {
+		ctx.usageNotRecorded(input, err)
+		return
+	}
+	if IsUnknownPricingModel(ctx.Record.Provider, cost.PricingModel) && input.ReportedCostUsd == nil {
+		ctx.OnMeteringError(fmt.Errorf("llm-broker used fallback pricing for unknown %s model: %s",
+			providerLabels[ctx.Record.Provider], modelName))
+	}
+
+	if err := ctx.writeUsage(&input); err != nil {
+		ctx.usageNotRecorded(input, err)
 		return
 	}
 

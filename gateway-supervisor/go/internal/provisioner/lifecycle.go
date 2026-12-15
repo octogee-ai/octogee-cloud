@@ -1766,15 +1766,22 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 			mergedBindings := MergeUserBindings(curBindings, []string{snap.Slug}, bindings)
 			agentsPatch := UserAgentRosterPatch(current, snap.Slug, rosteredMaps)
 			agentsPatch["ownership"] = "explicit"
-			return map[string]any{
+			mattermostPatch := map[string]any{"accounts": accountsPatch}
+			patch := map[string]any{
 				"agents":   agentsPatch,
 				"bindings": mergedBindings,
-				"channels": map[string]any{
-					"mattermost": map[string]any{
-						"accounts": accountsPatch,
-					},
-				},
-			}, nil
+				"channels": map[string]any{"mattermost": mattermostPatch},
+			}
+			if l.Isolated {
+				agentsPatch["defaults"] = map[string]any{"authInheritance": map[string]any{"agentId": SafeDefaultAgentID}}
+				if _, set := asMap(asMap(current)["commands"])["ownerAllowFrom"]; !set {
+					patch["commands"] = map[string]any{"ownerAllowFrom": []any{"mattermost:" + *snap.CustomerMMUserID}}
+				}
+				if heldCurrent == nil {
+					mattermostPatch["enabled"] = true
+				}
+			}
+			return patch, nil
 		},
 		BuildReplacePaths: func(current any) []string {
 			return UserConfigAgentRosterReplacePaths(current, snap.Slug, []string{SafeDefaultAgentID})

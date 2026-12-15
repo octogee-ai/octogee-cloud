@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf16"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/jstext"
 )
 
 const (
@@ -71,10 +73,7 @@ func parseAnswer(text string) map[string]any {
 			return m
 		}
 	}
-	snippet := text
-	if len(snippet) > 200 {
-		snippet = snippet[:200]
-	}
+	snippet := jstext.Truncate(text, 200)
 	return map[string]any{"error": snippet}
 }
 

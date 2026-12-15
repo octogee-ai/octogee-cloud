@@ -22,6 +22,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/atomicfile"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/servicelogger"
 )
 
@@ -754,8 +755,8 @@ func commandReportsPinnedVersion(command, output, version string) bool {
 
 func diagnosticOutput(v string) string {
 	flattened := strings.Join(strings.Fields(v), " ")
-	if len(flattened) > maxDiagnosticChars {
-		return flattened[:maxDiagnosticChars] + "…"
+	if jstext.Length(flattened) > maxDiagnosticChars {
+		return jstext.Truncate(flattened, maxDiagnosticChars) + "…"
 	}
 	return flattened
 }
