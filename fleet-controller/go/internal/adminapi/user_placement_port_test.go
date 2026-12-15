@@ -217,32 +217,22 @@ func TestPostgresHoldReleaseChecksTheExpectedSharedGateway(t *testing.T) {
 	})
 }
 
-func TestPostgresRolloutIdempotencyKeyNeverQueuesASecondRollout(t *testing.T) {
+func TestPostgresIdempotencyKeyAppliesAMutationOnce(t *testing.T) {
 	p := newUserPlacementPort(t)
-	if status, _ := p.call("POST", "/rollouts", `{"gatewayId":"shared-a","targetRelease":2,"imageTag":9999}`); status != 400 {
-		t.Fatalf("non-string image tag: %d", status)
+	p.root("shared-a", nil)
+	if status, body := p.call("PATCH", "/gateways/shared-a", `{"desiredStatus":"draining"}`, "Idempotency-Key", "patch-1"); status != 202 {
+		t.Fatalf("patch: %d %v", status, body)
 	}
-	first := `{"gatewayId":"shared-a","targetRelease":2,"imageTag":"def5678"}`
-	if status, body := p.call("POST", "/rollouts", first, "Idempotency-Key", "rollout-1"); status != 202 {
-		t.Fatalf("rollout: %d %v", status, body)
-	}
-	if status, body := p.call("POST", "/rollouts", first, "Idempotency-Key", "rollout-1"); status != 409 || body["status"] != "completed" || asString(body["auditId"]) == "" {
+	if status, body := p.call("PATCH", "/gateways/shared-a", `{"desiredStatus":"draining"}`, "Idempotency-Key", "patch-1"); status != 409 || body["status"] != "completed" || asString(body["auditId"]) == "" {
 		t.Fatalf("replay: %d %v", status, body)
 	}
-	other := `{"gatewayId":"shared-a","targetRelease":2,"imageTag":"abc1234"}`
-	if status, body := p.call("POST", "/rollouts", other, "Idempotency-Key", "rollout-1"); status != 409 || !strings.Contains(asString(body["error"])+asString(body["message"]), "conflicts with its deterministic idempotency key") {
+	if status, body := p.call("PATCH", "/gateways/shared-a", `{"desiredStatus":"paused"}`, "Idempotency-Key", "patch-1"); status != 409 || !strings.Contains(asString(body["error"])+asString(body["message"]), "conflicts with its deterministic idempotency key") {
 		t.Fatalf("reused key: %d %v", status, body)
 	}
-	ops, err := p.db.Journal.ListOperationsByStatus(t.Context(), []string{"pending"})
+	root, err := p.db.Gateways.GetRoot(t.Context(), "shared-a")
 	p.check(err)
-	rollouts := 0
-	for _, op := range ops {
-		if op.Kind == "rollout" {
-			rollouts++
-		}
-	}
-	if rollouts != 1 {
-		t.Fatalf("%d rollouts queued", rollouts)
+	if root.DesiredStatus != "draining" {
+		t.Fatalf("reused key applied: %s", root.DesiredStatus)
 	}
 }
 
