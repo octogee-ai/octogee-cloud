@@ -649,6 +649,42 @@ func builderCutoverReturnRefusals(path string) []builderCutoverRefusal {
 	)
 }
 
+func TestPostgresActiveLeaseResume(t *testing.T) {
+	f := builderCutoverDB(t)
+	c := f.build(t, "activate", "lease", "", func(c *builderCutoverCase, s *builderCutoverSpec) {
+		s.Retirement, s.PinRetirement = true, true
+	})
+	read := func() error {
+		op, err := f.db.Journal.GetOperation(f.ctx, c.in.OperationID)
+		f.check(err)
+		_, err = ReadMove(f.ctx, f.db, *op)
+		return err
+	}
+	c.lease(map[string]any{"status": "active", "activeAt": c.now + 1})
+	if read() == nil {
+		t.Fatal("active lease admitted before cutover")
+	}
+	c.lease(nil)
+	c.committed(t)
+	for k, v := range map[string]any{"activationOperationId": nil, "leaseId": "other", "generation": 2, "sourceGatewayId": "other", "sourceAssignmentEpoch": 4, "targetGatewayId": "other", "returnOperationId": "return-other", "activeAt": c.now - 1} {
+		c.lease(map[string]any{"status": "active", "activeAt": c.now + 1, k: v})
+		if read() == nil {
+			t.Fatalf("resumed with changed %s", k)
+		}
+	}
+	c.lease(map[string]any{"status": "active", "activeAt": c.now + 1, "activationOperationId": "other"})
+	if read() == nil {
+		t.Fatal("resumed another activation")
+	}
+	c.lease(map[string]any{"status": "active", "activeAt": c.now + 1})
+	f.check(read())
+	c.spec.Ack["transferAttemptId"] = "unrelated"
+	f.check(f.db.Journal.PatchOperation(f.ctx, c.in.OperationID, map[string]any{"schedulerHandoff": c.spec.Handoff}, nil))
+	if read() == nil {
+		t.Fatal("resumed with an unrelated final acknowledgment")
+	}
+}
+
 func TestPostgresBuilderCutover(t *testing.T) {
 	f := builderCutoverDB(t)
 	run := func(path string, refusals []builderCutoverRefusal) {
