@@ -678,7 +678,7 @@ func (m *moveSession) discardsReplacedTarget() bool {
 }
 
 func (m *moveSession) reverse(ctx context.Context) error {
-	if m.Request.BuilderLease != "" && m.sourceReplaced() {
+	if m.Request.BuilderLease != "" && (m.sourceReplaced() || m.onlySourceChanged()) {
 		final, err := m.Worker.DB.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(m.Request.MigrationID, "final"))
 		if err != nil {
 			return err
@@ -724,7 +724,7 @@ func (m *moveSession) reverse(ctx context.Context) error {
 
 func (m *moveSession) rebindAcknowledgedSource(ctx context.Context, blocked error) error {
 	op, in := m.Operation, m.Request
-	if !m.TargetPodBacked || m.phase != finalStep || in.ReturnLease != "" || in.ReturnInstance != "" || op.CutoverCommittedAt != nil || m.Assignment.State != "quiescing" || m.Transfer == nil || m.Transfer.RestoredTo != "" || !m.sourceReplaced() || !m.onlySourceReplaced() {
+	if !m.TargetPodBacked || m.phase != finalStep || in.ReturnLease != "" || in.ReturnInstance != "" || op.CutoverCommittedAt != nil || m.Assignment.State != "quiescing" || m.Transfer == nil || m.Transfer.RestoredTo != "" || !m.onlySourceChanged() {
 		return blocked
 	}
 	prior, err := recordedPod(op.Output["targetEndpoint"])
@@ -763,10 +763,10 @@ func (m *moveSession) rebindAcknowledgedSource(ctx context.Context, blocked erro
 	})
 }
 
-func (m *moveSession) onlySourceReplaced() bool {
+func (m *moveSession) onlySourceChanged() bool {
 	op := m.Operation
 	prior, err := recordedPod(op.Output["sourceEndpoint"])
-	if err != nil || prior.UID == "" || prior.UID == m.SharedMove.Source.UID {
+	if err != nil || prior.UID == "" || prior == m.SharedMove.Source {
 		return false
 	}
 	before := *m
@@ -776,7 +776,7 @@ func (m *moveSession) onlySourceReplaced() bool {
 
 func (m *moveSession) rebindCommittedSource(ctx context.Context, blocked error) error {
 	in := m.Request
-	if in.ReturnLease != "" || in.ReturnInstance != "" || m.MoveState.Source.GatewayClass != "shared" || !m.onlySourceReplaced() {
+	if in.ReturnLease != "" || in.ReturnInstance != "" || m.MoveState.Source.GatewayClass != "shared" || !m.onlySourceChanged() {
 		return blocked
 	}
 	if err := m.CheckPair(ctx, m.MoveState); err != nil {
