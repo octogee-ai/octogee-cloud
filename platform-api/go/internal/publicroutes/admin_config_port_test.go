@@ -28,6 +28,20 @@ func (f *failingConfigReads) PutPlatformConfig(ctx context.Context, key string, 
 	return f.fakePublicStore.PutPlatformConfig(ctx, key, val, by, at)
 }
 
+type jsonConfigStore struct{ *fakePublicStore }
+
+func (s jsonConfigStore) PutPlatformConfig(ctx context.Context, key string, val map[string]any, by string, at any) error {
+	raw, err := json.Marshal(val)
+	if err != nil {
+		return err
+	}
+	var stored map[string]any
+	if err := json.Unmarshal(raw, &stored); err != nil {
+		return err
+	}
+	return s.fakePublicStore.PutPlatformConfig(ctx, key, stored, by, at)
+}
+
 func adminConfigCall(t *testing.T, store AdminStore, method, path, body string) (int, map[string]any) {
 	t.Helper()
 	h := NewAdminHandler(AdminDeps{Store: store, VerifyToken: testVerifier(map[string]middleware.AuthUser{"adm": {UID: "admin-1", IsAdmin: true}})})
@@ -48,6 +62,7 @@ func TestAdminPlatformConfigRefusesMalformedStoredDocs(t *testing.T) {
 		stored          map[string]any
 	}{
 		{"a model ref that is not a string", "models", "/platform-config", map[string]any{"freeTierModelRef": float64(42)}},
+		{"a fallback ref that is neither a string nor null", "models", "/platform-config", map[string]any{"freeTierModelRef": "platform-openai/gpt-6-luna", "builderAgentFallbackModelRef": false}},
 		{"the retired global connect stage", "connect", "/platform-connect-config", map[string]any{"googleStage": "allowlist", "googleAllowlistUids": []any{"uid-chris"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -60,6 +75,15 @@ func TestAdminPlatformConfigRefusesMalformedStoredDocs(t *testing.T) {
 	}
 }
 
+func TestAdminPlatformConfigServesAStoredNullFallbackAsNull(t *testing.T) {
+	store := newFakePublicStore()
+	store.platConfig["models"] = &platformstate.PlatformConfigEntry{Key: "models", Value: map[string]any{"freeTierModelRef": "platform-openai/gpt-6-luna", "builderAgentFallbackModelRef": nil}}
+	code, out := adminConfigCall(t, store, "GET", "/platform-config", "")
+	if fallback, present := out["builderAgentFallbackModelRef"]; code != 200 || !present || fallback != nil {
+		t.Fatalf("null fallback: %d %v", code, out["builderAgentFallbackModelRef"])
+	}
+}
+
 func TestAdminConnectConfigStageOnlyUpdatesKeepTheStoredAllowlist(t *testing.T) {
 	t.Run("preserves a well-formed stored allowlist", func(t *testing.T) {
 		store := newFakePublicStore()
@@ -69,8 +93,8 @@ func TestAdminConnectConfigStageOnlyUpdatesKeepTheStoredAllowlist(t *testing.T) 
 			t.Fatalf("allowlist not preserved: %d %v", code, out)
 		}
 	})
-	t.Run("refuses a malformed stored doc and writes nothing", func(t *testing.T) {
-		store := newFakePublicStore()
+	t.Run("refuses a malformed stored doc until a full update replaces it", func(t *testing.T) {
+		store := jsonConfigStore{newFakePublicStore()}
 		stored := map[string]any{"googleStage": "allowlist", "googleAllowlistUids": []any{"uid-chris"}}
 		store.platConfig["connect"] = &platformstate.PlatformConfigEntry{Key: "connect", Value: stored}
 		if code, out := adminConfigCall(t, store, "PUT", "/platform-connect-config", `{"googleStages":`+allOffStages+`}`); code != http.StatusConflict || out["error"] != "connect_config_invalid" {
@@ -78,6 +102,13 @@ func TestAdminConnectConfigStageOnlyUpdatesKeepTheStoredAllowlist(t *testing.T) 
 		}
 		if !reflect.DeepEqual(store.platConfig["connect"].Value, stored) {
 			t.Fatalf("stored doc changed: %v", store.platConfig["connect"].Value)
+		}
+		code, out := adminConfigCall(t, store, "PUT", "/platform-connect-config", `{"googleStages":`+allOffStages+`,"googleAllowlistUids":["uid-chris"]}`)
+		if code != 200 || !reflect.DeepEqual(store.platConfig["connect"].Value["googleAllowlistUids"], []any{"uid-chris"}) {
+			t.Fatalf("a full PUT did not replace the malformed doc: %d %v", code, out)
+		}
+		if code, _ := adminConfigCall(t, store, "GET", "/platform-connect-config", ""); code != 200 {
+			t.Fatalf("replaced doc still refused: %d", code)
 		}
 	})
 	t.Run("does not replace the allowlist when the stored doc cannot be read", func(t *testing.T) {
