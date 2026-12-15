@@ -315,7 +315,7 @@ func (d *deploymentReconciler) operationTick(ctx context.Context) error {
 				// Contention is neither progress nor a failed attempt.
 				continue
 			}
-			if op.Input["durableRebuild"] == true {
+			if op.Input["durableRebuild"] == true && op.SourceRuntimeRecovery["parkedRollback"] == nil {
 				if op.Output["sharedRebuildVersion"] == "1" && op.Output["phase"] != "holding" && !errors.Is(err, errRebuildDrain) {
 					if rollbackErr := d.compensateAutomatic(ctx, op); rollbackErr != nil {
 						err = errors.Join(err, rollbackErr)

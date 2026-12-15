@@ -122,6 +122,8 @@ type BrokerUserSnapshot struct {
 	RuntimeMutationFenced *bool                  `json:"runtimeMutationFenced,omitempty"`
 	RestoreAuthority      *RestoreAuthority      `json:"restoreAuthority,omitempty"`
 	RuntimeReset          *RuntimeResetMarker    `json:"runtimeReset,omitempty"`
+
+	RestoreWorkspaceCommits map[string]string `json:"restoreWorkspaceCommits,omitempty"`
 }
 
 type ServiceProvisioningAnswer struct {

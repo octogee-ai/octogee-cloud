@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -239,7 +240,13 @@ func newStoppedGuestMove(t *testing.T, returning bool) *stoppedGuestMove {
 	}
 
 	priv := testFleetKey(t)
-	unreachable := &surge.SurgeRuntimeClient{PrivateKey: priv, Now: now, Transport: registryTransport(func(*http.Request) (*http.Response, error) {
+	unreachable := &surge.SurgeRuntimeClient{PrivateKey: priv, Now: now, Transport: registryTransport(func(req *http.Request) (*http.Response, error) {
+		// The fixture loses the VM immediately after Fleet claims the move.
+		if returning && req.URL.Path == "/source-activation-ready/"+iso && m.load().Status == "pending" {
+			rec := httptest.NewRecorder()
+			fmt.Fprintf(rec, `{"migrationId":%q,"slug":%q,"exportable":true}`, "mig-"+m.opID, slug)
+			return rec.Result(), nil
+		}
 		return nil, errors.New("connect: no route to host")
 	})}
 	m.guest = &testVM{state: compute.VmDescription{ID: "123", Name: "vm-ann", Zone: "zone", InternalIP: "10.1.1.2", Status: "RUNNING", Metadata: map[string]string{"gateway-id": iso, "octogee-owner-uid": uid}}}

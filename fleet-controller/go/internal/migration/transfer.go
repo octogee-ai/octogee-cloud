@@ -35,6 +35,39 @@ func trustedClaim(task *platformstate.MigrationTransferTask, expected platformst
 		task.LeaseOwner != nil && *task.LeaseOwner == *expected.LeaseOwner && task.LeasePod != nil && *task.LeasePod == *expected.LeasePod && task.LeaseRestartCount != nil && *task.LeaseRestartCount == *expected.LeaseRestartCount && task.LeaseExpiresAt != nil && *task.LeaseExpiresAt > now
 }
 
+func newAttemptID() (string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	raw[6] = (raw[6] & 15) | 0x40
+	raw[8] = (raw[8] & 63) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", raw[:4], raw[4:6], raw[6:8], raw[8:10], raw[10:]), nil
+}
+
+func (w TransferWorker) Discard(ctx context.Context, prior platformstate.MigrationTransferTask, target surge.SurgePod, reason string) error {
+	if w.Recover == nil || prior.Status != "running" || prior.Attempt < 1 || prior.AttemptID == "" || prior.Revision == "" {
+		return errors.New("prior transfer cannot be reclaimed")
+	}
+	if err := w.Recover(ctx, prior, target); err != nil {
+		return err
+	}
+	attemptID, err := newAttemptID()
+	if err != nil {
+		return err
+	}
+	workerID := fmt.Sprintf("%s:%d", w.Pod.UID, w.RestartCount)
+	now := w.Now()
+	expires := now.Add(transferLease).UnixMilli()
+	claim := platformstate.MigrationTransferClaim{Attempt: prior.Attempt + 1, AttemptID: attemptID, LeaseOwner: workerID}
+	task := prior
+	task.Attempt, task.AttemptID, task.LeaseOwner, task.LeasePod, task.LeaseRestartCount, task.LeaseExpiresAt, task.UpdatedAt = claim.Attempt, attemptID, &workerID, &w.Pod, &w.RestartCount, &expires, now.UnixMilli()
+	if err := w.DB.MigrationTasks.Claim(ctx, task, prior.Revision, false); err != nil {
+		return err
+	}
+	return w.DB.MigrationTasks.Finish(ctx, task.ID, claim, now.UnixMilli(), &reason)
+}
+
 func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, target surge.SurgePod, mode string) (err error) {
 	if w.Client == nil || w.DB == nil || w.Now == nil || w.Pod.UID == "" || w.Pod.Name == "" || w.RestartCount < 0 || w.Check == nil || w.PrepareStores == nil ||
 		(mode != "keys" && mode != "pre" && mode != "final") || in.OperationID == "" || in.MigrationID != "mig-"+in.OperationID || in.From == in.To || in.UID == "" || in.Epoch < 0 || len(in.Anchors) == 0 || in.ClaimStartedAt < 1 {
@@ -46,13 +79,11 @@ func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, targ
 	start := w.Now()
 	expires := start.Add(transferLease).UnixMilli()
 	workerID := fmt.Sprintf("%s:%d", w.Pod.UID, w.RestartCount)
-	var raw [16]byte
-	if _, err := rand.Read(raw[:]); err != nil {
+	attemptID, err := newAttemptID()
+	if err != nil {
 		return err
 	}
-	raw[6] = (raw[6] & 15) | 0x40
-	raw[8] = (raw[8] & 63) | 0x80
-	claim := platformstate.MigrationTransferClaim{Attempt: 1, AttemptID: fmt.Sprintf("%x-%x-%x-%x-%x", raw[:4], raw[4:6], raw[6:8], raw[8:10], raw[10:]), LeaseOwner: workerID}
+	claim := platformstate.MigrationTransferClaim{Attempt: 1, AttemptID: attemptID, LeaseOwner: workerID}
 	task := platformstate.MigrationTransferTask{
 		ID: platformstate.MigrationTransferTaskID(in.MigrationID, mode), Kind: "gateway-rsync-transfer", MigrationID: in.MigrationID, Slug: in.Slug,
 		Mode: mode, SourceGatewayID: in.From, TargetGatewayID: in.To, Status: "running", Attempt: claim.Attempt, AttemptID: claim.AttemptID, LeaseOwner: &workerID, LeasePod: &w.Pod, LeaseRestartCount: &w.RestartCount, LeaseExpiresAt: &expires,

@@ -151,6 +151,9 @@ func (r *sourceRepair) advance(ctx context.Context) error {
 	if e != nil {
 		return e
 	}
+	if released, e := r.releaseUntouchedReplacedPod(ctx, w); released || e != nil {
+		return e
+	}
 	r.pod = w.pod.Metadata
 	if e = r.check(ctx); e != nil {
 		return e
@@ -355,4 +358,39 @@ func (r *sourceRepair) replaceFailed(ctx context.Context, w recoveryWorkload) er
 		next := recoveryMap{"gatewayId": r.gw, "kind": "source-recovery", "phase": "dispatched", "startedAt": now, "attemptId": r.op.ID, "auditId": r.op.ID, "doctor": recoveryMap{"requestId": r.op.ID}, "target": nextTarget}
 		return tx.Gateways.CompareAndSetRuntimeRestartFence(ctx, r.gw, f, next)
 	})
+}
+
+const errSourcePodReplaced = "source recovery pod was replaced before the repair changed it; request a new recovery"
+
+func (r *sourceRepair) releaseUntouchedReplacedPod(ctx context.Context, w recoveryWorkload) (bool, error) {
+	if w.dep.Spec["paused"] == true {
+		return false, nil
+	}
+	released := false
+	e := r.d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "shared-source.release"}, func(tx *platformstate.Store) error {
+		root, e := tx.Gateways.GetRoot(ctx, r.gw)
+		if e != nil || root == nil {
+			return e
+		}
+		f := root.RuntimeRestartFence
+		target := nestedMap(f, "target")
+		if root.GatewayClass != "shared" || f["kind"] != "source-recovery" || f["attemptId"] != r.op.ID || f["gatewayId"] != r.gw || f["installedImage"] != nil || len(nestedMap(f, "doctor")) != 1 ||
+			textField(target, "podUid") == "" || target["podUid"] == w.pod.Metadata.UID || !sourcerecovery.Same(target["workload"], w.identity()) {
+			return nil
+		}
+		original := nestedMap(target, "originalImages")
+		for _, obj := range []kube.K8sObject{w.dep, w.rs} {
+			images, _, e := recoveryContainers(obj, true)
+			if e != nil || !sourcerecovery.Same(images, original) {
+				return nil
+			}
+		}
+		if e := tx.Gateways.CompareAndSetRuntimeRestartFence(ctx, r.gw, f, nil); e != nil {
+			return e
+		}
+		now := r.d.now().UnixMilli()
+		released = true
+		return tx.Journal.PatchOperation(ctx, r.op.ID, recoveryMap{"status": "failed", "completedAt": now, "lastProgressAt": now, "nextAttemptAt": platformstate.Clear, "error": errSourcePodReplaced}, opFence(r.op))
+	})
+	return released, e
 }

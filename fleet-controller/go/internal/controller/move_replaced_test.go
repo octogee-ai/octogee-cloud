@@ -69,6 +69,8 @@ func TestPostgresSharedMoveReplacedPod(t *testing.T) {
 		{"target replaced before the final copy", "flush-source", source, surge.SurgePod{UID: "dst-2", PodIP: "10.0.0.4", GatewayContainerID: "dst-2-gw", Ready: true, GatewayContainerRunning: true}, true, true, false},
 		{"source replaced after the source flush", "final-sync-state", surge.SurgePod{UID: "src-2", PodIP: "10.0.0.3", GatewayContainerID: "src-2-gw"}, target, false, false, false},
 		{"source replaced after the commit", "restore-schedules", surge.SurgePod{UID: "src-2", PodIP: "10.0.0.3", GatewayContainerID: "src-2-gw"}, target, false, false, true},
+		{"source gateway restarted after the source flush", "final-sync-state", surge.SurgePod{UID: "src", PodIP: "10.0.0.1", GatewayContainerID: "src-gw-2"}, target, false, false, false},
+		{"source gateway restarted after the commit", "restore-schedules", surge.SurgePod{UID: "src", PodIP: "10.0.0.1", GatewayContainerID: "src-gw-2"}, target, false, false, true},
 		{"target replaced after the commit", "restore-schedules", source, surge.SurgePod{UID: "dst-2", PodIP: "10.0.0.4", GatewayContainerID: "dst-2-gw", Ready: true, GatewayContainerRunning: true}, false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -171,7 +173,7 @@ func TestPostgresSharedMoveReplacedPod(t *testing.T) {
 					t.Fatal("a committed move did not finish after its source pod was replaced", op.Status, sends, transfer)
 				}
 				for call := range sends {
-					if strings.HasSuffix(call, "@"+source.PodIP) || strings.HasSuffix(call, "@"+tc.source.PodIP) && call != "unmount@"+tc.source.PodIP {
+					if (strings.HasSuffix(call, "@"+source.PodIP) || strings.HasSuffix(call, "@"+tc.source.PodIP)) && call != "unmount@"+tc.source.PodIP {
 						t.Fatal("the move expected more from the replaced source than a rebuilt pod answers", sends)
 					}
 				}

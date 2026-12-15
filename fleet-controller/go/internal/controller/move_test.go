@@ -158,6 +158,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 			skipped["reason"] = "fixture capture failure"
 		}
 		stale := false
+		sourceReady, readyAfterFlush := true, true
 		client := &surge.SurgeRuntimeClient{PrivateKey: priv, Transport: registryTransport(func(req *http.Request) (*http.Response, error) {
 			var body map[string]any
 			check(json.NewDecoder(req.Body).Decode(&body))
@@ -253,7 +254,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 			case "abort-rsync-import":
 				rsp["imported"] = false
 			case "source-activation-ready":
-				rsp["exportable"] = true
+				rsp["exportable"] = sourceReady && (sends["flush"] == 0 || readyAfterFlush)
 			case "scheduler":
 				action = textField(body, "phase")
 				rsp["operationId"], rsp["phase"], rsp["drained"], rsp["agentIds"] = body["migrationId"], action, true, []string{agent}
@@ -918,7 +919,39 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 					check(db.AgentStores.Put(ctx, uid, row))
 				}
 			}
-			check(sm.Run(ctx, load()))
+			if which == "builder" {
+				// A failed initial export must leave the source free to reconcile.
+				sourceReady = false
+				pending := load()
+				err = sm.Run(ctx, pending)
+				assignment, e := db.Gateways.GetAssignment(ctx, from, uid)
+				check(e)
+				owner, e := db.Users.Get(ctx, uid)
+				check(e)
+				if err == nil || load().Revision != pending.Revision || assignment == nil || assignment.State != "serving" || assignment.Epoch != epoch+1 ||
+					owner.Fences.Migration != nil || len(sends) != 1 || sends["source-activation-ready"] != 1 {
+					t.Fatal("unready source was claimed or quiesced", err, sends)
+				}
+
+				// Exportability can change while draining. Stop before final sync,
+				// keep the staged scheduler and retry the same claim after repair.
+				sourceReady, readyAfterFlush = true, false
+				err = sm.Run(ctx, load())
+				held := load()
+				assignment, e = db.Gateways.GetAssignment(ctx, from, uid)
+				check(e)
+				if err == nil || held.Status != "running" || held.CutoverCommittedAt != nil || assignment == nil || assignment.State != "quiescing" ||
+					sends["source-activation-ready"] != 3 || sends["flush"] != 1 || sends["prepare-rsync-import-final"] != 0 || sends["stage"] != 1 {
+					t.Fatal("lost post-flush readiness fence", err, sends)
+				}
+				readyAfterFlush = true
+				check(sm.Run(ctx, held))
+				if sends["source-activation-ready"] != 4 || sends["stage"] != 1 || load().SchedulerHandoff["migrationId"] != held.SchedulerHandoff["migrationId"] {
+					t.Fatal("retry replaced the original scheduler handoff", sends)
+				}
+			} else {
+				check(sm.Run(ctx, load()))
+			}
 			rows, err = db.AgentStores.List(ctx, uid)
 			check(err)
 			if len(rows) != expectedRows {
