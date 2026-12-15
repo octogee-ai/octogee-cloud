@@ -66,7 +66,7 @@ func TestResumeCommittedSettingsOnlyAfterAssignment(t *testing.T) {
 		}
 	}
 	check(os.WriteFile(file, []byte(`{"cron":{"enabled":true}}`), 0600))
-	var fenced atomic.Bool
+	var fenced, reportUnavailable atomic.Bool
 	var provisioned, resumed atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -77,11 +77,26 @@ func TestResumeCommittedSettingsOnlyAfterAssignment(t *testing.T) {
 		case "/internal/fleet/assignment-roster":
 			fmt.Fprint(w, `{"assignments":[{"uid":"u1","epoch":1,"state":"serving"}]}`)
 		case "/internal/fleet/provisioned":
+			var report struct {
+				UID, GatewayID string
+				First          *bool
+			}
+			if json.NewDecoder(r.Body).Decode(&report) != nil || report.UID != "u1" || report.GatewayID != "gw" || report.First == nil || *report.First {
+				t.Error("resume should report the assigned user with first=false")
+			}
 			provisioned.Add(1)
+			if reportUnavailable.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			w.WriteHeader(204)
 		case "/internal/openclaw/voice/v1/migration":
+			operation := "mig-test"
+			if resumed.Load() == 1 {
+				operation = "mig-back"
+			}
 			var body map[string]string
-			if json.NewDecoder(r.Body).Decode(&body) != nil || body["slug"] != "alice" || body["operationId"] != "mig-test" || body["phase"] != "resume" || r.Header.Get("Authorization") != "Bearer fixture" {
+			if json.NewDecoder(r.Body).Decode(&body) != nil || body["slug"] != "alice" || body["operationId"] != operation || body["phase"] != "resume" || r.Header.Get("Authorization") != "Bearer fixture" {
 				w.WriteHeader(400)
 				return
 			}
@@ -122,12 +137,34 @@ func TestResumeCommittedSettingsOnlyAfterAssignment(t *testing.T) {
 		t.Fatal("channel failure released projection")
 	}
 	rpc.failChannel = false
-	call(m, "resume", body, 200)
-	if v, err := sysconfiglease.IsSystemConfigRuntimeProjection(root, "alice"); v || err != nil || provisioned.Load() != 1 || resumed.Load() != 1 {
+	// The broker can lose its user store after channels start. A retry must
+	// complete the handoff without applying the committed settings twice.
+	reportUnavailable.Store(true)
+	call(m, "resume", body, 500)
+	if rpc.patches != 1 || provisioned.Load() != 1 || resumed.Load() != 0 {
+		t.Fatal("unexpected progress during broker outage")
+	}
+	reportUnavailable.Store(false)
+	resume := func(request map[string]any) {
+		t.Helper()
+		reply := call(m, "resume", request, 200)
+		if reply["resumed"] != true || reply["migrationId"] != request["migrationId"] || reply["slug"] != request["slug"] {
+			t.Fatalf("unexpected resume reply: %v", reply)
+		}
+	}
+	resume(body)
+	if v, err := sysconfiglease.IsSystemConfigRuntimeProjection(root, "alice"); v || err != nil || provisioned.Load() != 2 || resumed.Load() != 1 {
 		t.Fatal("incomplete activation")
 	}
 	if rpc.patches != 1 || asMap(asMap(rpc.cfg)["cron"])["enabled"] != false || asMap(asMap(asMap(rpc.cfg)["channels"])["telegram"])["enabled"] != false || asMap(mattermostAccounts(rpc.cfg)["alice-coach"])["enabled"] != true {
 		t.Fatal("committed effects not honored")
+	}
+
+	// A later move rolls back to this gateway as the source, with no role.
+	started := rpc.started
+	resume(map[string]any{"slug": "alice", "migrationId": "mig-back"})
+	if rpc.started != started+1 || resumed.Load() != 2 || provisioned.Load() != 2 || rpc.patches != 1 {
+		t.Fatal("source rollback should only restart channels and voice")
 	}
 }
 
