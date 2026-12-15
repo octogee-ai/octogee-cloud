@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
-	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
@@ -62,21 +61,7 @@ func newIsolatedActivation(t *testing.T, db *platformstate.Store, n int) *isolat
 	a.check(db.Users.Patch(ctx, a.uid, map[string]any{"openclaw": map[string]any{"status": "complete"}, "gateway": map[string]any{"gatewayId": a.from, "gatewayAssignedAt": 100}}, nil))
 	a.check(db.AgentStores.Put(ctx, a.uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: agent, GatewayID: &a.from, AssignmentEpoch: &a.epoch, StoreID: fmt.Sprintf("12345678-1234-1234-1234-%012d", n), Schema: fmt.Sprintf("agent_ack_%d", n), RecordedAt: 100}))
 	a.check(db.Users.SetActivationLease(ctx, a.uid, map[string]any{"leaseId": "lease", "generation": 1, "sourceGatewayId": a.from, "sourceAssignmentEpoch": a.epoch, "targetGatewayId": a.to, "status": "provisioning"}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
-	a.check(db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "fleet-controller", "placementAutomationYieldedAt": nil}, ""))
-	deps := adminapi.ServerDeps{Store: db, Now: time.Now}
-	for range 2 {
-		users, err := db.Users.ListPendingPlacement(ctx)
-		a.check(err)
-		for i := range users {
-			if users[i].UID == a.uid {
-				a.check(deps.ReconcileActivation(ctx, &users[i]))
-			}
-		}
-	}
-	a.id = fmt.Sprintf("builder-activate-%s-g1", a.to)
-	if op, err := db.Journal.GetOperation(ctx, a.id); err != nil || op == nil {
-		t.Fatal("activation was not queued", err)
-	}
+	a.id = testQueueActivation(t, db, a.uid, a.slug, a.from, a.to, 1)
 	a.client = &surge.SurgeRuntimeClient{PrivateKey: testFleetKey(t), Transport: registryTransport(a.serve)}
 	return a
 }
