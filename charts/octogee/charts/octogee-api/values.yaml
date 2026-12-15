@@ -213,7 +213,7 @@ secrets:
 resources:
   requests:
     cpu: 100m
-    memory: 256Mi
+    memory: 128Mi
     ephemeral-storage: 256Mi
   limits:
     cpu: 500m

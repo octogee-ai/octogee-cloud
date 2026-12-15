@@ -127,8 +127,8 @@ func summarySizing(root platformstate.GatewayRoot, rt platformstate.FleetRegistr
 		ephemeral = *a.EphemeralHomeGiB
 		scratch = *a.EphemeralHomeGiB + 3
 	}
-	// A pod includes the edge sidecar (100m CPU, 256Mi RAM, 1Gi storage).
-	base := ((float64(preset.cpu)+.1)*.0445 + (float64(preset.memory)+.25)*.0049225) * 730
+	// A pod includes the edge sidecar (100m CPU, 64Mi RAM, 1Gi storage).
+	base := ((float64(preset.cpu)+.1)*.0445 + (float64(preset.memory)+.0625)*.0049225) * 730
 	disk := (float64(scratch) + 1) * .0000548 * 730
 	spot, origin, basis, discount := root.GatewayClass == "isolated", "class-default", "size", .3
 	model := asString(rt.VM["provisioningModel"])

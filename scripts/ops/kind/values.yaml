@@ -92,7 +92,7 @@ glm-controller:
   resources:
     requests:
       cpu: 100m
-      memory: 256Mi
+      memory: 128Mi
   deploymentTargets:
     schemaVersion: 1
     activeTargets:
@@ -184,7 +184,7 @@ llmBroker:
   resources:
     requests:
       cpu: 25m
-      memory: 128Mi
+      memory: 64Mi
 
 npmCacheProxy:
   enabled: false

@@ -66,7 +66,7 @@ export const TIER_PRESETS: Record<SizingTier, SizingTierPreset> = {
 };
 
 export const GATEWAY_EDGE_RESOURCES: TierResources = {
-  requests: { cpu: '100m', memory: '256Mi', 'ephemeral-storage': '1Gi' },
+  requests: { cpu: '100m', memory: '64Mi', 'ephemeral-storage': '1Gi' },
   limits: { cpu: '500m', memory: '512Mi', 'ephemeral-storage': '1Gi' },
 };
 

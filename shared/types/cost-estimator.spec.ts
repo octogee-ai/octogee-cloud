@@ -29,17 +29,17 @@ describe("estimateGatewayMonthlyCost", () => {
           estimateGatewayMonthlyCost(tier, { pricingMode: "spot" }).totalUsd,
         ]]),
       ),
-    ).toEqual({ s: [51, 16], m: [98, 30], l: [192, 58] });
+    ).toEqual({ s: [51, 15], m: [97, 29], l: [191, 58] });
   });
 
   it("adds the edge sidecar's requests to the gateway container's", () => {
-    expect(gatewayPodRequests("s")).toEqual({ vcpu: 1.1, memoryGiB: 4.25, ephemeralStorageGiB: 5 });
-    expect(gatewayPodRequests("m")).toEqual({ vcpu: 2.1, memoryGiB: 8.25, ephemeralStorageGiB: 6 });
-    expect(gatewayPodRequests("l")).toEqual({ vcpu: 4.1, memoryGiB: 16.25, ephemeralStorageGiB: 6 });
+    expect(gatewayPodRequests("s")).toEqual({ vcpu: 1.1, memoryGiB: 4.0625, ephemeralStorageGiB: 5 });
+    expect(gatewayPodRequests("m")).toEqual({ vcpu: 2.1, memoryGiB: 8.0625, ephemeralStorageGiB: 6 });
+    expect(gatewayPodRequests("l")).toEqual({ vcpu: 4.1, memoryGiB: 16.0625, ephemeralStorageGiB: 6 });
   });
 
   it("requests an ephemeral home with its cache and tmp in place of the tier's ephemeral storage", () => {
-    expect(gatewayPodRequests("s", { ephemeralHomeGiB: 4 })).toEqual({ vcpu: 1.1, memoryGiB: 4.25, ephemeralStorageGiB: 8 });
+    expect(gatewayPodRequests("s", { ephemeralHomeGiB: 4 })).toEqual({ vcpu: 1.1, memoryGiB: 4.0625, ephemeralStorageGiB: 8 });
     const pvc = estimateGatewayMonthlyCost("s");
     const ephemeral = estimateGatewayMonthlyCost("s", { ephemeralHomeGiB: 4 });
     expect(ephemeral.computeUsd).toBe(pvc.computeUsd);
@@ -47,7 +47,7 @@ describe("estimateGatewayMonthlyCost", () => {
 
   it("prices CPU and memory at the CPU and memory rates and ephemeral storage at its own", () => {
     const result = estimateGatewayMonthlyCost("l");
-    const compute = (4.1 * AUTOPILOT_GENERAL_PURPOSE_VCPU_USD_PER_HR + 16.25 * AUTOPILOT_GENERAL_PURPOSE_GIB_USD_PER_HR) * HOURS_PER_MONTH;
+    const compute = (4.1 * AUTOPILOT_GENERAL_PURPOSE_VCPU_USD_PER_HR + 16.0625 * AUTOPILOT_GENERAL_PURPOSE_GIB_USD_PER_HR) * HOURS_PER_MONTH;
     const storage = 6 * AUTOPILOT_EPHEMERAL_STORAGE_GIB_USD_PER_HR * HOURS_PER_MONTH;
     expect(result.computeUsd).toBe(Math.round(compute));
     expect(result.storageUsd).toBe(Math.round(storage));
@@ -57,7 +57,7 @@ describe("estimateGatewayMonthlyCost", () => {
   it("derives perUserAtTarget and perUserAtTypical from the total and tier capacity", () => {
     const preset = TIER_PRESETS["l"];
     const total =
-      (4.1 * AUTOPILOT_GENERAL_PURPOSE_VCPU_USD_PER_HR + 16.25 * AUTOPILOT_GENERAL_PURPOSE_GIB_USD_PER_HR + 6 * AUTOPILOT_EPHEMERAL_STORAGE_GIB_USD_PER_HR) *
+      (4.1 * AUTOPILOT_GENERAL_PURPOSE_VCPU_USD_PER_HR + 16.0625 * AUTOPILOT_GENERAL_PURPOSE_GIB_USD_PER_HR + 6 * AUTOPILOT_EPHEMERAL_STORAGE_GIB_USD_PER_HR) *
       HOURS_PER_MONTH;
     const result = estimateGatewayMonthlyCost("l");
     expect(result.perUserAtTarget).toBe(Math.round(total / preset.capacity.targetActiveUsers));
@@ -68,7 +68,7 @@ describe("estimateGatewayMonthlyCost", () => {
     const onDemand = estimateGatewayMonthlyCost("l", { pricingMode: "on-demand" });
     const spot = estimateGatewayMonthlyCost("l", { pricingMode: "spot" });
     const storage = 6 * AUTOPILOT_EPHEMERAL_STORAGE_GIB_USD_PER_HR * HOURS_PER_MONTH;
-    const onDemandCompute = (4.1 * AUTOPILOT_GENERAL_PURPOSE_VCPU_USD_PER_HR + 16.25 * AUTOPILOT_GENERAL_PURPOSE_GIB_USD_PER_HR) * HOURS_PER_MONTH;
+    const onDemandCompute = (4.1 * AUTOPILOT_GENERAL_PURPOSE_VCPU_USD_PER_HR + 16.0625 * AUTOPILOT_GENERAL_PURPOSE_GIB_USD_PER_HR) * HOURS_PER_MONTH;
     expect(spot.pricingMode).toBe("spot");
     expect(spot.computeUsd).toBe(Math.round(onDemandCompute * SPOT_PRICE_MULTIPLIER));
     expect(spot.totalUsd).toBe(Math.round(onDemandCompute * SPOT_PRICE_MULTIPLIER + storage));
