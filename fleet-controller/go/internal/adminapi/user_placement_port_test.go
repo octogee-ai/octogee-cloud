@@ -217,32 +217,22 @@ func TestPostgresHoldReleaseChecksTheExpectedSharedGateway(t *testing.T) {
 	})
 }
 
-func TestPostgresRolloutIdempotencyKeyNeverQueuesASecondRollout(t *testing.T) {
+func TestPostgresIdempotencyKeyAppliesAMutationOnce(t *testing.T) {
 	p := newUserPlacementPort(t)
-	if status, _ := p.call("POST", "/rollouts", `{"gatewayId":"shared-a","targetRelease":2,"imageTag":9999}`); status != 400 {
-		t.Fatalf("non-string image tag: %d", status)
+	p.root("shared-a", nil)
+	if status, body := p.call("PATCH", "/gateways/shared-a", `{"desiredStatus":"draining"}`, "Idempotency-Key", "patch-1"); status != 202 {
+		t.Fatalf("patch: %d %v", status, body)
 	}
-	first := `{"gatewayId":"shared-a","targetRelease":2,"imageTag":"def5678"}`
-	if status, body := p.call("POST", "/rollouts", first, "Idempotency-Key", "rollout-1"); status != 202 {
-		t.Fatalf("rollout: %d %v", status, body)
-	}
-	if status, body := p.call("POST", "/rollouts", first, "Idempotency-Key", "rollout-1"); status != 409 || body["status"] != "completed" || asString(body["auditId"]) == "" {
+	if status, body := p.call("PATCH", "/gateways/shared-a", `{"desiredStatus":"draining"}`, "Idempotency-Key", "patch-1"); status != 409 || body["status"] != "completed" || asString(body["auditId"]) == "" {
 		t.Fatalf("replay: %d %v", status, body)
 	}
-	other := `{"gatewayId":"shared-a","targetRelease":2,"imageTag":"abc1234"}`
-	if status, body := p.call("POST", "/rollouts", other, "Idempotency-Key", "rollout-1"); status != 409 || !strings.Contains(asString(body["error"])+asString(body["message"]), "conflicts with its deterministic idempotency key") {
+	if status, body := p.call("PATCH", "/gateways/shared-a", `{"desiredStatus":"paused"}`, "Idempotency-Key", "patch-1"); status != 409 || !strings.Contains(asString(body["error"])+asString(body["message"]), "conflicts with its deterministic idempotency key") {
 		t.Fatalf("reused key: %d %v", status, body)
 	}
-	ops, err := p.db.Journal.ListOperationsByStatus(t.Context(), []string{"pending"})
+	root, err := p.db.Gateways.GetRoot(t.Context(), "shared-a")
 	p.check(err)
-	rollouts := 0
-	for _, op := range ops {
-		if op.Kind == "rollout" {
-			rollouts++
-		}
-	}
-	if rollouts != 1 {
-		t.Fatalf("%d rollouts queued", rollouts)
+	if root.DesiredStatus != "draining" {
+		t.Fatalf("reused key applied: %s", root.DesiredStatus)
 	}
 }
 
@@ -320,5 +310,63 @@ func TestBuildListAdmitsOnlyGatewayPodImagesAndBoundsTheLimit(t *testing.T) {
 	}
 	if !reflect.DeepEqual(asked, []string{"gateway-edge", "octogee-gateway", "octogee-gateway-builder"}) || !reflect.DeepEqual(limits, []int{100, 5, 1}) {
 		t.Fatalf("services %v limits %v", asked, limits)
+	}
+}
+
+func TestPostgresOperatorParkWaitsForAMoveInFlight(t *testing.T) {
+	move := func(id, status, from, to string) func(*userPlacementPort) {
+		return func(p *userPlacementPort) {
+			p.operation(id, placementRow{"kind": "migrate-user", "status": status, "inputUid": "uid-kai", "createdAt": 1, "input": placementRow{"uid": "uid-kai", "userSlug": "kai", "fromGatewayId": from, "toGatewayId": to}})
+		}
+	}
+	lease := func(status string) func(*userPlacementPort) {
+		return func(p *userPlacementPort) {
+			p.lease("uid-kai", placementRow{"leaseId": "lease-kai", "generation": 1, "status": status, "targetGatewayId": "isolated-kai", "sourceGatewayId": "shared-home"})
+		}
+	}
+	for _, tc := range []struct {
+		name, gateway string
+		setup         []func(*userPlacementPort)
+		refused       bool
+	}{
+		{"a pending move", "shared-home", []func(*userPlacementPort){move("op-move", "pending", "shared-home", "shared-next")}, true},
+		{"a running move", "shared-home", []func(*userPlacementPort){move("op-move", "running", "shared-home", "shared-next")}, true},
+		{"an isolated activation", "shared-home", []func(*userPlacementPort){lease("activating"), move("builder-activate-isolated-kai-g1", "running", "shared-home", "isolated-kai")}, true},
+		{"an isolated return", "isolated-kai", []func(*userPlacementPort){lease("returning"), move("builder-return-isolated-kai-g1", "pending", "isolated-kai", "shared-home")}, true},
+		{"no move on a shared gateway", "shared-home", nil, false},
+		{"no move on the owner's isolated gateway", "isolated-kai", []func(*userPlacementPort){lease("active")}, false},
+		{"a finished move", "shared-home", []func(*userPlacementPort){move("op-move", "succeeded", "shared-next", "shared-home")}, false},
+		{"a failed move", "shared-home", []func(*userPlacementPort){move("op-move", "failed", "shared-home", "shared-next")}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newUserPlacementPort(t)
+			ctx := t.Context()
+			p.root("shared-home", nil)
+			p.root("shared-next", nil)
+			p.isolated("isolated-kai", "uid-kai", "kai", nil)
+			p.user("uid-kai", "kai", tc.gateway, placementRow{"openclaw": placementRow{"status": "complete"}})
+			for _, setup := range tc.setup {
+				setup(p)
+			}
+			before, err := p.db.Users.Get(ctx, "uid-kai")
+			p.check(err)
+			status, body := p.call("PATCH", "/users/uid-kai/placement", `{"managedBy":"operator","gatewayId":null}`)
+			after, err := p.db.Users.Get(ctx, "uid-kai")
+			p.check(err)
+			kept, err := p.db.Gateways.GetAssignment(ctx, tc.gateway, "uid-kai")
+			p.check(err)
+			if tc.refused {
+				if status != 409 || body["code"] != "precondition-failed" || body["reasonCode"] != "migration-in-flight" {
+					t.Fatalf("%d %v", status, body)
+				}
+				if after.Revision != before.Revision || kept == nil || kept.State != "serving" || !reflect.DeepEqual(after.ActivationLease, before.ActivationLease) {
+					t.Fatalf("refused park wrote: %+v %+v %v", after.OpenClaw, kept, after.ActivationLease)
+				}
+				return
+			}
+			if status != 200 || body["parked"] != true || after.OpenClaw.ManagedBy != "operator" || after.Gateway != nil || kept == nil || !reflect.DeepEqual(after.ActivationLease, before.ActivationLease) {
+				t.Fatalf("park: %d %v, user %+v %+v, assignment %+v", status, body, after.OpenClaw, after.Gateway, kept)
+			}
+		})
 	}
 }
