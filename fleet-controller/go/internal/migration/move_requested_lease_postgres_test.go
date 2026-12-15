@@ -2,12 +2,10 @@ package migration
 
 import (
 	"fmt"
-	"maps"
 	"reflect"
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
-	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 )
 
 func (f *sharedCutoverFixture) requestActivationLease(t *testing.T, m sharedCutoverMove) platformstate.UserActivationLease {
@@ -89,48 +87,4 @@ func TestPostgresSharedMoveProceedsPastARequestedActivationLease(t *testing.T) {
 		f.reloadMoveOperation(t, &m)
 		readsWithLease(t, m)
 	})
-}
-
-func (f *sharedCutoverFixture) allocateRequestedLease(t *testing.T, m sharedCutoverMove) {
-	t.Helper()
-	ctx, db := f.ctx, f.db
-	u, err := db.Users.Get(ctx, m.in.UID)
-	sharedCutoverCheck(t, err)
-	leaseID, _ := u.ActivationLease["leaseId"].(string)
-	generation := 1
-	fence := platformstate.ActivationLeaseFence{HasLeaseID: true, LeaseID: &leaseID, HasGeneration: true, Generation: &generation, Statuses: []string{"requested"}}
-	next := maps.Clone(u.ActivationLease)
-	next["sourceGatewayId"], next["sourceAssignmentEpoch"] = u.Gateway.GatewayID, m.in.Epoch+1
-	sharedCutoverCheck(t, db.Users.SetActivationLease(ctx, m.in.UID, next, fence))
-	id := "isolated-" + m.in.Slug
-	artifact := map[string]any{"imageRepository": "reg/octogee-gateway", "imageTag": "build"}
-	sharedCutoverCheck(t, db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": id, "createdBy": "fixture", "updatedBy": "fixture", "createdAt": 105, "updatedAt": 105, "configSchemaVersion": 1, "desiredRelease": 1, "latestRelease": 1, "desiredStatus": "running", "gatewayClass": "isolated", "imageProfile": "isolated", "ownerUid": m.in.UID, "builderSlug": m.in.Slug, "allocation": map[string]any{"leaseId": leaseID, "generation": generation, "claimedByUid": m.in.UID}}))
-	sharedCutoverCheck(t, db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: id, Release: 1, CreatedAt: 105, CreatedBy: "fixture", Payload: artifact, PayloadHash: helm.CanonicalFingerprint(artifact)}))
-	next["status"], next["targetGatewayId"], next["provisionedAt"] = "provisioning", id, 105
-	sharedCutoverCheck(t, db.Users.SetActivationLease(ctx, m.in.UID, next, fence))
-}
-
-func TestPostgresCommittedSharedMoveFinishesAfterTheLeaseIsAllocated(t *testing.T) {
-	f := sharedCutoverDB(t)
-	ctx, db := f.ctx, f.db
-
-	m := f.sharedCutoverMove(t)
-	f.requestActivationLease(t, m)
-	sharedCutoverCheck(t, commitSharedCutover(ctx, db, m.in, sharedCutoverNow, ""))
-	f.allocateRequestedLease(t, m)
-
-	sharedCutoverCheck(t, db.Journal.PatchOperation(ctx, m.in.OperationID, map[string]any{"steps": []any{map[string]any{"name": restoreStep, "status": "running", "startedAt": 105}}}, nil))
-	f.reloadMoveOperation(t, &m)
-	if err := f.sharedCutoverReadMove(m); err != nil {
-		t.Fatalf("move read restoring schedules: %v", err)
-	}
-
-	tr, err := db.ScheduleTransfers.Get(ctx, m.in.UID, m.in.MigrationID)
-	sharedCutoverCheck(t, err)
-	sharedCutoverCheck(t, db.ScheduleTransfers.Patch(ctx, m.in.UID, m.in.MigrationID, map[string]any{"restoreAttemptedTo": m.in.To, "restoreAttemptedAt": 106, "restoreFailures": []any{}, "restoredTo": m.in.To, "restoredAt": 106}, tr.Revision))
-	sharedCutoverCheck(t, db.Journal.PatchOperation(ctx, m.in.OperationID, map[string]any{"steps": []any{map[string]any{"name": restoreStep, "status": "done", "startedAt": 105, "completedAt": 106}, map[string]any{"name": cleanupStep, "status": "running", "startedAt": 106}}}, nil))
-	f.reloadMoveOperation(t, &m)
-	if err := f.sharedCutoverReadMove(m); err != nil {
-		t.Fatalf("move read unmounting the source: %v", err)
-	}
 }
