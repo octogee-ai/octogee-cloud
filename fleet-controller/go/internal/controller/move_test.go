@@ -17,6 +17,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
+	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -307,6 +308,16 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 				} else if builder && (body["role"] != "target" || load().CutoverCommittedAt == nil) {
 					t.Fatal("builder resumed before commit")
 				}
+				if which == "legacy-builder" && sends[action] == 0 {
+					// The VM became active before the controller received the resume reply.
+					u, err := db.Users.Get(ctx, uid)
+					check(err)
+					u.ActivationLease["status"] = "active"
+					u.ActivationLease["activeAt"] = *load().CutoverCommittedAt + 1
+					check(db.Users.SetActivationLease(ctx, uid, u.ActivationLease, platformstate.ActivationLeaseFence{Statuses: []string{"activating"}}))
+					sends[action]++
+					return nil, io.EOF
+				}
 				rsp["resumed"] = true
 			case "flush":
 				if which == "interrupted" {
@@ -528,11 +539,20 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 			}
 			err = sm.Run(ctx, held)
 		}
+		resumeCount := 1
+		if which == "legacy-builder" {
+			held := load()
+			if err == nil || held.CutoverCommittedAt == nil || sends["resume"] != 1 || sends["retire"] != 0 || sends["restore"] != 0 {
+				t.Fatal("lost resume reply did not stop before retirement", err, sends)
+			}
+			err = sm.Run(ctx, held)
+			resumeCount++
+		}
 		if legacy {
 			held := load()
 			owner, e := db.Users.Get(ctx, uid)
 			check(e)
-			if err == nil || held.CutoverCommittedAt == nil || held.Status != "running" || sends["resume"] != 1 || sends["restore"] != 0 || sends["retire"] != 1 || owner.Fences.PendingNativeSchedulerRetirement["migrationId"] != schedulerID || !loops.OperationNeedsDurableRestartResume(held) {
+			if err == nil || held.CutoverCommittedAt == nil || held.Status != "running" || sends["resume"] != resumeCount || sends["restore"] != 0 || sends["retire"] != 1 || owner.Fences.PendingNativeSchedulerRetirement["migrationId"] != schedulerID || !loops.OperationNeedsDurableRestartResume(held) {
 				t.Fatal("lost custody after invalid acknowledgement", err, sends)
 			}
 			err = sm.Run(ctx, held)
@@ -671,7 +691,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 				t.Fatalf("%s rollback failed: %v %+v", which, sends, op)
 			}
 		} else if builder {
-			if op.Status != "succeeded" || op.CutoverCommittedAt == nil || sends["verify"] != 0 || sends["resume"] != 1 || nestedMap(op.SchedulerHandoff, "builderAcknowledgment")["targetPodUid"] != targetUID || sends["unmount-"+from] != 1 {
+			if op.Status != "succeeded" || op.CutoverCommittedAt == nil || sends["verify"] != 0 || sends["resume"] != resumeCount || nestedMap(op.SchedulerHandoff, "builderAcknowledgment")["targetPodUid"] != targetUID || sends["unmount-"+from] != 1 {
 				t.Fatal("builder handoff failed", op.Status, sends)
 			}
 		} else if op.Status != "succeeded" || op.CutoverCommittedAt == nil || sends["verify"] != 1 || sends["unmount-"+from] != 1 || sends["resume"] != 0 || sends["prepare-rsync-import-final"] != attempts {
@@ -704,7 +724,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 				t.Fatal("scheduler not settled")
 			}
 		}
-		if builder && !operator {
+		if builder && !operator && which != "legacy-builder" {
 			testPlacementVerb(t, db, uid, "activation-lease/advance", fmt.Sprintf(`{"leaseId":"lease","generation":%d,"fromStatus":"activating","toStatus":"active"}`, generation))
 		}
 		u, err := db.Users.Get(ctx, uid)
