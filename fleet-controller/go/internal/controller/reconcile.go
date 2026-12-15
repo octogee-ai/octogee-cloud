@@ -408,6 +408,9 @@ func (d *deploymentReconciler) reconcile(ctx context.Context, root platformstate
 	if err := d.recordClusterObservation(ctx, rt, pods); err != nil {
 		return err
 	}
+	if held, err := d.holdDrainingRepair(ctx, root, rel); held || err != nil {
+		return err
+	}
 	desired, available, ready, ok := d.cache.ReadDeploymentReplicas("octogee-gateway-" + id)
 	if root.DesiredStatus == "paused" && observed != nil && observed.Replicas != nil && *observed.Replicas == 0 && (!ok || desired != 0 || available != 0 || len(pods) != 0) {
 		return errors.New("waiting for paused deployment to drain")

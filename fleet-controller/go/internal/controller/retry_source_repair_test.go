@@ -77,12 +77,46 @@ func testRepairedSharedRetry(t *testing.T, d *deploymentReconciler, parent platf
 	release := nestedMap(repair.SourceRuntimeRecovery, "release")
 	rollID := textField(release, "operationId")
 	check(db.Journal.PatchOperation(ctx, id, recoveryMap{"status": "succeeded", "completedAt": at, "output": recoveryMap{"gatewayId": gw, "release": release}}, opFence(repair)))
-	check(db.Gateways.PatchRoot(ctx, gw, recoveryMap{"liveRelease": 2}, nil))
-	check(db.FleetRegistry.Patch(ctx, gw, recoveryMap{"release": 2, "openclawHealthyBuild": target.Payload["openclawSourceSha"], "helm": recoveryMap{"imageTag": target.Payload["imageTag"], "imageRepository": target.Payload["imageRepository"]}}, nil))
-	check(db.FleetRegistry.RecordHeartbeat(ctx, gw, recoveryMap{"status": "ready", "version": target.Payload["imageTag"], "lastHeartbeatAt": at, "mountedCustomers": []string{"back", "repaired"}}))
+	original, e := db.Gateways.GetRelease(ctx, gw, 1)
+	check(e)
+	old := textField(original.Payload, "imageTag")
+	check(db.FleetRegistry.Patch(ctx, gw, recoveryMap{"openclawHealthyBuild": target.Payload["openclawSourceSha"], "helm": recoveryMap{"imageTag": old}}, nil))
+	check(db.FleetRegistry.RecordHeartbeat(ctx, gw, recoveryMap{"status": "ready", "version": old, "lastHeartbeatAt": at, "mountedCustomers": []string{"back", "repaired"}}))
 	retry("?dryRun=true", 409)
-	check(db.Journal.PatchOperation(ctx, rollID, recoveryMap{"status": "running", "startedAt": at}, opFence(read(rollID))))
-	check(d.advanceOperation(ctx, read(rollID)))
+	src.GatewayContainerID, src.EdgeContainerID = "g", "edge"
+	health := &surge.SurgePodHealth{StartedAt: at - 120000, Version: old, Status: "ready", HandoffReleased: true, MountedCustomers: []string{"back", "repaired"}}
+	r.op = read(id)
+	wrongPod := src
+	wrongPod.UID = "replacement"
+	if r.commitDraining(ctx, wrongPod, health) == nil {
+		t.Fatal("replacement source accepted")
+	}
+	wrongPod = src
+	wrongPod.ObservedGatewayImage = pods[0].ObservedGatewayImage
+	if r.commitDraining(ctx, wrongPod, health) == nil || read(rollID).Status != "pending" {
+		t.Fatal("old digest accepted")
+	}
+	check(r.commitDraining(ctx, src, health))
+	live, e := db.Gateways.GetRoot(ctx, gw)
+	check(e)
+	pinned, e := db.Gateways.GetRelease(ctx, gw, 2)
+	check(e)
+	if held, e := d.holdDrainingRepair(ctx, *live, pinned); e != nil || !held {
+		t.Fatal("released to Helm", e)
+	}
+	currentRT, e := db.FleetRegistry.Get(ctx, gw)
+	check(e)
+	if *live.LiveRelease != 2 || currentRT.Helm["imageTag"] != old || currentRT.Heartbeat["version"] != old || currentRT.Release != 2 {
+		t.Fatal("unexpected Helm or runtime evidence")
+	}
+	if ok, e := d.drainingSourceVersion(ctx, *live, src, old); e != nil || !ok {
+		t.Fatalf("lost version receipt: %v", e)
+	}
+	changedContainer := src
+	changedContainer.EdgeContainerID = "another"
+	if ok, e := d.drainingSourceVersion(ctx, *live, changedContainer, old); e != nil || ok {
+		t.Fatal("accepted changed container")
+	}
 	if read(rollID).Status != "succeeded" {
 		t.Fatal("rollout incomplete")
 	}

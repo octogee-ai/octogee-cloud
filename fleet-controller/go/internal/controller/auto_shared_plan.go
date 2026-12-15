@@ -40,14 +40,23 @@ func automaticSharedPolicy(s migration.MoveState) bool {
 
 func sharedWriterProof(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, pod surge.SurgePod, now int64) (sharedReleaseProof, error) {
 	var out sharedReleaseProof
-	if w := root.EphemeralWriter; w != nil && (w["exclusion"] != nil || w["podUid"] != pod.UID || w["podName"] != pod.Name) {
-		return out, errSharedSelection
-	}
 	rt, err := tx.FleetRegistry.Get(ctx, root.GatewayID)
 	if err != nil {
 		return out, err
 	}
 	if rt == nil || value(rt.Runtime) != "cluster" || rt.Release != root.DesiredRelease {
+		return out, errSharedSelection
+	}
+	rel, err := tx.Gateways.GetRelease(ctx, root.GatewayID, rt.Release)
+	if err != nil {
+		return out, err
+	}
+	return observedSharedWriter(root, rt, rel, pod, now)
+}
+
+func observedSharedWriter(root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, rel *platformstate.GatewayRelease, pod surge.SurgePod, now int64) (sharedReleaseProof, error) {
+	var out sharedReleaseProof
+	if w := root.EphemeralWriter; w != nil && (w["exclusion"] != nil || w["podUid"] != pod.UID || w["podName"] != pod.Name) {
 		return out, errSharedSelection
 	}
 	k := rt.Kubernetes
@@ -60,10 +69,6 @@ func sharedWriterProof(ctx context.Context, tx *platformstate.Store, root platfo
 	if observed["uid"] != pod.UID || observed["name"] != pod.Name {
 		return out, errSharedSelection
 	}
-	rel, err := tx.Gateways.GetRelease(ctx, root.GatewayID, rt.Release)
-	if err != nil {
-		return out, err
-	}
 	if rel == nil || rel.PayloadHash != helm.CanonicalFingerprint(rel.Payload) {
 		return out, errSharedSelection
 	}
@@ -72,7 +77,7 @@ func sharedWriterProof(ctx context.Context, tx *platformstate.Store, root platfo
 	if err != nil || !healthyBuildRE.MatchString(sha) || rt.OpenClawHealthyBuild != sha || surge.ImmutableImage(textField(images, "gateway")) != surge.ImmutableImage(pod.ObservedGatewayImage) || surge.ImmutableImage(textField(images, "gateway-edge")) != surge.ImmutableImage(pod.ObservedEdgeImage) {
 		return out, errSharedSelection
 	}
-	return sharedReleaseProof{rt.Release, rel.PayloadHash, sha}, nil
+	return sharedReleaseProof{rel.Release, rel.PayloadHash, sha}, nil
 }
 
 // Called both before probing the installed runtimes and atomically with

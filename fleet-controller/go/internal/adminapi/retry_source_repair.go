@@ -89,7 +89,7 @@ func repairedSharedPin(ctx context.Context, tx *platformstate.Store, op platform
 	if err != nil {
 		return nil, err
 	}
-	if repair == nil || !completedRepairStep(*repair, from, "restart-gateway", *op.CompletedAt, now) || !repairReceipt(*repair, *rel, a, asString(i["sourcePodUid"])) {
+	if repair == nil || !completedRepairStep(*repair, from, "restart-gateway", *op.CompletedAt, now) || !MatchesRepairReceipt(*repair, *rel, a, asString(i["sourcePodUid"])) {
 		return nil, conflict
 	}
 	roll, err := tx.Journal.GetOperation(ctx, asString(rebuildMap(repair.SourceRuntimeRecovery["release"])["operationId"]))
@@ -113,7 +113,12 @@ func completedRepairStep(op platformstate.OperationRecord, gw, kind string, earl
 		op.StartedAt != nil && op.CompletedAt != nil && earliest <= op.CreatedAt && op.CreatedAt <= *op.StartedAt && *op.StartedAt <= *op.CompletedAt && *op.CompletedAt <= now
 }
 
-func repairReceipt(op platformstate.OperationRecord, rel platformstate.GatewayRelease, a platformstate.GatewayAssignment, pod string) bool {
+// MatchesRepairReceipt binds a repaired pod to its original owner snapshot,
+// doctor, installed digest and release.
+func MatchesRepairReceipt(op platformstate.OperationRecord, rel platformstate.GatewayRelease, a platformstate.GatewayAssignment, pod string) bool {
+	if op.StartedAt == nil || op.CompletedAt == nil || rel.SourceRelease == nil || op.ID == "" || rel.CreatedBy != op.ID || pod == "" {
+		return false
+	}
 	input, r := rebuildMap(op.Input["sourceRecovery"]), op.SourceRuntimeRecovery
 	root, installed := rebuildMap(input["root"]), rebuildMap(r["installedImage"])
 	health, doctor, release := rebuildMap(r["managementHealth"]), rebuildMap(r["doctor"]), rebuildMap(r["release"])

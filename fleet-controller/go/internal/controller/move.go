@@ -176,7 +176,14 @@ func (d *deploymentReconciler) checkMoveEndpoint(ctx context.Context, id string,
 	}
 	tag, _, _ := strings.Cut(pod.Image, "@")
 	tag = tag[strings.LastIndex(tag, ":")+1:]
-	if h.Status != "ready" || !h.HandoffReleased || h.Version != tag && !strings.HasSuffix(pod.Image, ":"+h.Version) || slices.ContainsFunc(rows, func(a platformstate.GatewayAssignment) bool { return a.State != "serving" }) {
+	versionOK := h.Version == tag || strings.HasSuffix(pod.Image, ":"+h.Version)
+	if !versionOK && source != nil && source.Request.From == id && source.Source.DesiredStatus == "draining" && h.StartedAt > 0 {
+		versionOK, err = d.drainingSourceVersion(ctx, source.Source, pod, h.Version)
+		if err != nil {
+			return err
+		}
+	}
+	if h.Status != "ready" || !h.HandoffReleased || !versionOK || slices.ContainsFunc(rows, func(a platformstate.GatewayAssignment) bool { return a.State != "serving" }) {
 		return errors.New("shared migration endpoint not settled")
 	}
 	if !(&sharedSession{rows: rows}).exactRoster(h.MountedCustomers) {
