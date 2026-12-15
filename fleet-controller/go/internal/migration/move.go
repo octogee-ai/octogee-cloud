@@ -561,7 +561,11 @@ func (m *moveSession) do(ctx context.Context) error {
 			if e != nil {
 				return e
 			}
-			if task != nil && (task.Status == "running" || mode == "final" && !m.discardsReplacedTarget()) {
+			if task != nil && task.Status == "running" && m.discardsReplacedTarget() {
+				if e = m.Worker.Discard(ctx, *task, m.SharedMove.Target, "target pod replaced before cutover"); e != nil {
+					return e
+				}
+			} else if task != nil && (task.Status == "running" || mode == "final" && !m.discardsReplacedTarget()) {
 				return errors.New("target import still holds state")
 			}
 		}

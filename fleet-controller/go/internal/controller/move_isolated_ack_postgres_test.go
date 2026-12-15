@@ -479,6 +479,25 @@ func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
 			a.reactivate(t, d)
 		})
 	}
+	t.Run("a rollback keeps waiting while another live controller holds the replaced target's running transfer", func(t *testing.T) {
+		a := newIsolatedActivation(t, db, 20, "cluster")
+		d := &deploymentReconciler{store: db, now: a.now, namespace: "ns", env: map[string]string{"POD_NAME": "fleet-2", "POD_UID": "pod-fleet-2"}, k8s: kube.NewClient("ns", &controllerPodObservation{status: 200, uid: "pod-fleet", restart: 0})}
+		a.stopFinal = true
+		if err := a.tick(d, a.move("fleet", isolatedPod("dst", "10.0.0.2"))); !errors.Is(err, errStopMove) {
+			t.Fatal("the move did not leave the final transfer running", err)
+		}
+		sm := a.move("fleet-2", isolatedPod("dst-4", "10.0.0.6"))
+		sm.Worker.Recover = func(ctx context.Context, task platformstate.MigrationTransferTask, _ surge.SurgePod) error {
+			return d.reclaimableTransfer(ctx, task)
+		}
+		last := a.drive(t, d, sm, time.Hour)
+		op := a.load()
+		task, err := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID("mig-"+a.id, "final"))
+		check(err)
+		if op.Status != "running" || op.RolledBack != nil || last == nil || last.Error() != "previous controller still owns transfer" || task.Status != "running" || task.Attempt != 1 || a.sends["unmount-"+a.to+"@10.0.0.6"] != 0 || a.sends["resume@10.0.0.1"] != 0 {
+			t.Fatal("a transfer another controller may still drive was discarded", op.Status, last, task.Status, a.sends)
+		}
+	})
 	rebuilt := surge.SurgePod{UID: "src-2", Name: "src", PodIP: "10.0.0.3", GatewayContainerID: "src-gw-2", EdgeContainerID: "src-edge-2", Ready: true, GatewayContainerRunning: true}
 	t.Run("an activation whose shared source pod is replaced before the final transfer rolls back to the rebuilt source", func(t *testing.T) {
 		a := newIsolatedActivation(t, db, 8, "cluster")
