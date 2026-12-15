@@ -33,7 +33,7 @@ func PlanSharedCutover(in HandoffRequest, s CutoverState, now int64) (platformst
 	if s.Source.DesiredStatus != "draining" && s.Source.DesiredStatus != "running" || s.Target.DesiredStatus != "running" || s.Source.DesiredRelease != in.FromRelease || s.Target.DesiredRelease != in.ToRelease {
 		return empty, nil, errors.New("gateway unavailable for cutover")
 	}
-	if a.State != "quiescing" || a.Epoch != in.Epoch || a.UpdatedByOperationID == nil || *a.UpdatedByOperationID != in.OperationID || s.TargetAssignment != nil {
+	if a.State != "quiescing" || a.Slug != in.Slug || a.Epoch != in.Epoch || a.UpdatedByOperationID == nil || *a.UpdatedByOperationID != in.OperationID || s.TargetAssignment != nil {
 		return empty, nil, errors.New("assignment custody changed")
 	}
 	if u.Slug == nil || *u.Slug != in.Slug || u.Gateway == nil || u.Gateway.GatewayID != in.From || u.Fences.RestoreFence != nil || u.Fences.Migration["operationId"] != op.ID || u.Fences.Migration["state"] != "moving" || !validMoveOwner(in, s.Source, s.Target, u, op, s.retirement) {

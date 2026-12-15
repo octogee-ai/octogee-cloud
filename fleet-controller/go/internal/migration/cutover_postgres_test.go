@@ -335,6 +335,9 @@ func TestPostgresSharedCutover(t *testing.T) {
 		{"refuses a source assignment whose epoch moved", custodyChanged, func(t *testing.T, m *sharedCutoverMove) {
 			patchSource(t, *m, map[string]any{"epoch": 1})
 		}},
+		{"refuses a source assignment made under another slug", custodyChanged, func(t *testing.T, m *sharedCutoverMove) {
+			f.sharedCutoverExec(t, "UPDATE $schema.gateway_assignments SET slug = $1 WHERE gateway_id = $2 AND uid = $3", m.otherSlug, m.in.From, m.in.UID)
+		}},
 		{"refuses when the target already has an assignment for the user", custodyChanged, func(t *testing.T, m *sharedCutoverMove) {
 			sharedCutoverCheck(t, db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: m.in.To, UID: m.in.UID, Slug: m.in.Slug, Source: "repair", State: "serving", Epoch: 0, CreatedAt: 103, UpdatedAt: 103}))
 		}},
