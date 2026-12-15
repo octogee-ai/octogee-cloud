@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"slices"
 	"strings"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/heartbeat"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
@@ -417,4 +419,55 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 			t.Fatal("the transfer was not closed without a target call", row.Status, m.sends)
 		}
 	})
+
+	present := func(a *isolatedActivation) {
+		a.pods["10.0.0.4"] = "dst-2"
+		inner := a.client
+		a.client = &surge.SurgeRuntimeClient{PrivateKey: inner.PrivateKey, Transport: registryTransport(func(req *http.Request) (*http.Response, error) {
+			pod := a.pods[req.URL.Hostname()]
+			var rsp map[string]any
+			gateway, fleetState := strings.CutPrefix(req.URL.Path, heartbeat.FleetStatePath+"/")
+			switch {
+			case req.URL.Path == "/health":
+				rsp = map[string]any{"status": "ready", "podUid": pod, "rsyncAttemptFencing": true}
+			case req.URL.Path == "/surge-ready":
+				rsp = map[string]any{"openclawUp": true, "handoffReleased": true}
+			case fleetState:
+				rsp = map[string]any{"gatewayId": gateway, "podUid": pod, "status": "ready", "version": "v1", "startedAt": 1, "customers": []string{}, "migratingIn": []string{}}
+			default:
+				return a.serve(req)
+			}
+			rec := httptest.NewRecorder()
+			check(json.NewEncoder(rec).Encode(rsp))
+			return rec.Result(), nil
+		})}
+	}
+	for _, tc := range []struct {
+		name           string
+		source, target surge.SurgePod
+		pod            map[string]any
+	}{
+		{"a replaced target pod", surge.SurgePod{UID: "src", Name: "src", PodIP: "10.0.0.1", GatewayContainerID: "src-gw", EdgeContainerID: "src-edge", Ready: true, GatewayContainerRunning: true}, isolatedPod("dst-2", "10.0.0.4"), clusterPod("shared-b", "dst-2", "10.0.0.4", "Running", absentTargetImage("octogee-gateway"), true, false)},
+		{"its target pod and a restarted source", surge.SurgePod{UID: "src", Name: "src", PodIP: "10.0.0.1", GatewayContainerID: "src-gw-2", EdgeContainerID: "src-edge", Ready: true, GatewayContainerRunning: true}, isolatedPod("dst", "10.0.0.2"), clusterPod("shared-b", "dst", "10.0.0.2", "Running", absentTargetImage("octogee-gateway"), true, false)},
+	} {
+		t.Run("a move between shared gateways with its pre transfer left running rolls back to its source with "+tc.name+" present", func(t *testing.T) {
+			db := setup(t)
+			a := leftPre(t, db)
+			present(a)
+			a.stopAt = "rollback:unmount-target"
+			if err := a.tick(&deploymentReconciler{store: db, now: a.now}, a.moveFrom("fleet", tc.source, tc.target)); !errors.Is(err, errStopMove) {
+				t.Fatal("the move did not enter its own rollback", err)
+			}
+			a.stopAt = ""
+			m := wire(a, tc.pod)
+			last := m.loop(t, time.Hour, true, nil)
+			op := m.load()
+			if gw, ok := m.served(); op.Status != "failed" || op.RolledBack == nil || !*op.RolledBack || !ok || gw != m.from {
+				t.Fatal("the rollback did not finish on the source", op.Status, op.Error, last, m.sends)
+			}
+			if row := task(t, a, "pre"); row.Status != "failed" || m.sends["unmount-"+m.to+"@"+tc.target.PodIP] != 1 {
+				t.Fatal("the transfer was not closed and the target copy released", row.Status, m.sends)
+			}
+		})
+	}
 }
