@@ -21,32 +21,45 @@ type eventTransport func(*http.Request) (*http.Response, error)
 func (f eventTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestInternalProductEvents(t *testing.T) {
-	ns := strings.TrimSuffix(productServiceName, "-product-api") + "-test"
-	testProductService := productServiceName + "." + ns + ".svc.cluster.local:3002"
-	testProductURL := "http://" + testProductService
+	for _, ns := range []string{"octogee-test", "octogee"} {
+		t.Run(ns, func(t *testing.T) { checkProductDelivery(t, ns) })
+	}
+}
+
+func checkProductDelivery(t *testing.T, ns string) {
+	productService := productServiceName + "." + ns + ".svc.cluster.local:3002"
+	productURL := "http://" + productService
 	const fixtureIP = "34.118.224.2"
 	const key = "local-fixture"
-	for _, tc := range []struct{ namespace, url, key string }{
-		{"octogee", testProductURL, key},
-		{ns, "", key},
-		{ns, testProductURL, ""},
-		{ns, testProductURL + "/path", key},
-		{ns, testProductURL + ".example", key},
-		{ns, "http://example.test:3002", key},
+	test := productEventPins{testNamespace: "octogee-test", testIP: fixtureIP}
+	prod := productEventPins{prodIP: "34.118.234.27"}
+	valid, wrong := test, prod
+	if ns == "octogee" {
+		valid, wrong = prod, test
+	}
+	both := test
+	both.prodIP = prod.prodIP
+	for _, pins := range []productEventPins{
+		{}, wrong, both, {testNamespace: ns, testIP: "127.0.0.1"}, {testNamespace: ns, testIP: "192.0.2.1"},
+		{testIP: fixtureIP}, {prodIP: "127.0.0.1"}, {prodIP: "192.0.2.1"},
+		{prodIP: prod.prodIP, testNamespace: ns}, {prodIP: prod.prodIP, testIP: fixtureIP},
 	} {
-		if newTestProductEvents(tc.namespace, ns, fixtureIP, tc.url, tc.key, nil) != nil {
+		if newProductEvents(ns, pins, productURL, key, nil) != nil {
+			t.Fatal("accepted invalid service pins")
+		}
+	}
+	for _, tc := range []struct{ namespace, url, key string }{
+		{"", productURL, key}, {ns + "-west", productURL, key},
+		{ns, "", key}, {ns, productURL, ""}, {ns, productURL + "/path", key},
+		{ns, productURL + ".example", key}, {ns, "http://example.test:3002", key},
+		{ns, strings.Replace(productURL, ".svc.", "-other.svc.", 1), key},
+		{ns, strings.Replace(productURL, ":3002", ":3003", 1), key},
+	} {
+		if newProductEvents(tc.namespace, valid, tc.url, tc.key, nil) != nil {
 			t.Fatal("accepted unapproved event configuration")
 		}
 	}
-	for _, pin := range []string{"", "127.0.0.1", "192.0.2.1"} {
-		if newTestProductEvents(ns, ns, pin, testProductURL, key, nil) != nil {
-			t.Fatal("invalid service pin")
-		}
-	}
-	if newTestProductEvents(ns, "", fixtureIP, testProductURL, key, nil) != nil {
-		t.Fatal("unconfigured namespace")
-	}
-	events := newTestProductEvents(ns, ns, fixtureIP, testProductURL, key, nil)
+	events := newProductEvents(ns, valid, productURL, key, nil)
 	if events == nil || events.client.Transport.(*http.Transport).Proxy != nil || events.client.CheckRedirect(nil, nil) != http.ErrUseLastResponse {
 		t.Fatal("service transport")
 	}
@@ -75,7 +88,7 @@ func TestInternalProductEvents(t *testing.T) {
 			return nil, err
 		}
 		expected, sig, err := middleware.SignVerifiedTenantHeaders(middleware.BoundTenant{Kind: "platform", Actor: "octogee-api"}, "POST", req.URL.Path, signed.Iat, key)
-		if err != nil || h != expected || sig != req.Header.Get(middleware.VerifiedTenantSigHeader) || req.Header.Get("X-Octogee-Event-Id") == "" || req.Header.Get("Authorization") != "" || req.URL.Host != testProductService || req.Method != "POST" {
+		if err != nil || h != expected || sig != req.Header.Get(middleware.VerifiedTenantSigHeader) || req.Header.Get("X-Octogee-Event-Id") == "" || req.Header.Get("Authorization") != "" || req.URL.Host != productService || req.Method != "POST" {
 			t.Error("unexpected delivery headers")
 		}
 		deliveries <- delivery{req.URL.Path, data}

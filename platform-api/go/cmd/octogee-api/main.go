@@ -327,9 +327,14 @@ func main() {
 
 	userGWAdapter := &publicroutes.UserGatewayStore{DB: store}
 	mmProxyAdapter := &mmProxyStoreAdapter{store: store}
-	events := newTestProductEvents(namespace, os.Getenv("PRODUCT_EVENTS_TEST_NAMESPACE"), os.Getenv("PRODUCT_EVENTS_TEST_CLUSTER_IP"), os.Getenv("PRODUCT_EVENTS_WEBHOOK_URL"), os.Getenv("INTERNAL_PROXY_SIGNING_KEY"), logger)
+	// Event routing must never inherit the general namespace fallback.
+	events := newProductEvents(os.Getenv("K8S_NAMESPACE"), productEventPins{
+		testNamespace: os.Getenv("PRODUCT_EVENTS_TEST_NAMESPACE"),
+		testIP:        os.Getenv("PRODUCT_EVENTS_TEST_CLUSTER_IP"),
+		prodIP:        os.Getenv("PRODUCT_EVENTS_PROD_CLUSTER_IP"),
+	}, os.Getenv("PRODUCT_EVENTS_WEBHOOK_URL"), os.Getenv("INTERNAL_PROXY_SIGNING_KEY"), logger)
 	if events == nil && os.Getenv("PRODUCT_EVENTS_WEBHOOK_URL") != "" {
-		logger.Warn("Product notifications disabled outside verified TEST service")
+		logger.Warn("Product notifications disabled for unverified service configuration")
 	}
 	runtimeDeps := brokers.OpenClawRuntimeDeps{
 		NotifyFinalReply: events.finalReply,
