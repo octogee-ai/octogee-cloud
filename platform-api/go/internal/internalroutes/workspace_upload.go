@@ -23,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
@@ -288,6 +289,20 @@ func (t *workspaceTarget) uploadAsset(ctx context.Context, name string, u worksp
 	}
 	return thumb, nil
 }
+func NewWorkspaceBlobWriter(blobs fleetbroker.BlobStore) func(ctx context.Context, slug, name string, data []byte) error {
+	return func(ctx context.Context, slug, name string, data []byte) error {
+		if blobs == nil {
+			return errors.New("blob_store_unavailable")
+		}
+		target := workspaceTarget{prefix: "customers/" + slug, blobs: blobs}
+		if !platformstate.ValidUsername(slug) || !target.validAssetName(name) {
+			return badAsset
+		}
+		_, err := target.uploadAsset(ctx, name, workspaceUpload{data: data})
+		return err
+	}
+}
+
 func thumbnailPNG(name string, data []byte) []byte {
 	switch strings.ToLower(path.Ext(name)) {
 	case ".jpg", ".jpeg", ".png", ".gif":
