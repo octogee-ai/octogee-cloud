@@ -590,7 +590,7 @@ func (d *sharedDelivery) finish(ctx context.Context, expedited bool) error {
 	if err := d.tx.checkPreviousAgents(ctx); err != nil {
 		return err
 	}
-	if err := os.RemoveAll(d.tx.dir); err != nil {
+	if err := d.tx.finishFiles(ctx); err != nil {
 		return err
 	}
 	return d.a.Complete(ctx)
