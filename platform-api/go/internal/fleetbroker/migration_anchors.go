@@ -405,6 +405,11 @@ func (m *anchorMigration) apply(ctx context.Context, tx anchorStore, s *anchorSe
 			}
 			if m.sharedToShared {
 				out["sharedToShared"] = true
+				// Before cutover the target cannot read a full user snapshot.
+				// Bind the owner to the same transaction as the migration claim.
+				if id := str(s.user.MattermostUserID); s.user.UID == s.uid && mattermostIDRe.MatchString(id) {
+					out["mattermostUserId"] = id
+				}
 			}
 			if m.builderToShared {
 				out["builderToShared"] = true
