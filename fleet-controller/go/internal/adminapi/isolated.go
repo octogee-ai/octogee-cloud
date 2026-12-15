@@ -15,6 +15,7 @@ import (
 )
 
 type isolatedPlan struct {
+	operator                                 bool
 	retainedID, retainedRevision, instanceID string
 	generation, epoch                        int
 	uid, slug, source, profile, tier         string
@@ -110,7 +111,7 @@ func (p *isolatedPlan) reuseReturnedGuest(ctx context.Context, tx *platformstate
 }
 
 func (deps *ServerDeps) planIsolated(ctx context.Context, tx *platformstate.Store, uid, profile string, override map[string]any, operator bool) (isolatedPlan, error) {
-	plan := isolatedPlan{uid: uid, profile: profile}
+	plan := isolatedPlan{uid: uid, profile: profile, operator: operator}
 	policy, err := isolatedProfile(ctx, tx, profile)
 	if err != nil {
 		return plan, err
@@ -226,6 +227,12 @@ func (deps *ServerDeps) planIsolated(ctx context.Context, tx *platformstate.Stor
 	}
 	computer, _ := policy["computer"].(map[string]any)
 	h := u.Home
+	if operator && computer["runtime"] == "cluster" && computer["homeStorage"] == "emptyDir" {
+		lease := u.ActivationLease
+		if !u.Admitted || u.OpenClaw.Status != "complete" || u.Fences.PendingNativeSchedulerRetirement != nil || len(lease) != 0 && (lease["status"] != "parked" || lease["pendingDemand"] != nil) {
+			return refuse("isolated-owner-busy", "operator home requires a settled owner and no active lease", id)
+		}
+	}
 	if deps.CheckFreshBuilderRelease != nil && computer["runtime"] == "gce-vm" && plan.retainedID == "" && h.HomeDisk == nil && h.HomeArchive == nil && h.Computer == nil && h.HomeCheckpoint == nil {
 		if err := deps.CheckFreshBuilderRelease(plan.payload); err != nil {
 			return refuse("fresh-builder-image-mismatch", err.Error(), id)
@@ -251,9 +258,11 @@ func (p isolatedPlan) create(ctx context.Context, tx *platformstate.Store, id, a
 		return err
 	}
 	computer, _ := profile["computer"].(map[string]any)
-	if computer["runtime"] == "cluster" && computer["homeStorage"] == "emptyDir" {
+	// Operator-created homes use their own ReadWriteOncePod PVC, including
+	// Starter. Only an automatic placement lease has writer-loss recovery.
+	if !p.operator && computer["runtime"] == "cluster" && computer["homeStorage"] == "emptyDir" {
 		size, ok := parseJSONNumberInt64(computer["homeSizeGiB"])
-		if !ok || size <= 0 {
+		if !ok || size <= 0 || size > 6 {
 			return leaseConflict("invalid ephemeral home capacity")
 		}
 		allocation["ephemeralHomeGiB"] = size
