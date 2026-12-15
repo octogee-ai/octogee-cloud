@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/chatproxy"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawcontrol"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawrpc"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/vmroutes"
@@ -62,7 +63,7 @@ type BrowserScope struct {
 
 func boundedSafeText(v any, max int) (string, bool) {
 	s, ok := v.(string)
-	return s, ok && len(s) > 0 && len(s) <= max && !containsControlChars(s)
+	return s, ok && len(s) > 0 && jstext.Length(s) <= max && !containsControlChars(s)
 }
 
 func boundedNum(v any, max float64) bool {
@@ -113,7 +114,7 @@ func validBrowserAct(body map[string]any) bool {
 			return false
 		}
 		s, ok := body["text"].(string)
-		return ok && len(s) <= 65536
+		return ok && jstext.Length(s) <= 65536
 	case "resize":
 		if !exactKeysAllowed(body, map[string]bool{"kind": true, "targetId": true, "width": true, "height": true}) {
 			return false
@@ -124,7 +125,7 @@ func validBrowserAct(body map[string]any) bool {
 			return false
 		}
 		fn, ok := body["fn"].(string)
-		return ok && len(fn) > 0 && len(fn) <= 65536
+		return ok && len(fn) > 0 && jstext.Length(fn) <= 65536
 	default:
 		return false
 	}
@@ -695,7 +696,7 @@ func (ts *ToolSurface) retireGrant(g *streamGrant) {
 
 func (ts *ToolSurface) registerMedia(live *liveToolSession, srcVal any) (string, error) {
 	src, ok := srcVal.(string)
-	if !ok || src == "" || len(src) > 4096 || containsControlChars(src) {
+	if !ok || src == "" || jstext.Length(src) > 4096 || containsControlChars(src) {
 		return "", errors.New("Invalid Browser media path")
 	}
 	var b [16]byte

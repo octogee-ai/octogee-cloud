@@ -25,10 +25,55 @@ type expiringTable struct {
 	aggregate string
 	key       string
 	expiry    string
+	guard     string
 }
 
+// A parked Builder can wake after the journal retention window. Keep the
+// successful return while the same owner still needs it to retire schedules.
+// Clearing the receipt makes the original expiry effective on the next sweep.
+const keepPendingRetirement = `AND NOT EXISTS (
+ SELECT 1 FROM $schema.users u
+ WHERE candidate.kind = 'migrate-user' AND candidate.status = 'succeeded'
+   AND candidate.input_uid_raw = u.uid
+   AND u.pending_native_scheduler_retirement->>'uid' = u.uid
+   AND u.pending_native_scheduler_retirement->>'returnOperationId' = candidate.id
+)`
+
+// Ordinary account erasure is due after 90 days. Its independent journal
+// proofs expire after 30. Protect only the operations referenced by an open,
+// still-owned deletion. Filter before LIMIT so held proofs cannot block the
+// ordinary sweep. Retirement may still be on the owner's root when suspension
+// starts, before the controller has recorded its proof on the job.
+const keepOpenDeletionProofs = `AND NOT EXISTS (
+ SELECT 1 FROM $schema.user_deletion_jobs d
+ JOIN $schema.users u ON u.uid = d.uid AND u.lifecycle_deletion_id = d.deletion_id
+ WHERE d.status IN ('suspension_pending','suspending','hibernating')
+   AND u.lifecycle_status IN ('deletion_scheduled','erasing')
+   AND u.lifecycle_erase_after = d.erase_after AND u.slug IS NOT DISTINCT FROM d.slug
+   AND d.requested_by <> '' AND candidate.status = 'succeeded'
+   AND (
+     (candidate.kind = 'suspend-user' AND candidate.id = d.suspension_operation_id
+       AND candidate.input_uid_raw = d.uid AND candidate.input->>'deletionId' = d.deletion_id)
+     OR (candidate.kind = 'gateway-vm' AND candidate.input_uid = d.uid
+       AND candidate.input->>'ownerUid' = d.uid AND candidate.input->>'action' = 'archive'
+       AND candidate.id = u.home_archive->>'operationId' AND candidate.gateway_id = u.home_archive->>'gatewayId')
+     OR (candidate.kind = 'retire-gateway' AND (
+       (candidate.id = d.retired_gateway_proofs->candidate.input_gateway_id->>'operationId'
+         AND candidate.input_gateway_id = d.retired_gateway_proofs->candidate.input_gateway_id->>'gatewayId'
+         AND (candidate.output->>'ownerUid' = d.uid OR (
+           -- Bundled suspension wrote a deletion-specific ID and no output.
+           candidate.output->>'ownerUid' IS NULL AND candidate.input_uid_raw IS NULL
+           AND candidate.id = 'delete-retire-' || d.deletion_id || '-' || candidate.input_gateway_id
+         )))
+       OR EXISTS (SELECT 1 FROM $schema.gateways g WHERE g.gateway_id = candidate.input_gateway_id
+         AND g.owner_uid = d.uid AND g.gateway_class = 'isolated' AND g.desired_status = 'retired'
+         AND g.retirement_claim->>'operationId' = candidate.id)
+     ))
+   )
+)`
+
 var (
-	expOperations             = expiringTable{table: "operations", aggregate: "operation", key: "id", expiry: "expire_at"}
+	expOperations             = expiringTable{table: "operations", aggregate: "operation", key: "id", expiry: "expire_at", guard: keepPendingRetirement + " " + keepOpenDeletionProofs}
 	expOperationAudits        = expiringTable{table: "operation_audits", aggregate: "operation-audit", key: "id", expiry: "expire_at"}
 	expModelBrokerUsageEvents = expiringTable{table: "model_broker_usage_events", aggregate: "model-broker-usage", key: "event_id", expiry: "expires_at"}
 	expSubscriptionFlows      = expiringTable{table: "subscription_flows", aggregate: "subscription-flow", key: "flow_id", expiry: "expire_at"}
@@ -51,12 +96,12 @@ func deleteExpired(ctx context.Context, pool *pgxpool.Pool, schemaIdent string, 
 		sqlText := fmt.Sprintf(
 			`DELETE FROM $schema.%s
 			 WHERE %s IN (
-			   SELECT %s FROM $schema.%s
-			   WHERE %s < $1::bigint
+			   SELECT %s FROM $schema.%s AS candidate
+			   WHERE %s < $1::bigint %s
 			   ORDER BY %s
 			   LIMIT $2::integer
 			 )`,
-			target.table, target.key, target.key, target.table, target.expiry, target.expiry,
+			target.table, target.key, target.key, target.table, target.expiry, target.guard, target.expiry,
 		)
 		tag, err := session.Exec(ctx, label, RecordKey{Aggregate: target.aggregate, Key: "expired"}, sqlText, nowMs, limit)
 		if err != nil {

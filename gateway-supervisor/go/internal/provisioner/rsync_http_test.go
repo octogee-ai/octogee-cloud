@@ -198,7 +198,7 @@ func TestNativeRsyncSigned(t *testing.T) {
 }
 func TestRsyncTargetClaimBinding(t *testing.T) {
 	ctx := t.Context()
-	var changed atomic.Bool
+	var changed, changedOwner atomic.Bool
 	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -212,11 +212,15 @@ func TestRsyncTargetClaimBinding(t *testing.T) {
 			http.Error(w, "bad", 400)
 			return
 		}
+		owner := "abcdefghijklmnopqrstuvwxyz"
+		if changedOwner.Load() {
+			owner = "zyxwvutsrqponmlkjihgfedcba"
+		}
 		started := 12345
 		if changed.Load() {
 			started++
 		}
-		fmt.Fprintf(w, `{"assignment":{"uid":"u1","state":"quiescing","epoch":0},"migration":{"migrationId":"mig-test","sourceGatewayId":"src","sourceEpoch":0,"claimStartedAt":%d},"sharedToShared":true,"anchors":[{"agentId":"octogee-alice-coach","storeId":"11111111-aaaa-bbbb-cccc-dddddddddddd","schema":"coach"}]}`, started)
+		fmt.Fprintf(w, `{"assignment":{"uid":"u1","state":"quiescing","epoch":0},"migration":{"migrationId":"mig-test","sourceGatewayId":"src","sourceEpoch":0,"claimStartedAt":%d},"mattermostUserId":%q,"sharedToShared":true,"anchors":[{"agentId":"octogee-alice-coach","storeId":"11111111-aaaa-bbbb-cccc-dddddddddddd","schema":"coach"}]}`, started, owner)
 	}))
 	defer broker.Close()
 	fixture := filepath.Join(t.TempDir(), "fixture")
@@ -244,6 +248,19 @@ func TestRsyncTargetClaimBinding(t *testing.T) {
 	if err := handoff.Current(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if claim.roster.MattermostUserID != "abcdefghijklmnopqrstuvwxyz" {
+		t.Fatal("broker omitted the target owner")
+	}
+	old := claim
+	old.roster.MattermostUserID = ""
+	if rosterDigest(old) != rosterDigest(claim) {
+		t.Fatal("owner metadata invalidated a pre-upgrade publication")
+	}
+	changedOwner.Store(true)
+	if handoff.Current(ctx) == nil || workspace.Current(ctx) == nil {
+		t.Fatal("accepted changed Mattermost owner")
+	}
+	changedOwner.Store(false)
 	changed.Store(true)
 	if handoff.Current(ctx) == nil || workspace.Current(ctx) == nil {
 		t.Fatal("accepted a replaced migration claim")

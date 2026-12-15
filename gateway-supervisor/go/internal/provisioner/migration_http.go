@@ -219,6 +219,12 @@ func (m *MigrationHTTPState) HandleFlush(w http.ResponseWriter, r *http.Request,
 			return
 		}
 	}
+	if reason == "shared-durable-rebuild" || reason == "builder-durable-rebuild" {
+		if err := m.checkpointColdTranscripts(r.Context(), env.Slug); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "cold transcript checkpoint failed"})
+			return
+		}
+	}
 	res, err := m.FlushLocalState(r.Context(), env.Slug, reason, expectedCommit)
 	if surge != nil && err == nil && res["ok"] == true {
 		if res["systemConfigCommit"] != expectedCommit || surge.acceptCommit(r.Context(), expectedCommit) != nil {
@@ -609,7 +615,7 @@ func (m *MigrationHTTPState) HandleRestore(w http.ResponseWriter, r *http.Reques
 	}
 	if m.Lifecycle != nil {
 		m.Lifecycle.SeedSnapshot(snap)
-		if err := m.Lifecycle.MountOrConvergeUser(r.Context(), uid, env.Slug, ""); err != nil {
+		if err := m.Lifecycle.MountOrConvergeUser(r.Context(), uid, env.Slug, ""); err != nil && !errors.Is(err, errProjectClonesPending) {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "restore failed", "message": err.Error()})
 			return
 		}

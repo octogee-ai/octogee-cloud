@@ -174,17 +174,69 @@ func TestRecoverableJobsKeepOriginalClaim(t *testing.T) {
 		{Kind: "prewarm-gateway", Output: map[string]any{"retainedVersion": "1"}},
 		{Kind: "restart-gateway", Input: map[string]any{"sourceRecovery": map[string]any{}}},
 		{Kind: "restart-gateway", Input: map[string]any{"restoreRecovery": map[string]any{}}},
+		{Kind: "restart-gateway", Input: map[string]any{"gatewayId": "gw"}},
 	} {
 		op.Status = "running"
 		op.StartedAt = &started
-		stale, _ := ShouldReapOperation(op, 999999999, 10)
-		if stale || ClassifyOrphanedOperation(op, started+1) != OrphanActionSkipStr {
-			t.Fatal(op.Kind, op.Output)
+		if ClassifyOrphanedOperation(op, started+1) != OrphanActionSkipStr {
+			t.Fatal(op.Kind, op.Input, op.Output)
 		}
 	}
 }
 
-func TestReapersOnlyKeepSupportedDeletionClaims(t *testing.T) {
+func TestStallBoundKeepsTypeScriptExemptions(t *testing.T) {
+	started := int64(100)
+	operator, automatic := "operator", "automatic"
+	returnArchive := "glm-controller-return-home-archive"
+	for _, tc := range []struct {
+		name string
+		op   platformstate.OperationRecord
+		reap bool
+	}{
+		{"rollout", platformstate.OperationRecord{Kind: "rollout"}, true},
+		{"add-gateway", platformstate.OperationRecord{Kind: "add-gateway"}, true},
+		{"retire-gateway", platformstate.OperationRecord{Kind: "retire-gateway"}, true},
+		{"process restart", platformstate.OperationRecord{Kind: "restart-gateway", Input: map[string]any{"gatewayId": "gw"}}, true},
+		{"vm start", platformstate.OperationRecord{Kind: "gateway-vm", Input: map[string]any{"action": "start"}}, true},
+		{"vm stop", platformstate.OperationRecord{Kind: "gateway-vm", Input: map[string]any{"action": "stop"}}, true},
+		{"vm replace", platformstate.OperationRecord{Kind: "gateway-vm", Origin: &operator, Input: map[string]any{"action": "replace"}}, true},
+		{"unauthorized archive", platformstate.OperationRecord{Kind: "gateway-vm", Origin: &automatic, Input: map[string]any{"action": "archive"}}, true},
+		{"operator backup release", platformstate.OperationRecord{Kind: "gateway-vm", Origin: &operator, Input: map[string]any{"action": "release-home-backup"}}, true},
+		{"unknown kind", platformstate.OperationRecord{Kind: "unknown"}, true},
+		{"restore recovery", platformstate.OperationRecord{Kind: "restart-gateway", Input: map[string]any{"restoreRecovery": map[string]any{}}}, false},
+		{"source recovery", platformstate.OperationRecord{Kind: "restart-gateway", Input: map[string]any{"sourceRecovery": map[string]any{}}}, false},
+		{"prewarm", platformstate.OperationRecord{Kind: "prewarm-gateway"}, false},
+		{"suspend", platformstate.OperationRecord{Kind: "suspend-user"}, false},
+		{"erase", platformstate.OperationRecord{Kind: "erase-user"}, false},
+		{"operator archive", platformstate.OperationRecord{Kind: "gateway-vm", Origin: &operator, Input: map[string]any{"action": "archive"}}, false},
+		{"return archive", platformstate.OperationRecord{Kind: "gateway-vm", Origin: &automatic, CreatedBy: &returnArchive, Input: map[string]any{"action": "archive"}}, false},
+		{"automatic backup release", platformstate.OperationRecord{Kind: "gateway-vm", Origin: &automatic, Input: map[string]any{"action": "release-home-backup"}}, false},
+		{"v2 move", platformstate.OperationRecord{Kind: "migrate-user", UserMigrationV2: map[string]any{"phase": "transferred"}}, false},
+		{"committed move", platformstate.OperationRecord{Kind: "migrate-user", CutoverCommittedAt: &started}, false},
+		{"forward recovery", platformstate.OperationRecord{Kind: "migrate-user", SchedulerHandoff: map[string]any{"forwardRecovery": map[string]any{}}}, false},
+		{"native move", platformstate.OperationRecord{Kind: "migrate-user", SchedulerHandoff: map[string]any{"slug": "ann"}, Output: map[string]any{"sharedMoveVersion": "1"}}, false},
+		{"durable rebuild", platformstate.OperationRecord{Kind: "migrate-user", Input: map[string]any{"durableRebuild": true}, Output: map[string]any{"rebuildVersion": "1"}}, false},
+		{"rebuild rollback", platformstate.OperationRecord{Kind: "migrate-user", SourceRuntimeRecovery: map[string]any{"parkedRollback": map[string]any{}}}, false},
+		{"level-triggered return", platformstate.OperationRecord{ID: "builder-return-gw-g1", Kind: "migrate-user", Origin: &automatic, Input: map[string]any{"source": "builder-activation-lease", "fromGatewayId": "gw"}}, false},
+		{"unsettled source transfer", platformstate.OperationRecord{Kind: "unknown", SourceTransferExecution: map[string]any{"status": "running"}}, false},
+		{"settled source transfer", platformstate.OperationRecord{Kind: "unknown", SourceTransferExecution: map[string]any{"status": "transferred"}}, true},
+		{"source transfer cleanup", platformstate.OperationRecord{Kind: "unknown", SourceTransferExecution: map[string]any{"status": "transferred", "targetCleanup": "pending"}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			op := tc.op
+			op.Status = "running"
+			op.StartedAt = &started
+			if reap, _ := ShouldReapOperation(op, started+(15*time.Minute).Milliseconds()-1, 0); reap {
+				t.Fatal("reaped inside the bound")
+			}
+			if reap, _ := ShouldReapOperation(op, started+(15*time.Minute).Milliseconds(), 0); reap != tc.reap {
+				t.Fatalf("reap=%t", reap)
+			}
+		})
+	}
+}
+
+func TestDeletionClaimsAreNeverReapedAndStartupKeepsOnlySupportedOnes(t *testing.T) {
 	started := int64(500)
 	for _, kind := range []string{"erase-user", "suspend-user"} {
 		for _, tt := range []struct {
@@ -209,7 +261,7 @@ func TestReapersOnlyKeepSupportedDeletionClaims(t *testing.T) {
 				}
 				reap, _ := ShouldReapOperation(op, started+time.Hour.Milliseconds(), 0)
 				action := ClassifyOrphanedOperation(op, started+1)
-				if tt.corrupt == nil && (reap || action != OrphanActionSkipStr) || tt.corrupt != nil && (!reap || action != OrphanActionFailStr) {
+				if reap || tt.corrupt == nil && action != OrphanActionSkipStr || tt.corrupt != nil && action != OrphanActionFailStr {
 					t.Fatalf("stalled=%t startup=%s", reap, action)
 				}
 			})

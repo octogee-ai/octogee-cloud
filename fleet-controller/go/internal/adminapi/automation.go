@@ -184,6 +184,15 @@ func (deps *ServerDeps) ReconcileActivation(ctx context.Context, u *platformstat
 			}
 			cmd.to = "active"
 		case "pending", "running":
+		case "failed":
+			if status == "activating" {
+				cmd.to = "failed"
+				parked, err := (isolatedRepair{leaseCommand: cmd}).park(ctx, deps, false)
+				if err != nil || parked {
+					return err
+				}
+			}
+			return leaseConflict("activation requires recovery")
 		default:
 			return leaseConflict("activation requires recovery")
 		}
@@ -237,8 +246,7 @@ func (deps *ServerDeps) reconcileReturn(ctx context.Context, u *platformstate.Pl
 		if op.Status == "pending" || op.Status == "running" {
 			return nil
 		}
-		park, _ := op.Output["nativeSourcePark"].(map[string]any)
-		if op.Status != "succeeded" || op.CutoverCommittedAt == nil || op.Input["toGatewayId"] != u.Gateway.GatewayID || park["parked"] != "suspended" || root.DesiredStatus != "paused" || rt.VM["status"] != "SUSPENDED" {
+		if op.Status != "succeeded" || op.CutoverCommittedAt == nil || op.Input["toGatewayId"] != u.Gateway.GatewayID || root.DesiredStatus != "paused" || !vmhealth.ReturnParkMatches(rt, op, u) {
 			return leaseConflict("native return not parked")
 		}
 		cmd.to = "parked"

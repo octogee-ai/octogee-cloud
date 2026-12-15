@@ -266,10 +266,10 @@ describe("projectGatewaySummary — storage mode", () => {
     expect(summary.storage.mode).toBe(expectedMode);
   });
 
-  it("keeps the diskless Hobby checkpoint on emptyDir", () => {
+  it("reports emptyDir for a cluster gateway", () => {
     const summary = projectGatewaySummary(
-      { id: "hobby-slot", data: () => ({}) },
-      { gatewayClass: "isolated", runtime: "cluster", sizingProfile: "hobby-checkpoint" },
+      { id: "pod-gateway", data: () => ({}) },
+      { gatewayClass: "isolated", runtime: "cluster" },
       Date.now(),
     );
 

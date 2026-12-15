@@ -103,7 +103,7 @@ func TestPostgresControl(t *testing.T) {
 		return record{"displayName": "Bruno", "avatar": nil}, nil
 	}})))
 	const ready = "/internal/channel-agent-readiness"
-	mux.Handle(ready+"/", http.StripPrefix(ready, middleware.RequireAuthenticatedUser(verify, NewChannelReadinessAuthorizationBrokerHandler(AuthBrokersDeps{VerifyChannelReady: runtime.ChannelReadiness}))))
+	mux.Handle(ready+"/", http.StripPrefix(ready, middleware.RequireAuthenticatedUser(verify, NewChannelReadinessAuthorizationBrokerHandler(AuthBrokersDeps{Store: readinessUsers{users: store}, VerifyChannelReady: runtime.ChannelReadiness}))))
 	tenant := middleware.BoundTenant{Kind: "gateway", GatewayID: "gw1", OwnerUID: "u1", PodName: "octogee-gateway-gw1-aa", PodUID: "pod1"}
 	handler := middleware.NewTenantEnforcementMiddleware(middleware.TenantEnforcementOptions{Store: &middleware.PlatformStateTenantAdapter{Store: db}}, mux)
 	call := func(path, body string) *httptest.ResponseRecorder {
@@ -175,4 +175,13 @@ func TestPostgresControl(t *testing.T) {
 	must(db.Workspaces.DeleteMember(ctx, "alice", "u2"))
 	check(prefix+"/authorize", base+"}", 403, "capability-disabled")
 	check(mint, "", 404, "not-found")
+}
+
+type readinessUsers struct {
+	AuthBrokersStore
+	users *publicroutes.UserGatewayStore
+}
+
+func (r readinessUsers) GetUser(ctx context.Context, uid string) (*platformstate.PlatformUserRecord, error) {
+	return r.users.GetUser(ctx, uid)
 }

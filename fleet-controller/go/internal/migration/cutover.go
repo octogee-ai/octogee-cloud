@@ -8,6 +8,7 @@ import (
 )
 
 type CutoverState struct {
+	retirement       *retirementPlan
 	Source, Target   platformstate.GatewayRoot
 	User             platformstate.PlatformUserRecord
 	Op               platformstate.OperationRecord
@@ -21,7 +22,7 @@ type CutoverState struct {
 func PlanSharedCutover(in HandoffRequest, s CutoverState, now int64) (platformstate.GatewayAssignment, []platformstate.AgentStoreRecord, error) {
 	var empty platformstate.GatewayAssignment
 	a, u, op := s.SourceAssignment, s.User, s.Op
-	if now <= 0 || in.From == in.To || in.Epoch < 0 || in.UID == "" || in.OperationID == "" || in.MigrationID == "" || len(in.Anchors) == 0 || in.ClaimStartedAt < 1 || in.ClaimStartedAt > now || op.ID != in.OperationID || op.Status != "running" || op.Kind != "migrate-user" || op.StartedAt == nil || *op.StartedAt != in.ClaimStartedAt || op.CancellationRequestedAt != nil || op.CutoverCommittedAt != nil || op.UserMigrationV2 != nil || op.Input["uid"] != in.UID || op.Input["userSlug"] != in.Slug || op.Input["fromGatewayId"] != in.From || op.Input["toGatewayId"] != in.To {
+	if in.MigrationID == "" || len(in.Anchors) == 0 || in.ClaimStartedAt > now || op.Status != "running" || op.StartedAt == nil || *op.StartedAt != in.ClaimStartedAt || op.CutoverCommittedAt != nil || op.Input["uid"] != in.UID || op.Input["userSlug"] != in.Slug || op.Input["fromGatewayId"] != in.From || op.Input["toGatewayId"] != in.To {
 		return empty, nil, errors.New("migration claim changed")
 	}
 	for _, r := range []platformstate.GatewayRoot{s.Source, s.Target} {
@@ -29,13 +30,13 @@ func PlanSharedCutover(in HandoffRequest, s CutoverState, now int64) (platformst
 			return empty, nil, errors.New("shared release or shard changed")
 		}
 	}
-	if s.Source.GatewayID != in.From || s.Source.DesiredStatus != "draining" && s.Source.DesiredStatus != "running" || s.Target.GatewayID != in.To || s.Target.DesiredStatus != "running" || s.Source.DesiredRelease != in.FromRelease || s.Target.DesiredRelease != in.ToRelease {
+	if s.Source.DesiredStatus != "draining" && s.Source.DesiredStatus != "running" || s.Target.DesiredStatus != "running" || s.Source.DesiredRelease != in.FromRelease || s.Target.DesiredRelease != in.ToRelease {
 		return empty, nil, errors.New("gateway unavailable for cutover")
 	}
-	if a.State != "quiescing" || a.UID != in.UID || a.Slug != in.Slug || a.Epoch != in.Epoch || a.GatewayID != in.From || a.UpdatedByOperationID == nil || *a.UpdatedByOperationID != in.OperationID || s.TargetAssignment != nil {
+	if a.State != "quiescing" || a.Slug != in.Slug || a.Epoch != in.Epoch || a.UpdatedByOperationID == nil || *a.UpdatedByOperationID != in.OperationID || s.TargetAssignment != nil {
 		return empty, nil, errors.New("assignment custody changed")
 	}
-	if u.UID != in.UID || u.Slug == nil || *u.Slug != in.Slug || u.Gateway == nil || u.Gateway.GatewayID != in.From || u.OpenClaw.Status != "complete" || u.Fences.SourceTransferFence != nil || u.Fences.RestoreFence != nil || u.Fences.Migration["operationId"] != op.ID || u.Fences.Migration["state"] != "moving" || !validMoveOwner(in, s.Source, s.Target, u, op) {
+	if u.Slug == nil || *u.Slug != in.Slug || u.Gateway == nil || u.Gateway.GatewayID != in.From || u.Fences.RestoreFence != nil || u.Fences.Migration["operationId"] != op.ID || u.Fences.Migration["state"] != "moving" || !validMoveOwner(in, s.Source, s.Target, u, op, s.retirement) {
 		return empty, nil, errors.New("user migration ownership changed")
 	}
 	tr := s.Transfer
@@ -46,14 +47,11 @@ func PlanSharedCutover(in HandoffRequest, s CutoverState, now int64) (platformst
 	if err := scheduleSkipError(ids, tr.Skipped); err != nil {
 		return empty, nil, err
 	}
-	if tr.UID != in.UID || tr.MigrationID != in.MigrationID || tr.SourceGatewayID != in.From || tr.TargetGatewayID != in.To || tr.Slug != in.Slug || tr.RestoredTo != "" || tr.SnapshotAt < 1 || snapshotRollback(op) || in.ReturnInstance != "" && len(tr.Skipped) != 0 || (tr.NativeExport != nil) != (in.ReturnInstance != "") || in.ReturnInstance != "" && tr.NativeExport["operationId"] != op.SchedulerHandoff["migrationId"] {
+	if tr.SourceGatewayID != in.From || tr.TargetGatewayID != in.To || tr.Slug != in.Slug || tr.RestoredTo != "" || tr.SnapshotAt < 1 || snapshotRollback(op) || in.ReturnInstance != "" && len(tr.Skipped) != 0 || (tr.NativeExport != nil) != (in.ReturnInstance != "") || in.ReturnInstance != "" && tr.NativeExport["operationId"] != op.SchedulerHandoff["migrationId"] {
 		return empty, nil, errors.New("durable scheduler snapshot required")
 	}
 	anchors := map[string]SourceAnchor{}
 	for _, ref := range in.Anchors {
-		if ref.UID != in.UID || ref.Slug != in.Slug || ref.Epoch != in.Epoch || ref.StoreID == "" || ref.Schema == "" || anchors[ref.AgentID].AgentID != "" {
-			return empty, nil, errors.New("invalid PostgreSQL anchor")
-		}
 		anchors[ref.AgentID] = ref
 	}
 	epoch := a.Epoch + 1
@@ -126,11 +124,15 @@ func ReadSharedCutover(ctx context.Context, tx *platformstate.Store, in HandoffR
 			return CutoverState{}, err
 		}
 	}
-	return CutoverState{Source: *source, Target: *target, User: *user, Op: *op, SourceAssignment: *prior, TargetAssignment: dst, Stores: stores, Projects: projects, Transfer: *transfer}, nil
+	proof, err := checkedRetirement(ctx, tx, *user, *op, in)
+	if err != nil {
+		return CutoverState{}, err
+	}
+	return CutoverState{retirement: proof, Source: *source, Target: *target, User: *user, Op: *op, SourceAssignment: *prior, TargetAssignment: dst, Stores: stores, Projects: projects, Transfer: *transfer}, nil
 }
 
-func completedTask(task *platformstate.MigrationTransferTask, in HandoffRequest, mode string) bool {
-	return !(task == nil || task.Kind != "gateway-rsync-transfer" || task.Status != "succeeded" || task.Mode != mode || task.MigrationID != in.MigrationID || task.Slug != in.Slug || task.SourceGatewayID != in.From || task.TargetGatewayID != in.To || task.CompletedAt == nil || task.StartedAt < in.ClaimStartedAt || *task.CompletedAt < task.StartedAt || task.Error != nil)
+func completedTask(task *platformstate.MigrationTransferTask, in HandoffRequest) bool {
+	return !(task == nil || task.Status != "succeeded" || task.CompletedAt == nil || task.StartedAt < in.ClaimStartedAt || *task.CompletedAt < task.StartedAt || task.Error != nil)
 }
 func CommitSharedCutover(ctx context.Context, db *platformstate.Store, in HandoffRequest, now int64) error {
 	return commitSharedCutover(ctx, db, in, now, "")
@@ -160,7 +162,7 @@ func commitSharedCutover(ctx context.Context, db *platformstate.Store, in Handof
 					return errors.New("builder handoff acknowledgment missing")
 				}
 			}
-			if !completedTask(task, in, mode) {
+			if !completedTask(task, in) {
 				return errors.New("missing completed transfer proof")
 			}
 		}

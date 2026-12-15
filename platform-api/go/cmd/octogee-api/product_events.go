@@ -32,9 +32,19 @@ type productEvents struct {
 	sending chan struct{}
 }
 
-func newTestProductEvents(namespace, testNamespace, clusterIP, configured, key string, logger *servicelogger.Logger) *productEvents {
-	base, ok := strings.CutSuffix(testNamespace, "-test")
-	if !ok || base+"-product-api" != productServiceName || namespace != testNamespace {
+type productEventPins struct {
+	testNamespace, testIP, prodIP string
+}
+
+func newProductEvents(namespace string, pins productEventPins, configured, key string, logger *servicelogger.Logger) *productEvents {
+	var clusterIP string
+	base := strings.TrimSuffix(productServiceName, "-product-api")
+	switch {
+	case namespace == base && pins.testNamespace == "" && pins.testIP == "":
+		clusterIP = pins.prodIP
+	case namespace == base+"-test" && namespace == pins.testNamespace && pins.prodIP == "":
+		clusterIP = pins.testIP
+	default:
 		return nil
 	}
 	ip, err := netip.ParseAddr(clusterIP)
@@ -58,7 +68,7 @@ func newTestProductEvents(namespace, testNamespace, clusterIP, configured, key s
 				}
 				ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", host+".")
 				if err != nil || len(ips) != 1 || ips[0] != ip {
-					return nil, errors.New("TEST product ClusterIP changed")
+					return nil, errors.New("product service ClusterIP changed")
 				}
 				return (&net.Dialer{}).DialContext(ctx, "tcp4", net.JoinHostPort(ip.String(), "3002"))
 			}},
@@ -118,14 +128,14 @@ func (e *productEvents) emit(path string, payload map[string]any) {
 	case e.sending <- struct{}{}:
 	default:
 		if e.logger != nil {
-			e.logger.Warn("TEST product event concurrency limit reached")
+			e.logger.Warn("Product event concurrency limit reached")
 		}
 		return
 	}
 	go func() {
 		defer func() { <-e.sending }()
 		if !e.send(path, data) && e.logger != nil {
-			e.logger.Warn("TEST product event delivery failed", servicelogger.Fields{"path": path})
+			e.logger.Warn("Product event delivery failed", servicelogger.Fields{"path": path})
 		}
 	}()
 }

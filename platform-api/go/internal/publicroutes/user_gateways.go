@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
 )
@@ -50,7 +51,6 @@ type UserGatewaysDeps struct {
 	ReadSizingKey func(ctx context.Context, uid string) (string, error)
 	APIPublicURL  string
 	ListLimiter   *middleware.RateLimiter
-	TicketLimiter *middleware.RateLimiter
 	Now           func() time.Time
 }
 
@@ -391,12 +391,13 @@ func NewUserGatewaysHandler(deps UserGatewaysDeps) http.Handler {
 		if lim != nil {
 			h = lim.Middleware(scope, h)
 		}
-		return middleware.RequireAuthenticatedUser(deps.VerifyToken, h)
+		return middleware.LimitAuthenticationFailures(middleware.RequireAuthenticatedUser(deps.VerifyToken, h))
 	}
 
 	mux.Handle("GET /gateways/me", wrap(deps.ListLimiter, "user", meHandler))
 	mux.Handle("GET /workspaces/gateway-status", wrap(deps.ListLimiter, "user", statusHandler))
-	mux.Handle("POST /gateways/{gatewayId}/openclaw-ticket", wrap(deps.TicketLimiter, "user", ticketHandler))
+	ticketLimiter := middleware.NewRateLimiter(6, time.Minute, map[string]any{"error": "ticket-rate-limited", "retryable": true}, nil)
+	mux.Handle("POST /gateways/{gatewayId}/openclaw-ticket", wrap(ticketLimiter, "user-gateway", ticketHandler))
 	return mux
 }
 
@@ -508,6 +509,9 @@ func listIsolatedGatewaysForUser(ctx context.Context, deps UserGatewaysDeps, uid
 				"dashboard":           access.Dashboard,
 				"workspaceManagement": access.WorkspaceManagement,
 			},
+		}
+		if status := gatewayConfigStatus(reg, cand.root.GatewayID); status != nil {
+			entry["configStatus"] = status
 		}
 		if imageTag != "" {
 			entry["imageTag"] = imageTag
@@ -657,4 +661,24 @@ func workspaceRuntimeStatus(reg *platformstate.FleetRegistryRecord, id string, n
 	default:
 		return "unknown"
 	}
+}
+
+func gatewayConfigStatus(reg *platformstate.FleetRegistryRecord, gatewayID string) map[string]string {
+	if reg == nil || reg.GatewayID != gatewayID || reg.Lifecycle != "serving" {
+		return nil
+	}
+	cfg, _ := reg.Heartbeat["configStatus"].(map[string]any)
+	state, _ := cfg["state"].(string)
+	switch state {
+	case "clean", "dirty", "syncing", "error", "unavailable":
+	default:
+		return nil
+	}
+	status := map[string]string{"state": state}
+	for field, limit := range map[string]int{"acceptedCommit": 128, "lastSyncedAt": 64, "lastErrorCode": 80} {
+		if value, ok := cfg[field].(string); ok && value != "" && jstext.Length(value) <= limit {
+			status[field] = value
+		}
+	}
+	return status
 }

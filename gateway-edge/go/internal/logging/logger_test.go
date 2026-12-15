@@ -63,3 +63,19 @@ func TestRequestLoggerMiddleware(t *testing.T) {
 		t.Fatalf("expected redacted path in request log, got %s", out.String())
 	}
 }
+
+func TestLoggerReadsGatewayAndLongTokenSettingsAtConstruction(t *testing.T) {
+	t.Setenv("GATEWAY_ID", " gw-env ")
+	t.Setenv("LOG_KEEP_LONG_IDENTIFIERS", "true")
+	var out bytes.Buffer
+	l := NewLoggerWithWriters("gateway-edge", LevelInfo, &out, &out)
+	long := "0123456789abcdef0123456789abcdef01234567"
+	l.Child(Fields{"revision": long}).Info("commit " + long)
+	var row map[string]any
+	if err := json.Unmarshal(out.Bytes(), &row); err != nil {
+		t.Fatalf("unmarshal log line: %v", err)
+	}
+	if row["gatewayId"] != "gw-env" || row["revision"] != long || row["message"] != "commit "+long {
+		t.Fatalf("unexpected log row: %+v", row)
+	}
+}

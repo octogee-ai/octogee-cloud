@@ -154,7 +154,7 @@ func (c *FleetStateClient) FetchFleetState(ctx context.Context, gatewayID string
 	return parsed, nil
 }
 
-func (c *FleetStateClient) ReadPrivateProjectAgentWorkspace(ctx context.Context, baseURL, gatewayID, slug string) (*bool, error) {
+func (c *FleetStateClient) ReadPrivateProjectAgentWorkspace(ctx context.Context, baseURL, gatewayID, podUID, slug string) (*bool, error) {
 	status, body, err := c.RequestFleetState(ctx, baseURL, gatewayID, slug)
 	if err != nil {
 		return nil, err
@@ -163,21 +163,22 @@ func (c *FleetStateClient) ReadPrivateProjectAgentWorkspace(ctx context.Context,
 		return nil, fmt.Errorf("fleet state refused workspace check: HTTP %d", status)
 	}
 	var payload struct {
-		GatewayID                    string `json:"gatewayId"`
-		PrivateProjectCoachWorkspace any    `json:"privateProjectCoachWorkspace"`
+		GatewayID                    string          `json:"gatewayId"`
+		PodUID                       string          `json:"podUid"`
+		PrivateProjectCoachWorkspace json.RawMessage `json:"privateProjectCoachWorkspace"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return nil, err
 	}
-	if payload.GatewayID != gatewayID {
-		return nil, errors.New("fleet state answered for a different gateway")
+	if payload.GatewayID != gatewayID || podUID == "" || payload.PodUID != podUID {
+		return nil, errors.New("fleet state answered for a different gateway or pod")
 	}
 	if payload.PrivateProjectCoachWorkspace == nil {
 		return nil, nil
 	}
-	b, ok := payload.PrivateProjectCoachWorkspace.(bool)
-	if !ok {
+	var b *bool
+	if json.Unmarshal(payload.PrivateProjectCoachWorkspace, &b) != nil || b == nil {
 		return nil, errors.New("fleet state returned invalid privateProjectCoachWorkspace capability")
 	}
-	return &b, nil
+	return b, nil
 }

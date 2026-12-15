@@ -84,6 +84,12 @@ func repeatedFailures(op platformstate.OperationRecord) operationStall {
 }
 
 func failureMessage(kind string, cause error) string {
+	if kind == "migrate-user" && errors.Is(cause, errPrivateCoachLegacyTarget) {
+		return errPrivateCoachLegacyTarget.Error()
+	}
+	if kind == "migrate-user" && errors.Is(cause, errPrivateCoachPending) {
+		return errPrivateCoachPending.Error()
+	}
 	digest := sha256.Sum256([]byte(cause.Error()))
 	return fmt.Sprintf("%s failed (%x)", kind, digest[:8])
 }
@@ -127,7 +133,7 @@ func quickReadinessPoll(op platformstate.OperationRecord, cause error) bool {
 	}
 	return op.Kind == "migrate-user" && op.Status == "pending" && len(op.Steps) == 0 && op.StartedAt == nil && op.FirstStartedAt == nil &&
 		op.SchedulerHandoff == nil && op.CutoverCommittedAt == nil && op.Input["durableRebuild"] != true &&
-		(errors.Is(cause, errMovePodNotReady) || errors.Is(cause, errMoveRosterMounting))
+		(errors.Is(cause, errMovePodNotReady) || errors.Is(cause, errMoveRosterMounting) || errors.Is(cause, errPrivateCoachPending))
 }
 
 func (d *deploymentReconciler) recordFailure(ctx context.Context, op platformstate.OperationRecord, start int64, cause error) error {

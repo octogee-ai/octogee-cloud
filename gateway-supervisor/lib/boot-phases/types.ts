@@ -21,7 +21,6 @@ export const DEFAULT_PRESTOP_FLUSH_TIMEOUT_MS = 10_000;
 
 export const BOOT_ENTRYPOINTS = {
   sharedMaintenanceStartup: "/octogee/scripts/entrypoints/shared-maintenance-startup.ts",
-  hobbyCheckpointGate: "/octogee/scripts/entrypoints/hobby-checkpoint-gate.mjs",
   prestopFlush: "/octogee/scripts/entrypoints/prestop-flush.ts",
   superviseRunner: "/octogee/scripts/entrypoints/supervise-runner.ts",
   userIdentity: "/octogee/scripts/entrypoints/user-identity.ts",

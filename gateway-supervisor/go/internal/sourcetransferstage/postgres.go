@@ -323,3 +323,22 @@ func (h PostgresHandoff) Prepare(ctx context.Context, stage, landing string) err
 	}
 	return h.Current(ctx)
 }
+
+// VerifyRetainedAgent checks the detached local identity without exporting
+// or opening it for writes. The full incoming roster is broker-authorized.
+func (h PostgresHandoff) VerifyRetainedAgent(ctx context.Context, root, id string) error {
+	rows, err := h.roster()
+	if err != nil || rows[id].AgentID != id || id == "" {
+		return errHandoff
+	}
+	sources := []TransferSource{{Cwd: root, Path: filepath.Join("agents", id)}}
+	if _, _, err := AdmitSourceTree(root, h.Slug, sources); err != nil {
+		return err
+	}
+	stores, err := findPortableAgentStores(sources)
+	file := runtimerestore.AgentStorePath(root, id)
+	if err != nil || len(stores) != 1 || stores[0].AgentID != id || filepath.Join(stores[0].SourceAgentDir, agentStoreBasename) != file || !closedAnchor(file) {
+		return errHandoff
+	}
+	return h.verify(ctx, root, file, rows[id])
+}

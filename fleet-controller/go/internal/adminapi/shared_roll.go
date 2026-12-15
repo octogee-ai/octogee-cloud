@@ -112,21 +112,12 @@ func (q peerRecovery) apply(ctx context.Context, tx *platformstate.Store, now in
 			return refuse("target does not serve its assigned users")
 		}
 	}
-	ops, e := tx.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
+	moving, e := migrationInvolves(ctx, tx, q.to)
 	if e != nil {
 		return nil, e
 	}
-	for _, o := range ops {
-		if o.Kind != "migrate-user" {
-			continue
-		}
-		for _, v := range []map[string]any{o.Input, o.UserMigrationV2} {
-			for _, key := range []string{"fromGatewayId", "toGatewayId", "sourceGatewayId", "targetGatewayId"} {
-				if v[key] == q.to {
-					return refuse("an active migration involves the target")
-				}
-			}
-		}
+	if moving {
+		return refuse("an active migration involves the target")
 	}
 	release, e := tx.Gateways.GetRelease(ctx, q.to, q.live)
 	if e != nil {
@@ -151,6 +142,37 @@ func (q peerRecovery) apply(ctx context.Context, tx *platformstate.Store, now in
 	input := map[string]any{"gatewayId": q.to, "targetRelease": next, "imageTag": release.Payload["imageTag"], "imageRepository": release.Payload["imageRepository"], "sharedPeerRollRecovery": q.detail()}
 	e = tx.Journal.CreateOperation(ctx, map[string]any{"id": q.id(), "kind": "rollout", "status": "pending", "origin": "automatic", "createdBy": placementActor, "createdAt": now, "gatewayId": q.to, "input": input, "steps": []any{}})
 	return out, e
+}
+
+func migrationInvolves(ctx context.Context, tx *platformstate.Store, id string) (bool, error) {
+	ops, err := tx.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
+	if err != nil {
+		return false, err
+	}
+	for _, o := range ops {
+		if o.Kind != "migrate-user" {
+			continue
+		}
+		for _, v := range []map[string]any{o.Input, o.UserMigrationV2} {
+			for _, key := range []string{"fromGatewayId", "toGatewayId", "sourceGatewayId", "targetGatewayId"} {
+				if v[key] == id {
+					return true, nil
+				}
+			}
+		}
+	}
+	return false, nil
+}
+
+func refuseSharedReleaseDuringMove(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot) error {
+	if root.GatewayClass != "shared" {
+		return nil
+	}
+	moving, err := migrationInvolves(ctx, tx, root.GatewayID)
+	if err != nil || !moving {
+		return err
+	}
+	return sharedRefusal("migration-in-flight", "an active migration involves the gateway")
 }
 
 // StagedSharedRecovery returns a rollout only when the staged release is an exact copy of the serving release.

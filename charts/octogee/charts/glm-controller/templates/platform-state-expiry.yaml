@@ -43,14 +43,12 @@ spec:
                 readOnlyRootFilesystem: true
                 capabilities:
                   drop: [ALL]
+              {{- $resources := dict "requests" (dict "cpu" "100m" "memory" "128Mi") "limits" (dict "memory" "256Mi") }}
               env:
+                {{- include "octogee.goMemoryLimitEnv" $resources | nindent 16 }}
                 - name: DEPLOYMENT_TARGET_ID
                   value: {{ required "global.deploymentTargetId is required" (.Values.global).deploymentTargetId | quote }}
                 {{- include "octogee.platformStateEnv" . | nindent 16 }}
               resources:
-                requests:
-                  cpu: 100m
-                  memory: 128Mi
-                limits:
-                  memory: 256Mi
+                {{- toYaml $resources | nindent 16 }}
 {{- end }}

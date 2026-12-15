@@ -109,6 +109,15 @@ func (p prewarmAdmission) enqueue(ctx context.Context, tx *platformstate.Store, 
 	if err != nil {
 		return nil, err
 	}
+	if rt != nil && rt.VM["status"] == "TERMINATED" {
+		ok, err := FrozenReturn(ctx, tx, root, rt, owner, now)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return refuse("stopped guest lacks return custody")
+		}
+	}
 	if root.LiveRelease != nil && root.DesiredRelease == *root.LiveRelease {
 		live, err := tx.Gateways.GetRelease(ctx, id, *root.LiveRelease)
 		if err != nil {

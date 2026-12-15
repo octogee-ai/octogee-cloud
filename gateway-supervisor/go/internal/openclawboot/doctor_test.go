@@ -175,7 +175,7 @@ func checkDoctorResult(t *testing.T, home, config string) {
 
 // Exercise the production default (including real SQLite anchors and PostgreSQL
 // queries) with an isolated schema. Only the installed OpenClaw CLI is simulated.
-func TestSourceDoctorBootIntegration(t *testing.T) {
+func TestPostgresSourceDoctorBootIntegration(t *testing.T) {
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("set OCTOGEE_TEST_POSTGRES_DSN for the disposable PostgreSQL fixture")

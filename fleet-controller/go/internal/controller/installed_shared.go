@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"os"
 	"strings"
 	"time"
 
@@ -38,6 +39,9 @@ func (d *deploymentReconciler) installedSharedRelease(ctx context.Context, root 
 		if status := d.liveSharedSoftware(ctx, inst); status != adminapi.SharedInstallationVerified {
 			return status
 		}
+		if confirmedSharedChartChange(opts, obs) {
+			return adminapi.SharedInstallationChartDrifted
+		}
 	}
 	// An unavailable verification or different chart is not evidence of software drift.
 	selection, matched, err := convergence.VerifyObservedSharedRelease(ctx, d.runner, root.GatewayID, opts, true, obs)
@@ -45,6 +49,42 @@ func (d *deploymentReconciler) installedSharedRelease(ctx context.Context, root 
 		return adminapi.SharedInstallationVerified
 	}
 	return adminapi.SharedInstallationUnknown
+}
+
+// Only called after both the rendered and live Deployments match the pinned
+// release. Reconstruct the old receipts with just the chart hash substituted.
+// A changed values overlay or any other intent difference stays unknown.
+func confirmedSharedChartChange(opts helm.UpsertInstanceOpts, obs *helm.SharedInstallationObservation) bool {
+	if obs == nil || obs.SoftwareMatches == nil || !*obs.SoftwareMatches || opts.Replicas == nil {
+		return false
+	}
+	inst := obs.Instance
+	if inst.ChartFingerprint == opts.ChartFingerprint || !runtimeProof.MatchString(inst.ChartFingerprint) ||
+		!runtimeProof.MatchString(opts.ChartFingerprint) || !runtimeProof.MatchString(obs.ManifestDigest) ||
+		inst.SharedRuntimeIntent == nil || inst.SharedRuntimeIntent.HelmRevision < 1 ||
+		inst.Replicas == nil || *inst.Replicas != *opts.Replicas ||
+		inst.ServiceAccountName != opts.ServiceAccountName || inst.ImageProfile != opts.ImageProfile ||
+		inst.Profile != opts.Profile || inst.SizingTier != opts.SizingTier {
+		return false
+	}
+	opts.ChartFingerprint = inst.ChartFingerprint
+	if convergence.GatewayDeploymentIntentFingerprint(opts) != inst.DeploymentIntentFingerprint {
+		return false
+	}
+	var values []byte
+	if opts.ValuesFile != "" {
+		var err error
+		values, err = os.ReadFile(opts.ValuesFile)
+		if err != nil {
+			return false
+		}
+	}
+	intent := helm.SharedRuntimeIntentForValues(helm.SharedRuntimeInputs{
+		GatewayClass: opts.GatewayClass, ImageTag: opts.ImageTag, GatewayEdgeImageTag: opts.GatewayEdgeImageTag,
+		ChartFingerprint: inst.ChartFingerprint, DeploymentIntentFingerprint: inst.DeploymentIntentFingerprint,
+		ValuesFile: opts.ValuesFile,
+	}, values, opts.ValuesFile != "")
+	return intent != "" && intent == inst.SharedRuntimeIntent.Fingerprint
 }
 
 func (d *deploymentReconciler) liveSharedSoftware(ctx context.Context, inst helm.HelmInstance) adminapi.SharedInstallationStatus {

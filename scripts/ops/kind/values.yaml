@@ -122,6 +122,9 @@ glm-controller:
       gcloudProject: kind
       firebaseProjectId: kind
       githubOrg: octogee
+      # Exercise the same threaded Coach delivery as the hosted PWA.
+      mmReplyToMode: "all"
+      mmStreamingMode: "progress"
       mmInternalUrl: http://mattermost.octogee-local.svc.cluster.local:8065
       mmSiteUrl: http://mattermost.octogee-local.svc.cluster.local:8065
       apiPublicUrl: http://localhost:3001

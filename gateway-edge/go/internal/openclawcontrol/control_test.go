@@ -14,6 +14,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/metrics"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/ws"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/configinvariants"
 )
 
 func TestControlPathAllowlistAndPolicyRPC(t *testing.T) {
@@ -27,25 +28,15 @@ func TestControlPathAllowlistAndPolicyRPC(t *testing.T) {
 		t.Fatalf("expected path traversal rejected")
 	}
 
+	invariantEnv := map[string]string{"GATEWAY_CLASS": "isolated", "GATEWAY_ID": "gw-1", "API_PUBLIC_URL": "https://api.example.com", "OPENCLAW_DIR": t.TempDir()}
+	current := map[string]any{}
+	if err := configinvariants.Reconcile(current, func(k string) string { return invariantEnv[k] }); err != nil {
+		t.Fatal(err)
+	}
 	ctx := RpcPolicyContext{
 		InstalledMethods: map[string]bool{"config.patch": true},
-		InvariantContext: InvariantContext{
-			GatewayClass: "isolated",
-			GatewayID:    "gw-1",
-			APIOrigin:    "https://api.example.com",
-		},
-		CurrentConfig: &ConfigSnapshot{
-			Hash: "h1",
-			Raw: map[string]any{
-				"discovery": map[string]any{"mdns": map[string]any{"mode": "off"}},
-				"gateway": map[string]any{
-					"port":      float64(18789),
-					"mode":      "local",
-					"bind":      "lan",
-					"controlUi": map[string]any{"dangerouslyAllowHostHeaderOriginFallback": false},
-				},
-			},
-		},
+		InvariantEnv:     func(k string) string { return invariantEnv[k] },
+		CurrentConfig:    &ConfigSnapshot{Hash: "h1", Raw: current},
 	}
 
 	okDec := EvaluateOpenClawControlRPC(map[string]any{

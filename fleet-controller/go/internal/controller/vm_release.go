@@ -71,7 +71,7 @@ func (d *deploymentReconciler) renderVMRelease(ctx context.Context, root platfor
 		Options: opts, OwnerUID: *root.OwnerUID, BuilderSlug: *root.BuilderSlug, LeaseID: root.Allocation.LeaseID, Generation: root.Allocation.Generation,
 		HomeStorageID: textField(disk, "id"), BridgeIP: bridge, Desktop: spec.Desktop, ServiceAccountEmail: spec.ServiceAccountEmail, ProjectID: d.env["GATEWAY_COMPUTE_PROJECT_ID"],
 		APIHost: d.env["GATEWAY_VM_KUBERNETES_API_HOST"], APIPort: valueOr(d.env["GATEWAY_VM_KUBERNETES_API_PORT"], "443"), CACert: string(cert),
-		Previous: previous, ReadSecret: d.runtimeSecrets(), RenderedAt: d.now().UnixMilli(),
+		Previous: previous, Serving: leaseCurrent(root, user), ReadSecret: d.runtimeSecrets(), RenderedAt: d.now().UnixMilli(),
 	}, rendered)
 }
 

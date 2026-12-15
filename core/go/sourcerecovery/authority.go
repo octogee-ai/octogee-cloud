@@ -173,10 +173,17 @@ func CaptureFor(ctx context.Context, tx *platformstate.Store, r *platformstate.G
 		}
 		allowed := false
 		for _, row := range rows {
-			if row.UID == uid && recoverable(op, row, target) {
-				allowed = true
-				break
+			if row.UID != uid {
+				continue
 			}
+			allowed = recoverable(op, row, target)
+			if !allowed && op.StallPark != nil {
+				allowed, e = parkedPreflight(ctx, tx, op, row, target)
+				if e != nil {
+					return a, e
+				}
+			}
+			break
 		}
 		if !allowed {
 			return a, ErrConflict

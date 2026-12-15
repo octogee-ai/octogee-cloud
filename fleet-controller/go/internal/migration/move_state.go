@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -12,6 +13,7 @@ import (
 )
 
 type MoveState struct {
+	retirement *retirementPlan
 	// Set only for the final check following an acknowledged cluster source
 	// unmount. Never persisted or inferred from an in-progress cleanup step.
 	UnmountedSourcePodUID string
@@ -111,6 +113,9 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 				return state, errScope
 			}
 		case "gce-vm":
+			if pinned, exists := op.Output["nativeCleanupSource"]; exists && (!vmhealth.ReleasedReturnCheckpoint(rt, op) || !reflect.DeepEqual(pinned, nativeSourceIdentity(rt, user))) {
+				return state, errScope
+			}
 			if rt.VMInstance["ownerUid"] != req.UID || rt.VMInstance["builderSlug"] != req.Slug {
 				return state, errScope
 			}
@@ -159,7 +164,11 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 		user.Fences.Migration = nil
 		a.State = "serving"
 	}
-	if !validMoveOwner(req, state.Source, state.Target, *user, *op) {
+	state.retirement, err = checkedRetirement(ctx, tx, *user, *op, req)
+	if err != nil {
+		return state, err
+	}
+	if !validMoveOwner(req, state.Source, state.Target, *user, *op, state.retirement) {
 		return state, errScope
 	}
 	projects, err := tx.Workspaces.ListProjects(ctx, req.Slug)
@@ -326,11 +335,11 @@ func moveGateway(r platformstate.GatewayRoot, in HandoffRequest) bool {
 		return r.OwnerUID == nil && r.BuilderSlug == nil && r.Allocation == nil
 	case "isolated":
 		a := r.Allocation
-		return (r.GatewayID == in.To || r.GatewayID == in.From) && r.OwnerUID != nil && *r.OwnerUID == in.UID && r.BuilderSlug != nil && *r.BuilderSlug == in.Slug && a != nil && a.Kind == "disposable-builder" && a.Generation > 0 && a.ClaimedByUID == in.UID && a.LeaseID != "" && a.EphemeralHomeGiB == nil
+		return r.OwnerUID != nil && *r.OwnerUID == in.UID && r.BuilderSlug != nil && *r.BuilderSlug == in.Slug && a != nil && a.Kind == "disposable-builder" && a.Generation > 0 && a.ClaimedByUID == in.UID && a.LeaseID != "" && a.EphemeralHomeGiB == nil
 	}
 	return false
 }
-func validMoveOwner(in HandoffRequest, source, target platformstate.GatewayRoot, u platformstate.PlatformUserRecord, op platformstate.OperationRecord) bool {
+func validMoveOwner(in HandoffRequest, source, target platformstate.GatewayRoot, u platformstate.PlatformUserRecord, op platformstate.OperationRecord, proof *retirementPlan) bool {
 	l := u.ActivationLease
 	manual := op.Origin != nil && *op.Origin == "operator" && op.Input["source"] == nil && u.OpenClaw.ManagedBy == "operator" && sharedLeaseAvailable(l) && u.Admitted && u.Fences.PendingNativeSchedulerRetirement == nil
 	if in.ReturnInstance != "" && in.ReturnLease == "" {
@@ -347,10 +356,10 @@ func validMoveOwner(in HandoffRequest, source, target platformstate.GatewayRoot,
 		return false
 	}
 	if in.BuilderLease == "" {
-		return target.GatewayClass == "shared" && sharedLeaseAvailable(l)
+		return target.GatewayClass == "shared" && (op.CutoverCommittedAt != nil || sharedLeaseAvailable(l) || l["status"] == "requested")
 	}
 	a := target.Allocation
-	if target.GatewayClass != "isolated" || a == nil || a.LeaseID != in.BuilderLease || !u.Admitted || u.Fences.PendingNativeSchedulerRetirement != nil {
+	if target.GatewayClass != "isolated" || a == nil || a.LeaseID != in.BuilderLease || !u.Admitted || u.Fences.PendingNativeSchedulerRetirement != nil && (proof == nil || op.Input["source"] != "builder-activation-lease") {
 		return false
 	}
 	if manual {

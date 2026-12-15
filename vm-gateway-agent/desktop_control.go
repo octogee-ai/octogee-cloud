@@ -65,10 +65,7 @@ func runDesktopAction(ctx context.Context, client *http.Client, action string) (
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		tail := string(body)
-		if len(tail) > 500 {
-			tail = tail[len(tail)-500:]
-		}
+		tail := lastText(string(body), 500)
 		return nil, &DesktopControlError{
 			Status:  resp.StatusCode,
 			Message: fmt.Sprintf("desktop %s: HTTP %d: %s", action, resp.StatusCode, tail),

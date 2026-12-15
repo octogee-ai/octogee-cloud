@@ -14,7 +14,8 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
-func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platformstate.OperationRecord, src surge.SurgePod) {
+func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platformstate.OperationRecord, pods [2]surge.SurgePod, repaired bool) {
+	src := pods[0]
 	ctx, db := t.Context(), d.store
 	check := func(e error) {
 		t.Helper()
@@ -22,7 +23,10 @@ func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platfor
 			t.Fatal(e)
 		}
 	}
-	const uid, slug = "u-rollback-shared", "back"
+	uid, slug, store := "u-rollback-shared", "back", "bbbbbbbb-0000-0000-0000-000000000004"
+	if repaired {
+		uid, slug, store = "u-repaired-shared", "repaired", "bbbbbbbb-0000-0000-0000-000000000005"
+	}
 	from, to := textField(prior.Input, "fromGatewayId"), textField(prior.Input, "toGatewayId")
 	now := d.now().UnixMilli()
 	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: 1}))
@@ -36,7 +40,7 @@ func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platfor
 	check(db.Gateways.CreateAssignment(ctx, row))
 	check(db.Users.Patch(ctx, uid, map[string]any{"gateway": map[string]any{"gatewayId": from, "gatewayAssignedAt": 1}, "openclaw": map[string]any{"status": "complete"}}, nil))
 	check(db.Users.SetFence(ctx, uid, "migration", map[string]any{"operationId": id, "state": "preparing", "startedAt": now}, "absent"))
-	check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-back-coach", GatewayID: &row.GatewayID, AssignmentEpoch: &row.Epoch, Schema: "agent_back", StoreID: "bbbbbbbb-0000-0000-0000-000000000004", RecordedAt: 1}))
+	check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-" + slug + "-coach", GatewayID: &row.GatewayID, AssignmentEpoch: &row.Epoch, Schema: "agent_" + slug, StoreID: store, RecordedAt: 1}))
 	mounted := false
 	var calls []string
 	d.surge.Transport = registryTransport(func(req *http.Request) (*http.Response, error) {
@@ -100,7 +104,7 @@ func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platfor
 		r := httptest.NewRequest("POST", "/api/admin/operations/"+id+"/retry-shared-rebuild"+query, strings.NewReader(`{"reason":"verified original source restored"}`))
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("X-Internal-Service-Key", "fixture")
-		r.Header.Set("Idempotency-Key", "retry-shared-back")
+		r.Header.Set("Idempotency-Key", "retry-shared-"+slug)
 		rec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rec, r)
 		if rec.Code != status {
@@ -121,6 +125,10 @@ func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platfor
 	heartbeat(to, slug)
 	retry("", 409)
 	heartbeat(to, "neighbor")
+	if repaired {
+		testRepairedSharedRetry(t, d, current, pods, retry)
+		return
+	}
 	retry("?dryRun=true", 200)
 	active, e := db.Journal.ListOperationsForUID(ctx, uid, "", []string{"pending", "running"})
 	check(e)
@@ -182,4 +190,6 @@ func testSharedCompensation(t *testing.T, d *deploymentReconciler, prior platfor
 	if adminapi.VerifySharedRetry(ctx, db, *op, now) == nil {
 		t.Fatal("accepted wrong audit")
 	}
+	// Settle this fixture before exercising recover-source on the same gateway.
+	check(db.Journal.PatchOperation(ctx, child, recoveryMap{"status": "failed", "completedAt": now, "error": "fixture stopped before claim"}, opFence(*op)))
 }

@@ -466,8 +466,7 @@ tokens it remembers keep working.
 ## Talk to the agent
 
 Open the Coach channel in Mattermost and send a message. The agent answers in
-the channel, in one post that it edits as the reply grows. To have it answer in
-a thread instead, set the gateway values `env.mmReplyToMode` (`off`, `first`,
+a thread, as it does in the hosted PWA. To change delivery, set the gateway values `env.mmReplyToMode` (`off`, `first`,
 `all` or `batched`) and `env.mmStreamingMode` (`off`, `partial`, `block` or
 `progress`), which fill OpenClaw's `channels.mattermost.replyToMode` and
 `streaming.mode` when a gateway's config does not set them.
@@ -509,7 +508,11 @@ It adds the shared gateway `shared-a` and the user `lin` if they are missing,
 issues `lin` new passwords, signs in to Mattermost as `lin`, sends one message in
 `lin-coach` and waits up to five minutes for the agent's reply. It then checks
 that the broker recorded a successful model call for `lin` in the platform
-database. It starts its own port-forwards, so it needs none of yours:
+database. Before posting, the check opens the signed-in user’s live Coach
+Activity subscription and waits for readiness. It requires a native run start
+and successful completion for the same prompt as the threaded reply. It allows
+a minute for those events and sends no extra prompt.
+It starts its own port-forwards, so it needs none of yours:
 
 ```bash
 node scripts/ops/kind-agent-round-trip.mjs --state="$STATE" \
@@ -727,7 +730,10 @@ A rebuild with `KIND_NATIVE_PROVISIONER=false` selects the bundled listener.
 
 The two amd64 jobs compile the supervisor target from the same revision
 and replace that executable in the disposable registry's shared and Builder
-images. The installer records their new digests locally. The isolated job
+images. The installer records their new digests locally. This overlay checks the
+exact executable at every mount, including after resume. It rebuilds the
+same selection as the published image. The regular Kind smoke tests the
+unmodified published image. The isolated job
 exercises the full project lifecycle with a teammate. The upgrade job first
 verifies users retained on the previous gateway images, then creates
 `shared-native` and moves a separate user through new gateways on the upgraded

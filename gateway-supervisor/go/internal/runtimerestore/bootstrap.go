@@ -406,9 +406,6 @@ func supportedFreshRuntime(lookup func(string) string) bool {
 	if rt != "cluster" {
 		return false
 	}
-	if slot := lookup("OCTOGEE_CHECKPOINT_SLOT_ID"); slot != "" && slot != lookup("GATEWAY_ID") {
-		return false
-	}
 	return strings.TrimSpace(lookup("GATEWAY_ID")) != "" || lookup("GATEWAY_EPHEMERAL_HOME") == "true"
 }
 

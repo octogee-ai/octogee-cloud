@@ -6,6 +6,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"maps"
 	"net/http"
+	"reflect"
 	"slices"
 )
 
@@ -52,11 +53,13 @@ func (q allocationRequest) prepare(ctx context.Context, deps *ServerDeps, dry bo
 		if !valid || capacity <= 0 || computer["runtime"] != "gce-vm" || profile["sizingTier"] != q.tier || profile["isolation"] != "isolated" {
 			return conflict()
 		}
-		if !dry && !prepared {
+		// A pending scheduler retirement ties the home to a specific guest.
+		// Planning must run the same read-only custody check as preparation.
+		if !prepared && (!dry || u.Fences.PendingNativeSchedulerRetirement != nil) {
 			if deps.VerifyHome == nil {
 				return nil, leaseConflict("home inventory unavailable")
 			}
-			if err := deps.VerifyHome(ctx, *u, capacity); err != nil {
+			if err := deps.VerifyHome(ctx, *u, computer); err != nil {
 				return nil, leaseConflict("home requires storage reconciliation before activation")
 			}
 		}
@@ -75,9 +78,7 @@ func (q allocationRequest) prepare(ctx context.Context, deps *ServerDeps, dry bo
 			if err != nil {
 				return err
 			}
-			c, _ := sizing["computer"].(map[string]any)
-			size, ok := parseJSONNumberInt64(c["homeSizeGiB"])
-			if !ok || size != capacity || sizing["sizingTier"] != q.tier || sizing["isolation"] != "isolated" || c["runtime"] != "gce-vm" {
+			if !reflect.DeepEqual(sizing["computer"], computer) || sizing["sizingTier"] != q.tier || sizing["isolation"] != "isolated" {
 				return errSizingChanged
 			}
 			row, err := tx.Gateways.GetAssignment(ctx, q.source, q.uid)

@@ -53,6 +53,7 @@ type VmDescription struct {
 	InternalIP          string            `json:"internalIp"`
 	ExternalIP          string            `json:"externalIp,omitempty"`
 	Labels              map[string]string `json:"labels,omitempty"`
+	LabelFingerprint    string            `json:"labelFingerprint,omitempty"`
 	Metadata            map[string]string `json:"metadata,omitempty"`
 	MetadataFingerprint string            `json:"metadataFingerprint,omitempty"`
 	LastStartTimestamp  string            `json:"lastStartTimestamp,omitempty"`
@@ -132,6 +133,7 @@ type rawGCEInstance struct {
 	CreationTimestamp  string              `json:"creationTimestamp"`
 	SelfLink           string              `json:"selfLink"`
 	Labels             map[string]string   `json:"labels"`
+	LabelFingerprint   string              `json:"labelFingerprint"`
 	Scheduling         *struct {
 		ProvisioningModel string `json:"provisioningModel"`
 		Preemptible       bool   `json:"preemptible"`
@@ -189,6 +191,7 @@ func (r rawGCEInstance) toDescription(fallbackZone string) *VmDescription {
 		InternalIP:          internalIP,
 		ExternalIP:          externalIP,
 		Labels:              r.Labels,
+		LabelFingerprint:    r.LabelFingerprint,
 		Metadata:            meta,
 		MetadataFingerprint: fingerprint,
 		LastStartTimestamp:  r.LastStartTimestamp,

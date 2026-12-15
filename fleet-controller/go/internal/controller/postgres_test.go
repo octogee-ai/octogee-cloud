@@ -54,7 +54,21 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	t.Run("account-erasure", func(t *testing.T) { testAccountErasure(t, db) })
 	t.Run("retired-vm", func(t *testing.T) { testEraseRetiredVM(t, db) })
 	t.Run("retirement", func(t *testing.T) { testRetirement(t, db) })
-	t.Run("vm", func(t *testing.T) { verifyPostgresVMRelease(t, db) })
+	t.Run("vm", func(t *testing.T) { verifyPostgresVMRelease(t, db, false) })
+	t.Run("cold-vm", func(t *testing.T) {
+		cold := schema + "_cold"
+		_, err := platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: cold, DeploymentTargetID: "fleet-fixture"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_, err := pool.Exec(ctx, "DROP SCHEMA "+cold+" CASCADE")
+			if err != nil {
+				t.Fatal(err)
+			}
+		}()
+		verifyPostgresVMRelease(t, platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: cold}), true)
+	})
 	now := time.Now()
 	d := deploymentReconciler{store: db, now: func() time.Time { return now }}
 	from, to := "shared-a", "shared-b"
@@ -116,7 +130,7 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	leaderAt := oldClaim + 1
 	_, err = loops.ResumeOrphanedOperations(ctx, loops.ResumeOrphanedDeps{Store: db, ControllerStartedAt: leaderAt})
 	check(err)
-	_, err = loops.RunStuckOpReaperTick(ctx, loops.ReaperDeps{Store: db, Now: func() time.Time { return time.UnixMilli(leaderAt).Add(time.Hour) }})
+	_, err = loops.RunStuckOpReaperTick(ctx, loops.ReaperDeps{Store: db, Now: func() time.Time { return time.UnixMilli(leaderAt).Add(14 * time.Minute) }})
 	check(err)
 	op, err = db.Journal.GetOperation(ctx, opID)
 	check(err)
@@ -363,7 +377,10 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	}
 	check(db.Journal.PatchOperation(ctx, moveID, map[string]any{"status": "succeeded", "completedAt": 105}, &platformstate.OperationFence{Revision: moveOp.Revision}))
 	t.Run("lease transitions", func(t *testing.T) { verifyPostgresLeases(t, &d, uid) })
-	t.Run("shared-moves", func(t *testing.T) { testSharedMoves(t, db) })
+	t.Run("shared-moves", func(t *testing.T) { testSharedMoves(t, db, false) })
+	t.Run("legacy-builder", func(t *testing.T) { testSharedMoves(t, db, true) })
+	t.Run("deletion-during-move", func(t *testing.T) { testDeletionDuringMove(t, db) })
+	t.Run("deletion-with-queued-move", func(t *testing.T) { testDeletionWithQueuedMove(t, db) })
 	check(db.Config.PatchOrchestrator(ctx, map[string]any{"sharedGatewayAutoscaling": map[string]any{"enabled": true, "buildersPerGateway": 8}}, ""))
 	t.Run("shared-scaler", func(t *testing.T) { testSharedScaler(t, db) })
 	t.Run("shared-admin", func(t *testing.T) { testSharedAdmin(t, db) })

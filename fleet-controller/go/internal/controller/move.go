@@ -176,7 +176,14 @@ func (d *deploymentReconciler) checkMoveEndpoint(ctx context.Context, id string,
 	}
 	tag, _, _ := strings.Cut(pod.Image, "@")
 	tag = tag[strings.LastIndex(tag, ":")+1:]
-	if h.Status != "ready" || !h.HandoffReleased || h.Version != tag && !strings.HasSuffix(pod.Image, ":"+h.Version) || slices.ContainsFunc(rows, func(a platformstate.GatewayAssignment) bool { return a.State != "serving" }) {
+	versionOK := h.Version == tag || strings.HasSuffix(pod.Image, ":"+h.Version)
+	if !versionOK && source != nil && source.Request.From == id && source.Source.DesiredStatus == "draining" && h.StartedAt > 0 {
+		versionOK, err = d.drainingSourceVersion(ctx, source.Source, pod, h.Version)
+		if err != nil {
+			return err
+		}
+	}
+	if h.Status != "ready" || !h.HandoffReleased || !versionOK || slices.ContainsFunc(rows, func(a platformstate.GatewayAssignment) bool { return a.State != "serving" }) {
 		return errors.New("shared migration endpoint not settled")
 	}
 	if !(&sharedSession{rows: rows}).exactRoster(h.MountedCustomers) {
@@ -274,6 +281,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 	if src.UID == dst.UID || src.PodIP == dst.PodIP || src.GatewayContainerID == dst.GatewayContainerID {
 		return errors.New("shared endpoints overlap")
 	}
+	repaired := op.Input["sharedSourceRepairId"] != nil
 	measured := false
 	lastVMRevision := ""
 	held := false
@@ -293,7 +301,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 				if rt == nil || rt.VM["instanceId"] != s.Request.ReturnInstance || rt.VM["internalIp"] != src.PodIP || rt.VMInstance["ownerUid"] != s.Request.UID || rt.VMInstance["builderSlug"] != s.Request.Slug {
 					return errors.New("committed guest changed")
 				}
-				if s.Source.DesiredStatus == "paused" && rt.VM["status"] != "SUSPENDED" {
+				if s.Source.DesiredStatus == "paused" && !vmhealth.ReturnParkMatches(rt, &s.Operation, &s.User) {
 					return errors.New("native return writer still running")
 				}
 			} else if s.Request.ReturnLease != "" && s.Request.ReturnInstance == "" && pair.root.GatewayID == from {
@@ -382,7 +390,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 			if shared == nil || isolated == nil || !adminapi.SameGuestImages(shared.Payload, isolated.Payload) {
 				return errors.New("isolated release differs from shared guest family")
 			}
-		} else if different && !measured {
+		} else if (different || repaired && s.Operation.Status == "pending") && !measured {
 			if err := d.measureSharedPair(ctx, s, src, dst); err != nil {
 				return err
 			}
@@ -391,11 +399,19 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 		return nil
 	}
 	if op.Status == "pending" {
-		// An audited rollback retry must never fall through to an ordinary live handoff.
+		// Only a verified recover-source child may switch from a durable
+		// rebuild to a live handoff. Never fall back on a failed comparison.
 		retry := op.Input["sharedRebuildRetryOf"] != nil || op.Input["sharedRebuildRetryAuditId"] != nil
-		if err := check(ctx, initial); err != nil || retry {
-			if err == nil {
-				return errSharedSelection
+		if repaired {
+			if err := d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.verify-repaired-retry", ReadOnly: true}, func(tx *platformstate.Store) error {
+				return verifyRepairedRetry(ctx, tx, initial, src, dst, d.now().UnixMilli())
+			}); err != nil {
+				return err
+			}
+		}
+		if err := check(ctx, initial); err != nil {
+			if repaired {
+				return err
 			}
 			if !automaticSharedPolicy(initial) || (!errors.Is(err, migration.ErrRuntimeDifferent) && !errors.Is(err, migration.ErrRuntimeBudget)) {
 				return err
@@ -415,6 +431,9 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 				return nil
 			})
 		}
+		if retry && !repaired {
+			return errSharedSelection
+		}
 		if err := d.checkMoveRoster(ctx, from, src, &initial); err != nil {
 			return err
 		}
@@ -424,7 +443,12 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 			}
 		}
 	}
-	sm := migration.SharedMove{ProveReplacement: func(ctx context.Context, state migration.MoveState, prior surge.SurgePod) error {
+	if err := d.privateCoachCompatibility(ctx, initial, src, dst); err != nil {
+		return err
+	}
+	sm := migration.SharedMove{VM: d.vm, VerifyRetry: func(ctx context.Context, tx *platformstate.Store, s migration.MoveState, now int64) error {
+		return verifyRepairedRetry(ctx, tx, s, src, dst, now)
+	}, ProveReplacement: func(ctx context.Context, state migration.MoveState, prior surge.SurgePod) error {
 		if state.Request.To != to || state.Target.GatewayClass != "shared" || !controllerName.MatchString(prior.Name) {
 			return errors.New("invalid old destination")
 		}
@@ -558,7 +582,7 @@ func (d *deploymentReconciler) isolatedEndpoint(ctx context.Context, root platfo
 	return surge.SurgePod{UID: name, Name: name, PodIP: ip, Ready: true, GatewayContainerRunning: true, Image: textField(image, "imageRepository") + ":" + textField(image, "imageTag"), ObservedGatewayImage: gateway, ObservedEdgeImage: edge, GatewayContainerID: name + "/gateway", EdgeContainerID: name + "/gateway-edge"}, nil
 }
 
-func (d *deploymentReconciler) parkReturnedVM(ctx context.Context, s migration.MoveState, check func(context.Context) error) error {
+func (d *deploymentReconciler) parkReturnedVM(ctx context.Context, s migration.MoveState, stop *compute.GuestDisks, check func(context.Context) error) error {
 	in := s.Request
 	refuse := errors.New("native return guest authority changed")
 	if in.ReturnLease == "" || in.ReturnInstance == "" || s.Operation.CutoverCommittedAt == nil || s.Source.DesiredStatus != "running" || s.Assignment.State != "serving" || s.Assignment.GatewayID != in.To || check == nil {
@@ -568,14 +592,17 @@ func (d *deploymentReconciler) parkReturnedVM(ctx context.Context, s migration.M
 	if err != nil {
 		return err
 	}
-	if rt == nil || rt.VM["instanceId"] != in.ReturnInstance || rt.VMHome["returnOperationId"] != nil || rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || number(rt.VMHome["checkpointAcknowledgedAt"]) != *s.Operation.CutoverCommittedAt || nestedMap(rt.VMHome, "lastCheckpoint")["instanceId"] != in.ReturnInstance || number(nestedMap(rt.VMHome, "lastCheckpoint")["completedAt"]) < *s.Operation.CutoverCommittedAt {
+	if !vmhealth.ReleasedReturnCheckpoint(rt, &s.Operation) || rt.VM["instanceId"] != in.ReturnInstance {
 		return refuse
 	}
 	vm, err := operateVM(ctx, d.vm, s.Source, *rt, "observe", nil)
 	if err != nil {
 		return err
 	}
-	if vm.Status != "SUSPENDED" && vm.Status != "RUNNING" {
+	if rt.VMInstance["ownerUid"] != in.UID || rt.VMInstance["builderSlug"] != in.Slug || number(rt.VMInstance["replicas"]) != 1 || rt.VMStopOnPark != nil || rt.VMHome["durableRebuildCandidate"] != nil || rt.VMHome["durableRebuildRetiredHome"] != nil {
+		return refuse
+	}
+	if vm.Status != "SUSPENDED" && vm.Status != "RUNNING" && !(stop != nil && vm.Status == "TERMINATED") {
 		return refuse
 	}
 	verifier, ok := d.vm.(diskVerifier)
@@ -586,13 +613,22 @@ func (d *deploymentReconciler) parkReturnedVM(ctx context.Context, s migration.M
 	if err != nil {
 		return err
 	}
-	if proof.Home["id"] == nil || proof.Home["id"] != s.User.Home.HomeDisk["id"] || proof.Home["source"] != s.User.Home.HomeDisk["source"] {
+	if !guestID.MatchString(textField(proof.Home, "id")) || textField(proof.Home, "source") == "" || proof.Home["id"] != s.User.Home.HomeDisk["id"] || proof.Home["source"] != s.User.Home.HomeDisk["source"] {
 		return refuse
 	}
 	if err := check(ctx); err != nil {
 		return err
 	}
-	if vm.Status == "RUNNING" {
+	if stop != nil {
+		if !guestID.MatchString(proof.BootDiskID) || !guestID.MatchString(proof.BootImageID) {
+			return refuse
+		}
+		if vm.Status != "TERMINATED" {
+			if err := d.vm.Stop(ctx, vm.Zone, vm.Name); err != nil {
+				return err
+			}
+		}
+	} else if vm.Status == "RUNNING" {
 		if err := d.vm.Suspend(ctx, vm.Zone, vm.Name); err != nil {
 			return err
 		}
@@ -601,7 +637,19 @@ func (d *deploymentReconciler) parkReturnedVM(ctx context.Context, s migration.M
 	if err != nil {
 		return err
 	}
-	if vm.Status != "SUSPENDED" {
+	if stop != nil {
+		if vm.Status != "TERMINATED" {
+			return errors.New("waiting for VM stop")
+		}
+		after, err := verifier.VerifiedGuestDisks(ctx, *vm, in.UID, in.From)
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(after, proof) {
+			return refuse
+		}
+		*stop = after
+	} else if vm.Status != "SUSPENDED" {
 		return errors.New("waiting for VM suspension")
 	}
 	return check(ctx)

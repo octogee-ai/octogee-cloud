@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"reflect"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
@@ -12,11 +13,30 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
 
+// Include the boot disk in the return proof even when there was no previous
+// prewarm, and keep the same pin across failed installations and retries.
+func (d *deploymentReconciler) verifyStoppedDisks(ctx context.Context, owner *platformstate.PlatformUserRecord, proof compute.GuestDisks) error {
+	id := textField(owner.Fences.PendingNativeSchedulerRetirement, "returnOperationId")
+	op, err := d.store.Journal.GetOperation(ctx, id)
+	if err != nil {
+		return err
+	}
+	if op != nil && value(op.InputUID) == owner.UID && op.Status == "succeeded" {
+		park := nestedMap(op.Output, "nativeSourcePark")
+		if park["parked"] == "stopped" && park["bootDiskId"] == proof.BootDiskID && park["bootImageId"] == proof.BootImageID &&
+			park["homeDiskId"] == proof.Home["id"] && park["homeDiskSource"] == proof.Home["source"] {
+			return nil
+		}
+	}
+	return errors.New("stopped return disks changed")
+}
+
 func (d *deploymentReconciler) wakeRetained(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, vm *compute.VmDescription, owner *platformstate.PlatformUserRecord) error {
 	id, uid := root.GatewayID, value(root.OwnerUID)
 	refuse := errors.New("retained guest custody changed before resumption")
 	verifier, ok := d.vm.(diskVerifier)
-	if !ok || !adminapi.ParkedCandidate(&root, owner, uid) || checkVMStorage(root, owner) != nil || owner.Home.HomeDisk == nil || rt.VM["status"] != "SUSPENDED" || rt.VMInstance["ownerUid"] != uid || rt.VMInstance["builderSlug"] != value(owner.Slug) || rt.VMStopOnPark != nil || vm.Status != "SUSPENDED" && vm.Status != "RUNNING" {
+	stopped := rt.VM["status"] == "TERMINATED" && rt.VM["stopReason"] == "idle"
+	if !ok || !adminapi.ParkedCandidate(&root, owner, uid) || checkVMStorage(root, owner) != nil || owner.Home.HomeDisk == nil || !stopped && rt.VM["status"] != "SUSPENDED" || rt.VMInstance["ownerUid"] != uid || rt.VMInstance["builderSlug"] != value(owner.Slug) || rt.VMStopOnPark != nil || vm.Status != rt.VM["status"] && vm.Status != "RUNNING" {
 		return refuse
 	}
 	f := owner.Fences
@@ -44,6 +64,11 @@ func (d *deploymentReconciler) wakeRetained(ctx context.Context, root platformst
 	}
 	if !guestID.MatchString(proof.BootDiskID) || !guestID.MatchString(proof.BootImageID) || !guestID.MatchString(textField(proof.Home, "id")) || proof.Home["id"] != owner.Home.HomeDisk["id"] || proof.Home["source"] != owner.Home.HomeDisk["source"] {
 		return refuse
+	}
+	if stopped {
+		if err := d.verifyStoppedDisks(ctx, owner, proof); err != nil {
+			return err
+		}
 	}
 	history, err := d.store.Journal.ListOperationsForUID(ctx, uid, "prewarm-gateway", []string{"succeeded"})
 	if err != nil {
@@ -82,8 +107,16 @@ func (d *deploymentReconciler) wakeRetained(ctx context.Context, root platformst
 	if err := verifyPinnedBundle(root, bundle, rel, bridge); err != nil {
 		return err
 	}
-	guard := func(ctx context.Context, stage bool) error {
-		return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "gateway-runtime.wake-retained", ReadOnly: !stage}, func(tx *platformstate.Store) error {
+	// Resume may finish before the controller records its observation. In
+	// that case require the already staged bundle for this exact allocation.
+	if vm.Status == "RUNNING" {
+		bundle["renderedAt"] = previous["renderedAt"]
+		if helm.CanonicalFingerprint(previous) != helm.CanonicalFingerprint(bundle) {
+			return refuse
+		}
+	}
+	guard := func(ctx context.Context, stage bool, observed *compute.VmDescription) error {
+		return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "gateway-runtime.wake-retained", ReadOnly: !stage && observed == nil}, func(tx *platformstate.Store) error {
 			current, err := tx.Gateways.GetRoot(ctx, id)
 			if err != nil {
 				return err
@@ -96,10 +129,13 @@ func (d *deploymentReconciler) wakeRetained(ctx context.Context, root platformst
 			if err != nil {
 				return err
 			}
-			if current == nil || current.Revision != root.Revision || user == nil || user.Revision != owner.Revision || live == nil || live.Revision != rt.Revision {
+			if current == nil || current.Revision != root.Revision || user == nil || user.Revision != owner.Revision || live == nil {
 				return refuse
 			}
-			if vmhealth.BootRecoveryBlocked(live) {
+			if live.Revision != rt.Revision && (observed == nil || !sameWakeCustody(*rt, *live, root.Allocation.Generation)) {
+				return refuse
+			}
+			if stopped || vmhealth.BootRecoveryBlocked(live) {
 				ok, err := adminapi.FrozenReturn(ctx, tx, current, live, user, d.now().UnixMilli())
 				if err != nil {
 					return err
@@ -135,19 +171,66 @@ func (d *deploymentReconciler) wakeRetained(ctx context.Context, root platformst
 			if helm.CanonicalFingerprint(stored) != helm.CanonicalFingerprint(bundle) {
 				return refuse
 			}
+			if observed != nil {
+				return d.recordObservedVM(ctx, tx, root, live, observed, "start")
+			}
 			return nil
 		})
 	}
-	if err := guard(ctx, true); err != nil {
+	if vm.Status == "RUNNING" {
+		// Re-read after disk and chart verification. A retry must not turn
+		// an interrupted observation into a second provider start.
+		latest, err := operateVM(ctx, d.vm, root, *rt, "observe", nil)
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(vm, latest) {
+			return refuse
+		}
+		return guard(ctx, false, latest)
+	}
+	if err := guard(ctx, true, nil); err != nil {
 		return err
 	}
-	check := func(ctx context.Context) error { return guard(ctx, false) }
+	check := func(ctx context.Context) error { return guard(ctx, false, nil) }
 	started, err := operateVM(ctx, d.vm, root, *rt, "start", check)
 	if err != nil {
 		return err
 	}
-	if err := check(ctx); err != nil {
+	if surge.ImmutableImage(started.Metadata["gateway-image"]) != desired {
+		return refuse
+	}
+	after, err := verifier.VerifiedGuestDisks(ctx, *started, uid, id)
+	if err != nil {
 		return err
 	}
-	return d.recordVM(ctx, root, started, "start")
+	if !reflect.DeepEqual(after, proof) {
+		return refuse
+	}
+	return guard(ctx, false, started)
+}
+
+// A boot heartbeat can win the race with the provider's resume response.
+// Only the final power observation may absorb it. All admission checks
+// before the provider call still require the exact registry revision.
+func sameWakeCustody(before, live platformstate.FleetRegistryRecord, generation int) bool {
+	if raw := live.Heartbeat["configuredBuilder"]; raw != nil && !reflect.DeepEqual(raw, before.Heartbeat["configuredBuilder"]) {
+		claim := nestedMap(live.Heartbeat, "configuredBuilder")
+		if claim["state"] != "claimed" || number(claim["generation"]) != int64(generation) {
+			return false
+		}
+	}
+	if nestedMap(live.Heartbeat, "openclawProcess")["migrationId"] != nil {
+		return false
+	}
+	for _, key := range []string{"mountedCustomers", "migratingIn"} {
+		if items, ok := live.Heartbeat[key].([]any); live.Heartbeat[key] != nil && (!ok || len(items) != 0) {
+			return false
+		}
+	}
+	if number(live.Heartbeat["lastHeartbeatAt"]) <= number(before.Heartbeat["lastHeartbeatAt"]) {
+		return false
+	}
+	before.Revision, before.Heartbeat = live.Revision, live.Heartbeat
+	return reflect.DeepEqual(before, live)
 }

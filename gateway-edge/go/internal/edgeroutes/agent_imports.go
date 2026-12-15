@@ -23,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/workspace"
 )
 
@@ -61,6 +62,7 @@ var AgentImportErrorStatus = map[string]int{
 	"invalid_git_head":                422,
 	"invalid_git_tree":                422,
 	"git_command_failed":              422,
+	"unsafe_workspace_repository":     422,
 	"git_source_invalid":              422,
 	"git_lfs_unsupported":             422,
 	"invalid_config_artifact":         422,
@@ -121,7 +123,7 @@ func publicFindings(raw []SecretFinding) []SecretFinding {
 	}
 	out := make([]SecretFinding, 0, len(raw))
 	for _, f := range raw {
-		if !findingRuleRe.MatchString(f.RuleID) || len(f.Path) > 2048 || containsControlChars(f.Path) {
+		if !findingRuleRe.MatchString(f.RuleID) || jstext.Length(f.Path) > 2048 || containsControlChars(f.Path) {
 			return nil
 		}
 		if f.Commit != nil && !gitSHARe.MatchString(*f.Commit) {
@@ -240,7 +242,7 @@ func RunGitleaksScan(ctx context.Context, repoDir string, cfg GitleaksRunnerConf
 	for _, item := range raw[:limit] {
 		ruleID, rok := item["RuleID"].(string)
 		file, fok := item["File"].(string)
-		if !rok || !findingRuleRe.MatchString(ruleID) || !fok || len(file) > 2048 || containsControlChars(file) {
+		if !rok || !findingRuleRe.MatchString(ruleID) || !fok || jstext.Length(file) > 2048 || containsControlChars(file) {
 			return nil, &AgentImportError{Code: "secret_scan_failed", Message: "secret scanner finding is invalid"}
 		}
 		var commitPtr *string
@@ -299,6 +301,10 @@ type httpAgentImportStore struct {
 }
 
 func (s *httpAgentImportStore) request(ctx context.Context, method, pathname string, headers map[string]string, body []byte) (*http.Response, error) {
+	return s.send(ctx, method, pathname, headers, bytesBody(body), int64(len(body)))
+}
+
+func (s *httpAgentImportStore) send(ctx context.Context, method, pathname string, headers map[string]string, body func() (io.ReadCloser, error), size int64) (*http.Response, error) {
 	hdr := map[string]string{"authorization": s.authorization}
 	for k, v := range headers {
 		hdr[k] = v
@@ -311,11 +317,14 @@ func (s *httpAgentImportStore) request(ctx context.Context, method, pathname str
 			client.Timeout = 120 * time.Second
 		}
 	}
-	return doInternalRequest(ctx, &client, method, s.baseURL+"/internal/agent-imports"+pathname, hdr, body, s.tokenPath, true, s.getenv)
+	return doInternalStream(ctx, &client, method, s.baseURL+"/internal/agent-imports"+pathname, hdr, body, size, s.tokenPath, true, s.getenv)
 }
 
 func (s *httpAgentImportStore) jsonRequest(ctx context.Context, method, pathname string, headers map[string]string, body []byte) (any, error) {
-	resp, err := s.request(ctx, method, pathname, headers, body)
+	return brokerJSON(s.request(ctx, method, pathname, headers, body))
+}
+
+func brokerJSON(resp *http.Response, err error) (any, error) {
 	if err != nil {
 		return nil, err
 	}

@@ -352,6 +352,10 @@ func NewComputeHTTPClient(projectID string, tp TokenProvider, rt http.RoundTripp
 }
 
 func (c *ComputeHTTPClient) doJSON(ctx context.Context, beta bool, method, relPath string, body any, out any) error {
+	return c.doJSONStatus(ctx, beta, method, relPath, body, out, 0)
+}
+
+func (c *ComputeHTTPClient) doJSONStatus(ctx context.Context, beta bool, method, relPath string, body any, out any, want int) error {
 	base := c.V1BaseURL
 	if beta {
 		base = c.BetaBaseURL
@@ -416,6 +420,9 @@ func (c *ComputeHTTPClient) doJSON(ctx context.Context, beta bool, method, relPa
 			Message:    errPayload.Error.Message,
 			Body:       string(respBody),
 		}
+	}
+	if want != 0 && resp.StatusCode != want {
+		return fmt.Errorf("unexpected Compute API response status %d, want %d", resp.StatusCode, want)
 	}
 	if out != nil && len(respBody) > 0 {
 		if err := json.Unmarshal(respBody, out); err != nil {

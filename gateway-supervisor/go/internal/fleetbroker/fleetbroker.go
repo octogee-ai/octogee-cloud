@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/jstext"
 )
 
 const (
@@ -238,10 +239,7 @@ func tenantDenialReason(body string) string {
 
 func brokerHTTPError(routePath string, resp *http.Response, redactErrorBody bool) *HTTPError {
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	snippet := string(raw)
-	if len(snippet) > 300 {
-		snippet = snippet[:300]
-	}
+	snippet := jstext.Truncate(string(raw), 300)
 	msg := fmt.Sprintf("fleet-broker POST %s → %d %s", routePath, resp.StatusCode, snippet)
 	if redactErrorBody {
 		msg = fmt.Sprintf("fleet-broker POST %s → %d", routePath, resp.StatusCode)
@@ -356,8 +354,9 @@ func (c *Client) postNoContent(ctx context.Context, routePath string, body any, 
 }
 
 type BuilderIdentityOptions struct {
-	NativeBoot         bool
-	DurableRebuildHeld bool
+	CompletedTargetMigrationID string
+	NativeBoot                 bool
+	DurableRebuildHeld         bool
 }
 
 func (c *Client) BuilderIdentity(ctx context.Context, opts BuilderIdentityOptions) (*identity.UserIdentity, error) {
@@ -368,6 +367,9 @@ func (c *Client) BuilderIdentity(ctx context.Context, opts BuilderIdentityOption
 	reqBody := map[string]any{"gatewayId": c.gatewayID}
 	if opts.NativeBoot {
 		reqBody["nativeBoot"] = true
+		if opts.CompletedTargetMigrationID != "" {
+			reqBody["completedTargetMigrationId"] = opts.CompletedTargetMigrationID
+		}
 	}
 	if opts.DurableRebuildHeld {
 		reqBody["durableRebuildHeld"] = true
@@ -965,6 +967,7 @@ type AgentAnchorMigration struct {
 }
 
 type AgentAnchorsResponse struct {
+	MattermostUserID         string                 `json:"mattermostUserId,omitempty"`
 	ArchivedAgentIDs         []string               `json:"archivedAgentIds,omitempty"`
 	FreshRuntimeStoreState   string                 `json:"freshRuntimeStoreState,omitempty"`
 	SourceAnchorFingerprints []string               `json:"sourceAnchorFingerprints,omitempty"`
@@ -1250,10 +1253,7 @@ func (c *Client) ReleaseGitKey(ctx context.Context, slug, publicKey string) (str
 	if resp.StatusCode == http.StatusNotFound && namesBrokerError(raw, "not_found") {
 		return "unknown-user", nil
 	}
-	snippet := string(raw)
-	if len(snippet) > 300 {
-		snippet = snippet[:300]
-	}
+	snippet := jstext.Truncate(string(raw), 300)
 	return "", &HTTPError{
 		Message: fmt.Sprintf("fleet-broker POST %s → %d %s", routePath, resp.StatusCode, snippet),
 		Status:  resp.StatusCode,

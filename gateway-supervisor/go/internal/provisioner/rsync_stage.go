@@ -3,6 +3,7 @@ package provisioner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -14,6 +15,8 @@ import (
 )
 
 var errRefuseStage = errors.New("unsupported or unsafe staged import")
+
+var errSharedAccountAllowlist = fmt.Errorf("%w: Mattermost account has no valid user allowlist", errRefuseStage)
 
 // A pre-copy must never expose agent databases or announce mount completion.
 // Leave existing user directories and live agent stores untouched.
@@ -76,11 +79,18 @@ func checkedImportRoots(s *rsyncImportSession) ([]string, error) {
 	return slices.DeleteFunc(parents, func(p string) bool { return !present[p] }), nil
 }
 
-func (m *MigrationHTTPState) installReceived(ctx context.Context, s *rsyncImportSession) error {
+func (m *MigrationHTTPState) installReceived(ctx context.Context, s *rsyncImportSession) (result error) {
+	phase := "precopy-roots"
+	defer func() { m.syncFailure(phase, result) }()
 	parents, err := checkedImportRoots(s)
 	if err != nil {
 		return err
 	}
+	phase = "precopy-retained"
+	if retained, err := m.retainCheckout(ctx, s, &phase); err != nil || retained {
+		return err
+	}
+	phase = "precopy-copy"
 	scratch, err := os.MkdirTemp(m.OpenClawDir, ".transfer-")
 	if err != nil {
 		return err
@@ -95,10 +105,12 @@ func (m *MigrationHTTPState) installReceived(ctx context.Context, s *rsyncImport
 		if fi, err := os.Lstat(root); err != nil || !fi.IsDir() {
 			return errRefuseStage
 		}
+		phase = "precopy-existing"
 		rel := filepath.Join(parent, s.slug)
 		if _, err := os.Lstat(filepath.Join(m.OpenClawDir, rel)); !os.IsNotExist(err) {
 			return errRefuseStage
 		}
+		phase = "precopy-copy"
 		paths = append(paths, rel)
 		dst := filepath.Join(scratch, rel)
 		if err := os.MkdirAll(dst, 0700); err != nil {
@@ -124,6 +136,7 @@ func (m *MigrationHTTPState) installReceived(ctx context.Context, s *rsyncImport
 	if !m.sessionCurrent(ctx, s) {
 		return errRefuseStage
 	}
+	phase = "precopy-proof"
 	var proof preCopyProof
 	if s.mode == "pre" {
 		proof, err = m.preCopyReceipt(ctx, scratch, s.transferScope)
@@ -138,6 +151,7 @@ func (m *MigrationHTTPState) installReceived(ctx context.Context, s *rsyncImport
 			return err
 		}
 	}
+	phase = "precopy-authority"
 	if err := m.noteIncoming(ctx, s, scratch, paths, &proof); err != nil {
 		return err
 	}
@@ -147,6 +161,7 @@ func (m *MigrationHTTPState) installReceived(ctx context.Context, s *rsyncImport
 	if s.mode == "keys" && m.Lifecycle.Gitea != nil {
 		m.Lifecycle.Gitea.ClearCachedHTTPToken(s.slug)
 	}
+	phase = "precopy-install"
 	for i, rel := range paths {
 		if err := os.Rename(filepath.Join(scratch, rel), filepath.Join(m.OpenClawDir, rel)); err != nil {
 			// Roll back just-published metadata if the workspace could not be installed.

@@ -16,6 +16,11 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/heartbeat"
 )
 
+func (c *SurgeRuntimeClient) ReadPrivateCoach(ctx context.Context, pod SurgePod, gatewayID, slug string) (*bool, error) {
+	reader := heartbeat.FleetStateClient{PrivateKey: c.PrivateKey, Now: c.Now, Transport: c.Transport}
+	return reader.ReadPrivateProjectAgentWorkspace(ctx, c.podBaseURL(pod), gatewayID, pod.UID, slug)
+}
+
 func (c *SurgeRuntimeClient) ReadPodHealth(ctx context.Context, pod SurgePod, gatewayID string) (*SurgePodHealth, error) {
 	return c.readPodHealth(ctx, MoveEndpoint{Pod: pod, GatewayID: gatewayID}, 0)
 }

@@ -55,6 +55,7 @@ spec:
             - name: http
               containerPort: {{ .Values.port }}
           env:
+            {{- include "octogee.goMemoryLimitEnv" .Values.resources | nindent 12 }}
             - name: NATIVE_SHARED_CONTEXT_WORKER_IMAGE
               value: "{{ .Values.image.repository }}:{{ .Values.image.tag }}@{{ .Values.image.digest }}"
             - name: LOG_LEVEL
@@ -192,7 +193,14 @@ spec:
             - name: PRODUCT_EVENTS_WEBHOOK_URL
               value: {{ . | quote }}
             {{- end }}
-            {{- if or .Values.productEventsTestNamespace .Values.productEventsTestClusterIP }}
+            {{- if .Values.productEventsProdClusterIP }}
+            {{- $origin := "http://octogee-product-api.octogee.svc.cluster.local:3002" }}
+            {{- if or .Values.productEventsTestNamespace .Values.productEventsTestClusterIP (ne .Release.Namespace "octogee") (ne .Values.productEventsWebhookUrl $origin) }}
+            {{- fail "Product event pins require the matching PROD deployment and internal service" }}
+            {{- end }}
+            - name: PRODUCT_EVENTS_PROD_CLUSTER_IP
+              value: {{ .Values.productEventsProdClusterIP | quote }}
+            {{- else if or .Values.productEventsTestNamespace .Values.productEventsTestClusterIP }}
             {{- $service := "octogee-product-api" }}
             {{- $namespace := required "productEventsTestNamespace is required with productEventsTestClusterIP" .Values.productEventsTestNamespace }}
             {{- $origin := printf "http://%s.%s.svc.cluster.local:3002" $service $namespace }}

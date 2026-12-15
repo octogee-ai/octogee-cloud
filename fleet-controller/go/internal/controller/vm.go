@@ -127,45 +127,49 @@ func (d *deploymentReconciler) recordVM(ctx context.Context, root platformstate.
 		if err != nil {
 			return err
 		}
-		if rt == nil || value(rt.Runtime) != "gce-vm" || rt.VM["instanceId"] != vm.ID || rt.VM["instanceName"] != vm.Name || rt.VM["zone"] != vm.Zone {
-			return errors.New("VM registry ownership changed")
+		return d.recordObservedVM(ctx, tx, root, rt, vm, action)
+	})
+}
+
+func (d *deploymentReconciler) recordObservedVM(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, vm *compute.VmDescription, action string) error {
+	if rt == nil || value(rt.Runtime) != "gce-vm" || rt.VM["instanceId"] != vm.ID || rt.VM["instanceName"] != vm.Name || rt.VM["zone"] != vm.Zone {
+		return errors.New("VM registry ownership changed")
+	}
+	state := maps.Clone(rt.VM)
+	state["status"], state["internalIp"], state["provisioningModel"] = vm.Status, vm.InternalIP, string(vm.ProvisioningModel)
+	if vm.LastStartTimestamp != "" {
+		started, err := time.Parse(time.RFC3339Nano, vm.LastStartTimestamp)
+		if err != nil {
+			return err
 		}
-		state := maps.Clone(rt.VM)
-		state["status"], state["internalIp"], state["provisioningModel"] = vm.Status, vm.InternalIP, string(vm.ProvisioningModel)
-		if vm.LastStartTimestamp != "" {
-			started, err := time.Parse(time.RFC3339Nano, vm.LastStartTimestamp)
-			if err != nil {
-				return err
-			}
-			state["startedAt"] = float64(started.UnixMilli())
-		}
-		switch action {
-		case "observe":
-			if vm.Status == "RUNNING" && state["stopReason"] == "preempted" {
-				state["stopReason"] = nil
-			}
-		case "preempted":
-			if !activeVMStopped(root, rt, vm) {
-				return errors.New("VM preemption superseded")
-			}
-			state["stopReason"] = "preempted"
-		case "stop":
-			state["stopReason"] = "operator"
-		case "start":
+		state["startedAt"] = float64(started.UnixMilli())
+	}
+	switch action {
+	case "observe":
+		if vm.Status == "RUNNING" && state["stopReason"] == "preempted" {
 			state["stopReason"] = nil
 		}
-		patch := map[string]any{"vm": state}
-		if action == "start" && rt.VMInstance != nil {
-			instance := maps.Clone(rt.VMInstance)
-			instance["replicas"] = 1
-			patch["vmInstance"] = instance
+	case "preempted":
+		if !activeVMStopped(root, rt, vm) {
+			return errors.New("VM preemption superseded")
 		}
-		if len(patch) == 1 && reflect.DeepEqual(state, rt.VM) {
-			return nil
-		}
-		state["updatedAt"] = d.now().UnixMilli()
-		return tx.FleetRegistry.Patch(ctx, root.GatewayID, patch, &platformstate.FleetRegistryFence{Revision: rt.Revision, HasVMInstID: true, VMInstanceID: &vm.ID})
-	})
+		state["stopReason"] = "preempted"
+	case "stop":
+		state["stopReason"] = "operator"
+	case "start":
+		state["stopReason"] = nil
+	}
+	patch := map[string]any{"vm": state}
+	if action == "start" && rt.VMInstance != nil {
+		instance := maps.Clone(rt.VMInstance)
+		instance["replicas"] = 1
+		patch["vmInstance"] = instance
+	}
+	if len(patch) == 1 && reflect.DeepEqual(state, rt.VM) {
+		return nil
+	}
+	state["updatedAt"] = d.now().UnixMilli()
+	return tx.FleetRegistry.Patch(ctx, root.GatewayID, patch, &platformstate.FleetRegistryFence{Revision: rt.Revision, HasVMInstID: true, VMInstanceID: &vm.ID})
 }
 func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord) error {
 	if rt == nil || rt.VM == nil {
@@ -192,14 +196,18 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 		}
 	}
 	if root.Allocation != nil && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && rt.Release == root.DesiredRelease && rt.VMHome["returnOperationId"] == nil && number(rt.VMInstance["replicas"]) == 1 && (root.DesiredStatus == "paused" || root.DesiredStatus == "running" && rt.VMHome["parkRequestedAt"] != nil) {
+		if root.DesiredStatus == "paused" && root.UpdatedBy == fmt.Sprintf("builder-activate-%s-g%d", root.GatewayID, root.Allocation.Generation) {
+			return d.parkRolledBackGuest(ctx, root, rt, vm)
+		}
 		return d.parkAssignedVM(ctx, root, rt, vm)
 	}
-	if root.DesiredStatus == "running" && root.Allocation != nil && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && rt.Release == root.DesiredRelease && rt.VM["status"] == "SUSPENDED" {
+	if root.DesiredStatus == "running" && root.Allocation != nil && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && rt.Release == root.DesiredRelease && (rt.VM["status"] == "SUSPENDED" || rt.VM["status"] == "TERMINATED" && rt.VM["stopReason"] == "idle") {
 		owner, err := d.store.Users.Get(ctx, value(root.OwnerUID))
 		if err != nil {
 			return err
 		}
-		if owner != nil && owner.ActivationLease["status"] == "provisioning" && owner.ActivationLease["targetGatewayId"] == root.GatewayID {
+		if owner != nil && (rt.VM["status"] == "SUSPENDED" || owner.Fences.PendingNativeSchedulerRetirement != nil) &&
+			owner.ActivationLease["status"] == "provisioning" && owner.ActivationLease["targetGatewayId"] == root.GatewayID {
 			return d.wakeRetained(ctx, root, rt, vm, owner)
 		}
 	}

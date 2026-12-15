@@ -373,6 +373,7 @@ func (d *sharedDelivery) apply(ctx context.Context) (result error) {
 	if err != nil {
 		return err
 	}
+	d.restoreSharedOwnerLists(projection)
 	phase = "projects"
 	if err := d.prepareProjectWorkspaces(ctx, projection); err != nil {
 		return err
@@ -573,6 +574,9 @@ func (d *sharedDelivery) finish(ctx context.Context, expedited bool) error {
 			return err
 		}
 	}
+	if d.builder == nil {
+		fp = AccountVerifyAppliedFingerprint(fp)
+	}
 	m.Lifecycle.recordApplied(slug, fp)
 	m.Runtime.MarkMounted(slug)
 	if err := clearMigratingInPin(users, slug); err != nil {
@@ -586,7 +590,7 @@ func (d *sharedDelivery) finish(ctx context.Context, expedited bool) error {
 	if err := d.tx.checkPreviousAgents(ctx); err != nil {
 		return err
 	}
-	if err := os.RemoveAll(d.tx.dir); err != nil {
+	if err := d.tx.finishFiles(ctx); err != nil {
 		return err
 	}
 	return d.a.Complete(ctx)

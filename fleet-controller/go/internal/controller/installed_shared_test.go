@@ -2,6 +2,8 @@ package controller
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -41,7 +43,17 @@ func TestInstalledSharedReleaseProof(t *testing.T) {
 		want adminapi.SharedInstallationStatus
 	}{
 		{"match", current}, {"wrong live edge", drift}, {"wrong Helm edge", drift}, {"wrong live gateway", drift}, {"rendered mismatch", drift},
-		{"duplicate", drift}, {"labels", drift}, {"unreadable", unknown}, {"missing observation", unknown}, {"new chart", unknown}, {"different intent", unknown},
+		{"duplicate", drift}, {"labels", drift}, {"unreadable", unknown}, {"missing observation", unknown}, {"new chart", adminapi.SharedInstallationChartDrifted},
+		{"new chart with values", adminapi.SharedInstallationChartDrifted},
+		{"new chart changed values", unknown}, {"new chart unreadable values", unknown},
+		{"new chart invalid target", unknown}, {"new chart missing digest", unknown},
+		{"new chart missing revision", unknown}, {"new chart mismatched profile", unknown},
+		{"new chart missing replicas", unknown}, {"new chart changed intent", unknown},
+		{"new chart missing receipt", unknown}, {"new chart different runtime intent", unknown},
+		{"new chart missing installed hash", unknown}, {"new chart malformed installed hash", unknown}, {"new chart unpinned edge", unknown},
+		{"new chart no source", unknown}, {"new chart no live observation", unknown},
+		{"new chart no rendered observation", unknown}, {"new chart invalid release hash", unknown},
+		{"new chart live software mismatch", drift}, {"different intent", unknown},
 		{"intentional previous release", unknown}, {"paused", unknown}, {"unavailable live read", unknown}, {"unpinned", unknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -51,19 +63,43 @@ func TestInstalledSharedReleaseProof(t *testing.T) {
 			rel := platformstate.GatewayRelease{GatewayID: id, Release: 1, Payload: payload, PayloadHash: helm.CanonicalFingerprint(payload)}
 			runner := &observedInstallation{}
 			cache := kube.NewFleetInformerCache(kube.NewClient(ns, nil), nil)
-			d := deploymentReconciler{namespace: ns, runner: runner, cache: cache, chartFP: "deployed"}
+			d := deploymentReconciler{namespace: ns, runner: runner, cache: cache, chartFP: strings.Repeat("c", 64)}
+			var values []byte
+			if strings.HasSuffix(tc.name, " values") {
+				file := filepath.Join(t.TempDir(), "values.yaml")
+				d.env = map[string]string{"GATEWAY_VALUES_FILE": file}
+				values = []byte("profile: shared")
+				if tc.name != "new chart unreadable values" {
+					data := values
+					if tc.name == "new chart changed values" {
+						data = []byte("profile: changed")
+					}
+					if err := os.WriteFile(file, data, 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
 			opts, _, err := d.releaseOptions(ctx, root, &rel)
 			if err != nil {
 				t.Fatal(err)
 			}
-			runner.obs = &helm.SharedInstallationObservation{SoftwareMatches: new(true), Instance: helm.HelmInstance{GatewayID: id, GatewayClass: "shared", ChartFingerprint: d.chartFP, DeploymentIntentFingerprint: opts.DeploymentIntentFingerprint,
-				SharedRuntimeIntent: &helm.SharedRuntimeIntentReceipt{HelmRevision: 2}, Image: helm.ImageSpec{Repository: gateway, Tag: tag}, GatewayEdgeImage: &helm.GatewayEdgeImageSpec{ImageRepository: edge, ImageTag: tag}}}
+			intent := helm.SharedRuntimeIntentForValues(helm.SharedRuntimeInputs{
+				GatewayClass: opts.GatewayClass, ImageTag: opts.ImageTag, GatewayEdgeImageTag: opts.GatewayEdgeImageTag,
+				ChartFingerprint: opts.ChartFingerprint, DeploymentIntentFingerprint: opts.DeploymentIntentFingerprint, ValuesFile: opts.ValuesFile,
+			}, values, values != nil)
+			runner.obs = &helm.SharedInstallationObservation{SoftwareMatches: new(true), ManifestDigest: strings.Repeat("f", 64), Instance: helm.HelmInstance{
+				Replicas: opts.Replicas, ServiceAccountName: opts.ServiceAccountName, ImageProfile: opts.ImageProfile,
+				GatewayID: id, GatewayClass: "shared", ChartFingerprint: d.chartFP, DeploymentIntentFingerprint: opts.DeploymentIntentFingerprint,
+				SharedRuntimeIntent: &helm.SharedRuntimeIntentReceipt{HelmRevision: 2, Fingerprint: intent}, Image: helm.ImageSpec{Repository: gateway, Tag: tag}, GatewayEdgeImage: &helm.GatewayEdgeImageSpec{ImageRepository: edge, ImageTag: tag}}}
 			liveGateway := map[string]any{"name": "gateway", "image": gateway + ":" + tag}
 			liveEdge := map[string]any{"name": "gateway-edge", "image": edge + ":" + tag}
 			containers := []any{liveGateway, liveEdge}
 			labels := map[string]any{"gateway-id": id, "gateway-class": "shared"}
+			if strings.HasPrefix(tc.name, "new chart") {
+				d.chartFP = strings.Repeat("d", 64)
+			}
 			switch tc.name {
-			case "wrong live edge":
+			case "wrong live edge", "new chart live software mismatch":
 				liveEdge["image"] = "previous"
 			case "wrong Helm edge":
 				runner.obs.Instance.GatewayEdgeImage.ImageTag = "previous"
@@ -75,19 +111,52 @@ func TestInstalledSharedReleaseProof(t *testing.T) {
 				containers = append(containers, liveEdge)
 			case "labels":
 				labels["gateway-id"] = "other"
-			case "unreadable":
+			case "unreadable", "new chart no rendered observation":
 				runner.obs.SoftwareMatches = nil
 			case "missing observation":
 				runner.obs = nil
 			case "new chart":
-				d.chartFP = "new"
-			case "different intent":
+				if confirmedSharedChartChange(opts, runner.obs) {
+					t.Fatal("identical chart was classified as drift")
+				}
+				opts.ChartFingerprint = d.chartFP
+				opts.Replicas = nil
+				if confirmedSharedChartChange(opts, runner.obs) {
+					t.Fatal("missing desired replicas were classified as drift")
+				}
+			case "new chart invalid target":
+				d.chartFP = "unknown"
+			case "new chart missing digest":
+				runner.obs.ManifestDigest = ""
+			case "new chart missing revision":
+				runner.obs.Instance.SharedRuntimeIntent.HelmRevision = 0
+			case "new chart mismatched profile":
+				runner.obs.Instance.ImageProfile = "isolated"
+			case "new chart missing replicas":
+				runner.obs.Instance.Replicas = nil
+			case "new chart missing receipt":
+				runner.obs.Instance.SharedRuntimeIntent = nil
+			case "new chart different runtime intent":
+				runner.obs.Instance.SharedRuntimeIntent.Fingerprint = "v1:" + strings.Repeat("a", 64)
+			case "new chart missing installed hash":
+				runner.obs.Instance.ChartFingerprint = ""
+			case "new chart malformed installed hash":
+				runner.obs.Instance.ChartFingerprint = strings.Repeat("g", 64)
+			case "new chart invalid release hash":
+				rel.PayloadHash = "invalid"
+			case "new chart unpinned edge":
+				payload["gatewayEdgeImage"].(map[string]any)["imageTag"] = "abcdef0"
+				rel.PayloadHash = helm.CanonicalFingerprint(payload)
+			case "new chart no source":
+				delete(payload, "openclawSourceSha")
+				rel.PayloadHash = helm.CanonicalFingerprint(payload)
+			case "different intent", "new chart changed intent":
 				runner.obs.Instance.DeploymentIntentFingerprint = "other"
 			case "intentional previous release":
 				root.LatestRelease = 2
 			case "paused":
 				root.DesiredStatus = "paused"
-			case "unavailable live read":
+			case "unavailable live read", "new chart no live observation":
 				d.cache = nil
 			case "unpinned":
 				payload["imageTag"] = "abcdef0"

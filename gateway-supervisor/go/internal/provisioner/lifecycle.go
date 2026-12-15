@@ -6,9 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -69,54 +69,75 @@ type brokerTokenExpiry struct {
 	ExpiresAt int64  `json:"expiresAt"`
 }
 
-func readBrokerTokenExpiries(directory string, logFn func(string)) []brokerTokenExpiry {
-	entries, err := os.ReadDir(directory)
-	if err != nil {
-		return nil
-	}
-	var out []brokerTokenExpiry
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
-			continue
-		}
-		raw, err := os.ReadFile(filepath.Join(directory, e.Name()))
-		if err != nil {
-			continue
-		}
-		var rec brokerTokenExpiry
-		if json.Unmarshal(raw, &rec) == nil && brokerTokenRefIDRe.MatchString(rec.RefID) && rec.ExpiresAt > 0 {
-			out = append(out, rec)
-		} else if logFn != nil {
-			logFn(fmt.Sprintf("[agent-model-token] ignored malformed expiry metadata %s", e.Name()))
-		}
-	}
-	return out
+type brokerTokenExpiryRecord struct {
+	path   string
+	expiry brokerTokenExpiry
 }
 
-func removeBrokerTokenExpiriesForSlug(directory, slug string, logFn func(string)) {
-	entries, err := os.ReadDir(directory)
-	if err != nil {
-		return
+func readBrokerTokenExpiryRecords(directory string, logFn func(string)) ([]brokerTokenExpiryRecord, error) {
+	if logFn == nil {
+		logFn = func(string) {}
 	}
+	entries, err := os.ReadDir(directory)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []brokerTokenExpiryRecord
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+		if !e.Type().IsRegular() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
 		full := filepath.Join(directory, e.Name())
 		raw, err := os.ReadFile(full)
-		if err != nil {
-			continue
-		}
 		var rec brokerTokenExpiry
-		if json.Unmarshal(raw, &rec) != nil {
+		if err == nil {
+			err = json.Unmarshal(raw, &rec)
+		}
+		if err == nil && (!brokerTokenRefIDRe.MatchString(rec.RefID) || rec.ExpiresAt <= 0) {
+			err = errors.New("invalid expiry metadata")
+		}
+		if err != nil {
+			logFn(fmt.Sprintf("[agent-model-token] ⚠ ignored malformed expiry metadata %s: %v", e.Name(), err))
 			continue
 		}
-		m := brokerTokenRefIDRe.FindStringSubmatch(rec.RefID)
-		if len(m) == 2 && sysconfig.AgentIDBelongsToSlug(m[1], slug) {
-			_ = os.Remove(full)
+		out = append(out, brokerTokenExpiryRecord{path: full, expiry: rec})
+	}
+	return out, nil
+}
+
+func readBrokerTokenExpiries(directory string, logFn func(string)) []brokerTokenExpiry {
+	records, err := readBrokerTokenExpiryRecords(directory, logFn)
+	if err != nil {
+		if logFn != nil {
+			logFn(fmt.Sprintf("[agent-model-token] ⚠ expiry metadata read failed: %v", err))
+		}
+		return nil
+	}
+	out := make([]brokerTokenExpiry, 0, len(records))
+	for _, r := range records {
+		out = append(out, r.expiry)
+	}
+	return out
+}
+
+func removeBrokerTokenExpiriesForSlug(directory, slug string, logFn func(string)) error {
+	records, err := readBrokerTokenExpiryRecords(directory, logFn)
+	if err != nil {
+		return err
+	}
+	for _, r := range records {
+		m := brokerTokenRefIDRe.FindStringSubmatch(r.expiry.RefID)
+		if len(m) != 2 || !sysconfig.AgentIDBelongsToSlug(m[1], slug) {
+			continue
+		}
+		if err := os.Remove(r.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
 		}
 	}
-	_ = logFn
+	return nil
 }
 
 func HasMountedMarker(customersDir, slug string) bool {
@@ -216,6 +237,16 @@ func PendingCloneOnlyStale(appliedFP, desiredFP string) bool {
 		return false
 	}
 	return strings.TrimPrefix(appliedFP, pendingCloneFingerprintPrefix) == desiredFP
+}
+
+const accountVerifyPendingSuffix = "!accounts-verify-pending"
+
+func AccountVerifyAppliedFingerprint(fp string) string {
+	return fp + accountVerifyPendingSuffix
+}
+
+func accountVerifyPendingFingerprint(appliedFP string) (string, bool) {
+	return strings.CutSuffix(appliedFP, accountVerifyPendingSuffix)
 }
 
 func PendingImportOnlyStale(appliedFP, desiredFP string) bool {
@@ -642,6 +673,7 @@ type FlushDeps struct {
 	LookupEnv       func(string) string
 	PersistProjects func(context.Context, string) error
 	CheckpointWS    func(context.Context, string) error
+	SyncPath        func(context.Context, string) error
 	SyncBlobs       func(context.Context, string) error
 	Log             func(string)
 }
@@ -658,10 +690,12 @@ func CreateFleetControllerRequestedFlush(deps FlushDeps) func(ctx context.Contex
 		}
 		sharedDurable := reason == "shared-durable-rebuild" && !deps.Isolated
 		var syncSystemConfig func(context.Context) (string, error)
-		if !nativeReturn && deps.BuilderSlug != "" {
+		// A Shared rebuild verifies the per-user remote revision initialized by
+		// Fleet. Ordinary Shared flushes have no durable config step.
+		if !nativeReturn && (sharedDurable || deps.BuilderSlug != "") {
 			syncSystemConfig = func(callCtx context.Context) (string, error) {
-				if sharedDurable || !deps.Isolated {
-					head, err := readDurableSystemConfigHead(deps.OpenClawDir, slug)
+				if !deps.Isolated {
+					head, err := sysconfig.ReadDurableSystemConfigHeadForSlug(slug, sysconfig.AuditOptions{OpenClawDir: deps.OpenClawDir, LookupEnv: deps.LookupEnv})
 					if err != nil {
 						return "", err
 					}
@@ -717,7 +751,7 @@ func CreateFleetControllerRequestedFlush(deps FlushDeps) func(ctx context.Contex
 			if strictWorkspace && pFn == nil {
 				return errors.New("Builder workspace checkpoint is unavailable")
 			}
-			return prestopflush.FlushUserFiles(callCtx, deps.OpenClawDir, slug, pFn, nil)
+			return prestopflush.FlushUserFiles(callCtx, deps.OpenClawDir, slug, pFn, deps.SyncPath)
 		}
 		var blobFn func(context.Context) error
 		if deps.SyncBlobs != nil {
@@ -746,26 +780,6 @@ func CreateFleetControllerRequestedFlush(deps FlushDeps) func(ctx context.Contex
 		}
 		return out, nil
 	}
-}
-
-func readDurableSystemConfigHead(openclawDir, slug string) (string, error) {
-	status := sysconfig.ReadFullStatus(openclawDir)
-	if commit, _ := status["acceptedCommit"].(string); commit != "" {
-		return commit, nil
-	}
-	repoDir := filepath.Join(openclawDir, "system_config")
-	out, err := exec.Command("git", "-C", repoDir, "rev-parse", "HEAD").Output()
-	if err != nil {
-		return "", fmt.Errorf("unable to read durable system config head for %s: %w", slug, err)
-	}
-	return strings.TrimSpace(string(out)), nil
-}
-
-type EnsureResult struct {
-	Outcome                   string
-	PendingProjectClones      []string
-	AppliedFingerprint        string
-	PermanentConfigPatchError bool
 }
 
 type RuntimeTracker struct {
@@ -882,6 +896,8 @@ type LifecycleService struct {
 	ReadinessGate  *surgeopenclaw.ReadinessGate
 	ProcessGate    *surgeopenclaw.Gate
 	Log            func(string)
+
+	dialOpenClawIdentity openClawIdentityDial
 
 	mu                        sync.Mutex
 	reportedAnchors           [32]byte
@@ -1223,6 +1239,9 @@ func (l *LifecycleService) ReconcileOnce(ctx context.Context) error {
 		if ctx.Err() != nil {
 			break
 		}
+		if l.holdSharedPublication(ctx, slug) {
+			continue
+		}
 		if err := l.evictSlug(ctx, slug, func() error {
 			if IsMigratingInPinned(l.CustomersDir, slug, MigratingInPinTTLMs, time.Now().UnixMilli()) {
 				return staleSource
@@ -1252,7 +1271,20 @@ func (l *LifecycleService) ensureSlug(ctx context.Context, slug string) {
 		_ = l.Broker.RecordReconcileError(ctx, slug, err.Error())
 		return
 	}
+	verified, err := l.settleImportedAccountVerification(ctx, du.UID, slug, du.Fingerprint)
+	if err != nil {
+		l.Log(fmt.Sprintf("[reconcile] %s: ensure failed for %s: %v", l.GatewayID, slug, err))
+		_ = l.Broker.RecordReconcileError(ctx, slug, err.Error())
+		return
+	}
+	if verified {
+		_ = l.Broker.ClearReconcileError(ctx, slug)
+		return
+	}
 	err = l.MountOrConvergeUser(ctx, du.UID, slug, du.Fingerprint)
+	if pending, ok := errors.AsType[*pendingProjectClonesError](err); ok {
+		err = l.settlePendingProjectClones(slug, du.Fingerprint, pending)
+	}
 	if err != nil {
 		l.Log(fmt.Sprintf("[reconcile] %s: ensure failed for %s: %v", l.GatewayID, slug, err))
 		if IsPermanentConfigPatchFailure(err) {
@@ -1273,6 +1305,95 @@ func (l *LifecycleService) ensureSlug(ctx context.Context, slug string) {
 	l.mu.Unlock()
 	_ = l.Broker.ClearReconcileError(ctx, slug)
 	l.Log(fmt.Sprintf("[reconcile] %s: mounted %s", l.GatewayID, slug))
+}
+
+func (l *LifecycleService) settleImportedAccountVerification(ctx context.Context, uid, slug, desiredFP string) (bool, error) {
+	l.mu.Lock()
+	applied := l.appliedFP[slug]
+	l.mu.Unlock()
+	inner, pending := accountVerifyPendingFingerprint(applied)
+	if !pending {
+		return false, nil
+	}
+	matches, err := l.mattermostAccountsMatchMount(ctx, uid, slug)
+	if err != nil {
+		return false, err
+	}
+	if !matches {
+		l.replaceApplied(slug, NeedsFullAttachFingerprint)
+		l.Log(fmt.Sprintf("[reconcile] %s: Mattermost accounts differ from the mount; remounting", slug))
+		return false, nil
+	}
+	l.replaceApplied(slug, inner)
+	l.Log(fmt.Sprintf("[reconcile] %s: Mattermost accounts match the mount", slug))
+	return inner == desiredFP, nil
+}
+
+func (l *LifecycleService) mattermostAccountsMatchMount(ctx context.Context, uid, slug string) (bool, error) {
+	snap, err := l.Broker.UserSnapshot(ctx, uid)
+	if err != nil {
+		return false, err
+	}
+	if snap == nil || snap.UID != uid || snap.Slug != slug {
+		return false, fmt.Errorf("[reconcile] user snapshot unavailable for %s", slug)
+	}
+	expected, err := BuildMattermostAccountsMap(slug, snap.CustomerMMUserID, snap.CoachToken, snap.ProjectAgents)
+	if err != nil {
+		return false, nil
+	}
+	cfg, err := l.RPC.ConfigGet(ctx)
+	if err != nil {
+		return false, err
+	}
+	accounts := asMap(asMap(asMap(asMap(cfg.Config)["channels"])["mattermost"])["accounts"])
+	mmURL := ""
+	if l.LookupEnv != nil {
+		mmURL = l.LookupEnv("MM_URL")
+	}
+	patch := make(map[string]any, len(expected))
+	for id, raw := range expected {
+		account := maps.Clone(asMap(raw))
+		if id == slug+"-coach" {
+			account = mountedCoachAccount(cfg.Config, slug, *snap.CustomerMMUserID, snap.Channels, account)
+		}
+		delete(account, "botToken")
+		account["baseUrl"] = mountedAccountBaseURL(cfg.Config, id, account, !l.Isolated, mmURL)
+		patch[id] = account
+	}
+	maps.Copy(patch, StaleProjectAgentAccountNulls(cfg.Config, slug, slices.Collect(maps.Keys(expected))))
+	encoded, err := json.Marshal(patch)
+	if err != nil {
+		return false, err
+	}
+	var desired any
+	if err := json.Unmarshal(encoded, &desired); err != nil {
+		return false, err
+	}
+	differences := mattermostAccountMountDifferences(accounts, asMap(desired))
+	if len(differences) > 0 {
+		l.Log(fmt.Sprintf("[reconcile] %s: Mattermost accounts differ from the mount at %s", slug, strings.Join(differences, ", ")))
+	}
+	return len(differences) == 0, nil
+}
+
+func mattermostAccountMountDifferences(accounts, patch map[string]any) []string {
+	var differences []string
+	for id, want := range patch {
+		have, present := accounts[id]
+		fields := asMap(want)
+		switch {
+		case want == nil && present, want != nil && !present:
+			differences = append(differences, id)
+		case fields != nil:
+			for field, value := range fields {
+				if !mergePatchValueAlreadyApplied(have, map[string]any{field: value}) {
+					differences = append(differences, id+"."+field)
+				}
+			}
+		}
+	}
+	sort.Strings(differences)
+	return differences
 }
 
 func (l *LifecycleService) ConsumeRecoveredRuntimeReset(ctx context.Context, uid, slug string) error {
@@ -1356,7 +1477,8 @@ func (l *LifecycleService) MountOrConvergeUser(ctx context.Context, uid, slug, d
 			return fmt.Errorf("[add:%s] git HTTP auth failed: %w", slug, err)
 		}
 	}
-	if err := l.ensureWorkspaceRepo(ctx, snap); err != nil {
+	pendingClones, err := l.ensureWorkspaceCheckouts(ctx, snap)
+	if err != nil {
 		return err
 	}
 	stage = "membership"
@@ -1438,6 +1560,11 @@ func (l *LifecycleService) MountOrConvergeUser(ctx context.Context, uid, slug, d
 		return err
 	}
 	l.Runtime.MarkMounted(slug)
+	if len(pendingClones) > 0 {
+		stage = ""
+		l.replaceApplied(slug, PendingCloneAppliedFingerprint(SnapshotConfigFingerprint(snap)))
+		return &pendingProjectClonesError{projects: pendingClones}
+	}
 	l.recordApplied(slug, SnapshotConfigFingerprint(snap))
 	return nil
 }
@@ -1480,12 +1607,20 @@ func (l *LifecycleService) applyUserMountConfigPatch(ctx context.Context, snap *
 }
 
 func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, snap *BrokerUserSnapshot, heldCurrent func() error) (result error) {
-	stage := "roster"
+	stage := "projects"
 	defer func() { l.mountFailure(stage, result) }()
 	if heldCurrent != nil {
 		if err := heldCurrent(); err != nil {
 			return err
 		}
+	}
+	if err := l.restoreMountedProjectAgents(ctx, snap, heldCurrent); err != nil {
+		return err
+	}
+	stage = "roster"
+	mmAccounts, err := BuildMattermostAccountsMap(snap.Slug, snap.CustomerMMUserID, snap.CoachToken, snap.ProjectAgents)
+	if err != nil {
+		return err
 	}
 	agentID := "octogee-" + snap.Slug + "-coach"
 	accountID := snap.Slug + "-coach"
@@ -1498,7 +1633,7 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 	keepProjIDs := make(map[string]bool)
 	for _, pa := range snap.ProjectAgents {
 		id := fmt.Sprintf("%s-proj-%s", snap.Slug, pa.ProjectID)
-		if pa.Enabled && pa.Token != nil && *pa.Token != "" {
+		if pa.Active() {
 			setSecrets[id] = *pa.Token
 			keepProjIDs[id] = true
 			_ = os.MkdirAll(filepath.Join(l.AgentsDir, fmt.Sprintf("octogee-%s-proj-%s-coach", snap.Slug, pa.ProjectID), "agent"), 0o755)
@@ -1530,7 +1665,7 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 
 	modelRef := prebootconfig.DefaultUserAgentModelRef
 	selection := modelconfig.Input{Slug: snap.Slug, Isolated: l.Isolated, Policy: snap.ResolvedPolicy, BuilderDefault: snap.BuilderAgentDefault, House: snap.FreeTierModelRef, System: snap.SystemConfig, Active: snap.BYOTActive}
-	coachName := "Octogee"
+	coachName := "Octo"
 	coachEmoji := "🐙"
 	if snap.CoachIdentity != nil {
 		if n, _ := snap.CoachIdentity["name"].(string); n != "" {
@@ -1541,7 +1676,7 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 		}
 	}
 	var memSearch map[string]any
-	if strings.EqualFold(l.LookupEnv("OPENAI_EMBEDDINGS_ENABLED"), "true") {
+	if prebootconfig.PlatformOpenAIEmbeddingsEnabled(l.LookupEnv) {
 		memSearch = prebootconfig.PlatformOpenAIEmbeddingMemorySearch(agentID, l.LookupEnv)
 	}
 	coachEntry := BuildUserAgentEntry(
@@ -1565,10 +1700,6 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 		l.LookupEnv,
 	)
 	ownerEntries := append([]map[string]any{coachEntry}, projEntries...)
-	mmAccounts, err := BuildMattermostAccountsMap(snap.Slug, snap.CustomerMMUserID, snap.CoachToken, snap.ProjectAgents)
-	if err != nil {
-		return err
-	}
 	bindings := BuildUserBindings(snap.Slug, snap.Channels, snap.ProjectAgents)
 	if heldCurrent != nil {
 		for _, v := range mmAccounts {
@@ -1601,6 +1732,18 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 	}
 
 	stage = "config"
+	projectsModelRuntime := projectsUserModelRuntime(l.Isolated, snap)
+	githubAgents := map[string]string{}
+	for _, pa := range snap.ProjectAgents {
+		if !l.Isolated || !pa.GithubBacked || !pa.Active() {
+			continue
+		}
+		checkout := ""
+		if l.githubCheckoutReady(ctx, snap, pa.ProjectID) {
+			checkout = filepath.Join(l.CustomersDir, snap.Slug, "projects", pa.ProjectID)
+		}
+		githubAgents[fmt.Sprintf("octogee-%s-proj-%s-coach", snap.Slug, pa.ProjectID)] = checkout
+	}
 	_, err = ApplyConfigPatch(ctx, ApplyConfigPatchArgs{
 		LogPrefix: fmt.Sprintf("[add:%s] ", snap.Slug),
 		BuildPatch: func(current any) (any, error) {
@@ -1610,6 +1753,7 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 				}
 			}
 			preserved := PreserveMountedAgentModels(current, ownerEntries)
+			placeGithubProjectAgents(current, preserved, githubAgents)
 			selection.Mount(preserved)
 			nextAgents := ReplaceUserAgentsInFullAgentList(current, snap.Slug, preserved)
 			var rosterAny []any
@@ -1620,7 +1764,7 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 			if l.Isolated {
 				slugFilter = snap.Slug
 			}
-			rostered := prebootconfig.GatewayAgentRoster(rosterAny, slugFilter)
+			rostered := prebootconfig.GatewayAgentRoster(rosterAny, slugFilter, l.LookupEnv)
 			rosteredMaps := make([]map[string]any, 0, len(rostered))
 			for _, r := range rostered {
 				if m, ok := r.(map[string]any); ok {
@@ -1634,7 +1778,12 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 			accountsPatch := make(map[string]any, len(mmAccounts))
 			keepIDs := make([]string, 0, len(mmAccounts))
 			for k, v := range mmAccounts {
-				accountsPatch[k] = v
+				account := maps.Clone(asMap(v))
+				if k == snap.Slug+"-coach" {
+					account = mountedCoachAccount(current, snap.Slug, *snap.CustomerMMUserID, snap.Channels, account)
+				}
+				account["baseUrl"] = mountedAccountBaseURL(current, k, account, !l.Isolated, l.LookupEnv("MM_URL"))
+				accountsPatch[k] = account
 				keepIDs = append(keepIDs, k)
 			}
 			for k, v := range StaleProjectAgentAccountNulls(current, snap.Slug, keepIDs) {
@@ -1642,21 +1791,35 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 			}
 			curBindings := asMap(current)["bindings"]
 			mergedBindings := MergeUserBindings(curBindings, []string{snap.Slug}, bindings)
-			return map[string]any{
-				"agents": map[string]any{
-					"ownership": "explicit",
-					"entries":   UserAgentRosterPatch(current, snap.Slug, rosteredMaps)["entries"],
-				},
+			agentsPatch := UserAgentRosterPatch(current, snap.Slug, rosteredMaps)
+			agentsPatch["ownership"] = "explicit"
+			mountEntries, _ := agentsPatch["entries"].(map[string]any)
+			mattermostPatch := map[string]any{"accounts": accountsPatch}
+			patch := map[string]any{
+				"agents":   agentsPatch,
 				"bindings": mergedBindings,
-				"channels": map[string]any{
-					"mattermost": map[string]any{
-						"accounts": accountsPatch,
-					},
-				},
-			}, nil
+				"channels": map[string]any{"mattermost": mattermostPatch},
+			}
+			if l.Isolated {
+				agentsPatch["defaults"] = map[string]any{"authInheritance": map[string]any{"agentId": SafeDefaultAgentID}}
+				if _, set := asMap(asMap(current)["commands"])["ownerAllowFrom"]; !set {
+					patch["commands"] = map[string]any{"ownerAllowFrom": []any{"mattermost:" + *snap.CustomerMMUserID}}
+				}
+				if heldCurrent == nil {
+					mattermostPatch["enabled"] = true
+				}
+			}
+			if projectsModelRuntime {
+				mergePatchInto(patch, userModelRuntimePatch(current, snap.Slug, selection.SafeModelRef(), sharedUserOAuthCredential(snap), l.LookupEnv, mountEntries))
+			}
+			return patch, nil
 		},
 		BuildReplacePaths: func(current any) []string {
-			return UserConfigAgentRosterReplacePaths(current, snap.Slug, []string{SafeDefaultAgentID})
+			paths := UserConfigAgentRosterReplacePaths(current, snap.Slug, []string{SafeDefaultAgentID})
+			if projectsModelRuntime {
+				paths = append(paths, "agents.defaults.model.fallbacks")
+			}
+			return paths
 		},
 	}, ApplyConfigPatchOptions{
 		RPC:           l.RPC,
@@ -1802,11 +1965,31 @@ func (l *LifecycleService) StartReconcileLoop(ctx context.Context, readinessGate
 		default:
 		}
 	}
+	var wg sync.WaitGroup
+	var workspaceWake func()
+	if subscribe && l.Broker != nil && l.Isolated && strings.TrimSpace(l.LookupEnv("OPENCLAW_CONTROL_IDENTITY")) == "per-user" {
+		dial := l.dialOpenClawIdentity
+		if dial == nil {
+			dial = perUserOpenClawIdentityDial(l.LookupEnv, l.Log)
+		}
+		reconciler := &workspaceAccessReconciler{read: l.Broker.WorkspaceAccess, dial: dial, log: l.Log}
+		workspaceCh := make(chan struct{}, 1)
+		workspaceWake = func() {
+			select {
+			case workspaceCh <- struct{}{}:
+			default:
+			}
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			reconciler.run(runCtx, readinessGate, workspaceCh)
+		}()
+	}
 	var stopWatch func()
 	if subscribe && l.Broker != nil {
-		stopWatch = l.Broker.WatchAssignments(runCtx, wake, l.Log)
+		stopWatch = l.Broker.WatchAssignments(runCtx, wake, workspaceWake, l.Log)
 	}
-	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()

@@ -15,43 +15,17 @@ import (
 
 func handleGetPlacement(deps *ServerDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		ctx := r.Context()
-		roots, err := deps.Store.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{})
+		snapshot, err := readPlacementSnapshot(r.Context(), deps)
 		if err != nil {
 			writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
 			return
 		}
-		users, err := deps.Store.Users.ListAll(ctx)
+		view, err := snapshot.view()
 		if err != nil {
 			writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
 			return
 		}
-		assignments, err := deps.Store.Gateways.ListAllAssignments(ctx)
-		if err != nil {
-			writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
-			return
-		}
-		runtimes, err := deps.Store.FleetRegistry.List(ctx, "")
-		if err != nil {
-			writeClientError(w, 500, errInternalError, err.Error())
-			return
-		}
-		accounts, err := deps.Store.UserAccounts.ListAll(ctx)
-		if err != nil {
-			writeClientError(w, 500, errInternalError, err.Error())
-			return
-		}
-		ops, err := deps.Store.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
-		if err != nil {
-			writeClientError(w, 500, errInternalError, err.Error())
-			return
-		}
-		cfg, err := deps.Store.Config.GetOrchestrator(ctx)
-		if err != nil {
-			writeClientError(w, 500, errInternalError, err.Error())
-			return
-		}
-		writeJSON(w, 200, placementView(roots, runtimes, users, assignments, accounts, ops, cfg, deps.Now()))
+		writeJSON(w, 200, view)
 	}
 }
 
@@ -579,11 +553,8 @@ func handleListParkedOperations(deps *ServerDeps) http.HandlerFunc {
 				parked = append(parked, op)
 			}
 		}
-		if parked == nil {
-			parked = []platformstate.OperationRecord{}
-		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"operations":  parked,
+			"operations":  viewOperations(parked),
 			"generatedAt": deps.Now().UTC().Format(time.RFC3339Nano),
 		})
 	}
@@ -621,14 +592,11 @@ func handleLookupOperations(deps *ServerDeps) http.HandlerFunc {
 				missing = append(missing, id)
 			}
 		}
-		if present == nil {
-			present = []platformstate.OperationRecord{}
-		}
 		if missing == nil {
 			missing = []string{}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"operations":  present,
+			"operations":  viewOperations(present),
 			"missing":     missing,
 			"generatedAt": deps.Now().UTC().Format(time.RFC3339Nano),
 		})
@@ -647,7 +615,7 @@ func handleGetOperation(deps *ServerDeps) http.HandlerFunc {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "operation not found", "operationId": id})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"operation": op})
+		writeJSON(w, http.StatusOK, map[string]any{"operation": viewOperation(*op)})
 	}
 }
 

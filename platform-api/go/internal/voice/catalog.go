@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 	"unicode"
+
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/jstext"
 )
 
 const (
@@ -41,20 +43,14 @@ func PreviewText(name string) string {
 			sb.WriteRune(r)
 		}
 	}
-	clean := strings.TrimSpace(sb.String())
-	if len(clean) > voicePreviewNameMax {
-		clean = clean[:voicePreviewNameMax]
-	}
+	clean := jstext.Truncate(strings.TrimSpace(sb.String()), voicePreviewNameMax)
 	var out string
 	if clean != "" {
 		out = fmt.Sprintf("Hi, I'm %s. This is how I sound. Shall we get started?", clean)
 	} else {
 		out = "Hi! This is how I sound. Shall we get started?"
 	}
-	if len(out) > voicePreviewMaxChar {
-		out = out[:voicePreviewMaxChar]
-	}
-	return out
+	return jstext.Truncate(out, voicePreviewMaxChar)
 }
 
 func DiscoveryURL(ttsURL string) string {

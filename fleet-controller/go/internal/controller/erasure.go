@@ -2,7 +2,9 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"maps"
 	"reflect"
 	"strings"
 	"time"
@@ -11,9 +13,23 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 )
 
+type deletionClaim struct {
+	job          *platformstate.UserDeletionJob
+	owner        *platformstate.PlatformUserRecord
+	returnDigest string
+}
+
 var errDeletionChanged = errors.New("account deletion authority changed")
 
 func checkDeletionClaim(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord, now int64) (*platformstate.UserDeletionJob, error) {
+	claim, err := readDeletionClaim(ctx, tx, op, now)
+	if err != nil {
+		return nil, err
+	}
+	return claim.job, nil
+}
+
+func readDeletionClaim(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord, now int64) (*deletionClaim, error) {
 	uid, id := textField(op.Input, "uid"), textField(op.Input, "deletionId")
 	current, err := tx.Journal.GetOperation(ctx, op.ID)
 	if err != nil {
@@ -29,6 +45,7 @@ func checkDeletionClaim(ctx context.Context, tx *platformstate.Store, op platfor
 	if j == nil || j.Version != 1 || value(j.UID) != uid || j.SuspensionOperationID == nil || j.ErasureOperationID == nil || *j.SuspensionOperationID == *j.ErasureOperationID {
 		return nil, errDeletionChanged
 	}
+	suspension := current
 	switch op.Kind {
 	case "suspend-user":
 		if *j.SuspensionOperationID != op.ID || j.Status != "suspension_pending" && j.Status != "suspending" {
@@ -38,7 +55,7 @@ func checkDeletionClaim(ctx context.Context, tx *platformstate.Store, op platfor
 		if *j.ErasureOperationID != op.ID || j.Status != "hibernating" || j.SuspendedAt == nil || j.EraseAfter > now || j.EraseAfter < j.RequestedAt || j.CleanupContext == nil {
 			return nil, errDeletionChanged
 		}
-		suspension, err := tx.Journal.GetOperation(ctx, *j.SuspensionOperationID)
+		suspension, err = tx.Journal.GetOperation(ctx, *j.SuspensionOperationID)
 		if err != nil {
 			return nil, err
 		}
@@ -59,8 +76,34 @@ func checkDeletionClaim(ctx context.Context, tx *platformstate.Store, op platfor
 		return nil, errDeletionChanged
 	}
 	l, f := u.AccountLifecycle, u.Fences
-	if l.DeletionID != id || l.EraseAfter == nil || *l.EraseAfter != j.EraseAfter || (l.Status != "deletion_scheduled" && !(op.Kind == "erase-user" && l.Status == "erasing")) || f.RestoreFence != nil || f.SourceTransferFence != nil || f.ComputerRecovery != nil || f.RuntimeReset != nil || f.Migration != nil || f.PendingNativeSchedulerRetirement != nil {
+	if l.DeletionID != id || l.EraseAfter == nil || *l.EraseAfter != j.EraseAfter || (l.Status != "deletion_scheduled" && !(op.Kind == "erase-user" && l.Status == "erasing")) || f.RestoreFence != nil || f.SourceTransferFence != nil || f.ComputerRecovery != nil || f.RuntimeReset != nil || f.Migration != nil {
 		return nil, errDeletionChanged
+	}
+	// A completed return is evidence of a past handoff, never authority
+	// to remove a VM. Pin its exact scope when suspension starts, then
+	// require the live receipt AND its journal on every subsequent check.
+	claim := &deletionClaim{job: j, owner: u}
+	r, pinned := f.PendingNativeSchedulerRetirement, suspension.Output["nativeSchedulerRetirementDigest"]
+	if r != nil || pinned != nil {
+		first := op.Kind == "suspend-user" && current.Status == "pending" && j.Status == "suspension_pending" && pinned == nil
+		if r == nil ||
+			value(j.RequestedBy) != uid || value(current.CreatedBy) != uid || value(suspension.CreatedBy) != uid ||
+			value(current.InputUID) != uid || value(suspension.InputUID) != uid ||
+			j.RequestedAt <= 0 || number(r["completedAt"]) > j.RequestedAt {
+			return nil, errDeletionChanged
+		}
+		confirmed, err := adminapi.ConfirmedSchedulerRetirement(ctx, tx, *u)
+		if err != nil {
+			return nil, err
+		}
+		data, err := json.Marshal(r)
+		if err != nil {
+			return nil, err
+		}
+		claim.returnDigest = contentDigest(data)
+		if !confirmed || !first && pinned != claim.returnDigest {
+			return nil, errDeletionChanged
+		}
 	}
 	assignments, err := tx.Gateways.ListAssignmentsForUID(ctx, uid)
 	if err != nil {
@@ -69,7 +112,7 @@ func checkDeletionClaim(ctx context.Context, tx *platformstate.Store, op platfor
 	if len(assignments) > 0 {
 		return nil, errDeletionChanged
 	}
-	return j, nil
+	return claim, nil
 }
 
 func untouchedOperatorMove(op platformstate.OperationRecord) bool {
@@ -137,11 +180,19 @@ func (d *deploymentReconciler) userErasure(ctx context.Context, op platformstate
 	now := d.now().UnixMilli()
 	if op.Status == "pending" {
 		return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "controller.claim-deletion"}, func(tx *platformstate.Store) error {
-			j, err := checkDeletionClaim(ctx, tx, op, now)
+			claim, err := readDeletionClaim(ctx, tx, op, now)
 			if err != nil {
 				return err
 			}
+			j := claim.job
+			patch := map[string]any{"status": "running", "startedAt": now, "firstStartedAt": now, "lastProgressAt": now, "nextAttemptAt": platformstate.Clear}
 			if op.Kind == "suspend-user" {
+				if claim.returnDigest != "" && j.Status == "suspension_pending" {
+					out := map[string]any{}
+					maps.Copy(out, op.Output)
+					out["nativeSchedulerRetirementDigest"] = claim.returnDigest
+					patch["output"] = out
+				}
 				if err := checkFirstBootCancellation(ctx, tx, j); err != nil {
 					return err
 				}
@@ -152,7 +203,7 @@ func (d *deploymentReconciler) userErasure(ctx context.Context, op platformstate
 					return err
 				}
 			}
-			return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "running", "startedAt": now, "firstStartedAt": now, "lastProgressAt": now, "nextAttemptAt": platformstate.Clear}, opFence(op))
+			return tx.Journal.PatchOperation(ctx, op.ID, patch, opFence(op))
 		})
 	}
 	if op.Status != "running" || op.StartedAt == nil {

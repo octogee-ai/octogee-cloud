@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
@@ -71,11 +72,90 @@ export function userMounted(user, gatewayId) {
   return user?.provisioningStatus === "complete" && user?.mountedGatewayId === gatewayId;
 }
 
-export function agentReply(postList, { botUserId, after }) {
+export function agentReply(postList, { botUserId, after, prompt }) {
   return Object.values(postList?.posts ?? {})
-    .filter(post => post.user_id === botUserId && post.create_at > after && !post.type && !post.delete_at)
+    .filter(post => post.user_id === botUserId && post.create_at > after && !post.type && !post.delete_at && !post.props?.octogee?.kind)
+    .filter(post => !prompt || post.root_id === prompt)
     .filter(post => typeof post.message === "string" && post.message.trim() !== "")
     .sort((a, b) => a.create_at - b.create_at)[0] ?? null;
+}
+
+export function observeActivity(socket, key) {
+  let ready = false, closed = false, challenge;
+  const runs = new Map();
+  const prompted = new Map();
+  const underway = new Set();
+  let userMessages = 0;
+  socket.onclose = socket.onerror = () => { closed = true; };
+  socket.onmessage = ({ data }) => {
+    let frame;
+    try { frame = JSON.parse(data); } catch { return; }
+    const p = frame?.payload;
+    if (frame?.type !== "event" || !p) return;
+    if (frame.event === "activity.ready" && p.sessionKey === key) ready = true;
+    if (typeof p.sessionKey !== "string") return;
+    if (p.sessionKey !== key && !p.sessionKey.startsWith(key + ":thread:")) return;
+    if (!challenge) {
+      if (frame.event === "agent" && typeof p.runId === "string" && p.runId && underway.size < 32) underway.add(p.runId);
+      return;
+    }
+    if (frame.event === "session.message" && p.message?.role === "user") {
+      userMessages++;
+      if (typeof p.message.content !== "string" || !p.message.content.includes(challenge)) return;
+      const identity = p.message.__openclaw?.runId ?? p.runId;
+      if (identity != null && (typeof identity !== "string" || !identity)) return;
+      // Channel turns can lack a run ID. Never transfer a failed turn to a later run.
+      if (!prompted.has(p.sessionKey) || identity) prompted.set(p.sessionKey, identity ?? null);
+      return;
+    }
+    if (frame.event !== "agent" || p.stream !== "lifecycle" || !Number.isSafeInteger(p.seq)) return;
+    if (typeof p.runId !== "string" || !p.runId || underway.has(p.runId)) return;
+    const id = JSON.stringify([p.sessionKey, p.runId]);
+    if (!runs.has(id) && runs.size >= 32) return;
+    const run = runs.get(id) ?? { key: p.sessionKey, runId: p.runId };
+    runs.set(id, run);
+    const d = p.data;
+    if (d?.phase === "start") run.start ??= p.seq;
+    if (d?.phase === "error" || d?.aborted || d?.isError || d?.error || d?.stopReason === "error") run.failed = true;
+    if (d?.phase === "end" && p.seq > run.start) {
+      run.done = true;
+      if (prompted.has(run.key)) run.prompted = true;
+    }
+  };
+  const ensureOpen = () => { if (closed) throw new Error("Activity socket disconnected"); };
+  return {
+    ready() { ensureOpen(); return ready; },
+    arm(value) { ensureOpen(); if (ready) challenge = value; },
+    completed(prompt) {
+      ensureOpen();
+      const seen = [...runs.values()];
+      return seen.some(run => {
+        if (!run.done || run.failed || !run.prompted) return false;
+        if (run.key !== key && run.key !== key + ":thread:" + prompt) return false;
+        const identity = prompted.get(run.key);
+        if (identity) return run.runId === identity;
+        return !seen.some(other => other !== run && other.key === run.key && other.start !== undefined);
+      });
+    },
+    summary() {
+      const seen = [...runs.values()];
+      return "userMessages=" + userMessages + " promptedKeys=" + prompted.size + " " +
+        ["start", "done", "prompted", "failed"].map(k => k + "=" + seen.filter(r => r[k] !== undefined).length).join(" ");
+    },
+    close() { socket.close(); },
+  };
+}
+
+async function openActivity(deps, options, chat, channelId) {
+  const api = await deps.platformApi(chat.token);
+  const router = await deps.routerOrigin();
+  const ticket = await api.post("/api/openclaw/ticket", { channelId });
+  const prefix = "agent:octogee-" + options.user + "-coach:mattermost:";
+  if (ticket.gatewayId !== options.gateway || !["group", "channel"].some(kind => ticket.sessionKey === prefix + kind + ":" + channelId)
+    || !/^[a-f0-9-]{36}$/.test(ticket.wsTicket)) throw new Error("Unexpected Activity ticket scope");
+  const url = router.replace(/^http:/, "ws:") + "/g/" + options.gateway + "/api/openclaw/ws/" + ticket.wsTicket;
+  const socket = deps.openSocket(url);
+  return observeActivity(socket, ticket.sessionKey);
 }
 
 export function ledgerEvidence(rows, expected, caller = "the user") {
@@ -172,7 +252,7 @@ export async function placeOnSharedGateway(deps, options) {
 }
 
 export async function coachRoundTrip(deps, options, ledger, existingChat) {
-  const { log, clock } = deps;
+  const { clock } = deps;
   let chat = existingChat;
   if (!chat) {
     const issued = deps.fleet(["user", "issue-passwords", options.user, "--apply"]).response;
@@ -185,11 +265,27 @@ export async function coachRoundTrip(deps, options, ledger, existingChat) {
   const channel = channels.find(Boolean);
   if (!channel) throw new Error(`${options.user} has no ${options.user}-coach channel`);
 
-  const sent = await chat.post("/api/v4/posts", { channel_id: channel.id, message: PROMPT });
+  const activity = options.requireActivity ? await openActivity(deps, options, chat, channel.id) : null;
+  try {
+    if (activity) {
+      await waitFor(activity.ready, { timeoutMs: 30_000, intervalMs: 200, label: "activity.ready for Coach" }, clock);
+    }
+    return await sendAndCheck(deps, options, ledger, { chat, channel, bot, activity });
+  } finally {
+    activity?.close();
+  }
+}
+
+async function sendAndCheck(deps, options, ledger, { chat, channel, bot, activity }) {
+  const { log, clock } = deps;
+  const challenge = activity ? randomUUID() : null;
+  activity?.arm(challenge);
+  const message = challenge ? PROMPT + " Reference " + challenge : PROMPT;
+  const sent = await chat.post("/api/v4/posts", { channel_id: channel.id, message });
   log(`Posted to ${options.user}-coach; waiting up to ${Math.round(options.replyTimeoutMs / 1000)}s for ${bot.username}`);
   const reply = await waitFor(async () => agentReply(
-    await chat.get(`/api/v4/channels/${channel.id}/posts?since=${sent.create_at}`),
-    { botUserId: bot.id, after: sent.create_at },
+    await chat.get(activity ? `/api/v4/posts/${sent.id}/thread` : `/api/v4/channels/${channel.id}/posts?since=${sent.create_at}`),
+    { botUserId: bot.id, after: sent.create_at, prompt: options.requireActivity ? sent.id : undefined },
   ), { timeoutMs: options.replyTimeoutMs, intervalMs: 5_000, label: `a reply from ${bot.username}` }, clock)
     .catch(error => {
       throw new Error(`${error.message}. ${FIRST_TURN_BUG}`);
@@ -209,13 +305,22 @@ export async function coachRoundTrip(deps, options, ledger, existingChat) {
     }
   }, { timeoutMs: 60_000, intervalMs: 5_000, label: "the broker's usage ledger" }, clock);
   log(`Ledger: ${evidence.calls} call(s) to ${evidence.provider}/${evidence.model}, ${evidence.totalTokens} tokens, $${evidence.costUsd.toFixed(6)}`);
+  if (activity) {
+    try {
+      await waitFor(() => activity.completed(sent.id),
+        { timeoutMs: 60_000, intervalMs: 1_000, label: "native Activity start and completion for this Coach prompt" }, clock);
+    } finally {
+      log("Native Activity counts " + activity.summary());
+    }
+    log("Verified native Activity and the threaded Coach reply for the same prompt");
+  }
   return { reply, evidence };
 }
 
 export async function run(deps, options) {
   pinModel(deps, options);
   const user = await placeOnSharedGateway(deps, options);
-  return coachRoundTrip(deps, options, { sql: LEDGER_SQL, variables: { owner: user.id }, caller: "the user" });
+  return coachRoundTrip(deps, { ...options, requireActivity: true }, { sql: LEDGER_SQL, variables: { owner: user.id }, caller: "the user" });
 }
 
 function portForward(kubectl, service, remotePort) {
@@ -338,6 +443,12 @@ export async function kindDependencies(options) {
         forwards.push(chat);
         return mattermostSession(chat.origin, username, password);
       },
+      routerOrigin: async () => {
+        const router = await portForward(kubectl, "gateway-router", 3001);
+        forwards.push(router);
+        return router.origin;
+      },
+      openSocket: url => new WebSocket(url, { headers: { origin: "http://localhost:4322" } }),
       platformApi: async token => {
         const api = await portForward(kubectl, "octogee-api", 3001);
         forwards.push(api);

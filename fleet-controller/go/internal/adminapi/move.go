@@ -9,6 +9,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 )
 
 const (
@@ -99,7 +100,11 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 	if u.Gateway == nil || u.Gateway.GatewayID != m.From || u.OpenClaw.Status != "complete" || source.LiveRelease == nil || *source.LiveRelease != source.DesiredRelease || target.LiveRelease == nil || *target.LiveRelease != target.DesiredRelease || target.DesiredStatus != "running" {
 		return refuse("migration endpoints not settled")
 	}
-	if u.Fences.PendingNativeSchedulerRetirement != nil {
+	if u.Fences.PendingNativeSchedulerRetirement != nil && m.Source == leaseSource && source.GatewayClass == "shared" && target.GatewayClass == "isolated" {
+		if _, e := migration.ReadSchedulerRetirement(ctx, tx, *u, m.To, now); e != nil {
+			return refuse("scheduler retirement custody unavailable")
+		}
+	} else if u.Fences.PendingNativeSchedulerRetirement != nil {
 		if m.Source != placementSource || source.GatewayClass != "shared" || target.GatewayClass != "shared" {
 			return refuse("scheduler retirement pending")
 		}

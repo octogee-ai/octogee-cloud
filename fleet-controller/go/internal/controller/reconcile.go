@@ -186,13 +186,13 @@ func (d *deploymentReconciler) reconcilePod(ctx context.Context, root platformst
 	case convergence.ActionHoldMissingRelease, convergence.ActionHoldUnreleasedChart:
 		return errors.New(action.Error)
 	case convergence.ActionUpsert:
-		if root.GatewayClass == "isolated" && replicas > 0 && opts.EphemeralHomeGiB == nil && opts.HobbyCheckpoint == nil {
+		if root.GatewayClass == "isolated" && replicas > 0 && opts.EphemeralHomeGiB == nil {
 			if err := d.ensurePodHome(ctx, root); err != nil {
 				return err
 			}
 		}
 		if root.GatewayClass == "shared" && d.store != nil {
-			if err := d.checkSharedWrite(ctx, root.GatewayID); err != nil {
+			if err := d.checkSharedWrite(ctx, root.GatewayID, root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && observed != nil && (observed.Replicas == nil || *observed.Replicas > 0)); err != nil {
 				return err
 			}
 		}
@@ -317,7 +317,12 @@ func (d *deploymentReconciler) tick(ctx context.Context, pending pendingReleases
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		release, _ := d.cache.ReadHelmRelease(helm.ReleaseNameForGateway(root.GatewayID))
+		release, _, err := d.cache.ReadHelmRelease(helm.ReleaseNameForGateway(root.GatewayID))
+		if err != nil {
+			delete(pending, root.GatewayID)
+			report(root.GatewayID, "helm-observation", err)
+			continue
+		}
 		if stage, err := d.convergeGateway(ctx, root, current, release, pending, keys); err != nil {
 			report(root.GatewayID, stage, err)
 		}
@@ -401,6 +406,9 @@ func (d *deploymentReconciler) reconcile(ctx context.Context, root platformstate
 		observed = &item
 	}
 	if err := d.recordClusterObservation(ctx, rt, pods); err != nil {
+		return err
+	}
+	if held, err := d.holdDrainingRepair(ctx, root, rel); held || err != nil {
 		return err
 	}
 	desired, available, ready, ok := d.cache.ReadDeploymentReplicas("octogee-gateway-" + id)

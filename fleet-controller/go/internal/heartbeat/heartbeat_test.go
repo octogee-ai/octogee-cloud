@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -86,13 +87,13 @@ func TestEd25519SigningAndLegacyFallback(t *testing.T) {
 			}
 			rec := httptest.NewRecorder()
 			rec.WriteHeader(200)
-			_, _ = rec.Write([]byte(`{"status":"ready","gatewayId":"shared-1","customers":["alice"],"privateProjectCoachWorkspace":true}`))
+			_, _ = rec.Write([]byte(`{"status":"ready","gatewayId":"shared-1","customers":["alice"],"podUid":"p1","privateProjectCoachWorkspace":true}`))
 			return rec.Result(), nil
 		}),
 	}
 
 	baseURL := (&url.URL{Scheme: "http", Host: "gw-shared-1:3003"}).String()
-	okWS, err := client.ReadPrivateProjectAgentWorkspace(context.Background(), baseURL, "shared-1", "alice")
+	okWS, err := client.ReadPrivateProjectAgentWorkspace(context.Background(), baseURL, "shared-1", "p1", "alice")
 	if err != nil || okWS == nil || !*okWS {
 		t.Fatalf("expected legacy fallback workspace=true, got okWS=%v err=%v", okWS, err)
 	}
@@ -127,12 +128,12 @@ func TestEvictionRequiresConsecutiveConfirmedObservations(t *testing.T) {
 					}
 					return s, nil
 				},
-				ReadAssignedSlugs: func(context.Context, string) ([]string, error) {
+				ReadAssignedSlugs: func(context.Context, []string) (map[string][]string, error) {
 					if phase == "unknown-assignment" {
 						return nil, unavailable
 					}
 					if phase == "assigned" {
-						return []string{"sam"}, nil
+						return map[string][]string{"gw": {"sam"}}, nil
 					}
 					return nil, nil
 				},
@@ -188,8 +189,12 @@ func TestPollerEvictionStreaksAndActiveMigrationGuard(t *testing.T) {
 		ListActiveMigrations: func(_ context.Context) ([]ActiveMigrationSource, error) {
 			return []ActiveMigrationSource{{FromGatewayID: "shared-2"}}, nil
 		},
-		ReadAssignedSlugs: func(_ context.Context, _ string) ([]string, error) {
-			return []string{"alice"}, nil
+		ReadAssignedSlugs: func(_ context.Context, ids []string) (map[string][]string, error) {
+			out := map[string][]string{}
+			for _, id := range ids {
+				out[id] = []string{"alice"}
+			}
+			return out, nil
 		},
 		FetchFleetState: func(_ context.Context, gwID string) (*GatewayFleetState, error) {
 			raw, _ := json.Marshal(map[string]any{
@@ -264,5 +269,50 @@ func TestHeartbeatRedundancyAndRelocationHelpers(t *testing.T) {
 	}
 	if ShouldRelocateOnHeartbeat("unreachable", 1000, 200_000, 180_000, true) {
 		t.Fatal("expected no relocation while active migration running")
+	}
+}
+
+func TestPollerReadsAssignmentsOncePerTickAfterEveryObservation(t *testing.T) {
+	var mu sync.Mutex
+	fetched := 0
+	var reads [][]string
+	down := map[string]bool{"gw-2": true}
+	p := NewPoller(PollerDeps{
+		Concurrency:    2,
+		ListGatewayIDs: func(context.Context) ([]string, error) { return []string{"gw-1", "gw-2", "gw-3"}, nil },
+		FetchFleetState: func(_ context.Context, id string) (*GatewayFleetState, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			fetched++
+			if down[id] {
+				return nil, errors.New("unreachable")
+			}
+			return &GatewayFleetState{Status: "ready", Users: []string{"sam", "kim"}}, nil
+		},
+		ReadAssignedSlugs: func(_ context.Context, ids []string) (map[string][]string, error) {
+			if fetched != 3 {
+				t.Errorf("assignments read after %d of 3 observations", fetched)
+			}
+			reads = append(reads, slices.Sorted(slices.Values(ids)))
+			return map[string][]string{"gw-1": {"sam"}, "gw-3": {"kim"}}, nil
+		},
+		WriteHeartbeat: func(_ context.Context, id string, rec GatewayHeartbeatRecord) error {
+			want := map[string]string{"gw-1": "sam", "gw-3": "kim"}[id]
+			if len(rec.MountedCustomers) != 1 || rec.MountedCustomers[0] != want {
+				t.Errorf("%s mounted %v", id, rec.MountedCustomers)
+			}
+			return nil
+		},
+	})
+	if err := p.PollOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(reads) != 1 || !slices.Equal(reads[0], []string{"gw-1", "gw-3"}) {
+		t.Fatalf("assignment reads %v", reads)
+	}
+	down["gw-1"], down["gw-3"] = true, true
+	fetched = 0
+	if err := p.PollOnce(t.Context()); err != nil || len(reads) != 1 {
+		t.Fatalf("read assignments with no reachable gateway: %v %v", err, reads)
 	}
 }

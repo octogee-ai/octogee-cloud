@@ -32,7 +32,7 @@ func (m *vmChartTransport) Request(_ context.Context, req kube.HTTPRequest) (*ku
 	return nil, context.Canceled
 }
 
-func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store) {
+func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store, cold bool) {
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("requires Helm")
 	}
@@ -73,7 +73,7 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store) {
 	check(db.Gateways.PutVMRuntime(ctx, id, map[string]any{"gatewayId": id, "builderIdentity": map[string]any{"ownerUid": uid, "builderSlug": slug, "leaseId": "lease", "generation": 3}}))
 	vm := testVM{state: compute.VmDescription{ID: "123", Name: "name", Zone: "zone", InternalIP: "10.1.1.2", Status: "RUNNING", Metadata: map[string]string{"gateway-id": id, "octogee-owner-uid": uid}}}
 	check(db.FleetRegistry.Create(ctx, map[string]any{"gatewayId": id, "runtime": "gce-vm", "createdAt": 1, "release": 1, "lifecycle": "serving", "helm": map[string]any{}, "lastError": map[string]any{}, "heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": 100}, "vm": map[string]any{"instanceName": "name", "zone": "zone", "instanceId": "123", "internalIp": "10.1.1.2", "status": "RUNNING", "startedAt": 10}, "vmInstance": map[string]any{"replicas": 1, "ownerUid": uid, "builderSlug": slug}}))
-	d := deploymentReconciler{store: db, k8s: kube.NewClient("fixture", &vmChartTransport{}), vm: &vm, chart: "../../../../charts/octogee-gateway", chartFP: strings.Repeat("1", 64), namespace: "fixture", now: func() time.Time { return time.UnixMilli(200) }, env: map[string]string{"GATEWAY_VALUES_FILE": values, "GATEWAY_VM_KUBERNETES_CA_PATH": ca, "GATEWAY_VM_KUBERNETES_API_HOST": "10.0.0.2", "GATEWAY_COMPUTE_PROJECT_ID": "project", "GATEWAY_VM_SPEC_JSON": `{"desktop":"omarchy","serviceAccountEmail":"fixture"}`}}
+	d := deploymentReconciler{store: db, k8s: kube.NewClient("fixture", &vmChartTransport{}), vm: &vm, chart: "../../../../charts/octogee-gateway", chartFP: strings.Repeat("1", 64), namespace: "fixture", now: func() time.Time { return time.UnixMilli(200) }, env: map[string]string{"GATEWAY_VALUES_FILE": values, "GATEWAY_VM_KUBERNETES_CA_PATH": ca, "GATEWAY_VM_KUBERNETES_API_HOST": "10.0.0.2", "GATEWAY_COMPUTE_PROJECT_ID": "project", "GATEWAY_VM_SPEC_JSON": `{"desktop":"omarchy","serviceAccountEmail":"fixture","zones":["zone"],"imageFamily":"family","subnetwork":"fixture"}`}}
 	root, err := db.Gateways.GetRoot(ctx, id)
 	check(err)
 	check(d.convergeVMRelease(ctx, *root, &vm.state))
@@ -106,6 +106,10 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store) {
 	check(err)
 	if after.LiveRelease == nil || *after.LiveRelease != 2 || rt.Release != 2 {
 		t.Fatal("release did not advance")
+	}
+	if cold {
+		testRetainedGuest(t, &d, payload, rt.VM, true)
+		return
 	}
 	t.Run("preemption", func(t *testing.T) {
 		check := func(err error) {
@@ -260,8 +264,9 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store) {
 		}
 
 	})
-	t.Run("prewarm", func(t *testing.T) { testRetainedGuest(t, &d, payload, rt.VM) })
-	for _, slug := range []string{"echo", "retained", "spot"} {
+	t.Run("admission", func(t *testing.T) { testDetachedAdmission(t, &d, payload) })
+	t.Run("prewarm", func(t *testing.T) { testRetainedGuest(t, &d, payload, rt.VM, false) })
+	for _, slug := range []string{"echo", "retained", "spot", "detached", "rearmed", "replaced", "interruption", "expired", "expiredimage"} {
 		t.Run(slug, func(t *testing.T) { verifyFirstBoot(t, &d, payload, checks, slug) })
 	}
 }
@@ -332,7 +337,12 @@ func verifyFirstBoot(t *testing.T, d *deploymentReconciler, payload map[string]a
 	check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": from, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
 	check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: from, UID: uid, Slug: slug, Source: "onboarding", State: "serving", Epoch: 1, CreatedAt: 1, UpdatedAt: 1}))
 	check(db.Users.Patch(ctx, uid, map[string]any{"gateway": map[string]any{"gatewayId": from, "gatewayAssignedAt": 1}}, nil))
-	lease := map[string]any{"leaseId": "lease", "generation": 1, "sourceGatewayId": from, "sourceAssignmentEpoch": 0, "targetGatewayId": id, "status": "provisioning"}
+	detached := slug == "detached" || slug == "rearmed" || slug == "replaced" || slug == "interruption" || slug == "expired" || slug == "expiredimage"
+	generation := 1
+	if detached {
+		generation = 3
+	}
+	lease := map[string]any{"leaseId": "lease", "generation": generation, "sourceGatewayId": from, "sourceAssignmentEpoch": 0, "targetGatewayId": id, "status": "provisioning"}
 	spot := slug == "spot"
 	model, leaseID := "STANDARD", "lease"
 	if spot {
@@ -341,7 +351,7 @@ func verifyFirstBoot(t *testing.T, d *deploymentReconciler, payload map[string]a
 	} else {
 		check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{HasLeaseID: true}))
 	}
-	check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": id, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "isolated", "imageProfile": "isolated", "ownerUid": uid, "builderSlug": slug, "sizingTier": "s", "sizingProfile": "small", "allocation": map[string]any{"leaseId": leaseID, "generation": 1, "claimedByUid": uid}}))
+	check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": id, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "isolated", "imageProfile": "isolated", "ownerUid": uid, "builderSlug": slug, "sizingTier": "s", "sizingProfile": "small", "allocation": map[string]any{"kind": "disposable-builder", "schemaVersion": 1, "leaseId": leaseID, "generation": generation, "claimedByUid": uid}}))
 	check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: id, Release: 1, CreatedAt: 1, CreatedBy: "fixture", Payload: payload, PayloadHash: helm.CanonicalFingerprint(payload)}))
 	fields := initialRegistry(id, 1)
 	fields["runtime"] = "gce-vm"
@@ -352,10 +362,10 @@ func verifyFirstBoot(t *testing.T, d *deploymentReconciler, payload map[string]a
 	rt, err := db.FleetRegistry.Get(ctx, id)
 	check(err)
 	machine := &firstVMFixture{home: map[string]any{"name": "octogee-computer-test-u-echo-home", "id": "11", "source": "projects/project/zones/zone/disks/octogee-computer-test-u-echo-home", "sizeGb": 30}}
-	if slug == "retained" {
+	if slug == "retained" || detached {
 		machine.retained = true
 		machine.home = map[string]any{"id": "11", "projectId": "project", "zone": "zone", "name": "original", "source": "projects/project/zones/zone/disks/original", "sizeGb": float64(30)}
-		check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeDisk": machine.home, "homeMigration": map[string]any{"phase": "complete", "preparedFor": map[string]any{"leaseId": "lease", "generation": 1, "sizingKey": "small"}}}}, nil))
+		check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeDisk": machine.home, "homeMigration": map[string]any{"phase": "complete", "preparedFor": map[string]any{"leaseId": "lease", "generation": generation, "sizingKey": "small"}}}}, nil))
 	}
 	d.vm = machine
 	d.releaseEnvironment = "test"
@@ -373,6 +383,10 @@ func verifyFirstBoot(t *testing.T, d *deploymentReconciler, payload map[string]a
 	} else {
 		lease["sourceAssignmentEpoch"] = 1
 		check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{Statuses: []string{"provisioning"}}))
+	}
+	if detached {
+		testDetachedBoot(t, d, *root, rt, machine)
+		return
 	}
 	if machine.retained || spot {
 		// A mismatched release pin cannot interfere with retained disk custody.

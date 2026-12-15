@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -56,6 +57,20 @@ func (q allocationRequest) apply(ctx context.Context, deps *ServerDeps, dry bool
 		if key == nil || *key == "" {
 			return nil, leaseConflict("current sizing no longer authorizes this allocation")
 		}
+		// Preparation may predate a profile change or a machine replacement.
+		// Observe Compute outside the transaction, then fence the profile and
+		// owner revision before committing a new lease target.
+		var verifiedComputer map[string]any
+		if u.Home.Computer != nil && !q.refresh && u.ActivationLease["status"] == "requested" && *key == q.key {
+			profile, err := deps.Store.Config.GetSizingProfile(ctx, *key)
+			if err != nil {
+				return nil, err
+			}
+			verifiedComputer, _ = profile["computer"].(map[string]any)
+			if verifiedComputer["runtime"] != "gce-vm" || deps.VerifyHome == nil || deps.VerifyHome(ctx, *u, verifiedComputer) != nil {
+				return nil, leaseConflict("parked computer unavailable")
+			}
+		}
 		var result map[string]any
 		err = deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "disposable-gateway.allocate", ReadOnly: dry}, func(tx *platformstate.Store) error {
 			if err := checkPlacementOwner(ctx, tx, q.controller); err != nil {
@@ -68,7 +83,7 @@ func (q allocationRequest) apply(ctx context.Context, deps *ServerDeps, dry bool
 			if current == nil || current.Revision != u.Revision {
 				return errSizingChanged
 			}
-			result, err = q.allocate(ctx, tx, deps, current, *key, deps.Now().UnixMilli(), dry)
+			result, err = q.allocate(ctx, tx, deps, current, *key, verifiedComputer, deps.Now().UnixMilli(), dry)
 			return err
 		})
 		if !errors.Is(err, errSizingChanged) {
@@ -78,7 +93,7 @@ func (q allocationRequest) apply(ctx context.Context, deps *ServerDeps, dry bool
 	return nil, leaseConflict(errSizingChanged.Error())
 }
 
-func (q allocationRequest) allocate(ctx context.Context, tx *platformstate.Store, deps *ServerDeps, u *platformstate.PlatformUserRecord, key string, now int64, dry bool) (map[string]any, error) {
+func (q allocationRequest) allocate(ctx context.Context, tx *platformstate.Store, deps *ServerDeps, u *platformstate.PlatformUserRecord, key string, verifiedComputer map[string]any, now int64, dry bool) (map[string]any, error) {
 	conflict := func(msg string) (map[string]any, error) { return nil, leaseConflict(msg) }
 	result := func(outcome string, id any) map[string]any {
 		return map[string]any{"uid": q.uid, "gatewayId": id, "outcome": outcome}
@@ -173,6 +188,9 @@ func (q allocationRequest) allocate(ctx context.Context, tx *platformstate.Store
 			return nil, err
 		}
 		if parked != nil {
+			if c := u.Home.Computer; c != nil && c["gatewayId"] != parked.GatewayID {
+				return conflict("retained computer has competing parked root")
+			}
 			id := parked.GatewayID
 			rearmed, e := q.rearmRestore(ctx, tx, u, id)
 			if e != nil {
@@ -212,6 +230,13 @@ func (q allocationRequest) allocate(ctx context.Context, tx *platformstate.Store
 	rearmed, err := q.rearmRestore(ctx, tx, u, id)
 	if err != nil {
 		return nil, err
+	}
+	if u.Home.Computer != nil {
+		if computer["runtime"] != "gce-vm" || !reflect.DeepEqual(computer, verifiedComputer) || DetachedComputer(ctx, tx, u) != nil {
+			return conflict("parked computer unavailable")
+		}
+		// Keep the old lease until the controller verifies the actual restored device.
+		rearmed = nil
 	}
 	plan, err := deps.planIsolated(ctx, tx, q.uid, key, q.artifact, false)
 	if err != nil {

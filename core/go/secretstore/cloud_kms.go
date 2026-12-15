@@ -16,6 +16,7 @@ var kmsKeyName = regexp.MustCompile(`^projects/[A-Za-z0-9_:-]+/locations/[a-z0-9
 type cloudKMSEncryptor struct {
 	client *GCPSecretManagerStore
 	name   string
+	cache  *decryptedSecretCache
 }
 
 func NewCloudKMSEncryptor(name string) (Encryptor, error) {
@@ -25,6 +26,7 @@ func NewCloudKMSEncryptor(name string) (Encryptor, error) {
 	return &cloudKMSEncryptor{
 		client: NewGCPSecretManagerStore(GCPSecretManagerOptions{BaseURL: "https://cloudkms.googleapis.com/v1"}),
 		name:   name,
+		cache:  newDecryptedSecretCache(),
 	}, nil
 }
 
@@ -69,6 +71,9 @@ func (e *cloudKMSEncryptor) Open(ctx context.Context, ciphertext, secretContext 
 	if err != nil || len(data) == 0 {
 		return DecryptedSecret{}, errors.New("invalid ciphertext")
 	}
+	if opened, ok := e.cache.get(ciphertext, secretContext); ok {
+		return opened, nil
+	}
 	aad := ""
 	if contextual {
 		aad = secretContext
@@ -77,7 +82,9 @@ func (e *cloudKMSEncryptor) Open(ctx context.Context, ciphertext, secretContext 
 	if err != nil {
 		return DecryptedSecret{}, err
 	}
-	return DecryptedSecret{Plaintext: string(result), Stale: !contextual && secretContext != ""}, nil
+	opened := DecryptedSecret{Plaintext: string(result), Stale: !contextual && secretContext != ""}
+	e.cache.put(ciphertext, secretContext, opened)
+	return opened, nil
 }
 
 func (e *cloudKMSEncryptor) Decrypt(ctx context.Context, ciphertext, secretContext string) (string, error) {

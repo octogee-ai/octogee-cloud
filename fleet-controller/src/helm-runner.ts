@@ -27,17 +27,6 @@ import {
   type K8sApiClient,
 } from "./k8s-api-client.js";
 
-export interface HobbyCheckpointPod {
-  slotId: string;
-  mode?: "cold" | "live";
-  coldDesktop?: "none";
-  livePod?: { podName: string; podUid: string; deploymentUid: string; retainedImageRecovery?: true };
-  releaseNumber?: number;
-  restoreSnapshot?: string;
-  zone: string;
-  machineFamily: string;
-}
-
 export interface HelmRunner {
   readSharedInstallation?(opts: { namespace: string; gatewayId: string; verifySoftware?: boolean }): Promise<{
     instance: HelmInstancesMap[string]; manifestDigest: string; softwareMatches?: boolean | undefined;
@@ -88,7 +77,6 @@ deploymentProjectId?: string;
 gatewayServiceAccount?: string;
     rollStrategy?: "recreate" | "surge";
     waitForReady?: boolean;
-    hobbyCheckpoint?: HobbyCheckpointPod;
     ephemeralHomeGiB?: number;
     deferVmPause?: boolean;
   }): Promise<void>;
@@ -546,7 +534,6 @@ export interface BuildUpgradeArgsOpts {
   valuesFile?: string;
   rollStrategy?: "recreate" | "surge";
   waitForReady?: boolean;
-  hobbyCheckpoint?: HobbyCheckpointPod;
   ephemeralHomeGiB?: number;
 }
 
@@ -637,7 +624,6 @@ function baseChartArgs(opts: BuildUpgradeArgsOpts, command: "upgrade" | "templat
 
 function appendOptionalStringArgs(args: string[], opts: BuildUpgradeArgsOpts): void {
   for (const { option, key } of UPGRADE_STRING_OPTIONS) {
-    if (option === "rollStrategy" && opts.hobbyCheckpoint) continue;
     const value = opts[option];
     if (typeof value === "string" && value.length > 0) args.push(HELM_SET_STRING, `${key}=${value}`);
   }
@@ -662,7 +648,7 @@ function appendOptionalFileArgs(args: string[], opts: BuildUpgradeArgsOpts): voi
 function appendUpgradeApplyArgs(args: string[], opts: BuildUpgradeArgsOpts): void {
   args.push("--server-side=true", "--force-conflicts");
   args.push("--take-ownership");
-  if (opts.waitForReady !== false && !opts.hobbyCheckpoint) args.push("--wait");
+  if (opts.waitForReady !== false) args.push("--wait");
   args.push(`--timeout=${opts.upgradeTimeout}`);
 }
 
@@ -677,47 +663,6 @@ function appendUpgradeApplyArgs(args: string[], opts: BuildUpgradeArgsOpts): voi
  * (no fleet controller --set, no kubectl-set-env field-manager collision risk on
  * the next upgrade — see post-mortem in PR #TBD).
  */
-function appendHobbyCheckpointArgs(args: string[], opts: BuildUpgradeArgsOpts): void {
-  const checkpoint = opts.hobbyCheckpoint;
-  if (!checkpoint) return;
-  if (opts.gatewayClass !== "isolated") {
-    throw new Error("Hobby checkpoints require an isolated gateway");
-  }
-  if (opts.gatewayId !== checkpoint.slotId || !/^hobby-slot-[a-f0-9]{12}$/.test(checkpoint.slotId) ||
-      !/^us-central1-[a-z]$/.test(checkpoint.zone) || checkpoint.machineFamily !== "n2" ||
-      (checkpoint.restoreSnapshot !== undefined &&
-       !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(checkpoint.restoreSnapshot))) {
-    throw new Error("Invalid Hobby checkpoint slot, snapshot or node");
-  }
-  const cold = checkpoint.mode === "cold";
-  if (cold) assertColdCheckpoint(checkpoint);
-  pushSetJson(args, "hobbyCheckpoint", {
-    slotId: checkpoint.slotId,
-    mode: checkpoint.mode,
-    restoreSnapshot: checkpoint.restoreSnapshot,
-    releaseNumber: checkpoint.releaseNumber,
-  });
-  pushSetJson(args, "nodeSelector", {
-    "topology.kubernetes.io/zone": checkpoint.zone,
-    "supported-cpu-platform.cloud.google.com/Intel_Ice_Lake": "true",
-  });
-  const desktop = checkpoint.mode === "live" || (cold && checkpoint.coldDesktop === "none") ? "none" : "x11";
-  args.push(
-    HELM_SET_STRING, "runtimeKind=cluster",
-    HELM_SET_STRING, "runtimeClassName=gvisor",
-    HELM_SET_STRING, `computerDesktop=${desktop}`,
-    HELM_SET_STRING, "computeClass=Balanced",
-    HELM_SET_STRING, cold ? "rollStrategy=surge" : "rollStrategy=recreate",
-  );
-}
-
-function assertColdCheckpoint(checkpoint: HobbyCheckpointPod): void {
-  if (checkpoint.restoreSnapshot !== undefined) throw new Error("Cold checkpoint continuation cannot restore a snapshot");
-  if (!Number.isSafeInteger(checkpoint.releaseNumber) || (checkpoint.releaseNumber ?? 0) < 1) {
-    throw new Error("Cold checkpoint continuation requires the exact desired release number");
-  }
-}
-
 function buildChartArgs(opts: BuildUpgradeArgsOpts, command: "upgrade" | "template"): string[] {
   // String-typed fields use `--set-string` so a digit-only value (e.g.
   // imageTag="3280519" from a CI build-number tag without a SHA suffix)
@@ -730,7 +675,6 @@ function buildChartArgs(opts: BuildUpgradeArgsOpts, command: "upgrade" | "templa
   appendOptionalNumberArgs(args, opts);
   appendOptionalJsonArgs(args, opts);
   appendOptionalFileArgs(args, opts);
-  appendHobbyCheckpointArgs(args, opts);
   return args;
 }
 
@@ -956,58 +900,6 @@ async function prepareSharedRuntimeInstallation(opts: SharedRuntimeInputs): Prom
   } catch (error) {
     await cleanup();
     throw error;
-  }
-}
-
-type HelmUpsert = Parameters<HelmRunner["upsertInstance"]>[0];
-
-interface StandbyObject {
-  kind: string;
-  metadata: { name: string; uid: string; namespace: string; deletionTimestamp?: string; annotations?: Record<string, string> };
-  spec?: { replicas?: number; runtimeClassName?: string; containers?: { name: string; image: string }[] };
-  status?: { phase?: string };
-}
-
-function matchingStandbyImages(pod: StandbyObject, opts: HelmUpsert): boolean {
-  const containers = pod.spec?.containers ?? [];
-  const expected = [
-    ["gateway", `${opts.imageRepository}:${opts.imageTag}`],
-    ["gateway-edge", `${opts.gatewayEdgeImageRepository}:${opts.gatewayEdgeImageTag}`],
-  ];
-  return containers.length === expected.length && expected.every(([role, image]) =>
-    /@sha256:[a-f0-9]{64}$/.test(image) && containers.find(container => container.name === role)?.image === image);
-}
-
-function isExactLiveStandbyPod(pod: StandbyObject | undefined, proof: NonNullable<HobbyCheckpointPod["livePod"]>, opts: HelmUpsert): boolean {
-  return pod !== undefined && pod.metadata.name === proof.podName && pod.metadata.uid === proof.podUid &&
-    pod.status?.phase === "Running" && pod.metadata.annotations?.["octogee.ai/checkpoint-live-slot"] === opts.gatewayId &&
-    pod.metadata.annotations?.["podsnapshot.gke.io/ps-name"] === undefined && pod.spec?.runtimeClassName === "gvisor" &&
-    matchingStandbyImages(pod, opts);
-}
-
-function isExactLiveStandbyDeployment(deployment: StandbyObject | undefined, uid: string): boolean {
-  return deployment?.metadata.uid === uid && deployment.spec?.replicas === 1;
-}
-
-async function assertProvisionedLiveStandby(deps: HelmSubprocessRunnerDeps, opts: HelmUpsert, release: string): Promise<void> {
-  const proof = opts.hobbyCheckpoint?.livePod;
-  const { runKubectl } = deps;
-  if (!proof || !runKubectl || opts.replicas !== 1 || opts.gatewayClass !== "isolated" || !opts.builderIdentity ||
-      opts.hobbyCheckpoint?.restoreSnapshot !== undefined || !/^[a-z0-9-]{1,253}$/.test(proof.podName)) {
-    throw new Error("Live standby admission requires an exact prepared workload and canonical owner");
-  }
-  const result = await runKubectl(["-n", opts.namespace, "get", `pod/${proof.podName}`,
-    `deployment/octogee-gateway-${opts.gatewayId}`, "-o", "json"], { timeoutMs: 30_000 });
-  if (result.code !== 0) throw new Error(`Failed to observe live standby Pod: ${result.stderr.trim()}`);
-  const { items } = JSON.parse(result.stdout) as { items: StandbyObject[] };
-  const pod = items.find(item => item.kind === "Pod");
-  const deployment = items.find(item => item.kind === "Deployment");
-  if (!isExactLiveStandbyPod(pod, proof, opts) || !isExactLiveStandbyDeployment(deployment, proof.deploymentUid) ||
-      items.some(item => item.metadata.namespace !== opts.namespace || item.metadata.deletionTimestamp)) {
-    throw new Error("Live standby Pod or Deployment no longer matches its immutable admission");
-  }
-  if (await getReleaseStatus(deps, opts.namespace, release) !== "deployed") {
-    throw new Error("Live standby requires its original deployed Helm release");
   }
 }
 
@@ -1275,14 +1167,6 @@ export function createHelmSubprocessRunner(deps: HelmSubprocessRunnerDeps): Helm
           annotations: opts.serviceAccount?.annotations,
         });
       };
-
-      if (opts.hobbyCheckpoint?.mode === "live") {
-        await assertProvisionedLiveStandby(deps, opts, release);
-        await ensureServiceAccount();
-        if (!deps.ensureAuthSecret) throw new Error("Live standby owner credentials are unavailable");
-        await deps.ensureAuthSecret({ namespace, gatewayId });
-        return;
-      }
 
       await ensureServiceAccount();
       if (deps.ensureAuthSecret) await deps.ensureAuthSecret({ namespace, gatewayId });

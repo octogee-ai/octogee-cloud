@@ -2,24 +2,23 @@ package workspace
 
 import (
 	"context"
-	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/logging"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/workspacegit"
 )
 
 type managedRepo struct {
-	slug, repo, metadata string
-	project              bool
-	id                   *int64
+	slug, repo, metadata, metadataRoot string
+	project                            bool
+	id                                 *int64
 }
 
-var receiptPattern = regexp.MustCompile("^octogee-customer-git-v3\\ngitea:([^@\\n]+)(?:@([1-9][0-9]{0,15}))?\\n$")
+var receiptPattern = regexp.MustCompile("^octogee-customer-git-v3\\n(?:gitea:([^@\\n]+)(?:@([1-9][0-9]{0,15}))?|(github:[A-Za-z0-9][A-Za-z0-9._-]{0,62}/[A-Za-z0-9][A-Za-z0-9._-]{0,62}))\\n$")
 
 func metadataFile(name string, limit int64) (string, bool) {
 	info, err := os.Lstat(name)
@@ -30,11 +29,15 @@ func metadataFile(name string, limit int64) (string, bool) {
 	return string(raw), err == nil
 }
 
-func customerCheckout(dir string) (managedRepo, bool) {
-	root := os.Getenv("CUSTOMERS_DIR")
-	if root == "" {
-		root = "/home/node/.openclaw/customers"
+func customersRoot() string {
+	if root := os.Getenv("CUSTOMERS_DIR"); root != "" {
+		return root
 	}
+	return "/home/node/.openclaw/customers"
+}
+
+func customerCheckout(dir string) (managedRepo, bool) {
+	root := customersRoot()
 	rel, err := filepath.Rel(root, dir)
 	if err != nil {
 		return managedRepo{}, false
@@ -43,7 +46,8 @@ func customerCheckout(dir string) (managedRepo, bool) {
 	if !IsSafeSlug(parts[0]) {
 		return managedRepo{}, false
 	}
-	base := filepath.Join(filepath.Dir(root), "git-metadata", parts[0])
+	metadataRoot := filepath.Join(filepath.Dir(root), "git-metadata")
+	base := filepath.Join(metadataRoot, parts[0])
 	var meta string
 	switch {
 	case len(parts) == 1:
@@ -53,7 +57,7 @@ func customerCheckout(dir string) (managedRepo, bool) {
 	default:
 		return managedRepo{}, false
 	}
-	return managedRepo{slug: parts[0], metadata: meta, project: len(parts) == 3}, true
+	return managedRepo{slug: parts[0], metadata: meta, metadataRoot: metadataRoot, project: len(parts) == 3}, true
 }
 
 func (m *managedRepo) bind(dir string) bool {
@@ -62,11 +66,14 @@ func (m *managedRepo) bind(dir string) bool {
 			return false
 		}
 	}
-	pointer, ok := metadataFile(filepath.Join(dir, ".git"), 4096)
-	if !ok || pointer != "gitdir: "+m.metadata+"\n" {
-		return false
-	}
 	return m.readReceipt()
+}
+
+func CheckoutGitDirArgs(dir string) []string {
+	if m, managed := customerCheckout(dir); managed {
+		return []string{"--git-dir=" + m.metadata, "--work-tree=" + dir}
+	}
+	return nil
 }
 
 func (m *managedRepo) readReceipt() bool {
@@ -75,6 +82,10 @@ func (m *managedRepo) readReceipt() bool {
 		return false
 	}
 	match := receiptPattern.FindStringSubmatch(receipt)
+	if match != nil && match[3] != "" {
+		m.repo = match[3]
+		return true
+	}
 	if match == nil || !IsSafeSlug(match[1]) {
 		return false
 	}
@@ -89,72 +100,57 @@ func (m *managedRepo) readReceipt() bool {
 	return true
 }
 
-func (m managedRepo) canonical(ctx context.Context, env []string) bool {
+func workspaceCommandEnv(ctx context.Context, dir, command string, env []string) ([]string, error) {
+	m, managed := customerCheckout(dir)
+	if !managed {
+		untracked, err := workspacegit.VerifyLocalConfigAndRepairIndex(ctx, dir, env)
+		logUntrackedNestedRepositories(dir, untracked)
+		if err != nil {
+			return nil, err
+		}
+		return env, nil
+	}
+	if !m.bind(dir) {
+		return nil, &workspacegit.UnsafeRepositoryError{Entry: workspacegit.UntrustedMetadata}
+	}
 	remote, err := workspacegit.Remote(m.slug, m.repo)
 	if err != nil {
-		return false
-	}
-	cfg := filepath.Join(m.metadata, "config")
-	if _, ok := metadataFile(cfg, 65536); !ok {
-		return false
-	}
-	cmd := exec.CommandContext(ctx, "git", "config", "--no-includes", "--file", cfg, "--null", "--list")
-	cmd.Env = env
-	raw, err := cmd.Output()
-	if err != nil {
-		return false
+		return nil, err
 	}
 	branch := GithubCheckpointBranch(m.repo)
 	if branch == "" {
 		branch = "main"
 	}
-	var urls, fetches int
-	for _, entry := range strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00") {
-		key, value, ok := strings.Cut(entry, "\n")
-		if !ok {
-			return false
-		}
-		switch key {
-		case "core.repositoryformatversion", "core.filemode", "core.bare", "core.logallrefupdates", "core.symlinks", "core.ignorecase", "core.precomposeunicode", "user.name", "user.email":
-		case "remote.origin.url":
-			if value != remote {
-				return false
-			}
-			urls++
-		case "remote.origin.fetch":
-			if value != "+refs/heads/*:refs/remotes/origin/*" {
-				return false
-			}
-			fetches++
-		case "branch." + branch + ".remote":
-			if value != "origin" {
-				return false
-			}
-		case "branch." + branch + ".merge":
-			if value != "refs/heads/"+branch {
-				return false
-			}
-		default:
-			return false
-		}
+	untracked, err := (workspacegit.Checkout{MetadataRoot: m.metadataRoot, GitDir: m.metadata, WorkTree: dir, Remote: remote, Branch: branch}).VerifyAndRepairIndex(ctx, env)
+	logUntrackedNestedRepositories(dir, untracked)
+	if err != nil {
+		return nil, err
 	}
-	return urls == 1 && fetches == 1
-}
-
-func workspaceRemoteEnv(ctx context.Context, dir, command string, env []string) ([]string, error) {
-	if command != "ls-remote" && command != "push" && command != "fetch" {
+	if command != "ls-remote" && command != "push" && command != "fetch" || strings.HasPrefix(m.repo, "github:") {
 		return env, nil
-	}
-	m, ok := customerCheckout(dir)
-	if !ok {
-		return env, nil
-	}
-	if !m.bind(dir) || !m.canonical(ctx, env) {
-		return nil, errors.New("workspace remote binding unavailable")
 	}
 	config, err := workspacegit.RequestEnvironment(ctx, m.slug, m.repo, command == "push")
 	if err != nil {
 		return nil, err
 	}
 	return append(env, config...), nil
+}
+
+func GuardCustomerCheckout(ctx context.Context, dir string, env []string) error {
+	if _, managed := customerCheckout(dir); !managed {
+		return nil
+	}
+	_, err := workspaceCommandEnv(ctx, dir, "", env)
+	if err != nil && ctx.Err() == nil {
+		gitRepairLogger.Warn("workspace-git: refused a workspace checkout", logging.Fields{"workTree": dir, "error": err.Error()})
+	}
+	return err
+}
+
+var gitRepairLogger = logging.NewServiceLogger("gateway-edge")
+
+func logUntrackedNestedRepositories(dir string, paths []string) {
+	for _, path := range paths {
+		gitRepairLogger.Warn("workspace-git: removed a nested repository from the index", logging.Fields{"workTree": dir, "path": path})
+	}
 }

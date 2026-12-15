@@ -44,6 +44,14 @@ func (h *hashingResponse) Write(b []byte) (int, error) {
 	return h.sum.Write(b)
 }
 
+type deadlineResponse struct {
+	http.ResponseWriter
+	read, write *time.Time
+}
+
+func (d deadlineResponse) SetReadDeadline(t time.Time) error  { *d.read = t; return nil }
+func (d deadlineResponse) SetWriteDeadline(t time.Time) error { *d.write = t; return nil }
+
 func allocatedDuring(fn func()) uint64 {
 	var before, after runtime.MemStats
 	runtime.GC()
@@ -101,11 +109,17 @@ func TestPostgresAgentExportSnapshotStreams(t *testing.T) {
 	now := time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
 	h := brokers.NewAgentImportBrokerHandler(brokers.AgentImportDeps{DB: s, Store: &agentImportStoreAdapter{store: s}, Blobs: blobs, Now: func() time.Time { return now }, Features: publicroutes.NewFeaturePolicy(publicroutes.NewStaticFeatureFlagProvider([]publicroutes.FeatureFlagKey{publicroutes.FlagAgentExport}), time.Second, nil)})
 	bound := middleware.WithAuthUser(middleware.WithBoundTenant(t.Context(), middleware.BoundTenant{Kind: "gateway", GatewayID: transferGateway, OwnerUID: transferUID}), middleware.AuthUser{UID: transferUID, WorkspaceSlug: transferSlug})
+	var readDeadline, writeDeadline time.Time
 	send := func(w http.ResponseWriter, method, path, contentType string, body io.Reader, size int64) {
 		r := httptest.NewRequest(method, path, body).WithContext(bound)
 		r.ContentLength = size
 		r.Header.Set("Content-Type", contentType)
-		h.ServeHTTP(w, r)
+		readDeadline, writeDeadline = time.Time{}, time.Time{}
+		h.ServeHTTP(deadlineResponse{w, &readDeadline, &writeDeadline}, r)
+	}
+	bounded := func() bool {
+		limit := time.Now().Add(10 * time.Minute)
+		return readDeadline.After(time.Now()) && readDeadline.Before(limit) && writeDeadline.After(time.Now()) && writeDeadline.Before(limit)
 	}
 	sendJSON := func(method, path string, body any) *httptest.ResponseRecorder {
 		raw, _ := json.Marshal(body)
@@ -151,8 +165,14 @@ func TestPostgresAgentExportSnapshotStreams(t *testing.T) {
 	if saved.Code != 204 {
 		t.Fatal(saved.Code, saved.Body.String())
 	}
+	if !bounded() {
+		t.Fatal("snapshot upload has no connection deadline", readDeadline, writeDeadline)
+	}
 	var read *hashingResponse
 	getAlloc := allocatedDuring(func() { read = get() })
+	if !bounded() {
+		t.Fatal("snapshot download has no connection deadline", readDeadline, writeDeadline)
+	}
 	if want := sha256.Sum256(payload); read.code != 200 || read.n != size || !bytes.Equal(read.sum.Sum(nil), want[:]) || read.header.Get("Content-Length") != fmt.Sprint(size) {
 		t.Fatal("snapshot round trip changed the bytes", read.code, read.n)
 	}

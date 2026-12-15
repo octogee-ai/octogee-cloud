@@ -27,8 +27,33 @@ type DeletionPlan struct {
 
 var (
 	ErrDeletionMissing  = errors.New("user not found")
-	ErrDeletionConflict = errors.New("user cleanup already in progress or runtime busy")
+	ErrDeletionConflict = errors.New("Cleanup already in progress")
 )
+
+const stoppedTeardownRefusal = "a cloud teardown of this user stopped part way and left it erasing; retry its deprovision-user operation to finish it"
+
+type DeletionConflictError struct {
+	Reason  string
+	Details map[string]any
+}
+
+func (e *DeletionConflictError) Error() string {
+	if e.Reason == "" {
+		return ErrDeletionConflict.Error()
+	}
+	return e.Reason
+}
+
+func (e *DeletionConflictError) Unwrap() error {
+	return ErrDeletionConflict
+}
+
+func optionalDeletionID(id string) any {
+	if id == "" {
+		return nil
+	}
+	return id
+}
 
 func VerificationOwnerDigest(deletionID, uid string) string {
 	var b bytes.Buffer
@@ -75,20 +100,37 @@ func (s *Store) ScheduleCustomerDeletion(ctx context.Context, q DeletionRequest)
 			return ErrDeletionConflict
 		}
 		if lc := u.AccountLifecycle; lc != nil && (lc.Status == "deletion_scheduled" || lc.Status == "erasing") {
-			if !q.EraseNow || lc.Status != "deletion_scheduled" || lc.DeletionID == "" {
-				return ErrDeletionConflict
+			if q.EraseNow && lc.Status == "deletion_scheduled" {
+				if lc.DeletionID == "" {
+					return &DeletionConflictError{Reason: "Scheduled deletion is missing its deletion id"}
+				}
+				plan, err = tx.accelerateErasure(ctx, q, u)
+				return err
 			}
-			plan, err = tx.accelerateErasure(ctx, q, u)
-			return err
+			conflict := &DeletionConflictError{Details: map[string]any{"deletionId": optionalDeletionID(lc.DeletionID)}}
+			if lc.Status == "erasing" && lc.DeletionID == "" {
+				conflict.Reason = stoppedTeardownRefusal
+			}
+			return conflict
 		}
 		ops, err := tx.Journal.ListOperationsForUID(ctx, q.UID, "", []string{"running", "pending"})
 		if err != nil {
 			return err
 		}
-		for _, op := range ops {
-			if op.Kind == "suspend-user" || op.Kind == "erase-user" || op.Kind == "deprovision-user" || op.MigrationCancellationDeferred() {
-				return ErrDeletionConflict
+		for _, blocks := range []func(OperationRecord) bool{
+			OperationRecord.MigrationBlocksDeletion,
+			func(op OperationRecord) bool {
+				return op.Kind == "suspend-user" || op.Kind == "erase-user" || op.Kind == "deprovision-user"
+			},
+		} {
+			for _, op := range ops {
+				if blocks(op) {
+					return &DeletionConflictError{Details: map[string]any{"operationId": op.ID}}
+				}
 			}
+		}
+		if err := tx.CancelQueuedMigrations(ctx, q.UID, id, q.Now); err != nil {
+			return err
 		}
 		after := q.Now
 		if !q.EraseNow {
@@ -135,15 +177,18 @@ func (tx *Store) accelerateErasure(ctx context.Context, q DeletionRequest, u *Pl
 	if err != nil {
 		return empty, err
 	}
-	if job == nil || job.UID == nil || *job.UID != q.UID || job.ErasureOperationID == nil || lc.SuspendedAt == nil {
-		return empty, ErrDeletionConflict
+	if job == nil || job.ErasureOperationID == nil {
+		return empty, &DeletionConflictError{Reason: "Scheduled deletion is missing its durable erasure operation", Details: map[string]any{"deletionId": lc.DeletionID}}
+	}
+	if job.UID == nil || *job.UID != q.UID || lc.SuspendedAt == nil {
+		return empty, &DeletionConflictError{Details: map[string]any{"deletionId": lc.DeletionID}}
 	}
 	op, err := tx.Journal.GetOperation(ctx, *job.ErasureOperationID)
 	if err != nil {
 		return empty, err
 	}
 	if op == nil || op.Kind != "erase-user" || op.Input["uid"] != q.UID || op.Input["deletionId"] != job.DeletionID || (op.Status != "pending" && op.Status != "running") {
-		return empty, ErrDeletionConflict
+		return empty, &DeletionConflictError{Reason: "Scheduled erasure operation is not runnable", Details: map[string]any{"deletionId": lc.DeletionID, "erasureOperationId": *job.ErasureOperationID}}
 	}
 	after := min(job.EraseAfter, q.Now)
 	lifecycle := map[string]any{"status": lc.Status, "deletionId": job.DeletionID, "eraseAfter": after, "suspendedAt": *lc.SuspendedAt}
@@ -173,17 +218,8 @@ func (s *Store) SuspendPlatformAccess(ctx context.Context, uid, deletionID strin
 	if u == nil || u.Gateway != nil || u.AccountLifecycle == nil || u.AccountLifecycle.Status != "deletion_scheduled" || u.AccountLifecycle.DeletionID != deletionID || u.Fences.RestoreFence != nil {
 		return ErrDeletionConflict
 	}
-	ops, err := s.Journal.ListOperationsForUID(ctx, uid, "migrate-user", []string{"running", "pending"})
-	if err != nil {
+	if err := s.CancelQueuedMigrations(ctx, uid, deletionID, now); err != nil {
 		return err
-	}
-	for _, op := range ops {
-		if op.Status != "pending" || op.Kind != "migrate-user" || op.MigrationCancellationDeferred() {
-			return ErrDeletionConflict
-		}
-		if err := s.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "failed", "completedAt": now, "error": "cancelled for account deletion", "cancelledByDeletionId": deletionID}, &OperationFence{Revision: op.Revision}); err != nil {
-			return err
-		}
 	}
 	for _, q := range []string{
 		"UPDATE $schema.workspaces SET owner_active=false WHERE owner_uid=$1 AND owner_active",
@@ -204,4 +240,20 @@ func (s *Store) ArtifactWorkersDrained(ctx context.Context, uid string) (bool, e
  SELECT 1 FROM $schema.chat_artifact_jobs WHERE owner_uid=$1 AND status='processing' AND
  (lease_expires_at IS NULL OR lease_expires_at::timestamptz > current_timestamp))`, uid).Scan(&ok)
 	return ok, err
+}
+
+func (s *Store) CancelQueuedMigrations(ctx context.Context, uid, deletionID string, now int64) error {
+	ops, err := s.Journal.ListOperationsForUID(ctx, uid, "migrate-user", []string{"running", "pending"})
+	if err != nil {
+		return err
+	}
+	for _, op := range ops {
+		if op.Status != "pending" || op.Kind != "migrate-user" || op.MigrationCancellationDeferred() {
+			return ErrDeletionConflict
+		}
+		if err := s.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "failed", "completedAt": now, "error": "cancelled for account deletion", "cancelledByDeletionId": deletionID}, &OperationFence{Revision: op.Revision}); err != nil {
+			return err
+		}
+	}
+	return nil
 }

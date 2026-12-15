@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 type Opcode byte
@@ -87,10 +88,10 @@ func newConn(c net.Conn, br *bufio.Reader, bw *bufio.Writer, isServer bool, maxP
 		maxPayload = DefaultMaxPayloadBytes
 	}
 	if br == nil {
-		br = bufio.NewReaderSize(c, 32*1024)
+		br = bufio.NewReader(c)
 	}
 	if bw == nil {
-		bw = bufio.NewWriterSize(c, 32*1024)
+		bw = bufio.NewWriter(c)
 	}
 	return &Conn{
 		conn:       c,
@@ -308,7 +309,7 @@ func Dial(ctx context.Context, rawURL string, opts DialOptions) (*Conn, *http.Re
 		_ = netConn.Close()
 		return nil, nil, err
 	}
-	br := bufio.NewReaderSize(netConn, 32*1024)
+	br := bufio.NewReader(netConn)
 	dummyReq := &http.Request{Method: http.MethodGet, URL: u}
 	resp, err := http.ReadResponse(br, dummyReq)
 	if err != nil {
@@ -370,7 +371,7 @@ func (c *Conn) writeFrame(opcode Opcode, fin bool, payload []byte) error {
 		copy(hdr[idx:idx+4], mask[:])
 		idx += 4
 	}
-	if _, err := c.bw.Write(hdr[:idx]); err != nil {
+	if _, err := c.bw.Write(append(c.bw.AvailableBuffer(), hdr[:idx]...)); err != nil {
 		return err
 	}
 	if n > 0 {
@@ -379,16 +380,25 @@ func (c *Conn) writeFrame(opcode Opcode, fin bool, payload []byte) error {
 				return err
 			}
 		} else {
-			masked := make([]byte, n)
-			for i := 0; i < n; i++ {
-				masked[i] = payload[i] ^ mask[i&3]
-			}
-			if _, err := c.bw.Write(masked); err != nil {
+			if err := c.writeMasked(payload, mask); err != nil {
 				return err
 			}
 		}
 	}
 	return c.bw.Flush()
+}
+
+func (c *Conn) writeMasked(payload []byte, mask [4]byte) error {
+	masked := c.bw.AvailableBuffer()
+	if cap(masked) < len(payload) {
+		masked = make([]byte, len(payload))
+	}
+	masked = masked[:len(payload)]
+	for i, b := range payload {
+		masked[i] = b ^ mask[i&3]
+	}
+	_, err := c.bw.Write(masked)
+	return err
 }
 
 func (c *Conn) WriteMessage(op Opcode, data []byte) error {
@@ -429,7 +439,11 @@ func (c *Conn) WriteClose(code uint16, reason string) error {
 		return c.writeFrame(OpcodeClose, true, nil)
 	}
 	if len(reason) > 123 {
-		reason = reason[:123]
+		cut := 123
+		for !utf8.RuneStart(reason[cut]) {
+			cut--
+		}
+		reason = reason[:cut]
 	}
 	buf := make([]byte, 2+len(reason))
 	binary.BigEndian.PutUint16(buf[:2], code)
@@ -707,6 +721,7 @@ type Route struct {
 	MaxPayloadBytes  int64
 	Authorize        func(r *http.Request) error
 	OnUpgrade        func(conn *Conn, r *http.Request, ticket string)
+	OnAcceptFailed   func(r *http.Request)
 }
 
 type UpgradeRouter struct {
@@ -786,6 +801,9 @@ func (u *UpgradeRouter) Dispatch(w http.ResponseWriter, r *http.Request) bool {
 	}
 	conn, err := Accept(w, r, AcceptOptions{MaxPayloadBytes: maxPayload})
 	if err != nil {
+		if matched.OnAcceptFailed != nil {
+			matched.OnAcceptFailed(r)
+		}
 		return true
 	}
 	if matched.OnUpgrade != nil {
