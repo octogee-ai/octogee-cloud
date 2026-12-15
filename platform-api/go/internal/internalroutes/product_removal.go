@@ -15,6 +15,7 @@ type projectLifecycleStore interface {
 	ArchiveProject(context.Context, *platformstate.WorkspaceProject, []platformstate.WorkspaceChannel, map[string]any) error
 	PrepareRemoval(context.Context, *platformstate.WorkspaceProject, func(platformstate.ProjectGrant) error) error
 	FinalizeRemoval(context.Context, *platformstate.WorkspaceProject, []platformstate.WorkspaceChannel) error
+	RevokeProjectMember(context.Context, *platformstate.WorkspaceProject, string, func(platformstate.ProjectGrant) error) (bool, error)
 }
 
 func (a *FullPlatformStateAdapter) ArchiveProject(ctx context.Context, p *platformstate.WorkspaceProject, channels []platformstate.WorkspaceChannel, patch map[string]any) error {
@@ -43,6 +44,16 @@ func (a *FullPlatformStateAdapter) PrepareRemoval(ctx context.Context, p *platfo
 		}
 		return tx.Workspaces.RevokeProjectGrants(ctx, p, revoke)
 	})
+}
+
+func (a *FullPlatformStateAdapter) RevokeProjectMember(ctx context.Context, p *platformstate.WorkspaceProject, uid string, revoke func(platformstate.ProjectGrant) error) (bool, error) {
+	var tracked bool
+	err := a.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.membership.revoke", MaxAttempts: 1}, func(tx *platformstate.Store) error {
+		var err error
+		tracked, err = tx.Workspaces.RevokeProjectGrant(ctx, p, uid, revoke)
+		return err
+	})
+	return tracked, err
 }
 
 func (a *FullPlatformStateAdapter) FinalizeRemoval(ctx context.Context, p *platformstate.WorkspaceProject, channels []platformstate.WorkspaceChannel) error {
@@ -176,6 +187,42 @@ func (d PlatformStateAPIDeps) revokeProjectGrant(ctx context.Context, p *platfor
 		return d.ChatHost.RevokeProjectMember(bounded, g.ChannelID, g.TeamID, p.WorkspaceSlug+"-proj-"+p.ProjectSlug+"-general", g.ChatUserID, g.ManageChat, g.RemoveTeam, true)
 	}
 	return nil
+}
+
+func removeProductProjectMember(w http.ResponseWriter, r *http.Request, d PlatformStateAPIDeps) {
+	ctx := r.Context()
+	slug, pid, uid := r.PathValue("slug"), r.PathValue("pid"), r.PathValue("uid")
+	store, ok := d.Store.(projectLifecycleStore)
+	if !ok {
+		server.WriteError(w, 503, "project_member_delete_failed")
+		return
+	}
+	p, err := d.Store.GetWorkspaceProject(ctx, slug, pid)
+	if err != nil {
+		server.WriteError(w, 503, "project_member_delete_failed")
+		return
+	}
+	if p != nil {
+		tracked, err := store.RevokeProjectMember(ctx, p, uid, func(g platformstate.ProjectGrant) error {
+			if g.ManageGit && d.GitHost == nil {
+				return errors.New("git unavailable")
+			}
+			return d.revokeProjectGrant(ctx, p, g)
+		})
+		if err != nil {
+			server.WriteError(w, 502, "project_member_revoke_failed")
+			return
+		}
+		if tracked {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+	}
+	if err := d.Store.DeleteProjectMember(ctx, slug, pid, uid); err != nil {
+		server.WriteError(w, 503, "project_member_delete_failed")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func removeProductProject(w http.ResponseWriter, r *http.Request, d PlatformStateAPIDeps) {
