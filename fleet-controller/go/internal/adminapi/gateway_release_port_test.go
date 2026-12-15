@@ -1,0 +1,150 @@
+package adminapi
+
+import (
+	"context"
+	"encoding/json"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+)
+
+type gatewayReleasePort struct{ *placementFixture }
+
+func newGatewayReleasePort(t *testing.T) *gatewayReleasePort {
+	t.Helper()
+	return &gatewayReleasePort{&placementFixture{t: t, db: postgresAdminFixture(t), now: 9_000_000}}
+}
+
+func (p *gatewayReleasePort) call(method, path, body string) (int, map[string]any) {
+	p.t.Helper()
+	server := NewServer(ServerDeps{Store: p.db, Now: func() time.Time { return time.UnixMilli(p.now) },
+		Identity: IdentityProviderFunc{Fn: func(context.Context, string) (VerifiedIdentity, error) {
+			return VerifiedIdentity{OwnerID: "operator", Operator: true, OperatorOnly: true}, nil
+		}},
+	})
+	defer server.Shutdown(context.Background())
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(method, "/api/admin"+path, strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer operator")
+	req.Header.Set("Content-Type", "application/json")
+	server.Handler().ServeHTTP(w, req)
+	var out map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	return w.Code, out
+}
+
+func (p *gatewayReleasePort) appendRelease(id string, latest int, imageTag string) {
+	p.t.Helper()
+	note := "bump"
+	_, err := p.db.Gateways.AppendRelease(p.t.Context(), platformstate.AppendGatewayReleaseInput{GatewayID: id, ExpectedLatestRelease: latest, CreatedAt: 2000, CreatedBy: "fixture", Note: &note,
+		Payload: placementRow{"imageRepository": "registry.example/gateway", "imageTag": imageTag}, PayloadHash: "hash-" + imageTag, Activate: true, UpdatedBy: "fixture"})
+	p.check(err)
+}
+
+func (p *gatewayReleasePort) gateway(id string) *platformstate.GatewayRoot {
+	p.t.Helper()
+	root, err := p.db.Gateways.GetRoot(p.t.Context(), id)
+	p.check(err)
+	return root
+}
+
+func (p *gatewayReleasePort) rollouts(id string) int {
+	p.t.Helper()
+	ops, err := p.db.Journal.ListOperationsByStatus(p.t.Context(), []string{"pending", "running"})
+	p.check(err)
+	n := 0
+	for _, op := range ops {
+		if op.Kind == "rollout" && ptrStringValue(op.GatewayID) == id {
+			n++
+		}
+	}
+	return n
+}
+
+func TestPostgresGatewayRollbackCutsANewReleaseAndNeverRewritesHistory(t *testing.T) {
+	p := newGatewayReleasePort(t)
+	p.user("uid-gamma", "gamma", "", nil)
+	p.isolated("builder-gamma", "uid-gamma", "gamma", nil)
+	p.release("builder-gamma", 1, "abc1234")
+	p.appendRelease("builder-gamma", 1, "deadbee")
+
+	status, body := p.call("GET", "/gateways/builder-gamma/releases", "")
+	releases, _ := body["releases"].([]any)
+	if status != 200 || body["latestRelease"] != float64(2) || body["desiredRelease"] != float64(2) || len(releases) != 2 ||
+		releases[0].(map[string]any)["release"] != float64(2) || releases[0].(map[string]any)["note"] != "bump" || releases[1].(map[string]any)["release"] != float64(1) {
+		t.Fatalf("releases: %d %v", status, body)
+	}
+	if status, _ := p.call("GET", "/gateways/builder-missing/releases", ""); status != 404 {
+		t.Fatalf("missing gateway releases: %d", status)
+	}
+	if status, _ := p.call("POST", "/gateways/builder-gamma/releases/9/rollback", "{}"); status != 404 || p.gateway("builder-gamma").LatestRelease != 2 || p.rollouts("builder-gamma") != 0 {
+		t.Fatalf("unknown release: %d", status)
+	}
+
+	status, body = p.call("POST", "/gateways/builder-gamma/releases/1/rollback", "{}")
+	if status != 202 || body["release"] != float64(3) || body["rolledBackFrom"] != float64(1) {
+		t.Fatalf("rollback: %d %v", status, body)
+	}
+	third, err := p.db.Gateways.GetRelease(t.Context(), "builder-gamma", 3)
+	p.check(err)
+	if third == nil || third.Payload["imageTag"] != "abc1234" || ptrIntValue(third.SourceRelease) != 1 || !strings.Contains(ptrStringValue(third.Note), "rollback to release 1") {
+		t.Fatalf("release 3 %+v", third)
+	}
+	for release, tag := range map[int]string{1: "abc1234", 2: "deadbee"} {
+		old, err := p.db.Gateways.GetRelease(t.Context(), "builder-gamma", release)
+		p.check(err)
+		if old.Payload["imageTag"] != tag {
+			t.Fatalf("release %d rewritten: %v", release, old.Payload)
+		}
+	}
+	if root := p.gateway("builder-gamma"); root.LatestRelease != 3 {
+		t.Fatalf("root %+v", root)
+	}
+	op, err := p.db.Journal.GetOperation(t.Context(), asString(body["operationId"]))
+	p.check(err)
+	if op == nil || op.Kind != "rollout" || op.Input["gatewayId"] != "builder-gamma" || op.Input["targetRelease"] != float64(3) || p.rollouts("builder-gamma") != 1 {
+		t.Fatalf("rollout %+v", op)
+	}
+}
+
+func TestPostgresSharedGatewayIsNeverDeployedInPlace(t *testing.T) {
+	p := newGatewayReleasePort(t)
+	p.root("shared-zero", nil)
+	p.release("shared-zero", 1, "abc1234")
+	status, body := p.call("POST", "/gateways/shared-zero/deploy", `{"sourceSha":"`+strings.Repeat("a", 40)+`"}`)
+	if status != 409 || body["gatewayId"] != "shared-zero" {
+		t.Fatalf("%d %v", status, body)
+	}
+	if root := p.gateway("shared-zero"); root.LatestRelease != 1 || root.DesiredRelease != 1 || p.rollouts("shared-zero") != 0 {
+		t.Fatalf("refused deploy wrote %+v", root)
+	}
+}
+
+func TestPostgresRetirementWaitsForTheDesiredReleaseToGoLive(t *testing.T) {
+	p := newGatewayReleasePort(t)
+	p.root("shared-zeta", nil)
+	p.release("shared-zeta", 1, "abc1234")
+	p.appendRelease("shared-zeta", 1, "deadbee")
+	p.check(p.db.FleetRegistry.Create(t.Context(), placementRow{"gatewayId": "shared-zeta", "runtime": "cluster", "createdAt": 1, "release": 2, "lifecycle": "serving", "helm": placementRow{}, "lastError": placementRow{}, "heartbeat": p.ready()}))
+	if root := p.gateway("shared-zeta"); root.DesiredRelease != 2 || ptrIntValue(root.LiveRelease) != 1 {
+		t.Fatalf("fixture %+v", root)
+	}
+	status, body := p.call("DELETE", "/gateways/shared-zeta", "")
+	if status != 409 {
+		t.Fatalf("%d %v", status, body)
+	}
+	root := p.gateway("shared-zeta")
+	if root.DesiredStatus != "running" || root.RetirementClaim != nil || p.rollouts("shared-zeta") != 0 {
+		t.Fatalf("refused retirement claimed %+v", root)
+	}
+	ops, err := p.db.Journal.ListOperationsByStatus(t.Context(), []string{"pending"})
+	p.check(err)
+	for _, op := range ops {
+		if op.Kind == "retire-gateway" {
+			t.Fatalf("refused retirement queued %s", op.ID)
+		}
+	}
+}
