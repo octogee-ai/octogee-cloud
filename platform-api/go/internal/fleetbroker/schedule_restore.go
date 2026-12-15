@@ -60,6 +60,9 @@ func scheduleRestore(ctx context.Context, tx FleetBrokerStore, b middleware.Boun
 		recorded == nil || len(recorded["jobs"].([]any)) == 0 || !schedulesOwnedBy(recorded, *u.Slug) {
 		return nil, "nothing_to_restore", nil
 	}
+	if stringField(last, "podUid") == "" {
+		return nil, unknownScheduleWriter, nil
+	}
 	delete(recorded, "retainedJobIds")
 	return recorded, "", nil
 }
