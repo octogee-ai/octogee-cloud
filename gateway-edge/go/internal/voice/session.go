@@ -1893,7 +1893,12 @@ func (n *NativeTalkSession) Finalize(ctx context.Context) error {
 		sock := n.sock
 		n.mu.Unlock()
 		if nid != "" && sock != nil {
-			_, _ = sock.RPC.Call(ctx, "talk.session.end", map[string]any{"sessionId": nid}, 5*time.Second)
+			if _, err := sock.RPC.Call(ctx, "talk.session.end", map[string]any{"sessionId": nid}, 5*time.Second); err != nil {
+				n.mu.Lock()
+				n.archiveTruncated = true
+				n.mu.Unlock()
+				n.opts.Log("native voice finalization incomplete", map[string]any{"error": n.safeError(err)})
+			}
 		}
 	})
 	// OnClose tears down the route and may call Finalize again. Let Once
