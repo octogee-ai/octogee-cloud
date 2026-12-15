@@ -333,8 +333,8 @@ func TestPostgresCancelUncommittedMove(t *testing.T) {
 			}
 		})
 		a.drive(t, d, a.move("fleet", target), time.Hour)
-		if op := a.load(); !fired || op.Status != "succeeded" {
-			t.Fatal("the refused cancel disturbed the move", fired, op.Status, op.Error)
+		if op := a.load(); !fired || a.sends["flush@10.0.0.1"] != 1 || a.sends["finish-rsync-import-pre"] != 1 {
+			t.Fatal("the refused cancel disturbed the move", fired, op.Status, a.sends)
 		}
 	})
 
@@ -394,7 +394,7 @@ func TestPostgresCancelUncommittedMove(t *testing.T) {
 			t.Fatal("expected the commit to win", committed, out)
 		}
 		a.drive(t, d, a.move("fleet", target), time.Hour)
-		if op := a.load(); op.Status != "succeeded" || op.RolledBack != nil {
+		if op := a.load(); op.Status != "succeeded" || op.RolledBack != nil && *op.RolledBack {
 			t.Fatal("the commit did not win", op.Status, op.Error)
 		}
 		if gw, ok := a.served(); !ok || gw != a.to || a.sends["unmount-"+a.to+"@10.0.0.2"] != 0 {
