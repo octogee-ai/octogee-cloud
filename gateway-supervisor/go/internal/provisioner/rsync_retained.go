@@ -30,6 +30,8 @@ type retainedCheckout struct {
 // Only Fleet's signed finish requests carry the checked rebind. Require
 // identical proof at pre-copy and publication, plus the live broker claim.
 type operatorRebind struct {
+	Generation                                  int64
+	ReturnMigrationID                           string
 	UID, LeaseID, SourceGatewayID, TargetPodUID string
 	SourceEpoch, ClaimStartedAt                 int64
 }
@@ -41,8 +43,16 @@ func (p transferRequest) rebind() (operatorRebind, error) {
 		return proof, nil
 	}
 	v, ok := raw.(map[string]any)
-	if !ok || len(v) != 6 || p.body["preserveSource"] != true || p.attemptID == "" || p.mode != "pre" && p.mode != "final" {
+	if !ok || len(v) != 6 && len(v) != 8 || p.body["preserveSource"] != true || p.attemptID == "" || p.mode != "pre" && p.mode != "final" {
 		return proof, errRefuseStage
+	}
+	if len(v) == 8 {
+		generation, valid := jsonNumberFloat(v["generation"])
+		prior, _ := v["returnMigrationId"].(string)
+		if !valid || generation < 2 || generation > 9007199254740991 || float64(int64(generation)) != generation || !strings.HasPrefix(prior, "mig-") || len(prior) <= 4 {
+			return proof, errRefuseStage
+		}
+		proof.Generation, proof.ReturnMigrationID = int64(generation), prior
 	}
 	proof.UID, _ = v["uid"].(string)
 	proof.LeaseID, _ = v["leaseId"].(string)
@@ -59,14 +69,28 @@ func (p transferRequest) rebind() (operatorRebind, error) {
 	return proof, nil
 }
 
-func retainedActivation(owner *identity.UserClaimRecord, in incomingReceipt, source string, rebind operatorRebind) bool {
+func (m *MigrationHTTPState) retainedActivation(owner *identity.UserClaimRecord, in incomingReceipt, source string, rebind operatorRebind) bool {
 	if owner == nil || owner.Generation == nil || owner.LeaseID == nil || *owner.LeaseID == "" ||
 		owner.OverlayAppliedAt == nil || owner.ClaimedAt != in.ClaimedAt || owner.OwnerUID != in.Owner || owner.GatewayID != in.Gateway || owner.BuilderSlug != in.Slug ||
 		!strings.HasPrefix(source, "shared-") || source == in.Gateway {
 		return false
 	}
 	if strings.HasPrefix(*owner.LeaseID, "operator-") {
-		return *owner.Generation == 1 && rebind.UID == in.Owner && rebind.LeaseID == *owner.LeaseID &&
+		if *owner.Generation != 1 {
+			// A reused allocation must still hold the exact release receipt
+			// written by this VM when it unmounted the returning owner.
+			file, err := publicationFile(m.OpenClawDir, in.Slug, "retired.json")
+			var retired retirement
+			if *owner.Generation < 2 || rebind.Generation != *owner.Generation || err != nil ||
+				readReceipt(file, &retired) != nil || !retired.Valid() || retired.UID != in.Owner ||
+				retired.GatewayID != in.Gateway || retired.PodUID != in.Pod || retired.MigrationID != rebind.ReturnMigrationID ||
+				retired.MigrationID == in.Migration || retired.Epoch == nil || *retired.Epoch >= rebind.SourceEpoch {
+				return false
+			}
+		} else if rebind.Generation != 0 || rebind.ReturnMigrationID != "" {
+			return false
+		}
+		return rebind.UID == in.Owner && rebind.LeaseID == *owner.LeaseID &&
 			rebind.SourceGatewayID == source && rebind.TargetPodUID == in.Pod && rebind.ClaimStartedAt > 0 &&
 			strings.HasPrefix(in.Migration, "mig-") && len(in.Migration) > len("mig-")
 	}
@@ -160,7 +184,7 @@ func (m *MigrationHTTPState) retainCheckout(ctx context.Context, s *rsyncImportS
 	}
 	*phase = "precopy-claim"
 	owner, err := m.freshClaim(s.slug)
-	if err != nil || !retainedActivation(owner, in, s.finalClaim.preSource, s.finalClaim.operatorRebind) {
+	if err != nil || !m.retainedActivation(owner, in, s.finalClaim.preSource, s.finalClaim.operatorRebind) {
 		return false, errRefuseStage
 	}
 	*phase = "precopy-identity"
@@ -208,7 +232,7 @@ func (m *MigrationHTTPState) bindRetained(ctx context.Context, tx *publication, 
 		return errRefuseStage
 	}
 	owner, err := m.freshClaim(scope.slug)
-	if err != nil || !retainedActivation(owner, in, in.Retained.Source, proof) || *owner.Generation != in.Retained.Generation {
+	if err != nil || !m.retainedActivation(owner, in, in.Retained.Source, proof) || *owner.Generation != in.Retained.Generation {
 		return errRefuseStage
 	}
 	if proof != (operatorRebind{}) {

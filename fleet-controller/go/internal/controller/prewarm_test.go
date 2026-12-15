@@ -15,6 +15,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
@@ -804,8 +805,8 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	sample["observedAt"], sample["bundleVersion"] = now, operatorBundle["version"]
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmBootRecovery": sample}, nil))
 	digest = "sha256:" + strings.Repeat("1", 64)
-	gen, podUID, migration := 5, "octogee-gateway-"+id+"-vm-123", ""
-	d.surge = prelaunchClient(t, id, testFleetKey(t), podUID, "aaaaaaa-oc2026.12.13", &gen, &podUID, &migration)
+	gen, podUID, migrationID := 5, "octogee-gateway-"+id+"-vm-123", ""
+	d.surge = prelaunchClient(t, id, testFleetKey(t), podUID, "aaaaaaa-oc2026.12.13", &gen, &podUID, &migrationID)
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "booting", "startedAt": now, "lastHeartbeatAt": now, "mountedCustomers": []string{}, "openclawProcess": map[string]any{"state": "held"}, "configuredBuilder": map[string]any{"state": "claimed", "generation": gen}}, "vmImages": map[string]any{"instanceId": "123", "observedAt": now, "containers": []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}}}, nil))
 	for range 2 {
 		check(d.operationTick(ctx))
@@ -818,6 +819,23 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	check(err)
 	if root.Allocation.Generation != 5 || !strings.HasPrefix(root.Allocation.LeaseID, "operator-") || root.DesiredStatus != "running" || root.LiveRelease == nil || *root.LiveRelease != 5 || warmer.Status != "succeeded" || warmer.Output["prewarmState"] != "activation-ready" || move.Status != "pending" || strings.Join(guest.events, ",") != "resume,publish,suspend,resume,resume,publish" {
 		t.Fatalf("repeated operator activation failed %v %+v %+v", guest.events, root, warmer)
+	}
+	check(db.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"status": "complete"}}, nil))
+	epoch := 2
+	check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-alice-coach", StoreID: "10000000-0000-4000-8000-000000000001", Schema: "agent_alice", GatewayID: &source, AssignmentEpoch: &epoch, RecordedAt: 2}))
+	if _, err := migration.ReadMove(ctx, db, *move); err != nil {
+		t.Fatalf("returned operator move: %v", err)
+	}
+	output := maps.Clone(warmer.Output)
+	output["instanceId"] = "456"
+	check(db.Journal.PatchOperation(ctx, warmID, map[string]any{"output": output}, nil))
+	if _, err := migration.ReadMove(ctx, db, *move); err == nil {
+		t.Fatal("accepted replacement instance")
+	}
+	check(db.Journal.PatchOperation(ctx, warmID, map[string]any{"output": warmer.Output}, nil))
+	check(db.Journal.PatchOperation(ctx, "return-proof", map[string]any{"status": "failed"}, nil))
+	if _, err := migration.ReadMove(ctx, db, *move); err == nil {
+		t.Fatal("accepted failed return")
 	}
 	check(db.Journal.PatchOperation(ctx, giveID, map[string]any{"status": "failed", "completedAt": now, "error": "fixture end"}, nil))
 }

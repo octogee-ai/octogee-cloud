@@ -12,12 +12,14 @@ import (
 // OperatorRebind identifies an existing home attached to a new allocation.
 // Fleet signs it only for the receiving VM after checking the retirement plan.
 type OperatorRebind struct {
-	UID             string `json:"uid"`
-	LeaseID         string `json:"leaseId"`
-	SourceGatewayID string `json:"sourceGatewayId"`
-	SourceEpoch     int    `json:"sourceEpoch"`
-	TargetPodUID    string `json:"targetPodUid"`
-	ClaimStartedAt  int64  `json:"claimStartedAt"`
+	Generation        int    `json:"generation,omitempty"`
+	ReturnMigrationID string `json:"returnMigrationId,omitempty"`
+	UID               string `json:"uid"`
+	LeaseID           string `json:"leaseId"`
+	SourceGatewayID   string `json:"sourceGatewayId"`
+	SourceEpoch       int    `json:"sourceEpoch"`
+	TargetPodUID      string `json:"targetPodUid"`
+	ClaimStartedAt    int64  `json:"claimStartedAt"`
 }
 
 type TransferAttempt struct {

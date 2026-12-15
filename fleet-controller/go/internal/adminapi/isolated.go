@@ -15,13 +15,13 @@ import (
 )
 
 type isolatedPlan struct {
-	operator                                 bool
-	retainedID, retainedRevision, instanceID string
-	generation, epoch                        int
-	uid, slug, source, profile, tier         string
-	payload                                  map[string]any
-	shard                                    *string
-	revision                                 string
+	operator                                           bool
+	retainedID, retainedRevision, instanceID, returnID string
+	generation, epoch                                  int
+	uid, slug, source, profile, tier                   string
+	payload                                            map[string]any
+	shard                                              *string
+	revision                                           string
 }
 
 func isolatedID(slug, tier, lease string, generation int) (string, error) {
@@ -105,7 +105,7 @@ func (p *isolatedPlan) reuseReturnedGuest(ctx context.Context, tx *platformstate
 		asString(rt.VM["instanceId"]) == "" {
 		return false, nil
 	}
-	p.retainedID, p.retainedRevision = root.GatewayID, root.Revision
+	p.retainedID, p.retainedRevision, p.returnID = root.GatewayID, root.Revision, prior.ID
 	p.instanceID, p.generation = asString(rt.VM["instanceId"]), root.Allocation.Generation+1
 	return true, nil
 }
@@ -311,7 +311,7 @@ func (p isolatedPlan) commit(ctx context.Context, tx *platformstate.Store, actor
 			return nil, err
 		}
 		warmID := "prepare-" + operation
-		warm := map[string]any{"uid": p.uid, "gatewayId": id, "mode": "guest-release", "generation": p.generation, "payload": p.payload, "operatorMove": operation, "instanceId": p.instanceID, "fromGatewayId": p.source, "sourceAssignmentEpoch": p.epoch, "leaseId": lease}
+		warm := map[string]any{"uid": p.uid, "gatewayId": id, "mode": "guest-release", "generation": p.generation, "payload": p.payload, "operatorMove": operation, "operatorReturn": p.returnID, "instanceId": p.instanceID, "fromGatewayId": p.source, "sourceAssignmentEpoch": p.epoch, "leaseId": lease}
 		if err := tx.Journal.CreateOperation(ctx, map[string]any{"id": warmID, "kind": "prewarm-gateway", "status": "pending", "createdBy": actor, "createdAt": now, "input": warm, "inputUid": p.uid, "gatewayId": id, "steps": []any{}}); err != nil {
 			return nil, err
 		}
@@ -381,7 +381,7 @@ func handleOperatorIsolated(deps *ServerDeps) http.HandlerFunc {
 				if err != nil {
 					return err
 				}
-				if current.revision != plan.revision || current.retainedID != plan.retainedID || current.retainedRevision != plan.retainedRevision || current.instanceID != plan.instanceID || current.epoch != plan.epoch || current.source != plan.source || current.slug != plan.slug || current.tier != plan.tier || helm.CanonicalFingerprint(current.payload) != helm.CanonicalFingerprint(plan.payload) {
+				if current.revision != plan.revision || current.retainedID != plan.retainedID || current.returnID != plan.returnID || current.retainedRevision != plan.retainedRevision || current.instanceID != plan.instanceID || current.epoch != plan.epoch || current.source != plan.source || current.slug != plan.slug || current.tier != plan.tier || helm.CanonicalFingerprint(current.payload) != helm.CanonicalFingerprint(plan.payload) {
 					return &HTTPRefusalError{Status: 409, Body: map[string]any{"error": "placement changed during allocation"}}
 				}
 				result, err = current.commit(ctx, tx, actor.UID, lease, deps.Now().UnixMilli())

@@ -49,6 +49,23 @@ func TestPostgresRetainedOperatorMove(t *testing.T) {
 			c.refuse(t, "user migration ownership changed")
 		})
 	}
+	t.Run("warmed", func(t *testing.T) {
+		c := build(t, "operator-isolated", "", true, nil)
+		c.stageTo("quiesced")
+		s := c.readAccepts(t)
+		s.User.Fences.PendingNativeSchedulerRetirement = nil
+		s.retirement = nil
+		s.Target.Allocation.Generation = 2
+		if s.operatorRebind() != nil {
+			t.Fatal("accepted generation alone without a prewarm")
+		}
+		s.warm = &operatorGuest{prior: "previous-return", instance: c.instance}
+		proof := s.operatorRebind()
+		if proof == nil || proof.Generation != 2 || proof.ReturnMigrationID != "mig-previous-return" ||
+			proof.TargetPodUID != compute.GatewayVMPodName(c.iso, c.instance) || proof.LeaseID != c.in.BuilderLease {
+			t.Fatal("rebind proof does not identify the verified operator return")
+		}
+	})
 	t.Run("boot-disk", func(t *testing.T) {
 		c := build(t, "operator-isolated", "", true, nil)
 		c.stageTo("quiesced")

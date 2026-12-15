@@ -19,17 +19,21 @@ import (
 )
 
 func TestRetainedBuilderPreCopy(t *testing.T) {
-	testRetainedBuilderPreCopy(t, false, false, false)
+	testRetainedBuilderPreCopy(t, false, false, 0)
 }
 func TestRetainedBuilderAgent(t *testing.T) {
-	testRetainedBuilderPreCopy(t, true, false, false)
+	testRetainedBuilderPreCopy(t, true, false, 0)
 }
 func TestRetainedBuilderAgentHeld(t *testing.T) {
-	testRetainedBuilderPreCopy(t, true, true, false)
+	testRetainedBuilderPreCopy(t, true, true, 0)
 }
 
 func TestRetainedOperatorRebind(t *testing.T) {
-	testRetainedBuilderPreCopy(t, true, true, true)
+	testRetainedBuilderPreCopy(t, true, true, 1)
+}
+
+func TestRetainedOperatorReactivation(t *testing.T) {
+	testRetainedBuilderPreCopy(t, true, true, 2)
 }
 
 func TestRetainedBuilderGeneratedOnly(t *testing.T) {
@@ -62,7 +66,8 @@ func TestRetainedBuilderGeneratedOnly(t *testing.T) {
 	}
 }
 
-func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held, operator bool) {
+func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool, operatorGeneration int64) {
+	operator := operatorGeneration > 0
 	ctx := t.Context()
 	check := func(err error) {
 		t.Helper()
@@ -81,7 +86,7 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held, operator bool) {
 	at, gen, lease := int64(1700000000000), int64(18), "lease"
 	migration := "mig-builder-activate-builder-g18"
 	if operator {
-		gen, lease, migration = 1, "operator-lease", "mig-operation"
+		gen, lease, migration = operatorGeneration, "operator-lease", "mig-operation"
 	}
 	var assigned atomic.Bool
 	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -139,6 +144,28 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held, operator bool) {
 			}
 		}
 		refuse()
+		if gen > 1 {
+			claim.operatorRebind, err = req.rebind()
+			check(err)
+			refuse()
+			wire["generation"], wire["returnMigrationId"] = float64(gen), "mig-prior"
+			claim.operatorRebind, err = req.rebind()
+			check(err)
+			refuse()
+			path, e := publicationFile(root, "alice", "retired.json")
+			check(e)
+			previous := map[string]any{"gatewayId": "builder", "podUid": "pod", "migrationId": "mig-prior", "uid": "u1", "epoch": 8}
+			for k, v := range map[string]any{"gatewayId": "other", "podUid": "other", "migrationId": "mig-other", "uid": "other", "epoch": 9} {
+				old := previous[k]
+				previous[k] = v
+				check(writeReceipt(path, previous))
+				refuse()
+				previous[k] = old
+			}
+			check(writeReceipt(path, previous))
+			claim.operatorRebind.Generation++
+			refuse()
+		}
 		for k, v := range map[string]any{"uid": "u2", "leaseId": "operator-other", "sourceGatewayId": "shared-other", "targetPodUid": "old", "sourceEpoch": -1, "claimStartedAt": 0} {
 			old := wire[k]
 			wire[k] = v
