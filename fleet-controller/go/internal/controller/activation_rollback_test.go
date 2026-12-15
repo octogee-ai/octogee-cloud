@@ -30,7 +30,7 @@ func (v lostSuspend) Suspend(ctx context.Context, zone, name string) error {
 }
 
 // Continue the retained-guest fixture after wake. The previous generation's
-// unconsumed scheduler retirement must survive a failed pre-copy.
+// unconsumed scheduler retirement must survive either rollback.
 func testActivationRollback(t *testing.T, d *deploymentReconciler, guest *warmVM) {
 	type rec = map[string]any
 	const id, uid, source, prior, op = "gw-alice", "u-alice", "shared-warm", "builder-return-gw-alice-g3", "builder-activate-gw-alice-g4"
@@ -151,6 +151,64 @@ func testActivationRollback(t *testing.T, d *deploymentReconciler, guest *warmVM
 	if dry.DesiredStatus != "running" {
 		t.Fatal("dry run requested a pause")
 	}
+	// Keep the pre-copy dry run above. Exercise the full suspend with a
+	// later failure after Shared quiesced and restored its schedules.
+	running, e := db.Gateways.GetRoot(ctx, id)
+	check(e)
+	guestRecord, e := db.FleetRegistry.Get(ctx, id)
+	check(e)
+	verify := func() error { return adminapi.CheckRollbackPark(ctx, db, *running, guestRecord, op, now, false) }
+	refuse := func(why string) {
+		t.Helper()
+		if verify() == nil {
+			t.Fatal("accepted", why)
+		}
+	}
+	done := now - 2
+	history := []any{steps[0], maps.Clone(steps[1].(rec))}
+	history[1].(rec)["status"] = "done"
+	for i, name := range []string{"wait-for-active-work", "quiesce-source", "remove-schedules", "rollback:unmount-target"} {
+		start := now - 14 + int64(3*i)
+		status := "done"
+		if i == 2 {
+			status = "failed"
+		}
+		history = append(history, rec{"name": name, "status": status, "startedAt": start, "completedAt": start + 3})
+	}
+	output := maps.Clone(failed.Output)
+	output["sourcePodUid"] = "original"
+	check(db.Journal.PatchOperation(ctx, op, rec{"steps": history, "output": output, "completedAt": done, "schedulerHandoffReleasedAt": done}, nil))
+	hb := rec{"status": "ready", "mountedCustomers": []any{"alice"}, "lastHeartbeatAt": now}
+	k := rec{"status": "ready", "pods": []any{rec{"uid": "original"}}, "observedAt": now}
+	check(db.FleetRegistry.Create(ctx, rec{"gatewayId": source, "runtime": "cluster", "lifecycle": "serving", "createdAt": 1, "release": 1, "helm": rec{}, "heartbeat": hb, "kubernetes": k, "lastError": rec{}}))
+	tr := platformstate.ScheduleTransfer{UID: uid, Slug: "alice", MigrationID: mig, SourceGatewayID: source, TargetGatewayID: id, SnapshotAt: now - 10, Records: []any{}, Skipped: []any{}, RestoreAttemptedTo: source, RestoredTo: source, RestoreAttemptedAt: done, RestoredAt: done, RestoreFailures: []any{}}
+	check(db.ScheduleTransfers.Create(ctx, tr))
+	check(db.Gateways.PatchAssignment(ctx, source, uid, rec{"updatedByOperationId": op, "updatedAt": done}, nil))
+	refuse("failed pre-copy")
+	pre, e := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(mig, "pre"))
+	check(e)
+	pre.Status, pre.Error = "succeeded", nil
+	check(db.MigrationTasks.Claim(ctx, *pre, pre.Revision, false))
+	check(verify())
+	tr.RestoredTo = id
+	check(db.ScheduleTransfers.Put(ctx, tr))
+	refuse("schedules restored on Builder")
+	tr.RestoredTo = source
+	check(db.ScheduleTransfers.Put(ctx, tr))
+	check(db.Gateways.PatchAssignment(ctx, source, uid, rec{"updatedAt": done - 1}, nil))
+	refuse("unrelated serving assignment")
+	check(db.Gateways.PatchAssignment(ctx, source, uid, rec{"updatedAt": done}, nil))
+	hb["lastHeartbeatAt"] = done - 1
+	check(db.FleetRegistry.Patch(ctx, source, rec{"heartbeat": hb}, nil))
+	refuse("pre-rollback heartbeat")
+	hb["lastHeartbeatAt"] = now
+	k["pods"] = []any{rec{"uid": "replacement"}}
+	check(db.FleetRegistry.Patch(ctx, source, rec{"heartbeat": hb, "kubernetes": k}, nil))
+	refuse("replaced Shared writer")
+	k["pods"] = []any{rec{"uid": "original"}}
+	check(db.FleetRegistry.Patch(ctx, source, rec{"kubernetes": k}, nil))
+	failed, err = db.Journal.GetOperation(ctx, op)
+	check(err)
 	request("")
 	request("")
 	root, err := db.Gateways.GetRoot(ctx, id)
@@ -208,6 +266,8 @@ func testActivationRollback(t *testing.T, d *deploymentReconciler, guest *warmVM
 	}
 	d.vm = oldVM
 	d.now = func() time.Time { return oldClock().Add(5 * time.Minute) }
+	hb["lastHeartbeatAt"], k["observedAt"] = d.now().UnixMilli(), d.now().UnixMilli()
+	check(db.FleetRegistry.Patch(ctx, source, rec{"heartbeat": hb, "kubernetes": k}, nil))
 	check(d.observeVM(ctx, *root, rt))
 	parked, err := db.Users.Get(ctx, uid)
 	check(err)
