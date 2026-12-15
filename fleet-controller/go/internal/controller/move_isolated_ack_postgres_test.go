@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
@@ -236,20 +237,6 @@ func (a *isolatedActivation) call(t *testing.T, srv *adminapi.Server, path strin
 
 func (a *isolatedActivation) failActivation(t *testing.T) {
 	ctx := t.Context()
-	u, err := a.db.Users.Get(ctx, a.uid)
-	a.check(err)
-	if err := (&adminapi.ServerDeps{Store: a.db, Now: a.now}).ReconcileActivation(ctx, u); err == nil {
-		t.Fatal("platform placement accepted a failed activation")
-	}
-	u, err = a.db.Users.Get(ctx, a.uid)
-	a.check(err)
-	root, err := a.db.Gateways.GetRoot(ctx, a.to)
-	a.check(err)
-	t.Logf("platform placement after the rollback: lease=%v target=%s", u.ActivationLease["status"], root.DesiredStatus)
-	a.check(a.db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "client", "placementAutomationYieldedAt": a.clock.UnixMilli()}, ""))
-	defer func() {
-		a.check(a.db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "fleet-controller", "placementAutomationYieldedAt": nil}, ""))
-	}()
 	srv := adminapi.NewServer(adminapi.ServerDeps{Store: a.db, Now: a.now,
 		Identity: adminapi.IdentityProviderFunc{Fn: func(context.Context, string) (adminapi.VerifiedIdentity, error) {
 			return adminapi.VerifiedIdentity{OwnerID: "fixture", Operator: true, OperatorOnly: true}, nil
@@ -259,9 +246,9 @@ func (a *isolatedActivation) failActivation(t *testing.T) {
 	a.check(a.db.FleetRegistry.Patch(ctx, a.to, map[string]any{"heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": *op.CompletedAt + 1, "mountedCustomers": []any{}, "migratingIn": []any{}}}, nil))
 	a.call(t, srv, "/api/admin/isolated-gateways/"+a.to+"/retire-owned", map[string]any{"ownerUid": a.uid, "leaseId": "lease", "generation": 1, "reason": "activation-failed", "telemetryFenceOperationId": a.id, "telemetryFenceStatus": "terminal-failure"}, http.StatusOK)
 	a.call(t, srv, "/api/admin/users/"+a.uid+"/activation-lease/fail", map[string]any{"leaseId": "lease", "generation": 1, "targetGatewayId": a.to, "operationId": a.id, "message": *op.Error}, http.StatusOK)
-	u, err = a.db.Users.Get(ctx, a.uid)
+	u, err := a.db.Users.Get(ctx, a.uid)
 	a.check(err)
-	root, err = a.db.Gateways.GetRoot(ctx, a.to)
+	root, err := a.db.Gateways.GetRoot(ctx, a.to)
 	a.check(err)
 	if u.ActivationLease["status"] != "failed" || root.DesiredStatus != "retired" {
 		t.Fatal("the failed activation was not settled", u.ActivationLease["status"], root.DesiredStatus)
@@ -278,13 +265,9 @@ func (a *isolatedActivation) reactivate(t *testing.T, d *deploymentReconciler) {
 	a.epoch = row.Epoch
 	prior := "lease"
 	a.check(a.db.Users.SetActivationLease(ctx, a.uid, map[string]any{"leaseId": "lease-2", "generation": 2, "sourceGatewayId": a.from, "sourceAssignmentEpoch": a.epoch, "targetGatewayId": a.to, "status": "provisioning"}, platformstate.ActivationLeaseFence{HasLeaseID: true, LeaseID: &prior, Statuses: []string{"failed"}}))
-	deps := adminapi.ServerDeps{Store: a.db, Now: time.Now}
-	for range 2 {
-		u, err := a.db.Users.Get(ctx, a.uid)
-		a.check(err)
-		a.check(deps.ReconcileActivation(ctx, u))
-	}
 	a.id = fmt.Sprintf("builder-activate-%s-g2", a.to)
+	testPlacementVerb(t, a.db, a.uid, "placement-migrations", fmt.Sprintf(`{"operationId":%q,"slug":%q,"fromGatewayId":%q,"toGatewayId":%q,"expectedTargetUsersAtMost":0,"source":"builder-activation-lease"}`, a.id, a.slug, a.from, a.to))
+	testPlacementVerb(t, a.db, a.uid, "activation-lease/advance", `{"leaseId":"lease-2","generation":2,"fromStatus":"provisioning","toStatus":"activating"}`)
 	a.pods["10.0.0.5"] = "dst-3"
 	a.clock = a.clock.Add(time.Hour)
 	a.drive(t, d, a.move("fleet", isolatedPod("dst-3", "10.0.0.5")), time.Hour)
