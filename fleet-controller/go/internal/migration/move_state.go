@@ -18,13 +18,14 @@ type MoveState struct {
 	// unmount. Never persisted or inferred from an in-progress cleanup step.
 	UnmountedSourcePodUID string
 
-	QueuedRetry    bool
-	Request        HandoffRequest
-	User           platformstate.PlatformUserRecord
-	Assignment     platformstate.GatewayAssignment
-	Operation      platformstate.OperationRecord
-	Transfer       *platformstate.ScheduleTransfer
-	Source, Target platformstate.GatewayRoot
+	QueuedRetry     bool
+	TargetPodBacked bool
+	Request         HandoffRequest
+	User            platformstate.PlatformUserRecord
+	Assignment      platformstate.GatewayAssignment
+	Operation       platformstate.OperationRecord
+	Transfer        *platformstate.ScheduleTransfer
+	Source, Target  platformstate.GatewayRoot
 }
 
 func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformstate.OperationRecord) (MoveState, error) {
@@ -97,6 +98,11 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 	}
 	if state.Target.GatewayClass == "isolated" {
 		req.BuilderLease = state.Target.Allocation.LeaseID
+		rt, e := tx.FleetRegistry.Get(ctx, req.To)
+		if e != nil {
+			return state, e
+		}
+		state.TargetPodBacked = currentPodTarget(rt)
 	}
 	if state.Source.GatewayClass == "isolated" {
 		req.ReturnLease = state.Source.Allocation.LeaseID
@@ -229,6 +235,10 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 	state.Transfer = tr
 	return state, nil
 }
+func currentPodTarget(rt *platformstate.FleetRegistryRecord) bool {
+	return rt != nil && rt.Runtime != nil && *rt.Runtime == "cluster" && rt.VM == nil && rt.VMInstance == nil
+}
+
 func currentPodSource(rt *platformstate.FleetRegistryRecord, in HandoffRequest, op platformstate.OperationRecord) bool {
 	return rt != nil && rt.Runtime != nil && *rt.Runtime == "cluster" && rt.Release == in.FromRelease && rt.VM == nil && rt.VMInstance == nil && rt.VMHome == nil && rt.VMBootRecovery == nil && rt.VMStopOnPark == nil && op.Output["returnInstance"] == nil
 }
