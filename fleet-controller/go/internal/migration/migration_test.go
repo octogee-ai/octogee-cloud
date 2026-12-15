@@ -217,3 +217,26 @@ func TestUserHomeMigrationStateMachineAndNativeReturn(t *testing.T) {
 		t.Fatalf("unexpected agent store targets: %+v err=%v", targets, err)
 	}
 }
+
+func TestOnlyAutomaticBuilderMayDeferReturnCleanup(t *testing.T) {
+	var m moveSession
+	m.Request.ReturnLease = "builder-lease"
+	m.Operation.ID = "return"
+	m.Operation.Input = map[string]any{"source": "builder-activation-lease"}
+	m.User.ActivationLease = platformstate.UserActivationLease{"status": "returning", "returnOperationId": "return"}
+	if !m.canStopReturn() {
+		t.Fatal("automatic Builder return declined")
+	}
+	for _, change := range []func(*moveSession){
+		func(s *moveSession) { s.User.OpenClaw.ManagedBy = "operator" },
+		func(s *moveSession) { s.Request.ReturnLease = "operator-reuse" },
+		func(s *moveSession) { s.Operation.Input = nil },
+		func(s *moveSession) { s.Operation.ID = "other" },
+	} {
+		candidate := m
+		change(&candidate)
+		if candidate.canStopReturn() {
+			t.Fatal("admitted an operator move or mismatched return")
+		}
+	}
+}

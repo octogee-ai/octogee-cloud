@@ -194,12 +194,13 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 	if root.Allocation != nil && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && rt.Release == root.DesiredRelease && rt.VMHome["returnOperationId"] == nil && number(rt.VMInstance["replicas"]) == 1 && (root.DesiredStatus == "paused" || root.DesiredStatus == "running" && rt.VMHome["parkRequestedAt"] != nil) {
 		return d.parkAssignedVM(ctx, root, rt, vm)
 	}
-	if root.DesiredStatus == "running" && root.Allocation != nil && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && rt.Release == root.DesiredRelease && rt.VM["status"] == "SUSPENDED" {
+	if root.DesiredStatus == "running" && root.Allocation != nil && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && rt.Release == root.DesiredRelease && (rt.VM["status"] == "SUSPENDED" || rt.VM["status"] == "TERMINATED" && rt.VM["stopReason"] == "idle") {
 		owner, err := d.store.Users.Get(ctx, value(root.OwnerUID))
 		if err != nil {
 			return err
 		}
-		if owner != nil && owner.ActivationLease["status"] == "provisioning" && owner.ActivationLease["targetGatewayId"] == root.GatewayID {
+		if owner != nil && (rt.VM["status"] == "SUSPENDED" || owner.Fences.PendingNativeSchedulerRetirement != nil) &&
+			owner.ActivationLease["status"] == "provisioning" && owner.ActivationLease["targetGatewayId"] == root.GatewayID {
 			return d.wakeRetained(ctx, root, rt, vm, owner)
 		}
 	}

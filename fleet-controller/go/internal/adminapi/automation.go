@@ -237,8 +237,7 @@ func (deps *ServerDeps) reconcileReturn(ctx context.Context, u *platformstate.Pl
 		if op.Status == "pending" || op.Status == "running" {
 			return nil
 		}
-		park, _ := op.Output["nativeSourcePark"].(map[string]any)
-		if op.Status != "succeeded" || op.CutoverCommittedAt == nil || op.Input["toGatewayId"] != u.Gateway.GatewayID || park["parked"] != "suspended" || root.DesiredStatus != "paused" || rt.VM["status"] != "SUSPENDED" {
+		if op.Status != "succeeded" || op.CutoverCommittedAt == nil || op.Input["toGatewayId"] != u.Gateway.GatewayID || root.DesiredStatus != "paused" || !vmhealth.ReturnParkMatches(rt, op, u) {
 			return leaseConflict("native return not parked")
 		}
 		cmd.to = "parked"

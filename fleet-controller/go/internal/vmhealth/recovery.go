@@ -105,7 +105,10 @@ func SuspendedCheckpointBlocked(r *platformstate.FleetRegistryRecord) bool {
 	if !BootRecoveryBlocked(r) {
 		return false
 	}
-	if r == nil || r.VM["status"] != "SUSPENDED" || r.VM["stopReason"] != "idle" || integer(r.VMInstance, "replicas") != 0 ||
+	return r == nil || r.VM["status"] != "SUSPENDED" || idleCheckpointBlocked(r)
+}
+func idleCheckpointBlocked(r *platformstate.FleetRegistryRecord) bool {
+	if r.VM["stopReason"] != "idle" || integer(r.VMInstance, "replicas") != 0 ||
 		r.VMHome["checkpointRequestedAt"] != nil || r.VMHome["parkRequestedAt"] != nil || r.VMHome["returnOperationId"] != nil {
 		return true
 	}
@@ -143,10 +146,45 @@ func ReturnCheckpointBlocked(r *platformstate.FleetRegistryRecord, op *platforms
 	if integer(home, "checkpointAcknowledgedAt") != at {
 		return true
 	}
+	if r.VM["status"] == "TERMINATED" {
+		park, _ := op.Output["nativeSourcePark"].(map[string]any)
+		return park["parked"] != "stopped" || idleCheckpointBlocked(r)
+	}
 	if r.VM["status"] == "SUSPENDED" {
 		return SuspendedCheckpointBlocked(r)
 	}
 	last, _ := home["lastCheckpoint"].(map[string]any)
 	return op.Status != "running" || r.VM["status"] != "RUNNING" || integer(r.VMInstance, "replicas") != 1 ||
 		last["instanceId"] != r.VM["instanceId"] || integer(last, "completedAt") < at || recoveryBlocked(r, at)
+}
+
+// ReleasedReturnCheckpoint binds the final ACK to the committed guest even
+// if the latest health sample is ready and no longer reflects the writer hold.
+func ReleasedReturnCheckpoint(rt *platformstate.FleetRegistryRecord, op *platformstate.OperationRecord) bool {
+	if rt == nil || op == nil || op.CutoverCommittedAt == nil || *op.CutoverCommittedAt <= 0 {
+		return false
+	}
+	at := *op.CutoverCommittedAt
+	home := rt.VMHome
+	last, _ := home["lastCheckpoint"].(map[string]any)
+	return op.Output["returnInstance"] == rt.VM["instanceId"] && rt.VM["instanceId"] != nil &&
+		home["checkpointRequestedAt"] == nil && home["parkRequestedAt"] == nil && home["returnOperationId"] == nil &&
+		integer(home, "checkpointAcknowledgedAt") == at && last["instanceId"] == rt.VM["instanceId"] && integer(last, "completedAt") >= at
+}
+
+// ReturnParkMatches requires both durable custody records for a stopped
+// computer. A generic preemption or a stale suspension cannot satisfy it.
+func ReturnParkMatches(rt *platformstate.FleetRegistryRecord, op *platformstate.OperationRecord, owner *platformstate.PlatformUserRecord) bool {
+	if rt == nil || op == nil || owner == nil {
+		return false
+	}
+	park, _ := op.Output["nativeSourcePark"].(map[string]any)
+	if rt.VM["status"] == "SUSPENDED" {
+		return park["parked"] == "suspended"
+	}
+	disk := owner.Home.HomeDisk
+	return rt.VM["status"] == "TERMINATED" && rt.VM["stopReason"] == "idle" && integer(rt.VMInstance, "replicas") == 0 &&
+		ReleasedReturnCheckpoint(rt, op) && park["parked"] == "stopped" &&
+		park["instanceName"] == rt.VM["instanceName"] && park["zone"] == rt.VM["zone"] && disk["id"] != nil && disk["source"] != nil &&
+		park["homeDiskId"] == disk["id"] && park["homeDiskSource"] == disk["source"]
 }

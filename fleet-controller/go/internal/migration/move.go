@@ -18,7 +18,7 @@ import (
 type SharedMove struct {
 	VM               compute.VmClient
 	ProveReplacement func(context.Context, MoveState, surge.SurgePod) error
-	Park             func(context.Context, MoveState, func(context.Context) error) error
+	Park             func(context.Context, MoveState, *compute.GuestDisks, func(context.Context) error) error
 	Worker           TransferWorker
 	Source, Target   surge.SurgePod
 	CheckPair        func(context.Context, MoveState) error
@@ -29,6 +29,7 @@ type moveSession struct {
 	MoveState
 	phase   string
 	retired bool
+	stopped *compute.GuestDisks
 }
 
 const (
@@ -81,6 +82,18 @@ func (m *moveSession) read(ctx context.Context, tx *platformstate.Store) error {
 	}
 	if !reflect.DeepEqual(s.retirement, m.retirement) || !reflect.DeepEqual(s.Request, m.Request) || s.Assignment.Revision != m.Assignment.Revision || s.Source.Revision != m.MoveState.Source.Revision || s.Target.Revision != m.MoveState.Target.Revision || !reflect.DeepEqual(s.Transfer, m.Transfer) {
 		return errors.New("migration state changed")
+	}
+	if m.Request.ReturnInstance != "" && m.Operation.CutoverCommittedAt != nil {
+		if !reflect.DeepEqual(s.User.Home.HomeDisk, m.User.Home.HomeDisk) || !reflect.DeepEqual(s.User.Home.HomeStorage, m.User.Home.HomeStorage) {
+			return errors.New("native return home changed")
+		}
+		empty, err := tx.Gateways.IsEmpty(ctx, s.Request.From)
+		if err != nil {
+			return err
+		}
+		if !empty {
+			return errors.New("native source still assigned")
+		}
 	}
 	if m.phase == drainStep || m.phase == stopStep || m.phase == resumeStep {
 		drain := m.phase
@@ -205,7 +218,7 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 			if next == resumeStep {
 				status = "skipped"
 			}
-			if next == revertStep || m.phase == flushStep && next == flushStep {
+			if next == retryNativeStep || next == stopNativeStep || next == revertStep || m.phase == flushStep && next == flushStep {
 				status = "failed"
 			}
 			steps[len(steps)-1] = map[string]any{"name": m.phase, "status": status, "startedAt": last["startedAt"], "completedAt": now}

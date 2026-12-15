@@ -2,6 +2,7 @@ package adminapi
 
 import (
 	"context"
+	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
@@ -17,7 +18,19 @@ func FrozenReturn(ctx context.Context, tx *platformstate.Store, root *platformst
 		ptrStringValue(root.OwnerUID) != owner.UID || ptrStringValue(root.BuilderSlug) != *owner.Slug ||
 		rt.VMInstance["ownerUid"] != owner.UID || rt.VMInstance["builderSlug"] != *owner.Slug ||
 		rt.VMStopOnPark != nil || rt.VMHome["durableRebuildCandidate"] != nil || rt.VMHome["durableRebuildRetiredHome"] != nil ||
-		rt.VMBootRecovery["ready"] != false || vmhealth.SuspendedCheckpointBlocked(rt) || rt.VMImages["instanceId"] != rt.VM["instanceId"] {
+		rt.VMImages["instanceId"] != rt.VM["instanceId"] {
+		return false, nil
+	}
+	stopped := rt.VM["status"] == "TERMINATED"
+	if stopped {
+		if owner.Fences.PendingNativeSchedulerRetirement == nil || owner.OpenClaw.ManagedBy == "operator" || strings.HasPrefix(root.Allocation.LeaseID, "operator-") {
+			return false, nil
+		}
+		valid, err := ConfirmedSchedulerRetirement(ctx, tx, *owner)
+		if err != nil || !valid {
+			return false, err
+		}
+	} else if rt.VMBootRecovery["ready"] != false || vmhealth.SuspendedCheckpointBlocked(rt) {
 		return false, nil
 	}
 	ack, ok := parseJSONNumberInt64(rt.VMHome["checkpointAcknowledgedAt"])
@@ -46,11 +59,78 @@ func FrozenReturn(ctx context.Context, tx *platformstate.Store, root *platformst
 		if op.CutoverCommittedAt == nil || *op.CutoverCommittedAt != ack || op.Input["fromGatewayId"] != root.GatewayID {
 			continue
 		}
-		park, _ := op.Output["nativeSourcePark"].(map[string]any)
-		if found || op.StartedAt == nil || *op.StartedAt > ack || op.CompletedAt == nil || *op.CompletedAt < done || *op.CompletedAt > now || op.Input["toGatewayId"] != owner.Gateway.GatewayID || op.SchedulerHandoffReleased == nil || !*op.SchedulerHandoffReleased || park["parked"] != "suspended" || vmhealth.ReturnCheckpointBlocked(rt, op) {
+		if stopped {
+			receipt := owner.Fences.PendingNativeSchedulerRetirement
+			park, _ := op.Output["nativeSourcePark"].(map[string]any)
+			if !positiveIdentity.MatchString(asString(park["bootDiskId"])) || !positiveIdentity.MatchString(asString(park["bootImageId"])) {
+				return false, nil
+			}
+			if receipt["returnOperationId"] != op.ID || receipt["instanceId"] != rt.VM["instanceId"] || receipt["instanceName"] != rt.VM["instanceName"] || receipt["zone"] != rt.VM["zone"] {
+				return false, nil
+			}
+		}
+		if op.Input["toGatewayId"] != owner.Gateway.GatewayID {
+			if !stopped {
+				return false, nil
+			}
+			valid, err := movedAfterReturn(ctx, tx, owner, op)
+			if err != nil || !valid {
+				return false, err
+			}
+		}
+		if found || op.StartedAt == nil || *op.StartedAt > ack || op.CompletedAt == nil || *op.CompletedAt < done || *op.CompletedAt > now || op.SchedulerHandoffReleased == nil || !*op.SchedulerHandoffReleased || !vmhealth.ReturnParkMatches(rt, op, owner) {
 			return false, nil
+		}
+		if vmhealth.ReturnCheckpointBlocked(rt, op) {
+			if !stopped {
+				return false, nil
+			}
+			valid, err := rolledBackColdStart(ctx, tx, owner, root, rt)
+			if err != nil || !valid {
+				return false, err
+			}
 		}
 		found = true
 	}
 	return found, nil
+}
+
+// A paired Shared drain may have moved the owner since the return. Require
+// the current serving assignment to name that completed, direct relocation.
+func movedAfterReturn(ctx context.Context, tx *platformstate.Store, u *platformstate.PlatformUserRecord, prior *platformstate.OperationRecord) (bool, error) {
+	rows, err := tx.Gateways.ListAssignmentsForUID(ctx, u.UID)
+	if err != nil || len(rows) != 1 {
+		return false, err
+	}
+	a := rows[0]
+	if a.State != "serving" || a.Slug != ptrStringValue(u.Slug) || a.GatewayID != u.Gateway.GatewayID || a.Source != "migrate-user" || a.UpdatedByOperationID == nil || a.SharedSurgeForwardRecovery != nil {
+		return false, nil
+	}
+	move, err := tx.Journal.GetOperation(ctx, *a.UpdatedByOperationID)
+	if err != nil || move == nil {
+		return false, err
+	}
+	return move.Kind == "migrate-user" && move.Status == "succeeded" && move.Input["source"] == placementSource &&
+		ptrStringValue(move.InputUID) == u.UID && move.Input["uid"] == u.UID && move.Input["userSlug"] == a.Slug &&
+		move.Input["fromGatewayId"] == prior.Input["toGatewayId"] && move.Input["toGatewayId"] == a.GatewayID &&
+		prior.CompletedAt != nil && move.CutoverCommittedAt != nil && *move.CutoverCommittedAt >= *prior.CompletedAt &&
+		move.SchedulerHandoffReleased != nil && *move.SchedulerHandoffReleased, nil
+}
+
+// A failed cold start may leave the last legitimate held sample older than
+// the boot. Only retry the exact prior guest, unchanged sample and disks.
+func rolledBackColdStart(ctx context.Context, tx *platformstate.Store, u *platformstate.PlatformUserRecord, root *platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord) (bool, error) {
+	op, err := tx.Journal.GetOperation(ctx, root.UpdatedBy)
+	if err != nil || op == nil {
+		return false, err
+	}
+	out := op.Output
+	return op.Kind == "prewarm-gateway" && op.Status == "failed" && op.RolledBack != nil && *op.RolledBack &&
+		ptrStringValue(op.InputUID) == u.UID && ptrStringValue(op.GatewayID) == root.GatewayID &&
+		out["prewarmState"] == "parked" && out["previousInstanceId"] == rt.VM["instanceId"] &&
+		out["stoppedReturn"] == helm.CanonicalFingerprint(u.Fences.PendingNativeSchedulerRetirement) &&
+		out["priorBootSample"] == helm.CanonicalFingerprint(rt.VMBootRecovery) &&
+		out["priorImages"] == helm.CanonicalFingerprint(rt.VMImages) &&
+		rollbackNumber(out["previousRelease"]) == int64(rt.Release) &&
+		rollbackNumber(out["rollbackBootAt"]) == rollbackNumber(rt.VM["startedAt"]), nil
 }

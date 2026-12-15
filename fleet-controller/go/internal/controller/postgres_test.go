@@ -54,7 +54,21 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	t.Run("account-erasure", func(t *testing.T) { testAccountErasure(t, db) })
 	t.Run("retired-vm", func(t *testing.T) { testEraseRetiredVM(t, db) })
 	t.Run("retirement", func(t *testing.T) { testRetirement(t, db) })
-	t.Run("vm", func(t *testing.T) { verifyPostgresVMRelease(t, db) })
+	t.Run("vm", func(t *testing.T) { verifyPostgresVMRelease(t, db, false) })
+	t.Run("cold-vm", func(t *testing.T) {
+		cold := schema + "_cold"
+		_, err := platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: cold, DeploymentTargetID: "fleet-fixture"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_, err := pool.Exec(ctx, "DROP SCHEMA "+cold+" CASCADE")
+			if err != nil {
+				t.Fatal(err)
+			}
+		}()
+		verifyPostgresVMRelease(t, platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: cold}), true)
+	})
 	now := time.Now()
 	d := deploymentReconciler{store: db, now: func() time.Time { return now }}
 	from, to := "shared-a", "shared-b"

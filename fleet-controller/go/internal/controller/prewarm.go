@@ -32,6 +32,7 @@ type parkedGuest struct {
 	bundle       map[string]any
 	revision     string
 	rebuildRetry map[string]any
+	cold         bool
 }
 
 var guestID = regexp.MustCompile("^[1-9][0-9]{0,19}$")
@@ -199,8 +200,40 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 	}
 	s.root, s.runtime, s.owner = *root, *rt, *owner
 	rollingBack := op.Output["prewarmState"] == "rolling-back"
+	cold := op.Output["stoppedReturn"] != nil || op.Status == "pending" && rt.VM["status"] == "TERMINATED"
+	if cold {
+		r := owner.Fences.PendingNativeSchedulerRetirement
+		if operator != "" || owner.OpenClaw.ManagedBy == "operator" || strings.HasPrefix(root.Allocation.LeaseID, "operator-") ||
+			r == nil || r["sourceGatewayId"] != id || r["instanceId"] != rt.VM["instanceId"] || r["zone"] != rt.VM["zone"] ||
+			r["instanceName"] != rt.VM["instanceName"] || r["homeDiskId"] != owner.Home.HomeDisk["id"] || r["homeDiskSource"] != owner.Home.HomeDisk["source"] ||
+			checkVMStorage(*root, owner) != nil || rt.VMHome["returnOperationId"] != nil || rt.VMHome["parkRequestedAt"] != nil ||
+			rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["durableRebuildCandidate"] != nil || rt.VMHome["durableRebuildRetiredHome"] != nil {
+			return s, refuse("stopped computer custody changed")
+		}
+		if op.Status == "pending" {
+			valid, e := adminapi.FrozenReturn(ctx, tx, root, rt, owner, now)
+			if e != nil {
+				return s, e
+			}
+			if !valid {
+				return s, refuse("stopped computer lacks a return receipt")
+			}
+		} else {
+			valid, e := adminapi.ConfirmedSchedulerRetirement(ctx, tx, *owner)
+			if e != nil {
+				return s, e
+			}
+			if !valid || helm.CanonicalFingerprint(r) != op.Output["stoppedReturn"] ||
+				rt.VM["status"] == "TERMINATED" && (rt.VM["stopReason"] != "idle" || number(rt.VMInstance["replicas"]) != 0 ||
+					helm.CanonicalFingerprint(rt.VMBootRecovery) != op.Output["priorBootSample"] ||
+					helm.CanonicalFingerprint(rt.VMImages) != op.Output["priorImages"]) {
+				return s, refuse("stopped return evidence changed")
+			}
+		}
+		s.cold = true
+	}
 	overdue := resumedByOperation(op, rt, now) && !awaitingResumedGuestReport(op, rt, now)
-	if vmhealth.BootRecoveryBlocked(rt) && !rollingBack && !overdue && !awaitingResumedGuestReport(op, rt, now) {
+	if vmhealth.BootRecoveryBlocked(rt) && !(cold && rt.VM["status"] == "TERMINATED") && !rollingBack && !overdue && !awaitingResumedGuestReport(op, rt, now) {
 		if op.Status != "pending" && op.Output["prewarmState"] != "booting" {
 			return s, refuse("boot recovery is blocked")
 		}
@@ -225,7 +258,7 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 		switch {
 		case root.DesiredStatus != "paused" || root.DesiredRelease != *root.LiveRelease:
 			return s, refuse("parked computer is not paused at its live release")
-		case rt.VM["status"] != "SUSPENDED":
+		case rt.VM["status"] != "SUSPENDED" && !cold:
 			return s, refuse("parked computer is not suspended")
 		case op.StartedAt != nil || op.Output != nil:
 			return s, refuse("pending operation already started")
@@ -291,8 +324,14 @@ func resumedByOperation(op platformstate.OperationRecord, rt *platformstate.Flee
 		return false
 	}
 	stale := number(sample["observedAt"]) < started
-	if retry := nestedMap(op.Output, "rebuildRetry"); retry != nil && sample["ready"] == false {
-		return stale && retry["boot"] == helm.CanonicalFingerprint(sample) || vmhealth.UnavailableBootSample(rt, now)
+	if sample["ready"] == false {
+		var previous any
+		if op.Output["stoppedReturn"] != nil {
+			previous = op.Output["priorBootSample"]
+		} else if retry := nestedMap(op.Output, "rebuildRetry"); retry != nil {
+			previous = retry["boot"]
+		}
+		return previous != nil && (stale && previous == helm.CanonicalFingerprint(sample) || vmhealth.UnavailableBootSample(rt, now))
 	}
 	return sample["ready"] == true && stale
 }
@@ -356,7 +395,7 @@ func (d *deploymentReconciler) startGuest(ctx context.Context, s parkedGuest, op
 	}
 	now := d.now().UnixMilli()
 	return d.guestAuthority(ctx, op, &s, func(tx *platformstate.Store, live parkedGuest) error {
-		if op.Input["operatorMove"] == nil && live.owner.ActivationLease["status"] != "parked" || live.runtime.VM["status"] != "SUSPENDED" || live.owner.Revision != s.owner.Revision {
+		if op.Input["operatorMove"] == nil && live.owner.ActivationLease["status"] != "parked" || live.runtime.VM["status"] != s.runtime.VM["status"] || live.cold != s.cold || live.owner.Revision != s.owner.Revision {
 			return errors.New("guest demand changed")
 		}
 		if !reflect.DeepEqual(live.rebuildRetry, s.rebuildRetry) || live.rebuildRetry != nil && !reflect.DeepEqual(live.rebuildRetry["disks"], disks) {
@@ -378,14 +417,18 @@ func (d *deploymentReconciler) startGuest(ctx context.Context, s parkedGuest, op
 		instance := maps.Clone(live.runtime.VMInstance)
 		maps.Copy(instance, deploymentInstance(opts, root))
 		// A frozen return remains suspended until recordVM confirms resume.
-		if vmhealth.BootRecoveryBlocked(&live.runtime) {
+		if live.cold || vmhealth.BootRecoveryBlocked(&live.runtime) {
 			instance["replicas"] = 0
 		}
 		if err := tx.FleetRegistry.Patch(ctx, id, map[string]any{"vmInstance": instance}, &platformstate.FleetRegistryFence{Revision: live.runtime.Revision}); err != nil {
 			return err
 		}
 		out := map[string]any{"retainedVersion": "1", "bundleHash": helm.CanonicalFingerprint(bundle), "prewarmState": "booting", "previousInstanceId": live.runtime.VM["instanceId"], "release": root.DesiredRelease, "previousRelease": *root.LiveRelease, "sourceGatewayId": s.assignment.GatewayID, "sourceAssignmentEpoch": s.assignment.Epoch, "guestDisks": disks}
-		if live.rebuildRetry != nil {
+		if live.cold {
+			out["stoppedReturn"] = helm.CanonicalFingerprint(live.owner.Fences.PendingNativeSchedulerRetirement)
+			out["priorBootSample"] = helm.CanonicalFingerprint(live.runtime.VMBootRecovery)
+			out["priorImages"] = helm.CanonicalFingerprint(live.runtime.VMImages)
+		} else if live.rebuildRetry != nil {
 			out["rebuildRetry"] = live.rebuildRetry
 		}
 		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "running", "startedAt": now, "firstStartedAt": now, "lastProgressAt": now, "output": out}, opFence(op))
@@ -398,7 +441,7 @@ func (d *deploymentReconciler) verifyGuest(ctx context.Context, s parkedGuest, o
 	rel := platformstate.GatewayRelease{Payload: payload}
 	held := textField(op.Input, "operatorMove") != "" && heldGuest(s.root, &s.runtime, &rel, s.bundle, now, "")
 	ready := func(live parkedGuest) bool {
-		if op.Output["rebuildRetry"] != nil {
+		if op.Output["rebuildRetry"] != nil || live.cold {
 			sample := live.runtime.VMBootRecovery
 			at := number(sample["observedAt"])
 			since := max(*op.StartedAt, number(live.runtime.VM["startedAt"]))
@@ -583,7 +626,7 @@ func (d *deploymentReconciler) prewarmGuest(ctx context.Context, op platformstat
 	if err != nil {
 		return err
 	}
-	if vm.Status != "RUNNING" && vm.Status != "SUSPENDED" {
+	if vm.Status != "RUNNING" && vm.Status != "SUSPENDED" && !(s.cold && vm.Status == "TERMINATED") {
 		return nil
 	}
 	proof, err := updater.VerifiedGuestDisks(ctx, *vm, s.owner.UID, id)
@@ -595,7 +638,12 @@ func (d *deploymentReconciler) prewarmGuest(ctx context.Context, op platformstat
 		return errors.New("retained disk ownership changed")
 	}
 	if op.Status == "pending" {
-		if vm.Status != "SUSPENDED" {
+		if s.cold {
+			if err := d.verifyStoppedDisks(ctx, &s.owner, proof); err != nil {
+				return err
+			}
+		}
+		if vm.Status != s.runtime.VM["status"] {
 			return errors.New("waiting for parked guest")
 		}
 		return d.startGuest(ctx, s, op, disks)
@@ -605,9 +653,15 @@ func (d *deploymentReconciler) prewarmGuest(ctx context.Context, op platformstat
 	}
 	check := func(ctx context.Context) error { return d.guestAuthority(ctx, op, &s, nil) }
 	if op.Output["prewarmState"] == "booting" {
-		if vm.Status == "SUSPENDED" {
+		if vm.Status == "TERMINATED" || vm.Status == "SUSPENDED" {
+			if s.runtime.VM["status"] != vm.Status || s.cold != (vm.Status == "TERMINATED") {
+				return errors.New("prewarm guest power changed")
+			}
 			if err := check(ctx); err != nil {
 				return err
+			}
+			if s.cold {
+				return d.vm.Start(ctx, vm.Zone, vm.Name)
 			}
 			if err := d.vm.Resume(ctx, vm.Zone, vm.Name); err != nil {
 				return err
@@ -620,15 +674,27 @@ func (d *deploymentReconciler) prewarmGuest(ctx context.Context, op platformstat
 			}
 			return d.recordVM(ctx, s.root, vm, "start")
 		}
+		if awaitingResumedGuestReport(op, &s.runtime, d.now().UnixMilli()) {
+			return nil
+		}
 		return d.verifyGuest(ctx, s, op, vm, updater)
 	}
 	if vm.Status == "RUNNING" {
 		if err := check(ctx); err != nil {
 			return err
 		}
+		if s.cold && op.Output["prewarmState"] == "rolling-back" {
+			return d.vm.Stop(ctx, vm.Zone, vm.Name)
+		}
 		return d.vm.Suspend(ctx, vm.Zone, vm.Name)
 	}
-	if s.runtime.VM["status"] != "SUSPENDED" {
+	if s.cold && op.Output["prewarmState"] == "rolling-back" {
+		if vm.Status != "TERMINATED" {
+			return errors.New("waiting for cold prewarm stop")
+		}
+	} else if vm.Status != "SUSPENDED" {
+		return errors.New("waiting for parked guest")
+	} else if s.runtime.VM["status"] != "SUSPENDED" {
 		return d.recordVM(ctx, s.root, vm, "observe")
 	}
 	if op.Output["prewarmState"] == "rolling-back" {
@@ -637,6 +703,14 @@ func (d *deploymentReconciler) prewarmGuest(ctx context.Context, op platformstat
 			out := maps.Clone(op.Output)
 			out["prewarmState"] = "parked"
 			out["instanceId"] = vm.ID
+			if live.cold {
+				state := maps.Clone(live.runtime.VM)
+				state["status"], state["stopReason"], state["updatedAt"] = "TERMINATED", "idle", now
+				out["rollbackBootAt"] = state["startedAt"]
+				if err := tx.FleetRegistry.Patch(ctx, id, map[string]any{"vm": state}, &platformstate.FleetRegistryFence{Revision: live.runtime.Revision, HasVMInstID: true, VMInstanceID: &vm.ID}); err != nil {
+					return err
+				}
+			}
 			return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "failed", "error": textField(op.Output, "rollbackReason"), "rolledBack": true, "completedAt": now, "lastProgressAt": now, "output": out}, opFence(op))
 		})
 	}

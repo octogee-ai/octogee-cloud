@@ -53,7 +53,7 @@ func testUnavailableRetryReport(t *testing.T, db *platformstate.Store, op platfo
 	t.Helper()
 	ctx := t.Context()
 	sample := maps.Clone(rt.VMBootRecovery)
-	sample["observedAt"] = now
+	sample["ready"], sample["bundleVersion"], sample["observedAt"] = false, "unavailable", now
 	if err := db.FleetRegistry.Patch(ctx, rt.GatewayID, map[string]any{"vmBootRecovery": sample}, nil); err != nil {
 		t.Fatal(err)
 	}
