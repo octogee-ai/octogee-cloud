@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -29,7 +30,12 @@ func lookup(key string) string {
 	return os.Getenv(key)
 }
 
+var githubSource = regexp.MustCompile(`^github:([A-Za-z0-9][A-Za-z0-9._-]{0,62})/([A-Za-z0-9][A-Za-z0-9._-]{0,62})$`)
+
 func Remote(slug, repo string) (string, error) {
+	if match := githubSource.FindStringSubmatch(repo); match != nil {
+		return "https://github.com/" + match[1] + "/" + match[2] + ".git", nil
+	}
 	return giteabroker.GiteaHTTPRemoteURL(lookup, slug, repo)
 }
 
