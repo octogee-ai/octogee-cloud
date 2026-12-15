@@ -103,13 +103,22 @@ func TestPostgresProjectRemovalWaitsForTheOwnersMove(t *testing.T) {
 	op, err = db.Journal.GetOperation(ctx, move)
 	must(err)
 	must(db.Journal.PatchOperation(ctx, move, map[string]any{"status": "succeeded", "completedAt": 105}, &platformstate.OperationFence{Revision: op.Revision}))
-	next, err := db.Journal.EnqueueOperation(ctx, map[string]any{"kind": "migrate-user", "status": "pending", "createdAt": 106, "createdBy": "fixture", "inputUid": "u1", "gatewayId": "shared-a", "input": map[string]any{"uid": "u1", "userSlug": "alice", "fromGatewayId": "shared-b", "toGatewayId": "shared-a"}, "steps": []any{}})
+	queued := map[string]any{"kind": "migrate-user", "status": "pending", "createdAt": 106, "createdBy": "fixture", "inputUid": "u1", "gatewayId": "shared-a", "input": map[string]any{"uid": "u1", "userSlug": "alice", "fromGatewayId": "shared-b", "toGatewayId": "shared-a"}, "steps": []any{}}
+	next, err := db.Journal.EnqueueOperation(ctx, queued)
 	must(err)
+	if r := productCall(h, "DELETE", "/workspaces/alice/projects/app", ""); r.Code != 409 || !strings.Contains(r.Body.String(), "owner_moving") {
+		t.Fatalf("removal with a queued move returned %d %s", r.Code, r.Body)
+	}
+	untouched("with a queued move")
+	op, err = db.Journal.GetOperation(ctx, next)
+	must(err)
+	must(db.Journal.PatchOperation(ctx, next, map[string]any{"status": "failed", "completedAt": 106}, &platformstate.OperationFence{Revision: op.Revision}))
+
 	startMove = func() {
 		startMove = nil
-		op, err := db.Journal.GetOperation(ctx, next)
+		queued["status"], queued["startedAt"] = "running", 107
+		next, err = db.Journal.EnqueueOperation(ctx, queued)
 		must(err)
-		must(db.Journal.PatchOperation(ctx, next, map[string]any{"status": "running", "startedAt": 107}, &platformstate.OperationFence{Revision: op.Revision}))
 	}
 	if r := productCall(h, "DELETE", "/workspaces/alice/projects/app", ""); r.Code != 409 || !strings.Contains(r.Body.String(), "owner_moving") {
 		t.Fatalf("removal whose owner began moving mid-removal returned %d %s", r.Code, r.Body)

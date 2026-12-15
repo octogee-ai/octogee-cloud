@@ -32,8 +32,8 @@ func (a *FullPlatformStateAdapter) ArchiveProject(ctx context.Context, p *platfo
 
 var errOwnerMoving = errors.New("project owner is moving between gateways")
 
-func ownerMoving(ctx context.Context, s *platformstate.Store, uid string) error {
-	moves, err := s.Journal.ListOperationsForUID(ctx, uid, "migrate-user", []string{"running"})
+func ownerMoving(ctx context.Context, s *platformstate.Store, uid string, statuses ...string) error {
+	moves, err := s.Journal.ListOperationsForUID(ctx, uid, "migrate-user", statuses)
 	if err != nil {
 		return err
 	}
@@ -44,7 +44,7 @@ func ownerMoving(ctx context.Context, s *platformstate.Store, uid string) error 
 }
 
 func (a *FullPlatformStateAdapter) PrepareRemoval(ctx context.Context, p *platformstate.WorkspaceProject, revoke func(platformstate.ProjectGrant) error) error {
-	if err := ownerMoving(ctx, a.Store, p.OwnerUID); err != nil {
+	if err := ownerMoving(ctx, a.Store, p.OwnerUID, "pending", "running"); err != nil {
 		return err
 	}
 	if err := a.Store.Workspaces.PatchProject(ctx, p.WorkspaceSlug, p.ProjectSlug, map[string]any{"pendingDeletion": true}, p.Revision); err != nil {
@@ -74,7 +74,7 @@ func (a *FullPlatformStateAdapter) RevokeProjectMember(ctx context.Context, p *p
 
 func (a *FullPlatformStateAdapter) FinalizeRemoval(ctx context.Context, p *platformstate.WorkspaceProject, channels []platformstate.WorkspaceChannel) error {
 	return a.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.delete"}, func(tx *platformstate.Store) error {
-		if err := ownerMoving(ctx, tx, p.OwnerUID); err != nil {
+		if err := ownerMoving(ctx, tx, p.OwnerUID, "running"); err != nil {
 			return err
 		}
 		scope := platformstate.WorkspaceChannelScope{WorkspaceSlug: p.WorkspaceSlug, ProjectSlug: &p.ProjectSlug}
