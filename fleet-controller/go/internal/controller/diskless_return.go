@@ -341,10 +341,21 @@ func (r *disklessRun) commit(ctx context.Context) error {
 		if err := tx.Users.SetFence(ctx, r.UID, "restoreFence", intent, "absent"); err != nil {
 			return err
 		}
-		if l := maps.Clone(r.u.ActivationLease); l["status"] == "activating" {
+		// The placement client can advance the lease between enqueue and claim.
+		// Bind any unclaimed return in the same transaction as the assignment.
+		l := maps.Clone(r.u.ActivationLease)
+		status := textField(l, "status")
+		if status == "returning" && l["returnOperationId"] == r.ID {
+			if at := number(l["returningAt"]); at <= 0 || at > now {
+				return errDiskless
+			}
+		} else {
+			if l["returnOperationId"] != nil || l["returningAt"] != nil || !slices.Contains([]string{"active", "activating", "returning"}, status) {
+				return errDiskless
+			}
 			a := r.src.Allocation
 			l["status"], l["returnOperationId"], l["returningAt"], l["returnReason"] = "returning", r.ID, now, "source-unavailable"
-			if err := tx.Users.SetActivationLease(ctx, r.UID, l, platformstate.ActivationLeaseFence{HasLeaseID: true, LeaseID: &a.LeaseID, HasGeneration: true, Generation: &a.Generation, Statuses: []string{"activating"}}); err != nil {
+			if err := tx.Users.SetActivationLease(ctx, r.UID, l, platformstate.ActivationLeaseFence{HasLeaseID: true, LeaseID: &a.LeaseID, HasGeneration: true, Generation: &a.Generation, Statuses: []string{status}}); err != nil {
 				return err
 			}
 		}
@@ -359,6 +370,10 @@ func (r *disklessRun) commit(ctx context.Context) error {
 
 func (r *disklessRun) resumeState(ctx context.Context, tx *platformstate.Store) error {
 	op, f := r.op, r.op.RestoreAttempt
+	lease := r.u.ActivationLease
+	if lease["status"] != "returning" || lease["returnOperationId"] != r.ID || number(lease["returningAt"]) <= 0 || op.CutoverCommittedAt == nil || number(lease["returningAt"]) > *op.CutoverCommittedAt {
+		return errDiskless
+	}
 	h := op.SchedulerHandoff
 	if r.src.DesiredStatus != "paused" || r.src.UpdatedBy != r.ID || r.u.Gateway.GatewayID != r.To || op.CutoverCommittedAt == nil || *op.CutoverCommittedAt <= 0 || h["migrationId"] != r.mig || h["uid"] != r.UID || h["slug"] != r.Slug || h["fromGatewayId"] != r.From || h["toGatewayId"] != r.To || h["stageAfterCutover"] != true || op.SourceRuntimeRecovery["targetSchedulerMigrationId"] != r.mig+"-declarations" {
 		return errDiskless

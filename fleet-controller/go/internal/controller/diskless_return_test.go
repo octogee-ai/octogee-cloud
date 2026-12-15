@@ -24,8 +24,9 @@ func TestPostgresDisklessReturn(t *testing.T) {
 	if dsn == "" {
 		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
 	}
-	for _, fresh := range []bool{false, true} {
-		t.Run(fmt.Sprintf("fresh-%t", fresh), func(t *testing.T) {
+	for _, status := range []string{"active", "activating", "returning"} {
+		t.Run(status, func(t *testing.T) {
+			fresh := status == "activating"
 			type obj = map[string]any
 			ctx := context.Background()
 			check := func(err error) {
@@ -79,9 +80,10 @@ func TestPostgresDisklessReturn(t *testing.T) {
 			check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: from, UID: uid, Slug: slug, Source: "migrate-user", State: "serving", Epoch: 3, CreatedAt: 1, UpdatedAt: 1}))
 			sched := obj{"gatewayId": from, "assignmentEpoch": 2, "observedAt": 2, "snapshot": obj{"version": 1, "operationId": "saved", "agentIds": []string{agent}, "jobs": []any{}, "scratch": []any{}}}
 			check(db.Users.Patch(ctx, uid, obj{"gateway": obj{"gatewayId": from, "gatewayAssignedAt": 1}, "openclaw": obj{"status": "complete"}, "workspaceCheckpoint": obj{"gatewayId": from, "assignmentEpoch": 3, "commits": obj{"workspace": rev}, "observedAt": 2}, "scheduleCheckpoint": sched}, nil))
-			lease := obj{"leaseId": "wake", "generation": 2, "targetGatewayId": from, "status": "active", "sourceGatewayId": to, "sourceAssignmentEpoch": 2, "activationOperationId": activation}
-			if fresh {
-				lease["status"] = "activating"
+			lease := obj{"leaseId": "wake", "generation": 2, "targetGatewayId": from, "sourceGatewayId": to, "sourceAssignmentEpoch": 2, "activationOperationId": activation}
+			lease["status"] = status
+			if status == "returning" {
+				lease["returnOperationId"], lease["returningAt"], lease["returnReason"] = id, 3, "admin-return"
 			}
 			check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{HasLeaseID: true}))
 			m := adminapi.PlacementMove{UID: uid, Slug: slug, From: from, To: to, Source: "builder-activation-lease", ID: id, DurableRecovery: true}
@@ -263,8 +265,11 @@ func TestPostgresDisklessReturn(t *testing.T) {
 			op := read()
 			u, err := db.Users.Get(ctx, uid)
 			check(err)
-			if !activated || op.Status != "succeeded" || op.RestoreAttempt["phase"] != "acknowledged" || u.Gateway.GatewayID != to || u.Fences.RestoreFence != nil || fresh && u.ActivationLease["status"] != "returning" {
+			if !activated || op.Status != "succeeded" || op.RestoreAttempt["phase"] != "acknowledged" || u.Gateway.GatewayID != to || u.Fences.RestoreFence != nil || u.ActivationLease["status"] != "returning" || u.ActivationLease["returnOperationId"] != id || number(u.ActivationLease["returningAt"]) <= 0 {
 				t.Fatal("incomplete return")
+			}
+			if status == "returning" && (number(u.ActivationLease["returningAt"]) != 3 || u.ActivationLease["returnReason"] != "admin-return") {
+				t.Fatal("overwrote earlier return request")
 			}
 		})
 	}
