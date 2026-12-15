@@ -19,7 +19,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
-func TestPostgresSharedMoveSurvivesUnrelatedGatewayWriteDuringTransfer(t *testing.T) {
+func TestPostgresSharedMoveConcurrentWrites(t *testing.T) {
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("OCTOGEE_TEST_POSTGRES_DSN not set")
@@ -55,22 +55,26 @@ func TestPostgresSharedMoveSurvivesUnrelatedGatewayWriteDuringTransfer(t *testin
 		check(d.recordDeployment(ctx, *root, opts, false))
 		check(d.recordDeployment(ctx, *root, opts, true))
 	}
-	for _, mode := range []string{"keys", "pre"} {
-		t.Run(mode, func(t *testing.T) {
+	for i, scenario := range []string{"keys", "pre", "new-project", "changed-store"} {
+		t.Run(scenario, func(t *testing.T) {
+			mode := scenario
+			if scenario == "new-project" || scenario == "changed-store" {
+				mode = "final"
+			}
 			check := func(err error) {
 				t.Helper()
 				if err != nil {
 					t.Fatal(err)
 				}
 			}
-			slug := "root-write-" + mode
+			slug := "root-write-" + scenario
 			uid, epoch, agent := "user-"+slug, 0, "octogee-"+slug+"-coach"
 			check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: 1}))
 			check(db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: slug, Persona: map[string]any{"name": "Fixture"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
 			check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: from, UID: uid, Slug: slug, Source: "onboarding", State: "serving", Epoch: epoch, CreatedAt: 100, UpdatedAt: 100}))
 			check(db.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"status": "complete"}, "gateway": map[string]any{"gatewayId": from, "gatewayAssignedAt": 100}}, nil))
-			storeID := map[string]string{"keys": "1", "pre": "2"}[mode]
-			check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: agent, GatewayID: &from, AssignmentEpoch: &epoch, StoreID: "12345678-1234-1234-1234-00000000000" + storeID, Schema: "agent_root_write_" + mode, RecordedAt: 100}))
+			storeID := fmt.Sprintf("12345678-1234-1234-1234-%012d", i+1)
+			check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: agent, GatewayID: &from, AssignmentEpoch: &epoch, StoreID: storeID, Schema: fmt.Sprintf("agent_root_write_%d", i), RecordedAt: 100}))
 			id, err := db.Journal.EnqueueOperation(ctx, map[string]any{"kind": "migrate-user", "status": "pending", "createdAt": 100, "createdBy": "fixture", "inputUid": uid, "gatewayId": to, "input": map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": to}, "steps": []any{}})
 			check(err)
 			written := false
@@ -96,7 +100,7 @@ func TestPostgresSharedMoveSurvivesUnrelatedGatewayWriteDuringTransfer(t *testin
 				switch action {
 				case "prepare-rsync-import", "push-rsync-state", "finish-rsync-import":
 					rsp["imported"], rsp["certificatePem"], rsp["port"] = true, "fixture", 4321
-					if action == "prepare-rsync-import" && body["mode"] == mode && !written {
+					if mode != "final" && action == "prepare-rsync-import" && body["mode"] == mode && !written {
 						written = true
 						check(db.Gateways.PatchRoot(ctx, from, map[string]any{"lastError": map[string]any{"slug": "another-user", "message": "provisioning failed", "at": platformstate.ServerNowMarker}}, nil))
 					}
@@ -110,6 +114,25 @@ func TestPostgresSharedMoveSurvivesUnrelatedGatewayWriteDuringTransfer(t *testin
 					case "remove":
 						rsp["removed"], rsp["failed"] = 1, []any{}
 					case "restore":
+						if mode == "final" && !written {
+							// A target can mount a new project as soon as it is serving,
+							// before Fleet finishes restoring schedules and unmounting.
+							a, err := db.Gateways.GetAssignment(ctx, to, uid)
+							check(err)
+							if a == nil || a.State != "serving" {
+								t.Fatal("target not serving")
+							}
+							id := "octogee-" + slug + "-proj-app1-coach"
+							if scenario == "changed-store" {
+								id = agent
+							}
+							check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{
+								Kind: "agent", AgentID: id, GatewayID: &to, AssignmentEpoch: &a.Epoch,
+								StoreID: fmt.Sprintf("12345678-1234-1234-1234-%012d", i+10),
+								Schema:  fmt.Sprintf("agent_new_%d", i), RecordedAt: time.Now().UnixMilli(),
+							}))
+							written = true
+						}
 						rsp["created"], rsp["existing"], rsp["failed"] = 1, 0, []any{}
 					}
 				case "flush":
@@ -145,7 +168,7 @@ func TestPostgresSharedMoveSurvivesUnrelatedGatewayWriteDuringTransfer(t *testin
 			}
 			first := sm.Run(ctx, load())
 			if !written {
-				t.Fatal("the transfer never reached the unrelated write", first)
+				t.Fatal("the move never reached the concurrent write", first)
 			}
 			var errs []string
 			for range 3 {
@@ -160,12 +183,18 @@ func TestPostgresSharedMoveSurvivesUnrelatedGatewayWriteDuringTransfer(t *testin
 			task, err := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID("mig-"+id, mode))
 			check(err)
 			op := load()
+			if scenario == "changed-store" {
+				if op.Status != "running" || op.CutoverCommittedAt == nil || len(errs) == 0 || errs[0] != "migration checkpoint mismatch" {
+					t.Fatalf("changed transferred store did not block cleanup: first=%v later=%q op=%s", first, errs, op.Status)
+				}
+				return
+			}
 			if task == nil || task.Status != "succeeded" || op.Status != "succeeded" {
 				status := ""
 				if task != nil {
 					status = task.Status
 				}
-				t.Fatalf("move stalled after an unrelated gateway write: first=%v later=%q task=%s op=%s", first, errs, status, op.Status)
+				t.Fatalf("move stalled after a concurrent write: first=%v later=%q task=%s op=%s", first, errs, status, op.Status)
 			}
 		})
 	}

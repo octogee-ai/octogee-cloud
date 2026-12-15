@@ -203,7 +203,11 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 				fields["error"] = platformstate.Clear
 			}
 			fields["status"] = "running"
-			fields["output"] = map[string]any{"sharedMoveVersion": "1", "identity": m.identity(), "targetEndpoint": m.SharedMove.Target, "sourcePodUid": m.SharedMove.Source.UID}
+			agents := make([]string, len(in.Anchors))
+			for i, anchor := range in.Anchors {
+				agents[i] = anchor.AgentID
+			}
+			fields["output"] = map[string]any{"sharedMoveVersion": "1", "transferAgentIds": agents, "identity": m.identity(), "targetEndpoint": m.SharedMove.Target, "sourcePodUid": m.SharedMove.Source.UID}
 			if in.ReturnInstance != "" {
 				fields["output"].(map[string]any)["returnInstance"] = in.ReturnInstance
 				fields["output"].(map[string]any)["sourceEndpoint"] = m.SharedMove.Source

@@ -184,6 +184,25 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 	if err != nil {
 		return state, err
 	}
+	if raw, pinned := op.Output["transferAgentIds"]; pinned && op.CutoverCommittedAt != nil {
+		// The serving target may have registered new projects during schedule
+		// restore. Check custody of every row above, then reconstruct the original
+		// ordered roster for the move identity (including each store and schema).
+		ids, ok := raw.([]any)
+		if !ok || len(ids) == 0 || len(ids) > len(anchors) {
+			return state, errScope
+		}
+		transferred := anchors[:0]
+		for _, anchor := range anchors {
+			if len(transferred) < len(ids) && ids[len(transferred)] == anchor.AgentID {
+				transferred = append(transferred, anchor)
+			}
+		}
+		if len(transferred) != len(ids) {
+			return state, errScope
+		}
+		anchors = transferred
+	}
 	for i := range anchors {
 		anchors[i].Epoch = req.Epoch
 	}
