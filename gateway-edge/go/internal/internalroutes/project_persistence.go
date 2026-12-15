@@ -1082,10 +1082,6 @@ func NewProjectPersistenceHandler(svc *PersistenceService) http.Handler {
 	}
 
 	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !limiter.Allow("internal-projects") {
-			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "Too many requests, please try again later."})
-			return
-		}
 		if r.Method != http.MethodPost {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "Not found"})
 			return
@@ -1156,5 +1152,5 @@ func NewProjectPersistenceHandler(svc *PersistenceService) http.Handler {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "Not found"})
 		}
 	})
-	return authMW(inner)
+	return limiter.Middleware(func(r *http.Request) string { return auth.ClientIP(r, 0) }, authMW(inner))
 }

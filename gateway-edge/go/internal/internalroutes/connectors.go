@@ -571,7 +571,7 @@ func NewInternalConnectorApprovalsHandler(deps ConnectorApprovalsDeps, gatewayID
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "Not found"})
 			return
 		}
-		if !limiter.Allow("connector-approvals") {
+		if !limiter.Allow(auth.ClientIP(r, 0)) {
 			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "Too many requests, please try again later."})
 			return
 		}
