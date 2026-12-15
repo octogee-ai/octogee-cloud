@@ -40,7 +40,7 @@ func (a SourceAuthority) Anchors() ([]SourceAnchor, error) {
 	if r.GatewayID == "" || r.GatewayClass != "shared" || r.OwnerUID != nil || r.BuilderSlug != nil || r.Allocation != nil || r.RetirementClaim != nil || r.DesiredStatus != "running" && r.DesiredStatus != "draining" || r.LiveRelease == nil || *r.LiveRelease < 1 || *r.LiveRelease != r.DesiredRelease || len(a.Assignments) == 0 {
 		return nil, errors.New("shared source unavailable")
 	}
-	return a.assignmentAnchors()
+	return a.assignmentAnchors(true)
 }
 
 // The migration broker returns only user agents. Gateway state, auxiliary
@@ -90,7 +90,7 @@ func archivedProject(p platformstate.WorkspaceProject) bool {
 	return p.Status != nil && *p.Status == "archived" || p.CommercialLifecycleStatus != nil && *p.CommercialLifecycleStatus == "archived"
 }
 
-func (a SourceAuthority) assignmentAnchors() ([]SourceAnchor, error) {
+func (a SourceAuthority) assignmentAnchors(complete bool) ([]SourceAnchor, error) {
 	r := a.Root
 	seenAgent, seenSchema, seenStore := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	var out []SourceAnchor
@@ -106,7 +106,7 @@ func (a SourceAuthority) assignmentAnchors() ([]SourceAnchor, error) {
 			return nil, errors.New("project roster unavailable")
 		}
 		for _, p := range projects {
-			if p.Agent != nil && !archivedProject(p) {
+			if complete && p.Agent != nil && !archivedProject(p) {
 				required[base+"-proj-"+p.ProjectSlug+"-coach"] = true
 			}
 		}

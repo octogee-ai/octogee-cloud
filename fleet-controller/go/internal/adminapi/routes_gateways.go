@@ -231,6 +231,12 @@ func handleCreateGateway(deps *ServerDeps) http.HandlerFunc {
 			writeClientError(w, http.StatusBadRequest, errInvalidRequest, "valid gatewayId is required")
 			return
 		}
+		for _, field := range []string{"ownerUid", "builderSlug", "userSlug", "profile"} {
+			if _, ok := body[field]; ok {
+				writeClientError(w, http.StatusBadRequest, errInvalidRequest, field+" is not accepted: a shared gateway has no owner and takes its image from imageProfile")
+				return
+			}
+		}
 		gwClass, _ := body["gatewayClass"].(string)
 		if gwClass == "" {
 			gwClass = "shared"
