@@ -297,15 +297,6 @@ var errGatewayMutationBusy = errors.New("gateway convergence in progress")
 func (d *deploymentReconciler) operationTick(ctx context.Context) error {
 	d.operationsMu.Lock()
 	defer d.operationsMu.Unlock()
-	cfg, err := d.store.Config.GetOrchestrator(ctx)
-	if err != nil {
-		return err
-	}
-	if cfg != nil && cfg.PlacementAutomationOwner == "client" && cfg.PlacementAutomationYieldedAt == nil {
-		if err := d.store.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationYieldedAt": d.now().UnixMilli()}, cfg.Revision); err != nil {
-			return err
-		}
-	}
 	ops, err := d.store.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
 	if err != nil {
 		return err

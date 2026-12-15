@@ -1059,7 +1059,6 @@ func testPlacementAdmission(t *testing.T, db *platformstate.Store, row platforms
 	now := time.Now()
 	check(db.FleetRegistry.Patch(ctx, target, map[string]any{"heartbeat": map[string]any{"lastHeartbeatAt": now.UnixMilli(), "status": "ready"}, "kubernetes": map[string]any{"status": "ready", "observedAt": now.UnixMilli(), "totalPods": 1, "readyPods": 1}}, nil))
 	check(db.Users.SetActivationLease(ctx, row.UID, map[string]any{"targetGatewayId": "gw-parked", "status": "parked", "leaseId": "parked", "generation": 9}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
-	check(db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "client", "placementAutomationYieldedAt": now.UnixMilli()}, ""))
 	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: func() time.Time { return now }}).Handler()
 	move := adminapi.SharedDrainMove(row, target, 7)
 	api := func(id string, pair any, dry bool, status int) string {
@@ -1274,9 +1273,6 @@ func (*priorSchedulerVM) VerifyBootReplacement(context.Context, compute.BootRepl
 func testQueueActivation(t *testing.T, db *platformstate.Store, uid, slug, from, target string, generation int) string {
 	t.Helper()
 	id := fmt.Sprintf("builder-activate-%s-g%d", target, generation)
-	if err := db.Config.PatchOrchestrator(t.Context(), map[string]any{"placementAutomationOwner": "client", "placementAutomationYieldedAt": time.Now().UnixMilli()}, ""); err != nil {
-		t.Fatal(err)
-	}
 	testPlacementVerb(t, db, uid, "placement-migrations", fmt.Sprintf(`{"operationId":%q,"slug":%q,"fromGatewayId":%q,"toGatewayId":%q,"expectedTargetUsersAtMost":0,"source":"builder-activation-lease"}`, id, slug, from, target))
 	testPlacementVerb(t, db, uid, "activation-lease/advance", fmt.Sprintf(`{"leaseId":"lease","generation":%d,"fromStatus":"provisioning","toStatus":"activating"}`, generation))
 	return id

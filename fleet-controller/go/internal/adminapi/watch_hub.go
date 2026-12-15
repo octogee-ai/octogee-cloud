@@ -906,7 +906,6 @@ func (h *FleetEventHub) ensureWatchers() {
 				}
 				val, _ := rec["value"].(map[string]any)
 				return "orchestrator", jsonFingerprint(
-					val["placementAutomationOwner"], val["placementAutomationYieldedAt"],
 					val["disposableGatewayIdleMs"], val["sharedGatewayAutoscaling"],
 					val["sizingProfiles"], val["defaultGatewayId"],
 				), false

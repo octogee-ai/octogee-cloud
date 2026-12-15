@@ -141,7 +141,11 @@ func (s *fleetSnapshot) read(ctx context.Context, tx *platformstate.Store) error
 			return err
 		}
 		if s.want("placementAutomation") {
-			s.body["placementAutomation"] = placementOwnership(cfg)
+			var yieldedAt *int64
+			if cfg != nil {
+				yieldedAt = cfg.PlacementAutomationYieldedAt
+			}
+			s.body["placementAutomation"] = map[string]any{"owner": "client", "phase": "client", "yieldedAt": yieldedAt}
 		}
 		if s.want("config") {
 			if cfg == nil {

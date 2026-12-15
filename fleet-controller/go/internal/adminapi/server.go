@@ -178,8 +178,6 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("GET /fleet/state", handleGetFleetState(&deps))
 	adminMux.HandleFunc("GET /placement", handleGetPlacement(&deps))
 	adminMux.HandleFunc("GET /user-distribution", handleGetUserDistribution(&deps))
-	adminMux.HandleFunc("GET /placement-automation", handleGetPlacementAutomation(&deps))
-	adminMux.HandleFunc("POST /placement-automation/owner", handleSetPlacementAutomationOwner(&deps))
 
 	adminMux.HandleFunc("POST /shared-gateways", handleSharedPoolAdd(&deps))
 	adminMux.HandleFunc("POST /shared-gateways/{id}/desired-status", handleSharedPoolDesiredStatus(&deps))

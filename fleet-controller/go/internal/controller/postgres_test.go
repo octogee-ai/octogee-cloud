@@ -422,15 +422,6 @@ func verifyPostgresLeases(t *testing.T, d *deploymentReconciler, uid string) {
 	}
 	advance := "users/" + uid + "/activation-lease/advance"
 	active := `{"leaseId":"lease","generation":2,"fromStatus":"provisioning","toStatus":"active"}`
-	api(advance, active, 409)
-	if api("placement-automation/owner", `{"owner":"client"}`, 200)["phase"] != "handoff-pending" {
-		t.Fatal("owner changed before controller yielded")
-	}
-	api(advance, active, 409)
-	check(d.operationTick(ctx))
-	if api("placement-automation", "", 200)["phase"] != "client" {
-		t.Fatal("did not yield")
-	}
 	t.Run("retry return and resize", func(t *testing.T) {
 		id, owner, slug := "gw-resize", "u-resize", "resize"
 		op := "builder-return-gw-resize-g3"

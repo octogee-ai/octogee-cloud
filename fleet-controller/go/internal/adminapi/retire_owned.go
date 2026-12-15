@@ -63,10 +63,6 @@ func handleRetireOwned(deps *ServerDeps) http.HandlerFunc {
 				writeJSON(w, 500, map[string]any{"error": errInternalError})
 			}
 		}
-		if err := checkClientPlacement(ctx, deps.Store); err != nil {
-			fail(err)
-			return
-		}
 		root, err := deps.Store.Gateways.GetRoot(ctx, q.target)
 		if err != nil {
 			fail(err)

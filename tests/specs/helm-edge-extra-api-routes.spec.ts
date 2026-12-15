@@ -43,7 +43,7 @@ function assertFleetPaths(paths: IngressPath[], gke: boolean) {
   expect(catchAll).toBeGreaterThan(0);
   for (const suffix of [
     "users", "users/*", "gateways", "gateways/*", "sizing-profiles/*",
-    "fleet/state", "placement-automation", "placement-automation/owner",
+    "fleet/state",
     "shared-gateways", "shared-gateways/*", "gateway-releases/*",
   ]) {
     const path = "/api/admin/" + (gke ? suffix : suffix.replace(/\/\*$/, ""));

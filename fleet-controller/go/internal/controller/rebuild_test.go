@@ -110,12 +110,6 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 	var first, second, body map[string]any
 	if shared {
 		body = map[string]any{"sourceSha": target.SourceSHA, "manifestDigest": target.ManifestDigest, "sourceGatewayId": id, "sourceAssignmentEpoch": 3, "sizingProfile": "test-rebuild", "generation": 2, "leaseId": "requested"}
-		check(db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "fleet-controller", "placementAutomationYieldedAt": nil}, ""))
-		api("POST", "wake", body, 409)
-		check(db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "client", "placementAutomationYieldedAt": at.UnixMilli()}, ""))
-		defer func() {
-			check(db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "fleet-controller", "placementAutomationYieldedAt": nil}, ""))
-		}()
 		body["generation"] = 1
 		api("POST", "wake", body, 409)
 		body["generation"] = 2
