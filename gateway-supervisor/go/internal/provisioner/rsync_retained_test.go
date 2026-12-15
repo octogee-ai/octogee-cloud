@@ -28,6 +28,36 @@ func TestRetainedBuilderAgentHeld(t *testing.T) {
 	testRetainedBuilderPreCopy(t, true, true)
 }
 
+func TestRetainedBuilderGeneratedOnly(t *testing.T) {
+	plan, landing, _ := anchorTransferFixture(t)
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := plan.Anchors[0].AgentID
+	dir := filepath.Dir(runtimerestore.AgentStorePath(root, id))
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"models.json", ".platform-openrouter-managed"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("{}"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := plan.VerifyRetainedAgent(t.Context(), root, root, id); err == nil {
+		t.Fatal("accepted generated files without incoming identity")
+	}
+	if err := plan.VerifyRetainedAgent(t.Context(), root, landing, id); err != nil {
+		t.Fatalf("generated files should not need an archive: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("local history"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.VerifyRetainedAgent(t.Context(), root, landing, id); err == nil {
+		t.Fatal("accepted unknown agent files without a held anchor")
+	}
+}
+
 func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool) {
 	ctx := t.Context()
 	check := func(err error) {
@@ -190,8 +220,10 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool) {
 					t.Fatalf("accepted %s", why)
 				}
 			}
+			if rollback {
+				reject("retained identity without incoming anchor")
+			}
 			if held && rollback {
-				reject("held identity without incoming anchor")
 				check(os.Symlink(heldPath, target))
 				reject("linked incoming identity")
 				check(os.Remove(target))
@@ -212,6 +244,32 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool) {
 			}
 			check(os.Remove(filePath + "-wal"))
 			if held && rollback {
+				saved := filepath.Join(root, "saved.sqlite")
+				check(os.Rename(heldPath, saved))
+				reject("session history without a held anchor")
+				other := filepath.Join(filepath.Dir(heldPath), "octogee-alice-other.sqlite")
+				check(os.Rename(saved, other))
+				reject("archive for a different agent")
+				check(os.Rename(other, saved))
+				check(os.Symlink(saved, heldPath))
+				reject("symlinked archive")
+				check(os.Remove(heldPath))
+				check(os.Link(saved, heldPath))
+				reject("hard-linked archive")
+				check(os.Remove(heldPath))
+				check(m.finalCandidate.ops.WriteAnchorTempFile(ctx, heldPath, runtimerestore.PostgresAnchor{StoreID: a.StoreID, Schema: "different"}))
+				reject("held anchor with stale identity")
+				stale := filepath.Join(root, ".octogee-prelaunch-anchors", "held-xyz789", a.AgentID+".sqlite")
+				check(os.MkdirAll(filepath.Dir(stale), 0700))
+				check(os.Rename(heldPath, stale))
+				check(os.Rename(saved, heldPath))
+				reject("conflicting held identities even with a matching archive")
+				check(os.Remove(stale))
+				for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+					check(os.WriteFile(heldPath+suffix, nil, 0600))
+					reject("held anchor with " + suffix)
+					check(os.Remove(heldPath + suffix))
+				}
 				claim.custody.UID = "other"
 				reject("wrong owner")
 				claim.custody.UID = owner.OwnerUID
