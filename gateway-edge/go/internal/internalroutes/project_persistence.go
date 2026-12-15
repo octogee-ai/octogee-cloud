@@ -361,19 +361,31 @@ func (s *PersistenceService) serialize(ctx context.Context, root, slug string, f
 	s.tails[key] = mine
 	s.queueMu.Unlock()
 
+	prevDone := prev == nil
 	defer func() {
-		close(mine)
-		s.queueMu.Lock()
-		if s.tails[key] == mine {
-			delete(s.tails, key)
+		finish := func() {
+			close(mine)
+			s.queueMu.Lock()
+			if s.tails[key] == mine {
+				delete(s.tails, key)
+			}
+			s.queueMu.Unlock()
 		}
-		s.queueMu.Unlock()
+		if prevDone {
+			finish()
+			return
+		}
+		go func() {
+			<-prev
+			finish()
+		}()
 	}()
 
 	if prev != nil {
 		timer := time.NewTimer(persistenceQueueWait)
 		select {
 		case <-prev:
+			prevDone = true
 			timer.Stop()
 		case <-timer.C:
 			return PersistResult{}, errors.New("project persistence queue timeout; local work retained")
