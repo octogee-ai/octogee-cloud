@@ -106,6 +106,16 @@ func (f *sharedCutoverFixture) sharedCutoverRetask(t *testing.T, task platformst
 	}
 }
 
+func (f *sharedCutoverFixture) completeTransferTasks(t *testing.T, in HandoffRequest) {
+	t.Helper()
+	ctx, db := f.ctx, f.db
+	for _, mode := range []string{"keys", "pre", "final"} {
+		task := sharedCutoverTask(in, mode, 102)
+		sharedCutoverCheck(t, db.MigrationTasks.Claim(ctx, task, "", true))
+		sharedCutoverCheck(t, db.MigrationTasks.Finish(ctx, task.ID, platformstate.MigrationTransferClaim{Attempt: 1, AttemptID: task.AttemptID, LeaseOwner: *task.LeaseOwner}, 103, nil))
+	}
+}
+
 func (f *sharedCutoverFixture) sharedCutoverMove(t *testing.T) sharedCutoverMove {
 	t.Helper()
 	ctx, db := f.ctx, f.db
@@ -130,11 +140,7 @@ func (f *sharedCutoverFixture) sharedCutoverMove(t *testing.T) sharedCutoverMove
 	sharedCutoverCheck(t, db.Gateways.PatchAssignment(ctx, from, uid, map[string]any{"updatedByOperationId": opID, "state": "quiescing"}, &platformstate.GatewayAssignmentFence{Epoch: &epoch}))
 	in := HandoffRequest{UID: uid, Slug: slug, OperationID: opID, MigrationID: "mig-" + opID, From: from, To: to, Epoch: epoch, ClaimStartedAt: 101, FromRelease: 1, ToRelease: 1, Anchors: anchors}
 	sharedCutoverCheck(t, db.ScheduleTransfers.Create(ctx, platformstate.ScheduleTransfer{UID: uid, MigrationID: in.MigrationID, Slug: slug, SourceGatewayID: from, TargetGatewayID: to, SnapshotAt: 102, Records: []any{map[string]any{"sourceJobId": "job", "agentId": store.AgentID, "job": map[string]any{"name": "test"}}}, Skipped: []any{}}))
-	for _, mode := range []string{"keys", "pre", "final"} {
-		task := sharedCutoverTask(in, mode, 102)
-		sharedCutoverCheck(t, db.MigrationTasks.Claim(ctx, task, "", true))
-		sharedCutoverCheck(t, db.MigrationTasks.Finish(ctx, task.ID, platformstate.MigrationTransferClaim{Attempt: 1, AttemptID: task.AttemptID, LeaseOwner: *task.LeaseOwner}, 103, nil))
-	}
+	f.completeTransferTasks(t, in)
 	other, otherSlug := fmt.Sprintf("cutover-other-%d", n), fmt.Sprintf("cutoverother%d", n)
 	op, err := db.Journal.GetOperation(ctx, opID)
 	sharedCutoverCheck(t, err)
@@ -305,6 +311,11 @@ func TestPostgresSharedCutover(t *testing.T) {
 		want   string
 		change func(*testing.T, *sharedCutoverMove)
 	}{
+		{"empty migration key with complete transfer rows", claimChanged, func(t *testing.T, m *sharedCutoverMove) {
+			putTransfer(t, *m, func(tr *platformstate.ScheduleTransfer) { tr.MigrationID = "" })
+			m.in.MigrationID = ""
+			f.completeTransferTasks(t, m.in)
+		}},
 		{"refuses after cancellation was requested", claimChanged, func(t *testing.T, m *sharedCutoverMove) {
 			patchOp(t, *m, map[string]any{"cancellationRequestedAt": 103})
 		}},
@@ -486,6 +497,7 @@ func TestPostgresSharedCutover(t *testing.T) {
 		}},
 	}
 	moveReads := map[string]string{
+		"empty migration key with complete transfer rows":                 "",
 		"refuses a target serving a release other than the requested one": "",
 		"refuses a source serving a release other than the requested one": "",
 		"refuses without a keys transfer":                                 "",
