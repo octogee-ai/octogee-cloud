@@ -133,13 +133,17 @@ func (a *isolatedActivation) serve(req *http.Request) (*http.Response, error) {
 }
 
 func (a *isolatedActivation) move(worker string, target surge.SurgePod) migration.SharedMove {
+	return a.moveFrom(worker, surge.SurgePod{UID: "src", Name: "src", PodIP: "10.0.0.1", GatewayContainerID: "src-gw", EdgeContainerID: "src-edge", Ready: true, GatewayContainerRunning: true}, target)
+}
+
+func (a *isolatedActivation) moveFrom(worker string, source, target surge.SurgePod) migration.SharedMove {
 	return migration.SharedMove{
 		Worker: migration.TransferWorker{DB: a.db, Client: a.client, Now: a.now, Pod: platformstate.MigrationTransferLeasePod{Name: worker, UID: "pod-" + worker},
 			Recover: func(context.Context, platformstate.MigrationTransferTask, surge.SurgePod) error { return nil },
 			PrepareStores: func(ctx context.Context, in migration.HandoffRequest, verify func(context.Context) error) ([]migration.SourceAnchor, error) {
 				return in.Anchors, verify(ctx)
 			}},
-		Source: surge.SurgePod{UID: "src", Name: "src", PodIP: "10.0.0.1", GatewayContainerID: "src-gw", EdgeContainerID: "src-edge", Ready: true, GatewayContainerRunning: true},
+		Source: source,
 		Target: target,
 		CheckPair: func(_ context.Context, s migration.MoveState) error {
 			acked := s.Operation.SchedulerHandoff["builderAcknowledgment"] != nil && s.Operation.CutoverCommittedAt == nil
@@ -423,6 +427,46 @@ func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
 			a.reactivate(t, d)
 		})
 	}
+	rebuilt := surge.SurgePod{UID: "src-2", Name: "src", PodIP: "10.0.0.3", GatewayContainerID: "src-gw-2", EdgeContainerID: "src-edge-2", Ready: true, GatewayContainerRunning: true}
+	t.Run("an activation whose shared source pod is replaced before the final transfer rolls back to the rebuilt source", func(t *testing.T) {
+		a := newIsolatedActivation(t, db, 8, "cluster")
+		d := &deploymentReconciler{store: db, now: a.now}
+		a.stopAt = "final-sync-state"
+		if err := a.tick(d, a.move("fleet", isolatedPod("dst", "10.0.0.2"))); !errors.Is(err, errStopMove) {
+			t.Fatal("the move did not reach the final transfer", err)
+		}
+		last := a.drive(t, d, a.moveFrom("fleet", rebuilt, isolatedPod("dst", "10.0.0.2")), 6*time.Hour)
+		op := a.load()
+		if op.Status != "failed" || op.RolledBack == nil || !*op.RolledBack || op.Error == nil || *op.Error != "shared migration failed before final sync; source retained on a replaced pod; schedules await restore from the schedule transfer" {
+			t.Fatal("the activation did not roll back", op.Status, op.Error, last)
+		}
+		user, err := db.Users.Get(ctx, a.uid)
+		check(err)
+		src, err := db.Gateways.GetAssignment(ctx, a.from, a.uid)
+		check(err)
+		dst, err := db.Gateways.GetAssignment(ctx, a.to, a.uid)
+		check(err)
+		if src == nil || src.State != "serving" || dst != nil || user.Fences.Migration != nil || a.sends["finish-rsync-import-final"] != 0 || a.sends["unmount-"+a.to+"@10.0.0.2"] != 1 || a.sends["resume@10.0.0.2"] != 0 {
+			t.Fatal("the user is not back on the rebuilt source with the target copy discarded", src, dst, a.sends)
+		}
+	})
+	t.Run("an activation whose shared source pod is replaced after the final transfer does not roll back and keeps the target copy", func(t *testing.T) {
+		a := newIsolatedActivation(t, db, 9, "cluster")
+		d := &deploymentReconciler{store: db, now: a.now}
+		a.stopOnAck = true
+		if err := a.tick(d, a.move("fleet", isolatedPod("dst", "10.0.0.2"))); !errors.Is(err, errStopMove) {
+			t.Fatal("the move did not reach the acknowledgment", err)
+		}
+		last := a.drive(t, d, a.moveFrom("fleet", rebuilt, isolatedPod("dst", "10.0.0.2")), time.Hour)
+		op := a.load()
+		task, err := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID("mig-"+a.id, "final"))
+		check(err)
+		src, err := db.Gateways.GetAssignment(ctx, a.from, a.uid)
+		check(err)
+		if op.Status != "running" || op.RolledBack != nil || last == nil || last.Error() != "migration checkpoint mismatch" || task == nil || task.Status != "succeeded" || src == nil || src.State != "quiescing" || a.sends["unmount-"+a.to+"@10.0.0.2"] != 0 || a.sends["resume@10.0.0.3"] != 0 {
+			t.Fatal("an acknowledged activation changed behavior after its source was replaced", op.Status, last, a.sends)
+		}
+	})
 	t.Run("an activation to a virtual machine whose endpoint changes before the commit does not roll back", func(t *testing.T) {
 		a := newIsolatedActivation(t, db, 6, "gce-vm")
 		d := &deploymentReconciler{store: db, now: a.now}
