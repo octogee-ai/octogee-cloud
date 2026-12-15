@@ -145,13 +145,6 @@ spec:
                 name: {{ $glm }}
                 port:
                   name: http
-          - path: /api/admin/rollouts
-            pathType: {{ ternary "ImplementationSpecific" "Exact" $gke }}
-            backend:
-              service:
-                name: {{ $glm }}
-                port:
-                  name: http
           - path: /api/admin/release-status
             pathType: {{ ternary "ImplementationSpecific" "Exact" $gke }}
             backend:
