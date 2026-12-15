@@ -235,23 +235,19 @@ func handleCreateGateway(deps *ServerDeps) http.HandlerFunc {
 		if gwClass == "" {
 			gwClass = "shared"
 		}
-		if gwClass != "shared" && gwClass != "isolated" {
-			writeClientError(w, http.StatusBadRequest, errInvalidRequest, `gatewayClass must be "shared" or "isolated"`)
+		if gwClass != "shared" {
+			writeClientError(w, http.StatusBadRequest, errInvalidRequest, `gatewayClass must be "shared": isolated gateways are created by activation`)
 			return
 		}
-		if len(gwID) > 32 || gwClass == "shared" && (!strings.HasPrefix(gwID, "shared-") || strings.Contains(strings.TrimPrefix(gwID, "shared-"), "-")) {
+		if len(gwID) > 32 || !strings.HasPrefix(gwID, "shared-") || strings.Contains(strings.TrimPrefix(gwID, "shared-"), "-") {
 			writeClientError(w, http.StatusBadRequest, errInvalidRequest, "invalid gateway ID for class")
 			return
 		}
 		imageProfile, _ := body["imageProfile"].(string)
-		expectedProfile := "standard"
-		if gwClass == "isolated" {
-			expectedProfile = "isolated"
-		}
 		if imageProfile == "" {
-			imageProfile = expectedProfile
+			imageProfile = "standard"
 		}
-		if imageProfile != expectedProfile {
+		if imageProfile != "standard" {
 			writeClientError(w, http.StatusBadRequest, errInvalidRequest, "imageProfile does not match gatewayClass")
 			return
 		}
