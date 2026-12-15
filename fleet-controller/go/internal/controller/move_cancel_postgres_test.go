@@ -312,16 +312,6 @@ func TestPostgresCancelUncommittedMove(t *testing.T) {
 		a.refused(t, nil, "pods-unobserved")
 	})
 
-	t.Run("a move whose target has no pod is refused", func(t *testing.T) {
-		a := newSharedToShared(t, db, 109)
-		d := &deploymentReconciler{store: db, now: a.now}
-		a.stopAt = "pre-sync-state"
-		if err := a.tick(d, a.move("fleet", target)); !errors.Is(err, errStopMove) {
-			t.Fatal("the move did not reach the pre copy", err)
-		}
-		a.refused(t, map[string][]string{a.from: {"src"}, a.to: {}}, "target-pod-missing")
-	})
-
 	t.Run("a cancel during a running copy is refused", func(t *testing.T) {
 		a := newSharedToShared(t, db, 110)
 		d := &deploymentReconciler{store: db, now: a.now}

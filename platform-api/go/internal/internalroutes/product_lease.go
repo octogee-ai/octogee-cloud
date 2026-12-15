@@ -18,6 +18,7 @@ import (
 
 type LeaseStore interface {
 	GetUser(context.Context, string) (*platformstate.PlatformUserRecord, error)
+	GetGatewayRoot(context.Context, string) (*platformstate.GatewayRoot, error)
 	GetAssignment(context.Context, string, string) (*platformstate.GatewayAssignment, error)
 	SetActivationLease(context.Context, string, map[string]any, platformstate.ActivationLeaseFence) error
 }
@@ -295,6 +296,17 @@ func registerUserLeaseRoutes(mux *http.ServeMux, d PlatformStateAPIDeps) {
 				fence, err := leaseFence(existing, b)
 				if err != nil {
 					return err
+				}
+				if reason := bodyString(b, "reason"); reason == "admin-return" || reason == "admin-terminate" {
+					next, adopted, err := adminLeaseIntent(ctx, tx, u, b, &fence, now)
+					if err != nil {
+						return err
+					}
+					response = map[string]any{"uid": uid, "lease": next, "adopted": adopted}
+					if adopted {
+						return nil
+					}
+					return tx.SetActivationLease(ctx, uid, next, fence)
 				}
 				next, err := requestedLease(ctx, tx, u, b, now)
 				if err != nil {
