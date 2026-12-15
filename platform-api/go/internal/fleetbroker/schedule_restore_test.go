@@ -62,6 +62,18 @@ func TestScheduleRestoreForReplacementPod(t *testing.T) {
 			t.Fatal(snapshot)
 		}
 	})
+	t.Run("does not replay a deletion from an unidentified writer", func(t *testing.T) {
+		for _, writer := range []any{nil, "", "  ", 123} {
+			s, post := setup(t)
+			last := s.users["u1"].ScheduleCheckpoint
+			if writer == nil {
+				delete(last, "podUid")
+			} else {
+				last["podUid"] = writer
+			}
+			refusedWith(t, post("/schedule-restore", "p2", restore), "schedule_checkpoint_writer_unknown")
+		}
+	})
 	t.Run("refuses the pod that recorded the schedules", func(t *testing.T) {
 		_, post := setup(t)
 		refusedWith(t, post("/schedule-restore", "p1", restore), "nothing_to_restore")

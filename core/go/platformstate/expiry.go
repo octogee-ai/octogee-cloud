@@ -28,6 +28,17 @@ type expiringTable struct {
 	guard     string
 }
 
+// A parked Builder can wake after the journal retention window. Keep the
+// successful return while the same owner still needs it to retire schedules.
+// Clearing the receipt makes the original expiry effective on the next sweep.
+const keepPendingRetirement = `AND NOT EXISTS (
+ SELECT 1 FROM $schema.users u
+ WHERE candidate.kind = 'migrate-user' AND candidate.status = 'succeeded'
+   AND candidate.input_uid_raw = u.uid
+   AND u.pending_native_scheduler_retirement->>'uid' = u.uid
+   AND u.pending_native_scheduler_retirement->>'returnOperationId' = candidate.id
+)`
+
 // Ordinary account erasure is due after 90 days. Its independent journal
 // proofs expire after 30. Protect only the operations referenced by an open,
 // still-owned deletion. Filter before LIMIT so held proofs cannot block the
@@ -43,9 +54,6 @@ const keepOpenDeletionProofs = `AND NOT EXISTS (
    AND (
      (candidate.kind = 'suspend-user' AND candidate.id = d.suspension_operation_id
        AND candidate.input_uid_raw = d.uid AND candidate.input->>'deletionId' = d.deletion_id)
-     OR (candidate.kind = 'migrate-user' AND candidate.input_uid_raw = d.uid
-       AND candidate.id = u.pending_native_scheduler_retirement->>'returnOperationId'
-       AND u.pending_native_scheduler_retirement->>'uid' = d.uid)
      OR (candidate.kind = 'gateway-vm' AND candidate.input_uid = d.uid
        AND candidate.input->>'ownerUid' = d.uid AND candidate.input->>'action' = 'archive'
        AND candidate.id = u.home_archive->>'operationId' AND candidate.gateway_id = u.home_archive->>'gatewayId')
@@ -65,7 +73,7 @@ const keepOpenDeletionProofs = `AND NOT EXISTS (
 )`
 
 var (
-	expOperations             = expiringTable{table: "operations", aggregate: "operation", key: "id", expiry: "expire_at", guard: keepOpenDeletionProofs}
+	expOperations             = expiringTable{table: "operations", aggregate: "operation", key: "id", expiry: "expire_at", guard: keepPendingRetirement + " " + keepOpenDeletionProofs}
 	expOperationAudits        = expiringTable{table: "operation_audits", aggregate: "operation-audit", key: "id", expiry: "expire_at"}
 	expModelBrokerUsageEvents = expiringTable{table: "model_broker_usage_events", aggregate: "model-broker-usage", key: "event_id", expiry: "expires_at"}
 	expSubscriptionFlows      = expiringTable{table: "subscription_flows", aggregate: "subscription-flow", key: "flow_id", expiry: "expire_at"}

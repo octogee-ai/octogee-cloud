@@ -208,6 +208,11 @@ func unchangedSchedule(last map[string]any, gw string, epoch int64, podUID strin
 	return err == nil && string(stored) == string(reported)
 }
 
+// TypeScript checkpoints have no writer ID. A partial inventory could be a
+// deletion on the original pod or missing state on a replacement. Keep the
+// snapshot until a verified writer reports every recorded job.
+const unknownScheduleWriter = "schedule_checkpoint_writer_unknown"
+
 func dropsRecordedJobs(last map[string]any, gw string, epoch int64, podUID string, next map[string]any) bool {
 	if last == nil || last["gatewayId"] != gw || !sameInt(last["assignmentEpoch"], epoch) || last["podUid"] == podUID {
 		return false
@@ -334,6 +339,9 @@ func (cp checkpointReport) record(ctx context.Context, tx FleetBrokerStore) (str
 	}
 	if schedule {
 		if dropsRecordedJobs(last, gw, cp.epoch, cp.bound.PodUID, cp.data) {
+			if stringField(last, "podUid") == "" {
+				return unknownScheduleWriter, nil
+			}
 			return "schedule_checkpoint_missing_jobs", nil
 		}
 		checkpoint["podUid"] = cp.bound.PodUID

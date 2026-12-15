@@ -137,3 +137,45 @@ func TestPostgresScheduleRestoreForReplacementPod(t *testing.T) {
 		t.Fatal(doc)
 	}
 }
+
+func TestPostgresLegacyScheduleWriterTransition(t *testing.T) {
+	f := newPostgresScheduleFixture(t)
+	daily, weekly := writerJob("daily"), writerJob("weekly")
+	legacy := map[string]any{"gatewayId": "shared-a", "assignmentEpoch": 2, "observedAt": 1000000,
+		"snapshot": map[string]any{"version": 1, "operationId": "old", "agentIds": []any{writerAgent}, "jobs": []any{daily, weekly}, "scratch": []any{}}}
+	if err := f.db.Users.Patch(t.Context(), "u1", map[string]any{"scheduleCheckpoint": legacy}, nil); err != nil {
+		t.Fatal(err)
+	}
+	current := func() *platformstate.PlatformUserRecord {
+		t.Helper()
+		u, err := f.db.Users.Get(t.Context(), "u1")
+		if err != nil || u == nil {
+			t.Fatal(err)
+		}
+		return u
+	}
+	initial := current()
+	restore := `{"uid":"u1","assignmentEpoch":2}`
+	// A real deletion and an incomplete replacement inventory look identical.
+	// Neither is permission to replay jobs or discard the old snapshot.
+	for i, pod := range []string{"p1", "p2"} {
+		at := int64(1001000 + i*1000)
+		b := f.observe(t, at, pod)
+		for path, body := range map[string]string{"/schedule-checkpoint": scheduleReport(at, 2, daily), "/schedule-restore": restore} {
+			if r := postFleet(t, f.deps, b, path, body, 409); r["reason"] != "schedule_checkpoint_writer_unknown" || r["snapshot"] != nil {
+				t.Fatal(r)
+			}
+		}
+		if current().Revision != initial.Revision {
+			t.Fatal("ambiguous reports changed the owner's checkpoint")
+		}
+	}
+	postFleet(t, f.deps, f.observe(t, 1003000, "p2"), "/schedule-checkpoint", scheduleReport(1003000, 2, daily, weekly), 204)
+	postFleet(t, f.deps, f.observe(t, 1004000, "p2"), "/schedule-checkpoint", scheduleReport(1004000, 2, daily), 204)
+	replacement := f.observe(t, 1005000, "p3")
+	postFleet(t, f.deps, replacement, "/schedule-checkpoint", scheduleReport(1005000, 2), 409)
+	snapshot := postFleet(t, f.deps, replacement, "/schedule-restore", restore, 200)["snapshot"].(map[string]any)
+	if jobs := snapshot["jobs"].([]any); len(jobs) != 1 || jobs[0].(map[string]any)["id"] != "daily" {
+		t.Fatal(snapshot)
+	}
+}
