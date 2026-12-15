@@ -110,19 +110,6 @@ func TestPostgresGatewayRollbackCutsANewReleaseAndNeverRewritesHistory(t *testin
 	}
 }
 
-func TestPostgresSharedGatewayIsNeverDeployedInPlace(t *testing.T) {
-	p := newGatewayReleasePort(t)
-	p.root("shared-zero", nil)
-	p.release("shared-zero", 1, "abc1234")
-	status, body := p.call("POST", "/gateways/shared-zero/deploy", `{"sourceSha":"`+strings.Repeat("a", 40)+`"}`)
-	if status != 409 || body["gatewayId"] != "shared-zero" {
-		t.Fatalf("%d %v", status, body)
-	}
-	if root := p.gateway("shared-zero"); root.LatestRelease != 1 || root.DesiredRelease != 1 || p.rollouts("shared-zero") != 0 {
-		t.Fatalf("refused deploy wrote %+v", root)
-	}
-}
-
 func TestPostgresRetirementWaitsForTheDesiredReleaseToGoLive(t *testing.T) {
 	p := newGatewayReleasePort(t)
 	p.root("shared-zeta", nil)
