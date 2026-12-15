@@ -162,6 +162,9 @@ func (r *rollbackRun) boot(ctx context.Context) (*compute.VmDescription, error) 
 	}
 	original, err := r.observe(ctx, r.Source, "source")
 	if err != nil {
+		if lost := r.recreatedLost(ctx); lost != nil {
+			return nil, fmt.Errorf("%w: %w", lost, err)
+		}
 		if r.Phase != "target-excluded" {
 			return nil, err
 		}
