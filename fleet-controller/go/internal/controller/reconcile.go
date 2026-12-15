@@ -192,7 +192,7 @@ func (d *deploymentReconciler) reconcilePod(ctx context.Context, root platformst
 			}
 		}
 		if root.GatewayClass == "shared" && d.store != nil {
-			if err := d.checkSharedWrite(ctx, root.GatewayID); err != nil {
+			if err := d.checkSharedWrite(ctx, root.GatewayID, observed != nil && (observed.Replicas == nil || *observed.Replicas > 0)); err != nil {
 				return err
 			}
 		}
