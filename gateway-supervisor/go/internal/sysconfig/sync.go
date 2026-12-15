@@ -91,7 +91,6 @@ type RestoreOptions struct {
 	GitExec        GitExecFn
 	Recover        func(RecoveryOptions) RecoveryResult
 	ValidateConfig func(configPath string) error
-	ReadCommitBlob ReadCommitBlobFn
 }
 
 type SyncOptions struct {
@@ -107,7 +106,6 @@ type SyncOptions struct {
 	LookupEnv            func(string) string
 	Source               CommitSource
 	LockHeld             bool
-	ReadCommitBlob       ReadCommitBlobFn
 	ExpectedRemoteCommit string
 	ConvergeRemoteCommit func(RemoteConvergenceOptions) RemoteConvergenceResult
 }
@@ -1524,7 +1522,6 @@ func RestoreSystemConfigForSlug(slug string, opts RestoreOptions) (RestoreResult
 				ConfigPath:     configPath,
 				LookupEnv:      lookup,
 				GitExec:        execGit,
-				ReadCommitBlob: opts.ReadCommitBlob,
 				ValidateConfig: opts.ValidateConfig,
 			})
 			if rec.Outcome == RecoveryUnavailable {
@@ -1550,7 +1547,6 @@ func RestoreSystemConfigForSlug(slug string, opts RestoreOptions) (RestoreResult
 			ConfigPath:     configPath,
 			LookupEnv:      lookup,
 			GitExec:        execGit,
-			ReadCommitBlob: opts.ReadCommitBlob,
 			ValidateConfig: opts.ValidateConfig,
 		})
 		if rec.Outcome == RecoveryUnavailable {
@@ -1780,27 +1776,10 @@ func durableDirtyPaths(status string) map[string]bool {
 	return out
 }
 
-func acceptedCommitBlobReader(ctx *syncContext) ReadCommitBlobFn {
-	if ctx.opts.ReadCommitBlob != nil {
-		return ctx.opts.ReadCommitBlob
-	}
-	if ctx.opts.GitExec != nil {
-		return func(_ string, commit, filename string) ([]byte, bool) {
-			out, ok := ctx.execGit(ctx.repoDir, []string{"show", commit + ":" + filename}, ctx.keyPath)
-			if !ok {
-				return nil, false
-			}
-			return []byte(out), true
-		}
-	}
-	return DefaultReadSystemConfigCommitBlob
-}
-
 func loadAcceptedDurableSet(ctx *syncContext) (map[string][]byte, bool) {
-	readBlob := acceptedCommitBlobReader(ctx)
 	out := make(map[string][]byte, len(SystemConfigDurableFilenames))
 	for _, filename := range SystemConfigDurableFilenames {
-		data, ok := readBlob(ctx.repoDir, "HEAD", filename)
+		data, ok := DefaultReadSystemConfigCommitBlob(ctx.repoDir, "HEAD", filename)
 		if !ok {
 			return nil, false
 		}
@@ -2181,7 +2160,7 @@ func projectedSyncFailure(ctx *syncContext, errorCode string) SyncResult {
 }
 
 func stageProjectedEdits(ctx *syncContext, state *ProjectedConfigState) (*SyncResult, error) {
-	blobBytes, ok := acceptedCommitBlobReader(ctx)(ctx.repoDir, state.Revision, OpenClawConfigFilename)
+	blobBytes, ok := DefaultReadSystemConfigCommitBlob(ctx.repoDir, state.Revision, OpenClawConfigFilename)
 	if !ok {
 		res := projectedSyncFailure(ctx, "projected-config-invalid")
 		return &res, nil
@@ -2400,10 +2379,6 @@ func convergeExpectedRemoteSystemConfig(ctx *syncContext) *SyncResult {
 	if convergeFn == nil {
 		convergeFn = ConvergeSystemConfigToRemoteCommit
 	}
-	readBlob := ctx.opts.ReadCommitBlob
-	if readBlob == nil && ctx.opts.GitExec == nil {
-		readBlob = DefaultReadSystemConfigCommitBlob
-	}
 	conv := convergeFn(RemoteConvergenceOptions{
 		Slug:           ctx.slug,
 		OpenClawDir:    ctx.openclawDir,
@@ -2414,7 +2389,6 @@ func convergeExpectedRemoteSystemConfig(ctx *syncContext) *SyncResult {
 		GitExec:        ctx.execGit,
 		ValidateConfig: ctx.opts.ValidateConfig,
 		KeyPath:        ctx.keyPath,
-		ReadCommitBlob: readBlob,
 	})
 	if conv.Outcome != ConvergenceUnavailable {
 		return nil
