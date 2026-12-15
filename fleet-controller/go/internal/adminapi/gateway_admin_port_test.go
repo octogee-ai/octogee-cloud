@@ -170,6 +170,20 @@ func TestPostgresGatewayPatchChangesOnlyDurableDesiredState(t *testing.T) {
 	}
 }
 
+func TestPostgresGatewayPatchWaitsForAnUnresolvedRuntimeRestart(t *testing.T) {
+	h := newGatewayPortHarness(t)
+	h.root("shared-canary", placementRow{"runtimeRestartFence": placementRow{"attemptId": "restart-1", "phase": "dispatched"}})
+	h.release("shared-canary", 1, "abc1234")
+	for _, body := range []string{`{"desiredStatus":"paused"}`, `{"desiredRelease":1}`} {
+		if status, out := h.call("PATCH", "/gateways/shared-canary", body); status != 409 || !strings.Contains(asString(out["error"]), "runtime restart outcome is unresolved") {
+			t.Fatalf("%s: %d %v", body, status, out)
+		}
+		if root := h.gateway("shared-canary"); root.DesiredStatus != "running" || root.DesiredRelease != 1 || root.UpdatedBy != "fixture" {
+			t.Fatalf("%s: refused patch wrote %+v", body, root)
+		}
+	}
+}
+
 func TestPostgresGatewayRetirementClaimsTheGatewayAndItsOperationTogether(t *testing.T) {
 	h := newGatewayPortHarness(t)
 	for _, tc := range []struct {

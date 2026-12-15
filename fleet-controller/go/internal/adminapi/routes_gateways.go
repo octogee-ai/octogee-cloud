@@ -425,6 +425,10 @@ func handlePatchGateway(deps *ServerDeps) http.HandlerFunc {
 			})
 			return
 		}
+		if root.RuntimeRestartFence != nil {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "gateway runtime restart outcome is unresolved", "gatewayId": id})
+			return
+		}
 		patch := map[string]any{}
 		if rawStatus, ok := body["desiredStatus"]; ok {
 			s, isStr := rawStatus.(string)
