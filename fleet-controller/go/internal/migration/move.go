@@ -615,6 +615,8 @@ func (m *moveSession) do(ctx context.Context) error {
 				reason := "move rolled back before cutover"
 				if m.TargetGone {
 					reason = "target gateway has no pod"
+				} else if m.discardsReplacedTarget() {
+					reason = "target pod replaced before cutover"
 				}
 				if e = m.Worker.Discard(ctx, *task, m.SharedMove.Target, reason); e != nil {
 					return e
