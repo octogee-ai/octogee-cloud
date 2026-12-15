@@ -2,10 +2,12 @@ package provisioner
 
 import (
 	"encoding/json"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -304,4 +306,35 @@ func TestAdoptedGithubCheckoutLeavesItsHooksBehind(t *testing.T) {
 	if data, _ := os.ReadFile(filepath.Join(g.app, "local")); string(data) != "local work" {
 		t.Fatal("adoption lost local work")
 	}
+}
+
+func TestGithubCheckoutWithALargeWorkTreeIsAdoptedInPlace(t *testing.T) {
+	g := newGithubFixture(t)
+	g.localClone(t, "https://github.com/Octo-Org/app.git")
+	var metadata int64
+	if err := filepath.WalkDir(filepath.Join(g.app, ".git"), func(_ string, entry fs.DirEntry, err error) error {
+		if err == nil && !entry.IsDir() {
+			info, ierr := entry.Info()
+			if ierr != nil {
+				return ierr
+			}
+			metadata += info.Size()
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(g.app, "build.out"), strings.Repeat("x", 8192))
+	lookup := g.l.LookupEnv
+	g.l.LookupEnv = func(k string) string {
+		if k == "OCTOGEE_WORKSPACE_REPO_MAX_BYTES" {
+			return strconv.FormatInt(metadata+1024, 10)
+		}
+		return lookup(k)
+	}
+	g.checkout(t)
+	if aside := g.setAside(t); len(aside) != 0 {
+		t.Fatalf("checkout with a large work tree set aside: %v", aside)
+	}
+	g.assertCanonical(t, "app")
 }

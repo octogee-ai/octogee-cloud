@@ -545,7 +545,7 @@ func (l *LifecycleService) adoptGithubCheckoutLeased(slug, dir, target, remote s
 	if entry, err := workspacegit.UnsafeMetadataEntry(dir, local); err != nil || entry != "" {
 		return fmt.Errorf("%w: its .git carries %s", errUnadoptable, cmp.Or(entry, "unreadable metadata"))
 	}
-	if err := checkCheckoutSize(l.checkoutSizeLimit(), dir); err != nil {
+	if err := checkCheckoutSize(l.checkoutSizeLimit(), local); err != nil {
 		return fmt.Errorf("%w: %v", errUnadoptable, err)
 	}
 	if err := l.metadataDirectories(slug, target); err != nil {
