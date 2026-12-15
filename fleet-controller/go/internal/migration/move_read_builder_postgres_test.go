@@ -545,21 +545,59 @@ func TestPostgresBuilderMoveReadMarksAPodBackedTarget(t *testing.T) {
 	}
 }
 
-func TestPostgresBuilderMoveReadAcceptsAnActiveLeaseOnlyAfterTheCommit(t *testing.T) {
+func TestPostgresBuilderMoveReadResumesAnActiveLeaseOnlyForItsCommit(t *testing.T) {
 	f := builderCutoverDB(t)
-	for _, stage := range []string{"quiesced", "committed"} {
-		t.Run(stage, func(t *testing.T) {
+	active := func(change map[string]any) func(*builderCutoverCase) {
+		return func(c *builderCutoverCase) {
+			l := map[string]any{"status": "active", "activeAt": c.now + 1}
+			maps.Copy(l, change)
+			c.lease(l)
+		}
+	}
+	times := func(commit, assignment, assigned int64) func(*builderCutoverCase) {
+		return func(c *builderCutoverCase) {
+			active(nil)(c)
+			c.sql("UPDATE $schema.operations SET cutover_committed_at=$2 WHERE id=$1", c.in.OperationID, commit)
+			c.sql("UPDATE $schema.gateway_assignments SET created_at=$2 WHERE uid=$1", c.uid, assignment)
+			c.sql("UPDATE $schema.users SET gateway_assigned_at=$2 WHERE uid=$1", c.uid, assigned)
+		}
+	}
+	for _, b := range []struct {
+		name, stage, want string
+		act               func(*builderCutoverCase)
+	}{
+		{name: "active-after-commit", stage: "committed", act: active(nil)},
+		{name: "active-after-restore", stage: "restored", act: active(nil)},
+		{name: "active-before-commit", stage: "quiesced", want: builderReadScope, act: active(nil)},
+		{name: "active-before-the-commit-time", stage: "committed", want: builderReadScope, act: active(map[string]any{"activeAt": 1})},
+		{name: "active-without-activation-claim", stage: "committed", want: builderReadScope, act: active(map[string]any{"activationOperationId": nil})},
+		{name: "active-with-return", stage: "committed", want: builderReadScope, act: active(map[string]any{"returnOperationId": "return-other"})},
+		{name: "active-committed-before-the-claim", stage: "committed", want: builderReadScope, act: times(999, 999, 999)},
+		{name: "active-assignment-not-from-commit", stage: "committed", want: builderReadScope, act: func(c *builderCutoverCase) {
+			active(nil)(c)
+			c.sql("UPDATE $schema.gateway_assignments SET created_at=created_at+1 WHERE uid=$1", c.uid)
+		}},
+		{name: "active-user-assigned-at-another-time", stage: "committed", want: builderReadScope, act: func(c *builderCutoverCase) {
+			active(nil)(c)
+			c.sql("UPDATE $schema.users SET gateway_assigned_at=gateway_assigned_at+1 WHERE uid=$1", c.uid)
+		}},
+		{name: "active-with-unrelated-acknowledgment", stage: "committed", want: "builder final delivery is not acknowledged", act: func(c *builderCutoverCase) {
+			active(nil)(c)
+			c.spec.Ack["transferAttemptId"] = "unrelated"
+			c.patchOp(map[string]any{"schedulerHandoff": c.spec.Handoff})
+		}},
+		{name: "activating-assignment-not-from-commit", stage: "committed", act: func(c *builderCutoverCase) {
+			c.sql("UPDATE $schema.gateway_assignments SET created_at=created_at+1 WHERE uid=$1", c.uid)
+		}},
+	} {
+		t.Run(b.name, func(t *testing.T) {
 			c := f.build(t, "activate", "lease", "", nil)
-			c.stageTo(stage)
-			u, err := f.db.Users.Get(f.ctx, c.uid)
-			f.check(err)
-			lease := maps.Clone(map[string]any(u.ActivationLease))
-			lease["status"] = "active"
-			c.setLease(lease)
-			if stage == "committed" {
+			c.stageTo(b.stage)
+			b.act(c)
+			if b.want == "" {
 				c.readAccepts(t)
 			} else {
-				c.readRefuses(t, builderReadScope)
+				c.readRefuses(t, b.want)
 			}
 		})
 	}
