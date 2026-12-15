@@ -424,6 +424,9 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 			}
 		}
 	}
+	if err := d.privateCoachCompatibility(ctx, initial, src, dst); err != nil {
+		return err
+	}
 	sm := migration.SharedMove{VM: d.vm, ProveReplacement: func(ctx context.Context, state migration.MoveState, prior surge.SurgePod) error {
 		if state.Request.To != to || state.Target.GatewayClass != "shared" || !controllerName.MatchString(prior.Name) {
 			return errors.New("invalid old destination")

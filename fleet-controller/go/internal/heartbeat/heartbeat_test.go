@@ -87,13 +87,13 @@ func TestEd25519SigningAndLegacyFallback(t *testing.T) {
 			}
 			rec := httptest.NewRecorder()
 			rec.WriteHeader(200)
-			_, _ = rec.Write([]byte(`{"status":"ready","gatewayId":"shared-1","customers":["alice"],"privateProjectCoachWorkspace":true}`))
+			_, _ = rec.Write([]byte(`{"status":"ready","gatewayId":"shared-1","customers":["alice"],"podUid":"p1","privateProjectCoachWorkspace":true}`))
 			return rec.Result(), nil
 		}),
 	}
 
 	baseURL := (&url.URL{Scheme: "http", Host: "gw-shared-1:3003"}).String()
-	okWS, err := client.ReadPrivateProjectAgentWorkspace(context.Background(), baseURL, "shared-1", "alice")
+	okWS, err := client.ReadPrivateProjectAgentWorkspace(context.Background(), baseURL, "shared-1", "p1", "alice")
 	if err != nil || okWS == nil || !*okWS {
 		t.Fatalf("expected legacy fallback workspace=true, got okWS=%v err=%v", okWS, err)
 	}

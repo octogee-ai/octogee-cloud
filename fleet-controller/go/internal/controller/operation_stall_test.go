@@ -162,6 +162,28 @@ func testStallObserver(t *testing.T, db *platformstate.Store) {
 			t.Fatal("permanent readiness failure never parked")
 		}
 	})
+	t.Run("private-coach", func(t *testing.T) {
+		const id = "waiting-coach"
+		check(db.Journal.CreateOperation(ctx, rec{"id": id, "kind": "migrate-user", "status": "pending", "createdAt": now, "createdBy": "fixture", "steps": []any{}, "input": rec{"fromGatewayId": "shared-a", "toGatewayId": "gw-iso"}}))
+		defer func() { check(db.Journal.DeleteOperation(ctx, id)) }()
+		for i := 0; i < 3; i++ {
+			now += 30000
+			op, err := db.Journal.GetOperation(ctx, id)
+			check(err)
+			check(d.recordFailure(ctx, *op, now, errPrivateCoachPending))
+			check(d.observeStalls(ctx, metrics))
+			if strings.Contains(metrics.Render(), `operation_id="waiting-coach"`) != (i == 2) {
+				t.Fatal("unexpected stall visibility", i)
+			}
+		}
+		now += stallInterval
+		check(d.observeStalls(ctx, metrics))
+		op, err := db.Journal.GetOperation(ctx, id)
+		check(err)
+		if op.StallPark == nil {
+			t.Fatal("permanent private Coach wait never parked")
+		}
+	})
 	const move = "held-move"
 	check(db.Journal.CreateOperation(ctx, rec{"id": move, "kind": "migrate-user", "status": "running", "startedAt": now, "createdAt": now, "createdBy": "fixture", "steps": []any{}, "attempts": 2, "schedulerHandoff": rec{"migrationId": "original"}, "output": rec{"sharedMoveVersion": "1", "identity": "original"}}))
 	defer func() { check(db.Journal.DeleteOperation(ctx, move)) }()
@@ -187,7 +209,7 @@ func testStallObserver(t *testing.T, db *platformstate.Store) {
 
 func TestReadinessPollingScope(t *testing.T) {
 	op := platformstate.OperationRecord{Kind: "migrate-user", Status: "pending"}
-	for _, cause := range []error{errMovePodNotReady, errMoveRosterMounting} {
+	for _, cause := range []error{errMovePodNotReady, errMoveRosterMounting, errPrivateCoachPending} {
 		if !quickReadinessPoll(op, cause) || quickReadinessPoll(op, errors.New(cause.Error())) {
 			t.Fatal("expected sentinel classification")
 		}
