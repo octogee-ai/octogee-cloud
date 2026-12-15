@@ -183,6 +183,10 @@ func configEntries(ctx context.Context, file string, env []string) ([]string, bo
 	return strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00"), true, nil
 }
 
+func UnsafeMetadataEntry(root, gitDir string) (string, error) {
+	return unsafeMetadataEntry(root, gitDir)
+}
+
 func unsafeMetadataEntry(root, gitDir string) (string, error) {
 	rel, err := filepath.Rel(root, gitDir)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {

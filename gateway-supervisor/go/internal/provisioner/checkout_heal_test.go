@@ -20,11 +20,12 @@ type healFixture struct {
 	git       func(string, ...string) string
 	logs      []string
 	id        string
+	fixture   string
 }
 
 func newHealFixture(t *testing.T) *healFixture {
 	t.Helper()
-	srv, git, _, id := checkoutFixture(t)
+	srv, git, fixture, id := checkoutFixture(t)
 	lookup := func(k string) string {
 		if k == "GITEA_URL" {
 			return srv.URL
@@ -35,7 +36,7 @@ func newHealFixture(t *testing.T) *healFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &healFixture{git: git, id: id}
+	f := &healFixture{git: git, id: id, fixture: fixture}
 	f.l = &LifecycleService{OpenClawDir: dir, CustomersDir: filepath.Join(dir, "customers"), LookupEnv: lookup, Gitea: giteabroker.NewClient(giteabroker.ClientOptions{LookupEnv: lookup}), Log: func(s string) { f.logs = append(f.logs, s) }}
 	f.l.Gitea.SeedHTTPToken("alice", &giteabroker.HTTPToken{AuthorizationHeader: "Basic fixture", RemoteBaseURL: srv.URL, ExpiresAt: float64(time.Now().Add(time.Hour).UnixMilli())})
 	f.snap = &BrokerUserSnapshot{Slug: "alice", ProjectCheckoutScope: "workspace-only"}
