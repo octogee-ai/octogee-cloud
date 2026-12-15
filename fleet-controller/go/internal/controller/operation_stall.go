@@ -84,6 +84,9 @@ func repeatedFailures(op platformstate.OperationRecord) operationStall {
 }
 
 func failureMessage(kind string, cause error) string {
+	if kind == "migrate-user" && errors.Is(cause, errPrivateCoachPending) {
+		return errPrivateCoachPending.Error()
+	}
 	digest := sha256.Sum256([]byte(cause.Error()))
 	return fmt.Sprintf("%s failed (%x)", kind, digest[:8])
 }
@@ -127,7 +130,7 @@ func quickReadinessPoll(op platformstate.OperationRecord, cause error) bool {
 	}
 	return op.Kind == "migrate-user" && op.Status == "pending" && len(op.Steps) == 0 && op.StartedAt == nil && op.FirstStartedAt == nil &&
 		op.SchedulerHandoff == nil && op.CutoverCommittedAt == nil && op.Input["durableRebuild"] != true &&
-		(errors.Is(cause, errMovePodNotReady) || errors.Is(cause, errMoveRosterMounting))
+		(errors.Is(cause, errMovePodNotReady) || errors.Is(cause, errMoveRosterMounting) || errors.Is(cause, errPrivateCoachPending))
 }
 
 func (d *deploymentReconciler) recordFailure(ctx context.Context, op platformstate.OperationRecord, start int64, cause error) error {
@@ -238,6 +241,9 @@ func (d *deploymentReconciler) observeStalls(ctx context.Context, metrics *admin
 				continue
 			}
 			s := repeatedFailures(op)
+			if op.Kind == "migrate-user" && s.cause == errPrivateCoachPending.Error() {
+				continue
+			}
 			since := observedSince(op)
 			if s.stalled == 0 && (op.Kind == "rollout" || op.Kind == "migrate-user") && since > 0 && now-since >= stallInterval && op.Status == "running" && value(op.WaitingOn) != "builder-idle" {
 				s.queued = queuedBehind(op, active)

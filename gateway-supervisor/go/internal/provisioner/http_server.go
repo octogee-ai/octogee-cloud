@@ -315,6 +315,19 @@ func NewHTTPHandler(opts ServerOptions) http.Handler {
 			"migratingIn":       migrating,
 			"configuredBuilder": configured,
 		}
+		if slug, _ := body["privateProjectCoachSlug"].(string); identity.IsValidUsername(slug) {
+			path := strings.TrimSpace(lookup("OPENCLAW_CONFIG_PATH"))
+			if path == "" {
+				path = filepath.Join(opts.OpenClawDir, "openclaw.json")
+			}
+			raw, err := os.ReadFile(path)
+			var config map[string]any
+			if err != nil || json.Unmarshal(raw, &config) != nil || config == nil {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway config unavailable"})
+				return
+			}
+			resp["privateProjectCoachWorkspace"] = privateProjectCoachWorkspace(config, opts.OpenClawDir, slug)
+		}
 		if opts.Lifecycle != nil {
 			if procReport := OpenClawProcessReport(opts.Lifecycle); procReport != nil {
 				resp["openclawProcess"] = procReport
@@ -476,6 +489,18 @@ func mountInternalAuthStatusRoutes(mux *http.ServeMux, internalKey string, call 
 	}
 }
 
+func privateProjectCoachWorkspace(config map[string]any, root, slug string) bool {
+	for _, entry := range fullAgentListFromCurrent(config) {
+		id, _ := entry["id"].(string)
+		parsed := identity.ParseAgentID(id)
+		if parsed.Kind == identity.AgentKindProject && parsed.Username == slug &&
+			entry["workspace"] == filepath.Join(root, filepath.Join(coachParts(slug, parsed.Project)...)) {
+			return true
+		}
+	}
+	return false
+}
+
 func configuredUserReport(openclawDir, gatewayID string) map[string]any {
 	claim, err := identity.ReadUserClaim(openclawDir, gatewayID)
 	if err != nil || claim == nil {
@@ -496,4 +521,3 @@ type startedProvisioner struct {
 }
 
 var _ = errors.New
-var _ = filepath.Join
