@@ -21,20 +21,21 @@ type eventTransport func(*http.Request) (*http.Response, error)
 func (f eventTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestInternalProductEvents(t *testing.T) {
-	for _, ns := range []string{"octogee-test", "octogee"} {
-		t.Run(ns, func(t *testing.T) { checkProductDelivery(t, ns) })
+	base := strings.TrimSuffix(productServiceName, "-product-api")
+	for _, ns := range []string{base + "-test", base} {
+		t.Run(ns, func(t *testing.T) { checkProductDelivery(t, base, ns) })
 	}
 }
 
-func checkProductDelivery(t *testing.T, ns string) {
+func checkProductDelivery(t *testing.T, base, ns string) {
 	productService := productServiceName + "." + ns + ".svc.cluster.local:3002"
 	productURL := "http://" + productService
 	const fixtureIP = "34.118.224.2"
 	const key = "local-fixture"
-	test := productEventPins{testNamespace: "octogee-test", testIP: fixtureIP}
-	prod := productEventPins{prodIP: "34.118.234.27"}
+	test := productEventPins{testNamespace: base + "-test", testIP: fixtureIP}
+	prod := productEventPins{prodIP: "34.118.224.3"}
 	valid, wrong := test, prod
-	if ns == "octogee" {
+	if ns == base {
 		valid, wrong = prod, test
 	}
 	both := test
