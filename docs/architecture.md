@@ -339,6 +339,6 @@ Service container images share the deterministic Node/pnpm/patched-npm base in
 Releases publish versioned libraries, images and charts. See
 [Releasing](releasing.md) for the published package list.
 
-Placement automation can run in a separate process and call the controller's
-[Admin API](admin-api-automation.md). The placement owner gates the in-process
-pass and the external client so they cannot both make placement decisions.
+Placement automation runs in a separate process and calls the controller's
+[Admin API](admin-api-automation.md); the controller makes no placement
+decision of its own.

@@ -191,8 +191,14 @@ func (d *deploymentReconciler) reconcilePod(ctx context.Context, root platformst
 				return err
 			}
 		}
+		running := observed != nil && (observed.Replicas == nil || *observed.Replicas > 0)
 		if root.GatewayClass == "shared" && d.store != nil {
-			if err := d.checkSharedWrite(ctx, root.GatewayID, root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && observed != nil && (observed.Replicas == nil || *observed.Replicas > 0)); err != nil {
+			if err := d.checkMoveWrite(ctx, root.GatewayID, root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && running); err != nil {
+				return err
+			}
+		}
+		if root.GatewayClass == "isolated" && d.store != nil {
+			if err := d.checkMoveWrite(ctx, root.GatewayID, running && replicas > 0); err != nil {
 				return err
 			}
 		}
