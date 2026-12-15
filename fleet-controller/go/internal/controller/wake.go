@@ -16,7 +16,8 @@ func (d *deploymentReconciler) wakeRetained(ctx context.Context, root platformst
 	id, uid := root.GatewayID, value(root.OwnerUID)
 	refuse := errors.New("retained guest custody changed before resumption")
 	verifier, ok := d.vm.(diskVerifier)
-	if !ok || !adminapi.ParkedCandidate(&root, owner, uid) || checkVMStorage(root, owner) != nil || owner.Home.HomeDisk == nil || rt.VM["status"] != "SUSPENDED" || rt.VMInstance["ownerUid"] != uid || rt.VMInstance["builderSlug"] != value(owner.Slug) || rt.VMStopOnPark != nil || vm.Status != "SUSPENDED" && vm.Status != "RUNNING" {
+	stopped := rt.VM["status"] == "TERMINATED" && rt.VM["stopReason"] == "idle"
+	if !ok || !adminapi.ParkedCandidate(&root, owner, uid) || checkVMStorage(root, owner) != nil || owner.Home.HomeDisk == nil || !stopped && rt.VM["status"] != "SUSPENDED" || rt.VMInstance["ownerUid"] != uid || rt.VMInstance["builderSlug"] != value(owner.Slug) || rt.VMStopOnPark != nil || vm.Status != rt.VM["status"] && vm.Status != "RUNNING" {
 		return refuse
 	}
 	f := owner.Fences
@@ -99,7 +100,7 @@ func (d *deploymentReconciler) wakeRetained(ctx context.Context, root platformst
 			if current == nil || current.Revision != root.Revision || user == nil || user.Revision != owner.Revision || live == nil || live.Revision != rt.Revision {
 				return refuse
 			}
-			if vmhealth.BootRecoveryBlocked(live) {
+			if stopped || vmhealth.BootRecoveryBlocked(live) {
 				ok, err := adminapi.FrozenReturn(ctx, tx, current, live, user, d.now().UnixMilli())
 				if err != nil {
 					return err

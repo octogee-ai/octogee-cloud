@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -112,6 +113,9 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 				return state, errScope
 			}
 		case "gce-vm":
+			if pinned, exists := op.Output["nativeCleanupSource"]; exists && (!vmhealth.ReleasedReturnCheckpoint(rt, op) || !reflect.DeepEqual(pinned, nativeSourceIdentity(rt, user))) {
+				return state, errScope
+			}
 			if rt.VMInstance["ownerUid"] != req.UID || rt.VMInstance["builderSlug"] != req.Slug {
 				return state, errScope
 			}

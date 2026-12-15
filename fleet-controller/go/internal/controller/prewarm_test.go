@@ -334,6 +334,43 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 		t.Fatal("resumed with a replaced boot disk")
 	}
 	guest.disks.BootDiskID = "55"
+	t.Run("stopped-return", func(t *testing.T) {
+		check := func(err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		type rec = map[string]any
+		stopped := maps.Clone(status.VM)
+		stopped["status"] = "TERMINATED"
+		guest.state.Status = "TERMINATED"
+		check(db.FleetRegistry.Patch(ctx, id, rec{"vm": stopped}, nil))
+		stoppedRT, err := db.FleetRegistry.Get(ctx, id)
+		check(err)
+		op, err := db.Journal.GetOperation(ctx, prior)
+		check(err)
+		migrationID := "mig-" + prior + ":scheduler:1:claim:1"
+		scheduler := rec{"uid": uid, "slug": "alice", "fromGatewayId": id, "toGatewayId": source, "migrationId": migrationID}
+		park := rec{"parked": "stopped", "instanceName": "name", "zone": "zone", "homeDiskId": "33", "homeDiskSource": home["source"]}
+		check(db.Journal.PatchOperation(ctx, prior, rec{"schedulerHandoff": scheduler, "output": rec{"nativeSourcePark": park, "returnInstance": "123"}}, nil))
+		before := guest.writes
+		if err := d.observeVM(ctx, *root, stoppedRT); err == nil || guest.writes != before {
+			t.Fatal("woke without scheduler custody")
+		}
+		receipt := rec{"uid": uid, "slug": "alice", "sourceGatewayId": id, "sharedGatewayId": source, "returnOperationId": prior, "migrationId": migrationID, "instanceId": "123", "instanceName": "name", "zone": "zone", "homeDiskId": "33", "homeDiskSource": home["source"], "cutoverCommittedAt": now - 70, "completedAt": now - 40}
+		check(db.Users.SetFence(ctx, uid, "pendingNativeSchedulerRetirement", receipt, "absent"))
+		check(d.observeVM(ctx, *root, stoppedRT))
+		if guest.writes != before+1 || guest.state.Status != "RUNNING" {
+			t.Fatal("did not cold-start retained guest")
+		}
+		check(db.Users.SetFence(ctx, uid, "pendingNativeSchedulerRetirement", platformstate.Clear, receipt))
+		check(db.Journal.PatchOperation(ctx, prior, rec{"schedulerHandoff": platformstate.Clear, "output": op.Output}, nil))
+		guest.state.Status = "SUSPENDED"
+		check(db.FleetRegistry.Patch(ctx, id, rec{"vm": status.VM, "vmInstance": status.VMInstance}, nil))
+	})
+	status, err = db.FleetRegistry.Get(ctx, id)
+	check(err)
 	check(d.observeVM(ctx, *root, status))
 	bundle, _, err := db.Gateways.GetVMRuntime(ctx, id)
 	check(err)

@@ -17,7 +17,19 @@ func FrozenReturn(ctx context.Context, tx *platformstate.Store, root *platformst
 		ptrStringValue(root.OwnerUID) != owner.UID || ptrStringValue(root.BuilderSlug) != *owner.Slug ||
 		rt.VMInstance["ownerUid"] != owner.UID || rt.VMInstance["builderSlug"] != *owner.Slug ||
 		rt.VMStopOnPark != nil || rt.VMHome["durableRebuildCandidate"] != nil || rt.VMHome["durableRebuildRetiredHome"] != nil ||
-		rt.VMBootRecovery["ready"] != false || vmhealth.SuspendedCheckpointBlocked(rt) || rt.VMImages["instanceId"] != rt.VM["instanceId"] {
+		rt.VMImages["instanceId"] != rt.VM["instanceId"] {
+		return false, nil
+	}
+	stopped := rt.VM["status"] == "TERMINATED"
+	if stopped {
+		if owner.Fences.PendingNativeSchedulerRetirement == nil {
+			return false, nil
+		}
+		valid, err := ConfirmedSchedulerRetirement(ctx, tx, *owner)
+		if err != nil || !valid {
+			return false, err
+		}
+	} else if rt.VMBootRecovery["ready"] != false || vmhealth.SuspendedCheckpointBlocked(rt) {
 		return false, nil
 	}
 	ack, ok := parseJSONNumberInt64(rt.VMHome["checkpointAcknowledgedAt"])
@@ -46,8 +58,13 @@ func FrozenReturn(ctx context.Context, tx *platformstate.Store, root *platformst
 		if op.CutoverCommittedAt == nil || *op.CutoverCommittedAt != ack || op.Input["fromGatewayId"] != root.GatewayID {
 			continue
 		}
-		park, _ := op.Output["nativeSourcePark"].(map[string]any)
-		if found || op.StartedAt == nil || *op.StartedAt > ack || op.CompletedAt == nil || *op.CompletedAt < done || *op.CompletedAt > now || op.Input["toGatewayId"] != owner.Gateway.GatewayID || op.SchedulerHandoffReleased == nil || !*op.SchedulerHandoffReleased || park["parked"] != "suspended" || vmhealth.ReturnCheckpointBlocked(rt, op) {
+		if stopped {
+			receipt := owner.Fences.PendingNativeSchedulerRetirement
+			if receipt["returnOperationId"] != op.ID || receipt["instanceId"] != rt.VM["instanceId"] || receipt["instanceName"] != rt.VM["instanceName"] || receipt["zone"] != rt.VM["zone"] {
+				return false, nil
+			}
+		}
+		if found || op.StartedAt == nil || *op.StartedAt > ack || op.CompletedAt == nil || *op.CompletedAt < done || *op.CompletedAt > now || op.Input["toGatewayId"] != owner.Gateway.GatewayID || op.SchedulerHandoffReleased == nil || !*op.SchedulerHandoffReleased || !vmhealth.ReturnParkMatches(rt, op, owner) || vmhealth.ReturnCheckpointBlocked(rt, op) {
 			return false, nil
 		}
 		found = true

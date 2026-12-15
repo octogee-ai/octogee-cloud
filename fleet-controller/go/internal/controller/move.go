@@ -293,7 +293,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 				if rt == nil || rt.VM["instanceId"] != s.Request.ReturnInstance || rt.VM["internalIp"] != src.PodIP || rt.VMInstance["ownerUid"] != s.Request.UID || rt.VMInstance["builderSlug"] != s.Request.Slug {
 					return errors.New("committed guest changed")
 				}
-				if s.Source.DesiredStatus == "paused" && rt.VM["status"] != "SUSPENDED" {
+				if s.Source.DesiredStatus == "paused" && !vmhealth.ReturnParkMatches(rt, &s.Operation, &s.User) {
 					return errors.New("native return writer still running")
 				}
 			} else if s.Request.ReturnLease != "" && s.Request.ReturnInstance == "" && pair.root.GatewayID == from {
@@ -558,7 +558,7 @@ func (d *deploymentReconciler) isolatedEndpoint(ctx context.Context, root platfo
 	return surge.SurgePod{UID: name, Name: name, PodIP: ip, Ready: true, GatewayContainerRunning: true, Image: textField(image, "imageRepository") + ":" + textField(image, "imageTag"), ObservedGatewayImage: gateway, ObservedEdgeImage: edge, GatewayContainerID: name + "/gateway", EdgeContainerID: name + "/gateway-edge"}, nil
 }
 
-func (d *deploymentReconciler) parkReturnedVM(ctx context.Context, s migration.MoveState, check func(context.Context) error) error {
+func (d *deploymentReconciler) parkReturnedVM(ctx context.Context, s migration.MoveState, stop bool, check func(context.Context) error) error {
 	in := s.Request
 	refuse := errors.New("native return guest authority changed")
 	if in.ReturnLease == "" || in.ReturnInstance == "" || s.Operation.CutoverCommittedAt == nil || s.Source.DesiredStatus != "running" || s.Assignment.State != "serving" || s.Assignment.GatewayID != in.To || check == nil {
@@ -568,14 +568,17 @@ func (d *deploymentReconciler) parkReturnedVM(ctx context.Context, s migration.M
 	if err != nil {
 		return err
 	}
-	if rt == nil || rt.VM["instanceId"] != in.ReturnInstance || rt.VMHome["returnOperationId"] != nil || rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || number(rt.VMHome["checkpointAcknowledgedAt"]) != *s.Operation.CutoverCommittedAt || nestedMap(rt.VMHome, "lastCheckpoint")["instanceId"] != in.ReturnInstance || number(nestedMap(rt.VMHome, "lastCheckpoint")["completedAt"]) < *s.Operation.CutoverCommittedAt {
+	if !vmhealth.ReleasedReturnCheckpoint(rt, &s.Operation) || rt.VM["instanceId"] != in.ReturnInstance {
 		return refuse
 	}
 	vm, err := operateVM(ctx, d.vm, s.Source, *rt, "observe", nil)
 	if err != nil {
 		return err
 	}
-	if vm.Status != "SUSPENDED" && vm.Status != "RUNNING" {
+	if rt.VMInstance["ownerUid"] != in.UID || rt.VMInstance["builderSlug"] != in.Slug || number(rt.VMInstance["replicas"]) != 1 || rt.VMStopOnPark != nil || rt.VMHome["durableRebuildCandidate"] != nil || rt.VMHome["durableRebuildRetiredHome"] != nil {
+		return refuse
+	}
+	if vm.Status != "SUSPENDED" && vm.Status != "RUNNING" && !(stop && vm.Status == "TERMINATED") {
 		return refuse
 	}
 	verifier, ok := d.vm.(diskVerifier)
@@ -586,13 +589,22 @@ func (d *deploymentReconciler) parkReturnedVM(ctx context.Context, s migration.M
 	if err != nil {
 		return err
 	}
-	if proof.Home["id"] == nil || proof.Home["id"] != s.User.Home.HomeDisk["id"] || proof.Home["source"] != s.User.Home.HomeDisk["source"] {
+	if !guestID.MatchString(textField(proof.Home, "id")) || textField(proof.Home, "source") == "" || proof.Home["id"] != s.User.Home.HomeDisk["id"] || proof.Home["source"] != s.User.Home.HomeDisk["source"] {
 		return refuse
 	}
 	if err := check(ctx); err != nil {
 		return err
 	}
-	if vm.Status == "RUNNING" {
+	if stop {
+		if !guestID.MatchString(proof.BootDiskID) || !guestID.MatchString(proof.BootImageID) {
+			return refuse
+		}
+		if vm.Status != "TERMINATED" {
+			if err := d.vm.Stop(ctx, vm.Zone, vm.Name); err != nil {
+				return err
+			}
+		}
+	} else if vm.Status == "RUNNING" {
 		if err := d.vm.Suspend(ctx, vm.Zone, vm.Name); err != nil {
 			return err
 		}
@@ -601,7 +613,18 @@ func (d *deploymentReconciler) parkReturnedVM(ctx context.Context, s migration.M
 	if err != nil {
 		return err
 	}
-	if vm.Status != "SUSPENDED" {
+	if stop {
+		if vm.Status != "TERMINATED" {
+			return errors.New("waiting for VM stop")
+		}
+		after, err := verifier.VerifiedGuestDisks(ctx, *vm, in.UID, in.From)
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(after, proof) {
+			return refuse
+		}
+	} else if vm.Status != "SUSPENDED" {
 		return errors.New("waiting for VM suspension")
 	}
 	return check(ctx)
