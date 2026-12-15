@@ -29,9 +29,10 @@ import (
 )
 
 type workspaceUpload struct {
-	data     []byte
-	mime     string
-	filename string
+	data        []byte
+	mime        string
+	filename    string
+	noThumbnail bool
 }
 
 type uploadScope int
@@ -272,7 +273,11 @@ func (t *workspaceTarget) uploadAsset(ctx context.Context, name string, u worksp
 		}
 	}
 	thumb := ""
-	if data := thumbnailPNG(name, u.data); len(data) > 0 {
+	var data []byte
+	if !u.noThumbnail {
+		data = thumbnailPNG(name, u.data)
+	}
+	if len(data) > 0 {
 		thumbKey := t.prefix + "/.thumbs/" + name + ".png"
 		if err := t.blobs.Save(ctx, thumbKey, data, "image/png", ""); err == nil {
 			entry["hasThumbnail"] = true
@@ -298,7 +303,7 @@ func NewWorkspaceBlobWriter(blobs fleetbroker.BlobStore) func(ctx context.Contex
 		if !platformstate.ValidUsername(slug) || !target.validAssetName(name) {
 			return badAsset
 		}
-		_, err := target.uploadAsset(ctx, name, workspaceUpload{data: data})
+		_, err := target.uploadAsset(ctx, name, workspaceUpload{data: data, noThumbnail: true})
 		return err
 	}
 }

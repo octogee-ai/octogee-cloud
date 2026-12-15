@@ -569,35 +569,47 @@ func NewGithubWorkspaceRoutesHandler(deps ProjectsDeps) http.Handler {
 		org := hosts.WorkspaceGiteaOrg(wsSlug)
 		wsRepo := hosts.RepoNameForRole(hosts.GitRepoRole{Kind: hosts.RepoRoleWorkspace})
 		fileCount := 0
+		skipped := []map[string]string{}
+		skip := func(p, reason string) {
+			skipped = append(skipped, map[string]string{"path": p, "reason": reason})
+		}
 		for _, entry := range tree {
 			if !isImportableTreeEntry(entry) {
 				continue
 			}
 			targetPath := targetDir + "/" + entry.Path
 			if !validateWorkspaceRelPath(targetPath) {
+				skip(entry.Path, "invalid_path")
 				continue
 			}
 			b64, berr := gh.FetchBlobBase64(r.Context(), ref.Owner, ref.Repo, entry.SHA, ghTok)
 			if berr != nil {
+				skip(entry.Path, "fetch_failed")
 				continue
 			}
 			if isTextExtension(entry.Path) {
-				if werr := deps.Store.WriteGiteaFile(r.Context(), org, wsRepo, targetPath, b64, fmt.Sprintf("import: %s from %s/%s", entry.Path, ref.Owner, ref.Repo)); werr == nil {
-					fileCount++
+				if werr := deps.Store.WriteGiteaFile(r.Context(), org, wsRepo, targetPath, b64, fmt.Sprintf("import: %s from %s/%s", entry.Path, ref.Owner, ref.Repo)); werr != nil {
+					skip(entry.Path, "save_failed")
+					continue
 				}
 			} else {
 				rawBytes, derr := base64.StdEncoding.DecodeString(b64)
-				if derr == nil {
-					if serr := deps.SaveWorkspaceBlob(r.Context(), wsSlug, targetPath, rawBytes); serr == nil {
-						fileCount++
-					}
+				if derr != nil {
+					skip(entry.Path, "fetch_failed")
+					continue
+				}
+				if serr := deps.SaveWorkspaceBlob(r.Context(), wsSlug, targetPath, rawBytes); serr != nil {
+					skip(entry.Path, "save_failed")
+					continue
 				}
 			}
+			fileCount++
 		}
 		server.WriteJSON(w, http.StatusOK, map[string]any{
 			"success":   true,
 			"targetDir": targetDir,
 			"fileCount": fileCount,
+			"skipped":   skipped,
 		})
 	})))
 
