@@ -309,7 +309,7 @@ func TestQuiesceHoldsVoiceThenStopsOnlyTheUsersChannels(t *testing.T) {
 	if status != http.StatusOK || !sameJSON(t, body, `{"migrationId":"mig-1","slug":"chris","drained":true,"runningCount":0}`) {
 		t.Fatalf("%d %v", status, body)
 	}
-	if got := h.rpc.recorded(); !slices.Equal(got[:1], []string{"voice hold"}) || !slices.Equal(slices.Sorted(slices.Values(got[1:])), []string{"stop mattermost:chris-coach", "stop mattermost:chris-proj-web"}) {
+	if got := h.rpc.recorded(); !slices.Equal(got[:2], []string{"voice hold", "config patch"}) || !slices.Equal(slices.Sorted(slices.Values(got[2:])), []string{"stop mattermost:chris-coach", "stop mattermost:chris-proj-web"}) {
 		t.Fatalf("events %v", got)
 	}
 	if v := h.voiceCalls(); len(v) != 1 || v[0]["slug"] != "chris" || v[0]["operationId"] != "mig-1" {
@@ -328,7 +328,7 @@ func TestQuiesceHoldsTheSchedulerOnlyForASchedulerHandoff(t *testing.T) {
 		if p["operationId"] != "mig-1:scheduler:1" || p["phase"] != "hold" || p["retainNonportable"] != true {
 			t.Fatalf("params %v", p)
 		}
-		if got := h.rpc.recorded(); got[1] != "scheduler hold" || !strings.HasPrefix(got[2], "stop ") {
+		if got := h.rpc.recorded(); got[1] != "scheduler hold" || got[2] != "config patch" || !strings.HasPrefix(got[3], "stop ") {
 			t.Fatalf("scheduler not held before channels stopped: %v", got)
 		}
 	})
