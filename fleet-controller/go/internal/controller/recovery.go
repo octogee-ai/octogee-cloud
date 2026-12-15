@@ -234,12 +234,12 @@ func (r *sourceRepair) advance(ctx context.Context) error {
 func (r *sourceRepair) finish(ctx context.Context, w recoveryWorkload, proof recoveryMap) error {
 	return r.transaction(ctx, func(tx *platformstate.Store, root *platformstate.GatewayRoot) error {
 		now := r.d.now().UnixMilli()
-		note := "Stopped-source PostgreSQL repair"
+		note := sourceRepairNote
 		release, e := tx.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{GatewayID: r.gw, ExpectedLatestRelease: root.LatestRelease, CreatedAt: now, CreatedBy: r.op.ID, SourceRelease: root.LiveRelease, Note: &note, Payload: r.payload, PayloadHash: helm.CanonicalFingerprint(r.payload), Activate: true, UpdatedBy: r.op.ID})
 		if e != nil {
 			return e
 		}
-		id, e := tx.Journal.EnqueueOperation(ctx, recoveryMap{"kind": "rollout", "status": "pending", "origin": "operator", "createdBy": r.op.ID, "createdAt": now, "gatewayId": r.gw, "input": recoveryMap{"gatewayId": r.gw, "targetRelease": release, "imageTag": r.payload["imageTag"]}, "steps": []any{}})
+		id, e := tx.Journal.EnqueueOperation(ctx, recoveryMap{"kind": "rollout", "status": "pending", "origin": "operator", "createdBy": r.op.ID, "createdAt": now, "gatewayId": r.gw, "input": recoveryMap{"gatewayId": r.gw, "targetRelease": release, "imageTag": r.payload["imageTag"], "imageRepository": r.payload["imageRepository"]}, "steps": []any{}})
 		if e != nil {
 			return e
 		}
@@ -264,6 +264,12 @@ func (r *sourceRepair) checkResumed(dep kube.K8sObject, receipt recoveryMap) err
 func (r *sourceRepair) resume(ctx context.Context, receipt recoveryMap) error {
 	if e := r.check(ctx); e != nil {
 		return e
+	}
+	// Updating the Deployment template would replace the only writer.
+	// The running installation is already pinned on the pod and both
+	// controllers. Leave it paused until the draining source is retired.
+	if drainingRepairInput(r.input) {
+		return r.settleDraining(ctx)
 	}
 	path, e := kube.ResourcePath("apps/v1", "Deployment", r.d.namespace, "octogee-gateway-"+r.gw)
 	if e != nil {

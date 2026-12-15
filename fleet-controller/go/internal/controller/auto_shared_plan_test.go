@@ -145,6 +145,21 @@ func testAutomaticShared(t *testing.T, db *platformstate.Store) {
 // unready replacement cannot be activated, but need not wake for a Shared move.
 func enqueueWithParkedReplacement(t *testing.T, db *platformstate.Store, move adminapi.PlacementMove, now int64) *platformstate.PlatformUserRecord {
 	t.Helper()
+	before := seedParkedReplacement(t, db, move, func() {
+		_, err := move.Enqueue(t.Context(), db, now, false, false)
+		var denial *adminapi.HTTPRefusalError
+		if !errors.As(err, &denial) || denial.Body["reason"] != "scheduler retirement unconfirmed" {
+			t.Fatalf("missing original return should prevent drain, got %v", err)
+		}
+	})
+	if _, err := move.Enqueue(t.Context(), db, now, false, false); err != nil {
+		t.Fatal(err)
+	}
+	return before
+}
+
+func seedParkedReplacement(t *testing.T, db *platformstate.Store, move adminapi.PlacementMove, missingReturn func()) *platformstate.PlatformUserRecord {
+	t.Helper()
 	type rec = map[string]any
 	ctx := t.Context()
 	check := func(e error) {
@@ -153,27 +168,28 @@ func enqueueWithParkedReplacement(t *testing.T, db *platformstate.Store, move ad
 			t.Fatal(e)
 		}
 	}
-	const vm, prior = "gw-parked-auto", "builder-return-gw-parked-auto-g1"
-	const migrationID = "mig-" + prior + ":scheduler:1:claim:3000"
+	vm := "gw-parked-" + move.Slug
+	old, diskID, next := "111", "222", "333"
+	if move.Slug != "auto" {
+		old, diskID, next = "1110", "2220", "3330"
+	}
+	prior := "builder-return-" + vm + "-g1"
+	migrationID := "mig-" + prior + ":scheduler:1:claim:3000"
 	receipt := rec{
 		"uid": move.UID, "slug": move.Slug, "returnOperationId": prior, "migrationId": migrationID,
-		"sourceGatewayId": vm, "sharedGatewayId": move.From, "instanceName": "home-vm", "instanceId": "111", "zone": "zone",
-		"homeDiskId": "222", "homeDiskSource": "volume", "cutoverCommittedAt": 4000, "completedAt": 5000,
+		"sourceGatewayId": vm, "sharedGatewayId": move.From, "instanceName": "home-" + move.Slug, "instanceId": old, "zone": "zone",
+		"homeDiskId": diskID, "homeDiskSource": "volume", "cutoverCommittedAt": 4000, "completedAt": 5000,
 	}
 	computer := rec{
-		"gatewayId": vm, "instanceName": "home-vm", "instanceId": "333", "zone": "zone", "parkedAt": 6000,
-		"checkpoint": rec{"outcome": "stale"}, "bootRecovery": detachedRecovery("333", false, nil),
+		"gatewayId": vm, "instanceName": "home-" + move.Slug, "instanceId": next, "zone": "zone", "parkedAt": 6000,
+		"checkpoint": rec{"outcome": "stale"}, "bootRecovery": detachedRecovery(next, false, nil),
 	}
-	disk := rec{"id": "222", "source": "volume", "sizeGb": 10}
+	disk := rec{"id": diskID, "source": "volume", "sizeGb": 10}
 	check(db.Users.Patch(ctx, move.UID, rec{"home": rec{"computer": computer, "homeDisk": disk}}, nil))
 	check(db.Users.SetFence(ctx, move.UID, "pendingNativeSchedulerRetirement", receipt, "absent"))
 	before, err := db.Users.Get(ctx, move.UID)
 	check(err)
-	_, err = move.Enqueue(ctx, db, now, false, false)
-	var denial *adminapi.HTTPRefusalError
-	if !errors.As(err, &denial) || denial.Body["reason"] != "scheduler retirement unconfirmed" {
-		t.Fatalf("missing original return should prevent drain, got %v", err)
-	}
+	missingReturn()
 	check(db.Journal.CreateOperation(ctx, rec{
 		"id": prior, "kind": "migrate-user", "status": "succeeded", "createdBy": "fixture", "createdAt": 2800,
 		"inputUid": move.UID, "input": rec{"uid": move.UID, "userSlug": move.Slug, "fromGatewayId": vm, "toGatewayId": move.From, "source": "builder-activation-lease"},
@@ -181,7 +197,5 @@ func enqueueWithParkedReplacement(t *testing.T, db *platformstate.Store, move ad
 		"schedulerHandoff": rec{"uid": move.UID, "slug": move.Slug, "fromGatewayId": vm, "toGatewayId": move.From, "migrationId": migrationID},
 		"output":           rec{"nativeSourcePark": rec{"parked": "suspended"}},
 	}))
-	_, err = move.Enqueue(ctx, db, now, false, false)
-	check(err)
 	return before
 }

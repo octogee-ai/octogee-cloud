@@ -176,7 +176,14 @@ func (d *deploymentReconciler) checkMoveEndpoint(ctx context.Context, id string,
 	}
 	tag, _, _ := strings.Cut(pod.Image, "@")
 	tag = tag[strings.LastIndex(tag, ":")+1:]
-	if h.Status != "ready" || !h.HandoffReleased || h.Version != tag && !strings.HasSuffix(pod.Image, ":"+h.Version) || slices.ContainsFunc(rows, func(a platformstate.GatewayAssignment) bool { return a.State != "serving" }) {
+	versionOK := h.Version == tag || strings.HasSuffix(pod.Image, ":"+h.Version)
+	if !versionOK && source != nil && source.Request.From == id && source.Source.DesiredStatus == "draining" && h.StartedAt > 0 {
+		versionOK, err = d.drainingSourceVersion(ctx, source.Source, pod, h.Version)
+		if err != nil {
+			return err
+		}
+	}
+	if h.Status != "ready" || !h.HandoffReleased || !versionOK || slices.ContainsFunc(rows, func(a platformstate.GatewayAssignment) bool { return a.State != "serving" }) {
 		return errors.New("shared migration endpoint not settled")
 	}
 	if !(&sharedSession{rows: rows}).exactRoster(h.MountedCustomers) {
@@ -274,6 +281,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 	if src.UID == dst.UID || src.PodIP == dst.PodIP || src.GatewayContainerID == dst.GatewayContainerID {
 		return errors.New("shared endpoints overlap")
 	}
+	repaired := op.Input["sharedSourceRepairId"] != nil
 	measured := false
 	lastVMRevision := ""
 	held := false
@@ -382,7 +390,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 			if shared == nil || isolated == nil || !adminapi.SameGuestImages(shared.Payload, isolated.Payload) {
 				return errors.New("isolated release differs from shared guest family")
 			}
-		} else if different && !measured {
+		} else if (different || repaired && s.Operation.Status == "pending") && !measured {
 			if err := d.measureSharedPair(ctx, s, src, dst); err != nil {
 				return err
 			}
@@ -391,11 +399,19 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 		return nil
 	}
 	if op.Status == "pending" {
-		// An audited rollback retry must never fall through to an ordinary live handoff.
+		// Only a verified recover-source child may switch from a durable
+		// rebuild to a live handoff. Never fall back on a failed comparison.
 		retry := op.Input["sharedRebuildRetryOf"] != nil || op.Input["sharedRebuildRetryAuditId"] != nil
-		if err := check(ctx, initial); err != nil || retry {
-			if err == nil {
-				return errSharedSelection
+		if repaired {
+			if err := d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.verify-repaired-retry", ReadOnly: true}, func(tx *platformstate.Store) error {
+				return verifyRepairedRetry(ctx, tx, initial, src, dst, d.now().UnixMilli())
+			}); err != nil {
+				return err
+			}
+		}
+		if err := check(ctx, initial); err != nil {
+			if repaired {
+				return err
 			}
 			if !automaticSharedPolicy(initial) || (!errors.Is(err, migration.ErrRuntimeDifferent) && !errors.Is(err, migration.ErrRuntimeBudget)) {
 				return err
@@ -415,6 +431,9 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 				return nil
 			})
 		}
+		if retry && !repaired {
+			return errSharedSelection
+		}
 		if err := d.checkMoveRoster(ctx, from, src, &initial); err != nil {
 			return err
 		}
@@ -427,7 +446,9 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 	if err := d.privateCoachCompatibility(ctx, initial, src, dst); err != nil {
 		return err
 	}
-	sm := migration.SharedMove{VM: d.vm, ProveReplacement: func(ctx context.Context, state migration.MoveState, prior surge.SurgePod) error {
+	sm := migration.SharedMove{VM: d.vm, VerifyRetry: func(ctx context.Context, tx *platformstate.Store, s migration.MoveState, now int64) error {
+		return verifyRepairedRetry(ctx, tx, s, src, dst, now)
+	}, ProveReplacement: func(ctx context.Context, state migration.MoveState, prior surge.SurgePod) error {
 		if state.Request.To != to || state.Target.GatewayClass != "shared" || !controllerName.MatchString(prior.Name) {
 			return errors.New("invalid old destination")
 		}
