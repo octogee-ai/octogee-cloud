@@ -26,7 +26,7 @@ func (m *MigrationHTTPState) syncFailure(stage string, err error) {
 	switch stage {
 	case "prepare", "source-authority", "manifest", "detach", "send", "receive",
 		"anchor-export", "source-schema", "anchor-snapshot", "copy", "portable-export",
-		"stage", "admission", "publish", "publish-precopy", "publish-retained",
+		"basis", "stage", "admission", "publish", "publish-precopy", "publish-retained",
 		"precopy-receipt", "precopy-tree", "precopy-claim", "precopy-identity", "precopy-owner", "precopy-baseline",
 		"precopy-roots", "precopy-retained", "precopy-existing", "precopy-copy", "precopy-proof", "precopy-authority", "precopy-install",
 		"publish-agent-claim", "publish-agent-layout", "publish-agent-anchor", "publish-agent-catalog",

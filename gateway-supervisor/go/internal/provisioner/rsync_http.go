@@ -38,6 +38,7 @@ func (s *rsyncImportSession) close() {
 	}
 	s.listener.stop()
 	_ = os.RemoveAll(s.dir)
+	_ = os.RemoveAll(s.stage)
 }
 
 func (m *MigrationHTTPState) transferRequest(w http.ResponseWriter, r *http.Request, gw, phase string) (transferRequest, bool) {
@@ -212,13 +213,26 @@ func (m *MigrationHTTPState) startReceive(p transferRequest, bind netip.AddrPort
 		return err
 	}
 	stage := filepath.Join(tmp, "stage")
-	if err = os.Mkdir(stage, 0700); err != nil {
-		_ = os.RemoveAll(tmp)
-		return err
+	if p.mode == "final" {
+		stage, err = os.MkdirTemp(m.OpenClawDir, ".migration-receive-")
+	} else {
+		err = os.Mkdir(stage, 0700)
 	}
-	listener, err := openTransfer(tmp, stage, bind, source, p.credentials())
+	if err == nil && p.mode == "final" {
+		err = os.Mkdir(filepath.Join(stage, sourcetransferstage.ReceiveBasis), 0700)
+		if err == nil {
+			m.syncFailure("basis", m.linkPreCopy(p.transferScope, filepath.Join(stage, sourcetransferstage.ReceiveBasis)))
+		}
+	}
+	var listener *transferListener
+	if err == nil {
+		listener, err = openTransfer(tmp, stage, bind, source, p.credentials())
+	}
 	if err != nil {
 		_ = os.RemoveAll(tmp)
+		if stage != filepath.Join(tmp, "stage") {
+			_ = os.RemoveAll(stage)
+		}
 		return err
 	}
 	session := &rsyncImportSession{transferScope: p.transferScope, attemptID: p.attemptID, dir: tmp, stage: stage, listener: listener}
@@ -336,7 +350,7 @@ func (m *MigrationHTTPState) HandleFinishRsyncImport(w http.ResponseWriter, r *h
 	}
 	m.receiving = nil
 	defer s.close()
-	if s.listener.err != nil {
+	if s.listener.err != nil || os.RemoveAll(filepath.Join(s.stage, sourcetransferstage.ReceiveBasis)) != nil {
 		writeJSON(w, 409, map[string]string{"error": "transfer did not complete"})
 		return
 	}
@@ -549,4 +563,49 @@ func (m *MigrationHTTPState) sessionCurrent(ctx context.Context, s *rsyncImportS
 		return s.surge.current(ctx) == nil
 	}
 	return s.finalClaim != nil && m.targetTransferAllowed(ctx, s.transferScope, *s.finalClaim) && m.stillCurrent(s.transferScope, false, *s.finalClaim)(ctx) == nil
+}
+
+// Only this move's own pre-copy, proven by its receipt, can serve as a basis.
+func (m *MigrationHTTPState) linkPreCopy(scope transferScope, basis string) error {
+	file, err := publicationFile(m.OpenClawDir, scope.slug, "pre.json")
+	if err != nil {
+		return err
+	}
+	var proof preCopyProof
+	if err := readReceipt(file, &proof); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if proof.Migration != scope.migration || proof.Gateway != m.GatewayID || proof.Pod != m.LookupEnv("POD_UID") || proof.Slug != scope.slug {
+		return nil
+	}
+	for _, parent := range []string{"customers", "git-metadata"} {
+		rel := filepath.Join(parent, scope.slug)
+		root := filepath.Join(m.OpenClawDir, rel)
+		if info, err := os.Lstat(root); errors.Is(err, fs.ErrNotExist) || err == nil && !info.IsDir() {
+			continue
+		}
+		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			sub, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			dst := filepath.Join(basis, rel, sub)
+			if d.IsDir() {
+				return os.MkdirAll(dst, 0700)
+			}
+			if d.Type().IsRegular() {
+				return os.Link(path, dst)
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
