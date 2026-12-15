@@ -420,7 +420,7 @@ func (r *disklessRun) resumeState(ctx context.Context, tx *platformstate.Store) 
 		return errDiskless
 	}
 	if !r.fresh && r.phase != "dispatched" {
-		if err := r.verifyCoachRebind(ctx, tx); err != nil {
+		if err := r.verifyStoreRebind(ctx, tx); err != nil {
 			return err
 		}
 	}
@@ -446,25 +446,39 @@ func (r *disklessRun) resumeState(ctx context.Context, tx *platformstate.Store) 
 	return nil
 }
 
-// A same-build return rebinds the existing coach. A healthy new store or
-// a mount marker alone is insufficient evidence of the owner's prior history.
-func (r *disklessRun) verifyCoachRebind(ctx context.Context, tx *platformstate.Store) error {
+// The service rebuilds its configured roster from the current projects. Do
+// not release a scheduler checkpoint for a different set of restored agents.
+func (r *disklessRun) verifyStoreRebind(ctx context.Context, tx *platformstate.Store) error {
 	rows, err := tx.AgentStores.List(ctx, r.UID)
 	if err != nil {
 		return err
 	}
 	saved := r.op.SourceRuntimeRecovery
+	var roster []any
+	coachBound := false
 	for _, a := range rows {
-		if a.Kind == "agent" && a.AgentID == "octogee-"+r.Slug+"-coach" &&
-			a.StoreID != "" && a.StoreID == saved["coachStoreId"] && a.Schema != "" && a.Schema == saved["coachSchema"] &&
-			a.GatewayID != nil && *a.GatewayID == r.To && a.AssignmentEpoch != nil && *a.AssignmentEpoch == r.row.Epoch {
-			return nil
+		if a.Kind != "agent" || value(a.GatewayID) != r.To || a.AssignmentEpoch == nil || *a.AssignmentEpoch != r.row.Epoch {
+			continue
+		}
+		if a.StoreID == "" || a.Schema == "" {
+			return errDiskless
+		}
+		roster = append(roster, a.AgentID)
+		if a.AgentID == "octogee-"+r.Slug+"-coach" {
+			coachBound = a.StoreID == saved["coachStoreId"] && a.Schema == saved["coachSchema"]
 		}
 	}
-	return errDiskless
+	if !coachBound || !sameAgentSet(roster, r.transfer.NativeExport["agentIds"]) {
+		return errDiskless
+	}
+	return nil
 }
 
 func (r *disklessRun) freshStores(ctx context.Context, tx *platformstate.Store) error {
+	receipt := nestedMap(r.op.RestoreAttempt, "freshRuntimeStoreReceipt")
+	if !sameAgentSet(receipt["roster"], r.transfer.NativeExport["agentIds"]) {
+		return errRebuildStores
+	}
 	return checkFreshStores(ctx, tx, r.op, r.UID, r.Slug, r.To, r.row.Epoch, r.pod.UID, nil)
 }
 
@@ -540,7 +554,7 @@ func (r *disklessRun) receive(ctx context.Context) error {
 			if err := r.freshStores(ctx, tx); err != nil {
 				return err
 			}
-		} else if err := r.verifyCoachRebind(ctx, tx); err != nil {
+		} else if err := r.verifyStoreRebind(ctx, tx); err != nil {
 			return err
 		}
 		return r.advance(ctx, tx, "restored", nil, "restore-target")

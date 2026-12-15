@@ -165,7 +165,7 @@ func TestPostgresDisklessReturn(t *testing.T) {
 				check(db.AgentStores.Put(ctx, uid, anchor))
 			}
 			restored, verified, activated, resumed := false, false, false, false
-			rebind, fullVerify := false, false
+			rebind, fullVerify, drift := false, false, false
 			d.surge.Transport = registryTransport(func(req *http.Request) (*http.Response, error) {
 				var b obj
 				check(json.NewDecoder(req.Body).Decode(&b))
@@ -185,11 +185,21 @@ func TestPostgresDisklessReturn(t *testing.T) {
 					if op.CutoverCommittedAt == nil || nestedMap(nestedMap(b, "snapshot"), "restoreAuthority")["operationId"] != id || nestedMap(b, "workspaceCommits")["workspace"] != rev || (b["freshRuntimeStores"] == true) != fresh {
 						t.Fatal("invalid restore authority")
 					}
+					if drift {
+						next, gw := 4, to
+						project.GatewayID, project.AssignmentEpoch, project.Generation = &gw, &next, nil
+						check(db.AgentStores.Put(ctx, uid, project))
+					}
 					if fresh {
 						next, gw := 4, to
 						check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: agent, GatewayID: &gw, AssignmentEpoch: &next, StoreID: "11111111-0000-0000-0000-000000000002", Schema: "agent_new", RecordedAt: now}))
 						intent := maps.Clone(op.RestoreAttempt)
 						intent["freshRuntimeStoreReceipt"] = obj{"podUid": pod.UID, "anchors": []any{obj{"agentId": agent, "schema": "agent_new", "storeId": "11111111-0000-0000-0000-000000000002"}}, "sourceAnchors": []any{obj{"storeId": "11111111-0000-0000-0000-000000000001", "schema": "agent_old"}}, "auxiliary": []any{}, "roster": []string{agent}, "reservedAt": now, "boundAt": now}
+						if drift {
+							receipt := nestedMap(intent, "freshRuntimeStoreReceipt")
+							receipt["roster"] = []string{agent, project.AgentID}
+							receipt["anchors"] = append(receipt["anchors"].([]any), obj{"agentId": project.AgentID, "schema": project.Schema, "storeId": project.StoreID})
+						}
 						check(db.Journal.PatchOperation(ctx, id, obj{"restoreAttempt": intent}, opFence(*op)))
 					}
 					if !fresh && rebind {
@@ -253,6 +263,12 @@ func TestPostgresDisklessReturn(t *testing.T) {
 				}
 				rebind = true
 			}
+			drift = true
+			if err := tick(); err == nil || read().Output["phase"] != "dispatched" {
+				t.Fatal("accepted a restored agent outside the committed schedule roster")
+			}
+			drift = false
+			check(db.AgentStores.Delete(ctx, uid, project.AgentID))
 			check(tick())
 			check(tick())
 			if err := tick(); err == nil || read().Output["phase"] != "staged" {
