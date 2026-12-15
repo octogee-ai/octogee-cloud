@@ -945,15 +945,23 @@ func allowFromPermitted(account map[string]any, platformOwned bool) bool {
 	if !exists {
 		return true
 	}
-	if platformOwned {
-		return false
-	}
 	arr, ok := val.([]any)
 	if !ok || len(arr) != 1 {
 		return false
 	}
 	s, ok := arr[0].(string)
-	return ok && mattermostIDRe.MatchString(s)
+	if !ok || !mattermostIDRe.MatchString(s) {
+		return false
+	}
+	if !platformOwned {
+		return true
+	}
+	// Shared preboot requires the mounted owner in both lists. Preserve the
+	// pair, never infer a missing owner or turn a disabled group back on.
+	group, _ := account["groupAllowFrom"].([]any)
+	return account["dmPolicy"] == "disabled" &&
+		(account["groupPolicy"] == "open" || account["groupPolicy"] == "disabled") &&
+		len(group) == 1 && group[0] == s
 }
 
 func platformAgentAccountPolicySatisfied(account map[string]any, platformOwned bool) bool {
@@ -961,10 +969,10 @@ func platformAgentAccountPolicySatisfied(account map[string]any, platformOwned b
 }
 
 func enforcePlatformAgentAccountPolicy(account map[string]any, platformOwned bool) {
-	account["dmPolicy"] = "disabled"
 	if !allowFromPermitted(account, platformOwned) {
 		delete(account, "allowFrom")
 	}
+	account["dmPolicy"] = "disabled"
 }
 
 func ReconcileSharedGatewayMattermostAccount(account map[string]any) (map[string]any, bool) {
