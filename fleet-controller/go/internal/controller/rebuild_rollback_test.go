@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
 )
 
 func testRebuildRollback(t *testing.T, d *deploymentReconciler, handler http.Handler, machine *candidateMachine, op *platformstate.OperationRecord, checks []any, at *time.Time) {
@@ -85,6 +86,7 @@ func testRebuildRollback(t *testing.T, d *deploymentReconciler, handler http.Han
 		return d.advanceOperation(ctx, *j)
 	}
 	check(step())
+	testRollbackOfDeletedGuest(t, d, machine, op.ID, source, target, at)
 	machine.home["id"] = "123"
 	if step() == nil || machine.state.Status != "RUNNING" || machine.source.Status != "TERMINATED" {
 		t.Fatal("rollback stopped a different VM")
@@ -118,5 +120,52 @@ func testRebuildRollback(t *testing.T, d *deploymentReconciler, handler http.Han
 		if root.RuntimeRestartFence != nil {
 			t.Fatal("restart fence leaked")
 		}
+	}
+}
+
+// The original guest of an armed rollback is deleted. A deleted instance
+// never returns under its ID, so the rollback can never boot it again.
+func testRollbackOfDeletedGuest(t *testing.T, d *deploymentReconciler, machine *candidateMachine, id, source, target string, at *time.Time) {
+	ctx, db := t.Context(), d.store
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := *at
+	machine.sourceGone = true
+	defer func() {
+		machine.sourceGone = false
+		*at = before
+		op, err := db.Journal.GetOperation(ctx, id)
+		check(err)
+		if op.NextAttemptAt != nil {
+			check(db.Journal.PatchOperation(ctx, id, map[string]any{"nextAttemptAt": platformstate.Clear}, opFence(*op)))
+		}
+	}()
+	for range 24 {
+		*at = at.Add(10 * time.Minute)
+		_ = d.operationTick(ctx)
+		_, err := loops.RunStuckOpReaperTick(ctx, loops.ReaperDeps{Store: db, Now: d.now})
+		check(err)
+		_, err = loops.ResumeOrphanedOperations(ctx, loops.ResumeOrphanedDeps{Store: db, ControllerStartedAt: at.UnixMilli(), Now: d.now})
+		check(err)
+	}
+	op, err := db.Journal.GetOperation(ctx, id)
+	check(err)
+	owner, err := db.Users.Get(ctx, textField(op.Input, "uid"))
+	check(err)
+	fenced := []string{}
+	for _, g := range []string{source, target} {
+		root, err := db.Gateways.GetRoot(ctx, g)
+		check(err)
+		if root.RuntimeRestartFence != nil {
+			fenced = append(fenced, g)
+		}
+	}
+	t.Logf("after %s with the original guest deleted: status=%s phase=%v error=%v; fenced gateways=%v; user gateway=%s computerRecovery=%v migration=%v", at.Sub(before), op.Status, nestedMap(op.SourceRuntimeRecovery, "parkedRollback")["phase"], op.Error, fenced, owner.Gateway.GatewayID, owner.Fences.ComputerRecovery != nil, owner.Fences.Migration != nil)
+	if op.Status == "running" || op.Status == "pending" {
+		t.Errorf("a rollback whose original guest was deleted is still %s after %s", op.Status, at.Sub(before))
 	}
 }

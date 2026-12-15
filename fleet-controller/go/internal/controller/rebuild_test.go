@@ -480,9 +480,13 @@ type candidateMachine struct {
 	firstVMFixture
 	source     compute.VmDescription
 	sourceHome map[string]any
+	sourceGone bool
 }
 
 func (m *candidateMachine) Get(ctx context.Context, zone, name string) (*compute.VmDescription, error) {
+	if name == "original" && m.sourceGone {
+		return nil, nil
+	}
 	if name == "original" {
 		vm := m.source
 		return &vm, nil
