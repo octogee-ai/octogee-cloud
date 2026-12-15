@@ -1459,7 +1459,7 @@ func (n *NativeTalkSession) startSession(msg *TalkClientMessage) error {
 			serverCode, _ = we.Details["serverCode"].(string)
 		}
 		if serverCode == "UNAVAILABLE" && n.opts.Provider == "octogee-openai" && n.opts.OnUnavailable != nil {
-			n.handleUnavailable(n.safeError(err))
+			n.handleUnavailable(n.safeError(err), false)
 			return nil
 		}
 		return err
@@ -1772,18 +1772,29 @@ func (n *NativeTalkSession) handleTalkEvent(ev map[string]any) {
 		if msg == "" {
 			msg = "Native voice session ended"
 		}
-		n.handleUnavailable(n.safeError(errors.New(msg)))
+		n.handleUnavailable(n.safeError(errors.New(msg)), typ == "error")
 	}
 }
 
-func (n *NativeTalkSession) handleUnavailable(reason string) {
+func (n *NativeTalkSession) handleUnavailable(reason string, drain bool) {
 	n.mu.Lock()
 	fallback := n.state != "closed" && n.opts.Provider == "octogee-openai" && !n.ready && n.opts.OnUnavailable != nil
+	drain = drain && n.state != "closed" && n.ready && n.nativeID != ""
+	if drain {
+		n.archiveTruncated = true
+		n.draining = true
+		n.state = "closed"
+	}
 	sessionID := n.nativeID
 	if sessionID == "" {
 		sessionID = n.sessionID
 	}
 	n.mu.Unlock()
+	if drain {
+		n.opts.Send(map[string]any{"type": "error", "code": "internal", "message": reason, "recoverable": false})
+		go func() { _ = n.Finalize(context.Background()) }()
+		return
+	}
 	if !fallback {
 		n.fail(errors.New(reason))
 		return
