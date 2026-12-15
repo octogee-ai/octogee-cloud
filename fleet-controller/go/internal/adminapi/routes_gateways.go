@@ -739,10 +739,6 @@ func handleDeployGateway(deps *ServerDeps) http.HandlerFunc {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "cannot deploy to a retired gateway", "gatewayId": id})
 			return
 		}
-		if root.GatewayClass == "shared" {
-			writeJSON(w, http.StatusConflict, map[string]any{"error": "shared gateways cannot be deployed in place", "gatewayId": id})
-			return
-		}
 		if deps.ReleaseAuthority == nil {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "immutable build manifests are unavailable"})
 			return
@@ -771,6 +767,9 @@ func handleDeployGateway(deps *ServerDeps) http.HandlerFunc {
 			var rel int
 			var opID string
 			txErr := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.fleet.deploy"}, func(tx *platformstate.Store) error {
+				if err := refuseSharedReleaseDuringMove(ctx, tx, root); err != nil {
+					return err
+				}
 				newRel, err := tx.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{
 					GatewayID:             id,
 					ExpectedLatestRelease: root.LatestRelease,
@@ -943,58 +942,6 @@ func handleRollbackGatewayRelease(deps *ServerDeps) http.HandlerFunc {
 				"operationId":    opID,
 				"rolledBackFrom": relNum,
 			}, MutationClassification{Outcome: "completed"}, nil
-		})
-	}
-}
-
-func handleRollout(deps *ServerDeps) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		ctx := r.Context()
-		body, err := decodeJSONObjectBody(r)
-		if err != nil {
-			writeClientError(w, http.StatusBadRequest, errInvalidRequest, err.Error())
-			return
-		}
-		gwID, _ := body["gatewayId"].(string)
-		imageTag, _ := body["imageTag"].(string)
-		relNum, okRel := parseJSONNumberInt64(body["targetRelease"])
-		if gwID == "" || !okRel || relNum < 1 || imageTag == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]any{
-				"error":    "missing required fields",
-				"required": []string{"gatewayId", "targetRelease", "imageTag"},
-			})
-			return
-		}
-		actorUID := "unknown"
-		if actor, ok := ActorFromRequest(r); ok && actor.UID != "" {
-			actorUID = actor.UID
-		}
-		input := MutationInput{
-			Req:             r,
-			What:            "roll out gateway image",
-			Why:             adminFleetRequestReason,
-			Target:          map[string]any{"gatewayId": gwID},
-			PreActionStatus: map[string]any{},
-			Mutation:        map[string]any{"kind": "rollout", "gatewayId": gwID, "targetRelease": relNum, "imageTag": imageTag},
-		}
-		respondMutationOutcome(w, r, deps.Auditor, input, http.StatusAccepted, nil, func(_ AuditClaim) (map[string]any, MutationClassification, error) {
-			opID, err := deps.Store.Journal.EnqueueOperation(ctx, map[string]any{
-				"kind":      "rollout",
-				"status":    "pending",
-				"createdBy": actorUID,
-				"createdAt": deps.Now().UnixMilli(),
-				"gatewayId": gwID,
-				"input": map[string]any{
-					"gatewayId":     gwID,
-					"targetRelease": relNum,
-					"imageTag":      imageTag,
-				},
-				"steps": []any{},
-			})
-			if err != nil {
-				return nil, MutationClassification{Outcome: "failed", Error: err.Error()}, err
-			}
-			return map[string]any{"operationId": opID}, MutationClassification{Outcome: "completed"}, nil
 		})
 	}
 }
