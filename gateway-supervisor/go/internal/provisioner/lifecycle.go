@@ -1710,6 +1710,17 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 	}
 
 	stage = "config"
+	githubAgents := map[string]string{}
+	for _, pa := range snap.ProjectAgents {
+		if !l.Isolated || !pa.GithubBacked || !pa.Active() {
+			continue
+		}
+		checkout := ""
+		if l.githubCheckoutReady(ctx, snap, pa.ProjectID) {
+			checkout = filepath.Join(l.CustomersDir, snap.Slug, "projects", pa.ProjectID)
+		}
+		githubAgents[fmt.Sprintf("octogee-%s-proj-%s-coach", snap.Slug, pa.ProjectID)] = checkout
+	}
 	_, err = ApplyConfigPatch(ctx, ApplyConfigPatchArgs{
 		LogPrefix: fmt.Sprintf("[add:%s] ", snap.Slug),
 		BuildPatch: func(current any) (any, error) {
@@ -1719,6 +1730,7 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 				}
 			}
 			preserved := PreserveMountedAgentModels(current, ownerEntries)
+			placeGithubProjectAgents(current, preserved, githubAgents)
 			selection.Mount(preserved)
 			nextAgents := ReplaceUserAgentsInFullAgentList(current, snap.Slug, preserved)
 			var rosterAny []any
