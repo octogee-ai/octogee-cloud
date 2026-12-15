@@ -224,7 +224,7 @@ func TestOnlyAutomaticBuilderMayDeferReturnCleanup(t *testing.T) {
 	m.Operation.ID = "return"
 	m.Operation.Input = map[string]any{"source": "builder-activation-lease"}
 	m.User.ActivationLease = platformstate.UserActivationLease{"status": "returning", "returnOperationId": "return"}
-	if !m.canStopReturn() {
+	if !m.CanStopReturn() {
 		t.Fatal("automatic Builder return declined")
 	}
 	for _, change := range []func(*moveSession){
@@ -235,7 +235,7 @@ func TestOnlyAutomaticBuilderMayDeferReturnCleanup(t *testing.T) {
 	} {
 		candidate := m
 		change(&candidate)
-		if candidate.canStopReturn() {
+		if candidate.CanStopReturn() {
 			t.Fatal("admitted an operator move or mismatched return")
 		}
 	}

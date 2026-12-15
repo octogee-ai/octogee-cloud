@@ -38,7 +38,16 @@ func FrozenReturn(ctx context.Context, tx *platformstate.Store, root *platformst
 	boot, observed := parseJSONNumberInt64(rt.VMBootRecovery["observedAt"])
 	last, _ := rt.VMHome["lastCheckpoint"].(map[string]any)
 	done, completed := parseJSONNumberInt64(last["completedAt"])
-	if !ok || !valid || !observed || !completed || done > now || boot > now || at < ack || at > now {
+	floor, missed := ack, false
+	if stopped {
+		cutover, set := parseJSONNumberInt64(owner.Fences.PendingNativeSchedulerRetirement["cutoverCommittedAt"])
+		missed = set && (!ok || cutover != ack)
+		ok, ack, floor, completed = set, cutover, cutover, completed || missed
+		if missed {
+			floor, _ = parseJSONNumberInt64(rt.VM["startedAt"])
+		}
+	}
+	if !ok || !valid || !observed || !completed || done > now || boot > now || at < floor || at > now {
 		return false, nil
 	}
 	release, err := tx.Gateways.GetRelease(ctx, root.GatewayID, *root.LiveRelease)
@@ -81,6 +90,9 @@ func FrozenReturn(ctx context.Context, tx *platformstate.Store, root *platformst
 			if err != nil || !valid {
 				return false, err
 			}
+		}
+		if missed && !vmhealth.ReturnCheckpointMissed(rt, op) {
+			return false, nil
 		}
 		if found || op.StartedAt == nil || *op.StartedAt > ack || op.CompletedAt == nil || *op.CompletedAt < done || *op.CompletedAt > now || !legacy && (op.SchedulerHandoffReleased == nil || !*op.SchedulerHandoffReleased) || !vmhealth.ReturnParkMatches(rt, op, owner) {
 			return false, nil

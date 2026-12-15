@@ -445,7 +445,7 @@ func moveOwningStoppedVM(ctx context.Context, tx *platformstate.Store, root plat
 		switch {
 		case !committed && (state.Request.From == root.GatewayID || state.Request.To == root.GatewayID):
 		case committed && state.Request.To == root.GatewayID && state.Assignment.GatewayID == root.GatewayID && state.Assignment.State == "serving":
-		case committed && state.Request.From == root.GatewayID && awaitingReturnCheckpoint(state, live):
+		case committed && state.Request.From == root.GatewayID && awaitingReturnCheckpoint(state, live) && !state.StoppedParkChosen():
 		default:
 			return nil, errors.New("active gateway operation owns VM")
 		}

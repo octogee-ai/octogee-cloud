@@ -1,24 +1,32 @@
 package controller
 
 import (
+	"context"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 )
 
-func TestPostgresCommittedReturnEndsWhenItsGuestNeverStarts(t *testing.T) {
+func TestPostgresCommittedReturnParksItsStoppedGuest(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
-		unstartable func(c *committedGuestMove)
-	}{
-		{"every start refused", func(c *committedGuestMove) { c.d.vm = &unstartableWarmVM{warmVM: c.vm} }},
-		{"boot recovery blocked", func(c *committedGuestMove) {
-			c.check(c.db.FleetRegistry.Patch(c.ctx, c.iso, map[string]any{"vmBootRecovery": map[string]any{"instanceId": "123", "observedAt": c.clock.UnixMilli(), "freeBytes": 1, "ready": true, "bundleVersion": "v", "retainedPoints": 0, "currentPointId": nil}}, nil))
-		}},
-	} {
+		freeBytes   int64
+		unstartable bool
+		restarted   bool
+	}{{"stopped", 4 << 30, false, true}, {"every start refused", 4 << 30, true, false}, {"boot recovery blocked", 1, false, false}} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newCommittedGuestMove(t, true)
 			sm := c.commitThenStop(t)
-			tc.unstartable(c)
+			c.check(c.db.FleetRegistry.Patch(c.ctx, c.iso, map[string]any{"vmBootRecovery": map[string]any{"instanceId": "123", "observedAt": c.clock.UnixMilli(), "freeBytes": tc.freeBytes, "ready": true, "bundleVersion": "v", "retainedPoints": 0, "currentPointId": nil}}, nil))
+			if tc.unstartable {
+				c.d.vm = &unstartableWarmVM{warmVM: c.vm}
+			}
+			writes := c.vm.writes
 			end := c.drive(sm, 6*time.Hour)
 			if end.op.Status != "succeeded" || end.served != "shared-b" {
 				t.Fatalf("committed return still holds its gateway after 6h: status %s at %v waitingOn %v served %q observe %v tick %v", end.op.Status, lastStep(end.op), value(end.op.WaitingOn), end.served, end.observed, end.lastErr)
@@ -34,9 +42,63 @@ func TestPostgresCommittedReturnEndsWhenItsGuestNeverStarts(t *testing.T) {
 			c.check(err)
 			u, err := c.db.Users.Get(c.ctx, c.uid)
 			c.check(err)
-			if root.DesiredStatus != "paused" || u.Home.HomeDisk["id"] != "88" || c.vm.state.Status != "TERMINATED" {
-				t.Fatalf("retained computer not parked on its home disk: root %s home %v guest %s", root.DesiredStatus, u.Home.HomeDisk, c.vm.state.Status)
+			if root.DesiredStatus != "paused" || u.Home.HomeDisk["id"] != "88" {
+				t.Fatalf("retained computer not parked on its home disk: root %s home %v", root.DesiredStatus, u.Home.HomeDisk)
+			}
+			if active, err := c.db.Journal.ListOperationsForUID(c.ctx, c.uid, "", []string{"pending", "running"}); err != nil || len(active) != 0 {
+				t.Fatalf("operations still hold the user: %v %v", active, err)
+			}
+			req := httptest.NewRequest("POST", "/api/admin/users/"+c.uid+"/unassign?dryRun=true", strings.NewReader(`{}`))
+			req.Header.Set("X-Internal-Service-Key", "fixture")
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			adminapi.NewServer(adminapi.ServerDeps{Store: c.db, InternalServiceKey: "fixture", Now: func() time.Time { return *c.clock }}).Handler().ServeHTTP(rec, req)
+			if rec.Code != 200 {
+				t.Fatalf("unassign refused after the return: %d %s", rec.Code, rec.Body.String())
+			}
+			if tc.restarted {
+				if end.restarts != 1 || c.vm.state.Status != "SUSPENDED" || rt.VMHome["checkpointAcknowledgedAt"] == nil {
+					t.Fatalf("a restartable guest was not restarted, checkpointed and suspended: %d restarts, %s, %v", end.restarts, c.vm.state.Status, rt.VMHome)
+				}
+				return
+			}
+			if c.vm.state.Status != "TERMINATED" {
+				t.Fatalf("stopped guest was not parked stopped: %s", c.vm.state.Status)
+			}
+			park, _ := end.op.Output["nativeSourcePark"].(map[string]any)
+			if park["parked"] != "stopped" || !strings.Contains(textField(park, "stopReason"), "last home checkpoint predates this return") || u.Fences.PendingNativeSchedulerRetirement == nil {
+				t.Fatalf("stopped park does not say its checkpoint predates the return: %v receipt %v", park, u.Fences.PendingNativeSchedulerRetirement)
+			}
+			if c.vm.writes != writes {
+				t.Fatalf("parking a stopped guest changed it: %d provider writes", c.vm.writes-writes)
+			}
+			wakeable, err := adminapi.FrozenReturn(c.ctx, c.db, root, rt, u, c.clock.UnixMilli())
+			if err != nil || wakeable != (tc.freeBytes > 1) {
+				t.Fatalf("wake decision for the parked computer is %v with %d free bytes: %v", wakeable, tc.freeBytes, err)
 			}
 		})
+	}
+}
+
+func TestPostgresStoppedReturnParkRefusesAGuestThatCameUp(t *testing.T) {
+	c := newCommittedGuestMove(t, true)
+	sm := c.commitThenStop(t)
+	c.check(c.db.FleetRegistry.Patch(c.ctx, c.iso, map[string]any{"vmBootRecovery": map[string]any{"instanceId": "123", "observedAt": c.clock.UnixMilli(), "freeBytes": 1, "ready": true, "bundleVersion": "v", "retainedPoints": 0, "currentPointId": nil}}, nil))
+	_ = c.observe()
+	park := sm.Park
+	sm.Park = func(ctx context.Context, s migration.MoveState, stop *compute.GuestDisks, check func(context.Context) error) error {
+		c.vm.state.Status = "RUNNING"
+		return park(ctx, s, stop, check)
+	}
+	writes := c.vm.writes
+	if err := c.tick(sm); err == nil || lastStep(c.load()) != "stop-native-computer" || c.vm.writes != writes || c.vm.state.Status != "RUNNING" {
+		t.Fatalf("parked a guest that came up after the stopped park was chosen: %v at %v, %d writes, %s", err, lastStep(c.load()), c.vm.writes-writes, c.vm.state.Status)
+	}
+	c.vm.state.Status = "TERMINATED"
+	c.check(c.db.FleetRegistry.Patch(c.ctx, c.iso, map[string]any{"vmBootRecovery": map[string]any{"instanceId": "123", "observedAt": c.clock.UnixMilli(), "freeBytes": 4 << 30, "ready": true, "bundleVersion": "v", "retainedPoints": 0, "currentPointId": nil}}, nil))
+	*c.clock = c.clock.Add(time.Minute)
+	_ = c.observe()
+	if lastStep(c.load()) != "stop-native-computer" || c.vm.writes != writes || c.vm.state.Status != "TERMINATED" {
+		t.Fatalf("recovery restarted a guest whose return chose the stopped park: step %v, %d writes, %s", lastStep(c.load()), c.vm.writes-writes, c.vm.state.Status)
 	}
 }
