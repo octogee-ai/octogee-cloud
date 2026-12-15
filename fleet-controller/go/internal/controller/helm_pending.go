@@ -66,7 +66,7 @@ func (d *deploymentReconciler) holdPending(ctx context.Context, root platformsta
 	last.since = now
 	pending[id] = last
 	if root.GatewayClass == "shared" {
-		if err := d.checkSharedWrite(ctx, id, true); err != nil {
+		if err := d.checkSharedWrite(ctx, id, false); err != nil {
 			return true, err
 		}
 	}
