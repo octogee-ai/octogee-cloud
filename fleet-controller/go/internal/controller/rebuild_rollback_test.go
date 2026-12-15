@@ -2,6 +2,7 @@ package controller
 
 import (
 	"encoding/json"
+	"errors"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -10,9 +11,10 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 )
 
-func testRebuildRollback(t *testing.T, d *deploymentReconciler, handler http.Handler, machine *candidateMachine, op *platformstate.OperationRecord, checks []any, at *time.Time) {
+func testRebuildRollback(t *testing.T, d *deploymentReconciler, handler http.Handler, machine *candidateMachine, op *platformstate.OperationRecord, checks []any, at *time.Time, recreate bool) {
 	ctx, db := t.Context(), d.store
 	check := func(err error) {
 		t.Helper()
@@ -20,7 +22,7 @@ func testRebuildRollback(t *testing.T, d *deploymentReconciler, handler http.Han
 			t.Fatal(err)
 		}
 	}
-	uid, source, target := textField(op.Input, "uid"), textField(op.Input, "fromGatewayId"), textField(op.Input, "toGatewayId")
+	uid, source, target, slug := textField(op.Input, "uid"), textField(op.Input, "fromGatewayId"), textField(op.Input, "toGatewayId"), textField(op.Input, "userSlug")
 	api := func(method string, body map[string]any, want int) map[string]any {
 		t.Helper()
 		data, e := json.Marshal(body)
@@ -61,7 +63,10 @@ func testRebuildRollback(t *testing.T, d *deploymentReconciler, handler http.Han
 	}
 	api("GET", nil, 409)
 	epoch := 3
-	store := platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-undo-coach", GatewayID: &source, AssignmentEpoch: &epoch, Schema: "agent_undo_store", StoreID: "12345678-1234-1234-1234-000000009920", RecordedAt: at.UnixMilli()}
+	store := platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-" + slug + "-coach", GatewayID: &source, AssignmentEpoch: &epoch, Schema: "agent_" + slug + "_store", StoreID: "12345678-1234-1234-1234-000000009920", RecordedAt: at.UnixMilli()}
+	if recreate {
+		store.StoreID = "12345678-1234-1234-1234-000000009921"
+	}
 	check(db.AgentStores.Put(ctx, uid, store))
 	plan := api("GET", nil, 200)
 	if plan["sourceGatewayId"] != source || plan["targetGatewayId"] != target || number(plan["parkedAt"]) != at.UnixMilli() {
@@ -85,6 +90,10 @@ func testRebuildRollback(t *testing.T, d *deploymentReconciler, handler http.Han
 		return d.advanceOperation(ctx, *j)
 	}
 	check(step())
+	if recreate {
+		testRollbackRecreatesSource(t, d, machine, op.ID, checks, at, step, read)
+		return
+	}
 	machine.home["id"] = "123"
 	if step() == nil || machine.state.Status != "RUNNING" || machine.source.Status != "TERMINATED" {
 		t.Fatal("rollback stopped a different VM")
@@ -99,7 +108,7 @@ func testRebuildRollback(t *testing.T, d *deploymentReconciler, handler http.Han
 	if machine.source.Status != "RUNNING" || step() == nil {
 		t.Fatal("resumed before verifying original Builder boot")
 	}
-	check(db.FleetRegistry.Patch(ctx, source, map[string]any{"vmImages": map[string]any{"instanceId": machine.source.ID, "observedAt": at.UnixMilli(), "containers": checks}, "heartbeat": map[string]any{"startedAt": at.UnixMilli(), "lastHeartbeatAt": at.UnixMilli(), "status": "ready", "mountedCustomers": []string{"undo"}}}, nil))
+	check(db.FleetRegistry.Patch(ctx, source, map[string]any{"vmImages": map[string]any{"instanceId": machine.source.ID, "observedAt": at.UnixMilli(), "containers": checks}, "heartbeat": map[string]any{"startedAt": at.UnixMilli(), "lastHeartbeatAt": at.UnixMilli(), "status": "ready", "mountedCustomers": []string{slug}}}, nil))
 	for _, phase := range []string{"scheduler-resumed", "ingress-resumed", "complete"} {
 		check(step())
 		if nestedMap(read().SourceRuntimeRecovery, "parkedRollback")["phase"] != phase {
@@ -118,5 +127,139 @@ func testRebuildRollback(t *testing.T, d *deploymentReconciler, handler http.Han
 		if root.RuntimeRestartFence != nil {
 			t.Fatal("restart fence leaked")
 		}
+	}
+}
+
+// The armed rollback's original guest is deleted while its home disk survives.
+func testRollbackRecreatesSource(t *testing.T, d *deploymentReconciler, machine *candidateMachine, id string, checks []any, at *time.Time, step func() error, read func() *platformstate.OperationRecord) {
+	ctx, db := t.Context(), d.store
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	op := read()
+	uid, source, target, slug := textField(op.Input, "uid"), textField(op.Input, "fromGatewayId"), textField(op.Input, "toGatewayId"), textField(op.Input, "userSlug")
+	original := textField(op.Input, "sourceInstanceId")
+	receipt := func() map[string]any { return nestedMap(read().SourceRuntimeRecovery, "parkedRollback") }
+	registry := func(g string) *platformstate.FleetRegistryRecord {
+		rt, err := db.FleetRegistry.Get(ctx, g)
+		check(err)
+		return rt
+	}
+	machine.clock, machine.sourceGone = at, true
+	held := func(name string, want error, change, undo func()) {
+		t.Helper()
+		change()
+		err := step()
+		undo()
+		var refusal *adminapi.HTTPRefusalError
+		if want == nil && !errors.As(err, &refusal) || want != nil && !errors.Is(err, want) || receipt()["phase"] != "armed" || machine.state.Status != "RUNNING" || machine.attempts != 0 {
+			t.Fatalf("%s: %v phase=%v target=%s", name, err, receipt()["phase"], machine.state.Status)
+		}
+	}
+	held("unreadable compute", errSourceUnreadable, func() { machine.getErr = errors.New("compute unavailable") }, func() { machine.getErr = nil })
+	held("attached or missing home disk", errSourceHomeUnproven, func() { machine.homeAttached = true }, func() { machine.homeAttached = false })
+	held("another instance under the name", errSourceNameHeld, func() { machine.impostor = true }, func() { machine.impostor = false })
+	changed := maps.Clone(machine.sourceHome)
+	changed["sizeGb"] = 31
+	held("record and receipt disagree", nil, func() {
+		check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeDisk": changed}}, nil))
+	}, func() {
+		check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeDisk": machine.sourceHome}}, nil))
+	})
+
+	check(step())
+	if receipt()["phase"] != "target-excluded" || machine.state.Status != "TERMINATED" || machine.attempts != 0 {
+		t.Fatal("target not excluded on proof that the original guest is gone")
+	}
+	check(step())
+	plan := nestedMap(receipt(), "sourceRecreation")
+	if plan["phase"] != "creating" || number(plan["requestedAt"]) != at.UnixMilli() || plan["homeDiskId"] != "456" || nestedMap(plan, "image")["id"] != "101" || machine.attempts != 0 {
+		t.Fatal("recreation intent missing", plan)
+	}
+
+	check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeDisk": changed}}, nil))
+	var refusal *adminapi.HTTPRefusalError
+	if err := step(); !errors.As(err, &refusal) || machine.attempts != 0 {
+		t.Fatal("created a guest while the home record and receipt disagree", err)
+	}
+	check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeDisk": machine.sourceHome}}, nil))
+
+	machine.changed = true
+	if err := step(); !errors.Is(err, errSourceImage) || machine.attempts != 0 {
+		t.Fatal("created a guest without its recorded image", err)
+	}
+	machine.changed = false
+
+	machine.createErr = errors.New("quota exhausted")
+	start := *at
+	for range 60 {
+		*at = at.Add(time.Minute)
+		_ = d.operationTick(ctx)
+	}
+	history, _ := read().Output["retryHistory"].([]any)
+	last, _ := history[len(history)-1].(map[string]any)
+	if machine.attempts < 2 || machine.attempts > 10 || last["error"] != errSourceCreate.Error() || read().Status != "running" {
+		t.Fatalf("failing creation retried %d times in %s, last error %v", machine.attempts, at.Sub(start), last["error"])
+	}
+	machine.createErr, machine.attempts = nil, 0
+	check(db.Journal.PatchOperation(ctx, id, map[string]any{"nextAttemptAt": platformstate.Clear}, opFence(*read())))
+
+	machine.afterCreate = func() {
+		check(db.Journal.PatchOperation(ctx, id, map[string]any{"lastProgressAt": at.UnixMilli() + 1}, opFence(*read())))
+	}
+	if err := step(); err == nil || machine.recreations != 1 || registry(source).VM["instanceId"] != original {
+		t.Fatal("recreation recorded despite the failed write", err)
+	}
+	check(step())
+	created := nestedMap(receipt(), "sourceRecreation")
+	vm := registry(source).VM
+	if machine.recreations != 1 || machine.attempts != 1 || created["phase"] != "created" || created["instanceId"] != "71599" || created["bootDiskId"] != "458" || vm["instanceId"] != "71599" || vm["instanceName"] != machine.recreated.Name || vm["status"] != "RUNNING" || machine.recreatedHome != machine.sourceHome["source"] {
+		t.Fatal("recreated guest not adopted exactly once", machine.recreations, machine.attempts, created, vm)
+	}
+
+	resumes := machine.schedulerResumes
+	if err := step(); !errors.Is(err, errRebuildAck) {
+		t.Fatal("served the recreated guest before it reported ready", err)
+	}
+	check(db.FleetRegistry.Patch(ctx, source, map[string]any{"vmImages": map[string]any{"instanceId": "71599", "observedAt": at.UnixMilli(), "containers": checks}, "heartbeat": map[string]any{"startedAt": at.UnixMilli(), "lastHeartbeatAt": at.UnixMilli(), "status": "ready", "mountedCustomers": []string{slug}}}, nil))
+	for _, phase := range []string{"scheduler-resumed", "ingress-resumed", "complete"} {
+		check(step())
+		if receipt()["phase"] != phase {
+			t.Fatal(phase)
+		}
+	}
+
+	result := read()
+	owner, err := db.Users.Get(ctx, uid)
+	check(err)
+	if result.Status != "failed" || result.RolledBack == nil || !*result.RolledBack || result.CompletedAt == nil || ptrString(result.Error) != "durable rebuild rolled back to the original serving Builder" || result.Output["durableRebuildRollbackCompleted"] != true {
+		t.Fatal("rollback not completed", result.Status, result.Error)
+	}
+	if owner.Gateway.GatewayID != source || owner.Home.HomeDisk["id"] != "456" || owner.Home.HomeDisk["id"] != machine.sourceHome["id"] || owner.Fences.ComputerRecovery != nil || owner.Fences.Migration != nil || owner.Fences.RestoreFence != nil || number(owner.ActivationLease["recoveryReadyAt"]) != at.UnixMilli() {
+		t.Fatal("owner custody not restored on the original home", owner.Gateway, owner.Home.HomeDisk, owner.Fences)
+	}
+	served, err := db.Gateways.GetAssignment(ctx, source, uid)
+	check(err)
+	excluded, err := db.Gateways.GetAssignment(ctx, target, uid)
+	check(err)
+	if served == nil || served.State != "serving" || served.Epoch != 3 || excluded != nil {
+		t.Fatal("assignments not restored", served, excluded)
+	}
+	for g, status := range map[string]string{source: "running", target: "paused"} {
+		root, err := db.Gateways.GetRoot(ctx, g)
+		check(err)
+		if root.RuntimeRestartFence != nil || root.DesiredStatus != status {
+			t.Fatal("gateway left fenced or in the wrong state", g, root.DesiredStatus)
+		}
+	}
+	candidate := registry(target)
+	if candidate.VM["status"] != "TERMINATED" || candidate.VM["instanceId"] != machine.vmID || machine.state.Status != "TERMINATED" || nestedMap(candidate.VMHome, "durableRebuildCandidate")["home"] == nil {
+		t.Fatal("candidate guest or disks were touched beyond exclusion")
+	}
+	if machine.schedulerResumes != resumes+1 || machine.recreations != 1 {
+		t.Fatal("schedules resumed", machine.schedulerResumes-resumes, "times; guests created", machine.recreations)
 	}
 }
