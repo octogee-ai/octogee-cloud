@@ -349,6 +349,8 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 				fields["error"] = "shared migration failed before final sync; source retained"
 				if schedulesPending {
 					fields["error"] = "shared migration failed before final sync; source retained on a replaced pod; schedules await restore from the schedule transfer"
+				} else if m.discardsReplacedTarget() {
+					fields["error"] = "isolated target pod replaced before cutover; source retained"
 				}
 			}
 		} else {
@@ -556,7 +558,7 @@ func (m *moveSession) do(ctx context.Context) error {
 			if e != nil {
 				return e
 			}
-			if task != nil && (mode == "final" || task.Status == "running") {
+			if task != nil && (task.Status == "running" || mode == "final" && !m.discardsReplacedTarget()) {
 				return errors.New("target import still holds state")
 			}
 		}
@@ -662,11 +664,26 @@ func (m *moveSession) sourceReplaced() bool {
 func (m *moveSession) reversible() bool {
 	in, op := m.Request, m.Operation
 	uid, _ := op.Output["sourcePodUid"].(string)
-	return uid != "" && op.CutoverCommittedAt == nil && op.SchedulerHandoff["forwardRecovery"] == nil && in.BuilderLease == "" && in.ReturnLease == "" && in.ReturnInstance == "" &&
-		m.MoveState.Source.GatewayClass == "shared" && m.MoveState.Target.GatewayClass == "shared"
+	target := m.MoveState.Target.GatewayClass == "shared" && in.BuilderLease == "" || m.MoveState.Target.GatewayClass == "isolated" && in.BuilderLease != "" && m.TargetPodBacked && m.Assignment.State == "quiescing"
+	return uid != "" && op.CutoverCommittedAt == nil && op.SchedulerHandoff["forwardRecovery"] == nil && in.ReturnLease == "" && in.ReturnInstance == "" &&
+		m.MoveState.Source.GatewayClass == "shared" && target
+}
+
+func (m *moveSession) discardsReplacedTarget() bool {
+	_, replaced := m.Operation.Output["replacedTargetEndpoint"]
+	return replaced && m.Request.BuilderLease != "" && m.TargetPodBacked && !m.sourceReplaced()
 }
 
 func (m *moveSession) reverse(ctx context.Context) error {
+	if m.Request.BuilderLease != "" && m.sourceReplaced() {
+		final, err := m.Worker.DB.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(m.Request.MigrationID, "final"))
+		if err != nil {
+			return err
+		}
+		if final != nil {
+			return m.rebindDestination(ctx)
+		}
+	}
 	if err := m.CheckPair(ctx, m.MoveState); err != nil {
 		return err
 	}
@@ -677,6 +694,16 @@ func (m *moveSession) reverse(ctx context.Context) error {
 		op := m.Operation
 		now := m.Worker.Now().UnixMilli()
 		output := maps.Clone(op.Output)
+		if m.Request.BuilderLease != "" {
+			prior, err := recordedPod(op.Output["targetEndpoint"])
+			if err != nil {
+				return err
+			}
+			prior.Ready = m.SharedMove.Target.Ready
+			if prior != m.SharedMove.Target {
+				output["replacedTargetEndpoint"] = op.Output["targetEndpoint"]
+			}
+		}
 		output["identity"], output["targetEndpoint"] = m.identity(), m.SharedMove.Target
 		fields := map[string]any{"output": output, "lastProgressAt": now}
 		if op.WaitingOn != nil && *op.WaitingOn == "builder-idle" {
@@ -690,6 +717,15 @@ func (m *moveSession) reverse(ctx context.Context) error {
 		}
 		return tx.Journal.PatchOperation(ctx, op.ID, fields, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{"running"}, HasStartedAt: true, StartedAt: op.StartedAt})
 	})
+}
+
+func recordedPod(v any) (surge.SurgePod, error) {
+	var pod surge.SurgePod
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return pod, err
+	}
+	return pod, json.Unmarshal(raw, &pod)
 }
 
 func (m *moveSession) rebindDestination(ctx context.Context) error {
