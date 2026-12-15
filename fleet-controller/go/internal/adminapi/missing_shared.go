@@ -167,7 +167,7 @@ func (q missingSource) apply(ctx context.Context, tx *platformstate.Store, now i
 			return nil, bad
 		}
 	}
-	p := placementRequest{uid: q.uid, id: q.to, expected: q.limit}
+	p := placementRequest{uid: q.uid, id: q.to, first: true, expected: q.limit}
 	if e := p.checkLoadExcluding(ctx, tx, dst, now, q.uid); e != nil {
 		return nil, e
 	}
