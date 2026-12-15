@@ -30,7 +30,23 @@ func (a *FullPlatformStateAdapter) ArchiveProject(ctx context.Context, p *platfo
 	})
 }
 
+var errOwnerMoving = errors.New("project owner is moving between gateways")
+
+func ownerMoving(ctx context.Context, s *platformstate.Store, uid string, statuses ...string) error {
+	moves, err := s.Journal.ListOperationsForUID(ctx, uid, "migrate-user", statuses)
+	if err != nil {
+		return err
+	}
+	if len(moves) > 0 {
+		return errOwnerMoving
+	}
+	return nil
+}
+
 func (a *FullPlatformStateAdapter) PrepareRemoval(ctx context.Context, p *platformstate.WorkspaceProject, revoke func(platformstate.ProjectGrant) error) error {
+	if err := ownerMoving(ctx, a.Store, p.OwnerUID, "pending", "running"); err != nil {
+		return err
+	}
 	if err := a.Store.Workspaces.PatchProject(ctx, p.WorkspaceSlug, p.ProjectSlug, map[string]any{"pendingDeletion": true}, p.Revision); err != nil {
 		return err
 	}
@@ -58,6 +74,9 @@ func (a *FullPlatformStateAdapter) RevokeProjectMember(ctx context.Context, p *p
 
 func (a *FullPlatformStateAdapter) FinalizeRemoval(ctx context.Context, p *platformstate.WorkspaceProject, channels []platformstate.WorkspaceChannel) error {
 	return a.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "project.delete"}, func(tx *platformstate.Store) error {
+		if err := ownerMoving(ctx, tx, p.OwnerUID, "running"); err != nil {
+			return err
+		}
 		scope := platformstate.WorkspaceChannelScope{WorkspaceSlug: p.WorkspaceSlug, ProjectSlug: &p.ProjectSlug}
 		current, err := tx.Workspaces.ListChannels(ctx, scope)
 		if err != nil {
@@ -236,7 +255,10 @@ func removeProductProject(w http.ResponseWriter, r *http.Request, d PlatformStat
 		return
 	}
 	ctx := r.Context()
-	if err := store.PrepareRemoval(ctx, p, func(g platformstate.ProjectGrant) error { return d.revokeProjectGrant(ctx, p, g) }); err != nil {
+	if err := store.PrepareRemoval(ctx, p, func(g platformstate.ProjectGrant) error { return d.revokeProjectGrant(ctx, p, g) }); errors.Is(err, errOwnerMoving) {
+		server.WriteError(w, 409, "owner_moving")
+		return
+	} else if err != nil {
 		server.WriteError(w, 409, "project_access_changed")
 		return
 	}
@@ -276,7 +298,10 @@ func removeProductProject(w http.ResponseWriter, r *http.Request, d PlatformStat
 			return
 		}
 	}
-	if err := store.FinalizeRemoval(ctx, current, channels); err != nil {
+	if err := store.FinalizeRemoval(ctx, current, channels); errors.Is(err, errOwnerMoving) {
+		server.WriteError(w, 409, "owner_moving")
+		return
+	} else if err != nil {
 		server.WriteError(w, 503, "project_delete_failed")
 		return
 	}
