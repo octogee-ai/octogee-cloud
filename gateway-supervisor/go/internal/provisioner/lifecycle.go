@@ -70,54 +70,75 @@ type brokerTokenExpiry struct {
 	ExpiresAt int64  `json:"expiresAt"`
 }
 
-func readBrokerTokenExpiries(directory string, logFn func(string)) []brokerTokenExpiry {
-	entries, err := os.ReadDir(directory)
-	if err != nil {
-		return nil
-	}
-	var out []brokerTokenExpiry
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
-			continue
-		}
-		raw, err := os.ReadFile(filepath.Join(directory, e.Name()))
-		if err != nil {
-			continue
-		}
-		var rec brokerTokenExpiry
-		if json.Unmarshal(raw, &rec) == nil && brokerTokenRefIDRe.MatchString(rec.RefID) && rec.ExpiresAt > 0 {
-			out = append(out, rec)
-		} else if logFn != nil {
-			logFn(fmt.Sprintf("[agent-model-token] ignored malformed expiry metadata %s", e.Name()))
-		}
-	}
-	return out
+type brokerTokenExpiryRecord struct {
+	path   string
+	expiry brokerTokenExpiry
 }
 
-func removeBrokerTokenExpiriesForSlug(directory, slug string, logFn func(string)) {
-	entries, err := os.ReadDir(directory)
-	if err != nil {
-		return
+func readBrokerTokenExpiryRecords(directory string, logFn func(string)) ([]brokerTokenExpiryRecord, error) {
+	if logFn == nil {
+		logFn = func(string) {}
 	}
+	entries, err := os.ReadDir(directory)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []brokerTokenExpiryRecord
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+		if !e.Type().IsRegular() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
 		full := filepath.Join(directory, e.Name())
 		raw, err := os.ReadFile(full)
-		if err != nil {
-			continue
-		}
 		var rec brokerTokenExpiry
-		if json.Unmarshal(raw, &rec) != nil {
+		if err == nil {
+			err = json.Unmarshal(raw, &rec)
+		}
+		if err == nil && (!brokerTokenRefIDRe.MatchString(rec.RefID) || rec.ExpiresAt <= 0) {
+			err = errors.New("invalid expiry metadata")
+		}
+		if err != nil {
+			logFn(fmt.Sprintf("[agent-model-token] ⚠ ignored malformed expiry metadata %s: %v", e.Name(), err))
 			continue
 		}
-		m := brokerTokenRefIDRe.FindStringSubmatch(rec.RefID)
-		if len(m) == 2 && sysconfig.AgentIDBelongsToSlug(m[1], slug) {
-			_ = os.Remove(full)
+		out = append(out, brokerTokenExpiryRecord{path: full, expiry: rec})
+	}
+	return out, nil
+}
+
+func readBrokerTokenExpiries(directory string, logFn func(string)) []brokerTokenExpiry {
+	records, err := readBrokerTokenExpiryRecords(directory, logFn)
+	if err != nil {
+		if logFn != nil {
+			logFn(fmt.Sprintf("[agent-model-token] ⚠ expiry metadata read failed: %v", err))
+		}
+		return nil
+	}
+	out := make([]brokerTokenExpiry, 0, len(records))
+	for _, r := range records {
+		out = append(out, r.expiry)
+	}
+	return out
+}
+
+func removeBrokerTokenExpiriesForSlug(directory, slug string, logFn func(string)) error {
+	records, err := readBrokerTokenExpiryRecords(directory, logFn)
+	if err != nil {
+		return err
+	}
+	for _, r := range records {
+		m := brokerTokenRefIDRe.FindStringSubmatch(r.expiry.RefID)
+		if len(m) != 2 || !sysconfig.AgentIDBelongsToSlug(m[1], slug) {
+			continue
+		}
+		if err := os.Remove(r.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
 		}
 	}
-	_ = logFn
+	return nil
 }
 
 func HasMountedMarker(customersDir, slug string) bool {

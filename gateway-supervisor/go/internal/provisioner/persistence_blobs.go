@@ -343,7 +343,9 @@ func RemoveDepartedUserFileState(openclawDir, slug string, logFn func(string)) e
 			return err
 		}
 	}
-	removeBrokerTokenExpiriesForSlug(brokerTokenExpiryDirectory(openclawDir), slug, logFn)
+	if err := removeBrokerTokenExpiriesForSlug(brokerTokenExpiryDirectory(openclawDir), slug, logFn); err != nil {
+		return fmt.Errorf("remove broker token expiries: %w", err)
+	}
 	if err := os.RemoveAll(filepath.Join(openclawDir, "customers", slug)); err != nil {
 		return err
 	}
