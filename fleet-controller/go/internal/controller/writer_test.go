@@ -10,7 +10,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 )
 
-const writerProviderID = "gce://octogee-test/us-central1-a/node"
+const writerProviderID = "gce://writer-fixture/us-central1-a/node"
 
 type writerFixture struct {
 	t                         *testing.T
@@ -125,7 +125,7 @@ func TestObserveWriterCAS(t *testing.T) {
 				wantReads = 0
 			}
 			f.bound = w["node"] != nil
-			changed, err := observeWriter(t.Context(), root, pods, 5000, "octogee-test", f, f, f)
+			changed, err := observeWriter(t.Context(), root, pods, 5000, "writer-fixture", f, f, f)
 			if changed != (wantWrites > 0 && !f.stale) || (err != nil) != f.stale || f.observed != wantReads || f.lookups != wantCheck || f.writes != wantWrites {
 				t.Fatalf("changed=%v err=%v fixture=%+v", changed, err, f)
 			}

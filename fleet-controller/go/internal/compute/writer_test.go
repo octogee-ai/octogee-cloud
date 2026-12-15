@@ -9,16 +9,16 @@ import (
 )
 
 func TestWriterNodeGone(t *testing.T) {
-	const project = "octogee-test"
+	const project = "writer-fixture"
 	const zone = "us-central1-a"
-	const provider = "gce://octogee-test/us-central1-a/test-node"
-	const logPrefix = "projects/octogee-test/logs/cloudaudit.googleapis.com%2F"
+	const provider = "gce://writer-fixture/us-central1-a/test-node"
+	const logPrefix = "projects/writer-fixture/logs/cloudaudit.googleapis.com%2F"
 	now := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
 	for _, kind := range []string{"preemption", "deletion", "numeric resource", "replacement and proof", "replacement alone", "same ID", "bad current ID", "wrong instance", "wrong node", "wrong zone", "wrong project", "wrong resource project", "wrong service", "wrong resource", "wrong log", "delete pending", "wrong method", "failed", "old", "future", "invalid time", "lookup failed", "absent without proof", "logging failed", "malformed provider", "foreign provider", "invalid numeric ID", "invalid window"} {
 		t.Run(kind, func(t *testing.T) {
 			providerID, id, since := provider, "123", now.Add(-time.Hour).UnixMilli()
 			labels := map[string]string{"project_id": project, "zone": zone, "instance_id": "123"}
-			audit := map[string]any{"resourceName": "projects/octogee-test/zones/us-central1-a/instances/test-node", "serviceName": "compute.googleapis.com", "methodName": preemptedMethod}
+			audit := map[string]any{"resourceName": "projects/writer-fixture/zones/us-central1-a/instances/test-node", "serviceName": "compute.googleapis.com", "methodName": preemptedMethod}
 			entry := map[string]any{"logName": logPrefix + "system_event", "timestamp": now.Format(time.RFC3339Nano), "protoPayload": audit, "resource": map[string]any{"type": "gce_instance", "labels": labels}}
 			want, n := false, 2
 			switch kind {
@@ -37,7 +37,7 @@ func TestWriterNodeGone(t *testing.T) {
 			case "wrong instance":
 				labels["instance_id"] = "234"
 			case "wrong node":
-				audit["resourceName"] = "projects/octogee-test/zones/us-central1-a/instances/other"
+				audit["resourceName"] = "projects/writer-fixture/zones/us-central1-a/instances/other"
 			case "wrong zone":
 				labels["zone"] = "us-west1-b"
 			case "wrong project":
@@ -77,7 +77,7 @@ func TestWriterNodeGone(t *testing.T) {
 			client := NewGCEVmClient(NewComputeHTTPClient(project, nil, roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				calls++
 				if calls == 1 {
-					if r.Method != "GET" || r.URL.String() != "https://compute.googleapis.com/compute/v1/projects/octogee-test/zones/us-central1-a/instances/test-node" {
+					if r.Method != "GET" || r.URL.String() != "https://compute.googleapis.com/compute/v1/projects/writer-fixture/zones/us-central1-a/instances/test-node" {
 						t.Fatal(r.URL)
 					}
 					switch kind {
@@ -101,7 +101,7 @@ func TestWriterNodeGone(t *testing.T) {
 					Filter        string
 					ResourceNames []string
 				}
-				if err := json.NewDecoder(r.Body).Decode(&q); err != nil || len(q.ResourceNames) != 1 || q.ResourceNames[0] != "projects/octogee-test" {
+				if err := json.NewDecoder(r.Body).Decode(&q); err != nil || len(q.ResourceNames) != 1 || q.ResourceNames[0] != "projects/writer-fixture" {
 					t.Fatal(q, err)
 				}
 				for _, v := range []string{`resource.labels.instance_id="123"`, `timestamp>="2026-12-14T23:00:00Z"`, `timestamp<="2026-12-15T00:00:00Z"`} {
