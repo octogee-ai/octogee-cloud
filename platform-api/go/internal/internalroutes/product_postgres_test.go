@@ -62,6 +62,16 @@ func TestPostgresProductBroker(t *testing.T) {
 	check("POST", "/users/u1/runtime-activity", `{"source":"chat","activeAt":900}`, 200, `"activeAt":900`)
 	check("POST", "/users/u1/activation-lease", `{"expectedGeneration":9}`, 409, "fence_mismatch")
 	check("GET", "/users/u1", "", 200, `"lastActivitySource":"chat"`)
+	intent := strings.NewReplacer("19", "1", `"lease"`, `"abc"`).Replace(adminReturnBody)
+	check("POST", "/users/u1/activation-lease", intent, 200, `"adopted":false`)
+	check("POST", "/users/u1/activation-lease", intent, 200, `"adopted":true`)
+	check("POST", "/users/u1/activation-lease", strings.Replace(intent, `["active"]`, `["parked"]`, 1), 409, "fence_mismatch")
+	user, err := db.Users.Get(ctx, "u1")
+	must(err)
+	if l := user.ActivationLease; l["status"] != "active" || agentNumber(l["lastActiveAt"]) != 900 ||
+		agentNumber(l["returnRequestedAt"]) != 1234 || l["returnRequestedBy"] != "admin" || l["returnOperationId"] != nil {
+		t.Fatalf("return intent: %v", l)
+	}
 	check("PUT", "/users/u1/connectors/obsidian", `{"status":"connected","captureMethod":"local-pairing","scopes":[],"detail":{"vault":"fixture"}}`, 200, `"status":"connected"`)
 	check("PUT", "/users/u1/secrets/obsidian", `{"kind":"connector","detail":{"vault":"private-fixture"}}`, 200, `"ok":true`)
 	check("GET", "/users/u1/connectors/obsidian", "", 200, `"vault":"fixture"`)
