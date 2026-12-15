@@ -86,7 +86,7 @@ func multipartWorkspace(w http.ResponseWriter, r *http.Request, scope uploadScop
 			return nil, false
 		}
 		data, err := io.ReadAll(io.LimitReader(part, limit+1))
-		if int64(len(data)) > limit {
+		if size := int64(len(data)); size > limit || file && size == limit {
 			if attachment && file {
 				server.WriteJSON(w, 413, fileObject{"error": "Attachment too large", "maxBytes": maxAttachmentBytes})
 			} else {

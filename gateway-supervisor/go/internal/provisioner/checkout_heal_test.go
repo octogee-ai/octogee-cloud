@@ -382,3 +382,27 @@ func TestProjectRepairInterruptedAfterMetadataSetAsideKeepsTree(t *testing.T) {
 		t.Fatal("project checkout is not canonical")
 	}
 }
+
+func TestProjectWithInTreeGitAndMissingMetadataIsSetAside(t *testing.T) {
+	f := newHealFixture(t)
+	app := f.projectFixture(t, nil)
+	meta := f.l.metadataPath("alice", "app")
+	for _, path := range []string{filepath.Join(app, ".git"), meta + ".octogee-trusted-v3", meta} {
+		if err := os.RemoveAll(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(app, ".git", "refs"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(app, ".git", "HEAD"), "ref: refs/heads/main\n")
+	writeFile(t, filepath.Join(app, "content"), "unknown repository work")
+	f.mount(t)
+	if got := f.setAside(t); len(got) != 1 || got[0] != "unknown repository work" {
+		t.Fatalf("tree with its own .git not set aside: %q", got)
+	}
+	if len(f.logs) != 1 || !strings.Contains(f.logs[0], "alice/app: checkout metadata is missing and the checkout carries its own .git") {
+		t.Fatalf("set-aside not reported: %q", f.logs)
+	}
+	f.assertFreshProject(t, app)
+}

@@ -432,7 +432,7 @@ func managedAgentIDForMattermostAccount(accountID string) string {
 	return ""
 }
 
-func applySharedDefaultAgent(config map[string]any) (bool, error) {
+func applySharedDefaultAgent(config map[string]any, lookup func(string) string) (bool, error) {
 	agents := ensureNullishObjectProperty(config, "agents")
 	if agents == nil {
 		return false, errors.New("shared routing safety requires an agents object")
@@ -443,7 +443,7 @@ func applySharedDefaultAgent(config map[string]any) (bool, error) {
 		if !ok {
 			return false, errors.New("shared routing safety requires agents.list to be an array")
 		}
-		next := GatewayAgentRoster(list, "")
+		next := GatewayAgentRoster(list, "", lookup)
 		if !sysconfig.JSONEqual(list, next) {
 			agents["list"] = next
 			changed = true
@@ -451,7 +451,7 @@ func applySharedDefaultAgent(config map[string]any) (bool, error) {
 	} else {
 		rawEntries, hasEntries := agents["entries"]
 		if !hasEntries || rawEntries == nil {
-			agents["list"] = GatewayAgentRoster(nil, "")
+			agents["list"] = GatewayAgentRoster(nil, "", lookup)
 			changed = true
 		} else {
 			entries, ok := rawEntries.(map[string]any)
@@ -473,7 +473,7 @@ func applySharedDefaultAgent(config map[string]any) (bool, error) {
 				cloned["id"] = id
 				list = append(list, cloned)
 			}
-			rostered := GatewayAgentRoster(list, "")
+			rostered := GatewayAgentRoster(list, "", lookup)
 			nextEntries := make(map[string]any, len(rostered))
 			for _, item := range rostered {
 				rec, ok := item.(map[string]any)
@@ -588,7 +588,7 @@ func ApplySharedMattermostRoutingSafetyPatch(config map[string]any, lookup func(
 	if identity.IsIsolatedGatewayClassValue(strings.TrimSpace(lookup("GATEWAY_CLASS"))) {
 		return false, nil
 	}
-	changed, err := applySharedDefaultAgent(config)
+	changed, err := applySharedDefaultAgent(config, lookup)
 	if err != nil {
 		return false, err
 	}

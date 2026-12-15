@@ -361,19 +361,31 @@ func (s *PersistenceService) serialize(ctx context.Context, root, slug string, f
 	s.tails[key] = mine
 	s.queueMu.Unlock()
 
+	prevDone := prev == nil
 	defer func() {
-		close(mine)
-		s.queueMu.Lock()
-		if s.tails[key] == mine {
-			delete(s.tails, key)
+		finish := func() {
+			close(mine)
+			s.queueMu.Lock()
+			if s.tails[key] == mine {
+				delete(s.tails, key)
+			}
+			s.queueMu.Unlock()
 		}
-		s.queueMu.Unlock()
+		if prevDone {
+			finish()
+			return
+		}
+		go func() {
+			<-prev
+			finish()
+		}()
 	}()
 
 	if prev != nil {
 		timer := time.NewTimer(persistenceQueueWait)
 		select {
 		case <-prev:
+			prevDone = true
 			timer.Stop()
 		case <-timer.C:
 			return PersistResult{}, errors.New("project persistence queue timeout; local work retained")
@@ -1082,10 +1094,6 @@ func NewProjectPersistenceHandler(svc *PersistenceService) http.Handler {
 	}
 
 	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !limiter.Allow("internal-projects") {
-			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "Too many requests, please try again later."})
-			return
-		}
 		if r.Method != http.MethodPost {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "Not found"})
 			return
@@ -1156,5 +1164,5 @@ func NewProjectPersistenceHandler(svc *PersistenceService) http.Handler {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "Not found"})
 		}
 	})
-	return authMW(inner)
+	return limiter.Middleware(func(r *http.Request) string { return auth.ClientAddressKey(r, 0) }, authMW(inner))
 }

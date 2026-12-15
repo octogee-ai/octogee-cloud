@@ -316,7 +316,7 @@ func NewRouter(opts RouterOptions) *Router {
 	r.transport = &http.Transport{
 		DisableCompression:  true,
 		MaxIdleConnsPerHost: 64,
-		IdleConnTimeout:     90 * time.Second,
+		IdleConnTimeout:     4 * time.Second,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			dialCtx, cancel := context.WithTimeout(ctx, r.connectTimeout)
 			defer cancel()

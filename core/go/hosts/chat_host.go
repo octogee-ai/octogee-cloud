@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/internal/jstext"
 )
 
 const (
@@ -124,11 +126,7 @@ func (e *ChatHostError) Is(target error) bool {
 }
 
 func chatHostError(method, path string, status int, data []byte) *ChatHostError {
-	detail := string(data)
-	if len(detail) > 200 {
-		detail = detail[:200]
-	}
-	return &ChatHostError{Method: method, Path: strings.Split(path, "?")[0], Status: status, Detail: detail}
+	return &ChatHostError{Method: method, Path: strings.Split(path, "?")[0], Status: status, Detail: jstext.Truncate(string(data), 200)}
 }
 
 func (c *MattermostChatHost) rawFetch(ctx context.Context, method, path string, body any) (*http.Response, []byte, error) {

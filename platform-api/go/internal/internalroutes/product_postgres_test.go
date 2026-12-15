@@ -288,8 +288,16 @@ func exerciseProjectLifecycle(t *testing.T, db *platformstate.Store) {
 			t.Errorf("archive state mismatch: %v", channel)
 		}
 	}
+	must(db.Workspaces.PutProject(ctx, map[string]any{"workspaceSlug": "alice", "projectSlug": "tide", "ownerUid": "u1", "ownerActive": true, "giteaRepoName": "tide", "visibility": "private", "provisioningState": "active"}))
+	_, err = db.Pool().Exec(ctx, "INSERT INTO "+db.Schema()+".project_membership_grants(workspace_slug,project_slug,uid,id,chat_user_id,team_id,channel_id,repo,repo_id,git_username,manage_chat,manage_git) VALUES('alice','tide','u2','sibling-grant','user1','team1','channel2','tide','9','ws-bob',true,true)")
+	must(err)
 	check("DELETE", "", 204)
 	check("DELETE", "", 404)
+	var siblingGrants int
+	must(db.Pool().QueryRow(ctx, "SELECT count(*) FROM "+db.Schema()+".project_membership_grants WHERE workspace_slug='alice' AND project_slug='tide'").Scan(&siblingGrants))
+	if siblingGrants != 1 {
+		t.Fatalf("deleting a project drained a sibling project's grant: %d left", siblingGrants)
+	}
 	channels, err := db.Workspaces.ListChannels(ctx, scope)
 	must(err)
 	members, err := db.Workspaces.ListProjectMembers(ctx, "alice", pid, "")

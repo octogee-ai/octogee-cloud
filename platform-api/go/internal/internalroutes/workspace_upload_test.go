@@ -147,3 +147,42 @@ func TestWorkspaceUpload(t *testing.T) {
 		t.Fatal("archive finalization mismatch")
 	}
 }
+
+func TestMultipartWorkspaceRefusesFilePartsAtTheLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		scope uploadScope
+		limit int
+		body  string
+	}{
+		{"public asset", publicAssetUpload, 100 << 20, `{"error":"Upload too large"}`},
+		{"gateway asset", gatewayAssetUpload, 100 << 20, `{"error":"invalid_workspace_blob"}`},
+		{"issue attachment", issueAttachmentUpload, maxAttachmentBytes, `{"error":"Attachment too large","maxBytes":26214400}`},
+	} {
+		for _, offset := range []int{-1, 0, 1} {
+			var body bytes.Buffer
+			form := multipart.NewWriter(&body)
+			form.WriteField("slug", "alice")
+			form.WriteField("path", "files/blob.bin")
+			file, err := form.CreateFormFile("file", "blob.bin")
+			if err != nil {
+				t.Fatal(err)
+			}
+			file.Write(make([]byte, tc.limit+offset))
+			form.Close()
+			r := httptest.NewRequest("POST", "/upload-blob", &body)
+			r.Header.Set("Content-Type", form.FormDataContentType())
+			w := httptest.NewRecorder()
+			parsed, ok := multipartWorkspace(w, r, tc.scope)
+			if offset < 0 {
+				if !ok || len(parsed["upload"].(workspaceUpload).data) != tc.limit-1 {
+					t.Fatalf("%s %d bytes: status = %d body = %s, want accepted", tc.name, tc.limit+offset, w.Code, w.Body)
+				}
+				continue
+			}
+			if ok || w.Code != http.StatusRequestEntityTooLarge || strings.TrimSpace(w.Body.String()) != tc.body {
+				t.Fatalf("%s %d bytes: accepted = %v status = %d body = %s, want 413 %s", tc.name, tc.limit+offset, ok, w.Code, w.Body, tc.body)
+			}
+		}
+	}
+}
