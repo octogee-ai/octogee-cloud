@@ -157,6 +157,9 @@ func (m *moveSession) native(ctx context.Context, src, dst surge.MoveEndpoint) e
 	var err error
 	switch m.phase {
 	case "":
+		// The source can still reconcile while serving. Check before claiming
+		// the handoff and again in NativeFlush after quiescence.
+		err = client.NativeSourceReady(ctx, src)
 		next = keysStep
 	case keysStep:
 		err = m.transfer(ctx, "keys")
