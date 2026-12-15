@@ -229,11 +229,29 @@ func TestPostgresAdminDirectory(t *testing.T) {
 	}) {
 		t.Fatal(calls[0])
 	}
+	// Only the recent-call list is bounded. Insert timestamp ties in reverse
+	// chronological order so newer calls have smaller sequence numbers.
 	_, err = pool.Exec(ctx, "INSERT INTO "+schema+`.model_broker_usage_events(event_id,owner_key,created_at,expires_at,event)
-		SELECT 'older-'||i,'alice',$1::bigint-i,$1::bigint+86400000,'{}'::jsonb FROM generate_series(1,26) i`, now)
+		SELECT 'bulk-'||i,'bob',$1::bigint-(i-1)/2,$1::bigint+86400000,
+		       jsonb_build_object('totalTokens',1,'costUsd',0.5,'costBreakdown',jsonb_build_object('input',0.5),
+		                          'usage',jsonb_build_object('inputTokens',i))
+		FROM generate_series(1,20001) i ORDER BY i`, now)
 	check(err)
-	calls = get(path, 200)["recentCalls"].([]any)
-	if len(calls) != 25 || calls[24].(obj)["at"] != float64(now-23) || calls[24].(obj)["model"] != "unknown" {
-		t.Fatal(calls)
+	bulk := get("/bob/broker-diagnostics", 200)
+	daily := bulk["days"].([]any)
+	if len(daily) != 1 || daily[0].(obj)["requestCount"] != 20001.0 || daily[0].(obj)["totalTokens"] != 20001.0 ||
+		daily[0].(obj)["costUsd"] != 10000.5 || bulk["decomposition"].(obj)["input"] != 10000.5 {
+		t.Fatalf("truncated diagnostics: days=%v breakdown=%v", daily, bulk["decomposition"])
+	}
+	calls = bulk["recentCalls"].([]any)
+	if len(calls) != 25 {
+		t.Fatalf("got %d recent calls", len(calls))
+	}
+	for i, raw := range calls {
+		call := raw.(obj)
+		// For each timestamp the later insert must come first: 2, 1, 4, 3, ...
+		if call["at"] != float64(now-int64(i/2)) || call["inputTokens"] != float64(2*(i/2+1)-i%2) || call["model"] != "unknown" {
+			t.Fatalf("call %d out of order: %v", i, call)
+		}
 	}
 }

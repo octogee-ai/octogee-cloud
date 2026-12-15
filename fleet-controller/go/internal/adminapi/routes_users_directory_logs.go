@@ -243,8 +243,8 @@ func handleGetUserAudit(deps *ServerDeps) http.HandlerFunc {
 }
 
 // Spend periods retain only the current bucket. Rebuild the last twelve from
-// counted events independently of the requested day range and event limit.
-// The daily and recent projections include calls outside the spend window.
+// counted events independently of the requested day range. Aggregate all
+// matching calls by UTC day and model, limiting only the recent-call sample.
 func handleGetUserBrokerDiagnostics(deps *ServerDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		days := parseIntQuery(r, "days", 14, 1, 30)
@@ -262,7 +262,7 @@ func handleGetUserBrokerDiagnostics(deps *ServerDeps) http.HandlerFunc {
  WHERE owner_key=$1 AND created_at BETWEEN $4 AND $2
    AND event->'countsTowardSpendWindow' IS DISTINCT FROM 'false'::jsonb
  GROUP BY 1
-), events AS (
+), events AS NOT MATERIALIZED (
  SELECT created_at, seq, coalesce(event->>'model','unknown') AS model,
         coalesce((event->>'totalTokens')::bigint,0) AS tokens,
         coalesce((event->>'costUsd')::numeric,0) AS cost,
@@ -272,14 +272,16 @@ func handleGetUserBrokerDiagnostics(deps *ServerDeps) http.HandlerFunc {
              THEN event->>'brokerTokenSecretName' END AS "brokerTokenSecretName"
  FROM `+table+`
  WHERE owner_key=$1 AND created_at BETWEEN $3 AND $2
- ORDER BY created_at DESC,seq DESC LIMIT 20000
 ), days AS (
  SELECT to_char(to_timestamp(created_at/1000.0) AT TIME ZONE 'UTC','YYYY-MM-DD') AS date,
-        model, count(*) AS "requestCount", sum(tokens) AS "totalTokens", sum(cost) AS "costUsd",
-        coalesce(sum((breakdown->>'cacheWrite')::numeric),0) AS "cacheWriteUsd"
+        model, count(*) AS requests, sum(tokens) AS tokens, sum(cost) AS cost,
+        sum((breakdown->>'input')::numeric) AS input_cost,
+        sum((breakdown->>'output')::numeric) AS output_cost,
+        sum((breakdown->>'cacheRead')::numeric) AS read_cost,
+        coalesce(sum((breakdown->>'cacheWrite')::numeric),0) AS write_cost
  FROM events GROUP BY 1,2
 ), recent AS (
- SELECT created_at AS at, model, cost AS "costUsd", coalesce(degraded,false) AS degraded,
+ SELECT created_at AS at, seq, model, cost AS "costUsd", coalesce(degraded,false) AS degraded,
         "brokerTokenSecretName",
         coalesce((usage->>'inputTokens')::bigint,0) AS "inputTokens",
         coalesce((usage->>'outputTokens')::bigint,0) AS "outputTokens",
@@ -289,14 +291,14 @@ func handleGetUserBrokerDiagnostics(deps *ServerDeps) http.HandlerFunc {
 )
 SELECT json_build_object(
  'windows', coalesce((SELECT json_agg(w ORDER BY "windowStartMs" DESC) FROM windows w),'[]'),
- 'days', coalesce((SELECT json_agg(d ORDER BY date,model) FROM days d),'[]'),
+ 'days', coalesce(json_agg(json_build_object(
+    'date', date, 'model', model, 'requestCount', requests,
+    'totalTokens', tokens, 'costUsd', cost, 'cacheWriteUsd', write_cost) ORDER BY date,model),'[]'),
  'decomposition', json_build_object(
-    'input', coalesce(sum((breakdown->>'input')::numeric),0),
-    'output', coalesce(sum((breakdown->>'output')::numeric),0),
-    'cacheRead', coalesce(sum((breakdown->>'cacheRead')::numeric),0),
-    'cacheWrite', coalesce(sum((breakdown->>'cacheWrite')::numeric),0)),
- 'recentCalls', coalesce((SELECT json_agg(c) FROM recent c),'[]'))
-FROM events`, r.PathValue("uid"), now, since, first, window).Scan(&result)
+    'input', coalesce(sum(input_cost),0), 'output', coalesce(sum(output_cost),0),
+    'cacheRead', coalesce(sum(read_cost),0), 'cacheWrite', coalesce(sum(write_cost),0)),
+ 'recentCalls', coalesce((SELECT json_agg(to_jsonb(c) - 'seq' ORDER BY c.at DESC,c.seq DESC) FROM recent c),'[]'))
+FROM days`, r.PathValue("uid"), now, since, first, window).Scan(&result)
 		if err != nil {
 			directoryFailure(w, err)
 			return
