@@ -326,7 +326,7 @@ func (h PostgresHandoff) Prepare(ctx context.Context, stage, landing string) err
 
 // VerifyRetainedAgent checks the detached local identity without exporting
 // or opening it for writes. The full incoming roster is broker-authorized.
-func (h PostgresHandoff) VerifyRetainedAgent(ctx context.Context, root, id string) error {
+func (h PostgresHandoff) VerifyRetainedAgent(ctx context.Context, root, landing, id string) error {
 	rows, err := h.roster()
 	if err != nil || rows[id].AgentID != id || id == "" {
 		return errHandoff
@@ -337,8 +337,51 @@ func (h PostgresHandoff) VerifyRetainedAgent(ctx context.Context, root, id strin
 	}
 	stores, err := findPortableAgentStores(sources)
 	file := runtimerestore.AgentStorePath(root, id)
+	if err == nil && len(stores) == 0 {
+		// Isolated prelaunch can move the standalone anchor out of the
+		// retained agent before the transfer. Never trust historical
+		// backups. Require an inert tree and the broker-matched identity
+		// from the current private landing. The old files stay journaled.
+		if err := detachedAgentTree(ctx, root, id); err != nil {
+			return err
+		}
+		incoming := runtimerestore.AgentStorePath(landing, id)
+		for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+			if _, err := os.Lstat(incoming + suffix); !errors.Is(err, os.ErrNotExist) {
+				return errHandoff
+			}
+		}
+		return h.verify(ctx, landing, incoming, rows[id])
+	}
 	if err != nil || len(stores) != 1 || stores[0].AgentID != id || filepath.Join(stores[0].SourceAgentDir, agentStoreBasename) != file || !closedAnchor(file) {
 		return errHandoff
 	}
 	return h.verify(ctx, root, file, rows[id])
+}
+
+func detachedAgentTree(ctx context.Context, root, id string) error {
+	dir := filepath.Join(root, "agents", id)
+	if info, err := os.Lstat(filepath.Join(dir, "agent")); err != nil || !info.IsDir() {
+		return errHandoff
+	}
+	return filepath.WalkDir(dir, func(_ string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		name := strings.ToLower(entry.Name())
+		if strings.HasSuffix(name, ".sqlite") || strings.Contains(name, ".sqlite-") {
+			return errHandoff
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() || info.Sys().(*syscall.Stat_t).Nlink != 1 {
+			return errHandoff
+		}
+		return nil
+	})
 }
