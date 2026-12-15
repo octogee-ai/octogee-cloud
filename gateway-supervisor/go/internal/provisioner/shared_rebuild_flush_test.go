@@ -41,6 +41,9 @@ func TestSharedRebuildFlush(t *testing.T) {
 	if err := os.WriteFile(sysconfig.StatusPath(root), []byte(`{"acceptedCommit":"`+strings.Repeat("c", 40)+`"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(root, "openclaw.json"), []byte(`{"agents":{"entries":{"octogee-alice-coach":{},"octogee-bob-coach":{}}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
 	pub, key := testEd25519Pair(t)
 
 	for _, tc := range []struct {
@@ -77,6 +80,7 @@ func TestSharedRebuildFlush(t *testing.T) {
 				PersistProjects: step("files"), SyncBlobs: step("blobs"),
 			}
 			m := &MigrationHTTPState{PublicKey: pub, GatewayID: deps.GatewayID, FlushLocalState: CreateFleetControllerRequestedFlush(deps)}
+			m.Lifecycle = NewLifecycleService(deps.GatewayID, deps.GatewayClass, root, false, "", nil, nil, NewRuntimeTracker(), deps.LookupEnv, nil)
 			got := signedTransferCall(t, key)(m, "flush", map[string]any{"migrationId": "mig-test", "slug": tc.slug, "reason": tc.reason}, tc.status)
 			commit, _ := got["systemConfigCommit"].(string)
 			if got["ok"] != (tc.status == 200) || commit != tc.commit || got["workspaceCheckpoint"] != nil {
