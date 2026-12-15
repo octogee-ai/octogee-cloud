@@ -15,6 +15,7 @@ const (
 	SharedInstallationUnknown SharedInstallationStatus = iota
 	SharedInstallationVerified
 	SharedInstallationDrifted
+	SharedInstallationChartDrifted
 )
 
 type releaseDecision struct {
@@ -103,6 +104,16 @@ func (s *fleetSnapshot) publishReleases(ctx context.Context, deps *ServerDeps) {
 				summary["installedPayloadHash"] = latestHash
 			case SharedInstallationDrifted:
 				summary["installedPayloadHash"] = nil
+			case SharedInstallationChartDrifted:
+				// The scaler reads ordinary Fleet state, then compares the pinned
+				// policy target itself. Keep unknown observations absent and leave
+				// the platform bootstrap (no target) selection unchanged.
+				if s.target == nil && s.canPlanSharedChartReplacement(root, payload) {
+					summary["installedPayloadHash"] = nil
+				} else if s.target != nil && s.decisions[id].State == "current" && latestHash == s.target.PayloadHash {
+					summary["installedPayloadHash"] = nil
+					s.decisions[id] = observe("pending", "Shared chart replacement required")
+				}
 			}
 		}
 		if s.target != nil && s.decisions[id].State == "current" && summary["installedPayloadHash"] != s.target.PayloadHash {
@@ -213,6 +224,26 @@ func (s *fleetSnapshot) prewarmBackoff(root platformstate.GatewayRoot, owner pla
 	return next
 }
 
+func (s *fleetSnapshot) canPlanSharedChartReplacement(root platformstate.GatewayRoot, payload map[string]any) bool {
+	// Full snapshots include active rollout operations and runtime observations.
+	if !s.want("gateways") || root.LatestRelease != root.DesiredRelease || !s.sharedServingRelease(root, payload) {
+		return false
+	}
+	for _, op := range s.operations {
+		if op.Kind == "rollout" && (ptrStringValue(op.GatewayID) == root.GatewayID || op.Input["gatewayId"] == root.GatewayID) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *fleetSnapshot) sharedServingRelease(root platformstate.GatewayRoot, payload map[string]any) bool {
+	rt := s.runtimes[root.GatewayID]
+	tag := asString(payload["imageTag"])
+	ref, _, _ := strings.Cut(tag, "@")
+	return ReadyForPlacement(&root, rt, s.now) && (rt.Heartbeat["version"] == tag || rt.Heartbeat["version"] == ref) && rt.Helm["imageTag"] == tag
+}
+
 func (s *fleetSnapshot) assessment(root platformstate.GatewayRoot, w releaseWork) releaseDecision {
 	id := root.GatewayID
 	if root.RuntimeRestartFence != nil || root.RetirementClaim != nil {
@@ -241,9 +272,7 @@ func (s *fleetSnapshot) assessment(root platformstate.GatewayRoot, w releaseWork
 		if live.PayloadHash != s.target.PayloadHash {
 			return observe("pending", "Shared pool replacement required")
 		}
-		tag := asString(live.Payload["imageTag"])
-		ref, _, _ := strings.Cut(tag, "@")
-		if !ReadyForPlacement(&root, rt, s.now) || rt.Heartbeat["version"] != tag && rt.Heartbeat["version"] != ref || rt.Helm["imageTag"] != tag {
+		if !s.sharedServingRelease(root, live.Payload) {
 			return blocked("Shared runtime is not serving its live release")
 		}
 		return observe("current", "Shared release and installed software verified")

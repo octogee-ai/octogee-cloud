@@ -211,7 +211,7 @@ func (s *fleetSnapshot) read(ctx context.Context, tx *platformstate.Store) error
 			s.body["runtimes"] = runtimes
 		}
 	}
-	needActive := s.target != nil || s.sections != nil && s.want("gateways") || s.want("migrations")
+	needActive := s.target != nil || s.want("gateways") || s.want("migrations")
 	active := []string{"pending", "running"}
 	if needActive {
 		s.operations, err = tx.Journal.ListOperationsByStatus(ctx, active)
