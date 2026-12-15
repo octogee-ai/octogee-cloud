@@ -226,6 +226,32 @@ func copyTree(t *testing.T, from, to string) {
 	}
 }
 
+func fileTimes(t *testing.T, root string) string {
+	t.Helper()
+	var out strings.Builder
+	for _, rel := range []string{"customers/alice", "git-metadata/alice"} {
+		err := filepath.WalkDir(filepath.Join(root, rel), func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			name, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(&out, "%s %d\n", name, info.ModTime().UnixNano())
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return out.String()
+}
+
 func sameTree(t *testing.T, a, b string) {
 	t.Helper()
 	for _, rel := range []string{"customers/alice", "git-metadata/alice"} {
@@ -234,6 +260,9 @@ func sameTree(t *testing.T, a, b string) {
 		if errA != nil || errB != nil || x != y {
 			t.Fatalf("%s differs: %v %v", rel, errA, errB)
 		}
+	}
+	if fileTimes(t, a) != fileTimes(t, b) {
+		t.Fatal("modification times differ")
 	}
 }
 
@@ -289,12 +318,12 @@ func TestFinalTransferSendsOnlyWhatChangedSincePreCopy(t *testing.T) {
 		copyTree(t, filepath.Join(src, "customers/alice"), filepath.Join(m.OpenClawDir, "customers/alice"))
 		copyTree(t, filepath.Join(src, "git-metadata/alice"), filepath.Join(m.OpenClawDir, "git-metadata/alice"))
 		proof := recordPreCopy(t, m, transferScope{"mig", "alice", "pre"})
-		return m, proof.Workspace + proof.Git
+		return m, proof.Workspace + proof.Git + fileTimes(t, m.OpenClawDir)
 	}
 	unchanged := func(t *testing.T, m *MigrationHTTPState, want string) {
 		t.Helper()
 		proof, err := m.preCopyReceipt(ctx, m.OpenClawDir, transferScope{"mig", "alice", "pre"})
-		if err != nil || proof.Workspace+proof.Git != want {
+		if err != nil || proof.Workspace+proof.Git+fileTimes(t, m.OpenClawDir) != want {
 			t.Fatal("final transfer changed the pre-copy", err)
 		}
 	}
@@ -316,6 +345,10 @@ func TestFinalTransferSendsOnlyWhatChangedSincePreCopy(t *testing.T) {
 		}
 	}
 	if err := os.Chmod(filepath.Join(workspace, "d04/f0004.bin"), 0640); err != nil {
+		t.Fatal(err)
+	}
+	touched := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(filepath.Join(workspace, "d07/f0007.bin"), touched, touched); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Remove(filepath.Join(workspace, "d05/f0005.bin")); err != nil {
@@ -345,4 +378,30 @@ func TestFinalTransferSendsOnlyWhatChangedSincePreCopy(t *testing.T) {
 		}
 		unchanged(t, m, before)
 	})
+}
+
+func TestFinalReceiveRemovesAStageLeftByACrash(t *testing.T) {
+	if _, err := os.Stat(rsyncBin); err != nil {
+		t.Skip("requires rsync")
+	}
+	m := basisTarget(t)
+	root := m.OpenClawDir
+	writeTree(t, root, map[string]string{"customers/alice/notes/a.md": "a", ".migration-receive-crashed/customers/alice/partial": "partial"})
+	if err := os.Link(filepath.Join(root, "customers/alice/notes/a.md"), filepath.Join(root, ".migration-receive-crashed/customers/alice/a.md")); err != nil {
+		t.Fatal(err)
+	}
+	bind := netip.MustParseAddrPort("127.0.0.1:0")
+	if err := m.startReceive(finalRequest("mig"), bind, bind.Addr()); err != nil {
+		t.Fatal(err)
+	}
+	defer m.receiving.close()
+	if _, err := os.Lstat(filepath.Join(root, ".migration-receive-crashed")); !os.IsNotExist(err) {
+		t.Fatal("a stage left by a crash survived the next final attempt", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, "customers/alice/notes/a.md")); err != nil || string(data) != "a" {
+		t.Fatal("removing the stale stage changed the pre-copy", err)
+	}
+	if _, err := os.Stat(m.receiving.stage); err != nil {
+		t.Fatal(err)
+	}
 }

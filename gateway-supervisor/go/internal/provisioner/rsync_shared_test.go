@@ -270,6 +270,14 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 	}
 	cred := transferCredentials{"fixture", "fixture"}
 	bind := netip.MustParseAddrPort("127.0.0.1:0")
+	preCopy := filepath.Join(t.TempDir(), "IDENTITY.md")
+	original, err := os.Stat(filepath.Join(src, identityPath))
+	check(err)
+	check(os.WriteFile(preCopy, []byte("original"), original.Mode().Perm()))
+	check(os.Chtimes(preCopy, original.ModTime(), original.ModTime()))
+	basis := filepath.Join(received, sourcetransferstage.ReceiveBasis, identityPath)
+	check(os.MkdirAll(filepath.Dir(basis), 0700))
+	check(os.Link(preCopy, basis))
 	listener, err := openTransfer(t.TempDir(), received, bind, bind.Addr(), cred)
 	check(err)
 	defer listener.stop()
@@ -281,10 +289,24 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
+	check(os.RemoveAll(filepath.Join(received, sourcetransferstage.ReceiveBasis)))
+	linked, err := os.Stat(filepath.Join(received, identityPath))
+	check(err)
+	before, err := os.Stat(preCopy)
+	check(err)
+	if !os.SameFile(linked, before) {
+		t.Fatal("unchanged file was not linked from the pre-copy")
+	}
 	epoch := int64(1)
 	custody := sourcetransferstage.IdentityCustody{MigrationID: scope.migration, UID: "u1", GatewayID: "src", PodUID: "pod-src", Epoch: &epoch}
 	target, err := to.stageSharedTarget(ctx, scope, received, landing, custody)
 	check(err)
+	if after, err := os.Stat(preCopy); err != nil || !os.SameFile(after, before) || after.Mode() != before.Mode() || !after.ModTime().Equal(before.ModTime()) || after.Size() != before.Size() {
+		t.Fatal("staging the received tree changed the linked pre-copy", err)
+	}
+	if raw, err := os.ReadFile(preCopy); err != nil || string(raw) != "original" {
+		t.Fatal("staging the received tree wrote through the linked pre-copy", err)
+	}
 	for name, want := range map[string]string{identityPath: "original", "git-metadata/alice/workspace.git/HEAD": "ref: refs/heads/main"} {
 		if raw, err := os.ReadFile(filepath.Join(landing, name)); err != nil || string(raw) != want {
 			t.Fatalf("landed %s: %v %q", name, err, raw)

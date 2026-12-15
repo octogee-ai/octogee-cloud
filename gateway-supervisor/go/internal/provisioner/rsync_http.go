@@ -17,6 +17,8 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
 )
 
+const finalStagePrefix = ".migration-receive-"
+
 type transferScope struct{ migration, slug, mode string }
 type transferRequest struct {
 	transferScope
@@ -214,15 +216,9 @@ func (m *MigrationHTTPState) startReceive(p transferRequest, bind netip.AddrPort
 	}
 	stage := filepath.Join(tmp, "stage")
 	if p.mode == "final" {
-		stage, err = os.MkdirTemp(m.OpenClawDir, ".migration-receive-")
+		stage, err = m.finalStage(p.transferScope)
 	} else {
 		err = os.Mkdir(stage, 0700)
-	}
-	if err == nil && p.mode == "final" {
-		err = os.Mkdir(filepath.Join(stage, sourcetransferstage.ReceiveBasis), 0700)
-		if err == nil {
-			m.syncFailure("basis", m.linkPreCopy(p.transferScope, filepath.Join(stage, sourcetransferstage.ReceiveBasis)))
-		}
 	}
 	var listener *transferListener
 	if err == nil {
@@ -230,7 +226,7 @@ func (m *MigrationHTTPState) startReceive(p transferRequest, bind netip.AddrPort
 	}
 	if err != nil {
 		_ = os.RemoveAll(tmp)
-		if stage != filepath.Join(tmp, "stage") {
+		if p.mode == "final" && stage != "" {
 			_ = os.RemoveAll(stage)
 		}
 		return err
@@ -565,7 +561,28 @@ func (m *MigrationHTTPState) sessionCurrent(ctx context.Context, s *rsyncImportS
 	return s.finalClaim != nil && m.targetTransferAllowed(ctx, s.transferScope, *s.finalClaim) && m.stillCurrent(s.transferScope, false, *s.finalClaim)(ctx) == nil
 }
 
-// Only this move's own pre-copy, proven by its receipt, can serve as a basis.
+func (m *MigrationHTTPState) finalStage(scope transferScope) (string, error) {
+	stale, err := filepath.Glob(filepath.Join(m.OpenClawDir, finalStagePrefix+"*"))
+	if err != nil {
+		return "", err
+	}
+	for _, dir := range stale {
+		if err := os.RemoveAll(dir); err != nil {
+			return "", err
+		}
+	}
+	stage, err := os.MkdirTemp(m.OpenClawDir, finalStagePrefix)
+	if err != nil {
+		return "", err
+	}
+	basis := filepath.Join(stage, sourcetransferstage.ReceiveBasis)
+	if err := os.Mkdir(basis, 0700); err != nil {
+		return stage, err
+	}
+	m.syncFailure("basis", m.linkPreCopy(scope, basis))
+	return stage, nil
+}
+
 func (m *MigrationHTTPState) linkPreCopy(scope transferScope, basis string) error {
 	file, err := publicationFile(m.OpenClawDir, scope.slug, "pre.json")
 	if err != nil {

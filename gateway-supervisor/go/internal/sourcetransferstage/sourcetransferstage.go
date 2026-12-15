@@ -1129,8 +1129,6 @@ func deferredProjectPlaceholderPaths(stateDir, slug string) ([]string, error) {
 	return out, nil
 }
 
-// ReceiveBasis is where a final receiver links the target's own pre-copy.
-// Rsync reads it as a delta basis and never writes through it.
 const ReceiveBasis = ".octogee-basis"
 
 // RsyncTransferOptions returns fixed flags shared by the native and staged senders.
