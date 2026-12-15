@@ -48,11 +48,12 @@ func TestPostgresFailingRebuildRollbackBacksOff(t *testing.T) {
 	for range 720 {
 		listed, err := db.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
 		check(err)
-		if len(selectOperations(listed, clock.UnixMilli())) == 1 {
+		selected := len(selectOperations(listed, clock.UnixMilli())) == 1
+		if selected {
 			attempts++
 		}
-		if err := d.operationTick(ctx); err == nil {
-			t.Fatal("the rollback fixture advanced")
+		if err := d.operationTick(ctx); selected == (err == nil) {
+			t.Fatalf("selected %v, tick error %v", selected, err)
 		}
 		clock = clock.Add(5 * time.Second)
 	}
