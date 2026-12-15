@@ -514,3 +514,53 @@ func TestPostgresBuilderMoveReadFollowsAReleasedManualAllocation(t *testing.T) {
 		})
 	}
 }
+
+func TestPostgresBuilderMoveReadMarksAPodBackedTarget(t *testing.T) {
+	f := builderCutoverDB(t)
+	vm := map[string]any{"instanceId": "1", "status": "RUNNING", "instanceName": "vm", "zone": "z"}
+	for _, b := range []struct {
+		name     string
+		registry map[string]any
+		want     bool
+	}{
+		{"cluster", map[string]any{"runtime": "cluster"}, true},
+		{"missing", nil, false},
+		{"without-runtime", map[string]any{}, false},
+		{"vm-runtime", map[string]any{"runtime": "gce-vm"}, false},
+		{"cluster-with-vm", map[string]any{"runtime": "cluster", "vm": vm}, false},
+		{"cluster-with-vm-instance", map[string]any{"runtime": "cluster", "vmInstance": map[string]any{"replicas": 1}}, false},
+	} {
+		t.Run(b.name, func(t *testing.T) {
+			c := f.build(t, "activate", "lease", "", nil)
+			if b.registry != nil {
+				rt := map[string]any{"gatewayId": c.iso, "release": 1, "lifecycle": "serving", "createdAt": 100, "helm": map[string]any{}, "heartbeat": map[string]any{}, "lastError": map[string]any{}}
+				maps.Copy(rt, b.registry)
+				f.check(f.db.FleetRegistry.Create(f.ctx, rt))
+			}
+			c.stageTo("quiesced")
+			if got := c.readAccepts(t).TargetPodBacked; got != b.want {
+				t.Fatalf("pod-backed target %v, want %v", got, b.want)
+			}
+		})
+	}
+}
+
+func TestPostgresBuilderMoveReadAcceptsAnActiveLeaseOnlyAfterTheCommit(t *testing.T) {
+	f := builderCutoverDB(t)
+	for _, stage := range []string{"quiesced", "committed"} {
+		t.Run(stage, func(t *testing.T) {
+			c := f.build(t, "activate", "lease", "", nil)
+			c.stageTo(stage)
+			u, err := f.db.Users.Get(f.ctx, c.uid)
+			f.check(err)
+			lease := maps.Clone(map[string]any(u.ActivationLease))
+			lease["status"] = "active"
+			c.setLease(lease)
+			if stage == "committed" {
+				c.readAccepts(t)
+			} else {
+				c.readRefuses(t, builderReadScope)
+			}
+		})
+	}
+}
