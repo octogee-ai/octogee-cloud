@@ -9,7 +9,6 @@ import (
 	"maps"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -674,6 +673,7 @@ type FlushDeps struct {
 	LookupEnv       func(string) string
 	PersistProjects func(context.Context, string) error
 	CheckpointWS    func(context.Context, string) error
+	SyncPath        func(context.Context, string) error
 	SyncBlobs       func(context.Context, string) error
 	Log             func(string)
 }
@@ -690,10 +690,12 @@ func CreateFleetControllerRequestedFlush(deps FlushDeps) func(ctx context.Contex
 		}
 		sharedDurable := reason == "shared-durable-rebuild" && !deps.Isolated
 		var syncSystemConfig func(context.Context) (string, error)
-		if !nativeReturn && deps.BuilderSlug != "" {
+		// A Shared rebuild verifies the per-user remote revision initialized by
+		// Fleet. Ordinary Shared flushes have no durable config step.
+		if !nativeReturn && (sharedDurable || deps.BuilderSlug != "") {
 			syncSystemConfig = func(callCtx context.Context) (string, error) {
-				if sharedDurable || !deps.Isolated {
-					head, err := readDurableSystemConfigHead(deps.OpenClawDir, slug)
+				if !deps.Isolated {
+					head, err := sysconfig.ReadDurableSystemConfigHeadForSlug(slug, sysconfig.AuditOptions{OpenClawDir: deps.OpenClawDir, LookupEnv: deps.LookupEnv})
 					if err != nil {
 						return "", err
 					}
@@ -749,7 +751,7 @@ func CreateFleetControllerRequestedFlush(deps FlushDeps) func(ctx context.Contex
 			if strictWorkspace && pFn == nil {
 				return errors.New("Builder workspace checkpoint is unavailable")
 			}
-			return prestopflush.FlushUserFiles(callCtx, deps.OpenClawDir, slug, pFn, nil)
+			return prestopflush.FlushUserFiles(callCtx, deps.OpenClawDir, slug, pFn, deps.SyncPath)
 		}
 		var blobFn func(context.Context) error
 		if deps.SyncBlobs != nil {
@@ -778,19 +780,6 @@ func CreateFleetControllerRequestedFlush(deps FlushDeps) func(ctx context.Contex
 		}
 		return out, nil
 	}
-}
-
-func readDurableSystemConfigHead(openclawDir, slug string) (string, error) {
-	status := sysconfig.ReadFullStatus(openclawDir)
-	if commit, _ := status["acceptedCommit"].(string); commit != "" {
-		return commit, nil
-	}
-	repoDir := filepath.Join(openclawDir, "system_config")
-	out, err := exec.Command("git", "-C", repoDir, "rev-parse", "HEAD").Output()
-	if err != nil {
-		return "", fmt.Errorf("unable to read durable system config head for %s: %w", slug, err)
-	}
-	return strings.TrimSpace(string(out)), nil
 }
 
 type RuntimeTracker struct {
