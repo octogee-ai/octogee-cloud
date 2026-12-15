@@ -349,6 +349,9 @@ func (s *fleetSnapshot) assessment(root platformstate.GatewayRoot, w releaseWork
 		if asString(owner.Home.HomeDisk["id"]) == "" || asString(rt.VM["instanceId"]) == "" {
 			return blocked("Retained VM or home disk identity is unavailable")
 		}
+		if strings.HasPrefix(root.Allocation.LeaseID, "operator-") {
+			return observe("deferred", "Operator allocation requires a paired move")
+		}
 		return releaseDecision{"pending", "prewarm", "Empty retained guest needs an in-place installation", 0}
 	}
 	if rows[0].GatewayID != id {

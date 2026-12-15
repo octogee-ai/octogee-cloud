@@ -65,6 +65,11 @@ func (p prewarmAdmission) enqueue(ctx context.Context, tx *platformstate.Store, 
 	if !ParkedCandidate(root, owner, uid) {
 		return refuse("parked owner, allocation or home custody changed")
 	}
+	// A Shared placement can revert to cowboy while the parked allocation
+	// remains reserved for the paired prewarm created by isolatedPlan.commit.
+	if strings.HasPrefix(root.Allocation.LeaseID, "operator-") {
+		return refuse("Operator allocation requires a paired move")
+	}
 	if p.environment {
 		durable, err := HasDurableSelection(ctx, tx, uid)
 		if err != nil {
