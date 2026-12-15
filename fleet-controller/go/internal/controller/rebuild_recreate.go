@@ -11,17 +11,17 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 )
 
-type rollbackFact struct{ text string }
+type readableFact struct{ text string }
 
-func (e *rollbackFact) Error() string { return e.text }
+func (e *readableFact) Error() string { return e.text }
 
 var (
-	errSourceUnreadable   = &rollbackFact{"original Builder guest could not be read; the rollback retries"}
-	errSourceNameHeld     = &rollbackFact{"original Builder guest still exists or another instance holds its name"}
-	errSourceHomeUnproven = &rollbackFact{"original Builder guest is gone but its home disk is missing, attached or unverified"}
-	errSourceImage        = &rollbackFact{"recorded boot image for the original Builder home is unavailable; choose no other image"}
-	errSourceCreate       = &rollbackFact{"original Builder guest could not be recreated on its home disk; the rollback retries"}
-	errSourceUnrecorded   = &rollbackFact{"a guest on the original Builder home does not match this rollback's recreation; an operator must review it"}
+	errSourceUnreadable   = &readableFact{"original Builder guest could not be read; the rollback retries"}
+	errSourceNameHeld     = &readableFact{"original Builder guest still exists or another instance holds its name"}
+	errSourceHomeUnproven = &readableFact{"original Builder guest is gone but its home disk is missing, attached or unverified"}
+	errSourceImage        = &readableFact{"recorded boot image for the original Builder home is unavailable; choose no other image"}
+	errSourceCreate       = &readableFact{"original Builder guest could not be recreated on its home disk; the rollback retries"}
+	errSourceUnrecorded   = &readableFact{"a guest on the original Builder home does not match this rollback's recreation; an operator must review it"}
 )
 
 // The original name must stay vacant unless the verified replacement

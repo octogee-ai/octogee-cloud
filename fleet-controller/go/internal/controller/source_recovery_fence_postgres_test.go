@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -50,11 +51,15 @@ func TestPostgresSourceRecoveryEndsWhenItsPodIsReplaced(t *testing.T) {
 	check(err)
 	payload := resolved.Payload
 
-	// Only the discovery probe answers; any other cluster command fails.
 	bin := t.TempDir()
-	reply, err := json.Marshal(map[string]any{"version": 1, "podUid": "pod-1", "agentIds": []string{agent}})
-	check(err)
-	check(os.WriteFile(filepath.Join(bin, "kubectl"), []byte("#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = exec ] && { cat >/dev/null; echo '"+string(reply)+"'; exit 0; }; done\nexit 1\n"), 0o700))
+	replyFile, patchLog := filepath.Join(bin, "reply"), filepath.Join(bin, "patches")
+	answer := func(pod string) {
+		reply, err := json.Marshal(map[string]any{"version": 1, "podUid": pod, "agentIds": []string{agent}})
+		check(err)
+		check(os.WriteFile(replyFile, append(reply, '\n'), 0o600))
+	}
+	answer("pod-1")
+	check(os.WriteFile(filepath.Join(bin, "kubectl"), []byte("#!/bin/sh\nif [ \"$3\" = patch ]; then printf '%s\\t%s\\n' \"$4\" \"$8\" >> "+patchLog+"; exit 0; fi\nfor a in \"$@\"; do [ \"$a\" = exec ] && { while IFS= read -r l; do :; done; while IFS= read -r l; do printf '%s\\n' \"$l\"; done < "+replyFile+"; exit 0; }; done\nexit 1\n"), 0o700))
 	t.Setenv("PATH", bin)
 
 	check(db.Gateways.CreateRoot(ctx, recoveryMap{"gatewayId": gw, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "draining", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
@@ -145,23 +150,143 @@ func TestPostgresSourceRecoveryEndsWhenItsPodIsReplaced(t *testing.T) {
 	workload.set(func(w *sharedGatewayWorkload) { w.listFails, w.surging = false, true })
 	rounds(6)
 	held("a surge pod")
-	workload.set(func(w *sharedGatewayWorkload) { w.surging, w.paused, w.podUID = false, true, "pod-2" })
-	rounds(6)
-	held("a replaced pod under a paused deployment")
-
-	workload.set(func(w *sharedGatewayWorkload) { w.paused = false })
+	workload.set(func(w *sharedGatewayWorkload) { w.surging, w.podUID = false, "pod-2" })
 	started := clock
 	rounds(1)
 	op, root := read()
 	supersede, _ := call(`{"sourceSha":"` + sha + `","supersedeRecoveryId":"` + recovery + `"}`)
 	t.Logf("after %s: recovery status=%s error=%q; fence held=%v; supersede=%d; kubernetes writes=%d", clock.Sub(started), op.Status, ptrString(op.Error), root.RuntimeRestartFence != nil, supersede, workload.mutations)
-	if op.Status != "failed" || ptrString(op.Error) != "source recovery pod was replaced before the repair changed it; request a new recovery" || op.CompletedAt == nil || *op.CompletedAt > started.Add(10*time.Minute).UnixMilli() {
+	if op.Status != "failed" || ptrString(op.Error) != errSourcePodReplaced || op.CompletedAt == nil || *op.CompletedAt > started.Add(10*time.Minute).UnixMilli() {
 		t.Fatalf("source recovery for a replaced pod did not fail with its reason on the next tick: %s %v", op.Status, op.Error)
 	}
 	if root.RuntimeRestartFence != nil {
 		t.Fatalf("failed source recovery still fences the gateway: %v", root.RuntimeRestartFence)
 	}
-	if code, out := call(`{"sourceSha":"` + sha + `"}`); code != 202 {
+	code, out = call(`{"sourceSha":"` + sha + `"}`)
+	if code != 202 {
 		t.Fatalf("a new source recovery was refused: %d %v", code, out)
+	}
+	testSourceRecoveryReplacedAfterPin(t, db, d, workload, textField(out, "operationId"), original, patchLog, answer, call, rounds, sha)
+}
+
+func testSourceRecoveryReplacedAfterPin(t *testing.T, db *platformstate.Store, d *deploymentReconciler, workload *sharedGatewayWorkload, recovery string, original recoveryMap, patchLog string, answer func(string), call func(string) (int, recoveryMap), rounds func(int), sha string) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	gw := workload.gw
+	applied := 0
+	apply := func() int {
+		data, err := os.ReadFile(patchLog)
+		if os.IsNotExist(err) {
+			return 0
+		}
+		check(err)
+		lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+		for _, line := range lines[applied:] {
+			kind, raw, _ := strings.Cut(line, "\t")
+			var ops []recoveryMap
+			check(json.Unmarshal([]byte(raw), &ops))
+			workload.set(func(w *sharedGatewayWorkload) {
+				target := map[string]*recoveryMap{"replicaset": &w.rsImages, "deployment": &w.depImages, "pod": &w.podImages}[kind]
+				for _, op := range ops {
+					path := textField(op, "path")
+					if op["op"] != "replace" && op["op"] != "add" {
+						continue
+					}
+					if path == "/spec/paused" {
+						w.paused = op["value"] == true
+						continue
+					}
+					next := maps.Clone(*target)
+					if next == nil {
+						next = maps.Clone(w.images)
+					}
+					next[[]string{"gateway", "gateway-edge"}[int(path[len(path)-7]-'0')]] = op["value"]
+					*target = next
+				}
+			})
+		}
+		applied = len(lines)
+		return applied
+	}
+	tick := func() {
+		t.Helper()
+		rounds(1)
+		apply()
+	}
+	read := func(id string) (*platformstate.OperationRecord, recoveryMap) {
+		t.Helper()
+		op, err := db.Journal.GetOperation(ctx, id)
+		check(err)
+		root, err := db.Gateways.GetRoot(ctx, gw)
+		check(err)
+		return op, root.RuntimeRestartFence
+	}
+	pinned := func(id, pod string) recoveryMap {
+		t.Helper()
+		answer(pod)
+		for range 12 {
+			tick()
+			if _, f := read(id); f["installedImage"] != nil {
+				if !workload.paused || nestedMap(nestedMap(f, "target"), "podUid") != nil && nestedMap(f, "target")["podUid"] != pod {
+					t.Fatal("pinned the wrong pod")
+				}
+				return f
+			}
+		}
+		op, f := read(id)
+		data, _ := os.ReadFile(patchLog)
+		t.Fatalf("source recovery never installed its image: %s %v %v %v log=%s paused=%v", op.Status, f["installedImage"], op.AttemptHistory, op.NextAttemptAt, data, workload.paused)
+		return nil
+	}
+	same := func(a, b recoveryMap) bool {
+		return a["gateway"] == b["gateway"] && a["gateway-edge"] == b["gateway-edge"]
+	}
+
+	f := pinned(recovery, "pod-2")
+	repaired := nestedMap(nestedMap(f, "target"), "images")
+	if same(repaired, original) || !same(workload.rsImages, repaired) || !same(workload.podImages, repaired) {
+		t.Fatal("the pin did not install the repair images")
+	}
+	workload.set(func(w *sharedGatewayWorkload) { w.podUID, w.podImages = "pod-3", maps.Clone(w.rsImages) })
+	for range 8 {
+		tick()
+		if op, _ := read(recovery); op.Status != "running" {
+			break
+		}
+	}
+	op, fence := read(recovery)
+	if op.Status != "failed" || ptrString(op.Error) != errSourcePodReplaced || fence != nil || workload.paused || !same(workload.rsImages, original) || !same(workload.depImages, original) || !same(workload.podImages, original) || workload.mutations != 0 {
+		t.Fatalf("a recovery whose pod was replaced before its doctor ran did not restore and end: %s %v fence=%v paused=%v images=%v/%v/%v", op.Status, ptrString(op.Error), fence, workload.paused, workload.rsImages, workload.depImages, workload.podImages)
+	}
+
+	code, out := call(`{"sourceSha":"` + sha + `"}`)
+	if code != 202 {
+		t.Fatalf("a new source recovery was refused after the restore: %d %v", code, out)
+	}
+	recovery = textField(out, "operationId")
+	f = pinned(recovery, "pod-3")
+	started := maps.Clone(f)
+	doctor := maps.Clone(nestedMap(f, "doctor"))
+	doctor["startedAt"], doctor["releaseKey"] = d.now().UnixMilli(), "fixture"
+	started["doctor"] = doctor
+	check(db.Gateways.CompareAndSetRuntimeRestartFence(ctx, gw, f, started))
+	workload.set(func(w *sharedGatewayWorkload) { w.podUID, w.podImages = "pod-4", maps.Clone(w.rsImages) })
+	writes := apply()
+	for range 6 {
+		tick()
+	}
+	op, fence = read(recovery)
+	history := op.AttemptHistory
+	last := recoveryMap{}
+	if len(history) > 0 {
+		last, _ = history[len(history)-1].(recoveryMap)
+	}
+	if op.Status != "running" || fence["attemptId"] != recovery || apply() != writes || !workload.paused || last["error"] != errSourceDoctorStarted.Error() {
+		t.Fatalf("a recovery whose doctor had started was unwound or not explained: %s fence=%v writes=%d->%d last=%v", op.Status, fence != nil, writes, apply(), last)
 	}
 }

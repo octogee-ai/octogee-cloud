@@ -90,8 +90,8 @@ func failureMessage(kind string, cause error) string {
 	if kind == "migrate-user" && errors.Is(cause, errPrivateCoachPending) {
 		return errPrivateCoachPending.Error()
 	}
-	var fact *rollbackFact
-	if kind == "migrate-user" && errors.As(cause, &fact) {
+	var fact *readableFact
+	if errors.As(cause, &fact) {
 		return fact.Error()
 	}
 	digest := sha256.Sum256([]byte(cause.Error()))
