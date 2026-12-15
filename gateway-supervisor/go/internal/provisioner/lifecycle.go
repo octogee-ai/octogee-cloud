@@ -1239,6 +1239,9 @@ func (l *LifecycleService) ReconcileOnce(ctx context.Context) error {
 		if ctx.Err() != nil {
 			break
 		}
+		if l.holdSharedPublication(ctx, slug) {
+			continue
+		}
 		if err := l.evictSlug(ctx, slug, func() error {
 			if IsMigratingInPinned(l.CustomersDir, slug, MigratingInPinTTLMs, time.Now().UnixMilli()) {
 				return staleSource
