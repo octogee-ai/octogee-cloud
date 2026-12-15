@@ -3,9 +3,13 @@ package provisioner
 import (
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
 )
 
 const giteaToken = `{"username":"chris","token":"t","authorizationHeader":"Bearer t","remoteBaseUrl":"https://git.example.test","expiresAt":4102444800000}`
@@ -121,5 +125,51 @@ func TestAReopenedAccountWithNoPriorSettingIsSentAsADeletion(t *testing.T) {
 		if value, sent := account["enabled"]; !sent || value != nil {
 			t.Fatalf("%s reopen sent %v (present %v), want a JSON null that a merge patch deletes", id, value, sent)
 		}
+	}
+}
+
+func TestASourceResumeThatCannotResolveTheFinalTransferKeepsTheAccountsClosed(t *testing.T) {
+	validReceipt := `{"sourceWorkspaceIdentities":{"migrationId":"mig-1","uid":"u1","gatewayId":"gw-a","podUid":"pod-1","epoch":1}}`
+	for _, tc := range []struct {
+		name    string
+		receipt string
+		final   bool
+	}{
+		{"an unreadable source receipt", `{}`, false},
+		{"a source receipt and no final transfer support", validReceipt, false},
+		{"a source receipt whose detached agents cannot be restored", validReceipt, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := quiescedHarness(t, nil)
+			if status, _ := h.quiesce(); status != http.StatusOK {
+				t.Fatal("quiesce failed")
+			}
+			receipt := filepath.Join(h.dir, ".octogee-migration-activation", "chris", "activation.json")
+			if err := os.MkdirAll(filepath.Dir(receipt), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(receipt, []byte(tc.receipt), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := sourcetransferstage.SourceReceipt(h.dir, "chris"); (err == nil) != (tc.receipt == validReceipt) {
+				t.Fatalf("receipt fixture: %v", err)
+			}
+			if tc.final {
+				h.state.finalCandidate = &finalTransferCandidate{}
+			}
+			if status, body := h.signed("resume", map[string]any{"migrationId": "mig-1", "slug": "chris"}); status != http.StatusConflict {
+				t.Fatalf("resume %d %v, want busy", status, body)
+			}
+			h.enabled(map[string]any{"chris-coach": false, "chris-proj-web": false})
+			if _, err := os.Stat(filepath.Join(h.dir, publicationRoot, "chris", quiescedAccountsFile)); err != nil {
+				t.Fatalf("the quiesce record is gone: %v", err)
+			}
+			if err := os.Remove(receipt); err != nil {
+				t.Fatal(err)
+			}
+			h.state.finalCandidate = nil
+			h.resume()
+			h.enabled(map[string]any{"chris-coach": "unset", "chris-proj-web": "unset"})
+		})
 	}
 }
