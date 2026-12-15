@@ -132,7 +132,13 @@ func ReadSharedCutover(ctx context.Context, tx *platformstate.Store, in HandoffR
 }
 
 func completedTask(task *platformstate.MigrationTransferTask, in HandoffRequest) bool {
-	return !(task == nil || task.Status != "succeeded" || task.CompletedAt == nil || task.StartedAt < in.ClaimStartedAt || *task.CompletedAt < task.StartedAt || task.Error != nil)
+	// The task key is a normalized lookup key. Validate the persisted
+	// receipt as well, including rows written by a previous controller.
+	return task != nil && task.Kind == "gateway-rsync-transfer" && task.Status == "succeeded" &&
+		task.MigrationID == in.MigrationID && task.Slug == in.Slug &&
+		task.SourceGatewayID == in.From && task.TargetGatewayID == in.To &&
+		task.CompletedAt != nil && task.StartedAt >= in.ClaimStartedAt &&
+		*task.CompletedAt >= task.StartedAt && task.Error == nil
 }
 func CommitSharedCutover(ctx context.Context, db *platformstate.Store, in HandoffRequest, now int64) error {
 	return commitSharedCutover(ctx, db, in, now, "")

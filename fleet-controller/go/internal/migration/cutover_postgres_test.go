@@ -416,6 +416,10 @@ func TestPostgresSharedCutover(t *testing.T) {
 		{"refuses a final transfer started before the claim", proofMissing, retask("final", func(task *platformstate.MigrationTransferTask) { task.StartedAt = 100 }, 103, nil)},
 		{"refuses a keys transfer started before the claim", proofMissing, retask("keys", func(task *platformstate.MigrationTransferTask) { task.StartedAt = 100 }, 103, nil)},
 		{"refuses a final transfer completed before it started", proofMissing, retask("final", same, 102, nil)},
+		{"refuses a final transfer to another gateway", proofMissing, retask("final", func(task *platformstate.MigrationTransferTask) { task.TargetGatewayID = "shared-elsewhere" }, 104, nil)},
+		{"refuses a final transfer from another gateway", proofMissing, retask("final", func(task *platformstate.MigrationTransferTask) { task.SourceGatewayID = "shared-elsewhere" }, 104, nil)},
+		{"refuses a final transfer for another slug", proofMissing, retask("final", func(task *platformstate.MigrationTransferTask) { task.Slug = "stranger" }, 104, nil)},
+		{"refuses a final transfer of another kind", proofMissing, retask("final", func(task *platformstate.MigrationTransferTask) { task.Kind = "other-transfer" }, 104, nil)},
 		{"refuses without a schedule transfer", stateIncomplete, func(t *testing.T, m *sharedCutoverMove) {
 			f.sharedCutoverExec(t, "DELETE FROM $schema.schedule_transfers WHERE uid = $1", m.in.UID)
 		}},
@@ -495,6 +499,10 @@ func TestPostgresSharedCutover(t *testing.T) {
 		"refuses a final transfer started before the claim":               "",
 		"refuses a keys transfer started before the claim":                "",
 		"refuses a final transfer completed before it started":            "",
+		"refuses a final transfer to another gateway":                     "",
+		"refuses a final transfer from another gateway":                   "",
+		"refuses a final transfer for another slug":                       "",
+		"refuses a final transfer of another kind":                        "",
 		"refuses without a schedule transfer":                             "",
 		"refuses an already restored schedule transfer":                   "",
 		"refuses an agent store added after the anchors":                  "",
