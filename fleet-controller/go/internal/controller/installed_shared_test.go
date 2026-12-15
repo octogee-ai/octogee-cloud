@@ -50,7 +50,7 @@ func TestInstalledSharedReleaseProof(t *testing.T) {
 		{"new chart missing revision", unknown}, {"new chart mismatched profile", unknown},
 		{"new chart missing replicas", unknown}, {"new chart changed intent", unknown},
 		{"new chart missing receipt", unknown}, {"new chart different runtime intent", unknown},
-		{"new chart missing installed hash", unknown}, {"new chart unpinned edge", unknown},
+		{"new chart missing installed hash", unknown}, {"new chart malformed installed hash", unknown}, {"new chart unpinned edge", unknown},
 		{"new chart no source", unknown}, {"new chart no live observation", unknown},
 		{"new chart no rendered observation", unknown}, {"new chart invalid release hash", unknown},
 		{"new chart live software mismatch", drift}, {"different intent", unknown},
@@ -115,6 +115,15 @@ func TestInstalledSharedReleaseProof(t *testing.T) {
 				runner.obs.SoftwareMatches = nil
 			case "missing observation":
 				runner.obs = nil
+			case "new chart":
+				if confirmedSharedChartChange(opts, runner.obs) {
+					t.Fatal("identical chart was classified as drift")
+				}
+				opts.ChartFingerprint = d.chartFP
+				opts.Replicas = nil
+				if confirmedSharedChartChange(opts, runner.obs) {
+					t.Fatal("missing desired replicas were classified as drift")
+				}
 			case "new chart invalid target":
 				d.chartFP = "unknown"
 			case "new chart missing digest":
@@ -131,6 +140,8 @@ func TestInstalledSharedReleaseProof(t *testing.T) {
 				runner.obs.Instance.SharedRuntimeIntent.Fingerprint = "v1:" + strings.Repeat("a", 64)
 			case "new chart missing installed hash":
 				runner.obs.Instance.ChartFingerprint = ""
+			case "new chart malformed installed hash":
+				runner.obs.Instance.ChartFingerprint = strings.Repeat("g", 64)
 			case "new chart invalid release hash":
 				rel.PayloadHash = "invalid"
 			case "new chart unpinned edge":

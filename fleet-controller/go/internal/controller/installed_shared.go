@@ -39,7 +39,7 @@ func (d *deploymentReconciler) installedSharedRelease(ctx context.Context, root 
 		if status := d.liveSharedSoftware(ctx, inst); status != adminapi.SharedInstallationVerified {
 			return status
 		}
-		if inst.ChartFingerprint != opts.ChartFingerprint && confirmedSharedChartChange(opts, obs) {
+		if confirmedSharedChartChange(opts, obs) {
 			return adminapi.SharedInstallationChartDrifted
 		}
 	}
@@ -55,9 +55,14 @@ func (d *deploymentReconciler) installedSharedRelease(ctx context.Context, root 
 // release. Reconstruct the old receipts with just the chart hash substituted.
 // A changed values overlay or any other intent difference stays unknown.
 func confirmedSharedChartChange(opts helm.UpsertInstanceOpts, obs *helm.SharedInstallationObservation) bool {
+	if obs == nil || obs.SoftwareMatches == nil || !*obs.SoftwareMatches || opts.Replicas == nil {
+		return false
+	}
 	inst := obs.Instance
-	if !digestPattern.MatchString("sha256:"+opts.ChartFingerprint) || !digestPattern.MatchString("sha256:"+obs.ManifestDigest) ||
-		inst.SharedRuntimeIntent.HelmRevision < 1 || inst.Replicas == nil || *inst.Replicas != *opts.Replicas ||
+	if inst.ChartFingerprint == opts.ChartFingerprint || !runtimeProof.MatchString(inst.ChartFingerprint) ||
+		!runtimeProof.MatchString(opts.ChartFingerprint) || !runtimeProof.MatchString(obs.ManifestDigest) ||
+		inst.SharedRuntimeIntent == nil || inst.SharedRuntimeIntent.HelmRevision < 1 ||
+		inst.Replicas == nil || *inst.Replicas != *opts.Replicas ||
 		inst.ServiceAccountName != opts.ServiceAccountName || inst.ImageProfile != opts.ImageProfile ||
 		inst.Profile != opts.Profile || inst.SizingTier != opts.SizingTier {
 		return false
