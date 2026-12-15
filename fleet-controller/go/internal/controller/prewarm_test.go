@@ -783,7 +783,17 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	}
 	freeze()
 	give(409)
-	check(db.Journal.CreateOperation(ctx, map[string]any{"id": "return-proof", "kind": "migrate-user", "origin": "operator", "status": "succeeded", "createdAt": now - 90, "startedAt": now - 80, "cutoverCommittedAt": now - 70, "completedAt": now - 40, "schedulerHandoffReleased": true, "createdBy": "fixture", "inputUid": uid, "input": map[string]any{"uid": uid, "userSlug": "alice", "fromGatewayId": id, "toGatewayId": source}, "output": map[string]any{"returnInstance": "123", "nativeSourcePark": map[string]any{"parked": "suspended"}}, "steps": []any{}}))
+	type record = map[string]any
+	const previous = "shared-before-ship"
+	flushed := func(epoch int) record {
+		return record{"forwardRecovery": record{"schemaVersion": 1, "phase": "source-flushed", "sourceEpoch": epoch}}
+	}
+	check(db.Journal.CreateOperation(ctx, record{
+		"id": "return-proof", "kind": "migrate-user", "origin": "operator", "status": "succeeded", "createdAt": now - 90, "startedAt": now - 80,
+		"cutoverCommittedAt": now - 70, "completedAt": now - 40, "schedulerHandoffReleased": true, "schedulerHandoff": flushed(0),
+		"createdBy": "fixture", "inputUid": uid, "input": record{"uid": uid, "userSlug": "alice", "fromGatewayId": id, "toGatewayId": previous},
+		"output": record{"returnInstance": "123", "nativeSourcePark": record{"parked": "suspended"}}, "steps": []any{},
+	}))
 	check(db.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"status": "complete"}}, nil))
 	// Product releases the operator hold after the owner settles on Shared.
 	// The normal acceptance restore uses --to-isolated without a new hold.
@@ -812,6 +822,24 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	give(409)
 	assertManagement("cowboy")
 	check(db.Journal.PatchOperation(ctx, "return-proof", map[string]any{"output": map[string]any{"returnInstance": "123", "nativeSourcePark": map[string]any{"parked": "suspended"}}}, nil))
+	// A ship drained the return destination while the isolated VM remained
+	// suspended. The current assignment must prove that exact move.
+	drain := adminapi.SharedDrainMove(platformstate.GatewayAssignment{GatewayID: previous, UID: uid, Slug: "alice", Epoch: 1}, source, 0)
+	check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "fixture.after-drain"}, func(tx *platformstate.Store) error {
+		if err := tx.Gateways.DeleteAssignment(ctx, source, uid, nil); err != nil {
+			return err
+		}
+		if err := tx.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: source, UID: uid, Slug: "alice", Epoch: 2, State: "serving", Source: "migrate-user", CreatedAt: now - 20, UpdatedAt: now - 20, UpdatedByOperationID: &drain.ID}); err != nil {
+			return err
+		}
+		return tx.Users.Patch(ctx, uid, record{"gateway": record{"gatewayId": source, "gatewayAssignedAt": now - 20}}, nil)
+	}))
+	check(db.Journal.CreateOperation(ctx, record{
+		"id": drain.ID, "kind": "migrate-user", "origin": "automatic", "status": "succeeded", "createdAt": now - 35, "startedAt": now - 30,
+		"cutoverCommittedAt": now - 20, "completedAt": now - 10, "schedulerHandoffReleased": true, "schedulerHandoff": flushed(1), "output": record{"sharedMoveVersion": "1"},
+		"createdBy": "glm-controller-placement-policy", "inputUid": uid, "gatewayId": source,
+		"input": record{"uid": uid, "userSlug": "alice", "fromGatewayId": previous, "toGatewayId": source, "source": drain.Source}, "steps": []any{},
+	}))
 	giveID := give(202)
 	assertManagement("operator")
 	releaseHold(409)
@@ -822,6 +850,25 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	if warmID == "" {
 		t.Fatal("migration not linked to verified guest deployment")
 	}
+	pendingWarm, err := db.Journal.GetOperation(ctx, warmID)
+	check(err)
+	check(db.Journal.PatchOperation(ctx, drain.ID, record{"schedulerHandoff": flushed(0)}, nil))
+	if _, err := readParkedGuest(ctx, db, *pendingWarm, now); err == nil {
+		t.Fatal("accepted a gap between the frozen return and Shared drain")
+	}
+	check(db.Journal.PatchOperation(ctx, drain.ID, record{"schedulerHandoff": flushed(1)}, nil))
+	if _, err := readParkedGuest(ctx, db, *pendingWarm, now); err != nil {
+		t.Fatalf("operator prewarm after Shared drain: %v", err)
+	}
+	drained, err := db.Journal.GetOperation(ctx, drain.ID)
+	check(err)
+	rebuild := maps.Clone(drained.Input)
+	rebuild["durableRebuild"], rebuild["expectedSourceEpoch"], rebuild["plannedSharedRestore"] = true, 1, record{"targetPodUid": "new-pod"}
+	check(db.Journal.PatchOperation(ctx, drain.ID, record{"input": rebuild, "output": record{"sharedRebuildVersion": "1", "phase": "complete"}}, nil))
+	if _, err := readParkedGuest(ctx, db, *pendingWarm, now); err != nil {
+		t.Fatalf("operator prewarm after Shared rebuild: %v", err)
+	}
+	check(db.Journal.PatchOperation(ctx, drain.ID, record{"input": drained.Input, "output": drained.Output}, nil))
 	check(d.advanceOperation(ctx, *move))
 	for range 3 {
 		check(d.operationTick(ctx))
