@@ -494,6 +494,7 @@ type candidateMachine struct {
 	clock                                   *time.Time
 	recreated                               *compute.VmDescription
 	recreatedHome                           string
+	recreatedDisks                          compute.GuestDisks
 	recreations, attempts, schedulerResumes int
 	afterCreate                             func()
 }
@@ -505,10 +506,6 @@ func (m *candidateMachine) Get(ctx context.Context, zone, name string) (*compute
 	if name == "original" && m.impostor {
 		vm := m.source
 		vm.ID, vm.CreationTimestamp = "999", m.clock.UTC().Format(time.RFC3339Nano)
-		return &vm, nil
-	}
-	if name == "original" && m.sourceGone && m.recreated != nil {
-		vm := *m.recreated
 		return &vm, nil
 	}
 	if name == "original" && m.sourceGone {
@@ -534,7 +531,7 @@ func (m *candidateMachine) List(ctx context.Context, zone string, labels map[str
 	return []compute.VmDescription{*m.recreated}, nil
 }
 func (m *candidateMachine) VerifyDetachedOwnerHome(_ context.Context, home map[string]any, uid string) error {
-	if m.homeAttached || home["id"] != m.sourceHome["id"] || home["source"] != m.sourceHome["source"] || uid != m.source.Metadata["octogee-owner-uid"] {
+	if m.homeAttached || m.recreated != nil || home["id"] != m.sourceHome["id"] || home["source"] != m.sourceHome["source"] || uid != m.source.Metadata["octogee-owner-uid"] {
 		return context.Canceled
 	}
 	return nil
@@ -562,7 +559,7 @@ func (m *candidateMachine) VerifiedGuestDisks(_ context.Context, vm compute.VmDe
 		return compute.GuestDisks{Home: m.sourceHome, BootImageID: "101", BootDiskID: "457"}, nil
 	}
 	if m.recreated != nil && vm.Name == m.recreated.Name {
-		return compute.GuestDisks{Home: m.sourceHome, BootImageID: "101", BootDiskID: "458"}, nil
+		return m.recreatedDisks, nil
 	}
 	return compute.GuestDisks{Home: m.home, BootImageID: "101", BootDiskID: "71213"}, nil
 }
@@ -579,6 +576,7 @@ func (m *candidateMachine) PlaceAcrossZones(_ context.Context, zones []string, o
 		m.recreations++
 		at := m.clock.UTC().Format(time.RFC3339Nano)
 		m.recreatedHome = opts.HomeDiskSource
+		m.recreatedDisks = compute.GuestDisks{Home: maps.Clone(m.sourceHome), BootImageID: "101", BootDiskID: "458"}
 		m.recreated = &compute.VmDescription{ID: "71599", Name: opts.Name, Zone: zones[0], InternalIP: "10.1.2.9", Status: "RUNNING", LastStartTimestamp: at, CreationTimestamp: at, Metadata: opts.Metadata, Labels: opts.Labels, MachineType: opts.MachineType, ProvisioningModel: opts.ProvisioningModel, ServiceAccounts: []compute.ServiceAccount{{Email: opts.ServiceAccount, Scopes: []string{"https://www.googleapis.com/auth/cloud-platform", "https://www.googleapis.com/auth/userinfo.email"}}}}
 		if hook := m.afterCreate; hook != nil {
 			m.afterCreate = nil
