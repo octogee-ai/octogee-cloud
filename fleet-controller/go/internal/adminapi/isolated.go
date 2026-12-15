@@ -75,7 +75,11 @@ func (p *isolatedPlan) reuseReturnedGuest(ctx context.Context, tx *platformstate
 		return false, nil
 	}
 	lease := u.ActivationLease
-	if u.OpenClaw.ManagedBy != "operator" || u.Gateway == nil || u.Home.HomeDisk == nil || u.Fences.PendingNativeSchedulerRetirement != nil ||
+	// Product can release management to cowboy once the owner settles
+	// on Shared. Only this explicit operator request may reclaim the
+	// verified return. commit restores the hold under the user revision.
+	if !p.operator || !u.Admitted || u.OpenClaw.Status != "complete" ||
+		(u.OpenClaw.ManagedBy != "operator" && u.OpenClaw.ManagedBy != "cowboy") || u.Gateway == nil || u.Home.HomeDisk == nil || u.Fences.PendingNativeSchedulerRetirement != nil ||
 		len(u.Home.HomeErasure) != 0 || len(lease) != 0 && (lease["status"] != "parked" || lease["pendingDemand"] != nil) {
 		return false, nil
 	}
@@ -84,6 +88,8 @@ func (p *isolatedPlan) reuseReturnedGuest(ctx context.Context, tx *platformstate
 		return false, err
 	}
 	if prior == nil || prior.Kind != "migrate-user" || prior.Status != "succeeded" || prior.CutoverCommittedAt == nil ||
+		prior.CompletedAt == nil || prior.Origin == nil || *prior.Origin != "operator" || prior.CancellationRequestedAt != nil || prior.SupersededBy != nil ||
+		prior.Input["userSlug"] != p.slug ||
 		prior.SchedulerHandoffReleased == nil || !*prior.SchedulerHandoffReleased || prior.Input["uid"] != p.uid || prior.Input["fromGatewayId"] != root.GatewayID {
 		return false, nil
 	}
@@ -102,7 +108,7 @@ func (p *isolatedPlan) reuseReturnedGuest(ctx context.Context, tx *platformstate
 	if rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || rt.Release != root.DesiredRelease || rt.VM["status"] != "SUSPENDED" ||
 		rt.VM["stopReason"] != "idle" || rt.VMInstance["ownerUid"] != p.uid || rt.VMHome["returnOperationId"] != nil ||
 		rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || rt.VMStopOnPark != nil || vmhealth.ReturnCheckpointBlocked(rt, prior) ||
-		asString(rt.VM["instanceId"]) == "" {
+		asString(rt.VM["instanceId"]) == "" || prior.Output["returnInstance"] != rt.VM["instanceId"] {
 		return false, nil
 	}
 	p.retainedID, p.retainedRevision, p.returnID = root.GatewayID, root.Revision, prior.ID

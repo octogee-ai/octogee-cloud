@@ -784,7 +784,37 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	freeze()
 	give(409)
 	check(db.Journal.CreateOperation(ctx, map[string]any{"id": "return-proof", "kind": "migrate-user", "origin": "operator", "status": "succeeded", "createdAt": now - 90, "startedAt": now - 80, "cutoverCommittedAt": now - 70, "completedAt": now - 40, "schedulerHandoffReleased": true, "createdBy": "fixture", "inputUid": uid, "input": map[string]any{"uid": uid, "userSlug": "alice", "fromGatewayId": id, "toGatewayId": source}, "output": map[string]any{"returnInstance": "123", "nativeSourcePark": map[string]any{"parked": "suspended"}}, "steps": []any{}}))
+	check(db.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"status": "complete"}}, nil))
+	// Product releases the operator hold after the owner settles on Shared.
+	// The normal acceptance restore uses --to-isolated without a new hold.
+	releaseHold := func(status int) {
+		t.Helper()
+		req := httptest.NewRequest("PATCH", "/api/admin/users/"+uid+"/placement", strings.NewReader(`{"managedBy":"cowboy","expectedGatewayId":"`+source+`"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Internal-Service-Key", "fixture")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != status {
+			t.Fatal(rec.Code, rec.Body.String())
+		}
+	}
+	releaseHold(200)
+	assertManagement := func(want string) {
+		t.Helper()
+		owner, err := db.Users.Get(ctx, uid)
+		check(err)
+		if owner.OpenClaw.ManagedBy != want {
+			t.Fatal("wrong user management", owner.OpenClaw.ManagedBy)
+		}
+	}
+	assertManagement("cowboy")
+	check(db.Journal.PatchOperation(ctx, "return-proof", map[string]any{"output": map[string]any{"returnInstance": "456"}}, nil))
+	give(409)
+	assertManagement("cowboy")
+	check(db.Journal.PatchOperation(ctx, "return-proof", map[string]any{"output": map[string]any{"returnInstance": "123", "nativeSourcePark": map[string]any{"parked": "suspended"}}}, nil))
 	giveID := give(202)
+	assertManagement("operator")
+	releaseHold(409)
 	give(409)
 	move, err := db.Journal.GetOperation(ctx, giveID)
 	check(err)
@@ -820,7 +850,6 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	if root.Allocation.Generation != 5 || !strings.HasPrefix(root.Allocation.LeaseID, "operator-") || root.DesiredStatus != "running" || root.LiveRelease == nil || *root.LiveRelease != 5 || warmer.Status != "succeeded" || warmer.Output["prewarmState"] != "activation-ready" || move.Status != "pending" || strings.Join(guest.events, ",") != "resume,publish,suspend,resume,resume,publish" {
 		t.Fatalf("repeated operator activation failed %v %+v %+v", guest.events, root, warmer)
 	}
-	check(db.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"status": "complete"}}, nil))
 	epoch := 2
 	check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-alice-coach", StoreID: "10000000-0000-4000-8000-000000000001", Schema: "agent_alice", GatewayID: &source, AssignmentEpoch: &epoch, RecordedAt: 2}))
 	if _, err := migration.ReadMove(ctx, db, *move); err != nil {
