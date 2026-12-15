@@ -425,10 +425,6 @@ func handlePatchGateway(deps *ServerDeps) http.HandlerFunc {
 			})
 			return
 		}
-		if root.RuntimeRestartFence != nil {
-			writeJSON(w, http.StatusConflict, map[string]any{"error": "gateway runtime restart outcome is unresolved", "gatewayId": id})
-			return
-		}
 		patch := map[string]any{}
 		if rawStatus, ok := body["desiredStatus"]; ok {
 			s, isStr := rawStatus.(string)
@@ -486,6 +482,9 @@ func handlePatchGateway(deps *ServerDeps) http.HandlerFunc {
 				patchCopy[k] = v
 			}
 			pErr := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.fleet.patch-gateway"}, func(tx *platformstate.Store) error {
+				if err := refuseDuringRuntimeRestart(ctx, tx, root); err != nil {
+					return err
+				}
 				if _, ok := patch["desiredRelease"]; ok {
 					if err := refuseSharedReleaseDuringMove(ctx, tx, root); err != nil {
 						return err
@@ -1060,4 +1059,15 @@ func handleGetGatewayReleaseBySHA(deps *ServerDeps) http.HandlerFunc {
 		}
 		writeJSON(w, http.StatusOK, resolved)
 	}
+}
+
+func refuseDuringRuntimeRestart(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot) error {
+	if root.RuntimeRestartFence == nil {
+		return nil
+	}
+	op, err := tx.Journal.GetOperation(ctx, asString(root.RuntimeRestartFence["attemptId"]))
+	if err != nil || op == nil || op.Status != "pending" && op.Status != "running" {
+		return err
+	}
+	return sharedRefusal("runtime-restart-in-flight", "runtime restart "+op.ID+" of the gateway is "+op.Status)
 }
