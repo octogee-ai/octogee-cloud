@@ -184,6 +184,8 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 		return s, refuse("gateway runtime is not a computer")
 	case operator != "" && rt.VM["instanceId"] != op.Input["instanceId"] || !guestID.MatchString(textField(rt.VM, "instanceId")):
 		return s, refuse("computer instance changed")
+	case !adminapi.CurrentBuilderHome(root, rt, owner):
+		return s, refuse("computer home ownership changed")
 	case rt.VMStopOnPark != nil:
 		return s, refuse("computer is marked to stop on park")
 	case rt.VMInstance["ownerUid"] != uid || rt.VMInstance["builderSlug"] != *root.BuilderSlug:
@@ -207,7 +209,7 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 			r == nil || r["sourceGatewayId"] != id || r["instanceId"] != rt.VM["instanceId"] || r["zone"] != rt.VM["zone"] ||
 			r["instanceName"] != rt.VM["instanceName"] || r["homeDiskId"] != owner.Home.HomeDisk["id"] || r["homeDiskSource"] != owner.Home.HomeDisk["source"] ||
 			checkVMStorage(*root, owner) != nil || rt.VMHome["returnOperationId"] != nil || rt.VMHome["parkRequestedAt"] != nil ||
-			rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["durableRebuildCandidate"] != nil || rt.VMHome["durableRebuildRetiredHome"] != nil {
+			rt.VMHome["checkpointRequestedAt"] != nil {
 			return s, refuse("stopped computer custody changed")
 		}
 		if op.Status == "pending" {
@@ -349,7 +351,7 @@ func (d *deploymentReconciler) guestAuthority(ctx context.Context, op platformst
 			*expect = s
 			return nil
 		}
-		if s.root.Revision != expect.root.Revision || s.assignment.Revision != expect.assignment.Revision || s.revision != expect.revision || !reflect.DeepEqual(s.owner.Home.HomeDisk, expect.owner.Home.HomeDisk) || s.runtime.VM["instanceId"] != expect.runtime.VM["instanceId"] {
+		if !reflect.DeepEqual(s.runtime.VMHome["durableRebuildCandidate"], expect.runtime.VMHome["durableRebuildCandidate"]) || s.root.Revision != expect.root.Revision || s.assignment.Revision != expect.assignment.Revision || s.revision != expect.revision || !reflect.DeepEqual(s.owner.Home.HomeDisk, expect.owner.Home.HomeDisk) || s.runtime.VM["instanceId"] != expect.runtime.VM["instanceId"] {
 			return errors.New("guest identity changed during observation")
 		}
 		if apply == nil {
@@ -628,6 +630,9 @@ func (d *deploymentReconciler) prewarmGuest(ctx context.Context, op platformstat
 	}
 	if vm.Status != "RUNNING" && vm.Status != "SUSPENDED" && !(s.cold && vm.Status == "TERMINATED") {
 		return nil
+	}
+	if !d.promotedInstance(&s.runtime, vm) {
+		return errors.New("promoted computer identity changed")
 	}
 	proof, err := updater.VerifiedGuestDisks(ctx, *vm, s.owner.UID, id)
 	if err != nil {
