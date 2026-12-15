@@ -2,6 +2,7 @@ package provisioner
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +23,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/octoproject"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/workspacelease"
 )
 
 var checkoutName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
@@ -149,12 +151,22 @@ func (l *LifecycleService) canonicalCheckout(ctx context.Context, slug, project,
 	if err != nil || string(data) != "octogee-customer-git-v3\n"+source+"\n" {
 		return false
 	}
+	return originURL(ctx, config) == want
+}
+
+func originURL(ctx context.Context, config string) string {
+	if info, err := os.Lstat(config); err != nil || !info.Mode().IsRegular() || info.Size() > 65536 {
+		return ""
+	}
 	bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(bounded, "git", "config", "--file", config, "--no-includes", "--get-all", "remote.origin.url")
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0"}
 	out, err := cmd.Output()
-	return err == nil && strings.TrimSpace(string(out)) == want
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }
 
 func (l *LifecycleService) ensureWorkspaceRepo(ctx context.Context, snap *BrokerUserSnapshot) error {
@@ -188,7 +200,12 @@ func (l *LifecycleService) ensureWorkspaceRepo(ctx context.Context, snap *Broker
 			return errors.New("invalid project slug")
 		}
 		dest := filepath.Join(dir, "projects", p.ProjectSlug)
-		if err := l.ensureCheckout(ctx, slug, dest, p); err != nil {
+		if err := l.ensureCheckout(ctx, slug, dest, p); errors.Is(err, errCheckoutSourceChanged) {
+			if l.Log != nil {
+				l.Log(fmt.Sprintf("[add:%s/%s] ✖ project clone failed: %v", slug, p.ProjectSlug, err))
+			}
+			continue
+		} else if err != nil {
 			return fmt.Errorf("project %s checkout: %w", p.ProjectSlug, err)
 		}
 		if l.Isolated {
@@ -199,6 +216,99 @@ func (l *LifecycleService) ensureWorkspaceRepo(ctx context.Context, snap *Broker
 				return fmt.Errorf("project %s assets: %w", p.ProjectSlug, err)
 			}
 		}
+	}
+	return nil
+}
+
+const (
+	trustReceiptSuffix  = ".octogee-trusted-v3"
+	refreshMarkerSuffix = ".octogee-refresh-required"
+)
+
+var errCheckoutSourceChanged = errors.New("checkout source changed")
+var trustReceipt = regexp.MustCompile(`^octogee-customer-git-v3\n(?:gitea|github):[^\n]+\n$`)
+
+func readCheckoutFile(path string) string {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 4096 {
+		return ""
+	}
+	data, _ := os.ReadFile(path)
+	return string(data)
+}
+
+func (l *LifecycleService) quarantineGitEntry(slug, target, path string) error {
+	if _, err := os.Lstat(path); os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	root := filepath.Join(l.OpenClawDir, "git-metadata-quarantine")
+	for _, d := range []string{root, filepath.Join(root, slug)} {
+		if err := checkoutDirectory(d); err != nil {
+			return err
+		}
+	}
+	dest := filepath.Join(root, slug, filepath.Base(target)+"-"+rand.Text())
+	if err := os.Rename(path, dest); err != nil {
+		return err
+	}
+	info, err := os.Lstat(dest)
+	switch {
+	case err != nil:
+		return err
+	case info.Mode()&fs.ModeSymlink != 0:
+		return nil
+	case !info.IsDir():
+		return os.Chmod(dest, 0600)
+	}
+	if err := os.Chmod(dest, 0700); err != nil {
+		return err
+	}
+	tree, err := os.OpenRoot(dest)
+	if err != nil {
+		return err
+	}
+	defer tree.Close()
+	return fs.WalkDir(tree.FS(), ".", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.Type()&fs.ModeSymlink != 0 {
+			return nil
+		}
+		mode := os.FileMode(0600)
+		if entry.IsDir() {
+			mode = 0700
+		}
+		if err := tree.Chmod(path, mode); err != nil {
+			if now, lerr := tree.Lstat(path); errors.Is(lerr, fs.ErrNotExist) || lerr == nil && now.Mode()&fs.ModeSymlink != 0 {
+				return nil
+			}
+			return err
+		}
+		return nil
+	})
+}
+
+func (l *LifecycleService) setCheckoutAside(slug, project, dir, reason string) error {
+	if _, err := os.Lstat(dir); os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	root := filepath.Join(l.OpenClawDir, "git-worktree-quarantine")
+	for _, d := range []string{root, filepath.Join(root, slug)} {
+		if err := checkoutDirectory(d); err != nil {
+			return err
+		}
+	}
+	dest := filepath.Join(root, slug, project+"-"+rand.Text())
+	if err := os.Rename(dir, dest); err != nil {
+		return err
+	}
+	if l.Log != nil {
+		l.Log(fmt.Sprintf("⚠ [git] %s; set aside at %s", reason, dest))
 	}
 	return nil
 }
@@ -221,49 +331,63 @@ func (l *LifecycleService) ensureCheckout(ctx context.Context, slug, dir string,
 	if github && checkpoint == nil {
 		source = "github:" + p.RepoSource.Owner + "/" + p.RepoSource.Repo
 	}
-	receipt := []byte("octogee-customer-git-v3\n" + source + "\n")
+	receipt := "octogee-customer-git-v3\n" + source + "\n"
 	if info, err := os.Lstat(dir); err == nil && !info.IsDir() {
 		return errors.New("invalid checkout directory")
 	} else if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	if ok, err := checkoutMetadata(dir, target); err != nil {
-		return err
-	} else if ok {
-		if info, _ := os.Lstat(filepath.Join(dir, ".git")); info != nil && info.Mode().IsRegular() {
-			data, err := os.ReadFile(target + ".octogee-trusted-v3")
-			if err != nil || string(data) != string(receipt) {
-				return errors.New("checkout source mismatch")
-			}
-		}
+	pointer, receiptPath, marker := filepath.Join(dir, ".git"), target+trustReceiptSuffix, target+refreshMarkerSuffix
+	if info, err := os.Lstat(pointer); err == nil && info.IsDir() && github && checkpoint == nil {
 		return nil
 	}
+	switchFrom := ""
+	if info, err := os.Lstat(target); err == nil && info.IsDir() {
+		current := readCheckoutFile(receiptPath)
+		if current == receipt {
+			if err := os.Remove(marker); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			if readCheckoutFile(pointer) == "gitdir: "+target+"\n" {
+				return nil
+			}
+			if err := l.quarantineGitEntry(slug, target, pointer); err != nil {
+				return err
+			}
+			return atomicfile.ReplaceFileAtomically(pointer, []byte("gitdir: "+target+"\n"), 0444)
+		}
+		if p.ProjectSlug != "" && trustReceipt.MatchString(current) {
+			switchFrom = strings.Split(current, "\n")[1]
+		}
+	}
+	if switchFrom != "" && github && checkpoint == nil {
+		return fmt.Errorf("%w from %s", errCheckoutSourceChanged, switchFrom)
+	}
+	var token *giteabroker.HTTPToken
+	var remote string
 	if github && checkpoint == nil {
 		if !l.Isolated || l.BuilderSlug != slug {
 			return errors.New("GitHub checkout requires the configured owner")
 		}
-		return l.cloneGithub(ctx, slug, p.ProjectSlug, dir)
-	}
-	if checkpoint == nil && !checkoutName.MatchString(repo) {
-		return errors.New("invalid Gitea repository")
-	}
-	if l.Gitea == nil {
-		return errors.New("Gitea broker unavailable")
-	}
-	token, err := l.Gitea.EnsureHTTPToken(ctx, slug, giteabroker.EnsureTokenOptions{})
-	if err != nil {
-		return err
-	}
-	origin, err := giteabroker.GiteaHTTPOrigin(l.LookupEnv)
-	if err != nil || origin != token.RemoteBaseURL {
-		return errors.New("Gitea origin mismatch")
-	}
-	remote, err := giteabroker.GiteaHTTPRemoteURL(l.LookupEnv, giteabroker.WorkspaceGiteaOrg(slug), repo)
-	if err != nil {
-		return err
-	}
-	if err := checkoutDirectory(dir); err != nil {
-		return err
+		remote = "https://github.com/" + p.RepoSource.Owner + "/" + p.RepoSource.Repo + ".git"
+	} else {
+		if checkpoint == nil && !checkoutName.MatchString(repo) {
+			return errors.New("invalid Gitea repository")
+		}
+		if l.Gitea == nil {
+			return errors.New("Gitea broker unavailable")
+		}
+		var err error
+		if token, err = l.Gitea.EnsureHTTPToken(ctx, slug, giteabroker.EnsureTokenOptions{}); err != nil {
+			return err
+		}
+		origin, err := giteabroker.GiteaHTTPOrigin(l.LookupEnv)
+		if err != nil || origin != token.RemoteBaseURL {
+			return errors.New("Gitea origin mismatch")
+		}
+		if remote, err = giteabroker.GiteaHTTPRemoteURL(l.LookupEnv, giteabroker.WorkspaceGiteaOrg(slug), repo); err != nil {
+			return err
+		}
 	}
 	root := filepath.Join(l.OpenClawDir, "git-metadata")
 	for _, path := range []string{root, filepath.Join(root, slug), filepath.Dir(target)} {
@@ -271,8 +395,132 @@ func (l *LifecycleService) ensureCheckout(ctx context.Context, slug, dir string,
 			return err
 		}
 	}
-	if _, err := os.Lstat(target); !os.IsNotExist(err) {
-		return errors.New("repository metadata already exists without a pointer")
+	if switchFrom != "" {
+		if err := l.switchCheckout(ctx, slug, p.ProjectSlug, dir, target, remote, []byte(receipt), checkpoint, token); err != nil {
+			return fmt.Errorf("%w from %s: %v", errCheckoutSourceChanged, switchFrom, err)
+		}
+		if l.Log != nil {
+			l.Log(fmt.Sprintf("[git] Switched %s/%s to %s", slug, p.ProjectSlug, source))
+		}
+		return nil
+	}
+	heal := false
+	for _, path := range []string{marker, target, receiptPath, pointer} {
+		if _, err := os.Lstat(path); err == nil {
+			heal = true
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+	}
+	if heal && p.ProjectSlug != "" {
+		reason := ""
+		if info, err := os.Lstat(target); err == nil && info.IsDir() {
+			if originURL(ctx, filepath.Join(target, "config")) != remote {
+				reason = fmt.Sprintf("%s/%s: checkout metadata does not name its canonical source", slug, p.ProjectSlug)
+			}
+		} else if _, err := os.Lstat(marker); os.IsNotExist(err) {
+			if p.GiteaRepoID != nil {
+				reason = fmt.Sprintf("PROJECT_REPOSITORY_REPLACED %s/%s: checkout metadata is missing, project repository is %d", slug, p.ProjectSlug, *p.GiteaRepoID)
+			} else if info, err := os.Lstat(pointer); err == nil && info.IsDir() {
+				reason = fmt.Sprintf("%s/%s: checkout metadata is missing and the checkout carries its own .git", slug, p.ProjectSlug)
+			}
+		}
+		if reason != "" {
+			if err := l.setCheckoutAside(slug, p.ProjectSlug, dir, reason); err != nil {
+				return err
+			}
+		}
+	}
+	if heal {
+		if err := atomicfile.ReplaceFileAtomically(marker, []byte("octogee-customer-git-v3\n"), 0400); err != nil {
+			return err
+		}
+		for _, path := range []string{target, receiptPath, pointer} {
+			if err := l.quarantineGitEntry(slug, target, path); err != nil {
+				return err
+			}
+		}
+	}
+	if github && checkpoint == nil {
+		if err := l.cloneGithub(ctx, slug, p.ProjectSlug, dir); err != nil {
+			return err
+		}
+	} else if err := l.cloneGitea(ctx, slug, dir, target, remote, []byte(receipt), checkpoint, token, heal); err != nil {
+		return err
+	}
+	if err := os.Remove(marker); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+func (l *LifecycleService) switchCheckout(ctx context.Context, slug, project, dir, target, remote string, receipt []byte, checkpoint []string, token *giteabroker.HTTPToken) (err error) {
+	state := filepath.Join(filepath.Dir(dir), ".octogee-state")
+	if err := checkoutDirectory(state); err != nil {
+		return err
+	}
+	stage, err := os.MkdirTemp(state, project+"-switch-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stage)
+	metaStage, err := os.MkdirTemp(filepath.Dir(target), ".octogee-switch-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(metaStage)
+	staged := filepath.Join(metaStage, filepath.Base(target))
+	if err := l.cloneGitea(ctx, slug, stage, staged, remote, receipt, checkpoint, token, false); err != nil {
+		return err
+	}
+	lease, err := workspacelease.Acquire(dir, l.CustomersDir)
+	if err != nil {
+		return err
+	}
+	if lease == nil {
+		return errors.New("project checkout is in use")
+	}
+	defer lease.Release()
+	id := rand.Text()
+	aside := filepath.Join(l.OpenClawDir, "git-worktree-quarantine", slug, project+"-"+id)
+	backup := filepath.Join(l.OpenClawDir, "git-metadata-source-switch-backups", slug, project+"-"+id)
+	for _, d := range []string{filepath.Dir(filepath.Dir(aside)), filepath.Dir(aside), filepath.Dir(filepath.Dir(backup)), filepath.Dir(backup), backup} {
+		if err := checkoutDirectory(d); err != nil {
+			return err
+		}
+	}
+	base := filepath.Join(backup, filepath.Base(target))
+	var moved [][2]string
+	defer func() {
+		for i := len(moved) - 1; err != nil && i >= 0; i-- {
+			if rerr := os.Rename(moved[i][1], moved[i][0]); rerr != nil {
+				err = errors.Join(err, rerr)
+			}
+		}
+	}()
+	for _, m := range [][2]string{
+		{dir, aside},
+		{target, base},
+		{target + trustReceiptSuffix, base + trustReceiptSuffix},
+		{target + refreshMarkerSuffix, base + refreshMarkerSuffix},
+		{stage, dir},
+		{staged, target},
+		{staged + trustReceiptSuffix, target + trustReceiptSuffix},
+	} {
+		if _, err := os.Lstat(m[0]); os.IsNotExist(err) {
+			continue
+		}
+		if err = os.Rename(m[0], m[1]); err != nil {
+			return err
+		}
+		moved = append(moved, m)
+	}
+	return atomicfile.ReplaceFileAtomically(filepath.Join(dir, ".git"), []byte("gitdir: "+target+"\n"), 0444)
+}
+
+func (l *LifecycleService) cloneGitea(ctx context.Context, slug, dir, target, remote string, receipt []byte, checkpoint []string, token *giteabroker.HTTPToken, keepExisting bool) error {
+	if err := checkoutDirectory(dir); err != nil {
+		return err
 	}
 	stage, err := os.MkdirTemp(dir, ".octogee-clone-")
 	if err != nil {
@@ -319,24 +567,29 @@ func (l *LifecycleService) ensureCheckout(ctx context.Context, slug, dir string,
 	if err != nil {
 		return err
 	}
+	var missing []string
 	for _, entry := range entries {
-		if _, err := os.Lstat(filepath.Join(dir, entry.Name())); !os.IsNotExist(err) {
+		if entry.Name() == ".git" {
+			continue
+		}
+		if _, err := os.Lstat(filepath.Join(dir, entry.Name())); os.IsNotExist(err) {
+			missing = append(missing, entry.Name())
+		} else if err != nil {
+			return err
+		} else if !keepExisting {
 			return fmt.Errorf("would overwrite local checkout entry %q", entry.Name())
 		}
 	}
 	if err := os.Rename(meta, target); err != nil {
 		return err
 	}
-	if err := atomicfile.ReplaceFileAtomically(target+".octogee-trusted-v3", receipt, 0400); err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		if entry.Name() == ".git" {
-			continue
-		}
-		if err := os.Rename(filepath.Join(stage, entry.Name()), filepath.Join(dir, entry.Name())); err != nil {
+	for _, name := range missing {
+		if err := os.Rename(filepath.Join(stage, name), filepath.Join(dir, name)); err != nil {
 			return err
 		}
+	}
+	if err := atomicfile.ReplaceFileAtomically(target+trustReceiptSuffix, receipt, 0400); err != nil {
+		return err
 	}
 	return atomicfile.ReplaceFileAtomically(filepath.Join(dir, ".git"), []byte("gitdir: "+target+"\n"), 0444)
 }

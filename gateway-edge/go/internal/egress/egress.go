@@ -21,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/ws"
 )
 
@@ -140,10 +141,7 @@ func EncodeFrame(f Frame) ([]byte, error) {
 		if !isSocksReply(byte(f.Reason)) {
 			return nil, &ProtocolError{Message: "invalid refusal reason"}
 		}
-		msg := f.Message
-		if len(msg) > 200 {
-			msg = msg[:200]
-		}
+		msg := jstext.Truncate(f.Message, 200)
 		out := make([]byte, 5+1+len(msg))
 		out[0] = byte(FrameRefused)
 		binary.BigEndian.PutUint32(out[1:5], f.ID)

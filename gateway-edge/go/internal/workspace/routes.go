@@ -22,6 +22,7 @@ import (
 	"unicode"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/logging"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawrpc"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/vmroutes"
@@ -532,7 +533,7 @@ func NewWorkspaceGitHandler(deps GitHandlerDeps, gatewayIDFromCtx func(*http.Req
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Missing or empty `message`", "code": "BAD_MESSAGE"})
 				return
 			}
-			if len(msg) > 5000 {
+			if jstext.Length(msg) > 5000 {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Commit message too long (5000 char max)", "code": "MESSAGE_TOO_LONG"})
 				return
 			}
@@ -737,7 +738,7 @@ func optionalProfileText(v any, max int, multiline bool) (string, bool, error) {
 	if !multiline && strings.TrimSpace(s) == "" {
 		return "", false, errors.New("Invalid agent profile text")
 	}
-	if len(s) > max {
+	if jstext.Length(s) > max {
 		return "", false, errors.New("Invalid agent profile text")
 	}
 	for _, r := range s {
@@ -991,8 +992,8 @@ func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx fun
 				}
 			}
 			summary = strings.Join(strings.Fields(strings.NewReplacer("*", "", "_", "", "`", "").Replace(summary)), " ")
-			if len(summary) > 320 {
-				summary = strings.TrimSpace(summary[:317]) + "…"
+			if jstext.Length(summary) > 320 {
+				summary = strings.TrimSpace(jstext.Truncate(summary, 317)) + "…"
 			}
 			w.Header().Set("Cache-Control", "no-store")
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -1106,7 +1107,7 @@ func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx fun
 							return
 						}
 						g := strings.Join(strings.Fields(finished.TerminalReply.Text), " ")
-						if g == "" || len(g) > 900 || strings.ContainsAny(g, "<>") {
+						if g == "" || jstext.Length(g) > 900 || strings.ContainsAny(g, "<>") {
 							writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
 							return
 						}

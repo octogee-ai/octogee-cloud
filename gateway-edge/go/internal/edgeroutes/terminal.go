@@ -14,6 +14,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/chatproxy"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawrpc"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/vmroutes"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/ws"
@@ -354,7 +355,7 @@ var terminalParamValidators = map[string]func(map[string]any) bool{
 			return false
 		}
 		d, ok := p["data"].(string)
-		return ok && len(d) <= maxTerminalInputChars
+		return ok && jstext.Length(d) <= maxTerminalInputChars
 	},
 	"terminal.resize": func(p map[string]any) bool {
 		if !exactKeysAllowed(p, map[string]bool{"sessionId": true, "cols": true, "rows": true}) {

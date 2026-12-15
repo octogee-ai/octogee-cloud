@@ -23,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/workspace"
 )
 
@@ -122,7 +123,7 @@ func publicFindings(raw []SecretFinding) []SecretFinding {
 	}
 	out := make([]SecretFinding, 0, len(raw))
 	for _, f := range raw {
-		if !findingRuleRe.MatchString(f.RuleID) || len(f.Path) > 2048 || containsControlChars(f.Path) {
+		if !findingRuleRe.MatchString(f.RuleID) || jstext.Length(f.Path) > 2048 || containsControlChars(f.Path) {
 			return nil
 		}
 		if f.Commit != nil && !gitSHARe.MatchString(*f.Commit) {
@@ -241,7 +242,7 @@ func RunGitleaksScan(ctx context.Context, repoDir string, cfg GitleaksRunnerConf
 	for _, item := range raw[:limit] {
 		ruleID, rok := item["RuleID"].(string)
 		file, fok := item["File"].(string)
-		if !rok || !findingRuleRe.MatchString(ruleID) || !fok || len(file) > 2048 || containsControlChars(file) {
+		if !rok || !findingRuleRe.MatchString(ruleID) || !fok || jstext.Length(file) > 2048 || containsControlChars(file) {
 			return nil, &AgentImportError{Code: "secret_scan_failed", Message: "secret scanner finding is invalid"}
 		}
 		var commitPtr *string

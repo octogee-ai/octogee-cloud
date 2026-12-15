@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawrpc"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/configinvariants"
 )
@@ -310,7 +311,7 @@ func allStringIDRecords(arr []any) bool {
 			return false
 		}
 		id, ok := m["id"].(string)
-		if !ok || strings.TrimSpace(id) == "" || len(id) > 256 {
+		if !ok || strings.TrimSpace(id) == "" || jstext.Length(id) > 256 {
 			return false
 		}
 	}
@@ -350,7 +351,7 @@ func mergeIdentifiedArray(base, patch []any, replacePaths map[string]bool, itemP
 
 func boundedStr(v any, max int) (string, bool) {
 	s, ok := v.(string)
-	return s, ok && strings.TrimSpace(s) != "" && len(s) <= max
+	return s, ok && strings.TrimSpace(s) != "" && jstext.Length(s) <= max
 }
 
 func exactKeys(m map[string]any, allowed map[string]bool) bool {
@@ -710,7 +711,7 @@ func SanitizeServerFrame(frame map[string]any, credentials []string) string {
 				if validScopes {
 					for _, s := range rawScopes {
 						str, ok := s.(string)
-						if !ok || len(str) == 0 || len(str) > 128 {
+						if !ok || str == "" || jstext.Length(str) > 128 {
 							validScopes = false
 							break
 						}

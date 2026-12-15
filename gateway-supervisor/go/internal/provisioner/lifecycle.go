@@ -1766,17 +1766,24 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 			curBindings := asMap(current)["bindings"]
 			mergedBindings := MergeUserBindings(curBindings, []string{snap.Slug}, bindings)
 			mountEntries, _ := UserAgentRosterPatch(current, snap.Slug, rosteredMaps)["entries"].(map[string]any)
+			agentsPatch := map[string]any{
+				"ownership": "explicit",
+				"entries":   mountEntries,
+			}
+			mattermostPatch := map[string]any{"accounts": accountsPatch}
 			patch := map[string]any{
-				"agents": map[string]any{
-					"ownership": "explicit",
-					"entries":   mountEntries,
-				},
+				"agents":   agentsPatch,
 				"bindings": mergedBindings,
-				"channels": map[string]any{
-					"mattermost": map[string]any{
-						"accounts": accountsPatch,
-					},
-				},
+				"channels": map[string]any{"mattermost": mattermostPatch},
+			}
+			if l.Isolated {
+				agentsPatch["defaults"] = map[string]any{"authInheritance": map[string]any{"agentId": SafeDefaultAgentID}}
+				if _, set := asMap(asMap(current)["commands"])["ownerAllowFrom"]; !set {
+					patch["commands"] = map[string]any{"ownerAllowFrom": []any{"mattermost:" + *snap.CustomerMMUserID}}
+				}
+				if heldCurrent == nil {
+					mattermostPatch["enabled"] = true
+				}
 			}
 			if projectsModelRuntime {
 				mergePatchInto(patch, userModelRuntimePatch(current, snap.Slug, selection.SafeModelRef(), sharedUserOAuthCredential(snap), l.LookupEnv, mountEntries))
