@@ -50,7 +50,6 @@ type RecoveryOptions struct {
 	Now            func() time.Time
 	KeyPath        string
 	AcceptCurrent  *bool
-	ReadCommitBlob ReadCommitBlobFn
 }
 
 type RemoteConvergenceOutcome string
@@ -76,7 +75,6 @@ type RemoteConvergenceOptions struct {
 	GitExec        GitExecFn
 	ValidateConfig func(configPath string) error
 	KeyPath        string
-	ReadCommitBlob ReadCommitBlobFn
 }
 
 type durableCandidate struct {
@@ -198,36 +196,16 @@ func normalizeCandidate(
 	return normalized, true
 }
 
-func historyCandidate(
-	repoDir string,
-	readBlob ReadCommitBlobFn,
-	execGit GitExecFn,
-	keyPath string,
-	commit string,
-) (durableCandidate, bool) {
-	blobReader := readBlob
-	if blobReader == nil {
-		if execGit != nil {
-			blobReader = func(_ string, ref, filename string) ([]byte, bool) {
-				out, ok := execGit(repoDir, []string{"show", ref + ":" + filename}, keyPath)
-				if !ok {
-					return nil, false
-				}
-				return []byte(out), true
-			}
-		} else {
-			blobReader = DefaultReadSystemConfigCommitBlob
-		}
-	}
-	cfg, ok := blobReader(repoDir, commit, OpenClawConfigFilename)
+func historyCandidate(repoDir, commit string) (durableCandidate, bool) {
+	cfg, ok := DefaultReadSystemConfigCommitBlob(repoDir, commit, OpenClawConfigFilename)
 	if !ok {
 		return durableCandidate{}, false
 	}
-	meta, ok := blobReader(repoDir, commit, SystemConfigMetadataFilename)
+	meta, ok := DefaultReadSystemConfigCommitBlob(repoDir, commit, SystemConfigMetadataFilename)
 	if !ok {
 		return durableCandidate{}, false
 	}
-	ign, ok := blobReader(repoDir, commit, SystemConfigGitignoreFilename)
+	ign, ok := DefaultReadSystemConfigCommitBlob(repoDir, commit, SystemConfigGitignoreFilename)
 	if !ok {
 		return durableCandidate{}, false
 	}
@@ -235,17 +213,15 @@ func historyCandidate(
 }
 
 func restoreValidCommittedHead(
-	repoDir, configPath, candidatePath, keyPath string,
+	repoDir, configPath, candidatePath string,
 	lookup func(string) string,
-	execGit GitExecFn,
-	readBlob ReadCommitBlobFn,
 	validateConfig func(string) error,
 	commit string,
 ) bool {
 	if !gitSHARe.MatchString(commit) {
 		return false
 	}
-	cand, ok := historyCandidate(repoDir, readBlob, execGit, keyPath, commit)
+	cand, ok := historyCandidate(repoDir, commit)
 	if !ok {
 		return false
 	}
@@ -282,7 +258,7 @@ func recoverFromHistory(
 		if commit == "" || !gitSHARe.MatchString(commit) {
 			continue
 		}
-		cand, ok := historyCandidate(opts.RepoDir, opts.ReadCommitBlob, execGit, keyPath, commit)
+		cand, ok := historyCandidate(opts.RepoDir, commit)
 		if !ok {
 			continue
 		}
@@ -380,7 +356,7 @@ func ConvergeSystemConfigToRemoteCommit(opts RemoteConvergenceOptions) RemoteCon
 	if head, ok := execGit(opts.RepoDir, []string{"rev-parse", "HEAD"}, keyPath); ok && head == adoptedCommit {
 		return RemoteConvergenceResult{Outcome: ConvergenceAdopted, AdoptedCommit: adoptedCommit}
 	}
-	cand, ok := historyCandidate(opts.RepoDir, opts.ReadCommitBlob, execGit, keyPath, adoptedCommit)
+	cand, ok := historyCandidate(opts.RepoDir, adoptedCommit)
 	if !ok {
 		return RemoteConvergenceResult{Outcome: ConvergenceUnavailable, ErrorCode: "remote-durable-set-unavailable"}
 	}
@@ -437,8 +413,8 @@ func RecoverSystemConfigHead(opts RecoveryOptions) RecoveryResult {
 		_ = os.Remove(candidatePath)
 	}
 	if restoreValidCommittedHead(
-		opts.RepoDir, opts.ConfigPath, candidatePath, keyPath,
-		lookup, execGit, opts.ReadCommitBlob, opts.ValidateConfig, rejectedCommit,
+		opts.RepoDir, opts.ConfigPath, candidatePath,
+		lookup, opts.ValidateConfig, rejectedCommit,
 	) {
 		return RecoveryResult{Outcome: RecoveryAccepted, AcceptedCommit: rejectedCommit}
 	}
