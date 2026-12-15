@@ -712,6 +712,7 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	if build != payload["openclawSourceSha"] {
 		t.Fatal("builder build missing")
 	}
+	t.Run("retained-activation-rollback", func(t *testing.T) { testActivationRollback(t, d, guest) })
 	guest.state.ID = "124"
 	if _, err := d.isolatedMovePod(ctx, *root, true); err == nil {
 		t.Fatal("accepted replaced VM")

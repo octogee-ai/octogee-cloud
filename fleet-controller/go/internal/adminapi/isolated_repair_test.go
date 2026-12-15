@@ -91,11 +91,23 @@ func testIsolatedRepairs(t *testing.T, db *platformstate.Store) {
 	check(db.Journal.CreateOperation(ctx, rec{"id": opID, "kind": "migrate-user", "status": "failed", "createdBy": "fixture", "createdAt": 1, "input": input, "steps": steps, "inputUid": uid, "startedAt": 10, "attempts": 1, "completedAt": 70, "schedulerHandoff": handoff, "schedulerHandoffReleased": true, "schedulerHandoffReleasedAt": 60, "rolledBack": true}))
 	op, err := db.Journal.GetOperation(ctx, opID)
 	check(err)
+	w := httptest.NewRecorder()
+	handleLookupOperations(&ServerDeps{Store: db, Now: time.Now})(w, httptest.NewRequest("GET", "/operations/lookup?ids="+opID, nil))
+	var lookup struct {
+		Operations []struct {
+			ID                    string
+			SourceRecoveryPending *bool
+		}
+	}
+	check(json.Unmarshal(w.Body.Bytes(), &lookup))
+	if w.Code != 200 || len(lookup.Operations) != 1 || lookup.Operations[0].ID != opID || lookup.Operations[0].SourceRecoveryPending == nil || *lookup.Operations[0].SourceRecoveryPending {
+		t.Fatal("Product cannot distinguish a released rollback from missing recovery evidence")
+	}
 	if rollbackUnmount(op) != 40 {
 		t.Fatal("lost rollback evidence")
 	}
 	op.RolledBack = nil
-	if !activationRecoveryPending(op) || rollbackUnmount(op) != 0 {
+	if pending := viewOperation(*op).SourceRecoveryPending; pending == nil || !*pending || rollbackUnmount(op) != 0 {
 		t.Fatal("unresolved source recovery was accepted")
 	}
 	rolled := true
@@ -298,4 +310,25 @@ func (s *observedKeys) ReleaseGatewayGitKeys(_ context.Context, id string) (map[
 		s.before()
 	}
 	return map[string]any{"gatewayId": id}, "", nil
+}
+
+func TestOperationRecoveryView(t *testing.T) {
+	op := platformstate.OperationRecord{Kind: "migrate-user", Status: "failed", Input: map[string]any{"source": "builder-activation-lease"}, Output: map[string]any{"sharedMoveVersion": "1"}}
+	yes, at := true, int64(5)
+	op.RolledBack = &yes
+	op.SchedulerHandoffReleased = &yes
+	if p := viewOperation(op).SourceRecoveryPending; p == nil || !*p {
+		t.Fatal("missing release time must block cleanup")
+	}
+	op.SchedulerHandoffReleasedAt = &at
+	if p := viewOperation(op).SourceRecoveryPending; p == nil || *p {
+		t.Fatal("complete release should reach guarded cleanup")
+	}
+	op.CutoverCommittedAt = &at
+	if p := viewOperation(op).SourceRecoveryPending; p == nil || !*p {
+		t.Fatal("post-cutover failure must block cleanup")
+	}
+	if viewOperation(platformstate.OperationRecord{Kind: "erase-user"}).SourceRecoveryPending != nil {
+		t.Fatal("non-migration annotated")
+	}
 }

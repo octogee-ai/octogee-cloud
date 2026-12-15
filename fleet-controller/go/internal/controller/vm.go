@@ -196,6 +196,9 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 		}
 	}
 	if root.Allocation != nil && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && rt.Release == root.DesiredRelease && rt.VMHome["returnOperationId"] == nil && number(rt.VMInstance["replicas"]) == 1 && (root.DesiredStatus == "paused" || root.DesiredStatus == "running" && rt.VMHome["parkRequestedAt"] != nil) {
+		if root.DesiredStatus == "paused" && root.UpdatedBy == fmt.Sprintf("builder-activate-%s-g%d", root.GatewayID, root.Allocation.Generation) {
+			return d.parkRolledBackGuest(ctx, root, rt, vm)
+		}
 		return d.parkAssignedVM(ctx, root, rt, vm)
 	}
 	if root.DesiredStatus == "running" && root.Allocation != nil && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && rt.Release == root.DesiredRelease && (rt.VM["status"] == "SUSPENDED" || rt.VM["status"] == "TERMINATED" && rt.VM["stopReason"] == "idle") {
