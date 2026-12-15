@@ -120,6 +120,49 @@ func resources(op platformstate.OperationRecord) []string {
 	}
 	return keys
 }
+func (d *deploymentReconciler) assignRolloutLanes(ctx context.Context, ops []platformstate.OperationRecord) error {
+	var ids []string
+	for _, op := range ops {
+		if id := textField(op.Input, "gatewayId"); op.Kind == "rollout" && id != "" {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	roots, err := d.store.Gateways.GetRoots(ctx, ids)
+	if err != nil {
+		return err
+	}
+	runtimes, err := d.store.FleetRegistry.GetMany(ctx, ids)
+	if err != nil {
+		return err
+	}
+	for i := range ops {
+		ops[i].RolloutLane = nil
+		if ops[i].Kind != "rollout" {
+			continue
+		}
+		id := textField(ops[i].Input, "gatewayId")
+		root, ok := roots[id]
+		runtime, present := runtimes[id]
+		if !ok || !present || root.GatewayClass != "shared" && root.GatewayClass != "isolated" {
+			continue
+		}
+		var lane string
+		switch {
+		case value(runtime.Runtime) == "cluster":
+			lane = "cluster"
+		case root.GatewayClass == "isolated" && value(runtime.Runtime) == "gce-vm":
+			lane = "builder-vm"
+		default:
+			continue
+		}
+		ops[i].RolloutLane = &lane
+	}
+	return nil
+}
+
 func selectOperations(ops []platformstate.OperationRecord, now int64) []platformstate.OperationRecord {
 	sort.Slice(ops, func(i, j int) bool {
 		a, b := ops[i], ops[j]
@@ -248,6 +291,9 @@ func (d *deploymentReconciler) operationTick(ctx context.Context) error {
 	}
 	ops, err := d.store.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
 	if err != nil {
+		return err
+	}
+	if err := d.assignRolloutLanes(ctx, ops); err != nil {
 		return err
 	}
 	var errs []error
