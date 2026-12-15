@@ -712,10 +712,10 @@ func handleRestartGateway(deps *ServerDeps) http.HandlerFunc {
 	}
 }
 
-// A restart or retirement can claim the gateway while the build is being
-// resolved. Neither changes latestRelease, the fence used by AppendRelease.
+// Keep the root locked from the ownership check through AppendRelease.
+// Neither a restart nor retirement changes latestRelease.
 func checkGatewayReleaseAppend(ctx context.Context, tx *platformstate.Store, id string) error {
-	root, err := tx.Gateways.GetRoot(ctx, id)
+	root, err := tx.Gateways.GetRootForUpdate(ctx, id)
 	if err != nil {
 		return err
 	}

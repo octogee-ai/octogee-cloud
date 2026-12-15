@@ -13,7 +13,7 @@ import (
 
 type gatewayReleasePort struct {
 	*placementFixture
-	authority ReleaseAuthority
+	beforeAudit func()
 }
 
 func newGatewayReleasePort(t *testing.T) *gatewayReleasePort {
@@ -23,7 +23,15 @@ func newGatewayReleasePort(t *testing.T) *gatewayReleasePort {
 
 func (p *gatewayReleasePort) call(method, path, body string) (int, map[string]any) {
 	p.t.Helper()
-	server := NewServer(ServerDeps{Store: p.db, ReleaseAuthority: p.authority, Now: func() time.Time { return time.UnixMilli(p.now) },
+	server := NewServer(ServerDeps{Store: p.db, Now: func() time.Time { return time.UnixMilli(p.now) },
+		ReleaseAuthority: fixedBuild{"imageRepository": "reg/octogee-gateway", "imageTag": "next"},
+		Auditor: &MutationAuditor{Store: p.db, Now: func() time.Time {
+			if fn := p.beforeAudit; fn != nil {
+				p.beforeAudit = nil
+				fn()
+			}
+			return time.UnixMilli(p.now)
+		}},
 		Identity: IdentityProviderFunc{Fn: func(context.Context, string) (VerifiedIdentity, error) {
 			return VerifiedIdentity{OwnerID: "operator", Operator: true, OperatorOnly: true}, nil
 		}},
@@ -139,49 +147,66 @@ func TestPostgresRetirementWaitsForTheDesiredReleaseToGoLive(t *testing.T) {
 	}
 }
 
-type duringBuildResolution func()
-
-func (f duringBuildResolution) ResolveBySourceSHA(ctx context.Context, sha string) (*ResolvedGatewayRelease, error) {
-	f()
-	return fixedBuild{"imageRepository": "reg/octogee-gateway", "imageTag": "next"}.ResolveBySourceSHA(ctx, sha)
+func TestPostgresGatewayReleaseLocksRootUntilCommit(t *testing.T) {
+	const id = "shared-canary"
+	p := newGatewayReleasePort(t)
+	p.root(id, nil)
+	ctx := t.Context()
+	// Probe from another connection after the recheck but before AppendRelease.
+	probe := func() error {
+		query := platformstate.Qualify("SELECT 1 FROM $schema.gateways WHERE gateway_id=$1 FOR UPDATE NOWAIT", p.db.Schema())
+		var one int
+		return p.db.Pool().QueryRow(ctx, query, id).Scan(&one)
+	}
+	p.check(p.db.Transaction(ctx, platformstate.TransactionOptions{Label: "test.gateway-release-lock"}, func(tx *platformstate.Store) error {
+		if err := checkGatewayReleaseAppend(ctx, tx, id); err != nil {
+			return err
+		}
+		if err := probe(); platformstate.SQLState(err) != "55P03" {
+			t.Errorf("competing gateway claim should be locked out, got %v", err)
+		}
+		return nil
+	}))
+	p.check(probe())
 }
 
 func TestPostgresGatewayReleaseRechecksRestartAndRetirement(t *testing.T) {
 	const id = "shared-canary"
-	for _, reason := range []string{"runtime-restart-in-flight", "gateway-retired"} {
-		t.Run(reason, func(t *testing.T) {
-			p := newGatewayReleasePort(t)
-			p.root(id, nil)
-			p.runtime(id, p.ready(), nil)
-			p.release(id, 1, "abc1234")
-			// Both changes leave latestRelease untouched, after deploy read the root.
-			p.authority = duringBuildResolution(func() {
-				if reason == "gateway-retired" {
-					if status, body := p.call("DELETE", "/gateways/"+id, ""); status != 202 {
-						t.Fatalf("retire: %d %v", status, body)
+	for _, request := range []struct{ path, body string }{
+		{"/deploy", `{"sourceSha":"` + strings.Repeat("a", 40) + `"}`},
+		{"/releases/1/rollback", "{}"},
+	} {
+		for _, reason := range []string{"runtime-restart-in-flight", "gateway-retired"} {
+			t.Run(request.path[1:]+"/"+reason, func(t *testing.T) {
+				p := newGatewayReleasePort(t)
+				p.root(id, nil)
+				p.runtime(id, p.ready(), nil)
+				p.release(id, 1, "abc1234")
+				// Both handlers enter the audit after reading the gateway and
+				// before the release transaction. Neither claim bumps latestRelease.
+				p.beforeAudit = func() {
+					if reason == "gateway-retired" {
+						if status, body := p.call("DELETE", "/gateways/"+id, ""); status != 202 {
+							t.Fatalf("retire: %d %v", status, body)
+						}
+						return
 					}
-					return
+					p.check(p.db.Journal.CreateOperation(t.Context(), placementRow{
+						"id": "restart-1", "kind": "restart-gateway", "status": "running", "createdBy": "fixture", "createdAt": 1, "startedAt": 2,
+						"gatewayId": id, "input": placementRow{"gatewayId": id, "release": 1}, "steps": []any{},
+					}))
+					p.check(p.db.Gateways.CompareAndSetRuntimeRestartFence(t.Context(), id, nil, placementRow{
+						"gatewayId": id, "kind": "process", "attemptId": "restart-1", "phase": "dispatched",
+					}))
 				}
-				p.check(p.db.Journal.CreateOperation(t.Context(), placementRow{
-					"id": "restart-1", "kind": "restart-gateway", "status": "running", "createdBy": "fixture", "createdAt": 1, "startedAt": 2,
-					"gatewayId": id, "input": placementRow{"gatewayId": id, "release": 1}, "steps": []any{},
-				}))
-				p.check(p.db.Gateways.CompareAndSetRuntimeRestartFence(t.Context(), id, nil, placementRow{
-					"gatewayId": id, "kind": "process", "attemptId": "restart-1", "phase": "dispatched",
-				}))
-			})
-			for _, request := range []struct{ path, body string }{
-				{"/deploy", `{"sourceSha":"` + strings.Repeat("a", 40) + `"}`},
-				{"/releases/1/rollback", "{}"},
-			} {
 				status, body := p.call("POST", "/gateways/"+id+request.path, request.body)
-				if status != 409 || body["code"] != "precondition-failed" || body["reasonCode"] != reason {
+				if p.beforeAudit != nil || status != 409 || body["code"] != "precondition-failed" || body["reasonCode"] != reason {
 					t.Errorf("%s: %d %v", request.path, status, body)
 				}
 				if root := p.gateway(id); root.LatestRelease != 1 || root.DesiredRelease != 1 || p.rollouts(id) != 0 {
 					t.Errorf("%s changed release: latest %d desired %d rollouts %d", request.path, root.LatestRelease, root.DesiredRelease, p.rollouts(id))
 				}
-			}
-		})
+			})
+		}
 	}
 }
