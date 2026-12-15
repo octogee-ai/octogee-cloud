@@ -17,6 +17,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 	"io"
 	"maps"
 	"net/http"
@@ -27,6 +28,13 @@ import (
 )
 
 type returnVM struct{ warmVM }
+
+func (g *returnVM) Suspend(ctx context.Context, zone, name string) error {
+	if err := g.warmVM.Suspend(ctx, zone, name); err != nil {
+		return err
+	}
+	return errors.New("lost suspend response")
+}
 
 func (g *returnVM) Stop(context.Context, string, string) error {
 	g.events = append(g.events, "stop")
@@ -1098,7 +1106,10 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 				rt.VMHome["checkpointAcknowledgedAt"] = at
 				rt.VMHome["lastCheckpoint"] = map[string]any{"completedAt": at, "instanceId": instance}
 				check(db.FleetRegistry.Patch(ctx, from, map[string]any{"vmHome": rt.VMHome}, nil))
-				check(sm.Run(ctx, load()))
+				parkErr := sm.Run(ctx, load())
+				if instance != returnID || fallback {
+					check(parkErr)
+				}
 				if instance == returnID && fallback {
 					held := load()
 					if held.NextAttemptAt == nil || sends["retire"] != 1 || len(guest.events) != 0 || sends["activate"] != 0 {
@@ -1117,10 +1128,28 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 					}
 					check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeDisk": disk}}, nil))
 					guest.disks.Home = disk
-					if err := sm.Run(ctx, load()); err == nil || guest.state.Status != "TERMINATED" || sends["activate"] != 0 {
-						t.Fatal("activated before confirmed stop", err)
+					parkErr = sm.Run(ctx, load())
+				}
+				if instance == returnID {
+					if parkErr == nil || guest.state.Status != expectedStatus || sends["activate"] != 0 {
+						t.Fatal("activated before confirmed park", parkErr)
 					}
-					check(sm.Run(ctx, load()))
+					// The observer wins the race with the park transaction. Its
+					// observation alone must neither wake nor transfer custody.
+					root, e := db.Gateways.GetRoot(ctx, from)
+					check(e)
+					check(d.recordVM(ctx, *root, &guest.state, "observe"))
+					live, e := db.FleetRegistry.Get(ctx, from)
+					check(e)
+					held := load()
+					if live.VM["status"] != expectedStatus || live.VM["stopReason"] != nil || number(live.VMInstance["replicas"]) != 1 ||
+						held.Output["nativeSourcePark"] != nil || !vmhealth.SuspendedCheckpointBlocked(live) || vmhealth.ReturnParkMatches(live, &held, u) {
+						t.Fatal("uncommitted park became authoritative")
+					}
+					check(sm.Run(ctx, held))
+					if len(guest.events) != 1 || load().ID != held.ID {
+						t.Fatal("repeated VM power change or replaced operation")
+					}
 				}
 				if parked != (instance == returnID) {
 					t.Fatal("checkpoint accepted wrong instance")

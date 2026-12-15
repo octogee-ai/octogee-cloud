@@ -172,6 +172,17 @@ func ReleasedReturnCheckpoint(rt *platformstate.FleetRegistryRecord, op *platfor
 		integer(home, "checkpointAcknowledgedAt") == at && last["instanceId"] == rt.VM["instanceId"] && integer(last, "completedAt") >= at
 }
 
+// FrozenReturnParkObserved recognizes only an incomplete registry observation.
+// The move must still prove its active park step, provider state and disk custody.
+// Keep this separate from all admission, wake and completed park checks.
+func FrozenReturnParkObserved(rt *platformstate.FleetRegistryRecord, op *platformstate.OperationRecord) bool {
+	return ReleasedReturnCheckpoint(rt, op) && op.Kind == "migrate-user" && op.Status == "running" &&
+		op.ID != "" && op.CancellationRequestedAt == nil && op.SupersededBy == nil && op.Output["nativeSourcePark"] == nil &&
+		op.Input["fromGatewayId"] == rt.GatewayID && op.Input["uid"] == rt.VMInstance["ownerUid"] && op.Input["userSlug"] == rt.VMInstance["builderSlug"] &&
+		integer(rt.VMInstance, "replicas") == 1 && rt.VM["stopReason"] == nil && rt.VMStopOnPark == nil &&
+		rt.VMBootRecovery["ready"] == false && !recoveryBlocked(rt, *op.CutoverCommittedAt)
+}
+
 // ReturnParkMatches requires both durable custody records for a stopped
 // computer. A generic preemption or a stale suspension cannot satisfy it.
 func ReturnParkMatches(rt *platformstate.FleetRegistryRecord, op *platformstate.OperationRecord, owner *platformstate.PlatformUserRecord) bool {

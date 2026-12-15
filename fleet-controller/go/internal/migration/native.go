@@ -246,6 +246,24 @@ func (m *moveSession) native(ctx context.Context, src, dst surge.MoveEndpoint) e
 	return m.advance(ctx, next, snapshot)
 }
 
+// A VM observer can report the power change before nativeTransition records
+// it. Retry only the corresponding park action, never scheduler activation.
+func observedNativePark(rt *platformstate.FleetRegistryRecord, op *platformstate.OperationRecord) bool {
+	if !vmhealth.FrozenReturnParkObserved(rt, op) || len(op.Steps) < 2 {
+		return false
+	}
+	if rt.VM["status"] == "TERMINATED" {
+		return op.Input["source"] == "builder-activation-lease" && confirmedStop(*op)
+	}
+	n := len(op.Steps)
+	prev, _ := op.Steps[n-2].(map[string]any)
+	park, _ := op.Steps[n-1].(map[string]any)
+	completed := retirementTime(prev, "completedAt")
+	return rt.VM["status"] == "SUSPENDED" && (prev["name"] == retireNativeStep || prev["name"] == retryNativeStep) &&
+		prev["status"] == "done" && completed >= *op.CutoverCommittedAt && park["name"] == parkNativeStep &&
+		park["status"] == "running" && retirementTime(park, "startedAt") == completed
+}
+
 func confirmedStop(op platformstate.OperationRecord) bool {
 	n := len(op.Steps)
 	if n < 3 || op.CutoverCommittedAt == nil || op.Output["nativeCleanupSource"] == nil {
