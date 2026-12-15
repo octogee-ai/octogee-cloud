@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -19,6 +20,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
 )
@@ -65,12 +67,14 @@ type sharedGatewayWorkload struct {
 	podUID    string
 	images    recoveryMap
 	mutations int
+	// Transient observations of the same pod.
+	notReady, listFails, surging, terminating bool
 }
 
-func (w *sharedGatewayWorkload) replace(uid string) {
+func (w *sharedGatewayWorkload) set(f func(*sharedGatewayWorkload)) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.podUID = uid
+	f(w)
 }
 
 func (w *sharedGatewayWorkload) Request(_ context.Context, req kube.HTTPRequest) (*kube.HTTPResponse, error) {
@@ -85,15 +89,28 @@ func (w *sharedGatewayWorkload) Request(_ context.Context, req kube.HTTPRequest)
 	statuses := []any{}
 	for _, name := range []string{"gateway", "gateway-edge"} {
 		containers = append(containers, recoveryMap{"name": name, "image": w.images[name], "volumeMounts": []any{recoveryMap{"name": "data", "mountPath": "/home/node"}}})
-		statuses = append(statuses, recoveryMap{"name": name, "imageID": w.images[name], "ready": true})
+		statuses = append(statuses, recoveryMap{"name": name, "imageID": w.images[name], "ready": !w.notReady})
 	}
 	spec := recoveryMap{"volumes": []any{recoveryMap{"name": "data", "emptyDir": recoveryMap{}}}, "containers": containers}
 	rs := "octogee-gateway-" + w.gw + "-rs"
 	var body any
 	switch {
 	case strings.Contains(req.Path, "/pods"):
-		pod := kube.K8sObject{Metadata: kube.ObjectMeta{Name: "pod-" + w.podUID, Namespace: "fixture", UID: w.podUID, ResourceVersion: "1", Labels: map[string]string{"gateway-id": w.gw, "gateway-instance": w.gw}, OwnerReferences: []kube.OwnerReference{{Kind: "ReplicaSet", Name: rs, UID: "rs-uid", Controller: &yes}}}, Spec: spec, Status: recoveryMap{"phase": "Running", "containerStatuses": statuses, "conditions": []any{recoveryMap{"type": "Ready", "status": "True"}}}}
-		body = recoveryMap{"metadata": recoveryMap{"resourceVersion": "1"}, "items": []any{pod}}
+		if w.listFails {
+			return &kube.HTTPResponse{Status: 503, Body: []byte(`{"reason":"ServiceUnavailable"}`)}, nil
+		}
+		pod := func(uid string) kube.K8sObject {
+			return kube.K8sObject{Metadata: kube.ObjectMeta{Name: "pod-" + uid, Namespace: "fixture", UID: uid, ResourceVersion: "1", Labels: map[string]string{"gateway-id": w.gw, "gateway-instance": w.gw}, OwnerReferences: []kube.OwnerReference{{Kind: "ReplicaSet", Name: rs, UID: "rs-uid", Controller: &yes}}}, Spec: spec, Status: recoveryMap{"phase": "Running", "containerStatuses": statuses, "conditions": []any{recoveryMap{"type": "Ready", "status": "True"}}}}
+		}
+		current := pod(w.podUID)
+		if w.terminating {
+			current.Metadata.DeletionTimestamp = "2026-12-15T00:00:00Z"
+		}
+		items := []any{current}
+		if w.surging {
+			items = append(items, pod(w.podUID+"-next"))
+		}
+		body = recoveryMap{"metadata": recoveryMap{"resourceVersion": "1"}, "items": items}
 	case strings.Contains(req.Path, "/replicasets/"):
 		body = kube.K8sObject{Metadata: kube.ObjectMeta{Name: rs, Namespace: "fixture", UID: "rs-uid", ResourceVersion: "1", OwnerReferences: []kube.OwnerReference{{Kind: "Deployment", Name: "octogee-gateway-" + w.gw, UID: "dep-uid", Controller: &yes}}}, Spec: recoveryMap{"replicas": 1, "template": recoveryMap{"spec": spec}}}
 	case strings.Contains(req.Path, "/deployments/"):
@@ -145,7 +162,7 @@ func TestPostgresRestoreRecoveryEndsWhenItsPodIsReplaced(t *testing.T) {
 	check(err)
 	payload := resolved.Payload
 	check(db.Gateways.CreateRoot(ctx, recoveryMap{"gatewayId": gw, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
-	check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: gw, Release: 1, CreatedAt: 1, CreatedBy: "fixture", Payload: payload, PayloadHash: strings.Repeat("f", 64)}))
+	check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: gw, Release: 1, CreatedAt: 1, CreatedBy: "fixture", Payload: payload, PayloadHash: helm.CanonicalFingerprint(payload)}))
 	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: 1}))
 	check(db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: slug, Persona: recoveryMap{"name": "Test"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
 	check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: gw, UID: uid, Slug: slug, Epoch: 8, State: "serving", Source: "migrate-user", CreatedAt: 1, UpdatedAt: 1}))
@@ -185,28 +202,120 @@ func TestPostgresRestoreRecoveryEndsWhenItsPodIsReplaced(t *testing.T) {
 		t.Fatalf("restore recovery did not claim the pod: %v", root.RuntimeRestartFence)
 	}
 
-	workload.replace("pod-2")
-	started := clock
-	for i := 0; i < 36; i++ {
-		clock = clock.Add(10 * time.Minute)
-		_ = d.operationTick(ctx)
-		_, err = loops.RunStuckOpReaperTick(ctx, loops.ReaperDeps{Store: db, Now: now})
-		check(err)
-		_, err = loops.ResumeOrphanedOperations(ctx, loops.ResumeOrphanedDeps{Store: db, ControllerStartedAt: clock.UnixMilli(), Now: now})
-		check(err)
+	rounds := func(n int) {
+		t.Helper()
+		for i := 0; i < n; i++ {
+			clock = clock.Add(10 * time.Minute)
+			_ = d.operationTick(ctx)
+			_, err := loops.RunStuckOpReaperTick(ctx, loops.ReaperDeps{Store: db, Now: now})
+			check(err)
+			_, err = loops.ResumeOrphanedOperations(ctx, loops.ResumeOrphanedDeps{Store: db, ControllerStartedAt: clock.UnixMilli(), Now: now})
+			check(err)
+		}
 	}
-	op, err := db.Journal.GetOperation(ctx, recovery)
+	read := func() (*platformstate.OperationRecord, *platformstate.GatewayRoot) {
+		t.Helper()
+		op, err := db.Journal.GetOperation(ctx, recovery)
+		check(err)
+		root, err := db.Gateways.GetRoot(ctx, gw)
+		check(err)
+		return op, root
+	}
+	for _, transient := range []struct {
+		name  string
+		apply func(*sharedGatewayWorkload)
+	}{
+		{"restarting containers", func(w *sharedGatewayWorkload) { w.notReady = true }},
+		{"unreadable pod list", func(w *sharedGatewayWorkload) { w.listFails = true }},
+		{"surge pod beside it", func(w *sharedGatewayWorkload) { w.surging = true }},
+		{"terminating", func(w *sharedGatewayWorkload) { w.terminating = true }},
+	} {
+		workload.set(transient.apply)
+		rounds(6)
+		op, root := read()
+		if op.Status != "running" || root.RuntimeRestartFence["attemptId"] != recovery || nestedMap(root.RuntimeRestartFence, "target")["podUid"] != "pod-1" {
+			t.Fatalf("%s ended the recovery: %s %v", transient.name, op.Status, op.Error)
+		}
+		workload.set(func(w *sharedGatewayWorkload) {
+			w.notReady, w.listFails, w.surging, w.terminating = false, false, false, false
+		})
+	}
+
+	workload.set(func(w *sharedGatewayWorkload) { w.podUID = "pod-2" })
+	started := clock
+	rounds(36)
+	op, root := read()
+	t.Logf("after %s: recovery status=%s attempts=%v error=%q; fence=%v; kubernetes writes=%d", clock.Sub(started), op.Status, ptrInt(op.Attempts), ptrString(op.Error), root.RuntimeRestartFence != nil, workload.mutations)
+	if op.Status != "failed" || op.Error == nil || *op.Error != "restore recovery pod was replaced; its restored home is gone" || op.CompletedAt == nil || *op.CompletedAt > started.Add(10*time.Minute).UnixMilli() {
+		t.Fatalf("restore recovery for a replaced pod did not fail with its reason on the next tick: %s %v", op.Status, op.Error)
+	}
+	if root.RuntimeRestartFence != nil {
+		t.Fatalf("failed restore recovery still fences the gateway: %v", root.RuntimeRestartFence)
+	}
+
+	runner := &captureHelm{}
+	helmd := deploymentReconciler{store: db, runner: runner, namespace: "fixture", chart: "/test", chartFP: "fingerprint", now: now,
+		beforeWrite: func(context.Context, platformstate.GatewayRoot) error { return nil },
+		record:      func(context.Context, platformstate.GatewayRoot, helm.UpsertInstanceOpts, bool) error { return nil }}
+	rel, err := db.Gateways.GetRelease(ctx, gw, root.DesiredRelease)
+	check(err)
+	if err := helmd.reconcilePod(ctx, *root, rel, nil, nil, false); err != nil || len(runner.writes) != 1 {
+		t.Fatalf("reconciler still skips the gateway: %v, %d writes", err, len(runner.writes))
+	}
+	if code, out := call("PATCH", "/gateways/"+gw, `{"desiredStatus":"running"}`); code != 202 {
+		t.Fatalf("PATCH /gateways refused after the recovery failed: %d %v", code, out)
+	}
+	root, err = db.Gateways.GetRoot(ctx, gw)
+	check(err)
+	if err := db.Transaction(ctx, platformstate.TransactionOptions{ReadOnly: true}, func(tx *platformstate.Store) error {
+		return adminapi.ClaimRetirement(ctx, tx, root, "retire-probe", "operator", clock.UnixMilli(), nil)
+	}); err == nil || strings.Contains(err.Error(), "gateway unavailable for retirement") {
+		t.Fatalf("retirement still refused for the fence, or accepted with a user assigned: %v", err)
+	}
+	queued := platformstate.OperationRecord{ID: "drain", Kind: "migrate-user", Status: "pending", CreatedAt: clock.UnixMilli(), Input: recoveryMap{"uid": "other", "fromGatewayId": gw, "toGatewayId": "shared-peer"}}
+	listed, err := db.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
+	check(err)
+	if picked := selectOperations(append(listed, queued), clock.UnixMilli()); !slices.ContainsFunc(picked, func(o platformstate.OperationRecord) bool { return o.ID == "drain" }) {
+		t.Fatal("a move off the gateway is still locked out")
+	}
+
+	code, out = call("POST", "/gateways/"+gw+"/recover-restore", `{"sourceSha":"`+sha+`","operationId":"`+move+`","reauthorizeAttemptId":"a1","supersedeRecoveryId":"`+recovery+`"}`)
+	if code != 409 {
+		t.Fatalf("superseded a recovery that no longer holds a fence: %d %v", code, out)
+	}
+	code, out = call("POST", "/gateways/"+gw+"/recover-restore", `{"sourceSha":"`+sha+`","operationId":"`+move+`","reauthorizeAttemptId":"a1"}`)
+	if code != 202 {
+		t.Fatalf("a new recovery for the replacement pod was refused: %d %v", code, out)
+	}
+	retry := textField(out, "operationId")
+	rounds(1)
+	root, err = db.Gateways.GetRoot(ctx, gw)
+	check(err)
+	if root.RuntimeRestartFence["attemptId"] != retry || nestedMap(root.RuntimeRestartFence, "target")["podUid"] != "pod-2" {
+		t.Fatalf("new recovery did not claim the replacement pod: %v", root.RuntimeRestartFence)
+	}
+	workload.set(func(w *sharedGatewayWorkload) {
+		w.images = nestedMap(nestedMap(root.RuntimeRestartFence, "target"), "images")
+	})
+	rounds(1)
+	done, err := db.Journal.GetOperation(ctx, retry)
+	check(err)
+	user, err := db.Users.Get(ctx, uid)
+	check(err)
+	a, err := db.Gateways.GetAssignment(ctx, gw, uid)
 	check(err)
 	root, err = db.Gateways.GetRoot(ctx, gw)
 	check(err)
-	patchCode, _ := call("PATCH", "/gateways/"+gw, `{"desiredRelease":1}`)
-	t.Logf("after %s: recovery status=%s attempts=%v error=%v; fence=%v; PATCH /gateways=%d; kubernetes writes=%d", clock.Sub(started), op.Status, ptrInt(op.Attempts), op.Error, root.RuntimeRestartFence != nil, patchCode, workload.mutations)
-	if op.Status == "running" || op.Status == "pending" {
-		t.Fatalf("restore recovery for a replaced pod is still %s after %s", op.Status, clock.Sub(started))
+	if done.Status != "succeeded" || done.RestoreRuntimeRecovery["podUid"] != "pod-2" || root.RuntimeRestartFence != nil || user.Fences.RestoreFence["reauthorizedBy"] != retry || a.State != "serving" {
+		t.Fatalf("recovery on the replacement pod did not complete: %s %v fence=%v", done.Status, done.Error, root.RuntimeRestartFence)
 	}
-	if root.RuntimeRestartFence["attemptId"] == recovery {
-		t.Fatalf("ended restore recovery %s still fences the gateway", op.Status)
+}
+
+func ptrString(p *string) string {
+	if p == nil {
+		return ""
 	}
+	return *p
 }
 
 func ptrInt(p *int) int {
