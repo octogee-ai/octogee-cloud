@@ -222,6 +222,7 @@ func (tx *publication) returningAgent(claim transferClaim, rel string, before di
 }
 
 type stageReceipt struct {
+	Retained    *retainedCheckout       `json:",omitempty"`
 	Routing     map[string]routingStart `json:"routing,omitempty"`
 	Preserve    bool
 	Attempt     string
@@ -282,6 +283,9 @@ func (tx *publication) agentConflict(path string, want directoryKey) string {
 }
 
 func (tx *publication) checkPreviousAgents(ctx context.Context) error {
+	if err := tx.checkRetained(ctx, filepath.Join(tx.dir, "previous")); err != nil {
+		return err
+	}
 	for rel, digest := range tx.retired {
 		actual, err := treeDigest(ctx, tx.root, filepath.Join(tx.dir, "previous", rel))
 		if err != nil || actual != digest {
@@ -359,7 +363,12 @@ func (m *MigrationHTTPState) newPublication(ctx context.Context, scope transferS
 		}
 		tx.Moves = append(tx.Moves, publishMove{rel, before, after})
 	}
-	if tx.Moves[0].Before.Inode != 0 || tx.Moves[1].Before.Inode != 0 {
+	phase = "publish-retained"
+	if err := m.bindRetained(ctx, tx, scope, claim); err != nil {
+		return nil, err
+	}
+	phase = "publish"
+	if tx.Retained == nil && (tx.Moves[0].Before.Inode != 0 || tx.Moves[1].Before.Inode != 0) {
 		phase = "publish-precopy"
 		file, err := publicationFile(root, scope.slug, "pre.json")
 		if err != nil {

@@ -86,6 +86,15 @@ func builderIdentity(ctx context.Context, tx FleetBrokerStore, b middleware.Boun
 			return nil, err
 		}
 		id["bootMode"] = mode
+		if previous, _ := body["completedTargetMigrationId"].(string); mode == "prelaunch" && computer && previous != "" {
+			verified, err := retiredBuilderTarget(ctx, tx, b, root, rt, previous)
+			if err != nil {
+				return nil, err
+			}
+			if verified {
+				id["retiredTargetMigrationId"] = previous
+			}
+		}
 		if migration != "" {
 			id["activationMigrationId"] = migration
 		}

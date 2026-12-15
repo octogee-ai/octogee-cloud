@@ -14,6 +14,7 @@ import (
 )
 
 type transferClaim struct {
+	preSource        string
 	sameGateway      bool
 	heldFor          string
 	assignmentState  string
@@ -45,6 +46,7 @@ func (m *MigrationHTTPState) transferClaim(ctx context.Context, scope transferSc
 			if err != nil || snap == nil || snap.UID != owner.OwnerUID || snap.Slug != scope.slug || snap.GatewayID == m.GatewayID || snap.Status != "complete" {
 				return claim, staleSource
 			}
+			claim.preSource = snap.GatewayID
 			claim.custody.UID = owner.OwnerUID
 			if !claim.custody.Valid() {
 				return claim, staleSource
@@ -163,7 +165,7 @@ func (m *MigrationHTTPState) stillCurrent(scope transferScope, source bool, prev
 		if err != nil {
 			return err
 		}
-		if previous.heldFor != now.heldFor || previous.assignmentState != now.assignmentState || previous.builderClaimedAt != now.builderClaimedAt || !previous.custody.Equal(now.custody) || !reflect.DeepEqual(previous.roster, now.roster) {
+		if previous.preSource != now.preSource || previous.heldFor != now.heldFor || previous.assignmentState != now.assignmentState || previous.builderClaimedAt != now.builderClaimedAt || !previous.custody.Equal(now.custody) || !reflect.DeepEqual(previous.roster, now.roster) {
 			return staleSource
 		}
 		return nil

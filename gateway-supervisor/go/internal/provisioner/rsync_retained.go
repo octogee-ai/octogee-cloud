@@ -1,0 +1,194 @@
+package provisioner
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
+)
+
+// A returned computer keeps its former checkout. Neither the pre-copy nor
+// cancellation owns these files. The authoritative final transfer includes
+// the entire workspace, so leave this baseline in place until publication.
+type retainedCheckout struct {
+	Source         string
+	Generation     int64
+	Workspace, Git incomingTree
+}
+
+func retainedActivation(owner *identity.UserClaimRecord, in incomingReceipt, source string) bool {
+	return owner != nil && owner.Generation != nil && *owner.Generation > 1 && owner.LeaseID != nil && *owner.LeaseID != "" && !strings.HasPrefix(*owner.LeaseID, "operator-") &&
+		owner.OverlayAppliedAt != nil && owner.ClaimedAt == in.ClaimedAt && owner.OwnerUID == in.Owner && owner.GatewayID == in.Gateway && owner.BuilderSlug == in.Slug &&
+		strings.HasPrefix(source, "shared-") && source != in.Gateway && in.Migration == fmt.Sprintf("mig-builder-activate-%s-g%d", in.Gateway, *owner.Generation)
+}
+
+func checkoutTrees(ctx context.Context, root, base, slug string) (retainedCheckout, error) {
+	var out retainedCheckout
+	for parent, dst := range map[string]*incomingTree{"customers": &out.Workspace, "git-metadata": &out.Git} {
+		dir := filepath.Join(base, parent, slug)
+		key, err := dirKey(root, dir)
+		if err != nil {
+			return out, err
+		}
+		if key.Inode == 0 {
+			continue
+		}
+		if parent == "customers" {
+			for _, marker := range []string{MountedMarkerFile, MigratingInPinFile, ".mounted", ".migrating-in.json"} {
+				if _, err := os.Lstat(filepath.Join(dir, marker)); !errors.Is(err, os.ErrNotExist) {
+					return out, errRefuseStage
+				}
+			}
+		}
+		digest, err := treeDigest(ctx, root, dir)
+		if err != nil {
+			return out, err
+		}
+		*dst = incomingTree{key, digest}
+	}
+	return out, nil
+}
+
+func (m *MigrationHTTPState) retainCheckout(ctx context.Context, s *rsyncImportSession, phase *string) (bool, error) {
+	if s.mode != "pre" || s.surge != nil || m.Lifecycle == nil || !m.Lifecycle.IsConfiguredUser(s.slug) {
+		return false, nil
+	}
+	root := m.OpenClawDir
+	existing := false
+	for _, parent := range []string{"customers", "git-metadata"} {
+		key, err := dirKey(root, filepath.Join(root, parent, s.slug))
+		if err != nil {
+			return false, err
+		}
+		existing = existing || key.Inode != 0
+	}
+	if !existing {
+		return false, nil
+	}
+	if s.finalClaim == nil || m.finalCandidate == nil || s.finalClaim.sameGateway || m.LookupEnv == nil || m.LookupEnv("GATEWAY_RUNTIME_KIND") != "gce-vm" {
+		return false, errRefuseStage
+	}
+	*phase = "precopy-receipt"
+	expected, err := m.incomingScope(s.transferScope, s.finalClaim)
+	if err != nil {
+		return false, err
+	}
+	file, err := publicationFile(root, s.slug, "incoming.json")
+	if err != nil {
+		return false, err
+	}
+	var in incomingReceipt
+	if readReceipt(file, &in) != nil || !in.matches(expected) {
+		return false, errRefuseStage
+	}
+	for _, parent := range []string{"customers", "git-metadata"} {
+		if _, ok := in.Trees[filepath.Join(parent, s.slug)]; ok {
+			return false, errRefuseStage
+		}
+	}
+	for _, name := range []string{"publishing", "pre.json"} {
+		if _, err := os.Lstat(filepath.Join(filepath.Dir(file), name)); !errors.Is(err, os.ErrNotExist) {
+			return false, errRefuseStage
+		}
+	}
+	if !m.untouchedTarget(ctx, s.slug) || !m.sessionCurrent(ctx, s) {
+		return false, errRefuseStage
+	}
+	*phase = "precopy-tree"
+	old, err := checkoutTrees(ctx, root, root, s.slug)
+	if err != nil || old.Workspace.Key.Inode == 0 && old.Git.Key.Inode == 0 {
+		return false, errRefuseStage
+	}
+	*phase = "precopy-claim"
+	owner, err := m.freshClaim(s.slug)
+	if err != nil || !retainedActivation(owner, in, s.finalClaim.preSource) {
+		return false, errRefuseStage
+	}
+	*phase = "precopy-identity"
+	broker := m.Lifecycle.Broker.Base
+	live, err := broker.BuilderIdentity(ctx, fleetbroker.BuilderIdentityOptions{})
+	if err != nil || live == nil || live.State != "claimed" || live.GatewayID != in.Gateway || live.BuilderSlug != in.Slug || live.OwnerUID != in.Owner || live.Generation == nil || *live.Generation != *owner.Generation || live.LeaseID == nil || *live.LeaseID != *owner.LeaseID {
+		return false, errRefuseStage
+	}
+	*phase = "precopy-owner"
+	rows, err := broker.AssignmentRoster(ctx)
+	if err != nil || len(rows) != 0 || !m.untouchedTarget(ctx, s.slug) || !m.sessionCurrent(ctx, s) {
+		return false, errRefuseStage
+	}
+	*phase = "precopy-baseline"
+	old.Source, old.Generation = s.finalClaim.preSource, *owner.Generation
+	if in.Retained != nil && *in.Retained != old {
+		return false, errRefuseStage
+	}
+	in.Retained = &old
+	return true, writeReceipt(file, in)
+}
+
+func (m *MigrationHTTPState) bindRetained(ctx context.Context, tx *publication, scope transferScope, claim transferClaim) error {
+	if !tx.prelaunch {
+		return nil
+	}
+	file, err := publicationFile(tx.root, scope.slug, "incoming.json")
+	if err != nil {
+		return err
+	}
+	var in incomingReceipt
+	if err := readReceipt(file, &in); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if in.Retained == nil {
+		return nil
+	}
+	expected, err := m.incomingScope(scope, &claim)
+	if err != nil || !in.matches(expected) || claim.roster.Migration.SourceGatewayID != in.Retained.Source || m.LookupEnv("GATEWAY_RUNTIME_KIND") != "gce-vm" {
+		return errRefuseStage
+	}
+	owner, err := m.freshClaim(scope.slug)
+	if err != nil || !retainedActivation(owner, in, in.Retained.Source) || *owner.Generation != in.Retained.Generation {
+		return errRefuseStage
+	}
+	tx.Retained = in.Retained
+	return tx.checkRetained(ctx, tx.root)
+}
+
+func (tx *publication) checkRetained(ctx context.Context, base string) error {
+	if tx.Retained == nil {
+		return nil
+	}
+	r := tx.Retained
+	if !tx.prelaunch || len(tx.Moves) < 2 || r.Git.Key != tx.Moves[0].Before || r.Workspace.Key != tx.Moves[1].Before || r.Workspace.Key.Inode == 0 && r.Git.Key.Inode == 0 {
+		return errRefuseStage
+	}
+	actual, err := checkoutTrees(ctx, tx.root, base, tx.Slug)
+	if err != nil || actual.Git != r.Git || actual.Workspace != r.Workspace {
+		return errRefuseStage
+	}
+	return nil
+}
+
+// Keep all originals, including metadata, in one atomic directory rename.
+// A failure leaves the existing publication journal available for retry.
+func (tx *publication) finishFiles(ctx context.Context) error {
+	if tx.Retained == nil {
+		return os.RemoveAll(tx.dir)
+	}
+	if tx.Phase != "mounted" || tx.checkRetained(ctx, filepath.Join(tx.dir, "previous")) != nil {
+		return errRefuseStage
+	}
+	backup, err := publicationFile(tx.root, tx.Slug, fmt.Sprintf("retained-%x", sha256.Sum256([]byte(tx.Custody.MigrationID))))
+	if err != nil {
+		return err
+	}
+	if _, err := os.Lstat(backup); !errors.Is(err, os.ErrNotExist) {
+		return errRefuseStage
+	}
+	return os.Rename(tx.dir, backup)
+}

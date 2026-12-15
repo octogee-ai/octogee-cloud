@@ -185,6 +185,10 @@ func TestFleetBrokerClientMethodsAndDenials(t *testing.T) {
 					return
 				}
 				w.Header().Set("Content-Type", "application/json")
+				if body["completedTargetMigrationId"] == "mig-builder-activate-gw-alice-g1" && body["durableRebuildHeld"] == true {
+					_, _ = w.Write([]byte(`{"identity":{"gatewayId":"gw-alice","state":"claimed","ownerUid":"uid-alice","builderSlug":"alice","leaseId":"l1","generation":2,"bootMode":"prelaunch","retiredTargetMigrationId":"mig-builder-activate-gw-alice-g1"}}`))
+					return
+				}
 				_, _ = w.Write([]byte(`{"identity":{"gatewayId":"gw-alice","state":"claimed","ownerUid":"uid-alice","builderSlug":"alice","leaseId":"l1","generation":2,"bootMode":"prelaunch"}}`))
 			case "/internal/fleet/assignment-roster":
 				w.Header().Set("Content-Type", "application/json")
@@ -229,6 +233,14 @@ func TestFleetBrokerClientMethodsAndDenials(t *testing.T) {
 		t.Fatalf("BuilderIdentity = %+v, %v", id, err)
 	}
 
+	const oldTarget = "mig-builder-activate-gw-alice-g1"
+	if id.RetiredTargetMigrationID != "" {
+		t.Fatal("unexpected unrequested proof")
+	}
+	proof, err := client.BuilderIdentity(context.Background(), BuilderIdentityOptions{NativeBoot: true, DurableRebuildHeld: true, CompletedTargetMigrationID: oldTarget})
+	if err != nil || proof.RetiredTargetMigrationID != oldTarget {
+		t.Fatalf("retired target proof = %+v, %v", proof, err)
+	}
 	roster, err := client.AssignmentRoster(context.Background())
 	if err != nil || len(roster) != 1 || roster[0].UID != "uid-alice" || roster[0].State != "serving" || roster[0].Epoch != 0 {
 		t.Fatalf("AssignmentRoster = %+v, %v", roster, err)
