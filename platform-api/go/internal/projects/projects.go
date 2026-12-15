@@ -23,7 +23,6 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/secretstore"
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/connectors"
-	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/publicroutes"
@@ -235,7 +234,7 @@ type ProjectsDeps struct {
 	ProvisionAgent     func(context.Context, string, string, string) error
 	Store              ProjectsStore
 	Github             *GithubClient
-	Blobs              fleetbroker.BlobStore
+	SaveWorkspaceBlob  func(ctx context.Context, slug, name string, data []byte) error
 	DeliveryIntents    DeliveryIntentsStore
 	FeaturePolicy      *publicroutes.FeaturePolicy
 	VerifyToken        middleware.TokenVerifier
@@ -570,35 +569,51 @@ func NewGithubWorkspaceRoutesHandler(deps ProjectsDeps) http.Handler {
 		org := hosts.WorkspaceGiteaOrg(wsSlug)
 		wsRepo := hosts.RepoNameForRole(hosts.GitRepoRole{Kind: hosts.RepoRoleWorkspace})
 		fileCount := 0
+		skipped := []map[string]string{}
+		skip := func(p, reason string) {
+			skipped = append(skipped, map[string]string{"path": p, "reason": reason})
+		}
 		for _, entry := range tree {
 			if !isImportableTreeEntry(entry) {
 				continue
 			}
 			targetPath := targetDir + "/" + entry.Path
 			if !validateWorkspaceRelPath(targetPath) {
+				skip(entry.Path, "invalid_path")
 				continue
 			}
 			b64, berr := gh.FetchBlobBase64(r.Context(), ref.Owner, ref.Repo, entry.SHA, ghTok)
 			if berr != nil {
+				skip(entry.Path, "fetch_failed")
 				continue
 			}
 			if isTextExtension(entry.Path) {
-				if werr := deps.Store.WriteGiteaFile(r.Context(), org, wsRepo, targetPath, b64, fmt.Sprintf("import: %s from %s/%s", entry.Path, ref.Owner, ref.Repo)); werr == nil {
-					fileCount++
+				if werr := deps.Store.WriteGiteaFile(r.Context(), org, wsRepo, targetPath, b64, fmt.Sprintf("import: %s from %s/%s", entry.Path, ref.Owner, ref.Repo)); werr != nil {
+					skip(entry.Path, "save_failed")
+					continue
 				}
-			} else if deps.Blobs != nil {
+			} else {
 				rawBytes, derr := base64.StdEncoding.DecodeString(b64)
-				if derr == nil {
-					if serr := deps.Blobs.Save(r.Context(), "customers/"+wsSlug+"/"+targetPath, rawBytes, "application/octet-stream", ""); serr == nil {
-						fileCount++
-					}
+				if derr != nil {
+					skip(entry.Path, "fetch_failed")
+					continue
+				}
+				if deps.SaveWorkspaceBlob == nil {
+					skip(entry.Path, "save_failed")
+					continue
+				}
+				if serr := deps.SaveWorkspaceBlob(r.Context(), wsSlug, targetPath, rawBytes); serr != nil {
+					skip(entry.Path, "save_failed")
+					continue
 				}
 			}
+			fileCount++
 		}
 		server.WriteJSON(w, http.StatusOK, map[string]any{
 			"success":   true,
 			"targetDir": targetDir,
 			"fileCount": fileCount,
+			"skipped":   skipped,
 		})
 	})))
 

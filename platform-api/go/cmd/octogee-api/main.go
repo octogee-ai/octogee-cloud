@@ -463,13 +463,13 @@ func main() {
 		GiteaToken:  giteaToken,
 	}
 	projectsDeps := projects.ProjectsDeps{
-		Store:           projectsAdapter,
-		Blobs:           blobs,
-		DeliveryIntents: projects.NewPostgresDeliveryIntentsStore(pool),
-		FeaturePolicy:   featurePolicy,
-		VerifyToken:     userVerifier,
-		CreateLimiter:   middleware.NewRateLimiter(30, time.Minute, nil, logger),
-		Logger:          logger,
+		Store:             projectsAdapter,
+		SaveWorkspaceBlob: internalroutes.NewWorkspaceBlobWriter(blobs),
+		DeliveryIntents:   projects.NewPostgresDeliveryIntentsStore(pool),
+		FeaturePolicy:     featurePolicy,
+		VerifyToken:       userVerifier,
+		CreateLimiter:     middleware.NewRateLimiter(30, time.Minute, nil, logger),
+		Logger:            logger,
 	}
 	platformDeps := internalroutes.PlatformStateAPIDeps{RevokeConnectorGrants: connectorReader.RevokeForDeletion, ReadFreshToken: connectorReader.ReadFreshToken, Github: projects.NewGithubClient(nil), Store: fullPlatformAdapter, ChatHost: chatHost, GitHost: gitHost, Secrets: secrets, Intents: projectsDeps.DeliveryIntents}
 	var readRuntimePolicies func(context.Context, []string) (map[string]fleetbroker.RuntimePolicy, error)
