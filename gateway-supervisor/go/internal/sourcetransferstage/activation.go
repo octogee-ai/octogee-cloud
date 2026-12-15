@@ -190,7 +190,7 @@ func CaptureSharedSource(ctx context.Context, plan WorkspacePlan, stage, configP
 		if err := validateSourceConfigFiles(plan.Root, configPath); err != nil {
 			return nil, err
 		}
-		exported, err := exportActivationManifestWithSecret(configPath, plan.Root, plan.Slug, plan.ClosedAccounts)
+		exported, err := exportActivationManifestWithSecret(configPath, plan.Root, plan.Slug)
 		if err != nil {
 			return nil, err
 		}

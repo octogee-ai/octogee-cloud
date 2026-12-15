@@ -89,12 +89,11 @@ type WorkspaceIdentities struct {
 // WorkspacePlan is derived from the agent manifest. Private project
 // workspaces and public project checkouts have distinct identity files.
 type WorkspacePlan struct {
-	Root, Slug     string
-	Agents         []string
-	Private        map[string]bool
-	ClosedAccounts map[string]any
-	Custody        IdentityCustody
-	Current        func(context.Context) error
+	Root, Slug string
+	Agents     []string
+	Private    map[string]bool
+	Custody    IdentityCustody
+	Current    func(context.Context) error
 }
 
 func (p WorkspacePlan) paths() (map[string]string, error) {

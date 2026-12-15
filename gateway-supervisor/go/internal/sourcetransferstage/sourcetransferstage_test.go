@@ -251,7 +251,7 @@ func TestActivationExportRefusesUnconvergedAppliedFingerprints(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		_, err := exportActivationManifestWithSecret(filepath.Join(root, "openclaw.json"), root, "alice", nil)
+		_, err := exportActivationManifestWithSecret(filepath.Join(root, "openclaw.json"), root, "alice")
 		if err == nil || !strings.Contains(err.Error(), "converge it before migration") {
 			t.Fatalf("%q: %v", fp, err)
 		}
