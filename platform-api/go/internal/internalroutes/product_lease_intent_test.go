@@ -1,6 +1,7 @@
 package internalroutes
 
 import (
+	"net/http"
 	"reflect"
 	"strings"
 	"testing"
@@ -111,5 +112,46 @@ func TestAdminTerminateIntent(t *testing.T) {
 				t.Fatal(u.ActivationLease)
 			}
 		})
+	}
+}
+
+func TestAdminTerminationPreservesReturn(t *testing.T) {
+	uid := "u-lease"
+	store := &mockPlatformStore{
+		users: map[string]*platformstate.PlatformUserRecord{uid: {
+			UID: uid, Gateway: &platformstate.IsolatedGatewayMirror{GatewayID: "shared-a"},
+		}},
+		gateways: map[string]*platformstate.GatewayRoot{
+			"shared-a": {GatewayID: "shared-a", GatewayClass: "shared", DesiredStatus: "running"},
+			"vm-a": {GatewayID: "vm-a", GatewayClass: "isolated", OwnerUID: &uid, Allocation: &platformstate.IsolatedGatewayAllocation{
+				Kind: "disposable-builder", ClaimedByUID: uid, LeaseID: "lease", Generation: 19,
+			}},
+		},
+	}
+	checkTerminationAfterReturn(t, NewPlatformStateAPIHandler(PlatformStateAPIDeps{Store: store}))
+}
+
+// Exercise identical Product requests against the in-memory and PostgreSQL stores.
+func checkTerminationAfterReturn(t *testing.T, h http.Handler) {
+	t.Helper()
+	const path = "/users/u-lease/activation-lease"
+	call := func(body, fragment string) {
+		t.Helper()
+		rec := productCall(h, "POST", path, body)
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), fragment) {
+			t.Fatalf("expected %s, got %d %s", fragment, rec.Code, rec.Body)
+		}
+	}
+	call(`{"leaseId":"lease","generation":19,"status":"active","targetGatewayId":"vm-a","metadata":{"observedAt":1000}}`, `"requestedAt":1000`)
+	call(adminReturnBody, `"adopted":false`)
+	const terminate = `{"status":"active","reason":"admin-terminate","leaseId":"lease","generation":19,"expectedLeaseId":"lease","expectedGeneration":19,"expectedStatuses":["active"],"metadata":{"operatorTerminateRequestedAt":2000,"operatorTerminateRequestedBy":"second"}}`
+	call(terminate, `"adopted":false`)
+	retry := strings.NewReplacer("active", "returning", "2000", "3000", "second", "third").Replace(terminate)
+	call(retry, `"adopted":true`)
+	rec := productCall(h, "GET", "/users/u-lease", "")
+	for _, field := range []string{`"status":"returning"`, `"returnRequestedAt":1234`, `"returnRequestedBy":"admin"`, `"operatorTerminateRequestedAt":2000`, `"operatorTerminateRequestedBy":"second"`} {
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), field) {
+			t.Fatalf("missing %s after termination retry: %d %s", field, rec.Code, rec.Body)
+		}
 	}
 }

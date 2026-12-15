@@ -64,7 +64,10 @@ func adminLeaseIntent(ctx context.Context, tx LeaseStore, user *platformstate.Pl
 		next["status"] = "returning"
 		next["operatorTerminateRequestedAt"], next["operatorTerminateRequestedBy"] = at, by
 	}
-	next["returnRequestedAt"], next["returnRequestedBy"] = at, by
+	// Termination can follow a separate return. Preserve its original audit pair.
+	if existing["returnRequestedAt"] == nil {
+		next["returnRequestedAt"], next["returnRequestedBy"] = at, by
+	}
 	return next, false, nil
 }
 

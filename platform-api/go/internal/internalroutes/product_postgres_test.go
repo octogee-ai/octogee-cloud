@@ -162,6 +162,36 @@ func TestPostgresProductBroker(t *testing.T) {
 	t.Run("activity-access", func(t *testing.T) { exerciseActivityAccess(t, db) })
 	t.Run("workspace-sessions", func(t *testing.T) { exerciseWorkspaceSessions(t, db) })
 	t.Run("agent-anchors", func(t *testing.T) { exerciseAgentAnchors(t, db) })
+	t.Run("termination-after-return", func(t *testing.T) {
+		ctx := t.Context()
+		const uid = "u-lease"
+		if rec := productCall(h, "PUT", "/users/"+uid+"/account", `{"name":"Lease","email":"lease@example.test"}`); rec.Code != 201 {
+			t.Fatal(rec.Body)
+		}
+		if err := db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: "leaseowner", Persona: map[string]any{"name": "Lease"}, CreatedAt: 1000, ProvisioningStartedAt: 1000}); err != nil {
+			t.Fatal(err)
+		}
+		for id, class := range map[string]string{"shared-a": "shared", "vm-a": "isolated"} {
+			root := map[string]any{"gatewayId": id, "gatewayClass": class, "createdAt": 1000, "createdBy": "op", "updatedAt": 1000, "updatedBy": "op", "latestRelease": 1, "desiredRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "imageProfile": "standard"}
+			if class == "isolated" {
+				root["ownerUid"], root["builderSlug"] = uid, "leaseowner"
+				root["allocation"] = map[string]any{"leaseId": "lease", "generation": 19, "claimedByUid": uid}
+			}
+			if err := db.Gateways.CreateRoot(ctx, root); err != nil {
+				t.Fatal(err)
+			}
+		}
+		err := db.Transaction(ctx, platformstate.TransactionOptions{Label: "lease-intent-fixture"}, func(tx *platformstate.Store) error {
+			if err := tx.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{UID: uid, Slug: "leaseowner", GatewayID: "shared-a", State: "serving", Source: "onboarding", Epoch: 1, CreatedAt: 1000, UpdatedAt: 1000}); err != nil {
+				return err
+			}
+			return tx.Users.SetGatewayMirror(ctx, uid, map[string]any{"gatewayId": "shared-a", "gatewayAssignedAt": 1000}, nil)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkTerminationAfterReturn(t, h)
+	})
 	t.Run("self-deletion", func(t *testing.T) { exerciseSelfDeletion(t, db) })
 
 }
