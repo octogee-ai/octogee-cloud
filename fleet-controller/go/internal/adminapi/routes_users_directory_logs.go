@@ -502,6 +502,12 @@ func handlePatchUserPlacement(deps *ServerDeps) http.HandlerFunc {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "choose operator with gatewayId=null to park, or cowboy to release"})
 			return
 		}
+		expectedRaw, hasExpected := body["expectedGatewayId"]
+		expected, _ := expectedRaw.(string)
+		if hasExpected && (!release || expected == "") {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "expectedGatewayId names the shared gateway a user is released on, and only with cowboy"})
+			return
+		}
 		what := "release user to the fleet controller"
 		kind := "place-user"
 		if park {
@@ -526,6 +532,11 @@ func handlePatchUserPlacement(deps *ServerDeps) http.HandlerFunc {
 					return &HTTPRefusalError{Status: http.StatusNotFound, Body: map[string]any{"error": errUserNotFound, "uid": uid}}
 				}
 				if release {
+					if hasExpected {
+						if err := holdReleaseBlocker(ctx, tx, u, expected); err != nil {
+							return err
+						}
+					}
 					return tx.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"managedBy": "cowboy"}}, nil)
 				}
 				if err := tx.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"managedBy": "operator"}}, nil); err != nil {
@@ -542,6 +553,42 @@ func handlePatchUserPlacement(deps *ServerDeps) http.HandlerFunc {
 			return map[string]any{"uid": uid, "managedBy": "cowboy"}, MutationClassification{Outcome: "completed"}, nil
 		})
 	}
+}
+
+func holdReleaseBlocker(ctx context.Context, tx *platformstate.Store, u *platformstate.PlatformUserRecord, expected string) error {
+	current := "no gateway"
+	if u.Gateway != nil && u.Gateway.GatewayID != "" {
+		current = u.Gateway.GatewayID
+	}
+	if current != expected {
+		return sharedRefusal("assignment-changed", "user is on "+current+", not "+expected)
+	}
+	root, err := tx.Gateways.GetRoot(ctx, expected)
+	if err != nil {
+		return err
+	}
+	if root == nil || root.GatewayClass != "shared" {
+		return sharedRefusal("assignment-changed", "not on a shared gateway")
+	}
+	assignment, err := tx.Gateways.GetAssignment(ctx, expected, u.UID)
+	if err != nil {
+		return err
+	}
+	if assignment == nil || assignment.State != "serving" {
+		state := "missing"
+		if assignment != nil {
+			state = assignment.State
+		}
+		return sharedRefusal("assignment-changed", "assignment is "+state)
+	}
+	active, err := tx.Journal.ListOperationsForUID(ctx, u.UID, "", []string{"pending", "running"})
+	if err != nil {
+		return err
+	}
+	if len(active) > 0 {
+		return sharedRefusal("assignment-changed", "operation "+active[0].ID+" is "+active[0].Status)
+	}
+	return nil
 }
 
 // CheckNewAccountName is also called inside the admission transaction, since
