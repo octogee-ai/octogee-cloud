@@ -391,12 +391,18 @@ func handleMigrateUser(deps *ServerDeps) http.HandlerFunc {
 		if fromGw != "" {
 			mut["fromGatewayId"] = fromGw
 		}
+		// The prepared operation ID changes on a successful retry. Record it
+		// as observed state, not as part of the caller's mutation fingerprint.
+		before := map[string]any{"gatewayId": fromGw}
+		if user != nil && user.Fences.PendingNativeSchedulerRetirement != nil && root.GatewayClass == "isolated" {
+			before["retryOf"] = asString(rebuildMap(user.Home.HomeMigration["preparedFor"])["operatorMoveId"])
+		}
 		input := MutationInput{
 			Req:             r,
 			What:            "migrate user",
 			Why:             adminFleetRequestReason,
 			Target:          map[string]any{"uid": uid, "gatewayId": toGw},
-			PreActionStatus: map[string]any{"gatewayId": fromGw},
+			PreActionStatus: before,
 			Mutation:        mut,
 		}
 		enqueue := func(dry bool) (string, error) {
@@ -460,6 +466,10 @@ func handleMigrateUser(deps *ServerDeps) http.HandlerFunc {
 				}
 				if len(ops) > 0 {
 					return leaseConflict("customer already has an active migration")
+				}
+				if owner.Fences.PendingNativeSchedulerRetirement != nil && target.GatewayClass == "isolated" {
+					opID, err = retryOperatorRebind(ctx, tx, *owner, *source, *target, rows[0].Epoch, actorUID, deps.Now().UnixMilli(), dry)
+					return err
 				}
 				if dry {
 					return nil

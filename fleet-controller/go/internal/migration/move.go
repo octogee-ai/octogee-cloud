@@ -385,6 +385,20 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 		return tx.Journal.PatchOperation(ctx, op.ID, fields, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{op.Status}, HasStartedAt: true, StartedAt: op.StartedAt})
 	})
 }
+
+// ReadMove checks the saved preparation against this exact operation, lease
+// and Shared epoch. The transfer worker rechecks it before every signed call.
+func (s MoveState) operatorRebind() *surge.OperatorRebind {
+	in := s.Request
+	if s.retirement == nil || s.Operation.Input["source"] != "operator-isolated-gateway" ||
+		s.Operation.CutoverCommittedAt != nil || s.Operation.Status != "running" ||
+		!validMoveOwner(in, s.Source, s.Target, s.User, s.Operation, s.retirement) {
+		return nil
+	}
+	return &surge.OperatorRebind{UID: in.UID, LeaseID: in.BuilderLease, SourceGatewayID: in.From,
+		SourceEpoch: in.Epoch, TargetPodUID: compute.GatewayVMPodName(in.To, s.retirement.Instance), ClaimStartedAt: in.ClaimStartedAt}
+}
+
 func (m *moveSession) transfer(ctx context.Context, mode string) error {
 	w, in := m.Worker, m.Request
 	task, err := w.DB.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, mode))
@@ -395,6 +409,7 @@ func (m *moveSession) transfer(ctx context.Context, mode string) error {
 		return nil
 	}
 	w.Check = func(ctx context.Context, _ HandoffRequest) error { return m.check(ctx) }
+	w.operatorRebind = m.operatorRebind()
 	return w.Run(ctx, in, m.SharedMove.Source, m.SharedMove.Target, mode)
 }
 func (m *moveSession) do(ctx context.Context) error {

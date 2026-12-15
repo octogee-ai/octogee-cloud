@@ -11,12 +11,12 @@ import (
 
 // Only accept the two known rollbacks before a source flush. The second
 // sequence also needs a schedule restoration and a resumed Shared writer.
-func earlyRollback(op *platformstate.OperationRecord, in HandoffRequest, instance string) bool {
+func earlyRollback(op *platformstate.OperationRecord, in HandoffRequest, instance, source string) bool {
 	if op == nil || op.ID != in.OperationID || op.Kind != "migrate-user" || op.Status != "failed" || op.RolledBack == nil || !*op.RolledBack || op.StartedAt == nil ||
 		*op.StartedAt <= 0 || op.CompletedAt == nil || op.CutoverCommittedAt != nil || op.SchedulerHandoffReleased == nil || !*op.SchedulerHandoffReleased ||
 		op.SchedulerHandoffReleasedAt == nil || op.SchedulerHandoffLost != nil || op.SupersededBy != nil || op.UserMigrationV2 != nil || op.SourceTransferExecution != nil ||
 		op.CancellationRequestedAt != nil || op.SourceRuntimeRecovery != nil || op.RestoreAttempt != nil || op.InputUID == nil || *op.InputUID != in.UID ||
-		op.GatewayID == nil || *op.GatewayID != in.To || len(op.Input) != 5 || op.Input["source"] != "builder-activation-lease" || op.Input["userSlug"] != in.Slug ||
+		op.GatewayID == nil || *op.GatewayID != in.To || len(op.Input) != 5 || op.Input["source"] != source || op.Input["userSlug"] != in.Slug ||
 		op.Output["sharedMoveVersion"] != "1" || op.Output["targetPodUid"] != compute.GatewayVMPodName(in.To, instance) {
 		return false
 	}
@@ -63,7 +63,7 @@ func VerifyRolledBackActivation(ctx context.Context, tx *platformstate.Store, u 
 	if err != nil {
 		return err
 	}
-	if !earlyRollback(op, in, instance) || *op.CompletedAt > now || l["activationOperationId"] != id {
+	if !earlyRollback(op, in, instance, "builder-activation-lease") || *op.CompletedAt > now || l["activationOperationId"] != id {
 		return errRetirement
 	}
 	in.ClaimStartedAt = *op.StartedAt
@@ -74,7 +74,34 @@ func VerifyRolledBackActivation(ctx context.Context, tx *platformstate.Store, u 
 	if p == nil || p.Instance != instance || p.Receipt["instanceId"] != instance || p.Receipt["sourceGatewayId"] != target || p.Receipt["homeDiskId"] != p.HomeID || p.Receipt["homeDiskSource"] != p.HomeSource || op.Output["priorSchedulerDigest"] != p.digest() {
 		return errRetirement
 	}
-	transfer, err := tx.ScheduleTransfers.Get(ctx, u.UID, in.MigrationID)
+	return verifyRollbackTransfers(ctx, tx, op, in)
+}
+
+// VerifyOperatorRebindRollback accepts only the original failed pre-copy.
+// Reconstruct its retirement digest and check the saved generation, operator
+// move, Shared epoch, VM and transfer tasks before moving the preparation.
+func VerifyOperatorRebindRollback(ctx context.Context, tx *platformstate.Store, u platformstate.PlatformUserRecord, source, target platformstate.GatewayRoot, epoch int, op *platformstate.OperationRecord, now int64) error {
+	prepared := retirementObject(u.Home.HomeMigration, "preparedFor")
+	id := retirementText(prepared, "operatorMoveId")
+	if id == "" || op == nil || op.ID != id || op.CreatedBy == nil || *op.CreatedBy != target.CreatedBy || op.CreatedAt != target.CreatedAt ||
+		op.Origin != nil || len(op.Steps) != 3 || target.Allocation == nil || u.Slug == nil || !instanceNumber.MatchString(retirementText(prepared, "bootDiskId")) {
+		return errRetirement
+	}
+	in := HandoffRequest{OperationID: id, MigrationID: "mig-" + id, UID: u.UID, Slug: *u.Slug, From: source.GatewayID, To: target.GatewayID, Epoch: epoch, BuilderLease: target.Allocation.LeaseID}
+	p, err := ReadSchedulerRetirement(ctx, tx, u, in.To, now)
+	if err != nil {
+		return err
+	}
+	if p == nil || op.Output["priorSchedulerDigest"] != p.digest() || !validMoveOwner(in, source, target, u, *op, p) ||
+		!earlyRollback(op, in, p.Instance, "operator-isolated-gateway") || *op.CompletedAt > now || *op.StartedAt < op.CreatedAt {
+		return errRetirement
+	}
+	in.ClaimStartedAt = *op.StartedAt
+	return verifyRollbackTransfers(ctx, tx, op, in)
+}
+
+func verifyRollbackTransfers(ctx context.Context, tx *platformstate.Store, op *platformstate.OperationRecord, in HandoffRequest) error {
+	transfer, err := tx.ScheduleTransfers.Get(ctx, in.UID, in.MigrationID)
 	if err != nil {
 		return err
 	}
@@ -117,7 +144,7 @@ func VerifyRolledBackActivation(ctx context.Context, tx *platformstate.Store, u 
 		return err
 	}
 	if slices.ContainsFunc(tasks, func(t platformstate.MigrationTransferTask) bool {
-		return t.Slug == in.Slug || t.TargetGatewayID == target || t.SourceGatewayID == target
+		return t.Slug == in.Slug || t.TargetGatewayID == in.To || t.SourceGatewayID == in.To
 	}) {
 		return errRetirement
 	}

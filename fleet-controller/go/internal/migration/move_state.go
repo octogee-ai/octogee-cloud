@@ -187,6 +187,13 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 	if !validMoveOwner(req, state.Source, state.Target, *user, *op, state.retirement) {
 		return state, errScope
 	}
+	if state.retirement != nil && op.Input["source"] == "operator-isolated-gateway" {
+		boot := retirementText(retirementObject(user.Home.HomeMigration, "preparedFor"), "bootDiskId")
+		if !instanceNumber.MatchString(boot) {
+			return state, errRetirement
+		}
+		state.retirement.operatorBootDiskID = boot
+	}
 	if req.BuilderLease != "" && user.ActivationLease["status"] == "active" {
 		// This assignment must still be the one created by this committed transfer.
 		if op.CutoverCommittedAt == nil || a.CreatedAt != *op.CutoverCommittedAt || user.Gateway.GatewayAssignedAt == nil || *user.Gateway.GatewayAssignedAt != a.CreatedAt {
