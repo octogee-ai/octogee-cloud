@@ -184,7 +184,7 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 	if err != nil {
 		return state, err
 	}
-	if !validMoveOwner(req, state.Source, state.Target, *user, *op) {
+	if !validMoveOwner(req, state.Source, state.Target, *user, *op, state.retirement) {
 		return state, errScope
 	}
 	if req.BuilderLease != "" && user.ActivationLease["status"] == "active" {
@@ -384,7 +384,7 @@ func moveGateway(r platformstate.GatewayRoot, in HandoffRequest) bool {
 	}
 	return false
 }
-func validMoveOwner(in HandoffRequest, source, target platformstate.GatewayRoot, u platformstate.PlatformUserRecord, op platformstate.OperationRecord) bool {
+func validMoveOwner(in HandoffRequest, source, target platformstate.GatewayRoot, u platformstate.PlatformUserRecord, op platformstate.OperationRecord, proof *retirementPlan) bool {
 	l := u.ActivationLease
 	manual := op.Origin != nil && *op.Origin == "operator" && op.Input["source"] == nil && u.OpenClaw.ManagedBy == "operator" && sharedLeaseAvailable(l) && u.Admitted && u.Fences.PendingNativeSchedulerRetirement == nil
 	if in.ReturnLease != "" {
@@ -401,14 +401,29 @@ func validMoveOwner(in HandoffRequest, source, target platformstate.GatewayRoot,
 		return target.GatewayClass == "shared" && (op.CutoverCommittedAt != nil || sharedLeaseAvailable(l) || l["status"] == "requested")
 	}
 	a := target.Allocation
-	if a == nil || a.LeaseID != in.BuilderLease || !u.Admitted || u.Fences.PendingNativeSchedulerRetirement != nil && op.Input["source"] != "builder-activation-lease" {
+	if a == nil || a.LeaseID != in.BuilderLease || !u.Admitted {
 		return false
 	}
 	if manual {
 		return strings.HasPrefix(a.LeaseID, "operator-")
 	}
 	if op.Input["source"] == "operator-isolated-gateway" {
-		return u.OpenClaw.ManagedBy == "operator" && sharedLeaseAvailable(l)
+		if u.OpenClaw.ManagedBy != "operator" || !sharedLeaseAvailable(l) {
+			return false
+		}
+		if u.Fences.PendingNativeSchedulerRetirement == nil {
+			return true
+		}
+		// A retained home can be rebound to a fresh operator allocation.
+		// Bind the independently verified return to this exact preparation.
+		// A later Shared rebuild may have changed the original return gateway.
+		p := retirementObject(u.Home.HomeMigration, "preparedFor")
+		return proof != nil && proof.Target == in.To && reflect.DeepEqual(proof.Receipt, u.Fences.PendingNativeSchedulerRetirement) &&
+			target.GatewayClass == "isolated" && a.Generation == 1 && a.EphemeralHomeGiB == nil && strings.HasPrefix(a.LeaseID, "operator-") &&
+			u.Home.HomeMigration["phase"] == "complete" && op.ID == in.OperationID && p["operatorMoveId"] == op.ID &&
+			p["sourceGatewayId"] == in.From && in.Epoch >= 0 && p["sourceAssignmentEpoch"] == float64(in.Epoch) &&
+			p["leaseId"] == a.LeaseID && retirementTime(p, "generation") == int64(a.Generation) &&
+			target.SizingProfile != nil && *target.SizingProfile != "" && p["sizingKey"] == *target.SizingProfile
 	}
 	// A lost target resume reply can leave the lease active while the move
 	// still owns retirement, schedule restoration and source cleanup.
