@@ -1,0 +1,199 @@
+package chatproxy
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+)
+
+const (
+	ownerID      = "oooooooooooooooooooooooooo"
+	foreignID    = "iiiiiiiiiiiiiiiiiiiiiiiiii"
+	childAgent   = "octogee-alice-research-coach"
+	grandchild   = "octogee-alice-writer-coach"
+	directThread = "agent:" + activityAgent + ":mattermost:direct:" + ownerID + ":thread:" + mainID
+)
+
+type directChannel struct {
+	target  string
+	members []string
+}
+
+type bindingCalls struct {
+	mu    sync.Mutex
+	calls []fields
+}
+
+func (b *bindingCalls) to(path string) []fields {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []fields
+	for _, c := range b.calls {
+		if c["path"] == path {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func newActivityBindingProxy(t *testing.T, dm *directChannel) (*ChatProxy, *countingActivityFixture, *bindingCalls) {
+	t.Helper()
+	f := &countingActivityFixture{activityFixture: &activityFixture{t: t, receipts: fields{}, posts: fields{mainID: fields{"id": mainID, "channel_id": ch, "user_id": "user", "root_id": ""}}, order: []string{mainID}}}
+	calls := &bindingCalls{}
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.Path
+		if strings.HasPrefix(path, "/internal/openclaw/activity/") && !strings.Contains(path, "/write-receipts/") {
+			raw, _ := io.ReadAll(r.Body)
+			var body fields
+			_ = json.Unmarshal(raw, &body)
+			body["path"] = strings.TrimPrefix(path, "/internal/openclaw/activity/")
+			calls.mu.Lock()
+			calls.calls = append(calls.calls, body)
+			calls.mu.Unlock()
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+		}
+		if dm != nil {
+			var out any
+			switch path {
+			case "/internal/openclaw/activity/direct-conversation-target":
+				out = fields{"target": fields{"primaryChannelId": dm.target, "expectedChannelType": "D", "channelDocPath": doc, "expectedMemberIds": []string{coachID, ownerID}}}
+			case "/api/v4/channels/" + ch:
+				out = fields{"id": ch, "type": "D", "create_at": 1, "delete_at": 0}
+			case "/api/v4/channels/" + ch + "/members":
+				members := []fields{}
+				for _, id := range dm.members {
+					members = append(members, fields{"channel_id": ch, "user_id": id})
+				}
+				out = members
+			}
+			if out != nil {
+				_ = json.NewEncoder(w).Encode(out)
+				return
+			}
+		}
+		f.ServeHTTP(w, r)
+	}))
+	t.Cleanup(s.Close)
+	sidecar := sidecarBrokerTokenFile(t)
+	env := func(k string) string {
+		switch k {
+		case "OPENCLAW_GATEWAY_TOKEN":
+			return "test-token"
+		case "OCTOGEE_SIDECAR_BROKER_TOKEN_PATH":
+			return sidecar
+		}
+		return ""
+	}
+	return NewChatProxy(ProxyConfig{MMInternalURL: s.URL, Getenv: env, RuntimeBroker: NewHTTPRuntimeBroker(s.URL, "gw", nil, "", env)}), f, calls
+}
+
+func startWith(change fields) fields {
+	e := testEvent(started, rootItem, 0)
+	r := object(e, "ref")
+	maps.Copy(r, change)
+	e["eventKey"] = eventKey(r, rootItem, 1)
+	return e
+}
+
+func postActivity(t *testing.T, proxy *ChatProxy, event fields) (int, fields) {
+	t.Helper()
+	w := httptest.NewRecorder()
+	if !proxy.HandleHTTP(w, activityRequest(t, canonical(event), "")) {
+		t.Fatal("activity intake not handled")
+	}
+	var body fields
+	_ = json.Unmarshal(w.Body.Bytes(), &body)
+	return w.Code, body
+}
+
+func TestActivityBindingResolvesEachRouteThroughItsAuthoritativeConversation(t *testing.T) {
+	owner := &directChannel{target: ch, members: []string{ownerID, coachID}}
+	child := func(agent, run, parent string) fields {
+		return fields{"origin": "subagent", "agentId": agent, "runId": run, "parentRunId": parent, "sessionKey": "agent:" + agent + ":subagent:" + run, "requesterSessionKey": directThread}
+	}
+	for _, tc := range []struct {
+		name   string
+		dm     *directChannel
+		change fields
+	}{
+		{"a direct thread with the owner", owner, fields{"sessionKey": directThread}},
+		{"a subagent launched from a direct thread", owner, child(activityAgent, "child", "run")},
+		{"another agent's child launched from a direct thread", owner, child(childAgent, "child", "run")},
+		{"a grandchild of another agent launched from a direct thread", owner, child(grandchild, "grandchild", "child")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proxy, f, calls := newActivityBindingProxy(t, tc.dm)
+			status, body := postActivity(t, proxy, startWith(tc.change))
+			if status != http.StatusCreated || createdJournalPosts(f) != 1 {
+				t.Fatalf("%d %v", status, body)
+			}
+			identities, direct := calls.to("agent-identity"), calls.to("direct-conversation-target")
+			if len(identities) != 1 || identities[0]["agentId"] != activityAgent || len(calls.to("conversation-target")) != 0 {
+				t.Fatalf("identity %v calls %v", identities, calls.calls)
+			}
+			if len(direct) != 1 || direct[0]["agentId"] != activityAgent || direct[0]["conversationId"] != ch || direct[0]["ownerUserId"] != ownerID {
+				t.Fatalf("direct target %v", direct)
+			}
+		})
+	}
+}
+
+func TestActivityBindingRefusesRoutesOutsideTheAuthorizedConversation(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		dm       *directChannel
+		change   fields
+		resolves bool
+	}{
+		{"a session routed to another channel", nil, fields{"sessionKey": "agent:" + activityAgent + ":mattermost:channel:" + foreignID + ":thread:" + mainID}, false},
+		{"a subagent without a parent run", nil, fields{"origin": "subagent", "sessionKey": "agent:" + activityAgent + ":subagent:child"}, false},
+		{"a subagent that is its own parent", nil, fields{"origin": "subagent", "parentRunId": "run", "sessionKey": "agent:" + activityAgent + ":subagent:child"}, false},
+		{"requester routing on a run that is not a subagent", nil, fields{"requesterSessionKey": directThread}, false},
+		{"a direct thread mapped to a channel the agent account does not hold", &directChannel{target: foreignID, members: []string{ownerID, coachID}}, fields{"sessionKey": directThread}, true},
+		{"a direct channel with an extra member", &directChannel{target: ch, members: []string{ownerID, coachID, foreignID}}, fields{"sessionKey": directThread}, true},
+		{"a direct channel without the owner", &directChannel{target: ch, members: []string{coachID, foreignID}}, fields{"sessionKey": directThread}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proxy, f, calls := newActivityBindingProxy(t, tc.dm)
+			status, body := postActivity(t, proxy, startWith(tc.change))
+			if status != http.StatusForbidden || body["error"] != "binding_mismatch" || createdJournalPosts(f) != 0 {
+				t.Fatalf("%d %v posts=%d", status, body, createdJournalPosts(f))
+			}
+			if resolved := len(calls.to("agent-identity")) > 0; resolved != tc.resolves {
+				t.Fatalf("identity resolved=%v calls %v", resolved, calls.calls)
+			}
+			for _, path := range f.seen() {
+				if strings.Contains(path, "/write-receipts/") {
+					t.Fatalf("touched receipts at %s", path)
+				}
+			}
+		})
+	}
+}
+
+func TestActivityRunBindingsStayBounded(t *testing.T) {
+	var cache activityCache
+	for i := range 1100 {
+		cache.store(fmt.Sprint(i), &activityBinding{})
+	}
+	if len(cache.entries) > 1024 || cache.get("1099") == nil {
+		t.Fatalf("%d bindings", len(cache.entries))
+	}
+}
+
+func createdJournalPosts(f *countingActivityFixture) int {
+	n := 0
+	for _, path := range f.seen() {
+		if path == "/api/v4/posts" {
+			n++
+		}
+	}
+	return n
+}
