@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"regexp"
 	"strings"
 
@@ -89,6 +90,7 @@ func decodeGatewayDeployment(rendered string) (vmPod, error) {
 var runtimeSlug = regexp.MustCompile("^[a-z0-9]+(-[a-z0-9]+)*$")
 var storageNumber = regexp.MustCompile("^[0-9]+$")
 
+const claimFingerprintEnv = "OCTOGEE_VM_CLAIM_FINGERPRINT"
 const bootFingerprintEnv = "OCTOGEE_VM_BOOT_FINGERPRINT"
 const desktopDir = "/run/octogee/desktop-node-identity"
 const desktopPath = desktopDir + "/identity.json"
@@ -276,6 +278,7 @@ func RenderRuntimeBundle(ctx context.Context, in RuntimeBundleInput, rendered st
 	containers := []map[string]any{}
 	required := map[string]bool{"gateway": true, "gateway-edge": true}
 	var gatewayEnv map[string]string
+	gatewayIndex := 0
 	for _, c := range pod.Containers {
 		if !required[c.Name] {
 			return nil, errors.New("unexpected VM container")
@@ -286,6 +289,7 @@ func RenderRuntimeBundle(ctx context.Context, in RuntimeBundleInput, rendered st
 			return nil, err
 		}
 		if c.Name == "gateway" {
+			gatewayIndex = len(containers)
 			gatewayEnv = item["env"].(map[string]string)
 			if _, ok := gatewayEnv[bootFingerprintEnv]; ok {
 				return nil, errors.New("reserved VM boot fingerprint")
@@ -313,25 +317,13 @@ func RenderRuntimeBundle(ctx context.Context, in RuntimeBundleInput, rendered st
 	for _, svc := range []string{"octogee-api", "mattermost", "octogee-gitea-http", "octogee-gitea-ssh", "llm-broker", "octogee-npm-cache-proxy"} {
 		aliases[svc+"."+o.Namespace+".svc.cluster.local"] = in.BridgeIP
 	}
+	identity := map[string]any{"ownerUid": in.OwnerUID, "builderSlug": in.BuilderSlug, "leaseId": in.LeaseID, "generation": in.Generation}
+	if err := bindVMClaim(init, identity, in.Previous); err != nil {
+		return nil, err
+	}
 	bundle := map[string]any{"gatewayId": o.GatewayID, "namespace": o.Namespace, "imageRepository": o.ImageRepository, "imageTag": o.ImageTag, "desktop": in.Desktop,
-		"builderIdentity": map[string]any{"ownerUid": in.OwnerUID, "builderSlug": in.BuilderSlug, "leaseId": in.LeaseID, "generation": in.Generation},
+		"builderIdentity": identity,
 		"init":            init, "containers": containers, "volumes": volumes, "hostAliases": aliases, "kubernetes": map[string]string{"apiHost": in.APIHost, "apiPort": in.APIPort, "caCert": in.CACert}}
-	// The VM agent hashes each service spec independently. Its recovery
-	// probe reads the bundle label on the gateway, which would otherwise
-	// stay stale on reallocation or an edge-only prewarm. Bind just the
-	// gateway to the pinned boot inputs, before adding version or time.
-	var stamp string
-	if in.Serving {
-		// Keep an active gateway (including legacy guests with no stamp)
-		// running through unrelated service updates.
-		before, _ := previous["gateway"]["env"].(map[string]any)
-		stamp, _ = before[bootFingerprintEnv].(string)
-	} else {
-		stamp = CanonicalFingerprint(bundle)
-	}
-	if stamp != "" {
-		gatewayEnv[bootFingerprintEnv] = stamp
-	}
 	raw, err := json.Marshal(bundle)
 	if err != nil {
 		return nil, err
@@ -340,7 +332,53 @@ func RenderRuntimeBundle(ctx context.Context, in RuntimeBundleInput, rendered st
 	if err = json.Unmarshal(raw, &normalized); err != nil {
 		return nil, err
 	}
-	normalized["version"] = CanonicalFingerprint(normalized)[:16]
+	// A bundle version changes even for an edge-only release. A new
+	// gateway label is required for the broker to accept ready reports.
+	// Omit render time so reconciliation never causes a restart by itself.
+	stamp := CanonicalFingerprint(normalized)
+	var version string
+	if in.Serving {
+		// A legacy active guest has no stamp and TypeScript used a different
+		// JSON ordering for its version. Preserve both on an exact no-op.
+		prior := maps.Clone(in.Previous)
+		delete(prior, "version")
+		delete(prior, "renderedAt")
+		delete(prior, "revision")
+		if CanonicalFingerprint(prior) == stamp {
+			version, _ = in.Previous["version"].(string)
+		}
+	}
+	if version == "" {
+		gateway := normalized["containers"].([]any)[gatewayIndex].(map[string]any)
+		gateway["env"].(map[string]any)[bootFingerprintEnv] = stamp
+		version = CanonicalFingerprint(normalized)[:16]
+	}
+	normalized["version"] = version
 	normalized["renderedAt"] = in.RenderedAt
 	return normalized, nil
+}
+
+// Only a full apply writes builder-claim.json. Change the init spec when a
+// retained home moves to a new allocation. Keep the stamp thereafter, without
+// forcing a full apply on existing guests whose identity has not changed.
+func bindVMClaim(init, identity, previous map[string]any) error {
+	env, _ := init["env"].(map[string]string)
+	if _, set := env[claimFingerprintEnv]; set {
+		return errors.New("reserved VM claim fingerprint")
+	}
+	if previous == nil {
+		return nil
+	}
+	prior, _ := previous["init"].(map[string]any)
+	before, _ := prior["env"].(map[string]any)
+	allocation, _ := previous["builderIdentity"].(map[string]any)
+	if before[claimFingerprintEnv] == nil && allocation["leaseId"] == identity["leaseId"] &&
+		canonicalJSON(allocation["generation"]) == canonicalJSON(identity["generation"]) {
+		return nil
+	}
+	if env == nil {
+		return errors.New("VM allocation change requires an init container")
+	}
+	env[claimFingerprintEnv] = CanonicalFingerprint(identity)
+	return nil
 }

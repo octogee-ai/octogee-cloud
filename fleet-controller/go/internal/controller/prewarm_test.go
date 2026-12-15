@@ -621,6 +621,10 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	if strings.Join(guest.events, ",") != "resume,publish,suspend,resume" || identity["leaseId"] != "wake" || number(identity["generation"]) != 4 {
 		t.Fatal("wrong retained generation", identity, guest.events)
 	}
+	initEnv := nestedMap(nestedMap(bundle, "init"), "env")
+	if initEnv["OCTOGEE_VM_CLAIM_FINGERPRINT"] != helm.CanonicalFingerprint(identity) {
+		t.Fatal("retained wake would leave the previous claim on disk")
+	}
 	if bootStamp(bundle) == "" || bootStamp(bundle) == bootStamp(prewarmed) || bundle["version"] == prewarmed["version"] {
 		t.Fatal("waking a new allocation reused the prior gateway boot label")
 	}
