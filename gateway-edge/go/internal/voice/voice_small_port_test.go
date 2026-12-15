@@ -27,8 +27,8 @@ func TestSentenceChunkerHoldsATerminalLookingTailUntilItIsComplete(t *testing.T)
 		push string
 		want []string
 	}{
-		{"First sentence here. It costs 3.", []string{"First sentence here."}},
-		{"50 dollars. ", []string{"It costs 3.50 dollars."}},
+		{"First sentence here. It measures 3.", []string{"First sentence here."}},
+		{"50 meters. ", []string{"It measures 3.50 meters."}},
 		{"Second one too!", nil},
 	}
 	for _, s := range steps {
