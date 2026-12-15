@@ -625,6 +625,41 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 		guest.state.Status = "SUSPENDED"
 		check(db.FleetRegistry.Patch(ctx, id, rec{"vm": status.VM, "vmInstance": status.VMInstance}, nil))
 	})
+	t.Run("wake a promoted guest after rollout", func(t *testing.T) {
+		check := func(err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Promotion predates the new guest release. Its marker must survive the next lease.
+		disk := maps.Clone(home)
+		maps.Copy(disk, map[string]any{"projectId": "project", "zone": "zone", "name": "home", "diskType": "pd-balanced"})
+		promoted := maps.Clone(status.VMHome)
+		promoted["durableRebuildCandidate"] = map[string]any{"phase": "promoted", "uid": uid, "sourceGatewayId": "former", "sourceAssignmentEpoch": 1, "instanceId": guest.state.ID, "home": disk,
+			"targetRelease": map[string]any{"release": 2, "openclawSourceSha": old["openclawSourceSha"], "payloadHash": helm.CanonicalFingerprint(old)}}
+		check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeDisk": disk}}, nil))
+		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmHome": promoted}, nil))
+		original := *guest
+		guest.state.Labels = map[string]string{"purpose": "octogee-rebuild-candidate", "octogee-environment": "test", "octogee-owner-uid": uid, "octogee-gateway-id": id}
+		guest.disks.Home = disk
+		current, err := db.FleetRegistry.Get(ctx, id)
+		check(err)
+		guest.state.Labels["purpose"] = "unrelated"
+		if d.observeVM(ctx, *root, current) == nil || guest.state.Status != "SUSPENDED" {
+			t.Fatal("resumed guest with changed identity")
+		}
+		guest.state.Labels["purpose"] = "octogee-rebuild-candidate"
+		check(d.observeVM(ctx, *root, current))
+		resumed, err := db.FleetRegistry.Get(ctx, id)
+		check(err)
+		if guest.state.Status != "RUNNING" || resumed.VM["status"] != "RUNNING" || nestedMap(resumed.VMHome, "durableRebuildCandidate")["phase"] != "promoted" {
+			t.Fatal("promoted guest did not resume with its marker")
+		}
+		*guest = original
+		check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeDisk": home}}, nil))
+		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vm": status.VM, "vmInstance": status.VMInstance, "vmHome": status.VMHome}, nil))
+	})
 	status, err = db.FleetRegistry.Get(ctx, id)
 	check(err)
 	now++

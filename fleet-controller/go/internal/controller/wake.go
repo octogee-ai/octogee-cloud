@@ -36,7 +36,7 @@ func (d *deploymentReconciler) wakeRetained(ctx context.Context, root platformst
 	refuse := errors.New("retained guest custody changed before resumption")
 	verifier, ok := d.vm.(diskVerifier)
 	stopped := rt.VM["status"] == "TERMINATED" && rt.VM["stopReason"] == "idle"
-	if !ok || !adminapi.ParkedCandidate(&root, owner, uid) || checkVMStorage(root, owner) != nil || owner.Home.HomeDisk == nil || !stopped && rt.VM["status"] != "SUSPENDED" || rt.VMInstance["ownerUid"] != uid || rt.VMInstance["builderSlug"] != value(owner.Slug) || rt.VMStopOnPark != nil || vm.Status != rt.VM["status"] && vm.Status != "RUNNING" {
+	if !ok || !d.promotedInstance(rt, vm) || !adminapi.CurrentBuilderHome(&root, rt, owner) || !adminapi.ParkedCandidate(&root, owner, uid) || checkVMStorage(root, owner) != nil || owner.Home.HomeDisk == nil || !stopped && rt.VM["status"] != "SUSPENDED" || rt.VMInstance["ownerUid"] != uid || rt.VMInstance["builderSlug"] != value(owner.Slug) || rt.VMStopOnPark != nil || vm.Status != rt.VM["status"] && vm.Status != "RUNNING" {
 		return refuse
 	}
 	f := owner.Fences
