@@ -64,30 +64,34 @@ func TestPostgresSharedGatewayRollWaitsForRunningMove(t *testing.T) {
 	queued := map[string]any{"uid": "user-2", "userSlug": "user-2", "fromGatewayId": "shared-other", "toGatewayId": "shared-dst"}
 	check(db.Journal.CreateOperation(ctx, map[string]any{"id": "move-queued", "kind": "migrate-user", "status": "pending", "origin": "operator", "createdBy": "operator", "createdAt": started, "gatewayId": "shared-dst", "inputUid": "user-2", "input": queued, "steps": []any{}}))
 
-	roll := func(id string) error {
+	roll := func(id string, replicas int) error {
 		t.Helper()
 		root, err := db.Gateways.GetRoot(ctx, id)
 		check(err)
 		if root.DesiredRelease != 2 || root.LiveRelease == nil || *root.LiveRelease != 1 {
 			t.Fatalf("fixture %s: desired %d live %v", id, root.DesiredRelease, root.LiveRelease)
 		}
-		return d.reconcilePod(ctx, *root, rolled[id], nil, nil, false)
+		installed := &helm.HelmInstance{GatewayID: id, Image: helm.ImageSpec{Repository: "reg/octogee-gateway", Tag: tags["build-1"]}, Replicas: &replicas}
+		return d.reconcilePod(ctx, *root, rolled[id], installed, nil, false)
 	}
 	for _, id := range []string{"shared-src", "shared-dst"} {
-		if err := roll(id); err == nil || len(runner.writes) != 0 {
+		if err := roll(id, 1); err == nil || len(runner.writes) != 0 {
 			t.Fatalf("%s rolled during a running move: %v, %d writes", id, err, len(runner.writes))
 		}
 	}
-	if err := roll("shared-other"); err != nil || len(runner.writes) != 1 || runner.writes[0].GatewayID != "shared-other" {
+	if err := roll("shared-dst", 0); err != nil || len(runner.writes) != 1 || runner.writes[0].GatewayID != "shared-dst" {
+		t.Fatalf("scaled-to-zero gateway named by a running move was not brought back: %v, %+v", err, runner.writes)
+	}
+	if err := roll("shared-other", 1); err != nil || len(runner.writes) != 2 || runner.writes[1].GatewayID != "shared-other" {
 		t.Fatalf("gateway named only by a queued move did not roll: %v, %+v", err, runner.writes)
 	}
 	check(db.Journal.PatchOperation(ctx, "move-running", map[string]any{"stallPark": map[string]any{"parkedAt": started, "reason": "fixture"}}, nil))
-	if err := roll("shared-src"); err == nil || len(runner.writes) != 1 {
+	if err := roll("shared-src", 1); err == nil || len(runner.writes) != 2 {
 		t.Fatalf("source rolled during a parked move: %v", err)
 	}
 	check(db.Journal.PatchOperation(ctx, "move-running", map[string]any{"status": "succeeded", "completedAt": started + 1}, nil))
 	for i, id := range []string{"shared-src", "shared-dst"} {
-		if err := roll(id); err != nil || len(runner.writes) != 2+i || runner.writes[1+i].GatewayID != id || runner.writes[1+i].ImageTag != tags["build-2"] {
+		if err := roll(id, 1); err != nil || len(runner.writes) != 3+i || runner.writes[2+i].GatewayID != id || runner.writes[2+i].ImageTag != tags["build-2"] {
 			t.Fatalf("%s did not roll after the move ended: %v, %+v", id, err, runner.writes)
 		}
 	}
