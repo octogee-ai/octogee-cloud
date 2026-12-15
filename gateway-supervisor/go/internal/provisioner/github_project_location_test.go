@@ -44,3 +44,30 @@ func TestMountPlacesAGithubProjectAgentInItsWorkspace(t *testing.T) {
 		t.Errorf("project agent sandbox = %v, want the current sandbox kept", entry["sandbox"])
 	}
 }
+
+func TestGithubProjectAgentWorkingDirectory(t *testing.T) {
+	const id, checkout, workspace = "octogee-alice-proj-app1-coach", "/oc/customers/alice/projects/app1", "/oc/customers/alice/.system/project-coaches/app1"
+	for _, tc := range []struct {
+		name     string
+		checkout string
+		current  map[string]any
+		wantCwd  any
+	}{
+		{"ready checkout, sandbox unset", checkout, map[string]any{}, checkout},
+		{"ready checkout, sandbox off", checkout, map[string]any{"entries": map[string]any{id: map[string]any{"sandbox": map[string]any{"mode": "off"}}}}, checkout},
+		{"ready checkout, sandbox on", checkout, map[string]any{"entries": map[string]any{id: map[string]any{"sandbox": map[string]any{"mode": "all"}}}}, nil},
+		{"ready checkout, sandbox on by default", checkout, map[string]any{"defaults": map[string]any{"sandbox": map[string]any{"mode": "all"}}}, nil},
+		{"ready checkout, sandbox on by default with a default cwd", checkout, map[string]any{"defaults": map[string]any{"cwd": "/srv", "sandbox": map[string]any{"mode": "all"}}}, workspace},
+		{"no checkout", "", map[string]any{}, nil},
+		{"no checkout with a default cwd", "", map[string]any{"defaults": map[string]any{"cwd": "/srv"}}, workspace},
+	} {
+		entries := []map[string]any{{"id": id, "workspace": workspace}, {"id": "octogee-alice-proj-plain-coach", "workspace": "/oc/customers/alice/projects/plain"}}
+		placeGithubProjectAgents(map[string]any{"agents": tc.current}, entries, map[string]string{id: tc.checkout})
+		if entries[0]["cwd"] != tc.wantCwd {
+			t.Errorf("%s: cwd = %v, want %v", tc.name, entries[0]["cwd"], tc.wantCwd)
+		}
+		if _, set := entries[1]["cwd"]; set {
+			t.Errorf("%s: a project agent that is not GitHub-backed got a cwd", tc.name)
+		}
+	}
+}
