@@ -180,12 +180,34 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	if number(resumed.VM["startedAt"]) <= number(sample["observedAt"]) {
 		t.Fatal("resume did not start a new boot")
 	}
-	waited := now
 	now = number(resumed.VM["startedAt"]) + (20 * time.Minute).Milliseconds()
-	if err := tick(); err == nil || !strings.Contains(err.Error(), "authority changed: resumed guest published no boot recovery within 20m0s") {
-		t.Fatal("waited past the resume report bound", err)
+	check(tick())
+	rolled := load()
+	parked, err := db.Gateways.GetRoot(ctx, id)
+	check(err)
+	if rolled.Output["prewarmState"] != "rolling-back" || parked.DesiredStatus != "paused" || parked.DesiredRelease != *parked.LiveRelease || int64(parked.DesiredRelease) != number(rolled.Output["previousRelease"]) {
+		t.Fatal("overdue guest was not rolled back to its parked release", rolled.Output, parked.DesiredStatus, parked.DesiredRelease)
 	}
-	now = waited
+	for range 3 {
+		check(tick())
+	}
+	failed := load()
+	if failed.Status != "failed" || failed.RolledBack == nil || !*failed.RolledBack || value(failed.Error) != "retained guest or operation authority changed: resumed guest published no boot recovery within 20m0s" || failed.Output["prewarmState"] != "parked" || strings.Join(guest.events, ",") != "resume,suspend" {
+		t.Fatal("overdue guest left running", failed.Status, failed.Error, failed.Output, guest.events)
+	}
+	sample["observedAt"] = number(resumed.VM["startedAt"])
+	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmBootRecovery": sample}, nil))
+	guest.events = nil
+	operation = enqueue("", 202)
+	check(tick())
+	for range 3 {
+		check(tick())
+	}
+	resumed, err = db.FleetRegistry.Get(ctx, id)
+	check(err)
+	if load().Output["prewarmState"] != "booting" || strings.Join(guest.events, ",") != "resume" {
+		t.Fatal("retry did not resume the guest", guest.events)
+	}
 	sample["observedAt"] = number(resumed.VM["startedAt"])
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmBootRecovery": sample}, nil))
 	// The Shared release can start draining after the original VM
@@ -210,7 +232,7 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 		check(tick())
 	}
 	op := load()
-	if op.Status != "succeeded" || op.Output["prewarmState"] != "parked" || op.Output["homeDiskId"] != "33" || op.Output["bootDiskId"] != "55" || op.Output["instanceId"] != "123" || number(op.Output["guestVerifiedAt"]) != now || number(op.Output["release"]) != 3 || strings.Join(guest.events, ",") != "resume,publish,suspend" {
+	if op.Status != "succeeded" || op.Output["prewarmState"] != "parked" || op.Output["homeDiskId"] != "33" || op.Output["bootDiskId"] != "55" || op.Output["instanceId"] != "123" || number(op.Output["guestVerifiedAt"]) != now || number(op.Output["release"]) != 4 || strings.Join(guest.events, ",") != "resume,publish,suspend" {
 		t.Fatalf("incomplete proof %v %+v", guest.events, op)
 	}
 	sourceStatus("running")
@@ -406,7 +428,7 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	check(err)
 	root, err = db.Gateways.GetRoot(ctx, id)
 	check(err)
-	if root.Allocation.Generation != 5 || !strings.HasPrefix(root.Allocation.LeaseID, "operator-") || root.DesiredStatus != "running" || root.LiveRelease == nil || *root.LiveRelease != 4 || warmer.Status != "succeeded" || warmer.Output["prewarmState"] != "activation-ready" || move.Status != "pending" || strings.Join(guest.events, ",") != "resume,publish,suspend,resume,resume,publish" {
+	if root.Allocation.Generation != 5 || !strings.HasPrefix(root.Allocation.LeaseID, "operator-") || root.DesiredStatus != "running" || root.LiveRelease == nil || *root.LiveRelease != 5 || warmer.Status != "succeeded" || warmer.Output["prewarmState"] != "activation-ready" || move.Status != "pending" || strings.Join(guest.events, ",") != "resume,publish,suspend,resume,resume,publish" {
 		t.Fatalf("repeated operator activation failed %v %+v %+v", guest.events, root, warmer)
 	}
 	check(db.Journal.PatchOperation(ctx, giveID, map[string]any{"status": "failed", "completedAt": now, "error": "fixture end"}, nil))

@@ -37,6 +37,8 @@ var guestID = regexp.MustCompile("^[1-9][0-9]{0,19}$")
 
 const guestResumeReportBound = 20 * time.Minute
 
+var errGuestReportOverdue = fmt.Errorf("retained guest or operation authority changed: resumed guest published no boot recovery within %s", guestResumeReportBound)
+
 func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord, now int64) (parkedGuest, error) {
 	var s parkedGuest
 	id, uid := textField(op.Input, "gatewayId"), textField(op.Input, "uid")
@@ -187,10 +189,9 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 	case rt.Release != *root.LiveRelease:
 		return s, refuse("computer release differs from the live release")
 	}
-	if vmhealth.BootRecoveryBlocked(rt) && !awaitingResumedGuestReport(op, rt, now) {
-		if now-number(rt.VM["startedAt"]) >= guestResumeReportBound.Milliseconds() && resumedByOperation(op, rt) {
-			return s, refuse(fmt.Sprintf("resumed guest published no boot recovery within %s", guestResumeReportBound))
-		}
+	rollingBack := op.Output["prewarmState"] == "rolling-back"
+	overdue := resumedByOperation(op, rt) && !awaitingResumedGuestReport(op, rt, now)
+	if vmhealth.BootRecoveryBlocked(rt) && !rollingBack && !overdue && !awaitingResumedGuestReport(op, rt, now) {
 		if op.Status != "pending" && op.Output["prewarmState"] != "booting" {
 			return s, refuse("boot recovery is blocked")
 		}
@@ -227,17 +228,25 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 			return s, refuse("computer instance changed since the prewarm started")
 		case o["sourceGatewayId"] != source.GatewayID || number(o["sourceAssignmentEpoch"]) != int64(s.assignment.Epoch):
 			return s, refuse("owner source assignment changed since the prewarm started")
-		case number(o["release"]) != int64(root.DesiredRelease) || root.UpdatedBy != op.ID:
+		case root.UpdatedBy != op.ID:
+			return s, refuse("gateway was changed by another operation")
+		case rollingBack && number(o["previousRelease"]) != int64(root.DesiredRelease):
+			return s, refuse("gateway desired release is no longer the rollback release")
+		case !rollingBack && number(o["release"]) != int64(root.DesiredRelease):
 			return s, refuse("gateway desired release is no longer this prewarm's")
 		}
 		rel, err := tx.Gateways.GetRelease(ctx, id, root.DesiredRelease)
 		if err != nil {
 			return s, err
 		}
+		bundleHash := o["bundleHash"]
+		if rollingBack {
+			bundleHash = o["rollbackBundleHash"]
+		}
 		switch {
-		case rel == nil || rel.PayloadHash != helm.CanonicalFingerprint(payload) || rel.PayloadHash != helm.CanonicalFingerprint(rel.Payload):
+		case rel == nil || rel.PayloadHash != helm.CanonicalFingerprint(rel.Payload) || !rollingBack && rel.PayloadHash != helm.CanonicalFingerprint(payload):
 			return s, refuse("desired release payload differs from the prewarm payload")
-		case o["bundleHash"] != helm.CanonicalFingerprint(s.bundle):
+		case bundleHash != helm.CanonicalFingerprint(s.bundle):
 			return s, refuse("computer runtime bundle changed since the prewarm started")
 		}
 		switch o["prewarmState"] {
@@ -249,11 +258,18 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 			if root.DesiredStatus != "paused" || root.DesiredRelease != *root.LiveRelease || number(o["guestVerifiedAt"]) < *op.StartedAt {
 				return s, refuse("parking computer is not paused at its verified release")
 			}
+		case "rolling-back":
+			if root.DesiredStatus != "paused" || root.DesiredRelease != *root.LiveRelease {
+				return s, refuse("rolling back computer is not paused at its previous release")
+			}
 		default:
 			return s, refuse(fmt.Sprintf("prewarm state is %v", o["prewarmState"]))
 		}
 	}
 	s.root, s.runtime, s.owner = *root, *rt, *owner
+	if overdue {
+		return s, errGuestReportOverdue
+	}
 	return s, nil
 }
 
@@ -447,13 +463,87 @@ func (d *deploymentReconciler) verifyGuest(ctx context.Context, s parkedGuest, o
 		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"lastProgressAt": now, "output": output, "steps": append(op.Steps, step)}, opFence(op))
 	})
 }
+func (d *deploymentReconciler) rollBackGuest(ctx context.Context, op platformstate.OperationRecord) error {
+	overdue := func(apply func(*platformstate.Store, parkedGuest) error) (parkedGuest, error) {
+		var s parkedGuest
+		err := d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "isolated-gateway.prewarm-rollback", ReadOnly: apply == nil}, func(tx *platformstate.Store) error {
+			live, err := readParkedGuest(ctx, tx, op, d.now().UnixMilli())
+			if !errors.Is(err, errGuestReportOverdue) {
+				if err == nil {
+					return errors.New("resumed guest is no longer overdue")
+				}
+				return err
+			}
+			s = live
+			if apply == nil {
+				return nil
+			}
+			return apply(tx, live)
+		})
+		return s, err
+	}
+	s, err := overdue(nil)
+	if err != nil {
+		return err
+	}
+	root := s.root
+	id := root.GatewayID
+	previous := int(number(op.Output["previousRelease"]))
+	before, err := d.store.Gateways.GetRelease(ctx, id, previous)
+	if err != nil {
+		return err
+	}
+	if before == nil || before.PayloadHash != helm.CanonicalFingerprint(before.Payload) {
+		return errors.New("missing parked release")
+	}
+	root.DesiredRelease, root.DesiredStatus = previous, "paused"
+	opts, _, err := d.releaseOptions(ctx, root, before)
+	if err != nil {
+		return err
+	}
+	bridge, err := d.bridgeIP(ctx)
+	if err != nil {
+		return err
+	}
+	bundle, err := d.renderVMRelease(ctx, root, &s.runtime, &s.owner, opts, bridge, s.bundle)
+	if err != nil {
+		return err
+	}
+	if err = verifyPinnedBundle(root, bundle, before, bridge); err != nil {
+		return err
+	}
+	now := d.now().UnixMilli()
+	_, err = overdue(func(tx *platformstate.Store, live parkedGuest) error {
+		if live.root.Revision != s.root.Revision || live.runtime.Revision != s.runtime.Revision || live.revision != s.revision {
+			return errors.New("guest identity changed during rollback")
+		}
+		if err := tx.Gateways.PatchRoot(ctx, id, map[string]any{"desiredRelease": previous, "desiredStatus": "paused", "updatedBy": op.ID, "updatedAt": now}, &platformstate.GatewayRootFence{Revision: live.root.Revision}); err != nil {
+			return err
+		}
+		if err := tx.Gateways.PutVMRuntime(ctx, id, bundle); err != nil {
+			return err
+		}
+		instance := maps.Clone(live.runtime.VMInstance)
+		maps.Copy(instance, deploymentInstance(opts, root))
+		instance["replicas"] = 0
+		if err := tx.FleetRegistry.Patch(ctx, id, map[string]any{"vmInstance": instance}, &platformstate.FleetRegistryFence{Revision: live.runtime.Revision}); err != nil {
+			return err
+		}
+		out := maps.Clone(op.Output)
+		out["prewarmState"], out["rollbackBundleHash"], out["rollbackReason"] = "rolling-back", helm.CanonicalFingerprint(bundle), errGuestReportOverdue.Error()
+		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"lastProgressAt": now, "output": out}, opFence(op))
+	})
+	return err
+}
 func (d *deploymentReconciler) prewarmGuest(ctx context.Context, op platformstate.OperationRecord) error {
 	updater, ok := d.vm.(guestUpdater)
 	if !ok {
 		return errors.New("retained guest provider unavailable")
 	}
 	var s parkedGuest
-	if err := d.guestAuthority(ctx, op, &s, nil); err != nil {
+	if err := d.guestAuthority(ctx, op, &s, nil); errors.Is(err, errGuestReportOverdue) {
+		return d.rollBackGuest(ctx, op)
+	} else if err != nil {
 		return err
 	}
 	id := s.root.GatewayID
@@ -508,6 +598,15 @@ func (d *deploymentReconciler) prewarmGuest(ctx context.Context, op platformstat
 	}
 	if s.runtime.VM["status"] != "SUSPENDED" {
 		return d.recordVM(ctx, s.root, vm, "observe")
+	}
+	if op.Output["prewarmState"] == "rolling-back" {
+		return d.guestAuthority(ctx, op, &s, func(tx *platformstate.Store, live parkedGuest) error {
+			now := d.now().UnixMilli()
+			out := maps.Clone(op.Output)
+			out["prewarmState"] = "parked"
+			out["instanceId"] = vm.ID
+			return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "failed", "error": textField(op.Output, "rollbackReason"), "rolledBack": true, "completedAt": now, "lastProgressAt": now, "output": out}, opFence(op))
+		})
 	}
 	return d.guestAuthority(ctx, op, &s, func(tx *platformstate.Store, live parkedGuest) error {
 		now := d.now().UnixMilli()
