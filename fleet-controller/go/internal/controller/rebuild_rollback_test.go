@@ -267,6 +267,9 @@ func testRollbackRecreatesSource(t *testing.T, d *deploymentReconciler, machine 
 	if machine.recreations != 1 || machine.attempts != 1 || created["phase"] != "created" || created["instanceId"] != "71599" || created["bootDiskId"] != "458" || vm["instanceId"] != "71599" || vm["instanceName"] != machine.recreated.Name || vm["status"] != "RUNNING" || machine.recreatedHome != machine.sourceHome["source"] {
 		t.Fatal("recreated guest not adopted exactly once", machine.recreations, machine.attempts, created, vm)
 	}
+	if machine.recreated.Name != computerName(d.releaseEnvironment, uid) || machine.recreated.Labels["purpose"] != "octogee-computer" || nestedMap(registry(source).VMHome, "durableRebuildCandidate")["phase"] != "promoted" {
+		t.Fatal("former candidate source recreated under candidate identity", machine.recreated.Name, machine.recreated.Labels)
+	}
 
 	resumes := machine.schedulerResumes
 	if err := step(); !errors.Is(err, errRebuildAck) {
