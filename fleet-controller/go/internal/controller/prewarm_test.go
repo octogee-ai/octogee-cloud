@@ -18,6 +18,22 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
+func TestWakeHeartbeatMustRemainUnoccupied(t *testing.T) {
+	type row = map[string]any
+	before := platformstate.FleetRegistryRecord{Heartbeat: row{"lastHeartbeatAt": 1}}
+	for name, heartbeat := range map[string]row{
+		"other generation": {"configuredBuilder": row{"state": "claimed", "generation": 5}},
+		"mounted":          {"mountedCustomers": []any{"alice"}},
+		"incoming":         {"migratingIn": []any{"alice"}},
+		"migration":        {"openclawProcess": row{"migrationId": "mig-fixture"}},
+	} {
+		heartbeat["lastHeartbeatAt"] = 2
+		if sameWakeCustody(before, platformstate.FleetRegistryRecord{Heartbeat: heartbeat}, 4) {
+			t.Errorf("accepted %s", name)
+		}
+	}
+}
+
 type warmVM struct {
 	testVM
 	disks     compute.GuestDisks
@@ -598,7 +614,19 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	})
 	status, err = db.FleetRegistry.Get(ctx, id)
 	check(err)
+	now++
+	// A guest can report boot progress before the provider resume returns.
+	guest.resumedAt = func() time.Time {
+		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "booting", "lastHeartbeatAt": now}}, nil))
+		return d.now()
+	}
 	check(d.observeVM(ctx, *root, status))
+	guest.resumedAt = d.now
+	observed, err := db.FleetRegistry.Get(ctx, id)
+	check(err)
+	if observed.VM["status"] != "RUNNING" || number(observed.VMInstance["replicas"]) != 1 || observed.Heartbeat["status"] != "booting" {
+		t.Fatal("lost boot observation or concurrent guest report")
+	}
 	bundle, _, err := db.Gateways.GetVMRuntime(ctx, id)
 	check(err)
 	identity := nestedMap(bundle, "builderIdentity")
@@ -606,6 +634,44 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 		t.Fatal("wrong retained generation", identity, guest.events)
 	}
 
+	t.Run("recover completed resume without starting twice", func(t *testing.T) {
+		// Recreate an interrupted observation with the verified guest running
+		// and the registry still suspended. The earlier bundle must not grant
+		// another generation permission to record this wake.
+		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vm": status.VM, "vmInstance": status.VMInstance}, nil))
+		pending, err := db.FleetRegistry.Get(ctx, id)
+		check(err)
+		identity["generation"] = 3
+		check(db.Gateways.PutVMRuntime(ctx, id, bundle))
+		if err := d.observeVM(ctx, *root, pending); err == nil {
+			t.Fatal("accepted a different staged generation")
+		}
+		identity["generation"] = 4
+		check(db.Gateways.PutVMRuntime(ctx, id, bundle))
+		_, revision, err := db.Gateways.GetVMRuntime(ctx, id)
+		check(err)
+		now++
+		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"lastHeartbeatAt": now}, "vmStopOnPark": map[string]any{"reason": "fixture"}}, nil))
+		if err := d.observeVM(ctx, *root, pending); err == nil {
+			t.Fatal("accepted a concurrent stop instruction")
+		}
+		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmStopOnPark": platformstate.Clear}, nil))
+		pending, err = db.FleetRegistry.Get(ctx, id)
+		check(err)
+		if pending.VM["status"] != "SUSPENDED" {
+			t.Fatal("rejected observation updated the registry")
+		}
+		now++
+		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"lastHeartbeatAt": now}}, nil))
+		check(d.observeVM(ctx, *root, pending))
+		_, after, err := db.Gateways.GetVMRuntime(ctx, id)
+		check(err)
+		observed, err := db.FleetRegistry.Get(ctx, id)
+		check(err)
+		if observed.VM["status"] != "RUNNING" || number(observed.Heartbeat["lastHeartbeatAt"]) != now || revision != after || len(guest.events) != 4 {
+			t.Fatal("recovery lost the heartbeat or repeated a completed side effect")
+		}
+	})
 	now += 100
 	if _, err := d.isolatedMovePod(ctx, *root, true); err == nil {
 		t.Fatal("stale checkpoint admitted a live migration")

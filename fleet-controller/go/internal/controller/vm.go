@@ -127,45 +127,49 @@ func (d *deploymentReconciler) recordVM(ctx context.Context, root platformstate.
 		if err != nil {
 			return err
 		}
-		if rt == nil || value(rt.Runtime) != "gce-vm" || rt.VM["instanceId"] != vm.ID || rt.VM["instanceName"] != vm.Name || rt.VM["zone"] != vm.Zone {
-			return errors.New("VM registry ownership changed")
+		return d.recordObservedVM(ctx, tx, root, rt, vm, action)
+	})
+}
+
+func (d *deploymentReconciler) recordObservedVM(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, vm *compute.VmDescription, action string) error {
+	if rt == nil || value(rt.Runtime) != "gce-vm" || rt.VM["instanceId"] != vm.ID || rt.VM["instanceName"] != vm.Name || rt.VM["zone"] != vm.Zone {
+		return errors.New("VM registry ownership changed")
+	}
+	state := maps.Clone(rt.VM)
+	state["status"], state["internalIp"], state["provisioningModel"] = vm.Status, vm.InternalIP, string(vm.ProvisioningModel)
+	if vm.LastStartTimestamp != "" {
+		started, err := time.Parse(time.RFC3339Nano, vm.LastStartTimestamp)
+		if err != nil {
+			return err
 		}
-		state := maps.Clone(rt.VM)
-		state["status"], state["internalIp"], state["provisioningModel"] = vm.Status, vm.InternalIP, string(vm.ProvisioningModel)
-		if vm.LastStartTimestamp != "" {
-			started, err := time.Parse(time.RFC3339Nano, vm.LastStartTimestamp)
-			if err != nil {
-				return err
-			}
-			state["startedAt"] = float64(started.UnixMilli())
-		}
-		switch action {
-		case "observe":
-			if vm.Status == "RUNNING" && state["stopReason"] == "preempted" {
-				state["stopReason"] = nil
-			}
-		case "preempted":
-			if !activeVMStopped(root, rt, vm) {
-				return errors.New("VM preemption superseded")
-			}
-			state["stopReason"] = "preempted"
-		case "stop":
-			state["stopReason"] = "operator"
-		case "start":
+		state["startedAt"] = float64(started.UnixMilli())
+	}
+	switch action {
+	case "observe":
+		if vm.Status == "RUNNING" && state["stopReason"] == "preempted" {
 			state["stopReason"] = nil
 		}
-		patch := map[string]any{"vm": state}
-		if action == "start" && rt.VMInstance != nil {
-			instance := maps.Clone(rt.VMInstance)
-			instance["replicas"] = 1
-			patch["vmInstance"] = instance
+	case "preempted":
+		if !activeVMStopped(root, rt, vm) {
+			return errors.New("VM preemption superseded")
 		}
-		if len(patch) == 1 && reflect.DeepEqual(state, rt.VM) {
-			return nil
-		}
-		state["updatedAt"] = d.now().UnixMilli()
-		return tx.FleetRegistry.Patch(ctx, root.GatewayID, patch, &platformstate.FleetRegistryFence{Revision: rt.Revision, HasVMInstID: true, VMInstanceID: &vm.ID})
-	})
+		state["stopReason"] = "preempted"
+	case "stop":
+		state["stopReason"] = "operator"
+	case "start":
+		state["stopReason"] = nil
+	}
+	patch := map[string]any{"vm": state}
+	if action == "start" && rt.VMInstance != nil {
+		instance := maps.Clone(rt.VMInstance)
+		instance["replicas"] = 1
+		patch["vmInstance"] = instance
+	}
+	if len(patch) == 1 && reflect.DeepEqual(state, rt.VM) {
+		return nil
+	}
+	state["updatedAt"] = d.now().UnixMilli()
+	return tx.FleetRegistry.Patch(ctx, root.GatewayID, patch, &platformstate.FleetRegistryFence{Revision: rt.Revision, HasVMInstID: true, VMInstanceID: &vm.ID})
 }
 func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord) error {
 	if rt == nil || rt.VM == nil {

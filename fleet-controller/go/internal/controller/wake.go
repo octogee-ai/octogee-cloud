@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"reflect"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
@@ -106,8 +107,16 @@ func (d *deploymentReconciler) wakeRetained(ctx context.Context, root platformst
 	if err := verifyPinnedBundle(root, bundle, rel, bridge); err != nil {
 		return err
 	}
-	guard := func(ctx context.Context, stage bool) error {
-		return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "gateway-runtime.wake-retained", ReadOnly: !stage}, func(tx *platformstate.Store) error {
+	// Resume may finish before the controller records its observation. In
+	// that case require the already staged bundle for this exact allocation.
+	if vm.Status == "RUNNING" {
+		bundle["renderedAt"] = previous["renderedAt"]
+		if helm.CanonicalFingerprint(previous) != helm.CanonicalFingerprint(bundle) {
+			return refuse
+		}
+	}
+	guard := func(ctx context.Context, stage bool, observed *compute.VmDescription) error {
+		return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "gateway-runtime.wake-retained", ReadOnly: !stage && observed == nil}, func(tx *platformstate.Store) error {
 			current, err := tx.Gateways.GetRoot(ctx, id)
 			if err != nil {
 				return err
@@ -120,7 +129,10 @@ func (d *deploymentReconciler) wakeRetained(ctx context.Context, root platformst
 			if err != nil {
 				return err
 			}
-			if current == nil || current.Revision != root.Revision || user == nil || user.Revision != owner.Revision || live == nil || live.Revision != rt.Revision {
+			if current == nil || current.Revision != root.Revision || user == nil || user.Revision != owner.Revision || live == nil {
+				return refuse
+			}
+			if live.Revision != rt.Revision && (observed == nil || !sameWakeCustody(*rt, *live, root.Allocation.Generation)) {
 				return refuse
 			}
 			if stopped || vmhealth.BootRecoveryBlocked(live) {
@@ -159,19 +171,66 @@ func (d *deploymentReconciler) wakeRetained(ctx context.Context, root platformst
 			if helm.CanonicalFingerprint(stored) != helm.CanonicalFingerprint(bundle) {
 				return refuse
 			}
+			if observed != nil {
+				return d.recordObservedVM(ctx, tx, root, live, observed, "start")
+			}
 			return nil
 		})
 	}
-	if err := guard(ctx, true); err != nil {
+	if vm.Status == "RUNNING" {
+		// Re-read after disk and chart verification. A retry must not turn
+		// an interrupted observation into a second provider start.
+		latest, err := operateVM(ctx, d.vm, root, *rt, "observe", nil)
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(vm, latest) {
+			return refuse
+		}
+		return guard(ctx, false, latest)
+	}
+	if err := guard(ctx, true, nil); err != nil {
 		return err
 	}
-	check := func(ctx context.Context) error { return guard(ctx, false) }
+	check := func(ctx context.Context) error { return guard(ctx, false, nil) }
 	started, err := operateVM(ctx, d.vm, root, *rt, "start", check)
 	if err != nil {
 		return err
 	}
-	if err := check(ctx); err != nil {
+	if surge.ImmutableImage(started.Metadata["gateway-image"]) != desired {
+		return refuse
+	}
+	after, err := verifier.VerifiedGuestDisks(ctx, *started, uid, id)
+	if err != nil {
 		return err
 	}
-	return d.recordVM(ctx, root, started, "start")
+	if !reflect.DeepEqual(after, proof) {
+		return refuse
+	}
+	return guard(ctx, false, started)
+}
+
+// A boot heartbeat can win the race with the provider's resume response.
+// Only the final power observation may absorb it. All admission checks
+// before the provider call still require the exact registry revision.
+func sameWakeCustody(before, live platformstate.FleetRegistryRecord, generation int) bool {
+	if raw := live.Heartbeat["configuredBuilder"]; raw != nil && !reflect.DeepEqual(raw, before.Heartbeat["configuredBuilder"]) {
+		claim := nestedMap(live.Heartbeat, "configuredBuilder")
+		if claim["state"] != "claimed" || number(claim["generation"]) != int64(generation) {
+			return false
+		}
+	}
+	if nestedMap(live.Heartbeat, "openclawProcess")["migrationId"] != nil {
+		return false
+	}
+	for _, key := range []string{"mountedCustomers", "migratingIn"} {
+		if items, ok := live.Heartbeat[key].([]any); live.Heartbeat[key] != nil && (!ok || len(items) != 0) {
+			return false
+		}
+	}
+	if number(live.Heartbeat["lastHeartbeatAt"]) <= number(before.Heartbeat["lastHeartbeatAt"]) {
+		return false
+	}
+	before.Revision, before.Heartbeat = live.Revision, live.Heartbeat
+	return reflect.DeepEqual(before, live)
 }
