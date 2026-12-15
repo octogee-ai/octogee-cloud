@@ -311,7 +311,7 @@ func (a *isolatedActivation) acceptsReturn(t *testing.T) {
 		next[k] = v
 	}
 	next["status"], next["returnOperationId"] = "returning", fmt.Sprintf("builder-return-%s-g1", a.to)
-	a.check(a.db.Users.SetActivationLease(ctx, a.uid, next, platformstate.ActivationLeaseFence{HasLeaseID: true, LeaseID: &lease, Statuses: []string{"activating"}}))
+	a.check(a.db.Users.SetActivationLease(ctx, a.uid, next, platformstate.ActivationLeaseFence{HasLeaseID: true, LeaseID: &lease, Statuses: []string{"active"}}))
 	now := time.Now().UnixMilli()
 	a.check(a.db.FleetRegistry.Patch(ctx, a.from, map[string]any{"heartbeat": map[string]any{"lastHeartbeatAt": now, "status": "ready"}, "kubernetes": map[string]any{"status": "ready", "observedAt": now, "totalPods": 1, "readyPods": 1}}, nil))
 	req := httptest.NewRequest("POST", "/api/admin/users/"+a.uid+"/placement-migrations?dryRun=true", strings.NewReader(fmt.Sprintf(`{"operationId":"builder-return-%s-g1","slug":%q,"fromGatewayId":%q,"toGatewayId":%q,"expectedTargetUsersAtMost":100,"source":"builder-activation-lease"}`, a.to, a.slug, a.to, a.from)))
@@ -566,6 +566,7 @@ func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
 			if err := a.tick(d, a.move("fleet", isolatedPod("dst", "10.0.0.2"))); !errors.Is(err, errStopMove) {
 				t.Fatal("the move did not reach the commit", err)
 			}
+			testPlacementVerb(t, db, a.uid, "activation-lease/advance", `{"leaseId":"lease","generation":1,"fromStatus":"activating","toStatus":"active"}`)
 			before := map[string]int{}
 			for call, n := range a.sends {
 				before[call] = n
@@ -583,7 +584,7 @@ func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
 			if op.Status != "succeeded" || op.CutoverCommittedAt == nil || op.RolledBack == nil || *op.RolledBack {
 				t.Fatal("the committed activation did not finish", op.Status, last)
 			}
-			if src != nil || dst == nil || dst.State != "serving" || user.Fences.Migration != nil || user.Gateway.GatewayID != a.to || user.ActivationLease["status"] != "activating" {
+			if src != nil || dst == nil || dst.State != "serving" || user.Fences.Migration != nil || user.Gateway.GatewayID != a.to || user.ActivationLease["status"] != "active" {
 				t.Fatal("the user is not serving on the isolated gateway", src, dst, user.Fences.Migration, user.ActivationLease["status"])
 			}
 			if transfer == nil || transfer.RestoredTo != a.to || a.sends["restore@10.0.0.2"] != 1 || a.sends["restore"] != 1 {
