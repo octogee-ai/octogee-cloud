@@ -227,6 +227,7 @@ func (l *LifecycleService) ensureWorkspaceCheckouts(ctx context.Context, snap *B
 			if l.Log != nil {
 				l.Log(fmt.Sprintf("[add:%s/%s] ✖ project clone failed: %v", slug, p.ProjectSlug, err))
 			}
+			pending = append(pending, p.ProjectSlug)
 			continue
 		} else if err != nil {
 			return nil, fmt.Errorf("project %s checkout: %w", p.ProjectSlug, err)
