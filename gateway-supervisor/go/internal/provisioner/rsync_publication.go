@@ -173,6 +173,9 @@ type publishMove struct {
 }
 
 func rosterDigest(claim transferClaim) [sha256.Size]byte {
+	// Older staged publications predate this optional broker field. Keep
+	// their receipt stable. stillCurrent compares the complete live claim.
+	claim.roster.MattermostUserID = ""
 	data, _ := json.Marshal([]any{claim.roster, claim.builderClaimedAt})
 	return sha256.Sum256(data)
 }

@@ -974,6 +974,11 @@ func ReconcileSharedGatewayMattermostAccount(account map[string]any) (map[string
 		"threadSessionScope": "channel",
 		"commands":           map[string]any{"native": false},
 	}
+	// Restoring an owner list during handoff must not enable a disabled
+	// channel on import or on a subsequent preboot reconciliation.
+	if account["groupPolicy"] == "disabled" {
+		out["groupPolicy"] = "disabled"
+	}
 	for _, key := range []string{"botToken", "baseUrl"} {
 		if val, ok := account[key]; ok {
 			out[key] = cloneValue(val)

@@ -373,6 +373,7 @@ func (d *sharedDelivery) apply(ctx context.Context) (result error) {
 	if err != nil {
 		return err
 	}
+	d.restoreSharedOwnerLists(projection)
 	phase = "projects"
 	if err := d.prepareProjectWorkspaces(ctx, projection); err != nil {
 		return err

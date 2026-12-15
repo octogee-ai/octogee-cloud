@@ -86,6 +86,14 @@ func (m *MigrationHTTPState) transferClaim(ctx context.Context, scope transferSc
 		assigned.retainArchived(&roster)
 	}
 	claim.roster = roster
+	if source {
+		// A resumed source reads ordinary anchors. Its authenticated
+		// assignment snapshot, not the staged account, identifies its owner.
+		claim.roster.MattermostUserID = ""
+		if !m.Lifecycle.Isolated && assigned.snapshot.CustomerMMUserID != nil {
+			claim.roster.MattermostUserID = *assigned.snapshot.CustomerMMUserID
+		}
+	}
 	claim.roster.Anchors = nil
 	seen := map[string]bool{}
 	for _, a := range roster.Anchors {
