@@ -180,6 +180,13 @@ func testRollbackRecreatesSource(t *testing.T, d *deploymentReconciler, machine 
 		t.Fatal("recreation intent missing", plan)
 	}
 
+	check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeDisk": changed}}, nil))
+	var refusal *adminapi.HTTPRefusalError
+	if err := step(); !errors.As(err, &refusal) || machine.attempts != 0 {
+		t.Fatal("created a guest while the home record and receipt disagree", err)
+	}
+	check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeDisk": machine.sourceHome}}, nil))
+
 	machine.changed = true
 	if err := step(); !errors.Is(err, errSourceImage) || machine.attempts != 0 {
 		t.Fatal("created a guest without its recorded image", err)

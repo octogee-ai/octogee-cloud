@@ -21,6 +21,7 @@ var (
 	errSourceHomeUnproven = &rollbackFact{"original Builder guest is gone but its home disk is missing, attached or unverified"}
 	errSourceImage        = &rollbackFact{"recorded boot image for the original Builder home is unavailable; choose no other image"}
 	errSourceCreate       = &rollbackFact{"original Builder guest could not be recreated on its home disk; the rollback retries"}
+	errSourceUnrecorded   = &rollbackFact{"a guest on the original Builder home does not match this rollback's recreation; an operator must review it"}
 )
 
 func (r *rollbackRun) adoptable(vm *compute.VmDescription) bool {
@@ -123,11 +124,10 @@ func (r *rollbackRun) recreate(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("%w: %w", errSourceCreate, err)
 	}
-	home := r.User.Home.HomeDisk
 	created, e1 := time.Parse(time.RFC3339Nano, vm.CreationTimestamp)
 	started, e2 := time.Parse(time.RFC3339Nano, vm.LastStartTimestamp)
-	if e1 != nil || e2 != nil || created.UnixMilli() < number(plan["requestedAt"]) || vm.ID == r.Op.Input["sourceInstanceId"] || disks.Home["id"] != r.Disks["sourceHomeDiskId"] || disks.Home["id"] != home["id"] || disks.Home["source"] != home["source"] || disks.BootImageID != pin["id"] || !guestID.MatchString(disks.BootDiskID) {
-		return errRebuildOwner
+	if e1 != nil || e2 != nil || created.UnixMilli() < number(plan["requestedAt"]) || !guestID.MatchString(disks.BootDiskID) {
+		return errSourceUnrecorded
 	}
 	return r.tx(ctx, func(tx *platformstate.Store) error {
 		if !reflect.DeepEqual(nestedMap(r.Receipt, "sourceRecreation"), plan) {

@@ -329,7 +329,7 @@ func (d *deploymentReconciler) createFirstVM(ctx context.Context, root platforms
 		return nil, empty, errors.New("unknown compute environment")
 	}
 	name := computerName(environment, uid)
-	candidate := nestedMap(rt.VMHome, "durableRebuildCandidate")["phase"] == "preparing"
+	candidate := rt.VMHome["durableRebuildCandidate"] != nil
 	if candidate {
 		if user.Home.HomeDisk != nil {
 			return nil, empty, errors.New("candidate cannot attach an existing home")
