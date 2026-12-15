@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -158,7 +159,7 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 	srcPod := clusterPod("shared-a", "src", "10.0.0.1", "Running", absentTargetImage("octogee-gateway"), true, false)
 
 	setup := func(t *testing.T) *platformstate.Store {
-		schema := fmt.Sprintf("go_fleet_absent_%d", time.Now().UnixNano())
+		schema := "go_fleet_absent_" + strings.ToLower(rand.Text())
 		_, err := platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
 		check(err)
 		t.Cleanup(func() { _, err := pool.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE"); check(err) })
