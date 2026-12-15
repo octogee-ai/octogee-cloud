@@ -624,6 +624,54 @@ func TestSharedStartDisabledAccountServesAgainAfterTheMountWritesItsAllowlists(t
 	}
 }
 
+func TestSharedRestartKeepsOnlyMatchingOwnerListsThroughBothPolicyPasses(t *testing.T) {
+	lookup := envMapLookup(map[string]string{"GATEWAY_CLASS": "shared"})
+	owner := []any{sharedStartOwner}
+	for _, tc := range []struct {
+		name       string
+		group      []any
+		dm, policy string
+		keep       bool
+	}{
+		{"mounted", owner, "disabled", "open", true},
+		{"disabled", owner, "disabled", "disabled", true},
+		{"missing", nil, "disabled", "open", false},
+		{"different", []any{"zyxwvutsrqponmlkjihgfedcba"}, "disabled", "open", false},
+		{"wildcard", []any{"*"}, "disabled", "open", false},
+		{"multiple", []any{sharedStartOwner, sharedStartOwner}, "disabled", "open", false},
+		{"open DMs", owner, "open", "open", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := map[string]any{"dmPolicy": tc.dm, "groupPolicy": tc.policy, "allowFrom": owner, "groupAllowFrom": tc.group}
+			accounts := map[string]any{"alice-coach": account}
+			config := map[string]any{
+				"agents":   map[string]any{"list": []any{map[string]any{"id": "octogee-alice-coach"}}},
+				"channels": map[string]any{"mattermost": map[string]any{"accounts": accounts}},
+			}
+			// Gateway boot projects the class policy both before and after preboot.
+			for pass := range 2 {
+				if _, err := sysconfig.ReconcilePlatformInvariants(config, lookup); err != nil {
+					t.Fatal(err)
+				}
+				if pass == 0 {
+					ApplySharedGatewayAllowlistPatch(config, lookup, nil)
+				}
+			}
+			got := accounts["alice-coach"].(map[string]any)
+			if got["dmPolicy"] != "disabled" {
+				t.Fatal("direct messages enabled")
+			}
+			if tc.keep {
+				if got["groupPolicy"] != tc.policy || !sysconfig.JSONEqual(got["allowFrom"], owner) || !sysconfig.JSONEqual(got["groupAllowFrom"], owner) {
+					t.Fatalf("owner policy lost: %#v", got)
+				}
+			} else if got["groupPolicy"] != "disabled" || got["allowFrom"] != nil || got["groupAllowFrom"] != nil {
+				t.Fatalf("untrusted policy survived: %#v", got)
+			}
+		})
+	}
+}
+
 func TestSharedStartLeavesAnIsolatedGatewayConfigUntouched(t *testing.T) {
 	config := sharedStartConfig()
 	if ApplySharedGatewayAllowlistPatch(config, envMapLookup(map[string]string{"GATEWAY_CLASS": "isolated"}), nil) {

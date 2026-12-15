@@ -751,6 +751,28 @@ describe("gateway/apply-gateway-class-policy.mjs", () => {
     }
   });
 
+  it("retains paired owner lists across Shared restarts without enabling disabled accounts", () => {
+    const owner = "a".repeat(26);
+    const mounted = { dmPolicy: "disabled", groupPolicy: "open", allowFrom: [owner], groupAllowFrom: [owner] };
+    const accounts = {
+      "alice-coach": mounted,
+      "alice-proj-orbit": { ...mounted, groupPolicy: "disabled", enabled: false },
+      "alice-proj-garden": { ...mounted, groupAllowFrom: ["b".repeat(26)] },
+      "alice-proj-other": { ...mounted, groupAllowFrom: [owner, "*"] },
+      "alice-proj-extra": { ...mounted, dmPolicy: "open" },
+    };
+    const list = Object.keys(accounts).map((id) => ({ id: "octogee-" + (id === "alice-coach" ? id : id + "-coach") }));
+    const config = { agents: { list }, channels: { mattermost: { accounts } } };
+    const boot = runPolicy("shared", runPolicy("shared", config));
+    const result = boot.channels.mattermost.accounts;
+    expect(result["alice-coach"]).toMatchObject(mounted);
+    expect(result["alice-proj-orbit"]).toMatchObject(accounts["alice-proj-orbit"]);
+    for (const id of ["alice-proj-garden", "alice-proj-other", "alice-proj-extra"]) {
+      expect(result[id].dmPolicy).toBe("disabled");
+      expect(result[id]).not.toHaveProperty("allowFrom");
+    }
+  });
+
   it("disables platform-agent DMs on shared and isolated gateways alike", () => {
     const accountId = "alice-coach";
     const projectAccountId = "alice-proj-orbit";
