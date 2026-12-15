@@ -1,6 +1,10 @@
 package migration
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+)
 
 func TestPostgresQuiescedMoveCommitsWithStorelessProjectAgent(t *testing.T) {
 	f := sharedCutoverDB(t)
@@ -35,5 +39,24 @@ func TestPostgresQuiescedMoveCommitsWithStorelessProjectAgent(t *testing.T) {
 				t.Fatalf("committed move refused a project agent the target has not stored yet: %v", err)
 			}
 		})
+	}
+}
+
+func TestPostgresIsolatedReturnRefusesProjectAgentWithoutStore(t *testing.T) {
+	f := builderCutoverDB(t)
+	c := f.build(t, "pod-return", "lease", "", nil)
+	read := func() error {
+		op, err := f.db.Journal.GetOperation(f.ctx, c.in.OperationID)
+		f.check(err)
+		return f.db.Transaction(f.ctx, platformstate.TransactionOptions{Label: "fixture", ReadOnly: true}, func(tx *platformstate.Store) error {
+			_, err := ReadMove(f.ctx, tx, *op)
+			return err
+		})
+	}
+	f.check(read())
+	f.check(f.db.Workspaces.Put(f.ctx, map[string]any{"slug": c.slug, "id": c.slug, "ownerUid": c.uid, "updatedAt": int64(1)}))
+	f.check(f.db.Workspaces.PutProject(f.ctx, map[string]any{"workspaceSlug": c.slug, "projectSlug": "app1", "name": "App", "ownerUid": c.uid, "ownerActive": true, "giteaRepoName": "app1", "agent": map[string]any{"status": "provisioning", "updatedAt": int64(5001)}, "provisioningState": "provisioning", "visibility": "private", "status": "building", "updatedAt": int64(5001)}))
+	if err := read(); err == nil || err.Error() != "source recovery PostgreSQL roster is incomplete" {
+		t.Fatalf("return from an isolated source read with an unregistered project agent store: %v", err)
 	}
 }
