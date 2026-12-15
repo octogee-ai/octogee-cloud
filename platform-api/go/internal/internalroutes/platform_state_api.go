@@ -469,13 +469,7 @@ func registerPlatformWorkspaceAndProjectRoutes(mux *http.ServeMux, deps Platform
 		writeProjectMembers(w, r, deps)
 	})
 
-	mux.HandleFunc("DELETE /workspaces/{slug}/projects/{pid}/members/{uid}", func(w http.ResponseWriter, r *http.Request) {
-		if err := deps.Store.DeleteProjectMember(r.Context(), r.PathValue("slug"), r.PathValue("pid"), r.PathValue("uid")); err != nil {
-			server.WriteError(w, http.StatusServiceUnavailable, "project_member_delete_failed")
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	})
+	mux.HandleFunc("DELETE /workspaces/{slug}/projects/{pid}/members/{uid}", func(w http.ResponseWriter, r *http.Request) { removeProductProjectMember(w, r, deps) })
 
 	for _, action := range []string{"archive", "restore"} {
 		mux.HandleFunc("POST /workspaces/{slug}/projects/{pid}/"+action, func(w http.ResponseWriter, r *http.Request) { archiveProductProject(w, r, deps, action == "archive") })

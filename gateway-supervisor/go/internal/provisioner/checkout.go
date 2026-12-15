@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -171,55 +172,109 @@ func originURL(ctx context.Context, config string) string {
 	return strings.TrimSpace(string(out))
 }
 
-func (l *LifecycleService) ensureWorkspaceRepo(ctx context.Context, snap *BrokerUserSnapshot) error {
+func (l *LifecycleService) attachConfiguredUserCheckouts(ctx context.Context, snap *BrokerUserSnapshot) error {
+	pending, err := l.ensureWorkspaceCheckouts(ctx, snap)
+	if err != nil || len(pending) == 0 {
+		return err
+	}
+	if l.LookupEnv != nil && l.LookupEnv("OCTOGEE_PROJECTS_MOUNT") != "" {
+		return fmt.Errorf("User project restoration is incomplete: %s", strings.Join(pending, ", "))
+	}
+	l.Log(fmt.Sprintf("[surge-handoff] configured user project checkouts still pending for %s; the reconcile loop converges them: %s", snap.Slug, strings.Join(pending, ", ")))
+	return nil
+}
+
+func (l *LifecycleService) ensureWorkspaceCheckouts(ctx context.Context, snap *BrokerUserSnapshot) ([]string, error) {
 	slug := snap.Slug
 	if !identity.IsValidUsername(slug) {
-		return errors.New("invalid workspace slug")
+		return nil, errors.New("invalid workspace slug")
 	}
 	if err := checkoutDirectory(l.CustomersDir); err != nil {
-		return err
+		return nil, err
 	}
 	dir := filepath.Join(l.CustomersDir, slug)
 	if err := checkoutDirectory(dir); err != nil {
-		return err
+		return nil, err
 	}
 	if err := l.ensureCheckout(ctx, slug, dir, BrokerProjectRestore{GiteaRepoName: giteabroker.WorkspaceRepo}); err != nil {
-		return fmt.Errorf("workspace checkout: %w", err)
+		return nil, fmt.Errorf("workspace checkout: %w", err)
 	}
 	for _, sub := range []string{"projects", "ideas", ".system"} {
 		if err := checkoutDirectory(filepath.Join(dir, sub)); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	if snap.ProjectCheckoutScope == "workspace-only" {
+	if snap.ProjectCheckoutScope != "workspace-and-projects" {
+		return nil, nil
+	}
+	var pending []string
+	for _, p := range snap.Projects {
+		if p.CheckoutEnabled != nil && !*p.CheckoutEnabled || p.ProvisioningState != "" && p.ProvisioningState != "active" {
+			continue
+		}
+		if p.GiteaRepoName == "" && (p.RepoSource == nil || p.RepoSource.Provider != "github") {
+			l.Log(fmt.Sprintf("[restore:%s/%s] ✖ project checkout skipped — no Gitea repo and no GitHub repoSource", slug, p.ProjectSlug))
+			pending = append(pending, p.ProjectSlug)
+			continue
+		}
+		if err := l.ensureProjectCheckout(ctx, slug, dir, p); err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			l.Log(fmt.Sprintf("[restore:%s/%s] ⚠ project clone failed (non-fatal): %v", slug, p.ProjectSlug, err))
+			pending = append(pending, p.ProjectSlug)
+		}
+	}
+	slices.Sort(pending)
+	return pending, nil
+}
+
+func (l *LifecycleService) ensureProjectCheckout(ctx context.Context, slug, dir string, p BrokerProjectRestore) error {
+	if !identity.IsValidProjectID(p.ProjectSlug) {
+		return errors.New("invalid project slug")
+	}
+	if err := l.ensureCheckout(ctx, slug, filepath.Join(dir, "projects", p.ProjectSlug), p); err != nil {
+		return fmt.Errorf("checkout: %w", err)
+	}
+	if !l.Isolated {
 		return nil
 	}
-	for _, p := range snap.Projects {
-		if p.CheckoutEnabled != nil && !*p.CheckoutEnabled || p.ProvisioningState != "" && p.ProvisioningState != "active" || p.GiteaRepoName == "" && (p.RepoSource == nil || p.RepoSource.Provider != "github") {
-			continue
-		}
-		if !identity.IsValidProjectID(p.ProjectSlug) {
-			return errors.New("invalid project slug")
-		}
-		dest := filepath.Join(dir, "projects", p.ProjectSlug)
-		if err := l.ensureCheckout(ctx, slug, dest, p); errors.Is(err, errCheckoutSourceChanged) || errors.Is(err, errCheckoutNotAdopted) {
-			if l.Log != nil {
-				l.Log(fmt.Sprintf("[add:%s/%s] ✖ project clone failed: %v", slug, p.ProjectSlug, err))
-			}
-			continue
-		} else if err != nil {
-			return fmt.Errorf("project %s checkout: %w", p.ProjectSlug, err)
-		}
-		if l.Isolated {
-			if l.Broker == nil {
-				return errors.New("project assets broker unavailable")
-			}
-			if err := octoproject.PrepareAssets(ctx, l.Broker.Base, l.Broker.HTTPClient, l.CustomersDir, slug, p.ProjectSlug, checkpointRepo.MatchString(p.GiteaRepoName)); err != nil {
-				return fmt.Errorf("project %s assets: %w", p.ProjectSlug, err)
-			}
-		}
+	if l.Broker == nil {
+		return errors.New("project assets broker unavailable")
+	}
+	if err := octoproject.PrepareAssets(ctx, l.Broker.Base, l.Broker.HTTPClient, l.CustomersDir, slug, p.ProjectSlug, checkpointRepo.MatchString(p.GiteaRepoName)); err != nil {
+		return fmt.Errorf("assets: %w", err)
 	}
 	return nil
+}
+
+var errProjectClonesPending = errors.New("project checkouts pending")
+
+type pendingProjectClonesError struct {
+	projects []string
+}
+
+func (e *pendingProjectClonesError) Error() string {
+	return errProjectClonesPending.Error() + ": " + strings.Join(e.projects, ", ")
+}
+
+func (e *pendingProjectClonesError) Unwrap() error {
+	return errProjectClonesPending
+}
+
+func (l *LifecycleService) settlePendingProjectClones(slug, desiredFP string, pending *pendingProjectClonesError) error {
+	l.mu.Lock()
+	attempts := 1
+	if prior := l.cloneRetry[slug]; prior != nil {
+		attempts = prior.Attempts + 1
+	}
+	l.cloneRetry[slug] = &CloneRetryState{
+		Attempts:    attempts,
+		NextAtMs:    time.Now().Add(CloneRetryDelay(attempts)).UnixMilli(),
+		Fingerprint: desiredFP,
+	}
+	l.mu.Unlock()
+	return fmt.Errorf("project checkout still absent after %d converge(s): %s", attempts, strings.Join(pending.projects, ", "))
 }
 
 const (

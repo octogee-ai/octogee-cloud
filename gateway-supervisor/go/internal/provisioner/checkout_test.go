@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -78,7 +79,7 @@ func TestBrokeredCheckout(t *testing.T) {
 		t.Fatal(err)
 	}
 	snap := &BrokerUserSnapshot{Slug: "alice", ProjectCheckoutScope: "workspace-and-projects", Projects: []BrokerProjectRestore{{ProjectSlug: "app", GiteaRepoName: "github_checkpoint_" + id}, {ProjectSlug: "pending", GiteaRepoName: "pending", ProvisioningState: "provisioning"}}}
-	if err := l.ensureWorkspaceRepo(ctx, snap); err == nil || !strings.Contains(err.Error(), "would overwrite") {
+	if _, err := l.ensureWorkspaceCheckouts(ctx, snap); err == nil || !strings.Contains(err.Error(), "would overwrite") {
 		t.Fatalf("collision: %v", err)
 	}
 	if data, err := os.ReadFile(filepath.Join(workspace, "content")); err != nil || string(data) != "local edits" {
@@ -88,7 +89,7 @@ func TestBrokeredCheckout(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 2 {
-		if err := l.ensureWorkspaceRepo(ctx, snap); err != nil {
+		if _, err := l.ensureWorkspaceCheckouts(ctx, snap); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -149,8 +150,8 @@ func TestBrokeredCheckout(t *testing.T) {
 	snap.Projects[0].GiteaRepoName = "other"
 	var logged []string
 	l.Log = func(s string) { logged = append(logged, s) }
-	if err := l.ensureWorkspaceRepo(ctx, snap); err != nil || len(logged) != 1 || !strings.Contains(logged[0], "checkout source changed") {
-		t.Fatalf("did not report changed source: %v %q", err, logged)
+	if pending, err := l.ensureWorkspaceCheckouts(ctx, snap); err != nil || !slices.Equal(pending, []string{"app"}) || len(logged) != 1 || !strings.Contains(logged[0], "checkout source changed") {
+		t.Fatalf("a changed source must leave the project pending: %v %v %q", pending, err, logged)
 	}
 }
 

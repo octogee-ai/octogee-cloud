@@ -10,6 +10,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
 )
 
 type operationResult struct {
@@ -120,6 +121,49 @@ func resources(op platformstate.OperationRecord) []string {
 	}
 	return keys
 }
+func (d *deploymentReconciler) assignRolloutLanes(ctx context.Context, ops []platformstate.OperationRecord) error {
+	var ids []string
+	for _, op := range ops {
+		if id := textField(op.Input, "gatewayId"); op.Kind == "rollout" && id != "" {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	roots, err := d.store.Gateways.GetRoots(ctx, ids)
+	if err != nil {
+		return err
+	}
+	runtimes, err := d.store.FleetRegistry.GetMany(ctx, ids)
+	if err != nil {
+		return err
+	}
+	for i := range ops {
+		ops[i].RolloutLane = nil
+		if ops[i].Kind != "rollout" {
+			continue
+		}
+		id := textField(ops[i].Input, "gatewayId")
+		root, ok := roots[id]
+		runtime, present := runtimes[id]
+		if !ok || !present || root.GatewayClass != "shared" && root.GatewayClass != "isolated" {
+			continue
+		}
+		var lane string
+		switch {
+		case value(runtime.Runtime) == "cluster":
+			lane = "cluster"
+		case root.GatewayClass == "isolated" && value(runtime.Runtime) == "gce-vm":
+			lane = "builder-vm"
+		default:
+			continue
+		}
+		ops[i].RolloutLane = &lane
+	}
+	return nil
+}
+
 func selectOperations(ops []platformstate.OperationRecord, now int64) []platformstate.OperationRecord {
 	sort.Slice(ops, func(i, j int) bool {
 		a, b := ops[i], ops[j]
@@ -228,6 +272,22 @@ func selectOperations(ops []platformstate.OperationRecord, now int64) []platform
 	}
 	return selected
 }
+
+const livenessIntervalMs = int64(60_000)
+
+func livenessDue(op platformstate.OperationRecord, now int64) bool {
+	if !loops.StallBoundApplies(op) {
+		return false
+	}
+	last := int64(0)
+	for _, at := range []*int64{op.StartedAt, op.LastProgressAt} {
+		if at != nil {
+			last = max(last, *at)
+		}
+	}
+	return now-last >= livenessIntervalMs
+}
+
 func opFence(op platformstate.OperationRecord) *platformstate.OperationFence {
 	return &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{op.Status}, HasStartedAt: true, StartedAt: op.StartedAt}
 }
@@ -248,6 +308,9 @@ func (d *deploymentReconciler) operationTick(ctx context.Context) error {
 	}
 	ops, err := d.store.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
 	if err != nil {
+		return err
+	}
+	if err := d.assignRolloutLanes(ctx, ops); err != nil {
 		return err
 	}
 	var errs []error
@@ -273,10 +336,13 @@ func (d *deploymentReconciler) operationTick(ctx context.Context) error {
 				err = errors.Join(err, retryErr)
 			}
 			errs = append(errs, fmt.Errorf("operation %s: %w", op.ID, err))
-		} else if op.NextAttemptAt != nil && repeatedFailures(op).streak > 0 {
+		} else if endsStreak, alive := op.NextAttemptAt != nil && repeatedFailures(op).streak > 0, livenessDue(op, d.now().UnixMilli()); endsStreak || alive {
 			// A successful poll can still be waiting for external convergence.
 			// End the failure streak only if no new step or wait was committed.
-			patch := map[string]any{"nextAttemptAt": platformstate.Clear, "lastProgressAt": d.now().UnixMilli()}
+			patch := map[string]any{"lastProgressAt": d.now().UnixMilli()}
+			if endsStreak {
+				patch["nextAttemptAt"] = platformstate.Clear
+			}
 			err := d.store.Journal.PatchOperation(ctx, op.ID, patch, opFence(op))
 			var stale *platformstate.FenceMismatchError
 			if err != nil && !errors.As(err, &stale) {

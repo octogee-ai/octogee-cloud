@@ -37,9 +37,12 @@ func (s *gitHolderSweep) tick(ctx context.Context) error {
 		return errors.New("unknown gateway Git housekeeping mode")
 	}
 	snapshotAt := s.now()
-	rows, err := s.service.GitHolders(ctx)
-	if err != nil {
-		return err
+	var rows provisioningsync.GitHolderSnapshot
+	if s.service != nil {
+		var err error
+		if rows, err = s.service.GitHolders(ctx); err != nil {
+			return err
+		}
 	}
 	owners, err := s.live(ctx)
 	if err != nil {
@@ -94,6 +97,9 @@ func (s *gitHolderSweep) tick(ctx context.Context) error {
 // Read the live pod list directly. A stale informer, partial list or missing
 // registry must never be interpreted as proof that an owner disappeared.
 func (d *deploymentReconciler) liveGitHolders(ctx context.Context) (map[string]bool, error) {
+	if d.k8s == nil {
+		return nil, errors.New("gateway pod inventory requires a Kubernetes client")
+	}
 	roots, err := d.store.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{})
 	if err != nil {
 		return nil, err

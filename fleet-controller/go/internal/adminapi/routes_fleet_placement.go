@@ -15,43 +15,17 @@ import (
 
 func handleGetPlacement(deps *ServerDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		ctx := r.Context()
-		roots, err := deps.Store.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{})
+		snapshot, err := readPlacementSnapshot(r.Context(), deps)
 		if err != nil {
 			writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
 			return
 		}
-		users, err := deps.Store.Users.ListAll(ctx)
+		view, err := snapshot.view()
 		if err != nil {
 			writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
 			return
 		}
-		assignments, err := deps.Store.Gateways.ListAllAssignments(ctx)
-		if err != nil {
-			writeClientError(w, http.StatusInternalServerError, errInternalError, err.Error())
-			return
-		}
-		runtimes, err := deps.Store.FleetRegistry.List(ctx, "")
-		if err != nil {
-			writeClientError(w, 500, errInternalError, err.Error())
-			return
-		}
-		accounts, err := deps.Store.UserAccounts.ListAll(ctx)
-		if err != nil {
-			writeClientError(w, 500, errInternalError, err.Error())
-			return
-		}
-		ops, err := deps.Store.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
-		if err != nil {
-			writeClientError(w, 500, errInternalError, err.Error())
-			return
-		}
-		cfg, err := deps.Store.Config.GetOrchestrator(ctx)
-		if err != nil {
-			writeClientError(w, 500, errInternalError, err.Error())
-			return
-		}
-		writeJSON(w, 200, placementView(roots, runtimes, users, assignments, accounts, ops, cfg, deps.Now()))
+		writeJSON(w, 200, view)
 	}
 }
 

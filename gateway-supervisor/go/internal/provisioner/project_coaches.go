@@ -14,6 +14,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
 )
 
 // Only private project agents in the validated activation manifest participate.
@@ -316,4 +317,33 @@ func restoreCoachFile(dir *os.Root, name string, data []byte) error {
 		return err
 	}
 	return dir.Link(tmp, name)
+}
+
+func placeGithubProjectAgents(current any, entries []map[string]any, checkouts map[string]string) {
+	defaults := asMap(asMap(asMap(current)["agents"])["defaults"])
+	existing := map[string]map[string]any{}
+	for _, agent := range fullAgentListFromCurrent(current) {
+		id, _ := agent["id"].(string)
+		existing[id] = agent
+	}
+	for _, entry := range entries {
+		id, _ := entry["id"].(string)
+		checkout, github := checkouts[id]
+		if !github {
+			continue
+		}
+		sandbox := existing[id]["sandbox"]
+		mode := asMap(sandbox)["mode"]
+		if mode == nil {
+			mode = asMap(defaults["sandbox"])["mode"]
+		}
+		if checkout != "" && (mode == nil || mode == "off") {
+			entry["cwd"] = checkout
+		} else if cwd, _ := defaults["cwd"].(string); cwd != "" {
+			entry["cwd"] = entry["workspace"]
+		}
+		if sandbox != nil {
+			entry["sandbox"] = sysconfig.CloneValue(sandbox)
+		}
+	}
 }

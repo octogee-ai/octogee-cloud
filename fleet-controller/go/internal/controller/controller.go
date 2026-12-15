@@ -508,11 +508,12 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		}
 		placement := &adminapi.ServerDeps{CheckFreshBuilderRelease: deployments.checkFreshBuilderRelease, Metrics: metrics, ReleaseEnvironment: releaseEnv, TestHomeArchiveGrant: env["GATEWAY_TEST_HOME_ARCHIVE_GRANT"], Store: store, ReadSizingKey: readSizingKey, VerifyHome: deployments.verifyHome, Now: nowFn}
 		_ = runner.Register(loops.BackgroundLoopSpec{Name: "activation-placement", Interval: 5 * time.Second, Tick: placement.ReconcilePlacement})
+		sweep := &gitHolderSweep{host: deployments.cleanupGit, live: deployments.liveGitHolders, mode: env["GITEA_GATEWAY_KEY_GC_MODE"], now: nowFn, log: logFn}
 		if provisioning != nil {
-			if k8sClient != nil {
-				sweep := &gitHolderSweep{host: deployments.cleanupGit, service: provisioning, live: deployments.liveGitHolders, mode: env["GITEA_GATEWAY_KEY_GC_MODE"], now: nowFn, log: logFn}
-				_ = runner.Register(loops.BackgroundLoopSpec{Name: "git-key-holders", Interval: time.Minute, Tick: sweep.tick})
-			}
+			sweep.service = provisioning
+		}
+		_ = runner.Register(loops.BackgroundLoopSpec{Name: "git-key-holders", Interval: time.Minute, Tick: sweep.tick})
+		if provisioning != nil {
 			_ = runner.Register(loops.BackgroundLoopSpec{Name: "provisioning-sync", Interval: 5 * time.Second, Tick: func(ctx context.Context) error {
 				err := provisioning.Run(ctx)
 				if err != nil && ctx.Err() == nil {
@@ -552,6 +553,8 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			Name:     "stuck-op-reaper",
 			Interval: defaultReaperInterval,
 			Tick: func(tCtx context.Context) error {
+				deployments.operationsMu.Lock()
+				defer deployments.operationsMu.Unlock()
 				_, rErr := loops.RunStuckOpReaperTick(tCtx, loops.ReaperDeps{
 					Store:  store,
 					Now:    nowFn,

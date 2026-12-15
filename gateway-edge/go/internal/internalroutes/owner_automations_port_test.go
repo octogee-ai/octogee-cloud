@@ -1,0 +1,234 @@
+package internalroutes
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+var deputyTenant = OwnerAutomationTenant{Slug: "alice", AgentID: "octogee-alice-coach", OwnerMattermostUserID: "aaaaaaaaaaaaaaaaaaaaaaaaaa", CoachChannelID: "bbbbbbbbbbbbbbbbbbbbbbbbbb"}
+
+type nativeCron struct {
+	mu        sync.Mutex
+	jobs      []map[string]any
+	nextID    int
+	removed   []map[string]any
+	reshape   func(map[string]any)
+	addDelay  time.Duration
+	authCalls int
+}
+
+func managedJob(t OwnerAutomationTenant, key string) map[string]any {
+	acct, sess := t.Slug+"-coach", "agent:"+t.AgentID+":mattermost:channel:"+t.CoachChannelID
+	tools := []any{}
+	for _, tool := range ownerAutoTools {
+		tools = append(tools, tool)
+	}
+	return map[string]any{
+		"id": "job-" + t.Slug + "-" + key, "declarationKey": "octogee-owner:" + t.AgentID + ":" + key, "agentId": t.AgentID,
+		"name": key, "displayName": key, "enabled": true, "configRevision": "rev-" + t.Slug + "-" + key, "sessionTarget": "isolated",
+		"schedule":            map[string]any{"kind": "cron", "expr": "0 9 * * *", "tz": "UTC"},
+		"payload":             map[string]any{"kind": "agentTurn", "message": "x", "toolsAllow": tools},
+		"owner":               map[string]any{"agentId": t.AgentID, "sessionKey": sess, "accountId": acct},
+		"scheduledToolPolicy": map[string]any{"version": float64(1), "mode": "account", "ownerSessionKey": sess, "ownerAccountId": acct},
+		"delivery":            map[string]any{"mode": "announce", "channel": "mattermost", "accountId": acct, "to": "channel:" + t.CoachChannelID},
+		"failureAlert":        false,
+		"state":               map[string]any{},
+	}
+}
+
+func (c *nativeCron) call(_ context.Context, method string, params map[string]any) (json.RawMessage, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch method {
+	case "cron.list":
+		jobs := make([]any, len(c.jobs))
+		for i, j := range c.jobs {
+			jobs[i] = j
+		}
+		return json.Marshal(map[string]any{"jobs": jobs, "total": len(jobs), "offset": 0, "limit": 200, "hasMore": false, "nextOffset": nil, "snapshotRevision": fmt.Sprintf("snap-%d", c.nextID)})
+	case "cron.add":
+		c.mu.Unlock()
+		time.Sleep(c.addDelay)
+		c.mu.Lock()
+		raw, _ := json.Marshal(params)
+		var job map[string]any
+		_ = json.Unmarshal(raw, &job)
+		created := true
+		for i, j := range c.jobs {
+			if j["declarationKey"] == job["declarationKey"] {
+				job["id"], created = j["id"], false
+				c.jobs = append(c.jobs[:i], c.jobs[i+1:]...)
+				break
+			}
+		}
+		if created {
+			c.nextID++
+			job["id"] = fmt.Sprintf("job-new-%d", c.nextID)
+		}
+		job["configRevision"] = "rev-" + job["id"].(string)
+		job["state"] = map[string]any{}
+		if c.reshape != nil {
+			c.reshape(job)
+		}
+		c.jobs = append(c.jobs, job)
+		return json.Marshal(map[string]any{"created": created, "job": job})
+	case "cron.remove":
+		c.removed = append(c.removed, params)
+		for i, j := range c.jobs {
+			if j["id"] == params["id"] {
+				c.jobs = append(c.jobs[:i], c.jobs[i+1:]...)
+				break
+			}
+		}
+		return json.RawMessage(`{"removed":true}`), nil
+	}
+	return nil, errors.New("unexpected native method " + method)
+}
+
+func (c *nativeCron) handler() http.Handler {
+	return NewInternalOwnerAutomationsHandler(OwnerAutomationDeps{
+		Authorize: func(_ context.Context, _, _, _, agentID string) (OwnerAutomationAuthOutcome, error) {
+			c.mu.Lock()
+			c.authCalls++
+			c.mu.Unlock()
+			if agentID != deputyTenant.AgentID {
+				return OwnerAutomationAuthOutcome{Kind: "forbidden"}, nil
+			}
+			return OwnerAutomationAuthOutcome{Kind: "authorized", Tenant: deputyTenant}, nil
+		},
+		CallRPC: c.call,
+	})
+}
+
+func deputyCall(h http.Handler, action, params string) (int, map[string]any) {
+	body := `{"agentId":"octogee-alice-coach","requestContext":{},"action":"` + action + `","params":` + params + `}`
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body)))
+	var out map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	return rec.Code, out
+}
+
+const deputySave = `{"key":"daily","name":"Daily","schedule":{"expr":"0 9 * * *","tz":"UTC"},"prompt":"Summarize"}`
+
+func TestOwnerAutomationDeputyWritesOnlyTheServerOwnedDefinitionForTheTenant(t *testing.T) {
+	c := &nativeCron{}
+	h := c.handler()
+	code, out := deputyCall(h, "save", deputySave)
+	if code != 200 || out["result"].(map[string]any)["created"] != true || len(c.jobs) != 1 {
+		t.Fatalf("%d %v", code, out)
+	}
+	job := c.jobs[0]
+	if !isManagedOwnerAutomation(job, deputyTenant) || job["declarationKey"] != "octogee-owner:octogee-alice-coach:daily" || job["payload"].(map[string]any)["message"] != "Summarize" {
+		t.Fatalf("stored %v", job)
+	}
+
+	if code, out := deputyCall(h, "save", strings.Replace(deputySave, "Summarize", "Summarize again", 1)); code != 200 || out["result"].(map[string]any)["created"] != false || len(c.jobs) != 1 {
+		t.Fatalf("converge: %d %v jobs=%d", code, out, len(c.jobs))
+	}
+
+	bob := OwnerAutomationTenant{Slug: "bob", AgentID: "octogee-bob-coach", CoachChannelID: "cccccccccccccccccccccccccc"}
+	unmanaged := managedJob(deputyTenant, "hand-made")
+	unmanaged["payload"].(map[string]any)["model"] = "other/model"
+	c.jobs = append(c.jobs, managedJob(bob, "daily"), unmanaged)
+	code, out = deputyCall(h, "list", `{}`)
+	listed, _ := out["result"].(map[string]any)["automations"].([]any)
+	if code != 200 || len(listed) != 1 || listed[0].(map[string]any)["key"] != "daily" {
+		t.Fatalf("list: %d %v", code, out)
+	}
+}
+
+func TestOwnerAutomationDeputyNeverTakesOverAKeyOutsideTheManagedShape(t *testing.T) {
+	held := managedJob(deputyTenant, "daily")
+	held["delivery"].(map[string]any)["to"] = "channel:zzzzzzzzzzzzzzzzzzzzzzzzzz"
+	c := &nativeCron{jobs: []map[string]any{held}}
+	if code, out := deputyCall(c.handler(), "save", deputySave); code != http.StatusConflict || out["error"] != "owner_automation_key_unavailable" || c.jobs[0]["delivery"].(map[string]any)["to"] != "channel:zzzzzzzzzzzzzzzzzzzzzzzzzz" {
+		t.Fatalf("%d %v", code, out)
+	}
+	if code, out := deputyCall(c.handler(), "remove", `{"key":"daily"}`); code != http.StatusNotFound || len(c.removed) != 0 {
+		t.Fatalf("removed an unmanaged job: %d %v", code, out)
+	}
+}
+
+func TestOwnerAutomationDeputyRemovesAStoredJobThatCameBackOutsideTheManagedShape(t *testing.T) {
+	c := &nativeCron{reshape: func(j map[string]any) { j["payload"].(map[string]any)["model"] = "other/model" }}
+	if code, out := deputyCall(c.handler(), "save", deputySave); code != http.StatusBadGateway || out["error"] != "owner_automation_shape_rejected" || len(c.jobs) != 0 || len(c.removed) != 1 {
+		t.Fatalf("%d %v jobs=%d removed=%v", code, out, len(c.jobs), c.removed)
+	}
+}
+
+func TestOwnerAutomationDeputyCapsEachTenantCountingWritesOneAtATime(t *testing.T) {
+	c := &nativeCron{addDelay: 20 * time.Millisecond}
+	for i := 0; i < MaxOwnerAutomations-1; i++ {
+		c.jobs = append(c.jobs, managedJob(deputyTenant, fmt.Sprintf("job%d", i)))
+	}
+	c.jobs = append(c.jobs, managedJob(OwnerAutomationTenant{Slug: "bob", AgentID: "octogee-bob-coach", CoachChannelID: "cccccccccccccccccccccccccc"}, "other"))
+	h := c.handler()
+	codes := make(chan int, 2)
+	for _, key := range []string{"first", "second"} {
+		go func(key string) {
+			code, _ := deputyCall(h, "save", strings.Replace(deputySave, `"daily"`, `"`+key+`"`, 1))
+			codes <- code
+		}(key)
+	}
+	got := map[int]int{}
+	got[<-codes]++
+	got[<-codes]++
+	if got[200] != 1 || got[http.StatusConflict] != 1 {
+		t.Fatalf("concurrent saves at the cap: %v", got)
+	}
+	managed := 0
+	for _, j := range c.jobs {
+		if isManagedOwnerAutomation(j, deputyTenant) {
+			managed++
+		}
+	}
+	if managed != MaxOwnerAutomations {
+		t.Fatalf("%d managed automations", managed)
+	}
+}
+
+func TestOwnerAutomationDeputyRemovesOnlyTheTenantsJobGuardedByItsRevision(t *testing.T) {
+	bob := OwnerAutomationTenant{Slug: "bob", AgentID: "octogee-bob-coach", CoachChannelID: "cccccccccccccccccccccccccc"}
+	c := &nativeCron{jobs: []map[string]any{managedJob(bob, "daily"), managedJob(deputyTenant, "daily")}}
+	if code, out := deputyCall(c.handler(), "remove", `{"key":"daily"}`); code != 200 || len(c.removed) != 1 {
+		t.Fatalf("%d %v", code, out)
+	}
+	if c.removed[0]["id"] != "job-alice-daily" || c.removed[0]["expectedConfigRevision"] != "rev-alice-daily" || len(c.jobs) != 1 || c.jobs[0]["agentId"] != "octogee-bob-coach" {
+		t.Fatalf("removed %v, left %v", c.removed, c.jobs)
+	}
+}
+
+func TestOwnerAutomationDeputyRejectsMalformedRequestsBeforeAuthorization(t *testing.T) {
+	for _, body := range []string{
+		`{"agentId":"octogee-alice-coach","requestContext":{},"action":"run","params":{}}`,
+		`{"agentId":"octogee-alice-coach","requestContext":{},"action":"list","params":{},"tenant":"bob"}`,
+		`{"agentId":"octogee-alice-coach","requestContext":{},"action":"list","params":{"agentId":"octogee-bob-coach"}}`,
+		`{"agentId":"octogee-alice-coach","requestContext":{},"action":"remove","params":{"key":"../daily"}}`,
+		`{"agentId":"octogee-alice-coach","requestContext":{},"action":"save","params":{"key":"daily","name":"Daily","schedule":{"expr":"0 9 * * *","tz":"UTC"},"prompt":"x","owner":"bob"}}`,
+		`{"agentId":"octogee-alice-coach","requestContext":{},"action":"save","params":{"key":"daily","name":"Daily","schedule":{"expr":"* * * * * *","tz":"UTC"},"prompt":"x"}}`,
+		`{"agentId":"octogee-alice-coach","requestContext":{},"action":"save","params":{"key":"daily","name":"Daily","schedule":{"expr":"0 9 * * *","tz":"Mars/Base"},"prompt":"x"}}`,
+		`[]`,
+	} {
+		c := &nativeCron{}
+		rec := httptest.NewRecorder()
+		c.handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body)))
+		if rec.Code != http.StatusBadRequest || c.authCalls != 0 {
+			t.Errorf("%s: %d %s auth=%d", body, rec.Code, rec.Body, c.authCalls)
+		}
+	}
+	c := &nativeCron{}
+	rec := httptest.NewRecorder()
+	c.handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"agentId":"octogee-bob-coach","requestContext":{},"action":"list","params":{}}`)))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("another tenant's agent: %d", rec.Code)
+	}
+}

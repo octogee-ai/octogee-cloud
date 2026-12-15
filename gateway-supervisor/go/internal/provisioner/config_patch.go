@@ -790,7 +790,7 @@ func BuildProjectAgentEntries(
 				"emoji": emoji,
 			},
 		}
-		if hostCode == "builder-full" && strings.EqualFold(lookup("OPENAI_EMBEDDINGS_ENABLED"), "true") {
+		if hostCode == "builder-full" && prebootconfig.PlatformOpenAIEmbeddingsEnabled(lookup) {
 			entry["memory"] = map[string]any{"search": prebootconfig.PlatformOpenAIEmbeddingMemorySearch(agentID, lookup)}
 		}
 		if hostCode != "builder-full" {
@@ -861,7 +861,7 @@ func BuildUserBindings(slug string, channels []ChannelBinding, projectAgents []B
 	activeProjects := make(map[string]bool)
 	var activeList []string
 	for _, p := range projectAgents {
-		if p.Active() {
+		if p.Active() && !activeProjects[p.ProjectID] {
 			activeProjects[p.ProjectID] = true
 			activeList = append(activeList, p.ProjectID)
 		}

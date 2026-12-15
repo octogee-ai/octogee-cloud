@@ -94,7 +94,7 @@ func TestChangedProjectSourceRollsBackWhenTheSwapFails(t *testing.T) {
 	if left := dirNames(t, filepath.Join(f.workspace, "projects", ".octogee-state")); len(left) != 0 {
 		t.Fatalf("failed switch left staging behind: %v", left)
 	}
-	if len(f.logs) != 1 || !strings.Contains(f.logs[0], "[add:alice/app] ✖ project clone failed: checkout source changed") {
+	if len(f.logs) != 1 || !strings.HasPrefix(f.logs[0], "[restore:alice/app] ⚠ project clone failed (non-fatal): ") || !strings.Contains(f.logs[0], "checkout source changed") {
 		t.Fatalf("failed switch not reported: %q", f.logs)
 	}
 	if err := os.Chmod(meta, 0700); err != nil {
