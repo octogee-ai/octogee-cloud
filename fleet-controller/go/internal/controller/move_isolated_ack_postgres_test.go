@@ -572,6 +572,34 @@ func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
 			t.Fatal("the user is not back on the shared source", src, user.Fences.Migration, transfer, a.sends)
 		}
 	})
+	t.Run("a rollback that discards a running transfer finishes after its shared source gateway container restarts", func(t *testing.T) {
+		a := newIsolatedActivation(t, db, 33, "cluster")
+		d := &deploymentReconciler{store: db, now: a.now, namespace: "ns", env: map[string]string{"POD_NAME": "fleet", "POD_UID": "pod-fleet"}, k8s: kube.NewClient("ns", &controllerPodObservation{status: 200, uid: "pod-fleet", restart: 0})}
+		a.stopFinal = true
+		if err := a.tick(d, a.move("fleet", isolatedPod("dst", "10.0.0.2"))); !errors.Is(err, errStopMove) {
+			t.Fatal("the move did not leave the final transfer running", err)
+		}
+		a.stopAt = "rollback:unmount-target"
+		if err := a.tick(d, a.move("fleet", replacement)); !errors.Is(err, errStopMove) {
+			t.Fatal("the move did not enter its rollback", err)
+		}
+		restarted := surge.SurgePod{UID: "src", Name: "src", PodIP: "10.0.0.1", GatewayContainerID: "src-gw-2", EdgeContainerID: "src-edge", Ready: true, GatewayContainerRunning: true}
+		sm := a.moveFrom("fleet", restarted, replacement)
+		sm.Worker.Recover = func(ctx context.Context, task platformstate.MigrationTransferTask, _ surge.SurgePod) error {
+			return d.reclaimableTransfer(ctx, task)
+		}
+		last := a.drive(t, d, sm, time.Hour)
+		op := a.load()
+		user, err := db.Users.Get(ctx, a.uid)
+		check(err)
+		src, err := db.Gateways.GetAssignment(ctx, a.from, a.uid)
+		check(err)
+		task, err := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID("mig-"+a.id, "final"))
+		check(err)
+		if op.Status != "failed" || op.RolledBack == nil || !*op.RolledBack || task.Status != "failed" || src == nil || src.State != "serving" || user.Fences.Migration != nil || a.sends["restore@10.0.0.1"] != 1 || a.sends["resume@10.0.0.1"] != 1 || a.sends["unmount-"+a.to+"@10.0.0.4"] != 1 {
+			t.Fatal("the rollback did not finish", op.Status, op.Error, last, task.Status, a.sends)
+		}
+	})
 	restartedSource := surge.SurgePod{UID: "src", Name: "src", PodIP: "10.0.0.1", GatewayContainerID: "src-gw-2", EdgeContainerID: "src-edge", Ready: true, GatewayContainerRunning: true}
 	for n, source := range map[int]struct {
 		name string
