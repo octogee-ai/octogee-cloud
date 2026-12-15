@@ -306,6 +306,9 @@ func (b *fallbackBroker) ArchiveCall(_ context.Context, _, sessionID string, ent
 	if truncated {
 		b.journal = append(b.journal, "truncated")
 	}
+	if b.archive != nil {
+		return b.archive()
+	}
 	return &VoiceArchivePost{PostID: "post-1", ChannelID: fallbackChannelID, ThreadRootPostID: fallbackThreadID}, nil
 }
 

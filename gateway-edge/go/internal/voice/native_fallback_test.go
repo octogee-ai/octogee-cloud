@@ -34,6 +34,19 @@ type fallbackBroker struct {
 	archived []VoiceArchiveEntry
 	ready    func() bool
 	poll     time.Duration
+	archive  func() (*VoiceArchivePost, error)
+	logs     []loggedLine
+}
+
+type loggedLine struct {
+	msg    string
+	fields map[string]any
+}
+
+func (b *fallbackBroker) log(msg string, fields map[string]any) {
+	b.mu.Lock()
+	b.logs = append(b.logs, loggedLine{msg, fields})
+	b.mu.Unlock()
 }
 
 func (b *fallbackBroker) conversation() VoiceConversation {
@@ -206,6 +219,7 @@ func startFallbackRunWith(t *testing.T, broker *fallbackBroker, native, relayCon
 		EventSourceFor:     func(agentID string) AgentEventSource { return events.Source(agentID) },
 		IsAgentReady:       func(string) bool { return broker.ready == nil || broker.ready() },
 		AgentReadinessPoll: broker.poll,
+		Log:                broker.log,
 		ReadRelayStatus:    func(context.Context, string) (*RelayStatus, error) { return status, nil },
 		CreateRelayClient:  func(string) VoiceRelayClient { return run.relay },
 		CreateVAD:          func() SpeechProbabilityModel { return NewSpectralVad() },
