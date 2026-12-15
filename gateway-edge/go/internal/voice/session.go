@@ -1499,7 +1499,7 @@ func isCoachAgentID(agentID string) bool {
 func (n *NativeTalkSession) forwardUICommand(rawPayload json.RawMessage) {
 	var payload map[string]any
 	if err := json.Unmarshal(rawPayload, &payload); err != nil || payload == nil {
-		n.fail(errors.New("Native voice sent a malformed frame"))
+		n.fail(errMalformedNativeFrame)
 		return
 	}
 	if !isCoachAgentID(n.opts.Conversation.AgentID) {
@@ -1515,7 +1515,7 @@ func (n *NativeTalkSession) forwardUICommand(rawPayload json.RawMessage) {
 	}
 	command, ok := payload["command"].(map[string]any)
 	if !ok {
-		n.fail(errors.New("Native voice sent a malformed frame"))
+		n.fail(errMalformedNativeFrame)
 		return
 	}
 	target := n.opts.Conversation
@@ -1533,9 +1533,58 @@ func (n *NativeTalkSession) forwardUICommand(rawPayload json.RawMessage) {
 	n.opts.Send(map[string]any{"type": "ui.command", "payload": payload})
 }
 
+const maxNativeStartupEvents = 100
+
+var (
+	errMalformedNativeFrame = errors.New("Native voice sent a malformed frame")
+	errMalformedTalkFrame   = errors.New("Native voice sent a malformed Talk frame")
+)
+
+func validNativeTalkEvent(ev map[string]any) bool {
+	relaySessionID, _ := ev["relaySessionId"].(string)
+	typ, _ := ev["type"].(string)
+	if relaySessionID == "" || typ == "" {
+		return false
+	}
+	switch typ {
+	case "transcript":
+		_, textOK := ev["text"].(string)
+		_, finalOK := ev["final"].(bool)
+		role := ev["role"]
+		mode, hasMode := ev["textMode"]
+		if !textOK || !finalOK || (role != "user" && role != "assistant") || (hasMode && mode != "snapshot") {
+			return false
+		}
+	case "audio":
+		if _, ok := ev["audioBase64"].(string); !ok {
+			return false
+		}
+	case "mark":
+		if name, _ := ev["markName"].(string); name == "" {
+			return false
+		}
+	}
+	if raw, has := ev["talkEvent"]; has {
+		talk, ok := raw.(map[string]any)
+		if !ok {
+			return false
+		}
+		if turnID, has := talk["turnId"]; has {
+			if id, ok := turnID.(string); !ok || id == "" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (n *NativeTalkSession) onNativeEvent(evName string, rawPayload json.RawMessage) {
 	if evName == "ui.command" {
 		n.forwardUICommand(rawPayload)
+		return
+	}
+	if evName == "" {
+		n.fail(errMalformedNativeFrame)
 		return
 	}
 	if evName != "talk.event" {
@@ -1543,13 +1592,22 @@ func (n *NativeTalkSession) onNativeEvent(evName string, rawPayload json.RawMess
 	}
 	var ev map[string]any
 	if err := json.Unmarshal(rawPayload, &ev); err != nil || ev == nil {
+		n.fail(errMalformedNativeFrame)
+		return
+	}
+	if !validNativeTalkEvent(ev) {
+		n.fail(errMalformedTalkFrame)
 		return
 	}
 	n.mu.Lock()
 	if n.nativeID == "" {
-		if len(n.earlyEvents) < 100 {
-			n.earlyEvents = append(n.earlyEvents, ev)
+		if len(n.earlyEvents) >= maxNativeStartupEvents {
+			n.mu.Unlock()
+			n.opts.Log("native voice startup event limit exceeded", map[string]any{"limit": maxNativeStartupEvents})
+			n.fail(errors.New("Native voice startup event limit exceeded"))
+			return
 		}
+		n.earlyEvents = append(n.earlyEvents, ev)
 		n.mu.Unlock()
 		return
 	}
