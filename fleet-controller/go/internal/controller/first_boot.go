@@ -119,7 +119,7 @@ func freshTarget(ctx context.Context, tx *platformstate.Store, root platformstat
 			return nil, err
 		}
 	}
-	if h.Computer == nil && (h.HomeArchive != nil || h.HomeCheckpoint != nil) && !storedRestoreTarget(root, rt, user) || len(h.HomeErasure) > 0 || !retained && h.ProjectStorageNativeBoot != nil && *h.ProjectStorageNativeBoot || f.ComputerRecovery != nil || f.RestoreFence != nil || f.SourceTransferFence != nil || f.Migration != nil || f.RuntimeReset != nil {
+	if h.Computer == nil && (h.HomeArchive != nil || h.HomeCheckpoint != nil) && !storedRestoreTarget(root, rt, user) || len(h.HomeErasure) > 0 || !retained && h.ProjectStorageNativeBoot != nil && *h.ProjectStorageNativeBoot || f.ComputerRecovery != nil || f.RestoreFence != nil || f.SourceTransferFence != nil || f.Migration != nil || f.RuntimeResetPending() {
 		return nil, refuse
 	}
 	prior, revision, err := tx.Gateways.GetVMRuntime(ctx, id)
@@ -626,7 +626,7 @@ func (d *deploymentReconciler) admitFirstVM(ctx context.Context, root platformst
 			if err := firstSource(ctx, tx, root, u); err != nil {
 				return err
 			}
-			if u.Home.HomeDisk["id"] != disks.Home["id"] || u.Home.HomeDisk["source"] != disks.Home["source"] || u.Fences.RestoreFence != nil || u.Fences.ComputerRecovery != nil || u.Fences.RuntimeReset != nil {
+			if u.Home.HomeDisk["id"] != disks.Home["id"] || u.Home.HomeDisk["source"] != disks.Home["source"] || u.Fences.RestoreFence != nil || u.Fences.ComputerRecovery != nil || u.Fences.RuntimeResetPending() {
 				return errors.New("first boot storage changed")
 			}
 		}

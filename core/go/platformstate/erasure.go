@@ -96,7 +96,7 @@ func (s *Store) ScheduleCustomerDeletion(ctx context.Context, q DeletionRequest)
 		if u == nil {
 			return ErrDeletionMissing
 		}
-		if u.Fences.RestoreFence != nil || u.Fences.ComputerRecovery != nil || u.Fences.RuntimeReset != nil || u.Fences.SourceTransferFence != nil {
+		if u.Fences.RestoreFence != nil || u.Fences.ComputerRecovery != nil || u.Fences.RuntimeResetPending() || u.Fences.SourceTransferFence != nil {
 			return ErrDeletionConflict
 		}
 		if lc := u.AccountLifecycle; lc != nil && (lc.Status == "deletion_scheduled" || lc.Status == "erasing") {

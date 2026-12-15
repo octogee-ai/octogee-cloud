@@ -96,7 +96,7 @@ func (r processRestart) authority(ctx context.Context, tx *platformstate.Store) 
 		return nil, errProcessRestart
 	}
 	for _, u := range holders.Assigned {
-		if u.Fences.RestoreFence != nil || u.Fences.SourceTransferFence != nil || u.Fences.Migration != nil || u.Fences.RuntimeReset != nil {
+		if u.Fences.RestoreFence != nil || u.Fences.SourceTransferFence != nil || u.Fences.Migration != nil || u.Fences.RuntimeResetPending() {
 			return nil, errProcessRestart
 		}
 	}

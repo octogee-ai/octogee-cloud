@@ -102,7 +102,7 @@ func (deps *ServerDeps) enqueuePairedMoves(ctx context.Context, limit int) error
 }
 
 func (deps *ServerDeps) ReconcileActivation(ctx context.Context, u *platformstate.PlatformUserRecord) error {
-	if u == nil || !u.Admitted || u.OpenClaw.ManagedBy == "operator" || u.OpenClaw.Status != "complete" || u.Gateway == nil || ptrStringValue(u.Slug) == "" || u.Fences.Migration != nil || u.Fences.ComputerRecovery != nil || u.Fences.SourceTransferFence != nil || u.Fences.RestoreFence != nil || u.Fences.RuntimeReset != nil || u.AccountLifecycle != nil && u.AccountLifecycle.Status != "active" {
+	if u == nil || !u.Admitted || u.OpenClaw.ManagedBy == "operator" || u.OpenClaw.Status != "complete" || u.Gateway == nil || ptrStringValue(u.Slug) == "" || u.Fences.Migration != nil || u.Fences.ComputerRecovery != nil || u.Fences.SourceTransferFence != nil || u.Fences.RestoreFence != nil || u.Fences.RuntimeResetPending() || u.AccountLifecycle != nil && u.AccountLifecycle.Status != "active" {
 		return nil
 	}
 	l := u.ActivationLease

@@ -200,7 +200,7 @@ func rollbackUnmount(op *platformstate.OperationRecord) int64 {
 
 func rollbackFencesMatch(u *platformstate.PlatformUserRecord) bool {
 	f := u.Fences
-	if f.Migration != nil || f.ComputerRecovery != nil || f.RuntimeReset != nil || f.RestoreFence != nil || f.SourceTransferFence != nil {
+	if f.Migration != nil || f.ComputerRecovery != nil || f.RuntimeResetPending() || f.RestoreFence != nil || f.SourceTransferFence != nil {
 		return false
 	}
 	d, disk := f.PendingNativeSchedulerRetirement, u.Home.HomeDisk

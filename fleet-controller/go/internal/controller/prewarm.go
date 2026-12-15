@@ -83,7 +83,7 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 		return s, refuse("owner home disk is missing or being erased")
 	}
 	f := owner.Fences
-	if f.Migration != nil || f.ComputerRecovery != nil || f.RuntimeReset != nil || f.RestoreFence != nil || f.SourceTransferFence != nil {
+	if f.Migration != nil || f.ComputerRecovery != nil || f.RuntimeResetPending() || f.RestoreFence != nil || f.SourceTransferFence != nil {
 		return s, refuse("owner holds a migration, recovery, reset, restore or source transfer fence")
 	}
 	if op.Input["environmentRollout"] == true {

@@ -265,7 +265,7 @@ func writerRefusal(root *platformstate.GatewayRoot, runtime *platformstate.Fleet
 
 func checkpointFenced(ctx context.Context, tx FleetBrokerStore, u *platformstate.PlatformUserRecord, schedule bool) (bool, error) {
 	f := u.Fences
-	if f.RestoreFence != nil || f.ComputerRecovery != nil || f.SourceTransferFence != nil || f.RuntimeReset != nil && f.RuntimeReset["status"] != "acknowledged" || schedule && f.Migration != nil {
+	if f.RestoreFence != nil || f.ComputerRecovery != nil || f.SourceTransferFence != nil || f.RuntimeResetPending() || schedule && f.Migration != nil {
 		return true, nil
 	}
 	r := f.PendingNativeSchedulerRetirement

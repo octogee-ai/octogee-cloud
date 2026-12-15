@@ -131,7 +131,7 @@ func (q ownedRetirement) apply(ctx context.Context, tx *platformstate.Store, now
 	if e != nil {
 		return nil, e
 	}
-	if u == nil || ptrStringValue(u.Slug) != q.slug || u.Gateway != nil && u.Gateway.GatewayID == q.target || u.Fences.ComputerRecovery != nil || u.Fences.SourceTransferFence != nil || u.Fences.RestoreFence != nil || u.Fences.RuntimeReset != nil || u.Fences.Migration != nil {
+	if u == nil || ptrStringValue(u.Slug) != q.slug || u.Gateway != nil && u.Gateway.GatewayID == q.target || u.Fences.ComputerRecovery != nil || u.Fences.SourceTransferFence != nil || u.Fences.RestoreFence != nil || u.Fences.RuntimeResetPending() || u.Fences.Migration != nil {
 		return block("owner or recovery state changed")
 	}
 	if q.expectedStatus != "" {

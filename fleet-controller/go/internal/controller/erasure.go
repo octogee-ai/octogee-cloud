@@ -76,7 +76,7 @@ func readDeletionClaim(ctx context.Context, tx *platformstate.Store, op platform
 		return nil, errDeletionChanged
 	}
 	l, f := u.AccountLifecycle, u.Fences
-	if l.DeletionID != id || l.EraseAfter == nil || *l.EraseAfter != j.EraseAfter || (l.Status != "deletion_scheduled" && !(op.Kind == "erase-user" && l.Status == "erasing")) || f.RestoreFence != nil || f.SourceTransferFence != nil || f.ComputerRecovery != nil || f.RuntimeReset != nil || f.Migration != nil {
+	if l.DeletionID != id || l.EraseAfter == nil || *l.EraseAfter != j.EraseAfter || (l.Status != "deletion_scheduled" && !(op.Kind == "erase-user" && l.Status == "erasing")) || f.RestoreFence != nil || f.SourceTransferFence != nil || f.ComputerRecovery != nil || f.RuntimeResetPending() || f.Migration != nil {
 		return nil, errDeletionChanged
 	}
 	// A completed return is evidence of a past handoff, never authority

@@ -65,6 +65,10 @@ type UserFences struct {
 	RuntimeReset                     map[string]any `json:"runtimeReset,omitempty"`
 }
 
+func (f UserFences) RuntimeResetPending() bool {
+	return f.RuntimeReset != nil && f.RuntimeReset["status"] != "acknowledged"
+}
+
 type UserHomeState struct {
 	Computer                 map[string]any   `json:"computer,omitempty"`
 	HomeCheckpoint           map[string]any   `json:"homeCheckpoint,omitempty"`

@@ -71,7 +71,7 @@ func (s *sharedRetarget) custody(ctx context.Context, tx *platformstate.Store) (
 	if err != nil {
 		return nil, err
 	}
-	if u == nil || ptrStringValue(u.Slug) != s.slug || u.Gateway == nil || u.Gateway.GatewayID != s.from || u.OpenClaw.Status != "complete" || u.OpenClaw.ManagedBy == "operator" || !AccountAllowsInteractiveAccess(u) || u.Fences.Migration["operationId"] != op.ID || u.Fences.ComputerRecovery != nil || u.Fences.SourceTransferFence != nil || u.Fences.RuntimeReset != nil {
+	if u == nil || ptrStringValue(u.Slug) != s.slug || u.Gateway == nil || u.Gateway.GatewayID != s.from || u.OpenClaw.Status != "complete" || u.OpenClaw.ManagedBy == "operator" || !AccountAllowsInteractiveAccess(u) || u.Fences.Migration["operationId"] != op.ID || u.Fences.ComputerRecovery != nil || u.Fences.SourceTransferFence != nil || u.Fences.RuntimeResetPending() {
 		return nil, invalid
 	}
 	retired, err := ConfirmedSchedulerRetirement(ctx, tx, *u)
