@@ -197,3 +197,19 @@ func TestMetricsExporterServesRunnerHeartbeatsFromTheBootProcess(t *testing.T) {
 	h.sigs.emit(syscall.SIGTERM)
 	waitFor(t, "metrics listener to stop", func() bool { code, _ := get("/healthz"); return code == 0 })
 }
+
+func TestAuxiliaryRunnersStartByClass(t *testing.T) {
+	h := newTestHarness(nil)
+	for class, want := range map[GatewayClass][]string{
+		GatewayClassShared:   {"fleet-controller"},
+		GatewayClassIsolated: {"fleet-controller", "isolated-toolchain-hydrator", "byosub-syncback", "system-config-watch"},
+	} {
+		var names []string
+		for _, runner := range auxiliaryRunners(h.deps, class) {
+			names = append(names, runner.Name)
+		}
+		if !reflect.DeepEqual(names, want) {
+			t.Errorf("%s gateway runners = %v, want %v", class, names, want)
+		}
+	}
+}
