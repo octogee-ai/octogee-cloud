@@ -157,16 +157,6 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 		return refuse("unknown placement source")
 	}
 	if target.GatewayClass == "shared" {
-		if m.Drain {
-			if err := checkHeldDrainMove(ctx, tx, m, rows[0], now); err != nil {
-				return "", err
-			}
-		}
-		if exclusion, err := tx.Journal.GetAudit(ctx, auditDocumentID(exclusionKind+":"+u.UID)); err != nil {
-			return "", err
-		} else if exclusion != nil && (exclusion["status"] != "completed" || rebuildMap(exclusion["target"])["targetGatewayId"] == m.To) {
-			return refuse("owner is held for Native target recovery")
-		}
 		if err := p.checkLoad(ctx, tx, target, now); err != nil {
 			return "", err
 		}

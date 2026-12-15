@@ -195,36 +195,12 @@ func StampGatewayRuntime(ctx context.Context, vm VmClient, zone, instanceName st
 	})
 }
 
-type RecoveryIdentity struct {
-	OwnerUID    string
-	GatewayID   string
-	InstanceID  string
-	OperationID string
-}
-
 func strField(m map[string]any, key string) string {
 	if m == nil {
 		return ""
 	}
 	s, _ := m[key].(string)
 	return s
-}
-
-func intField(m map[string]any, key string) (int, bool) {
-	if m == nil {
-		return 0, false
-	}
-	switch v := m[key].(type) {
-	case int:
-		return v, true
-	case int64:
-		return int(v), true
-	case float64:
-		if v == float64(int(v)) {
-			return int(v), true
-		}
-	}
-	return 0, false
 }
 
 func AssertOwnerOperationUnfenced(ctx context.Context, store *platformstate.Store, operationID, uid string) error {
@@ -239,86 +215,6 @@ func AssertOwnerOperationUnfenced(ctx context.Context, store *platformstate.Stor
 		return errors.New("Gateway VM recovery is in progress")
 	}
 	return nil
-}
-
-func assertFenceAndAssignment(ctx context.Context, store *platformstate.Store, id RecoveryIdentity) (*platformstate.PlatformUserRecord, error) {
-	owner, err := store.Users.Get(ctx, id.OwnerUID)
-	if err != nil {
-		return nil, err
-	}
-	if owner == nil || owner.Fences.ComputerRecovery == nil {
-		return nil, errors.New("VM recovery owner fence changed")
-	}
-	fence := owner.Fences.ComputerRecovery
-	sharedGW := strField(fence, "sharedGatewayId")
-	epoch, epochOK := intField(fence, "assignmentEpoch")
-	if strField(fence, "operationId") != id.OperationID ||
-		strField(fence, "gatewayId") != id.GatewayID ||
-		strField(fence, "instanceId") != id.InstanceID ||
-		sharedGW == "" ||
-		strings.Contains(sharedGW, "/") ||
-		!epochOK ||
-		epoch < 0 ||
-		owner.Gateway == nil ||
-		owner.Gateway.GatewayID != sharedGW {
-		return nil, errors.New("VM recovery owner fence changed")
-	}
-	if owner.ActivationLease != nil {
-		status := strField(owner.ActivationLease, "status")
-		if status != "failed" && status != "parked" {
-			return nil, errors.New("VM recovery owner fence changed")
-		}
-	}
-	if owner.Home.Computer != nil && (strField(owner.Home.Computer, "gatewayId") != id.GatewayID || strField(owner.Home.Computer, "instanceId") != id.InstanceID) {
-		return nil, errors.New("VM recovery owner fence changed")
-	}
-	root, err := store.Gateways.GetRoot(ctx, sharedGW)
-	if err != nil {
-		return nil, err
-	}
-	if root == nil || root.GatewayClass != "shared" {
-		return nil, errors.New("VM recovery Shared assignment changed")
-	}
-	assignment, err := store.Gateways.GetAssignment(ctx, sharedGW, id.OwnerUID)
-	if err != nil {
-		return nil, err
-	}
-	if assignment == nil || assignment.UID != id.OwnerUID || assignment.GatewayID != sharedGW ||
-		assignment.State != "serving" || assignment.Epoch != epoch {
-		return nil, errors.New("VM recovery Shared assignment changed")
-	}
-	return owner, nil
-}
-
-func AssertVMRecoveryFence(ctx context.Context, store *platformstate.Store, id RecoveryIdentity) error {
-	if store == nil {
-		return errors.New("platform state store is required")
-	}
-	_, err := assertFenceAndAssignment(ctx, store, id)
-	return err
-}
-
-func FinishVMRecovery(ctx context.Context, store *platformstate.Store, id RecoveryIdentity) error {
-	if store == nil {
-		return errors.New("platform state store is required")
-	}
-	return store.Transaction(ctx, platformstate.TransactionOptions{Label: "computer-recovery.finish"}, func(tx *platformstate.Store) error {
-		owner, err := assertFenceAndAssignment(ctx, tx, id)
-		if err != nil {
-			return err
-		}
-		if err := tx.Users.SetFence(ctx, id.OwnerUID, "computerRecovery", platformstate.Clear, owner.Fences.ComputerRecovery); err != nil {
-			return err
-		}
-		if owner.Home.Computer != nil {
-			return tx.Users.Patch(ctx, id.OwnerUID, map[string]any{
-				"home": map[string]any{
-					"computer": platformstate.Clear,
-				},
-			}, nil)
-		}
-		return nil
-	})
 }
 
 type VMLifecycleManager struct {

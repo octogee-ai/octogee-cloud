@@ -51,7 +51,6 @@ func TestPostgresPlatformAdminContract(t *testing.T) {
 	}
 	t.Run("history", func(t *testing.T) { testOperationHistory(t, db) })
 	t.Run("scheduler-retirement", func(t *testing.T) { testSchedulerRetirement(t, db) })
-	t.Run("held-return", func(t *testing.T) { testHeldReturn(t, db) })
 	prepares := 0
 	srv := NewServer(ServerDeps{
 		Store: db, GatewayServiceAccount: "test-sa", PlatformArtifact: map[string]any{"imageTag": "v1"},

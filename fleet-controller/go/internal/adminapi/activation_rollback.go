@@ -3,6 +3,7 @@ package adminapi
 import (
 	"context"
 	"maps"
+	"slices"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
@@ -119,7 +120,38 @@ func CheckRollbackPark(ctx context.Context, tx *platformstate.Store, r platforms
 	if rel == nil || rt.VMImages["instanceId"] != rt.VM["instanceId"] || rt.OpenClawHealthyBuild != rel.Payload["openclawSourceSha"] || !guestImageProof(rt, rel.Payload) {
 		return leaseConflict("activation rollback refused: image proof changed")
 	}
-	return migration.VerifyRolledBackActivation(ctx, tx, *u, r.GatewayID, asString(rt.VM["instanceId"]), now)
+	if err := migration.VerifyRolledBackActivation(ctx, tx, *u, r.GatewayID, asString(rt.VM["instanceId"]), now); err != nil {
+		return err
+	}
+	if len(op.Steps) == 3 {
+		return nil // A failed pre-copy never quiesced Shared.
+	}
+	// A source that was quiesced must have resumed on the same writer. Its
+	// serving assignment must be the one committed with schedule restoration.
+	live, err := tx.FleetRegistry.Get(ctx, src.GatewayID)
+	if err != nil {
+		return err
+	}
+	done, pod := *op.CompletedAt, asString(op.Output["sourcePodUid"])
+	if rows[0].UpdatedAt != done || ptrStringValue(rows[0].UpdatedByOperationID) != opID ||
+		pod == "" || src.EphemeralWriter != nil && (src.EphemeralWriter["exclusion"] != nil || src.EphemeralWriter["podUid"] != pod) ||
+		live == nil || live.Lifecycle != "serving" || ptrStringValue(live.Runtime) != "cluster" || src.LiveRelease == nil || live.Release != *src.LiveRelease || live.Release != src.DesiredRelease {
+		return leaseConflict("activation rollback refused: Shared writer changed")
+	}
+	pods, _ := live.Kubernetes["pods"].([]any)
+	mounted, _ := live.Heartbeat["mountedCustomers"].([]any)
+	incoming, ok := live.Heartbeat["migratingIn"].([]any)
+	if len(pods) != 1 || rebuildMap(pods[0])["uid"] != pod || live.Kubernetes["status"] != "ready" ||
+		live.Heartbeat["status"] != "ready" || !slices.Contains(mounted, any(*u.Slug)) ||
+		!ok && live.Heartbeat["migratingIn"] != nil || slices.Contains(incoming, any(*u.Slug)) {
+		return leaseConflict("activation rollback refused: Shared owner not serving")
+	}
+	for _, at := range []int64{rollbackNumber(live.Kubernetes["observedAt"]), rollbackNumber(live.Heartbeat["lastHeartbeatAt"])} {
+		if at <= done || at > now || now-at > 180000 {
+			return leaseConflict("activation rollback refused: Shared observation is stale")
+		}
+	}
+	return nil
 }
 
 // FinishRollbackPark records the failure receipt without consuming the prior
