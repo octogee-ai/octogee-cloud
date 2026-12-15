@@ -107,8 +107,8 @@ func TestScheduleObserverRestoresRecordedSchedules(t *testing.T) {
 	}
 	t.Run("stages and activates the recorded schedules, then reports them", func(t *testing.T) {
 		rpc, deps, lines, _ := setup(t)
-		settled := &settledOwners{owners: map[string]settledCapture{}, logged: map[string]bool{}, resolved: map[string]bool{}}
-		if err := checkpointGatewaySchedules(t.Context(), deps, "", settled); err != nil {
+		settled := newSettledOwners()
+		if err := checkpointGatewaySchedules(t.Context(), deps, "", &settled); err != nil {
 			t.Fatal(err)
 		}
 		if !reflect.DeepEqual(rpc.phases, []string{"checkpoint", "stage", "activate", "checkpoint"}) || !reflect.DeepEqual(rpc.staged["jobs"], []any{recorded}) {
@@ -121,15 +121,15 @@ func TestScheduleObserverRestoresRecordedSchedules(t *testing.T) {
 	t.Run("stages nothing on a conflict and tries again only in a new generation", func(t *testing.T) {
 		rpc, deps, lines, restores := setup(t)
 		rpc.conflict = true
-		settled := &settledOwners{owners: map[string]settledCapture{}, logged: map[string]bool{}, resolved: map[string]bool{}}
-		if err := checkpointGatewaySchedules(t.Context(), deps, "", settled); err != nil {
+		settled := newSettledOwners()
+		if err := checkpointGatewaySchedules(t.Context(), deps, "", &settled); err != nil {
 			t.Fatal(err)
 		}
 		if !reflect.DeepEqual(rpc.phases, []string{"checkpoint", "stage"}) || !logged(*lines, "schedule restore failed for alice: Cron migration target job conflict") {
 			t.Fatal(rpc.phases, *lines)
 		}
 		settled.owners["u1"] = settledCapture{settled.generation, time.Now().Add(-11 * time.Minute)}
-		if err := checkpointGatewaySchedules(t.Context(), deps, "", settled); err != nil {
+		if err := checkpointGatewaySchedules(t.Context(), deps, "", &settled); err != nil {
 			t.Fatal(err)
 		}
 		if *restores != 1 || len(rpc.phases) != 3 {
@@ -137,21 +137,21 @@ func TestScheduleObserverRestoresRecordedSchedules(t *testing.T) {
 		}
 		settled.generation++
 		rpc.conflict = false
-		if err := checkpointGatewaySchedules(t.Context(), deps, "", settled); err != nil {
+		if err := checkpointGatewaySchedules(t.Context(), deps, "", &settled); err != nil {
 			t.Fatal(err)
 		}
 		if *restores != 2 || rpc.phases[len(rpc.phases)-1] != "checkpoint" || len(rpc.live) != 1 {
 			t.Fatal(*restores, rpc.phases)
 		}
 	})
-	t.Run("aborts a staged restore the scheduler cannot activate", func(t *testing.T) {
+	t.Run("keeps a busy restore staged for another activation attempt", func(t *testing.T) {
 		rpc, deps, lines, _ := setup(t)
 		rpc.stuck = true
-		settled := &settledOwners{owners: map[string]settledCapture{}, logged: map[string]bool{}, resolved: map[string]bool{}}
-		if err := checkpointGatewaySchedules(t.Context(), deps, "", settled); err != nil {
+		settled := newSettledOwners()
+		if err := checkpointGatewaySchedules(t.Context(), deps, "", &settled); err != nil {
 			t.Fatal(err)
 		}
-		if !reflect.DeepEqual(rpc.phases, []string{"checkpoint", "stage", "activate", "abort"}) || !logged(*lines, "scheduler did not activate the recorded schedules") {
+		if !reflect.DeepEqual(rpc.phases, []string{"checkpoint", "stage", "activate"}) || !logged(*lines, "scheduler did not activate the recorded schedules") {
 			t.Fatal(rpc.phases, *lines)
 		}
 	})

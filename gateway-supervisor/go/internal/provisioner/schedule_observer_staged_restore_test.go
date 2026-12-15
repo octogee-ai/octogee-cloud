@@ -79,7 +79,14 @@ func (s *stagedScheduler) SchedulerMigration(ctx context.Context, b map[string]a
 			scoped = true
 		}
 	}
+	// OpenClaw rejects every phase except another abort for a terminal abort.
+	if row != nil && row.status == "aborted" && phase != "abort" {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("gateway rpc cron.migration failed: %s", schedulerAbortedOperationMessage)
+	}
 	switch phase {
+	case "abort":
+		row.status = "aborted"
 	case "stage":
 		snapshot := b["snapshot"].(map[string]any)
 		s.rows[op] = &migrationRow{status: "staged", agentIDs: agentIDs, jobs: snapshot["jobs"].([]any)}
@@ -88,9 +95,9 @@ func (s *stagedScheduler) SchedulerMigration(ctx context.Context, b map[string]a
 			s.mu.Unlock()
 			return nil, errors.New(schedulerMissingOperationMessage)
 		}
-		if row != nil && row.status == "aborted" {
+		if row != nil && row.status == "activated" {
 			s.mu.Unlock()
-			return nil, fmt.Errorf("gateway rpc cron.migration failed: %s", schedulerAbortedOperationMessage)
+			return map[string]any{"drained": true}, nil
 		}
 		if s.crash {
 			s.mu.Unlock()
@@ -195,6 +202,33 @@ func TestScheduleObserverActivatesStagedRestoreBeforeReporting(t *testing.T) {
 		}
 		return out
 	}
+	t.Run("recovers a legacy abort and resumes its busy successor after restart", func(t *testing.T) {
+		old := restoreOperationID("u1")
+		rpc := &stagedScheduler{busy: true, rows: map[string]*migrationRow{old: {status: "aborted"}}}
+		deps, state := setup(t, rpc)
+		poll := func(s *settledOwners) {
+			t.Helper()
+			if err := checkpointGatewaySchedules(t.Context(), deps, "", s); err != nil {
+				t.Fatal(err)
+			}
+		}
+		first := newSettledOwners()
+		for range 4 {
+			poll(&first)
+		}
+		if _, accepted, _, _ := state(); accepted != 0 || len(rpc.held()) != 1 || len(touched(rpc, "stage:")) != 1 || len(touched(rpc, "abort:")) != 0 || slices.Contains(rpc.touched, "stage:"+old) {
+			t.Fatal("must retry activation without publishing staged jobs or reusing a terminal ID", rpc.touched)
+		}
+		rpc.busy = false
+		restarted := newSettledOwners()
+		for range 4 {
+			poll(&restarted)
+		}
+		restores, accepted, held, _ := state()
+		if len(rpc.live) != 1 || len(rpc.held()) != 0 || restores != 1 || accepted != 1 || held != 0 || rpc.rows[old].status != "aborted" {
+			t.Fatal(rpc.touched, rpc.live, restores, accepted, held)
+		}
+	})
 	t.Run("activates a restore a stopped observer left staged, and leaves a handoff alone", func(t *testing.T) {
 		rpc := &stagedScheduler{crash: true, rows: map[string]*migrationRow{"handoff-bob": {status: "staged", agentIDs: []any{"octogee-bob-coach"}}}}
 		deps, state := setup(t, rpc)
