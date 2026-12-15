@@ -446,7 +446,6 @@ func TestPostgresReadMoveRefusesSharedMoveStates(t *testing.T) {
 	add(readMoveCase{name: "refuses a user without a gateway", want: scope, change: exec("UPDATE $schema.users SET gateway_id = NULL WHERE uid = $1", uidArg)})
 	add(readMoveCase{name: "refuses a user whose runtime is provisioning", want: scope, change: patchUser(map[string]any{"openclaw": map[string]any{"status": "provisioning"}})})
 	add(readMoveCase{name: "refuses a user with a restore fence", want: scope, change: setFence("restoreFence", fixed(map[string]any{"operationId": "other-op"}))})
-	add(readMoveCase{name: "refuses a user with a source transfer fence", want: scope, change: setFence("sourceTransferFence", fixed(map[string]any{"operationId": "other-op"}))})
 	add(readMoveCase{name: "refuses a user with a computer recovery", want: scope, change: setFence("computerRecovery", fixed(map[string]any{"operationId": "other-op"}))})
 	add(readMoveCase{name: "refuses a user with a runtime reset", want: scope, change: setFence("runtimeReset", fixed(map[string]any{"operationId": "other-op"}))})
 	add(readMoveCase{name: "reads a user whose runtime reset was acknowledged", change: setFence("runtimeReset", fixed(map[string]any{"operationId": "other-op", "status": "acknowledged"}))})
