@@ -58,6 +58,35 @@ func TestRetainedBuilderGeneratedOnly(t *testing.T) {
 	if err := plan.VerifyRetainedAgent(t.Context(), root, landing, id); err != nil {
 		t.Fatalf("generated files should not need an archive: %v", err)
 	}
+	// Prelaunch can leave an empty sessions directory next to the generated
+	// catalog. Historical identities do not belong to that empty directory.
+	sessions := filepath.Join(filepath.Dir(dir), "sessions")
+	if err := os.Mkdir(sessions, 0700); err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(root, ".octogee-prelaunch-anchors", "held-abc123", id+".sqlite")
+	if err := os.MkdirAll(filepath.Dir(stale), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.Ops.WriteAnchorTempFile(t.Context(), stale, runtimerestore.PostgresAnchor{StoreID: plan.Anchors[0].StoreID, Schema: "different"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.VerifyRetainedAgent(t.Context(), root, landing, id); err != nil {
+		t.Fatalf("empty sessions directory required a historical identity: %v", err)
+	}
+	if err := plan.VerifyRetainedAgent(t.Context(), root, root, id); err == nil {
+		t.Fatal("empty sessions directory replaced the incoming identity")
+	}
+	history := filepath.Join(sessions, "history.jsonl")
+	if err := os.WriteFile(history, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.VerifyRetainedAgent(t.Context(), root, landing, id); err == nil {
+		t.Fatal("accepted session entry with conflicting identity")
+	}
+	if err := os.Remove(history); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("local history"), 0600); err != nil {
 		t.Fatal(err)
 	}

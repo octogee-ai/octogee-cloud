@@ -125,7 +125,7 @@ func testSuspendFirstBoot(t *testing.T, db *platformstate.Store) {
 	}
 }
 
-func testSuspendHeldGuest(t *testing.T, db *platformstate.Store) {
+func testSuspendHeldGuest(t *testing.T, db *platformstate.Store, cancelled bool) {
 	ctx := t.Context()
 	check := func(err error) {
 		t.Helper()
@@ -133,10 +133,14 @@ func testSuspendHeldGuest(t *testing.T, db *platformstate.Store) {
 			t.Fatal(err)
 		}
 	}
-	const uid, slug, from, id = "fixtureHeld", "holdalice", "gw-held", "gw-held"
-	home := map[string]any{"name": "home-held", "projectId": "project", "id": "1237", "sizeGb": 30, "zone": "zone", "source": "projects/project/zones/zone/disks/home-held"}
+	uid, slug, from, id, instance, disk := "fixtureHeld", "holdalice", "gw-held", "gw-held", "785471", "1237"
+	if cancelled {
+		uid, slug, from, id, instance, disk = "fixtureQueued", "queuedalice", "shared-cancelled", "gw-unused", "785472", "1238"
+		check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": from, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
+	}
+	home := map[string]any{"name": "home-" + slug, "projectId": "project", "id": disk, "sizeGb": 30, "zone": "zone", "source": "projects/project/zones/zone/disks/home-" + slug}
 	m := &warmVM{disks: compute.GuestDisks{Home: home, BootDiskID: "55", BootImageID: "77"}}
-	m.state = compute.VmDescription{ID: "785471", Name: "holdalice", Zone: "zone", Status: "RUNNING", ProvisioningModel: compute.ProvisioningSpot, Metadata: map[string]string{"gateway-id": id, "octogee-owner-uid": uid}, Labels: map[string]string{"octogee-owner-uid": strings.ToLower(uid)}}
+	m.state = compute.VmDescription{ID: instance, Name: slug, Zone: "zone", Status: "RUNNING", ProvisioningModel: compute.ProvisioningSpot, Metadata: map[string]string{"gateway-id": id, "octogee-owner-uid": uid}, Labels: map[string]string{"octogee-owner-uid": strings.ToLower(uid)}}
 	transport := &retiringGateway{gateway: id, attempts: 1}
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	d := deploymentReconciler{store: db, vm: m, now: time.Now, namespace: "fixture", runner: transport, k8s: kube.NewClient("fixture", transport), env: map[string]string{"OPENCLAW_AGENT_STORE_ADMIN_DSN": dsn, "OPENCLAW_AGENT_STORE_DSN": dsn, "GKE_WORKLOAD_IDENTITY_PROJECT": "none"}}
@@ -149,12 +153,21 @@ func testSuspendHeldGuest(t *testing.T, db *platformstate.Store) {
 	fields := initialRegistry(id, 1)
 	fields["runtime"] = "gce-vm"
 	fields["vmSpec"] = map[string]any{"provisioningModel": "SPOT"}
-	fields["vm"] = map[string]any{"instanceId": "785471", "instanceName": "holdalice", "zone": "zone", "status": "RUNNING", "startedAt": 100, "updatedAt": 100, "provisioningModel": "SPOT", "internalIp": "10.1.1.4"}
+	fields["vm"] = map[string]any{"instanceId": instance, "instanceName": slug, "zone": "zone", "status": "RUNNING", "startedAt": 100, "updatedAt": 100, "provisioningModel": "SPOT", "internalIp": "10.1.1.4"}
 	fields["vmInstance"] = map[string]any{"replicas": 1, "gatewayId": id, "ownerUid": uid, "builderSlug": slug}
 	fields["lifecycle"] = "serving"
 	fields["release"] = 1
-	fields["vmBootRecovery"] = map[string]any{"observedAt": 350, "instanceId": "785471", "ready": false, "freeBytes": int64(3 << 30), "retainedPoints": 1, "currentPointId": "boot-" + strings.Repeat("a", 32), "bundleVersion": "unavailable"}
+	fields["vmBootRecovery"] = map[string]any{"observedAt": 350, "instanceId": instance, "ready": false, "freeBytes": int64(3 << 30), "retainedPoints": 1, "currentPointId": "boot-" + strings.Repeat("a", 32), "bundleVersion": "unavailable"}
 	vmHome := map[string]any{"parkRequestedAt": 200, "checkpointRequestedAt": 200}
+	if cancelled {
+		check(db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "running"}, nil))
+		check(db.Journal.CreateOperation(ctx, map[string]any{"id": "queued-move", "kind": "migrate-user", "status": "pending", "createdBy": "fixture", "createdAt": 1, "steps": []any{}, "gatewayId": id, "inputUid": uid, "input": map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": id, "source": "operator-isolated-gateway"}}))
+		vmHome = map[string]any{}
+		now := time.Now().UnixMilli()
+		fields["heartbeat"] = map[string]any{"mountedCustomers": []string{}, "migratingIn": []string{}, "lastHeartbeatAt": now, "startedAt": 100, "version": "v1", "openclawVersion": "v1"}
+		boot := fields["vmBootRecovery"].(map[string]any)
+		boot["observedAt"], boot["bundleVersion"], boot["ready"] = now, "v1", true
+	}
 	fields["vmHome"] = vmHome
 	check(db.FleetRegistry.Create(ctx, fields))
 	get := func(opID string) platformstate.OperationRecord {
@@ -178,7 +191,66 @@ func testSuspendHeldGuest(t *testing.T, db *platformstate.Store) {
 
 	check(d.userErasure(ctx, get(plan.SuspensionOperationID)))
 	susp := get(plan.SuspensionOperationID)
-	check(db.Jobs.PatchDeletion(ctx, plan.DeletionID, map[string]any{"cleanupContext": map[string]any{"uid": uid, "slug": slug, "currentGatewayId": id}}, deletionFence(job())))
+	check(db.Jobs.PatchDeletion(ctx, plan.DeletionID, map[string]any{"cleanupContext": map[string]any{"uid": uid, "slug": slug, "currentGatewayId": from}}, deletionFence(job())))
+	if cancelled {
+		check(db.Journal.PatchOperation(ctx, susp.ID, map[string]any{"steps": []any{map[string]any{"name": "unmount-gateway", "status": "done"}}}, nil))
+		susp = get(susp.ID)
+		run := func() error { _, err := d.retireAccountGateways(ctx, get(susp.ID), job()); return err }
+		heartbeat := guest().Heartbeat
+		heartbeat["mountedCustomers"] = []string{slug}
+		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": heartbeat}, nil))
+		if run() == nil || root().DesiredStatus != "running" || guest().VMHome["parkRequestedAt"] != nil {
+			t.Fatal("requested park on occupied destination")
+		}
+		heartbeat["mountedCustomers"] = []string{}
+		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": heartbeat}, nil))
+		check(run())
+		req := number(guest().VMHome["parkRequestedAt"])
+		if req <= 0 || root().DesiredStatus != "paused" || number(guest().VMHome["checkpointRequestedAt"]) != req {
+			t.Fatal("missing park request")
+		}
+		check(run())
+		if len(m.events) != 0 {
+			t.Fatal("suspended before checkpoint")
+		}
+		vmHome = guest().VMHome
+		vmHome["lastCheckpoint"] = map[string]any{"completedAt": req + 1, "instanceId": m.state.ID}
+		vmHome["checkpointAcknowledgedAt"] = req
+		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmHome": vmHome}, nil))
+		check(db.Gateways.CreateAssignment(ctx, assignment))
+		if run() == nil || len(m.events) != 0 {
+			t.Fatal("suspended reassigned user")
+		}
+		check(db.Gateways.DeleteAssignment(ctx, from, uid, nil))
+		good := m.disks.Home
+		m.disks.Home = map[string]any{"id": "9123", "source": good["source"]}
+		if run() == nil || len(m.events) != 0 {
+			t.Fatal("suspended replacement disk")
+		}
+		m.disks.Home = good
+		m.disks.BootDiskID = "56"
+		if run() == nil || len(m.events) != 0 {
+			t.Fatal("suspended replacement boot disk")
+		}
+		m.disks.BootDiskID = "55"
+		check(run())
+		if strings.Join(m.events, ",") != "suspend" || guest().VM["status"] != "SUSPENDED" || !hasUnmount(get(susp.ID).Steps) {
+			t.Fatal("missing suspension or unmount")
+		}
+		check(run())
+		if root().DesiredStatus != "retired" {
+			t.Fatal("retirement not claimed")
+		}
+		check(d.advanceOperation(ctx, get(textField(root().RetirementClaim, "operationId"))))
+		check(run())
+		if guest() != nil || job().RetiredGatewayProofs[id]["runtime"] != "gce-vm" {
+			t.Fatal("no final proof")
+		}
+		for _, opID := range []string{susp.ID, plan.ErasureOperationID} {
+			check(db.Journal.PatchOperation(ctx, opID, map[string]any{"status": "failed", "completedAt": d.now().UnixMilli(), "error": "end of fixture"}, nil))
+		}
+		return
+	}
 	finish := func() error {
 		handled, err := d.finishDeletingPark(ctx, susp, job())
 		if !handled {
@@ -191,7 +263,7 @@ func testSuspendHeldGuest(t *testing.T, db *platformstate.Store) {
 		t.Fatal("suspended without ACK")
 	}
 	vmHome["checkpointAcknowledgedAt"] = 200
-	vmHome["lastCheckpoint"] = map[string]any{"completedAt": 300, "instanceId": "785471"}
+	vmHome["lastCheckpoint"] = map[string]any{"completedAt": 300, "instanceId": instance}
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmHome": vmHome}, nil))
 	check(db.Gateways.CreateAssignment(ctx, assignment))
 	if finish() == nil || len(m.events) != 0 {
