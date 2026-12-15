@@ -14,6 +14,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/usersnapshot"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
@@ -37,6 +38,8 @@ type disklessRun struct {
 	config     map[string]any
 	fresh      bool
 	plan       *adminapi.RebuildPlan
+
+	coachStore, coachSchema string
 }
 
 func (d *deploymentReconciler) disklessReturn(ctx context.Context, op platformstate.OperationRecord) error {
@@ -173,23 +176,65 @@ func (r *disklessRun) load(ctx context.Context, tx *platformstate.Store) error {
 	return r.resumeState(ctx, tx)
 }
 
+// Isolated brokers record generation instead of an assignment epoch. A
+// partially completed activation can still have the preceding Shared anchor.
+func (r *disklessRun) sourceStore(a platformstate.AgentStoreRecord) bool {
+	if a.Kind != "agent" || !migration.AgentForSlug(a.AgentID, r.Slug) || a.StoreID == "" || a.Schema == "" || a.GatewayID == nil {
+		return false
+	}
+	if *a.GatewayID == r.From {
+		if a.Generation != nil && *a.Generation != r.src.Allocation.Generation {
+			return false
+		}
+		if a.AssignmentEpoch != nil {
+			return *a.AssignmentEpoch == r.row.Epoch
+		}
+		return a.Generation != nil
+	}
+	l := r.u.ActivationLease
+	if a.AssignmentEpoch == nil || *a.AssignmentEpoch < 0 || *a.GatewayID != l["sourceGatewayId"] || *a.AssignmentEpoch != r.row.Epoch-1 {
+		return false
+	}
+	epoch := *a.AssignmentEpoch
+	actual := l["sourceAssignmentEpoch"]
+	return actual == epoch || actual == int64(epoch) || actual == float64(epoch)
+}
+
 func (r *disklessRun) checkpoints(ctx context.Context, tx *platformstate.Store, now int64) error {
 	anchors, err := tx.AgentStores.List(ctx, r.UID)
 	if err != nil {
 		return err
 	}
 	coach := "octogee-" + r.Slug + "-coach"
-	if !slices.ContainsFunc(anchors, func(a platformstate.AgentStoreRecord) bool {
-		l := r.u.ActivationLease
-		if a.Kind != "agent" || a.AgentID != coach || a.StoreID == "" || a.Schema == "" || a.AssignmentEpoch == nil || a.GatewayID == nil {
-			return false
+	// Archived projects retain their stores but do not run scheduled jobs.
+	projects, err := tx.Workspaces.ListProjects(ctx, r.Slug)
+	if err != nil {
+		return err
+	}
+	archived := map[string]bool{}
+	for _, p := range projects {
+		if p.OwnerUID == r.UID && p.Agent != nil && (value(p.Status) == "archived" || value(p.CommercialLifecycleStatus) == "archived") {
+			archived["octogee-"+r.Slug+"-proj-"+p.ProjectSlug+"-coach"] = true
 		}
-		return *a.GatewayID == r.From && *a.AssignmentEpoch == r.row.Epoch ||
-			*a.GatewayID == l["sourceGatewayId"] && l["sourceAssignmentEpoch"] != nil &&
-				number(l["sourceAssignmentEpoch"]) == int64(*a.AssignmentEpoch) && *a.AssignmentEpoch+1 == r.row.Epoch
-	}) {
+	}
+	var roster []any
+	var coachRow platformstate.AgentStoreRecord
+	for _, a := range anchors {
+		if !r.sourceStore(a) || archived[a.AgentID] {
+			continue
+		}
+		roster = append(roster, a.AgentID)
+		if a.AgentID == coach {
+			coachRow = a
+		}
+	}
+	if coachRow.AgentID == "" {
 		return errDiskless
 	}
+	if r.coachStore != "" && (r.coachStore != coachRow.StoreID || r.coachSchema != coachRow.Schema) {
+		return errDiskless
+	}
+	r.coachStore, r.coachSchema = coachRow.StoreID, coachRow.Schema
 	cross := true
 	if r.src.LiveRelease != nil {
 		rel, err := tx.Gateways.GetRelease(ctx, r.From, *r.src.LiveRelease)
@@ -223,7 +268,7 @@ func (r *disklessRun) checkpoints(ctx context.Context, tx *platformstate.Store, 
 	if err != nil {
 		return err
 	}
-	if plan == nil || !sameAgentSet(plan.Snapshot["agentIds"], plan.Snapshot["agentIds"]) || r.plan != nil && !reflect.DeepEqual(plan, r.plan) {
+	if plan == nil || !sameAgentSet(plan.Snapshot["agentIds"], roster) || r.plan != nil && !reflect.DeepEqual(plan, r.plan) {
 		return errDiskless
 	}
 	r.plan = plan
@@ -305,6 +350,9 @@ func (r *disklessRun) commit(ctx context.Context) error {
 		}
 		handoff := map[string]any{"uid": r.UID, "slug": r.Slug, "migrationId": r.mig, "fromGatewayId": r.From, "toGatewayId": r.To, "stageAfterCutover": true}
 		saved := map[string]any{"targetSchedulerMigrationId": r.mig + "-declarations", "snapshotHash": helm.CanonicalFingerprint(snap)}
+		if fresh == nil {
+			saved["coachStoreId"], saved["coachSchema"] = r.coachStore, r.coachSchema
+		}
 		return r.advance(ctx, tx, "dispatched", map[string]any{"cutoverCommittedAt": now, "restoreAttempt": intent, "schedulerHandoff": handoff, "schedulerHandoffReleased": false, "sourceRuntimeRecovery": saved}, "cutover-firestore", "exclude-old-writer")
 	})
 }
@@ -356,6 +404,11 @@ func (r *disklessRun) resumeState(ctx context.Context, tx *platformstate.Store) 
 	} else if f["freshPreflight"] != nil || f["freshRuntimeStoreReceipt"] != nil || f["expectedSystemConfigCommit"] != nil {
 		return errDiskless
 	}
+	if !r.fresh && r.phase != "dispatched" {
+		if err := r.verifyCoachRebind(ctx, tx); err != nil {
+			return err
+		}
+	}
 	user := *r.u
 	user.WorkspaceCheckpoint = map[string]any{"gatewayId": r.From, "assignmentEpoch": r.row.Epoch - 1, "commits": f["workspaceCommits"]}
 	user.ScheduleCheckpoint = map[string]any{"gatewayId": r.From, "assignmentEpoch": r.row.Epoch - 1, "snapshot": snap}
@@ -376,6 +429,24 @@ func (r *disklessRun) resumeState(ctx context.Context, tx *platformstate.Store) 
 		}
 	}
 	return nil
+}
+
+// A same-build return rebinds the existing coach. A healthy new store or
+// a mount marker alone is insufficient evidence of the owner's prior history.
+func (r *disklessRun) verifyCoachRebind(ctx context.Context, tx *platformstate.Store) error {
+	rows, err := tx.AgentStores.List(ctx, r.UID)
+	if err != nil {
+		return err
+	}
+	saved := r.op.SourceRuntimeRecovery
+	for _, a := range rows {
+		if a.Kind == "agent" && a.AgentID == "octogee-"+r.Slug+"-coach" &&
+			a.StoreID != "" && a.StoreID == saved["coachStoreId"] && a.Schema != "" && a.Schema == saved["coachSchema"] &&
+			a.GatewayID != nil && *a.GatewayID == r.To && a.AssignmentEpoch != nil && *a.AssignmentEpoch == r.row.Epoch {
+			return nil
+		}
+	}
+	return errDiskless
 }
 
 func (r *disklessRun) freshStores(ctx context.Context, tx *platformstate.Store) error {
@@ -454,6 +525,8 @@ func (r *disklessRun) receive(ctx context.Context) error {
 			if err := r.freshStores(ctx, tx); err != nil {
 				return err
 			}
+		} else if err := r.verifyCoachRebind(ctx, tx); err != nil {
+			return err
 		}
 		return r.advance(ctx, tx, "restored", nil, "restore-target")
 	})
@@ -542,7 +615,8 @@ func (r *disklessRun) restore(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if ack["ready"] != true {
+		checks := nestedMap(ack, "checks")
+		if ack["ready"] != true || ack["configTransferMode"] != nil || checks["customerDir"] != true || checks["mountMarked"] != true || checks["coachWired"] != true {
 			return errRebuildAck
 		}
 		return r.tx(ctx, func(tx *platformstate.Store) error {

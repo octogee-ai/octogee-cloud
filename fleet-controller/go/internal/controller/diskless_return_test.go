@@ -133,12 +133,37 @@ func TestPostgresDisklessReturn(t *testing.T) {
 			if err := tick(); err == nil {
 				t.Fatal("missing coach store")
 			}
-			gateway, epoch := from, 3
+			generation, previousEpoch, gateway := 2, 2, from
+			anchor := platformstate.AgentStoreRecord{Kind: "agent", AgentID: agent, GatewayID: &gateway, Generation: &generation, StoreID: "11111111-0000-0000-0000-000000000001", Schema: "agent_old", RecordedAt: 1}
 			if fresh {
-				gateway, epoch = to, 2
+				gateway, anchor.Generation, anchor.AssignmentEpoch = to, nil, &previousEpoch
 			}
-			check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: agent, GatewayID: &gateway, AssignmentEpoch: &epoch, StoreID: "11111111-0000-0000-0000-000000000001", Schema: "agent_old", RecordedAt: 1}))
+			check(db.AgentStores.Put(ctx, uid, anchor))
+			assertPending := func(reason string) {
+				t.Helper()
+				if err := tick(); err == nil || read().Status != "pending" {
+					t.Fatalf("accepted %s", reason)
+				}
+			}
+			nestedMap(sched, "snapshot")["agentIds"] = []string{agent, "octogee-" + slug + "-proj-new-coach"}
+			check(db.Users.Patch(ctx, uid, obj{"scheduleCheckpoint": sched}, nil))
+			assertPending("scheduler agent without a corresponding store")
+			nestedMap(sched, "snapshot")["agentIds"] = []string{agent}
+			check(db.Users.Patch(ctx, uid, obj{"scheduleCheckpoint": sched}, nil))
+			project := anchor
+			project.AgentID, project.Schema, project.StoreID = "octogee-"+slug+"-proj-new-coach", "agent_project", "11111111-0000-0000-0000-000000000003"
+			check(db.AgentStores.Put(ctx, uid, project))
+			assertPending("scheduler omitting a current project store")
+			check(db.AgentStores.Delete(ctx, uid, project.AgentID))
+			if !fresh {
+				generation = 1
+				check(db.AgentStores.Put(ctx, uid, anchor))
+				assertPending("store retained from a different isolated generation")
+				generation = 2
+				check(db.AgentStores.Put(ctx, uid, anchor))
+			}
 			restored, verified, activated, resumed := false, false, false, false
+			rebind, fullVerify := false, false
 			d.surge.Transport = registryTransport(func(req *http.Request) (*http.Response, error) {
 				var b obj
 				check(json.NewDecoder(req.Body).Decode(&b))
@@ -165,6 +190,10 @@ func TestPostgresDisklessReturn(t *testing.T) {
 						intent["freshRuntimeStoreReceipt"] = obj{"podUid": pod.UID, "anchors": []any{obj{"agentId": agent, "schema": "agent_new", "storeId": "11111111-0000-0000-0000-000000000002"}}, "sourceAnchors": []any{obj{"storeId": "11111111-0000-0000-0000-000000000001", "schema": "agent_old"}}, "auxiliary": []any{}, "roster": []string{agent}, "reservedAt": now, "boundAt": now}
 						check(db.Journal.PatchOperation(ctx, id, obj{"restoreAttempt": intent}, opFence(*op)))
 					}
+					if !fresh && rebind {
+						next, gw := 4, to
+						check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: agent, GatewayID: &gw, AssignmentEpoch: &next, StoreID: "11111111-0000-0000-0000-000000000001", Schema: "agent_old", RecordedAt: now}))
+					}
 					out["restored"], restored = true, true
 				case "scheduler":
 					if !restored {
@@ -188,7 +217,10 @@ func TestPostgresDisklessReturn(t *testing.T) {
 						t.Fatal("unexpected phase", b["phase"])
 					}
 				case "verify":
-					out["ready"], verified = true, true
+					out["ready"], verified = true, fullVerify
+					if fullVerify {
+						out["checks"] = obj{"customerDir": true, "mountMarked": true, "coachWired": true}
+					}
 				case "resume":
 					if !fresh || !verified {
 						t.Fatal("early resume")
@@ -213,6 +245,18 @@ func TestPostgresDisklessReturn(t *testing.T) {
 				t.Fatal("accepted replacement pod")
 			}
 			pods[to] = pod
+			if !fresh {
+				if err := tick(); err == nil || read().Output["phase"] != "dispatched" {
+					t.Fatal("accepted unchanged source coach authority")
+				}
+				rebind = true
+			}
+			check(tick())
+			check(tick())
+			if err := tick(); err == nil || read().Output["phase"] != "staged" {
+				t.Fatal("accepted incomplete verification")
+			}
+			fullVerify = true
 			for n := 0; n < 9 && read().Status != "succeeded"; n++ {
 				check(tick())
 			}
