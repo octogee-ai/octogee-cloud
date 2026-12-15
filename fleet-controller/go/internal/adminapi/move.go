@@ -134,7 +134,7 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 		isolated := target
 		if source.GatewayClass == "isolated" && target.GatewayClass == "shared" {
 			isolated = source
-			if l["status"] != "returning" || m.ID != fmt.Sprintf("builder-return-%s-g%d", m.From, gen) || l["returnOperationId"] != m.ID {
+			if m.ID != fmt.Sprintf("builder-return-%s-g%d", m.From, gen) {
 				return refuse("lease return changed")
 			}
 		} else if source.GatewayClass == "shared" && target.GatewayClass == "isolated" {
@@ -165,6 +165,11 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 	if target.GatewayClass == "shared" {
 		if err := p.checkLoad(ctx, tx, target, now); err != nil {
 			return "", err
+		}
+		if m.Source == leaseSource {
+			if err := m.bindReturn(ctx, tx, u, source, rows[0], now, dry); err != nil {
+				return "", err
+			}
 		}
 	}
 	if !dry {
