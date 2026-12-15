@@ -782,9 +782,10 @@ func (m *moveSession) reverse(ctx context.Context) error {
 	})
 }
 
-func (m *moveSession) rebindAcknowledgedSource(ctx context.Context, blocked error) error {
+func (m *moveSession) rebindFlushedSource(ctx context.Context, blocked error) error {
 	op, in := m.Operation, m.Request
-	if !m.TargetPodBacked || m.phase != finalStep || in.ReturnLease != "" || in.ReturnInstance != "" || op.CutoverCommittedAt != nil || m.Assignment.State != "quiescing" || m.Transfer == nil || m.Transfer.RestoredTo != "" || !m.onlySourceChanged() {
+	builder := in.BuilderLease != ""
+	if builder && !m.TargetPodBacked || m.phase != finalStep || in.ReturnLease != "" || in.ReturnInstance != "" || op.CutoverCommittedAt != nil || m.Assignment.State != "quiescing" || m.Transfer == nil || m.Transfer.RestoredTo != "" || !m.onlySourceChanged() {
 		return blocked
 	}
 	prior, err := recordedPod(op.Output["targetEndpoint"])
@@ -792,31 +793,35 @@ func (m *moveSession) rebindAcknowledgedSource(ctx context.Context, blocked erro
 		return err
 	}
 	prior.Ready = m.SharedMove.Target.Ready
-	if prior != m.SharedMove.Target || op.Output["targetPodUid"] != prior.UID {
+	if prior != m.SharedMove.Target || builder && op.Output["targetPodUid"] != prior.UID {
 		return blocked
 	}
-	acknowledged := func(tx *platformstate.Store) error {
+	flushed := func(tx *platformstate.Store) error {
 		task, err := tx.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, "final"))
 		if err != nil {
 			return err
 		}
-		ack, _ := op.SchedulerHandoff["builderAcknowledgment"].(map[string]any)
-		if !completedTask(task, in) || !validBuilderAck(ack, in, prior.UID, task.AttemptID) {
+		if builder {
+			ack, _ := op.SchedulerHandoff["builderAcknowledgment"].(map[string]any)
+			if !completedTask(task, in) || !validBuilderAck(ack, in, prior.UID, task.AttemptID) {
+				return blocked
+			}
+		} else if !completedTask(task, in) {
 			return blocked
 		}
 		return nil
 	}
-	if err := acknowledged(m.Worker.DB); err != nil {
+	if err := flushed(m.Worker.DB); err != nil {
 		return err
 	}
 	if err := m.CheckPair(ctx, m.MoveState); err != nil {
 		return err
 	}
-	return m.Worker.DB.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.rebind-acknowledged-source"}, func(tx *platformstate.Store) error {
+	return m.Worker.DB.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.rebind-flushed-source"}, func(tx *platformstate.Store) error {
 		if err := m.read(ctx, tx); err != nil {
 			return err
 		}
-		if err := acknowledged(tx); err != nil {
+		if err := flushed(tx); err != nil {
 			return err
 		}
 		return m.recordReboundSource(ctx, tx)
@@ -880,8 +885,8 @@ func (m *moveSession) rebindDestination(ctx context.Context) error {
 	if op.CutoverCommittedAt != nil {
 		return m.rebindCommittedSource(ctx, blocked)
 	}
-	if in.BuilderLease != "" {
-		return m.rebindAcknowledgedSource(ctx, blocked)
+	if in.BuilderLease != "" || m.onlySourceChanged() {
+		return m.rebindFlushedSource(ctx, blocked)
 	}
 	if m.ProveReplacement == nil || m.phase != finalStep || in.BuilderLease != "" || in.ReturnInstance != "" || op.CutoverCommittedAt != nil || m.Assignment.State != "quiescing" || m.Transfer == nil || m.Transfer.RestoredTo != "" || op.SchedulerHandoff["forwardRecovery"] == nil {
 		return blocked
