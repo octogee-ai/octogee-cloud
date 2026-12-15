@@ -568,6 +568,9 @@ func (d *deploymentReconciler) recoverTransfer(ctx context.Context, task platfor
 	if err := d.reclaimableTransfer(ctx, task); err != nil {
 		return err
 	}
+	if pod == (surge.SurgePod{}) {
+		return nil
+	}
 	h, err := d.surge.ReadPodHealth(ctx, pod, task.TargetGatewayID)
 	if err != nil {
 		return err
