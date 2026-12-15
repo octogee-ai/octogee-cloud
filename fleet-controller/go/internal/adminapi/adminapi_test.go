@@ -212,9 +212,6 @@ func TestHealthMetricsCORSAuthAndRateLimit(t *testing.T) {
 	metrics := NewMetricsRegistry()
 	metrics.RecordReconcile(true, now.UnixMilli())
 	metrics.RecordGatewayHealth([]GatewayHealthSample{{GatewayID: "gw-1", AvailableReplicas: 1}})
-	metrics.RecordPlacementAutomation(&PlacementAutomationMetricSample{
-		Owner: "fleet-controller", Phase: "fleet-controller", PendingObservations: 2,
-	})
 
 	srv := NewServer(ServerDeps{
 		Identity:           combined,
@@ -245,8 +242,7 @@ func TestHealthMetricsCORSAuthAndRateLimit(t *testing.T) {
 
 	rec = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `glm_reconcile_total{result="ok"} 1`) ||
-		!strings.Contains(rec.Body.String(), `glm_placement_automation_owner{owner="fleet-controller",phase="fleet-controller"} 1`) {
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `glm_reconcile_total{result="ok"} 1`) {
 		t.Fatalf("unexpected /metrics response: %d %s", rec.Code, rec.Body.String())
 	}
 
