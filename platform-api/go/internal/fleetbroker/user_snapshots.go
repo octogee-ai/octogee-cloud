@@ -215,8 +215,14 @@ func handleUserSnapshot(w http.ResponseWriter, r *http.Request, deps FleetDeps) 
 	if deps.Now != nil {
 		now = deps.Now
 	}
-	if candidatePreparing(rt) || user.Fences.RestoreFence["freshRuntimeStores"] == true && user.Fences.RestoreFence["gatewayId"] == b.GatewayID {
-		authority, err = RestoreAuthority(r.Context(), deps.Store, b, uid, str(user.Slug), now().UnixMilli())
+	readAuthority := RestoreAuthority
+	fence := user.Fences.RestoreFence
+	diskless := fence["gatewayId"] == b.GatewayID && strings.HasPrefix(stringField(fence, "operationId"), "builder-return-") && fence["freshRuntimeStores"] == nil && fence["workspaceCommits"] != nil
+	if diskless {
+		readAuthority = disklessSnapshotAuthority
+	}
+	if diskless || candidatePreparing(rt) || user.Fences.RestoreFence["freshRuntimeStores"] == true && user.Fences.RestoreFence["gatewayId"] == b.GatewayID {
+		authority, err = readAuthority(r.Context(), deps.Store, b, uid, str(user.Slug), now().UnixMilli())
 		if err != nil || authority == nil {
 			server.WriteError(w, 403, "forbidden")
 			return
@@ -244,13 +250,17 @@ func handleUserSnapshot(w http.ResponseWriter, r *http.Request, deps FleetDeps) 
 		return
 	}
 	if authority != nil {
-		confirmed, err := RestoreAuthority(r.Context(), deps.Store, b, uid, str(user.Slug), now().UnixMilli())
+		confirmed, err := readAuthority(r.Context(), deps.Store, b, uid, str(user.Slug), now().UnixMilli())
 		if err != nil || !sameRecoveryValue(confirmed, authority) {
 			server.WriteError(w, 403, "forbidden")
 			return
 		}
 		users[0]["gatewayId"] = b.GatewayID
 		users[0]["runtimeMutationFenced"] = true
+		if diskless {
+			users[0]["restoreWorkspaceCommits"] = confirmed["workspaceCommits"]
+			delete(confirmed, "workspaceCommits")
+		}
 		users[0]["restoreAuthority"] = confirmed
 	}
 	if deps.ProvisioningService != nil {

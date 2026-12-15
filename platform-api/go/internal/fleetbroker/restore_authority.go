@@ -57,7 +57,7 @@ func (s *anchorSession) dispatched(op *platformstate.OperationRecord) (recoveryO
 	scope["migrationId"] = "mig-" + op.ID
 	return scope, nil
 }
-func (s *anchorSession) restoreOperation(ctx context.Context, tx anchorStore) (*platformstate.OperationRecord, error) {
+func (s *anchorSession) restoreClaim(ctx context.Context, tx anchorStore) (*platformstate.OperationRecord, error) {
 	b, root, rt, a, u := s.bound, s.root, s.runtime, s.assignment, s.user
 	fence := u.Fences.RestoreFence
 	id := stringField(fence, "operationId")
@@ -92,6 +92,20 @@ func (s *anchorSession) restoreOperation(ctx context.Context, tx anchorStore) (*
 			return nil, errAnchorDenied
 		}
 	}
+	return op, nil
+}
+
+func (s *anchorSession) restoreOperation(ctx context.Context, tx anchorStore) (*platformstate.OperationRecord, error) {
+	op, err := s.restoreClaim(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	b, root, a, u := s.bound, s.root, s.assignment, s.user
+	fence := u.Fences.RestoreFence
+	id, input, intent := op.ID, op.Input, op.RestoreAttempt
+	source := stringField(input, "fromGatewayId")
+	pin := asObject(intent["targetRelease"])
+	shared := root.GatewayClass == "shared"
 	if input["durableRebuild"] != true {
 		if !shared || input["durableRecovery"] != true || op.CutoverCommittedAt == nil || *op.CutoverCommittedAt <= 0 || u.Gateway.GatewayID != b.GatewayID || a.State != "serving" || asObject(intent["freshPreflight"])["targetPodUid"] != b.PodUID {
 			return nil, errAnchorDenied
@@ -129,7 +143,7 @@ func (s *anchorSession) restoreOperation(ctx context.Context, tx anchorStore) (*
 			return nil, errAnchorDenied
 		}
 	} else {
-		release, err := tx.recoveryRelease(ctx, b.GatewayID, rt.Release)
+		release, err := tx.recoveryRelease(ctx, b.GatewayID, s.runtime.Release)
 		if err != nil {
 			return nil, err
 		}

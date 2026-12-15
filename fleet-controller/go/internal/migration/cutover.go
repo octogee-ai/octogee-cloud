@@ -30,6 +30,9 @@ func PlanSharedCutover(in HandoffRequest, s CutoverState, now int64) (platformst
 			return empty, nil, errors.New("shared release or shard changed")
 		}
 	}
+	if !validDisklessMove(s.Source, s.Target, op, in) || in.Diskless && (u.Fences.PendingNativeSchedulerRetirement != nil || in.ReturnLease != "" && !verifiedDisklessCutover(op)) {
+		return empty, nil, errDisklessWriter
+	}
 	if s.Source.DesiredStatus != "draining" && s.Source.DesiredStatus != "running" || s.Target.DesiredStatus != "running" || s.Source.DesiredRelease != in.FromRelease || s.Target.DesiredRelease != in.ToRelease {
 		return empty, nil, errors.New("gateway unavailable for cutover")
 	}
@@ -116,6 +119,13 @@ func ReadSharedCutover(ctx context.Context, tx *platformstate.Store, in HandoffR
 	}
 	if op == nil || user == nil || source == nil || target == nil || prior == nil || transfer == nil {
 		return CutoverState{}, errors.New("incomplete cutover state")
+	}
+	if in.Diskless {
+		for _, r := range []*platformstate.GatewayRoot{source, target} {
+			if err := CheckDisklessWriter(ctx, tx, *r); err != nil {
+				return CutoverState{}, err
+			}
+		}
 	}
 	var projects []platformstate.WorkspaceProject
 	if source.Allocation != nil {

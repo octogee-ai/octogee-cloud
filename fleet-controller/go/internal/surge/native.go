@@ -26,6 +26,10 @@ func (c *SurgeRuntimeClient) NativeFlush(ctx context.Context, src MoveEndpoint, 
 	if err := check(ctx); err != nil {
 		return err
 	}
+	return c.NativeSourceReady(ctx, src)
+}
+
+func (c *SurgeRuntimeClient) NativeSourceReady(ctx context.Context, src MoveEndpoint) error {
 	var out map[string]any
 	status, err := c.signedPost(ctx, src.Pod, src.GatewayID, "/source-activation-ready/"+src.GatewayID, "source-activation-ready/"+src.MigrationID, map[string]any{"slug": src.Slug, "migrationId": src.MigrationID}, &out)
 	if err != nil {

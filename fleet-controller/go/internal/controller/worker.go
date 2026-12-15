@@ -234,6 +234,12 @@ func selectOperations(ops []platformstate.OperationRecord, now int64) []platform
 				op = suspension
 				break
 			}
+			if op.Input["durableRecovery"] == true {
+				if op.Status == "running" && op.Output["disklessReturnVersion"] != "1" {
+					continue
+				}
+				break
+			}
 			// Older controllers retain their own forward-recovery state after cutover.
 			if op.SchedulerHandoff["forwardRecovery"] != nil && op.Output["sharedMoveVersion"] != "1" {
 				continue
@@ -315,7 +321,7 @@ func (d *deploymentReconciler) operationTick(ctx context.Context) error {
 				// Contention is neither progress nor a failed attempt.
 				continue
 			}
-			if op.Input["durableRebuild"] == true {
+			if op.Input["durableRebuild"] == true && op.SourceRuntimeRecovery["parkedRollback"] == nil {
 				if op.Output["sharedRebuildVersion"] == "1" && op.Output["phase"] != "holding" && !errors.Is(err, errRebuildDrain) {
 					if rollbackErr := d.compensateAutomatic(ctx, op); rollbackErr != nil {
 						err = errors.Join(err, rollbackErr)
@@ -353,6 +359,9 @@ func (d *deploymentReconciler) advanceOperation(ctx context.Context, op platform
 		return d.prewarmGuest(ctx, op)
 	}
 	if op.Kind == "migrate-user" {
+		if op.Input["durableRecovery"] == true {
+			return d.disklessReturn(ctx, op)
+		}
 		if op.Input["durableRebuild"] == true {
 			if op.SourceRuntimeRecovery["parkedRollback"] != nil {
 				return d.rollbackRebuild(ctx, op)

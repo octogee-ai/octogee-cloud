@@ -414,6 +414,16 @@ func (d *deploymentReconciler) reconcile(ctx context.Context, root platformstate
 	if err := d.recordClusterObservation(ctx, rt, pods); err != nil {
 		return err
 	}
+	if root.EphemeralWriter != nil && *rt.Runtime == "cluster" {
+		gce, _ := d.vm.(writerCompute)
+		changed, observeErr := observeWriter(ctx, root, pods, d.now().UnixMilli(), d.env["GATEWAY_COMPUTE_PROJECT_ID"], d.k8s, gce, d.store.Gateways)
+		if observeErr != nil && d.emit != nil {
+			d.emit("[kubernetes-observation] unable to verify ephemeral writer for " + id)
+		}
+		if changed {
+			return nil // Start the next reconciliation with the new root revision.
+		}
+	}
 	if held, err := d.holdDrainingRepair(ctx, root, rel); held || err != nil {
 		return err
 	}
