@@ -639,6 +639,7 @@ func TestPostgresReadMoveRefusesSharedMoveStates(t *testing.T) {
 
 	add(readMoveCase{name: "refuses an activation lease already provisioning before the commit", stages: []string{readQuiescing, readRestoring, readUnmounting}, want: scope, at: committedReads, change: lease("provisioning", nil)})
 	add(readMoveCase{name: "refuses a parked activation lease with pending demand before the commit", want: scope, at: committedReads, change: lease("parked", map[string]any{"pendingDemand": map[string]any{"cause": "chat"}})})
+	add(readMoveCase{name: "refuses an active activation lease before the commit", stages: []string{readQuiescing, readRestoring}, want: scope, at: committedReads, change: lease("active", nil)})
 	add(readMoveCase{name: "reads a parked activation lease", change: lease("parked", nil)})
 	add(readMoveCase{name: "reads a requested activation lease", change: lease("requested", nil)})
 

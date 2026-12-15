@@ -581,6 +581,20 @@ func TestPostgresBuilderMoveReadResumesAnActiveLeaseOnlyForItsCommit(t *testing.
 			active(nil)(c)
 			c.sql("UPDATE $schema.users SET gateway_assigned_at=gateway_assigned_at+1 WHERE uid=$1", c.uid)
 		}},
+		{name: "parked-after-commit", stage: "committed", want: builderReadScope, act: active(map[string]any{"status": "parked"})},
+		{name: "active-assignment-and-user-not-from-commit", stage: "committed", want: builderReadScope, act: func(c *builderCutoverCase) {
+			active(nil)(c)
+			c.sql("UPDATE $schema.gateway_assignments SET created_at=created_at+1 WHERE uid=$1", c.uid)
+			c.sql("UPDATE $schema.users SET gateway_assigned_at=gateway_assigned_at+1 WHERE uid=$1", c.uid)
+		}},
+		{name: "active-without-assignment-time", stage: "committed", want: builderReadScope, act: func(c *builderCutoverCase) {
+			active(nil)(c)
+			c.sql("UPDATE $schema.users SET gateway_assigned_at=NULL WHERE uid=$1", c.uid)
+		}},
+		{name: "active-with-user-back-on-source", stage: "committed", want: builderReadScope, act: func(c *builderCutoverCase) {
+			active(nil)(c)
+			c.sql("WITH moved AS (UPDATE $schema.gateway_assignments SET gateway_id=$2 WHERE uid=$1) UPDATE $schema.users SET gateway_id=$2 WHERE uid=$1", c.uid, c.in.From)
+		}},
 		{name: "active-with-unrelated-acknowledgment", stage: "committed", want: "builder final delivery is not acknowledged", act: func(c *builderCutoverCase) {
 			active(nil)(c)
 			c.spec.Ack["transferAttemptId"] = "unrelated"
