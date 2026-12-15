@@ -332,8 +332,10 @@ func (d *deploymentReconciler) operationTick(ctx context.Context) error {
 				} else if stallErr := d.trackRebuildStall(ctx, op, err); stallErr != nil {
 					err = errors.Join(err, stallErr)
 				}
-			} else if retryErr := d.recordFailure(ctx, op, started, err); retryErr != nil {
+			} else if retrying, retryErr := d.recordFailure(ctx, op, started, err); retryErr != nil {
 				err = errors.Join(err, retryErr)
+			} else if retrying {
+				err = loops.Retrying(err)
 			}
 			errs = append(errs, fmt.Errorf("operation %s: %w", op.ID, err))
 		} else if endsStreak, alive := op.NextAttemptAt != nil && repeatedFailures(op).streak > 0, livenessDue(op, d.now().UnixMilli()); endsStreak || alive {

@@ -170,7 +170,7 @@ func TestControllerLog(t *testing.T) {
 	for _, tc := range []struct{ line, level string }{
 		{"[glm-controller] boot sha=fixture", "INFO"},
 		{"[leader-election] acquired lease", "INFO"},
-		{"[glm-controller] provisioning sync interrupted, retrying", "WARN"},
+		{"[glm-controller] skipping DB-backed leader background loops without PostgreSQL pool", "WARN"},
 		{"[retire-gateway] pod-observation failed", "ERROR"},
 		{`{"schema":"octogee.operation-stall.v1","recordType":"operation_stall","message":"Fleet operation stalled","gatewayId":"fixture"}`, "ERROR"},
 	} {

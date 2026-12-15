@@ -136,9 +136,9 @@ func quickReadinessPoll(op platformstate.OperationRecord, cause error) bool {
 		(errors.Is(cause, errMovePodNotReady) || errors.Is(cause, errMoveRosterMounting) || errors.Is(cause, errPrivateCoachPending))
 }
 
-func (d *deploymentReconciler) recordFailure(ctx context.Context, op platformstate.OperationRecord, start int64, cause error) error {
+func (d *deploymentReconciler) recordFailure(ctx context.Context, op platformstate.OperationRecord, start int64, cause error) (bool, error) {
 	if ctx.Err() != nil || op.CancellationRequestedAt != nil || op.SupersededBy != nil {
-		return nil
+		return true, nil
 	}
 	now := d.now().UnixMilli()
 	attempts, h := retryHistory(op)
@@ -167,7 +167,7 @@ func (d *deploymentReconciler) recordFailure(ctx context.Context, op platformsta
 	if op.Kind == "migrate-user" && op.Status == "running" {
 		out := maps.Clone(op.Output)
 		if out == nil {
-			return nil
+			return false, nil
 		}
 		out["retryHistory"], out["retryCount"] = history, attempts
 		op.Output, patch["output"] = out, out
@@ -176,7 +176,8 @@ func (d *deploymentReconciler) recordFailure(ctx context.Context, op platformsta
 		patch["attempts"], patch["attemptHistory"] = attempts, history
 	}
 	streak := repeatedFailures(op).streak
-	if terminal || streak >= retryLimit && (op.Kind == "add-gateway" || op.Kind == "gateway-vm" && (op.Input["action"] == "start" || op.Input["action"] == "stop")) {
+	failed := terminal || streak >= retryLimit && (op.Kind == "add-gateway" || op.Kind == "gateway-vm" && (op.Input["action"] == "start" || op.Input["action"] == "stop"))
+	if failed {
 		patch["status"], patch["error"], patch["completedAt"], patch["nextAttemptAt"] = "failed", message, now, platformstate.Clear
 	} else {
 		delay := []int64{30000, 120000, 480000}[min(2, max(0, streak-1))]
@@ -190,9 +191,9 @@ func (d *deploymentReconciler) recordFailure(ctx context.Context, op platformsta
 	e := d.store.Journal.PatchOperation(ctx, op.ID, patch, opFence(op))
 	var stale *platformstate.FenceMismatchError
 	if errors.As(e, &stale) {
-		return nil
+		return true, nil
 	}
-	return e
+	return !failed, e
 }
 
 func queuedBehind(op platformstate.OperationRecord, active []platformstate.OperationRecord) []string {

@@ -526,7 +526,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 			now := time.Now().Add(-4 * time.Minute).UnixMilli()
 			d := deploymentReconciler{store: db, now: func() time.Time { return time.UnixMilli(now) }}
 			for _, delay := range []int64{30000, 120000, 0} {
-				check(d.recordFailure(ctx, load(), now, errors.New(errMoveRosterMounting.Error())))
+				check(failureErr(d.recordFailure(ctx, load(), now, errors.New(errMoveRosterMounting.Error()))))
 				now += delay
 			}
 			selected := selectOperations([]platformstate.OperationRecord{load()}, time.Now().UnixMilli())

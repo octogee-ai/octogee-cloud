@@ -289,7 +289,7 @@ func controllerLog(logger *servicelogger.Logger) func(string) {
 		switch {
 		case strings.HasPrefix(line, "[glm-controller] failed "), strings.HasPrefix(line, "[glm-controller] http server error:"), strings.HasPrefix(line, "[glm-controller] shutdown:"), strings.HasPrefix(line, "record platform release:"), strings.HasPrefix(line, "[leader-election] lease release failed"), strings.HasPrefix(line, "[leader-election] tick error"), strings.HasPrefix(line, "[retire-gateway]"):
 			logger.Error(line)
-		case strings.HasPrefix(line, "[glm-controller] ⚠"), strings.HasPrefix(line, "[glm-controller] provisioning sync interrupted"), strings.HasPrefix(line, "[glm-controller] skipping DB-backed"):
+		case strings.HasPrefix(line, "[glm-controller] ⚠"), strings.HasPrefix(line, "[glm-controller] skipping DB-backed"):
 			logger.Warn(line)
 		default:
 			logger.Info(line)
@@ -515,11 +515,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		_ = runner.Register(loops.BackgroundLoopSpec{Name: "git-key-holders", Interval: time.Minute, Tick: sweep.tick})
 		if provisioning != nil {
 			_ = runner.Register(loops.BackgroundLoopSpec{Name: "provisioning-sync", Interval: 5 * time.Second, Tick: func(ctx context.Context) error {
-				err := provisioning.Run(ctx)
-				if err != nil && ctx.Err() == nil {
-					logFn("[glm-controller] provisioning sync interrupted, retrying")
-				}
-				return err
+				return loops.Retrying(provisioning.Run(ctx))
 			}})
 		}
 		recovery := &adminapi.ServerDeps{Store: store, Now: nowFn, StrandedSourceRPC: deployments.strandedSourceRPC}

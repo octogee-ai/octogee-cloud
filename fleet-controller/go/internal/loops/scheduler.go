@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -81,7 +82,14 @@ func (r *BackgroundLoopRunner) RunOnce(ctx context.Context, name string) (ran bo
 		tickErr = target.Tick(ctx)
 	}()
 	if tickErr != nil && r.Logger != nil {
-		r.Logger.Error("background loop tick failed", servicelogger.Fields{"loop": name, "error": tickErr.Error()})
+		fields := servicelogger.Fields{"loop": name, "error": tickErr.Error()}
+		switch {
+		case ctx.Err() != nil && (errors.Is(tickErr, context.Canceled) || errors.Is(tickErr, context.DeadlineExceeded)):
+		case IsRetrying(tickErr):
+			r.Logger.Warn("background loop tick will retry", fields)
+		default:
+			r.Logger.Error("background loop tick failed", fields)
+		}
 	}
 	return true, tickErr
 }
@@ -126,4 +134,29 @@ func (r *BackgroundLoopRunner) Stop() {
 		cancel()
 	}
 	r.wg.Wait()
+}
+
+type retryingError struct{ err error }
+
+func (e retryingError) Error() string { return e.err.Error() }
+func (e retryingError) Unwrap() error { return e.err }
+
+func Retrying(err error) error {
+	if err == nil {
+		return nil
+	}
+	return retryingError{err}
+}
+
+func IsRetrying(err error) bool {
+	switch e := err.(type) {
+	case retryingError:
+		return true
+	case interface{ Unwrap() []error }:
+		errs := e.Unwrap()
+		return len(errs) > 0 && !slices.ContainsFunc(errs, func(err error) bool { return !IsRetrying(err) })
+	case interface{ Unwrap() error }:
+		return IsRetrying(e.Unwrap())
+	}
+	return false
 }
