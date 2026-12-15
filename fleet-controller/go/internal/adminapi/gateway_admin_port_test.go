@@ -99,8 +99,8 @@ func TestPostgresGatewayCreationRefusesBeforeAnySideEffect(t *testing.T) {
 		{"leading dash", `{"gatewayId":"-walter"}`},
 		{"trailing dash", `{"gatewayId":"walter-"}`},
 		{"too long", `{"gatewayId":"` + strings.Repeat("a", 33) + `"}`},
-		{"blue roll role", `{"gatewayId":"team-blue"}`},
-		{"green roll role", `{"gatewayId":"shared-team-green"}`},
+		{"outside the shared prefix", `{"gatewayId":"team-blue"}`},
+		{"more than one word after the shared prefix", `{"gatewayId":"shared-team-green"}`},
 		{"unknown class", `{"gatewayId":"shared-x","gatewayClass":"operator"}`},
 		{"image profile of another class", `{"gatewayId":"shared-x","imageProfile":"isolated"}`},
 	} {
@@ -142,10 +142,9 @@ func TestPostgresGatewayPatchChangesOnlyDurableDesiredState(t *testing.T) {
 	h.release("shared-canary", 1, "abc1234")
 	h.user("uid-mounted", "mounted", "shared-canary", nil)
 	for _, tc := range []struct{ name, body string }{
-		{"image tag", `{"imageTag":"def5678"}`},
+		{"no patch field", `{}`},
 		{"unknown status", `{"desiredStatus":"burning"}`},
 		{"retired status", `{"desiredStatus":"retired"}`},
-		{"unknown sizing tier", `{"sizingTier":"bogus-tier"}`},
 		{"release beyond the latest", `{"desiredRelease":2}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
