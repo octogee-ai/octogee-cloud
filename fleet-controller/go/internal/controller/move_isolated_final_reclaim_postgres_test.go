@@ -53,7 +53,7 @@ func TestPostgresIsolatedActivationFinalTransferReclaimedBySameController(t *tes
 	check(boot.recordDeployment(ctx, *root, opts, false))
 	check(boot.recordDeployment(ctx, *root, opts, true))
 
-	a := newIsolatedActivation(t, db, 1)
+	a := newIsolatedActivation(t, db, 1, "cluster")
 	controllerPod := &controllerPodObservation{status: 200, uid: "pod-fleet", restart: 0}
 	d := &deploymentReconciler{store: db, now: a.now, namespace: "ns", env: map[string]string{"POD_NAME": "fleet", "POD_UID": "pod-fleet"}, k8s: kube.NewClient("ns", controllerPod)}
 	sm := a.move("fleet", isolatedPod("dst", "10.0.0.2"))
