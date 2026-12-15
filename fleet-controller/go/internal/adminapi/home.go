@@ -34,7 +34,7 @@ func (q allocationRequest) prepare(ctx context.Context, deps *ServerDeps, dry bo
 			return ready, nil
 		}
 		epoch, valid := parseJSONNumberInt64(l["sourceAssignmentEpoch"])
-		if !valid || epoch != int64(q.epoch) || l["status"] != "requested" || l["targetGatewayId"] != nil || l["sourceGatewayId"] != q.source || l["entitlementTier"] != q.key || l["sizingTier"] != q.tier || u.Gateway.GatewayID != q.source || u.AccountLifecycle != nil && u.AccountLifecycle.Status != "active" || u.Fences.ComputerRecovery != nil || u.Fences.SourceTransferFence != nil || u.Fences.Migration != nil || u.Fences.RuntimeResetPending() || u.Fences.RestoreFence != nil || len(u.Home.HomeErasure) > 0 || u.Home.HomeArchive != nil && u.Home.HomeArchive["phase"] != "restored" && u.Home.HomeArchive["phase"] != "archived" && u.Home.HomeArchive["phase"] != "restoring" || prior != nil && prior["phase"] != "complete" {
+		if !valid || epoch != int64(q.epoch) || l["status"] != "requested" || l["targetGatewayId"] != nil || l["sourceGatewayId"] != q.source || l["entitlementTier"] != q.key || l["sizingTier"] != q.tier || u.Gateway.GatewayID != q.source || u.AccountLifecycle != nil && u.AccountLifecycle.Status != "active" || u.Fences.ComputerRecovery != nil || u.Fences.Migration != nil || u.Fences.RuntimeResetPending() || u.Fences.RestoreFence != nil || len(u.Home.HomeErasure) > 0 || u.Home.HomeArchive != nil && u.Home.HomeArchive["phase"] != "restored" && u.Home.HomeArchive["phase"] != "archived" && u.Home.HomeArchive["phase"] != "restoring" || prior != nil && prior["phase"] != "complete" {
 			return conflict()
 		}
 		key, err := deps.lookupSizing(ctx, q.uid)

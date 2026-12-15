@@ -56,7 +56,7 @@ func identity(r *platformstate.GatewayRoot) (Object, error) {
 
 func (a *Authority) addOwner(gw string, row platformstate.GatewayAssignment, u platformstate.PlatformUserRecord, records []platformstate.AgentStoreRecord, projects []platformstate.WorkspaceProject) error {
 	uid, slug := row.UID, row.Slug
-	if row.GatewayID != gw || row.State != "serving" || row.Epoch < 0 || !slugPattern.MatchString(slug) || uid == "" || strings.Contains(uid, "/") || u.UID != uid || value(u.Slug) != slug || u.Gateway == nil || u.Gateway.GatewayID != gw || u.OpenClaw.Status != "complete" || u.Fences.Migration != nil || u.Fences.RestoreFence != nil || u.Fences.SourceTransferFence != nil {
+	if row.GatewayID != gw || row.State != "serving" || row.Epoch < 0 || !slugPattern.MatchString(slug) || uid == "" || strings.Contains(uid, "/") || u.UID != uid || value(u.Slug) != slug || u.Gateway == nil || u.Gateway.GatewayID != gw || u.OpenClaw.Status != "complete" || u.Fences.Migration != nil || u.Fences.RestoreFence != nil {
 		return ErrConflict
 	}
 	var assignment Object

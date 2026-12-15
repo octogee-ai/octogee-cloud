@@ -278,7 +278,7 @@ func projectFleetUser(u platformstate.PlatformUserRecord, placement bool) map[st
 		if u.Gateway != nil {
 			out["gateway"] = map[string]any{"gatewayId": u.Gateway.GatewayID}
 		}
-		out["fences"] = platformstate.UserFences{RestoreFence: u.Fences.RestoreFence, SourceTransferFence: u.Fences.SourceTransferFence}
+		out["fences"] = platformstate.UserFences{RestoreFence: u.Fences.RestoreFence}
 	}
 	out["provisioning"], out["openclaw"] = p, claw
 	return out

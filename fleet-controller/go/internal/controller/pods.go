@@ -154,7 +154,7 @@ func (d *deploymentReconciler) sharedReadiness(ctx context.Context, root platfor
 				if err != nil {
 					return err
 				}
-				if u == nil || value(u.Slug) != row.Slug || u.Gateway == nil || u.Gateway.GatewayID != id || u.Fences.Migration != nil || u.Fences.RestoreFence != nil || u.Fences.SourceTransferFence != nil {
+				if u == nil || value(u.Slug) != row.Slug || u.Gateway == nil || u.Gateway.GatewayID != id || u.Fences.Migration != nil || u.Fences.RestoreFence != nil {
 					return errors.New("assignment ownership changed during surge")
 				}
 			}

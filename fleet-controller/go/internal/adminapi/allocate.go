@@ -330,7 +330,7 @@ func (q allocationRequest) priorComputer(ctx context.Context, tx *platformstate.
 		return nil, leaseConflict("parked allocation changed")
 	}
 	f := u.Fences
-	if u.Home.HomeDisk == nil || len(u.Home.HomeErasure) > 0 || f.ComputerRecovery != nil || f.RuntimeResetPending() || f.RestoreFence != nil || f.SourceTransferFence != nil {
+	if u.Home.HomeDisk == nil || len(u.Home.HomeErasure) > 0 || f.ComputerRecovery != nil || f.RuntimeResetPending() || f.RestoreFence != nil {
 		return nil, leaseConflict("parked home is fenced")
 	}
 	occupants, err := tx.Gateways.ListAssignments(ctx, id, 0)

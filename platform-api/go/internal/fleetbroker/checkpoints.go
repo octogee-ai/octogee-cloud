@@ -265,7 +265,7 @@ func writerRefusal(root *platformstate.GatewayRoot, runtime *platformstate.Fleet
 
 func checkpointFenced(ctx context.Context, tx FleetBrokerStore, u *platformstate.PlatformUserRecord, schedule bool) (bool, error) {
 	f := u.Fences
-	if f.RestoreFence != nil || f.ComputerRecovery != nil || f.SourceTransferFence != nil || f.RuntimeResetPending() || schedule && f.Migration != nil {
+	if f.RestoreFence != nil || f.ComputerRecovery != nil || f.RuntimeResetPending() || schedule && f.Migration != nil {
 		return true, nil
 	}
 	r := f.PendingNativeSchedulerRetirement
@@ -432,7 +432,7 @@ func claimWriter(ctx context.Context, tx FleetBrokerStore, b middleware.BoundTen
 			return false, err
 		}
 		lease := u.ActivationLease
-		if u.Gateway != nil && u.Gateway.GatewayID == b.GatewayID || a != nil || u.Fences.RestoreFence != nil || u.Fences.SourceTransferFence != nil || lease["status"] != "provisioning" || lease["targetGatewayId"] != b.GatewayID || lease["leaseId"] != alloc.LeaseID || !sameInt(lease["generation"], int64(alloc.Generation)) {
+		if u.Gateway != nil && u.Gateway.GatewayID == b.GatewayID || a != nil || u.Fences.RestoreFence != nil || lease["status"] != "provisioning" || lease["targetGatewayId"] != b.GatewayID || lease["leaseId"] != alloc.LeaseID || !sameInt(lease["generation"], int64(alloc.Generation)) {
 			return false, nil
 		}
 	}
