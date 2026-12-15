@@ -201,7 +201,9 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 	t.Run("a quiesced activation whose target pod was evicted and cannot be scheduled is stuck, then a cancel rolls it back without the target", func(t *testing.T) {
 		db := setup(t)
 		m := wire(activation(t, db, "flush-source"), evicted("gw-ack-1")...)
-		last := m.loop(t, 6*time.Hour, false, func(op platformstate.OperationRecord) bool { return op.StallPark != nil && op.StallPark["resumedAt"] == nil })
+		last := m.loop(t, 6*time.Hour, false, func(op platformstate.OperationRecord) bool {
+			return op.StallPark != nil && op.StallPark["resumedAt"] == nil
+		})
 		if op := m.load(); op.Status != "running" || op.StallPark == nil || last == nil {
 			t.Fatal("expected the move to park while its target has no running pod", op.Status, last)
 		}
@@ -243,6 +245,7 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 	t.Run("a target pod that is terminating but still running holds the rollback until it is gone", func(t *testing.T) {
 		db := setup(t)
 		m := wire(sharedMove(t, db, "flush-source"), clusterPod("shared-b", "dst", "10.0.0.2", "Running", absentTargetImage("octogee-gateway"), true, true))
+		calls := m.targetCalls()
 		m.cancelWith(t, m.observe, http.StatusAccepted)
 		m.loop(t, 30*time.Minute, true, nil)
 		if op := m.load(); op.Status != "running" || m.sends["resume@10.0.0.1"] != 0 {
@@ -251,7 +254,7 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 		m.cluster.pods[m.to] = nil
 		m.loop(t, time.Hour, true, nil)
 		m.assertRolledBack(t, cancelledRolledBack)
-		if m.sends["resume@10.0.0.1"] != 1 || m.sends["restore@10.0.0.1"] != 1 || m.targetCalls() != 0 {
+		if m.sends["resume@10.0.0.1"] != 1 || m.sends["restore@10.0.0.1"] != 1 || m.targetCalls() != calls {
 			t.Fatal("the rollback did not restore the source alone", m.sends)
 		}
 	})
@@ -259,19 +262,15 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 	t.Run("a target pod that comes back before the rollback writes is released through the normal rollback", func(t *testing.T) {
 		db := setup(t)
 		m := wire(sharedMove(t, db, "flush-source"))
-		lists := 0
 		m.cluster.onList = func(gw string) {
-			if gw != m.to {
-				return
-			}
-			if lists++; lists == 2 {
+			if gw == m.to && m.sends["restore@10.0.0.1"] == 1 && len(m.cluster.pods[m.to]) == 0 {
 				m.cluster.pods[m.to] = []map[string]any{clusterPod(m.to, "dst-2", "10.0.0.4", "Running", absentTargetImage("octogee-gateway"), true, false)}
 			}
 		}
 		m.cancelWith(t, m.observe, http.StatusAccepted)
 		m.loop(t, time.Hour, true, nil)
 		m.assertRolledBack(t, cancelledRolledBack)
-		if m.sends["unmount-"+m.to+"@10.0.0.4"] != 1 || m.sends["resume@10.0.0.1"] != 1 {
+		if m.sends["unmount-"+m.to+"@10.0.0.4"] != 1 || m.sends["restore@10.0.0.1"] != 2 {
 			t.Fatal("the returned target pod was not released by the rollback", m.sends)
 		}
 	})

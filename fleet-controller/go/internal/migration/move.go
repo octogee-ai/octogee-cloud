@@ -22,6 +22,7 @@ type SharedMove struct {
 	Park             func(context.Context, MoveState, *compute.GuestDisks, func(context.Context) error) error
 	Worker           TransferWorker
 	Source, Target   surge.SurgePod
+	TargetGone       bool
 	CheckPair        func(context.Context, MoveState) error
 	Preflight        func(context.Context, HandoffRequest, func(context.Context) error) error
 }
@@ -565,8 +566,10 @@ func (m *moveSession) do(ctx context.Context) error {
 				return errors.New("target import still holds state")
 			}
 		}
-		if err = client.Unmount(ctx, dst.Pod, in.To, in.MigrationID, in.Slug); err != nil {
-			return err
+		if !m.TargetGone {
+			if err = client.Unmount(ctx, dst.Pod, in.To, in.MigrationID, in.Slug); err != nil {
+				return err
+			}
 		}
 		priorDrainFailed := false
 		if n := len(m.Operation.Steps); n >= 2 {
@@ -624,7 +627,7 @@ func (sm SharedMove) Run(ctx context.Context, op platformstate.OperationRecord) 
 		}
 		if op.Status == "running" && op.Output["identity"] != m.identity() {
 			rebind := m.rebindDestination
-			if m.reversible() || cancelledRevert(m.Operation.Steps) {
+			if m.reversible() || cancelledRevert(m.Operation.Steps) || m.TargetGone && m.phase == revertStep {
 				rebind = m.reverse
 			}
 			if err := rebind(ctx); err != nil {

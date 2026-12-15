@@ -30,7 +30,7 @@ func observedPodUIDs(d kube.GatewayPodDiagnostics) []string {
 }
 
 func checkCancelPods(r *http.Request, deps *ServerDeps, plan migration.CancelPlan) error {
-	if !plan.Started || !plan.Quiesced && !plan.TargetPod {
+	if !plan.Started || !plan.Quiesced {
 		return nil
 	}
 	observe := func(id string) ([]string, error) {
@@ -43,23 +43,12 @@ func checkCancelPods(r *http.Request, deps *ServerDeps, plan migration.CancelPla
 		}
 		return observedPodUIDs(d), nil
 	}
-	if plan.Quiesced {
-		uids, err := observe(plan.From)
-		if err != nil {
-			return err
-		}
-		if !slices.Contains(uids, plan.SourcePodUID) {
-			return sharedRefusal("source-replaced-after-quiesce", "the source pod was replaced after the source was quiesced; it may no longer hold the home, so the move cannot roll back")
-		}
+	uids, err := observe(plan.From)
+	if err != nil {
+		return err
 	}
-	if plan.TargetPod {
-		uids, err := observe(plan.To)
-		if err != nil {
-			return err
-		}
-		if len(uids) == 0 {
-			return sharedRefusal("target-pod-missing", "the target gateway has no pod to release the copy; cancel once its pod is back")
-		}
+	if !slices.Contains(uids, plan.SourcePodUID) {
+		return sharedRefusal("source-replaced-after-quiesce", "the source pod was replaced after the source was quiesced; it may no longer hold the home, so the move cannot roll back")
 	}
 	return nil
 }
