@@ -946,58 +946,6 @@ func handleRollbackGatewayRelease(deps *ServerDeps) http.HandlerFunc {
 	}
 }
 
-func handleRollout(deps *ServerDeps) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		ctx := r.Context()
-		body, err := decodeJSONObjectBody(r)
-		if err != nil {
-			writeClientError(w, http.StatusBadRequest, errInvalidRequest, err.Error())
-			return
-		}
-		gwID, _ := body["gatewayId"].(string)
-		imageTag, _ := body["imageTag"].(string)
-		relNum, okRel := parseJSONNumberInt64(body["targetRelease"])
-		if gwID == "" || !okRel || relNum < 1 || imageTag == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]any{
-				"error":    "missing required fields",
-				"required": []string{"gatewayId", "targetRelease", "imageTag"},
-			})
-			return
-		}
-		actorUID := "unknown"
-		if actor, ok := ActorFromRequest(r); ok && actor.UID != "" {
-			actorUID = actor.UID
-		}
-		input := MutationInput{
-			Req:             r,
-			What:            "roll out gateway image",
-			Why:             adminFleetRequestReason,
-			Target:          map[string]any{"gatewayId": gwID},
-			PreActionStatus: map[string]any{},
-			Mutation:        map[string]any{"kind": "rollout", "gatewayId": gwID, "targetRelease": relNum, "imageTag": imageTag},
-		}
-		respondMutationOutcome(w, r, deps.Auditor, input, http.StatusAccepted, nil, func(_ AuditClaim) (map[string]any, MutationClassification, error) {
-			opID, err := deps.Store.Journal.EnqueueOperation(ctx, map[string]any{
-				"kind":      "rollout",
-				"status":    "pending",
-				"createdBy": actorUID,
-				"createdAt": deps.Now().UnixMilli(),
-				"gatewayId": gwID,
-				"input": map[string]any{
-					"gatewayId":     gwID,
-					"targetRelease": relNum,
-					"imageTag":      imageTag,
-				},
-				"steps": []any{},
-			})
-			if err != nil {
-				return nil, MutationClassification{Outcome: "failed", Error: err.Error()}, err
-			}
-			return map[string]any{"operationId": opID}, MutationClassification{Outcome: "completed"}, nil
-		})
-	}
-}
-
 func handleListBuilds(deps *ServerDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		service := r.URL.Query().Get("service")
