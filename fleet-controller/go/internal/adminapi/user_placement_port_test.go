@@ -322,3 +322,61 @@ func TestBuildListAdmitsOnlyGatewayPodImagesAndBoundsTheLimit(t *testing.T) {
 		t.Fatalf("services %v limits %v", asked, limits)
 	}
 }
+
+func TestPostgresOperatorParkWaitsForAMoveInFlight(t *testing.T) {
+	move := func(id, status, from, to string) func(*userPlacementPort) {
+		return func(p *userPlacementPort) {
+			p.operation(id, placementRow{"kind": "migrate-user", "status": status, "inputUid": "uid-kai", "createdAt": 1, "input": placementRow{"uid": "uid-kai", "userSlug": "kai", "fromGatewayId": from, "toGatewayId": to}})
+		}
+	}
+	lease := func(status string) func(*userPlacementPort) {
+		return func(p *userPlacementPort) {
+			p.lease("uid-kai", placementRow{"leaseId": "lease-kai", "generation": 1, "status": status, "targetGatewayId": "isolated-kai", "sourceGatewayId": "shared-home"})
+		}
+	}
+	for _, tc := range []struct {
+		name, gateway string
+		setup         []func(*userPlacementPort)
+		refused       bool
+	}{
+		{"a pending move", "shared-home", []func(*userPlacementPort){move("op-move", "pending", "shared-home", "shared-next")}, true},
+		{"a running move", "shared-home", []func(*userPlacementPort){move("op-move", "running", "shared-home", "shared-next")}, true},
+		{"an isolated activation", "shared-home", []func(*userPlacementPort){lease("activating"), move("builder-activate-isolated-kai-g1", "running", "shared-home", "isolated-kai")}, true},
+		{"an isolated return", "isolated-kai", []func(*userPlacementPort){lease("returning"), move("builder-return-isolated-kai-g1", "pending", "isolated-kai", "shared-home")}, true},
+		{"no move on a shared gateway", "shared-home", nil, false},
+		{"no move on the owner's isolated gateway", "isolated-kai", []func(*userPlacementPort){lease("active")}, false},
+		{"a finished move", "shared-home", []func(*userPlacementPort){move("op-move", "succeeded", "shared-next", "shared-home")}, false},
+		{"a failed move", "shared-home", []func(*userPlacementPort){move("op-move", "failed", "shared-home", "shared-next")}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newUserPlacementPort(t)
+			ctx := t.Context()
+			p.root("shared-home", nil)
+			p.root("shared-next", nil)
+			p.isolated("isolated-kai", "uid-kai", "kai", nil)
+			p.user("uid-kai", "kai", tc.gateway, placementRow{"openclaw": placementRow{"status": "complete"}})
+			for _, setup := range tc.setup {
+				setup(p)
+			}
+			before, err := p.db.Users.Get(ctx, "uid-kai")
+			p.check(err)
+			status, body := p.call("PATCH", "/users/uid-kai/placement", `{"managedBy":"operator","gatewayId":null}`)
+			after, err := p.db.Users.Get(ctx, "uid-kai")
+			p.check(err)
+			kept, err := p.db.Gateways.GetAssignment(ctx, tc.gateway, "uid-kai")
+			p.check(err)
+			if tc.refused {
+				if status != 409 || body["code"] != "precondition-failed" || body["reasonCode"] != "migration-in-flight" {
+					t.Fatalf("%d %v", status, body)
+				}
+				if after.Revision != before.Revision || kept == nil || kept.State != "serving" || !reflect.DeepEqual(after.ActivationLease, before.ActivationLease) {
+					t.Fatalf("refused park wrote: %+v %+v %v", after.OpenClaw, kept, after.ActivationLease)
+				}
+				return
+			}
+			if status != 200 || body["parked"] != true || after.OpenClaw.ManagedBy != "operator" || after.Gateway != nil || kept == nil || !reflect.DeepEqual(after.ActivationLease, before.ActivationLease) {
+				t.Fatalf("park: %d %v, user %+v %+v, assignment %+v", status, body, after.OpenClaw, after.Gateway, kept)
+			}
+		})
+	}
+}

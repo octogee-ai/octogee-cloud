@@ -539,6 +539,13 @@ func handlePatchUserPlacement(deps *ServerDeps) http.HandlerFunc {
 					}
 					return tx.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"managedBy": "cowboy"}}, nil)
 				}
+				moving, err := tx.Journal.ListOperationsForUID(ctx, uid, "migrate-user", []string{"pending", "running"})
+				if err != nil {
+					return err
+				}
+				if len(moving) > 0 {
+					return sharedRefusal("migration-in-flight", "migration "+moving[0].ID+" is "+moving[0].Status+" for this user")
+				}
 				if err := tx.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"managedBy": "operator"}}, nil); err != nil {
 					return err
 				}
