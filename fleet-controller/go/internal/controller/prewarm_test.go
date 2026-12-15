@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -330,7 +331,7 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{Statuses: []string{"parked"}}))
 	d.releaseEnvironment = "test"
 	handler = adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: d.now, ReadSizingKey: func(context.Context, string) (string, error) { return "retained", nil }, VerifyHome: d.verifyHome}).Handler()
-	homeReq := func(suffix string, code int) {
+	checkHome := func(t *testing.T, suffix string, code int) {
 		t.Helper()
 		req := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/home/prepare"+suffix, strings.NewReader(`{"leaseId":"wake","generation":4,"sourceGatewayId":"shared-warm","sourceAssignmentEpoch":2,"sizingKey":"retained","sizingTier":"s"}`))
 		req.Header.Set("X-Internal-Service-Key", "fixture")
@@ -359,8 +360,8 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	freeze()
 	prior := "builder-return-" + id + "-g3"
 	check(db.Gateways.PatchRoot(ctx, id, map[string]any{"updatedBy": prior}, nil))
-	homeReq("", 409)
-	check(db.Journal.CreateOperation(ctx, map[string]any{"id": prior, "kind": "migrate-user", "origin": "automatic", "status": "succeeded", "createdAt": now - 90, "startedAt": now - 80, "cutoverCommittedAt": now - 70, "completedAt": now - 40, "schedulerHandoffReleased": true, "createdBy": "fixture", "inputUid": uid, "input": map[string]any{"uid": uid, "userSlug": "alice", "source": "builder-activation-lease", "fromGatewayId": id, "toGatewayId": source}, "output": map[string]any{"returnInstance": "123", "nativeSourcePark": map[string]any{"parked": "suspended"}}, "steps": []any{}}))
+	checkHome(t, "", 409)
+	check(db.Journal.CreateOperation(ctx, map[string]any{"id": prior, "kind": "migrate-user", "origin": "automatic", "status": "succeeded", "createdAt": now - 90, "startedAt": now - 80, "cutoverCommittedAt": now - 70, "completedAt": now - 40, "schedulerHandoffReleased": true, "createdBy": "glm-controller-placement-policy", "gatewayId": source, "inputUid": uid, "input": map[string]any{"uid": uid, "userSlug": "alice", "source": "builder-activation-lease", "fromGatewayId": id, "toGatewayId": source}, "output": map[string]any{"returnInstance": "123", "nativeSourcePark": map[string]any{"parked": "suspended"}}, "steps": []any{}}))
 	frozen, err := db.FleetRegistry.Get(ctx, id)
 	check(err)
 	rows := frozen.VMImages["containers"].([]any)
@@ -369,23 +370,168 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	for _, bad := range []any{nil, []any{"other@" + digest}} {
 		edge["digests"] = bad
 		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmImages": frozen.VMImages}, nil))
-		homeReq("", 409)
+		checkHome(t, "", 409)
 	}
 	edge["digests"] = save
 	delete(edge, "running")
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmImages": frozen.VMImages}, nil))
-	homeReq("", 409)
+	checkHome(t, "", 409)
 	freeze()
-	homeReq("?dryRun=true", 200)
+	// Replay f173740034's native-vm-return.ts and migrate-user.ts records.
+	// Only the original guest, exact scheduler claim and latest returned lease
+	// witness the pre-cutover ACK. Dry runs must enforce the same custody.
+	t.Run("legacy-suspended", func(t *testing.T) {
+		type rec = map[string]any
+		assert := func(e error) {
+			t.Helper()
+			if e != nil {
+				t.Fatal(e)
+			}
+		}
+		original, err := db.Journal.GetOperation(ctx, prior)
+		assert(err)
+		live, err := db.FleetRegistry.Get(ctx, id)
+		assert(err)
+		root, err := db.Gateways.GetRoot(ctx, id)
+		assert(err)
+		migrationID := fmt.Sprintf("mig-%s:scheduler:1:claim:%d", prior, now-80)
+		scheduler := rec{"uid": uid, "slug": "alice", "fromGatewayId": id, "toGatewayId": source, "migrationId": migrationID}
+		receipt := rec{"uid": uid, "slug": "alice", "sourceGatewayId": id, "sharedGatewayId": source, "returnOperationId": prior, "migrationId": migrationID, "instanceId": "123", "instanceName": "name", "zone": "zone", "homeDiskId": "33", "homeDiskSource": home["source"], "cutoverCommittedAt": now - 70, "completedAt": now - 42}
+		small := maps.Clone(home)
+		small["sizeGb"] = 10
+		guest.disks.Home = small
+		assert(db.Users.Patch(ctx, uid, rec{"home": rec{"homeDisk": small}}, nil))
+		assert(db.Gateways.PatchAssignment(ctx, source, uid, rec{"updatedByOperationId": prior}, nil))
+		defer func() {
+			guest.disks.Home = home
+			assert(db.Users.Patch(ctx, uid, rec{"home": rec{"homeDisk": home}}, nil))
+			assert(db.Journal.PatchOperation(ctx, prior, rec{"schedulerHandoffReleased": true, "steps": original.Steps, "schedulerHandoff": platformstate.Clear, "output": original.Output}, nil))
+			assert(db.FleetRegistry.Patch(ctx, id, rec{"vmHome": live.VMHome, "vmBootRecovery": live.VMBootRecovery}, nil))
+		}()
+		for _, name := range []string{"no-placement", "go-control", "only-ts-output", "only-before-cutover-ack", "ts-original-guest", "no-recovery-point", "replaced", "wrong-zone", "wrong-disk", "wrong-claim", "ack-before-start", "ack-outside-request", "failed-stage", "duplicate-cutover", "failed-retirement", "no-activation", "late-verification", "duplicate-placement"} {
+			if name == "go-control" || name == "duplicate-placement" {
+				leaseID := "lease"
+				if name == "duplicate-placement" {
+					leaseID = "other"
+				}
+				assert(db.Users.CreatePlacementReceipt(ctx, uid, rec{"leaseId": leaseID, "generation": 3, "kind": "returned", "at": now - 30, "builderSlug": "alice", "gatewayId": id, "sharedGatewayId": source, "operationId": prior, "operatorTerminated": false}))
+			}
+			t.Run(name, func(t *testing.T) {
+				assert := func(e error) {
+					t.Helper()
+					if e != nil {
+						t.Fatal(e)
+					}
+				}
+				output := rec{"nativeSourcePark": rec{"parked": "suspended"}}
+				h, b, r, s := maps.Clone(live.VMHome), maps.Clone(live.VMBootRecovery), maps.Clone(receipt), maps.Clone(scheduler)
+				h["checkpointAcknowledgedAt"] = now - 75
+				released := false
+				steps := []any{}
+				last := now - 76
+				add := func(step string, end int64) {
+					steps = append(steps, rec{"name": step, "status": "done", "startedAt": last, "completedAt": end})
+					last = end
+				}
+				add("request-native-checkpoint", now-74)
+				add("cutover-firestore", now-69)
+				add("checkpoint-native-computer", now-59)
+				add("release-native-writers", now-57)
+				add("retire-source-scheduler", now-55)
+				add("unmount-source", now-53)
+				add("park-native-computer", now-50)
+				add("activate-scheduler", now-48)
+				add("verify-target", now-45)
+				want := 409
+				switch name {
+				case "go-control":
+					released = true
+					h, output, want = live.VMHome, original.Output, 200
+				case "only-ts-output":
+					h = live.VMHome
+				case "only-before-cutover-ack":
+					output = original.Output
+				case "ts-original-guest":
+					want = 200
+				case "no-recovery-point":
+					b["retainedPoints"], b["currentPointId"] = 0, nil
+				case "replaced":
+					r["instanceId"] = "124"
+				case "wrong-zone":
+					r["zone"] = "another"
+				case "wrong-disk":
+					r["homeDiskId"] = "34"
+				case "wrong-claim":
+					s["migrationId"], r["migrationId"] = migrationID+"1", migrationID+"1"
+				case "ack-outside-request":
+					h["checkpointAcknowledgedAt"] = now - 73
+				case "failed-retirement":
+					steps[4].(rec)["status"] = "failed"
+				case "no-activation":
+					steps = append(steps[:7], steps[8:]...)
+				case "late-verification":
+					steps[8].(rec)["completedAt"] = now - 41
+				case "ack-before-start":
+					h["checkpointAcknowledgedAt"] = now - 81
+				}
+				stage := rec{"name": "stage-scheduler", "status": "done", "startedAt": now - 79, "completedAt": now - 77}
+				if name == "failed-stage" {
+					stage["status"] = "failed"
+				}
+				if name == "duplicate-cutover" {
+					steps = append([]any{steps[1]}, steps...)
+				}
+				steps = append([]any{stage}, steps...)
+				assert(db.Users.SetFence(ctx, uid, "pendingNativeSchedulerRetirement", r, "absent"))
+				defer func() {
+					assert(db.Users.SetFence(ctx, uid, "pendingNativeSchedulerRetirement", platformstate.Clear, r))
+				}()
+				assert(db.Journal.PatchOperation(ctx, prior, rec{"schedulerHandoffReleased": released, "steps": steps, "schedulerHandoff": s, "output": output}, nil))
+				assert(db.FleetRegistry.Patch(ctx, id, rec{"vmHome": h, "vmBootRecovery": b}, nil))
+				checkHome(t, "?dryRun=true", want)
+				checkHome(t, "", want)
+				owner, err := db.Users.Get(ctx, uid)
+				assert(err)
+				if (owner.Home.HomeMigration != nil) != (want == 200) {
+					t.Fatal("unexpected preparation state")
+				}
+				if want == 200 {
+					assert(db.Users.Patch(ctx, uid, rec{"home": rec{"homeMigration": platformstate.Clear}}, nil))
+				}
+				if name != "ts-original-guest" {
+					return
+				}
+				rt, err := db.FleetRegistry.Get(ctx, id)
+				assert(err)
+				wake := func(expect bool) {
+					t.Helper()
+					got, err := adminapi.FrozenReturn(ctx, db, root, rt, owner, now)
+					assert(err)
+					if got != expect {
+						t.Fatalf("lease %v, frozen=%v want %v", owner.ActivationLease["status"], got, expect)
+					}
+				}
+				owner.ActivationLease = rec{"status": "parked", "leaseId": "lease", "targetGatewayId": id, "generation": 3}
+				wake(true)
+				owner.ActivationLease = rec{"status": "provisioning", "leaseId": "wake", "sourceGatewayId": source, "sourceAssignmentEpoch": 2, "targetGatewayId": id, "generation": 4}
+				wake(false)
+				root.DesiredStatus, root.Allocation.LeaseID, root.Allocation.Generation = "running", "wake", 4
+				wake(true)
+				root.Allocation.Generation = 5
+				wake(false)
+			})
+		}
+	})
+	checkHome(t, "?dryRun=true", 200)
 	owner, err := db.Users.Get(ctx, uid)
 	check(err)
 	if owner.Home.HomeMigration != nil {
 		t.Fatal("dry preparation wrote state")
 	}
 	guest.disks.Home = map[string]any{"id": "77", "sizeGb": 30, "source": home["source"]}
-	homeReq("", 409)
+	checkHome(t, "", 409)
 	guest.disks.Home = home
-	homeReq("", 200)
+	checkHome(t, "", 200)
 	allocate := func(p string, code int) {
 		t.Helper()
 		req := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/isolated-gateway/allocate", strings.NewReader(`{"leaseId":"wake","generation":4,"sourceGatewayId":"shared-warm","sourceAssignmentEpoch":2,"sizingKey":"retained","sizingTier":"s"`+p+"}"))
@@ -399,7 +545,7 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	}
 	allocate(`,"parkedGateway":{"gatewayId":"gw-alice","generation":2}`, 409)
 	allocate("", 200)
-	homeReq("", 200)
+	checkHome(t, "", 200)
 	allocate(`,"parkedGateway":{"gatewayId":"gw-alice","generation":3}`, 200)
 	root, err := db.Gateways.GetRoot(ctx, id)
 	check(err)
