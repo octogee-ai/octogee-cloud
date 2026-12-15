@@ -485,6 +485,11 @@ func handlePatchGateway(deps *ServerDeps) http.HandlerFunc {
 						return err
 					}
 				}
+				if status, ok := patch["desiredStatus"].(string); ok {
+					if err := refuseStatusDuringMove(ctx, tx, id, status); err != nil {
+						return err
+					}
+				}
 				return tx.Gateways.PatchRoot(ctx, id, patchCopy, &platformstate.GatewayRootFence{
 					Revision:        root.Revision,
 					DesiredStatuses: []string{"running", "draining", "paused"},
