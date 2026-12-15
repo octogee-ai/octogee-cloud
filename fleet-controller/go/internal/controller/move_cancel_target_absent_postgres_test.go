@@ -446,11 +446,13 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 		name           string
 		source, target surge.SurgePod
 		pod            map[string]any
+		liveOwner      bool
 	}{
-		{"a replaced target pod", surge.SurgePod{UID: "src", Name: "src", PodIP: "10.0.0.1", GatewayContainerID: "src-gw", EdgeContainerID: "src-edge", Ready: true, GatewayContainerRunning: true}, isolatedPod("dst-2", "10.0.0.4"), clusterPod("shared-b", "dst-2", "10.0.0.4", "Running", absentTargetImage("octogee-gateway"), true, false)},
-		{"its target pod and a restarted source", surge.SurgePod{UID: "src", Name: "src", PodIP: "10.0.0.1", GatewayContainerID: "src-gw-2", EdgeContainerID: "src-edge", Ready: true, GatewayContainerRunning: true}, isolatedPod("dst", "10.0.0.2"), clusterPod("shared-b", "dst", "10.0.0.2", "Running", absentTargetImage("octogee-gateway"), true, false)},
+		{"a move between shared gateways with its pre transfer left running rolls back to its source with a replaced target pod present", surge.SurgePod{UID: "src", Name: "src", PodIP: "10.0.0.1", GatewayContainerID: "src-gw", EdgeContainerID: "src-edge", Ready: true, GatewayContainerRunning: true}, isolatedPod("dst-2", "10.0.0.4"), clusterPod("shared-b", "dst-2", "10.0.0.4", "Running", absentTargetImage("octogee-gateway"), true, false), false},
+		{"a move between shared gateways with its pre transfer left running rolls back to its source with its target pod present and a restarted source", surge.SurgePod{UID: "src", Name: "src", PodIP: "10.0.0.1", GatewayContainerID: "src-gw-2", EdgeContainerID: "src-edge", Ready: true, GatewayContainerRunning: true}, isolatedPod("dst", "10.0.0.2"), clusterPod("shared-b", "dst", "10.0.0.2", "Running", absentTargetImage("octogee-gateway"), true, false), false},
+		{"a move between shared gateways with its pre transfer left running keeps waiting with its target pod present while another live controller holds the transfer", surge.SurgePod{UID: "src", Name: "src", PodIP: "10.0.0.1", GatewayContainerID: "src-gw-2", EdgeContainerID: "src-edge", Ready: true, GatewayContainerRunning: true}, isolatedPod("dst", "10.0.0.2"), clusterPod("shared-b", "dst", "10.0.0.2", "Running", absentTargetImage("octogee-gateway"), true, false), true},
 	} {
-		t.Run("a move between shared gateways with its pre transfer left running rolls back to its source with "+tc.name+" present", func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			db := setup(t)
 			a := leftPre(t, db)
 			present(a)
@@ -460,8 +462,18 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 			}
 			a.stopAt = ""
 			m := wire(a, tc.pod)
+			if tc.liveOwner {
+				m.cluster.controllers = []string{"fleet-2"}
+				m.d.env = map[string]string{"POD_NAME": "fleet-2", "POD_UID": "pod-fleet-2"}
+			}
 			last := m.loop(t, time.Hour, true, nil)
 			op := m.load()
+			if tc.liveOwner {
+				if row := task(t, a, "pre"); op.Status != "running" || op.RolledBack != nil || last == nil || last.Error() != failureMessage("migrate-user", errors.New("previous controller still owns transfer")) || row.Status != "running" || m.sends["resume@10.0.0.1"] != 0 {
+					t.Fatal("a transfer another controller may still drive was closed", op.Status, last, row.Status, m.sends)
+				}
+				return
+			}
 			if gw, ok := m.served(); op.Status != "failed" || op.RolledBack == nil || !*op.RolledBack || !ok || gw != m.from {
 				t.Fatal("the rollback did not finish on the source", op.Status, op.Error, last, m.sends)
 			}

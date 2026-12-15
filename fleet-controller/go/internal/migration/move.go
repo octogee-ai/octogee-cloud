@@ -611,15 +611,15 @@ func (m *moveSession) do(ctx context.Context) error {
 			if e != nil {
 				return e
 			}
-			if task != nil && task.Status == "running" && (m.discardsReplacedTarget() || m.TargetGone) {
-				reason := "target pod replaced before cutover"
+			if task != nil && task.Status == "running" && (mode != "final" || m.discardsReplacedTarget() || m.TargetGone) {
+				reason := "move rolled back before cutover"
 				if m.TargetGone {
 					reason = "target gateway has no pod"
 				}
 				if e = m.Worker.Discard(ctx, *task, m.SharedMove.Target, reason); e != nil {
 					return e
 				}
-			} else if task != nil && (task.Status == "running" || mode == "final" && !m.discardsReplacedTarget()) {
+			} else if task != nil && mode == "final" && !m.discardsReplacedTarget() {
 				return errors.New("target import still holds state")
 			}
 		}
