@@ -42,6 +42,22 @@ func (d *deploymentReconciler) resolveHandoff(ctx context.Context, in migration.
 		}
 		admin = source.admin
 		h = migration.StoreHandoff{Source: source.binding(), Target: target.binding(), UID: in.UID, Slug: in.Slug, Database: source.scope, Epoch: in.Epoch, Anchors: in.Anchors}
+		for _, pair := range []struct {
+			store   gatewayStore
+			binding *migration.OwnerBinding
+		}{{source, &h.Source}, {target, &h.Target}} {
+			if pair.store.uid == "" {
+				continue
+			}
+			if pair.store.uid != in.UID {
+				return errors.New("builder handoff owner changed")
+			}
+			retired, err := retiredBuilderLogins(ctx, tx, pair.store, in.Slug)
+			if err != nil {
+				return err
+			}
+			pair.binding.RetiredLogins = retired
+		}
 		return h.Validate()
 	})
 	return h, admin, err

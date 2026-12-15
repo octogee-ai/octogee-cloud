@@ -71,6 +71,9 @@ func readDirIfPresent(dir string) ([]os.DirEntry, bool, error) {
 	return entries, true, nil
 }
 
+// IsGeneratedAgentFile recognizes files generated directly under agent/ before first use.
+func IsGeneratedAgentFile(name string) bool { return generatedFiles[name] }
+
 func onlyGeneratedAgentFiles(stateDir, agentID string) (bool, error) {
 	root := filepath.Join(stateDir, "agents", agentID)
 	dirs, ok, err := readDirIfPresent(root)
@@ -87,7 +90,7 @@ func onlyGeneratedAgentFiles(stateDir, agentID string) (bool, error) {
 		return false, err
 	}
 	for _, entry := range files {
-		if !entry.Type().IsRegular() || !generatedFiles[entry.Name()] {
+		if !entry.Type().IsRegular() || !IsGeneratedAgentFile(entry.Name()) {
 			return false, nil
 		}
 	}

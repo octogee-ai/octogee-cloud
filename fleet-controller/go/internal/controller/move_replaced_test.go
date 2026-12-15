@@ -59,15 +59,17 @@ func TestPostgresSharedMoveReplacedPod(t *testing.T) {
 	source := surge.SurgePod{UID: "src", PodIP: "10.0.0.1", GatewayContainerID: "src-gw"}
 	target := surge.SurgePod{UID: "dst", PodIP: "10.0.0.2", GatewayContainerID: "dst-gw", Ready: true, GatewayContainerRunning: true}
 	for i, tc := range []struct {
-		name, stopAt         string
-		source, target       surge.SurgePod
-		rollback, sourceHome bool
+		name, stopAt                  string
+		source, target                surge.SurgePod
+		rollback, sourceHome, forward bool
 	}{
-		{"source replaced after quiesce", "flush-source", surge.SurgePod{UID: "src-2", PodIP: "10.0.0.3", GatewayContainerID: "src-2-gw"}, target, true, false},
-		{"source replaced before quiesce", "wait-for-active-work", surge.SurgePod{UID: "src-2", PodIP: "10.0.0.3", GatewayContainerID: "src-2-gw"}, target, true, false},
-		{"source gateway restarted", "flush-source", surge.SurgePod{UID: "src", PodIP: "10.0.0.1", GatewayContainerID: "src-gw-2"}, target, true, true},
-		{"target replaced before the final copy", "flush-source", source, surge.SurgePod{UID: "dst-2", PodIP: "10.0.0.4", GatewayContainerID: "dst-2-gw", Ready: true, GatewayContainerRunning: true}, true, true},
-		{"source replaced after the source flush", "final-sync-state", surge.SurgePod{UID: "src-2", PodIP: "10.0.0.3", GatewayContainerID: "src-2-gw"}, target, false, false},
+		{"source replaced after quiesce", "flush-source", surge.SurgePod{UID: "src-2", PodIP: "10.0.0.3", GatewayContainerID: "src-2-gw"}, target, true, false, false},
+		{"source replaced before quiesce", "wait-for-active-work", surge.SurgePod{UID: "src-2", PodIP: "10.0.0.3", GatewayContainerID: "src-2-gw"}, target, true, false, false},
+		{"source gateway restarted", "flush-source", surge.SurgePod{UID: "src", PodIP: "10.0.0.1", GatewayContainerID: "src-gw-2"}, target, true, true, false},
+		{"target replaced before the final copy", "flush-source", source, surge.SurgePod{UID: "dst-2", PodIP: "10.0.0.4", GatewayContainerID: "dst-2-gw", Ready: true, GatewayContainerRunning: true}, true, true, false},
+		{"source replaced after the source flush", "final-sync-state", surge.SurgePod{UID: "src-2", PodIP: "10.0.0.3", GatewayContainerID: "src-2-gw"}, target, false, false, false},
+		{"source replaced after the commit", "restore-schedules", surge.SurgePod{UID: "src-2", PodIP: "10.0.0.3", GatewayContainerID: "src-2-gw"}, target, false, false, true},
+		{"target replaced after the commit", "restore-schedules", source, surge.SurgePod{UID: "dst-2", PodIP: "10.0.0.4", GatewayContainerID: "dst-2-gw", Ready: true, GatewayContainerRunning: true}, false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			check := func(err error) {
@@ -161,6 +163,29 @@ func TestPostgresSharedMoveReplacedPod(t *testing.T) {
 			check(e)
 			transfer, e := db.ScheduleTransfers.Get(ctx, uid, "mig-"+id)
 			check(e)
+			if tc.forward {
+				check(err)
+				b, e := db.Gateways.GetAssignment(ctx, to, uid)
+				check(e)
+				if op.Status != "succeeded" || op.CutoverCommittedAt == nil || op.RolledBack == nil || *op.RolledBack || user.Fences.Migration != nil || a != nil || b == nil || b.State != "serving" || transfer == nil || transfer.RestoredTo != to || sends["restore@"+target.PodIP] != 1 {
+					t.Fatal("a committed move did not finish after its source pod was replaced", op.Status, sends, transfer)
+				}
+				for call := range sends {
+					if strings.HasSuffix(call, "@"+source.PodIP) || strings.HasSuffix(call, "@"+tc.source.PodIP) && call != "unmount@"+tc.source.PodIP {
+						t.Fatal("the move expected more from the replaced source than a rebuilt pod answers", sends)
+					}
+				}
+				if sends["unmount@"+tc.source.PodIP] != 1 {
+					t.Fatal("the rebuilt source was not asked to release the user", sends)
+				}
+				return
+			}
+			if !tc.rollback && tc.stopAt == "restore-schedules" {
+				if err == nil || err.Error() != "migration checkpoint mismatch" || op.Status != "running" || op.CutoverCommittedAt == nil || len(sends) != 0 {
+					t.Fatal("a committed move changed behavior after its target was replaced", err, op.Status, sends)
+				}
+				return
+			}
 			if !tc.rollback {
 				if err == nil || err.Error() != "migration checkpoint mismatch" || op.Status != "running" || user.Fences.Migration == nil {
 					t.Fatal("a flushed source must not roll back", err, op.Status)

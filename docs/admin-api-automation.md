@@ -262,6 +262,39 @@ client asking for longer ids sends fewer per request.
 A refused precondition answers `409` and is logged as the warning
 `fleet mutation refused`, with its failed audit entry kept.
 
+## `POST /operations/<id>/cancel`
+
+Cancels a `migrate-user` operation that has not committed. The body is
+`{"reason": "..."}`. A pending move that has not been claimed ends `failed`
+with no gateway call. A claimed move from a shared gateway, stopped before its
+final copy, is handed to the move's own rollback: the next tick releases the
+target's copy, resumes the source and restores its schedules if it was
+quiesced, clears the migration fence and ends the operation `failed` and
+rolled back. A parked move is resumed for the rollback. The answer is `202`
+with `{operationId, cancelled: true}`, and the same answer, with no change,
+for a move already cancelled.
+
+Anything else is refused with `409`, `code: "precondition-failed"` and one of
+these `reasonCode` values; nothing changes:
+
+- `not-a-move`, `operation-finished`, `move-not-cancellable` (a durable
+  rebuild, a superseded move, a move from another controller, or a pending
+  move that carries a claim).
+- `move-committed`: the cutover committed or forward recovery was recorded.
+  The move only finishes forward.
+- `final-copy-started`, `return-in-flight`: from the final copy on, and for a
+  started return from an isolated gateway, the target may hold the only
+  complete copy of the home.
+- `source-replaced-after-quiesce`: the source pod observed now is not the one
+  the move quiesced.
+- `target-pod-missing`: the target has no pod to release the copy. Cancel
+  again once its pod is back.
+- `rollback-in-progress`, `source-resume-pending`, `transfer-in-flight`:
+  the move is in a step that ends by itself. Cancel again after it.
+- `pods-unobserved`: the gateway pods could not be observed.
+- `operation-changed`: the move advanced while the cancel was recorded. Read
+  it again; a move that committed meanwhile is refused.
+
 ## `POST /shared-gateways`
 
 Adds a running shared gateway on the fleet controller's platform build and
