@@ -3,6 +3,7 @@ package workspace
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -234,25 +235,28 @@ func TestWorkspaceGitCommitsAsTheBrokerResolvedAuthorInTheAuthorizedTreeOnly(t *
 	}
 }
 
+var pushFixtureRuns atomic.Int32
+
 func TestWorkspaceGitPushPublishesOnlyWithoutAGithubCredential(t *testing.T) {
-	f, remote := pushableCheckout(t, "alice")
+	slug := fmt.Sprintf("pusher%d", pushFixtureRuns.Add(1))
+	f, remote := pushableCheckout(t, slug)
 	g := newGitRouteHarnessAt(t, filepath.Dir(f.work))
-	if code, out := g.call("POST", "/git/commit", `{"slug":"alice","message":"first"}`); code != 200 || out["empty"] != false {
+	if code, out := g.call("POST", "/git/commit", `{"slug":"`+slug+`","message":"first"}`); code != 200 || out["empty"] != false {
 		t.Fatalf("commit: %d %v", code, out)
 	}
 	runs := g.gitRuns.Load()
 
 	token := "ghs_fixture"
 	g.outcome = func(req GitAuthRequest) (GitAuthOutcome, error) { return g.authorized(req, &token), nil }
-	if code, out := g.call("POST", "/git/push", `{"slug":"alice","branch":"main"}`); code != http.StatusConflict || g.gitRuns.Load() != runs || strings.Contains(out["error"].(string), token) {
+	if code, out := g.call("POST", "/git/push", `{"slug":"`+slug+`","branch":"main"}`); code != http.StatusConflict || g.gitRuns.Load() != runs || strings.Contains(out["error"].(string), token) {
 		t.Fatalf("GitHub credential: %d %v git=%d", code, out, g.gitRuns.Load())
 	}
 
 	g.outcome = func(req GitAuthRequest) (GitAuthOutcome, error) { return g.authorized(req, nil), nil }
-	if code, out := g.call("POST", "/git/push", `{"slug":"alice","branch":"main"}`); code != 200 || out["ok"] != true {
+	if code, out := g.call("POST", "/git/push", `{"slug":"`+slug+`","branch":"main"}`); code != 200 || out["ok"] != true {
 		t.Fatalf("push: %d %v", code, out)
 	}
-	if gitOut(t, remote, "rev-parse", "refs/heads/main") != f.git(f.work, "rev-parse", "HEAD") {
+	if gitOut(t, filepath.Dir(remote), "--git-dir="+remote, "rev-parse", "refs/heads/main") != f.git(f.work, "rev-parse", "HEAD") {
 		t.Fatal("remote did not receive the workspace head")
 	}
 }
