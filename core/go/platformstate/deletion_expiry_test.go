@@ -62,5 +62,53 @@ func TestPostgresDeletionProofExpiry(t *testing.T) {
 		}
 	}
 	check(db.Jobs.PatchDeletion(ctx, plan.DeletionID, row{"status": "verified"}, nil))
-	sweep(10, 6)
+	sweep(10, 5)
+	// The successful return is independently referenced until settlement.
+	check(db.Users.SetFence(ctx, uid, "pendingNativeSchedulerRetirement", Clear, row{"returnOperationId": "return", "uid": uid}))
+	sweep(10, 1)
+}
+
+func TestPostgresPendingRetirementExpiry(t *testing.T) {
+	db, cleanup := openTestPool(t, "pending_retirement_expiry_fixture")
+	defer cleanup()
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	type row = map[string]any
+	const fence = "pendingNativeSchedulerRetirement"
+	for _, tc := range []struct{ owner, receiptUID, operationUID, kind, status string }{
+		{"keeper", "keeper", "keeper", "migrate-user", "succeeded"},
+		{"wrong-user", "other", "wrong-user", "migrate-user", "succeeded"},
+		{"foreign", "foreign", "other", "migrate-user", "succeeded"},
+		{"wrong-kind", "wrong-kind", "wrong-kind", "prewarm-gateway", "succeeded"},
+		{"failed", "failed", "failed", "migrate-user", "failed"},
+	} {
+		check(db.Users.Create(ctx, NewUserRecord{UID: tc.owner, CreatedAt: 1}))
+		check(db.Users.SetFence(ctx, tc.owner, fence, row{"uid": tc.receiptUID, "returnOperationId": tc.owner}, "absent"))
+		check(db.Journal.CreateOperation(ctx, row{"id": tc.owner, "kind": tc.kind, "status": tc.status, "createdAt": 2, "createdBy": "fixture", "completedAt": 3, "input": row{"uid": tc.operationUID}, "steps": []any{}}))
+	}
+	check(db.Journal.CreateOperation(ctx, row{"id": "unrelated", "kind": "migrate-user", "status": "succeeded", "createdAt": 2, "createdBy": "fixture", "completedAt": 4, "input": row{"uid": "keeper"}, "steps": []any{}}))
+	sweep := func(limit, want int) {
+		t.Helper()
+		got, err := db.SweepExpired(ctx, JournalExpiry(4)+1, limit)
+		check(err)
+		if got.Operations != want {
+			t.Fatalf("expired %d operations, want %d", got.Operations, want)
+		}
+	}
+	// The earlier held record must not consume the last batch slot.
+	sweep(4, 4)
+	sweep(1, 1)
+	sweep(10, 0)
+	op, err := db.Journal.GetOperation(ctx, "keeper")
+	check(err)
+	if op == nil {
+		t.Fatal("lost return journal before scheduler retirement")
+	}
+	check(db.Users.SetFence(ctx, "keeper", fence, Clear, row{"uid": "keeper", "returnOperationId": "keeper"}))
+	sweep(10, 1)
 }
