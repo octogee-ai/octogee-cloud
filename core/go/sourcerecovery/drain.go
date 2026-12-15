@@ -54,6 +54,36 @@ func noEffects(op platformstate.OperationRecord) bool {
 		len(op.Progress) == 0 && value(op.ResumeCount) == 0 && !value(op.RolledBack)
 }
 
+// The Go worker redacts the SchedulerError for HTTP 400
+// invalid_durable_config_preflight with an empty message. It records
+// attempts before a claim, without the TypeScript top-level error.
+// The digest alone cannot distinguish the source from the target. Require
+// the paired assignment and noEffects checks in recoverable as well.
+const rejectedConfigPreflight = "migrate-user failed (4e3922e69df8f770)"
+
+func goPreflightOnly(op platformstate.OperationRecord, row platformstate.GatewayAssignment, target string) bool {
+	n := len(op.AttemptHistory)
+	if n == 0 || n > 20 || value(op.Attempts) != n || op.CreatedAt <= 0 || value(op.InputUID) != row.UID || value(op.GatewayID) != target ||
+		op.FirstStartedAt != nil || op.LastProgressAt != nil || op.Error != nil || op.Output != nil || op.ResumeCount != nil || op.RolledBack != nil ||
+		op.StallPark != nil || op.WaitingOn != nil || op.QueuedAt != nil || op.ExpireAt != nil || op.RolloutLane != nil {
+		return false
+	}
+	// Require a complete, sequential history with the worker's original
+	// 30s, 2m, 8m backoff. Reject mixed causes and truncated histories.
+	next := op.CreatedAt
+	for i, v := range op.AttemptHistory {
+		h := object(v)
+		steps, ok := h["steps"].([]any)
+		start, end := millis(h["startedAt"]), millis(h["completedAt"])
+		if len(h) != 6 || !ok || len(steps) != 0 || h["error"] != rejectedConfigPreflight || h["classification"] != "transient" ||
+			millis(h["attempt"]) != int64(i+1) || start < next || end < start {
+			return false
+		}
+		next = end + [...]int64{30000, 120000, 480000}[min(i, 2)]
+	}
+	return value(op.NextAttemptAt) == next
+}
+
 func recoverable(op platformstate.OperationRecord, row platformstate.GatewayAssignment, target string) bool {
 	if op.Kind != "migrate-user" || op.Status != "pending" || value(op.Origin) != "automatic" || value(op.CreatedBy) != "glm-controller-placement-policy" ||
 		op.StartedAt != nil || op.CompletedAt != nil || len(op.Steps) != 0 || !noEffects(op) || op.ID != placementID(row, target) ||
@@ -61,7 +91,7 @@ func recoverable(op platformstate.OperationRecord, row platformstate.GatewayAssi
 		op.Input["toGatewayId"] != target || op.Input["userSlug"] != row.Slug || op.Input["uid"] != row.UID {
 		return false
 	}
-	if pristine(op, row.GatewayID, true) {
+	if pristine(op, row.GatewayID, true) || goPreflightOnly(op, row, target) {
 		return true
 	}
 	n := len(op.AttemptHistory)

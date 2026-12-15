@@ -15,6 +15,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/sourcerecovery"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
 func TestRecoveryTemplateDrift(t *testing.T) {
@@ -98,6 +99,31 @@ func testSourceRecovery(t *testing.T, db *platformstate.Store) {
 	request(409)
 	agent := "octogee-" + slug + "-coach"
 	check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: agent, GatewayID: &gw, AssignmentEpoch: &epoch, StoreID: "11111111-1111-1111-1111-111111111111", Schema: "agent_recover", RecordedAt: 1}))
+	// Go records a rejected preflight before claiming the migration. Use the
+	// worker's actual history and recheck custody through the doctor below.
+	const peer = "shared-recovery-peer"
+	move := adminapi.SharedDrainMove(platformstate.GatewayAssignment{UID: uid, Slug: slug, GatewayID: gw, Epoch: epoch}, peer, 0)
+	at := now - 200000
+	check(db.Journal.CreateOperation(ctx, recoveryMap{
+		"id": move.ID, "kind": "migrate-user", "origin": "automatic", "status": "pending", "createdBy": "glm-controller-placement-policy",
+		"createdAt": at, "inputUid": uid, "gatewayId": peer, "steps": []any{},
+		"input": recoveryMap{"uid": uid, "userSlug": slug, "source": move.Source, "fromGatewayId": gw, "toGatewayId": peer},
+	}))
+	worker := deploymentReconciler{store: db, now: func() time.Time { return time.UnixMilli(at) }}
+	for _, elapsed := range []int64{10, 30010, 120010} {
+		at += elapsed
+		pending, err := db.Journal.GetOperation(ctx, move.ID)
+		check(err)
+		check(worker.recordFailure(ctx, *pending, at-1, &surge.SchedulerError{Status: 400, Code: "invalid_durable_config_preflight"}))
+	}
+	request(409) // No replacement pair.
+	scaler, err := db.ControllerState.GetSharedPoolScaler(ctx)
+	check(err)
+	if scaler == nil {
+		scaler = &platformstate.SharedPoolScalerState{SchemaVersion: 1, ActionSequence: 1}
+	}
+	scaler.Replacements = append(scaler.Replacements, recoveryMap{"sourceGatewayId": gw, "targetGatewayId": peer})
+	check(db.ControllerState.PutSharedPoolScaler(ctx, *scaler, scaler.Revision == "", nil))
 	id := request(202)
 	op, e := db.Journal.GetOperation(ctx, id)
 	check(e)
