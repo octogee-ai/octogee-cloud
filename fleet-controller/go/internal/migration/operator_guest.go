@@ -1,0 +1,95 @@
+package migration
+
+import (
+	"context"
+	"errors"
+	"strings"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
+)
+
+// An ordinary Go return has already retired the scheduler. Its authority
+// comes from the previous park and this allocation's completed prewarm.
+type operatorGuest struct {
+	prior, instance, name, zone, boot, image, disk, source string
+}
+
+var errOperatorGuest = errors.New("returned operator guest proof changed")
+
+func readOperatorGuest(ctx context.Context, tx *platformstate.Store, move platformstate.OperationRecord, in HandoffRequest, target platformstate.GatewayRoot, u platformstate.PlatformUserRecord) (*operatorGuest, error) {
+	warmID := "prepare-" + move.ID
+	a := target.Allocation
+	if move.Input["awaitGuestRelease"] != warmID || target.UpdatedBy != warmID || a == nil || a.Generation < 2 || a.EphemeralHomeGiB != nil ||
+		!strings.HasPrefix(in.BuilderLease, "operator-") || a.LeaseID != in.BuilderLease || u.Fences.PendingNativeSchedulerRetirement != nil ||
+		move.Input["sourceAssignmentEpoch"] != float64(in.Epoch) || move.CreatedBy == nil || *move.CreatedBy == "" {
+		return nil, errOperatorGuest
+	}
+	warm, err := tx.Journal.GetOperation(ctx, warmID)
+	if err != nil {
+		return nil, err
+	}
+	if warm == nil || warm.Kind != "prewarm-gateway" || warm.Status != "succeeded" || warm.StartedAt == nil || warm.CompletedAt == nil ||
+		warm.CreatedAt+1 != move.CreatedAt || warm.CreatedBy == nil || *warm.CreatedBy != *move.CreatedBy || warm.CancellationRequestedAt != nil || warm.SupersededBy != nil ||
+		warm.GatewayID == nil || *warm.GatewayID != in.To || warm.InputUID == nil || *warm.InputUID != in.UID {
+		return nil, errOperatorGuest
+	}
+	i, o := warm.Input, warm.Output
+	verified := retirementTime(o, "guestVerifiedAt")
+	if i["operatorMove"] != move.ID || i["mode"] != "guest-release" || i["uid"] != in.UID || i["gatewayId"] != in.To ||
+		i["generation"] != float64(a.Generation) || i["leaseId"] != in.BuilderLease || i["fromGatewayId"] != in.From || o["sourceGatewayId"] != in.From ||
+		i["sourceAssignmentEpoch"] != float64(in.Epoch) || o["sourceAssignmentEpoch"] != float64(in.Epoch) || o["release"] != float64(in.ToRelease) ||
+		o["retainedVersion"] != "1" || o["prewarmState"] != "activation-ready" || verified < *warm.StartedAt || verified > *warm.CompletedAt ||
+		move.StartedAt != nil && *move.StartedAt < *warm.CompletedAt {
+		return nil, errOperatorGuest
+	}
+	rt, err := tx.FleetRegistry.Get(ctx, in.To)
+	if err != nil {
+		return nil, err
+	}
+	g := &operatorGuest{prior: retirementText(i, "operatorReturn"), instance: retirementText(i, "instanceId"), boot: retirementText(o, "bootDiskId"), image: retirementText(o, "bootImageId"), disk: retirementText(o, "homeDiskId"), source: retirementText(u.Home.HomeDisk, "source")}
+	if rt == nil || rt.Runtime == nil || *rt.Runtime != "gce-vm" || rt.Release != in.ToRelease || rt.VM["status"] != "RUNNING" || rt.VM["instanceId"] != g.instance ||
+		rt.VMInstance["ownerUid"] != in.UID || rt.VMInstance["builderSlug"] != in.Slug || !instanceNumber.MatchString(g.instance) ||
+		g.prior == "" || o["instanceId"] != g.instance || o["previousInstanceId"] != g.instance || !instanceNumber.MatchString(g.boot) ||
+		!instanceNumber.MatchString(g.image) || !instanceNumber.MatchString(g.disk) || g.source == "" || u.Home.HomeDisk["id"] != g.disk {
+		return nil, errOperatorGuest
+	}
+	g.name, g.zone = retirementText(rt.VM, "instanceName"), retirementText(rt.VM, "zone")
+	prior, err := tx.Journal.GetOperation(ctx, g.prior)
+	if err != nil {
+		return nil, err
+	}
+	if g.name == "" || g.zone == "" || prior == nil || prior.Kind != "migrate-user" || prior.Status != "succeeded" || prior.CutoverCommittedAt == nil || prior.CompletedAt == nil ||
+		*prior.CompletedAt > warm.CreatedAt || prior.Origin == nil || *prior.Origin != "operator" || prior.SchedulerHandoffReleased == nil ||
+		!*prior.SchedulerHandoffReleased || prior.Input["fromGatewayId"] != in.To || prior.Input["uid"] != in.UID || prior.Input["userSlug"] != in.Slug ||
+		prior.Output["returnInstance"] != g.instance || retirementObject(prior.Output, "nativeSourcePark")["parked"] != "suspended" ||
+		prior.CancellationRequestedAt != nil || prior.SupersededBy != nil {
+		return nil, errOperatorGuest
+	}
+	return g, nil
+}
+
+func (g operatorGuest) verify(ctx context.Context, vm compute.VmClient, in HandoffRequest, pod surge.SurgePod) error {
+	v, ok := vm.(interface {
+		VerifiedGuestDisks(context.Context, compute.VmDescription, string, string) (compute.GuestDisks, error)
+	})
+	if !ok || pod.UID != compute.GatewayVMPodName(in.To, g.instance) || pod.PodIP == "" {
+		return errOperatorGuest
+	}
+	guest, err := vm.Get(ctx, g.zone, g.name)
+	if err != nil {
+		return err
+	}
+	if guest == nil || guest.ID != g.instance || guest.Name != g.name || guest.Zone != g.zone || guest.Status != "RUNNING" || guest.InternalIP != pod.PodIP || guest.Metadata["gateway-id"] != in.To || guest.Metadata["octogee-owner-uid"] != in.UID {
+		return errOperatorGuest
+	}
+	disks, err := v.VerifiedGuestDisks(ctx, *guest, in.UID, in.To)
+	if err != nil {
+		return err
+	}
+	if disks.BootDiskID != g.boot || disks.BootImageID != g.image || disks.Home["id"] != g.disk || disks.Home["source"] != g.source {
+		return errOperatorGuest
+	}
+	return nil
+}

@@ -84,7 +84,7 @@ func (m *moveSession) read(ctx context.Context, tx *platformstate.Store) error {
 	if err != nil {
 		return err
 	}
-	if !reflect.DeepEqual(s.retirement, m.retirement) || !reflect.DeepEqual(s.Request, m.Request) || s.Assignment.Revision != m.Assignment.Revision || s.Source.Revision != m.MoveState.Source.Revision || s.Target.Revision != m.MoveState.Target.Revision || !reflect.DeepEqual(s.Transfer, m.Transfer) {
+	if !reflect.DeepEqual(s.warm, m.warm) || !reflect.DeepEqual(s.retirement, m.retirement) || !reflect.DeepEqual(s.Request, m.Request) || s.Assignment.Revision != m.Assignment.Revision || s.Source.Revision != m.MoveState.Source.Revision || s.Target.Revision != m.MoveState.Target.Revision || !reflect.DeepEqual(s.Transfer, m.Transfer) {
 		return errors.New("migration state changed")
 	}
 	if m.Request.Diskless {
@@ -385,6 +385,30 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 		return tx.Journal.PatchOperation(ctx, op.ID, fields, &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{op.Status}, HasStartedAt: true, StartedAt: op.StartedAt})
 	})
 }
+
+// ReadMove checks the saved preparation against this exact operation, lease
+// and Shared epoch. The transfer worker rechecks it before every signed call.
+func (s MoveState) operatorRebind() *surge.OperatorRebind {
+	in := s.Request
+	if s.Operation.Input["source"] != "operator-isolated-gateway" ||
+		s.Operation.CutoverCommittedAt != nil || s.Operation.Status != "running" ||
+		!validMoveOwner(in, s.Source, s.Target, s.User, s.Operation, s.retirement) {
+		return nil
+	}
+	proof := &surge.OperatorRebind{UID: in.UID, LeaseID: in.BuilderLease, SourceGatewayID: in.From, SourceEpoch: in.Epoch, ClaimStartedAt: in.ClaimStartedAt}
+	switch {
+	case s.retirement != nil:
+		proof.TargetPodUID = compute.GatewayVMPodName(in.To, s.retirement.Instance)
+	case s.warm != nil:
+		proof.TargetPodUID = compute.GatewayVMPodName(in.To, s.warm.instance)
+		proof.Generation = s.Target.Allocation.Generation
+		proof.ReturnMigrationID = "mig-" + s.warm.prior
+	default:
+		return nil
+	}
+	return proof
+}
+
 func (m *moveSession) transfer(ctx context.Context, mode string) error {
 	w, in := m.Worker, m.Request
 	task, err := w.DB.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(in.MigrationID, mode))
@@ -395,6 +419,7 @@ func (m *moveSession) transfer(ctx context.Context, mode string) error {
 		return nil
 	}
 	w.Check = func(ctx context.Context, _ HandoffRequest) error { return m.check(ctx) }
+	w.operatorRebind = m.operatorRebind()
 	return w.Run(ctx, in, m.SharedMove.Source, m.SharedMove.Target, mode)
 }
 func (m *moveSession) do(ctx context.Context) error {
@@ -403,6 +428,14 @@ func (m *moveSession) do(ctx context.Context) error {
 	dst := surge.MoveEndpoint{Pod: m.SharedMove.Target, GatewayID: in.To, MigrationID: in.MigrationID, Slug: in.Slug}
 	if err := m.check(ctx); err != nil {
 		return err
+	}
+	if m.warm != nil && (m.phase == "" || m.phase == finalStep) {
+		if err := m.warm.verify(ctx, m.VM, in, dst.Pod); err != nil {
+			return err
+		}
+		if err := m.check(ctx); err != nil {
+			return err
+		}
 	}
 	if m.retirement != nil {
 		// Verify physical custody before admission and again before cutover. The

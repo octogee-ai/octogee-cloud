@@ -215,6 +215,18 @@ func TestPostgresSharedCutover(t *testing.T) {
 		f.sharedCutoverAssertCommitted(t, m)
 	})
 
+	t.Run("preserves the placement operation on a Shared drain", func(t *testing.T) {
+		m := f.sharedCutoverMove(t)
+		m.op.Input["source"] = "continuous-placement-policy"
+		sharedCutoverCheck(t, db.Journal.PatchOperation(ctx, m.op.ID, map[string]any{"input": m.op.Input}, nil))
+		sharedCutoverCheck(t, commitSharedCutover(ctx, db, m.in, sharedCutoverNow, ""))
+		row, err := db.Gateways.GetAssignment(ctx, m.in.To, m.in.UID)
+		sharedCutoverCheck(t, err)
+		if row == nil || row.UpdatedByOperationID == nil || *row.UpdatedByOperationID != m.op.ID {
+			t.Fatalf("missing placement receipt: %+v", row)
+		}
+	})
+
 	t.Run("move read accepts the quiesced fixture", func(t *testing.T) {
 		m := f.sharedCutoverMove(t)
 		sharedCutoverCheck(t, f.sharedCutoverReadMove(m))

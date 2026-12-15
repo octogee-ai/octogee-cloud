@@ -15,6 +15,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
@@ -782,8 +783,66 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	}
 	freeze()
 	give(409)
-	check(db.Journal.CreateOperation(ctx, map[string]any{"id": "return-proof", "kind": "migrate-user", "origin": "operator", "status": "succeeded", "createdAt": now - 90, "startedAt": now - 80, "cutoverCommittedAt": now - 70, "completedAt": now - 40, "schedulerHandoffReleased": true, "createdBy": "fixture", "inputUid": uid, "input": map[string]any{"uid": uid, "userSlug": "alice", "fromGatewayId": id, "toGatewayId": source}, "output": map[string]any{"returnInstance": "123", "nativeSourcePark": map[string]any{"parked": "suspended"}}, "steps": []any{}}))
+	type record = map[string]any
+	const previous = "shared-before-ship"
+	flushed := func(epoch int) record {
+		return record{"forwardRecovery": record{"schemaVersion": 1, "phase": "source-flushed", "sourceEpoch": epoch}}
+	}
+	check(db.Journal.CreateOperation(ctx, record{
+		"id": "return-proof", "kind": "migrate-user", "origin": "operator", "status": "succeeded", "createdAt": now - 90, "startedAt": now - 80,
+		"cutoverCommittedAt": now - 70, "completedAt": now - 40, "schedulerHandoffReleased": true, "schedulerHandoff": flushed(0),
+		"createdBy": "fixture", "inputUid": uid, "input": record{"uid": uid, "userSlug": "alice", "fromGatewayId": id, "toGatewayId": previous},
+		"output": record{"returnInstance": "123", "nativeSourcePark": record{"parked": "suspended"}}, "steps": []any{},
+	}))
+	check(db.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"status": "complete"}}, nil))
+	// Product releases the operator hold after the owner settles on Shared.
+	// The normal acceptance restore uses --to-isolated without a new hold.
+	releaseHold := func(status int) {
+		t.Helper()
+		req := httptest.NewRequest("PATCH", "/api/admin/users/"+uid+"/placement", strings.NewReader(`{"managedBy":"cowboy","expectedGatewayId":"`+source+`"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Internal-Service-Key", "fixture")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != status {
+			t.Fatal(rec.Code, rec.Body.String())
+		}
+	}
+	releaseHold(200)
+	assertManagement := func(want string) {
+		t.Helper()
+		owner, err := db.Users.Get(ctx, uid)
+		check(err)
+		if owner.OpenClaw.ManagedBy != want {
+			t.Fatal("wrong user management", owner.OpenClaw.ManagedBy)
+		}
+	}
+	assertManagement("cowboy")
+	check(db.Journal.PatchOperation(ctx, "return-proof", map[string]any{"output": map[string]any{"returnInstance": "456"}}, nil))
+	give(409)
+	assertManagement("cowboy")
+	check(db.Journal.PatchOperation(ctx, "return-proof", map[string]any{"output": map[string]any{"returnInstance": "123", "nativeSourcePark": map[string]any{"parked": "suspended"}}}, nil))
+	// A ship drained the return destination while the isolated VM remained
+	// suspended. The current assignment must prove that exact move.
+	drain := adminapi.SharedDrainMove(platformstate.GatewayAssignment{GatewayID: previous, UID: uid, Slug: "alice", Epoch: 1}, source, 0)
+	check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "fixture.after-drain"}, func(tx *platformstate.Store) error {
+		if err := tx.Gateways.DeleteAssignment(ctx, source, uid, nil); err != nil {
+			return err
+		}
+		if err := tx.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: source, UID: uid, Slug: "alice", Epoch: 2, State: "serving", Source: "migrate-user", CreatedAt: now - 20, UpdatedAt: now - 20, UpdatedByOperationID: &drain.ID}); err != nil {
+			return err
+		}
+		return tx.Users.Patch(ctx, uid, record{"gateway": record{"gatewayId": source, "gatewayAssignedAt": now - 20}}, nil)
+	}))
+	check(db.Journal.CreateOperation(ctx, record{
+		"id": drain.ID, "kind": "migrate-user", "origin": "automatic", "status": "succeeded", "createdAt": now - 35, "startedAt": now - 30,
+		"cutoverCommittedAt": now - 20, "completedAt": now - 10, "schedulerHandoffReleased": true, "schedulerHandoff": flushed(1), "output": record{"sharedMoveVersion": "1"},
+		"createdBy": "glm-controller-placement-policy", "inputUid": uid, "gatewayId": source,
+		"input": record{"uid": uid, "userSlug": "alice", "fromGatewayId": previous, "toGatewayId": source, "source": drain.Source}, "steps": []any{},
+	}))
 	giveID := give(202)
+	assertManagement("operator")
+	releaseHold(409)
 	give(409)
 	move, err := db.Journal.GetOperation(ctx, giveID)
 	check(err)
@@ -791,6 +850,25 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	if warmID == "" {
 		t.Fatal("migration not linked to verified guest deployment")
 	}
+	pendingWarm, err := db.Journal.GetOperation(ctx, warmID)
+	check(err)
+	check(db.Journal.PatchOperation(ctx, drain.ID, record{"schedulerHandoff": flushed(0)}, nil))
+	if _, err := readParkedGuest(ctx, db, *pendingWarm, now); err == nil {
+		t.Fatal("accepted a gap between the frozen return and Shared drain")
+	}
+	check(db.Journal.PatchOperation(ctx, drain.ID, record{"schedulerHandoff": flushed(1)}, nil))
+	if _, err := readParkedGuest(ctx, db, *pendingWarm, now); err != nil {
+		t.Fatalf("operator prewarm after Shared drain: %v", err)
+	}
+	drained, err := db.Journal.GetOperation(ctx, drain.ID)
+	check(err)
+	rebuild := maps.Clone(drained.Input)
+	rebuild["durableRebuild"], rebuild["expectedSourceEpoch"], rebuild["plannedSharedRestore"] = true, 1, record{"targetPodUid": "new-pod"}
+	check(db.Journal.PatchOperation(ctx, drain.ID, record{"input": rebuild, "output": record{"sharedRebuildVersion": "1", "phase": "complete"}}, nil))
+	if _, err := readParkedGuest(ctx, db, *pendingWarm, now); err != nil {
+		t.Fatalf("operator prewarm after Shared rebuild: %v", err)
+	}
+	check(db.Journal.PatchOperation(ctx, drain.ID, record{"input": drained.Input, "output": drained.Output}, nil))
 	check(d.advanceOperation(ctx, *move))
 	for range 3 {
 		check(d.operationTick(ctx))
@@ -804,8 +882,8 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	sample["observedAt"], sample["bundleVersion"] = now, operatorBundle["version"]
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmBootRecovery": sample}, nil))
 	digest = "sha256:" + strings.Repeat("1", 64)
-	gen, podUID, migration := 5, "octogee-gateway-"+id+"-vm-123", ""
-	d.surge = prelaunchClient(t, id, testFleetKey(t), podUID, "aaaaaaa-oc2026.12.13", &gen, &podUID, &migration)
+	gen, podUID, migrationID := 5, "octogee-gateway-"+id+"-vm-123", ""
+	d.surge = prelaunchClient(t, id, testFleetKey(t), podUID, "aaaaaaa-oc2026.12.13", &gen, &podUID, &migrationID)
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": map[string]any{"status": "booting", "startedAt": now, "lastHeartbeatAt": now, "mountedCustomers": []string{}, "openclawProcess": map[string]any{"state": "held"}, "configuredBuilder": map[string]any{"state": "claimed", "generation": gen}}, "vmImages": map[string]any{"instanceId": "123", "observedAt": now, "containers": []any{container("gateway", "octogee-gateway-builder"), container("gateway-edge", "gateway-edge")}}}, nil))
 	for range 2 {
 		check(d.operationTick(ctx))
@@ -818,6 +896,22 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	check(err)
 	if root.Allocation.Generation != 5 || !strings.HasPrefix(root.Allocation.LeaseID, "operator-") || root.DesiredStatus != "running" || root.LiveRelease == nil || *root.LiveRelease != 5 || warmer.Status != "succeeded" || warmer.Output["prewarmState"] != "activation-ready" || move.Status != "pending" || strings.Join(guest.events, ",") != "resume,publish,suspend,resume,resume,publish" {
 		t.Fatalf("repeated operator activation failed %v %+v %+v", guest.events, root, warmer)
+	}
+	epoch := 2
+	check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-alice-coach", StoreID: "10000000-0000-4000-8000-000000000001", Schema: "agent_alice", GatewayID: &source, AssignmentEpoch: &epoch, RecordedAt: 2}))
+	if _, err := migration.ReadMove(ctx, db, *move); err != nil {
+		t.Fatalf("returned operator move: %v", err)
+	}
+	output := maps.Clone(warmer.Output)
+	output["instanceId"] = "456"
+	check(db.Journal.PatchOperation(ctx, warmID, map[string]any{"output": output}, nil))
+	if _, err := migration.ReadMove(ctx, db, *move); err == nil {
+		t.Fatal("accepted replacement instance")
+	}
+	check(db.Journal.PatchOperation(ctx, warmID, map[string]any{"output": warmer.Output}, nil))
+	check(db.Journal.PatchOperation(ctx, "return-proof", map[string]any{"status": "failed"}, nil))
+	if _, err := migration.ReadMove(ctx, db, *move); err == nil {
+		t.Fatal("accepted failed return")
 	}
 	check(db.Journal.PatchOperation(ctx, giveID, map[string]any{"status": "failed", "completedAt": now, "error": "fixture end"}, nil))
 }

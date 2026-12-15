@@ -16,14 +16,15 @@ import (
 )
 
 type TransferWorker struct {
-	DB            *platformstate.Store
-	Client        *surge.SurgeRuntimeClient
-	Pod           platformstate.MigrationTransferLeasePod
-	RestartCount  int
-	Now           func() time.Time
-	Check         func(context.Context, HandoffRequest) error
-	Recover       func(context.Context, platformstate.MigrationTransferTask, surge.SurgePod) error
-	PrepareStores func(context.Context, HandoffRequest, func(context.Context) error) ([]SourceAnchor, error)
+	operatorRebind *surge.OperatorRebind
+	DB             *platformstate.Store
+	Client         *surge.SurgeRuntimeClient
+	Pod            platformstate.MigrationTransferLeasePod
+	RestartCount   int
+	Now            func() time.Time
+	Check          func(context.Context, HandoffRequest) error
+	Recover        func(context.Context, platformstate.MigrationTransferTask, surge.SurgePod) error
+	PrepareStores  func(context.Context, HandoffRequest, func(context.Context) error) ([]SourceAnchor, error)
 }
 
 const transferLease = 3810 * time.Second
@@ -191,6 +192,7 @@ func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, targ
 	var ack map[string]any
 	if in.BuilderLease != "" {
 		attempt.PreserveSource = true
+		attempt.OperatorRebind = w.operatorRebind
 		attempt.BuilderAck = func(receipt map[string]any) error {
 			if !validBuilderAck(receipt, in, target.UID, claim.AttemptID) {
 				return errors.New("builder handoff did not match the active claim")

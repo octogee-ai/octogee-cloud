@@ -81,7 +81,13 @@ func PlanSharedCutover(in HandoffRequest, s CutoverState, now int64) (platformst
 	if len(anchors) > 0 {
 		return empty, nil, errors.New("PostgreSQL anchor missing")
 	}
-	return platformstate.GatewayAssignment{UID: in.UID, Slug: in.Slug, GatewayID: in.To, Source: "migrate-user", Epoch: epoch, State: "serving", CreatedAt: now, UpdatedAt: now}, stores, nil
+	next := platformstate.GatewayAssignment{UID: in.UID, Slug: in.Slug, GatewayID: in.To, Source: "migrate-user", Epoch: epoch, State: "serving", CreatedAt: now, UpdatedAt: now}
+	// Retained guests need the committed placement receipt after a Shared
+	// drain, just as they do after a planned Shared rebuild.
+	if s.Source.GatewayClass == "shared" && s.Target.GatewayClass == "shared" && op.Input["source"] == "continuous-placement-policy" {
+		next.UpdatedByOperationID = &op.ID
+	}
+	return next, stores, nil
 }
 
 func ReadSharedCutover(ctx context.Context, tx *platformstate.Store, in HandoffRequest) (CutoverState, error) {
