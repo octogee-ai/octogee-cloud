@@ -58,7 +58,6 @@ type UserActivationLease map[string]any
 
 type UserFences struct {
 	RestoreFence                     map[string]any `json:"restoreFence,omitempty"`
-	SourceTransferFence              map[string]any `json:"sourceTransferFence,omitempty"`
 	ComputerRecovery                 map[string]any `json:"computerRecovery,omitempty"`
 	Migration                        map[string]any `json:"migration,omitempty"`
 	PendingNativeSchedulerRetirement map[string]any `json:"pendingNativeSchedulerRetirement,omitempty"`
@@ -158,10 +157,8 @@ type ActivationLeaseFence struct {
 }
 
 type GatewayFenceHolders struct {
-	Assigned             []PlatformUserRecord `json:"assigned"`
-	SourceTransferSource []PlatformUserRecord `json:"sourceTransferSource"`
-	SourceTransferTarget []PlatformUserRecord `json:"sourceTransferTarget"`
-	ComputerRecovery     []PlatformUserRecord `json:"computerRecovery"`
+	Assigned         []PlatformUserRecord `json:"assigned"`
+	ComputerRecovery []PlatformUserRecord `json:"computerRecovery"`
 }
 
 type IsolatedGatewayFilter struct {
@@ -290,9 +287,6 @@ func decodeUserRow(row map[string]any) (*PlatformUserRecord, error) {
 
 	if m, ok := row["restore_fence"].(map[string]any); ok {
 		rec.Fences.RestoreFence = m
-	}
-	if m, ok := row["source_transfer_fence"].(map[string]any); ok {
-		rec.Fences.SourceTransferFence = m
 	}
 	if m, ok := row["computer_recovery"].(map[string]any); ok {
 		rec.Fences.ComputerRecovery = m
@@ -526,8 +520,7 @@ func (r *UsersRepo) List(ctx context.Context, page PageRequest) (UserPage, error
 func (r *UsersRepo) ListGatewayFenceHolders(ctx context.Context, gatewayID string) (GatewayFenceHolders, error) {
 	rows, err := SelectRecords(
 		ctx, r.session, "builders.records.listGatewayFenceHolders",
-		selectUsersSQL+` WHERE b.gateway_id = $1::text OR b.source_transfer_source_gateway_id = $1::text
-			OR b.source_transfer_target_gateway_id = $1::text OR b.computer_recovery_gateway_id = $1::text ORDER BY b.uid`,
+		selectUsersSQL+` WHERE b.gateway_id = $1::text OR b.computer_recovery_gateway_id = $1::text ORDER BY b.uid`,
 		gatewayID,
 	)
 	if err != nil {
@@ -541,12 +534,6 @@ func (r *UsersRepo) ListGatewayFenceHolders(ctx context.Context, gatewayID strin
 		}
 		if s, _ := rowString(row, "gateway_id"); s == gatewayID {
 			res.Assigned = append(res.Assigned, *rec)
-		}
-		if s, _ := rowString(row, "source_transfer_source_gateway_id"); s == gatewayID {
-			res.SourceTransferSource = append(res.SourceTransferSource, *rec)
-		}
-		if s, _ := rowString(row, "source_transfer_target_gateway_id"); s == gatewayID {
-			res.SourceTransferTarget = append(res.SourceTransferTarget, *rec)
 		}
 		if s, _ := rowString(row, "computer_recovery_gateway_id"); s == gatewayID {
 			res.ComputerRecovery = append(res.ComputerRecovery, *rec)
@@ -729,7 +716,6 @@ var userLifecycleColumns = map[string]ColumnSpec{
 
 var userFenceColumns = map[string]ColumnSpec{
 	"restoreFence":                     col("restoreFence", ColJSONB),
-	"sourceTransferFence":              col("sourceTransferFence", ColJSONB),
 	"computerRecovery":                 col("computerRecovery", ColJSONB),
 	"migration":                        col("migration", ColJSONB, withColumn("migration_marker")),
 	"pendingNativeSchedulerRetirement": col("pendingNativeSchedulerRetirement", ColJSONB),

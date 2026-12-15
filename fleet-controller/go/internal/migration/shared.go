@@ -96,7 +96,7 @@ func (a SourceAuthority) assignmentAnchors(complete bool) ([]SourceAnchor, error
 	var out []SourceAnchor
 	for _, row := range a.Assignments {
 		u, ok := a.Users[row.UID]
-		if !ok || row.GatewayID != r.GatewayID || row.State != "serving" || !namePattern.MatchString(row.Slug) || row.Epoch < 0 || row.UID == "" || u.UID != row.UID || u.Slug == nil || *u.Slug != row.Slug || u.Gateway == nil || u.Gateway.GatewayID != r.GatewayID || u.OpenClaw.Status != "complete" || u.Fences.Migration != nil || u.Fences.RestoreFence != nil || u.Fences.SourceTransferFence != nil {
+		if !ok || row.GatewayID != r.GatewayID || row.State != "serving" || !namePattern.MatchString(row.Slug) || row.Epoch < 0 || row.UID == "" || u.UID != row.UID || u.Slug == nil || *u.Slug != row.Slug || u.Gateway == nil || u.Gateway.GatewayID != r.GatewayID || u.OpenClaw.Status != "complete" || u.Fences.Migration != nil || u.Fences.RestoreFence != nil {
 			return nil, errors.New("source recovery assignment is unavailable")
 		}
 		base := "octogee-" + row.Slug

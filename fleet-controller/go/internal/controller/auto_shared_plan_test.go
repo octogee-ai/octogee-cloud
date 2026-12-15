@@ -53,7 +53,7 @@ func testAutomaticShared(t *testing.T, db *platformstate.Store) {
 	check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-auto-coach", GatewayID: &row.GatewayID, AssignmentEpoch: &row.Epoch, StoreID: "11111111-0000-0000-0000-000000000001", Schema: "agent_auto", RecordedAt: 1}))
 	move := adminapi.SharedDrainMove(row, to, 0)
 	move.Pair = "" // No paired target on this draining root.
-	_, err := move.Enqueue(ctx, db, now.UnixMilli(), true, false)
+	_, err := move.Enqueue(ctx, db, now.UnixMilli(), true)
 	check(err)
 	before := enqueueWithParkedReplacement(t, db, move, now.UnixMilli())
 	id := move.ID
@@ -146,13 +146,13 @@ func testAutomaticShared(t *testing.T, db *platformstate.Store) {
 func enqueueWithParkedReplacement(t *testing.T, db *platformstate.Store, move adminapi.PlacementMove, now int64) *platformstate.PlatformUserRecord {
 	t.Helper()
 	before := seedParkedReplacement(t, db, move, func() {
-		_, err := move.Enqueue(t.Context(), db, now, false, false)
+		_, err := move.Enqueue(t.Context(), db, now, false)
 		var denial *adminapi.HTTPRefusalError
 		if !errors.As(err, &denial) || denial.Body["reason"] != "scheduler retirement unconfirmed" {
 			t.Fatalf("missing original return should prevent drain, got %v", err)
 		}
 	})
-	if _, err := move.Enqueue(t.Context(), db, now, false, false); err != nil {
+	if _, err := move.Enqueue(t.Context(), db, now, false); err != nil {
 		t.Fatal(err)
 	}
 	return before

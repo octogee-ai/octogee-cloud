@@ -34,7 +34,7 @@ func (q allocationRequest) prepare(ctx context.Context, deps *ServerDeps, dry bo
 			return ready, nil
 		}
 		epoch, valid := parseJSONNumberInt64(l["sourceAssignmentEpoch"])
-		if !valid || epoch != int64(q.epoch) || l["status"] != "requested" || l["targetGatewayId"] != nil || l["sourceGatewayId"] != q.source || l["entitlementTier"] != q.key || l["sizingTier"] != q.tier || u.Gateway.GatewayID != q.source || u.AccountLifecycle != nil && u.AccountLifecycle.Status != "active" || u.Fences.ComputerRecovery != nil || u.Fences.SourceTransferFence != nil || u.Fences.Migration != nil || u.Fences.RuntimeResetPending() || u.Fences.RestoreFence != nil || len(u.Home.HomeErasure) > 0 || u.Home.HomeArchive != nil && u.Home.HomeArchive["phase"] != "restored" && u.Home.HomeArchive["phase"] != "archived" && u.Home.HomeArchive["phase"] != "restoring" || prior != nil && prior["phase"] != "complete" {
+		if !valid || epoch != int64(q.epoch) || l["status"] != "requested" || l["targetGatewayId"] != nil || l["sourceGatewayId"] != q.source || l["entitlementTier"] != q.key || l["sizingTier"] != q.tier || u.Gateway.GatewayID != q.source || u.AccountLifecycle != nil && u.AccountLifecycle.Status != "active" || u.Fences.ComputerRecovery != nil || u.Fences.Migration != nil || u.Fences.RuntimeResetPending() || u.Fences.RestoreFence != nil || len(u.Home.HomeErasure) > 0 || u.Home.HomeArchive != nil && u.Home.HomeArchive["phase"] != "restored" && u.Home.HomeArchive["phase"] != "archived" && u.Home.HomeArchive["phase"] != "restoring" || prior != nil && prior["phase"] != "complete" {
 			return conflict()
 		}
 		key, err := deps.lookupSizing(ctx, q.uid)
@@ -64,9 +64,6 @@ func (q allocationRequest) prepare(ctx context.Context, deps *ServerDeps, dry bo
 			}
 		}
 		err = deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "builder-home-migration.prepared", ReadOnly: dry}, func(tx *platformstate.Store) error {
-			if err := checkClientPlacement(ctx, tx); err != nil {
-				return err
-			}
 			current, err := tx.Users.Get(ctx, q.uid)
 			if err != nil {
 				return err
@@ -111,12 +108,6 @@ func handlePrepareHome(deps *ServerDeps) http.HandlerFunc {
 		q := allocationRequest{uid: r.PathValue("uid"), lease: asString(body["leaseId"]), generation: int(gen), source: asString(body["sourceGatewayId"]), epoch: int(epoch), key: asString(body["sizingKey"]), tier: asString(body["sizingTier"])}
 		if err != nil || !ok || gen < 1 || gen > 9007199254740991 || !valid || epoch < 0 || epoch > 9007199254740991 || q.lease == "" || q.source == "" || q.key == "" || !slices.Contains([]string{"s", "m", "l"}, q.tier) || body["parkedGateway"] != nil {
 			writeJSON(w, 400, map[string]any{"error": "invalid home preparation request"})
-			return
-		}
-		if err := checkClientPlacement(r.Context(), deps.Store); err != nil {
-			if !RespondAuditOrRefusalError(w, err) {
-				writeClientError(w, 500, errInternalError, err.Error())
-			}
 			return
 		}
 		in := MutationInput{Req: r, What: "prepare user home", Why: "placement automation prepares the user's home before an isolated activation", Target: map[string]any{"uid": q.uid}, PreActionStatus: map[string]any{"leaseId": q.lease, "generation": q.generation, "status": "requested"}, Mutation: map[string]any{"kind": "prepare-user-home", "sizingKey": q.key, "sizingTier": q.tier, "sourceGatewayId": q.source}}

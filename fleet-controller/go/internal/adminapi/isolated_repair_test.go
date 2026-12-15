@@ -73,8 +73,7 @@ func testIsolatedRepairs(t *testing.T, db *platformstate.Store) {
 	failBody := rec{"leaseId": "lease", "generation": 1, "targetGatewayId": id, "message": "failed"}
 	parkBody := rec{"gatewayId": id, "generation": 1, "builderSlug": slug}
 	recoverBody := rec{"leaseId": "lease", "ownerUid": uid, "generation": 1, "authoritativeGatewayId": from}
-	request(rollback, failBody, 409, "placement-owner")
-	check(db.Config.PatchOrchestrator(ctx, rec{"placementAutomationOwner": "client", "placementAutomationYieldedAt": 10, "sizingProfiles": rec{"small": rec{"sizingTier": "s", "isolation": "isolated", "computer": rec{"runtime": "gce-vm"}}}}, ""))
+	check(db.Config.PatchOrchestrator(ctx, rec{"sizingProfiles": rec{"small": rec{"sizingTier": "s", "isolation": "isolated", "computer": rec{"runtime": "gce-vm"}}}}, ""))
 	for _, path := range []string{repark, rollback, recover} {
 		request(path, rec{}, 400, "generation")
 	}

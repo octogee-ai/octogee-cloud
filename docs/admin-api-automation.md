@@ -105,8 +105,8 @@ repeated `sections` parameter, answers `400`.
     `targetGatewayId`, `sourceGatewayId`, `sourceAssignmentEpoch`,
     `lastActiveAt`), or `null`
   - `fences`: every fence the user holds (`restoreFence`,
-    `sourceTransferFence`, `computerRecovery`, `migration`,
-    `pendingNativeSchedulerRetirement`, `runtimeReset`)
+    `computerRecovery`, `migration`, `pendingNativeSchedulerRetirement`,
+    `runtimeReset`)
   - `home`: the user's home record (`computer`, `homeCheckpoint`, `homeDisk`,
     `homeStorage`, `homeMigration`, `homeErasure`, `homeCapacity`,
     `projectStorageNativeBoot`), each present only when stored
@@ -396,43 +396,16 @@ its operation id from the request, so a repeat is answered with
 `already-committed`, `already-enqueued`, `already-scheduled` or
 `already-superseded` and writes nothing new.
 
-### Who may act
+### Fleet state
 
-The orchestrator config holds `placementAutomationOwner`. It is
-`fleet-controller` by default, or `client`. It also holds
-`placementAutomationYieldedAt`, which the fleet controller's operation worker
-writes when it sees `client`. Every verb below checks both fields in its
-write transaction. Unless the owner is `client` and the yield is written, the
-verb answers `409 {"code": "placement-owner"}` and writes nothing. Each verb
-also checks the owner in a read-only transaction before it reads Kubernetes or
-anything else. The fleet controller makes no placement decision itself, whoever
-the owner is.
-
-### Setting the owner
-
-The operator sets the owner with the Admin API alone:
-
-- `GET /placement-automation` answers `{owner, yieldedAt, phase}`. The
-  `placementAutomation` section of `/fleet/state` answers the same object.
-- `POST /placement-automation/owner` with `{"owner": "client"}` or
-  `{"owner": "fleet-controller"}` sets it, journals the request and answers the
-  same object. Setting the current owner writes nothing and answers success.
-  It takes `?dryRun=true` and an `Idempotency-Key` like every other verb.
-
-| `phase` | Stored | Verbs |
-|---|---|---|
-| `fleet-controller` | owner `fleet-controller`, no yield | Every verb answers `placement-owner`. |
-| `handoff-pending` | owner `client`, no yield | Every verb answers `placement-owner` until the next operation tick writes the yield. |
-| `client` | owner `client`, yield written | The verbs act. |
-
-Setting `client` clears any yield; setting `fleet-controller` stores the owner
-and clears the yield in one write.
+The `placementAutomation` section of `/fleet/state` always answers
+`{"owner": "client", "phase": "client", "yieldedAt": …}`: the client owns
+placement. `yieldedAt` is the stored time of an earlier handover, or `null`.
 
 ### What a 409 means
 
 | `code` | Meaning | What the client does |
 |---|---|---|
-| `placement-owner` | The client does not own placement, or the fleet controller has not yielded. | It does not act. It reads the switch and the yield again on its next tick. |
 | `precondition-failed` | A fact the client acted on has changed, such as an epoch, a release, the pool, a lease or the target's load. `error` names it for people; `reasonCode` names the cause for machines. | It logs the refusal and decides again from a fresh read on its next tick. It never retries within the same tick. |
 | `observation-unknown` | The fleet controller's live read of the gateway's pods failed, or returned no status, an `unknown` status or a malformed one. `error` names the read failure when there was one. Nothing changed. | It tries again on a later tick. |
 
@@ -645,19 +618,6 @@ These routes move a user's activation lease and retire the user's isolated
 gateway. The caller decides when. The fleet controller re-reads the user and
 the gateway, checks the fence the caller states, and performs the write and
 any Kubernetes effect in one place.
-
-All of them are inert until placement automation belongs to the client. Each
-route first checks, read-only, that the placement automation owner is
-`client` and that the fleet controller has written its yield; otherwise it
-answers `409` with `"code": "placement-owner"` and writes nothing, dry runs
-included. That refusal is logged at warning level and not journaled, so a
-client that polls before the handover does not fill the journal. The same
-check runs again first inside every write transaction, and before any
-Kubernetes or Compute Engine effect, so a change of owner between the two
-still refuses; a refusal there is journaled as refused. The fleet
-controller's own placement policy runs the same functions with the opposite
-check: it acts while it owns placement, and while the client owns it with no
-yield written yet, and stops once the yield is written.
 
 Every route takes `dryRun` and `Idempotency-Key` as the contract describes,
 and writes one journal entry per call under the caller. A dry run evaluates
