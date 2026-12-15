@@ -60,3 +60,20 @@ func TestPostgresIsolatedReturnRefusesProjectAgentWithoutStore(t *testing.T) {
 		t.Fatalf("return from an isolated source read with an unregistered project agent store: %v", err)
 	}
 }
+
+func TestPostgresCommittedActivationReadsProjectAgentWithoutStore(t *testing.T) {
+	f := builderCutoverDB(t)
+	c := f.build(t, "activate", "lease", "", nil)
+	c.committed(t)
+	f.check(f.db.Workspaces.Put(f.ctx, map[string]any{"slug": c.slug, "id": c.slug, "ownerUid": c.uid, "updatedAt": int64(1)}))
+	f.check(f.db.Workspaces.PutProject(f.ctx, map[string]any{"workspaceSlug": c.slug, "projectSlug": "app1", "name": "App", "ownerUid": c.uid, "ownerActive": true, "giteaRepoName": "app1", "agent": map[string]any{"status": "provisioning", "updatedAt": int64(5001)}, "provisioningState": "provisioning", "visibility": "private", "status": "building", "updatedAt": int64(5001)}))
+	op, err := f.db.Journal.GetOperation(f.ctx, c.in.OperationID)
+	f.check(err)
+	err = f.db.Transaction(f.ctx, platformstate.TransactionOptions{Label: "fixture", ReadOnly: true}, func(tx *platformstate.Store) error {
+		_, err := ReadMove(f.ctx, tx, *op)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("committed move from a shared source refused a project agent the target has not stored yet: %v", err)
+	}
+}
