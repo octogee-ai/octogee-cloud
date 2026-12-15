@@ -113,23 +113,55 @@ func TestPostgresSourceRecoveryEndsWhenItsPodIsReplaced(t *testing.T) {
 		t.Fatalf("source recovery did not claim the pod: %v", root.RuntimeRestartFence)
 	}
 
-	workload.set(func(w *sharedGatewayWorkload) { w.podUID = "pod-2" })
-	started := clock
-	for range 36 {
-		clock = clock.Add(10 * time.Minute)
-		_ = d.operationTick(ctx)
-		_, err := loops.RunStuckOpReaperTick(ctx, loops.ReaperDeps{Store: db, Now: now})
-		check(err)
-		_, err = loops.ResumeOrphanedOperations(ctx, loops.ResumeOrphanedDeps{Store: db, ControllerStartedAt: clock.UnixMilli(), Now: now})
-		check(err)
+	rounds := func(n int) {
+		t.Helper()
+		for range n {
+			clock = clock.Add(10 * time.Minute)
+			_ = d.operationTick(ctx)
+			_, err := loops.RunStuckOpReaperTick(ctx, loops.ReaperDeps{Store: db, Now: now})
+			check(err)
+			_, err = loops.ResumeOrphanedOperations(ctx, loops.ResumeOrphanedDeps{Store: db, ControllerStartedAt: clock.UnixMilli(), Now: now})
+			check(err)
+		}
 	}
-	op, err := db.Journal.GetOperation(ctx, recovery)
-	check(err)
-	root, err = db.Gateways.GetRoot(ctx, gw)
-	check(err)
+	read := func() (*platformstate.OperationRecord, *platformstate.GatewayRoot) {
+		t.Helper()
+		op, err := db.Journal.GetOperation(ctx, recovery)
+		check(err)
+		root, err := db.Gateways.GetRoot(ctx, gw)
+		check(err)
+		return op, root
+	}
+	held := func(why string) {
+		t.Helper()
+		op, root := read()
+		if op.Status != "running" || root.RuntimeRestartFence["attemptId"] != recovery {
+			t.Fatalf("%s ended the recovery: %s %v", why, op.Status, op.Error)
+		}
+	}
+	workload.set(func(w *sharedGatewayWorkload) { w.listFails = true })
+	rounds(6)
+	held("an unreadable pod list")
+	workload.set(func(w *sharedGatewayWorkload) { w.listFails, w.surging = false, true })
+	rounds(6)
+	held("a surge pod")
+	workload.set(func(w *sharedGatewayWorkload) { w.surging, w.paused, w.podUID = false, true, "pod-2" })
+	rounds(6)
+	held("a replaced pod under a paused deployment")
+
+	workload.set(func(w *sharedGatewayWorkload) { w.paused = false })
+	started := clock
+	rounds(1)
+	op, root := read()
 	supersede, _ := call(`{"sourceSha":"` + sha + `","supersedeRecoveryId":"` + recovery + `"}`)
-	t.Logf("after %s: recovery status=%s error=%v; fence held=%v; supersede=%d; kubernetes writes=%d", clock.Sub(started), op.Status, op.Error, root.RuntimeRestartFence != nil, supersede, workload.mutations)
-	if op.Status == "running" || op.Status == "pending" {
-		t.Fatalf("source recovery for a replaced pod is still %s after %s", op.Status, clock.Sub(started))
+	t.Logf("after %s: recovery status=%s error=%q; fence held=%v; supersede=%d; kubernetes writes=%d", clock.Sub(started), op.Status, ptrString(op.Error), root.RuntimeRestartFence != nil, supersede, workload.mutations)
+	if op.Status != "failed" || ptrString(op.Error) != "source recovery pod was replaced before the repair changed it; request a new recovery" || op.CompletedAt == nil || *op.CompletedAt > started.Add(10*time.Minute).UnixMilli() {
+		t.Fatalf("source recovery for a replaced pod did not fail with its reason on the next tick: %s %v", op.Status, op.Error)
+	}
+	if root.RuntimeRestartFence != nil {
+		t.Fatalf("failed source recovery still fences the gateway: %v", root.RuntimeRestartFence)
+	}
+	if code, out := call(`{"sourceSha":"` + sha + `"}`); code != 202 {
+		t.Fatalf("a new source recovery was refused: %d %v", code, out)
 	}
 }
