@@ -70,6 +70,7 @@ type Options struct {
 	AssertDurableRebuildPromoted func(context.Context) error
 	PreparePrelaunch             func(ctx context.Context, assertHeld func() error) error
 	AssertPrelaunchAuthority     func(context.Context) error
+	ConfirmRetiredTarget         func(context.Context, TerminalTarget) (bool, error)
 	PrepareSystemStore           func(ctx context.Context, assertStopped func() error) error
 	ActivationMigrationID        string
 	SpawnOpenClaw                func() (SpawnedOpenClaw, error)
@@ -1172,7 +1173,9 @@ func initializeBootGate(s *Supervisor) (GateState, error) {
 		if err := assertHeld(); err != nil {
 			return GateState{}, err
 		}
-		initial, err = s.gate.PermitNormal(s.opts.PodUID)
+		initial, err = s.runSerial(func() (GateState, error) {
+			return s.permitPrelaunch(initial)
+		})
 		if err != nil {
 			return GateState{}, err
 		}
@@ -1704,6 +1707,7 @@ await prepareUserSystemStore({
 			}
 			return nil
 		},
+		ConfirmRetiredTarget: boot.retirementVerifier(client.BuilderIdentity),
 		AssertPrelaunchAuthority: func(ctx context.Context) error {
 			current, err := readBootMode(ctx)
 			if err != nil {

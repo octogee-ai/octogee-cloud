@@ -183,15 +183,16 @@ type UserClaimRecord struct {
 const UserIdentityRoute = "/internal/fleet/builder-identity"
 
 type UserIdentity struct {
-	GatewayID             string
-	State                 string
-	Reason                string
-	OwnerUID              string
-	BuilderSlug           string
-	LeaseID               *string
-	Generation            *int64
-	BootMode              string
-	ActivationMigrationID string
+	GatewayID                string
+	State                    string
+	Reason                   string
+	OwnerUID                 string
+	BuilderSlug              string
+	LeaseID                  *string
+	Generation               *int64
+	BootMode                 string
+	ActivationMigrationID    string
+	RetiredTargetMigrationID string
 }
 
 type UserClaimError struct {
@@ -507,15 +508,17 @@ func ParseUserIdentity(raw any, expectedGatewayID string) (*UserIdentity, bool) 
 		activationMigrationID = mig
 	}
 
+	retired, _ := m["retiredTargetMigrationId"].(string)
 	return &UserIdentity{
-		GatewayID:             gwID,
-		State:                 "claimed",
-		OwnerUID:              ownerUID,
-		BuilderSlug:           slug,
-		LeaseID:               leaseID,
-		Generation:            generation,
-		BootMode:              bootMode,
-		ActivationMigrationID: activationMigrationID,
+		RetiredTargetMigrationID: retired,
+		GatewayID:                gwID,
+		State:                    "claimed",
+		OwnerUID:                 ownerUID,
+		BuilderSlug:              slug,
+		LeaseID:                  leaseID,
+		Generation:               generation,
+		BootMode:                 bootMode,
+		ActivationMigrationID:    activationMigrationID,
 	}, true
 }
 
