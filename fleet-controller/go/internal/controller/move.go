@@ -508,7 +508,8 @@ func (d *deploymentReconciler) reclaimableTransfer(ctx context.Context, task pla
 	if err != nil {
 		return err
 	}
-	if !gone {
+	own := task.LeasePod != nil && task.LeasePod.UID == d.env["POD_UID"] && task.LeasePod.Name == d.env["POD_NAME"]
+	if !gone && !own {
 		return errors.New("previous controller still owns transfer")
 	}
 	return nil
