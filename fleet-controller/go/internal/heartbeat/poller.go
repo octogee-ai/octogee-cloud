@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"regexp"
 	"slices"
-	"strings"
 	"sync"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
@@ -395,62 +394,4 @@ func (p *Poller) applyObservation(ctx context.Context, gatewayID string, state *
 			}
 		}(slug)
 	}
-}
-
-type StoredHeartbeatSummary struct {
-	Status           string   `json:"status"`
-	MountedCustomers []string `json:"mountedCustomers"`
-	Version          string   `json:"version"`
-	OpenClawVersion  string   `json:"openclawVersion"`
-	StartedAt        *int64   `json:"startedAt"`
-	LastHeartbeatAt  *int64   `json:"lastHeartbeatAt"`
-}
-
-func HeartbeatReportIsRedundant(prev *StoredHeartbeatSummary, next GatewayHeartbeatRecord, nowMs int64, refreshIntervalMs int64) bool {
-	if prev == nil {
-		return false
-	}
-	if prev.Status != next.Status || prev.Version != next.Version || prev.OpenClawVersion != next.OpenClawVersion {
-		return false
-	}
-	if !int64PtrEqual(prev.StartedAt, next.StartedAt) {
-		return false
-	}
-	prevMounted := slices.Clone(prev.MountedCustomers)
-	nextMounted := slices.Clone(next.MountedCustomers)
-	slices.Sort(prevMounted)
-	slices.Sort(nextMounted)
-	if !slices.Equal(prevMounted, nextMounted) {
-		return false
-	}
-	if prev.LastHeartbeatAt == nil {
-		return false
-	}
-	if refreshIntervalMs > 0 && nowMs-*prev.LastHeartbeatAt >= refreshIntervalMs {
-		return false
-	}
-	return true
-}
-
-func int64PtrEqual(a, b *int64) bool {
-	if a == nil && b == nil {
-		return true
-	}
-	if a == nil || b == nil {
-		return false
-	}
-	return *a == *b
-}
-
-func ShouldRelocateOnHeartbeat(gatewayStatus string, lastHeartbeatAtMs, nowMs, unreachableAfterMs int64, activeMigration bool) bool {
-	if activeMigration || unreachableAfterMs <= 0 {
-		return false
-	}
-	if strings.EqualFold(gatewayStatus, "unreachable") {
-		return true
-	}
-	if lastHeartbeatAtMs <= 0 {
-		return false
-	}
-	return nowMs-lastHeartbeatAtMs >= unreachableAfterMs
 }

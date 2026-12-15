@@ -171,7 +171,6 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("POST /gateways/{id}/releases/{n}/rollback", handleRollbackGatewayRelease(&deps))
 	adminMux.HandleFunc("POST /gateways/{id}/recover-source", handleRecoverGatewaySource(&deps))
 	adminMux.HandleFunc("POST /gateways/{id}/recover-restore", handleRecoverGatewayRestore(&deps))
-	adminMux.HandleFunc("POST /rollouts", handleRollout(&deps))
 	adminMux.HandleFunc("GET /builds", handleListBuilds(&deps))
 	adminMux.HandleFunc("GET /release-status", handleReleaseStatus(&deps))
 	adminMux.HandleFunc("GET /gateway-releases/{sourceSha}", handleGetGatewayReleaseBySHA(&deps))

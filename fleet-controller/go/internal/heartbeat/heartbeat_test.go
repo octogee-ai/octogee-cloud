@@ -240,38 +240,6 @@ func TestPollerEvictionStreaksAndActiveMigrationGuard(t *testing.T) {
 	}
 }
 
-func TestHeartbeatRedundancyAndRelocationHelpers(t *testing.T) {
-	sa := int64(1000)
-	lh := int64(50_000)
-	prev := &StoredHeartbeatSummary{
-		Status:           "ready",
-		MountedCustomers: []string{"bob", "alice"},
-		Version:          "v1",
-		OpenClawVersion:  "oc1",
-		StartedAt:        &sa,
-		LastHeartbeatAt:  &lh,
-	}
-	next := GatewayHeartbeatRecord{
-		Status:           "ready",
-		MountedCustomers: []string{"alice", "bob"},
-		Version:          "v1",
-		OpenClawVersion:  "oc1",
-		StartedAt:        &sa,
-	}
-	if !HeartbeatReportIsRedundant(prev, next, 60_000, 30_000) {
-		t.Fatal("expected redundant heartbeat report within refresh window")
-	}
-	if HeartbeatReportIsRedundant(prev, next, 90_000, 30_000) {
-		t.Fatal("expected stale heartbeat report past refresh window not to be redundant")
-	}
-	if !ShouldRelocateOnHeartbeat("ready", 1000, 200_000, 180_000, false) {
-		t.Fatal("expected relocation when stale > 180s and no active migration")
-	}
-	if ShouldRelocateOnHeartbeat("unreachable", 1000, 200_000, 180_000, true) {
-		t.Fatal("expected no relocation while active migration running")
-	}
-}
-
 func TestPollerReadsAssignmentsOncePerTickAfterEveryObservation(t *testing.T) {
 	var mu sync.Mutex
 	fetched := 0
