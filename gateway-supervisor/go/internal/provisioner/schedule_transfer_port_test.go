@@ -422,3 +422,41 @@ func TestScheduleRestoreReportsEachFailedRecordAndWhetherARetryCanHelp(t *testin
 		}
 	}
 }
+
+func TestScheduleRestoreRefusesADisabledExistingJobOnlyWhenItsScratchIsKnownIncomplete(t *testing.T) {
+	key := "octogee:transfer:existing"
+	record := scheduleRow{"sourceJobId": "src", "agentId": aliceCoach, "scratch": "checkpoint",
+		"job": scheduleRow{"name": "Brief", "agentId": aliceCoach, "enabled": false, "declarationKey": key, "payload": scheduleRow{"kind": "agentTurn"}}}
+	for _, tc := range []struct {
+		name      string
+		scratch   scheduleRow
+		readErr   error
+		wantFail  bool
+		retryable bool
+	}{
+		{"scratch restored", scheduleRow{"content": "checkpoint", "revision": 1}, nil, false, false},
+		{"scratch missing", nil, nil, true, false},
+		{"scratch read timed out", nil, &OpenclawWireError{Code: "timeout", Message: "cron.scratch.get response timed out"}, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gw := newCronGateway(scheduleRow{"id": "other", "name": "Brief", "agentId": aliceCoach, "enabled": false, "declarationKey": key})
+			if tc.scratch != nil {
+				gw.scratch["other"] = tc.scratch
+			}
+			gw.failOn = func(method string, _ scheduleRow) error {
+				if method == "cron.scratch.get" {
+					return tc.readErr
+				}
+				return nil
+			}
+			code, out := newScheduleHarness(t, gw).send(scheduleRow{"op": "restore", "records": []any{record}})
+			failed := out["failed"].([]any)
+			if code != 200 || (len(failed) == 1) != tc.wantFail || out["created"] != float64(0) {
+				t.Fatalf("%d %v", code, out)
+			}
+			if tc.wantFail && asMap(failed[0])["retryable"] != tc.retryable {
+				t.Fatalf("failure %v, want retryable=%v", failed[0], tc.retryable)
+			}
+		})
+	}
+}

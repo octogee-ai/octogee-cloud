@@ -312,7 +312,10 @@ func (s *scheduleTransfer) restoreOne(row scheduleRow, reconcile bool) (bool, er
 			}
 		} else if has && exists["enabled"] == false {
 			current, err := s.scratch(jobText(exists, "id"))
-			if err != nil || current == nil || enabled {
+			if err != nil {
+				return false, err
+			}
+			if current == nil || enabled {
 				return false, schedulerRefusal("existing job is disabled with an incomplete scratch restore")
 			}
 		}
