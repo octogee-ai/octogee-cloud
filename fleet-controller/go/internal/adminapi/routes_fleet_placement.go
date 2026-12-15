@@ -386,6 +386,9 @@ func handleSharedPoolDesiredStatus(deps *ServerDeps) http.HandlerFunc {
 				if err := checkAssignmentCount(ctx, tx, gwID, body); err != nil {
 					return err
 				}
+				if err := refuseStatusDuringMove(ctx, tx, gwID, toStatus); err != nil {
+					return err
+				}
 				if decision == "cancel-drain" {
 					if err := protectNativeReturn(ctx, tx, gwID, "sourceGatewayId"); err != nil {
 						return err

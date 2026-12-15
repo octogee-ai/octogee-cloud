@@ -144,7 +144,16 @@ func (q peerRecovery) apply(ctx context.Context, tx *platformstate.Store, now in
 	return out, e
 }
 
+var (
+	moveEnds    = []string{"fromGatewayId", "toGatewayId", "sourceGatewayId", "targetGatewayId"}
+	moveTargets = []string{"toGatewayId", "targetGatewayId"}
+)
+
 func migrationInvolves(ctx context.Context, tx *platformstate.Store, id string) (bool, error) {
+	return migrationNames(ctx, tx, id, moveEnds)
+}
+
+func migrationNames(ctx context.Context, tx *platformstate.Store, id string, keys []string) (bool, error) {
 	ops, err := tx.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
 	if err != nil {
 		return false, err
@@ -154,7 +163,7 @@ func migrationInvolves(ctx context.Context, tx *platformstate.Store, id string) 
 			continue
 		}
 		for _, v := range []map[string]any{o.Input, o.UserMigrationV2} {
-			for _, key := range []string{"fromGatewayId", "toGatewayId", "sourceGatewayId", "targetGatewayId"} {
+			for _, key := range keys {
 				if v[key] == id {
 					return true, nil
 				}
@@ -162,6 +171,18 @@ func migrationInvolves(ctx context.Context, tx *platformstate.Store, id string) 
 		}
 	}
 	return false, nil
+}
+
+func refuseStatusDuringMove(ctx context.Context, tx *platformstate.Store, id, status string) error {
+	keys := map[string][]string{"paused": moveEnds, "draining": moveTargets}[status]
+	if keys == nil {
+		return nil
+	}
+	moving, err := migrationNames(ctx, tx, id, keys)
+	if err != nil || !moving {
+		return err
+	}
+	return sharedRefusal("migration-in-flight", "an active migration involves the gateway")
 }
 
 func refuseSharedReleaseDuringMove(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot) error {
