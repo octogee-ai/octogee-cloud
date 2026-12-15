@@ -115,7 +115,11 @@ func TestPostgresRetryOperatorRebind(t *testing.T) {
 	f.check(db.FleetRegistry.Patch(ctx, source, row{"openclawHealthyBuild": strings.Repeat("c", 40)}, nil))
 	request("stale-source", true, 409)
 	f.check(db.FleetRegistry.Patch(ctx, source, row{"openclawHealthyBuild": sha}, nil))
+	request("operator-preview", true, 200)
+	// The product controller releases inactive operator holds on Shared.
+	f.check(db.Users.Patch(ctx, uid, row{"openclaw": row{"managedBy": "cowboy"}}, nil))
 	f.check(db.Journal.PatchOperation(ctx, op, row{"steps": steps[:2]}, nil))
+	request("incomplete-rollback", false, 409)
 	request("retry", true, 409)
 	f.check(db.Journal.PatchOperation(ctx, op, row{"steps": steps}, nil))
 	f.check(db.Journal.PatchOperation(ctx, prior, row{"status": "failed"}, nil))
@@ -127,7 +131,7 @@ func TestPostgresRetryOperatorRebind(t *testing.T) {
 	boot["instanceId"] = "123"
 	f.check(db.FleetRegistry.Patch(ctx, target, row{"vmBootRecovery": boot}, nil))
 	request("retry", true, 200)
-	if operation(op).SupersededBy != nil {
+	if operation(op).SupersededBy != nil || user().OpenClaw.ManagedBy != "cowboy" {
 		t.Fatal("preview changed original move")
 	}
 	from, epoch := source, 1
@@ -137,12 +141,12 @@ func TestPostgresRetryOperatorRebind(t *testing.T) {
 	request("different", false, 409)
 	id := asString(operation(op).SupersededBy["operationId"])
 	current := user()
-	if id == "" || id == op || rebuildMap(current.Home.HomeMigration["preparedFor"])["operatorMoveId"] != id || current.Fences.PendingNativeSchedulerRetirement["returnOperationId"] != prior {
+	if current.OpenClaw.ManagedBy != "operator" || current.Gateway.GatewayID != source || id == "" || id == op || rebuildMap(current.Home.HomeMigration["preparedFor"])["operatorMoveId"] != id || current.Fences.PendingNativeSchedulerRetirement["returnOperationId"] != prior {
 		t.Fatal("retry lost ownership or scheduler evidence")
 	}
 	moves, e := db.Journal.ListOperationsForUID(ctx, uid, "migrate-user", []string{"pending", "running"})
 	f.check(e)
-	if len(moves) != 1 || moves[0].ID != id || moves[0].Input["retryOf"] != op || moves[0].Input["source"] != "operator-isolated-gateway" {
+	if len(moves) != 1 || moves[0].ID != id || moves[0].Input["previousManager"] != "cowboy" || moves[0].Input["retryOf"] != op || moves[0].Input["source"] != "operator-isolated-gateway" {
 		t.Fatal("expected exactly one operator retry")
 	}
 

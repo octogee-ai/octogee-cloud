@@ -12,7 +12,7 @@ import (
 )
 
 // Called inside the ordinary audited user migrate transaction after both
-// endpoints, allocation, sole serving assignment and operator ownership checks.
+// endpoints, allocation, sole serving assignment and owner checks.
 func retryOperatorRebind(ctx context.Context, tx *platformstate.Store, u platformstate.PlatformUserRecord, source, target platformstate.GatewayRoot, epoch int, actor string, now int64, dry bool) (string, error) {
 	refuse := func(reason string) (string, error) {
 		return "", leaseConflict("operator rebind retry refused: " + reason)
@@ -49,6 +49,14 @@ func retryOperatorRebind(ctx context.Context, tx *platformstate.Store, u platfor
 	if err != nil {
 		return "", err
 	}
+	// The product controller releases a hold once a rollback leaves its
+	// owner on Shared with no pending operations. Validate the proposed
+	// hold on this value copy. Only commit it together with the new move.
+	previousManager := u.OpenClaw.ManagedBy
+	if previousManager != "operator" && previousManager != "cowboy" {
+		return refuse("unexpected owner management")
+	}
+	u.OpenClaw.ManagedBy = "operator"
 	if err := migration.VerifyOperatorRebindRollback(ctx, tx, u, source, target, epoch, old, now); err != nil {
 		return refuse("original return or pre-copy rollback not verified")
 	}
@@ -110,6 +118,7 @@ func retryOperatorRebind(ctx context.Context, tx *platformstate.Store, u platfor
 	// ID. Keep it intact and bind a single new operator move to this home.
 	input := maps.Clone(old.Input)
 	input["retryOf"] = old.ID
+	input["previousManager"] = previousManager
 	id, err := tx.Journal.EnqueueOperation(ctx, map[string]any{"kind": "migrate-user", "status": "pending", "origin": "operator", "createdBy": actor, "createdAt": now, "gatewayId": target.GatewayID, "inputUid": u.UID, "input": input, "steps": []any{}})
 	if err != nil {
 		return "", err
@@ -119,7 +128,7 @@ func retryOperatorRebind(ctx context.Context, tx *platformstate.Store, u platfor
 		return "", err
 	}
 	prepared["operatorMoveId"] = id
-	if err := tx.Users.Patch(ctx, u.UID, map[string]any{"home": map[string]any{"homeMigration": home}}, &platformstate.UserFence{Revision: u.Revision}); err != nil {
+	if err := tx.Users.Patch(ctx, u.UID, map[string]any{"openclaw": map[string]any{"managedBy": "operator"}, "home": map[string]any{"homeMigration": home}}, &platformstate.UserFence{Revision: u.Revision}); err != nil {
 		return "", err
 	}
 	return id, nil

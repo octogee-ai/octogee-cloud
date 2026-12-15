@@ -395,6 +395,7 @@ func handleMigrateUser(deps *ServerDeps) http.HandlerFunc {
 		// as observed state, not as part of the caller's mutation fingerprint.
 		before := map[string]any{"gatewayId": fromGw}
 		if user != nil && user.Fences.PendingNativeSchedulerRetirement != nil && root.GatewayClass == "isolated" {
+			before["managedBy"] = user.OpenClaw.ManagedBy
 			before["retryOf"] = asString(rebuildMap(user.Home.HomeMigration["preparedFor"])["operatorMoveId"])
 		}
 		input := MutationInput{
@@ -440,7 +441,10 @@ func handleMigrateUser(deps *ServerDeps) http.HandlerFunc {
 						if r.Allocation.EphemeralHomeGiB != nil {
 							return leaseConflict("diskless home requires a placement migration")
 						}
-						if owner.OpenClaw.ManagedBy != "operator" || !strings.HasPrefix(r.Allocation.LeaseID, "operator-") || len(owner.ActivationLease) > 0 && (owner.ActivationLease["status"] != "parked" || owner.ActivationLease["pendingDemand"] != nil) {
+						// Shared can release the original operator hold after rollback.
+						// Only the verified rebind path below can reacquire it.
+						rebind := r == target && owner.Fences.PendingNativeSchedulerRetirement != nil && owner.OpenClaw.ManagedBy == "cowboy"
+						if (owner.OpenClaw.ManagedBy != "operator" && !rebind) || !strings.HasPrefix(r.Allocation.LeaseID, "operator-") || len(owner.ActivationLease) > 0 && (owner.ActivationLease["status"] != "parked" || owner.ActivationLease["pendingDemand"] != nil) {
 							return leaseConflict("active lease requires a placement migration")
 						}
 					}
