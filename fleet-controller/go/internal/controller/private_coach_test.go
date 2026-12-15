@@ -2,6 +2,7 @@ package controller
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -59,7 +60,10 @@ func TestPrivateCoachCompatibility(t *testing.T) {
 			})}
 			state := migration.MoveState{Request: migration.HandoffRequest{UID: "uid", Slug: "alice", From: "shared", To: "builder"}}
 			err := checkPrivateCoach(t.Context(), client, state, src, dst, func() (bool, error) { return tc.eligible, nil })
-			if (err != nil) != tc.wait || err != nil && err != errPrivateCoachPending || calls != tc.calls {
+			if err != nil && tc.wait && tc.to == nil && tc.calls == 2 && failureMessage("migrate-user", err) != errPrivateCoachLegacyTarget.Error() {
+				t.Fatal("missing legacy target diagnostic")
+			}
+			if (err != nil) != tc.wait || err != nil && !errors.Is(err, errPrivateCoachPending) || calls != tc.calls {
 				t.Fatalf("got %d calls and %v", calls, err)
 			}
 		})

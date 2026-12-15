@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/usersnapshot"
@@ -11,6 +12,8 @@ import (
 )
 
 var errPrivateCoachPending = errors.New("gateway compatibility pending: status 503: private project agent workspace unconfirmed")
+
+var errPrivateCoachLegacyTarget = fmt.Errorf("%w: target lacks workspace capability", errPrivateCoachPending)
 
 func (d *deploymentReconciler) privateCoachCompatibility(ctx context.Context, state migration.MoveState, src, dst surge.SurgePod) error {
 	return checkPrivateCoach(ctx, d.surge, state, src, dst, func() (bool, error) {
@@ -68,8 +71,11 @@ func checkPrivateCoach(ctx context.Context, client *surge.SurgeRuntimeClient, st
 	// Either boolean proves the target understands private workspaces. An older
 	// supervisor omits the field entirely.
 	target, err := client.ReadPrivateCoach(ctx, dst, req.To, req.Slug)
-	if err != nil || target == nil {
+	if err != nil {
 		return errPrivateCoachPending
+	}
+	if target == nil {
+		return errPrivateCoachLegacyTarget
 	}
 	return nil
 }

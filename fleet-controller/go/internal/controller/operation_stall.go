@@ -84,6 +84,9 @@ func repeatedFailures(op platformstate.OperationRecord) operationStall {
 }
 
 func failureMessage(kind string, cause error) string {
+	if kind == "migrate-user" && errors.Is(cause, errPrivateCoachLegacyTarget) {
+		return errPrivateCoachLegacyTarget.Error()
+	}
 	if kind == "migrate-user" && errors.Is(cause, errPrivateCoachPending) {
 		return errPrivateCoachPending.Error()
 	}
@@ -241,9 +244,6 @@ func (d *deploymentReconciler) observeStalls(ctx context.Context, metrics *admin
 				continue
 			}
 			s := repeatedFailures(op)
-			if op.Kind == "migrate-user" && s.cause == errPrivateCoachPending.Error() {
-				continue
-			}
 			since := observedSince(op)
 			if s.stalled == 0 && (op.Kind == "rollout" || op.Kind == "migrate-user") && since > 0 && now-since >= stallInterval && op.Status == "running" && value(op.WaitingOn) != "builder-idle" {
 				s.queued = queuedBehind(op, active)
