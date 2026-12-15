@@ -301,6 +301,29 @@ func (a *isolatedActivation) served() (string, bool) {
 	return "", false
 }
 
+func (a *isolatedActivation) acceptsReturn(t *testing.T) {
+	ctx := t.Context()
+	lease := "lease"
+	u, err := a.db.Users.Get(ctx, a.uid)
+	a.check(err)
+	next := map[string]any{}
+	for k, v := range u.ActivationLease {
+		next[k] = v
+	}
+	next["status"], next["returnOperationId"] = "returning", fmt.Sprintf("builder-return-%s-g1", a.to)
+	a.check(a.db.Users.SetActivationLease(ctx, a.uid, next, platformstate.ActivationLeaseFence{HasLeaseID: true, LeaseID: &lease, Statuses: []string{"active"}}))
+	now := time.Now().UnixMilli()
+	a.check(a.db.FleetRegistry.Patch(ctx, a.from, map[string]any{"heartbeat": map[string]any{"lastHeartbeatAt": now, "status": "ready"}, "kubernetes": map[string]any{"status": "ready", "observedAt": now, "totalPods": 1, "readyPods": 1}}, nil))
+	req := httptest.NewRequest("POST", "/api/admin/users/"+a.uid+"/placement-migrations?dryRun=true", strings.NewReader(fmt.Sprintf(`{"operationId":"builder-return-%s-g1","slug":%q,"fromGatewayId":%q,"toGatewayId":%q,"expectedTargetUsersAtMost":100,"source":"builder-activation-lease"}`, a.to, a.slug, a.to, a.from)))
+	req.Header.Set("X-Internal-Service-Key", "fixture")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	adminapi.NewServer(adminapi.ServerDeps{Store: a.db, InternalServiceKey: "fixture", Now: time.Now}).Handler().ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatal("a return for the user was refused", rec.Code, rec.Body.String())
+	}
+}
+
 func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
@@ -535,21 +558,49 @@ func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
 			}
 		})
 	}
-	t.Run("an activation whose shared source pod is replaced after the commit does not roll back", func(t *testing.T) {
-		a := newIsolatedActivation(t, db, 14, "cluster")
-		d := &deploymentReconciler{store: db, now: a.now}
-		a.stopCommit = true
-		if err := a.tick(d, a.move("fleet", isolatedPod("dst", "10.0.0.2"))); !errors.Is(err, errStopMove) {
-			t.Fatal("the move did not reach the commit", err)
-		}
-		last := a.drive(t, d, a.moveFrom("fleet", rebuilt, isolatedPod("dst", "10.0.0.2")), time.Hour)
-		op := a.load()
-		dst, err := db.Gateways.GetAssignment(ctx, a.to, a.uid)
-		check(err)
-		if op.Status != "running" || last == nil || last.Error() != "migration checkpoint mismatch" || op.CutoverCommittedAt == nil || op.RolledBack != nil || dst == nil || dst.State != "serving" || a.sends["resume@10.0.0.3"] != 0 || a.sends["unmount-"+a.from+"@10.0.0.3"] != 0 {
-			t.Fatal("a committed activation rolled back", op.Status, last, a.sends)
-		}
-	})
+	for i, runtime := range []string{"cluster", "gce-vm"} {
+		t.Run("a committed activation to a "+runtime+" target finishes after its shared source pod is replaced", func(t *testing.T) {
+			a := newIsolatedActivation(t, db, 14+i, runtime)
+			d := &deploymentReconciler{store: db, now: a.now}
+			a.stopCommit = true
+			if err := a.tick(d, a.move("fleet", isolatedPod("dst", "10.0.0.2"))); !errors.Is(err, errStopMove) {
+				t.Fatal("the move did not reach the commit", err)
+			}
+			testPlacementVerb(t, db, a.uid, "activation-lease/advance", `{"leaseId":"lease","generation":1,"fromStatus":"activating","toStatus":"active"}`)
+			before := map[string]int{}
+			for call, n := range a.sends {
+				before[call] = n
+			}
+			last := a.drive(t, d, a.moveFrom("fleet", rebuilt, isolatedPod("dst", "10.0.0.2")), time.Hour)
+			op := a.load()
+			user, err := db.Users.Get(ctx, a.uid)
+			check(err)
+			src, err := db.Gateways.GetAssignment(ctx, a.from, a.uid)
+			check(err)
+			dst, err := db.Gateways.GetAssignment(ctx, a.to, a.uid)
+			check(err)
+			transfer, err := db.ScheduleTransfers.Get(ctx, a.uid, "mig-"+a.id)
+			check(err)
+			if op.Status != "succeeded" || op.CutoverCommittedAt == nil || op.RolledBack == nil || *op.RolledBack {
+				t.Fatal("the committed activation did not finish", op.Status, last)
+			}
+			if src != nil || dst == nil || dst.State != "serving" || user.Fences.Migration != nil || user.Gateway.GatewayID != a.to || user.ActivationLease["status"] != "active" {
+				t.Fatal("the user is not serving on the isolated gateway", src, dst, user.Fences.Migration, user.ActivationLease["status"])
+			}
+			if transfer == nil || transfer.RestoredTo != a.to || a.sends["restore@10.0.0.2"] != 1 || a.sends["restore"] != 1 {
+				t.Fatal("schedules were not restored once on the target", transfer, a.sends)
+			}
+			for call, n := range a.sends {
+				if strings.HasSuffix(call, "@10.0.0.3") && call != "unmount-"+a.from+"@10.0.0.3" || strings.HasSuffix(call, "@10.0.0.1") && n != before[call] {
+					t.Fatal("the move expected more from the replaced source than a rebuilt pod answers", call, a.sends)
+				}
+			}
+			if a.sends["unmount-"+a.from+"@10.0.0.3"] != 1 {
+				t.Fatal("the rebuilt source was not asked to release the user", a.sends)
+			}
+			a.acceptsReturn(t)
+		})
+	}
 	t.Run("an activation to a virtual machine whose endpoint changes before the commit does not roll back", func(t *testing.T) {
 		a := newIsolatedActivation(t, db, 6, "gce-vm")
 		d := &deploymentReconciler{store: db, now: a.now}
@@ -576,7 +627,7 @@ func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
 		check(err)
 		src, err := db.Gateways.GetAssignment(ctx, a.from, a.uid)
 		check(err)
-		if op.CutoverCommittedAt == nil || op.RolledBack != nil || dst == nil || dst.State != "serving" || src != nil || a.sends["resume@10.0.0.1"] != 0 || a.sends["unmount-"+a.to+"@10.0.0.4"] != 0 {
+		if op.Status != "running" || last == nil || last.Error() != "migration checkpoint mismatch" || op.CutoverCommittedAt == nil || op.RolledBack != nil || dst == nil || dst.State != "serving" || src != nil || a.sends["resume@10.0.0.1"] != 0 || a.sends["unmount-"+a.to+"@10.0.0.4"] != 0 {
 			t.Fatal("a committed activation rolled back", op.Status, last, a.sends)
 		}
 	})
