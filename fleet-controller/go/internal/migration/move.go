@@ -121,7 +121,7 @@ func (m *moveSession) read(ctx context.Context, tx *platformstate.Store) error {
 			if err != nil {
 				return err
 			}
-			if !completedTask(task, s.Request, mode) {
+			if !completedTask(task, s.Request) {
 				return errors.New("source drain lost transfer evidence")
 			}
 		}
@@ -360,7 +360,7 @@ func (m *moveSession) transfer(ctx context.Context, mode string) error {
 	if err != nil {
 		return err
 	}
-	if completedTask(task, in, mode) {
+	if completedTask(task, in) {
 		return nil
 	}
 	w.Check = func(ctx context.Context, _ HandoffRequest) error { return m.check(ctx) }
