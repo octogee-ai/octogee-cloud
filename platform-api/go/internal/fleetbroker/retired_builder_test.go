@@ -71,27 +71,38 @@ func retainedFixture(legacy bool) (*retirementStore, middleware.BoundTenant) {
 
 func TestCompletedBuilderTarget(t *testing.T) {
 	const prior = "mig-builder-activate-gw1-g2"
+	const returned = "mig-builder-return-gw1-g2"
 	check := func(t *testing.T, s *retirementStore, b middleware.BoundTenant, terminal string, want bool) {
 		t.Helper()
 		body := fmt.Sprintf(`{"nativeBoot":true,"completedTargetMigrationId":%q}`, terminal)
 		id := asObject(postFleet(t, FleetDeps{Store: s}, b, "/builder-identity", body, 200)["identity"])
-		if id["bootMode"] != "prelaunch" || want && id["retiredTargetMigrationId"] != prior || !want && id["retiredTargetMigrationId"] != nil {
+		if id["bootMode"] != "prelaunch" || want && id["retiredTargetMigrationId"] != terminal || !want && id["retiredTargetMigrationId"] != nil {
 			t.Fatalf("unexpected identity %v", id)
 		}
 	}
 	for _, legacy := range []bool{false, true} {
 		s, b := retainedFixture(legacy)
 		check(t, s, b, prior, true)
+		check(t, s, b, returned, true)
 		check(t, s, b, "mig-builder-activate-gw1-g3", false)
 		check(t, s, b, "mig-builder-activate-gw1-g1", false)
+		check(t, s, b, "mig-builder-return-gw1-g1", false)
+		check(t, s, b, "mig-builder-return-gw1-g3", false)
+		check(t, s, b, "mig-builder-return-other-g2", false)
 		s.users["u1"].ActivationLease = nil
 		s.ops[4] = platformstate.OperationRecord{ID: "prewarm", InputUID: &b.OwnerUID, GatewayID: &b.GatewayID, Kind: "prewarm-gateway", Status: "running", Input: map[string]any{"uid": b.OwnerUID, "generation": 3}, Output: map[string]any{"prewarmState": "booting", "release": 1, "sourceGatewayId": "shared-c", "sourceAssignmentEpoch": 9, "previousInstanceId": "123"}}
 		check(t, s, b, prior, true)
+		check(t, s, b, returned, true)
 		s.ops[4].Output["previousInstanceId"] = "other"
 		check(t, s, b, prior, false)
+		check(t, s, b, returned, false)
 	}
 	for name, change := range map[string]func(*retirementStore){
-		"mismatched home": func(s *retirementStore) { s.users["u1"].Home.HomeDisk["id"] = "999" },
+		"return id in activation ack": func(s *retirementStore) {
+			asObject(s.ops[0].SchedulerHandoff["builderAcknowledgment"])["migrationId"] = returned
+		},
+		"different return operation": func(s *retirementStore) { s.ops[1].ID = "builder-return-gw1-g1" },
+		"mismatched home":            func(s *retirementStore) { s.users["u1"].Home.HomeDisk["id"] = "999" },
 		"activation owner": func(s *retirementStore) {
 			asObject(s.ops[0].SchedulerHandoff["builderAcknowledgment"])["uid"] = "other"
 		},
@@ -114,9 +125,15 @@ func TestCompletedBuilderTarget(t *testing.T) {
 			s.assignments["shared-c"][0].Epoch = 10
 		},
 	} {
-		t.Run(name, func(t *testing.T) { s, b := retainedFixture(true); change(s); check(t, s, b, prior, false) })
+		t.Run(name, func(t *testing.T) {
+			s, b := retainedFixture(true)
+			change(s)
+			check(t, s, b, prior, false)
+			check(t, s, b, returned, false)
+		})
 	}
 	s, b := retainedFixture(false)
 	s.ops[1].Output["sourcePodUid"] = "another"
 	check(t, s, b, prior, false)
+	check(t, s, b, returned, false)
 }

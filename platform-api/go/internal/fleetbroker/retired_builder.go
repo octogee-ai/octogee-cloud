@@ -27,7 +27,10 @@ func retiredBuilderTarget(ctx context.Context, tx FleetBrokerStore, b middleware
 		return false, nil
 	}
 	suffix := fmt.Sprintf("%s-g%d", root.GatewayID, a.Generation-1)
-	if terminal != "mig-builder-activate-"+suffix {
+	// A retained VM may have held its process for the return, replacing
+	// the activation marker. Both receipts require the same committed pair.
+	activationID, returnID := "builder-activate-"+suffix, "builder-return-"+suffix
+	if terminal != "mig-"+activationID && terminal != "mig-"+returnID {
 		return false, nil
 	}
 	u, err := tx.GetUser(ctx, b.OwnerUID)
@@ -47,9 +50,9 @@ func retiredBuilderTarget(ctx context.Context, tx FleetBrokerStore, b middleware
 	for i := range ops {
 		op := &ops[i]
 		switch op.ID {
-		case "builder-activate-" + suffix:
+		case activationID:
 			activation = op
-		case "builder-return-" + suffix:
+		case returnID:
 			returned = op
 		}
 		if op.Status == "pending" || op.Status == "running" {
@@ -82,7 +85,7 @@ func retiredBuilderTarget(ctx context.Context, tx FleetBrokerStore, b middleware
 	}
 	ack := asObject(activation.SchedulerHandoff["builderAcknowledgment"])
 	epoch, ok := integer(ack["sourceEpoch"])
-	if !ok || epoch < 0 || ack["migrationId"] != terminal || ack["uid"] != u.UID || ack["slug"] != str(u.Slug) || ack["targetPodUid"] != b.PodName ||
+	if !ok || epoch < 0 || ack["migrationId"] != "mig-"+activation.ID || ack["uid"] != u.UID || ack["slug"] != str(u.Slug) || ack["targetPodUid"] != b.PodName ||
 		ack["sourceGatewayId"] != activation.Input["fromGatewayId"] || ack["gatewayId"] != root.GatewayID ||
 		!sameInt(ack["claimStartedAt"], *activation.StartedAt) || stringField(ack, "transferAttemptId") == "" || !commitSHA.MatchString(stringField(ack, "systemConfigCommit")) ||
 		!flushedEpoch(returned, epoch+1) {
