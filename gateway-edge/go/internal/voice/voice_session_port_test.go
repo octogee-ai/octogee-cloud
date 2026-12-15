@@ -303,6 +303,7 @@ func (b *fallbackBroker) ArchiveCall(_ context.Context, _, sessionID string, ent
 	defer b.mu.Unlock()
 	b.journal = append(b.journal, "archive:"+sessionID)
 	b.archived = append([]VoiceArchiveEntry(nil), entries...)
+	b.archTime = time.Now()
 	if truncated {
 		b.journal = append(b.journal, "truncated")
 	}
