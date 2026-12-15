@@ -160,13 +160,38 @@ const (
 	schedulerAbortedOperationMessage = "Cron migration already aborted"
 )
 
-func noStagedRestore(err error) bool {
-	return strings.Contains(err.Error(), schedulerMissingOperationMessage) || strings.Contains(err.Error(), schedulerAbortedOperationMessage)
+// An aborted operation is terminal in OpenClaw. Follow its deterministic
+// successor on the next audit so a restart can rediscover staged jobs. Only
+// advance on a confirmed abort, never on a timeout or a busy scheduler.
+type restoreAttempt struct {
+	id       string
+	resolved bool
 }
 
 func activateStagedRestore(ctx context.Context, deps ScheduleObserverDeps, owner scheduleOwner, settled *settledOwners) bool {
-	res, err := deps.RPC.SchedulerMigration(ctx, map[string]any{"operationId": restoreOperationID(owner.UID), "phase": "activate"})
-	if drained, _ := res["drained"].(bool); err == nil && drained || err != nil && noStagedRestore(err) {
+	attempt := settled.restores[owner.UID]
+	if attempt.resolved {
+		return true
+	}
+	if attempt.id == "" {
+		attempt.id = restoreOperationID(owner.UID)
+	}
+	res, err := deps.RPC.SchedulerMigration(ctx, map[string]any{"operationId": attempt.id, "phase": "activate"})
+	if err != nil && strings.Contains(err.Error(), schedulerAbortedOperationMessage) {
+		settled.restores[owner.UID] = restoreAttempt{id: restoreOperationID(owner.UID + "\x00" + attempt.id)}
+		delete(settled.owners, owner.UID)
+		return false
+	}
+	drained, _ := res["drained"].(bool)
+	if err == nil && drained || err != nil && strings.Contains(err.Error(), schedulerMissingOperationMessage) {
+		attempt.resolved = true
+		settled.restores[owner.UID] = attempt
+		if last, ok := settled.owners[owner.UID]; err == nil && ok && last.generation == settled.generation {
+			// Recheck immediately, but never stage twice after a confirmed
+			// activation in the same generation. OpenClaw can also return
+			// success here for an older, already activated operation.
+			settled.owners[owner.UID] = settledCapture{generation: settled.generation}
+		}
 		delete(settled.logged, "restore:"+owner.UID)
 		return true
 	}
@@ -180,12 +205,15 @@ func activateStagedRestore(ctx context.Context, deps ScheduleObserverDeps, owner
 	return false
 }
 
-func restoreRecordedSchedules(ctx context.Context, deps ScheduleObserverDeps, owner scheduleOwner) error {
+func restoreRecordedSchedules(ctx context.Context, deps ScheduleObserverDeps, owner scheduleOwner, settled *settledOwners) error {
 	snapshot, err := deps.Broker.RecordedSchedules(ctx, owner.UID, owner.AssignmentEpoch)
 	if err != nil {
 		return err
 	}
-	operationID := restoreOperationID(owner.UID)
+	operationID := settled.restores[owner.UID].id
+	// A lost stage or activation response can leave held jobs visible in a
+	// checkpoint. Probe the operation before allowing the next report.
+	settled.restores[owner.UID] = restoreAttempt{id: operationID}
 	snapshot["operationId"] = operationID
 	agentIDs := snapshot["agentIds"]
 	staged, err := deps.RPC.SchedulerMigration(ctx, map[string]any{"operationId": operationID, "phase": "stage", "agentIds": agentIDs, "snapshot": snapshot})
@@ -196,26 +224,28 @@ func restoreRecordedSchedules(ctx context.Context, deps ScheduleObserverDeps, ow
 		return errors.New("scheduler did not stage the recorded schedules")
 	}
 	activated, err := deps.RPC.SchedulerMigration(ctx, map[string]any{"operationId": operationID, "phase": "activate", "agentIds": agentIDs})
-	if drained, _ := activated["drained"].(bool); err == nil && drained {
-		return nil
+	if err != nil {
+		return err
 	}
-	if err == nil {
-		err = errors.New("scheduler did not activate the recorded schedules")
+	if drained, _ := activated["drained"].(bool); !drained {
+		return errors.New("scheduler did not activate the recorded schedules")
 	}
-	if _, abortErr := deps.RPC.SchedulerMigration(ctx, map[string]any{"operationId": operationID, "phase": "abort", "agentIds": agentIDs}); abortErr != nil {
-		return errors.Join(err, abortErr)
-	}
-	return err
+	settled.restores[owner.UID] = restoreAttempt{id: operationID, resolved: true}
+	return nil
 }
 
-func recoverRecordedSchedules(ctx context.Context, deps ScheduleObserverDeps, owner scheduleOwner) bool {
-	err := restoreRecordedSchedules(ctx, deps, owner)
+func recoverRecordedSchedules(ctx context.Context, deps ScheduleObserverDeps, owner scheduleOwner, settled *settledOwners, retries int) bool {
+	err := restoreRecordedSchedules(ctx, deps, owner, settled)
 	if err == nil {
 		deps.Log("[gateway-schedules] restored recorded schedules for " + owner.Slug)
 		var done bool
 		if done, err = captureScheduleOwner(ctx, deps, owner); err == nil {
 			return done
 		}
+	} else if retries < len(restoreBackoff) && retryableScheduleRestore(err) {
+		// The next audit probes an uncertain stage first. Only a missing
+		// operation and a fresh missing-jobs checkpoint permit restaging.
+		settled.owners[owner.UID] = settledCapture{generation: settled.generation, at: time.Now(), retry: retries + 1}
 	}
 	deps.Log(fmt.Sprintf("[gateway-schedules] schedule restore failed for %s: %v", owner.Slug, err))
 	return false
@@ -223,16 +253,31 @@ func recoverRecordedSchedules(ctx context.Context, deps ScheduleObserverDeps, ow
 
 const settledOwnerRecheck = 10 * time.Minute
 
+var restoreBackoff = [...]time.Duration{30 * time.Second, time.Minute, 2 * time.Minute}
+
+func retryableScheduleRestore(err error) bool {
+	var brokerErr *fleetbroker.HTTPError
+	if errors.As(err, &brokerErr) {
+		return brokerErr.Status >= 500 || brokerErr.Status == http.StatusTooManyRequests || brokerErr.Status == http.StatusRequestTimeout
+	}
+	return !strings.Contains(err.Error(), "Cron migration target job conflict")
+}
+
 type settledCapture struct {
 	generation uint64
 	at         time.Time
+	retry      int // one-based index into restoreBackoff, zero after settlement or exhaustion
+}
+
+func newSettledOwners() settledOwners {
+	return settledOwners{owners: map[string]settledCapture{}, logged: map[string]bool{}, restores: map[string]restoreAttempt{}}
 }
 
 type settledOwners struct {
 	generation uint64
 	owners     map[string]settledCapture
 	logged     map[string]bool
-	resolved   map[string]bool
+	restores   map[string]restoreAttempt
 }
 
 func checkpointGatewaySchedules(ctx context.Context, deps ScheduleObserverDeps, requireSlug string, settled *settledOwners) error {
@@ -259,31 +304,35 @@ func checkpointGatewaySchedules(ctx context.Context, deps ScheduleObserverDeps, 
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		firstThisGeneration := true
+		restoreDue, retries := true, 0
 		if settled != nil {
-			last, ok := settled.owners[owner.UID]
-			if ok && last.generation == settled.generation && time.Since(last.at) < settledOwnerRecheck {
+			if !activateStagedRestore(ctx, deps, owner, settled) {
 				continue
 			}
-			firstThisGeneration = !ok || last.generation != settled.generation
-			if !settled.resolved[owner.UID] {
-				if !activateStagedRestore(ctx, deps, owner, settled) {
+			last, ok := settled.owners[owner.UID]
+			if ok && last.generation == settled.generation {
+				retries = last.retry
+				restoreDue = retries > 0
+				wait := settledOwnerRecheck
+				if restoreDue {
+					wait = restoreBackoff[retries-1]
+				}
+				if time.Since(last.at) < wait {
 					continue
 				}
-				settled.resolved[owner.UID] = true
 			}
 		}
 		done, err := captureScheduleOwner(ctx, deps, owner)
 		if err == nil {
 			if done && settled != nil {
-				settled.owners[owner.UID] = settledCapture{settled.generation, time.Now()}
+				settled.owners[owner.UID] = settledCapture{generation: settled.generation, at: time.Now()}
 				delete(settled.logged, owner.UID)
 			}
 			continue
 		}
 		if settled != nil && missingRecordedJobs(err) {
-			settled.owners[owner.UID] = settledCapture{settled.generation, time.Now()}
-			if firstThisGeneration && recoverRecordedSchedules(ctx, deps, owner) {
+			settled.owners[owner.UID] = settledCapture{generation: settled.generation, at: time.Now()}
+			if restoreDue && recoverRecordedSchedules(ctx, deps, owner, settled, retries) {
 				delete(settled.logged, owner.UID)
 				continue
 			}
@@ -322,7 +371,7 @@ func StartGatewayScheduleObserver(ctx context.Context, deps ScheduleObserverDeps
 		deps:    deps,
 		ctx:     obsCtx,
 		cancel:  cancel,
-		settled: settledOwners{owners: map[string]settledCapture{}, logged: map[string]bool{}, resolved: map[string]bool{}},
+		settled: newSettledOwners(),
 	}
 	obs.wg.Add(2)
 	go obs.runAuditLoop(auditInterval)
