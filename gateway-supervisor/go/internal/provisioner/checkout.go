@@ -522,6 +522,9 @@ func (l *LifecycleService) checkoutSizeLimit() int64 {
 }
 
 func (l *LifecycleService) adoptGithubCheckout(slug, dir, target, remote string, receipt []byte) error {
+	if !l.Isolated || l.BuilderSlug != slug {
+		return fmt.Errorf("%w: GitHub checkout requires the configured owner", errCheckoutNotAdopted)
+	}
 	lease, err := workspacelease.Acquire(dir, l.CustomersDir)
 	if err != nil {
 		return fmt.Errorf("%w: %v", errCheckoutNotAdopted, err)

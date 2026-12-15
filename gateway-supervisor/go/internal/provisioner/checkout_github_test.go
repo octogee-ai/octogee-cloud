@@ -338,3 +338,18 @@ func TestGithubCheckoutWithALargeWorkTreeIsAdoptedInPlace(t *testing.T) {
 	}
 	g.assertCanonical(t, "app")
 }
+
+func TestSharedGatewayNeverAdoptsAGithubCheckout(t *testing.T) {
+	g := newGithubFixture(t)
+	g.localClone(t, "https://github.com/Octo-Org/app.git")
+	g.l.Isolated = false
+	g.mount(t)
+	g.assertProjectFailed(t, "configured owner")
+	g.assertUnadopted(t)
+	if _, err := os.Lstat(g.l.metadataPath("alice", "app") + trustReceiptSuffix); !os.IsNotExist(err) {
+		t.Fatal("shared gateway wrote a trust receipt")
+	}
+	if g.calls.Load() != 0 {
+		t.Fatal("shared gateway called the GitHub broker")
+	}
+}
