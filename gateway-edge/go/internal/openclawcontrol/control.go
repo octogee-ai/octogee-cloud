@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/jstext"
@@ -810,6 +811,7 @@ var (
 	dynamicWorkboardRe = regexp.MustCompile(`(?i)^/workboard/[A-Za-z0-9][A-Za-z0-9._~:%-]{0,511}$`)
 	dynamicMemoryRe    = regexp.MustCompile(`(?i)^/settings/memory/(?:memories|dreams|settings)$`)
 	sessionRouteRe     = regexp.MustCompile(`^/(?:chat|dashboard)/([A-Za-z0-9][A-Za-z0-9._~-]{0,511})/(.+)$`)
+	sessionSegmentRe   = regexp.MustCompile(`^[A-Za-z0-9._~:%-]{1,512}$`)
 	launchTicketRe     = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 	dotOrSlashEscapeRe = regexp.MustCompile(`(?i)%(?:2e|5c)`)
 	slashEscapeRe      = regexp.MustCompile(`(?i)%2f`)
@@ -845,8 +847,9 @@ func OpenClawControlUpstreamPath(originalURL, gatewayID string) (string, error) 
 	if err != nil {
 		return "", errors.New("invalid dashboard URL")
 	}
+	encoded := u.EscapedPath()
 	for k, vals := range u.Query() {
-		if strings.HasSuffix(u.Path, "/openclaw/chat") && k == "session" && len(vals) == 1 && sessionSelectorRe.MatchString(vals[0]) {
+		if strings.HasSuffix(encoded, "/openclaw/chat") && k == "session" && len(vals) == 1 && sessionSelectorRe.MatchString(vals[0]) {
 			continue
 		}
 		if sensitiveParamRe.MatchString(k) {
@@ -856,15 +859,15 @@ func OpenClawControlUpstreamPath(originalURL, gatewayID string) (string, error) 
 	publicBase := "/api/g/" + gatewayID + "/openclaw"
 	strippedBase := "/openclaw"
 	var inboundBase string
-	if u.Path == publicBase || strings.HasPrefix(u.Path, publicBase+"/") {
+	if encoded == publicBase || strings.HasPrefix(encoded, publicBase+"/") {
 		inboundBase = publicBase
-	} else if u.Path == strippedBase || strings.HasPrefix(u.Path, strippedBase+"/") {
+	} else if encoded == strippedBase || strings.HasPrefix(encoded, strippedBase+"/") {
 		inboundBase = strippedBase
 	}
 	if inboundBase == "" {
 		return "", errors.New("OpenClaw Dashboard request path is outside its base path")
 	}
-	suffix := u.Path[len(inboundBase):]
+	suffix := encoded[len(inboundBase):]
 	if slashEscapeRe.MatchString(rawPath) && !isControlResourceOrApproval(suffix) {
 		return "", errors.New("OpenClaw Dashboard request path is outside its base path")
 	}
@@ -927,12 +930,13 @@ func IsOpenClawControlHTTPResource(originalURL, gatewayID string) bool {
 		return false
 	}
 	u, _ := url.Parse(originalURL)
+	encoded := u.EscapedPath()
 	publicBase := "/api/g/" + gatewayID + "/openclaw"
 	inboundBase := "/openclaw"
-	if u.Path == publicBase || strings.HasPrefix(u.Path, publicBase+"/") {
+	if encoded == publicBase || strings.HasPrefix(encoded, publicBase+"/") {
 		inboundBase = publicBase
 	}
-	route := u.Path[len(inboundBase):]
+	route := encoded[len(inboundBase):]
 	if route == "" {
 		route = "/"
 	}
@@ -953,11 +957,11 @@ func IsOpenClawControlHTTPResource(originalURL, gatewayID string) bool {
 		if len(segs) > 0 {
 			ok := true
 			for _, seg := range segs {
-				if seg == "" || len(seg) > 512 {
+				if !sessionSegmentRe.MatchString(seg) {
 					ok = false
 					break
 				}
-				if _, err := url.PathUnescape(seg); err != nil {
+				if dec, err := url.PathUnescape(seg); err != nil || strings.ContainsAny(dec, "/\\") || strings.ContainsFunc(dec, unicode.IsControl) {
 					ok = false
 					break
 				}
@@ -970,7 +974,7 @@ func IsOpenClawControlHTTPResource(originalURL, gatewayID string) bool {
 	if IsDashboardBundledAsset(route) || isControlResourceOrApproval(route) {
 		return true
 	}
-	if u.Path[len(inboundBase):] == "/__openclaw__/assistant-media" {
+	if encoded[len(inboundBase):] == "/__openclaw__/assistant-media" {
 		q := u.Query()
 		sources := q["source"]
 		return len(q) == 1 && len(sources) == 1 && len(sources[0]) > 0 && jstext.Length(sources[0]) <= 8192
