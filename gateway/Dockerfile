@@ -326,6 +326,8 @@ RUN chown node:node /home/node/.bashrc \
 # Restore working directory + non-root user
 WORKDIR /home/node
 USER node
+RUN --mount=type=bind,source=gateway/verify-management-runtime.mjs,target=/tmp/verify-management-runtime.mjs,readonly \
+    node /tmp/verify-management-runtime.mjs
 RUN node /usr/local/libexec/verify-config-templates.mjs /octogee/gateway /octogee/extensions /opt/openclaw-runtime-deps/npm
 
 ENV OCTOGEE_TEMPLATES_DIR=/octogee/templates
