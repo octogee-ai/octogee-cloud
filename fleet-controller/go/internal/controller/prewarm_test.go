@@ -195,10 +195,19 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	if failed.Status != "failed" || failed.RolledBack == nil || !*failed.RolledBack || value(failed.Error) != "retained guest or operation authority changed: resumed guest published no boot recovery within 20m0s" || failed.Output["prewarmState"] != "parked" || strings.Join(guest.events, ",") != "resume,suspend" {
 		t.Fatal("overdue guest left running", failed.Status, failed.Error, failed.Output, guest.events)
 	}
-	sample["observedAt"] = number(resumed.VM["startedAt"])
-	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmBootRecovery": sample}, nil))
+	bind := seedPrewarmRebuildRetry(t, db, failed, sample, now)
+	now += 4
 	guest.events = nil
 	operation = enqueue("", 202)
+	if err := tick(); err == nil || load().Status != "pending" || len(guest.events) > 0 {
+		t.Fatal("admitted unbound rebuild")
+	}
+	bind()
+	guest.disks.BootDiskID = "99"
+	if err := tick(); err == nil || !strings.Contains(err.Error(), "rollback retry disks") || load().Status != "pending" || len(guest.events) > 0 {
+		t.Fatal("changed disk or missing rollback proof", err)
+	}
+	guest.disks.BootDiskID = "55"
 	check(tick())
 	for range 3 {
 		check(tick())
@@ -207,6 +216,11 @@ func testRetainedGuest(t *testing.T, d *deploymentReconciler, old, rt map[string
 	check(err)
 	if load().Output["prewarmState"] != "booting" || strings.Join(guest.events, ",") != "resume" {
 		t.Fatal("retry did not resume the guest", guest.events)
+	}
+	testUnavailableRetryReport(t, db, load(), resumed, now)
+	check(tick())
+	if len(guest.events) != 1 || load().Output["prewarmState"] != "booting" {
+		t.Fatal("published on a negative boot report")
 	}
 	sample["observedAt"] = number(resumed.VM["startedAt"])
 	check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmBootRecovery": sample}, nil))

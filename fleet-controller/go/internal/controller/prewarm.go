@@ -25,12 +25,13 @@ type guestUpdater interface {
 	PublishGuestImage(context.Context, compute.VmDescription, string, string, string) error
 }
 type parkedGuest struct {
-	root       platformstate.GatewayRoot
-	runtime    platformstate.FleetRegistryRecord
-	owner      platformstate.PlatformUserRecord
-	assignment platformstate.GatewayAssignment
-	bundle     map[string]any
-	revision   string
+	root         platformstate.GatewayRoot
+	runtime      platformstate.FleetRegistryRecord
+	owner        platformstate.PlatformUserRecord
+	assignment   platformstate.GatewayAssignment
+	bundle       map[string]any
+	revision     string
+	rebuildRetry map[string]any
 }
 
 var guestID = regexp.MustCompile("^[1-9][0-9]{0,19}$")
@@ -189,8 +190,16 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 	case rt.Release != *root.LiveRelease:
 		return s, refuse("computer release differs from the live release")
 	}
+	s.bundle, s.revision, err = tx.Gateways.GetVMRuntime(ctx, id)
+	if err != nil {
+		return s, err
+	}
+	if s.bundle == nil || s.revision == "" || s.bundle["homeRestoreCheckpoint"] != nil || s.bundle["gatewayId"] != id || nestedMap(s.bundle, "builderIdentity")["ownerUid"] != uid {
+		return s, refuse("computer runtime bundle does not belong to the owner")
+	}
+	s.root, s.runtime, s.owner = *root, *rt, *owner
 	rollingBack := op.Output["prewarmState"] == "rolling-back"
-	overdue := resumedByOperation(op, rt) && !awaitingResumedGuestReport(op, rt, now)
+	overdue := resumedByOperation(op, rt, now) && !awaitingResumedGuestReport(op, rt, now)
 	if vmhealth.BootRecoveryBlocked(rt) && !rollingBack && !overdue && !awaitingResumedGuestReport(op, rt, now) {
 		if op.Status != "pending" && op.Output["prewarmState"] != "booting" {
 			return s, refuse("boot recovery is blocked")
@@ -200,15 +209,17 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 			return s, e
 		}
 		if !valid {
-			return s, refuse("boot recovery is blocked and the guest is not a frozen return")
+			s.rebuildRetry, e = prewarmRebuildRetry(ctx, tx, op, s, now)
+			if e != nil {
+				return s, e
+			}
+			if s.rebuildRetry == nil {
+				return s, refuse("boot recovery is blocked and the guest is not a frozen return")
+			}
 		}
 	}
-	s.bundle, s.revision, err = tx.Gateways.GetVMRuntime(ctx, id)
-	if err != nil {
-		return s, err
-	}
-	if s.bundle == nil || s.revision == "" || s.bundle["homeRestoreCheckpoint"] != nil || s.bundle["gatewayId"] != id || nestedMap(s.bundle, "builderIdentity")["ownerUid"] != uid {
-		return s, refuse("computer runtime bundle does not belong to the owner")
+	if op.Output["rebuildRetry"] != nil && op.Output["prewarmState"] == "booting" && rt.VM["status"] == "SUSPENDED" && s.rebuildRetry == nil {
+		return s, refuse("rollback evidence changed before resume")
 	}
 	if op.Status == "pending" {
 		switch {
@@ -266,23 +277,28 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 			return s, refuse(fmt.Sprintf("prewarm state is %v", o["prewarmState"]))
 		}
 	}
-	s.root, s.runtime, s.owner = *root, *rt, *owner
 	if overdue {
 		return s, errGuestReportOverdue
 	}
 	return s, nil
 }
 
-func resumedByOperation(op platformstate.OperationRecord, rt *platformstate.FleetRegistryRecord) bool {
+func resumedByOperation(op platformstate.OperationRecord, rt *platformstate.FleetRegistryRecord, now int64) bool {
 	sample := rt.VMBootRecovery
 	started := number(rt.VM["startedAt"])
-	return op.Status == "running" && op.StartedAt != nil && op.Output["prewarmState"] == "booting" && rt.VM["status"] == "RUNNING" &&
-		sample["ready"] == true && sample["instanceId"] == rt.VM["instanceId"] && op.Output["previousInstanceId"] == rt.VM["instanceId"] &&
-		started >= *op.StartedAt && number(sample["observedAt"]) < started
+	if op.Status != "running" || op.StartedAt == nil || op.Output["prewarmState"] != "booting" || rt.VM["status"] != "RUNNING" ||
+		sample["instanceId"] != rt.VM["instanceId"] || op.Output["previousInstanceId"] != rt.VM["instanceId"] || started < *op.StartedAt || started > now {
+		return false
+	}
+	stale := number(sample["observedAt"]) < started
+	if retry := nestedMap(op.Output, "rebuildRetry"); retry != nil && sample["ready"] == false {
+		return stale && retry["boot"] == helm.CanonicalFingerprint(sample) || vmhealth.UnavailableBootSample(rt, now)
+	}
+	return sample["ready"] == true && stale
 }
 
 func awaitingResumedGuestReport(op platformstate.OperationRecord, rt *platformstate.FleetRegistryRecord, now int64) bool {
-	return resumedByOperation(op, rt) && now-number(rt.VM["startedAt"]) < guestResumeReportBound.Milliseconds()
+	return resumedByOperation(op, rt, now) && now-number(rt.VM["startedAt"]) < guestResumeReportBound.Milliseconds()
 }
 func (d *deploymentReconciler) guestAuthority(ctx context.Context, op platformstate.OperationRecord, expect *parkedGuest, apply func(*platformstate.Store, parkedGuest) error) error {
 	return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "isolated-gateway.prewarm", ReadOnly: apply == nil}, func(tx *platformstate.Store) error {
@@ -343,6 +359,9 @@ func (d *deploymentReconciler) startGuest(ctx context.Context, s parkedGuest, op
 		if op.Input["operatorMove"] == nil && live.owner.ActivationLease["status"] != "parked" || live.runtime.VM["status"] != "SUSPENDED" || live.owner.Revision != s.owner.Revision {
 			return errors.New("guest demand changed")
 		}
+		if !reflect.DeepEqual(live.rebuildRetry, s.rebuildRetry) || live.rebuildRetry != nil && !reflect.DeepEqual(live.rebuildRetry["disks"], disks) {
+			return errors.New("rollback retry disks or evidence changed")
+		}
 		if before.PayloadHash != hash {
 			note := "Parked computer prewarm"
 			_, err := tx.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{GatewayID: id, ExpectedLatestRelease: root.LatestRelease, CreatedAt: now, CreatedBy: op.ID, SourceRelease: root.LiveRelease, Note: &note, Payload: payload, PayloadHash: hash, Activate: true, UpdatedBy: op.ID})
@@ -366,6 +385,9 @@ func (d *deploymentReconciler) startGuest(ctx context.Context, s parkedGuest, op
 			return err
 		}
 		out := map[string]any{"retainedVersion": "1", "bundleHash": helm.CanonicalFingerprint(bundle), "prewarmState": "booting", "previousInstanceId": live.runtime.VM["instanceId"], "release": root.DesiredRelease, "previousRelease": *root.LiveRelease, "sourceGatewayId": s.assignment.GatewayID, "sourceAssignmentEpoch": s.assignment.Epoch, "guestDisks": disks}
+		if live.rebuildRetry != nil {
+			out["rebuildRetry"] = live.rebuildRetry
+		}
 		return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"status": "running", "startedAt": now, "firstStartedAt": now, "lastProgressAt": now, "output": out}, opFence(op))
 	})
 }
@@ -376,6 +398,16 @@ func (d *deploymentReconciler) verifyGuest(ctx context.Context, s parkedGuest, o
 	rel := platformstate.GatewayRelease{Payload: payload}
 	held := textField(op.Input, "operatorMove") != "" && heldGuest(s.root, &s.runtime, &rel, s.bundle, now, "")
 	ready := func(live parkedGuest) bool {
+		if op.Output["rebuildRetry"] != nil {
+			sample := live.runtime.VMBootRecovery
+			at := number(sample["observedAt"])
+			since := max(*op.StartedAt, number(live.runtime.VM["startedAt"]))
+			if sample["ready"] != true || sample["instanceId"] != vm.ID || at < since || at > now ||
+				number(live.runtime.Heartbeat["lastHeartbeatAt"]) < since || number(live.runtime.VMImages["observedAt"]) < since ||
+				vmhealth.BootRecoveryBlocked(&live.runtime) {
+				return false
+			}
+		}
 		if !eligibleVM(live.root, &live.runtime, vm) || number(live.runtime.VMImages["observedAt"]) < *op.StartedAt {
 			return false
 		}
