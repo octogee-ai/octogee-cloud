@@ -521,6 +521,57 @@ func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
 			t.Fatal("the user is not back on the rebuilt source with the target copy discarded", src, dst, a.sends)
 		}
 	})
+	flapped := surge.SurgePod{UID: "src", Name: "src", PodIP: "10.0.0.1", GatewayContainerID: "src-gw", EdgeContainerID: "src-edge", ObservedGatewayImage: "registry/octogee-gateway@sha256:" + strings.Repeat("f", 64), Ready: false, GatewayContainerRunning: true}
+	for i, stop := range []string{"acknowledgment", "commit"} {
+		t.Run("an activation waits out a health-only change of its shared source after the "+stop, func(t *testing.T) {
+			a := newIsolatedActivation(t, db, 30+i, "cluster")
+			d := &deploymentReconciler{store: db, now: a.now}
+			a.stopOnAck, a.stopCommit = stop == "acknowledgment", stop == "commit"
+			if err := a.tick(d, a.move("fleet", isolatedPod("dst", "10.0.0.2"))); !errors.Is(err, errStopMove) {
+				t.Fatal("the move did not reach the stop", err)
+			}
+			last := a.drive(t, d, a.moveFrom("fleet", flapped, isolatedPod("dst", "10.0.0.2")), 20*time.Minute)
+			op := a.load()
+			step, _ := op.Steps[len(op.Steps)-1].(map[string]any)
+			if op.Status != "running" || op.RolledBack != nil || last == nil || last.Error() != "migration checkpoint mismatch" || op.Output["reboundSourcePodUid"] != nil || step["name"] == "rollback:unmount-target" || (op.CutoverCommittedAt != nil) != (stop == "commit") {
+				t.Fatal("a health-only source change moved the activation", op.Status, last, step, op.Output["reboundSourcePodUid"])
+			}
+			last = a.drive(t, d, a.move("fleet", isolatedPod("dst", "10.0.0.2")), 20*time.Minute)
+			op = a.load()
+			dst, err := db.Gateways.GetAssignment(ctx, a.to, a.uid)
+			check(err)
+			if op.Status != "succeeded" || op.CutoverCommittedAt == nil || op.Output["reboundSourcePodUid"] != nil || dst == nil || dst.State != "serving" || a.sends["restore@10.0.0.2"] != 1 || a.sends["unmount-"+a.from+"@10.0.0.1"] != 1 {
+				t.Fatal("the activation did not resume once the source was healthy again", op.Status, last, a.sends)
+			}
+		})
+	}
+	t.Run("an activation rolling back from a replaced target finishes after its shared source gateway container restarts", func(t *testing.T) {
+		a := newIsolatedActivation(t, db, 32, "cluster")
+		d := &deploymentReconciler{store: db, now: a.now}
+		a.stopOnAck = true
+		if err := a.tick(d, a.move("fleet", isolatedPod("dst", "10.0.0.2"))); !errors.Is(err, errStopMove) {
+			t.Fatal("the move did not reach the acknowledgment", err)
+		}
+		a.stopAt = "rollback:unmount-target"
+		if err := a.tick(d, a.move("fleet", replacement)); !errors.Is(err, errStopMove) {
+			t.Fatal("the move did not enter its rollback", err)
+		}
+		restarted := surge.SurgePod{UID: "src", Name: "src", PodIP: "10.0.0.1", GatewayContainerID: "src-gw-2", EdgeContainerID: "src-edge", Ready: true, GatewayContainerRunning: true}
+		last := a.drive(t, d, a.moveFrom("fleet", restarted, replacement), time.Hour)
+		op := a.load()
+		user, err := db.Users.Get(ctx, a.uid)
+		check(err)
+		src, err := db.Gateways.GetAssignment(ctx, a.from, a.uid)
+		check(err)
+		transfer, err := db.ScheduleTransfers.Get(ctx, a.uid, "mig-"+a.id)
+		check(err)
+		if op.Status != "failed" || op.RolledBack == nil || !*op.RolledBack || op.Error == nil || *op.Error != "isolated target pod replaced before cutover; source retained" {
+			t.Fatal("the rollback did not finish", op.Status, op.Error, last)
+		}
+		if src == nil || src.State != "serving" || user.Fences.Migration != nil || transfer == nil || transfer.RestoredTo != a.from || a.sends["restore@10.0.0.1"] != 1 || a.sends["resume@10.0.0.1"] != 1 || a.sends["unmount-"+a.to+"@10.0.0.4"] != 1 {
+			t.Fatal("the user is not back on the shared source", src, user.Fences.Migration, transfer, a.sends)
+		}
+	})
 	restartedSource := surge.SurgePod{UID: "src", Name: "src", PodIP: "10.0.0.1", GatewayContainerID: "src-gw-2", EdgeContainerID: "src-edge", Ready: true, GatewayContainerRunning: true}
 	for n, source := range map[int]struct {
 		name string
