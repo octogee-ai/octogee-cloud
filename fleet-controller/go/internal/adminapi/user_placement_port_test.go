@@ -164,6 +164,59 @@ func TestPostgresUnassignClearsOnlyASettledAssignment(t *testing.T) {
 	}
 }
 
+func TestPostgresHoldReleaseChecksTheExpectedSharedGateway(t *testing.T) {
+	held := func(t *testing.T) *userPlacementPort {
+		p := newUserPlacementPort(t)
+		p.root("shared-home", nil)
+		p.root("shared-next", nil)
+		p.user("uid-ivy", "ivy", "shared-home", placementRow{"openclaw": placementRow{"status": "complete", "managedBy": "operator"}})
+		return p
+	}
+	managedBy := func(p *userPlacementPort) string {
+		u, err := p.db.Users.Get(p.t.Context(), "uid-ivy")
+		p.check(err)
+		return u.OpenClaw.ManagedBy
+	}
+	t.Run("releases a user serving there with nothing in flight", func(t *testing.T) {
+		p := held(t)
+		if status, body := p.call("PATCH", "/users/uid-ivy/placement", `{"managedBy":"cowboy","expectedGatewayId":"shared-home"}`); status != 200 || managedBy(p) != "cowboy" {
+			t.Fatalf("%d %v", status, body)
+		}
+	})
+	for _, tc := range []struct {
+		name, expected string
+		setup          func(*userPlacementPort)
+	}{
+		{"the user is on another gateway", "shared-next", func(*userPlacementPort) {}},
+		{"the assignment is not serving", "shared-home", func(p *userPlacementPort) {
+			p.check(p.db.Gateways.PatchAssignment(p.t.Context(), "shared-home", "uid-ivy", placementRow{"state": "quiescing"}, nil))
+		}},
+		{"an operation is in flight", "shared-home", func(p *userPlacementPort) {
+			p.operation("op-ivy", placementRow{"kind": "retire-gateway", "status": "pending", "inputUid": "uid-ivy", "createdAt": 1, "input": placementRow{"uid": "uid-ivy"}})
+		}},
+	} {
+		t.Run("keeps the hold when "+tc.name, func(t *testing.T) {
+			p := held(t)
+			tc.setup(p)
+			status, body := p.call("PATCH", "/users/uid-ivy/placement", `{"managedBy":"cowboy","expectedGatewayId":"`+tc.expected+`"}`)
+			if status != 409 || body["code"] != "precondition-failed" || managedBy(p) != "operator" {
+				t.Fatalf("%d %v %s", status, body, managedBy(p))
+			}
+		})
+	}
+	t.Run("refuses an expected gateway on a park", func(t *testing.T) {
+		p := held(t)
+		if status, body := p.call("PATCH", "/users/uid-ivy/placement", `{"managedBy":"operator","gatewayId":null,"expectedGatewayId":"shared-home"}`); status != 400 || managedBy(p) != "operator" {
+			t.Fatalf("%d %v", status, body)
+		}
+		u, err := p.db.Users.Get(p.t.Context(), "uid-ivy")
+		p.check(err)
+		if u.Gateway == nil {
+			t.Fatal("refused park cleared the mirror")
+		}
+	})
+}
+
 func TestPostgresRolloutIdempotencyKeyNeverQueuesASecondRollout(t *testing.T) {
 	p := newUserPlacementPort(t)
 	if status, _ := p.call("POST", "/rollouts", `{"gatewayId":"shared-a","targetRelease":2,"imageTag":9999}`); status != 400 {
