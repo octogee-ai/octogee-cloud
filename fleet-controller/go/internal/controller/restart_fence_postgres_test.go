@@ -68,7 +68,7 @@ type sharedGatewayWorkload struct {
 	images    recoveryMap
 	mutations int
 	// Transient observations of the same pod.
-	notReady, listFails, surging, terminating bool
+	notReady, listFails, surging, terminating, paused bool
 }
 
 func (w *sharedGatewayWorkload) set(f func(*sharedGatewayWorkload)) {
@@ -114,7 +114,7 @@ func (w *sharedGatewayWorkload) Request(_ context.Context, req kube.HTTPRequest)
 	case strings.Contains(req.Path, "/replicasets/"):
 		body = kube.K8sObject{Metadata: kube.ObjectMeta{Name: rs, Namespace: "fixture", UID: "rs-uid", ResourceVersion: "1", OwnerReferences: []kube.OwnerReference{{Kind: "Deployment", Name: "octogee-gateway-" + w.gw, UID: "dep-uid", Controller: &yes}}}, Spec: recoveryMap{"replicas": 1, "template": recoveryMap{"spec": spec}}}
 	case strings.Contains(req.Path, "/deployments/"):
-		body = kube.K8sObject{Metadata: kube.ObjectMeta{Name: "octogee-gateway-" + w.gw, Namespace: "fixture", UID: "dep-uid", ResourceVersion: "1"}, Spec: recoveryMap{"replicas": 1, "strategy": recoveryMap{"type": "RollingUpdate", "rollingUpdate": recoveryMap{"maxSurge": 1, "maxUnavailable": 0}}, "template": recoveryMap{"spec": spec}}}
+		body = kube.K8sObject{Metadata: kube.ObjectMeta{Name: "octogee-gateway-" + w.gw, Namespace: "fixture", UID: "dep-uid", ResourceVersion: "1"}, Spec: recoveryMap{"replicas": 1, "paused": w.paused, "strategy": recoveryMap{"type": "RollingUpdate", "rollingUpdate": recoveryMap{"maxSurge": 1, "maxUnavailable": 0}}, "template": recoveryMap{"spec": spec}}}
 	default:
 		return &kube.HTTPResponse{Status: 404, Body: []byte(`{"reason":"NotFound"}`)}, nil
 	}
