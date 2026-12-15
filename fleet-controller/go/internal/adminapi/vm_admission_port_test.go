@@ -195,7 +195,9 @@ func TestPostgresParkedVMReplacementNeedsAFreshCheckpointOrAnAcknowledgedForce(t
 	refused := map[string]func(uid, gateway string){
 		"no-instance": func(string, string) {},
 		"running":     func(uid, gateway string) { p.isolated(gateway, uid, "running", nil) },
-		"tenant":      func(_, gateway string) { p.isolated(gateway, "uid-other", "tenant", placementRow{"desiredStatus": "paused"}) },
+		"tenant": func(_, gateway string) {
+			p.isolated(gateway, "uid-other", "tenant", placementRow{"desiredStatus": "paused"})
+		},
 	}
 	for _, status := range []string{"requested", "provisioning", "activating", "active", "returning"} {
 		refused["lease-"+status] = func(uid, _ string) {
