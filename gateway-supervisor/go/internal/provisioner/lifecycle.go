@@ -1764,10 +1764,8 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 			}
 			curBindings := asMap(current)["bindings"]
 			mergedBindings := MergeUserBindings(curBindings, []string{snap.Slug}, bindings)
-			agentsPatch := map[string]any{
-				"ownership": "explicit",
-				"entries":   UserAgentRosterPatch(current, snap.Slug, rosteredMaps)["entries"],
-			}
+			agentsPatch := UserAgentRosterPatch(current, snap.Slug, rosteredMaps)
+			agentsPatch["ownership"] = "explicit"
 			mattermostPatch := map[string]any{"accounts": accountsPatch}
 			patch := map[string]any{
 				"agents":   agentsPatch,
