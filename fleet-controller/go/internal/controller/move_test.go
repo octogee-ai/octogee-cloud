@@ -588,6 +588,9 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 				if err == nil || op.Status != "running" || op.CutoverCommittedAt != nil || sends["flush"] != n || sends["resume"] != 0 || sends["unmount-"+to] != 0 || sends["restore"] != 0 || sends["remove"] != 1 || sends["prepare-rsync-import-final"] != 0 {
 					t.Fatal("uncertain flush lost custody", n, err, sends)
 				}
+				if n == 1 {
+					t.Run("roll-under-running-move", func(t *testing.T) { testRollUnderRunningMove(t, db, op) })
+				}
 				err = sm.Run(ctx, op)
 				if n == 3 {
 					op = load()

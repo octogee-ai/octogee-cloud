@@ -2,6 +2,7 @@ package adminapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -478,10 +479,22 @@ func handlePatchGateway(deps *ServerDeps) http.HandlerFunc {
 			for k, v := range patch {
 				patchCopy[k] = v
 			}
-			if pErr := deps.Store.Gateways.PatchRoot(ctx, id, patchCopy, &platformstate.GatewayRootFence{
-				Revision:        root.Revision,
-				DesiredStatuses: []string{"running", "draining", "paused"},
-			}); pErr != nil {
+			pErr := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.fleet.patch-gateway"}, func(tx *platformstate.Store) error {
+				if _, ok := patch["desiredRelease"]; ok {
+					if err := refuseSharedReleaseDuringMove(ctx, tx, root); err != nil {
+						return err
+					}
+				}
+				return tx.Gateways.PatchRoot(ctx, id, patchCopy, &platformstate.GatewayRootFence{
+					Revision:        root.Revision,
+					DesiredStatuses: []string{"running", "draining", "paused"},
+				})
+			})
+			if pErr != nil {
+				var refusal *HTTPRefusalError
+				if errors.As(pErr, &refusal) {
+					return nil, MutationClassification{Outcome: "failed", Error: pErr.Error()}, pErr
+				}
 				if st, ok := mapPlatformErrorStatus(pErr); ok {
 					return nil, MutationClassification{Outcome: "failed", Error: pErr.Error()}, &HTTPRefusalError{
 						Status: st,
@@ -877,6 +890,9 @@ func handleRollbackGatewayRelease(deps *ServerDeps) http.HandlerFunc {
 			var appended int
 			var opID string
 			txErr := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.fleet.rollback"}, func(tx *platformstate.Store) error {
+				if err := refuseSharedReleaseDuringMove(ctx, tx, root); err != nil {
+					return err
+				}
 				newRel, err := tx.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{
 					GatewayID:             id,
 					ExpectedLatestRelease: root.LatestRelease,
