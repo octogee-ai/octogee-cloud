@@ -250,12 +250,18 @@ func (l *LifecycleService) ensureProjectCheckout(ctx context.Context, slug, dir 
 	return nil
 }
 
+var errProjectClonesPending = errors.New("project checkouts pending")
+
 type pendingProjectClonesError struct {
 	projects []string
 }
 
 func (e *pendingProjectClonesError) Error() string {
-	return "project checkouts pending: " + strings.Join(e.projects, ", ")
+	return errProjectClonesPending.Error() + ": " + strings.Join(e.projects, ", ")
+}
+
+func (e *pendingProjectClonesError) Unwrap() error {
+	return errProjectClonesPending
 }
 
 func (l *LifecycleService) settlePendingProjectClones(slug, desiredFP string, pending *pendingProjectClonesError) error {

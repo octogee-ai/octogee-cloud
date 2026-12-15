@@ -189,7 +189,11 @@ func checkSharedMount(t *testing.T, git, scenario, wantFailure string, wantCreat
 	if l.mountProfiles.SecretsApply == nil {
 		t.Fatal("native mount lacks runtime broker profile RPC")
 	}
+	restoring := false
 	rpc.profiles = func(ids []string) error {
+		if restoring {
+			return nil
+		}
 		if scenario == "profile-deferred" {
 			return errRefuseStage
 		}
@@ -246,5 +250,18 @@ func checkSharedMount(t *testing.T, git, scenario, wantFailure string, wantCreat
 	l.mu.Unlock()
 	if !strings.HasPrefix(applied, pendingCloneFingerprintPrefix) || retry == nil || retry.Attempts != 1 || retry.NextAtMs <= time.Now().UnixMilli() {
 		t.Fatalf("pending clone must record its marker and back off: applied=%q retry=%+v", applied, retry)
+	}
+	restoring = true
+	mu.Unlock()
+	public, key := testEd25519Pair(t)
+	m := &MigrationHTTPState{GatewayID: "gw", PublicKey: public, Lifecycle: l}
+	body := `{"uid":"u1","slug":"alice","migrationId":"mig-1","snapshot":` + snapshot + `}`
+	req := httptest.NewRequest("POST", "/restore/gw", strings.NewReader(body))
+	req.Header.Set(SignatureHeader, SignFleetHTTPRequest(key, FleetHTTPRequest{Method: "POST", Path: "/restore/gw", JobID: GatewayScopedJobID("mig-1", "gw"), RawBody: body}, time.Now().UnixMilli()))
+	rec := httptest.NewRecorder()
+	m.HandleRestore(rec, req, "gw")
+	mu.Lock()
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"restored":true`) {
+		t.Fatalf("a restore that leaves a project pending must still report restored: %d %s", rec.Code, rec.Body.String())
 	}
 }
