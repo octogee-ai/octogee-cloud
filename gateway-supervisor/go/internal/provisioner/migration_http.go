@@ -34,9 +34,11 @@ const (
 )
 
 var (
-	rsyncCredentialRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
-	validHexNonceRe   = regexp.MustCompile(`^[a-f0-9]{32}$`)
-	certPemBlockRe    = regexp.MustCompile(`^-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+-----END CERTIFICATE-----\n?$`)
+	rsyncCredentialRe         = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+	validHexNonceRe           = regexp.MustCompile(`^[a-f0-9]{32}$`)
+	migrationProgressPhaseRe  = regexp.MustCompile(`^[a-zA-Z0-9:-]{1,80}$`)
+	migrationProgressSourceRe = regexp.MustCompile(`^[a-zA-Z0-9.-]{1,253}$`)
+	certPemBlockRe            = regexp.MustCompile(`^-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+-----END CERTIFICATE-----\n?$`)
 )
 
 type MigrationHTTPState struct {
@@ -513,7 +515,7 @@ func (m *MigrationHTTPState) HandleMigrationProgress(w http.ResponseWriter, r *h
 	source, _ := env.Parsed["source"].(string)
 	status, _ := env.Parsed["status"].(string)
 	validStatuses := map[string]bool{"pending": true, "running": true, "done": true, "failed": true, "skipped": true}
-	if phase == "" || source == "" || !validStatuses[status] {
+	if !migrationProgressPhaseRe.MatchString(phase) || !migrationProgressSourceRe.MatchString(source) || !validStatuses[status] {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid migration progress"})
 		return
 	}
