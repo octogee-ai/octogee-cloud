@@ -1,6 +1,7 @@
 package adminapi
 
 import (
+	"context"
 	"encoding/json"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +12,12 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 )
 
+type fixedBuild map[string]any
+
+func (b fixedBuild) ResolveBySourceSHA(_ context.Context, sha string) (*ResolvedGatewayRelease, error) {
+	return &ResolvedGatewayRelease{SourceSHA: sha, ManifestDigest: "sha256:" + strings.Repeat("0", 64), Payload: b, PayloadHash: helm.CanonicalFingerprint(map[string]any(b))}, nil
+}
+
 func TestPostgresGatewayReleaseChangeRefusedDuringMove(t *testing.T) {
 	ctx := t.Context()
 	db := postgresAdminFixture(t)
@@ -20,7 +27,8 @@ func TestPostgresGatewayReleaseChangeRefusedDuringMove(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	handler := NewServer(ServerDeps{Store: db, InternalServiceKey: "fixture", Now: func() time.Time { return time.UnixMilli(900000) }}).Handler()
+	build := fixedBuild{"imageRepository": "reg/octogee-gateway", "imageTag": "next"}
+	handler := NewServer(ServerDeps{Store: db, InternalServiceKey: "fixture", ReleaseAuthority: build, Now: func() time.Time { return time.UnixMilli(900000) }}).Handler()
 	send := func(method, path, body string, want int) map[string]any {
 		t.Helper()
 		r := httptest.NewRequest(method, "/api/admin"+path, strings.NewReader(body))
@@ -44,6 +52,7 @@ func TestPostgresGatewayReleaseChangeRefusedDuringMove(t *testing.T) {
 		check(err)
 	}
 	check(db.Journal.CreateOperation(ctx, map[string]any{"id": "move", "kind": "migrate-user", "status": "running", "origin": "operator", "createdBy": "fixture", "createdAt": 3, "startedAt": 3, "gatewayId": "shared-b", "inputUid": "u1", "input": map[string]any{"uid": "u1", "userSlug": "alice", "fromGatewayId": "shared-a", "toGatewayId": "shared-b"}, "steps": []any{}}))
+	deploy := `{"sourceSha":"` + strings.Repeat("a", 40) + `"}`
 	unchanged := func(id string) {
 		t.Helper()
 		root, err := db.Gateways.GetRoot(ctx, id)
@@ -68,6 +77,11 @@ func TestPostgresGatewayReleaseChangeRefusedDuringMove(t *testing.T) {
 			t.Fatalf("patch refusal shape: %+v", refused)
 		}
 		unchanged(id)
+		refused = send("POST", "/gateways/"+id+"/deploy", deploy, 409)
+		if refused["code"] != "precondition-failed" || refused["reasonCode"] != "migration-in-flight" {
+			t.Fatalf("deploy refusal shape: %+v", refused)
+		}
+		unchanged(id)
 	}
 	send("PATCH", "/gateways/shared-a", `{"desiredStatus":"draining"}`, 202)
 	check(db.Journal.PatchOperation(ctx, "move", map[string]any{"status": "succeeded", "completedAt": 4}, nil))
@@ -79,5 +93,16 @@ func TestPostgresGatewayReleaseChangeRefusedDuringMove(t *testing.T) {
 	check(err)
 	if a.DesiredRelease != 2 || b.LatestRelease != 3 || b.DesiredRelease != 3 || rolled["release"] != float64(3) {
 		t.Fatalf("release change after the move: a %d, b latest %d desired %d, %+v", a.DesiredRelease, b.LatestRelease, b.DesiredRelease, rolled)
+	}
+	deployed := send("POST", "/gateways/shared-a/deploy", deploy, 202)
+	a, err = db.Gateways.GetRoot(ctx, "shared-a")
+	check(err)
+	rel, err := db.Gateways.GetRelease(ctx, "shared-a", 3)
+	check(err)
+	op, err := db.Journal.GetOperation(ctx, asString(deployed["operationId"]))
+	check(err)
+	if a.LatestRelease != 3 || a.DesiredRelease != 3 || deployed["release"] != float64(3) || rel == nil || rel.Payload["imageTag"] != "next" ||
+		op == nil || op.Kind != "rollout" || op.Input["gatewayId"] != "shared-a" || op.Input["targetRelease"] != float64(3) {
+		t.Fatalf("deploy after the move: root %+v, release %+v, operation %+v", a, rel, op)
 	}
 }
