@@ -1,6 +1,7 @@
 package provisioner
 
 import (
+	"maps"
 	"slices"
 	"strings"
 
@@ -40,13 +41,7 @@ func userModelRuntimePatch(current any, slug, safeModelRef string, forceSafe boo
 	}
 	entries := asMap(agents["entries"])
 	entriesPatch := map[string]any{}
-	ids := make([]string, 0, len(entries)+len(mountEntries))
-	for id := range entries {
-		ids = append(ids, id)
-	}
-	for id := range mountEntries {
-		ids = append(ids, id)
-	}
+	ids := slices.AppendSeq(slices.Collect(maps.Keys(entries)), maps.Keys(mountEntries))
 	slices.Sort(ids)
 	for _, id := range slices.Compact(ids) {
 		mounted, isMounted := mountEntries[id]
