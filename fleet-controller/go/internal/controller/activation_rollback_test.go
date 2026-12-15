@@ -134,6 +134,17 @@ func testActivationRollback(t *testing.T, d *deploymentReconciler, guest *warmVM
 			t.Fatal(w.Code, w.Body.String())
 		}
 	}
+	staleRetirement := func(want string) {
+		t.Helper()
+		req := httptest.NewRequest("POST", "/api/admin/isolated-gateways/"+id+"/retire-owned", strings.NewReader(`{"ownerUid":"u-alice","generation":4,"leaseId":"wake","reason":"activation-failed","telemetryFenceStatus":"terminal-failure","telemetryFenceOperationId":"builder-activate-gw-alice-g4"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Internal-Service-Key", "fixture")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != 409 || !strings.Contains(w.Body.String(), want) {
+			t.Fatal(w.Code, w.Body.String())
+		}
+	}
 	request("?dryRun=true")
 	dry, err := db.Gateways.GetRoot(ctx, id)
 	check(err)
@@ -147,6 +158,7 @@ func testActivationRollback(t *testing.T, d *deploymentReconciler, guest *warmVM
 	if root.DesiredStatus != "paused" || root.UpdatedBy != op {
 		t.Fatalf("rollback did not request a guarded pause %+v", root)
 	}
+	staleRetirement("activation rollback owns")
 	rt, err := db.FleetRegistry.Get(ctx, id)
 	check(err)
 	state := rec{"gatewayId": id, "podUid": pod, "startedAt": now - 60, "status": "ready", "version": "test", "customers": []string{}, "migratingIn": []string{}}
@@ -209,4 +221,10 @@ func testActivationRollback(t *testing.T, d *deploymentReconciler, guest *warmVM
 	if parked.ActivationLease["status"] != "parked" || proof["operationId"] != op || proof["retirementOperationId"] != nil || parked.Gateway.GatewayID != source || !reflect.DeepEqual(owner.Fences, parked.Fences) || !reflect.DeepEqual(failed, actual) || !reflect.DeepEqual(live.VMHome, before.VMHome) || live.VM["status"] != "SUSPENDED" || number(live.VMInstance["replicas"]) != 0 || len(guest.events) != oldEvents+1 {
 		t.Fatal("lost custody or changed rollback journal")
 	}
+
+	check(db.Gateways.PatchRoot(ctx, id, rec{"updatedBy": "prewarm"}, nil))
+	staleRetirement("activation rollback retained")
+	next := rec{"leaseId": "next", "generation": 5, "sourceGatewayId": source, "sourceAssignmentEpoch": 2, "entitlementTier": "retained", "sizingTier": "s", "builderSlug": "alice", "status": "requested"}
+	check(db.Users.SetActivationLease(ctx, uid, next, platformstate.ActivationLeaseFence{Statuses: []string{"parked"}}))
+	staleRetirement("activation rollback retained")
 }
