@@ -154,6 +154,12 @@ func (r *rollbackRun) boot(ctx context.Context) (*compute.VmDescription, error) 
 	if err := r.stopped(ctx); err != nil {
 		return nil, err
 	}
+	// A lost registry write leaves an attached home on the replacement.
+	// Let createFirstVM verify the inventory and attached disks first.
+	// Its pre-create callback still requires the original name and home free.
+	if r.Phase == "target-excluded" && r.Receipt["sourceRecreation"] != nil && r.Recreated() == nil {
+		return nil, r.recreate(ctx)
+	}
 	original, err := r.observe(ctx, r.Source, "source")
 	if err != nil {
 		if r.Phase != "target-excluded" {
