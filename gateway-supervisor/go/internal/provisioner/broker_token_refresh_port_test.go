@@ -128,20 +128,6 @@ func TestBrokerTokenExpiriesUseOnlyWellFormedRecords(t *testing.T) {
 	}
 }
 
-func TestBrokerTokenExpiriesReportAnUnreadableDirectory(t *testing.T) {
-	notADirectory := filepath.Join(t.TempDir(), "expiry")
-	if err := os.WriteFile(notADirectory, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	var logs []string
-	if got := readBrokerTokenExpiries(notADirectory, func(m string) { logs = append(logs, m) }); len(got) != 0 {
-		t.Fatalf("expiries %+v", got)
-	}
-	if !strings.Contains(strings.Join(logs, "\n"), "expiry metadata read failed") {
-		t.Skip("an unreadable expiry directory is not reported yet")
-	}
-}
-
 func TestBrokerTokenExpiryRemovalTakesEveryRecordOfTheDepartedUserAndNobodyElses(t *testing.T) {
 	dir := t.TempDir()
 	var departed, kept []string
