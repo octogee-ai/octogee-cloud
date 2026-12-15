@@ -551,7 +551,7 @@ func (l *LifecycleService) adoptGithubCheckoutLeased(slug, dir, target, remote s
 	if err := l.metadataDirectories(slug, target); err != nil {
 		return err
 	}
-	for _, path := range []string{target, target + trustReceiptSuffix} {
+	for _, path := range []string{target, target + trustReceiptSuffix, filepath.Join(local, "hooks")} {
 		if err := l.quarantineGitEntry(slug, target, path); err != nil {
 			return err
 		}

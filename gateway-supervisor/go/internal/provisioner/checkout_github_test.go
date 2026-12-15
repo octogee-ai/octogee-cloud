@@ -288,3 +288,20 @@ func TestGithubSwitchFailuresStayWithTheProject(t *testing.T) {
 		}
 	})
 }
+
+func TestAdoptedGithubCheckoutLeavesItsHooksBehind(t *testing.T) {
+	g := newGithubFixture(t)
+	g.localClone(t, "https://github.com/Octo-Org/app.git")
+	hook := filepath.Join(g.app, ".git", "hooks", "post-checkout")
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\ntouch /elsewhere\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	g.checkout(t)
+	g.assertCanonical(t, "app")
+	if entries, err := os.ReadDir(filepath.Join(g.l.metadataPath("alice", "app"), "hooks")); err == nil && len(entries) > 0 {
+		t.Fatalf("adopted metadata kept the checkout's hooks: %d entries", len(entries))
+	}
+	if data, _ := os.ReadFile(filepath.Join(g.app, "local")); string(data) != "local work" {
+		t.Fatal("adoption lost local work")
+	}
+}
