@@ -338,9 +338,6 @@ func (l *LifecycleService) ensureCheckout(ctx context.Context, slug, dir string,
 		return err
 	}
 	pointer, receiptPath, marker := filepath.Join(dir, ".git"), target+trustReceiptSuffix, target+refreshMarkerSuffix
-	if info, err := os.Lstat(pointer); err == nil && info.IsDir() && github && checkpoint == nil {
-		return nil
-	}
 	switchFrom := ""
 	if info, err := os.Lstat(target); err == nil && info.IsDir() {
 		current := readCheckoutFile(receiptPath)
@@ -360,8 +357,26 @@ func (l *LifecycleService) ensureCheckout(ctx context.Context, slug, dir string,
 			switchFrom = strings.Split(current, "\n")[1]
 		}
 	}
-	if switchFrom != "" && github && checkpoint == nil {
-		return fmt.Errorf("%w from %s", errCheckoutSourceChanged, switchFrom)
+	if github && checkpoint == nil {
+		remote := "https://github.com/" + p.RepoSource.Owner + "/" + p.RepoSource.Repo + ".git"
+		reason := ""
+		if switchFrom != "" {
+			reason = fmt.Sprintf("%s/%s: checkout source changed from %s", slug, p.ProjectSlug, switchFrom)
+		} else if info, err := os.Lstat(pointer); err == nil && info.IsDir() {
+			if cloneOrigin(filepath.Join(pointer, "config")) == remote {
+				return l.adoptGithubCheckout(slug, dir, target, remote, []byte(receipt))
+			}
+			reason = fmt.Sprintf("%s/%s: checkout carries its own .git for another origin", slug, p.ProjectSlug)
+		}
+		if reason != "" {
+			if err := l.switchGithubCheckout(ctx, slug, p.ProjectSlug, dir, target, remote, []byte(receipt), reason); err != nil {
+				return fmt.Errorf("%w: %s: %v", errCheckoutSourceChanged, reason, err)
+			}
+			if l.Log != nil {
+				l.Log(fmt.Sprintf("[git] Switched %s/%s to %s", slug, p.ProjectSlug, source))
+			}
+			return nil
+		}
 	}
 	var token *giteabroker.HTTPToken
 	var remote string
@@ -389,11 +404,8 @@ func (l *LifecycleService) ensureCheckout(ctx context.Context, slug, dir string,
 			return err
 		}
 	}
-	root := filepath.Join(l.OpenClawDir, "git-metadata")
-	for _, path := range []string{root, filepath.Join(root, slug), filepath.Dir(target)} {
-		if err := checkoutDirectory(path); err != nil {
-			return err
-		}
+	if err := l.metadataDirectories(slug, target); err != nil {
+		return err
 	}
 	if switchFrom != "" {
 		if err := l.switchCheckout(ctx, slug, p.ProjectSlug, dir, target, remote, []byte(receipt), checkpoint, token); err != nil {
@@ -445,6 +457,11 @@ func (l *LifecycleService) ensureCheckout(ctx context.Context, slug, dir string,
 		if err := l.cloneGithub(ctx, slug, p.ProjectSlug, dir); err != nil {
 			return err
 		}
+		if info, err := os.Lstat(pointer); err == nil && info.IsDir() {
+			if err := l.adoptGithubCheckout(slug, dir, target, remote, []byte(receipt)); err != nil {
+				return err
+			}
+		}
 	} else if err := l.cloneGitea(ctx, slug, dir, target, remote, []byte(receipt), checkpoint, token, heal); err != nil {
 		return err
 	}
@@ -452,6 +469,101 @@ func (l *LifecycleService) ensureCheckout(ctx context.Context, slug, dir string,
 		return err
 	}
 	return nil
+}
+
+func (l *LifecycleService) metadataDirectories(slug, target string) error {
+	root := filepath.Join(l.OpenClawDir, "git-metadata")
+	for _, path := range []string{root, filepath.Join(root, slug), filepath.Dir(target)} {
+		if err := checkoutDirectory(path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkoutConfig(slug, remote, branch string) []byte {
+	return []byte(fmt.Sprintf("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n\tsymlinks = false\n[user]\n\temail = %s@octogee.com\n\tname = Octo (%s)\n[remote \"origin\"]\n\turl = %s\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch \"%s\"]\n\tremote = origin\n\tmerge = refs/heads/%s\n", slug, slug, remote, branch, branch))
+}
+
+func cloneOrigin(config string) string {
+	info, err := os.Lstat(config)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 65536 {
+		return ""
+	}
+	data, err := os.ReadFile(config)
+	if err != nil {
+		return ""
+	}
+	section, url, urls := "", "", 0
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(strings.ToLower(line), "[include"):
+			return ""
+		case strings.HasPrefix(line, "["):
+			section = line
+		case section == `[remote "origin"]` && strings.HasPrefix(line, "url"):
+			url, urls = strings.TrimPrefix(line, "url = "), urls+1
+		}
+	}
+	if urls != 1 {
+		return ""
+	}
+	return url
+}
+
+func (l *LifecycleService) adoptGithubCheckout(slug, dir, target, remote string, receipt []byte) error {
+	local := filepath.Join(dir, ".git")
+	if cloneOrigin(filepath.Join(local, "config")) != remote {
+		return fmt.Errorf("GitHub checkout origin is not %s", remote)
+	}
+	if err := l.metadataDirectories(slug, target); err != nil {
+		return err
+	}
+	for _, path := range []string{target, target + trustReceiptSuffix} {
+		if err := l.quarantineGitEntry(slug, target, path); err != nil {
+			return err
+		}
+	}
+	if err := os.Rename(local, target); err != nil {
+		return err
+	}
+	if err := atomicfile.ReplaceFileAtomically(filepath.Join(target, "config"), checkoutConfig(slug, remote, "main"), 0600); err != nil {
+		return err
+	}
+	if err := atomicfile.ReplaceFileAtomically(target+trustReceiptSuffix, receipt, 0400); err != nil {
+		return err
+	}
+	return atomicfile.ReplaceFileAtomically(local, []byte("gitdir: "+target+"\n"), 0444)
+}
+
+func (l *LifecycleService) switchGithubCheckout(ctx context.Context, slug, project, dir, target, remote string, receipt []byte, reason string) error {
+	if !l.Isolated || l.BuilderSlug != slug {
+		return errors.New("GitHub checkout requires the configured owner")
+	}
+	lease, err := workspacelease.Acquire(dir, l.CustomersDir)
+	if err != nil {
+		return err
+	}
+	if lease == nil {
+		return errors.New("project checkout is in use")
+	}
+	for _, path := range []string{target, target + trustReceiptSuffix, target + refreshMarkerSuffix} {
+		if err == nil {
+			err = l.quarantineGitEntry(slug, target, path)
+		}
+	}
+	if err == nil {
+		err = l.setCheckoutAside(slug, project, dir, reason)
+	}
+	lease.Release()
+	if err != nil {
+		return err
+	}
+	if err := l.cloneGithub(ctx, slug, project, dir); err != nil {
+		return err
+	}
+	return l.adoptGithubCheckout(slug, dir, target, remote, receipt)
 }
 
 func (l *LifecycleService) switchCheckout(ctx context.Context, slug, project, dir, target, remote string, receipt []byte, checkpoint []string, token *giteabroker.HTTPToken) (err error) {
@@ -554,8 +666,7 @@ func (l *LifecycleService) cloneGitea(ctx context.Context, slug, dir, target, re
 	if err := checkCheckoutSize(limit, stage, meta); err != nil {
 		return err
 	}
-	cfg := fmt.Sprintf("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n\tsymlinks = false\n[user]\n\temail = %s@octogee.com\n\tname = Octo (%s)\n[remote \"origin\"]\n\turl = %s\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch \"%s\"]\n\tremote = origin\n\tmerge = refs/heads/%s\n", slug, slug, remote, branch, branch)
-	if err := atomicfile.ReplaceFileAtomically(filepath.Join(meta, "config"), []byte(cfg), 0600); err != nil {
+	if err := atomicfile.ReplaceFileAtomically(filepath.Join(meta, "config"), checkoutConfig(slug, remote, branch), 0600); err != nil {
 		return err
 	}
 	if checkpoint != nil {
