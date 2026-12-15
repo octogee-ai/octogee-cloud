@@ -14,6 +14,7 @@ import (
 
 type OwnerBinding struct {
 	Gateway, Login, Owner string
+	RetiredLogins         []string
 }
 type StoreHandoff struct {
 	Source, Target      OwnerBinding
@@ -68,6 +69,38 @@ func assertStoreIdentity(ctx context.Context, tx pgx.Tx, a SourceAnchor) error {
 	return nil
 }
 
+// Older retirement operations disabled the login but left its direct grant.
+// Only detach a proven historical Builder in the handoff transaction. A dry
+// run, a lost claim or any failed store validation rolls this back as well.
+func detachRetiredLogins(ctx context.Context, tx pgx.Tx, b OwnerBinding) error {
+	if len(b.RetiredLogins) == 0 {
+		return nil
+	}
+	rows, err := tx.Query(ctx, `SELECT l.rolname::text FROM pg_auth_members m
+ JOIN pg_roles r ON r.oid=m.roleid JOIN pg_roles l ON l.oid=m.member
+ WHERE r.rolname=$1 AND r.rolname ~ '^octogee_builder_[0-9a-f]{24}$'
+ AND NOT r.rolcanlogin AND NOT r.rolsuper AND NOT r.rolcreaterole
+ AND l.rolname=ANY($2::text[]) AND l.rolname ~ '^octogee_gateway_[0-9a-f]{24}$'
+ AND l.rolname<>$3 AND l.rolname<>current_user AND NOT l.rolcanlogin
+ AND NOT l.rolsuper AND NOT l.rolcreaterole AND NOT l.rolcreatedb AND NOT l.rolreplication AND NOT l.rolbypassrls
+ AND NOT EXISTS(SELECT FROM pg_auth_members g WHERE g.roleid=l.oid AND g.member<>(SELECT oid FROM pg_roles WHERE rolname=current_user))
+ AND NOT EXISTS(SELECT FROM pg_auth_members g WHERE g.member=l.oid AND g.roleid<>r.oid)
+ AND NOT EXISTS(SELECT FROM pg_stat_activity a WHERE a.usesysid=l.oid)`, b.Owner, b.RetiredLogins, b.Login)
+	if err != nil {
+		return err
+	}
+	logins, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	for _, login := range logins {
+		if _, err := tx.Exec(ctx, "REVOKE "+pgx.Identifier{b.Owner}.Sanitize()+" FROM "+pgx.Identifier{login}.Sanitize()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func verifyStoreOwner(ctx context.Context, tx pgx.Tx, b OwnerBinding) error {
 	var verified bool
 	err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_auth_members m JOIN pg_roles r ON r.oid=m.roleid JOIN pg_roles l ON l.oid=m.member
@@ -110,6 +143,11 @@ func (h StoreHandoff) lock(ctx context.Context, tx pgx.Tx, assertCurrent func() 
 	}
 	if err := assertCurrent(); err != nil {
 		return err
+	}
+	for _, b := range []OwnerBinding{h.Source, h.Target} {
+		if err := detachRetiredLogins(ctx, tx, b); err != nil {
+			return err
+		}
 	}
 	if err := verifyStoreOwner(ctx, tx, h.Source); err != nil {
 		return err

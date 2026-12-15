@@ -383,7 +383,7 @@ func (m *MigrationHTTPState) newPublication(ctx context.Context, scope transferS
 				phase = "publish-agent-claim"
 				return nil, errRefuseStage
 			} else if reason := tx.agentConflict(filepath.Join(root, rel), before); reason != "" {
-				retainedDigest, err = m.retainedAgentDigest(ctx, tx, claim, rel)
+				retainedDigest, err = m.retainedAgentDigest(ctx, tx, claim, rel, landing)
 				if err != nil {
 					phase = reason
 					return nil, errRefuseStage
