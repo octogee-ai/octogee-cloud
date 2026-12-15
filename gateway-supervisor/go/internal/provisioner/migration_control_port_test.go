@@ -5,7 +5,6 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -24,12 +23,8 @@ type controlRPC struct {
 	configErr    error
 	schedulerErr error
 	undrained    bool
-	stopErr      error
 	events       []string
 	scheduler    []map[string]any
-	cfg          map[string]any
-	revision     int
-	patches      []any
 }
 
 func (r *controlRPC) record(event string) {
@@ -48,65 +43,13 @@ func (r *controlRPC) ConfigGet(context.Context) (ConfigGetResult, error) {
 	if r.configErr != nil {
 		return ConfigGetResult{}, r.configErr
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.cfg == nil {
-		accounts := map[string]any{"chris-coach": map[string]any{}, "chris-proj-web": map[string]any{}, "dana-coach": map[string]any{}}
-		r.cfg = map[string]any{"channels": map[string]any{"mattermost": map[string]any{"accounts": accounts}}}
-	}
-	hash := fmt.Sprintf("r%d", r.revision)
-	return ConfigGetResult{Hash: hash, ConfigRevisionHash: hash, AppliedConfigHash: hash, Config: jsonClone(r.cfg)}, nil
-}
-
-func (r *controlRPC) ConfigPatch(_ context.Context, patch any, base string, _ []string) (ConfigPatchResult, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if base != fmt.Sprintf("r%d", r.revision) {
-		return ConfigPatchResult{}, &OpenclawWireError{Code: "hash-mismatch", Message: "stale"}
-	}
-	r.patches = append(r.patches, jsonClone(patch))
-	r.cfg = mergeJSONPatch(r.cfg, patch).(map[string]any)
-	r.revision++
-	r.events = append(r.events, "config patch")
-	return ConfigPatchResult{OK: true, Config: jsonClone(r.cfg), Hash: fmt.Sprintf("r%d", r.revision)}, nil
-}
-
-func mergeJSONPatch(target, patch any) any {
-	p, ok := patch.(map[string]any)
-	if !ok {
-		return jsonClone(patch)
-	}
-	out, _ := jsonClone(target).(map[string]any)
-	if out == nil {
-		out = map[string]any{}
-	}
-	for k, v := range p {
-		if v == nil {
-			delete(out, k)
-			continue
-		}
-		out[k] = mergeJSONPatch(out[k], v)
-	}
-	return out
-}
-
-func (r *controlRPC) accountEnabled(id string) any {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	account, present := mattermostAccounts(r.cfg)[id]
-	if !present {
-		return "absent"
-	}
-	enabled, set := asMap(account)["enabled"]
-	if !set {
-		return "unset"
-	}
-	return enabled
+	accounts := map[string]any{"chris-coach": map[string]any{}, "chris-proj-web": map[string]any{}, "dana-coach": map[string]any{}}
+	return ConfigGetResult{ConfigRevisionHash: "r1", AppliedConfigHash: "r1", Config: map[string]any{"channels": map[string]any{"mattermost": map[string]any{"accounts": accounts}}}}, nil
 }
 
 func (r *controlRPC) ChannelsStop(_ context.Context, channel, account string) error {
 	r.record("stop " + channel + ":" + account)
-	return r.stopErr
+	return nil
 }
 
 func (r *controlRPC) ChannelsStart(_ context.Context, channel, account string) (bool, error) {
@@ -315,7 +258,7 @@ func TestQuiesceHoldsVoiceThenStopsOnlyTheUsersChannels(t *testing.T) {
 	if status != http.StatusOK || !sameJSON(t, body, `{"migrationId":"mig-1","slug":"chris","drained":true,"runningCount":0}`) {
 		t.Fatalf("%d %v", status, body)
 	}
-	if got := h.rpc.recorded(); !slices.Equal(got[:2], []string{"voice hold", "config patch"}) || !slices.Equal(slices.Sorted(slices.Values(got[2:])), []string{"stop mattermost:chris-coach", "stop mattermost:chris-proj-web"}) {
+	if got := h.rpc.recorded(); !slices.Equal(got[:1], []string{"voice hold"}) || !slices.Equal(slices.Sorted(slices.Values(got[1:])), []string{"stop mattermost:chris-coach", "stop mattermost:chris-proj-web"}) {
 		t.Fatalf("events %v", got)
 	}
 	if v := h.voiceCalls(); len(v) != 1 || v[0]["slug"] != "chris" || v[0]["operationId"] != "mig-1" {
@@ -334,7 +277,7 @@ func TestQuiesceHoldsTheSchedulerOnlyForASchedulerHandoff(t *testing.T) {
 		if p["operationId"] != "mig-1:scheduler:1" || p["phase"] != "hold" || p["retainNonportable"] != true {
 			t.Fatalf("params %v", p)
 		}
-		if got := h.rpc.recorded(); got[1] != "scheduler hold" || got[2] != "config patch" || !strings.HasPrefix(got[3], "stop ") {
+		if got := h.rpc.recorded(); got[1] != "scheduler hold" || !strings.HasPrefix(got[2], "stop ") {
 			t.Fatalf("scheduler not held before channels stopped: %v", got)
 		}
 	})
@@ -720,16 +663,4 @@ func TestResumeRefreshesSourceControlBeforeAnyResumeEffect(t *testing.T) {
 			t.Fatalf("%d %v %v", status, body, h.rpc.recorded())
 		}
 	})
-}
-
-func jsonClone(v any) any {
-	raw, err := json.Marshal(v)
-	if err != nil {
-		panic(err)
-	}
-	var out any
-	if err := json.Unmarshal(raw, &out); err != nil {
-		panic(err)
-	}
-	return out
 }

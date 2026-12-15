@@ -171,7 +171,7 @@ func (m *MigrationHTTPState) HandleQuiesce(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if qRes.Drained && stopMM {
-		if err := m.closeUserChannels(r.Context(), env.Slug); err != nil {
+		if err := m.setUserChannels(r.Context(), env.Slug, false, nil); err != nil {
 			writeJSON(w, 500, map[string]string{"error": "channel quiescence not confirmed"})
 			return
 		}
@@ -564,21 +564,14 @@ func (m *MigrationHTTPState) HandleResume(w http.ResponseWriter, r *http.Request
 			return
 		}
 	} else {
-		_, err := sourcetransferstage.SourceReceipt(m.OpenClawDir, env.Slug)
-		detached := !errors.Is(err, os.ErrNotExist)
-		if detached && (err != nil || m.finalCandidate == nil || m.resumeDetached(r.Context(), transferScope{env.MigrationID, env.Slug, "final"}, m.finalCandidate.ops) != nil) {
-			busyImport(w)
-			return
-		}
-		if err := m.reopenUserChannels(r.Context(), env.Slug); err != nil {
-			writeJSON(w, 500, map[string]string{"error": "channel resume failed"})
-			return
-		}
-		if !detached {
-			if err := m.setUserChannels(r.Context(), env.Slug, true, nil); err != nil {
-				writeJSON(w, 500, map[string]string{"error": "channel resume failed"})
+		if _, err := sourcetransferstage.SourceReceipt(m.OpenClawDir, env.Slug); !errors.Is(err, os.ErrNotExist) {
+			if err != nil || m.finalCandidate == nil || m.resumeDetached(r.Context(), transferScope{env.MigrationID, env.Slug, "final"}, m.finalCandidate.ops) != nil {
+				busyImport(w)
 				return
 			}
+		} else if err := m.setUserChannels(r.Context(), env.Slug, true, nil); err != nil {
+			writeJSON(w, 500, map[string]string{"error": "channel resume failed"})
+			return
 		}
 	}
 	if _, err := m.voiceTransition(r.Context(), env.Slug, env.MigrationID, "resume"); err != nil {

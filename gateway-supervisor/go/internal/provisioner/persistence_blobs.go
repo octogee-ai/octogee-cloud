@@ -350,13 +350,6 @@ func RemoveDepartedUserFileState(openclawDir, slug string, logFn func(string)) e
 		return err
 	}
 	_ = clearMigratingInPin(filepath.Join(openclawDir, "customers"), slug)
-	closed, err := publicationFile(openclawDir, slug, quiescedAccountsFile)
-	if err != nil {
-		return err
-	}
-	if err := os.Remove(closed); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
 	return nil
 }
 
