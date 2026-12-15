@@ -116,6 +116,12 @@ func TestPostgresPlatformAdminContract(t *testing.T) {
 	if root, err := db.Gateways.GetRoot(ctx, "isolated-contract"); err != nil || root != nil || prepares != 1 {
 		t.Fatalf("refused isolated create left state: root %v err %v", root, err)
 	}
+	for _, field := range []string{`"ownerUid":"u1"`, `"builderSlug":"alice"`, `"userSlug":"alice"`, `"profile":"standard"`} {
+		request("operator", "POST", "/gateways", `{"gatewayId":"shared-owned",`+field+`}`, 400, "not accepted")
+	}
+	if root, err := db.Gateways.GetRoot(ctx, "shared-owned"); err != nil || root != nil || prepares != 1 {
+		t.Fatalf("refused owner fields left state: root %v err %v", root, err)
+	}
 	if prepares != 1 {
 		t.Fatal("duplicate touched gateway credentials")
 	}
