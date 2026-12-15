@@ -114,7 +114,7 @@ func testSourceRecovery(t *testing.T, db *platformstate.Store) {
 		at += elapsed
 		pending, err := db.Journal.GetOperation(ctx, move.ID)
 		check(err)
-		check(worker.recordFailure(ctx, *pending, at-1, &surge.SchedulerError{Status: 400, Code: "invalid_durable_config_preflight"}))
+		check(failureErr(worker.recordFailure(ctx, *pending, at-1, &surge.SchedulerError{Status: 400, Code: "invalid_durable_config_preflight"})))
 	}
 	request(409) // No replacement pair.
 	scaler, err := db.ControllerState.GetSharedPoolScaler(ctx)

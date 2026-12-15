@@ -391,7 +391,7 @@ func (p *Poller) applyObservation(ctx context.Context, gatewayID string, state *
 				p.mu.Unlock()
 			}()
 			if err := p.deps.EvictSlug(ctx, gatewayID, s); err != nil && ctx.Err() == nil && p.deps.Logger != nil {
-				p.deps.Logger.Error("isolated departure cleanup deferred", servicelogger.Fields{"gatewayId": gatewayID})
+				p.deps.Logger.Warn("isolated departure cleanup deferred", servicelogger.Fields{"gatewayId": gatewayID, "error": err.Error()})
 			}
 		}(slug)
 	}
