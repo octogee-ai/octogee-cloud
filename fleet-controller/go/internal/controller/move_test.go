@@ -44,7 +44,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 	}
 	priv := testFleetKey(t)
 	var err error
-	for i, which := range []string{"wrong-job", "preflight", "failed-flush", "interrupted", "reclaim", "preempted", "restore", "ok", "builder", "stale-builder", "flush-builder", "partial", "missing", "legacy-builder", "upgrade-builder", "expired-builder", "expired-upgrade-builder", "stop-builder"} {
+	for i, which := range []string{"wrong-job", "preflight", "failed-flush", "interrupted", "reclaim", "preempted", "restore", "ok", "builder", "stale-builder", "flush-builder", "partial", "missing", "legacy-builder", "upgrade-builder", "expired-builder", "expired-upgrade-builder", "stop-builder", "starter-builder", "lost-starter-builder"} {
 		expired := strings.HasPrefix(which, "expired-")
 		upgraded := strings.HasSuffix(which, "upgrade-builder")
 		legacy := which == "legacy-builder" || upgraded || expired
@@ -57,6 +57,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 		epoch := i
 		builder := strings.HasSuffix(which, "builder")
 		fallback := which == "stop-builder"
+		starter := strings.HasSuffix(which, "starter-builder")
 		returnID := fmt.Sprint(98765 + i)
 		instance := "99891"
 		if upgraded {
@@ -128,6 +129,10 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 				check(db.FleetRegistry.Create(ctx, rec{"gatewayId": to, "runtime": "gce-vm", "createdAt": 1, "release": 1, "lastError": rec{}, "lifecycle": "serving", "helm": rec{}, "heartbeat": rec{}, "vm": rec{"instanceId": instance, "instanceName": "legacy-vm", "status": "RUNNING", "zone": "test-a", "internalIp": "10.0.0.2"}, "vmInstance": rec{"ownerUid": uid, "builderSlug": slug, "replicas": 1}}))
 			}
 			check(db.Users.SetActivationLease(ctx, uid, map[string]any{"leaseId": "lease", "generation": generation, "sourceGatewayId": from, "sourceAssignmentEpoch": epoch, "targetGatewayId": to, "status": "provisioning"}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
+			if starter {
+				check(db.Gateways.PatchRoot(ctx, to, map[string]any{"allocation": map[string]any{"leaseId": lease, "generation": generation, "claimedByUid": uid, "ephemeralHomeGiB": 4}, "ephemeralWriter": map[string]any{"podUid": "dst", "podName": "pod-starter"}}, nil))
+				check(db.FleetRegistry.Create(ctx, map[string]any{"gatewayId": to, "runtime": "cluster", "release": 1, "createdAt": 1, "lifecycle": "serving", "heartbeat": map[string]any{}, "lastError": map[string]any{}, "helm": map[string]any{}}))
+			}
 			id = testQueueActivation(t, db, uid, slug, from, to, generation)
 		} else if which == "ok" {
 			a, err := db.Gateways.GetAssignment(ctx, from, uid)
@@ -290,6 +295,18 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 				}
 			case "verify":
 				rsp["ready"] = true
+				if starter {
+					if (load().CutoverCommittedAt != nil) != builder || builder && sends["resume"] != 1 || sends["restore"] != 0 {
+						t.Fatal("unsafe verification order", sends)
+					}
+					rsp["checks"] = map[string]bool{"customerDir": true, "mountMarked": true, "coachWired": !builder, "configuredBuilderOverlay": builder, "workspaceGit": builder, "gitRemote": builder}
+					if builder {
+						rsp["configTransferMode"] = "configured-builder-system-config"
+					}
+					if sends[action] == 0 {
+						rsp["slug"] = "another"
+					}
+				}
 			case "unmount":
 				if operator && !builder {
 					// Cluster cleanup restarts only OpenClaw, acknowledging before Ready.
@@ -469,6 +486,11 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 				return verify(ctx)
 			},
 		}
+		if starter {
+			sm.Target.Name = "pod-starter"
+			sm.Target.GatewayContainerID = "gw"
+			sm.Target.EdgeContainerID = "edge"
+		}
 		if which == "preempted" {
 			target := &sm.Target
 			target.Name = "pod-old"
@@ -533,6 +555,51 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 			first = selected[0]
 		}
 		err = sm.Run(ctx, first)
+		if starter {
+			held := load()
+			if err == nil || held.Status != "running" || held.CutoverCommittedAt == nil || sends["verify"] != 1 || sends["restore"] != 0 {
+				t.Fatal("activation crossed wrong verification receipt", err, held.Status, sends)
+			}
+			changed := sm
+			changed.Target.Name = "replacement"
+			if changed.Run(ctx, held) == nil || sends["verify"] != 1 || load().Revision != held.Revision {
+				t.Fatal("replacement accepted during verification")
+			}
+			if which == "lost-starter-builder" {
+				d := deploymentReconciler{store: db, now: time.Now}
+				for _, tc := range []struct {
+					uid, method string
+					at          int64
+				}{
+					{"replacement", "terminal-pod", *held.CutoverCommittedAt},
+					{"dst", "terminal-pod", *held.CutoverCommittedAt - 1},
+					{"dst", "compute-instance-gone", *held.CutoverCommittedAt},
+					{"dst", "heartbeat-missing", *held.CutoverCommittedAt},
+				} {
+					check(db.Gateways.PatchRoot(ctx, to, map[string]any{"ephemeralWriter": map[string]any{"podUid": tc.uid, "podName": "pod-starter", "exclusion": map[string]any{"at": tc.at, "method": tc.method}}}, nil))
+					if d.sharedMove(ctx, held) == nil || load().Revision != held.Revision {
+						t.Fatal("unproven activation loss accepted", tc)
+					}
+				}
+				check(db.Gateways.PatchRoot(ctx, to, map[string]any{"ephemeralWriter": map[string]any{"podUid": "dst", "podName": "pod-starter", "exclusion": map[string]any{"at": time.Now().UnixMilli(), "method": "terminal-pod"}}}, nil))
+				check(d.sharedMove(ctx, held))
+				failed := load()
+				a, e := db.Gateways.GetAssignment(ctx, to, uid)
+				check(e)
+				tr, e := db.ScheduleTransfers.Get(ctx, uid, "mig-"+id)
+				check(e)
+				if failed.Status != "failed" || value(failed.Error) != adminapi.DisklessActivationExcluded || failed.RolledBack == nil || *failed.RolledBack || failed.SchedulerHandoffReleased == nil || !*failed.SchedulerHandoffReleased || failed.SchedulerHandoffReleasedAt == nil || failed.CompletedAt == nil || *failed.SchedulerHandoffReleasedAt != *failed.CompletedAt || a == nil || a.State != "serving" || a.Epoch != epoch+1 || tr == nil || tr.RestoredTo != "" || sends["restore"] != 0 {
+					t.Fatal("invalid terminal writer receipt")
+				}
+				continue
+			}
+			// The node may be identified only once Kubernetes reports placement.
+			check(db.Gateways.PatchRoot(ctx, to, map[string]any{"ephemeralWriter": map[string]any{"podUid": "dst", "podName": "pod-starter", "node": map[string]any{"providerId": "gce://project/zone/node", "instanceId": "123"}}}, nil))
+			err = sm.Run(ctx, held)
+			if nestedMap(nestedMap(nestedMap(load().Output, "disklessWriter"), "writer"), "node")["instanceId"] != "123" {
+				t.Fatal("late writer node not pinned", err)
+			}
+		}
 		if upgraded {
 			held := load()
 			if err == nil || held.CutoverCommittedAt != nil || priorVM.checks != 2 || sends["retire"] != 0 || sends["restore"] != 0 {
@@ -692,7 +759,11 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 				t.Fatalf("%s rollback failed: %v %+v", which, sends, op)
 			}
 		} else if builder {
-			if op.Status != "succeeded" || op.CutoverCommittedAt == nil || sends["verify"] != 0 || sends["resume"] != resumeCount || nestedMap(op.SchedulerHandoff, "builderAcknowledgment")["targetPodUid"] != targetUID || sends["unmount-"+from] != 1 {
+			wantVerify := 0
+			if starter {
+				wantVerify = 2
+			}
+			if op.Status != "succeeded" || op.CutoverCommittedAt == nil || sends["verify"] != wantVerify || sends["resume"] != resumeCount || nestedMap(op.SchedulerHandoff, "builderAcknowledgment")["targetPodUid"] != targetUID || sends["unmount-"+from] != 1 {
 				t.Fatal("builder handoff failed", op.Status, sends)
 			}
 		} else if op.Status != "succeeded" || op.CutoverCommittedAt == nil || sends["verify"] != 1 || sends["unmount-"+from] != 1 || sends["resume"] != 0 || sends["prepare-rsync-import-final"] != attempts {
@@ -847,6 +918,42 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 			})
 			t.Run("departed-owner", func(t *testing.T) { testDepartedOwner(t, db, *a, from, id) })
 			t.Run("retire-pod", func(t *testing.T) { testRetireAfterReturn(t, db, from) })
+		}
+		if starter {
+			builder = false
+			from, to = to, "shared-starter"
+			check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": to, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
+			now := time.Now().UnixMilli()
+			check(db.FleetRegistry.Create(ctx, map[string]any{"gatewayId": to, "release": 1, "lastError": map[string]any{}, "runtime": "cluster", "createdAt": 1, "lifecycle": "serving", "helm": map[string]any{}, "heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": now}, "kubernetes": map[string]any{"status": "ready", "observedAt": now, "totalPods": 1, "readyPods": 1}}))
+			id = "builder-return-" + from + "-g1"
+			sends = map[string]int{}
+			next := u.ActivationLease
+			next["returnRequestedAt"] = time.Now().UnixMilli()
+			check(db.Users.SetActivationLease(ctx, uid, next, platformstate.ActivationLeaseFence{Statuses: []string{"active"}}))
+			testPlacementVerb(t, db, uid, "activation-lease/advance", `{"leaseId":"lease","generation":1,"fromStatus":"active","toStatus":"returning"}`)
+			testPlacementVerb(t, db, uid, "placement-migrations", fmt.Sprintf(`{"operationId":%q,"slug":%q,"fromGatewayId":%q,"toGatewayId":%q,"expectedTargetUsersAtMost":0,"source":"builder-activation-lease"}`, id, slug, from, to))
+			sm.Source, sm.Target = sm.Target, sm.Source
+			sm.Source.Ready = true
+			if e := sm.Run(ctx, load()); e == nil || load().CutoverCommittedAt != nil || sends["verify"] != 1 || sends["restore"] != 0 {
+				t.Fatal("return crossed wrong verification receipt", e, sends)
+			}
+			check(sm.Run(ctx, load()))
+			a, e := db.Gateways.GetAssignment(ctx, to, uid)
+			check(e)
+			done := load()
+			if done.Status != "succeeded" || done.CutoverCommittedAt == nil || a == nil || a.Epoch != epoch+2 || sends["verify"] != 2 || sends["unmount-"+from] != 1 || sends["restore"] != 1 || sends["finish-rsync-import-final"] != 1 {
+				t.Fatal("incomplete Starter return", sends)
+			}
+			check(db.FleetRegistry.Patch(ctx, from, map[string]any{"heartbeat": map[string]any{"lastHeartbeatAt": *done.CompletedAt + 1, "status": "ready", "mountedCustomers": []any{}, "migratingIn": []any{}}}, nil))
+			body := fmt.Sprintf(`{"ownerUid":%q,"generation":1,"leaseId":"lease","reason":"builder-returned","authoritativeGatewayId":%q,"telemetryFenceOperationId":%q,"telemetryFenceStatus":"succeeded"}`, uid, to, id)
+			req := httptest.NewRequest("POST", "/api/admin/isolated-gateways/"+from+"/retire-owned", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Internal-Service-Key", "fixture")
+			rec := httptest.NewRecorder()
+			adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: time.Now}).Handler().ServeHTTP(rec, req)
+			if rec.Code != 200 {
+				t.Fatal("real return proof rejected", rec.Code, rec.Body.String())
+			}
 		}
 		if which == "builder" || fallback {
 			expectedRows := 5

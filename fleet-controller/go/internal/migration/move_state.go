@@ -88,6 +88,12 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 		if root == nil || !moveGateway(*root, req) || root.RuntimeRestartFence != nil || root.RetirementClaim != nil || root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || root.DesiredRelease < 1 || !sameShard(root.AgentStoreShardID, user.AgentStoreShardID) {
 			return state, errScope
 		}
+		if diskless(*root) {
+			if err := CheckDisklessWriter(ctx, tx, *root); err != nil {
+				return state, err
+			}
+			req.Diskless = true
+		}
 		if id == req.From {
 			state.Source = *root
 			req.FromRelease = root.DesiredRelease
@@ -132,6 +138,9 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 		default:
 			return state, errScope
 		}
+	}
+	if !validDisklessMove(state.Source, state.Target, *op, req) || req.Diskless && user.Fences.PendingNativeSchedulerRetirement != nil {
+		return state, errDisklessWriter
 	}
 	parked := req.ReturnInstance != "" && op.CutoverCommittedAt != nil && state.Source.DesiredStatus == "paused" && state.Source.UpdatedBy == op.ID
 	if !parked && state.Source.DesiredStatus != "draining" && state.Source.DesiredStatus != "running" || state.Target.DesiredStatus != "running" {
@@ -374,7 +383,7 @@ func moveGateway(r platformstate.GatewayRoot, in HandoffRequest) bool {
 		return r.OwnerUID == nil && r.BuilderSlug == nil && r.Allocation == nil
 	case "isolated":
 		a := r.Allocation
-		return r.OwnerUID != nil && *r.OwnerUID == in.UID && r.BuilderSlug != nil && *r.BuilderSlug == in.Slug && a != nil && a.Kind == "disposable-builder" && a.Generation > 0 && a.ClaimedByUID == in.UID && a.LeaseID != "" && a.EphemeralHomeGiB == nil
+		return r.OwnerUID != nil && *r.OwnerUID == in.UID && r.BuilderSlug != nil && *r.BuilderSlug == in.Slug && a != nil && a.Kind == "disposable-builder" && a.Generation > 0 && a.ClaimedByUID == in.UID && a.LeaseID != "" && (!diskless(r) || claimedWriter(r))
 	}
 	return false
 }
