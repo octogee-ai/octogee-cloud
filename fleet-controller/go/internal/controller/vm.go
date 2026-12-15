@@ -84,7 +84,7 @@ func operateFencedVM(ctx context.Context, client compute.VmClient, root platform
 				}
 				err = client.Start(ctx, zone, name)
 			}
-			if err != nil {
+			if compute.IsStockoutOrQuotaError(err) {
 				err = fmt.Errorf("%w: %w", errStartRefused, err)
 			}
 		case "SUSPENDED":

@@ -365,11 +365,15 @@ func TestPostgresCommittedMoveStillRefusesOtherRestarts(t *testing.T) {
 type unstartableWarmVM struct {
 	*warmVM
 	starts int
+	err    error
 }
 
 func (v *unstartableWarmVM) Start(context.Context, string, string) error {
 	v.starts++
-	return errors.New("ZONE_RESOURCE_POOL_EXHAUSTED")
+	if v.err != nil {
+		return v.err
+	}
+	return &compute.ComputeError{StatusCode: 500, Reason: "ZONE_RESOURCE_POOL_EXHAUSTED", Message: "zone does not have enough resources"}
 }
 
 func TestPostgresCommittedActivationWithAnUnstartableGuest(t *testing.T) {

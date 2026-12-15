@@ -41,7 +41,7 @@ type failingStartVM struct {
 
 func (v *failingStartVM) Start(context.Context, string, string) error {
 	v.starts++
-	return errors.New("ZONE_RESOURCE_POOL_EXHAUSTED")
+	return &compute.ComputeError{StatusCode: 500, Reason: "ZONE_RESOURCE_POOL_EXHAUSTED", Message: "zone does not have enough resources"}
 }
 
 type stoppedGuestMove struct {

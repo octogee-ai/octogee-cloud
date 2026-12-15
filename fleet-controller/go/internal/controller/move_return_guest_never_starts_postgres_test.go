@@ -2,7 +2,6 @@ package controller
 
 import (
 	"context"
-	"errors"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -137,7 +136,7 @@ type onceRefusedVM struct {
 func (v *onceRefusedVM) Start(ctx context.Context, zone, name string) error {
 	if !v.refused {
 		v.refused = true
-		return errors.New("ZONE_RESOURCE_POOL_EXHAUSTED")
+		return &compute.ComputeError{StatusCode: 500, Reason: "ZONE_RESOURCE_POOL_EXHAUSTED", Message: "zone does not have enough resources"}
 	}
 	return v.warmVM.Start(ctx, zone, name)
 }
@@ -159,5 +158,28 @@ func TestPostgresCommittedReturnFinishesWhenARefusedStartSucceedsOnRetry(t *test
 	end := c.drive(sm, 6*time.Hour)
 	if end.op.Status != "succeeded" || c.vm.state.Status != "SUSPENDED" || end.op.Output["nativeSourcePark"].(map[string]any)["parked"] != "suspended" {
 		t.Fatalf("a guest that started on retry did not finish its return normally: %s at %v, guest %s, park %v", end.op.Status, lastStep(end.op), c.vm.state.Status, end.op.Output["nativeSourcePark"])
+	}
+}
+
+func TestPostgresCommittedReturnRetriesATransientStartError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"server error", &compute.ComputeError{StatusCode: 503, Reason: "backendError", Message: "service unavailable"}},
+		{"deadline", context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCommittedGuestMove(t, true)
+			sm := c.commitThenStop(t)
+			failing := &unstartableWarmVM{warmVM: c.vm, err: tc.err}
+			c.d.vm = failing
+			end := c.drive(sm, time.Hour)
+			rt, err := c.db.FleetRegistry.Get(c.ctx, c.iso)
+			c.check(err)
+			if end.op.Status != "running" || end.op.Output["nativeSourcePark"] != nil || rt.VM["stopReason"] != "preempted" || failing.starts < 30 {
+				t.Fatalf("a transient start error was treated as a refusal: %s at %v, park %v, registry %v, %d starts", end.op.Status, lastStep(end.op), end.op.Output["nativeSourcePark"], rt.VM, failing.starts)
+			}
+		})
 	}
 }
