@@ -196,6 +196,28 @@ func PersistAssignedSharedUsers(ctx context.Context, gate *surgeopenclaw.Readine
 	}
 }
 
+func PersistAssignedIsolatedUser(ctx context.Context, slug string, runtime *RuntimeTracker,
+	readUsers func(context.Context) ([]string, error), persist func(context.Context, string) error, logFn func(string)) error {
+	if logFn == nil {
+		logFn = func(string) {}
+	}
+	if ctx.Err() != nil || slug == "" {
+		return nil
+	}
+	if runtime != nil && !runtime.isMounted(slug) {
+		return nil
+	}
+	slugs, err := readUsers(ctx)
+	if err != nil {
+		logFn(fmt.Sprintf("[project-autosave] assigned user read failed: %v", err))
+		return nil
+	}
+	if !slices.Contains(slugs, slug) {
+		return nil
+	}
+	return persist(ctx, slug)
+}
+
 type ProjectAutosaveLoop struct {
 	mu      sync.Mutex
 	closed  bool
@@ -366,5 +388,46 @@ func NewBrokeredBlobSyncAll(openclawDir string, broker *fleetbroker.Client, logF
 	customersDir := filepath.Join(openclawDir, "customers")
 	return func(ctx context.Context) error {
 		return prestopflush.BlobSyncAll(ctx, customersDir, func(string) prestopflush.BlobStore { return store }, false, logFn)
+	}
+}
+
+func SyncAssignedUserBlobs(ctx context.Context, openclawDir string, runtime *RuntimeTracker,
+	readUsers func(context.Context) ([]string, error), syncSlug func(context.Context, string) error, logFn func(string)) error {
+	if logFn == nil {
+		logFn = func(string) {}
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	if runtime != nil && len(runtime.MountedUsers()) == 0 {
+		return nil
+	}
+	slugs, err := readUsers(ctx)
+	if err != nil {
+		return fmt.Errorf("assigned user read failed: %w", err)
+	}
+	customersDir := filepath.Join(openclawDir, "customers")
+	for _, slug := range slugs {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if runtime != nil && !runtime.isMounted(slug) {
+			continue
+		}
+		info, sErr := os.Lstat(filepath.Join(customersDir, slug))
+		if sErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			continue
+		}
+		if err := syncSlug(ctx, slug); err != nil {
+			logFn(fmt.Sprintf("⚠ [blob-sync] %s: %v", slug, err))
+		}
+	}
+	return nil
+}
+
+func NewAssignedBrokeredBlobSyncAll(openclawDir string, runtime *RuntimeTracker, broker *fleetbroker.Client, logFn func(string)) func(context.Context) error {
+	syncSlug := NewBrokeredBlobSyncForSlug(openclawDir, broker, logFn)
+	return func(ctx context.Context) error {
+		return SyncAssignedUserBlobs(ctx, openclawDir, runtime, broker.ProvisionedUserSlugs, syncSlug, logFn)
 	}
 }
