@@ -79,7 +79,7 @@ func (a *FullPlatformStateAdapter) ScheduleDeletion(ctx context.Context, uid str
 			out = deletionResult{code: 409, reason: "conflict"}
 			return nil
 		}
-		if u.Fences.RestoreFence != nil || u.Fences.SourceTransferFence != nil {
+		if u.Fences.RestoreFence != nil {
 			out = deletionResult{code: 409, reason: "workspace_busy"}
 			return nil
 		}

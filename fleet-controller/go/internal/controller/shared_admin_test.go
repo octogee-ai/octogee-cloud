@@ -23,10 +23,6 @@ func testSharedAdmin(t *testing.T, db *platformstate.Store) {
 		}
 	}
 	now := time.Now()
-	check(db.Config.PatchOrchestrator(ctx, recoveryMap{"placementAutomationOwner": "client", "placementAutomationYieldedAt": now.UnixMilli()}, ""))
-	defer func() {
-		check(db.Config.PatchOrchestrator(ctx, recoveryMap{"placementAutomationOwner": "fleet-controller", "placementAutomationYieldedAt": nil}, ""))
-	}()
 	const uid, slug, from, to, id = "u-drain", "drain", "shared-drain", "shared-drain2", "move-drain"
 	missing := false
 	srv := adminapi.NewServer(adminapi.ServerDeps{Store: db, ObserveGatewayPods: func(_ context.Context, id string) (kube.GatewayPodDiagnostics, error) {
@@ -150,10 +146,6 @@ func testSharedRoll(t *testing.T, db *platformstate.Store) {
 	const from, to = "shared-lost", "shared-peer"
 	now := time.Now()
 	at := now.UnixMilli()
-	check(db.Config.PatchOrchestrator(ctx, recoveryMap{"placementAutomationOwner": "client", "placementAutomationYieldedAt": at}, ""))
-	defer func() {
-		check(db.Config.PatchOrchestrator(ctx, recoveryMap{"placementAutomationOwner": "fleet-controller", "placementAutomationYieldedAt": nil}, ""))
-	}()
 	diag := kube.GatewayPodDiagnostics{Status: kube.PodStatusUnknown}
 	srv := adminapi.NewServer(adminapi.ServerDeps{Store: db, ObserveGatewayPods: func(_ context.Context, id string) (kube.GatewayPodDiagnostics, error) {
 		if id != from {

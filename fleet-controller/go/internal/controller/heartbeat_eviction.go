@@ -50,7 +50,7 @@ func departureMigration(ctx context.Context, tx *platformstate.Store, observed *
 	}
 	owner, err := tx.Users.Get(ctx, uid)
 	if err != nil || owner == nil || value(owner.Slug) != slug || owner.Gateway == nil || owner.Gateway.GatewayID == id ||
-		owner.Fences.Migration != nil || owner.Fences.RestoreFence != nil || owner.Fences.SourceTransferFence != nil ||
+		owner.Fences.Migration != nil || owner.Fences.RestoreFence != nil ||
 		owner.Fences.RuntimeResetPending() || owner.Fences.ComputerRecovery != nil ||
 		owner.AccountLifecycle != nil && owner.AccountLifecycle.Status != "active" {
 		return "", err

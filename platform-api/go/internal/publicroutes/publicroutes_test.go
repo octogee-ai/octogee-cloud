@@ -569,7 +569,7 @@ func TestAdminRoutesAuthorizationAndCRUD(t *testing.T) {
 		}
 	}
 	for _, tc := range []struct{ method, path string }{
-		{"POST", "/gateways"}, {"POST", "/users/u1/delete"}, {"GET", "/users"}, {"PUT", "/sizing-profiles/builder-1"}, {"GET", "/fleet/state"}, {"GET", "/placement-automation"}, {"POST", "/shared-gateways"}, {"GET", "/gateway-releases/example"},
+		{"POST", "/gateways"}, {"POST", "/users/u1/delete"}, {"GET", "/users"}, {"PUT", "/sizing-profiles/builder-1"}, {"GET", "/fleet/state"}, {"POST", "/shared-gateways"}, {"GET", "/gateway-releases/example"},
 	} {
 		req := httptest.NewRequest(tc.method, tc.path, nil)
 		req.Header.Set("Authorization", "Bearer adm")

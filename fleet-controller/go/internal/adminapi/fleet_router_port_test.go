@@ -76,9 +76,6 @@ func TestPostgresUserDeletionRefusesWhileAFenceOrForwardMigrationHoldsTheUser(t 
 		setup func(*fleetRouterPort)
 	}{
 		{"restore fence", func(p *fleetRouterPort) { p.fence("u2", "restoreFence", placementRow{"phase": "dispatched"}) }},
-		{"source transfer fence", func(p *fleetRouterPort) {
-			p.fence("u2", "sourceTransferFence", placementRow{"phase": "dispatched"})
-		}},
 		{"pending move past its source flush", func(p *fleetRouterPort) {
 			input := placementRow{"uid": "u2", "fromGatewayId": "shared-1", "toGatewayId": "shared-2"}
 			p.operation("move-1", placementRow{"kind": "migrate-user", "status": "pending", "inputUid": "u2", "createdAt": 1, "input": input,

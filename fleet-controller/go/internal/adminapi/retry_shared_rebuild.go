@@ -141,9 +141,6 @@ func VerifySharedRetry(ctx context.Context, tx *platformstate.Store, child platf
 }
 
 func sharedRetryAuthority(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord, child, repairID string, now int64) error {
-	if err := checkClientPlacement(ctx, tx); err != nil {
-		return err
-	}
 	conflict := rebuildConflict("Shared rollback no longer has its original sole source and empty destination")
 	i := op.Input
 	uid, slug, from, to := asString(i["uid"]), asString(i["userSlug"]), asString(i["fromGatewayId"]), asString(i["toGatewayId"])
@@ -151,7 +148,7 @@ func sharedRetryAuthority(ctx context.Context, tx *platformstate.Store, op platf
 	if e != nil {
 		return e
 	}
-	if u == nil || !u.Admitted || !AccountAllowsInteractiveAccess(u) || ptrStringValue(u.Slug) != slug || u.Gateway == nil || u.Gateway.GatewayID != from || u.OpenClaw.ManagedBy == "operator" || u.OpenClaw.Status != "complete" || u.Fences.Migration != nil || u.Fences.RestoreFence != nil || u.Fences.SourceTransferFence != nil || u.Fences.ComputerRecovery != nil || u.Fences.RuntimeResetPending() || u.ActivationLease["status"] != nil && u.ActivationLease["status"] != "parked" {
+	if u == nil || !u.Admitted || !AccountAllowsInteractiveAccess(u) || ptrStringValue(u.Slug) != slug || u.Gateway == nil || u.Gateway.GatewayID != from || u.OpenClaw.ManagedBy == "operator" || u.OpenClaw.Status != "complete" || u.Fences.Migration != nil || u.Fences.RestoreFence != nil || u.Fences.ComputerRecovery != nil || u.Fences.RuntimeResetPending() || u.ActivationLease["status"] != nil && u.ActivationLease["status"] != "parked" {
 		return conflict
 	}
 	// Only the repaired same-build path can preserve a parked Builder's

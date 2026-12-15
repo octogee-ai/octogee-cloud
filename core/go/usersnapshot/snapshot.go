@@ -290,7 +290,7 @@ func (batch Batch) Build(ctx context.Context, db Reader, u platformstate.Platfor
 	house, builder := ModelDials(batch.Defaults)
 	marker := u.Fences.Migration
 	preparing := marker["state"] == "preparing" && stringField(marker, "operationId") != "" && (marker["phase"] == "preparing" || marker["phase"] == "waiting")
-	fenced := u.Fences.RestoreFence != nil || u.Fences.SourceTransferFence != nil || marker != nil && !preparing
+	fenced := u.Fences.RestoreFence != nil || marker != nil && !preparing
 	greeting := u.OpenClaw.Greeting
 	out := map[string]any{
 		"uid": uid, "slug": slug, "gatewayId": gw, "status": status, "agentIds": append([]string{}, u.Agents.AgentIDs...),

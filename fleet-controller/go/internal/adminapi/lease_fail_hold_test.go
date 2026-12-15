@@ -18,7 +18,7 @@ func TestPostgresLeaseFailHoldsWhileTheActivationStillRecoversItsSource(t *testi
 	f.isolated(target, "uid-dana", "dana", placementRow{"allocation": placementRow{"leaseId": "lease-one", "generation": 1, "claimedByUid": "uid-dana"}})
 	f.lease("uid-dana", placementRow{"leaseId": "lease-one", "generation": 1, "status": "activating", "cause": "run-start", "builderSlug": "dana", "sourceGatewayId": "shared-blue", "sourceAssignmentEpoch": 1,
 		"entitlementTier": "default", "sizingTier": "s", "targetGatewayId": target, "requestedAt": 10_000, "activationOperationId": "builder-activate-" + target + "-g1"})
-	f.check(f.db.Config.PatchOrchestrator(ctx, placementRow{"placementAutomationOwner": "client", "placementAutomationYieldedAt": int64(1), "sizingProfiles": placementRow{"default": placementRow{"isolation": "isolated", "sizingTier": "s"}}}, ""))
+	f.check(f.db.Config.PatchOrchestrator(ctx, placementRow{"sizingProfiles": placementRow{"default": placementRow{"isolation": "isolated", "sizingTier": "s"}}}, ""))
 	f.operation("builder-activate-"+target+"-g1", placementRow{"kind": "migrate-user", "status": "failed", "inputUid": "uid-dana", "createdAt": 1, "startedAt": 2, "completedAt": 3,
 		"input":                    placementRow{"uid": "uid-dana", "fromGatewayId": "shared-blue", "toGatewayId": target},
 		"schedulerHandoff":         placementRow{"uid": "uid-dana", "slug": "dana", "fromGatewayId": "shared-blue", "toGatewayId": target, "migrationId": "mig-builder-activate-" + target + "-g1"},

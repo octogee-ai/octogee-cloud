@@ -74,7 +74,7 @@ func (d *deploymentReconciler) checkCompletedImports(ctx context.Context, id, po
 			if err != nil {
 				return err
 			}
-			if u == nil || u.Gateway == nil || u.Gateway.GatewayID != id || value(u.Slug) != slug || u.Fences.Migration != nil || u.Fences.RestoreFence != nil || u.Fences.SourceTransferFence != nil {
+			if u == nil || u.Gateway == nil || u.Gateway.GatewayID != id || value(u.Slug) != slug || u.Fences.Migration != nil || u.Fences.RestoreFence != nil {
 				return errImportPending
 			}
 		}
