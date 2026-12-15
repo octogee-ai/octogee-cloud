@@ -24,9 +24,13 @@ func (d *deploymentReconciler) parkCurrentVM(ctx context.Context, root platforms
 	if home["returnOperationId"] != nil || home["checkpointRequestedAt"] != home["parkRequestedAt"] || rt.VMStopOnPark != nil || vmhealth.ParkCheckpointBlocked(rt) || rt.VMInstance["ownerUid"] != uid || rt.VMInstance["builderSlug"] != value(root.BuilderSlug) {
 		return invalid
 	}
-	cancel := root.DesiredStatus == "running"
+	cancelledTarget := deletion != nil && hasUnmount(deletion.Steps)
+	cancel := root.DesiredStatus == "running" && !cancelledTarget
 	request := requested <= 0 && !cancel
-	if deletion != nil && (cancel || request || root.DesiredStatus != "paused" || root.RetireAfter != nil || root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || root.Allocation == nil || root.Allocation.ClaimedByUID != uid) {
+	if deletion != nil && !cancelledTarget && (cancel || request || root.DesiredStatus != "paused") {
+		return errDeletionChanged
+	}
+	if deletion != nil && (root.RetireAfter != nil || root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || root.Allocation == nil || root.Allocation.ClaimedByUID != uid) {
 		return errDeletionChanged
 	}
 	var proof compute.GuestDisks
@@ -62,14 +66,20 @@ func (d *deploymentReconciler) parkCurrentVM(ctx context.Context, root platforms
 			} else if !leaseCurrent(root, user) || assigned == nil || assigned.Slug != value(root.BuilderSlug) || assigned.State != "serving" || len(ops) != 0 {
 				return invalid
 			}
+			if cancelledTarget && (user.OpenClaw.ManagedBy != "operator" || user.Home.Computer != nil || user.Home.HomeArchive != nil) {
+				return errDeletionChanged
+			}
+			if !cancel && (!request || cancelledTarget) && (user.Home.HomeDisk["id"] != proof.Home["id"] || user.Home.HomeDisk["source"] != proof.Home["source"]) {
+				return invalid
+			}
 			if !cancel && !request {
-				if user.Home.HomeDisk["id"] != proof.Home["id"] || user.Home.HomeDisk["source"] != proof.Home["source"] {
-					return invalid
-				}
 				last := nestedMap(live.VMHome, "lastCheckpoint")
 				if last["instanceId"] != vm.ID || number(last["completedAt"]) < requested || number(live.VMHome["checkpointAcknowledgedAt"]) != requested || number(live.VM["startedAt"]) > requested {
 					return invalid
 				}
+			}
+			if cancelledTarget && !request && !matchesCancelledPark(*deletion, id, vm.ID, proof, live, requested) {
+				return errDeletionChanged
 			}
 			if !commit {
 				return nil
@@ -80,6 +90,11 @@ func (d *deploymentReconciler) parkCurrentVM(ctx context.Context, root platforms
 			now := d.now().UnixMilli()
 			if request {
 				next["checkpointRequestedAt"], next["parkRequestedAt"] = now, now
+				if cancelledTarget {
+					if err := tx.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "paused", "updatedAt": now, "updatedBy": deletion.ID}, &platformstate.GatewayRootFence{Revision: root.Revision}); err != nil {
+						return err
+					}
+				}
 			} else {
 				delete(next, "checkpointRequestedAt")
 				delete(next, "parkRequestedAt")
@@ -98,6 +113,12 @@ func (d *deploymentReconciler) parkCurrentVM(ctx context.Context, root platforms
 			if err := tx.FleetRegistry.Patch(ctx, id, patch, &platformstate.FleetRegistryFence{Revision: live.Revision, HasVMInstID: true, VMInstanceID: &vm.ID}); err != nil {
 				return err
 			}
+			if cancelledTarget {
+				if !request && vm.Status != "SUSPENDED" {
+					return errDeletionChanged
+				}
+				return recordCancelledPark(ctx, tx, *deletion, id, vm.ID, proof, live, requested, now)
+			}
 			if deletion == nil {
 				return nil
 			}
@@ -109,10 +130,10 @@ func (d *deploymentReconciler) parkCurrentVM(ctx context.Context, root platforms
 			return tx.Journal.PatchOperation(ctx, deletion.ID, map[string]any{"steps": []any{map[string]any{"name": suspendedWriterStep, "status": "done", "gatewayId": id, "instanceId": vm.ID, "requestedAt": requested}}, "lastProgressAt": now}, opFence(*deletion))
 		})
 	}
-	if request || cancel {
+	if cancel || request && !cancelledTarget {
 		return check(true)
 	}
-	if number(home["checkpointAcknowledgedAt"]) != requested {
+	if !request && number(home["checkpointAcknowledgedAt"]) != requested {
 		return nil
 	}
 	verifier, ok := d.vm.(diskVerifier)
@@ -126,6 +147,12 @@ func (d *deploymentReconciler) parkCurrentVM(ctx context.Context, root platforms
 	}
 	if !guestID.MatchString(proof.BootDiskID) || !guestID.MatchString(proof.BootImageID) || !guestID.MatchString(textField(proof.Home, "id")) || textField(proof.Home, "source") == "" {
 		return invalid
+	}
+	if request {
+		if vm.Status != "RUNNING" {
+			return invalid
+		}
+		return check(true)
 	}
 	if err := check(false); err != nil {
 		return err
