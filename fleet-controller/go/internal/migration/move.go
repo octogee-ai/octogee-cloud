@@ -678,12 +678,12 @@ func (m *moveSession) discardsReplacedTarget() bool {
 }
 
 func (m *moveSession) reverse(ctx context.Context) error {
-	if m.Request.BuilderLease != "" && (m.sourceReplaced() || m.onlySourceChanged()) {
+	if m.Request.BuilderLease != "" {
 		final, err := m.Worker.DB.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(m.Request.MigrationID, "final"))
 		if err != nil {
 			return err
 		}
-		if final != nil {
+		if final != nil && (m.sourceReplaced() || m.phase == finalStep && !m.targetChanged()) {
 			return m.rebindDestination(ctx)
 		}
 	}
@@ -763,10 +763,18 @@ func (m *moveSession) rebindAcknowledgedSource(ctx context.Context, blocked erro
 	})
 }
 
+func (m *moveSession) targetChanged() bool {
+	prior, err := recordedPod(m.Operation.Output["targetEndpoint"])
+	prior.Ready = m.SharedMove.Target.Ready
+	return err != nil || prior != m.SharedMove.Target
+}
+
 func (m *moveSession) onlySourceChanged() bool {
 	op := m.Operation
 	prior, err := recordedPod(op.Output["sourceEndpoint"])
-	if err != nil || prior.UID == "" || prior == m.SharedMove.Source {
+	current := m.SharedMove.Source
+	restarted := current.GatewayContainerID != "" && current.GatewayContainerID != prior.GatewayContainerID || current.EdgeContainerID != "" && current.EdgeContainerID != prior.EdgeContainerID
+	if err != nil || prior.UID == "" || current.UID == "" || current.UID == prior.UID && !restarted {
 		return false
 	}
 	before := *m
