@@ -1571,19 +1571,31 @@ func (e *BrowserModeUnsupportedError) Error() string {
 	return e.Message
 }
 
-type BrowserModeSync struct {
-	post        func(ctx context.Context, mode Mode) error
-	warnLog     func(msg string, meta map[string]any)
-	errorLog    func(msg string, meta map[string]any)
-	retryDelays []time.Duration
+type ControlSecretUnavailableError struct {
+	Message string
+}
 
-	mu       sync.Mutex
-	hasDes   bool
-	desired  Mode
-	busy     bool
-	failures int
-	timer    *time.Timer
-	backoff  Mode
+func (e *ControlSecretUnavailableError) Error() string {
+	return e.Message
+}
+
+const defaultMissingSecretRetryDelay = 5 * time.Minute
+
+type BrowserModeSync struct {
+	post               func(ctx context.Context, mode Mode) error
+	warnLog            func(msg string, meta map[string]any)
+	errorLog           func(msg string, meta map[string]any)
+	retryDelays        []time.Duration
+	missingSecretDelay time.Duration
+
+	mu                  sync.Mutex
+	hasDes              bool
+	desired             Mode
+	busy                bool
+	failures            int
+	secretMissingLogged bool
+	timer               *time.Timer
+	backoff             Mode
 }
 
 func NewBrowserModeSync(
@@ -1591,8 +1603,11 @@ func NewBrowserModeSync(
 	warnLog, errorLog func(msg string, meta map[string]any),
 	retryDelays []time.Duration,
 ) *BrowserModeSync {
+	missingSecretDelay := defaultMissingSecretRetryDelay
 	if len(retryDelays) == 0 {
 		retryDelays = []time.Duration{time.Second, 2 * time.Second, 5 * time.Second, 10 * time.Second, 30 * time.Second}
+	} else {
+		missingSecretDelay = retryDelays[len(retryDelays)-1]
 	}
 	if warnLog == nil {
 		warnLog = func(string, map[string]any) {}
@@ -1601,10 +1616,11 @@ func NewBrowserModeSync(
 		errorLog = func(string, map[string]any) {}
 	}
 	return &BrowserModeSync{
-		post:        post,
-		warnLog:     warnLog,
-		errorLog:    errorLog,
-		retryDelays: retryDelays,
+		post:               post,
+		warnLog:            warnLog,
+		errorLog:           errorLog,
+		retryDelays:        retryDelays,
+		missingSecretDelay: missingSecretDelay,
 	}
 }
 
@@ -1616,6 +1632,7 @@ func (s *BrowserModeSync) Apply(mode Mode) {
 		s.timer.Stop()
 		s.timer = nil
 		s.failures = 0
+		s.secretMissingLogged = false
 		s.mu.Unlock()
 		go s.deliver()
 		return
@@ -1644,6 +1661,7 @@ func (s *BrowserModeSync) deliver() {
 	s.mu.Lock()
 	if err == nil {
 		s.failures = 0
+		s.secretMissingLogged = false
 		s.busy = false
 		if s.hasDes && s.desired != mode {
 			s.mu.Unlock()
@@ -1658,6 +1676,7 @@ func (s *BrowserModeSync) deliver() {
 	if errors.As(err, &unsup) {
 		s.busy = false
 		s.failures = 0
+		s.secretMissingLogged = false
 		s.errorLog("computer browser cannot follow the egress mode on this desktop image", map[string]any{"mode": string(mode), "error": err.Error()})
 		if s.hasDes && s.desired != mode {
 			s.mu.Unlock()
@@ -1670,11 +1689,30 @@ func (s *BrowserModeSync) deliver() {
 	}
 	if s.hasDes && s.desired != mode {
 		s.failures = 0
+		s.secretMissingLogged = false
 		s.busy = false
 		s.mu.Unlock()
 		s.deliver()
 		return
 	}
+	var secretMissing *ControlSecretUnavailableError
+	if errors.As(err, &secretMissing) && s.failures >= len(s.retryDelays) {
+		delay := s.missingSecretDelay
+		if delay <= 0 {
+			delay = defaultMissingSecretRetryDelay
+		}
+		if !s.secretMissingLogged {
+			s.secretMissingLogged = true
+			s.errorLog("computer browser cannot follow the egress mode; desktop control secret is unavailable", map[string]any{"mode": string(mode), "retryInMs": delay.Milliseconds(), "error": err.Error()})
+		}
+		s.failures++
+		s.busy = false
+		s.backoff = mode
+		s.timer = time.AfterFunc(delay, func() { s.deliver() })
+		s.mu.Unlock()
+		return
+	}
+	s.secretMissingLogged = false
 	idx := s.failures
 	if idx >= len(s.retryDelays) {
 		idx = len(s.retryDelays) - 1
@@ -1695,7 +1733,7 @@ func ControlAPIModePoster(controlURL string, client *http.Client, secretFn func(
 	return func(ctx context.Context, mode Mode) error {
 		headers := BuildDesktopControlHeaders(secretFn, getenv)
 		if headers == nil {
-			return errors.New("desktop control secret is unavailable")
+			return &ControlSecretUnavailableError{Message: "desktop control secret is unavailable"}
 		}
 		body, _ := json.Marshal(map[string]any{"mode": string(mode)})
 		reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
