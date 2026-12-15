@@ -602,9 +602,23 @@ func (m *MigrationHTTPState) HandleRestore(w http.ResponseWriter, r *http.Reques
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_fresh_runtime_store_restore"})
 			return
 		}
-		result, err := m.restoreFresh(r.Context(), d)
+		result, err := m.restoreDispatched(r.Context(), d)
 		if err != nil {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "fresh target restore not confirmed"})
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
+		return
+	}
+	if strings.HasPrefix(env.MigrationID, "mig-builder-return-") {
+		d, err := parseDisklessDispatch(env, rawSnap, m.GatewayID)
+		if err != nil || r.URL.Path != "/resume-restore/"+m.GatewayID {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_diskless_return"})
+			return
+		}
+		result, err := m.restoreDispatched(r.Context(), d)
+		if err != nil {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "diskless return not confirmed"})
 			return
 		}
 		writeJSON(w, http.StatusOK, result)

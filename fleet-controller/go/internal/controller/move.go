@@ -244,7 +244,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 		return e
 	})
 	if err != nil {
-		return err
+		return d.finishExcludedActivation(ctx, op, err)
 	}
 	w, err := d.migrationWorker(ctx)
 	if err != nil {

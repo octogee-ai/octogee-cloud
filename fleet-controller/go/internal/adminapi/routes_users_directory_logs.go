@@ -431,6 +431,9 @@ func handleMigrateUser(deps *ServerDeps) http.HandlerFunc {
 						if ptrStringValue(r.OwnerUID) != uid || r.Allocation == nil || r.Allocation.ClaimedByUID != uid || ptrStringValue(r.BuilderSlug) != slug {
 							return &HTTPRefusalError{Status: 400, Body: map[string]any{"code": "migration-target-not-own-isolated-gateway", "gatewayId": r.GatewayID, "error": "manual migration target must be a shared gateway or the user's own isolated gateway"}}
 						}
+						if r.Allocation.EphemeralHomeGiB != nil {
+							return leaseConflict("diskless home requires a placement migration")
+						}
 						if owner.OpenClaw.ManagedBy != "operator" || !strings.HasPrefix(r.Allocation.LeaseID, "operator-") || len(owner.ActivationLease) > 0 && (owner.ActivationLease["status"] != "parked" || owner.ActivationLease["pendingDemand"] != nil) {
 							return leaseConflict("active lease requires a placement migration")
 						}

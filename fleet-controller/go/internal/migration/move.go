@@ -34,18 +34,20 @@ type moveSession struct {
 }
 
 const (
-	keysStep        = "keys-sync-state"
-	preStep         = "pre-sync-state"
-	drainStep       = "wait-for-active-work"
-	resumeStep      = "resume-busy-source"
-	stopStep        = "quiesce-source"
-	removeStep      = "remove-schedules"
-	flushStep       = "flush-source"
-	finalStep       = "final-sync-state"
-	retirePriorStep = "retire-prior-native-scheduler"
-	restoreStep     = "restore-schedules"
-	cleanupStep     = "unmount-source"
-	revertStep      = "rollback:unmount-target"
+	keysStep            = "keys-sync-state"
+	preStep             = "pre-sync-state"
+	drainStep           = "wait-for-active-work"
+	resumeStep          = "resume-busy-source"
+	stopStep            = "quiesce-source"
+	removeStep          = "remove-schedules"
+	flushStep           = "flush-source"
+	finalStep           = "final-sync-state"
+	verifyDisklessStep  = "verify-target"
+	cutoverDisklessStep = "cutover-firestore"
+	retirePriorStep     = "retire-prior-native-scheduler"
+	restoreStep         = "restore-schedules"
+	cleanupStep         = "unmount-source"
+	revertStep          = "rollback:unmount-target"
 )
 
 func (m *moveSession) identity() string {
@@ -71,7 +73,7 @@ func (m *moveSession) handoff() map[string]any {
 		if ack := m.Operation.SchedulerHandoff["builderAcknowledgment"]; ack != nil {
 			h["builderAcknowledgment"] = ack
 		}
-	} else if m.phase == finalStep || m.Operation.CutoverCommittedAt != nil {
+	} else if m.phase == finalStep || m.phase == verifyDisklessStep || m.phase == cutoverDisklessStep || m.Operation.CutoverCommittedAt != nil {
 		h["forwardRecovery"] = map[string]any{"schemaVersion": float64(1), "phase": "source-flushed", "sourceEpoch": float64(in.Epoch)}
 	}
 	return h
@@ -83,6 +85,12 @@ func (m *moveSession) read(ctx context.Context, tx *platformstate.Store) error {
 	}
 	if !reflect.DeepEqual(s.retirement, m.retirement) || !reflect.DeepEqual(s.Request, m.Request) || s.Assignment.Revision != m.Assignment.Revision || s.Source.Revision != m.MoveState.Source.Revision || s.Target.Revision != m.MoveState.Target.Revision || !reflect.DeepEqual(s.Transfer, m.Transfer) {
 		return errors.New("migration state changed")
+	}
+	if m.Request.Diskless {
+		root, pod := m.disklessPod()
+		if root.EphemeralWriter["podUid"] != pod.UID || root.EphemeralWriter["podName"] != pod.Name || pod.Terminating || pod.CrashLooping || !pod.GatewayContainerRunning {
+			return errDisklessWriter
+		}
 	}
 	if m.Request.ReturnInstance != "" && m.Operation.CutoverCommittedAt != nil {
 		if !reflect.DeepEqual(s.User.Home.HomeDisk, m.User.Home.HomeDisk) || !reflect.DeepEqual(s.User.Home.HomeStorage, m.User.Home.HomeStorage) {
@@ -208,6 +216,10 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 				agents[i] = anchor.AgentID
 			}
 			fields["output"] = map[string]any{"sharedMoveVersion": "1", "transferAgentIds": agents, "identity": m.identity(), "targetEndpoint": m.SharedMove.Target, "sourceEndpoint": m.SharedMove.Source, "sourcePodUid": m.SharedMove.Source.UID}
+			if in.Diskless {
+				root, _ := m.disklessPod()
+				fields["output"].(map[string]any)["disklessWriter"] = disklessPin(root)
+			}
 			if in.ReturnInstance != "" {
 				fields["output"].(map[string]any)["returnInstance"] = in.ReturnInstance
 			}
@@ -225,6 +237,15 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 				return err
 			}
 		} else {
+			if in.Diskless {
+				root, _ := m.disklessPod()
+				pin := disklessPin(root)
+				if !reflect.DeepEqual(op.Output["disklessWriter"], pin) {
+					output := maps.Clone(op.Output)
+					output["disklessWriter"] = pin
+					fields["output"] = output
+				}
+			}
 			last := steps[len(steps)-1].(map[string]any)
 			status := "done"
 			if next == resumeStep {
@@ -501,6 +522,9 @@ func (m *moveSession) do(ctx context.Context) error {
 			if err = m.transfer(ctx, "final"); err != nil {
 				return err
 			}
+			if in.Diskless && in.ReturnLease != "" {
+				return m.advance(ctx, verifyDisklessStep, nil)
+			}
 			if in.BuilderLease != "" && m.Operation.SchedulerHandoff["builderAcknowledgment"] == nil {
 				return nil
 			}
@@ -520,9 +544,34 @@ func (m *moveSession) do(ctx context.Context) error {
 			if err = client.Resume(ctx, dst, true); err != nil {
 				return err
 			}
+			if in.Diskless {
+				return m.advance(ctx, verifyDisklessStep, nil)
+			}
 			if m.retirement != nil {
 				return m.advance(ctx, retirePriorStep, nil)
 			}
+		}
+		next = restoreStep
+	case verifyDisklessStep:
+		// A prepared Builder starts only after cutover and target resume.
+		// On return the Shared import must be verified before committing.
+		activating := in.BuilderLease != ""
+		if !in.Diskless || activating != (m.Operation.CutoverCommittedAt != nil) || m.Transfer == nil || m.Transfer.RestoredTo != "" {
+			return errDisklessWriter
+		}
+		if err := client.VerifyDisklessTarget(ctx, dst, activating); err != nil {
+			return err
+		}
+		next = cutoverDisklessStep
+		if activating {
+			next = restoreStep
+		}
+	case cutoverDisklessStep:
+		if !in.Diskless || in.ReturnLease == "" || !verifiedDisklessCutover(m.Operation) {
+			return errDisklessWriter
+		}
+		if m.Operation.CutoverCommittedAt == nil {
+			return commitSharedCutover(ctx, m.Worker.DB, in, m.Worker.Now().UnixMilli(), m.Operation.Revision)
 		}
 		next = restoreStep
 	case retirePriorStep:
@@ -561,7 +610,11 @@ func (m *moveSession) do(ctx context.Context) error {
 			if e != nil {
 				return e
 			}
-			if task != nil && (task.Status == "running" || mode == "final" && !m.discardsReplacedTarget()) {
+			if task != nil && task.Status == "running" && m.discardsReplacedTarget() {
+				if e = m.Worker.Discard(ctx, *task, m.SharedMove.Target, "target pod replaced before cutover"); e != nil {
+					return e
+				}
+			} else if task != nil && (task.Status == "running" || mode == "final" && !m.discardsReplacedTarget()) {
 				return errors.New("target import still holds state")
 			}
 		}
@@ -678,12 +731,12 @@ func (m *moveSession) discardsReplacedTarget() bool {
 }
 
 func (m *moveSession) reverse(ctx context.Context) error {
-	if m.Request.BuilderLease != "" && m.sourceReplaced() {
+	if m.Request.BuilderLease != "" {
 		final, err := m.Worker.DB.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(m.Request.MigrationID, "final"))
 		if err != nil {
 			return err
 		}
-		if final != nil {
+		if final != nil && (m.sourceReplaced() || m.phase == finalStep && !m.targetChanged()) {
 			return m.rebindDestination(ctx)
 		}
 	}
@@ -724,7 +777,7 @@ func (m *moveSession) reverse(ctx context.Context) error {
 
 func (m *moveSession) rebindAcknowledgedSource(ctx context.Context, blocked error) error {
 	op, in := m.Operation, m.Request
-	if !m.TargetPodBacked || m.phase != finalStep || in.ReturnLease != "" || in.ReturnInstance != "" || op.CutoverCommittedAt != nil || m.Assignment.State != "quiescing" || m.Transfer == nil || m.Transfer.RestoredTo != "" || !m.sourceReplaced() || !m.onlySourceReplaced() {
+	if !m.TargetPodBacked || m.phase != finalStep || in.ReturnLease != "" || in.ReturnInstance != "" || op.CutoverCommittedAt != nil || m.Assignment.State != "quiescing" || m.Transfer == nil || m.Transfer.RestoredTo != "" || !m.onlySourceChanged() {
 		return blocked
 	}
 	prior, err := recordedPod(op.Output["targetEndpoint"])
@@ -763,10 +816,18 @@ func (m *moveSession) rebindAcknowledgedSource(ctx context.Context, blocked erro
 	})
 }
 
-func (m *moveSession) onlySourceReplaced() bool {
+func (m *moveSession) targetChanged() bool {
+	prior, err := recordedPod(m.Operation.Output["targetEndpoint"])
+	prior.Ready = m.SharedMove.Target.Ready
+	return err != nil || prior != m.SharedMove.Target
+}
+
+func (m *moveSession) onlySourceChanged() bool {
 	op := m.Operation
 	prior, err := recordedPod(op.Output["sourceEndpoint"])
-	if err != nil || prior.UID == "" || prior.UID == m.SharedMove.Source.UID {
+	current := m.SharedMove.Source
+	restarted := current.GatewayContainerID != "" && current.GatewayContainerID != prior.GatewayContainerID || current.EdgeContainerID != "" && current.EdgeContainerID != prior.EdgeContainerID
+	if err != nil || prior.UID == "" || current.UID == "" || current.UID == prior.UID && !restarted {
 		return false
 	}
 	before := *m
@@ -776,7 +837,7 @@ func (m *moveSession) onlySourceReplaced() bool {
 
 func (m *moveSession) rebindCommittedSource(ctx context.Context, blocked error) error {
 	in := m.Request
-	if in.ReturnLease != "" || in.ReturnInstance != "" || m.MoveState.Source.GatewayClass != "shared" || !m.onlySourceReplaced() {
+	if in.ReturnLease != "" || in.ReturnInstance != "" || m.MoveState.Source.GatewayClass != "shared" || !m.onlySourceChanged() {
 		return blocked
 	}
 	if err := m.CheckPair(ctx, m.MoveState); err != nil {

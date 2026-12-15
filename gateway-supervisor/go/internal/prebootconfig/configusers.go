@@ -150,6 +150,9 @@ func unionStrings(base, extra []string) []any {
 }
 
 func ApplyComputerBrowserAgentPolicy(agent map[string]any, lookup func(string) string) error {
+	if lookup == nil {
+		lookup = os.Getenv
+	}
 	if !gatewayVM(lookup) {
 		return nil
 	}
@@ -447,14 +450,14 @@ func BuildSafeDefaultAgent(lookup func(string) string) map[string]any {
 	return agent
 }
 
-func prepareGatewayAgentEntry(agent any) any {
+func prepareGatewayAgentEntry(agent any, lookup func(string) string) any {
 	rec, ok := agent.(map[string]any)
 	if !ok || rec == nil {
 		return agent
 	}
 	entry := sysconfig.CloneValue(rec).(map[string]any)
 	delete(entry, "default")
-	_ = ApplyComputerBrowserAgentPolicy(entry, nil)
+	_ = ApplyComputerBrowserAgentPolicy(entry, lookup)
 	return entry
 }
 
@@ -466,7 +469,7 @@ func GatewayAgentRoster(agents []any, builderSlug string, lookup func(string) st
 				continue
 			}
 		}
-		withoutDefault = append(withoutDefault, prepareGatewayAgentEntry(agent))
+		withoutDefault = append(withoutDefault, prepareGatewayAgentEntry(agent, lookup))
 	}
 	if builderSlug == "" {
 		out := []any{BuildSafeDefaultAgent(lookup)}

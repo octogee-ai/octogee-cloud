@@ -62,3 +62,34 @@ func (c *SurgeRuntimeClient) Unmount(ctx context.Context, pod SurgePod, gatewayI
 	}
 	return nil
 }
+
+// VerifyDisklessTarget binds readiness to the requested import and checks
+// that an isolated target actually verified the configured Builder overlay.
+func (c *SurgeRuntimeClient) VerifyDisklessTarget(ctx context.Context, at MoveEndpoint, builder bool) error {
+	const configured = "configured-builder-system-config"
+	client := *c
+	client.Timeout = 150 * time.Second
+	body := map[string]any{"migrationId": at.MigrationID, "slug": at.Slug}
+	if builder {
+		body["configTransferMode"] = configured
+	}
+	var out struct {
+		Ready                                 bool
+		Slug, MigrationID, ConfigTransferMode string
+		Checks                                map[string]bool
+	}
+	_, err := client.signedPost(ctx, at.Pod, at.GatewayID, "/verify/"+at.GatewayID, at.MigrationID, body, &out)
+	if err != nil {
+		return err
+	}
+	valid := out.Checks["customerDir"] && out.Checks["mountMarked"]
+	if builder {
+		valid = valid && out.ConfigTransferMode == configured && out.Checks["configuredBuilderOverlay"] && out.Checks["workspaceGit"] && out.Checks["gitRemote"]
+	} else {
+		valid = valid && out.ConfigTransferMode == "" && out.Checks["coachWired"]
+	}
+	if !valid || !out.Ready || out.Slug != at.Slug || out.MigrationID != at.MigrationID {
+		return errors.New("diskless verification did not match the imported owner")
+	}
+	return nil
+}

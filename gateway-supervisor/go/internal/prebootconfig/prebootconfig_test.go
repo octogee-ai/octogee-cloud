@@ -304,6 +304,36 @@ func TestPreBootPatchesAndUnknownFieldPreservation(t *testing.T) {
 	}
 }
 
+func TestBuilderRosterUsesClaimEnvironment(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := identity.WriteUserClaim(dir, identity.UserClaimRecord{SchemaVersion: 1, GatewayID: "gw-1", OwnerUID: "uid-alice-123", BuilderSlug: "alice", ClaimedAt: 1}); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{"GATEWAY_CLASS": "isolated", "GATEWAY_RUNTIME_KIND": "gce-vm", "OPENCLAW_DIR": dir, "GATEWAY_ID": "gw-1"}
+	for k, v := range env {
+		t.Setenv(k, v)
+	}
+	input := map[string]any{"id": "octogee-alice-coach", "tools": map[string]any{"profile": "coding"}}
+	check := func(lookup func(string) string, wantOwner bool) {
+		t.Helper()
+		roster := GatewayAgentRoster([]any{input}, "alice", lookup)
+		tools := roster[0].(map[string]any)["tools"].(map[string]any)
+		if wantOwner {
+			if tools["profile"] != "full" {
+				t.Fatalf("owner coach profile: %v", tools)
+			}
+		} else if tools["profile"] == "full" || tools["deny"] == nil {
+			t.Fatalf("unexpected tools without matching claim: %v", tools)
+		}
+	}
+	check(nil, true)
+	env["GATEWAY_ID"] = "gw-2"
+	check(envMapLookup(env), false)
+	if input["tools"].(map[string]any)["profile"] != "coding" {
+		t.Fatal("mutated source agent")
+	}
+}
+
 func TestComputerBrowserAndConnectorApprovals(t *testing.T) {
 	dir := t.TempDir()
 	if _, err := identity.WriteUserClaim(dir, identity.UserClaimRecord{

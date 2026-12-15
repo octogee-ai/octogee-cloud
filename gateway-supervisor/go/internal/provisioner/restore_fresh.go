@@ -59,7 +59,7 @@ func (d freshDispatch) valid(snap *BrokerUserSnapshot) bool {
 		return false
 	}
 	scope, err := acknowledgedRepoScope(snap, d.workspace)
-	return err == nil && maps.Equal(scope, d.scope)
+	return err == nil && maps.Equal(scope, d.scope) && (a.FreshRuntimeStores || disklessScope(snap, d.workspace))
 }
 
 func freshRoster(snap *BrokerUserSnapshot) ([]string, error) {
@@ -80,7 +80,7 @@ func freshRoster(snap *BrokerUserSnapshot) ([]string, error) {
 	return ids, nil
 }
 
-func (m *MigrationHTTPState) restoreFresh(ctx context.Context, d freshDispatch) (map[string]any, error) {
+func (m *MigrationHTTPState) restoreDispatched(ctx context.Context, d freshDispatch) (map[string]any, error) {
 	m.freshMu.Lock()
 	defer m.freshMu.Unlock()
 	l := m.Lifecycle
@@ -128,6 +128,42 @@ func (m *MigrationHTTPState) restoreFresh(ctx context.Context, d freshDispatch) 
 	}
 	if err = current(); err != nil {
 		return nil, err
+	}
+	if !a.FreshRuntimeStores {
+		if l.Isolated || mounted && !HasMountedMarker(l.CustomersDir, a.Slug) {
+			return nil, errFreshDispatch
+		}
+		if err = l.restoreCommittedWorkspace(ctx, snap, d.workspace, current); err != nil {
+			return nil, err
+		}
+		if err = verifyRestoredConversation(ctx, snap, m.LookupEnv("MM_URL")); err != nil {
+			return nil, err
+		}
+		if err = current(); err != nil {
+			return nil, err
+		}
+		if mounted {
+			if err = l.registerSharedAgents(ctx, snap, nil, ids, current); err != nil {
+				return nil, err
+			}
+		} else {
+			if err = l.applyRuntimeMountConfigPatch(ctx, snap, current); err != nil {
+				return nil, err
+			}
+			if err = current(); err != nil {
+				return nil, err
+			}
+			if err = WriteMountedMarker(l.CustomersDir, a.Slug); err != nil {
+				return nil, err
+			}
+			l.SeedSnapshot(snap)
+			l.Runtime.MarkMounted(a.Slug)
+			mounted = true
+		}
+		if err = current(); err != nil {
+			return nil, err
+		}
+		return map[string]any{"migrationId": a.MigrationID, "slug": a.Slug, "restored": true}, nil
 	}
 	stores := freshStores{root: runtimerestore.OpenClawStateRoot(m.LookupEnv), isolated: l.Isolated, authority: a, ids: ids, broker: l.Broker.Base, ops: runtimerestore.NodeAnchorOps{LookupEnv: m.LookupEnv}, current: current}
 	var omissions []sysconfig.ConfigProjectionOmission
