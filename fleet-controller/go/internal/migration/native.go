@@ -60,7 +60,8 @@ func (m *moveSession) nativeTransition(ctx context.Context, tx *platformstate.St
 	last, _ := home["lastCheckpoint"].(map[string]any)
 	completed, ok := last["completedAt"].(float64)
 	requested := float64(*m.Operation.CutoverCommittedAt)
-	if !ok || completed < requested || last["instanceId"] != in.ReturnInstance || home["checkpointAcknowledgedAt"] != requested {
+	missed := m.CanStopReturn() && vmhealth.ReturnCheckpointMissed(rt, &m.Operation)
+	if !missed && (!ok || completed < requested || last["instanceId"] != in.ReturnInstance || home["checkpointAcknowledgedAt"] != requested) {
 		return errAwaitingCheckpoint
 	}
 	fence := &platformstate.FleetRegistryFence{Revision: rt.Revision, HasVMInstID: true, VMInstanceID: &in.ReturnInstance}
@@ -73,7 +74,8 @@ func (m *moveSession) nativeTransition(ctx context.Context, tx *platformstate.St
 		}
 		return tx.FleetRegistry.Patch(ctx, in.From, map[string]any{"vmHome": home}, fence)
 	}
-	if home["returnOperationId"] != nil || home["checkpointRequestedAt"] != nil || home["parkRequestedAt"] != nil {
+	held := home["returnOperationId"] != nil || home["checkpointRequestedAt"] != nil || home["parkRequestedAt"] != nil
+	if held && !(missed && (next == stopNativeStep || next == restoreStep)) {
 		return refuse
 	}
 	if next == retryNativeStep {
@@ -104,11 +106,21 @@ func (m *moveSession) nativeTransition(ctx context.Context, tx *platformstate.St
 			park = nativeSourceIdentity(rt, &m.User)
 			park["bootDiskId"], park["bootImageId"] = m.stopped.BootDiskID, m.stopped.BootImageID
 			park["parked"], park["stopReason"] = "stopped", "live source cleanup failed after retry"
+			if missed {
+				park["stopReason"] = "guest stopped before its return checkpoint; the last home checkpoint predates this return"
+			}
+		}
+		patch := map[string]any{"vm": vm, "vmInstance": instance}
+		if held {
+			for _, key := range []string{"returnOperationId", "checkpointRequestedAt", "parkRequestedAt"} {
+				delete(home, key)
+			}
+			patch["vmHome"] = home
 		}
 		if err := tx.Gateways.PatchRoot(ctx, in.From, map[string]any{"desiredStatus": "paused", "updatedAt": now, "updatedBy": in.OperationID}, &platformstate.GatewayRootFence{Revision: m.MoveState.Source.Revision}); err != nil {
 			return err
 		}
-		if err := tx.FleetRegistry.Patch(ctx, in.From, map[string]any{"vm": vm, "vmInstance": instance}, fence); err != nil {
+		if err := tx.FleetRegistry.Patch(ctx, in.From, patch, fence); err != nil {
 			return err
 		}
 		out := maps.Clone(m.Operation.Output)
@@ -139,11 +151,11 @@ func (m *moveSession) nativeTransition(ctx context.Context, tx *platformstate.St
 
 // Operator-managed computers have a different reuse contract. They cannot
 // settle a deferred scheduler retirement through a Builder activation.
-func (m *moveSession) canStopReturn() bool {
-	return m.Operation.Input["source"] == "builder-activation-lease" &&
-		m.User.OpenClaw.ManagedBy != "operator" && m.Request.ReturnLease != "" &&
-		!strings.HasPrefix(m.Request.ReturnLease, "operator-") && m.User.ActivationLease["status"] == "returning" &&
-		m.User.ActivationLease["returnOperationId"] == m.Operation.ID
+func (s MoveState) CanStopReturn() bool {
+	return s.Operation.Input["source"] == "builder-activation-lease" &&
+		s.User.OpenClaw.ManagedBy != "operator" && s.Request.ReturnLease != "" &&
+		!strings.HasPrefix(s.Request.ReturnLease, "operator-") && s.User.ActivationLease["status"] == "returning" &&
+		s.User.ActivationLease["returnOperationId"] == s.Operation.ID
 }
 
 func (m *moveSession) native(ctx context.Context, src, dst surge.MoveEndpoint) error {
@@ -191,6 +203,13 @@ func (m *moveSession) native(ctx context.Context, src, dst surge.MoveEndpoint) e
 			return commitSharedCutover(ctx, m.Worker.DB, in, m.Worker.Now().UnixMilli(), m.Operation.Revision)
 		}
 		next = retireNativeStep
+		missed, err := m.returnCheckpointMissed(ctx)
+		if err != nil {
+			return err
+		}
+		if missed {
+			next = stopNativeStep
+		}
 	case retireNativeStep, retryNativeStep:
 		if m.Operation.CutoverCommittedAt == nil {
 			return errors.New("writer retirement before cutover")
@@ -204,7 +223,7 @@ func (m *moveSession) native(ctx context.Context, src, dst surge.MoveEndpoint) e
 		}
 		next = parkNativeStep
 		if err != nil {
-			if !m.canStopReturn() {
+			if !m.CanStopReturn() {
 				return err
 			}
 			if err := m.check(ctx); err != nil {
@@ -218,7 +237,15 @@ func (m *moveSession) native(ctx context.Context, src, dst surge.MoveEndpoint) e
 			return m.advance(ctx, stopNativeStep, nil)
 		}
 	case parkNativeStep, stopNativeStep:
-		if m.phase == stopNativeStep && (!m.canStopReturn() || !confirmedStop(m.Operation)) {
+		if m.phase == stopNativeStep && !confirmedStop(m.Operation) {
+			missed, err := m.returnCheckpointMissed(ctx)
+			if err != nil {
+				return err
+			}
+			if !missed {
+				return errors.New("missing repeated native cleanup failure")
+			}
+		} else if m.phase == stopNativeStep && !m.CanStopReturn() {
 			return errors.New("missing repeated native cleanup failure")
 		}
 		if m.phase == stopNativeStep {
@@ -277,4 +304,24 @@ func confirmedStop(op platformstate.OperationRecord) bool {
 	return first["name"] == retireNativeStep && first["status"] == "failed" && failed >= *op.CutoverCommittedAt &&
 		retry["name"] == retryNativeStep && retry["status"] == "failed" && retirementTime(retry, "startedAt") == failed &&
 		retried >= failed+cleanupGraceMs && stop["name"] == stopNativeStep && stop["status"] == "running" && retirementTime(stop, "startedAt") == retried
+}
+
+func (m *moveSession) returnCheckpointMissed(ctx context.Context) (bool, error) {
+	if !m.CanStopReturn() {
+		return false, nil
+	}
+	rt, err := m.Worker.DB.FleetRegistry.Get(ctx, m.Request.From)
+	if err != nil {
+		return false, err
+	}
+	return vmhealth.ReturnCheckpointMissed(rt, &m.Operation), nil
+}
+
+func (s MoveState) StoppedParkChosen() bool {
+	n := len(s.Operation.Steps)
+	if n == 0 {
+		return false
+	}
+	last, _ := s.Operation.Steps[n-1].(map[string]any)
+	return last["name"] == stopNativeStep && last["status"] == "running"
 }

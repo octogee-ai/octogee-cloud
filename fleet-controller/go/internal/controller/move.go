@@ -663,7 +663,7 @@ func (d *deploymentReconciler) parkReturnedVM(ctx context.Context, s migration.M
 	if rt.VMInstance["ownerUid"] != in.UID || rt.VMInstance["builderSlug"] != in.Slug || number(rt.VMInstance["replicas"]) != 1 || rt.VMStopOnPark != nil || !adminapi.CurrentBuilderHome(&s.Source, rt, &s.User) || !d.promotedInstance(rt, vm) {
 		return refuse
 	}
-	if vm.Status != "SUSPENDED" && vm.Status != "RUNNING" && !(stop != nil && vm.Status == "TERMINATED") {
+	if vm.Status != "SUSPENDED" && vm.Status != "RUNNING" && !(stop != nil && vm.Status == "TERMINATED") || vm.Status != "TERMINATED" && vmhealth.ReturnCheckpointMissed(rt, &s.Operation) {
 		return refuse
 	}
 	verifier, ok := d.vm.(diskVerifier)

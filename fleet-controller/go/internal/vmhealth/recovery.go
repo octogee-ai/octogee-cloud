@@ -139,6 +139,9 @@ func ReturnCheckpointBlocked(r *platformstate.FleetRegistryRecord, op *platforms
 	}
 	at := *op.CutoverCommittedAt
 	home := r.VMHome
+	if ReturnCheckpointMissed(r, op) {
+		return op.Output["nativeSourcePark"] != nil && op.Status != "running"
+	}
 	if home["returnOperationId"] != nil || home["parkRequestedAt"] != nil || home["checkpointRequestedAt"] != nil {
 		return op.Status != "running" || r.VM["status"] != "RUNNING" || integer(r.VMInstance, "replicas") != 1 ||
 			home["returnOperationId"] != op.ID || integer(home, "parkRequestedAt") != at || integer(home, "checkpointRequestedAt") != at || recoveryBlocked(r, at)
@@ -158,11 +161,36 @@ func ReturnCheckpointBlocked(r *platformstate.FleetRegistryRecord, op *platforms
 		last["instanceId"] != r.VM["instanceId"] || integer(last, "completedAt") < at || recoveryBlocked(r, at)
 }
 
+const StartRefused = "start-refused"
+
+// ReturnCheckpointMissed recognizes a committed return whose stopped guest
+// recovery refuses to restart before it acknowledges the commit's checkpoint,
+// both before and after its stopped park.
+func ReturnCheckpointMissed(rt *platformstate.FleetRegistryRecord, op *platformstate.OperationRecord) bool {
+	if rt == nil || op == nil || op.Kind != "migrate-user" || op.ID == "" || op.CutoverCommittedAt == nil || *op.CutoverCommittedAt <= 0 ||
+		rt.VM["instanceId"] == nil || op.Output["returnInstance"] != rt.VM["instanceId"] || op.Input["fromGatewayId"] != rt.GatewayID || rt.VM["status"] != "TERMINATED" {
+		return false
+	}
+	at := *op.CutoverCommittedAt
+	home := rt.VMHome
+	if integer(home, "checkpointAcknowledgedAt") == at {
+		return false
+	}
+	park, _ := op.Output["nativeSourcePark"].(map[string]any)
+	if park == nil {
+		return home["returnOperationId"] == op.ID && integer(home, "checkpointRequestedAt") == at && integer(home, "parkRequestedAt") == at && (rt.VM["stopReason"] == StartRefused || ParkCheckpointBlocked(rt))
+	}
+	return park["parked"] == "stopped" && home["returnOperationId"] == nil && home["checkpointRequestedAt"] == nil && home["parkRequestedAt"] == nil
+}
+
 // ReleasedReturnCheckpoint binds the final ACK to the committed guest even
 // if the latest health sample is ready and no longer reflects the writer hold.
 func ReleasedReturnCheckpoint(rt *platformstate.FleetRegistryRecord, op *platformstate.OperationRecord) bool {
 	if rt == nil || op == nil || op.CutoverCommittedAt == nil || *op.CutoverCommittedAt <= 0 {
 		return false
+	}
+	if ReturnCheckpointMissed(rt, op) {
+		return true
 	}
 	at := *op.CutoverCommittedAt
 	home := rt.VMHome

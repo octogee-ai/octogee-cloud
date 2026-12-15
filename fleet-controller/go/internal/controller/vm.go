@@ -84,6 +84,9 @@ func operateFencedVM(ctx context.Context, client compute.VmClient, root platform
 				}
 				err = client.Start(ctx, zone, name)
 			}
+			if compute.IsStockoutOrQuotaError(err) {
+				err = fmt.Errorf("%w: %w", errStartRefused, err)
+			}
 		case "SUSPENDED":
 			err = client.Resume(ctx, zone, name)
 		default:
@@ -114,6 +117,10 @@ func operateFencedVM(ctx context.Context, client compute.VmClient, root platform
 	}
 	return vm, nil
 }
+
+const startRefused = vmhealth.StartRefused
+
+var errStartRefused = errors.New("VM start refused")
 
 func (d *deploymentReconciler) recordVM(ctx context.Context, root platformstate.GatewayRoot, vm *compute.VmDescription, action string) error {
 	return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "gateway-runtime.observe-vm"}, func(tx *platformstate.Store) error {
@@ -147,7 +154,7 @@ func (d *deploymentReconciler) recordObservedVM(ctx context.Context, tx *platfor
 	}
 	switch action {
 	case "observe":
-		if vm.Status == "RUNNING" && state["stopReason"] == "preempted" {
+		if vm.Status == "RUNNING" && (state["stopReason"] == "preempted" || state["stopReason"] == startRefused) {
 			state["stopReason"] = nil
 		}
 	case "preempted":
@@ -155,6 +162,11 @@ func (d *deploymentReconciler) recordObservedVM(ctx context.Context, tx *platfor
 			return errors.New("VM preemption superseded")
 		}
 		state["stopReason"] = "preempted"
+	case startRefused:
+		if !activeVMStopped(root, rt, vm) {
+			return errors.New("VM start refusal superseded")
+		}
+		state["stopReason"] = startRefused
 	case "stop":
 		state["stopReason"] = "operator"
 	case "start":
@@ -295,6 +307,11 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 			}
 		}
 		vm, err = operateVM(ctx, d.vm, root, *rt, "start", check)
+		if restart && errors.Is(err, errStartRefused) {
+			if recordErr := d.recordVM(ctx, root, stoppedVM, startRefused); recordErr != nil {
+				return errors.Join(err, recordErr)
+			}
+		}
 		if err != nil {
 			return err
 		}
@@ -445,7 +462,7 @@ func moveOwningStoppedVM(ctx context.Context, tx *platformstate.Store, root plat
 		switch {
 		case !committed && (state.Request.From == root.GatewayID || state.Request.To == root.GatewayID):
 		case committed && state.Request.To == root.GatewayID && state.Assignment.GatewayID == root.GatewayID && state.Assignment.State == "serving":
-		case committed && state.Request.From == root.GatewayID && awaitingReturnCheckpoint(state, live):
+		case committed && state.Request.From == root.GatewayID && awaitingReturnCheckpoint(state, live) && !state.StoppedParkChosen():
 		default:
 			return nil, errors.New("active gateway operation owns VM")
 		}
@@ -466,7 +483,7 @@ func awaitingReturnCheckpoint(s migration.MoveState, live *platformstate.FleetRe
 func activeVMStopped(root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, vm *compute.VmDescription) bool {
 	return root.DesiredStatus == "running" && root.Allocation != nil && root.RetirementClaim == nil && root.RuntimeRestartFence == nil && value(root.OwnerUID) != "" && value(root.BuilderSlug) != "" &&
 		rt != nil && rt.GatewayID == root.GatewayID && rt.VMInstance["ownerUid"] == *root.OwnerUID && rt.VMInstance["builderSlug"] == *root.BuilderSlug && number(rt.VMInstance["replicas"]) == 1 &&
-		(rt.VM["stopReason"] == nil || rt.VM["stopReason"] == "preempted") && vm.Status == "TERMINATED" && vm.ID == rt.VM["instanceId"] && vm.Zone == rt.VM["zone"] && vm.Name == rt.VM["instanceName"]
+		(rt.VM["stopReason"] == nil || rt.VM["stopReason"] == "preempted" || rt.VM["stopReason"] == startRefused) && vm.Status == "TERMINATED" && vm.ID == rt.VM["instanceId"] && vm.Zone == rt.VM["zone"] && vm.Name == rt.VM["instanceName"]
 }
 
 // restartFirstSpot is intentionally separate from assigned-owner recovery.
