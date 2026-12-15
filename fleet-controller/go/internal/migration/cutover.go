@@ -22,7 +22,7 @@ type CutoverState struct {
 func PlanSharedCutover(in HandoffRequest, s CutoverState, now int64) (platformstate.GatewayAssignment, []platformstate.AgentStoreRecord, error) {
 	var empty platformstate.GatewayAssignment
 	a, u, op := s.SourceAssignment, s.User, s.Op
-	if len(in.Anchors) == 0 || in.ClaimStartedAt < 1 || in.ClaimStartedAt > now || op.Status != "running" || op.Kind != "migrate-user" || op.StartedAt == nil || *op.StartedAt != in.ClaimStartedAt || op.CancellationRequestedAt != nil || op.CutoverCommittedAt != nil || op.UserMigrationV2 != nil || op.Input["uid"] != in.UID || op.Input["userSlug"] != in.Slug || op.Input["fromGatewayId"] != in.From || op.Input["toGatewayId"] != in.To {
+	if in.MigrationID == "" || len(in.Anchors) == 0 || in.ClaimStartedAt < 1 || in.ClaimStartedAt > now || op.Status != "running" || op.Kind != "migrate-user" || op.StartedAt == nil || *op.StartedAt != in.ClaimStartedAt || op.CancellationRequestedAt != nil || op.CutoverCommittedAt != nil || op.UserMigrationV2 != nil || op.Input["uid"] != in.UID || op.Input["userSlug"] != in.Slug || op.Input["fromGatewayId"] != in.From || op.Input["toGatewayId"] != in.To {
 		return empty, nil, errors.New("migration claim changed")
 	}
 	for _, r := range []platformstate.GatewayRoot{s.Source, s.Target} {
