@@ -141,7 +141,7 @@ func (s *scheduleTransfer) scratch(id string) (scheduleRow, error) {
 	}
 	row := asMap(raw)
 	if _, ok := row["content"].(string); !ok {
-		return nil, errors.New("invalid scratch response")
+		return nil, schedulerRefusal("invalid scratch response")
 	}
 	return row, nil
 }
@@ -296,12 +296,12 @@ func (s *scheduleTransfer) restoreOne(row scheduleRow, reconcile bool) (bool, er
 	id, agent := jobText(row, "sourceJobId"), jobText(row, "agentId")
 	job := asMap(row["job"])
 	if !slices.Contains(s.scope, agent) {
-		return false, errors.New("agent is not on this gateway")
+		return false, schedulerRefusal("agent is not on this gateway")
 	}
 	key := transferDeclaration(row)
 	exists := s.present(row)
 	if reconcile && (key != "octogee:coach-monitor:"+agent && !strings.HasPrefix(key, "octogee:owner-automation:"+agent+":") || exists != nil && exists["declarationKey"] != key) {
-		return false, errors.New("recovered declaration is not owned by this agent")
+		return false, schedulerRefusal("recovered declaration is not owned by this agent")
 	}
 	scratch, has := row["scratch"].(string)
 	enabled := job["enabled"] != false
@@ -313,7 +313,7 @@ func (s *scheduleTransfer) restoreOne(row scheduleRow, reconcile bool) (bool, er
 		} else if has && exists["enabled"] == false {
 			current, err := s.scratch(jobText(exists, "id"))
 			if err != nil || current == nil || enabled {
-				return false, errors.New("existing job is disabled with an incomplete scratch restore")
+				return false, schedulerRefusal("existing job is disabled with an incomplete scratch restore")
 			}
 		}
 		return false, nil
@@ -321,7 +321,7 @@ func (s *scheduleTransfer) restoreOne(row scheduleRow, reconcile bool) (bool, er
 	valid := maps.Clone(job)
 	valid["declarationKey"] = key
 	if reason := unmovableSchedule(valid); reason != "" {
-		return false, errors.New(reason)
+		return false, schedulerRefusal(reason)
 	}
 	req := scheduleDefinition(job, agent)
 	req["enabled"], req["declarationKey"] = enabled && !has, key
@@ -360,7 +360,7 @@ func (s *scheduleTransfer) restoreOne(row scheduleRow, reconcile bool) (bool, er
 			if current != nil {
 				rev, ok := jsonNumberFloat(current["revision"])
 				if !ok || rev < 1 || rev > 9007199254740991 || rev != float64(int64(rev)) {
-					return false, errors.New("invalid scratch revision")
+					return false, schedulerRefusal("invalid scratch revision")
 				}
 				revision = rev
 				if current["content"] == scratch {
@@ -374,7 +374,7 @@ func (s *scheduleTransfer) restoreOne(row scheduleRow, reconcile bool) (bool, er
 				return false, err
 			}
 			if written["ok"] != true {
-				return false, errors.New("failed to restore scratch")
+				return false, schedulerRefusal("failed to restore scratch")
 			}
 		}
 		if enabled {
@@ -412,7 +412,16 @@ func (s *scheduleTransfer) restore(records []any, reconcile bool, out scheduleRo
 	}
 	out["created"], out["existing"], out["failed"] = count, len(records)-count-len(failed), failed
 }
+
+type schedulerRefusal string
+
+func (r schedulerRefusal) Error() string { return string(r) }
+
 func schedulerRetry(err error) bool {
+	var refusal schedulerRefusal
+	if errors.As(err, &refusal) {
+		return false
+	}
 	var wire *OpenclawWireError
 	if errors.As(err, &wire) && wire.Code == "rpc-error" {
 		return strings.Contains(wire.Message, "contains unsettled runs") || strings.Contains(wire.Message, "is temporarily unavailable")
