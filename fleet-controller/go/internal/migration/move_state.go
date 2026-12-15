@@ -356,7 +356,7 @@ func validMoveOwner(in HandoffRequest, source, target platformstate.GatewayRoot,
 		return false
 	}
 	if in.BuilderLease == "" {
-		return target.GatewayClass == "shared" && (sharedLeaseAvailable(l) || l["status"] == "requested")
+		return target.GatewayClass == "shared" && (op.CutoverCommittedAt != nil || sharedLeaseAvailable(l) || l["status"] == "requested")
 	}
 	a := target.Allocation
 	if target.GatewayClass != "isolated" || a == nil || a.LeaseID != in.BuilderLease || !u.Admitted || u.Fences.PendingNativeSchedulerRetirement != nil && (proof == nil || op.Input["source"] != "builder-activation-lease") {
