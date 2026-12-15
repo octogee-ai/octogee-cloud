@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -23,8 +24,11 @@ type controlRPC struct {
 	configErr    error
 	schedulerErr error
 	undrained    bool
+	stopErr      error
 	events       []string
 	scheduler    []map[string]any
+	cfg          map[string]any
+	revision     int
 }
 
 func (r *controlRPC) record(event string) {
@@ -43,13 +47,60 @@ func (r *controlRPC) ConfigGet(context.Context) (ConfigGetResult, error) {
 	if r.configErr != nil {
 		return ConfigGetResult{}, r.configErr
 	}
-	accounts := map[string]any{"chris-coach": map[string]any{}, "chris-proj-web": map[string]any{}, "dana-coach": map[string]any{}}
-	return ConfigGetResult{ConfigRevisionHash: "r1", AppliedConfigHash: "r1", Config: map[string]any{"channels": map[string]any{"mattermost": map[string]any{"accounts": accounts}}}}, nil
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.cfg == nil {
+		accounts := map[string]any{"chris-coach": map[string]any{}, "chris-proj-web": map[string]any{}, "dana-coach": map[string]any{}}
+		r.cfg = map[string]any{"channels": map[string]any{"mattermost": map[string]any{"accounts": accounts}}}
+	}
+	hash := fmt.Sprintf("r%d", r.revision)
+	return ConfigGetResult{Hash: hash, ConfigRevisionHash: hash, AppliedConfigHash: hash, Config: jsonClone(r.cfg)}, nil
+}
+
+func (r *controlRPC) ConfigPatch(_ context.Context, patch any, base string, _ []string) (ConfigPatchResult, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if base != fmt.Sprintf("r%d", r.revision) {
+		return ConfigPatchResult{}, &OpenclawWireError{Code: "hash-mismatch", Message: "stale"}
+	}
+	r.cfg = mergeJSONPatch(r.cfg, patch).(map[string]any)
+	r.revision++
+	r.events = append(r.events, "config patch")
+	return ConfigPatchResult{OK: true, Config: jsonClone(r.cfg), Hash: fmt.Sprintf("r%d", r.revision)}, nil
+}
+
+func mergeJSONPatch(target, patch any) any {
+	p, ok := patch.(map[string]any)
+	if !ok {
+		return jsonClone(patch)
+	}
+	out, _ := jsonClone(target).(map[string]any)
+	if out == nil {
+		out = map[string]any{}
+	}
+	for k, v := range p {
+		if v == nil {
+			delete(out, k)
+			continue
+		}
+		out[k] = mergeJSONPatch(out[k], v)
+	}
+	return out
+}
+
+func (r *controlRPC) accountEnabled(id string) any {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	account, present := mattermostAccounts(r.cfg)[id]
+	if !present {
+		return "absent"
+	}
+	return asMap(account)["enabled"]
 }
 
 func (r *controlRPC) ChannelsStop(_ context.Context, channel, account string) error {
 	r.record("stop " + channel + ":" + account)
-	return nil
+	return r.stopErr
 }
 
 func (r *controlRPC) ChannelsStart(_ context.Context, channel, account string) (bool, error) {
@@ -663,4 +714,16 @@ func TestResumeRefreshesSourceControlBeforeAnyResumeEffect(t *testing.T) {
 			t.Fatalf("%d %v %v", status, body, h.rpc.recorded())
 		}
 	})
+}
+
+func jsonClone(v any) any {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	var out any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		panic(err)
+	}
+	return out
 }
