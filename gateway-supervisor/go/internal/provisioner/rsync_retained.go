@@ -11,6 +11,8 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
 )
 
 // A returned computer keeps its former checkout. Neither the pre-copy nor
@@ -191,4 +193,23 @@ func (tx *publication) finishFiles(ctx context.Context) error {
 		return errRefuseStage
 	}
 	return os.Rename(tx.dir, backup)
+}
+
+// A TypeScript warm return detached the agent but left the local PostgreSQL
+// identity, catalog and sessions behind. They must all survive rollback, and
+// successful mounts must keep them in the same archive as the old checkout.
+func (m *MigrationHTTPState) retainedAgentDigest(ctx context.Context, tx *publication, claim transferClaim, rel string) (string, error) {
+	if tx.Retained == nil || !tx.prelaunch || m.finalCandidate == nil {
+		return "", errRefuseStage
+	}
+	ops := m.finalCandidate.ops
+	if ops == nil {
+		ops = runtimerestore.NodeAnchorOps{LookupEnv: m.LookupEnv}
+	}
+	handoff := sourcetransferstage.PostgresHandoff{Slug: tx.Slug, Anchors: claim.roster.Anchors, Current: tx.current, Ops: ops}
+	digest, err := treeDigest(ctx, tx.root, filepath.Join(tx.root, rel))
+	if err != nil || handoff.VerifyRetainedAgent(ctx, tx.root, filepath.Base(rel)) != nil {
+		return "", errRefuseStage
+	}
+	return digest, nil
 }

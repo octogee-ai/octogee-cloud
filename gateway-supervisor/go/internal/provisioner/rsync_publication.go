@@ -168,8 +168,9 @@ func dirKey(root, path string) (directoryKey, error) {
 }
 
 type publishMove struct {
-	Relative      string
-	Before, After directoryKey
+	Relative       string
+	Before, After  directoryKey
+	RetainedDigest string `json:",omitempty"`
 }
 
 func rosterDigest(claim transferClaim) [sha256.Size]byte {
@@ -294,7 +295,22 @@ func (tx *publication) checkPreviousAgents(ctx context.Context) error {
 	}
 	if tx.prelaunch {
 		for i, move := range tx.Moves {
-			if i >= 2 && move.Before.Inode != 0 && tx.agentConflict(filepath.Join(tx.dir, "previous", move.Relative), move.Before) != "" {
+			if i < 2 || move.Before.Inode == 0 {
+				continue
+			}
+			path := filepath.Join(tx.dir, "previous", move.Relative)
+			if move.RetainedDigest != "" {
+				key, err := dirKey(tx.root, path)
+				if tx.Retained == nil || err != nil || key != move.Before {
+					return errRefuseStage
+				}
+				digest, err := treeDigest(ctx, tx.root, path)
+				if err != nil || digest != move.RetainedDigest {
+					return errRefuseStage
+				}
+				continue
+			}
+			if tx.agentConflict(path, move.Before) != "" {
 				return errRefuseStage
 			}
 		}
@@ -336,6 +352,16 @@ func (m *MigrationHTTPState) newPublication(ctx context.Context, scope transferS
 		return nil, err
 	}
 	for i, rel := range dirs {
+		// publishDirs orders workspace roots before agents. Validate the
+		// retained checkout before admitting any detached agent identity.
+		if i == 2 {
+			phase = "publish-retained"
+			if err := m.bindRetained(ctx, tx, scope, claim); err != nil {
+				return nil, err
+			}
+			phase = "publish"
+		}
+		var retainedDigest string
 		before, err := dirKey(root, filepath.Join(root, rel))
 		if err != nil {
 			return nil, err
@@ -357,17 +383,15 @@ func (m *MigrationHTTPState) newPublication(ctx context.Context, scope transferS
 				phase = "publish-agent-claim"
 				return nil, errRefuseStage
 			} else if reason := tx.agentConflict(filepath.Join(root, rel), before); reason != "" {
-				phase = reason
-				return nil, errRefuseStage
+				retainedDigest, err = m.retainedAgentDigest(ctx, tx, claim, rel)
+				if err != nil {
+					phase = reason
+					return nil, errRefuseStage
+				}
 			}
 		}
-		tx.Moves = append(tx.Moves, publishMove{rel, before, after})
+		tx.Moves = append(tx.Moves, publishMove{Relative: rel, Before: before, After: after, RetainedDigest: retainedDigest})
 	}
-	phase = "publish-retained"
-	if err := m.bindRetained(ctx, tx, scope, claim); err != nil {
-		return nil, err
-	}
-	phase = "publish"
 	if tx.Retained == nil && (tx.Moves[0].Before.Inode != 0 || tx.Moves[1].Before.Inode != 0) {
 		phase = "publish-precopy"
 		file, err := publicationFile(root, scope.slug, "pre.json")
