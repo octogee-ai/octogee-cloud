@@ -598,6 +598,10 @@ func NewGithubWorkspaceRoutesHandler(deps ProjectsDeps) http.Handler {
 					skip(entry.Path, "fetch_failed")
 					continue
 				}
+				if deps.SaveWorkspaceBlob == nil {
+					skip(entry.Path, "save_failed")
+					continue
+				}
 				if serr := deps.SaveWorkspaceBlob(r.Context(), wsSlug, targetPath, rawBytes); serr != nil {
 					skip(entry.Path, "save_failed")
 					continue

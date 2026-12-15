@@ -147,3 +147,28 @@ func TestRepositoryImportRecordsBinariesInTheWorkspaceManifest(t *testing.T) {
 		t.Fatalf("text writes = %v", store.textWrites)
 	}
 }
+
+func TestRepositoryImportWithoutABlobWriterReportsBinariesAsSkipped(t *testing.T) {
+	store := &importRepoStore{}
+	handler := projects.NewGithubWorkspaceRoutesHandler(projects.ProjectsDeps{
+		Store:  store,
+		Github: importRepoGithub(map[string][]byte{"README.md": []byte("hello"), "assets/logo.bin": {0x00, 0xff}}),
+		VerifyToken: func(context.Context, string) (middleware.AuthUser, error) {
+			return middleware.AuthUser{UID: "u1", WorkspaceSlug: "alice"}, nil
+		},
+	})
+	req := httptest.NewRequest(http.MethodPost, "/import-repo", strings.NewReader(`{"repoUrl":"https://github.com/octo/demo"}`))
+	req.Header.Set("Authorization", "Bearer tok")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	var out struct {
+		FileCount int                 `json:"fileCount"`
+		Skipped   []map[string]string `json:"skipped"`
+	}
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &out) != nil || out.FileCount != 1 {
+		t.Fatalf("import = %d %s", rec.Code, rec.Body.String())
+	}
+	if len(out.Skipped) != 1 || out.Skipped[0]["path"] != "assets/logo.bin" || out.Skipped[0]["reason"] != "save_failed" {
+		t.Fatalf("skipped = %v", out.Skipped)
+	}
+}
