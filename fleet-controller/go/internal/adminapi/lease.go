@@ -21,21 +21,6 @@ type leaseCommand struct {
 func leaseConflict(msg string) error {
 	return &HTTPRefusalError{Status: 409, Body: map[string]any{"code": "precondition-failed", "reasonCode": "isolated-fence", "reason": msg, "error": msg}}
 }
-func checkClientPlacement(ctx context.Context, tx *platformstate.Store) error {
-	cfg, err := tx.Config.GetOrchestrator(ctx)
-	if err != nil {
-		return err
-	}
-	state := placementOwnership(cfg)
-	if state["phase"] == "client" {
-		return nil
-	}
-	msg := "placement automation is owned by fleet-controller"
-	if state["owner"] == "client" {
-		msg = "the fleet controller has not yielded placement automation"
-	}
-	return &HTTPRefusalError{Status: 409, Body: map[string]any{"code": "placement-owner", "error": msg}}
-}
 func (q leaseCommand) canonical(kind string) string {
 	return fmt.Sprintf("builder-%s-%s-g%d", kind, q.target, q.generation)
 }
@@ -199,9 +184,6 @@ func (q leaseCommand) apply(ctx context.Context, deps *ServerDeps, dry bool) (ma
 func (q leaseCommand) transition(ctx context.Context, deps *ServerDeps, dry bool, revision string, key *string) (map[string]any, error) {
 	var response map[string]any
 	err := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "disposable-gateway.lease-" + q.to, ReadOnly: dry}, func(tx *platformstate.Store) error {
-		if err := checkClientPlacement(ctx, tx); err != nil {
-			return err
-		}
 		u, err := tx.Users.Get(ctx, q.uid)
 		if err != nil {
 			return err
@@ -432,12 +414,6 @@ func handleLeaseCommand(deps *ServerDeps, action string) http.HandlerFunc {
 			}
 			in.Why = "the activation migration failed"
 			in.Mutation["operationId"] = q.operation
-		}
-		if err := checkClientPlacement(r.Context(), deps.Store); err != nil {
-			if !RespondAuditOrRefusalError(w, err) {
-				writeClientError(w, 500, errInternalError, err.Error())
-			}
-			return
 		}
 		respondMutationOutcome(w, r, deps.Auditor, in, 200, func() (bool, int, any, error) { _, err := q.apply(r.Context(), deps, true); return false, 0, nil, err }, func(_ AuditClaim) (map[string]any, MutationClassification, error) {
 			result, err := q.apply(r.Context(), deps, false)

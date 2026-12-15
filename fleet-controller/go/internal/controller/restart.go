@@ -92,11 +92,11 @@ func (r processRestart) authority(ctx context.Context, tx *platformstate.Store) 
 	if e != nil {
 		return nil, e
 	}
-	if len(holders.ComputerRecovery)+len(holders.SourceTransferSource)+len(holders.SourceTransferTarget) != 0 {
+	if len(holders.ComputerRecovery) != 0 {
 		return nil, errProcessRestart
 	}
 	for _, u := range holders.Assigned {
-		if u.Fences.RestoreFence != nil || u.Fences.SourceTransferFence != nil || u.Fences.Migration != nil || u.Fences.RuntimeResetPending() {
+		if u.Fences.RestoreFence != nil || u.Fences.Migration != nil || u.Fences.RuntimeResetPending() {
 			return nil, errProcessRestart
 		}
 	}

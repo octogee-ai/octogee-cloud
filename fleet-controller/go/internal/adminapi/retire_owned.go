@@ -63,10 +63,6 @@ func handleRetireOwned(deps *ServerDeps) http.HandlerFunc {
 				writeJSON(w, 500, map[string]any{"error": errInternalError})
 			}
 		}
-		if err := checkClientPlacement(ctx, deps.Store); err != nil {
-			fail(err)
-			return
-		}
 		root, err := deps.Store.Gateways.GetRoot(ctx, q.target)
 		if err != nil {
 			fail(err)
@@ -131,7 +127,7 @@ func (q ownedRetirement) apply(ctx context.Context, tx *platformstate.Store, now
 	if e != nil {
 		return nil, e
 	}
-	if u == nil || ptrStringValue(u.Slug) != q.slug || u.Gateway != nil && u.Gateway.GatewayID == q.target || u.Fences.ComputerRecovery != nil || u.Fences.SourceTransferFence != nil || u.Fences.RestoreFence != nil || u.Fences.RuntimeResetPending() || u.Fences.Migration != nil {
+	if u == nil || ptrStringValue(u.Slug) != q.slug || u.Gateway != nil && u.Gateway.GatewayID == q.target || u.Fences.ComputerRecovery != nil || u.Fences.RestoreFence != nil || u.Fences.RuntimeResetPending() || u.Fences.Migration != nil {
 		return block("owner or recovery state changed")
 	}
 	if q.expectedStatus != "" {

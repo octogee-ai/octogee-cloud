@@ -59,8 +59,7 @@ func (q isolatedRepair) repark(ctx context.Context, tx *platformstate.Store, u *
 	if !ParkedCandidate(root, u, q.uid) || ptrStringValue(root.BuilderSlug) != q.slug || ptrStringValue(u.Slug) != q.slug ||
 		lease["builderSlug"] != q.slug ||
 		root.DesiredStatus != "running" && root.DesiredStatus != "paused" || root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease ||
-		u.Gateway == nil || u.Gateway.GatewayID == q.target || u.AccountLifecycle != nil && u.AccountLifecycle.Status != "active" ||
-		u.Fences.SourceTransferFence != nil || u.Fences.RestoreFence != nil {
+		u.Gateway == nil || u.Gateway.GatewayID == q.target || u.AccountLifecycle != nil && u.AccountLifecycle.Status != "active" || u.Fences.RestoreFence != nil {
 		return false, nil
 	}
 	profile, err := tx.Config.GetSizingProfile(ctx, key)
@@ -97,11 +96,11 @@ func (q isolatedRepair) repark(ctx context.Context, tx *platformstate.Store, u *
 		return false, err
 	}
 	holders, err := tx.Users.ListGatewayFenceHolders(ctx, q.target)
-	if err != nil || len(holders.ComputerRecovery)+len(holders.SourceTransferSource)+len(holders.SourceTransferTarget) > 0 {
+	if err != nil || len(holders.ComputerRecovery) > 0 {
 		return false, err
 	}
 	for _, other := range holders.Assigned {
-		if other.Fences.SourceTransferFence != nil || other.Fences.RestoreFence != nil {
+		if other.Fences.RestoreFence != nil {
 			return false, nil
 		}
 	}
@@ -200,7 +199,7 @@ func rollbackUnmount(op *platformstate.OperationRecord) int64 {
 
 func rollbackFencesMatch(u *platformstate.PlatformUserRecord) bool {
 	f := u.Fences
-	if f.Migration != nil || f.ComputerRecovery != nil || f.RuntimeResetPending() || f.RestoreFence != nil || f.SourceTransferFence != nil {
+	if f.Migration != nil || f.ComputerRecovery != nil || f.RuntimeResetPending() || f.RestoreFence != nil {
 		return false
 	}
 	d, disk := f.PendingNativeSchedulerRetirement, u.Home.HomeDisk

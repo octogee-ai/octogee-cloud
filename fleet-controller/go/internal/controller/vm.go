@@ -369,7 +369,7 @@ func (d *deploymentReconciler) handleVMOperation(ctx context.Context, op platfor
 			if err != nil {
 				return err
 			}
-			if user == nil || user.Gateway == nil || user.Gateway.GatewayID != id || user.Fences.RestoreFence != nil || user.Fences.SourceTransferFence != nil || user.Fences.Migration != nil || user.Fences.ComputerRecovery != nil || user.Fences.RuntimeResetPending() {
+			if user == nil || user.Gateway == nil || user.Gateway.GatewayID != id || user.Fences.RestoreFence != nil || user.Fences.Migration != nil || user.Fences.ComputerRecovery != nil || user.Fences.RuntimeResetPending() {
 				return errors.New("user ownership unavailable for VM transition")
 			}
 			if action == "start" {
@@ -403,7 +403,7 @@ func leaseCurrent(root platformstate.GatewayRoot, u *platformstate.PlatformUserR
 		return false
 	}
 	f := u.Fences
-	if f.RestoreFence != nil || f.SourceTransferFence != nil || f.Migration != nil || f.ComputerRecovery != nil || f.RuntimeResetPending() {
+	if f.RestoreFence != nil || f.Migration != nil || f.ComputerRecovery != nil || f.RuntimeResetPending() {
 		return false
 	}
 	l := u.ActivationLease
@@ -508,7 +508,7 @@ func (d *deploymentReconciler) restartFirstSpot(ctx context.Context, root platfo
 			}
 			if !empty || checkVMStorage(root, user) != nil || user.Gateway == nil || user.OpenClaw.ManagedBy != "operator" || len(user.ActivationLease) > 0 ||
 				user.AccountLifecycle != nil && user.AccountLifecycle.Status != "active" || user.Home.Computer != nil || len(user.Home.HomeErasure) > 0 ||
-				user.Fences.Migration != nil || user.Fences.SourceTransferFence != nil || user.Fences.RestoreFence != nil ||
+				user.Fences.Migration != nil || user.Fences.RestoreFence != nil ||
 				user.Fences.RuntimeResetPending() || user.Fences.ComputerRecovery != nil || user.Fences.PendingNativeSchedulerRetirement != nil {
 				return errors.New("first Spot owner no longer eligible")
 			}

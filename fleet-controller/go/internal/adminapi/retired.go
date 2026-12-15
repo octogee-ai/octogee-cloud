@@ -159,7 +159,7 @@ func (q leaseCommand) finishRetirement(ctx context.Context, tx *platformstate.St
 	if e != nil {
 		return nil, e
 	}
-	if len(holders.Assigned)+len(holders.ComputerRecovery)+len(holders.SourceTransferSource)+len(holders.SourceTransferTarget) > 0 {
+	if len(holders.Assigned)+len(holders.ComputerRecovery) > 0 {
 		return block("gateway still assigned or fenced")
 	}
 	if rearm {
