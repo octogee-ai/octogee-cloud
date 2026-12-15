@@ -62,6 +62,22 @@ func TestRetiredLoginWithOpenSession(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// PostgreSQL exposes the session owner's OID even when it hides the
+	// session's query text. Exercise the guard as an unrelated ordinary role.
+	observer := "fixture_observer_" + suffix
+	exec("CREATE ROLE " + observer + " NOLOGIN NOSUPERUSER")
+	defer exec("DROP ROLE " + observer)
+	exec("GRANT " + observer + " TO CURRENT_USER")
+	exec("SET ROLE " + observer)
+	var visible bool
+	err = db.QueryRow(ctx, `SELECT NOT pg_has_role(current_user,'pg_read_all_stats','USAGE')
+      AND NOT pg_has_role(current_user,$1::name,'MEMBER')
+      AND EXISTS(SELECT FROM pg_stat_activity WHERE pid=$2 AND usesysid=$1::name::regrole::oid)`, old, active.PgConn().PID()).Scan(&visible)
+	if err != nil || !visible {
+		t.Fatalf("ordinary session visibility: %v %v", visible, err)
+	}
+	check(ctx, true)
+	exec("RESET ROLE")
 	check(ctx, true)
 	if err := active.Close(ctx); err != nil {
 		t.Fatal(err)
