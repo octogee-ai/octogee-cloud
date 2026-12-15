@@ -727,29 +727,26 @@ type agentProfileChoices struct {
 	PNG              []byte
 }
 
-func optionalProfileText(v any, max int, multiline bool) (string, bool, error) {
-	if v == nil {
-		return "", false, nil
-	}
+func profileText(v any, max int, multiline bool) (string, error) {
 	s, ok := v.(string)
 	if !ok {
-		return "", false, errors.New("Invalid agent profile text")
+		return "", errors.New("Invalid agent profile text")
 	}
 	if !multiline && strings.TrimSpace(s) == "" {
-		return "", false, errors.New("Invalid agent profile text")
+		return "", errors.New("Invalid agent profile text")
 	}
 	if jstext.Length(s) > max {
-		return "", false, errors.New("Invalid agent profile text")
+		return "", errors.New("Invalid agent profile text")
 	}
 	for _, r := range s {
 		if !multiline && (r == '\r' || r == '\n' || r == '\t' || r == '\u2028' || r == '\u2029') {
-			return "", false, errors.New("Invalid agent profile text")
+			return "", errors.New("Invalid agent profile text")
 		}
 		if r != '\r' && r != '\n' && r != '\t' && unicode.IsControl(r) {
-			return "", false, errors.New("Invalid agent profile text")
+			return "", errors.New("Invalid agent profile text")
 		}
 	}
-	return strings.TrimSpace(s), true, nil
+	return strings.TrimSpace(s), nil
 }
 
 func readAgentProfileChoices(body map[string]any) (agentProfileChoices, error) {
@@ -758,20 +755,20 @@ func readAgentProfileChoices(body map[string]any) (agentProfileChoices, error) {
 	}
 	var out agentProfileChoices
 	if rawName, exists := body["name"]; exists {
-		n, _, err := optionalProfileText(rawName, 60, false)
+		n, err := profileText(rawName, 60, false)
 		if err != nil {
 			return out, err
 		}
 		out.Name = n
 	}
 	if rawPers, exists := body["personality"]; exists {
-		p, _, err := optionalProfileText(rawPers, 2000, true)
+		p, err := profileText(rawPers, 2000, true)
 		if err != nil {
 			return out, err
 		}
 		out.Personality = &p
 	}
-	if rawJob, exists := body["personalityJobId"]; exists && rawJob != nil {
+	if rawJob, exists := body["personalityJobId"]; exists {
 		js, ok := rawJob.(string)
 		if !ok || out.Personality == nil || *out.Personality == "" || !personalityJobIDRe.MatchString(js) {
 			return out, errors.New("Invalid personality job")
@@ -779,13 +776,13 @@ func readAgentProfileChoices(body map[string]any) (agentProfileChoices, error) {
 		out.PersonalityJobID = js
 	}
 	if rawPref, exists := body["preferredName"]; exists {
-		pn, _, err := optionalProfileText(rawPref, 60, false)
+		pn, err := profileText(rawPref, 60, false)
 		if err != nil {
 			return out, err
 		}
 		out.PreferredName = pn
 	}
-	if rawPNG, exists := body["avatarPng"]; exists && rawPNG != nil {
+	if rawPNG, exists := body["avatarPng"]; exists {
 		s, ok := rawPNG.(string)
 		if !ok || len(s) > 180_000 || !avatarBase64Re.MatchString(s) {
 			return out, errors.New("Invalid avatar")
@@ -876,6 +873,82 @@ func buildUserMarkdown(current, preferredName string) string {
 		return whatToCallThemRe.ReplaceAllStringFunc(current, func(string) string { return entry })
 	}
 	return strings.TrimRight(current, " \t\r\n") + "\n\n" + entry + "\n"
+}
+
+var (
+	profileSectionRE   = regexp.MustCompile(`(?m)^## `)
+	profileParagraphRE = regexp.MustCompile(`\r?\n\s*\r?\n`)
+)
+
+func profileSection(content string) string {
+	fallback := content
+	for _, section := range profileSectionRE.Split(content, -1) {
+		heading, body, ok := strings.Cut(section, "\n")
+		if !ok {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSuffix(heading, "\r")) {
+		case "vibe", "personality", "your personality":
+			return body
+		case "who you are":
+			if fallback == content {
+				fallback = body
+			}
+		}
+	}
+	return fallback
+}
+
+func profileParagraph(content string) string {
+	selected := profileSection(content)
+	for _, paragraph := range profileParagraphRE.Split(selected, -1) {
+		text := strings.TrimSpace(paragraph)
+		if text != "" && !strings.HasPrefix(text, "#") && !strings.HasPrefix(text, "<!--") && !strings.HasPrefix(text, "---") {
+			return text
+		}
+	}
+	return ""
+}
+
+type profileDocument struct {
+	content, hash string
+}
+
+func readProfileDocument(ctx context.Context, rpc openclawrpc.LocalRPCCaller, agentID, name string) (profileDocument, error) {
+	raw, err := rpc(ctx, "agents.files.get", map[string]any{"agentId": agentID, "name": name})
+	if err != nil {
+		return profileDocument{}, err
+	}
+	var result struct {
+		File *struct {
+			Content *string `json:"content"`
+			Hash    string  `json:"hash"`
+			Missing bool    `json:"missing"`
+		} `json:"file"`
+	}
+	if json.Unmarshal(raw, &result) != nil || result.File == nil {
+		return profileDocument{}, fmt.Errorf("could not read %s", name)
+	}
+	f := result.File
+	if f.Missing {
+		return profileDocument{}, nil
+	}
+	if f.Content == nil || f.Hash == "" {
+		return profileDocument{}, fmt.Errorf("incomplete %s", name)
+	}
+	return profileDocument{content: *f.Content, hash: f.Hash}, nil
+}
+
+func (d profileDocument) write(ctx context.Context, rpc openclawrpc.LocalRPCCaller, agentID, name, updated string) error {
+	if updated == d.content {
+		return nil
+	}
+	params := map[string]any{"agentId": agentID, "name": name, "content": updated}
+	if d.hash != "" {
+		params["expectedHash"] = d.hash
+	}
+	_, err := rpc(ctx, "agents.files.set", params)
+	return err
 }
 
 func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx func(*http.Request) string) http.Handler {
@@ -983,13 +1056,7 @@ func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx fun
 			}
 			summary := personality
 			if summary == "" {
-				for _, line := range strings.Split(soulRes.File.Content, "\n") {
-					t := strings.TrimSpace(line)
-					if t != "" && !strings.HasPrefix(t, "#") && !strings.HasPrefix(t, "<!--") && !strings.HasPrefix(t, "---") {
-						summary = t
-						break
-					}
-				}
+				summary = profileParagraph(soulRes.File.Content)
 			}
 			summary = strings.Join(strings.Fields(strings.NewReplacer("*", "", "_", "", "`", "").Replace(summary)), " ")
 			if jstext.Length(summary) > 320 {
@@ -1007,39 +1074,22 @@ func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx fun
 		var guidance string
 		if choices.Personality != nil {
 			pers := *choices.Personality
-			rawSoul, err := callRPC(r.Context(), "agents.files.get", map[string]any{"agentId": agentID, "name": "SOUL.md"})
+			soul, err := readProfileDocument(r.Context(), callRPC, agentID, "SOUL.md")
 			if err != nil {
 				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
 				return
 			}
-			var fileRes struct {
-				File *struct {
-					Content string `json:"content"`
-					Hash    string `json:"hash"`
-					Missing bool   `json:"missing"`
-				} `json:"file"`
-			}
-			if json.Unmarshal(rawSoul, &fileRes) != nil || fileRes.File == nil {
-				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
-				return
-			}
-			sec := parseSoulSection(fileRes.File.Content)
+			sec := parseSoulSection(soul.content)
 			if sec != nil || pers != "" {
 				sum := sha256.Sum256([]byte(pers))
 				digest := hex.EncodeToString(sum[:])
 				if sec != nil && (sec.Guidance == pers || sec.Digest == digest) {
 					guidance = sec.Guidance
 					if sec.HasLegacyBrief {
-						updated := buildSoulMarkdown(fileRes.File.Content, sec, sec.Guidance, digest)
-						if updated != fileRes.File.Content {
-							params := map[string]any{"agentId": agentID, "name": "SOUL.md", "content": updated}
-							if fileRes.File.Hash != "" {
-								params["expectedHash"] = fileRes.File.Hash
-							}
-							if _, err := callRPC(r.Context(), "agents.files.set", params); err != nil {
-								writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
-								return
-							}
+						updated := buildSoulMarkdown(soul.content, sec, sec.Guidance, digest)
+						if err := soul.write(r.Context(), callRPC, agentID, "SOUL.md", updated); err != nil {
+							writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+							return
 						}
 					}
 				} else {
@@ -1113,16 +1163,10 @@ func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx fun
 						}
 						guidance = g
 					}
-					updated := buildSoulMarkdown(fileRes.File.Content, sec, guidance, digest)
-					if updated != fileRes.File.Content {
-						params := map[string]any{"agentId": agentID, "name": "SOUL.md", "content": updated}
-						if fileRes.File.Hash != "" {
-							params["expectedHash"] = fileRes.File.Hash
-						}
-						if _, err := callRPC(r.Context(), "agents.files.set", params); err != nil {
-							writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
-							return
-						}
+					updated := buildSoulMarkdown(soul.content, sec, guidance, digest)
+					if err := soul.write(r.Context(), callRPC, agentID, "SOUL.md", updated); err != nil {
+						writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+						return
 					}
 				}
 			}
@@ -1170,27 +1214,14 @@ func NewWorkspaceAgentProfileHandler(deps AgentProfileDeps, gatewayIDFromCtx fun
 		}
 
 		if choices.PreferredName != "" {
-			rawUser, err := callRPC(r.Context(), "agents.files.get", map[string]any{"agentId": agentID, "name": "USER.md"})
+			user, err := readProfileDocument(r.Context(), callRPC, agentID, "USER.md")
 			if err == nil {
-				var userRes struct {
-					File *struct {
-						Content string `json:"content"`
-						Hash    string `json:"hash"`
-					} `json:"file"`
-				}
-				if json.Unmarshal(rawUser, &userRes) == nil && userRes.File != nil {
-					updated := buildUserMarkdown(userRes.File.Content, choices.PreferredName)
-					if updated != userRes.File.Content {
-						params := map[string]any{"agentId": agentID, "name": "USER.md", "content": updated}
-						if userRes.File.Hash != "" {
-							params["expectedHash"] = userRes.File.Hash
-						}
-						if _, err := callRPC(r.Context(), "agents.files.set", params); err != nil {
-							writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
-							return
-						}
-					}
-				}
+				updated := buildUserMarkdown(user.content, choices.PreferredName)
+				err = user.write(r.Context(), callRPC, agentID, "USER.md", updated)
+			}
+			if err != nil {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Could not access the OpenClaw agent profile"})
+				return
 			}
 		}
 
