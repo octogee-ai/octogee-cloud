@@ -195,3 +195,27 @@ func TestRestoreRunsGitAgainstTheVerifiedMetadata(t *testing.T) {
 		t.Fatalf("restore moved the redirected repository to %q", subject)
 	}
 }
+
+func TestFreshRestoreRefusesPendingProjectCheckouts(t *testing.T) {
+	srv, git, fixture, _ := checkoutFixture(t)
+	lookup := func(k string) string {
+		if k == "GITEA_URL" {
+			return srv.URL
+		}
+		return ""
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := &LifecycleService{OpenClawDir: dir, CustomersDir: filepath.Join(dir, "customers"), LookupEnv: lookup, Gitea: giteabroker.NewClient(giteabroker.ClientOptions{LookupEnv: lookup}), GatewayID: "gw-fixture", Runtime: NewRuntimeTracker(), Log: func(string) {}}
+	l.Gitea.SeedHTTPToken("alice", &giteabroker.HTTPToken{AuthorizationHeader: "Basic fixture", RemoteBaseURL: srv.URL, ExpiresAt: float64(time.Now().Add(time.Hour).UnixMilli())})
+	fenced := true
+	snap := &BrokerUserSnapshot{Slug: "alice", UID: "uid", GatewayID: l.GatewayID, RepoURL: srv.URL, RuntimeMutationFenced: &fenced, ProjectCheckoutScope: "workspace-and-projects", Projects: []BrokerProjectRestore{{ProjectSlug: "broken", GiteaRepoName: "missing"}}}
+	snap.RestoreAuthority = &RestoreAuthority{UID: snap.UID, GatewayID: l.GatewayID, Slug: "alice", MigrationID: "migration", FreshRuntimeStores: true, Phase: "dispatched"}
+	commits := map[string]string{"workspace": git(fixture, "rev-parse", "HEAD")}
+	err = l.restoreCommittedWorkspace(context.Background(), snap, commits, func() error { return nil })
+	if err == nil || !strings.Contains(err.Error(), "project checkouts pending: broken") {
+		t.Fatalf("a fresh restore with a pending project checkout must refuse, got %v", err)
+	}
+}

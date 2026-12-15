@@ -264,4 +264,10 @@ func checkSharedMount(t *testing.T, git, scenario, wantFailure string, wantCreat
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"restored":true`) {
 		t.Fatalf("a restore that leaves a project pending must still report restored: %d %s", rec.Code, rec.Body.String())
 	}
+	l.mu.Lock()
+	applied = l.appliedFP["alice"]
+	l.mu.Unlock()
+	if !strings.HasPrefix(applied, pendingCloneFingerprintPrefix) {
+		t.Fatalf("a restore that leaves a project pending must leave the reconcile a stale fingerprint: %q", applied)
+	}
 }

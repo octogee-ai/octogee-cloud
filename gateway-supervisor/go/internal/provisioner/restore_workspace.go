@@ -76,8 +76,12 @@ func (l *LifecycleService) restoreCommittedWorkspace(ctx context.Context, snap *
 		if err := check(); err != nil {
 			return err
 		}
-		if err := l.ensureWorkspaceRepo(ctx, snap); err != nil {
+		pending, err := l.ensureWorkspaceCheckouts(ctx, snap)
+		if err != nil {
 			return err
+		}
+		if len(pending) > 0 {
+			return &pendingProjectClonesError{projects: pending}
 		}
 	}
 	for _, repo := range slices.Sorted(maps.Keys(projects)) {
