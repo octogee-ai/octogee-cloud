@@ -1,0 +1,117 @@
+package migration
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"reflect"
+	"regexp"
+	"strings"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
+)
+
+var errDisklessWriter = errors.New("diskless migration writer changed")
+
+func diskless(r platformstate.GatewayRoot) bool {
+	return r.Allocation != nil && r.Allocation.EphemeralHomeGiB != nil
+}
+
+// Fleet records node identity asynchronously after the pod claims its home.
+// Ownership still requires the exact pod, and exclusion proof remains separate.
+var writerProviderID = regexp.MustCompile(`^gce://[a-z][a-z0-9-]+/[a-z][a-z0-9-]+/[a-z][a-z0-9-]+$`)
+var writerInstanceID = regexp.MustCompile(`^[1-9][0-9]*$`)
+
+func claimedWriter(r platformstate.GatewayRoot) bool {
+	_, excluded := r.EphemeralWriter["exclusion"]
+	size := *r.Allocation.EphemeralHomeGiB
+	if raw, present := r.EphemeralWriter["node"]; present {
+		node, _ := raw.(map[string]any)
+		provider, _ := node["providerId"].(string)
+		id, _ := node["instanceId"].(string)
+		if !writerProviderID.MatchString(provider) || !writerInstanceID.MatchString(id) {
+			return false
+		}
+	}
+	uid, _ := r.EphemeralWriter["podUid"].(string)
+	name, _ := r.EphemeralWriter["podName"].(string)
+	return size >= 1 && size <= 6 && !excluded && strings.TrimSpace(uid) != "" && strings.TrimSpace(name) != ""
+}
+
+// CheckDisklessWriter is used for ordinary lease moves only. A lost or
+// excluded writer needs durable recovery, never a live rsync from a new pod.
+func CheckDisklessWriter(ctx context.Context, tx *platformstate.Store, r platformstate.GatewayRoot) error {
+	if !diskless(r) {
+		return nil
+	}
+	if r.GatewayClass != "isolated" || r.DesiredStatus != "running" || !claimedWriter(r) {
+		return errDisklessWriter
+	}
+	rt, err := tx.FleetRegistry.Get(ctx, r.GatewayID)
+	if err != nil {
+		return err
+	}
+	if !currentPodTarget(rt) || rt.Release != r.DesiredRelease || rt.VMHome != nil || rt.VMBootRecovery != nil || rt.VMStopOnPark != nil {
+		return errDisklessWriter
+	}
+	return nil
+}
+
+func disklessPin(r platformstate.GatewayRoot) map[string]any {
+	return map[string]any{"gatewayId": r.GatewayID, "sizeGiB": float64(*r.Allocation.EphemeralHomeGiB), "writer": r.EphemeralWriter}
+}
+
+func matchesDisklessPin(r platformstate.GatewayRoot, pin any) bool {
+	if reflect.DeepEqual(pin, disklessPin(r)) {
+		return true
+	}
+	// Only the initial addition of a node binding is allowed. The next step
+	// persists it, so changing or removing the node cannot pass a subsequent read.
+	if r.EphemeralWriter["node"] == nil {
+		return false
+	}
+	r.EphemeralWriter = maps.Clone(r.EphemeralWriter)
+	delete(r.EphemeralWriter, "node")
+	return reflect.DeepEqual(pin, disklessPin(r))
+}
+
+func validDisklessMove(src, dst platformstate.GatewayRoot, op platformstate.OperationRecord, in HandoffRequest) bool {
+	pin, pinned := op.Output["disklessWriter"]
+	if !diskless(src) && !diskless(dst) {
+		return !pinned && !in.Diskless
+	}
+	if !in.Diskless || diskless(src) == diskless(dst) || op.Input["source"] != "builder-activation-lease" || op.Input["durableRecovery"] != nil || in.ReturnInstance != "" {
+		return false
+	}
+	r, key, lease, other := dst, "targetPodUid", in.BuilderLease, in.ReturnLease
+	if diskless(src) {
+		r, key, lease, other = src, "sourcePodUid", in.ReturnLease, in.BuilderLease
+	}
+	return lease != "" && other == "" && lease == r.Allocation.LeaseID && claimedWriter(r) && (op.Status == "pending" || op.Status == "running" && op.Output[key] == r.EphemeralWriter["podUid"] && matchesDisklessPin(r, pin))
+}
+
+func (m *moveSession) disklessPod() (platformstate.GatewayRoot, surge.SurgePod) {
+	if m.Request.ReturnLease != "" {
+		return m.MoveState.Source, m.SharedMove.Source
+	}
+	return m.MoveState.Target, m.SharedMove.Target
+}
+
+func verifiedDisklessCutover(op platformstate.OperationRecord) bool {
+	n := len(op.Steps)
+	if n < 4 {
+		return false
+	}
+	for i, name := range []string{flushStep, finalStep, verifyDisklessStep, cutoverDisklessStep} {
+		st, _ := op.Steps[n-4+i].(map[string]any)
+		status := "done"
+		if i == 3 {
+			status = "running"
+		}
+		if st["name"] != name || st["status"] != status {
+			return false
+		}
+	}
+	return true
+}

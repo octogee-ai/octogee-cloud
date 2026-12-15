@@ -312,6 +312,7 @@ func (b SharedBuild) verified() bool {
 }
 
 type HandoffRequest struct {
+	Diskless                                      bool   `json:"diskless,omitempty"`
 	ReturnLease                                   string `json:"returnLease,omitempty"`
 	ReturnInstance                                string `json:"returnInstance,omitempty"`
 	BuilderLease                                  string `json:"builderLease,omitempty"`

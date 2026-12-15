@@ -169,7 +169,8 @@ func (w TransferWorker) Run(ctx context.Context, in HandoffRequest, source, targ
 		}
 	}
 	err = w.Client.TransferAcross(ctx, request, mode, attempt, check)
-	if err == nil && mode == "final" && in.BuilderLease == "" && in.ReturnInstance == "" {
+	// Diskless returns journal their own verification before the cutover transaction.
+	if err == nil && mode == "final" && in.BuilderLease == "" && in.ReturnInstance == "" && !in.Diskless {
 		if err = check(ctx); err == nil {
 			err = w.Client.VerifyTarget(ctx, request)
 		}
