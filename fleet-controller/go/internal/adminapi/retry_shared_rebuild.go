@@ -114,6 +114,9 @@ func IsSharedRetryParent(ctx context.Context, tx *platformstate.Store, child, pa
 		return false, err
 	}
 	target := rebuildMap(audit["target"])
+	if i["sharedSourceRepairId"] != nil && asString(i["sharedSourceRepairId"]) == "" || !reflect.DeepEqual(target["sharedSourceRepairId"], i["sharedSourceRepairId"]) {
+		return false, nil
+	}
 	ok := rebuildMap(audit["mutation"])["kind"] == retryMutation && target["operationId"] == parent.ID && target["retryOperationId"] == child.ID && asString(audit["actor"]) != "" && audit["forced"] == false && asString(audit["action_claim_id"]) != ""
 	return ok && (audit["status"] == "in-progress" && audit["lifecycle_stage"] == "action-started" || audit["status"] == "completed" && audit["outcome"] == "completed"), nil
 }
@@ -134,10 +137,10 @@ func VerifySharedRetry(ctx context.Context, tx *platformstate.Store, child platf
 	if !ok {
 		return rebuildConflict("retry does not match the audited original")
 	}
-	return sharedRetryAuthority(ctx, tx, *op, child.ID, now)
+	return sharedRetryAuthority(ctx, tx, *op, child.ID, asString(child.Input["sharedSourceRepairId"]), now)
 }
 
-func sharedRetryAuthority(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord, child string, now int64) error {
+func sharedRetryAuthority(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord, child, repairID string, now int64) error {
 	if err := checkClientPlacement(ctx, tx); err != nil {
 		return err
 	}
@@ -185,11 +188,21 @@ func sharedRetryAuthority(ctx context.Context, tx *platformstate.Store, op platf
 	if !rollbackSchedule(op, t) {
 		return conflict
 	}
+	sourcePin := rebuildMap(i["sourceRelease"])
+	if repairID != "" {
+		if t != nil {
+			return conflict
+		}
+		sourcePin, e = repairedSharedPin(ctx, tx, op, a, repairID, now)
+		if e != nil {
+			return e
+		}
+	}
 	plan := rebuildMap(i["plannedSharedRestore"])
 	for _, source := range []bool{true, false} {
 		id, pod, name, pin := to, plan["targetPodUid"], plan["targetPodName"], i["targetRelease"]
 		if source {
-			id, pod, name, pin = from, i["sourcePodUid"], i["sourcePodName"], i["sourceRelease"]
+			id, pod, name, pin = from, i["sourcePodUid"], i["sourcePodName"], sourcePin
 		}
 		root, rt, _, e := ReadSharedWriter(ctx, tx, id, asString(pod), asString(name), rebuildMap(pin), source, now)
 		if e != nil {
@@ -246,14 +259,27 @@ func handleRetrySharedRebuild(deps *ServerDeps) http.HandlerFunc {
 					if !ok {
 						return rebuildConflict("Shared retry identity is already in use")
 					}
+					if repairID := prior.Input["sharedSourceRepairId"]; repairID != nil {
+						plan["sharedSourceRepairId"] = repairID
+					}
 					existing = true
 					return nil
 				}
 				now := deps.Now().UnixMilli()
 				if audit == "" {
-					return sharedRetryAuthority(ctx, tx, *op, "", now)
+					repairID, err := retrySourceRepair(ctx, tx, *op)
+					if err != nil {
+						return err
+					}
+					if repairID != "" {
+						plan["sharedSourceRepairId"] = repairID
+					}
+					return sharedRetryAuthority(ctx, tx, *op, "", repairID, now)
 				}
 				i := map[string]any{"sharedRebuildRetryOf": id, "sharedRebuildRetryAuditId": audit}
+				if plan["sharedSourceRepairId"] != nil {
+					i["sharedSourceRepairId"] = plan["sharedSourceRepairId"]
+				}
 				for _, k := range []string{"uid", "userSlug", "fromGatewayId", "toGatewayId", "source"} {
 					i[k] = op.Input[k]
 				}

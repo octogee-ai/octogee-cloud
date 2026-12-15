@@ -34,7 +34,7 @@ func (p *sharedRebuildPods) Request(_ context.Context, req kube.HTTPRequest) (*k
 
 func testAutomaticSharedExecution(t *testing.T, d *deploymentReconciler, op platformstate.OperationRecord, pods [2]surge.SurgePod) {
 	ctx, db := t.Context(), d.store
-	original := op
+	original, originalPods := op, pods
 	check := func(e error) {
 		t.Helper()
 		if e != nil {
@@ -253,5 +253,6 @@ func testAutomaticSharedExecution(t *testing.T, d *deploymentReconciler, op plat
 		}
 	}
 	endpoints[from] = pods[0]
-	testSharedCompensation(t, d, original, pods[0])
+	testSharedCompensation(t, d, original, originalPods, false)
+	testSharedCompensation(t, d, original, originalPods, true)
 }

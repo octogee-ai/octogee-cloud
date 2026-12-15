@@ -17,6 +17,7 @@ import (
 
 type SharedMove struct {
 	VM               compute.VmClient
+	VerifyRetry      func(context.Context, *platformstate.Store, MoveState, int64) error
 	ProveReplacement func(context.Context, MoveState, surge.SurgePod) error
 	Park             func(context.Context, MoveState, *compute.GuestDisks, func(context.Context) error) error
 	Worker           TransferWorker
@@ -181,6 +182,14 @@ func (m *moveSession) advance(ctx context.Context, next string, snapshot *platfo
 		}
 		steps := slices.Clone(op.Steps)
 		if m.phase == "" {
+			if op.Input["sharedRebuildRetryOf"] != nil || op.Input["sharedRebuildRetryAuditId"] != nil || op.Input["sharedSourceRepairId"] != nil {
+				if m.VerifyRetry == nil {
+					return errors.New("missing Shared retry authority")
+				}
+				if err := m.VerifyRetry(ctx, tx, m.MoveState, now); err != nil {
+					return err
+				}
+			}
 			in.ClaimStartedAt = now
 			m.Request = in
 			fields["startedAt"] = now

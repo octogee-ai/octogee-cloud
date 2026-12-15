@@ -75,13 +75,37 @@ func sharedWriterProof(ctx context.Context, tx *platformstate.Store, root platfo
 	return sharedReleaseProof{rt.Release, rel.PayloadHash, sha}, nil
 }
 
+// Called both before probing the installed runtimes and atomically with
+// the ordinary migration claim. The paired pods must match the observations
+// used for that probe, including their immutable gateway and edge images.
+func verifyRepairedRetry(ctx context.Context, tx *platformstate.Store, s migration.MoveState, src, dst surge.SurgePod, now int64) error {
+	if !automaticSharedPolicy(s) || s.QueuedRetry || textField(s.Operation.Input, "sharedSourceRepairId") == "" || src.UID == dst.UID {
+		return errSharedSelection
+	}
+	if err := adminapi.VerifySharedRetry(ctx, tx, s.Operation, now); err != nil {
+		return err
+	}
+	left, err := sharedWriterProof(ctx, tx, s.Source, src, now)
+	if err != nil {
+		return err
+	}
+	right, err := sharedWriterProof(ctx, tx, s.Target, dst, now)
+	if err != nil {
+		return err
+	}
+	if left.PayloadHash != right.PayloadHash || left.Build != right.Build {
+		return errSharedSelection
+	}
+	return nil
+}
+
 func sharedPlanProof(ctx context.Context, tx *platformstate.Store, s migration.MoveState, src, dst surge.SurgePod, now int64) ([2]sharedReleaseProof, error) {
 	var pair [2]sharedReleaseProof
 	current, err := migration.ReadMove(ctx, tx, s.Operation)
 	if err != nil {
 		return pair, err
 	}
-	if !automaticSharedPolicy(current) || src.UID == dst.UID || !reflect.DeepEqual(current.Request, s.Request) || current.Assignment.Revision != s.Assignment.Revision || current.Source.Revision != s.Source.Revision || current.Target.Revision != s.Target.Revision {
+	if !automaticSharedPolicy(current) || current.Operation.Input["sharedSourceRepairId"] != nil || src.UID == dst.UID || !reflect.DeepEqual(current.Request, s.Request) || current.Assignment.Revision != s.Assignment.Revision || current.Source.Revision != s.Source.Revision || current.Target.Revision != s.Target.Revision {
 		return pair, errSharedSelection
 	}
 	if current.Operation.Input["sharedRebuildRetryOf"] != nil {
