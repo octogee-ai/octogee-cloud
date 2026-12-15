@@ -360,37 +360,81 @@ func (r *sourceRepair) replaceFailed(ctx context.Context, w recoveryWorkload) er
 	})
 }
 
-const errSourcePodReplaced = "source recovery pod was replaced before the repair changed it; request a new recovery"
+const errSourcePodReplaced = "source recovery pod was replaced before its doctor ran; the original images are restored; request a new recovery"
 
-func (r *sourceRepair) releaseUntouchedReplacedPod(ctx context.Context, w recoveryWorkload) (bool, error) {
-	if w.dep.Spec["paused"] == true {
-		return false, nil
-	}
-	released := false
-	e := r.d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "shared-source.release"}, func(tx *platformstate.Store) error {
+var errSourceDoctorStarted = &readableFact{"source recovery pod was replaced after its doctor started; agent stores may already use the repaired schema, so the original images cannot return and an operator must decide"}
+
+func (r *sourceRepair) replacedPodFence(ctx context.Context, w recoveryWorkload) (recoveryMap, error) {
+	var fence recoveryMap
+	e := r.d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "shared-source.replaced", ReadOnly: true}, func(tx *platformstate.Store) error {
+		op, e := tx.Journal.GetOperation(ctx, r.op.ID)
+		if e != nil || op == nil || op.Revision != r.op.Revision || op.Status != "running" {
+			return e
+		}
 		root, e := tx.Gateways.GetRoot(ctx, r.gw)
 		if e != nil || root == nil {
 			return e
 		}
 		f := root.RuntimeRestartFence
 		target := nestedMap(f, "target")
-		if root.GatewayClass != "shared" || f["kind"] != "source-recovery" || f["attemptId"] != r.op.ID || f["gatewayId"] != r.gw || f["installedImage"] != nil || len(nestedMap(f, "doctor")) != 1 ||
-			textField(target, "podUid") == "" || target["podUid"] == w.pod.Metadata.UID || !sourcerecovery.Same(target["workload"], w.identity()) {
-			return nil
+		if root.GatewayClass == "shared" && f["kind"] == "source-recovery" && f["attemptId"] == r.op.ID && f["gatewayId"] == r.gw &&
+			textField(target, "podUid") != "" && target["podUid"] != w.pod.Metadata.UID && sourcerecovery.Same(target["workload"], w.identity()) {
+			fence = f
 		}
-		original := nestedMap(target, "originalImages")
-		for _, obj := range []kube.K8sObject{w.dep, w.rs} {
-			images, _, e := recoveryContainers(obj, true)
-			if e != nil || !sourcerecovery.Same(images, original) {
-				return nil
+		return nil
+	})
+	return fence, e
+}
+
+func (r *sourceRepair) releaseUntouchedReplacedPod(ctx context.Context, w recoveryWorkload) (bool, error) {
+	f, e := r.replacedPodFence(ctx, w)
+	if e != nil || f == nil {
+		return false, e
+	}
+	if len(nestedMap(f, "doctor")) != 1 {
+		return true, errSourceDoctorStarted
+	}
+	original := nestedMap(nestedMap(f, "target"), "originalImages")
+	items := []struct {
+		kind     string
+		obj      kube.K8sObject
+		template bool
+	}{{"replicaset", w.rs, true}, {"deployment", w.dep, true}, {"pod", w.pod, false}}
+	if w.dep.Spec["paused"] == true {
+		for _, it := range items {
+			changes, e := recoveryPatch(it.obj, it.template, r.images, original)
+			if e != nil {
+				return true, e
+			}
+			if len(changes) > 0 {
+				return true, r.patchReplaced(ctx, w, f, it.kind, it.obj, changes)
 			}
 		}
+		return true, r.patchReplaced(ctx, w, f, "deployment", w.dep, []recoveryMap{{"op": "replace", "path": "/spec/paused", "value": false}})
+	}
+	for _, it := range items {
+		images, _, e := recoveryContainers(it.obj, it.template)
+		if e != nil || !sourcerecovery.Same(images, original) {
+			return false, nil
+		}
+	}
+	e = r.d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "shared-source.release"}, func(tx *platformstate.Store) error {
 		if e := tx.Gateways.CompareAndSetRuntimeRestartFence(ctx, r.gw, f, nil); e != nil {
 			return e
 		}
 		now := r.d.now().UnixMilli()
-		released = true
 		return tx.Journal.PatchOperation(ctx, r.op.ID, recoveryMap{"status": "failed", "completedAt": now, "lastProgressAt": now, "nextAttemptAt": platformstate.Clear, "error": errSourcePodReplaced}, opFence(r.op))
 	})
-	return released, e
+	return true, e
+}
+
+func (r *sourceRepair) patchReplaced(ctx context.Context, w recoveryWorkload, fence recoveryMap, kind string, obj kube.K8sObject, changes []recoveryMap) error {
+	current, e := r.replacedPodFence(ctx, w)
+	if e != nil {
+		return e
+	}
+	if !sourcerecovery.Same(current, fence) {
+		return sourcerecovery.ErrConflict
+	}
+	return r.patchObject(ctx, kind, obj, changes)
 }

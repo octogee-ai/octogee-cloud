@@ -68,6 +68,9 @@ func testRebuildSource(t *testing.T, d *deploymentReconciler, payload map[string
 		check(db.Users.SetActivationLease(ctx, uid, map[string]any{"leaseId": "active", "generation": 2, "targetGatewayId": id, "status": "active"}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
 		check(db.FleetRegistry.Create(ctx, map[string]any{"gatewayId": id, "runtime": "gce-vm", "lifecycle": "serving", "release": 1, "createdAt": 1, "helm": map[string]any{}, "lastError": map[string]any{}, "heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": at.UnixMilli()}, "vm": map[string]any{"status": "RUNNING", "instanceId": srcID, "startedAt": 100, "instanceName": "original"}, "vmImages": map[string]any{"instanceId": srcID, "containers": checks, "observedAt": at.UnixMilli()}, "openclawHealthyBuild": build}))
 	}
+	if recreate {
+		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"vmHome": map[string]any{"durableRebuildCandidate": map[string]any{"phase": "promoted", "uid": uid, "sourceGatewayId": "gw-earlier", "home": map[string]any{"id": "456"}, "instanceId": srcID}}}, nil))
+	}
 	mutate, review := false, true
 	calls := 0
 	workspace := func(commit string) map[string]any {
