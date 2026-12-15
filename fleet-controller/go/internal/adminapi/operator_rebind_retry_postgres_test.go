@@ -11,6 +11,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 )
 
@@ -37,7 +38,7 @@ func TestPostgresRetryOperatorRebind(t *testing.T) {
 	}
 	sha := strings.Repeat("b", 40)
 	payload := row{"openclawSourceSha": sha, "profileImages": row{"isolated": image("gateway")}, "gatewayEdgeImage": image("gateway-edge")}
-	f.check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: target, Release: 1, CreatedBy: "fixture", CreatedAt: 1, PayloadHash: "hash", Payload: payload}))
+	f.check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: target, Release: 1, CreatedBy: "fixture", CreatedAt: 1, PayloadHash: helm.CanonicalFingerprint(payload), Payload: payload}))
 	heartbeat := f.ready()
 	heartbeat["configuredBuilder"] = row{"state": "claimed", "generation": 1}
 	heartbeat["configStatus"] = row{"runtimeReady": true}
@@ -95,6 +96,25 @@ func TestPostgresRetryOperatorRebind(t *testing.T) {
 		f.check(e)
 		return v
 	}
+	// A retry consumes the only eligible rollback. Reject mismatched releases
+	// before superseding it, even if both runtimes individually look healthy.
+	shared := func(build string, builder, edge row) {
+		t.Helper()
+		p := row{"openclawSourceSha": build, "profileImages": row{"isolated": builder}, "gatewayEdgeImage": edge}
+		f.check(db.Gateways.ReplaceRelease(ctx, platformstate.GatewayRelease{GatewayID: source, Release: 1, CreatedBy: "fixture", CreatedAt: 1, PayloadHash: helm.CanonicalFingerprint(p), Payload: p}))
+		f.check(db.FleetRegistry.Patch(ctx, source, row{"openclawHealthyBuild": build}, nil))
+	}
+	request("missing-source-release", true, 409)
+	shared(strings.Repeat("a", 40), image("gateway"), image("gateway-edge"))
+	request("wrong-openclaw", false, 409)
+	shared(sha, image("other-builder"), image("gateway-edge"))
+	request("wrong-builder", true, 409)
+	shared(sha, image("gateway"), image("other-edge"))
+	request("wrong-edge", true, 409)
+	shared(sha, image("gateway"), image("gateway-edge"))
+	f.check(db.FleetRegistry.Patch(ctx, source, row{"openclawHealthyBuild": strings.Repeat("c", 40)}, nil))
+	request("stale-source", true, 409)
+	f.check(db.FleetRegistry.Patch(ctx, source, row{"openclawHealthyBuild": sha}, nil))
 	f.check(db.Journal.PatchOperation(ctx, op, row{"steps": steps[:2]}, nil))
 	request("retry", true, 409)
 	f.check(db.Journal.PatchOperation(ctx, op, row{"steps": steps}, nil))

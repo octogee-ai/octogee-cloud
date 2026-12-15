@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
@@ -70,7 +71,17 @@ func retryOperatorRebind(ctx context.Context, tx *platformstate.Store, u platfor
 	if err != nil {
 		return "", err
 	}
-	if rel == nil || !GuestInstalled(target, rt, rel.Payload, now) || vmhealth.BootRecoveryBlocked(rt) || rt.VMBootRecovery["ready"] != true ||
+	// The worker rechecks the installed images before transfer. Do not spend
+	// the single rollback retry on an already incompatible release pair.
+	shared, err := tx.Gateways.GetRelease(ctx, source.GatewayID, source.DesiredRelease)
+	if err != nil {
+		return "", err
+	}
+	if shared == nil || rel == nil || shared.PayloadHash != helm.CanonicalFingerprint(shared.Payload) || rel.PayloadHash != helm.CanonicalFingerprint(rel.Payload) ||
+		!SameGuestImages(shared.Payload, rel.Payload) || from.OpenClawHealthyBuild != shared.Payload["openclawSourceSha"] {
+		return refuse("Shared and guest releases missing, unverified or incompatible")
+	}
+	if !GuestInstalled(target, rt, rel.Payload, now) || vmhealth.BootRecoveryBlocked(rt) || rt.VMBootRecovery["ready"] != true ||
 		rollbackNumber(rt.VM["startedAt"]) <= 0 || rollbackNumber(rt.VM["startedAt"]) > *old.StartedAt ||
 		rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || rt.VMHome["returnOperationId"] != nil ||
 		rt.VMHome["restoreCheckpoint"] != nil || rt.VMHome["durableRebuildCandidate"] != nil || rt.VMHome["durableRebuildRetiredHome"] != nil {
