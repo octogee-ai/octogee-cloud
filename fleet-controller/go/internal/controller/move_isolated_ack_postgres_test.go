@@ -33,6 +33,7 @@ type isolatedActivation struct {
 	clock       time.Time
 	stopOnAck   bool
 	stopAt      string
+	stopCommit  bool
 	failOnceAck bool
 }
 
@@ -51,12 +52,12 @@ func (a *isolatedActivation) load() platformstate.OperationRecord {
 
 func (a *isolatedActivation) now() time.Time { return a.clock }
 
-func newIsolatedActivation(t *testing.T, db *platformstate.Store, n int) *isolatedActivation {
+func newIsolatedActivation(t *testing.T, db *platformstate.Store, n int, runtime string) *isolatedActivation {
 	ctx := t.Context()
 	a := &isolatedActivation{t: t, db: db, slug: fmt.Sprintf("ack-%d", n), from: "shared-a", epoch: n, sends: map[string]int{}, pods: map[string]string{"10.0.0.1": "src", "10.0.0.2": "dst", "10.0.0.4": "dst-2"}, clock: time.Now()}
 	a.uid, a.to = "user-"+a.slug, "gw-"+a.slug
 	a.check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": a.to, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "isolated", "imageProfile": "isolated", "ownerUid": a.uid, "builderSlug": a.slug, "sizingTier": "s", "sizingProfile": "small", "builderAccess": map[string]any{"controlUiEnabled": true}, "allocation": map[string]any{"leaseId": "lease", "generation": 1, "claimedByUid": a.uid}}))
-	a.check(db.FleetRegistry.Create(ctx, map[string]any{"gatewayId": a.to, "runtime": "cluster", "createdAt": 1, "release": 1, "lastError": map[string]any{}, "lifecycle": "serving", "helm": map[string]any{}, "heartbeat": map[string]any{}}))
+	a.registry(runtime)
 	agent := "octogee-" + a.slug + "-coach"
 	a.check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: a.uid, CreatedAt: 1}))
 	a.check(db.Users.Admit(ctx, a.uid, platformstate.AdmitUserInput{Slug: a.slug, Persona: map[string]any{"name": "Fixture"}, CreatedAt: 1, ProvisioningStartedAt: 2}))
@@ -83,6 +84,15 @@ func newIsolatedActivation(t *testing.T, db *platformstate.Store, n int) *isolat
 	return a
 }
 
+func (a *isolatedActivation) registry(runtime string) {
+	rt := map[string]any{"gatewayId": a.to, "runtime": runtime, "createdAt": 1, "release": 1, "lastError": map[string]any{}, "lifecycle": "serving", "helm": map[string]any{}, "heartbeat": map[string]any{}}
+	if runtime == "gce-vm" {
+		rt["vm"] = map[string]any{"instanceId": "4242", "instanceName": "guest", "status": "RUNNING", "zone": "test-a", "internalIp": "10.0.0.2"}
+		rt["vmInstance"] = map[string]any{"ownerUid": a.uid, "builderSlug": a.slug, "replicas": 1}
+	}
+	a.check(a.db.FleetRegistry.Create(a.t.Context(), rt))
+}
+
 func (a *isolatedActivation) serve(req *http.Request) (*http.Response, error) {
 	var body map[string]any
 	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
@@ -107,11 +117,15 @@ func (a *isolatedActivation) serve(req *http.Request) (*http.Response, error) {
 		action = fmt.Sprint(body["op"])
 		switch action {
 		case "snapshot":
-			rsp["records"], rsp["skipped"] = []any{}, []any{}
+			rsp["records"], rsp["skipped"] = []any{map[string]any{"agentId": "octogee-" + a.slug + "-coach", "job": map[string]any{"name": "daily", "enabled": true}, "sourceJobId": "j"}}, []any{}
 		case "remove":
-			rsp["removed"], rsp["failed"] = 0, []any{}
+			rsp["removed"], rsp["failed"] = 1, []any{}
 		case "restore":
-			rsp["created"], rsp["existing"], rsp["failed"] = 0, 0, []any{}
+			records, _ := body["records"].([]any)
+			if len(records) != 1 {
+				return nil, errors.New("restore lost the captured schedule")
+			}
+			rsp["created"], rsp["existing"], rsp["failed"] = 1, 0, []any{}
 		}
 	case "flush":
 		rsp["ok"] = true
@@ -124,6 +138,7 @@ func (a *isolatedActivation) serve(req *http.Request) (*http.Response, error) {
 		return nil, errors.New("unexpected gateway call " + action)
 	}
 	a.sends[action]++
+	a.sends[action+"@"+req.URL.Hostname()]++
 	rec := httptest.NewRecorder()
 	if err := json.NewEncoder(rec).Encode(rsp); err != nil {
 		return nil, err
@@ -142,6 +157,10 @@ func (a *isolatedActivation) move(worker string, target surge.SurgePod) migratio
 		Target: target,
 		CheckPair: func(_ context.Context, s migration.MoveState) error {
 			acked := s.Operation.SchedulerHandoff["builderAcknowledgment"] != nil && s.Operation.CutoverCommittedAt == nil
+			if s.Operation.CutoverCommittedAt != nil && a.stopCommit {
+				a.stopCommit = false
+				return errStopMove
+			}
 			if acked && a.stopOnAck {
 				a.stopOnAck = false
 				return errStopMove
@@ -184,6 +203,112 @@ func (a *isolatedActivation) tick(d *deploymentReconciler, sm migration.SharedMo
 		}
 	}
 	return err
+}
+
+func (a *isolatedActivation) drive(t *testing.T, d *deploymentReconciler, sm migration.SharedMove, span time.Duration) error {
+	ctx := t.Context()
+	metrics := adminapi.NewMetricsRegistry()
+	srv := adminapi.NewServer(adminapi.ServerDeps{Store: a.db, Now: a.now,
+		Identity: adminapi.IdentityProviderFunc{Fn: func(context.Context, string) (adminapi.VerifiedIdentity, error) {
+			return adminapi.VerifiedIdentity{OwnerID: "fixture", Operator: true, OperatorOnly: true}, nil
+		}}})
+	defer func() { a.check(srv.Shutdown(ctx)) }()
+	var last error
+	deadline := a.clock.Add(span)
+	for a.clock.Before(deadline) {
+		if err := a.tick(d, sm); err != nil {
+			last = err
+		}
+		a.check(d.observeStalls(ctx, metrics))
+		_, err := loops.RunStuckOpReaperTick(ctx, loops.ReaperDeps{Store: a.db, Now: a.now})
+		a.check(err)
+		op := a.load()
+		if op.Status != "running" {
+			break
+		}
+		if op.StallPark != nil && op.StallPark["resumedAt"] == nil {
+			a.call(t, srv, "/api/admin/operations/"+a.id+"/resume-parked", map[string]any{"reason": "fixture"}, http.StatusAccepted)
+		}
+		a.clock = a.clock.Add(time.Minute)
+	}
+	return last
+}
+
+func (a *isolatedActivation) call(t *testing.T, srv *adminapi.Server, path string, body map[string]any, want int) string {
+	t.Helper()
+	raw, err := json.Marshal(body)
+	a.check(err)
+	req := httptest.NewRequest("POST", path, strings.NewReader(string(raw)))
+	req.Header.Set("Authorization", "Bearer fixture")
+	req.Header.Set("Content-Type", "application/json")
+	out := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(out, req)
+	if out.Code != want {
+		t.Fatal(path, out.Code, out.Body.String())
+	}
+	return out.Body.String()
+}
+
+func (a *isolatedActivation) failActivation(t *testing.T) {
+	ctx := t.Context()
+	u, err := a.db.Users.Get(ctx, a.uid)
+	a.check(err)
+	if err := (&adminapi.ServerDeps{Store: a.db, Now: a.now}).ReconcileActivation(ctx, u); err == nil {
+		t.Fatal("platform placement accepted a failed activation")
+	}
+	u, err = a.db.Users.Get(ctx, a.uid)
+	a.check(err)
+	root, err := a.db.Gateways.GetRoot(ctx, a.to)
+	a.check(err)
+	t.Logf("platform placement after the rollback: lease=%v target=%s", u.ActivationLease["status"], root.DesiredStatus)
+	a.check(a.db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "client", "placementAutomationYieldedAt": a.clock.UnixMilli()}, ""))
+	defer func() {
+		a.check(a.db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "fleet-controller", "placementAutomationYieldedAt": nil}, ""))
+	}()
+	srv := adminapi.NewServer(adminapi.ServerDeps{Store: a.db, Now: a.now,
+		Identity: adminapi.IdentityProviderFunc{Fn: func(context.Context, string) (adminapi.VerifiedIdentity, error) {
+			return adminapi.VerifiedIdentity{OwnerID: "fixture", Operator: true, OperatorOnly: true}, nil
+		}}})
+	defer func() { a.check(srv.Shutdown(ctx)) }()
+	op := a.load()
+	a.check(a.db.FleetRegistry.Patch(ctx, a.to, map[string]any{"heartbeat": map[string]any{"status": "ready", "lastHeartbeatAt": *op.CompletedAt + 1, "mountedCustomers": []any{}, "migratingIn": []any{}}}, nil))
+	a.call(t, srv, "/api/admin/isolated-gateways/"+a.to+"/retire-owned", map[string]any{"ownerUid": a.uid, "leaseId": "lease", "generation": 1, "reason": "activation-failed", "telemetryFenceOperationId": a.id, "telemetryFenceStatus": "terminal-failure"}, http.StatusOK)
+	a.call(t, srv, "/api/admin/users/"+a.uid+"/activation-lease/fail", map[string]any{"leaseId": "lease", "generation": 1, "targetGatewayId": a.to, "operationId": a.id, "message": *op.Error}, http.StatusOK)
+	u, err = a.db.Users.Get(ctx, a.uid)
+	a.check(err)
+	root, err = a.db.Gateways.GetRoot(ctx, a.to)
+	a.check(err)
+	if u.ActivationLease["status"] != "failed" || root.DesiredStatus != "retired" {
+		t.Fatal("the failed activation was not settled", u.ActivationLease["status"], root.DesiredStatus)
+	}
+}
+
+func (a *isolatedActivation) reactivate(t *testing.T, d *deploymentReconciler) {
+	ctx := t.Context()
+	a.to = a.to + "-2"
+	a.check(a.db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": a.to, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "isolated", "imageProfile": "isolated", "ownerUid": a.uid, "builderSlug": a.slug, "sizingTier": "s", "sizingProfile": "small", "builderAccess": map[string]any{"controlUiEnabled": true}, "allocation": map[string]any{"leaseId": "lease-2", "generation": 2, "claimedByUid": a.uid}}))
+	a.registry("cluster")
+	row, err := a.db.Gateways.GetAssignment(ctx, a.from, a.uid)
+	a.check(err)
+	a.epoch = row.Epoch
+	prior := "lease"
+	a.check(a.db.Users.SetActivationLease(ctx, a.uid, map[string]any{"leaseId": "lease-2", "generation": 2, "sourceGatewayId": a.from, "sourceAssignmentEpoch": a.epoch, "targetGatewayId": a.to, "status": "provisioning"}, platformstate.ActivationLeaseFence{HasLeaseID: true, LeaseID: &prior, Statuses: []string{"failed"}}))
+	deps := adminapi.ServerDeps{Store: a.db, Now: time.Now}
+	for range 2 {
+		u, err := a.db.Users.Get(ctx, a.uid)
+		a.check(err)
+		a.check(deps.ReconcileActivation(ctx, u))
+	}
+	a.id = fmt.Sprintf("builder-activate-%s-g2", a.to)
+	a.pods["10.0.0.5"] = "dst-3"
+	a.clock = a.clock.Add(time.Hour)
+	a.drive(t, d, a.move("fleet", isolatedPod("dst-3", "10.0.0.5")), time.Hour)
+	op := a.load()
+	row, err = a.db.Gateways.GetAssignment(ctx, a.to, a.uid)
+	a.check(err)
+	if op.Status != "succeeded" || op.CutoverCommittedAt == nil || row == nil || row.State != "serving" {
+		t.Fatal("a fresh activation after the rollback did not succeed", op.Status, op.Error, row)
+	}
 }
 
 func (a *isolatedActivation) served() (string, bool) {
@@ -232,7 +357,7 @@ func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
 	check(boot.recordDeployment(ctx, *root, opts, true))
 
 	t.Run("a failed tick after the acknowledgment commits on the next controller without a second transfer", func(t *testing.T) {
-		a := newIsolatedActivation(t, db, 1)
+		a := newIsolatedActivation(t, db, 1, "cluster")
 		d := &deploymentReconciler{store: db, now: a.now}
 		a.failOnceAck = true
 		target := isolatedPod("dst", "10.0.0.2")
@@ -268,18 +393,19 @@ func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
 		}
 	})
 
+	replacement := isolatedPod("dst-2", "10.0.0.4")
+	restarted := surge.SurgePod{UID: "dst", Name: "dst", PodIP: "10.0.0.2", GatewayContainerID: "dst-gw-2", EdgeContainerID: "dst-edge", Ready: true, GatewayContainerRunning: true}
 	for i, tc := range []struct {
-		name, stopAt string
-		target       surge.SurgePod
+		name, stopAt, runtime string
+		target                surge.SurgePod
 	}{
-		{"pod replaced after it acknowledged", "", isolatedPod("dst-2", "10.0.0.4")},
-		{"gateway container restarted after it acknowledged", "", surge.SurgePod{UID: "dst", Name: "dst", PodIP: "10.0.0.2", GatewayContainerID: "dst-gw-2", EdgeContainerID: "dst-edge", Ready: true, GatewayContainerRunning: true}},
-		{"pod replaced after the source quiesced", "final-sync-state", isolatedPod("dst-2", "10.0.0.4")},
+		{"pod replaced after it acknowledged", "", "cluster", replacement},
+		{"gateway container restarted after it acknowledged", "", "cluster", restarted},
+		{"pod replaced after the source quiesced", "final-sync-state", "cluster", replacement},
 	} {
-		t.Run("an activation whose isolated target "+tc.name+" ends with the user served", func(t *testing.T) {
-			a := newIsolatedActivation(t, db, 2+i)
+		t.Run("an activation whose isolated target "+tc.name+" rolls back to the shared source", func(t *testing.T) {
+			a := newIsolatedActivation(t, db, 2+i, tc.runtime)
 			d := &deploymentReconciler{store: db, now: a.now}
-			metrics := adminapi.NewMetricsRegistry()
 			a.stopOnAck, a.stopAt = tc.stopAt == "", tc.stopAt
 			if err := a.tick(d, a.move("fleet", isolatedPod("dst", "10.0.0.2"))); !errors.Is(err, errStopMove) {
 				t.Fatal("the move did not reach the stop", err)
@@ -290,47 +416,73 @@ func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
 			if row, err := db.Gateways.GetAssignment(ctx, a.from, a.uid); err != nil || row == nil || row.State != "quiescing" {
 				t.Fatal("the source was not quiesced", row, err)
 			}
-			replaced := a.move("fleet", tc.target)
-			srv := adminapi.NewServer(adminapi.ServerDeps{Store: db, Now: a.now,
-				Identity: adminapi.IdentityProviderFunc{Fn: func(context.Context, string) (adminapi.VerifiedIdentity, error) {
-					return adminapi.VerifiedIdentity{OwnerID: "fixture", Operator: true, OperatorOnly: true}, nil
-				}}})
-			defer func() { check(srv.Shutdown(ctx)) }()
-			resumed := 0
-			var last error
-			deadline := a.clock.Add(6 * time.Hour)
-			for a.clock.Before(deadline) {
-				if err := a.tick(d, replaced); err != nil {
-					last = err
+			finals := a.sends["finish-rsync-import-final"]
+			targetCalls := 0
+			for call, n := range a.sends {
+				if strings.HasSuffix(call, "@"+tc.target.PodIP) {
+					targetCalls += n
 				}
-				check(d.observeStalls(ctx, metrics))
-				_, err := loops.RunStuckOpReaperTick(ctx, loops.ReaperDeps{Store: db, Now: a.now})
-				check(err)
-				op := a.load()
-				if op.Status != "running" {
-					break
-				}
-				if op.StallPark != nil && op.StallPark["resumedAt"] == nil {
-					req := httptest.NewRequest("POST", "/api/admin/operations/"+a.id+"/resume-parked", strings.NewReader(`{"reason":"fixture"}`))
-					req.Header.Set("Authorization", "Bearer fixture")
-					req.Header.Set("Content-Type", "application/json")
-					out := httptest.NewRecorder()
-					srv.Handler().ServeHTTP(out, req)
-					if out.Code != http.StatusAccepted {
-						t.Fatal("resume", out.Code, out.Body.String())
-					}
-					resumed++
-				}
-				a.clock = a.clock.Add(time.Minute)
 			}
+			last := a.drive(t, d, a.move("fleet", tc.target), 6*time.Hour)
 			op := a.load()
-			gw, served := a.served()
+			if op.Status != "failed" || op.RolledBack == nil || !*op.RolledBack || op.CutoverCommittedAt != nil || op.Error == nil || *op.Error != "isolated target pod replaced before cutover; source retained" {
+				t.Fatal("the activation did not roll back", op.Status, op.Error, last)
+			}
 			user, err := db.Users.Get(ctx, a.uid)
 			check(err)
-			t.Logf("after 6h: status=%s parked=%v resumed=%d lastError=%v served=%v on %q migrationFence=%v finalSends=%d", op.Status, op.StallPark != nil, resumed, last, served, gw, user.Fences.Migration["state"], a.sends["finish-rsync-import-final"])
-			if op.Status == "running" || !served {
-				t.Fatal("the activation never ended and the user is not served")
+			src, err := db.Gateways.GetAssignment(ctx, a.from, a.uid)
+			check(err)
+			dst, err := db.Gateways.GetAssignment(ctx, a.to, a.uid)
+			check(err)
+			if src == nil || src.State != "serving" || dst != nil || user.Fences.Migration != nil || user.Gateway.GatewayID != a.from {
+				t.Fatal("the user is not serving on the shared source", src, dst, user.Fences.Migration)
 			}
+			transfer, err := db.ScheduleTransfers.Get(ctx, a.uid, "mig-"+a.id)
+			check(err)
+			if transfer == nil || transfer.RestoredTo != a.from || a.sends["restore@10.0.0.1"] != 1 || a.sends["resume@10.0.0.1"] != 1 {
+				t.Fatal("schedules or ingress were not restored on the source", transfer, a.sends)
+			}
+			after := 0
+			for call, n := range a.sends {
+				if strings.HasSuffix(call, "@"+tc.target.PodIP) {
+					after += n
+				}
+			}
+			if a.sends["finish-rsync-import-final"] != finals || a.sends["resume@10.0.0.2"]+a.sends["resume@"+tc.target.PodIP] != 0 || after-targetCalls != 1 || a.sends["unmount-"+a.to+"@"+tc.target.PodIP] != 1 {
+				t.Fatal("the rollback wrote to the target beyond discarding its copy", a.sends)
+			}
+			a.failActivation(t)
+			a.reactivate(t, d)
 		})
 	}
+	t.Run("an activation to a virtual machine whose endpoint changes before the commit does not roll back", func(t *testing.T) {
+		a := newIsolatedActivation(t, db, 6, "gce-vm")
+		d := &deploymentReconciler{store: db, now: a.now}
+		a.stopOnAck = true
+		if err := a.tick(d, a.move("fleet", isolatedPod("dst", "10.0.0.2"))); !errors.Is(err, errStopMove) {
+			t.Fatal("the move did not reach the acknowledgment", err)
+		}
+		last := a.drive(t, d, a.move("fleet", replacement), 10*time.Minute)
+		op := a.load()
+		if op.Status != "running" || op.RolledBack != nil || last == nil || last.Error() != "migration checkpoint mismatch" || a.sends["resume@10.0.0.1"] != 0 {
+			t.Fatal("a virtual machine target changed behavior", op.Status, last)
+		}
+	})
+	t.Run("an activation whose isolated target pod is replaced after the commit does not roll back", func(t *testing.T) {
+		a := newIsolatedActivation(t, db, 7, "cluster")
+		d := &deploymentReconciler{store: db, now: a.now}
+		a.stopCommit = true
+		if err := a.tick(d, a.move("fleet", isolatedPod("dst", "10.0.0.2"))); !errors.Is(err, errStopMove) {
+			t.Fatal("the move did not reach the commit", err)
+		}
+		last := a.drive(t, d, a.move("fleet", replacement), 10*time.Minute)
+		op := a.load()
+		dst, err := db.Gateways.GetAssignment(ctx, a.to, a.uid)
+		check(err)
+		src, err := db.Gateways.GetAssignment(ctx, a.from, a.uid)
+		check(err)
+		if op.CutoverCommittedAt == nil || op.RolledBack != nil || dst == nil || dst.State != "serving" || src != nil || a.sends["resume@10.0.0.1"] != 0 || a.sends["unmount-"+a.to+"@10.0.0.4"] != 0 {
+			t.Fatal("a committed activation rolled back", op.Status, last, a.sends)
+		}
+	})
 }
