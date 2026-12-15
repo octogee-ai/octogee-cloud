@@ -48,6 +48,7 @@ func TestPostgresProjectRemovalWaitsForTheOwnersMove(t *testing.T) {
 
 	var calls []string
 	removed := false
+	var startMove func()
 	transport := rtFunc(func(r *http.Request) (*http.Response, error) {
 		call := r.Method + " " + r.URL.Path
 		calls = append(calls, call)
@@ -59,6 +60,9 @@ func TestPostgresProjectRemovalWaitsForTheOwnersMove(t *testing.T) {
 			return projectResponse(200, `{"name":"app","id":8,"owner":{"login":"alice"},"full_name":"alice/app"}`), nil
 		case "DELETE /api/v1/repos/alice/app":
 			removed = true
+			if startMove != nil {
+				startMove()
+			}
 			return projectResponse(204, ""), nil
 		}
 		t.Errorf("unexpected host request %s", call)
@@ -90,24 +94,37 @@ func TestPostgresProjectRemovalWaitsForTheOwnersMove(t *testing.T) {
 
 	op, err := db.Journal.GetOperation(ctx, move)
 	must(err)
-	must(db.Journal.PatchOperation(ctx, move, map[string]any{"cutoverCommittedAt": 104}, &platformstate.OperationFence{Revision: op.Revision}))
+	must(db.Journal.PatchOperation(ctx, move, map[string]any{"cutoverCommittedAt": 104, "stallPark": map[string]any{"reason": "fixture", "parkedAt": 104}}, &platformstate.OperationFence{Revision: op.Revision}))
 	if r := productCall(h, "DELETE", "/workspaces/alice/projects/app", ""); r.Code != 409 || !strings.Contains(r.Body.String(), "owner_moving") {
-		t.Fatalf("removal after the cutover returned %d %s", r.Code, r.Body)
+		t.Fatalf("removal during a parked move after the cutover returned %d %s", r.Code, r.Body)
 	}
-	untouched("after the cutover")
-
-	p, err := db.Workspaces.GetProject(ctx, "alice", "app")
-	must(err)
-	if err := adapter.FinalizeRemoval(ctx, p, nil); err == nil {
-		t.Fatal("finalizing a removal prepared before the move began succeeded during the move")
-	}
-	untouched("finalize during the move")
+	untouched("parked after the cutover")
 
 	op, err = db.Journal.GetOperation(ctx, move)
 	must(err)
 	must(db.Journal.PatchOperation(ctx, move, map[string]any{"status": "succeeded", "completedAt": 105}, &platformstate.OperationFence{Revision: op.Revision}))
+	next, err := db.Journal.EnqueueOperation(ctx, map[string]any{"kind": "migrate-user", "status": "pending", "createdAt": 106, "createdBy": "fixture", "inputUid": "u1", "gatewayId": "shared-a", "input": map[string]any{"uid": "u1", "userSlug": "alice", "fromGatewayId": "shared-b", "toGatewayId": "shared-a"}, "steps": []any{}})
+	must(err)
+	startMove = func() {
+		startMove = nil
+		op, err := db.Journal.GetOperation(ctx, next)
+		must(err)
+		must(db.Journal.PatchOperation(ctx, next, map[string]any{"status": "running", "startedAt": 107}, &platformstate.OperationFence{Revision: op.Revision}))
+	}
+	if r := productCall(h, "DELETE", "/workspaces/alice/projects/app", ""); r.Code != 409 || !strings.Contains(r.Body.String(), "owner_moving") {
+		t.Fatalf("removal whose owner began moving mid-removal returned %d %s", r.Code, r.Body)
+	}
+	p, err := db.Workspaces.GetProject(ctx, "alice", "app")
+	must(err)
+	if p == nil || p.PendingDeletion == nil || !*p.PendingDeletion || !stored() || !removed {
+		t.Fatalf("removal refused mid-move left project %+v store %t repo removed %t", p, stored(), removed)
+	}
+
+	op, err = db.Journal.GetOperation(ctx, next)
+	must(err)
+	must(db.Journal.PatchOperation(ctx, next, map[string]any{"status": "succeeded", "completedAt": 108}, &platformstate.OperationFence{Revision: op.Revision}))
 	if r := productCall(h, "DELETE", "/workspaces/alice/projects/app", ""); r.Code != 204 {
-		t.Fatalf("removal after the move returned %d %s", r.Code, r.Body)
+		t.Fatalf("removal retried after the move returned %d %s", r.Code, r.Body)
 	}
 	p, err = db.Workspaces.GetProject(ctx, "alice", "app")
 	must(err)
