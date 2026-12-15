@@ -224,7 +224,7 @@ func VerifyBuilderDelivery(ctx context.Context, tx *platformstate.Store, op plat
 		return err
 	}
 	ack, _ := op.SchedulerHandoff["builderAcknowledgment"].(map[string]any)
-	if !completedTask(task, in, "final") || !validBuilderAck(ack, in, pod, task.AttemptID) {
+	if !completedTask(task, in) || !validBuilderAck(ack, in, pod, task.AttemptID) {
 		return errors.New("builder final delivery is not acknowledged")
 	}
 	return nil

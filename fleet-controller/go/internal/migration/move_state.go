@@ -335,7 +335,7 @@ func moveGateway(r platformstate.GatewayRoot, in HandoffRequest) bool {
 		return r.OwnerUID == nil && r.BuilderSlug == nil && r.Allocation == nil
 	case "isolated":
 		a := r.Allocation
-		return (r.GatewayID == in.To || r.GatewayID == in.From) && r.OwnerUID != nil && *r.OwnerUID == in.UID && r.BuilderSlug != nil && *r.BuilderSlug == in.Slug && a != nil && a.Kind == "disposable-builder" && a.Generation > 0 && a.ClaimedByUID == in.UID && a.LeaseID != "" && a.EphemeralHomeGiB == nil
+		return r.OwnerUID != nil && *r.OwnerUID == in.UID && r.BuilderSlug != nil && *r.BuilderSlug == in.Slug && a != nil && a.Kind == "disposable-builder" && a.Generation > 0 && a.ClaimedByUID == in.UID && a.LeaseID != "" && a.EphemeralHomeGiB == nil
 	}
 	return false
 }

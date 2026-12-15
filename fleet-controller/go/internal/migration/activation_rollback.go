@@ -88,7 +88,7 @@ func VerifyRolledBackActivation(ctx context.Context, tx *platformstate.Store, u 
 		if task == nil || task.Kind != "gateway-rsync-transfer" || task.Slug != in.Slug || task.MigrationID != in.MigrationID || task.Mode != mode ||
 			task.SourceGatewayID != in.From || task.TargetGatewayID != in.To || task.StartedAt < retirementTime(step, "startedAt") || task.CompletedAt == nil ||
 			*task.CompletedAt < task.StartedAt || *task.CompletedAt > retirementTime(step, "completedAt") || task.AttemptID == "" || task.Attempt != 1 || task.LeaseOwner != nil || task.LeaseExpiresAt != nil || task.LeasePod != nil || task.LeaseRestartCount != nil ||
-			mode == "keys" && !completedTask(task, in, mode) || mode == "pre" && (task.Status != "failed" || task.Error == nil) {
+			mode == "keys" && !completedTask(task, in) || mode == "pre" && (task.Status != "failed" || task.Error == nil) {
 			return errRetirement
 		}
 	}
