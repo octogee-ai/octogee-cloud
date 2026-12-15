@@ -1710,6 +1710,7 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 	}
 
 	stage = "config"
+	projectsModelRuntime := projectsUserModelRuntime(l.Isolated, snap)
 	githubAgents := map[string]string{}
 	for _, pa := range snap.ProjectAgents {
 		if !l.Isolated || !pa.GithubBacked || !pa.Active() {
@@ -1770,6 +1771,7 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 			mergedBindings := MergeUserBindings(curBindings, []string{snap.Slug}, bindings)
 			agentsPatch := UserAgentRosterPatch(current, snap.Slug, rosteredMaps)
 			agentsPatch["ownership"] = "explicit"
+			mountEntries, _ := agentsPatch["entries"].(map[string]any)
 			mattermostPatch := map[string]any{"accounts": accountsPatch}
 			patch := map[string]any{
 				"agents":   agentsPatch,
@@ -1785,10 +1787,17 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 					mattermostPatch["enabled"] = true
 				}
 			}
+			if projectsModelRuntime {
+				mergePatchInto(patch, userModelRuntimePatch(current, snap.Slug, selection.SafeModelRef(), sharedUserOAuthCredential(snap), l.LookupEnv, mountEntries))
+			}
 			return patch, nil
 		},
 		BuildReplacePaths: func(current any) []string {
-			return UserConfigAgentRosterReplacePaths(current, snap.Slug, []string{SafeDefaultAgentID})
+			paths := UserConfigAgentRosterReplacePaths(current, snap.Slug, []string{SafeDefaultAgentID})
+			if projectsModelRuntime {
+				paths = append(paths, "agents.defaults.model.fallbacks")
+			}
+			return paths
 		},
 	}, ApplyConfigPatchOptions{
 		RPC:           l.RPC,
