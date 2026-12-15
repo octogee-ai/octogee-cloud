@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -326,7 +327,7 @@ func (h PostgresHandoff) Prepare(ctx context.Context, stage, landing string) err
 
 // VerifyRetainedAgent checks the detached local identity without exporting
 // or opening it for writes. The full incoming roster is broker-authorized.
-func (h PostgresHandoff) VerifyRetainedAgent(ctx context.Context, root, id string) error {
+func (h PostgresHandoff) VerifyRetainedAgent(ctx context.Context, root, landing, id string) error {
 	rows, err := h.roster()
 	if err != nil || rows[id].AgentID != id || id == "" {
 		return errHandoff
@@ -335,10 +336,112 @@ func (h PostgresHandoff) VerifyRetainedAgent(ctx context.Context, root, id strin
 	if _, _, err := AdmitSourceTree(root, h.Slug, sources); err != nil {
 		return err
 	}
+	// Neither an intact local identity nor a prelaunch backup can replace
+	// the broker-matched identity from this transfer's private landing.
+	if err := h.verifyStandaloneAnchor(ctx, landing, runtimerestore.AgentStorePath(landing, id), rows[id]); err != nil {
+		return err
+	}
 	stores, err := findPortableAgentStores(sources)
 	file := runtimerestore.AgentStorePath(root, id)
+	if err == nil && len(stores) == 0 {
+		return h.verifyDetachedAgent(ctx, root, rows[id])
+	}
 	if err != nil || len(stores) != 1 || stores[0].AgentID != id || filepath.Join(stores[0].SourceAgentDir, agentStoreBasename) != file || !closedAnchor(file) {
 		return errHandoff
 	}
 	return h.verify(ctx, root, file, rows[id])
+}
+
+func (h PostgresHandoff) verifyStandaloneAnchor(ctx context.Context, root, file string, expected fleetbroker.AgentAnchor) error {
+	if err := runtimerestore.AssertUserStorePath(root, file); err != nil {
+		return err
+	}
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		if _, err := os.Lstat(file + suffix); !errors.Is(err, os.ErrNotExist) {
+			return errHandoff
+		}
+	}
+	return h.verify(ctx, root, file, expected)
+}
+
+func (h PostgresHandoff) verifyDetachedAgent(ctx context.Context, root string, expected fleetbroker.AgentAnchor) error {
+	dir := filepath.Join(root, "agents", expected.AgentID)
+	agent := filepath.Join(dir, "agent")
+	sessions := filepath.Join(dir, "sessions")
+	if info, err := os.Lstat(agent); err != nil || !info.IsDir() {
+		return errHandoff
+	}
+	hasSessions := false
+	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		name := strings.ToLower(entry.Name())
+		if strings.HasSuffix(name, ".sqlite") || strings.Contains(name, ".sqlite-") {
+			return errHandoff
+		}
+		inSessions := strings.HasPrefix(path, sessions+string(filepath.Separator))
+		if entry.IsDir() {
+			if path == sessions {
+				hasSessions = true
+			} else if path != dir && path != agent && !inSessions {
+				return errHandoff
+			}
+			return nil
+		}
+		if !inSessions && (filepath.Dir(path) != agent || !runtimerestore.IsGeneratedAgentFile(entry.Name())) {
+			return errHandoff
+		}
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() || info.Sys().(*syscall.Stat_t).Nlink != 1 {
+			return errHandoff
+		}
+		return nil
+	})
+	if err != nil || !hasSessions {
+		return err
+	}
+	return h.verifyHeldAnchor(ctx, root, expected)
+}
+
+var prelaunchArchive = regexp.MustCompile(`^held-[a-zA-Z0-9]{6}$`)
+
+// preservePrelaunchAgentAnchors moves closed identities into mkdtemp directories.
+// Require at least one matching backup and reject conflicting same-agent evidence.
+// Never choose by age or restore anything from the archive.
+func (h PostgresHandoff) verifyHeldAnchor(ctx context.Context, root string, expected fleetbroker.AgentAnchor) error {
+	base := filepath.Join(root, ".octogee-prelaunch-anchors")
+	if err := runtimerestore.AssertUserStorePath(root, base); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		return err
+	}
+	found := false
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !entry.IsDir() || !prelaunchArchive.MatchString(entry.Name()) {
+			continue
+		}
+		file := filepath.Join(base, entry.Name(), expected.AgentID+".sqlite")
+		if _, err := os.Lstat(file); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		if err := h.verifyStandaloneAnchor(ctx, root, file, expected); err != nil {
+			return err
+		}
+		found = true
+	}
+	if !found {
+		return errHandoff
+	}
+	return nil
 }
