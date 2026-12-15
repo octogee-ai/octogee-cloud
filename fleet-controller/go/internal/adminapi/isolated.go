@@ -233,6 +233,15 @@ func (deps *ServerDeps) planIsolated(ctx context.Context, tx *platformstate.Stor
 			return refuse("isolated-owner-busy", "operator home requires a settled owner and no active lease", id)
 		}
 	}
+	// A pending operator move reserves the Shared source until first boot.
+	// Reject unsupported detached homes before the queue can be blocked.
+	if operator && plan.retainedID == "" && computer["runtime"] == "gce-vm" && h.Computer != nil {
+		if h.HomeMigration != nil || len(u.ActivationLease) != 0 && (u.ActivationLease["status"] != "parked" || u.ActivationLease["pendingDemand"] != nil) ||
+			DetachedOperatorComputer(ctx, tx, u) != nil {
+			return refuse("operator-home-unavailable", "parked computer requires storage or recovery reconciliation", "")
+		}
+		plan.epoch = a.Epoch
+	}
 	if deps.CheckFreshBuilderRelease != nil && computer["runtime"] == "gce-vm" && plan.retainedID == "" && h.HomeDisk == nil && h.HomeArchive == nil && h.Computer == nil && h.HomeCheckpoint == nil {
 		if err := deps.CheckFreshBuilderRelease(plan.payload); err != nil {
 			return refuse("fresh-builder-image-mismatch", err.Error(), id)
@@ -372,7 +381,7 @@ func handleOperatorIsolated(deps *ServerDeps) http.HandlerFunc {
 				if err != nil {
 					return err
 				}
-				if current.retainedID != plan.retainedID || current.retainedRevision != plan.retainedRevision || current.instanceID != plan.instanceID || current.epoch != plan.epoch || current.source != plan.source || current.slug != plan.slug || current.tier != plan.tier || helm.CanonicalFingerprint(current.payload) != helm.CanonicalFingerprint(plan.payload) {
+				if current.revision != plan.revision || current.retainedID != plan.retainedID || current.retainedRevision != plan.retainedRevision || current.instanceID != plan.instanceID || current.epoch != plan.epoch || current.source != plan.source || current.slug != plan.slug || current.tier != plan.tier || helm.CanonicalFingerprint(current.payload) != helm.CanonicalFingerprint(plan.payload) {
 					return &HTTPRefusalError{Status: 409, Body: map[string]any{"error": "placement changed during allocation"}}
 				}
 				result, err = current.commit(ctx, tx, actor.UID, lease, deps.Now().UnixMilli())

@@ -21,9 +21,13 @@ type detachedFixture struct {
 	stops, bindings, starts int
 	replacementCalls        int
 	providerProof           bool
+	diskError               error
 }
 
 func (v *detachedFixture) VerifiedGuestDisks(ctx context.Context, vm compute.VmDescription, uid, id string) (compute.GuestDisks, error) {
+	if v.diskError != nil {
+		return compute.GuestDisks{}, v.diskError
+	}
 	disks, err := v.firstVMFixture.VerifiedGuestDisks(ctx, vm, uid, id)
 	disks.BootImageName = "sample"
 	return disks, err
@@ -88,6 +92,10 @@ func testDetachedBoot(t *testing.T, d *deploymentReconciler, root platformstate.
 	slug := value(root.BuilderSlug)
 	restored := slug == "rearmed"
 	prior, from := "gw-previous-"+slug, "shared-"+slug
+	if slug == "operator" {
+		// The owner moved between Shared gateways after the original return.
+		from = "shared-before-operator"
+	}
 	expired := slug == "expired" || slug == "expiredimage"
 	replaced := slug == "replaced" || slug == "interruption" || slug == "expiredimage"
 	instance := "4499"
@@ -96,6 +104,9 @@ func testDetachedBoot(t *testing.T, d *deploymentReconciler, root platformstate.
 	}
 	if slug == "interruption" {
 		instance = "4503"
+	}
+	if slug == "operator" {
+		instance = "4506"
 	}
 	if restored {
 		instance = "4501"
@@ -157,7 +168,7 @@ func testDetachedBoot(t *testing.T, d *deploymentReconciler, root platformstate.
 	u, err := db.Users.Get(ctx, uid)
 	check(err)
 	profile := row{"runtime": "gce-vm", "desktop": "x11", "machineType": "e2-standard-4", "provisioningModel": "STANDARD", "homeSizeGiB": 30, "bootDisk": row{"type": "pd-balanced", "sizeGb": 40}}
-	if slug == "replaced" {
+	if slug == "replaced" || slug == "operator" {
 		setSample := func(ready bool, point any) {
 			t.Helper()
 			computer["bootRecovery"] = detachedRecovery(instance, ready, point)
@@ -175,6 +186,28 @@ func testDetachedBoot(t *testing.T, d *deploymentReconciler, root platformstate.
 		setSample(true, nil)
 	}
 	check(d.verifyHome(ctx, *u, profile))
+	if slug == "operator" {
+		// Refuse a provider error or changed disk before publishing preparation
+		// or stopping the VM. The next attempt must start with the same custody.
+		reject := func(want error) {
+			t.Helper()
+			err := d.firstBoot(ctx, root, rt)
+			if !errors.Is(err, want) || v.bindings+v.stops+v.starts+v.writes != 0 {
+				t.Fatalf("unsafe storage preparation: %v, expected %v", err, want)
+			}
+			current, err := db.Users.Get(ctx, uid)
+			check(err)
+			if current.Revision != u.Revision || current.Home.HomeMigration != nil {
+				t.Fatal("storage refusal changed owner state")
+			}
+		}
+		v.diskError = errors.New("disk lookup unavailable")
+		reject(v.diskError)
+		v.diskError = nil
+		m.home["id"] = "22"
+		reject(errComputerChanged)
+		m.home["id"] = "11"
+	}
 	if restored {
 		if d.firstBoot(ctx, root, rt) == nil || v.bindings+v.stops+v.starts != 0 {
 			t.Fatal("archive reused before prior activation released")
@@ -217,6 +250,12 @@ func testDetachedBoot(t *testing.T, d *deploymentReconciler, root platformstate.
 	check(err)
 	if u.Home.Computer == nil || restored && u.Home.HomeArchive["leaseId"] != "old-lease" {
 		t.Fatal("lost custody after interrupted rebind")
+	}
+	if slug == "operator" {
+		proof := nestedMap(u.Home.HomeMigration, "preparedFor")
+		if !preparedOperatorRebind(u.Home.HomeMigration, "operator-move", "shared-operator", 1) || proof["bootDiskId"] != "102" || proof["leaseId"] != root.Allocation.LeaseID || u.ActivationLease["status"] != "parked" {
+			t.Fatal("interrupted operator rebind lost preparation or changed the customer lease")
+		}
 	}
 	// A second registry claiming the same VM must block the retry.
 	fields := initialRegistry(prior, 1)

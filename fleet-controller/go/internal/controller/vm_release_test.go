@@ -281,7 +281,7 @@ func verifyPostgresVMRelease(t *testing.T, db *platformstate.Store, cold bool) {
 	})
 	t.Run("admission", func(t *testing.T) { testDetachedAdmission(t, &d, payload) })
 	t.Run("prewarm", func(t *testing.T) { testRetainedGuest(t, &d, payload, rt.VM, false) })
-	for _, slug := range []string{"echo", "retained", "spot", "detached", "rearmed", "replaced", "interruption", "expired", "expiredimage"} {
+	for _, slug := range []string{"echo", "retained", "spot", "detached", "rearmed", "replaced", "interruption", "expired", "expiredimage", "operator"} {
 		t.Run(slug, func(t *testing.T) { verifyFirstBoot(t, &d, payload, checks, slug) })
 	}
 }
@@ -352,16 +352,22 @@ func verifyFirstBoot(t *testing.T, d *deploymentReconciler, payload map[string]a
 	check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": from, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
 	check(db.Gateways.CreateAssignment(ctx, platformstate.GatewayAssignment{GatewayID: from, UID: uid, Slug: slug, Source: "onboarding", State: "serving", Epoch: 1, CreatedAt: 1, UpdatedAt: 1}))
 	check(db.Users.Patch(ctx, uid, map[string]any{"gateway": map[string]any{"gatewayId": from, "gatewayAssignedAt": 1}}, nil))
-	detached := slug == "detached" || slug == "rearmed" || slug == "replaced" || slug == "interruption" || slug == "expired" || slug == "expiredimage"
+	operator := slug == "operator"
+	detached := operator || slug == "detached" || slug == "rearmed" || slug == "replaced" || slug == "interruption" || slug == "expired" || slug == "expiredimage"
 	generation := 1
-	if detached {
+	if detached && !operator {
 		generation = 3
 	}
 	lease := map[string]any{"leaseId": "lease", "generation": generation, "sourceGatewayId": from, "sourceAssignmentEpoch": 0, "targetGatewayId": id, "status": "provisioning"}
 	spot := slug == "spot"
 	model, leaseID := "STANDARD", "lease"
-	if spot {
-		model, leaseID = "SPOT", "operator-spot"
+	if spot || operator {
+		leaseID = "operator-" + slug
+		if spot {
+			model = "SPOT"
+		} else {
+			check(db.Users.SetActivationLease(ctx, uid, map[string]any{"leaseId": "previous", "generation": 1, "status": "parked"}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
+		}
 		check(db.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"managedBy": "operator"}}, nil))
 	} else {
 		check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{HasLeaseID: true}))
@@ -380,7 +386,11 @@ func verifyFirstBoot(t *testing.T, d *deploymentReconciler, payload map[string]a
 	if slug == "retained" || detached {
 		machine.retained = true
 		machine.home = map[string]any{"id": "11", "projectId": "project", "zone": "zone", "name": "original", "source": "projects/project/zones/zone/disks/original", "sizeGb": float64(30)}
-		check(db.Users.Patch(ctx, uid, map[string]any{"home": map[string]any{"homeDisk": machine.home, "homeMigration": map[string]any{"phase": "complete", "preparedFor": map[string]any{"leaseId": "lease", "generation": generation, "sizingKey": "small"}}}}, nil))
+		home := map[string]any{"homeDisk": machine.home}
+		if !operator {
+			home["homeMigration"] = map[string]any{"phase": "complete", "preparedFor": map[string]any{"leaseId": "lease", "generation": generation, "sizingKey": "small"}}
+		}
+		check(db.Users.Patch(ctx, uid, map[string]any{"home": home}, nil))
 	}
 	d.vm = machine
 	d.releaseEnvironment = "test"
@@ -388,13 +398,16 @@ func verifyFirstBoot(t *testing.T, d *deploymentReconciler, payload map[string]a
 	if err := d.observeVM(ctx, *root, rt); err == nil || machine.writes != 0 {
 		t.Fatal("created a VM with stale source assignment")
 	}
-	if spot {
+	if spot || operator {
+		move := slug + "-move"
 		defer func() {
-			check(db.Journal.PatchOperation(ctx, "spot-move", map[string]any{"status": "failed", "completedAt": 201, "error": "end of test"}, nil))
+			check(db.Journal.PatchOperation(ctx, move, map[string]any{"status": "failed", "completedAt": 201, "error": "end of test"}, nil))
 		}()
-		machine.home["name"] = computerName("test", uid) + "-home"
-		machine.home["source"] = "projects/project/zones/zone/disks/" + textField(machine.home, "name")
-		check(db.Journal.CreateOperation(ctx, map[string]any{"id": "spot-move", "kind": "migrate-user", "status": "pending", "createdBy": "fixture", "createdAt": 1, "steps": []any{}, "gatewayId": id, "inputUid": uid, "input": map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": id, "source": "operator-isolated-gateway"}}))
+		if spot {
+			machine.home["name"] = computerName("test", uid) + "-home"
+			machine.home["source"] = "projects/project/zones/zone/disks/" + textField(machine.home, "name")
+		}
+		check(db.Journal.CreateOperation(ctx, map[string]any{"id": move, "kind": "migrate-user", "status": "pending", "createdBy": "fixture", "createdAt": 1, "steps": []any{}, "gatewayId": id, "inputUid": uid, "input": map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": id, "source": "operator-isolated-gateway"}}))
 	} else {
 		lease["sourceAssignmentEpoch"] = 1
 		check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{Statuses: []string{"provisioning"}}))
