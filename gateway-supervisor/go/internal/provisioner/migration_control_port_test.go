@@ -29,6 +29,7 @@ type controlRPC struct {
 	scheduler    []map[string]any
 	cfg          map[string]any
 	revision     int
+	patches      []any
 }
 
 func (r *controlRPC) record(event string) {
@@ -63,6 +64,7 @@ func (r *controlRPC) ConfigPatch(_ context.Context, patch any, base string, _ []
 	if base != fmt.Sprintf("r%d", r.revision) {
 		return ConfigPatchResult{}, &OpenclawWireError{Code: "hash-mismatch", Message: "stale"}
 	}
+	r.patches = append(r.patches, jsonClone(patch))
 	r.cfg = mergeJSONPatch(r.cfg, patch).(map[string]any)
 	r.revision++
 	r.events = append(r.events, "config patch")
@@ -95,7 +97,11 @@ func (r *controlRPC) accountEnabled(id string) any {
 	if !present {
 		return "absent"
 	}
-	return asMap(account)["enabled"]
+	enabled, set := asMap(account)["enabled"]
+	if !set {
+		return "unset"
+	}
+	return enabled
 }
 
 func (r *controlRPC) ChannelsStop(_ context.Context, channel, account string) error {

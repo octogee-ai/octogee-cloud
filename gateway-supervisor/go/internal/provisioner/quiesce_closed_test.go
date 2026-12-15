@@ -44,7 +44,7 @@ func TestQuiesceClosesTheUsersAccountsInTheGatewayConfigurationBeforeStoppingThe
 	if status, body := h.quiesce(); status != http.StatusOK || body["drained"] != true {
 		t.Fatalf("%d %v", status, body)
 	}
-	h.enabled(map[string]any{"chris-coach": false, "chris-proj-web": false, "dana-coach": nil})
+	h.enabled(map[string]any{"chris-coach": false, "chris-proj-web": false, "dana-coach": "unset"})
 	events := h.rpc.recorded()
 	patched := slices.Index(events, "config patch")
 	for i, e := range events {
@@ -64,17 +64,17 @@ func TestEveryReturnToTheSourceReopensExactlyTheAccountsTheQuiesceClosed(t *test
 		{"a rollback or cancel resume", nil, func(h *controlHarness) {
 			h.quiesce()
 			h.resume()
-		}, map[string]any{"chris-coach": nil, "chris-proj-web": nil, "dana-coach": nil}},
+		}, map[string]any{"chris-coach": "unset", "chris-proj-web": "unset", "dana-coach": "unset"}},
 		{"an account the user had already disabled stays disabled", map[string]any{"chris-coach": map[string]any{"enabled": true}, "chris-proj-web": map[string]any{"enabled": false}, "dana-coach": map[string]any{}}, func(h *controlHarness) {
 			h.quiesce()
 			h.enabled(map[string]any{"chris-coach": false, "chris-proj-web": false})
 			h.resume()
-		}, map[string]any{"chris-coach": true, "chris-proj-web": false, "dana-coach": nil}},
+		}, map[string]any{"chris-coach": true, "chris-proj-web": false, "dana-coach": "unset"}},
 		{"a second quiesce of a quiesced user", nil, func(h *controlHarness) {
 			h.quiesce()
 			h.quiesce()
 			h.resume()
-		}, map[string]any{"chris-coach": nil, "chris-proj-web": nil}},
+		}, map[string]any{"chris-coach": "unset", "chris-proj-web": "unset"}},
 		{"a quiesce interrupted after the write, then the rollback resume", nil, func(h *controlHarness) {
 			h.rpc.stopErr = errors.New("connection reset")
 			if status, _ := h.quiesce(); status == http.StatusOK {
@@ -83,7 +83,7 @@ func TestEveryReturnToTheSourceReopensExactlyTheAccountsTheQuiesceClosed(t *test
 			h.enabled(map[string]any{"chris-coach": false, "chris-proj-web": false})
 			h.rpc.stopErr = nil
 			h.resume()
-		}, map[string]any{"chris-coach": nil, "chris-proj-web": nil}},
+		}, map[string]any{"chris-coach": "unset", "chris-proj-web": "unset"}},
 		{"a quiesce interrupted after the write, retried, then resumed", nil, func(h *controlHarness) {
 			h.rpc.stopErr = errors.New("connection reset")
 			h.quiesce()
@@ -92,7 +92,7 @@ func TestEveryReturnToTheSourceReopensExactlyTheAccountsTheQuiesceClosed(t *test
 				t.Fatal("the retried quiesce failed")
 			}
 			h.resume()
-		}, map[string]any{"chris-coach": nil, "chris-proj-web": nil}},
+		}, map[string]any{"chris-coach": "unset", "chris-proj-web": "unset"}},
 		{"a user evicted after the commit and mounted again", nil, func(h *controlHarness) {
 			h.quiesce()
 			if err := RemoveDepartedUserFileState(h.dir, "chris", nil); err != nil {
@@ -101,12 +101,25 @@ func TestEveryReturnToTheSourceReopensExactlyTheAccountsTheQuiesceClosed(t *test
 			h.rpc.cfg = map[string]any{"channels": map[string]any{"mattermost": map[string]any{"accounts": map[string]any{"chris-coach": map[string]any{}, "chris-proj-web": map[string]any{"enabled": false}}}}}
 			h.quiesce()
 			h.resume()
-		}, map[string]any{"chris-coach": nil, "chris-proj-web": false}},
+		}, map[string]any{"chris-coach": "unset", "chris-proj-web": false}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := quiescedHarness(t, tc.accounts)
 			tc.run(h)
 			h.enabled(tc.want)
 		})
+	}
+}
+
+func TestAReopenedAccountWithNoPriorSettingIsSentAsADeletion(t *testing.T) {
+	h := quiescedHarness(t, nil)
+	h.quiesce()
+	h.resume()
+	last := asMap(h.rpc.patches[len(h.rpc.patches)-1])
+	for _, id := range []string{"chris-coach", "chris-proj-web"} {
+		account := asMap(mattermostAccounts(last)[id])
+		if value, sent := account["enabled"]; !sent || value != nil {
+			t.Fatalf("%s reopen sent %v (present %v), want a JSON null that a merge patch deletes", id, value, sent)
+		}
 	}
 }
