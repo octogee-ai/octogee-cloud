@@ -171,7 +171,6 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("POST /gateways/{id}/releases/{n}/rollback", handleRollbackGatewayRelease(&deps))
 	adminMux.HandleFunc("POST /gateways/{id}/recover-source", handleRecoverGatewaySource(&deps))
 	adminMux.HandleFunc("POST /gateways/{id}/recover-restore", handleRecoverGatewayRestore(&deps))
-	adminMux.HandleFunc("POST /rollouts", handleRollout(&deps))
 	adminMux.HandleFunc("GET /builds", handleListBuilds(&deps))
 	adminMux.HandleFunc("GET /release-status", handleReleaseStatus(&deps))
 	adminMux.HandleFunc("GET /gateway-releases/{sourceSha}", handleGetGatewayReleaseBySHA(&deps))
@@ -179,8 +178,6 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("GET /fleet/state", handleGetFleetState(&deps))
 	adminMux.HandleFunc("GET /placement", handleGetPlacement(&deps))
 	adminMux.HandleFunc("GET /user-distribution", handleGetUserDistribution(&deps))
-	adminMux.HandleFunc("GET /placement-automation", handleGetPlacementAutomation(&deps))
-	adminMux.HandleFunc("POST /placement-automation/owner", handleSetPlacementAutomationOwner(&deps))
 
 	adminMux.HandleFunc("POST /shared-gateways", handleSharedPoolAdd(&deps))
 	adminMux.HandleFunc("POST /shared-gateways/{id}/desired-status", handleSharedPoolDesiredStatus(&deps))
@@ -229,10 +226,6 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("GET /operations/{id}/rollback-durable-rebuild", handleRollbackRebuild(&deps))
 	adminMux.HandleFunc("POST /operations/{id}/rollback-durable-rebuild", handleRollbackRebuild(&deps))
 	adminMux.HandleFunc("POST /operations/{id}/retarget-shared-rebuild", handleRetargetSharedRebuild(&deps))
-	adminMux.HandleFunc("POST /operations/{id}/maintain-held-shared/{action}", handleOperationAction(&deps, "maintain-held-shared", true))
-	adminMux.HandleFunc("POST /operations/{id}/held-native-offline/{phase}", handleOperationAction(&deps, "held-native-offline", true))
-	adminMux.HandleFunc("POST /operations/{id}/reconcile-held-native-source", handleOperationAction(&deps, "reconcile-held-native-source", true))
-	adminMux.HandleFunc("POST /operations/{id}/hold-native-return-for-shared-drain", handleOperationAction(&deps, "hold-native-return-for-shared-drain", true))
 
 	adminMux.HandleFunc("POST /users/{uid}/durable-rebuild/environment", handleEnvironmentRebuild(&deps))
 	adminMux.HandleFunc("POST /users/{uid}/durable-rebuild/wake", handlePinnedWake(&deps))

@@ -36,12 +36,6 @@ func handleMissingShared(deps *ServerDeps) http.HandlerFunc {
 		mutation := maps.Clone(before)
 		mutation["kind"], mutation["operationId"], mutation["fromGatewayId"], mutation["uid"] = "recover-shared-user", q.id, q.from, q.uid
 		audit := MutationInput{Req: r, What: "recover user from unavailable shared gateway", Why: "the shared gateway is unavailable", Target: map[string]any{"gatewayId": q.from, "uid": q.uid}, PreActionStatus: before, Mutation: mutation}
-		if err := checkClientPlacement(r.Context(), deps.Store); err != nil {
-			if !RespondAuditOrRefusalError(w, err) {
-				writeJSON(w, 500, map[string]any{"error": errInternalError})
-			}
-			return
-		}
 		if deps.ObserveGatewayPods != nil {
 			d, err := deps.ObserveGatewayPods(r.Context(), q.from)
 			q.known = err == nil && (d.Status == "missing" || d.Status == "ready" || d.Status == "not-ready")
@@ -106,7 +100,7 @@ func (q missingSource) apply(ctx context.Context, tx *platformstate.Store, now i
 	if e != nil {
 		return nil, e
 	}
-	if u == nil || u.Gateway == nil || ptrStringValue(u.Slug) != q.slug || u.Fences.RestoreFence != nil || u.Fences.SourceTransferFence != nil || u.Fences.RuntimeResetPending() || u.Fences.ComputerRecovery != nil {
+	if u == nil || u.Gateway == nil || ptrStringValue(u.Slug) != q.slug || u.Fences.RestoreFence != nil || u.Fences.RuntimeResetPending() || u.Fences.ComputerRecovery != nil {
 		return nil, bad
 	}
 	rows, e := tx.Gateways.ListAssignmentsForUID(ctx, q.uid)

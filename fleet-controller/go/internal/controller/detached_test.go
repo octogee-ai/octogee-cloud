@@ -284,11 +284,8 @@ func testDetachedAdmission(t *testing.T, d *deploymentReconciler, payload map[st
 		t.Helper()
 		c := row{"runtime": "gce-vm", "desktop": "omarchy", "machineType": "e2-standard-2", "provisioningModel": "SPOT", "homeSizeGiB": 10, "bootDisk": row{"type": "pd-ssd", "sizeGb": 80}}
 		c[field] = value
-		check(db.Config.PatchOrchestrator(ctx, row{"placementAutomationOwner": "client", "placementAutomationYieldedAt": 150, "sizingProfiles": row{"ten": row{"isolation": "isolated", "sizingTier": "m", "computer": c}}}, ""))
+		check(db.Config.PatchOrchestrator(ctx, row{"sizingProfiles": row{"ten": row{"isolation": "isolated", "sizingTier": "m", "computer": c}}}, ""))
 	}
-	defer func() {
-		check(db.Config.PatchOrchestrator(ctx, row{"placementAutomationOwner": "fleet-controller", "placementAutomationYieldedAt": nil}, ""))
-	}()
 	const prepare, allocate = "/home/prepare", "/isolated-gateway/allocate"
 	profile("homeSizeGiB", 50)
 	post(prepare, 409)

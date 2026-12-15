@@ -73,7 +73,7 @@ func acknowledgeHeld(ctx context.Context, tx *platformstate.Store, listed platfo
 		return nil
 	}
 	u, err := tx.Users.Get(ctx, uid)
-	if err != nil || u == nil || u.Gateway == nil || u.Gateway.GatewayID != h["fromGatewayId"] || u.Slug == nil || *u.Slug != slug || u.Fences.RestoreFence != nil || u.Fences.SourceTransferFence != nil || u.Fences.ComputerRecovery != nil || u.Fences.RuntimeResetPending() {
+	if err != nil || u == nil || u.Gateway == nil || u.Gateway.GatewayID != h["fromGatewayId"] || u.Slug == nil || *u.Slug != slug || u.Fences.RestoreFence != nil || u.Fences.ComputerRecovery != nil || u.Fences.RuntimeResetPending() {
 		return err
 	}
 	rows, err := tx.Gateways.ListAssignmentsForUID(ctx, uid)

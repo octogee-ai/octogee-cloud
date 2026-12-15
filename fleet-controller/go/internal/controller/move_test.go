@@ -96,18 +96,6 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 		}
 		var id string
 		var operatorPod *prelaunchTransport
-		deps := adminapi.ServerDeps{Store: db, Now: time.Now}
-		reconcile := func() {
-			users, err := db.Users.ListPendingPlacement(ctx)
-			check(err)
-			for i := range users {
-				if users[i].UID == uid {
-					check(deps.ReconcileActivation(ctx, &users[i]))
-					return
-				}
-			}
-			t.Fatal("missing pending placement")
-		}
 		if operator {
 			// An explicit user pin and a gateway with no override resolve to the same default cell.
 			check(db.Users.Patch(ctx, uid, map[string]any{"agentStoreShardId": "agent_store_01", "openclaw": map[string]any{"managedBy": "operator"}}, nil))
@@ -115,7 +103,6 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 			check(err)
 			operatorPod = testOperatorPrelaunch(t, db, to, priv)
 		} else if builder {
-			id = fmt.Sprintf("builder-activate-%s-g%d", to, generation)
 			if legacy {
 				type rec = map[string]any
 				receipt := rec{"uid": uid, "slug": slug, "sourceGatewayId": priorGateway, "sharedGatewayId": from, "returnOperationId": "builder-return-" + priorGateway + "-g3", "migrationId": schedulerID, "homeDiskId": "102", "homeDiskSource": "fixture-source", "instanceId": "99891", "instanceName": "legacy-vm", "zone": "test-a", "cutoverCommittedAt": 9, "completedAt": 10}
@@ -140,9 +127,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 				check(db.FleetRegistry.Create(ctx, rec{"gatewayId": to, "runtime": "gce-vm", "createdAt": 1, "release": 1, "lastError": rec{}, "lifecycle": "serving", "helm": rec{}, "heartbeat": rec{}, "vm": rec{"instanceId": instance, "instanceName": "legacy-vm", "status": "RUNNING", "zone": "test-a", "internalIp": "10.0.0.2"}, "vmInstance": rec{"ownerUid": uid, "builderSlug": slug, "replicas": 1}}))
 			}
 			check(db.Users.SetActivationLease(ctx, uid, map[string]any{"leaseId": "lease", "generation": generation, "sourceGatewayId": from, "sourceAssignmentEpoch": epoch, "targetGatewayId": to, "status": "provisioning"}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
-			check(db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "fleet-controller", "placementAutomationYieldedAt": nil}, ""))
-			reconcile()
-			reconcile()
+			id = testQueueActivation(t, db, uid, slug, from, to, generation)
 		} else if which == "ok" {
 			a, err := db.Gateways.GetAssignment(ctx, from, uid)
 			check(err)
@@ -720,7 +705,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 			}
 		}
 		if builder && !operator {
-			reconcile()
+			testPlacementVerb(t, db, uid, "activation-lease/advance", fmt.Sprintf(`{"leaseId":"lease","generation":%d,"fromStatus":"activating","toStatus":"active"}`, generation))
 		}
 		u, err := db.Users.Get(ctx, uid)
 		check(err)
@@ -866,8 +851,10 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 			next := u.ActivationLease
 			next["returnRequestedAt"] = time.Now().UnixMilli()
 			check(db.Users.SetActivationLease(ctx, uid, next, platformstate.ActivationLeaseFence{Statuses: []string{"active"}}))
-			reconcile()
-			reconcile()
+			testPlacementVerb(t, db, uid, "activation-lease/advance", `{"leaseId":"lease","generation":1,"fromStatus":"active","toStatus":"returning"}`)
+			shared, err := db.Gateways.ListAssignments(ctx, to, 0)
+			check(err)
+			testPlacementVerb(t, db, uid, "placement-migrations", fmt.Sprintf(`{"operationId":%q,"slug":%q,"fromGatewayId":%q,"toGatewayId":%q,"expectedTargetUsersAtMost":%d,"source":"builder-activation-lease"}`, id, slug, from, to, len(shared)))
 			sm.Source, sm.Target = sm.Target, sm.Source
 			sm.Source.UID = compute.GatewayVMPodName(from, returnID)
 			sm.Source.Name = sm.Source.UID
@@ -980,7 +967,7 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 				}
 			}
 
-			reconcile()
+			testPlacementVerb(t, db, uid, "activation-lease/complete", fmt.Sprintf(`{"leaseId":"lease","generation":1,"targetGatewayId":%q,"parked":true}`, from))
 			u, err = db.Users.Get(ctx, uid)
 			check(err)
 			rt, err = db.FleetRegistry.Get(ctx, from)
@@ -1072,7 +1059,6 @@ func testPlacementAdmission(t *testing.T, db *platformstate.Store, row platforms
 	now := time.Now()
 	check(db.FleetRegistry.Patch(ctx, target, map[string]any{"heartbeat": map[string]any{"lastHeartbeatAt": now.UnixMilli(), "status": "ready"}, "kubernetes": map[string]any{"status": "ready", "observedAt": now.UnixMilli(), "totalPods": 1, "readyPods": 1}}, nil))
 	check(db.Users.SetActivationLease(ctx, row.UID, map[string]any{"targetGatewayId": "gw-parked", "status": "parked", "leaseId": "parked", "generation": 9}, platformstate.ActivationLeaseFence{HasLeaseID: true}))
-	check(db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "client", "placementAutomationYieldedAt": now.UnixMilli()}, ""))
 	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: func() time.Time { return now }}).Handler()
 	move := adminapi.SharedDrainMove(row, target, 7)
 	api := func(id string, pair any, dry bool, status int) string {
@@ -1282,4 +1268,24 @@ func (*priorSchedulerVM) VerifiedGuestDisks(context.Context, compute.VmDescripti
 }
 func (*priorSchedulerVM) VerifyBootReplacement(context.Context, compute.BootReplacementWindow) (bool, error) {
 	return false, errors.New("unexpected boot replacement")
+}
+
+func testQueueActivation(t *testing.T, db *platformstate.Store, uid, slug, from, target string, generation int) string {
+	t.Helper()
+	id := fmt.Sprintf("builder-activate-%s-g%d", target, generation)
+	testPlacementVerb(t, db, uid, "placement-migrations", fmt.Sprintf(`{"operationId":%q,"slug":%q,"fromGatewayId":%q,"toGatewayId":%q,"expectedTargetUsersAtMost":0,"source":"builder-activation-lease"}`, id, slug, from, target))
+	testPlacementVerb(t, db, uid, "activation-lease/advance", fmt.Sprintf(`{"leaseId":"lease","generation":%d,"fromStatus":"provisioning","toStatus":"activating"}`, generation))
+	return id
+}
+
+func testPlacementVerb(t *testing.T, db *platformstate.Store, uid, path, body string) {
+	t.Helper()
+	req := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/"+path, strings.NewReader(body))
+	req.Header.Set("X-Internal-Service-Key", "fixture")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: time.Now}).Handler().ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("%s %d: %s", path, rec.Code, rec.Body.String())
+	}
 }

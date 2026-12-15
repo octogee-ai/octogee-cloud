@@ -50,9 +50,6 @@ func testRecoveredReset(t *testing.T, db *platformstate.Store) {
 		}
 		post(path, rec{"slug": slug, "previousRecoveryOperationId": previous, "targetGatewayId": target, "expectedAssignmentEpoch": epoch}, status, expect)
 	}
-	check(db.Config.PatchOrchestrator(ctx, rec{"placementAutomationOwner": "fleet-controller", "placementAutomationYieldedAt": nil}, ""))
-	send(false, 4, 409, "placement-owner")
-	check(db.Config.PatchOrchestrator(ctx, rec{"placementAutomationOwner": "client", "placementAutomationYieldedAt": now}, ""))
 	for _, invalid := range []any{-1, 0, 1.5, "4", nil} {
 		send(false, invalid, 400, "expectedAssignmentEpoch")
 	}

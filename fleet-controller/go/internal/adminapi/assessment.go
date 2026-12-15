@@ -294,7 +294,7 @@ func (s *fleetSnapshot) assessment(root platformstate.GatewayRoot, w releaseWork
 		return observe("deferred", "Home is under snapshot custody")
 	}
 	fences := owner.Fences
-	if fences.Migration != nil || fences.ComputerRecovery != nil || fences.RestoreFence != nil || fences.RuntimeResetPending() || fences.SourceTransferFence != nil {
+	if fences.Migration != nil || fences.ComputerRecovery != nil || fences.RestoreFence != nil || fences.RuntimeResetPending() {
 		return blocked("Owner transfer or recovery is unresolved")
 	}
 	if !busy {

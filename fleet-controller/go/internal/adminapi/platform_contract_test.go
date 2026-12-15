@@ -51,7 +51,6 @@ func TestPostgresPlatformAdminContract(t *testing.T) {
 	}
 	t.Run("history", func(t *testing.T) { testOperationHistory(t, db) })
 	t.Run("scheduler-retirement", func(t *testing.T) { testSchedulerRetirement(t, db) })
-	t.Run("held-return", func(t *testing.T) { testHeldReturn(t, db) })
 	prepares := 0
 	srv := NewServer(ServerDeps{
 		Store: db, GatewayServiceAccount: "test-sa", PlatformArtifact: map[string]any{"imageTag": "v1"},
@@ -80,15 +79,13 @@ func TestPostgresPlatformAdminContract(t *testing.T) {
 			t.Fatalf("%s %s: status %d body %s", method, path, rec.Code, rec.Body.String())
 		}
 	}
-	for _, path := range []string{"/fleet/state", "/placement-automation", "/users", "/gateways", "/sizing-profiles"} {
+	for _, path := range []string{"/fleet/state", "/users", "/gateways", "/sizing-profiles"} {
 		request("", "GET", path, "", 401, "")
 		request("member", "GET", path, "", 403, "")
 	}
 	for _, token := range []string{"operator", "u1"} {
-		request(token, "GET", "/placement-automation", "", 200, `"owner"`)
 		request(token, "GET", "/fleet/state", "", 200, `"gateways"`)
 		request(token, "GET", "/gateway-releases/bad", "", 400, "")
-		request(token, "POST", "/placement-automation/owner", "{}", 400, "")
 		request(token, "POST", "/shared-gateways", "{}", 400, "")
 	}
 	request("operator", "GET", "/users?search=ali", "", 200, `"uid":"u1"`)

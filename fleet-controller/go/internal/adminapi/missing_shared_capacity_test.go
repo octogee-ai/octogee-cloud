@@ -35,7 +35,6 @@ func TestPostgresMissingSharedRecoveryRefusesAFullTargetAsAPreconditionFailure(t
 			f.check(f.db.FleetRegistry.Create(ctx, placementRow{"gatewayId": "shared-dst", "runtime": "cluster", "createdAt": 1, "release": 1, "lifecycle": "serving", "helm": placementRow{}, "lastError": placementRow{},
 				"heartbeat": f.ready(), "kubernetes": placementRow{"status": "ready", "observedAt": now - 1000, "totalPods": 1, "readyPods": 1}}))
 			f.user("uid-bob", "bob", "shared-src", nil)
-			f.check(f.db.Config.PatchOrchestrator(ctx, placementRow{"placementAutomationOwner": "client", "placementAutomationYieldedAt": int64(1)}, ""))
 			tc.setup(f)
 			server := NewServer(ServerDeps{Store: f.db, Now: func() time.Time { return time.UnixMilli(now) },
 				ObserveGatewayPods: func(context.Context, string) (kube.GatewayPodDiagnostics, error) {

@@ -169,7 +169,7 @@ func (r *sourceRepair) commitDraining(ctx context.Context, pod surge.SurgePod, h
 			if err != nil {
 				return err
 			}
-			if u == nil || value(u.Slug) != a.Slug || u.Gateway == nil || u.Gateway.GatewayID != r.gw || u.Fences.Migration != nil || u.Fences.SourceTransferFence != nil || u.Fences.RestoreFence != nil {
+			if u == nil || value(u.Slug) != a.Slug || u.Gateway == nil || u.Gateway.GatewayID != r.gw || u.Fences.Migration != nil || u.Fences.RestoreFence != nil {
 				return fmt.Errorf("draining source owner: %w", conflict)
 			}
 		}
