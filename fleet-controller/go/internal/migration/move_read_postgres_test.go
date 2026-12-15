@@ -1,6 +1,7 @@
 package migration
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -8,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 )
 
@@ -273,6 +275,17 @@ func TestPostgresReadMoveRefusesSharedMoveStates(t *testing.T) {
 			f.sharedCutoverExec(t, sql, values...)
 		}
 	}
+	refused := func(code string, statements ...string) func(*testing.T, *sharedCutoverMove) {
+		return func(t *testing.T, m *sharedCutoverMove) {
+			for _, sql := range statements {
+				_, err := f.pool.Exec(ctx, strings.ReplaceAll(sql, "$schema", f.schema), m.in.UID, m.in.To)
+				var pgErr *pgconn.PgError
+				if !errors.As(err, &pgErr) || pgErr.Code != code {
+					t.Fatalf("%s: error %v, want SQLSTATE %s", sql, err, code)
+				}
+			}
+		}
+	}
 	uidArg := func(m *sharedCutoverMove) any { return m.in.UID }
 	opArg := func(m *sharedCutoverMove) any { return m.in.OperationID }
 	patchRoot := func(which string, patch map[string]any) func(*testing.T, *sharedCutoverMove) {
@@ -395,6 +408,7 @@ func TestPostgresReadMoveRefusesSharedMoveStates(t *testing.T) {
 	add := func(c readMoveCase) { cases = append(cases, c) }
 
 	add(readMoveCase{name: "refuses a deleted operation", want: scope, change: exec("DELETE FROM $schema.operations WHERE id = $1", opArg)})
+	add(readMoveCase{name: "refuses an operation without input", want: scope, change: exec("UPDATE $schema.operations SET input = NULL WHERE id = $1", opArg)})
 	add(readMoveCase{name: "refuses an operation of another kind", want: scope, change: exec("UPDATE $schema.operations SET kind = 'add-gateway' WHERE id = $1", opArg)})
 	add(readMoveCase{name: "refuses a stale operation revision", want: scope, stale: true, change: patchOp(map[string]any{"lastProgressAt": 150})})
 	add(readMoveCase{name: "refuses a failed operation", want: scope, change: patchOp(map[string]any{"status": "failed", "completedAt": 150, "error": "stalled"})})
@@ -410,6 +424,7 @@ func TestPostgresReadMoveRefusesSharedMoveStates(t *testing.T) {
 	add(readMoveCase{name: "refuses an input with an invalid slug", want: scope, change: patchInput("userSlug", "Read_Bad")})
 	add(readMoveCase{name: "refuses an input moving to its own source", want: scope, change: func(t *testing.T, m *sharedCutoverMove) { patchInput("toGatewayId", m.in.From)(t, m) }})
 	add(readMoveCase{name: "refuses an input with an invalid source", want: scope, change: patchInput("fromGatewayId", "Shared_Bad")})
+	add(readMoveCase{name: "reads after the database refuses a gateway name outside the pattern", change: refused("23514", "UPDATE $schema.gateways SET gateway_id = 'Shared_Bad' WHERE gateway_id = $2 AND $1 <> ''")})
 	add(readMoveCase{name: "refuses an input with an invalid target", want: scope, change: patchInput("toGatewayId", "Shared_Bad")})
 	add(readMoveCase{name: "refuses an indexed uid for another user", want: scope, change: patchOp(map[string]any{"inputUid": "read-stranger"})})
 	add(readMoveCase{name: "refuses an indexed gateway other than the target", want: scope, change: func(t *testing.T, m *sharedCutoverMove) {
@@ -459,6 +474,8 @@ func TestPostgresReadMoveRefusesSharedMoveStates(t *testing.T) {
 	add(readMoveCase{name: "refuses an assignment under another slug", want: scope, change: func(t *testing.T, m *sharedCutoverMove) {
 		f.sharedCutoverExec(t, "UPDATE $schema.gateway_assignments SET slug = $1 WHERE uid = $2", m.otherSlug, m.in.UID)
 	}})
+	add(readMoveCase{name: "reads after the database refuses a negative assignment epoch", change: refused("23514", "UPDATE $schema.gateway_assignments SET epoch = -1 WHERE uid = $1 AND $2 <> ''")})
+	add(readMoveCase{name: "reads after the database refuses a user mirroring a gateway it is not assigned to", change: refused("23514", "UPDATE $schema.users SET gateway_id = $2 WHERE uid = $1")})
 	add(readMoveCase{name: "refuses an assignment in shared forward recovery", want: scope, change: patchHeld(map[string]any{"sharedSurgeForwardRecovery": map[string]any{"phase": "source-flushed"}})})
 	add(readMoveCase{name: "refuses a user and assignment moved to a third gateway", stages: []string{readQueued, readRetry, readQuiescing, readRestoring}, want: anchorUnusable, at: unanchored, change: moveUserTo(third)})
 	add(readMoveCase{name: "refuses a user and assignment moved to the target before the commit", stages: []string{readQueued, readRetry, readQuiescing}, want: unavailable, at: unanchored, change: moveUserTo(func(_ *testing.T, m *sharedCutoverMove) string { return m.in.To })})
@@ -588,6 +605,9 @@ func TestPostgresReadMoveRefusesSharedMoveStates(t *testing.T) {
 		add(readMoveCase{name: "refuses a " + which + " paused", want: scope, change: patchRoot(which, map[string]any{"desiredStatus": "paused"})})
 		add(readMoveCase{name: "refuses a " + which + " retired", want: scope, change: patchRoot(which, map[string]any{"desiredStatus": "retired"})})
 	}
+	add(readMoveCase{name: "reads after the database refuses a live release of zero", change: refused("23514", "UPDATE $schema.gateways SET desired_release = 0, live_release = 0 WHERE gateway_id = $2 AND $1 <> ''")})
+	add(readMoveCase{name: "reads after the database refuses an agent store shard outside the pattern", change: refused("23514", "UPDATE $schema.gateways SET agent_store_shard_id = 'agent_store_x' WHERE gateway_id = $2 AND $1 <> ''", "UPDATE $schema.users SET agent_store_shard_id = 'agent_store_x' WHERE uid = $1 AND $2 <> ''")})
+	add(readMoveCase{name: "reads after the database refuses an allocation without a generation of at least one", change: refused("23514", "UPDATE $schema.gateways SET allocation_lease_id = 'lease-x', allocation_generation = 0, allocation_claimed_by_uid = $1 WHERE gateway_id = $2", "UPDATE $schema.gateways SET allocation_lease_id = 'lease-x', allocation_claimed_by_uid = $1 WHERE gateway_id = $2")})
 	add(readMoveCase{name: "reads a source pinned to the first shard by name", change: patchRoot("source", map[string]any{"agentStoreShardId": "agent_store_01"})})
 	add(readMoveCase{name: "reads a draining source", change: patchRoot("source", map[string]any{"desiredStatus": "draining"})})
 	add(readMoveCase{name: "refuses a draining target", want: scope, change: patchRoot("target", map[string]any{"desiredStatus": "draining"})})
@@ -601,6 +621,11 @@ func TestPostgresReadMoveRefusesSharedMoveStates(t *testing.T) {
 		t.Cleanup(func() { f.sharedCutoverExec(t, "DELETE FROM $schema.orchestrator_config") })
 		targetUser(t, m)
 		f.sharedCutoverUser(t, m.other+"-b", m.otherSlug+"b", m.in.To)
+	}})
+	add(readMoveCase{name: "reads after the database refuses a shared capacity below two", change: func(t *testing.T, m *sharedCutoverMove) {
+		sharedCutoverCheck(t, db.Config.PatchOrchestrator(ctx, map[string]any{"sharedGatewayAutoscaling": map[string]any{"enabled": true, "buildersPerGateway": 2}}, ""))
+		t.Cleanup(func() { f.sharedCutoverExec(t, "DELETE FROM $schema.orchestrator_config") })
+		refused("23514", "UPDATE $schema.orchestrator_config SET shared_users_per_gateway = 1 WHERE $1 <> $2")(t, m)
 	}})
 	add(readMoveCase{name: "reads a target below the configured shared capacity", change: func(t *testing.T, m *sharedCutoverMove) {
 		sharedCutoverCheck(t, db.Config.PatchOrchestrator(ctx, map[string]any{"sharedGatewayAutoscaling": map[string]any{"enabled": true, "buildersPerGateway": 3}}, ""))
@@ -672,6 +697,7 @@ func TestPostgresReadMoveRefusesSharedMoveStates(t *testing.T) {
 	add(readMoveCase{name: "refuses a queued move with a schedule transfer", stages: []string{readQueued}, want: scope, change: func(t *testing.T, m *sharedCutoverMove) {
 		sharedCutoverCheck(t, db.ScheduleTransfers.Create(ctx, platformstate.ScheduleTransfer{UID: m.in.UID, MigrationID: m.in.MigrationID, Slug: m.in.Slug, SourceGatewayID: m.in.From, TargetGatewayID: m.in.To, SnapshotAt: 102, Records: []any{}, Skipped: []any{}}))
 	}})
+	add(readMoveCase{name: "reads after the database refuses a schedule transfer without a skip list", stages: []string{readRemoving}, change: refused("23502", "UPDATE $schema.schedule_transfers SET skipped = NULL WHERE uid = $1 AND $2 <> ''")})
 	add(readMoveCase{name: "refuses a schedule transfer from another source", stages: []string{readRemoving}, want: scope, change: putTransfer(func(_ *sharedCutoverMove, tr *platformstate.ScheduleTransfer) {
 		tr.SourceGatewayID = "shared-elsewhere"
 	})})
