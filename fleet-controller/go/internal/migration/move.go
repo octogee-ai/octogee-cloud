@@ -675,6 +675,15 @@ func (m *moveSession) discardsReplacedTarget() bool {
 }
 
 func (m *moveSession) reverse(ctx context.Context) error {
+	if m.Request.BuilderLease != "" && m.sourceReplaced() {
+		final, err := m.Worker.DB.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(m.Request.MigrationID, "final"))
+		if err != nil {
+			return err
+		}
+		if final != nil {
+			return m.rebindDestination(ctx)
+		}
+	}
 	if err := m.CheckPair(ctx, m.MoveState); err != nil {
 		return err
 	}
