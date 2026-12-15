@@ -103,7 +103,7 @@ func testSourceRecovery(t *testing.T, db *platformstate.Store) {
 	// worker's actual history and recheck custody through the doctor below.
 	const peer = "shared-recovery-peer"
 	move := adminapi.SharedDrainMove(platformstate.GatewayAssignment{UID: uid, Slug: slug, GatewayID: gw, Epoch: epoch}, peer, 0)
-	at := now - 200000
+	at := now - 2200000
 	check(db.Journal.CreateOperation(ctx, recoveryMap{
 		"id": move.ID, "kind": "migrate-user", "origin": "automatic", "status": "pending", "createdBy": "glm-controller-placement-policy",
 		"createdAt": at, "inputUid": uid, "gatewayId": peer, "steps": []any{},
@@ -125,6 +125,26 @@ func testSourceRecovery(t *testing.T, db *platformstate.Store) {
 	scaler.Replacements = append(scaler.Replacements, recoveryMap{"sourceGatewayId": gw, "targetGatewayId": peer})
 	check(db.ControllerState.PutSharedPoolScaler(ctx, *scaler, scaler.Revision == "", nil))
 	id := request(202)
+	// A report-only park may land after recovery was requested. It must
+	// remain parked through the doctor, with the operator retaining resume.
+	pending, e := db.Journal.GetOperation(ctx, move.ID)
+	check(e)
+	stall := repeatedFailures(*pending)
+	stall.queued = []string{}
+	check(worker.journalStall(ctx, *pending, stall, now, true))
+	parked, e := db.Journal.GetOperation(ctx, move.ID)
+	check(e)
+	auditID := textField(parked.StallPark, "auditId")
+	check(db.Journal.PatchAudit(ctx, auditID, recoveryMap{"actor": "other"}, nil))
+	rootBefore, e := db.Gateways.GetRoot(ctx, gw)
+	check(e)
+	if _, err := sourcerecovery.Capture(ctx, db, rootBefore, id); err == nil {
+		t.Fatal("foreign park accepted")
+	}
+	check(db.Journal.PatchAudit(ctx, auditID, recoveryMap{"actor": "fleet-controller"}, nil))
+	if _, err := sourcerecovery.Capture(ctx, db, rootBefore, id); err != nil {
+		t.Fatalf("audited untouched preflight park: %v", err)
+	}
 	op, e := db.Journal.GetOperation(ctx, id)
 	check(e)
 	if op == nil || op.Kind != "restart-gateway" || len(selectOperations([]platformstate.OperationRecord{*op}, now)) != 1 {
@@ -191,6 +211,11 @@ func testSourceRecovery(t *testing.T, db *platformstate.Store) {
 		}
 	}
 	check(r.finish(ctx, w, recoveryMap{"health": true, "attemptId": id, "bootId": "boot", "version": 1}))
+	still, e := db.Journal.GetOperation(ctx, move.ID)
+	check(e)
+	if parked.Revision != still.Revision || len(selectOperations([]platformstate.OperationRecord{*still}, now)) != 0 {
+		t.Fatal("source repair changed the parked operation")
+	}
 	if e = r.finish(ctx, w, nil); e == nil {
 		t.Fatal("accepted old claim")
 	}
