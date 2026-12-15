@@ -553,11 +553,8 @@ func handleListParkedOperations(deps *ServerDeps) http.HandlerFunc {
 				parked = append(parked, op)
 			}
 		}
-		if parked == nil {
-			parked = []platformstate.OperationRecord{}
-		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"operations":  parked,
+			"operations":  viewOperations(parked),
 			"generatedAt": deps.Now().UTC().Format(time.RFC3339Nano),
 		})
 	}
@@ -595,14 +592,11 @@ func handleLookupOperations(deps *ServerDeps) http.HandlerFunc {
 				missing = append(missing, id)
 			}
 		}
-		if present == nil {
-			present = []platformstate.OperationRecord{}
-		}
 		if missing == nil {
 			missing = []string{}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"operations":  present,
+			"operations":  viewOperations(present),
 			"missing":     missing,
 			"generatedAt": deps.Now().UTC().Format(time.RFC3339Nano),
 		})
@@ -621,7 +615,7 @@ func handleGetOperation(deps *ServerDeps) http.HandlerFunc {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "operation not found", "operationId": id})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"operation": op})
+		writeJSON(w, http.StatusOK, map[string]any{"operation": viewOperation(*op)})
 	}
 }
 
