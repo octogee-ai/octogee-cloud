@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,18 +17,24 @@ import (
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
 type absentTargetCluster struct {
-	pods   map[string][]map[string]any
-	onList func(gatewayID string)
+	pods        map[string][]map[string]any
+	controllers []string
+	onList      func(gatewayID string)
 }
 
 func (c *absentTargetCluster) Request(_ context.Context, req kube.HTTPRequest) (*kube.HTTPResponse, error) {
+	name, named := strings.CutPrefix(req.Path, "/api/v1/namespaces/ns/pods/")
 	switch {
-	case req.Method == "GET" && req.Path == "/api/v1/namespaces/ns/pods/fleet":
-		return &kube.HTTPResponse{Status: 200, Body: []byte(`{"metadata":{"name":"fleet","uid":"pod-fleet"},"status":{"phase":"Running","containerStatuses":[{"name":"glm-controller","restartCount":0,"state":{"running":{}}}]}}`)}, nil
+	case req.Method == "GET" && named:
+		if !slices.Contains(append([]string{"fleet"}, c.controllers...), name) {
+			return &kube.HTTPResponse{Status: 404, Body: []byte(`{}`)}, nil
+		}
+		return &kube.HTTPResponse{Status: 200, Body: []byte(`{"metadata":{"name":"` + name + `","uid":"pod-` + name + `"},"status":{"phase":"Running","containerStatuses":[{"name":"glm-controller","restartCount":0,"state":{"running":{}}}]}}`)}, nil
 	case req.Method == "GET" && req.Path == "/api/v1/namespaces/ns/pods":
 		_, only, _ := strings.Cut(req.Query["labelSelector"], "gateway-id=")
 		if only != "" && c.onList != nil {
@@ -183,6 +190,55 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 		}
 		return a
 	}
+	leftFinal := func(t *testing.T, db *platformstate.Store) *isolatedActivation {
+		a := newIsolatedActivation(t, db, 1, "cluster")
+		check(db.Gateways.CreateInitialRelease(ctx, platformstate.GatewayRelease{GatewayID: a.to, Release: 1, CreatedAt: 100, CreatedBy: "fixture", Payload: artifact, PayloadHash: helm.CanonicalFingerprint(artifact)}))
+		a.stopFinal = true
+		if err := a.tick(&deploymentReconciler{store: db, now: a.now}, a.move("fleet", isolatedPod("dst", "10.0.0.2"))); !errors.Is(err, errStopMove) {
+			t.Fatal("the move did not leave its final transfer running", err)
+		}
+		return a
+	}
+	leftPre := func(t *testing.T, db *platformstate.Store) *isolatedActivation {
+		a := newSharedToShared(t, db, 1)
+		run, crash := context.WithCancel(t.Context())
+		sm := a.move("fleet", isolatedPod("dst", "10.0.0.2"))
+		pair := sm.CheckPair
+		sm.CheckPair = func(ctx context.Context, s migration.MoveState) error {
+			if a.sends["finish-rsync-import-pre"] > 0 {
+				crash()
+				return context.Canceled
+			}
+			return pair(ctx, s)
+		}
+		for i := 0; i < 5 && run.Err() == nil; i++ {
+			_ = sm.Run(run, a.load())
+		}
+		if run.Err() == nil {
+			t.Fatal("the move did not reach its pre copy")
+		}
+		row, err := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID("mig-"+a.id, "pre"))
+		check(err)
+		owner, restarts, expires := "pod-fleet:0", 0, a.clock.Add(time.Hour).UnixMilli()
+		crashed := *row
+		crashed.Status, crashed.Attempt, crashed.AttemptID, crashed.LeaseOwner, crashed.LeasePod, crashed.LeaseRestartCount, crashed.LeaseExpiresAt, crashed.CompletedAt, crashed.Error = "running", row.Attempt+1, row.AttemptID+"-crashed", &owner, &platformstate.MigrationTransferLeasePod{Name: "fleet", UID: "pod-fleet"}, &restarts, &expires, nil, nil
+		check(db.MigrationTasks.Claim(ctx, crashed, row.Revision, false))
+		return a
+	}
+	intoRollback := func(t *testing.T, a *isolatedActivation) {
+		a.stopAt = "rollback:unmount-target"
+		if err := a.tick(&deploymentReconciler{store: a.db, now: a.now}, a.move("fleet", isolatedPod("dst-2", "10.0.0.4"))); !errors.Is(err, errStopMove) {
+			t.Fatal("the move did not enter its own rollback", err)
+		}
+	}
+	task := func(t *testing.T, a *isolatedActivation, mode string) platformstate.MigrationTransferTask {
+		row, err := a.db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID("mig-"+a.id, mode))
+		check(err)
+		if row == nil {
+			t.Fatal("no", mode, "transfer")
+		}
+		return *row
+	}
 	sharedMove := func(t *testing.T, db *platformstate.Store, stopAt string) *isolatedActivation {
 		a := newSharedToShared(t, db, 1)
 		a.stopAt = stopAt
@@ -297,6 +353,68 @@ func TestPostgresCancelMoveWhoseTargetHasNoPod(t *testing.T) {
 		m.assertRolledBack(t, "shared migration failed before final sync; source retained")
 		if m.sends["resume@10.0.0.1"] != 1 || m.sends["restore@10.0.0.1"] != 1 {
 			t.Fatal("the source was not restored", m.sends)
+		}
+	})
+
+	t.Run("an activation whose target pod is gone with its final transfer left running rolls back and closes the transfer", func(t *testing.T) {
+		db := setup(t)
+		a := leftFinal(t, db)
+		if row := task(t, a, "final"); row.Status != "running" {
+			t.Fatal("the final transfer was not left running", row.Status)
+		}
+		m := wire(a, evicted(a.to)...)
+		if out := m.cancelWith(t, m.observe, http.StatusConflict); out["reasonCode"] != "final-copy-started" {
+			t.Fatal("a cancel with a final transfer was not refused", out)
+		}
+		intoRollback(t, a)
+		calls := m.targetCalls()
+		last := m.loop(t, time.Hour, true, nil)
+		op := m.load()
+		user, err := db.Users.Get(ctx, m.uid)
+		check(err)
+		src, err := db.Gateways.GetAssignment(ctx, m.from, m.uid)
+		check(err)
+		if op.Status != "failed" || op.RolledBack == nil || !*op.RolledBack || op.CutoverCommittedAt != nil || src == nil || src.State != "serving" || user.Fences.Migration != nil || user.Gateway.GatewayID != m.from {
+			t.Fatal("the rollback did not finish on the source", op.Status, op.Error, last)
+		}
+		if row := task(t, a, "final"); row.Status != "failed" || m.sends["resume@10.0.0.1"] != 1 || m.sends["restore@10.0.0.1"] != 1 || m.targetCalls() != calls {
+			t.Fatal("the transfer was not closed with the source restored once and no target call", row.Status, m.sends)
+		}
+	})
+
+	t.Run("a rollback whose target pod is gone keeps waiting while another live controller holds the running transfer", func(t *testing.T) {
+		db := setup(t)
+		a := leftFinal(t, db)
+		intoRollback(t, a)
+		m := wire(a, evicted(a.to)...)
+		m.cluster.controllers = []string{"fleet-2"}
+		m.d.env = map[string]string{"POD_NAME": "fleet-2", "POD_UID": "pod-fleet-2"}
+		last := m.loop(t, time.Hour, true, nil)
+		row := task(t, a, "final")
+		if op := m.load(); op.Status != "running" || op.RolledBack != nil || last == nil || last.Error() != failureMessage("migrate-user", errors.New("previous controller still owns transfer")) || row.Status != "running" || row.Attempt != 1 || m.sends["resume@10.0.0.1"] != 0 {
+			t.Fatal("a transfer another controller may still drive was closed", op.Status, last, row.Status, m.sends)
+		}
+	})
+
+	t.Run("a move between shared gateways whose target pod is gone with its pre transfer left running rolls back and closes the transfer", func(t *testing.T) {
+		db := setup(t)
+		a := leftPre(t, db)
+		if row := task(t, a, "pre"); row.Status != "running" {
+			t.Fatal("the pre transfer was not left running", row.Status)
+		}
+		m := wire(a)
+		if out := m.cancelWith(t, m.observe, http.StatusConflict); out["reasonCode"] != "transfer-in-flight" {
+			t.Fatal("a cancel with a running transfer was not refused", out)
+		}
+		intoRollback(t, a)
+		calls := m.targetCalls()
+		last := m.loop(t, time.Hour, true, nil)
+		op := m.load()
+		if gw, ok := m.served(); op.Status != "failed" || op.RolledBack == nil || !*op.RolledBack || !ok || gw != m.from {
+			t.Fatal("the rollback did not finish on the source", op.Status, op.Error, last)
+		}
+		if row := task(t, a, "pre"); row.Status != "failed" || m.targetCalls() != calls {
+			t.Fatal("the transfer was not closed without a target call", row.Status, m.sends)
 		}
 	})
 }
