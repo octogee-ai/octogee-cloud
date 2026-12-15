@@ -1571,6 +1571,14 @@ func (e *BrowserModeUnsupportedError) Error() string {
 	return e.Message
 }
 
+type ControlSecretUnavailableError struct {
+	Message string
+}
+
+func (e *ControlSecretUnavailableError) Error() string {
+	return e.Message
+}
+
 type BrowserModeSync struct {
 	post        func(ctx context.Context, mode Mode) error
 	warnLog     func(msg string, meta map[string]any)
@@ -1668,6 +1676,20 @@ func (s *BrowserModeSync) deliver() {
 		s.mu.Unlock()
 		return
 	}
+	var secretMissing *ControlSecretUnavailableError
+	if errors.As(err, &secretMissing) && s.failures >= len(s.retryDelays) {
+		s.busy = false
+		s.failures = 0
+		s.errorLog("computer browser cannot follow the egress mode; desktop control secret is unavailable", map[string]any{"mode": string(mode), "error": err.Error()})
+		if s.hasDes && s.desired != mode {
+			s.mu.Unlock()
+			s.deliver()
+			return
+		}
+		s.hasDes = false
+		s.mu.Unlock()
+		return
+	}
 	if s.hasDes && s.desired != mode {
 		s.failures = 0
 		s.busy = false
@@ -1695,7 +1717,7 @@ func ControlAPIModePoster(controlURL string, client *http.Client, secretFn func(
 	return func(ctx context.Context, mode Mode) error {
 		headers := BuildDesktopControlHeaders(secretFn, getenv)
 		if headers == nil {
-			return errors.New("desktop control secret is unavailable")
+			return &ControlSecretUnavailableError{Message: "desktop control secret is unavailable"}
 		}
 		body, _ := json.Marshal(map[string]any{"mode": string(mode)})
 		reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
