@@ -52,19 +52,6 @@ type DisruptionSnapshotSample struct {
 	NowMs              int64
 }
 
-type PlacementAutomationMetricSample struct {
-	Owner               string
-	YieldedAt           *int64
-	Phase               string
-	PendingObservations int
-}
-
-var placementAutomationPhases = [][2]string{
-	{"fleet-controller", "fleet-controller"},
-	{"client", "handoff-pending"},
-	{"client", "client"},
-}
-
 type MetricsRegistry struct {
 	mu                     sync.Mutex
 	reconcileOk            int64
@@ -77,7 +64,6 @@ type MetricsRegistry struct {
 	disruptionObservations map[string]int64
 	disruptionLastObserved *int64
 	provisioningMetrics    func() string
-	placementAutomation    *PlacementAutomationMetricSample
 	stalledOperations      []StalledOperationSample
 	disruptionSnapshot     DisruptionSnapshotSample
 }
@@ -102,7 +88,6 @@ func (m *MetricsRegistry) Reset() {
 	m.disruptionObservations = map[string]int64{}
 	m.disruptionLastObserved = nil
 	m.provisioningMetrics = nil
-	m.placementAutomation = nil
 	m.stalledOperations = nil
 	m.disruptionSnapshot = DisruptionSnapshotSample{}
 }
@@ -139,7 +124,7 @@ func (m *MetricsRegistry) ClearLeaderGauges() {
 	defer m.mu.Unlock()
 	m.lastSuccessMs = nil
 	m.gatewayHealth, m.gatewayFailures, m.vmDiskUsage = nil, nil, nil
-	m.stalledOperations, m.placementAutomation = nil, nil
+	m.stalledOperations = nil
 	m.disruptionLastObserved = nil
 	m.disruptionSnapshot = DisruptionSnapshotSample{}
 }
@@ -248,27 +233,6 @@ func (m *MetricsRegistry) RecordStalledOperations(samples []StalledOperationSamp
 	m.stalledOperations = copied
 }
 
-func (m *MetricsRegistry) RecordPlacementAutomation(sample *PlacementAutomationMetricSample) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if sample == nil {
-		m.placementAutomation = nil
-		return
-	}
-	copied := *sample
-	if copied.Phase == "handoff-pending" && copied.PendingObservations == 0 {
-		copied.PendingObservations = 1
-		if m.placementAutomation != nil && m.placementAutomation.Phase == copied.Phase {
-			copied.PendingObservations += m.placementAutomation.PendingObservations
-		}
-	}
-	if sample.YieldedAt != nil {
-		v := *sample.YieldedAt
-		copied.YieldedAt = &v
-	}
-	m.placementAutomation = &copied
-}
-
 func (m *MetricsRegistry) Render() string {
 	m.mu.Lock()
 	reconcileOk := m.reconcileOk
@@ -287,11 +251,6 @@ func (m *MetricsRegistry) Render() string {
 	}
 	disruptionLastObserved := m.disruptionLastObserved
 	snap := m.disruptionSnapshot
-	var automation *PlacementAutomationMetricSample
-	if m.placementAutomation != nil {
-		cp := *m.placementAutomation
-		automation = &cp
-	}
 	stalled := append([]StalledOperationSample(nil), m.stalledOperations...)
 	provFn := m.provisioningMetrics
 	m.mu.Unlock()
@@ -408,29 +367,6 @@ func (m *MetricsRegistry) Render() string {
 	b.WriteString("# HELP glm_disruption_pending_gateway_pods Current Pending gateway pods observed by the disruption observer.\n")
 	b.WriteString("# TYPE glm_disruption_pending_gateway_pods gauge\n")
 	fmt.Fprintf(&b, "glm_disruption_pending_gateway_pods %d\n", snap.PendingGatewayPods)
-
-	if automation != nil {
-		b.WriteString("# HELP glm_placement_automation_owner Placement automation owner and handoff phase; 1 marks the current one.\n")
-		b.WriteString("# TYPE glm_placement_automation_owner gauge\n")
-		for _, item := range placementAutomationPhases {
-			val := 0
-			if automation.Owner == item[0] && automation.Phase == item[1] {
-				val = 1
-			}
-			fmt.Fprintf(&b, "glm_placement_automation_owner{owner=\"%s\",phase=\"%s\"} %d\n", item[0], item[1], val)
-		}
-		yieldedSec := 0.0
-		if automation.YieldedAt != nil {
-			yieldedSec = float64(*automation.YieldedAt) / 1000.0
-		}
-		b.WriteString("# HELP glm_placement_automation_yielded_timestamp_seconds Unix time the fleet controller yielded placement automation to the client; 0 when it has not.\n")
-		b.WriteString("# TYPE glm_placement_automation_yielded_timestamp_seconds gauge\n")
-		fmt.Fprintf(&b, "glm_placement_automation_yielded_timestamp_seconds %.3f\n", yieldedSec)
-
-		b.WriteString("# HELP glm_placement_automation_handoff_pending_observations Consecutive observations of a handoff to the client still awaiting the fleet controller's yield.\n")
-		b.WriteString("# TYPE glm_placement_automation_handoff_pending_observations gauge\n")
-		fmt.Fprintf(&b, "glm_placement_automation_handoff_pending_observations %d\n", automation.PendingObservations)
-	}
 
 	b.WriteString("# HELP glm_operation_stalled Fleet operation that has stopped making progress; state is parked once it stops retrying until an operator resumes it.\n")
 	b.WriteString("# TYPE glm_operation_stalled gauge\n")

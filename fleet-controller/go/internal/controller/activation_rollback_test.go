@@ -30,7 +30,7 @@ func (v lostSuspend) Suspend(ctx context.Context, zone, name string) error {
 }
 
 // Continue the retained-guest fixture after wake. The previous generation's
-// unconsumed scheduler retirement must survive a failed pre-copy.
+// unconsumed scheduler retirement must survive either rollback.
 func testActivationRollback(t *testing.T, d *deploymentReconciler, guest *warmVM) {
 	type rec = map[string]any
 	const id, uid, source, prior, op = "gw-alice", "u-alice", "shared-warm", "builder-return-gw-alice-g3", "builder-activate-gw-alice-g4"
@@ -53,7 +53,7 @@ func testActivationRollback(t *testing.T, d *deploymentReconciler, guest *warmVM
 	returnID := fmt.Sprintf("mig-%s:scheduler:1:claim:%d", prior, *prev.StartedAt)
 	scheduler := rec{"uid": uid, "slug": "alice", "fromGatewayId": id, "toGatewayId": source, "migrationId": returnID}
 	receipt := rec{"uid": uid, "slug": "alice", "sourceGatewayId": id, "sharedGatewayId": source, "returnOperationId": prior, "migrationId": returnID, "instanceId": "123", "instanceName": "name", "zone": "zone", "homeDiskId": "33", "homeDiskSource": guest.disks.Home["source"], "cutoverCommittedAt": *prev.CutoverCommittedAt, "completedAt": *prev.CompletedAt}
-	check(db.Config.PatchOrchestrator(ctx, rec{"placementAutomationOwner": "fleet-controller", "placementAutomationYieldedAt": nil}, ""))
+	check(db.Config.PatchOrchestrator(ctx, rec{"placementAutomationOwner": "client", "placementAutomationYieldedAt": now}, ""))
 	check(db.Journal.PatchOperation(ctx, prior, rec{"schedulerHandoff": scheduler}, nil))
 	check(db.Users.SetFence(ctx, uid, "pendingNativeSchedulerRetirement", receipt, "absent"))
 	defer func() {
@@ -99,30 +99,17 @@ func testActivationRollback(t *testing.T, d *deploymentReconciler, guest *warmVM
 	check(db.Journal.CreateOperation(ctx, rec{"id": op, "kind": "migrate-user", "origin": "automatic", "status": "failed", "createdAt": now - 40, "startedAt": now - 30, "completedAt": now - 6, "rolledBack": true, "schedulerHandoff": handoff, "schedulerHandoffReleased": true, "schedulerHandoffReleasedAt": now - 6, "createdBy": "glm-controller-placement-policy", "gatewayId": id, "inputUid": uid, "attempts": 7, "input": rec{"uid": uid, "userSlug": "alice", "source": "builder-activation-lease", "fromGatewayId": source, "toGatewayId": id}, "output": rec{"sharedMoveVersion": "1", "targetPodUid": pod, "priorSchedulerDigest": fmt.Sprintf("%x", sha256.Sum256(raw))}, "steps": steps}))
 	failed, err := db.Journal.GetOperation(ctx, op)
 	check(err)
-	deps := adminapi.ServerDeps{Store: db, Now: d.now}
-	heartbeat := rec{"status": "ready", "lastHeartbeatAt": now, "mountedCustomers": []any{}, "migratingIn": []any{}, "configuredBuilder": rec{"state": "claimed", "generation": 4}, "openclawProcess": rec{"state": "serving"}}
-	check(db.FleetRegistry.Patch(ctx, id, rec{"heartbeat": heartbeat}, nil))
-	// History, prior scheduler pin and serving epoch must all still match.
-	for _, change := range []rec{{"schedulerHandoffReleased": false}, {"steps": steps[:2]}, {"output": rec{"priorSchedulerDigest": "stale"}}} {
-		check(db.Journal.PatchOperation(ctx, op, change, nil))
-		if deps.ReconcileActivation(ctx, owner) == nil {
-			t.Fatal("accepted invalid rollback", change)
-		}
-		check(db.Journal.PatchOperation(ctx, op, rec{"schedulerHandoffReleased": true, "steps": steps, "output": failed.Output}, nil))
-	}
-	failed, err = db.Journal.GetOperation(ctx, op)
-	check(err)
-	lease["sourceAssignmentEpoch"] = 1
-	check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{}))
-	if deps.ReconcileActivation(ctx, owner) == nil {
-		t.Fatal("accepted another serving epoch")
-	}
-	check(db.Users.SetActivationLease(ctx, uid, owner.ActivationLease, platformstate.ActivationLeaseFence{}))
-	check(db.Config.PatchOrchestrator(ctx, rec{"placementAutomationOwner": "client", "placementAutomationYieldedAt": now}, ""))
-	if deps.ReconcileActivation(ctx, owner) == nil {
-		t.Fatal("native request accepted after yielding placement")
-	}
 	handler := adminapi.NewServer(adminapi.ServerDeps{Store: db, InternalServiceKey: "fixture", Now: d.now}).Handler()
+	post := func(suffix string) bool {
+		t.Helper()
+		req := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/activation-lease/fail-and-park"+suffix, strings.NewReader(`{"leaseId":"wake","generation":4,"targetGatewayId":"gw-alice","operationId":"builder-activate-gw-alice-g4","message":"pre-copy failed"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Internal-Service-Key", "fixture")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		var reply map[string]any
+		return w.Code == 200 && json.Unmarshal(w.Body.Bytes(), &reply) == nil && reply["parked"] == true
+	}
 	request := func(suffix string) {
 		t.Helper()
 		req := httptest.NewRequest("POST", "/api/admin/users/"+uid+"/activation-lease/fail-and-park"+suffix, strings.NewReader(`{"leaseId":"wake","generation":4,"targetGatewayId":"gw-alice","operationId":"builder-activate-gw-alice-g4","message":"pre-copy failed"}`))
@@ -134,6 +121,24 @@ func testActivationRollback(t *testing.T, d *deploymentReconciler, guest *warmVM
 			t.Fatal(w.Code, w.Body.String())
 		}
 	}
+	heartbeat := rec{"status": "ready", "lastHeartbeatAt": now, "mountedCustomers": []any{}, "migratingIn": []any{}, "configuredBuilder": rec{"state": "claimed", "generation": 4}, "openclawProcess": rec{"state": "serving"}}
+	check(db.FleetRegistry.Patch(ctx, id, rec{"heartbeat": heartbeat}, nil))
+	// History, prior scheduler pin and serving epoch must all still match.
+	for _, change := range []rec{{"schedulerHandoffReleased": false}, {"steps": steps[:2]}, {"output": rec{"priorSchedulerDigest": "stale"}}} {
+		check(db.Journal.PatchOperation(ctx, op, change, nil))
+		if post("") {
+			t.Fatal("accepted invalid rollback", change)
+		}
+		check(db.Journal.PatchOperation(ctx, op, rec{"schedulerHandoffReleased": true, "steps": steps, "output": failed.Output}, nil))
+	}
+	failed, err = db.Journal.GetOperation(ctx, op)
+	check(err)
+	lease["sourceAssignmentEpoch"] = 1
+	check(db.Users.SetActivationLease(ctx, uid, lease, platformstate.ActivationLeaseFence{}))
+	if post("") {
+		t.Fatal("accepted another serving epoch")
+	}
+	check(db.Users.SetActivationLease(ctx, uid, owner.ActivationLease, platformstate.ActivationLeaseFence{}))
 	staleRetirement := func(want string) {
 		t.Helper()
 		req := httptest.NewRequest("POST", "/api/admin/isolated-gateways/"+id+"/retire-owned", strings.NewReader(`{"ownerUid":"u-alice","generation":4,"leaseId":"wake","reason":"activation-failed","telemetryFenceStatus":"terminal-failure","telemetryFenceOperationId":"builder-activate-gw-alice-g4"}`))
@@ -151,6 +156,64 @@ func testActivationRollback(t *testing.T, d *deploymentReconciler, guest *warmVM
 	if dry.DesiredStatus != "running" {
 		t.Fatal("dry run requested a pause")
 	}
+	// Keep the pre-copy dry run above. Exercise the full suspend with a
+	// later failure after Shared quiesced and restored its schedules.
+	running, e := db.Gateways.GetRoot(ctx, id)
+	check(e)
+	guestRecord, e := db.FleetRegistry.Get(ctx, id)
+	check(e)
+	verify := func() error { return adminapi.CheckRollbackPark(ctx, db, *running, guestRecord, op, now, false) }
+	refuse := func(why string) {
+		t.Helper()
+		if verify() == nil {
+			t.Fatal("accepted", why)
+		}
+	}
+	done := now - 2
+	history := []any{steps[0], maps.Clone(steps[1].(rec))}
+	history[1].(rec)["status"] = "done"
+	for i, name := range []string{"wait-for-active-work", "quiesce-source", "remove-schedules", "rollback:unmount-target"} {
+		start := now - 14 + int64(3*i)
+		status := "done"
+		if i == 2 {
+			status = "failed"
+		}
+		history = append(history, rec{"name": name, "status": status, "startedAt": start, "completedAt": start + 3})
+	}
+	output := maps.Clone(failed.Output)
+	output["sourcePodUid"] = "original"
+	check(db.Journal.PatchOperation(ctx, op, rec{"steps": history, "output": output, "completedAt": done, "schedulerHandoffReleasedAt": done}, nil))
+	hb := rec{"status": "ready", "mountedCustomers": []any{"alice"}, "lastHeartbeatAt": now}
+	k := rec{"status": "ready", "pods": []any{rec{"uid": "original"}}, "observedAt": now}
+	check(db.FleetRegistry.Create(ctx, rec{"gatewayId": source, "runtime": "cluster", "lifecycle": "serving", "createdAt": 1, "release": 1, "helm": rec{}, "heartbeat": hb, "kubernetes": k, "lastError": rec{}}))
+	tr := platformstate.ScheduleTransfer{UID: uid, Slug: "alice", MigrationID: mig, SourceGatewayID: source, TargetGatewayID: id, SnapshotAt: now - 10, Records: []any{}, Skipped: []any{}, RestoreAttemptedTo: source, RestoredTo: source, RestoreAttemptedAt: done, RestoredAt: done, RestoreFailures: []any{}}
+	check(db.ScheduleTransfers.Create(ctx, tr))
+	check(db.Gateways.PatchAssignment(ctx, source, uid, rec{"updatedByOperationId": op, "updatedAt": done}, nil))
+	refuse("failed pre-copy")
+	pre, e := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID(mig, "pre"))
+	check(e)
+	pre.Status, pre.Error = "succeeded", nil
+	check(db.MigrationTasks.Claim(ctx, *pre, pre.Revision, false))
+	check(verify())
+	tr.RestoredTo = id
+	check(db.ScheduleTransfers.Put(ctx, tr))
+	refuse("schedules restored on Builder")
+	tr.RestoredTo = source
+	check(db.ScheduleTransfers.Put(ctx, tr))
+	check(db.Gateways.PatchAssignment(ctx, source, uid, rec{"updatedAt": done - 1}, nil))
+	refuse("unrelated serving assignment")
+	check(db.Gateways.PatchAssignment(ctx, source, uid, rec{"updatedAt": done}, nil))
+	hb["lastHeartbeatAt"] = done - 1
+	check(db.FleetRegistry.Patch(ctx, source, rec{"heartbeat": hb}, nil))
+	refuse("pre-rollback heartbeat")
+	hb["lastHeartbeatAt"] = now
+	k["pods"] = []any{rec{"uid": "replacement"}}
+	check(db.FleetRegistry.Patch(ctx, source, rec{"heartbeat": hb, "kubernetes": k}, nil))
+	refuse("replaced Shared writer")
+	k["pods"] = []any{rec{"uid": "original"}}
+	check(db.FleetRegistry.Patch(ctx, source, rec{"kubernetes": k}, nil))
+	failed, err = db.Journal.GetOperation(ctx, op)
+	check(err)
 	request("")
 	request("")
 	root, err := db.Gateways.GetRoot(ctx, id)
@@ -208,6 +271,8 @@ func testActivationRollback(t *testing.T, d *deploymentReconciler, guest *warmVM
 	}
 	d.vm = oldVM
 	d.now = func() time.Time { return oldClock().Add(5 * time.Minute) }
+	hb["lastHeartbeatAt"], k["observedAt"] = d.now().UnixMilli(), d.now().UnixMilli()
+	check(db.FleetRegistry.Patch(ctx, source, rec{"heartbeat": hb, "kubernetes": k}, nil))
 	check(d.observeVM(ctx, *root, rt))
 	parked, err := db.Users.Get(ctx, uid)
 	check(err)

@@ -23,7 +23,7 @@ func sharedRebuildUses(op platformstate.OperationRecord, id string) bool {
 	return op.Kind == "migrate-user" && (op.Status == "running" || op.Status == "pending") && op.Input["source"] == "continuous-placement-policy" && op.Input["plannedSharedRestore"] != nil && op.Input["durableRebuild"] == true && slices.Contains(resources(op), "g:"+id)
 }
 
-func (d *deploymentReconciler) checkSharedWrite(ctx context.Context, id string, replacesPod bool) error {
+func (d *deploymentReconciler) checkMoveWrite(ctx context.Context, id string, replacesPod bool) error {
 	moves, err := d.store.Journal.ListOperationsByKind(ctx, "migrate-user", "pending", "running")
 	if err != nil {
 		return err
@@ -66,7 +66,7 @@ func (d *deploymentReconciler) holdPending(ctx context.Context, root platformsta
 	last.since = now
 	pending[id] = last
 	if root.GatewayClass == "shared" {
-		if err := d.checkSharedWrite(ctx, id, false); err != nil {
+		if err := d.checkMoveWrite(ctx, id, false); err != nil {
 			return true, err
 		}
 	}

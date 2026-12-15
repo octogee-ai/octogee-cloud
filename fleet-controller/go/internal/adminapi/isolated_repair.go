@@ -141,7 +141,7 @@ func (q isolatedRepair) park(ctx context.Context, deps *ServerDeps, dry bool) (b
 		}
 		parked := false
 		err := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "isolated-gateway.park", ReadOnly: dry}, func(tx *platformstate.Store) error {
-			if err := checkPlacementOwner(ctx, tx, q.controller); err != nil {
+			if err := checkClientPlacement(ctx, tx); err != nil {
 				return err
 			}
 			owner, err := tx.Users.Get(ctx, q.uid)
@@ -162,7 +162,7 @@ func (q isolatedRepair) park(ctx context.Context, deps *ServerDeps, dry bool) (b
 				if readErr != nil {
 					return readErr
 				}
-				if q.controller || op != nil && op.Output["sharedMoveVersion"] == "1" {
+				if op != nil && op.Output["sharedMoveVersion"] == "1" {
 					parked, err = q.requestRollbackPark(ctx, tx, owner, root, now, dry)
 					return err
 				}
@@ -190,7 +190,7 @@ func (q isolatedRepair) park(ctx context.Context, deps *ServerDeps, dry bool) (b
 // recovery custody and allocation after the external pod observation.
 func (q isolatedRepair) recoveryFence(ctx context.Context, deps *ServerDeps, dry, complete bool) error {
 	return deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "placement-policy.recovery", ReadOnly: dry}, func(tx *platformstate.Store) error {
-		if err := checkPlacementOwner(ctx, tx, q.controller); err != nil {
+		if err := checkClientPlacement(ctx, tx); err != nil {
 			return err
 		}
 		root, err := tx.Gateways.GetRoot(ctx, q.target)
