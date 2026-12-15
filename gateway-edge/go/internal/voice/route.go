@@ -301,7 +301,15 @@ func runVoiceConnection(
 			if nid := nts.BoundNativeSessionID(); nid != "" {
 				entries, trunc := nts.Archive()
 				if len(entries) > 0 {
-					_, _ = broker.ArchiveCall(context.Background(), redeemed.VoiceGrant, nid, entries, trunc)
+					post, err := broker.ArchiveCall(context.Background(), redeemed.VoiceGrant, nid, entries, trunc)
+					switch {
+					case err != nil:
+						cfg.Log("voice archive failed", map[string]any{"error": strings.ReplaceAll(err.Error(), redeemed.VoiceGrant, "[redacted]")})
+					case post == nil || post.ChannelID != redeemed.ChannelID || post.ThreadRootPostID != redeemed.ThreadRootPostID:
+						cfg.Log("voice archive failed", map[string]any{"error": "Voice archive returned a different conversation"})
+					default:
+						cfg.Log("voice archive posted", map[string]any{"postId": post.PostID})
+					}
 				}
 			}
 		} else if sess != nil {
