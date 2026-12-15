@@ -140,7 +140,9 @@ func TestScheduleCheckpointReplacementPod(t *testing.T) {
 		s, post := setup(t)
 		s.users["u1"].ScheduleCheckpoint = map[string]any{"gatewayId": "gw1", "assignmentEpoch": 2, "observedAt": 1000000,
 			"snapshot": map[string]any{"version": 1, "operationId": "op", "agentIds": []any{writerAgent}, "jobs": []any{daily}, "scratch": []any{}}}
-		refused(t, post(1001000, 2, "p1"))
+		if r := post(1001000, 2, "p1"); r.code != 409 || r.doc["reason"] != "schedule_checkpoint_writer_unknown" {
+			t.Fatal(r)
+		}
 		accepted(t, post(1002000, 2, "p1", daily))
 		accepted(t, post(1003000, 2, "p1"))
 		if s.users["u1"].ScheduleCheckpoint["podUid"] != "p1" || len(storedJobIDs(t, s)) != 0 {
