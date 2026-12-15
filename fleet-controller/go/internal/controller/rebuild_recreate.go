@@ -22,6 +22,7 @@ var (
 	errSourceImage        = &rollbackFact{"recorded boot image for the original Builder home is unavailable; choose no other image"}
 	errSourceCreate       = &rollbackFact{"original Builder guest could not be recreated on its home disk; the rollback retries"}
 	errSourceUnrecorded   = &rollbackFact{"a guest on the original Builder home does not match this rollback's recreation; an operator must review it"}
+	errRecreatedGuestLost = &rollbackFact{"recreated Builder guest was deleted before the rollback completed; its home disk is kept detached and this rollback creates no second guest; an operator must decide"}
 )
 
 // The original name must stay vacant unless the verified replacement
@@ -59,6 +60,25 @@ func (r *rollbackRun) sourceGone(ctx context.Context) error {
 		return fmt.Errorf("%w: %w", errSourceHomeUnproven, err)
 	}
 	return nil
+}
+
+func (r *rollbackRun) recreatedLost(ctx context.Context) error {
+	c := r.Recreated()
+	if c == nil {
+		return nil
+	}
+	found, err := r.d.vm.Get(ctx, textField(c, "zone"), textField(c, "instanceName"))
+	if err != nil || found != nil {
+		return nil
+	}
+	verifier, ok := r.d.vm.(retainedHomeVerifier)
+	if !ok {
+		return errSourceHomeUnproven
+	}
+	if err := verifier.VerifyDetachedOwnerHome(ctx, r.User.Home.HomeDisk, r.User.UID); err != nil {
+		return fmt.Errorf("%w: %w", errSourceHomeUnproven, err)
+	}
+	return errRecreatedGuestLost
 }
 
 func (r *rollbackRun) recreationImage(ctx context.Context) (map[string]any, error) {

@@ -268,15 +268,46 @@ func testRollbackRecreatesSource(t *testing.T, d *deploymentReconciler, machine 
 		t.Fatal("recreated guest not adopted exactly once", machine.recreations, machine.attempts, created, vm)
 	}
 
+	guest := machine.recreated
+	lost := func(phase string) {
+		t.Helper()
+		machine.recreated, machine.deleted = nil, guest.Name
+		for range 3 {
+			*at = at.Add(10 * time.Minute)
+			check(db.Journal.PatchOperation(ctx, id, map[string]any{"nextAttemptAt": platformstate.Clear}, opFence(*read())))
+			_ = d.operationTick(ctx)
+		}
+		history, _ := read().Output["retryHistory"].([]any)
+		last, _ := history[len(history)-1].(map[string]any)
+		if last["error"] != errRecreatedGuestLost.Error() || read().Status != "running" || receipt()["phase"] != phase || machine.recreations != 1 || machine.attempts != 1 || registry(source).VM["instanceId"] != "71599" {
+			t.Fatalf("%s: deleted recreated guest gave %v, phase %v, %d creations", phase, last["error"], receipt()["phase"], machine.attempts)
+		}
+		machine.homeAttached = true
+		check(db.Journal.PatchOperation(ctx, id, map[string]any{"nextAttemptAt": platformstate.Clear}, opFence(*read())))
+		if err := step(); !errors.Is(err, errSourceHomeUnproven) || machine.attempts != 1 {
+			t.Fatal(phase, ": attached home not reported", err)
+		}
+		machine.homeAttached, machine.recreated, machine.deleted = false, guest, ""
+		check(db.Journal.PatchOperation(ctx, id, map[string]any{"nextAttemptAt": platformstate.Clear}, opFence(*read())))
+	}
+	lost("target-excluded")
+
 	resumes := machine.schedulerResumes
 	if err := step(); !errors.Is(err, errRebuildAck) {
 		t.Fatal("served the recreated guest before it reported ready", err)
 	}
-	check(db.FleetRegistry.Patch(ctx, source, map[string]any{"vmImages": map[string]any{"instanceId": "71599", "observedAt": at.UnixMilli(), "containers": checks}, "heartbeat": map[string]any{"startedAt": at.UnixMilli(), "lastHeartbeatAt": at.UnixMilli(), "status": "ready", "mountedCustomers": []string{slug}}}, nil))
+	ready := func() {
+		check(db.FleetRegistry.Patch(ctx, source, map[string]any{"vmImages": map[string]any{"instanceId": "71599", "observedAt": at.UnixMilli(), "containers": checks}, "heartbeat": map[string]any{"startedAt": at.UnixMilli(), "lastHeartbeatAt": at.UnixMilli(), "status": "ready", "mountedCustomers": []string{slug}}}, nil))
+	}
+	ready()
 	for _, phase := range []string{"scheduler-resumed", "ingress-resumed", "complete"} {
 		check(step())
 		if receipt()["phase"] != phase {
 			t.Fatal(phase)
+		}
+		if phase == "scheduler-resumed" {
+			lost(phase)
+			ready()
 		}
 	}
 

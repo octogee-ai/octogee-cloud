@@ -493,7 +493,7 @@ type candidateMachine struct {
 	getErr, createErr                       error
 	clock                                   *time.Time
 	recreated                               *compute.VmDescription
-	recreatedHome                           string
+	recreatedHome, deleted                  string
 	recreatedDisks                          compute.GuestDisks
 	recreations, attempts, schedulerResumes int
 	afterCreate                             func()
@@ -514,6 +514,9 @@ func (m *candidateMachine) Get(ctx context.Context, zone, name string) (*compute
 	if name == "original" {
 		vm := m.source
 		return &vm, nil
+	}
+	if name == m.deleted {
+		return nil, nil
 	}
 	if m.recreated != nil && name == m.recreated.Name {
 		vm := *m.recreated
