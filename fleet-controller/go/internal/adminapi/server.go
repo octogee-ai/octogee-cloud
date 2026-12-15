@@ -228,10 +228,6 @@ func NewServer(deps ServerDeps) *Server {
 	adminMux.HandleFunc("GET /operations/{id}/rollback-durable-rebuild", handleRollbackRebuild(&deps))
 	adminMux.HandleFunc("POST /operations/{id}/rollback-durable-rebuild", handleRollbackRebuild(&deps))
 	adminMux.HandleFunc("POST /operations/{id}/retarget-shared-rebuild", handleRetargetSharedRebuild(&deps))
-	adminMux.HandleFunc("POST /operations/{id}/maintain-held-shared/{action}", handleOperationAction(&deps, "maintain-held-shared", true))
-	adminMux.HandleFunc("POST /operations/{id}/held-native-offline/{phase}", handleOperationAction(&deps, "held-native-offline", true))
-	adminMux.HandleFunc("POST /operations/{id}/reconcile-held-native-source", handleOperationAction(&deps, "reconcile-held-native-source", true))
-	adminMux.HandleFunc("POST /operations/{id}/hold-native-return-for-shared-drain", handleOperationAction(&deps, "hold-native-return-for-shared-drain", true))
 
 	adminMux.HandleFunc("POST /users/{uid}/durable-rebuild/environment", handleEnvironmentRebuild(&deps))
 	adminMux.HandleFunc("POST /users/{uid}/durable-rebuild/wake", handlePinnedWake(&deps))
