@@ -379,6 +379,7 @@ func TestPostgresCommittedMoveWithAnUnstartableGuest(t *testing.T) {
 		returning bool
 	}{{"return", true}, {"activation", false}} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			c := newCommittedGuestMove(t, tc.returning)
 			sm := c.commitThenStop(t)
 			failing := &unstartableWarmVM{warmVM: c.vm}
