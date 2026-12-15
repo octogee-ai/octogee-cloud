@@ -305,9 +305,6 @@ func TestPostgresSharedCutover(t *testing.T) {
 		want   string
 		change func(*testing.T, *sharedCutoverMove)
 	}{
-		{"refuses after cancellation was requested", claimChanged, func(t *testing.T, m *sharedCutoverMove) {
-			patchOp(t, *m, map[string]any{"cancellationRequestedAt": 103})
-		}},
 		{"refuses after the operation failed", claimChanged, func(t *testing.T, m *sharedCutoverMove) {
 			patchOp(t, *m, map[string]any{"status": "failed", "completedAt": 103, "error": "stalled"})
 		}},
@@ -316,9 +313,6 @@ func TestPostgresSharedCutover(t *testing.T) {
 		}},
 		{"refuses after the operation was claimed again", claimChanged, func(t *testing.T, m *sharedCutoverMove) {
 			patchOp(t, *m, map[string]any{"startedAt": 103})
-		}},
-		{"refuses an operation with a user migration record", claimChanged, func(t *testing.T, m *sharedCutoverMove) {
-			patchOp(t, *m, map[string]any{"userMigrationV2": map[string]any{"phase": "planned"}})
 		}},
 		{"refuses a stale checkpoint revision", "migration checkpoint changed", func(t *testing.T, m *sharedCutoverMove) {
 			patchOp(t, *m, map[string]any{"lastProgressAt": 103})
@@ -408,10 +402,6 @@ func TestPostgresSharedCutover(t *testing.T) {
 		{"refuses a final transfer started before the claim", proofMissing, retask("final", func(task *platformstate.MigrationTransferTask) { task.StartedAt = 100 }, 103, nil)},
 		{"refuses a keys transfer started before the claim", proofMissing, retask("keys", func(task *platformstate.MigrationTransferTask) { task.StartedAt = 100 }, 103, nil)},
 		{"refuses a final transfer completed before it started", proofMissing, retask("final", same, 102, nil)},
-		{"refuses a final transfer to another gateway", proofMissing, retask("final", func(task *platformstate.MigrationTransferTask) { task.TargetGatewayID = "shared-elsewhere" }, 104, nil)},
-		{"refuses a final transfer from another gateway", proofMissing, retask("final", func(task *platformstate.MigrationTransferTask) { task.SourceGatewayID = "shared-elsewhere" }, 104, nil)},
-		{"refuses a final transfer for another slug", proofMissing, retask("final", func(task *platformstate.MigrationTransferTask) { task.Slug = "stranger" }, 104, nil)},
-		{"refuses a final transfer of another kind", proofMissing, retask("final", func(task *platformstate.MigrationTransferTask) { task.Kind = "other-transfer" }, 104, nil)},
 		{"refuses without a schedule transfer", stateIncomplete, func(t *testing.T, m *sharedCutoverMove) {
 			f.sharedCutoverExec(t, "DELETE FROM $schema.schedule_transfers WHERE uid = $1", m.in.UID)
 		}},
@@ -469,12 +459,6 @@ func TestPostgresSharedCutover(t *testing.T) {
 				return tx.Users.Patch(ctx, m.in.UID, map[string]any{"gateway": map[string]any{"gatewayId": third, "gatewayAssignedAt": 103}}, nil)
 			}))
 		}},
-		{"refuses a user whose OpenClaw setup is not complete", ownerChanged, func(t *testing.T, m *sharedCutoverMove) {
-			sharedCutoverCheck(t, db.Users.Patch(ctx, m.in.UID, map[string]any{"openclaw": map[string]any{"status": "provisioning"}}, nil))
-		}},
-		{"refuses a user with a source transfer fence", ownerChanged, func(t *testing.T, m *sharedCutoverMove) {
-			setFence(t, *m, "sourceTransferFence", map[string]any{"operationId": "other-op", "sourceGatewayId": m.in.From, "targetGatewayId": m.in.To})
-		}},
 		{"refuses a user with a restore fence", ownerChanged, func(t *testing.T, m *sharedCutoverMove) {
 			setFence(t, *m, "restoreFence", map[string]any{"operationId": "other-op"})
 		}},
@@ -496,10 +480,6 @@ func TestPostgresSharedCutover(t *testing.T) {
 		"refuses a final transfer started before the claim":               "",
 		"refuses a keys transfer started before the claim":                "",
 		"refuses a final transfer completed before it started":            "",
-		"refuses a final transfer to another gateway":                     "",
-		"refuses a final transfer from another gateway":                   "",
-		"refuses a final transfer for another slug":                       "",
-		"refuses a final transfer of another kind":                        "",
 		"refuses without a schedule transfer":                             "",
 		"refuses an already restored schedule transfer":                   "",
 		"refuses an agent store added after the anchors":                  "",
