@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"net/http"
@@ -159,7 +160,7 @@ func newStoppedGuestMove(t *testing.T, returning bool) *stoppedGuestMove {
 	pool, err := platformstate.NewPool(ctx, settings, "go-fleet-test")
 	m.check(err)
 	t.Cleanup(pool.Close)
-	schema := fmt.Sprintf("go_fleet_stopped_guest_%d", time.Now().UnixNano())
+	schema := "go_fleet_stopped_guest_" + strings.ToLower(rand.Text())
 	_, err = platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: schema, DeploymentTargetID: "fleet-fixture"})
 	m.check(err)
 	t.Cleanup(func() {
@@ -283,6 +284,7 @@ func newStoppedGuestMove(t *testing.T, returning bool) *stoppedGuestMove {
 }
 
 func TestPostgresMoveFromStoppedGuestDoesNotStrandTheUser(t *testing.T) {
+	t.Parallel()
 	m := newStoppedGuestMove(t, true)
 	ctx, db := m.ctx, m.db
 	m.guest.state.Status = "TERMINATED"
@@ -376,6 +378,7 @@ func TestPostgresQuiescedGuestRestartsInPlaceForItsMove(t *testing.T) {
 }
 
 func TestPostgresStoppedGuestRestartFailureParksItsMove(t *testing.T) {
+	t.Parallel()
 	m := newStoppedGuestMove(t, true)
 	m.quiesce()
 	failing := &failingStartVM{testVM: *m.guest}

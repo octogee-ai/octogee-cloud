@@ -24,24 +24,32 @@ var (
 	errSourceUnrecorded   = &rollbackFact{"a guest on the original Builder home does not match this rollback's recreation; an operator must review it"}
 )
 
-func (r *rollbackRun) adoptable(vm *compute.VmDescription) bool {
-	plan := nestedMap(r.Receipt, "sourceRecreation")
-	created, err := time.Parse(time.RFC3339Nano, vm.CreationTimestamp)
-	return plan["phase"] == "creating" && err == nil && created.UnixMilli() >= number(plan["requestedAt"]) && vm.ID != r.Op.Input["sourceInstanceId"] &&
-		vm.Metadata["gateway-id"] == r.Source.Root.GatewayID && vm.Metadata["octogee-owner-uid"] == r.User.UID
+// The original name must stay vacant unless the verified replacement
+// itself occupies it. A legacy guest may have had a different name.
+func (r *rollbackRun) checkSourceName(ctx context.Context, replacement *compute.VmDescription) error {
+	vm := r.Source.Runtime.VM
+	zone, name := textField(vm, "zone"), textField(vm, "instanceName")
+	found, err := r.d.vm.Get(ctx, zone, name)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errSourceUnreadable, err)
+	}
+	if replacement != nil && replacement.Name == name && replacement.Zone == zone {
+		if found == nil || found.Name != name || found.Zone != zone || found.ID != replacement.ID ||
+			found.Metadata["gateway-id"] != r.Source.Root.GatewayID || found.Metadata["octogee-owner-uid"] != r.User.UID {
+			return errSourceNameHeld
+		}
+	} else if found != nil {
+		return errSourceNameHeld
+	}
+	return nil
 }
 
 func (r *rollbackRun) sourceGone(ctx context.Context) error {
 	if r.Phase != "armed" && r.Phase != "target-excluded" || r.Recreated() != nil {
 		return errRebuildOwner
 	}
-	vm := r.Source.Runtime.VM
-	found, err := r.d.vm.Get(ctx, textField(vm, "zone"), textField(vm, "instanceName"))
-	if err != nil {
-		return fmt.Errorf("%w: %w", errSourceUnreadable, err)
-	}
-	if found != nil && !r.adoptable(found) {
-		return errSourceNameHeld
+	if err := r.checkSourceName(ctx, nil); err != nil {
+		return err
 	}
 	verifier, ok := r.d.vm.(retainedHomeVerifier)
 	if !ok {
@@ -88,7 +96,7 @@ func (r *rollbackRun) recordRecreation(ctx context.Context, tx *platformstate.St
 
 func (r *rollbackRun) recreate(ctx context.Context) error {
 	plan := nestedMap(r.Receipt, "sourceRecreation")
-	if plan == nil {
+	if r.Receipt["sourceRecreation"] == nil {
 		image, err := r.recreationImage(ctx)
 		if err != nil {
 			return err
@@ -96,6 +104,11 @@ func (r *rollbackRun) recreate(ctx context.Context) error {
 		return r.tx(ctx, func(tx *platformstate.Store) error {
 			return r.recordRecreation(ctx, tx, map[string]any{"phase": "creating", "requestedAt": r.d.now().UnixMilli(), "homeDiskId": r.Disks["sourceHomeDiskId"], "image": image})
 		})
+	}
+	requested := number(plan["requestedAt"])
+	if r.Phase != "target-excluded" || plan["phase"] != "creating" || requested <= 0 ||
+		requested < number(nestedMap(r.Receipt, "targetExclusion")["observedAt"]) || plan["homeDiskId"] != r.User.Home.HomeDisk["id"] {
+		return errRebuildOwner
 	}
 	pin := nestedMap(plan, "image")
 	image, err := r.d.vm.ReadImage(ctx, textField(pin, "project"), textField(pin, "name"))
@@ -115,7 +128,7 @@ func (r *rollbackRun) recreate(ctx context.Context) error {
 		return err
 	}
 	check := func() error {
-		if err := r.current(ctx); err != nil {
+		if err := r.stopped(ctx); err != nil {
 			return err
 		}
 		return r.sourceGone(ctx)
@@ -126,8 +139,20 @@ func (r *rollbackRun) recreate(ctx context.Context) error {
 	}
 	created, e1 := time.Parse(time.RFC3339Nano, vm.CreationTimestamp)
 	started, e2 := time.Parse(time.RFC3339Nano, vm.LastStartTimestamp)
-	if e1 != nil || e2 != nil || created.UnixMilli() < number(plan["requestedAt"]) || !guestID.MatchString(disks.BootDiskID) {
+	if e1 != nil || e2 != nil || created.UnixMilli() < requested || started.Before(created) ||
+		vm.ID == r.Op.Input["sourceInstanceId"] || vm.ID == r.Op.Input["targetInstanceId"] || !guestID.MatchString(disks.BootDiskID) {
 		return errSourceUnrecorded
+	}
+	for _, key := range []string{"sourceBootDiskId", "sourceHomeDiskId", "targetBootDiskId", "targetHomeDiskId"} {
+		if disks.BootDiskID == r.Disks[key] {
+			return errSourceUnrecorded
+		}
+	}
+	if err := r.checkSourceName(ctx, vm); err != nil {
+		return err
+	}
+	if err := r.stopped(ctx); err != nil {
+		return err
 	}
 	return r.tx(ctx, func(tx *platformstate.Store) error {
 		if !reflect.DeepEqual(nestedMap(r.Receipt, "sourceRecreation"), plan) {
