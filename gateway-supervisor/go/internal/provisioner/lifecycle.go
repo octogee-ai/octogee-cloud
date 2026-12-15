@@ -1722,7 +1722,7 @@ func (l *LifecycleService) applyRuntimeMountConfigPatch(ctx context.Context, sna
 	stage = "config"
 	githubAgents := map[string]string{}
 	for _, pa := range snap.ProjectAgents {
-		if !pa.GithubBacked || !pa.Active() {
+		if !l.Isolated || !pa.GithubBacked || !pa.Active() {
 			continue
 		}
 		checkout := ""

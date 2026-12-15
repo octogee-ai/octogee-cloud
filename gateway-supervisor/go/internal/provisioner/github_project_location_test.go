@@ -3,7 +3,11 @@ package provisioner
 import (
 	"context"
 	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/prebootconfig"
 )
 
 type projectLocationRPC struct {
@@ -69,5 +73,47 @@ func TestGithubProjectAgentWorkingDirectory(t *testing.T) {
 		if _, set := entries[1]["cwd"]; set {
 			t.Errorf("%s: a project agent that is not GitHub-backed got a cwd", tc.name)
 		}
+	}
+}
+
+func (r *projectLocationRPC) AgentsCreate(_ context.Context, in map[string]any) (string, error) {
+	name, _ := in["name"].(string)
+	return name, nil
+}
+
+func TestSharedMountLeavesAGithubProjectAgentWhereItIs(t *testing.T) {
+	lookup := projectAgentRepoServer(t, map[string]string{"app1/AGENTS.md": "guide", "app1/IDENTITY.md": "identity"}, http.StatusOK)
+	rpc := &projectLocationRPC{current: map[string]any{"agents": map[string]any{
+		"defaults": map[string]any{"cwd": "/srv/default"},
+		"entries": map[string]any{
+			"octogee-alice-coach":           map[string]any{},
+			"octogee-alice-proj-app1-coach": map[string]any{"sandbox": map[string]any{"mode": "all"}},
+		},
+	}}}
+	l, snap, _ := githubAgentMount(t, lookup, rpc)
+	l.Isolated = false
+	state, err := filepath.EvalSymlinks(l.OpenClawDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.OpenClawDir, l.CustomersDir, l.AgentsDir = state, filepath.Join(state, "customers"), filepath.Join(state, "agents")
+	l.OpenClawConfig = filepath.Join(state, "openclaw.json")
+	if err := os.WriteFile(l.OpenClawConfig, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	l.mountProfiles = prebootconfig.BrokerProfileSweepOptions{
+		AgentsDir:     l.AgentsDir,
+		ReadAuthStore: func(context.Context, string) (map[string]any, error) { return map[string]any{}, nil },
+		SecretsApply:  func(context.Context, prebootconfig.OpenClawSecretsPlan) error { return nil },
+	}
+	if err := l.applyUserMountConfigPatch(t.Context(), snap); err != nil {
+		t.Fatal(err)
+	}
+	entry := asMap(asMap(asMap(asMap(rpc.patch)["agents"])["entries"])["octogee-alice-proj-app1-coach"])
+	if cwd, set := entry["cwd"]; set {
+		t.Errorf("shared project agent cwd = %v, want it left as it is", cwd)
+	}
+	if sandbox, set := entry["sandbox"]; set {
+		t.Errorf("shared project agent sandbox = %v, want it left as it is", sandbox)
 	}
 }
