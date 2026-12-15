@@ -13,11 +13,19 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/surgeopenclaw"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfiglease"
 )
 
 func TestRetainedBuilderPreCopy(t *testing.T) {
+	testRetainedBuilderPreCopy(t, false)
+}
+func TestRetainedBuilderAgent(t *testing.T) {
+	testRetainedBuilderPreCopy(t, true)
+}
+
+func testRetainedBuilderPreCopy(t *testing.T, withAnchor bool) {
 	ctx := t.Context()
 	check := func(err error) {
 		t.Helper()
@@ -112,6 +120,36 @@ func TestRetainedBuilderPreCopy(t *testing.T) {
 	claim.roster.Anchors = []fleetbroker.AgentAnchor{{AgentID: "octogee-alice-coach"}}
 	claim.roster.Migration = &fleetbroker.AgentAnchorMigration{MigrationID: scope.migration, SourceGatewayID: "shared-a", ClaimStartedAt: 123}
 	current := func(ctx context.Context) error { return ctx.Err() }
+	const catalog = "agents/octogee-alice-coach/agent/models.json"
+	const session = "agents/octogee-alice-coach/sessions/history.jsonl"
+	filePath := runtimerestore.AgentStorePath(root, claim.roster.Anchors[0].AgentID)
+	if withAnchor {
+		plan, orig, _ := anchorTransferFixture(t)
+		claim.roster.Anchors = plan.Anchors
+		m.finalCandidate.ops = plan.Ops
+		write(root, catalog, `{"providers":{}}`)
+		write(root, session, "old-session")
+		anchor, err := os.ReadFile(runtimerestore.AgentStorePath(orig, plan.Anchors[0].AgentID))
+		check(err)
+		check(os.WriteFile(filePath, anchor, 0600))
+	}
+	verifyAgent := func(base string) {
+		t.Helper()
+		if !withAnchor {
+			return
+		}
+		data, err := os.ReadFile(filepath.Join(base, session))
+		check(err)
+		if string(data) != "old-session" {
+			t.Fatal("lost former agent history")
+		}
+		a := claim.roster.Anchors[0]
+		old, err := m.finalCandidate.ops.ReadPostgresAgentAnchor(ctx, runtimerestore.AgentStorePath(base, a.AgentID))
+		check(err)
+		if old == nil || old.StoreID != a.StoreID || old.Schema != a.Schema {
+			t.Fatal("original anchor changed")
+		}
+	}
 	for _, rollback := range []bool{true, false} {
 		landing, err := os.MkdirTemp(root, ".migration-landing-")
 		check(err)
@@ -123,16 +161,42 @@ func TestRetainedBuilderPreCopy(t *testing.T) {
 			t.Fatal("allowed changed source")
 		}
 		claim.roster.Migration.SourceGatewayID = "shared-a"
+		if withAnchor {
+			a := &claim.roster.Anchors[0]
+			schema := a.Schema
+			a.Schema = "different"
+			if _, err := m.newPublication(ctx, scope, claim, landing, current); err == nil {
+				t.Fatal("accepted mismatched agent")
+			}
+			a.Schema = schema
+			check(os.WriteFile(filePath+"-wal", []byte("busy"), 0600))
+			if _, err := m.newPublication(ctx, scope, claim, landing, current); err == nil {
+				t.Fatal("accepted active writer")
+			}
+			check(os.Remove(filePath + "-wal"))
+			verifyAgent(root)
+		}
 		tx, err := m.newPublication(ctx, scope, claim, landing, current)
-		check(err)
+		if err != nil {
+			t.Fatalf("publication failed %q: %v", diag, err)
+		}
 		check(tx.install(ctx))
 		verify(root, "final")
 		if rollback {
 			check(tx.rollback(ctx))
 			verify(root, "original")
+			verifyAgent(root)
 			continue
 		}
 		check(tx.mark("mounted"))
+		if withAnchor {
+			previous := filepath.Join(tx.dir, "previous")
+			write(previous, session, "changed")
+			if _, err := m.pendingPublication(ctx, scope, claim, current); err == nil {
+				t.Fatal("accepted drift in previous agent after restart")
+			}
+			write(previous, session, "old-session")
+		}
 		tx, err = m.pendingPublication(ctx, scope, claim, current)
 		check(err)
 		check(tx.finishFiles(ctx))
@@ -146,5 +210,6 @@ func TestRetainedBuilderPreCopy(t *testing.T) {
 			t.Fatalf("backups: %d", len(backups))
 		}
 		verify(filepath.Join(backups[0], "previous"), "original")
+		verifyAgent(filepath.Join(backups[0], "previous"))
 	}
 }
