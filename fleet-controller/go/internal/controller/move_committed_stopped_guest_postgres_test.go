@@ -258,6 +258,14 @@ func TestPostgresCommittedReturnFinishesAfterItsGuestStops(t *testing.T) {
 	if end.op.Status != "succeeded" || end.served != c.shared {
 		t.Fatalf("a committed return whose guest stopped never finished: %s at %v", end.op.Status, lastStep(end.op))
 	}
+	root, err := c.db.Gateways.GetRoot(c.ctx, c.iso)
+	c.check(err)
+	if c.vm.state.Status != "SUSPENDED" || root.DesiredStatus != "paused" || rt.VMHome["returnOperationId"] != nil {
+		t.Fatalf("the restarted source was not parked: %s %s %v", c.vm.state.Status, root.DesiredStatus, rt.VMHome)
+	}
+	if c.sends["unmount@"+c.guestIP()] != 1 || c.sends["scheduler-retire@"+c.guestIP()] != 1 || c.sends["resume@"+c.guestIP()] != 0 {
+		t.Fatalf("the restarted source was not retired once without resuming: %v", c.sends)
+	}
 	if end.restarts != 1 || c.vm.state.ID != "123" {
 		t.Fatalf("expected one in-place restart, got %d", end.restarts)
 	}
@@ -299,6 +307,90 @@ func TestPostgresGuestMoveFinishesWhileItsGuestRuns(t *testing.T) {
 			end := c.drive(c.move(), 2*time.Hour)
 			if end.op.Status != "succeeded" || end.served != tc.served || end.restarts != 0 {
 				t.Fatalf("the move did not finish: %s at %v, served on %q, %v", end.op.Status, lastStep(end.op), end.served, end.lastErr)
+			}
+		})
+	}
+}
+
+func TestPostgresCommittedMoveStillRefusesOtherRestarts(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		returning bool
+		change    func(c *committedGuestMove)
+	}{
+		{"operator stop", false, func(c *committedGuestMove) {
+			rt, err := c.db.FleetRegistry.Get(c.ctx, c.iso)
+			c.check(err)
+			vm := map[string]any{}
+			for k, v := range rt.VM {
+				vm[k] = v
+			}
+			vm["status"], vm["stopReason"] = "TERMINATED", "operator"
+			c.check(c.db.FleetRegistry.Patch(c.ctx, c.iso, map[string]any{"vm": vm}, nil))
+		}},
+		{"another operation", false, func(c *committedGuestMove) {
+			c.check(c.db.Journal.CreateOperation(c.ctx, map[string]any{"id": "pending-stop", "status": "pending", "kind": "gateway-vm", "createdAt": 1, "gatewayId": c.iso, "input": map[string]any{"gatewayId": c.iso, "action": "stop"}, "steps": []any{}}))
+		}},
+		{"parked guest", false, func(c *committedGuestMove) {
+			c.check(c.db.Gateways.PatchRoot(c.ctx, c.iso, map[string]any{"desiredStatus": "paused"}, nil))
+		}},
+		{"retired guest", false, func(c *committedGuestMove) {
+			c.check(c.db.Gateways.PatchRoot(c.ctx, c.iso, map[string]any{"desiredStatus": "retired"}, nil))
+		}},
+		{"return past its checkpoint", true, func(c *committedGuestMove) {
+			rt, err := c.db.FleetRegistry.Get(c.ctx, c.iso)
+			c.check(err)
+			home := map[string]any{}
+			for k, v := range rt.VMHome {
+				home[k] = v
+			}
+			home["checkpointAcknowledgedAt"] = home["checkpointRequestedAt"]
+			home["lastCheckpoint"] = map[string]any{"name": "home", "instanceId": "123", "completedAt": c.clock.UnixMilli()}
+			c.check(c.db.FleetRegistry.Patch(c.ctx, c.iso, map[string]any{"vmHome": home}, nil))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCommittedGuestMove(t, tc.returning)
+			c.commitThenStop(t)
+			tc.change(c)
+			*c.clock = c.clock.Add(time.Minute)
+			_ = c.observe()
+			if c.vm.writes != 0 || c.vm.state.Status != "TERMINATED" {
+				t.Fatalf("restarted the guest: %d starts, %s", c.vm.writes, c.vm.state.Status)
+			}
+		})
+	}
+}
+
+type unstartableWarmVM struct {
+	*warmVM
+	starts int
+}
+
+func (v *unstartableWarmVM) Start(context.Context, string, string) error {
+	v.starts++
+	return errors.New("ZONE_RESOURCE_POOL_EXHAUSTED")
+}
+
+func TestPostgresCommittedMoveWithAnUnstartableGuest(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		returning bool
+	}{{"return", true}, {"activation", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCommittedGuestMove(t, tc.returning)
+			sm := c.commitThenStop(t)
+			failing := &unstartableWarmVM{warmVM: c.vm}
+			c.d.vm = failing
+			end := c.drive(sm, 6*time.Hour)
+			rt, err := c.db.FleetRegistry.Get(c.ctx, c.iso)
+			c.check(err)
+			t.Logf("after 6h: %s at %v, parked %v waitingOn %v; %d start attempts; registry %v/%v; observe %v", end.op.Status, lastStep(end.op), end.op.StallPark != nil, value(end.op.WaitingOn), failing.starts, rt.VM["status"], rt.VM["stopReason"], end.observed)
+			if rt.VM["status"] != "TERMINATED" || rt.VM["stopReason"] != "preempted" || end.observed == nil || !strings.Contains(end.observed.Error(), "ZONE_RESOURCE_POOL_EXHAUSTED") || failing.starts > 6*60+1 {
+				t.Fatalf("the failing restart was hidden or unbounded: %v %v", rt.VM, end.observed)
+			}
+			if !tc.returning && (end.op.StallPark == nil || value(end.op.WaitingOn) == "") {
+				t.Fatalf("the committed activation was not parked for an operator: %+v", end.op)
 			}
 		})
 	}
