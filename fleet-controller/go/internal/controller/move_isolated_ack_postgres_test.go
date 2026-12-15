@@ -31,6 +31,8 @@ type isolatedActivation struct {
 	pods        map[string]string
 	client      *surge.SurgeRuntimeClient
 	clock       time.Time
+	stopOnAck   bool
+	stopAt      string
 	failOnceAck bool
 }
 
@@ -140,6 +142,17 @@ func (a *isolatedActivation) move(worker string, target surge.SurgePod) migratio
 		Target: target,
 		CheckPair: func(_ context.Context, s migration.MoveState) error {
 			acked := s.Operation.SchedulerHandoff["builderAcknowledgment"] != nil && s.Operation.CutoverCommittedAt == nil
+			if acked && a.stopOnAck {
+				a.stopOnAck = false
+				return errStopMove
+			}
+			if n := len(s.Operation.Steps); a.stopAt != "" && n > 0 {
+				last, _ := s.Operation.Steps[n-1].(map[string]any)
+				if last["name"] == a.stopAt && last["status"] == "running" {
+					a.stopAt = ""
+					return errStopMove
+				}
+			}
 			if acked && a.failOnceAck {
 				a.failOnceAck = false
 				return errors.New("lost endpoint observation")
@@ -255,4 +268,69 @@ func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
 		}
 	})
 
+	for i, tc := range []struct {
+		name, stopAt string
+		target       surge.SurgePod
+	}{
+		{"pod replaced after it acknowledged", "", isolatedPod("dst-2", "10.0.0.4")},
+		{"gateway container restarted after it acknowledged", "", surge.SurgePod{UID: "dst", Name: "dst", PodIP: "10.0.0.2", GatewayContainerID: "dst-gw-2", EdgeContainerID: "dst-edge", Ready: true, GatewayContainerRunning: true}},
+		{"pod replaced after the source quiesced", "final-sync-state", isolatedPod("dst-2", "10.0.0.4")},
+	} {
+		t.Run("an activation whose isolated target "+tc.name+" ends with the user served", func(t *testing.T) {
+			a := newIsolatedActivation(t, db, 2+i)
+			d := &deploymentReconciler{store: db, now: a.now}
+			metrics := adminapi.NewMetricsRegistry()
+			a.stopOnAck, a.stopAt = tc.stopAt == "", tc.stopAt
+			if err := a.tick(d, a.move("fleet", isolatedPod("dst", "10.0.0.2"))); !errors.Is(err, errStopMove) {
+				t.Fatal("the move did not reach the stop", err)
+			}
+			if (a.load().SchedulerHandoff["builderAcknowledgment"] != nil) != (tc.stopAt == "") {
+				t.Fatal("unexpected acknowledgment state")
+			}
+			if row, err := db.Gateways.GetAssignment(ctx, a.from, a.uid); err != nil || row == nil || row.State != "quiescing" {
+				t.Fatal("the source was not quiesced", row, err)
+			}
+			replaced := a.move("fleet", tc.target)
+			srv := adminapi.NewServer(adminapi.ServerDeps{Store: db, Now: a.now,
+				Identity: adminapi.IdentityProviderFunc{Fn: func(context.Context, string) (adminapi.VerifiedIdentity, error) {
+					return adminapi.VerifiedIdentity{OwnerID: "fixture", Operator: true, OperatorOnly: true}, nil
+				}}})
+			defer func() { check(srv.Shutdown(ctx)) }()
+			resumed := 0
+			var last error
+			deadline := a.clock.Add(6 * time.Hour)
+			for a.clock.Before(deadline) {
+				if err := a.tick(d, replaced); err != nil {
+					last = err
+				}
+				check(d.observeStalls(ctx, metrics))
+				_, err := loops.RunStuckOpReaperTick(ctx, loops.ReaperDeps{Store: db, Now: a.now})
+				check(err)
+				op := a.load()
+				if op.Status != "running" {
+					break
+				}
+				if op.StallPark != nil && op.StallPark["resumedAt"] == nil {
+					req := httptest.NewRequest("POST", "/api/admin/operations/"+a.id+"/resume-parked", strings.NewReader(`{"reason":"fixture"}`))
+					req.Header.Set("Authorization", "Bearer fixture")
+					req.Header.Set("Content-Type", "application/json")
+					out := httptest.NewRecorder()
+					srv.Handler().ServeHTTP(out, req)
+					if out.Code != http.StatusAccepted {
+						t.Fatal("resume", out.Code, out.Body.String())
+					}
+					resumed++
+				}
+				a.clock = a.clock.Add(time.Minute)
+			}
+			op := a.load()
+			gw, served := a.served()
+			user, err := db.Users.Get(ctx, a.uid)
+			check(err)
+			t.Logf("after 6h: status=%s parked=%v resumed=%d lastError=%v served=%v on %q migrationFence=%v finalSends=%d", op.Status, op.StallPark != nil, resumed, last, served, gw, user.Fences.Migration["state"], a.sends["finish-rsync-import-final"])
+			if op.Status == "running" || !served {
+				t.Fatal("the activation never ended and the user is not served")
+			}
+		})
+	}
 }
