@@ -61,7 +61,7 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 	if err != nil {
 		return state, err
 	}
-	if user == nil || user.Slug == nil || *user.Slug != req.Slug || user.Gateway == nil || user.OpenClaw.Status != "complete" || user.Fences.RestoreFence != nil || user.Fences.SourceTransferFence != nil || user.Fences.ComputerRecovery != nil || user.Fences.RuntimeReset != nil || user.AccountLifecycle != nil && user.AccountLifecycle.Status != "active" {
+	if user == nil || user.Slug == nil || *user.Slug != req.Slug || user.Gateway == nil || user.OpenClaw.Status != "complete" || user.Fences.RestoreFence != nil || user.Fences.SourceTransferFence != nil || user.Fences.ComputerRecovery != nil || user.Fences.RuntimeResetPending() || user.AccountLifecycle != nil && user.AccountLifecycle.Status != "active" {
 		return state, errScope
 	}
 	state.User = *user

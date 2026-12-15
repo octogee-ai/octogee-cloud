@@ -49,8 +49,10 @@ func (p placementRequest) eligible(u *platformstate.PlatformUserRecord) error {
 	switch {
 	case f.RestoreFence != nil:
 		return p.refuse("restore-in-progress", "restore in progress for this user")
-	case f.SourceTransferFence != nil || f.ComputerRecovery != nil || f.RuntimeReset != nil:
+	case f.SourceTransferFence != nil || f.ComputerRecovery != nil:
 		return p.refuse("source-transfer-in-progress", "source transfer in progress for this user")
+	case f.RuntimeResetPending():
+		return p.refuse("runtime-reset-pending", "the gateway has not acknowledged this user's runtime reset")
 	case f.Migration != nil:
 		return p.refuse("migration-in-progress", "migration "+asString(f.Migration["operationId"])+" is in progress for this user")
 	case !u.Admitted:

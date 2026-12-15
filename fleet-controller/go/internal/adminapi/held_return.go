@@ -82,7 +82,7 @@ func (s heldScope) custody(ctx context.Context, tx *platformstate.Store, op *pla
 	if err != nil {
 		return nil, err
 	}
-	if u == nil || u.Gateway == nil || u.Gateway.GatewayID != s.from || ptrStringValue(u.Slug) != slug || u.Fences.RuntimeReset != nil || u.Fences.ComputerRecovery != nil || u.Fences.SourceTransferFence != nil || u.Fences.RestoreFence != nil || u.Fences.PendingNativeSchedulerRetirement != nil {
+	if u == nil || u.Gateway == nil || u.Gateway.GatewayID != s.from || ptrStringValue(u.Slug) != slug || u.Fences.RuntimeResetPending() || u.Fences.ComputerRecovery != nil || u.Fences.SourceTransferFence != nil || u.Fences.RestoreFence != nil || u.Fences.PendingNativeSchedulerRetirement != nil {
 		return nil, invalid
 	}
 	marker, lease := u.Fences.Migration, u.ActivationLease

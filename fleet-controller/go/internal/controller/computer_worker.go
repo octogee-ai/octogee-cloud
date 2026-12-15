@@ -76,7 +76,7 @@ func (c *computerChange) guard(ctx context.Context, write computerWrite) error {
 		if e != nil {
 			return e
 		}
-		if u == nil || u.AccountLifecycle != nil && u.AccountLifecycle.Status != "active" || len(u.Home.HomeErasure) > 0 || u.Fences.Migration != nil || u.Fences.RuntimeReset != nil || u.Fences.SourceTransferFence != nil || u.Fences.RestoreFence != nil {
+		if u == nil || u.AccountLifecycle != nil && u.AccountLifecycle.Status != "active" || len(u.Home.HomeErasure) > 0 || u.Fences.Migration != nil || u.Fences.RuntimeResetPending() || u.Fences.SourceTransferFence != nil || u.Fences.RestoreFence != nil {
 			return errComputerChanged
 		}
 		if !adminapi.ValidRebuildDisk(u.Home.HomeDisk) || u.Home.HomeDisk["projectId"] != c.d.env["GATEWAY_COMPUTE_PROJECT_ID"] {

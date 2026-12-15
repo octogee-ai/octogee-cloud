@@ -106,7 +106,7 @@ func (q missingSource) apply(ctx context.Context, tx *platformstate.Store, now i
 	if e != nil {
 		return nil, e
 	}
-	if u == nil || u.Gateway == nil || ptrStringValue(u.Slug) != q.slug || u.Fences.RestoreFence != nil || u.Fences.SourceTransferFence != nil || u.Fences.RuntimeReset != nil || u.Fences.ComputerRecovery != nil {
+	if u == nil || u.Gateway == nil || ptrStringValue(u.Slug) != q.slug || u.Fences.RestoreFence != nil || u.Fences.SourceTransferFence != nil || u.Fences.RuntimeResetPending() || u.Fences.ComputerRecovery != nil {
 		return nil, bad
 	}
 	rows, e := tx.Gateways.ListAssignmentsForUID(ctx, q.uid)

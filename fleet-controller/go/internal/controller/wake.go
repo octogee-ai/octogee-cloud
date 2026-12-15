@@ -41,7 +41,7 @@ func (d *deploymentReconciler) wakeRetained(ctx context.Context, root platformst
 	}
 	f := owner.Fences
 	prepared := nestedMap(owner.Home.HomeMigration, "preparedFor")
-	if !owner.Admitted || f.Migration != nil || f.SourceTransferFence != nil || f.RestoreFence != nil || f.RuntimeReset != nil || f.ComputerRecovery != nil || len(owner.Home.HomeErasure) > 0 || owner.Home.HomeMigration["phase"] != "complete" || prepared["leaseId"] != root.Allocation.LeaseID || number(prepared["generation"]) != int64(root.Allocation.Generation) || prepared["sizingKey"] != value(root.SizingProfile) {
+	if !owner.Admitted || f.Migration != nil || f.SourceTransferFence != nil || f.RestoreFence != nil || f.RuntimeResetPending() || f.ComputerRecovery != nil || len(owner.Home.HomeErasure) > 0 || owner.Home.HomeMigration["phase"] != "complete" || prepared["leaseId"] != root.Allocation.LeaseID || number(prepared["generation"]) != int64(root.Allocation.Generation) || prepared["sizingKey"] != value(root.SizingProfile) {
 		return refuse
 	}
 	if err := firstSource(ctx, d.store, root, owner); err != nil {

@@ -63,7 +63,7 @@ func (r *rebuildRun) loadAutomatic(ctx context.Context, tx *platformstate.Store,
 	if err != nil {
 		return err
 	}
-	if u == nil || value(u.Slug) != r.slug || u.Gateway == nil || u.OpenClaw.Status != "complete" || u.OpenClaw.ManagedBy == "operator" || !adminapi.AccountAllowsInteractiveAccess(u) || u.Fences.ComputerRecovery != nil || u.Fences.SourceTransferFence != nil || u.Fences.RuntimeReset != nil {
+	if u == nil || value(u.Slug) != r.slug || u.Gateway == nil || u.OpenClaw.Status != "complete" || u.OpenClaw.ManagedBy == "operator" || !adminapi.AccountAllowsInteractiveAccess(u) || u.Fences.ComputerRecovery != nil || u.Fences.SourceTransferFence != nil || u.Fences.RuntimeResetPending() {
 		return errRebuildOwner
 	}
 	r.u = u

@@ -143,7 +143,7 @@ func (deps *ServerDeps) planIsolated(ctx context.Context, tx *platformstate.Stor
 		return refuse("user-not-active", "user account is suspended or being deleted", "")
 	}
 	f := u.Fences
-	if f.RestoreFence != nil || f.SourceTransferFence != nil || f.ComputerRecovery != nil || f.RuntimeReset != nil || f.Migration != nil {
+	if f.RestoreFence != nil || f.SourceTransferFence != nil || f.ComputerRecovery != nil || f.RuntimeResetPending() || f.Migration != nil {
 		return refuse("user-recovery-unresolved", "user restore or source transfer is unresolved", "")
 	}
 	owned, err := tx.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{OwnerUID: uid, GatewayClass: "isolated"})
