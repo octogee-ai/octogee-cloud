@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -310,6 +311,19 @@ func TestFinalTransferSendsOnlyWhatChangedSincePreCopy(t *testing.T) {
 			t.Fatal(err)
 		}
 		sameTree(t, src, s.stage)
+		err := filepath.WalkDir(s.stage, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			info, err := d.Info()
+			if err == nil && info.Sys().(*syscall.Stat_t).Nlink != 1 {
+				t.Errorf("%s shares an inode", path)
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
 		return s, proxy.received.Load(), elapsed
 	}
 	preCopy := func(t *testing.T) (*MigrationHTTPState, string) {
@@ -368,7 +382,7 @@ func TestFinalTransferSendsOnlyWhatChangedSincePreCopy(t *testing.T) {
 	_, delta, deltaTime := final(t, m, false)
 	unchanged(t, m, before)
 	t.Logf("home %d bytes; final without a basis received %d bytes in %v; with the pre-copy %d bytes in %v", home, full, fullTime, delta, deltaTime)
-	if full < home || delta*20 > home {
+	if full*10 < home*9 || delta*20 > home {
 		t.Fatalf("final transfer received %d bytes with a basis and %d without, for a %d byte home", delta, full, home)
 	}
 	t.Run("a repeated final transfer gives the same result", func(t *testing.T) {

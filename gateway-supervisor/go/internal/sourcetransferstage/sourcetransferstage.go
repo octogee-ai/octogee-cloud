@@ -1135,7 +1135,7 @@ const ReceiveBasis = ".octogee-basis"
 func RsyncTransferOptions(mode string) []string {
 	args := []string{"-a", "--relative"}
 	if mode == "final" {
-		args = append(args, "--delete-delay", "--checksum", "--link-dest="+ReceiveBasis)
+		args = append(args, "--delete-delay", "--checksum", "--copy-dest="+ReceiveBasis)
 	}
 	args = append(args, "--ignore-missing-args", "--compress", "--compress-choice=zstd", "--checksum-choice=xxh128")
 	args = append(args, "--exclude="+agentStoreBasename, "--exclude="+agentStoreBasename+"-*")

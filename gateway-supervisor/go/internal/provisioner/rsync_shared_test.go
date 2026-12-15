@@ -290,22 +290,22 @@ func TestNativeRsyncSharedStaging(t *testing.T) {
 		t.Fatal(ctx.Err())
 	}
 	check(os.RemoveAll(filepath.Join(received, sourcetransferstage.ReceiveBasis)))
-	linked, err := os.Stat(filepath.Join(received, identityPath))
+	staged, err := os.Stat(filepath.Join(received, identityPath))
 	check(err)
 	before, err := os.Stat(preCopy)
 	check(err)
-	if !os.SameFile(linked, before) {
-		t.Fatal("unchanged file was not linked from the pre-copy")
+	if os.SameFile(staged, before) {
+		t.Fatal("received file shares the pre-copy's inode")
 	}
 	epoch := int64(1)
 	custody := sourcetransferstage.IdentityCustody{MigrationID: scope.migration, UID: "u1", GatewayID: "src", PodUID: "pod-src", Epoch: &epoch}
 	target, err := to.stageSharedTarget(ctx, scope, received, landing, custody)
 	check(err)
 	if after, err := os.Stat(preCopy); err != nil || !os.SameFile(after, before) || after.Mode() != before.Mode() || !after.ModTime().Equal(before.ModTime()) || after.Size() != before.Size() {
-		t.Fatal("staging the received tree changed the linked pre-copy", err)
+		t.Fatal("staging the received tree changed the pre-copy", err)
 	}
 	if raw, err := os.ReadFile(preCopy); err != nil || string(raw) != "original" {
-		t.Fatal("staging the received tree wrote through the linked pre-copy", err)
+		t.Fatal("staging the received tree wrote to the pre-copy", err)
 	}
 	for name, want := range map[string]string{identityPath: "original", "git-metadata/alice/workspace.git/HEAD": "ref: refs/heads/main"} {
 		if raw, err := os.ReadFile(filepath.Join(landing, name)); err != nil || string(raw) != want {
