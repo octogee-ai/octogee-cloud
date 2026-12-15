@@ -137,7 +137,10 @@ describe("required core PostgreSQL CI", () => {
     expect(dsn.username).toBe("octogee_ci_admin");
     const fleet = calls.filter(call => call.command === "go" && call.args.includes("./internal/controller"));
     expect(fleet).toHaveLength(1);
-    expect(fleet[0]!.args).toEqual(expect.arrayContaining(["^TestPostgres", "./internal/adminapi", "./internal/migration"]));
+    expect(fleet[0]!.args).toEqual([
+      "test", "-race", "-timeout", "300s", "-count=1", "-run", "^TestPostgres",
+      "./internal/controller", "./internal/adminapi", "./internal/migration",
+    ]);
     const platform = calls.filter(call => call.command === "go" && call.cwd?.endsWith("platform-api/go"));
     expect(platform).toHaveLength(1);
     expect(platform[0]!.args).toEqual(expect.arrayContaining(["^TestPostgres", "./internal/...", "./cmd/octogee-api"]));
