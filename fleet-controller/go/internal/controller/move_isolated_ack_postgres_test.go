@@ -16,6 +16,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/kube"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
@@ -324,6 +325,19 @@ func (a *isolatedActivation) acceptsReturn(t *testing.T) {
 	}
 }
 
+func (a *isolatedActivation) onlyUnmountedSource(t *testing.T, before map[string]int, source surge.SurgePod) {
+	t.Helper()
+	release := "unmount-" + a.from + "@" + source.PodIP
+	for call, n := range a.sends {
+		if n != before[call] && (strings.HasSuffix(call, "@10.0.0.1") || strings.HasSuffix(call, "@10.0.0.3")) && call != release {
+			t.Fatal("the move expected more from the changed source than its cleanup", call, a.sends)
+		}
+	}
+	if a.sends[release]-before[release] != 1 {
+		t.Fatal("the source was not asked to release the user", a.sends)
+	}
+}
+
 func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
 	dsn := os.Getenv("OCTOGEE_TEST_POSTGRES_DSN")
 	if dsn == "" {
@@ -399,19 +413,24 @@ func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
 	for i, tc := range []struct {
 		name, stopAt, runtime string
 		target                surge.SurgePod
+		left                  bool
 	}{
-		{"pod replaced after it acknowledged", "", "cluster", replacement},
-		{"gateway container restarted after it acknowledged", "", "cluster", restarted},
-		{"pod replaced after the source quiesced", "final-sync-state", "cluster", replacement},
+		{"pod replaced after it acknowledged", "", "cluster", replacement, false},
+		{"gateway container restarted after it acknowledged", "", "cluster", restarted, false},
+		{"pod replaced after the source quiesced", "final-sync-state", "cluster", replacement, false},
+		{"pod replaced while its final transfer was left running", "", "cluster", isolatedPod("dst-4", "10.0.0.6"), true},
 	} {
 		t.Run("an activation whose isolated target "+tc.name+" rolls back to the shared source", func(t *testing.T) {
-			a := newIsolatedActivation(t, db, 2+i, tc.runtime)
-			d := &deploymentReconciler{store: db, now: a.now}
-			a.stopOnAck, a.stopAt = tc.stopAt == "", tc.stopAt
+			a := newIsolatedActivation(t, db, []int{2, 3, 4, 19}[i], tc.runtime)
+			d := &deploymentReconciler{store: db, now: a.now, namespace: "ns", env: map[string]string{"POD_NAME": "fleet", "POD_UID": "pod-fleet"}, k8s: kube.NewClient("ns", &controllerPodObservation{status: 200, uid: "pod-fleet", restart: 0})}
+			a.stopOnAck, a.stopAt, a.stopFinal = tc.stopAt == "" && !tc.left, tc.stopAt, tc.left
 			if err := a.tick(d, a.move("fleet", isolatedPod("dst", "10.0.0.2"))); !errors.Is(err, errStopMove) {
 				t.Fatal("the move did not reach the stop", err)
 			}
-			if (a.load().SchedulerHandoff["builderAcknowledgment"] != nil) != (tc.stopAt == "") {
+			if task, err := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID("mig-"+a.id, "final")); err != nil || tc.left && (task == nil || task.Status != "running") {
+				t.Fatal("the final transfer was not left running", task, err)
+			}
+			if (a.load().SchedulerHandoff["builderAcknowledgment"] != nil) != (tc.stopAt == "" && !tc.left) {
 				t.Fatal("unexpected acknowledgment state")
 			}
 			if row, err := db.Gateways.GetAssignment(ctx, a.from, a.uid); err != nil || row == nil || row.State != "quiescing" {
@@ -424,7 +443,11 @@ func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
 					targetCalls += n
 				}
 			}
-			last := a.drive(t, d, a.move("fleet", tc.target), 6*time.Hour)
+			sm := a.move("fleet", tc.target)
+			sm.Worker.Recover = func(ctx context.Context, task platformstate.MigrationTransferTask, _ surge.SurgePod) error {
+				return d.reclaimableTransfer(ctx, task)
+			}
+			last := a.drive(t, d, sm, 6*time.Hour)
 			op := a.load()
 			if op.Status != "failed" || op.RolledBack == nil || !*op.RolledBack || op.CutoverCommittedAt != nil || op.Error == nil || *op.Error != "isolated target pod replaced before cutover; source retained" {
 				t.Fatal("the activation did not roll back", op.Status, op.Error, last)
@@ -456,6 +479,25 @@ func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
 			a.reactivate(t, d)
 		})
 	}
+	t.Run("a rollback keeps waiting while another live controller holds the replaced target's running transfer", func(t *testing.T) {
+		a := newIsolatedActivation(t, db, 20, "cluster")
+		d := &deploymentReconciler{store: db, now: a.now, namespace: "ns", env: map[string]string{"POD_NAME": "fleet-2", "POD_UID": "pod-fleet-2"}, k8s: kube.NewClient("ns", &controllerPodObservation{status: 200, uid: "pod-fleet", restart: 0})}
+		a.stopFinal = true
+		if err := a.tick(d, a.move("fleet", isolatedPod("dst", "10.0.0.2"))); !errors.Is(err, errStopMove) {
+			t.Fatal("the move did not leave the final transfer running", err)
+		}
+		sm := a.move("fleet-2", isolatedPod("dst-4", "10.0.0.6"))
+		sm.Worker.Recover = func(ctx context.Context, task platformstate.MigrationTransferTask, _ surge.SurgePod) error {
+			return d.reclaimableTransfer(ctx, task)
+		}
+		last := a.drive(t, d, sm, time.Hour)
+		op := a.load()
+		task, err := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID("mig-"+a.id, "final"))
+		check(err)
+		if op.Status != "running" || op.RolledBack != nil || last == nil || last.Error() != "previous controller still owns transfer" || task.Status != "running" || task.Attempt != 1 || a.sends["unmount-"+a.to+"@10.0.0.6"] != 0 || a.sends["resume@10.0.0.1"] != 0 {
+			t.Fatal("a transfer another controller may still drive was discarded", op.Status, last, task.Status, a.sends)
+		}
+	})
 	rebuilt := surge.SurgePod{UID: "src-2", Name: "src", PodIP: "10.0.0.3", GatewayContainerID: "src-gw-2", EdgeContainerID: "src-edge-2", Ready: true, GatewayContainerRunning: true}
 	t.Run("an activation whose shared source pod is replaced before the final transfer rolls back to the rebuilt source", func(t *testing.T) {
 		a := newIsolatedActivation(t, db, 8, "cluster")
@@ -479,59 +521,58 @@ func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
 			t.Fatal("the user is not back on the rebuilt source with the target copy discarded", src, dst, a.sends)
 		}
 	})
-	t.Run("an activation whose shared source pod is replaced after the final transfer commits on the isolated target", func(t *testing.T) {
-		a := newIsolatedActivation(t, db, 9, "cluster")
-		d := &deploymentReconciler{store: db, now: a.now}
-		a.stopOnAck = true
-		if err := a.tick(d, a.move("fleet", isolatedPod("dst", "10.0.0.2"))); !errors.Is(err, errStopMove) {
-			t.Fatal("the move did not reach the acknowledgment", err)
-		}
-		acked := a.load().SchedulerHandoff["builderAcknowledgment"]
-		before := map[string]int{}
-		for call, n := range a.sends {
-			before[call] = n
-		}
-		sm := a.moveFrom("fleet", rebuilt, isolatedPod("dst", "10.0.0.2"))
-		observe := sm.CheckPair
-		sm.CheckPair = func(ctx context.Context, s migration.MoveState) error {
-			if s.Operation.CutoverCommittedAt == nil && s.Assignment.State != "quiescing" {
-				t.Error("the source assignment left quiescing before the commit", s.Assignment.State)
+	restartedSource := surge.SurgePod{UID: "src", Name: "src", PodIP: "10.0.0.1", GatewayContainerID: "src-gw-2", EdgeContainerID: "src-edge", Ready: true, GatewayContainerRunning: true}
+	for n, source := range map[int]struct {
+		name string
+		pod  surge.SurgePod
+	}{9: {"pod is replaced", rebuilt}, 16: {"gateway container restarts", restartedSource}} {
+		t.Run("an activation whose shared source "+source.name+" after the final transfer commits on the isolated target", func(t *testing.T) {
+			a := newIsolatedActivation(t, db, n, "cluster")
+			d := &deploymentReconciler{store: db, now: a.now}
+			a.stopOnAck = true
+			if err := a.tick(d, a.move("fleet", isolatedPod("dst", "10.0.0.2"))); !errors.Is(err, errStopMove) {
+				t.Fatal("the move did not reach the acknowledgment", err)
 			}
-			return observe(ctx, s)
-		}
-		last := a.drive(t, d, sm, time.Hour)
-		op := a.load()
-		task, err := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID("mig-"+a.id, "final"))
-		check(err)
-		user, err := db.Users.Get(ctx, a.uid)
-		check(err)
-		src, err := db.Gateways.GetAssignment(ctx, a.from, a.uid)
-		check(err)
-		dst, err := db.Gateways.GetAssignment(ctx, a.to, a.uid)
-		check(err)
-		if op.Status != "succeeded" || op.CutoverCommittedAt == nil || op.RolledBack == nil || *op.RolledBack {
-			t.Fatal("the activation did not commit", op.Status, last)
-		}
-		if src != nil || dst == nil || dst.State != "serving" || user.Fences.Migration != nil || user.Gateway.GatewayID != a.to || user.ActivationLease["status"] != "activating" {
-			t.Fatal("the user is not serving on the isolated gateway", src, dst, user.Fences.Migration, user.ActivationLease["status"])
-		}
-		transfer, err := db.ScheduleTransfers.Get(ctx, a.uid, "mig-"+a.id)
-		check(err)
-		if transfer == nil || transfer.RestoredTo != a.to || a.sends["restore@10.0.0.2"] != 1 || a.sends["restore"] != 1 {
-			t.Fatal("schedules were not restored once on the target", transfer, a.sends)
-		}
-		if task.Status != "succeeded" || task.Attempt != 1 || a.sends["finish-rsync-import-final"] != 1 || !reflect.DeepEqual(op.SchedulerHandoff["builderAcknowledgment"], acked) {
-			t.Fatal("the final transfer ran again", task.Attempt, a.sends)
-		}
-		for call, n := range a.sends {
-			if strings.HasSuffix(call, "@10.0.0.3") && call != "unmount-"+a.from+"@10.0.0.3" || strings.HasSuffix(call, "@10.0.0.1") && n != before[call] {
-				t.Fatal("the move expected more from the replaced source than a rebuilt pod answers", call, a.sends)
+			acked := a.load().SchedulerHandoff["builderAcknowledgment"]
+			before := map[string]int{}
+			for call, n := range a.sends {
+				before[call] = n
 			}
-		}
-		if a.sends["unmount-"+a.from+"@10.0.0.3"] != 1 {
-			t.Fatal("the rebuilt source was not asked to release the user", a.sends)
-		}
-	})
+			sm := a.moveFrom("fleet", source.pod, isolatedPod("dst", "10.0.0.2"))
+			observe := sm.CheckPair
+			sm.CheckPair = func(ctx context.Context, s migration.MoveState) error {
+				if s.Operation.CutoverCommittedAt == nil && s.Assignment.State != "quiescing" {
+					t.Error("the source assignment left quiescing before the commit", s.Assignment.State)
+				}
+				return observe(ctx, s)
+			}
+			last := a.drive(t, d, sm, time.Hour)
+			op := a.load()
+			task, err := db.MigrationTasks.Get(ctx, platformstate.MigrationTransferTaskID("mig-"+a.id, "final"))
+			check(err)
+			user, err := db.Users.Get(ctx, a.uid)
+			check(err)
+			src, err := db.Gateways.GetAssignment(ctx, a.from, a.uid)
+			check(err)
+			dst, err := db.Gateways.GetAssignment(ctx, a.to, a.uid)
+			check(err)
+			if op.Status != "succeeded" || op.CutoverCommittedAt == nil || op.RolledBack == nil || *op.RolledBack {
+				t.Fatal("the activation did not commit", op.Status, last)
+			}
+			if src != nil || dst == nil || dst.State != "serving" || user.Fences.Migration != nil || user.Gateway.GatewayID != a.to || user.ActivationLease["status"] != "activating" {
+				t.Fatal("the user is not serving on the isolated gateway", src, dst, user.Fences.Migration, user.ActivationLease["status"])
+			}
+			transfer, err := db.ScheduleTransfers.Get(ctx, a.uid, "mig-"+a.id)
+			check(err)
+			if transfer == nil || transfer.RestoredTo != a.to || a.sends["restore@10.0.0.2"] != 1 || a.sends["restore"] != 1 {
+				t.Fatal("schedules were not restored once on the target", transfer, a.sends)
+			}
+			if task.Status != "succeeded" || task.Attempt != 1 || a.sends["finish-rsync-import-final"] != 1 || !reflect.DeepEqual(op.SchedulerHandoff["builderAcknowledgment"], acked) {
+				t.Fatal("the final transfer ran again", task.Attempt, a.sends)
+			}
+			a.onlyUnmountedSource(t, before, source.pod)
+		})
+	}
 	for i, tc := range []struct {
 		name, runtime string
 		stop          func(a *isolatedActivation)
@@ -558,9 +599,13 @@ func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
 			}
 		})
 	}
-	for i, runtime := range []string{"cluster", "gce-vm"} {
-		t.Run("a committed activation to a "+runtime+" target finishes after its shared source pod is replaced", func(t *testing.T) {
-			a := newIsolatedActivation(t, db, 14+i, runtime)
+	for i, tc := range []struct {
+		runtime, name string
+		source        surge.SurgePod
+	}{{"cluster", "pod is replaced", rebuilt}, {"gce-vm", "pod is replaced", rebuilt}, {"cluster", "gateway container restarts", restartedSource}, {"gce-vm", "gateway container restarts", restartedSource}} {
+		runtime := tc.runtime
+		t.Run("a committed activation to a "+runtime+" target finishes after its shared source "+tc.name, func(t *testing.T) {
+			a := newIsolatedActivation(t, db, []int{14, 15, 17, 18}[i], runtime)
 			d := &deploymentReconciler{store: db, now: a.now}
 			a.stopCommit = true
 			if err := a.tick(d, a.move("fleet", isolatedPod("dst", "10.0.0.2"))); !errors.Is(err, errStopMove) {
@@ -571,7 +616,7 @@ func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
 			for call, n := range a.sends {
 				before[call] = n
 			}
-			last := a.drive(t, d, a.moveFrom("fleet", rebuilt, isolatedPod("dst", "10.0.0.2")), time.Hour)
+			last := a.drive(t, d, a.moveFrom("fleet", tc.source, isolatedPod("dst", "10.0.0.2")), time.Hour)
 			op := a.load()
 			user, err := db.Users.Get(ctx, a.uid)
 			check(err)
@@ -590,14 +635,7 @@ func TestPostgresIsolatedActivationAcknowledgment(t *testing.T) {
 			if transfer == nil || transfer.RestoredTo != a.to || a.sends["restore@10.0.0.2"] != 1 || a.sends["restore"] != 1 {
 				t.Fatal("schedules were not restored once on the target", transfer, a.sends)
 			}
-			for call, n := range a.sends {
-				if strings.HasSuffix(call, "@10.0.0.3") && call != "unmount-"+a.from+"@10.0.0.3" || strings.HasSuffix(call, "@10.0.0.1") && n != before[call] {
-					t.Fatal("the move expected more from the replaced source than a rebuilt pod answers", call, a.sends)
-				}
-			}
-			if a.sends["unmount-"+a.from+"@10.0.0.3"] != 1 {
-				t.Fatal("the rebuilt source was not asked to release the user", a.sends)
-			}
+			a.onlyUnmountedSource(t, before, tc.source)
 			a.acceptsReturn(t)
 		})
 	}
