@@ -44,7 +44,9 @@ func FrozenReturn(ctx context.Context, tx *platformstate.Store, root *platformst
 		missed = set && (!ok || cutover != ack)
 		ok, ack, floor, completed = set, cutover, cutover, completed || missed
 		if missed {
-			floor, _ = parseJSONNumberInt64(rt.VM["startedAt"])
+			var started bool
+			floor, started = parseJSONNumberInt64(rt.VM["startedAt"])
+			ok = ok && started
 		}
 	}
 	if !ok || !valid || !observed || !completed || done > now || boot > now || at < floor || at > now {

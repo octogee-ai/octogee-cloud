@@ -24,11 +24,22 @@ func TestPostgresCommittedReturnParksItsStoppedGuest(t *testing.T) {
 			c := newCommittedGuestMove(t, true)
 			sm := c.commitThenStop(t)
 			c.check(c.db.FleetRegistry.Patch(c.ctx, c.iso, map[string]any{"vmBootRecovery": map[string]any{"instanceId": "123", "observedAt": c.clock.UnixMilli(), "freeBytes": tc.freeBytes, "ready": true, "bundleVersion": "v", "retainedPoints": 0, "currentPointId": nil}}, nil))
+			refusing := &unstartableWarmVM{warmVM: c.vm}
 			if tc.unstartable {
-				c.d.vm = &unstartableWarmVM{warmVM: c.vm}
+				c.d.vm = refusing
+				*c.clock = c.clock.Add(time.Minute)
+				err := c.observe()
+				rt, e := c.db.FleetRegistry.Get(c.ctx, c.iso)
+				c.check(e)
+				if err == nil || !strings.Contains(err.Error(), "ZONE_RESOURCE_POOL_EXHAUSTED") || rt.VM["status"] != "TERMINATED" || rt.VM["stopReason"] != startRefused {
+					t.Fatalf("refused start not surfaced and recorded: %v %v", err, rt.VM)
+				}
 			}
 			writes := c.vm.writes
 			end := c.drive(sm, 6*time.Hour)
+			if tc.unstartable && refusing.starts != 1 {
+				t.Fatalf("the return parked after %d start attempts, want the first refusal", refusing.starts)
+			}
 			if end.op.Status != "succeeded" || end.served != "shared-b" {
 				t.Fatalf("committed return still holds its gateway after 6h: status %s at %v waitingOn %v served %q observe %v tick %v", end.op.Status, lastStep(end.op), value(end.op.WaitingOn), end.served, end.observed, end.lastErr)
 			}
@@ -76,6 +87,20 @@ func TestPostgresCommittedReturnParksItsStoppedGuest(t *testing.T) {
 			wakeable, err := adminapi.FrozenReturn(c.ctx, c.db, root, rt, u, c.clock.UnixMilli())
 			if err != nil || wakeable != (tc.freeBytes > 1) {
 				t.Fatalf("wake decision for the parked computer is %v with %d free bytes: %v", wakeable, tc.freeBytes, err)
+			}
+			for _, started := range []any{nil, "x"} {
+				unproven := *rt
+				unproven.VM = map[string]any{}
+				for k, v := range rt.VM {
+					unproven.VM[k] = v
+				}
+				unproven.VM["startedAt"] = started
+				if started == nil {
+					delete(unproven.VM, "startedAt")
+				}
+				if ok, err := adminapi.FrozenReturn(c.ctx, c.db, root, &unproven, u, c.clock.UnixMilli()); ok || err != nil {
+					t.Fatalf("woke a parked guest without a valid start time %v: %v %v", started, ok, err)
+				}
 			}
 		})
 	}
