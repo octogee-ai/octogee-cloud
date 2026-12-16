@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/atomicfile"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/giteabroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/octoproject"
@@ -169,21 +170,24 @@ func (l *LifecycleService) restoreCheckout(ctx context.Context, slug, project, r
 	}
 	run := func(args ...string) (string, error) { return runAt("", args...) }
 	matches := func(expect string, args ...string) bool { s, e := run(args...); return e == nil && s == expect }
-	clean := func() bool {
-		return matches(remote, "remote", "get-url", "origin") && matches(branch, "symbolic-ref", "--short", "HEAD") && matches("", "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all")
+	identityOK := func() bool {
+		return matches(remote, "remote", "get-url", "origin") && matches(branch, "symbolic-ref", "--short", "HEAD")
 	}
-	if !clean() {
-		return errRestoreDrift
+	clean := func() bool {
+		return identityOK() && matches("", "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all")
 	}
 	if !matches(commit, "rev-parse", "HEAD") {
-		if mounted || !matches(commit, "rev-parse", "refs/remotes/origin/"+branch+"^{commit}") || !matches("", "merge-base", "--is-ancestor", "HEAD", commit) {
+		if mounted || !identityOK() || !matches(commit, "rev-parse", "refs/remotes/origin/"+branch+"^{commit}") || !matches("", "merge-base", "--is-ancestor", "HEAD", commit) {
 			return errRestoreDrift
 		}
 		if project == "" && !matches("", "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD", commit, "--", MigratingInPinFile, MountedMarkerFile) {
-			if err := retireMarkersAndAdvance(dir, metadata, commit, runAt, check); err != nil {
+			if err := retireMarkersAndAdvance(dir, metadata, commit, clean(), runAt, check); err != nil {
 				return err
 			}
 		} else {
+			if !clean() {
+				return errRestoreDrift
+			}
 			if err := check(); err != nil {
 				return err
 			}
@@ -191,9 +195,12 @@ func (l *LifecycleService) restoreCheckout(ctx context.Context, slug, project, r
 				return errRestoreDrift
 			}
 		}
-		if !clean() || !matches(commit, "rev-parse", "HEAD") {
+		if !matches(commit, "rev-parse", "HEAD") {
 			return errRestoreDrift
 		}
+	}
+	if !clean() {
+		return errRestoreDrift
 	}
 	tree, err := run("ls-tree", commit, "--", ".files/manifest.json")
 	if err != nil || tree == "" {
@@ -225,7 +232,7 @@ func (l *LifecycleService) restoreCheckout(ctx context.Context, slug, project, r
 // Build a marker-free comparison tree in a temporary index. The two-tree
 // update then sees no change to the live paths, while retaining Git's
 // conflict checks for every other path. Retire only the index entries.
-func retireMarkersAndAdvance(dir, metadata, commit string, runAt func(string, ...string) (string, error), check func() error) error {
+func retireMarkersAndAdvance(dir, metadata, commit string, clean bool, runAt func(string, ...string) (string, error), check func() error) error {
 	run := func(args ...string) (string, error) { return runAt("", args...) }
 	head, err := run("rev-parse", "HEAD")
 	if err != nil {
@@ -247,7 +254,7 @@ func retireMarkersAndAdvance(dir, metadata, commit string, runAt func(string, ..
 		return errRestoreDrift
 	}
 	tracked, err := workspacegit.EmptyRuntimeMarkers(indexEntries, MountedMarkerFile, MigratingInPinFile)
-	if err != nil || !slices.Equal(prior, tracked) {
+	if err != nil {
 		return errRestoreDrift
 	}
 	next, err := markers(commit)
@@ -258,6 +265,10 @@ func retireMarkersAndAdvance(dir, metadata, commit string, runAt func(string, ..
 		if !slices.Contains(prior, name) {
 			return errRestoreDrift
 		}
+	}
+	beforeRemoval := slices.Equal(prior, tracked)
+	if !beforeRemoval && (clean || !slices.Equal(next, tracked)) {
+		return errRestoreDrift
 	}
 	removed := slices.DeleteFunc(prior, func(name string) bool { return slices.Contains(next, name) })
 	root, err := run("ls-tree", commit, "--", ".system")
@@ -272,39 +283,68 @@ func retireMarkersAndAdvance(dir, metadata, commit string, runAt func(string, ..
 			return errRestoreDrift
 		}
 	}
-	temp, err := os.MkdirTemp(filepath.Dir(metadata), ".octogee-comparison-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(temp)
-	index := filepath.Join(temp, "index")
+	// A stop after read-tree or after the index-only removal leaves HEAD
+	// behind. Resume only our own transition, with no worktree updates.
+	receipt := metadata + ".octogee-retiring"
+	expected := head + " " + commit + "\n"
 	remove := append([]string{"update-index", "--force-remove", "--"}, removed...)
-	if _, err := runAt(index, "read-tree", head); err != nil {
+	if clean {
+		temp, err := os.MkdirTemp(filepath.Dir(metadata), ".octogee-comparison-")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(temp)
+		index := filepath.Join(temp, "index")
+
+		if _, err := runAt(index, "read-tree", head); err != nil {
+			return errRestoreDrift
+		}
+		if _, err := runAt(index, remove...); err != nil {
+			return errRestoreDrift
+		}
+		base, err := runAt(index, "write-tree")
+		if err != nil {
+			return errRestoreDrift
+		}
+		if err := check(); err != nil {
+			return err
+		}
+		// checkout-index leaves the stat cache empty. Our read-only status
+		// checks do not refresh it, so a clean edit could fail read-tree.
+		if _, err := run("update-index", "--ignore-submodules", "--refresh"); err != nil {
+			return errRestoreDrift
+		}
+		if err := atomicfile.ReplaceFileAtomically(receipt, []byte(expected), 0400); err != nil {
+			return err
+		}
+		if _, err := run("read-tree", "-m", "-u", base, commit); err != nil {
+			return errRestoreDrift
+		}
+	} else if data, err := os.ReadFile(receipt); err != nil || string(data) != expected {
 		return errRestoreDrift
 	}
-	if _, err := runAt(index, remove...); err != nil {
+	// Only marker removal may remain staged differently from the target.
+	if _, err := run("diff", "--cached", "--quiet", "--ignore-submodules=none", commit, "--", ".", ":(exclude)"+MigratingInPinFile, ":(exclude)"+MountedMarkerFile); err != nil {
 		return errRestoreDrift
 	}
-	base, err := runAt(index, "write-tree")
-	if err != nil {
+	if _, err := run("diff", "--quiet", "--ignore-submodules=dirty"); err != nil {
 		return errRestoreDrift
 	}
 	if err := check(); err != nil {
 		return err
 	}
-	// checkout-index leaves the stat cache empty. Our read-only status
-	// checks do not refresh it, so a clean edit could fail read-tree.
-	if _, err := run("update-index", "--ignore-submodules", "--refresh"); err != nil {
-		return errRestoreDrift
+	if beforeRemoval {
+		if _, err := run(remove...); err != nil {
+			return errRestoreDrift
+		}
 	}
-	if _, err := run("read-tree", "-m", "-u", base, commit); err != nil {
-		return errRestoreDrift
-	}
-	if _, err := run(remove...); err != nil {
+	if _, err := run("diff", "--cached", "--quiet", "--ignore-submodules=none", commit); err != nil {
 		return errRestoreDrift
 	}
 	if _, err := run("update-ref", "HEAD", commit, head); err != nil {
 		return errRestoreDrift
 	}
+
+	_ = os.Remove(receipt)
 	return nil
 }

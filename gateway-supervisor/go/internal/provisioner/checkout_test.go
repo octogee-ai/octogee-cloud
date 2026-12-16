@@ -272,10 +272,34 @@ func TestRestoreRefusesNonEmptyRuntimeMarker(t *testing.T) {
 	}
 }
 
-func TestFastForwardRetiresOnlyLegacyMarkers(t *testing.T) {
+func legacyMarkerFixture(t *testing.T) (*LifecycleService, func(string, ...string) string, string, string) {
+	t.Helper()
 	t.Setenv("GIT_OPTIONAL_LOCKS", "0")
 	srv, git, fixture, _ := checkoutFixture(t)
 	remote := filepath.Join(filepath.Dir(fixture), "alice", "workspace.git")
+	if err := os.MkdirAll(filepath.Join(fixture, ".system"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fixture, MigratingInPinFile), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	git(fixture, "add", MigratingInPinFile)
+	git(fixture, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "-qm", "legacy")
+	git(fixture, "push", remote, "main")
+	git(remote, "update-server-info")
+	l := checkoutService(t, srv)
+	dir := filepath.Join(l.CustomersDir, "alice")
+	if err := WriteMigratingInPin(l.CustomersDir, "alice", time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.ensureWorkspaceCheckouts(t.Context(), &BrokerUserSnapshot{Slug: "alice"}); err != nil {
+		t.Fatal(err)
+	}
+	return l, git, fixture, dir
+}
+
+func TestFastForwardRetiresOnlyLegacyMarkers(t *testing.T) {
+	l, git, fixture, dir := legacyMarkerFixture(t)
 	write := func(dir, path, content string) {
 		t.Helper()
 		if err := os.WriteFile(filepath.Join(dir, path), []byte(content), 0600); err != nil {
@@ -286,25 +310,9 @@ func TestFastForwardRetiresOnlyLegacyMarkers(t *testing.T) {
 		t.Helper()
 		git(fixture, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "-qm", "legacy edit")
 	}
-	if err := os.MkdirAll(filepath.Join(fixture, ".system"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	write(fixture, MigratingInPinFile, "")
-	git(fixture, "add", MigratingInPinFile)
-	commit()
-	git(fixture, "push", remote, "main")
-	git(remote, "update-server-info")
-	l := checkoutService(t, srv)
-	dir := filepath.Join(l.CustomersDir, "alice")
-	if err := WriteMigratingInPin(l.CustomersDir, "alice", time.Now().UnixMilli()); err != nil {
-		t.Fatal(err)
-	}
 	pin := filepath.Join(dir, MigratingInPinFile)
 	before, err := os.Stat(pin)
 	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := l.ensureWorkspaceCheckouts(t.Context(), &BrokerUserSnapshot{Slug: "alice"}); err != nil {
 		t.Fatal(err)
 	}
 	original := git(dir, "rev-parse", "HEAD")
@@ -366,5 +374,87 @@ func TestFastForwardRetiresOnlyLegacyMarkers(t *testing.T) {
 	restore(true)
 	if data, err := os.ReadFile(filepath.Join(dir, "content")); err != nil || string(data) != "updated" {
 		t.Fatal("missing ordinary edit")
+	}
+}
+
+func TestResumeMarkerRetirementOnlyForExactTarget(t *testing.T) {
+	l, git, fixture, dir := legacyMarkerFixture(t)
+	write := func(path, content string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pin := filepath.Join(dir, MigratingInPinFile)
+	before, err := os.Stat(pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := git(dir, "rev-parse", "HEAD")
+	git(fixture, "rm", MigratingInPinFile)
+	write(filepath.Join(fixture, "content"), "target")
+	git(fixture, "add", "content")
+	git(fixture, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "-qm", "retired")
+	git(dir, "fetch", "--no-recurse-submodules", fixture, "+refs/heads/main:refs/remotes/origin/main")
+	target := git(fixture, "rev-parse", "HEAD")
+	content := filepath.Join(dir, "content")
+	check := func() error { return nil }
+	restore := func() error { return l.restoreCheckout(t.Context(), "alice", "", "workspace", target, false, check) }
+	// Lose authority just after the ordinary files move, before index retirement.
+	check = func() error {
+		if git(dir, "show", ":content") == "target" {
+			return context.Canceled
+		}
+		return nil
+	}
+	if err := restore(); err != context.Canceled || git(dir, "rev-parse", "HEAD") != original || git(dir, "ls-files", MigratingInPinFile) == "" {
+		t.Fatalf("interruption before index removal: %v", err)
+	}
+	check = func() error { return nil }
+	write(content, "local changes")
+	if restore() == nil {
+		t.Fatal("overwrote local work")
+	}
+	if data, err := os.ReadFile(content); err != nil || string(data) != "local changes" {
+		t.Fatal("local changes lost")
+	}
+	git(dir, "add", "content")
+	if restore() == nil || git(dir, "show", ":content") != "local changes" {
+		t.Fatal("accepted a different staged tree")
+	}
+	write(content, "target")
+	git(dir, "add", "content")
+	// Prevent the ref update after index retirement.
+	metadata := l.metadataPath("alice", "")
+	lock := filepath.Join(metadata, "refs", "heads", "main.lock")
+	write(lock, "")
+	if restore() == nil || git(dir, "rev-parse", "HEAD") != original || git(dir, "ls-files", MigratingInPinFile) != "" {
+		t.Fatal("expected interruption before update-ref")
+	}
+	if err := os.Remove(lock); err != nil {
+		t.Fatal(err)
+	}
+	receipt := metadata + ".octogee-retiring"
+	if err := os.Rename(receipt, receipt+".held"); err != nil {
+		t.Fatal(err)
+	}
+	if restore() == nil {
+		t.Fatal("accepted staged tree without our receipt")
+	}
+	write(receipt, target+" "+target+"\n")
+	if restore() == nil {
+		t.Fatal("accepted mismatched source commit")
+	}
+	if err := os.Rename(receipt+".held", receipt); err != nil {
+		t.Fatal(err)
+	}
+	if err := restore(); err != nil || git(dir, "rev-parse", "HEAD") != target {
+		t.Fatalf("retry: %v", err)
+	}
+	if _, err := os.Stat(receipt); !os.IsNotExist(err) {
+		t.Fatal("left retirement receipt")
+	}
+	if after, err := os.Stat(pin); err != nil || !os.SameFile(before, after) || before.ModTime() != after.ModTime() {
+		t.Fatal("retry touched migration pin")
 	}
 }
