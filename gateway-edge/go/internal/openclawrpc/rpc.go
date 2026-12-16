@@ -496,12 +496,15 @@ type UpstreamParams struct {
 	BootstrapToken string
 	DeviceToken    string
 	ProxyHeaders   http.Header
-	Identity       DeviceIdentity
-	Scopes         []string
-	Caps           []string
-	Timeout        time.Duration
-	DialContext    func(ctx context.Context, network, addr string) (net.Conn, error)
-	OnDeviceToken  func(deviceToken, role string, scopes []string) error
+	// Only a native workspace user supplies a device on a proxy connection.
+	// The service proxy also has an Identity, but does not use it here.
+	nativeProxyDevice *DeviceIdentity
+	Identity          DeviceIdentity
+	Scopes            []string
+	Caps              []string
+	Timeout           time.Duration
+	DialContext       func(ctx context.Context, network, addr string) (net.Conn, error)
+	OnDeviceToken     func(deviceToken, role string, scopes []string) error
 }
 
 func newUUID() string {
@@ -592,6 +595,19 @@ func OpenUpstream(ctx context.Context, p UpstreamParams) (*ws.Conn, json.RawMess
 				"mode":        "backend",
 			},
 			"role": "operator",
+		}
+		if p.nativeProxyDevice != nil {
+			signed, err := SignConnectDevice(SignConnectDeviceParams{
+				Identity: *p.nativeProxyDevice, ClientID: OpenClawControlUIClientID,
+				ClientMode: "backend", Role: "operator", Scopes: scopes,
+				Nonce: nonce, Platform: runtime.GOOS,
+			})
+			if err != nil {
+				conn.Terminate()
+				return nil, nil, &WireError{Code: ErrCodeConnectFailed, Message: err.Error()}
+			}
+			params["scopes"] = scopes
+			params["device"] = signed
 		}
 	} else {
 		tok := p.DeviceToken

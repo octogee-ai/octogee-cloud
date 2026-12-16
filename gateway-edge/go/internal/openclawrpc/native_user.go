@@ -177,27 +177,20 @@ func OpenNativeUserSocket(ctx context.Context, opts NativeUserSocketOptions) (*N
 		timeout = 30 * time.Second
 	}
 	conn, payload, err := OpenUpstream(ctx, UpstreamParams{
-		URL:          u.String(),
-		Token:        secret,
-		ProxyHeaders: hdr,
-		Identity:     devID,
-		Timeout:      timeout,
-		DialContext:  opts.DialContext,
-		Caps:         opts.Caps,
+		URL:               u.String(),
+		ProxyHeaders:      hdr,
+		nativeProxyDevice: &devID,
+		Timeout:           timeout,
+		DialContext:       opts.DialContext,
+		Caps:              opts.Caps,
 	})
 	if err != nil {
 		return nil, err
 	}
-	scopes := make(map[string]bool)
-	var hello struct {
-		Auth *struct {
-			Scopes []string `json:"scopes"`
-		} `json:"auth"`
-	}
-	if json.Unmarshal(payload, &hello) == nil && hello.Auth != nil {
-		for _, s := range hello.Auth.Scopes {
-			scopes[s] = true
-		}
+	scopes, err := effectiveNativeScopes(payload)
+	if err != nil {
+		conn.Terminate()
+		return nil, err
 	}
 	rpc := AttachUpstreamRPCClient(conn, timeout)
 	return &NativeUserSocket{
@@ -213,4 +206,25 @@ func FormatRPCError(err error) string {
 		return fmt.Sprintf("%s: %s", we.Code, we.Message)
 	}
 	return err.Error()
+}
+
+// OpenClaw can grant a strict subset of the requested scopes, including none.
+func effectiveNativeScopes(payload json.RawMessage) (map[string]bool, error) {
+	var hello struct {
+		Auth struct {
+			Scopes []*string `json:"scopes"`
+		} `json:"auth"`
+	}
+	invalid := errors.New("OpenClaw did not return effective scopes")
+	if json.Unmarshal(payload, &hello) != nil || hello.Auth.Scopes == nil {
+		return nil, invalid
+	}
+	scopes := make(map[string]bool, len(hello.Auth.Scopes))
+	for _, scope := range hello.Auth.Scopes {
+		if scope == nil {
+			return nil, invalid
+		}
+		scopes[*scope] = true
+	}
+	return scopes, nil
 }
