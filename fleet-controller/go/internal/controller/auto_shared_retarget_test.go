@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"net/http/httptest"
 	"strings"
@@ -31,15 +32,37 @@ func testSharedRetarget(t *testing.T, d *deploymentReconciler, op platformstate.
 	uid, slug, old := textField(op.Input, "uid"), textField(op.Input, "userSlug"), textField(op.Input, "toGatewayId")
 	const to = "shared-spare"
 	clock := deploymentReconciler{store: db}
-	clock.now = func() time.Time { return now.Add(-31 * time.Minute) }
-	for range 3 {
-		check(clock.trackRebuildStall(ctx, op, errRebuildStores))
-		op = read()
-		if op.Status != "running" {
-			t.Fatal("parked too soon")
+	at := now.Add(-30 * time.Minute)
+	clock.now = func() time.Time { return at }
+	conflict := &surge.SchedulerError{Status: 409, Code: "fresh target restore not confirmed"}
+	for _, cause := range []error{errRebuildStores, errors.Join(conflict, errRebuildStores),
+		&surge.SchedulerError{Status: 409, Code: "migration import busy or held"}, conflict} {
+		for attempt := 1; attempt <= 3; attempt++ {
+			check(clock.trackRebuildStall(ctx, op, cause))
+			op = read()
+			if op.Status != "running" || number(op.Output["failures"]) != int64(attempt) ||
+				(op.NextAttemptAt != nil) != (attempt == 3 && cause == conflict) {
+				t.Fatalf("unexpected retry for %v on attempt %d", cause, attempt)
+			}
 		}
 	}
-	check(d.trackRebuildStall(ctx, op, errRebuildStores))
+	if number(op.Output["stalledSince"]) != at.UnixMilli() || *op.NextAttemptAt != at.Add(15*time.Second).UnixMilli() ||
+		len(selectOperations([]platformstate.OperationRecord{op}, *op.NextAttemptAt-1)) != 0 ||
+		len(selectOperations([]platformstate.OperationRecord{op}, *op.NextAttemptAt)) != 1 {
+		t.Fatal("restore backoff changed stall timing or did not hold the worker")
+	}
+	metrics := adminapi.NewMetricsRegistry()
+	check(clock.observeStalls(ctx, metrics))
+	if !strings.Contains(metrics.Render(), `operation_id="`+op.ID+`",kind="migrate-user",reason="repeated-failure",state="retrying"} 1`) || read().Revision != op.Revision {
+		t.Fatal("restore delay hid the stall alert or changed the claim")
+	}
+	at = now.Add(-time.Second)
+	check(clock.trackRebuildStall(ctx, op, conflict))
+	op = read()
+	if op.NextAttemptAt == nil || *op.NextAttemptAt != now.UnixMilli() {
+		t.Fatal("restore backoff postponed parking")
+	}
+	check(d.trackRebuildStall(ctx, op, conflict))
 	op = read()
 	if op.Status != "pending" || op.StallPark == nil || len(selectOperations([]platformstate.OperationRecord{op}, now.UnixMilli())) != 0 {
 		t.Fatal("parked operation scheduled")

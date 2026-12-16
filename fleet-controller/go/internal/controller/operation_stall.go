@@ -244,6 +244,11 @@ func (d *deploymentReconciler) observeStalls(ctx context.Context, metrics *admin
 			// A legacy receipt cannot safely be converted to the native transfer
 			// protocol. Keep its claim intact and make the blocked cutover visible.
 			sample.Reason, sample.State = "controller-incompatible", "parked"
+		} else if op.Kind == "migrate-user" && op.Status == "running" && op.Input["durableRebuild"] == true &&
+			op.Output["sharedRebuildVersion"] == "1" && op.Output["phase"] == "holding" && number(op.Output["stalledSince"]) > 0 {
+			// The rebuild worker owns the failure streak and parking. Keep the
+			// alert visible even between retries without claiming the operation.
+			sample.Reason = "repeated-failure"
 		} else {
 			if op.Output["gatewayCompatibilityPending"] == true || op.Input["durableRebuild"] == true {
 				continue
