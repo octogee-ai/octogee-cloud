@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -131,6 +132,7 @@ func testAutomaticShared(t *testing.T, db *platformstate.Store) {
 	if cur.Status != "running" || cur.StartedAt == nil || cur.Output["phase"] != "quiescing" || cur.Output["sharedRebuildVersion"] != "1" || cur.Input["durableRebuild"] != true || nestedMap(cur.Input, "plannedSharedRestore")["targetPodUid"] != target || nestedMap(cur.Input, "sourceRelease")["openclawSourceSha"] != shas[0] || nestedMap(cur.Input, "targetRelease")["openclawSourceSha"] != shas[1] || a.State != "quiescing" || u.Fences.Migration["operationId"] != id || u.Fences.Migration["state"] != "preparing" {
 		t.Fatal("partial Shared claim")
 	}
+	testSupersededDrainRebuild(t, &d, db, *cur)
 	testAutomaticSharedExecution(t, &d, *cur, pods)
 	u, e = db.Users.Get(ctx, uid)
 	check(e)
@@ -198,4 +200,50 @@ func seedParkedReplacement(t *testing.T, db *platformstate.Store, move adminapi.
 		"output":           rec{"nativeSourcePark": rec{"parked": "suspended"}},
 	}))
 	return before
+}
+
+func testSupersededDrainRebuild(t *testing.T, d *deploymentReconciler, db *platformstate.Store, op platformstate.OperationRecord) {
+	t.Helper()
+	ctx := t.Context()
+	check := func(e error) {
+		t.Helper()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	const uid, slug, old, guest = "prior-user", "prior", "shared-original", "builder-prior"
+	const activation = "builder-activate-" + guest + "-g2"
+	from, to := textField(op.Input, "fromGatewayId"), textField(op.Input, "toGatewayId")
+	a := platformstate.GatewayAssignment{GatewayID: from, UID: uid, Slug: slug, State: "quiescing", Epoch: 1, Source: "migrate-user", CreatedAt: 1000, UpdatedAt: op.CreatedAt}
+	op.ID = adminapi.SharedDrainMove(a, to, 0).ID
+	op.InputUID = new(uid)
+	op.Input = maps.Clone(op.Input)
+	op.Input["uid"], op.Input["userSlug"], op.Input["expectedSourceEpoch"] = uid, slug, a.Epoch
+	a.UpdatedByOperationID = &op.ID
+	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: 1}))
+	check(db.Users.Admit(ctx, uid, platformstate.AdmitUserInput{Slug: slug, Persona: map[string]any{"name": slug}, CreatedAt: 1, ProvisioningStartedAt: 2}))
+	check(db.Gateways.CreateAssignment(ctx, a))
+	check(db.Users.Patch(ctx, uid, map[string]any{"gateway": map[string]any{"gatewayId": from, "gatewayAssignedAt": a.CreatedAt}, "openclaw": map[string]any{"status": "complete"}}, nil))
+	check(db.Users.SetFence(ctx, uid, "migration", map[string]any{"operationId": op.ID, "state": "preparing", "startedAt": op.CreatedAt}, "absent"))
+	check(db.Users.SetActivationLease(ctx, uid, map[string]any{"status": "failed", "leaseId": "prior-lease", "generation": 2, "sourceGatewayId": old, "sourceAssignmentEpoch": 0, "targetGatewayId": guest, "activationOperationId": activation, "failedAt": 300}, platformstate.ActivationLeaseFence{}))
+	check(db.Journal.CreateOperation(ctx, map[string]any{"id": activation, "kind": "migrate-user", "status": "failed", "createdBy": "fixture", "inputUid": uid, "gatewayId": guest, "createdAt": 100, "completedAt": 200, "expireAt": platformstate.JournalExpiry(op.CreatedAt), "rolledBack": true, "input": map[string]any{"uid": uid, "userSlug": slug, "source": "builder-activation-lease", "fromGatewayId": old, "toGatewayId": guest}, "steps": []any{}}))
+	load := func() error { return d.rebuildRun(op).loadAutomatic(ctx, db, &op) }
+	check(load())
+	creator := op.CreatedBy
+	op.CreatedBy = new("other")
+	if load() == nil {
+		t.Error("accepted an unrelated operation creator")
+	}
+	op.CreatedBy = creator
+	check(db.Gateways.PatchRoot(ctx, from, map[string]any{"desiredStatus": "running"}, nil))
+	if load() == nil {
+		t.Error("accepted a source that is no longer draining")
+	}
+	check(db.Gateways.PatchRoot(ctx, from, map[string]any{"desiredStatus": "draining"}, nil))
+	check(db.Transaction(ctx, platformstate.TransactionOptions{Label: "release-test-assignment"}, func(tx *platformstate.Store) error {
+		if e := tx.Users.SetGatewayMirror(ctx, uid, nil, nil); e != nil {
+			return e
+		}
+		return tx.Gateways.DeleteAssignment(ctx, from, uid, nil)
+	}))
 }

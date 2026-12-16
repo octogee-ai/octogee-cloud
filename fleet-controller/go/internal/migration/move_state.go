@@ -189,7 +189,10 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 		return state, err
 	}
 	if !validMoveOwner(req, state.Source, state.Target, *user, *op, state.retirement) {
-		ok, e := confirmedFailedDrain(ctx, tx, state.Source, state.Target, *user, a, *op)
+		if req.BuilderLease != "" || req.ReturnLease != "" {
+			return state, errScope
+		}
+		ok, e := ConfirmedFailedDrain(ctx, tx, state.Source, state.Target, *user, a, *op)
 		if e != nil {
 			return state, e
 		}

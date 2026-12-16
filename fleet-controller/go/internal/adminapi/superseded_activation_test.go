@@ -2,6 +2,7 @@ package adminapi
 
 import (
 	"errors"
+	"maps"
 	"testing"
 	"time"
 
@@ -64,6 +65,19 @@ func TestPostgresSharedDrainAfterSupersededActivation(t *testing.T) {
 	if op == nil {
 		t.Fatal("missing drain")
 	}
+	for _, field := range []string{"builderLease", "returnLease"} {
+		input := maps.Clone(op.Input)
+		input[field] = "other-lease"
+		f.check(f.db.Journal.PatchOperation(ctx, op.ID, placementRow{"input": input}, nil))
+		changed, e := f.db.Journal.GetOperation(ctx, op.ID)
+		f.check(e)
+		if _, e = migration.ReadMove(ctx, f.db, *changed); e == nil {
+			t.Errorf("accepted a Shared drain with %s", field)
+		}
+	}
+	f.check(f.db.Journal.PatchOperation(ctx, op.ID, placementRow{"input": op.Input}, nil))
+	op, err = f.db.Journal.GetOperation(ctx, op.ID)
+	f.check(err)
 	state, err := migration.ReadMove(ctx, f.db, *op)
 	f.check(err)
 	after, err := f.db.Users.Get(ctx, uid)

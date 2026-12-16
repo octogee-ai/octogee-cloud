@@ -104,7 +104,19 @@ func (r *rebuildRun) loadAutomatic(ctx context.Context, tx *platformstate.Store,
 			return errRebuildOwner
 		}
 		if u.ActivationLease["status"] == "failed" {
-			ok, e := migration.ConfirmedSupersededActivation(ctx, tx, *u, *r.prior, op.CreatedAt)
+			// Exclusion and compensation can skip the normal writer reads.
+			src, e := tx.Gateways.GetRoot(ctx, r.from)
+			if e != nil {
+				return e
+			}
+			dst, e := tx.Gateways.GetRoot(ctx, r.to)
+			if e != nil {
+				return e
+			}
+			if src == nil || dst == nil {
+				return errRebuildOwner
+			}
+			ok, e := migration.ConfirmedFailedDrain(ctx, tx, *src, *dst, *u, *r.prior, *op)
 			if e != nil {
 				return e
 			}

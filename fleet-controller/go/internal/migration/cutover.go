@@ -148,7 +148,7 @@ func ReadSharedCutover(ctx context.Context, tx *platformstate.Store, in HandoffR
 	if err != nil {
 		return CutoverState{}, err
 	}
-	failedDrain, err := confirmedFailedDrain(ctx, tx, *source, *target, *user, *prior, *op)
+	failedDrain, err := ConfirmedFailedDrain(ctx, tx, *source, *target, *user, *prior, *op)
 	if err != nil {
 		return CutoverState{}, err
 	}

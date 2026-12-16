@@ -68,8 +68,11 @@ func ConfirmedSupersededActivation(ctx context.Context, tx *platformstate.Store,
 	return true, nil
 }
 
-func confirmedFailedDrain(ctx context.Context, tx *platformstate.Store, src, dst platformstate.GatewayRoot, u platformstate.PlatformUserRecord, a platformstate.GatewayAssignment, op platformstate.OperationRecord) (bool, error) {
-	if src.GatewayClass != "shared" || dst.GatewayClass != "shared" || src.DesiredStatus != "draining" || a.GatewayID != src.GatewayID ||
+// ConfirmedFailedDrain binds the failed activation proof to a live automatic Shared drain.
+func ConfirmedFailedDrain(ctx context.Context, tx *platformstate.Store, src, dst platformstate.GatewayRoot, u platformstate.PlatformUserRecord, a platformstate.GatewayAssignment, op platformstate.OperationRecord) (bool, error) {
+	if src.GatewayClass != "shared" || dst.GatewayClass != "shared" || src.DesiredStatus != "draining" || dst.DesiredStatus != "running" ||
+		a.GatewayID != src.GatewayID || op.Input["fromGatewayId"] != src.GatewayID || op.Input["toGatewayId"] != dst.GatewayID ||
+		op.Input["builderLease"] != nil || op.Input["returnLease"] != nil ||
 		op.Origin == nil || *op.Origin != "automatic" || op.CreatedBy == nil || *op.CreatedBy != "glm-controller-placement-policy" || op.Input["source"] != "continuous-placement-policy" {
 		return false, nil
 	}
