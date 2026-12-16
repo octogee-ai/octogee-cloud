@@ -55,7 +55,15 @@ func TestPostgresFirstOperatorVM(t *testing.T) {
 				c.readRefuses(t, "first operator guest proof changed")
 			}
 			instance["firstOperatorHome"] = proof
-			c.registry(row{"vmInstance": instance})
+			cp := row{"instanceId": c.instance, "completedAt": 950}
+			c.registry(row{"vmInstance": instance, "vmHome": row{"lastCheckpoint": cp}})
+			f.check(f.db.Users.Patch(f.ctx, c.uid, row{"home": row{"homeCheckpoint": cp}}, nil))
+			c.readAccepts(t)
+			cp["instanceId"] = "88"
+			f.check(f.db.Users.Patch(f.ctx, c.uid, row{"home": row{"homeCheckpoint": cp}}, nil))
+			c.readRefuses(t, "first operator guest proof changed")
+			cp["instanceId"] = c.instance
+			f.check(f.db.Users.Patch(f.ctx, c.uid, row{"home": row{"homeCheckpoint": cp}}, nil))
 			f.check(f.db.Users.Patch(f.ctx, c.uid, row{"home": row{"homeMigration": row{"phase": "complete"}}}, nil))
 			c.readRefuses(t, "first operator guest proof changed")
 		})

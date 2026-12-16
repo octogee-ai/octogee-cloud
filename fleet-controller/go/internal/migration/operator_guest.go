@@ -3,6 +3,7 @@ package migration
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
@@ -31,7 +32,7 @@ func firstOperatorGuest(rt *platformstate.FleetRegistryRecord, op platformstate.
 		op.GatewayID == nil || *op.GatewayID != in.To || op.InputUID == nil || *op.InputUID != in.UID ||
 		op.Input["awaitGuestRelease"] != nil || p["sourceGatewayId"] != in.From || in.Epoch < 0 || p["sourceEpoch"] != float64(in.Epoch) ||
 		u.Fences.PendingNativeSchedulerRetirement != nil || h.Computer != nil || h.HomeArchive != nil || len(h.HomeErasure) != 0 ||
-		h.HomeMigration != nil || h.HomeCheckpoint != nil || h.HomeDisk["bootImage"] != nil {
+		h.HomeMigration != nil || h.HomeDisk["bootImage"] != nil {
 		return nil, deny
 	}
 	g := &operatorGuest{instance: retirementText(p, "instanceId"), name: retirementText(rt.VM, "instanceName"), zone: retirementText(rt.VM, "zone"),
@@ -40,9 +41,16 @@ func firstOperatorGuest(rt *platformstate.FleetRegistryRecord, op platformstate.
 		rt.VMInstance["ownerUid"] != in.UID || rt.VMInstance["builderSlug"] != in.Slug || rt.VMInstance["gatewayId"] != in.To ||
 		rt.VM["status"] != "RUNNING" || rt.VM["instanceId"] != g.instance || rt.VMStopOnPark != nil || rt.RetiredAt != nil ||
 		rt.VMHome["durableRebuildCandidate"] != nil || rt.VMHome["durableRebuildRetiredHome"] != nil ||
+		rt.VMHome["restoreCheckpoint"] != nil || rt.VMHome["returnOperationId"] != nil || rt.VMHome["parkRequestedAt"] != nil ||
 		g.name == "" || g.zone == "" || g.source == "" || !instanceNumber.MatchString(g.instance) || !instanceNumber.MatchString(g.boot) ||
 		!instanceNumber.MatchString(g.image) || !instanceNumber.MatchString(g.disk) || h.HomeDisk["id"] != g.disk || h.HomeDisk["source"] != g.source ||
 		op.Status == "running" && (in.ClaimStartedAt < op.CreatedAt || op.Output["targetPodUid"] != compute.GatewayVMPodName(in.To, g.instance)) {
+		return nil, deny
+	}
+	// A scheduled backup can finish after admission. It must be the
+	// checkpoint this same VM just reported, never a restored home.
+	if cp := h.HomeCheckpoint; cp != nil && (cp["instanceId"] != g.instance || retirementTime(cp, "completedAt") < target.CreatedAt ||
+		!reflect.DeepEqual(cp, rt.VMHome["lastCheckpoint"])) {
 		return nil, deny
 	}
 	return g, nil
