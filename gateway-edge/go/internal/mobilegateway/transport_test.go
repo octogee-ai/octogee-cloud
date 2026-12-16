@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"net/url"
 	"strings"
@@ -72,6 +73,12 @@ func (b *pairingBroker) calls() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return strings.Join(b.ops, ",")
+}
+
+func (b *pairingBroker) callFields(op string) map[string]any {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return maps.Clone(b.fields[op])
 }
 
 type pairingFixture struct {
@@ -292,14 +299,14 @@ func TestMobileSocketPairsAPhoneThroughItsNodeAndOperatorConnections(t *testing.
 	if ops := f.broker.calls(); ops != "inspect,authorize,reserve,commit" {
 		t.Fatalf("broker calls %s", ops)
 	}
-	committed := f.broker.fields["commit"]
+	committed := f.broker.callFields("commit")
 	if tokens := committed["httpTokens"].([]HTTPToken); len(tokens) != 1 || tokens[0].Hash != Digest("operator-token") || committed["nodeTokenIssuedAtMs"] != int64(1) {
 		t.Fatalf("commit %v", committed)
 	}
 
 	operator, hello := f.connect(phoneConnect(f.key, "operator", nativeNonce, "deviceToken", "operator-token"))
-	if hello["ok"] != true || f.broker.binding.State != "active" {
-		t.Fatalf("operator hello %v state %s", hello, f.broker.binding.State)
+	if state := f.state(); hello["ok"] != true || state != "active" {
+		t.Fatalf("operator hello %v state %s", hello, state)
 	}
 
 	f.mu.Lock()
@@ -308,8 +315,8 @@ func TestMobileSocketPairsAPhoneThroughItsNodeAndOperatorConnections(t *testing.
 	if reason := closedWith(t, operator); reason != "capability-revoked" && reason != "mobile-device-revoked" {
 		t.Fatalf("close %q", reason)
 	}
-	if f.broker.binding.State != "revoked" {
-		t.Fatalf("state %s", f.broker.binding.State)
+	if state := f.state(); state != "revoked" {
+		t.Fatalf("state %s", state)
 	}
 }
 

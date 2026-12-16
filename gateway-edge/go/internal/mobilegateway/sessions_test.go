@@ -43,8 +43,8 @@ func TestMobileSocketMapsThePhonesDefaultSessionToItsConversation(t *testing.T) 
 	if sent := <-f.requests; sent["params"].(map[string]any)["sessionKey"] != canonical {
 		t.Fatalf("gateway received %v", sent)
 	}
-	if f.broker.fields["session"]["agentId"] != "octogee-walter-coach" {
-		t.Fatalf("session lookup %v", f.broker.fields["session"])
+	if session := f.broker.callFields("session"); session["agentId"] != "octogee-walter-coach" {
+		t.Fatalf("session lookup %v", session)
 	}
 	reply := readFrame(t, c)
 	payload := reply["payload"].(map[string]any)
