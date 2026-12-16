@@ -184,11 +184,14 @@ func TestCompletedBuilderTargetAfterPlannedSharedRestore(t *testing.T) {
 		check(t, s, b, returned, true)
 	}
 	for name, change := range map[string]func(*retirementStore){
-		"missing restoreAttempt":       func(s *retirementStore) { s.ops[2].RestoreAttempt = nil },
-		"unacknowledged restore":       func(s *retirementStore) { s.ops[2].RestoreAttempt["phase"] = "dispatched" },
-		"mismatched dispatchedAt":      func(s *retirementStore) { s.ops[2].RestoreAttempt["dispatchedAt"] = 32 },
-		"mismatched acknowledgedAt":    func(s *retirementStore) { s.ops[2].RestoreAttempt["acknowledgedAt"] = 34 },
-		"dispatched after cutover":     func(s *retirementStore) { s.ops[2].RestoreAttempt["dispatchedAt"] = 36; s.assignments["shared-b"][0].CreatedAt = 36 },
+		"missing restoreAttempt":    func(s *retirementStore) { s.ops[2].RestoreAttempt = nil },
+		"unacknowledged restore":    func(s *retirementStore) { s.ops[2].RestoreAttempt["phase"] = "dispatched" },
+		"mismatched dispatchedAt":   func(s *retirementStore) { s.ops[2].RestoreAttempt["dispatchedAt"] = 32 },
+		"mismatched acknowledgedAt": func(s *retirementStore) { s.ops[2].RestoreAttempt["acknowledgedAt"] = 34 },
+		"dispatched after cutover": func(s *retirementStore) {
+			s.ops[2].RestoreAttempt["dispatchedAt"] = 36
+			s.assignments["shared-b"][0].CreatedAt = 36
+		},
 		"mismatched restore operation": func(s *retirementStore) { s.ops[2].RestoreAttempt["operationId"] = "other" },
 		"mismatched restore gateway":   func(s *retirementStore) { s.ops[2].RestoreAttempt["gatewayId"] = "shared-c" },
 		"mismatched restore epoch":     func(s *retirementStore) { s.ops[2].RestoreAttempt["assignmentEpoch"] = 9 },
