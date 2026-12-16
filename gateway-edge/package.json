@@ -33,7 +33,7 @@
     "@aws-sdk/client-sts": "^3.1185.0",
     "@google-cloud/kms": "^6.4.0",
     "@google-cloud/secret-manager": "^8.0.0",
-    "@google-cloud/storage": "^9.0.0",
+    "@google-cloud/storage": "^9.1.0",
     "@octogee/core": "workspace:*",
     "@octogee/shared": "workspace:*",
     "@ricky0123/vad-web": "^0.0.31",
