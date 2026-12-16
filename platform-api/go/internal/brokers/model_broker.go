@@ -28,8 +28,11 @@ import (
 var (
 	bareGatewayIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 	templateKeyRe   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$`)
-	contextFileRe   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
 	safeAgentIDRe   = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+
+	removableContextFiles = map[string]bool{
+		"BOOTSTRAP.md": true,
+	}
 )
 
 type ModelBrokerTokenLimits struct {
@@ -556,8 +559,8 @@ func validRuntimePolicy(pol RuntimeModelPolicy) bool {
 		return false
 	}
 	for _, v := range files {
-		file, _ := v.(string)
-		if !contextFileRe.MatchString(file) {
+		file, ok := v.(string)
+		if !ok || !removableContextFiles[file] {
 			return false
 		}
 	}

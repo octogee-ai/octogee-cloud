@@ -1481,6 +1481,9 @@ func (l *LifecycleService) MountOrConvergeUser(ctx context.Context, uid, slug, d
 	if err != nil {
 		return err
 	}
+	if err := l.applyContextFilePolicy(snap); err != nil {
+		return err
+	}
 	stage = "membership"
 	if snap.MMUserIDMissing() && snap.ProvisionedBy != "service" {
 		if mmUpdate, err := l.Broker.Base.ProvisionMattermost(ctx, uid); err == nil {
