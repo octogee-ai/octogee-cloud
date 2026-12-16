@@ -15,6 +15,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/prestopflush"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/servicelogger"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/surgeopenclaw"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
@@ -238,6 +239,13 @@ func RunMain(ctx context.Context, lookup func(string) string, logger *servicelog
 		}
 	}
 
+	var stateStore func() *runtimerestore.PostgresAnchor
+	if gwClass == "shared" {
+		report := &stateStoreReport{ops: runtimerestore.NodeAnchorOps{LookupEnv: lookup}, file: runtimerestore.LocalStateStorePath(runtimerestore.OpenClawStateRoot(lookup)), log: logFn}
+		go report.run(ctx, 30*time.Second)
+		stateStore = report.current
+	}
+
 	internalKey := lookup("OPENCLAW_GATEWAY_TOKEN")
 	subscriptions := &subscriptionWorker{ctx: ctx, dir: openclawDir, runner: subscriptionRunner}
 	defer subscriptions.close()
@@ -261,6 +269,7 @@ func RunMain(ctx context.Context, lookup func(string) string, logger *servicelog
 		Migration:          migHTTP,
 		ProbeHealthz:       probeHealthz,
 		BrokerSettledFn:    getProfilesSettled,
+		StateStore:         stateStore,
 		Log:                logFn,
 	})
 
