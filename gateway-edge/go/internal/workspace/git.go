@@ -19,6 +19,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/logging"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/workspacegit"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/workspacelease"
 )
 
@@ -348,7 +349,7 @@ func DefaultGitRunner(ctx context.Context, cwd string, args []string, stdin stri
 	switch args[0] {
 	case "status", "diff", "diff-tree", "log", "branch", "switch", "add", "reset", "rm", "rev-parse", "ls-files", "ls-remote", "push", "ls-tree", "cat-file", "fetch", "merge-base", "merge", "rebase":
 	case "-c":
-		if len(args) < 5 || !strings.HasPrefix(args[1], "user.name=") || args[2] != "-c" || !strings.HasPrefix(args[3], "user.email=") || (args[4] != "commit" && args[4] != "rebase") {
+		if len(args) < 5 || !strings.HasPrefix(args[1], "user.name=") || args[2] != "-c" || !strings.HasPrefix(args[3], "user.email=") || (args[4] != "commit" && args[4] != "rebase" && args[4] != "merge") {
 			return "", &GitError{Code: ErrInternal, Message: "invalid git identity options"}
 		}
 	default:
@@ -708,6 +709,42 @@ func acquireWorkspaceMutationLease(dir, root string) (func(), bool) {
 	return func() { once.Do(func() { _ = lease.Release() }) }, true
 }
 
+// A mounted workspace can predate the supervisor's clone-time checks.
+// Validate before staging any edits. A staged change also requires checking
+// HEAD, since the index may already have lost the original marker contents.
+func checkMarkerRemoval(ctx context.Context, runner GitRunner, dir string) *GitError {
+	run := func(args ...string) (string, *GitError) {
+		return runner(ctx, dir, append(args, "--", workspaceMounted, workspaceMigratingIn), "", DefaultGitTimeout)
+	}
+	refuse := &GitError{Code: ErrInternal, Message: "workspace contains an unexpected runtime marker"}
+	index, gerr := run("ls-files", "--stage", "-z")
+	if gerr != nil {
+		return gerr
+	}
+	paths, err := workspacegit.EmptyRuntimeMarkers(index, workspaceMounted, workspaceMigratingIn)
+	if err != nil {
+		return refuse
+	}
+	for _, name := range paths {
+		info, e := os.Lstat(filepath.Join(dir, name))
+		if !os.IsNotExist(e) && (e != nil || !info.Mode().IsRegular() || info.Size() != 0) {
+			return refuse
+		}
+	}
+	staged, gerr := run("diff", "--cached", "--name-only", "-z")
+	if gerr != nil || staged == "" {
+		return gerr
+	}
+	tree, gerr := run("ls-tree", "-z", "HEAD")
+	if gerr != nil {
+		return gerr
+	}
+	if _, err := workspacegit.EmptyRuntimeMarkers(tree, workspaceMounted, workspaceMigratingIn); err != nil {
+		return refuse
+	}
+	return nil
+}
+
 func GitCommit(ctx context.Context, runner GitRunner, dir, message string, author CommitAuthor, excludePaths []string, repo CheckoutRepository) (CommitResult, *GitError) {
 	if runner == nil {
 		runner = DefaultGitRunner
@@ -731,6 +768,11 @@ func GitCommit(ctx context.Context, runner GitRunner, dir, message string, autho
 		}
 	}
 
+	if repo.Kind == "workspace" {
+		if err := checkMarkerRemoval(ctx, runner, dir); err != nil {
+			return CommitResult{}, err
+		}
+	}
 	excludedSet := map[string]bool{}
 	for _, p := range append(WorkspaceExcludedPaths(dir), excludePaths...) {
 		if p != "" {
@@ -1112,16 +1154,30 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 	} else {
 		remote := "refs/remotes/origin/" + branch
 		_, _ = runner(ctx, dir, []string{"fetch", "--no-tags", "--no-recurse-submodules", endOfOptions, "origin", "+refs/heads/" + branch + ":" + remote}, "", DefaultGitPushTimeout)
-		rebase := true
+		action := "rebase"
 		if opts.Repository.Kind == "workspace" {
-			// Rebasing can install stale runtime markers from an older edge.
-			// If either side touched one, only allow a normal fast-forward push.
-			touched, err := runner(ctx, dir, []string{"log", "-1", "--full-history", "--format=%H", remote + "...HEAD", "--", workspaceMounted, workspaceMigratingIn}, "", DefaultGitTimeout)
-			rebase = err == nil && touched == ""
+			// Never replay remote marker changes onto live runtime state. If
+			// only our side retired markers, rebase would first check out the
+			// old tree over the live files. Merge from the cleaned side instead.
+			changes := func(revs string) (string, *GitError) {
+				return runner(ctx, dir, []string{"log", "-1", "--full-history", "--format=%H", revs, "--", workspaceMounted, workspaceMigratingIn}, "", DefaultGitTimeout)
+			}
+			if touched, err := changes(remote + "...HEAD"); err != nil {
+				action = ""
+			} else if touched != "" {
+				action = ""
+				if incoming, e := changes("HEAD.." + remote); e == nil && incoming == "" {
+					action = "merge"
+				}
+			}
 		}
-		if rebase {
-			if _, rerr := runner(ctx, dir, []string{"-c", "user.name=" + opts.Author.Name, "-c", "user.email=" + opts.Author.Email, "rebase", endOfOptions, remote}, "", DefaultGitCommitTimeout); rerr != nil {
-				_, _ = runner(ctx, dir, []string{"rebase", "--abort"}, "", DefaultGitTimeout)
+		if action != "" {
+			args := []string{"-c", "user.name=" + opts.Author.Name, "-c", "user.email=" + opts.Author.Email, action}
+			if action == "merge" {
+				args = append(args, "--no-edit", "--no-overwrite-ignore", "--no-verify")
+			}
+			if _, rerr := runner(ctx, dir, append(args, endOfOptions, remote), "", DefaultGitCommitTimeout); rerr != nil {
+				_, _ = runner(ctx, dir, []string{action, "--abort"}, "", DefaultGitTimeout)
 			}
 		}
 	}

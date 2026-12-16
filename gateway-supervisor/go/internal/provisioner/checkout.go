@@ -757,16 +757,12 @@ func (l *LifecycleService) populateWorkspace(ctx context.Context, stage string) 
 	if err != nil {
 		return err
 	}
-	if len(entries) > 0 {
-		const emptyMarker = "100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0" // Git index entry for an empty file.
-		markers := []string{"update-index", "--skip-worktree", "--"}
-		for entry := range strings.SplitSeq(strings.TrimSuffix(string(entries), "\x00"), "\x00") {
-			info, name, ok := strings.Cut(entry, "\t")
-			if !ok || (name != MigratingInPinFile && name != MountedMarkerFile) || info != emptyMarker {
-				return errors.New("workspace contains an unexpected runtime marker")
-			}
-			markers = append(markers, name)
-		}
+	paths, err := workspacegit.EmptyRuntimeMarkers(string(entries), MountedMarkerFile, MigratingInPinFile)
+	if err != nil {
+		return err
+	}
+	if len(paths) > 0 {
+		markers := append([]string{"update-index", "--skip-worktree", "--"}, paths...)
 		if err := git(markers...).Run(); err != nil {
 			return err
 		}

@@ -155,3 +155,77 @@ func TestWorkspaceCleanSaveRetiresTrackedMarkersAndPreservesGitlink(t *testing.T
 		}
 	}
 }
+
+func TestWorkspaceMarkerRetirementMergesUnrelatedRemoteEdit(t *testing.T) {
+	f, remote := pushableCheckout(t, "dana")
+	pin := filepath.Join(f.work, workspaceMigratingIn)
+	f.write(pin, "")
+	f.git(f.work, "add", "notes.md", pin)
+	f.git(f.work, "commit", "-qm", "legacy")
+	f.git(f.work, "push", "-q", remote, "main")
+	f.git(f.work, "update-index", "--skip-worktree", "--", pin)
+	before, err := os.Stat(pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	other := filepath.Join(f.root, "other")
+	f.git(f.root, "clone", "-q", remote, other)
+	f.write(filepath.Join(other, "remote.md"), "other edit")
+	f.git(other, "add", "remote.md")
+	f.git(other, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "unrelated remote edit")
+	f.git(other, "push", "-q", remote, "main")
+
+	f.write(filepath.Join(f.work, "notes.md"), "local edit")
+	opts := CommitAndPushOptions{Author: CommitAuthor{Name: "a", Email: "a@example.invalid"}, Message: "save", Repository: CheckoutRepository{Kind: "workspace"}}
+	res, gerr := CommitAndPushWorkspace(t.Context(), nil, f.work, opts)
+	if gerr != nil || !res.Pushed || !res.Committed {
+		t.Fatalf("workspace save: %+v %v", res, gerr)
+	}
+	if f.git(remote, "show", "main:notes.md") != "local edit" || f.git(remote, "show", "main:remote.md") != "other edit" || f.git(remote, "ls-tree", "main", "--", workspaceMigratingIn) != "" {
+		t.Fatal("remote must contain both edits and no migration pin")
+	}
+	after, err := os.Stat(pin)
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatal("live migration pin replaced")
+	}
+}
+
+func TestWorkspaceSaveRejectsUnexpectedTrackedMarkers(t *testing.T) {
+	for _, kind := range []string{"nonempty", "overwritten", "directory", "staged", "staged-empty", "staged-deletion", "locally-modified"} {
+		t.Run(kind, func(t *testing.T) {
+			f := platformCheckout(t)
+			marker := filepath.Join(f.work, workspaceMounted)
+			switch kind {
+			case "directory":
+				f.write(filepath.Join(marker, "data"), "unexpected")
+			case "staged", "locally-modified":
+				f.write(marker, "")
+			default:
+				f.write(marker, "unexpected")
+			}
+			f.git(f.work, "add", ".system")
+			f.git(f.work, "commit", "-qm", "existing checkout")
+			switch kind {
+			case "overwritten", "staged-empty":
+				f.write(marker, "")
+				if kind == "staged-empty" {
+					f.git(f.work, "add", ".system")
+				}
+			case "staged-deletion":
+				f.git(f.work, "rm", "--cached", marker)
+			case "staged", "locally-modified":
+				f.write(marker, "unexpected")
+				if kind == "staged" {
+					f.git(f.work, "add", ".system")
+				}
+			}
+			index := f.git(f.work, "ls-files", "--stage")
+			head := f.git(f.work, "rev-parse", "HEAD")
+			_, gerr := GitCommit(t.Context(), nil, f.work, "save", CommitAuthor{Name: "a", Email: "a@example.invalid"}, nil, CheckoutRepository{Kind: "workspace"})
+			if gerr == nil || f.git(f.work, "rev-parse", "HEAD") != head || f.git(f.work, "ls-files", "--stage") != index {
+				t.Fatal("unrecognized marker was silently removed or modified the index")
+			}
+		})
+	}
+}
