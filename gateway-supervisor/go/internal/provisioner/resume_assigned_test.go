@@ -21,9 +21,33 @@ import (
 
 type assignedRPC struct {
 	deliveryRPC
-	failChannel bool
+	failChannel         bool
+	reloads, startCalls int
+	onReload            func() (SecretsReloadResult, error)
+	revision            string
+	degraded            []DegradedSecretOwner
+	statusErr           error
+	statusCalls         int
 }
 
+func (a *assignedRPC) ConfigGet(ctx context.Context) (ConfigGetResult, error) {
+	got, err := a.deliveryRPC.ConfigGet(ctx)
+	if a.revision != "" {
+		got.AppliedConfigHash, got.ConfigRevisionHash = a.revision, a.revision
+	}
+	return got, err
+}
+func (a *assignedRPC) SecretsReload(ctx context.Context) (SecretsReloadResult, error) {
+	a.reloads++
+	if a.onReload != nil {
+		return a.onReload()
+	}
+	return a.deliveryRPC.SecretsReload(ctx)
+}
+func (a *assignedRPC) DegradedSecretsStatus(context.Context) ([]DegradedSecretOwner, error) {
+	a.statusCalls++
+	return a.degraded, a.statusErr
+}
 func (a *assignedRPC) ConfigPatch(_ context.Context, patch any, base string, paths []string) (ConfigPatchResult, error) {
 	if base != "hash" {
 		return ConfigPatchResult{}, errRefuseStage
@@ -33,6 +57,7 @@ func (a *assignedRPC) ConfigPatch(_ context.Context, patch any, base string, pat
 	return ConfigPatchResult{OK: true, Config: patch, Hash: "after"}, nil
 }
 func (a *assignedRPC) ChannelsStart(ctx context.Context, channel, id string) (bool, error) {
+	a.startCalls++
 	if a.failChannel {
 		return false, errRefuseStage
 	}
@@ -66,16 +91,24 @@ func TestResumeCommittedSettingsOnlyAfterAssignment(t *testing.T) {
 		}
 	}
 	check(os.WriteFile(file, []byte(`{"cron":{"enabled":true}}`), 0600))
-	var fenced, reportUnavailable atomic.Bool
+	var fenced, reportUnavailable, reassigned, newEpoch atomic.Bool
 	var provisioned, resumed atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/internal/fleet/uid-for-slug":
+			if reassigned.Load() {
+				fmt.Fprint(w, `{"uid":"u2"}`)
+				return
+			}
 			fmt.Fprint(w, `{"uid":"u1"}`)
 		case "/internal/fleet/user-snapshot":
 			fmt.Fprintf(w, `{"user":{"uid":"u1","slug":"alice","gatewayId":"gw","status":"complete","persona":null,"planInputs":{},"contextTemplateKey":"fixture","runtimeMutationFenced":%t}}`, fenced.Load())
 		case "/internal/fleet/assignment-roster":
-			fmt.Fprint(w, `{"assignments":[{"uid":"u1","epoch":1,"state":"serving"}]}`)
+			epoch := 1
+			if newEpoch.Load() {
+				epoch++
+			}
+			fmt.Fprintf(w, `{"assignments":[{"uid":"u1","epoch":%d,"state":"serving"}]}`, epoch)
 		case "/internal/fleet/provisioned":
 			var report struct {
 				UID, GatewayID string
@@ -131,6 +164,56 @@ func TestResumeCommittedSettingsOnlyAfterAssignment(t *testing.T) {
 	if err = sysconfiglease.EnableSystemConfigWatch(t.Context(), root, "alice", fence); err == nil {
 		t.Fatal("released new watch generation")
 	}
+	if rpc.reloads != 0 || rpc.startCalls != 0 {
+		t.Fatal("unassigned target reloaded or started")
+	}
+	// The first resume enables the dormant account. OpenClaw may have
+	// published a cold secret owner even though the patch was applied.
+	// Subsequent attempts must retry the reload without rewriting config.
+	for _, mode := range []string{"reload-error", "missing-ack", "unresolved-owner", "status-error", "owner-changed", "epoch-changed", "config-replaced"} {
+		t.Run(mode, func(t *testing.T) {
+			before := rpc.reloads
+			rpc.onReload = func() (SecretsReloadResult, error) {
+				if asMap(mattermostAccounts(rpc.cfg)["alice-coach"])["enabled"] != true {
+					t.Fatal("reloaded before enabling the assigned coach")
+				}
+				switch mode {
+				case "reload-error":
+					return SecretsReloadResult{}, errRefuseStage
+				case "missing-ack":
+					return SecretsReloadResult{}, nil
+				case "unresolved-owner":
+					rpc.degraded = []DegradedSecretOwner{{OwnerKind: "account", OwnerID: "mattermost:alice-coach", State: "unavailable"}}
+					return SecretsReloadResult{OK: true, WarningCount: 1}, nil
+				case "status-error":
+					rpc.statusErr = errRefuseStage
+					return SecretsReloadResult{OK: true, WarningCount: 1}, nil
+				case "owner-changed":
+					reassigned.Store(true)
+				case "epoch-changed":
+					newEpoch.Store(true)
+				case "config-replaced":
+					rpc.revision = "new-revision"
+				}
+				return SecretsReloadResult{OK: true}, nil
+			}
+			defer func() {
+				rpc.onReload = nil
+				rpc.degraded = nil
+				rpc.statusErr = nil
+				rpc.revision = ""
+				reassigned.Store(false)
+				newEpoch.Store(false)
+			}()
+			signedTransferCall(t, key)(m, "resume", body, 409)
+			if rpc.patches != 1 || rpc.reloads != before+1 || rpc.startCalls != 0 {
+				t.Fatalf("patches=%d reloads=%d starts=%d", rpc.patches, rpc.reloads-before, rpc.startCalls)
+			}
+			if v, err := sysconfiglease.IsSystemConfigRuntimeProjection(root, "alice"); !v || err != nil || provisioned.Load() != 0 || resumed.Load() != 0 {
+				t.Fatal("unconfirmed reload released the target")
+			}
+		})
+	}
 	rpc.failChannel = true
 	call(m, "resume", body, 409)
 	if v, err := sysconfiglease.IsSystemConfigRuntimeProjection(root, "alice"); !v || err != nil || provisioned.Load() != 0 || resumed.Load() != 0 {
@@ -139,12 +222,18 @@ func TestResumeCommittedSettingsOnlyAfterAssignment(t *testing.T) {
 	rpc.failChannel = false
 	// The broker can lose its user store after channels start. A retry must
 	// complete the handoff without applying the committed settings twice.
+	beforeReload := rpc.reloads
 	reportUnavailable.Store(true)
 	call(m, "resume", body, 500)
-	if rpc.patches != 1 || provisioned.Load() != 1 || resumed.Load() != 0 {
+	if rpc.reloads != beforeReload+1 || rpc.patches != 1 || provisioned.Load() != 1 || resumed.Load() != 0 {
 		t.Fatal("unexpected progress during broker outage")
 	}
 	reportUnavailable.Store(false)
+	// Disabled account references can warn without a degraded owner.
+	statusBefore := rpc.statusCalls
+	rpc.onReload = func() (SecretsReloadResult, error) {
+		return SecretsReloadResult{OK: true, WarningCount: 1}, nil
+	}
 	resume := func(request map[string]any) {
 		t.Helper()
 		reply := call(m, "resume", request, 200)
@@ -153,6 +242,10 @@ func TestResumeCommittedSettingsOnlyAfterAssignment(t *testing.T) {
 		}
 	}
 	resume(body)
+	rpc.onReload = nil
+	if rpc.statusCalls != statusBefore+1 {
+		t.Fatal("warning accepted without checking runtime owners")
+	}
 	if v, err := sysconfiglease.IsSystemConfigRuntimeProjection(root, "alice"); v || err != nil || provisioned.Load() != 2 || resumed.Load() != 1 {
 		t.Fatal("incomplete activation")
 	}
@@ -161,10 +254,18 @@ func TestResumeCommittedSettingsOnlyAfterAssignment(t *testing.T) {
 	}
 
 	// A later move rolls back to this gateway as the source, with no role.
+	beforeReload = rpc.reloads
 	started := rpc.started
 	resume(map[string]any{"slug": "alice", "migrationId": "mig-back"})
-	if rpc.started != started+1 || resumed.Load() != 2 || provisioned.Load() != 2 || rpc.patches != 1 {
+	if rpc.reloads != beforeReload || rpc.started != started+1 || resumed.Load() != 2 || provisioned.Load() != 2 || rpc.patches != 1 {
 		t.Fatal("source rollback should only restart channels and voice")
+	}
+	// Shared activation already resolves its accounts before cutover. A
+	// per-user resume must never reload unrelated Shared credentials.
+	m.Lifecycle.Isolated = false
+	m.Lifecycle.BuilderSlug = ""
+	if _, err := m.resumeAssigned(t.Context(), "alice", "mig-shared", 1); err != nil || rpc.reloads != beforeReload || rpc.started != started+2 {
+		t.Fatalf("Shared resume changed reload behavior: %v", err)
 	}
 }
 

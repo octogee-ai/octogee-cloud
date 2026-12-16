@@ -46,17 +46,30 @@ func ownedAccount(id, slug string) bool {
 func mattermostAccounts(config any) map[string]any {
 	return asMap(asMap(asMap(asMap(config)["channels"])["mattermost"])["accounts"])
 }
-func (m *MigrationHTTPState) setUserChannels(ctx context.Context, slug string, start bool, expected map[string]any) error {
+func (m *MigrationHTTPState) channelConfig(ctx context.Context, expected map[string]any) (ConfigGetResult, error) {
 	if m.RPC == nil {
-		return errFresh
+		return ConfigGetResult{}, errFresh
 	}
 	cfg, err := m.RPC.ConfigGet(ctx)
 	if err != nil {
-		return err
+		return ConfigGetResult{}, err
 	}
 	if expected != nil && (cfg.ConfigRevisionHash == "" || cfg.ConfigRevisionHash != cfg.AppliedConfigHash || !mergePatchValueAlreadyApplied(cfg.Config, expected)) {
-		return errUnconfirmed
+		return ConfigGetResult{}, errUnconfirmed
 	}
+	return cfg, nil
+}
+
+func (m *MigrationHTTPState) setUserChannels(ctx context.Context, slug string, start bool, expected map[string]any) error {
+	cfg, err := m.channelConfig(ctx, expected)
+	if err != nil {
+		return err
+	}
+	return m.applyUserChannels(ctx, slug, start, cfg)
+}
+
+func (m *MigrationHTTPState) applyUserChannels(ctx context.Context, slug string, start bool, cfg ConfigGetResult) error {
+	var err error
 	for id := range mattermostAccounts(cfg.Config) {
 		if !ownedAccount(id, slug) {
 			continue
@@ -233,7 +246,41 @@ func (m *MigrationHTTPState) resumeAssigned(ctx context.Context, slug, migration
 	if err = current(); err != nil {
 		return "", err
 	}
-	if err = m.setUserChannels(ctx, slug, true, expected); err != nil {
+	cfg, err := m.channelConfig(ctx, expected)
+	if err != nil {
+		return "", err
+	}
+	if m.Lifecycle.Isolated {
+		// The import applied disabled accounts. Even an already-applied
+		// activation can still have a cold runtime snapshot on retry.
+		revision := cfg.ConfigRevisionHash
+		reload, err := m.RPC.SecretsReload(ctx)
+		if err != nil {
+			return "", err
+		}
+		if !reload.OK {
+			return "", errUnconfirmed
+		}
+		if reload.WarningCount != 0 {
+			// Disabled accounts can warn even when all live owners resolved.
+			// Never start on a degraded or unreadable isolated snapshot.
+			owners, err := m.RPC.DegradedSecretsStatus(ctx)
+			if err != nil || len(owners) != 0 {
+				return "", errUnconfirmed
+			}
+		}
+		if err = current(); err != nil {
+			return "", err
+		}
+		cfg, err = m.channelConfig(ctx, expected)
+		if err != nil {
+			return "", err
+		}
+		if cfg.ConfigRevisionHash != revision {
+			return "", errUnconfirmed
+		}
+	}
+	if err = m.applyUserChannels(ctx, slug, true, cfg); err != nil {
 		return "", err
 	}
 	if err = current(); err != nil {
