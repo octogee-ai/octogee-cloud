@@ -84,7 +84,7 @@ func (m *moveSession) read(ctx context.Context, tx *platformstate.Store) error {
 	if err != nil {
 		return err
 	}
-	if !reflect.DeepEqual(s.warm, m.warm) || !reflect.DeepEqual(s.retirement, m.retirement) || !reflect.DeepEqual(s.Request, m.Request) || s.Assignment.Revision != m.Assignment.Revision || s.Source.Revision != m.MoveState.Source.Revision || s.Target.Revision != m.MoveState.Target.Revision || !reflect.DeepEqual(s.Transfer, m.Transfer) {
+	if !reflect.DeepEqual(s.first, m.first) || !reflect.DeepEqual(s.warm, m.warm) || !reflect.DeepEqual(s.retirement, m.retirement) || !reflect.DeepEqual(s.Request, m.Request) || s.Assignment.Revision != m.Assignment.Revision || s.Source.Revision != m.MoveState.Source.Revision || s.Target.Revision != m.MoveState.Target.Revision || !reflect.DeepEqual(s.Transfer, m.Transfer) {
 		return errors.New("migration state changed")
 	}
 	if m.Request.Diskless {
@@ -403,6 +403,8 @@ func (s MoveState) operatorRebind() *surge.OperatorRebind {
 		proof.TargetPodUID = compute.GatewayVMPodName(in.To, s.warm.instance)
 		proof.Generation = s.Target.Allocation.Generation
 		proof.ReturnMigrationID = "mig-" + s.warm.prior
+	case s.first != nil:
+		proof.TargetPodUID = compute.GatewayVMPodName(in.To, s.first.instance)
 	default:
 		return nil
 	}
@@ -417,6 +419,11 @@ func (m *moveSession) transfer(ctx context.Context, mode string) error {
 	}
 	if completedTask(task, in) {
 		return nil
+	}
+	if m.first != nil && (mode == "pre" || mode == "final") {
+		if err := m.first.verify(ctx, m.VM, in, m.SharedMove.Target); err != nil {
+			return err
+		}
 	}
 	w.Check = func(ctx context.Context, _ HandoffRequest) error { return m.check(ctx) }
 	w.operatorRebind = m.operatorRebind()

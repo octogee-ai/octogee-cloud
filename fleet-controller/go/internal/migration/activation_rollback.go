@@ -100,6 +100,21 @@ func VerifyOperatorRebindRollback(ctx context.Context, tx *platformstate.Store, 
 	return verifyRollbackTransfers(ctx, tx, op, in)
 }
 
+// VerifyFirstOperatorRollback proves a first, unused operator destination.
+// Deletion may only park it after a failed pre-copy and target unmount,
+// never after the source was quiesced or a final transfer was created.
+func VerifyFirstOperatorRollback(ctx context.Context, tx *platformstate.Store, op *platformstate.OperationRecord, in HandoffRequest, instance string, booted, deletion int64) error {
+	if op == nil || op.ID == "" || op.Origin != nil || op.CancelledByDeletionID != nil ||
+		op.RetryRequestedAt != nil || op.StallPark != nil || op.LastResumedAt != nil || len(op.AttemptHistory) != 0 ||
+		op.Output["priorSchedulerDigest"] != nil || op.CreatedAt <= 0 || booted < op.CreatedAt || len(op.Steps) != 3 ||
+		!earlyRollback(op, in, instance, "operator-isolated-gateway") || *op.StartedAt < booted ||
+		op.FirstStartedAt == nil || *op.FirstStartedAt != *op.StartedAt || *op.CompletedAt > deletion {
+		return errRetirement
+	}
+	in.ClaimStartedAt = *op.StartedAt
+	return verifyRollbackTransfers(ctx, tx, op, in)
+}
+
 func verifyRollbackTransfers(ctx context.Context, tx *platformstate.Store, op *platformstate.OperationRecord, in HandoffRequest) error {
 	transfer, err := tx.ScheduleTransfers.Get(ctx, in.UID, in.MigrationID)
 	if err != nil {

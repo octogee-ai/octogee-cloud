@@ -15,6 +15,7 @@ import (
 type MoveState struct {
 	retirement *retirementPlan
 	warm       *operatorGuest
+	first      *operatorGuest
 	// Set only for the final check following an acknowledged cluster source
 	// unmount. Never persisted or inferred from an in-progress cleanup step.
 	UnmountedSourcePodUID string
@@ -103,6 +104,7 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 			req.ToRelease = root.DesiredRelease
 		}
 	}
+	var targetRuntime *platformstate.FleetRegistryRecord
 	if state.Target.GatewayClass == "isolated" {
 		req.BuilderLease = state.Target.Allocation.LeaseID
 		rt, e := tx.FleetRegistry.Get(ctx, req.To)
@@ -110,6 +112,7 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 			return state, e
 		}
 		state.TargetPodBacked = currentPodTarget(rt)
+		targetRuntime = rt
 	}
 	if state.Source.GatewayClass == "isolated" {
 		req.ReturnLease = state.Source.Allocation.LeaseID
@@ -197,6 +200,13 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 	}
 	if op.CutoverCommittedAt == nil && op.Input["source"] == "operator-isolated-gateway" && op.Input["awaitGuestRelease"] != nil {
 		state.warm, err = readOperatorGuest(ctx, tx, *op, req, state.Target, *user)
+		if err != nil {
+			return state, err
+		}
+	} else if targetRuntime != nil && op.CutoverCommittedAt == nil && state.retirement == nil &&
+		op.Input["source"] == "operator-isolated-gateway" && state.Target.Allocation.Generation == 1 &&
+		targetRuntime.VMInstance["firstOperatorHome"] != nil {
+		state.first, err = firstOperatorGuest(targetRuntime, *op, req, state.Target, *user)
 		if err != nil {
 			return state, err
 		}

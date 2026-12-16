@@ -442,6 +442,16 @@ func verifyFirstBoot(t *testing.T, d *deploymentReconciler, payload map[string]a
 	if user.Home.HomeDisk["id"] != "11" || staged.VM["instanceId"] != machine.state.ID || machine.retained && user.Home.HomeDisk["bootImage"] == nil || staged.Lifecycle != "provisioning" || staged.VMInstance["ownerUid"] != uid {
 		t.Fatal("first boot did not persist the protected home and VM binding")
 	}
+	first := nestedMap(staged.VMInstance, "firstOperatorHome")
+	if spot {
+		if first["operationId"] != "spot-move" || first["leaseId"] != leaseID || first["sourceGatewayId"] != from ||
+			first["sourceEpoch"] != float64(1) || first["instanceId"] != machine.state.ID ||
+			first["homeDiskId"] != "11" || first["homeDiskSource"] != machine.home["source"] || first["bootDiskId"] != "102" || first["bootImageId"] != "101" {
+			t.Fatal("first operator VM did not bind the new home to the original move")
+		}
+	} else if first != nil {
+		t.Fatal("issued a first operator receipt on a different boot path")
+	}
 	if err := d.observeVM(ctx, *root, staged); err == nil {
 		t.Fatal("admitted VM before healthy boot")
 	}
