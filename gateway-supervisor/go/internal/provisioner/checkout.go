@@ -793,7 +793,7 @@ func (l *LifecycleService) cloneGitea(ctx context.Context, slug, dir, target, re
 	args := []string{"-c", "core.symlinks=false", "clone", "--separate-git-dir=" + meta}
 	workspace := target == l.metadataPath(slug, "")
 	if workspace {
-		args = append(args, "--no-checkout")
+		args = append(args, "--no-checkout", "--no-recurse-submodules")
 	}
 	if checkpoint != nil {
 		branch = "octogee-" + checkpoint[1]

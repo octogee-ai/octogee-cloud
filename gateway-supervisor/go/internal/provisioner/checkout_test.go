@@ -177,7 +177,7 @@ func TestCheckoutGuards(t *testing.T) {
 	}
 }
 
-func TestRestoreTrackedRuntimeMarkers(t *testing.T) {
+func TestRestoreTrackedRuntimeMarkersWithUninitializedGitlink(t *testing.T) {
 	srv, git, fixture, _ := checkoutFixture(t)
 	remote := filepath.Join(filepath.Dir(fixture), "alice", "workspace.git")
 	if err := os.MkdirAll(filepath.Join(fixture, ".system"), 0700); err != nil {
@@ -188,7 +188,17 @@ func TestRestoreTrackedRuntimeMarkers(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	git(fixture, "add", ".system")
+	// This gitlink names a child commit absent from the workspace object store.
+	const oid = "1234567890123456789012345678901234567890"
+	child := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("workspace restore contacted the submodule remote")
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer child.Close()
+	git(fixture, "config", "-f", ".gitmodules", "submodule.child.path", "vendor/child")
+	git(fixture, "config", "-f", ".gitmodules", "submodule.child.url", child.URL+"/child.git")
+	git(fixture, "add", ".system", ".gitmodules")
+	git(fixture, "update-index", "--add", "--cacheinfo", "160000,"+oid+",vendor/child", "--cacheinfo", "160000,"+oid+",undeclared")
 	git(fixture, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "-m", "add tracked state")
 	git(fixture, "push", remote, "main")
 	git(remote, "update-server-info")
@@ -225,6 +235,20 @@ func TestRestoreTrackedRuntimeMarkers(t *testing.T) {
 	}
 	if err = l.restoreCheckout(t.Context(), "alice", "", "workspace", sha, true, func() error { return nil }); err != nil {
 		t.Fatal(err)
+	}
+	for _, path := range []string{"vendor/child", "undeclared"} {
+		if got := git(workspace, "ls-files", "--stage", "--", path); got != "160000 "+oid+" 0\t"+path {
+			t.Fatalf("restored gitlink %q", got)
+		}
+		if entries, err := os.ReadDir(filepath.Join(workspace, path)); err != nil || len(entries) != 0 {
+			t.Fatalf("expected empty %s, got %d entries, %v", path, len(entries), err)
+		}
+	}
+	if strings.Contains(git(workspace, "config", "--local", "--list"), "submodule.") {
+		t.Fatal("restored a submodule configuration")
+	}
+	if _, err := os.Lstat(filepath.Join(l.metadataPath("alice", ""), "modules")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected submodule metadata: %v", err)
 	}
 }
 

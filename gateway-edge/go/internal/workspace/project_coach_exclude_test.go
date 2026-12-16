@@ -1,6 +1,8 @@
 package workspace
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -105,22 +107,48 @@ func TestWorkspaceSaveRefusesRemoteMountMarker(t *testing.T) {
 	}
 }
 
-func TestWorkspaceCleanSaveRetiresTrackedMarkers(t *testing.T) {
+func TestWorkspaceCleanSaveRetiresTrackedMarkersAndPreservesGitlink(t *testing.T) {
 	f, remote := pushableCheckout(t, "nora")
 	pin := filepath.Join(f.work, ".system", ".migrating-in")
 	f.write(pin, "")
-	f.git(f.work, "add", "notes.md", pin)
+	const oid = "1234567890123456789012345678901234567890"
+	child := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("workspace save contacted the submodule remote")
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer child.Close()
+	f.git(f.work, "config", "-f", ".gitmodules", "submodule.child.path", "vendor/child")
+	f.git(f.work, "config", "-f", ".gitmodules", "submodule.child.url", child.URL+"/child.git")
+	f.git(f.work, "add", "notes.md", pin, ".gitmodules")
+	f.git(f.work, "update-index", "--add", "--cacheinfo", "160000,"+oid+",vendor/child", "--cacheinfo", "160000,"+oid+",undeclared")
 	f.git(f.work, "commit", "-qm", "legacy")
+	// Match the supervisor's nonrecursive checkout and live pin handling.
+	f.git(f.work, "update-index", "--skip-worktree", "--", pin)
+	f.git(f.work, "checkout-index", "--all")
 	f.git(f.work, "push", "-q", remote, "main")
 	f.git(f.work, "fetch", "-q", "--no-recurse-submodules", remote, "+refs/heads/main:refs/remotes/origin/main")
 	opts := CommitAndPushOptions{Author: CommitAuthor{Name: "a", Email: "a@example.invalid"}, Message: "save", Repository: CheckoutRepository{Kind: "workspace"}, SkipRemoteSyncWhenClean: true}
-	for i := range 2 {
+	for i := range 3 {
+		if i == 2 {
+			f.write(filepath.Join(f.work, "notes.md"), "ordinary edit\n")
+		}
 		res, gerr := CommitAndPushWorkspace(t.Context(), nil, f.work, opts)
-		if gerr != nil || !res.Pushed || res.Committed != (i == 0) {
+		if gerr != nil || !res.Pushed || res.Committed != (i != 1) {
 			t.Fatalf("clean save #%d: %+v %v", i, res, gerr)
 		}
-		if tree := f.git(remote, "ls-tree", "-r", "--name-only", "main"); tree != "notes.md" {
+		if tree := f.git(remote, "ls-tree", "-r", "--name-only", "main"); tree != ".gitmodules\nnotes.md\nundeclared\nvendor/child" {
 			t.Fatalf("saved %q", tree)
+		}
+		for _, path := range []string{"vendor/child", "undeclared"} {
+			if link := f.git(remote, "ls-tree", "main", "--", path); link != "160000 commit "+oid+"\t"+path {
+				t.Fatalf("published gitlink %q", link)
+			}
+			if entries, err := os.ReadDir(filepath.Join(f.work, path)); err != nil || len(entries) != 0 {
+				t.Fatalf("expected empty %s, got %d entries, %v", path, len(entries), err)
+			}
+		}
+		if _, err := os.Lstat(filepath.Join(f.meta, "modules")); !os.IsNotExist(err) {
+			t.Fatalf("unexpected submodule metadata: %v", err)
 		}
 		if _, err := os.Stat(pin); err != nil {
 			t.Fatal("lost migration pin")

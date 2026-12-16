@@ -1111,7 +1111,7 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 		}
 	} else {
 		remote := "refs/remotes/origin/" + branch
-		_, _ = runner(ctx, dir, []string{"fetch", "--no-tags", endOfOptions, "origin", "+refs/heads/" + branch + ":" + remote}, "", DefaultGitPushTimeout)
+		_, _ = runner(ctx, dir, []string{"fetch", "--no-tags", "--no-recurse-submodules", endOfOptions, "origin", "+refs/heads/" + branch + ":" + remote}, "", DefaultGitPushTimeout)
 		rebase := true
 		if opts.Repository.Kind == "workspace" {
 			// Rebasing can install stale runtime markers from an older edge.
