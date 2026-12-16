@@ -56,21 +56,27 @@ func checkoutFixture(t *testing.T) (*httptest.Server, func(string, ...string) st
 	return srv, git, fixture, id
 }
 
-func TestBrokeredCheckout(t *testing.T) {
-	srv, git, fixture, id := checkoutFixture(t)
+func checkoutService(t *testing.T, srv *httptest.Server) *LifecycleService {
+	t.Helper()
 	lookup := func(k string) string {
 		if k == "GITEA_URL" {
 			return srv.URL
 		}
 		return ""
 	}
-	ctx := context.Background()
 	dir, canonicalErr := filepath.EvalSymlinks(t.TempDir())
 	if canonicalErr != nil {
 		t.Fatal(canonicalErr)
 	}
 	l := &LifecycleService{OpenClawDir: dir, CustomersDir: filepath.Join(dir, "customers"), LookupEnv: lookup, Gitea: giteabroker.NewClient(giteabroker.ClientOptions{LookupEnv: lookup})}
 	l.Gitea.SeedHTTPToken("alice", &giteabroker.HTTPToken{AuthorizationHeader: "Basic fixture", RemoteBaseURL: srv.URL, ExpiresAt: float64(time.Now().Add(time.Hour).UnixMilli())})
+	return l
+}
+
+func TestBrokeredCheckout(t *testing.T) {
+	srv, git, fixture, id := checkoutFixture(t)
+	ctx := context.Background()
+	l := checkoutService(t, srv)
 	workspace := filepath.Join(l.CustomersDir, "alice")
 	if err := os.MkdirAll(filepath.Join(workspace, "projects"), 0700); err != nil {
 		t.Fatal(err)
@@ -168,5 +174,76 @@ func TestCheckoutGuards(t *testing.T) {
 	}
 	if checkCheckoutSize(2, dir) == nil {
 		t.Fatal("ignored total budget")
+	}
+}
+
+func TestRestoreTrackedRuntimeMarkers(t *testing.T) {
+	srv, git, fixture, _ := checkoutFixture(t)
+	remote := filepath.Join(filepath.Dir(fixture), "alice", "workspace.git")
+	if err := os.MkdirAll(filepath.Join(fixture, ".system"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{MigratingInPinFile, MountedMarkerFile} {
+		if err := os.WriteFile(filepath.Join(fixture, rel), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git(fixture, "add", ".system")
+	git(fixture, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "-m", "add tracked state")
+	git(fixture, "push", remote, "main")
+	git(remote, "update-server-info")
+	l := checkoutService(t, srv)
+	workspace := filepath.Join(l.CustomersDir, "alice")
+	pin := filepath.Join(workspace, MigratingInPinFile)
+	if err := WriteMigratingInPin(l.CustomersDir, "alice", time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sha := git(fixture, "rev-parse", "HEAD")
+	for range 2 {
+		if _, err = l.ensureWorkspaceCheckouts(t.Context(), &BrokerUserSnapshot{Slug: "alice"}); err != nil {
+			t.Fatal(err)
+		}
+		if HasMountedMarker(l.CustomersDir, "alice") {
+			t.Fatal("cloned a stale mount marker")
+		}
+		if after, e := os.Stat(pin); e != nil || !os.SameFile(before, after) {
+			t.Fatal("replaced migration pin")
+		}
+		if err = l.restoreCheckout(t.Context(), "alice", "", "workspace", sha, false, func() error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = WriteMountedMarker(l.CustomersDir, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if err = clearMigratingInPin(l.CustomersDir, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if err = l.restoreCheckout(t.Context(), "alice", "", "workspace", sha, true, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRestoreRefusesNonEmptyRuntimeMarker(t *testing.T) {
+	srv, git, fixture, _ := checkoutFixture(t)
+	if err := os.MkdirAll(filepath.Join(fixture, ".system"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fixture, MountedMarkerFile), []byte("unexpected"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	git(fixture, "add", ".system")
+	git(fixture, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "-m", "nonempty marker")
+	stage := t.TempDir()
+	git(stage, "clone", "--no-checkout", fixture, ".")
+	if err := checkoutService(t, srv).populateWorkspace(t.Context(), stage); err == nil || !strings.Contains(err.Error(), "unexpected runtime marker") {
+		t.Fatalf("expected marker rejection, got %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(stage, ".system")); !os.IsNotExist(err) {
+		t.Fatalf("materialized a marker before rejection: %v", err)
 	}
 }

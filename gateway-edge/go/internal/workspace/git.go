@@ -440,11 +440,16 @@ func ParsePorcelain(stdout string) []StatusEntry {
 	return entries
 }
 
+const (
+	workspaceMounted     = ".system/.mounted"
+	workspaceMigratingIn = ".system/.migrating-in"
+)
+
 func WorkspaceExcludedPaths(dir string) []string {
 	if filepath.Base(filepath.Dir(dir)) == "projects" {
 		return []string{OpenClawScratchPath}
 	}
-	return []string{OpenClawScratchPath, "projects", strings.Join(ProjectAgentWorkspaceParts, "/")}
+	return []string{OpenClawScratchPath, "projects", strings.Join(ProjectAgentWorkspaceParts, "/"), workspaceMounted, workspaceMigratingIn}
 }
 
 func excludedPathspecs(dir string) []string {
@@ -776,7 +781,9 @@ func GitCommit(ctx context.Context, runner GitRunner, dir, message string, autho
 		_, _ = runner(ctx, dir, args, "", DefaultGitTimeout)
 	}
 	if len(excluded) > 0 {
-		args := []string{"rm", "-r", "--cached", "--ignore-unmatch", "--"}
+		// The supervisor keeps tracked legacy runtime markers out of the
+		// worktree using skip-worktree. Remove those index entries too.
+		args := []string{"rm", "-r", "--cached", "--sparse", "--ignore-unmatch", "--"}
 		for _, p := range excluded {
 			args = append(args, ":(literal)"+p)
 		}
@@ -916,6 +923,13 @@ func CheckCleanAndSyncedWithOrigin(ctx context.Context, runner GitRunner, dir st
 	}
 	if !fullCommitHashRe.MatchString(oid) || head == "" || head == "(detached)" || upstream == "" || ab != "+0 -0" {
 		return false, "", nil
+	}
+	if repo.Kind == "workspace" {
+		// A clean legacy checkout still needs one save to retire tracked markers.
+		markers, err := runner(ctx, dir, []string{"ls-tree", oid, "--", workspaceMounted, workspaceMigratingIn}, "", DefaultGitTimeout)
+		if err != nil || markers != "" {
+			return false, "", err
+		}
 	}
 	var remoteBranch string
 	if cp := checkpointBranchFromDir(dir); cp != "" {
@@ -1096,9 +1110,19 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 			}
 		}
 	} else {
-		_, _ = runner(ctx, dir, []string{"fetch", "--no-tags", endOfOptions, "origin", "+refs/heads/" + branch + ":refs/remotes/origin/" + branch}, "", DefaultGitPushTimeout)
-		if _, rerr := runner(ctx, dir, []string{"-c", "user.name=" + opts.Author.Name, "-c", "user.email=" + opts.Author.Email, "rebase", endOfOptions, "origin/" + branch}, "", DefaultGitCommitTimeout); rerr != nil {
-			_, _ = runner(ctx, dir, []string{"rebase", "--abort"}, "", DefaultGitTimeout)
+		remote := "refs/remotes/origin/" + branch
+		_, _ = runner(ctx, dir, []string{"fetch", "--no-tags", endOfOptions, "origin", "+refs/heads/" + branch + ":" + remote}, "", DefaultGitPushTimeout)
+		rebase := true
+		if opts.Repository.Kind == "workspace" {
+			// Rebasing can install stale runtime markers from an older edge.
+			// If either side touched one, only allow a normal fast-forward push.
+			touched, err := runner(ctx, dir, []string{"log", "-1", "--full-history", "--format=%H", remote + "...HEAD", "--", workspaceMounted, workspaceMigratingIn}, "", DefaultGitTimeout)
+			rebase = err == nil && touched == ""
+		}
+		if rebase {
+			if _, rerr := runner(ctx, dir, []string{"-c", "user.name=" + opts.Author.Name, "-c", "user.email=" + opts.Author.Email, "rebase", endOfOptions, remote}, "", DefaultGitCommitTimeout); rerr != nil {
+				_, _ = runner(ctx, dir, []string{"rebase", "--abort"}, "", DefaultGitTimeout)
+			}
 		}
 	}
 

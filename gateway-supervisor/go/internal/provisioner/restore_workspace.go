@@ -175,6 +175,11 @@ func (l *LifecycleService) restoreCheckout(ctx context.Context, slug, project, r
 		if mounted || !matches(commit, "rev-parse", "refs/remotes/origin/"+branch+"^{commit}") || !matches("", "merge-base", "--is-ancestor", "HEAD", commit) {
 			return errRestoreDrift
 		}
+		// A fast-forward must not add, remove or replace a live runtime
+		// marker. Only a fresh workspace checkout isolates legacy entries.
+		if project == "" && !matches("", "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD", commit, "--", MigratingInPinFile, MountedMarkerFile) {
+			return errRestoreDrift
+		}
 		if err := check(); err != nil {
 			return err
 		}

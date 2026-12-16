@@ -734,6 +734,46 @@ func (l *LifecycleService) switchCheckout(ctx context.Context, slug, project, di
 	return atomicfile.ReplaceFileAtomically(filepath.Join(dir, ".git"), []byte("gitdir: "+target+"\n"), 0444)
 }
 
+// A legacy workspace may track the supervisor's live mount and migration
+// markers. Keep those paths in the clean index for the acknowledged commit,
+// but never materialize them from Git. The next workspace save untracks them.
+func (l *LifecycleService) populateWorkspace(ctx context.Context, stage string) error {
+	git := func(args ...string) *exec.Cmd {
+		cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "core.symlinks=false"}, args...)...)
+		cmd.Dir = stage
+		cmd.Env = sysconfig.GiteaGitEnvironment(l.LookupEnv, nil)
+		return cmd
+	}
+	if err := git("rev-parse", "--verify", "--quiet", "HEAD").Run(); err != nil {
+		if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 1 {
+			return nil // Newly provisioned workspace without a first commit.
+		}
+		return err
+	}
+	if err := git("read-tree", "HEAD").Run(); err != nil {
+		return err
+	}
+	entries, err := git("ls-files", "--stage", "-z", "--", MigratingInPinFile, MountedMarkerFile).Output()
+	if err != nil {
+		return err
+	}
+	if len(entries) > 0 {
+		const emptyMarker = "100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0" // Git index entry for an empty file.
+		markers := []string{"update-index", "--skip-worktree", "--"}
+		for entry := range strings.SplitSeq(strings.TrimSuffix(string(entries), "\x00"), "\x00") {
+			info, name, ok := strings.Cut(entry, "\t")
+			if !ok || (name != MigratingInPinFile && name != MountedMarkerFile) || info != emptyMarker {
+				return errors.New("workspace contains an unexpected runtime marker")
+			}
+			markers = append(markers, name)
+		}
+		if err := git(markers...).Run(); err != nil {
+			return err
+		}
+	}
+	return git("checkout-index", "--all").Run()
+}
+
 func (l *LifecycleService) cloneGitea(ctx context.Context, slug, dir, target, remote string, receipt []byte, checkpoint []string, token *giteabroker.HTTPToken, keepExisting bool) error {
 	if err := checkoutDirectory(dir); err != nil {
 		return err
@@ -751,6 +791,10 @@ func (l *LifecycleService) cloneGitea(ctx context.Context, slug, dir, target, re
 	meta := filepath.Join(metaRoot, "repo.git")
 	branch := "main"
 	args := []string{"-c", "core.symlinks=false", "clone", "--separate-git-dir=" + meta}
+	workspace := target == l.metadataPath(slug, "")
+	if workspace {
+		args = append(args, "--no-checkout")
+	}
 	if checkpoint != nil {
 		branch = "octogee-" + checkpoint[1]
 		args = append(args, "--branch", branch)
@@ -762,6 +806,11 @@ func (l *LifecycleService) cloneGitea(ctx context.Context, slug, dir, target, re
 	cmd.Dir = filepath.Dir(dir)
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("clone failed: %w", err)
+	}
+	if workspace {
+		if err := l.populateWorkspace(bounded, stage); err != nil {
+			return fmt.Errorf("workspace checkout failed: %w", err)
+		}
 	}
 	if err := checkCheckoutSize(l.checkoutSizeLimit(), stage, meta); err != nil {
 		return err
