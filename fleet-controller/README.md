@@ -24,7 +24,7 @@ It is not responsible for:
 
 [Architecture](../docs/architecture.md) shows where it sits.
 
-## Go rollout and Git key cleanup
+## Git key cleanup
 
 The leader checks the provisioning registry against live gateway pods and VM
 instance IDs every minute. Missing or incomplete observations stop cleanup.
@@ -57,39 +57,42 @@ and `budget-exceeded` as insufficient for a release that requires equivalence.
 
 | What | Where |
 | --- | --- |
-| Image | `ghcr.io/octogee-ai/octogee-cloud/glm-controller`, built from [`Dockerfile`](Dockerfile) on `docker/octogee-node-base/Dockerfile` with the repository root as the build context |
+| Image | `ghcr.io/octogee-ai/octogee-cloud/glm-controller`, built from [`Dockerfile`](Dockerfile) (`golang:1.27.4-alpine` builder onto `gcr.io/distroless/static-debian12:nonroot`) with the repository root as the build context |
 | Workload | Deployment `glm-controller`, two replicas (`RollingUpdate`, `maxUnavailable: 0`, `maxSurge: 1`) coordinated via Kubernetes `Lease` leader election (`glm-controller-leader`), service account `glm-controller`, Service `glm-controller` on port 8080 |
 | Chart | the `glm-controller` subchart of the platform chart, [`charts/octogee/charts/glm-controller/`](../charts/octogee/charts/glm-controller/) |
-| Entrypoint | `node dist/fleet-controller/src/main.js` under `tini` |
+| Entrypoint | `/usr/local/bin/octogee-fleet-controller` (built from [`go/main.go`](go/main.go)) |
 
 The deployed names are from before the directory was renamed;
 [Legacy names](../docs/legacy-names.md) lists them.
 
-[`src/main.ts`](src/main.ts) is the composition root. It calls
-`main(product)` in [`src/index.ts`](src/index.ts) with no product. A product
-supplies its own `main.ts` and passes a `ControllerProduct`, see
-[How a product builds on top](../docs/architecture.md#how-a-product-builds-on-top).
+[`go/main.go`](go/main.go) is the binary entrypoint. By default (or with the
+`controller` subcommand) it calls `controller.Start` in
+[`go/internal/controller/controller.go`](go/internal/controller/controller.go).
+See [How a product builds on top](../docs/architecture.md#how-a-product-builds-on-top).
 
 Both replicas serve read/write HTTP traffic and watch PostgreSQL changes over a
-single `PostgresWatch` `LISTEN/NOTIFY` multiplexer, while the replica holding
-the `glm-controller-leader` Kubernetes `Lease` (15s duration, 10s renew deadline,
-2s retry) drives the active background loops: the reconciler that renders gateway
-manifests with `helm` and converges cluster state through a zero-spawn Node 24
-Kubernetes REST/Watch/Server-Side Apply (`k8s-api-client.ts`) client (or claims
+single connection-scoped `LISTEN/NOTIFY` multiplexer (`core/go/platformstate`),
+while the replica holding the `glm-controller-leader` Kubernetes `Lease` (15s
+duration, 10s renew deadline, 2s retry, [`go/internal/leader/leader.go`](go/internal/leader/leader.go))
+drives the active background loops: the reconciler that renders gateway
+manifests with `helm` and converges cluster state through an in-process Go
+Kubernetes REST/Watch/Server-Side Apply client (`go/internal/kube/`) (or claims
 warm standby / creates Compute Engine VMs via `instances.setMetadata` CAS), the
-operation worker running the single migration engine (`core/src/user-migration-v2.ts`,
+operation worker running the migration engine (`go/internal/migration/`,
 including `<2s` anchor-only Shared-to-Shared fast quiesce and same-`openclawSourceSha`
-verified container-digest active Builder durable rebuilds), a `p-limit(32)`
-concurrent poller that reads each gateway's signed fleet report, the reaper for
-stuck operations, and the sweep that removes stale Gitea SSH keys of retired
-gateways.
+verified container-digest durable rebuilds), a bounded-concurrency (32) poller
+(`go/internal/heartbeat/poller.go`) that reads each gateway's signed fleet
+report, the reaper for stuck operations, and the sweep that removes stale Gitea
+SSH keys of retired gateways.
 
 The same image runs two more workloads from the subchart:
 
 - a Helm `pre-install` and `pre-upgrade` hook Job that runs
-  `dist/fleet-controller/src/platform-state-migrate.js` and brings the
-  platform state schema up to date;
-- a CronJob every ten minutes that deletes expired platform state rows.
+  `/usr/local/bin/octogee-fleet-controller migrate-platform-state` and brings
+  the platform state schema up to date;
+- a CronJob every ten minutes that runs
+  `/usr/local/bin/octogee-fleet-controller sweep-expired` to delete expired
+  platform state rows.
 
 The image carries pinned `helm` and `kubectl` binaries, and bakes the
 `charts/octogee` and `charts/octogee-gateway` charts in at `/charts`, so a
@@ -97,21 +100,17 @@ controller always renders gateways from the chart of its own build.
 
 ## What it serves
 
-All routes are in [`src/http-server.ts`](src/http-server.ts).
+All routes are served by [`go/internal/adminapi/server.go`](go/internal/adminapi/server.go).
 
 | Route | What it is |
 | --- | --- |
 | `GET /healthz` | Liveness and leader-election status |
 | `GET /metrics` | Prometheus metrics: reconciler ticks and failures, leader state, gateway health, VM disk use |
-| `/api/admin/*` | The Admin API, protected by pre-auth and post-auth rate limits (`DEFAULT_ADMIN_RATE_LIMIT_MAX = 600` req/min). Every request needs an operator identity. |
+| `/api/admin/*` | The Admin API, protected by pre-auth and actor rate limits (`DefaultAdminRateLimitMax = 600` req/min in `go/internal/adminapi/auth.go`). Every request needs an operator identity. |
 
-The Admin API routes themselves live in `@octogee/core`:
-`core/src/admin-fleet-router.ts` (gateways, users, migrations, releases),
-`core/src/admin-fleet-router/user-placement.ts` (placing, parking, moving
-and unassigning users), `core/src/admin-fleet-router/operation-journal.ts`
-(reading the operations journal and resuming parked operations),
-`core/src/admin-user-directory-router.ts`,
-`core/src/admin-sizing-profile-router.ts` and `core/src/admin-logs-router.ts`.
+The Admin API handlers live in `go/internal/adminapi/` (gateways, users,
+placement, migrations, operations journal, releases, user directory, sizing
+profiles and logs).
 `GET /api/admin/fleet-events` is a server-sent event stream that says when
 fleet records change. The
 [`octogee-fleet` Admin API contract](https://github.com/octogee-ai/octogee-fleet/blob/main/docs/admin-api.md)
@@ -128,16 +127,16 @@ An operator identity is one of:
 
 | Peer | Over | For |
 | --- | --- | --- |
-| PostgreSQL | `@octogee/core/platform-state` | Users, gateways, assignments, operations, the journal and `PostgresWatch` `LISTEN/NOTIFY`. Horizontal agent-store cells (`agent_store_01..N`), through `OPENCLAW_AGENT_STORE_ADMIN_DSN` / `AGENT_STORE_ADMIN_CELL_DSNS`. |
-| Kubernetes API | Node 24 REST/Watch/Server-Side Apply (`src/k8s-api-client.ts`) and `helm` chart rendering under its service account | Leader election `Lease` (`glm-controller-leader`), gateway deployments, informers, Secrets, Services, NetworkPolicies and Ingress paths in its namespace ([`role.yaml`](../charts/octogee/charts/glm-controller/templates/role.yaml)) |
-| Each gateway | HTTP to the gateway pod's fleet port (3003 by default), signed with v1 method/path/timestamp-bound `fleet-signature` HMACs (retrying once with the legacy signature on `401` during rolling upgrades) | The gateway's report of the users it serves (`p-limit(32)`), unmounting a user who left, and the steps of a `user-migration-v2` move |
-| Google Compute Engine | REST | Virtual machines (including warm standby pool claiming via `instances.setMetadata` CAS) and home disks of isolated gateways that run on a VM |
+| PostgreSQL | `core/go/platformstate` | Users, gateways, assignments, operations, the journal and `LISTEN/NOTIFY` watches. Horizontal agent-store cells (`agent_store_01..N`), through `OPENCLAW_AGENT_STORE_ADMIN_DSN` / `AGENT_STORE_ADMIN_CELL_DSNS`. |
+| Kubernetes API | Go REST/Watch/Server-Side Apply (`go/internal/kube/`) and `helm` chart rendering under its service account | Leader election `Lease` (`glm-controller-leader`), gateway deployments, informers, Secrets, Services, NetworkPolicies and Ingress paths in its namespace ([`role.yaml`](../charts/octogee/charts/glm-controller/templates/role.yaml)) |
+| Each gateway | HTTP to the gateway pod's fleet port (3003 by default), signed with v1 method/path/timestamp-bound `fleet-signature` HMACs (retrying once with the legacy signature on `401` during rolling upgrades) | The gateway's report of the users it serves (bounded concurrency 32), unmounting a user who left, and the steps of a user move (`go/internal/migration/`) |
+| Google Compute Engine | REST (`go/internal/compute/`) | Virtual machines (including warm standby pool claiming via `instances.setMetadata` CAS) and home disks of isolated gateways that run on a VM |
 | Platform API | HTTP to `/internal/model-keys/issue` and `/internal/model-keys/revoke` | A model credential for each gateway |
-| Provisioning service | HTTP with a projected Kubernetes service account token | Writes user specs, reads results and retires Git key holders |
-| Mattermost and Gitea | Their admin APIs | Cleanup when a user is erased, and the Gitea SSH key sweep |
-| Secret Manager or the PostgreSQL secret store | `@octogee/core` | Secrets the controller creates for gateways |
-| Cloud KMS | `@google-cloud/kms`, when `OCTOGEE_KMS_KEY_NAME` is set | Decrypting stored connector secrets |
-| Object storage | S3 API | Deleting a user's files when the user is erased |
+| Provisioning service | HTTP with a projected Kubernetes service account token (`core/go/provisioningsync`) | Writes user specs, reads results and retires Git key holders |
+| Mattermost and Gitea | Their admin APIs (`core/go/hosts`) | Cleanup when a user is erased, and the Gitea SSH key sweep |
+| Secret Manager or the PostgreSQL secret store | `core/go/secretstore` | Secrets the controller creates for gateways |
+| Cloud KMS | `core/go/secretstore`, when `OCTOGEE_KMS_KEY_NAME` is set | Decrypting stored connector secrets |
+| Object storage | S3 / GCS API | Deleting a user's files when the user is erased |
 
 ## Configuration
 
@@ -165,9 +164,17 @@ Platform state connects with the `PLATFORM_DB_*` variables from the
 
 ## Build and test
 
-The package is part of the root `pnpm@12.23.0` workspace and links `@octogee/core`,
-`@octogee/core-testing` and `@octogee/shared` via `workspace:*` and TypeScript
-Project References:
+Build and test the Go binary directly from `fleet-controller/go/`:
+
+```bash
+cd fleet-controller/go
+go vet ./...
+go test -race -timeout 60s ./...
+CGO_ENABLED=0 go build -trimpath -o ../dist/octogee-fleet-controller .
+```
+
+The workspace package scripts run both the Go checks/tests and the TypeScript
+specs (including `@octogee/fleet-controller/runtime-comparison`):
 
 ```bash
 pnpm install --frozen-lockfile
@@ -177,30 +184,25 @@ pnpm --filter @octogee/fleet-controller test
 pnpm --filter @octogee/fleet-controller build
 ```
 
-`pnpm --filter @octogee/fleet-controller run dev` starts the controller from
-source with `tsx`.
-
-To build the image, from the repository root (after building `octogee-node-base`
-from `docker/octogee-node-base/Dockerfile`):
+To build the container image from the repository root:
 
 ```bash
-docker build -f docker/octogee-node-base/Dockerfile -t octogee-node-base .
 docker build -f fleet-controller/Dockerfile .
 ```
 
-Specs sit beside their modules and under `src/__tests__/`. The chart is tested
-by the Helm specs under `tests/specs/`.
+Go tests sit beside their packages under `go/internal/`. The chart is tested by
+the Helm specs under `tests/specs/`.
 
 ## Where to start reading
 
 | File | What it holds |
 | --- | --- |
-| `src/index.ts` | `main(product)`, the runtime wiring and the background loops |
-| `src/leader-election.ts`, `src/k8s-api-client.ts` | Kubernetes `Lease` leader election (`glm-controller-leader`) and zero-spawn Node 24 REST/Watch/SSA client |
-| `src/http-server.ts` | The HTTP server, `/api/admin/*` rate limits and the Admin API mount |
-| `src/handlers/` | One handler per operation: add, restart, recycle, roll out and retire a gateway; migrate (`user-migration-v2`), suspend, deprovision and erase a user |
-| `src/converge-gateway.ts`, `src/reconcile-plan.ts`, `src/helm-runner.ts` | Rendering a gateway's chart and converging its Kubernetes resources via Server-Side Apply |
-| `src/admin-durable-rebuild.ts` | Planned Shared and Builder durable rebuilds (including same-`openclawSourceSha` verified container-digest changes) |
-| `src/vm-lifecycle.ts`, `src/lib/compute-vm.ts` | Isolated gateways on virtual machines and warm standby VM claiming |
-| `src/gateway-heartbeat-poller.ts` | Bounded concurrent (`p-limit(32)`) polling of each gateway's signed fleet report |
-| `src/middleware/auth.ts` | Operator authentication (`FLEET_OPERATOR_TOKEN_AUDIENCE`) |
+| `go/main.go` | Binary entrypoint and subcommand dispatch (`controller`, `migrate-platform-state`, `sweep-expired`, `edge-default-backend`) |
+| `go/internal/controller/controller.go` | `Start`, runtime wiring, reconciliation, operation worker and background loops |
+| `go/internal/leader/leader.go`, `go/internal/kube/` | Kubernetes `Lease` leader election (`glm-controller-leader`) and in-process Go REST/Watch/SSA client |
+| `go/internal/adminapi/server.go`, `go/internal/adminapi/auth.go` | HTTP server (`/healthz`, `/metrics`, `/api/admin/*`), operator authentication (`FLEET_OPERATOR_TOKEN_AUDIENCE`) and rate limits |
+| `go/internal/migration/` | Shared, isolated and VM user migration engine |
+| `go/internal/convergence/`, `go/internal/helm/` | Rendering a gateway's chart and converging its Kubernetes resources via Server-Side Apply |
+| `go/internal/controller/rebuild.go` | Planned Shared and isolated durable rebuilds (including same-`openclawSourceSha` verified container-digest changes) |
+| `go/internal/compute/`, `go/internal/vmhealth/` | Isolated gateways on Google Cloud virtual machines and warm standby VM claiming |
+| `go/internal/heartbeat/poller.go` | Bounded-concurrency (32) polling of each gateway's signed fleet report |
