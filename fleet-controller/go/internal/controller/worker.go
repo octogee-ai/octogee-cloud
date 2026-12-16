@@ -10,6 +10,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
 )
 
 type operationResult struct {
@@ -120,7 +121,71 @@ func resources(op platformstate.OperationRecord) []string {
 	}
 	return keys
 }
+func (d *deploymentReconciler) assignRolloutLanes(ctx context.Context, ops []platformstate.OperationRecord) error {
+	var ids []string
+	for _, op := range ops {
+		if id := textField(op.Input, "gatewayId"); op.Kind == "rollout" && id != "" {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	roots, err := d.store.Gateways.GetRoots(ctx, ids)
+	if err != nil {
+		return err
+	}
+	runtimes, err := d.store.FleetRegistry.GetMany(ctx, ids)
+	if err != nil {
+		return err
+	}
+	for i := range ops {
+		ops[i].RolloutLane = nil
+		if ops[i].Kind != "rollout" {
+			continue
+		}
+		id := textField(ops[i].Input, "gatewayId")
+		root, ok := roots[id]
+		runtime, present := runtimes[id]
+		if !ok || !present || root.GatewayClass != "shared" && root.GatewayClass != "isolated" {
+			continue
+		}
+		var lane string
+		switch {
+		case value(runtime.Runtime) == "cluster":
+			lane = "cluster"
+		case root.GatewayClass == "isolated" && value(runtime.Runtime) == "gce-vm":
+			lane = "builder-vm"
+		default:
+			continue
+		}
+		ops[i].RolloutLane = &lane
+	}
+	return nil
+}
+
+func (d *deploymentReconciler) runnableOperations(ctx context.Context, ops []platformstate.OperationRecord) ([]platformstate.OperationRecord, error) {
+	if err := d.assignRolloutLanes(ctx, ops); err != nil {
+		return nil, err
+	}
+	var targets []string
+	for _, op := range ops {
+		if untouchedOperatorMove(op) && op.NextAttemptAt == nil && op.Input["fromGatewayId"] != op.Input["toGatewayId"] {
+			targets = append(targets, *op.GatewayID)
+		}
+	}
+	roots, err := d.store.Gateways.GetRoots(ctx, targets)
+	if err != nil {
+		return nil, err
+	}
+	return selectWithTargets(ops, d.now().UnixMilli(), roots), nil
+}
+
 func selectOperations(ops []platformstate.OperationRecord, now int64) []platformstate.OperationRecord {
+	return selectWithTargets(ops, now, nil)
+}
+
+func selectWithTargets(ops []platformstate.OperationRecord, now int64, targets map[string]platformstate.GatewayRoot) []platformstate.OperationRecord {
 	sort.Slice(ops, func(i, j int) bool {
 		a, b := ops[i], ops[j]
 		if a.Status != b.Status {
@@ -140,7 +205,13 @@ func selectOperations(ops []platformstate.OperationRecord, now int64) []platform
 	// Suspension atomically cancels an untouched inbound move after deletion
 	// has detached its source. Do not let the older move starve that claim.
 	suspensions := make(map[string]platformstate.OperationRecord)
+	parkedKeys := map[string]bool{}
 	for _, op := range ops {
+		if len(targets) > 0 && op.StallPark != nil && op.StallPark["resumedAt"] == nil {
+			for _, k := range resources(op) {
+				parkedKeys[k] = true
+			}
+		}
 		uid := value(op.InputUID)
 		if op.Kind == "suspend-user" && op.Status == "pending" && op.CancellationRequestedAt == nil && op.StallPark == nil &&
 			(op.NextAttemptAt == nil || *op.NextAttemptAt <= now) && uid != "" && op.Input["uid"] == uid && textField(op.Input, "deletionId") != "" && len(resources(op)) == 1 {
@@ -181,13 +252,32 @@ func selectOperations(ops []platformstate.OperationRecord, now int64) []platform
 			}
 		case "add-gateway", "rollout", "retire-gateway":
 		case "prewarm-gateway":
-			if op.Input["mode"] != "guest-release" || op.Input["sourceSha"] == nil && textField(op.Input, "operatorMove") == "" || op.Status == "running" && op.Output["retainedVersion"] != "1" {
+			if op.Input["mode"] != "guest-release" || op.Input["sourceSha"] == nil && textField(op.Input, "operatorMove") == "" || op.Status == "running" && op.Output["retainedVersion"] != retainedPrewarmVersion {
 				continue
 			}
 		case "migrate-user":
 			if suspension, ok := suspensions[value(op.InputUID)]; ok && suspension.CreatedAt >= op.CreatedAt && untouchedOperatorMove(op) {
 				// Reserve the same resources until the transaction commits.
 				op = suspension
+				break
+			}
+			// Fleet cannot claim an untouched operator move until the first
+			// release goes live. Reserve the owner and destination, but let
+			// another move use Shared. Never dispatch a skipped move later
+			// in this tick, even if the VM finishes booting in the meantime.
+			if root, ok := targets[value(op.GatewayID)]; ok && op.NextAttemptAt == nil && root.DesiredStatus == "running" && root.GatewayID != op.Input["fromGatewayId"] && originalMoveTarget(&root, op) {
+				source := "g:" + textField(op.Input, "fromGatewayId")
+				for _, key := range keys {
+					if key != source || parkedKeys[key] {
+						busy[key] = true
+					}
+				}
+				continue
+			}
+			if op.Input["durableRecovery"] == true {
+				if op.Status == "running" && op.Output["disklessReturnVersion"] != "1" {
+					continue
+				}
 				break
 			}
 			// Older controllers retain their own forward-recovery state after cutover.
@@ -228,6 +318,22 @@ func selectOperations(ops []platformstate.OperationRecord, now int64) []platform
 	}
 	return selected
 }
+
+const livenessIntervalMs = int64(60_000)
+
+func livenessDue(op platformstate.OperationRecord, now int64) bool {
+	if !loops.StallBoundApplies(op) {
+		return false
+	}
+	last := int64(0)
+	for _, at := range []*int64{op.StartedAt, op.LastProgressAt} {
+		if at != nil {
+			last = max(last, *at)
+		}
+	}
+	return now-last >= livenessIntervalMs
+}
+
 func opFence(op platformstate.OperationRecord) *platformstate.OperationFence {
 	return &platformstate.OperationFence{Revision: op.Revision, Statuses: []string{op.Status}, HasStartedAt: true, StartedAt: op.StartedAt}
 }
@@ -237,21 +343,16 @@ var errGatewayMutationBusy = errors.New("gateway convergence in progress")
 func (d *deploymentReconciler) operationTick(ctx context.Context) error {
 	d.operationsMu.Lock()
 	defer d.operationsMu.Unlock()
-	cfg, err := d.store.Config.GetOrchestrator(ctx)
-	if err != nil {
-		return err
-	}
-	if cfg != nil && cfg.PlacementAutomationOwner == "client" && cfg.PlacementAutomationYieldedAt == nil {
-		if err := d.store.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationYieldedAt": d.now().UnixMilli()}, cfg.Revision); err != nil {
-			return err
-		}
-	}
 	ops, err := d.store.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
 	if err != nil {
 		return err
 	}
+	selected, err := d.runnableOperations(ctx, ops)
+	if err != nil {
+		return err
+	}
 	var errs []error
-	for _, op := range selectOperations(ops, d.now().UnixMilli()) {
+	for _, op := range selected {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -261,7 +362,7 @@ func (d *deploymentReconciler) operationTick(ctx context.Context) error {
 				// Contention is neither progress nor a failed attempt.
 				continue
 			}
-			if op.Input["durableRebuild"] == true {
+			if op.Input["durableRebuild"] == true && op.SourceRuntimeRecovery["parkedRollback"] == nil {
 				if op.Output["sharedRebuildVersion"] == "1" && op.Output["phase"] != "holding" && !errors.Is(err, errRebuildDrain) {
 					if rollbackErr := d.compensateAutomatic(ctx, op); rollbackErr != nil {
 						err = errors.Join(err, rollbackErr)
@@ -269,14 +370,19 @@ func (d *deploymentReconciler) operationTick(ctx context.Context) error {
 				} else if stallErr := d.trackRebuildStall(ctx, op, err); stallErr != nil {
 					err = errors.Join(err, stallErr)
 				}
-			} else if retryErr := d.recordFailure(ctx, op, started, err); retryErr != nil {
+			} else if retrying, retryErr := d.recordFailure(ctx, op, started, err); retryErr != nil {
 				err = errors.Join(err, retryErr)
+			} else if retrying {
+				err = loops.Retrying(err)
 			}
 			errs = append(errs, fmt.Errorf("operation %s: %w", op.ID, err))
-		} else if op.NextAttemptAt != nil && repeatedFailures(op).streak > 0 {
+		} else if endsStreak, alive := op.NextAttemptAt != nil && repeatedFailures(op).streak > 0, livenessDue(op, d.now().UnixMilli()); endsStreak || alive {
 			// A successful poll can still be waiting for external convergence.
 			// End the failure streak only if no new step or wait was committed.
-			patch := map[string]any{"nextAttemptAt": platformstate.Clear, "lastProgressAt": d.now().UnixMilli()}
+			patch := map[string]any{"lastProgressAt": d.now().UnixMilli()}
+			if endsStreak {
+				patch["nextAttemptAt"] = platformstate.Clear
+			}
 			err := d.store.Journal.PatchOperation(ctx, op.ID, patch, opFence(op))
 			var stale *platformstate.FenceMismatchError
 			if err != nil && !errors.As(err, &stale) {
@@ -294,6 +400,9 @@ func (d *deploymentReconciler) advanceOperation(ctx context.Context, op platform
 		return d.prewarmGuest(ctx, op)
 	}
 	if op.Kind == "migrate-user" {
+		if op.Input["durableRecovery"] == true {
+			return d.disklessReturn(ctx, op)
+		}
 		if op.Input["durableRebuild"] == true {
 			if op.SourceRuntimeRecovery["parkedRollback"] != nil {
 				return d.rollbackRebuild(ctx, op)

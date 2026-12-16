@@ -17,6 +17,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/jstext"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/logging"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/workspacelease"
 )
 
@@ -42,7 +44,6 @@ var (
 	reservedUsernames      = map[string]bool{"town-square": true, "off-topic": true, "general": true, "coach": true, "admin": true, "proj": true, "community": true}
 	reservedTeamPrefixes   = []string{"admin", "api", "channel", "claim", "error", "files", "help", "landing", "login", "mfa", "oauth", "plug", "plugins", "post", "signup", "boards", "playbooks"}
 	githubProjectMetaPaths = []string{".files/manifest.json", ".octogee/avatar.svg"}
-	projectAgentWorkParts  = []string{".octogee", "project-agent"}
 )
 
 type GitErrorCode string
@@ -353,10 +354,10 @@ func DefaultGitRunner(ctx context.Context, cwd string, args []string, stdin stri
 	default:
 		return "", &GitError{Code: ErrInternal, Message: "unsupported workspace git command"}
 	}
-	cmd := exec.CommandContext(runCtx, "git", WorkspaceGitHardeningPins()...)
+	cmd := exec.CommandContext(runCtx, "git", append(WorkspaceGitHardeningPins(), CheckoutGitDirArgs(cwd)...)...)
 	cmd.Args = append(cmd.Args, args...)
 	cmd.Dir = cwd
-	env, accessErr := workspaceRemoteEnv(runCtx, cwd, args[0], WorkspaceGitEnv(envSliceFromOS(), cwd))
+	env, accessErr := workspaceCommandEnv(runCtx, cwd, args[0], WorkspaceGitEnv(envSliceFromOS(), cwd))
 	if accessErr != nil {
 		return "", &GitError{Code: ErrInternal, Cwd: cwd, Message: accessErr.Error()}
 	}
@@ -439,6 +440,21 @@ func ParsePorcelain(stdout string) []StatusEntry {
 	return entries
 }
 
+func WorkspaceExcludedPaths(dir string) []string {
+	if filepath.Base(filepath.Dir(dir)) == "projects" {
+		return []string{OpenClawScratchPath}
+	}
+	return []string{OpenClawScratchPath, "projects", strings.Join(ProjectAgentWorkspaceParts, "/")}
+}
+
+func excludedPathspecs(dir string) []string {
+	var specs []string
+	for _, p := range WorkspaceExcludedPaths(dir) {
+		specs = append(specs, ":(exclude,literal)"+p)
+	}
+	return specs
+}
+
 func GitStatus(ctx context.Context, runner GitRunner, dir string, untrackedAll bool) ([]StatusEntry, *GitError) {
 	if runner == nil {
 		runner = DefaultGitRunner
@@ -447,6 +463,7 @@ func GitStatus(ctx context.Context, runner GitRunner, dir string, untrackedAll b
 	if untrackedAll {
 		args = append(args, "-uall")
 	}
+	args = append(append(args, "--"), excludedPathspecs(dir)...)
 	out, gerr := runner(ctx, dir, args, "", DefaultGitTimeout)
 	if gerr != nil {
 		return nil, gerr
@@ -565,7 +582,9 @@ func readGitMetadataText(dir, rel string) (string, bool) {
 		return "", false
 	}
 	gitDir := gitPath
-	if st.Mode().IsRegular() {
+	if m, managed := customerCheckout(dir); managed {
+		gitDir = m.metadata
+	} else if st.Mode().IsRegular() {
 		raw, err := os.ReadFile(gitPath)
 		if err != nil {
 			return "", false
@@ -692,7 +711,7 @@ func GitCommit(ctx context.Context, runner GitRunner, dir, message string, autho
 		return CommitResult{}, gerr
 	}
 	msg := strings.TrimSpace(message)
-	if msg == "" || len(msg) > 5000 {
+	if msg == "" || jstext.Length(msg) > 5000 {
 		return CommitResult{}, &GitError{Code: ErrInternal, Message: "commit message empty or too long"}
 	}
 
@@ -707,14 +726,11 @@ func GitCommit(ctx context.Context, runner GitRunner, dir, message string, autho
 		}
 	}
 
-	excludedSet := map[string]bool{OpenClawScratchPath: true}
-	for _, p := range excludePaths {
+	excludedSet := map[string]bool{}
+	for _, p := range append(WorkspaceExcludedPaths(dir), excludePaths...) {
 		if p != "" {
 			excludedSet[p] = true
 		}
-	}
-	if filepath.Base(filepath.Dir(dir)) != "projects" {
-		excludedSet[strings.Join(projectAgentWorkParts, "/")] = true
 	}
 	excluded := make([]string, 0, len(excludedSet))
 	for k := range excludedSet {
@@ -739,7 +755,7 @@ func GitCommit(ctx context.Context, runner GitRunner, dir, message string, autho
 	seen := map[string]bool{}
 	var paths []string
 	for _, p := range strings.Split(changesOut, "\x00") {
-		if p != "" && !seen[p] {
+		if p != "" && !strings.HasSuffix(p, "/") && !seen[p] {
 			seen[p] = true
 			paths = append(paths, p)
 		}
@@ -875,7 +891,7 @@ func CheckCleanAndSyncedWithOrigin(ctx context.Context, runner GitRunner, dir st
 	if IsTrustedGithubUserCheckout(dir) {
 		return false, "", nil
 	}
-	out, gerr := runner(ctx, dir, []string{"status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"}, "", DefaultGitTimeout)
+	out, gerr := runner(ctx, dir, append([]string{"status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--"}, excludedPathspecs(dir)...), "", DefaultGitTimeout)
 	if gerr != nil {
 		return false, "", gerr
 	}
@@ -1111,7 +1127,7 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 	}, nil
 }
 
-func CloneGithubProjectCheckout(ctx context.Context, usersRoot, builderSlug, projectSlug, owner, repo, accessToken string) (string, error) {
+func CloneGithubProjectCheckout(ctx context.Context, logger *logging.Logger, usersRoot, builderSlug, projectSlug, owner, repo, accessToken string) (string, error) {
 	if !IsSafeSlug(builderSlug) || !IsSafeSlug(projectSlug) || !githubOwnerRe.MatchString(owner) || !githubRepoRe.MatchString(repo) || accessToken == "" {
 		return "", errors.New("invalid GitHub project clone request")
 	}
@@ -1128,7 +1144,14 @@ func CloneGithubProjectCheckout(ctx context.Context, usersRoot, builderSlug, pro
 		return "", err
 	}
 	dest := filepath.Join(parent, projectSlug)
+	quarantineDir := filepath.Join(filepath.Dir(root), "git-worktree-quarantine", builderSlug)
 	if state := inspectCheckoutState(dest); state == "ready" {
+		if len(retiredCheckouts(dest)) > 0 {
+			if release, ok := acquireWorkspaceMutationLease(dest, root); ok {
+				settleRetiredCheckouts(ctx, logger, dest, quarantineDir)
+				release()
+			}
+		}
 		return "exists", nil
 	}
 	staging, err := os.MkdirTemp(parent, "."+projectSlug+"-clone-")
@@ -1162,6 +1185,7 @@ func CloneGithubProjectCheckout(ctx context.Context, usersRoot, builderSlug, pro
 		return "", errors.New("workspace mutation lease unavailable")
 	}
 	defer release()
+	settleRetiredCheckouts(ctx, logger, dest, quarantineDir)
 	switch inspectCheckoutState(dest) {
 	case "ready":
 		return "exists", nil
@@ -1172,17 +1196,13 @@ func CloneGithubProjectCheckout(ctx context.Context, usersRoot, builderSlug, pro
 		cleanup = false
 		return "cloned", nil
 	default:
-		quarantineRoot := filepath.Join(filepath.Dir(root), "git-worktree-quarantine")
 		var b [8]byte
 		_, _ = rand.Read(b[:])
-		quarantine := filepath.Join(quarantineRoot, builderSlug, projectSlug+"-"+hex.EncodeToString(b[:]))
-		if err := os.MkdirAll(filepath.Dir(quarantine), 0o700); err != nil {
+		quarantine := filepath.Join(quarantineDir, projectSlug+"-"+hex.EncodeToString(b[:]))
+		if err := os.MkdirAll(quarantineDir, 0o700); err != nil {
 			return "", err
 		}
-		if err := os.Rename(dest, quarantine); err != nil {
-			return "", err
-		}
-		if err := os.Rename(staging, dest); err != nil {
+		if err := replaceQuarantinedCheckout(ctx, logger, dest, staging, quarantine); err != nil {
 			return "", err
 		}
 		cleanup = false

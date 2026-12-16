@@ -2,6 +2,7 @@ package adminapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -230,27 +231,29 @@ func handleCreateGateway(deps *ServerDeps) http.HandlerFunc {
 			writeClientError(w, http.StatusBadRequest, errInvalidRequest, "valid gatewayId is required")
 			return
 		}
+		for _, field := range []string{"ownerUid", "builderSlug", "userSlug", "profile"} {
+			if _, ok := body[field]; ok {
+				writeClientError(w, http.StatusBadRequest, errInvalidRequest, field+" is not accepted: a shared gateway has no owner and takes its image from imageProfile")
+				return
+			}
+		}
 		gwClass, _ := body["gatewayClass"].(string)
 		if gwClass == "" {
 			gwClass = "shared"
 		}
-		if gwClass != "shared" && gwClass != "isolated" {
-			writeClientError(w, http.StatusBadRequest, errInvalidRequest, `gatewayClass must be "shared" or "isolated"`)
+		if gwClass != "shared" {
+			writeClientError(w, http.StatusBadRequest, errInvalidRequest, `gatewayClass must be "shared": isolated gateways are created by activation`)
 			return
 		}
-		if len(gwID) > 32 || gwClass == "shared" && (!strings.HasPrefix(gwID, "shared-") || strings.Contains(strings.TrimPrefix(gwID, "shared-"), "-")) {
+		if len(gwID) > 32 || !strings.HasPrefix(gwID, "shared-") || strings.Contains(strings.TrimPrefix(gwID, "shared-"), "-") {
 			writeClientError(w, http.StatusBadRequest, errInvalidRequest, "invalid gateway ID for class")
 			return
 		}
 		imageProfile, _ := body["imageProfile"].(string)
-		expectedProfile := "standard"
-		if gwClass == "isolated" {
-			expectedProfile = "isolated"
-		}
 		if imageProfile == "" {
-			imageProfile = expectedProfile
+			imageProfile = "standard"
 		}
-		if imageProfile != expectedProfile {
+		if imageProfile != "standard" {
 			writeClientError(w, http.StatusBadRequest, errInvalidRequest, "imageProfile does not match gatewayClass")
 			return
 		}
@@ -478,10 +481,30 @@ func handlePatchGateway(deps *ServerDeps) http.HandlerFunc {
 			for k, v := range patch {
 				patchCopy[k] = v
 			}
-			if pErr := deps.Store.Gateways.PatchRoot(ctx, id, patchCopy, &platformstate.GatewayRootFence{
-				Revision:        root.Revision,
-				DesiredStatuses: []string{"running", "draining", "paused"},
-			}); pErr != nil {
+			pErr := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.fleet.patch-gateway"}, func(tx *platformstate.Store) error {
+				if err := refuseDuringRuntimeRestart(ctx, tx, root); err != nil {
+					return err
+				}
+				if _, ok := patch["desiredRelease"]; ok {
+					if err := refuseSharedReleaseDuringMove(ctx, tx, root); err != nil {
+						return err
+					}
+				}
+				if status, ok := patch["desiredStatus"].(string); ok {
+					if err := refuseStatusDuringMove(ctx, tx, id, status); err != nil {
+						return err
+					}
+				}
+				return tx.Gateways.PatchRoot(ctx, id, patchCopy, &platformstate.GatewayRootFence{
+					Revision:        root.Revision,
+					DesiredStatuses: []string{"running", "draining", "paused"},
+				})
+			})
+			if pErr != nil {
+				var refusal *HTTPRefusalError
+				if errors.As(pErr, &refusal) {
+					return nil, MutationClassification{Outcome: "failed", Error: pErr.Error()}, pErr
+				}
 				if st, ok := mapPlatformErrorStatus(pErr); ok {
 					return nil, MutationClassification{Outcome: "failed", Error: pErr.Error()}, &HTTPRefusalError{
 						Status: st,
@@ -689,6 +712,22 @@ func handleRestartGateway(deps *ServerDeps) http.HandlerFunc {
 	}
 }
 
+// Keep the root locked from the ownership check through AppendRelease.
+// Neither a restart nor retirement changes latestRelease.
+func checkGatewayReleaseAppend(ctx context.Context, tx *platformstate.Store, id string) error {
+	root, err := tx.Gateways.GetRootForUpdate(ctx, id)
+	if err != nil {
+		return err
+	}
+	if root == nil || root.DesiredStatus == "retired" || root.RetirementClaim != nil {
+		return sharedRefusal("gateway-retired", "gateway is retired or missing")
+	}
+	if err := refuseDuringRuntimeRestart(ctx, tx, root); err != nil {
+		return err
+	}
+	return refuseSharedReleaseDuringMove(ctx, tx, root)
+}
+
 func handleDeployGateway(deps *ServerDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
@@ -714,10 +753,6 @@ func handleDeployGateway(deps *ServerDeps) http.HandlerFunc {
 		}
 		if root.DesiredStatus == "retired" {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "cannot deploy to a retired gateway", "gatewayId": id})
-			return
-		}
-		if root.GatewayClass == "shared" {
-			writeJSON(w, http.StatusConflict, map[string]any{"error": "shared gateways cannot be deployed in place", "gatewayId": id})
 			return
 		}
 		if deps.ReleaseAuthority == nil {
@@ -748,6 +783,9 @@ func handleDeployGateway(deps *ServerDeps) http.HandlerFunc {
 			var rel int
 			var opID string
 			txErr := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.fleet.deploy"}, func(tx *platformstate.Store) error {
+				if err := checkGatewayReleaseAppend(ctx, tx, id); err != nil {
+					return err
+				}
 				newRel, err := tx.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{
 					GatewayID:             id,
 					ExpectedLatestRelease: root.LatestRelease,
@@ -877,6 +915,9 @@ func handleRollbackGatewayRelease(deps *ServerDeps) http.HandlerFunc {
 			var appended int
 			var opID string
 			txErr := deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin.fleet.rollback"}, func(tx *platformstate.Store) error {
+				if err := checkGatewayReleaseAppend(ctx, tx, id); err != nil {
+					return err
+				}
 				newRel, err := tx.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{
 					GatewayID:             id,
 					ExpectedLatestRelease: root.LatestRelease,
@@ -917,58 +958,6 @@ func handleRollbackGatewayRelease(deps *ServerDeps) http.HandlerFunc {
 				"operationId":    opID,
 				"rolledBackFrom": relNum,
 			}, MutationClassification{Outcome: "completed"}, nil
-		})
-	}
-}
-
-func handleRollout(deps *ServerDeps) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		ctx := r.Context()
-		body, err := decodeJSONObjectBody(r)
-		if err != nil {
-			writeClientError(w, http.StatusBadRequest, errInvalidRequest, err.Error())
-			return
-		}
-		gwID, _ := body["gatewayId"].(string)
-		imageTag, _ := body["imageTag"].(string)
-		relNum, okRel := parseJSONNumberInt64(body["targetRelease"])
-		if gwID == "" || !okRel || relNum < 1 || imageTag == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]any{
-				"error":    "missing required fields",
-				"required": []string{"gatewayId", "targetRelease", "imageTag"},
-			})
-			return
-		}
-		actorUID := "unknown"
-		if actor, ok := ActorFromRequest(r); ok && actor.UID != "" {
-			actorUID = actor.UID
-		}
-		input := MutationInput{
-			Req:             r,
-			What:            "roll out gateway image",
-			Why:             adminFleetRequestReason,
-			Target:          map[string]any{"gatewayId": gwID},
-			PreActionStatus: map[string]any{},
-			Mutation:        map[string]any{"kind": "rollout", "gatewayId": gwID, "targetRelease": relNum, "imageTag": imageTag},
-		}
-		respondMutationOutcome(w, r, deps.Auditor, input, http.StatusAccepted, nil, func(_ AuditClaim) (map[string]any, MutationClassification, error) {
-			opID, err := deps.Store.Journal.EnqueueOperation(ctx, map[string]any{
-				"kind":      "rollout",
-				"status":    "pending",
-				"createdBy": actorUID,
-				"createdAt": deps.Now().UnixMilli(),
-				"gatewayId": gwID,
-				"input": map[string]any{
-					"gatewayId":     gwID,
-					"targetRelease": relNum,
-					"imageTag":      imageTag,
-				},
-				"steps": []any{},
-			})
-			if err != nil {
-				return nil, MutationClassification{Outcome: "failed", Error: err.Error()}, err
-			}
-			return map[string]any{"operationId": opID}, MutationClassification{Outcome: "completed"}, nil
 		})
 	}
 }
@@ -1033,4 +1022,15 @@ func handleGetGatewayReleaseBySHA(deps *ServerDeps) http.HandlerFunc {
 		}
 		writeJSON(w, http.StatusOK, resolved)
 	}
+}
+
+func refuseDuringRuntimeRestart(ctx context.Context, tx *platformstate.Store, root *platformstate.GatewayRoot) error {
+	if root.RuntimeRestartFence == nil {
+		return nil
+	}
+	op, err := tx.Journal.GetOperation(ctx, asString(root.RuntimeRestartFence["attemptId"]))
+	if err != nil || op == nil || op.Status != "pending" && op.Status != "running" {
+		return err
+	}
+	return sharedRefusal("runtime-restart-in-flight", "runtime restart "+op.ID+" of the gateway is "+op.Status)
 }

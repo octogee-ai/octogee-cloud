@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -494,7 +495,11 @@ func (c *Conn) writeCloseFrame(code int, reason string) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if len(reason) > 123 {
-		reason = reason[:123]
+		cut := 123
+		for !utf8.RuneStart(reason[cut]) {
+			cut--
+		}
+		reason = reason[:cut]
 	}
 	buf := make([]byte, 2+len(reason))
 	binary.BigEndian.PutUint16(buf[:2], uint16(code))

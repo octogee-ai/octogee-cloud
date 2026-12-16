@@ -296,10 +296,7 @@ func retainedState(ctx context.Context, tx *platformstate.Store, uid string, now
 		}
 		runtimes = append(runtimes, runtime)
 	}
-	u := map[string]any{"uid": user.UID, "slug": user.Slug, "managedBy": user.OpenClaw.ManagedBy, "durableSelection": durable, "homeArchived": user.Home.HomeArchive != nil && user.Home.HomeArchive["phase"] != "restored", "activationLease": fields(user.ActivationLease, "leaseId", "generation", "targetGatewayId", "status", "returnRequestedBy", "returnRequestedAt")}
-	if user.Gateway != nil {
-		u["gateway"] = map[string]any{"gatewayId": user.Gateway.GatewayID}
-	}
+	u := retainedCustomer(user, durable)
 	return map[string]any{"user": u, "prewarm": prewarm, "gateways": gateways, "assignments": assignments, "runtimes": runtimes, "gatewayReleases": summaries}, nil
 }
 
@@ -352,4 +349,20 @@ func handleRetainedRelease(deps *ServerDeps) http.HandlerFunc {
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, 200, snapshot)
 	}
+}
+
+func retainedCustomer(user *platformstate.PlatformUserRecord, durable bool) map[string]any {
+	u := map[string]any{
+		"uid": user.UID, "slug": user.Slug, "durableSelection": durable,
+		"homeArchived":    user.Home.HomeArchive != nil && user.Home.HomeArchive["phase"] != "restored",
+		"activationLease": fields(user.ActivationLease, "leaseId", "generation", "targetGatewayId", "status", "returnRequestedBy", "returnRequestedAt"),
+	}
+	// Match OpenClaw.ManagedBy's omitempty contract for legacy controller-managed users.
+	if manager := user.OpenClaw.ManagedBy; manager != "" {
+		u["managedBy"] = manager
+	}
+	if user.Gateway != nil {
+		u["gateway"] = map[string]any{"gatewayId": user.Gateway.GatewayID}
+	}
+	return u
 }

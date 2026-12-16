@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
@@ -13,6 +15,9 @@ import (
 const (
 	retireNativeStep = "retire-source-scheduler"
 	parkNativeStep   = "park-native-computer"
+	retryNativeStep  = "retry-native-cleanup"
+	stopNativeStep   = "stop-native-computer"
+	cleanupGraceMs   = 60_000
 )
 
 var errAwaitingCheckpoint = errors.New("waiting for native writer checkpoint")
@@ -29,6 +34,13 @@ func requestCheckpoint(ctx context.Context, tx *platformstate.Store, in HandoffR
 	maps.Copy(home, rt.VMHome)
 	home["returnOperationId"], home["checkpointRequestedAt"], home["parkRequestedAt"] = in.OperationID, now, now
 	return tx.FleetRegistry.Patch(ctx, in.From, map[string]any{"vmHome": home}, &platformstate.FleetRegistryFence{Revision: rt.Revision, HasVMInstID: true, VMInstanceID: &in.ReturnInstance})
+}
+
+func nativeSourceIdentity(rt *platformstate.FleetRegistryRecord, user *platformstate.PlatformUserRecord) map[string]any {
+	return map[string]any{
+		"instanceName": rt.VM["instanceName"], "zone": rt.VM["zone"],
+		"homeDiskId": user.Home.HomeDisk["id"], "homeDiskSource": user.Home.HomeDisk["source"],
+	}
 }
 
 func (m *moveSession) nativeTransition(ctx context.Context, tx *platformstate.Store, next string, fields map[string]any, now int64) error {
@@ -48,7 +60,8 @@ func (m *moveSession) nativeTransition(ctx context.Context, tx *platformstate.St
 	last, _ := home["lastCheckpoint"].(map[string]any)
 	completed, ok := last["completedAt"].(float64)
 	requested := float64(*m.Operation.CutoverCommittedAt)
-	if !ok || completed < requested || last["instanceId"] != in.ReturnInstance || home["checkpointAcknowledgedAt"] != requested {
+	missed := m.CanStopReturn() && vmhealth.ReturnCheckpointMissed(rt, &m.Operation)
+	if !missed && (!ok || completed < requested || last["instanceId"] != in.ReturnInstance || home["checkpointAcknowledgedAt"] != requested) {
 		return errAwaitingCheckpoint
 	}
 	fence := &platformstate.FleetRegistryFence{Revision: rt.Revision, HasVMInstID: true, VMInstanceID: &in.ReturnInstance}
@@ -61,33 +74,88 @@ func (m *moveSession) nativeTransition(ctx context.Context, tx *platformstate.St
 		}
 		return tx.FleetRegistry.Patch(ctx, in.From, map[string]any{"vmHome": home}, fence)
 	}
-	if home["returnOperationId"] != nil || home["checkpointRequestedAt"] != nil || home["parkRequestedAt"] != nil {
+	held := home["returnOperationId"] != nil || home["checkpointRequestedAt"] != nil || home["parkRequestedAt"] != nil
+	if held && !(missed && (next == stopNativeStep || next == restoreStep)) {
 		return refuse
 	}
+	if next == retryNativeStep {
+		fields["nextAttemptAt"] = now + cleanupGraceMs
+		out := maps.Clone(m.Operation.Output)
+		out["nativeCleanupSource"] = nativeSourceIdentity(rt, &m.User)
+		fields["output"] = out
+	} else if m.phase == retryNativeStep {
+		fields["nextAttemptAt"] = platformstate.Clear
+		if next == stopNativeStep && (m.Operation.NextAttemptAt == nil || now < *m.Operation.NextAttemptAt) {
+			return refuse
+		}
+	}
 	if next == restoreStep {
-		if m.phase != parkNativeStep || m.MoveState.Source.DesiredStatus != "running" || rt.VMInstance == nil {
+		if (m.phase != parkNativeStep && m.phase != stopNativeStep) || m.MoveState.Source.DesiredStatus != "running" || rt.VMInstance == nil {
 			return refuse
 		}
 		instance := maps.Clone(rt.VMInstance)
 		instance["replicas"] = 0
 		vm := maps.Clone(rt.VM)
 		vm["status"], vm["updatedAt"], vm["stopReason"] = "SUSPENDED", now, "idle"
+		park := map[string]any{"parked": "suspended"}
+		if m.phase == stopNativeStep {
+			vm["status"] = "TERMINATED"
+			if m.stopped == nil || !instanceNumber.MatchString(m.stopped.BootDiskID) || !instanceNumber.MatchString(m.stopped.BootImageID) {
+				return refuse
+			}
+			park = nativeSourceIdentity(rt, &m.User)
+			park["bootDiskId"], park["bootImageId"] = m.stopped.BootDiskID, m.stopped.BootImageID
+			park["parked"], park["stopReason"] = "stopped", "live source cleanup failed after retry"
+			if missed {
+				park["stopReason"] = "guest stopped before its return checkpoint; the last home checkpoint predates this return"
+			}
+		}
+		patch := map[string]any{"vm": vm, "vmInstance": instance}
+		if held {
+			for _, key := range []string{"returnOperationId", "checkpointRequestedAt", "parkRequestedAt"} {
+				delete(home, key)
+			}
+			patch["vmHome"] = home
+		}
 		if err := tx.Gateways.PatchRoot(ctx, in.From, map[string]any{"desiredStatus": "paused", "updatedAt": now, "updatedBy": in.OperationID}, &platformstate.GatewayRootFence{Revision: m.MoveState.Source.Revision}); err != nil {
 			return err
 		}
-		if err := tx.FleetRegistry.Patch(ctx, in.From, map[string]any{"vm": vm, "vmInstance": instance}, fence); err != nil {
+		if err := tx.FleetRegistry.Patch(ctx, in.From, patch, fence); err != nil {
 			return err
 		}
 		out := maps.Clone(m.Operation.Output)
-		out["nativeSourcePark"] = map[string]any{"parked": "suspended"}
+		delete(out, "nativeCleanupSource")
+		out["nativeSourcePark"] = park
 		fields["output"] = out
 	}
 	if next == cleanupStep || next == "" {
-		if m.MoveState.Source.DesiredStatus != "paused" || m.MoveState.Source.UpdatedBy != in.OperationID || rt.VM["status"] != "SUSPENDED" {
+		if m.MoveState.Source.DesiredStatus != "paused" || m.MoveState.Source.UpdatedBy != in.OperationID || !vmhealth.ReturnParkMatches(rt, &m.Operation, &m.User) {
 			return refuse
+		}
+		// Keep the live operation fence until verification. On completion, hand
+		// unresolved retirement to the next activation in the same transaction.
+		if next == "" && rt.VM["status"] == "TERMINATED" {
+			disk := m.User.Home.HomeDisk
+			receipt := map[string]any{
+				"uid": in.UID, "slug": in.Slug, "sourceGatewayId": in.From, "sharedGatewayId": in.To,
+				"returnOperationId": in.OperationID, "migrationId": m.Operation.SchedulerHandoff["migrationId"],
+				"instanceId": in.ReturnInstance, "instanceName": rt.VM["instanceName"], "zone": rt.VM["zone"],
+				"homeDiskId": disk["id"], "homeDiskSource": disk["source"],
+				"cutoverCommittedAt": *m.Operation.CutoverCommittedAt, "completedAt": now,
+			}
+			return tx.Users.SetFence(ctx, in.UID, "pendingNativeSchedulerRetirement", receipt, "absent")
 		}
 	}
 	return nil
+}
+
+// Operator-managed computers have a different reuse contract. They cannot
+// settle a deferred scheduler retirement through a Builder activation.
+func (s MoveState) CanStopReturn() bool {
+	return s.Operation.Input["source"] == "builder-activation-lease" &&
+		s.User.OpenClaw.ManagedBy != "operator" && s.Request.ReturnLease != "" &&
+		!strings.HasPrefix(s.Request.ReturnLease, "operator-") && s.User.ActivationLease["status"] == "returning" &&
+		s.User.ActivationLease["returnOperationId"] == s.Operation.ID
 }
 
 func (m *moveSession) native(ctx context.Context, src, dst surge.MoveEndpoint) error {
@@ -101,6 +169,9 @@ func (m *moveSession) native(ctx context.Context, src, dst surge.MoveEndpoint) e
 	var err error
 	switch m.phase {
 	case "":
+		// The source can still reconcile while serving. Check before claiming
+		// the handoff and again in NativeFlush after quiescence.
+		err = client.NativeSourceReady(ctx, src)
 		next = keysStep
 	case keysStep:
 		err = m.transfer(ctx, "keys")
@@ -132,20 +203,55 @@ func (m *moveSession) native(ctx context.Context, src, dst surge.MoveEndpoint) e
 			return commitSharedCutover(ctx, m.Worker.DB, in, m.Worker.Now().UnixMilli(), m.Operation.Revision)
 		}
 		next = retireNativeStep
-	case retireNativeStep:
+		missed, err := m.returnCheckpointMissed(ctx)
+		if err != nil {
+			return err
+		}
+		if missed {
+			next = stopNativeStep
+		}
+	case retireNativeStep, retryNativeStep:
 		if m.Operation.CutoverCommittedAt == nil {
 			return errors.New("writer retirement before cutover")
 		}
-		if _, err = client.CallSchedulerMigration(ctx, surge.SchedulerMigrationReq{GatewayID: in.From, Slug: in.Slug, Pod: src.Pod, OperationID: scheduler, Phase: "retire"}); err != nil {
-			return err
+		_, err = client.CallSchedulerMigration(ctx, surge.SchedulerMigrationReq{GatewayID: in.From, Slug: in.Slug, Pod: src.Pod, OperationID: scheduler, Phase: "retire"})
+		if err == nil {
+			if err := m.check(ctx); err != nil {
+				return err
+			}
+			err = client.Unmount(ctx, src.Pod, in.From, in.MigrationID, in.Slug)
 		}
-		if err := m.check(ctx); err != nil {
-			return err
-		}
-		err = client.Unmount(ctx, src.Pod, in.From, in.MigrationID, in.Slug)
 		next = parkNativeStep
-	case parkNativeStep:
-		err = m.Park(ctx, m.MoveState, m.check)
+		if err != nil {
+			if !m.CanStopReturn() {
+				return err
+			}
+			if err := m.check(ctx); err != nil {
+				return err
+			}
+			// A released guest may still be thawing. Persist the retry and
+			// the subsequent stop intent independently of controller lifetime.
+			if m.phase == retireNativeStep {
+				return m.advance(ctx, retryNativeStep, nil)
+			}
+			return m.advance(ctx, stopNativeStep, nil)
+		}
+	case parkNativeStep, stopNativeStep:
+		if m.phase == stopNativeStep && !confirmedStop(m.Operation) {
+			missed, err := m.returnCheckpointMissed(ctx)
+			if err != nil {
+				return err
+			}
+			if !missed {
+				return errors.New("missing repeated native cleanup failure")
+			}
+		} else if m.phase == stopNativeStep && !m.CanStopReturn() {
+			return errors.New("missing repeated native cleanup failure")
+		}
+		if m.phase == stopNativeStep {
+			m.stopped = &compute.GuestDisks{}
+		}
+		err = m.Park(ctx, m.MoveState, m.stopped, m.check)
 		next = restoreStep
 	case restoreStep:
 		if m.MoveState.Source.DesiredStatus != "paused" || m.Operation.CutoverCommittedAt == nil {
@@ -165,4 +271,57 @@ func (m *moveSession) native(ctx context.Context, src, dst surge.MoveEndpoint) e
 		return err
 	}
 	return m.advance(ctx, next, snapshot)
+}
+
+// A VM observer can report the power change before nativeTransition records
+// it. Retry only the corresponding park action, never scheduler activation.
+func observedNativePark(rt *platformstate.FleetRegistryRecord, op *platformstate.OperationRecord) bool {
+	if !vmhealth.FrozenReturnParkObserved(rt, op) || len(op.Steps) < 2 {
+		return false
+	}
+	if rt.VM["status"] == "TERMINATED" {
+		return op.Input["source"] == "builder-activation-lease" && confirmedStop(*op)
+	}
+	n := len(op.Steps)
+	prev, _ := op.Steps[n-2].(map[string]any)
+	park, _ := op.Steps[n-1].(map[string]any)
+	completed := retirementTime(prev, "completedAt")
+	return rt.VM["status"] == "SUSPENDED" && (prev["name"] == retireNativeStep || prev["name"] == retryNativeStep) &&
+		prev["status"] == "done" && completed >= *op.CutoverCommittedAt && park["name"] == parkNativeStep &&
+		park["status"] == "running" && retirementTime(park, "startedAt") == completed
+}
+
+func confirmedStop(op platformstate.OperationRecord) bool {
+	n := len(op.Steps)
+	if n < 3 || op.CutoverCommittedAt == nil || op.Output["nativeCleanupSource"] == nil {
+		return false
+	}
+	first, _ := op.Steps[n-3].(map[string]any)
+	retry, _ := op.Steps[n-2].(map[string]any)
+	stop, _ := op.Steps[n-1].(map[string]any)
+	failed := retirementTime(first, "completedAt")
+	retried := retirementTime(retry, "completedAt")
+	return first["name"] == retireNativeStep && first["status"] == "failed" && failed >= *op.CutoverCommittedAt &&
+		retry["name"] == retryNativeStep && retry["status"] == "failed" && retirementTime(retry, "startedAt") == failed &&
+		retried >= failed+cleanupGraceMs && stop["name"] == stopNativeStep && stop["status"] == "running" && retirementTime(stop, "startedAt") == retried
+}
+
+func (m *moveSession) returnCheckpointMissed(ctx context.Context) (bool, error) {
+	if !m.CanStopReturn() {
+		return false, nil
+	}
+	rt, err := m.Worker.DB.FleetRegistry.Get(ctx, m.Request.From)
+	if err != nil {
+		return false, err
+	}
+	return vmhealth.ReturnCheckpointMissed(rt, &m.Operation), nil
+}
+
+func (s MoveState) StoppedParkChosen() bool {
+	n := len(s.Operation.Steps)
+	if n == 0 {
+		return false
+	}
+	last, _ := s.Operation.Steps[n-1].(map[string]any)
+	return last["name"] == stopNativeStep && last["status"] == "running"
 }

@@ -12,6 +12,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
 
@@ -35,6 +36,19 @@ func (s *RollbackScope) RestartFence(id string) map[string]any {
 		return nil
 	}
 	return map[string]any{"gatewayId": id, "kind": "parked-durable-rebuild-rollback", "attemptId": s.Op.ID, "auditId": s.Receipt["auditId"], "startedAt": s.Receipt["startedAt"], "phase": "owned"}
+}
+func (s *RollbackScope) Recreated() map[string]any {
+	c := rebuildMap(s.Receipt["sourceRecreation"])
+	if c["phase"] != "created" {
+		return nil
+	}
+	return c
+}
+func (s *RollbackScope) BootDiskID(role string) any {
+	if c := s.Recreated(); role == "source" && c != nil {
+		return c["bootDiskId"]
+	}
+	return s.Disks[role+"BootDiskId"]
 }
 func rollbackNumber(v any) int64 {
 	n, ok := parseJSONNumberInt64(v)
@@ -65,7 +79,11 @@ func (s *RollbackScope) guest(ctx context.Context, tx *platformstate.Store, role
 		return out, err
 	}
 	saved := rebuildMap(s.Op.SourceRuntimeRecovery[role])
-	if rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || rt.Release != root.DesiredRelease || vmhealth.BootRecoveryBlocked(rt) || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != u.UID || rt.VMInstance["builderSlug"] != *u.Slug || !numericDiskID.MatchString(asString(rt.VM["instanceId"])) || rt.VM["instanceId"] != s.Op.Input[role+"InstanceId"] || saved["instanceId"] != rt.VM["instanceId"] || saved["name"] != rt.VM["instanceName"] || saved["zone"] != rt.VM["zone"] {
+	guest := map[string]any{"instanceId": saved["instanceId"], "instanceName": saved["name"], "zone": saved["zone"]}
+	if c := s.Recreated(); role == "source" && c != nil {
+		guest = map[string]any{"instanceId": c["instanceId"], "instanceName": c["instanceName"], "zone": c["zone"]}
+	}
+	if rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || rt.Release != root.DesiredRelease || vmhealth.BootRecoveryBlocked(rt) || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != u.UID || rt.VMInstance["builderSlug"] != *u.Slug || !numericDiskID.MatchString(asString(rt.VM["instanceId"])) || saved["instanceId"] != s.Op.Input[role+"InstanceId"] || rt.VM["instanceId"] != guest["instanceId"] || rt.VM["instanceName"] != guest["instanceName"] || rt.VM["zone"] != guest["zone"] {
 		return out, invalid
 	}
 	rel, err := tx.Gateways.GetRelease(ctx, id, root.DesiredRelease)
@@ -174,7 +192,7 @@ func ReadRollback(ctx context.Context, tx *platformstate.Store, id string, activ
 		return nil, invalid
 	}
 	f := u.Fences
-	if f.Migration["operationId"] != id || f.ComputerRecovery["operationId"] != id || f.ComputerRecovery["gatewayId"] != from || f.ComputerRecovery["instanceId"] != i["sourceInstanceId"] || rollbackNumber(f.ComputerRecovery["assignmentEpoch"]) != epoch || f.SourceTransferFence != nil || f.RuntimeReset != nil || f.PendingNativeSchedulerRetirement != nil || active && f.RestoreFence != nil || !active && !reflect.DeepEqual(f.RestoreFence, dispatch) {
+	if f.Migration["operationId"] != id || f.ComputerRecovery["operationId"] != id || f.ComputerRecovery["gatewayId"] != from || f.ComputerRecovery["instanceId"] != i["sourceInstanceId"] || rollbackNumber(f.ComputerRecovery["assignmentEpoch"]) != epoch || f.RuntimeResetPending() || f.PendingNativeSchedulerRetirement != nil || active && f.RestoreFence != nil || !active && !reflect.DeepEqual(f.RestoreFence, dispatch) {
 		return nil, invalid
 	}
 	if l := u.ActivationLease; l != nil {
@@ -232,6 +250,9 @@ func (s *RollbackScope) validateDisks(before bool) error {
 	}
 	if r := s.Receipt; r != nil {
 		if r["sourceStoreInventoryHash"] != s.inventory || r["sourcePayloadHash"] != source.PayloadHash || r["sourceOpenClawBuild"] != source.Payload["openclawSourceSha"] || rollbackNumber(r["sourceRelease"]) != int64(source.Release) {
+			return invalid
+		}
+		if c := rebuildMap(r["sourceRecreation"]); c != nil && (before || c["homeDiskId"] != s.Disks["sourceHomeDiskId"] || c["phase"] == "created" && (!numericDiskID.MatchString(asString(c["instanceId"])) || c["instanceId"] == p["sourceInstanceId"] || !numericDiskID.MatchString(asString(c["bootDiskId"])) || ids[asString(c["bootDiskId"])])) {
 			return invalid
 		}
 		x := rebuildMap(r["targetExclusion"])
@@ -301,7 +322,7 @@ func handleRollbackRebuild(deps *ServerDeps) http.HandlerFunc {
 		body, err := decodeJSONObjectBody(r)
 		plan, reason := rebuildMap(body["plan"]), strings.TrimSpace(asString(body["reason"]))
 		uid := asString(plan["uid"])
-		if err != nil || len(body) != 2 || reason == "" || len(reason) > 500 || len(plan) != 7 || plan["operationId"] != id || uid == "" || len(uid) > 128 || strings.Contains(uid, "/") || !isValidGatewayID(asString(plan["sourceGatewayId"])) || !isValidGatewayID(asString(plan["targetGatewayId"])) || plan["sourceGatewayId"] == plan["targetGatewayId"] || rollbackNumber(plan["sourceAssignmentEpoch"]) < 0 || rollbackNumber(plan["targetAssignmentEpoch"]) < 0 || rollbackNumber(plan["parkedAt"]) < 0 {
+		if err != nil || len(body) != 2 || reason == "" || jstext.Length(reason) > 500 || len(plan) != 7 || plan["operationId"] != id || uid == "" || len(uid) > 128 || strings.Contains(uid, "/") || !isValidGatewayID(asString(plan["sourceGatewayId"])) || !isValidGatewayID(asString(plan["targetGatewayId"])) || plan["sourceGatewayId"] == plan["targetGatewayId"] || rollbackNumber(plan["sourceAssignmentEpoch"]) < 0 || rollbackNumber(plan["targetAssignmentEpoch"]) < 0 || rollbackNumber(plan["parkedAt"]) < 0 {
 			writeClientError(w, 400, errInvalidRequest, "An exact rollback plan and reason are required")
 			return
 		}

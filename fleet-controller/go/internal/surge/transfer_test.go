@@ -229,3 +229,42 @@ func TestResumePendingBuilderHandoff(t *testing.T) {
 		})
 	}
 }
+
+func TestOperatorRebindSignedOnlyToTarget(t *testing.T) {
+	key, _ := testKeyPair(t)
+	in := SurgeUserTransferReq{GatewayID: "dest", Slug: "alice", MigrationID: "mig-move", SourcePod: SurgePod{UID: "one", PodIP: "10.0.0.1"}, TargetPod: SurgePod{UID: "two", PodIP: "10.0.0.2"}}
+	attempt := TransferAttempt{
+		SourceGatewayID: "shared-a", PreserveSource: true,
+		OperatorRebind: &OperatorRebind{UID: "u1", LeaseID: "operator-lease", SourceGatewayID: "shared-a", TargetPodUID: "two", SourceEpoch: 9, ClaimStartedAt: 123},
+		Claim:          platformstate.MigrationTransferClaim{Attempt: 1, AttemptID: "attempt", LeaseOwner: "control"},
+		PrepareStores:  func(context.Context) error { return nil },
+		BuilderAck:     func(map[string]any) error { return nil },
+	}
+	var proofs []string
+	c := SurgeRuntimeClient{PrivateKey: key, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		var body map[string]any
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		if raw, present := body["operatorRebind"]; present {
+			proof, ok := raw.(map[string]any)
+			if !ok || req.URL.Path != "/finish-rsync-import/dest" || body["preserveSource"] != true ||
+				len(proof) != 6 || proof["uid"] != "u1" || proof["leaseId"] != "operator-lease" ||
+				proof["targetPodUid"] != "two" || proof["sourceGatewayId"] != "shared-a" || proof["sourceEpoch"] != float64(9) || proof["claimStartedAt"] != float64(123) {
+				t.Fatal("misdirected or malformed rebind proof")
+			}
+			proofs = append(proofs, body["mode"].(string))
+		}
+		w := httptest.NewRecorder()
+		w.WriteString(`{"migrationId":"mig-move","slug":"alice","imported":true,"certificatePem":"fixture","port":4321,"builderHandoff":{"transferAttemptId":"attempt"}}`)
+		return w.Result(), nil
+	})}
+	for _, mode := range []string{"keys", "pre", "final"} {
+		if err := c.TransferAcross(t.Context(), in, mode, attempt, func(context.Context) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !slices.Equal(proofs, []string{"pre", "final"}) {
+		t.Fatalf("unexpected proof delivery: %v", proofs)
+	}
+}

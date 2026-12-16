@@ -397,14 +397,15 @@ func parseJobStatusMap(name string, obj map[string]any) *JobStatus {
 	}
 }
 
-var gceProviderInstanceRe = regexp.MustCompile(`/([^/]+)$`)
+var numericInstanceID = regexp.MustCompile(`^[1-9][0-9]*$`)
 
 func ParseNodeFacts(node K8sObject) GatewayNodeFacts {
 	labels := node.Metadata.Labels
 	providerID, _ := node.Spec["providerID"].(string)
 	var instanceID *string
-	if m := gceProviderInstanceRe.FindStringSubmatch(providerID); len(m) == 2 && m[1] != "" {
-		v := m[1]
+	// The provider path ends in a reusable VM name. Only the GKE
+	// annotation identifies a specific incarnation of that machine.
+	if v := node.Metadata.Annotations["container.googleapis.com/instance_id"]; numericInstanceID.MatchString(v) {
 		instanceID = &v
 	}
 	var nodePool *string
@@ -537,7 +538,6 @@ func buildSinglePodDiagnostic(p K8sObject, nodes map[string]K8sObject, nowMs int
 	readyCount := 0
 	totalCount := 0
 	restarts := 0
-	writerTerminated := false
 	var gatewayStartedAt *int64
 
 	if cStatuses, ok := p.Status["containerStatuses"].([]any); ok {
@@ -561,9 +561,6 @@ func buildSinglePodDiagnostic(p K8sObject, nodes map[string]K8sObject, nowMs int
 			if term, _ := state["terminated"].(map[string]any); term != nil {
 				if tr, _ := term["reason"].(string); tr != "" && reason == nil {
 					reason = &tr
-				}
-				if cname == "gateway" {
-					writerTerminated = true
 				}
 			}
 			if cname == "gateway" {
@@ -604,7 +601,7 @@ func buildSinglePodDiagnostic(p K8sObject, nodes map[string]K8sObject, nowMs int
 		Name:                      p.Metadata.Name,
 		GatewayID:                 gatewayID,
 		Deleting:                  p.Metadata.DeletionTimestamp != "",
-		WriterTerminated:          writerTerminated,
+		WriterTerminated:          writerTerminated(p.Status, 0, nowMs),
 		GatewayContainerStartedAt: gatewayStartedAt,
 		CreatedAt:                 createdAt,
 		UID:                       uid,

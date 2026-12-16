@@ -155,7 +155,12 @@ func TestFreshAnchorReceipt(t *testing.T) {
 
 func TestFreshSignedDispatch(t *testing.T) {
 	public, key := testEd25519Pair(t)
-	m := MigrationHTTPState{GatewayID: "gw-test", PublicKey: public}
+	var logs []string
+	m := MigrationHTTPState{GatewayID: "gw-test", PublicKey: public, Log: func(s string) {
+		if strings.HasPrefix(s, "[fresh-restore]") {
+			logs = append(logs, s)
+		}
+	}}
 	for _, test := range []struct {
 		name string
 		want int
@@ -180,7 +185,15 @@ func TestFreshSignedDispatch(t *testing.T) {
 				req.Header.Set(SignatureHeader, SignFleetHTTPRequest(key, FleetHTTPRequest{Method: "POST", Path: path, JobID: GatewayScopedJobID("mig-1", m.GatewayID), RawBody: string(raw)}, time.Now().UnixMilli()))
 			}
 			rec := httptest.NewRecorder()
+			logs = nil
 			m.HandleRestore(rec, req, m.GatewayID)
+			if test.want == http.StatusConflict {
+				if len(logs) != 1 || logs[0] != "[fresh-restore] failed step=validate-runtime" || strings.TrimSpace(rec.Body.String()) != `{"error":"fresh target restore not confirmed"}` {
+					t.Fatalf("unexpected restore diagnostics: logs=%q response=%s", logs, rec.Body.String())
+				}
+			} else if len(logs) != 0 {
+				t.Fatalf("logged restore steps for rejected dispatch: %q", logs)
+			}
 			if rec.Code != test.want || strings.Contains(rec.Body.String(), `"restored":true`) {
 				t.Fatal(rec.Code, rec.Body.String())
 			}

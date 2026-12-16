@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/logging"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/workspace"
 )
@@ -134,7 +135,7 @@ func NewWorkspaceCommitHandler(deps WorkspaceCommitDeps) http.Handler {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "Not found"})
 			return
 		}
-		if !limiter.Allow("internal-workspace-commit") {
+		if !limiter.Allow(auth.ClientAddressKey(r, 0)) {
 			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "Too many requests, please try again later."})
 			return
 		}
@@ -170,7 +171,7 @@ func NewWorkspaceCommitHandler(deps WorkspaceCommitDeps) http.Handler {
 		}
 		rawMsg, _ := body["message"].(string)
 		msg := strings.TrimSpace(rawMsg)
-		if len(msg) > maxCommitMessageLen {
+		if jstext.Length(msg) > maxCommitMessageLen {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Commit message too long", "code": "MESSAGE_TOO_LONG"})
 			return
 		}
@@ -223,15 +224,12 @@ func NewWorkspaceCommitHandler(deps WorkspaceCommitDeps) http.Handler {
 					return workspace.CommitPreparation{}
 				}
 				gcsPrefix := "customers/" + slug
-				var ex []string
 				retain := false
 				if projPtr != nil {
 					gcsPrefix = fmt.Sprintf("customers/%s/projects/%s", slug, *projPtr)
 					retain = true
-				} else {
-					ex = []string{".octogee/project-agent"}
 				}
-				div := divert(r.Context(), dir, workspace.BlobTarget{Slug: slug, ProjectSlug: projPtr, GCSPrefix: gcsPrefix}, retain, ex)
+				div := divert(r.Context(), dir, workspace.BlobTarget{Slug: slug, ProjectSlug: projPtr, GCSPrefix: gcsPrefix}, retain, nil)
 				if len(div.Failures) > 0 {
 					return workspace.CommitPreparation{Err: &workspace.GitError{
 						Code:  workspace.ErrBlobDiversion,

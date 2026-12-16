@@ -81,6 +81,15 @@ func (rl *RateLimiter) Allow(key string) (allowed bool, remaining int, retryAfte
 	return true, rl.limit - b.count, int(b.reset.Sub(t).Seconds()), false
 }
 
+func (rl *RateLimiter) release(key string) {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	if b, ok := rl.buckets[key]; ok && b.count > 0 && rl.now().Before(b.reset) {
+		b.count--
+		rl.buckets[key] = b
+	}
+}
+
 func (rl *RateLimiter) Middleware(scope string, next http.Handler) http.Handler {
 	if rl == nil {
 		return next
@@ -133,6 +142,12 @@ func (rl *RateLimiter) keyForRequest(r *http.Request, scope string) (string, boo
 			return "platform:" + bound.Actor + ":user:" + user.UID, false
 		}
 		return "user:" + user.UID, false
+	case "user-gateway":
+		user, ok := AuthUserFromContext(r.Context())
+		if !ok || user.UID == "" {
+			return "", true
+		}
+		return "user:" + user.UID + ":gateway:" + r.PathValue("gatewayId"), false
 	case "ip":
 		host, _, err := net.SplitHostPort(r.RemoteAddr)
 		if err != nil || host == "" {

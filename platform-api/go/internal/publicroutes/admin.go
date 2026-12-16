@@ -84,7 +84,7 @@ func requireAdminMiddleware(verify middleware.TokenVerifier, limiter *middleware
 	if limiter != nil {
 		h = limiter.Middleware("admin", h)
 	}
-	return middleware.RequireAuthenticatedUser(verify, h)
+	return middleware.LimitAuthenticationFailures(middleware.RequireAuthenticatedUser(verify, h))
 }
 
 func NewAdminHandler(deps AdminDeps) http.Handler {
@@ -130,6 +130,10 @@ func NewAdminHandler(deps AdminDeps) http.Handler {
 		val := map[string]any{}
 		if entry != nil && entry.Value != nil {
 			val = entry.Value
+		}
+		if !storedModelRefsWellFormed(val) {
+			server.WriteError(w, http.StatusConflict, "platform_config_invalid")
+			return
 		}
 		freeTier := defaultFreeTierModelRef
 		if raw, ok := val["freeTierModelRef"].(string); ok && modelcatalog.Valid(raw) {
@@ -228,7 +232,12 @@ func NewAdminHandler(deps AdminDeps) http.Handler {
 		}
 		cfg := defaultConnectConfig()
 		if entry != nil && entry.Value != nil {
-			cfg = entry.Value
+			stages, uids, ok := parseStoredConnectConfig(entry.Value)
+			if !ok {
+				server.WriteError(w, http.StatusConflict, "connect_config_invalid")
+				return
+			}
+			cfg = map[string]any{"googleStages": stages, "googleAllowlistUids": uids}
 		}
 		server.WriteJSON(w, http.StatusOK, cfg)
 	})
@@ -274,14 +283,17 @@ func NewAdminHandler(deps AdminDeps) http.Handler {
 			}
 		} else {
 			existing, err := deps.Store.GetPlatformConfig(r.Context(), "connect")
-			if err == nil && existing != nil && existing.Value != nil {
-				if arr, ok := existing.Value["googleAllowlistUids"].([]any); ok {
-					for _, item := range arr {
-						if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
-							uids = append(uids, strings.TrimSpace(s))
-						}
-					}
+			if err != nil {
+				server.WriteError(w, http.StatusInternalServerError, "platform_config_read_failed")
+				return
+			}
+			if existing != nil && existing.Value != nil {
+				_, stored, ok := parseStoredConnectConfig(existing.Value)
+				if !ok {
+					server.WriteError(w, http.StatusConflict, "connect_config_invalid")
+					return
 				}
+				uids = stored
 			}
 		}
 		if uids == nil {
@@ -303,6 +315,48 @@ func NewAdminHandler(deps AdminDeps) http.Handler {
 	})
 
 	return requireAdminMiddleware(deps.VerifyToken, deps.Limiter, mux)
+}
+
+func storedModelRefsWellFormed(val map[string]any) bool {
+	for _, key := range []string{"freeTierModelRef", "opsAgentModelRef", "builderAgentModelRef", "builderAgentFallbackModelRef"} {
+		raw, exists := val[key]
+		if _, isString := raw.(string); exists && !isString && (raw != nil || key != "builderAgentFallbackModelRef") {
+			return false
+		}
+	}
+	return true
+}
+
+func parseStoredConnectConfig(val map[string]any) (map[string]string, []string, bool) {
+	raw, ok := val["googleStages"].(map[string]any)
+	if !ok || len(raw) != len(googleConnectCapabilities) {
+		return nil, nil, false
+	}
+	stages := make(map[string]string, len(googleConnectCapabilities))
+	for _, capKey := range googleConnectCapabilities {
+		st, ok := raw[capKey].(string)
+		if !ok || !googleConnectStages[st] {
+			return nil, nil, false
+		}
+		stages[capKey] = st
+	}
+	uids := []string{}
+	if rawUIDs, exists := val["googleAllowlistUids"]; exists {
+		arr, ok := rawUIDs.([]any)
+		if !ok {
+			return nil, nil, false
+		}
+		for _, item := range arr {
+			s, ok := item.(string)
+			if !ok {
+				return nil, nil, false
+			}
+			if s = strings.TrimSpace(s); s != "" {
+				uids = append(uids, s)
+			}
+		}
+	}
+	return stages, uids, true
 }
 
 func defaultConnectConfig() map[string]any {

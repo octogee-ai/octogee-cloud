@@ -59,7 +59,7 @@ func (d freshDispatch) valid(snap *BrokerUserSnapshot) bool {
 		return false
 	}
 	scope, err := acknowledgedRepoScope(snap, d.workspace)
-	return err == nil && maps.Equal(scope, d.scope)
+	return err == nil && maps.Equal(scope, d.scope) && (a.FreshRuntimeStores || disklessScope(snap, d.workspace))
 }
 
 func freshRoster(snap *BrokerUserSnapshot) ([]string, error) {
@@ -68,7 +68,7 @@ func freshRoster(snap *BrokerUserSnapshot) ([]string, error) {
 		if !identity.IsValidProjectID(p.ProjectID) {
 			return nil, errFreshDispatch
 		}
-		if !p.Enabled || p.Token == nil || *p.Token == "" || p.MMUserID == nil || *p.MMUserID == "" {
+		if !p.Active() {
 			continue
 		}
 		ids = append(ids, "octogee-"+snap.Slug+"-proj-"+p.ProjectID+"-coach")
@@ -80,18 +80,25 @@ func freshRoster(snap *BrokerUserSnapshot) ([]string, error) {
 	return ids, nil
 }
 
-func (m *MigrationHTTPState) restoreFresh(ctx context.Context, d freshDispatch) (map[string]any, error) {
+func (m *MigrationHTTPState) restoreDispatched(ctx context.Context, d freshDispatch) (map[string]any, error) {
 	m.freshMu.Lock()
 	defer m.freshMu.Unlock()
 	l := m.Lifecycle
 	a := d.authority
+	// Use fixed step names only. Restore errors can include customer data.
+	fail := func(step string, cause error) (map[string]any, error) {
+		if a.FreshRuntimeStores && m.Log != nil {
+			m.Log("[fresh-restore] failed step=" + step)
+		}
+		return nil, cause
+	}
 	if l == nil || l.Broker == nil || l.Broker.Base == nil || m.Runtime == nil || m.Runtime != l.Runtime || l.ConfigCache == nil || l.RPC == nil || m.LookupEnv == nil || l.Isolated && !l.IsConfiguredUser(a.Slug) {
-		return nil, errFreshDispatch
+		return fail("validate-runtime", errFreshDispatch)
 	}
 	l.mu.Lock()
 	if l.inFlightUIDs[a.UID] {
 		l.mu.Unlock()
-		return nil, errFreshDispatch
+		return fail("acquire-user", errFreshDispatch)
 	}
 	l.inFlightUIDs[a.UID] = true
 	l.mu.Unlock()
@@ -99,22 +106,22 @@ func (m *MigrationHTTPState) restoreFresh(ctx context.Context, d freshDispatch) 
 	mounted := slices.Contains(m.Runtime.MountedUsers(), a.Slug)
 	pod := m.LookupEnv("POD_UID")
 	if pod == "" {
-		return nil, errFreshDispatch
+		return fail("resolve-pod", errFreshDispatch)
 	}
 	snap, err := l.Broker.UserSnapshot(ctx, a.UID)
 	if err != nil || snap == nil {
-		return nil, errFreshDispatch
+		return fail("read-snapshot", errFreshDispatch)
 	}
 	if d.requested == nil {
 		d.requested = snap
 		d.scope, err = acknowledgedRepoScope(snap, d.workspace)
 	}
 	if err != nil || !d.valid(snap) || snap.CoachToken == "" {
-		return nil, errFreshDispatch
+		return fail("validate-snapshot", errFreshDispatch)
 	}
 	ids, err := freshRoster(snap)
 	if err != nil {
-		return nil, err
+		return fail("validate-roster", err)
 	}
 	current := func() error {
 		if m.LookupEnv("POD_UID") != pod || mounted != slices.Contains(m.Runtime.MountedUsers(), a.Slug) || !mounted && !m.hasQuietTargetImportState(a.Slug) {
@@ -127,14 +134,50 @@ func (m *MigrationHTTPState) restoreFresh(ctx context.Context, d freshDispatch) 
 		return nil
 	}
 	if err = current(); err != nil {
-		return nil, err
+		return fail("verify-target", err)
+	}
+	if !a.FreshRuntimeStores {
+		if l.Isolated || mounted && !HasMountedMarker(l.CustomersDir, a.Slug) {
+			return nil, errFreshDispatch
+		}
+		if err = l.restoreCommittedWorkspace(ctx, snap, d.workspace, current); err != nil {
+			return nil, err
+		}
+		if err = verifyRestoredConversation(ctx, snap, m.LookupEnv("MM_URL")); err != nil {
+			return nil, err
+		}
+		if err = current(); err != nil {
+			return nil, err
+		}
+		if mounted {
+			if err = l.registerSharedAgents(ctx, snap, nil, ids, current); err != nil {
+				return nil, err
+			}
+		} else {
+			if err = l.applyRuntimeMountConfigPatch(ctx, snap, current); err != nil {
+				return nil, err
+			}
+			if err = current(); err != nil {
+				return nil, err
+			}
+			if err = WriteMountedMarker(l.CustomersDir, a.Slug); err != nil {
+				return nil, err
+			}
+			l.SeedSnapshot(snap)
+			l.Runtime.MarkMounted(a.Slug)
+			mounted = true
+		}
+		if err = current(); err != nil {
+			return nil, err
+		}
+		return map[string]any{"migrationId": a.MigrationID, "slug": a.Slug, "restored": true}, nil
 	}
 	stores := freshStores{root: runtimerestore.OpenClawStateRoot(m.LookupEnv), isolated: l.Isolated, authority: a, ids: ids, broker: l.Broker.Base, ops: runtimerestore.NodeAnchorOps{LookupEnv: m.LookupEnv}, current: current}
 	var omissions []sysconfig.ConfigProjectionOmission
 	var replayRevision string
 	if mounted {
 		if !HasMountedMarker(l.CustomersDir, a.Slug) || stores.retainMarker(false) != nil {
-			return nil, errFreshDispatch
+			return fail("verify-replay", errFreshDispatch)
 		}
 		replayRevision = a.ExpectedSystemConfigCommit
 		if l.Isolated {
@@ -143,75 +186,75 @@ func (m *MigrationHTTPState) restoreFresh(ctx context.Context, d freshDispatch) 
 			omissions, err = sysconfig.ReadConfigRestoreOmissions(l.OpenClawDir, a.MigrationID, a.Slug, replayRevision)
 		}
 		if err != nil {
-			return nil, err
+			return fail("read-omissions", err)
 		}
 	} else if l.Isolated {
 		if _, err = sysconfiglease.DisableSystemConfigWatch(ctx, l.OpenClawDir, a.Slug, sysconfiglease.WatchFenceOptions{RuntimeProjection: true}); err != nil {
-			return nil, err
+			return fail("disable-config-watch", err)
 		}
 	}
 	if l.Isolated {
 		if err = m.permitFreshRestoreTarget(ctx, a.MigrationID, a.Slug, pod, replayRevision); err != nil {
-			return nil, err
+			return fail("permit-target", err)
 		}
 	}
 	if err = current(); err != nil {
-		return nil, err
+		return fail("verify-reservation", err)
 	}
 	if !mounted {
 		if err = WriteMigratingInPin(l.CustomersDir, a.Slug, time.Now().UnixMilli()); err != nil {
-			return nil, err
+			return fail("pin-import", err)
 		}
 	}
 	if err = l.restoreCommittedWorkspace(ctx, snap, d.workspace, current); err != nil {
-		return nil, err
+		return fail("restore-workspace", err)
 	}
 	if err = stores.prepare(ctx); err != nil {
-		return nil, err
+		return fail("prepare-stores", err)
 	}
 	if mounted {
 		if !stores.bound {
-			return nil, errFreshStore
+			return fail("verify-bound-stores", errFreshStore)
 		}
 	} else {
 		if err = l.applyRuntimeMountConfigPatch(ctx, snap, current); err != nil {
-			return nil, err
+			return fail("apply-mount-config", err)
 		}
 		omissions, err = l.restorePreferences(ctx, a, ids, current)
 		if err != nil {
-			return nil, err
+			return fail("restore-preferences", err)
 		}
 	}
 	if err = current(); err != nil {
-		return nil, err
+		return fail("verify-projection", err)
 	}
 	if err = verifyRestoredConversation(ctx, snap, m.LookupEnv("MM_URL")); err != nil {
-		return nil, err
+		return fail("verify-conversation", err)
 	}
 	if !mounted {
 		if err = stores.report(ctx); err != nil {
-			return nil, err
+			return fail("report-stores", err)
 		}
 		if err = current(); err != nil {
-			return nil, err
+			return fail("verify-receipt", err)
 		}
 		if err = WriteMountedMarker(l.CustomersDir, a.Slug); err != nil {
-			return nil, err
+			return fail("write-mount-marker", err)
 		}
 		l.SeedSnapshot(snap)
 		l.Runtime.MarkMounted(a.Slug)
 		mounted = true
 	}
 	if err = current(); err != nil {
-		return nil, err
+		return fail("verify-mount", err)
 	}
 	if l.Isolated {
 		if err = m.completeFreshBuilderProjection(a.UID, a.Slug, a.ExpectedSystemConfigCommit); err != nil {
-			return nil, err
+			return fail("complete-projection", err)
 		}
 	}
 	if err = current(); err != nil {
-		return nil, err
+		return fail("verify-completion", err)
 	}
 	if omissions == nil {
 		omissions = []sysconfig.ConfigProjectionOmission{}

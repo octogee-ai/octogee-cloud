@@ -77,6 +77,26 @@ type AuthBrokersDeps struct {
 	Now                func() time.Time
 }
 
+func requireActiveAccount(store AuthBrokersStore, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, ok := middleware.AuthUserFromContext(r.Context())
+		if !ok || user.UID == "" {
+			server.WriteError(w, http.StatusUnauthorized, "Unauthenticated")
+			return
+		}
+		record, err := store.GetUser(r.Context(), user.UID)
+		if err != nil {
+			server.WriteError(w, http.StatusServiceUnavailable, "Authentication lookup unavailable")
+			return
+		}
+		if record == nil || !userAllowsInteractive(record) {
+			server.WriteError(w, http.StatusForbidden, "Account is not active")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func NewWorkspaceCommitProofBrokerHandler(deps AuthBrokersDeps) http.Handler {
 	mux := http.NewServeMux()
 	nowFn := deps.Now
@@ -280,7 +300,7 @@ func NewWorkspaceGitAuthorizationBrokerHandler(deps AuthBrokersDeps) http.Handle
 			"repository":   repo,
 		})
 	})
-	return mux
+	return middleware.NewRateLimiter(360, time.Minute, nil, nil).Middleware("user", requireActiveAccount(deps.Store, mux))
 }
 
 func NewAutomationAuthorizationBrokerHandler(deps AuthBrokersDeps) http.Handler {
@@ -333,7 +353,7 @@ func NewAutomationAuthorizationBrokerHandler(deps AuthBrokersDeps) http.Handler 
 			"coachChannelId": *ch.MattermostChannelID,
 		})
 	})
-	return mux
+	return middleware.NewRateLimiter(240, time.Minute, nil, nil).Middleware("user", mux)
 }
 
 func NewOwnerAutomationAuthorizationBrokerHandler(deps AuthBrokersDeps) http.Handler {
@@ -490,5 +510,5 @@ func NewChannelReadinessAuthorizationBrokerHandler(deps AuthBrokersDeps) http.Ha
 		}
 		server.WriteJSON(w, http.StatusOK, meta)
 	})
-	return middleware.NewRateLimiter(240, time.Minute, nil, nil).Middleware("user", mux)
+	return middleware.NewRateLimiter(360, time.Minute, nil, nil).Middleware("user", requireActiveAccount(deps.Store, mux))
 }

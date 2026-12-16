@@ -136,7 +136,7 @@ func (s *sourceRecovery) load(ctx context.Context, tx *platformstate.Store, uid,
 		return sourceConflict(uid, "account-not-active", "account inactive")
 	}
 	f := user.Fences
-	if f.RestoreFence != nil || f.SourceTransferFence != nil || f.Migration != nil && (!stranded || f.Migration["operationId"] != s.op) {
+	if f.RestoreFence != nil || f.Migration != nil && (!stranded || f.Migration["operationId"] != s.op) {
 		return sourceChanged(uid, "source has an unresolved restore, transfer or migration fence")
 	}
 	active, err := tx.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})

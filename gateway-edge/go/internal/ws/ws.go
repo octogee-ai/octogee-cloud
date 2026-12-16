@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 type Opcode byte
@@ -438,7 +439,11 @@ func (c *Conn) WriteClose(code uint16, reason string) error {
 		return c.writeFrame(OpcodeClose, true, nil)
 	}
 	if len(reason) > 123 {
-		reason = reason[:123]
+		cut := 123
+		for !utf8.RuneStart(reason[cut]) {
+			cut--
+		}
+		reason = reason[:cut]
 	}
 	buf := make([]byte, 2+len(reason))
 	binary.BigEndian.PutUint16(buf[:2], code)
@@ -716,6 +721,7 @@ type Route struct {
 	MaxPayloadBytes  int64
 	Authorize        func(r *http.Request) error
 	OnUpgrade        func(conn *Conn, r *http.Request, ticket string)
+	OnAcceptFailed   func(r *http.Request)
 }
 
 type UpgradeRouter struct {
@@ -795,6 +801,9 @@ func (u *UpgradeRouter) Dispatch(w http.ResponseWriter, r *http.Request) bool {
 	}
 	conn, err := Accept(w, r, AcceptOptions{MaxPayloadBytes: maxPayload})
 	if err != nil {
+		if matched.OnAcceptFailed != nil {
+			matched.OnAcceptFailed(r)
+		}
 		return true
 	}
 	if matched.OnUpgrade != nil {

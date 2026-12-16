@@ -76,6 +76,27 @@ func (d *deploymentReconciler) readMovePod(ctx context.Context, id string, allow
 	return pods[0], nil
 }
 
+func (d *deploymentReconciler) podsHoldNothing(ctx context.Context, id string) (bool, error) {
+	list, err := d.k8s.ListResources(ctx, "v1", "Pod", d.namespace, "app=octogee-gateway,gateway-id="+id)
+	if err != nil {
+		return false, err
+	}
+	if list.Items == nil || list.Metadata.Continue != "" {
+		return false, errors.New("incomplete gateway pod observation")
+	}
+	for _, p := range list.Items {
+		if p.Metadata.Labels["gateway-id"] != id {
+			return false, errors.New("ambiguous gateway pod identity")
+		}
+		switch p.Status["phase"] {
+		case "Pending", "Failed", "Succeeded":
+		default:
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 func (d *deploymentReconciler) checkReturningPod(ctx context.Context, s migration.MoveState, expected surge.SurgePod) error {
 	// A cluster source restarts prelaunch OpenClaw without waiting for
 	// readiness on unmount. The acknowledged pod must still be running
@@ -176,7 +197,14 @@ func (d *deploymentReconciler) checkMoveEndpoint(ctx context.Context, id string,
 	}
 	tag, _, _ := strings.Cut(pod.Image, "@")
 	tag = tag[strings.LastIndex(tag, ":")+1:]
-	if h.Status != "ready" || !h.HandoffReleased || h.Version != tag && !strings.HasSuffix(pod.Image, ":"+h.Version) || slices.ContainsFunc(rows, func(a platformstate.GatewayAssignment) bool { return a.State != "serving" }) {
+	versionOK := h.Version == tag || strings.HasSuffix(pod.Image, ":"+h.Version)
+	if !versionOK && source != nil && source.Request.From == id && source.Source.DesiredStatus == "draining" && h.StartedAt > 0 {
+		versionOK, err = d.drainingSourceVersion(ctx, source.Source, pod, h.Version)
+		if err != nil {
+			return err
+		}
+	}
+	if h.Status != "ready" || !h.HandoffReleased || !versionOK || slices.ContainsFunc(rows, func(a platformstate.GatewayAssignment) bool { return a.State != "serving" }) {
 		return errors.New("shared migration endpoint not settled")
 	}
 	if !(&sharedSession{rows: rows}).exactRoster(h.MountedCustomers) {
@@ -237,7 +265,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 		return e
 	})
 	if err != nil {
-		return err
+		return d.finishExcludedActivation(ctx, op, err)
 	}
 	w, err := d.migrationWorker(ctx)
 	if err != nil {
@@ -268,16 +296,43 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 	} else {
 		dst, err = d.movePod(ctx, to)
 	}
+	targetGone := false
+	if err != nil && !returning && migration.RollingBack(op) && (initial.Target.GatewayClass == "shared" || initial.TargetPodBacked) {
+		gone, e := d.podsHoldNothing(ctx, to)
+		if e != nil {
+			return errors.Join(err, e)
+		}
+		if gone {
+			dst, err, targetGone = surge.SurgePod{}, nil, true
+		}
+	}
 	if err != nil {
 		return err
 	}
 	if src.UID == dst.UID || src.PodIP == dst.PodIP || src.GatewayContainerID == dst.GatewayContainerID {
 		return errors.New("shared endpoints overlap")
 	}
+	repaired := op.Input["sharedSourceRepairId"] != nil
 	measured := false
 	lastVMRevision := ""
 	held := false
 	check := func(ctx context.Context, s migration.MoveState) error {
+		if targetGone {
+			if !migration.RollingBack(s.Operation) {
+				return errors.New("target gateway has no pod outside a rollback")
+			}
+			if _, err := d.freshPods(ctx, from, []surge.SurgePod{src}); err != nil {
+				return err
+			}
+			gone, err := d.podsHoldNothing(ctx, to)
+			if err != nil {
+				return err
+			}
+			if !gone {
+				return errors.New("target gateway pod returned during rollback")
+			}
+			return nil
+		}
 		var family string
 		different := surge.ImmutableImage(src.ObservedGatewayImage) != surge.ImmutableImage(dst.ObservedGatewayImage)
 		var sha string
@@ -293,7 +348,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 				if rt == nil || rt.VM["instanceId"] != s.Request.ReturnInstance || rt.VM["internalIp"] != src.PodIP || rt.VMInstance["ownerUid"] != s.Request.UID || rt.VMInstance["builderSlug"] != s.Request.Slug {
 					return errors.New("committed guest changed")
 				}
-				if s.Source.DesiredStatus == "paused" && rt.VM["status"] != "SUSPENDED" {
+				if s.Source.DesiredStatus == "paused" && !vmhealth.ReturnParkMatches(rt, &s.Operation, &s.User) {
 					return errors.New("native return writer still running")
 				}
 			} else if s.Request.ReturnLease != "" && s.Request.ReturnInstance == "" && pair.root.GatewayID == from {
@@ -382,7 +437,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 			if shared == nil || isolated == nil || !adminapi.SameGuestImages(shared.Payload, isolated.Payload) {
 				return errors.New("isolated release differs from shared guest family")
 			}
-		} else if different && !measured {
+		} else if (different || repaired && s.Operation.Status == "pending") && !measured {
 			if err := d.measureSharedPair(ctx, s, src, dst); err != nil {
 				return err
 			}
@@ -391,11 +446,19 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 		return nil
 	}
 	if op.Status == "pending" {
-		// An audited rollback retry must never fall through to an ordinary live handoff.
+		// Only a verified recover-source child may switch from a durable
+		// rebuild to a live handoff. Never fall back on a failed comparison.
 		retry := op.Input["sharedRebuildRetryOf"] != nil || op.Input["sharedRebuildRetryAuditId"] != nil
-		if err := check(ctx, initial); err != nil || retry {
-			if err == nil {
-				return errSharedSelection
+		if repaired {
+			if err := d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.verify-repaired-retry", ReadOnly: true}, func(tx *platformstate.Store) error {
+				return verifyRepairedRetry(ctx, tx, initial, src, dst, d.now().UnixMilli())
+			}); err != nil {
+				return err
+			}
+		}
+		if err := check(ctx, initial); err != nil {
+			if repaired {
+				return err
 			}
 			if !automaticSharedPolicy(initial) || (!errors.Is(err, migration.ErrRuntimeDifferent) && !errors.Is(err, migration.ErrRuntimeBudget)) {
 				return err
@@ -415,6 +478,9 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 				return nil
 			})
 		}
+		if retry && !repaired {
+			return errSharedSelection
+		}
 		if err := d.checkMoveRoster(ctx, from, src, &initial); err != nil {
 			return err
 		}
@@ -424,7 +490,14 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 			}
 		}
 	}
-	sm := migration.SharedMove{VM: d.vm, ProveReplacement: func(ctx context.Context, state migration.MoveState, prior surge.SurgePod) error {
+	if !targetGone {
+		if err := d.privateCoachCompatibility(ctx, initial, src, dst); err != nil {
+			return err
+		}
+	}
+	sm := migration.SharedMove{VM: d.vm, VerifyRetry: func(ctx context.Context, tx *platformstate.Store, s migration.MoveState, now int64) error {
+		return verifyRepairedRetry(ctx, tx, s, src, dst, now)
+	}, ProveReplacement: func(ctx context.Context, state migration.MoveState, prior surge.SurgePod) error {
 		if state.Request.To != to || state.Target.GatewayClass != "shared" || !controllerName.MatchString(prior.Name) {
 			return errors.New("invalid old destination")
 		}
@@ -440,7 +513,7 @@ func (d *deploymentReconciler) sharedMove(ctx context.Context, op platformstate.
 			}
 		}
 		return d.checkMoveRoster(ctx, to, dst, nil)
-	}, Worker: w, Park: d.parkReturnedVM, Source: src, Target: dst, CheckPair: check, Preflight: func(ctx context.Context, in migration.HandoffRequest, verify func(context.Context) error) error {
+	}, Worker: w, Park: d.parkReturnedVM, Source: src, Target: dst, TargetGone: targetGone, CheckPair: check, Preflight: func(ctx context.Context, in migration.HandoffRequest, verify func(context.Context) error) error {
 		_, err := d.runStoreHandoff(ctx, in, verify, true)
 		return err
 	}}
@@ -476,15 +549,27 @@ func (d *deploymentReconciler) priorControllerGone(ctx context.Context, task pla
 	}
 	return false, nil
 }
+func (d *deploymentReconciler) reclaimableTransfer(ctx context.Context, task platformstate.MigrationTransferTask) error {
+	if task.Status != "running" {
+		return nil
+	}
+	gone, err := d.priorControllerGone(ctx, task)
+	if err != nil {
+		return err
+	}
+	own := task.LeasePod != nil && task.LeasePod.UID == d.env["POD_UID"] && task.LeasePod.Name == d.env["POD_NAME"]
+	if !gone && !own {
+		return errors.New("previous controller still owns transfer")
+	}
+	return nil
+}
+
 func (d *deploymentReconciler) recoverTransfer(ctx context.Context, task platformstate.MigrationTransferTask, pod surge.SurgePod) error {
-	if task.Status == "running" {
-		gone, err := d.priorControllerGone(ctx, task)
-		if err != nil {
-			return err
-		}
-		if !gone {
-			return errors.New("previous controller still owns transfer")
-		}
+	if err := d.reclaimableTransfer(ctx, task); err != nil {
+		return err
+	}
+	if pod == (surge.SurgePod{}) {
+		return nil
 	}
 	h, err := d.surge.ReadPodHealth(ctx, pod, task.TargetGatewayID)
 	if err != nil {
@@ -558,7 +643,7 @@ func (d *deploymentReconciler) isolatedEndpoint(ctx context.Context, root platfo
 	return surge.SurgePod{UID: name, Name: name, PodIP: ip, Ready: true, GatewayContainerRunning: true, Image: textField(image, "imageRepository") + ":" + textField(image, "imageTag"), ObservedGatewayImage: gateway, ObservedEdgeImage: edge, GatewayContainerID: name + "/gateway", EdgeContainerID: name + "/gateway-edge"}, nil
 }
 
-func (d *deploymentReconciler) parkReturnedVM(ctx context.Context, s migration.MoveState, check func(context.Context) error) error {
+func (d *deploymentReconciler) parkReturnedVM(ctx context.Context, s migration.MoveState, stop *compute.GuestDisks, check func(context.Context) error) error {
 	in := s.Request
 	refuse := errors.New("native return guest authority changed")
 	if in.ReturnLease == "" || in.ReturnInstance == "" || s.Operation.CutoverCommittedAt == nil || s.Source.DesiredStatus != "running" || s.Assignment.State != "serving" || s.Assignment.GatewayID != in.To || check == nil {
@@ -568,14 +653,17 @@ func (d *deploymentReconciler) parkReturnedVM(ctx context.Context, s migration.M
 	if err != nil {
 		return err
 	}
-	if rt == nil || rt.VM["instanceId"] != in.ReturnInstance || rt.VMHome["returnOperationId"] != nil || rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || number(rt.VMHome["checkpointAcknowledgedAt"]) != *s.Operation.CutoverCommittedAt || nestedMap(rt.VMHome, "lastCheckpoint")["instanceId"] != in.ReturnInstance || number(nestedMap(rt.VMHome, "lastCheckpoint")["completedAt"]) < *s.Operation.CutoverCommittedAt {
+	if !vmhealth.ReleasedReturnCheckpoint(rt, &s.Operation) || rt.VM["instanceId"] != in.ReturnInstance {
 		return refuse
 	}
 	vm, err := operateVM(ctx, d.vm, s.Source, *rt, "observe", nil)
 	if err != nil {
 		return err
 	}
-	if vm.Status != "SUSPENDED" && vm.Status != "RUNNING" {
+	if rt.VMInstance["ownerUid"] != in.UID || rt.VMInstance["builderSlug"] != in.Slug || number(rt.VMInstance["replicas"]) != 1 || rt.VMStopOnPark != nil || !adminapi.CurrentBuilderHome(&s.Source, rt, &s.User) || !d.promotedInstance(rt, vm) {
+		return refuse
+	}
+	if vm.Status != "SUSPENDED" && vm.Status != "RUNNING" && !(stop != nil && vm.Status == "TERMINATED") || vm.Status != "TERMINATED" && vmhealth.ReturnCheckpointMissed(rt, &s.Operation) {
 		return refuse
 	}
 	verifier, ok := d.vm.(diskVerifier)
@@ -586,13 +674,22 @@ func (d *deploymentReconciler) parkReturnedVM(ctx context.Context, s migration.M
 	if err != nil {
 		return err
 	}
-	if proof.Home["id"] == nil || proof.Home["id"] != s.User.Home.HomeDisk["id"] || proof.Home["source"] != s.User.Home.HomeDisk["source"] {
+	if !guestID.MatchString(textField(proof.Home, "id")) || textField(proof.Home, "source") == "" || proof.Home["id"] != s.User.Home.HomeDisk["id"] || proof.Home["source"] != s.User.Home.HomeDisk["source"] {
 		return refuse
 	}
 	if err := check(ctx); err != nil {
 		return err
 	}
-	if vm.Status == "RUNNING" {
+	if stop != nil {
+		if !guestID.MatchString(proof.BootDiskID) || !guestID.MatchString(proof.BootImageID) {
+			return refuse
+		}
+		if vm.Status != "TERMINATED" {
+			if err := d.vm.Stop(ctx, vm.Zone, vm.Name); err != nil {
+				return err
+			}
+		}
+	} else if vm.Status == "RUNNING" {
 		if err := d.vm.Suspend(ctx, vm.Zone, vm.Name); err != nil {
 			return err
 		}
@@ -601,7 +698,19 @@ func (d *deploymentReconciler) parkReturnedVM(ctx context.Context, s migration.M
 	if err != nil {
 		return err
 	}
-	if vm.Status != "SUSPENDED" {
+	if stop != nil {
+		if vm.Status != "TERMINATED" {
+			return errors.New("waiting for VM stop")
+		}
+		after, err := verifier.VerifiedGuestDisks(ctx, *vm, in.UID, in.From)
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(after, proof) {
+			return refuse
+		}
+		*stop = after
+	} else if vm.Status != "SUSPENDED" {
 		return errors.New("waiting for VM suspension")
 	}
 	return check(ctx)

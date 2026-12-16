@@ -352,6 +352,11 @@ func TestUserGatewaysAndMattermostProxy(t *testing.T) {
 	}
 	store.releases[gwID] = []platformstate.GatewayRelease{{GatewayID: gwID, Release: 1}}
 	store.registry[gwID] = controlTestRegistry(gwID, time.Now().UnixMilli())
+	cfg := store.registry[gwID].Heartbeat["configStatus"].(map[string]any)
+	cfg["state"] = "clean"
+	cfg["acceptedCommit"] = "commit"
+	cfg["lastSyncedAt"] = "2026-12-14T00:00:00Z"
+	cfg["lastErrorCode"] = strings.Repeat("😀", 41)
 	store.assignments[gwID+":u1"] = platformstate.GatewayAssignment{GatewayID: gwID, UID: "u1", Slug: slug, State: "serving"}
 
 	verifier := testVerifier(map[string]middleware.AuthUser{
@@ -371,6 +376,18 @@ func TestUserGatewaysAndMattermostProxy(t *testing.T) {
 	gwHandler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"controlUiEnabled":true`) {
 		t.Fatalf("/gateways/me failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	var result struct {
+		Gateways []struct {
+			ConfigStatus map[string]string `json:"configStatus"`
+		} `json:"gateways"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || len(result.Gateways) != 1 {
+		t.Fatalf("gateway list: %v %s", err, rec.Body)
+	}
+	if got := result.Gateways[0].ConfigStatus; len(got) != 3 || got["state"] != "clean" || got["acceptedCommit"] != "commit" || got["lastSyncedAt"] != cfg["lastSyncedAt"] {
+		t.Fatalf("unexpected public config status: %#v", got)
 	}
 
 	tReq := httptest.NewRequest(http.MethodPost, "/gateways/gw-alice/openclaw-ticket", nil)
@@ -552,7 +569,7 @@ func TestAdminRoutesAuthorizationAndCRUD(t *testing.T) {
 		}
 	}
 	for _, tc := range []struct{ method, path string }{
-		{"POST", "/gateways"}, {"POST", "/users/u1/delete"}, {"GET", "/users"}, {"PUT", "/sizing-profiles/builder-1"}, {"GET", "/fleet/state"}, {"GET", "/placement-automation"}, {"POST", "/shared-gateways"}, {"GET", "/gateway-releases/example"},
+		{"POST", "/gateways"}, {"POST", "/users/u1/delete"}, {"GET", "/users"}, {"PUT", "/sizing-profiles/builder-1"}, {"GET", "/fleet/state"}, {"POST", "/shared-gateways"}, {"GET", "/gateway-releases/example"},
 	} {
 		req := httptest.NewRequest(tc.method, tc.path, nil)
 		req.Header.Set("Authorization", "Bearer adm")
@@ -644,5 +661,27 @@ func TestWorkspaceNativeAccessAndMountClusterRoutes(t *testing.T) {
 	clusterMux.ServeHTTP(admRec, admReq)
 	if admRec.Code != http.StatusOK || !strings.Contains(admRec.Body.String(), `"/health"`) {
 		t.Fatalf("mounted admin route failed: %d %s", admRec.Code, admRec.Body.String())
+	}
+}
+
+func TestGatewayConfigStatusRequiresServingGateway(t *testing.T) {
+	reg := controlTestRegistry("gw", 0)
+	cfg := reg.Heartbeat["configStatus"].(map[string]any)
+	cfg["state"] = "error"
+	cfg["lastErrorCode"] = "SYNC_FAILED"
+	if got := gatewayConfigStatus(&reg, "gw"); len(got) != 2 || got["lastErrorCode"] != "SYNC_FAILED" {
+		t.Fatalf("unexpected public fields: %v", got)
+	}
+	if gatewayConfigStatus(&reg, "other") != nil {
+		t.Fatal("mismatched gateway")
+	}
+	reg.Lifecycle = "retired"
+	if gatewayConfigStatus(&reg, "gw") != nil {
+		t.Fatal("non-serving gateway")
+	}
+	reg.Lifecycle = "serving"
+	cfg["state"] = "unknown"
+	if gatewayConfigStatus(&reg, "gw") != nil {
+		t.Fatal("unrecognized state")
 	}
 }

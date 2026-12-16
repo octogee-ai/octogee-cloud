@@ -3,9 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"net/http"
 	"os"
@@ -59,6 +57,10 @@ func (g *gatewayAndSidecarMux) ServeHTTP(w http.ResponseWriter, r *http.Request)
 
 func stripMount(prefix string, h http.Handler) http.Handler {
 	return http.StripPrefix(prefix, h)
+}
+
+func authenticatedUserBroker(prefix string, verify middleware.TokenVerifier, h http.Handler) http.Handler {
+	return stripMount(prefix, middleware.LimitAuthenticationFailures(middleware.RequireAuthenticatedUser(verify, h)))
 }
 
 func firstNonEmptyEnv(keys ...string) string {
@@ -117,11 +119,22 @@ func (m *wsUpgradeMux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		m.openAILive.ServeHTTP(w, r)
 		return
 	}
-	if voice.MatchesVoiceRelayUpgradePath(p) && m.voiceRelay != nil {
+	if p == voice.VoiceRelaySTTPath && m.voiceRelay != nil {
 		m.voiceRelay.ServeHTTP(w, r)
 		return
 	}
 	server.WriteError(w, http.StatusNotFound, "websocket_route_not_found")
+}
+
+func authorizeVoiceUpgrade(r *http.Request) (voice.VoiceUpgradeAuthResult, error) {
+	bound, ok := middleware.BoundTenantFromContext(r.Context())
+	if !ok || bound.Kind != "gateway" {
+		return voice.VoiceUpgradeAuthResult{OK: false, Status: http.StatusForbidden}, nil
+	}
+	if claimed := r.URL.Query().Get("gatewayId"); claimed != "" && claimed != bound.GatewayID {
+		return voice.VoiceUpgradeAuthResult{OK: false, Status: http.StatusForbidden}, nil
+	}
+	return voice.VoiceUpgradeAuthResult{OK: true, GatewayID: bound.GatewayID}, nil
 }
 
 func main() {
@@ -314,9 +327,14 @@ func main() {
 
 	userGWAdapter := &publicroutes.UserGatewayStore{DB: store}
 	mmProxyAdapter := &mmProxyStoreAdapter{store: store}
-	events := newTestProductEvents(namespace, os.Getenv("PRODUCT_EVENTS_TEST_NAMESPACE"), os.Getenv("PRODUCT_EVENTS_TEST_CLUSTER_IP"), os.Getenv("PRODUCT_EVENTS_WEBHOOK_URL"), os.Getenv("INTERNAL_PROXY_SIGNING_KEY"), logger)
+	// Event routing must never inherit the general namespace fallback.
+	events := newProductEvents(os.Getenv("K8S_NAMESPACE"), productEventPins{
+		testNamespace: os.Getenv("PRODUCT_EVENTS_TEST_NAMESPACE"),
+		testIP:        os.Getenv("PRODUCT_EVENTS_TEST_CLUSTER_IP"),
+		prodIP:        os.Getenv("PRODUCT_EVENTS_PROD_CLUSTER_IP"),
+	}, os.Getenv("PRODUCT_EVENTS_WEBHOOK_URL"), os.Getenv("INTERNAL_PROXY_SIGNING_KEY"), logger)
 	if events == nil && os.Getenv("PRODUCT_EVENTS_WEBHOOK_URL") != "" {
-		logger.Warn("Product notifications disabled outside verified TEST service")
+		logger.Warn("Product notifications disabled for unverified service configuration")
 	}
 	runtimeDeps := brokers.OpenClawRuntimeDeps{
 		NotifyFinalReply: events.finalReply,
@@ -445,13 +463,13 @@ func main() {
 		GiteaToken:  giteaToken,
 	}
 	projectsDeps := projects.ProjectsDeps{
-		Store:           projectsAdapter,
-		Blobs:           blobs,
-		DeliveryIntents: projects.NewPostgresDeliveryIntentsStore(pool),
-		FeaturePolicy:   featurePolicy,
-		VerifyToken:     userVerifier,
-		CreateLimiter:   middleware.NewRateLimiter(30, time.Minute, nil, logger),
-		Logger:          logger,
+		Store:             projectsAdapter,
+		SaveWorkspaceBlob: internalroutes.NewWorkspaceBlobWriter(blobs),
+		DeliveryIntents:   projects.NewPostgresDeliveryIntentsStore(pool),
+		FeaturePolicy:     featurePolicy,
+		VerifyToken:       userVerifier,
+		CreateLimiter:     middleware.NewRateLimiter(30, time.Minute, nil, logger),
+		Logger:            logger,
 	}
 	platformDeps := internalroutes.PlatformStateAPIDeps{RevokeConnectorGrants: connectorReader.RevokeForDeletion, ReadFreshToken: connectorReader.ReadFreshToken, Github: projects.NewGithubClient(nil), Store: fullPlatformAdapter, ChatHost: chatHost, GitHost: gitHost, Secrets: secrets, Intents: projectsDeps.DeliveryIntents}
 	var readRuntimePolicies func(context.Context, []string) (map[string]fleetbroker.RuntimePolicy, error)
@@ -557,7 +575,6 @@ func main() {
 		ReadSizingKey: readSizingKey,
 		APIPublicURL:  apiPublicURL,
 		ListLimiter:   middleware.NewRateLimiter(120, time.Minute, nil, logger),
-		TicketLimiter: middleware.NewRateLimiter(60, time.Minute, nil, logger),
 	})
 
 	mmCommandsHandler := publicroutes.NewMattermostCommandsHandler(publicroutes.MattermostCommandsDeps{
@@ -569,10 +586,8 @@ func main() {
 			}
 			return chatHost.CommandTokenMatches(ctx, teamID, trigger, token)
 		},
-		APIPublicURL:    apiPublicURL,
-		UnsignedLimiter: middleware.NewRateLimiter(60, time.Minute, nil, logger),
-		PerUserLimiter:  middleware.NewRateLimiter(30, time.Minute, nil, logger),
-		Logger:          logger,
+		APIPublicURL: apiPublicURL,
+		Logger:       logger,
 	})
 
 	routesMux := http.NewServeMux()
@@ -617,6 +632,7 @@ func main() {
 	provisioning := fleetbroker.NewProvisioningService(os.Getenv("PROVISIONING_SERVICE_URL"), os.Getenv("PROVISIONING_SERVICE_TOKEN_PATH"), os.Getenv("API_PUBLIC_URL"))
 	routesMux.Handle("/internal/fleet/", stripMount("/internal/fleet", fleetbroker.NewHandler(fleetbroker.FleetDeps{
 		WebLedger:           ledger,
+		WorkspaceAccess:     brokers.WorkspaceAccess{Runtime: runtimeDeps},
 		AgentChat:           brokers.AgentChat{Runtime: runtimeDeps, Host: chatHost, RenderAvatar: publicroutes.RenderAvatarPNG, Limiter: middleware.NewRateLimiter(240, time.Minute, nil, logger)},
 		OnUserProvisioned:   events.provisioned,
 		OnProjectReady:      platformDeps.DeliverProjectAgent,
@@ -688,10 +704,10 @@ func main() {
 		AutomationLimiter:  middleware.NewRateLimiter(240, time.Minute, nil, logger),
 	}
 	routesMux.Handle("/internal/workspace-commit/", stripMount("/internal/workspace-commit", brokers.NewWorkspaceCommitProofBrokerHandler(authDeps)))
-	routesMux.Handle("/internal/workspace-git/", stripMount("/internal/workspace-git", middleware.RequireAuthenticatedUser(userVerifier, brokers.NewWorkspaceGitAuthorizationBrokerHandler(authDeps))))
-	routesMux.Handle("/internal/automations/", stripMount("/internal/automations", middleware.RequireAuthenticatedUser(userVerifier, brokers.NewAutomationAuthorizationBrokerHandler(authDeps))))
+	routesMux.Handle("/internal/workspace-git/", authenticatedUserBroker("/internal/workspace-git", userVerifier, brokers.NewWorkspaceGitAuthorizationBrokerHandler(authDeps)))
+	routesMux.Handle("/internal/automations/", authenticatedUserBroker("/internal/automations", userVerifier, brokers.NewAutomationAuthorizationBrokerHandler(authDeps)))
 	routesMux.Handle("/internal/owner-automations/", stripMount("/internal/owner-automations", brokers.NewOwnerAutomationAuthorizationBrokerHandler(authDeps)))
-	routesMux.Handle("/internal/channel-agent-readiness/", stripMount("/internal/channel-agent-readiness", middleware.RequireAuthenticatedUser(userVerifier, brokers.NewChannelReadinessAuthorizationBrokerHandler(authDeps))))
+	routesMux.Handle("/internal/channel-agent-readiness/", authenticatedUserBroker("/internal/channel-agent-readiness", userVerifier, brokers.NewChannelReadinessAuthorizationBrokerHandler(authDeps)))
 
 	imports := brokers.AgentImportDeps{Store: &agentImportStoreAdapter{store: store}, DB: store, Blobs: blobs, Features: featurePolicy}
 	imports.BindProduct(productModelAccess, chatHost)
@@ -708,7 +724,7 @@ func main() {
 		}
 		return int64(size), nil
 	}
-	routesMux.Handle("/internal/agent-imports/", stripMount("/internal/agent-imports", middleware.RequireAuthenticatedUser(userVerifier, brokers.NewAgentImportBrokerHandler(imports))))
+	routesMux.Handle("/internal/agent-imports/", authenticatedUserBroker("/internal/agent-imports", userVerifier, brokers.NewAgentImportBrokerHandler(imports)))
 
 	credProtected := &gatewayAndSidecarMux{
 		next: routesMux,
@@ -748,24 +764,6 @@ func main() {
 	if err != nil {
 		logger.Error("Failed to initialize internal upstream proxy", servicelogger.Fields{"error": err.Error()})
 		os.Exit(1)
-	}
-
-	authorizeVoiceUpgrade := func(r *http.Request) (voice.VoiceUpgradeAuthResult, error) {
-		if bound, ok := middleware.BoundTenantFromContext(r.Context()); ok && bound.Kind == "gateway" {
-			claimed := strings.TrimSpace(r.URL.Query().Get("gatewayId"))
-			if claimed != "" && claimed != bound.GatewayID {
-				return voice.VoiceUpgradeAuthResult{OK: false, Status: http.StatusForbidden}, nil
-			}
-			return voice.VoiceUpgradeAuthResult{OK: true, GatewayID: bound.GatewayID}, nil
-		}
-		if ticketStr := strings.TrimSpace(r.URL.Query().Get("ticket")); ticketStr != "" {
-			sum := sha256.Sum256([]byte(ticketStr))
-			ticket, terr := store.Access.GetGatewayTicket(r.Context(), hex.EncodeToString(sum[:]))
-			if terr == nil && ticket != nil && ticket.ExpiresAt > time.Now().UnixMilli() {
-				return voice.VoiceUpgradeAuthResult{OK: true, GatewayID: ticket.GatewayID}, nil
-			}
-		}
-		return voice.VoiceUpgradeAuthResult{OK: false, Status: http.StatusForbidden}, nil
 	}
 
 	voiceRelayUpgradeHandler := voice.NewVoiceRelayUpgradeHandler(voice.VoiceRelayUpgradeDeps{

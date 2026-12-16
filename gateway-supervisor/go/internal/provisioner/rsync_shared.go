@@ -30,6 +30,15 @@ func (r sourceExportReceipt) matches(other sourceExportReceipt) bool {
 		r.heldFor == other.heldFor && r.roster == other.roster && r.manifest == other.manifest
 }
 
+// Readiness and the final transfer must read the same live projection.
+// An isolated gateway may retain an obsolete Shared config at the root.
+func (m *MigrationHTTPState) sourceActivationConfigPath() string {
+	if m.Lifecycle != nil && m.Lifecycle.OpenClawConfig != "" {
+		return m.Lifecycle.OpenClawConfig
+	}
+	return filepath.Join(m.OpenClawDir, "openclaw.json")
+}
+
 // Capture the source manifest under current broker authority before
 // detaching the live agent roster or staging any files.
 func (m *MigrationHTTPState) stageSharedSource(ctx context.Context, scope transferScope, stage string, receipt *sourceExportReceipt) (_ *sourcetransferstage.SharedActivation, _ []sourcetransferstage.TransferSource, result error) {
@@ -55,12 +64,8 @@ func (m *MigrationHTTPState) stageSharedSource(ctx context.Context, scope transf
 	if err != nil {
 		return nil, nil, err
 	}
-	configPath := m.Lifecycle.OpenClawConfig
-	if configPath == "" {
-		configPath = filepath.Join(m.OpenClawDir, "openclaw.json")
-	}
 	phase = "manifest"
-	activation, err := sourcetransferstage.CaptureSharedSource(ctx, workspace, stage, configPath)
+	activation, err := sourcetransferstage.CaptureSharedSource(ctx, workspace, stage, m.sourceActivationConfigPath())
 	if err != nil {
 		return nil, nil, err
 	}

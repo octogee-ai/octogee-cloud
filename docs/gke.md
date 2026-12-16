@@ -269,12 +269,14 @@ gcloud container node-pools describe gateways --project "$GCP_PROJECT" \
 The installer creates standard on-demand nodes with gVisor, with no Spot or
 preemptible option. `e2-standard-4` provides four vCPUs and 16 GB of memory.
 A tier `m` gateway container requests 2 vCPUs and 8 GiB. Its edge adds
-100m CPU, 256 MiB of memory, and 1 GiB of ephemeral storage, for a pod total
-request of 2.1 vCPUs, 8 GiB plus 256 MiB of memory, and 6 GiB of ephemeral
+100m CPU, 64 MiB of memory, and 1 GiB of ephemeral storage, for a pod total
+request of 2.1 vCPUs, 8 GiB plus 64 MiB of memory, and 6 GiB of ephemeral
 storage before node and sandbox overhead. A two-vCPU node cannot fit the pod,
 even before GKE reserves capacity for its system components. Check allocatable
 capacity and existing system workload requests with `kubectl describe node`
-if you select a different shape.
+if you select a different shape. On an Autopilot cluster without bursting
+support, GKE sets each memory limit to its request, so raise the edge's memory
+request there rather than rely on its 512 MiB limit.
 [Compute Engine E2 machine types](https://docs.cloud.google.com/compute/docs/general-purpose-machines#e2_machine_types) ·
 [GKE node reservations](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/plan-node-sizes#gke_resource_reservations) ·
 [GKE Sandbox overhead](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/sandbox-pods)

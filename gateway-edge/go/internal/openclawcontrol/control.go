@@ -20,11 +20,14 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/logging"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/metrics"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawrpc"
@@ -43,6 +46,8 @@ const (
 	DefaultLongRunningTimeout = 60 * time.Second
 	DefaultAuthInterval       = 10 * time.Second
 	DefaultMaxSockets         = 2
+	MobileMaxSockets          = 6
+	MobileMaxInFlight         = 8
 	DefaultMaxDesktopStreams  = 8
 	DefaultMaxInFlight        = 64
 	DefaultMutationLimit      = 30
@@ -273,6 +278,17 @@ func NewResourceLimiter() *ResourceLimiter {
 		mutationWindow: DefaultMutationWindow,
 		now:            time.Now,
 	}
+}
+
+func NewMobileResourceLimiter() *ResourceLimiter {
+	l := NewResourceLimiter()
+	l.maxSockets = MobileMaxSockets
+	l.maxInFlight = MobileMaxInFlight
+	return l
+}
+
+func (s *Surface) MobileLimiter() *ResourceLimiter {
+	return s.mobileLimiter
 }
 
 func (l *ResourceLimiter) key(id ResourceIdentity) string {
@@ -791,11 +807,12 @@ var (
 	themeRe            = regexp.MustCompile(`^/themes/[A-Za-z0-9_-]+\.css$`)
 	controlResPathRe   = regexp.MustCompile(`^/(?:avatar|__openclaw__/(?:catalog-icon|channel-avatar|link-favicon|plugin-icon|workspace-icon))/([^/]+)$`)
 	userAvatarPathRe   = regexp.MustCompile(`^/api/users/([^/]+)/avatar$`)
-	dynamicChatDashRe  = regexp.MustCompile(`(?i)^/(?:chat|dashboard)/[A-Za-z0-9][A-Za-z0-9._~:%-]{0,511}$`)
-	dynamicAgentSetRe  = regexp.MustCompile(`(?i)^/settings/agents/[A-Za-z0-9][A-Za-z0-9._~:%-]{0,511}(?:/[A-Za-z0-9][A-Za-z0-9._~:%-]{0,511})?$`)
-	dynamicWorkboardRe = regexp.MustCompile(`(?i)^/workboard/[A-Za-z0-9][A-Za-z0-9._~:%-]{0,511}$`)
+	dynamicChatDashRe  = regexp.MustCompile(`(?i)^/(?:chat|dashboard)/([A-Za-z0-9][A-Za-z0-9._~:%-]{0,511})$`)
+	dynamicAgentSetRe  = regexp.MustCompile(`(?i)^/settings/agents/([A-Za-z0-9][A-Za-z0-9._~:%-]{0,511})(?:/([A-Za-z0-9][A-Za-z0-9._~:%-]{0,511}))?$`)
+	dynamicWorkboardRe = regexp.MustCompile(`(?i)^/workboard/([A-Za-z0-9][A-Za-z0-9._~:%-]{0,511})$`)
 	dynamicMemoryRe    = regexp.MustCompile(`(?i)^/settings/memory/(?:memories|dreams|settings)$`)
 	sessionRouteRe     = regexp.MustCompile(`^/(?:chat|dashboard)/([A-Za-z0-9][A-Za-z0-9._~-]{0,511})/(.+)$`)
+	sessionSegmentRe   = regexp.MustCompile(`^[A-Za-z0-9._~:%-]{1,512}$`)
 	launchTicketRe     = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 	dotOrSlashEscapeRe = regexp.MustCompile(`(?i)%(?:2e|5c)`)
 	slashEscapeRe      = regexp.MustCompile(`(?i)%2f`)
@@ -831,8 +848,9 @@ func OpenClawControlUpstreamPath(originalURL, gatewayID string) (string, error) 
 	if err != nil {
 		return "", errors.New("invalid dashboard URL")
 	}
+	encoded := u.EscapedPath()
 	for k, vals := range u.Query() {
-		if strings.HasSuffix(u.Path, "/openclaw/chat") && k == "session" && len(vals) == 1 && sessionSelectorRe.MatchString(vals[0]) {
+		if strings.HasSuffix(encoded, "/openclaw/chat") && k == "session" && len(vals) == 1 && sessionSelectorRe.MatchString(vals[0]) {
 			continue
 		}
 		if sensitiveParamRe.MatchString(k) {
@@ -842,15 +860,15 @@ func OpenClawControlUpstreamPath(originalURL, gatewayID string) (string, error) 
 	publicBase := "/api/g/" + gatewayID + "/openclaw"
 	strippedBase := "/openclaw"
 	var inboundBase string
-	if u.Path == publicBase || strings.HasPrefix(u.Path, publicBase+"/") {
+	if encoded == publicBase || strings.HasPrefix(encoded, publicBase+"/") {
 		inboundBase = publicBase
-	} else if u.Path == strippedBase || strings.HasPrefix(u.Path, strippedBase+"/") {
+	} else if encoded == strippedBase || strings.HasPrefix(encoded, strippedBase+"/") {
 		inboundBase = strippedBase
 	}
 	if inboundBase == "" {
 		return "", errors.New("OpenClaw Dashboard request path is outside its base path")
 	}
-	suffix := u.Path[len(inboundBase):]
+	suffix := encoded[len(inboundBase):]
 	if slashEscapeRe.MatchString(rawPath) && !isControlResourceOrApproval(suffix) {
 		return "", errors.New("OpenClaw Dashboard request path is outside its base path")
 	}
@@ -865,24 +883,37 @@ func isControlResourceOrApproval(suffix string) bool {
 		suffix = "/"
 	}
 	if m := controlResPathRe.FindStringSubmatch(suffix); len(m) == 2 {
-		if dec, err := url.PathUnescape(m[1]); err == nil && dec != "" {
+		if dec, err := url.PathUnescape(m[1]); err == nil && dec != "" && !strings.ContainsFunc(dec, unicode.IsControl) {
 			return true
 		}
 	}
 	if m := userAvatarPathRe.FindStringSubmatch(suffix); len(m) == 2 {
-		if dec, err := url.PathUnescape(m[1]); err == nil && dec != "" {
+		if dec, err := url.PathUnescape(m[1]); err == nil && dec != "" && !strings.ContainsFunc(dec, unicode.IsControl) {
 			return true
 		}
 	}
 	if strings.HasPrefix(suffix, "/approve/") {
 		enc := suffix[len("/approve/"):]
 		if enc != "" && !strings.Contains(enc, "/") && len(enc) <= 4096 {
-			if dec, err := url.PathUnescape(enc); err == nil && dec != "" && dec != "." && dec != ".." {
+			if dec, err := url.PathUnescape(enc); err == nil && dec != "" && dec != "." && dec != ".." && !strings.ContainsFunc(dec, unicode.IsControl) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+func safeRouteSegments(segs []string) bool {
+	for _, seg := range segs {
+		if !sessionSegmentRe.MatchString(seg) {
+			return false
+		}
+		dec, err := url.PathUnescape(seg)
+		if err != nil || strings.ContainsAny(dec, "/\\?#") || strings.ContainsFunc(dec, unicode.IsControl) {
+			return false
+		}
+	}
+	return true
 }
 
 func IsDashboardBundledAsset(route string) bool {
@@ -913,12 +944,13 @@ func IsOpenClawControlHTTPResource(originalURL, gatewayID string) bool {
 		return false
 	}
 	u, _ := url.Parse(originalURL)
+	encoded := u.EscapedPath()
 	publicBase := "/api/g/" + gatewayID + "/openclaw"
 	inboundBase := "/openclaw"
-	if u.Path == publicBase || strings.HasPrefix(u.Path, publicBase+"/") {
+	if encoded == publicBase || strings.HasPrefix(encoded, publicBase+"/") {
 		inboundBase = publicBase
 	}
-	route := u.Path[len(inboundBase):]
+	route := encoded[len(inboundBase):]
 	if route == "" {
 		route = "/"
 	}
@@ -928,7 +960,12 @@ func IsOpenClawControlHTTPResource(originalURL, gatewayID string) bool {
 	if route == "/" || route == "/control-ui-config.json" || dashboardRoutes[strings.ToLower(route)] {
 		return true
 	}
-	if dynamicChatDashRe.MatchString(route) || dynamicAgentSetRe.MatchString(route) || dynamicWorkboardRe.MatchString(route) || dynamicMemoryRe.MatchString(route) || strings.ToLower(route) == "/settings/plugins/discover" {
+	for _, re := range []*regexp.Regexp{dynamicChatDashRe, dynamicAgentSetRe, dynamicWorkboardRe} {
+		if m := re.FindStringSubmatch(route); m != nil {
+			return safeRouteSegments(slices.DeleteFunc(m[1:], func(seg string) bool { return seg == "" }))
+		}
+	}
+	if dynamicMemoryRe.MatchString(route) || strings.ToLower(route) == "/settings/plugins/discover" {
 		return true
 	}
 	if m := sessionRouteRe.FindStringSubmatch(route); len(m) == 3 {
@@ -936,30 +973,17 @@ func IsOpenClawControlHTTPResource(originalURL, gatewayID string) bool {
 		if len(segs) > 0 && segs[0] == "~key" {
 			segs = segs[1:]
 		}
-		if len(segs) > 0 {
-			ok := true
-			for _, seg := range segs {
-				if seg == "" || len(seg) > 512 {
-					ok = false
-					break
-				}
-				if _, err := url.PathUnescape(seg); err != nil {
-					ok = false
-					break
-				}
-			}
-			if ok {
-				return true
-			}
+		if len(segs) > 0 && safeRouteSegments(segs) {
+			return true
 		}
 	}
 	if IsDashboardBundledAsset(route) || isControlResourceOrApproval(route) {
 		return true
 	}
-	if u.Path[len(inboundBase):] == "/__openclaw__/assistant-media" {
+	if encoded[len(inboundBase):] == "/__openclaw__/assistant-media" {
 		q := u.Query()
 		sources := q["source"]
-		return len(q) == 1 && len(sources) == 1 && len(sources[0]) > 0 && len(sources[0]) <= 8192
+		return len(q) == 1 && len(sources) == 1 && len(sources[0]) > 0 && jstext.Length(sources[0]) <= 8192
 	}
 	return false
 }
@@ -1021,33 +1045,36 @@ func writeDashboardFailure(w http.ResponseWriter, r *http.Request, frameAncestor
 }
 
 type SurfaceOptions struct {
-	GatewayID        string
-	RevisionID       string
-	GatewayClass     string
-	AppOrigin        string
-	APIOrigin        string
-	UpstreamBase     *url.URL
-	Sessions         *SessionManager
-	Broker           Broker
-	AuthCache        *AuthorizationCache
-	Limiter          *ResourceLimiter
-	DesktopTickets   *DesktopObserverTickets
-	WorkspaceServing WorkspaceServingResolver
-	LoadGatewayToken func(ctx context.Context, gatewayID string) (string, error)
-	HTTPTimeout      time.Duration
-	RPCTimeout       time.Duration
-	AuthInterval     time.Duration
-	Metrics          *metrics.EdgeMetrics
-	Logger           *logging.Logger
-	Client           *http.Client
-	DialContext      func(ctx context.Context, network, addr string) (net.Conn, error)
-	Getenv           func(string) string
+	GatewayID          string
+	RevisionID         string
+	GatewayClass       string
+	AppOrigin          string
+	APIOrigin          string
+	UpstreamBase       *url.URL
+	Sessions           *SessionManager
+	Broker             Broker
+	AuthCache          *AuthorizationCache
+	Limiter            *ResourceLimiter
+	MobileLimiter      *ResourceLimiter
+	DesktopTickets     *DesktopObserverTickets
+	WorkspaceServing   WorkspaceServingResolver
+	LoadGatewayToken   func(ctx context.Context, gatewayID string) (string, error)
+	HTTPTimeout        time.Duration
+	RPCTimeout         time.Duration
+	MobileWriteTimeout time.Duration
+	AuthInterval       time.Duration
+	Metrics            *metrics.EdgeMetrics
+	Logger             *logging.Logger
+	Client             *http.Client
+	DialContext        func(ctx context.Context, network, addr string) (net.Conn, error)
+	Getenv             func(string) string
 }
 
 type Surface struct {
-	opts       SurfaceOptions
-	metricID   map[string]string
-	navLimiter *auth.RateLimiter
+	opts          SurfaceOptions
+	mobileLimiter *ResourceLimiter
+	metricID      map[string]string
+	navLimiter    *auth.RateLimiter
 }
 
 func NewSurface(opts SurfaceOptions) (*Surface, error) {
@@ -1092,6 +1119,9 @@ func NewSurface(opts SurfaceOptions) (*Surface, error) {
 	if opts.HTTPTimeout <= 0 {
 		opts.HTTPTimeout = DefaultHTTPTimeout
 	}
+	if opts.MobileWriteTimeout <= 0 {
+		opts.MobileWriteTimeout = 10 * time.Second
+	}
 	if opts.RPCTimeout <= 0 {
 		opts.RPCTimeout = DefaultRPCTimeout
 	}
@@ -1099,7 +1129,7 @@ func NewSurface(opts SurfaceOptions) (*Surface, error) {
 		opts.AuthInterval = DefaultAuthInterval
 	}
 	if opts.Client == nil {
-		opts.Client = &http.Client{Timeout: opts.HTTPTimeout}
+		opts.Client = &http.Client{}
 	}
 	if opts.Logger == nil {
 		opts.Logger = logging.NewServiceLogger("gateway-edge")
@@ -1112,8 +1142,12 @@ func NewSurface(opts SurfaceOptions) (*Surface, error) {
 			})
 		}
 	}
+	if opts.MobileLimiter == nil {
+		opts.MobileLimiter = NewMobileResourceLimiter()
+	}
 	return &Surface{
-		opts: opts,
+		opts:          opts,
+		mobileLimiter: opts.MobileLimiter,
 		metricID: map[string]string{
 			"gateway_id":    opts.GatewayID,
 			"revision_id":   opts.RevisionID,
@@ -1196,7 +1230,7 @@ func (s *Surface) HTTPHandler(trustHops int) http.Handler {
 			return
 		}
 		if !auth.IsDashboardAssetRequest(r.Method, r.URL.Path) {
-			if !s.navLimiter.Allow(auth.ClientIP(r, trustHops)) {
+			if !s.navLimiter.Allow(auth.ClientAddressKey(r, trustHops)) {
 				auth.WriteJSONError(w, http.StatusTooManyRequests, "Too many requests, please try again later.")
 				return
 			}
@@ -1365,8 +1399,10 @@ func (s *Surface) handleAssetProxy(w http.ResponseWriter, r *http.Request, gwID 
 		}
 	}
 
-	reqCtx, cancel := context.WithTimeout(r.Context(), s.opts.HTTPTimeout)
-	defer cancel()
+	reqCtx, cancel := context.WithCancelCause(r.Context())
+	defer cancel(nil)
+	idle := time.AfterFunc(s.opts.HTTPTimeout, func() { cancel(errUpstreamIdle) })
+	defer idle.Stop()
 	upReq, err := http.NewRequestWithContext(reqCtx, r.Method, s.opts.UpstreamBase.String()+upPath, nil)
 	if err != nil {
 		outcome = "upstream_unavailable"
@@ -1399,7 +1435,7 @@ func (s *Surface) handleAssetProxy(w http.ResponseWriter, r *http.Request, gwID 
 
 	upResp, err := s.opts.Client.Do(upReq)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
+		if errors.Is(context.Cause(reqCtx), errUpstreamIdle) {
 			outcome = "upstream_timeout"
 			writeDashboardFailure(w, r, s.opts.AppOrigin, http.StatusGatewayTimeout, map[string]any{"error": "openclaw-upstream-timeout", "retryable": true})
 			return
@@ -1416,15 +1452,7 @@ func (s *Surface) handleAssetProxy(w http.ResponseWriter, r *http.Request, gwID 
 		return
 	}
 
-	rawBody, err := io.ReadAll(io.LimitReader(upResp.Body, 16<<20))
-	if err != nil {
-		outcome = "upstream_unavailable"
-		writeDashboardFailure(w, r, s.opts.AppOrigin, http.StatusBadGateway, map[string]any{"error": "openclaw-upstream-unavailable", "retryable": true})
-		return
-	}
-	if gwToken != "" {
-		rawBody = bytes.ReplaceAll(rawBody, []byte(gwToken), bytes.Repeat([]byte("*"), len(gwToken)))
-	}
+	idle.Reset(s.opts.HTTPTimeout)
 	for k, vals := range upResp.Header {
 		low := strings.ToLower(k)
 		if !allowedRespHeaders[low] {
@@ -1437,6 +1465,9 @@ func (s *Surface) handleAssetProxy(w http.ResponseWriter, r *http.Request, gwID 
 			w.Header().Add(k, v)
 		}
 	}
+	if _, ok := w.Header()["Content-Type"]; !ok {
+		w.Header()["Content-Type"] = nil
+	}
 	setDashboardSecurityHeaders(w, s.opts.AppOrigin, w.Header().Get("Content-Security-Policy"))
 	w.Header().Set("Set-Cookie", touchedCookie)
 	if upResp.StatusCode < 500 {
@@ -1445,7 +1476,87 @@ func (s *Surface) handleAssetProxy(w http.ResponseWriter, r *http.Request, gwID 
 		outcome = "upstream_unavailable"
 	}
 	w.WriteHeader(upResp.StatusCode)
-	_, _ = w.Write(rawBody)
+	if err := streamScrubbed(w, upResp.Body, gwToken, func() { idle.Reset(s.opts.HTTPTimeout) }); err != nil {
+		outcome = "upstream_unavailable"
+		if errors.Is(context.Cause(reqCtx), errUpstreamIdle) {
+			outcome = "upstream_timeout"
+		}
+		panic(http.ErrAbortHandler)
+	}
+}
+
+var errUpstreamIdle = errors.New("openclaw upstream idle")
+
+func streamScrubbed(w http.ResponseWriter, body io.Reader, credential string, progressed func()) error {
+	flusher := http.NewResponseController(w)
+	out := io.Writer(w)
+	var scrubber *credentialScrubber
+	if credential != "" {
+		scrubber = &credentialScrubber{w: w, needle: []byte(credential)}
+		out = scrubber
+	}
+	buf := make([]byte, 32<<10)
+	for {
+		n, readErr := body.Read(buf)
+		if n > 0 {
+			progressed()
+			if _, err := out.Write(buf[:n]); err != nil {
+				return err
+			}
+			_ = flusher.Flush()
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			return readErr
+		}
+	}
+	if scrubber != nil {
+		return scrubber.Close()
+	}
+	return nil
+}
+
+type credentialScrubber struct {
+	w       io.Writer
+	needle  []byte
+	pending []byte
+}
+
+func (c *credentialScrubber) Write(p []byte) (int, error) {
+	c.pending = append(c.pending, p...)
+	c.scrub()
+	safe := len(c.pending) - (len(c.needle) - 1)
+	if safe <= 0 {
+		return len(p), nil
+	}
+	if _, err := c.w.Write(c.pending[:safe]); err != nil {
+		return 0, err
+	}
+	c.pending = append(c.pending[:0], c.pending[safe:]...)
+	return len(p), nil
+}
+
+func (c *credentialScrubber) Close() error {
+	c.scrub()
+	_, err := c.w.Write(c.pending)
+	c.pending = c.pending[:0]
+	return err
+}
+
+func (c *credentialScrubber) scrub() {
+	for from := 0; ; {
+		i := bytes.Index(c.pending[from:], c.needle)
+		if i < 0 {
+			return
+		}
+		start := from + i
+		for j := range c.needle {
+			c.pending[start+j] = '*'
+		}
+		from = start + len(c.needle)
+	}
 }
 
 func (s *Surface) AttachWSRoutes(router *ws.UpgradeRouter) {
@@ -1539,9 +1650,81 @@ func (s *Surface) AttachWSRoutes(router *ws.UpgradeRouter) {
 				_ = browser.WriteClose(ws.CloseTryAgainLater, "dashboard-socket-limit")
 				return
 			}
-			s.bridgeControlSocket(browser, r, ticket, sess, release)
+			s.bridgeControlSocket(browser, r, ticket, sess, release, nil)
 		},
 	})
+}
+
+type MobileTransport interface {
+	Role() string
+	PrepareConnect(ctx context.Context, frame map[string]any, nonce string) (string, error)
+	AcceptFrame(ctx context.Context, frame map[string]any) (map[string]any, error)
+	Authorize(ctx context.Context) error
+	PrepareRequest(ctx context.Context, frame map[string]any) (map[string]any, error)
+	ObserveRequest(frame map[string]any) error
+	ProjectFrame(frame map[string]any) map[string]any
+	BasePath() string
+}
+
+func (s *Surface) BridgeMobileSocket(browser *ws.Conn, r *http.Request, sess Session, mobile MobileTransport) {
+	release, ok := s.mobileLimiter.AcquireSocket(ResourceIdentity{UID: sess.UID, GatewayID: sess.GatewayID, SessionID: sess.SessionID})
+	if !ok {
+		_ = browser.WriteClose(ws.ClosePolicyViolation, "mobile-limited")
+		return
+	}
+	s.bridgeControlSocket(browser, r, "/", sess, release, mobile)
+}
+
+func (s *Surface) projectDesktopObserver(id string, frame map[string]any, sess Session) map[string]any {
+	projected, err := s.opts.DesktopTickets.Project(frame, sess)
+	if err != nil {
+		return map[string]any{
+			"type": "res",
+			"id":   id,
+			"ok":   false,
+			"error": map[string]any{
+				"code":    "UNAVAILABLE",
+				"message": "Desktop observer could not be attached",
+			},
+		}
+	}
+	return projected
+}
+
+func mobileDesktopPath(frame map[string]any, dashboardBase, mobileBase string) map[string]any {
+	payload, _ := frame["payload"].(map[string]any)
+	path, _ := payload["wsPath"].(string)
+	if !strings.HasPrefix(path, dashboardBase+"/desktop/observe?") {
+		return frame
+	}
+	payload["wsPath"] = mobileBase + strings.TrimPrefix(path, dashboardBase)
+	return frame
+}
+
+func (s *Surface) BridgeMobileDesktop(browser *ws.Conn, sess Session, upstreamPath string, authorize func(context.Context) bool) {
+	release, ok := s.mobileLimiter.AcquireSocket(ResourceIdentity{UID: sess.UID, GatewayID: sess.GatewayID, SessionID: sess.SessionID})
+	if !ok {
+		_ = browser.WriteClose(ws.ClosePolicyViolation, "mobile-limited")
+		return
+	}
+	u, err := url.Parse(upstreamPath)
+	var path string
+	if err == nil && u.Path == "/desktop/observe" {
+		if q, qerr := url.ParseQuery(u.RawQuery); qerr == nil && len(q) == 1 && len(q["token"]) == 1 {
+			path, ok = s.opts.DesktopTickets.Redeem(q.Get("token"), sess)
+		} else {
+			ok = false
+		}
+	} else {
+		ok = false
+	}
+	if !ok {
+		release()
+		_ = browser.WriteClose(ws.ClosePolicyViolation, "invalid-mobile-auxiliary")
+		return
+	}
+	upURL := strings.Replace(s.opts.UpstreamBase.String(), "http", "ws", 1) + path
+	BridgeDesktopObserver(browser, upURL, s.opts.DialContext, authorize, nil, release, s.opts.AuthInterval)
 }
 
 type pendingControlRPC struct {
@@ -1567,7 +1750,11 @@ func rpcDeadlineFor(cat RpcCategory, method string, override time.Duration) time
 	return DefaultRPCTimeout
 }
 
-func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, requestPath string, sess Session, socketRelease func()) {
+func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, requestPath string, sess Session, socketRelease func(), mobile MobileTransport) {
+	limiter := s.opts.Limiter
+	if mobile != nil {
+		limiter = s.mobileLimiter
+	}
 	perUser := openclawrpc.IsPerUserControlIdentity(s.opts.Getenv)
 	var gwToken string
 	if !perUser {
@@ -1645,7 +1832,7 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 
 		socketRelease()
 		code := ws.CloseInternalServerErr
-		if reason == "session-expired" || reason == "capability-revoked" || reason == "invalid-dashboard-frame" || reason == "protocol-invalid" {
+		if reason == "session-expired" || reason == "capability-revoked" || reason == "invalid-dashboard-frame" || reason == "protocol-invalid" || reason == "mobile-connect-rejected" {
 			code = ws.ClosePolicyViolation
 		}
 		_ = browser.WriteClose(code, reason)
@@ -1664,6 +1851,13 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				if mobile != nil {
+					if err := mobile.Authorize(ctx); err != nil {
+						closeBoth("capability-revoked")
+						return
+					}
+					continue
+				}
 				if _, ok := s.opts.Sessions.Verify(r.Header.Get("Cookie"), sess.GatewayID, sess.RevisionID); !ok {
 					closeBoth("session-expired")
 					return
@@ -1692,13 +1886,26 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 	}
 
 	forwardConnect := func(frame map[string]any, n string) {
-		leaseRel, ok := s.opts.Limiter.AcquireRequest(resID)
+		leaseRel, ok := limiter.AcquireRequest(resID)
 		if !ok {
 			id, _ := frame["id"].(string)
 			_ = browser.WriteText(PolicyErrorJSON(id, "inflight-limited"))
 			return
 		}
-		rewritten, ok := RewriteTrustedConnect(frame, n, connectIdent, runtime.GOOS)
+		var rewritten string
+		if mobile != nil {
+			prepared, err := mobile.PrepareConnect(ctx, frame, n)
+			if err != nil {
+				leaseRel()
+				id, _ := frame["id"].(string)
+				_ = browser.WriteText(MobileConnectRejectedJSON(id))
+				closeBoth("mobile-connect-rejected")
+				return
+			}
+			rewritten, ok = prepared, true
+		} else {
+			rewritten, ok = RewriteTrustedConnect(frame, n, connectIdent, runtime.GOOS)
+		}
 		if !ok {
 			leaseRel()
 			id, _ := frame["id"].(string)
@@ -1756,6 +1963,15 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 				closeBoth("protocol-invalid")
 				return
 			}
+			if mobile != nil && n == "" {
+				mu.Lock()
+				_, answersPending := pending[id]
+				admitted := installed != nil || (typ == "res" && answersPending)
+				mu.Unlock()
+				if !admitted {
+					continue
+				}
+			}
 
 			var req *pendingControlRPC
 			if typ == "res" {
@@ -1765,6 +1981,12 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 					mu.Unlock()
 					if ml != nil {
 						_ = ml.Release()
+					}
+					if mobile != nil {
+						if _, err := mobile.AcceptFrame(ctx, frame); err != nil {
+							closeBoth("transport-rejected")
+							return
+						}
 					}
 					continue
 				}
@@ -1784,7 +2006,7 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 				}
 			}
 
-			if methods := InstalledMethodsFromHello(frame); methods != nil {
+			if methods := InstalledMethodsFromHello(frame); methods != nil && mobile == nil {
 				mu.Lock()
 				installed = methods
 				mu.Unlock()
@@ -1818,21 +2040,34 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 			}
 
 			outFrame := frame
-			if req != nil && req.method == "desktop.observe" {
-				proj, err := s.opts.DesktopTickets.Project(frame, sess)
-				if err != nil {
-					outFrame = map[string]any{
-						"type": "res",
-						"id":   id,
-						"ok":   false,
-						"error": map[string]any{
-							"code":    "UNAVAILABLE",
-							"message": "Desktop observer could not be attached",
-						},
+			if mobile != nil {
+				if n == "" {
+					accepted, err := mobile.AcceptFrame(ctx, frame)
+					if err != nil {
+						closeBoth("transport-rejected")
+						return
 					}
-				} else {
-					outFrame = proj
+					outFrame = accepted
+					if methods := InstalledMethodsFromHello(accepted); methods != nil {
+						mu.Lock()
+						installed = methods
+						mu.Unlock()
+					}
 				}
+				if req != nil && req.method == "desktop.observe" {
+					outFrame = mobileDesktopPath(s.projectDesktopObserver(id, outFrame, sess), "/g/"+sess.GatewayID+"/openclaw", mobile.BasePath())
+				}
+				raw, _ := json.Marshal(mobile.ProjectFrame(outFrame))
+				_ = browser.SetWriteDeadline(time.Now().Add(s.opts.MobileWriteTimeout))
+				if err := browser.WriteText(string(raw)); err != nil {
+					closeBoth("mobile-buffer-limited")
+					return
+				}
+				_ = browser.SetWriteDeadline(time.Time{})
+				continue
+			}
+			if req != nil && req.method == "desktop.observe" {
+				outFrame = s.projectDesktopObserver(id, frame, sess)
 			}
 			if err := browser.WriteText(SanitizeServerFrame(outFrame, []string{gwToken})); err != nil {
 				closeBoth("browser-closed")
@@ -1850,9 +2085,27 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 				closeBoth("browser-closed")
 				return
 			}
-			if _, _, ok := s.opts.Sessions.TouchSession(sess); !ok || op == ws.OpcodeBinary || len(data) > MaxBrowserWSFrameBytes {
+			limit := MaxBrowserWSFrameBytes
+			if mobile != nil {
+				mu.Lock()
+				if installed != nil && mobile.Role() == "node" {
+					limit = MaxUpstreamWSFrameBytes
+				}
+				mu.Unlock()
+			} else if _, _, ok := s.opts.Sessions.TouchSession(sess); !ok {
 				closeBoth("invalid-dashboard-frame")
 				return
+			}
+			if op == ws.OpcodeBinary || len(data) > limit {
+				closeBoth("invalid-dashboard-frame")
+				return
+			}
+			if mobile != nil && mobile.Role() == "node" && limit == MaxUpstreamWSFrameBytes {
+				if err := upstream.WriteText(string(data)); err != nil {
+					closeBoth("upstream-unavailable")
+					return
+				}
+				continue
 			}
 			var frame map[string]any
 			if json.Unmarshal(data, &frame) != nil || frame == nil {
@@ -1921,17 +2174,9 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 					_, err := os.Stat(filepath.Join(openclawDir, "system_config.freeze.json"))
 					frozen = err == nil
 				}
-				invCtx := InvariantContext{
-					GatewayClass:    s.opts.GatewayClass,
-					GatewayID:       sess.GatewayID,
-					APIOrigin:       s.opts.APIOrigin,
-					ControlIdentity: s.opts.Getenv("OPENCLAW_CONTROL_IDENTITY"),
-					OwnerUID:        sess.UID,
-					WorkspaceSlug:   sess.WorkspaceSlug,
-				}
 				dec = EvaluateOpenClawControlRPC(frame, RpcPolicyContext{
 					InstalledMethods: inst,
-					InvariantContext: invCtx,
+					InvariantEnv:     s.opts.Getenv,
 					CurrentConfig:    curCfg,
 					ConfigFrozen:     frozen,
 				}, !perUser || admin)
@@ -1942,13 +2187,21 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 				s.recordPolicy(dec.Reason)
 				continue
 			}
-			if IsMutationCategory(dec.Category) && !s.opts.Limiter.ConsumeMutation(resID) {
+			if mobile != nil {
+				prepared, err := mobile.PrepareRequest(ctx, dec.Outbound)
+				if err != nil {
+					_ = browser.WriteText(PolicyErrorJSON(id, "mobile-request-rejected"))
+					continue
+				}
+				dec.Outbound = prepared
+			}
+			if IsMutationCategory(dec.Category) && !limiter.ConsumeMutation(resID) {
 				_ = browser.WriteText(PolicyErrorJSON(id, "rate-limited"))
 				s.recordRPC(dec.Category, "rate_limited")
 				s.recordPolicy("rate-limited")
 				continue
 			}
-			leaseRel, ok := s.opts.Limiter.AcquireRequest(resID)
+			leaseRel, ok := limiter.AcquireRequest(resID)
 			if !ok {
 				_ = browser.WriteText(PolicyErrorJSON(id, "inflight-limited"))
 				s.recordRPC(dec.Category, "rate_limited")
@@ -1998,6 +2251,12 @@ func (s *Surface) bridgeControlSocket(browser *ws.Conn, r *http.Request, request
 			mu.Lock()
 			pending[id] = pr
 			mu.Unlock()
+			if mobile != nil {
+				if err := mobile.ObserveRequest(dec.Outbound); err != nil {
+					closeBoth("transport-rejected")
+					return
+				}
+			}
 			outboundBytes, _ := json.Marshal(dec.Outbound)
 			if err := upstream.WriteText(string(outboundBytes)); err != nil {
 				closeBoth("upstream-unavailable")
@@ -2091,4 +2350,12 @@ func StartCapabilityHeartbeat(getenv func(string) string, interval time.Duration
 		}
 		_ = os.Remove(tmp)
 	}, nil
+}
+
+func MobileConnectRejectedJSON(id string) string {
+	raw, _ := json.Marshal(map[string]any{"type": "res", "id": id, "ok": false, "error": map[string]any{
+		"code": "INVALID_REQUEST", "message": "Mobile connection rejected. Create a new QR if setup was interrupted.",
+		"details": map[string]any{"code": "AUTH_BOOTSTRAP_TOKEN_INVALID"},
+	}})
+	return string(raw)
 }

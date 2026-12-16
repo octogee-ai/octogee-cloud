@@ -87,13 +87,13 @@ func TestEd25519SigningAndLegacyFallback(t *testing.T) {
 			}
 			rec := httptest.NewRecorder()
 			rec.WriteHeader(200)
-			_, _ = rec.Write([]byte(`{"status":"ready","gatewayId":"shared-1","customers":["alice"],"privateProjectCoachWorkspace":true}`))
+			_, _ = rec.Write([]byte(`{"status":"ready","gatewayId":"shared-1","customers":["alice"],"podUid":"p1","privateProjectCoachWorkspace":true}`))
 			return rec.Result(), nil
 		}),
 	}
 
 	baseURL := (&url.URL{Scheme: "http", Host: "gw-shared-1:3003"}).String()
-	okWS, err := client.ReadPrivateProjectAgentWorkspace(context.Background(), baseURL, "shared-1", "alice")
+	okWS, err := client.ReadPrivateProjectAgentWorkspace(context.Background(), baseURL, "shared-1", "p1", "alice")
 	if err != nil || okWS == nil || !*okWS {
 		t.Fatalf("expected legacy fallback workspace=true, got okWS=%v err=%v", okWS, err)
 	}
@@ -237,38 +237,6 @@ func TestPollerEvictionStreaksAndActiveMigrationGuard(t *testing.T) {
 	}
 	if len(heartbeats) != 4 || len(heartbeats[0].MountedCustomers) != 1 || heartbeats[0].MountedCustomers[0] != "alice" {
 		t.Fatalf("expected intersected mountedCustomers=[alice], got %+v", heartbeats)
-	}
-}
-
-func TestHeartbeatRedundancyAndRelocationHelpers(t *testing.T) {
-	sa := int64(1000)
-	lh := int64(50_000)
-	prev := &StoredHeartbeatSummary{
-		Status:           "ready",
-		MountedCustomers: []string{"bob", "alice"},
-		Version:          "v1",
-		OpenClawVersion:  "oc1",
-		StartedAt:        &sa,
-		LastHeartbeatAt:  &lh,
-	}
-	next := GatewayHeartbeatRecord{
-		Status:           "ready",
-		MountedCustomers: []string{"alice", "bob"},
-		Version:          "v1",
-		OpenClawVersion:  "oc1",
-		StartedAt:        &sa,
-	}
-	if !HeartbeatReportIsRedundant(prev, next, 60_000, 30_000) {
-		t.Fatal("expected redundant heartbeat report within refresh window")
-	}
-	if HeartbeatReportIsRedundant(prev, next, 90_000, 30_000) {
-		t.Fatal("expected stale heartbeat report past refresh window not to be redundant")
-	}
-	if !ShouldRelocateOnHeartbeat("ready", 1000, 200_000, 180_000, false) {
-		t.Fatal("expected relocation when stale > 180s and no active migration")
-	}
-	if ShouldRelocateOnHeartbeat("unreachable", 1000, 200_000, 180_000, true) {
-		t.Fatal("expected no relocation while active migration running")
 	}
 }
 

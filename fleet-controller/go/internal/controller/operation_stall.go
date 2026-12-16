@@ -84,6 +84,16 @@ func repeatedFailures(op platformstate.OperationRecord) operationStall {
 }
 
 func failureMessage(kind string, cause error) string {
+	if kind == "migrate-user" && errors.Is(cause, errPrivateCoachLegacyTarget) {
+		return errPrivateCoachLegacyTarget.Error()
+	}
+	if kind == "migrate-user" && errors.Is(cause, errPrivateCoachPending) {
+		return errPrivateCoachPending.Error()
+	}
+	var fact *readableFact
+	if errors.As(cause, &fact) {
+		return fact.Error()
+	}
 	digest := sha256.Sum256([]byte(cause.Error()))
 	return fmt.Sprintf("%s failed (%x)", kind, digest[:8])
 }
@@ -127,12 +137,12 @@ func quickReadinessPoll(op platformstate.OperationRecord, cause error) bool {
 	}
 	return op.Kind == "migrate-user" && op.Status == "pending" && len(op.Steps) == 0 && op.StartedAt == nil && op.FirstStartedAt == nil &&
 		op.SchedulerHandoff == nil && op.CutoverCommittedAt == nil && op.Input["durableRebuild"] != true &&
-		(errors.Is(cause, errMovePodNotReady) || errors.Is(cause, errMoveRosterMounting))
+		(errors.Is(cause, errMovePodNotReady) || errors.Is(cause, errMoveRosterMounting) || errors.Is(cause, errPrivateCoachPending))
 }
 
-func (d *deploymentReconciler) recordFailure(ctx context.Context, op platformstate.OperationRecord, start int64, cause error) error {
+func (d *deploymentReconciler) recordFailure(ctx context.Context, op platformstate.OperationRecord, start int64, cause error) (bool, error) {
 	if ctx.Err() != nil || op.CancellationRequestedAt != nil || op.SupersededBy != nil {
-		return nil
+		return true, nil
 	}
 	now := d.now().UnixMilli()
 	attempts, h := retryHistory(op)
@@ -161,7 +171,7 @@ func (d *deploymentReconciler) recordFailure(ctx context.Context, op platformsta
 	if op.Kind == "migrate-user" && op.Status == "running" {
 		out := maps.Clone(op.Output)
 		if out == nil {
-			return nil
+			return false, nil
 		}
 		out["retryHistory"], out["retryCount"] = history, attempts
 		op.Output, patch["output"] = out, out
@@ -170,7 +180,8 @@ func (d *deploymentReconciler) recordFailure(ctx context.Context, op platformsta
 		patch["attempts"], patch["attemptHistory"] = attempts, history
 	}
 	streak := repeatedFailures(op).streak
-	if terminal || streak >= retryLimit && (op.Kind == "add-gateway" || op.Kind == "gateway-vm" && (op.Input["action"] == "start" || op.Input["action"] == "stop")) {
+	failed := terminal || streak >= retryLimit && (op.Kind == "add-gateway" || op.Kind == "gateway-vm" && (op.Input["action"] == "start" || op.Input["action"] == "stop"))
+	if failed {
 		patch["status"], patch["error"], patch["completedAt"], patch["nextAttemptAt"] = "failed", message, now, platformstate.Clear
 	} else {
 		delay := []int64{30000, 120000, 480000}[min(2, max(0, streak-1))]
@@ -184,9 +195,9 @@ func (d *deploymentReconciler) recordFailure(ctx context.Context, op platformsta
 	e := d.store.Journal.PatchOperation(ctx, op.ID, patch, opFence(op))
 	var stale *platformstate.FenceMismatchError
 	if errors.As(e, &stale) {
-		return nil
+		return true, nil
 	}
-	return e
+	return !failed, e
 }
 
 func queuedBehind(op platformstate.OperationRecord, active []platformstate.OperationRecord) []string {
@@ -233,6 +244,11 @@ func (d *deploymentReconciler) observeStalls(ctx context.Context, metrics *admin
 			// A legacy receipt cannot safely be converted to the native transfer
 			// protocol. Keep its claim intact and make the blocked cutover visible.
 			sample.Reason, sample.State = "controller-incompatible", "parked"
+		} else if op.Kind == "migrate-user" && op.Status == "running" && op.Input["durableRebuild"] == true &&
+			op.Output["sharedRebuildVersion"] == "1" && op.Output["phase"] == "holding" && number(op.Output["stalledSince"]) > 0 {
+			// The rebuild worker owns the failure streak and parking. Keep the
+			// alert visible even between retries without claiming the operation.
+			sample.Reason = "repeated-failure"
 		} else {
 			if op.Output["gatewayCompatibilityPending"] == true || op.Input["durableRebuild"] == true {
 				continue

@@ -60,19 +60,6 @@ func testFleetTelemetry(t *testing.T, db *platformstate.Store) {
 		}
 	}
 	check(db.FleetRegistry.Delete(ctx, id))
-	deps := &adminapi.ServerDeps{Store: db, Metrics: m}
-	check(db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "client"}, ""))
-	check(deps.ReconcilePlacement(ctx))
-	check(deps.ReconcilePlacement(ctx))
-	must(m.Render(), `glm_placement_automation_owner{owner="client",phase="handoff-pending"} 1`)
-	must(m.Render(), "glm_placement_automation_handoff_pending_observations 2")
-	check(db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "client", "placementAutomationYieldedAt": 1123}, ""))
-	check(deps.ReconcilePlacement(ctx))
-	must(m.Render(), "glm_placement_automation_handoff_pending_observations 0")
-	must(m.Render(), "glm_placement_automation_yielded_timestamp_seconds 1.123")
-	check(db.Config.PatchOrchestrator(ctx, map[string]any{"placementAutomationOwner": "fleet-controller", "placementAutomationYieldedAt": nil}, ""))
-	check(deps.ReconcilePlacement(ctx))
-	must(m.Render(), `glm_placement_automation_owner{owner="fleet-controller",phase="fleet-controller"} 1`)
 }
 
 type deploymentObservation struct {
@@ -170,7 +157,7 @@ func TestControllerLog(t *testing.T) {
 	for _, tc := range []struct{ line, level string }{
 		{"[glm-controller] boot sha=fixture", "INFO"},
 		{"[leader-election] acquired lease", "INFO"},
-		{"[glm-controller] provisioning sync interrupted, retrying", "WARN"},
+		{"[glm-controller] skipping DB-backed leader background loops without PostgreSQL pool", "WARN"},
 		{"[retire-gateway] pod-observation failed", "ERROR"},
 		{`{"schema":"octogee.operation-stall.v1","recordType":"operation_stall","message":"Fleet operation stalled","gatewayId":"fixture"}`, "ERROR"},
 	} {

@@ -16,6 +16,7 @@ import (
 // A migration rollback before final publication owns only the directories
 // that this receiver installed. It can never evict a user or detach agents.
 type incomingReceipt struct {
+	Retained                             *retainedCheckout `json:",omitempty"`
 	Migration, Gateway, Pod, Slug, Owner string
 	ClaimedAt                            int64
 	Trees                                map[string]incomingTree
@@ -72,6 +73,9 @@ func (m *MigrationHTTPState) noteIncoming(ctx context.Context, s *rsyncImportSes
 		}
 		if len(paths) == 0 {
 			return nil
+		}
+		if old.Retained != nil {
+			return errRefuseStage
 		}
 		state.Trees = old.Trees
 	} else if !errors.Is(err, os.ErrNotExist) {

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/jstext"
 )
 
 type ChannelBinding struct {
@@ -57,6 +58,10 @@ type BrokerProjectAgent struct {
 	Identity        *BrokerProjectAgentIdentity `json:"identity,omitempty"`
 	DeliveryPending bool                        `json:"deliveryPending,omitempty"`
 	GithubBacked    bool                        `json:"githubBacked,omitempty"`
+}
+
+func (p BrokerProjectAgent) Active() bool {
+	return p.Enabled && (p.Status == nil || *p.Status != "error") && p.Token != nil && *p.Token != ""
 }
 
 type RestoreAuthority struct {
@@ -117,6 +122,8 @@ type BrokerUserSnapshot struct {
 	RuntimeMutationFenced *bool                  `json:"runtimeMutationFenced,omitempty"`
 	RestoreAuthority      *RestoreAuthority      `json:"restoreAuthority,omitempty"`
 	RuntimeReset          *RuntimeResetMarker    `json:"runtimeReset,omitempty"`
+
+	RestoreWorkspaceCommits map[string]string `json:"restoreWorkspaceCommits,omitempty"`
 }
 
 type ServiceProvisioningAnswer struct {
@@ -182,10 +189,7 @@ func (b *ProvisionerBroker) doJSON(ctx context.Context, routePath string, body a
 		return nil, resp.StatusCode, resp.Header, readErr
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		snippet := string(raw)
-		if len(snippet) > 300 {
-			snippet = snippet[:300]
-		}
+		snippet := jstext.Truncate(string(raw), 300)
 		return raw, resp.StatusCode, resp.Header, &fleetbroker.HTTPError{
 			Status:  resp.StatusCode,
 			Message: fmt.Sprintf("fleet-broker POST %s -> %d %s", routePath, resp.StatusCode, snippet),
@@ -270,14 +274,22 @@ func (b *ProvisionerBroker) UserSnapshot(ctx context.Context, uid string) (*Brok
 	return decodeBrokerUserSnapshot(doc.User)
 }
 
-func (b *ProvisionerBroker) WatchAssignments(ctx context.Context, wake func(), logFn func(string)) func() {
+var errWorkspaceWatchRefused = errors.New("assignment watch refused workspace access")
+
+func (b *ProvisionerBroker) WatchAssignments(ctx context.Context, wake func(), workspaceWake func(), logFn func(string)) func() {
 	if logFn == nil {
 		logFn = func(string) {}
 	}
 	watchCtx, cancel := context.WithCancel(ctx)
 	go func() {
+		workspace := workspaceWake
 		for watchCtx.Err() == nil {
-			if err := b.consumeAssignmentWatch(watchCtx, wake); err != nil && watchCtx.Err() == nil {
+			err := b.consumeAssignmentWatch(watchCtx, wake, workspace)
+			workspace = workspaceWake
+			if errors.Is(err, errWorkspaceWatchRefused) {
+				workspace = nil
+			}
+			if err != nil && watchCtx.Err() == nil {
 				logFn(fmt.Sprintf("[fleet] assignment watch failed: %v", err))
 			} else if watchCtx.Err() == nil {
 				logFn("[fleet] assignment watch ended; reconnecting")
@@ -294,16 +306,20 @@ func (b *ProvisionerBroker) WatchAssignments(ctx context.Context, wake func(), l
 	return cancel
 }
 
-func (b *ProvisionerBroker) consumeAssignmentWatch(ctx context.Context, wake func()) error {
+func (b *ProvisionerBroker) consumeAssignmentWatch(ctx context.Context, wake func(), workspaceWake func()) error {
 	headers, err := fleetbroker.GatewayCredentialHeaders(b.LookupEnv)
 	if err != nil {
 		return err
 	}
 	headers["Content-Type"] = "application/json"
-	bodyBytes, _ := json.Marshal(map[string]any{
+	body := map[string]any{
 		"gatewayId":  b.GatewayID,
 		"revisionId": b.RevisionID,
-	})
+	}
+	if workspaceWake != nil {
+		body["workspaceAccess"] = true
+	}
+	bodyBytes, _ := json.Marshal(body)
 	resp, err := fleetbroker.InternalFetch(ctx, fleetbroker.FetchOptions{
 		Method:     http.MethodPost,
 		URL:        fleetbroker.BaseURL(b.LookupEnv) + "/internal/fleet/assignment-watch",
@@ -317,13 +333,16 @@ func (b *ProvisionerBroker) consumeAssignmentWatch(ctx context.Context, wake fun
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusForbidden && workspaceWake != nil {
+		return errWorkspaceWatchRefused
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("assignment watch returned %d", resp.StatusCode)
 	}
-	return consumeAssignmentStream(resp.Body, wake)
+	return consumeAssignmentStream(resp.Body, wake, workspaceWake)
 }
 
-func consumeAssignmentStream(r io.Reader, wake func()) error {
+func consumeAssignmentStream(r io.Reader, wake func(), workspaceWake func()) error {
 	reader := bufio.NewReader(r)
 	var pending strings.Builder
 	for {
@@ -343,6 +362,8 @@ func consumeAssignmentStream(r io.Reader, wake func()) error {
 				text = text[idx+2:]
 				if frame == "data: changed" {
 					wake()
+				} else if frame == "data: workspace" && workspaceWake != nil {
+					workspaceWake()
 				}
 			}
 			pending.Reset()
@@ -462,6 +483,24 @@ func (b *ProvisionerBroker) RecordScheduleCheckpoint(ctx context.Context, uid st
 		"snapshot":        snapshot,
 	}, true)
 	return err
+}
+
+func (b *ProvisionerBroker) RecordedSchedules(ctx context.Context, uid string, assignmentEpoch int64) (map[string]any, error) {
+	raw, _, _, err := b.doJSON(ctx, "/internal/fleet/schedule-restore", map[string]any{
+		"gatewayId":       b.GatewayID,
+		"uid":             uid,
+		"assignmentEpoch": assignmentEpoch,
+	}, true)
+	if err != nil {
+		return nil, err
+	}
+	var doc struct {
+		Snapshot map[string]any `json:"snapshot"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil || doc.Snapshot == nil {
+		return nil, errors.New("fleet broker returned no recorded schedules")
+	}
+	return doc.Snapshot, nil
 }
 
 func (b *ProvisionerBroker) RecordSystemConfigStatus(ctx context.Context, status map[string]any) error {

@@ -69,7 +69,7 @@ func unheldRuntime(ctx context.Context, store ByokBrokerStore, b middleware.Boun
 
 func configuredFor(ctx context.Context, store ByokBrokerStore, b middleware.BoundTenant, u *platformstate.PlatformUserRecord) bool {
 	g, err := store.GetGatewayRoot(ctx, b.GatewayID)
-	return err == nil && g != nil && g.DesiredStatus == "running" && g.RetireAfter == nil && g.RetirementClaim == nil && g.OwnerUID != nil && *g.OwnerUID == u.UID && u.Slug != nil && b.PodName != "" && middleware.ConfiguredBootstrapAllowed(g, b.GatewayID, b.PodName, *u.Slug)
+	return err == nil && u.Slug != nil && middleware.ConfiguredCredentialBootstrapAllowed(g, b.GatewayID, b.PodName, *u.Slug, u.UID)
 }
 func migratingTo(ctx context.Context, store ByokBrokerStore, uid, id, field string) bool {
 	ops, err := store.ListOperationsForUID(ctx, uid, "migrate-user", []string{"running"})

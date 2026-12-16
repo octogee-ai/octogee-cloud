@@ -186,13 +186,19 @@ func (d *deploymentReconciler) reconcilePod(ctx context.Context, root platformst
 	case convergence.ActionHoldMissingRelease, convergence.ActionHoldUnreleasedChart:
 		return errors.New(action.Error)
 	case convergence.ActionUpsert:
-		if root.GatewayClass == "isolated" && replicas > 0 && opts.EphemeralHomeGiB == nil && opts.HobbyCheckpoint == nil {
+		if root.GatewayClass == "isolated" && replicas > 0 && opts.EphemeralHomeGiB == nil {
 			if err := d.ensurePodHome(ctx, root); err != nil {
 				return err
 			}
 		}
+		running := observed != nil && (observed.Replicas == nil || *observed.Replicas > 0)
 		if root.GatewayClass == "shared" && d.store != nil {
-			if err := d.checkSharedWrite(ctx, root.GatewayID); err != nil {
+			if err := d.checkMoveWrite(ctx, root.GatewayID, root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && running); err != nil {
+				return err
+			}
+		}
+		if root.GatewayClass == "isolated" && d.store != nil {
+			if err := d.checkMoveWrite(ctx, root.GatewayID, running && replicas > 0); err != nil {
 				return err
 			}
 		}
@@ -406,6 +412,19 @@ func (d *deploymentReconciler) reconcile(ctx context.Context, root platformstate
 		observed = &item
 	}
 	if err := d.recordClusterObservation(ctx, rt, pods); err != nil {
+		return err
+	}
+	if root.EphemeralWriter != nil && *rt.Runtime == "cluster" {
+		gce, _ := d.vm.(writerCompute)
+		changed, observeErr := observeWriter(ctx, root, pods, d.now().UnixMilli(), d.env["GATEWAY_COMPUTE_PROJECT_ID"], d.k8s, gce, d.store.Gateways)
+		if observeErr != nil && d.emit != nil {
+			d.emit("[kubernetes-observation] unable to verify ephemeral writer for " + id)
+		}
+		if changed {
+			return nil // Start the next reconciliation with the new root revision.
+		}
+	}
+	if held, err := d.holdDrainingRepair(ctx, root, rel); held || err != nil {
 		return err
 	}
 	desired, available, ready, ok := d.cache.ReadDeploymentReplicas("octogee-gateway-" + id)

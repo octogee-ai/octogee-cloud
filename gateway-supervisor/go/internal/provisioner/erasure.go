@@ -171,6 +171,15 @@ func createOnce(root, file string, data []byte) error {
 	return errors.Join(err, f.Sync(), f.Close())
 }
 
+const sharedReceiptDir = ".shared-durable-unmounts"
+
+func (l *LifecycleService) sharedUnmountRoot() string {
+	if l.LookupEnv("OPENCLAW_STATE_DIR") != "" {
+		return runtimerestore.OpenClawStateRoot(l.LookupEnv)
+	}
+	return l.OpenClawDir
+}
+
 func (l *LifecycleService) eraseShared(ctx context.Context, e sharedUnmount, durable bool) (bool, error) {
 	slug := e.Slug
 	if l.LookupEnv == nil || l.LookupEnv("POD_UID") != e.Pod || l.RPC == nil || l.Runtime == nil || !l.beginEviction(slug) {
@@ -179,11 +188,8 @@ func (l *LifecycleService) eraseShared(ctx context.Context, e sharedUnmount, dur
 	defer l.endEviction(slug)
 	l.Runtime.BeginProvisioning()
 	defer l.Runtime.FinishProvisioning()
-	root := l.OpenClawDir
-	if l.LookupEnv("OPENCLAW_STATE_DIR") != "" {
-		root = runtimerestore.OpenClawStateRoot(l.LookupEnv)
-	}
-	receipt := sharedMarker(root, ".shared-durable-unmounts", e.MigrationID, slug, e.Pod)
+	root := l.sharedUnmountRoot()
+	receipt := sharedMarker(root, sharedReceiptDir, e.MigrationID, slug, e.Pod)
 	saved, _ := json.Marshal(e)
 	if durable {
 		if err := runtimerestore.AssertUserStorePath(root, receipt); err != nil {

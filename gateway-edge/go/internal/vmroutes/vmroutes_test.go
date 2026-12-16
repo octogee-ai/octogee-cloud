@@ -373,3 +373,32 @@ func TestNativeWorkspaceScopeProbe(t *testing.T) {
 		env[k] = original
 	}
 }
+
+func TestInternalVMRouterLimitsEachCallerSocketBeforeAuth(t *testing.T) {
+	h := NewInternalVMHandler(InternalVMRouterDeps{
+		InternalAuth: func(http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				writeJSONStatus(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			})
+		},
+	})
+	call := func(remoteAddr string) int {
+		req := httptest.NewRequest(http.MethodPost, "/desk/note", strings.NewReader(`{}`))
+		req.RemoteAddr = remoteAddr
+		req.Header.Set("X-Forwarded-For", "203.0.113.9")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	for i := range 600 {
+		if code := call("10.0.0.1:40000"); code != http.StatusUnauthorized {
+			t.Fatalf("request %d from the first caller = %d, want 401", i+1, code)
+		}
+	}
+	if code := call("10.0.0.1:40001"); code != http.StatusTooManyRequests {
+		t.Fatalf("request 601 from the first caller = %d, want 429", code)
+	}
+	if code := call("10.0.0.2:40000"); code != http.StatusUnauthorized {
+		t.Fatalf("first request from a second caller = %d, want 401", code)
+	}
+}

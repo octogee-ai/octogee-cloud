@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"net"
 	"reflect"
@@ -54,7 +55,7 @@ func (r *rollbackRun) observe(ctx context.Context, g adminapi.RollbackGuest, rol
 		return nil, err
 	}
 	home := nestedMap(nestedMap(r.Op.RestoreAttempt, "durableRebuildHomePromotion"), role+"Home")
-	if disks.Home["source"] != home["source"] || disks.Home["id"] != r.Disks[role+"HomeDiskId"] || disks.BootDiskID != r.Disks[role+"BootDiskId"] {
+	if disks.Home["source"] != home["source"] || disks.Home["id"] != r.Disks[role+"HomeDiskId"] || disks.BootDiskID != r.BootDiskID(role) {
 		return nil, errRebuildOwner
 	}
 	after, err := read()
@@ -92,13 +93,22 @@ func (r *rollbackRun) advance(ctx context.Context, tx *platformstate.Store, phas
 	}
 	return tx.Journal.PatchOperation(ctx, r.Op.ID, patch, opFence(*r.Op))
 }
-func (r *rollbackRun) exclude(ctx context.Context) error {
+func (r *rollbackRun) sourceExcluded(ctx context.Context) error {
 	source, err := r.observe(ctx, r.Source, "source")
 	if err != nil {
-		return err
+		if gone := r.sourceGone(ctx); gone != nil {
+			return fmt.Errorf("%w: %w", gone, err)
+		}
+		return nil
 	}
 	if source.Status != "TERMINATED" {
 		return errRebuildOwner
+	}
+	return nil
+}
+func (r *rollbackRun) exclude(ctx context.Context) error {
+	if err := r.sourceExcluded(ctx); err != nil {
+		return err
 	}
 	target, err := r.observe(ctx, r.Target, "target")
 	if err != nil {
@@ -109,14 +119,7 @@ func (r *rollbackRun) exclude(ctx context.Context) error {
 			if err := r.current(ctx); err != nil {
 				return err
 			}
-			src, err := r.observe(ctx, r.Source, "source")
-			if err != nil {
-				return err
-			}
-			if src.Status != "TERMINATED" {
-				return errRebuildOwner
-			}
-			return nil
+			return r.sourceExcluded(ctx)
 		}
 		g := r.Target
 		if _, err = operateFencedVM(ctx, r.d.vm, *g.Root, *g.Runtime, "stop", check, r.RestartFence(g.Root.GatewayID)); err != nil {
@@ -151,9 +154,24 @@ func (r *rollbackRun) boot(ctx context.Context) (*compute.VmDescription, error) 
 	if err := r.stopped(ctx); err != nil {
 		return nil, err
 	}
+	// A lost registry write leaves an attached home on the replacement.
+	// Let createFirstVM verify the inventory and attached disks first.
+	// Its pre-create callback still requires the original name and home free.
+	if r.Phase == "target-excluded" && r.Receipt["sourceRecreation"] != nil && r.Recreated() == nil {
+		return nil, r.recreate(ctx)
+	}
 	original, err := r.observe(ctx, r.Source, "source")
 	if err != nil {
-		return nil, err
+		if lost := r.recreatedLost(ctx); lost != nil {
+			return nil, fmt.Errorf("%w: %w", lost, err)
+		}
+		if r.Phase != "target-excluded" {
+			return nil, err
+		}
+		if gone := r.sourceGone(ctx); gone != nil {
+			return nil, fmt.Errorf("%w: %w", gone, err)
+		}
+		return nil, r.recreate(ctx)
 	}
 	if original.Status == "TERMINATED" && r.Phase == "target-excluded" {
 		g := r.Source

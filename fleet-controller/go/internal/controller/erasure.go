@@ -76,7 +76,7 @@ func readDeletionClaim(ctx context.Context, tx *platformstate.Store, op platform
 		return nil, errDeletionChanged
 	}
 	l, f := u.AccountLifecycle, u.Fences
-	if l.DeletionID != id || l.EraseAfter == nil || *l.EraseAfter != j.EraseAfter || (l.Status != "deletion_scheduled" && !(op.Kind == "erase-user" && l.Status == "erasing")) || f.RestoreFence != nil || f.SourceTransferFence != nil || f.ComputerRecovery != nil || f.RuntimeReset != nil || f.Migration != nil {
+	if l.DeletionID != id || l.EraseAfter == nil || *l.EraseAfter != j.EraseAfter || (l.Status != "deletion_scheduled" && !(op.Kind == "erase-user" && l.Status == "erasing")) || f.RestoreFence != nil || f.ComputerRecovery != nil || f.RuntimeResetPending() || f.Migration != nil {
 		return nil, errDeletionChanged
 	}
 	// A completed return is evidence of a past handoff, never authority
@@ -116,23 +116,31 @@ func readDeletionClaim(ctx context.Context, tx *platformstate.Store, op platform
 }
 
 func untouchedOperatorMove(op platformstate.OperationRecord) bool {
-	return op.Kind == "migrate-user" && op.Status == "pending" && op.Input["source"] == "operator-isolated-gateway" &&
+	return op.Status == "pending" && op.CompletedAt == nil && op.CancelledByDeletionID == nil && unstartedOperatorMove(op)
+}
+
+func unstartedOperatorMove(op platformstate.OperationRecord) bool {
+	return op.Kind == "migrate-user" && op.Input["source"] == "operator-isolated-gateway" &&
 		len(op.Input) == 5 && value(op.InputUID) != "" && op.Input["uid"] == value(op.InputUID) &&
 		value(op.GatewayID) != "" && op.Input["toGatewayId"] == value(op.GatewayID) &&
 		strings.HasPrefix(textField(op.Input, "fromGatewayId"), "shared-") && textField(op.Input, "userSlug") != "" &&
-		op.StartedAt == nil && op.FirstStartedAt == nil && op.CompletedAt == nil && op.LastResumedAt == nil &&
+		op.StartedAt == nil && op.FirstStartedAt == nil && op.LastResumedAt == nil &&
 		(op.Attempts == nil || *op.Attempts == 0) && (op.ResumeCount == nil || *op.ResumeCount == 0) &&
 		len(op.Steps) == 0 && len(op.AttemptHistory) == 0 && len(op.Progress) == 0 && len(op.Output) == 0 &&
-		op.CancellationRequestedAt == nil && op.CancelledByDeletionID == nil && op.RetryRequestedAt == nil &&
+		op.CancellationRequestedAt == nil && op.RetryRequestedAt == nil &&
 		op.SupersededBy == nil && op.StallPark == nil && op.UserMigrationV2 == nil && op.SourceTransferExecution == nil &&
 		op.SchedulerHandoff == nil && op.SchedulerHandoffLost == nil && op.CutoverCommittedAt == nil &&
 		op.RestoreAttempt == nil && op.RestoreRuntimeRecovery == nil && op.SourceRuntimeRecovery == nil && !op.MigrationCancellationDeferred()
 }
 
 func originalMoveTarget(root *platformstate.GatewayRoot, op platformstate.OperationRecord) bool {
-	return root != nil && untouchedOperatorMove(op) && root.GatewayID == value(op.GatewayID) &&
+	return root != nil && root.LiveRelease == nil && untouchedOperatorMove(op) && originalOperatorTarget(*root, op)
+}
+
+func originalOperatorTarget(root platformstate.GatewayRoot, op platformstate.OperationRecord) bool {
+	return root.GatewayID == value(op.GatewayID) &&
 		root.CreatedAt == op.CreatedAt && root.CreatedBy == value(op.CreatedBy) && root.GatewayClass == "isolated" &&
-		root.LiveRelease == nil && root.LatestRelease == 1 && root.DesiredRelease == 1 &&
+		root.LatestRelease == 1 && root.DesiredRelease == 1 &&
 		root.RuntimeRestartFence == nil && root.RetirementClaim == nil && value(root.OwnerUID) == value(op.InputUID) &&
 		value(root.BuilderSlug) == op.Input["userSlug"] && root.Allocation != nil && root.Allocation.Generation == 1 &&
 		root.Allocation.ClaimedByUID == value(op.InputUID) && strings.HasPrefix(root.Allocation.LeaseID, "operator-")
@@ -247,7 +255,7 @@ func (d *deploymentReconciler) suspendAccount(ctx context.Context, op platformst
 				return err
 			}
 			if err := d.unmountUser(ctx, gateway, op.ID, value(j.Slug)); err != nil {
-				return err
+				return d.confirmReturnedEviction(ctx, op, j, err)
 			}
 			return d.store.Journal.PatchOperation(ctx, op.ID, map[string]any{"steps": []any{map[string]any{"name": "unmount-gateway", "status": status}}, "lastProgressAt": d.now().UnixMilli()}, opFence(op))
 		}
@@ -320,6 +328,9 @@ func (d *deploymentReconciler) retireAccountGateways(ctx context.Context, op pla
 	}
 	for _, root := range roots {
 		id := root.GatewayID
+		if handled, err := d.parkCancelledTarget(ctx, op, j, root); handled || err != nil {
+			return false, err
+		}
 		ready, err := d.retireOwnedGateway(ctx, op, uid, id)
 		if err != nil || !ready {
 			return false, err

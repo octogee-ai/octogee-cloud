@@ -378,6 +378,14 @@ func (s *fakeMMServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.channels[cid] = ch
 		s.chanMembers[cid] = make(map[string]struct{})
 		writeJSONResp(w, 201, ch)
+	case r.Method == "PUT" && strings.HasPrefix(path, "/channels/") && strings.HasSuffix(path, "/privacy"):
+		ch, ok := s.channels[strings.TrimSuffix(strings.TrimPrefix(path, "/channels/"), "/privacy")]
+		if !ok {
+			writeJSONResp(w, 404, map[string]any{"id": "app.not_found"})
+			return
+		}
+		ch["type"] = body["privacy"]
+		writeJSONResp(w, 200, ch)
 	case r.Method == "POST" && strings.HasPrefix(path, "/channels/") && strings.HasSuffix(path, "/restore"):
 		cid := strings.TrimSuffix(strings.TrimPrefix(path, "/channels/"), "/restore")
 		ch, ok := s.channels[cid]
@@ -501,11 +509,21 @@ func TestMattermostChatHostFullFlowAndEdgeCases(t *testing.T) {
 		t.Fatalf("EnsureTeam failed: tid=%s err=%v", tid, err)
 	}
 
+	mm.mu.Lock()
+	publicGeneral := mm.id("channel")
+	mm.channels[publicGeneral] = map[string]any{"id": publicGeneral, "team_id": tid, "name": "lin-general", "type": "O", "delete_at": float64(0)}
+	mm.chanMembers[publicGeneral] = make(map[string]struct{})
+	mm.mu.Unlock()
 	channels, err := host.EnsureChannels(ctx, ChatChannelsInput{
 		Slug: "lin", OwnerFirstName: "Lin", TeamID: tid, UserID: uid, AgentChannel: true,
 	})
-	if err != nil || channels.General == "" || channels.Agent == "" {
+	if err != nil || channels.General != publicGeneral || channels.Agent == "" {
 		t.Fatalf("EnsureChannels failed: %+v err=%v", channels, err)
+	}
+	for _, id := range []string{channels.General, channels.Agent} {
+		if got := mm.channels[id]["type"]; got != "P" {
+			t.Fatalf("workspace channel %s has type %v, want private", mm.channels[id]["name"], got)
+		}
 	}
 
 	botID, err := host.EnsureAgentBot(ctx, ChatAgentInput{

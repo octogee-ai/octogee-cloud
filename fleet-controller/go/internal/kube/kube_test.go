@@ -220,7 +220,8 @@ func TestFleetInformerCacheAndDiagnostics(t *testing.T) {
 				Items: []K8sObject{
 					{
 						Metadata: ObjectMeta{
-							Name: "gke-node-spot-1",
+							Name:        "gke-node-spot-1",
+							Annotations: map[string]string{"container.googleapis.com/instance_id": "123456789"},
 							Labels: map[string]string{
 								"cloud.google.com/gke-spot":     "true",
 								"cloud.google.com/gke-nodepool": "spot-pool",
@@ -257,8 +258,8 @@ func TestFleetInformerCacheAndDiagnostics(t *testing.T) {
 	if !ok || diag.Status != PodStatusReady || diag.SpotPods != 1 || diag.TotalRestarts != 1 {
 		t.Fatalf("unexpected diagnostics: %+v", diag)
 	}
-	if diag.Pods[0].InstanceID == nil || *diag.Pods[0].InstanceID != "gke-node-instance-99" {
-		t.Fatalf("expected GCE instanceId from providerID, got %+v", diag.Pods[0].InstanceID)
+	if diag.Pods[0].InstanceID == nil || *diag.Pods[0].InstanceID != "123456789" {
+		t.Fatalf("expected numeric GCE instanceId from the GKE annotation, got %+v", diag.Pods[0].InstanceID)
 	}
 }
 

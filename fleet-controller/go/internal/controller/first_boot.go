@@ -112,14 +112,14 @@ func freshTarget(ctx context.Context, tx *platformstate.Store, root platformstat
 		}
 	}
 	if h.Computer != nil {
-		if reusing || user.OpenClaw.ManagedBy == "operator" || strings.HasPrefix(a.LeaseID, "operator-") || !user.Admitted || !retained || a.Kind != "disposable-builder" || h.HomeArchive != nil && h.HomeArchive["phase"] != "restored" {
+		if reusing || !user.Admitted || !retained || a.Kind != "disposable-builder" || h.HomeArchive != nil && h.HomeArchive["phase"] != "restored" {
 			return nil, refuse
 		}
 		if err := detachedDemand(ctx, tx, root, user); err != nil {
 			return nil, err
 		}
 	}
-	if h.Computer == nil && (h.HomeArchive != nil || h.HomeCheckpoint != nil) && !storedRestoreTarget(root, rt, user) || len(h.HomeErasure) > 0 || !retained && h.ProjectStorageNativeBoot != nil && *h.ProjectStorageNativeBoot || f.ComputerRecovery != nil || f.RestoreFence != nil || f.SourceTransferFence != nil || f.Migration != nil || f.RuntimeReset != nil {
+	if h.Computer == nil && (h.HomeArchive != nil || h.HomeCheckpoint != nil) && !storedRestoreTarget(root, rt, user) || len(h.HomeErasure) > 0 || !retained && h.ProjectStorageNativeBoot != nil && *h.ProjectStorageNativeBoot || f.ComputerRecovery != nil || f.RestoreFence != nil || f.Migration != nil || f.RuntimeResetPending() {
 		return nil, refuse
 	}
 	prior, revision, err := tx.Gateways.GetVMRuntime(ctx, id)
@@ -156,6 +156,13 @@ func firstSource(ctx context.Context, tx *platformstate.Store, root platformstat
 			return err
 		}
 		if len(ops) == 1 && ops[0].CancellationRequestedAt == nil && ops[0].Input["source"] == "operator-isolated-gateway" && ops[0].Input["fromGatewayId"] == source && ops[0].Input["toGatewayId"] == id && ops[0].Input["uid"] == uid {
+			// The detached pointer is cleared at VM publication. Check the
+			// prepared move again before admitting that guest's first boot.
+			proof := nestedMap(user.Home.HomeMigration, "preparedFor")
+			if root.LiveRelease == nil && proof["leaseId"] == a.LeaseID && proof["operatorMoveId"] != nil &&
+				(!originalMoveTarget(&root, ops[0]) || !preparedOperatorRebind(user.Home.HomeMigration, ops[0].ID, source, assigned.Epoch)) {
+				return refuse
+			}
 			return nil
 		}
 		return refuse
@@ -429,6 +436,9 @@ func (d *deploymentReconciler) firstBoot(ctx context.Context, root platformstate
 	if d.vm == nil || d.beforeWrite == nil || d.chartFP == "" || d.chartFP == "unknown" {
 		return errors.New("VM provisioning unavailable")
 	}
+	if err := d.prepareOperatorHome(ctx, root, rt); err != nil {
+		return err
+	}
 	user, err := freshTarget(ctx, d.store, root, rt, d.now().UnixMilli())
 	if err != nil {
 		return err
@@ -544,7 +554,24 @@ func (d *deploymentReconciler) firstBoot(ctx context.Context, root platformstate
 					home["projectStorageNativeBoot"] = true
 				}
 			}
-			patch := map[string]any{"vmInstance": deploymentInstance(opts, root), "vm": state}
+			instance := deploymentInstance(opts, root)
+			patch := map[string]any{"vmInstance": instance, "vm": state}
+			// Only this transaction can attest that the operator move
+			// provisioned a new disk, before persisting it as the owner's home.
+			if root.LiveRelease == nil && root.Allocation != nil && root.Allocation.Generation == 1 &&
+				strings.HasPrefix(root.Allocation.LeaseID, "operator-") && owner.Home.HomeDisk == nil &&
+				owner.Home.Computer == nil && owner.Home.HomeMigration == nil && owner.Home.HomeArchive == nil &&
+				owner.Home.HomeCheckpoint == nil && owner.Fences.PendingNativeSchedulerRetirement == nil && status.VMHome == nil {
+				move, epoch, err := operatorRebindMove(ctx, tx, root, owner)
+				if err != nil {
+					return err
+				}
+				instance["firstOperatorHome"] = map[string]any{
+					"operationId": move, "leaseId": root.Allocation.LeaseID, "sourceGatewayId": owner.Gateway.GatewayID,
+					"sourceEpoch": epoch, "instanceId": vm.ID, "bootDiskId": disks.BootDiskID, "bootImageId": disks.BootImageID,
+					"homeDiskId": disks.Home["id"], "homeDiskSource": disks.Home["source"],
+				}
+			}
 			if candidate := nestedMap(status.VMHome, "durableRebuildCandidate"); candidate != nil {
 				original, err := tx.Users.Get(ctx, owner.UID)
 				if err != nil {
@@ -626,7 +653,11 @@ func (d *deploymentReconciler) admitFirstVM(ctx context.Context, root platformst
 			if err := firstSource(ctx, tx, root, u); err != nil {
 				return err
 			}
-			if u.Home.HomeDisk["id"] != disks.Home["id"] || u.Home.HomeDisk["source"] != disks.Home["source"] || u.Fences.RestoreFence != nil || u.Fences.ComputerRecovery != nil || u.Fences.RuntimeReset != nil {
+			proof := nestedMap(u.Home.HomeMigration, "preparedFor")
+			if root.Allocation != nil && proof["leaseId"] == root.Allocation.LeaseID && proof["operatorMoveId"] != nil && proof["bootDiskId"] != disks.BootDiskID {
+				return errors.New("operator boot disk changed after rebind")
+			}
+			if u.Home.HomeDisk["id"] != disks.Home["id"] || u.Home.HomeDisk["source"] != disks.Home["source"] || u.Fences.RestoreFence != nil || u.Fences.ComputerRecovery != nil || u.Fences.RuntimeResetPending() {
 				return errors.New("first boot storage changed")
 			}
 		}

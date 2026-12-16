@@ -12,7 +12,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawrpc"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/configinvariants"
 )
 
 type RpcCategory string
@@ -40,18 +42,9 @@ type RpcDecision struct {
 	ProposedConfig map[string]any
 }
 
-type InvariantContext struct {
-	GatewayClass    string
-	GatewayID       string
-	APIOrigin       string
-	ControlIdentity string
-	OwnerUID        string
-	WorkspaceSlug   string
-}
-
 type RpcPolicyContext struct {
 	InstalledMethods map[string]bool
-	InvariantContext InvariantContext
+	InvariantEnv     func(string) string
 	CurrentConfig    *ConfigSnapshot
 	ConfigFrozen     bool
 }
@@ -318,7 +311,7 @@ func allStringIDRecords(arr []any) bool {
 			return false
 		}
 		id, ok := m["id"].(string)
-		if !ok || strings.TrimSpace(id) == "" || len(id) > 256 {
+		if !ok || strings.TrimSpace(id) == "" || jstext.Length(id) > 256 {
 			return false
 		}
 	}
@@ -356,63 +349,9 @@ func mergeIdentifiedArray(base, patch []any, replacePaths map[string]bool, itemP
 	return merged
 }
 
-func readConfigPath(root map[string]any, dotted string) (any, bool) {
-	var cur any = root
-	for _, part := range strings.Split(dotted, ".") {
-		m, ok := cur.(map[string]any)
-		if !ok {
-			return nil, false
-		}
-		val, exists := m[part]
-		if !exists {
-			return nil, false
-		}
-		cur = val
-	}
-	return cur, true
-}
-
-func PlatformInvariantViolations(proposed map[string]any, ctx InvariantContext) []string {
-	var violations []string
-	isolated := ctx.GatewayClass == "isolated"
-	if isolated && (strings.TrimSpace(ctx.GatewayID) == "" || strings.TrimSpace(ctx.APIOrigin) == "") {
-		return []string{"missing_isolated_context"}
-	}
-	checkExact := func(path string, expected any) {
-		val, exists := readConfigPath(proposed, path)
-		if !exists || fmt.Sprintf("%v", val) != fmt.Sprintf("%v", expected) {
-			violations = append(violations, path)
-		}
-	}
-	checkAbsent := func(path string) {
-		if _, exists := readConfigPath(proposed, path); exists {
-			violations = append(violations, path)
-		}
-	}
-	checkExact("discovery.mdns.mode", "off")
-	checkExact("gateway.port", float64(18789))
-	checkExact("gateway.mode", "local")
-	checkExact("gateway.bind", "lan")
-	checkAbsent("gateway.auth.token")
-	checkAbsent("gateway.auth.password")
-	checkAbsent("gateway.auth.allowTailscale")
-	checkAbsent("gateway.controlUi.allowInsecureAuth")
-	checkAbsent("gateway.controlUi.dangerouslyDisableDeviceAuth")
-	checkExact("gateway.controlUi.dangerouslyAllowHostHeaderOriginFallback", false)
-	if !isolated {
-		checkExact("tools.elevated.enabled", false)
-		checkExact("tools.fs.workspaceOnly", true)
-		checkExact("gateway.terminal.enabled", false)
-		checkExact("commands.bash", false)
-		checkExact("commands.config", false)
-		checkExact("commands.restart", false)
-	}
-	return violations
-}
-
 func boundedStr(v any, max int) (string, bool) {
 	s, ok := v.(string)
-	return s, ok && strings.TrimSpace(s) != "" && len(s) <= max
+	return s, ok && strings.TrimSpace(s) != "" && jstext.Length(s) <= max
 }
 
 func exactKeys(m map[string]any, allowed map[string]bool) bool {
@@ -519,7 +458,7 @@ func EvaluateOpenClawControlRPC(frame map[string]any, ctx RpcPolicyContext, canA
 		} else {
 			proposed = cloneMap(parsedRaw)
 		}
-		if len(PlatformInvariantViolations(proposed, ctx.InvariantContext)) > 0 {
+		if violations, err := configinvariants.Violations(proposed, ctx.InvariantEnv); err != nil || len(violations) > 0 {
 			return RpcDecision{Allowed: false, Category: cat, Reason: "platform-invariant"}
 		}
 		return RpcDecision{Allowed: true, Category: cat, ProposedConfig: proposed, Outbound: reqCopy}
@@ -767,12 +706,12 @@ func SanitizeServerFrame(frame map[string]any, credentials []string) string {
 			if authMap, ok := payload["auth"].(map[string]any); ok {
 				role, _ := authMap["role"].(string)
 				rawScopes, okScopes := authMap["scopes"].([]any)
-				var scopes []string
+				scopes := []string{}
 				validScopes := okScopes
 				if validScopes {
 					for _, s := range rawScopes {
 						str, ok := s.(string)
-						if !ok || len(str) == 0 || len(str) > 128 {
+						if !ok || str == "" || jstext.Length(str) > 128 {
 							validScopes = false
 							break
 						}

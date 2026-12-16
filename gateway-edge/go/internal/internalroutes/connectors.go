@@ -183,7 +183,9 @@ func NewInternalConnectorsHandler(deps ConnectorsDeps) http.Handler {
 	}
 	cloneFn := deps.CloneGithub
 	if cloneFn == nil {
-		cloneFn = workspace.CloneGithubProjectCheckout
+		cloneFn = func(ctx context.Context, usersRoot, builderSlug, projectSlug, owner, repo, token string) (string, error) {
+			return workspace.CloneGithubProjectCheckout(ctx, deps.Logger, usersRoot, builderSlug, projectSlug, owner, repo, token)
+		}
 	}
 
 	materializeLimit := auth.NewRateLimiter(600, time.Minute)
@@ -569,7 +571,7 @@ func NewInternalConnectorApprovalsHandler(deps ConnectorApprovalsDeps, gatewayID
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "Not found"})
 			return
 		}
-		if !limiter.Allow("connector-approvals") {
+		if !limiter.Allow(auth.ClientAddressKey(r, 0)) {
 			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "Too many requests, please try again later."})
 			return
 		}

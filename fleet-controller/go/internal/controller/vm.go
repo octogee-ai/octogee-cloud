@@ -12,6 +12,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/vmhealth"
 )
 
@@ -83,6 +84,9 @@ func operateFencedVM(ctx context.Context, client compute.VmClient, root platform
 				}
 				err = client.Start(ctx, zone, name)
 			}
+			if compute.IsStockoutOrQuotaError(err) {
+				err = fmt.Errorf("%w: %w", errStartRefused, err)
+			}
 		case "SUSPENDED":
 			err = client.Resume(ctx, zone, name)
 		default:
@@ -114,6 +118,10 @@ func operateFencedVM(ctx context.Context, client compute.VmClient, root platform
 	return vm, nil
 }
 
+const startRefused = vmhealth.StartRefused
+
+var errStartRefused = errors.New("VM start refused")
+
 func (d *deploymentReconciler) recordVM(ctx context.Context, root platformstate.GatewayRoot, vm *compute.VmDescription, action string) error {
 	return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "gateway-runtime.observe-vm"}, func(tx *platformstate.Store) error {
 		current, err := tx.Gateways.GetRoot(ctx, root.GatewayID)
@@ -127,45 +135,54 @@ func (d *deploymentReconciler) recordVM(ctx context.Context, root platformstate.
 		if err != nil {
 			return err
 		}
-		if rt == nil || value(rt.Runtime) != "gce-vm" || rt.VM["instanceId"] != vm.ID || rt.VM["instanceName"] != vm.Name || rt.VM["zone"] != vm.Zone {
-			return errors.New("VM registry ownership changed")
+		return d.recordObservedVM(ctx, tx, root, rt, vm, action)
+	})
+}
+
+func (d *deploymentReconciler) recordObservedVM(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, vm *compute.VmDescription, action string) error {
+	if rt == nil || value(rt.Runtime) != "gce-vm" || rt.VM["instanceId"] != vm.ID || rt.VM["instanceName"] != vm.Name || rt.VM["zone"] != vm.Zone {
+		return errors.New("VM registry ownership changed")
+	}
+	state := maps.Clone(rt.VM)
+	state["status"], state["internalIp"], state["provisioningModel"] = vm.Status, vm.InternalIP, string(vm.ProvisioningModel)
+	if vm.LastStartTimestamp != "" {
+		started, err := time.Parse(time.RFC3339Nano, vm.LastStartTimestamp)
+		if err != nil {
+			return err
 		}
-		state := maps.Clone(rt.VM)
-		state["status"], state["internalIp"], state["provisioningModel"] = vm.Status, vm.InternalIP, string(vm.ProvisioningModel)
-		if vm.LastStartTimestamp != "" {
-			started, err := time.Parse(time.RFC3339Nano, vm.LastStartTimestamp)
-			if err != nil {
-				return err
-			}
-			state["startedAt"] = float64(started.UnixMilli())
-		}
-		switch action {
-		case "observe":
-			if vm.Status == "RUNNING" && state["stopReason"] == "preempted" {
-				state["stopReason"] = nil
-			}
-		case "preempted":
-			if !activeVMStopped(root, rt, vm) {
-				return errors.New("VM preemption superseded")
-			}
-			state["stopReason"] = "preempted"
-		case "stop":
-			state["stopReason"] = "operator"
-		case "start":
+		state["startedAt"] = float64(started.UnixMilli())
+	}
+	switch action {
+	case "observe":
+		if vm.Status == "RUNNING" && (state["stopReason"] == "preempted" || state["stopReason"] == startRefused) {
 			state["stopReason"] = nil
 		}
-		patch := map[string]any{"vm": state}
-		if action == "start" && rt.VMInstance != nil {
-			instance := maps.Clone(rt.VMInstance)
-			instance["replicas"] = 1
-			patch["vmInstance"] = instance
+	case "preempted":
+		if !activeVMStopped(root, rt, vm) {
+			return errors.New("VM preemption superseded")
 		}
-		if len(patch) == 1 && reflect.DeepEqual(state, rt.VM) {
-			return nil
+		state["stopReason"] = "preempted"
+	case startRefused:
+		if !activeVMStopped(root, rt, vm) {
+			return errors.New("VM start refusal superseded")
 		}
-		state["updatedAt"] = d.now().UnixMilli()
-		return tx.FleetRegistry.Patch(ctx, root.GatewayID, patch, &platformstate.FleetRegistryFence{Revision: rt.Revision, HasVMInstID: true, VMInstanceID: &vm.ID})
-	})
+		state["stopReason"] = startRefused
+	case "stop":
+		state["stopReason"] = "operator"
+	case "start":
+		state["stopReason"] = nil
+	}
+	patch := map[string]any{"vm": state}
+	if action == "start" && rt.VMInstance != nil {
+		instance := maps.Clone(rt.VMInstance)
+		instance["replicas"] = 1
+		patch["vmInstance"] = instance
+	}
+	if len(patch) == 1 && reflect.DeepEqual(state, rt.VM) {
+		return nil
+	}
+	state["updatedAt"] = d.now().UnixMilli()
+	return tx.FleetRegistry.Patch(ctx, root.GatewayID, patch, &platformstate.FleetRegistryFence{Revision: rt.Revision, HasVMInstID: true, VMInstanceID: &vm.ID})
 }
 func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord) error {
 	if rt == nil || rt.VM == nil {
@@ -192,14 +209,18 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 		}
 	}
 	if root.Allocation != nil && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && rt.Release == root.DesiredRelease && rt.VMHome["returnOperationId"] == nil && number(rt.VMInstance["replicas"]) == 1 && (root.DesiredStatus == "paused" || root.DesiredStatus == "running" && rt.VMHome["parkRequestedAt"] != nil) {
+		if root.DesiredStatus == "paused" && root.UpdatedBy == fmt.Sprintf("builder-activate-%s-g%d", root.GatewayID, root.Allocation.Generation) {
+			return d.parkRolledBackGuest(ctx, root, rt, vm)
+		}
 		return d.parkAssignedVM(ctx, root, rt, vm)
 	}
-	if root.DesiredStatus == "running" && root.Allocation != nil && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && rt.Release == root.DesiredRelease && rt.VM["status"] == "SUSPENDED" {
+	if root.DesiredStatus == "running" && root.Allocation != nil && root.LiveRelease != nil && *root.LiveRelease == root.DesiredRelease && rt.Release == root.DesiredRelease && (rt.VM["status"] == "SUSPENDED" || rt.VM["status"] == "TERMINATED" && rt.VM["stopReason"] == "idle") {
 		owner, err := d.store.Users.Get(ctx, value(root.OwnerUID))
 		if err != nil {
 			return err
 		}
-		if owner != nil && owner.ActivationLease["status"] == "provisioning" && owner.ActivationLease["targetGatewayId"] == root.GatewayID {
+		if owner != nil && (rt.VM["status"] == "SUSPENDED" || owner.Fences.PendingNativeSchedulerRetirement != nil) &&
+			owner.ActivationLease["status"] == "provisioning" && owner.ActivationLease["targetGatewayId"] == root.GatewayID {
 			return d.wakeRetained(ctx, root, rt, vm, owner)
 		}
 	}
@@ -225,23 +246,29 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 				if err != nil {
 					return err
 				}
-				if live == nil || live.VM["instanceId"] != vm.ID || live.VMInstance == nil || live.VMStopOnPark != nil || (!idle && vmhealth.BootRecoveryBlocked(live) || idle && vmhealth.SuspendedCheckpointBlocked(live)) || live.VMHome["durableRebuildRetiredHome"] != nil || live.VMHome["durableRebuildCandidate"] != nil || live.VMHome["returnOperationId"] != nil || live.VMHome["parkRequestedAt"] != nil {
+				if live == nil || live.VM["instanceId"] != vm.ID || live.VMInstance == nil || live.VMStopOnPark != nil || idle && vmhealth.SuspendedCheckpointBlocked(live) || live.VMHome["durableRebuildRetiredHome"] != nil || live.VMHome["durableRebuildCandidate"] != nil {
 					return errors.New("VM no longer eligible for restart")
 				}
+				var move *migration.MoveState
 				if restart {
 					if !activeVMStopped(root, live, stoppedVM) {
 						return errors.New("active VM changed during restart")
 					}
-					active, err := tx.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
-					if err != nil {
+					if move, err = moveOwningStoppedVM(ctx, tx, root, live); err != nil {
 						return err
 					}
-					for _, op := range active {
-						if op.Input["gatewayId"] == root.GatewayID || value(op.GatewayID) == root.GatewayID || op.Input["fromGatewayId"] == root.GatewayID || op.Input["toGatewayId"] == root.GatewayID {
-							return errors.New("active gateway operation owns VM")
-						}
+				}
+				if move != nil && awaitingReturnCheckpoint(*move, live) {
+					if vmhealth.ParkCheckpointBlocked(live) {
+						return errors.New("VM no longer eligible for restart")
 					}
-				} else if live.VM["stopReason"] != "idle" || number(live.VMInstance["replicas"]) != 0 {
+				} else if vmhealth.BootRecoveryBlocked(live) && !idle || live.VMHome["returnOperationId"] != nil || live.VMHome["parkRequestedAt"] != nil {
+					return errors.New("VM no longer eligible for restart")
+				}
+				if move != nil {
+					return d.checkPinnedVM(ctx, tx, root, bridge)
+				}
+				if !restart && (live.VM["stopReason"] != "idle" || number(live.VMInstance["replicas"]) != 0) {
 					return errors.New("VM no longer parked")
 				}
 				user, err := tx.Users.Get(ctx, value(root.OwnerUID))
@@ -263,6 +290,9 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 		}
 		if restart {
 			if err := check(ctx); err != nil {
+				if recordErr := d.recordVM(ctx, root, vm, "observe"); recordErr != nil {
+					return errors.Join(err, recordErr)
+				}
 				return err
 			}
 			if err := d.recordVM(ctx, root, vm, "preempted"); err != nil {
@@ -277,6 +307,11 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 			}
 		}
 		vm, err = operateVM(ctx, d.vm, root, *rt, "start", check)
+		if restart && errors.Is(err, errStartRefused) {
+			if recordErr := d.recordVM(ctx, root, stoppedVM, startRefused); recordErr != nil {
+				return errors.Join(err, recordErr)
+			}
+		}
 		if err != nil {
 			return err
 		}
@@ -300,7 +335,7 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 			if err != nil {
 				return err
 			}
-			if op != nil && op.Kind == "prewarm-gateway" && op.Status == "running" && value(op.GatewayID) == root.GatewayID && op.Output["retainedVersion"] == "1" {
+			if op != nil && op.Kind == "prewarm-gateway" && op.Status == "running" && value(op.GatewayID) == root.GatewayID && op.Output["retainedVersion"] == retainedPrewarmVersion {
 				return nil
 			}
 		}
@@ -359,7 +394,7 @@ func (d *deploymentReconciler) handleVMOperation(ctx context.Context, op platfor
 			if err != nil {
 				return err
 			}
-			if user == nil || user.Gateway == nil || user.Gateway.GatewayID != id || user.Fences.RestoreFence != nil || user.Fences.SourceTransferFence != nil || user.Fences.Migration != nil || user.Fences.ComputerRecovery != nil || user.Fences.RuntimeReset != nil {
+			if user == nil || user.Gateway == nil || user.Gateway.GatewayID != id || user.Fences.RestoreFence != nil || user.Fences.Migration != nil || user.Fences.ComputerRecovery != nil || user.Fences.RuntimeResetPending() {
 				return errors.New("user ownership unavailable for VM transition")
 			}
 			if action == "start" {
@@ -393,7 +428,7 @@ func leaseCurrent(root platformstate.GatewayRoot, u *platformstate.PlatformUserR
 		return false
 	}
 	f := u.Fences
-	if f.RestoreFence != nil || f.SourceTransferFence != nil || f.Migration != nil || f.ComputerRecovery != nil || f.RuntimeReset != nil {
+	if f.RestoreFence != nil || f.Migration != nil || f.ComputerRecovery != nil || f.RuntimeResetPending() {
 		return false
 	}
 	l := u.ActivationLease
@@ -406,10 +441,49 @@ func leaseCurrent(root platformstate.GatewayRoot, u *platformstate.PlatformUserR
 	return l["status"] == "active" && l["leaseId"] == a.LeaseID && number(l["generation"]) == int64(a.Generation) && l["targetGatewayId"] == root.GatewayID
 }
 
+func moveOwningStoppedVM(ctx context.Context, tx *platformstate.Store, root platformstate.GatewayRoot, live *platformstate.FleetRegistryRecord) (*migration.MoveState, error) {
+	active, err := tx.Journal.ListOperationsByStatus(ctx, []string{"pending", "running"})
+	if err != nil {
+		return nil, err
+	}
+	var owner *migration.MoveState
+	for _, op := range active {
+		if op.Input["gatewayId"] != root.GatewayID && value(op.GatewayID) != root.GatewayID && op.Input["fromGatewayId"] != root.GatewayID && op.Input["toGatewayId"] != root.GatewayID {
+			continue
+		}
+		if op.Kind != "migrate-user" || op.Input["uid"] != value(root.OwnerUID) || owner != nil {
+			return nil, errors.New("active gateway operation owns VM")
+		}
+		state, err := migration.ReadMove(ctx, tx, op)
+		if err != nil {
+			return nil, fmt.Errorf("active gateway operation owns VM: %w", err)
+		}
+		committed := state.Operation.CutoverCommittedAt != nil
+		switch {
+		case !committed && (state.Request.From == root.GatewayID || state.Request.To == root.GatewayID):
+		case committed && state.Request.To == root.GatewayID && state.Assignment.GatewayID == root.GatewayID && state.Assignment.State == "serving":
+		case committed && state.Request.From == root.GatewayID && awaitingReturnCheckpoint(state, live) && !state.StoppedParkChosen():
+		default:
+			return nil, errors.New("active gateway operation owns VM")
+		}
+		owner = &state
+	}
+	return owner, nil
+}
+
+func awaitingReturnCheckpoint(s migration.MoveState, live *platformstate.FleetRegistryRecord) bool {
+	at := s.Operation.CutoverCommittedAt
+	if at == nil || s.Request.ReturnInstance == "" || s.Request.ReturnInstance != live.VM["instanceId"] || s.Request.From != live.GatewayID {
+		return false
+	}
+	home := live.VMHome
+	return home["returnOperationId"] == s.Operation.ID && number(home["checkpointRequestedAt"]) == *at && number(home["parkRequestedAt"]) == *at && number(home["checkpointAcknowledgedAt"]) != *at
+}
+
 func activeVMStopped(root platformstate.GatewayRoot, rt *platformstate.FleetRegistryRecord, vm *compute.VmDescription) bool {
 	return root.DesiredStatus == "running" && root.Allocation != nil && root.RetirementClaim == nil && root.RuntimeRestartFence == nil && value(root.OwnerUID) != "" && value(root.BuilderSlug) != "" &&
 		rt != nil && rt.GatewayID == root.GatewayID && rt.VMInstance["ownerUid"] == *root.OwnerUID && rt.VMInstance["builderSlug"] == *root.BuilderSlug && number(rt.VMInstance["replicas"]) == 1 &&
-		(rt.VM["stopReason"] == nil || rt.VM["stopReason"] == "preempted") && vm.Status == "TERMINATED" && vm.ID == rt.VM["instanceId"] && vm.Zone == rt.VM["zone"] && vm.Name == rt.VM["instanceName"]
+		(rt.VM["stopReason"] == nil || rt.VM["stopReason"] == "preempted" || rt.VM["stopReason"] == startRefused) && vm.Status == "TERMINATED" && vm.ID == rt.VM["instanceId"] && vm.Zone == rt.VM["zone"] && vm.Name == rt.VM["instanceName"]
 }
 
 // restartFirstSpot is intentionally separate from assigned-owner recovery.
@@ -473,8 +547,8 @@ func (d *deploymentReconciler) restartFirstSpot(ctx context.Context, root platfo
 			}
 			if !empty || checkVMStorage(root, user) != nil || user.Gateway == nil || user.OpenClaw.ManagedBy != "operator" || len(user.ActivationLease) > 0 ||
 				user.AccountLifecycle != nil && user.AccountLifecycle.Status != "active" || user.Home.Computer != nil || len(user.Home.HomeErasure) > 0 ||
-				user.Fences.Migration != nil || user.Fences.SourceTransferFence != nil || user.Fences.RestoreFence != nil ||
-				user.Fences.RuntimeReset != nil || user.Fences.ComputerRecovery != nil || user.Fences.PendingNativeSchedulerRetirement != nil {
+				user.Fences.Migration != nil || user.Fences.RestoreFence != nil ||
+				user.Fences.RuntimeResetPending() || user.Fences.ComputerRecovery != nil || user.Fences.PendingNativeSchedulerRetirement != nil {
 				return errors.New("first Spot owner no longer eligible")
 			}
 			sourceID := user.Gateway.GatewayID

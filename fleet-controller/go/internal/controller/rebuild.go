@@ -60,7 +60,7 @@ func (r *rebuildRun) load(ctx context.Context, tx *platformstate.Store) error {
 	if err != nil {
 		return err
 	}
-	if u == nil || u.Gateway == nil || value(u.Slug) != r.slug || u.OpenClaw.Status != "complete" || !adminapi.AccountAllowsInteractiveAccess(u) || u.Fences.SourceTransferFence != nil || u.Fences.RuntimeReset != nil {
+	if u == nil || u.Gateway == nil || value(u.Slug) != r.slug || u.OpenClaw.Status != "complete" || !adminapi.AccountAllowsInteractiveAccess(u) || u.Fences.RuntimeResetPending() {
 		return fmt.Errorf("%w (account access)", errRebuildOwner)
 	}
 	r.op, r.u = op, u

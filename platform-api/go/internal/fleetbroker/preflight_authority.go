@@ -37,7 +37,7 @@ func currentRecoveryPod(root *platformstate.GatewayRoot, rt *platformstate.Fleet
 	return pod
 }
 func ownerUnfenced(f platformstate.UserFences) bool {
-	return f.SourceTransferFence == nil && f.RestoreFence == nil && f.ComputerRecovery == nil && f.Migration == nil && f.PendingNativeSchedulerRetirement == nil && (f.RuntimeReset == nil || f.RuntimeReset["status"] == "acknowledged")
+	return f.RestoreFence == nil && f.ComputerRecovery == nil && f.Migration == nil && f.PendingNativeSchedulerRetirement == nil && !f.RuntimeResetPending()
 }
 
 func (s preflightScope) authorized(ctx context.Context, tx recoveryStore) (bool, error) {

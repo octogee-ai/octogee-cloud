@@ -45,6 +45,7 @@ type fakeProjectsStore struct {
 	deletedRepo []string
 	giteaWrites []string
 	repoErr     error
+	channelErr  error
 	tokens      map[string]string
 }
 
@@ -121,6 +122,9 @@ func (f *fakeProjectsStore) ReadConnectorAccessToken(_ context.Context, uid, con
 }
 
 func (f *fakeProjectsStore) CreatePrivateChannel(_ context.Context, teamID, name, _ string) (string, error) {
+	if f.channelErr != nil {
+		return "", f.channelErr
+	}
 	return "ch-" + teamID + "-" + name, nil
 }
 

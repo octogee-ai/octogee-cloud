@@ -3,7 +3,9 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/openclawcontrol"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/metrics"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/mobilegateway"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/rollroster"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/ws"
 )
@@ -96,8 +99,11 @@ func TestServerHealthMetricsAndRollRosterGate(t *testing.T) {
 type stubIDProvider struct{}
 
 func (stubIDProvider) VerifyBearer(_ context.Context, token string) (auth.VerifiedUser, error) {
-	if token == "good-tok" {
+	switch token {
+	case "good-tok":
 		return auth.VerifiedUser{UID: "uid-1"}, nil
+	case "lookup-unavailable-tok":
+		return auth.VerifiedUser{}, errors.New("user identity broker answered HTTP 503")
 	}
 	return auth.VerifiedUser{}, auth.ErrUserCredentialRejected
 }
@@ -344,5 +350,183 @@ func TestEdgeMetricCardinality(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %s", want)
 		}
+	}
+}
+
+type stubMobileBroker struct{ calls []string }
+
+func (b *stubMobileBroker) Call(_ context.Context, op, id string, _ map[string]any) (*mobilegateway.Binding, error) {
+	b.calls = append(b.calls, op)
+	return &mobilegateway.Binding{ID: id, UID: "someone-else", GatewayID: "gw-mobile", State: "pending", HTTPTokens: []mobilegateway.HTTPToken{}}, nil
+}
+
+func TestServerRoutesMobileSetupAndResourcesToTheMobileGateway(t *testing.T) {
+	env := map[string]string{
+		"GATEWAY_ID":                        "gw-mobile",
+		"GATEWAY_CLASS":                     "isolated",
+		"OPENCLAW_CONTROL_IDENTITY":         "per-user",
+		"API_PUBLIC_URL":                    "https://api.example.com/",
+		"PUBLIC_APP_ORIGINS":                "https://app.example.com",
+		"OPENCLAW_DASHBOARD_BRIDGE_ENABLED": "true",
+		"OPENCLAW_GATEWAY_TOKEN":            "gw-token-secret-value-1234",
+		"INTERNAL_SERVICE_KEY":              "internal-secret-value-1234",
+	}
+	broker := &stubMobileBroker{}
+	srv, err := New(Config{
+		Getenv:                func(k string) string { return env[k] },
+		IdentityProvider:      stubIDProvider{},
+		MobileBroker:          broker,
+		DisableBackgroundBoot: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	const path = "/api/g/gw-mobile/openclaw/mobile/2b7d671e-180d-4dab-a486-5224ad783155/setup"
+
+	anon := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(anon, httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`)))
+	if anon.Code != http.StatusUnauthorized || len(broker.calls) != 0 {
+		t.Fatalf("unauthenticated setup: %d %v", anon.Code, broker.calls)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`))
+	req.Header.Set("Authorization", "Bearer good-tok")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "mobile-setup-forbidden") || len(broker.calls) != 1 {
+		t.Fatalf("setup for another user's enrollment: %d %s %v", rec.Code, rec.Body, broker.calls)
+	}
+
+	for i := 2; i <= 31; i++ {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`))
+		req.Header.Set("Authorization", "Bearer good-tok")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if want := map[bool]int{true: http.StatusTooManyRequests, false: http.StatusForbidden}[i == 31]; rec.Code != want {
+			t.Fatalf("setup call %d: %d, want %d", i, rec.Code, want)
+		}
+	}
+	if len(broker.calls) != 30 {
+		t.Fatalf("broker reached %d times, want 30", len(broker.calls))
+	}
+
+	resource := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(resource, httptest.NewRequest(http.MethodGet, strings.TrimSuffix(path, "/setup")+"/plugins/tab/page", nil))
+	if resource.Code != http.StatusUnauthorized || len(broker.calls) != 30 {
+		t.Fatalf("mobile resource without a credential: %d %v", resource.Code, broker.calls)
+	}
+}
+
+func TestServerLeavesMobileRoutesUnmountedWithoutTheDashboard(t *testing.T) {
+	env := map[string]string{
+		"GATEWAY_ID":                "gw-mobile",
+		"GATEWAY_CLASS":             "isolated",
+		"OPENCLAW_CONTROL_IDENTITY": "per-user",
+		"API_PUBLIC_URL":            "https://api.example.com/",
+		"PUBLIC_APP_ORIGINS":        "https://app.example.com",
+		"OPENCLAW_GATEWAY_TOKEN":    "gw-token-secret-value-1234",
+		"INTERNAL_SERVICE_KEY":      "internal-secret-value-1234",
+	}
+	broker := &stubMobileBroker{}
+	srv, err := New(Config{
+		Getenv:                func(k string) string { return env[k] },
+		IdentityProvider:      stubIDProvider{},
+		MobileBroker:          broker,
+		DisableBackgroundBoot: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	req := httptest.NewRequest(http.MethodPost, "/api/g/gw-mobile/openclaw/mobile/2b7d671e-180d-4dab-a486-5224ad783155/setup", strings.NewReader(`{}`))
+	req.Header.Set("Authorization", "Bearer good-tok")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound || len(broker.calls) != 0 {
+		t.Fatalf("setup without the dashboard: %d %v", rec.Code, broker.calls)
+	}
+}
+
+func TestMetricsMiddlewareLetsAStreamedResponseFlushBeforeTheHandlerReturns(t *testing.T) {
+	release := make(chan struct{})
+	edge := httptest.NewServer(metricsMiddleware(metrics.NewEdgeMetrics(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "first")
+		_ = http.NewResponseController(w).Flush()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+		_, _ = io.WriteString(w, "second")
+	})))
+	t.Cleanup(edge.Close)
+	t.Cleanup(func() { close(release) })
+
+	got := make(chan string, 1)
+	go func() {
+		resp, err := edge.Client().Get(edge.URL + "/api/stream")
+		if err != nil {
+			got <- err.Error()
+			return
+		}
+		defer resp.Body.Close()
+		buf := make([]byte, len("first"))
+		_, _ = io.ReadFull(resp.Body, buf)
+		got <- string(buf)
+	}()
+	select {
+	case first := <-got:
+		if first != "first" {
+			t.Fatalf("first bytes = %q", first)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("flushed bytes did not reach the client before the handler returned")
+	}
+}
+
+func TestServerSharesThePhonesRequestLimitBetweenHTTPAndItsSockets(t *testing.T) {
+	env := map[string]string{
+		"GATEWAY_ID":                        "gw-mobile",
+		"GATEWAY_CLASS":                     "isolated",
+		"OPENCLAW_CONTROL_IDENTITY":         "per-user",
+		"API_PUBLIC_URL":                    "https://api.example.com/",
+		"PUBLIC_APP_ORIGINS":                "https://app.example.com",
+		"OPENCLAW_DASHBOARD_BRIDGE_ENABLED": "true",
+		"OPENCLAW_GATEWAY_TOKEN":            "gw-token-secret-value-1234",
+		"INTERNAL_SERVICE_KEY":              "internal-secret-value-1234",
+	}
+	getenv := func(k string) string { return env[k] }
+	limiter := openclawcontrol.NewMobileResourceLimiter()
+	surface, err := openclawcontrol.NewSurface(openclawcontrol.SurfaceOptions{
+		GatewayID: "gw-mobile", RevisionID: "gw-mobile", GatewayClass: "isolated",
+		APIOrigin: "https://api.example.com", Getenv: getenv, MobileLimiter: limiter,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(Config{
+		Getenv:                getenv,
+		IdentityProvider:      stubIDProvider{},
+		MobileBroker:          &stubMobileBroker{},
+		ControlSurface:        surface,
+		DisableBackgroundBoot: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	const enrollment = "2b7d671e-180d-4dab-a486-5224ad783155"
+	phone := openclawcontrol.ResourceIdentity{UID: "someone-else", GatewayID: "gw-mobile", SessionID: enrollment}
+	for i := 0; i < openclawcontrol.MobileMaxInFlight; i++ {
+		release, ok := limiter.AcquireRequest(phone)
+		if !ok {
+			t.Fatalf("request lease %d refused", i)
+		}
+		defer release()
+	}
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/g/gw-mobile/openclaw/mobile/"+enrollment+"/assets/app.js", nil))
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("asset with the phone's limit in use: %d", rec.Code)
 	}
 }

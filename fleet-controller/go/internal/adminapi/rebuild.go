@@ -37,7 +37,7 @@ func readRebuildOwner(ctx context.Context, tx *platformstate.Store, uid string, 
 	if err != nil {
 		return out, err
 	}
-	if u == nil || ptrStringValue(u.Slug) == "" || u.Gateway == nil || u.OpenClaw.Status != "complete" || u.OpenClaw.ManagedBy == "operator" || !AccountAllowsInteractiveAccess(u) || u.Fences.RestoreFence != nil || u.Fences.SourceTransferFence != nil || u.Fences.RuntimeReset != nil || u.Fences.ComputerRecovery != nil || u.Fences.Migration != nil {
+	if u == nil || ptrStringValue(u.Slug) == "" || u.Gateway == nil || u.OpenClaw.Status != "complete" || u.OpenClaw.ManagedBy == "operator" || !AccountAllowsInteractiveAccess(u) || u.Fences.RestoreFence != nil || u.Fences.RuntimeResetPending() || u.Fences.ComputerRecovery != nil || u.Fences.Migration != nil {
 		return out, refuse
 	}
 	assignments, err := tx.Gateways.ListAssignmentsForUID(ctx, uid)

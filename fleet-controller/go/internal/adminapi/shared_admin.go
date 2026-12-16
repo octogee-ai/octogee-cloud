@@ -17,9 +17,6 @@ func runSharedAction(w http.ResponseWriter, deps *ServerDeps, input MutationInpu
 	ctx := input.Req.Context()
 	apply := func(dry bool) (out map[string]any, err error) {
 		err = deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "admin." + asString(input.Mutation["kind"]), ReadOnly: dry}, func(tx *platformstate.Store) error {
-			if e := checkClientPlacement(ctx, tx); e != nil {
-				return e
-			}
 			var e error
 			out, e = action(ctx, tx, deps.Now().UnixMilli(), dry)
 			return e

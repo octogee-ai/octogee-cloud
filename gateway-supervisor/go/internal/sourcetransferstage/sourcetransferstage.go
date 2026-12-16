@@ -21,6 +21,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/atomicfile"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/jstext"
 )
 
 const (
@@ -905,7 +906,7 @@ func validateManifestAgent(agent map[string]any, account any, bindings []any, sl
 
 func exportActivationManifestWithSecret(configPath, openclawDir, slug string) (map[string]any, error) {
 	fp := loadAppliedFingerprint(filepath.Join(openclawDir, "applied-fingerprints.json"), slug)
-	if fp == "" || (strings.Contains(fp, "!import-reconcile-pending") && pendingImportAppliedFingerprint(fp) != fp) {
+	if fp == "" || strings.HasSuffix(fp, "!accounts-verify-pending") || (strings.Contains(fp, "!import-reconcile-pending") && pendingImportAppliedFingerprint(fp) != fp) {
 		return nil, fmt.Errorf("[migration-activation:%s] source has no applied fingerprint; converge it before migration", slug)
 	}
 	secrets, err := readMattermostAccountSecrets(openclawDir)
@@ -1282,10 +1283,7 @@ func exportCodexSnapshots(ctx context.Context, sources []TransferSource, exportR
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
-				msg := strings.SplitN(err.Error(), "\n", 2)[0]
-				if len(msg) > 240 {
-					msg = msg[:240]
-				}
+				msg := jstext.Truncate(strings.SplitN(err.Error(), "\n", 2)[0], 240)
 				logFn(fmt.Sprintf("[codex-store-snapshot] omitted optional database %s: %s", relPosix, msg))
 				continue
 			}
@@ -1498,10 +1496,10 @@ func Run(args []string) int {
 }
 
 // CanExportActivationManifest checks the full export without revealing any account secrets.
-func CanExportActivationManifest(root, slug string) bool {
-	if root == "" {
+func CanExportActivationManifest(root, slug, configPath string) bool {
+	if root == "" || validateSourceConfigFiles(root, configPath) != nil {
 		return false
 	}
-	_, err := exportActivationManifestWithSecret(filepath.Join(root, "openclaw.json"), root, slug)
+	_, err := exportActivationManifestWithSecret(configPath, root, slug)
 	return err == nil
 }

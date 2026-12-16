@@ -13,6 +13,7 @@ func NewHandler(deps FleetDeps) http.Handler {
 	}
 	deps.watches = &assignmentWatches{store: deps.Store, aggregates: []string{"assignments", "builders", "gateways"}}
 	deps.vmWatches = &assignmentWatches{store: deps.Store, aggregates: []string{"fleetRegistry"}}
+	deps.workspaceWatches = &assignmentWatches{store: deps.Store, aggregates: []string{"workspaceMembers", "workspaceProjects", "workspaceChannels", "workspaceProjectMembers"}, workspace: true}
 	mux := http.NewServeMux()
 	registerSnapshotAndBlobRoutes(mux, deps)
 	registerProvisioningRoutes(mux, deps)

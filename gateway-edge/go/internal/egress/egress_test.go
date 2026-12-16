@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -301,4 +303,174 @@ func TestBrowserModeSyncAndControlPoster(t *testing.T) {
 	if err := poster(context.Background(), ModeCloud); err != nil {
 		t.Fatalf("poster failed: %v", err)
 	}
+}
+
+func TestBrowserModeSyncQuietlyRetriesMissingControlSecretAndDeliversWhenAvailable(t *testing.T) {
+	pipeLn := ws.NewPipeListener()
+	defer pipeLn.Close()
+	var (
+		mu        sync.Mutex
+		attempts  int
+		warns     int
+		errLogs   []string
+		secret    string
+		delivered Mode
+	)
+	apiSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Mode Mode `json:"mode"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		delivered = body.Mode
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	})}
+	go apiSrv.Serve(pipeLn)
+	defer apiSrv.Close()
+
+	client := &http.Client{Transport: &http.Transport{DialContext: pipeLn.DialContext}}
+	poster := ControlAPIModePoster("http://pipe.local", client, func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		attempts++
+		return secret
+	}, nil)
+	syncer := NewBrowserModeSync(
+		poster,
+		func(_ string, _ map[string]any) {
+			mu.Lock()
+			warns++
+			mu.Unlock()
+		},
+		func(msg string, _ map[string]any) {
+			mu.Lock()
+			errLogs = append(errLogs, msg)
+			mu.Unlock()
+		},
+		[]time.Duration{5 * time.Millisecond, 5 * time.Millisecond},
+	)
+
+	syncer.Apply(ModeCloud)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		done := attempts >= 6
+		mu.Unlock()
+		if done {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	mu.Lock()
+	gotAttempts := attempts
+	gotWarns := warns
+	gotErrs := append([]string(nil), errLogs...)
+	mu.Unlock()
+
+	if gotAttempts < 6 {
+		t.Fatalf("expected quiet retries to continue past delay table, got attempts=%d", gotAttempts)
+	}
+	if len(gotErrs) != 1 || !strings.Contains(gotErrs[0], "desktop control secret is unavailable") {
+		t.Fatalf("expected single error log across quiet missing-secret retries, got %v (attempts=%d warns=%d)", gotErrs, gotAttempts, gotWarns)
+	}
+	if gotWarns != 2 {
+		t.Fatalf("expected 2 initial warning logs before quiet retries, got warns=%d", gotWarns)
+	}
+
+	mu.Lock()
+	secret = "secret-value-1234567890"
+	mu.Unlock()
+
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		ok := delivered == ModeCloud
+		mu.Unlock()
+		if ok {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	mu.Lock()
+	if delivered != ModeCloud {
+		mu.Unlock()
+		t.Fatalf("expected late-arriving secret to deliver ModeCloud, got %q", delivered)
+	}
+	mu.Unlock()
+
+	var startupCalls int
+	startupPoster := ControlAPIModePoster("http://pipe.local", client, func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		startupCalls++
+		if startupCalls < 2 {
+			return ""
+		}
+		return "secret-value-1234567890"
+	}, nil)
+	var startupErrs int
+	startupSync := NewBrowserModeSync(
+		startupPoster,
+		nil,
+		func(_ string, _ map[string]any) {
+			mu.Lock()
+			startupErrs++
+			mu.Unlock()
+		},
+		[]time.Duration{5 * time.Millisecond, 5 * time.Millisecond},
+	)
+	startupSync.Apply(ModeDesktop)
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		ok := delivered == ModeDesktop
+		mu.Unlock()
+		if ok {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	mu.Lock()
+	if delivered != ModeDesktop || startupErrs != 0 {
+		mu.Unlock()
+		t.Fatalf("expected startup race to deliver ModeDesktop without error logs, delivered=%q errs=%d", delivered, startupErrs)
+	}
+	mu.Unlock()
+
+	var (
+		transientMu    sync.Mutex
+		transientCalls int
+	)
+	transientSync := NewBrowserModeSync(
+		func(_ context.Context, _ Mode) error {
+			transientMu.Lock()
+			defer transientMu.Unlock()
+			transientCalls++
+			if transientCalls < 5 {
+				return errors.New("connection refused")
+			}
+			return nil
+		},
+		nil, nil,
+		[]time.Duration{5 * time.Millisecond, 5 * time.Millisecond},
+	)
+	transientSync.Apply(ModeCloud)
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		transientMu.Lock()
+		n := transientCalls
+		transientMu.Unlock()
+		if n >= 5 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	transientMu.Lock()
+	if transientCalls < 5 {
+		transientMu.Unlock()
+		t.Fatalf("expected non-secret transient error to keep retrying past delay table, got %d calls", transientCalls)
+	}
+	transientMu.Unlock()
 }

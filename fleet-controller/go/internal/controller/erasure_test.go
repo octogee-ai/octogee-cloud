@@ -17,7 +17,11 @@ func TestSuspendBeforeImmediateErasure(t *testing.T) {
 }
 
 func testAccountErasure(t *testing.T, db *platformstate.Store) {
-	t.Run("checkpoint-hold", func(t *testing.T) { testSuspendHeldGuest(t, db) })
+	t.Run("shared-eviction", func(t *testing.T) { testSharedEviction(t, db) })
+	t.Run("delivered-guest", func(t *testing.T) { testSuspendHeldGuest(t, db, "delivered") })
+	t.Run("checkpoint-hold", func(t *testing.T) { testSuspendHeldGuest(t, db, "held") })
+	t.Run("cancelled-destination", func(t *testing.T) { testSuspendHeldGuest(t, db, "cancelled") })
+	t.Run("rolled-back-destination", func(t *testing.T) { testSuspendHeldGuest(t, db, "rollback") })
 	t.Run("first-boot", func(t *testing.T) { testSuspendFirstBoot(t, db) })
 	ctx := t.Context()
 	now := time.Now().Add(-time.Minute)

@@ -48,13 +48,29 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	check(err)
 	defer func() { _, err := pool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); check(err) }()
 	db := platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: schema})
+	t.Run("retired Builder logins", func(t *testing.T) { testRetiredBuilderLogins(t, db) })
+	t.Run("expired rebuild login", func(t *testing.T) { testExpiredRebuildLogin(t, db) })
 	t.Run("telemetry", func(t *testing.T) { testFleetTelemetry(t, db) })
 	t.Run("stall", func(t *testing.T) { testStallObserver(t, db) })
 	t.Run("vm-git-holders", func(t *testing.T) { testLiveVMGitHolders(t, db) })
 	t.Run("account-erasure", func(t *testing.T) { testAccountErasure(t, db) })
 	t.Run("retired-vm", func(t *testing.T) { testEraseRetiredVM(t, db) })
 	t.Run("retirement", func(t *testing.T) { testRetirement(t, db) })
-	t.Run("vm", func(t *testing.T) { verifyPostgresVMRelease(t, db) })
+	t.Run("vm", func(t *testing.T) { verifyPostgresVMRelease(t, db, false) })
+	t.Run("cold-vm", func(t *testing.T) {
+		cold := schema + "_cold"
+		_, err := platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{Schema: cold, DeploymentTargetID: "fleet-fixture"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_, err := pool.Exec(ctx, "DROP SCHEMA "+cold+" CASCADE")
+			if err != nil {
+				t.Fatal(err)
+			}
+		}()
+		verifyPostgresVMRelease(t, platformstate.NewStore(platformstate.StoreOptions{Pool: pool, Schema: cold}), true)
+	})
 	now := time.Now()
 	d := deploymentReconciler{store: db, now: func() time.Time { return now }}
 	from, to := "shared-a", "shared-b"
@@ -116,7 +132,7 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 	leaderAt := oldClaim + 1
 	_, err = loops.ResumeOrphanedOperations(ctx, loops.ResumeOrphanedDeps{Store: db, ControllerStartedAt: leaderAt})
 	check(err)
-	_, err = loops.RunStuckOpReaperTick(ctx, loops.ReaperDeps{Store: db, Now: func() time.Time { return time.UnixMilli(leaderAt).Add(time.Hour) }})
+	_, err = loops.RunStuckOpReaperTick(ctx, loops.ReaperDeps{Store: db, Now: func() time.Time { return time.UnixMilli(leaderAt).Add(14 * time.Minute) }})
 	check(err)
 	op, err = db.Journal.GetOperation(ctx, opID)
 	check(err)
@@ -408,15 +424,6 @@ func verifyPostgresLeases(t *testing.T, d *deploymentReconciler, uid string) {
 	}
 	advance := "users/" + uid + "/activation-lease/advance"
 	active := `{"leaseId":"lease","generation":2,"fromStatus":"provisioning","toStatus":"active"}`
-	api(advance, active, 409)
-	if api("placement-automation/owner", `{"owner":"client"}`, 200)["phase"] != "handoff-pending" {
-		t.Fatal("owner changed before controller yielded")
-	}
-	api(advance, active, 409)
-	check(d.operationTick(ctx))
-	if api("placement-automation", "", 200)["phase"] != "client" {
-		t.Fatal("did not yield")
-	}
 	t.Run("retry return and resize", func(t *testing.T) {
 		id, owner, slug := "gw-resize", "u-resize", "resize"
 		op := "builder-return-gw-resize-g3"

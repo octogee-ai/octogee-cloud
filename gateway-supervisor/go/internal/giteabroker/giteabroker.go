@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/jstext"
 )
 
 const (
@@ -193,8 +194,9 @@ type Client struct {
 	httpClient *http.Client
 	now        func() int64
 
-	mu     sync.Mutex
-	tokens map[string]*HTTPToken
+	mu          sync.Mutex
+	tokens      map[string]*HTTPToken
+	generations map[string]uint64
 }
 
 func NewClient(opts ClientOptions) *Client {
@@ -211,10 +213,11 @@ func NewClient(opts ClientOptions) *Client {
 		now = func() int64 { return time.Now().UnixMilli() }
 	}
 	return &Client{
-		lookupEnv:  lookup,
-		httpClient: client,
-		now:        now,
-		tokens:     map[string]*HTTPToken{},
+		lookupEnv:   lookup,
+		httpClient:  client,
+		now:         now,
+		tokens:      map[string]*HTTPToken{},
+		generations: map[string]uint64{},
 	}
 }
 
@@ -241,10 +244,7 @@ func (c *Client) postJSON(ctx context.Context, routePath string, body any, timeo
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		snippet := string(raw)
-		if len(snippet) > 300 {
-			snippet = snippet[:300]
-		}
+		snippet := jstext.Truncate(string(raw), 300)
 		return nil, fmt.Errorf("gitea-broker POST %s → %d %s", routePath, resp.StatusCode, snippet)
 	}
 	return raw, nil
@@ -303,6 +303,7 @@ func (c *Client) ClearCachedHTTPToken(slug string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.tokens, slug)
+	c.generations[slug]++
 }
 
 func (c *Client) BrokerConfigured() bool {
@@ -313,6 +314,9 @@ func (c *Client) BrokerConfigured() bool {
 
 func (c *Client) EnsureHTTPToken(ctx context.Context, slug string, opts EnsureTokenOptions) (*HTTPToken, error) {
 	nowMs := float64(c.now())
+	c.mu.Lock()
+	generation := c.generations[slug]
+	c.mu.Unlock()
 	if !opts.ForceRefresh {
 		c.mu.Lock()
 		cached := c.tokens[slug]
@@ -333,7 +337,9 @@ func (c *Client) EnsureHTTPToken(ctx context.Context, slug string, opts EnsureTo
 		return nil, err
 	}
 	c.mu.Lock()
-	c.tokens[slug] = issued
+	if c.generations[slug] == generation {
+		c.tokens[slug] = issued
+	}
 	c.mu.Unlock()
 	return issued, nil
 }

@@ -34,9 +34,11 @@ const (
 )
 
 var (
-	rsyncCredentialRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
-	validHexNonceRe   = regexp.MustCompile(`^[a-f0-9]{32}$`)
-	certPemBlockRe    = regexp.MustCompile(`^-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+-----END CERTIFICATE-----\n?$`)
+	rsyncCredentialRe         = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+	validHexNonceRe           = regexp.MustCompile(`^[a-f0-9]{32}$`)
+	migrationProgressPhaseRe  = regexp.MustCompile(`^[a-zA-Z0-9:-]{1,80}$`)
+	migrationProgressSourceRe = regexp.MustCompile(`^[a-zA-Z0-9.-]{1,253}$`)
+	certPemBlockRe            = regexp.MustCompile(`^-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+-----END CERTIFICATE-----\n?$`)
 )
 
 type MigrationHTTPState struct {
@@ -216,6 +218,12 @@ func (m *MigrationHTTPState) HandleFlush(w http.ResponseWriter, r *http.Request,
 		surge, err = m.surgeAuthority(r.Context(), transferScope{env.MigrationID, env.Slug, "converge"}, false, true)
 		if err != nil || m.receiving != nil {
 			busyImport(w)
+			return
+		}
+	}
+	if reason == "shared-durable-rebuild" || reason == "builder-durable-rebuild" {
+		if err := m.checkpointColdTranscripts(r.Context(), env.Slug); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "cold transcript checkpoint failed"})
 			return
 		}
 	}
@@ -457,6 +465,10 @@ func (m *MigrationHTTPState) HandleUnmount(w http.ResponseWriter, r *http.Reques
 		busyImport(w)
 		return
 	}
+	if _, confirming := env.Parsed["suspension"]; confirming {
+		m.confirmSharedSuspension(w, r, env)
+		return
+	}
 	if _, erasing := env.Parsed["agentStoreErasure"]; erasing {
 		delete(m.verifiedExports, env.Slug)
 		m.handleErasure(w, r, env)
@@ -507,7 +519,7 @@ func (m *MigrationHTTPState) HandleMigrationProgress(w http.ResponseWriter, r *h
 	source, _ := env.Parsed["source"].(string)
 	status, _ := env.Parsed["status"].(string)
 	validStatuses := map[string]bool{"pending": true, "running": true, "done": true, "failed": true, "skipped": true}
-	if phase == "" || source == "" || !validStatuses[status] {
+	if !migrationProgressPhaseRe.MatchString(phase) || !migrationProgressSourceRe.MatchString(source) || !validStatuses[status] {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid migration progress"})
 		return
 	}
@@ -594,9 +606,23 @@ func (m *MigrationHTTPState) HandleRestore(w http.ResponseWriter, r *http.Reques
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_fresh_runtime_store_restore"})
 			return
 		}
-		result, err := m.restoreFresh(r.Context(), d)
+		result, err := m.restoreDispatched(r.Context(), d)
 		if err != nil {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "fresh target restore not confirmed"})
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
+		return
+	}
+	if strings.HasPrefix(env.MigrationID, "mig-builder-return-") {
+		d, err := parseDisklessDispatch(env, rawSnap, m.GatewayID)
+		if err != nil || r.URL.Path != "/resume-restore/"+m.GatewayID {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_diskless_return"})
+			return
+		}
+		result, err := m.restoreDispatched(r.Context(), d)
+		if err != nil {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "diskless return not confirmed"})
 			return
 		}
 		writeJSON(w, http.StatusOK, result)
@@ -609,7 +635,7 @@ func (m *MigrationHTTPState) HandleRestore(w http.ResponseWriter, r *http.Reques
 	}
 	if m.Lifecycle != nil {
 		m.Lifecycle.SeedSnapshot(snap)
-		if err := m.Lifecycle.MountOrConvergeUser(r.Context(), uid, env.Slug, ""); err != nil {
+		if err := m.Lifecycle.MountOrConvergeUser(r.Context(), uid, env.Slug, ""); err != nil && !errors.Is(err, errProjectClonesPending) {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "restore failed", "message": err.Error()})
 			return
 		}

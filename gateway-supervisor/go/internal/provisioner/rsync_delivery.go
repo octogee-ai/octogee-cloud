@@ -373,6 +373,7 @@ func (d *sharedDelivery) apply(ctx context.Context) (result error) {
 	if err != nil {
 		return err
 	}
+	d.restoreSharedOwnerLists(projection)
 	phase = "projects"
 	if err := d.prepareProjectWorkspaces(ctx, projection); err != nil {
 		return err
@@ -453,13 +454,17 @@ func (d *sharedDelivery) apply(ctx context.Context) (result error) {
 // Config writes can restart the gateway. Match waitForAppliedConfigRevision:
 // tolerate a transient refused socket, never a superseding revision.
 func appliedImportConfig(ctx context.Context, rpc GatewayRPCClient) (ConfigGetResult, error) {
+	return waitAppliedConfig(ctx, rpc, false)
+}
+
+func waitAppliedConfig(ctx context.Context, rpc GatewayRPCClient, followLatest bool) (ConfigGetResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, ConfigPatchDeadline)
 	defer cancel()
 	var revision string
 	for ctx.Err() == nil {
 		cfg, err := rpc.ConfigGet(ctx)
 		if err == nil {
-			if cfg.ConfigRevisionHash == "" || revision != "" && cfg.ConfigRevisionHash != revision {
+			if cfg.ConfigRevisionHash == "" || (!followLatest && revision != "" && cfg.ConfigRevisionHash != revision) {
 				return ConfigGetResult{}, errUnconfirmed
 			}
 			revision = cfg.ConfigRevisionHash
@@ -573,6 +578,9 @@ func (d *sharedDelivery) finish(ctx context.Context, expedited bool) error {
 			return err
 		}
 	}
+	if d.builder == nil {
+		fp = AccountVerifyAppliedFingerprint(fp)
+	}
 	m.Lifecycle.recordApplied(slug, fp)
 	m.Runtime.MarkMounted(slug)
 	if err := clearMigratingInPin(users, slug); err != nil {
@@ -586,7 +594,7 @@ func (d *sharedDelivery) finish(ctx context.Context, expedited bool) error {
 	if err := d.tx.checkPreviousAgents(ctx); err != nil {
 		return err
 	}
-	if err := os.RemoveAll(d.tx.dir); err != nil {
+	if err := d.tx.finishFiles(ctx); err != nil {
 		return err
 	}
 	return d.a.Complete(ctx)

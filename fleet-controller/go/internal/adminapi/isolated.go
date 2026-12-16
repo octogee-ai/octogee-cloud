@@ -15,12 +15,13 @@ import (
 )
 
 type isolatedPlan struct {
-	retainedID, retainedRevision, instanceID string
-	generation, epoch                        int
-	uid, slug, source, profile, tier         string
-	payload                                  map[string]any
-	shard                                    *string
-	revision                                 string
+	operator                                           bool
+	retainedID, retainedRevision, instanceID, returnID string
+	generation, epoch                                  int
+	uid, slug, source, profile, tier                   string
+	payload                                            map[string]any
+	shard                                              *string
+	revision                                           string
 }
 
 func isolatedID(slug, tier, lease string, generation int) (string, error) {
@@ -74,7 +75,11 @@ func (p *isolatedPlan) reuseReturnedGuest(ctx context.Context, tx *platformstate
 		return false, nil
 	}
 	lease := u.ActivationLease
-	if u.OpenClaw.ManagedBy != "operator" || u.Gateway == nil || u.Home.HomeDisk == nil || u.Fences.PendingNativeSchedulerRetirement != nil ||
+	// Product can release management to cowboy once the owner settles
+	// on Shared. Only this explicit operator request may reclaim the
+	// verified return. commit restores the hold under the user revision.
+	if !p.operator || !u.Admitted || u.OpenClaw.Status != "complete" ||
+		(u.OpenClaw.ManagedBy != "operator" && u.OpenClaw.ManagedBy != "cowboy") || u.Gateway == nil || u.Home.HomeDisk == nil || u.Fences.PendingNativeSchedulerRetirement != nil ||
 		len(u.Home.HomeErasure) != 0 || len(lease) != 0 && (lease["status"] != "parked" || lease["pendingDemand"] != nil) {
 		return false, nil
 	}
@@ -83,6 +88,8 @@ func (p *isolatedPlan) reuseReturnedGuest(ctx context.Context, tx *platformstate
 		return false, err
 	}
 	if prior == nil || prior.Kind != "migrate-user" || prior.Status != "succeeded" || prior.CutoverCommittedAt == nil ||
+		prior.CompletedAt == nil || prior.Origin == nil || *prior.Origin != "operator" || prior.CancellationRequestedAt != nil || prior.SupersededBy != nil ||
+		prior.Input["userSlug"] != p.slug ||
 		prior.SchedulerHandoffReleased == nil || !*prior.SchedulerHandoffReleased || prior.Input["uid"] != p.uid || prior.Input["fromGatewayId"] != root.GatewayID {
 		return false, nil
 	}
@@ -101,16 +108,16 @@ func (p *isolatedPlan) reuseReturnedGuest(ctx context.Context, tx *platformstate
 	if rt == nil || ptrStringValue(rt.Runtime) != "gce-vm" || rt.Release != root.DesiredRelease || rt.VM["status"] != "SUSPENDED" ||
 		rt.VM["stopReason"] != "idle" || rt.VMInstance["ownerUid"] != p.uid || rt.VMHome["returnOperationId"] != nil ||
 		rt.VMHome["checkpointRequestedAt"] != nil || rt.VMHome["parkRequestedAt"] != nil || rt.VMStopOnPark != nil || vmhealth.ReturnCheckpointBlocked(rt, prior) ||
-		asString(rt.VM["instanceId"]) == "" {
+		asString(rt.VM["instanceId"]) == "" || prior.Output["returnInstance"] != rt.VM["instanceId"] {
 		return false, nil
 	}
-	p.retainedID, p.retainedRevision = root.GatewayID, root.Revision
+	p.retainedID, p.retainedRevision, p.returnID = root.GatewayID, root.Revision, prior.ID
 	p.instanceID, p.generation = asString(rt.VM["instanceId"]), root.Allocation.Generation+1
 	return true, nil
 }
 
 func (deps *ServerDeps) planIsolated(ctx context.Context, tx *platformstate.Store, uid, profile string, override map[string]any, operator bool) (isolatedPlan, error) {
-	plan := isolatedPlan{uid: uid, profile: profile}
+	plan := isolatedPlan{uid: uid, profile: profile, operator: operator}
 	policy, err := isolatedProfile(ctx, tx, profile)
 	if err != nil {
 		return plan, err
@@ -143,7 +150,7 @@ func (deps *ServerDeps) planIsolated(ctx context.Context, tx *platformstate.Stor
 		return refuse("user-not-active", "user account is suspended or being deleted", "")
 	}
 	f := u.Fences
-	if f.RestoreFence != nil || f.SourceTransferFence != nil || f.ComputerRecovery != nil || f.RuntimeReset != nil || f.Migration != nil {
+	if f.RestoreFence != nil || f.ComputerRecovery != nil || f.RuntimeResetPending() || f.Migration != nil {
 		return refuse("user-recovery-unresolved", "user restore or source transfer is unresolved", "")
 	}
 	owned, err := tx.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{OwnerUID: uid, GatewayClass: "isolated"})
@@ -226,6 +233,21 @@ func (deps *ServerDeps) planIsolated(ctx context.Context, tx *platformstate.Stor
 	}
 	computer, _ := policy["computer"].(map[string]any)
 	h := u.Home
+	if operator && computer["runtime"] == "cluster" && computer["homeStorage"] == "emptyDir" {
+		lease := u.ActivationLease
+		if !u.Admitted || u.OpenClaw.Status != "complete" || u.Fences.PendingNativeSchedulerRetirement != nil || len(lease) != 0 && (lease["status"] != "parked" || lease["pendingDemand"] != nil) {
+			return refuse("isolated-owner-busy", "operator home requires a settled owner and no active lease", id)
+		}
+	}
+	// A pending operator move reserves the Shared source until first boot.
+	// Reject unsupported detached homes before the queue can be blocked.
+	if operator && plan.retainedID == "" && computer["runtime"] == "gce-vm" && h.Computer != nil {
+		if h.HomeMigration != nil || len(u.ActivationLease) != 0 && (u.ActivationLease["status"] != "parked" || u.ActivationLease["pendingDemand"] != nil) ||
+			DetachedOperatorComputer(ctx, tx, u) != nil {
+			return refuse("operator-home-unavailable", "parked computer requires storage or recovery reconciliation", "")
+		}
+		plan.epoch = a.Epoch
+	}
 	if deps.CheckFreshBuilderRelease != nil && computer["runtime"] == "gce-vm" && plan.retainedID == "" && h.HomeDisk == nil && h.HomeArchive == nil && h.Computer == nil && h.HomeCheckpoint == nil {
 		if err := deps.CheckFreshBuilderRelease(plan.payload); err != nil {
 			return refuse("fresh-builder-image-mismatch", err.Error(), id)
@@ -251,9 +273,11 @@ func (p isolatedPlan) create(ctx context.Context, tx *platformstate.Store, id, a
 		return err
 	}
 	computer, _ := profile["computer"].(map[string]any)
-	if computer["runtime"] == "cluster" && computer["homeStorage"] == "emptyDir" {
+	// Operator-created homes use their own ReadWriteOncePod PVC, including
+	// Starter. Only an automatic placement lease has writer-loss recovery.
+	if !p.operator && computer["runtime"] == "cluster" && computer["homeStorage"] == "emptyDir" {
 		size, ok := parseJSONNumberInt64(computer["homeSizeGiB"])
-		if !ok || size <= 0 {
+		if !ok || size <= 0 || size > 6 {
 			return leaseConflict("invalid ephemeral home capacity")
 		}
 		allocation["ephemeralHomeGiB"] = size
@@ -293,7 +317,7 @@ func (p isolatedPlan) commit(ctx context.Context, tx *platformstate.Store, actor
 			return nil, err
 		}
 		warmID := "prepare-" + operation
-		warm := map[string]any{"uid": p.uid, "gatewayId": id, "mode": "guest-release", "generation": p.generation, "payload": p.payload, "operatorMove": operation, "instanceId": p.instanceID, "fromGatewayId": p.source, "sourceAssignmentEpoch": p.epoch, "leaseId": lease}
+		warm := map[string]any{"uid": p.uid, "gatewayId": id, "mode": "guest-release", "generation": p.generation, "payload": p.payload, "operatorMove": operation, "operatorReturn": p.returnID, "instanceId": p.instanceID, "fromGatewayId": p.source, "sourceAssignmentEpoch": p.epoch, "leaseId": lease}
 		if err := tx.Journal.CreateOperation(ctx, map[string]any{"id": warmID, "kind": "prewarm-gateway", "status": "pending", "createdBy": actor, "createdAt": now, "input": warm, "inputUid": p.uid, "gatewayId": id, "steps": []any{}}); err != nil {
 			return nil, err
 		}
@@ -363,7 +387,7 @@ func handleOperatorIsolated(deps *ServerDeps) http.HandlerFunc {
 				if err != nil {
 					return err
 				}
-				if current.retainedID != plan.retainedID || current.retainedRevision != plan.retainedRevision || current.instanceID != plan.instanceID || current.epoch != plan.epoch || current.source != plan.source || current.slug != plan.slug || current.tier != plan.tier || helm.CanonicalFingerprint(current.payload) != helm.CanonicalFingerprint(plan.payload) {
+				if current.revision != plan.revision || current.retainedID != plan.retainedID || current.returnID != plan.returnID || current.retainedRevision != plan.retainedRevision || current.instanceID != plan.instanceID || current.epoch != plan.epoch || current.source != plan.source || current.slug != plan.slug || current.tier != plan.tier || helm.CanonicalFingerprint(current.payload) != helm.CanonicalFingerprint(plan.payload) {
 					return &HTTPRefusalError{Status: 409, Body: map[string]any{"error": "placement changed during allocation"}}
 				}
 				result, err = current.commit(ctx, tx, actor.UID, lease, deps.Now().UnixMilli())

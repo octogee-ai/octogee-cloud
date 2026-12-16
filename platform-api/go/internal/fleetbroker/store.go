@@ -54,6 +54,7 @@ type FleetBrokerStore interface {
 	GetAssignment(ctx context.Context, gatewayID, uid string) (*platformstate.GatewayAssignment, error)
 	FindAssignmentBySlug(ctx context.Context, gatewayID, slug string) (*platformstate.GatewayAssignment, error)
 	GetFleetRegistry(ctx context.Context, gatewayID string) (*platformstate.FleetRegistryRecord, error)
+	ListUnrestoredScheduleTransfers(ctx context.Context) ([]platformstate.ScheduleTransfer, error)
 	PatchFleetRegistry(ctx context.Context, gatewayID string, patch map[string]any, revision string) error
 	GetWorkspace(ctx context.Context, slug string) (*platformstate.WorkspaceRecord, error)
 	PutWorkspace(ctx context.Context, rec map[string]any) error
@@ -68,6 +69,11 @@ type FleetBrokerStore interface {
 	ReadSizingProfile(ctx context.Context, sizingKey string) (map[string]any, error)
 }
 
+type WorkspaceAccessBroker interface {
+	http.Handler
+	WorkspaceSlug(ctx context.Context, gatewayID string) (string, bool, error)
+}
+
 type RuntimePolicy = usersnapshot.RuntimePolicy
 
 type FleetDeps struct {
@@ -78,6 +84,8 @@ type FleetDeps struct {
 	OnProjectReady       func(context.Context, string, string, string) error
 	watches              *assignmentWatches
 	vmWatches            *assignmentWatches
+	workspaceWatches     *assignmentWatches
+	WorkspaceAccess      WorkspaceAccessBroker
 	ReadRuntimePolicies  func(context.Context, []string) (map[string]RuntimePolicy, error)
 	ProvisioningService  *ProvisioningService
 	Store                FleetBrokerStore
@@ -189,6 +197,10 @@ func (p *PlatformStateFleetStore) FindAssignmentBySlug(ctx context.Context, gate
 
 func (p *PlatformStateFleetStore) GetFleetRegistry(ctx context.Context, gatewayID string) (*platformstate.FleetRegistryRecord, error) {
 	return p.Store.FleetRegistry.Get(ctx, gatewayID)
+}
+
+func (p *PlatformStateFleetStore) ListUnrestoredScheduleTransfers(ctx context.Context) ([]platformstate.ScheduleTransfer, error) {
+	return p.Store.ScheduleTransfers.ListUnrestored(ctx)
 }
 
 func (p *PlatformStateFleetStore) PatchFleetRegistry(ctx context.Context, gatewayID string, patch map[string]any, revision string) error {

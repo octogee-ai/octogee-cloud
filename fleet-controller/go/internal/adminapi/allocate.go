@@ -14,7 +14,6 @@ import (
 )
 
 type allocationRequest struct {
-	controller                    bool
 	uid, lease, source, key, tier string
 	generation, epoch             int
 	refresh                       bool
@@ -73,9 +72,6 @@ func (q allocationRequest) apply(ctx context.Context, deps *ServerDeps, dry bool
 		}
 		var result map[string]any
 		err = deps.Store.Transaction(ctx, platformstate.TransactionOptions{Label: "disposable-gateway.allocate", ReadOnly: dry}, func(tx *platformstate.Store) error {
-			if err := checkPlacementOwner(ctx, tx, q.controller); err != nil {
-				return err
-			}
 			current, err := tx.Users.Get(ctx, q.uid)
 			if err != nil {
 				return err
@@ -280,12 +276,6 @@ func handleAllocate(deps *ServerDeps) http.HandlerFunc {
 			writeJSON(w, 400, map[string]any{"error": "Expected leaseId, generation, sourceGatewayId, sourceAssignmentEpoch, sizingKey and sizingTier"})
 			return
 		}
-		if err := checkClientPlacement(r.Context(), deps.Store); err != nil {
-			if !RespondAuditOrRefusalError(w, err) {
-				writeClientError(w, 500, errInternalError, err.Error())
-			}
-			return
-		}
 		mutation := map[string]any{"kind": "allocate-isolated-gateway", "sizingKey": q.key, "sizingTier": q.tier, "sourceGatewayId": q.source, "sourceAssignmentEpoch": q.epoch, "refreshOnly": q.refresh}
 		if raw, ok := body["sourceSha"]; ok {
 			sha := asString(raw)
@@ -340,7 +330,7 @@ func (q allocationRequest) priorComputer(ctx context.Context, tx *platformstate.
 		return nil, leaseConflict("parked allocation changed")
 	}
 	f := u.Fences
-	if u.Home.HomeDisk == nil || len(u.Home.HomeErasure) > 0 || f.ComputerRecovery != nil || f.RuntimeReset != nil || f.RestoreFence != nil || f.SourceTransferFence != nil {
+	if u.Home.HomeDisk == nil || len(u.Home.HomeErasure) > 0 || f.ComputerRecovery != nil || f.RuntimeResetPending() || f.RestoreFence != nil {
 		return nil, leaseConflict("parked home is fenced")
 	}
 	occupants, err := tx.Gateways.ListAssignments(ctx, id, 0)
@@ -376,7 +366,7 @@ func (q allocationRequest) priorComputer(ctx context.Context, tx *platformstate.
 		}
 		return parked, nil
 	}
-	if live == nil || shared == nil || rt == nil || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != q.uid || rt.VMInstance["builderSlug"] != ptrStringValue(u.Slug) {
+	if live == nil || shared == nil || !CurrentBuilderHome(parked, rt, u) || rt.VMStopOnPark != nil || rt.VMInstance["ownerUid"] != q.uid || rt.VMInstance["builderSlug"] != ptrStringValue(u.Slug) {
 		return nil, leaseConflict("parked guest has not verified its installed release")
 	}
 	if vmhealth.BootRecoveryBlocked(rt) || !GuestInstalled(*parked, rt, live.Payload, now) {

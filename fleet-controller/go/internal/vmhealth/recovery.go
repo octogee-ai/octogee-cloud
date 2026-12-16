@@ -105,7 +105,10 @@ func SuspendedCheckpointBlocked(r *platformstate.FleetRegistryRecord) bool {
 	if !BootRecoveryBlocked(r) {
 		return false
 	}
-	if r == nil || r.VM["status"] != "SUSPENDED" || r.VM["stopReason"] != "idle" || integer(r.VMInstance, "replicas") != 0 ||
+	return r == nil || r.VM["status"] != "SUSPENDED" || idleCheckpointBlocked(r)
+}
+func idleCheckpointBlocked(r *platformstate.FleetRegistryRecord) bool {
+	if r.VM["stopReason"] != "idle" || integer(r.VMInstance, "replicas") != 0 ||
 		r.VMHome["checkpointRequestedAt"] != nil || r.VMHome["parkRequestedAt"] != nil || r.VMHome["returnOperationId"] != nil {
 		return true
 	}
@@ -136,6 +139,9 @@ func ReturnCheckpointBlocked(r *platformstate.FleetRegistryRecord, op *platforms
 	}
 	at := *op.CutoverCommittedAt
 	home := r.VMHome
+	if ReturnCheckpointMissed(r, op) {
+		return op.Output["nativeSourcePark"] != nil && op.Status != "running"
+	}
 	if home["returnOperationId"] != nil || home["parkRequestedAt"] != nil || home["checkpointRequestedAt"] != nil {
 		return op.Status != "running" || r.VM["status"] != "RUNNING" || integer(r.VMInstance, "replicas") != 1 ||
 			home["returnOperationId"] != op.ID || integer(home, "parkRequestedAt") != at || integer(home, "checkpointRequestedAt") != at || recoveryBlocked(r, at)
@@ -143,10 +149,81 @@ func ReturnCheckpointBlocked(r *platformstate.FleetRegistryRecord, op *platforms
 	if integer(home, "checkpointAcknowledgedAt") != at {
 		return true
 	}
+	if r.VM["status"] == "TERMINATED" {
+		park, _ := op.Output["nativeSourcePark"].(map[string]any)
+		return park["parked"] != "stopped" || idleCheckpointBlocked(r)
+	}
 	if r.VM["status"] == "SUSPENDED" {
 		return SuspendedCheckpointBlocked(r)
 	}
 	last, _ := home["lastCheckpoint"].(map[string]any)
 	return op.Status != "running" || r.VM["status"] != "RUNNING" || integer(r.VMInstance, "replicas") != 1 ||
 		last["instanceId"] != r.VM["instanceId"] || integer(last, "completedAt") < at || recoveryBlocked(r, at)
+}
+
+const StartRefused = "start-refused"
+
+// ReturnCheckpointMissed recognizes a committed return whose stopped guest
+// recovery refuses to restart before it acknowledges the commit's checkpoint,
+// both before and after its stopped park.
+func ReturnCheckpointMissed(rt *platformstate.FleetRegistryRecord, op *platformstate.OperationRecord) bool {
+	if rt == nil || op == nil || op.Kind != "migrate-user" || op.ID == "" || op.CutoverCommittedAt == nil || *op.CutoverCommittedAt <= 0 ||
+		rt.VM["instanceId"] == nil || op.Output["returnInstance"] != rt.VM["instanceId"] || op.Input["fromGatewayId"] != rt.GatewayID || rt.VM["status"] != "TERMINATED" {
+		return false
+	}
+	at := *op.CutoverCommittedAt
+	home := rt.VMHome
+	if integer(home, "checkpointAcknowledgedAt") == at {
+		return false
+	}
+	park, _ := op.Output["nativeSourcePark"].(map[string]any)
+	if park == nil {
+		return home["returnOperationId"] == op.ID && integer(home, "checkpointRequestedAt") == at && integer(home, "parkRequestedAt") == at && (rt.VM["stopReason"] == StartRefused || ParkCheckpointBlocked(rt))
+	}
+	return park["parked"] == "stopped" && home["returnOperationId"] == nil && home["checkpointRequestedAt"] == nil && home["parkRequestedAt"] == nil
+}
+
+// ReleasedReturnCheckpoint binds the final ACK to the committed guest even
+// if the latest health sample is ready and no longer reflects the writer hold.
+func ReleasedReturnCheckpoint(rt *platformstate.FleetRegistryRecord, op *platformstate.OperationRecord) bool {
+	if rt == nil || op == nil || op.CutoverCommittedAt == nil || *op.CutoverCommittedAt <= 0 {
+		return false
+	}
+	if ReturnCheckpointMissed(rt, op) {
+		return true
+	}
+	at := *op.CutoverCommittedAt
+	home := rt.VMHome
+	last, _ := home["lastCheckpoint"].(map[string]any)
+	return op.Output["returnInstance"] == rt.VM["instanceId"] && rt.VM["instanceId"] != nil &&
+		home["checkpointRequestedAt"] == nil && home["parkRequestedAt"] == nil && home["returnOperationId"] == nil &&
+		integer(home, "checkpointAcknowledgedAt") == at && last["instanceId"] == rt.VM["instanceId"] && integer(last, "completedAt") >= at
+}
+
+// FrozenReturnParkObserved recognizes only an incomplete registry observation.
+// The move must still prove its active park step, provider state and disk custody.
+// Keep this separate from all admission, wake and completed park checks.
+func FrozenReturnParkObserved(rt *platformstate.FleetRegistryRecord, op *platformstate.OperationRecord) bool {
+	return ReleasedReturnCheckpoint(rt, op) && op.Kind == "migrate-user" && op.Status == "running" &&
+		op.ID != "" && op.CancellationRequestedAt == nil && op.SupersededBy == nil && op.Output["nativeSourcePark"] == nil &&
+		op.Input["fromGatewayId"] == rt.GatewayID && op.Input["uid"] == rt.VMInstance["ownerUid"] && op.Input["userSlug"] == rt.VMInstance["builderSlug"] &&
+		integer(rt.VMInstance, "replicas") == 1 && rt.VM["stopReason"] == nil && rt.VMStopOnPark == nil &&
+		rt.VMBootRecovery["ready"] == false && !recoveryBlocked(rt, *op.CutoverCommittedAt)
+}
+
+// ReturnParkMatches requires both durable custody records for a stopped
+// computer. A generic preemption or a stale suspension cannot satisfy it.
+func ReturnParkMatches(rt *platformstate.FleetRegistryRecord, op *platformstate.OperationRecord, owner *platformstate.PlatformUserRecord) bool {
+	if rt == nil || op == nil || owner == nil {
+		return false
+	}
+	park, _ := op.Output["nativeSourcePark"].(map[string]any)
+	if rt.VM["status"] == "SUSPENDED" {
+		return park["parked"] == "suspended"
+	}
+	disk := owner.Home.HomeDisk
+	return rt.VM["status"] == "TERMINATED" && rt.VM["stopReason"] == "idle" && integer(rt.VMInstance, "replicas") == 0 &&
+		ReleasedReturnCheckpoint(rt, op) && park["parked"] == "stopped" &&
+		park["instanceName"] == rt.VM["instanceName"] && park["zone"] == rt.VM["zone"] && disk["id"] != nil && disk["source"] != nil &&
+		park["homeDiskId"] == disk["id"] && park["homeDiskSource"] == disk["source"]
 }

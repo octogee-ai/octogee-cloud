@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -196,8 +197,10 @@ func TestPreBootPatchesAndUnknownFieldPreservation(t *testing.T) {
 				"threadDirectMessages": true,
 				"accounts": map[string]any{
 					"alice-coach": map[string]any{
-						"agentActivity": true,
-						"actions":       map[string]any{"messages": false},
+						"agentActivity":  true,
+						"actions":        map[string]any{"messages": false},
+						"allowFrom":      []any{"abcdefghijklmnopqrstuvwxyz"},
+						"groupAllowFrom": []any{"abcdefghijklmnopqrstuvwxyz"},
 					},
 					"stray-coach": map[string]any{},
 				},
@@ -250,8 +253,8 @@ func TestPreBootPatchesAndUnknownFieldPreservation(t *testing.T) {
 		t.Fatalf("expected safe default agent prepended, got %v", list)
 	}
 	alice := list[1].(map[string]any)
-	if alice["customAgent"] != true {
-		t.Fatalf("customAgent field lost")
+	if _, kept := alice["customAgent"]; kept {
+		t.Fatalf("customAgent outside the shared agent entry allowlist kept")
 	}
 	if _, hasLegacy := alice["memorySearch"]; hasLegacy {
 		t.Fatalf("legacy memorySearch not migrated")
@@ -260,8 +263,8 @@ func TestPreBootPatchesAndUnknownFieldPreservation(t *testing.T) {
 	if _, hasProto := memSearch["__proto__"]; hasProto {
 		t.Fatalf("unsafe key leaked into memory.search")
 	}
-	if memSearch["enabled"] != true {
-		t.Fatalf("expected migrated memory.search enabled=true, got %v", memSearch)
+	if !sysconfig.JSONEqual(memSearch, PlatformOpenAIEmbeddingMemorySearch("octogee-alice-coach", env)) {
+		t.Fatalf("expected the platform memory search in place of the agent's own, got %v", memSearch)
 	}
 	bob := list[2].(map[string]any)
 	bobSearch := bob["memory"].(map[string]any)["search"].(map[string]any)
@@ -276,8 +279,8 @@ func TestPreBootPatchesAndUnknownFieldPreservation(t *testing.T) {
 		t.Fatalf("agentActivity not removed")
 	}
 	aliceAcct := mm["accounts"].(map[string]any)["alice-coach"].(map[string]any)
-	if aliceAcct["actions"].(map[string]any)["messageWrites"] != false {
-		t.Fatalf("messageWrites migration failed: %v", aliceAcct["actions"])
+	if _, kept := aliceAcct["actions"]; kept || aliceAcct["enabled"] == false {
+		t.Fatalf("shared account outside the allowlist: %v", aliceAcct)
 	}
 	bindings := config["bindings"].([]any)
 	if len(bindings) != 2 {
@@ -298,6 +301,36 @@ func TestPreBootPatchesAndUnknownFieldPreservation(t *testing.T) {
 	}
 	if changed2 {
 		t.Fatalf("expected idempotent second run")
+	}
+}
+
+func TestBuilderRosterUsesClaimEnvironment(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := identity.WriteUserClaim(dir, identity.UserClaimRecord{SchemaVersion: 1, GatewayID: "gw-1", OwnerUID: "uid-alice-123", BuilderSlug: "alice", ClaimedAt: 1}); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{"GATEWAY_CLASS": "isolated", "GATEWAY_RUNTIME_KIND": "gce-vm", "OPENCLAW_DIR": dir, "GATEWAY_ID": "gw-1"}
+	for k, v := range env {
+		t.Setenv(k, v)
+	}
+	input := map[string]any{"id": "octogee-alice-coach", "tools": map[string]any{"profile": "coding"}}
+	check := func(lookup func(string) string, wantOwner bool) {
+		t.Helper()
+		roster := GatewayAgentRoster([]any{input}, "alice", lookup)
+		tools := roster[0].(map[string]any)["tools"].(map[string]any)
+		if wantOwner {
+			if tools["profile"] != "full" {
+				t.Fatalf("owner coach profile: %v", tools)
+			}
+		} else if tools["profile"] == "full" || tools["deny"] == nil {
+			t.Fatalf("unexpected tools without matching claim: %v", tools)
+		}
+	}
+	check(nil, true)
+	env["GATEWAY_ID"] = "gw-2"
+	check(envMapLookup(env), false)
+	if input["tools"].(map[string]any)["profile"] != "coding" {
+		t.Fatal("mutated source agent")
 	}
 }
 
@@ -472,4 +505,234 @@ func TestExecuteDeferMigrationAndFatalAndHeldCandidate(t *testing.T) {
 			t.Fatalf("sanity check")
 		}
 	})
+}
+
+const sharedStartOwner = "abcdefghijklmnopqrstuvwxyz"
+
+func sharedStartConfig() map[string]any {
+	return map[string]any{
+		"agents": map[string]any{"entries": map[string]any{
+			"octogee-alice-coach": map[string]any{
+				"name":                     "Ada (alice)",
+				"workspace":                "/root/customers/alice",
+				"agentDir":                 "/root/agents/octogee-alice-coach/agent",
+				"model":                    "platform-openai/gpt-6.1-terra",
+				"identity":                 map[string]any{"name": "Ada", "emoji": "🦉", "avatar": "/elsewhere/avatar.png"},
+				"sharedUserDir":            "/root/customers/bob",
+				"cwd":                      "/root/customers/bob",
+				"newSessionPermissionMode": "full",
+				"runtime":                  map[string]any{"type": "acp", "acp": map[string]any{"cwd": "/"}},
+				"params":                   map[string]any{"temperature": float64(2)},
+				"subagents":                map[string]any{"allowAgents": []any{"*"}},
+				"skills":                   []any{"anything"},
+				"sandbox":                  map[string]any{"mode": "off"},
+				"memory":                   map[string]any{"search": map[string]any{"extraPaths": []any{"/root/customers/bob"}}},
+				"tools":                    map[string]any{"allow": []any{"exec"}, "deny": []any{"web_fetch"}, "elevated": map[string]any{"enabled": true}},
+			},
+			"octogee-carol-coach": map[string]any{
+				"name":      "Cy (carol)",
+				"workspace": "/root/customers/carol",
+				"cwd":       "/root/customers/carol",
+				"agentDir":  "/root/agents/octogee-carol-coach/agent",
+				"model":     "platform-openai/gpt-6.1-terra",
+				"identity":  map[string]any{"name": "Cy", "emoji": "🐙"},
+				"tools":     map[string]any{"deny": []any{"exec"}},
+			},
+		}},
+		"channels": map[string]any{"mattermost": map[string]any{"accounts": map[string]any{
+			"alice-coach": map[string]any{
+				"botToken":           map[string]any{"source": "exec", "provider": "gcp-secret-manager", "id": "mm-bot-alice-coach"},
+				"baseUrl":            "http://mattermost:8065",
+				"dmPolicy":           "open",
+				"groupPolicy":        "open",
+				"threadSessionScope": "channel",
+				"commands":           map[string]any{"native": false},
+				"allowFrom":          []any{sharedStartOwner, "*"},
+				"groupAllowFrom":     []any{sharedStartOwner},
+				"network":            map[string]any{"dangerouslyAllowPrivateNetwork": true},
+			},
+			"bob-coach": map[string]any{
+				"botToken":           map[string]any{"source": "exec", "provider": "gcp-secret-manager", "id": "mm-bot-bob-coach"},
+				"baseUrl":            "http://mattermost:8065",
+				"dmPolicy":           "disabled",
+				"groupPolicy":        "open",
+				"threadSessionScope": "channel",
+				"commands":           map[string]any{"native": false},
+				"allowFrom":          []any{"*"},
+				"groupAllowFrom":     []any{"*"},
+			},
+			"dave-coach": map[string]any{
+				"botToken": map[string]any{"source": "exec", "provider": "gcp-secret-manager", "id": "mm-bot-dave-coach"},
+				"baseUrl":  "http://mattermost:8065",
+				"chatmode": "onmessage",
+			},
+			"carol-coach": map[string]any{
+				"botToken":           map[string]any{"source": "exec", "provider": "gcp-secret-manager", "id": "mm-bot-carol-coach"},
+				"baseUrl":            "http://mattermost:8065",
+				"dmPolicy":           "disabled",
+				"groupPolicy":        "open",
+				"threadSessionScope": "channel",
+				"commands":           map[string]any{"native": false},
+				"allowFrom":          []any{"zyxwvutsrqponmlkjihgfedcba"},
+				"groupAllowFrom":     []any{"zyxwvutsrqponmlkjihgfedcba"},
+				"chatmode":           "onmessage",
+			},
+		}}},
+	}
+}
+
+func TestSharedStartStripsFieldsOutsideTheActivationAllowlist(t *testing.T) {
+	config := sharedStartConfig()
+	carol := sysconfig.CloneValue(sharedStartConfig()["agents"].(map[string]any)["entries"].(map[string]any)["octogee-carol-coach"])
+	carolAccount := sysconfig.CloneValue(sharedStartConfig()["channels"].(map[string]any)["mattermost"].(map[string]any)["accounts"].(map[string]any)["carol-coach"])
+	var logs []string
+	lookup := envMapLookup(map[string]string{"GATEWAY_CLASS": "shared"})
+	if _, err := ApplyPreBootPatches(config, lookup, func(m string) { logs = append(logs, m) }, PatchOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	entries := config["agents"].(map[string]any)["entries"].(map[string]any)
+	alice := entries["octogee-alice-coach"].(map[string]any)
+	want := map[string]any{
+		"name":      "Ada (alice)",
+		"workspace": "/root/customers/alice",
+		"agentDir":  "/root/agents/octogee-alice-coach/agent",
+		"model":     "platform-openai/gpt-6.1-terra",
+		"identity":  map[string]any{"name": "Ada", "emoji": "🦉"},
+		"tools":     map[string]any{"allow": []any{"exec"}, "deny": []any{"web_fetch"}, "elevated": map[string]any{"enabled": true}},
+	}
+	if !sysconfig.JSONEqual(alice, want) {
+		t.Fatalf("alice entry = %#v", alice)
+	}
+	if !sysconfig.JSONEqual(entries["octogee-carol-coach"], carol) {
+		t.Fatalf("carol entry changed: %#v", entries["octogee-carol-coach"])
+	}
+	accounts := config["channels"].(map[string]any)["mattermost"].(map[string]any)["accounts"].(map[string]any)
+	aliceAccount := accounts["alice-coach"].(map[string]any)
+	if aliceAccount["dmPolicy"] != "disabled" || !sysconfig.JSONEqual(aliceAccount["allowFrom"], []any{sharedStartOwner}) || aliceAccount["network"] != nil {
+		t.Fatalf("alice account = %#v", aliceAccount)
+	}
+	bobAccount := accounts["bob-coach"].(map[string]any)
+	if bobAccount["dmPolicy"] != "disabled" || bobAccount["groupPolicy"] != "disabled" || bobAccount["allowFrom"] != nil || bobAccount["groupAllowFrom"] != nil {
+		t.Fatalf("bob account = %#v", bobAccount)
+	}
+	if dave := accounts["dave-coach"].(map[string]any); dave["groupPolicy"] != "disabled" || dave["botToken"] == nil {
+		t.Fatalf("dave account = %#v", dave)
+	}
+	if !sysconfig.JSONEqual(accounts["carol-coach"], carolAccount) {
+		t.Fatalf("carol account changed: %#v", accounts["carol-coach"])
+	}
+	joined := strings.Join(logs, "\n")
+	for _, name := range []string{"sharedUserDir", "identity.avatar", "runtime", "memory", "network", "disabled Mattermost account bob-coach"} {
+		if !strings.Contains(joined, name) {
+			t.Fatalf("logs %q lack %q", joined, name)
+		}
+	}
+	for _, value := range []string{"/root/customers/bob", "/elsewhere", "dangerouslyAllowPrivateNetwork", "anything"} {
+		if strings.Contains(joined, value) {
+			t.Fatalf("logs %q carry the value %q", joined, value)
+		}
+	}
+
+	settled := sysconfig.CloneValue(config)
+	changed, err := ApplyPreBootPatches(config, lookup, func(string) {}, PatchOptions{})
+	if err != nil || changed || !sysconfig.JSONEqual(config, settled) {
+		t.Fatalf("second start changed=%v err=%v", changed, err)
+	}
+}
+
+func TestSharedStartDisabledAccountServesAgainAfterTheMountWritesItsAllowlists(t *testing.T) {
+	config := sharedStartConfig()
+	lookup := envMapLookup(map[string]string{"GATEWAY_CLASS": "shared"})
+	ApplySharedGatewayAllowlistPatch(config, lookup, nil)
+	accounts := config["channels"].(map[string]any)["mattermost"].(map[string]any)["accounts"].(map[string]any)
+	bob := accounts["bob-coach"].(map[string]any)
+	maps.Copy(bob, map[string]any{"groupPolicy": "open", "allowFrom": []any{sharedStartOwner}, "groupAllowFrom": []any{sharedStartOwner}})
+	ApplySharedGatewayAllowlistPatch(config, lookup, nil)
+	bob = accounts["bob-coach"].(map[string]any)
+	if bob["groupPolicy"] != "open" || bob["enabled"] != nil || !sysconfig.JSONEqual(bob["allowFrom"], []any{sharedStartOwner}) {
+		t.Fatalf("bob account after the mount = %#v", bob)
+	}
+}
+
+func TestSharedRestartKeepsOnlyMatchingOwnerListsThroughBothPolicyPasses(t *testing.T) {
+	lookup := envMapLookup(map[string]string{"GATEWAY_CLASS": "shared"})
+	owner := []any{sharedStartOwner}
+	for _, tc := range []struct {
+		name       string
+		group      []any
+		dm, policy string
+		keep       bool
+	}{
+		{"mounted", owner, "disabled", "open", true},
+		{"disabled", owner, "disabled", "disabled", true},
+		{"missing", nil, "disabled", "open", false},
+		{"different", []any{"zyxwvutsrqponmlkjihgfedcba"}, "disabled", "open", false},
+		{"wildcard", []any{"*"}, "disabled", "open", false},
+		{"multiple", []any{sharedStartOwner, sharedStartOwner}, "disabled", "open", false},
+		{"open DMs", owner, "open", "open", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := map[string]any{"dmPolicy": tc.dm, "groupPolicy": tc.policy, "allowFrom": owner, "groupAllowFrom": tc.group}
+			accounts := map[string]any{"alice-coach": account}
+			config := map[string]any{
+				"agents":   map[string]any{"list": []any{map[string]any{"id": "octogee-alice-coach"}}},
+				"channels": map[string]any{"mattermost": map[string]any{"accounts": accounts}},
+			}
+			// Gateway boot projects the class policy both before and after preboot.
+			for pass := range 2 {
+				if _, err := sysconfig.ReconcilePlatformInvariants(config, lookup); err != nil {
+					t.Fatal(err)
+				}
+				if pass == 0 {
+					ApplySharedGatewayAllowlistPatch(config, lookup, nil)
+				}
+			}
+			got := accounts["alice-coach"].(map[string]any)
+			if got["dmPolicy"] != "disabled" {
+				t.Fatal("direct messages enabled")
+			}
+			if tc.keep {
+				if got["groupPolicy"] != tc.policy || !sysconfig.JSONEqual(got["allowFrom"], owner) || !sysconfig.JSONEqual(got["groupAllowFrom"], owner) {
+					t.Fatalf("owner policy lost: %#v", got)
+				}
+			} else if got["groupPolicy"] != "disabled" || got["allowFrom"] != nil || got["groupAllowFrom"] != nil {
+				t.Fatalf("untrusted policy survived: %#v", got)
+			}
+		})
+	}
+}
+
+func TestSharedStartLeavesAnIsolatedGatewayConfigUntouched(t *testing.T) {
+	config := sharedStartConfig()
+	if ApplySharedGatewayAllowlistPatch(config, envMapLookup(map[string]string{"GATEWAY_CLASS": "isolated"}), nil) {
+		t.Fatal("isolated gateway config reported a change")
+	}
+	if !sysconfig.JSONEqual(config, sharedStartConfig()) {
+		t.Fatalf("isolated gateway config changed: %#v", config)
+	}
+}
+
+func TestMemorySearchSchemaPatchMigratesLegacyMemorySearch(t *testing.T) {
+	agent := map[string]any{"id": "octogee-alice-coach", "memorySearch": map[string]any{"enabled": true, "__proto__": "bad"}}
+	config := map[string]any{"agents": map[string]any{"list": []any{agent}}}
+	if !ApplyMemorySearchSchemaPatch(config, nil) {
+		t.Fatal("legacy memorySearch not migrated")
+	}
+	if _, legacy := agent["memorySearch"]; legacy {
+		t.Fatal("legacy memorySearch kept")
+	}
+	if search := agent["memory"].(map[string]any)["search"].(map[string]any); search["enabled"] != true || search["__proto__"] != nil {
+		t.Fatalf("memory.search = %v", search)
+	}
+}
+
+func TestMattermostPreBootPatchesMigrateAccountMessageWrites(t *testing.T) {
+	account := map[string]any{"actions": map[string]any{"messages": false}}
+	config := map[string]any{"channels": map[string]any{"mattermost": map[string]any{"accounts": map[string]any{"alice-coach": account}}}}
+	if _, err := ApplyMattermostPreBootPatches(config, envMapLookup(nil), nil); err != nil {
+		t.Fatal(err)
+	}
+	if account["actions"].(map[string]any)["messageWrites"] != false {
+		t.Fatalf("messageWrites migration failed: %v", account["actions"])
+	}
 }

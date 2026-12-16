@@ -10,7 +10,10 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/loops"
 )
+
+func failureErr(_ bool, err error) error { return err }
 
 func testStallObserver(t *testing.T, db *platformstate.Store) {
 	ctx := t.Context()
@@ -36,7 +39,7 @@ func testStallObserver(t *testing.T, db *platformstate.Store) {
 		return *op
 	}
 	for i := 1; i <= 3; i++ {
-		if e := d.operationTick(ctx); e == nil || !strings.Contains(e.Error(), "guest provider unavailable") {
+		if e := d.operationTick(ctx); e == nil || !strings.Contains(e.Error(), "guest provider unavailable") || !loops.IsRetrying(e) {
 			t.Fatal("worker did not retry")
 		}
 		op := read()
@@ -97,10 +100,23 @@ func testStallObserver(t *testing.T, db *platformstate.Store) {
 	if strings.Contains(metrics.Render(), `operation_id="failing-prewarm"`) {
 		t.Fatal("stale stall metric")
 	}
-	check(d.recordFailure(ctx, op, now, errors.New("stale")))
+	check(failureErr(d.recordFailure(ctx, op, now, errors.New("stale"))))
 	if read().Revision != resumed.Revision {
 		t.Fatal("stale attempt overwrote a resumed claim")
 	}
+
+	t.Run("terminal failure is not a retry", func(t *testing.T) {
+		const id = "conflicting-add"
+		check(db.Journal.CreateOperation(ctx, rec{"id": id, "kind": "add-gateway", "status": "pending", "createdAt": now, "createdBy": "fixture", "steps": []any{}, "input": rec{"gatewayId": "gw-conflict"}}))
+		defer func() { check(db.Journal.DeleteOperation(ctx, id)) }()
+		o, e := db.Journal.GetOperation(ctx, id)
+		check(e)
+		retrying, e := d.recordFailure(ctx, *o, now, errGatewayConflict)
+		check(e)
+		if o, e = db.Journal.GetOperation(ctx, id); e != nil || retrying || o.Status != "failed" {
+			t.Fatalf("terminal failure: retrying=%v status=%s err=%v", retrying, o.Status, e)
+		}
+	})
 
 	t.Run("readiness", func(t *testing.T) {
 		const id = "waiting-roster"
@@ -114,7 +130,7 @@ func testStallObserver(t *testing.T, db *platformstate.Store) {
 		// Reproduce an older controller: the same error text without
 		// typed readiness sentinels received the regular failure schedule.
 		for i, cause := range []error{errMovePodNotReady, errMovePodNotReady, errMoveRosterMounting, errMoveRosterMounting, errMoveRosterMounting} {
-			check(d.recordFailure(ctx, read(), now, errors.New(cause.Error())))
+			check(failureErr(d.recordFailure(ctx, read(), now, errors.New(cause.Error()))))
 			o := read()
 			wait := []int64{30000, 120000, 30000, 120000, 480000}[i]
 			if *o.NextAttemptAt-now != wait {
@@ -151,7 +167,7 @@ func testStallObserver(t *testing.T, db *platformstate.Store) {
 		onset := now
 		for i := 0; i < 60; i++ {
 			now += 30000
-			check(d.recordFailure(ctx, read(), now, errMoveRosterMounting))
+			check(failureErr(d.recordFailure(ctx, read(), now, errMoveRosterMounting)))
 			op := read()
 			if *op.NextAttemptAt != now+30000 || repeatedFailures(op).stalled != onset || len(op.AttemptHistory) > 20 {
 				t.Fatalf("lost stall onset or cap at %d", i)
@@ -162,13 +178,35 @@ func testStallObserver(t *testing.T, db *platformstate.Store) {
 			t.Fatal("permanent readiness failure never parked")
 		}
 	})
+	t.Run("private-coach", func(t *testing.T) {
+		const id = "waiting-coach"
+		check(db.Journal.CreateOperation(ctx, rec{"id": id, "kind": "migrate-user", "status": "pending", "createdAt": now, "createdBy": "fixture", "steps": []any{}, "input": rec{"fromGatewayId": "shared-a", "toGatewayId": "gw-iso"}}))
+		defer func() { check(db.Journal.DeleteOperation(ctx, id)) }()
+		for i := 0; i < 3; i++ {
+			now += 30000
+			op, err := db.Journal.GetOperation(ctx, id)
+			check(err)
+			check(failureErr(d.recordFailure(ctx, *op, now, errPrivateCoachPending)))
+			check(d.observeStalls(ctx, metrics))
+			if strings.Contains(metrics.Render(), `operation_id="waiting-coach"`) != (i == 2) {
+				t.Fatal("unexpected stall visibility", i)
+			}
+		}
+		now += stallInterval
+		check(d.observeStalls(ctx, metrics))
+		op, err := db.Journal.GetOperation(ctx, id)
+		check(err)
+		if op.StallPark == nil {
+			t.Fatal("permanent private Coach wait never parked")
+		}
+	})
 	const move = "held-move"
 	check(db.Journal.CreateOperation(ctx, rec{"id": move, "kind": "migrate-user", "status": "running", "startedAt": now, "createdAt": now, "createdBy": "fixture", "steps": []any{}, "attempts": 2, "schedulerHandoff": rec{"migrationId": "original"}, "output": rec{"sharedMoveVersion": "1", "identity": "original"}}))
 	defer func() { check(db.Journal.DeleteOperation(ctx, move)) }()
 	for i := 0; i < 22; i++ {
 		x, e := db.Journal.GetOperation(ctx, move)
 		check(e)
-		check(d.recordFailure(ctx, *x, now, errors.New("private upstream failure")))
+		check(failureErr(d.recordFailure(ctx, *x, now, errors.New("private upstream failure"))))
 		x, e = db.Journal.GetOperation(ctx, move)
 		check(e)
 		if x.Attempts == nil || *x.Attempts != 2 || x.Output["identity"] != "original" || x.SchedulerHandoff["migrationId"] != "original" || len(x.AttemptHistory) != 0 || x.NextAttemptAt == nil {
@@ -187,7 +225,7 @@ func testStallObserver(t *testing.T, db *platformstate.Store) {
 
 func TestReadinessPollingScope(t *testing.T) {
 	op := platformstate.OperationRecord{Kind: "migrate-user", Status: "pending"}
-	for _, cause := range []error{errMovePodNotReady, errMoveRosterMounting} {
+	for _, cause := range []error{errMovePodNotReady, errMoveRosterMounting, errPrivateCoachPending} {
 		if !quickReadinessPoll(op, cause) || quickReadinessPoll(op, errors.New(cause.Error())) {
 			t.Fatal("expected sentinel classification")
 		}

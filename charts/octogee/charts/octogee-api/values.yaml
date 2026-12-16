@@ -49,6 +49,7 @@ internalProxySigningKeySecretKey: "signing-key"
 productEventsWebhookUrl: ""
 productEventsTestNamespace: ""
 productEventsTestClusterIP: ""
+productEventsProdClusterIP: ""
 productModelAccessUrl: ""
 productFeatureFlagsUrl: ""
 productSizingKeysUrl: ""
@@ -212,7 +213,7 @@ secrets:
 resources:
   requests:
     cpu: 100m
-    memory: 256Mi
+    memory: 128Mi
     ephemeral-storage: 256Mi
   limits:
     cpu: 500m

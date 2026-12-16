@@ -151,6 +151,9 @@ func (r *sourceRepair) advance(ctx context.Context) error {
 	if e != nil {
 		return e
 	}
+	if released, e := r.releaseUntouchedReplacedPod(ctx, w); released || e != nil {
+		return e
+	}
 	r.pod = w.pod.Metadata
 	if e = r.check(ctx); e != nil {
 		return e
@@ -234,12 +237,12 @@ func (r *sourceRepair) advance(ctx context.Context) error {
 func (r *sourceRepair) finish(ctx context.Context, w recoveryWorkload, proof recoveryMap) error {
 	return r.transaction(ctx, func(tx *platformstate.Store, root *platformstate.GatewayRoot) error {
 		now := r.d.now().UnixMilli()
-		note := "Stopped-source PostgreSQL repair"
+		note := sourceRepairNote
 		release, e := tx.Gateways.AppendRelease(ctx, platformstate.AppendGatewayReleaseInput{GatewayID: r.gw, ExpectedLatestRelease: root.LatestRelease, CreatedAt: now, CreatedBy: r.op.ID, SourceRelease: root.LiveRelease, Note: &note, Payload: r.payload, PayloadHash: helm.CanonicalFingerprint(r.payload), Activate: true, UpdatedBy: r.op.ID})
 		if e != nil {
 			return e
 		}
-		id, e := tx.Journal.EnqueueOperation(ctx, recoveryMap{"kind": "rollout", "status": "pending", "origin": "operator", "createdBy": r.op.ID, "createdAt": now, "gatewayId": r.gw, "input": recoveryMap{"gatewayId": r.gw, "targetRelease": release, "imageTag": r.payload["imageTag"]}, "steps": []any{}})
+		id, e := tx.Journal.EnqueueOperation(ctx, recoveryMap{"kind": "rollout", "status": "pending", "origin": "operator", "createdBy": r.op.ID, "createdAt": now, "gatewayId": r.gw, "input": recoveryMap{"gatewayId": r.gw, "targetRelease": release, "imageTag": r.payload["imageTag"], "imageRepository": r.payload["imageRepository"]}, "steps": []any{}})
 		if e != nil {
 			return e
 		}
@@ -264,6 +267,12 @@ func (r *sourceRepair) checkResumed(dep kube.K8sObject, receipt recoveryMap) err
 func (r *sourceRepair) resume(ctx context.Context, receipt recoveryMap) error {
 	if e := r.check(ctx); e != nil {
 		return e
+	}
+	// Updating the Deployment template would replace the only writer.
+	// The running installation is already pinned on the pod and both
+	// controllers. Leave it paused until the draining source is retired.
+	if drainingRepairInput(r.input) {
+		return r.settleDraining(ctx)
 	}
 	path, e := kube.ResourcePath("apps/v1", "Deployment", r.d.namespace, "octogee-gateway-"+r.gw)
 	if e != nil {
@@ -349,4 +358,83 @@ func (r *sourceRepair) replaceFailed(ctx context.Context, w recoveryWorkload) er
 		next := recoveryMap{"gatewayId": r.gw, "kind": "source-recovery", "phase": "dispatched", "startedAt": now, "attemptId": r.op.ID, "auditId": r.op.ID, "doctor": recoveryMap{"requestId": r.op.ID}, "target": nextTarget}
 		return tx.Gateways.CompareAndSetRuntimeRestartFence(ctx, r.gw, f, next)
 	})
+}
+
+const errSourcePodReplaced = "source recovery pod was replaced before its doctor ran; the original images are restored; request a new recovery"
+
+var errSourceDoctorStarted = &readableFact{"source recovery pod was replaced after its doctor started; agent stores may already use the repaired schema, so the original images cannot return and an operator must decide"}
+
+func (r *sourceRepair) replacedPodFence(ctx context.Context, w recoveryWorkload) (recoveryMap, error) {
+	var fence recoveryMap
+	e := r.d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "shared-source.replaced", ReadOnly: true}, func(tx *platformstate.Store) error {
+		op, e := tx.Journal.GetOperation(ctx, r.op.ID)
+		if e != nil || op == nil || op.Revision != r.op.Revision || op.Status != "running" {
+			return e
+		}
+		root, e := tx.Gateways.GetRoot(ctx, r.gw)
+		if e != nil || root == nil {
+			return e
+		}
+		f := root.RuntimeRestartFence
+		target := nestedMap(f, "target")
+		if root.GatewayClass == "shared" && f["kind"] == "source-recovery" && f["attemptId"] == r.op.ID && f["gatewayId"] == r.gw &&
+			textField(target, "podUid") != "" && target["podUid"] != w.pod.Metadata.UID && sourcerecovery.Same(target["workload"], w.identity()) {
+			fence = f
+		}
+		return nil
+	})
+	return fence, e
+}
+
+func (r *sourceRepair) releaseUntouchedReplacedPod(ctx context.Context, w recoveryWorkload) (bool, error) {
+	f, e := r.replacedPodFence(ctx, w)
+	if e != nil || f == nil {
+		return false, e
+	}
+	if len(nestedMap(f, "doctor")) != 1 {
+		return true, errSourceDoctorStarted
+	}
+	original := nestedMap(nestedMap(f, "target"), "originalImages")
+	items := []struct {
+		kind     string
+		obj      kube.K8sObject
+		template bool
+	}{{"replicaset", w.rs, true}, {"deployment", w.dep, true}, {"pod", w.pod, false}}
+	if w.dep.Spec["paused"] == true {
+		for _, it := range items {
+			changes, e := recoveryPatch(it.obj, it.template, r.images, original)
+			if e != nil {
+				return true, e
+			}
+			if len(changes) > 0 {
+				return true, r.patchReplaced(ctx, w, f, it.kind, it.obj, changes)
+			}
+		}
+		return true, r.patchReplaced(ctx, w, f, "deployment", w.dep, []recoveryMap{{"op": "replace", "path": "/spec/paused", "value": false}})
+	}
+	for _, it := range items {
+		images, _, e := recoveryContainers(it.obj, it.template)
+		if e != nil || !sourcerecovery.Same(images, original) {
+			return false, nil
+		}
+	}
+	e = r.d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "shared-source.release"}, func(tx *platformstate.Store) error {
+		if e := tx.Gateways.CompareAndSetRuntimeRestartFence(ctx, r.gw, f, nil); e != nil {
+			return e
+		}
+		now := r.d.now().UnixMilli()
+		return tx.Journal.PatchOperation(ctx, r.op.ID, recoveryMap{"status": "failed", "completedAt": now, "lastProgressAt": now, "nextAttemptAt": platformstate.Clear, "error": errSourcePodReplaced}, opFence(r.op))
+	})
+	return true, e
+}
+
+func (r *sourceRepair) patchReplaced(ctx context.Context, w recoveryWorkload, fence recoveryMap, kind string, obj kube.K8sObject, changes []recoveryMap) error {
+	current, e := r.replacedPodFence(ctx, w)
+	if e != nil {
+		return e
+	}
+	if !sourcerecovery.Same(current, fence) {
+		return sourcerecovery.ErrConflict
+	}
+	return r.patchObject(ctx, kind, obj, changes)
 }

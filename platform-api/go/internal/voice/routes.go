@@ -13,6 +13,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/servicelogger"
+	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/publicroutes"
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/server"
@@ -266,9 +267,7 @@ func NewPublicVoiceHandler(deps VoiceRoutesDeps) http.Handler {
 			return
 		}
 		name, _ := body["name"].(string)
-		if len(name) > voicePreviewNameMax {
-			name = name[:voicePreviewNameMax]
-		}
+		name = jstext.Truncate(name, voicePreviewNameMax)
 		wav, err := deps.Catalog.Preview(r.Context(), v, name)
 		if err != nil {
 			var catErr *VoiceCatalogError
@@ -292,7 +291,7 @@ func NewPublicVoiceHandler(deps VoiceRoutesDeps) http.Handler {
 		if lim != nil {
 			h = lim.Middleware("user", h)
 		}
-		return middleware.RequireAuthenticatedUser(deps.VerifyToken, h)
+		return middleware.LimitAuthenticationFailures(middleware.RequireAuthenticatedUser(deps.VerifyToken, h))
 	}
 	mux.Handle("GET /context/{channelId}", wrap(nil, contextHandler))
 	mux.Handle("POST /ticket", wrap(deps.TicketLimiter, ticketHandler))

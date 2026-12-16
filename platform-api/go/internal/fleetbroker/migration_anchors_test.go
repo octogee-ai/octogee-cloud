@@ -15,10 +15,14 @@ import (
 	"github.com/octogee-ai/octogee-cloud/platform-api/go/internal/middleware"
 )
 
+const migrationOwnerMMID = "abcdefghijklmnopqrstuvwxyz"
+
 func migrationFixture() (*anchorFixture, middleware.BoundTenant, middleware.BoundTenant) {
 	store, src := snapshotFixture()
 	src.GatewayID, src.PodName = "shared-a", "octogee-gateway-shared-a-0"
 	store.users["u1"].Gateway.GatewayID = src.GatewayID
+	owner := migrationOwnerMMID
+	store.users["u1"].MattermostUserID = &owner
 	store.assignments = map[string][]platformstate.GatewayAssignment{"shared-a": {{GatewayID: src.GatewayID, UID: "u1", Slug: "alice", Epoch: 2}}}
 	store.roots = map[string]*platformstate.GatewayRoot{"shared-a": {GatewayID: "shared-a", GatewayClass: "shared", DesiredStatus: "running", LatestRelease: 1, DesiredRelease: 1}}
 	store.fleet = map[string]*platformstate.FleetRegistryRecord{"shared-a": {GatewayID: "shared-a", Lifecycle: "serving", Release: 1}}
@@ -130,6 +134,7 @@ func postgresHandoff(t *testing.T, scenario string) (*PlatformStateFleetStore, m
 		}
 		return tx.Users.SetGatewayMirror(ctx, "u1", recoveryObject{"gatewayId": src.GatewayID, "gatewayAssignedAt": int64(3)}, nil)
 	}))
+	check(db.Users.Patch(ctx, "u1", recoveryObject{"mattermostUserId": migrationOwnerMMID}, nil))
 	check(db.Users.SetFence(ctx, "u1", "migration", f.users["u1"].Fences.Migration, nil))
 	row := f.rows[0]
 	row.GatewayID = &src.GatewayID
@@ -179,7 +184,7 @@ func TestPostgresProvisionerMigrationAnchors(t *testing.T) {
 	result := anchorCall(t, store, dst, read, 200)
 	m := asObject(result["migration"])
 	if !sameRecoveryValue(m, recoveryObject{"migrationId": "mig-test", "claimStartedAt": 800000, "sourceGatewayId": "shared-a", "sourceEpoch": 2}) ||
-		!sameRecoveryValue(result["assignment"], recoveryObject{"uid": "u1", "epoch": 2, "state": "quiescing"}) || result["sharedToShared"] != true ||
+		!sameRecoveryValue(result["assignment"], recoveryObject{"uid": "u1", "epoch": 2, "state": "quiescing"}) || result["sharedToShared"] != true || result["mattermostUserId"] != migrationOwnerMMID ||
 		!sameRecoveryValue(result["anchors"], []any{anchorWire(row), anchorWire(project)}) {
 		t.Fatal(result)
 	}
@@ -189,7 +194,7 @@ func TestPostgresProvisionerMigrationAnchors(t *testing.T) {
 			t.Fatal(receipt)
 		}
 	}
-	if !sameRecoveryValue(current["migration"], m) || current["sharedToShared"] != nil {
+	if !sameRecoveryValue(current["migration"], m) || current["sharedToShared"] != nil || current["mattermostUserId"] != nil {
 		t.Fatal(current)
 	}
 	report := recoveryObject{"uid": "u1", "migration": m, "assignmentEpoch": 2, "assignmentState": "quiescing", "anchors": []any{anchorWire(row)}, "configuredAgentIds": []string{row.AgentID}}
@@ -213,6 +218,21 @@ func TestPostgresProvisionerMigrationAnchors(t *testing.T) {
 	anchorCall(t, store, dst, read, 403)
 	anchorCall(t, store, src, recoveryObject{"uid": "u1"}, 403)
 }
+func TestSharedMigrationOwnerFromUserRecord(t *testing.T) {
+	f, _, dst := migrationFixture()
+	read := recoveryObject{"migrationId": "mig-test"}
+	if got := anchorCall(t, f, dst, read, 200); got["mattermostUserId"] != migrationOwnerMMID {
+		t.Fatal("missing Shared target owner")
+	}
+	invalid := "*"
+	for _, id := range []*string{nil, &invalid} {
+		f.users["u1"].MattermostUserID = id
+		if got := anchorCall(t, f, dst, read, 200); got["mattermostUserId"] != nil || got["sharedToShared"] != true {
+			t.Fatal("invalid owner identity must be omitted without changing migration authority")
+		}
+	}
+}
+
 func TestMigrationAnchorsBoundToJournal(t *testing.T) {
 	f, src, dst := migrationFixture()
 	read := recoveryObject{"migrationId": "mig-test"}
@@ -262,7 +282,7 @@ func TestMigrationAnchorsBuilderTarget(t *testing.T) {
 	u.ActivationLease = platformstate.UserActivationLease{"leaseId": "lease", "generation": 2, "status": "activating", "sourceGatewayId": src.GatewayID, "targetGatewayId": dst.GatewayID, "sourceAssignmentEpoch": 2}
 	read := recoveryObject{"migrationId": "mig-" + f.operation.ID}
 	got := anchorCall(t, f, dst, read, 200)
-	if got["sharedToShared"] != nil || got["builderToShared"] != nil || asObject(got["migration"])["sourceGatewayId"] != src.GatewayID {
+	if got["mattermostUserId"] != nil || got["sharedToShared"] != nil || got["builderToShared"] != nil || asObject(got["migration"])["sourceGatewayId"] != src.GatewayID {
 		t.Fatal(got)
 	}
 	anchorCall(t, f, dst, recoveryObject{"migration": got["migration"], "anchors": []any{}, "assignmentEpoch": 2, "assignmentState": "quiescing"}, 403)
@@ -286,7 +306,7 @@ func TestMigrationAnchorsIsolatedSource(t *testing.T) {
 		t.Fatal(got)
 	}
 	got = anchorCall(t, f, dst, read, 200)
-	if got["builderToShared"] != true || got["sharedToShared"] != nil {
+	if got["builderToShared"] != true || got["sharedToShared"] != nil || got["mattermostUserId"] != nil {
 		t.Fatal(got)
 	}
 	project := f.rows[0]
@@ -400,5 +420,42 @@ func TestPostgresLeasedBuilderReturn(t *testing.T) {
 		}
 		anchorCall(t, store, dst, read, 403)
 		anchorCall(t, store, dst, report, 403)
+	}
+}
+
+func TestAllocatedBuilderAnchorsFollowCredentialBootstrapGate(t *testing.T) {
+	at, other := int64(2), "u2"
+	for _, tc := range []struct {
+		name   string
+		change func(*platformstate.GatewayRoot, *middleware.BoundTenant)
+		status int
+	}{
+		{"running allocated gateway", func(*platformstate.GatewayRoot, *middleware.BoundTenant) {}, 200},
+		{"retire after set", func(r *platformstate.GatewayRoot, _ *middleware.BoundTenant) { r.RetireAfter = &at }, 403},
+		{"retirement claim set", func(r *platformstate.GatewayRoot, _ *middleware.BoundTenant) {
+			r.RetirementClaim = recoveryObject{"operationId": "retire-1", "version": 1}
+		}, 403},
+		{"paused", func(r *platformstate.GatewayRoot, _ *middleware.BoundTenant) { r.DesiredStatus = "paused" }, 403},
+		{"no pod name", func(_ *platformstate.GatewayRoot, b *middleware.BoundTenant) { b.PodName = "" }, 403},
+		{"pod suffix ending in a dash", func(_ *platformstate.GatewayRoot, b *middleware.BoundTenant) { b.PodName += "-" }, 403},
+		{"another owner", func(r *platformstate.GatewayRoot, _ *middleware.BoundTenant) { r.OwnerUID = &other }, 403},
+	} {
+		for route, migrationID := range map[string]string{"own anchors": "", "source migration": "mig-test"} {
+			t.Run(tc.name+"/"+route, func(t *testing.T) {
+				f, src, _ := migrationFixture()
+				user, root := f.users["u1"], f.roots[src.GatewayID]
+				root.GatewayClass, root.OwnerUID, root.BuilderSlug, root.LiveRelease = "isolated", &user.UID, user.Slug, &root.DesiredRelease
+				root.Allocation = &platformstate.IsolatedGatewayAllocation{Kind: "disposable-builder", LeaseID: "lease", Generation: 2, ClaimedByUID: user.UID}
+				a := &f.assignments[src.GatewayID][0]
+				a.State, a.UpdatedByOperationID = "serving", nil
+				user.Fences.Migration["state"] = "preparing"
+				tc.change(root, &src)
+				read := recoveryObject{"uid": user.UID}
+				if migrationID != "" {
+					read["migrationId"] = migrationID
+				}
+				anchorCall(t, f, src, read, tc.status)
+			})
+		}
 	}
 }

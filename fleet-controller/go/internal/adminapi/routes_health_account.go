@@ -1031,7 +1031,7 @@ func handleRevertToShared(store *platformstate.Store, now func() time.Time) http
 				name  string
 				value map[string]any
 			}{
-				{"restoreFence", f.RestoreFence}, {"sourceTransferFence", f.SourceTransferFence}, {"computerRecovery", f.ComputerRecovery},
+				{"restoreFence", f.RestoreFence}, {"computerRecovery", f.ComputerRecovery},
 				{"migration", f.Migration}, {"pendingNativeSchedulerRetirement", f.PendingNativeSchedulerRetirement}, {"runtimeReset", f.RuntimeReset},
 			} {
 				if fence.value == nil {

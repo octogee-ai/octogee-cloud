@@ -163,7 +163,7 @@ func (r *retirement) check(ctx context.Context, tx *platformstate.Store, op plat
 		if err != nil {
 			return err
 		}
-		if owner == nil || owner.UID != uid || value(owner.Slug) != value(root.BuilderSlug) || owner.Fences.ComputerRecovery != nil || owner.Fences.SourceTransferFence != nil || owner.Fences.RestoreFence != nil || owner.Fences.RuntimeReset != nil || owner.Fences.Migration != nil {
+		if owner == nil || owner.UID != uid || value(owner.Slug) != value(root.BuilderSlug) || owner.Fences.ComputerRecovery != nil || owner.Fences.RestoreFence != nil || owner.Fences.RuntimeResetPending() || owner.Fences.Migration != nil {
 			return invalid("owner")
 		}
 		if r.user != nil && (value(owner.AgentStoreShardID) != value(r.user.AgentStoreShardID) || !reflect.DeepEqual(owner.Home.HomeDisk, r.user.Home.HomeDisk) || !reflect.DeepEqual(owner.Home.HomeArchive, r.user.Home.HomeArchive)) {

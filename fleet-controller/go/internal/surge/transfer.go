@@ -120,6 +120,9 @@ func (c *SurgeRuntimeClient) transferMode(ctx context.Context, in SurgeUserTrans
 	if builder {
 		finish["loadStrategy"] = "expedited"
 		finish["preserveSource"] = true
+		if transfer.OperatorRebind != nil {
+			finish["operatorRebind"] = transfer.OperatorRebind
+		}
 		if mode == "final" {
 			finish["acknowledgeBuilderHandoff"] = true
 		}

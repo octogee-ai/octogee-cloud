@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -490,6 +491,28 @@ func AttachMMWSBridge(deps MMWSProxyDeps, browser *ws.Conn) {
 		}
 	}
 
+	logEnd := func(side string, err error) {
+		mu.Lock()
+		c := closed
+		uid := mmUserID
+		mu.Unlock()
+		if c {
+			return
+		}
+		if uid == "" {
+			uid = "unknown"
+		}
+		var ce *ws.CloseError
+		switch {
+		case errors.As(err, &ce):
+			deps.Log(fmt.Sprintf("[mm-proxy/ws] %s close code=%d reason=%s mmUserId=%s", side, ce.Code, ce.Reason, uid))
+		case errors.Is(err, io.EOF):
+			deps.Log(fmt.Sprintf("[mm-proxy/ws] %s close code=%d reason= mmUserId=%s", side, ws.CloseAbnormalClosure, uid))
+		default:
+			deps.Log(fmt.Sprintf("[mm-proxy/ws] %s error: %v", side, err), "warn")
+		}
+	}
+
 	closeWithReconnect := func(reason string) {
 		mu.Lock()
 		c := closed
@@ -520,6 +543,7 @@ func AttachMMWSBridge(deps MMWSProxyDeps, browser *ws.Conn) {
 		defer cancel()
 		up, err := deps.OpenUpstream(ctx, deps.MMInternalWSURL)
 		if err != nil {
+			deps.Log(fmt.Sprintf("[mm-proxy/ws] upstream error: %v", err), "warn")
 			closeWithReconnect("upstream_dial_failed")
 			return
 		}
@@ -544,6 +568,7 @@ func AttachMMWSBridge(deps MMWSProxyDeps, browser *ws.Conn) {
 
 		for _, f := range pending {
 			if err := up.WriteMessage(f.op, f.data); err != nil {
+				deps.Log(fmt.Sprintf("[mm-proxy/ws] flushOutbox send failed: %v", err), "warn")
 				closeAll()
 				return
 			}
@@ -554,6 +579,7 @@ func AttachMMWSBridge(deps MMWSProxyDeps, browser *ws.Conn) {
 			for {
 				op, data, err := up.ReadMessage()
 				if err != nil {
+					logEnd("upstream", err)
 					return
 				}
 				mu.Lock()
@@ -566,11 +592,14 @@ func AttachMMWSBridge(deps MMWSProxyDeps, browser *ws.Conn) {
 				if op == ws.OpcodeText {
 					if ack := BuildAckIfUserPost(data, uid, deps.Now); ack != nil {
 						if ackBytes, err := json.Marshal(ack); err == nil {
-							_ = browser.WriteText(string(ackBytes))
+							if err := browser.WriteText(string(ackBytes)); err != nil {
+								deps.Log(fmt.Sprintf("[mm-proxy/ws] ack inject failed: %v", err), "warn")
+							}
 						}
 					}
 				}
 				if err := browser.WriteMessage(op, data); err != nil {
+					deps.Log(fmt.Sprintf("[mm-proxy/ws] downstream forward failed: %v", err), "warn")
 					return
 				}
 			}
@@ -584,6 +613,9 @@ func AttachMMWSBridge(deps MMWSProxyDeps, browser *ws.Conn) {
 		var resolved string
 		if token != "" && deps.ResolveMMUserID != nil {
 			id, err := deps.ResolveMMUserID(ctx, token)
+			if err != nil {
+				deps.Log(fmt.Sprintf("[mm-proxy/ws] resolveMmUserId rejected: %v", err), "warn")
+			}
 			if err == nil && id != "" {
 				mu.Lock()
 				if mmUserID == "" {
@@ -627,6 +659,7 @@ func AttachMMWSBridge(deps MMWSProxyDeps, browser *ws.Conn) {
 	for {
 		op, data, err := browser.ReadMessage()
 		if err != nil {
+			logEnd("browser", err)
 			return
 		}
 		isAuth, tok := false, ""
@@ -764,7 +797,7 @@ func activityFrameDecision(parsed map[string]any, expectedKey string) FrameDecis
 		return FrameDecision{Forward: false, Reason: "identity-mismatch"}
 	}
 	if event == "session.message" {
-		if _, ok := payload["message"].(map[string]any); ok {
+		if activityConversationMessage(payload["message"]) != nil {
 			return FrameDecision{Forward: true, Reason: "matched-identity"}
 		}
 		return FrameDecision{Forward: false, Reason: "invalid-payload"}
@@ -791,7 +824,7 @@ func SanitizeActivityFrame(raw string) string {
 	if frame.Event == "session.message" {
 		outPayload := map[string]any{
 			"sessionKey": frame.Payload["sessionKey"],
-			"message":    frame.Payload["message"],
+			"message":    activityConversationMessage(frame.Payload["message"]),
 		}
 		for _, k := range []string{"runId", "messageId", "idempotencyKey", "clientRunId"} {
 			if v, ok := frame.Payload[k].(string); ok && len(v) <= 512 {
@@ -1382,14 +1415,24 @@ func (p *ChatProxy) HandleWSUpgrade(w http.ResponseWriter, r *http.Request) bool
 	urlPath := ApplyGatewayPrefixStrip(r)
 	if urlPath == "/api/v4/websocket" {
 		origin := r.Header.Get("Origin")
+		logOrigin := origin
+		if logOrigin == "" {
+			logOrigin = "(none)"
+		}
 		if !auth.IsAllowedWSOrigin(origin, origin != "", p.cfg.Getenv) {
+			p.cfg.Logger.Warn("[mm-proxy/ws] rejected origin=" + logOrigin)
 			http.Error(w, "Forbidden", http.StatusForbidden)
 			return true
 		}
 		browser, err := ws.Accept(w, r, ws.AcceptOptions{})
 		if err != nil {
+			p.cfg.Logger.Warn(fmt.Sprintf("[mm-proxy/ws] upgrade failed origin=%s: %v", logOrigin, err))
+			if errors.Is(err, ws.ErrInvalidUpgrade) {
+				http.Error(w, "Bad Request", http.StatusBadRequest)
+			}
 			return true
 		}
+		p.cfg.Logger.Info("[mm-proxy/ws] upgrade accepted origin=" + logOrigin)
 		mmWSURL := strings.Replace(strings.TrimRight(p.cfg.MMInternalURL, "/"), "http", "ws", 1) + "/api/v4/websocket"
 		var rosterVerdictFn func(context.Context, string) (rollroster.Verdict, error)
 		if p.cfg.UpgradeGate != nil {
@@ -1422,21 +1465,29 @@ func (p *ChatProxy) handleOpenClawWSUpgrade(w http.ResponseWriter, r *http.Reque
 	origin := r.Header.Get("Origin")
 	if !auth.IsAllowedWSOrigin(origin, origin != "", p.cfg.Getenv) {
 		p.incHandshake("fail:origin-rejected")
+		logOrigin := origin
+		if logOrigin == "" {
+			logOrigin = "(none)"
+		}
+		p.cfg.Logger.Warn("[proxy] OC WS: rejected origin=" + logOrigin)
 		http.Error(w, "Forbidden", http.StatusForbidden)
 		return
 	}
 	m := ocWSPathRe.FindStringSubmatch(urlPath)
 	if len(m) != 2 {
+		p.cfg.Logger.Warn("[proxy] OC WS: no ticket")
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
 	ticket := m[1]
 	if p.cfg.RuntimeBroker == nil {
+		p.cfg.Logger.Error("[proxy] OC WS error: runtime broker unavailable")
 		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	outcome, err := p.cfg.RuntimeBroker.RedeemOpenClawWS(r.Context(), ticket, "openclaw-ws")
 	if err != nil {
+		p.cfg.Logger.Error(fmt.Sprintf("[proxy] OC WS error: %v", err))
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
 	}
@@ -1445,6 +1496,7 @@ func (p *ChatProxy) handleOpenClawWSUpgrade(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if outcome.Kind == "revision-unavailable" {
+		p.cfg.Logger.Warn(fmt.Sprintf("[proxy] OC WS: revision unavailable (%s) — refusing with retryable 503", outcome.Reason))
 		w.Header().Set("Retry-After", "2")
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -1464,6 +1516,7 @@ func (p *ChatProxy) handleOpenClawWSUpgrade(w http.ResponseWriter, r *http.Reque
 		}
 	}
 	if p.cfg.GatewayID == "" || p.cfg.GatewayID != redeemed.GatewayID {
+		p.cfg.Logger.Error("[proxy] OC WS: redeemed gateway does not match the local gateway")
 		http.Error(w, "Forbidden", http.StatusForbidden)
 		return
 	}
@@ -1474,6 +1527,7 @@ func (p *ChatProxy) handleOpenClawWSUpgrade(w http.ResponseWriter, r *http.Reque
 	} else {
 		id, idErr := openclawrpc.GenerateIdentity()
 		if idErr != nil {
+			p.cfg.Logger.Error(fmt.Sprintf("[proxy] OC WS error: %v", idErr))
 			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 			return
 		}
@@ -1491,6 +1545,7 @@ func (p *ChatProxy) handleOpenClawWSUpgrade(w http.ResponseWriter, r *http.Reque
 	}
 	if err != nil {
 		p.incHandshake("fail:upstream")
+		p.cfg.Logger.Warn(fmt.Sprintf("[proxy] OC WS: upstream handshake failed — %v", err))
 		http.Error(w, "Bad Gateway", http.StatusBadGateway)
 		return
 	}
@@ -1502,6 +1557,10 @@ func (p *ChatProxy) handleOpenClawWSUpgrade(w http.ResponseWriter, r *http.Reque
 	browser, err := ws.Accept(w, r, ws.AcceptOptions{})
 	if err != nil {
 		upstream.Terminate()
+		p.cfg.Logger.Warn(fmt.Sprintf("[proxy] OC WS: upgrade failed: %v", err))
+		if errors.Is(err, ws.ErrInvalidUpgrade) {
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+		}
 		return
 	}
 
@@ -1515,6 +1574,22 @@ func (p *ChatProxy) handleOpenClawWSUpgrade(w http.ResponseWriter, r *http.Reque
 	}
 
 	go p.bridgeOpenClawWS(browser, upstream, redeemed, ownerUID, gateState, filterCtx)
+}
+
+const frameDropLogWindow = time.Minute
+
+func drainFilteredCounts(counts map[string]int) string {
+	reasons := make([]string, 0, len(counts))
+	for reason := range counts {
+		reasons = append(reasons, reason)
+	}
+	sort.Strings(reasons)
+	parts := make([]string, 0, len(reasons))
+	for _, reason := range reasons {
+		parts = append(parts, fmt.Sprintf("%s=%d", reason, counts[reason]))
+		delete(counts, reason)
+	}
+	return strings.Join(parts, ",")
 }
 
 func (p *ChatProxy) bridgeOpenClawWS(
@@ -1546,6 +1621,7 @@ func (p *ChatProxy) bridgeOpenClawWS(
 				if err != nil {
 					var be *BrokerError
 					if errors.As(err, &be) && be.Status == 403 {
+						p.cfg.Logger.Info(fmt.Sprintf("[proxy] OC WS: gatewayId changed for uid=%s: %s → not-assigned-here; forcing reconnect", redeemed.UID, redeemed.GatewayID))
 						_ = browser.WriteClose(ws.CloseGoingAway, "gatewayId-changed")
 						cancel()
 						return
@@ -1553,6 +1629,7 @@ func (p *ChatProxy) bridgeOpenClawWS(
 					continue
 				}
 				if found && gwID != "" && gwID != redeemed.GatewayID {
+					p.cfg.Logger.Info(fmt.Sprintf("[proxy] OC WS: gatewayId changed for uid=%s: %s → %s; forcing reconnect", redeemed.UID, redeemed.GatewayID, gwID))
 					_ = browser.WriteClose(ws.CloseGoingAway, "gatewayId-changed")
 					cancel()
 					return
@@ -1572,6 +1649,7 @@ func (p *ChatProxy) bridgeOpenClawWS(
 	go func() {
 		defer wg.Done()
 		defer cancel()
+		var lastInboundDropLog time.Time
 		for {
 			op, data, err := browser.ReadMessage()
 			if err != nil {
@@ -1587,6 +1665,10 @@ func (p *ChatProxy) bridgeOpenClawWS(
 				p.cfg.Metrics.OCWsInboundGateTotal.Inc(map[string]string{"decision": d, "reason": dec.Reason})
 			}
 			if !dec.Accept {
+				if now := time.Now(); now.Sub(lastInboundDropLog) >= frameDropLogWindow {
+					lastInboundDropLog = now
+					p.cfg.Logger.Warn(fmt.Sprintf("[proxy] OC WS: dropped inbound frame uid=%s reason=%s", redeemed.UID, dec.Reason))
+				}
 				continue
 			}
 			if err := upstream.WriteMessage(op, data); err != nil {
@@ -1597,6 +1679,14 @@ func (p *ChatProxy) bridgeOpenClawWS(
 	go func() {
 		defer wg.Done()
 		defer cancel()
+		var lastFilteredLog time.Time
+		filtered := map[string]int{}
+		logFiltered := func() {
+			if len(filtered) > 0 {
+				p.cfg.Logger.Info(fmt.Sprintf("[proxy] OC WS fan-out filtered frames uid=%s window=%dms counts=%s (correct per-user routing, not lost messages)", redeemed.UID, frameDropLogWindow.Milliseconds(), drainFilteredCounts(filtered)))
+			}
+		}
+		defer logFiltered()
 		for {
 			op, data, err := upstream.ReadMessage()
 			if err != nil {
@@ -1624,6 +1714,14 @@ func (p *ChatProxy) bridgeOpenClawWS(
 				p.cfg.Metrics.OCWsFrameFilterTotal.Inc(map[string]string{"decision": d, "reason": dec.Reason})
 			}
 			if !dec.Forward {
+				filtered[dec.Reason]++
+				now := time.Now()
+				if lastFilteredLog.IsZero() {
+					lastFilteredLog = now
+				} else if now.Sub(lastFilteredLog) >= frameDropLogWindow {
+					lastFilteredLog = now
+					logFiltered()
+				}
 				continue
 			}
 			gateState.ObserveOutbound(text)

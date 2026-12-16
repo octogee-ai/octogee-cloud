@@ -14,6 +14,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/octogee-ai/octogee-cloud/core/go/k8sauth"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/productpolicy"
@@ -214,6 +216,31 @@ func RunSweepExpired(ctx context.Context, env map[string]string, storeOverride *
 	return res, nil
 }
 
+// The Helm hook runs while the old controller can still finish its claims.
+// This point-in-time check cannot fence a new claim during the rollout.
+func checkPrewarmUpgrade(ctx context.Context, pool *pgxpool.Pool, schema string) error {
+	table := pgx.Identifier{schema, "operations"}.Sanitize()
+	var exists bool
+	if err := pool.QueryRow(ctx, "SELECT to_regclass($1) IS NOT NULL", table).Scan(&exists); err != nil {
+		return fmt.Errorf("check for Fleet journal: %w", err)
+	}
+	if !exists {
+		return nil // First installation.
+	}
+	// Compare JSON types too. The worker requires the string version.
+	var count int64
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM `+table+`
+		WHERE kind = 'prewarm-gateway' AND status = 'running'
+		  AND input->>'mode' = 'guest-release'
+		  AND output->'retainedVersion' IS DISTINCT FROM to_jsonb($1::text)`, retainedPrewarmVersion).Scan(&count); err != nil {
+		return fmt.Errorf("check running guest-release prewarms: %w", err)
+	}
+	if count != 0 {
+		return fmt.Errorf("incompatible running guest-release prewarms (count=%d). Let the current Fleet controller finish them before retrying the upgrade", count)
+	}
+	return nil
+}
+
 func RunMigratePlatformState(ctx context.Context, env map[string]string) (platformstate.MigrationResult, error) {
 	if env == nil {
 		env = envMapFromOS()
@@ -245,6 +272,9 @@ func RunMigratePlatformState(ctx context.Context, env map[string]string) (platfo
 		if qErr := pool.QueryRow(ctx, query, deploymentTargetID, cutoverSource).Scan(&ok); qErr != nil || ok != 1 {
 			return platformstate.MigrationResult{}, fmt.Errorf("no completed platform state import for %s", deploymentTargetID)
 		}
+	}
+	if err := checkPrewarmUpgrade(ctx, pool, schema); err != nil {
+		return platformstate.MigrationResult{}, err
 	}
 	return platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{
 		Schema:             schema,
@@ -289,7 +319,7 @@ func controllerLog(logger *servicelogger.Logger) func(string) {
 		switch {
 		case strings.HasPrefix(line, "[glm-controller] failed "), strings.HasPrefix(line, "[glm-controller] http server error:"), strings.HasPrefix(line, "[glm-controller] shutdown:"), strings.HasPrefix(line, "record platform release:"), strings.HasPrefix(line, "[leader-election] lease release failed"), strings.HasPrefix(line, "[leader-election] tick error"), strings.HasPrefix(line, "[retire-gateway]"):
 			logger.Error(line)
-		case strings.HasPrefix(line, "[glm-controller] ⚠"), strings.HasPrefix(line, "[glm-controller] provisioning sync interrupted"), strings.HasPrefix(line, "[glm-controller] skipping DB-backed"):
+		case strings.HasPrefix(line, "[glm-controller] ⚠"), strings.HasPrefix(line, "[glm-controller] skipping DB-backed"):
 			logger.Warn(line)
 		default:
 			logger.Info(line)
@@ -506,19 +536,14 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			observer := newDisruptionObserver(deployments, metrics, clusterName, logFn)
 			_ = runner.Register(loops.BackgroundLoopSpec{Name: "disruption-observer", Interval: parsePositiveDurationMs(env, "DISRUPTION_OBSERVER_MS", 15*time.Second), Tick: observer.tick})
 		}
-		placement := &adminapi.ServerDeps{CheckFreshBuilderRelease: deployments.checkFreshBuilderRelease, Metrics: metrics, ReleaseEnvironment: releaseEnv, TestHomeArchiveGrant: env["GATEWAY_TEST_HOME_ARCHIVE_GRANT"], Store: store, ReadSizingKey: readSizingKey, VerifyHome: deployments.verifyHome, Now: nowFn}
-		_ = runner.Register(loops.BackgroundLoopSpec{Name: "activation-placement", Interval: 5 * time.Second, Tick: placement.ReconcilePlacement})
+		sweep := &gitHolderSweep{host: deployments.cleanupGit, live: deployments.liveGitHolders, mode: env["GITEA_GATEWAY_KEY_GC_MODE"], now: nowFn, log: logFn}
 		if provisioning != nil {
-			if k8sClient != nil {
-				sweep := &gitHolderSweep{host: deployments.cleanupGit, service: provisioning, live: deployments.liveGitHolders, mode: env["GITEA_GATEWAY_KEY_GC_MODE"], now: nowFn, log: logFn}
-				_ = runner.Register(loops.BackgroundLoopSpec{Name: "git-key-holders", Interval: time.Minute, Tick: sweep.tick})
-			}
+			sweep.service = provisioning
+		}
+		_ = runner.Register(loops.BackgroundLoopSpec{Name: "git-key-holders", Interval: time.Minute, Tick: sweep.tick})
+		if provisioning != nil {
 			_ = runner.Register(loops.BackgroundLoopSpec{Name: "provisioning-sync", Interval: 5 * time.Second, Tick: func(ctx context.Context) error {
-				err := provisioning.Run(ctx)
-				if err != nil && ctx.Err() == nil {
-					logFn("[glm-controller] provisioning sync interrupted, retrying")
-				}
-				return err
+				return loops.Retrying(provisioning.Run(ctx))
 			}})
 		}
 		recovery := &adminapi.ServerDeps{Store: store, Now: nowFn, StrandedSourceRPC: deployments.strandedSourceRPC}
@@ -552,6 +577,8 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			Name:     "stuck-op-reaper",
 			Interval: defaultReaperInterval,
 			Tick: func(tCtx context.Context) error {
+				deployments.operationsMu.Lock()
+				defer deployments.operationsMu.Unlock()
 				_, rErr := loops.RunStuckOpReaperTick(tCtx, loops.ReaperDeps{
 					Store:  store,
 					Now:    nowFn,

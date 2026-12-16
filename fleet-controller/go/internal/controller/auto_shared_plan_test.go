@@ -7,8 +7,10 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -49,8 +51,12 @@ func testAutomaticShared(t *testing.T, db *platformstate.Store) {
 	check(db.Gateways.CreateAssignment(ctx, row))
 	check(db.Users.Patch(ctx, uid, map[string]any{"gateway": map[string]any{"gatewayId": from, "gatewayAssignedAt": 1}, "openclaw": map[string]any{"status": "complete"}}, nil))
 	check(db.AgentStores.Put(ctx, uid, platformstate.AgentStoreRecord{Kind: "agent", AgentID: "octogee-auto-coach", GatewayID: &row.GatewayID, AssignmentEpoch: &row.Epoch, StoreID: "11111111-0000-0000-0000-000000000001", Schema: "agent_auto", RecordedAt: 1}))
-	id := adminapi.SharedDrainMove(row, to, 0).ID
-	check(db.Journal.CreateOperation(ctx, map[string]any{"id": id, "kind": "migrate-user", "status": "pending", "origin": "automatic", "createdBy": "glm-controller-placement-policy", "createdAt": 1, "inputUid": uid, "gatewayId": to, "input": map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": to, "source": "continuous-placement-policy"}, "steps": []any{}}))
+	move := adminapi.SharedDrainMove(row, to, 0)
+	move.Pair = "" // No paired target on this draining root.
+	_, err := move.Enqueue(ctx, db, now.UnixMilli(), true)
+	check(err)
+	before := enqueueWithParkedReplacement(t, db, move, now.UnixMilli())
+	id := move.ID
 	op, e := db.Journal.GetOperation(ctx, id)
 	check(e)
 	initial, e := migration.ReadMove(ctx, db, *op)
@@ -126,4 +132,70 @@ func testAutomaticShared(t *testing.T, db *platformstate.Store) {
 		t.Fatal("partial Shared claim")
 	}
 	testAutomaticSharedExecution(t, &d, *cur, pods)
+	u, e = db.Users.Get(ctx, uid)
+	check(e)
+	if u.Gateway.GatewayID == from || !reflect.DeepEqual(u.Home.Computer, before.Home.Computer) ||
+		!reflect.DeepEqual(u.Home.HomeDisk, before.Home.HomeDisk) ||
+		!reflect.DeepEqual(u.Fences.PendingNativeSchedulerRetirement, before.Fences.PendingNativeSchedulerRetirement) {
+		t.Fatal("Shared relocation must leave the parked replacement and its original scheduler receipt intact")
+	}
+}
+
+// Shared custody comes from the completed return and the retained disk. An
+// unready replacement cannot be activated, but need not wake for a Shared move.
+func enqueueWithParkedReplacement(t *testing.T, db *platformstate.Store, move adminapi.PlacementMove, now int64) *platformstate.PlatformUserRecord {
+	t.Helper()
+	before := seedParkedReplacement(t, db, move, func() {
+		_, err := move.Enqueue(t.Context(), db, now, false)
+		var denial *adminapi.HTTPRefusalError
+		if !errors.As(err, &denial) || denial.Body["reason"] != "scheduler retirement unconfirmed" {
+			t.Fatalf("missing original return should prevent drain, got %v", err)
+		}
+	})
+	if _, err := move.Enqueue(t.Context(), db, now, false); err != nil {
+		t.Fatal(err)
+	}
+	return before
+}
+
+func seedParkedReplacement(t *testing.T, db *platformstate.Store, move adminapi.PlacementMove, missingReturn func()) *platformstate.PlatformUserRecord {
+	t.Helper()
+	type rec = map[string]any
+	ctx := t.Context()
+	check := func(e error) {
+		t.Helper()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	vm := "gw-parked-" + move.Slug
+	old, diskID, next := "111", "222", "333"
+	if move.Slug != "auto" {
+		old, diskID, next = "1110", "2220", "3330"
+	}
+	prior := "builder-return-" + vm + "-g1"
+	migrationID := "mig-" + prior + ":scheduler:1:claim:3000"
+	receipt := rec{
+		"uid": move.UID, "slug": move.Slug, "returnOperationId": prior, "migrationId": migrationID,
+		"sourceGatewayId": vm, "sharedGatewayId": move.From, "instanceName": "home-" + move.Slug, "instanceId": old, "zone": "zone",
+		"homeDiskId": diskID, "homeDiskSource": "volume", "cutoverCommittedAt": 4000, "completedAt": 5000,
+	}
+	computer := rec{
+		"gatewayId": vm, "instanceName": "home-" + move.Slug, "instanceId": next, "zone": "zone", "parkedAt": 6000,
+		"checkpoint": rec{"outcome": "stale"}, "bootRecovery": detachedRecovery(next, false, nil),
+	}
+	disk := rec{"id": diskID, "source": "volume", "sizeGb": 10}
+	check(db.Users.Patch(ctx, move.UID, rec{"home": rec{"computer": computer, "homeDisk": disk}}, nil))
+	check(db.Users.SetFence(ctx, move.UID, "pendingNativeSchedulerRetirement", receipt, "absent"))
+	before, err := db.Users.Get(ctx, move.UID)
+	check(err)
+	missingReturn()
+	check(db.Journal.CreateOperation(ctx, rec{
+		"id": prior, "kind": "migrate-user", "status": "succeeded", "createdBy": "fixture", "createdAt": 2800,
+		"inputUid": move.UID, "input": rec{"uid": move.UID, "userSlug": move.Slug, "fromGatewayId": vm, "toGatewayId": move.From, "source": "builder-activation-lease"},
+		"steps": []any{}, "completedAt": 5100, "cutoverCommittedAt": 4000,
+		"schedulerHandoff": rec{"uid": move.UID, "slug": move.Slug, "fromGatewayId": vm, "toGatewayId": move.From, "migrationId": migrationID},
+		"output":           rec{"nativeSourcePark": rec{"parked": "suspended"}},
+	}))
+	return before
 }

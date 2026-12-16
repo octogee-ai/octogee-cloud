@@ -2,13 +2,16 @@ package adminapi
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/core/go/usageledger"
 )
 
 type UserProvisioningClient interface {
@@ -239,18 +242,68 @@ func handleGetUserAudit(deps *ServerDeps) http.HandlerFunc {
 	}
 }
 
+// Spend periods retain only the current bucket. Rebuild the last twelve from
+// counted events independently of the requested day range. Aggregate all
+// matching calls by UTC day and model, limiting only the recent-call sample.
 func handleGetUserBrokerDiagnostics(deps *ServerDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		uid := r.PathValue("uid")
 		days := parseIntQuery(r, "days", 14, 1, 30)
-		windows := []any{}
-		if deps.UsageLedger != nil {
-			sinceMs := deps.Now().AddDate(0, 0, -days).UnixMilli()
-			if sum, err := deps.UsageLedger.ReadOwnerUsageSummary(r.Context(), uid, sinceMs); err == nil {
-				windows = append(windows, sum)
-			}
+		now := deps.Now().UnixMilli()
+		since := now - (time.Duration(days) * 24 * time.Hour).Milliseconds()
+		const window = usageledger.ModelBrokerUsageWindowMs
+		first := usageledger.UsageWindowStartMs(now) - 11*window
+		table := pgx.Identifier{deps.Store.Schema(), "model_broker_usage_events"}.Sanitize()
+		var result json.RawMessage
+		err := deps.Store.Pool().QueryRow(r.Context(), `WITH windows AS (
+ SELECT created_at / $5::bigint * $5 AS "windowStartMs", count(*) AS "requestCount",
+        coalesce(sum((event->>'totalTokens')::bigint),0) AS "totalTokens",
+        coalesce(sum((event->>'costUsd')::numeric),0) AS "costUsd"
+ FROM `+table+`
+ WHERE owner_key=$1 AND created_at BETWEEN $4 AND $2
+   AND event->'countsTowardSpendWindow' IS DISTINCT FROM 'false'::jsonb
+ GROUP BY 1
+), events AS NOT MATERIALIZED (
+ SELECT created_at, seq, coalesce(event->>'model','unknown') AS model,
+        coalesce((event->>'totalTokens')::bigint,0) AS tokens,
+        coalesce((event->>'costUsd')::numeric,0) AS cost,
+        event->'costBreakdown' AS breakdown, event->'usage' AS usage,
+        event->'degraded' = 'true'::jsonb AS degraded,
+        CASE WHEN jsonb_typeof(event->'brokerTokenSecretName')='string'
+             THEN event->>'brokerTokenSecretName' END AS "brokerTokenSecretName"
+ FROM `+table+`
+ WHERE owner_key=$1 AND created_at BETWEEN $3 AND $2
+), days AS (
+ SELECT to_char(to_timestamp(created_at/1000.0) AT TIME ZONE 'UTC','YYYY-MM-DD') AS date,
+        model, count(*) AS requests, sum(tokens) AS tokens, sum(cost) AS cost,
+        sum((breakdown->>'input')::numeric) AS input_cost,
+        sum((breakdown->>'output')::numeric) AS output_cost,
+        sum((breakdown->>'cacheRead')::numeric) AS read_cost,
+        coalesce(sum((breakdown->>'cacheWrite')::numeric),0) AS write_cost
+ FROM events GROUP BY 1,2
+), recent AS (
+ SELECT created_at AS at, seq, model, cost AS "costUsd", coalesce(degraded,false) AS degraded,
+        "brokerTokenSecretName",
+        coalesce((usage->>'inputTokens')::bigint,0) AS "inputTokens",
+        coalesce((usage->>'outputTokens')::bigint,0) AS "outputTokens",
+        coalesce((usage->>'cacheCreationInputTokens')::bigint,0) AS "cacheWriteTokens",
+        coalesce((usage->>'cacheReadInputTokens')::bigint,0) AS "cacheReadTokens"
+ FROM events ORDER BY created_at DESC,seq DESC LIMIT 25
+)
+SELECT json_build_object(
+ 'windows', coalesce((SELECT json_agg(w ORDER BY "windowStartMs" DESC) FROM windows w),'[]'),
+ 'days', coalesce(json_agg(json_build_object(
+    'date', date, 'model', model, 'requestCount', requests,
+    'totalTokens', tokens, 'costUsd', cost, 'cacheWriteUsd', write_cost) ORDER BY date,model),'[]'),
+ 'decomposition', json_build_object(
+    'input', coalesce(sum(input_cost),0), 'output', coalesce(sum(output_cost),0),
+    'cacheRead', coalesce(sum(read_cost),0), 'cacheWrite', coalesce(sum(write_cost),0)),
+ 'recentCalls', coalesce((SELECT json_agg(to_jsonb(c) - 'seq' ORDER BY c.at DESC,c.seq DESC) FROM recent c),'[]'))
+FROM days`, r.PathValue("uid"), now, since, first, window).Scan(&result)
+		if err != nil {
+			directoryFailure(w, err)
+			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"windows": windows})
+		writeJSON(w, http.StatusOK, result)
 	}
 }
 
@@ -338,12 +391,19 @@ func handleMigrateUser(deps *ServerDeps) http.HandlerFunc {
 		if fromGw != "" {
 			mut["fromGatewayId"] = fromGw
 		}
+		// The prepared operation ID changes on a successful retry. Record it
+		// as observed state, not as part of the caller's mutation fingerprint.
+		before := map[string]any{"gatewayId": fromGw}
+		if user != nil && user.Fences.PendingNativeSchedulerRetirement != nil && root.GatewayClass == "isolated" {
+			before["managedBy"] = user.OpenClaw.ManagedBy
+			before["retryOf"] = asString(rebuildMap(user.Home.HomeMigration["preparedFor"])["operatorMoveId"])
+		}
 		input := MutationInput{
 			Req:             r,
 			What:            "migrate user",
 			Why:             adminFleetRequestReason,
 			Target:          map[string]any{"uid": uid, "gatewayId": toGw},
-			PreActionStatus: map[string]any{"gatewayId": fromGw},
+			PreActionStatus: before,
 			Mutation:        mut,
 		}
 		enqueue := func(dry bool) (string, error) {
@@ -378,7 +438,13 @@ func handleMigrateUser(deps *ServerDeps) http.HandlerFunc {
 						if ptrStringValue(r.OwnerUID) != uid || r.Allocation == nil || r.Allocation.ClaimedByUID != uid || ptrStringValue(r.BuilderSlug) != slug {
 							return &HTTPRefusalError{Status: 400, Body: map[string]any{"code": "migration-target-not-own-isolated-gateway", "gatewayId": r.GatewayID, "error": "manual migration target must be a shared gateway or the user's own isolated gateway"}}
 						}
-						if owner.OpenClaw.ManagedBy != "operator" || !strings.HasPrefix(r.Allocation.LeaseID, "operator-") || len(owner.ActivationLease) > 0 && (owner.ActivationLease["status"] != "parked" || owner.ActivationLease["pendingDemand"] != nil) {
+						if r.Allocation.EphemeralHomeGiB != nil {
+							return leaseConflict("diskless home requires a placement migration")
+						}
+						// Shared can release the original operator hold after rollback.
+						// Only the verified rebind path below can reacquire it.
+						rebind := r == target && owner.Fences.PendingNativeSchedulerRetirement != nil && owner.OpenClaw.ManagedBy == "cowboy"
+						if (owner.OpenClaw.ManagedBy != "operator" && !rebind) || !strings.HasPrefix(r.Allocation.LeaseID, "operator-") || len(owner.ActivationLease) > 0 && (owner.ActivationLease["status"] != "parked" || owner.ActivationLease["pendingDemand"] != nil) {
 							return leaseConflict("active lease requires a placement migration")
 						}
 					}
@@ -404,6 +470,10 @@ func handleMigrateUser(deps *ServerDeps) http.HandlerFunc {
 				}
 				if len(ops) > 0 {
 					return leaseConflict("customer already has an active migration")
+				}
+				if owner.Fences.PendingNativeSchedulerRetirement != nil && target.GatewayClass == "isolated" {
+					opID, err = retryOperatorRebind(ctx, tx, *owner, *source, *target, rows[0].Epoch, actorUID, deps.Now().UnixMilli(), dry)
+					return err
 				}
 				if dry {
 					return nil
@@ -502,6 +572,12 @@ func handlePatchUserPlacement(deps *ServerDeps) http.HandlerFunc {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "choose operator with gatewayId=null to park, or cowboy to release"})
 			return
 		}
+		expectedRaw, hasExpected := body["expectedGatewayId"]
+		expected, _ := expectedRaw.(string)
+		if hasExpected && (!release || expected == "") {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "expectedGatewayId names the shared gateway a user is released on, and only with cowboy"})
+			return
+		}
 		what := "release user to the fleet controller"
 		kind := "place-user"
 		if park {
@@ -526,7 +602,19 @@ func handlePatchUserPlacement(deps *ServerDeps) http.HandlerFunc {
 					return &HTTPRefusalError{Status: http.StatusNotFound, Body: map[string]any{"error": errUserNotFound, "uid": uid}}
 				}
 				if release {
+					if hasExpected {
+						if err := holdReleaseBlocker(ctx, tx, u, expected); err != nil {
+							return err
+						}
+					}
 					return tx.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"managedBy": "cowboy"}}, nil)
+				}
+				moving, err := tx.Journal.ListOperationsForUID(ctx, uid, "migrate-user", []string{"pending", "running"})
+				if err != nil {
+					return err
+				}
+				if len(moving) > 0 {
+					return sharedRefusal("migration-in-flight", "migration "+moving[0].ID+" is "+moving[0].Status+" for this user")
 				}
 				if err := tx.Users.Patch(ctx, uid, map[string]any{"openclaw": map[string]any{"managedBy": "operator"}}, nil); err != nil {
 					return err
@@ -542,6 +630,42 @@ func handlePatchUserPlacement(deps *ServerDeps) http.HandlerFunc {
 			return map[string]any{"uid": uid, "managedBy": "cowboy"}, MutationClassification{Outcome: "completed"}, nil
 		})
 	}
+}
+
+func holdReleaseBlocker(ctx context.Context, tx *platformstate.Store, u *platformstate.PlatformUserRecord, expected string) error {
+	current := "no gateway"
+	if u.Gateway != nil && u.Gateway.GatewayID != "" {
+		current = u.Gateway.GatewayID
+	}
+	if current != expected {
+		return sharedRefusal("assignment-changed", "user is on "+current+", not "+expected)
+	}
+	root, err := tx.Gateways.GetRoot(ctx, expected)
+	if err != nil {
+		return err
+	}
+	if root == nil || root.GatewayClass != "shared" {
+		return sharedRefusal("assignment-changed", "not on a shared gateway")
+	}
+	assignment, err := tx.Gateways.GetAssignment(ctx, expected, u.UID)
+	if err != nil {
+		return err
+	}
+	if assignment == nil || assignment.State != "serving" {
+		state := "missing"
+		if assignment != nil {
+			state = assignment.State
+		}
+		return sharedRefusal("assignment-changed", "assignment is "+state)
+	}
+	active, err := tx.Journal.ListOperationsForUID(ctx, u.UID, "", []string{"pending", "running"})
+	if err != nil {
+		return err
+	}
+	if len(active) > 0 {
+		return sharedRefusal("assignment-changed", "operation "+active[0].ID+" is "+active[0].Status)
+	}
+	return nil
 }
 
 // CheckNewAccountName is also called inside the admission transaction, since

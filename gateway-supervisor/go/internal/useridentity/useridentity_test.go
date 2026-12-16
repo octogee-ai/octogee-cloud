@@ -52,42 +52,6 @@ func (l *pipeListener) DialContext(_ context.Context, _, _ string) (net.Conn, er
 	}
 }
 
-func TestCheckCheckpointIdentity(t *testing.T) {
-	claim := &HobbyPodClaim{
-		Version:         1,
-		SlotID:          "gw-alice",
-		GatewayID:       "gw-alice",
-		SnapshotName:    "slot",
-		PodUID:          "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
-		UID:             "uid-alice",
-		Slug:            "alice",
-		AssignmentEpoch: 0,
-	}
-	id := &identity.UserIdentity{
-		GatewayID:   "gw-alice",
-		State:       "claimed",
-		OwnerUID:    "uid-alice",
-		BuilderSlug: "alice",
-	}
-	row := fleetbroker.AssignmentRosterEntry{UID: "uid-alice", State: "serving", Epoch: 0}
-
-	if !CheckCheckpointIdentity(claim, id, []fleetbroker.AssignmentRosterEntry{row}) {
-		t.Fatal("expected match")
-	}
-	if CheckCheckpointIdentity(claim, id, []fleetbroker.AssignmentRosterEntry{{UID: "uid-alice", State: "serving", Epoch: 1}}) {
-		t.Fatal("expected epoch mismatch")
-	}
-	if CheckCheckpointIdentity(claim, id, []fleetbroker.AssignmentRosterEntry{{UID: "uid-alice", State: "quiescing", Epoch: 0}}) {
-		t.Fatal("expected state mismatch")
-	}
-	if CheckCheckpointIdentity(claim, &identity.UserIdentity{GatewayID: "gw-alice", State: "claimed", OwnerUID: "other", BuilderSlug: "alice"}, []fleetbroker.AssignmentRosterEntry{row}) {
-		t.Fatal("expected owner mismatch")
-	}
-	if CheckCheckpointIdentity(claim, id, []fleetbroker.AssignmentRosterEntry{row, {UID: "other", State: "serving", Epoch: 0}}) {
-		t.Fatal("expected multi-entry roster rejection")
-	}
-}
-
 func TestResolveUserIdentityBootExitCodes(t *testing.T) {
 	dir := t.TempDir()
 	claimed := &identity.UserIdentity{
@@ -274,40 +238,5 @@ func TestExecuteEndToEndOverNetPipe(t *testing.T) {
 				t.Fatalf("runtimeProjection=%v for %s", rtProj, bootMode)
 			}
 		})
-	}
-}
-
-func TestExecuteCheckpointValidation(t *testing.T) {
-	dir := t.TempDir()
-	claimFile := filepath.Join(dir, "claim.json")
-	if err := os.WriteFile(claimFile, []byte(`{"version":1,"slotId":"gw-alice","gatewayId":"gw-alice","snapshotName":"snap-1","podUid":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","uid":"uid-alice","slug":"alice","assignmentEpoch":0}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	env := map[string]string{
-		"GATEWAY_ID":                 "gw-alice",
-		"OCTOGEE_CHECKPOINT_SLOT_ID": "gw-alice",
-		"POD_UID":                    "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
-	}
-	var stdout, stderr bytes.Buffer
-	code := Execute(context.Background(), Dependencies{
-		LookupEnv:           func(k string) string { return env[k] },
-		CheckpointClaimPath: claimFile,
-		Stdout:              &stdout,
-		Stderr:              &stderr,
-	})
-	if code != FatalExit || !strings.Contains(stderr.String(), "Expected the restored pod's exact gateway checkpoint claim") {
-		t.Fatalf("expected fatal exit on podUid mismatch: code=%d stderr=%s", code, stderr.String())
-	}
-
-	stderr.Reset()
-	code = Execute(context.Background(), Dependencies{
-		LookupEnv:           func(k string) string { return env[k] },
-		CheckpointClaimPath: filepath.Join(dir, "missing.json"),
-		Stdout:              &stdout,
-		Stderr:              &stderr,
-	})
-	if code != FatalExit {
-		t.Fatalf("expected fatal exit on missing checkpoint claim: code=%d", code)
 	}
 }

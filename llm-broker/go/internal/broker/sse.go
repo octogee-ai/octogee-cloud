@@ -387,7 +387,7 @@ func (c *SSEUsageCollector) ToMeteredUsage(aborted bool, requestBodyBytes int) M
 			CacheReadInputTokens:     usage.CacheReadInputTokens,
 		}
 		usage = &cp
-	} else if estimatedOutputTokens > 0 {
+	} else if estimatedOutputTokens > 0 || estimatedInputTokens > 0 {
 		usage = &model.AnthropicTokenUsage{
 			InputTokens:  estimatedInputTokens,
 			OutputTokens: estimatedOutputTokens,

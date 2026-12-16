@@ -4,10 +4,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"maps"
+	"net/http"
+	"time"
+
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
-	"maps"
-	"time"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/surge"
 )
 
 func (d *deploymentReconciler) trackRebuildStall(ctx context.Context, op platformstate.OperationRecord, cause error) error {
@@ -28,7 +31,15 @@ func (d *deploymentReconciler) trackRebuildStall(ctx context.Context, op platfor
 		out["stalledSince"] = now
 	}
 	patch := map[string]any{"output": out}
-	if count < 3 || number(out["stalledSince"]) > now-int64(30*time.Minute/time.Millisecond) {
+	parkAt := number(out["stalledSince"]) + stallInterval
+	if count < 3 || now < parkAt {
+		// Keep the first three attempts and the park deadline unchanged.
+		// Require a direct conflict: a joined transcript cleanup error must retry immediately.
+		if e, ok := cause.(*surge.SchedulerError); ok && shared && count >= 3 &&
+			op.RestoreAttempt["freshRuntimeStores"] == true && e.Status == http.StatusConflict &&
+			e.Code == "fresh target restore not confirmed" && e.Message == "" {
+			patch["nextAttemptAt"] = min(now+(15*time.Second).Milliseconds(), parkAt)
+		}
 		return d.store.Journal.PatchOperation(ctx, op.ID, patch, opFence(op))
 	}
 	return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "durable-rebuild.stall-park"}, func(tx *platformstate.Store) error {

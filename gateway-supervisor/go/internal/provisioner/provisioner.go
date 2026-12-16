@@ -309,7 +309,7 @@ func RunMain(ctx context.Context, lookup func(string) string, logger *servicelog
 		publisher.PublishNow(ctx)
 		if isolated {
 			builderAutosave = StartProjectAutosave(ctx, func(callCtx context.Context) error {
-				return persistProjects(callCtx, cfg.BuilderSlug)
+				return PersistAssignedIsolatedUser(callCtx, cfg.BuilderSlug, rt, broker.Base.ProvisionedUserSlugs, persistProjects, logFn)
 			}, logFn, ephemeralHome, 30*time.Second)
 		}
 	}
@@ -345,7 +345,7 @@ func RunMain(ctx context.Context, lookup func(string) string, logger *servicelog
 			blobInterval = time.Duration(ms) * time.Millisecond
 		}
 	}
-	stopBlobLoop := StartBlobSyncLoop(ctx, NewBrokeredBlobSyncAll(openclawDir, broker.Base, logFn), logFn, blobInterval)
+	stopBlobLoop := StartBlobSyncLoop(ctx, NewAssignedBrokeredBlobSyncAll(openclawDir, rt, broker.Base, logFn), logFn, blobInterval)
 
 	var stopUsage func()
 	if !isolated {

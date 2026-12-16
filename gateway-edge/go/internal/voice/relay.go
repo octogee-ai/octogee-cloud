@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/auth"
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/ws"
 )
 
@@ -219,38 +220,38 @@ func parseBrainEvent(raw map[string]any) (*BrainEvent, bool) {
 
 func (r *VoiceEventRelay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	if req.Method != http.MethodPost {
-		writeVoiceJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method_not_allowed"})
+		r.refuse(w, http.StatusMethodNotAllowed, "method_not_allowed")
 		return
 	}
 	if !isLoopbackRemote(req.RemoteAddr) || !bearerTokenValid(req.Header.Get("Authorization"), r.gatewayToken) {
-		writeVoiceJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+		r.refuse(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 	rawBytes, err := io.ReadAll(io.LimitReader(req.Body, maxRelayEventBytes+1))
 	if err != nil {
-		writeVoiceJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "invalid_json"})
+		r.refuse(w, http.StatusUnprocessableEntity, "invalid_json")
 		return
 	}
 	if len(rawBytes) > maxRelayEventBytes {
-		writeVoiceJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "body_too_large"})
+		r.refuse(w, http.StatusRequestEntityTooLarge, "body_too_large")
 		return
 	}
 	var body map[string]any
 	dec := json.NewDecoder(bytes.NewReader(rawBytes))
 	dec.UseNumber()
 	if err := dec.Decode(&body); err != nil || body == nil {
-		writeVoiceJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "invalid_json"})
+		r.refuse(w, http.StatusUnprocessableEntity, "invalid_json")
 		return
 	}
 	sv, sok := finiteNumber(body["schemaVersion"])
 	agentID, aok := nonBlankString(body["agentId"])
 	if !sok || sv != 1 || !aok {
-		writeVoiceJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "invalid_event"})
+		r.refuse(w, http.StatusUnprocessableEntity, "invalid_event")
 		return
 	}
 	if body["kind"] == "ready" {
 		if _, tok := finiteNumber(body["ts"]); !tok {
-			writeVoiceJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "invalid_event"})
+			r.refuse(w, http.StatusUnprocessableEntity, "invalid_event")
 			return
 		}
 		r.mu.Lock()
@@ -262,12 +263,12 @@ func (r *VoiceEventRelay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	evMap, ok := body["event"].(map[string]any)
 	if !ok {
-		writeVoiceJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "invalid_event"})
+		r.refuse(w, http.StatusUnprocessableEntity, "invalid_event")
 		return
 	}
 	ev, ok := parseBrainEvent(evMap)
 	if !ok {
-		writeVoiceJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "invalid_event"})
+		r.refuse(w, http.StatusUnprocessableEntity, "invalid_event")
 		return
 	}
 	r.Publish(agentID, *ev)
@@ -275,6 +276,11 @@ func (r *VoiceEventRelay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	listening := len(r.listeners[agentID]) > 0
 	r.mu.RUnlock()
 	writeVoiceJSON(w, http.StatusAccepted, map[string]any{"accepted": true, "listening": listening})
+}
+
+func (r *VoiceEventRelay) refuse(w http.ResponseWriter, status int, code string) {
+	r.log("voice relay refused an event", map[string]any{"status": status, "error": code})
+	writeVoiceJSON(w, status, map[string]any{"error": code})
 }
 
 type migrationHold struct {
@@ -952,7 +958,7 @@ func (c *HTTPVoiceBrokerClient) EndGrant(ctx context.Context, voiceGrant, sessio
 }
 
 func (c *HTTPVoiceBrokerClient) PostTurn(ctx context.Context, voiceGrant, sessionID, turnID, text string) (*VoiceTurnPost, error) {
-	if !voiceGrantRe.MatchString(voiceGrant) || sessionID == "" || !voiceTurnIDRe.MatchString(turnID) || strings.TrimSpace(text) == "" || len(text) > voiceTurnTextMax {
+	if !voiceGrantRe.MatchString(voiceGrant) || sessionID == "" || !voiceTurnIDRe.MatchString(turnID) || strings.TrimSpace(text) == "" || jstext.Length(text) > voiceTurnTextMax {
 		return nil, errors.New("Voice turn request is malformed")
 	}
 	var out VoiceTurnPost
