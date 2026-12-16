@@ -67,7 +67,10 @@ func (t *transport) PrepareConnect(ctx context.Context, frame map[string]any, no
 	if err != nil {
 		return "", err
 	}
-	binding, err := t.broker.Call(ctx, "authorize", t.binding.ID, nil)
+	t.mu.Lock()
+	id := t.binding.ID
+	t.mu.Unlock()
+	binding, err := t.broker.Call(ctx, "authorize", id, nil)
 	if err != nil {
 		return "", err
 	}
