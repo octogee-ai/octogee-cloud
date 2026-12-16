@@ -25,9 +25,11 @@ func (d *deploymentReconciler) parkCurrentVM(ctx context.Context, root platforms
 		return invalid
 	}
 	cancelledTarget := deletion != nil && hasUnmount(deletion.Steps)
-	cancel := root.DesiredStatus == "running" && !cancelledTarget
+	delivery := deletion != nil && !cancelledTarget && (root.DesiredStatus == "running" || deletion.Output[firstDeliveryPark] != nil || root.UpdatedBy == deletion.ID)
+	ownedPark := cancelledTarget || delivery
+	cancel := root.DesiredStatus == "running" && !ownedPark
 	request := requested <= 0 && !cancel
-	if deletion != nil && !cancelledTarget && (cancel || request || root.DesiredStatus != "paused") {
+	if deletion != nil && !ownedPark && (cancel || request || root.DesiredStatus != "paused") {
 		return errDeletionChanged
 	}
 	if deletion != nil && (root.RetireAfter != nil || root.LiveRelease == nil || *root.LiveRelease != root.DesiredRelease || root.Allocation == nil || root.Allocation.ClaimedByUID != uid) {
@@ -60,7 +62,7 @@ func (d *deploymentReconciler) parkCurrentVM(ctx context.Context, root platforms
 				return invalid
 			}
 			if deletion != nil {
-				if err := checkDeletingPark(ctx, tx, *deletion, root, live, ops, requested, d.now().UnixMilli()); err != nil {
+				if err := checkDeletingPark(ctx, tx, *deletion, root, live, ops, requested, d.now().UnixMilli(), delivery, proof); err != nil {
 					return err
 				}
 			} else if !leaseCurrent(root, user) || assigned == nil || assigned.Slug != value(root.BuilderSlug) || assigned.State != "serving" || len(ops) != 0 {
@@ -69,7 +71,7 @@ func (d *deploymentReconciler) parkCurrentVM(ctx context.Context, root platforms
 			if cancelledTarget && (user.OpenClaw.ManagedBy != "operator" || user.Home.Computer != nil || user.Home.HomeArchive != nil) {
 				return errDeletionChanged
 			}
-			if !cancel && (!request || cancelledTarget) && (user.Home.HomeDisk["id"] != proof.Home["id"] || user.Home.HomeDisk["source"] != proof.Home["source"]) {
+			if !cancel && (!request || ownedPark) && (user.Home.HomeDisk["id"] != proof.Home["id"] || user.Home.HomeDisk["source"] != proof.Home["source"]) {
 				return invalid
 			}
 			if !cancel && !request {
@@ -78,7 +80,7 @@ func (d *deploymentReconciler) parkCurrentVM(ctx context.Context, root platforms
 					return invalid
 				}
 			}
-			if cancelledTarget && !request && !matchesCancelledPark(*deletion, id, vm.ID, proof, live, requested) {
+			if ownedPark && !request && !matchesDeletionPark(*deletion, id, vm.ID, proof, live, requested) {
 				return errDeletionChanged
 			}
 			if !commit {
@@ -90,7 +92,7 @@ func (d *deploymentReconciler) parkCurrentVM(ctx context.Context, root platforms
 			now := d.now().UnixMilli()
 			if request {
 				next["checkpointRequestedAt"], next["parkRequestedAt"] = now, now
-				if cancelledTarget {
+				if ownedPark {
 					if err := tx.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "paused", "updatedAt": now, "updatedBy": deletion.ID}, &platformstate.GatewayRootFence{Revision: root.Revision}); err != nil {
 						return err
 					}
@@ -113,11 +115,11 @@ func (d *deploymentReconciler) parkCurrentVM(ctx context.Context, root platforms
 			if err := tx.FleetRegistry.Patch(ctx, id, patch, &platformstate.FleetRegistryFence{Revision: live.Revision, HasVMInstID: true, VMInstanceID: &vm.ID}); err != nil {
 				return err
 			}
-			if cancelledTarget {
+			if ownedPark {
 				if !request && vm.Status != "SUSPENDED" {
 					return errDeletionChanged
 				}
-				return recordCancelledPark(ctx, tx, *deletion, id, vm.ID, proof, live, requested, now)
+				return recordDeletionPark(ctx, tx, *deletion, id, vm.ID, proof, live, requested, now)
 			}
 			if deletion == nil {
 				return nil
@@ -130,7 +132,7 @@ func (d *deploymentReconciler) parkCurrentVM(ctx context.Context, root platforms
 			return tx.Journal.PatchOperation(ctx, deletion.ID, map[string]any{"steps": []any{map[string]any{"name": suspendedWriterStep, "status": "done", "gatewayId": id, "instanceId": vm.ID, "requestedAt": requested}}, "lastProgressAt": now}, opFence(*deletion))
 		})
 	}
-	if cancel || request && !cancelledTarget {
+	if cancel || request && !ownedPark {
 		return check(true)
 	}
 	if !request && number(home["checkpointAcknowledgedAt"]) != requested {

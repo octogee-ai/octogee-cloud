@@ -126,7 +126,8 @@ func testSuspendFirstBoot(t *testing.T, db *platformstate.Store) {
 }
 
 func testSuspendHeldGuest(t *testing.T, db *platformstate.Store, mode string) {
-	cancelled := mode != "held"
+	delivered := mode == "delivered"
+	cancelled := mode != "held" && !delivered
 	ctx := t.Context()
 	check := func(err error) {
 		t.Helper()
@@ -135,6 +136,9 @@ func testSuspendHeldGuest(t *testing.T, db *platformstate.Store, mode string) {
 		}
 	}
 	uid, slug, from, id, instance, disk := "fixtureHeld", "holdalice", "gw-held", "gw-held", "785471", "1237"
+	if delivered {
+		uid, slug, from, id, instance, disk = "fixtureDelivered", "deliveredalice", "gw-delivered", "gw-delivered", "785474", "1240"
+	}
 	if cancelled {
 		uid, slug, from, id, instance, disk = "fixtureQueued", "queuedalice", "shared-cancelled", "gw-unused", "785472", "1238"
 		if mode == "rollback" {
@@ -163,9 +167,11 @@ func testSuspendHeldGuest(t *testing.T, db *platformstate.Store, mode string) {
 	fields["release"] = 1
 	fields["vmBootRecovery"] = map[string]any{"observedAt": 350, "instanceId": instance, "ready": false, "freeBytes": int64(3 << 30), "retainedPoints": 1, "currentPointId": "boot-" + strings.Repeat("a", 32), "bundleVersion": "unavailable"}
 	vmHome := map[string]any{"parkRequestedAt": 200, "checkpointRequestedAt": 200}
-	if cancelled {
+	if cancelled || delivered {
 		check(db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "running"}, nil))
-		if mode == "rollback" {
+		if delivered {
+			seedDeliveredGuest(t, db, fields["vmInstance"].(map[string]any), m.disks, uid, slug, id, instance)
+		} else if mode == "rollback" {
 			seedFailedOperatorPrecopy(t, db, uid, slug, from, id, instance)
 		} else {
 			check(db.Journal.CreateOperation(ctx, map[string]any{"id": "queued-move", "kind": "migrate-user", "status": "pending", "createdBy": "fixture", "createdAt": 1, "steps": []any{}, "gatewayId": id, "inputUid": uid, "input": map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": id, "source": "operator-isolated-gateway"}}))
@@ -173,6 +179,9 @@ func testSuspendHeldGuest(t *testing.T, db *platformstate.Store, mode string) {
 		vmHome = map[string]any{}
 		now := time.Now().UnixMilli()
 		fields["heartbeat"] = map[string]any{"mountedCustomers": []string{}, "migratingIn": []string{}, "lastHeartbeatAt": now, "startedAt": 100, "version": "v1", "openclawVersion": "v1"}
+		if delivered {
+			fields["heartbeat"].(map[string]any)["mountedCustomers"] = []string{slug}
+		}
 		boot := fields["vmBootRecovery"].(map[string]any)
 		boot["observedAt"], boot["bundleVersion"], boot["ready"] = now, "v1", true
 	}
@@ -200,18 +209,58 @@ func testSuspendHeldGuest(t *testing.T, db *platformstate.Store, mode string) {
 	check(d.userErasure(ctx, get(plan.SuspensionOperationID)))
 	susp := get(plan.SuspensionOperationID)
 	check(db.Jobs.PatchDeletion(ctx, plan.DeletionID, map[string]any{"cleanupContext": map[string]any{"uid": uid, "slug": slug, "currentGatewayId": from}}, deletionFence(job())))
-	if cancelled {
-		check(db.Journal.PatchOperation(ctx, susp.ID, map[string]any{"steps": []any{map[string]any{"name": "unmount-gateway", "status": "done"}}}, nil))
-		susp = get(susp.ID)
-		run := func() error { _, err := d.retireAccountGateways(ctx, get(susp.ID), job()); return err }
+	if cancelled || delivered {
+		if cancelled {
+			check(db.Journal.PatchOperation(ctx, susp.ID, map[string]any{"steps": []any{map[string]any{"name": "unmount-gateway", "status": "done"}}}, nil))
+			susp = get(susp.ID)
+		}
+		run := func() error {
+			op := get(susp.ID)
+			if delivered && !hasSuspendedWriter(op.Steps, id) {
+				handled, err := d.finishDeletingPark(ctx, op, job())
+				if !handled {
+					t.Fatal("missed delivered guest")
+				}
+				return err
+			}
+			_, err := d.retireAccountGateways(ctx, op, job())
+			return err
+		}
 		heartbeat := guest().Heartbeat
-		heartbeat["mountedCustomers"] = []string{slug}
+		if delivered {
+			heartbeat["mountedCustomers"] = []string{slug, "other"}
+		} else {
+			heartbeat["mountedCustomers"] = []string{slug}
+		}
 		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": heartbeat}, nil))
 		if run() == nil || root().DesiredStatus != "running" || guest().VMHome["parkRequestedAt"] != nil {
 			t.Fatal("requested park on occupied destination")
 		}
 		heartbeat["mountedCustomers"] = []string{}
+		if delivered {
+			heartbeat["mountedCustomers"] = []string{slug}
+			heartbeat["lastHeartbeatAt"] = 100
+			check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": heartbeat}, nil))
+			if run() == nil {
+				t.Fatal("parked using stale telemetry")
+			}
+			heartbeat["lastHeartbeatAt"] = d.now().UnixMilli()
+		}
 		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": heartbeat}, nil))
+		if delivered {
+			for _, bad := range []map[string]any{{"cutoverCommittedAt": platformstate.Clear}, {"schedulerHandoffReleased": false}, {"rolledBack": true}} {
+				check(db.Journal.PatchOperation(ctx, "first-delivered", bad, nil))
+				if run() == nil || root().DesiredStatus != "running" || guest().VMHome["parkRequestedAt"] != nil {
+					t.Fatalf("parked despite changed delivery %v", bad)
+				}
+				check(db.Journal.PatchOperation(ctx, "first-delivered", map[string]any{"cutoverCommittedAt": 150, "schedulerHandoffReleased": true, "rolledBack": false}, nil))
+			}
+			m.disks.BootImageID = "78"
+			if run() == nil {
+				t.Fatal("requested park on replacement image")
+			}
+			m.disks.BootImageID = "77"
+		}
 		if mode == "rollback" {
 			for _, bad := range []map[string]any{{"cutoverCommittedAt": 125}, {"schedulerHandoffReleased": false}, {"rolledBack": false}} {
 				check(db.Journal.PatchOperation(ctx, "failed-precopy", bad, nil))
@@ -250,10 +299,21 @@ func testSuspendHeldGuest(t *testing.T, db *platformstate.Store, mode string) {
 			t.Fatal("suspended replacement boot disk")
 		}
 		m.disks.BootDiskID = "55"
-		if mode == "rollback" {
+		if delivered {
+			h := get("first-delivered").SchedulerHandoff
+			ack := nestedMap(h, "builderAcknowledgment")
+			ack["sourceEpoch"] = 1
+			check(db.Journal.PatchOperation(ctx, "first-delivered", map[string]any{"schedulerHandoff": h}, nil))
+			if run() == nil || len(m.events) != 0 {
+				t.Fatal("suspended after delivery receipt changed")
+			}
+			ack["sourceEpoch"] = 0
+			check(db.Journal.PatchOperation(ctx, "first-delivered", map[string]any{"schedulerHandoff": h}, nil))
+		}
+		if mode == "rollback" || delivered {
 			lease, expires, restart := "other", req+30000, 1
 			task := platformstate.MigrationTransferTask{
-				ID: platformstate.MigrationTransferTaskID("mig-other", "pre"), Kind: "gateway-rsync-transfer", MigrationID: "mig-other",
+				ID: platformstate.MigrationTransferTaskID("mig-other-"+mode, "pre"), Kind: "gateway-rsync-transfer", MigrationID: "mig-other-" + mode,
 				Slug: slug, Mode: "pre", SourceGatewayID: from, TargetGatewayID: id, Status: "running", Attempt: 1, AttemptID: "other-pre",
 				CreatedAt: req, StartedAt: req, UpdatedAt: req, LeaseOwner: &lease, LeaseExpiresAt: &expires,
 				LeasePod: &platformstate.MigrationTransferLeasePod{Name: "pod", UID: "id"}, LeaseRestartCount: &restart,
@@ -265,7 +325,8 @@ func testSuspendHeldGuest(t *testing.T, db *platformstate.Store, mode string) {
 			check(db.MigrationTasks.Finish(ctx, task.ID, platformstate.MigrationTransferClaim{Attempt: 1, AttemptID: task.AttemptID, LeaseOwner: lease}, req+1, nil))
 		}
 		check(run())
-		if strings.Join(m.events, ",") != "suspend" || guest().VM["status"] != "SUSPENDED" || !hasUnmount(get(susp.ID).Steps) {
+		steps := get(susp.ID).Steps
+		if strings.Join(m.events, ",") != "suspend" || guest().VM["status"] != "SUSPENDED" || delivered && !hasSuspendedWriter(steps, id) || cancelled && !hasUnmount(steps) {
 			t.Fatal("missing suspension or unmount")
 		}
 		check(run())
@@ -365,6 +426,35 @@ func seedFailedOperatorPrecopy(t *testing.T, db *platformstate.Store, uid, slug,
 		"schedulerHandoff": map[string]any{"uid": uid, "slug": slug, "fromGatewayId": from, "toGatewayId": id, "scheduleTransfer": true, "migrationId": mig + ":scheduler:1:claim:110"},
 		"input":            map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": id, "source": "operator-isolated-gateway"},
 		"output":           map[string]any{"sharedMoveVersion": "1", "targetPodUid": compute.GatewayVMPodName(id, instance)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func seedDeliveredGuest(t *testing.T, db *platformstate.Store, registry map[string]any, disks compute.GuestDisks, uid, slug, id, instance string) {
+	t.Helper()
+	const from, op, mig = "shared-delivered", "first-delivered", "mig-first-delivered"
+	pod := compute.GatewayVMPodName(id, instance)
+	registry["firstOperatorHome"] = map[string]any{
+		"operationId": op, "leaseId": "operator-boot", "sourceGatewayId": from, "sourceEpoch": 0, "instanceId": instance,
+		"homeDiskId": disks.Home["id"], "homeDiskSource": disks.Home["source"], "bootDiskId": disks.BootDiskID, "bootImageId": disks.BootImageID,
+	}
+	end := int64(140)
+	task := platformstate.MigrationTransferTask{ID: platformstate.MigrationTransferTaskID(mig, "final"), Kind: "gateway-rsync-transfer", MigrationID: mig, Slug: slug, Mode: "final", SourceGatewayID: from, TargetGatewayID: id, Status: "succeeded", Attempt: 1, AttemptID: "attempt-final", CreatedAt: 120, StartedAt: 125, CompletedAt: &end, UpdatedAt: end}
+	if err := db.MigrationTasks.Claim(t.Context(), task, "", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.ScheduleTransfers.Create(t.Context(), platformstate.ScheduleTransfer{UID: uid, MigrationID: mig, Slug: slug, SourceGatewayID: from, TargetGatewayID: id, Records: []any{}, Skipped: []any{}, SnapshotAt: 115, RestoreAttemptedTo: id, RestoredTo: id, RestoreAttemptedAt: 155, RestoredAt: 155, RestoreFailures: []any{}}); err != nil {
+		t.Fatal(err)
+	}
+	ack := map[string]any{"migrationId": mig, "uid": uid, "slug": slug, "sourceGatewayId": from, "gatewayId": id, "sourceEpoch": 0, "targetPodUid": pod, "claimStartedAt": 110, "transferAttemptId": task.AttemptID, "systemConfigCommit": strings.Repeat("a", 40)}
+	err := db.Journal.CreateOperation(t.Context(), map[string]any{
+		"id": op, "kind": "migrate-user", "status": "succeeded", "createdAt": 1, "createdBy": "fixture", "startedAt": 110, "firstStartedAt": 110, "cutoverCommittedAt": 150, "completedAt": 160,
+		"gatewayId": id, "inputUid": uid, "steps": []any{}, "rolledBack": false, "schedulerHandoffReleased": true, "schedulerHandoffReleasedAt": 160,
+		"schedulerHandoff": map[string]any{"uid": uid, "slug": slug, "fromGatewayId": from, "toGatewayId": id, "scheduleTransfer": true, "migrationId": mig + ":scheduler:1:claim:110", "builderAcknowledgment": ack},
+		"input":            map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": id, "source": "operator-isolated-gateway"},
+		"output":           map[string]any{"sharedMoveVersion": "1", "targetPodUid": pod},
 	})
 	if err != nil {
 		t.Fatal(err)

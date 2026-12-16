@@ -12,19 +12,24 @@ import (
 )
 
 const suspendedWriterStep = "suspend-checkpointed-guest"
+const firstDeliveryPark = "firstDeliveryPark"
 
 // Scheduling deletion removes the assignment. If a requested park was
 // already holding the guest writers, they cannot answer a live unmount.
-// Only the matching suspension job may finish that pre-existing hold.
+// A first operator guest that completed delivery can also request its own
+// checkpoint. The migration source unmount cannot retire a serving target.
 func (d *deploymentReconciler) finishDeletingPark(ctx context.Context, op platformstate.OperationRecord, j *platformstate.UserDeletionJob) (bool, error) {
 	id := value(j.CurrentGatewayID)
 	root, err := d.store.Gateways.GetRoot(ctx, id)
-	if err != nil || root == nil || root.GatewayClass != "isolated" || root.DesiredStatus != "paused" {
+	if err != nil || root == nil || root.GatewayClass != "isolated" || root.DesiredStatus != "paused" && root.DesiredStatus != "running" {
 		return false, err
 	}
 	live, err := d.store.FleetRegistry.Get(ctx, id)
-	if err != nil || live == nil || value(live.Runtime) != "gce-vm" || live.VMHome["parkRequestedAt"] == nil {
+	if err != nil || live == nil || value(live.Runtime) != "gce-vm" {
 		return false, err
+	}
+	if op.Output[firstDeliveryPark] == nil && (root.DesiredStatus == "paused" && live.VMHome["parkRequestedAt"] == nil || root.DesiredStatus == "running" && live.VMInstance["firstOperatorHome"] == nil) {
+		return false, nil
 	}
 	if value(root.OwnerUID) != value(j.UID) || value(root.BuilderSlug) != value(j.Slug) || op.Kind != "suspend-user" || op.Status != "running" {
 		return true, errDeletionChanged
@@ -39,11 +44,12 @@ func (d *deploymentReconciler) finishDeletingPark(ctx context.Context, op platfo
 	return true, d.parkCurrentVM(ctx, *root, live, vm, &op)
 }
 
-func checkDeletingPark(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord, root platformstate.GatewayRoot, live *platformstate.FleetRegistryRecord, ops []platformstate.OperationRecord, requested, now int64) error {
-	j, err := checkDeletionClaim(ctx, tx, op, now)
+func checkDeletingPark(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord, root platformstate.GatewayRoot, live *platformstate.FleetRegistryRecord, ops []platformstate.OperationRecord, requested, now int64, delivery bool, proof compute.GuestDisks) error {
+	claim, err := readDeletionClaim(ctx, tx, op, now)
 	if err != nil {
 		return err
 	}
+	j := claim.job
 	if !onlyParkOwner(live, value(j.Slug)) {
 		return errDeletionChanged
 	}
@@ -55,6 +61,10 @@ func checkDeletingPark(ctx context.Context, tx *platformstate.Store, op platform
 	}
 	if hasUnmount(op.Steps) {
 		if err := checkCancelledTarget(ctx, tx, op, j, root, live, requested, now); err != nil {
+			return err
+		}
+	} else if delivery {
+		if err := checkDeliveryPark(ctx, tx, op, claim, root, live, requested, now, proof); err != nil {
 			return err
 		}
 	} else if len(op.Steps) != 0 || value(j.CurrentGatewayID) != root.GatewayID || requested <= 0 || requested > j.RequestedAt || root.DesiredStatus != "paused" {
@@ -173,23 +183,56 @@ func checkCancelledTarget(ctx context.Context, tx *platformstate.Store, op platf
 	return nil
 }
 
+func checkDeliveryPark(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord, claim *deletionClaim, root platformstate.GatewayRoot, live *platformstate.FleetRegistryRecord, requested, now int64, proof compute.GuestDisks) error {
+	j := claim.job
+	if len(op.Steps) != 0 || value(j.CurrentGatewayID) != root.GatewayID || op.Output["cancelledTargetPark"] != nil ||
+		root.GatewayClass != "isolated" || root.RuntimeRestartFence != nil || root.RetirementClaim != nil || root.LatestRelease != 1 ||
+		live.Lifecycle != "serving" || live.VM["instanceId"] != live.VMBootRecovery["instanceId"] || textField(live.VMBootRecovery, "currentPointId") == "" ||
+		number(live.VM["startedAt"]) < root.CreatedAt || number(live.VM["startedAt"]) > j.RequestedAt {
+		return errDeletionChanged
+	}
+	if requested == 0 {
+		// A checkpoint freezes the reporter. Require fresh owner-only telemetry
+		// before the request and recheck the mounts after the exact ACK.
+		at := number(live.Heartbeat["lastHeartbeatAt"])
+		if root.DesiredStatus != "running" || op.Output[firstDeliveryPark] != nil || live.VMHome["parkRequestedAt"] != nil ||
+			live.VMHome["checkpointAcknowledgedAt"] != nil || at < number(live.VM["startedAt"]) || at > now+15000 || now-at > 180000 {
+			return errDeletionChanged
+		}
+	} else if root.DesiredStatus != "paused" || root.UpdatedBy != op.ID || root.UpdatedAt != requested || requested < j.RequestedAt {
+		return errDeletionChanged
+	}
+	return migration.VerifyFirstOperatorDelivery(ctx, tx, live, root, *claim.owner, proof, j.RequestedAt)
+}
+
+func deletionParkKey(op platformstate.OperationRecord) string {
+	if hasUnmount(op.Steps) {
+		return "cancelledTargetPark"
+	}
+	return firstDeliveryPark
+}
+
 // A later reconcile must see the same physical guest and recovery point
 // that received this deletion's checkpoint request.
-func matchesCancelledPark(op platformstate.OperationRecord, id, instance string, proof compute.GuestDisks, live *platformstate.FleetRegistryRecord, requested int64) bool {
-	pin := nestedMap(op.Output, "cancelledTargetPark")
+func matchesDeletionPark(op platformstate.OperationRecord, id, instance string, proof compute.GuestDisks, live *platformstate.FleetRegistryRecord, requested int64) bool {
+	pin := nestedMap(op.Output, deletionParkKey(op))
 	return pin["gatewayId"] == id && pin["instanceId"] == instance && pin["bootDiskId"] == proof.BootDiskID && pin["homeDiskId"] == proof.Home["id"] &&
 		pin["point"] == live.VMBootRecovery["currentPointId"] && pin["startedAt"] == live.VM["startedAt"] && number(pin["requestedAt"]) == requested && pin["suspendedAt"] == nil
 }
 
-func recordCancelledPark(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord, id, instance string, proof compute.GuestDisks, live *platformstate.FleetRegistryRecord, requested, now int64) error {
+func recordDeletionPark(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord, id, instance string, proof compute.GuestDisks, live *platformstate.FleetRegistryRecord, requested, now int64) error {
 	out := map[string]any{}
 	maps.Copy(out, op.Output)
 	if requested == 0 {
-		out["cancelledTargetPark"] = map[string]any{"gatewayId": id, "instanceId": instance, "bootDiskId": proof.BootDiskID, "homeDiskId": proof.Home["id"], "point": live.VMBootRecovery["currentPointId"], "startedAt": live.VM["startedAt"], "requestedAt": now}
+		out[deletionParkKey(op)] = map[string]any{"gatewayId": id, "instanceId": instance, "bootDiskId": proof.BootDiskID, "homeDiskId": proof.Home["id"], "point": live.VMBootRecovery["currentPointId"], "startedAt": live.VM["startedAt"], "requestedAt": now}
 	} else {
-		pin := maps.Clone(nestedMap(out, "cancelledTargetPark"))
+		pin := maps.Clone(nestedMap(out, deletionParkKey(op)))
 		pin["suspendedAt"] = now
-		out["cancelledTargetPark"] = pin
+		out[deletionParkKey(op)] = pin
 	}
-	return tx.Journal.PatchOperation(ctx, op.ID, map[string]any{"output": out, "lastProgressAt": now}, opFence(op))
+	patch := map[string]any{"output": out, "lastProgressAt": now}
+	if requested != 0 && !hasUnmount(op.Steps) {
+		patch["steps"] = []any{map[string]any{"name": suspendedWriterStep, "status": "done", "gatewayId": id, "instanceId": instance, "requestedAt": requested}}
+	}
+	return tx.Journal.PatchOperation(ctx, op.ID, patch, opFence(op))
 }

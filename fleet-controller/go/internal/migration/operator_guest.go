@@ -23,6 +23,15 @@ var errOperatorGuest = errors.New("returned operator guest proof changed")
 // generation-one lease alone is insufficient: a detached guest can also be
 // rebound to a new allocation. Only first boot records this empty-home proof.
 func firstOperatorGuest(rt *platformstate.FleetRegistryRecord, op platformstate.OperationRecord, in HandoffRequest, target platformstate.GatewayRoot, u platformstate.PlatformUserRecord) (*operatorGuest, error) {
+	if rt.VMHome["parkRequestedAt"] != nil {
+		return nil, errors.New("first operator guest proof changed")
+	}
+	return firstOperatorHome(rt, op, in, target, u)
+}
+
+// First boot binds the VM and both disks to the original operation. A
+// deletion can also verify that identity while its own park is in progress.
+func firstOperatorHome(rt *platformstate.FleetRegistryRecord, op platformstate.OperationRecord, in HandoffRequest, target platformstate.GatewayRoot, u platformstate.PlatformUserRecord) (*operatorGuest, error) {
 	a, h := target.Allocation, u.Home
 	p := retirementObject(rt.VMInstance, "firstOperatorHome")
 	deny := errors.New("first operator guest proof changed")
@@ -41,7 +50,7 @@ func firstOperatorGuest(rt *platformstate.FleetRegistryRecord, op platformstate.
 		rt.VMInstance["ownerUid"] != in.UID || rt.VMInstance["builderSlug"] != in.Slug || rt.VMInstance["gatewayId"] != in.To ||
 		rt.VM["status"] != "RUNNING" || rt.VM["instanceId"] != g.instance || rt.VMStopOnPark != nil || rt.RetiredAt != nil ||
 		rt.VMHome["durableRebuildCandidate"] != nil || rt.VMHome["durableRebuildRetiredHome"] != nil ||
-		rt.VMHome["restoreCheckpoint"] != nil || rt.VMHome["returnOperationId"] != nil || rt.VMHome["parkRequestedAt"] != nil ||
+		rt.VMHome["restoreCheckpoint"] != nil || rt.VMHome["returnOperationId"] != nil ||
 		g.name == "" || g.zone == "" || g.source == "" || !instanceNumber.MatchString(g.instance) || !instanceNumber.MatchString(g.boot) ||
 		!instanceNumber.MatchString(g.image) || !instanceNumber.MatchString(g.disk) || h.HomeDisk["id"] != g.disk || h.HomeDisk["source"] != g.source ||
 		op.Status == "running" && (in.ClaimStartedAt < op.CreatedAt || op.Output["targetPodUid"] != compute.GatewayVMPodName(in.To, g.instance)) {
@@ -130,4 +139,59 @@ func (g operatorGuest) verify(ctx context.Context, vm compute.VmClient, in Hando
 		return errOperatorGuest
 	}
 	return nil
+}
+
+// VerifyFirstOperatorDelivery checks the completed activation against the
+// original blank-home receipt after deletion has detached the assignment.
+// The caller separately verifies the deletion claim and exclusion of writers.
+func VerifyFirstOperatorDelivery(ctx context.Context, tx *platformstate.Store, rt *platformstate.FleetRegistryRecord, target platformstate.GatewayRoot, u platformstate.PlatformUserRecord, disks compute.GuestDisks, deletion int64) error {
+	p := retirementObject(rt.VMInstance, "firstOperatorHome")
+	id, from := retirementText(p, "operationId"), retirementText(p, "sourceGatewayId")
+	if id == "" || !strings.HasPrefix(from, "shared-") || target.BuilderSlug == nil || target.Allocation == nil || u.OpenClaw.ManagedBy != "operator" {
+		return errOperatorGuest
+	}
+	moves, err := tx.Journal.ListOperationsForUID(ctx, u.UID, "migrate-user", nil)
+	if err != nil {
+		return err
+	}
+	var move *platformstate.OperationRecord
+	for i := range moves {
+		m := &moves[i]
+		if m.ID == id {
+			move = m
+		} else if m.Input["toGatewayId"] == target.GatewayID || m.Input["fromGatewayId"] == target.GatewayID || m.GatewayID != nil && *m.GatewayID == target.GatewayID {
+			return errOperatorGuest
+		}
+	}
+	if move == nil || move.Status != "succeeded" || move.SupersededBy != nil || move.CancellationRequestedAt != nil || move.CancelledByDeletionID != nil ||
+		move.RolledBack == nil || *move.RolledBack || move.StartedAt == nil || *move.StartedAt < retirementTime(rt.VM, "startedAt") ||
+		move.CutoverCommittedAt == nil || *move.CutoverCommittedAt < *move.StartedAt || move.CompletedAt == nil || *move.CompletedAt < *move.CutoverCommittedAt || *move.CompletedAt > deletion ||
+		move.SchedulerHandoffLost != nil || move.SchedulerHandoffReleased == nil || !*move.SchedulerHandoffReleased || move.SchedulerHandoffReleasedAt == nil || *move.SchedulerHandoffReleasedAt != *move.CompletedAt ||
+		move.Input["source"] != "operator-isolated-gateway" || move.Input["uid"] != u.UID || move.Input["userSlug"] != *target.BuilderSlug ||
+		move.Input["fromGatewayId"] != from || move.Input["toGatewayId"] != target.GatewayID || move.Output["sharedMoveVersion"] != "1" {
+		return errOperatorGuest
+	}
+	in := HandoffRequest{OperationID: id, MigrationID: "mig-" + id, UID: u.UID, Slug: *target.BuilderSlug, From: from, To: target.GatewayID,
+		BuilderLease: target.Allocation.LeaseID, ToRelease: target.DesiredRelease, ClaimStartedAt: *move.StartedAt, Epoch: int(retirementTime(p, "sourceEpoch"))}
+	session := moveSession{MoveState: MoveState{Operation: *move, Request: in}}
+	if !reflect.DeepEqual(move.SchedulerHandoff, session.handoff()) {
+		return errOperatorGuest
+	}
+	g, err := firstOperatorHome(rt, *move, in, target, u)
+	if err != nil || disks.BootDiskID != g.boot || disks.BootImageID != g.image || disks.Home["id"] != g.disk || disks.Home["source"] != g.source {
+		return errOperatorGuest
+	}
+	if err := VerifyBuilderDelivery(ctx, tx, *move, in, compute.GatewayVMPodName(in.To, g.instance)); err != nil {
+		return err
+	}
+	t, err := tx.ScheduleTransfers.Get(ctx, in.UID, in.MigrationID)
+	if err != nil {
+		return err
+	}
+	if t == nil || t.Slug != in.Slug || t.SourceGatewayID != from || t.TargetGatewayID != in.To || t.NativeExport != nil ||
+		t.RestoredTo != in.To || t.RestoreAttemptedTo != in.To || t.RestoredAt != t.RestoreAttemptedAt || t.RestoredAt < *move.CutoverCommittedAt ||
+		t.RestoredAt > *move.CompletedAt || t.RestoreFailures == nil || len(t.RestoreFailures) != 0 {
+		return errOperatorGuest
+	}
+	return verifyIdleOperatorTransfers(ctx, tx, in)
 }

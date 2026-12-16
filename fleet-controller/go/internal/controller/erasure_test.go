@@ -17,6 +17,7 @@ func TestSuspendBeforeImmediateErasure(t *testing.T) {
 }
 
 func testAccountErasure(t *testing.T, db *platformstate.Store) {
+	t.Run("delivered-guest", func(t *testing.T) { testSuspendHeldGuest(t, db, "delivered") })
 	t.Run("checkpoint-hold", func(t *testing.T) { testSuspendHeldGuest(t, db, "held") })
 	t.Run("cancelled-destination", func(t *testing.T) { testSuspendHeldGuest(t, db, "cancelled") })
 	t.Run("rolled-back-destination", func(t *testing.T) { testSuspendHeldGuest(t, db, "rollback") })
