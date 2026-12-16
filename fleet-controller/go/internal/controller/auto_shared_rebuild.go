@@ -9,6 +9,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 )
 
 func (r *rebuildRun) automaticGuest(ctx context.Context, tx *platformstate.Store, source bool) error {
@@ -101,6 +102,15 @@ func (r *rebuildRun) loadAutomatic(ctx context.Context, tx *platformstate.Store,
 	} else {
 		if r.prior == nil || r.prior.State != "quiescing" || r.prior.Epoch != r.epoch || u.Gateway.GatewayID != r.from || u.Fences.Migration["operationId"] != r.id {
 			return errRebuildOwner
+		}
+		if u.ActivationLease["status"] == "failed" {
+			ok, e := migration.ConfirmedSupersededActivation(ctx, tx, *u, *r.prior, op.CreatedAt)
+			if e != nil {
+				return e
+			}
+			if !ok {
+				return errRebuildOwner
+			}
 		}
 		if dispatch == nil {
 			if r.next != nil || u.Fences.RestoreFence != nil {
