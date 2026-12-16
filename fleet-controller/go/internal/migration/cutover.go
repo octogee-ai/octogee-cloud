@@ -17,6 +17,8 @@ type CutoverState struct {
 	Stores           []platformstate.AgentStoreRecord
 	Projects         []platformstate.WorkspaceProject
 	Transfer         platformstate.ScheduleTransfer
+
+	confirmedFailedDrain bool
 }
 
 func PlanSharedCutover(in HandoffRequest, s CutoverState, now int64) (platformstate.GatewayAssignment, []platformstate.AgentStoreRecord, error) {
@@ -39,7 +41,9 @@ func PlanSharedCutover(in HandoffRequest, s CutoverState, now int64) (platformst
 	if a.State != "quiescing" || a.Slug != in.Slug || a.Epoch != in.Epoch || a.UpdatedByOperationID == nil || *a.UpdatedByOperationID != in.OperationID || s.TargetAssignment != nil {
 		return empty, nil, errors.New("assignment custody changed")
 	}
-	if u.Slug == nil || *u.Slug != in.Slug || u.Gateway == nil || u.Gateway.GatewayID != in.From || u.Fences.RestoreFence != nil || u.Fences.Migration["operationId"] != op.ID || u.Fences.Migration["state"] != "moving" || !validMoveOwner(in, s.Source, s.Target, u, op, s.retirement) {
+	ownerOK := validMoveOwner(in, s.Source, s.Target, u, op, s.retirement) ||
+		s.confirmedFailedDrain && in.BuilderLease == "" && in.ReturnLease == "" && s.Source.DesiredStatus == "draining" && u.ActivationLease["status"] == "failed"
+	if u.Slug == nil || *u.Slug != in.Slug || u.Gateway == nil || u.Gateway.GatewayID != in.From || u.Fences.RestoreFence != nil || u.Fences.Migration["operationId"] != op.ID || u.Fences.Migration["state"] != "moving" || !ownerOK {
 		return empty, nil, errors.New("user migration ownership changed")
 	}
 	tr := s.Transfer
@@ -144,7 +148,11 @@ func ReadSharedCutover(ctx context.Context, tx *platformstate.Store, in HandoffR
 	if err != nil {
 		return CutoverState{}, err
 	}
-	return CutoverState{retirement: proof, Source: *source, Target: *target, User: *user, Op: *op, SourceAssignment: *prior, TargetAssignment: dst, Stores: stores, Projects: projects, Transfer: *transfer}, nil
+	failedDrain, err := ConfirmedFailedDrain(ctx, tx, *source, *target, *user, *prior, *op)
+	if err != nil {
+		return CutoverState{}, err
+	}
+	return CutoverState{confirmedFailedDrain: failedDrain, retirement: proof, Source: *source, Target: *target, User: *user, Op: *op, SourceAssignment: *prior, TargetAssignment: dst, Stores: stores, Projects: projects, Transfer: *transfer}, nil
 }
 
 func completedTask(task *platformstate.MigrationTransferTask, in HandoffRequest) bool {

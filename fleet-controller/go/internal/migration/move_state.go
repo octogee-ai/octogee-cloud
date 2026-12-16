@@ -189,7 +189,16 @@ func ReadMove(ctx context.Context, tx *platformstate.Store, expected platformsta
 		return state, err
 	}
 	if !validMoveOwner(req, state.Source, state.Target, *user, *op, state.retirement) {
-		return state, errScope
+		if req.BuilderLease != "" || req.ReturnLease != "" {
+			return state, errScope
+		}
+		ok, e := ConfirmedFailedDrain(ctx, tx, state.Source, state.Target, *user, a, *op)
+		if e != nil {
+			return state, e
+		}
+		if !ok {
+			return state, errScope
+		}
 	}
 	if state.retirement != nil && op.Input["source"] == "operator-isolated-gateway" {
 		boot := retirementText(retirementObject(user.Home.HomeMigration, "preparedFor"), "bootDiskId")

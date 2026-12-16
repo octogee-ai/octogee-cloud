@@ -1,0 +1,80 @@
+package migration
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+)
+
+// ConfirmedSupersededActivation applies only to automatic Shared drains. A legacy
+// failed lease can survive a later successful Shared placement. Preserve the
+// original lease and journal, and require both a newer assignment and proof
+// that the isolated target is gone. Call inside the current move transaction.
+//
+// Require a day of journal retention for queueing, retries and transfer.
+// admittedAt is Fleet's admission timestamp in Unix milliseconds. Rechecks
+// use this drain's original createdAt so the minimum never slides forward.
+func ConfirmedSupersededActivation(ctx context.Context, tx *platformstate.Store, u platformstate.PlatformUserRecord, a platformstate.GatewayAssignment, admittedAt int64) (bool, error) {
+	l := u.ActivationLease
+	target, source := retirementText(l, "targetGatewayId"), retirementText(l, "sourceGatewayId")
+	gen, failed := retirementTime(l, "generation"), retirementTime(l, "failedAt")
+	epoch, ok := l["sourceAssignmentEpoch"].(float64)
+	if l["status"] != "failed" || l["pendingDemand"] != nil || l["activeAt"] != nil || l["returnOperationId"] != nil || l["returnRequestedAt"] != nil ||
+		!u.Admitted || u.OpenClaw.ManagedBy == "operator" || u.Fences.PendingNativeSchedulerRetirement != nil ||
+		u.UID != a.UID || u.Slug == nil || *u.Slug != a.Slug || u.Gateway == nil || u.Gateway.GatewayID != a.GatewayID ||
+		!strings.HasPrefix(source, "shared-") || target == "" || strings.HasPrefix(target, "shared-") || retirementText(l, "leaseId") == "" ||
+		!ok || epoch < 0 || epoch >= float64(a.Epoch) || float64(int(epoch)) != epoch || failed == 0 || failed >= a.CreatedAt || gen == 0 {
+		return false, nil
+	}
+	id := fmt.Sprintf("builder-activate-%s-g%d", target, gen)
+	if l["activationOperationId"] != id {
+		return false, nil
+	}
+	op, err := tx.Journal.GetOperation(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	if op == nil || admittedAt < a.CreatedAt || op.ExpireAt == nil || *op.ExpireAt <= admittedAt || *op.ExpireAt-admittedAt <= (24*time.Hour).Milliseconds() {
+		return false, nil
+	}
+	if op.Kind != "migrate-user" || op.Status != "failed" || op.CompletedAt == nil || *op.CompletedAt <= 0 || *op.CompletedAt > failed ||
+		op.RolledBack == nil || !*op.RolledBack || op.CutoverCommittedAt != nil || op.SourceTransferExecution != nil || op.SourceRuntimeRecovery != nil || op.RestoreAttempt != nil ||
+		op.SchedulerHandoff != nil && (op.SchedulerHandoffReleased == nil || !*op.SchedulerHandoffReleased) ||
+		op.InputUID == nil || *op.InputUID != a.UID || op.GatewayID == nil || *op.GatewayID != target ||
+		op.Input["uid"] != a.UID || op.Input["userSlug"] != a.Slug || op.Input["source"] != "builder-activation-lease" ||
+		op.Input["fromGatewayId"] != source || op.Input["toGatewayId"] != target {
+		return false, nil
+	}
+	root, err := tx.Gateways.GetRoot(ctx, target)
+	if err != nil || root != nil {
+		return false, err
+	}
+	rt, err := tx.FleetRegistry.Get(ctx, target)
+	if err != nil || rt != nil {
+		return false, err
+	}
+	others, err := tx.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{GatewayClass: "isolated", OwnerUID: u.UID})
+	if err != nil {
+		return false, err
+	}
+	for _, r := range others {
+		if r.DesiredStatus != "retired" {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// ConfirmedFailedDrain binds the failed activation proof to a live automatic Shared drain.
+func ConfirmedFailedDrain(ctx context.Context, tx *platformstate.Store, src, dst platformstate.GatewayRoot, u platformstate.PlatformUserRecord, a platformstate.GatewayAssignment, op platformstate.OperationRecord) (bool, error) {
+	if src.GatewayClass != "shared" || dst.GatewayClass != "shared" || src.DesiredStatus != "draining" || dst.DesiredStatus != "running" ||
+		a.GatewayID != src.GatewayID || op.Input["fromGatewayId"] != src.GatewayID || op.Input["toGatewayId"] != dst.GatewayID ||
+		op.Input["builderLease"] != nil || op.Input["returnLease"] != nil ||
+		op.Origin == nil || *op.Origin != "automatic" || op.CreatedBy == nil || *op.CreatedBy != "glm-controller-placement-policy" || op.Input["source"] != "continuous-placement-policy" {
+		return false, nil
+	}
+	return ConfirmedSupersededActivation(ctx, tx, u, a, op.CreatedAt)
+}

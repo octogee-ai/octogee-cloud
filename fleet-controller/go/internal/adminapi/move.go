@@ -123,8 +123,25 @@ func (m PlacementMove) apply(ctx context.Context, tx *platformstate.Store, now i
 	l := u.ActivationLease
 	switch m.Source {
 	case placementSource:
-		if source.GatewayClass != "shared" || target.GatewayClass != "shared" || !slices.Contains([]string{"running", "draining"}, source.DesiredStatus) || len(l) > 0 && (l["status"] != "parked" || l["pendingDemand"] != nil) || m.ID != SharedDrainMove(rows[0], m.To, 0).ID {
+		if source.GatewayClass != "shared" || target.GatewayClass != "shared" || !slices.Contains([]string{"running", "draining"}, source.DesiredStatus) || m.ID != SharedDrainMove(rows[0], m.To, 0).ID {
 			return refuse("continuous placement requires the current shared assignment")
+		}
+		if len(l) > 0 && (l["status"] != "parked" || l["pendingDemand"] != nil) {
+			if l["status"] != "failed" {
+				return refuse("continuous placement requires an idle Shared lease")
+			}
+			// Keep an unresolved owner blocked without starving the rest of
+			// the placement pass. Only automatic drains may use this proof.
+			if !m.Drain {
+				return "", p.refuse("user-held", "failed activation requires a verified Shared drain")
+			}
+			ok, e := migration.ConfirmedSupersededActivation(ctx, tx, *u, rows[0], now)
+			if e != nil {
+				return "", e
+			}
+			if !ok {
+				return "", p.refuse("user-held", "failed activation is not proven superseded")
+			}
 		}
 	case leaseSource:
 		gen, ok := parseJSONNumberInt64(l["generation"])
