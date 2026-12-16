@@ -90,6 +90,7 @@ func TestDisklessReturnRestore(t *testing.T) {
 	l.mountProfiles.ReadAuthStore = func(context.Context, string) (map[string]any, error) { return nil, nil }
 	public, key := testEd25519Pair(t)
 	m := &MigrationHTTPState{GatewayID: "gw-test", PublicKey: public, Lifecycle: l, Runtime: l.Runtime, LookupEnv: lookup}
+	m.Log = func(s string) { t.Errorf("unexpected fresh restore diagnostics on diskless return: %q", s) }
 	call := func(sha string, code int) {
 		t.Helper()
 		raw, err := json.Marshal(map[string]any{"uid": "owner", "slug": "alice", "migrationId": mig, "snapshot": snap, "workspaceCommits": map[string]string{"workspace": sha}})
