@@ -43,7 +43,7 @@ func testExpiredRebuildLogin(t *testing.T, db *platformstate.Store) {
 		case "running":
 			vm["status"] = "RUNNING"
 		case "changed-id":
-			vm["instanceId"] = "456"
+			marker["instanceId"] = "9999999"
 		case "different-user":
 			marker["uid"] = "other"
 		case "early":
