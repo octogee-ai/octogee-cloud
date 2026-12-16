@@ -37,20 +37,24 @@ func (f controlGatewayFixture) GetFleetRegistry(_ context.Context, id string) (*
 }
 
 type mockBrokerAllStore struct {
-	users       map[string]*platformstate.PlatformUserRecord
-	slugs       map[string]*platformstate.PlatformUserRecord
-	secrets     map[string]*platformstate.UserSecret
-	modelCreds  map[string]*platformstate.ModelCredentialRecord
-	flows       map[string]*SubscriptionFlow
-	roots       map[string]*platformstate.GatewayRoot
-	gwTickets   map[string]*platformstate.GatewayTicket
-	ctrlTickets map[string]*platformstate.ControlTicket
-	ctrlSess    map[string]*platformstate.ControlSession
-	ws          map[string]*platformstate.WorkspaceRecord
-	projs       map[string]*platformstate.WorkspaceProject
-	channels    map[string]*platformstate.WorkspaceChannel
-	imports     map[string]*platformstate.AgentImportRecord
-	importPtrs  map[string]*platformstate.AgentImportPointer
+	users         map[string]*platformstate.PlatformUserRecord
+	slugs         map[string]*platformstate.PlatformUserRecord
+	secrets       map[string]*platformstate.UserSecret
+	modelCreds    map[string]*platformstate.ModelCredentialRecord
+	flows         map[string]*SubscriptionFlow
+	roots         map[string]*platformstate.GatewayRoot
+	gwTickets     map[string]*platformstate.GatewayTicket
+	ctrlTickets   map[string]*platformstate.ControlTicket
+	ctrlSess      map[string]*platformstate.ControlSession
+	ws            map[string]*platformstate.WorkspaceRecord
+	projs         map[string]*platformstate.WorkspaceProject
+	channels      map[string]*platformstate.WorkspaceChannel
+	imports       map[string]*platformstate.AgentImportRecord
+	importPtrs    map[string]*platformstate.AgentImportPointer
+	usageSummary  *usageledger.OwnerUsageSummary
+	usageErr      error
+	fundedLedgers map[string]*usageledger.StoredFundedBudgetLedger
+	fundedErr     error
 }
 
 func (m *mockBrokerAllStore) GetUser(_ context.Context, uid string) (*platformstate.PlatformUserRecord, error) {
@@ -94,7 +98,22 @@ func (m *mockBrokerAllStore) GetSubscriptionFlow(_ context.Context, fid string) 
 	return m.flows[fid], nil
 }
 func (m *mockBrokerAllStore) ReadUserUsageSummary(_ context.Context, _ string, _ int64) (*usageledger.OwnerUsageSummary, error) {
+	if m.usageErr != nil {
+		return nil, m.usageErr
+	}
+	if m.usageSummary != nil {
+		return m.usageSummary, nil
+	}
 	return &usageledger.OwnerUsageSummary{BalanceUsd: 10}, nil
+}
+func (m *mockBrokerAllStore) ReadFundedBudgetLedger(_ context.Context, ledgerKey string) (*usageledger.StoredFundedBudgetLedger, error) {
+	if m.fundedErr != nil {
+		return nil, m.fundedErr
+	}
+	if m.fundedLedgers == nil {
+		return nil, nil
+	}
+	return m.fundedLedgers[ledgerKey], nil
 }
 func (m *mockBrokerAllStore) GetGatewayRoot(_ context.Context, gwID string) (*platformstate.GatewayRoot, error) {
 	return m.roots[gwID], nil

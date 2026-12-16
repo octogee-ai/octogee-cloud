@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -130,13 +131,18 @@ func (h *HostedModelGrants) Resolve(ctx context.Context, _, ownerUID string, _ i
 	if stored == nil {
 		return OwnerModelBrokerGrant{}, &MissingOwnerModelBrokerGrantError{}
 	}
-	var grant OwnerModelBrokerGrant
+	grant := OwnerModelBrokerGrant{
+		Policy: ModelBrokerTokenPolicy{HouseFallback: true},
+	}
 	raw, _ := json.Marshal(stored.Grant)
 	if err := json.Unmarshal(raw, &grant); err != nil {
 		return OwnerModelBrokerGrant{}, err
 	}
 	if grant.Rail == "" {
-		grant.Rail = "operator"
+		grant.Rail = operatorRailID
+	}
+	if !isKnownModelBrokerRail(grant.Rail) {
+		return OwnerModelBrokerGrant{}, fmt.Errorf("model broker rail is not registered: %q", grant.Rail)
 	}
 	return grant, nil
 }

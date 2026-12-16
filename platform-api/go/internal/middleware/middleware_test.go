@@ -435,3 +435,60 @@ func TestUserIdentityBrokerHandler(t *testing.T) {
 		t.Fatalf("unexpected verify response: %+v", out)
 	}
 }
+
+func TestInternalUpstreamRouteTimeoutValidationAndOverride(t *testing.T) {
+	for _, invalid := range []string{
+		`[{"prefix":"/internal/slow","upstream":"http://product-api.octogee.svc:3002","policy":"self-scoped-gateway","timeoutMs":-1}]`,
+		`[{"prefix":"/internal/slow","upstream":"http://product-api.octogee.svc:3002","policy":"self-scoped-gateway","timeoutMs":999}]`,
+		`[{"prefix":"/internal/slow","upstream":"http://product-api.octogee.svc:3002","policy":"self-scoped-gateway","timeoutMs":300001}]`,
+	} {
+		if _, err := ParseInternalUpstreamRoutes(invalid); err == nil {
+			t.Fatalf("expected error for invalid timeoutMs route %s", invalid)
+		}
+	}
+
+	routes, err := ParseInternalUpstreamRoutes(`[
+		{"prefix":"/internal/slow","upstream":"http://product-api.octogee.svc:3002","policy":"self-scoped-gateway","timeoutMs":1000},
+		{"prefix":"/internal/fast","upstream":"http://product-api.octogee.svc:3002","policy":"self-scoped-gateway"}
+	]`)
+	if err != nil {
+		t.Fatalf("expected valid routes, got %v", err)
+	}
+
+	proxyMW, err := NewInternalUpstreamProxyMiddleware(InternalUpstreamProxyOptions{
+		Routes:     routes,
+		SigningKey: "super-secret-signing-key",
+		Timeout:    40 * time.Millisecond,
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			select {
+			case <-time.After(100 * time.Millisecond):
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
+				}, nil
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+		}),
+	}, nil)
+	if err != nil {
+		t.Fatalf("proxy init failed: %v", err)
+	}
+
+	gwCtx := WithBoundTenant(context.Background(), BoundTenant{Kind: "gateway", GatewayID: "gw1"})
+
+	// Route with timeoutMs=1000 exceeds the 40ms default timeout without being truncated by http.Client.Timeout.
+	recSlow := httptest.NewRecorder()
+	proxyMW.ServeHTTP(recSlow, httptest.NewRequest(http.MethodPost, "/internal/slow/ask", strings.NewReader(`{}`)).WithContext(gwCtx))
+	if recSlow.Code != http.StatusOK {
+		t.Fatalf("expected 200 for route with timeoutMs override, got %d: %s", recSlow.Code, recSlow.Body.String())
+	}
+
+	// Route without timeoutMs uses the 40ms default and returns 504 upstream_timeout.
+	recFast := httptest.NewRecorder()
+	proxyMW.ServeHTTP(recFast, httptest.NewRequest(http.MethodPost, "/internal/fast/ask", strings.NewReader(`{}`)).WithContext(gwCtx))
+	if recFast.Code != http.StatusGatewayTimeout {
+		t.Fatalf("expected 504 for route using default timeout, got %d: %s", recFast.Code, recFast.Body.String())
+	}
+}

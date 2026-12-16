@@ -52,6 +52,7 @@ type ByokBrokerStore interface {
 	CreateSubscriptionFlow(ctx context.Context, flow SubscriptionFlow) error
 	GetSubscriptionFlow(ctx context.Context, flowID string) (*SubscriptionFlow, error)
 	ReadUserUsageSummary(ctx context.Context, uid string, nowMs int64) (*usageledger.OwnerUsageSummary, error)
+	ReadFundedBudgetLedger(ctx context.Context, ledgerKey string) (*usageledger.StoredFundedBudgetLedger, error)
 }
 
 type ByokBrokerDeps struct {
@@ -205,8 +206,8 @@ func NewByokBrokerHandler(deps ByokBrokerDeps) http.Handler {
 			server.WriteError(w, http.StatusForbidden, "forbidden")
 			return
 		}
-		user, err := findAssignedUserByAgentID(r.Context(), deps.Store, bound.GatewayID, agentID)
-		if err != nil || !userAllowsInteractive(user) {
+		user, _ := credentialOwner(r.Context(), deps.Store, bound, agentID, false)
+		if !userAllowsInteractive(user) {
 			server.WriteError(w, http.StatusForbidden, "forbidden")
 			return
 		}
@@ -215,15 +216,12 @@ func NewByokBrokerHandler(deps ByokBrokerDeps) http.Handler {
 			return
 		}
 		nowMs := nowFn().UnixMilli()
-		summary, err := deps.Store.ReadUserUsageSummary(r.Context(), user.UID, nowMs)
+		res, err := buildAgentUsageStatus(r.Context(), deps, bound.GatewayID, user.UID, nowMs)
 		if err != nil {
 			server.WriteError(w, http.StatusServiceUnavailable, "agent usage unavailable")
 			return
 		}
-		server.WriteJSON(w, http.StatusOK, map[string]any{
-			"uid":     user.UID,
-			"summary": summary,
-		})
+		server.WriteJSON(w, http.StatusOK, res.status)
 	})
 
 	mux.HandleFunc("POST /broker-inspect", func(w http.ResponseWriter, r *http.Request) {
@@ -243,41 +241,32 @@ func NewByokBrokerHandler(deps ByokBrokerDeps) http.Handler {
 			server.WriteError(w, http.StatusBadRequest, "valid agentId and attested requester required")
 			return
 		}
-		user, err := findAssignedUserByAgentID(r.Context(), deps.Store, bound.GatewayID, agentID)
-		if err != nil || user == nil || user.UID != reqUID || (bound.OwnerUID != "" && bound.OwnerUID != user.UID) || !userAllowsInteractive(user) {
-			server.WriteError(w, http.StatusForbidden, "forbidden")
-			return
+		authorize := func() *platformstate.PlatformUserRecord {
+			user, _ := credentialOwner(r.Context(), deps.Store, bound, agentID, false)
+			if user == nil || user.UID != reqUID || (bound.OwnerUID != "" && bound.OwnerUID != user.UID) || !userAllowsInteractive(user) {
+				return nil
+			}
+			if deps.TurnVerifier != nil && !deps.TurnVerifier(r.Context(), r, bound.GatewayID, agentID, user.UID, user) {
+				return nil
+			}
+			return user
 		}
-		if deps.TurnVerifier != nil && !deps.TurnVerifier(r.Context(), r, bound.GatewayID, agentID, user.UID, user) {
+		user := authorize()
+		if user == nil {
 			server.WriteError(w, http.StatusForbidden, "forbidden")
 			return
 		}
 		nowMs := nowFn().UnixMilli()
-		summary, err := deps.Store.ReadUserUsageSummary(r.Context(), user.UID, nowMs)
+		payload, err := buildBrokerInspectPayload(r.Context(), deps, bound.GatewayID, user.UID, agentID, nowMs)
 		if err != nil {
 			server.WriteError(w, http.StatusServiceUnavailable, "broker inspection unavailable")
 			return
 		}
-		burstStart := usageledger.UsageWindowStartMs(nowMs)
-		weekStart := usageledger.WeekWindowStartMs(nowMs)
-		server.WriteJSON(w, http.StatusOK, map[string]any{
-			"schemaVersion": 1,
-			"agentId":       agentID,
-			"observedAt":    time.UnixMilli(nowMs).UTC().Format(time.RFC3339),
-			"summary":       summary,
-			"periods": map[string]any{
-				"burst": map[string]any{
-					"kind":     "fixed",
-					"startsAt": time.UnixMilli(burstStart).UTC().Format(time.RFC3339),
-					"resetAt":  time.UnixMilli(burstStart + 5*3600*1000).UTC().Format(time.RFC3339),
-				},
-				"week": map[string]any{
-					"kind":     "fixed",
-					"startsAt": time.UnixMilli(weekStart).UTC().Format(time.RFC3339),
-					"resetAt":  time.UnixMilli(weekStart + 7*24*3600*1000).UTC().Format(time.RFC3339),
-				},
-			},
-		})
+		if authorize() == nil {
+			server.WriteError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		server.WriteJSON(w, http.StatusOK, payload)
 	})
 
 	mux.HandleFunc("POST /byosub-user", func(w http.ResponseWriter, r *http.Request) {
@@ -580,4 +569,11 @@ func (p *PlatformStateByokStore) ReadUserUsageSummary(ctx context.Context, uid s
 		return nil, err
 	}
 	return &s, nil
+}
+
+func (p *PlatformStateByokStore) ReadFundedBudgetLedger(ctx context.Context, ledgerKey string) (*usageledger.StoredFundedBudgetLedger, error) {
+	if p.Ledger == nil {
+		return nil, nil
+	}
+	return p.Ledger.ReadFundedBudgetLedger(ctx, ledgerKey)
 }
