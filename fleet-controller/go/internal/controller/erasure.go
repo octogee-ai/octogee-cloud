@@ -255,7 +255,7 @@ func (d *deploymentReconciler) suspendAccount(ctx context.Context, op platformst
 				return err
 			}
 			if err := d.unmountUser(ctx, gateway, op.ID, value(j.Slug)); err != nil {
-				return err
+				return d.confirmReturnedEviction(ctx, op, j, err)
 			}
 			return d.store.Journal.PatchOperation(ctx, op.ID, map[string]any{"steps": []any{map[string]any{"name": "unmount-gateway", "status": status}}, "lastProgressAt": d.now().UnixMilli()}, opFence(op))
 		}
