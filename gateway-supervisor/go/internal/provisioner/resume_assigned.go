@@ -261,6 +261,14 @@ func (m *MigrationHTTPState) resumeAssigned(ctx context.Context, slug, migration
 		if !reload.OK {
 			return "", errUnconfirmed
 		}
+		if reload.WarningCount != 0 {
+			// Disabled accounts can warn even when all live owners resolved.
+			// Never start on a degraded or unreadable isolated snapshot.
+			owners, err := m.RPC.DegradedSecretsStatus(ctx)
+			if err != nil || len(owners) != 0 {
+				return "", errUnconfirmed
+			}
+		}
 		if err = current(); err != nil {
 			return "", err
 		}

@@ -25,6 +25,9 @@ type assignedRPC struct {
 	reloads, startCalls int
 	onReload            func() (SecretsReloadResult, error)
 	revision            string
+	degraded            []DegradedSecretOwner
+	statusErr           error
+	statusCalls         int
 }
 
 func (a *assignedRPC) ConfigGet(ctx context.Context) (ConfigGetResult, error) {
@@ -40,6 +43,10 @@ func (a *assignedRPC) SecretsReload(ctx context.Context) (SecretsReloadResult, e
 		return a.onReload()
 	}
 	return a.deliveryRPC.SecretsReload(ctx)
+}
+func (a *assignedRPC) DegradedSecretsStatus(context.Context) ([]DegradedSecretOwner, error) {
+	a.statusCalls++
+	return a.degraded, a.statusErr
 }
 func (a *assignedRPC) ConfigPatch(_ context.Context, patch any, base string, paths []string) (ConfigPatchResult, error) {
 	if base != "hash" {
@@ -163,7 +170,7 @@ func TestResumeCommittedSettingsOnlyAfterAssignment(t *testing.T) {
 	// The first resume enables the dormant account. OpenClaw may have
 	// published a cold secret owner even though the patch was applied.
 	// Subsequent attempts must retry the reload without rewriting config.
-	for _, mode := range []string{"reload-error", "missing-ack", "owner-changed", "epoch-changed", "config-replaced"} {
+	for _, mode := range []string{"reload-error", "missing-ack", "unresolved-owner", "status-error", "owner-changed", "epoch-changed", "config-replaced"} {
 		t.Run(mode, func(t *testing.T) {
 			before := rpc.reloads
 			rpc.onReload = func() (SecretsReloadResult, error) {
@@ -175,6 +182,12 @@ func TestResumeCommittedSettingsOnlyAfterAssignment(t *testing.T) {
 					return SecretsReloadResult{}, errRefuseStage
 				case "missing-ack":
 					return SecretsReloadResult{}, nil
+				case "unresolved-owner":
+					rpc.degraded = []DegradedSecretOwner{{OwnerKind: "account", OwnerID: "mattermost:alice-coach", State: "unavailable"}}
+					return SecretsReloadResult{OK: true, WarningCount: 1}, nil
+				case "status-error":
+					rpc.statusErr = errRefuseStage
+					return SecretsReloadResult{OK: true, WarningCount: 1}, nil
 				case "owner-changed":
 					reassigned.Store(true)
 				case "epoch-changed":
@@ -186,6 +199,8 @@ func TestResumeCommittedSettingsOnlyAfterAssignment(t *testing.T) {
 			}
 			defer func() {
 				rpc.onReload = nil
+				rpc.degraded = nil
+				rpc.statusErr = nil
 				rpc.revision = ""
 				reassigned.Store(false)
 				newEpoch.Store(false)
@@ -214,6 +229,11 @@ func TestResumeCommittedSettingsOnlyAfterAssignment(t *testing.T) {
 		t.Fatal("unexpected progress during broker outage")
 	}
 	reportUnavailable.Store(false)
+	// Disabled account references can warn without a degraded owner.
+	statusBefore := rpc.statusCalls
+	rpc.onReload = func() (SecretsReloadResult, error) {
+		return SecretsReloadResult{OK: true, WarningCount: 1}, nil
+	}
 	resume := func(request map[string]any) {
 		t.Helper()
 		reply := call(m, "resume", request, 200)
@@ -222,6 +242,10 @@ func TestResumeCommittedSettingsOnlyAfterAssignment(t *testing.T) {
 		}
 	}
 	resume(body)
+	rpc.onReload = nil
+	if rpc.statusCalls != statusBefore+1 {
+		t.Fatal("warning accepted without checking runtime owners")
+	}
 	if v, err := sysconfiglease.IsSystemConfigRuntimeProjection(root, "alice"); v || err != nil || provisioned.Load() != 2 || resumed.Load() != 1 {
 		t.Fatal("incomplete activation")
 	}
