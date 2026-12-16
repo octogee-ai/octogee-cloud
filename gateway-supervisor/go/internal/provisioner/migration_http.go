@@ -465,6 +465,10 @@ func (m *MigrationHTTPState) HandleUnmount(w http.ResponseWriter, r *http.Reques
 		busyImport(w)
 		return
 	}
+	if _, confirming := env.Parsed["suspension"]; confirming {
+		m.confirmSharedSuspension(w, r, env)
+		return
+	}
 	if _, erasing := env.Parsed["agentStoreErasure"]; erasing {
 		delete(m.verifiedExports, env.Slug)
 		m.handleErasure(w, r, env)
