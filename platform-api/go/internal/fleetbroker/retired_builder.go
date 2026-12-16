@@ -65,7 +65,7 @@ func retiredBuilderTarget(ctx context.Context, tx FleetBrokerStore, b middleware
 			pending = true
 		}
 	}
-	if !pending {
+	if !pending && !provisioningLease(u, a, root, current) {
 		prewarms, err := tx.ListOperationsForUID(ctx, u.UID, "prewarm-gateway", []string{"running"})
 		if err != nil || len(prewarms) != 1 {
 			return false, err
@@ -134,6 +134,38 @@ func flushedEpoch(op *platformstate.OperationRecord, epoch int64) bool {
 	return f["phase"] == "source-flushed" && sameInt(f["sourceEpoch"], epoch)
 }
 
+func provisioningLease(u *platformstate.PlatformUserRecord, a *platformstate.IsolatedGatewayAllocation, root *platformstate.GatewayRoot, current *platformstate.GatewayAssignment) bool {
+	l := u.ActivationLease
+	return l["leaseId"] == a.LeaseID && sameInt(l["generation"], int64(a.Generation)) &&
+		l["targetGatewayId"] == root.GatewayID && l["sourceGatewayId"] == current.GatewayID &&
+		sameInt(l["sourceAssignmentEpoch"], int64(current.Epoch)) &&
+		(l["builderSlug"] == str(u.Slug) || l["builderSlug"] == nil) &&
+		l["status"] == "provisioning" && l["activatingAt"] == nil && l["activationOperationId"] == nil && l["activeAt"] == nil
+}
+
+func plannedSharedRestore(op *platformstate.OperationRecord) bool {
+	return op.Input["durableRebuild"] == true && asObject(op.Input["plannedSharedRestore"]) != nil
+}
+
+func assignmentMatchesFinalMove(last *platformstate.OperationRecord, current *platformstate.GatewayAssignment) bool {
+	if !plannedSharedRestore(last) {
+		return *last.CutoverCommittedAt == current.CreatedAt
+	}
+	attempt := last.RestoreAttempt
+	dispatchedAt, ok := integer(attempt["dispatchedAt"])
+	return ok && dispatchedAt > 0 && dispatchedAt <= *last.CutoverCommittedAt &&
+		current.CreatedAt == dispatchedAt &&
+		attempt["phase"] == "acknowledged" &&
+		sameInt(attempt["acknowledgedAt"], *last.CutoverCommittedAt) &&
+		attempt["operationId"] == last.ID &&
+		attempt["uid"] == current.UID &&
+		attempt["slug"] == current.Slug &&
+		attempt["gatewayId"] == current.GatewayID &&
+		attempt["fromGatewayId"] == last.Input["fromGatewayId"] &&
+		sameInt(attempt["assignmentEpoch"], int64(current.Epoch)) &&
+		attempt["freshRuntimeStores"] == true
+}
+
 // Reject forks and gaps between the returned assignment and the current
 // one. A planned Shared restore pins its epoch in the operation input.
 func sharedPath(ops []platformstate.OperationRecord, returned *platformstate.OperationRecord, current *platformstate.GatewayAssignment, epoch int64) bool {
@@ -147,7 +179,7 @@ func sharedPath(ops []platformstate.OperationRecord, returned *platformstate.Ope
 			return false
 		}
 		n, ok := integer(asObject(op.SchedulerHandoff["forwardRecovery"])["sourceEpoch"])
-		if op.Input["durableRebuild"] == true && asObject(op.Input["plannedSharedRestore"]) != nil {
+		if plannedSharedRestore(op) {
 			n, ok = integer(op.Input["expectedSourceEpoch"])
 		} else if !flushedEpoch(op, n) {
 			return false
@@ -165,5 +197,5 @@ func sharedPath(ops []platformstate.OperationRecord, returned *platformstate.Ope
 		}
 		last = op
 	}
-	return epoch == int64(current.Epoch) && last.Input["toGatewayId"] == current.GatewayID && *last.CutoverCommittedAt == current.CreatedAt
+	return epoch == int64(current.Epoch) && last.Input["toGatewayId"] == current.GatewayID && assignmentMatchesFinalMove(last, current)
 }
