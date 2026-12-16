@@ -169,6 +169,11 @@ func NewWorkspaceCommitHandler(deps WorkspaceCommitDeps) http.Handler {
 			}
 			projPtr = &rawProj
 		}
+		complete, valid := body["completeOnboarding"].(bool)
+		if _, present := body["completeOnboarding"]; present && (!valid || complete && (body["project"] != nil || agentID != "octogee-"+slug+"-coach")) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Only a workspace coach can complete onboarding.", "code": "BAD_ONBOARDING"})
+			return
+		}
 		rawMsg, _ := body["message"].(string)
 		msg := strings.TrimSpace(rawMsg)
 		if jstext.Length(msg) > maxCommitMessageLen {
@@ -216,9 +221,10 @@ func NewWorkspaceCommitHandler(deps WorkspaceCommitDeps) http.Handler {
 		ghProject := workspace.IsTrustedGithubUserCheckout(dir) || workspace.IsGithubProjectCheckpoint(dir)
 		divertedBlobs := 0
 		res, gerr := workspace.CommitAndPushWorkspace(r.Context(), runner, dir, workspace.CommitAndPushOptions{
-			Message:    msg,
-			Author:     workspace.CommitAuthor{Name: fmt.Sprintf("Octo (%s)", slug), Email: slug + "@octogee.com"},
-			Repository: repo,
+			Message:            msg,
+			CompleteOnboarding: complete,
+			Author:             workspace.CommitAuthor{Name: fmt.Sprintf("Octo (%s)", slug), Email: slug + "@octogee.com"},
+			Repository:         repo,
 			BeforeCommit: func() workspace.CommitPreparation {
 				if ghProject {
 					return workspace.CommitPreparation{}
@@ -229,7 +235,12 @@ func NewWorkspaceCommitHandler(deps WorkspaceCommitDeps) http.Handler {
 					gcsPrefix = fmt.Sprintf("customers/%s/projects/%s", slug, *projPtr)
 					retain = true
 				}
-				div := divert(r.Context(), dir, workspace.BlobTarget{Slug: slug, ProjectSlug: projPtr, GCSPrefix: gcsPrefix}, retain, nil)
+				var exclude []string
+				if complete {
+					// A custom first-run file must remain untouched, even if binary.
+					exclude = []string{"BOOTSTRAP.md"}
+				}
+				div := divert(r.Context(), dir, workspace.BlobTarget{Slug: slug, ProjectSlug: projPtr, GCSPrefix: gcsPrefix}, retain, exclude)
 				if len(div.Failures) > 0 {
 					return workspace.CommitPreparation{Err: &workspace.GitError{
 						Code:  workspace.ErrBlobDiversion,
@@ -249,6 +260,8 @@ func NewWorkspaceCommitHandler(deps WorkspaceCommitDeps) http.Handler {
 		})
 		if gerr != nil {
 			switch gerr.Code {
+			case workspace.ErrOnboardingConflict:
+				writeJSON(w, http.StatusConflict, map[string]any{"error": "Onboarding could not be verified. Preserve customized BOOTSTRAP.md files.", "code": gerr.Code})
 			case workspace.ErrBlobDiversion:
 				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Binary files could not be stored; no commit was created.", "code": gerr.Code, "paths": gerr.Paths})
 			case workspace.ErrRepoMismatch:
@@ -270,12 +283,16 @@ func NewWorkspaceCommitHandler(deps WorkspaceCommitDeps) http.Handler {
 			})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
+		response := map[string]any{
 			"committed":       res.Committed,
 			"pushed":          res.Pushed,
 			"nothingToCommit": res.NothingToCommit,
 			"commit":          res.Commit,
 			"divertedBlobs":   divertedBlobs,
-		})
+		}
+		if complete {
+			response["onboardingComplete"] = true
+		}
+		writeJSON(w, http.StatusOK, response)
 	})
 }

@@ -55,6 +55,22 @@ describe("commit-client.commit", () => {
     );
   });
 
+  it("signs explicit completion and requires a confirmation from the edge", async () => {
+    const pushed = { committed: true, pushed: true, nothingToCommit: false, commit: PUSHED, divertedBlobs: 0 };
+    const { impl, calls } = fakeFetch({ ok: true, status: 200, payload: pushed });
+    const client = createCommitClient(clientOptions(impl));
+    await expect(client.commit(AGENT_ID, "acme", undefined, undefined, true)).rejects.toMatchObject({ code: "bad-response" });
+    const call = calls[0]!;
+    expect(call.body).toEqual({ agentId: AGENT_ID, slug: "acme", completeOnboarding: true });
+    expect(call.headers["x-octogee-agent-proof-signature"]).toBe(
+      createHmac("sha256", SECRET)
+        .update(`octogee-workspace-commit-v1\n1785000000000\n${COMMIT_PATH}\n${JSON.stringify(call.body)}`)
+        .digest("hex"),
+    );
+    const confirmed = fakeFetch({ ok: true, status: 200, payload: { ...pushed, onboardingComplete: true } });
+    await expect(createCommitClient(clientOptions(confirmed.impl)).commit(AGENT_ID, "acme", undefined, undefined, true)).resolves.toEqual(pushed);
+  });
+
   it("omits message when not provided", async () => {
     const { impl, calls } = fakeFetch({
       ok: true,

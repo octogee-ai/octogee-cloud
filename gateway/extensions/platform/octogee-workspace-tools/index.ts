@@ -39,6 +39,7 @@ interface PluginRegisterApi {
 const COMMIT_DESCRIPTION = [
   "Commit and push your workspace right now.",
   "Use this to commit and push your work explicitly after finishing a task, completing onboarding, or when the user asks.",
+  "When onboarding is finished, use complete_onboarding=true to retire the unmodified stock BOOTSTRAP.md and save setup. No separate delete tool is needed.",
   "Edits remain local until you intentionally commit and push.",
   "Returns whether anything was committed and pushed; a clean no-op if there were no changes.",
 ].join(" ");
@@ -64,6 +65,9 @@ export default definePluginEntry({
         name: "workspace_commit",
         description: COMMIT_DESCRIPTION,
         parameters: Type.Object({
+          complete_onboarding: Type.Optional(Type.Boolean({
+            description: "Workspace coach only. Use once after completing the first-run instructions and recording the user's choices. Leave BOOTSTRAP.md intact for this call.",
+          })),
           message: Type.Optional(
             Type.String({
               description: "Optional commit message. Defaults to 'agent: workspace commit'.",
@@ -74,13 +78,18 @@ export default definePluginEntry({
           const message = typeof rawParams.message === "string" ? rawParams.message : undefined;
           try {
             const lane = resolveLane(ctx);
-            const result = await client.commit(ctx.agentId as string, lane.slug, message, lane.project ?? undefined);
+            const complete = rawParams.complete_onboarding === true;
+            if (complete && lane.project) {
+              throw new WorkspaceToolError("not-coach", "Only a workspace coach can complete onboarding.");
+            }
+            const result = await client.commit(ctx.agentId as string, lane.slug, message, lane.project ?? undefined, complete);
             return jsonResult({
               committed: result.committed,
               pushed: result.pushed,
               nothing_to_commit: result.nothingToCommit,
               commit: result.commit,
               diverted_blobs: result.divertedBlobs,
+              ...(complete ? { onboarding_complete: true } : {}),
             });
           } catch (err) {
             return errorResult(err);

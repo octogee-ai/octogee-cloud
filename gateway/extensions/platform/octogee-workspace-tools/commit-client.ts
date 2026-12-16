@@ -35,7 +35,7 @@ export interface CommitClientOptions {
 }
 
 export interface CommitClient {
-  commit(agentId: string, slug: string, message?: string, project?: string): Promise<CommitResult>;
+  commit(agentId: string, slug: string, message?: string, project?: string, completeOnboarding?: boolean): Promise<CommitResult>;
 }
 
 const CONTROL_ERROR = "control-error" as const;
@@ -82,10 +82,11 @@ export function createCommitClient(opts: CommitClientOptions = {}): CommitClient
   const base = (opts.controlUrl ?? DEFAULT_CONTROL_URL).replace(/\/$/, "");
   const doFetch: FetchLike = opts.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
 
-  async function commit(agentId: string, slug: string, message?: string, project?: string): Promise<CommitResult> {
+  async function commit(agentId: string, slug: string, message?: string, project?: string, completeOnboarding?: boolean): Promise<CommitResult> {
     const body: Record<string, unknown> = { agentId, slug };
     if (message && message.trim()) body.message = message.trim();
     if (project) body.project = project;
+    if (completeOnboarding) body.completeOnboarding = true;
     const serializedBody = JSON.stringify(body);
     const proofHeaders = await agentProofHeaders(agentId, serializedBody, opts);
 
@@ -117,7 +118,11 @@ export function createCommitClient(opts: CommitClientOptions = {}): CommitClient
       );
     }
 
-    return pushedCommitResult(parsed);
+    const result = pushedCommitResult(parsed);
+    if (completeOnboarding && boolField(parsed, "onboardingComplete") !== true) {
+      throw new WorkspaceToolError("bad-response", "Checkpoint pushed, but onboarding completion was not confirmed");
+    }
+    return result;
   }
 
   return { commit };

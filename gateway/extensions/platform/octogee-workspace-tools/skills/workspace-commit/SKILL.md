@@ -16,6 +16,21 @@ not saved by Shared runtimes. Changes since the last successful save remain
 local, and a failed push leaves them unsaved remotely. The shutdown flush has a
 deadline and cannot guarantee that an outstanding save finishes before exit.
 
+## Finishing onboarding
+
+After following the first-run instructions and saving the choices your user
+actually made, the workspace coach can retire the original `BOOTSTRAP.md`
+and save the setup in one call.
+
+```
+workspace_commit({ "message": "finished onboarding", "complete_onboarding": true })
+```
+
+Leave the file intact for this call. The platform checks that it still matches
+the original template. Only confirm completion when both `pushed` and
+`onboarding_complete` are true. Preserve customized instructions. Continue
+helping with the user's request while setup is pending.
+
 ## How
 
 ```
