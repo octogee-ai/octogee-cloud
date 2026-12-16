@@ -13,8 +13,8 @@ import (
 
 const (
 	bootstrapFile = "BOOTSTRAP.md"
-	// SHA-256 of the identical trial and octogee first-run templates in
-	// product 788092cc5c. A template revision requires explicit review.
+	// SHA-256 of the stock first-run BOOTSTRAP.md templates in product
+	// 788092cc5c. A template revision requires explicit review.
 	stockBootstrapSHA256               = "76b3f23c6b5965c5d3c25cf41d4919703b1ca966754cba1235ba6cbfc8ba8ce8"
 	ErrOnboardingConflict GitErrorCode = "ONBOARDING_CONFLICT"
 )
