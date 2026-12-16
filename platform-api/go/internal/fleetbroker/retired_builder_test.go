@@ -137,3 +137,126 @@ func TestCompletedBuilderTarget(t *testing.T) {
 	check(t, s, b, prior, false)
 	check(t, s, b, returned, false)
 }
+
+func TestCompletedBuilderTargetAfterPlannedSharedRestore(t *testing.T) {
+	const prior = "mig-builder-activate-gw1-g2"
+	const returned = "mig-builder-return-gw1-g2"
+	check := func(t *testing.T, s *retirementStore, b middleware.BoundTenant, terminal string, want bool) {
+		t.Helper()
+		body := fmt.Sprintf(`{"nativeBoot":true,"completedTargetMigrationId":%q}`, terminal)
+		id := asObject(postFleet(t, FleetDeps{Store: s}, b, "/builder-identity", body, 200)["identity"])
+		if id["bootMode"] != "prelaunch" || want && id["retiredTargetMigrationId"] != terminal || !want && id["retiredTargetMigrationId"] != nil {
+			t.Fatalf("unexpected identity %v", id)
+		}
+	}
+	fixture := func(legacy bool) (*retirementStore, middleware.BoundTenant) {
+		s, b := retainedFixture(legacy)
+		u := s.users["u1"]
+		rebuild := s.ops[2]
+		rebuild.CutoverCommittedAt = new(int64(35))
+		rebuild.CompletedAt = new(int64(36))
+		rebuild.RestoreAttempt = map[string]any{
+			"operationId":        rebuild.ID,
+			"uid":                u.UID,
+			"slug":               *u.Slug,
+			"gatewayId":          "shared-b",
+			"fromGatewayId":      "shared-a",
+			"assignmentEpoch":    8,
+			"phase":              "acknowledged",
+			"dispatchedAt":       31,
+			"acknowledgedAt":     35,
+			"freshRuntimeStores": true,
+		}
+		next := s.ops[4]
+		next.Input["fromGatewayId"] = "shared-b"
+		s.ops = []platformstate.OperationRecord{s.ops[0], s.ops[1], rebuild, next}
+		u.Gateway = &platformstate.IsolatedGatewayMirror{GatewayID: "shared-b"}
+		delete(s.assignments, "shared-c")
+		s.assignments["shared-b"] = []platformstate.GatewayAssignment{{GatewayID: "shared-b", UID: u.UID, Slug: *u.Slug, Epoch: 8, State: "serving", Source: "migrate-user", CreatedAt: 31, UpdatedAt: 35}}
+		s.roots["shared-b"] = &platformstate.GatewayRoot{GatewayID: "shared-b", GatewayClass: "shared"}
+		u.ActivationLease["sourceGatewayId"] = "shared-b"
+		u.ActivationLease["sourceAssignmentEpoch"] = 8
+		return s, b
+	}
+	for _, legacy := range []bool{false, true} {
+		s, b := fixture(legacy)
+		check(t, s, b, prior, true)
+		check(t, s, b, returned, true)
+	}
+	for name, change := range map[string]func(*retirementStore){
+		"missing restoreAttempt":       func(s *retirementStore) { s.ops[2].RestoreAttempt = nil },
+		"unacknowledged restore":       func(s *retirementStore) { s.ops[2].RestoreAttempt["phase"] = "dispatched" },
+		"mismatched dispatchedAt":      func(s *retirementStore) { s.ops[2].RestoreAttempt["dispatchedAt"] = 32 },
+		"mismatched acknowledgedAt":    func(s *retirementStore) { s.ops[2].RestoreAttempt["acknowledgedAt"] = 34 },
+		"dispatched after cutover":     func(s *retirementStore) { s.ops[2].RestoreAttempt["dispatchedAt"] = 36; s.assignments["shared-b"][0].CreatedAt = 36 },
+		"mismatched restore operation": func(s *retirementStore) { s.ops[2].RestoreAttempt["operationId"] = "other" },
+		"mismatched restore gateway":   func(s *retirementStore) { s.ops[2].RestoreAttempt["gatewayId"] = "shared-c" },
+		"mismatched restore epoch":     func(s *retirementStore) { s.ops[2].RestoreAttempt["assignmentEpoch"] = 9 },
+		"mismatched restore uid":       func(s *retirementStore) { s.ops[2].RestoreAttempt["uid"] = "other" },
+		"mismatched restore slug":      func(s *retirementStore) { s.ops[2].RestoreAttempt["slug"] = "bob" },
+		"freshRuntimeStores false":     func(s *retirementStore) { s.ops[2].RestoreAttempt["freshRuntimeStores"] = false },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, b := fixture(true)
+			change(s)
+			check(t, s, b, prior, false)
+			check(t, s, b, returned, false)
+		})
+	}
+}
+
+func TestCompletedBuilderTargetDuringProvisioningLease(t *testing.T) {
+	const prior = "mig-builder-activate-gw1-g2"
+	const returned = "mig-builder-return-gw1-g2"
+	check := func(t *testing.T, s *retirementStore, b middleware.BoundTenant, terminal string, want bool) {
+		t.Helper()
+		body := fmt.Sprintf(`{"nativeBoot":true,"completedTargetMigrationId":%q}`, terminal)
+		id := asObject(postFleet(t, FleetDeps{Store: s}, b, "/builder-identity", body, 200)["identity"])
+		if id["bootMode"] != "prelaunch" || want && id["retiredTargetMigrationId"] != terminal || !want && id["retiredTargetMigrationId"] != nil {
+			t.Fatalf("unexpected identity %v", id)
+		}
+	}
+	fixture := func(legacy bool) (*retirementStore, middleware.BoundTenant) {
+		s, b := retainedFixture(legacy)
+		s.ops = s.ops[:4]
+		s.users["u1"].ActivationLease = platformstate.UserActivationLease{
+			"leaseId":               "lease",
+			"targetGatewayId":       "gw1",
+			"generation":            3,
+			"sourceGatewayId":       "shared-c",
+			"sourceAssignmentEpoch": 9,
+			"builderSlug":           "alice",
+			"status":                "provisioning",
+		}
+		return s, b
+	}
+	for _, legacy := range []bool{false, true} {
+		s, b := fixture(legacy)
+		check(t, s, b, prior, true)
+		check(t, s, b, returned, true)
+	}
+	for name, change := range map[string]func(*retirementStore){
+		"activating without pending op": func(s *retirementStore) {
+			s.users["u1"].ActivationLease["status"] = "activating"
+			s.users["u1"].ActivationLease["activationOperationId"] = "builder-activate-gw1-g3"
+		},
+		"activatingAt set": func(s *retirementStore) {
+			s.users["u1"].ActivationLease["activatingAt"] = 50
+			s.users["u1"].ActivationLease["activationOperationId"] = "builder-activate-gw1-g3"
+		},
+		"activationOperationId set": func(s *retirementStore) {
+			s.users["u1"].ActivationLease["activationOperationId"] = "builder-activate-gw1-g3"
+		},
+		"nil builderSlug allowed": func(s *retirementStore) {
+			delete(s.users["u1"].ActivationLease, "builderSlug")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, b := fixture(true)
+			change(s)
+			want := name == "nil builderSlug allowed"
+			check(t, s, b, prior, want)
+			check(t, s, b, returned, want)
+		})
+	}
+}
