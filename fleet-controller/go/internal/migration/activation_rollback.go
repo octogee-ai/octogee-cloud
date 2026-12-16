@@ -154,6 +154,10 @@ func verifyRollbackTransfers(ctx context.Context, tx *platformstate.Store, op *p
 			return errRetirement
 		}
 	}
+	return verifyIdleOperatorTransfers(ctx, tx, in)
+}
+
+func verifyIdleOperatorTransfers(ctx context.Context, tx *platformstate.Store, in HandoffRequest) error {
 	tasks, err := tx.MigrationTasks.ListByStatus(ctx, []string{"running", "pending"})
 	if err != nil {
 		return err
