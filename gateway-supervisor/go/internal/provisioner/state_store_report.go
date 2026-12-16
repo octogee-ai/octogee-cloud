@@ -20,17 +20,24 @@ func (r *stateStoreReport) current() *runtimerestore.PostgresAnchor {
 }
 
 func (r *stateStoreReport) run(ctx context.Context, interval time.Duration) {
+	// A restore can replace the store while the supervisor stays alive.
+	// Bound each background read and withdraw the report on any bad sample.
+	unreadable := false
 	for ctx.Err() == nil {
-		anchor, err := r.ops.ReadPostgresAgentAnchor(ctx, r.file)
-		if err == nil && anchor != nil && runtimerestore.IsPostgresAnchorValid(*anchor) {
-			r.known.Store(anchor)
-			return
+		read, cancel := context.WithTimeout(ctx, 5*time.Second)
+		anchor, err := r.ops.ReadPostgresAgentAnchor(read, r.file)
+		cancel()
+		if err != nil || anchor == nil || !runtimerestore.IsPostgresAnchorValid(*anchor) {
+			anchor = nil
 		}
-		if err != nil && r.log != nil {
-			r.log("[state-store] local state anchor unreadable: " + err.Error())
+		r.known.Store(anchor)
+		if err != nil && !unreadable && r.log != nil && ctx.Err() == nil {
+			r.log("[state-store] local state anchor unreadable")
 		}
+		unreadable = err != nil
 		select {
 		case <-ctx.Done():
+			return
 		case <-time.After(interval):
 		}
 	}
