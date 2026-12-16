@@ -19,6 +19,7 @@ import (
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/jstext"
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/logging"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/workspacegit"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/workspacelease"
 )
 
@@ -348,7 +349,7 @@ func DefaultGitRunner(ctx context.Context, cwd string, args []string, stdin stri
 	switch args[0] {
 	case "status", "diff", "diff-tree", "log", "branch", "switch", "add", "reset", "rm", "rev-parse", "ls-files", "ls-remote", "push", "ls-tree", "cat-file", "fetch", "merge-base", "merge", "rebase":
 	case "-c":
-		if len(args) < 5 || !strings.HasPrefix(args[1], "user.name=") || args[2] != "-c" || !strings.HasPrefix(args[3], "user.email=") || (args[4] != "commit" && args[4] != "rebase") {
+		if len(args) < 5 || !strings.HasPrefix(args[1], "user.name=") || args[2] != "-c" || !strings.HasPrefix(args[3], "user.email=") || (args[4] != "commit" && args[4] != "rebase" && args[4] != "merge") {
 			return "", &GitError{Code: ErrInternal, Message: "invalid git identity options"}
 		}
 	default:
@@ -440,11 +441,16 @@ func ParsePorcelain(stdout string) []StatusEntry {
 	return entries
 }
 
+const (
+	workspaceMounted     = ".system/.mounted"
+	workspaceMigratingIn = ".system/.migrating-in"
+)
+
 func WorkspaceExcludedPaths(dir string) []string {
 	if filepath.Base(filepath.Dir(dir)) == "projects" {
 		return []string{OpenClawScratchPath}
 	}
-	return []string{OpenClawScratchPath, "projects", strings.Join(ProjectAgentWorkspaceParts, "/")}
+	return []string{OpenClawScratchPath, "projects", strings.Join(ProjectAgentWorkspaceParts, "/"), workspaceMounted, workspaceMigratingIn}
 }
 
 func excludedPathspecs(dir string) []string {
@@ -709,6 +715,42 @@ func acquireWorkspaceMutationLease(dir, root string) (func(), bool) {
 	return func() { once.Do(func() { _ = lease.Release() }) }, true
 }
 
+// A mounted workspace can predate the supervisor's clone-time checks.
+// Validate before staging any edits. A staged change also requires checking
+// HEAD, since the index may already have lost the original marker contents.
+func checkMarkerRemoval(ctx context.Context, runner GitRunner, dir string) *GitError {
+	run := func(args ...string) (string, *GitError) {
+		return runner(ctx, dir, append(args, "--", workspaceMounted, workspaceMigratingIn), "", DefaultGitTimeout)
+	}
+	refuse := &GitError{Code: ErrInternal, Message: "workspace contains an unexpected runtime marker"}
+	index, gerr := run("ls-files", "--stage", "-z")
+	if gerr != nil {
+		return gerr
+	}
+	paths, err := workspacegit.EmptyRuntimeMarkers(index, workspaceMounted, workspaceMigratingIn)
+	if err != nil {
+		return refuse
+	}
+	for _, name := range paths {
+		info, e := os.Lstat(filepath.Join(dir, name))
+		if !os.IsNotExist(e) && (e != nil || !info.Mode().IsRegular() || info.Size() != 0) {
+			return refuse
+		}
+	}
+	staged, gerr := run("diff", "--cached", "--name-only", "-z")
+	if gerr != nil || staged == "" {
+		return gerr
+	}
+	tree, gerr := run("ls-tree", "-z", "HEAD")
+	if gerr != nil {
+		return gerr
+	}
+	if _, err := workspacegit.EmptyRuntimeMarkers(tree, workspaceMounted, workspaceMigratingIn); err != nil {
+		return refuse
+	}
+	return nil
+}
+
 func GitCommit(ctx context.Context, runner GitRunner, dir, message string, author CommitAuthor, excludePaths []string, repo CheckoutRepository) (CommitResult, *GitError) {
 	if runner == nil {
 		runner = DefaultGitRunner
@@ -732,6 +774,11 @@ func GitCommit(ctx context.Context, runner GitRunner, dir, message string, autho
 		}
 	}
 
+	if repo.Kind == "workspace" {
+		if err := checkMarkerRemoval(ctx, runner, dir); err != nil {
+			return CommitResult{}, err
+		}
+	}
 	excludedSet := map[string]bool{}
 	for _, p := range append(WorkspaceExcludedPaths(dir), excludePaths...) {
 		if p != "" {
@@ -782,7 +829,9 @@ func GitCommit(ctx context.Context, runner GitRunner, dir, message string, autho
 		_, _ = runner(ctx, dir, args, "", DefaultGitTimeout)
 	}
 	if len(excluded) > 0 {
-		args := []string{"rm", "-r", "--cached", "--ignore-unmatch", "--"}
+		// The supervisor keeps tracked legacy runtime markers out of the
+		// worktree using skip-worktree. Remove those index entries too.
+		args := []string{"rm", "-r", "--cached", "--sparse", "--ignore-unmatch", "--"}
 		for _, p := range excluded {
 			args = append(args, ":(literal)"+p)
 		}
@@ -922,6 +971,13 @@ func CheckCleanAndSyncedWithOrigin(ctx context.Context, runner GitRunner, dir st
 	}
 	if !fullCommitHashRe.MatchString(oid) || head == "" || head == "(detached)" || upstream == "" || ab != "+0 -0" {
 		return false, "", nil
+	}
+	if repo.Kind == "workspace" {
+		// A clean legacy checkout still needs one save to retire tracked markers.
+		markers, err := runner(ctx, dir, []string{"ls-tree", oid, "--", workspaceMounted, workspaceMigratingIn}, "", DefaultGitTimeout)
+		if err != nil || markers != "" {
+			return false, "", err
+		}
 	}
 	var remoteBranch string
 	if cp := checkpointBranchFromDir(dir); cp != "" {
@@ -1102,9 +1158,33 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 			}
 		}
 	} else {
-		_, _ = runner(ctx, dir, []string{"fetch", "--no-tags", endOfOptions, "origin", "+refs/heads/" + branch + ":refs/remotes/origin/" + branch}, "", DefaultGitPushTimeout)
-		if _, rerr := runner(ctx, dir, []string{"-c", "user.name=" + opts.Author.Name, "-c", "user.email=" + opts.Author.Email, "rebase", endOfOptions, "origin/" + branch}, "", DefaultGitCommitTimeout); rerr != nil {
-			_, _ = runner(ctx, dir, []string{"rebase", "--abort"}, "", DefaultGitTimeout)
+		remote := "refs/remotes/origin/" + branch
+		_, _ = runner(ctx, dir, []string{"fetch", "--no-tags", "--no-recurse-submodules", endOfOptions, "origin", "+refs/heads/" + branch + ":" + remote}, "", DefaultGitPushTimeout)
+		action := "rebase"
+		if opts.Repository.Kind == "workspace" {
+			// Never replay remote marker changes onto live runtime state. If
+			// only our side retired markers, rebase would first check out the
+			// old tree over the live files. Merge from the cleaned side instead.
+			changes := func(revs string) (string, *GitError) {
+				return runner(ctx, dir, []string{"log", "-1", "--full-history", "--format=%H", revs, "--", workspaceMounted, workspaceMigratingIn}, "", DefaultGitTimeout)
+			}
+			if touched, err := changes(remote + "...HEAD"); err != nil {
+				action = ""
+			} else if touched != "" {
+				action = ""
+				if incoming, e := changes("HEAD.." + remote); e == nil && incoming == "" {
+					action = "merge"
+				}
+			}
+		}
+		if action != "" {
+			args := []string{"-c", "user.name=" + opts.Author.Name, "-c", "user.email=" + opts.Author.Email, action}
+			if action == "merge" {
+				args = append(args, "--no-edit", "--no-overwrite-ignore", "--no-verify")
+			}
+			if _, rerr := runner(ctx, dir, append(args, endOfOptions, remote), "", DefaultGitCommitTimeout); rerr != nil {
+				_, _ = runner(ctx, dir, []string{action, "--abort"}, "", DefaultGitTimeout)
+			}
 		}
 	}
 
