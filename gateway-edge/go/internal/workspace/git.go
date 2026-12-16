@@ -625,6 +625,12 @@ func IsGithubProjectCheckpoint(dir string) bool {
 	return checkpointBranchFromDir(dir) != ""
 }
 
+// The broker can identify a GitHub checkout without issuing a token.
+// Legacy callers also rely on the checkout itself to identify GitHub.
+func (repo CheckoutRepository) requiresPullRequest(dir string) bool {
+	return repo.Kind == "github-checkout" || IsTrustedGithubUserCheckout(dir)
+}
+
 func IsTrustedGithubUserCheckout(dir string) bool {
 	cfg, ok := readGitMetadataText(dir, "config")
 	if !ok {
@@ -737,7 +743,7 @@ func GitCommit(ctx context.Context, runner GitRunner, dir, message string, autho
 		excluded = append(excluded, k)
 	}
 	var reserved []string
-	if cp != "" || IsTrustedGithubUserCheckout(dir) {
+	if cp != "" || repo.requiresPullRequest(dir) {
 		reserved = append(reserved, githubProjectMetaPaths...)
 	}
 
@@ -831,7 +837,7 @@ func GitPush(ctx context.Context, runner GitRunner, dir, branch string, setUpstr
 	if gerr := RequireCheckoutRepository(dir, repo); gerr != nil {
 		return gerr
 	}
-	if IsTrustedGithubUserCheckout(dir) {
+	if repo.requiresPullRequest(dir) {
 		return &GitError{Code: ErrInternal, Message: githubPublishRequiredMsg}
 	}
 	if cp := checkpointBranchFromDir(dir); cp != "" {
@@ -888,7 +894,7 @@ func CheckCleanAndSyncedWithOrigin(ctx context.Context, runner GitRunner, dir st
 	if gerr := RequireCheckoutRepository(dir, repo); gerr != nil {
 		return false, "", gerr
 	}
-	if IsTrustedGithubUserCheckout(dir) {
+	if repo.requiresPullRequest(dir) {
 		return false, "", nil
 	}
 	out, gerr := runner(ctx, dir, append([]string{"status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--"}, excludedPathspecs(dir)...), "", DefaultGitTimeout)
@@ -1047,7 +1053,7 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 		return CommitAndPushResult{}, gerr
 	}
 	committed := !commitRes.Empty
-	if IsTrustedGithubUserCheckout(dir) {
+	if opts.Repository.requiresPullRequest(dir) {
 		return CommitAndPushResult{
 			Committed:       committed,
 			Pushed:          false,

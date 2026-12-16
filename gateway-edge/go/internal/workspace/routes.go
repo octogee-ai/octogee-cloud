@@ -566,7 +566,7 @@ func NewWorkspaceGitHandler(deps GitHandlerDeps, gatewayIDFromCtx func(*http.Req
 			if !ok {
 				return
 			}
-			if target.GithubToken != nil {
+			if target.GithubToken != nil || target.Repository.Kind == "github-checkout" {
 				writeJSON(w, http.StatusConflict, map[string]any{"error": githubPublishRequiredMsg})
 				return
 			}

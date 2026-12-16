@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -126,7 +127,13 @@ func workspaceCommandEnv(ctx context.Context, dir, command string, env []string)
 	if err != nil {
 		return nil, err
 	}
-	if command != "ls-remote" && command != "push" && command != "fetch" || strings.HasPrefix(m.repo, "github:") {
+	if strings.HasPrefix(m.repo, "github:") {
+		if command == "push" {
+			return nil, errors.New(githubPublishRequiredMsg)
+		}
+		return env, nil
+	}
+	if command != "ls-remote" && command != "push" && command != "fetch" {
 		return env, nil
 	}
 	config, err := workspacegit.RequestEnvironment(ctx, m.slug, m.repo, command == "push")
