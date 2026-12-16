@@ -56,7 +56,14 @@ func retireStockBootstrap(ctx context.Context, runner GitRunner, dir, expectedSH
 	if removed {
 		return nil
 	}
-	if err != nil || !info.Mode().IsRegular() || info.Size() != int64(len(original)) || index != "100644 "+oid+" 0\t"+bootstrapFile+"\x00" {
+	if index != "100644 "+oid+" 0\t"+bootstrapFile+"\x00" {
+		return refuse
+	}
+	if os.IsNotExist(err) {
+		_, e = runner(ctx, dir, []string{"rm", "--cached", "--", bootstrapFile}, "", DefaultGitTimeout)
+		return e
+	}
+	if err != nil || !info.Mode().IsRegular() || info.Size() != int64(len(original)) {
 		return refuse
 	}
 	st, ok := info.Sys().(*syscall.Stat_t)
