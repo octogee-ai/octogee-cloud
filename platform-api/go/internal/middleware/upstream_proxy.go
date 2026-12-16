@@ -27,6 +27,8 @@ const (
 	VerifiedTenantHeader    = "x-octogee-verified-tenant"
 	VerifiedTenantSigHeader = "x-octogee-verified-tenant-sig"
 	defaultProxyTimeout     = 30 * time.Second
+	minRouteTimeoutMs       = 1000
+	maxRouteTimeoutMs       = 300000
 )
 
 var hopByHopHeaders = map[string]struct{}{
@@ -41,10 +43,11 @@ var hopByHopHeaders = map[string]struct{}{
 }
 
 type InternalUpstreamRoute struct {
-	Prefix   string   `json:"prefix"`
-	Upstream string   `json:"upstream"`
-	Policy   string   `json:"policy"`
-	Actors   []string `json:"actors,omitempty"`
+	Prefix    string   `json:"prefix"`
+	Upstream  string   `json:"upstream"`
+	Policy    string   `json:"policy"`
+	Actors    []string `json:"actors,omitempty"`
+	TimeoutMs int      `json:"timeoutMs,omitempty"`
 }
 
 type VerifiedTenantPayload struct {
@@ -121,12 +124,16 @@ func ParseInternalUpstreamRoutes(raw string) ([]InternalUpstreamRoute, error) {
 				}
 			}
 		}
+		if entry.TimeoutMs != 0 && (entry.TimeoutMs < minRouteTimeoutMs || entry.TimeoutMs > maxRouteTimeoutMs) {
+			return nil, fmt.Errorf("INTERNAL_UPSTREAM_ROUTES[%d].timeoutMs must be between %d and %d", idx, minRouteTimeoutMs, maxRouteTimeoutMs)
+		}
 		u.Path = strings.TrimRight(u.Path, "/")
 		out = append(out, InternalUpstreamRoute{
-			Prefix:   normalizedPrefix,
-			Upstream: strings.TrimRight(u.String(), "/"),
-			Policy:   entry.Policy,
-			Actors:   slices.Clone(entry.Actors),
+			Prefix:    normalizedPrefix,
+			Upstream:  strings.TrimRight(u.String(), "/"),
+			Policy:    entry.Policy,
+			Actors:    slices.Clone(entry.Actors),
+			TimeoutMs: entry.TimeoutMs,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -223,7 +230,6 @@ func NewInternalUpstreamProxyMiddleware(opts InternalUpstreamProxyOptions, next 
 		now = time.Now
 	}
 	client := &http.Client{
-		Timeout:   timeout,
 		Transport: opts.Transport,
 	}
 
@@ -271,7 +277,11 @@ func NewInternalUpstreamProxyMiddleware(opts InternalUpstreamProxyOptions, next 
 		}
 
 		targetURL := upstreamURL.Scheme + "://" + upstreamURL.Host + targetPath
-		ctx, cancel := context.WithTimeout(r.Context(), timeout)
+		routeTimeout := timeout
+		if route.TimeoutMs > 0 {
+			routeTimeout = time.Duration(route.TimeoutMs) * time.Millisecond
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), routeTimeout)
 		defer cancel()
 		outReq, err := http.NewRequestWithContext(ctx, r.Method, targetURL, bodyReader)
 		if err != nil {
