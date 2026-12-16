@@ -125,7 +125,8 @@ func testSuspendFirstBoot(t *testing.T, db *platformstate.Store) {
 	}
 }
 
-func testSuspendHeldGuest(t *testing.T, db *platformstate.Store, cancelled bool) {
+func testSuspendHeldGuest(t *testing.T, db *platformstate.Store, mode string) {
+	cancelled := mode != "held"
 	ctx := t.Context()
 	check := func(err error) {
 		t.Helper()
@@ -136,6 +137,9 @@ func testSuspendHeldGuest(t *testing.T, db *platformstate.Store, cancelled bool)
 	uid, slug, from, id, instance, disk := "fixtureHeld", "holdalice", "gw-held", "gw-held", "785471", "1237"
 	if cancelled {
 		uid, slug, from, id, instance, disk = "fixtureQueued", "queuedalice", "shared-cancelled", "gw-unused", "785472", "1238"
+		if mode == "rollback" {
+			uid, slug, from, id, instance, disk = "fixtureRollback", "rollbackalice", "shared-rollback", "gw-rollback", "785473", "1239"
+		}
 		check(db.Gateways.CreateRoot(ctx, map[string]any{"gatewayId": from, "createdAt": 1, "createdBy": "fixture", "updatedAt": 1, "updatedBy": "fixture", "latestRelease": 1, "desiredRelease": 1, "liveRelease": 1, "desiredStatus": "running", "configSchemaVersion": 1, "gatewayClass": "shared", "imageProfile": "standard"}))
 	}
 	home := map[string]any{"name": "home-" + slug, "projectId": "project", "id": disk, "sizeGb": 30, "zone": "zone", "source": "projects/project/zones/zone/disks/home-" + slug}
@@ -161,7 +165,11 @@ func testSuspendHeldGuest(t *testing.T, db *platformstate.Store, cancelled bool)
 	vmHome := map[string]any{"parkRequestedAt": 200, "checkpointRequestedAt": 200}
 	if cancelled {
 		check(db.Gateways.PatchRoot(ctx, id, map[string]any{"desiredStatus": "running"}, nil))
-		check(db.Journal.CreateOperation(ctx, map[string]any{"id": "queued-move", "kind": "migrate-user", "status": "pending", "createdBy": "fixture", "createdAt": 1, "steps": []any{}, "gatewayId": id, "inputUid": uid, "input": map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": id, "source": "operator-isolated-gateway"}}))
+		if mode == "rollback" {
+			seedFailedOperatorPrecopy(t, db, uid, slug, from, id, instance)
+		} else {
+			check(db.Journal.CreateOperation(ctx, map[string]any{"id": "queued-move", "kind": "migrate-user", "status": "pending", "createdBy": "fixture", "createdAt": 1, "steps": []any{}, "gatewayId": id, "inputUid": uid, "input": map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": id, "source": "operator-isolated-gateway"}}))
+		}
 		vmHome = map[string]any{}
 		now := time.Now().UnixMilli()
 		fields["heartbeat"] = map[string]any{"mountedCustomers": []string{}, "migratingIn": []string{}, "lastHeartbeatAt": now, "startedAt": 100, "version": "v1", "openclawVersion": "v1"}
@@ -204,6 +212,15 @@ func testSuspendHeldGuest(t *testing.T, db *platformstate.Store, cancelled bool)
 		}
 		heartbeat["mountedCustomers"] = []string{}
 		check(db.FleetRegistry.Patch(ctx, id, map[string]any{"heartbeat": heartbeat}, nil))
+		if mode == "rollback" {
+			for _, bad := range []map[string]any{{"cutoverCommittedAt": 125}, {"schedulerHandoffReleased": false}, {"rolledBack": false}} {
+				check(db.Journal.PatchOperation(ctx, "failed-precopy", bad, nil))
+				if run() == nil || root().DesiredStatus != "running" || guest().VMHome["parkRequestedAt"] != nil {
+					t.Fatalf("parked despite changed rollback %v", bad)
+				}
+				check(db.Journal.PatchOperation(ctx, "failed-precopy", map[string]any{"cutoverCommittedAt": platformstate.Clear, "schedulerHandoffReleased": true, "rolledBack": true}, nil))
+			}
+		}
 		check(run())
 		req := number(guest().VMHome["parkRequestedAt"])
 		if req <= 0 || root().DesiredStatus != "paused" || number(guest().VMHome["checkpointRequestedAt"]) != req {
@@ -233,6 +250,20 @@ func testSuspendHeldGuest(t *testing.T, db *platformstate.Store, cancelled bool)
 			t.Fatal("suspended replacement boot disk")
 		}
 		m.disks.BootDiskID = "55"
+		if mode == "rollback" {
+			lease, expires, restart := "other", req+30000, 1
+			task := platformstate.MigrationTransferTask{
+				ID: platformstate.MigrationTransferTaskID("mig-other", "pre"), Kind: "gateway-rsync-transfer", MigrationID: "mig-other",
+				Slug: slug, Mode: "pre", SourceGatewayID: from, TargetGatewayID: id, Status: "running", Attempt: 1, AttemptID: "other-pre",
+				CreatedAt: req, StartedAt: req, UpdatedAt: req, LeaseOwner: &lease, LeaseExpiresAt: &expires,
+				LeasePod: &platformstate.MigrationTransferLeasePod{Name: "pod", UID: "id"}, LeaseRestartCount: &restart,
+			}
+			check(db.MigrationTasks.Claim(ctx, task, "", true))
+			if run() == nil || len(m.events) != 0 {
+				t.Fatal("suspended despite a new transfer")
+			}
+			check(db.MigrationTasks.Finish(ctx, task.ID, platformstate.MigrationTransferClaim{Attempt: 1, AttemptID: task.AttemptID, LeaseOwner: lease}, req+1, nil))
+		}
 		check(run())
 		if strings.Join(m.events, ",") != "suspend" || guest().VM["status"] != "SUSPENDED" || !hasUnmount(get(susp.ID).Steps) {
 			t.Fatal("missing suspension or unmount")
@@ -303,5 +334,39 @@ func testSuspendHeldGuest(t *testing.T, db *platformstate.Store, cancelled bool)
 
 	for _, opID := range []string{susp.ID, plan.ErasureOperationID} {
 		check(db.Journal.PatchOperation(ctx, opID, map[string]any{"status": "failed", "completedAt": d.now().UnixMilli(), "error": "end of fixture"}, nil))
+	}
+}
+
+func seedFailedOperatorPrecopy(t *testing.T, db *platformstate.Store, uid, slug, from, id, instance string) {
+	t.Helper()
+	const mig = "mig-failed-precopy"
+	var steps []any
+	for i, name := range []string{"keys-sync-state", "pre-sync-state", "rollback:unmount-target"} {
+		start := int64(110 + 10*i)
+		step := map[string]any{"name": name, "status": "done", "startedAt": start, "completedAt": start + 10}
+		steps = append(steps, step)
+		if i == 2 {
+			break
+		}
+		mode := []string{"keys", "pre"}[i]
+		end := start + 8
+		task := platformstate.MigrationTransferTask{ID: platformstate.MigrationTransferTaskID(mig, mode), Kind: "gateway-rsync-transfer", MigrationID: mig, Slug: slug, Mode: mode, SourceGatewayID: from, TargetGatewayID: id, Status: "succeeded", Attempt: 1, AttemptID: "attempt-" + mode, CreatedAt: start, StartedAt: start + 1, CompletedAt: &end, UpdatedAt: end}
+		if mode == "pre" {
+			msg := "precopy-claim failed"
+			task.Error, task.Status, step["status"] = &msg, "failed", "failed"
+		}
+		if err := db.MigrationTasks.Claim(t.Context(), task, "", true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	err := db.Journal.CreateOperation(t.Context(), map[string]any{
+		"id": "failed-precopy", "kind": "migrate-user", "status": "failed", "createdBy": "fixture", "createdAt": 1, "startedAt": 110, "firstStartedAt": 110, "completedAt": 140,
+		"gatewayId": id, "inputUid": uid, "steps": steps, "rolledBack": true, "schedulerHandoffReleased": true, "schedulerHandoffReleasedAt": 140,
+		"schedulerHandoff": map[string]any{"uid": uid, "slug": slug, "fromGatewayId": from, "toGatewayId": id, "scheduleTransfer": true, "migrationId": mig + ":scheduler:1:claim:110"},
+		"input":            map[string]any{"uid": uid, "userSlug": slug, "fromGatewayId": from, "toGatewayId": id, "source": "operator-isolated-gateway"},
+		"output":           map[string]any{"sharedMoveVersion": "1", "targetPodUid": compute.GatewayVMPodName(id, instance)},
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

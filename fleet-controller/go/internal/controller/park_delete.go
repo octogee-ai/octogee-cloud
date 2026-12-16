@@ -8,6 +8,7 @@ import (
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/compute"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 )
 
 const suspendedWriterStep = "suspend-checkpointed-guest"
@@ -139,10 +140,30 @@ func checkCancelledTarget(ctx context.Context, tx *platformstate.Store, op platf
 		if m.Input["toGatewayId"] != root.GatewayID && m.Input["fromGatewayId"] != root.GatewayID && value(m.GatewayID) != root.GatewayID {
 			continue
 		}
-		if found || m.Status != "failed" || value(m.CancelledByDeletionID) != j.DeletionID || m.CompletedAt == nil || *m.CompletedAt != j.RequestedAt ||
-			value(m.Error) != "cancelled for account deletion" || !unstartedOperatorMove(m) || !originalOperatorTarget(root, m) ||
+		if found || m.Status != "failed" || !originalOperatorTarget(root, m) ||
 			m.Input["userSlug"] != value(j.Slug) || m.Input["fromGatewayId"] != value(j.CurrentGatewayID) {
 			return errDeletionChanged
+		}
+		if m.CancelledByDeletionID != nil {
+			if *m.CancelledByDeletionID != j.DeletionID || m.CompletedAt == nil || *m.CompletedAt != j.RequestedAt ||
+				value(m.Error) != "cancelled for account deletion" || !unstartedOperatorMove(m) {
+				return errDeletionChanged
+			}
+		} else {
+			// The deletion did not cancel this move. Require the original operator
+			// destination to be the owner's only guest, with an intact rollback.
+			roots, err := tx.Gateways.ListRoots(ctx, platformstate.GatewayRootFilter{OwnerUID: *j.UID})
+			if err != nil {
+				return err
+			}
+			if len(roots) != 1 || roots[0].GatewayID != root.GatewayID {
+				return errDeletionChanged
+			}
+			in := migration.HandoffRequest{OperationID: m.ID, MigrationID: "mig-" + m.ID, UID: *j.UID, Slug: value(j.Slug),
+				From: value(j.CurrentGatewayID), To: root.GatewayID}
+			if err := migration.VerifyFirstOperatorRollback(ctx, tx, &m, in, textField(live.VM, "instanceId"), number(live.VM["startedAt"]), j.RequestedAt); err != nil {
+				return err
+			}
 		}
 		found = true
 	}

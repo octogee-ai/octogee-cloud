@@ -554,7 +554,24 @@ func (d *deploymentReconciler) firstBoot(ctx context.Context, root platformstate
 					home["projectStorageNativeBoot"] = true
 				}
 			}
-			patch := map[string]any{"vmInstance": deploymentInstance(opts, root), "vm": state}
+			instance := deploymentInstance(opts, root)
+			patch := map[string]any{"vmInstance": instance, "vm": state}
+			// Only this transaction can attest that the operator move
+			// provisioned a new disk, before persisting it as the owner's home.
+			if root.LiveRelease == nil && root.Allocation != nil && root.Allocation.Generation == 1 &&
+				strings.HasPrefix(root.Allocation.LeaseID, "operator-") && owner.Home.HomeDisk == nil &&
+				owner.Home.Computer == nil && owner.Home.HomeMigration == nil && owner.Home.HomeArchive == nil &&
+				owner.Home.HomeCheckpoint == nil && owner.Fences.PendingNativeSchedulerRetirement == nil && status.VMHome == nil {
+				move, epoch, err := operatorRebindMove(ctx, tx, root, owner)
+				if err != nil {
+					return err
+				}
+				instance["firstOperatorHome"] = map[string]any{
+					"operationId": move, "leaseId": root.Allocation.LeaseID, "sourceGatewayId": owner.Gateway.GatewayID,
+					"sourceEpoch": epoch, "instanceId": vm.ID, "bootDiskId": disks.BootDiskID, "bootImageId": disks.BootImageID,
+					"homeDiskId": disks.Home["id"], "homeDiskSource": disks.Home["source"],
+				}
+			}
 			if candidate := nestedMap(status.VMHome, "durableRebuildCandidate"); candidate != nil {
 				original, err := tx.Users.Get(ctx, owner.UID)
 				if err != nil {

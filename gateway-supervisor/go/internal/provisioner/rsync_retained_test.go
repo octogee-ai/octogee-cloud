@@ -2,17 +2,20 @@ package provisioner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/projectstorage"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/surgeopenclaw"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfiglease"
@@ -95,31 +98,35 @@ func TestRetainedBuilderGeneratedOnly(t *testing.T) {
 	}
 }
 
-func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool, operatorGeneration int64) {
-	operator := operatorGeneration > 0
-	ctx := t.Context()
-	check := func(err error) {
+func retainedCheck(t *testing.T) func(error) {
+	t.Helper()
+	return func(err error) {
 		t.Helper()
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	root, err := filepath.EvalSymlinks(t.TempDir())
-	check(err)
-	write := func(base, rel, body string) {
-		t.Helper()
-		path := filepath.Join(base, rel)
-		check(os.MkdirAll(filepath.Dir(path), 0700))
-		check(os.WriteFile(path, []byte(body), 0600))
-	}
-	at, gen, lease := int64(1700000000000), int64(18), "lease"
-	migration := "mig-builder-activate-builder-g18"
-	if operator {
-		gen, lease, migration = operatorGeneration, "operator-lease", "mig-operation"
-	}
+}
+
+func retainedBuilderTarget(t *testing.T, root string, gen int64, lease string, anchors []fleetbroker.AgentAnchor) (*MigrationHTTPState, *atomic.Bool) {
+	t.Helper()
+	ctx := t.Context()
+	check := retainedCheck(t)
+	at := int64(1700000000000)
 	var assigned atomic.Bool
 	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/internal/fleet/agent-anchors/read":
+			if anchors == nil {
+				t.Error("unexpected anchor read")
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"anchors":    anchors,
+				"assignment": map[string]any{"uid": "u1", "state": "quiescing", "epoch": 0},
+				"migration":  map[string]any{"migrationId": "mig-first", "sourceGatewayId": "shared-a", "sourceEpoch": 0, "claimStartedAt": 123},
+			})
 		case "/internal/fleet/builder-identity":
 			fmt.Fprintf(w, `{"identity":{"gatewayId":"builder","state":"claimed","ownerUid":"u1","builderSlug":"alice","leaseId":%q,"generation":%d}}`, lease, gen)
 		case "/internal/fleet/assignment-roster":
@@ -135,15 +142,15 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool, operatorGen
 			w.WriteHeader(404)
 		}
 	}))
-	defer broker.Close()
-	write(root, "fixture", "test")
+	t.Cleanup(broker.Close)
+	check(os.WriteFile(filepath.Join(root, "fixture"), []byte("test"), 0600))
 	env := map[string]string{"POD_UID": "pod", "GATEWAY_RUNTIME_KIND": "gce-vm", "OCTOGEE_API_URL": broker.URL, "FLEET_BROKER_URL": broker.URL, "OCTOGEE_API_SA_TOKEN_PATH": filepath.Join(root, "fixture"), "OCTOGEE_GATEWAY_CREDENTIAL_TOKEN_PATH": filepath.Join(root, "fixture")}
 	lookup := func(k string) string { return env[k] }
-	var diag string
-	m := &MigrationHTTPState{OpenClawDir: root, GatewayID: "builder", LookupEnv: lookup, Runtime: NewRuntimeTracker(), finalCandidate: &finalTransferCandidate{}, Log: func(line string) { diag = line }, ProcessGate: surgeopenclaw.NewGate(root, nil), ReadinessGate: surgeopenclaw.NewReadinessGate(root, "pod")}
+
+	m := &MigrationHTTPState{OpenClawDir: root, GatewayID: "builder", LookupEnv: lookup, Runtime: NewRuntimeTracker(), finalCandidate: &finalTransferCandidate{}, ProcessGate: surgeopenclaw.NewGate(root, nil), ReadinessGate: surgeopenclaw.NewReadinessGate(root, "pod")}
 	m.Lifecycle = NewLifecycleService("builder", "isolated", root, true, "alice", NewProvisionerBroker("builder", "builder", lookup, broker.Client()), nil, m.Runtime, lookup, nil)
 	check(m.ReadinessGate.Release("pod"))
-	_, err = m.ProcessGate.Ensure("pod", true)
+	_, err := m.ProcessGate.Ensure("pod", true)
 	check(err)
 	_, err = m.ProcessGate.MarkRunning("pod", "")
 	check(err)
@@ -152,6 +159,121 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool, operatorGen
 	check(err)
 	_, err = sysconfiglease.DisableSystemConfigWatch(ctx, root, "alice", sysconfiglease.WatchFenceOptions{RuntimeProjection: true})
 	check(err)
+	return m, &assigned
+}
+
+// VM init creates the project mountpoint even on the owner's first boot.
+// Its parent counts as an existing checkout. Both signed finish requests
+// must bind the exact operator move before the supervisor can replace it.
+func TestFirstOperatorProjectStorageHandoff(t *testing.T) {
+	ctx := t.Context()
+	check := retainedCheck(t)
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	check(err)
+	root := filepath.Join(home, ".openclaw")
+	check(projectstorage.PrepareUserProjectStorage(home, t.TempDir(), "alice", func(string, string) error { return nil }))
+	projects := filepath.Join("customers", "alice", "projects")
+	generated, err := os.Stat(filepath.Join(root, projects))
+	check(err)
+	plan, source, _ := anchorTransferFixture(t)
+	m, _ := retainedBuilderTarget(t, root, 1, "operator-lease", plan.Anchors)
+	var diag string
+	m.Log = func(line string) { diag = line }
+	scope := transferScope{"mig-first", "alice", "pre"}
+	pre, err := m.transferClaim(ctx, scope, false)
+	check(err)
+	s := &rsyncImportSession{transferScope: scope, stage: t.TempDir(), finalClaim: &pre}
+	check(os.MkdirAll(filepath.Join(s.stage, "customers", "alice"), 0700))
+	check(m.noteIncoming(ctx, s, "", nil, nil))
+	if err := m.installReceived(ctx, s); err == nil || diag != "[native-sync] precopy-claim failed" {
+		t.Fatalf("first boot without operator proof: %v %q", err, diag)
+	}
+	req := transferRequest{transferScope: scope, attemptID: "pre", body: map[string]any{
+		"preserveSource": true, "operatorRebind": map[string]any{
+			"uid": "u1", "leaseId": "operator-lease", "targetPodUid": "pod", "sourceGatewayId": "shared-a",
+			"sourceEpoch": float64(0), "claimStartedAt": float64(123),
+		},
+	}}
+	pre.operatorRebind, err = req.rebind()
+	check(err)
+	check(m.installReceived(ctx, s))
+	scope.mode = "final"
+	req.transferScope, req.attemptID = scope, "last"
+	final, err := m.transferClaim(ctx, scope, false)
+	check(err)
+	current := m.stillCurrent(scope, false, final)
+	m.finalCandidate.ops = plan.Ops
+	landing, err := os.MkdirTemp(root, ".migration-landing-")
+	check(err)
+	check(os.MkdirAll(filepath.Join(landing, projects), 0700))
+	check(os.Rename(filepath.Join(source, "agents"), filepath.Join(landing, "agents")))
+	check(os.MkdirAll(filepath.Dir(runtimerestore.AgentStorePath(root, plan.Anchors[0].AgentID)), 0700))
+	if _, err := m.newPublication(ctx, scope, final, landing, current); err == nil || diag != "[native-sync] publish-retained failed" {
+		t.Fatalf("final without operator proof: %v %q", err, diag)
+	}
+	final.operatorRebind, err = req.rebind()
+	check(err)
+	local := filepath.Join(root, projects, "new-work")
+	check(os.WriteFile(local, []byte("unsaved"), 0600))
+	if _, err := m.newPublication(ctx, scope, final, landing, current); err == nil || diag != "[native-sync] publish-retained failed" {
+		t.Fatalf("project changed after pre-copy: %v %q", err, diag)
+	}
+	if data, err := os.ReadFile(local); err != nil || string(data) != "unsaved" {
+		t.Fatal("refused publication lost local changes")
+	}
+	check(os.Remove(local))
+	tx, err := m.newPublication(ctx, scope, final, landing, current)
+	check(err)
+	check(tx.install(ctx))
+	tx.Attempt = req.attemptID
+	check(WriteMountedMarker(filepath.Join(root, "customers"), "alice"))
+	check(tx.mark("mounted"))
+	ack, err := m.builderReceipt(ctx, req, final, strings.Repeat("a", 40))
+	check(err)
+	file, err := m.ackPath()
+	check(err)
+	check(writeReceipt(file, ack))
+	if _, err := m.replayBuilderHandoff(ctx, req); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ack before archive: %v", err)
+	}
+	check(tx.finishFiles(ctx))
+	replayed, err := m.replayBuilderHandoff(ctx, req)
+	check(err)
+	if replayed.MigrationID != scope.migration || replayed.TargetPodUID != "pod" || replayed.UID != "u1" {
+		t.Fatal("replayed another handoff")
+	}
+	backups, err := filepath.Glob(filepath.Join(filepath.Dir(tx.dir), "retained-*", "previous", projects))
+	check(err)
+	if len(backups) != 1 {
+		t.Fatalf("expected one preserved project directory, got %d", len(backups))
+	}
+	original, err := os.Stat(backups[0])
+	check(err)
+	if !os.SameFile(original, generated) {
+		t.Fatal("lost the original project directory")
+	}
+}
+
+func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool, operatorGeneration int64) {
+	operator := operatorGeneration > 0
+	ctx := t.Context()
+	check := retainedCheck(t)
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	check(err)
+	write := func(base, rel, body string) {
+		t.Helper()
+		path := filepath.Join(base, rel)
+		check(os.MkdirAll(filepath.Dir(path), 0700))
+		check(os.WriteFile(path, []byte(body), 0600))
+	}
+	gen, lease := int64(18), "lease"
+	migration := "mig-builder-activate-builder-g18"
+	if operator {
+		gen, lease, migration = operatorGeneration, "operator-lease", "mig-operation"
+	}
+	m, assigned := retainedBuilderTarget(t, root, gen, lease, nil)
+	var diag string
+	m.Log = func(line string) { diag = line }
 	scope := transferScope{migration, "alice", "pre"}
 	claim, err := m.transferClaim(ctx, scope, false)
 	check(err)
@@ -376,9 +498,10 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool, operatorGen
 					reject("held anchor with " + suffix)
 					check(os.Remove(heldPath + suffix))
 				}
+				savedUID := claim.custody.UID
 				claim.custody.UID = "other"
 				reject("wrong owner")
-				claim.custody.UID = owner.OwnerUID
+				claim.custody.UID = savedUID
 				for _, path := range []string{target + "-wal", target + "-shm", filePath + "-shm", filePath, filepath.Join(filepath.Dir(filePath), "other.sqlite")} {
 					check(os.WriteFile(path, []byte("unexpected"), 0600))
 					reject("conflicting database or sidecar")
