@@ -152,7 +152,7 @@ func (l *LifecycleService) restoreCheckout(ctx context.Context, slug, project, r
 	if err := verify(ctx); err != nil {
 		return err
 	}
-	run := func(args ...string) (string, error) {
+	runAt := func(index string, args ...string) (string, error) {
 		bounded, cancel := context.WithTimeout(ctx, time.Minute)
 		defer cancel()
 		if err := verify(bounded); err != nil {
@@ -161,9 +161,13 @@ func (l *LifecycleService) restoreCheckout(ctx context.Context, slug, project, r
 		cmd := exec.CommandContext(bounded, "git", append([]string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.symlinks=false", "--git-dir=" + metadata, "--work-tree=" + dir}, args...)...)
 		cmd.Dir = dir
 		cmd.Env = env
+		if index != "" {
+			cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+index)
+		}
 		out, err := cmd.Output()
 		return strings.TrimSpace(string(out)), err
 	}
+	run := func(args ...string) (string, error) { return runAt("", args...) }
 	matches := func(expect string, args ...string) bool { s, e := run(args...); return e == nil && s == expect }
 	clean := func() bool {
 		return matches(remote, "remote", "get-url", "origin") && matches(branch, "symbolic-ref", "--short", "HEAD") && matches("", "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all")
@@ -175,15 +179,19 @@ func (l *LifecycleService) restoreCheckout(ctx context.Context, slug, project, r
 		if mounted || !matches(commit, "rev-parse", "refs/remotes/origin/"+branch+"^{commit}") || !matches("", "merge-base", "--is-ancestor", "HEAD", commit) {
 			return errRestoreDrift
 		}
-		// A fast-forward must not add, remove or replace a live runtime
-		// marker. Only a fresh workspace checkout isolates legacy entries.
 		if project == "" && !matches("", "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD", commit, "--", MigratingInPinFile, MountedMarkerFile) {
-			return errRestoreDrift
+			if err := retireMarkersAndAdvance(dir, metadata, commit, runAt, check); err != nil {
+				return err
+			}
+		} else {
+			if err := check(); err != nil {
+				return err
+			}
+			if _, err := run("checkout", "--no-overwrite-ignore", "-B", branch, commit); err != nil {
+				return errRestoreDrift
+			}
 		}
-		if err := check(); err != nil {
-			return err
-		}
-		if _, err := run("checkout", "--no-overwrite-ignore", "-B", branch, commit); err != nil || !clean() || !matches(commit, "rev-parse", "HEAD") {
+		if !clean() || !matches(commit, "rev-parse", "HEAD") {
 			return errRestoreDrift
 		}
 	}
@@ -208,6 +216,94 @@ func (l *LifecycleService) restoreCheckout(ctx context.Context, slug, project, r
 		return err
 	}
 	if !clean() || !matches(commit, "rev-parse", "HEAD") {
+		return errRestoreDrift
+	}
+	return nil
+}
+
+// A normal checkout removes tracked paths even when they are skip-worktree.
+// Build a marker-free comparison tree in a temporary index. The two-tree
+// update then sees no change to the live paths, while retaining Git's
+// conflict checks for every other path. Retire only the index entries.
+func retireMarkersAndAdvance(dir, metadata, commit string, runAt func(string, ...string) (string, error), check func() error) error {
+	run := func(args ...string) (string, error) { return runAt("", args...) }
+	head, err := run("rev-parse", "HEAD")
+	if err != nil {
+		return errRestoreDrift
+	}
+	markers := func(ref string) ([]string, error) {
+		s, err := run("ls-tree", "-z", ref, "--", MigratingInPinFile, MountedMarkerFile)
+		if err != nil {
+			return nil, err
+		}
+		return workspacegit.EmptyRuntimeMarkers(s, MountedMarkerFile, MigratingInPinFile)
+	}
+	prior, err := markers(head)
+	if err != nil {
+		return errRestoreDrift
+	}
+	indexEntries, err := run("ls-files", "--stage", "-z", "--", MigratingInPinFile, MountedMarkerFile)
+	if err != nil {
+		return errRestoreDrift
+	}
+	tracked, err := workspacegit.EmptyRuntimeMarkers(indexEntries, MountedMarkerFile, MigratingInPinFile)
+	if err != nil || !slices.Equal(prior, tracked) {
+		return errRestoreDrift
+	}
+	next, err := markers(commit)
+	if err != nil || len(next) >= len(prior) {
+		return errRestoreDrift
+	}
+	for _, name := range next {
+		if !slices.Contains(prior, name) {
+			return errRestoreDrift
+		}
+	}
+	removed := slices.DeleteFunc(prior, func(name string) bool { return slices.Contains(next, name) })
+	root, err := run("ls-tree", commit, "--", ".system")
+	if err != nil || root != "" && !strings.HasPrefix(root, "040000 tree ") {
+		return errRestoreDrift
+	}
+	if st, e := os.Lstat(filepath.Join(dir, ".system")); !os.IsNotExist(e) && (e != nil || !st.IsDir()) {
+		return errRestoreDrift
+	}
+	for _, name := range removed {
+		if st, e := os.Lstat(filepath.Join(dir, name)); !os.IsNotExist(e) && (e != nil || !st.Mode().IsRegular() || st.Size() != 0) {
+			return errRestoreDrift
+		}
+	}
+	temp, err := os.MkdirTemp(filepath.Dir(metadata), ".octogee-comparison-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(temp)
+	index := filepath.Join(temp, "index")
+	remove := append([]string{"update-index", "--force-remove", "--"}, removed...)
+	if _, err := runAt(index, "read-tree", head); err != nil {
+		return errRestoreDrift
+	}
+	if _, err := runAt(index, remove...); err != nil {
+		return errRestoreDrift
+	}
+	base, err := runAt(index, "write-tree")
+	if err != nil {
+		return errRestoreDrift
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	// checkout-index leaves the stat cache empty. Our read-only status
+	// checks do not refresh it, so a clean edit could fail read-tree.
+	if _, err := run("update-index", "--ignore-submodules", "--refresh"); err != nil {
+		return errRestoreDrift
+	}
+	if _, err := run("read-tree", "-m", "-u", base, commit); err != nil {
+		return errRestoreDrift
+	}
+	if _, err := run(remove...); err != nil {
+		return errRestoreDrift
+	}
+	if _, err := run("update-ref", "HEAD", commit, head); err != nil {
 		return errRestoreDrift
 	}
 	return nil

@@ -271,3 +271,100 @@ func TestRestoreRefusesNonEmptyRuntimeMarker(t *testing.T) {
 		t.Fatalf("materialized a marker before rejection: %v", err)
 	}
 }
+
+func TestFastForwardRetiresOnlyLegacyMarkers(t *testing.T) {
+	t.Setenv("GIT_OPTIONAL_LOCKS", "0")
+	srv, git, fixture, _ := checkoutFixture(t)
+	remote := filepath.Join(filepath.Dir(fixture), "alice", "workspace.git")
+	write := func(dir, path, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, path), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit := func() {
+		t.Helper()
+		git(fixture, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "-qm", "legacy edit")
+	}
+	if err := os.MkdirAll(filepath.Join(fixture, ".system"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	write(fixture, MigratingInPinFile, "")
+	git(fixture, "add", MigratingInPinFile)
+	commit()
+	git(fixture, "push", remote, "main")
+	git(remote, "update-server-info")
+	l := checkoutService(t, srv)
+	dir := filepath.Join(l.CustomersDir, "alice")
+	if err := WriteMigratingInPin(l.CustomersDir, "alice", time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	pin := filepath.Join(dir, MigratingInPinFile)
+	before, err := os.Stat(pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.ensureWorkspaceCheckouts(t.Context(), &BrokerUserSnapshot{Slug: "alice"}); err != nil {
+		t.Fatal(err)
+	}
+	original := git(dir, "rev-parse", "HEAD")
+	restore := func(want bool) {
+		t.Helper()
+		git(dir, "fetch", "--no-recurse-submodules", fixture, "+refs/heads/main:refs/remotes/origin/main")
+		sha := git(fixture, "rev-parse", "HEAD")
+		err := l.restoreCheckout(t.Context(), "alice", "", "workspace", sha, false, func() error { return nil })
+		if want != (err == nil) {
+			t.Fatalf("restore accepted=%v, want %v: %v", err == nil, want, err)
+		}
+		head := original
+		if want {
+			head = sha
+		}
+		if git(dir, "rev-parse", "HEAD") != head || git(dir, "status", "--porcelain", "--untracked-files=no") != "" {
+			t.Fatal("unexpected HEAD or staged changes")
+		}
+		if after, e := os.Stat(pin); e != nil || !os.SameFile(before, after) || after.ModTime() != before.ModTime() || HasMountedMarker(l.CustomersDir, "alice") {
+			t.Fatal("live runtime markers changed")
+		}
+	}
+	write(fixture, MigratingInPinFile, "unexpected")
+	git(fixture, "add", MigratingInPinFile)
+	commit()
+	restore(false)
+	git(fixture, "rm", "--cached", MigratingInPinFile)
+	write(fixture, MountedMarkerFile, "")
+	git(fixture, "add", MountedMarkerFile)
+	commit()
+	restore(false)
+	git(fixture, "rm", "--cached", MountedMarkerFile)
+	write(fixture, "incoming", "remote")
+	write(fixture, "content", "updated")
+	git(fixture, "add", "incoming", "content")
+	commit()
+	write(dir, "incoming", "local")
+	restore(false)
+	if data, err := os.ReadFile(filepath.Join(dir, "incoming")); err != nil || string(data) != "local" {
+		t.Fatal("lost local content")
+	}
+	if err := os.Rename(filepath.Join(dir, "incoming"), filepath.Join(dir, "preserved")); err != nil {
+		t.Fatal(err)
+	}
+	write(dir, MigratingInPinFile, "unrecognized")
+	before, err = os.Stat(pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restore(false)
+	if data, e := os.ReadFile(pin); e != nil || string(data) != "unrecognized" {
+		t.Fatal("unrecognized marker changed")
+	}
+	write(dir, MigratingInPinFile, "")
+	before, err = os.Stat(pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restore(true)
+	if data, err := os.ReadFile(filepath.Join(dir, "content")); err != nil || string(data) != "updated" {
+		t.Fatal("missing ordinary edit")
+	}
+}
