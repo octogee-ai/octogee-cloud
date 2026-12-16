@@ -108,7 +108,7 @@ func retainedCheck(t *testing.T) func(error) {
 	}
 }
 
-func retainedBuilderTarget(t *testing.T, root string, gen int64, lease string, anchors []fleetbroker.AgentAnchor) (*MigrationHTTPState, *atomic.Bool) {
+func retainedBuilderTarget(t *testing.T, root string, gen int64, lease, migration string, anchors []fleetbroker.AgentAnchor) (*MigrationHTTPState, *atomic.Bool) {
 	t.Helper()
 	ctx := t.Context()
 	check := retainedCheck(t)
@@ -125,7 +125,7 @@ func retainedBuilderTarget(t *testing.T, root string, gen int64, lease string, a
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"anchors":    anchors,
 				"assignment": map[string]any{"uid": "u1", "state": "quiescing", "epoch": 0},
-				"migration":  map[string]any{"migrationId": "mig-first", "sourceGatewayId": "shared-a", "sourceEpoch": 0, "claimStartedAt": 123},
+				"migration":  map[string]any{"migrationId": migration, "sourceGatewayId": "shared-a", "sourceEpoch": 0, "claimStartedAt": 123},
 			})
 		case "/internal/fleet/builder-identity":
 			fmt.Fprintf(w, `{"identity":{"gatewayId":"builder","state":"claimed","ownerUid":"u1","builderSlug":"alice","leaseId":%q,"generation":%d}}`, lease, gen)
@@ -166,6 +166,15 @@ func retainedBuilderTarget(t *testing.T, root string, gen int64, lease string, a
 // Its parent counts as an existing checkout. Both signed finish requests
 // must bind the exact operator move before the supervisor can replace it.
 func TestFirstOperatorProjectStorageHandoff(t *testing.T) {
+	testFirstProjectStorageHandoff(t, "operator-lease", "mig-first")
+}
+
+func TestFirstPaidProjectStorageHandoff(t *testing.T) {
+	testFirstProjectStorageHandoff(t, "38d3db13-1506-47b0-9a17-d835ec89c79c", "mig-builder-activate-builder-g1")
+}
+
+func testFirstProjectStorageHandoff(t *testing.T, lease, migration string) {
+	operator := strings.HasPrefix(lease, "operator-")
 	ctx := t.Context()
 	check := retainedCheck(t)
 	home, err := filepath.EvalSymlinks(t.TempDir())
@@ -176,26 +185,60 @@ func TestFirstOperatorProjectStorageHandoff(t *testing.T) {
 	generated, err := os.Stat(filepath.Join(root, projects))
 	check(err)
 	plan, source, _ := anchorTransferFixture(t)
-	m, _ := retainedBuilderTarget(t, root, 1, "operator-lease", plan.Anchors)
+	m, assigned := retainedBuilderTarget(t, root, 1, lease, migration, plan.Anchors)
 	var diag string
 	m.Log = func(line string) { diag = line }
-	scope := transferScope{"mig-first", "alice", "pre"}
+	scope := transferScope{migration, "alice", "pre"}
 	pre, err := m.transferClaim(ctx, scope, false)
 	check(err)
 	s := &rsyncImportSession{transferScope: scope, stage: t.TempDir(), finalClaim: &pre}
 	check(os.MkdirAll(filepath.Join(s.stage, "customers", "alice"), 0700))
 	check(m.noteIncoming(ctx, s, "", nil, nil))
-	if err := m.installReceived(ctx, s); err == nil || diag != "[native-sync] precopy-claim failed" {
-		t.Fatalf("first boot without operator proof: %v %q", err, diag)
-	}
-	req := transferRequest{transferScope: scope, attemptID: "pre", body: map[string]any{
-		"preserveSource": true, "operatorRebind": map[string]any{
-			"uid": "u1", "leaseId": "operator-lease", "targetPodUid": "pod", "sourceGatewayId": "shared-a",
+	req := transferRequest{transferScope: scope, attemptID: "pre", body: map[string]any{"preserveSource": true}}
+	marker := filepath.Join(root, "project-storage", "alice.json")
+	if operator {
+		if err := m.installReceived(ctx, s); err == nil || diag != "[native-sync] precopy-claim failed" {
+			t.Fatalf("first boot without operator proof: %v %q", err, diag)
+		}
+		req.body["operatorRebind"] = map[string]any{
+			"uid": "u1", "leaseId": lease, "targetPodUid": "pod", "sourceGatewayId": "shared-a",
 			"sourceEpoch": float64(0), "claimStartedAt": float64(123),
-		},
-	}}
-	pre.operatorRebind, err = req.rebind()
-	check(err)
+		}
+		pre.operatorRebind, err = req.rebind()
+		check(err)
+	} else {
+		refuse := func(reason string) {
+			t.Helper()
+			if err := m.installReceived(ctx, s); err == nil {
+				t.Fatalf("first paid activation accepted %s", reason)
+			}
+		}
+		owner, err := m.freshClaim("alice")
+		check(err)
+		in, err := m.incomingScope(scope, &pre)
+		check(err)
+		in.Migration = "mig-unrelated"
+		if _, ok := m.retainedActivation(owner, in, pre.preSource, operatorRebind{}); ok {
+			t.Fatal("accepted a different activation ID")
+		}
+		pre.operatorRebind = operatorRebind{LeaseID: "operator-other"}
+		refuse("unexpected operator rebind")
+		pre.operatorRebind = operatorRebind{}
+		check(os.Rename(marker, marker+".saved"))
+		refuse("missing project marker")
+		check(writeReceipt(marker, "not-a-generation"))
+		refuse("malformed project marker")
+		check(os.Rename(marker+".saved", marker))
+		for _, rel := range []string{"customers/alice/local", "customers/alice/projects/prior", "git-metadata/alice", "project-imports/alice", ".migration-publications/alice/retired.json"} {
+			path := filepath.Join(root, rel)
+			check(os.MkdirAll(path, 0700))
+			refuse(rel)
+			check(os.Remove(path))
+		}
+		assigned.Store(true)
+		refuse("occupied VM")
+		assigned.Store(false)
+	}
 	check(m.installReceived(ctx, s))
 	scope.mode = "final"
 	req.transferScope, req.attemptID = scope, "last"
@@ -208,11 +251,37 @@ func TestFirstOperatorProjectStorageHandoff(t *testing.T) {
 	check(os.MkdirAll(filepath.Join(landing, projects), 0700))
 	check(os.Rename(filepath.Join(source, "agents"), filepath.Join(landing, "agents")))
 	check(os.MkdirAll(filepath.Dir(runtimerestore.AgentStorePath(root, plan.Anchors[0].AgentID)), 0700))
-	if _, err := m.newPublication(ctx, scope, final, landing, current); err == nil || diag != "[native-sync] publish-retained failed" {
-		t.Fatalf("final without operator proof: %v %q", err, diag)
+	refuseFinal := func(reason string) {
+		t.Helper()
+		if _, err := m.newPublication(ctx, scope, final, landing, current); err == nil {
+			t.Fatalf("final publication accepted %s", reason)
+		}
 	}
-	final.operatorRebind, err = req.rebind()
-	check(err)
+	if operator {
+		refuseFinal("missing operator proof")
+		final.operatorRebind, err = req.rebind()
+		check(err)
+	} else {
+		assigned.Store(true)
+		refuseFinal("occupied VM")
+		assigned.Store(false)
+		check(os.Rename(marker, marker+".saved"))
+		check(writeReceipt(marker, "64601558-c8ba-4d93-8482-23e49ca45114"))
+		refuseFinal("replaced project generation")
+		check(os.Rename(marker+".saved", marker))
+		agent := plan.Anchors[0]
+		file := runtimerestore.AgentStorePath(root, agent.AgentID)
+		check(plan.Ops.WriteAnchorTempFile(ctx, file, runtimerestore.PostgresAnchor{StoreID: agent.StoreID, Schema: agent.Schema}))
+		refuseFinal("local agent database")
+		check(os.Remove(file))
+		sessions := filepath.Join(root, "agents", agent.AgentID, "sessions")
+		check(os.Mkdir(sessions, 0700))
+		history := filepath.Join(sessions, "history.jsonl")
+		check(os.WriteFile(history, nil, 0600))
+		refuseFinal("session history")
+		check(os.Remove(history))
+		check(os.WriteFile(filepath.Join(filepath.Dir(file), "models.json"), []byte("{}"), 0600))
+	}
 	local := filepath.Join(root, projects, "new-work")
 	check(os.WriteFile(local, []byte("unsaved"), 0600))
 	if _, err := m.newPublication(ctx, scope, final, landing, current); err == nil || diag != "[native-sync] publish-retained failed" {
@@ -271,7 +340,7 @@ func testRetainedBuilderPreCopy(t *testing.T, withAnchor, held bool, operatorGen
 	if operator {
 		gen, lease, migration = operatorGeneration, "operator-lease", "mig-operation"
 	}
-	m, assigned := retainedBuilderTarget(t, root, gen, lease, nil)
+	m, assigned := retainedBuilderTarget(t, root, gen, lease, migration, nil)
 	var diag string
 	m.Log = func(line string) { diag = line }
 	scope := transferScope{migration, "alice", "pre"}

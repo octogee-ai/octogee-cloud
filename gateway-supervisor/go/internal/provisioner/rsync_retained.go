@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
@@ -22,7 +23,8 @@ type retainedCheckout struct {
 	Source         string
 	Generation     int64
 	Workspace, Git incomingTree
-	Rebind         operatorRebind `json:",omitzero"`
+	Rebind         operatorRebind   `json:",omitzero"`
+	First          firstBuilderHome `json:",omitzero"`
 }
 
 // An operator can attach a returned disk to a new generation-one VM
@@ -69,11 +71,56 @@ func (p transferRequest) rebind() (operatorRebind, error) {
 	return proof, nil
 }
 
-func (m *MigrationHTTPState) retainedActivation(owner *identity.UserClaimRecord, in incomingReceipt, source string, rebind operatorRebind) bool {
+// An older Shared account may request its first paid lease without a
+// prior placement lease. VM init has already created the projects mount.
+// Only the empty generated layout qualifies, never an existing checkout.
+type firstBuilderHome struct {
+	LeaseID, ProjectGeneration string
+}
+
+var firstBuilderUUID = regexp.MustCompile(`^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$`)
+
+func (m *MigrationHTTPState) firstBuilderHome(slug, lease string) (firstBuilderHome, bool) {
+	root := m.OpenClawDir
+	marker := filepath.Join(root, "project-storage", slug+".json")
+	var generation string
+	if !firstBuilderUUID.MatchString(lease) || runtimerestore.AssertUserStorePath(root, marker) != nil ||
+		readReceipt(marker, &generation) != nil || !firstBuilderUUID.MatchString(generation) {
+		return firstBuilderHome{}, false
+	}
+	for _, path := range []string{
+		filepath.Join(root, "git-metadata", slug),
+		filepath.Join(root, "project-imports", slug),
+		filepath.Join(root, publicationRoot, slug, "retired.json"),
+	} {
+		if runtimerestore.AssertUserStorePath(root, path) != nil {
+			return firstBuilderHome{}, false
+		}
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			return firstBuilderHome{}, false
+		}
+	}
+	workspace := filepath.Join(root, "customers", slug)
+	if runtimerestore.AssertUserStorePath(root, workspace) != nil {
+		return firstBuilderHome{}, false
+	}
+	entries, err := os.ReadDir(workspace)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "projects" || !entries[0].IsDir() {
+		return firstBuilderHome{}, false
+	}
+	entries, err = os.ReadDir(filepath.Join(workspace, "projects"))
+	if err != nil || len(entries) != 0 {
+		return firstBuilderHome{}, false
+	}
+	return firstBuilderHome{LeaseID: lease, ProjectGeneration: generation}, true
+}
+
+func (m *MigrationHTTPState) retainedActivation(owner *identity.UserClaimRecord, in incomingReceipt, source string, rebind operatorRebind) (firstBuilderHome, bool) {
+	var none firstBuilderHome
 	if owner == nil || owner.Generation == nil || owner.LeaseID == nil || *owner.LeaseID == "" ||
 		owner.OverlayAppliedAt == nil || owner.ClaimedAt != in.ClaimedAt || owner.OwnerUID != in.Owner || owner.GatewayID != in.Gateway || owner.BuilderSlug != in.Slug ||
 		!strings.HasPrefix(source, "shared-") || source == in.Gateway {
-		return false
+		return none, false
 	}
 	if strings.HasPrefix(*owner.LeaseID, "operator-") {
 		if *owner.Generation != 1 {
@@ -85,17 +132,23 @@ func (m *MigrationHTTPState) retainedActivation(owner *identity.UserClaimRecord,
 				readReceipt(file, &retired) != nil || !retired.Valid() || retired.UID != in.Owner ||
 				retired.GatewayID != in.Gateway || retired.PodUID != in.Pod || retired.MigrationID != rebind.ReturnMigrationID ||
 				retired.MigrationID == in.Migration || retired.Epoch == nil || *retired.Epoch >= rebind.SourceEpoch {
-				return false
+				return none, false
 			}
 		} else if rebind.Generation != 0 || rebind.ReturnMigrationID != "" {
-			return false
+			return none, false
 		}
-		return rebind.UID == in.Owner && rebind.LeaseID == *owner.LeaseID &&
+		return none, rebind.UID == in.Owner && rebind.LeaseID == *owner.LeaseID &&
 			rebind.SourceGatewayID == source && rebind.TargetPodUID == in.Pod && rebind.ClaimStartedAt > 0 &&
 			strings.HasPrefix(in.Migration, "mig-") && len(in.Migration) > len("mig-")
 	}
-	return rebind == (operatorRebind{}) && *owner.Generation > 1 &&
-		in.Migration == fmt.Sprintf("mig-builder-activate-%s-g%d", in.Gateway, *owner.Generation)
+	if rebind != (operatorRebind{}) || *owner.Generation < 1 ||
+		in.Migration != fmt.Sprintf("mig-builder-activate-%s-g%d", in.Gateway, *owner.Generation) {
+		return none, false
+	}
+	if *owner.Generation == 1 {
+		return m.firstBuilderHome(in.Slug, *owner.LeaseID)
+	}
+	return none, true
 }
 
 func checkoutTrees(ctx context.Context, root, base, slug string) (retainedCheckout, error) {
@@ -184,7 +237,8 @@ func (m *MigrationHTTPState) retainCheckout(ctx context.Context, s *rsyncImportS
 	}
 	*phase = "precopy-claim"
 	owner, err := m.freshClaim(s.slug)
-	if err != nil || !m.retainedActivation(owner, in, s.finalClaim.preSource, s.finalClaim.operatorRebind) {
+	first, ok := m.retainedActivation(owner, in, s.finalClaim.preSource, s.finalClaim.operatorRebind)
+	if err != nil || !ok {
 		return false, errRefuseStage
 	}
 	*phase = "precopy-identity"
@@ -197,6 +251,7 @@ func (m *MigrationHTTPState) retainCheckout(ctx context.Context, s *rsyncImportS
 		return false, errRefuseStage
 	}
 	*phase = "precopy-baseline"
+	old.First = first
 	old.Rebind = s.finalClaim.operatorRebind
 	old.Source, old.Generation = s.finalClaim.preSource, *owner.Generation
 	if in.Retained != nil && *in.Retained != old {
@@ -232,10 +287,11 @@ func (m *MigrationHTTPState) bindRetained(ctx context.Context, tx *publication, 
 		return errRefuseStage
 	}
 	owner, err := m.freshClaim(scope.slug)
-	if err != nil || !m.retainedActivation(owner, in, in.Retained.Source, proof) || *owner.Generation != in.Retained.Generation {
+	first, ok := m.retainedActivation(owner, in, in.Retained.Source, proof)
+	if err != nil || !ok || first != in.Retained.First || *owner.Generation != in.Retained.Generation {
 		return errRefuseStage
 	}
-	if proof != (operatorRebind{}) {
+	if proof != (operatorRebind{}) || first != (firstBuilderHome{}) {
 		rows, err := m.Lifecycle.Broker.Base.AssignmentRoster(ctx)
 		if err != nil || len(rows) != 0 || !m.retainedIdentity(ctx, owner, in) {
 			return errRefuseStage
@@ -285,6 +341,21 @@ func (tx *publication) finishFiles(ctx context.Context) error {
 func (m *MigrationHTTPState) retainedAgentDigest(ctx context.Context, tx *publication, claim transferClaim, rel, landing string) (string, error) {
 	if tx.Retained == nil || !tx.prelaunch || m.finalCandidate == nil {
 		return "", errRefuseStage
+	}
+	if tx.Retained.First != (firstBuilderHome{}) {
+		// The ordinary retained path may admit verified historical identities
+		// and sessions. A first activation may only have generated files.
+		path := filepath.Join(tx.root, rel)
+		if _, err := os.Lstat(runtimerestore.AgentStorePath(tx.root, filepath.Base(rel))); !errors.Is(err, os.ErrNotExist) {
+			return "", errRefuseStage
+		}
+		sessions := filepath.Join(path, "sessions")
+		if runtimerestore.AssertUserStorePath(tx.root, sessions) != nil {
+			return "", errRefuseStage
+		}
+		if entries, err := os.ReadDir(sessions); !errors.Is(err, os.ErrNotExist) && (err != nil || len(entries) != 0) {
+			return "", errRefuseStage
+		}
 	}
 	ops := m.finalCandidate.ops
 	if ops == nil {
