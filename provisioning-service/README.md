@@ -1,14 +1,14 @@
 # provisioning-service
 
 Single provisioning owner that converges each user's chat host and git host
-resources to the spec its callers write (retiring the legacy in-band
-`core/src/mattermost/provision.ts` and `platform-api` compatibility shim, and
-running on `kind`, GKE and EKS alike). It decides nothing about when: it acts on
-a spec, retries with backoff, parks what keeps failing, and reports it. It never
-touches a gateway, a user's home or OpenClaw; mounting a user stays with the
-gateway supervisor.
+resources to the spec its callers write, running on `kind`, GKE and EKS alike.
+It compiles from [`go/main.go`](go/main.go) into the static Go binary
+`/provisioning-service` on `gcr.io/distroless/static-debian12:nonroot`.
+It decides nothing about when: it acts on a spec, retries with backoff, parks
+what keeps failing, and reports it. It never touches a gateway, a user's home
+or OpenClaw; mounting a user stays with the gateway supervisor.
 
-The types are `@octogee/shared/types/provisioning-service`.
+The shared contract types are `@octogee/shared/types/provisioning-service`.
 
 ## API, `/v1`
 
@@ -331,13 +331,32 @@ A missing required setting stops startup with an error naming it.
 
 ## Development
 
-From the repository root (`pnpm@12.23.0` workspace):
+Build and test the Go binary directly from `provisioning-service/go/`:
+
+```bash
+cd provisioning-service/go
+go vet ./...
+go test -race -timeout 120s ./...
+CGO_ENABLED=0 go build -trimpath -o ../dist/provisioning-service .
+```
+
+From the repository root (`pnpm@12.23.0` workspace), the package scripts run
+`gofmt`, `go vet`, `go test -race`, and the TypeScript conformance typecheck:
 
 ```bash
 pnpm install --frozen-lockfile
 pnpm run build:libs
+pnpm --filter @octogee/provisioning-service run build
 pnpm --filter @octogee/provisioning-service run typecheck
 pnpm --filter @octogee/provisioning-service test
+```
+
+To build the container image from the repository root (`Dockerfile` builds the
+static binary onto `gcr.io/distroless/static-debian12:nonroot` with entrypoint
+`/provisioning-service`):
+
+```bash
+docker build -f provisioning-service/Dockerfile .
 ```
 
 Tests that need PostgreSQL read `OCTOGEE_TEST_POSTGRES_DSN` and are skipped
@@ -345,27 +364,14 @@ without it. `node scripts/ci/provisioning-service-postgres.mjs` starts a
 private PostgreSQL 16 and runs them and the conformance suite, as the checks
 workflow does.
 
-## Verify existing users
-
-`src/tools/verify-existing.ts` checks, without writing to either host, that the
-real chat and git host adapters find every listed user's resources and agree
-with the ids the platform recorded. Its input is the JSON array a read-only
-query produces from the platform database, where the platform API and fleet
-controller keep their tables in the `platform` schema. The tool's usage text
-holds the query and the environment it reads:
-
-```bash
-pnpm --filter @octogee/provisioning-service build
-node provisioning-service/dist/src/tools/verify-existing.js --help
-```
-
 ## Conformance suite
 
-`pnpm --filter @octogee/provisioning-service run conformance` tests an implementation from outside, over HTTP only. It
-starts a fake TokenReview endpoint, empties the database named by
+`pnpm --filter @octogee/provisioning-service run conformance` builds
+`./dist/provisioning-service` and tests an implementation from outside, over
+HTTP only. It starts a fake TokenReview endpoint, empties the database named by
 `PROVISIONING_CONFORMANCE_DSN` (it runs `DROP OWNED BY CURRENT_USER`, so give it
 a database and a non-superuser role of its own), and starts the implementation
-with `PROVISIONING_CONFORMANCE_COMMAND` (default: this package's `src/main.ts`).
+with `PROVISIONING_CONFORMANCE_COMMAND` (default: `./dist/provisioning-service`).
 The implementation receives the settings in the environment table above, with
 `PROVISIONING_HOST_ADAPTERS=fake`, `PROVISIONING_ALLOW_FAKE_HOST_ADAPTERS=for-tests-only`,
 `PROVISIONING_DB_SSLMODE=disable` and `PROVISIONING_TOKEN_REVIEW_URL` pointing at

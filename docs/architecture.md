@@ -153,7 +153,7 @@ sequenceDiagram
   Controller->>Source: unmount the user
 ```
 
-A single migration engine (`core/src/user-migration-v2.ts`) drives all moves:
+A single migration engine (`fleet-controller/go/internal/migration/`) drives all moves:
 Shared-to-Shared moves use an anchor-only fast quiesce path (`<2s` pause) within
 the user's assigned PostgreSQL agent-store cell, and Shared-to-Isolated VM moves
 can claim pre-booted warm standby Compute Engine VMs via atomic
@@ -167,17 +167,17 @@ interrupted move continues from where it stopped.
 
 | Service | Directory | Runs as | What it does |
 | --- | --- | --- | --- |
-| Fleet controller | [`fleet-controller/`](../fleet-controller/README.md) | Deployment `glm-controller` (2 replicas, Lease `glm-controller-leader`) | Owns the fleet: which gateways exist, which user is on which, and every move between them. Serves the rate-limited Admin API that [`octogee-fleet`](https://github.com/octogee-ai/octogee-fleet) calls. Renders gateway charts and applies resources through an in-process Node 24 Kubernetes REST/Watch/Server-Side Apply client, claims or creates virtual machines, polls gateway heartbeats with `p-limit(32)` concurrency, multiplexes PostgreSQL notifications through a single `PostgresWatch` `LISTEN/NOTIFY` connection, and writes an operations-journal entry for every change. |
-| Platform API | `platform-api/` | Deployment `octogee-api` | Serves user and internal HTTP routes (behind fail-closed `tenantEnforcementMiddleware`), brokers chat credentials and short-lived Gitea HTTP tokens (plus the `/internal/gitea/*` legacy SSH key drain bridge `GITEA_LEGACY_SSH_KEY_COMPAT`), and maintains the platform schedule and single-use VM approval ledgers. |
-| Provisioning service | [`provisioning-service/`](../provisioning-service/README.md) | Deployment `provisioning-service` | Single owner that reconciles chat and Git resources from specs written by the fleet controller. Adopts an existing bot by its recorded ID, configures Mattermost `team_user` memberships, and issues encrypted chat credentials. |
-| LLM broker | [`llm-broker/`](../llm-broker/README.md) | Deployment `llm-broker`, from the `llm-broker` image | Holds the model provider keys, verifies live gateway assignment and cached owner grants (30s LRU), reserves per-owner in-flight capacity, and meters every call in `finally` (aborting upstream streams on client disconnect). |
-| npm cache proxy | `npm-cache-proxy/` | Deployment `octogee-npm-cache-proxy`, from the `npm-cache-proxy` image | An npm registry proxy with a cache. It serves a gateway only with a capability the platform API issued. |
-| Edge | `gateway-edge/` | Container `gateway-edge` in each gateway pod | Serves the user's workspace files and proxies allowlisted Mattermost `/api/v4/*` routes and WebSockets. |
-| Gateway router | `gateway-router/` | Deployment `gateway-router`, from the `gateway-router` image | Sends public `/g/<gatewayId>/*` traffic to that gateway's edge sidecar, or to its VM's edge for a gateway on a virtual machine. |
-| Mattermost callback router | `mattermost-callback-router/` | Deployment `mattermost-callback-router`, from the `mattermost-callback-router` image | Receives Mattermost's interaction callbacks and slash commands, signs each with the agent control router key, and forwards it to that gateway's edge, its VM's edge, or the platform API. |
-| Gateway image | [`gateway/`](../gateway/README.md) | Container `gateway` in each gateway pod, one release of `charts/octogee-gateway` per gateway | OpenClaw, the gateway supervisor, and the 9 platform OpenClaw extensions under `gateway/extensions/platform/` (strictly typed against `@octogee/openclaw-plugin-types`). [OpenClaw compatibility](openclaw-compatibility.md) lists the patches the OpenClaw build carries. |
-| Gateway supervisor | [`gateway-supervisor/`](../gateway-supervisor/README.md) | Boot steps and runners in the `gateway` container, installed at `/octogee/scripts` | The pod's boot steps and the runners that supervise OpenClaw and set up each user. Its README lists each entrypoint and what starts it. |
-| Provisioner | [`gateway-supervisor/entrypoints/provisioner.ts`](../gateway-supervisor/README.md#the-provisioner) | A process in the `gateway` container | Mounts assigned users, configures OpenClaw (enforcing the 26-tool deny policy, `commands.restart: false`, `core.symlinks=false`, and `O_NOFOLLOW` context-file writes on shared gateways), and obtains short-lived Gitea HTTP tokens through the platform API. |
+| Fleet controller | [`fleet-controller/`](../fleet-controller/README.md) | Deployment `glm-controller` (2 replicas, Lease `glm-controller-leader`, Go binary `/usr/local/bin/octogee-fleet-controller`) | Owns the fleet: which gateways exist, which user is on which, and every move between them. Serves the rate-limited Admin API that [`octogee-fleet`](https://github.com/octogee-ai/octogee-fleet) calls. Renders gateway charts with `helm` and applies resources through an in-process Go Kubernetes REST/Watch/Server-Side Apply client, claims or creates virtual machines, polls gateway heartbeats with bounded concurrency (32), multiplexes PostgreSQL `LISTEN/NOTIFY` notifications over a single connection per channel, and writes an operations-journal entry for every change. |
+| Platform API | `platform-api/` | Deployment `octogee-api` (Go binary `/usr/local/bin/octogee-api`, with Node adapters for connectors and Obsidian Headless) | Serves user and internal HTTP routes behind fail-closed tenant enforcement (`platform-api/go/internal/middleware`), brokers chat credentials and short-lived Gitea HTTP tokens (plus the `/internal/gitea/*` legacy SSH key drain bridge `GITEA_LEGACY_SSH_KEY_COMPAT`), and maintains the platform schedule and single-use VM approval ledgers. |
+| Provisioning service | [`provisioning-service/`](../provisioning-service/README.md) | Deployment `provisioning-service` (Go binary `/provisioning-service`) | Single owner that reconciles chat and Git resources from specs written by the fleet controller. Adopts an existing bot by its recorded ID, configures Mattermost `team_user` memberships, and issues encrypted chat credentials. |
+| LLM broker | [`llm-broker/`](../llm-broker/README.md) | Deployment `llm-broker` (Go binary `/llm-broker`) | Holds the model provider keys, verifies live gateway assignment and cached owner grants (30s LRU), reserves per-owner in-flight capacity, and meters every call on completion or disconnect (aborting upstream streams on client disconnect). |
+| npm cache proxy | `npm-cache-proxy/` | Deployment `octogee-npm-cache-proxy` (Go binary `/npm-cache-proxy`) | An npm registry proxy with a cache. It serves a gateway only with a capability the platform API issued. |
+| Edge | `gateway-edge/` | Container `gateway-edge` in each gateway pod (Go binary `/usr/local/bin/octogee-gateway-edge`) | Serves the user's workspace files and proxies allowlisted Mattermost `/api/v4/*` routes and WebSockets. |
+| Gateway router | `gateway-router/` | Deployment `gateway-router` (Go binary `/gateway-router`) | Sends public `/g/<gatewayId>/*` traffic to that gateway's edge sidecar, or to its VM's edge for a gateway on a virtual machine. |
+| Mattermost callback router | `mattermost-callback-router/` | Deployment `mattermost-callback-router` (Go binary `/mattermost-callback-router`) | Receives Mattermost's interaction callbacks and slash commands, signs each with the agent control router key, and forwards it to that gateway's edge, its VM's edge, or the platform API. |
+| Gateway image | [`gateway/`](../gateway/README.md) | Container `gateway` in each gateway pod, one release of `charts/octogee-gateway` per gateway | OpenClaw, the gateway supervisor (`/usr/local/bin/octogee-supervisor`), and the platform OpenClaw extensions under `gateway/extensions/platform/` (strictly typed against `@octogee/openclaw-plugin-types`). [OpenClaw compatibility](openclaw-compatibility.md) lists the patches the OpenClaw build carries. |
+| Gateway supervisor | [`gateway-supervisor/`](../gateway-supervisor/README.md) | Unified Go binary `/usr/local/bin/octogee-supervisor` in the `gateway` container (dispatched by `/octogee/gateway/bundled-entrypoint-runner.sh` and `/octogee/gateway/shared-auxiliary-runner.sh`, preserving legacy `/octogee/scripts` paths) | Runs the pod's boot steps, supervises OpenClaw and auxiliary runners, exports runner metrics, and reconciles assigned users. Its README lists each subcommand and what starts it. |
+| Provisioner | [`gateway-supervisor/go/internal/provisioner/`](../gateway-supervisor/README.md#the-provisioner) | The `provisioner` subcommand of `/usr/local/bin/octogee-supervisor` in the `gateway` container | Mounts assigned users, configures OpenClaw (enforcing the 26-tool deny policy and `core.symlinks=false` on shared gateways, alongside `commands.restart: false` from boot class policy), and obtains short-lived Gitea HTTP tokens through the platform API. |
 | VM agent | [`vm-gateway-agent/`](../vm-gateway-agent/main.go) | A container on an isolated gateway's virtual machine, run from the gateway image, which installs the binary at `/usr/local/bin/octogee-vm-gateway-agent` | Mounts the VM's home disk, writes mode `0o600` host tokens, starts the gateway container and reports to the platform API. |
 | Isolated gateway VM image | [`desktop/`](../desktop/README.md) | A Google Cloud virtual machine | The virtual machine image for an isolated gateway that runs on a VM, which adds a desktop with `octo-desktop-control` bound to `127.0.0.1:7777`. Google Cloud only today. |
 | VM bridge | [`vm-bridge/`](../vm-bridge/README.md) | Deployment `octogee-vm-bridge` | A TCP proxy through which a gateway on a virtual machine reaches the platform API, the LLM broker, the npm cache proxy, Mattermost and Gitea, paired with the narrow `octogee-computer-tokenreviewer-<namespace>` `ClusterRole`. Installed only when `global.computer.enabled` is set. |
@@ -192,7 +192,7 @@ Each linked directory has a README that says what the component is
 responsible for, how it runs, what it talks to, how it is configured and how
 to build and test it on its own.
 
-[`core/`](../core/README.md) and [`shared/`](../shared/README.md) are
+[`core/`](../core/README.md) (including `core/go/` for Go services) and [`shared/`](../shared/README.md) are
 libraries the services share: platform state, the secret store, chat and git
 host adapters, and types. [`core-testing/`](../core-testing/README.md) holds
 the test helpers for code built on core. [`scripts/`](../scripts/README.md)
@@ -255,7 +255,7 @@ its desired state, including recreating a preempted virtual machine.
 
 | State | Where |
 | --- | --- |
-| Users, gateways, assignments, operations journal, schedule and VM approval ledgers, platform configuration | PostgreSQL, through `PlatformStateStore` in `core/src/platform-state/` |
+| Users, gateways, assignments, operations journal, schedule and VM approval ledgers, platform configuration | PostgreSQL, through `core/go/platformstate/` (Go services) and `PlatformStateStore` in `core/src/platform-state/` (TypeScript libraries and tooling) |
 | Secrets the platform creates | AAD-encrypted rows in PostgreSQL (including encrypted `user_secrets` and Mattermost `personal_token` bound to `${table}:${uid}:${secretId}`) under the root key / Cloud KMS, or Google Secret Manager |
 | Provisioning specs, work, encrypted chat credentials and legacy Git key holders | The provisioning service's PostgreSQL schema |
 | Each agent's store | Horizontal PostgreSQL agent-store cells (`agentStoreShardId` `agent_store_01..N`, ~1,750 users per cell via a least-loaded sticky allocator, with same-cell Shared placement). Each Shared gateway slot uses its own `octogee_shared_<hash>` owner role (preserving the legacy pool role only for draining pre-Wave-1 logins), per-gateway logins enforce `CONNECTION LIMIT 40`, and `CREATE ON DATABASE` is revoked on retirement and erasure. |
@@ -274,10 +274,10 @@ fails if a platform entrypoint loads the Firebase SDK.
   personal access token.
 - **Services** authenticate to each other with Kubernetes service account
   tokens bound to the calling gateway (`TokenReview`), pod-UID-matched
-  capability tokens, fail-closed `tenantEnforcementMiddleware` on `/internal/*`,
-  and v1 method/path/timestamp-bound HMAC signatures (`signFleetHttpRequest` /
-  `verifyFleetHttpRequest`, with a controller-side single legacy-signature retry
-  on `401` during rolling upgrades). Public `octogee-edge-ingress` routes
+  capability tokens, fail-closed tenant enforcement on `/internal/*`
+  (`platform-api/go/internal/middleware`), and v1 method/path/timestamp-bound
+  HMAC signatures (with a controller-side single legacy-signature retry on
+  `401` during rolling upgrades). Public `octogee-edge-ingress` routes
   unmatched paths to a dedicated zero-privilege 404 default backend. A broker
   releases a credential only after checking which gateway is asking and which
   user that gateway currently serves.
@@ -293,7 +293,7 @@ Gitea uses its own sign-in. Project home uses the Mattermost session and the
 same user-facing API as any other client.
 
 For an external OIDC issuer, set `octogee-api.oidc.issuer`, `.audience`, and
-`.jwksUri` in the Helm values. The [OIDC adapter](../platform-api/src/lib/oidc-user-identity-provider.ts)
+`.jwksUri` in the Helm values. The [OIDC verifier](../platform-api/go/internal/middleware/user_oidc.go)
 checks signed ID tokens and uses the subject (`sub`) as the platform UID, so
 provision the account under that UID. Opaque Mattermost tokens still use the
 Mattermost adapter. An application using OIDC supplies its own browser sign-in
@@ -320,22 +320,24 @@ the Admin API and configurable images. The service entry points below are for
 teams building their own images from a checkout. Cloud does not distribute
 these service constructors as npm packages.
 
-Each service has a composition root, `src/main.ts`. The platform's own roots
-start the service with no product. A product supplies its own roots, which call the same start function
-with its additions:
+Each platform service compiles to a Go binary from its `go/` module:
 
-| Service | Start function | What a product passes |
+| Service | Entrypoint | How a product extends or configures it |
 | --- | --- | --- |
-| Fleet controller | `main(product)` in `fleet-controller/src/index.ts` | `ControllerProduct`: admin routes, user lifecycle steps and optional in-process automation hooks |
-| Platform API | `createPlatformApp({ product })` in `platform-api/src/app.ts` | `ProductExtension`: routes, entitlements, notifications and the LLM broker's commercial rails |
-| LLM broker | `buildAppDeps` in `llm-broker/go/main.go` | A rail registry: how each call is gated, metered and charged |
-| Edge | `createApp()` in `gateway-edge/src/index.ts` | Nothing; the edge serves only its own gateway's routes |
+| Fleet controller | `fleet-controller/go/main.go` (`controller.Start` in `fleet-controller/go/internal/controller/controller.go`) | Calls the Admin API for placement and lifecycle automation, and supplies product policy URLs via environment/chart values |
+| Platform API | `platform-api/go/cmd/octogee-api/main.go` | Environment and chart configuration (`INTERNAL_UPSTREAM_ROUTES`, `PRODUCT_MODEL_ACCESS_*`, `PRODUCT_SIZING_KEYS_URL`, `PRODUCT_EVENTS_*`, OIDC settings) |
+| LLM broker | `buildAppDeps` in `llm-broker/go/main.go` | A rail registry (`ModelBrokerRail` in `llm-broker/go/internal/broker/rails.go`): how each call is gated, metered and charged |
+| Edge | `gateway-edge/go/cmd/gateway-edge/main.go` (`server.New` in `gateway-edge/go/internal/server/`) | Nothing; the edge serves only its own gateway's routes |
 
 `scripts/src/main.ts` exposes an extension hook (`OCTOGEE_SCRIPTS_EXTENSION_MODULE`)
 that loads a product's CLI commands, deployment targets and entitlement resolvers
-at runtime (`registerScriptsExtension`), replacing the retired source-overlay step.
-Service container images share the deterministic Node/pnpm/patched-npm base in
-[`docker/octogee-node-base/Dockerfile`](../docker/octogee-node-base/Dockerfile).
+at runtime (`registerScriptsExtension`).
+Most service images build static Go binaries onto
+`gcr.io/distroless/static-debian12:nonroot` (`gateway-edge` uses
+`debian:bookworm-slim`); `platform-api` uses
+[`docker/octogee-node-base/Dockerfile`](../docker/octogee-node-base/Dockerfile)
+in its build stages for the Node connector registry and Obsidian Headless
+runtime adapters.
 Releases publish versioned libraries, images and charts. See
 [Releasing](releasing.md) for the published package list.
 
