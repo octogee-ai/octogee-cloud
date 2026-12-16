@@ -37,6 +37,7 @@ type parkedGuest struct {
 
 var guestID = regexp.MustCompile("^[1-9][0-9]{0,19}$")
 
+const retainedPrewarmVersion = "1"
 const guestResumeReportBound = 20 * time.Minute
 
 var errOperatorPrewarm = errors.New("environment prewarm is ineligible for an operator allocation")
@@ -290,7 +291,7 @@ func readParkedGuest(ctx context.Context, tx *platformstate.Store, op platformst
 	} else {
 		o := op.Output
 		switch {
-		case op.Status != "running" || op.StartedAt == nil || o["retainedVersion"] != "1":
+		case op.Status != "running" || op.StartedAt == nil || o["retainedVersion"] != retainedPrewarmVersion:
 			return s, refuse("operation is not a running retained prewarm")
 		case o["previousInstanceId"] != rt.VM["instanceId"]:
 			return s, refuse("computer instance changed since the prewarm started")
@@ -447,7 +448,7 @@ func (d *deploymentReconciler) startGuest(ctx context.Context, s parkedGuest, op
 		if err := tx.FleetRegistry.Patch(ctx, id, map[string]any{"vmInstance": instance}, &platformstate.FleetRegistryFence{Revision: live.runtime.Revision}); err != nil {
 			return err
 		}
-		out := map[string]any{"retainedVersion": "1", "bundleHash": helm.CanonicalFingerprint(bundle), "prewarmState": "booting", "previousInstanceId": live.runtime.VM["instanceId"], "release": root.DesiredRelease, "previousRelease": *root.LiveRelease, "sourceGatewayId": s.assignment.GatewayID, "sourceAssignmentEpoch": s.assignment.Epoch, "guestDisks": disks}
+		out := map[string]any{"retainedVersion": retainedPrewarmVersion, "bundleHash": helm.CanonicalFingerprint(bundle), "prewarmState": "booting", "previousInstanceId": live.runtime.VM["instanceId"], "release": root.DesiredRelease, "previousRelease": *root.LiveRelease, "sourceGatewayId": s.assignment.GatewayID, "sourceAssignmentEpoch": s.assignment.Epoch, "guestDisks": disks}
 		if live.cold {
 			out["stoppedReturn"] = helm.CanonicalFingerprint(live.owner.Fences.PendingNativeSchedulerRetirement)
 			out["priorBootSample"] = helm.CanonicalFingerprint(live.runtime.VMBootRecovery)

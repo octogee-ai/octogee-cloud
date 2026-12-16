@@ -335,7 +335,7 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 			if err != nil {
 				return err
 			}
-			if op != nil && op.Kind == "prewarm-gateway" && op.Status == "running" && value(op.GatewayID) == root.GatewayID && op.Output["retainedVersion"] == "1" {
+			if op != nil && op.Kind == "prewarm-gateway" && op.Status == "running" && value(op.GatewayID) == root.GatewayID && op.Output["retainedVersion"] == retainedPrewarmVersion {
 				return nil
 			}
 		}
