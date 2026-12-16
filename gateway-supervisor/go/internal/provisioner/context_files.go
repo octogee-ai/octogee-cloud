@@ -14,6 +14,7 @@ import (
 
 var (
 	errWorkspaceMutationLeaseBusy = errors.New("workspace mutation lease is held")
+	errUnsafeContextFileTarget    = errors.New("unsafe context file target")
 
 	// Personal workspace files must never be deleted by platform policy.
 	userOwnedContextFiles = map[string]bool{
@@ -35,6 +36,12 @@ func (l *LifecycleService) applyContextFilePolicy(snap *BrokerUserSnapshot) erro
 		return nil
 	}
 	_, err := applyContextFilePolicy(l.CustomersDir, snap.Slug, snap.ContextFilePolicy, l.Log)
+	if errors.Is(err, errUnsafeContextFileTarget) {
+		if l.Log != nil {
+			l.Log(fmt.Sprintf("[context-files] %s: skipping unsafe workspace removal target (non-fatal): %v", snap.Slug, err))
+		}
+		return nil
+	}
 	return err
 }
 
@@ -167,9 +174,14 @@ func applyContextFilePolicy(customersDir, slug string, rawPolicy any, logFn func
 	}
 
 	var removed []string
+	var unsafeErrs []error
 	for _, name := range removedFiles {
 		didRemove, err := removeConfinedRegularFile(dir, name)
 		if err != nil {
+			if errors.Is(err, errUnsafeContextFileTarget) {
+				unsafeErrs = append(unsafeErrs, err)
+				continue
+			}
 			return removed, fmt.Errorf("[context-files] %s: %w", slug, err)
 		}
 		if didRemove {
@@ -178,6 +190,9 @@ func applyContextFilePolicy(customersDir, slug string, rawPolicy any, logFn func
 	}
 	if len(removed) > 0 && logFn != nil {
 		logFn(fmt.Sprintf("[context-files] %s: removed %s", slug, strings.Join(removed, ", ")))
+	}
+	if len(unsafeErrs) > 0 {
+		return removed, fmt.Errorf("[context-files] %s: %w", slug, errors.Join(unsafeErrs...))
 	}
 	return removed, nil
 }
@@ -200,7 +215,7 @@ func removeConfinedRegularFile(dir *os.Root, name string) (bool, error) {
 	}
 	if err != nil {
 		if errors.Is(err, syscall.ELOOP) {
-			return false, fmt.Errorf("refusing symlink %q", name)
+			return false, fmt.Errorf("%w: refusing symlink %q", errUnsafeContextFileTarget, name)
 		}
 		return false, err
 	}
@@ -242,17 +257,17 @@ func removeConfinedRegularFile(dir *os.Root, name string) (bool, error) {
 
 func assertRemovableRegularFile(name string, info os.FileInfo) error {
 	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("refusing symlink %q", name)
+		return fmt.Errorf("%w: refusing symlink %q", errUnsafeContextFileTarget, name)
 	}
 	if info.IsDir() {
-		return fmt.Errorf("refusing directory %q", name)
+		return fmt.Errorf("%w: refusing directory %q", errUnsafeContextFileTarget, name)
 	}
 	if !info.Mode().IsRegular() {
-		return fmt.Errorf("refusing non-regular file %q", name)
+		return fmt.Errorf("%w: refusing non-regular file %q", errUnsafeContextFileTarget, name)
 	}
 	nlink, ok := fileNlink(info)
 	if !ok || nlink != 1 {
-		return fmt.Errorf("refusing hardlinked file %q (nlink=%d)", name, nlink)
+		return fmt.Errorf("%w: refusing hardlinked file %q (nlink=%d)", errUnsafeContextFileTarget, name, nlink)
 	}
 	return nil
 }

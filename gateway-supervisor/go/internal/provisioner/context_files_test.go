@@ -221,8 +221,8 @@ func TestApplyContextFilePolicyRefusesSymlinksHardlinksDirectoriesAndFIFOs(t *te
 		if err := os.Symlink("SOUL.md", link); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := applyContextFilePolicy(customersDir, "alice", policy, nil); err == nil || !strings.Contains(err.Error(), "symlink") {
-			t.Fatalf("got err=%v, want symlink refusal", err)
+		if _, err := applyContextFilePolicy(customersDir, "alice", policy, nil); !errors.Is(err, errUnsafeContextFileTarget) || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("got err=%v, want errUnsafeContextFileTarget symlink refusal", err)
 		}
 		if _, err := os.Lstat(link); err != nil {
 			t.Fatalf("symlink was unexpectedly removed: %v", err)
@@ -239,8 +239,8 @@ func TestApplyContextFilePolicyRefusesSymlinksHardlinksDirectoriesAndFIFOs(t *te
 		if err := os.Symlink(outside, filepath.Join(customerDir, "BOOTSTRAP.md")); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := applyContextFilePolicy(customersDir, "alice", policy, nil); err == nil || !strings.Contains(err.Error(), "symlink") {
-			t.Fatalf("got err=%v, want symlink refusal", err)
+		if _, err := applyContextFilePolicy(customersDir, "alice", policy, nil); !errors.Is(err, errUnsafeContextFileTarget) || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("got err=%v, want errUnsafeContextFileTarget symlink refusal", err)
 		}
 		if got, err := os.ReadFile(outside); err != nil || string(got) != "keep\n" {
 			t.Fatalf("outside file affected: err=%v got=%q", err, string(got))
@@ -253,8 +253,8 @@ func TestApplyContextFilePolicyRefusesSymlinksHardlinksDirectoriesAndFIFOs(t *te
 		if err := os.Symlink("does-not-exist.md", link); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := applyContextFilePolicy(customersDir, "alice", policy, nil); err == nil || !strings.Contains(err.Error(), "symlink") {
-			t.Fatalf("got err=%v, want symlink refusal", err)
+		if _, err := applyContextFilePolicy(customersDir, "alice", policy, nil); !errors.Is(err, errUnsafeContextFileTarget) || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("got err=%v, want errUnsafeContextFileTarget symlink refusal", err)
 		}
 		if _, err := os.Lstat(link); err != nil {
 			t.Fatalf("dangling symlink was unexpectedly removed: %v", err)
@@ -267,8 +267,8 @@ func TestApplyContextFilePolicyRefusesSymlinksHardlinksDirectoriesAndFIFOs(t *te
 		if err := os.Link(filepath.Join(customerDir, "SOUL.md"), link); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := applyContextFilePolicy(customersDir, "alice", policy, nil); err == nil || !strings.Contains(err.Error(), "hardlinked") {
-			t.Fatalf("got err=%v, want hardlinked refusal", err)
+		if _, err := applyContextFilePolicy(customersDir, "alice", policy, nil); !errors.Is(err, errUnsafeContextFileTarget) || !strings.Contains(err.Error(), "hardlinked") {
+			t.Fatalf("got err=%v, want errUnsafeContextFileTarget hardlinked refusal", err)
 		}
 		if _, err := os.Lstat(link); err != nil {
 			t.Fatalf("hardlink was unexpectedly removed: %v", err)
@@ -282,8 +282,8 @@ func TestApplyContextFilePolicyRefusesSymlinksHardlinksDirectoriesAndFIFOs(t *te
 		if err := os.Mkdir(dirPath, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := applyContextFilePolicy(customersDir, "alice", policy, nil); err == nil || !strings.Contains(err.Error(), "directory") {
-			t.Fatalf("got err=%v, want directory refusal", err)
+		if _, err := applyContextFilePolicy(customersDir, "alice", policy, nil); !errors.Is(err, errUnsafeContextFileTarget) || !strings.Contains(err.Error(), "directory") {
+			t.Fatalf("got err=%v, want errUnsafeContextFileTarget directory refusal", err)
 		}
 		if info, err := os.Lstat(dirPath); err != nil || !info.IsDir() {
 			t.Fatalf("directory was unexpectedly altered: err=%v info=%v", err, info)
@@ -296,8 +296,8 @@ func TestApplyContextFilePolicyRefusesSymlinksHardlinksDirectoriesAndFIFOs(t *te
 		if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
 			t.Skipf("mkfifo unavailable: %v", err)
 		}
-		if _, err := applyContextFilePolicy(customersDir, "alice", policy, nil); err == nil || !strings.Contains(err.Error(), "non-regular") {
-			t.Fatalf("got err=%v, want non-regular refusal", err)
+		if _, err := applyContextFilePolicy(customersDir, "alice", policy, nil); !errors.Is(err, errUnsafeContextFileTarget) || !strings.Contains(err.Error(), "non-regular") {
+			t.Fatalf("got err=%v, want errUnsafeContextFileTarget non-regular refusal", err)
 		}
 		if _, err := os.Lstat(fifoPath); err != nil {
 			t.Fatalf("FIFO was unexpectedly removed: %v", err)
@@ -323,8 +323,8 @@ func TestApplyContextFilePolicyRefusesSymlinksHardlinksDirectoriesAndFIFOs(t *te
 		if err := os.Symlink(realTarget, filepath.Join(customersDir, "alice")); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := applyContextFilePolicy(customersDir, "alice", policy, nil); err == nil || !strings.Contains(err.Error(), "symlink") {
-			t.Fatalf("got err=%v, want symlinked customer dir refusal", err)
+		if _, err := applyContextFilePolicy(customersDir, "alice", policy, nil); err == nil || errors.Is(err, errUnsafeContextFileTarget) || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("got err=%v, want fatal symlinked customer dir refusal", err)
 		}
 		if _, err := os.Lstat(filepath.Join(realTarget, "BOOTSTRAP.md")); err != nil {
 			t.Fatalf("file behind symlinked customer dir was removed: %v", err)
@@ -622,5 +622,66 @@ func TestMountOrConvergeUserRemovesFreeTierBootstrapAndRespectsLease(t *testing.
 	assertPersonalFilesIntact(t, customerDir, personal)
 	if l.appliedFP["alice"] == initialFP {
 		t.Fatal("expected appliedFP to update after contextFilePolicy converged")
+	}
+
+	// Step 4: If the user/agent replaces BOOTSTRAP.md with an unsafe target (directory or hardlink to SOUL.md),
+	// MountOrConvergeUser logs and skips the refusal instead of wedging convergence, while preserving SOUL.md.
+	for _, tc := range []struct {
+		name  string
+		setup func(dir string) error
+	}{
+		{
+			name: "directory",
+			setup: func(dir string) error {
+				return os.Mkdir(filepath.Join(dir, "BOOTSTRAP.md"), 0o700)
+			},
+		},
+		{
+			name: "hardlink to SOUL.md",
+			setup: func(dir string) error {
+				return os.Link(filepath.Join(dir, "SOUL.md"), filepath.Join(dir, "BOOTSTRAP.md"))
+			},
+		},
+		{
+			name: "symlink to SOUL.md",
+			setup: func(dir string) error {
+				return os.Symlink("SOUL.md", filepath.Join(dir, "BOOTSTRAP.md"))
+			},
+		},
+	} {
+		t.Run("non-fatal unsafe target "+tc.name, func(t *testing.T) {
+			target := filepath.Join(customerDir, "BOOTSTRAP.md")
+			_ = os.RemoveAll(target)
+			if err := tc.setup(customerDir); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(target) })
+
+			var logMu sync.Mutex
+			var logs []string
+			l.Log = func(m string) {
+				logMu.Lock()
+				logs = append(logs, m)
+				logMu.Unlock()
+			}
+			l.replaceApplied("alice", "stale-fp")
+
+			if err := l.MountOrConvergeUser(t.Context(), "u1", "alice", ""); err != nil {
+				t.Fatalf("MountOrConvergeUser wedged on unsafe BOOTSTRAP.md (%s): %v", tc.name, err)
+			}
+			if _, err := os.Lstat(target); err != nil {
+				t.Fatalf("unsafe BOOTSTRAP.md (%s) was unexpectedly removed: %v", tc.name, err)
+			}
+			assertPersonalFilesIntact(t, customerDir, personal)
+			if l.appliedFP["alice"] == "stale-fp" {
+				t.Fatalf("expected appliedFP to converge past unsafe target (%s)", tc.name)
+			}
+			logMu.Lock()
+			joined := strings.Join(logs, "\n")
+			logMu.Unlock()
+			if !strings.Contains(joined, "skipping unsafe workspace removal target (non-fatal)") {
+				t.Fatalf("expected non-fatal refusal log, got: %q", joined)
+			}
+		})
 	}
 }
