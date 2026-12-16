@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/ws"
@@ -132,9 +133,72 @@ func TestNativeUserSocketsDeclareRequestedClientCaps(t *testing.T) {
 			}
 			defer sock.Close()
 			params := <-connects
+			if len(sock.Scopes) != 1 || !sock.Scopes["operator.read"] {
+				t.Fatalf("expected only the granted read scope, got %v", sock.Scopes)
+			}
+			testNativeConnect(t, params)
+			service, err := OpenUpstreamWithGatewayAuth(t.Context(), AuthenticatedUpstreamOptions{
+				URL: "ws://localhost", ServiceClientIP: "10.1.1.1", DialContext: ln.DialContext,
+				Getenv:   func(k string) string { return env[k] },
+				Identity: mustFixtureIdentity(t),
+			}, GatewayOpenClawAuth{Source: AuthSourceTrustedProxy})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer service.Close()
+			for key := range <-connects {
+				if key == "device" || key == "scopes" || key == "auth" {
+					t.Fatalf("unexpected %s on service proxy", key)
+				}
+			}
 			if got, ok := params["caps"]; tc.want == nil && ok || tc.want != nil && !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("connect caps = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func mustFixtureIdentity(t *testing.T) DeviceIdentity {
+	t.Helper()
+	identity, err := DeriveDeviceIdentity([]byte("fixture"), OpenClawDeviceSubject("fixture", "fixture-user"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return identity
+}
+
+func testNativeConnect(t *testing.T, params map[string]any) {
+	t.Helper()
+	if _, ok := params["auth"]; ok {
+		t.Fatal("unexpected auth on native proxy")
+	}
+	wantScopes, _ := json.Marshal(FullOperatorScopes)
+	gotScopes, _ := json.Marshal(params["scopes"])
+	if string(wantScopes) != string(gotScopes) {
+		t.Fatal("missing requested native scopes")
+	}
+	var device SignedDevicePayload
+	b, _ := json.Marshal(params["device"])
+	if json.Unmarshal(b, &device) != nil || device.SignedAt <= 0 {
+		t.Fatal("missing signed device")
+	}
+	expected, err := SignConnectDevice(SignConnectDeviceParams{
+		Identity: mustFixtureIdentity(t), ClientID: OpenClawControlUIClientID,
+		ClientMode: "backend", Role: "operator", Scopes: FullOperatorScopes, Nonce: "n1",
+		Platform: runtime.GOOS, SignedAtMs: device.SignedAt,
+	})
+	if err != nil || expected != device {
+		t.Fatal("device does not match user, gateway and challenge")
+	}
+}
+
+func TestEffectiveNativeScopes(t *testing.T) {
+	for _, raw := range []string{`{}`, `{"auth":{}}`, `{"auth":{"scopes":null}}`, `{"auth":{"scopes":["operator.admin",null]}}`, `{"auth":{"scopes":[1]}}`} {
+		if _, err := effectiveNativeScopes([]byte(raw)); err == nil {
+			t.Fatalf("accepted malformed hello %s", raw)
+		}
+	}
+	if scopes, err := effectiveNativeScopes([]byte(`{"auth":{"scopes":[]}}`)); err != nil || len(scopes) != 0 {
+		t.Fatal("empty grant is valid")
 	}
 }
