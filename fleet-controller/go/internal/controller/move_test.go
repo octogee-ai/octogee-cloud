@@ -783,6 +783,9 @@ func testSharedMoves(t *testing.T, db *platformstate.Store, legacyOnly bool) {
 			check(err)
 			pins := []string{slug}
 			check(d.checkCompletedImports(ctx, to, targetUID, rows, pins, "next-user", from))
+			t.Run("builder-after-shared-drain", func(t *testing.T) {
+				testBuilderAfterSharedDrain(t, db, to, targetUID, uid)
+			})
 			for _, bad := range []struct{ pod, uid, src string }{
 				{"other-pod", "next-user", from}, {targetUID, uid, from}, {targetUID, "next-user", "other-source"},
 			} {

@@ -221,8 +221,10 @@ func TestPostgresOperationAndSharedCutover(t *testing.T) {
 		if stamped.Revision != record.Revision {
 			t.Fatal("repeated runtime stamp")
 		}
+		// This test stops before the Builder goes live. Release its pending
+		// move so later Shared tests encounter only their own queued peers.
+		check(db.Journal.DeleteOperation(ctx, ops[0].ID))
 		d.env = nil
-
 	})
 	uid, slug, epoch := "u-test", "fixture", 0
 	check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: uid, CreatedAt: int64(1)}))

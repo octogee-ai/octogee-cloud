@@ -3,9 +3,10 @@ package controller
 import (
 	"context"
 	"errors"
-	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
 
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/adminapi"
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/migration"
 )
 
 var errImportPending = errors.New("Shared import pin lacks a completed handoff")
@@ -26,78 +27,121 @@ func (d *deploymentReconciler) checkCompletedImports(ctx context.Context, id, po
 		for _, a := range rows {
 			revisions[a.UID] = a.Revision
 		}
-		bySlug := map[string]platformstate.GatewayAssignment{}
 		for _, a := range current {
-			if a.State != "serving" || a.GatewayID != id || a.UID == incoming || a.Revision == "" || a.Revision != revisions[a.UID] || a.Slug == "" || bySlug[a.Slug].UID != "" {
-				return errImportPending
-			}
-			bySlug[a.Slug] = a
-		}
-		owners := map[string]bool{}
-		for _, slug := range pins {
-			a, ok := bySlug[slug]
-			if !ok || a.Source != "migrate-user" || a.Epoch < 1 || a.SharedSurgeForwardRecovery != nil || owners[a.UID] {
-				return errImportPending
-			}
-			owners[a.UID] = true
-			// A live cutover records the assignment at the exact commit time.
-			// Older writers omit updatedByOperationId. The automatic move ID
-			// is deterministic for the prior epoch and this specific pair.
-			prior := platformstate.GatewayAssignment{UID: a.UID, Slug: slug, GatewayID: from, Epoch: a.Epoch - 1}
-			liveID := adminapi.SharedDrainMove(prior, id, 0).ID
-			opID := liveID
-			if a.UpdatedByOperationID != nil {
-				opID = *a.UpdatedByOperationID
-			}
-			op, err := tx.Journal.GetOperation(ctx, opID)
-			if err != nil {
-				return err
-			}
-			if op == nil || op.Kind != "migrate-user" || op.Status != "succeeded" || op.CompletedAt == nil || op.CutoverCommittedAt == nil || op.SchedulerHandoffReleased == nil || !*op.SchedulerHandoffReleased || op.SchedulerHandoffReleasedAt == nil {
-				return errImportPending
-			}
-			if op.Output["sharedMoveVersion"] == "1" {
-				if op.ID != liveID || !completedLiveImport(*op, a, from, pod) {
-					return errImportPending
-				}
-				transfer, err := tx.ScheduleTransfers.Get(ctx, a.UID, "mig-"+op.ID)
-				if err != nil {
-					return err
-				}
-				if transfer == nil || transfer.Slug != slug || transfer.SourceGatewayID != from || transfer.TargetGatewayID != id || transfer.RestoredTo != id || transfer.RestoredAt <= 0 || len(transfer.RestoreFailures) != 0 {
-					return errImportPending
-				}
-			} else if !completedRebuildImport(*op, a, pod) {
-				return errImportPending
-			}
-			u, err := tx.Users.Get(ctx, a.UID)
-			if err != nil {
-				return err
-			}
-			if u == nil || u.Gateway == nil || u.Gateway.GatewayID != id || value(u.Slug) != slug || u.Fences.Migration != nil || u.Fences.RestoreFence != nil {
+			if a.UID == incoming || a.Revision != revisions[a.UID] {
 				return errImportPending
 			}
 		}
-		ops, err := tx.Journal.ListOperationsByStatus(ctx, []string{"running", "pending"})
-		if err != nil {
-			return err
-		}
-		for _, op := range ops {
-			if owners[value(op.InputUID)] || owners[textField(op.Input, "uid")] || op.Status == "running" && (value(op.GatewayID) == id || op.Input["fromGatewayId"] == id || op.Input["toGatewayId"] == id || op.Input["gatewayId"] == id) {
-				return errImportPending
-			}
-		}
-		tasks, err := tx.MigrationTasks.ListByStatus(ctx, []string{"running", "pending"})
-		if err != nil {
-			return err
-		}
-		for _, task := range tasks {
-			if task.SourceGatewayID == id || task.TargetGatewayID == id || owners[bySlug[task.Slug].UID] {
-				return errImportPending
-			}
-		}
-		return nil
+		return confirmImportPins(ctx, tx, id, pod, current, pins, from, nil)
 	})
+}
+
+// For a Builder move there is no common drain source. Each peer must name
+// its own completed operation, including the exact original source and epoch.
+func confirmImportPins(ctx context.Context, tx *platformstate.Store, id, pod string, current []platformstate.GatewayAssignment, pins []string, from string, departure *migration.MoveState) error {
+	bySlug := map[string]platformstate.GatewayAssignment{}
+	for _, a := range current {
+		if a.State != "serving" || a.GatewayID != id || a.UID == "" || a.Revision == "" || a.Slug == "" || bySlug[a.Slug].UID != "" {
+			return errImportPending
+		}
+		bySlug[a.Slug] = a
+	}
+	owners := map[string]bool{}
+	for _, slug := range pins {
+		a, ok := bySlug[slug]
+		if !ok || a.Source != "migrate-user" || a.Epoch < 1 || a.SharedSurgeForwardRecovery != nil || owners[a.UID] {
+			return errImportPending
+		}
+		owners[a.UID] = true
+		// Preserve the existing single-owner proof, including Builder
+		// returns that do not carry an automatic drain operation ID.
+		// Mixed pin sets must also prove every linked drain receipt.
+		if departure != nil && a.UID == departure.Request.UID && (len(pins) == 1 || a.UpdatedByOperationID == nil) {
+			continue
+		}
+		// A live cutover records the assignment at the exact commit time.
+		// Older writers omit updatedByOperationId. The automatic move ID
+		// is deterministic for the prior epoch and this specific pair.
+		prior := platformstate.GatewayAssignment{UID: a.UID, Slug: slug, GatewayID: from, Epoch: a.Epoch - 1}
+		opID := value(a.UpdatedByOperationID)
+		if a.UpdatedByOperationID == nil && from != "" {
+			opID = adminapi.SharedDrainMove(prior, id, 0).ID
+		}
+		if opID == "" {
+			return errImportPending
+		}
+		op, err := tx.Journal.GetOperation(ctx, opID)
+		if err != nil {
+			return err
+		}
+		if op == nil || op.Kind != "migrate-user" || op.Status != "succeeded" || op.CompletedAt == nil || op.CutoverCommittedAt == nil || op.SchedulerHandoffReleased == nil || !*op.SchedulerHandoffReleased || op.SchedulerHandoffReleasedAt == nil {
+			return errImportPending
+		}
+		if op.Output["sharedMoveVersion"] == "1" {
+			if from == "" {
+				prior.GatewayID = textField(op.Input, "fromGatewayId")
+			}
+			if op.ID != adminapi.SharedDrainMove(prior, id, 0).ID || !completedLiveImport(*op, a, prior.GatewayID, pod) {
+				return errImportPending
+			}
+			transfer, err := tx.ScheduleTransfers.Get(ctx, a.UID, "mig-"+op.ID)
+			if err != nil {
+				return err
+			}
+			if transfer == nil || transfer.Slug != slug || transfer.SourceGatewayID != prior.GatewayID || transfer.TargetGatewayID != id || transfer.RestoredTo != id || transfer.RestoredAt <= 0 || len(transfer.RestoreFailures) != 0 {
+				return errImportPending
+			}
+		} else if !completedRebuildImport(*op, a, pod) {
+			return errImportPending
+		}
+		u, err := tx.Users.Get(ctx, a.UID)
+		if err != nil {
+			return err
+		}
+		if u == nil || u.Gateway == nil || u.Gateway.GatewayID != id || value(u.Slug) != slug || u.Fences.Migration != nil || u.Fences.RestoreFence != nil {
+			return errImportPending
+		}
+	}
+	if departure != nil {
+		owners[departure.Request.UID] = true
+	}
+	ops, err := tx.Journal.ListOperationsByStatus(ctx, []string{"running", "pending"})
+	if err != nil {
+		return err
+	}
+	for _, op := range ops {
+		touchesGateway := value(op.GatewayID) == id || op.Input["fromGatewayId"] == id || op.Input["toGatewayId"] == id || op.Input["gatewayId"] == id
+		touchesOwner := owners[value(op.InputUID)] || owners[textField(op.Input, "uid")]
+		if !touchesOwner && (!touchesGateway || departure == nil && op.Status != "running") {
+			continue
+		}
+		if departure != nil && (op.ID == departure.Operation.ID || queuedOtherBuilder(ctx, tx, op, *departure)) {
+			continue
+		}
+		return errImportPending
+	}
+	tasks, err := tx.MigrationTasks.ListByStatus(ctx, []string{"running", "pending"})
+	if err != nil {
+		return err
+	}
+	for _, task := range tasks {
+		if task.SourceGatewayID == id || task.TargetGatewayID == id || owners[bySlug[task.Slug].UID] {
+			return errImportPending
+		}
+	}
+	return nil
+}
+
+// An untouched activation for a different tenant of the same Shared pod
+// holds no transfer. Recheck its ownership and lease before treating it as queued.
+func queuedOtherBuilder(ctx context.Context, tx *platformstate.Store, op platformstate.OperationRecord, departing migration.MoveState) bool {
+	if op.Kind != "migrate-user" || !untouchedMigration(op) || (op.Input["source"] != "builder-activation-lease" && !untouchedOperatorMove(op)) ||
+		op.Input["fromGatewayId"] != departing.Request.From || op.Input["uid"] == departing.Request.UID || op.Input["toGatewayId"] == departing.Request.To ||
+		len(op.Progress) != 0 || op.StallPark != nil || op.CancelledByDeletionID != nil || op.RetryRequestedAt != nil || op.RestoreRuntimeRecovery != nil || op.MigrationCancellationDeferred() {
+		return false
+	}
+	other, err := migration.ReadMove(ctx, tx, op)
+	return err == nil && !other.QueuedRetry && other.Request.BuilderLease != "" && other.Assignment.State == "serving" && other.User.Fences.Migration == nil
 }
 
 func completedRebuildImport(op platformstate.OperationRecord, a platformstate.GatewayAssignment, pod string) bool {

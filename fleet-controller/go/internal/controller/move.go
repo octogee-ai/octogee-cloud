@@ -216,16 +216,21 @@ func (d *deploymentReconciler) checkMoveEndpoint(ctx context.Context, id string,
 	if len(h.MigratingIn) == 0 && h.TerminalTarget == nil {
 		return nil
 	}
-	if incoming != nil && id == incoming.Request.To && automaticSharedPolicy(*incoming) && pod.Ready && h.BoundImportPins() {
-		return d.checkCompletedImports(ctx, id, pod.UID, rows, h.MigratingIn, incoming.Request.UID, incoming.Request.From)
+	if incoming != nil && id == incoming.Request.To && pod.Ready && h.BoundImportPins() {
+		if automaticSharedPolicy(*incoming) {
+			return d.checkCompletedImports(ctx, id, pod.UID, rows, h.MigratingIn, incoming.Request.UID, incoming.Request.From)
+		}
+		if incoming.Operation.Status == "pending" && incoming.Request.ReturnLease != "" && incoming.Source.GatewayClass == "isolated" && incoming.Target.GatewayClass == "shared" {
+			return d.checkCompletedImports(ctx, id, pod.UID, rows, h.MigratingIn, incoming.Request.UID, "")
+		}
 	}
 	// A successful import leaves a timed eviction guard, and an isolated
 	// resume retains a completed receipt. Only the serving owner can
 	// carry this evidence into an isolated return or
-	// the next move out of Shared. Targets and Shared rolls stay strict.
+	// the next move out of Shared. Peer guards require separate proof.
 	unsettled := errors.New("migration source has unverified handoff evidence")
 	if source == nil || source.Request.From != id || source.Operation.Status != "pending" ||
-		!h.OnlyOwnerImportPin(source.Request.Slug) || !pod.Ready || source.Assignment.Revision == "" {
+		(!h.OnlyOwnerImportPin(source.Request.Slug) && !h.BoundImportPins()) || !pod.Ready || source.Assignment.Revision == "" {
 		return unsettled
 	}
 	return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "migration.confirm-source-pin", ReadOnly: true}, func(tx *platformstate.Store) error {
@@ -241,13 +246,24 @@ func (d *deploymentReconciler) checkMoveEndpoint(ctx context.Context, id string,
 			return unsettled
 		}
 		a := live.Assignment
+		activating := live.Request.BuilderLease != "" && live.Request.ReturnLease == "" && live.Source.GatewayClass == "shared" && live.Target.GatewayClass == "isolated" && h.BoundImportPins()
+		if !activating && !h.OnlyOwnerImportPin(live.Request.Slug) {
+			return unsettled
+		}
+		imported := a.Source == "migrate-user" && a.Epoch >= 1
+		if !imported && !(activating && a.Source == "onboarding" && a.Epoch >= 0 && !slices.Contains(h.MigratingIn, a.Slug)) {
+			return unsettled
+		}
 		if live.Request.From != id || live.Request.ReturnLease == "" && live.Request.BuilderLease == "" ||
 			live.Source.Revision != source.Source.Revision || live.Target.Revision != source.Target.Revision ||
-			a.Source != "migrate-user" || a.Epoch < 1 || a.Epoch != source.Assignment.Epoch || a.State != "serving" || a.GatewayID != id ||
+			a.Epoch != source.Assignment.Epoch || a.State != "serving" || a.GatewayID != id ||
 			a.Slug != source.Request.Slug || a.UID != source.Request.UID || a.Revision != source.Assignment.Revision ||
 			live.Source.GatewayClass == "isolated" && len(rows) != 1 ||
 			!slices.ContainsFunc(rows, func(r platformstate.GatewayAssignment) bool { return r.UID == a.UID && r.Revision == a.Revision }) {
 			return unsettled
+		}
+		if activating {
+			return confirmImportPins(ctx, tx, id, pod.UID, current, h.MigratingIn, "", &live)
 		}
 		if h.TerminalTarget != nil && *h.TerminalTarget != "surge-"+id+"-"+pod.UID {
 			if err := migration.VerifyPreviousBuilderDelivery(ctx, tx, live, pod.UID, *h.TerminalTarget); err != nil {
