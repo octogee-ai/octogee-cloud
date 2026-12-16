@@ -225,6 +225,9 @@ func (m *MigrationHTTPState) resumeAssigned(ctx context.Context, slug, migration
 			if e = m.Lifecycle.Broker.ReconcileProjectAgentMembership(ctx, user.UID); e != nil {
 				return "", e
 			}
+			if e = m.Lifecycle.applyContextFilePolicy(user); e != nil {
+				return "", e
+			}
 		}
 	}
 	if cache := m.Lifecycle.ConfigCache; cache != nil {
