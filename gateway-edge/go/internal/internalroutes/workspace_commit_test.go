@@ -1,10 +1,13 @@
 package internalroutes
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/workspace"
 )
 
 func TestWorkspaceCommitLimitsEachCallerSocketSeparately(t *testing.T) {
@@ -51,5 +54,31 @@ func TestWorkspaceCommitGroupsIPv6CallersByFiftySixBitPrefix(t *testing.T) {
 	}
 	if code := commit("[2001:db8:1:300::1]:40000"); code != http.StatusBadRequest {
 		t.Fatalf("request from another /56 = %d, want 400", code)
+	}
+}
+
+func TestOnboardingRequiresTheWorkspaceCoachAndSignedIntent(t *testing.T) {
+	verified := ""
+	h := NewWorkspaceCommitHandler(WorkspaceCommitDeps{VerifyProof: func(_ context.Context, _ CommitProofTarget, _, _, raw string) (workspace.CheckoutRepository, bool, error) {
+		verified = raw
+		return workspace.CheckoutRepository{}, false, nil
+	}})
+	for _, body := range []string{
+		`{"slug":"alice","agentId":"octogee-alice-proj-app-coach","project":"app","completeOnboarding":true}`,
+		`{"slug":"alice","agentId":"octogee-alice-coach","project":"app","completeOnboarding":true}`,
+		`{"slug":"alice","agentId":"octogee-bob-coach","completeOnboarding":true}`,
+		`{"slug":"alice","agentId":"octogee-alice-coach","completeOnboarding":"true"}`,
+	} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/commit", strings.NewReader(body)))
+		if w.Code != 400 || verified != "" {
+			t.Fatal("unexpected completion scope", w.Code)
+		}
+	}
+	body := `{"slug":"alice","agentId":"octogee-alice-coach","completeOnboarding":true}`
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/commit", strings.NewReader(body)))
+	if w.Code != 403 || verified != body {
+		t.Fatal("completion bypassed signed body verification")
 	}
 }

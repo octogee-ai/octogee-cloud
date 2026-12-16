@@ -164,6 +164,7 @@ type CommitAndPushOptions struct {
 	AssertCurrent           func() error
 	Repository              CheckoutRepository
 	SkipRemoteSyncWhenClean bool
+	CompleteOnboarding      bool
 }
 
 type CommitAndPushResult struct {
@@ -1073,7 +1074,7 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 	}
 	defer release()
 
-	if opts.SkipRemoteSyncWhenClean {
+	if opts.SkipRemoteSyncWhenClean && !opts.CompleteOnboarding {
 		synced, commit, gerr := CheckCleanAndSyncedWithOrigin(ctx, runner, dir, opts.Repository)
 		if gerr != nil {
 			return CommitAndPushResult{}, gerr
@@ -1102,6 +1103,14 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 	if opts.AssertCurrent != nil {
 		if err := opts.AssertCurrent(); err != nil {
 			return CommitAndPushResult{}, &GitError{Code: ErrInternal, Message: err.Error()}
+		}
+	}
+	if opts.CompleteOnboarding {
+		if opts.Repository.Kind != "workspace" {
+			return CommitAndPushResult{}, &GitError{Code: ErrOnboardingConflict}
+		}
+		if gerr := retireStockBootstrap(ctx, runner, dir, stockBootstrapSHA256); gerr != nil {
+			return CommitAndPushResult{}, gerr
 		}
 	}
 	commitRes, gerr := GitCommit(ctx, runner, dir, opts.Message, opts.Author, excludePaths, opts.Repository)
@@ -1196,6 +1205,11 @@ func CommitAndPushWorkspace(ctx context.Context, runner GitRunner, dir string, o
 	headCommit, gerr := GitHeadCommit(ctx, runner, dir)
 	if gerr != nil {
 		return CommitAndPushResult{}, gerr
+	}
+	if opts.CompleteOnboarding {
+		if gerr := verifyOnboardingComplete(ctx, runner, dir, headCommit); gerr != nil {
+			return CommitAndPushResult{}, gerr
+		}
 	}
 	if pushErr := GitPush(ctx, runner, dir, branch, false, headCommit, opts.Repository); pushErr != nil {
 		return CommitAndPushResult{
