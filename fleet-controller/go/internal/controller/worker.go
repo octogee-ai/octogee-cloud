@@ -252,7 +252,7 @@ func selectWithTargets(ops []platformstate.OperationRecord, now int64, targets m
 			}
 		case "add-gateway", "rollout", "retire-gateway":
 		case "prewarm-gateway":
-			if op.Input["mode"] != "guest-release" || op.Input["sourceSha"] == nil && textField(op.Input, "operatorMove") == "" || op.Status == "running" && op.Output["retainedVersion"] != "1" {
+			if op.Input["mode"] != "guest-release" || op.Input["sourceSha"] == nil && textField(op.Input, "operatorMove") == "" || op.Status == "running" && op.Output["retainedVersion"] != retainedPrewarmVersion {
 				continue
 			}
 		case "migrate-user":

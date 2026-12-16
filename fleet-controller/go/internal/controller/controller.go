@@ -14,6 +14,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/octogee-ai/octogee-cloud/core/go/k8sauth"
 	"github.com/octogee-ai/octogee-cloud/core/go/platformstate"
 	"github.com/octogee-ai/octogee-cloud/core/go/productpolicy"
@@ -214,6 +216,31 @@ func RunSweepExpired(ctx context.Context, env map[string]string, storeOverride *
 	return res, nil
 }
 
+// The Helm hook runs while the old controller can still finish its claims.
+// This point-in-time check cannot fence a new claim during the rollout.
+func checkPrewarmUpgrade(ctx context.Context, pool *pgxpool.Pool, schema string) error {
+	table := pgx.Identifier{schema, "operations"}.Sanitize()
+	var exists bool
+	if err := pool.QueryRow(ctx, "SELECT to_regclass($1) IS NOT NULL", table).Scan(&exists); err != nil {
+		return fmt.Errorf("check for Fleet journal: %w", err)
+	}
+	if !exists {
+		return nil // First installation.
+	}
+	// Compare JSON types too. The worker requires the string version.
+	var count int64
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM `+table+`
+		WHERE kind = 'prewarm-gateway' AND status = 'running'
+		  AND input->>'mode' = 'guest-release'
+		  AND output->'retainedVersion' IS DISTINCT FROM to_jsonb($1::text)`, retainedPrewarmVersion).Scan(&count); err != nil {
+		return fmt.Errorf("check running guest-release prewarms: %w", err)
+	}
+	if count != 0 {
+		return fmt.Errorf("incompatible running guest-release prewarms (count=%d). Let the current Fleet controller finish them before retrying the upgrade", count)
+	}
+	return nil
+}
+
 func RunMigratePlatformState(ctx context.Context, env map[string]string) (platformstate.MigrationResult, error) {
 	if env == nil {
 		env = envMapFromOS()
@@ -245,6 +272,9 @@ func RunMigratePlatformState(ctx context.Context, env map[string]string) (platfo
 		if qErr := pool.QueryRow(ctx, query, deploymentTargetID, cutoverSource).Scan(&ok); qErr != nil || ok != 1 {
 			return platformstate.MigrationResult{}, fmt.Errorf("no completed platform state import for %s", deploymentTargetID)
 		}
+	}
+	if err := checkPrewarmUpgrade(ctx, pool, schema); err != nil {
+		return platformstate.MigrationResult{}, err
 	}
 	return platformstate.Migrate(ctx, pool, platformstate.MigrateOptions{
 		Schema:             schema,
