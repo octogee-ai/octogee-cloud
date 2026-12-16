@@ -32,10 +32,38 @@ func retiredBuilderLogins(ctx context.Context, tx *platformstate.Store, current 
 	var logins []string
 	for _, op := range retired {
 		id := textField(op.Input, "gatewayId")
-		if id == "" || id == current.id || value(op.GatewayID) != id || op.Input["uid"] != current.uid || op.Input["userSlug"] != slug ||
-			number(op.Input["retirementClaimVersion"]) <= 0 || op.CreatedAt <= 0 || op.CompletedAt == nil || *op.CompletedAt < op.CreatedAt || *op.CompletedAt >= root.CreatedAt ||
-			op.SupersededBy != nil || op.RolledBack != nil && *op.RolledBack || !priorBuilderMove(moves, current.uid, slug, id, op.CreatedAt) {
+		if id == "" || id == current.id || value(op.GatewayID) != id || op.Input["uid"] != current.uid ||
+			number(op.Input["retirementClaimVersion"]) <= 0 || op.CreatedAt <= 0 || op.CompletedAt == nil || *op.CompletedAt < op.CreatedAt ||
+			op.SupersededBy != nil || op.RolledBack != nil && *op.RolledBack {
 			continue
+		}
+		if op.Input["userSlug"] == nil {
+			ok, err := retiredBuilderTombstone(ctx, tx, current, slug, op)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				logins = append(logins, gatewayStore{id: id, scope: current.scope}.login())
+			}
+			continue
+		}
+		if op.Input["userSlug"] != slug || *op.CompletedAt >= root.CreatedAt {
+			continue
+		}
+		if !priorBuilderMove(moves, current.uid, slug, id, op.CreatedAt) {
+			// A failed first activation can leave a retired login without
+			// ever moving the owner. Never substitute a receipt for a
+			// conflicting cutover, even if its indexed UID is missing.
+			if value(op.Origin) != "automatic" || value(op.CreatedBy) != "glm-controller-placement-policy" || op.CancellationRequestedAt != nil {
+				continue
+			}
+			ok, err := tx.Users.HasUnmovedBuilderRetirement(ctx, current.uid, slug, id, op.ID, op.CreatedAt, *op.CompletedAt)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				continue
+			}
 		}
 		old, err := tx.Gateways.GetRoot(ctx, id)
 		if err != nil {

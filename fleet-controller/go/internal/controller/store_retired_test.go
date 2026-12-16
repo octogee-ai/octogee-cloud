@@ -73,8 +73,71 @@ func testRetiredBuilderLogins(t *testing.T, db *platformstate.Store) {
 		receipt("move-"+id, "migrate-user", id, move(id, "shared-one"), 100)
 	}
 	want := []string{storeRole("gateway", current.scope+":old-a"), storeRole("gateway", current.scope+":old-b")}
+	for _, owner := range []string{uid, "other-retired-user"} {
+		check(db.Users.Create(ctx, platformstate.NewUserRecord{UID: owner, CreatedAt: 1}))
+	}
+	for _, id := range []string{"failed-first", "returned-empty", "missing-receipt", "wrong-actor", "wrong-generation", "wrong-receipt", "early", "late-receipt", "late-request", "foreign", "duplicate-receipt", "activated", "unindexed-success", "cutover", "bad-success"} {
+		retire := "placement-retire-" + uid + "-" + id + "-g2"
+		op := row{"id": retire, "kind": "retire-gateway", "status": "succeeded", "origin": "automatic", "createdBy": "glm-controller-placement-policy",
+			"createdAt": 150, "completedAt": 200, "gatewayId": id, "steps": []any{},
+			"input": row{"gatewayId": id, "uid": uid, "userSlug": slug, "retirementClaimVersion": 1}}
+		p := row{"leaseId": id, "generation": 2, "gatewayId": id, "kind": "activation-failed", "requestedAt": 95, "at": 160, "builderSlug": slug, "operatorTerminated": false, "retirementOperationId": retire}
+		switch id {
+		case "failed-first", "returned-empty":
+			want = append(want, storeRole("gateway", current.scope+":"+id))
+			if id == "returned-empty" {
+				p["kind"] = "returned"
+				check(db.Users.CreatePlacementReceipt(ctx, uid, row{"leaseId": id, "generation": 1, "gatewayId": id, "kind": "activation-failed", "requestedAt": 70, "at": 100, "builderSlug": slug, "operatorTerminated": false}))
+			}
+		case "wrong-actor":
+			op["createdBy"] = "other"
+		case "wrong-generation":
+			p["generation"] = 1
+		case "wrong-receipt":
+			p["retirementOperationId"] = "another-op"
+		case "early":
+			p["at"] = 149
+		case "late-receipt":
+			p["at"] = 201
+		case "late-request":
+			p["requestedAt"] = 151
+		case "foreign":
+			check(db.Users.CreatePlacementReceipt(ctx, "other-retired-user", p))
+		case "duplicate-receipt":
+			check(db.Users.CreatePlacementReceipt(ctx, uid, p))
+			p["leaseId"] = id + "-extra"
+		case "activated":
+			p["kind"] = "activated"
+		}
+		check(db.Journal.CreateOperation(ctx, op))
+		if id != "missing-receipt" {
+			check(db.Users.CreatePlacementReceipt(ctx, uid, p))
+		}
+		if id == "returned-empty" || id == "unindexed-success" || id == "cutover" || id == "bad-success" {
+			m := row{"id": "old-attempt-" + id, "kind": "migrate-user", "status": "failed", "createdBy": "fixture",
+				"createdAt": 110, "completedAt": 125, "gatewayId": id, "inputUid": uid, "input": move("shared-one", id), "steps": []any{}}
+			switch id {
+			case "unindexed-success":
+				m["status"], m["cutoverCommittedAt"] = "succeeded", 120
+				delete(m, "inputUid")
+				delete(m, "gatewayId")
+			case "cutover":
+				m["cutoverCommittedAt"] = 120
+			case "bad-success":
+				m["status"] = "succeeded"
+			}
+			check(db.Journal.CreateOperation(ctx, m))
+		}
+	}
 	slices.Sort(want)
 	check(db.Transaction(ctx, platformstate.TransactionOptions{ReadOnly: true, Label: "test.retired-logins"}, func(tx *platformstate.Store) error {
+		for id, expect := range map[string]bool{"failed-first": false, "returned-empty": true, "unindexed-success": true, "shared-one": true} {
+			found, err := tx.Journal.HasGatewayMigration(ctx, id)
+			check(err)
+			if found != expect {
+				t.Fatalf("gateway %s: migration present = %v, want %v", id, found, expect)
+			}
+		}
 		got, err := retiredBuilderLogins(ctx, tx, current, slug)
 		if err != nil {
 			return err
