@@ -101,6 +101,7 @@ func handleListGateways(deps *ServerDeps) http.HandlerFunc {
 				"agentStoreShardId": root.AgentStoreShardID,
 				"assignedCount":     len(gwAssign),
 				"retirementClaim":   root.RetirementClaim,
+				"hasFleetRegistry":  hasRT,
 				"sharedPoolMember": root.GatewayClass == "shared" && isValidGatewayID(root.GatewayID) &&
 					(root.DesiredStatus == "running" || root.DesiredStatus == "draining" || root.DesiredStatus == "paused"),
 			}
@@ -134,6 +135,7 @@ func handleListGateways(deps *ServerDeps) http.HandlerFunc {
 		}
 		for _, g := range gateways {
 			delete(g, "retirementClaim")
+			delete(g, "hasFleetRegistry")
 			delete(g, "sharedPoolMember")
 		}
 		sort.Slice(gateways, func(i, j int) bool {

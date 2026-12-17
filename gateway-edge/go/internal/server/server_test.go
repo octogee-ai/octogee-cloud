@@ -530,3 +530,33 @@ func TestServerSharesThePhonesRequestLimitBetweenHTTPAndItsSockets(t *testing.T)
 		t.Fatalf("asset with the phone's limit in use: %d", rec.Code)
 	}
 }
+
+func TestServerDashboardUsesAppURLEnvForFrameAncestors(t *testing.T) {
+	env := map[string]string{
+		"GATEWAY_ID":                        "gw-dash",
+		"GATEWAY_CLASS":                     "isolated",
+		"OPENCLAW_CONTROL_IDENTITY":         "per-user",
+		"APP_URL":                           "https://app.octogee.com/",
+		"API_PUBLIC_URL":                    "https://api.octogee.com/",
+		"PUBLIC_APP_ORIGINS":                "https://app.octogee.com",
+		"OPENCLAW_DASHBOARD_BRIDGE_ENABLED": "true",
+		"OPENCLAW_GATEWAY_TOKEN":            "gw-token-secret-value-1234",
+		"INTERNAL_SERVICE_KEY":              "internal-secret-value-1234",
+	}
+	srv, err := New(Config{
+		Getenv:                func(k string) string { return env[k] },
+		IdentityProvider:      stubIDProvider{},
+		DisableBackgroundBoot: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/g/gw-dash/openclaw/new", nil))
+	csp := rec.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "frame-ancestors https://app.octogee.com;") {
+		t.Fatalf("expected frame-ancestors https://app.octogee.com in CSP, got %q", csp)
+	}
+}

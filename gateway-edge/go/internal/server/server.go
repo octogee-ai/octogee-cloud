@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -41,6 +42,17 @@ func ValidateRequiredEnv(getenv func(string) string, isProd bool) []string {
 		return []string{"GCP_PROJECT_ID"}
 	}
 	return nil
+}
+
+func normalizeOrigin(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return raw
+	}
+	return u.Scheme + "://" + u.Host
 }
 
 type Config struct {
@@ -222,12 +234,16 @@ func New(cfg Config) (*Server, error) {
 		}
 		var storeFacade *rollroster.Store = rosterStore
 		serving := openclawcontrol.NewWorkspaceServingResolver(gatewayClass, cfg.ClaimedOwnerUID, storeFacade)
+		appOrigin := normalizeOrigin(strings.TrimSpace(getenv("APP_URL")))
+		if appOrigin == "" {
+			appOrigin = normalizeOrigin(strings.TrimSpace(getenv("APP_PUBLIC_URL")))
+		}
 		cs, err := openclawcontrol.NewSurface(openclawcontrol.SurfaceOptions{
 			GatewayID:        gatewayID,
 			RevisionID:       revisionID,
 			GatewayClass:     gatewayClass,
-			AppOrigin:        strings.TrimSpace(getenv("APP_PUBLIC_URL")),
-			APIOrigin:        strings.TrimSpace(getenv("API_PUBLIC_URL")),
+			AppOrigin:        appOrigin,
+			APIOrigin:        normalizeOrigin(strings.TrimSpace(getenv("API_PUBLIC_URL"))),
 			Broker:           broker,
 			AuthCache:        authCache,
 			WorkspaceServing: serving,

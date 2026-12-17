@@ -124,6 +124,7 @@ type NativeUserSocketOptions struct {
 	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 	Timeout     time.Duration
 	Caps        []string
+	RawConn     bool
 }
 
 func OpenNativeUserSocket(ctx context.Context, opts NativeUserSocketOptions) (*NativeUserSocket, error) {
@@ -192,7 +193,10 @@ func OpenNativeUserSocket(ctx context.Context, opts NativeUserSocketOptions) (*N
 		conn.Terminate()
 		return nil, err
 	}
-	rpc := AttachUpstreamRPCClient(conn, timeout)
+	var rpc *MultiplexClient
+	if !opts.RawConn {
+		rpc = AttachUpstreamRPCClient(conn, timeout)
+	}
 	return &NativeUserSocket{
 		Conn:   conn,
 		Scopes: scopes,
