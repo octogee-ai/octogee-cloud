@@ -25,6 +25,7 @@ type SharedMove struct {
 	TargetGone       bool
 	CheckPair        func(context.Context, MoveState) error
 	Preflight        func(context.Context, HandoffRequest, func(context.Context) error) error
+	OnPhase          func(phase, status string, durationMs int64)
 }
 type moveSession struct {
 	SharedMove
@@ -724,19 +725,42 @@ func (sm SharedMove) Run(ctx context.Context, op platformstate.OperationRecord) 
 				return errors.New("migration checkpoint mismatch")
 			}
 		}
+		phaseName := m.phase
+		if phaseName == "" {
+			phaseName = "claim"
+		} else if phaseName == finalStep && m.Operation.CutoverCommittedAt != nil && m.Request.ReturnInstance != "" {
+			phaseName = "checkpoint"
+		}
+		phaseStart := sm.Worker.Now()
 		if op.Status == "running" && op.Output["identity"] != m.identity() {
 			rebind := m.rebindDestination
+			rebindPhase := "rebind"
 			if m.reversible() || cancelledRevert(m.Operation.Steps) || m.TargetGone && m.phase == revertStep {
 				rebind = m.reverse
+				rebindPhase = "rollback"
 			}
 			if err := rebind(ctx); err != nil {
+				if sm.OnPhase != nil {
+					sm.OnPhase(rebindPhase, "failed", max(int64(0), sm.Worker.Now().Sub(phaseStart).Milliseconds()))
+				}
 				return err
+			}
+			if sm.OnPhase != nil {
+				sm.OnPhase(rebindPhase, "done", max(int64(0), sm.Worker.Now().Sub(phaseStart).Milliseconds()))
 			}
 		} else if err := m.do(ctx); err != nil {
 			if errors.Is(err, errAwaitingCheckpoint) {
+				if sm.OnPhase != nil {
+					sm.OnPhase(phaseName, "waiting", max(int64(0), sm.Worker.Now().Sub(phaseStart).Milliseconds()))
+				}
 				return nil
 			}
+			if sm.OnPhase != nil {
+				sm.OnPhase(phaseName, "failed", max(int64(0), sm.Worker.Now().Sub(phaseStart).Milliseconds()))
+			}
 			return err
+		} else if sm.OnPhase != nil {
+			sm.OnPhase(phaseName, "done", max(int64(0), sm.Worker.Now().Sub(phaseStart).Milliseconds()))
 		}
 		current, err := sm.Worker.DB.Journal.GetOperation(ctx, op.ID)
 		if err != nil {

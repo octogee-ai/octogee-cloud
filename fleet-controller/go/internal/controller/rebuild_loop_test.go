@@ -100,6 +100,7 @@ func TestBoundedPhaseLoopCompletesRebuildAndDisklessInSingleTick(t *testing.T) {
 				errRebuildOwner,
 				errors.New("step limit"),
 				func(cur platformstate.OperationRecord) bool { return cur.CancellationRequestedAt != nil },
+				nil,
 			)
 			if err != nil {
 				t.Fatal(err)
@@ -128,7 +129,7 @@ func TestBoundedPhaseLoopStopsOnWaitErrorCancelParkAndLimit(t *testing.T) {
 		}, func(context.Context, string) (*platformstate.OperationRecord, error) {
 			cp := stored
 			return &cp, nil
-		}, errRebuildOwner, errors.New("limit"), func(platformstate.OperationRecord) bool { return false })
+		}, errRebuildOwner, errors.New("limit"), func(platformstate.OperationRecord) bool { return false }, nil)
 		if err != nil || steps != 1 {
 			t.Fatalf("err=%v steps=%d", err, steps)
 		}
@@ -154,7 +155,7 @@ func TestBoundedPhaseLoopStopsOnWaitErrorCancelParkAndLimit(t *testing.T) {
 			}, func(context.Context, string) (*platformstate.OperationRecord, error) {
 				cp := stored
 				return &cp, nil
-			}, errRebuildOwner, errors.New("limit"), func(cur platformstate.OperationRecord) bool { return cur.CancellationRequestedAt != nil })
+			}, errRebuildOwner, errors.New("limit"), func(cur platformstate.OperationRecord) bool { return cur.CancellationRequestedAt != nil }, nil)
 			if err != nil || steps != 1 {
 				t.Fatalf("%s: err=%v steps=%d", mode, err, steps)
 			}
@@ -176,7 +177,7 @@ func TestBoundedPhaseLoopStopsOnWaitErrorCancelParkAndLimit(t *testing.T) {
 		}, func(context.Context, string) (*platformstate.OperationRecord, error) {
 			cp := stored
 			return &cp, nil
-		}, errRebuildOwner, errors.New("limit"), func(platformstate.OperationRecord) bool { return false })
+		}, errRebuildOwner, errors.New("limit"), func(platformstate.OperationRecord) bool { return false }, nil)
 		if !errors.Is(err, boom) || steps != 2 {
 			t.Fatalf("err=%v steps=%d", err, steps)
 		}
@@ -194,7 +195,7 @@ func TestBoundedPhaseLoopStopsOnWaitErrorCancelParkAndLimit(t *testing.T) {
 		}, func(context.Context, string) (*platformstate.OperationRecord, error) {
 			cp := stored
 			return &cp, nil
-		}, errRebuildOwner, limitErr, func(platformstate.OperationRecord) bool { return false })
+		}, errRebuildOwner, limitErr, func(platformstate.OperationRecord) bool { return false }, nil)
 		if !errors.Is(err, limitErr) || steps != 3 {
 			t.Fatalf("err=%v steps=%d", err, steps)
 		}
