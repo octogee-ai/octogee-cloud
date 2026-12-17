@@ -759,7 +759,7 @@ type GatewayRPCClient interface {
 	BrokerProfilesMaterialize(ctx context.Context, agentIDs []string) error
 	DegradedSecretsStatus(ctx context.Context) ([]DegradedSecretOwner, error)
 	GatewayRestartRequest(ctx context.Context, reason string, skipDeferral bool) (map[string]any, error)
-	SessionsList(ctx context.Context, agentID string, includeGlobal, includeUnknown bool) (GatewaySessionsListResult, error)
+	ActiveSessions(ctx context.Context, agentID string) ([]GatewaySessionSummary, error)
 	SessionsReset(ctx context.Context, key, agentID, reason string) error
 	SessionsAbort(ctx context.Context, key, agentID string) error
 	SchedulerMigration(ctx context.Context, params map[string]any) (map[string]any, error)
@@ -1532,24 +1532,26 @@ func (w *wsGatewayRPCClient) GatewayRestartRequest(ctx context.Context, reason s
 	return m, nil
 }
 
-func (w *wsGatewayRPCClient) SessionsList(ctx context.Context, agentID string, includeGlobal, includeUnknown bool) (GatewaySessionsListResult, error) {
+func (w *wsGatewayRPCClient) ActiveSessions(ctx context.Context, agentID string) ([]GatewaySessionSummary, error) {
 	payload, err := w.call(ctx, "sessions.list", map[string]any{
 		"agentId":        agentID,
-		"includeGlobal":  includeGlobal,
-		"includeUnknown": includeUnknown,
+		"activeOnly":     true,
+		"archived":       "all",
+		"includeGlobal":  true,
+		"includeUnknown": true,
 	}, 0)
 	if err != nil {
-		return GatewaySessionsListResult{}, err
+		return nil, err
 	}
 	rawBytes, err := json.Marshal(payload)
 	if err != nil {
-		return GatewaySessionsListResult{}, err
+		return nil, err
 	}
 	var res GatewaySessionsListResult
-	if err := json.Unmarshal(rawBytes, &res); err != nil {
-		return GatewaySessionsListResult{}, &OpenclawWireError{Code: "invalid-response", Message: "sessions.list returned invalid payload"}
+	if err := json.Unmarshal(rawBytes, &res); err != nil || res.Sessions == nil {
+		return nil, &OpenclawWireError{Code: "invalid-response", Message: "sessions.list returned invalid payload"}
 	}
-	return res, nil
+	return res.Sessions, nil
 }
 
 func (w *wsGatewayRPCClient) SessionsReset(ctx context.Context, key, agentID, reason string) error {

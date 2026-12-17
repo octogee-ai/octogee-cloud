@@ -23,6 +23,8 @@ type controlRPC struct {
 	configErr    error
 	schedulerErr error
 	undrained    bool
+	activeErr    error
+	activePolls  map[string]int
 	events       []string
 	scheduler    []map[string]any
 }
@@ -45,6 +47,19 @@ func (r *controlRPC) ConfigGet(context.Context) (ConfigGetResult, error) {
 	}
 	accounts := map[string]any{"chris-coach": map[string]any{}, "chris-proj-web": map[string]any{}, "dana-coach": map[string]any{}}
 	return ConfigGetResult{ConfigRevisionHash: "r1", AppliedConfigHash: "r1", Config: map[string]any{"channels": map[string]any{"mattermost": map[string]any{"accounts": accounts}}}}, nil
+}
+
+func (r *controlRPC) ActiveSessions(_ context.Context, agentID string) ([]GatewaySessionSummary, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.activeErr != nil {
+		return nil, r.activeErr
+	}
+	if r.activePolls[agentID] == 0 {
+		return []GatewaySessionSummary{}, nil
+	}
+	r.activePolls[agentID]--
+	return []GatewaySessionSummary{{Key: "agent:" + agentID + ":mattermost:group:room", AgentID: agentID, HasActiveRun: true}}, nil
 }
 
 func (r *controlRPC) ChannelsStop(_ context.Context, channel, account string) error {
@@ -264,6 +279,59 @@ func TestQuiesceHoldsVoiceThenStopsOnlyTheUsersChannels(t *testing.T) {
 	if v := h.voiceCalls(); len(v) != 1 || v[0]["slug"] != "chris" || v[0]["operationId"] != "mig-1" {
 		t.Fatalf("voice %v", v)
 	}
+}
+
+func TestQuiesceWaitsForALiveReplyBeforeStoppingChannels(t *testing.T) {
+	const project = "octogee-chris-proj-web-coach"
+	stops := func(h *controlHarness) int {
+		n := 0
+		for _, event := range h.rpc.recorded() {
+			if strings.HasPrefix(event, "stop ") {
+				n++
+			}
+		}
+		return n
+	}
+	setup := func(t *testing.T) *controlHarness {
+		h := newControlHarness(t)
+		if err := os.MkdirAll(filepath.Join(h.dir, "agents", project), 0700); err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+
+	t.Run("a reply that outlasts the window leaves the channels running", func(t *testing.T) {
+		h := setup(t)
+		h.rpc.activePolls = map[string]int{project: 1000}
+		status, body := h.signed("quiesce", map[string]any{"migrationId": "mig-1", "slug": "chris", "timeoutMs": 20})
+		if status != http.StatusOK || !sameJSON(t, body, `{"migrationId":"mig-1","slug":"chris","drained":false,"runningCount":1}`) {
+			t.Fatalf("%d %v", status, body)
+		}
+		if stops(h) != 0 {
+			t.Fatalf("stopped a replying user: %v", h.rpc.recorded())
+		}
+	})
+
+	t.Run("a reply that finishes inside the window drains", func(t *testing.T) {
+		h := setup(t)
+		h.rpc.activePolls = map[string]int{project: 1}
+		status, body := h.signed("quiesce", map[string]any{"migrationId": "mig-1", "slug": "chris", "timeoutMs": 5000})
+		if status != http.StatusOK || body["drained"] != true || h.rpc.activePolls[project] != 0 {
+			t.Fatalf("%d %v %v", status, body, h.rpc.activePolls)
+		}
+		if stops(h) != 2 {
+			t.Fatalf("events %v", h.rpc.recorded())
+		}
+	})
+
+	t.Run("an unreadable gateway is not idle", func(t *testing.T) {
+		h := setup(t)
+		h.rpc.activeErr = errors.New("gateway unreachable")
+		status, body := h.signed("quiesce", map[string]any{"migrationId": "mig-1", "slug": "chris", "timeoutMs": 20})
+		if status != http.StatusInternalServerError || stops(h) != 0 {
+			t.Fatalf("%d %v %v", status, body, h.rpc.recorded())
+		}
+	})
 }
 
 func TestQuiesceHoldsTheSchedulerOnlyForASchedulerHandoff(t *testing.T) {

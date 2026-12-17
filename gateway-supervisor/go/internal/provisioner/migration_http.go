@@ -133,6 +133,23 @@ func (m *MigrationHTTPState) hasQuietTargetImportState(slug string) bool {
 	return m.Runtime != nil && !slices.Contains(m.Runtime.MountedUsers(), slug) && !m.migrationImportBusy()
 }
 
+type activeSessionReader struct{ rpc GatewayRPCClient }
+
+func (r activeSessionReader) ReadAgentSessions(ctx context.Context, _, agentID string) ([]prestopflush.AgentSession, error) {
+	if r.rpc == nil {
+		return nil, errors.New("gateway session activity unavailable")
+	}
+	active, err := r.rpc.ActiveSessions(ctx, agentID)
+	if err != nil {
+		return nil, err
+	}
+	sessions := make([]prestopflush.AgentSession, 0, len(active))
+	for _, s := range active {
+		sessions = append(sessions, prestopflush.AgentSession{Key: s.Key, Status: "running"})
+	}
+	return sessions, nil
+}
+
 func (m *MigrationHTTPState) HandleQuiesce(w http.ResponseWriter, r *http.Request, pathGW string) {
 	env, ok := m.verifyMigration(w, r, pathGW, nil, 0)
 	if !ok {
@@ -163,6 +180,7 @@ func (m *MigrationHTTPState) HandleQuiesce(w http.ResponseWriter, r *http.Reques
 	}
 	qRes, err := prestopflush.QuiesceUserSessions(r.Context(), env.Slug, prestopflush.QuiesceOptions{
 		StateDir: m.OpenClawDir,
+		Reader:   activeSessionReader{rpc: m.RPC},
 		Timeout:  time.Duration(timeoutMs) * time.Millisecond,
 		LogFn:    m.Log,
 	})

@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -252,5 +253,50 @@ func TestGatewayRPCClientReconnectsTransparentlyAfterDisconnect(t *testing.T) {
 	var wire *OpenclawWireError
 	if !errors.As(err, &wire) || wire.Code != "connect-failed" {
 		t.Fatalf("expected connect-failed after Close, got %v", err)
+	}
+}
+
+func TestActiveSessionsAsksTheGatewayForLiveWorkOnly(t *testing.T) {
+	id, err := LoadOrCreateDeviceIdentity(filepath.Join(t.TempDir(), "device.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload any
+	var requested map[string]any
+	rpc := NewGatewayRPCClient(GatewayRPCOptions{
+		URL:      "ws://pipe.local:18789",
+		Token:    "tok-active",
+		Identity: &id,
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			c, s := net.Pipe()
+			go serveConcurrentMockGatewayWS(s, func(method string, params map[string]any) (bool, any, string, bool) {
+				if method != "sessions.list" {
+					return false, nil, "unexpected " + method, false
+				}
+				requested = params
+				return true, payload, "", false
+			})
+			return c, nil
+		},
+	})
+	defer func() { _ = rpc.Close() }()
+
+	payload = map[string]any{"sessions": []any{map[string]any{"key": "agent:a:main", "agentId": "a", "hasActiveRun": true}}}
+	active, err := rpc.ActiveSessions(context.Background(), "a")
+	if err != nil || len(active) != 1 || active[0].Key != "agent:a:main" {
+		t.Fatalf("active=%v err=%v", active, err)
+	}
+	want := map[string]any{"agentId": "a", "activeOnly": true, "archived": "all", "includeGlobal": true, "includeUnknown": true}
+	if !reflect.DeepEqual(requested, want) {
+		t.Fatalf("params=%v", requested)
+	}
+
+	payload = map[string]any{"sessions": []any{}}
+	if active, err := rpc.ActiveSessions(context.Background(), "a"); err != nil || len(active) != 0 {
+		t.Fatalf("idle: active=%v err=%v", active, err)
+	}
+	payload = map[string]any{"ok": true}
+	if _, err := rpc.ActiveSessions(context.Background(), "a"); err == nil {
+		t.Fatal("a payload without sessions read as idle")
 	}
 }
