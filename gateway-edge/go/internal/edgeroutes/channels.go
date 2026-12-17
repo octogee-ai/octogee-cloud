@@ -17,9 +17,15 @@ import (
 	"github.com/octogee-ai/octogee-cloud/gateway-edge/go/internal/workspace"
 )
 
-var validModelRefRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}/[A-Za-z0-9._:@-]{1,128}$`)
+const maxModelRefLength = 128
+
+var validModelRefRe = regexp.MustCompile(`(?i)^[a-z0-9][a-z0-9._:-]*(/[a-z0-9][a-z0-9._:-]*){1,2}$`)
 var reasoningEffortRe = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
 var channelSessionRouteRe = regexp.MustCompile(`^agent:([^:]+):mattermost:(group|channel):([a-z0-9]{26})$`)
+
+func isValidModelRef(ref string) bool {
+	return len(ref) <= maxModelRefLength && validModelRefRe.MatchString(ref)
+}
 
 type ChannelReadinessScope struct {
 	VMStartedAt   int64  `json:"vmStartedAt,omitempty"`
@@ -656,6 +662,7 @@ type ChatModelConfig struct {
 	Getenv             func(string) string
 	HTTPClient         *http.Client
 	TokenPath          string
+	Log                func(msg string, meta map[string]any)
 }
 
 func NewChatModelHandler(cfg ChatModelConfig) http.Handler {
@@ -716,7 +723,7 @@ func NewChatModelHandler(cfg ChatModelConfig) http.Handler {
 				}
 				ref, rok := lm["ref"].(string)
 				label, lok := lm["label"].(string)
-				if !rok || !validModelRefRe.MatchString(ref) || !lok || label == "" {
+				if !rok || !isValidModelRef(ref) || !lok || label == "" {
 					return nil, errors.New("Conversation model allowance unavailable")
 				}
 				access.LockedRef = ref
@@ -821,7 +828,7 @@ func NewChatModelHandler(cfg ChatModelConfig) http.Handler {
 			if rawM, has := body["model"]; has {
 				if rawM != nil {
 					s, ok := rawM.(string)
-					if !ok || !validModelRefRe.MatchString(s) {
+					if !ok || !isValidModelRef(s) {
 						writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Select valid model, speed, or reasoning settings."})
 						return
 					}
@@ -855,9 +862,21 @@ func NewChatModelHandler(cfg ChatModelConfig) http.Handler {
 			}
 		}
 
+		logUnavailable := func(stage string, err error) {
+			if cfg.Log == nil {
+				return
+			}
+			meta := map[string]any{"gatewayId": gwID, "method": r.Method, "stage": stage}
+			if err != nil {
+				meta["error"] = err.Error()
+			}
+			cfg.Log("Chat model request failed", meta)
+		}
+
 		uid := uidFromRequest(r)
 		access, err := lookup(r.Context(), gwID, uid, channelID, threadRoot)
 		if err != nil {
+			logUnavailable("conversation-access", err)
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Could not load models. Open the picker to try again."})
 			return
 		}
@@ -877,6 +896,7 @@ func NewChatModelHandler(cfg ChatModelConfig) http.Handler {
 		if invoke == nil {
 			rpc, err := open(r.Context(), gwID)
 			if err != nil {
+				logUnavailable("open-rpc", err)
 				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Could not load models. Open the picker to try again."})
 				return
 			}
@@ -910,11 +930,13 @@ func NewChatModelHandler(cfg ChatModelConfig) http.Handler {
 					writeJSON(w, http.StatusConflict, map[string]string{"error": "The agent could not use those settings in this conversation."})
 					return
 				}
+				logUnavailable("sessions.patch", err)
 				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Could not confirm the change. Reopen the dial to check the current settings."})
 				return
 			}
 			_, st, err := describeSession(invoke, r.Context(), access.SessionKey, access.AgentID)
 			if err != nil {
+				logUnavailable("sessions.describe", err)
 				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Could not confirm the change. Reopen the dial to check the current settings."})
 				return
 			}
@@ -925,6 +947,7 @@ func NewChatModelHandler(cfg ChatModelConfig) http.Handler {
 		if access.HasLocked {
 			hasSess, st, err := describeSession(invoke, r.Context(), access.SessionKey, access.AgentID)
 			if err != nil {
+				logUnavailable("locked-describe", err)
 				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Could not load models. Open the picker to try again."})
 				return
 			}
@@ -934,11 +957,16 @@ func NewChatModelHandler(cfg ChatModelConfig) http.Handler {
 					"agentId": access.AgentID,
 					"model":   access.LockedRef,
 				}); err != nil {
+					logUnavailable("locked-patch", err)
 					writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Could not load models. Open the picker to try again."})
 					return
 				}
 				_, st, err = describeSession(invoke, r.Context(), access.SessionKey, access.AgentID)
 				if err != nil || st["model"] != access.LockedRef {
+					if err == nil {
+						err = errors.New("Free session model update was not applied")
+					}
+					logUnavailable("locked-confirm", err)
 					writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Could not load models. Open the picker to try again."})
 					return
 				}
@@ -974,6 +1002,11 @@ func NewChatModelHandler(cfg ChatModelConfig) http.Handler {
 		}
 		<-done
 		if catErr != nil || err != nil {
+			if catErr != nil {
+				logUnavailable("models.list", catErr)
+			} else {
+				logUnavailable("sessions.describe", err)
+			}
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Could not load models. Open the picker to try again."})
 			return
 		}
@@ -988,7 +1021,7 @@ func NewChatModelHandler(cfg ChatModelConfig) http.Handler {
 			prov, _ := choice["provider"].(string)
 			id, _ := choice["id"].(string)
 			ref := prov + "/" + id
-			if !validModelRefRe.MatchString(ref) {
+			if !isValidModelRef(ref) {
 				continue
 			}
 			disabled := choice["available"] == false || choice["manualSelectionAllowed"] == false

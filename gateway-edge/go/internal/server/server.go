@@ -556,6 +556,7 @@ func New(cfg Config) (*Server, error) {
 	if chatModelH == nil {
 		chatModelH = edgeroutes.NewChatModelHandler(edgeroutes.ChatModelConfig{
 			AuthMW: authenticated(auth.UserRequestLimit{Method: http.MethodGet, Limit: 60}, auth.UserRequestLimit{Method: http.MethodPost, Limit: 30}),
+			Log:    func(msg string, meta map[string]any) { logger.Warn(msg, meta) },
 			Getenv: getenv,
 		})
 	}
