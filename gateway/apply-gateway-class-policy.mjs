@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -1474,7 +1475,580 @@ function scrubUserOauthDisk(
   for (const agentId of resetAgentIds) resetAgentSessionStore(openclawDir, agentId);
 }
 
-function applyUserPolicy(config) {
+const OPENSHELL_PLUGIN_ID = "openshell";
+export const DEFAULT_OPENSHELL_CONFIG_PATH = "/etc/octogee/openshell/openclaw-sandbox.json";
+const DEFAULT_OPENSHELL_COMMAND = "openshell";
+const OPENSHELL_WORKSPACE_RE = /^[a-z0-9](?:[a-z0-9-]{0,17}[a-z0-9])?$/u;
+const OPENSHELL_ALLOWED_MODES = new Set(["mirror", "remote"]);
+const OPENSHELL_ALLOWED_SCOPES = new Set(["session", "agent", "shared"]);
+const OPENSHELL_ALLOWED_WORKSPACE_ACCESS = new Set(["rw", "ro", "none"]);
+const OPENSHELL_MANAGED_REMOTE_PATH_RE = /^\/(?:sandbox|agent)(?:\/|$)/u;
+const OPENSHELL_MAX_TIMEOUT_SECONDS = 2147000;
+const POLICY_ERROR_PREFIX = "apply-gateway-class-policy";
+
+function hasControlChars(value) {
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function validateOpenShellToken(value, label, { rejectLeadingDash = false } = {}) {
+  if (typeof value !== "string") {
+    throw new Error(`${POLICY_ERROR_PREFIX}: ${label} must be a non-empty string`);
+  }
+  const trimmed = value.trim();
+  if (!trimmed || hasControlChars(trimmed) || /\s/u.test(trimmed)) {
+    throw new Error(`${POLICY_ERROR_PREFIX}: ${label} must be a non-empty single-line token without whitespace`);
+  }
+  if (rejectLeadingDash && trimmed.startsWith("-")) {
+    throw new Error(`${POLICY_ERROR_PREFIX}: ${label} must not start with "-"`);
+  }
+  return trimmed;
+}
+
+function validateOpenShellAbsolutePath(value, label, { rejectHiddenSegments = false } = {}) {
+  if (typeof value !== "string") {
+    throw new Error(`${POLICY_ERROR_PREFIX}: ${label} must be an absolute path`);
+  }
+  const trimmed = value.trim();
+  if (!trimmed || !trimmed.startsWith("/") || hasControlChars(trimmed)) {
+    throw new Error(`${POLICY_ERROR_PREFIX}: ${label} must be a single-line absolute path`);
+  }
+  if (trimmed.split("/").includes("..")) {
+    throw new Error(`${POLICY_ERROR_PREFIX}: ${label} must not contain parent directory traversal`);
+  }
+  const normalized = path.posix.normalize(trimmed);
+  if (normalized === "/") {
+    throw new Error(`${POLICY_ERROR_PREFIX}: ${label} must reference a file`);
+  }
+  if (rejectHiddenSegments) {
+    const hidden = normalized.split("/").find((segment) => segment.startsWith("."));
+    if (hidden) {
+      throw new Error(
+        `${POLICY_ERROR_PREFIX}: ${label} must not contain hidden segment "${hidden}"`,
+      );
+    }
+  }
+  return normalized;
+}
+
+export function validateOpenShellPolicyPath(value, label = "OpenShell policy path") {
+  return validateOpenShellAbsolutePath(value, label, { rejectHiddenSegments: true });
+}
+
+export function validateOpenShellWorkspaceName(value, { rejectDefault = false } = {}) {
+  if (typeof value !== "string" || !OPENSHELL_WORKSPACE_RE.test(value) || value.includes("--")) {
+    throw new Error(
+      `${POLICY_ERROR_PREFIX}: invalid OpenShell workspace "${String(value)}": use 1-19 lowercase letters, digits, or single hyphens`,
+    );
+  }
+  if (rejectDefault && value === "default") {
+    throw new Error(
+      `${POLICY_ERROR_PREFIX}: OpenShell workspace "default" is forbidden in isolated multi-tenant mode`,
+    );
+  }
+  return value;
+}
+
+export function deriveSharedOpenShellWorkspaceName(agentId) {
+  if (typeof agentId !== "string" || !agentId.trim()) {
+    throw new Error(`${POLICY_ERROR_PREFIX}: OpenShell workspace derivation requires a non-empty agentId`);
+  }
+  const digest = crypto.createHash("sha256").update(agentId).digest("hex").slice(0, 15);
+  return validateOpenShellWorkspaceName(`ocw-${digest}`, { rejectDefault: true });
+}
+
+function validateOpenShellManagedRemoteDir(value, label) {
+  const normalized = validateOpenShellAbsolutePath(value, label);
+  if (!OPENSHELL_MANAGED_REMOTE_PATH_RE.test(normalized)) {
+    throw new Error(`${POLICY_ERROR_PREFIX}: ${label} must stay under /sandbox or /agent`);
+  }
+  if (normalized.split("/").includes(".git")) {
+    throw new Error(`${POLICY_ERROR_PREFIX}: ${label} must not reference .git`);
+  }
+  return normalized;
+}
+
+function validateOpenShellTimeoutSeconds(rawValue, label) {
+  const trimmed = validateOpenShellToken(rawValue, label);
+  if (!/^\d+$/u.test(trimmed)) {
+    throw new Error(`${POLICY_ERROR_PREFIX}: ${label} must be a positive integer`);
+  }
+  const seconds = Number(trimmed);
+  if (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > OPENSHELL_MAX_TIMEOUT_SECONDS) {
+    throw new Error(
+      `${POLICY_ERROR_PREFIX}: ${label} must be between 1 and ${OPENSHELL_MAX_TIMEOUT_SECONDS}`,
+    );
+  }
+  return seconds;
+}
+
+function containsForbiddenSecretMaterial(value) {
+  if (Array.isArray(value)) return value.some(containsForbiddenSecretMaterial);
+  const record = objectValue(value);
+  if (!record) return false;
+  if (isSecretRef(record)) return true;
+  for (const [key, child] of Object.entries(record)) {
+    if (INLINE_SECRET_KEYS.has(key)) return true;
+    if (containsForbiddenSecretMaterial(child)) return true;
+  }
+  return false;
+}
+
+function disableAgentElevatedTools(config) {
+  const disableEntry = (rawEntry) => {
+    const entry = objectValue(rawEntry);
+    const tools = objectValue(entry?.tools);
+    if (tools && Object.prototype.hasOwnProperty.call(tools, "elevated")) {
+      tools.elevated = { enabled: false };
+    }
+  };
+  if (Array.isArray(config.agents?.list)) {
+    for (const rawEntry of config.agents.list) disableEntry(rawEntry);
+  }
+  const entries = objectValue(config.agents?.entries);
+  if (entries) {
+    for (const rawEntry of Object.values(entries)) disableEntry(rawEntry);
+  }
+}
+
+function stripAgentSandboxOverrides(config) {
+  const stripEntry = (rawEntry) => {
+    const entry = objectValue(rawEntry);
+    if (entry && Object.prototype.hasOwnProperty.call(entry, "sandbox")) {
+      delete entry.sandbox;
+    }
+  };
+  if (Array.isArray(config.agents?.list)) {
+    for (const rawEntry of config.agents.list) stripEntry(rawEntry);
+  }
+  const entries = objectValue(config.agents?.entries);
+  if (entries) {
+    for (const rawEntry of Object.values(entries)) stripEntry(rawEntry);
+  }
+}
+
+function readIsolatedOpenShellFragment(fragmentPath) {
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+  let fd;
+  try {
+    fd = fs.openSync(fragmentPath, openFlags);
+  } catch (err) {
+    throw new Error(
+      `${POLICY_ERROR_PREFIX}: OpenShell config fragment unavailable at ${fragmentPath} (${err.message})`,
+    );
+  }
+  let raw;
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) {
+      throw new Error(
+        `${POLICY_ERROR_PREFIX}: OpenShell config fragment at ${fragmentPath} is not a regular file`,
+      );
+    }
+    raw = fs.readFileSync(fd, "utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(
+      `${POLICY_ERROR_PREFIX}: OpenShell config fragment at ${fragmentPath} is not valid JSON (${err.message})`,
+    );
+  }
+  const fragment = objectValue(parsed);
+  if (!fragment) {
+    throw new Error(`${POLICY_ERROR_PREFIX}: OpenShell config fragment at ${fragmentPath} must be a JSON object`);
+  }
+  return fragment;
+}
+
+function validateIsolatedOpenShellSandbox(fragment, fragmentPath) {
+  const sandbox = objectValue(fragment.agents?.defaults?.sandbox);
+  if (!sandbox) {
+    throw new Error(`${POLICY_ERROR_PREFIX}: ${fragmentPath} missing agents.defaults.sandbox`);
+  }
+  if (sandbox.backend !== OPENSHELL_PLUGIN_ID) {
+    throw new Error(
+      `${POLICY_ERROR_PREFIX}: ${fragmentPath} agents.defaults.sandbox.backend must be "${OPENSHELL_PLUGIN_ID}"`,
+    );
+  }
+  if (sandbox.mode !== "all") {
+    throw new Error(`${POLICY_ERROR_PREFIX}: ${fragmentPath} agents.defaults.sandbox.mode must be "all"`);
+  }
+  if (sandbox.scope !== undefined && !OPENSHELL_ALLOWED_SCOPES.has(sandbox.scope)) {
+    throw new Error(
+      `${POLICY_ERROR_PREFIX}: ${fragmentPath} has invalid agents.defaults.sandbox.scope "${String(sandbox.scope)}"`,
+    );
+  }
+  if (
+    sandbox.workspaceAccess !== undefined &&
+    !OPENSHELL_ALLOWED_WORKSPACE_ACCESS.has(sandbox.workspaceAccess)
+  ) {
+    throw new Error(
+      `${POLICY_ERROR_PREFIX}: ${fragmentPath} has invalid agents.defaults.sandbox.workspaceAccess "${String(sandbox.workspaceAccess)}"`,
+    );
+  }
+  return sandbox;
+}
+
+function validateIsolatedOpenShellPlugin(fragment, fragmentPath) {
+  const entry = objectValue(fragment.plugins?.entries?.[OPENSHELL_PLUGIN_ID]);
+  if (!entry || entry.enabled !== true) {
+    throw new Error(`${POLICY_ERROR_PREFIX}: ${fragmentPath} plugins.entries.openshell.enabled must be true`);
+  }
+  const pluginConfig = objectValue(entry.config);
+  if (!pluginConfig || pluginConfig.autoProviders !== false) {
+    throw new Error(
+      `${POLICY_ERROR_PREFIX}: ${fragmentPath} plugins.entries.openshell.config.autoProviders must be false`,
+    );
+  }
+  if (pluginConfig.mode !== undefined && !OPENSHELL_ALLOWED_MODES.has(pluginConfig.mode)) {
+    throw new Error(
+      `${POLICY_ERROR_PREFIX}: ${fragmentPath} has invalid plugins.entries.openshell.config.mode "${String(pluginConfig.mode)}"`,
+    );
+  }
+  if (pluginConfig.policy !== undefined) {
+    validateOpenShellPolicyPath(pluginConfig.policy, `${fragmentPath} plugins.entries.openshell.config.policy`);
+  }
+  if (pluginConfig.workspace !== undefined) {
+    validateOpenShellWorkspaceName(pluginConfig.workspace);
+  }
+  return entry;
+}
+
+function validateIsolatedOpenShellFragment(fragment, fragmentPath) {
+  const sandbox = validateIsolatedOpenShellSandbox(fragment, fragmentPath);
+  const openshellEntry = validateIsolatedOpenShellPlugin(fragment, fragmentPath);
+  const elevated = objectValue(fragment.tools?.elevated);
+  if (!elevated || elevated.enabled !== false) {
+    throw new Error(`${POLICY_ERROR_PREFIX}: ${fragmentPath} tools.elevated.enabled must be false`);
+  }
+  if ([sandbox, openshellEntry, elevated].some(containsForbiddenSecretMaterial)) {
+    throw new Error(`${POLICY_ERROR_PREFIX}: ${fragmentPath} must not contain inline secrets or SecretRefs`);
+  }
+  return { sandbox, openshellEntry };
+}
+
+function applyIsolatedOpenShellPolicy(config, env) {
+  if (env.OCTOGEE_SANDBOX_BACKEND?.trim() !== OPENSHELL_PLUGIN_ID) return;
+  const rawPath = env.OCTOGEE_OPENSHELL_CONFIG_PATH?.trim() || DEFAULT_OPENSHELL_CONFIG_PATH;
+  const fragmentPath = validateOpenShellAbsolutePath(rawPath, "OCTOGEE_OPENSHELL_CONFIG_PATH");
+  const fragment = readIsolatedOpenShellFragment(fragmentPath);
+  const { sandbox, openshellEntry } = validateIsolatedOpenShellFragment(fragment, fragmentPath);
+  config.agents ??= {};
+  config.agents.defaults ??= {};
+  config.agents.defaults.sandbox = structuredClone(sandbox);
+  config.plugins ??= {};
+  config.plugins.entries ??= {};
+  config.plugins.entries[OPENSHELL_PLUGIN_ID] = structuredClone(openshellEntry);
+  if (Array.isArray(config.plugins.allow)) {
+    config.plugins.allow = addUnique(config.plugins.allow, OPENSHELL_PLUGIN_ID);
+  }
+  config.tools ??= {};
+  config.tools.elevated = { enabled: false };
+  disableAgentElevatedTools(config);
+}
+
+function isSharedOpenShellEnabled(env) {
+  return env.OCTOGEE_SHARED_OPENSHELL_ENABLED?.trim() === "true";
+}
+
+function parseSharedOpenShellImageAllowlist(env) {
+  const raw = env.OCTOGEE_SHARED_OPENSHELL_IMAGE_ALLOWLIST?.trim();
+  if (!raw) return null;
+  const allowlist = new Set();
+  for (const part of raw.split(",")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    allowlist.add(
+      validateOpenShellToken(trimmed, "OCTOGEE_SHARED_OPENSHELL_IMAGE_ALLOWLIST", {
+        rejectLeadingDash: true,
+      }),
+    );
+  }
+  if (allowlist.size === 0) {
+    throw new Error(
+      `${POLICY_ERROR_PREFIX}: OCTOGEE_SHARED_OPENSHELL_IMAGE_ALLOWLIST must contain at least one image`,
+    );
+  }
+  return allowlist;
+}
+
+function parseSharedOpenShellAgentImagesEnv(env, imageAllowlist) {
+  const raw = env.OCTOGEE_SHARED_OPENSHELL_AGENT_IMAGES?.trim();
+  if (!raw) return {};
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(
+      `${POLICY_ERROR_PREFIX}: OCTOGEE_SHARED_OPENSHELL_AGENT_IMAGES must be valid JSON (${err.message})`,
+    );
+  }
+  const record = objectValue(parsed);
+  if (!record) {
+    throw new Error(`${POLICY_ERROR_PREFIX}: OCTOGEE_SHARED_OPENSHELL_AGENT_IMAGES must be a JSON object`);
+  }
+  const images = {};
+  for (const [agentId, image] of Object.entries(record)) {
+    const validated = validateOpenShellToken(
+      image,
+      `OCTOGEE_SHARED_OPENSHELL_AGENT_IMAGES.${agentId}`,
+      { rejectLeadingDash: true },
+    );
+    if (imageAllowlist && !imageAllowlist.has(validated)) {
+      throw new Error(
+        `${POLICY_ERROR_PREFIX}: image "${validated}" for agent "${agentId}" is not in OCTOGEE_SHARED_OPENSHELL_IMAGE_ALLOWLIST`,
+      );
+    }
+    images[agentId] = validated;
+  }
+  return images;
+}
+
+function assertSharedOpenShellEnvGuards(env) {
+  if (env.OCTOGEE_SHARED_OPENSHELL_WORKSPACE?.trim()) {
+    throw new Error(
+      `${POLICY_ERROR_PREFIX}: OCTOGEE_SHARED_OPENSHELL_WORKSPACE is forbidden on shared gateways; every customer agent requires an isolated workspace override`,
+    );
+  }
+  const rawMode = env.OCTOGEE_SHARED_OPENSHELL_MODE?.trim();
+  if (rawMode && rawMode !== "remote") {
+    throw new Error(
+      `${POLICY_ERROR_PREFIX}: shared OpenShell requires mode "remote" ("${rawMode}" is forbidden)`,
+    );
+  }
+  const rawAutoProviders = env.OCTOGEE_SHARED_OPENSHELL_AUTO_PROVIDERS?.trim();
+  if (rawAutoProviders && rawAutoProviders !== "false") {
+    throw new Error(`${POLICY_ERROR_PREFIX}: shared OpenShell requires autoProviders=false`);
+  }
+}
+
+function resolveSharedOpenShellSettings(env) {
+  assertSharedOpenShellEnvGuards(env);
+  const gatewayEndpoint = validateOpenShellToken(
+    env.OCTOGEE_SHARED_OPENSHELL_GATEWAY_ENDPOINT,
+    "OCTOGEE_SHARED_OPENSHELL_GATEWAY_ENDPOINT",
+    { rejectLeadingDash: true },
+  );
+  const policy = validateOpenShellPolicyPath(
+    env.OCTOGEE_SHARED_OPENSHELL_POLICY,
+    "OCTOGEE_SHARED_OPENSHELL_POLICY",
+  );
+  const from = validateOpenShellToken(
+    env.OCTOGEE_SHARED_OPENSHELL_IMAGE,
+    "OCTOGEE_SHARED_OPENSHELL_IMAGE",
+    { rejectLeadingDash: true },
+  );
+  const imageAllowlist = parseSharedOpenShellImageAllowlist(env);
+  if (imageAllowlist && !imageAllowlist.has(from)) {
+    throw new Error(
+      `${POLICY_ERROR_PREFIX}: OCTOGEE_SHARED_OPENSHELL_IMAGE "${from}" is not in OCTOGEE_SHARED_OPENSHELL_IMAGE_ALLOWLIST`,
+    );
+  }
+  const command = env.OCTOGEE_SHARED_OPENSHELL_COMMAND?.trim()
+    ? validateOpenShellToken(env.OCTOGEE_SHARED_OPENSHELL_COMMAND, "OCTOGEE_SHARED_OPENSHELL_COMMAND", {
+        rejectLeadingDash: true,
+      })
+    : DEFAULT_OPENSHELL_COMMAND;
+  const gateway = env.OCTOGEE_SHARED_OPENSHELL_GATEWAY?.trim()
+    ? validateOpenShellToken(env.OCTOGEE_SHARED_OPENSHELL_GATEWAY, "OCTOGEE_SHARED_OPENSHELL_GATEWAY", {
+        rejectLeadingDash: true,
+      })
+    : undefined;
+  const timeoutSeconds = env.OCTOGEE_SHARED_OPENSHELL_TIMEOUT_SECONDS?.trim()
+    ? validateOpenShellTimeoutSeconds(
+        env.OCTOGEE_SHARED_OPENSHELL_TIMEOUT_SECONDS,
+        "OCTOGEE_SHARED_OPENSHELL_TIMEOUT_SECONDS",
+      )
+    : undefined;
+  const remoteWorkspaceDir = env.OCTOGEE_SHARED_OPENSHELL_REMOTE_WORKSPACE_DIR?.trim()
+    ? validateOpenShellManagedRemoteDir(
+        env.OCTOGEE_SHARED_OPENSHELL_REMOTE_WORKSPACE_DIR,
+        "OCTOGEE_SHARED_OPENSHELL_REMOTE_WORKSPACE_DIR",
+      )
+    : undefined;
+  const remoteAgentWorkspaceDir = env.OCTOGEE_SHARED_OPENSHELL_REMOTE_AGENT_WORKSPACE_DIR?.trim()
+    ? validateOpenShellManagedRemoteDir(
+        env.OCTOGEE_SHARED_OPENSHELL_REMOTE_AGENT_WORKSPACE_DIR,
+        "OCTOGEE_SHARED_OPENSHELL_REMOTE_AGENT_WORKSPACE_DIR",
+      )
+    : undefined;
+  const envAgentImages = parseSharedOpenShellAgentImagesEnv(env, imageAllowlist);
+  return {
+    command,
+    gatewayEndpoint,
+    policy,
+    from,
+    gateway,
+    timeoutSeconds,
+    remoteWorkspaceDir,
+    remoteAgentWorkspaceDir,
+    imageAllowlist,
+    envAgentImages,
+  };
+}
+
+function buildSharedOpenShellAgentOverrides(customerAgentIds, settings) {
+  const agentOverrides = {};
+  const seenWorkspaces = new Set();
+  for (const agentId of customerAgentIds) {
+    const workspace = deriveSharedOpenShellWorkspaceName(agentId);
+    if (seenWorkspaces.has(workspace)) {
+      throw new Error(
+        `${POLICY_ERROR_PREFIX}: OpenShell workspace collision "${workspace}" for agent "${agentId}"`,
+      );
+    }
+    seenWorkspaces.add(workspace);
+    const agentImage = settings.envAgentImages[agentId] ?? settings.from;
+    agentOverrides[agentId] = {
+      workspace,
+      policy: settings.policy,
+      from: agentImage,
+      autoProviders: false,
+    };
+  }
+  return agentOverrides;
+}
+
+function verifySharedOpenShellSandboxDefaults(config) {
+  const sandbox = objectValue(config.agents?.defaults?.sandbox);
+  const valid =
+    Boolean(sandbox) &&
+    sandbox.mode === "all" &&
+    sandbox.backend === OPENSHELL_PLUGIN_ID &&
+    sandbox.scope === "agent" &&
+    sandbox.workspaceAccess === "rw";
+  if (!valid) {
+    throw new Error(`${POLICY_ERROR_PREFIX}: shared OpenShell sandbox defaults invariant failed`);
+  }
+}
+
+function verifySharedOpenShellPluginEntry(config) {
+  const entry = objectValue(config.plugins?.entries?.[OPENSHELL_PLUGIN_ID]);
+  const cfg = objectValue(entry?.config);
+  const valid =
+    Boolean(entry) &&
+    entry.enabled === true &&
+    Boolean(cfg) &&
+    cfg.mode === "remote" &&
+    cfg.autoProviders === false &&
+    cfg.requireIsolatedWorkspace === true &&
+    cfg.workspace === undefined;
+  if (!valid) {
+    throw new Error(`${POLICY_ERROR_PREFIX}: shared OpenShell plugin invariant failed`);
+  }
+  validateOpenShellPolicyPath(cfg.policy, "plugins.entries.openshell.config.policy");
+  return cfg;
+}
+
+function verifySharedOpenShellAgentOverrides(overrides, customerAgentIds) {
+  if (!overrides) {
+    throw new Error(`${POLICY_ERROR_PREFIX}: shared OpenShell agentOverrides missing`);
+  }
+  const workspaces = new Set();
+  for (const agentId of customerAgentIds) {
+    const override = objectValue(overrides[agentId]);
+    if (!override || override.autoProviders !== false) {
+      throw new Error(`${POLICY_ERROR_PREFIX}: shared OpenShell override invalid for agent "${agentId}"`);
+    }
+    const workspace = validateOpenShellWorkspaceName(override.workspace, { rejectDefault: true });
+    if (workspaces.has(workspace)) {
+      throw new Error(`${POLICY_ERROR_PREFIX}: duplicate shared OpenShell workspace "${workspace}"`);
+    }
+    workspaces.add(workspace);
+    validateOpenShellPolicyPath(override.policy, `agentOverrides.${agentId}.policy`);
+    validateOpenShellToken(override.from, `agentOverrides.${agentId}.from`, {
+      rejectLeadingDash: true,
+    });
+  }
+}
+
+function verifySharedOpenShellConfig(config, customerAgentIds) {
+  verifySharedOpenShellSandboxDefaults(config);
+  const cfg = verifySharedOpenShellPluginEntry(config);
+  verifySharedOpenShellAgentOverrides(objectValue(cfg.agentOverrides), customerAgentIds);
+  if (config.tools?.elevated?.enabled !== false) {
+    throw new Error(`${POLICY_ERROR_PREFIX}: shared OpenShell requires tools.elevated.enabled=false`);
+  }
+}
+
+function enableSharedSandboxedExec(config, customerAgentIds) {
+  const customerAgentSet = new Set(customerAgentIds);
+  config.plugins.allow = addUnique(config.plugins.allow, OPENSHELL_PLUGIN_ID);
+  config.tools.elevated = { enabled: false };
+  config.tools.exec = { host: "sandbox" };
+  config.tools.allow = addUnique(config.tools.allow, "exec");
+  config.tools.deny = removeTools(config.tools.deny, ["exec"]);
+  const updateAgentTools = (rawEntry, agentId) => {
+    const entry = objectValue(rawEntry);
+    if (!entry) return;
+    if (objectValue(entry.tools)) delete entry.tools.exec;
+    if (!customerAgentSet.has(agentId)) return;
+    entry.tools ??= {};
+    entry.tools.allow = addUnique(entry.tools.allow, "exec");
+    entry.tools.deny = removeTools(entry.tools.deny, ["exec"]);
+  };
+  if (Array.isArray(config.agents?.list)) {
+    for (const rawEntry of config.agents.list) {
+      if (typeof rawEntry?.id === "string") updateAgentTools(rawEntry, rawEntry.id);
+    }
+  }
+  const entries = objectValue(config.agents?.entries);
+  if (entries) {
+    for (const [agentId, rawEntry] of Object.entries(entries)) {
+      updateAgentTools(rawEntry, agentId);
+    }
+  }
+  disableAgentElevatedTools(config);
+}
+
+function applySharedOpenShellPolicy(config, env) {
+  if (!isSharedOpenShellEnabled(env)) return;
+  const settings = resolveSharedOpenShellSettings(env);
+  const customerAgentIds = configuredUserAgentIds(config).sort();
+  const agentOverrides = buildSharedOpenShellAgentOverrides(customerAgentIds, settings);
+  config.agents ??= {};
+  config.agents.defaults ??= {};
+  config.agents.defaults.sandbox = {
+    mode: "all",
+    backend: OPENSHELL_PLUGIN_ID,
+    scope: "agent",
+    workspaceAccess: "rw",
+  };
+  stripAgentSandboxOverrides(config);
+  const pluginConfig = {
+    command: settings.command,
+    gatewayEndpoint: settings.gatewayEndpoint,
+    mode: "remote",
+    autoProviders: false,
+    requireIsolatedWorkspace: true,
+    policy: settings.policy,
+    from: settings.from,
+    agentOverrides,
+    ...(settings.gateway ? { gateway: settings.gateway } : {}),
+    ...(settings.timeoutSeconds !== undefined ? { timeoutSeconds: settings.timeoutSeconds } : {}),
+    ...(settings.remoteWorkspaceDir ? { remoteWorkspaceDir: settings.remoteWorkspaceDir } : {}),
+    ...(settings.remoteAgentWorkspaceDir
+      ? { remoteAgentWorkspaceDir: settings.remoteAgentWorkspaceDir }
+      : {}),
+  };
+  config.plugins ??= {};
+  config.plugins.entries ??= {};
+  config.plugins.entries[OPENSHELL_PLUGIN_ID] = {
+    enabled: true,
+    config: pluginConfig,
+  };
+  verifySharedOpenShellConfig(config, customerAgentIds);
+  enableSharedSandboxedExec(config, customerAgentIds);
+}
+
+function applySharedPolicy(config, env) {
   config.tools ??= {};
   config.tools.elevated ??= {};
   config.tools.elevated.enabled = false;
@@ -1500,6 +2074,7 @@ function applyUserPolicy(config) {
   clearConnectorWriteApproval(config);
   removePolicyCodexAuthPlaceholder(config);
   disableCodex(config);
+  applySharedOpenShellPolicy(config, env);
 }
 
 function preserveIsolatedPluginConfiguration(config) {
@@ -1602,6 +2177,7 @@ function applyIsolatedPolicy(config, openclawDir, env) {
   config.agents.defaults.modelPolicy.allow = [];
   convergePlatformCapabilities(config, true);
   preserveIsolatedPluginConfiguration(config);
+  applyIsolatedOpenShellPolicy(config, env);
   projectIsolatedSecretProviders(config, openclawDir);
   applyControlIdentityPolicy(config, env, readUserClaim(openclawDir, env.GATEWAY_ID?.trim()));
 }
@@ -1720,7 +2296,7 @@ export function applyGatewayClassPolicy({ openclawJsonPath, env = process.env } 
         preserveNativeCredentials: gatewayClass === "isolated",
       },
     );
-    applyUserPolicy(config);
+    applySharedPolicy(config, env);
   } else if (gatewayClass === "isolated") {
     applyIsolatedPolicy(config, openclawDir, env);
   }
