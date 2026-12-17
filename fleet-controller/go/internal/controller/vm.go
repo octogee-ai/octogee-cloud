@@ -193,6 +193,35 @@ func (d *deploymentReconciler) observeVM(ctx context.Context, root platformstate
 		return err
 	}
 	if candidate := nestedMap(rt.VMHome, "durableRebuildCandidate"); candidate["phase"] == "preparing" {
+		if root.DesiredStatus == "paused" {
+			if vm.Status == "RUNNING" {
+				check := func(ctx context.Context) error {
+					return d.store.Transaction(ctx, platformstate.TransactionOptions{Label: "gateway-runtime.stop-paused-rebuild-candidate", ReadOnly: true}, func(tx *platformstate.Store) error {
+						current, err := tx.Gateways.GetRoot(ctx, root.GatewayID)
+						if err != nil {
+							return err
+						}
+						live, err := tx.FleetRegistry.Get(ctx, root.GatewayID)
+						if err != nil {
+							return err
+						}
+						if current == nil || current.Revision != root.Revision || current.DesiredStatus != "paused" || current.RetirementClaim != nil || current.RuntimeRestartFence != nil || live == nil || live.VM["instanceId"] != vm.ID || nestedMap(live.VMHome, "durableRebuildCandidate")["phase"] != "preparing" {
+							return errors.New("paused rebuild candidate changed before stop")
+						}
+						return nil
+					})
+				}
+				stopped, err := operateVM(ctx, d.vm, root, *rt, "stop", check)
+				if err != nil {
+					return err
+				}
+				return d.recordVM(ctx, root, stopped, "stop")
+			}
+			return d.recordVM(ctx, root, vm, "observe")
+		}
+		if vm.Status == "TERMINATED" && rt.VM["status"] != vm.Status {
+			return d.recordVM(ctx, root, vm, "observe")
+		}
 		if root.LiveRelease == nil {
 			return d.admitFirstVM(ctx, root, vm)
 		}
