@@ -327,3 +327,58 @@ gatewayEdge:
 # Disable per gateway if a cluster doesn't support NetworkPolicy enforcement.
 networkPolicy:
   enabled: true
+
+# Opt-in NVIDIA OpenShell sandboxed execution for Shared Barn gateways.
+# Locked OFF by default; when enabled: false, helm template output is 100%
+# unchanged. Allowed on shared gateways only (isolated/builder gateways
+# configure OpenShell on their GCE VM runtime bundle instead).
+openshell:
+  shared:
+    enabled: false
+    # Required when enabled: true. Remote OpenShell gateway endpoint
+    # (injected into OCTOGEE_SHARED_OPENSHELL_GATEWAY_ENDPOINT).
+    gatewayEndpoint: ""
+    # Required when enabled: true. Default OpenShell sandbox image
+    # (injected into OCTOGEE_SHARED_OPENSHELL_IMAGE).
+    image: ""
+    # Non-hidden absolute path where the read-only policy ConfigMap is mounted
+    # and passed via OCTOGEE_SHARED_OPENSHELL_POLICY.
+    policyPath: "/etc/octogee/openshell/policy.yaml"
+    # Optional OpenShell CLI command (OCTOGEE_SHARED_OPENSHELL_COMMAND).
+    command: ""
+    # Optional logical OpenShell gateway name (OCTOGEE_SHARED_OPENSHELL_GATEWAY).
+    gateway: ""
+    # Optional list of allowed sandbox images (OCTOGEE_SHARED_OPENSHELL_IMAGE_ALLOWLIST).
+    imageAllowlist: []
+    # Optional per-agent sandbox image overrides (OCTOGEE_SHARED_OPENSHELL_AGENT_IMAGES).
+    agentImages: {}
+    # Optional sandbox command timeout in seconds, 1..2147000
+    # (OCTOGEE_SHARED_OPENSHELL_TIMEOUT_SECONDS).
+    timeoutSeconds: null
+    # Optional managed remote workspace paths under /sandbox or /agent.
+    remoteWorkspaceDir: ""
+    remoteAgentWorkspaceDir: ""
+    # 4-layer Shared Barn OpenShell policy ConfigMap settings.
+    # Layer 1: Landlock hard_requirement, RW strictly ["/sandbox", "/tmp", "/dev/null"].
+    # Layer 2: Non-root process execution (run_as_user/run_as_group: sandbox).
+    # Layer 3: Default-deny egress; optional explicit binary-scoped allowlist rules
+    #          (never permitting 169.254.0.0/16, metadata hosts, or RFC1918).
+    # Layer 4: Supervisor-side credential brokering (autoProviders=false).
+    policy:
+      readOnlyPaths:
+        - "/usr"
+        - "/lib"
+        - "/lib64"
+        - "/proc"
+        - "/dev/urandom"
+        - "/etc"
+        - "/opt"
+      networkPolicies: []
+    # Scoped Kubernetes egress NetworkPolicy to the OpenShell gateway.
+    # When enabled: true, at least one of egressCidrs or egressNamespaceSelector
+    # is required; 169.254.0.0/16 is always denied.
+    networkPolicy:
+      port: 8080
+      egressCidrs: []
+      egressNamespaceSelector: {}
+      egressPodSelector: {}
