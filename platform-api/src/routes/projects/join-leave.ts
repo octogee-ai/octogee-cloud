@@ -123,7 +123,7 @@ async function grantProjectGiteaAccess(ctx: ProjectCtx, actor: ProjectActor): Pr
       workspaceGiteaOrg(ctx.wid),
       `${projectRepoName(ctx.pid)}/collaborators/ws-${actor.slug}`,
       "PUT",
-      { permission: "read" },
+      { permission: "write" },
     );
   } catch (err) {
     logger.warn(`[projects] Gitea access grant failed:`, { err });

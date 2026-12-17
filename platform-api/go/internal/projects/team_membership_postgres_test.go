@@ -117,7 +117,7 @@ func newTeamMembershipFixture(t *testing.T) *teamMembershipFixture {
 			if !h.git {
 				return response(404, "{}"), nil
 			}
-			return response(200, `{"permission":"read"}`), nil
+			return response(200, `{"permission":"write"}`), nil
 		case "PUT /api/v1/repos/alice/demo/collaborators/ws-bob":
 			h.git = true
 		case "DELETE /api/v1/repos/alice/demo/collaborators/ws-bob":

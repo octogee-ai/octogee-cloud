@@ -211,7 +211,7 @@ func (d PlatformStateAPIDeps) revokeProjectGrant(ctx context.Context, p *platfor
 	defer cancel()
 	if g.ManageGit {
 		ref := hosts.GitRepoRef{Owner: hosts.WorkspaceGiteaOrg(p.WorkspaceSlug), Repo: g.Repo}
-		if err := d.GitHost.RevokeManagedRead(bounded, ref, g.RepoID, g.GitUsername); err != nil {
+		if err := d.GitHost.RevokeManagedCollaborator(bounded, ref, g.RepoID, g.GitUsername); err != nil {
 			return err
 		}
 	}

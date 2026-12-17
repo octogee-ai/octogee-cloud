@@ -285,7 +285,7 @@ func exerciseProjectLifecycle(t *testing.T, db *platformstate.Store) {
 		case "GET /api/v1/repos/alice/app/collaborators/ws-bob":
 			return projectResponse(204, ""), nil
 		case "GET /api/v1/repos/alice/app/collaborators/ws-bob/permission":
-			return projectResponse(200, `{"permission":"read"}`), nil
+			return projectResponse(200, `{"permission":"write"}`), nil
 		case "DELETE /api/v1/repos/alice/app/collaborators/ws-bob":
 			gitRevoked = true
 		case "DELETE /api/v4/channels/channel1/members/user1":

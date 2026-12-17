@@ -18,6 +18,9 @@ func (t *workspaceTarget) putContent(ctx context.Context, name, encoded, msg str
 	filename := fileContents(name, t.checkpoint)
 	prev, status, err := t.request(ctx, "GET", filename, nil)
 	if err != nil || status != 404 && status != 200 {
+		if err == nil && !t.github && status == 403 {
+			return nil, errIssueForbidden
+		}
 		return nil, errIssueProvider
 	}
 	body := fileObject{"message": msg, "content": encoded}

@@ -72,7 +72,7 @@ func TestPostgresRawProjectMemberDeletionRevokesTrackedAccess(t *testing.T) {
 			}
 			return projectResponse(204, ""), nil
 		case "GET /api/v1/repos/alice/app/collaborators/ws-bob/permission":
-			return present("git", `{"permission":"read"}`)
+			return present("git", `{"permission":"write"}`)
 		case "DELETE /api/v1/repos/alice/app/collaborators/ws-bob":
 			access["git"] = false
 		case "GET /api/v4/channels/channel1":

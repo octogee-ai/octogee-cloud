@@ -11,7 +11,7 @@ import (
 
 var errBindingChanged = errors.New("project host binding changed")
 
-func (g *GiteaGitHost) RevokeManagedRead(ctx context.Context, ref GitRepoRef, id, login string) error {
+func (g *GiteaGitHost) RevokeManagedCollaborator(ctx context.Context, ref GitRepoRef, id, login string) error {
 	if ValidateGiteaSudo(login) != nil {
 		return errBindingChanged
 	}
@@ -44,9 +44,9 @@ func (g *GiteaGitHost) RevokeManagedRead(ctx context.Context, ref GitRepoRef, id
 		return err
 	}
 	switch permission["permission"] {
-	case "read":
+	case "read", "write":
 		return g.RemoveGiteaCollaborator(ctx, ref.Owner, ref.Repo, login)
-	case "admin", "write", "owner":
+	case "admin", "owner":
 		return nil
 	}
 	return errBindingChanged

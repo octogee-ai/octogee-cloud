@@ -72,12 +72,16 @@ func resolveIssueProvider(w http.ResponseWriter, r *http.Request, d PlatformStat
 }
 
 var errIssueMissing = errors.New("issue not found")
+var errIssueForbidden = errors.New("repository permission denied")
 var errIssueProvider = errors.New("invalid issue response")
 
 func (t *issueTarget) call(ctx context.Context, method, path string, body any) (any, error) {
 	result, status, err := t.request(ctx, method, path, body)
 	if status == 404 {
 		return nil, errIssueMissing
+	}
+	if err == nil && !t.github && status == 403 {
+		return nil, errIssueForbidden
 	}
 	if err != nil || status/100 != 2 {
 		return nil, errIssueProvider
@@ -465,6 +469,10 @@ func projectIssue(w http.ResponseWriter, r *http.Request, d PlatformStateAPIDeps
 	result, err := target.execute(r.Context(), r.Method, path, in, comment)
 	if errors.Is(err, errIssueMissing) {
 		server.WriteError(w, 404, "not_found")
+		return
+	}
+	if errors.Is(err, errIssueForbidden) {
+		server.WriteError(w, 403, "forbidden")
 		return
 	}
 	if err != nil {
