@@ -10,9 +10,20 @@ import { promisify } from "node:util";
 import { releaseAssets } from "./fetch-release.mjs";
 
 const execFileAsync = promisify(execFile);
+const sharedDir = fileURLToPath(new URL("../../shared", import.meta.url));
+const sharedTscBin = fileURLToPath(new URL("../../shared/node_modules/.bin/tsc", import.meta.url));
 const refreshCatalogScript = fileURLToPath(new URL("../../shared/refresh-model-catalog.mjs", import.meta.url));
+const compiledSyncModule = fileURLToPath(new URL("../../shared/dist/server/model-catalog-sync.js", import.meta.url));
 
 function defaultRefreshCatalog({ openclawCheckout, today }) {
+  if (!existsSync(compiledSyncModule)) {
+    rmSync(join(sharedDir, ".tsbuildinfo"), { force: true });
+    execFileSync(sharedTscBin, ["-p", join(sharedDir, "tsconfig.json")], {
+      cwd: sharedDir,
+      encoding: "utf8",
+      stdio: ["ignore", "inherit", "inherit"],
+    });
+  }
   const stdout = execFileSync(
     process.execPath,
     [refreshCatalogScript, "--json", `--openclaw-checkout=${openclawCheckout}`, `--today=${today}`],
@@ -231,6 +242,10 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   try {
     const result = await publishBuild(options, { run, runAsync, download });
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    if (result.modelCatalog && "error" in result.modelCatalog) {
+      console.error(`ERROR: model catalog refresh failed (release evidence preserved above): ${result.modelCatalog.error}`);
+      process.exitCode = 1;
+    }
   } catch (error) {
     console.error(error instanceof Error ? error.message : error);
     process.exit(1);

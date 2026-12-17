@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"os"
 	"reflect"
@@ -197,5 +198,41 @@ func TestBrokerCatalogRefsMatchSharedCatalog(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("routableModelCatalog refs diverged from core/go/modelcatalog/catalog.json: got %d refs, want %d refs", len(got), len(want))
+	}
+}
+
+func TestEstimateAnthropicCostClaude55AndCacheReadParity(t *testing.T) {
+	million := model.AnthropicTokenUsage{
+		InputTokens:          1_000_000,
+		OutputTokens:         1_000_000,
+		CacheReadInputTokens: 1_000_000,
+	}
+	for _, tc := range []struct {
+		modelID, pricingModel         string
+		inputUSD, outputUSD, cacheUSD float64
+	}{
+		{"claude-opus-5-5", "opus-5.5", 4, 20, 0.2},
+		{"claude-opus-5.5", "opus-5.5", 4, 20, 0.2},
+		{"anthropic/claude-opus-5-5", "opus-5.5", 4, 20, 0.2},
+		{"claude-opus-5", "opus-latest", 5, 25, 0.5},
+		{"claude-sonnet-5-5", "sonnet-5.5", 2, 10, 0.1},
+		{"claude-sonnet-5.5", "sonnet-5.5", 2, 10, 0.1},
+		{"anthropic/claude-sonnet-5-5", "sonnet-5.5", 2, 10, 0.1},
+		{"claude-sonnet-5", "sonnet-5", 2, 10, 0.2},
+		{"claude-haiku-5-5", "haiku-5.5", 0.1, 0.5, 0.01},
+		{"claude-haiku-5.5", "haiku-5.5", 0.1, 0.5, 0.01},
+		{"anthropic/claude-haiku-5-5", "haiku-5.5", 0.1, 0.5, 0.01},
+		{"claude-haiku-4-5", "haiku-4.5", 1, 5, 0.1},
+	} {
+		t.Run(tc.modelID, func(t *testing.T) {
+			got := EstimateAnthropicCost(tc.modelID, million, model.CacheWrite5m)
+			if got.PricingModel != tc.pricingModel {
+				t.Errorf("pricingModel = %q, want %q", got.PricingModel, tc.pricingModel)
+			}
+			if math.Abs(got.Input-tc.inputUSD) > 1e-9 || math.Abs(got.Output-tc.outputUSD) > 1e-9 || math.Abs(got.CacheRead-tc.cacheUSD) > 1e-9 {
+				t.Errorf("got input=%.6f output=%.6f cacheRead=%.6f, want %.6f / %.6f / %.6f",
+					got.Input, got.Output, got.CacheRead, tc.inputUSD, tc.outputUSD, tc.cacheUSD)
+			}
+		})
 	}
 }

@@ -137,21 +137,37 @@ export function renderBrokerOpenRouterGo(openRouterEntries: readonly ModelCatalo
   ].join("\n");
 }
 
+const UPDATED_AT_PREFIX = 'export const OPENROUTER_CATALOG_UPDATED_AT = "';
+const CATALOG_ARRAY_PREFIX =
+  "export const OPENROUTER_MODEL_CATALOG: readonly ModelCatalogEntry[] = ";
+
+function extractUpdatedAt(sourceText: string): string {
+  const start = sourceText.indexOf(UPDATED_AT_PREFIX);
+  if (start === -1) return new Date().toISOString().slice(0, 10);
+  const valueStart = start + UPDATED_AT_PREFIX.length;
+  const end = sourceText.indexOf('";', valueStart);
+  return end === -1 ? new Date().toISOString().slice(0, 10) : sourceText.slice(valueStart, end);
+}
+
 export function readExistingOpenRouterTs(sourceText: string): {
   entries: ModelCatalogEntry[];
   updatedAt: string;
 } {
-  const updatedMatch = sourceText.match(/export const OPENROUTER_CATALOG_UPDATED_AT = "([^"]+)";/);
-  const listMatch = sourceText.match(
-    /export const OPENROUTER_MODEL_CATALOG: readonly ModelCatalogEntry\[\] = (\[[\s\S]*\]);/,
-  );
-  if (!listMatch) {
+  const start = sourceText.indexOf(CATALOG_ARRAY_PREFIX);
+  if (start === -1) {
     throw new Error("Could not parse OPENROUTER_MODEL_CATALOG from generated TypeScript catalog");
   }
-  const entries = JSON.parse(listMatch[1].replace(/,\s*\]$/, "]")) as ModelCatalogEntry[];
+  const arrayStart = start + CATALOG_ARRAY_PREFIX.length;
+  const end = sourceText.indexOf("];", arrayStart);
+  if (end === -1) {
+    throw new Error("Could not find end of OPENROUTER_MODEL_CATALOG array");
+  }
+  const rawInner = sourceText.slice(arrayStart + 1, end).trimEnd();
+  const normalizedInner = rawInner.endsWith(",") ? rawInner.slice(0, -1) : rawInner;
+  const entries = JSON.parse(`[${normalizedInner}]`) as ModelCatalogEntry[];
   return {
     entries,
-    updatedAt: updatedMatch?.[1] ?? new Date().toISOString().slice(0, 10),
+    updatedAt: extractUpdatedAt(sourceText),
   };
 }
 

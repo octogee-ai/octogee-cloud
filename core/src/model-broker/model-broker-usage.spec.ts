@@ -76,27 +76,36 @@ describe("model broker usage helpers", () => {
   });
 
   it.each([
-    ["claude-fable-5-20260618", "fable", 10, 50],
-    ["claude-mythos-5-20260618", "mythos", 10, 50],
-    ["claude-opus-5-5", "opus-5.5", 4, 20],
-    ["claude-sonnet-5-5", "sonnet-5.5", 2, 10],
-    ["claude-haiku-5-5", "haiku-5.5", 0.1, 0.5],
-    ["claude-opus-4-1-20250805", "opus-legacy", 15, 75],
-    ["claude-opus-4-5-20260618", "opus-latest", 5, 25],
-    ["claude-sonnet-4-6-20260618", "sonnet", 3, 15],
-    ["claude-haiku-4-5-20260618", "haiku-4.5", 1, 5],
-    ["claude-3-5-haiku-20241022", "haiku-3.5", 0.8, 4],
-  ])("routes %s to %s pricing", (model, pricingModel, inputUsd, outputUsd) => {
+    ["claude-fable-5-20260618", "fable", 10, 50, 1],
+    ["claude-mythos-5-20260618", "mythos", 10, 50, 1],
+    ["claude-opus-5-5", "opus-5.5", 4, 20, 0.2],
+    ["claude-opus-5.5", "opus-5.5", 4, 20, 0.2],
+    ["anthropic/claude-opus-5-5", "opus-5.5", 4, 20, 0.2],
+    ["claude-sonnet-5-5", "sonnet-5.5", 2, 10, 0.1],
+    ["claude-sonnet-5.5", "sonnet-5.5", 2, 10, 0.1],
+    ["anthropic/claude-sonnet-5-5", "sonnet-5.5", 2, 10, 0.1],
+    ["claude-haiku-5-5", "haiku-5.5", 0.1, 0.5, 0.01],
+    ["claude-haiku-5.5", "haiku-5.5", 0.1, 0.5, 0.01],
+    ["anthropic/claude-haiku-5-5", "haiku-5.5", 0.1, 0.5, 0.01],
+    ["claude-opus-4-1-20250805", "opus-legacy", 15, 75, 1.5],
+    ["claude-opus-4-5-20260618", "opus-latest", 5, 25, 0.5],
+    ["claude-opus-5", "opus-latest", 5, 25, 0.5],
+    ["claude-sonnet-5", "sonnet-5", 2, 10, 0.2],
+    ["claude-sonnet-4-6-20260618", "sonnet", 3, 15, 0.3],
+    ["claude-haiku-4-5-20260618", "haiku-4.5", 1, 5, 0.1],
+    ["claude-3-5-haiku-20241022", "haiku-3.5", 0.8, 4, 0.08],
+  ])("routes %s to %s pricing including cache read", (model, pricingModel, inputUsd, outputUsd, cacheReadUsd) => {
     const cost = estimateAnthropicCost(model, {
       inputTokens: 1_000_000,
       outputTokens: 1_000_000,
       cacheCreationInputTokens: 0,
-      cacheReadInputTokens: 0,
+      cacheReadInputTokens: 1_000_000,
     });
 
     expect(cost.pricingModel).toBe(pricingModel);
     expect(cost.input).toBe(inputUsd);
     expect(cost.output).toBe(outputUsd);
+    expect(cost.cacheRead).toBeCloseTo(cacheReadUsd, 8);
   });
 
   it("prices unknown models at a high fallback rate so caps fail closed", () => {
