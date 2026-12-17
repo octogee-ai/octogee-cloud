@@ -73,6 +73,17 @@ func TestIsolatedProfileReconciliation(t *testing.T) {
 	if len(writes) != 2 {
 		t.Fatal("runtime changed during profile fetch")
 	}
+
+	// Expired subscription succeeds for general activation (provider == "") but
+	// fails when that specific provider is explicitly required.
+	claim.OwnerUID = "owner"
+	rows = []cred{{Provider: "anthropic", SecretName: "byosub-owner-anthropic", Credential: "fixture"}}
+	s.fetch = func(context.Context, string) ([]cred, error) { return rows, nil }
+	s.call = func(_ context.Context, _ string, _ subscriptionInput) (json.RawMessage, error) {
+		return json.RawMessage(`{"ready":true,"expired":["anthropic"]}`), nil
+	}
+	req("fixture", "alice", "", 200)
+	req("fixture", "alice", "anthropic", 503)
 }
 
 func TestProfileSyncCommandRefusals(t *testing.T) {

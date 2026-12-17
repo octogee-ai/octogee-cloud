@@ -3,6 +3,7 @@ package brokers
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"net/http"
 	"regexp"
 	"slices"
@@ -191,6 +192,26 @@ func skipRotation(provider, existing string, incoming map[string]any) bool {
 	return oldExp > newExp || oldExp == newExp && stored["access"] == incoming["access"] && stored["refresh"] == incoming["refresh"] && a["nonce"] == b["nonce"]
 }
 
+func expiredClaudeSsoCredential(raw string, nowMs int64) bool {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "{") {
+		return false
+	}
+	var parsed struct {
+		ClaudeAiOauth struct {
+			ExpiresAt *float64 `json:"expiresAt"`
+		} `json:"claudeAiOauth"`
+	}
+	if json.Unmarshal([]byte(trimmed), &parsed) != nil || parsed.ClaudeAiOauth.ExpiresAt == nil {
+		return false
+	}
+	exp := *parsed.ClaudeAiOauth.ExpiresAt
+	if math.IsNaN(exp) || math.IsInf(exp, 0) || exp <= 0 {
+		return false
+	}
+	return int64(math.Floor(exp)) <= nowMs
+}
+
 func (d ByokBrokerDeps) credentialRoute(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	body, err := server.ReadJSONMap(r)
@@ -236,6 +257,11 @@ func (d ByokBrokerDeps) credentialRoute(w http.ResponseWriter, r *http.Request) 
 		server.WriteError(w, 403, "forbidden")
 		return
 	}
+	nowFn := d.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	nowMs := nowFn().UnixMilli()
 	var out map[string]any
 	err = d.Store.WithSubscriptionOwner(ctx, u.UID, true, func() error {
 		providers, err := connectedSubscriptions(ctx, d.Store, u.UID)
@@ -256,6 +282,9 @@ func (d ByokBrokerDeps) credentialRoute(w http.ResponseWriter, r *http.Request) 
 				return err
 			}
 			if !rotate {
+				if provider == "anthropic" && expiredClaudeSsoCredential(raw, nowMs) {
+					continue
+				}
 				creds = append(creds, map[string]string{"provider": provider, "secretName": name, "credential": raw})
 				continue
 			}
@@ -268,6 +297,9 @@ func (d ByokBrokerDeps) credentialRoute(w http.ResponseWriter, r *http.Request) 
 				return err
 			}
 			out = map[string]any{"changed": result.Changed, "destroyed": result.Destroyed}
+			return nil
+		}
+		if len(creds) == 0 {
 			return nil
 		}
 		out = map[string]any{"credentials": creds}

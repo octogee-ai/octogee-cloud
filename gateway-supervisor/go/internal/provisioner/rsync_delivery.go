@@ -622,8 +622,15 @@ func (d *sharedDelivery) publish(ctx context.Context, landing string, expedited 
 		}
 	} else if d.tx.Phase == "files" {
 		return errors.Join(errRefuseStage, d.rollback(ctx))
-	} else if d.tx.Expedited != expedited || d.builder != nil && (d.tx.Attempt != d.builder.attempt || d.tx.Preserve != d.builder.preserve) {
+	} else if d.tx.Expedited != expedited || d.builder != nil && (d.tx.Preserve != d.builder.preserve || d.builder.attempt == "" || d.tx.Attempt != d.builder.attempt && d.tx.Phase != "patching") {
 		return errRefuseStage
+	} else if d.builder != nil && d.tx.Phase == "patching" && d.tx.Attempt != d.builder.attempt {
+		// Pre-commit failures during patching leave files installed without a
+		// config patch, mount marker, or Builder ACK; rebind to the signed retry.
+		d.tx.Attempt = d.builder.attempt
+		if err := d.tx.mark("patching"); err != nil {
+			return err
+		}
 	} else if d.tx.Phase == "attaching" {
 		if d.builder == nil {
 			return errRefuseStage
