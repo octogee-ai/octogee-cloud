@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -172,5 +173,29 @@ func TestCatalogRateByOwner(t *testing.T) {
 	w := brokerCall(h, "/v1/catalog", "ogk_gw1_second", "")
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"agentId":"second"`) || !strings.Contains(w.Body.String(), `"provider":"openai"`) {
 		t.Error("second owner affected")
+	}
+}
+
+func TestBrokerCatalogRefsMatchSharedCatalog(t *testing.T) {
+	raw, err := os.ReadFile("../../../../core/go/modelcatalog/catalog.json")
+	if err != nil {
+		t.Fatalf("read shared core catalog.json: %v", err)
+	}
+	var entries []struct {
+		Ref string `json:"ref"`
+	}
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		t.Fatalf("unmarshal core catalog.json: %v", err)
+	}
+	want := make([]string, len(entries))
+	for i, entry := range entries {
+		want[i] = entry.Ref
+	}
+	got := make([]string, len(routableModelCatalog))
+	for i, entry := range routableModelCatalog {
+		got[i] = ModelRefForCatalogEntry(entry)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("routableModelCatalog refs diverged from core/go/modelcatalog/catalog.json: got %d refs, want %d refs", len(got), len(want))
 	}
 }

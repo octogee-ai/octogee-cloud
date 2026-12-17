@@ -82,9 +82,6 @@ var directCatalogEntries = []ModelCatalogEntry{
 func allBrokerModelCatalog() []ModelCatalogEntry {
 	out := make([]ModelCatalogEntry, 0, len(claudeModels)*2+len(directCatalogEntries)+len(openRouterCatalogEntries)+len(vertexGeminiModelIDs))
 	for _, c := range claudeModels {
-		if c.vertexID == "" {
-			continue
-		}
 		out = append(out, ModelCatalogEntry{
 			Provider:      "anthropic",
 			ID:            "anthropic/" + c.id,
