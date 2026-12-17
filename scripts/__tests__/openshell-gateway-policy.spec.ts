@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -286,6 +286,31 @@ describe("OpenShell gateway class policy convergence", () => {
       }
     });
 
+    it("fails closed when the Builder VM OpenShell fragment path is a symlink and leaves openclaw.json untouched", () => {
+      const fragmentDir = mkdtempSync(path.join(tmpdir(), "octogee-vm-openshell-symlink-"));
+      const targetPath = path.join(fragmentDir, "target.json");
+      const linkPath = path.join(fragmentDir, "openclaw-sandbox.json");
+      writeFileSync(targetPath, JSON.stringify(buildValidVmOpenShellFragment(), null, 2));
+      symlinkSync(targetPath, linkPath);
+
+      const run = runPolicy(
+        "isolated",
+        { tools: { profile: "coding" } },
+        {
+          OCTOGEE_SANDBOX_BACKEND: "openshell",
+          OCTOGEE_OPENSHELL_CONFIG_PATH: linkPath,
+        },
+      );
+      try {
+        expect(run.status).not.toBe(0);
+        expect(run.stderr).toMatch(/ELOOP|OpenShell config fragment unavailable/u);
+        expect(run.afterRaw).toBe(run.initialRaw);
+      } finally {
+        run.cleanup();
+        rmSync(fragmentDir, { recursive: true, force: true });
+      }
+    });
+
     it("fails closed when the Builder VM OpenShell fragment file is missing and leaves openclaw.json untouched", () => {
       const missingPath = path.join(tmpdir(), "octogee-nonexistent-openshell-sandbox.json");
       const run = runPolicy(
@@ -537,13 +562,14 @@ describe("OpenShell gateway class policy convergence", () => {
       }
     });
 
-    it("supports validated per-agent --from OS image selection, allowlist checks, and default image rollouts", () => {
+    it("declaratively converges per-agent --from OS images from env and reverts removed agents to default", () => {
       const alice = "octogee-alice-coach";
       const bob = "octogee-bob-coach";
       const defaultV1 = "ghcr.io/octogee-ai/openshell-barn:ubuntu-24.04";
       const defaultV2 = "ghcr.io/octogee-ai/openshell-barn:ubuntu-24.04-v2";
       const pythonImg = "ghcr.io/octogee-ai/openshell-barn:python-3.12";
-      const allowlist = [defaultV1, defaultV2, pythonImg].join(",");
+      const rustImg = "ghcr.io/octogee-ai/openshell-barn:rust-1.82";
+      const allowlist = [defaultV1, defaultV2, pythonImg, rustImg].join(",");
 
       const run = runPolicy(
         "shared",
@@ -554,7 +580,10 @@ describe("OpenShell gateway class policy convergence", () => {
           ...VALID_SHARED_OPENSHELL_ENV,
           OCTOGEE_SHARED_OPENSHELL_IMAGE: defaultV1,
           OCTOGEE_SHARED_OPENSHELL_IMAGE_ALLOWLIST: allowlist,
-          OCTOGEE_SHARED_OPENSHELL_AGENT_IMAGES: JSON.stringify({ [alice]: pythonImg }),
+          OCTOGEE_SHARED_OPENSHELL_AGENT_IMAGES: JSON.stringify({
+            [alice]: pythonImg,
+            [bob]: rustImg,
+          }),
         },
       );
       try {
@@ -562,21 +591,35 @@ describe("OpenShell gateway class policy convergence", () => {
         expect(run.config.plugins.entries.openshell.config.agentOverrides[alice].from).toBe(
           pythonImg,
         );
-        expect(run.config.plugins.entries.openshell.config.agentOverrides[bob].from).toBe(
-          defaultV1,
+        expect(run.config.plugins.entries.openshell.config.agentOverrides[bob].from).toBe(rustImg);
+
+        // Removing alice from OCTOGEE_SHARED_OPENSHELL_AGENT_IMAGES reverts alice to the default
+        // image even though pythonImg remains allowlisted, while bob keeps its declared override.
+        const removeAlice = run.rerun({
+          OCTOGEE_SHARED_OPENSHELL_IMAGE: defaultV2,
+          OCTOGEE_SHARED_OPENSHELL_AGENT_IMAGES: JSON.stringify({ [bob]: rustImg }),
+        });
+        expect(removeAlice.status, removeAlice.stderr).toBe(0);
+        const afterRemoveAlice = JSON.parse(readFileSync(run.configPath, "utf8"));
+        expect(afterRemoveAlice.plugins.entries.openshell.config.from).toBe(defaultV2);
+        expect(afterRemoveAlice.plugins.entries.openshell.config.agentOverrides[alice].from).toBe(
+          defaultV2,
+        );
+        expect(afterRemoveAlice.plugins.entries.openshell.config.agentOverrides[bob].from).toBe(
+          rustImg,
         );
 
-        const rollout = run.rerun({
+        // Clearing OCTOGEE_SHARED_OPENSHELL_AGENT_IMAGES reverts all agents to default.
+        const clearAll = run.rerun({
           OCTOGEE_SHARED_OPENSHELL_IMAGE: defaultV2,
           OCTOGEE_SHARED_OPENSHELL_AGENT_IMAGES: "",
         });
-        expect(rollout.status, rollout.stderr).toBe(0);
-        const rolledOut = JSON.parse(readFileSync(run.configPath, "utf8"));
-        expect(rolledOut.plugins.entries.openshell.config.from).toBe(defaultV2);
-        expect(rolledOut.plugins.entries.openshell.config.agentOverrides[alice].from).toBe(
-          pythonImg,
+        expect(clearAll.status, clearAll.stderr).toBe(0);
+        const afterClear = JSON.parse(readFileSync(run.configPath, "utf8"));
+        expect(afterClear.plugins.entries.openshell.config.agentOverrides[alice].from).toBe(
+          defaultV2,
         );
-        expect(rolledOut.plugins.entries.openshell.config.agentOverrides[bob].from).toBe(
+        expect(afterClear.plugins.entries.openshell.config.agentOverrides[bob].from).toBe(
           defaultV2,
         );
       } finally {
@@ -584,9 +627,12 @@ describe("OpenShell gateway class policy convergence", () => {
       }
     });
 
-    it("resets stale or untrusted carried-over openclaw.json per-agent images to default when no allowlist is configured", () => {
+    it("ignores pre-existing openclaw.json per-agent from overrides whether allowlist is set or unset, while failing closed on disallowed env overrides", () => {
       const alice = "octogee-alice-coach";
       const bob = "octogee-bob-coach";
+      const defaultImg = VALID_SHARED_OPENSHELL_ENV.OCTOGEE_SHARED_OPENSHELL_IMAGE;
+      const allowlistedImg = "ghcr.io/octogee-ai/openshell-barn:python-3.12";
+
       const run = runPolicy(
         "shared",
         {
@@ -596,79 +642,33 @@ describe("OpenShell gateway class policy convergence", () => {
               openshell: {
                 enabled: true,
                 config: {
-                  from: VALID_SHARED_OPENSHELL_ENV.OCTOGEE_SHARED_OPENSHELL_IMAGE,
+                  from: defaultImg,
                   agentOverrides: {
-                    [alice]: { from: "ghcr.io/untrusted/attacker:latest" },
-                    [bob]: { from: "--privileged" },
+                    [alice]: { from: allowlistedImg },
+                    [bob]: { from: "ghcr.io/untrusted/attacker:latest" },
                   },
                 },
               },
             },
           },
         },
-        VALID_SHARED_OPENSHELL_ENV,
-      );
-      try {
-        expect(run.status, run.stderr).toBe(0);
-        expect(run.config.plugins.entries.openshell.config.agentOverrides[alice].from).toBe(
-          VALID_SHARED_OPENSHELL_ENV.OCTOGEE_SHARED_OPENSHELL_IMAGE,
-        );
-        expect(run.config.plugins.entries.openshell.config.agentOverrides[bob].from).toBe(
-          VALID_SHARED_OPENSHELL_ENV.OCTOGEE_SHARED_OPENSHELL_IMAGE,
-        );
-      } finally {
-        run.cleanup();
-      }
-    });
-
-    it("falls back stale carried-over per-agent images to default when allowlist is tightened, while still failing closed on disallowed env overrides", () => {
-      const alice = "octogee-alice-coach";
-      const bob = "octogee-bob-coach";
-      const defaultV1 = "ghcr.io/octogee-ai/openshell-barn:ubuntu-24.04";
-      const defaultV2 = "ghcr.io/octogee-ai/openshell-barn:ubuntu-24.04-v2";
-      const retiredPython = "ghcr.io/octogee-ai/openshell-barn:python-3.11";
-      const keptRust = "ghcr.io/octogee-ai/openshell-barn:rust-1.82";
-
-      const run = runPolicy(
-        "shared",
-        {
-          agents: { list: [{ id: alice }, { id: bob }] },
-        },
         {
           ...VALID_SHARED_OPENSHELL_ENV,
-          OCTOGEE_SHARED_OPENSHELL_IMAGE: defaultV1,
-          OCTOGEE_SHARED_OPENSHELL_IMAGE_ALLOWLIST: [defaultV1, retiredPython, keptRust].join(","),
-          OCTOGEE_SHARED_OPENSHELL_AGENT_IMAGES: JSON.stringify({
-            [alice]: retiredPython,
-            [bob]: keptRust,
-          }),
+          OCTOGEE_SHARED_OPENSHELL_IMAGE_ALLOWLIST: [defaultImg, allowlistedImg].join(","),
         },
       );
       try {
         expect(run.status, run.stderr).toBe(0);
         expect(run.config.plugins.entries.openshell.config.agentOverrides[alice].from).toBe(
-          retiredPython,
+          defaultImg,
         );
-        expect(run.config.plugins.entries.openshell.config.agentOverrides[bob].from).toBe(keptRust);
-
-        const tightened = run.rerun({
-          OCTOGEE_SHARED_OPENSHELL_IMAGE: defaultV2,
-          OCTOGEE_SHARED_OPENSHELL_IMAGE_ALLOWLIST: [defaultV2, keptRust].join(","),
-          OCTOGEE_SHARED_OPENSHELL_AGENT_IMAGES: "",
-        });
-        expect(tightened.status, tightened.stderr).toBe(0);
-        const afterTighten = JSON.parse(readFileSync(run.configPath, "utf8"));
-        expect(afterTighten.plugins.entries.openshell.config.agentOverrides[alice].from).toBe(
-          defaultV2,
-        );
-        expect(afterTighten.plugins.entries.openshell.config.agentOverrides[bob].from).toBe(
-          keptRust,
+        expect(run.config.plugins.entries.openshell.config.agentOverrides[bob].from).toBe(
+          defaultImg,
         );
 
         const explicitDisallowed = run.rerun({
-          OCTOGEE_SHARED_OPENSHELL_IMAGE: defaultV2,
-          OCTOGEE_SHARED_OPENSHELL_IMAGE_ALLOWLIST: [defaultV2, keptRust].join(","),
-          OCTOGEE_SHARED_OPENSHELL_AGENT_IMAGES: JSON.stringify({ [alice]: retiredPython }),
+          OCTOGEE_SHARED_OPENSHELL_IMAGE_ALLOWLIST: [defaultImg].join(","),
+          OCTOGEE_SHARED_OPENSHELL_AGENT_IMAGES: JSON.stringify({ [alice]: allowlistedImg }),
         });
         expect(explicitDisallowed.status).not.toBe(0);
         expect(explicitDisallowed.stderr).toContain("not in OCTOGEE_SHARED_OPENSHELL_IMAGE_ALLOWLIST");

@@ -1631,20 +1631,30 @@ function stripAgentSandboxOverrides(config) {
 }
 
 function readIsolatedOpenShellFragment(fragmentPath) {
-  let stat;
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+  let fd;
   try {
-    stat = fs.statSync(fragmentPath);
+    fd = fs.openSync(fragmentPath, openFlags);
   } catch (err) {
     throw new Error(
       `${POLICY_ERROR_PREFIX}: OpenShell config fragment unavailable at ${fragmentPath} (${err.message})`,
     );
   }
-  if (!stat.isFile()) {
-    throw new Error(`${POLICY_ERROR_PREFIX}: OpenShell config fragment at ${fragmentPath} is not a regular file`);
+  let raw;
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) {
+      throw new Error(
+        `${POLICY_ERROR_PREFIX}: OpenShell config fragment at ${fragmentPath} is not a regular file`,
+      );
+    }
+    raw = fs.readFileSync(fd, "utf8");
+  } finally {
+    fs.closeSync(fd);
   }
   let parsed;
   try {
-    parsed = JSON.parse(fs.readFileSync(fragmentPath, "utf8"));
+    parsed = JSON.parse(raw);
   } catch (err) {
     throw new Error(
       `${POLICY_ERROR_PREFIX}: OpenShell config fragment at ${fragmentPath} is not valid JSON (${err.message})`,
@@ -1746,22 +1756,6 @@ function applyIsolatedOpenShellPolicy(config, env) {
 
 function isSharedOpenShellEnabled(env) {
   return env.OCTOGEE_SHARED_OPENSHELL_ENABLED?.trim() === "true";
-}
-
-function extractExistingSharedOpenShellAgentImages(config) {
-  const openshellConfig = objectValue(config.plugins?.entries?.[OPENSHELL_PLUGIN_ID]?.config);
-  const overrides = objectValue(openshellConfig?.agentOverrides);
-  if (!overrides) return {};
-  const previousDefault = typeof openshellConfig?.from === "string" ? openshellConfig.from.trim() : "";
-  const images = {};
-  for (const [agentId, rawOverride] of Object.entries(overrides)) {
-    const override = objectValue(rawOverride);
-    if (typeof override?.from !== "string") continue;
-    const candidate = override.from.trim();
-    if (!candidate || candidate === previousDefault) continue;
-    images[agentId] = candidate;
-  }
-  return images;
 }
 
 function parseSharedOpenShellImageAllowlist(env) {
@@ -1900,18 +1894,7 @@ function resolveSharedOpenShellSettings(env) {
   };
 }
 
-function resolveSharedOpenShellAgentImage(agentId, settings, existingAgentImages) {
-  if (settings.envAgentImages[agentId]) {
-    return settings.envAgentImages[agentId];
-  }
-  const carriedOver = existingAgentImages[agentId];
-  if (carriedOver && settings.imageAllowlist?.has(carriedOver)) {
-    return carriedOver;
-  }
-  return settings.from;
-}
-
-function buildSharedOpenShellAgentOverrides(customerAgentIds, settings, existingAgentImages) {
+function buildSharedOpenShellAgentOverrides(customerAgentIds, settings) {
   const agentOverrides = {};
   const seenWorkspaces = new Set();
   for (const agentId of customerAgentIds) {
@@ -1922,7 +1905,7 @@ function buildSharedOpenShellAgentOverrides(customerAgentIds, settings, existing
       );
     }
     seenWorkspaces.add(workspace);
-    const agentImage = resolveSharedOpenShellAgentImage(agentId, settings, existingAgentImages);
+    const agentImage = settings.envAgentImages[agentId] ?? settings.from;
     agentOverrides[agentId] = {
       workspace,
       policy: settings.policy,
@@ -2025,15 +2008,11 @@ function enableSharedSandboxedExec(config, customerAgentIds) {
   disableAgentElevatedTools(config);
 }
 
-function applySharedOpenShellPolicy(config, env, existingAgentImages) {
+function applySharedOpenShellPolicy(config, env) {
   if (!isSharedOpenShellEnabled(env)) return;
   const settings = resolveSharedOpenShellSettings(env);
   const customerAgentIds = configuredUserAgentIds(config).sort();
-  const agentOverrides = buildSharedOpenShellAgentOverrides(
-    customerAgentIds,
-    settings,
-    existingAgentImages,
-  );
+  const agentOverrides = buildSharedOpenShellAgentOverrides(customerAgentIds, settings);
   config.agents ??= {};
   config.agents.defaults ??= {};
   config.agents.defaults.sandbox = {
@@ -2069,7 +2048,7 @@ function applySharedOpenShellPolicy(config, env, existingAgentImages) {
   enableSharedSandboxedExec(config, customerAgentIds);
 }
 
-function applySharedPolicy(config, env, existingSharedOpenShellAgentImages) {
+function applySharedPolicy(config, env) {
   config.tools ??= {};
   config.tools.elevated ??= {};
   config.tools.elevated.enabled = false;
@@ -2095,7 +2074,7 @@ function applySharedPolicy(config, env, existingSharedOpenShellAgentImages) {
   clearConnectorWriteApproval(config);
   removePolicyCodexAuthPlaceholder(config);
   disableCodex(config);
-  applySharedOpenShellPolicy(config, env, existingSharedOpenShellAgentImages);
+  applySharedOpenShellPolicy(config, env);
 }
 
 function preserveIsolatedPluginConfiguration(config) {
@@ -2303,9 +2282,6 @@ export function applyGatewayClassPolicy({ openclawJsonPath, env = process.env } 
   const staleCodexInstallRecordRemoved = removeStaleCodexInstallRecord(openclawDir);
   const before = JSON.stringify(config);
   if (gatewayClass === "shared") {
-    const existingSharedOpenShellAgentImages = isSharedOpenShellEnabled(env)
-      ? extractExistingSharedOpenShellAgentImages(config)
-      : {};
     projectUserPlugins(config);
     projectUserSecretProviders(config, openclawDir);
     projectUserSpawnNamespaces(config);
@@ -2320,7 +2296,7 @@ export function applyGatewayClassPolicy({ openclawJsonPath, env = process.env } 
         preserveNativeCredentials: gatewayClass === "isolated",
       },
     );
-    applySharedPolicy(config, env, existingSharedOpenShellAgentImages);
+    applySharedPolicy(config, env);
   } else if (gatewayClass === "isolated") {
     applyIsolatedPolicy(config, openclawDir, env);
   }
