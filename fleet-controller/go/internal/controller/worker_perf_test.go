@@ -250,3 +250,184 @@ func TestFourSharedMovesExecuteConcurrentlyInWorkerPool(t *testing.T) {
 		t.Fatalf("err=%v ran=%v", err, ran)
 	}
 }
+
+func TestStallParkedMigrateUserSelection(t *testing.T) {
+	ptr := func(s string) *string { return &s }
+	i64 := func(v int64) *int64 { return &v }
+	i32 := func(v int) *int { return &v }
+	bptr := func(v bool) *bool { return &v }
+	idsOf := func(ops []platformstate.OperationRecord) []string {
+		out := make([]string, len(ops))
+		for i, op := range ops {
+			out[i] = op.ID
+		}
+		return out
+	}
+	move := func(id, uid, from, to, source string, created int64) platformstate.OperationRecord {
+		input := map[string]any{
+			"uid":           uid,
+			"userSlug":      uid,
+			"fromGatewayId": from,
+			"toGatewayId":   to,
+		}
+		if source != "" {
+			input["source"] = source
+		}
+		return platformstate.OperationRecord{
+			ID:        id,
+			Kind:      "migrate-user",
+			Status:    "pending",
+			CreatedAt: created,
+			GatewayID: ptr(to),
+			InputUID:  ptr(uid),
+			Input:     input,
+		}
+	}
+	park := func(op platformstate.OperationRecord) platformstate.OperationRecord {
+		op.Attempts = i32(5)
+		op.AttemptHistory = []any{map[string]any{"attempt": 5, "error": "Shared import pin lacks a completed handoff"}}
+		op.WaitingOn = ptr("parked; an operator resumes it")
+		op.StallPark = map[string]any{"parkedAt": int64(900), "reason": "repeated-failure"}
+		return op
+	}
+
+	t.Run("unstarted parked activation does not block other customers on Shared while holding owner, target, and retire", func(t *testing.T) {
+		parked := park(move("builder-activate-residentretained-g25", "u1", "shared-a", "iso-u1", "builder-activation-lease", 10))
+		// Resumed-then-reparked unstarted op may carry LastProgressAt.
+		parked.LastProgressAt = i64(800)
+
+		otherActivation := move("op-other-customer", "u2", "shared-a", "iso-u2", "operator-isolated-gateway", 20)
+		thirdActivation := move("op-third-customer", "u3", "shared-a", "iso-u3", "builder-activation-lease", 30)
+		sameOwnerVM := platformstate.OperationRecord{ID: "same-owner-vm", Kind: "gateway-vm", Status: "pending", CreatedAt: 15, Input: map[string]any{"ownerUid": "u1", "gatewayId": "iso-other", "action": "stop"}}
+		sameOwnerMove := move("same-owner-move", "u1", "shared-a", "shared-b", "continuous-placement-policy", 16)
+		sameTargetRoll := platformstate.OperationRecord{ID: "same-target-roll", Kind: "rollout", Status: "pending", CreatedAt: 17, Input: map[string]any{"gatewayId": "iso-u1"}}
+		retireShared := platformstate.OperationRecord{ID: "retire-shared", Kind: "retire-gateway", Status: "pending", CreatedAt: 18, Input: map[string]any{"gatewayId": "shared-a"}}
+		disjoint := move("disjoint", "u4", "shared-c", "shared-d", "continuous-placement-policy", 40)
+
+		got := idsOf(selectOperations([]platformstate.OperationRecord{
+			parked, sameOwnerVM, sameOwnerMove, sameTargetRoll, retireShared, otherActivation, thirdActivation, disjoint,
+		}, 1000))
+		want := []string{"op-other-customer", "disjoint"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+
+		// Rollout and restart on Shared are still permitted while an unstarted move is parked.
+		rollShared := platformstate.OperationRecord{ID: "roll-shared", Kind: "rollout", Status: "pending", CreatedAt: 25, Input: map[string]any{"gatewayId": "shared-a"}}
+		if got := idsOf(selectOperations([]platformstate.OperationRecord{parked, retireShared, rollShared}, 1000)); !slices.Equal(got, []string{"roll-shared"}) {
+			t.Fatalf("rollout beside parked unstarted move: got %v, want [roll-shared]", got)
+		}
+		restartShared := platformstate.OperationRecord{ID: "restart-shared", Kind: "restart-gateway", Status: "pending", CreatedAt: 26, Input: map[string]any{"gatewayId": "shared-a"}}
+		if got := idsOf(selectOperations([]platformstate.OperationRecord{parked, retireShared, restartShared}, 1000)); !slices.Equal(got, []string{"restart-shared"}) {
+			t.Fatalf("restart beside parked unstarted move: got %v, want [restart-shared]", got)
+		}
+
+		// Once an operator resumes the parked op, it is selected normally and serializes Shared again.
+		resumed := parked
+		resumed.StallPark = map[string]any{"parkedAt": int64(900), "resumedAt": int64(950), "reason": "repeated-failure"}
+		if got := idsOf(selectOperations([]platformstate.OperationRecord{resumed, otherActivation}, 1000)); !slices.Equal(got, []string{resumed.ID}) {
+			t.Fatalf("resumed move selection: got %v, want [%s]", got, resumed.ID)
+		}
+	})
+
+	t.Run("unstarted parked return and shared-pair moves release Shared while keeping owner, isolated source, and retire blocked", func(t *testing.T) {
+		parkedReturn := park(move("parked-return", "u1", "iso-u1", "shared-a", "operator-isolated-gateway", 10))
+		otherInbound := move("other-inbound", "u2", "shared-b", "shared-a", "continuous-placement-policy", 20)
+		sameIsoVM := platformstate.OperationRecord{ID: "same-iso-vm", Kind: "gateway-vm", Status: "pending", CreatedAt: 15, Input: map[string]any{"ownerUid": "u1", "gatewayId": "iso-u1", "action": "stop"}}
+		retireShared := platformstate.OperationRecord{ID: "retire-shared", Kind: "retire-gateway", Status: "pending", CreatedAt: 16, Input: map[string]any{"gatewayId": "shared-a"}}
+		if got := idsOf(selectOperations([]platformstate.OperationRecord{parkedReturn, sameIsoVM, retireShared, otherInbound}, 1000)); !slices.Equal(got, []string{"other-inbound"}) {
+			t.Fatalf("parked return: got %v, want [other-inbound]", got)
+		}
+
+		parkedPair := park(move("parked-pair", "u1", "shared-a", "shared-b", "continuous-placement-policy", 10))
+		otherPair := move("other-pair", "u2", "shared-a", "shared-b", "continuous-placement-policy", 20)
+		retireB := platformstate.OperationRecord{ID: "retire-b", Kind: "retire-gateway", Status: "pending", CreatedAt: 15, Input: map[string]any{"gatewayId": "shared-b"}}
+		if got := idsOf(selectOperations([]platformstate.OperationRecord{parkedPair, retireB, otherPair}, 1000)); !slices.Equal(got, []string{"other-pair"}) {
+			t.Fatalf("parked shared pair: got %v, want [other-pair]", got)
+		}
+	})
+
+	t.Run("started or stateful parked moves still block Shared exclusively even if created later", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			mutate func(*platformstate.OperationRecord)
+		}{
+			{"running", func(op *platformstate.OperationRecord) { op.Status = "running"; op.StartedAt = i64(500) }},
+			{"startedAt", func(op *platformstate.OperationRecord) { op.StartedAt = i64(500) }},
+			{"firstStartedAt", func(op *platformstate.OperationRecord) { op.FirstStartedAt = i64(500) }},
+			{"lastResumedAt", func(op *platformstate.OperationRecord) { op.LastResumedAt = i64(500) }},
+			{"resumeCount", func(op *platformstate.OperationRecord) { op.ResumeCount = i32(1) }},
+			{"steps", func(op *platformstate.OperationRecord) { op.Steps = []any{map[string]any{"name": "quiesce-source"}} }},
+			{"output", func(op *platformstate.OperationRecord) { op.Output = map[string]any{"sharedRebuildVersion": "1"} }},
+			{"progress", func(op *platformstate.OperationRecord) { op.Progress = []any{"step"} }},
+			{"userMigrationV2", func(op *platformstate.OperationRecord) { op.UserMigrationV2 = map[string]any{"phase": "copy"} }},
+			{"sourceTransferExecution", func(op *platformstate.OperationRecord) { op.SourceTransferExecution = map[string]any{"id": "t1"} }},
+			{"schedulerHandoff", func(op *platformstate.OperationRecord) { op.SchedulerHandoff = map[string]any{"migrationId": "m1"} }},
+			{"schedulerHandoffReleased", func(op *platformstate.OperationRecord) { op.SchedulerHandoffReleased = bptr(true) }},
+			{"cutoverCommittedAt", func(op *platformstate.OperationRecord) { op.CutoverCommittedAt = i64(500) }},
+			{"restoreAttempt", func(op *platformstate.OperationRecord) { op.RestoreAttempt = map[string]any{"phase": "dispatched"} }},
+			{"restoreRuntimeRecovery", func(op *platformstate.OperationRecord) { op.RestoreRuntimeRecovery = map[string]any{"phase": "active"} }},
+			{"sourceRuntimeRecovery", func(op *platformstate.OperationRecord) {
+				op.SourceRuntimeRecovery = map[string]any{"phase": "excluded"}
+			}},
+			{"durableRebuild", func(op *platformstate.OperationRecord) { op.Input["durableRebuild"] = true }},
+			{"durableRecovery", func(op *platformstate.OperationRecord) { op.Input["durableRecovery"] = true }},
+			{"claimStartedAt", func(op *platformstate.OperationRecord) { op.StallPark["claimStartedAt"] = int64(500) }},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				// Give the parked op a NEWER CreatedAt than otherMove to prove pending parked ops
+				// reserve their keys before any pending non-parked op is selected.
+				otherMove := move("other-earlier", "u2", "shared-a", "iso-u2", "operator-isolated-gateway", 10)
+				parked := park(move("parked-stateful", "u1", "shared-a", "iso-u1", "builder-activation-lease", 20))
+				tc.mutate(&parked)
+				disjoint := move("disjoint", "u3", "shared-c", "shared-d", "continuous-placement-policy", 30)
+				got := idsOf(selectOperations([]platformstate.OperationRecord{otherMove, parked, disjoint}, 1000))
+				if !slices.Equal(got, []string{"disjoint"}) {
+					t.Fatalf("%s: got %v, want [disjoint]", tc.name, got)
+				}
+			})
+		}
+	})
+
+	t.Run("non-migrate-user parked ops still block Shared exclusively", func(t *testing.T) {
+		for _, kind := range []string{"rollout", "retire-gateway", "restart-gateway"} {
+			parked := platformstate.OperationRecord{
+				ID:        "parked-" + kind,
+				Kind:      kind,
+				Status:    "pending",
+				CreatedAt: 20,
+				Input:     map[string]any{"gatewayId": "shared-a"},
+				StallPark: map[string]any{"parkedAt": int64(900), "reason": "repeated-failure"},
+			}
+			other := move("other", "u2", "shared-a", "iso-u2", "operator-isolated-gateway", 10)
+			if got := idsOf(selectOperations([]platformstate.OperationRecord{other, parked}, 1000)); len(got) != 0 {
+				t.Fatalf("parked %s: got %v, want []", kind, got)
+			}
+		}
+	})
+
+	t.Run("queuedBehind matches unstarted vs stateful parked resource scope", func(t *testing.T) {
+		unstarted := park(move("parked-unstarted", "u1", "shared-a", "iso-u1", "builder-activation-lease", 10))
+		otherMove := move("other-move", "u2", "shared-a", "iso-u2", "operator-isolated-gateway", 20)
+		rollShared := platformstate.OperationRecord{ID: "roll-shared", Kind: "rollout", Status: "pending", CreatedAt: 21, Input: map[string]any{"gatewayId": "shared-a"}}
+		retireShared := platformstate.OperationRecord{ID: "retire-shared", Kind: "retire-gateway", Status: "pending", CreatedAt: 22, Input: map[string]any{"gatewayId": "shared-a"}}
+		sameOwner := platformstate.OperationRecord{ID: "same-owner", Kind: "gateway-vm", Status: "pending", CreatedAt: 23, Input: map[string]any{"ownerUid": "u1", "gatewayId": "iso-other", "action": "stop"}}
+		sameTarget := platformstate.OperationRecord{ID: "same-target", Kind: "rollout", Status: "pending", CreatedAt: 24, Input: map[string]any{"gatewayId": "iso-u1"}}
+		active := []platformstate.OperationRecord{unstarted, otherMove, rollShared, retireShared, sameOwner, sameTarget}
+
+		got := queuedBehind(unstarted, active)
+		want := []string{"retire-shared", "same-owner", "same-target"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("unstarted parked queuedBehind: got %v, want %v", got, want)
+		}
+
+		stateful := unstarted
+		stateful.RestoreAttempt = map[string]any{"phase": "dispatched"}
+		gotStateful := queuedBehind(stateful, active)
+		wantStateful := []string{"other-move", "retire-shared", "roll-shared", "same-owner", "same-target"}
+		if !slices.Equal(gotStateful, wantStateful) {
+			t.Fatalf("stateful parked queuedBehind: got %v, want %v", gotStateful, wantStateful)
+		}
+	})
+}
