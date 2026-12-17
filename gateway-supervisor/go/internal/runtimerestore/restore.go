@@ -5,14 +5,77 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/fleetbroker"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/servicelogger"
 )
+
+const PrebootAnchorsCacheEnv = "OCTOGEE_PREBOOT_ANCHORS_CACHE"
+
+type prebootAnchorsCacheRecord struct {
+	Slug     string                           `json:"slug"`
+	Response fleetbroker.AgentAnchorsResponse `json:"response"`
+}
+
+func writePrebootAnchorsCache(path, slug string, resp fleetbroker.AgentAnchorsResponse) {
+	if path == "" || slug == "" {
+		return
+	}
+	raw, err := json.Marshal(prebootAnchorsCacheRecord{Slug: slug, Response: resp})
+	if err != nil {
+		return
+	}
+	tmp := fmt.Sprintf("%s.%s.tmp", path, newUUIDv4())
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	_, wErr := f.Write(raw)
+	cErr := f.Close()
+	if wErr != nil || cErr != nil {
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+	}
+}
+
+func consumePrebootAnchorsCache(path, slug string) (*fleetbroker.AgentAnchorsResponse, bool) {
+	if path == "" || slug == "" {
+		return nil, false
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, false
+	}
+	defer func() {
+		_ = f.Close()
+		_ = os.Remove(path)
+	}()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {
+		return nil, false
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Nlink != 1 {
+		return nil, false
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, (1<<20)+1))
+	if err != nil || len(raw) > 1<<20 {
+		return nil, false
+	}
+	var rec prebootAnchorsCacheRecord
+	if err := json.Unmarshal(raw, &rec); err != nil || rec.Slug != slug {
+		return nil, false
+	}
+	return &rec.Response, true
+}
 
 type UserStatePolicyError struct {
 	msg string
@@ -91,6 +154,7 @@ func RunIsolatedRuntimeStateRestore(ctx context.Context, deps IsolatedRuntimeSta
 	if err != nil {
 		return err
 	}
+	writePrebootAnchorsCache(strings.TrimSpace(lookup(PrebootAnchorsCacheEnv)), slug, recorded)
 	if recorded.State != nil {
 		if _, err := LandGatewayStateAnchor(ctx, ops, stateDir, *recorded.State, deps.VerifyState); err != nil {
 			return err
@@ -133,16 +197,17 @@ type AgentAnchorRestoreResult struct {
 }
 
 type AgentAnchorRestoreInput struct {
-	LookupEnv       func(string) string
-	Ops             AnchorOps
-	Broker          BrokerAnchorReader
-	ReadConfig      func() (map[string]any, error)
-	VerifyAgent     func(context.Context, fleetbroker.AgentAnchor) error
-	InitializeHost  func(context.Context, string) error
-	PrepareHost     func(ctx context.Context, stateDir string, noRecordedHostAnchors bool) (bool, error)
-	VerifyState     func(context.Context, fleetbroker.GatewayStateAnchor) error
-	VerifyAuxiliary func(context.Context, fleetbroker.AuxiliaryAnchor) error
-	Log             func(string)
+	LookupEnv        func(string) string
+	Ops              AnchorOps
+	Broker           BrokerAnchorReader
+	PreloadedAnchors *fleetbroker.AgentAnchorsResponse
+	ReadConfig       func() (map[string]any, error)
+	VerifyAgent      func(context.Context, fleetbroker.AgentAnchor) error
+	InitializeHost   func(context.Context, string) error
+	PrepareHost      func(ctx context.Context, stateDir string, noRecordedHostAnchors bool) (bool, error)
+	VerifyState      func(context.Context, fleetbroker.GatewayStateAnchor) error
+	VerifyAuxiliary  func(context.Context, fleetbroker.AuxiliaryAnchor) error
+	Log              func(string)
 }
 
 func readDefaultOpenClawConfig(lookup func(string) string) (map[string]any, error) {
@@ -204,13 +269,20 @@ func RunAgentAnchorRestore(ctx context.Context, input AgentAnchorRestoreInput) (
 	for _, id := range AgentIDsFromConfig(cfg) {
 		configuredSet[id] = true
 	}
-	broker := input.Broker
-	if broker == nil {
-		broker = fleetbroker.NewClient(strings.TrimSpace(lookup("GATEWAY_ID")), strings.TrimSpace(lookup("GATEWAY_REVISION_ID")), fleetbroker.ClientOptions{LookupEnv: lookup})
-	}
-	recorded, err := broker.ReadAgentAnchors(ctx, fleetbroker.ReadAgentAnchorsInput{Slug: slug})
-	if err != nil {
-		return AgentAnchorRestoreResult{}, err
+	var recorded fleetbroker.AgentAnchorsResponse
+	if input.PreloadedAnchors != nil {
+		recorded = *input.PreloadedAnchors
+	} else if cached, ok := consumePrebootAnchorsCache(strings.TrimSpace(lookup(PrebootAnchorsCacheEnv)), slug); ok {
+		recorded = *cached
+	} else {
+		broker := input.Broker
+		if broker == nil {
+			broker = fleetbroker.NewClient(strings.TrimSpace(lookup("GATEWAY_ID")), strings.TrimSpace(lookup("GATEWAY_REVISION_ID")), fleetbroker.ClientOptions{LookupEnv: lookup})
+		}
+		recorded, err = broker.ReadAgentAnchors(ctx, fleetbroker.ReadAgentAnchorsInput{Slug: slug})
+		if err != nil {
+			return AgentAnchorRestoreResult{}, err
+		}
 	}
 	ops := input.Ops
 	if ops == nil {

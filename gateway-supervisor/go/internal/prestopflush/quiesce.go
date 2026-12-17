@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/identity"
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/runtimerestore"
 	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sysconfig"
 )
 
@@ -35,28 +36,12 @@ type SessionReader interface {
 }
 
 const nodeSessionReaderScript = `
-import { createRequire } from 'node:module';
 import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 
 const storePath = process.argv[1];
 if (!existsSync(storePath)) {
   process.stdout.write('[]');
-  process.exit(0);
-}
-const req = createRequire(process.env.OCTOGEE_CORE_RESOLVE_FROM || '/octogee/scripts/package.json');
-const pgMod = req('@octogee/core/agent-postgres');
-const anchor = pgMod.readPostgresAgentAnchor(storePath);
-if (anchor) {
-  try {
-    const rows = await pgMod.queryAgentStore(
-      anchor,
-      'SELECT session_key AS key, current_session_id AS "sessionId", status FROM $schema.session_nodes',
-    );
-    process.stdout.write(JSON.stringify(rows));
-  } finally {
-    await pgMod.closeAgentStorePools();
-  }
   process.exit(0);
 }
 const db = new DatabaseSync(storePath, { readOnly: true });
@@ -70,6 +55,7 @@ try {
 
 type NodeSessionReader struct {
 	LookupEnv func(string) string
+	AnchorOps runtimerestore.AnchorOps
 }
 
 func (r NodeSessionReader) ReadAgentSessions(ctx context.Context, stateDir, agentID string) ([]AgentSession, error) {
@@ -79,15 +65,45 @@ func (r NodeSessionReader) ReadAgentSessions(ctx context.Context, stateDir, agen
 	} else if err != nil {
 		return nil, err
 	}
+	lookup := r.LookupEnv
+	if lookup == nil {
+		lookup = os.Getenv
+	}
+	ops := r.AnchorOps
+	if ops == nil {
+		ops = runtimerestore.NodeAnchorOps{LookupEnv: lookup}
+	}
+	anchor, err := ops.ReadPostgresAgentAnchor(ctx, storePath)
+	if err != nil {
+		return nil, err
+	}
+	if anchor != nil {
+		rows, err := ops.QueryPostgresStore(
+			ctx,
+			*anchor,
+			`SELECT session_key AS key, current_session_id AS "sessionId", status FROM $schema.session_nodes`,
+		)
+		if err != nil {
+			return nil, err
+		}
+		sessions := make([]AgentSession, 0, len(rows))
+		for _, row := range rows {
+			key, _ := row["key"].(string)
+			sessionID, _ := row["sessionId"].(string)
+			status, _ := row["status"].(string)
+			sessions = append(sessions, AgentSession{
+				Key:       key,
+				SessionID: sessionID,
+				Status:    status,
+			})
+		}
+		return sessions, nil
+	}
 	nodeBin := "/usr/local/bin/node"
 	if _, err := os.Stat(nodeBin); err != nil {
 		nodeBin = "node"
 	}
 	cmd := exec.CommandContext(ctx, nodeBin, "--input-type=module", "-e", nodeSessionReaderScript, storePath)
-	lookup := r.LookupEnv
-	if lookup == nil {
-		lookup = os.Getenv
-	}
 	overrides := map[string]string{
 		"PATH":                     lookup("PATH"),
 		"OPENCLAW_AGENT_STORE_DSN": lookup("OPENCLAW_AGENT_STORE_DSN"),

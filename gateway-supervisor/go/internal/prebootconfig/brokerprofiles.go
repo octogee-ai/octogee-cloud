@@ -263,41 +263,98 @@ func writeJSONObjectFile(pathname string, value any) error {
 	return os.WriteFile(pathname, encoded, 0o600)
 }
 
-func upsertPlatformBrokerCatalog(agentDir string, input BrokerCatalogInput, providerID, marker, api string) (bool, error) {
-	modelsPath := filepath.Join(agentDir, "models.json")
-	markerPath := filepath.Join(agentDir, marker)
-	current := readJSONObjectFile(modelsPath)
-	currentProviders, _ := current["providers"].(map[string]any)
+type platformBrokerCatalogSpec struct {
+	input      BrokerCatalogInput
+	providerID string
+	marker     string
+	api        string
+}
+
+func brokerProviderConfigMap(input BrokerCatalogInput, api string) map[string]any {
 	modelsList := make([]any, len(input.Models))
 	for i, m := range input.Models {
 		modelsList[i] = brokerModelConfigMap(m)
 	}
-	desired := map[string]any{
+	return map[string]any{
 		"api":     api,
 		"baseUrl": input.BaseURL,
 		"models":  modelsList,
 	}
-	nextProviders := make(map[string]any, len(currentProviders)+1)
+}
+
+func upsertPlatformBrokerCatalogs(agentDir string, specs []platformBrokerCatalogSpec) ([]bool, error) {
+	wrote := make([]bool, len(specs))
+	if len(specs) == 0 {
+		return wrote, nil
+	}
+	modelsPath := filepath.Join(agentDir, "models.json")
+	current := readJSONObjectFile(modelsPath)
+	currentProviders, _ := current["providers"].(map[string]any)
+	nextProviders := make(map[string]any, len(currentProviders)+len(specs))
 	for k, v := range currentProviders {
 		nextProviders[k] = v
 	}
-	nextProviders[providerID] = desired
+
+	anyChanged := false
+	for i, spec := range specs {
+		desired := brokerProviderConfigMap(spec.input, spec.api)
+		nextProviders[spec.providerID] = desired
+		markerPath := filepath.Join(agentDir, spec.marker)
+		_, markerErr := os.Stat(markerPath)
+		var existing any
+		if currentProviders != nil {
+			existing = currentProviders[spec.providerID]
+		}
+		if !sysconfig.JSONEqual(existing, desired) || markerErr != nil {
+			wrote[i] = true
+			anyChanged = true
+		}
+	}
+
+	if !anyChanged {
+		return wrote, nil
+	}
+
 	next := make(map[string]any, len(current)+1)
 	for k, v := range current {
 		next[k] = v
 	}
 	next["providers"] = nextProviders
-	_, markerErr := os.Stat(markerPath)
-	if sysconfig.JSONEqual(current, next) && markerErr == nil {
-		return false, nil
+
+	_, modelsStatErr := os.Stat(modelsPath)
+	if !sysconfig.JSONEqual(current, next) || modelsStatErr != nil {
+		if err := writeJSONObjectFile(modelsPath, next); err != nil {
+			return nil, err
+		}
 	}
-	if err := writeJSONObjectFile(modelsPath, next); err != nil {
+
+	stamp := []byte(time.Now().UTC().Format("2006-01-02T15:04:05.000Z") + "\n")
+	if err := os.MkdirAll(agentDir, 0o700); err != nil {
+		return nil, err
+	}
+	for i, spec := range specs {
+		if !wrote[i] {
+			continue
+		}
+		markerPath := filepath.Join(agentDir, spec.marker)
+		if err := os.WriteFile(markerPath, stamp, 0o600); err != nil {
+			return nil, err
+		}
+	}
+	return wrote, nil
+}
+
+func upsertPlatformBrokerCatalog(agentDir string, input BrokerCatalogInput, providerID, marker, api string) (bool, error) {
+	wrote, err := upsertPlatformBrokerCatalogs(agentDir, []platformBrokerCatalogSpec{{
+		input:      input,
+		providerID: providerID,
+		marker:     marker,
+		api:        api,
+	}})
+	if err != nil {
 		return false, err
 	}
-	if err := os.WriteFile(markerPath, []byte(time.Now().UTC().Format("2006-01-02T15:04:05.000Z")+"\n"), 0o600); err != nil {
-		return false, err
-	}
-	return true, nil
+	return wrote[0], nil
 }
 
 func UpsertOpenRouterBrokerCatalog(agentDir string, input BrokerCatalogInput) (bool, error) {
@@ -617,18 +674,62 @@ func MaterializeBrokerProfilesForAgents(ctx context.Context, agentIDs []string, 
 		agentHome := filepath.Join(agentsDir, agentID, "agent")
 		var out agentMaterializeOutcome
 		out.agentID = agentID
-		var err error
+		var catalogSpecs []platformBrokerCatalogSpec
+		openRouterIdx, openAIIdx, vertexIdx, metaIdx := -1, -1, -1, -1
 		if opts.OpenRouter != nil {
-			out.catalogWrote, err = UpsertOpenRouterBrokerCatalog(agentHome, *opts.OpenRouter)
+			openRouterIdx = len(catalogSpecs)
+			catalogSpecs = append(catalogSpecs, platformBrokerCatalogSpec{
+				input:      *opts.OpenRouter,
+				providerID: openRouterBrokerProviderID,
+				marker:     openRouterPlatformMarker,
+				api:        openAICompletionsAPI,
+			})
 		}
-		if err == nil && opts.OpenAI != nil {
-			out.openAIWrote, err = UpsertOpenAIBrokerCatalog(agentHome, *opts.OpenAI)
+		if opts.OpenAI != nil {
+			openAIIdx = len(catalogSpecs)
+			catalogSpecs = append(catalogSpecs, platformBrokerCatalogSpec{
+				input:      *opts.OpenAI,
+				providerID: openAIBrokerProviderID,
+				marker:     openAIPlatformMarker,
+				api:        openAIResponsesAPI,
+			})
 		}
-		if err == nil && opts.Vertex != nil {
-			out.vertexWrote, err = UpsertVertexBrokerCatalog(agentHome, *opts.Vertex)
+		if opts.Vertex != nil {
+			vertexIdx = len(catalogSpecs)
+			catalogSpecs = append(catalogSpecs, platformBrokerCatalogSpec{
+				input:      *opts.Vertex,
+				providerID: vertexBrokerProviderID,
+				marker:     vertexPlatformMarker,
+				api:        anthropicMessagesAPI,
+			})
 		}
-		if err == nil && opts.Meta != nil {
-			out.metaWrote, err = UpsertMetaBrokerCatalog(agentHome, *opts.Meta)
+		if opts.Meta != nil {
+			metaIdx = len(catalogSpecs)
+			catalogSpecs = append(catalogSpecs, platformBrokerCatalogSpec{
+				input:      *opts.Meta,
+				providerID: metaBrokerProviderID,
+				marker:     metaPlatformMarker,
+				api:        openAIResponsesAPI,
+			})
+		}
+		var err error
+		if len(catalogSpecs) > 0 {
+			var wrote []bool
+			wrote, err = upsertPlatformBrokerCatalogs(agentHome, catalogSpecs)
+			if err == nil {
+				if openRouterIdx >= 0 {
+					out.catalogWrote = wrote[openRouterIdx]
+				}
+				if openAIIdx >= 0 {
+					out.openAIWrote = wrote[openAIIdx]
+				}
+				if vertexIdx >= 0 {
+					out.vertexWrote = wrote[vertexIdx]
+				}
+				if metaIdx >= 0 {
+					out.metaWrote = wrote[metaIdx]
+				}
+			}
 		}
 		if err == nil {
 			out.missingProfiles, err = MissingPlatformBrokerProfileTargets(ctx, agentHome, agentID, surfaces, opts.ReadAuthStore)

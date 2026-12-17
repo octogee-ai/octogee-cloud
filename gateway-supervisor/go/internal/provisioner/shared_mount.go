@@ -78,21 +78,31 @@ func (l *LifecycleService) registerSharedAgents(ctx context.Context, snap *Broke
 			return err
 		}
 	}
+	verified := map[string]fleetbroker.AgentAnchor{}
 	verify := func(ctx context.Context, a fleetbroker.AgentAnchor) error {
 		if prev, ok := known[a.AgentID]; (ok && prev != a) || !runtimerestore.IsAgentAnchorValid(a) {
 			return errSharedMount
 		}
-		return runtimerestore.VerifyAgentAnchorInPostgres(ctx, ops, a)
+		if prev, ok := verified[a.AgentID]; ok && prev == a {
+			return nil
+		}
+		if err := runtimerestore.VerifyAgentAnchorInPostgres(ctx, ops, a); err != nil {
+			return err
+		}
+		verified[a.AgentID] = a
+		return nil
 	}
 	existing, err := runtimerestore.ReadLocalAgentAnchors(ctx, ops, root, ids)
 	if err != nil {
 		return err
 	}
+	existingByID := make(map[string]fleetbroker.AgentAnchor, len(existing))
 	for _, a := range existing {
 		if err := verify(ctx, a); err != nil {
 			return err
 		}
 		known[a.AgentID] = a
+		existingByID[a.AgentID] = a
 	}
 	if heldCurrent != nil && slices.Contains(l.Runtime.MountedUsers(), snap.Slug) {
 		// A replay can verify an existing mount, never repair it in place.
@@ -101,10 +111,21 @@ func (l *LifecycleService) registerSharedAgents(ctx context.Context, snap *Broke
 		}
 		return check()
 	}
-	if _, _, err := runtimerestore.LandAgentAnchors(ctx, ops, root, expected, verify); err != nil {
+	landed, _, err := runtimerestore.LandAgentAnchors(ctx, ops, root, expected, verify)
+	if err != nil {
 		return err
 	}
+	landedSet := make(map[string]bool, len(landed))
+	for _, id := range landed {
+		landedSet[id] = true
+	}
 	for _, a := range expected {
+		if landedSet[a.AgentID] {
+			continue
+		}
+		if prev, ok := existingByID[a.AgentID]; ok && prev == a {
+			continue
+		}
 		local, err := ops.ReadPostgresAgentAnchor(ctx, runtimerestore.AgentStorePath(root, a.AgentID))
 		if err != nil {
 			return err

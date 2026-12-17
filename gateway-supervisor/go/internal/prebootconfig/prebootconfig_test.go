@@ -147,6 +147,48 @@ func TestBrokerProfileMaterializationAndRetry(t *testing.T) {
 		t.Fatalf("expected idempotent catalog upsert, got wrote=%v err=%v", wroteAgain, err)
 	}
 
+	modelsPath := filepath.Join(agentDir, "models.json")
+	beforeInfo, err := os.Stat(modelsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+	if err := os.Chtimes(modelsPath, past, past); err != nil {
+		t.Fatal(err)
+	}
+	resNoop := MaterializeBrokerProfilesForAgents(context.Background(), []string{"octogee-alice-coach"}, BrokerProfileSweepOptions{
+		AgentsDir:  dir,
+		OpenRouter: &orCat,
+		OpenAI:     &oaiCat,
+		Vertex:     &vCat,
+		Meta:       &mCat,
+		ReadAuthStore: func(_ context.Context, _ string) (map[string]any, error) {
+			return map[string]any{
+				"profiles": map[string]any{
+					"anthropic:default":           map[string]any{"type": "api_key", "provider": "anthropic", "keyRef": map[string]any{"id": "agent-model-token-octogee-alice-coach"}},
+					"platform-openrouter:default": map[string]any{"type": "api_key", "provider": "platform-openrouter", "keyRef": map[string]any{"id": "agent-model-token-openrouter-octogee-alice-coach"}},
+					"platform-openai:default":     map[string]any{"type": "api_key", "provider": "platform-openai", "keyRef": map[string]any{"id": "agent-model-token-openai-octogee-alice-coach"}},
+					"platform-vertex:default":     map[string]any{"type": "api_key", "provider": "platform-vertex", "keyRef": map[string]any{"id": "agent-model-token-vertex-octogee-alice-coach"}},
+					"platform-meta:default":       map[string]any{"type": "api_key", "provider": "platform-meta", "keyRef": map[string]any{"id": "agent-model-token-meta-octogee-alice-coach"}},
+				},
+			}, nil
+		},
+		SecretsApply: func(context.Context, OpenClawSecretsPlan) error {
+			t.Fatal("unexpected secrets apply on unchanged profiles")
+			return nil
+		},
+	})
+	if resNoop.Materialized != 0 || len(resNoop.Deferred) != 0 {
+		t.Fatalf("expected noop materialize, got %+v", resNoop)
+	}
+	afterInfo, err := os.Stat(modelsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !afterInfo.ModTime().Equal(past) || afterInfo.Size() != beforeInfo.Size() {
+		t.Fatalf("models.json was rewritten on noop materialize: modTime=%v want=%v", afterInfo.ModTime(), past)
+	}
+
 	var conflictAttempts int
 	err = ApplyOpenClawSecretsPlan(
 		context.Background(),

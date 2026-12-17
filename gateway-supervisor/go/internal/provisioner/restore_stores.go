@@ -299,35 +299,103 @@ func (s *freshStores) report(ctx context.Context) error {
 	return s.broker.ReportAgentAnchors(ctx, fleetbroker.ReportAgentAnchorsInput{UID: s.authority.UID, Slug: s.authority.Slug, FreshRuntimeStoreRestore: s.scope(), ConfiguredAgentIDs: s.ids, Anchors: agents, State: s.state, Auxiliary: s.aux})
 }
 
+type batchArchiveReader interface {
+	FetchSessionTranscriptArchives(ctx context.Context, anchor runtimerestore.PostgresAnchor, names []string) (map[string][]byte, error)
+}
+
+const archiveQueryBatchSize = 32
+
 func (s *freshStores) publishArchives(ctx context.Context, dst fleetbroker.AgentAnchor) error {
 	anchor := runtimerestore.PostgresAnchor{StoreID: dst.StoreID, Schema: dst.Schema}
 	rows, err := s.ops.QueryPostgresStore(ctx, anchor, "SELECT archive_name, archive_sha256 FROM $schema.session_transcript_archives")
 	if err != nil {
 		return err
 	}
+	if len(rows) == 0 {
+		return nil
+	}
+	type archiveMeta struct {
+		name   string
+		sha256 string
+		path   string
+	}
+	items := make([]archiveMeta, 0, len(rows))
+	names := make([]string, 0, len(rows))
+	seen := make(map[string]bool, len(rows))
 	for _, row := range rows {
 		name, _ := row["archive_name"].(string)
-		if !archiveName.MatchString(name) {
+		sha, okSHA := row["archive_sha256"].(string)
+		if !archiveName.MatchString(name) || !okSHA || seen[name] {
 			return errFreshStore
 		}
+		seen[name] = true
 		path := filepath.Join(s.root, "agents", dst.AgentID, "sessions", name)
 		if err := runtimerestore.AssertUserStorePath(s.root, path); err != nil {
 			return err
 		}
-		blob, err := s.ops.QueryWithValues(ctx, anchor, "SELECT encode(archive_blob,'base64') AS data FROM $schema.session_transcript_archives WHERE archive_name = $1", name)
-		if err != nil || len(blob) != 1 {
+		items = append(items, archiveMeta{name: name, sha256: sha, path: path})
+		names = append(names, name)
+	}
+
+	var blobs map[string][]byte
+	if reader, ok := s.ops.(batchArchiveReader); ok {
+		blobs, err = reader.FetchSessionTranscriptArchives(ctx, anchor, names)
+		if err != nil {
 			return errFreshStore
 		}
-		encoded, ok := blob[0]["data"].(string)
-		data, err := base64.StdEncoding.DecodeString(encoded)
-		if err != nil || !ok || fmt.Sprintf("%x", sha256.Sum256(data)) != row["archive_sha256"] {
+	} else {
+		blobs, err = s.fetchArchiveBlobsBatched(ctx, anchor, names)
+		if err != nil {
+			return err
+		}
+	}
+	if len(blobs) != len(items) {
+		return errFreshStore
+	}
+	for _, item := range items {
+		data, ok := blobs[item.name]
+		if !ok || fmt.Sprintf("%x", sha256.Sum256(data)) != item.sha256 {
 			return errFreshStore
 		}
-		if err := publishArchive(path, data); err != nil {
+		if err := publishArchive(item.path, data); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (s *freshStores) fetchArchiveBlobsBatched(ctx context.Context, anchor runtimerestore.PostgresAnchor, names []string) (map[string][]byte, error) {
+	blobs := make(map[string][]byte, len(names))
+	for start := 0; start < len(names); start += archiveQueryBatchSize {
+		end := min(start+archiveQueryBatchSize, len(names))
+		chunk := names[start:end]
+		placeholders := make([]string, len(chunk))
+		for i := range chunk {
+			placeholders[i] = fmt.Sprintf("$%d", i+1)
+		}
+		query := "SELECT archive_name, encode(archive_blob,'base64') AS data FROM $schema.session_transcript_archives WHERE archive_name IN (" + strings.Join(placeholders, ",") + ")"
+		rows, err := s.ops.QueryWithValues(ctx, anchor, query, chunk...)
+		if err != nil || len(rows) != len(chunk) {
+			return nil, errFreshStore
+		}
+		for _, row := range rows {
+			name, hasName := row["archive_name"].(string)
+			if !hasName && len(chunk) == 1 {
+				name = chunk[0]
+				hasName = true
+			}
+			encoded, ok := row["data"].(string)
+			if !hasName || !ok {
+				return nil, errFreshStore
+			}
+			data, err := base64.StdEncoding.DecodeString(encoded)
+			if err != nil {
+				return nil, errFreshStore
+			}
+			blobs[name] = data
+		}
+	}
+	return blobs, nil
 }
 
 func publishArchive(path string, data []byte) error {

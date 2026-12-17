@@ -26,6 +26,14 @@ func (c *callLog) add(name string) {
 	c.mu.Unlock()
 }
 
+func (c *callLog) snapshot() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]string, len(c.calls))
+	copy(out, c.calls)
+	return out
+}
+
 func (c *callLog) joined() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -68,8 +76,18 @@ func TestPreStopFlushRunsDurableSavesInOrderAndReportsEveryFailure(t *testing.T)
 					return commit, nil
 				},
 			})
-			if got := log.joined(); got != "quiesce,workspace,blobs,system-config" {
-				t.Fatalf("calls %s", got)
+			calls := log.snapshot()
+			indexOf := func(name string) int {
+				for i, c := range calls {
+					if c == name {
+						return i
+					}
+				}
+				return -1
+			}
+			qIdx, wIdx, bIdx, sIdx := indexOf("quiesce"), indexOf("workspace"), indexOf("blobs"), indexOf("system-config")
+			if len(calls) != 4 || qIdx != 0 || wIdx < 0 || bIdx < 0 || sIdx < 0 || wIdx >= bIdx {
+				t.Fatalf("calls %v", calls)
 			}
 			if res.OK != (tc.failing == "") {
 				t.Fatalf("ok=%v with %q failing", res.OK, tc.failing)
@@ -184,5 +202,56 @@ func TestPreStopFlushGoesOnWhenItCannotMarkThatItStarted(t *testing.T) {
 		if s.Name == "system-config" && s.Status != "skipped" {
 			t.Fatalf("a pod without a claimed user checkpointed system config: %+v", s)
 		}
+	}
+}
+
+func TestPreStopFlushRunsSystemConfigConcurrentlyWithWorkspaceFlush(t *testing.T) {
+	sysCfgStarted := make(chan struct{})
+	releaseSysCfg := make(chan struct{})
+	var blobSawWorkspace bool
+	var mu sync.Mutex
+	var workspaceDone bool
+	commit := strings.Repeat("b", 40)
+
+	done := make(chan fleetbroker.PreStopFlushResult, 1)
+	go func() {
+		done <- RunGatewayPreStopFlush(context.Background(), GatewayPreStopFlushDeps{
+			GatewayID:       "builder-a",
+			GatewayClass:    "isolated",
+			QuiesceSessions: func(context.Context) error { return nil },
+			SyncSystemConfig: func(context.Context) (string, error) {
+				close(sysCfgStarted)
+				<-releaseSysCfg
+				return commit, nil
+			},
+			FlushFiles: func(context.Context) error {
+				select {
+				case <-sysCfgStarted:
+				case <-time.After(2 * time.Second):
+					return errors.New("system-config was serialized behind workspace flush")
+				}
+				mu.Lock()
+				workspaceDone = true
+				mu.Unlock()
+				return nil
+			},
+			SyncBlobs: func(context.Context) error {
+				mu.Lock()
+				blobSawWorkspace = workspaceDone
+				mu.Unlock()
+				return nil
+			},
+		})
+	}()
+
+	select {
+	case <-done:
+		t.Fatal("flush finished before system-config completed")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(releaseSysCfg)
+	res := <-done
+	if !res.OK || res.SystemConfigCommit != commit || !blobSawWorkspace {
+		t.Fatalf("ok=%v commit=%q blobSawWorkspace=%v steps=%+v", res.OK, res.SystemConfigCommit, blobSawWorkspace, res.Steps)
 	}
 }

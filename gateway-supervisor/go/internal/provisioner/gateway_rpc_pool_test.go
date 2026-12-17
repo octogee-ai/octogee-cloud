@@ -1,0 +1,256 @@
+package provisioner
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func serveConcurrentMockGatewayWS(conn net.Conn, onReq func(method string, params map[string]any) (bool, any, string, bool)) {
+	defer func() { _ = conn.Close() }()
+	br := bufio.NewReader(conn)
+	httpReq, err := http.ReadRequest(br)
+	if err != nil {
+		return
+	}
+	wsKey := httpReq.Header.Get("Sec-WebSocket-Key")
+	h := sha1.Sum([]byte(wsKey + wsRFC6455GUID))
+	accept := base64.StdEncoding.EncodeToString(h[:])
+	_, _ = fmt.Fprintf(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", accept)
+
+	challenge, _ := json.Marshal(map[string]any{
+		"type":    "event",
+		"event":   "connect.challenge",
+		"payload": map[string]any{"nonce": "nonce-pool-test"},
+	})
+	_ = writeServerWSFrame(conn, 0x1, challenge)
+
+	var writeMu sync.Mutex
+	var handlersWG sync.WaitGroup
+	defer handlersWG.Wait()
+
+	for {
+		opcode, payload, err := readServerWSFrame(br)
+		if err != nil || opcode == 0x8 {
+			return
+		}
+		var frame wsWireFrame
+		if json.Unmarshal(payload, &frame) != nil || frame.Type != "req" {
+			continue
+		}
+		if frame.Method == "connect" {
+			resp := map[string]any{
+				"type":    "res",
+				"id":      frame.ID,
+				"ok":      true,
+				"payload": map[string]any{"type": "hello-ok", "protocol": OpenClawProtocolVersion},
+			}
+			raw, _ := json.Marshal(resp)
+			writeMu.Lock()
+			_ = writeServerWSFrame(conn, 0x1, raw)
+			writeMu.Unlock()
+			continue
+		}
+		pm, _ := frame.Params.(map[string]any)
+		handlersWG.Add(1)
+		go func(id, method string, params map[string]any) {
+			defer handlersWG.Done()
+			ok, resPayload, errMsg, drop := onReq(method, params)
+			if drop {
+				_ = conn.Close()
+				return
+			}
+			resp := map[string]any{"type": "res", "id": id, "ok": ok}
+			if ok {
+				resp["payload"] = resPayload
+			} else {
+				resp["error"] = map[string]any{"code": "UNAVAILABLE", "message": errMsg}
+			}
+			raw, _ := json.Marshal(resp)
+			writeMu.Lock()
+			_ = writeServerWSFrame(conn, 0x1, raw)
+			writeMu.Unlock()
+		}(frame.ID, frame.Method, pm)
+	}
+}
+
+func TestGatewayRPCClientPoolsConnectionAndMultiplexesConcurrentCalls(t *testing.T) {
+	id, err := LoadOrCreateDeviceIdentity(filepath.Join(t.TempDir(), "device.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var dials atomic.Int32
+	var active atomic.Int32
+	var maxActive atomic.Int32
+	twoInFlight := make(chan struct{})
+	release := make(chan struct{})
+	var onceTwo sync.Once
+
+	rpc := NewGatewayRPCClient(GatewayRPCOptions{
+		URL:      "ws://pipe.local:18789",
+		Token:    "tok-pool",
+		Identity: &id,
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			dials.Add(1)
+			c, s := net.Pipe()
+			go serveConcurrentMockGatewayWS(s, func(method string, params map[string]any) (bool, any, string, bool) {
+				if method == "cron.list" {
+					cur := active.Add(1)
+					for {
+						prev := maxActive.Load()
+						if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+							break
+						}
+					}
+					if cur >= 2 {
+						onceTwo.Do(func() { close(twoInFlight) })
+					}
+					select {
+					case <-release:
+					case <-time.After(2 * time.Second):
+					}
+					active.Add(-1)
+					return true, map[string]any{"total": float64(3)}, "", false
+				}
+				return true, map[string]any{"ok": true}, "", false
+			})
+			return c, nil
+		},
+	})
+	defer func() { _ = rpc.Close() }()
+
+	if _, err := rpc.SecretsReload(context.Background()); err != nil {
+		t.Fatalf("first sequential RPC failed: %v", err)
+	}
+	if _, err := rpc.SecretsReload(context.Background()); err != nil {
+		t.Fatalf("second sequential RPC failed: %v", err)
+	}
+	if got := dials.Load(); got != 1 {
+		t.Fatalf("expected sequential RPCs to reuse 1 connection, got %d dials", got)
+	}
+
+	go func() {
+		select {
+		case <-twoInFlight:
+		case <-time.After(2 * time.Second):
+		}
+		close(release)
+	}()
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			n, err := rpc.CronJobCount(context.Background(), "octogee-alice-coach", true)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if n != 3 {
+				errs <- fmt.Errorf("unexpected total %d", n)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if got := dials.Load(); got != 1 {
+		t.Fatalf("expected concurrent RPCs to multiplex on 1 connection, got %d dials", got)
+	}
+	if got := maxActive.Load(); got < 2 {
+		t.Fatalf("expected >=2 concurrent in-flight RPCs on the shared socket, got %d", got)
+	}
+}
+
+func TestGatewayRPCClientReconnectsTransparentlyAfterDisconnect(t *testing.T) {
+	id, err := LoadOrCreateDeviceIdentity(filepath.Join(t.TempDir(), "device.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var dials atomic.Int32
+	var mu sync.Mutex
+	var serverConns []net.Conn
+
+	rpc := NewGatewayRPCClient(GatewayRPCOptions{
+		URL:      "ws://pipe.local:18789",
+		Token:    "tok-pool",
+		Identity: &id,
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			dialNum := dials.Add(1)
+			c, s := net.Pipe()
+			mu.Lock()
+			serverConns = append(serverConns, s)
+			mu.Unlock()
+			var reqCount atomic.Int32
+			go serveConcurrentMockGatewayWS(s, func(method string, params map[string]any) (bool, any, string, bool) {
+				n := reqCount.Add(1)
+				if dialNum == 2 && n == 2 {
+					return false, nil, "", true
+				}
+				if method == "secrets.reload" {
+					return true, map[string]any{"ok": true}, "", false
+				}
+				return false, nil, "app error", false
+			})
+			return c, nil
+		},
+	})
+
+	if _, err := rpc.SecretsReload(context.Background()); err != nil {
+		t.Fatalf("initial RPC failed: %v", err)
+	}
+	if got := dials.Load(); got != 1 {
+		t.Fatalf("expected 1 dial, got %d", got)
+	}
+
+	mu.Lock()
+	_ = serverConns[0].Close()
+	mu.Unlock()
+
+	if _, err := rpc.SecretsReload(context.Background()); err != nil {
+		t.Fatalf("RPC after idle disconnect failed: %v", err)
+	}
+	if got := dials.Load(); got != 2 {
+		t.Fatalf("expected reconnect after idle disconnect (2 dials), got %d", got)
+	}
+
+	if _, err := rpc.SecretsReload(context.Background()); err != nil {
+		t.Fatalf("RPC after mid-flight disconnect failed: %v", err)
+	}
+	if got := dials.Load(); got != 3 {
+		t.Fatalf("expected transparent retry after mid-flight disconnect (3 dials), got %d", got)
+	}
+
+	if _, err := rpc.SecretsReload(context.Background()); err != nil {
+		t.Fatalf("RPC reusing third connection failed: %v", err)
+	}
+	if got := dials.Load(); got != 3 {
+		t.Fatalf("expected reuse of third connection (3 dials), got %d", got)
+	}
+
+	if err := rpc.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	_, err = rpc.SecretsReload(context.Background())
+	var wire *OpenclawWireError
+	if !errors.As(err, &wire) || wire.Code != "connect-failed" {
+		t.Fatalf("expected connect-failed after Close, got %v", err)
+	}
+}
