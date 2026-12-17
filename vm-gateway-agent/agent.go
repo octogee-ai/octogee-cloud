@@ -41,6 +41,8 @@ type AgentFs interface {
 	Mkdir(path string) error
 	WriteFile(path, content string, mode os.FileMode) error
 	ReadFile(path string) (*string, error)
+	ReadDir(path string) ([]string, error)
+	Remove(path string) error
 	Chown(path string, uid, gid int) error
 	Chmod(path string, mode os.FileMode) error
 	DiskUsage(path string) (GatewayVmDiskSample, error)

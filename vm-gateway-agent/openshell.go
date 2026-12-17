@@ -116,6 +116,11 @@ var (
 		"/run/octogee-desktop-control",
 		"/run/octogee-desktop-vnc",
 		"/run/user",
+		"/srv/octogee/tokens",
+	}
+
+	openshellForbiddenExactOrChildPaths = []string{
+		"/etc/octogee-registry-credentials",
 	}
 
 	openshellForbiddenSandboxEnvKeys = []string{
@@ -364,6 +369,9 @@ func validateOpenShellHost(host, label string) (string, error) {
 	if trimmed == "" || hasWhitespace(trimmed) {
 		return "", fmt.Errorf("invalid %s host %q", label, host)
 	}
+	if strings.ContainsAny(trimmed, "[]") {
+		return "", fmt.Errorf("invalid %s host %q: bracketed IPv6 literals are not allowed; use bare IPv6 address", label, host)
+	}
 	lower := strings.TrimSuffix(strings.ToLower(trimmed), ".")
 	if lower == "" || lower == "*" || strings.Contains(lower, "*") {
 		return "", fmt.Errorf("invalid %s host %q: wildcard hosts are not allowed", label, host)
@@ -373,7 +381,10 @@ func validateOpenShellHost(host, label string) (string, error) {
 		strings.HasSuffix(lower, ".metadata.goog") {
 		return "", fmt.Errorf("forbidden %s host %q: VM metadata service must remain default-deny", label, host)
 	}
-	if addr, err := netip.ParseAddr(strings.Trim(lower, "[]")); err == nil {
+	if addr, err := netip.ParseAddr(lower); err == nil {
+		if addr.Zone() != "" {
+			return "", fmt.Errorf("invalid %s host %q: IPv6 zone identifiers are not allowed", label, host)
+		}
 		unmapped := addr.Unmap()
 		if unmapped.IsUnspecified() {
 			return "", fmt.Errorf("invalid %s host %q: unspecified address is not allowed", label, host)
@@ -457,7 +468,14 @@ func validateOpenShellBinaries(binaries []string, label string) ([]string, error
 	return out, nil
 }
 
-func validateOpenShellFilesystemPath(p, label string) (string, error) {
+func pathsOverlap(a, b string) bool {
+	if a == b || a == "/" || b == "/" {
+		return true
+	}
+	return strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
+}
+
+func validateOpenShellFilesystemPath(p, label string, writable bool) (string, error) {
 	checked, err := assertAbsolutePath(p, label)
 	if err != nil {
 		return "", err
@@ -469,9 +487,17 @@ func validateOpenShellFilesystemPath(p, label string) (string, error) {
 		}
 	}
 	for _, forbidden := range openshellForbiddenHostPathPrefixes {
-		if cleaned == forbidden || strings.HasPrefix(cleaned, forbidden+"/") {
-			return "", fmt.Errorf("forbidden %s %q: host secret/socket path must not be exposed inside sandbox", label, p)
+		if pathsOverlap(cleaned, forbidden) {
+			return "", fmt.Errorf("forbidden %s %q: overlaps restricted host path %q", label, p, forbidden)
 		}
+	}
+	for _, forbidden := range openshellForbiddenExactOrChildPaths {
+		if cleaned == forbidden || strings.HasPrefix(cleaned, forbidden+"/") {
+			return "", fmt.Errorf("forbidden %s %q: host secret path must not be exposed inside sandbox", label, p)
+		}
+	}
+	if writable && pathsOverlap(cleaned, "/etc") {
+		return "", fmt.Errorf("forbidden %s %q: /etc must not be writable inside sandbox", label, p)
 	}
 	if strings.HasSuffix(cleaned, "/tokens") || strings.Contains(cleaned, "/tokens/") {
 		return "", fmt.Errorf("forbidden %s %q: projected token directory must not be exposed inside sandbox", label, p)
@@ -506,6 +532,13 @@ func yamlQuote(s string) string {
 		return strconv.Quote(s)
 	}
 	return string(raw)
+}
+
+func yamlHostValue(host string) string {
+	if strings.Contains(host, ":") {
+		return yamlQuote(host)
+	}
+	return host
 }
 
 func yamlJSONList(items []string) string {
@@ -576,7 +609,7 @@ func renderOpenShellNetworkPolicyBlock(entry OpenShellNetworkPolicy) ([]string, 
 		"  " + key + ":",
 		"    name: " + yamlQuote(name),
 		"    endpoints:",
-		"      - host: " + host,
+		"      - host: " + yamlHostValue(host),
 		fmt.Sprintf("        port: %d", entry.Port),
 		"        protocol: " + protocol,
 		"        enforcement: enforce",
@@ -631,7 +664,7 @@ func RenderOpenShellPolicy(policy *OpenShellPolicyConfig) (string, error) {
 
 	ro := make([]string, 0, len(roInput))
 	for _, p := range roInput {
-		checked, err := validateOpenShellFilesystemPath(p, "readOnlyPath")
+		checked, err := validateOpenShellFilesystemPath(p, "readOnlyPath", false)
 		if err != nil {
 			return "", err
 		}
@@ -639,7 +672,7 @@ func RenderOpenShellPolicy(policy *OpenShellPolicyConfig) (string, error) {
 	}
 	rw := make([]string, 0, len(rwInput))
 	for _, p := range rwInput {
-		checked, err := validateOpenShellFilesystemPath(p, "readWritePath")
+		checked, err := validateOpenShellFilesystemPath(p, "readWritePath", true)
 		if err != nil {
 			return "", err
 		}
@@ -765,7 +798,7 @@ func RenderOpenShellProviderProfile(profile OpenShellProviderProfile) (string, e
 		"discovery:",
 		"  credentials: [" + credName + "]",
 		"endpoints:",
-		"  - host: " + host,
+		"  - host: " + yamlHostValue(host),
 		fmt.Sprintf("    port: %d", port),
 		"    protocol: rest",
 		"    enforcement: enforce",
@@ -1133,13 +1166,25 @@ func MaterializeOpenShellState(fs AgentFs, stateRoot string, cfg *GatewayVmOpenS
 
 	changed := false
 	policyHostPath := ""
+	managedPolicyPath := dir + "/" + OpenShellPolicyFilename
 	if artifacts.managedPolicy {
-		policyHostPath = dir + "/" + OpenShellPolicyFilename
+		policyHostPath = managedPolicyPath
 		wrote, err := writeRootReadableFileIfChanged(fs, policyHostPath, artifacts.policyYAML)
 		if err != nil {
 			return nil, err
 		}
 		changed = changed || wrote
+	} else {
+		existingPolicy, err := fs.ReadFile(managedPolicyPath)
+		if err != nil {
+			return nil, err
+		}
+		if existingPolicy != nil {
+			if err := fs.Remove(managedPolicyPath); err != nil {
+				return nil, err
+			}
+			changed = true
+		}
 	}
 
 	configHostPath := dir + "/" + OpenShellConfigFilename
@@ -1149,9 +1194,26 @@ func MaterializeOpenShellState(fs AgentFs, stateRoot string, cfg *GatewayVmOpenS
 	}
 	changed = changed || wroteConfig
 
+	providersDir := dir + "/" + OpenShellProvidersSubdir
+	wantedProfiles := make(map[string]bool, len(artifacts.providerProfiles))
+	for id := range artifacts.providerProfiles {
+		wantedProfiles[id+".yaml"] = true
+	}
+	existingProfiles, err := fs.ReadDir(providersDir)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range existingProfiles {
+		if !wantedProfiles[name] {
+			if err := fs.Remove(providersDir + "/" + name); err != nil {
+				return nil, err
+			}
+			changed = true
+		}
+	}
+
 	profileHostPaths := map[string]string{}
 	if len(artifacts.providerProfiles) > 0 {
-		providersDir := dir + "/" + OpenShellProvidersSubdir
 		if err := ensureRootReadableDir(fs, providersDir); err != nil {
 			return nil, err
 		}
@@ -1169,6 +1231,10 @@ func MaterializeOpenShellState(fs AgentFs, stateRoot string, cfg *GatewayVmOpenS
 			}
 			changed = changed || wrote
 			profileHostPaths[id] = p
+		}
+	} else if len(existingProfiles) > 0 {
+		if err := fs.Remove(providersDir); err != nil {
+			return nil, err
 		}
 	}
 

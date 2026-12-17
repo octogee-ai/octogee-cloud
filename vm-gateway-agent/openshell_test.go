@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -175,6 +177,30 @@ func TestRenderOpenShellPolicy(t *testing.T) {
 		}); err == nil {
 			t.Fatal("expected docker.sock path rejection")
 		}
+		for _, ancestor := range []string{"/", "/run", "/var", "/var/run", "/srv", "/srv/octogee"} {
+			if _, err := RenderOpenShellPolicy(&OpenShellPolicyConfig{
+				ReadOnlyPaths: []string{"/usr", ancestor},
+			}); err == nil {
+				t.Fatalf("expected forbidden host-path ancestor %q to be rejected in readOnlyPaths", ancestor)
+			}
+			if _, err := RenderOpenShellPolicy(&OpenShellPolicyConfig{
+				ReadWritePaths: []string{"/sandbox", ancestor},
+			}); err == nil {
+				t.Fatalf("expected forbidden host-path ancestor %q to be rejected in readWritePaths", ancestor)
+			}
+		}
+		for _, rwForbidden := range []string{"/etc", "/etc/octogee", "/etc/octogee-registry-credentials"} {
+			if _, err := RenderOpenShellPolicy(&OpenShellPolicyConfig{
+				ReadWritePaths: []string{"/sandbox", rwForbidden},
+			}); err == nil {
+				t.Fatalf("expected %q to be rejected in readWritePaths", rwForbidden)
+			}
+		}
+		if _, err := RenderOpenShellPolicy(&OpenShellPolicyConfig{
+			ReadOnlyPaths: []string{"/usr", "/etc/octogee-registry-credentials"},
+		}); err == nil {
+			t.Fatal("expected /etc/octogee-registry-credentials to be rejected in readOnlyPaths")
+		}
 		if _, err := RenderOpenShellPolicy(&OpenShellPolicyConfig{
 			NetworkPolicies: []OpenShellNetworkPolicy{
 				{Key: "bad", Host: "example.com", Port: 443, Binaries: nil},
@@ -229,6 +255,9 @@ func TestOpenShellBlocksMetadataAccess(t *testing.T) {
 		"2852039166",
 		"0xa9fea9fe",
 		"0251.0376.0251.0376",
+		"[2001:db8::1]",
+		"[::ffff:169.254.169.254]",
+		"fe80::1%eth0",
 	}
 	for _, host := range forbiddenHosts {
 		_, err := RenderOpenShellPolicy(&OpenShellPolicyConfig{
@@ -756,4 +785,186 @@ func TestAgentConvergeOnceWithOpenShell(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestOpenShellIPv6HostYAMLQuoting(t *testing.T) {
+	policyYAML, err := RenderOpenShellPolicy(&OpenShellPolicyConfig{
+		NetworkPolicies: []OpenShellNetworkPolicy{
+			{
+				Key:      "ipv6_api",
+				Host:     "2001:db8::1",
+				Port:     443,
+				Binaries: []string{"/usr/local/bin/node"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected bare IPv6 host to be accepted, got %v", err)
+	}
+	if !strings.Contains(policyYAML, `      - host: "2001:db8::1"`) {
+		t.Fatalf("expected bare IPv6 host to be YAML-quoted, got:\n%s", policyYAML)
+	}
+
+	providerYAML, err := RenderOpenShellProviderProfile(OpenShellProviderProfile{
+		ID:       "ipv6-prov",
+		EnvVar:   "IPV6_API_TOKEN",
+		Host:     "2001:db8::1",
+		Port:     443,
+		Binaries: []string{"/usr/local/bin/node"},
+	})
+	if err != nil {
+		t.Fatalf("expected bare IPv6 provider host to be accepted, got %v", err)
+	}
+	if !strings.Contains(providerYAML, `  - host: "2001:db8::1"`) {
+		t.Fatalf("expected bare IPv6 provider host to be YAML-quoted, got:\n%s", providerYAML)
+	}
+
+	if _, err := RenderOpenShellPolicy(&OpenShellPolicyConfig{
+		NetworkPolicies: []OpenShellNetworkPolicy{
+			{Key: "bad_v6", Host: "[2001:db8::1]", Port: 443, Binaries: []string{"/usr/local/bin/node"}},
+		},
+	}); err == nil {
+		t.Fatal("expected bracketed IPv6 host to be rejected")
+	}
+}
+
+func TestMaterializeOpenShellStatePrunesStalePolicyAndProviders(t *testing.T) {
+	afs := newFakeAgentFs(nil)
+
+	initial := &GatewayVmOpenShellConfig{
+		Backend:   OpenShellBackend,
+		Image:     "octogee-openshell-sandbox:local",
+		Workspace: "builder-bob",
+		Providers: []string{"staging-api", "billing-api"},
+		ProviderProfiles: []OpenShellProviderProfile{
+			{
+				ID:       "staging-api",
+				EnvVar:   "STAGING_API_TOKEN",
+				Host:     "host.openshell.internal",
+				Port:     4040,
+				Binaries: []string{"/usr/local/bin/node"},
+			},
+			{
+				ID:       "billing-api",
+				EnvVar:   "BILLING_API_TOKEN",
+				Host:     "billing.example.com",
+				Port:     443,
+				Binaries: []string{"/usr/local/bin/node"},
+			},
+		},
+		Policy: &OpenShellPolicyConfig{},
+	}
+
+	res1, err := MaterializeOpenShellState(afs, "/srv/octogee", initial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res1.Changed {
+		t.Fatal("expected initial materialization to report Changed=true")
+	}
+	for _, want := range []string{
+		"/srv/octogee/openshell/policy.yaml",
+		"/srv/octogee/openshell/openclaw-sandbox.json",
+		"/srv/octogee/openshell/providers/staging-api.yaml",
+		"/srv/octogee/openshell/providers/billing-api.yaml",
+	} {
+		if _, ok := afs.files[want]; !ok {
+			t.Fatalf("expected %s to exist after initial materialization", want)
+		}
+	}
+
+	// Revoke billing-api and switch from managed policy.yaml to external policyPath
+	updated := &GatewayVmOpenShellConfig{
+		Backend:    OpenShellBackend,
+		Image:      "octogee-openshell-sandbox:local",
+		Workspace:  "builder-bob",
+		PolicyPath: "/etc/octogee/custom-policy.yaml",
+		Providers:  []string{"staging-api"},
+		ProviderProfiles: []OpenShellProviderProfile{
+			initial.ProviderProfiles[0],
+		},
+	}
+
+	res2, err := MaterializeOpenShellState(afs, "/srv/octogee", updated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res2.Changed {
+		t.Fatal("expected stale file pruning to report Changed=true")
+	}
+	if _, exists := afs.files["/srv/octogee/openshell/policy.yaml"]; exists {
+		t.Fatal("expected stale managed policy.yaml to be deleted when switching to external policyPath")
+	}
+	if _, exists := afs.files["/srv/octogee/openshell/providers/billing-api.yaml"]; exists {
+		t.Fatal("expected revoked provider billing-api.yaml to be deleted")
+	}
+	if _, exists := afs.files["/srv/octogee/openshell/providers/staging-api.yaml"]; !exists {
+		t.Fatal("expected active provider staging-api.yaml to remain")
+	}
+
+	// Revoke all remaining providers -> last provider file and empty providers dir pruned
+	noProviders := &GatewayVmOpenShellConfig{
+		Backend:    OpenShellBackend,
+		Image:      "octogee-openshell-sandbox:local",
+		Workspace:  "builder-bob",
+		PolicyPath: "/etc/octogee/custom-policy.yaml",
+	}
+	res3, err := MaterializeOpenShellState(afs, "/srv/octogee", noProviders)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res3.Changed {
+		t.Fatal("expected removing last provider profile to report Changed=true")
+	}
+	if _, exists := afs.files["/srv/octogee/openshell/providers/staging-api.yaml"]; exists {
+		t.Fatal("expected revoked staging-api.yaml to be deleted")
+	}
+
+	// Idempotent re-run reports Changed=false
+	res4, err := MaterializeOpenShellState(afs, "/srv/octogee", noProviders)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res4.Changed {
+		t.Fatal("expected steady re-materialization to report Changed=false")
+	}
+}
+
+func TestOsAgentFsReadDirAndRemove(t *testing.T) {
+	dir := t.TempDir()
+	fs := osAgentFs{}
+
+	missing, err := fs.ReadDir(filepath.Join(dir, "does-not-exist"))
+	if err != nil || missing != nil {
+		t.Fatalf("ReadDir(missing) = (%v, %v), want (nil, nil)", missing, err)
+	}
+	if err := fs.Remove(filepath.Join(dir, "does-not-exist")); err != nil {
+		t.Fatalf("Remove(missing) = %v, want nil", err)
+	}
+
+	sub := filepath.Join(dir, "providers")
+	if err := fs.Mkdir(sub); err != nil {
+		t.Fatal(err)
+	}
+	f1 := filepath.Join(sub, "a.yaml")
+	f2 := filepath.Join(sub, "b.yaml")
+	if err := fs.WriteFile(f1, "id: a\n", 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.WriteFile(f2, "id: b\n", 0o644); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := fs.ReadDir(sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(entries, []string{"a.yaml", "b.yaml"}) {
+		t.Fatalf("ReadDir = %v, want [a.yaml b.yaml]", entries)
+	}
+	if err := fs.Remove(f1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(f1); !os.IsNotExist(err) {
+		t.Fatalf("expected %s to be removed, stat err=%v", f1, err)
+	}
 }
