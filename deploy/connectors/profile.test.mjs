@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { bindProject, containerOptions, docker } from "./start.mjs";
-import { profile } from "./profile.mjs";
+import { mergeOpenShellPluginEntry, profile } from "./profile.mjs";
 
 const env = {
   OPENAI_API_KEY: randomUUID(), OPENCLAW_GATEWAY_TOKEN: randomUUID(),
@@ -158,6 +158,124 @@ test("OCTOGEE_OPENSHELL_INFERENCE_MODE validates values and keeps custom provide
   assert.deepEqual(custom.config.plugins.allow, ["slack", "openshell"]);
   assert.equal(custom.config.cloudWorkers.requiredProfile, "openshell-native");
   assert.equal(custom.config.cloudWorkers.profiles["openshell-native"].settings.inference, "worker");
+});
+
+const SHARED_POLICY = "/etc/octogee/shared-policy.yaml";
+const SHARED_IMAGE = "example/shared:v1";
+const STAGING_PROVIDER = "staging-api";
+
+test("combined sandbox + worker mode unions providers, preserves sandbox settings, and rejects conflicts", () => {
+  const { OPENAI_API_KEY: _dropKey, ...keylessEnv } = env;
+  const combinedBase = {
+    ...keylessEnv,
+    OCTOGEE_SANDBOX_BACKEND: "openshell",
+    OCTOGEE_OPENSHELL_INFERENCE_MODE: "worker",
+    OCTOGEE_OPENSHELL_POLICY_PATH: SHARED_POLICY,
+    OCTOGEE_OPENSHELL_WORKSPACE: "shared-ws",
+    OCTOGEE_OPENSHELL_PROVIDERS: `${STAGING_PROVIDER}, model-broker`,
+  };
+
+  const defaultsCombined = profile("slack", combinedBase);
+  const openshellCfg = defaultsCombined.config.plugins.entries.openshell.config;
+  assert.equal(openshellCfg.from, "octogee-openshell-sandbox:local");
+  assert.equal(openshellCfg.workspace, "shared-ws");
+  assert.equal(openshellCfg.policy, SHARED_POLICY);
+  assert.deepEqual(openshellCfg.providers, [STAGING_PROVIDER, "model-broker"]);
+  assert.equal(openshellCfg.mode, "mirror");
+  assert.equal(openshellCfg.worker.model.provider, "openai");
+
+  const workerExplicitImg = profile("slack", {
+    ...combinedBase,
+    OCTOGEE_OPENSHELL_WORKER_IMAGE: "example/openclaw-worker:v2",
+  });
+  assert.equal(
+    workerExplicitImg.config.plugins.entries.openshell.config.from,
+    "example/openclaw-worker:v2",
+  );
+
+  const sharedExplicitImg = profile("slack", {
+    ...combinedBase,
+    OCTOGEE_OPENSHELL_IMAGE: SHARED_IMAGE,
+    OCTOGEE_OPENSHELL_WORKER_IMAGE: SHARED_IMAGE,
+  });
+  assert.equal(sharedExplicitImg.config.plugins.entries.openshell.config.from, SHARED_IMAGE);
+
+  assert.throws(
+    () =>
+      profile("slack", {
+        ...combinedBase,
+        OCTOGEE_OPENSHELL_IMAGE: "example/sandbox:v1",
+        OCTOGEE_OPENSHELL_WORKER_IMAGE: "example/worker:v2",
+      }),
+    /Conflicting OpenShell plugin config for "from"/,
+  );
+
+  const sandboxEntry = {
+    pluginEntry: {
+      enabled: true,
+      config: {
+        from: SHARED_IMAGE,
+        mode: "mirror",
+        workspace: "shared-ws",
+        policy: SHARED_POLICY,
+        providers: [STAGING_PROVIDER, "shared-provider"],
+        autoProviders: false,
+      },
+    },
+  };
+  const workerEntry = {
+    pluginEntry: {
+      enabled: true,
+      config: {
+        from: SHARED_IMAGE,
+        workspace: "shared-ws",
+        policy: SHARED_POLICY,
+        providers: ["shared-provider", "model-broker"],
+        autoProviders: false,
+        gatewayEndpoint: "https://127.0.0.1:8080",
+        worker: { stateDir: "/sandbox/.openclaw-node" },
+      },
+    },
+  };
+
+  const merged = mergeOpenShellPluginEntry(sandboxEntry, workerEntry);
+  assert.deepEqual(merged.config.providers, [STAGING_PROVIDER, "shared-provider", "model-broker"]);
+  assert.equal(merged.config.from, SHARED_IMAGE);
+  assert.equal(merged.config.workspace, "shared-ws");
+  assert.equal(merged.config.policy, SHARED_POLICY);
+  assert.equal(merged.config.gatewayEndpoint, "https://127.0.0.1:8080");
+  assert.deepEqual(merged.config.worker, { stateDir: "/sandbox/.openclaw-node" });
+
+  assert.throws(
+    () =>
+      mergeOpenShellPluginEntry(sandboxEntry, {
+        pluginEntry: {
+          enabled: true,
+          config: { ...workerEntry.pluginEntry.config, workspace: "other-ws" },
+        },
+      }),
+    /Conflicting OpenShell plugin config for "workspace"/,
+  );
+  assert.throws(
+    () =>
+      mergeOpenShellPluginEntry(sandboxEntry, {
+        pluginEntry: {
+          enabled: true,
+          config: { ...workerEntry.pluginEntry.config, policy: "/etc/octogee/other.yaml" },
+        },
+      }),
+    /Conflicting OpenShell plugin config for "policy"/,
+  );
+  assert.throws(
+    () =>
+      mergeOpenShellPluginEntry(sandboxEntry, {
+        pluginEntry: {
+          enabled: true,
+          config: { ...workerEntry.pluginEntry.config, from: "example/other:v2" },
+        },
+      }),
+    /Conflicting OpenShell plugin config for "from"/,
+  );
 });
 
 test("the first binding wins and reading an existing binding never follows a link", t => {

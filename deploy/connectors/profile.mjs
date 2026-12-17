@@ -46,17 +46,55 @@ function resolveModelAndSecrets(spec, env, workerCfg) {
   };
 }
 
-function mergeOpenShellPluginEntry(sandboxCfg, workerCfg) {
-  if (sandboxCfg && workerCfg) {
-    return {
-      enabled: true,
-      config: {
-        ...sandboxCfg.pluginEntry.config,
-        ...workerCfg.pluginEntry.config,
-      },
-    };
+function assertCompatibleField(field, sandboxVal, workerVal) {
+  if (sandboxVal && workerVal && sandboxVal !== workerVal) {
+    throw new Error(
+      `Conflicting OpenShell plugin config for "${field}": sandbox "${sandboxVal}" vs worker "${workerVal}".`,
+    );
   }
-  return (workerCfg || sandboxCfg)?.pluginEntry || null;
+  return sandboxVal || workerVal;
+}
+
+function resolveMergedImage(sandboxFrom, workerFrom, env) {
+  if (!sandboxFrom || !workerFrom || sandboxFrom === workerFrom) {
+    return sandboxFrom || workerFrom;
+  }
+  const hasSandboxImage = Boolean(env?.OCTOGEE_OPENSHELL_IMAGE?.trim());
+  const hasWorkerImage = Boolean(env?.OCTOGEE_OPENSHELL_WORKER_IMAGE?.trim());
+  if (hasWorkerImage && !hasSandboxImage) {
+    return workerFrom;
+  }
+  if (!hasSandboxImage && !hasWorkerImage && env) {
+    return sandboxFrom;
+  }
+  throw new Error(
+    `Conflicting OpenShell plugin config for "from": sandbox "${sandboxFrom}" vs worker "${workerFrom}". Set a single shared image when combining sandbox and worker modes.`,
+  );
+}
+
+export function mergeOpenShellPluginEntry(sandboxCfg, workerCfg, env) {
+  if (!sandboxCfg || !workerCfg) {
+    return (workerCfg || sandboxCfg)?.pluginEntry || null;
+  }
+  const sandbox = sandboxCfg.pluginEntry.config;
+  const worker = workerCfg.pluginEntry.config;
+  const gateway = assertCompatibleField("gateway", sandbox.gateway, worker.gateway);
+  const merged = {
+    ...sandbox,
+    from: resolveMergedImage(sandbox.from, worker.from, env),
+    workspace: assertCompatibleField("workspace", sandbox.workspace, worker.workspace),
+    policy: assertCompatibleField("policy", sandbox.policy, worker.policy),
+    providers: [...new Set([...(sandbox.providers || []), ...(worker.providers || [])])],
+    autoProviders: false,
+    worker: worker.worker,
+  };
+  if (gateway) {
+    merged.gateway = gateway;
+  }
+  if (worker.gatewayEndpoint) {
+    merged.gatewayEndpoint = worker.gatewayEndpoint;
+  }
+  return { enabled: true, config: merged };
 }
 
 export function profile(target, env) {
@@ -72,7 +110,7 @@ export function profile(target, env) {
   const pluginPaths = ["/opt/octogee/node_modules/@openclaw/" + spec.plugin];
   const pluginAllow = modelPlugin ? [spec.plugin, modelPlugin] : [spec.plugin];
   const pluginEntries = { ...plugins.entries };
-  const openshellPluginEntry = mergeOpenShellPluginEntry(sandboxCfg, workerCfg);
+  const openshellPluginEntry = mergeOpenShellPluginEntry(sandboxCfg, workerCfg, env);
   if (openshellPluginEntry) {
     pluginPaths.push("/opt/octogee/node_modules/@openclaw/openshell-sandbox");
     pluginAllow.push("openshell");
