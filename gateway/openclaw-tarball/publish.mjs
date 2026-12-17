@@ -5,12 +5,21 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { pathToFileURL, fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { releaseAssets } from "./fetch-release.mjs";
-import { refreshModelCatalog } from "../../shared/refresh-model-catalog.mjs";
 
 const execFileAsync = promisify(execFile);
+const refreshCatalogScript = fileURLToPath(new URL("../../shared/refresh-model-catalog.mjs", import.meta.url));
+
+function defaultRefreshCatalog({ openclawCheckout, today }) {
+  const stdout = execFileSync(
+    process.execPath,
+    [refreshCatalogScript, "--json", `--openclaw-checkout=${openclawCheckout}`, `--today=${today}`],
+    { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "inherit"] },
+  );
+  return JSON.parse(stdout);
+}
 
 export const BUCKET = "gs://octogee-openclaw-fork";
 export const RELEASE_REPOSITORY = "ceckert/openclaw";
@@ -145,7 +154,7 @@ export async function publishBuild(options, {
   runAsync,
   download,
   writePin = pin => writeFileSync(pinFile, `${JSON.stringify(pin, null, 2)}\n`),
-  refreshCatalog = refreshModelCatalog,
+  refreshCatalog = defaultRefreshCatalog,
 }) {
   for (const key of ["checkout", "root", "mattermost"]) if (typeof options[key] !== "string" || !options[key]) throw new Error(`--${key} is required`);
   const checkout = resolve(options.checkout);
@@ -171,9 +180,16 @@ export async function publishBuild(options, {
     const mirror = await mirrorRelease({ repository, tag, sourceSha, objects, date }, run, scratch, download);
     const pin = pinFor({ sourceSha, objects, repository, tag });
     writePin(pin);
-    const modelCatalog = options["skip-model-catalog"]
-      ? { skipped: true }
-      : await refreshCatalog({ openclawCheckout: checkout, today: date });
+    let modelCatalog;
+    if (options["skip-model-catalog"]) {
+      modelCatalog = { skipped: true };
+    } else {
+      try {
+        modelCatalog = await refreshCatalog({ openclawCheckout: checkout, today: date });
+      } catch (error) {
+        modelCatalog = { error: error instanceof Error ? error.message : String(error) };
+      }
+    }
     return { sourceSha, pin, objects: objects.map(({ file: _file, ...object }) => object), mirror, evidence: evidenceTable(objects), modelCatalog };
   } finally {
     rmSync(scratch, { recursive: true, force: true });

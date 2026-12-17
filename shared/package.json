@@ -290,6 +290,10 @@
       "types": "./dist/server/agent-control-signatures.d.ts",
       "default": "./dist/server/agent-control-signatures.js"
     },
+    "./server/model-catalog-sync": {
+      "types": "./dist/server/model-catalog-sync.d.ts",
+      "default": "./dist/server/model-catalog-sync.js"
+    },
     "./types/native-mobile": {
       "types": "./dist/types/native-mobile.d.ts",
       "default": "./dist/types/native-mobile.js"
@@ -513,6 +517,9 @@
       ],
       "server/agent-control-signatures": [
         "dist/server/agent-control-signatures.d.ts"
+      ],
+      "server/model-catalog-sync": [
+        "dist/server/model-catalog-sync.d.ts"
       ],
       "types/agent-store-cells": [
         "dist/types/agent-store-cells.d.ts"

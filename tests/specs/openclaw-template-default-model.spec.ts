@@ -7,13 +7,16 @@ import {
   modelRefForCatalogEntry,
 } from "@octogee/shared/types/agent-models";
 
-import { MODEL_CATALOG, VERTEX_MODEL_CATALOG } from "@octogee/shared/types/model-catalog";
-import { OPENROUTER_MODEL_CATALOG } from "../../shared/types/openrouter-model-catalog.generated";
+import {
+  MODEL_CATALOG,
+  OPENROUTER_MODEL_CATALOG,
+  VERTEX_MODEL_CATALOG,
+} from "@octogee/shared/types/model-catalog";
 import {
   renderBrokerOpenRouterGo,
   renderCoreCatalogJson,
   renderPrebootOpenRouterGo,
-} from "../../shared/refresh-model-catalog.mjs";
+} from "@octogee/shared/server/model-catalog-sync";
 
 const repoRoot = path.resolve(__dirname, "../..");
 const DEFAULT_MODEL_REF = "platform-openrouter/z-ai/glm-5.2";

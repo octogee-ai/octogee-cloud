@@ -13,6 +13,7 @@ export {
   META_MODEL_ENTRY,
   projectOpenRouterCatalogEntries,
   VERTEX_MODEL_CATALOG,
+  OPENROUTER_MODEL_CATALOG,
 };
 
 export const MODEL_CATALOG_PROVIDERS = ["anthropic", "openrouter", "openai", "vertex", "meta"] as const;

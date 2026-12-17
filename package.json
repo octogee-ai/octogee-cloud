@@ -11,7 +11,7 @@
     "typecheck": "pnpm run build:libs && pnpm -r --filter '!./gateway/extensions/platform/*' --if-present typecheck",
     "test": "pnpm run build:libs && pnpm -r --if-present test",
     "lint": "eslint . --max-warnings=0",
-    "refresh:models": "node shared/refresh-model-catalog.mjs"
+    "refresh:models": "pnpm --filter @octogee/shared build && node shared/refresh-model-catalog.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

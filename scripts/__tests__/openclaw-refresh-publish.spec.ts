@@ -7,7 +7,7 @@ import {
   CATALOG_OUTPUT_PATHS,
   findUntrackedOpenClawDirectModels,
   refreshModelCatalog,
-} from "../../shared/refresh-model-catalog.mjs";
+} from "@octogee/shared/server/model-catalog-sync";
 import {
   BUCKET, checkBuiltSource, evidenceTable, objectName, pinFor, publishBuild, publishObject,
 } from "../../gateway/openclaw-tarball/publish.mjs";
@@ -234,6 +234,32 @@ describe("write-once package publication", () => {
     );
     expect(refreshCatalog).not.toHaveBeenCalled();
     expect(result.modelCatalog).toEqual({ skipped: true });
+  });
+
+  it("preserves release evidence and pin if model catalog refresh fails", async () => {
+    const checkout = temp();
+    mkdirSync(join(checkout, "dist"));
+    writeFileSync(join(checkout, "dist/build-info.json"), JSON.stringify({ commit: sha("a") }));
+    const root = join(checkout, "root.tgz"), mattermost = join(checkout, "mm.tgz");
+    writeFileSync(root, "root bytes");
+    writeFileSync(mattermost, "mattermost bytes");
+    const cloud = fakeCloud();
+    const run = vi.fn((command: string, args: string[]) => {
+      if (command === "git") return args.includes("rev-parse") ? `${sha("a")}\n` : "";
+      if (command === "tar") return args.at(-1) === "package/package.json" ? JSON.stringify({ version: "2026.12.1" }) : JSON.stringify({ commit: sha("a") });
+      return cloud.run(command, args);
+    });
+    const download = vi.fn(async (url: string) => Buffer.from(url.endsWith(objectName("root", digest("root bytes"))) ? "root bytes" : "mattermost bytes"));
+    const refreshCatalog = vi.fn(async () => {
+      throw new Error("OpenRouter models returned HTTP 503");
+    });
+    const result = await publishBuild(
+      { checkout, root, mattermost, "release-tag": "gateway-aaaaaaaaaaaa-20261208" },
+      { run, download, writePin: vi.fn(), refreshCatalog },
+    );
+    expect(result.evidence).toBe(evidenceTable(result.objects));
+    expect(result.objects.map(object => object.outcome)).toEqual(["created", "created"]);
+    expect(result.modelCatalog).toEqual({ error: "OpenRouter models returned HTTP 503" });
   });
 
   it("refreshes TS and all Go model catalog mirrors together and reports untracked OpenClaw direct models", async () => {
