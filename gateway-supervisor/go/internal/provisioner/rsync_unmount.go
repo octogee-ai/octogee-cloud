@@ -113,7 +113,7 @@ func (m *MigrationHTTPState) unmountSource(ctx context.Context, slug, migration 
 		return false, err
 	}
 	retired := retirement{IdentityCustody: source}
-	if receipt := m.verifiedExports[slug]; !l.Isolated && receipt.custody.Equal(source) {
+	if receipt, ok := m.getVerifiedExport(slug); ok && !l.Isolated && receipt.custody.Equal(source) {
 		retired.Agents = receipt.exported
 		for id, agent := range retired.Agents {
 			path := filepath.Join(m.OpenClawDir, "agents", id)

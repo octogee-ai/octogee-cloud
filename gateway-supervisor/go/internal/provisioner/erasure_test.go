@@ -80,7 +80,7 @@ func TestSharedErasure(t *testing.T) {
 			want := 400
 			switch mode {
 			case "busy":
-				m.receiving = &rsyncImportSession{}
+				m.setReceiving("alice", &rsyncImportSession{})
 				want = 409
 			case "wrong-pod":
 				coverage["podUid"] = "stale"

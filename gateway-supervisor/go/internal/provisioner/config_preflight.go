@@ -311,6 +311,10 @@ func (p configPreflight) run(ctx context.Context) (map[string]any, error) {
 	if p.kind == "sharedSource" {
 		return p.attestSharedSource()
 	}
+	if err := p.m.lockConfig(ctx); err != nil {
+		return nil, err
+	}
+	defer p.m.unlockConfig()
 	if err := p.check(); err != nil {
 		return nil, err
 	}
