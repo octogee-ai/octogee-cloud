@@ -81,6 +81,10 @@ class OpenShellInstallerHookTests(unittest.TestCase):
             sha256sum.write_text(MOCK_SHA256SUM)
             sha256sum.chmod(0o755)
 
+            systemctl = bin_dir / 'systemctl'
+            systemctl.write_text('#!/bin/bash\nprintf "%s\\n" "$*" >> "$SYSTEMCTL_CALLS"\n')
+            systemctl.chmod(0o755)
+
             script = (
                 'set -euo pipefail\n'
                 'log() { printf "%s\\n" "$*"; }\n'
@@ -99,48 +103,53 @@ class OpenShellInstallerHookTests(unittest.TestCase):
                 **os.environ,
                 'PATH': f'{bin_dir}:{os.environ["PATH"]}',
                 'CURL_CALLS': str(root / 'curl-calls'),
+                'SYSTEMCTL_CALLS': str(root / 'systemctl-calls'),
                 'SERVED_DIR': str(served_dir),
             }
-            for key in ('OPENSHELL_VERSION', 'OPENSHELL_ARCH', 'OPENSHELL_SHA256', 'OPENSHELL_GATEWAY_SHA256', 'OPENSHELL_TARBALL_URL', 'OPENSHELL_GATEWAY_TARBALL_URL'):
+            for key in ('BASE_ONLY', 'OPENSHELL_VERSION', 'OPENSHELL_ARCH', 'OPENSHELL_SHA256', 'OPENSHELL_GATEWAY_SHA256', 'OPENSHELL_TARBALL_URL', 'OPENSHELL_GATEWAY_TARBALL_URL'):
                 env.pop(key, None)
             if env_overrides:
                 env.update(env_overrides)
             result = subprocess.run(['bash', '-c', script], env=env, capture_output=True, text=True, timeout=10)
             calls = (root / 'curl-calls').read_text().splitlines() if (root / 'curl-calls').exists() else []
+            systemctl_calls = (root / 'systemctl-calls').read_text().splitlines() if (root / 'systemctl-calls').exists() else []
             installed = sorted(p.name for p in install_dir.iterdir()) if install_dir.exists() else []
-            return result, calls, installed
+            return result, calls, installed, systemctl_calls
 
     def test_skips_when_sha256_pin_is_unset_without_downloading(self):
-        result, calls, installed = self.run_installer()
+        result, calls, installed, systemctl_calls = self.run_installer()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('skipped (set OPENSHELL_SHA256', result.stdout)
         self.assertEqual(calls, [])
         self.assertEqual(installed, [])
+        self.assertEqual(systemctl_calls, [])
 
     def test_refuses_non_hex_or_placeholder_sha256_before_downloading(self):
         for bad in ('TODO', 'REPLACE_ME', 'A' * 64, '0' * 63, 'g' * 64):
             with self.subTest(sha256=bad):
-                result, calls, installed = self.run_installer({'OPENSHELL_SHA256': bad})
+                result, calls, installed, systemctl_calls = self.run_installer({'OPENSHELL_SHA256': bad})
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('64-character lowercase hex SHA-256', result.stderr)
                 self.assertEqual(calls, [])
                 self.assertEqual(installed, [])
+                self.assertEqual(systemctl_calls, [])
 
     def test_refuses_tampered_tarball_without_installing(self):
         good = make_tarball({'openshell': b'#!/bin/sh\necho "openshell 0.1.11"\n'})
         tampered = make_tarball({'openshell': b'#!/bin/sh\necho "evil"\n'})
-        result, calls, installed = self.run_installer(
+        result, calls, installed, systemctl_calls = self.run_installer(
             {'OPENSHELL_SHA256': hashlib.sha256(good).hexdigest()},
             served_files={'openshell-x86_64-unknown-linux-musl.tar.gz': tampered},
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(len(calls), 1)
         self.assertEqual(installed, [])
+        self.assertEqual(systemctl_calls, [])
 
     def test_verifies_and_installs_pinned_openshell_and_gateway_tarballs(self):
         cli_tgz = make_tarball({'openshell-0.1.11/openshell': b'#!/bin/sh\necho "openshell 0.1.11"\n'})
         gw_tgz = make_tarball({'openshell-gateway': b'#!/bin/sh\necho "openshell-gateway 0.1.11"\n'})
-        result, calls, installed = self.run_installer(
+        result, calls, installed, systemctl_calls = self.run_installer(
             {
                 'OPENSHELL_SHA256': hashlib.sha256(cli_tgz).hexdigest(),
                 'OPENSHELL_GATEWAY_SHA256': hashlib.sha256(gw_tgz).hexdigest(),
@@ -153,6 +162,21 @@ class OpenShellInstallerHookTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(len(calls), 2)
         self.assertEqual(installed, ['openshell', 'openshell-gateway'])
+        self.assertEqual(systemctl_calls, ['enable octo-openshell-gateway.service'])
+
+    def test_base_only_defers_enabling_openshell_service_until_preload_seal(self):
+        cli_tgz = make_tarball({'openshell': b'#!/bin/sh\necho "openshell 0.1.11"\n'})
+        result, calls, installed, systemctl_calls = self.run_installer(
+            {
+                'BASE_ONLY': '1',
+                'OPENSHELL_SHA256': hashlib.sha256(cli_tgz).hexdigest(),
+            },
+            served_files={'openshell-x86_64-unknown-linux-musl.tar.gz': cli_tgz},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(installed, ['openshell'])
+        self.assertEqual(systemctl_calls, [])
 
 
 class OpenShellSystemdAndWrapperTests(unittest.TestCase):
@@ -170,9 +194,15 @@ class OpenShellSystemdAndWrapperTests(unittest.TestCase):
         self.assertNotIn('/home/octo', unit)
         self.assertTrue(os.access(WRAPPER, os.X_OK))
 
-        # Disabled/opt-in by default: not enabled in customize.sh or build.sh
-        self.assertNotIn('octo-openshell-gateway.service', BUILD.read_text())
-        for line in CUSTOMIZE.read_text().splitlines():
+        # Disabled/opt-in unless OpenShell is installed: never unconditionally enabled
+        # outside install_openshell(), and install_openshell runs after rootfs overlay copy.
+        customize_text = CUSTOMIZE.read_text()
+        self.assertLess(
+            customize_text.index('cp -R --no-preserve=all "$HERE/rootfs/." /'),
+            customize_text.rindex('\ninstall_openshell\n'),
+        )
+        outside_install = customize_text.split('install_openshell() {', 1)[0] + customize_text.split('\nlog "packages from the Arch Linux Archive snapshot', 1)[1]
+        for line in outside_install.splitlines():
             if 'systemctl enable' in line:
                 self.assertNotIn('octo-openshell-gateway.service', line)
 

@@ -142,6 +142,9 @@ install_openshell() {
     log "openshell-gateway ${OPENSHELL_VERSION} (${OPENSHELL_ARCH} tarball)"
     install_openshell_tarball "OPENSHELL_GATEWAY_SHA256" "$OPENSHELL_GATEWAY_TARBALL_URL" "$OPENSHELL_GATEWAY_SHA256" "openshell-gateway" "$OPENSHELL_INSTALL_DIR"
   fi
+  if [[ "${BASE_ONLY:-0}" != 1 ]]; then
+    systemctl enable octo-openshell-gateway.service
+  fi
 }
 
 log "packages from the Arch Linux Archive snapshot ${ARCH_SNAPSHOT}"
@@ -198,8 +201,6 @@ tar -xzf /tmp/novnc.tgz -C /opt/novnc --strip-components=1
 rm -f /tmp/novnc.tgz
 pip install --quiet --break-system-packages --no-cache-dir "websockify==${WEBSOCKIFY_VERSION}"
 
-install_openshell
-
 log "desktop session files"
 configure_omarchy_suspend_lock /usr/bin/omarchy-system-sleep-lock
 cp -R --no-preserve=all "$HERE/desktop-rootfs/." /
@@ -211,6 +212,8 @@ install -d -o root -g root -m 0700 /var/lib/octogee/openshell
 chmod 0440 /etc/sudoers.d/octo-desktop
 rm -f /etc/sudoers.d/zz-octo-nopasswd /etc/sudoers.d/zz-octo-build
 visudo -cf /etc/sudoers.d/octo-desktop >/dev/null
+
+install_openshell
 
 log "SSH authentication"
 usermod --password '!' root

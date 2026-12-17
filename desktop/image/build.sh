@@ -278,6 +278,9 @@ for dropin in docker.service.d/10-octogee-home.conf sshd.service.d/10-octogee-ho
 done
 rm -rf /usr/share/octogee-image-stage
 systemctl enable octo-grow-root.service octo-limine-enroll.service octo-home-disk.service octo-home-migrate.service octo-seatd.service octo-desktop.service octo-desktop-lifecycle.service octo-gateway-agent.service
+if [ -x /usr/local/bin/openshell ] || [ -x /usr/local/bin/openshell-gateway ]; then
+  systemctl enable octo-openshell-gateway.service
+fi
 printf '%s\n' "$IMAGE_NAME" > /etc/octogee-computer-image
 printf 'OMARCHY_ISO_VERSION=%s\nOMARCHY_VERSION=%s\nIMAGE_NAME=%s\n' "$OMARCHY_VERSION" "$INSTALLED_OMARCHY" "$IMAGE_NAME" > /etc/octogee-computer.env
 systemctl stop docker.service docker.socket >/dev/null 2>&1 || true
