@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -258,7 +259,16 @@ func handleSharedPoolAdd(deps *ServerDeps) http.HandlerFunc {
 }
 
 func handleSharedPoolDesiredStatus(deps *ServerDeps) http.HandlerFunc {
-	transitions := map[string]string{"begin-drain": "draining", "cancel-drain": "running"}
+	type statusTransition struct {
+		from []string
+		to   string
+	}
+	transitions := map[string]statusTransition{
+		"begin-drain":           {from: []string{"running"}, to: "draining"},
+		"resume-member":         {from: []string{"draining"}, to: "running"},
+		"supersede-replacement": {from: []string{"running", "draining"}, to: "running"},
+		"cancel-drain":          {from: []string{"draining"}, to: "running"},
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		gwID := r.PathValue("id")
@@ -268,11 +278,12 @@ func handleSharedPoolDesiredStatus(deps *ServerDeps) http.HandlerFunc {
 			return
 		}
 		decision, _ := body["decision"].(string)
-		toStatus, ok := transitions[decision]
+		transition, ok := transitions[decision]
 		if !ok {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "decision must be one of begin-drain, cancel-drain"})
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "decision must be one of begin-drain, resume-member, supersede-replacement"})
 			return
 		}
+		toStatus := transition.to
 		expUpdatedAt, okExp := parseJSONNumberInt64(body["expectedUpdatedAt"])
 		if !okExp {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "expectedUpdatedAt is required"})
@@ -309,8 +320,8 @@ func handleSharedPoolDesiredStatus(deps *ServerDeps) http.HandlerFunc {
 					return &HTTPRefusalError{Status: http.StatusConflict, Body: map[string]any{"error": fmt.Sprintf("gateway %s changed since it was read", gwID)}}
 				}
 				fromStatus = root.DesiredStatus
-				if !(fromStatus == "running" && toStatus == "draining" || fromStatus == "draining" && toStatus == "running") {
-					return &HTTPRefusalError{Status: http.StatusConflict, Body: map[string]any{"error": "gateway status changed"}}
+				if !slices.Contains(transition.from, fromStatus) {
+					return &HTTPRefusalError{Status: http.StatusConflict, Body: map[string]any{"error": fmt.Sprintf("gateway %s is %s; %s needs %s", gwID, fromStatus, decision, strings.Join(transition.from, " or "))}}
 				}
 				if err := checkAssignmentCount(ctx, tx, gwID, body); err != nil {
 					return err
@@ -318,7 +329,7 @@ func handleSharedPoolDesiredStatus(deps *ServerDeps) http.HandlerFunc {
 				if err := refuseStatusDuringMove(ctx, tx, gwID, toStatus); err != nil {
 					return err
 				}
-				if decision == "cancel-drain" {
+				if decision != "begin-drain" {
 					if err := protectNativeReturn(ctx, tx, gwID, "sourceGatewayId"); err != nil {
 						return err
 					}
@@ -335,9 +346,10 @@ func handleSharedPoolDesiredStatus(deps *ServerDeps) http.HandlerFunc {
 				}
 				if err := tx.Journal.CreateOperation(ctx, map[string]any{
 					"id": opID, "kind": "scale-shared-member", "status": "succeeded", "origin": "automatic",
-					"createdBy": scalerCreator, "createdAt": atMs, "startedAt": atMs, "completedAt": atMs, "gatewayId": gwID,
-					"input": map[string]any{"source": scalerSource, "gatewayId": gwID, "fromDesiredStatus": fromStatus, "toDesiredStatus": toStatus, "decision": decision},
-					"steps": []any{},
+					"createdBy": scalerCreator, "createdAt": atMs, "startedAt": atMs, "completedAt": atMs, "lastProgressAt": atMs, "gatewayId": gwID,
+					"input":  map[string]any{"source": scalerSource, "gatewayId": gwID, "fromDesiredStatus": fromStatus, "toDesiredStatus": toStatus, "decision": decision},
+					"output": map[string]any{"desiredStatus": toStatus},
+					"steps":  []any{},
 				}); err != nil {
 					return err
 				}

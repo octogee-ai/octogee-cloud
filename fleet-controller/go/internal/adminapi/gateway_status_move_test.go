@@ -77,6 +77,13 @@ func TestPostgresGatewayStatusChangeRefusedDuringMove(t *testing.T) {
 	}
 	scale("shared-a", "begin-drain", 200)
 	scale("shared-a", "cancel-drain", 200)
+	scale("shared-a", "begin-drain", 200)
+	scale("shared-a", "resume-member", 200)
+	scale("shared-a", "resume-member", 409)
+	scale("shared-a", "begin-drain", 200)
+	scale("shared-a", "supersede-replacement", 200)
+	scale("shared-a", "supersede-replacement", 200)
+	scale("shared-a", "invalid-decision", 400)
 	send("PATCH", "/gateways/shared-a", `{"desiredStatus":"draining"}`, 202)
 	send("PATCH", "/gateways/shared-a", `{"desiredStatus":"running"}`, 202)
 
