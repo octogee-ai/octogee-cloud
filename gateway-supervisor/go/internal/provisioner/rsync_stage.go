@@ -177,13 +177,6 @@ func (m *MigrationHTTPState) installReceived(ctx context.Context, s *rsyncImport
 	return nil
 }
 
-type seededFile struct {
-	src, dst string
-	dev, ino uint64
-	mode     fs.FileMode
-	mtime    time.Time
-}
-
 func isStageRuntimeMarker(rel string) bool {
 	switch filepath.ToSlash(rel) {
 	case MountedMarkerFile, MigratingInPinFile, ".mounted", ".migrating-in.json":
@@ -236,21 +229,16 @@ func (m *MigrationHTTPState) finalStageBasis(scope transferScope) (string, []str
 	return "", nil
 }
 
-func (m *MigrationHTTPState) seedFinalStage(scope transferScope) (string, []seededFile, bool) {
+func (m *MigrationHTTPState) seedFinalStage(scope transferScope, stage string) bool {
 	root, rels := m.finalStageBasis(scope)
 	if len(rels) == 0 {
-		return "", nil, false
+		return false
 	}
-	stage, err := os.MkdirTemp(root, ".migration-stage-")
-	if err != nil {
-		return "", nil, false
-	}
-	var seeded []seededFile
+	buf := make([]byte, 128*1024)
 	for _, rel := range rels {
 		srcRoot := filepath.Join(root, rel)
 		if err := runtimerestore.AssertUserStorePath(root, srcRoot); err != nil {
-			_ = os.RemoveAll(stage)
-			return "", nil, false
+			return false
 		}
 		dstRoot := filepath.Join(stage, rel)
 		isCustomer := strings.HasPrefix(filepath.ToSlash(rel), "customers/")
@@ -272,114 +260,35 @@ func (m *MigrationHTTPState) seedFinalStage(scope transferScope) (string, []seed
 			if d.IsDir() {
 				return os.MkdirAll(dstPath, 0700)
 			}
-			info, err := os.Lstat(path)
-			if err != nil || !info.Mode().IsRegular() {
-				return errRefuseStage
-			}
-			stat, ok := info.Sys().(*syscall.Stat_t)
-			if !ok || stat.Ino == 0 {
-				return errRefuseStage
-			}
-			if err := os.Link(path, dstPath); err != nil {
-				return err
-			}
-			seeded = append(seeded, seededFile{
-				src:   path,
-				dst:   dstPath,
-				dev:   uint64(stat.Dev),
-				ino:   stat.Ino,
-				mode:  info.Mode().Perm(),
-				mtime: info.ModTime(),
-			})
-			return nil
+			return copyStageBasisFile(path, dstPath, buf)
 		})
 		if err != nil {
-			_ = os.RemoveAll(stage)
-			return "", nil, false
+			return false
 		}
 	}
-	return stage, seeded, true
+	return true
 }
 
-func (s *rsyncImportSession) detachMutatedSeedLinks() error {
-	if len(s.seeded) == 0 {
-		return nil
-	}
-	buf := make([]byte, 128*1024)
-	for _, f := range s.seeded {
-		dstInfo, err := os.Lstat(f.dst)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			return err
-		}
-		if !dstInfo.Mode().IsRegular() {
-			continue
-		}
-		stat, ok := dstInfo.Sys().(*syscall.Stat_t)
-		if !ok || uint64(stat.Dev) != f.dev || stat.Ino != f.ino {
-			continue
-		}
-		if dstInfo.Mode().Perm() == f.mode && dstInfo.ModTime().Equal(f.mtime) {
-			continue
-		}
-		if err := copySeededFile(f.dst, dstInfo.Mode().Perm(), dstInfo.ModTime(), buf); err != nil {
-			return err
-		}
-		restoreSeedSource(f)
-	}
-	s.seeded = nil
-	return nil
-}
-
-func copySeededFile(dst string, mode fs.FileMode, mtime time.Time, buf []byte) error {
-	in, err := os.OpenFile(dst, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+func copyStageBasisFile(src, dst string, buf []byte) error {
+	in, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	tmp, err := os.CreateTemp(filepath.Dir(dst), ".seed-break-")
+	info, err := in.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return errRefuseStage
+	}
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, info.Mode().Perm())
 	if err != nil {
 		return err
 	}
-	tmpPath := tmp.Name()
-	_, copyErr := io.CopyBuffer(tmp, in, buf)
-	closeErr := tmp.Close()
+	_, copyErr := io.CopyBuffer(out, in, buf)
+	closeErr := out.Close()
 	if err := errors.Join(copyErr, closeErr); err != nil {
-		_ = os.Remove(tmpPath)
+		_ = os.Remove(dst)
 		return err
 	}
-	if err := os.Chmod(tmpPath, mode); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	_ = os.Chtimes(tmpPath, mtime, mtime)
-	if err := os.Rename(tmpPath, dst); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
+	_ = os.Chtimes(dst, info.ModTime(), info.ModTime())
 	return nil
-}
-
-func restoreSeedSource(f seededFile) {
-	info, err := os.Lstat(f.src)
-	if err != nil || !info.Mode().IsRegular() {
-		return
-	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || uint64(stat.Dev) != f.dev || stat.Ino != f.ino {
-		return
-	}
-	if info.Mode().Perm() != f.mode || !info.ModTime().Equal(f.mtime) {
-		_ = os.Chtimes(f.src, f.mtime, f.mtime)
-		_ = os.Chmod(f.src, f.mode)
-	}
-}
-
-func (s *rsyncImportSession) restoreMutatedSeedLinks() {
-	for _, f := range s.seeded {
-		restoreSeedSource(f)
-	}
-	s.seeded = nil
 }

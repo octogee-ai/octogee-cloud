@@ -15,8 +15,11 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/octogee-ai/octogee-cloud/gateway-supervisor/go/internal/sourcetransferstage"
 )
 
 func TestRsyncAttemptFence(t *testing.T) {
@@ -364,15 +367,17 @@ func TestFinalStageReusesVerifiedPreCopyHardlinksAndPreservesSourceOnMutation(t 
 		t.Fatal(err)
 	}
 
-	if _, _, ok := m.seedFinalStage(transferScope{"mig-other", "alice", "final"}); ok {
+	if m.seedFinalStage(transferScope{"mig-other", "alice", "final"}, t.TempDir()) {
 		t.Fatal("seeded final stage from mismatched migration receipt")
 	}
 
-	stage, seeded, ok := m.seedFinalStage(transferScope{"mig-1", "alice", "final"})
-	if !ok {
+	stage, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !m.seedFinalStage(transferScope{"mig-1", "alice", "final"}, stage) {
 		t.Fatal("expected verified pre-copy to seed final stage")
 	}
-	defer os.RemoveAll(stage)
 
 	if _, err := os.Lstat(filepath.Join(stage, "customers/alice", MigratingInPinFile)); !os.IsNotExist(err) {
 		t.Fatalf("runtime marker leaked into seeded final stage: %v", err)
@@ -386,11 +391,27 @@ func TestFinalStageReusesVerifiedPreCopyHardlinksAndPreservesSourceOnMutation(t 
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !os.SameFile(srcInfo, dstInfo) {
-			t.Fatalf("%s was copied instead of hardlinked into stage", rel)
+		if os.SameFile(srcInfo, dstInfo) {
+			t.Fatalf("%s shared inode with pre-copy tree (must preserve Nlink == 1)", rel)
+		}
+		if stat, ok := dstInfo.Sys().(*syscall.Stat_t); !ok || stat.Nlink != 1 {
+			t.Fatalf("%s nlink = %v, want 1", rel, stat)
+		}
+		if dstInfo.Size() != srcInfo.Size() || dstInfo.Mode().Perm() != srcInfo.Mode().Perm() {
+			t.Fatalf("%s metadata mismatch after seeding", rel)
 		}
 	}
+	if _, _, err := sourcetransferstage.AdmitSourceTree(stage, "alice", []sourcetransferstage.TransferSource{
+		{Cwd: stage, Path: filepath.Join("customers", "alice")},
+		{Cwd: stage, Path: filepath.Join("git-metadata", "alice")},
+	}); err != nil {
+		t.Fatalf("AdmitSourceTree rejected seeded final stage: %v", err)
+	}
 
+	seededUnchanged, err := os.Lstat(filepath.Join(stage, "customers/alice/unchanged.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := os.Stat(rsyncBin); err == nil {
 		srcTree, err := filepath.EvalSymlinks(t.TempDir())
 		if err != nil {
@@ -430,15 +451,12 @@ func TestFinalStageReusesVerifiedPreCopyHardlinksAndPreservesSourceOnMutation(t 
 		}
 	}
 
-	sess := &rsyncImportSession{stage: stage, basisSeeded: true, seeded: seeded}
-	if err := sess.detachMutatedSeedLinks(); err != nil {
+	dstUnchanged, err := os.Lstat(filepath.Join(stage, "customers/alice/unchanged.bin"))
+	if err != nil {
 		t.Fatal(err)
 	}
-
-	srcUnchanged, _ := os.Lstat(filepath.Join(root, "customers/alice/unchanged.bin"))
-	dstUnchanged, _ := os.Lstat(filepath.Join(stage, "customers/alice/unchanged.bin"))
-	if !os.SameFile(srcUnchanged, dstUnchanged) {
-		t.Fatal("unchanged file lost hardlink reuse during mode=final delta")
+	if !os.SameFile(seededUnchanged, dstUnchanged) {
+		t.Fatal("unchanged file was rewritten instead of reused from seeded basis during mode=final delta")
 	}
 	if got, err := os.ReadFile(filepath.Join(stage, "customers/alice/modified.txt")); err != nil || string(got) != "after-final-update" {
 		t.Fatalf("final modified file = %q %v", got, err)
@@ -463,7 +481,7 @@ func TestFinalStageReusesVerifiedPreCopyHardlinksAndPreservesSourceOnMutation(t 
 	if err := os.Symlink("/etc/passwd", filepath.Join(root, "customers/alice/evil-link")); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, ok := m.seedFinalStage(transferScope{"mig-1", "alice", "final"}); ok {
+	if m.seedFinalStage(transferScope{"mig-1", "alice", "final"}, t.TempDir()) {
 		t.Fatal("seeded final stage despite symlink in pre-copy tree")
 	}
 	if err := os.Remove(filepath.Join(root, "customers/alice/evil-link")); err != nil {
@@ -492,11 +510,13 @@ func TestFinalStageReusesVerifiedPreCopyHardlinksAndPreservesSourceOnMutation(t 
 	}); err != nil {
 		t.Fatal(err)
 	}
-	retainedStage, _, ok := m.seedFinalStage(transferScope{"mig-retained", "alice", "final"})
-	if !ok {
+	retainedStage, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !m.seedFinalStage(transferScope{"mig-retained", "alice", "final"}, retainedStage) {
 		t.Fatal("expected verified retained checkout to seed final stage")
 	}
-	defer os.RemoveAll(retainedStage)
 	srcInfo, err := os.Lstat(filepath.Join(root, "customers/alice/unchanged.bin"))
 	if err != nil {
 		t.Fatal(err)
@@ -505,7 +525,7 @@ func TestFinalStageReusesVerifiedPreCopyHardlinksAndPreservesSourceOnMutation(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !os.SameFile(srcInfo, dstInfo) {
-		t.Fatal("retained checkout file was not hardlinked into final stage")
+	if os.SameFile(srcInfo, dstInfo) || dstInfo.Size() != srcInfo.Size() {
+		t.Fatal("retained checkout file did not preserve Nlink == 1 copy in final stage")
 	}
 }
