@@ -142,6 +142,10 @@ RUN set -e; \
     node /tmp/verify-parallel-source-match.mjs "$PARALLEL_VENDORED/package" "$OPENCLAW_ROOT" /tmp/oc-parallel-list.json; \
     rm -rf "$PARALLEL_VENDORED" "$PARALLEL_STATE"; \
     rm -f /tmp/oc-parallel-list.json; \
+    OPENSHELL_DIR="$OPENCLAW_ROOT/dist/extensions/openshell"; \
+    mkdir "$OPENSHELL_DIR"; \
+    tar -xzf "$OC_VENDOR/openclaw-openshell-sandbox.tgz" -C "$OPENSHELL_DIR" --strip-components=1; \
+    node -e 'const fs = require("node:fs"); const file = process.argv[1]; const pkg = require(file); pkg.openclaw.build.bundledDist = true; fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + "\n");' "$OPENSHELL_DIR/package.json"; \
     MATTERMOST_STAGE="$(mktemp -d)"; \
     tar -xzf /tmp/openclaw-mattermost-fork.tgz -C "$MATTERMOST_STAGE"; \
     MATTERMOST_PACKAGE="$MATTERMOST_STAGE/package"; \
@@ -196,13 +200,14 @@ FROM gateway-runtime-system AS gateway-runtime
 COPY --from=openclaw-installer /usr/local/lib/node_modules/openclaw /usr/local/lib/node_modules/openclaw
 COPY --from=openclaw-core-plugin-installer /usr/local/lib/node_modules/openclaw/dist/extensions/mattermost /usr/local/lib/node_modules/openclaw/dist/extensions/mattermost
 COPY --from=openclaw-core-plugin-installer /usr/local/lib/node_modules/openclaw/dist/extensions/parallel /usr/local/lib/node_modules/openclaw/dist/extensions/parallel
+COPY --from=openclaw-core-plugin-installer /usr/local/lib/node_modules/openclaw/dist/extensions/openshell /usr/local/lib/node_modules/openclaw/dist/extensions/openshell
 COPY --from=openclaw-full-plugin-installer /usr/local/lib/node_modules/openclaw/dist/extensions/codex /usr/local/lib/node_modules/openclaw/dist/extensions/codex
 COPY --from=openclaw-full-plugin-installer --chown=node:node /opt/openclaw-runtime-deps /opt/openclaw-runtime-deps
 RUN test "$(node -p "require('/usr/local/lib/node_modules/openclaw/package.json').bin.openclaw")" = "openclaw.mjs" \
     && ln -s ../lib/node_modules/openclaw/openclaw.mjs /usr/local/bin/openclaw \
     && openclaw --version \
     && test -d /opt/openclaw-runtime-deps/npm \
-    && for plugin in mattermost parallel codex; do \
+    && for plugin in mattermost parallel codex openshell; do \
       test -f "/usr/local/lib/node_modules/openclaw/dist/extensions/$plugin/package.json" \
         || { echo "Missing bundled OpenClaw plugin: $plugin" >&2; exit 1; }; \
     done \
