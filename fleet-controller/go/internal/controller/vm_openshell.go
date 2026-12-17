@@ -1,0 +1,186 @@
+package controller
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/octogee-ai/octogee-cloud/fleet-controller/go/internal/helm"
+)
+
+const (
+	builderOpenShellEnabledEnv                 = "OCTOGEE_BUILDER_OPENSHELL_ENABLED"
+	builderOpenShellGatewaysEnv                = "OCTOGEE_BUILDER_OPENSHELL_GATEWAYS"
+	builderOpenShellConfigJSONEnv              = "OCTOGEE_BUILDER_OPENSHELL_CONFIG_JSON"
+	builderOpenShellImageEnv                   = "OCTOGEE_BUILDER_OPENSHELL_IMAGE"
+	builderOpenShellWorkspaceEnv               = "OCTOGEE_BUILDER_OPENSHELL_WORKSPACE"
+	builderOpenShellModeEnv                    = "OCTOGEE_BUILDER_OPENSHELL_MODE"
+	builderOpenShellScopeEnv                   = "OCTOGEE_BUILDER_OPENSHELL_SCOPE"
+	builderOpenShellWorkspaceAccessEnv         = "OCTOGEE_BUILDER_OPENSHELL_WORKSPACE_ACCESS"
+	builderOpenShellGatewayEnv                 = "OCTOGEE_BUILDER_OPENSHELL_GATEWAY"
+	builderOpenShellGatewayEndpointEnv         = "OCTOGEE_BUILDER_OPENSHELL_GATEWAY_ENDPOINT"
+	builderOpenShellCommandEnv                 = "OCTOGEE_BUILDER_OPENSHELL_COMMAND"
+	builderOpenShellPolicyPathEnv              = "OCTOGEE_BUILDER_OPENSHELL_POLICY_PATH"
+	builderOpenShellProvidersEnv               = "OCTOGEE_BUILDER_OPENSHELL_PROVIDERS"
+	builderOpenShellRemoteWorkspaceDirEnv      = "OCTOGEE_BUILDER_OPENSHELL_REMOTE_WORKSPACE_DIR"
+	builderOpenShellRemoteAgentWorkspaceDirEnv = "OCTOGEE_BUILDER_OPENSHELL_REMOTE_AGENT_WORKSPACE_DIR"
+	builderOpenShellTimeoutSecondsEnv          = "OCTOGEE_BUILDER_OPENSHELL_TIMEOUT_SECONDS"
+	builderOpenShellGPUEnv                     = "OCTOGEE_BUILDER_OPENSHELL_GPU"
+)
+
+func parseOptionalBoolEnv(env map[string]string, key string) (value bool, set bool, err error) {
+	raw := strings.TrimSpace(env[key])
+	if raw == "" {
+		return false, false, nil
+	}
+	switch strings.ToLower(raw) {
+	case "true", "1":
+		return true, true, nil
+	case "false", "0":
+		return false, true, nil
+	default:
+		return false, true, fmt.Errorf("invalid %s value %q (expected true or false)", key, raw)
+	}
+}
+
+func gatewayAllowedForOpenShell(allowlist, gatewayID string) bool {
+	trimmed := strings.TrimSpace(allowlist)
+	if trimmed == "" {
+		return true
+	}
+	for _, entry := range strings.Split(trimmed, ",") {
+		if id := strings.TrimSpace(entry); id != "" && id == gatewayID {
+			return true
+		}
+	}
+	return false
+}
+
+func decodeOpenShellAny(raw any) (*helm.OpenShellConfig, error) {
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid openshell config: %w", err)
+	}
+	return helm.ParseOpenShellConfigJSON(b)
+}
+
+func decodeOpenShellFromVMSpecJSON(vmSpecRaw string) (*helm.OpenShellConfig, error) {
+	if strings.TrimSpace(vmSpecRaw) == "" {
+		return nil, nil
+	}
+	var envelope struct {
+		OpenShell json.RawMessage `json:"openshell"`
+	}
+	if err := json.Unmarshal([]byte(vmSpecRaw), &envelope); err != nil {
+		return nil, nil
+	}
+	raw := bytes.TrimSpace(envelope.OpenShell)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return nil, nil
+	}
+	return helm.DecodeOpenShellConfigJSON(raw)
+}
+
+// resolveBuilderOpenShellConfig resolves the strictly opt-in OpenShell runtime
+// bundle configuration for a dedicated Builder VM. When OpenShell is not opted
+// into via per-gateway vmSpec, GATEWAY_VM_SPEC_JSON, or controller environment
+// variables, it returns (nil, nil) so non-OpenShell VM bundles remain unchanged.
+func resolveBuilderOpenShellConfig(env map[string]string, gatewayID, vmSpecRaw string, registryVMSpec map[string]any) (*helm.OpenShellConfig, error) {
+	if registryVMSpec != nil {
+		if raw, exists := registryVMSpec["openshell"]; exists && raw != nil {
+			return decodeOpenShellAny(raw)
+		}
+	}
+
+	enabled, enabledSet, err := parseOptionalBoolEnv(env, builderOpenShellEnabledEnv)
+	if err != nil {
+		return nil, err
+	}
+	if enabledSet && !enabled {
+		return nil, nil
+	}
+
+	specCfg, err := decodeOpenShellFromVMSpecJSON(vmSpecRaw)
+	if err != nil {
+		return nil, err
+	}
+	if !enabled && specCfg == nil {
+		return nil, nil
+	}
+	if !gatewayAllowedForOpenShell(env[builderOpenShellGatewaysEnv], gatewayID) {
+		return nil, nil
+	}
+
+	var cfg helm.OpenShellConfig
+	if specCfg != nil {
+		cfg = *specCfg
+	}
+	if enabled {
+		if rawJSON := strings.TrimSpace(env[builderOpenShellConfigJSONEnv]); rawJSON != "" {
+			parsed, err := helm.DecodeOpenShellConfigJSON([]byte(rawJSON))
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", builderOpenShellConfigJSONEnv, err)
+			}
+			cfg = *parsed
+		}
+		if v := strings.TrimSpace(env[builderOpenShellImageEnv]); v != "" {
+			cfg.Image = v
+		}
+		if v := strings.TrimSpace(env[builderOpenShellWorkspaceEnv]); v != "" {
+			cfg.Workspace = v
+		}
+		if v := strings.TrimSpace(env[builderOpenShellModeEnv]); v != "" {
+			cfg.Mode = v
+		}
+		if v := strings.TrimSpace(env[builderOpenShellScopeEnv]); v != "" {
+			cfg.Scope = v
+		}
+		if v := strings.TrimSpace(env[builderOpenShellWorkspaceAccessEnv]); v != "" {
+			cfg.WorkspaceAccess = v
+		}
+		if v := strings.TrimSpace(env[builderOpenShellGatewayEnv]); v != "" {
+			cfg.Gateway = v
+		}
+		if v := strings.TrimSpace(env[builderOpenShellGatewayEndpointEnv]); v != "" {
+			cfg.GatewayEndpoint = v
+		}
+		if v := strings.TrimSpace(env[builderOpenShellCommandEnv]); v != "" {
+			cfg.Command = v
+		}
+		if v := strings.TrimSpace(env[builderOpenShellPolicyPathEnv]); v != "" {
+			cfg.PolicyPath = v
+		}
+		if v := strings.TrimSpace(env[builderOpenShellProvidersEnv]); v != "" {
+			parts := strings.Split(v, ",")
+			providers := make([]string, 0, len(parts))
+			for _, part := range parts {
+				if p := strings.TrimSpace(part); p != "" {
+					providers = append(providers, p)
+				}
+			}
+			cfg.Providers = providers
+		}
+		if v := strings.TrimSpace(env[builderOpenShellRemoteWorkspaceDirEnv]); v != "" {
+			cfg.RemoteWorkspaceDir = v
+		}
+		if v := strings.TrimSpace(env[builderOpenShellRemoteAgentWorkspaceDirEnv]); v != "" {
+			cfg.RemoteAgentWorkspaceDir = v
+		}
+		if v := strings.TrimSpace(env[builderOpenShellTimeoutSecondsEnv]); v != "" {
+			n, convErr := strconv.Atoi(v)
+			if convErr != nil || n <= 0 {
+				return nil, fmt.Errorf("invalid %s value %q (expected positive integer)", builderOpenShellTimeoutSecondsEnv, v)
+			}
+			cfg.TimeoutSeconds = n
+		}
+		if gpu, gpuSet, gpuErr := parseOptionalBoolEnv(env, builderOpenShellGPUEnv); gpuErr != nil {
+			return nil, gpuErr
+		} else if gpuSet {
+			cfg.GPU = gpu
+		}
+	}
+
+	return helm.NormalizeOpenShellConfig(&cfg)
+}

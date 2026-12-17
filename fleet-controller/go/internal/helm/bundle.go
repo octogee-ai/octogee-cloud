@@ -23,6 +23,7 @@ type RuntimeBundleInput struct {
 	Serving                                                          bool
 	ReadSecret                                                       func(context.Context, string, string) (string, error)
 	RenderedAt                                                       int64
+	OpenShell                                                        *OpenShellConfig
 }
 
 type vmEnv struct {
@@ -324,6 +325,16 @@ func RenderRuntimeBundle(ctx context.Context, in RuntimeBundleInput, rendered st
 	bundle := map[string]any{"gatewayId": o.GatewayID, "namespace": o.Namespace, "imageRepository": o.ImageRepository, "imageTag": o.ImageTag, "desktop": in.Desktop,
 		"builderIdentity": identity,
 		"init":            init, "containers": containers, "volumes": volumes, "hostAliases": aliases, "kubernetes": map[string]string{"apiHost": in.APIHost, "apiPort": in.APIPort, "caCert": in.CACert}}
+	if in.OpenShell != nil {
+		if existing := strings.TrimSpace(gatewayEnv["OCTOGEE_SANDBOX_BACKEND"]); existing != "" && existing != OpenShellBackend {
+			return nil, fmt.Errorf("conflicting OCTOGEE_SANDBOX_BACKEND %q with openshell runtime bundle config", existing)
+		}
+		openshellCfg, err := NormalizeOpenShellConfig(in.OpenShell)
+		if err != nil {
+			return nil, err
+		}
+		bundle["openshell"] = openshellCfg
+	}
 	raw, err := json.Marshal(bundle)
 	if err != nil {
 		return nil, err
