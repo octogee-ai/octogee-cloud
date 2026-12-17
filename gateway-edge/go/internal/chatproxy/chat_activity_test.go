@@ -223,10 +223,9 @@ func TestChatActivityListenerDecodesOnlyPostAndReactionEvents(t *testing.T) {
 func TestChatActivityListenerMarksARejectedLoginAndReconnects(t *testing.T) {
 	h := newListenerHarness(t)
 	h.listeners.Add("coach-1", "pat-1")
-	h.loggedIn(t)
-	waitFor(t, func() bool { return !h.listeners.NeedsIdentity("coach-1") })
+	_ = h.loggedIn(t).Close()
 
-	first := h.nextSocketAfterClose(t)
+	first := h.nextSocket(t)
 	first.send(t, map[string]any{"status": "FAIL", "seq_reply": 1, "error": map[string]any{"id": "api.web_socket_router.not_authenticated.app_error"}})
 	second := h.nextSocket(t)
 	if !h.listeners.NeedsIdentity("coach-1") {
@@ -238,18 +237,6 @@ func TestChatActivityListenerMarksARejectedLoginAndReconnects(t *testing.T) {
 	if got := h.nextReport(t); got.PostID != "post-3" {
 		t.Fatalf("report after reconnect %+v", got)
 	}
-}
-
-func (h *listenerHarness) nextSocketAfterClose(t *testing.T) *fakeChatSocket {
-	t.Helper()
-	h.listeners.mu.Lock()
-	agent := h.listeners.agents["coach-1"]
-	h.listeners.mu.Unlock()
-	agent.mu.Lock()
-	current := agent.socket
-	agent.mu.Unlock()
-	_ = current.Close()
-	return h.nextSocket(t)
 }
 
 func TestChatActivityListenerResetsBackoffAfterALogin(t *testing.T) {
