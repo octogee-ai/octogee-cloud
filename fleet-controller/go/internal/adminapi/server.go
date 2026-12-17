@@ -279,13 +279,6 @@ func (w *statusCaptureWriter) WriteHeader(code int) {
 	w.ResponseWriter.WriteHeader(code)
 }
 
-func (w *statusCaptureWriter) Write(b []byte) (int, error) {
-	if w.status == 0 {
-		w.status = http.StatusOK
-	}
-	return w.ResponseWriter.Write(b)
-}
-
 func (w *statusCaptureWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
@@ -349,7 +342,7 @@ func withLoopWakeup(wake func(string), next http.Handler) http.Handler {
 		}
 		rec := &statusCaptureWriter{ResponseWriter: w}
 		next.ServeHTTP(rec, r)
-		if rec.status >= 200 && rec.status < 300 {
+		if rec.status == 0 || (rec.status >= 200 && rec.status < 300) {
 			for _, name := range loops {
 				wake(name)
 			}
